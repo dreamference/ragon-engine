@@ -233,7 +233,10 @@ class Engine {
     if (sp.im_end >= 0 && std::find(stop_ids_.begin(), stop_ids_.end(), sp.im_end) == stop_ids_.end())
       stop_ids_.push_back(sp.im_end);
     if (ignore_eos) banned_ = stop_ids_;
-    thread_ = std::thread([this] { loop(); });
+    busy_.assign(sl_.size(), 0);
+    // One worker a session slot (eng-metal-sessions-2): up to slots() requests run at once, taking turns on the
+    // model step by step (take/give/yield below); with one slot this is the old single request loop.
+    for (size_t i = 0; i < sl_.size(); ++i) workers_.emplace_back([this] { loop(); });
   }
   int max_context() const { return max_ctx_; }
   void submit(std::shared_ptr<Job> j) {
@@ -255,14 +258,18 @@ class Engine {
         q_.pop_front();
       }
       @autoreleasepool {
+        take();
+        int slot = -1;
         try {
-          run(*j);
+          run(*j, slot);
         } catch (const std::exception& e) {
           m_.spec_drop();
-          forget(cs_, 0);  // the slot's sequence is unknown now
+          if (slot >= 0) forget(slot, 0);  // the slot's sequence is unknown now
           std::fprintf(stderr, "request failed: %s\n", e.what());
           j->sink.error(e.what(), "server_error");
         }
+        if (slot >= 0) busy_[size_t(slot)] = 0;
+        give();
       }
     }
   }
@@ -288,7 +295,7 @@ class Engine {
     return ragon::sample_logits(row_, sp, out, rng);
   }
 
-  void run(Job& j) {
+  void run(Job& j, int& run_slot) {
     const Request& req = j.req;
     const int P = int(j.prompt.size());
     if (j.cancelled->load()) return;
@@ -302,6 +309,8 @@ class Engine {
     // at or below the longest common prefix with any slot (restored in place, or copied into another slot: a fork),
     // or a new sequence. The prompt always feeds at least one token. Snapshots are taken where the prompt starts
     // feeding (the branch point of later forks), where its last turn header starts and where it ends.
+    // A slot another running request holds (eng-metal-sessions-2) is never extended or taken: its rows below its
+    // kept prefix and its snapshots there stay valid, so it can still be the source of a fork.
     const double tp = now_s();
     int bs = -1, bk = -1;  // slot, snapshot (-1: the slot's sequence itself)
     size_t reuse = 0;
@@ -310,24 +319,28 @@ class Engine {
       size_t L = 0;
       const size_t lim = std::min(f.size(), ids.size() - 1);
       while (L < lim && f[L] == ids[L]) ++L;
-      if (!f.empty() && L == f.size() && (L > reuse || (L == reuse && bk >= 0))) bs = int(s), bk = -1, reuse = L;
+      if (!busy_[s] && !f.empty() && L == f.size() && (L > reuse || (L == reuse && bk >= 0)))
+        bs = int(s), bk = -1, reuse = L;
       for (size_t k = 0; k < sl_[s].snap_pos.size(); ++k) {
         const int p = sl_[s].snap_pos[k];
         if (p > 0 && size_t(p) <= L && size_t(p) > reuse) bs = int(s), bk = int(k), reuse = size_t(p);
       }
     }
     int ts = bs;  // the slot that runs the request
-    if (bs < 0 || bk >= 0) {  // a new sequence or a snapshot: an empty slot, else the one used longest ago
+    if (bs < 0 || bk >= 0) {  // a new sequence or a snapshot: an empty free slot, else the free one used longest ago
       ts = -1;
       for (size_t s = 0; s < sl_.size() && ts < 0; ++s)
-        if (sl_[s].fed.empty() && std::all_of(sl_[s].snap_pos.begin(), sl_[s].snap_pos.end(), [](int p) { return p < 0; }))
+        if (!busy_[s] && sl_[s].fed.empty() &&
+            std::all_of(sl_[s].snap_pos.begin(), sl_[s].snap_pos.end(), [](int p) { return p < 0; }))
           ts = int(s);
-      if (ts < 0) {
-        ts = 0;
-        for (size_t s = 1; s < sl_.size(); ++s)
-          if (sl_[s].used < sl_[size_t(ts)].used) ts = int(s);
-      }
+      if (ts < 0)
+        for (size_t s = 0; s < sl_.size(); ++s)
+          if (!busy_[s] && (ts < 0 || sl_[s].used < sl_[size_t(ts)].used)) ts = int(s);
     }
+    if (ts < 0) throw std::logic_error("no free session slot");  // one worker a slot: cannot happen
+    if (bs >= 0 && bk < 0 && ts != bs) throw std::logic_error("extend outside the slot");
+    run_slot = ts;
+    busy_[size_t(ts)] = 1;
     cs_ = ts;
     m_.use_slot(ts);
     Slot& slot = sl_[size_t(ts)];
@@ -355,7 +368,8 @@ class Engine {
     } else {
       forget(ts, 0);
     }
-    fed_.clear();
+    // the kept prefix stays in fed_ while the rest feeds: a request that runs meanwhile may fork from it
+    fed_.assign(ids.begin(), ids.begin() + std::ptrdiff_t(reuse));
     // A snapshot also where the last turn header starts: the next request re-renders this turn's answer (its
     // thinking dropped), so its common prefix with this prompt ends inside the header, short of P.
     int mid = P;
@@ -435,10 +449,11 @@ class Engine {
       return produced < limit;
     };
     const SamplingParams& spm = req.sampling;
+    bool host_loop = false;
     const bool gpu_greedy = spm.temperature <= 0.f && spm.presence_penalty == 0.f && spm.repetition_penalty == 1.f &&
                             banned_.size() <= 8 && !std::getenv("RAGON_METAL_SERVE_HOST_LOOP");
     int t = pick(out, spm, rng);
-    long spec_steps0 = m_.spec_steps, spec_tokens0 = m_.spec_tokens;
+    long spec_steps = 0, spec_tokens = 0;  // this request's (the model's counters run over every slot)
     // Speculation as core's can_speculate allows it: no penalties (they need the whole vocabulary), and greedy or
     // a top-k of at most 64 (the accept step builds the target's distribution from each row's top-k logits).
     const bool spec = spec_block_ > 0 && spm.presence_penalty == 0.f && spm.repetition_penalty == 1.f &&
@@ -458,6 +473,7 @@ class Engine {
       uint32_t buf[16];
       bool more = accept(t);
       while (more) {
+        yield(ts);  // between steps the slot is whole (spec_commit has run): another request may take a step
         const int pos = int(fed_.size());
         if (pos + spec_block_ > max_ctx_) {  // no room for a whole block: one plain step
           const uint32_t u = uint32_t(t);
@@ -483,11 +499,13 @@ class Engine {
           if (!more) k = i + 1;
         }
         m_.spec_commit(k);
+        ++spec_steps;
+        spec_tokens += k;
         fed_.push_back(anchor);
         for (int i = 0; i + 1 < k; ++i) fed_.push_back(buf[i]);
         ++steps;
       }
-    } else if (gpu_greedy) {
+    } else if (gpu_greedy && !contended()) {
       // The GPU picks each next id itself (Model::greedy_step), two steps in flight: step k feeds the token
       // produced last at position fed_.size() and leaves the next id in greedy_out(k). The host handles token k
       // while step k+1 runs, and encodes step k+2 only once token k is accepted, so a stop leaves exactly one step
@@ -525,11 +543,30 @@ class Engine {
             }
             break;
           }
+          if (contended() && enq > k + 1) {
+            // another request waits: drain the step in flight (its input t is accepted) and go on one host step at
+            // a time, which can yield between steps; the pipeline is the model's, not the slot's
+            m_.greedy_wait(k + 1);
+            fed_.push_back(fed_tok);
+            ++steps;
+            const uint32_t* o1 = m_.greedy_out(k + 1);
+            if (!std::isfinite(std::bit_cast<float>(o1[1]))) {
+              fed_.clear();
+              throw ragon::NonFiniteLogits();
+            }
+            t = int(o1[0]);
+            host_loop = true;
+            break;
+          }
           if (enq < nsteps) enqueue();
         }
       }
     } else {
+      host_loop = true;
+    }
+    if (host_loop) {
       while (accept(t)) {
+        yield(ts);
         const uint32_t u = uint32_t(t);
         m_.forward(&u, 1, int(fed_.size()), false);
         fed_.push_back(u);
@@ -548,9 +585,9 @@ class Engine {
       if (!rest.empty()) j.sink.text(rest);
     }
     char spec_note[96] = "";
-    if (const long ns = m_.spec_steps - spec_steps0; ns > 0)
+    if (spec_steps > 0)
       std::snprintf(spec_note, sizeof spec_note, " (speculative: %.2f tokens a step)",
-                    double(m_.spec_tokens - spec_tokens0) / double(ns));
+                    double(spec_tokens) / double(spec_steps));
     std::fprintf(stderr,
                  "[%s] prompt %d reused %zu prefill %d tok in %.3f s (%.0f tok/s) | out %d (reasoning %d) steps %d%s in "
                  "%.3f s = %.2f tok/s | finish %s | slot %d %s%s\n",
@@ -569,14 +606,56 @@ class Engine {
   // ids[from, to) into the model at their positions, chunk_ tokens a forward. A piece shorter than the matmul path's
   // 64 rows (a new turn, a fork's instruction) runs as 8-row forwards: the 2..8-row GEMV reads each weight once for
   // 8 rows, the GEMV over 9..63 rows once a row (RAGON_METAL_FEED8=0: one forward).
+  // A feed of 64 rows or more lets a waiting request take a step once it has held the model kFeedHold seconds (a
+  // fork's short instruction runs to its first token at once).
   void feed(const uint32_t* ids, int from, int to) {
+    const int me = cs_;
     for (int s = from; s < to;) {
       int n = std::min(chunk_, to - s);
       if (feed8_ && n > 8 && n < 64) n = 8;
       m_.forward(ids + s, n, s, false);
       s += n;
+      if (s < to && to - from >= 64 && contended() && now_s() - held_since_ > kFeedHold) yield(me);
     }
   }
+  static constexpr double kFeedHold = 0.5;
+  // Turns on the model (eng-metal-sessions-2): each worker runs one request in its own slot and holds the model
+  // while it encodes; the holder is the front of turns_ (first come, first served). A decode step ends with the slot
+  // whole (spec_commit flushed, fed_ updated), so between steps the holder passes the model on when someone waits and
+  // queues again behind it; a lone request never hands off (one atomic load a step).
+  void take() {
+    std::unique_lock<std::mutex> l(tm_);
+    const long me = ++tnext_;
+    turns_.push_back(me);
+    nturn_.fetch_add(1);
+    tcv_.wait(l, [&] { return turns_.front() == me; });
+    held_since_ = now_s();
+  }
+  void give() {
+    {
+      std::lock_guard<std::mutex> l(tm_);
+      turns_.pop_front();
+      nturn_.fetch_sub(1);
+    }
+    tcv_.notify_all();
+  }
+  bool contended() const { return nturn_.load(std::memory_order_relaxed) > 1; }
+  // The holder of slot ts lets the waiting requests take their turns, then takes ts back.
+  void yield(int ts) {
+    if (!contended()) return;
+    give();
+    take();
+    cs_ = ts;
+    m_.use_slot(ts);
+  }
+  std::mutex tm_;
+  std::condition_variable tcv_;
+  std::deque<long> turns_;
+  long tnext_ = 0;
+  std::atomic<int> nturn_{0};
+  double held_since_ = 0;
+  std::vector<char> busy_;  // a slot a running request owns: never a target, but a fork may copy its kept prefix
+  std::vector<std::thread> workers_;
   const bool feed8_ = !std::getenv("RAGON_METAL_FEED8") || std::atoi(std::getenv("RAGON_METAL_FEED8")) != 0;
   // A session slot: the sequence in the model's slot (prompt and the tokens fed after it) and the positions of its
   // snapshots (-1: none).
@@ -620,7 +699,6 @@ class Engine {
   std::mutex mu_;
   std::condition_variable cv_;
   std::deque<std::shared_ptr<Job>> q_;
-  std::thread thread_;
 };
 
 // ---------------------------------------------------------------------------------------------------------------
