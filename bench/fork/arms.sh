@@ -8,7 +8,7 @@
 #      fanout      paged KV with room for every fork: --sessions $FANOUT_SESSIONS --batch $FANOUT_BATCH
 #      sglang-n, fanout-n   the same servers driven with one request of n=k (run.py --arm n), no retention step
 #      <ragon arm>-t        that arm's server, and instead of the bench the engine's server tests against it:
-#                  $PYTEST ("python3 -m pytest") $TESTS_DIR/test_regressions.py test_fanout.py, log $OUT/<arm>-t.pytest.log
+#                  $PYTEST ("python3 -m pytest") $TESTS_DIR/test_regressions.py test_fanout.py test_sessions.py, log $OUT/<arm>-t.pytest.log
 #      ckl         fix arm: paged, sessions/batch $FIX_SESSIONS, --checkpoint-limit $CKPT_LIMIT (prefix checkpoints and the
 #                  branch point kept past 32768); needs $RAGON_BIN, a ragon-serve with that flag, mounted over the image's
 #                  (exact probe at 8000 and 100000)
@@ -102,7 +102,7 @@ done
 echo "$(date -u +%T) $ARM up after $(( $(date +%s) - T0 )) s; $(docker logs "$NAME" 2>&1 | grep -m4 -oE 'drafter head: [a-z]+|prefix checkpoints: .*|branch checkpoints: .*|kv pages[^,;]*|fork admission[^,;]*' | tr '\n' ' ')"
 if [ $TESTS = 1 ]; then
   RAGON_SERVE_URL="http://127.0.0.1:$PORT" ${PYTEST:-python3 -m pytest} -q -rfE "$TESTS_DIR/test_regressions.py" \
-    "$TESTS_DIR/test_fanout.py" > "$OUT/$TAG.pytest.log" 2>&1
+    "$TESTS_DIR/test_fanout.py" "$TESTS_DIR/test_sessions.py" > "$OUT/$TAG.pytest.log" 2>&1
   echo "$(date -u +%T) $TAG pytest exit $?; $(tail -1 "$OUT/$TAG.pytest.log")"; exit 0
 fi
 [ "${EXACT_ONLY:-0}" = 1 ] && BENCH=0  # re-run of an arm whose window ended before its exact probe
