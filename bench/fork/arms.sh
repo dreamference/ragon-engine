@@ -20,6 +20,10 @@
 #      ckb-ps      ckb with --side-prefill -1 (the suffix prefill on a plain second stream, all SMs, beside the
 #                  decode), 8k and 32k
 #      (CKB_SIZES overrides the sizes of ckb, ckb-sp0 and ckb-ps, e.g. 8000,32000,100000)
+#      tf          true-fork arm (eng/true-fork): paged, --sessions $TF_SESSIONS (10) --batch $TF_BATCH (8), sizes $TF_SIZES
+#                  (10000,50000,100000); needs $RAGON_BIN with fork admission
+#      tf-flat     the same binary on the production flat recipe (sessions/batch $FLAT_SESSIONS, --no-kv-pages)
+#      tf-off      tf with RAGON_FORK_ADMISSION=0 (fork admission off: today's path on the same binary)
 #      ck24        fix arm: paged, sessions/batch $FIX_SESSIONS, --prefix-checkpoints 24 (the image's binary), 8k and 32k only
 #      paged-x100  no bench: the paged arm's exact probe at 100000, the baseline for ckl's
 # env: SGLANG_IMAGE RAGON_IMAGE (pinned digests), HF_CACHE DF_CACHE (host dirs mounted at /root/.cache/huggingface
@@ -44,11 +48,13 @@ case $ARM in
   ckb|ckb-sp0|ckb-ps) RUNARGS+=(--sizes "${CKB_SIZES:-8000,32000}")
        [ -x "${RAGON_BIN:-}" ] || { echo "$(date -u +%T) $ARM: RAGON_BIN is not an executable"; exit 2; } ;;
   ck24) RUNARGS+=(--sizes 8000,32000) ;;
+  tf|tf-flat|tf-off) RUNARGS+=(--sizes "${TF_SIZES:-10000,50000,100000}")
+       [ -x "${RAGON_BIN:-}" ] || { echo "$(date -u +%T) $ARM: RAGON_BIN is not an executable"; exit 2; } ;;
   paged-x100) EXACT_SIZES=100000; BENCH=0 ;;
 esac
 DOCKER=(docker run -d --name "$NAME" --gpus all --network host --shm-size 64m
         -v "$HF_CACHE:/root/.cache/huggingface" -v "$DF_CACHE:/root/.cache/dreamference" -e HF_HUB_OFFLINE=1)
-[ -n "${RAGON_BIN:-}" ] && case $ARM in ckl|ckb*) true ;; *) false ;; esac && DOCKER+=(-v "$RAGON_BIN:/usr/local/bin/ragon-serve:ro")
+[ -n "${RAGON_BIN:-}" ] && case $ARM in ckl|ckb*|tf*) true ;; *) false ;; esac && DOCKER+=(-v "$RAGON_BIN:/usr/local/bin/ragon-serve:ro")
 RAGON=(ragon-serve --model "$MODEL" --served-model-name RadixArk/Qwen3.8-27B-NVFP4 --host 127.0.0.1 --port "$PORT"
        --max-context 196608 --draft "$DRAFT" --draft-block 12 --fair-pairing 0 --vision on --sparse-head-dir "$SPARSE"
        --graphs --pdl)
@@ -76,6 +82,10 @@ case ${ARM%-n} in
             --checkpoint-limit "$CKPT_LIMIT" --branch-checkpoint-min "$BRANCH_MIN" --side-prefill 0 > /dev/null ;;
   ckb-ps) "${DOCKER[@]}" "$RAGON_IMAGE" "${RAGON[@]}" --sessions "$FIX_SESSIONS" --batch "$FIX_SESSIONS" --kv-pages \
             --checkpoint-limit "$CKPT_LIMIT" --branch-checkpoint-min "$BRANCH_MIN" --side-prefill -1 > /dev/null ;;
+  tf)     "${DOCKER[@]}" "$RAGON_IMAGE" "${RAGON[@]}" --sessions "${TF_SESSIONS:-10}" --batch "${TF_BATCH:-8}" --kv-pages > /dev/null ;;
+  tf-off) "${DOCKER[@]}" -e RAGON_FORK_ADMISSION=0 "$RAGON_IMAGE" "${RAGON[@]}" --sessions "${TF_SESSIONS:-10}" \
+            --batch "${TF_BATCH:-8}" --kv-pages > /dev/null ;;
+  tf-flat) "${DOCKER[@]}" "$RAGON_IMAGE" "${RAGON[@]}" --sessions "$FLAT_SESSIONS" --batch "$FLAT_SESSIONS" --no-kv-pages > /dev/null ;;
   ck24)   "${DOCKER[@]}" "$RAGON_IMAGE" "${RAGON[@]}" --sessions "$FIX_SESSIONS" --batch "$FIX_SESSIONS" --kv-pages \
             --prefix-checkpoints 24 > /dev/null ;;
   paged-x100) "${DOCKER[@]}" "$RAGON_IMAGE" "${RAGON[@]}" --sessions "$FLAT_SESSIONS" --batch "$FLAT_SESSIONS" --kv-pages > /dev/null ;;
@@ -89,7 +99,7 @@ until curl -sf -m 3 "http://127.0.0.1:$PORT/v1/models" > /dev/null; do
   [ $(( $(date +%s) - T0 )) -gt 1500 ] && { echo "$(date -u +%T) $ARM: not up after 1500 s"; exit 1; }
   sleep 5
 done
-echo "$(date -u +%T) $ARM up after $(( $(date +%s) - T0 )) s; $(docker logs "$NAME" 2>&1 | grep -m4 -oE 'drafter head: [a-z]+|prefix checkpoints: .*|branch checkpoints: .*|kv pages[^,;]*' | tr '\n' ' ')"
+echo "$(date -u +%T) $ARM up after $(( $(date +%s) - T0 )) s; $(docker logs "$NAME" 2>&1 | grep -m4 -oE 'drafter head: [a-z]+|prefix checkpoints: .*|branch checkpoints: .*|kv pages[^,;]*|fork admission[^,;]*' | tr '\n' ' ')"
 if [ $TESTS = 1 ]; then
   RAGON_SERVE_URL="http://127.0.0.1:$PORT" ${PYTEST:-python3 -m pytest} -q -rfE "$TESTS_DIR/test_regressions.py" \
     "$TESTS_DIR/test_fanout.py" > "$OUT/$TAG.pytest.log" 2>&1

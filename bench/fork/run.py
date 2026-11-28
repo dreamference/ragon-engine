@@ -37,9 +37,11 @@ WORDS = ("request session cache token buffer queue worker config retry limit han
          "update commit check flush merge split scope owner model layer").split()
 
 
-def chat(url, body, on_chunk=None, timeout=3600):
-    req = urllib.request.Request(url + "/v1/chat/completions", json.dumps(body).encode(),
-                                 {"Content-Type": "application/json"})
+def chat(url, body, on_chunk=None, timeout=3600, thread=None):
+    headers = {"Content-Type": "application/json"}
+    if thread:  # the agent's thread, as the Codex client sends it (`thread-id`); the gate passes it through
+        headers["thread-id"] = thread
+    req = urllib.request.Request(url + "/v1/chat/completions", json.dumps(body).encode(), headers)
     with urllib.request.urlopen(req, timeout=timeout) as r:
         if on_chunk is None:
             return json.load(r)
@@ -57,7 +59,7 @@ def get_text(url, path, timeout=10):
 METRIC = re.compile(r'^([a-zA-Z_:]+)(\{[^}]*\})?\s+([-+0-9.eE]+|NaN)$')
 COUNTERS = ["sglang:prompt_tokens_total", "sglang:cached_tokens_total", "sglang:generation_tokens_total",
             "ragon:session_evictions_total", "ragon:kv_session_evictions_total", "ragon:kv_pool_exhausted_total",
-            "ragon:memory_refusals_total", "sglang:evicted_tokens_total"]
+            "ragon:memory_refusals_total", "ragon:session_forks_total", "sglang:evicted_tokens_total"]
 GAUGES = ["ragon:kv_pages_total", "ragon:kv_pages_free", "ragon:sessions", "ragon:sessions_resident", "ragon:batch",
           "sglang:num_used_tokens", "sglang:token_usage", "sglang:mamba_usage", "sglang:kv_available_tokens",
           "sglang:kv_evictable_tokens", "sglang:kv_cache_memory_usage_gb", "sglang:max_total_num_tokens",
@@ -168,7 +170,7 @@ def has_delta(choice):
     return bool(d.get("content") or d.get("reasoning_content") or d.get("tool_calls") or choice.get("text"))
 
 
-def stream_one(a, messages, max_tokens, gate=None, **extra):
+def stream_one(a, messages, max_tokens, gate=None, thread=None, **extra):
     """One streamed request; per choice index: chunk times, text, finish reason; plus usage and the send time."""
     rec = {"times": {}, "text": {}, "finish": {}, "usage": {}}
 
@@ -188,7 +190,7 @@ def stream_one(a, messages, max_tokens, gate=None, **extra):
         gate.wait()
     rec["sent"] = time.monotonic()
     try:
-        chat(a.url, body_for(a, messages, max_tokens, **extra), on_chunk)
+        chat(a.url, body_for(a, messages, max_tokens, **extra), on_chunk, thread=thread if a.thread_ids else None)
     except Exception as e:  # recorded, never fatal: a refused fork is a finding
         rec["error"] = f"{type(e).__name__}: {e}"[:300]
     rec["done"] = time.monotonic()
@@ -249,7 +251,8 @@ def run_forks(a, session, k, salt, arm):
         instrs = instructions(k, salt)
 
         def go(i):
-            recs[i] = stream_one(a, session + [{"role": "user", "content": instrs[i]}], a.max_new, gate=gate)
+            recs[i] = stream_one(a, session + [{"role": "user", "content": instrs[i]}], a.max_new, gate=gate,
+                                 thread=f"fork/{salt}/{t0}/{i}")
 
         th = [threading.Thread(target=go, args=(i,)) for i in range(k)]
         for x in th:
@@ -289,7 +292,7 @@ def build(a, size, nonce):
     """The parent session: history + one short turn; returns the messages including the reply, and its figures."""
     msgs = history(size, nonce, a.chars_per_token)
     msgs.append({"role": "user", "content": "Summarize in one sentence what these files have in common."})
-    rec = stream_one(a, msgs, a.build_tokens)
+    rec = stream_one(a, msgs, a.build_tokens, thread=f"parent/{nonce}")
     if rec.get("error"):
         raise RuntimeError("build failed: " + rec["error"])
     reply = rec["text"].get(0, "").strip() or "They share one config loader."
@@ -340,6 +343,8 @@ def main():
     p.add_argument("--thinking", choices=["on", "off", "default"], default="off")
     p.add_argument("--chars-per-token", type=float, default=3.0,
                    help="history characters per token; 3.0 gives 8178/32271/101185 tokens for 8k/32k/100k on Qwen3.8")
+    p.add_argument("--no-thread-ids", dest="thread_ids", action="store_false",
+                   help="send no thread-id header (by default the parent and each fork send their own, as Codex's subagents do)")
     p.add_argument("--sample-hz", type=float, default=4.0)
     p.add_argument("--settle", type=float, default=2.0, help="seconds between build and fork, and between cases")
     p.add_argument("--fixed-nonce", action="store_true",
