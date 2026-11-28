@@ -1907,7 +1907,8 @@ class Handler : public proxygen::RequestHandler {
     path_ = headers->getPath();
     share_scope_ = share_scope_of(headers->getHeaders().getSingleOrEmpty("X-Ragon-Share-Scope"));
     // TRUE_FORK: a Codex client names its thread in this header (the gate drops prompt_cache_key from the body).
-    thread_key_ = fork_admission_on() ? headers->getHeaders().getSingleOrEmpty("thread-id") : std::string();
+    thread_key_ = fork_admission_on() ? thread_session_key(headers->getHeaders().getSingleOrEmpty("thread-id"))
+                                      : std::string();
     authorization_ = headers->getHeaders().getSingleOrEmpty("Authorization");
     ex_->downstream = downstream_;
     ex_->evb = folly::EventBaseManager::get()->getEventBase();
