@@ -10,6 +10,7 @@
 #      <ragon arm>-t        that arm's server, and instead of the bench the engine's server tests against it:
 #                  $PYTEST ("python3 -m pytest") $TESTS_DIR/test_regressions.py test_fanout.py test_sessions.py, log $OUT/<arm>-t.pytest.log
 #                  then, with $CLIENT_BIN set, client.sh (the real client's thread fork), log $OUT/<arm>-t.client.log
+#      sglang, tf-off, tf-flat: with $CLIENT_BIN set, client.sh also runs after the bench (log $OUT/<arm>.client.log)
 #      ckl         fix arm: paged, sessions/batch $FIX_SESSIONS, --checkpoint-limit $CKPT_LIMIT (prefix checkpoints and the
 #                  branch point kept past 32768); needs $RAGON_BIN, a ragon-serve with that flag, mounted over the image's
 #                  (exact probe at 8000 and 100000)
@@ -111,10 +112,16 @@ if [ $TESTS = 1 ]; then
   fi
   exit 0
 fi
+# the real client thread fork on the comparison arms too (after their bench, never fails the arm)
+case $ARM in sglang|tf-off|tf-flat) if [ -n "${CLIENT_BIN:-}" ] && [ "${EXACT_ONLY:-0}" != 1 ]; then CLIENT_AFTER=1; fi ;; esac
 [ "${EXACT_ONLY:-0}" = 1 ] && BENCH=0  # re-run of an arm whose window ended before its exact probe
 if [ $BENCH = 1 ]; then
   python3 "$HERE/run.py" "${RUNARGS[@]}" "$@" > "$OUT/$ARM.run.log" 2>&1
   echo "$(date -u +%T) $ARM bench exit $?; $(grep -c . "$OUT/fork.jsonl" 2>/dev/null) rows"
+fi
+if [ "${CLIENT_AFTER:-0}" = 1 ]; then
+  timeout 600 bash "$HERE/client.sh" "http://127.0.0.1:$PORT" "$OUT/$TAG" || true
+  echo "$(date -u +%T) $TAG client: $(grep -m1 "^forks done" "$OUT/$TAG.client.log" 2>/dev/null)"
 fi
 case $ARM in *-n) ;; *)  # exactness probe: the same 8k history and 4 instructions on every arm; compare text_sha
   python3 "$HERE/run.py" --label "$ARM-exact" --url "http://127.0.0.1:$PORT" --out "$OUT/exact.jsonl" --fixed-nonce \
