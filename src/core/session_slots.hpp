@@ -11,14 +11,30 @@
 #pragma once
 
 #include <cstddef>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace ragon {
 
+// TRUE_FORK: a session key taken from the thread-id header (Codex sends one per thread; the gate drops
+// prompt_cache_key) carries this prefix. It binds the session to its thread for fork admission (fork_admit's owner and
+// other_key) and for match_session's tie, but protects nothing: protection stays what a prompt_cache_key asks for, so
+// traffic that sends no key keeps today's slot choice.
+inline constexpr std::string_view kThreadKeyPrefix = "\x1fthread:";
+
+// The session key of a thread-id header value; empty for an empty one.
+inline std::string thread_session_key(std::string_view id) {
+  return id.empty() ? std::string() : std::string(kThreadKeyPrefix) + std::string(id);
+}
+
+// True for a session key that protects its slot: a prompt_cache_key, not a thread-id key.
+inline bool key_protects(const std::string& key) { return !key.empty() && key.rfind(kThreadKeyPrefix, 0) != 0; }
+
 // One slot as the policy sees it.
 struct SlotState {
   bool owned = false;  // it holds a session
-  bool keyed = false;  // that session is bound with a prompt_cache_key
+  bool keyed = false;  // that session is bound with a prompt_cache_key (key_protects; a thread-id key is not)
   double idle_s = 0;   // seconds since the session's last request
 };
 

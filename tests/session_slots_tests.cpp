@@ -10,11 +10,13 @@ namespace {
 using ragon::fork_admit;
 using ragon::ForkAdmit;
 using ragon::ForkQuery;
+using ragon::key_protects;
 using ragon::kForkYieldSeconds;
 using ragon::lru_slot;
 using ragon::new_session_slot;
 using ragon::protect_lift_due;
 using ragon::SlotState;
+using ragon::thread_session_key;
 
 int failures = 0;
 
@@ -92,6 +94,21 @@ ForkQuery fq(int source, int continues, bool owner, bool other_key, double waite
   return q;
 }
 
+void thread_keys() {
+  // A thread-id key binds a session to its thread but protects nothing; a prompt_cache_key protects.
+  expect(thread_session_key("").empty(), "no header: no key");
+  expect(thread_session_key("t1") != "t1", "a thread key never equals a body key of the same text");
+  expect(!key_protects(thread_session_key("t1")), "a thread key does not protect");
+  expect(key_protects("t1"), "a prompt_cache_key protects");
+  expect(!key_protects(""), "no key does not protect");
+  // Two owned slots, the older one bound by a thread id and idle 5 s inside a 30 s window: a new session takes it,
+  // as it would take a keyless one.
+  std::vector<SlotState> slots(2);
+  slots[0] = {true, key_protects(thread_session_key("a")), 5};
+  slots[1] = {true, key_protects("b"), 1};
+  expect(lru_slot(slots, 30, {}) == 0, "a thread-keyed slot is not protected");
+}
+
 void fork_admission() {
   using A = ForkAdmit;
   // One slot: nothing to fork into, everything continues as before.
@@ -127,6 +144,7 @@ int main() {
   least_recently_used();
   protection();
   lifting();
+  thread_keys();
   fork_admission();
   if (failures == 0) std::printf("session slot tests: all passed\n");
   return failures == 0 ? 0 : 1;

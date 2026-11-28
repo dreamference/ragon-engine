@@ -2,6 +2,7 @@
 # Run against a server with the page pool (the default; not --kv-flat) and at least eight sessions; a smaller one still answers (forks queue).
 
 import threading
+import time
 
 import pytest
 
@@ -197,3 +198,23 @@ def test_other_threads_that_share_a_session_prefix_fork_it(server):
     again = server.post("/v1/completions", {"prompt": ids + [7300, 7301], "max_tokens": 4, "temperature": 0},
                         headers={"thread-id": "fork-parent"})
     assert again["usage"]["prompt_tokens_details"]["cached_tokens"] >= len(ids)
+
+
+def test_thread_ids_bind_sessions_without_protecting_them(server):
+    """TRUE_FORK: a thread-id header binds a session to its thread for fork admission, but only a prompt_cache_key
+    protects a session from eviction. With every slot taken by a thread idle well inside the protection window, a
+    new thread's request takes a slot at once instead of waiting the window out."""
+    status, models = server.request("/v1/models")
+    if "session-fork" not in (models["data"][0].get("features") or []):
+        pytest.skip("the server has no fork admission (no 'session-fork' feature in /v1/models)")
+    sessions = resident_sessions(server)
+    evict(server)
+    for i in range(sessions):
+        r = server.post("/v1/completions", {"prompt": [9000 + 97 * i + j for j in range(64)], "max_tokens": 1,
+                                            "temperature": 0}, headers={"thread-id": f"bind-{i}"})
+        assert r["choices"][0]["finish_reason"]
+    start = time.monotonic()
+    r = server.post("/v1/completions", {"prompt": [5000 + j for j in range(64)], "max_tokens": 1, "temperature": 0},
+                    headers={"thread-id": "bind-new"})
+    assert r["choices"][0]["finish_reason"]
+    assert time.monotonic() - start < 10, "a new thread waited behind sessions bound only by thread ids"

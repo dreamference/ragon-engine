@@ -796,7 +796,7 @@ std::vector<SlotState> Engine::slot_states() const {
   for (size_t i = 0; i < sessions_.size(); ++i) {
     const Session& s = sessions_[i];
     out[i].owned = s.owned;
-    out[i].keyed = !s.key.empty();
+    out[i].keyed = key_protects(s.key);
     out[i].idle_s = std::chrono::duration<double>(now - s.last_used).count();
   }
   return out;
