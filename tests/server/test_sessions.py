@@ -53,11 +53,15 @@ def cached(resp):
 
 def test_pool_gauge_counts_every_session(server):
     """The harness divides sglang:max_total_num_tokens by its per-task budget (API §6) to decide how many
-    tasks it runs at once. Check: the pool is the resident sessions times the context, 131,072 with the
+    tasks it runs at once. Check: the pool is the resident sessions times the context (with paged KV at most the page pool's
+    positions), 131,072 with the
     production flags (two sessions at 65,536), so the harness admits two tasks."""
     m = metrics(server)
     assert m["ragon:sessions"] >= 2, m
-    assert m["sglang:max_total_num_tokens"] == m["ragon:sessions"] * server.max_model_len, m
+    pool = m["ragon:sessions"] * server.max_model_len
+    if "ragon:kv_pages_total" in m:  # paged KV: the positions the page pool holds, when that is fewer
+        pool = min(pool, m["ragon:kv_pages_total"] * 64)
+    assert m["sglang:max_total_num_tokens"] == pool, m
     if server.max_model_len == 65536 and m["ragon:sessions"] == 2:
         assert m["sglang:max_total_num_tokens"] == 131072
         assert int(m["sglang:max_total_num_tokens"]) // 49152 == 2  # the harness's per-task budget
