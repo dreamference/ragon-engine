@@ -9,6 +9,7 @@
 #      sglang-n, fanout-n   the same servers driven with one request of n=k (run.py --arm n), no retention step
 #      <ragon arm>-t        that arm's server, and instead of the bench the engine's server tests against it:
 #                  $PYTEST ("python3 -m pytest") $TESTS_DIR/test_regressions.py test_fanout.py test_sessions.py, log $OUT/<arm>-t.pytest.log
+#                  then, with $CLIENT_BIN set, client.sh (the real client's thread fork), log $OUT/<arm>-t.client.log
 #      ckl         fix arm: paged, sessions/batch $FIX_SESSIONS, --checkpoint-limit $CKPT_LIMIT (prefix checkpoints and the
 #                  branch point kept past 32768); needs $RAGON_BIN, a ragon-serve with that flag, mounted over the image's
 #                  (exact probe at 8000 and 100000)
@@ -103,7 +104,12 @@ echo "$(date -u +%T) $ARM up after $(( $(date +%s) - T0 )) s; $(docker logs "$NA
 if [ $TESTS = 1 ]; then
   RAGON_SERVE_URL="http://127.0.0.1:$PORT" ${PYTEST:-python3 -m pytest} -q -rfE "$TESTS_DIR/test_regressions.py" \
     "$TESTS_DIR/test_fanout.py" "$TESTS_DIR/test_sessions.py" > "$OUT/$TAG.pytest.log" 2>&1
-  echo "$(date -u +%T) $TAG pytest exit $?; $(tail -1 "$OUT/$TAG.pytest.log")"; exit 0
+  echo "$(date -u +%T) $TAG pytest exit $?; $(tail -1 "$OUT/$TAG.pytest.log")"
+  if [ -n "${CLIENT_BIN:-}" ]; then  # the real client's thread fork (client.sh), after the tests
+    bash "$HERE/client.sh" "http://127.0.0.1:$PORT" "$OUT/$TAG"
+    echo "$(date -u +%T) $TAG client: $(grep -m1 '^forks done' "$OUT/$TAG.client.log")"
+  fi
+  exit 0
 fi
 [ "${EXACT_ONLY:-0}" = 1 ] && BENCH=0  # re-run of an arm whose window ended before its exact probe
 if [ $BENCH = 1 ]; then
