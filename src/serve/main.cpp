@@ -126,6 +126,10 @@
 //
 // With --draft, requests decode speculatively with the DFlash2 drafter (requests that set penalties
 // decode plainly). GET /metrics exports SGLang's counter names, so M0's replay harness reads them as is.
+#if RAGON_MINI_HTTP
+// Builds without proxygen (the HIP engine on Windows): the same API subset over the built-in HTTP front.
+#include "serve/mini_http.hpp"
+#else
 #include <folly/SocketAddress.h>
 #include <folly/init/Init.h>
 #include <folly/io/IOBufQueue.h>
@@ -135,6 +139,7 @@
 #include <proxygen/httpserver/RequestHandler.h>
 #include <proxygen/httpserver/RequestHandlerFactory.h>
 #include <proxygen/httpserver/ResponseBuilder.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -2541,7 +2546,11 @@ int main(int argc, char** argv) try {
   int sparse_head_dynamic = 16384;
   int sparse_head_batch = ragon::EngineOptions{}.sparse_head_batch;  // eng-fanout-policy
   bool draft_off_wide = false;                                  // eng-fanout-policy
+#if defined(RAGON_BACKEND_HIP)
+  std::string vision = "off", jpeg = "gpu";  // the HIP build has no vision tower yet (backend/hip/w1_stubs.cpp)
+#else
   std::string vision = "on", jpeg = "gpu";  // images (VISION §20.3)
+#endif
   long vision_max_pixels = 16777216;
   int vision_cache_mb = 512;
   // LoRA adapters (LORA §4): the library, the adapters loaded at start (name=dir, each dir one name in the library),
