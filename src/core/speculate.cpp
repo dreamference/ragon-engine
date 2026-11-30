@@ -48,6 +48,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "core/load_profile.hpp"
 #include "backend/trace.hpp"
 
 #include "core/engine.hpp"
@@ -404,6 +405,7 @@ void Engine::alloc_sparse_head() {
   auto put = [&](const TensorView& t) {
     uint8_t* d = alloc<uint8_t>(t.bytes);
     check(gpu::memcpy_sync(d, t.data, t.bytes, gpu::kH2D), "sparse head upload");
+    loadprof::record("sparse head", d, t.bytes);
     return d;
   };
   sh_us_ = reinterpret_cast<gpu::bf16*>(put(us));
