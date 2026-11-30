@@ -46,6 +46,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <fstream>
 #include <functional>
 #include <memory>
@@ -275,7 +276,9 @@ class Engine {
   }
 
   int pick(const std::vector<int>& out, const SamplingParams& sp, std::mt19937_64& rng) {
-    const float* lg = m_.logits();
+    return pick(m_.logits(), out, sp, rng);
+  }
+  int pick(const float* lg, const std::vector<int>& out, const SamplingParams& sp, std::mt19937_64& rng) {
     const int V = m_.vocab();
     if (sp.temperature <= 0.f && sp.presence_penalty == 0.f && sp.repetition_penalty == 1.f) {
       int best = -1;
@@ -565,13 +568,19 @@ class Engine {
       host_loop = true;
     }
     if (host_loop) {
+      // batched decode (rows_): this step joins the other requests' steps in one forward (step_rows)
+      const std::function<int(const float*)> pick_row = [&](const float* lg) { return pick(lg, out, spm, rng); };
       while (accept(t)) {
-        yield(ts);
         const uint32_t u = uint32_t(t);
-        m_.forward(&u, 1, int(fed_.size()), false);
+        if (rows_) {
+          t = step_rows(ts, u, int(fed_.size()), pick_row);
+        } else {
+          yield(ts);
+          m_.forward(&u, 1, int(fed_.size()), false);
+          t = pick(out, spm, rng);
+        }
         fed_.push_back(u);
         ++steps;
-        t = pick(out, spm, rng);
       }
     }
     const double decode_s = now_s() - td;
@@ -594,6 +603,13 @@ class Engine {
                  j.route.c_str(), P, reuse, P - int(reuse), prefill_s, prefill_s > 0 ? (P - reuse) / prefill_s : 0.0,
                  produced, reasoning, steps, spec_note, decode_s, produced > 0 ? produced / decode_s : 0.0,
                  finish.c_str(), ts, how, copy_note(copy_s).c_str());
+    if (idlog_) {  // RAGON_METAL_SERVE_IDLOG=1: the produced ids, for comparing a request's tokens across runs
+      std::string l = "[" + j.route + "] prompt " + std::to_string(P) + " rows steps";
+      for (int r = 0; r < Model::kMaxRows; ++r) l += " " + std::to_string(rows_steps_[r]);
+      l += " ids " + std::to_string(out.size()) + ":";
+      for (size_t i = 0; i < out.size(); ++i) l += (i ? "," : " ") + std::to_string(out[i]);
+      std::fprintf(stderr, "%s\n", l.c_str());
+    }
     std::fflush(stderr);
     j.sink.done(finish, P, produced, int(reuse), reasoning);
   }
@@ -619,6 +635,79 @@ class Engine {
     }
   }
   static constexpr double kFeedHold = 0.5;
+  // Batched decode (eng-llama-gap-batched-streams): a request's decode step registers its row (slot, input id,
+  // position, pick) and passes the turn on; whoever takes the turn with its own row still pending runs every
+  // pending row (up to Model::kMaxRows) as one forward (Model::forward_rows: each row bit-equal to its one-row step)
+  // and picks each row's next id with that row's sampler; the others find their row done when their turn comes.
+  // The pick runs on the leader's thread while the row's owner waits for its turn, so the owner's sampler state is
+  // never touched by two threads at once. Prefill keeps the turn policy above. Off with a drafter (forward_rows
+  // needs the plain target) and with RAGON_METAL_SERVE_ROWS=0.
+  struct RowStep {
+    int slot;
+    uint32_t id;
+    int pos;
+    const std::function<int(const float*)>* pick;
+    bool done = false;
+    int out = -1;
+    std::exception_ptr err;
+  };
+  int step_rows(int ts, uint32_t id, int pos, const std::function<int(const float*)>& pick) {
+    RowStep me{ts, id, pos, &pick};
+    {
+      std::lock_guard<std::mutex> l(rm_);
+      rows_wait_.push_back(&me);
+    }
+    yield(ts);  // the requests ahead in the queue take their turns (a waiting step may take this row with it)
+    std::vector<RowStep*> b;
+    {
+      std::lock_guard<std::mutex> l(rm_);
+      if (!me.done) {
+        b.push_back(&me);
+        for (auto it = rows_wait_.begin(); it != rows_wait_.end();) {
+          if (*it != &me && int(b.size()) < Model::kMaxRows) b.push_back(*it);
+          if (*it == &me || b.back() == *it) it = rows_wait_.erase(it);
+          else ++it;
+        }
+      }
+    }
+    if (!b.empty()) run_rows(b);
+    cs_ = ts;
+    m_.use_slot(ts);
+    if (me.err) std::rethrow_exception(me.err);
+    return me.out;
+  }
+  void run_rows(const std::vector<RowStep*>& b) {
+    const int R = int(b.size());
+    uint32_t ids[Model::kMaxRows];
+    int slot[Model::kMaxRows], pos[Model::kMaxRows];
+    for (int r = 0; r < R; ++r) ids[r] = b[size_t(r)]->id, slot[r] = b[size_t(r)]->slot, pos[r] = b[size_t(r)]->pos;
+    try {
+      if (R == 1) {  // the one-row step as before
+        m_.use_slot(slot[0]);
+        m_.forward(ids, 1, pos[0], false);
+      } else {
+        m_.forward_rows(ids, slot, pos, R);
+      }
+      ++rows_steps_[size_t(R - 1)];
+      for (int r = 0; r < R; ++r) {
+        try {
+          b[size_t(r)]->out = (*b[size_t(r)]->pick)(m_.logits() + size_t(r) * size_t(m_.vocab()));
+        } catch (...) {
+          b[size_t(r)]->err = std::current_exception();
+        }
+      }
+    } catch (...) {
+      for (RowStep* x : b) x->err = std::current_exception();
+    }
+    std::lock_guard<std::mutex> l(rm_);
+    for (RowStep* x : b) x->done = true;
+  }
+  std::mutex rm_;
+  std::deque<RowStep*> rows_wait_;
+  long rows_steps_[Model::kMaxRows] = {};
+  const bool rows_ = !m_.has_draft() && m_.slots() > 1 &&
+                     !(std::getenv("RAGON_METAL_SERVE_ROWS") && std::atoi(std::getenv("RAGON_METAL_SERVE_ROWS")) == 0);
+  const bool idlog_ = std::getenv("RAGON_METAL_SERVE_IDLOG") && std::atoi(std::getenv("RAGON_METAL_SERVE_IDLOG")) != 0;
   // Turns on the model (eng-metal-sessions-2): each worker runs one request in its own slot and holds the model
   // while it encodes; the holder is the front of turns_ (first come, first served). A decode step ends with the slot
   // whole (spec_commit flushed, fed_ updated), so between steps the holder passes the model on when someone waits and

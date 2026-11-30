@@ -179,6 +179,90 @@ static int serve_stdio(Model& m, int ctx, int chunk) {
   return 0;
 }
 
+// --rows-check R: the batched decode (Model::forward_rows) against one-row forwards, bit for bit. R slots get
+// prompts of different lengths (the given prompts, else synthetic ids of 300 + 977 s tokens), a solo pass decodes
+// each slot alone (greedy, forward T = 1), a batched pass decodes rows 0 .. n-1 together for n = 1 .. R; every
+// row's logits must hash the same as the solo step's. Prints the ms a step of each.
+static uint64_t fnv(const float* p, size_t n) {
+  uint64_t h = 1469598103934665603ull;
+  const unsigned char* b = (const unsigned char*)p;
+  for (size_t i = 0; i < n * 4; ++i) h = (h ^ b[i]) * 1099511628211ull;
+  return h;
+}
+static uint32_t argmax(const float* p, int n) {
+  int b = 0;
+  for (int i = 1; i < n; ++i)
+    if (p[i] > p[b]) b = i;
+  return uint32_t(b);
+}
+static int rows_check_run(Model& m, int R, int steps, std::vector<std::vector<uint32_t>> prompts) {
+  R = std::min(R, Model::kMaxRows);
+  uint32_t lcg = 12345;
+  for (int s = int(prompts.size()); s < R; ++s) {
+    std::vector<uint32_t> p(size_t(300 + 977 * s));
+    for (auto& t : p) t = 1000 + ((lcg = lcg * 1664525u + 1013904223u) >> 8) % 100000u;
+    prompts.push_back(p);
+  }
+  m.slots_init(R, 0);
+  const int V = m.vocab();
+  auto start = [&](int s) {  // slot s from its prompt; returns its first id
+    m.use_slot(s);
+    m.reset();
+    m.prefill(prompts[size_t(s)].data(), int(prompts[size_t(s)].size()));
+    return argmax(m.logits(), V);
+  };
+  std::vector<std::vector<uint64_t>> ref(static_cast<size_t>(R));
+  std::vector<std::vector<uint32_t>> rid(static_cast<size_t>(R));
+  double solo_s = 0;
+  for (int s = 0; s < R; ++s) {
+    uint32_t id = start(s);
+    int pos = int(prompts[size_t(s)].size());
+    for (int k = 0; k < steps; ++k) {
+      const double t = now();
+      m.forward(&id, 1, pos++, false);
+      solo_s += now() - t;
+      ref[size_t(s)].push_back(fnv(m.logits(), size_t(V)));
+      rid[size_t(s)].push_back(id = argmax(m.logits(), V));
+    }
+  }
+  std::printf("solo: %.2f ms a step\n", 1e3 * solo_s / (R * steps));
+  int bad = 0;
+  for (int n = 1; n <= R; ++n) {
+    std::vector<uint32_t> ids(static_cast<size_t>(n));
+    std::vector<int> slot(static_cast<size_t>(n)), pos(static_cast<size_t>(n));
+    for (int r = 0; r < n; ++r) {
+      ids[size_t(r)] = start(r);
+      slot[size_t(r)] = r;
+      pos[size_t(r)] = int(prompts[size_t(r)].size());
+    }
+    m.use_slot(0);
+    double p0[5];
+    std::copy(m.prof, m.prof + 5, p0);
+    double ts = 0;
+    int diff = 0;
+    for (int k = 0; k < steps; ++k) {
+      const double t = now();
+      m.forward_rows(ids.data(), slot.data(), pos.data(), n);
+      ts += now() - t;
+      for (int r = 0; r < n; ++r) {
+        const float* lr = m.logits() + size_t(r) * V;
+        if (fnv(lr, size_t(V)) != ref[size_t(r)][size_t(k)]) ++diff;
+        ids[size_t(r)] = argmax(lr, V);
+        if (ids[size_t(r)] != rid[size_t(r)][size_t(k)]) ++diff;
+        ++pos[size_t(r)];
+      }
+    }
+    bad += diff;
+    std::printf("rows %d: %.2f ms a step, %d mismatches", n, 1e3 * ts / steps, diff);
+    if (std::getenv("RAGON_METAL_PROF"))
+      std::printf(" (attention %.2f, GDN %.2f, MLP %.2f, head %.2f ms)", 1e3 * (m.prof[0] - p0[0]) / steps,
+                  1e3 * (m.prof[1] - p0[1]) / steps, 1e3 * (m.prof[2] - p0[2]) / steps, 1e3 * (m.prof[3] - p0[3]) / steps);
+    std::printf("\n");
+  }
+  std::printf("%s\n", bad ? "ROWS FAIL" : "ROWS OK");
+  return bad ? 1 : 0;
+}
+
 int main(int argc, char** argv) {
   @autoreleasepool {
     std::string model, prompts_file, check_file, greedy_out, dump_dir, teacher_file;
@@ -186,6 +270,7 @@ int main(int argc, char** argv) {
     int max_tokens = 256, ctx = 40960, chunk = 128, teacher_chunk = 0, spec_block = 0;
     std::string draft_dir, sparse_head_dir;
     bool step_curve = false;
+    int rows_check = 0, rows_steps = 16;
     bool ban_eos = false, stdio = false;
     for (int i = 1; i < argc; ++i) {
       std::string a = argv[i];
@@ -210,6 +295,8 @@ int main(int argc, char** argv) {
       else if (a == "--ban-eos") ban_eos = true;
       else if (a == "--stdio") stdio = true;
       else if (a == "--step-curve") step_curve = true;
+      else if (a == "--rows-check") rows_check = std::stoi(next());
+      else if (a == "--rows-steps") rows_steps = std::stoi(next());
       else if (a == "--draft") draft_dir = next();
       else if (a == "--sparse-head-dir") sparse_head_dir = next();
       else if (a == "--spec-block") spec_block = std::stoi(next());
@@ -224,7 +311,7 @@ int main(int argc, char** argv) {
       while (std::getline(f, line))
         if (!line.empty()) prompts.push_back(parse_ids(line));
     }
-    if (model.empty() || (prompts.empty() && !stdio)) {
+    if (model.empty() || (prompts.empty() && !stdio && !rows_check)) {
       std::fprintf(stderr, "usage: ragon-metal-run --model DIR (--prompts-ids FILE | --prompt-ids IDS) ...\n");
       return 2;
     }
@@ -241,6 +328,7 @@ int main(int argc, char** argv) {
     if (!draft_dir.empty() && spec_block == 0) spec_block = m.draft_block();
     std::fprintf(stderr, "loaded in %.1f s\n", now() - t0);
     if (stdio) return serve_stdio(m, ctx, chunk);
+    if (rows_check) return rows_check_run(m, rows_check, rows_steps, prompts);
 
     if (!dump_dir.empty()) {
       [[NSFileManager defaultManager] createDirectoryAtPath:[NSString stringWithUTF8String:dump_dir.c_str()]

@@ -59,6 +59,22 @@ struct GemvArgs {
 inline void fold_scale(thread float* acc, device const float* part, constant GemvArgs& a, uint lane, uint sg,
                        threadgroup float* tp) {
   if (!kFold) return;
+  if (kRows > 1) {  // forward_rows (a.rows <= 8 rows, one threadgroup row): row m's sums at part[m * npart], the
+                    // one-row arithmetic row by row
+    for (uint m = 0; m < kRows; ++m) {
+      if (m >= a.rows) break;
+      float ss = 0;
+      for (uint i = sg * 32 + lane; i < a.npart; i += 256) ss += part[m * a.npart + i];
+      ss = simd_sum(ss);
+      if (m) threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (lane == 0) tp[sg] = ss;
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      float t = 0;
+      for (uint i = 0; i < 8; ++i) t += tp[i];
+      acc[m] *= rsqrt(t / float(a.K) + a.eps);
+    }
+    return;
+  }
   float ss = 0;
   for (uint i = sg * 32 + lane; i < a.npart; i += 256) ss += part[i];
   ss = simd_sum(ss);
@@ -72,6 +88,27 @@ inline void fold_scale(thread float* acc, device const float* part, constant Gem
 inline void gemv_store(device float* y, constant GemvArgs& a, uint rows, uint n, thread float* acc, float unscale,
                        uint lane, threadgroup float* tp = nullptr, device const float* nw = nullptr,
                        device float* xw = nullptr, device float* po = nullptr, uint sg = 0, uint tgx = 0) {
+  if (kRows > 1 && kFoldOut) {  // forward_rows: row m's xw at xw[m * N], its sums at po[m * N / 8]
+    for (uint m = 0; m < kRows; ++m) {
+      if (m >= rows) break;
+      const float r = simd_sum(acc[m]) * a.scale * unscale;
+      if (m) threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (lane == 0) {
+        device float* p = y + (ulong)m * a.ldy + n;
+        const float v = a.add ? *p + r : r;
+        *p = v;
+        xw[(ulong)m * a.N + n] = v * (1.0f + nw[n]);
+        tp[sg] = v * v;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (sg == 0 && lane == 0) {
+        float t = 0;
+        for (uint i = 0; i < 8; ++i) t += tp[i];
+        po[(ulong)m * (a.N / 8) + tgx] = t;
+      }
+    }
+    return;
+  }
   for (uint m = 0; m < kRows; ++m) {
     if (m >= rows) break;
     const float r = simd_sum(acc[m]) * a.scale * unscale;
@@ -215,6 +252,151 @@ kernel void gemv_q4(device const float* x [[buffer(0)]], device const uchar* w [
   }
   fold_scale(acc, fpart, a, lane, sg, ftp);
   gemv_store(y, a, rows, n, acc, 1.0f, lane, ftp, fnw, fxw, fpo, sg, tg.x);
+}
+
+// forward_rows: up to 8 activation rows from different slots. A threadgroup still covers 8 output rows (the fold's
+// partial sums keep the one-row layout), but each simdgroup takes kNo of them, so a lane reads its x slice once for
+// kNo weight rows. Per output and activation row the arithmetic is the one-row kernel's, in the same order, so each
+// row's result is bit-equal to gemv_nvfp4 / gemv_q4 with one row (ragon-metal-run --rows-check checks it).
+constant uint kNo = 2;            // output rows a simdgroup (model.mm kRowsNo)
+constant uint kNsg = 8 / kNo;     // simdgroups a threadgroup
+
+inline half2 fp4h2(uint v) {
+  uint h = ((v & 0x7u) << 9) | ((v & 0x8u) << 12) | ((v & 0x70u) << 21) | ((v & 0x80u) << 24);
+  return as_type<half2>(h);
+}
+
+// The one-row fold_scale's reduction (8 simdgroups of 32 lanes over npart) replayed by kNsg simdgroups.
+inline void fold_scale_r(thread float (*acc)[8], device const float* part, constant GemvArgs& a, uint lane, uint sg,
+                         threadgroup float* tp) {
+  if (!kFold) return;
+  for (uint m = 0; m < kRows; ++m) {  // kRows: the row cap the host picked (2, 4 or 8)
+    if (m >= a.rows) break;
+    for (uint j = 0; j < kNo; ++j) {
+      const uint vs = sg * kNo + j;
+      float ss = 0;
+      for (uint i = vs * 32 + lane; i < a.npart; i += 256) ss += part[m * a.npart + i];
+      ss = simd_sum(ss);
+      if (lane == 0) tp[vs] = ss;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float t = 0;
+    for (uint i = 0; i < 8; ++i) t += tp[i];
+    const float f = rsqrt(t / float(a.K) + a.eps);
+    for (uint j = 0; j < kNo; ++j) acc[j][m] *= f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+
+inline void gemv_store_r(device float* y, constant GemvArgs& a, uint n0, thread float (*acc)[8], float unscale,
+                         uint lane, uint sg, uint tgx, threadgroup float* tp, device const float* nw,
+                         device float* xw, device float* po) {
+  for (uint m = 0; m < kRows; ++m) {  // kRows: the row cap the host picked (2, 4 or 8)
+    if (m >= a.rows) break;
+    for (uint j = 0; j < kNo; ++j) {
+      const uint n = n0 + j;
+      const float r = simd_sum(acc[j][m]) * a.scale * unscale;
+      if (lane == 0) {
+        device float* p = y + (ulong)m * a.ldy + n;
+        const float v = a.add ? *p + r : r;
+        *p = v;
+        if (kFoldOut) {
+          xw[(ulong)m * a.N + n] = v * (1.0f + nw[n]);
+          tp[sg * kNo + j] = v * v;
+        }
+      }
+    }
+    if (kFoldOut) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (sg == 0 && lane == 0) {
+        float t = 0;
+        for (uint i = 0; i < 8; ++i) t += tp[i];
+        po[(ulong)m * (a.N / 8) + tgx] = t;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+}
+
+kernel void gemv_nvfp4_r(device const float* x [[buffer(0)]], device const uchar* w [[buffer(1)]],
+                         device const uchar* sc [[buffer(2)]], device float* y [[buffer(3)]],
+                         constant GemvArgs& a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+                         uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                         FOLD_ARGS) {
+  threadgroup float ftp[8];
+  const uint n0 = tg.x * 8 + sg * kNo;  // N is a multiple of 8 (the host checks)
+  const uint rows = a.rows;
+  float acc[kNo][8];
+  for (uint j = 0; j < kNo; ++j)
+    for (uint m = 0; m < kRows; ++m) acc[j][m] = 0;
+  const uint steps = a.K / 32;
+  for (uint s = lane; s < steps; s += 32) {
+    half2 v[kNo][16];
+    float s0[kNo], s1[kNo];
+    for (uint j = 0; j < kNo; ++j) {
+      const uint4 q = ((device const uint4*)(w + (ulong)(n0 + j) * (a.K / 2)))[s];
+      const uint sv = ((device const ushort*)(sc + (ulong)(n0 + j) * (a.K / 16)))[s];
+      s0[j] = e4m3(sv & 0xFFu);
+      s1[j] = e4m3(sv >> 8);
+      for (uint i = 0; i < 4; ++i)
+        for (uint k = 0; k < 4; ++k) v[j][i * 4 + k] = fp4h2(q[i] >> (8 * k));
+    }
+    for (uint m = 0; m < kRows; ++m) {
+      if (m >= rows) break;
+      device const float4* xr = (device const float4*)(x + (ulong)m * a.ldx + s * 32);
+      float b0[kNo], b1[kNo];
+      for (uint j = 0; j < kNo; ++j) b0[j] = b1[j] = 0;
+      for (uint i = 0; i < 4; ++i) {
+        const float4 xa = xr[i];
+        const float4 xb = xr[i + 4];
+        for (uint j = 0; j < kNo; ++j) {
+          b0[j] += dot(float2(v[j][2 * i]), xa.xy) + dot(float2(v[j][2 * i + 1]), xa.zw);
+          b1[j] += dot(float2(v[j][8 + 2 * i]), xb.xy) + dot(float2(v[j][8 + 2 * i + 1]), xb.zw);
+        }
+      }
+      for (uint j = 0; j < kNo; ++j) acc[j][m] += s0[j] * b0[j] + s1[j] * b1[j];
+    }
+  }
+  fold_scale_r(acc, fpart, a, lane, sg, ftp);
+  gemv_store_r(y, a, n0, acc, kFp4Unscale, lane, sg, tg.x, ftp, fnw, fxw, fpo);
+}
+
+kernel void gemv_q4_r(device const float* x [[buffer(0)]], device const uchar* w [[buffer(1)]],
+                      device const uchar* sb [[buffer(2)]], device float* y [[buffer(3)]],
+                      constant GemvArgs& a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+                      uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                      FOLD_ARGS) {
+  threadgroup float ftp[8];
+  const uint n0 = tg.x * 8 + sg * kNo;
+  const uint rows = a.rows;
+  float acc[kNo][8];
+  for (uint j = 0; j < kNo; ++j)
+    for (uint m = 0; m < kRows; ++m) acc[j][m] = 0;
+  const uint steps = a.K / 32;
+  for (uint s = lane; s < steps; s += 32) {
+    half2 v[kNo][16];
+    float2 cb[kNo];
+    for (uint j = 0; j < kNo; ++j) {
+      const uint4 q = ((device const uint4*)(w + (ulong)(n0 + j) * (a.K / 2)))[s];
+      cb[j] = float2(((device const half2*)(sb + (ulong)(n0 + j) * (a.K / 64) * 4))[s >> 1]);
+      for (uint i = 0; i < 4; ++i)
+        for (uint k = 0; k < 4; ++k) v[j][i * 4 + k] = q4x2(q[i], k);
+    }
+    for (uint m = 0; m < kRows; ++m) {
+      if (m >= rows) break;
+      device const float4* xr = (device const float4*)(x + (ulong)m * a.ldx + s * 32);
+      float b[kNo], sx = 0;
+      for (uint j = 0; j < kNo; ++j) b[j] = 0;
+      for (uint i = 0; i < 8; ++i) {
+        const float4 xa = xr[i];
+        for (uint j = 0; j < kNo; ++j) b[j] += dot(float2(v[j][2 * i]), xa.xy) + dot(float2(v[j][2 * i + 1]), xa.zw);
+        sx += (xa.x + xa.y) + (xa.z + xa.w);
+      }
+      for (uint j = 0; j < kNo; ++j) acc[j][m] += cb[j].x * b[j] + cb[j].y * sx;
+    }
+  }
+  fold_scale_r(acc, fpart, a, lane, sg, ftp);
+  gemv_store_r(y, a, n0, acc, 1.0f, lane, sg, tg.x, ftp, fnw, fxw, fpo);
 }
 
 // Q4 [N][K] -> half [N][K] (raw units, without the per-tensor scale): one thread per 32 values.

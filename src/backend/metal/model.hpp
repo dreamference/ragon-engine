@@ -76,6 +76,8 @@ struct DraftLayer {
   Lin q, k, v, o, gate, up, down, attn_kproj, mlp_kproj;
 };
 
+struct AttnArgs;
+
 class Model {
  public:
   using Dump = std::function<void(const std::string& name, View v, std::vector<int64_t> shape)>;
@@ -93,6 +95,13 @@ class Model {
   // weights are dequantized once for all chunks. Same kernels on the same inputs as forward() chunk by chunk, so
   // the same results; RAGON_METAL_LAYER_MAJOR=0 runs the chunk loop instead. Leaves the last row's logits.
   void prefill(const uint32_t* ids, int P);
+  // Batched decode: one forward over R <= kMaxRows rows from R different slots, row r the token ids[r] of slot
+  // slot[r] at position pos[r]. The linear layers read each weight once for all rows (the 8-row GEMV); attention,
+  // the conv and the recurrence run each row on its own slot's state with the one-row chunking. Row r's logits
+  // (logits() + r * vocab()) equal those of use_slot(slot[r]) + forward(&ids[r], 1, pos[r]) bit for bit. Needs
+  // slots_init and no drafter; the current slot stays as it was.
+  static constexpr int kMaxRows = 8;
+  void forward_rows(const uint32_t* ids, const int* slot, const int* pos, int R);
   // Greedy decode without a CPU round trip a token: greedy_begin(id0, banned, n) puts the first id on the device;
   // each greedy_step(pos) encodes one token, picks the next id on the GPU (the largest logit outside banned, ties to
   // the lower id) into the device's id slot and commits without waiting, so the next step is encoded while this one
@@ -175,6 +184,9 @@ class Model {
   bool mm_fused(const Lin& l, int T) const { return !mm_old_ && use_mm(l, T); }
   bool use_mm(const Lin& l, int T) const;
   void attention_mm(Layer& L, int T, int pos0);
+  AttnArgs decode_attn_args(int T, int pos0, bool fused) const;
+  void attention_rows(Layer& L);  // forward_rows: rope, cache write and attention, each row on its slot
+  void gdn_rows(Layer& L);        // forward_rows: conv, gates and recurrence, each row on its slot
   id<MTLComputeCommandEncoder> pm_sync(id<MTLComputeCommandEncoder> e, int k);
   // next/T: when next takes the matmul path over these T tokens, the norm also writes out's half copy into xh_
   // (no x_half pass for it); out must be [T][ldo_t] with next.K == ldo_t.
@@ -286,6 +298,9 @@ class Model {
   std::vector<id<MTLCommandBuffer>> gcb_;  // the last command buffer of each greedy step
   std::vector<uint32_t> gban_;
   int gstep_ = 0;
+  int rn_ = 0;  // inside forward_rows: the row count, the rows' slots and positions
+  bool rows_multi_ = true;  // RAGON_METAL_ROWS_MULTI=0: forward_rows keeps one output row a simdgroup
+  const int *rs_ = nullptr, *rp_ = nullptr;
   bool greedy_ = false;  // inside greedy_step: forward() ends with the pick and a commit instead of a sync
   View ids_, h_, xn_, qkv_, zb_, ab_, bb_, core_, gated_, qg_, kb_, vb_, ob_, part_, gb_, ub_, logits_, cos_, sin_;
   // prefill matmul scratch: half weights, half activations, f32 product; attention Q, scores, probabilities
