@@ -380,7 +380,6 @@ class Engine {
   // MULTI_DRAFTER: the resident drafters, `general` first; a session names one by its index here.
   int drafters() const { return static_cast<int>(drafters_.size()); }
   const std::string& drafter_id(int i) const { return drafter_ids_.at(i); }
-  int session_drafter(int i) const { return sessions_.at(i).drafter; }
   bool can_speculate(const SamplingParams& p) const;
   // `row_logits`, when given, receives the raw logits each returned token was chosen from: one row of
   // config().vocab floats per returned token, in the same order (the verify's rows, which the
@@ -444,10 +443,6 @@ class Engine {
       s.shadow.clear();
     }
   }
-  void set_lookup(int mode, int min_match) {
-    opts_.lookup_mode = mode;
-    opts_.lookup_min_match = min_match;
-  }
   // The drafter-off guard's threshold and margin (EngineOptions::draft_off_below, draft_on_margin), every session's
   // guard reset; ragon-run --spec-check compares runs with and without it. A margin of -off_below or less makes every
   // probe switch the drafter back on and its next step switch it off again: the check's way through both switches.
@@ -467,7 +462,6 @@ class Engine {
       for (Session& s : sessions_) s.guard.release();
     guard_hold_ = hold;
   }
-  bool guard_held() const { return guard_hold_; }
   double draft_on_margin() const { return opts_.draft_on_margin; }
   int draft_block() const { return opts_.draft_block; }
   void set_draft_block(int b);
@@ -549,9 +543,8 @@ class Engine {
   // P4c: the pages freed once the listed sessions and, with `store`, the prefix KV store's nodes other than
   // `store_keep` let go of theirs (a page every one of whose references is among them).
   int kv_reclaimable(const std::vector<int>& sessions, bool store, const std::vector<int>& store_keep = {}) const;
-  // P4c: the pages evicting the whole prefix KV store frees, and the eviction of its least recently used leaf other
-  // than the nodes in `keep` (the pool's first reclaim, before idle sessions); false when no such leaf is left.
-  int kv_store_pages() const;
+  // P4c: the eviction of the prefix KV store's least recently used leaf other than the nodes in `keep` (the pool's
+  // first reclaim, before idle sessions); false when no such leaf is left.
   bool kv_store_evict(const std::vector<int>& keep = {});
   // P4c: where an admission's prompt resumes from, for the scheduler's reclaim (serve/kv_policy.hpp kv_reclaim): the
   // session whose pages it maps (-1 for none, or the session's own), the prefix KV store nodes whose pages it maps
