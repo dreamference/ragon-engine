@@ -131,6 +131,10 @@ target_link_libraries(ragon-paged-tests PRIVATE ragon_core)
 # The paged-attention microbenchmark (bench/micro/paged_attn_bench.cu): flat against paged KV at the engine's geometry.
 add_executable(ragon-paged-attn-bench bench/micro/paged_attn_bench.cu)
 target_link_libraries(ragon-paged-attn-bench PRIVATE ragon_core)
+# The admission microbenchmark (bench/micro/admission_bench.cpp): plan_resume's host work for 10 sessions of 128K plus
+# 50 parked paths in the prefix store (automatic prefix sharing, target under 2 ms). Not a test.
+add_executable(ragon-admission-bench bench/micro/admission_bench.cpp)
+target_link_libraries(ragon-admission-bench PRIVATE ragon_core)
 add_test(NAME paged COMMAND ragon-paged-tests)
 add_test(NAME paged_head_major COMMAND ragon-paged-tests head-major)
 add_executable(ragon-kvq8-tests tests/kvq8_tests.cu)
@@ -182,6 +186,11 @@ add_test(NAME prefix_kv COMMAND ragon-prefix-kv-tests)
 add_executable(ragon-kv-share-stress-tests tests/kv_share_stress_tests.cpp)
 target_link_libraries(ragon-kv-share-stress-tests PRIVATE ragon_core)
 add_test(NAME kv_share_stress COMMAND ragon-kv-share-stress-tests)
+# host only: the auto-prefix /metrics names, and the audit feeding its violations counter (kv_pool.cpp compiled in,
+# no CUDA library)
+add_executable(ragon-prefix-metrics-tests tests/prefix_metrics_tests.cpp src/core/kv_pool.cpp)
+target_include_directories(ragon-prefix-metrics-tests PRIVATE src)
+add_test(NAME prefix_metrics COMMAND ragon-prefix-metrics-tests)
 add_executable(ragon-lora-tests tests/lora_tests.cpp)
 target_link_libraries(ragon-lora-tests PRIVATE ragon_core)
 add_test(NAME lora COMMAND ragon-lora-tests)
