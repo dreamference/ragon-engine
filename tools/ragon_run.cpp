@@ -1564,7 +1564,10 @@ int main(int argc, char** argv) {
         // else the least recently used).
         int si = engine.match_session(prompts[i], "");
         const bool fresh_session = si < 0;
-        if (fresh_session) si = engine.free_session(0.0, {});
+        if (fresh_session) {
+          si = engine.free_session(0.0, {});
+          if (si >= 0) engine.hand_out(si);  // R3 (--auto-prefix): its conversation parked before the pages are planned
+        }
         // P4b: a short pool takes idle sessions' pages, least recently used first (P4c: the prefix KV store's first).
         auto make_room = [&](const std::function<bool()>& short_of_pages) {
           if (!engine.kv_paged()) return;

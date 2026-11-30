@@ -620,8 +620,22 @@ class Engine {
   // The pool pages fork_session(from) takes on session `to` (0 with flat slots).
   int kv_fork_need(int from, int to, const KvGone* gone = nullptr) const;
   // Session i's pages released and the session emptied (an idle conversation evicted for the pool's sake: its next
-  // turn prefills from scratch or from the prefix KV store). The slot becomes free for a new session.
-  void kv_evict(int session);
+  // turn prefills from scratch or from the prefix KV store). The slot becomes free for a new session. With auto prefix
+  // and `park` (R3, the auto-prefix design §2.4: core/session_park.hpp), a conversation with a valid snap is parked in
+  // the store first (its prefix with the snap as its end rung) and its next turn reattaches there; only the pages past
+  // the snap free at once. The rungs a cancelled prefill held go back either way (F6). Returns whether it parked.
+  bool kv_evict(int session, bool park = true);
+  // R3: slot `session` is about to be handed to a new conversation (free_session's slot reuse; activate_session with
+  // `fresh` calls it too). With auto prefix its conversation is parked as kv_evict parks it, so a scheduler calls this
+  // before it plans the admission's pages (the store then holds them). Otherwise the slot keeps its pages as before.
+  // The rungs a cancelled prefill held go back either way (F6). Returns whether it parked.
+  bool hand_out(int session);
+  bool auto_prefix() const { return auto_prefix_; }
+  // R3 counters: conversations parked (by kv_evict or hand_out), resumes at a parked end rung, and the prompt tokens
+  // those resumes prefilled again (the decode tail and the new turn).
+  long kv_parks() const { return kv_parks_; }
+  long kv_reattaches() const { return kv_reattaches_; }
+  long kv_reattach_reprefill_tokens() const { return kv_reattach_reprefill_; }
   // The least recently used session that maps pages and is not in `busy` (running a request), or -1: what kv_evict
   // reclaims first. Protection (free_session's protect_seconds) does not count here: the pool's need overrides it.
   int kv_lru_idle(const std::vector<bool>& busy) const;
@@ -694,6 +708,9 @@ class Engine {
   // P4b: the pool's bookkeeping (core/kv_pool.hpp), with kv_pages.
   std::unique_ptr<KvPool> kv_book_;
   long kv_evictions_ = 0;
+  long kv_parks_ = 0, kv_reattaches_ = 0, kv_reattach_reprefill_ = 0;  // R3
+  // kv_evict and hand_out: session_park::leave (parked when `park` and eligible), then the session emptied.
+  bool kv_leave(int session, bool park);
   // Deferred frees: an event recorded on each stream that may read a page (the main stream, the side prefill's stream,
   // the commit stream) at every release; retire() runs once all three have passed them. A later record on a stream
   // covers the earlier releases too, so one event per stream suffices.

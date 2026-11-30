@@ -25,6 +25,7 @@
 // Built and run under ASan and UBSan by scripts/host_sanitize_tests.sh; a plain build runs it as the ctest kv_share.
 #include "core/kv_pool.hpp"
 #include "core/prefix_kv.hpp"
+#include "core/session_park.hpp"
 #include "serve/kv_policy.hpp"
 
 #include <algorithm>
@@ -46,6 +47,7 @@ namespace {
 using ragon::KvAudit;
 using ragon::KvPool;
 using ragon::PrefixKvTree;
+namespace session_park = ragon::session_park;
 using ragon::serve::KvEvictNext;
 
 constexpr int PT = KvPool::kPageTokens;
@@ -97,6 +99,10 @@ struct Session {
   uint64_t scope = 0;
   long used = 0;
   int conv = -1;              // the conversation it runs, -1: none (free)
+  struct HeldRung {
+    void* buf = nullptr;
+  };
+  std::vector<HeldRung> held;  // F6: rung buffers a cancelled prefill reserved (the engine's Session::held_rungs)
   int valid() const { return static_cast<int>(tokens.size()); }
 };
 
@@ -112,6 +118,7 @@ struct Stats {
   long audits = 0, max_shared = 0;
   long state_drops = 0;  // R2 auto mode
   long reserve_attached = 0, reserve_aborts = 0;  // R4: rung states reserved before a pass
+  long cancelled = 0, held_released = 0, reattaches = 0;  // F6 and R3
 };
 
 // T6 from outside the tree, a pure function of the tree's view before one op (an insert or a park with its states),
@@ -372,6 +379,15 @@ class Sim {
       held.clear();
       ++st_.reserve_aborts;
     }
+    // F6: a prefill cancelled after it reserved its rungs: the buffers stay with the session (Session::held_rungs)
+    // until its next prefill, its eviction or the slot's hand-out takes them back; nothing is inserted.
+    if (!held.empty() && rng_() % 4 == 0) {
+      for (const auto& [p, b] : held) S.held.push_back({b});
+      ++st_.cancelled;
+      t6_end(before);
+      active_ = nullptr;
+      return;
+    }
     const std::vector<std::pair<int, int>> want = tree_->insert(S.tokens, q, cuts, epoch_, S.scope);
     int deepest = 0;
     for (const auto& [node, pos] : want) deepest = std::max(deepest, pos);
@@ -392,26 +408,8 @@ class Sim {
         tree_->add_state(node, epoch_, pos == deepest ? PrefixKvTree::StateKind::End : kinds[rng_() % 4]);
       }
     for (const auto& [p, b] : held) tree_->release_reserved(b);  // no node wanted it (it holds a state already)
-    if (tree_->reserved() != 0) fail("R4: a reserved state buffer outlived its pass");
+    if (tree_->reserved() != held_count()) fail("R4: a reserved state buffer outlived its pass");
     if (auto_) tree_->settle();
-    t6_end(before);
-    active_ = nullptr;
-  }
-  // R2 park: the end rung at the snap (the deepest aligned state), the session's states as cuts on the way.
-  void park(int s) {
-    Session& S = sessions_[s];
-    int snap = 0;
-    std::vector<int> cuts;
-    for (int p : S.states)
-      if (p > 0 && p <= S.valid() && p % kAlign == 0) {
-        cuts.push_back(p);
-        snap = std::max(snap, p);
-      }
-    if (snap == 0) return;
-    active_ = &S.table;
-    const std::vector<PrefixKvTree::View> before = t6_begin();
-    const PrefixKvTree::Parked pk = tree_->park(S.tokens, snap, cuts, epoch_, S.scope, s);
-    if (pk.node > 0) CHECK(tree_->tier(pk.node) <= 2, "park: the end rung is tier 2 or kept higher");
     t6_end(before);
     active_ = nullptr;
   }
@@ -449,15 +447,50 @@ class Sim {
           (victim < 0 || sessions_[s].used < sessions_[victim].used))
         victim = s;
     if (victim < 0) return false;
-    if (park && sessions_[victim].valid() > 0) {
+    if (!auto_ && park && sessions_[victim].valid() > 0) {  // R1: the prefix goes in by kv_insert
       ++st_.parks;
       ++epoch_;
-      if (auto_) this->park(victim);
-      else insert(sessions_[victim], sessions_[victim].valid());
+      insert(sessions_[victim], sessions_[victim].valid());
     }
-    free_session(victim);
+    if (auto_) {
+      ++epoch_;
+      if (leave(victim, park)) ++st_.parks;
+    } else {
+      free_session(victim);
+    }
     ++st_.session_evictions;
     return true;
+  }
+  int held_count() const {
+    int n = 0;
+    for (const Session& S : sessions_) n += static_cast<int>(S.held.size());
+    return n;
+  }
+  // R3 + F6: the session leaves its slot by the engine's sequence (session_park::leave): its held rung buffers back
+  // to the store, the prefix parked up to the snap (the deepest aligned state, the session's states as cuts) when
+  // `park`, then its pages released. True when parked.
+  bool leave(int s, bool park) {
+    Session& S = sessions_[s];
+    int snap = 0;
+    std::vector<int> cuts;
+    for (int p : S.states)
+      if (p > 0 && p <= S.valid() && p % kAlign == 0) {
+        cuts.push_back(p);
+        snap = std::max(snap, p);
+      }
+    const int others = held_count() - static_cast<int>(S.held.size());
+    st_.held_released += static_cast<long>(S.held.size());
+    active_ = &S.table;
+    const std::vector<PrefixKvTree::View> before = t6_begin();
+    const session_park::Left left = session_park::leave(
+        tree_.get(), auto_ && park, S.conv >= 0, S.tokens, snap, cuts, S.scope, s, epoch_, S.held,
+        [](void*) {}, [&] { free_session(s); });
+    t6_end(before);
+    active_ = nullptr;
+    if (left.parked) CHECK(tree_->tier(left.at.node) <= 2, "park: the end rung is tier 2 or kept higher");
+    CHECK(S.held.empty(), "F6: the leave left held rungs on the slot");
+    CHECK(tree_->reserved() == others, "F6: a cancelled prefill's reserved rungs outlived its session's eviction");
+    return left.parked;
   }
   bool tree_evict(const std::vector<int>& keep) {
     if (!tree_->evict_lru_leaf(keep)) return false;
@@ -571,6 +604,17 @@ class Sim {
     if (p.kind == 3) tree_->touch(p.m, epoch_);
     observe();
     Session& S = sessions_[s];
+    // begin_prefill's kv_release_rungs: a cancelled prefill's rungs go back before this one reserves its own.
+    for (const Session::HeldRung& h : S.held) tree_->release_reserved(h.buf);
+    st_.held_released += static_cast<long>(S.held.size());
+    S.held.clear();
+    // R3: a resume at an end rung is a reattach (a parked conversation, or one sharing its prefix, picked up there).
+    if (p.kind == 3)
+      for (const PrefixKvTree::Rung& r : tree_->rungs(p.m))
+        if (r.pos == p.reuse && r.kind == PrefixKvTree::StateKind::End) {
+          ++st_.reattaches;
+          break;
+        }
     S.conv = c;
     S.scope = scope;
     convs_[c].session = s;
@@ -688,7 +732,7 @@ class Sim {
     const std::vector<int> user = random_tokens(8 + static_cast<int>(rng_() % 160));
     prompt.insert(prompt.end(), user.begin(), user.end());
     if (static_cast<int>(prompt.size()) > PT * pages_ / 2) {  // too long for this pool: the conversation ends
-      if (convs_[c].session >= 0) free_session(convs_[c].session);
+      if (convs_[c].session >= 0) leave(convs_[c].session, false);
       convs_[c].history.clear();
       return;
     }
@@ -931,6 +975,57 @@ void negative_checks() {
     for (const auto& l : lists) holders.push_back(&l);
     CHECK(tp.audit(holders).ok(), "the tree's pages audit clean (the straddling pages counted per node)");
   }
+  {
+    // F6 and R3 through session_park::leave: a cancelled prefill's reserved rungs go back to the store on the
+    // session's eviction (the check the stress run makes would see them otherwise), and a conversation with a snap is
+    // parked with an end rung at the snap; without the switch, a snap or an owner it is dropped.
+    PrefixKvTree tree(1 << 20, 0, 64, o);
+    tree.set_auto(true);
+    std::vector<int> hist(200);
+    for (int i = 0; i < 200; ++i) hist[i] = 300 + i;
+    std::vector<KvPool::Copy> cp;
+    std::vector<int> own;
+    CHECK(tp.ensure(own, 0, 200, &cp), "ensure");
+    std::swap(table, own);
+    struct H {
+      void* buf;
+    };
+    auto reserve = [&] {
+      std::vector<H> held;
+      for (int k = 0; k < 2; ++k) held.push_back({tree.reserve_state(1, PrefixKvTree::StateKind::Candidate)});
+      CHECK(held[0].buf && held[1].buf && tree.reserved() == 2, "two rungs reserved");
+      return held;
+    };
+    std::vector<H> held = reserve();
+    const std::vector<H> forgotten = held;  // the bug F6 fixes: the slot drops its held rungs without giving them back
+    held.clear();
+    CHECK(tree.reserved() == 2, "F6: forgotten held rungs stay reserved (what the stress run's check catches)");
+    for (const H& h : forgotten) tree.release_reserved(h.buf);
+    held = reserve();
+    int copied = 0, released = 0;
+    session_park::Left l = session_park::leave(&tree, false, true, hist, 128, {}, 0, 0, 2, held,
+                                               [&](void*) { ++copied; }, [&] { ++released; });
+    CHECK(!l.parked && copied == 0 && released == 1 && held.empty() && tree.reserved() == 0,
+          "F6: auto prefix off, the leave still gives the held rungs back (and drops the conversation)");
+    held = reserve();
+    l = session_park::leave(&tree, true, true, hist, 0, {}, 0, 0, 2, held, [&](void*) { ++copied; },
+                            [&] { ++released; });
+    CHECK(!l.parked && tree.reserved() == 0 && released == 2, "R3: no snap, no park");
+    l = session_park::leave(&tree, true, false, hist, 128, {}, 0, 0, 2, held, [&](void*) { ++copied; },
+                            [&] { ++released; });
+    CHECK(!l.parked && released == 3, "R3: a slot no conversation owns is not parked");
+    CHECK(!session_park::eligible(true, true, 201, hist.size()), "R3: a snap past the history is not parked");
+    held = reserve();
+    l = session_park::leave(&tree, true, true, hist, 128, {}, 0, 0, 2, held, [&](void*) { ++copied; },
+                            [&] { ++released; });
+    CHECK(l.parked && copied == 1 && released == 4 && tree.reserved() == 0, "R3: parked at the snap, F6 rungs back");
+    const PrefixKvTree::Match m = tree.match(hist, 0);
+    bool end = false;
+    for (const PrefixKvTree::Rung& r : tree.rungs(m)) end |= r.pos == 128 && r.kind == PrefixKvTree::StateKind::End;
+    CHECK(end, "R3: the parked path ends in an end rung at the snap");
+    std::swap(table, own);
+    tp.truncate(own, 0);
+  }
   tp.truncate(table, 0);
 }
 
@@ -980,11 +1075,12 @@ int main() {
     const PrefixKvTree& t = sim.tree();
     std::printf("auto seed %llu: %d pages, %d sessions: %ld admits (tree %ld), %ld parks, %ld state drops (tiers "
                 "1-5: %ld %ld %ld %ld %ld), %ld trims (%ld tokens), %ld segment evictions, %ld reserved attached, %ld "
-                "reserving passes aborted, %ld audits: %s\n",
+                "reserving passes aborted, %ld cancelled prefills (%ld held rungs given back), %ld end-rung resumes, %ld "
+                "audits: %s\n",
                 static_cast<unsigned long long>(seed), sim.pages(), sim.sessions(), s.admits, s.tree, s.parks,
                 s.state_drops, t.state_drops(1), t.state_drops(2), t.state_drops(3), t.state_drops(4),
                 t.state_drops(5), t.tail_evictions(), t.tail_evicted_tokens(), s.leaf_evictions, s.reserve_attached,
-                s.reserve_aborts, s.audits,
+                s.reserve_aborts, s.cancelled, s.held_released, s.reattaches, s.audits,
                 failures == before ? "ok" : "FAILED");
   }
   if (failures) {

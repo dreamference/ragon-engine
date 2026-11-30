@@ -628,6 +628,10 @@ class Scheduler {
         s = new_session_slot(slots, protect_seconds_, waited, pinned, ahead, &lifted);
       }
       if (s < 0) continue;
+      // R3: a new session's slot is handed out first, so its conversation is parked (auto prefix) before the pages are
+      // planned: the store then holds them, and the plan may resume from them. (No queued job continues that
+      // conversation: those slots are pinned.)
+      if (fresh) eng.hand_out(s);
       if (eng.kv_paged() && eng.kv_admit_pages(queue_[j].prompt.size()) <= eng.kv_pages_total()) {
         // (A prompt whose pages the whole pool could never hold is admitted to be answered at once: start().)
         bool evicted = false;
@@ -829,6 +833,7 @@ class Scheduler {
       s = eng.free_session(protect_seconds_, pinned);
     }
     if (s < 0) return false;
+    eng.hand_out(s);  // R3: its conversation parked before the fork's pages are planned (auto prefix)
     if (eng.kv_paged()) {
       Engine::KvSource src;
       src.donor = from;
@@ -1294,17 +1299,23 @@ class Scheduler {
           const int s = eng.kv_lru_idle(busy);
           if (s < 0) return false;
           if (evicted) *evicted = true;
-          std::fprintf(stderr, "KV pool: idle session %d evicted (%d pages its own) for %d pages; %d free, %d pending\n",
-                       s, eng.kv_session_pages(s), need(), eng.kv_pages_free(), eng.kv_pages_pending());
-          eng.kv_evict(s);
-          std::lock_guard<std::mutex> m(ctx_.metrics.mu);
-          ctx_.metrics.kv_evictions += 1;
+          const int own = eng.kv_session_pages(s);
+          const bool parked = eng.kv_evict(s);  // R3: parked in the prefix KV store with auto prefix
+          std::fprintf(stderr, "KV pool: idle session %d %s (%d pages its own) for %d pages; %d free, %d pending\n", s,
+                       parked ? "parked" : "evicted", own, need(), eng.kv_pages_free(), eng.kv_pages_pending());
+          if (!parked) {  // a park is counted by ragon:session_parks_total
+            std::lock_guard<std::mutex> m(ctx_.metrics.mu);
+            ctx_.metrics.kv_evictions += 1;
+          }
           return true;
         };
       };
+      // One step: a store entry, else an idle session. A parked session's pages move to the store, so the store is
+      // looked at again after each (without auto prefix an eviction adds nothing to it: the order is as before).
+      auto either = [](KvEvictNext a, KvEvictNext b) -> KvEvictNext { return [a, b] { return a() || b(); }; };
       const std::vector<int> no_nodes;
-      const std::vector<KvEvictNext> kept_order = {store(src.store_path), session(excl_kept)};
-      const std::vector<KvEvictNext> source_order = {store(no_nodes), session(excl)};
+      const std::vector<KvEvictNext> kept_order = {either(store(src.store_path), session(excl_kept))};
+      const std::vector<KvEvictNext> source_order = {either(store(no_nodes), session(excl))};
       kv_reclaim(need, [&eng] { return eng.kv_pages_free() + eng.kv_pages_pending(); }, kept_order,
                  need_with(&gone_kept, false), kept.free + kept.pending + kept.idle, source_order,
                  need_with(&gone_all, true), all.free + all.pending + all.idle, running_.empty() && src.cold > 0);
@@ -1367,7 +1378,7 @@ class Scheduler {
                          "produced) ends at length\n", victim.job.session, victim.produced);
     victim.finish = "length";
     end(victim);
-    eng.kv_evict(victim.job.session);
+    eng.kv_evict(victim.job.session, false);  // the last resort frees its pages now: not parked
     {
       std::lock_guard<std::mutex> m(ctx_.metrics.mu);
       ctx_.metrics.kv_pool_exhausted += 1;
@@ -1401,6 +1412,9 @@ class Scheduler {
     std::lock_guard<std::mutex> m(ctx_.metrics.mu);
     ctx_.metrics.kv_pages_total = total;
     ctx_.metrics.kv_pages_free = free;
+    ctx_.metrics.prefix_share.session_parks = static_cast<double>(eng.kv_parks());  // R3
+    ctx_.metrics.prefix_share.session_reattaches = static_cast<double>(eng.kv_reattaches());
+    ctx_.metrics.prefix_share.reattach_reprefill_tokens = static_cast<double>(eng.kv_reattach_reprefill_tokens());
   }
 
   // One batched step of the requests in `batch` (speculative, or plain: batch_with), then each one's tokens emitted
@@ -1995,7 +2009,11 @@ class Handler : public proxygen::RequestHandler {
                     {"owned_by", "ragon-engine"}, {"root", ctx_.model_name},
                     {"max_model_len", ctx_.engine->max_context()}};
       // TRUE_FORK: requests that share an idle session's prefix start as a fork of it (no re-read of the prefix).
-      if (fork_admission_on()) model["features"] = json::array({"session-fork"});
+      json features = json::array();
+      if (fork_admission_on()) features.push_back("session-fork");
+      // R3: prompts resume from any conversation's stored prefix, and an evicted conversation is parked, not dropped.
+      if (ctx_.engine->auto_prefix()) features.push_back("auto-prefix");
+      if (!features.empty()) model["features"] = features;
       json data = json::array({model});
       if (ctx_.lora_lib) {  // each loaded adapter as base+name (LORA §4), after the base the launcher reads first
         std::lock_guard<std::mutex> l(ctx_.lora_mu);
@@ -2632,6 +2650,7 @@ int main(int argc, char** argv) try {
   std::string kv_fp8_scales;
   static_assert(ragon::serve::kAutoSessionsCap <= ragon::kernels::kMaxSeqs, "auto-size never picks more than a batch");
   bool kv_pages = true;  // the page pool by default (P4e, BATCHING §5.3); --kv-flat the flat slots
+  int auto_prefix = -1;  // R3: --auto-prefix 1, --no-auto-prefix 0, -1 the default (off for now)
   long kv_pool_mb = -1;  // P4b: -1, the pool from the memory plan
   bool plan_only = false;  // print the start plan as one JSON line and exit 0 before anything is allocated
   int attn_prefetch = 2, keepalive_seconds = 15, sessions = 0, batch = 0, contended = 256, side_prefill = 40, side_share = -1;
@@ -2688,6 +2707,8 @@ int main(int argc, char** argv) try {
     else if (a == "--prefix-checkpoints") checkpoints = std::stoi(next());
     else if (a == "--prefix-kv-mb") prefix_kv_mb = std::stoi(next());
     else if (a == "--prefix-rung-tokens") prefix_rung_tokens = std::stoi(next());
+    else if (a == "--auto-prefix") auto_prefix = 1;
+    else if (a == "--no-auto-prefix") auto_prefix = 0;
     else if (a == "--graphs") graphs = true;
     else if (a == "--pdl") pdl = true;
     else if (a == "--attn-bulk") attn_bulk = true;
@@ -2747,7 +2768,7 @@ int main(int argc, char** argv) try {
     }
   }
   if (model_dir.empty()) {
-    std::cerr << "usage: ragon-serve --model DIR [--host H] [--port P] [--served-model-name N] [--max-context N] [--draft DIR [--drafter ID=DIR ...] [--drafter-routes FILE] [--draft-block N] [--tree N] [--draft-off-below X] [--draft-off-wide 0|1] [--draft-head sparse|full [--sparse-head-dir DIR] [--sparse-head-dynamic N] [--sparse-head-batch N]]] [--pretokenizer production|checkpoint] [--prefix-checkpoints N] [--prefix-kv-mb N] [--prefix-rung-tokens N] [--keepalive-seconds N] [--sessions N] [--session-protect-seconds S] [--batch N] [--prefill-chunk-contended N] [--side-prefill N] [--side-share N] [--fair-pairing 1|0] [--decode-floor F|on] [--prefill-max-hold S] [--floor-side-chunk N] [--host-reserve-mb N] [--admit-reserve-mb N] [--auto-size 1|0] [--plan-only] [--draft-bf16] [--repetition-detection P,p,R,K|off] [--repetition-report incomplete|completed] [--kv-pool-mb N | --kv-flat] [--kv-audit N] [--fanout-plain-above N] [--fanout-gang-above N] [--fanout-default on|off] [--fanout-draft-block N] [--vision on|off] [--vision-max-pixels N] [--vision-cache-mb N] [--jpeg-decoder gpu|cpu] [--lora-library DIR [--lora-paths NAME=DIR,...] [--max-loras-per-batch N] [--max-loaded-loras N]] [--api-key KEY | --api-key-file F]\n";
+    std::cerr << "usage: ragon-serve --model DIR [--host H] [--port P] [--served-model-name N] [--max-context N] [--draft DIR [--drafter ID=DIR ...] [--drafter-routes FILE] [--draft-block N] [--tree N] [--draft-off-below X] [--draft-off-wide 0|1] [--draft-head sparse|full [--sparse-head-dir DIR] [--sparse-head-dynamic N] [--sparse-head-batch N]]] [--pretokenizer production|checkpoint] [--prefix-checkpoints N] [--prefix-kv-mb N] [--auto-prefix | --no-auto-prefix] [--prefix-rung-tokens N] [--keepalive-seconds N] [--sessions N] [--session-protect-seconds S] [--batch N] [--prefill-chunk-contended N] [--side-prefill N] [--side-share N] [--fair-pairing 1|0] [--decode-floor F|on] [--prefill-max-hold S] [--floor-side-chunk N] [--host-reserve-mb N] [--admit-reserve-mb N] [--auto-size 1|0] [--plan-only] [--draft-bf16] [--repetition-detection P,p,R,K|off] [--repetition-report incomplete|completed] [--kv-pool-mb N | --kv-flat] [--kv-audit N] [--fanout-plain-above N] [--fanout-gang-above N] [--fanout-default on|off] [--fanout-draft-block N] [--vision on|off] [--vision-max-pixels N] [--vision-cache-mb N] [--jpeg-decoder gpu|cpu] [--lora-library DIR [--lora-paths NAME=DIR,...] [--max-loras-per-batch N] [--max-loaded-loras N]] [--api-key KEY | --api-key-file F]\n";
     return 2;
   }
   for (auto [flag, v] : {std::pair<const char*, std::optional<int>>{"--sessions", sessions_arg},
@@ -2931,6 +2952,17 @@ int main(int argc, char** argv) try {
     std::cerr << "--kv-pool-mb needs the page pool, not --kv-flat or RAGON_KV_PAGES=0\n";
     return 2;
   }
+  // Automatic prefix sharing (R3, the auto-prefix design §2.10): off unless --auto-prefix (or RAGON_AUTO_PREFIX=1,
+  // which overrides both flags) until the identity and performance gates (R7, R8) pass; the design's default, on with
+  // the page pool, is one line here then. Off keeps the prefix KV store as before (no rungs past
+  // --prefix-checkpoints, no park, whole-session eviction). It needs the page pool (and a prefix KV store,
+  // --prefix-kv-mb > 0).
+  if (const char* e = std::getenv("RAGON_AUTO_PREFIX")) auto_prefix = std::atoi(e) != 0 ? 1 : 0;
+  if (auto_prefix == 1 && !kv_pages) {
+    std::cerr << "--auto-prefix needs the page pool, not --kv-flat or RAGON_KV_PAGES=0\n";
+    return 2;
+  }
+  opts.auto_prefix = auto_prefix == 1 && kv_pages;
   ragon::serve::MemoryPlan plan;  // the start's plan, which --plan-only reports
   {  // sizing and admission control at start (serve/admission.hpp; BATCHING §5.6), before anything is allocated
     namespace as = ragon::serve;

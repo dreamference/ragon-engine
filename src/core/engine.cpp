@@ -1,4 +1,5 @@
 #include "core/engine.hpp"
+#include "core/session_park.hpp"
 
 #include <cuda.h>
 #include <nvtx3/nvToolsExt.h>
@@ -845,6 +846,9 @@ bool Engine::activate_session(int i, const std::string& key, bool fresh, uint64_
   if (i < 0 || i >= static_cast<int>(sessions_.size())) throw std::runtime_error("no such session");
   if (drafter < 0 || drafter >= std::max(drafters(), 1)) throw std::runtime_error("activate_session: no such drafter");
   side_join();  // a side chunk's session, store entries and donor KV are complete before anything binds or copies
+  // R3: the slot's previous conversation is parked (auto prefix) before anything of it is cleared or rescoped; a
+  // scheduler that planned the admission's pages called hand_out already (then this does nothing).
+  if (fresh) hand_out(i);
   s_ = &sessions_[i];
   if (s_->scope != scope) {
     // P4c: another scope's history is never resumed from; its pages stay (begin_prefill rewrites, unshares or gives
@@ -1180,12 +1184,17 @@ void Engine::kv_release(Session& s, int n) {
   if (kv_book_->pending_pages() > pending) kv_record_release();
 }
 
-void Engine::kv_evict(int session) {
-  if (!kv_book_) return;
-  if (side_cur_ && side_cur_->session == session) throw std::logic_error("kv_evict: the session's chunk is in flight");
+bool Engine::kv_leave(int session, bool park) {
   Session& s = sessions_.at(session);
-  if (s.kv_ids.empty() && s.history.empty()) return;
-  kv_release(s, 0);
+  const bool parks =
+      park && session_park::eligible(auto_prefix_ && kv_tree_ && kv_book_, s.owned, s.snap_pos, s.history.size());
+  if (parks) side_join();  // the store's drops below may give out ranges a side chunk still reads
+  session_park::Left left;
+  kv_store_dropped([&] {
+    left = session_park::leave(
+        kv_tree_.get(), parks, s.owned, s.history, s.snap_pos, {}, s.scope, session, ++kv_epoch_, s.held_rungs,
+        [&](void* st) { copy_slot(state_view(st), s.snap); }, [&] { kv_release(s, 0); });
+  });
   s.history.clear();
   s.sh_dirty = true;
   s.prompt_len = 0;
@@ -1194,9 +1203,36 @@ void Engine::kv_evict(int session) {
   s.dkv_lo = 0;
   s.pos = 0;
   s.shadow.clear();
-  if (s.owned) ++kv_evictions_;
   s.owned = false;  // free_session hands the slot out first; match_session never binds an empty history
   s.key.clear();
+  if (left.parked) ++kv_parks_;
+  return left.parked;
+}
+
+bool Engine::kv_evict(int session, bool park) {
+  if (!kv_book_) return false;
+  if (side_cur_ && side_cur_->session == session) throw std::logic_error("kv_evict: the session's chunk is in flight");
+  Session& s = sessions_.at(session);
+  if (s.kv_ids.empty() && s.history.empty()) {
+    kv_release_rungs(s);  // F6: a cancelled prefill's rungs, even with nothing else to evict
+    return false;
+  }
+  const bool owned = s.owned;
+  const bool parked = kv_leave(session, park);
+  if (owned && !parked) ++kv_evictions_;
+  return parked;
+}
+
+bool Engine::hand_out(int session) {
+  if (session < 0 || session >= static_cast<int>(sessions_.size())) throw std::runtime_error("no such session");
+  if (side_cur_ && side_cur_->session == session) throw std::logic_error("hand_out: the session's chunk is in flight");
+  Session& s = sessions_[session];
+  kv_release_rungs(s);  // F6: a cancelled prefill's rungs do not pass to the slot's next conversation
+  if (!session_park::eligible(auto_prefix_ && kv_tree_ && kv_book_, s.owned, s.snap_pos, s.history.size()))
+    return false;  // as before: the slot keeps its pages (begin_prefill rewrites, unshares or gives them back)
+  const bool parked = kv_leave(session, true);
+  if (!parked) ++evictions_;  // no room for the end rung: dropped (activate_session no longer sees it owned)
+  return parked;
 }
 
 int Engine::kv_lru_idle(const std::vector<bool>& busy) const {
@@ -2592,6 +2628,14 @@ Engine::PrefillCursor Engine::begin_prefill(const std::vector<int>& prompt, bool
     for (Checkpoint& k : ckpts_)
       if (ckpt_match(k, prompt, prefix_hash, s_->scope)) k.used = cur.ckpt_epoch;
   if (from_kv) {  // the KV of [0, kv_reuse) out of the store, the state from the store or the checkpoint store
+    // R3: a resume at an end rung is a parked conversation's reattach (only park() makes End rungs).
+    if (auto_prefix_)
+      for (const PrefixKvTree::Rung& r : kv_tree_->rungs(kvm))
+        if (r.pos == kv_reuse && r.kind == PrefixKvTree::StateKind::End) {
+          ++kv_reattaches_;
+          kv_reattach_reprefill_ += L - kv_reuse;
+          break;
+        }
     kv_restore(kvm, kv_reuse);
     s_->history.assign(prompt.begin(), prompt.begin() + kv_reuse);
     s_->sh_dirty = true;    // the sparse head's context vocabulary is rebuilt from the new history (BACKLOG 19)
