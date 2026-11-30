@@ -335,6 +335,213 @@ void paged_tests() {
   }
 }
 
+// R2, auto mode: the drop order by tier, the trim of a leaf whose end state goes (T6), the floor a state's own tier
+// sets, park, reserved states, key-free hits and the leaf classes.
+int node_at(const ragon::PrefixKvTree& t, const std::vector<int>& p, int pos) {
+  const auto m = t.match(p);
+  for (const auto& v : t.view())
+    for (int k : m.path)
+      if (k == v.node && v.end == pos) return k;
+  return -1;
+}
+
+void auto_tests() {
+  using ragon::PrefixKvTree;
+  using K = PrefixKvTree::StateKind;
+  // Stores `p` to its last cut with a state of `kinds[i]` at cuts[i]; settle() after, as the engine does.
+  auto store = [](Paged& h, PrefixKvTree& t, const std::vector<int>& p, const std::vector<int>& cuts,
+                  const std::vector<K>& kinds, uint64_t epoch) {
+    h.run(p, {}, 0);
+    std::vector<void*> got;
+    t.insert(p, static_cast<int>(p.size()), cuts, epoch);
+    for (size_t i = 0; i < cuts.size(); ++i) {
+      const int n = node_at(t, p, cuts[i]);
+      got.push_back(n > 0 ? t.add_state(n, epoch, kinds[i]) : nullptr);
+    }
+    t.settle();
+    h.end_session();
+    return got;
+  };
+  // The tiers, and the drops in their order: tier 5 first, then 4, 3, 2; within a tier the oldest.
+  {
+    Paged h;
+    PrefixKvTree t(5 * kState, 0, kState, h.ops());
+    t.set_auto(true);
+    EXPECT(t.auto_mode());
+    const std::vector<int> a = prompt({}, 1, 512), b = prompt({}, 2, 256);
+    store(h, t, a, {128, 256, 384, 512}, {K::Middle, K::Candidate, K::Window, K::End}, 1);
+    store(h, t, b, {256}, {K::Middle}, 2);
+    EXPECT(t.states() == 5 && t.bytes() == 5 * kState);
+    EXPECT(t.tier(node_at(t, a, 128)) == 4 && t.tier(node_at(t, a, 256)) == 3);
+    EXPECT(t.tier(node_at(t, a, 384)) == 2 && t.tier(node_at(t, a, 512)) == 2 && t.tier(node_at(t, b, 256)) == 5);
+    EXPECT(t.audit().ok());
+    // c's middle rung (floor 5) takes b's: b's leaf is trimmed with it (T6), nothing of b is left.
+    const std::vector<int> c = prompt({}, 3, 128);
+    EXPECT(store(h, t, c, {128}, {K::Middle}, 10)[0] != nullptr);
+    EXPECT(t.state_drops(5) == 1 && t.tail_evictions() == 1 && t.tail_evicted_tokens() == 256);
+    EXPECT(t.match(b).len == 0 && t.audit().ok());
+    // An end rung (floor 2) at 11: the oldest tier-5 state first (c's, stamped 10).
+    const std::vector<int> d = prompt({}, 4, 128);
+    EXPECT(store(h, t, d, {128}, {K::End}, 11)[0] != nullptr);
+    EXPECT(t.state_drops(5) == 2 && t.match(c).len == 0);
+    // Then tier 4 (a's middle rung, not a leaf: no trim), then tier 3.
+    EXPECT(store(h, t, prompt({}, 5, 128), {128}, {K::End}, 12)[0] != nullptr);
+    EXPECT(t.state_drops(4) == 1 && t.match(a).len == 512 && t.tail_evictions() == 2);
+    EXPECT(store(h, t, prompt({}, 6, 128), {128}, {K::End}, 13)[0] != nullptr);
+    EXPECT(t.state_drops(3) == 1);
+    // Tier 2: the oldest of them, one of a's (stamped 1).
+    EXPECT(store(h, t, prompt({}, 7, 128), {128}, {K::End}, 14)[0] != nullptr);
+    EXPECT(t.state_drops(2) == 1 && t.drop_log().back().tier == 2 && t.drop_log().back().used == 1);
+    // A middle rung's floor is 5: with no tier-5 state left nothing goes and it is refused; its leaf is settled away.
+    const size_t logged = t.drop_log().size();
+    const std::vector<int> e = prompt({}, 8, 128);
+    EXPECT(store(h, t, e, {128}, {K::Middle}, 15)[0] == nullptr);
+    EXPECT(t.drop_log().size() == logged && t.states() == 5 && t.match(e).len == 0);
+    // Nothing stamped at the current epoch goes: a second end rung at 14 cannot take the one stored at 14.
+    for (const auto& x : t.drop_log()) EXPECT(x.used < 15 && x.tier >= x.floor);
+    EXPECT(t.audit().ok());
+    t.clear();
+    EXPECT(h.live_pages() == 0);
+  }
+  // A drop whose trim would free a node the current prefill stamped is not taken.
+  {
+    Paged h;
+    PrefixKvTree t(2 * kState, 0, kState, h.ops());
+    t.set_auto(true);
+    const std::vector<int> a = prompt(sys_prefix(256), 1, 128), b = prompt(sys_prefix(256), 2, 128);
+    store(h, t, a, {384}, {K::Middle}, 1);
+    store(h, t, b, {384}, {K::Middle}, 2);
+    // A lookup at 3 stamps a's whole path: a's leaf is out of reach, b's goes.
+    t.touch(t.match(a), 3);
+    EXPECT(store(h, t, prompt({}, 3, 128), {128}, {K::Middle}, 3)[0] != nullptr);
+    EXPECT(t.match(a).len == 384 && t.match(b).len == 256 && t.audit().ok());
+  }
+  // park: the end rung at snap_pos with the cuts on the way; again at the same point it keeps the state there.
+  {
+    Paged h;
+    PrefixKvTree t(8 * kState, 0, kState, h.ops());
+    t.set_auto(true);
+    const std::vector<int> a = prompt(sys_prefix(256), 1, 200);
+    h.run(a, {}, 0);
+    const auto pk = t.park(a, 416, {256, 600}, 1, 0, 0);
+    EXPECT(pk.node > 0 && pk.state != nullptr && t.tier(pk.node) == 2 && t.match(a).len == 416);
+    EXPECT(t.states() == 1 && t.audit().ok());
+    const auto again = t.park(a, 416, {256}, 2, 0, 0);
+    EXPECT(again.node == pk.node && again.state == nullptr && t.states() == 1);
+    // A middle rung below it is tier 4 (an end lies beneath it).
+    EXPECT(t.add_state(node_at(t, a, 256), 3, K::Middle) != nullptr && t.tier(node_at(t, a, 256)) == 4);
+    h.end_session();
+    EXPECT(t.audit().ok());
+  }
+  // Reserved states: in the budget and the audit while held, attached to a node or released.
+  {
+    Paged h;
+    PrefixKvTree t(3 * kState, 0, kState, h.ops());
+    t.set_auto(true);
+    const std::vector<int> a = prompt({}, 1, 256);
+    void* r1 = t.reserve_state(1, K::Candidate);
+    void* r2 = t.reserve_state(1, K::Window);
+    EXPECT(r1 && r2 && t.reserved() == 2 && t.bytes() == 2 * kState && t.audit().ok());
+    h.run(a, {}, 0);
+    t.insert(a, 256, {128, 256}, 1);
+    EXPECT(t.attach_state(node_at(t, a, 128), r1, 1, K::Candidate));
+    EXPECT(!t.attach_state(node_at(t, a, 128), r2, 1, K::Window));  // it has one: r2 is released
+    EXPECT(t.reserved() == 0 && t.bytes() == kState && t.states() == 1);
+    EXPECT(!t.attach_state(node_at(t, a, 128), r2, 1, K::Window));  // not reserved any more
+    void* r3 = t.reserve_state(2, K::End);
+    t.release_reserved(r3);
+    EXPECT(t.reserved() == 0 && t.bytes() == kState);
+    EXPECT(t.add_state(node_at(t, a, 256), 2, K::End) != nullptr);
+    t.set_kind(node_at(t, a, 128), K::Window);
+    const auto rs = t.rungs(t.match(a));
+    EXPECT(rs.size() == 2 && rs[0].pos == 128 && rs[0].kind == K::Window && rs[1].kind == K::End);
+    h.end_session();
+    EXPECT(t.audit().ok());
+  }
+  // Hits count other conversations only: a divergence below a node counts on it; the same prompt again (another
+  // slot reattaching, a re-match) or an extension past a leaf does not; a split copies the count.
+  {
+    Paged h;
+    PrefixKvTree t(16 * kState, 0, kState, h.ops());
+    t.set_auto(true);
+    const std::vector<int> base = sys_prefix(256);
+    const std::vector<int> a = prompt(base, 1, 128);
+    store(h, t, a, {256, 384}, {K::Middle, K::End}, 1);
+    const int trunk = node_at(t, a, 256), leaf = node_at(t, a, 384);
+    for (uint64_t e = 2; e < 6; ++e) {
+      const auto m = t.match(a);
+      EXPECT(!m.diverged);
+      t.touch(m, e);
+    }
+    std::vector<int> longer = a;
+    longer.push_back(-3);
+    EXPECT(!t.match(longer).diverged);
+    t.touch(t.match(longer), 6);
+    EXPECT(t.hits(trunk) == 1 && t.hits(leaf) == 1 && !t.shared(trunk));
+    // a park at the same end from another slot: no hit
+    t.park(a, 384, {256}, 7, 0, 1);
+    EXPECT(t.hits(trunk) == 1 && t.hits(leaf) == 1);
+    const std::vector<int> b = prompt(base, 2, 64);
+    const auto mb = t.match(b);
+    EXPECT(mb.diverged && mb.len == 256);
+    t.touch(mb, 8);
+    EXPECT(t.hits(trunk) == 2 && t.shared(trunk) && t.tier(trunk) == 1 && t.hits(leaf) == 1);
+    // inside a run: only the nodes it covers whole
+    std::vector<int> c(a.begin(), a.begin() + 300);
+    c.push_back(-9);
+    const auto mc = t.match(c);
+    EXPECT(mc.diverged && mc.len == 300);
+    t.touch(mc, 9);
+    EXPECT(t.hits(trunk) == 3 && t.hits(leaf) == 1);
+    // a split at 128 inside the trunk: both halves keep its count
+    std::vector<int> d(base.begin(), base.begin() + 128);
+    for (int i = 0; i < 128; ++i) d.push_back(70000 + i);
+    store(h, t, d, {128, 256}, {K::Middle, K::End}, 10);
+    EXPECT(t.hits(node_at(t, a, 128)) == 3 && t.hits(node_at(t, a, 256)) == 3);
+    EXPECT(t.audit().ok());
+  }
+  // Leaf classes and segment eviction: 3 a head segment (its nearest rung-holding ancestor is shared or the root),
+  // 1 a tail segment, 4 a shared leaf; the segment goes with its stateless parents, the node left takes the stamp.
+  {
+    Paged h;
+    PrefixKvTree t(16 * kState, 0, kState, h.ops());
+    t.set_auto(true);
+    const std::vector<int> base = sys_prefix(256);
+    const std::vector<int> p1 = prompt(base, 1, 128), p2 = prompt(base, 2, 128);
+    store(h, t, p1, {256, 384}, {K::Middle, K::End}, 1);
+    store(h, t, p2, {384}, {K::End}, 2);
+    const int trunk = node_at(t, p1, 256);
+    t.touch(t.match(prompt(base, 3, 64)), 3);  // a third conversation diverges at 256
+    const std::vector<int> q = prompt({}, 9, 256);
+    store(h, t, q, {128, 256}, {K::Middle, K::End}, 4);
+    EXPECT(t.leaf_class(node_at(t, p1, 384)) == 3 && t.leaf_class(node_at(t, p2, 384)) == 3);
+    EXPECT(t.leaf_class(node_at(t, q, 256)) == 1 && t.leaf_class(trunk) == 0);
+    EXPECT(t.evict_segment(1) && t.match(q).len == 128 && t.leaf_class(node_at(t, q, 128)) == 3);
+    for (const auto& v : t.view())
+      if (v.node == node_at(t, q, 128)) EXPECT(v.used == 4);
+    EXPECT(t.evict_segment(3) && t.match(p1).len == 256 && t.match(p2).len == 384);  // p1's leaf, the older
+    EXPECT(t.evict_segment(3, {node_at(t, q, 128)}) && t.match(p2).len == 256);
+    EXPECT(t.leaf_class(trunk) == 4 && !t.evict_segment(3, {node_at(t, q, 128)}) && !t.evict_segment(1));
+    EXPECT(t.evict_segment(4) && t.match(p1).len == 0);
+    EXPECT(t.evict_lru_leaf() && t.match(q).len == 0 && t.nodes() == 0);
+    EXPECT(t.audit().ok());
+  }
+  // A segment through a kept node is not cut below it: kept, nothing goes; unkept, the whole segment.
+  {
+    Paged h;
+    PrefixKvTree t(4 * kState, 0, kState, h.ops());
+    t.set_auto(true);
+    const std::vector<int> a = prompt({}, 1, 384);
+    h.run(a, {}, 0);
+    t.insert(a, 384, {256, 384}, 1);
+    EXPECT(t.add_state(node_at(t, a, 384), 1, K::End) != nullptr);
+    h.end_session();
+    EXPECT(t.nodes() == 2 && t.audit().ok());
+    EXPECT(!t.evict_segment(0, {node_at(t, a, 256)}) && t.nodes() == 2);
+    EXPECT(t.evict_segment(0) && t.nodes() == 0 && t.audit().ok());
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -439,6 +646,7 @@ int main() {
     EXPECT(a.in_use() == 0 && a.alloc(100, &w) && w == 0);
   }
   paged_tests();
+  auto_tests();
   std::printf(failures ? "prefix kv tests: %d FAILED\n" : "all prefix kv tests passed\n", failures);
   return failures ? 1 : 0;
 }

@@ -15,6 +15,11 @@
 // checks P3 from outside (a page released since the last retire is not mapped again, and its contents do not change
 // before the retire), and every write checks P4 (the page is the writer's alone).
 //
+// R2 (auto mode): the same mix on seeds of its own with a small state arena, parks through PrefixKvTree::park, T1
+// in every audit, and T6 checked from outside the tree after every insert and park (t6_violation: each drop took
+// the lowest-kept eligible state; RAGON_T6_DEBUG=1 prints the views around a violation). The runs of the fixed seeds
+// are unchanged by it.
+//
 // Seeds: the fixed list below, then RAGON_STRESS_SEED from the environment (a seed drawn from the clock when unset;
 // printed, so a failure is reproduced with RAGON_STRESS_SEED=<seed>). RAGON_STRESS_OPS sets the operations per seed.
 // Built and run under ASan and UBSan by scripts/host_sanitize_tests.sh; a plain build runs it as the ctest kv_share.
@@ -105,11 +110,66 @@ struct Stats {
   long admits = 0, own = 0, donor = 0, tree = 0, cold = 0, forks = 0, decodes = 0, waits = 0, copies = 0;
   long session_evictions = 0, parks = 0, leaf_evictions = 0, retires = 0, rewinds = 0, tree_decode_positions = 0;
   long audits = 0, max_shared = 0;
+  long state_drops = 0;  // R2 auto mode
 };
+
+// T6 from outside the tree, a pure function of the tree's view before one op (an insert or a park with its states),
+// the view after it and the drops it logged. During the op the nodes it does not stamp only lose kids and end rungs
+// below (drops and trims), so their tier at each drop is at least the tier before; a state the op stamped is not
+// eligible. A survivor (a state before and after, at the same run) eligible after the op (used < epoch, and for a
+// leaf every node its trim would free too) shows a wrong order if its tier before is above the dropped one's, or the
+// same with a stamp (after, the latest it can have) older than the dropped state's. Where the view after cannot
+// tell (a node above the survivor stamped by the op), the survivor is left out: the check errs towards silence.
+using View = PrefixKvTree::View;
+int view_tier(const std::vector<View>& v, const std::map<int, size_t>& at, const View& n) {
+  if (n.kids >= 2 || n.hits >= 2) return 1;
+  using K = PrefixKvTree::StateKind;
+  if (n.kind == K::End || n.kind == K::Window) return 2;
+  if (n.kind == K::Candidate) return 3;
+  for (const View& x : v)  // an end rung strictly below n
+    if (x.state && x.kind == K::End)
+      for (int p = x.parent; p > 0; p = at.count(p) ? v[at.at(p)].parent : 0)
+        if (p == n.node) return 4;
+  return 5;
+}
+std::string t6_violation(const std::vector<View>& before, const std::vector<View>& after,
+                         const std::vector<PrefixKvTree::Drop>& drops, uint64_t epoch) {
+  std::map<int, size_t> bi, ai;
+  for (size_t i = 0; i < before.size(); ++i) bi[before[i].node] = i;
+  for (size_t i = 0; i < after.size(); ++i) ai[after[i].node] = i;
+  auto eligible_after = [&](const View& n) {
+    if (!n.state || n.used >= epoch) return false;
+    if (n.kids > 0) return true;
+    for (int p = n.parent; p > 0 && ai.count(p); p = after[ai[p]].parent) {
+      const View& x = after[ai[p]];
+      // A node the op stamped may have had no state at the drop (it gains one on the op's path): then it was in the
+      // trim, which made the survivor ineligible.
+      if (x.used >= epoch) return false;
+      if (x.state || x.kids != 1) break;  // kids only fall during the op: at the drop it had as many or more
+    }
+    return true;
+  };
+  for (const PrefixKvTree::Drop& d : drops) {
+    if (d.used >= epoch) return "a state stamped by the op itself was dropped (node " + std::to_string(d.node) + ")";
+    if (d.tier < d.floor) return "a drop below its floor";
+    for (const View& b : before) {
+      if (!b.state || !ai.count(b.node)) continue;
+      const View& a = after[ai[b.node]];
+      if (a.start != b.start || a.end != b.end || !eligible_after(a)) continue;
+      const int tb = view_tier(before, bi, b);
+      if (tb < d.floor) continue;
+      if (tb > d.tier || (tb == d.tier && a.used < d.used))
+        return "dropped a tier-" + std::to_string(d.tier) + " state (stamp " + std::to_string(d.used) +
+               ") while the state at " + std::to_string(b.end) + " (tier " + std::to_string(tb) + ", stamp " +
+               std::to_string(a.used) + ") was eligible";
+    }
+  }
+  return "";
+}
 
 class Sim {
  public:
-  Sim(uint64_t seed, long ops) : rng_(seed), ops_(ops) {
+  Sim(uint64_t seed, long ops, bool auto_mode = false) : rng_(seed), ops_(ops), auto_(auto_mode) {
     pages_ = 48 + static_cast<int>(rng_() % 120);
     nsessions_ = 3 + static_cast<int>(rng_() % 4);
     pool_ = std::make_unique<KvPool>(pages_ + 1);
@@ -130,6 +190,10 @@ class Sim {
     o.drop = [this](int pg) { pool_->release(pg); };
     const size_t state_bytes = 64;
     tree_ = std::make_unique<PrefixKvTree>(state_bytes * (6 + rng_() % 24), 0, state_bytes, o);
+    if (auto_) {  // R2: a small arena, so the tiers decide often
+      tree_ = std::make_unique<PrefixKvTree>(state_bytes * (2 + rng_() % 7), 0, state_bytes, o);
+      tree_->set_auto(true);
+    }
     sessions_.resize(nsessions_);
     snap_.assign(pages_ + 1, 0);
     // System prompts: two in scope 0, one in scope 1 with the same tokens as scope 0's first (scopes never share).
@@ -158,6 +222,7 @@ class Sim {
     }
   }
   const Stats& stats() const { return st_; }
+  const PrefixKvTree& tree() const { return *tree_; }
   int pages() const { return pages_; }
   int sessions() const { return nsessions_; }
 
@@ -213,6 +278,7 @@ class Sim {
     KvAudit a = pool_->audit(holders);
     PrefixKvTree::AuditOptions o;
     o.state_align = kAlign;
+    o.leaves_end_at_states = auto_;  // T1
     a.merge(tree_->audit(o));
     if (!a.ok())
       for (const std::string& n : a.notes) fail("audit: " + n);
@@ -289,10 +355,68 @@ class Sim {
     for (int p : S.states)
       if (p > 0 && p <= q && p % kAlign == 0) cuts.push_back(p);
     active_ = &S.table;
+    const std::vector<PrefixKvTree::View> before = t6_begin();
     const std::vector<std::pair<int, int>> want = tree_->insert(S.tokens, q, cuts, epoch_, S.scope);
+    int deepest = 0;
+    for (const auto& [node, pos] : want) deepest = std::max(deepest, pos);
     for (const auto& [node, pos] : want)
-      if (S.states.count(pos)) tree_->add_state(node, epoch_);
+      if (S.states.count(pos)) {
+        if (!auto_) {
+          tree_->add_state(node, epoch_);
+          continue;
+        }
+        static const PrefixKvTree::StateKind kinds[] = {PrefixKvTree::StateKind::Middle, PrefixKvTree::StateKind::Middle,
+                                                        PrefixKvTree::StateKind::Candidate,
+                                                        PrefixKvTree::StateKind::Window};
+        tree_->add_state(node, epoch_, pos == deepest ? PrefixKvTree::StateKind::End : kinds[rng_() % 4]);
+      }
+    if (auto_) tree_->settle();
+    t6_end(before);
     active_ = nullptr;
+  }
+  // R2 park: the end rung at the snap (the deepest aligned state), the session's states as cuts on the way.
+  void park(int s) {
+    Session& S = sessions_[s];
+    int snap = 0;
+    std::vector<int> cuts;
+    for (int p : S.states)
+      if (p > 0 && p <= S.valid() && p % kAlign == 0) {
+        cuts.push_back(p);
+        snap = std::max(snap, p);
+      }
+    if (snap == 0) return;
+    active_ = &S.table;
+    const std::vector<PrefixKvTree::View> before = t6_begin();
+    const PrefixKvTree::Parked pk = tree_->park(S.tokens, snap, cuts, epoch_, S.scope, s);
+    if (pk.node > 0) CHECK(tree_->tier(pk.node) <= 2, "park: the end rung is tier 2 or kept higher");
+    t6_end(before);
+    active_ = nullptr;
+  }
+  // T6, checked from outside the tree: every drop of the op took the lowest-kept eligible state (see t6_violation).
+  std::vector<PrefixKvTree::View> t6_begin() {
+    if (!auto_) return {};
+    tree_->clear_drop_log();
+    return tree_->view();
+  }
+  void t6_end(const std::vector<PrefixKvTree::View>& before) {
+    if (!auto_) return;
+    const std::string v = t6_violation(before, tree_->view(), tree_->drop_log(), epoch_);
+    if (!v.empty()) {
+      fail("T6: " + v);
+      if (std::getenv("RAGON_T6_DEBUG")) {
+        for (const auto& d : tree_->drop_log())
+          std::fprintf(stderr, "  drop node %d pos %d tier %d floor %d used %llu\n", d.node, d.pos, d.tier, d.floor,
+                       (unsigned long long)d.used);
+        const std::vector<View> now = tree_->view();
+        for (const std::vector<View>* vv : {&before, &now}) {
+          std::fprintf(stderr, " view (epoch %llu):\n", (unsigned long long)epoch_);
+          for (const View& x : *vv)
+            std::fprintf(stderr, "  n%d p%d [%d,%d) kids %d hits %d st %d kind %d used %llu\n", x.node, x.parent,
+                         x.start, x.end, x.kids, x.hits, x.state, (int)x.kind, (unsigned long long)x.used);
+        }
+      }
+    }
+    st_.state_drops += static_cast<long>(tree_->drop_log().size());
   }
   // Idle session eviction (the pool's second reclaim; with `park`, its prefix stored in the tree first).
   bool evict_idle(int not_a, int not_b, bool park = false) {
@@ -305,7 +429,8 @@ class Sim {
     if (park && sessions_[victim].valid() > 0) {
       ++st_.parks;
       ++epoch_;
-      insert(sessions_[victim], sessions_[victim].valid());
+      if (auto_) this->park(victim);
+      else insert(sessions_[victim], sessions_[victim].valid());
     }
     free_session(victim);
     ++st_.session_evictions;
@@ -649,6 +774,7 @@ class Sim {
   uint64_t epoch_ = 0;
   long clock_ = 0;
   Stats st_;
+  bool auto_ = false;
 };
 
 // The audits must see what they are for: a holder left out or listed twice is P1; a state off the 32 grid is T2; a
@@ -698,6 +824,19 @@ void negative_checks() {
     t2.state_align = 32;
     const KvAudit at2 = tree.audit(t2);
     CHECK(!at2.ok() && at2.notes[0].rfind("T2", 0) == 0, "a state at 33 is T2");
+    // T6's predicate: a middle rung (tier 5) left while an end rung (tier 2) went is a wrong order; the other way
+    // round is right; at one tier the newer going first is wrong.
+    using K = PrefixKvTree::StateKind;
+    const std::vector<View> before = {{1, 0, 0, 64, 0, 1, true, K::Middle, 3}, {2, 0, 64, 128, 0, 1, true, K::End, 2},
+                                      {3, 0, 128, 192, 0, 1, true, K::End, 1}};
+    const std::vector<View> after_bad = {before[0], before[2]}, after_good = {before[1], before[2]};
+    CHECK(!t6_violation(before, after_bad, {{2, 128, 2, 2, 2}}, 9).empty(), "T6 sees a tier-2 drop before a tier-5");
+    CHECK(t6_violation(before, after_good, {{1, 64, 5, 2, 3}}, 9).empty(), "T6 passes a tier-5 drop first");
+    CHECK(!t6_violation(before, {before[0], before[2]}, {{2, 128, 2, 2, 2}}, 9).empty() &&
+              !t6_violation({before[1], before[2]}, {before[2]}, {{2, 128, 2, 2, 2}}, 9).empty(),
+          "T6 sees the newer of one tier dropped first");
+    CHECK(t6_violation({before[1], before[2]}, {before[1]}, {{3, 192, 2, 2, 1}}, 9).empty(),
+          "T6 passes the older of one tier first");
     CHECK(tree.audit().ok(), "the shape audits clean");
     PrefixKvTree::AuditOptions t1;
     t1.leaves_end_at_states = true;
@@ -744,6 +883,22 @@ int main() {
                 static_cast<unsigned long long>(seed), sim.pages(), sim.sessions(), s.admits, s.own, s.donor, s.tree,
                 s.cold, s.forks, s.decodes, s.copies, s.waits, s.session_evictions, s.parks, s.leaf_evictions,
                 s.rewinds, s.retires, s.audits, s.max_shared, s.tree_decode_positions,
+                failures == before ? "ok" : "FAILED");
+  }
+  // R2: auto mode (tiers, park, trims) on seeds of its own, so the runs above keep theirs.
+  for (uint64_t seed : {101ull, 202ull, 303ull, 404ull, 505ull, static_cast<unsigned long long>(env_seed ^ 0xa5a5)}) {
+    if (failures >= kMaxFailures) break;
+    g_seed = seed;
+    const int before = failures;
+    Sim sim(seed, ops, true);
+    sim.run();
+    const Stats& s = sim.stats();
+    const PrefixKvTree& t = sim.tree();
+    std::printf("auto seed %llu: %d pages, %d sessions: %ld admits (tree %ld), %ld parks, %ld state drops (tiers "
+                "1-5: %ld %ld %ld %ld %ld), %ld trims (%ld tokens), %ld segment evictions, %ld audits: %s\n",
+                static_cast<unsigned long long>(seed), sim.pages(), sim.sessions(), s.admits, s.tree, s.parks,
+                s.state_drops, t.state_drops(1), t.state_drops(2), t.state_drops(3), t.state_drops(4),
+                t.state_drops(5), t.tail_evictions(), t.tail_evicted_tokens(), s.leaf_evictions, s.audits,
                 failures == before ? "ok" : "FAILED");
   }
   if (failures) {

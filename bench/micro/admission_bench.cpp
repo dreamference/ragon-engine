@@ -74,7 +74,7 @@ struct World {
     PrefixKvTree::Ops o;
     o.alloc = [this](size_t) { return reinterpret_cast<void*>(next_state += 4096); };  // never dereferenced
     o.release = [](void*) {};
-    o.hold = [this](int from, int to) {
+    o.hold = [this](int, int from, int to) {
       std::vector<int> ids;
       for (int i = KvPool::index_of(from); i <= KvPool::index_of(to - 1); ++i) ids.push_back(next_page++);
       return ids;

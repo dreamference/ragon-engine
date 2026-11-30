@@ -66,6 +66,8 @@ void PrefixKvTree::clear() {
   }
   for (Buffer& b : bufs_)
     if (b.refs > 0 && b.ptr) ops_.release(b.ptr);
+  for (void* r : reserved_) ops_.release(r);
+  reserved_.clear();
   nodes_.assign(1, Node{});
   nodes_[0].live = true;
   bufs_.clear();
@@ -97,14 +99,21 @@ PrefixKvTree::Match PrefixKvTree::match(const std::vector<int>& prompt, uint64_t
         next = k;
         break;
       }
-    if (next < 0) break;
+    if (next < 0) {
+      // At a node end whose kids all differ: another conversation (past a leaf's end: an extension of its own).
+      m.diverged = n != 0 && !nodes_[n].kids.empty();
+      break;
+    }
     const Node& c = nodes_[next];
     const int len = c.end - c.start;
     int j = 0;
     while (j < len && pos + j < L && c.tokens[j] == prompt[pos + j]) ++j;
     m.path.push_back(next);
     pos += j;
-    if (j < len) break;
+    if (j < len) {
+      m.diverged = pos < L;  // a different token inside the run
+      break;
+    }
     n = next;
   }
   m.len = pos;
@@ -154,7 +163,10 @@ std::vector<int> PrefixKvTree::pages(const Match& m, int n) const {
 }
 
 void PrefixKvTree::touch(const Match& m, uint64_t epoch) {
-  for (int k : m.path) nodes_[k].used = std::max(nodes_[k].used, epoch);
+  for (int k : m.path) {
+    nodes_[k].used = std::max(nodes_[k].used, epoch);
+    if (auto_ && m.diverged && nodes_[k].end <= m.len) ++nodes_[k].hits;  // the nodes it covers whole
+  }
 }
 
 int PrefixKvTree::split(int node, int at) {
@@ -177,12 +189,15 @@ int PrefixKvTree::split(int node, int at) {
   }
   nb.scope = a.scope;
   nb.state = a.state;
+  nb.kind = a.kind;
+  nb.hits = a.hits;  // both halves were matched by whoever matched the run
   nb.used = a.used;
   nb.kids = std::move(a.kids);
   for (int k : nb.kids) nodes_[k].parent = b;
   a.tokens.resize(at - a.start);
   a.end = at;
   a.state = nullptr;
+  a.kind = StateKind::Middle;
   a.kids = {b};
   return b;
 }
@@ -223,6 +238,7 @@ bool PrefixKvTree::make_room(size_t need, uint64_t epoch) {
 }
 
 bool PrefixKvTree::evict_lru_leaf(const std::vector<int>& keep) {
+  if (auto_) return evict_segment(0, keep);
   int victim = -1;
   for (size_t i = 1; i < nodes_.size(); ++i) {
     const Node& n = nodes_[i];
@@ -238,6 +254,12 @@ std::vector<std::pair<int, int>> PrefixKvTree::insert(const std::vector<int>& pr
                                                       const std::vector<int>& cuts, uint64_t epoch, uint64_t scope,
                                                       int session) {
   q = std::min(q, static_cast<int>(prompt.size()));
+  if (auto_) {  // nothing past the last rung is held (class 0)
+    int deepest = 0;
+    for (int c : cuts)
+      if (c <= q) deepest = std::max(deepest, c);
+    q = deepest;
+  }
   if (q <= 0) return {};
   const std::vector<int> head(prompt.begin(), prompt.begin() + q);
   Match m = match(head, scope);
@@ -252,7 +274,7 @@ std::vector<std::pair<int, int>> PrefixKvTree::insert(const std::vector<int>& pr
       }
   }
   m = match(head, scope);
-  touch(m, epoch);
+  for (int k : m.path) nodes_[k].used = std::max(nodes_[k].used, epoch);  // a stamp, no hit (its branch shows it)
   if (paged_ && m.len < q) {
     // The KV stays in the session's pages: each new node holds those overlapping its run, nothing is charged.
     int parent = m.path.empty() ? 0 : m.path.back();
@@ -325,12 +347,14 @@ std::vector<std::pair<int, int>> PrefixKvTree::insert(const std::vector<int>& pr
   return want;
 }
 
-void* PrefixKvTree::add_state(int node, uint64_t epoch, StateKind) {
+void* PrefixKvTree::add_state(int node, uint64_t epoch, StateKind kind) {
   if (node <= 0 || node >= static_cast<int>(nodes_.size()) || !nodes_[node].live || nodes_[node].state) return nullptr;
-  if (!make_room(state_bytes_, epoch)) return nullptr;
+  if (auto_ ? !make_room(state_bytes_, epoch, tier_of(node, kind, end_below(node))) : !make_room(state_bytes_, epoch))
+    return nullptr;
   void* p = ops_.alloc(state_bytes_);
   if (!p) return nullptr;
   nodes_[node].state = p;
+  nodes_[node].kind = kind;
   nodes_[node].used = std::max(nodes_[node].used, epoch);
   bytes_ += state_bytes_;
   return p;
@@ -370,7 +394,11 @@ int PrefixKvTree::buffers() const {
   return n;
 }
 
-KvAudit PrefixKvTree::audit() const { return audit(AuditOptions{}); }
+KvAudit PrefixKvTree::audit() const {
+  AuditOptions o;
+  o.leaves_end_at_states = auto_;
+  return audit(o);
+}
 
 KvAudit PrefixKvTree::audit(const AuditOptions& opts) const {
   KvAudit a;
@@ -488,11 +516,264 @@ KvAudit PrefixKvTree::audit(const AuditOptions& opts) const {
       if (bufs_[b].refs == 0 && bufs_[b].ptr) a.fail("tree: buffer " + std::to_string(b) + " has no node but memory");
     }
   }
-  const size_t want_bytes = static_cast<size_t>(live_states) * state_bytes_ + buffer_bytes;
+  for (const void* r : reserved_)
+    if (!r || !states.insert(r).second) a.fail("tree: a reserved state buffer is null, held by a node or reserved twice");
+  const size_t want_bytes = (static_cast<size_t>(live_states) + reserved_.size()) * state_bytes_ + buffer_bytes;
   if (bytes_ != want_bytes)
-    a.fail("tree: bytes " + std::to_string(bytes_) + ", the states and buffers held make " + std::to_string(want_bytes));
+    a.fail("tree: bytes " + std::to_string(bytes_) + ", the states, reserved states and buffers held make " +
+           std::to_string(want_bytes));
+  if (auto_ && !paged_) a.fail("tree: auto mode without pages");
   if (bytes_ > budget_) a.fail("tree: bytes " + std::to_string(bytes_) + " over the budget " + std::to_string(budget_));
   return a;
+}
+
+// ---- auto mode (R2) ----
+
+void PrefixKvTree::set_auto(bool on) { auto_ = on && paged_; }
+
+bool PrefixKvTree::shared(int node) const {
+  const Node& n = nodes_[node];
+  return n.kids.size() >= 2 || n.hits >= 2;
+}
+
+namespace {
+int kind_floor(PrefixKvTree::StateKind kind) {
+  switch (kind) {
+    case PrefixKvTree::StateKind::End:
+    case PrefixKvTree::StateKind::Window: return 2;
+    case PrefixKvTree::StateKind::Candidate: return 3;
+    default: return 5;
+  }
+}
+}  // namespace
+
+int PrefixKvTree::tier_of(int node, StateKind kind, bool has_end_below) const {
+  if (shared(node)) return 1;
+  if (kind != StateKind::Middle) return kind_floor(kind);
+  return has_end_below ? 4 : 5;
+}
+
+bool PrefixKvTree::end_below(int node) const {
+  std::vector<int> stack = {node};
+  while (!stack.empty()) {
+    const int k = stack.back();
+    stack.pop_back();
+    if (k != node && nodes_[k].state && nodes_[k].kind == StateKind::End) return true;
+    for (int c : nodes_[k].kids) stack.push_back(c);
+  }
+  return false;
+}
+
+std::vector<int> PrefixKvTree::tiers() const {
+  const size_t count = nodes_.size();
+  std::vector<int> order;
+  order.reserve(count);
+  std::vector<int> stack = {0};
+  while (!stack.empty()) {
+    const int k = stack.back();
+    stack.pop_back();
+    order.push_back(k);
+    for (int c : nodes_[k].kids) stack.push_back(c);
+  }
+  // below[k]: an end rung strictly below k; own[k]: k's own state is one.
+  std::vector<char> below(count, 0);
+  for (auto it = order.rbegin(); it != order.rend(); ++it)
+    for (int c : nodes_[*it].kids)
+      if (below[c] || (nodes_[c].state && nodes_[c].kind == StateKind::End)) below[*it] = 1;
+  std::vector<int> t(count, 0);
+  for (int k : order)
+    if (k != 0 && nodes_[k].state) t[k] = tier_of(k, nodes_[k].kind, below[k]);
+  return t;
+}
+
+int PrefixKvTree::tier(int node) const {
+  if (node <= 0 || node >= static_cast<int>(nodes_.size()) || !nodes_[node].live || !nodes_[node].state) return 0;
+  return tier_of(node, nodes_[node].kind, end_below(node));
+}
+
+std::vector<int> PrefixKvTree::trim_chain(int leaf) const {
+  std::vector<int> out = {leaf};
+  for (int p = nodes_[leaf].parent; p > 0; p = nodes_[p].parent) {
+    const Node& x = nodes_[p];
+    if (x.state || x.kids.size() != 1) break;
+    out.push_back(p);
+  }
+  return out;
+}
+
+int PrefixKvTree::trim_up(int leaf) {
+  const std::vector<int> chain = trim_chain(leaf);
+  uint64_t stamp = 0;
+  int tokens = 0;
+  for (int k : chain) {
+    stamp = std::max(stamp, nodes_[k].used);
+    tokens += nodes_[k].end - nodes_[k].start;
+  }
+  const int left = nodes_[chain.back()].parent;
+  for (int k : chain) evict(k);  // leaf first: each is a leaf when its turn comes
+  if (left > 0 && nodes_[left].kids.empty()) nodes_[left].used = std::max(nodes_[left].used, stamp);
+  return tokens;
+}
+
+bool PrefixKvTree::make_room(size_t need, uint64_t epoch, int floor) {
+  while (bytes_ + need > budget_) {
+    const std::vector<int> t = tiers();
+    int victim = -1;
+    for (size_t i = 1; i < nodes_.size(); ++i) {
+      const Node& x = nodes_[i];
+      if (!x.live || !x.state || x.used >= epoch || t[i] < floor) continue;
+      if (x.kids.empty()) {  // its drop trims: nothing the trim frees may belong to this prefill
+        bool stamped = false;
+        for (int k : trim_chain(static_cast<int>(i))) stamped = stamped || nodes_[k].used >= epoch;
+        if (stamped) continue;
+      }
+      if (victim < 0 || t[i] > t[victim] || (t[i] == t[victim] && x.used < nodes_[victim].used))
+        victim = static_cast<int>(i);
+    }
+    if (victim < 0) return false;
+    Node& v = nodes_[victim];
+    if (drop_log_.size() >= 4096) drop_log_.erase(drop_log_.begin(), drop_log_.begin() + 2048);
+    drop_log_.push_back({victim, v.end, t[victim], floor, v.used});
+    ++drops_[t[victim] - 1];
+    ops_.release(v.state);
+    v.state = nullptr;
+    v.kind = StateKind::Middle;
+    bytes_ -= state_bytes_;
+    if (v.kids.empty()) {  // T6: the leaf is trimmed back to its deepest rung in the same step (T1)
+      tail_tokens_ += trim_up(victim);
+      ++tail_evictions_;
+    }
+  }
+  return true;
+}
+
+void* PrefixKvTree::reserve_state(uint64_t epoch, StateKind kind) {
+  if (!paged_) return nullptr;
+  if (auto_ ? !make_room(state_bytes_, epoch, kind_floor(kind)) : !make_room(state_bytes_, epoch)) return nullptr;
+  void* p = ops_.alloc(state_bytes_);
+  if (!p) return nullptr;
+  reserved_.push_back(p);
+  bytes_ += state_bytes_;
+  return p;
+}
+
+bool PrefixKvTree::attach_state(int node, void* buf, uint64_t epoch, StateKind kind) {
+  const auto it = std::find(reserved_.begin(), reserved_.end(), buf);
+  if (!buf || it == reserved_.end()) return false;
+  reserved_.erase(it);
+  if (node <= 0 || node >= static_cast<int>(nodes_.size()) || !nodes_[node].live || nodes_[node].state) {
+    ops_.release(buf);
+    bytes_ -= state_bytes_;
+    return false;
+  }
+  Node& n = nodes_[node];
+  n.state = buf;
+  n.kind = kind;
+  n.used = std::max(n.used, epoch);
+  return true;
+}
+
+void PrefixKvTree::release_reserved(void* buf) {
+  const auto it = std::find(reserved_.begin(), reserved_.end(), buf);
+  if (!buf || it == reserved_.end()) return;
+  reserved_.erase(it);
+  ops_.release(buf);
+  bytes_ -= state_bytes_;
+}
+
+void PrefixKvTree::set_kind(int node, StateKind kind) {
+  if (node > 0 && node < static_cast<int>(nodes_.size()) && nodes_[node].live && nodes_[node].state)
+    nodes_[node].kind = kind;
+}
+
+std::vector<PrefixKvTree::Rung> PrefixKvTree::rungs(const Match& m) const {
+  std::vector<Rung> out;
+  for (int k : m.path)
+    if (nodes_[k].state && nodes_[k].end <= m.len) out.push_back({k, nodes_[k].end, nodes_[k].kind});
+  return out;
+}
+
+int PrefixKvTree::settle() {
+  int tokens = 0;
+  for (bool again = true; again;) {
+    again = false;
+    for (size_t i = 1; i < nodes_.size(); ++i)
+      if (nodes_[i].live && nodes_[i].kids.empty() && !nodes_[i].state) {
+        tokens += trim_up(static_cast<int>(i));
+        again = true;
+      }
+  }
+  return tokens;
+}
+
+PrefixKvTree::Parked PrefixKvTree::park(const std::vector<int>& history, int snap_pos, const std::vector<int>& cuts,
+                                        uint64_t epoch, uint64_t scope, int session) {
+  Parked out;
+  snap_pos = std::min(snap_pos, static_cast<int>(history.size()));
+  if (snap_pos <= 0) return out;
+  std::vector<int> c;
+  for (int x : cuts)
+    if (x > 0 && x < snap_pos) c.push_back(x);
+  c.push_back(snap_pos);
+  std::sort(c.begin(), c.end());
+  c.erase(std::unique(c.begin(), c.end()), c.end());
+  insert(history, snap_pos, c, epoch, scope, session);
+  const Match m = match(std::vector<int>(history.begin(), history.begin() + snap_pos), scope);
+  int node = -1;
+  if (m.len == snap_pos)
+    for (int k : m.path)
+      if (nodes_[k].end == snap_pos) node = k;
+  if (node > 0) {
+    if (nodes_[node].state) nodes_[node].kind = StateKind::End;  // a rung there already: it is the end rung
+    else out.state = add_state(node, epoch, StateKind::End);
+  }
+  settle();
+  if (node > 0 && nodes_[node].live && nodes_[node].end == snap_pos && nodes_[node].state) out.node = node;
+  else out.state = nullptr;
+  return out;
+}
+
+int PrefixKvTree::leaf_class(int node) const {
+  if (node <= 0 || node >= static_cast<int>(nodes_.size()) || !nodes_[node].live || !nodes_[node].kids.empty())
+    return 0;
+  if (shared(node)) return 4;
+  for (int p = nodes_[node].parent; p > 0 && !shared(p); p = nodes_[p].parent)
+    if (nodes_[p].state) return 1;
+  return 3;
+}
+
+bool PrefixKvTree::evict_segment(int cls, const std::vector<int>& keep) {
+  auto kept = [&](int k) { return std::find(keep.begin(), keep.end(), k) != keep.end(); };
+  int victim = -1;
+  for (size_t i = 1; i < nodes_.size(); ++i) {
+    const Node& n = nodes_[i];
+    if (!n.live || !n.kids.empty() || kept(static_cast<int>(i))) continue;
+    if (cls != 0 && leaf_class(static_cast<int>(i)) != cls) continue;
+    if (victim >= 0 && n.used >= nodes_[victim].used) continue;
+    // A segment through a kept node is left whole: cut below it, the kept node would be a leaf without a state (T1).
+    const std::vector<int> chain = trim_chain(static_cast<int>(i));
+    if (std::any_of(chain.begin(), chain.end(), kept)) continue;
+    victim = static_cast<int>(i);
+  }
+  if (victim < 0) return false;
+  const std::vector<int> chain = trim_chain(victim);
+  uint64_t stamp = 0;
+  for (int k : chain) stamp = std::max(stamp, nodes_[k].used);
+  const int left = nodes_[chain.back()].parent;
+  for (int k : chain) evict(k);
+  if (left > 0 && nodes_[left].kids.empty()) nodes_[left].used = std::max(nodes_[left].used, stamp);
+  return true;
+}
+
+std::vector<PrefixKvTree::View> PrefixKvTree::view() const {
+  std::vector<View> out;
+  for (size_t i = 1; i < nodes_.size(); ++i) {
+    const Node& n = nodes_[i];
+    if (!n.live) continue;
+    out.push_back({static_cast<int>(i), n.parent, n.start, n.end, static_cast<int>(n.kids.size()), n.hits,
+                   n.state != nullptr, n.kind, n.used});
+  }
+  return out;
 }
 
 }  // namespace ragon

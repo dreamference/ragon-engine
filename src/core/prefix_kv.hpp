@@ -192,9 +192,10 @@ class PrefixKvTree {
   bool shared(int node) const;  // two or more kids, or two or more hits
   // A leaf's reclaim class: 1 a tail segment, 3 a head segment, 4 a shared leaf (0: not a live leaf).
   int leaf_class(int node) const;
-  // Evicts the least recently used leaf of class `cls` (0: any class) not in `keep`, with its segment: the leaf, then
-  // each parent left a leaf without a state, until a rung, a branch, a node in `keep` or the root. The node left
-  // takes the evicted leaf's stamp. false: no such leaf.
+  // Evicts the least recently used leaf of class `cls` (0: any class) with its segment: the leaf, then each parent
+  // left a leaf without a state, until a rung, a branch or the root. A leaf whose segment holds a node in `keep` is
+  // not taken (cut below the kept node, that node would be a leaf without a state). The node left takes the evicted
+  // segment's latest stamp. false: no such leaf.
   bool evict_segment(int cls, const std::vector<int>& keep = {});
   long state_drops(int tier) const { return tier >= 1 && tier <= kTiers ? drops_[tier - 1] : 0; }
   long tail_evictions() const { return tail_evictions_; }        // trims made by a dropped state (T6)
@@ -272,6 +273,7 @@ class PrefixKvTree {
   bool make_room(size_t need, uint64_t epoch, int floor);  // auto mode: tiered state drops (T6)
   std::vector<int> tiers() const;                           // auto mode: each node's tier (0: no state)
   int tier_of(int node, StateKind kind, bool has_end_below) const;
+  bool end_below(int node) const;                           // an end rung strictly below node
   std::vector<int> trim_chain(int leaf) const;  // the leaf and each parent a trim would free with it
   int trim_up(int leaf);                        // evicts trim_chain(leaf); returns the tokens freed
   void evict(int leaf);
