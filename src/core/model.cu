@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <future>
 #include <initializer_list>
 #include <stdexcept>
 #include <thread>
@@ -91,15 +92,20 @@ ModelConfig ModelConfig::from_file(const std::string& path) {
 }
 
 Model::Model(const std::string& dir) : dir_(dir) {
+  loadprof::stamp("model start");
   cfg_ = ModelConfig::from_file(dir + "/config.json");
-  Checkpoint ck(dir);
+  auto ckp = std::make_unique<Checkpoint>(dir);
+  const Checkpoint& ck = *ckp;
+  loadprof::stamp("checkpoint open");
   up_ = std::make_unique<Uploader>(allocations_);
+  loadprof::stamp("uploader");
   // The served checkpoint nests the text model under model.language_model.; a text-only one (the all-NVFP4
   // checkpoint of LOWBIT §8 a1) has it under model.
   prefix_ = ck.has("model.language_model.embed_tokens.weight") ? "model.language_model." : "model.";
   embed_ = static_cast<const gpu::bf16*>(upload(ck, prefix_ + "embed_tokens.weight", "BF16"));
   final_norm_ = static_cast<const gpu::bf16*>(upload(ck, prefix_ + "norm.weight", "BF16"));
   lm_head_ = fp4(ck, "lm_head");
+  loadprof::stamp("embed, lm head");
   for (int i = 0; i < cfg_.layers; ++i) {
     const std::string p = prefix_ + "layers." + std::to_string(i) + ".";
     LayerWeights L;
@@ -133,12 +139,16 @@ Model::Model(const std::string& dir) : dir_(dir) {
         throw std::runtime_error("unexpected linear-attention projection shapes in layer " + std::to_string(i));
     }
     layers_.push_back(L);
+    if (i % 16 == 15) loadprof::stamp("16 layers");
   }
   int nv = 0, np = 0, coded = 0;
   for (const LayerWeights& L : layers_)
     for (const Fp8Weight* w : {&L.q, &L.k, &L.v, &L.o, &L.in_qkv, &L.in_z, &L.out})
       if (w->w) ++np, nv += w->fp4, coded += w->fp4 && w->table;
+  loadprof::stamp("layers rest");
   up_.reset();  // waits for the last copies and repacks
+  loadprof::stamp("uploader end");
+  release_ = std::thread([c = std::move(ckp)]() mutable { c.reset(); });
   loadprof::print_split("model");
   if (nv)
     std::fprintf(stderr, "checkpoint: %d of %d mixer projections in NVFP4 (%d scale-coded), %.2f GB on the device\n",
@@ -146,6 +156,7 @@ Model::Model(const std::string& dir) : dir_(dir) {
 }
 
 Model::~Model() {
+  if (release_.joinable()) release_.join();
   for (void* p : allocations_) gpu::device_free(p);
 }
 
@@ -200,6 +211,12 @@ Uploader::Uploader(std::vector<void*>& owned) : owned_(owned) {
 
 Uploader::~Uploader() {
   finish();
+  if (next_block_.valid()) {
+    try {
+      gpu::device_free(next_block_.get());
+    } catch (const std::exception&) {  // the spare block's allocation failed: nothing to free
+    }
+  }
   for (void*& p : scratch_)
     if (p) gpu::device_free(p);
   for (gpu::Event e : done_) gpu::event_destroy(e);
@@ -220,9 +237,16 @@ void* Uploader::alloc(size_t bytes) {
     void* p = nullptr;
     {
       loadprof::Timer tm(loadprof::split().alloc, "alloc block", cap);
-      check(gpu::device_alloc(&p, cap), "cudaMalloc load block");
+      if (cap == block_ && next_block_.valid()) p = next_block_.get();  // rethrows the allocation's error
+      else check(gpu::device_alloc(&p, cap), "cudaMalloc load block");
     }
     owned_.push_back(p);
+    if (cap == block_ && block_ && !next_block_.valid())
+      next_block_ = std::async(std::launch::async, [b = block_] {
+        void* q = nullptr;
+        check(gpu::device_alloc(&q, b), "cudaMalloc load block");
+        return q;
+      });
     cur_ = static_cast<uint8_t*>(p), used_ = 0, cap_ = cap;
   }
   void* d = cur_ + used_;

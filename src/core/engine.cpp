@@ -93,6 +93,7 @@ T* Engine::alloc(size_t count) {
   void* p = nullptr;
   check(gpu::device_alloc(&p, std::max<size_t>(count, 1) * sizeof(T)), "cudaMalloc buffer");
   check(gpu::memset_sync(p, 0, std::max<size_t>(count, 1) * sizeof(T)), "cudaMemset buffer");
+  loadprof::settle("gpu buffer memset", std::max<size_t>(count, 1) * sizeof(T));
   buffers_.push_back(p);
   return static_cast<T*>(p);
 }
@@ -253,6 +254,7 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : opts_(opts) {
     kernels::set_kv_layout(kv_head_stride_, c.head_dim);
     kv_pool_ = alloc<gpu::bf16>(kv_page_elems_ * (size_t(pool_pages) + 1));
     check(gpu::memset_sync(kv_pool_, 0, kv_page_elems_ * (size_t(pool_pages) + 1) * sizeof(gpu::bf16)), "KV pool");
+    loadprof::settle("gpu KV pool memset", kv_page_elems_ * (size_t(pool_pages) + 1) * sizeof(gpu::bf16));
     kv_book_ = std::make_unique<KvPool>(pool_pages + 1);
     for (gpu::Event& ev : kv_release_ev_) check(gpu::event_create_flags(&ev, gpu::kEventDisableTiming), "KV release");
     std::fprintf(stderr,
