@@ -39,6 +39,7 @@
 #include "core/lora.hpp"
 #include "core/lora_kernels.cuh"
 #include "core/model.hpp"
+#include "core/prefill_plan.hpp"
 #include "core/prefix_kv.hpp"
 #include "core/session_slots.hpp"
 #include "core/sampling.hpp"
@@ -119,6 +120,13 @@ struct EngineOptions {
   // footprint while serving. A prompt resumes from it as from another session's KV. Exact: the copies are the KV and
   // states its own prefill computes. 0: off. RAGON_PREFIX_KV_MB overrides.
   int prefix_kv_mb = 4096;
+  // Automatic prefix sharing (scratch design "automatic prefix sharing"; R3 adds its flag): the store keeps every
+  // conversation's prefixes, with states at the rungs a prefill crosses (R4: ladder rungs at multiples of
+  // prefix_rung_tokens, window and start candidates; prefill_plan.hpp) and the arena's drop order by tier (R2). Paged
+  // store only (--kv-pages); off: the store as before.
+  bool auto_prefix = false;
+  // --prefix-rung-tokens: the ladder's step (a multiple of 64; 0: no ladder rungs, the window candidates stay).
+  int prefix_rung_tokens = 16384;
   // M3: run each part of a speculative step (draft, verify, commit) as a captured CUDA graph instead of
   // ~1,400 separate launches (speculate.cpp). Off by default until measured; RAGON_STEP_GRAPHS=0/1 overrides.
   bool step_graphs = false;
@@ -307,6 +315,15 @@ class Engine {
     int window = 0;        // the drafter's context starts here
     std::vector<int> bounds;  // chunk ends where checkpoints are saved
     std::vector<int> soft;    // positions whose states are captured inside a pass and saved (BACKLOG 35)
+    // Auto-prefix R4: the rungs this prefill keeps for the prefix KV store (prefill_plan::plan_rungs), and those of
+    // them that are not chunk ends (captured inside the pass as the soft points are, into the store's reserved
+    // buffers rather than the checkpoint store).
+    struct Rung {
+      int pos = 0;
+      bool candidate = false;
+    };
+    std::vector<Rung> rungs;
+    std::vector<int> rung_soft;
     int kv_q = 0;              // the prefix KV store gets prompt[0, kv_q) at the end (BACKLOG 35)
     std::vector<int> kv_cuts;  // with states at these positions
     uint64_t kv_epoch = 0;
@@ -1049,6 +1066,8 @@ class Engine {
   std::vector<Checkpoint> ckpts_;  // sorted by position
   bool branch_checkpoints_ = true;  // EngineOptions::branch_checkpoints
   bool inpass_ = false;             // EngineOptions::inpass_checkpoints (with a checkpoint store)
+  bool auto_prefix_ = false;        // EngineOptions::auto_prefix, with a paged prefix KV store
+  StateSlot rung_view_;             // R4: the reserved store buffer a pass captures a rung's state into
   StateSlot soft_slot_;             // a soft point's state, captured inside a pass, until chunk_end stores it
   const StateSlot* keep_slot_ = nullptr;  // where forward()'s keep_at state goes: the snap, unless set
   const StateSlot& keep_target() const { return keep_slot_ ? *keep_slot_ : s_->snap; }
@@ -1095,6 +1114,13 @@ class Engine {
   // the end of its first two messages and its branch point, below its end and checkpoint_limit. The last one is
   // PrefillCursor::kv_q.
   std::vector<int> kv_store_cuts(const std::vector<int>& prompt, int branch_at) const;
+  // Auto-prefix R4 (auto mode only; empty otherwise): the rungs a prefill of a prompt of L tokens resumed as `plan`
+  // keeps (prefill_plan::plan_rungs, with the conversation's last candidate from the store's match).
+  prefill_plan::Rungs kv_auto_rungs(const ResumePlan& plan, int L) const;
+  // The cuts kv_store_cuts gives, with the rungs `r` (auto mode), ascending: PrefillCursor::kv_cuts.
+  std::vector<int> kv_cuts_with(std::vector<int> cuts, const prefill_plan::Rungs& r) const;
+  void* kv_reserve_rung(uint64_t epoch, bool candidate);  // a store buffer for a rung's state (nullptr: no room)
+  void kv_release_rungs(Session& s);                      // a session's held rungs back to the store
 
   // A verify's per-layer DeltaNet inputs, kept for commit(): the in-projection before and after the conv,
   // the decay and the write strength, for up to 32 rows.
@@ -1172,6 +1198,15 @@ class Engine {
     int turn_start = 0;        // where that prompt's last turn starts: after its last boundary_token (or its end)
     // The state after history[0, snap_pos) (the end of the last prompt), valid while those tokens stay.
     StateSlot snap;
+    // R4: the rung states its prefill took so far, in buffers the prefix KV store reserved for them (exempt from its
+    // drops) until kv_insert gives them their nodes. Released when the prefill fails, before the session's next
+    // prefill (a cancelled one never reaches kv_insert) and when it is reset; the store's clear() takes them back too.
+    struct HeldRung {
+      int pos = 0;
+      bool candidate = false;
+      void* buf = nullptr;
+    };
+    std::vector<HeldRung> held_rungs;
     int snap_pos = -1;
     std::vector<__nv_bfloat16*> dkc, dvc;  // the drafter's context KV ring, per drafter layer
     // The ring holds positions [dkv_lo, history.size()), and of those only the last ring_ (dkv_from()).
@@ -1261,6 +1296,8 @@ class Engine {
     int i = 0, end = 0, keep_at = -1, n = 0, pos0 = 0;
     int soft_at = -1;  // the soft point whose state the pass captured into soft_slot_ (-1: none, or the snap)
     int cap0 = 0;      // the chunk's first row in the drafter capture (a joint prefill's segment row0)
+    int rung_at = -1;          // R4: the rung whose state the pass captured (into rung_buf, or soft_slot_ with soft_at)
+    void* rung_buf = nullptr;  // the store buffer reserved for it (nullptr: soft_slot_ holds it, or no rung)
     std::chrono::steady_clock::time_point t;
   };
   ChunkRun chunk_begin(PrefillCursor& cur, int max_tokens);  // prefill_chunk's pass, launched

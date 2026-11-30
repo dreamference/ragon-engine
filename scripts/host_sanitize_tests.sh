@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Builds the host-only KV sharing tests (the page pool, the prefix KV store, and the R1a stress test
-# tests/kv_share_stress_tests.cpp) with AddressSanitizer and UndefinedBehaviorSanitizer and runs them. No GPU and no
-# CUDA toolkit beyond its headers: the sources are compiled directly with the host compiler.
+# Builds the host-only KV sharing tests (the page pool, the prefix KV store, the R1a stress test
+# tests/kv_share_stress_tests.cpp and R4's prefill plan tests/prefill_plan_tests.cpp) with AddressSanitizer and
+# UndefinedBehaviorSanitizer and runs them. No GPU and no CUDA toolkit beyond its headers: the sources are compiled
+# directly with the host compiler.
 #
 #   scripts/host_sanitize_tests.sh
 #
@@ -22,9 +23,9 @@ FLAGS=(-std=c++20 -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -f
 CUDA_INC=${CUDA_HOME:-/usr/local/cuda}/include
 [ -f "$CUDA_INC/cuda_bf16.h" ] && FLAGS+=(-I"$CUDA_INC")
 LIB=(src/core/kv_pool.cpp src/core/prefix_kv.cpp)
-rm -f "$OUT/kv_pool" "$OUT/prefix_kv" "$OUT/kv_share_stress"
+rm -f "$OUT/kv_pool" "$OUT/prefix_kv" "$OUT/kv_share_stress" "$OUT/prefill_plan"
 pids=()
-for t in kv_pool prefix_kv kv_share_stress; do
+for t in kv_pool prefix_kv kv_share_stress prefill_plan; do
   nice -n 10 "$CXX" "${FLAGS[@]}" "${LIB[@]}" "tests/${t}_tests.cpp" -o "$OUT/$t" &
   pids+=($!)
 done
@@ -32,6 +33,7 @@ for pid in "${pids[@]}"; do wait "$pid"; done  # a failed compile fails the run
 export UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1
 "$OUT/kv_pool"
 "$OUT/prefix_kv"
+"$OUT/prefill_plan"
 ASAN_OPTIONS=detect_stack_use_after_return=0 "$OUT/kv_share_stress"
 RAGON_STRESS_OPS=150 ASAN_OPTIONS=detect_stack_use_after_return=1 "$OUT/kv_share_stress"
 echo "host sanitize tests: all ok"

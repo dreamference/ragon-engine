@@ -111,6 +111,7 @@ struct Stats {
   long session_evictions = 0, parks = 0, leaf_evictions = 0, retires = 0, rewinds = 0, tree_decode_positions = 0;
   long audits = 0, max_shared = 0;
   long state_drops = 0;  // R2 auto mode
+  long reserve_attached = 0, reserve_aborts = 0;  // R4: rung states reserved before a pass
 };
 
 // T6 from outside the tree, a pure function of the tree's view before one op (an insert or a park with its states),
@@ -356,6 +357,21 @@ class Sim {
       if (p > 0 && p <= q && p % kAlign == 0) cuts.push_back(p);
     active_ = &S.table;
     const std::vector<PrefixKvTree::View> before = t6_begin();
+    // R4: some cuts' states were captured by the pass into buffers reserved before it (soft points), and some passes
+    // abort (their buffers go back); the rest come from add_state as before.
+    std::map<int, void*> held;
+    if (auto_ && rng_() % 3 == 0)
+      for (int p : cuts)
+        if (rng_() % 2 == 0)
+          if (void* b = tree_->reserve_state(epoch_, rng_() % 2 ? PrefixKvTree::StateKind::Candidate
+                                                                 : PrefixKvTree::StateKind::Middle))
+            held[p] = b;
+    const bool aborted = !held.empty() && rng_() % 8 == 0;
+    if (aborted) {
+      for (const auto& [p, b] : held) tree_->release_reserved(b);
+      held.clear();
+      ++st_.reserve_aborts;
+    }
     const std::vector<std::pair<int, int>> want = tree_->insert(S.tokens, q, cuts, epoch_, S.scope);
     int deepest = 0;
     for (const auto& [node, pos] : want) deepest = std::max(deepest, pos);
@@ -365,11 +381,18 @@ class Sim {
           tree_->add_state(node, epoch_);
           continue;
         }
+        if (const auto h = held.find(pos); h != held.end() && pos != deepest) {
+          if (tree_->attach_state(node, h->second, epoch_, PrefixKvTree::StateKind::Candidate)) ++st_.reserve_attached;
+          held.erase(h);
+          continue;
+        }
         static const PrefixKvTree::StateKind kinds[] = {PrefixKvTree::StateKind::Middle, PrefixKvTree::StateKind::Middle,
                                                         PrefixKvTree::StateKind::Candidate,
                                                         PrefixKvTree::StateKind::Window};
         tree_->add_state(node, epoch_, pos == deepest ? PrefixKvTree::StateKind::End : kinds[rng_() % 4]);
       }
+    for (const auto& [p, b] : held) tree_->release_reserved(b);  // no node wanted it (it holds a state already)
+    if (tree_->reserved() != 0) fail("R4: a reserved state buffer outlived its pass");
     if (auto_) tree_->settle();
     t6_end(before);
     active_ = nullptr;
@@ -895,10 +918,12 @@ int main() {
     const Stats& s = sim.stats();
     const PrefixKvTree& t = sim.tree();
     std::printf("auto seed %llu: %d pages, %d sessions: %ld admits (tree %ld), %ld parks, %ld state drops (tiers "
-                "1-5: %ld %ld %ld %ld %ld), %ld trims (%ld tokens), %ld segment evictions, %ld audits: %s\n",
+                "1-5: %ld %ld %ld %ld %ld), %ld trims (%ld tokens), %ld segment evictions, %ld reserved attached, %ld "
+                "reserving passes aborted, %ld audits: %s\n",
                 static_cast<unsigned long long>(seed), sim.pages(), sim.sessions(), s.admits, s.tree, s.parks,
                 s.state_drops, t.state_drops(1), t.state_drops(2), t.state_drops(3), t.state_drops(4),
-                t.state_drops(5), t.tail_evictions(), t.tail_evicted_tokens(), s.leaf_evictions, s.audits,
+                t.state_drops(5), t.tail_evictions(), t.tail_evicted_tokens(), s.leaf_evictions, s.reserve_attached,
+                s.reserve_aborts, s.audits,
                 failures == before ? "ok" : "FAILED");
   }
   if (failures) {

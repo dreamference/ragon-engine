@@ -455,6 +455,25 @@ void auto_tests() {
     t.set_kind(node_at(t, a, 128), K::Window);
     const auto rs = t.rungs(t.match(a));
     EXPECT(rs.size() == 2 && rs[0].pos == 128 && rs[0].kind == K::Window && rs[1].kind == K::End);
+    // R4: a reserved buffer is never dropped for room (the budget holds two states and one reserve: the next reserve
+    // drops a state at or below its tier, the next the other, the one after finds only reserved bytes and fails), and clear() takes back what is still held;
+    // a stale attach or release after it is a no-op.
+    void* r4 = t.reserve_state(3, K::Candidate);
+    EXPECT(r4 && t.reserved() == 1 && t.bytes() == 3 * kState);
+    void* r5 = t.reserve_state(3, K::End);
+    EXPECT(r5 && t.reserved() == 2 && t.states() == 1 && t.bytes() == 3 * kState);
+    void* r6 = t.reserve_state(3, K::End);
+    void* r7 = r6 ? t.reserve_state(3, K::End) : nullptr;
+    EXPECT(r6 && !r7 && t.reserved() == 3 && t.states() == 0 && t.bytes() == 3 * kState && t.audit().ok());
+    t.release_reserved(r6);
+    h.end_session();
+    t.clear();
+    EXPECT(t.reserved() == 0 && t.bytes() == 0 && t.states() == 0);
+    t.release_reserved(r4);
+    h.run(a, {}, 0);
+    t.insert(a, 256, {128, 256}, 4);
+    EXPECT(!t.attach_state(node_at(t, a, 128), r5, 4, K::Candidate) && t.states() == 0 && t.bytes() == 0);
+    EXPECT(t.add_state(node_at(t, a, 256), 4, K::End) != nullptr && t.bytes() == kState);
     h.end_session();
     EXPECT(t.audit().ok());
   }

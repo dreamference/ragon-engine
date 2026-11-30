@@ -507,6 +507,13 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : opts_(opts) {
         ops.drop = [this](int page) { kv_book_->release(page); };
       }
       kv_tree_ = std::make_unique<PrefixKvTree>(size, kv_book_ ? 0 : per_token, state, std::move(ops));
+      // Auto-prefix (R2/R4): the paged store only; the buffer store stays as it was.
+      if (opts_.auto_prefix && kv_book_) {
+        kv_tree_->set_auto(true);
+        auto_prefix_ = true;
+        std::fprintf(stderr, "prefix KV store: automatic prefix sharing on (rungs every %d tokens)\n",
+                     opts_.prefix_rung_tokens);
+      }
       std::fprintf(stderr, "prefix KV store: %zu MB of %d asked (%zu MB free %s, %zu kept free; %zu KB a token, %zu MB a state)\n",
                    size >> 20, mb, free_b >> 20, when, reserve >> 20, per_token >> 10, state >> 20);
     } else {
@@ -727,10 +734,12 @@ Engine::~Engine() {
 void Engine::reset() {
   reset_session();
   ckpts_.clear();
+  for (Session& s : sessions_) kv_release_rungs(s);  // R4: clear() takes every reserved buffer back
   if (kv_tree_) kv_store_dropped([&] { kv_tree_->clear(); });
 }
 
 void Engine::reset_session() {
+  kv_release_rungs(*s_);
   reset_state();
   check(cudaStreamSynchronize(stream_), "reset");
   s_->history.clear();
@@ -1409,18 +1418,101 @@ void Engine::kv_restore(const PrefixKvTree::Match& m, int n) {
 }
 
 void Engine::kv_insert(const PrefillCursor& cur) {
+  using Kind = PrefixKvTree::StateKind;
+  auto candidate_at = [&](int pos) {
+    for (const PrefillCursor::Rung& r : cur.rungs)
+      if (r.pos == pos) return r.candidate;
+    return false;
+  };
   // Paged (P4c): the new nodes hold the active session's pages; making room in the budget may drop older nodes'.
   kv_store_dropped([&] {
     const std::vector<std::pair<int, int>> want =
         kv_tree_->insert(cur.prompt, cur.kv_q, cur.kv_cuts, cur.kv_epoch, s_->scope);
-    // Each cut's state from the checkpoint store (this prefill saved them; one the store had no room for is left out).
-    for (const auto& [node, pos] : want)
-      for (const Checkpoint& k : ckpts_)
-        if (k.pos == pos && k.scope == s_->scope && std::equal(k.tokens.begin(), k.tokens.end(), cur.prompt.begin())) {
-          if (void* st = kv_tree_->add_state(node, cur.kv_epoch)) copy_slot(state_view(st), ckpt_slots_[k.slot]);
+    for (const auto& [node, pos] : want) {
+      const Kind kind = auto_prefix_ && candidate_at(pos) ? Kind::Candidate : Kind::Middle;
+      // R4: a rung's state the prefill took into a reserved buffer goes to its node as is (no copy).
+      bool held = false;
+      for (Session::HeldRung& h : s_->held_rungs)
+        if (h.pos == pos && h.buf) {
+          kv_tree_->attach_state(node, h.buf, cur.kv_epoch, h.candidate ? Kind::Candidate : Kind::Middle);
+          h.buf = nullptr;
+          held = true;
           break;
         }
+      if (held) continue;
+      // Each cut's state from the checkpoint store (this prefill saved them; one the store had no room for is left out).
+      for (const Checkpoint& k : ckpts_)
+        if (k.pos == pos && k.scope == s_->scope && std::equal(k.tokens.begin(), k.tokens.end(), cur.prompt.begin())) {
+          if (void* st = kv_tree_->add_state(node, cur.kv_epoch, kind)) copy_slot(state_view(st), ckpt_slots_[k.slot]);
+          break;
+        }
+    }
+    if (!auto_prefix_) return;
+    // R4: the held rungs no node took (their node held a state already, or the insert stopped short of them) go back.
+    std::vector<int> planned;  // this prefill's candidates, as positions
+    for (Session::HeldRung& h : s_->held_rungs) {
+      if (h.candidate) planned.push_back(h.pos);
+      if (h.buf) kv_tree_->release_reserved(h.buf);
+    }
+    s_->held_rungs.clear();
+    // 2.2 item 3: the conversation's window rung is its deepest candidate at or below L - span; the candidates above
+    // it wait (tier 3), those below it become middle rungs. A planned candidate whose node held a middle rung already
+    // becomes one; an end rung (R3's park) counts as a candidate there and keeps its kind.
+    const int L = static_cast<int>(cur.prompt.size());
+    const int span = draft_ ? draft_->config().sliding_window : 0;
+    std::vector<PrefixKvTree::Rung> cands;
+    for (const PrefixKvTree::Rung& r : kv_tree_->rungs(kv_tree_->match(cur.prompt, s_->scope))) {
+      const bool planned_here = std::find(planned.begin(), planned.end(), r.pos) != planned.end();
+      if (r.kind == Kind::Candidate || r.kind == Kind::Window || (planned_here && r.kind == Kind::End)) {
+        cands.push_back(r);
+      } else if (planned_here && r.kind == Kind::Middle) {
+        kv_tree_->set_kind(r.node, Kind::Candidate);
+        cands.push_back({r.node, r.pos, Kind::Candidate});
+      }
+    }
+    std::vector<int> at;
+    for (const PrefixKvTree::Rung& r : cands) at.push_back(r.pos);
+    const int k = prefill_plan::window_rung(at, L, span);
+    for (int j = 0; j < static_cast<int>(cands.size()); ++j) {
+      if (cands[j].kind == Kind::End) continue;
+      kv_tree_->set_kind(cands[j].node, j == k ? Kind::Window : j > k ? Kind::Candidate : Kind::Middle);
+    }
+    kv_tree_->settle();
   });
+}
+
+prefill_plan::Rungs Engine::kv_auto_rungs(const ResumePlan& plan, int L) const {
+  if (!auto_prefix_) return {};
+  int last = -1;  // the conversation's deepest candidate at or below the resume point
+  for (const PrefixKvTree::Rung& r : kv_tree_->rungs(plan.kvm))
+    if ((r.kind == PrefixKvTree::StateKind::Candidate || r.kind == PrefixKvTree::StateKind::Window) &&
+        r.pos <= plan.reuse)
+      last = std::max(last, r.pos);
+  const int span = draft_ ? draft_->config().sliding_window : 0;
+  return prefill_plan::plan_rungs(L, plan.reuse, opts_.prefix_rung_tokens, span, last);
+}
+
+std::vector<int> Engine::kv_cuts_with(std::vector<int> cuts, const prefill_plan::Rungs& r) const {
+  for (const prefill_plan::Rungs::At& a : r.soft) cuts.push_back(a.pos);
+  if (r.start > 0) cuts.push_back(r.start);
+  std::sort(cuts.begin(), cuts.end());
+  cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
+  return cuts;
+}
+
+void* Engine::kv_reserve_rung(uint64_t epoch, bool candidate) {
+  void* buf = nullptr;
+  kv_store_dropped([&] {
+    buf = kv_tree_->reserve_state(epoch, candidate ? PrefixKvTree::StateKind::Candidate : PrefixKvTree::StateKind::Middle);
+  });
+  return buf;
+}
+
+void Engine::kv_release_rungs(Session& s) {
+  if (kv_tree_)
+    for (const Session::HeldRung& h : s.held_rungs)
+      if (h.buf) kv_tree_->release_reserved(h.buf);
+  s.held_rungs.clear();
 }
 
 void Engine::copy_slot(const StateSlot& dst, const StateSlot& src) {
@@ -2376,7 +2468,7 @@ int Engine::kv_resume_need(const Session& self, const ResumePlan& plan, const st
   // shares the page the first decode step writes, which copies it first (one page more; counted even when the store
   // holds that run already, and only when the pool could hold it at all).
   if (kv_tree_ && kv_tree_->paged() && L < opts_.max_context && pages < kv_book_->capacity()) {
-    const std::vector<int> cuts = kv_store_cuts(prompt, plan.branch_at);
+    const std::vector<int> cuts = kv_cuts_with(kv_store_cuts(prompt, plan.branch_at), kv_auto_rungs(plan, L));
     if (!cuts.empty() && KvPool::index_of(cuts.back() - 1) == KvPool::index_of(L)) need += 1;
   }
   return need;
@@ -2392,7 +2484,8 @@ std::vector<int> Engine::kv_store_cuts(const std::vector<int>& prompt, int branc
       ++messages;
     }
   if (branch_at > 0) cuts.push_back(branch_at);
-  std::erase_if(cuts, [&](int c) { return c >= L || c > opts_.checkpoint_limit; });
+  // Auto mode keeps prefixes of any length (its rungs and the end rung bound what it holds), so no checkpoint_limit.
+  std::erase_if(cuts, [&](int c) { return c >= L || (!auto_prefix_ && c > opts_.checkpoint_limit); });
   std::sort(cuts.begin(), cuts.end());
   cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
   return cuts;
@@ -2402,6 +2495,7 @@ Engine::PrefillCursor Engine::begin_prefill(const std::vector<int>& prompt, bool
                                             const std::vector<PromptImage>* images) {
   if (prompt.empty()) throw std::runtime_error("empty prompt");
   side_join();
+  kv_release_rungs(*s_);  // R4: a prefill of this session that never reached its end (cancelled) held them
   // Where the prompt resumes, planned before anything changes (P4c: the pool's need depends on the source's pages).
   // The truncation below does not change the choice: it keeps every position below the prompt's end, and the drafter
   // ring's valid start only moves to the cut, past any usable resume point.
@@ -2525,6 +2619,17 @@ Engine::PrefillCursor Engine::begin_prefill(const std::vector<int>& prompt, bool
     if (reuse - furthest >= opts_.prefill_chunk) save_checkpoint(reuse, cur.ckpt_epoch, &s_->snap, true);
   }
   if (draft_ && window > reuse) s_->dkv_lo = window;
+  // Auto-prefix R4: the rungs this pass keeps. The start candidate (3b) is the state the pass starts from, copied
+  // now into a buffer the store reserves for it (none when the store holds a state there already: kv_insert then
+  // makes that one the candidate).
+  const prefill_plan::Rungs rungs = kv_auto_rungs(plan, L);
+  if (rungs.start > 0) {
+    bool stored = false;
+    for (const PrefixKvTree::Rung& r : kv_tree_->rungs(kvm)) stored = stored || r.pos == rungs.start;
+    void* buf = stored ? nullptr : kv_reserve_rung(cur.kv_epoch, true);
+    if (buf) copy_state(state_view(buf), true);
+    if (stored || buf) s_->held_rungs.push_back({rungs.start, true, buf});
+  }
   if (kv_book_) {
     // P4b: the pages up to the prompt's end and kKvGrowthPages more, mapped now (taken at admission, so a prefill never
     // stops half way for memory); the session's pages past them were released above. The session's own pages below
@@ -2583,9 +2688,15 @@ Engine::PrefillCursor Engine::begin_prefill(const std::vector<int>& prompt, bool
   }
   // What this prompt adds to the prefix KV store at its end: its first tokens up to the furthest of its first two
   // message ends and its branch point (the part another conversation can share), with states at those positions.
+  // Auto mode (R4): and its rungs, the soft ones captured inside the pass as the soft points are (or at a chunk end
+  // that falls on one).
   if (kv_tree_) {
-    cur.kv_cuts = kv_store_cuts(prompt, branch_at);
+    cur.kv_cuts = kv_cuts_with(kv_store_cuts(prompt, branch_at), rungs);
     cur.kv_q = cur.kv_cuts.empty() ? 0 : cur.kv_cuts.back();
+    for (const prefill_plan::Rungs::At& a : rungs.soft) {
+      cur.rungs.push_back({a.pos, a.candidate});
+      if (!std::binary_search(cur.bounds.begin(), cur.bounds.end(), a.pos)) cur.rung_soft.push_back(a.pos);
+    }
   }
   cur.snap_at = align(L);  // the end-of-prompt state is kept here (the tokens after it are re-prefilled)
   cur.window = window;
@@ -2695,6 +2806,8 @@ bool Engine::joint_eligible(const PrefillCursor& cur) const {
     if (b > i && b < L) return false;
   for (int b : cur.soft)
     if (b > i && b < L) return false;
+  for (const PrefillCursor::Rung& r : cur.rungs)  // R4: a rung's state is taken by chunk_begin/chunk_end only
+    if (r.pos > i && r.pos < L) return false;
   return true;
 }
 
@@ -2801,35 +2914,39 @@ Engine::ChunkRun Engine::chunk_begin(PrefillCursor& cur, int max_tokens) {
   int chunk = max_tokens > 0 ? std::min(max_tokens, opts_.prefill_chunk) : opts_.prefill_chunk;
   chunk = std::max(kResumeAlign, chunk - chunk % kResumeAlign);
   const int i = cur.next, snap_at = cur.snap_at;
-  int end = std::min(i + chunk, L);
-  for (int b : cur.bounds)
-    if (b > i && b < end) {
-      end = b;
-      break;
-    }
-  // The soft points inside the chunk (BACKLOG 35): the pass captures one state; the snap takes precedence (the first
-  // soft point then ends the chunk), and a second soft point ends it too.
-  std::vector<int> caught;
-  for (int b : cur.soft)
-    if (b > i && b < end) caught.push_back(b);
-  if (snap_at > i && snap_at < end && !caught.empty()) {
-    end = caught[0];
-    caught.clear();
-  }
-  if (caught.size() > 1) {
-    end = caught[1];
-    caught.resize(1);
-  }
+  static_assert(prefill_plan::kAlign == kResumeAlign && prefill_plan::kRowsMax == kRowsMax);
+  // The soft points inside the chunk (BACKLOG 35, and R4's rungs): the pass captures one state; the snap takes
+  // precedence (the first soft point then ends the chunk), and a second soft point ends it too (prefill_plan.hpp).
+  const prefill_plan::Chunk c =
+      prefill_plan::split_chunk(i, chunk, L, snap_at, cur.bounds,
+                                cur.rung_soft.empty() ? cur.soft : prefill_plan::merge_soft(cur.soft, cur.rung_soft, {}));
+  const int end = c.end;
   // The end-of-prompt state at snap_at < end is captured inside the pass (no separate pass for the tail).
-  int keep_at = snap_at > i && snap_at < end ? snap_at - i : -1;
-  if (keep_at > 0) s_->snap_pos = -1;  // the snap is rewritten by the pass
+  int keep_at = c.keep_at;
+  if (keep_at > 0 && c.soft_at < 0) s_->snap_pos = -1;  // the snap is rewritten by the pass
   r.soft_at = -1;
-  if (keep_at < 0 && !caught.empty()) {  // a soft point's state, into the soft slot
-    if ((caught[0] - i) % kResumeAlign != 0 || end - i <= kRowsMax)
-      throw std::runtime_error("prefill: a soft checkpoint off the resume grid or on the rows path");
-    keep_at = caught[0] - i;
-    r.soft_at = caught[0];
-    keep_slot_ = &soft_slot_;
+  r.rung_at = -1;
+  r.rung_buf = nullptr;
+  if (c.soft_at > 0) {
+    const bool rung = std::binary_search(cur.rung_soft.begin(), cur.rung_soft.end(), c.soft_at);
+    if (std::binary_search(cur.soft.begin(), cur.soft.end(), c.soft_at)) {  // a soft point's state, into the soft slot
+      r.soft_at = c.soft_at;
+      keep_slot_ = &soft_slot_;
+      if (rung) r.rung_at = c.soft_at;  // chunk_end copies it for the store too
+    } else {  // R4: a rung only, straight into the buffer the store reserves for it (none: no capture)
+      bool candidate = false;
+      for (const PrefillCursor::Rung& g : cur.rungs) candidate = candidate || (g.pos == c.soft_at && g.candidate);
+      r.rung_buf = kv_reserve_rung(cur.kv_epoch, candidate);
+      if (r.rung_buf) {
+        rung_view_ = state_view(r.rung_buf);
+        keep_slot_ = &rung_view_;
+        r.rung_at = c.soft_at;
+        // Held from now on, so every release path (a failed pass, the next prefill, a reset) covers it.
+        s_->held_rungs.push_back({c.soft_at, candidate, r.rung_buf});
+      } else {
+        keep_at = -1;
+      }
+    }
   }
   r.i = i;
   r.end = end;
@@ -2867,6 +2984,10 @@ Engine::ChunkRun Engine::chunk_begin(PrefillCursor& cur, int max_tokens) {
     keep_slot_ = nullptr;
     chunk_img_.clear();
     chunk_mrope_ = false;
+    if (r.rung_buf) {
+      kv_tree_->release_reserved(r.rung_buf);
+      s_->held_rungs.pop_back();
+    }
     throw;
   }
   keep_slot_ = nullptr;
@@ -2887,9 +3008,10 @@ bool Engine::chunk_end(PrefillCursor& cur, const ChunkRun& run) {
   // prompt that shares the prefix. (A decode step's state is never kept, so only prefill needs this.)
   if (!all_finite(logits_)) {
     s_->pos = i;
+    kv_release_rungs(*s_);  // R4: this pass's rung (held since chunk_begin) and the earlier ones
     throw NonFiniteLogits();
   }
-  if (keep_at > 0 && run.soft_at < 0) s_->snap_pos = snap_at;
+  if (keep_at > 0 && run.soft_at < 0 && run.rung_at < 0) s_->snap_pos = snap_at;
   if (draft_) {
     const int first = std::max(pos0, window);
     if (first < pos0 + n) draft_materialize(pos0 + n - first, first, run.cap0 + first - pos0);  // still quantized_
@@ -2904,6 +3026,26 @@ bool Engine::chunk_end(PrefillCursor& cur, const ChunkRun& run) {
   const bool soft_end = std::binary_search(cur.soft.begin(), cur.soft.end(), end);
   if (end < L && (soft_end || std::binary_search(cur.bounds.begin(), cur.bounds.end(), end)))
     save_checkpoint(end, cur.ckpt_epoch, nullptr, soft_end);
+  // R4: the rung the pass captured, or the one this chunk ends at, held for kv_insert.
+  auto rung_candidate = [&](int pos, bool* is) {
+    for (const PrefillCursor::Rung& g : cur.rungs)
+      if (g.pos == pos) {
+        *is = g.candidate;
+        return true;
+      }
+    return false;
+  };
+  bool cand = false;
+  if (run.rung_at > 0 && !run.rung_buf && rung_candidate(run.rung_at, &cand))  // in the soft slot: a copy
+    if (void* buf = kv_reserve_rung(cur.kv_epoch, cand)) {
+      copy_slot(state_view(buf), soft_slot_);
+      s_->held_rungs.push_back({run.rung_at, cand, buf});
+    }
+  if (end < L && rung_candidate(end, &cand))
+    if (void* buf = kv_reserve_rung(cur.kv_epoch, cand)) {
+      copy_state(state_view(buf), true);
+      s_->held_rungs.push_back({end, cand, buf});
+    }
   cur.stats.chunks += 1;
   if (end < L) {
     cur.stats.compute_seconds +=
@@ -2911,6 +3053,7 @@ bool Engine::chunk_end(PrefillCursor& cur, const ChunkRun& run) {
     return false;
   }
   if (kv_tree_ && cur.kv_q > 0) kv_insert(cur);
+  kv_release_rungs(*s_);  // what kv_insert did not take (none without a store entry)
   check(cudaStreamSynchronize(stream_), "prefill");
   s_->prompt_len = L;
   s_->turn_start = L;  // a raw prompt without message boundaries is bound only when extended whole
