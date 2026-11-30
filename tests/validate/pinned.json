@@ -5,21 +5,21 @@
   "vision": "vision.jsonl",
   "platforms": {
     "gb10": {
-      "box": "third-puffin",
+      "box": "the GB10 validate box",
       "model": {"repo": "RadixArk/Qwen3.8-27B-NVFP4", "revision": "52d1adc5f38aa5ebf099c29ed7025ba34cfbb854"},
       "text": ["{build}/ragon-run", "--model", "{model}", "--prompts-file", "{prompts}", "--max-tokens", "{max_tokens}", "--ids-out"],
       "vision": ["{build}/ragon-run", "--model", "{model}", "--vision-prompts", "{vision}", "--max-tokens", "{max_tokens}", "--ids-out"],
       "weights": null
     },
     "mac": {
-      "box": "puffin-mini-2",
+      "box": "the Mac validate box",
       "model": {"repo": "RadixArk/Qwen3.8-27B-NVFP4", "revision": "52d1adc5f38aa5ebf099c29ed7025ba34cfbb854"},
       "text": null,
       "vision": null,
       "weights": null
     },
     "windows": {
-      "box": "win2-box",
+      "box": "the Windows validate box",
       "model": {"repo": "RadixArk/Qwen3.8-27B-NVFP4", "revision": "52d1adc5f38aa5ebf099c29ed7025ba34cfbb854"},
       "text": null,
       "vision": null,
