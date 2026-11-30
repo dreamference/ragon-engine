@@ -26,7 +26,13 @@ class Checkpoint {
  public:
   void open(Queue& q, const std::string& dir);
   bool has(const std::string& name) const { return where_.count(name) != 0; }
-  Tensor get(const std::string& name);    // a view into the mapped shard (copied if not 16-byte aligned)
+  // How get() treats a tensor whose data is not 16-byte aligned in its shard (the kernels load 16 bytes at a time):
+  // kDevice copies it on the GPU (ordered before later work on the queue; the host must not read it before a sync),
+  // kHost copies it on the CPU, kRaw returns the unaligned view (for a tensor converted, or not used at all, later).
+  enum Mode { kDevice, kHost, kRaw };
+  Tensor get(const std::string& name, Mode mode = kDevice);  // a view into the mapped shard (copied if unaligned)
+  View materialize(View v, size_t bytes, Mode mode = kDevice);  // v itself if 16-byte aligned, else an aligned copy
+  std::string key_material() const;  // every shard's name, size, modification time and header (the q4 cache key)
   View f32(const std::string& name);       // a small tensor converted to f32 on the host
   float scalar(const std::string& name);
   size_t mapped_bytes() const { return mapped_; }
@@ -36,6 +42,7 @@ class Checkpoint {
     std::string path;
     const uint8_t* base = nullptr;
     size_t size = 0, data = 0;  // data = 8 + header length
+    int64_t mtime_s = 0, mtime_ns = 0;
     id<MTLBuffer> buf = nil;
     NSDictionary* hdr = nil;
   };
@@ -184,8 +191,9 @@ class Model {
   void layer(size_t i, int T, int pos0, const Dump& dump);  // one decoder layer over h_'s T rows
   void dequant(id<MTLComputeCommandEncoder> e, const Lin& l, View out);
   void attention(Layer& L, int T, int pos0, const Dump& dump, const std::string& tag);
-  Lin lin(const std::string& prefix) { return lin_of(ck_, prefix); }
-  Lin lin_of(Checkpoint& ck, const std::string& prefix);
+  Lin lin(const std::string& prefix, bool raw = false) { return lin_of(ck_, prefix, raw); }
+  // raw: an FP8 weight stays an unaligned view if it is one (the q4 conversion or its cache replaces it)
+  Lin lin_of(Checkpoint& ck, const std::string& prefix, bool raw = false);
   // drafter
   void capture(int T, int pos0, size_t layer);  // the target layer's rows inside [cap_lo_, cap_hi_) into cap_
   void draft_materialize(int n, int pos0);        // cap_ rows 0 .. n-1 (positions pos0 ..) into the ring
@@ -277,6 +285,15 @@ class Model {
                         // 4, 8, 128, 192 = the first flash kernel
   View kdq_, vdq_;    // int8 KV: bfloat scratch of one layer's cache for the prefill matmuls
   void to_q4(Lin& l);  // the Mac-native 4-bit projection option (RAGON_METAL_PROJ=q4)
+  // RAGON_METAL_PROJ=q4: the converted projections in a cache file (next to the model, else in the user's cache
+  // directory), keyed by the checkpoint, the kernel source and the GPU; mapped on later starts instead of converted.
+  void q4_project(const std::string& dir, const std::string& keep);
+  bool q4_cache_load(const std::string& path, const std::string& key, const std::vector<Lin*>& ls);
+  void q4_cache_save(const std::string& path, const std::string& key, const std::vector<Lin*>& ls);
+  void weights_hash(const std::vector<Lin*>& q4) const;  // RAGON_METAL_WEIGHT_HASH=1: SHA-256 of the layer weights
+  bool q4_ = false;
+  std::string q4_keep_ = ",";  // RAGON_METAL_PROJ_KEEP, comma-delimited
+  bool q4_target(const char* name) const { return q4_ && q4_keep_.find(std::string(",") + name + ",") == std::string::npos; }
   int attn_nch_ = 16, attn_chunk_min_ = 64;  // fused decode attention: max key chunks, min keys a chunk
   int prof_ = 0;
   size_t wdq_cap_ = 0;

@@ -91,4 +91,7 @@ inline void bind_args(id<MTLComputeCommandEncoder> e, NSUInteger index, const A&
 // since the first, and the bytes Queue::alloc zero-filled meanwhile.
 void load_mark(const char* phase);
 
+// kernels.metal as compiled at start (the q4 cache key covers it).
+const char* kernels_source();
+
 }  // namespace ragon::metal

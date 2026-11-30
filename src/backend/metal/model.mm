@@ -1,5 +1,6 @@
 #include "backend/metal/model.hpp"
 
+#include <CommonCrypto/CommonDigest.h>
 #include <dispatch/dispatch.h>
 
 #include "core/accept.hpp"
@@ -16,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 
 namespace ragon::metal {
 
@@ -72,6 +74,8 @@ void Checkpoint::open(Queue& q, const std::string& dir) {
     struct stat st;
     fstat(fd, &st);
     s.size = size_t(st.st_size);
+    s.mtime_s = int64_t(st.st_mtimespec.tv_sec);
+    s.mtime_ns = int64_t(st.st_mtimespec.tv_nsec);
     const size_t len = (s.size + page - 1) / page * page;
     void* p = mmap(nullptr, len, PROT_READ, MAP_SHARED, fd, 0);
     ::close(fd);
@@ -98,7 +102,7 @@ void Checkpoint::open(Queue& q, const std::string& dir) {
   }
 }
 
-Tensor Checkpoint::get(const std::string& name) {
+Tensor Checkpoint::get(const std::string& name, Mode mode) {
   auto it = where_.find(name);
   if (it == where_.end()) fail("missing tensor " + name);
   Shard& s = shards_[it->second];
@@ -109,18 +113,34 @@ Tensor Checkpoint::get(const std::string& name) {
   NSArray* offs = e[@"data_offsets"];
   const size_t a = [offs[0] unsignedLongLongValue], b = [offs[1] unsignedLongLongValue];
   t.bytes = b - a;
-  const size_t off = s.data + a;
-  if (off % 16 == 0) {
-    t.v = {s.buf, off};
-  } else {
-    t.v = q_->alloc(t.bytes);
-    std::memcpy(t.v.host<uint8_t>(), s.base + off, t.bytes);
-  }
+  t.v = materialize({s.buf, s.data + a}, t.bytes, mode);
   return t;
 }
 
+View Checkpoint::materialize(View v, size_t bytes, Mode mode) {
+  if (v.off % 16 == 0 || mode == kRaw) return v;
+  static const bool cpu = std::getenv("RAGON_METAL_CPU_COPY") != nullptr;  // A/B: the old host copy
+  View out = q_->alloc(bytes);
+  // the blit wants 4-byte multiples; a GPU copy of 12 GB of an unaligned shard takes ~0.1 s, the host one ~1 s
+  if (mode == kDevice && !cpu && bytes % 4 == 0 && v.off % 4 == 0)
+    q_->copy(v, out, bytes);
+  else
+    std::memcpy(out.host<uint8_t>(), v.host<uint8_t>(), bytes);
+  return out;
+}
+
+std::string Checkpoint::key_material() const {
+  std::string k;
+  for (const Shard& s : shards_) {
+    k += s.path.substr(s.path.rfind('/') + 1) + "\n" + std::to_string(s.size) + " " + std::to_string(s.mtime_s) + "." +
+         std::to_string(s.mtime_ns) + "\n";
+    k.append(reinterpret_cast<const char*>(s.base) + 8, s.data - 8);
+  }
+  return k;
+}
+
 View Checkpoint::f32(const std::string& name) {
-  Tensor t = get(name);
+  Tensor t = get(name, kHost);
   size_t n = 1;
   for (int64_t d : t.shape) n *= size_t(d);
   View out = q_->alloc(n * 4);
@@ -137,7 +157,7 @@ View Checkpoint::f32(const std::string& name) {
 }
 
 float Checkpoint::scalar(const std::string& name) {
-  Tensor t = get(name);
+  Tensor t = get(name, kHost);
   if (t.dtype == "F32") return *t.v.host<float>();
   if (t.dtype == "BF16") return bf16_to_f32(*t.v.host<uint16_t>());
   fail(name + ": unexpected scalar dtype " + t.dtype);
@@ -147,10 +167,10 @@ float Checkpoint::scalar(const std::string& name) {
 
 static const char* kPfx = "model.language_model.";
 
-Lin Model::lin_of(Checkpoint& ck_, const std::string& prefix) {
+Lin Model::lin_of(Checkpoint& ck_, const std::string& prefix, bool raw) {
   Lin l;
-  Tensor w = ck_.get(prefix + ".weight");
-  l.w = w.v;
+  Tensor w = ck_.get(prefix + ".weight", Checkpoint::kRaw);
+  l.w = raw && w.dtype == "F8_E4M3" ? w.v : ck_.materialize(w.v, w.bytes);
   l.N = uint32_t(w.shape[0]);
   if (w.dtype == "U8") {
     l.fmt = Lin::kNvfp4;
@@ -217,6 +237,17 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk) {
   NSArray* types = tc[@"layer_types"];
   const int L = I(@"num_hidden_layers");
 
+  // Projection weights: the checkpoint's FP8 as shipped (default) or the Mac-native 4-bit option (q4_project).
+  if (const char* pj = std::getenv("RAGON_METAL_PROJ")) {
+    if (std::string(pj) == "q4") {
+      q4_ = true;
+      // RAGON_METAL_PROJ_KEEP: comma-separated projections that stay FP8 (qkv,z,a,b,out,q,k,v,o).
+      const char* kp = std::getenv("RAGON_METAL_PROJ_KEEP");
+      q4_keep_ = std::string(",") + (kp ? kp : "") + ",";
+    } else if (std::string(pj) != "fp8") {
+      fail(std::string("RAGON_METAL_PROJ: unknown value ") + pj + " (fp8 or q4)");
+    }
+  }
   ck_.open(q, dir);
   load_mark("map");
   Tensor emb = ck_.get(std::string(kPfx) + "embed_tokens.weight");
@@ -234,10 +265,10 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk) {
     Ly.post_norm = ck_.f32(p + "post_attention_layernorm.weight");
     if (Ly.attn) {
       const std::string a = p + "self_attn.";
-      Ly.q = lin(a + "q_proj");
-      Ly.k = lin(a + "k_proj");
-      Ly.v = lin(a + "v_proj");
-      Ly.o = lin(a + "o_proj");
+      Ly.q = lin(a + "q_proj", q4_target("q"));
+      Ly.k = lin(a + "k_proj", q4_target("k"));
+      Ly.v = lin(a + "v_proj", q4_target("v"));
+      Ly.o = lin(a + "o_proj", q4_target("o"));
       Ly.q_norm = ck_.f32(a + "q_norm.weight");
       Ly.k_norm = ck_.f32(a + "k_norm.weight");
       const size_t kvb = kv8_ ? 1 : 2;
@@ -249,11 +280,11 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk) {
       }
     } else {
       const std::string a = p + "linear_attn.";
-      Ly.qkv = lin(a + "in_proj_qkv");
-      Ly.z = lin(a + "in_proj_z");
-      Ly.a = lin(a + "in_proj_a");
-      Ly.b = lin(a + "in_proj_b");
-      Ly.out = lin(a + "out_proj");
+      Ly.qkv = lin(a + "in_proj_qkv", q4_target("qkv"));
+      Ly.z = lin(a + "in_proj_z", q4_target("z"));
+      Ly.a = lin(a + "in_proj_a", q4_target("a"));
+      Ly.b = lin(a + "in_proj_b", q4_target("b"));
+      Ly.out = lin(a + "out_proj", q4_target("out"));
       Ly.conv_w = ck_.f32(a + "conv1d.weight");
       Ly.A_log = ck_.f32(a + "A_log");
       Ly.dt_bias = ck_.f32(a + "dt_bias");
@@ -267,24 +298,7 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk) {
   }
 
   load_mark("layers+kv");
-  // Projection weights: the checkpoint's FP8 as shipped (default) or the Mac-native 4-bit option, converted here.
-  if (const char* pj = std::getenv("RAGON_METAL_PROJ")) {
-    if (std::string(pj) == "q4") {
-      // RAGON_METAL_PROJ_KEEP: comma-separated projections that stay FP8 (qkv,z,a,b,out,q,k,v,o).
-      const char* kp = std::getenv("RAGON_METAL_PROJ_KEEP");
-      const std::string keep = std::string(",") + (kp ? kp : "") + ",";
-      static const char* names[] = {"qkv", "z", "a", "b", "out", "q", "k", "v", "o"};
-      for (Layer& Ly : layers_) {
-        Lin* lins[] = {&Ly.qkv, &Ly.z, &Ly.a, &Ly.b, &Ly.out, &Ly.q, &Ly.k, &Ly.v, &Ly.o};
-        for (int i = 0; i < 9; ++i)
-          if (lins[i]->fmt == Lin::kFp8 && lins[i]->N && keep.find(std::string(",") + names[i] + ",") == std::string::npos)
-            to_q4(*lins[i]);
-      }
-      q.sync();
-    } else if (std::string(pj) != "fp8") {
-      fail(std::string("RAGON_METAL_PROJ: unknown value ") + pj + " (fp8 or q4)");
-    }
-  }
+  q4_project(dir, q4_keep_);
 
   load_mark("q4 convert");
   const size_t C = size_t(pad64(C_));  // prefill matmuls write whole 64-row tiles
@@ -431,7 +445,9 @@ void Model::self_check() {
     take(10);
     return out;
   };
-  const std::vector<float> a = run(), b = run();
+  const std::vector<float> a = run();
+  load_mark("check run 1");
+  const std::vector<float> b = run();
   reset();
   size_t bad = 0, diff = 0;
   for (size_t i = 0; i < a.size(); ++i) {
@@ -456,6 +472,208 @@ void Model::to_q4(Lin& l) {
   l.fmt = Lin::kQ4;
   l.w = w;
   l.sc = sb;  // l.scale (the per-tensor FP8 scale) stays
+}
+
+namespace {
+
+std::string sha256_hex(const std::string& data) {
+  unsigned char d[CC_SHA256_DIGEST_LENGTH];
+  CC_SHA256(data.data(), CC_LONG(data.size()), d);
+  static const char* hx = "0123456789abcdef";
+  std::string out;
+  for (unsigned char c : d) out += hx[c >> 4], out += hx[c & 15];
+  return out;
+}
+
+// The q4 cache file: one 16 KiB-aligned header, then each projection's codes and its (scale, bias) pairs.
+constexpr char kQ4Magic[8] = {'R', 'A', 'G', 'O', 'N', 'Q', '4', '\0'};
+constexpr uint32_t kQ4Version = 1;
+constexpr size_t kQ4Page = 16384;
+struct Q4Head {
+  char magic[8];
+  uint32_t version, count;
+  char key[64];
+};
+struct Q4Entry {
+  uint32_t N, K;
+  uint64_t w, sb;  // file offsets
+};
+size_t q4_w_bytes(const Lin& l) { return size_t(l.N) * l.K / 2; }
+size_t q4_sb_bytes(const Lin& l) { return size_t(l.N) * (l.K / 64) * 4; }
+size_t round_up(size_t v, size_t a) { return (v + a - 1) / a * a; }
+
+}  // namespace
+
+void Model::q4_project(const std::string& dir, const std::string& keep) {
+  std::vector<Lin*> ls;
+  if (q4_) {
+    static const char* names[] = {"qkv", "z", "a", "b", "out", "q", "k", "v", "o"};
+    for (Layer& Ly : layers_) {
+      Lin* lins[] = {&Ly.qkv, &Ly.z, &Ly.a, &Ly.b, &Ly.out, &Ly.q, &Ly.k, &Ly.v, &Ly.o};
+      for (int i = 0; i < 9; ++i)
+        if (lins[i]->fmt == Lin::kFp8 && lins[i]->N && q4_target(names[i])) ls.push_back(lins[i]);
+    }
+  }
+  if (!ls.empty()) {
+    // RAGON_METAL_Q4_CACHE: 0 converts at every start, a directory puts the cache file there
+    const char* cv = std::getenv("RAGON_METAL_Q4_CACHE");
+    const bool on = !(cv && std::string(cv) == "0");
+    std::string path;
+    std::string km = std::string("ragon-metal-q4 v") + std::to_string(kQ4Version) + "\n" + kernels_source() + "\n" +
+                     [[q_->dev name] UTF8String] + "\nkeep " + keep + "\n" + ck_.key_material();
+    for (const Lin* l : ls) km += std::to_string(l->N) + "x" + std::to_string(l->K) + ",";
+    const std::string key = sha256_hex(km);
+    if (on) {
+      std::string d = dir;
+      while (d.size() > 1 && d.back() == '/') d.pop_back();
+      std::string base = d.substr(d.rfind('/') + 1);
+      if (cv && *cv) {
+        path = std::string(cv) + "/" + base + "-q4-" + key.substr(0, 16) + ".bin";
+      } else if (access(d.c_str(), W_OK) == 0) {
+        path = d + "/.ragon-metal-q4-" + key.substr(0, 16) + ".bin";
+      } else if (const char* home = std::getenv("HOME")) {
+        const std::string cdir = std::string(home) + "/Library/Caches/ragon/metal-q4";
+        [[NSFileManager defaultManager] createDirectoryAtPath:[NSString stringWithUTF8String:cdir.c_str()]
+                                  withIntermediateDirectories:YES attributes:nil error:nil];
+        path = cdir + "/" + base + "-q4-" + key.substr(0, 16) + ".bin";
+      }
+    }
+    if (path.empty() || !q4_cache_load(path, key, ls)) {
+      for (Lin* l : ls) {
+        l->w = ck_.materialize(l->w, size_t(l->N) * l->K);  // q4_quant loads 16 bytes at a time
+        to_q4(*l);
+      }
+      q_->sync();
+      if (!path.empty()) q4_cache_save(path, key, ls);
+    }
+  }
+  q_->sync();  // the unaligned tensors' GPU copies
+  weights_hash(ls);
+}
+
+bool Model::q4_cache_load(const std::string& path, const std::string& key, const std::vector<Lin*>& ls) {
+  const int fd = ::open(path.c_str(), O_RDONLY);
+  if (fd < 0) return false;
+  struct stat st;
+  Q4Head h{};
+  const bool head_ok = fstat(fd, &st) == 0 && size_t(st.st_size) >= kQ4Page && size_t(st.st_size) % kQ4Page == 0 &&
+                       ::pread(fd, &h, sizeof h, 0) == ssize_t(sizeof h) && std::memcmp(h.magic, kQ4Magic, 8) == 0 &&
+                       h.version == kQ4Version && h.count == ls.size() && std::memcmp(h.key, key.data(), 64) == 0;
+  void* p = head_ok ? mmap(nullptr, size_t(st.st_size), PROT_READ, MAP_SHARED, fd, 0) : MAP_FAILED;
+  ::close(fd);
+  if (p == MAP_FAILED) {
+    std::fprintf(stderr, "metal model: q4 cache %s does not match this checkpoint and engine: converting\n", path.c_str());
+    return false;
+  }
+  const size_t len = size_t(st.st_size);
+  const Q4Entry* es = reinterpret_cast<const Q4Entry*>(static_cast<const uint8_t*>(p) + sizeof(Q4Head));
+  bool ok = sizeof(Q4Head) + ls.size() * sizeof(Q4Entry) <= kQ4Page;
+  for (size_t i = 0; ok && i < ls.size(); ++i) {
+    const Q4Entry& e = es[i];
+    ok = e.N == ls[i]->N && e.K == ls[i]->K && e.w % 256 == 0 && e.sb % 256 == 0 && e.w + q4_w_bytes(*ls[i]) <= len &&
+         e.sb + q4_sb_bytes(*ls[i]) <= len;
+  }
+  id<MTLBuffer> buf = ok ? [q_->dev newBufferWithBytesNoCopy:p length:len options:MTLResourceStorageModeShared
+                                                  deallocator:nil]
+                         : nil;
+  if (!buf) {
+    munmap(p, len);
+    std::fprintf(stderr, "metal model: q4 cache %s unusable: converting\n", path.c_str());
+    return false;
+  }
+  for (size_t i = 0; i < ls.size(); ++i) {  // the mapping lives as long as the process, like the checkpoint's
+    ls[i]->fmt = Lin::kQ4;
+    ls[i]->w = {buf, size_t(es[i].w)};
+    ls[i]->sc = {buf, size_t(es[i].sb)};
+  }
+  std::fprintf(stderr, "metal model: q4 projections mapped from %s (%.2f GiB)\n", path.c_str(), double(len) / (1 << 30));
+  return true;
+}
+
+void Model::q4_cache_save(const std::string& path, const std::string& key, const std::vector<Lin*>& ls) {
+  // Written once, on a background thread: the converted buffers never change after load. A temporary name, renamed
+  // when complete, so a stopped process leaves no half file under the cache name.
+  std::vector<Lin> copy;
+  for (const Lin* l : ls) copy.push_back(*l);
+  std::thread([path, key, copy] {
+    std::vector<Q4Entry> es(copy.size());
+    size_t at = round_up(sizeof(Q4Head) + copy.size() * sizeof(Q4Entry), kQ4Page);
+    for (size_t i = 0; i < copy.size(); ++i) {
+      es[i] = {copy[i].N, copy[i].K, at, 0};
+      at = round_up(at + q4_w_bytes(copy[i]), 256);
+      es[i].sb = at;
+      at = round_up(at + q4_sb_bytes(copy[i]), 256);
+    }
+    const size_t len = round_up(at, kQ4Page);
+    const std::string tmp = path + ".tmp" + std::to_string(getpid());
+    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+      std::fprintf(stderr, "metal model: cannot write the q4 cache %s\n", tmp.c_str());
+      return;
+    }
+    Q4Head h{};
+    std::memcpy(h.magic, kQ4Magic, 8);
+    h.version = kQ4Version;
+    h.count = uint32_t(copy.size());
+    std::memcpy(h.key, key.data(), 64);
+    bool ok = ftruncate(fd, off_t(len)) == 0 && ::pwrite(fd, &h, sizeof h, 0) == ssize_t(sizeof h) &&
+              ::pwrite(fd, es.data(), es.size() * sizeof(Q4Entry), sizeof h) == ssize_t(es.size() * sizeof(Q4Entry));
+    auto put = [&](const View& v, size_t n, uint64_t off) {
+      const uint8_t* src = v.host<uint8_t>();
+      for (size_t d = 0; ok && d < n;) {
+        const ssize_t w = ::pwrite(fd, src + d, std::min(n - d, size_t(64) << 20), off_t(off + d));
+        if (w <= 0) ok = false;
+        else d += size_t(w);
+      }
+    };
+    for (size_t i = 0; i < copy.size(); ++i) {
+      put(copy[i].w, q4_w_bytes(copy[i]), es[i].w);
+      put(copy[i].sc, q4_sb_bytes(copy[i]), es[i].sb);
+    }
+    ok = ::close(fd) == 0 && ok;
+    if (!ok || ::rename(tmp.c_str(), path.c_str()) != 0) {
+      ::unlink(tmp.c_str());
+      std::fprintf(stderr, "metal model: writing the q4 cache %s failed\n", path.c_str());
+      return;
+    }
+    // older cache files of this checkpoint (another engine or checkpoint version) go
+    const size_t sl = path.rfind('/');
+    const std::string cdir = path.substr(0, sl), name = path.substr(sl + 1), stem = name.substr(0, name.size() - 20);
+    for (NSString* f in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:[NSString stringWithUTF8String:cdir.c_str()]
+                                                                             error:nil]) {
+      const std::string fn = [f UTF8String];
+      if (fn != name && fn.size() == name.size() && fn.compare(0, stem.size(), stem) == 0 &&
+          fn.compare(fn.size() - 4, 4, ".bin") == 0)
+        ::unlink((cdir + "/" + fn).c_str());
+    }
+    std::fprintf(stderr, "metal model: q4 projections written to %s (%.2f GiB)\n", path.c_str(), double(len) / (1 << 30));
+  }).detach();
+}
+
+void Model::weights_hash(const std::vector<Lin*>& q4) const {
+  const char* v = std::getenv("RAGON_METAL_WEIGHT_HASH");
+  if (!v || std::atoi(v) == 0) return;
+  auto lin_bytes = [](const Lin& l, std::string& out) {
+    const size_t nk = size_t(l.N) * l.K;
+    size_t w = 0, sc = 0;
+    switch (l.fmt) {
+      case Lin::kNvfp4: w = nk / 2, sc = nk / 16; break;
+      case Lin::kFp8: w = nk; break;
+      case Lin::kBf16: w = nk * 2; break;
+      case Lin::kQ4: w = nk / 2, sc = nk / 64 * 4; break;
+    }
+    if (!l.N) return;
+    out.append(l.w.host<char>(), w);
+    if (sc) out.append(l.sc.host<char>(), sc);
+  };
+  std::string all, q;
+  for (const Layer& Ly : layers_)
+    for (const Lin* l : {&Ly.qkv, &Ly.z, &Ly.a, &Ly.b, &Ly.out, &Ly.q, &Ly.k, &Ly.v, &Ly.o, &Ly.gate, &Ly.up, &Ly.down})
+      lin_bytes(*l, all);
+  lin_bytes(head_, all);
+  for (const Lin* l : q4) lin_bytes(*l, q);
+  std::fprintf(stderr, "metal model: weights sha256 %s (layers and head), q4 projections sha256 %s (%zu)\n",
+               sha256_hex(all).c_str(), sha256_hex(q).c_str(), q4.size());
 }
 
 void Model::reset() {
@@ -1299,7 +1517,7 @@ void Model::sparse_head_load(const std::string& dir) {
     return;
   }
   shck_.open(*q_, dir);
-  Tensor us = shck_.get("us"), vt = shck_.get("vt"), fx = shck_.get("fixed");
+  Tensor us = shck_.get("us"), vt = shck_.get("vt"), fx = shck_.get("fixed", Checkpoint::kHost);
   if (us.dtype != "BF16" || vt.dtype != "BF16" || fx.dtype != "I32" || us.shape.size() != 2 || vt.shape.size() != 2 ||
       us.shape[1] != 256 || us.shape[0] < V_ || vt.shape[0] != 256 || vt.shape[1] != dH_)
     fail("sparse head: us must be BF16 [>= vocab][256], vt BF16 [256][hidden], fixed I32");

@@ -13,6 +13,14 @@
 namespace ragon::metal {
 
 static size_t g_zeroed = 0;  // bytes Queue::alloc zero-filled (the load_mark report)
+static constexpr size_t kZeroFillMax = size_t(1) << 20;  // below: Queue::alloc zero-fills on the CPU
+
+static bool zero_check() {
+  static const bool on = [] { const char* v = std::getenv("RAGON_METAL_ZERO_CHECK"); return v && std::atoi(v) != 0; }();
+  return on;
+}
+
+const char* kernels_source() { return kMetalKernelsSource; }
 
 void load_mark(const char* phase) {
   static const bool on = [] { const char* v = std::getenv("RAGON_METAL_LOAD_TIMES"); return v && std::atoi(v) != 0; }();
@@ -88,8 +96,17 @@ uint32_t Queue::threads(const char* name, uint32_t want, bool shrink) {
 View Queue::alloc(size_t bytes) {
   id<MTLBuffer> b = [dev newBufferWithLength:(bytes ? bytes : 16) options:MTLResourceStorageModeShared];
   if (!b) die("buffer allocation", nil);
-  std::memset([b contents], 0, [b length]);
-  g_zeroed += [b length];
+  // A new buffer's memory comes zero-filled from the OS (newBufferWithLength: clears it). Writing the zeros again
+  // from the CPU faulted in every page at start (18 GiB at 128K context, ~0.7 s); kept only for small buffers, which
+  // may share pages with others. RAGON_METAL_ZERO_CHECK=1 verifies the large ones byte by byte.
+  if ([b length] < kZeroFillMax) {
+    std::memset([b contents], 0, [b length]);
+    g_zeroed += [b length];
+  } else if (zero_check()) {
+    const uint64_t* p = static_cast<const uint64_t*>([b contents]);
+    for (size_t i = 0, n = [b length] / 8; i < n; ++i)
+      if (p[i]) die("RAGON_METAL_ZERO_CHECK: a new buffer is not zero-filled", nil);
+  }
   return {b, 0};
 }
 
