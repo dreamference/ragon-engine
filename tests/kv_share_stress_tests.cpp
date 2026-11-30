@@ -117,7 +117,7 @@ class Sim {
     o.alloc = [](size_t n) { return std::malloc(n); };
     o.release = [](void* p) { std::free(p); };
     o.store = [](void*, int, int, int, int) {};
-    o.hold = [this](int from, int to) {
+    o.hold = [this](int, int from, int to) {
       std::vector<int> out;
       for (int i = KvPool::index_of(from); i <= KvPool::index_of(to - 1); ++i) {
         const int pg = i < static_cast<int>(active_->size()) ? (*active_)[i] : 0;
@@ -677,7 +677,7 @@ void negative_checks() {
   PrefixKvTree::Ops o;
   o.alloc = [](size_t n) { return std::malloc(n); };
   o.release = [](void* p) { std::free(p); };
-  o.hold = [&](int from, int to) {
+  o.hold = [&](int, int from, int to) {
     std::vector<int> out;
     for (int i = KvPool::index_of(from); i <= KvPool::index_of(to - 1); ++i) {
       tp.retain(table[i]);

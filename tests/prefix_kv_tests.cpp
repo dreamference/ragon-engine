@@ -91,7 +91,7 @@ struct Paged {
     ragon::PrefixKvTree::Ops o;
     o.alloc = [](size_t n) { return std::malloc(n); };
     o.release = [](void* p) { std::free(p); };
-    o.hold = [this](int from, int to) {
+    o.hold = [this](int, int from, int to) {
       std::vector<int> out;
       for (int i = ragon::KvPool::index_of(from); i <= ragon::KvPool::index_of(to - 1); ++i) {
         const int pg = i < static_cast<int>(table.size()) ? table[i] : 0;

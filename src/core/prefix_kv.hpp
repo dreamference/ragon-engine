@@ -20,6 +20,27 @@
 // Share scopes: a root child carries a scope and every node below it inherits it; a match or insert follows only the
 // root children of its own scope, so prefixes are reused across conversations only within one scope (two scopes with
 // the same prompt hold separate runs).
+//
+// Auto mode (R2, scratch design "automatic prefix sharing" 2.2-2.5; paged mode only, set_auto): the tree also holds
+// parked conversations and the state ladder, so every leaf ends at a rung (a node end holding a state, T1) and the
+// arena keeps states in tiers, dropping from the lowest tier first (T6):
+//   1  states of shared nodes: two or more kids, or matched by two or more conversations (`hits`, below)
+//   2  window and end rungs (StateKind::Window, StateKind::End)
+//   3  waiting window candidates (StateKind::Candidate)
+//   4  middle rungs of parked paths: a StateKind::Middle state with an end rung at or below its node
+//   5  middle rungs of resident sessions: the other Middle states
+//   6  drafter rings kept at park (R6; no state here has it yet)
+// Tier 4 against 5 by "an end rung at or below" is this file's reading of "parked path" (the tree does not know which
+// sessions are resident), and so is the floor: a state wanted at tier t drops only states of tier t or later.
+// A conversation is not keyed: a match counts a hit on the nodes it covers whole only when it diverges from the tree
+// below them (inside a run, or at a node end whose kids all differ), so a parked conversation that returns in any
+// session slot extends its own path and counts nothing, and a second conversation sharing a beginning counts once
+// per divergence. The node a new prompt creates starts at one hit.
+// Dropping a state never frees KV by itself: a state dropped at a leaf trims the leaf's run back to the deepest rung
+// left on its path in the same step (counted in tail_evictions()), and a drop is eligible only when nothing that
+// trim frees is stamped at or after the epoch. Pool reclaim evicts segments (a leaf's run back to the previous rung)
+// by leaf class: 1 a tail segment (another rung lies between the leaf and the nearest shared node or the root),
+// 3 a head segment (none does), 4 a shared leaf.
 #pragma once
 
 #include <cstddef>
@@ -60,7 +81,8 @@ class PrefixKvTree {
     // KvPool::index_of(from) .. KvPool::index_of(to - 1), a reference taken on each (from < to); a result of another
     // length, or with an unmapped id (0), is a failure: the tree drops the ids it got and stops the insert there,
     // keeping the nodes already made. `retain` and `drop` take and give back one reference to a page.
-    std::function<std::vector<int>(int from, int to)> hold;
+    // `session`: whose pages (R2; -1 the active session, as before; park passes the parked session).
+    std::function<std::vector<int>(int session, int from, int to)> hold;
     std::function<void(int page)> retain;
     std::function<void(int page)> drop;
   };
@@ -72,6 +94,36 @@ class PrefixKvTree {
   struct Match {
     int len = 0;             // the prompt's leading tokens the tree holds the KV of
     std::vector<int> path;   // the nodes from the root's first child to the one holding position len - 1
+    // R2: the prompt goes on past len with a token the tree does not hold there, below a node it covers whole or
+    // inside a run (not a mere extension past a leaf's end): another conversation, for the hit count.
+    bool diverged = false;
+  };
+  // R2: what a state is for (auto mode: it decides the state's tier, see the top of this file).
+  enum class StateKind : uint8_t { Middle, Window, Candidate, End };
+  static constexpr int kTiers = 6;
+  // R2: one state the arena dropped (make_room), in drop order: the node, its end, the tier it had, the tier of
+  // the state the room was made for (`floor`), and its stamp. The stress test checks T6 against its own model.
+  struct Drop {
+    int node, pos, tier, floor;
+    uint64_t used;
+  };
+  // R2: park(): the node at snap_pos (-1: nothing stored) and, when it got a new state, the buffer to copy the snap
+  // into (nullptr: it already held one, or the arena had no room and the path was trimmed back, T1).
+  struct Parked {
+    int node = -1;
+    void* state = nullptr;
+  };
+  // R2: a rung on a match's path, shallow to deep.
+  struct Rung {
+    int node, pos;
+    StateKind kind;
+  };
+  // R2: one live node as the tests see it (independent checks of tiers, classes and T6).
+  struct View {
+    int node, parent, start, end, kids, hits;
+    bool state;
+    StateKind kind;
+    uint64_t used;
   };
 
   PrefixKvTree(size_t budget_bytes, size_t bytes_per_token, size_t state_bytes, Ops ops);
@@ -94,21 +146,67 @@ class PrefixKvTree {
   // before it reads them, and the engine copies the partly used last page before that write (copy-on-write).
   std::vector<int> pages(const Match& m, int n) const;
   // Stamps the matched path as used at `epoch` (so the eviction of this prefill's inserts spares it).
+  // Auto mode: a diverged match also counts a hit on each node it covers whole (R2).
   void touch(const Match& m, uint64_t epoch);
   // Stores the KV of prompt[0, q) (the active session holds it), splitting runs so that each position in `cuts`
   // (sorted, in (0, q]) is a node end. Returns the cut nodes still without a state: (node, position) pairs for
   // set_state. Nothing is evicted that was stamped at or after `epoch`; when the budget cannot make room the insert
   // keeps what it has stored.
   // In paged mode each new node [start, e) holds the session's pages for its run (Ops::hold), and the KV needs no
-  // room in the budget. `scope` is the share scope the prompt is stored under (see match()).
+  // room in the budget. `scope` is the share scope the prompt is stored under (see match()); `session` is passed to
+  // Ops::hold (-1: the active session).
+  // Auto mode: q is first cut back to the deepest cut at or below it (KV past the last rung is never held, class 0),
+  // and after the caller has given the wanted cuts their states it calls settle(), so T1 holds again.
   std::vector<std::pair<int, int>> insert(const std::vector<int>& prompt, int q, const std::vector<int>& cuts,
-                                          uint64_t epoch, uint64_t scope = 0);
+                                          uint64_t epoch, uint64_t scope = 0, int session = -1);
   // Gives node `node` a state buffer of state_bytes (allocated here, accounted in the budget); returns it, or nullptr.
-  void* add_state(int node, uint64_t epoch);
+  // Auto mode: the room comes from make_room's tiered drops for a state of `kind` at that node.
+  void* add_state(int node, uint64_t epoch, StateKind kind = StateKind::Middle);
+
+  // ---- auto mode (R2) ----
+  void set_auto(bool on);  // paged mode only (ignored in buffer mode); off: everything above exactly as before
+  bool auto_mode() const { return auto_; }
+  // A state buffer taken before a pass for a rung the pass captures (R4's soft points): accounted in the budget
+  // from now on, exempt from make_room, given a node by attach_state (no copy) or back by release_reserved (an
+  // aborted pass). nullptr: no room after make_room's drops for a state of `kind` (the pass then makes no rung).
+  void* reserve_state(uint64_t epoch, StateKind kind);
+  // Attaches a reserved buffer to `node` as its state; false when the node is not live or already holds a state
+  // (the buffer is then released). Either way the reservation ends.
+  bool attach_state(int node, void* buf, uint64_t epoch, StateKind kind);
+  void release_reserved(void* buf);
+  int reserved() const { return static_cast<int>(reserved_.size()); }
+  // Re-labels a node's state (R4: the window rung moves deeper as a conversation grows; candidates below it become
+  // middle rungs). No-op on a node without a state.
+  void set_kind(int node, StateKind kind);
+  std::vector<Rung> rungs(const Match& m) const;
+  // Park-shaped insert (2.4): stores history[0, snap_pos) under `scope` from `session`'s pages (Ops::hold), cut at
+  // `cuts` and at snap_pos, and gives the node at snap_pos an end rung (StateKind::End, tier 2). The caller copies the
+  // session's snap into Parked::state. The path's other cut nodes keep the states they have (none is added). With
+  // no room for the end rung the path is trimmed back to its deepest rung (T1), as settle() does.
+  Parked park(const std::vector<int>& history, int snap_pos, const std::vector<int>& cuts, uint64_t epoch,
+              uint64_t scope, int session);
+  // T1 trim: evicts every leaf without a state, then its parent if that became one; returns the tokens trimmed.
+  int settle();
+  // The tier of a node's state (1..5, see the top of this file; 0: no state). Auto mode's reading.
+  int tier(int node) const;
+  bool shared(int node) const;  // two or more kids, or two or more hits
+  // A leaf's reclaim class: 1 a tail segment, 3 a head segment, 4 a shared leaf (0: not a live leaf).
+  int leaf_class(int node) const;
+  // Evicts the least recently used leaf of class `cls` (0: any class) not in `keep`, with its segment: the leaf, then
+  // each parent left a leaf without a state, until a rung, a branch, a node in `keep` or the root. The node left
+  // takes the evicted leaf's stamp. false: no such leaf.
+  bool evict_segment(int cls, const std::vector<int>& keep = {});
+  long state_drops(int tier) const { return tier >= 1 && tier <= kTiers ? drops_[tier - 1] : 0; }
+  long tail_evictions() const { return tail_evictions_; }        // trims made by a dropped state (T6)
+  long tail_evicted_tokens() const { return tail_tokens_; }
+  const std::vector<Drop>& drop_log() const { return drop_log_; }  // since the last clear_drop_log()
+  void clear_drop_log() { drop_log_.clear(); }
+  std::vector<View> view() const;
+  int hits(int node) const { return nodes_[node].hits; }
 
   // Evicts the least recently used live leaf whatever its stamp (the engine's reclaim of pool pages before idle
   // sessions, §5.3 "A full pool"), never one of the nodes in `keep` (P4c: the path an admitted prompt resumes from);
-  // false when no leaf is left to evict.
+  // false when no leaf is left to evict. Auto mode: evict_segment(0, keep).
   bool evict_lru_leaf(const std::vector<int>& keep = {});
 
   void clear();  // everything released, every page dropped (a cold engine)
@@ -129,7 +227,7 @@ class PrefixKvTree {
     // Engine::kResumeAlign, 32).
     int state_align = 0;
     // T1: every leaf ends at a rung, a node end holding a state (off by default: today's insert leaves the prompt's
-    // last run without a state, so T1 holds only once R2's park-shaped insert lands).
+    // last run without a state; audit() without options turns it on in auto mode, R2).
     bool leaves_end_at_states = false;
   };
   // R1a: recomputes the tree's invariants from scratch (the pages' reference counts are KvPool::audit's, with
@@ -140,11 +238,13 @@ class PrefixKvTree {
   //  T4: a node's scope equals its parent's below the root;
   //  pages (paged mode): a node lists one non-zero id per page index of its run and has no buffer; buffers (buffer
   //    mode): a node's run lies inside its buffer, and a buffer's refs count the live nodes on it;
-  //  bytes: bytes() = states x state_bytes (+ the live buffers' bytes) <= budget(); no state pointer is held twice;
+  //  bytes: bytes() = (states + reserved) x state_bytes (+ the live buffers' bytes) <= budget(); no state pointer is
+  //    held twice, none both held and reserved;
   //  T1 and T2 per `opts`.
-  // T6 is asserted in make_room once states have tiers (R2); T3 needs writer tags (tests/kv_share_stress_tests.cpp).
+  // T6 is a property of each drop: drop_log() records them and tests/kv_share_stress_tests.cpp checks the order with
+  // its own model; T3 needs writer tags (the same test).
   KvAudit audit(const AuditOptions& opts) const;
-  KvAudit audit() const;  // with the default AuditOptions
+  KvAudit audit() const;  // with the default AuditOptions (T1 on in auto mode)
 
  private:
   struct Node {
@@ -155,6 +255,8 @@ class PrefixKvTree {
     std::vector<int> pages;   // paged mode: the page ids for indices index_of(start) .. index_of(end - 1)
     uint64_t scope = 0;       // the share scope (a root child's, inherited below it)
     void* state = nullptr;
+    StateKind kind = StateKind::Middle;  // auto mode: what the state is for
+    int hits = 1;                        // auto mode: conversations that matched it (see the top of this file)
     uint64_t used = 0;
     std::vector<int> kids;
     bool live = false;
@@ -167,12 +269,22 @@ class PrefixKvTree {
   };
   int split(int node, int at);  // node becomes [start, at); returns the new node [at, end), its child
   bool make_room(size_t need, uint64_t epoch);
+  bool make_room(size_t need, uint64_t epoch, int floor);  // auto mode: tiered state drops (T6)
+  std::vector<int> tiers() const;                           // auto mode: each node's tier (0: no state)
+  int tier_of(int node, StateKind kind, bool has_end_below) const;
+  std::vector<int> trim_chain(int leaf) const;  // the leaf and each parent a trim would free with it
+  int trim_up(int leaf);                        // evicts trim_chain(leaf); returns the tokens freed
   void evict(int leaf);
   int new_node();
 
   size_t budget_, per_token_, state_bytes_, bytes_ = 0;
   Ops ops_;
   bool paged_;
+  bool auto_ = false;
+  std::vector<void*> reserved_;
+  long drops_[kTiers] = {};
+  long tail_evictions_ = 0, tail_tokens_ = 0;
+  std::vector<Drop> drop_log_;
   std::vector<Node> nodes_;  // nodes_[0] is the root (the empty prefix)
   std::vector<Buffer> bufs_;
   std::vector<int> free_nodes_;

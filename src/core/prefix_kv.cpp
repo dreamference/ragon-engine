@@ -235,7 +235,8 @@ bool PrefixKvTree::evict_lru_leaf(const std::vector<int>& keep) {
 }
 
 std::vector<std::pair<int, int>> PrefixKvTree::insert(const std::vector<int>& prompt, int q,
-                                                      const std::vector<int>& cuts, uint64_t epoch, uint64_t scope) {
+                                                      const std::vector<int>& cuts, uint64_t epoch, uint64_t scope,
+                                                      int session) {
   q = std::min(q, static_cast<int>(prompt.size()));
   if (q <= 0) return {};
   const std::vector<int> head(prompt.begin(), prompt.begin() + q);
@@ -262,7 +263,7 @@ std::vector<std::pair<int, int>> PrefixKvTree::insert(const std::vector<int>& pr
     int start = m.len;
     for (int e : ends) {
       if (e <= start) continue;  // a repeated cut
-      std::vector<int> held = ops_.hold(start, e);
+      std::vector<int> held = ops_.hold(session, start, e);
       const size_t want = static_cast<size_t>(KvPool::index_of(e - 1) - KvPool::index_of(start) + 1);
       if (held.size() != want || std::find(held.begin(), held.end(), 0) != held.end()) {
         for (int pg : held)
@@ -324,7 +325,7 @@ std::vector<std::pair<int, int>> PrefixKvTree::insert(const std::vector<int>& pr
   return want;
 }
 
-void* PrefixKvTree::add_state(int node, uint64_t epoch) {
+void* PrefixKvTree::add_state(int node, uint64_t epoch, StateKind) {
   if (node <= 0 || node >= static_cast<int>(nodes_.size()) || !nodes_[node].live || nodes_[node].state) return nullptr;
   if (!make_room(state_bytes_, epoch)) return nullptr;
   void* p = ops_.alloc(state_bytes_);

@@ -488,16 +488,18 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : opts_(opts) {
       };
       if (kv_book_) {
         // P4c paged mode: a node holds a reference to each pool page of the active session its run overlaps (the
-        // session that just prefilled the prompt, kv_insert), no copy; the arena holds the states only.
-        ops.hold = [this](int from, int to) -> std::vector<int> {
+        // session that just prefilled the prompt, kv_insert, or the session `session` names: park, R2), no copy;
+        // the arena holds the states only.
+        ops.hold = [this](int session, int from, int to) -> std::vector<int> {
+          const std::vector<int>& kv = session >= 0 ? sessions_.at(session).kv_ids : s_->kv_ids;
           const int a = KvPool::index_of(from), b = KvPool::index_of(to - 1);
-          if (b >= static_cast<int>(s_->kv_ids.size())) return {};
+          if (b >= static_cast<int>(kv.size())) return {};
           for (int j = a; j <= b; ++j)
-            if (s_->kv_ids[j] == 0) return {};
+            if (kv[j] == 0) return {};
           std::vector<int> ids;
           for (int j = a; j <= b; ++j) {
-            kv_book_->retain(s_->kv_ids[j]);
-            ids.push_back(s_->kv_ids[j]);
+            kv_book_->retain(kv[j]);
+            ids.push_back(kv[j]);
           }
           return ids;
         };
