@@ -1,9 +1,19 @@
 cmake_minimum_required(VERSION 3.28)
-project(ragon_engine LANGUAGES CXX CUDA VERSION 0.1.0)
+project(ragon_engine LANGUAGES CXX VERSION 0.1.0)
 
 # ragon-engine v0: one model (Qwen3.8-27B, NVFP4 MLP + FP8 attention), one GPU (GB10, sm_121).
 # SPEC.md §8: C++20 and CUDA throughout; separate targets for the core, the tokenizer and the server,
 # so a server change never recompiles a kernel.
+#
+# Two kinds of test (CONTRIBUTING.md, rule 4): `cmake --build build --target check` builds and runs every test that
+# needs no model weights (ctest label `check`); `--target validate` runs the real model against the pinned references
+# in tests/validate (label `validate`). Without a CUDA compiler (CI, or -DCMAKE_CUDA_COMPILER= on a GPU box) only
+# the GPU half is left out, so the same command checks the host code anywhere.
+include(CheckLanguage)
+check_language(CUDA)
+if(CMAKE_CUDA_COMPILER)
+  enable_language(CUDA)
+endif()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -28,8 +38,37 @@ if(RAGON_SANITIZE)
   add_link_options(-fsanitize=address,undefined)
 endif()
 
-find_package(CUDAToolkit REQUIRED)
 find_package(nlohmann_json 3 REQUIRED)
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+enable_testing()
+
+# Host-only tests: the scheduler's and the server's policies, no GPU.
+add_executable(ragon-draft-guard-tests tests/draft_guard_tests.cpp)  # host only: the guard's policy (BACKLOG 10)
+target_include_directories(ragon-draft-guard-tests PRIVATE src)
+add_test(NAME draft_guard COMMAND ragon-draft-guard-tests)
+add_executable(ragon-pairing-tests tests/pairing_tests.cpp)  # host only: fair pairing and the step trace (C3)
+target_include_directories(ragon-pairing-tests PRIVATE src)
+add_test(NAME pairing COMMAND ragon-pairing-tests)
+add_executable(ragon-session-slots-tests tests/session_slots_tests.cpp)  # host only: the session pool's slot policy
+target_include_directories(ragon-session-slots-tests PRIVATE src)
+add_test(NAME session_slots COMMAND ragon-session-slots-tests)
+add_executable(ragon-floor-tests tests/floor_tests.cpp)  # host only: the decode-rate floor (C3 A2/A3)
+target_include_directories(ragon-floor-tests PRIVATE src)
+add_test(NAME floor COMMAND ragon-floor-tests)
+add_executable(ragon-drafter-routes-tests tests/drafter_routes_tests.cpp)  # host only: which drafter a request gets (MULTI_DRAFTER §2)
+target_include_directories(ragon-drafter-routes-tests PRIVATE src)
+target_link_libraries(ragon-drafter-routes-tests PRIVATE nlohmann_json::nlohmann_json)
+add_test(NAME drafter_routes COMMAND ragon-drafter-routes-tests)
+# host only: the --fair-pairing merge gate (bench/agentlong/fair_gate.py)
+add_test(NAME fair_gate COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/bench/agentlong/fair_gate_test.py)
+# The layer order on includes (rule 3) and its own test; the comparator of the pinned references (rule 4).
+add_test(NAME layers COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_layers.py)
+add_test(NAME layers_selftest COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_layers_test.py)
+add_test(NAME validate_selftest COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/validate/validate_test.py)
+
+# The GPU half, to the endif() at the end; not indented, so the platform branches' edits to it still apply.
+if(CMAKE_CUDA_COMPILER)
+find_package(CUDAToolkit REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(PCRE2 REQUIRED IMPORTED_TARGET libpcre2-8)
 find_package(ICU REQUIRED COMPONENTS uc)
@@ -113,7 +152,6 @@ else()
   message(WARNING "proxygen not found under ${RAGON_PROXYGEN_PREFIX}: ragon-serve is not built")
 endif()
 
-enable_testing()
 add_executable(ragon-kernel-tests tests/kernel_tests.cu)
 target_link_libraries(ragon-kernel-tests PRIVATE ragon_core)
 add_test(NAME kernels COMMAND ragon-kernel-tests)
@@ -143,26 +181,6 @@ add_test(NAME prefill COMMAND ragon-prefill-tests)
 add_executable(ragon-spec-tests tests/spec_tests.cpp)
 target_link_libraries(ragon-spec-tests PRIVATE ragon_core)
 add_test(NAME spec COMMAND ragon-spec-tests)
-add_executable(ragon-draft-guard-tests tests/draft_guard_tests.cpp)  # host only: the guard's policy (BACKLOG 10)
-target_include_directories(ragon-draft-guard-tests PRIVATE src)
-add_test(NAME draft_guard COMMAND ragon-draft-guard-tests)
-add_executable(ragon-pairing-tests tests/pairing_tests.cpp)  # host only: fair pairing and the step trace (C3)
-target_include_directories(ragon-pairing-tests PRIVATE src)
-add_test(NAME pairing COMMAND ragon-pairing-tests)
-add_executable(ragon-session-slots-tests tests/session_slots_tests.cpp)  # host only: the session pool's slot policy
-target_include_directories(ragon-session-slots-tests PRIVATE src)
-add_test(NAME session_slots COMMAND ragon-session-slots-tests)
-add_executable(ragon-floor-tests tests/floor_tests.cpp)  # host only: the decode-rate floor (C3 A2/A3)
-target_include_directories(ragon-floor-tests PRIVATE src)
-add_test(NAME floor COMMAND ragon-floor-tests)
-add_executable(ragon-drafter-routes-tests tests/drafter_routes_tests.cpp)  # host only: which drafter a request gets (MULTI_DRAFTER §2)
-target_include_directories(ragon-drafter-routes-tests PRIVATE src)
-target_link_libraries(ragon-drafter-routes-tests PRIVATE nlohmann_json::nlohmann_json)
-add_test(NAME drafter_routes COMMAND ragon-drafter-routes-tests)
-find_package(Python3 COMPONENTS Interpreter)  # host only: the --fair-pairing merge gate (bench/agentlong/fair_gate.py)
-if(Python3_Interpreter_FOUND)
-  add_test(NAME fair_gate COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/bench/agentlong/fair_gate_test.py)
-endif()
 add_executable(ragon-sampling-tests tests/sampling_tests.cpp)
 target_link_libraries(ragon-sampling-tests PRIVATE ragon_core)
 add_test(NAME sampling COMMAND ragon-sampling-tests)
@@ -238,3 +256,27 @@ if(RAGON_GRAMMAR)
     target_compile_options(ragon_api PRIVATE -fsanitize=fuzzer-no-link)
   endif()
 endif()
+
+# The real model against the pinned references (tests/validate/pinned.json); GB10 runs it on the box the manifest names.
+add_test(NAME validate_gb10 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/validate/validate.py
+         --platform gb10 --build ${CMAKE_BINARY_DIR})
+set_tests_properties(validate_gb10 PROPERTIES LABELS validate)
+add_custom_target(validate COMMAND ${CMAKE_CTEST_COMMAND} -L validate --output-on-failure USES_TERMINAL)
+add_dependencies(validate ragon-run)
+else()
+  # A warning, not a note: on a GPU box this means nvcc is not on PATH and no engine binary is built.
+  message(WARNING "No CUDA compiler: only the host-only check tests are built (nvcc on PATH, or CMAKE_CUDA_COMPILER, builds the engine)")
+endif()  # CMAKE_CUDA_COMPILER
+
+# Every test that is not a validate test is a check test; `check` builds every test program first.
+get_property(_ragon_tests DIRECTORY PROPERTY TESTS)
+foreach(t IN LISTS _ragon_tests)
+  get_test_property(${t} LABELS _labels)
+  if(NOT _labels)
+    set_tests_properties(${t} PROPERTIES LABELS check)
+  endif()
+endforeach()
+get_property(_ragon_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+list(FILTER _ragon_targets INCLUDE REGEX "-tests$")
+add_custom_target(check COMMAND ${CMAKE_CTEST_COMMAND} -L check --output-on-failure USES_TERMINAL)
+add_dependencies(check ${_ragon_targets})
