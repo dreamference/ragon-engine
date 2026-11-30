@@ -1000,6 +1000,24 @@ void Engine::kv_gone_refs(const KvGone& gone, std::vector<std::vector<int>>& tre
 
 int Engine::kv_store_pages() const { return kv_reclaimable({}, true); }
 
+KvAudit Engine::kv_audit() const {
+  KvAudit a;
+  std::vector<std::vector<int>> tree;
+  if (kv_tree_) {
+    PrefixKvTree::AuditOptions o;
+    o.state_align = kResumeAlign;
+    a.merge(kv_tree_->audit(o));
+  }
+  if (kv_book_) {
+    KvPool::Refs holders;
+    for (const Session& s : sessions_) holders.push_back(&s.kv_ids);
+    if (kv_tree_) tree = kv_tree_->page_lists();
+    for (const std::vector<int>& t : tree) holders.push_back(&t);
+    a.merge(kv_book_->audit(holders));
+  }
+  return a;
+}
+
 bool Engine::kv_store_evict(const std::vector<int>& keep) {
   if (!kv_tree_ || !kv_book_) return false;
   bool evicted = false;

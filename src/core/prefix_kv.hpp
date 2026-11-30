@@ -123,6 +123,29 @@ class PrefixKvTree {
   // nodes in `skip` left out.
   std::vector<std::vector<int>> page_lists(const std::vector<int>& skip = {}) const;
 
+  // R1a: what audit() checks beyond the shape of the tree.
+  struct AuditOptions {
+    // T2: every state sits at a node end that is a multiple of `state_align` (0: not checked; the engine passes
+    // Engine::kResumeAlign, 32).
+    int state_align = 0;
+    // T1: every leaf ends at a rung, a node end holding a state (off by default: today's insert leaves the prompt's
+    // last run without a state, so T1 holds only once R2's park-shaped insert lands).
+    bool leaves_end_at_states = false;
+  };
+  // R1a: recomputes the tree's invariants from scratch (the pages' reference counts are KvPool::audit's, with
+  // page_lists() among its holders):
+  //  shape: the root is live, empty and parentless; every live node is listed once among its parent's kids and only
+  //    there, runs are non-empty and continue their parent's end, its tokens are [start, end), siblings start with
+  //    different tokens (at the root, within a scope); free nodes hold nothing and are listed once;
+  //  T4: a node's scope equals its parent's below the root;
+  //  pages (paged mode): a node lists one non-zero id per page index of its run and has no buffer; buffers (buffer
+  //    mode): a node's run lies inside its buffer, and a buffer's refs count the live nodes on it;
+  //  bytes: bytes() = states x state_bytes (+ the live buffers' bytes) <= budget(); no state pointer is held twice;
+  //  T1 and T2 per `opts`.
+  // T6 is asserted in make_room once states have tiers (R2); T3 needs writer tags (tests/kv_share_stress_tests.cpp).
+  KvAudit audit(const AuditOptions& opts) const;
+  KvAudit audit() const;  // with the default AuditOptions
+
  private:
   struct Node {
     int parent = -1;
