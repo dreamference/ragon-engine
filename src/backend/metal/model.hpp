@@ -81,6 +81,10 @@ class Model {
   using Dump = std::function<void(const std::string& name, View v, std::vector<int64_t> shape)>;
 
   void load(Queue& q, const std::string& dir, int max_ctx, int chunk);
+  // The start-up check load() ends with: a short fixed prompt through each attention path (a 64-row tile chunk, the
+  // verify rows at 9 and 4 tokens, one decode token, and a 10-token sequence from position 0), twice; stops the
+  // process when a logit is not finite or the two runs differ in any bit (a kernel this GPU does not run right).
+  void self_check();
   void reset();  // a new sequence: zero the recurrent and conv states (the KV cache is overwritten by position)
   // Runs T <= chunk tokens at positions pos0.. and leaves logits for the last row (all rows if all_logits) in
   // logits(). With dump set, syncs at each check point and hands the buffer to it.
@@ -268,6 +272,7 @@ class Model {
   View xh2_;               // half silu(gate)*up, the MLP down projection's A (mode 3)
   bool kv8_ = false;  // int8 KV cache option (RAGON_METAL_KV=int8)
   uint32_t flash_dbg_ = 0;  // flash timing probes (RAGON_METAL_FLASH_DBG, wrong results): skip 1 rescale, 2 PV, 4 softmax, 16 QK; 8 QK via registers
+  int flash_lay_ = 0;  // the attn_flash2 variant this GPU's tile layout needs (probe_layouts): 0 Apple 9/10, 1 M2
   int attn_flash_ = 2;  // prefill attention (RAGON_METAL_ATTN_FLASH): 0 = S/P matmuls; 2 = flash2 (softmax in registers);
                         // 4, 8, 128, 192 = the first flash kernel
   View kdq_, vdq_;    // int8 KV: bfloat scratch of one layer's cache for the prefill matmuls
