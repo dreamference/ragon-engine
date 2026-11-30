@@ -978,8 +978,6 @@ void Engine::kv_gone_refs(const KvGone& gone, std::vector<std::vector<int>>& tre
   for (const std::vector<int>& t : tree) refs.push_back(&t);
 }
 
-int Engine::kv_store_pages() const { return kv_reclaimable({}, true); }
-
 bool Engine::kv_store_evict(const std::vector<int>& keep) {
   if (!kv_tree_ || !kv_book_) return false;
   bool evicted = false;
