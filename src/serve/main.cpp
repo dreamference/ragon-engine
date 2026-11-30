@@ -164,6 +164,7 @@
 #include "serve/kv_policy.hpp"
 #include "serve/floor.hpp"
 #include "serve/pairing.hpp"
+#include "serve/prefix_metrics.hpp"
 #include "serve/step_trace.hpp"
 #ifdef RAGON_HAS_GRAMMAR
 #include "serve/structured.hpp"
@@ -226,6 +227,9 @@ struct Metrics {
   // P4b (--kv-pages): the KV page pool's pages and free pages, and the requests ended by its last resort.
   int kv_pages_total = 0, kv_pages_free = 0;
   double kv_pool_exhausted = 0, kv_evictions = 0;
+  // Automatic prefix sharing (--kv-pages; the auto-prefix design §2.9): rendered at zero until park, reattach and the
+  // audit feed them.
+  PrefixShareCounters prefix_share;
 
   json spec_json() {
     std::lock_guard<std::mutex> l(mu);
@@ -335,6 +339,7 @@ struct Metrics {
     gauge("ragon:batch_rows", batch_rows, "Rows of the last decode pass (all its requests' rows when batched).");
     gauge("ragon:session_protect_seconds", protect_seconds,
           "How long a keyed session is protected from eviction after its last request.");
+    if (kv_pages_total > 0) render_prefix_share(out, model, prefix_share);
     return out;
   }
 };
