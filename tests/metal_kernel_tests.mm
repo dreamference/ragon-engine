@@ -1,0 +1,246 @@
+// ragon-metal-kernel-tests: the Metal kernels whose correctness depends on the GPU generation, on synthetic inputs
+// (no model). layout: probe_layouts finds the attn_flash2 variant for this GPU's tensor-op tile layout and the
+// simdgroup 8x8 map gemv8 assumes. flash2: prefill attention (64-row tiles) and the verify rows (keys split in
+// chunks, T 2..10) against a CPU reference, twice, bit for bit equal. topk16: the drafter's per-row top 16 against a
+// CPU selection over a vocabulary-sized row with ties, at the threadgroup size the engine dispatches.
+// --lay N forces attn_flash2 variant N and --topk-threads N a topk16 threadgroup size: on an M2 Ultra, --lay 0 (the
+// kernel before the pair variant) and --topk-threads 1024 (the size dispatched before) fail. Exits 0 when all pass.
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "backend/metal/device.hpp"
+
+using namespace ragon::metal;
+
+namespace {
+
+struct PrefAttnArgs {
+  uint32_t T, Tp, H, D, ldq, qh, pos0, kvp;
+  float scale;
+};
+
+uint16_t bf16(float f) {  // round to nearest even
+  uint32_t u;
+  std::memcpy(&u, &f, 4);
+  u += 0x7FFFu + ((u >> 16) & 1u);
+  return uint16_t(u >> 16);
+}
+float unbf16(uint16_t h) {
+  const uint32_t u = uint32_t(h) << 16;
+  float f;
+  std::memcpy(&f, &u, 4);
+  return f;
+}
+
+int fails = 0;
+void check(bool ok, const std::string& what) {
+  std::printf("%s %s\n", ok ? "ok  " : "FAIL", what.c_str());
+  if (!ok) ++fails;
+}
+
+// One kv head group (G = 6 query heads), D = 256: q [KV][Tp * G][D] (scaled), k and v [kvp][KV * D] bfloat.
+struct Case {
+  uint32_t KV = 2, G = 6, D = 256, T, pos0, Tp, kvp;
+  std::vector<uint16_t> q, k, v;
+  Case(uint32_t T_, uint32_t pos0_, uint32_t Tp_, uint32_t seed) : T(T_), pos0(pos0_), Tp(Tp_) {
+    kvp = (pos0 + T + 63) / 64 * 64;
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    q.assign(size_t(KV) * Tp * G * D, 0);
+    k.assign(size_t(kvp) * KV * D, 0);
+    v.assign(size_t(kvp) * KV * D, 0);
+    const float sc = 1.0f / std::sqrt(float(D));
+    for (uint32_t h = 0; h < KV; ++h)
+      for (uint32_t r = 0; r < T * G; ++r)
+        for (uint32_t d = 0; d < D; ++d) q[(size_t(h) * Tp * G + r) * D + d] = bf16(2.0f * nd(rng) * sc);
+    for (uint32_t j = 0; j < pos0 + T; ++j)
+      for (uint32_t x = 0; x < KV * D; ++x) {
+        k[size_t(j) * KV * D + x] = bf16(nd(rng));
+        v[size_t(j) * KV * D + x] = bf16(nd(rng));
+      }
+  }
+  // o [T][KV * G][D]: causal softmax over keys j <= pos0 + t
+  std::vector<float> reference() const {
+    std::vector<float> o(size_t(T) * KV * G * D, 0.0f);
+    std::vector<double> s(pos0 + T);
+    for (uint32_t h = 0; h < KV; ++h)
+      for (uint32_t t = 0; t < T; ++t)
+        for (uint32_t g = 0; g < G; ++g) {
+          const uint16_t* qr = &q[(size_t(h) * Tp * G + t * G + g) * D];
+          const uint32_t n = pos0 + t + 1;
+          double mx = -1e300, l = 0.0;
+          for (uint32_t j = 0; j < n; ++j) {
+            double a = 0.0;
+            for (uint32_t d = 0; d < D; ++d) a += double(unbf16(qr[d])) * unbf16(k[size_t(j) * KV * D + h * D + d]);
+            s[j] = a;
+            mx = std::max(mx, a);
+          }
+          for (uint32_t j = 0; j < n; ++j) l += (s[j] = std::exp(s[j] - mx));
+          float* orow = &o[(size_t(t) * KV * G + h * G + g) * D];
+          for (uint32_t d = 0; d < D; ++d) {
+            double a = 0.0;
+            for (uint32_t j = 0; j < n; ++j) a += s[j] * unbf16(v[size_t(j) * KV * D + h * D + d]);
+            orow[d] = float(a / l);
+          }
+        }
+    return o;
+  }
+};
+
+View upload(Queue& q, const std::vector<uint16_t>& h) {
+  View b = q.alloc(h.size() * 2);
+  std::memcpy(b.host<uint16_t>(), h.data(), h.size() * 2);
+  return b;
+}
+
+// max |x - ref| over the max |ref|; the kernel rounds P to bfloat, so about 1e-2 is the expected error
+double rel_err(const std::vector<float>& x, const std::vector<float>& r) {
+  double e = 0.0, m = 0.0;
+  for (size_t i = 0; i < r.size(); ++i) {
+    e = std::max(e, std::isfinite(x[i]) ? std::fabs(double(x[i]) - r[i]) : 1e30);
+    m = std::max(m, std::fabs(double(r[i])));
+  }
+  return e / m;
+}
+
+std::vector<float> run_prefill(Queue& q, const Case& c, const char* fn) {
+  View qb = upload(q, c.q), kb = upload(q, c.k), vb = upload(q, c.v), ob = q.alloc(size_t(c.T) * c.KV * c.G * c.D * 4);
+  PrefAttnArgs a{c.T, c.Tp, c.KV * c.G, c.D, 0, 0, c.pos0, c.kvp, 0.0f};
+  const uint32_t dbg = 0, sp[2] = {0, 0};
+  id<MTLComputeCommandEncoder> e = q.encoder();
+  [e setComputePipelineState:q.pipe(fn)];
+  bind(e, {qb, kb, vb, ob});
+  bind_args(e, 4, a);
+  [e setBytes:&dbg length:4 atIndex:5];
+  [e setBytes:sp length:8 atIndex:6];
+  [q.pre(e) dispatchThreadgroups:MTLSizeMake(c.Tp * c.G / 64, c.KV, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  q.sync();
+  const float* o = ob.host<float>();
+  return std::vector<float>(o, o + size_t(c.T) * c.KV * c.G * c.D);
+}
+
+// the verify kernel: keys in chunks of `chunk` over grid x, partials [T][H][nch][2 + D] combined here as attn_combine
+std::vector<float> run_split(Queue& q, const Case& c, const char* fn, uint32_t chunk) {
+  const uint32_t H = c.KV * c.G, nch = (c.pos0 + c.T + chunk - 1) / chunk, P = 2 + c.D;
+  View qb = upload(q, c.q), kb = upload(q, c.k), vb = upload(q, c.v), pb = q.alloc(size_t(c.T) * H * nch * P * 4);
+  PrefAttnArgs a{c.T, c.Tp, H, c.D, 0, 0, c.pos0, c.kvp, 0.0f};
+  const uint32_t dbg = 0, sp[2] = {chunk, nch};
+  id<MTLComputeCommandEncoder> e = q.encoder();
+  [e setComputePipelineState:q.pipe(fn)];
+  bind(e, {qb, kb, vb, pb});
+  bind_args(e, 4, a);
+  [e setBytes:&dbg length:4 atIndex:5];
+  [e setBytes:sp length:8 atIndex:6];
+  [q.pre(e) dispatchThreadgroups:MTLSizeMake(nch, c.KV, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  q.sync();
+  const float* p = pb.host<float>();
+  std::vector<float> o(size_t(c.T) * H * c.D, 0.0f);
+  for (uint32_t t = 0; t < c.T; ++t)
+    for (uint32_t h = 0; h < H; ++h) {
+      const float* pr = p + (size_t(t) * H + h) * nch * P;
+      double M = -INFINITY, l = 0.0;
+      for (uint32_t k = 0; k < nch; ++k) M = std::max(M, double(pr[k * P]));
+      std::vector<double> acc(c.D, 0.0);
+      for (uint32_t k = 0; k < nch; ++k) {
+        if (pr[k * P] == -INFINITY) continue;
+        const double w = std::exp(double(pr[k * P]) - M);
+        l += w * pr[k * P + 1];
+        for (uint32_t d = 0; d < c.D; ++d) acc[d] += w * pr[k * P + 2 + d];
+      }
+      for (uint32_t d = 0; d < c.D; ++d) o[(size_t(t) * H + h) * c.D + d] = float(acc[d] / l);
+    }
+  return o;
+}
+
+void test_flash2(Queue& q, int lay) {
+  const char* pre = lay == 1 ? "attn_flash2_6p" : "attn_flash2_6";
+  const char* ver = lay == 1 ? "attn_flash2_6sp" : "attn_flash2_6s";
+  struct P {
+    uint32_t T, pos0;
+  };
+  for (P p : {P{64, 0}, P{100, 37}, P{130, 1000}}) {
+    Case c(p.T, p.pos0, (p.T + 63) / 64 * 64, 7 + p.T);
+    const std::vector<float> r = c.reference(), x1 = run_prefill(q, c, pre), x2 = run_prefill(q, c, pre);
+    const double e = rel_err(x1, r);
+    char b[160];
+    std::snprintf(b, sizeof b, "flash2 prefill %s T %u pos0 %u: rel err %.2e, rerun %s", pre, p.T, p.pos0, e,
+                  x1 == x2 ? "identical" : "DIFFERENT");
+    check(e < 2e-2 && x1 == x2, b);
+  }
+  for (uint32_t T : {2u, 5u, 8u, 9u, 10u})
+    for (uint32_t pos0 : {20u, 700u}) {
+      Case c(T, pos0, 16, 100 + T + pos0);
+      const std::vector<float> r = c.reference(), x1 = run_split(q, c, ver, 256), x2 = run_split(q, c, ver, 256);
+      const double e = rel_err(x1, r);
+      char b[160];
+      std::snprintf(b, sizeof b, "flash2 verify %s T %u pos0 %u: rel err %.2e, rerun %s", ver, T, pos0, e,
+                    x1 == x2 ? "identical" : "DIFFERENT");
+      check(e < 2e-2 && x1 == x2, b);
+    }
+}
+
+void test_topk16(Queue& q, uint32_t threads) {
+  const uint32_t E = 8, n = 151936;  // the vocabulary of the drafter's full head
+  std::mt19937 rng(3);
+  std::uniform_int_distribution<int> ud(0, 4000);  // coarse values: many ties, broken by the lower id
+  std::vector<float> x(size_t(E) * n);
+  for (float& f : x) f = float(ud(rng)) * 0.25f;
+  x[5 * n + 12345] = std::nanf("");  // a NaN never wins
+  View xb = q.alloc(x.size() * 4), vb = q.alloc(E * 16 * 4), ib = q.alloc(E * 16 * 4);
+  std::memcpy(xb.host<float>(), x.data(), x.size() * 4);
+  id<MTLComputeCommandEncoder> e = q.encoder();
+  [e setComputePipelineState:q.pipe("topk16_rows")];
+  bind(e, {xb, vb, ib});
+  [e setBytes:&n length:4 atIndex:3];
+  [q.pre(e) dispatchThreadgroups:MTLSizeMake(E, 1, 1) threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+  q.sync();
+  bool ok = true;
+  for (uint32_t r = 0; r < E && ok; ++r) {
+    std::vector<uint32_t> idx(n);
+    for (uint32_t i = 0; i < n; ++i) idx[i] = i;
+    const float* row = &x[size_t(r) * n];
+    std::partial_sort(idx.begin(), idx.begin() + 16, idx.end(), [&](uint32_t a, uint32_t b) {
+      const float va = std::isnan(row[a]) ? -INFINITY : row[a], vb2 = std::isnan(row[b]) ? -INFINITY : row[b];
+      return va > vb2 || (va == vb2 && a < b);
+    });
+    for (uint32_t k = 0; k < 16; ++k)
+      if (ib.host<uint32_t>()[r * 16 + k] != idx[k] || vb.host<float>()[r * 16 + k] != row[idx[k]]) ok = false;
+  }
+  char b[120];
+  std::snprintf(b, sizeof b, "topk16_rows at %u threads (pipeline limit %lu): top 16 of %u x %u", threads,
+                (unsigned long)[q.pipe("topk16_rows") maxTotalThreadsPerThreadgroup], E, n);
+  check(ok, b);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  int force_lay = -2;
+  uint32_t topk_threads = 0;
+  for (int i = 1; i < argc; ++i) {
+    if (!std::strcmp(argv[i], "--lay") && i + 1 < argc) force_lay = std::atoi(argv[++i]);
+    else if (!std::strcmp(argv[i], "--topk-threads") && i + 1 < argc) topk_threads = uint32_t(std::atoi(argv[++i]));
+    else {
+      std::fprintf(stderr, "usage: %s [--lay 0|1] [--topk-threads N]\n", argv[0]);
+      return 2;
+    }
+  }
+  Queue q;
+  q.open();
+  std::printf("device %s\n", [[q.dev name] UTF8String]);
+  bool g8 = false;
+  const int lay = probe_layouts(q, &g8);
+  check(lay >= 0, "probe_layouts: tensor-op tile layout " + std::to_string(lay) + " (0 Apple 9/10, 1 M2 pair, -1 unknown)");
+  check(g8, "probe_layouts: simdgroup 8x8 map is the one gemv8 assumes");
+  const int use = force_lay >= -1 ? force_lay : lay;
+  if (use >= 0) test_flash2(q, use);
+  test_topk16(q, topk_threads ? topk_threads : q.threads("topk16_rows", 1024, true));
+  std::printf("%s: %d failed\n", fails ? "FAIL" : "PASS", fails);
+  return fails ? 1 : 0;
+}

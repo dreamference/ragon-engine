@@ -329,6 +329,27 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk) {
     fail("RAGON_METAL_ATTN_FLASH must be 0, 2, 4, 8, 128 or 192");
   if (D_ != 256 || H_ != 6 * KV_) attn_flash_ = 0;
   if (const char* v = std::getenv("RAGON_METAL_FLASH_DBG")) flash_dbg_ = uint32_t(std::atoi(v));
+  {  // the kernels' register layouts on this GPU: choose the attention kernels that match, or stop
+    bool g8ok = false;
+    flash_lay_ = probe_layouts(q, &g8ok);
+    // RAGON_METAL_FLASH_LAY=0|1 forces a variant (to reproduce a mismatch; the start-up self-check then judges it)
+    if (const char* v = std::getenv("RAGON_METAL_FLASH_LAY")) flash_lay_ = std::atoi(v) == 1 ? 1 : 0;
+    if (!g8ok) fail("this GPU's simdgroup 8x8 element layout is not the one gemv8 assumes: unsupported device");
+    if (flash_lay_ < 0) {  // neither measured layout: the flash kernels whose softmax goes through threadgroup memory
+      if (attn_flash_ == 2) attn_flash_ = 8;
+      mq_nch_ = 0;
+    }
+    static bool said = false;
+    if (!said) {
+      said = true;
+      const char* pre = attn_flash_ == 2 ? (flash_lay_ == 1 ? "attn_flash2_6p" : "attn_flash2_6") : attn_flash_ == 8 ? "attn_flash6_8"
+                        : attn_flash_ == 0 ? "S/P matmuls" : "attn_flash6 variant";
+      const char* ver = mq_nch_ ? (flash_lay_ == 1 ? "attn_flash2_6sp" : "attn_flash2_6s") : "attn_gqa6 per row";
+      std::fprintf(stderr, "metal: %s: tile layout %s%s; prefill attention %s, verify attention %s, topk16 threads %u\n",
+                   [[q.dev name] UTF8String], flash_lay_ == 0 ? "apple9" : flash_lay_ == 1 ? "apple8-pair" : "UNKNOWN (slow kernels)", std::getenv("RAGON_METAL_FLASH_LAY") ? " (forced by RAGON_METAL_FLASH_LAY)" : "",
+                   pre, ver, q.threads("topk16_rows", 1024, true));
+    }
+  }
   if (std::getenv("RAGON_METAL_GDN_OLD")) gdn_min_ = 0;
   if (const char* v = std::getenv("RAGON_METAL_GDN_MIN")) gdn_min_ = std::max(0, std::atoi(v));
   if (gdn_min_ && Dk_ == 128 && Dv_ == 128 && Hv_ % Hk_ == 0) {
@@ -377,6 +398,42 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk) {
       cs[size_t(p) * hr + i] = float(std::cos(ang));
       sn[size_t(p) * hr + i] = float(std::sin(ang));
     }
+  self_check();
+}
+
+void Model::self_check() {
+  const int T1 = std::min(80, C_), n = T1 + 14;
+  if (max_ctx_ < n || C_ < 10) return;
+  std::vector<uint32_t> ids(n);
+  for (int i = 0; i < n; ++i) ids[i] = uint32_t((1000 + 7919ull * i) % uint64_t(std::min(V_, 150000)));
+  auto run = [&]() {
+    std::vector<float> out;
+    auto take = [&](int rows) { out.insert(out.end(), logits(), logits() + size_t(rows) * V_); };
+    reset();
+    forward(ids.data(), T1, 0, false);
+    take(1);
+    forward(ids.data() + T1, 9, T1, true);
+    take(9);
+    forward(ids.data() + T1 + 9, 4, T1 + 9, true);
+    take(4);
+    forward(ids.data() + T1 + 13, 1, T1 + 13, false);
+    take(1);
+    reset();
+    forward(ids.data(), 10, 0, true);
+    take(10);
+    return out;
+  };
+  const std::vector<float> a = run(), b = run();
+  reset();
+  size_t bad = 0, diff = 0;
+  for (size_t i = 0; i < a.size(); ++i) {
+    bad += !std::isfinite(a[i]) || !std::isfinite(b[i]);
+    diff += std::memcmp(&a[i], &b[i], 4) != 0;
+  }
+  if (bad || diff)
+    fail("start-up self-check: " + std::to_string(bad) + " non-finite and " + std::to_string(diff) + " run-to-run different logits of " +
+         std::to_string(a.size()) + ": this GPU does not run these kernels right; refusing to serve");
+  std::fprintf(stderr, "metal model: start-up self-check passed (%zu logits finite, identical across two runs)\n", a.size());
 }
 
 void Model::to_q4(Lin& l) {
@@ -767,7 +824,7 @@ void Model::attention(Layer& L, int T, int pos0, const Dump& dump, const std::st
     uint32_t chunk = (kvlen + nmax - 1) / nmax;
     chunk = std::max(64u, (chunk + 63) / 64 * 64);
     const uint32_t nch = (kvlen + chunk - 1) / chunk, sp[2] = {chunk, nch};
-    [e setComputePipelineState:q_->pipe("attn_flash2_6s")];
+    [e setComputePipelineState:q_->pipe(flash_lay_ == 1 ? "attn_flash2_6sp" : "attn_flash2_6s")];
     bind(e, {qb_, L.kc, L.vc, part_});
     bind_args(e, 4, pa);
     [e setBytes:&flash_dbg_ length:4 atIndex:5];
@@ -847,7 +904,7 @@ void Model::attention_mm(Layer& L, int T, int pos0) {
   }
   if (flash) {
     // 2: flash2 (64 rows, 8 simdgroups); 4, 8: 64 query rows a threadgroup (4 or 8 simdgroups); 128, 192: taller tiles
-    const char* fn = attn_flash_ == 2 ? "attn_flash2_6" : attn_flash_ == 8 ? "attn_flash6_8" : attn_flash_ == 128 ? "attn_flash6_128"
+    const char* fn = attn_flash_ == 2 ? (flash_lay_ == 1 ? "attn_flash2_6p" : "attn_flash2_6") : attn_flash_ == 8 ? "attn_flash6_8" : attn_flash_ == 128 ? "attn_flash6_128"
                      : attn_flash_ == 192 ? "attn_flash6_192" : "attn_flash6";
     const uint32_t br = attn_flash_ >= 128 ? uint32_t(attn_flash_) : 64, nsg = attn_flash_ == 192 ? 12 : attn_flash_ == 4 ? 4 : 8;
     [e setComputePipelineState:q_->pipe(fn)];
@@ -856,7 +913,7 @@ void Model::attention_mm(Layer& L, int T, int pos0) {
     [e setBytes:&flash_dbg_ length:4 atIndex:5];
     const uint32_t sp0[2] = {0, 0};
     [e setBytes:sp0 length:8 atIndex:6];
-    [q_->pre(e) dispatchThreadgroups:MTLSizeMake(Tp * g / br, KV_, 1) threadsPerThreadgroup:MTLSizeMake(32 * nsg, 1, 1)];
+    [q_->pre(e) dispatchThreadgroups:MTLSizeMake(Tp * g / br, KV_, 1) threadsPerThreadgroup:MTLSizeMake(q_->threads(fn, 32 * nsg), 1, 1)];
     return;
   }
   MmArgs s{Tp, kvp, D, D, kw, kvp, Tp * D, D, Tp * kvp, g};
@@ -973,7 +1030,7 @@ void Model::forward(const uint32_t* ids, int T, int pos0, bool all_logits, const
       bind(e2, {logits_.at(size_t(r) * V_ * 4), vout_.at(size_t(vmax_) * 12 + size_t(r) * 4), vout_.at(size_t(r) * 12)});
       bind_args(e2, 3, a);
       if (r) q_->overlap();
-      [q_->pre(e2) dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+      [q_->pre(e2) dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(q_->threads("top2_ban", 1024), 1, 1)];
     }
   }
   if (greedy_) {
@@ -985,7 +1042,7 @@ void Model::forward(const uint32_t* ids, int T, int pos0, bool all_logits, const
     [e2 setComputePipelineState:q_->pipe("top2_ban")];
     bind(e2, {logits_, ids_, gout_.at(size_t(gstep_) * 12)});
     bind_args(e2, 3, a);
-    [q_->pre(e2) dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+    [q_->pre(e2) dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(q_->threads("top2_ban", 1024), 1, 1)];
     id<MTLCommandBuffer> cb = q_->cb;
     q_->flush();
     gcb_.push_back(cb);
@@ -1338,20 +1395,20 @@ void Model::sh_head(int E) {
     [e setComputePipelineState:q_->pipe("sh_hist")];
     bind(e, {sh_keys_, sh_hist_, sh_state_});
     bind_args(e, 3, a);
-    [q_->pre(e) dispatchThreadgroups:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+    [q_->pre(e) dispatchThreadgroups:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(q_->threads("sh_hist", 1024), 1, 1)];
     [e setComputePipelineState:q_->pipe("sh_find")];
     bind(e, {sh_hist_, sh_state_});
     bind_args(e, 2, a);
-    [q_->pre(e) dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+    [q_->pre(e) dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(q_->threads("sh_find", 1024), 1, 1)];
   }
   [e setComputePipelineState:q_->pipe("sh_count")];
   bind(e, {sh_keys_, sh_mask_, sh_state_, sh_counts_});
   bind_args(e, 4, a);
-  [q_->pre(e) dispatchThreadgroups:MTLSizeMake(ntg, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+  [q_->pre(e) dispatchThreadgroups:MTLSizeMake(ntg, 1, 1) threadsPerThreadgroup:MTLSizeMake(q_->threads("sh_count", 1024), 1, 1)];
   [e setComputePipelineState:q_->pipe("sh_write")];
   bind(e, {sh_keys_, sh_mask_, sh_state_, sh_counts_, sh_rows_, sh_nrows_});
   bind_args(e, 6, a);
-  [q_->pre(e) dispatchThreadgroups:MTLSizeMake(ntg, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+  [q_->pre(e) dispatchThreadgroups:MTLSizeMake(ntg, 1, 1) threadsPerThreadgroup:MTLSizeMake(q_->threads("sh_write", 1024), 1, 1)];
   // the selected rows' exact logits: gemv8 over the gathered head rows (the full head's arithmetic per row)
   const uint32_t pa[4] = {uint32_t(dH_), uint32_t(E), uint32_t(dH_), 0};
   [e setComputePipelineState:q_->pipe("x_pack8")];
@@ -1507,7 +1564,7 @@ void Model::draft_forward(int B, uint32_t anchor, int pos) {
   bind(e, {logits_, dunary_, dcand_});
   const uint32_t nv = uint32_t(sparse ? sh_cap_ : V_);
   [e setBytes:&nv length:4 atIndex:3];
-  [q_->pre(e) dispatchThreadgroups:MTLSizeMake(E, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+  [q_->pre(e) dispatchThreadgroups:MTLSizeMake(E, 1, 1) threadsPerThreadgroup:MTLSizeMake(q_->threads("topk16_rows", 1024, true), 1, 1)];
   if (sparse) {  // the selected columns back to token ids
     [e setComputePipelineState:q_->pipe("sh_ids")];
     bind(e, {sh_rows_, dcand_});

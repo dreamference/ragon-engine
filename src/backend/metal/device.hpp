@@ -45,6 +45,11 @@ struct Queue {
   void open();
   // The pipeline of a kernel; GEMV kernels are specialized by the function constant kRows.
   id<MTLComputePipelineState> pipe(const char* name, uint32_t rows = 0, uint32_t fold = 0);  // fold bit 1: kFoldIn, bit 2: kFoldOut
+  // The threadgroup size a fixed-size dispatch of kernel name gets: want when the pipeline allows it; else, when
+  // shrink, the pipeline's limit rounded down to whole simdgroups (the kernel must read threads_per_threadgroup);
+  // else the engine stops: a dispatch above maxTotalThreadsPerThreadgroup is invalid and computes garbage
+  // (the M2 Ultra caps topk16_rows at 832 threads where the M5 allows 1024).
+  uint32_t threads(const char* name, uint32_t want, bool shrink = false);
   View alloc(size_t bytes);  // shared storage, zeroed
   id<MTLComputeCommandEncoder> encoder();
   id<MTLComputeCommandEncoder> pre(id<MTLComputeCommandEncoder> e) {
@@ -65,6 +70,12 @@ struct Queue {
   // encoders, ordered with them; multiples of 4 bytes). Nothing runs before the next flush() or sync().
   void copy(View src, View dst, size_t bytes);
 };
+
+// Measures on this GPU the per-thread element layouts kernels.metal hard-codes (kernel layout_probe): returns the
+// attn_flash2 variant whose layout matches (0: the Apple 9/10 layout, 1: the M2 pair layout, -1: neither) and sets
+// *g8 to whether the simdgroup 8x8 thread_elements map is the one gemv8 assumes. Layouts are implementation-defined
+// and differ between GPU generations, so the engine checks them instead of trusting the chip name.
+int probe_layouts(Queue& q, bool* g8);
 
 // Sets buffers 0..n-1 from views and the trailing argument struct (if any) with setBytes.
 inline void bind(id<MTLComputeCommandEncoder> e, std::initializer_list<View> vs) {
