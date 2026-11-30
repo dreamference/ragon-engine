@@ -333,12 +333,16 @@ class Engine {
   static void rope_rows(const PrefillCursor& cur, int from, int to, std::vector<int>& out);
   static int rope_delta_after(const PrefillCursor& cur);
   bool prefill_chunk(PrefillCursor& cur, int max_tokens = 0);
-  // Joint question prefill (fan-out, BATCHING P4d): the last chunk of each cursor in one pass, or in as few passes as
-  // the chunk's row cap and kMaxSeqs allow, each sequence's rows through exactly the kernels a prefill_chunk of it alone
-  // runs (row-invariant), so every cursor ends where prefill_chunk would have left it, bitwise. Only cursors that
-  // joint_eligible() takes. Returns one entry per cursor: nullptr, or the exception its chunk's finish threw (the
-  // others go on). Afterwards joint_select(k) makes cursor k's session active with its logits in logits().
+  // Joint question prefill (fan-out, BATCHING P4d): the next chunk of each cursor (what prefill_chunk would run with no
+  // token limit: up to its next chunk bound or the prompt's end) in one pass, or in as few passes as the chunk's row cap
+  // and kMaxSeqs allow, each sequence's rows through exactly the kernels a prefill_chunk of it alone runs
+  // (row-invariant), so every cursor ends where prefill_chunk would have left it, bitwise, its checkpoint at a bound
+  // saved as that chunk saves it. A cursor whose chunk did not reach the prompt's end is not done(): the caller runs
+  // the next one (jointly again, or alone). Only cursors that joint_eligible() takes. Returns one entry per cursor:
+  // nullptr, or the exception its chunk's finish threw (the others go on). Afterwards joint_select(k) makes cursor k's
+  // session active with its logits in logits() (the prompt's, once done()).
   bool joint_eligible(const PrefillCursor& cur) const;
+  int joint_chunk_end(const PrefillCursor& cur) const;  // the end of the chunk prefill_joint runs, -1 if it takes none
   std::vector<std::exception_ptr> prefill_joint(std::span<PrefillCursor* const> curs);
   void joint_select(int k);
   // The same chunk beside other sessions' work (EngineOptions::side_prefill): prefill_chunk_launch queues the

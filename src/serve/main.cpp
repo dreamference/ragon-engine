@@ -471,6 +471,7 @@ struct Running {
   double draft_seconds0 = 0, commit_seconds0 = 0;
   bool drafter_changed = false;  // its request took a resident session over to another drafter (MULTI_DRAFTER §2.3)
   int chunks_beside = 0;  // prefill chunks run while another request was decoding (contended size, or on the side)
+  bool forked = false;    // TRUE_FORK: admitted as a fork of an idle session (fork_into), its prefill only the suffix
   bool side_flight = false;  // one of its chunks is in flight on the engine's side stream
   bool yielding = false;     // its prefill is letting a shorter one go first, since yield_t0 (C1)
   std::chrono::steady_clock::time_point yield_t0;
@@ -692,8 +693,9 @@ class Scheduler {
       const char* e = std::getenv("RAGON_JOINT_PREFILL");
       return !e || *e != '0';
     }();
-    if (!on || fanout_gang_above_ <= 0 || running_.empty()) return false;
+    if (!on || running_.empty()) return false;
     const Running& last = *running_.back();
+    if (fanout_gang_above_ <= 0 && !(fork_batch() && last.forked)) return false;
     if (!last.prefilling || prefill_left(last) > ctx_.engine->prefill_chunk_size()) return false;
     Job job;
     {
@@ -724,9 +726,13 @@ class Scheduler {
       r->drafter_changed =
           eng.activate_session(j.session, j.req.session_key, j.fresh, j.req.share_scope, j.lora_slot, j.req.drafter);
       try {
-        if (j.fork_from >= 0) fork_into(j);
+        if (j.fork_from >= 0) {
+          fork_into(j);
+          r->forked = true;
+        }
         r->cur = eng.begin_prefill(j.prompt, false, j.images.empty() ? nullptr : &j.images);
       } catch (const KvPoolExhausted&) {
+        r->forked = false;
         // P4c: admission's count was short after all (begin_prefill changed nothing). While nothing runs nothing else
         // will free pages: make room again (everything idle may go: the prompt fits once it has) and try once more.
         if (!running_.empty()) throw;
@@ -1015,22 +1021,37 @@ class Scheduler {
   // of the decode passes, shortest first and alone on the main stream, so the forks start decoding together instead of
   // each waiting out the others' steps; a pass over 32 rows is what pays. A hold lasts kGangHold at most, then a
   // decode pass runs. None while a side chunk is in flight: the decoders go on beside it.
+  // TRUE_FORK (eng-true-fork-batch): a forked request's short prefill (fork_into: only its suffix) is held for at any
+  // number of requests, so the siblings of a fork burst prefill together (joint_prefill) and a fork that arrives while
+  // others decode reads its suffix on the main stream instead of beside them. RAGON_FORK_BATCH=0: only the gang above.
   static constexpr auto kGangHold = std::chrono::seconds(10);
+  static bool fork_batch() {
+    static const bool on = [] {
+      const char* e = std::getenv("RAGON_FORK_BATCH");
+      return !e || *e != '0';
+    }();
+    return on;
+  }
   Running* gang_prefill() {
-    if (fanout_gang_above_ <= 0 || static_cast<int>(running_.size()) <= fanout_gang_above_) return nullptr;
+    const bool gang = fanout_gang_above_ > 0 && static_cast<int>(running_.size()) > fanout_gang_above_;
+    if (!gang && !fork_batch()) return nullptr;
     Engine& eng = *ctx_.engine;
     int live = 0;
     Running* next = nullptr;
+    Running* fork_next = nullptr;
     for (const auto& o : running_) {
       if (!o->prefilling) {
         ++live;
       } else if (prefill_left(*o) <= eng.prefill_chunk_size()) {
         ++live;
         if (!next || prefill_left(*o) < prefill_left(*next)) next = o.get();
+        if (o->forked && !o->side_flight && (!fork_next || prefill_left(*o) < prefill_left(*fork_next)))
+          fork_next = o.get();
       }
     }
     const auto now = std::chrono::steady_clock::now();
-    if (!next || live <= fanout_gang_above_ || eng.side_busy()) {
+    Running* held = gang && live > fanout_gang_above_ ? next : fork_batch() ? fork_next : nullptr;
+    if (!held || eng.side_busy()) {
       gang_holding_ = false;
       return nullptr;
     }
@@ -1041,11 +1062,13 @@ class Scheduler {
       gang_holding_ = false;
       return nullptr;
     }
-    return next;
+    return held;
   }
-  // The held question prefills together (BATCHING P4d): every short prefill the engine can take in a joint pass
-  // (Engine::joint_eligible), shortest first, in as few passes as its row cap allows; each request then goes on as after
-  // its last chunk, alone. Each question's logits and state are what its own chunk would have left, bit for bit.
+  // The held question prefills together (BATCHING P4d): every short prefill (at most a chunk left) the engine can take
+  // in a joint pass (Engine::joint_eligible), shortest first, in as few passes as its row cap allows, each its next
+  // chunk (to its next chunk bound, such as a fork's branch point, or its end); a request whose prompt is done then
+  // goes on as after its last chunk, alone, one that is not stays prefilling for the next unit. Each question's logits,
+  // state and checkpoints are what its own chunks would have left, bit for bit.
   // RAGON_JOINT_PREFILL=0 keeps the one-by-one order. False when fewer than two qualify (the gang's unit runs instead).
   bool joint_prefill(std::vector<Running*>& batch, std::vector<Running*>& ended) {
     static const bool on = [] {
@@ -1056,7 +1079,8 @@ class Scheduler {
     if (!on || eng.side_busy()) return false;
     std::vector<Running*> rs;
     for (const auto& o : running_)
-      if (o->prefilling && !o->side_flight && eng.joint_eligible(o->cur)) rs.push_back(o.get());
+      if (o->prefilling && !o->side_flight && prefill_left(*o) <= eng.prefill_chunk_size() && eng.joint_eligible(o->cur))
+        rs.push_back(o.get());
     if (rs.size() < 2) return false;
     std::stable_sort(rs.begin(), rs.end(),
                      [](const Running* a, const Running* b) { return prefill_left(*a) < prefill_left(*b); });
@@ -1073,6 +1097,7 @@ class Scheduler {
       bool done = false;
       try {
         if (errs[k]) std::rethrow_exception(errs[k]);
+        if (!r.cur.done()) continue;  // stopped at a chunk bound: its next chunk in a later unit
         eng.joint_select(static_cast<int>(k));
         r.prefilling = false;
         begin_decode(r);
