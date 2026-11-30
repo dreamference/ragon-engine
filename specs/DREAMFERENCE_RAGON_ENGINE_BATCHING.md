@@ -240,9 +240,50 @@ The fused pass (C2, `forward_fused`) launches the same kernels and inherits the 
 
 **A full pool.** In order:
 1. *Admission.* A request's prompt pages (what it does not already map from its session or the store) are taken whole when it is admitted, plus two pages of growth, so a prefill never stops half way for memory. A request that does not fit waits in the queue (C1's shortest-first order can admit a smaller one meanwhile); it is not refused. HTTP 503 stays what §5.6 says, the host's MemAvailable below `--admit-reserve-mb`.
-2. *Reclaim, cheapest first.* Pages only the prefix store holds (least recently used leaves first), then idle sessions' pages (a session no request is running on; least recently used first, the `--session-protect-seconds` order, which the pool's need overrides). An evicted idle conversation's next turn prefills from scratch, or from the store: its output is that of a cold turn, which the agentlong gates already require to be identical to a warm one (§2.2: 16/16 against the cold one-stream run).
+2. *Reclaim, cheapest first.* Pages only the prefix store holds (least recently used leaves first), then idle sessions' pages (a session no request is running on; least recently used first, the `--session-protect-seconds` order, which the pool's need overrides). An evicted idle conversation's next turn prefills from scratch, or from the store: its output is that of a cold turn, which the agentlong gates already require to be identical to a warm one (§2.2: 16/16 against the cold one-stream run). With `--auto-prefix` this step follows the class order below.
 3. *Decode growth.* A running request needs one more page every 64 positions. If none is free after reclaiming, its step waits while the others run (and may free pages).
 4. *The last resort.* If every running request is waiting for a page and nothing is reclaimable, the request admitted last ends as if it had reached the context limit (`finish_reason` `length`), its pages are freed and `ragon:kv_pool_exhausted_total` counts it. No output token of any request changes; on node-b this needs four conversations all within ~3% of 262,144 at once.
+
+**Automatic prefix sharing: the reclaim classes (0.9.10, `--auto-prefix`).** With automatic sharing on ([SESSIONS §11.1](./DREAMFERENCE_RAGON_ENGINE_SESSIONS.md)), step 2 above becomes a class order, and an idle session is parked into the prefix store instead of dropped. The aim is *tail-first*: every conversation loses its newest KV before any conversation loses its beginning, and shared beginnings go last. The unit of eviction is a *segment*: a rung (a store node end that holds a state) together with the KV pages between it and the rung before it. KV past the deepest rung on a path can never be resumed from, so it is never kept. The classes, in order:
+
+| Class | What goes | Order within the class |
+| --- | --- | --- |
+| 0 | KV with no rung behind it: the decode tail freed at park, a leaf's run past its deepest rung | at once, never held |
+| 1+2 | the least recently used unshared tail segment of a parked path, if any path has one; otherwise park the least recently used idle session (its pages move to the store, and its tails become trimmable) | tails: least recently used path first; sessions: least recently used first, with `--session-protect-seconds` as today, which the pool's need overrides |
+| 3 | the head segment of a parked path (the whole conversation is gone after it) | least recently used first |
+| 4 | shared nodes: the global beginning (system prompt and tools), branch points, nodes that two or more conversations matched | least recently used first |
+| 5 | the admission's own source | only when the rest is not enough, as today |
+| 6 | the last resort: the request admitted last ends with `length` | as today (step 4) |
+
+- *Why 1 and 2 are one class.* The reclaim walks its list of classes once: it empties one, moves to the next and never comes back. Parking a session creates new tail segments. If parking were a later class than tails, the walk would already have left the tail class, and the next eviction would take a head while tails remain. One class that prefers a tail and parks only when no tail is left keeps the order without changing the walk.
+- *Leaves and classes.* Each store leaf carries a class (1, 3 or 4), set from its parent and from how many conversations matched it. Evicting a leaf removes its segment, pages and state. Its parent becomes a leaf, takes the child's last-use time and is classed again, so the least recently used path is trimmed one segment at a time while it stays the least recently used.
+- *The admission's own path.* Every node on the matched path of an admitted request that has not started is kept until its restore maps it; such a node is only ever reclaimed as class 5. The pool's need is planned again after each eviction, as today.
+- *Lookup stamps.* A match marks its whole matched path as used, so a returning conversation's beginning becomes recent again.
+- `--no-auto-prefix` keeps the order of step 2 exactly.
+
+**The state arena's tiers.** The store's arena (`--prefix-kv-mb`, default 4096) holds states only; pages live in the pool. At about 157 MB a state it holds about 26. A 100K conversation wants about nine (six ladder rungs, a window rung, an end rung, a message-end rung), so ten of them want about 90. The arena therefore keeps states in tiers. When it needs room, it drops from the lowest tier first, and the least recently used first within a tier:
+
+| Tier (kept first) | States |
+| --- | --- |
+| 1 | rungs of shared nodes |
+| 2 | each conversation's window rung and end rung, resident or parked, the most recent conversation first |
+| 3 | window candidates waiting above the window rung, the most recent conversation first |
+| 4 | middle rungs of parked paths: ladder rungs, message ends, older window candidates |
+| 5 | middle rungs of resident sessions (a resident session resumes from its own state) |
+| 6 | drafter rings kept at park (about 168 MB each) |
+
+- Dropping a middle rung merges two segments. The KV stays.
+- Dropping a leaf's end or window rung would leave KV with no rung behind it, so the path is trimmed back to its deepest remaining rung in the same step. `ragon:kv_tail_evictions_total` counts it.
+- A buffer reserved for a pass that is still running is never dropped.
+- The arena never limits pages. Page eviction is the reclaim above; the arena only decides where a trimmed path can resume.
+- With the default arena and ten 100K conversations, tiers 1 and 2 take about 22 states and tiers 3 to 5 share about four. Tail-first then trims most parked paths in two steps (end rung to window rung, then the whole conversation down to its beginning) rather than 16K at a time. `ragon:prefix_state_drops_total{tier}` counts the drops. A larger arena is left to the owner with those numbers; the default stays 4096.
+
+**The rules, as tests.** A host stress test (`tests/kv_share_stress_tests.cpp`, fixed seeds plus one from the environment, under ASan and UBSan in CI) mixes admit, fork, park, trim, reattach and retire, and checks after every operation:
+- *pages*: a page's reference count equals the session table entries plus the store nodes that hold it; a page with a reference is on neither the free nor the pending list; a released page is handed out only after a later step-boundary retire; no kernel writes a page whose count is above one; page 0 is never mapped; free, pending and referenced pages add up to the total minus one;
+- *store*: every leaf ends at a rung; every state was captured by a prefill at a multiple of 32; every position a restore maps as resumable was written by a prefill of the same token at the same position (checked with a writer tag per position); a match never crosses a scope; a node on an admitted request's matched path survives until the restore maps it; a state drop takes the lowest tier first and trims at once;
+- *eviction*: classes go in the order 0, 1+2, 3, 4, 5, then the last resort, least recently used first within each; a running request's pages go only by the last resort; a returning prompt resumes at the deepest rung still held within the limits of SESSIONS §11.1.
+
+`--kv-audit` (off by default) runs the same page and store checks every N steps while serving and counts `ragon:kv_audit_violations_total`, which must stay 0. Other counters: `ragon:kv_tail_evictions_total`, `ragon:kv_tail_evicted_tokens_total`, `ragon:prefix_state_drops_total{tier="1".."6"}`.
 
 **Exactness and its tests.** By construction every kernel loads the same values into the same tiles and reduces them in the same order; the tests make sure of it where it could slip (a load that crosses a page, the partly filled last page, a tree path that crosses a page, a masked key's address, a copy-on-write racing a reader, a deferred free):
 - `ragon-paged-tests` (new): the same random KV laid out flat and in pages behind a shuffled table, compared with memcmp: `attention_rows` at 1, 12, 16, 24 and 32 rows and contexts 1, 63, 64, 65, 4,095, 4,096, 4,097, 27,000 and 200,001 positions; cp.async and bulk tiles; L2 prefetch 0 and 2; eager and graph (`fixed_ctx`); the tree verify with paths crossing a page; `attention_rows_seqs` with 2-4 sequences, each with its own table; the megakernel's attention layer; `attn_prepare`'s writes and `tree_gather`, read back position by position;
