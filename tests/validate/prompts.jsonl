@@ -1,0 +1,6 @@
+"The capital of France is"
+"def fibonacci(n):\n    \"\"\"Return the n-th Fibonacci number.\"\"\"\n"
+"<|im_start|>user\nExplain in two sentences why the sky is blue.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+"<|im_start|>user\nWrite a C++ function that reverses a singly linked list.<|im_end|>\n<|im_start|>assistant\n<think>\n"
+"Die Hauptstadt von Deutschland ist Berlin. Die Hauptstadt von Italien ist"
+"import numpy as np\n\n# Compute the moving average of an array\ndef moving_average(a, w):\n"

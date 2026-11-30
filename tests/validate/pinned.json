@@ -1,0 +1,29 @@
+{
+  "about": "The pinned references of rule 4 (CONTRIBUTING.md). validate.py runs each platform's commands on the box named here and compares the output with <platform>/<check>.txt token for token; `validate.py --record` writes those files. Greedy decoding throughout, so one model, one build and one prompt give one answer.",
+  "max_tokens": 64,
+  "prompts": "prompts.jsonl",
+  "vision": "vision.jsonl",
+  "platforms": {
+    "gb10": {
+      "box": "third-puffin",
+      "model": {"repo": "RadixArk/Qwen3.8-27B-NVFP4", "revision": "52d1adc5f38aa5ebf099c29ed7025ba34cfbb854"},
+      "text": ["{build}/ragon-run", "--model", "{model}", "--prompts-file", "{prompts}", "--max-tokens", "{max_tokens}", "--ids-out"],
+      "vision": ["{build}/ragon-run", "--model", "{model}", "--vision-prompts", "{vision}", "--max-tokens", "{max_tokens}", "--ids-out"],
+      "weights": null
+    },
+    "mac": {
+      "box": "puffin-mini-2",
+      "model": {"repo": "RadixArk/Qwen3.8-27B-NVFP4", "revision": "52d1adc5f38aa5ebf099c29ed7025ba34cfbb854"},
+      "text": null,
+      "vision": null,
+      "weights": null
+    },
+    "windows": {
+      "box": "win2-box",
+      "model": {"repo": "RadixArk/Qwen3.8-27B-NVFP4", "revision": "52d1adc5f38aa5ebf099c29ed7025ba34cfbb854"},
+      "text": null,
+      "vision": null,
+      "weights": null
+    }
+  }
+}
