@@ -164,9 +164,6 @@ add_test(NAME megakernel COMMAND ragon-mk-tests)
 add_executable(ragon-paged-tests tests/paged_tests.cu)
 target_link_libraries(ragon-paged-tests PRIVATE ragon_core)
 
-# The paged-attention microbenchmark (bench/micro/paged_attn_bench.cu): flat against paged KV at the engine's geometry.
-add_executable(ragon-paged-attn-bench bench/micro/paged_attn_bench.cu)
-target_link_libraries(ragon-paged-attn-bench PRIVATE ragon_core)
 add_test(NAME paged COMMAND ragon-paged-tests)
 add_test(NAME paged_head_major COMMAND ragon-paged-tests head-major)
 add_executable(ragon-kvq8-tests tests/kvq8_tests.cu)
