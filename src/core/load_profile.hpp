@@ -4,6 +4,7 @@
 //   RAGON_LOAD_PROFILE=2  the same, and every checkpoint tensor's pages are read once before its copy, so the copy
 //                         no longer pays the file read: the read gets a row of its own (slower start; measurement only).
 //   RAGON_LOAD_PROFILE=3  the same as 2, and every single timed step over 20 ms gets a line of its own (row, tag, size).
+//                         Also: a wait for each memset to finish (settle) and host stamps inside the target load.
 //   RAGON_LOAD_HASH=PATH  after the engine is built, every weight tensor the loader put on the device is read back and
 //                         hashed: one line per tensor (order, label, bytes, hash) into PATH and a summary on stderr. Two
 //                         loaders that put the same bytes on the device write the same file.
@@ -65,13 +66,24 @@ class Timer {
   Clock::time_point t0_;
 };
 
-// One line per phase: the time since the previous mark (the first mark counts from its own call).
+// One line per phase: the time since the previous mark (the first mark counts from its own call). The device is
+// synchronised first, so a phase carries the GPU work it queued (an asynchronous memset, a kernel) and not the next one.
 inline void mark(const char* phase) {
   if (!on()) return;
+  (void)gpu::device_sync();
   static Clock::time_point last = Clock::now(), first = last;
   const Clock::time_point now = Clock::now();
   std::fprintf(stderr, "load: %-24s %7.3f s (at %7.3f s)\n", phase, std::chrono::duration<double>(now - last).count(),
                std::chrono::duration<double>(now - first).count());
+  last = now;
+}
+
+// RAGON_LOAD_PROFILE=3: the host time since the previous stamp, one line (a phase's own steps, no device sync).
+inline void stamp(const char* what) {
+  if (level() < 3) return;
+  static Clock::time_point last = Clock::now();
+  const Clock::time_point now = Clock::now();
+  std::fprintf(stderr, "load: stamp %-20s %7.3f s\n", what, std::chrono::duration<double>(now - last).count());
   last = now;
 }
 
@@ -93,6 +105,15 @@ inline void touch(const void* p, size_t n) {
   x ^= b[n - 1];
   static volatile uint8_t sink;
   sink = x;
+}
+
+// RAGON_LOAD_PROFILE=3: waits for the device after a step that may finish asynchronously (a memset) and reports the
+// wait when it is long ("load: slow gpu <tag>").
+inline void settle(const char* tag, size_t bytes) {
+  if (level() < 3) return;
+  double sink = 0;
+  Timer t(sink, tag, bytes);
+  (void)gpu::device_sync();
 }
 
 struct Recorded {

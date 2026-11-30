@@ -2,8 +2,10 @@
 #pragma once
 
 #include <cstdint>
+#include <future>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "backend/backend.hpp"  // gpu::bf16
@@ -20,7 +22,9 @@ struct TensorView;
 // RAGON_LOAD_STAGING_N of them, default 4) with asynchronous copies on one stream: the host fills one buffer (a few
 // threads, RAGON_LOAD_THREADS, default 4) while the device copies the last. The repack kernels run on the same
 // stream, so a copy, the kernel that reads it and the next copy into the same scratch keep their order. A source
-// may be freed as soon as put() returns. finish() (and the destructor) waits for the stream.
+// may be freed as soon as put() returns. finish() (and the destructor) waits for the stream. The next block is
+// allocated on a background thread while the current one fills (a block's allocation is ~0.23 s per GiB on
+// gfx1151 under Windows); the one left over at the end is freed.
 class Uploader {
  public:
   explicit Uploader(std::vector<void*>& owned);
@@ -38,6 +42,7 @@ class Uploader {
   std::vector<void*>& owned_;
   size_t block_ = 0, used_ = 0, cap_ = 0;
   uint8_t* cur_ = nullptr;
+  std::future<void*> next_block_;  // the block after cur_, allocated ahead (block_ bytes)
   gpu::Stream stream_ = nullptr;
   std::vector<void*> pinned_;
   std::vector<gpu::Event> done_;
@@ -183,6 +188,9 @@ class Model {
   const gpu::bf16* final_norm_ = nullptr;
   Fp4Weight lm_head_;
   std::vector<void*> allocations_;
+  // The checkpoint's release (unmapping ~20 GB of file views takes seconds under Windows), run off the load's path
+  // while the engine sets up the rest; joined by the destructor.
+  std::thread release_;
   std::unique_ptr<Uploader> up_;  // during the constructor only
   size_t bytes_ = 0;
 };
