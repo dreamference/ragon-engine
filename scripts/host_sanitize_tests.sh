@@ -22,10 +22,13 @@ FLAGS=(-std=c++20 -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -f
 CUDA_INC=${CUDA_HOME:-/usr/local/cuda}/include
 [ -f "$CUDA_INC/cuda_bf16.h" ] && FLAGS+=(-I"$CUDA_INC")
 LIB=(src/core/kv_pool.cpp src/core/prefix_kv.cpp)
+rm -f "$OUT/kv_pool" "$OUT/prefix_kv" "$OUT/kv_share_stress"
+pids=()
 for t in kv_pool prefix_kv kv_share_stress; do
   nice -n 10 "$CXX" "${FLAGS[@]}" "${LIB[@]}" "tests/${t}_tests.cpp" -o "$OUT/$t" &
+  pids+=($!)
 done
-wait
+for pid in "${pids[@]}"; do wait "$pid"; done  # a failed compile fails the run
 export UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1
 "$OUT/kv_pool"
 "$OUT/prefix_kv"
