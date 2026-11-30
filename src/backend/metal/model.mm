@@ -218,6 +218,7 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk) {
   const int L = I(@"num_hidden_layers");
 
   ck_.open(q, dir);
+  load_mark("map");
   Tensor emb = ck_.get(std::string(kPfx) + "embed_tokens.weight");
   if (emb.dtype != "BF16") fail("embedding is not BF16");
   embed_ = emb.v;
@@ -265,6 +266,7 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk) {
     Ly.down = lin(p + "mlp.down_proj");
   }
 
+  load_mark("layers+kv");
   // Projection weights: the checkpoint's FP8 as shipped (default) or the Mac-native 4-bit option, converted here.
   if (const char* pj = std::getenv("RAGON_METAL_PROJ")) {
     if (std::string(pj) == "q4") {
@@ -284,6 +286,7 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk) {
     }
   }
 
+  load_mark("q4 convert");
   const size_t C = size_t(pad64(C_));  // prefill matmuls write whole 64-row tiles
   const size_t conv_w = size_t(2 * Hk_ * Dk_ + Hv_ * Dv_);
   ids_ = q.alloc(C * 4);
@@ -329,6 +332,7 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk) {
     fail("RAGON_METAL_ATTN_FLASH must be 0, 2, 4, 8, 128 or 192");
   if (D_ != 256 || H_ != 6 * KV_) attn_flash_ = 0;
   if (const char* v = std::getenv("RAGON_METAL_FLASH_DBG")) flash_dbg_ = uint32_t(std::atoi(v));
+  load_mark("work buffers");
   {  // the kernels' register layouts on this GPU: choose the attention kernels that match, or stop
     bool g8ok = false;
     flash_lay_ = probe_layouts(q, &g8ok);
@@ -350,6 +354,7 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk) {
                    pre, ver, q.threads("topk16_rows", 1024, true));
     }
   }
+  load_mark("layout probe");
   if (std::getenv("RAGON_METAL_GDN_OLD")) gdn_min_ = 0;
   if (const char* v = std::getenv("RAGON_METAL_GDN_MIN")) gdn_min_ = std::max(0, std::atoi(v));
   if (gdn_min_ && Dk_ == 128 && Dv_ == 128 && Hv_ % Hk_ == 0) {
@@ -386,6 +391,7 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk) {
     }
     if (!attn_flash_) P_ = q.alloc(size_t(H_) * C * kvp * 2);
   }
+  load_mark("prefill buffers");
   // RoPE table in double: inv_freq_i = theta^(-2i/rot), pairs (i, i + rot/2)
   const int hr = rot_ / 2;
   cos_ = q.alloc(size_t(max_ctx) * hr * 4);
@@ -398,7 +404,9 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk) {
       cs[size_t(p) * hr + i] = float(std::cos(ang));
       sn[size_t(p) * hr + i] = float(std::sin(ang));
     }
+  load_mark("rope table");
   self_check();
+  load_mark("self-check");
 }
 
 void Model::self_check() {

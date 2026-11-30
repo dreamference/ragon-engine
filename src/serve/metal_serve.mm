@@ -65,6 +65,7 @@ using ragon::SamplingParams;
 using ragon::Tokenizer;
 using ragon::metal::Model;
 using ragon::metal::Queue;
+using ragon::metal::load_mark;
 using namespace ragon::serve;
 
 namespace {
@@ -1064,6 +1065,7 @@ int main(int argc, char** argv) {
       S.repetition = r;
     }
 
+    load_mark("start");
     Tokenizer tok(model_dir + "/tokenizer.json", pretokenizer == "production" ? ragon::kProductionPretokenizer : "");
     S.tok = &tok;
     Specials sp;
@@ -1073,8 +1075,10 @@ int main(int argc, char** argv) {
     if (const auto one = tok.encode("\n"); one.size() == 1) sp.newline = one[0];
     if (const auto two = tok.encode("\n\n"); two.size() == 1) sp.blank_line = two[0];
 
+    load_mark("tokenizer");
     Queue q;
     q.open();
+    load_mark("kernel compile");
     Model m;
     const double t0 = now_s();
     m.load(q, model_dir, max_ctx, chunk);
@@ -1084,10 +1088,12 @@ int main(int argc, char** argv) {
                  max_ctx, chunk, ignore_eos ? ", END TOKENS BANNED (RAGON_METAL_IGNORE_EOS=1)" : "");
     if (!draft_dir.empty()) {
       m.draft_load(draft_dir);
+      load_mark("drafter");
       if (spec_block <= 0) spec_block = kSpecBlock;
       spec_block = std::min(spec_block, m.draft_block());
       // the drafter's sparse head (its own "drafter head: ..." line), <draft>/sparse-head without the flag
       m.sparse_head_load(sparse_head_dir.empty() ? draft_dir + "/sparse-head" : sparse_head_dir);
+      load_mark("sparse head");
       std::fprintf(stderr, "metal serve: drafter %s, block %d\n", draft_dir.c_str(), spec_block);
     }
     // Session slots: each has its own KV cache and recurrent state (no re-read when conversations alternate), and
@@ -1095,6 +1101,7 @@ int main(int argc, char** argv) {
     const char* sn = std::getenv("RAGON_METAL_SNAPSHOTS");
     const int snaps = sn ? std::max(0, std::atoi(sn)) : 4;
     m.slots_init(sessions, snaps);
+    load_mark("slots");
     std::fprintf(stderr, "metal serve: %d session slot%s of %.2f GiB, %d snapshots of %.0f MiB a slot\n", sessions,
                  sessions == 1 ? "" : "s", double(m.slot_bytes()) / (1 << 30), snaps, double(m.snap_bytes()) / (1 << 20));
     Engine engine(m, tok, sp, max_ctx, chunk, ignore_eos, spec_block);
@@ -1115,6 +1122,7 @@ int main(int argc, char** argv) {
       std::perror("bind/listen");
       return 1;
     }
+    load_mark("listen");
     std::fprintf(stderr, "metal serve: listening on %s:%d\n", host.c_str(), port);
     std::fflush(stderr);
     for (;;) {

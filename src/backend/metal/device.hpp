@@ -87,4 +87,8 @@ inline void bind_args(id<MTLComputeCommandEncoder> e, NSUInteger index, const A&
   [e setBytes:&a length:sizeof(A) atIndex:index];
 }
 
+// Start-up phase timer: with RAGON_METAL_LOAD_TIMES=1 each call prints the seconds since the previous one and
+// since the first, and the bytes Queue::alloc zero-filled meanwhile.
+void load_mark(const char* phase);
+
 }  // namespace ragon::metal
