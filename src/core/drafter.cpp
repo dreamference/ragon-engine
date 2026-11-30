@@ -1,6 +1,7 @@
 #include "core/drafter.hpp"
 
 #include "backend/runtime.hpp"
+#include "core/load_profile.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -55,13 +56,14 @@ DraftConfig DraftConfig::from_file(const std::string& path) {
 DraftModel::DraftModel(const std::string& dir, bool nvfp4_copies) {
   cfg_ = DraftConfig::from_file(dir + "/config.json");
   Checkpoint ck(dir);
+  auto up = std::make_unique<Uploader>(allocations_);
   auto upload = [&](const std::string& name, const std::string& dtype) -> const void* {
     const TensorView& t = ck.get(name);
     if (t.dtype != dtype) throw std::runtime_error(name + " is " + t.dtype + ", expected " + dtype);
-    void* p = nullptr;
-    check(gpu::device_alloc(&p, t.bytes), "cudaMalloc " + name);
-    check(gpu::memcpy_sync(p, t.data, t.bytes, gpu::kH2D), "upload " + name);
-    allocations_.push_back(p);
+    void* p = up->alloc(t.bytes);
+    loadprof::touch(t.data, t.bytes);
+    up->put(p, t.data, t.bytes);
+    loadprof::record(name, p, t.bytes);
     bytes_ += t.bytes;
     return p;
   };
@@ -81,7 +83,7 @@ DraftModel::DraftModel(const std::string& dir, bool nvfp4_copies) {
     if (t.dtype != "U8" || sc.dtype != "F8_E4M3") throw std::runtime_error(prefix + ": not NVFP4");
     w.N = static_cast<int>(t.shape[0]);
     w.K = static_cast<int>(t.shape[1] * 2);
-    const Fp4Upload u = upload_nvfp4(t, sc, w.N, w.K, &bytes_, allocations_);
+    const Fp4Upload u = upload_nvfp4(*up, t, sc, w.N, w.K, &bytes_);
     w.w = u.w, w.table = u.table, w.scales = u.scales;
     const TensorView& s2 = ck.get(prefix + ".weight_scale_2");
     if (s2.dtype != "F32" || s2.bytes != 4) throw std::runtime_error(prefix + ".weight_scale_2 is not an F32 scalar");
@@ -98,11 +100,15 @@ DraftModel::DraftModel(const std::string& dir, bool nvfp4_copies) {
     Fp4Weight w;
     w.N = static_cast<int>(t.shape[0]);
     w.K = static_cast<int>(t.shape[1]);
-    const Nvfp4Host q = quantize_nvfp4(reinterpret_cast<const gpu::bf16*>(t.data), w.N, w.K);
+    Nvfp4Host q;
+    {
+      loadprof::Timer tm(loadprof::split().host);
+      q = quantize_nvfp4(reinterpret_cast<const gpu::bf16*>(t.data), w.N, w.K);
+    }
     TensorView v, sc;
     v.dtype = "U8", v.shape = {w.N, w.K / 2}, v.data = q.values.data(), v.bytes = q.values.size();
     sc.dtype = "F8_E4M3", sc.shape = {w.N, w.K / 16}, sc.data = q.scales.data(), sc.bytes = q.scales.size();
-    const Fp4Upload u = upload_nvfp4(v, sc, w.N, w.K, &bytes_, allocations_);
+    const Fp4Upload u = upload_nvfp4(*up, v, sc, w.N, w.K, &bytes_);
     w.w = u.w, w.table = u.table, w.scales = u.scales;
     w.scale2 = q.scale2;  // in_scale stays 1: the copies only take the rows path
     rel_sq_error_ = std::max(rel_sq_error_, q.rel_sq_error);
@@ -155,6 +161,8 @@ DraftModel::DraftModel(const std::string& dir, bool nvfp4_copies) {
     if (L.attn_kproj.N != 2 * cfg_.conv_taps * cfg_.conv_groups) throw std::runtime_error("drafter conv projection shape");
     layers_.push_back(L);
   }
+  up.reset();  // waits for the last copies and repacks
+  loadprof::print_split("drafter");
 }
 
 DraftModel::~DraftModel() {
