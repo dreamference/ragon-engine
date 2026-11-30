@@ -634,6 +634,8 @@ class Engine {
   // store is on. Host bookkeeping only, O(pages + nodes); call it at a step boundary (ragon-serve --kv-audit N: on the
   // scheduler thread every N steps, next to kv_retire), never while a pass is between ensure() and its launch.
   KvAudit kv_audit() const;
+  // Auto-prefix R4: the rungs' reserved buffers the prefix KV store took as node states so far (ragon-run's check).
+  long kv_store_rungs_attached() const;
 
   // FNV-1a over every DeltaNet and conv state, bit for bit (the exactness tests compare runs with it).
   uint64_t state_hash();

@@ -802,6 +802,37 @@ class Sim {
 
 // The audits must see what they are for: a holder left out or listed twice is P1; a state off the 32 grid is T2; a
 // leaf without a state is T1 when asked for.
+bool noted(const KvAudit& a, const char* rule) {
+  for (const std::string& n : a.notes)
+    if (n.find(rule) != std::string::npos) return true;
+  return false;
+}
+
+}  // namespace
+
+// The states no sequence of the pool's or the tree's calls reaches (retain and release refuse a dead page), made by
+// hand so the audit's P2, P3, P6, T4 and bytes rules are seen to fire (eng-ap-rv1: they had no negative check).
+namespace ragon {
+
+struct KvAuditTestPeer {
+  static void ref_pending(KvPool& p, int page) { ++p.refs_[page]; }
+  static void unref(KvPool& p, int page) { --p.refs_[page]; }
+  static void assert_once(KvPool& p) { p.assert_fail("P3: a test's", 1); }
+  static int child_node(const PrefixKvTree& t) {
+    for (size_t i = 1; i < t.nodes_.size(); ++i)
+      if (t.nodes_[i].live && t.nodes_[i].parent != 0) return static_cast<int>(i);
+    return -1;
+  }
+  static uint64_t& scope(PrefixKvTree& t, int node) { return t.nodes_[node].scope; }
+  static size_t& bytes(PrefixKvTree& t) { return t.bytes_; }
+};
+
+}  // namespace ragon
+
+namespace {
+
+using ragon::KvAuditTestPeer;
+
 void negative_checks() {
   g_seed = 0;
   g_op = 0;
@@ -820,6 +851,23 @@ void negative_checks() {
   const KvAudit range = pool.audit({&a, &b, &bad});
   CHECK(!range.ok() && range.notes[0].rfind("P5", 0) == 0, "a page id out of range is P5");
   CHECK(pool.asserted() == 0, "no in-pool check failed");
+  {
+    KvPool hp(9);
+    std::vector<int> h;
+    CHECK(hp.ensure(h, 0, 130, &copies), "ensure");
+    const int last = h.back();
+    hp.release(last);  // pending now
+    h.pop_back();
+    CHECK(hp.audit({&h}).ok(), "a released page on the pending list audits clean");
+    KvAuditTestPeer::ref_pending(hp, last);
+    const KvAudit p2 = hp.audit({&h});
+    CHECK(!p2.ok() && noted(p2, "P2:") && noted(p2, "P6:"), "a pending page with a reference is P2 and P6");
+    KvAuditTestPeer::unref(hp, last);
+    CHECK(hp.audit({&h}).ok(), "and clean again without it");
+    KvAuditTestPeer::assert_once(hp);
+    const KvAudit p3 = hp.audit({&h});
+    CHECK(!p3.ok() && hp.asserted() == 1 && noted(p3, "P3:"), "an in-pool check that failed is reported");
+  }
 
   KvPool tp(33);
   std::vector<int> table;
@@ -861,6 +909,19 @@ void negative_checks() {
     CHECK(t6_violation({before[1], before[2]}, {before[1]}, {{3, 192, 2, 2, 1}}, 9).empty(),
           "T6 passes the older of one tier first");
     CHECK(tree.audit().ok(), "the shape audits clean");
+    const int child = KvAuditTestPeer::child_node(tree);
+    CHECK(child > 0, "the tree has a node below another");
+    if (child > 0) {
+      KvAuditTestPeer::scope(tree, child) = 7;
+      const KvAudit t4 = tree.audit();
+      CHECK(!t4.ok() && noted(t4, "T4:"), "a node of another scope than its parent's is T4");
+      KvAuditTestPeer::scope(tree, child) = 0;
+    }
+    KvAuditTestPeer::bytes(tree) += 1;
+    const KvAudit tb = tree.audit();
+    CHECK(!tb.ok() && noted(tb, "tree: bytes"), "bytes that are not the states' and buffers' sum are seen");
+    KvAuditTestPeer::bytes(tree) -= 1;
+    CHECK(tree.audit().ok(), "the shape audits clean again");
     PrefixKvTree::AuditOptions t1;
     t1.leaves_end_at_states = true;
     const KvAudit at1 = tree.audit(t1);

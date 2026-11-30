@@ -444,10 +444,11 @@ void auto_tests() {
     EXPECT(r1 && r2 && t.reserved() == 2 && t.bytes() == 2 * kState && t.audit().ok());
     h.run(a, {}, 0);
     t.insert(a, 256, {128, 256}, 1);
-    EXPECT(t.attach_state(node_at(t, a, 128), r1, 1, K::Candidate));
+    EXPECT(t.attached() == 0 && t.attach_state(node_at(t, a, 128), r1, 1, K::Candidate) && t.attached() == 1);
     EXPECT(!t.attach_state(node_at(t, a, 128), r2, 1, K::Window));  // it has one: r2 is released
     EXPECT(t.reserved() == 0 && t.bytes() == kState && t.states() == 1);
     EXPECT(!t.attach_state(node_at(t, a, 128), r2, 1, K::Window));  // not reserved any more
+    EXPECT(t.attached() == 1);  // only an attach that gave a node its state counts (Engine::kv_store_rungs_attached)
     void* r3 = t.reserve_state(2, K::End);
     t.release_reserved(r3);
     EXPECT(t.reserved() == 0 && t.bytes() == kState);
@@ -473,6 +474,7 @@ void auto_tests() {
     h.run(a, {}, 0);
     t.insert(a, 256, {128, 256}, 4);
     EXPECT(!t.attach_state(node_at(t, a, 128), r5, 4, K::Candidate) && t.states() == 0 && t.bytes() == 0);
+    EXPECT(t.attached() == 1);
     EXPECT(t.add_state(node_at(t, a, 256), 4, K::End) != nullptr && t.bytes() == kState);
     h.end_session();
     EXPECT(t.audit().ok());

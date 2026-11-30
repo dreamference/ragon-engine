@@ -1017,6 +1017,7 @@ KvAudit Engine::kv_audit() const {
   if (kv_tree_) {
     PrefixKvTree::AuditOptions o;
     o.state_align = kResumeAlign;
+    o.leaves_end_at_states = auto_prefix_;  // T1: auto mode settles every stateless leaf away (R2)
     a.merge(kv_tree_->audit(o));
   }
   if (kv_book_) {
@@ -1028,6 +1029,8 @@ KvAudit Engine::kv_audit() const {
   }
   return a;
 }
+
+long Engine::kv_store_rungs_attached() const { return kv_tree_ ? kv_tree_->attached() : 0; }
 
 bool Engine::kv_store_evict(const std::vector<int>& keep) {
   if (!kv_tree_ || !kv_book_) return false;

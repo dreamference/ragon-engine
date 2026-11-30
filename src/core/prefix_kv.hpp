@@ -175,6 +175,7 @@ class PrefixKvTree {
   bool attach_state(int node, void* buf, uint64_t epoch, StateKind kind);
   void release_reserved(void* buf);
   int reserved() const { return static_cast<int>(reserved_.size()); }
+  long attached() const { return attached_; }  // reserved buffers attach_state gave a node, so far
   // Re-labels a node's state (R4: the window rung moves deeper as a conversation grows; candidates below it become
   // middle rungs). No-op on a node without a state.
   void set_kind(int node, StateKind kind);
@@ -248,6 +249,7 @@ class PrefixKvTree {
   KvAudit audit() const;  // with the default AuditOptions (T1 on in auto mode)
 
  private:
+  friend struct KvAuditTestPeer;  // tests/kv_share_stress_tests.cpp: states the API cannot reach, for the audit
   struct Node {
     int parent = -1;
     int start = 0, end = 0;
@@ -286,6 +288,7 @@ class PrefixKvTree {
   std::vector<void*> reserved_;
   long drops_[kTiers] = {};
   long tail_evictions_ = 0, tail_tokens_ = 0;
+  long attached_ = 0;
   std::vector<Drop> drop_log_;
   std::vector<Node> nodes_;  // nodes_[0] is the root (the empty prefix)
   std::vector<Buffer> bufs_;

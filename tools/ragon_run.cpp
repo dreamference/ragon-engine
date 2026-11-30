@@ -8,6 +8,7 @@
 //            [--prefix-check [--sessions N]] [--chunk-check N] [--interleave-check [--prefill-chunk-contended N] [--side-prefill N [--side-chunk N]]]
 //            [--drafter ID=DIR ...] [--switch-check]
 //            [--batch-check] [--side-prefill N] [--draft-bf16] [--kv-pool-mb N | --kv-flat]
+//            [--auto-prefix [--prefix-rung-tokens N]]
 //            [--grammar-schema FILE | --grammar-tools FILE] [--structured-out FILE]
 //
 // --lora LIBRARY/NAME loads that adapter (LORA §3) into one GPU slot and runs every session on it, so each check
@@ -26,6 +27,12 @@
 // --sessions x --max-context positions (P4b), so the checks run with sessions that map pages as they go, give back the
 // ones past a new prompt and, in --prefix-check, evict idle sessions (least recently used first) when the pool is short,
 // as ragon-serve's scheduler does.
+//
+// --auto-prefix turns on automatic prefix sharing (EngineOptions::auto_prefix; paged store only): every prefill
+// keeps rungs (a ladder every --prefix-rung-tokens N tokens, default 16384, a multiple of 64; the window and start
+// candidates) that later prompts resume from. --prefix-check then also audits the KV sharing invariants
+// (Engine::kv_audit) after every prefill and fails unless a rung was attached to the store and a prompt resumed
+// from the store, so a run that never exercised the rungs cannot pass.
 //
 // --graph-check decodes each prompt speculatively twice from the same prefill, without and with step graphs,
 // greedily and then sampling (--temperature, default 1, top-k 20, top-p 0.95, seeded by --seed or 1), and
@@ -370,6 +377,8 @@ int main(int argc, char** argv) {
   double draft_off_below = -1;  // the drafter-off guard (BACKLOG 10): the engine's default unless given
   std::string draft_head = "sparse", sparse_head_dir;  // the drafter's head (BACKLOG 19)
   int sparse_head_dynamic = 16384;
+  bool auto_prefix = false;
+  int prefix_rung_tokens = -1;
   std::string vision_prompts, vision_check, force_file, greedy_out;  // images (VISION §20.8)
   bool vision_bench = false, vision_dump = false;
   std::string grammar_schema, grammar_tools, structured_out;  // structured output, stage 2 (RAGON_GRAMMAR builds)
@@ -419,6 +428,8 @@ int main(int argc, char** argv) {
     else if (a == "--kv-pages") kv_pages = true;  // the default since P4e
     else if (a == "--kv-flat" || a == "--no-kv-pages") kv_pages = false;
     else if (a == "--kv-pool-mb") kv_pool_mb = std::stol(next());
+    else if (a == "--auto-prefix") auto_prefix = true;
+    else if (a == "--prefix-rung-tokens") prefix_rung_tokens = std::stoi(next());
     else if (a == "--draft-bf16") draft_bf16 = true;
     else if (a == "--draft-head") draft_head = next();  // sparse (default) or full (BACKLOG 19)
     else if (a == "--sparse-head-dir") sparse_head_dir = next();
@@ -457,6 +468,14 @@ int main(int argc, char** argv) {
   if (const char* e = std::getenv("RAGON_KV_PAGES")) kv_pages = std::atoi(e) != 0;  // as the engine reads it
   if (kv_pool_mb >= 0 && !kv_pages) {
     std::cerr << "--kv-pool-mb needs the page pool, not --kv-flat or RAGON_KV_PAGES=0\n";
+    return 2;
+  }
+  if (auto_prefix && !kv_pages) {
+    std::cerr << "--auto-prefix needs the page pool, not --kv-flat or RAGON_KV_PAGES=0\n";
+    return 2;
+  }
+  if (prefix_rung_tokens != -1 && (prefix_rung_tokens < 0 || prefix_rung_tokens % 64 != 0)) {
+    std::cerr << "--prefix-rung-tokens must be 0 or a positive multiple of 64\n";
     return 2;
   }
   try {
@@ -550,6 +569,8 @@ int main(int argc, char** argv) {
     opts.kv_fp8 = kv_fp8;
     opts.kv_fp8_scales = kv_fp8_scales;
     opts.kv_pages = kv_pages;
+    opts.auto_prefix = auto_prefix;
+    if (prefix_rung_tokens != -1) opts.prefix_rung_tokens = prefix_rung_tokens;
     if (kv_pool_mb >= 0) {  // P4b: pages of the model's page size (64 positions of every full-attention layer's K and V)
       const size_t page = ragon::serve::kv_page_bytes(ragon::ModelConfig::from_file(model + "/config.json"));
       opts.kv_pool_pages = static_cast<int>(std::max<size_t>(1, (size_t(kv_pool_mb) << 20) / page));
@@ -1526,6 +1547,17 @@ int main(int argc, char** argv) {
         a.hash = engine.state_hash();
         return a;
       };
+      // With --auto-prefix: the KV sharing invariants after every prefill, and what the rungs did.
+      int store_resumes = 0, ladder_resumes = 0;
+      const int rung_step = prefix_rung_tokens > 0 ? prefix_rung_tokens : (prefix_rung_tokens == 0 ? 0 : 16384);
+      auto audit = [&](const char* when, size_t i) {
+        if (!auto_prefix) return;
+        const ragon::KvAudit au = engine.kv_audit();
+        if (au.ok()) return;
+        ++failures;
+        std::printf("prompt %zu: KV audit after the %s prefill: %d violations\n", i, when, au.violations);
+        for (size_t k = 0; k < au.notes.size() && k < 8; ++k) std::printf("  %s\n", au.notes[k].c_str());
+      };
       engine.reset();
       for (size_t i = 0; i < prompts.size(); ++i) {
         // Bind the prompt as ragon-serve does: the session it extends, else a new one (a never-used slot,
@@ -1558,6 +1590,11 @@ int main(int argc, char** argv) {
         const int resumed = argmax(resumed_logits);
         const uint64_t h_resumed = engine.state_hash();
         const After a_resumed = continue_spec(resumed_logits);
+        audit("resumed", i);
+        if (st.store_tokens > 0) {
+          ++store_resumes;
+          ladder_resumes += rung_step > 0 && st.reused_tokens % rung_step == 0;
+        }
         // The reference prefill maps all of the prompt's pages afresh: the pages the resumed one shares with a donor or
         // the store stay theirs (P4c), so a short pool makes room again (only the session's own pages come back).
         make_room([&] {
@@ -1568,6 +1605,7 @@ int main(int argc, char** argv) {
         const int fresh = argmax(fresh_logits);
         const uint64_t h_fresh = engine.state_hash();
         const After a_fresh = continue_spec(fresh_logits);
+        audit("from-scratch", i);
         engine.touch_session();
         const bool same = resumed == fresh && h_resumed == h_fresh;
         const bool spec_same = a_resumed.tokens == a_fresh.tokens && a_resumed.hash == a_fresh.hash &&
@@ -1585,6 +1623,16 @@ int main(int argc, char** argv) {
                       spec_same ? "identical" : "DIFFERS");
         std::printf("\n");
         // The session is left as a server would leave it after prompt i (and its continuation).
+      }
+      if (auto_prefix) {
+        const long attached = engine.kv_store_rungs_attached();
+        std::printf("auto-prefix: %ld rungs attached to the store, %d prompts resumed from the store (%d at a ladder "
+                    "rung of %d tokens)\n",
+                    attached, store_resumes, ladder_resumes, rung_step);
+        if (attached == 0 || store_resumes == 0) {
+          ++failures;
+          std::printf("auto-prefix: the rungs were not exercised (no rung attached or no resume from the store)\n");
+        }
       }
       std::printf(failures ? "PREFIX CHECK FAILED\n" : "prefix check passed\n");
       return failures ? 1 : 0;

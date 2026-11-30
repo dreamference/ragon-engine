@@ -111,6 +111,7 @@ class KvPool {
   int asserted() const { return asserted_; }
 
  private:
+  friend struct KvAuditTestPeer;  // tests/kv_share_stress_tests.cpp: states the API cannot reach, for the audit
   int take();
   void assert_fail(const char* rule, int page);
   std::vector<int> refs_;

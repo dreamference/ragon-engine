@@ -670,6 +670,7 @@ bool PrefixKvTree::attach_state(int node, void* buf, uint64_t epoch, StateKind k
   n.state = buf;
   n.kind = kind;
   n.used = std::max(n.used, epoch);
+  ++attached_;
   return true;
 }
 
