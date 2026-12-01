@@ -21,11 +21,13 @@ add_custom_command(
 add_library(ragon_metal STATIC
   src/backend/metal/device.mm
   src/backend/metal/model.mm
+  src/backend/metal/ane_plan.cpp
+  src/backend/metal/ane_ffn.mm
   src/core/accept.cpp
   ${_metal_hdr})
 target_include_directories(ragon_metal PUBLIC src ${CMAKE_CURRENT_BINARY_DIR}/generated)
 target_compile_options(ragon_metal PRIVATE -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
-target_link_libraries(ragon_metal PUBLIC "-framework Metal" "-framework Foundation")
+target_link_libraries(ragon_metal PUBLIC "-framework Metal" "-framework Foundation" "-framework IOSurface")
 
 add_executable(ragon-metal-run tools/metal/ragon_metal_run.mm)
 target_compile_options(ragon-metal-run PRIVATE -fobjc-arc -Wall -Wextra)
@@ -55,3 +57,8 @@ target_link_libraries(ragon-serve PRIVATE ragon_metal ragon_api_host)
 # The tokenizer tool (token ids of a text), to check the Mac's tokenization against the CUDA build's.
 add_executable(ragon-tokenize tools/ragon_tokenize.cpp)
 target_link_libraries(ragon-tokenize PRIVATE ragon_api_host)
+
+# Neural Engine slice: the plan (int8 weights, blob, MIL text) is plain C++ and tested without an ANE or a model.
+add_executable(ragon-metal-ane-plan-tests tests/metal_ane_plan_tests.cpp)
+target_include_directories(ragon-metal-ane-plan-tests PRIVATE src)
+target_link_libraries(ragon-metal-ane-plan-tests PRIVATE ragon_metal)
