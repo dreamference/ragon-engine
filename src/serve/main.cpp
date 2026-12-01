@@ -555,6 +555,19 @@ class Scheduler {
     }
     cv_.notify_one();
   }
+  // A generation request between its headers and the end of its reading (queued or answered): a fork admitted
+  // meanwhile waits for it (serve/arrival.hpp's sibling_hold).
+  void reading_begin() {
+    std::lock_guard<std::mutex> l(mu_);
+    ++reading_;
+  }
+  void reading_end() {
+    {
+      std::lock_guard<std::mutex> l(mu_);
+      --reading_;
+    }
+    cv_.notify_one();
+  }
 
  private:
   // Under mu_. Drops the jobs whose client has gone, then takes the first job that can run now and binds
@@ -687,16 +700,17 @@ class Scheduler {
       }
     }
     start(std::move(job));
+    const auto held_from = std::chrono::steady_clock::now();
     // Fan-out (BATCHING P4d): the rest of a burst of short prefills (forks' questions after a shared context) is admitted
     // in this turn too, one job at a time as above, so the gang's joint pass (joint_prefill) finds them together instead
     // of prefilling each one before the next is admitted. Only with fan-out on and while the last job admitted is such a
     // short prefill; RAGON_JOINT_PREFILL=0 keeps one admission a turn.
-    while (burst_more()) {
+    while (burst_more(held_from)) {
     }
     return true;
   }
 
-  bool burst_more() {
+  bool burst_more(std::chrono::steady_clock::time_point held_from) {
     static const bool on = [] {
       const char* e = std::getenv("RAGON_JOINT_PREFILL");
       return !e || *e != '0';
@@ -705,9 +719,23 @@ class Scheduler {
     const Running& last = *running_.back();
     if (fanout_gang_above_ <= 0 && !(fork_batch() && last.forked)) return false;
     if (!last.prefilling || prefill_left(last) > ctx_.engine->prefill_chunk_size()) return false;
+    bool decoding = false;
+    for (const auto& r : running_) decoding = decoding || !r->prefilling;
+    const bool fork_one_pass =
+        last.forked && ctx_.engine->joint_chunk_end(last.cur) == static_cast<int>(last.cur.prompt.size());
     Job job;
     {
-      std::lock_guard<std::mutex> l(mu_);
+      std::unique_lock<std::mutex> l(mu_);
+      const auto hold = [&] {
+        return !stop_ && sibling_hold(fork_one_pass, queue_.empty(), reading_, decoding,
+                                      std::chrono::steady_clock::now() - held_from);
+      };
+      if (hold()) {
+        cv_.wait_until(l, held_from + kSiblingHold, [&] { return !hold(); });
+        std::fprintf(stderr, "fork: waited %.1f ms for a sibling being read (%s)\n",
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - held_from).count(),
+                     queue_.empty() ? "none came" : "it came");
+      }
       if (stop_ || static_cast<int>(running_.size()) >= batch_ || queue_.empty() || !pick(job)) return false;
       dirty_ = !queue_.empty();
     }
@@ -1860,6 +1888,7 @@ class Scheduler {
   std::condition_variable cv_;
   std::deque<Job> queue_;
   bool stop_ = false;
+  int reading_ = 0;     // generation requests being read (Handler), under mu_: sibling_hold
   bool dirty_ = false;  // the queue or the running set changed since pick() last looked
   bool kv_wait_ = false;  // pick() left a job waiting for KV pages that eviction or retirement frees (P4b)
   long admitted_ = 0;     // requests admitted so far (Running::admitted)
@@ -1959,6 +1988,10 @@ class Handler : public proxygen::RequestHandler {
     thread_key_ = fork_admission_on() ? thread_session_key(headers->getHeaders().getSingleOrEmpty("thread-id"))
                                       : std::string();
     authorization_ = headers->getHeaders().getSingleOrEmpty("Authorization");
+    if (method_ == "POST" && (path_ == "/v1/responses" || path_ == "/v1/chat/completions" || path_ == "/v1/completions")) {
+      reading_ = true;
+      scheduler_.reading_begin();
+    }
     ex_->downstream = downstream_;
     ex_->evb = folly::EventBaseManager::get()->getEventBase();
   }
@@ -1972,12 +2005,24 @@ class Handler : public proxygen::RequestHandler {
     } catch (const std::exception& e) {
       send_json(downstream_, 500, error_body(e.what(), "server_error"));
     }
+    end_reading();  // after route(): its job is queued (or it was answered) before the scheduler stops waiting for it
   }
   void onUpgrade(proxygen::UpgradeProtocol) noexcept override {}
-  void requestComplete() noexcept override { finish(); }
-  void onError(proxygen::ProxygenError) noexcept override { finish(); }
+  void requestComplete() noexcept override {
+    end_reading();
+    finish();
+  }
+  void onError(proxygen::ProxygenError) noexcept override {
+    end_reading();
+    finish();
+  }
 
  private:
+  void end_reading() {
+    if (!reading_) return;
+    reading_ = false;
+    scheduler_.reading_end();
+  }
   void finish() {
     ex_->downstream = nullptr;
     ex_->cancelled->store(true);
@@ -2610,6 +2655,7 @@ class Handler : public proxygen::RequestHandler {
   std::string authorization_;  // the Authorization header (the adapter routes' key)
   folly::IOBufQueue body_{folly::IOBufQueue::cacheChainLength()};
   bool too_large_ = false;
+  bool reading_ = false;  // counted in the scheduler's reading_ until end_reading()
   std::shared_ptr<Exchange> ex_ = std::make_shared<Exchange>();
 };
 

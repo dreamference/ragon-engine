@@ -46,4 +46,21 @@ inline int arrival_pick(const std::vector<ArrivalSeat>& seats) {
   return first;
 }
 
+// Siblings read together: forks of one context sent at once prefill in one joint pass only if each is queued before
+// that pass starts. A fork whose prefill takes two passes (cut at a message end) leaves a sibling the whole first pass
+// to arrive in, about 130 ms; one whose prefill ends in its next pass leaves it only the 7.5 ms the scheduler takes to
+// start the fork, and a sibling queued later prefills alone after it. A sibling's request can then still be in
+// parsing and tokenizing on an HTTP thread: two 100K forks reached the queue 49 ms apart. So after admitting such a
+// fork, while a generation request is still being read and nothing decodes, the scheduler waits for it, at most
+// kSiblingHold. A fork with no request being read starts at once; a decoding stream is never held.
+inline constexpr auto kSiblingHold = std::chrono::milliseconds(64);
+
+// Whether the scheduler keeps waiting for a sibling: the last job admitted is a fork whose prefill ends in its next
+// pass (`fork_one_pass`), nothing is queued, `reading` generation requests are being read, none of the running
+// requests decodes, and it has waited `waited` so far.
+inline bool sibling_hold(bool fork_one_pass, bool queue_empty, int reading, bool decoding,
+                         std::chrono::steady_clock::duration waited) {
+  return fork_one_pass && queue_empty && reading > 0 && !decoding && waited < kSiblingHold;
+}
+
 }  // namespace ragon::serve

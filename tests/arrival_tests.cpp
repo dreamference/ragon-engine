@@ -69,6 +69,18 @@ int main() {
   expect(arrival_pick({side, reading(2600, 20)}) == 1, "a prefill in flight on the side stream is skipped");
   expect(arrival_pick({side}) == -1, "only a side flight: none");
 
+  // A fork whose prefill ends in its next pass waits for a sibling still being read, so the two prefill in one pass;
+  // never longer than kSiblingHold.
+  using ms = std::chrono::milliseconds;
+  expect(sibling_hold(true, true, 1, false, ms(0)), "a fork waits while a request is being read");
+  expect(sibling_hold(true, true, 1, false, ms(49)), "a sibling 49 ms behind is still waited for");
+  expect(!sibling_hold(true, true, 1, false, kSiblingHold), "the wait ends at kSiblingHold");
+  expect(kSiblingHold >= ms(50) && kSiblingHold <= ms(100), "the hold covers a 100K sibling and stays short");
+  expect(!sibling_hold(true, true, 0, false, ms(0)), "no request being read: a lone fork starts at once");
+  expect(!sibling_hold(true, false, 1, false, ms(0)), "a queued sibling is admitted, not waited for");
+  expect(!sibling_hold(true, true, 1, true, ms(0)), "a decoding stream is never held");
+  expect(!sibling_hold(false, true, 1, false, ms(0)), "only a fork whose prefill ends in its next pass waits");
+
   if (failures) return 1;
   std::printf("arrival tests passed\n");
   return 0;
