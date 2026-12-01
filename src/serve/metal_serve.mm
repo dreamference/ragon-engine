@@ -312,6 +312,12 @@ class Engine {
     // A slot another running request holds (eng-metal-sessions-2) is never extended or taken: its rows below its
     // kept prefix and its snapshots there stay valid, so it can still be the source of a fork.
     const double tp = now_s();
+    std::vector<std::pair<const char*, double>> marks;  // RAGON_METAL_PROF=7: host times of the request's edges
+    const bool tr = m_.tracing();
+    auto mark = [&](const char* w) {
+      if (tr) marks.emplace_back(w, now_s());
+    };
+    m_.trace_begin();
     int bs = -1, bk = -1;  // slot, snapshot (-1: the slot's sequence itself)
     size_t reuse = 0;
     for (size_t s = 0; s < sl_.size(); ++s) {
@@ -385,6 +391,7 @@ class Engine {
       m_.reset();
       m_.prefill(ids.data(), mid);
     }
+    mark("prefilled");
     if (mid < P) {
       save_snap(mid);
       feed(ids.data(), mid, P);
@@ -405,6 +412,7 @@ class Engine {
     bool in_think = req.reasoning;
     int newlines_after_think = 0, reasoning = 0, produced = 0;
     const double td = now_s();
+    mark("decode");
     int steps = 0;
     // accept(t): one produced token through the stop ids, the think accounting, the stop strings and the
     // repetition detector; false ends the request (finish says why).
@@ -487,6 +495,7 @@ class Engine {
         // deferred commit: a stop inside the block commits only the rows up to it, so the sequence the slot keeps
         // is the prompt and the kept tokens (the next turn's prompt extends it)
         const int n = m_.speculate(uint32_t(t), pos, spec_block_, banned_, buf, sampled, true);
+        mark("step");
         if (n < 0) {
           fed_.clear();
           throw ragon::NonFiniteLogits();
@@ -524,6 +533,7 @@ class Engine {
         uint32_t fed_tok = uint32_t(t);  // the input of the oldest unfinished step
         for (int k = 0;; ++k) {
           m_.greedy_wait(k);
+          mark("step");
           fed_.push_back(fed_tok);
           ++steps;
           const uint32_t* o = m_.greedy_out(k);
@@ -575,6 +585,8 @@ class Engine {
       }
     }
     const double decode_s = now_s() - td;
+    mark("done");
+    m_.trace_dump(tp, j.route.c_str(), marks);
     if (finish == "cancelled") {
       std::fprintf(stderr, "[%s] cancelled after %d tokens\n", j.route.c_str(), produced);
       return;

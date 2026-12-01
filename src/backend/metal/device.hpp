@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <utility>
 #include <string>
 #include <vector>
 
@@ -40,6 +41,9 @@ struct Queue {
   // dispatch (pre()) unless overlap() marked it independent of the dispatches since the last barrier.
   bool concurrent = false;
   bool conc_enc_ = false, first_ = true, overlap_ = false;  // conc_enc_: the open encoder is concurrent
+  // RAGON_METAL_PROF=7 (measurement only): while set, every commit appends its buffer and the host time of the commit
+  // (steady clock, the base of GPUStartTime); adds no wait, one pointer test a commit when unset.
+  std::vector<std::pair<id<MTLCommandBuffer>, double>>* trace = nullptr;
 
   // Opens the default device and compiles the kernels with safe math (no fast-math: correctness first).
   void open();

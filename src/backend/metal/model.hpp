@@ -163,6 +163,12 @@ class Model {
   // prof[0..3]). RAGON_METAL_PROF=4 also syncs around each GEMV (decode): pm[2] = the GEMVs, pm[5] = the rest.
   double pm[6] = {0, 0, 0, 0, 0, 0};
   double dpm[5] = {0, 0, 0, 0, 0};  // RAGON_METAL_PROF=5: draft-step sections (speculate)
+  // RAGON_METAL_PROF=7: timestamps only, no added sync. trace_begin() records every command buffer committed from
+  // now; trace_dump(t0, label, marks) waits for them after the request, prints each buffer's commit, GPU start and
+  // GPU end and the host marks in ms from t0 ("trace7 ..." lines on stderr), and stops recording.
+  bool tracing() const { return trace_on_; }
+  void trace_begin();
+  void trace_dump(double t0, const char* label, const std::vector<std::pair<const char*, double>>& marks);
 
  private:
   // y[T][N] (=|+=) x[T][K] W^T: GEMV kernels for decode and short chunks, tensor-op matmul for T >= mm_min_.
@@ -279,6 +285,8 @@ class Model {
   void to_q4(Lin& l);  // the Mac-native 4-bit projection option (RAGON_METAL_PROJ=q4)
   int attn_nch_ = 16, attn_chunk_min_ = 64;  // fused decode attention: max key chunks, min keys a chunk
   int prof_ = 0;
+  bool trace_on_ = false;
+  std::vector<std::pair<id<MTLCommandBuffer>, double>> trace_;
   size_t wdq_cap_ = 0;
   float eps_ = 1e-6f;
   // activations [C][...] f32

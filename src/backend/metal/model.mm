@@ -310,7 +310,10 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk) {
   gb_ = q.alloc(C * ffn_ * 4);
   ub_ = q.alloc(C * ffn_ * 4);
   logits_ = q.alloc(C * size_t(V_) * 4);
-  if (const char* pr = std::getenv("RAGON_METAL_PROF")) prof_ = std::max(1, std::atoi(pr));
+  if (const char* pr = std::getenv("RAGON_METAL_PROF")) {
+    if (std::atoi(pr) == 7) trace_on_ = true;  // timestamps only: the step's encoding and waits are unchanged
+    else prof_ = std::max(1, std::atoi(pr));
+  }
   if (const char* c = std::getenv("RAGON_METAL_CONC")) conc_ = std::atoi(c) != 0;
   if (const char* mm = std::getenv("RAGON_METAL_MM_MIN")) mm_min_ = std::max(1, std::atoi(mm));
   mm_old_ = std::getenv("RAGON_METAL_MM_OLD") != nullptr;
@@ -1051,6 +1054,27 @@ void Model::forward(const uint32_t* ids, int T, int pos0, bool all_logits, const
   const double th = q_->sync();
   gpu_s += th;
   if (prof_) prof[3] += th;
+}
+
+void Model::trace_begin() {
+  if (!trace_on_) return;
+  trace_.clear();
+  q_->trace = &trace_;
+}
+
+void Model::trace_dump(double t0, const char* label, const std::vector<std::pair<const char*, double>>& marks) {
+  if (!trace_on_) return;
+  q_->trace = nullptr;
+  std::fprintf(stderr, "trace7 begin %s buffers %zu\n", label, trace_.size());
+  for (size_t i = 0; i < trace_.size(); ++i) {
+    id<MTLCommandBuffer> b = trace_[i].first;
+    [b waitUntilCompleted];
+    std::fprintf(stderr, "trace7 cb %zu %.3f %.3f %.3f\n", i, (trace_[i].second - t0) * 1e3,
+                 ([b GPUStartTime] - t0) * 1e3, ([b GPUEndTime] - t0) * 1e3);
+  }
+  for (const auto& mk : marks) std::fprintf(stderr, "trace7 mark %s %.3f\n", mk.first, (mk.second - t0) * 1e3);
+  std::fprintf(stderr, "trace7 end\n");
+  trace_.clear();
 }
 
 void Model::greedy_begin(uint32_t id0, const std::vector<int>& banned, int steps) {
