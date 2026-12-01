@@ -10,9 +10,9 @@ cmake --build build-check --target check -j 4
 ```
 
 These are the commands CI runs (`.github/workflows/check.yml`). Without a CUDA compiler the build holds only the host
-half: the scheduler's and the server's policies, the fair-pairing gate, the layer check and its own test, and the
-validate comparator's test (9 tests, about 2 s). On a GPU box, a plain `cmake -S . -B build` adds the GPU unit tests,
-which still need no weights: `--target check` runs all 26 there. Every test that is not a validate test is labelled
+half: the scheduler's and the server's policies, the fair-pairing gate, the serving gate's pass rule, the layer check and
+its own test, and the validate comparator's test (10 tests, about 2 s). On a GPU box, a plain `cmake -S . -B build` adds the GPU unit tests,
+which still need no weights: `--target check` runs all 27 there. Every test that is not a validate test is labelled
 `check`, so a new test is a check test unless it says otherwise.
 
 ## validate: the real model against pinned references
