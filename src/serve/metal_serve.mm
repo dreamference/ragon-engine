@@ -629,6 +629,7 @@ class Engine {
                  j.route.c_str(), P, reuse, P - int(reuse), prefill_s, prefill_s > 0 ? (P - reuse) / prefill_s : 0.0,
                  produced, reasoning, steps, spec_note, decode_s, produced > 0 ? produced / decode_s : 0.0,
                  finish.c_str(), ts, how, copy_note(copy_s).c_str());
+    if (std::getenv("RAGON_METAL_MEMLOG")) m_.mem_log("after a request");
     std::fflush(stderr);
     j.sink.done(finish, P, produced, int(reuse), reasoning);
   }
@@ -1255,6 +1256,7 @@ int main(int argc, char** argv, char** envp) {
     // --reopen memory: a prompt sent again (a reopened conversation) starts from the snapshot where it was read
     // (its logits row kept with it, 0.95 MiB a snapshot) and reads nothing.
     if (reopen != "off" && snaps == 0) std::fprintf(stderr, "metal serve: --reopen needs snapshots, off\n");
+    if (std::getenv("RAGON_METAL_MEMLOG")) m.mem_log("loaded");
     Engine engine(m, tok, sp, max_ctx, chunk, ignore_eos, spec_block, reopen != "off" && snaps > 0);
     std::fprintf(stderr, "metal serve: reopen %s\n", reopen == "off" || snaps == 0 ? "off" : drive ? "memory and drive" : "memory");
     S.engine = &engine;
