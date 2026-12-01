@@ -330,6 +330,9 @@ add_test(NAME arrival COMMAND ragon-arrival-tests)
 add_executable(ragon-fanout-tests tests/fanout_tests.cpp)  # host only: the wide regime's block
 target_include_directories(ragon-fanout-tests PRIVATE src)
 add_test(NAME fanout COMMAND ragon-fanout-tests)
+add_executable(ragon-joint-cut-tests tests/joint_cut_tests.cpp)  # host only: where a joint prefill chunk ends
+target_include_directories(ragon-joint-cut-tests PRIVATE src)
+add_test(NAME joint_cut COMMAND ragon-joint-cut-tests)
 add_executable(ragon-drafter-routes-tests tests/drafter_routes_tests.cpp)  # host only: which drafter a request gets (MULTI_DRAFTER §2)
 target_include_directories(ragon-drafter-routes-tests PRIVATE src)
 target_link_libraries(ragon-drafter-routes-tests PRIVATE nlohmann_json::nlohmann_json)
