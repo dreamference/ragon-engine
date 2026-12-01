@@ -149,8 +149,10 @@ class Model {
   int snaps() const { return nsnap_; }
   void use_slot(int s);
   void copy_kv(int src, int rows);   // slot src's KV rows [0, rows) into the current slot
-  void snap_save(int k);             // the current slot's state into its snapshot k
-  void snap_load(int src, int k);    // slot src's snapshot k into the current slot
+  // logits: the snapshot also keeps logits() (the row of its last position, one vocabulary of floats): taken right
+  // after a prompt is read, it lets the same prompt start again with nothing read (snap_load with logits restores it).
+  void snap_save(int k, bool logits = false);
+  void snap_load(int src, int k, bool logits = false);  // slot src's snapshot k into the current slot
   size_t slot_bytes() const, snap_bytes() const;
   double spec_s[3] = {0, 0, 0};  // host seconds in the draft, the verify and the accept (commit encoding included)
   long spec_steps = 0, spec_tokens = 0;
@@ -217,6 +219,7 @@ class Model {
     View gdn, ring;  // every GDN layer's conv state and S, every drafter layer's K/V ring, packed
     std::vector<uint8_t> mask;
     ShHost sh;
+    std::vector<float> logits;  // empty: not kept
   };
   struct Slot {
     std::vector<View> kc, vc, ks, vs, conv, S, dkc, dvc;  // by layer index (empty where the layer has none)
