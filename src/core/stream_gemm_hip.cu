@@ -114,10 +114,11 @@ __device__ __forceinline__ void bar() {
 template <int BW, int MT>
 struct Stage {
   static constexpr int KC = MT == 1 ? kKC : kKC / 2;
-  // Steps per K loop unrolled: two overlap one step's weight loads with the other's WMMAs, but at three or four tiles
-  // the second step's decode no longer fits in registers (MT 3: 68 bytes per lane spilled, 7.2 ms for the 248K-row
-  // head at M 48 against 4.8 ms with one).
-  static constexpr int UNROLL = MT <= 2 ? 2 : 1;
+  // Steps per K loop unrolled: two overlap one step's weight loads with the other's WMMAs, but in the FP4 block (BW 8,
+  // also the gather's) at three or four tiles the second step's decode no longer fits in registers (MT 3: 68 bytes per
+  // lane spilled, 7.2 ms for the 248K-row head at M 48 against 4.8 ms with one). The FP8 block never spills and stays
+  // at two (one is 4-10 % slower there at M 48 and 64).
+  static constexpr int UNROLL = MT <= 2 || BW == kFp8Waves ? 2 : 1;
   static constexpr int XST = KC + kXPad;  // LDS row stride
   static constexpr int BUF = MT * kRows * XST;  // halves per buffer
   static constexpr u32 NV = MT * kRows * KC / 8;  // 16-byte loads per chunk
