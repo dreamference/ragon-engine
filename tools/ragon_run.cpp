@@ -106,6 +106,7 @@
 // --batch-mixed (structured output, stage 3; needs --grammar-schema or --grammar-tools) constrains B, alone and in
 // every batch, and leaves A free: one masked and one unmasked sequence share each verify pass.
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -192,8 +193,8 @@ int vision_check_run(ragon::Engine& engine, const std::string& dir, bool bench, 
   for (const auto& e : std::filesystem::directory_iterator(dir))
     if (e.path().extension() == ".json") names.push_back(e.path().stem().string());
   std::sort(names.begin(), names.end());
-  __nv_bfloat16* dout = nullptr;
-  cudaMalloc(&dout, size_t(tower->max_patches() / 4) * OUT * 2);
+  ragon::gpu::bf16* dout = nullptr;
+  ragon::gpu::device_alloc(&dout, size_t(tower->max_patches() / 4) * OUT * 2);
   for (const std::string& name : names) {
     const std::string base = dir + "/" + name;
     const nlohmann::json meta = nlohmann::json::parse(read_file(base + ".json"));
@@ -257,9 +258,9 @@ int vision_check_run(ragon::Engine& engine, const std::string& dir, bool bench, 
     // 2. The tower on production's pixel values against the references.
     if (ref_patches.size() != size_t(n) * PD) throw std::runtime_error(name + ": pixel_values has the wrong size");
     tower->forward(ref_patches.data(), gh, gw, dout, nullptr);
-    cudaDeviceSynchronize();
+    ragon::gpu::device_sync();
     std::vector<uint16_t> ob(size_t(n / 4) * OUT);
-    cudaMemcpy(ob.data(), dout, ob.size() * 2, cudaMemcpyDeviceToHost);
+    ragon::gpu::memcpy_sync(ob.data(), dout, ob.size() * 2, ragon::gpu::kD2H);
     std::vector<float> eng(ob.size());
     for (size_t i = 0; i < ob.size(); ++i) eng[i] = bf16f(ob[i]);
     auto load_f32 = [&](const std::string& path) {
@@ -323,26 +324,26 @@ int vision_check_run(ragon::Engine& engine, const std::string& dir, bool bench, 
     std::printf("  engine against FP32: rel L2 %.3e, worst cosine %.6f; %s (%s: %.3e, %.6f) %s\n", er, ec,
                 cos_summary(ecos).c_str(), floor_name.c_str(), floor_rel, floor_cos, ok ? "ok" : "FAIL");
     if (bench) {
-      cudaEvent_t a, b;
-      cudaEventCreate(&a);
-      cudaEventCreate(&b);
+      ragon::gpu::Event a, b;
+      ragon::gpu::event_create(&a);
+      ragon::gpu::event_create(&b);
       std::vector<float> ms;
       for (int k = 0; k < 5; ++k) {
-        cudaEventRecord(a);
+        ragon::gpu::event_record(a, nullptr);
         tower->forward(ref_patches.data(), gh, gw, dout, nullptr);
-        cudaEventRecord(b);
-        cudaEventSynchronize(b);
+        ragon::gpu::event_record(b, nullptr);
+        ragon::gpu::event_sync(b);
         float t = 0;
-        cudaEventElapsedTime(&t, a, b);
+        ragon::gpu::event_elapsed(&t, a, b);
         ms.push_back(t);
       }
       std::sort(ms.begin(), ms.end());
       std::printf("  tower: %.1f ms (median of 5), %.0f patches/s\n", ms[2], n / (ms[2] / 1e3));
-      cudaEventDestroy(a);
-      cudaEventDestroy(b);
+      ragon::gpu::event_destroy(a);
+      ragon::gpu::event_destroy(b);
     }
   }
-  cudaFree(dout);
+  ragon::gpu::device_free(dout);
   std::printf(failures ? "VISION CHECK FAILED (%d)\n" : "vision check passed\n", failures);
   return failures ? 1 : 0;
 }
@@ -1606,12 +1607,14 @@ int main(int argc, char** argv) {
           const std::vector<int> eager = generate(prompt, gp, true, true, &t_eager);
           const uint64_t h_eager = engine.state_hash();
           const long steps_eager = engine.spec_stats().steps, acc_eager = engine.spec_stats().accepted;
+          const ragon::SpecStats st_eager = engine.spec_stats();
           engine.set_step_graphs(true);
           if (!engine.step_graphs()) throw std::runtime_error("--graph-check: step graphs are unavailable");
           engine.reset_spec_stats();
           const std::vector<int> graph = generate(prompt, gp, true, true, &t_graph);
           const uint64_t h_graph = engine.state_hash();
           const long steps_graph = engine.spec_stats().steps, acc_graph = engine.spec_stats().accepted;
+          const ragon::SpecStats st_graph = engine.spec_stats();
           const bool same = eager == graph, state = h_eager == h_graph;
           const bool accept = steps_eager == steps_graph && acc_eager == acc_graph;
           failures += !same + !state + !accept;
@@ -1620,6 +1623,14 @@ int main(int argc, char** argv) {
                       prompt.size(), sampled ? "sampled" : "greedy", eager.size(), eager.size() / t_eager, steps_eager,
                       acc_eager, graph.size(), graph.size() / t_graph, steps_graph, acc_graph,
                       same ? "identical" : "DIFFER", state ? "identical" : "DIFFERS", accept ? "identical" : "DIFFERS");
+          // The step's split in ms per step (draft, verify, commit), each mode: where the graphs save their time.
+          auto split = [](const ragon::SpecStats& st) {
+            const double n = st.steps > 0 ? 1e3 / st.steps : 0.;
+            return std::array<double, 3>{st.draft_seconds * n, st.verify_seconds * n, st.commit_seconds * n};
+          };
+          const auto se = split(st_eager), sg = split(st_graph);
+          std::printf("  ms/step eager draft %.2f verify %.2f commit %.2f | graphs draft %.2f verify %.2f commit %.2f\n",
+                      se[0], se[1], se[2], sg[0], sg[1], sg[2]);
           if (!same) {
             size_t i = 0;
             while (i < eager.size() && i < graph.size() && eager[i] == graph[i]) ++i;

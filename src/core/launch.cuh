@@ -19,7 +19,7 @@
 // an ordinary one, so the kernels compute exactly the same thing either way.
 #pragma once
 
-#include <cuda_runtime.h>
+#include "backend/backend.hpp"  // the CUDA runtime under CUDA, the HIP runtime under HIP
 
 #include <stdexcept>
 #include <string>
@@ -56,6 +56,7 @@ __device__ __forceinline__ void pdl_begin() {
 bool probe_skip(const char* what);
 __global__ void probe_noop_kernel();
 
+#if !defined(RAGON_BACKEND_HIP)
 // kernel<<<grid, block, smem, s>>>(args...), with the PDL attribute when `pdl`.
 template <typename... Params, typename... Args>
 void launch_kernel_pdl(bool pdl, const char* what, void (*kernel)(Params...), dim3 grid, dim3 block, size_t smem,
@@ -88,6 +89,57 @@ void launch_kernel(const char* what, void (*kernel)(Params...), dim3 grid, dim3 
                    Args&&... args) {
   launch_kernel_pdl(pdl_enabled(), what, kernel, grid, block, smem, s, std::forward<Args>(args)...);
 }
+#else
+// HIP (BACKEND §7): no programmatic dependent launch (gpu::kDependentLaunch is false) and no RAGON_PROBE_SKIP probe,
+// so every launch is a plain one; pdl_begin() is then a no-op and the kernel computes exactly what it computes
+// under PDL. `pdl` is accepted and ignored.
+//
+// RAGON_LAUNCH_LOG=1 (a measurement, never for serving; launch_log_hip.cu): every launch outside a graph capture is
+// timed alone between two events and waited for, and at exit the slowest launch of each name is printed, so a run
+// shows how far each kernel stays under the Windows display-timeout (TDR) limit.
+bool launch_log_enabled();
+void* launch_log_begin(gpu::Stream s);           // nullptr when the launch is not timed
+void launch_log_end(void* h, const char* what, gpu::Stream s);
+bool launch_log_wants(const char* what);  // RAGON_LAUNCH_LOG_ONLY (launch_log_hip.cu)
+// RAGON_LAUNCH_DUP=a,b (a measurement, never for serving; launch_log_hip.cu): launches named exactly a or b run twice
+// back to back, so a step's time grows by their true in-situ cost with no event in the stream. Only for kernels whose
+// second run writes what the first wrote (stream_gemm, stream_gemm_gather, to_half_rows); a run's ids show it.
+bool launch_dup_wants(const char* what);
+// RAGON_LAUNCH_SKIP=a,b (a measurement that breaks the results; never for serving): launches named exactly a or b do
+// not run, so a step's time shrinks by their in-situ cost (for in-place kernels, which RAGON_LAUNCH_DUP cannot time).
+bool launch_skip_wants(const char* what);
+// RAGON_LAUNCH_HOLLOW=1|2 (a measurement that breaks the results; never for serving; launch_log_hip.cu): inside the
+// "draft" range every launch not named in RAGON_LAUNCH_HOLLOW_KEEP=a,b is replaced by an empty one-block kernel (=1,
+// the same launch count) or dropped (=2), so the draft falls to the floor of its host issue, copies, the runtime's
+// batching and the sync, plus the kept kernels.
+bool launch_hollow_wants(const char* what);
+void launch_hollow(gpu::Stream s);
+// RAGON_LAUNCH_LOG=2: not waited for, keyed by grid size too (launch_log_hip.cu); otherwise launch_log_end.
+void launch_log_end_grid(void* h, const char* what, gpu::Stream s, unsigned gx, unsigned gy);
+// RAGON_HIP_KICK_EVERY=N (an A/B switch, 0 = off; launch_log_hip.cu): every N-th launch outside a capture queries
+// its stream, so the runtime sends the batch it holds to the GPU at once (TheRock #8786: work reaches the GPU only
+// at a sync or a query).
+void launch_kick(gpu::Stream s);
+template <typename... Params, typename... Args>
+void launch_kernel_pdl(bool /*pdl*/, const char* what, void (*kernel)(Params...), dim3 grid, dim3 block, size_t smem,
+                       gpu::Stream s, Args&&... args) {
+  if (launch_skip_wants(what)) return;
+  if (launch_hollow_wants(what)) return launch_hollow(s);
+  void* h = launch_log_enabled() && launch_log_wants(what) ? launch_log_begin(s) : nullptr;
+  kernel<<<grid, block, smem, s>>>(std::forward<Args>(args)...);
+  const hipError_t e = hipGetLastError();
+  if (e != hipSuccess) throw std::runtime_error(std::string(what) + ": " + hipGetErrorString(e));
+  if (h) launch_log_end_grid(h, what, s, grid.x, grid.y);
+  if (launch_dup_wants(what)) kernel<<<grid, block, smem, s>>>(args...);
+  launch_kick(s);
+}
+
+template <typename... Params, typename... Args>
+void launch_kernel(const char* what, void (*kernel)(Params...), dim3 grid, dim3 block, size_t smem, gpu::Stream s,
+                   Args&&... args) {
+  launch_kernel_pdl(false, what, kernel, grid, block, smem, s, std::forward<Args>(args)...);
+}
+#endif
 
 // The attention kernels are left out of PDL unless RAGON_PDL_ATTN=1: llama.cpp found a race on DGX Spark in
 // its flash-attention kernels launched with PDL (ggml-org/llama.cpp#23825, attributed to an internal bug, fixed
