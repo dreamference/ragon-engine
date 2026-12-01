@@ -526,6 +526,7 @@ class Engine {
         int enq = 0;
         auto enqueue = [&] {
           m_.greedy_step(base + enq);
+          mark("enc");
           ++enq;
         };
         enqueue();
@@ -587,6 +588,12 @@ class Engine {
     const double decode_s = now_s() - td;
     mark("done");
     m_.trace_dump(tp, j.route.c_str(), marks);
+    if (tr) {  // the produced ids, to compare runs: FNV-1a 64 over their 4-byte values
+      uint64_t hsh = 1469598103934665603ull;
+      for (int x : out)
+        for (int b = 0; b < 4; ++b) hsh = (hsh ^ ((uint32_t(x) >> (8 * b)) & 0xFFu)) * 1099511628211ull;
+      std::fprintf(stderr, "trace7 ids %zu %016llx\n", out.size(), (unsigned long long)hsh);
+    }
     if (finish == "cancelled") {
       std::fprintf(stderr, "[%s] cancelled after %d tokens\n", j.route.c_str(), produced);
       return;
