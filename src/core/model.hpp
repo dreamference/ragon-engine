@@ -2,28 +2,71 @@
 #pragma once
 
 #include <cstdint>
+#include <future>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "backend/backend.hpp"  // gpu::bf16
+#include "backend/runtime.hpp"  // gpu::Event (the uploader)
 
 namespace ragon {
 
 class Checkpoint;
 struct TensorView;
 
+// Puts a load's weights on the device. Device memory comes from a few large blocks (each tensor a 4 KiB-aligned
+// slice of one; RAGON_LOAD_BLOCK_MB, default 1024, 0 = a block per tensor), each block appended to `owned` for the
+// owner to free. Host bytes go through a ring of pinned staging buffers (RAGON_LOAD_STAGING_MB each, default 64;
+// RAGON_LOAD_STAGING_N of them, default 4) with asynchronous copies on one stream: the host fills one buffer (a few
+// threads, RAGON_LOAD_THREADS, default 4) while the device copies the last. The repack kernels run on the same
+// stream, so a copy, the kernel that reads it and the next copy into the same scratch keep their order. A source
+// may be freed as soon as put() returns. finish() (and the destructor) waits for the stream. The next block is
+// allocated on a background thread while the current one fills (a block's allocation is ~0.23 s per GiB on
+// gfx1151 under Windows); the one left over at the end is freed.
+class Uploader {
+ public:
+  explicit Uploader(std::vector<void*>& owned);
+  ~Uploader();
+  Uploader(const Uploader&) = delete;
+  Uploader& operator=(const Uploader&) = delete;
+
+  void* alloc(size_t bytes);                               // a slice of a block, for the owner's lifetime
+  void put(void* dst, const void* src, size_t bytes);      // host to device, ordered on stream()
+  uint8_t* scratch(int slot, size_t bytes);                // device scratch (slots 0-2) for a repack's inputs
+  gpu::Stream stream() const { return stream_; }
+  void finish();
+
+ private:
+  std::vector<void*>& owned_;
+  size_t block_ = 0, used_ = 0, cap_ = 0;
+  uint8_t* cur_ = nullptr;
+  std::future<void*> next_block_;  // the block after cur_, allocated ahead (block_ bytes)
+  gpu::Stream stream_ = nullptr;
+  std::vector<void*> pinned_;
+  std::vector<gpu::Event> done_;
+  size_t staging_ = 0;
+  int next_ = 0, threads_ = 1;
+  void* scratch_[3] = {nullptr, nullptr, nullptr};
+  size_t scratch_bytes_[3] = {0, 0, 0};
+};
+
 // Uploads a checkpoint's NVFP4 (values and scales) or FP8 matrix and rewrites it on the GPU into the tiled
-// layout; returns the tiled device buffer (the caller frees it) and adds its size to *bytes.
-const uint8_t* upload_tiled(const TensorView& values, const TensorView* scales, int N, int K, size_t* bytes);
+// layout; returns the tiled device buffer (a slice of up's blocks) and adds its size to *bytes.
+const uint8_t* upload_tiled(Uploader& up, const TensorView& values, const TensorView* scales, int N, int K,
+                            size_t* bytes);
 // An NVFP4 matrix with its scales as 6-bit codes when they take at most 64 values (B26, kernels.cuh): the coded
-// blob, its 64-byte table and the raw scales for the prefill path, each a device buffer appended to `owned`; else
-// (or with RAGON_SCALE_CODES=0, or allow_codes false) the raw blob of upload_tiled and no table or scales.
+// blob, its 64-byte table and the raw scales for the prefill path, each a slice of up's blocks; else (or with
+// RAGON_SCALE_CODES=0, or allow_codes false) the raw blob of upload_tiled and no table or scales.
 struct Fp4Upload {
   const uint8_t* w = nullptr;
   const uint8_t* table = nullptr;
   const uint8_t* scales = nullptr;
 };
+Fp4Upload upload_nvfp4(Uploader& up, const TensorView& values, const TensorView& scales, int N, int K, size_t* bytes,
+                       bool allow_codes = true);
+// The same through an Uploader of its own, the device buffers appended to `owned` (complete when it returns).
 Fp4Upload upload_nvfp4(const TensorView& values, const TensorView& scales, int N, int K, size_t* bytes,
                        std::vector<void*>& owned, bool allow_codes = true);
 
@@ -130,6 +173,7 @@ class Model {
 
  private:
   const void* upload(const Checkpoint& ck, const std::string& name, const std::string& dtype);
+  const void* put_host(const std::string& label, const void* host, size_t bytes);
   float scalar(const Checkpoint& ck, const std::string& name);
   Fp4Weight fp4(const Checkpoint& ck, const std::string& prefix, bool codes = true);
   Fp8Weight fp8(const Checkpoint& ck, const std::string& prefix, bool codes = true);
@@ -144,6 +188,10 @@ class Model {
   const gpu::bf16* final_norm_ = nullptr;
   Fp4Weight lm_head_;
   std::vector<void*> allocations_;
+  // The checkpoint's release (unmapping ~20 GB of file views takes seconds under Windows), run off the load's path
+  // while the engine sets up the rest; joined by the destructor.
+  std::thread release_;
+  std::unique_ptr<Uploader> up_;  // during the constructor only
   size_t bytes_ = 0;
 };
 

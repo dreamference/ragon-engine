@@ -5,6 +5,7 @@
 #endif
 
 #include "backend/trace.hpp"
+#include "core/load_profile.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -92,6 +93,7 @@ T* Engine::alloc(size_t count) {
   void* p = nullptr;
   check(gpu::device_alloc(&p, std::max<size_t>(count, 1) * sizeof(T)), "cudaMalloc buffer");
   check(gpu::memset_sync(p, 0, std::max<size_t>(count, 1) * sizeof(T)), "cudaMemset buffer");
+  loadprof::settle("gpu buffer memset", std::max<size_t>(count, 1) * sizeof(T));
   buffers_.push_back(p);
   return static_cast<T*>(p);
 }
@@ -155,7 +157,13 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : opts_(opts) {
   // it. A prompt's result does not depend on how its prefill is split (--chunk-check), so this changes no output bit.
   if (const char* e = std::getenv("RAGON_PREFILL_CHUNK"))
     opts_.prefill_chunk = std::max(kResumeAlign, std::atoi(e) - std::atoi(e) % kResumeAlign);
+  loadprof::mark("engine start");
+  if (loadprof::on()) {
+    (void)gpu::device_sync();  // the runtime's start, timed on its own
+    loadprof::mark("gpu runtime init");
+  }
   model_ = std::make_unique<Model>(model_dir);
+  loadprof::mark("target weights");
   const ModelConfig& c = model_->config();
   check(gpu::stream_create(&stream_, gpu::kStreamNonBlocking), "stream");
 
@@ -246,6 +254,7 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : opts_(opts) {
     kernels::set_kv_layout(kv_head_stride_, c.head_dim);
     kv_pool_ = alloc<gpu::bf16>(kv_page_elems_ * (size_t(pool_pages) + 1));
     check(gpu::memset_sync(kv_pool_, 0, kv_page_elems_ * (size_t(pool_pages) + 1) * sizeof(gpu::bf16)), "KV pool");
+    loadprof::settle("gpu KV pool memset", kv_page_elems_ * (size_t(pool_pages) + 1) * sizeof(gpu::bf16));
     kv_book_ = std::make_unique<KvPool>(pool_pages + 1);
     for (gpu::Event& ev : kv_release_ev_) check(gpu::event_create_flags(&ev, gpu::kEventDisableTiming), "KV release");
     std::fprintf(stderr,
@@ -284,11 +293,15 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : opts_(opts) {
   }
   s_ = &sessions_[0];
   for (int i = 0; i < opts_.prefix_checkpoints; ++i) ckpt_slots_.push_back(alloc_slot());
+  loadprof::mark("kv, state, scratch");
   if (!opts_.draft_dir.empty()) {
     load_drafters();
+    loadprof::mark("drafter weights");
     alloc_drafter();
+    loadprof::mark("drafter buffers");
     if (opts_.lora_slots > 0) lora_alloc_drafter();
     alloc_sparse_head();
+    loadprof::mark("sparse head");
     std::fprintf(stderr, "drafter: %.2f GB, block %d, fc and conv projections %s\n", draft_->device_bytes() / 1e9,
                  opts_.draft_block,
                  draft_->nvfp4_copies()
@@ -548,6 +561,8 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : opts_(opts) {
                    reserve >> 20, mb);
     }
   }
+  loadprof::mark("engine rest");
+  loadprof::write_hashes();
 }
 
 void Engine::swap_side() {
