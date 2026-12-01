@@ -1,5 +1,6 @@
 // Which slot a new session takes (M4 §1, §7 question 6): the policy behind Engine::free_session and the scheduler's
-// lifting of the protection window, with no Engine, so tests/session_slots_tests.cpp checks it without a GPU.
+// lifting of the protection window, and how much of a session's history a resume may read (lendable_prefix), with no
+// Engine, so tests/session_slots_tests.cpp checks them without a GPU.
 //
 // A session bound with a prompt_cache_key (an agent's thread) whose last request ran less than the protection window
 // ago is protected: a new session does not take its slot while its tool runs. Protection holds against a new
@@ -10,6 +11,7 @@
 // task (eng-session-protect-starve, 2026-11-11). Only which slot a session takes changes, never what a request computes.
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <string>
 #include <string_view>
@@ -127,6 +129,18 @@ inline std::vector<ForkAdmit> fork_admit(const std::vector<ForkQuery>& q, int se
       }
   }
   return out;
+}
+
+// How much of a session's history a prompt that resumes on that session's KV may read: their common prefix, but only
+// as far as a prefill wrote that KV (`prefilled`). A decode writes its output's KV through the rows path, whose sums
+// differ from a prefill's in the last bits, so a resume past that point answers differently from one whose source
+// prefilled the same tokens: in the 50K fork probe, 14 decoded positions changed the text of every fork that read them.
+// Only which session lends the prefix (or a shorter one) changes, never the tokens computed past it.
+inline int lendable_prefix(const std::vector<int>& history, int prefilled, const std::vector<int>& prompt) {
+  const size_t n = std::min({history.size(), prompt.size(), static_cast<size_t>(std::max(prefilled, 0))});
+  size_t i = 0;
+  while (i < n && history[i] == prompt[i]) ++i;
+  return static_cast<int>(i);
 }
 
 }  // namespace ragon
