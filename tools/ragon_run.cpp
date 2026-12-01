@@ -1632,6 +1632,11 @@ int main(int argc, char** argv) {
         std::printf("auto-prefix: %ld rungs attached to the store, %d prompts resumed from the store (%d at a ladder "
                     "rung of %d tokens)\n",
                     attached, store_resumes, ladder_resumes, rung_step);
+        // R3: conversations parked (a handed-out slot or a page-short eviction) and resumed at their parked end rung.
+        std::printf("auto-prefix: %ld conversations parked, %ld reattached (%ld prompt tokens prefilled again); "
+                    "dropped without a park: %ld page-short evictions, %ld slots handed out\n",
+                    engine.kv_parks(), engine.kv_reattaches(), engine.kv_reattach_reprefill_tokens(),
+                    engine.kv_evictions(), engine.session_evictions());
         if (attached == 0 || store_resumes == 0) {
           ++failures;
           std::printf("auto-prefix: the rungs were not exercised (no rung attached or no resume from the store)\n");
