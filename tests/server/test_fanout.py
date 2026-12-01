@@ -200,6 +200,37 @@ def test_other_threads_that_share_a_session_prefix_fork_it(server):
     assert again["usage"]["prompt_tokens_details"]["cached_tokens"] >= len(ids)
 
 
+def test_a_branch_point_past_a_decoded_reply_changes_no_answer(server):
+    """A resume reads a session's KV only where a prefill wrote it (core/session_slots.hpp's lendable_prefix). The parent
+    decodes a reply; another thread's branch after that reply saves a checkpoint inside it; the parent's own next turn
+    then resumes there on the branch's KV, not on its own decoded KV, and answers as the same turn from scratch does."""
+    status, models = server.request("/v1/models")
+    if "session-fork" not in (models["data"][0].get("features") or []):
+        pytest.skip("the server has no fork admission (no 'session-fork' feature in /v1/models)")
+    if resident_sessions(server) < 3:
+        pytest.skip("the branch needs a slot beside its parent's")
+    mismatched = []
+    for t in range(3):
+        context = [{"role": "system", "content": f"Review module {t}. Be precise.\n" + code_text(500 + 37 * t)},
+                   {"role": "user", "content": "Summarize in one sentence what these functions have in common."}]
+
+        def chat(messages, max_tokens, **headers):
+            body = {"messages": messages, "max_tokens": max_tokens, "temperature": 0, "chat_template_kwargs": NO_THINK}
+            return server.post("/v1/chat/completions", body, headers=headers)
+
+        reply = chat(context, 40, **{"thread-id": f"decoded-parent-{t}"})["choices"][0]["message"]["content"]
+        turn = context + [{"role": "assistant", "content": reply}]
+        question = turn + [{"role": "user", "content": "Which function returns the largest value for x = 3? Explain."}]
+        alone = chat(question, 64, **{"X-Ragon-Share-Scope": f"decoded-alone-{t}"})["choices"][0]["message"]["content"]
+        chat(turn + [{"role": "user", "content": "List every function that returns an odd number for x = 1."}], 8,
+             **{"thread-id": f"decoded-branch-{t}"})
+        again = chat(question, 64, **{"thread-id": f"decoded-parent-{t}"})
+        assert again["usage"]["prompt_tokens_details"]["cached_tokens"] > 0, "the parent's next turn re-read its context"
+        if again["choices"][0]["message"]["content"] != alone:
+            mismatched.append(t)
+    assert not mismatched, f"contexts {mismatched}: the next turn differs from the same turn from scratch"
+
+
 def test_thread_ids_bind_sessions_without_protecting_them(server):
     """TRUE_FORK: a thread-id header binds a session to its thread for fork admission, but only a prompt_cache_key
     protects a session from eviction. With every slot taken by a thread idle well inside the protection window, a

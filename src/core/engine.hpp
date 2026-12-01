@@ -1183,6 +1183,9 @@ class Engine {
     std::vector<float*> gdn, conv;                // DeltaNet and conv state, per linear layer
     std::vector<int> history;  // the tokens whose KV the caches hold (kept when another session takes the slot)
     size_t prompt_len = 0;     // the last prefill's prompt: history past it is the current request's output
+    // history[0, prefilled) holds KV that a prefill wrote; past it a decode wrote it. A resume reads a session's KV
+    // only below this point (core/session_slots.hpp's lendable_prefix).
+    int prefilled = 0;
     int turn_start = 0;        // where that prompt's last turn starts: after its last boundary_token (or its end)
     // The state after history[0, snap_pos) (the end of the last prompt), valid while those tokens stay.
     StateSlot snap;
