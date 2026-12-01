@@ -128,6 +128,9 @@ const uint8_t* Checkpoint::locate(const std::string& name, Tensor& t) {
 // A 16-byte-aligned tensor is wrapped no-copy over just the pages it covers: the tensors the model never
 // keeps (FP8 sources once converted to Q4, the vision tower, the MTP head) are never part of a Metal buffer,
 // so binding a weight wires only live bytes. An unaligned tensor (or a refused wrap) is copied.
+// Weights are only read once loaded: untracked, so a step binding hundreds of tensor buffers costs no hazard tracking.
+static const MTLResourceOptions kWeightOpts = MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
+
 Tensor Checkpoint::get(const std::string& name) {
   Tensor t;
   const uint8_t* p = locate(name, t);
@@ -135,7 +138,7 @@ Tensor Checkpoint::get(const std::string& name) {
   const uintptr_t lo = uintptr_t(p) / page * page, hi = (uintptr_t(p) + t.bytes + page - 1) / page * page;
   id<MTLBuffer> b = nil;
   if (uintptr_t(p) % 16 == 0 && t.bytes) {
-    b = [q_->dev newBufferWithBytesNoCopy:(void*)lo length:hi - lo options:MTLResourceStorageModeShared
+    b = [q_->dev newBufferWithBytesNoCopy:(void*)lo length:hi - lo options:kWeightOpts
                               deallocator:nil];
     if (b) {
       wrapped_ += hi - lo;
@@ -143,7 +146,7 @@ Tensor Checkpoint::get(const std::string& name) {
       return t;
     }
   }
-  b = [q_->dev newBufferWithBytes:p length:(t.bytes ? t.bytes : 16) options:MTLResourceStorageModeShared];
+  b = [q_->dev newBufferWithBytes:p length:(t.bytes ? t.bytes : 16) options:kWeightOpts];
   if (!b) fail("buffer for " + name);
   copied_ += t.bytes;
   t.v = {b, 0};
