@@ -21,29 +21,30 @@ struct Tensor {
   size_t bytes = 0;
 };
 
-// safetensors shards, each mapped once and wrapped in a no-copy Metal buffer (copied when the OS refuses).
+// safetensors shards, each mapped once; a tensor becomes a no-copy Metal buffer over its own pages (copied
+// when not 16-byte aligned or when the OS refuses the wrap).
 class Checkpoint {
  public:
   void open(Queue& q, const std::string& dir);
   bool has(const std::string& name) const { return where_.count(name) != 0; }
-  Tensor get(const std::string& name);    // a view into the mapped shard (copied if not 16-byte aligned)
+  Tensor get(const std::string& name);    // a view over the tensor's pages (copied if not 16-byte aligned)
   View f32(const std::string& name);       // a small tensor converted to f32 on the host
   float scalar(const std::string& name);
   size_t mapped_bytes() const { return mapped_; }
-  void mem_log() const;  // each shard: mapped size, bytes in memory now (mincore), how it is wrapped
+  void mem_log() const;  // each shard: mapped size, bytes in memory now (mincore); bytes wrapped and copied
 
  private:
   struct Shard {
     std::string path;
     const uint8_t* base = nullptr;
     size_t size = 0, data = 0;  // data = 8 + header length
-    id<MTLBuffer> buf = nil;
     NSDictionary* hdr = nil;
   };
+  const uint8_t* locate(const std::string& name, Tensor& t);  // header entry into t; returns the bytes
   Queue* q_ = nullptr;
   std::vector<Shard> shards_;
   std::map<std::string, int> where_;
-  size_t mapped_ = 0;
+  size_t mapped_ = 0, wrapped_ = 0, copied_ = 0;
 };
 
 struct Lin {

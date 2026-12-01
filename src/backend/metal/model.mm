@@ -88,13 +88,6 @@ void Checkpoint::open(Queue& q, const std::string& dir) {
     if (single)
       for (NSString* k in s.hdr)
         if (![k isEqualToString:@"__metadata__"]) where_[[k UTF8String]] = 0;
-    s.buf = [q.dev newBufferWithBytesNoCopy:(void*)s.base length:len options:MTLResourceStorageModeShared
-                                deallocator:nil];
-    if (!s.buf) {  // the OS refused to wrap the mapping: copy (slower load, same result)
-      std::fprintf(stderr, "metal model: no-copy wrap refused for %s, copying\n", s.path.c_str());
-      s.buf = [q.dev newBufferWithBytes:s.base length:s.size options:MTLResourceStorageModeShared];
-      if (!s.buf) fail("buffer for " + s.path);
-    }
     mapped_ += s.size;
   }
 }
@@ -109,43 +102,67 @@ void Checkpoint::mem_log() const {
     if (mincore((caddr_t)s.base, len, v.data()) == 0)
       for (char c : v) in += (c & MINCORE_INCORE) != 0;
     const size_t sl = s.path.rfind('/');
-    std::fprintf(stderr, "  %s: %.2f GiB mapped, %.2f GiB in memory, %s\n", s.path.substr(sl + 1).c_str(),
-                 double(s.size) / (1 << 30), double(in * page) / (1 << 30), s.buf ? "wrapped whole" : "not wrapped");
+    std::fprintf(stderr, "  %s: %.2f GiB mapped, %.2f GiB in memory\n", s.path.substr(sl + 1).c_str(),
+                 double(s.size) / (1 << 30), double(in * page) / (1 << 30));
   }
+  if (!shards_.empty())
+    std::fprintf(stderr, "  wrapped no-copy %.2f GiB, copied %.2f GiB\n", double(wrapped_) / (1 << 30),
+                 double(copied_) / (1 << 30));
 }
 
-Tensor Checkpoint::get(const std::string& name) {
+const uint8_t* Checkpoint::locate(const std::string& name, Tensor& t) {
   auto it = where_.find(name);
   if (it == where_.end()) fail("missing tensor " + name);
   Shard& s = shards_[it->second];
   NSDictionary* e = s.hdr[[NSString stringWithUTF8String:name.c_str()]];
-  Tensor t;
   t.dtype = [e[@"dtype"] UTF8String];
   for (NSNumber* d in e[@"shape"]) t.shape.push_back([d longLongValue]);
   NSArray* offs = e[@"data_offsets"];
   const size_t a = [offs[0] unsignedLongLongValue], b = [offs[1] unsignedLongLongValue];
   t.bytes = b - a;
-  const size_t off = s.data + a;
-  if (off % 16 == 0) {
-    t.v = {s.buf, off};
-  } else {
-    t.v = q_->alloc(t.bytes);
-    std::memcpy(t.v.host<uint8_t>(), s.base + off, t.bytes);
+  return s.base + s.data + a;
+}
+
+// A 16-byte-aligned tensor is wrapped no-copy over just the pages it covers: the tensors the model never
+// keeps (FP8 sources once converted to Q4, the vision tower, the MTP head) are never part of a Metal buffer,
+// so binding a weight wires only live bytes. An unaligned tensor (or a refused wrap) is copied.
+Tensor Checkpoint::get(const std::string& name) {
+  Tensor t;
+  const uint8_t* p = locate(name, t);
+  const uintptr_t page = uintptr_t(getpagesize());
+  const uintptr_t lo = uintptr_t(p) / page * page, hi = (uintptr_t(p) + t.bytes + page - 1) / page * page;
+  id<MTLBuffer> b = nil;
+  if (uintptr_t(p) % 16 == 0 && t.bytes) {
+    b = [q_->dev newBufferWithBytesNoCopy:(void*)lo length:hi - lo options:MTLResourceStorageModeShared
+                              deallocator:nil];
+    if (b) {
+      wrapped_ += hi - lo;
+      t.v = {b, size_t(uintptr_t(p) - lo)};
+      return t;
+    }
   }
+  b = [q_->dev newBufferWithBytes:p length:(t.bytes ? t.bytes : 16) options:MTLResourceStorageModeShared];
+  if (!b) fail("buffer for " + name);
+  copied_ += t.bytes;
+  t.v = {b, 0};
   return t;
 }
 
-View Checkpoint::f32(const std::string& name) {
-  Tensor t = get(name);
+View Checkpoint::f32(const std::string& name) {  // read from the mapping: no GPU buffer for the source
+  Tensor t;
+  const uint8_t* p = locate(name, t);
   size_t n = 1;
   for (int64_t d : t.shape) n *= size_t(d);
   View out = q_->alloc(n * 4);
   float* o = out.host<float>();
   if (t.dtype == "BF16") {
-    const uint16_t* p = t.v.host<uint16_t>();
-    for (size_t i = 0; i < n; ++i) o[i] = bf16_to_f32(p[i]);
+    for (size_t i = 0; i < n; ++i) {
+      uint16_t v;
+      std::memcpy(&v, p + 2 * i, 2);
+      o[i] = bf16_to_f32(v);
+    }
   } else if (t.dtype == "F32") {
-    std::memcpy(o, t.v.host<float>(), n * 4);
+    std::memcpy(o, p, n * 4);
   } else {
     fail(name + ": unexpected dtype " + t.dtype);
   }
@@ -153,9 +170,18 @@ View Checkpoint::f32(const std::string& name) {
 }
 
 float Checkpoint::scalar(const std::string& name) {
-  Tensor t = get(name);
-  if (t.dtype == "F32") return *t.v.host<float>();
-  if (t.dtype == "BF16") return bf16_to_f32(*t.v.host<uint16_t>());
+  Tensor t;
+  const uint8_t* p = locate(name, t);
+  if (t.dtype == "F32") {
+    float f;
+    std::memcpy(&f, p, 4);
+    return f;
+  }
+  if (t.dtype == "BF16") {
+    uint16_t v;
+    std::memcpy(&v, p, 2);
+    return bf16_to_f32(v);
+  }
   fail(name + ": unexpected scalar dtype " + t.dtype);
 }
 
