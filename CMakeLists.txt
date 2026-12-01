@@ -57,7 +57,7 @@ if(RAGON_BACKEND STREQUAL "hip")
                         src/core/stream_gemm_hip.cu src/core/prefill_gemm_hip.cu src/core/prefill_gdn_hip.cu
                         src/core/gemm_bf16_hip.cu src/core/launch_log_hip.cu)
   set_source_files_properties(${RAGON_HIP_SOURCES} tests/topk_tests.cu tests/kernel_tests.cu tests/w0_tests.cu
-                              tests/stream_gemm_hip_tests.cu tests/prefill_hip_tests.cu
+                              tests/stream_gemm_hip_tests.cu tests/prefill_hip_tests.cu tests/memset_order_tests.cu
                               PROPERTIES LANGUAGE HIP)
   add_library(ragon_kernels_hip STATIC ${RAGON_HIP_SOURCES})
   target_include_directories(ragon_kernels_hip PUBLIC src)
@@ -78,6 +78,9 @@ if(RAGON_BACKEND STREQUAL "hip")
   add_executable(ragon-prefill-hip-tests tests/prefill_hip_tests.cu)
   target_link_libraries(ragon-prefill-hip-tests PRIVATE ragon_kernels_hip)
   add_test(NAME prefill_hip COMMAND ragon-prefill-hip-tests)
+  add_executable(ragon-memset-order-tests tests/memset_order_tests.cu)
+  target_link_libraries(ragon-memset-order-tests PRIVATE ragon_kernels_hip)
+  add_test(NAME memset_order COMMAND ragon-memset-order-tests)
   # The engine's host side on HIP (W1 host build): the host files through the runtime facade (BACKEND §5.2 tier 2),
   # model.cu, the safetensors loader, the tokenizer and the API layer, linked into ragon-run, ragon-template and the
   # host tests. The kernel entry points whose files are not ported yet are defined by src/backend/hip/w1_stubs.cpp,
@@ -297,6 +300,9 @@ add_test(NAME topk COMMAND ragon-topk-tests)
 add_executable(ragon-w0-tests tests/w0_tests.cu)  # also the HIP build's (BACKEND §7)
 target_link_libraries(ragon-w0-tests PRIVATE ragon_core)
 add_test(NAME w0 COMMAND ragon-w0-tests)
+add_executable(ragon-memset-order-tests tests/memset_order_tests.cu)  # also the HIP build's (BACKEND §7)
+target_link_libraries(ragon-memset-order-tests PRIVATE ragon_core)
+add_test(NAME memset_order COMMAND ragon-memset-order-tests)
 add_executable(ragon-stream-tests tests/stream_tests.cu)
 target_link_libraries(ragon-stream-tests PRIVATE ragon_core CUDA::cuda_driver)
 add_test(NAME stream COMMAND ragon-stream-tests)
