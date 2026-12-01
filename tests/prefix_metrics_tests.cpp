@@ -67,6 +67,21 @@ void names_present_at_zero() {
   }
 }
 
+// A violation found by the KV audit reaches the series (the path kv_audit_tick takes), and a clean audit leaves it at 0.
+void audit_violation_reaches_series() {
+  using namespace ragon::serve;
+  PrefixShareCounters c;
+  record_kv_audit(c, 0);
+  std::string out;
+  render_prefix_share(out, "m", c);
+  EXPECT(has(out, "ragon:kv_audit_violations_total{model_name=\"m\"} 0.000000\n"));
+  record_kv_audit(c, 3);
+  record_kv_audit(c, 2);
+  out.clear();
+  render_prefix_share(out, "m", c);
+  EXPECT(has(out, "ragon:kv_audit_violations_total{model_name=\"m\"} 5.000000\n"));
+}
+
 void values_render() {
   using namespace ragon::serve;
   PrefixShareCounters c;
@@ -89,6 +104,7 @@ void values_render() {
 int main() {
   names_present_at_zero();
   values_render();
+  audit_violation_reaches_series();
   if (failures) {
     std::fprintf(stderr, "%d failure(s)\n", failures);
     return 1;

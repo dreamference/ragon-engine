@@ -13,9 +13,30 @@
 #pragma once
 
 #include <cstddef>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace ragon {
+
+// What an audit of the KV sharing invariants found (specs/DREAMFERENCE_RAGON_ENGINE_BATCHING.md §5.3; the
+// automatic-prefix design's §2.8): the number of violations, and the first kMaxNotes of them in words, each led by
+// its rule (P1 .. P6 for the page pool, T1 .. T4 for the prefix KV store's tree). Empty on a healthy engine.
+struct KvAudit {
+  static constexpr size_t kMaxNotes = 16;
+  int violations = 0;
+  std::vector<std::string> notes;
+  bool ok() const { return violations == 0; }
+  void fail(std::string note) {
+    ++violations;
+    if (notes.size() < kMaxNotes) notes.push_back(std::move(note));
+  }
+  void merge(const KvAudit& o) {
+    violations += o.violations;
+    for (const std::string& n : o.notes)
+      if (notes.size() < kMaxNotes) notes.push_back(n);
+  }
+};
 
 class KvPool {
  public:
@@ -76,10 +97,26 @@ class KvPool {
   // The step boundary: pages released since the last call become free.
   void retire();
 
+  // R1a: recomputes the pool's invariants from scratch against `holders`, every page table and tree node listing
+  // that holds references (Engine::kv_audit passes every session's table and PrefixKvTree::page_lists()):
+  //  P1 refs(p) equals the number of entries listing p, for every page p != 0;
+  //  P2 a page on the free or pending list has refs 0 and is on one list once; a page with refs > 0 is on neither;
+  //  P5 page 0 has refs 0, is on no list, and an id out of range is listed nowhere;
+  //  P6 free + pending + (pages with refs > 0) = capacity().
+  // P3 (a page goes back to the free list only through retire()) and P4 (after ensure(), every page its write range
+  // touches has refs 1) are checked where they happen (take, retire, ensure): those checks never throw or change what
+  // the pool does, they count, and the audit reports the count so far as violations. O(capacity + entries).
+  KvAudit audit(const Refs& holders) const;
+  // The P3 and P4 checks failed since the pool was made (see audit()).
+  int asserted() const { return asserted_; }
+
  private:
   int take();
+  void assert_fail(const char* rule, int page);
   std::vector<int> refs_;
   std::vector<int> free_, pending_;
+  int asserted_ = 0;
+  std::vector<std::string> asserted_notes_;  // the first KvAudit::kMaxNotes
 };
 
 }  // namespace ragon

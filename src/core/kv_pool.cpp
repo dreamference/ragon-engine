@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <stdexcept>
+#include <string>
 #include <unordered_map>
 
 namespace ragon {
@@ -15,8 +16,16 @@ int KvPool::take() {
   if (free_.empty()) throw std::logic_error("KvPool: no free page (needed() was not checked)");
   const int p = free_.back();
   free_.pop_back();
+  // P3: a page on the free list got there through retire(), with no reference left.
+  if (refs_[p] != 0) assert_fail("P3: took a page with references", p);
   refs_[p] = 1;
   return p;
+}
+
+void KvPool::assert_fail(const char* rule, int page) {
+  ++asserted_;
+  if (asserted_notes_.size() < KvAudit::kMaxNotes)
+    asserted_notes_.push_back(std::string(rule) + " (page " + std::to_string(page) + ")");
 }
 
 namespace {
@@ -74,6 +83,10 @@ bool KvPool::ensure(std::vector<int>& table, int from, int to, std::vector<Copy>
       p = fresh;
     }
   }
+  // P4: every page the write touches is the writer's alone.
+  if (from < to)
+    for (int i = w0; i < n; ++i)
+      if (refs_[table[i]] != 1) assert_fail("P4: ensure left a written page shared", table[i]);
   return true;
 }
 
@@ -178,8 +191,65 @@ void KvPool::release(int page) {
 }
 
 void KvPool::retire() {
+  // P3: a pending page was released by its last holder and nothing took it since.
+  for (int p : pending_)
+    if (refs_[p] != 0) assert_fail("P3: retired a page with references", p);
   free_.insert(free_.end(), pending_.rbegin(), pending_.rend());
   pending_.clear();
+}
+
+KvAudit KvPool::audit(const Refs& holders) const {
+  KvAudit a;
+  const int size = static_cast<int>(refs_.size());
+  auto page = [](int p) { return " page " + std::to_string(p); };
+  // P5
+  if (refs_[0] != 0) a.fail("P5: page 0 has refs " + std::to_string(refs_[0]));
+  // P1: the references the holders list, per page.
+  std::vector<int> listed(size, 0);
+  for (const std::vector<int>* t : holders) {
+    if (!t) continue;
+    for (int p : *t) {
+      if (p == 0) continue;
+      if (p < 0 || p >= size) {
+        a.fail("P5: a holder lists" + page(p) + ", out of range");
+        continue;
+      }
+      ++listed[p];
+    }
+  }
+  int live = 0;
+  for (int p = 1; p < size; ++p) {
+    if (refs_[p] < 0) a.fail("P1:" + page(p) + " has refs " + std::to_string(refs_[p]));
+    if (refs_[p] > 0) ++live;
+    if (refs_[p] != listed[p])
+      a.fail("P1:" + page(p) + " has refs " + std::to_string(refs_[p]) + ", listed " + std::to_string(listed[p]));
+  }
+  // P2: the free and pending lists.
+  std::vector<char> on(size, 0);
+  auto check_list = [&](const std::vector<int>& list, const char* name) {
+    for (int p : list) {
+      if (p <= 0 || p >= size) {
+        a.fail(std::string(p == 0 ? "P5: " : "P2: ") + name + " list holds" + page(p));
+        continue;
+      }
+      if (on[p]) a.fail(std::string("P2:") + page(p) + " is on the free/pending lists twice (again on " + name + ")");
+      on[p] = 1;
+      if (refs_[p] != 0) a.fail(std::string("P2:") + page(p) + " on the " + name + " list has refs " + std::to_string(refs_[p]));
+    }
+  };
+  check_list(free_, "free");
+  check_list(pending_, "pending");
+  // P6
+  if (free_pages() + pending_pages() + live != capacity())
+    a.fail("P6: free " + std::to_string(free_pages()) + " + pending " + std::to_string(pending_pages()) + " + live " +
+           std::to_string(live) + " != " + std::to_string(capacity()));
+  // P3, P4: the checks made where they happen.
+  if (asserted_ > 0) {
+    a.violations += asserted_;
+    for (const std::string& n : asserted_notes_)
+      if (a.notes.size() < KvAudit::kMaxNotes) a.notes.push_back(n);
+  }
+  return a;
 }
 
 }  // namespace ragon

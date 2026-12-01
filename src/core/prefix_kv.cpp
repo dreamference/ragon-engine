@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <iterator>
+#include <set>
+#include <string>
 #include <utility>
 
 namespace ragon {
@@ -365,6 +367,131 @@ int PrefixKvTree::buffers() const {
   int n = 0;
   for (const Buffer& b : bufs_) n += b.refs > 0;
   return n;
+}
+
+KvAudit PrefixKvTree::audit() const { return audit(AuditOptions{}); }
+
+KvAudit PrefixKvTree::audit(const AuditOptions& opts) const {
+  KvAudit a;
+  auto node = [](size_t i) { return "node " + std::to_string(i); };
+  const size_t count = nodes_.size();
+  if (count == 0 || !nodes_[0].live || nodes_[0].parent != -1 || nodes_[0].start != 0 || nodes_[0].end != 0 ||
+      !nodes_[0].tokens.empty() || nodes_[0].state || !nodes_[0].pages.empty()) {
+    a.fail("tree: the root is not a live, empty node");
+    if (count == 0) return a;
+  }
+  // Each live node listed once, among its parent's kids only.
+  std::vector<int> listed(count, 0);
+  for (size_t i = 0; i < count; ++i) {
+    if (!nodes_[i].live) continue;
+    for (int k : nodes_[i].kids) {
+      if (k <= 0 || static_cast<size_t>(k) >= count || !nodes_[k].live) {
+        a.fail("tree: " + node(i) + " lists kid " + std::to_string(k) + ", not a live node");
+        continue;
+      }
+      ++listed[k];
+      if (nodes_[k].parent != static_cast<int>(i))
+        a.fail("tree: " + node(k) + " is a kid of " + node(i) + " but names parent " + std::to_string(nodes_[k].parent));
+    }
+  }
+  std::set<const void*> states;
+  int live_states = 0;
+  for (size_t i = 1; i < count; ++i) {
+    const Node& n = nodes_[i];
+    if (!n.live) continue;
+    if (listed[i] != 1) a.fail("tree: " + node(i) + " is listed " + std::to_string(listed[i]) + " times as a kid");
+    if (n.parent < 0 || static_cast<size_t>(n.parent) >= count || !nodes_[n.parent].live) {
+      a.fail("tree: " + node(i) + " has no live parent");
+      continue;
+    }
+    const Node& p = nodes_[n.parent];
+    if (n.start != p.end || n.end <= n.start)
+      a.fail("tree: " + node(i) + " runs [" + std::to_string(n.start) + ", " + std::to_string(n.end) + ") below a parent ending at " +
+             std::to_string(p.end));
+    if (static_cast<int>(n.tokens.size()) != n.end - n.start)
+      a.fail("tree: " + node(i) + " holds " + std::to_string(n.tokens.size()) + " tokens for a run of " +
+             std::to_string(n.end - n.start));
+    // T4
+    if (n.parent != 0 && n.scope != p.scope) a.fail("T4: " + node(i) + "'s scope differs from its parent's");
+    // Pages or buffer.
+    if (n.end > n.start) {
+      if (paged_) {
+        const size_t want = static_cast<size_t>(KvPool::index_of(n.end - 1) - KvPool::index_of(n.start) + 1);
+        if (n.pages.size() != want)
+          a.fail("tree: " + node(i) + " lists " + std::to_string(n.pages.size()) + " pages for " + std::to_string(want) +
+                 " page indices");
+        if (std::find(n.pages.begin(), n.pages.end(), 0) != n.pages.end()) a.fail("P5: " + node(i) + " lists page 0");
+        if (n.buf != -1) a.fail("tree: paged " + node(i) + " names a buffer");
+      } else {
+        if (!n.pages.empty()) a.fail("tree: " + node(i) + " lists pages in buffer mode");
+        if (n.buf < 0 || static_cast<size_t>(n.buf) >= bufs_.size()) {
+          a.fail("tree: " + node(i) + " names no buffer");
+        } else {
+          const Buffer& b = bufs_[n.buf];
+          if (!b.ptr || n.start < b.start || n.end > b.start + b.len)
+            a.fail("tree: " + node(i) + "'s run lies outside its buffer");
+        }
+      }
+    }
+    // States: T1, T2.
+    if (n.state) {
+      ++live_states;
+      if (!states.insert(n.state).second) a.fail("tree: " + node(i) + "'s state is held by another node too");
+      if (opts.state_align > 0 && n.end % opts.state_align != 0)
+        a.fail("T2: " + node(i) + " holds a state at " + std::to_string(n.end) + ", not a multiple of " +
+               std::to_string(opts.state_align));
+    }
+    if (opts.leaves_end_at_states && n.kids.empty() && !n.state)
+      a.fail("T1: leaf " + node(i) + " ends at " + std::to_string(n.end) + " without a state");
+  }
+  // Siblings start with different tokens (at the root, within a scope).
+  for (size_t i = 0; i < count; ++i) {
+    if (!nodes_[i].live) continue;
+    const std::vector<int>& kids = nodes_[i].kids;
+    for (size_t x = 0; x < kids.size(); ++x)
+      for (size_t y = x + 1; y < kids.size(); ++y) {
+        const int kx = kids[x], ky = kids[y];
+        if (kx <= 0 || ky <= 0 || static_cast<size_t>(kx) >= count || static_cast<size_t>(ky) >= count) continue;
+        const Node &nx = nodes_[kx], &ny = nodes_[ky];
+        if (nx.tokens.empty() || ny.tokens.empty()) continue;
+        if (nx.tokens[0] == ny.tokens[0] && (i != 0 || nx.scope == ny.scope))
+          a.fail("tree: " + node(kx) + " and " + node(ky) + " under " + node(i) + " start with the same token");
+      }
+  }
+  // Free nodes.
+  std::vector<char> freed(count, 0);
+  for (int f : free_nodes_) {
+    if (f <= 0 || static_cast<size_t>(f) >= count) {
+      a.fail("tree: the free list holds " + std::to_string(f));
+      continue;
+    }
+    if (freed[f]) a.fail("tree: " + node(f) + " is on the free list twice");
+    freed[f] = 1;
+    const Node& n = nodes_[f];
+    if (n.live || n.state || !n.pages.empty() || n.buf != -1 || !n.kids.empty())
+      a.fail("tree: free " + node(f) + " is live or holds something");
+  }
+  for (size_t i = 1; i < count; ++i)
+    if (!nodes_[i].live && !freed[i]) a.fail("tree: " + node(i) + " is neither live nor on the free list");
+  // Buffers: refs count the live nodes on each.
+  size_t buffer_bytes = 0;
+  if (!paged_) {
+    std::vector<int> on(bufs_.size(), 0);
+    for (size_t i = 1; i < count; ++i)
+      if (nodes_[i].live && nodes_[i].buf >= 0 && static_cast<size_t>(nodes_[i].buf) < bufs_.size()) ++on[nodes_[i].buf];
+    for (size_t b = 0; b < bufs_.size(); ++b) {
+      if (bufs_[b].refs != on[b])
+        a.fail("tree: buffer " + std::to_string(b) + " has refs " + std::to_string(bufs_[b].refs) + ", " +
+               std::to_string(on[b]) + " nodes on it");
+      if (bufs_[b].refs > 0) buffer_bytes += bufs_[b].bytes;
+      if (bufs_[b].refs == 0 && bufs_[b].ptr) a.fail("tree: buffer " + std::to_string(b) + " has no node but memory");
+    }
+  }
+  const size_t want_bytes = static_cast<size_t>(live_states) * state_bytes_ + buffer_bytes;
+  if (bytes_ != want_bytes)
+    a.fail("tree: bytes " + std::to_string(bytes_) + ", the states and buffers held make " + std::to_string(want_bytes));
+  if (bytes_ > budget_) a.fail("tree: bytes " + std::to_string(bytes_) + " over the budget " + std::to_string(budget_));
+  return a;
 }
 
 }  // namespace ragon

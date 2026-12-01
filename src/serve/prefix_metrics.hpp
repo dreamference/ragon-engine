@@ -36,6 +36,9 @@ inline constexpr std::array<const char*, 12> kPrefixShareMetricNames = {
     "ragon:reattach_reprefill_tokens_total", "ragon:prefix_state_drops_total", "ragon:kv_audit_violations_total"};
 
 // Appends the series in Prometheus text format, each labelled model_name="<model>" (plus source or tier).
+// What kv_audit_tick adds when an audit run finds violations: they reach ragon:kv_audit_violations_total (0 means healthy).
+inline void record_kv_audit(PrefixShareCounters& c, int violations) { c.audit_violations += violations; }
+
 inline void render_prefix_share(std::string& out, const std::string& model, const PrefixShareCounters& c) {
   const std::string base = "model_name=\"" + model + "\"";
   auto head = [&](const char* name, const char* type, const char* help) {

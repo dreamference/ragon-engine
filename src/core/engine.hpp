@@ -612,6 +612,11 @@ class Engine {
   // The step boundary: released pages whose readers have finished become free (wait: synchronize with those readers
   // first). Returns whether nothing is left pending.
   bool kv_retire(bool wait);
+  // R1a: the KV sharing invariants recomputed from scratch (KvPool::audit over every session's page table and the
+  // prefix KV store's node listings, PrefixKvTree::audit with T2 at kResumeAlign); empty when neither the pool nor the
+  // store is on. Host bookkeeping only, O(pages + nodes); call it at a step boundary (ragon-serve --kv-audit N: on the
+  // scheduler thread every N steps, next to kv_retire), never while a pass is between ensure() and its launch.
+  KvAudit kv_audit() const;
 
   // FNV-1a over every DeltaNet and conv state, bit for bit (the exactness tests compare runs with it).
   uint64_t state_hash();

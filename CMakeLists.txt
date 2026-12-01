@@ -24,7 +24,9 @@ string(APPEND CMAKE_CUDA_FLAGS " --expt-relaxed-constexpr")
 
 option(RAGON_SANITIZE "Build host code with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 if(RAGON_SANITIZE)
-  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fsanitize=address,undefined>)
+  # UBSan halts on its first report (as ASan does), so a sanitized test that hits one fails.
+  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fsanitize=address,undefined>
+                      $<$<COMPILE_LANGUAGE:CXX>:-fno-sanitize-recover=undefined>)
   add_link_options(-fsanitize=address,undefined)
 endif()
 
@@ -181,6 +183,12 @@ target_link_libraries(ragon-prefix-kv-tests PRIVATE ragon_core)
 add_executable(ragon-prefix-metrics-tests tests/prefix_metrics_tests.cpp)  # host only: the auto-prefix /metrics names
 target_include_directories(ragon-prefix-metrics-tests PRIVATE src)
 add_test(NAME prefix_metrics COMMAND ragon-prefix-metrics-tests)
+add_test(NAME prefix_kv COMMAND ragon-prefix-kv-tests)
+# R1a: the KV sharing stress test (fixed seeds plus RAGON_STRESS_SEED); scripts/host_sanitize_tests.sh runs it under
+# ASan and UBSan without CUDA.
+add_executable(ragon-kv-share-stress-tests tests/kv_share_stress_tests.cpp)
+target_link_libraries(ragon-kv-share-stress-tests PRIVATE ragon_core)
+add_test(NAME kv_share_stress COMMAND ragon-kv-share-stress-tests)
 add_executable(ragon-lora-tests tests/lora_tests.cpp)
 target_link_libraries(ragon-lora-tests PRIVATE ragon_core)
 add_test(NAME lora COMMAND ragon-lora-tests)

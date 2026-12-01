@@ -88,6 +88,10 @@
 // --sessions x --max-context positions; or --kv-pool-mb N, refused at start when the plan with it does not fit. A
 // session then costs its fixed part (~0.5 GB) and 64 KB for each position it holds, so --sessions 4 --max-context
 // 262144 starts on a 128 GB node.
+// --kv-audit N (off by default) recomputes the KV sharing invariants every N scheduler steps (Engine::kv_audit: the
+// page pool's references against every page table and the prefix KV store's tree) and counts what it finds (the
+// design's ragon:kv_audit_violations_total, which must stay 0, rendered with the prefix sharing series of R1b); the
+// first findings are logged.
 // --draft-bf16 reads the drafter's fc and conv kernel projections in BF16, as its file has them, instead of the
 // NVFP4 copies rounded at load (BACKLOG 33; the default since 2026-11-03; RAGON_DRAFT_NVFP4=0/1 overrides). Only the
 // drafter's proposals change, so only acceptance can move: the verify decides every token either way.
@@ -363,6 +367,8 @@ struct ServerContext {
 #endif
   // How often a streamed request that has produced no token yet is sent a keep-alive (0: never).
   int keepalive_ms = 15000;
+  // R1a (--kv-audit N): Engine::kv_audit every N scheduler steps, at the step boundary (0: off).
+  int kv_audit_every = 0;
   // The repetition stop rule's default (--repetition-detection), and whether /v1/responses reports its stop as a
   // completed response (--repetition-report completed) rather than response.incomplete.
   RepetitionDetection repetition = kRepetitionDefault;
@@ -914,6 +920,7 @@ class Scheduler {
     while (admit()) {
       if (running_.empty()) continue;
       kv_gauges();
+      kv_audit_tick();
       fanout_regime();  // before kv_room and batch_with: both read the draft block
       size_t k = turn_++ % running_.size();
       // A side chunk whose pass is done is finished (and the next one launched) before anything else, so the side
@@ -1367,6 +1374,26 @@ class Scheduler {
     }
     ended.push_back(&victim);
   }
+  // R1a (--kv-audit N): every N steps, at the top of the loop (no pass between its ensure() and its launch), the KV
+  // sharing invariants recomputed from scratch; violations are counted and the first ones logged.
+  void kv_audit_tick() {
+    if (ctx_.kv_audit_every <= 0 || ++kv_audit_steps_ % ctx_.kv_audit_every != 0) return;
+    const KvAudit a = ctx_.engine->kv_audit();
+    if (a.ok()) return;
+    {
+      std::lock_guard<std::mutex> m(ctx_.metrics.mu);
+      record_kv_audit(ctx_.metrics.prefix_share, a.violations);
+    }
+    if (kv_audit_logged_ < 20) {
+      ++kv_audit_logged_;
+      std::fprintf(stderr, "KV audit: %d violations at step %ld%s\n", a.violations, kv_audit_steps_,
+                   kv_audit_logged_ == 20 ? " (no more audit logs)" : "");
+      for (size_t i = 0; i < a.notes.size() && i < 4; ++i) std::fprintf(stderr, "  %s\n", a.notes[i].c_str());
+    }
+  }
+  long kv_audit_steps_ = 0;
+  int kv_audit_logged_ = 0;
+
   void kv_gauges() {
     Engine& eng = *ctx_.engine;
     if (!eng.kv_paged()) return;
@@ -2613,6 +2640,7 @@ int main(int argc, char** argv) try {
   long host_reserve_mb = 16384, admit_reserve_mb = 8192, auto_size = 1, fair_pairing = -1, fanout_plain_above = -1,
        fanout_gang_above = -1, fanout_default = 1, fanout_draft_block = -1;
   double protect_seconds = 30;
+  int kv_audit_every = 0;  // --kv-audit N (R1a)
   // --decode-floor (on at 36 by default; 0 off), --prefill-max-hold, --floor-side-chunk (C3 A2/A3); --side-share and --fair-pairing are -1
   // until given, so the floor can choose their defaults.
   double decode_floor = ragon::serve::kDecodeFloorOn, prefill_max_hold = 3;
@@ -2670,6 +2698,7 @@ int main(int argc, char** argv) try {
     else if (a == "--kv-pages") kv_pages = true;  // the default since P4e; kept so older command lines still start
     else if (a == "--kv-flat" || a == "--no-kv-pages") kv_pages = false;
     else if (a == "--kv-pool-mb") kv_pool_mb = std::stol(next());
+    else if (a == "--kv-audit") kv_audit_every = std::stoi(next());
     else if (a == "--draft-bf16") draft_bf16 = true;
     else if (a == "--draft-head") draft_head = next();  // sparse (default) or full (BACKLOG 19)
     else if (a == "--sparse-head-dir") sparse_head_dir = next();
@@ -2717,7 +2746,7 @@ int main(int argc, char** argv) try {
     }
   }
   if (model_dir.empty()) {
-    std::cerr << "usage: ragon-serve --model DIR [--host H] [--port P] [--served-model-name N] [--max-context N] [--draft DIR [--drafter ID=DIR ...] [--drafter-routes FILE] [--draft-block N] [--tree N] [--draft-off-below X] [--draft-off-wide 0|1] [--draft-head sparse|full [--sparse-head-dir DIR] [--sparse-head-dynamic N] [--sparse-head-batch N]]] [--pretokenizer production|checkpoint] [--prefix-checkpoints N] [--prefix-kv-mb N] [--keepalive-seconds N] [--sessions N] [--session-protect-seconds S] [--batch N] [--prefill-chunk-contended N] [--side-prefill N] [--side-share N] [--fair-pairing 1|0] [--decode-floor F|on] [--prefill-max-hold S] [--floor-side-chunk N] [--host-reserve-mb N] [--admit-reserve-mb N] [--auto-size 1|0] [--plan-only] [--draft-bf16] [--repetition-detection P,p,R,K|off] [--repetition-report incomplete|completed] [--kv-pool-mb N | --kv-flat] [--fanout-plain-above N] [--fanout-gang-above N] [--fanout-default on|off] [--fanout-draft-block N] [--vision on|off] [--vision-max-pixels N] [--vision-cache-mb N] [--jpeg-decoder gpu|cpu] [--lora-library DIR [--lora-paths NAME=DIR,...] [--max-loras-per-batch N] [--max-loaded-loras N]] [--api-key KEY | --api-key-file F]\n";
+    std::cerr << "usage: ragon-serve --model DIR [--host H] [--port P] [--served-model-name N] [--max-context N] [--draft DIR [--drafter ID=DIR ...] [--drafter-routes FILE] [--draft-block N] [--tree N] [--draft-off-below X] [--draft-off-wide 0|1] [--draft-head sparse|full [--sparse-head-dir DIR] [--sparse-head-dynamic N] [--sparse-head-batch N]]] [--pretokenizer production|checkpoint] [--prefix-checkpoints N] [--prefix-kv-mb N] [--keepalive-seconds N] [--sessions N] [--session-protect-seconds S] [--batch N] [--prefill-chunk-contended N] [--side-prefill N] [--side-share N] [--fair-pairing 1|0] [--decode-floor F|on] [--prefill-max-hold S] [--floor-side-chunk N] [--host-reserve-mb N] [--admit-reserve-mb N] [--auto-size 1|0] [--plan-only] [--draft-bf16] [--repetition-detection P,p,R,K|off] [--repetition-report incomplete|completed] [--kv-pool-mb N | --kv-flat] [--kv-audit N] [--fanout-plain-above N] [--fanout-gang-above N] [--fanout-default on|off] [--fanout-draft-block N] [--vision on|off] [--vision-max-pixels N] [--vision-cache-mb N] [--jpeg-decoder gpu|cpu] [--lora-library DIR [--lora-paths NAME=DIR,...] [--max-loras-per-batch N] [--max-loaded-loras N]] [--api-key KEY | --api-key-file F]\n";
     return 2;
   }
   for (auto [flag, v] : {std::pair<const char*, std::optional<int>>{"--sessions", sessions_arg},
@@ -2991,6 +3020,8 @@ int main(int argc, char** argv) try {
         std::min<long>(ctx.metrics.max_total_tokens, long(engine.kv_pages_total()) * ragon::kernels::kKvPageTokens));
   ctx.metrics.sessions = engine.sessions();
   ctx.metrics.protect_seconds = protect_seconds;
+  ctx.kv_audit_every = std::max(kv_audit_every, 0);
+  if (ctx.kv_audit_every > 0) std::fprintf(stderr, "KV audit: every %d steps\n", ctx.kv_audit_every);
   ctx.admit_reserve_mb = admit_reserve_mb;
   batch = std::min(batch, engine.sessions());  // one running request per session
   if (contended < 32 || contended > engine.prefill_chunk_size()) {
