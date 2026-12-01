@@ -350,7 +350,6 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk, bool 
   kb_ = q.alloc(C * KV_ * D_ * 4);
   vb_ = q.alloc(C * KV_ * D_ * 4);
   ob_ = core_;
-  part_ = q.alloc(C * H_ * nchunk_max_ * (2 + D_) * 4);
   gb_ = q.alloc(C * ffn_ * 4);
   ub_ = q.alloc(C * ffn_ * 4);
   logit_rows_ = full_logits ? int(C) : std::min(int(C), 64);  // one 64-row tile: a matmul head writes whole tiles
@@ -408,6 +407,14 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk, bool 
     glg_ = q.alloc(C * Hv_ * 2 * 4);
   } else {
     gdn_min_ = 0;
+  }
+  // Attention partials: only the rows below the matmul path (T < mm_min_ once C_ >= mm_min_) reach them, each with at
+  // most max(attn_nch_, nchunk_max_) key chunks (the verify rows T <= 10: mq_nch_). Sized for those, not C * nchunk_max_.
+  {
+    const size_t rows = size_t(C_ >= mm_min_ ? mm_min_ - 1 : C_);
+    part_rows_ = std::max(rows * size_t(std::max(attn_nch_, nchunk_max_)), size_t(10) * size_t(mq_nch_));
+    part_rows_ = std::min(part_rows_, C * size_t(nchunk_max_));
+    part_ = q.alloc(part_rows_ * H_ * (2 + D_) * 4);
   }
   std::fprintf(stderr, "metal model: GDN prefill %s\n", gdn_min_ ? ("chunked from " + std::to_string(gdn_min_) + " tokens").c_str() : "token loop");
   if (C_ >= mm_min_) {
@@ -881,6 +888,7 @@ void Model::attention(Layer& L, int T, int pos0, const Dump& dump, const std::st
     uint32_t chunk = (kvlen + nmax - 1) / nmax;
     chunk = std::max(64u, (chunk + 63) / 64 * 64);
     const uint32_t nch = (kvlen + chunk - 1) / chunk, sp[2] = {chunk, nch};
+    if (size_t(T) * nch > part_rows_) fail("attention: more partials than part_ holds");
     [e setComputePipelineState:q_->pipe(flash_lay_ == 1 ? "attn_flash2_6sp" : "attn_flash2_6s")];
     bind(e, {qb_, L.kc, L.vc, part_});
     bind_args(e, 4, pa);
@@ -898,7 +906,7 @@ void Model::attention(Layer& L, int T, int pos0, const Dump& dump, const std::st
   if (kv8_ && !fused) fail("int8 KV needs the fused decode attention (6 query heads a kv head, head dim 256)");
   int chunk;
   if (fused) {
-    // part_ holds C * H * nchunk_max_ partials; the fused kernel splits finer when T is small.
+    // the fused kernel splits finer when T is small (part_ is sized for this bound, see load).
     const int nmax = std::max(1, std::min(attn_nch_, C_ * nchunk_max_ / T));
     chunk = std::max(attn_chunk_min_, (kvlen + nmax - 1) / nmax);
     chunk = (chunk + 3) / 4 * 4;
@@ -907,6 +915,7 @@ void Model::attention(Layer& L, int T, int pos0, const Dump& dump, const std::st
     chunk = (chunk + 7) / 8 * 8;
   }
   const int nch = (kvlen + chunk - 1) / chunk;
+  if (size_t(T) * nch > part_rows_) fail("attention: more partials than part_ holds");
   AttnArgs a{uint32_t(H_), uint32_t(KV_), uint32_t(D_), uint32_t(qw), uint32_t(2 * D_), uint32_t(pos0),
              uint32_t(chunk), uint32_t(nch), 1.0f / std::sqrt(float(D_))};
   [e setComputePipelineState:q_->pipe(fused ? (kv8_ ? "attn_gqa6_q8" : "attn_gqa6") : "attn_partial")];
