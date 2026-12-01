@@ -253,6 +253,15 @@ def eviction_count(url):
     return sum(float(x) for x in v) if v else None
 
 
+def l3_first_turn(bodies_path):
+    """L3's request: the first agentlong turn, greedy as run.py sends it. The stored bodies carry no temperature, so
+    as stored they are sampled at the checkpoint's default (1.0) from a seed drawn at each server start: 3 of 3 cold
+    starts gave 3 different outputs on GB10."""
+    with open(bodies_path) as f:
+        first = json.loads(f.readline())
+    return first["id"], dict(first["body"], temperature=0.0)
+
+
 def long_conversation(seed=20261201, chars=300_000):
     """The L4 conversation: a deterministic record list of about 100K tokens (3.0 characters per token on this
     tokenizer) and a question about it; the hash of its text goes in the summary."""
@@ -338,20 +347,19 @@ class Gate:
     def step_l3_l4(self, rep):
         d = self.out / f"rep{rep}" / "L3+L4"
         d.mkdir(parents=True, exist_ok=True)
-        bodies = [json.loads(ln) for ln in open(self.a.bodies)]
-        first = bodies[0]
+        first_id, first_body = l3_first_turn(self.a.bodies)
         q1, q2, conv_sha = long_conversation()
         self.sampler.label = f"L3#{rep}"
         cache_before = mem_now()["cached_mb"]
         with Server(self, d).start() as s:
             t_ready = s.wait_ready()
             t_send = time.time()
-            r = al.send(s.url, first["body"])
+            r = al.send(s.url, first_body)
             if r.get("error"):
                 raise RuntimeError("L3 first turn: " + r["error"])
             l3 = {"done": True, "server": s.record(), "page_cache_mb_at_start": cache_before,
                   "cold_start_s": round(t_send - s.t_spawn + r["ttft"], 2), "ready_s": round(t_ready - s.t_spawn, 2),
-                  "outputs": {f"{first['id']}#0": r["text_sha256"]}, "first_turn_ttft_s": round(r["ttft"], 3)}
+                  "outputs": {f"{first_id}#0": r["text_sha256"]}, "first_turn_ttft_s": round(r["ttft"], 3)}
             l3["metrics"] = {"cold_start_s": l3["cold_start_s"]}
             self.save(rep, "L3", l3)
 
