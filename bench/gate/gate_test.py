@@ -275,6 +275,19 @@ class Driver(unittest.TestCase):
                          ["--max-context", "65536", "--sessions", "8", "--graphs", "--admit-reserve-mb", "12288"])
         self.assertEqual(args[1], "196608")
 
+    def test_l3_first_turn_is_greedy(self):
+        # Greedy is the only request whose output can be compared across starts and releases.
+        stored = {"model": "m", "stream": True, "max_output_tokens": 522}
+        with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as f:
+            f.write(json.dumps({"id": "t00", "body": stored}) + "\n" + json.dumps({"id": "t01", "body": {}}) + "\n")
+        try:
+            tid, body = g.l3_first_turn(f.name)
+        finally:
+            os.unlink(f.name)
+        self.assertEqual(tid, "t00")
+        self.assertEqual(body, dict(stored, temperature=0.0))
+        self.assertNotIn("temperature", stored)
+
     def test_long_conversation_is_fixed(self):
         # The L4 conversation is compared across releases: a change to it is a new reference, not a refactor.
         q1, q2, sha = g.long_conversation()
