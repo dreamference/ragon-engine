@@ -1182,7 +1182,14 @@ void Model::greedy_wait(int k) {
 
 void Model::prefill(const uint32_t* ids, int P) {
   if (!layer_major_ || P <= C_ || wdq_.empty()) {
-    for (int s = 0; s < P; s += C_) forward(ids + s, std::min(C_, P - s), s, false);
+    // A piece of 33..mm_min_-1 rows would run the row GEMV (one weight read a row): it goes as 32-row forwards
+    // through mmq32 and the rest (a 47-token chat prompt: 1.0-1.2 s -> two forwards on the M2 Ultra).
+    for (int s = 0; s < P;) {
+      int n = std::min(C_, P - s);
+      if (mb_ == 1 && n > 32 && n < mm_min_) n = 32;
+      forward(ids + s, n, s, false);
+      s += n;
+    }
     return;
   }
   if (P > max_ctx_) fail("prefill: context exceeds max_ctx");
