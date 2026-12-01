@@ -76,7 +76,13 @@ inline Error memcpy_2d_async(void* dst, size_t dpitch, const void* src, size_t s
                               CopyKind k, Stream s) {
   return hipMemcpy2DAsync(dst, dpitch, src, spitch, width, height, k, s);
 }
-inline Error memset_sync(void* p, int v, size_t bytes) { return hipMemset(p, v, bytes); }
+// A fill done when it returns. hipMemset on device memory returns before the fill ends and orders only the null
+// stream, which the engine's non-blocking streams do not wait for: the 4.3 GB KV pool's start-up fill on Windows was
+// still running when the first prefill wrote its KV, and zeroed part of it (tests/memset_order_tests.cu).
+inline Error memset_sync(void* p, int v, size_t bytes) {
+  const Error e = hipMemsetAsync(p, v, bytes, nullptr);
+  return e == hipSuccess ? hipStreamSynchronize(nullptr) : e;
+}
 inline Error memset_async(void* p, int v, size_t bytes, Stream s) { return hipMemsetAsync(p, v, bytes, s); }
 inline Error copy_d2d_async(void* dst, const void* src, size_t bytes, Stream s) {
   return hipMemcpyAsync(dst, src, bytes, hipMemcpyDeviceToDevice, s);
