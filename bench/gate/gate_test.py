@@ -1,0 +1,290 @@
+#!/usr/bin/env python3
+"""Tests for the serving gate (host only, no GPU, no weights, no server): the pass rule on synthetic recorded runs,
+the ballast's sizing arithmetic in a simulated host, and the driver's pieces that decide what is compared.
+
+    python3 bench/gate/gate_test.py
+"""
+import copy
+import json
+import os
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import ballast as b  # noqa: E402
+import gate as g  # noqa: E402
+import passrule as p  # noqa: E402
+
+TURNS = [f"t{i:02d}#0" for i in range(16)]
+
+
+def outputs(salt=""):
+    return {k: f"sha-{k}{salt}" for k in TURNS}
+
+
+def load_rec(rep, tps, agg=None, outs=None):
+    return {"done": True, "rep": rep, "server": {"sparse_head": True}, "outputs": outs or outputs(),
+            "errors": 0, "metrics": {"stream_decode_tps_mean": tps, "aggregate_e2e_tps": agg or tps * 2,
+                                     "ttft_median_s": 1.0, "ttft_max_s": 3.0}}
+
+
+def run(reps=3):
+    """A run that passes every check: three repetitions of every load and step."""
+    recs = {s: [] for s in p.STEPS}
+    for rep in range(1, reps + 1):
+        recs["L3"].append({"done": True, "rep": rep, "server": {"sparse_head": True}, "outputs": {"t00#0": "a"},
+                           "metrics": {"cold_start_s": 70.0 + rep}})
+        recs["L4"].append({"done": True, "rep": rep, "server": {"sparse_head": True},
+                           "outputs": {"turn1": "x", "turn2": "y"}, "ttft_s": 0.8, "metrics": {"ttft_s": 0.8}})
+        recs["L1"].append(load_rec(rep, 30.0 + 0.2 * rep))
+        for st in p.L2:
+            recs[st].append(load_rec(rep, 20.0 + 0.1 * rep))
+        recs["P1"].append({"done": True, "rep": rep, "refusals": [
+            {"case": "host-reserve", "exit": 3, "reason": "refused to start: ...", "loading_seen": False,
+             "seconds": 1.0},
+            {"case": "pool", "exit": 3, "reason": "refused to start: 8 sessions x 17.7 GB", "loading_seen": False,
+             "seconds": 1.0}]})
+        some = {k: v for k, v in outputs().items() if k < "t08"}
+        recs["P2"].append({"done": True, "rep": rep, "server": {"sparse_head": True},
+                           "probe": {"status": 503, "code": "host_memory_low", "retry_after": "5"},
+                           "outputs": some, "refused": 8, "other_errors": [], "health_checks": 100,
+                           "health_failures": 0, "guard_fired": False, "mem_available_mb_min": 9900})
+        recs["P3"].append({"done": True, "rep": rep, "server": {"sparse_head": True}, "outputs": outputs(),
+                           "errors": 0, "evictions": 12})
+        recs["P4"].append({"done": True, "rep": rep, "server": {"sparse_head": True}, "admitted_after_s": 0.6,
+                           "metrics": {"stream_decode_tps_mean": 30.2}})
+    return recs
+
+
+def summary_of(recs):
+    """What gate.py keeps of a run for the next one: the loads and the first repetition's outputs."""
+    return {"loads": p.loads(recs), "reference_outputs": {s: recs[s][0]["outputs"] for s in p.OUTPUT_STEPS}}
+
+
+def write(path, obj):
+    with open(path, "w") as f:
+        json.dump(obj, f)
+
+
+def failing(checks):
+    return [c["name"] for c in checks if c["ok"] is False]
+
+
+class PassRule(unittest.TestCase):
+    def test_baseline_passes_and_compares_nothing(self):
+        cs = p.evaluate(run())
+        self.assertEqual(failing(cs), [])
+        self.assertTrue(p.verdict(cs))
+        self.assertEqual(p.agreement(cs), "not compared")
+        nc = [c for c in cs if c["ok"] is None and c["detail"].startswith("not compared")]
+        self.assertEqual(len(nc), len(p.OUTPUT_STEPS) + 1 + 2 * len(p.L2))
+
+    def test_same_release_passes(self):
+        r = run()
+        cs = p.evaluate(r, summary_of(r))
+        self.assertEqual(failing(cs), [])
+        self.assertIs(p.agreement(cs), True)
+
+    def test_one_changed_output_fails(self):
+        r = run()
+        prev = summary_of(r)
+        r["L2-8-warm"][1]["outputs"]["t05#0"] = "other"
+        f = failing(p.evaluate(r, prev))
+        self.assertIn("L2-8-warm outputs equal to the previous release", f)
+        self.assertIn("L2-8-warm outputs equal across repetitions", f)
+        self.assertIs(p.agreement(p.evaluate(r, prev)), False)
+
+    def test_throughput_bar_is_previous_median_minus_spread(self):
+        prev = summary_of(run())   # L1 values 30.2, 30.4, 30.6: median 30.4, spread 0.4, bar 30.0
+        r = run()
+        for rec, v in zip(r["L1"], (30.0, 30.0, 30.1)):
+            rec["metrics"]["stream_decode_tps_mean"] = v
+        self.assertEqual(failing(p.evaluate(r, prev)), [])
+        for rec, v in zip(r["L1"], (29.9, 29.95, 30.1)):
+            rec["metrics"]["stream_decode_tps_mean"] = v
+        self.assertIn("L1 stream_decode_tps_mean at or above the previous median minus spread",
+                      failing(p.evaluate(r, prev)))
+
+    def test_aggregate_throughput_is_checked_too(self):
+        prev = summary_of(run())
+        r = run()
+        for rec in r["L2-16-cold"]:
+            rec["metrics"]["aggregate_e2e_tps"] = 10.0
+        self.assertEqual(failing(p.evaluate(r, prev)),
+                         ["L2-16-cold aggregate_e2e_tps at or above the previous median minus spread"])
+
+    def test_l1_spread_over_five_percent_is_reported_not_failed(self):
+        r = run()
+        r["L1"][0]["metrics"]["stream_decode_tps_mean"] = 25.0
+        cs = p.evaluate(r)
+        c = next(c for c in cs if c["name"] == "L1 spread within 5% of its median")
+        self.assertIsNone(c["ok"])
+        self.assertTrue(p.verdict(cs))
+
+    def test_missing_repetition_fails(self):
+        r = run()
+        r["P3"] = r["P3"][:2]
+        self.assertIn("P3 ran 3 times", failing(p.evaluate(r)))
+        r = run()
+        r["L1"][2] = {"done": False, "rep": 3, "failure": "RuntimeError: ragon-serve exited 1"}
+        self.assertIn("L1 ran 3 times", failing(p.evaluate(r)))
+
+    def test_server_without_sparse_head_fails(self):
+        r = run()
+        r["L2-4-cold"][1]["server"]["sparse_head"] = False
+        self.assertEqual(failing(p.evaluate(r)), ["every server loaded the sparse drafter head"])
+
+    def test_p1_must_exit_3_with_reason_before_loading(self):
+        for change in ({"exit": 0}, {"reason": ""}, {"loading_seen": True}):
+            r = run()
+            r["P1"][2]["refusals"][1].update(change)
+            self.assertEqual(failing(p.evaluate(r)), ["P1#3 pool: exit 3 with the reason before loading"], change)
+
+    def test_p2(self):
+        cases = [({"probe": {"status": 200}}, "P2#2 a new request is refused with 503 host_memory_low and Retry-After"),
+                 ({"probe": {"status": 503, "code": "host_memory_low", "retry_after": None}},
+                  "P2#2 a new request is refused with 503 host_memory_low and Retry-After"),
+                 ({"other_errors": ["t09#0: HTTP 500"]}, "P2#2 every request finished or was refused with host_memory_low"),
+                 ({"health_failures": 1}, "P2#2 /health answered throughout"),
+                 ({"guard_fired": True}, "P2#2 the memory guard never fired"),
+                 ({"mem_available_mb_min": 8000}, "P2#2 MemAvailable never below 8192 MB")]
+        for change, name in cases:
+            r = run()
+            r["P2"][1].update(change)
+            self.assertEqual(failing(p.evaluate(r)), [name], change)
+        r = run()
+        r["P2"][1]["outputs"]["t03#0"] = "other"
+        self.assertIn("P2#2 finished requests equal to the unloaded run", failing(p.evaluate(r)))
+
+    def test_p2_refused_set_may_differ_between_repetitions(self):
+        r = run()
+        r["P2"][2]["outputs"] = {k: v for k, v in outputs().items() if k < "t05"}
+        prev = summary_of(r)
+        self.assertEqual(failing(p.evaluate(r, prev)), [])
+
+    def test_p3(self):
+        for change, name in (({"errors": 1}, "P3#1 no request failed"),
+                             ({"evictions": 0}, "P3#1 sessions were evicted (LRU)"),
+                             ({"evictions": None}, "P3#1 sessions were evicted (LRU)")):
+            r = run()
+            r["P3"][0].update(change)
+            self.assertEqual(failing(p.evaluate(r)), [name], change)
+        r = run()
+        for x in r["P3"]:
+            x["outputs"]["t10#0"] = "evicted-and-different"
+        self.assertEqual(failing(p.evaluate(r)), [f"P3#{i} outputs equal to the unloaded run" for i in (1, 2, 3)])
+
+    def test_p4(self):
+        r = run()
+        r["P4"][0]["admitted_after_s"] = 10.5
+        self.assertEqual(failing(p.evaluate(r)), ["P4#1 requests admitted again within 10 s"])
+        r = run()   # L1 median 30.4, spread 0.4: back means at or above 30.0
+        r["P4"][1]["metrics"]["stream_decode_tps_mean"] = 29.9
+        self.assertEqual(failing(p.evaluate(r)), ["P4#2 L1 back within its spread"])
+
+    def test_cli_on_a_recorded_summary(self):
+        r = run()
+        with tempfile.TemporaryDirectory() as d:
+            cur, prev = os.path.join(d, "s.json"), os.path.join(d, "prev.json")
+            write(cur, {"records": r, "repetitions": 3})
+            write(prev, summary_of(r))
+            with open(os.devnull, "w") as null:
+                so, sys.stdout = sys.stdout, null
+                try:
+                    self.assertEqual(p.main([cur, "--previous", prev]), 0)
+                    r2 = copy.deepcopy(r)
+                    r2["L4"][0]["outputs"]["turn2"] = "changed"
+                    write(cur, {"records": r2, "repetitions": 3})
+                    self.assertEqual(p.main([cur, "--previous", prev]), 1)
+                finally:
+                    sys.stdout = so
+
+
+class Host:
+    """A simulated host: MemAvailable is what the server and others leave, minus the ballast."""
+
+    def __init__(self, free_mb):
+        self.free, self.other, self.held = free_mb, 0, 0
+
+    def avail(self):
+        return self.free - self.other - self.held
+
+
+class Ballast(unittest.TestCase):
+    def drive(self, host, target, steps=400, cap=1 << 30, other=lambda i: 0):
+        seen = []
+        for i in range(steps):
+            host.other = other(i)
+            d = b.step_mb(host.avail(), target, host.held, cap_mb=cap)
+            host.held = max(0, host.held + d)
+            seen.append(host.avail())
+        return seen
+
+    def test_target_near_the_floor_is_refused(self):
+        self.assertIsNotNone(b.check_target(b.FLOOR_MB))
+        self.assertIsNotNone(b.check_target(6144))   # the reserve 8,192 minus 2 GB: under the floor
+        self.assertIsNone(b.check_target(10240))     # the profile's P2 target: the reserve 12,288 minus 2 GB
+
+    def test_settles_at_the_target_from_above(self):
+        h = Host(40000)
+        seen = self.drive(h, 10240)
+        self.assertTrue(all(a >= b.FLOOR_MB for a in seen))
+        self.assertLessEqual(abs(seen[-1] - 10240), b.SETTLE_MB)
+        self.assertLessEqual(max(seen[i] - seen[i + 1] for i in range(len(seen) - 1)), b.CHUNK_MB)
+
+    def test_gives_back_when_something_else_allocates(self):
+        h = Host(40000)
+        seen = self.drive(h, 10240, other=lambda i: 0 if i < 200 else 2500)
+        self.assertGreater(min(seen[200:]), b.FLOOR_MB)
+        self.assertGreaterEqual(seen[-1], b.FLOOR_MB + b.MARGIN_MB)
+
+    def test_never_maps_past_the_cap(self):
+        h = Host(40000)
+        self.drive(h, 10240, cap=4096)
+        self.assertEqual(h.held, 4096)
+
+    def test_holds_nothing_when_the_host_is_already_low(self):
+        h = Host(9000)
+        self.drive(h, 10240)
+        self.assertEqual(h.held, 0)
+
+    def test_maps_and_frees_real_memory(self):
+        c = b.Chunks()
+        self.assertTrue(c.add(4))
+        self.assertEqual(c.mb(), 4)
+        c.drop_all()
+        self.assertEqual(c.mb(), 0)
+
+
+class Driver(unittest.TestCase):
+    def test_override_replaces_and_appends(self):
+        args = ["--max-context", "196608", "--sessions", "3", "--graphs"]
+        self.assertEqual(g.override(args, {"--sessions": "8", "--max-context": 65536, "--admit-reserve-mb": 12288}),
+                         ["--max-context", "65536", "--sessions", "8", "--graphs", "--admit-reserve-mb", "12288"])
+        self.assertEqual(args[1], "196608")
+
+    def test_long_conversation_is_fixed(self):
+        # The L4 conversation is compared across releases: a change to it is a new reference, not a refactor.
+        q1, q2, sha = g.long_conversation()
+        self.assertGreater(len(q1), 300_000)
+        self.assertEqual(sha, g.long_conversation()[2])
+        self.assertEqual(sha, LONG_CONVERSATION_SHA256)
+
+    def test_profile_names_every_field(self):
+        with open(os.path.join(HERE, "gb10.json")) as f:
+            pr = json.load(f)
+        for k in ("model", "draft", "sparse_head"):
+            self.assertEqual(set(pr[k]), {"repo", "revision"})
+        self.assertIn("--no-kv-pages", pr["serve_args"])
+        self.assertIsNone(b.check_target(pr["p2"]["target_mb"]))
+        self.assertLess(pr["p2"]["target_mb"], int(pr["p2"]["server_flags"]["--admit-reserve-mb"]))
+        self.assertEqual(pr["p3"]["server_flags"]["--sessions"], "8")
+        self.assertNotIn("--sparse-head-dir", pr["serve_args"])   # the driver adds it from the snapshot
+
+
+LONG_CONVERSATION_SHA256 = "3ff604e15118094d066350de9f708936723d42b3874855606ad8fe5aa197c14f"
+
+if __name__ == "__main__":
+    unittest.main()

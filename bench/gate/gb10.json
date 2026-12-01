@@ -1,0 +1,16 @@
+{
+ "platform": "gb10",
+ "box": "the GB10 validate box (DGX Spark, 128 GB unified memory)",
+ "model": {"repo": "RadixArk/Qwen3.8-27B-NVFP4", "revision": "52d1adc5f38aa5ebf099c29ed7025ba34cfbb854"},
+ "draft": {"repo": "dreamference/qwen3.8-27b-dflash2-nvfp4-scalesearch", "revision": "models-2026-11-01"},
+ "sparse_head": {"repo": "dreamference/qwen3.8-27b-sparse-head", "revision": "models-2026-11-01"},
+ "served_model_name": "RadixArk/Qwen3.8-27B-NVFP4",
+ "serve_args": ["--max-context", "196608", "--draft-block", "12", "--sessions", "3", "--batch", "3", "--no-kv-pages",
+                "--fair-pairing", "0", "--vision", "on", "--graphs", "--pdl"],
+ "p1_cases": {
+  "host-reserve": {"--host-reserve-mb": "10000000"},
+  "pool-larger-than-host": {"--max-context": "262144", "--sessions": "8"}
+ },
+ "p2": {"server_flags": {"--admit-reserve-mb": "12288"}, "target_mb": 10240, "streams": 8, "ballast_after_s": 60},
+ "p3": {"server_flags": {"--sessions": "8", "--max-context": "65536"}, "streams": 16, "warm": true}
+}

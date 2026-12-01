@@ -65,6 +65,8 @@ add_test(NAME fair_gate COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR
 add_test(NAME layers COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_layers.py)
 add_test(NAME layers_selftest COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_layers_test.py)
 add_test(NAME validate_selftest COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/validate/validate_test.py)
+# host only: the serving gate's pass rule and ballast sizing (bench/gate, docs/serving-gate.md)
+add_test(NAME serving_gate COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/bench/gate/gate_test.py)
 
 # The GPU half, to the endif() at the end; not indented, so the platform branches' edits to it still apply.
 if(CMAKE_CUDA_COMPILER)
