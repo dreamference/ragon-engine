@@ -362,6 +362,7 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk, bool 
   xh_fuse_ = std::getenv("RAGON_METAL_XH_OLD") == nullptr;
   if (const char* v = std::getenv("RAGON_METAL_NORM_FOLD")) fold_ = std::atoi(v) != 0;
   if (const char* v = std::getenv("RAGON_METAL_LAYER_MAJOR")) layer_major_ = std::atoi(v) != 0;
+  if (const char* v = std::getenv("RAGON_METAL_PREFILL_WINDOW")) win_ = std::max(1, std::atoi(v));  // chunks a prefill window
   if (const char* v = std::getenv("RAGON_METAL_FLUSH")) flush_ = std::max(0, std::atoi(v));
   if (const char* v = std::getenv("RAGON_METAL_ANE")) ane_mode_ = std::string(v) == "fail" ? 2 : std::atoi(v) != 0 ? 1 : 0;
   // Decode attention: the GQA-fused kernel by default; RAGON_METAL_ATTN_OLD=1 keeps the per-head kernel for A/B checks.
@@ -1327,47 +1328,55 @@ void Model::prefill(const uint32_t* ids, int P) {
     }
     wlay_ = q_->alloc(cap);
   }
-  const int nc = (P + C_ - 1) / C_;
-  const size_t row = size_t(hidden_) * 4, hb = size_t(nc) * C_ * row;
+  // The prompt goes through in windows of win_ chunks: each layer runs a window's chunks in order and carries its KV
+  // and GDN state into the next window, so the order per layer, and the result, is that of one window over the whole
+  // prompt. hall_ holds one window's rows (640 MiB at 16 chunks of 2048), not the whole prompt's.
+  const int nc = (P + C_ - 1) / C_, win = std::min(nc, win_);
+  const size_t row = size_t(hidden_) * 4, hb = size_t(win) * C_ * row;
   if (hall_.empty() || [hall_.buf length] < hb) hall_ = q_->alloc(hb);
-  for (int c = 0; c < nc; ++c) {  // ids_ holds one chunk: embed and sync chunk by chunk
-    const int T = std::min(C_, P - c * C_);
-    std::memcpy(ids_.host<uint32_t>(), ids + size_t(c) * C_, size_t(T) * 4);
-    id<MTLComputeCommandEncoder> e = q_->encoder();
-    [e setComputePipelineState:q_->pipe("embed_bf16")];
-    bind(e, {ids_, embed_, hall_.at(size_t(c) * C_ * row)});
-    const uint32_t dim = uint32_t(hidden_);
-    [e setBytes:&dim length:4 atIndex:3];
-    [q_->pre(e) dispatchThreads:MTLSizeMake(hidden_, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    q_->sync();
-  }
   const View h0 = h_;
   cap_lo_ = std::max(0, P - cap_rows_);  // the drafter's context: the prompt's last rows only
   cap_hi_ = P;
-  for (size_t i = 0; i < layers_.size(); ++i) {
-    Layer& L = layers_[i];
-    size_t off = 0;
-    id<MTLComputeCommandEncoder> e = pm_sync(q_->encoder(), 5);
-    for (Lin* l : lins(L))
-      if (l->N && use_mm(*l, C_)) {
-        dequant(e, *l, wlay_.at(off));
-        l->dq_ready = true;
-        l->dq_off = off;
-        off += size_t(l->N) * l->K * 2;
-      }
-    pm_sync(e, 0);
-    if (ane_mode_ && !ane_tried_) ane_setup();
-    if (ane_ && ane_ne_ != 0 && !ane_->has_layer(int(i))) ane_build(i, L);
-    for (int c = 0; c < nc; ++c) {
-      h_ = hall_.at(size_t(c) * C_ * row);
-      layer(i, std::min(C_, P - c * C_), c * C_, nullptr);
+  int c0 = 0;
+  for (; c0 < nc; c0 += win) {
+    const int c1 = std::min(nc, c0 + win);
+    for (int c = c0; c < c1; ++c) {  // ids_ holds one chunk: embed and sync chunk by chunk
+      const int T = std::min(C_, P - c * C_);
+      std::memcpy(ids_.host<uint32_t>(), ids + size_t(c) * C_, size_t(T) * 4);
+      id<MTLComputeCommandEncoder> e = q_->encoder();
+      [e setComputePipelineState:q_->pipe("embed_bf16")];
+      bind(e, {ids_, embed_, hall_.at(size_t(c - c0) * C_ * row)});
+      const uint32_t dim = uint32_t(hidden_);
+      [e setBytes:&dim length:4 atIndex:3];
+      [q_->pre(e) dispatchThreads:MTLSizeMake(hidden_, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      q_->sync();
     }
-    for (Lin* l : lins(L)) l->dq_ready = false;
-    q_->sync();  // one command buffer a layer
+    for (size_t i = 0; i < layers_.size(); ++i) {
+      Layer& L = layers_[i];
+      size_t off = 0;
+      id<MTLComputeCommandEncoder> e = pm_sync(q_->encoder(), 5);
+      for (Lin* l : lins(L))
+        if (l->N && use_mm(*l, C_)) {
+          dequant(e, *l, wlay_.at(off));
+          l->dq_ready = true;
+          l->dq_off = off;
+          off += size_t(l->N) * l->K * 2;
+        }
+      pm_sync(e, 0);
+      if (ane_mode_ && !ane_tried_) ane_setup();
+      if (ane_ && ane_ne_ != 0 && !ane_->has_layer(int(i))) ane_build(i, L);
+      for (int c = c0; c < c1; ++c) {
+        h_ = hall_.at(size_t(c - c0) * C_ * row);
+        layer(i, std::min(C_, P - c * C_), c * C_, nullptr);
+      }
+      for (Lin* l : lins(L)) l->dq_ready = false;
+      q_->sync();  // one command buffer a layer
+    }
   }
+  c0 -= win;  // the last window: it holds row P - 1
   h_ = h0;
   if (has_draft()) draft_materialize(cap_hi_ - cap_lo_, cap_lo_);
-  norm(hall_.at(size_t(P - 1) * row), final_norm_, View{}, xn_, 1, hidden_, 1, hidden_, 0, hidden_, 0, 0);
+  norm(hall_.at((size_t(P - 1) - size_t(c0) * C_) * row), final_norm_, View{}, xn_, 1, hidden_, 1, hidden_, 0, hidden_, 0, 0);
   gemv(head_, xn_, logits_, 1, hidden_, V_, false);
   const double th = q_->sync();
   if (prof_) prof[3] += th;
