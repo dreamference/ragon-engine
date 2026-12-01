@@ -66,10 +66,11 @@
 // Fan-out (BATCHING P4d and §5.8): --fanout-plain-above N (RAGON_FANOUT_PLAIN_ABOVE; default 6 with a drafter, 1
 // without, 0 never) has every decoding request take plain batched steps above N decoding requests; --fanout-gang-above
 // N (RAGON_FANOUT_GANG_ABOVE; default the plain threshold) runs the short question prefills together above N live
-// requests. --fanout-default on|off (RAGON_FANOUT_DEFAULT 1/0; default on, stage 11): with a drafter, above 7
-// drafting requests every one speculates with the gang block, --fanout-draft-block N (RAGON_FANOUT_DRAFT_BLOCK;
-// default 2, 0 for --draft-block, at most --draft-block), and the plain threshold holds there only when
-// --fanout-plain-above is given; at 7 or fewer nothing changes. Off is the server before stage 11. Greedy output is
+// requests. --fanout-default on|off (RAGON_FANOUT_DEFAULT 1/0; default on, stage 11): with a drafter, above
+// 64 / --draft-block drafting requests (5 at 12) every one speculates with the gang block, --fanout-draft-block N
+// (RAGON_FANOUT_DRAFT_BLOCK; default the largest block that fits them all in one 64-row verify, serve/fanout.hpp;
+// 0 for --draft-block, at most --draft-block), and the plain threshold holds there only when --fanout-plain-above is
+// given; at fewer nothing changes. Off is the server before stage 11. Greedy output is
 // the same token for token either way.
 //
 // --graphs runs each speculative step's draft, verify and commit as captured CUDA graphs (M3); --pdl launches
@@ -158,10 +159,12 @@
 
 #include "core/engine.hpp"
 #include "serve/admission.hpp"
+#include "serve/arrival.hpp"
 #include "serve/api.hpp"
 #include "tokenizer/tokenizer.hpp"
 #include "serve/image_input.hpp"
 #include "serve/kv_policy.hpp"
+#include "serve/fanout.hpp"
 #include "serve/floor.hpp"
 #include "serve/pairing.hpp"
 #include "serve/step_trace.hpp"
@@ -506,7 +509,7 @@ class Scheduler {
         fanout_plain_explicit_(fanout_plain_explicit),
         fanout_wide_above_(fanout_wide_above),
         base_block_(ctx.engine->draft_block()),
-        wide_block_(fanout_wide_block > 0 ? fanout_wide_block : ctx.engine->draft_block()),
+        wide_block_(fanout_wide_block),
         decode_floor_(decode_floor),
         prefill_max_hold_(prefill_max_hold),
         floor_side_chunk_(floor_side_chunk),
@@ -930,11 +933,12 @@ class Scheduler {
     return decoding > fanout_plain_above_;
   }
   // The wide regime (BATCHING §5.8 stage 11, the default since 2026-11-08): above fanout_wide_above_ drafting requests
-  // (7; decoding, with a drafter for their sampling) every one of them speculates, gang-sized: the plain threshold no
-  // longer holds unless --fanout-plain-above was given, and the engine's draft block is the gang block (2: 32 requests
-  // x 2 rows fill a 64-row verify). At fewer the server is what it was (plain above 6, the global block, trees). A
-  // change of block drops the captured graphs (Engine::set_draft_block), so it waits while a side chunk is in flight
-  // and the regime with it. Called once a turn, before anything reads the block. --fanout-default off: never wide.
+  // (5 at --draft-block 12; decoding, with a drafter for their sampling) every one of them speculates, gang-sized: the
+  // plain threshold no longer holds unless --fanout-plain-above was given, and the engine's draft block is the gang
+  // block (serve/fanout.hpp: the largest that fits them all in one 64-row verify, 8 at 8 requests, 2 at 32). At fewer
+  // the server is what it was (the global block, trees). A change of block, at the regime's edge or when the count
+  // of drafting requests changes inside it, drops the captured graphs (Engine::set_draft_block), so it waits while a
+  // side chunk is in flight and the regime with it. Called once a turn, before anything reads the block. --fanout-default off: never wide.
   // eng-fanout-policy: while the requests speculate at the gang block, the engine holds the drafter-off guard
   // (Engine::set_fanout_wide, --draft-off-wide).
   void fanout_regime() {
@@ -944,7 +948,9 @@ class Scheduler {
     Engine& eng = *ctx_.engine;
     const bool before = wide_;
     wide_ = drafting > fanout_wide_above_;
-    const int block = wide_ && !fanout_plain() ? wide_block_ : base_block_;
+    const int block = !wide_ || fanout_plain() ? base_block_
+                      : wide_block_ > 0 ? wide_block_
+                                        : fanout_wide_block(drafting, base_block_, kernels::kMaxStreamRows);
     if (block != eng.draft_block()) {
       if (eng.side_busy())
         wide_ = before;
@@ -953,6 +959,17 @@ class Scheduler {
     }
     eng.set_fanout_wide(wide_ && !fanout_plain());
   }
+  // Arrivals read together (serve/arrival.hpp): the shortest waiting prefill runs ahead of the decode passes while
+  // every decoding request arrived with it and has not run a pass yet.
+  Running* arrival_prefill() const {
+    if (ctx_.engine->side_busy()) return nullptr;
+    std::vector<ArrivalSeat> seats;
+    seats.reserve(running_.size());
+    for (const auto& o : running_)
+      seats.push_back({o->prefilling, o->side_flight, prefill_left(*o), o->passes, o->job.received});
+    const int i = arrival_pick(seats);
+    return i < 0 ? nullptr : running_[i].get();
+  }
   // Fan-out's question prefills (BATCHING P4d): above --fanout-gang-above live requests (by default the plain
   // threshold), the short prefills waiting (at most a chunk left: a fork's question after a shared context) run ahead
   // of the decode passes, shortest first and alone on the main stream, so the forks start decoding together instead of
@@ -960,6 +977,7 @@ class Scheduler {
   // decode pass runs. None while a side chunk is in flight: the decoders go on beside it.
   static constexpr auto kGangHold = std::chrono::seconds(10);
   Running* gang_prefill() {
+    if (Running* p = arrival_prefill()) return p;
     if (fanout_gang_above_ <= 0 || static_cast<int>(running_.size()) <= fanout_gang_above_) return nullptr;
     Engine& eng = *ctx_.engine;
     int live = 0;
@@ -1724,7 +1742,8 @@ class Scheduler {
   int fanout_gang_above_;   // --fanout-gang-above: gang_prefill() and burst_more(), 0 for never, -1 as plain
   bool fanout_plain_explicit_;  // --fanout-plain-above was given: it holds in the wide regime too
   int fanout_wide_above_;       // the wide regime above this many drafting requests (fanout_regime()), 0 for never
-  int base_block_, wide_block_;  // the draft block below and in the wide regime (--draft-block, --fanout-draft-block)
+  int base_block_;  // the draft block below the wide regime (--draft-block)
+  int wide_block_;  // the wide regime's block if --fanout-draft-block gave one, else 0: fanout_wide_block()
   bool wide_ = false;            // this turn is in the wide regime (fanout_regime())
   bool gang_unit_ = false;     // this turn's unit is a gang_prefill()
   bool gang_holding_ = false;  // the decode passes are holding for short prefills, since gang_t0_
@@ -2506,10 +2525,6 @@ class Factory : public proxygen::RequestHandlerFactory {
 
 // Above this many decoding requests a server with a drafter stops speculating (BATCHING P4d, measured there).
 constexpr long kFanoutPlainAboveDrafting = 6;
-// The wide regime's defaults (BATCHING §5.8 stage 11): above this many drafting requests every one speculates with
-// the gang block, whatever the plain threshold says (--fanout-default off: never).
-constexpr int kFanoutWideAboveDrafting = 7;
-constexpr long kFanoutWideBlock = 2;
 
 int main(int argc, char** argv) try {
   std::string model_dir, host = "0.0.0.0", name;
@@ -2990,20 +3005,24 @@ int main(int argc, char** argv) try {
   // The fork prefills gang above the same count unless told otherwise (BATCHING §5.8: speculation under fan-out needs
   // the forks started together as much as plain steps do).
   if (fanout_gang_above < 0) fanout_gang_above = fanout_plain_above;
-  // The wide regime (BATCHING §5.8 stage 11): with a drafter and --fanout-default on, above 7 drafting requests every
-  // one speculates with the gang block (--fanout-draft-block, 2; 0 keeps --draft-block), unless --fanout-plain-above
-  // was given. The drafter's buffers are sized for --draft-block at start, so the gang block cannot exceed it.
-  if (fanout_draft_block < 0) fanout_draft_block = kFanoutWideBlock;
+  // The wide regime (BATCHING §5.8 stage 11, serve/fanout.hpp): with a drafter and --fanout-default on, above
+  // 64 / --draft-block drafting requests every one speculates with the gang block, unless --fanout-plain-above was
+  // given. The gang block fills one 64-row verify (fanout_wide_block) unless --fanout-draft-block fixes it (0 keeps
+  // --draft-block). The drafter's buffers are sized for --draft-block at start, so the gang block cannot exceed it.
   if (fanout_draft_block == 0) fanout_draft_block = draft_block;
-  if (fanout_draft_block < 2 || fanout_draft_block > draft_block) {
+  if (fanout_draft_block >= 0 && (fanout_draft_block < 2 || fanout_draft_block > draft_block)) {
     std::cerr << "--fanout-draft-block must be 0 or in [2, --draft-block]\n";
     return 2;
   }
-  const int wide_above = fanout_default && !draft_dir.empty() ? kFanoutWideAboveDrafting : 0;
+  const int wide_above = fanout_default && !draft_dir.empty()
+                             ? ragon::serve::fanout_wide_above(draft_block, ragon::kernels::kMaxStreamRows)
+                             : 0;
+  if (fanout_draft_block < 0) fanout_draft_block = 0;  // the Scheduler's 0: fanout_wide_block, rows / drafting
   if (wide_above > 0)
-    std::fprintf(stderr, "fanout: plain above %ld decoding%s, gang above %ld; above %d drafting: draft block %ld%s\n",
+    std::fprintf(stderr, "fanout: plain above %ld decoding%s, gang above %ld; above %d drafting: draft block %s%s\n",
                  fanout_plain_above, plain_explicit ? "" : " up to the wide regime", fanout_gang_above, wide_above,
-                 fanout_draft_block, plain_explicit ? "" : ", never plain");
+                 fanout_draft_block > 0 ? std::to_string(fanout_draft_block).c_str() : "64 / drafting (2 at 32)",
+                 plain_explicit ? "" : ", never plain");
   else
     std::fprintf(stderr, "fanout: plain above %ld decoding, gang above %ld; no wide regime\n", fanout_plain_above,
                  fanout_gang_above);
