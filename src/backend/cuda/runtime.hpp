@@ -62,7 +62,12 @@ inline constexpr Error (&memcpy_sync)(void*, const void*, size_t, CopyKind) = cu
 inline constexpr Error (&memcpy_async)(void*, const void*, size_t, CopyKind, Stream) = cudaMemcpyAsync;
 inline constexpr Error (&memcpy_2d_async)(void*, size_t, const void*, size_t, size_t, size_t, CopyKind,
                                           Stream) = cudaMemcpy2DAsync;
-inline constexpr Error (&memset_sync)(void*, int, size_t) = cudaMemset;
+// A fill done when it returns: cudaMemset on device memory returns before the fill ends and orders only the legacy
+// stream, which the engine's non-blocking streams do not wait for (tests/memset_order_tests.cu).
+inline Error memset_sync(void* p, int v, size_t bytes) {
+  const Error e = cudaMemsetAsync(p, v, bytes, 0);
+  return e == cudaSuccess ? cudaStreamSynchronize(0) : e;
+}
 inline constexpr Error (&memset_async)(void*, int, size_t, Stream) = cudaMemsetAsync;
 inline Error copy_d2d_async(void* dst, const void* src, size_t bytes, Stream s) {
   return cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, s);
