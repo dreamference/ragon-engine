@@ -30,10 +30,13 @@
 #import <Foundation/Foundation.h>
 
 #include <arpa/inet.h>
+#include <dirent.h>
+#include <mach-o/dyld.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <signal.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -60,6 +63,7 @@
 #include "core/sampling.hpp"
 #include "core/session_start.hpp"
 #include "serve/api.hpp"
+#include "serve/session_store.hpp"
 #include "tokenizer/tokenizer.hpp"
 
 using ragon::SamplingParams;
@@ -233,7 +237,7 @@ class Engine {
     sl_.resize(size_t(std::max(1, m.slots())));
     for (Slot& s : sl_)
       s.snap_pos.assign(size_t(m.snaps()), -1), s.snap_used.assign(size_t(m.snaps()), 0),
-          s.snap_full.assign(size_t(m.snaps()), 0);
+          s.snap_full.assign(size_t(m.snaps()), 0), s.snap_disk.assign(size_t(m.snaps()), 0);
     stop_ids_ = m.eos_ids;
     if (sp.im_end >= 0 && std::find(stop_ids_.begin(), stop_ids_.end(), sp.im_end) == stop_ids_.end())
       stop_ids_.push_back(sp.im_end);
@@ -244,6 +248,18 @@ class Engine {
     for (size_t i = 0; i < sl_.size(); ++i) workers_.emplace_back([this] { loop(); });
   }
   int max_context() const { return max_ctx_; }
+  // --reopen DIR: the drive tier (serve/session_store.hpp), set before the first request.
+  void attach_store(std::unique_ptr<ragon::SessionStore> s) { store_ = std::move(s); }
+  // At SIGTERM/SIGINT: every kept conversation not yet on the drive goes there, between the steps of running ones.
+  void flush_to_drive() {
+    take();
+    const double t0 = now_s();
+    int n = 0;
+    for (size_t s = 0; s < sl_.size(); ++s)
+      for (size_t k = 0; k < sl_[s].snap_pos.size(); ++k) n += to_drive(int(s), int(k));
+    std::fprintf(stderr, "reopen: %d conversation%s saved at exit in %.1f s\n", n, n == 1 ? "" : "s", now_s() - t0);
+    std::fflush(stderr);
+  }
   void submit(std::shared_ptr<Job> j) {
     {
       std::lock_guard<std::mutex> l(mu_);
@@ -269,7 +285,7 @@ class Engine {
           run(*j, slot);
         } catch (const std::exception& e) {
           m_.spec_drop();
-          if (slot >= 0) forget(slot, 0);  // the slot's sequence is unknown now
+          if (slot >= 0) forget(slot, 0, false);  // the slot's sequence is unknown now: nothing of it is saved
           std::fprintf(stderr, "request failed: %s\n", e.what());
           j->sink.error(e.what(), "server_error");
         }
@@ -323,10 +339,18 @@ class Engine {
       view[s] = ragon::StartSlot{&sl_[s].fed, &sl_[s].snap_pos, &sl_[s].snap_full, busy_[s] != 0};
     const ragon::Start st = ragon::session_start(ids, view, reopen_);
     const int bs = st.slot, bk = st.snap;  // slot, snapshot (-1: the slot's sequence itself)
-    const size_t reuse = st.reuse;
-    const bool again = reuse == size_t(P);  // the whole prompt is kept: nothing to read
+    size_t reuse = st.reuse;
+    // The drive (--reopen DIR): a saved conversation that is the head of the prompt is read from the drive when it
+    // keeps at least 64 + pos/64 tokens more than the slots do (a re-read of 64 tokens costs about what reading
+    // the state does, and the drive read grows with the length: 0.1 s for 2K, about 1 s for 100K on an M5).
+    ragon::SessionStore::Found df;
+    if (store_) {
+      df = store_->find(ids, reuse + 64);
+      if (!df.name.empty() && df.pos - reuse < 64 + df.pos / 64) df = {};
+    }
+    const bool drive = !df.name.empty();
     int ts = bs;  // the slot that runs the request
-    if (bs < 0 || bk >= 0) {  // a new sequence or a snapshot: an empty free slot, else the free one used longest ago
+    if (bs < 0 || bk >= 0 || drive) {  // a new sequence or a snapshot: an empty free slot, else the free one used longest ago
       ts = -1;
       for (size_t s = 0; s < sl_.size() && ts < 0; ++s)
         if (!busy_[s] && sl_[s].fed.empty() &&
@@ -337,7 +361,7 @@ class Engine {
           if (!busy_[s] && (ts < 0 || sl_[s].used < sl_[size_t(ts)].used)) ts = int(s);
     }
     if (ts < 0) throw std::logic_error("no free session slot");  // one worker a slot: cannot happen
-    if (bs >= 0 && bk < 0 && ts != bs) throw std::logic_error("extend outside the slot");
+    if (bs >= 0 && bk < 0 && ts != bs && !drive) throw std::logic_error("extend outside the slot");
     run_slot = ts;
     busy_[size_t(ts)] = 1;
     cs_ = ts;
@@ -347,21 +371,33 @@ class Engine {
     std::vector<uint32_t>& fed_ = slot.fed;
     const char* how = "new";
     double copy_s = 0;
-    if (bs >= 0 && bk < 0) {
+    if (drive) {
+      const double tc = now_s();
+      forget(ts, 0);
+      const std::string why = from_drive(ts, df, ids);
+      if (why.empty()) {
+        how = "drive";
+        reuse = df.pos;
+      } else {
+        std::fprintf(stderr, "reopen: the drive's copy of %zu tokens refused (%s): read again\n", df.pos, why.c_str());
+        reuse = 0;
+      }
+      copy_s = now_s() - tc;
+    } else if (bs >= 0 && bk < 0) {
       how = "extend";
       forget(ts, int(reuse));
       if (m_.snaps() > 0) save_snap(int(reuse));
     } else if (bs >= 0) {
       const double tc = now_s();
       if (ts != bs) {
-        how = again ? "reopen fork" : "fork";
+        how = reuse == size_t(P) ? "reopen fork" : "fork";
         forget(ts, 0);
         m_.copy_kv(bs, int(reuse));
       } else {
-        how = again ? "reopen" : "restore";
+        how = reuse == size_t(P) ? "reopen" : "restore";
         forget(ts, int(reuse));
       }
-      m_.snap_load(bs, bk, again);
+      m_.snap_load(bs, bk, reuse == size_t(P));
       sl_[size_t(bs)].snap_used[size_t(bk)] = ++tick_;
       copy_s = now_s() - tc;
     } else {
@@ -664,17 +700,22 @@ class Engine {
     std::vector<int> snap_pos;
     std::vector<long> snap_used;
     std::vector<char> snap_full;
+    std::vector<char> snap_disk;  // on the drive already (or not to be saved)
     long used = 0;
   };
   std::vector<Slot> sl_;
   int cs_ = 0;  // the slot of the running request
   long tick_ = 0;
-  // Slot s writes from position from on: its snapshots past from no longer hold (from 0: none does).
-  void forget(int s, int from) {
+  // Slot s writes from position from on: its snapshots past from no longer hold (from 0: none does). keep: the
+  // drive tier saves those of them it keeps first.
+  void forget(int s, int from, bool keep = true) {
     Slot& sl = sl_[size_t(s)];
+    for (size_t k = 0; k < sl.snap_pos.size(); ++k)
+      if (sl.snap_pos[k] >= 0 && (sl.snap_pos[k] > from || from == 0)) {
+        if (keep) to_drive(s, int(k));
+        sl.snap_pos[k] = -1;
+      }
     if (from == 0) sl.fed.clear();
-    for (int& p : sl.snap_pos)
-      if (p > from || from == 0) p = -1;
   }
   // The current slot's state at pos into a free snapshot, else the one used longest ago. full: the model's logits
   // are pos's row (a prompt was just read up to pos); a snapshot already at pos without them is taken again.
@@ -691,10 +732,68 @@ class Engine {
       const long u = sl.snap_pos[i] < 0 ? -1 : sl.snap_used[i];
       if (u < best) best = u, k = i;
     }
+    if (sl.snap_pos[k] >= 0 && sl.snap_pos[k] != pos) to_drive(cs_, int(k));  // the snapshot it replaces
     m_.snap_save(int(k), full);
     sl.snap_pos[k] = pos;
     sl.snap_used[k] = ++tick_;
     sl.snap_full[k] = full;
+    sl.snap_disk[k] = 0;
+  }
+  // The drive tier (--reopen DIR). The fixed rule: a conversation is written when the server is about to drop it
+  // (its slot or snapshot reused, or the server stopping), never while it is in use and never twice; only snapshots
+  // with their logits row (a whole prompt read) of at least kDriveMin tokens. Writing costs the request that evicts
+  // it about 0.5 s for 32K on an M5; a conversation that is never evicted is never written.
+  static constexpr int kDriveMin = 1024;  // below it the 230 MiB of state outweighs the KV rows; a re-read is < 3 s
+  std::unique_ptr<ragon::SessionStore> store_;
+  // The KV rows [0, rows) of slot s as the store's pieces: each layer's whole span, sliced by rows.
+  static std::function<std::vector<ragon::IoSpan>(size_t, size_t)> kv_pieces(std::vector<Model::Bytes> whole,
+                                                                             size_t rows) {
+    return [whole = std::move(whole), rows](size_t r0, size_t n) {
+      std::vector<ragon::IoSpan> v;
+      for (const Model::Bytes& b : whole) v.push_back({b.p + r0 * (b.n / rows), n * (b.n / rows)});
+      return v;
+    };
+  }
+  // Snapshot k of slot s to the drive if the rule says so; 1 if it was written.
+  int to_drive(int s, int k) {
+    Slot& sl = sl_[size_t(s)];
+    const int p = sl.snap_pos[size_t(k)];
+    if (!store_ || p < kDriveMin || !sl.snap_full[size_t(k)] || sl.snap_disk[size_t(k)] || size_t(p) > sl.fed.size())
+      return 0;
+    sl.snap_disk[size_t(k)] = 1;
+    if (store_->has(sl.fed.data(), size_t(p))) return 0;
+    ragon::StoreIo io;
+    io.kv = kv_pieces(m_.kv_bytes(s, 0, p), size_t(p));
+    for (const Model::Bytes& b : m_.snap_state(s, k, false)) io.state.push_back({b.p, b.n});
+    io.scalars = m_.snap_scalars(s, k);
+    ragon::SessionStore::Stats st;
+    const std::string why = store_->save(sl.fed.data(), size_t(p), io, &st);
+    if (!why.empty()) {
+      std::fprintf(stderr, "reopen: %d tokens not saved to the drive: %s\n", p, why.c_str());
+      return 0;
+    }
+    std::fprintf(stderr, "reopen: %d tokens saved to the drive in %.3f s (%.0f MiB written, %d blocks shared; %.1f of "
+                 "%.1f GiB used)\n", p, st.seconds, double(st.bytes) / (1 << 20), st.blocks_shared,
+                 double(store_->bytes()) / (1 << 30), double(store_->quota()) / (1 << 30));
+    return 1;
+  }
+  // Record f into slot ts (empty, current) as its snapshot 0, then that snapshot restored: the state after f.pos
+  // tokens, logits included. "" or why it was refused (the slot is empty then).
+  std::string from_drive(int ts, const ragon::SessionStore::Found& f, const std::vector<uint32_t>& ids) {
+    Slot& sl = sl_[size_t(ts)];
+    if (sl.snap_pos.empty()) return "no snapshots";
+    ragon::StoreIo io;
+    io.kv = kv_pieces(m_.kv_bytes(ts, 0, int(f.pos)), f.pos);
+    for (const Model::Bytes& b : m_.snap_state(ts, 0, true)) io.state.push_back({b.p, b.n});
+    ragon::SessionStore::Stats st;
+    const std::string why = store_->load(f.name, ids, io, &st);
+    if (!why.empty()) return why;
+    m_.snap_set_scalars(ts, 0, io.scalars);
+    m_.snap_load(ts, 0, true);
+    sl.snap_pos[0] = int(f.pos), sl.snap_full[0] = 1, sl.snap_disk[0] = 1, sl.snap_used[0] = ++tick_;
+    std::fprintf(stderr, "reopen: %zu tokens read from the drive in %.3f s (%.0f MiB)\n", f.pos, st.seconds,
+                 double(st.bytes) / (1 << 20));
+    return "";
   }
   static std::string copy_note(double s) {
     if (s <= 0) return "";
@@ -1009,13 +1108,43 @@ int usage() {
                "usage: ragon-serve --model DIR [--host 127.0.0.1] [--port 8000] [--served-model-name NAME] "
                "[--max-context N] [--chunk C] [--keepalive-seconds N] [--repetition-detection P,p,R,K|off] "
                "[--repetition-report incomplete|completed] [--api-key KEY] [--pretokenizer production|checkpoint] "
-               "[--draft DIR [--spec-block N] [--sparse-head-dir DIR]] [--sessions N] [--reopen off|memory]\n");
+               "[--draft DIR [--spec-block N] [--sparse-head-dir DIR]] [--sessions N] [--reopen off|memory|DIR]\n");
   return 2;
 }
 
 }  // namespace
 
-int main(int argc, char** argv) {
+// The drive tier's namespace: what changes the saved bytes. The model, drafter and sparse-head files (name, size,
+// modification time), this executable, the chunk and every RAGON_ setting; another value of any of them starts an
+// empty store (the old one is deleted), so a saved state is never read by a build or a model that did not write it.
+static uint64_t store_namespace(const std::vector<std::string>& dirs, int chunk, char** envp) {
+  std::vector<std::string> parts{"chunk=" + std::to_string(chunk)};
+  auto file = [&](const std::string& f) {
+    struct stat sb{};
+    if (stat(f.c_str(), &sb) == 0 && S_ISREG(sb.st_mode))
+      parts.push_back(f + ":" + std::to_string(sb.st_size) + ":" + std::to_string(sb.st_mtimespec.tv_sec) + "." +
+                      std::to_string(sb.st_mtimespec.tv_nsec));
+  };
+  for (const std::string& d : dirs)
+    if (DIR* dp = opendir(d.c_str())) {
+      while (dirent* e = readdir(dp)) file(d + "/" + e->d_name);
+      closedir(dp);
+    }
+  char exe[4096];
+  uint32_t n = sizeof exe;
+  if (_NSGetExecutablePath(exe, &n) == 0) file(exe);
+  for (char** e = envp; *e; ++e)
+    if (!std::strncmp(*e, "RAGON_", 6) && std::strncmp(*e, "RAGON_API_KEY=", 14)) parts.push_back(*e);
+  std::sort(parts.begin(), parts.end());
+  uint64_t h = 0x52474e5345535331ull;  // the namespace format, version 1
+  for (const std::string& x : parts) {
+    std::vector<uint32_t> v(x.begin(), x.end());
+    h = ragon::ids_hash(v.data(), v.size(), h);
+  }
+  return h;
+}
+
+int main(int argc, char** argv, char** envp) {
   @autoreleasepool {
     std::string model_dir, host = "127.0.0.1", name, pretokenizer = "production", repetition_arg, report = "incomplete";
     std::string api_key = std::getenv("RAGON_API_KEY") ? std::getenv("RAGON_API_KEY") : "";
@@ -1049,11 +1178,18 @@ int main(int argc, char** argv) {
       else return usage();
     }
     if (model_dir.empty() || max_ctx < 2 || chunk < 1 || sessions < 1 || sessions > 16 || (report != "incomplete" && report != "completed") ||
-        (pretokenizer != "production" && pretokenizer != "checkpoint") || (reopen != "off" && reopen != "memory"))
+        (pretokenizer != "production" && pretokenizer != "checkpoint") || reopen.empty())
       return usage();
     while (model_dir.size() > 1 && model_dir.back() == '/') model_dir.pop_back();
     if (name.empty()) name = model_dir.substr(model_dir.find_last_of('/') + 1);
     if (const char* k = std::getenv("RAGON_KEEPALIVE_SECONDS")) keepalive_s = std::atoi(k);
+    // --reopen DIR: SIGTERM and SIGINT are taken by one thread (below) that saves the kept conversations first;
+    // blocked here, before any thread starts, so every thread inherits the mask.
+    const bool drive = reopen != "off" && reopen != "memory";
+    sigset_t stop_sigs;
+    sigemptyset(&stop_sigs);
+    sigaddset(&stop_sigs, SIGTERM), sigaddset(&stop_sigs, SIGINT);
+    if (drive) pthread_sigmask(SIG_BLOCK, &stop_sigs, nullptr);
 
     Server S;
     S.model_name = name;
@@ -1109,8 +1245,42 @@ int main(int argc, char** argv) {
     // (its logits row kept with it, 0.95 MiB a snapshot) and reads nothing.
     if (reopen != "off" && snaps == 0) std::fprintf(stderr, "metal serve: --reopen needs snapshots, off\n");
     Engine engine(m, tok, sp, max_ctx, chunk, ignore_eos, spec_block, reopen != "off" && snaps > 0);
-    std::fprintf(stderr, "metal serve: reopen %s\n", reopen != "off" && snaps > 0 ? reopen.c_str() : "off");
+    std::fprintf(stderr, "metal serve: reopen %s\n", reopen == "off" || snaps == 0 ? "off" : drive ? "memory and drive" : "memory");
     S.engine = &engine;
+    if (drive && snaps > 0) {
+      ragon::SessionStore::Options o;
+      o.dir = reopen;
+      std::vector<std::string> dirs{model_dir};
+      if (!draft_dir.empty()) dirs.push_back(draft_dir), dirs.push_back(sparse_head_dir.empty() ? draft_dir + "/sparse-head" : sparse_head_dir);
+      o.ns = store_namespace(dirs, chunk, envp);
+      o.row_bytes = m.kv_row_bytes();
+      o.state_bytes = m.snap_state_bytes();
+      auto st = std::make_unique<ragon::SessionStore>(o);
+      std::fprintf(stderr, "metal serve: reopen drive %s: %zu conversations, %.1f of %.1f GiB (%s)\n", st->path().c_str(),
+                   st->records(), double(st->bytes()) / (1 << 30), double(st->quota()) / (1 << 30), st->scan_note.c_str());
+      engine.attach_store(std::move(st));
+      // SIGTERM/SIGINT: save, then exit 0; a second signal or 30 s without the save done exits 1 at once.
+      std::thread([stop_sigs, &engine] {
+        int sig = 0;
+        sigwait(&stop_sigs, &sig);
+        std::fprintf(stderr, "metal serve: signal %d: saving the kept conversations\n", sig);
+        std::fflush(stderr);
+        std::thread([stop_sigs] {
+          int again = 0;
+          std::thread([] {
+            std::this_thread::sleep_for(std::chrono::seconds(30));
+            std::fprintf(stderr, "metal serve: the save at exit took over 30 s: stopped\n");
+            _exit(1);
+          }).detach();
+          sigwait(&stop_sigs, &again);
+          _exit(1);
+        }).detach();
+        engine.flush_to_drive();
+        _exit(0);
+      }).detach();
+    } else if (drive) {
+      pthread_sigmask(SIG_UNBLOCK, &stop_sigs, nullptr);
+    }
 
     signal(SIGPIPE, SIG_IGN);
     const int ls = ::socket(AF_INET, SOCK_STREAM, 0);

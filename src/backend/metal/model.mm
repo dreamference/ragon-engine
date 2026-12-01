@@ -1963,4 +1963,74 @@ void Model::snap_load(int src, int k, bool logits) {
   }
 }
 
+std::vector<Model::Bytes> Model::kv_bytes(int s, int row0, int rows) {
+  if (s < 0 || s >= slots() || row0 < 0 || rows < 0 || row0 + rows > max_ctx_) fail("kv_bytes: bad slot or rows");
+  q_->sync();
+  const Slot& S = slots_[size_t(s)];
+  const size_t kvr = size_t(KV_) * D_ * (kv8_ ? 1 : 2), sr = size_t(KV_) * 4;
+  std::vector<Bytes> v;
+  for (size_t i = 0; i < layers_.size(); ++i) {
+    if (!layers_[i].attn) continue;
+    v.push_back({S.kc[i].host<uint8_t>() + row0 * kvr, rows * kvr});
+    v.push_back({S.vc[i].host<uint8_t>() + row0 * kvr, rows * kvr});
+    if (kv8_) {
+      v.push_back({S.ks[i].host<uint8_t>() + row0 * sr, rows * sr});
+      v.push_back({S.vs[i].host<uint8_t>() + row0 * sr, rows * sr});
+    }
+  }
+  return v;
+}
+
+size_t Model::kv_row_bytes() const {
+  size_t n = 0;
+  for (const Layer& L : layers_)
+    if (L.attn) n += 2 * size_t(KV_) * D_ * (kv8_ ? 1 : 2) + (kv8_ ? 2 * size_t(KV_) * 4 : 0);
+  return n;
+}
+
+size_t Model::snap_state_bytes() const {
+  size_t g = 0;
+  for (const Layer& L : layers_)
+    if (!L.attn) g += conv_bytes(L) + size_t(Hv_) * Dv_ * Dk_ * 4;
+  return g + dl_.size() * 2 * size_t(ring_) * dKV_ * 128 * 4 + (sh_on_ ? size_t(V_) : 0) + size_t(V_) * 4 +
+         size_t(sh_W_);
+}
+
+std::vector<Model::Bytes> Model::snap_state(int s, int k, bool make) {
+  if (s < 0 || s >= slots() || k < 0 || k >= nsnap_) fail("snap_state: no such snapshot");
+  q_->sync();
+  Snap& P = slots_[size_t(s)].snaps[size_t(k)];
+  size_t g = 0;
+  for (const Layer& L : layers_)
+    if (!L.attn) g += conv_bytes(L) + size_t(Hv_) * Dv_ * Dk_ * 4;
+  const size_t rb = dl_.size() * 2 * size_t(ring_) * dKV_ * 128 * 4;
+  if (make) {
+    if (P.gdn.empty()) P.gdn = q_->alloc(g);
+    if (rb && P.ring.empty()) P.ring = q_->alloc(rb);
+    P.mask.resize(sh_on_ ? size_t(V_) : 0);
+    P.logits.resize(size_t(V_));
+    P.sh.win.resize(size_t(sh_W_));
+  }
+  if (P.gdn.empty() || P.logits.size() != size_t(V_) || P.sh.win.size() != size_t(sh_W_))
+    fail("snap_state: the snapshot kept no logits");
+  std::vector<Bytes> v{{P.gdn.host<uint8_t>(), g}};
+  if (rb) v.push_back({P.ring.host<uint8_t>(), rb});
+  if (sh_on_) v.push_back({P.mask.data(), P.mask.size()});
+  v.push_back({reinterpret_cast<uint8_t*>(P.logits.data()), P.logits.size() * 4});
+  v.push_back({P.sh.win.data(), P.sh.win.size()});
+  return v;
+}
+
+std::array<int32_t, 8> Model::snap_scalars(int s, int k) const {
+  if (s < 0 || s >= slots() || k < 0 || k >= nsnap_) fail("snap_scalars: no such snapshot");
+  const ShHost& h = slots_[size_t(s)].snaps[size_t(k)].sh;
+  return {h.ctx, h.n, h.wpos, h.wn, h.novel, h.full ? 1 : 0, 0, 0};
+}
+
+void Model::snap_set_scalars(int s, int k, const std::array<int32_t, 8>& v) {
+  if (s < 0 || s >= slots() || k < 0 || k >= nsnap_) fail("snap_set_scalars: no such snapshot");
+  ShHost& h = slots_[size_t(s)].snaps[size_t(k)].sh;
+  h.ctx = v[0], h.n = v[1], h.wpos = v[2], h.wn = v[3], h.novel = v[4], h.full = v[5] != 0;
+}
+
 }  // namespace ragon::metal
