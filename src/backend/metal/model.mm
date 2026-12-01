@@ -5,6 +5,7 @@
 #include "core/accept.hpp"
 
 #include <fcntl.h>
+#include <mach/mach.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -95,6 +96,21 @@ void Checkpoint::open(Queue& q, const std::string& dir) {
       if (!s.buf) fail("buffer for " + s.path);
     }
     mapped_ += s.size;
+  }
+}
+
+void Checkpoint::mem_log() const {
+  const size_t page = size_t(getpagesize());
+  for (const Shard& s : shards_) {
+    if (!s.base) continue;
+    const size_t len = (s.size + page - 1) / page * page;
+    std::vector<char> v(len / page);
+    size_t in = 0;
+    if (mincore((caddr_t)s.base, len, v.data()) == 0)
+      for (char c : v) in += (c & MINCORE_INCORE) != 0;
+    const size_t sl = s.path.rfind('/');
+    std::fprintf(stderr, "  %s: %.2f GiB mapped, %.2f GiB in memory, %s\n", s.path.substr(sl + 1).c_str(),
+                 double(s.size) / (1 << 30), double(in * page) / (1 << 30), s.buf ? "wrapped whole" : "not wrapped");
   }
 }
 
@@ -399,6 +415,17 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk) {
       sn[size_t(p) * hr + i] = float(std::sin(ang));
     }
   self_check();
+}
+
+void Model::mem_log(const char* when) const {
+  task_vm_info_data_t vi{};
+  mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+  task_info(mach_task_self(), TASK_VM_INFO, task_info_t(&vi), &n);
+  std::fprintf(stderr, "metal memory (%s): device allocated %.2f GiB, process footprint %.2f GiB; checkpoints:\n", when,
+               double([q_->dev currentAllocatedSize]) / (1 << 30), double(vi.phys_footprint) / (1 << 30));
+  ck_.mem_log();
+  dck_.mem_log();
+  shck_.mem_log();
 }
 
 void Model::self_check() {

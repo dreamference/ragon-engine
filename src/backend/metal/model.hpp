@@ -30,6 +30,7 @@ class Checkpoint {
   View f32(const std::string& name);       // a small tensor converted to f32 on the host
   float scalar(const std::string& name);
   size_t mapped_bytes() const { return mapped_; }
+  void mem_log() const;  // each shard: mapped size, bytes in memory now (mincore), how it is wrapped
 
  private:
   struct Shard {
@@ -85,6 +86,8 @@ class Model {
   // verify rows at 9 and 4 tokens, one decode token, and a 10-token sequence from position 0), twice; stops the
   // process when a logit is not finite or the two runs differ in any bit (a kernel this GPU does not run right).
   void self_check();
+  // RAGON_METAL_MEMLOG=1: the device's allocated bytes, the process footprint and each checkpoint file's residency.
+  void mem_log(const char* when) const;
   void reset();  // a new sequence: zero the recurrent and conv states (the KV cache is overwritten by position)
   // Runs T <= chunk tokens at positions pos0.. and leaves logits for the last row (all rows if all_logits) in
   // logits(). With dump set, syncs at each check point and hands the buffer to it.
