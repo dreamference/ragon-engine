@@ -1222,8 +1222,11 @@ int main(int argc, char** argv) {
     if (joint_check) {
       // Fan-out's joint question prefill (BATCHING P4d): N forks of one prompt, each with a question of its own, the
       // questions prefilled one by one (prefill_chunk) against together (prefill_joint). Each question's logits, the state
-      // and drafter context it leaves, and every greedy step after it must be the same bit for bit. Two sets: short
-      // questions that fit one pass, and long ones that take several.
+      // and drafter context it leaves, and every greedy step after it must be the same bit for bit. Three sets: short
+      // questions that fit one pass, long ones that take several, and short ones after a parent that went on past the
+      // shared prefix (as a true fork's siblings: each resumes at an earlier state and crosses the branch point, a chunk
+      // bound, so its question takes two joint passes and the checkpoint there is saved from a joint pass). In the last
+      // set a later request with the same prefix, in a fresh session, resumes from the store and must match too.
       const int n = engine.sessions();
       if (n < 2 || prompts.empty()) throw std::runtime_error("--joint-check needs --sessions 2 and a prompt");
       auto digest = [](const std::vector<float>& l) {
@@ -1242,11 +1245,18 @@ int main(int argc, char** argv) {
         std::vector<uint64_t> first, hash, draft;
         std::vector<std::vector<uint64_t>> steps;
         std::vector<Result> results;
-        int joint = 0;
+        int joint = 0, passes = 0, crossed = 0, late_resume = -1;
+        uint64_t late_first = 0, late_hash = 0;
         double seconds = 0;
       };
       bool failed = false;
-      for (const bool long_q : {false, true}) {
+      for (const int set : {0, 1, 2}) {
+        const bool long_q = set == 1, branch = set == 2;
+        std::vector<int> parent = prefix, late = prefix;  // the branch set's parent goes on past the prefix
+        if (branch) {
+          parent.insert(parent.end(), prefix.begin() + 7, prefix.begin() + 7 + 45);
+          late.insert(late.end(), prefix.begin() + 301, prefix.begin() + 301 + 23);
+        }
         std::vector<std::vector<int>> prompt(n);
         for (int i = 0; i < n; ++i) {
           static const int qlen = [] {
@@ -1265,7 +1275,7 @@ int main(int argc, char** argv) {
           std::vector<Seq> seqs(n);
           engine.reset_all();
           activate(0, "", true);
-          engine.prefill(prefix, nullptr, true, nullptr);
+          engine.prefill(parent, nullptr, true, nullptr);
           for (int i = 1; i < n; ++i) {
             activate(i, "", true);
             engine.fork_session(0);
@@ -1296,12 +1306,35 @@ int main(int argc, char** argv) {
             }
             take(i);
           }
-          if (!together.empty()) {
-            const std::vector<std::exception_ptr> errs = engine.prefill_joint(together);
-            for (size_t k = 0; k < together.size(); ++k) {
+          // Joint: each pass runs every open cursor's next chunk; one that stopped at a bound takes the next pass.
+          std::vector<int> open = idx;
+          while (!open.empty()) {
+            std::vector<ragon::Engine::PrefillCursor*> pc;
+            std::vector<int> pi;
+            for (int i : open) {
+              if (engine.joint_eligible(curs[i])) {
+                pc.push_back(&curs[i]);
+                pi.push_back(i);
+                continue;
+              }
+              activate(i, "", false);
+              while (!engine.prefill_chunk(curs[i])) {
+              }
+              take(i);
+            }
+            open.clear();
+            if (pc.empty()) break;
+            const std::vector<std::exception_ptr> errs = engine.prefill_joint(pc);
+            ++a.passes;
+            for (size_t k = 0; k < pc.size(); ++k) {
               if (errs[k]) std::rethrow_exception(errs[k]);
+              if (!curs[pi[k]].done()) {
+                if (a.passes == 1) ++a.crossed;
+                open.push_back(pi[k]);
+                continue;
+              }
               engine.joint_select(static_cast<int>(k));
-              take(idx[k]);
+              take(pi[k]);
             }
           }
           a.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -1341,13 +1374,35 @@ int main(int argc, char** argv) {
             }
           }
           for (int i = 0; i < n; ++i) a.results.push_back(result_of(seqs[i]));
+          if (branch) {  // a later request in a fresh session: resumes from what the forks' chunks left in the store
+            activate(0, "", true);
+            ragon::Engine::PrefillCursor c = engine.begin_prefill(late, false, nullptr);
+            a.late_resume = c.next;
+            while (!engine.prefill_chunk(c)) {
+            }
+            a.late_first = digest(engine.logits());
+            a.late_hash = engine.state_hash();
+          }
           return a;
         };
         const Arm serial = arm(false), joint = arm(true);
         size_t rows = 0;
         for (int i = 0; i < n; ++i) rows += prompt[i].size() - prefix.size();
-        std::printf("joint %s questions (%zu rows): %d sequences, %d joint; serial %.3f s, joint %.3f s\n",
-                    long_q ? "long" : "short", rows, n, joint.joint, serial.seconds, joint.seconds);
+        std::printf("joint %s questions (%zu rows): %d sequences, %d joint in %d passes, %d past a bound; serial %.3f s, "
+                    "joint %.3f s\n",
+                    branch ? "branch" : long_q ? "long" : "short", rows, n, joint.joint, joint.passes, joint.crossed,
+                    serial.seconds, joint.seconds);
+        if (branch) {
+          const bool same = serial.late_first == joint.late_first && serial.late_hash == joint.late_hash &&
+                            serial.late_resume == joint.late_resume;
+          std::printf("  later request resumed at %d (serial %d) of %zu: %s\n", joint.late_resume, serial.late_resume,
+                      late.size(), same ? "same" : "DIFFERS");
+          if (!same) failed = true;
+          if (joint.crossed == 0) {
+            failed = true;
+            std::printf("  no question crossed a bound in a joint pass\n");
+          }
+        }
         if (joint.joint < n / 2) {
           failed = true;
           std::printf("  only %d of %d questions took the joint pass\n", joint.joint, n);

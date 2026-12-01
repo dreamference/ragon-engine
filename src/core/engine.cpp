@@ -1666,7 +1666,7 @@ void Engine::forward_rows(const int* ids, int M, Pass pass, int keep_at, std::sp
   join_commit();  // a no-op inside a verify's capture: speculate joins before the verify
   const ModelConfig& c = model_->config();
   const bool rows = M <= kernels::kMaxStreamRows, verify = pass == Pass::Verify;
-  // A joint prefill (prefill_joint): several sequences' last prompt chunks, each through exactly the kernels its own
+  // A joint prefill (prefill_joint): several sequences' next prompt chunks, each through exactly the kernels its own
   // prefill_chunk runs; the row-wise work takes all rows at once, the state and attention go sequence by sequence.
   const bool joint_prefill = segs.size() > 1 && pass == Pass::Prefill;
   if (segs.empty() || (segs.size() > 1 && !verify && !joint_prefill))
@@ -2727,19 +2727,37 @@ bool Engine::prefill_chunk(PrefillCursor& cur, int max_tokens) {
   return chunk_end(cur, run);
 }
 
-bool Engine::joint_eligible(const PrefillCursor& cur) const {
-  if (cur.done() || cur.has_images() || prefill_bf16_) return false;
+bool Engine::joint_eligible(const PrefillCursor& cur) const { return joint_chunk_end(cur) > 0; }
+
+int Engine::joint_chunk_end(const PrefillCursor& cur) const {
+  if (cur.done() || cur.has_images() || prefill_bf16_) return -1;
   if (cur.session < 0 || cur.session >= static_cast<int>(sessions_.size()) || sessions_[cur.session].lora_slot >= 0)
-    return false;
-  // The last chunk, whole: what chunk_begin would run with no token limit, with no checkpoint inside it.
+    return -1;
+  // The next chunk: what chunk_begin would run with no token limit, cut at the first chunk bound and at the first soft
+  // point inside it (a branch point, a message end). A joint pass captures no soft state (the in-pass capture has a
+  // single slot), so the chunk ends there and chunk_end saves the state at its end, as chunk_begin does when the snap
+  // shares the chunk; every cut sits on the resume grid, so the bits are those of the serial chunks.
+  // RAGON_JOINT_LAST=1: the rule of before, the last chunk only with no soft point inside.
+  static const bool last_only = [] {
+    const char* e = std::getenv("RAGON_JOINT_LAST");
+    return e && *e == '1';
+  }();
   const int L = static_cast<int>(cur.prompt.size()), i = cur.next;
   const int chunk = std::max(kResumeAlign, opts_.prefill_chunk - opts_.prefill_chunk % kResumeAlign);
-  if (L - i > chunk) return false;
+  int end = std::min(i + chunk, L);
   for (int b : cur.bounds)
-    if (b > i && b < L) return false;
-  for (int b : cur.soft)
-    if (b > i && b < L) return false;
-  return true;
+    if (b > i && b < end) {
+      end = b;
+      break;
+    }
+  for (int b : cur.soft)  // sorted
+    if (b > i && b < end) {
+      if (last_only) return -1;
+      end = b;
+      break;
+    }
+  if (last_only && end < L) return -1;
+  return end;
 }
 
 std::vector<std::exception_ptr> Engine::prefill_joint(std::span<PrefillCursor* const> curs) {
@@ -2762,7 +2780,7 @@ std::vector<std::exception_ptr> Engine::prefill_joint(std::span<PrefillCursor* c
     size_t b = a;
     int rows = 0;
     while (b < n && b - a < static_cast<size_t>(kernels::kMaxSeqs)) {
-      const int r = static_cast<int>(curs[b]->prompt.size()) - curs[b]->next;
+      const int r = joint_chunk_end(*curs[b]) - curs[b]->next;
       if (b > a && rows + r > opts_.prefill_chunk) break;
       rows += r;
       ++b;
@@ -2791,7 +2809,7 @@ std::vector<std::exception_ptr> Engine::prefill_joint(std::span<PrefillCursor* c
       ChunkRun r;
       r.t = t;
       r.i = cur.next;
-      r.end = static_cast<int>(cur.prompt.size());
+      r.end = joint_chunk_end(cur);
       r.n = r.end - r.i;
       r.pos0 = s.pos;
       r.cap0 = row;
@@ -2800,7 +2818,7 @@ std::vector<std::exception_ptr> Engine::prefill_joint(std::span<PrefillCursor* c
       Seg g{&s, row, r.n};
       g.keep_at = r.keep_at;
       segs.push_back(g);
-      ids.insert(ids.end(), cur.prompt.begin() + r.i, cur.prompt.end());
+      ids.insert(ids.end(), cur.prompt.begin() + r.i, cur.prompt.begin() + r.end);
       runs.push_back(r);
       joint_sessions_[k] = cur.session;
       row += r.n;
