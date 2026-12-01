@@ -329,6 +329,171 @@ GEMV8_INST("gemv8_q4", 1, 0)
 GEMV8_INST("gemv8g_nvfp4", 0, 1)
 GEMV8_INST("gemv8g_q4", 1, 1)
 
+// x_pack8 for kRows groups of 8 activation rows (the batched verify: several sessions' rows in one GEMV): group g
+// (rows 8g .. 8g+7) is laid out as x_pack8 lays out 8 rows, at xp + g * K * 4. Grid (K, 4 * groups).
+kernel void x_pack8m(device const float* x [[buffer(0)]], device half2* xp [[buffer(1)]],
+                     constant uint4& a [[buffer(2)]], uint2 id [[thread_position_in_grid]]) {  // a: K, T, ldx
+  const uint k = id.x, rpg = id.y;
+  if (k >= a.x) return;
+  const uint g = rpg >> 2, rp = rpg & 3u;
+  const uint r0 = 2 * rpg, r1 = r0 + 1;
+  const float v0 = r0 < a.y ? x[(ulong)r0 * a.z + k] : 0.0f;
+  const float v1 = r1 < a.y ? x[(ulong)r1 * a.z + k] : 0.0f;
+  const uint s = k >> 5, t = (k & 31u) >> 1, e = k & 1u;
+  const uint slot = ((s & 3u) * 2 + e) * 4 + rp;
+  xp[(ulong)g * a.x * 4 + (((s >> 2) * 4 + (t >> 2)) * 32 + slot) * 4 + (t & 3u)] =
+      half2(clamp(float2(v0, v1), -65504.0f, 65504.0f));
+}
+
+// gemv8 over kRows (2..4) groups of 8 activation rows: each weight fragment is decoded once and multiplied into every
+// group's accumulator, so 32 verify rows read and decode the weights once (gemv8 per group would do it four times).
+template <uint F>  // F 0: NVFP4, 1: Q4
+kernel void gemv8m(device const half2* xp [[buffer(0)]], device const uchar* w [[buffer(1)]],
+                   device const uchar* sc [[buffer(2)]], device float* y [[buffer(3)]],
+                   constant GemvArgs& a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+                   uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  const uint n0 = (tg.x * 8 + sg) * 8;
+  if (n0 >= a.N) return;
+  const uint qid = lane / 4;
+  const uint fm = (qid & 4u) + ((lane / 2) % 4), fn = (qid & 2u) * 2 + (lane % 2) * 2;
+  const uint n = min(n0 + fm, a.N - 1);
+  device const uint4* wr = (device const uint4*)(w + (ulong)n * (a.K / 2));
+  const uint cw = fn / 2, cx = fm / 2, ex = fm & 1u, rp = fn / 2;
+  simdgroup_float8x8 acc[4];
+  for (uint g = 0; g < kRows; ++g) acc[g] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  const uint steps = a.K / 32;
+  for (uint it = 0; it < steps; it += 8) {
+    uint4 q2[2] = {wr[it + cw], wr[it + 4 + cw]};
+    float2 sf[2];
+    if (F == 0) {
+      device const ushort* sp = (device const ushort*)(sc + (ulong)n * (a.K / 16));
+      for (uint h = 0; h < 2; ++h) {
+        const uint sv = sp[it + 4 * h + cw];
+        sf[h] = float2(e4m3(sv & 0xFFu), e4m3(sv >> 8)) * kFp4Unscale;
+      }
+    } else {
+      device const half2* sp = (device const half2*)(sc + (ulong)n * (a.K / 64) * 4);
+      for (uint h = 0; h < 2; ++h) sf[h] = float2(sp[(it + 4 * h + cw) >> 1]);
+    }
+    half2 wv[2][16];
+    for (uint h = 0; h < 2; ++h) {
+      const uint4 q = q2[h];
+      if (F == 0) {
+        for (uint t = 0; t < 16; ++t) wv[h][t] = half2(fp4x2(q[t / 4] >> (8 * (t % 4))) * (t < 8 ? sf[h].x : sf[h].y));
+      } else {
+        const half2 sc2 = half2(sf[h].x), bi2 = half2(sf[h].y);
+        for (uint t = 0; t < 16; ++t) wv[h][t] = q4x2(q[t / 4], t % 4) * sc2 + bi2;
+      }
+    }
+    for (uint g = 0; g < kRows; ++g) {
+      device const uint4* xr = (device const uint4*)xp + (ulong)g * a.K + it * 32 + (cx * 2 + ex) * 4 + rp;
+      uint4 xq[8];
+      for (uint j = 0; j < 8; ++j) xq[j] = xr[j * 32];
+      for (uint h = 0; h < 2; ++h)
+        for (uint t = 0; t < 16; ++t) {
+          simdgroup_half8x8 A, B;
+          const half2 xv = as_type<half2>(xq[4 * h + t / 4][t % 4]);
+          A.thread_elements()[0] = wv[h][t].x;
+          A.thread_elements()[1] = wv[h][t].y;
+          B.thread_elements()[0] = xv.x;
+          B.thread_elements()[1] = xv.y;
+          simdgroup_multiply_accumulate(acc[g], A, B, acc[g]);
+        }
+    }
+  }
+  const uint nn = n0 + fm;
+  if (nn >= a.N) return;
+  for (uint g = 0; g < kRows; ++g) {
+    const float c[2] = {acc[g].thread_elements()[0] * a.scale, acc[g].thread_elements()[1] * a.scale};
+    for (uint e = 0; e < 2; ++e) {
+      const uint r = g * 8 + fn + e;
+      if (r >= a.rows) continue;
+      device float* p = y + (ulong)r * a.ldy + nn;
+      *p = a.add ? *p + c[e] : c[e];
+    }
+  }
+}
+template [[host_name("gemv8m_nvfp4")]] kernel void gemv8m<0>(device const half2*, device const uchar*,
+                                                             device const uchar*, device float*, constant GemvArgs&,
+                                                             uint2, uint, uint);
+template [[host_name("gemv8m_q4")]] kernel void gemv8m<1>(device const half2*, device const uchar*,
+                                                          device const uchar*, device float*, constant GemvArgs&,
+                                                          uint2, uint, uint);
+
+// ---- The batched verify's GEMV (9..32 activation rows: several sessions' verify rows) -------------------------
+// y[T][N] (=|+=) scale * x[T][K] W^T for T <= 32 with the weights decoded in the kernel: a threadgroup owns 32 output
+// columns, decodes their 32 x 32 weight tile once a K step into threadgroup memory, and its 4 simdgroups (8 columns
+// each) multiply it against the 4 groups of 8 rows of xh (half [32][K], rows >= T zero) on the 8x8 matrix units.
+// The weights are read and decoded once for all rows: the row GEMV reads them once per 8 rows, gemv8 decodes them
+// once per 8 rows. F 0: NVFP4 (32 values a uint4, two e4m3 scales), 1: Q4 (a half2 scale and bias per 64), 2: FP8.
+template <uint F>
+kernel void mmq32(device const half* xh [[buffer(0)]], device const uchar* w [[buffer(1)]],
+                  device const uchar* sc [[buffer(2)]], device float* y [[buffer(3)]],
+                  constant GemvArgs& a [[buffer(4)]], uint tg [[threadgroup_position_in_grid]],
+                  uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                  uint tid [[thread_index_in_threadgroup]]) {
+  constexpr uint LD = 40;  // padded row of the weight tile (halves)
+  threadgroup half ws[32 * LD];
+  const uint n0 = tg * 32;
+  simdgroup_float8x8 acc[4];  // kRows (a function constant, so the loops unroll) groups of 8 rows
+  for (uint g = 0; g < kRows; ++g) acc[g] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  const uint r = tid / 4, qd = tid % 4;  // this thread decodes weight row n0 + r, k values 8 qd .. 8 qd + 7
+  const uint n = min(n0 + r, a.N - 1);
+  const uint kb = a.K / 32;
+  threadgroup half2* wo = (threadgroup half2*)(ws + r * LD + 8 * qd);
+  for (uint k0 = 0; k0 < a.K; k0 += 32) {
+    const uint i = n * kb + k0 / 32;  // the 32-value block
+    if (F == 2) {
+      device const uint* wq = (device const uint*)(w + (ulong)i * 32) + 2 * qd;
+      const uint w0 = wq[0], w1 = wq[1];
+      wo[0] = half2(fp8x2(w0) * kFp8Unscale);
+      wo[1] = half2(fp8x2(w0 >> 16) * kFp8Unscale);
+      wo[2] = half2(fp8x2(w1) * kFp8Unscale);
+      wo[3] = half2(fp8x2(w1 >> 16) * kFp8Unscale);
+    } else {
+      const uint q = ((device const uint*)(w + (ulong)i * 16))[qd];
+      if (F == 0) {
+        const uint sv = ((device const ushort*)sc)[i];
+        const float s = e4m3(qd < 2 ? (sv & 0xFFu) : (sv >> 8)) * kFp4Unscale;
+        for (uint j = 0; j < 4; ++j) wo[j] = half2(fp4x2(q >> (8 * j)) * s);
+      } else {
+        const half2 cb = ((device const half2*)sc)[i >> 1];
+        for (uint j = 0; j < 4; ++j) wo[j] = q4x2(q, j) * cb.x + cb.y;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint kk = 0; kk < 4; ++kk) {
+      simdgroup_half8x8 B;
+      simdgroup_load(B, ws + sg * 8 * LD + kk * 8, LD, ulong2(0, 0), true);
+      for (uint g = 0; g < kRows; ++g) {
+        simdgroup_half8x8 A;
+        simdgroup_load(A, xh + (ulong)(g * 8) * a.K + k0 + kk * 8, a.K);
+        simdgroup_multiply_accumulate(acc[g], A, B, acc[g]);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  const uint qid = lane / 4;
+  const uint fm = (qid & 4u) + ((lane / 2) % 4), fn = (qid & 2u) * 2 + (lane % 2) * 2;
+  for (uint g = 0; g < kRows; ++g) {
+    const uint m = g * 8 + fm;
+    if (m >= a.rows) continue;
+    for (uint e = 0; e < 2; ++e) {
+      const uint nn = n0 + sg * 8 + fn + e;
+      if (nn >= a.N) continue;
+      const float c = acc[g].thread_elements()[e] * a.scale;
+      device float* p = y + (ulong)m * a.ldy + nn;
+      *p = a.add ? *p + c : c;
+    }
+  }
+}
+template [[host_name("mmq32_nvfp4")]] kernel void mmq32<0>(device const half*, device const uchar*, device const uchar*,
+                                                           device float*, constant GemvArgs&, uint, uint, uint, uint);
+template [[host_name("mmq32_q4")]] kernel void mmq32<1>(device const half*, device const uchar*, device const uchar*,
+                                                        device float*, constant GemvArgs&, uint, uint, uint, uint);
+template [[host_name("mmq32_fp8")]] kernel void mmq32<2>(device const half*, device const uchar*, device const uchar*,
+                                                         device float*, constant GemvArgs&, uint, uint, uint, uint);
+
 // FP8 [N][K] -> Q4: one thread per group of 64 values. Searches a shrunken [min, max] range for the least squared
 // error, refines (scale, bias) by least squares on the chosen codes, and quantizes with the half-rounded pair.
 kernel void q4_quant(device const uchar* src [[buffer(0)]], device uchar* w [[buffer(1)]],

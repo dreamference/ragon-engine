@@ -137,6 +137,21 @@ class Model {
                 const SpecSampling* sampling = nullptr, bool defer = false);
   void spec_commit(int k);
   void spec_drop() { pend_n_ = 0; }  // a failed request: the deferred step is never committed
+  // Batched verify: several slots' speculate steps share one target forward. Each lane drafts on its own slot, then
+  // ONE forward runs every lane's verify rows: the projections, the MLP and the head once over all rows, attention
+  // and the GDN conv and recurrence per lane on that slot's KV cache and state. On return each lane's n is the rows
+  // it accepted (out[0..n)), or -1 when a row's logits were not finite. Every lane's step is deferred:
+  // spec_lane_commit(slot, k) commits the first k rows of that slot's step; all of them before the next spec_batch.
+  struct SpecLane {
+    int slot = 0, pos = 0, B = 0, n = 0;
+    uint32_t anchor = 0;
+    const SpecSampling* smp = nullptr;
+    uint32_t out[16] = {};
+  };
+  void spec_batch(SpecLane* lanes, int nl, const std::vector<int>& banned);
+  void spec_lane_commit(int slot, int k);
+  void spec_lane_drop(int slot);
+  int verify_rows() const { return vrows_; }  // the most rows one spec_batch verifies
   // Session slots (eng-metal-sessions-1): slots_init(n, snaps) after the drafter and the sparse head gives the model
   // n independent sequences, each with its own attention KV cache, GDN conv and recurrent state, drafter K/V ring and
   // sparse-head context (slot 0 is the state load() made). use_slot(s) points every later forward at slot s.
@@ -188,7 +203,7 @@ class Model {
   Lin lin_of(Checkpoint& ck, const std::string& prefix);
   // drafter
   void capture(int T, int pos0, size_t layer);  // the target layer's rows inside [cap_lo_, cap_hi_) into cap_
-  void draft_materialize(int n, int pos0);        // cap_ rows 0 .. n-1 (positions pos0 ..) into the ring
+  void draft_materialize(int n, int pos0, int r0 = 0);  // cap_ rows r0 .. r0+n-1 (positions pos0 ..) into the ring
   void draft_forward(int B, uint32_t anchor, int pos);
   void sh_observe(const uint32_t* ids, int n, int pos0);  // tokens of the history at pos0 ..
   void sh_reset();
@@ -203,7 +218,23 @@ class Model {
   int sh_wpos_ = 0, sh_wn_ = 0, sh_novel_ = 0;
   double sh_hi_ = 0.15, sh_lo_ = 0.08;
   bool sh_verbose_ = false;
-  void commit(int n, int pos0);
+  void commit(int n, int pos0, int r0 = 0);  // the saved verify rows r0 .. r0+n-1 into the current slot
+  // speculate's parts, shared with spec_batch: the drafted rows after draft_forward (q: the draft's distribution,
+  // sampling only), and the accepted count against the verify rows r0 .. r0+B-1 (out as speculate's)
+  void draft_pick(int B, uint32_t anchor, const SpecSampling* smp, uint32_t* rows, double (*q)[16]);
+  int accept_rows(const uint32_t* rows, int B, int r0, const SpecSampling* smp, const double (*q)[16],
+                  const uint32_t* cand, const std::vector<int>& banned, uint32_t* out);
+  void attn_core(Layer& L, int T, int pos0, const Dump& dump, const std::string& tag);  // rope .. combine
+  struct LaneRun {
+    int slot, r0, T, pos;
+  };
+  std::vector<LaneRun> lanes_;  // non-empty: forward()'s rows are these slots' verify rows, lane after lane
+  struct LanePend {
+    int n = 0, pos = 0, r0 = 0;
+    uint32_t h[16] = {};
+  };
+  std::vector<LanePend> lpend_;  // spec_batch's deferred steps, by slot
+  int vrows_ = 32;               // verify rows the saved GDN inputs and vout_ hold (several lanes' blocks)
   int pend_n_ = 0, pend_pos_ = 0;  // a deferred speculate step: its rows and the history they add
   uint32_t pend_h_[16] = {};
   struct ShHost {  // the sparse head's host state of one sequence
@@ -251,6 +282,9 @@ class Model {
   bool attn_gqa_ = true;
   int mq_nch_ = 32;  // verify attention key chunks (RAGON_METAL_MQ_NCH, 0: the decode kernel per row)
   bool g8_ = true;  // the simdgroup-matrix GEMV for 2..8 rows (gemv8)
+  // 9..32 rows (several sessions' verify rows), RAGON_METAL_MB: 1 mmq32 (default), 2 gemv8m, 0 the row GEMV
+  int mb_ = 1;
+  bool f8m_ = true;  // FP8 projections at 2..8 rows through mmq32 too (RAGON_METAL_F8M=0: the row GEMV)
   uint32_t g8_min_n_ = 0;  // gemv8 only for N at least this (RAGON_METAL_G8_MIN_N); smaller N take the row GEMV
   View xp8_;
   size_t xp8_cap_ = 0;
