@@ -215,7 +215,7 @@ Lin Model::lin_of(Checkpoint& ck_, const std::string& prefix) {
   return l;
 }
 
-void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk) {
+void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk, bool full_logits) {
   q_ = &q;
   if (const char* kv = std::getenv("RAGON_METAL_KV")) {
     if (std::string(kv) == "int8") kv8_ = true;
@@ -353,7 +353,8 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk) {
   part_ = q.alloc(C * H_ * nchunk_max_ * (2 + D_) * 4);
   gb_ = q.alloc(C * ffn_ * 4);
   ub_ = q.alloc(C * ffn_ * 4);
-  logits_ = q.alloc(C * size_t(V_) * 4);
+  logit_rows_ = full_logits ? int(C) : std::min(int(C), 64);  // one 64-row tile: a matmul head writes whole tiles
+  logits_ = q.alloc(size_t(logit_rows_) * V_ * 4);
   if (const char* pr = std::getenv("RAGON_METAL_PROF")) prof_ = std::max(1, std::atoi(pr));
   if (const char* c = std::getenv("RAGON_METAL_CONC")) conc_ = std::atoi(c) != 0;
   if (const char* mm = std::getenv("RAGON_METAL_MM_MIN")) mm_min_ = std::max(1, std::atoi(mm));
@@ -1211,6 +1212,7 @@ void Model::layer(size_t i, int T, int pos0, const Dump& dump) {
 void Model::forward(const uint32_t* ids, int T, int pos0, bool all_logits, const Dump& dump) {
   if (T > C_) fail("forward: T exceeds the chunk");
   if (pos0 + T > max_ctx_) fail("forward: context exceeds max_ctx");
+  if (all_logits && T > logit_rows_) fail("forward: more rows of logits than loaded for (load with full_logits)");
   if (ids) std::memcpy(ids_.host<uint32_t>(), ids, size_t(T) * 4);  // null: the ids are already on the device
   if (ids && !verify_) sh_observe(ids, T, pos0);
   q_->concurrent = conc_ && T < mm_min_ && !prof_ && !dump;  // decode: independent small dispatches overlap
@@ -1550,7 +1552,7 @@ void Model::sparse_head_load(const std::string& dir) {
   sh_rows_ = q_->alloc(size_t(sh_cap_) * 4);
   sh_nrows_ = q_->alloc(16);
   sh_p_ = q_->alloc(16 * 256 * 4);
-  if (size_t(vmax_) * size_t(sh_cap_) > size_t(C_) * size_t(V_)) fail("sparse head: logits buffer too small");
+  if (size_t(vmax_) * size_t(sh_cap_) > size_t(logit_rows_) * size_t(V_)) fail("sparse head: logits buffer too small");
   sh_on_ = true;
   sh_reset();
   std::fprintf(stderr,
