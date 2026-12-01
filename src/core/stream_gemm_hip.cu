@@ -114,6 +114,10 @@ __device__ __forceinline__ void bar() {
 template <int BW, int MT>
 struct Stage {
   static constexpr int KC = MT == 1 ? kKC : kKC / 2;
+  // Steps per K loop unrolled: two overlap one step's weight loads with the other's WMMAs, but at three or four tiles
+  // the second step's decode no longer fits in registers (MT 3: 68 bytes per lane spilled, 7.2 ms for the 248K-row
+  // head at M 48 against 4.8 ms with one).
+  static constexpr int UNROLL = MT <= 2 ? 2 : 1;
   static constexpr int XST = KC + kXPad;  // LDS row stride
   static constexpr int BUF = MT * kRows * XST;  // halves per buffer
   static constexpr u32 NV = MT * kRows * KC / 8;  // 16-byte loads per chunk
@@ -239,7 +243,7 @@ __global__ void __launch_bounds__(BW * 32) stream_kernel(const gpu::half* __rest
     if (more) st.load(x, M, K, k0 + KC, kend, tid);
     if (valid) {
       if (k0 + KC <= kend) {
-#pragma unroll 2
+#pragma unroll St::UNROLL
         for (int kk = 0; kk < KC; kk += kTileK) step(xs, k0, kk);
       } else {
         for (int kk = 0; kk < kend - k0; kk += kTileK) step(xs, k0, kk);
@@ -324,7 +328,7 @@ __global__ void __launch_bounds__(BW * 32) gather_kernel(const gpu::half* __rest
     if (more) st.load(x, M, K, k0 + KC, K, tid);
     if (valid) {
       if (k0 + KC <= K) {
-#pragma unroll 2
+#pragma unroll St::UNROLL
         for (int kk = 0; kk < KC; kk += kTileK) step(xs, k0, kk);
       } else {
         for (int kk = 0; kk < K - k0; kk += kTileK) step(xs, k0, kk);
