@@ -14,6 +14,7 @@
 #include <fstream>
 #include <stdexcept>
 
+#include "core/joint_cut.hpp"
 #include "core/kernels.cuh"
 
 #include <nlohmann/json.hpp>
@@ -2742,22 +2743,8 @@ int Engine::joint_chunk_end(const PrefillCursor& cur) const {
     const char* e = std::getenv("RAGON_JOINT_LAST");
     return e && *e == '1';
   }();
-  const int L = static_cast<int>(cur.prompt.size()), i = cur.next;
   const int chunk = std::max(kResumeAlign, opts_.prefill_chunk - opts_.prefill_chunk % kResumeAlign);
-  int end = std::min(i + chunk, L);
-  for (int b : cur.bounds)
-    if (b > i && b < end) {
-      end = b;
-      break;
-    }
-  for (int b : cur.soft)  // sorted
-    if (b > i && b < end) {
-      if (last_only) return -1;
-      end = b;
-      break;
-    }
-  if (last_only && end < L) return -1;
-  return end;
+  return joint_cut_end(cur.next, static_cast<int>(cur.prompt.size()), chunk, cur.bounds, cur.soft, last_only);
 }
 
 std::vector<std::exception_ptr> Engine::prefill_joint(std::span<PrefillCursor* const> curs) {
