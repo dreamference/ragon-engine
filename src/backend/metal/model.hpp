@@ -227,6 +227,7 @@ class Model {
   std::vector<DraftLayer> dl_;
   std::vector<int> feat_;  // target layer -> feature slot (-1: none)
   Lin dfc_, dsel_;
+  View dxb_;  // prefill: the captured rows in bf16, the fc matmul's A (empty: the fc runs as a GEMV)
   View dhnorm_, dnorm_, dpred_, dsucc_;
   int dH_ = 0, dI_ = 0, dHq_ = 0, dKV_ = 0, dblock_ = 8, dgroups_ = 0, dwin_ = 2048, ring_ = 0, dmask_ = 0, nfeat_ = 0;
   float dtheta_ = 1e7f, deps_ = 1e-6f;
@@ -243,7 +244,8 @@ class Model {
   View embed_, final_norm_;
   Lin head_;
   int H_ = 0, KV_ = 0, D_ = 0, Hk_ = 0, Hv_ = 0, Dk_ = 0, Dv_ = 0, hidden_ = 0, ffn_ = 0, V_ = 0, rot_ = 0;
-  int max_ctx_ = 0, C_ = 0, nchunk_max_ = 32, mm_min_ = 64;
+  int max_ctx_ = 0, C_ = 0, Ct_ = 0,  // Ct_: the most rows a prompt's last chunk takes (prefill)
+      nchunk_max_ = 32, mm_min_ = 64;
   bool attn_gqa_ = true;
   int mq_nch_ = 32;  // verify attention key chunks (RAGON_METAL_MQ_NCH, 0: the decode kernel per row)
   bool g8_ = true;  // the simdgroup-matrix GEMV for 2..8 rows (gemv8)
@@ -288,6 +290,14 @@ class Model {
   // layer-major prefill: the whole prompt's hidden rows and one layer's half weights
   View hall_, wlay_;
   bool layer_major_ = true;
+  // prefill: the next matmul's weight is expanded into the other half-weight slot (wdq2_) while the current matmul
+  // runs, in a concurrent encoder that keeps a barrier before every other dispatch (RAGON_METAL_DQ_PREFETCH=0: off)
+  View wdq2_;
+  std::map<const Lin*, const Lin*> mm_next_;  // the matmul that follows each one in a prefill forward
+  const Lin* pf_lin_ = nullptr;               // the weight expanded into slot pf_slot_ ahead of its matmul
+  int pf_slot_ = 0;
+  bool pf_ = true;
+  void plan_prefetch();
   bool conc_ = true;  // decode: a concurrent encoder, barriers only between dependent dispatches (RAGON_METAL_CONC)
   int flush_ = 4;  // decode: commit the command buffer every flush_ layers so the GPU starts while the CPU encodes
   // chunked GDN prefill (RAGON_METAL_GDN_OLD=1 keeps the token loop): half q/k/v, per (sub-chunk, head) W, Uv, A2, lg

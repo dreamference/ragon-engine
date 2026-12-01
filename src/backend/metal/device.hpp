@@ -52,7 +52,10 @@ struct Queue {
     first_ = overlap_ = false;
     return e;
   }
-  void overlap() { overlap_ = true; }  // the next dispatch needs no barrier (concurrent encoders only)
+  void overlap() { overlap_ = !strict; }  // the next dispatch needs no barrier (concurrent encoders only)
+  void overlap_now() { overlap_ = true; }  // the same in strict mode
+  // strict: overlap() is ignored, so a concurrent encoder keeps a barrier before every dispatch but overlap_now()'s
+  bool strict = false;
   // Ends the encoder and commits without waiting, so the GPU starts while the caller encodes the rest.
   void flush();
   // Waits for the flushed buffer b and retires it with every buffer committed before it (one queue: they complete

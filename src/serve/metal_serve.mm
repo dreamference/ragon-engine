@@ -1097,6 +1097,20 @@ int main(int argc, char** argv) {
     m.slots_init(sessions, snaps);
     std::fprintf(stderr, "metal serve: %d session slot%s of %.2f GiB, %d snapshots of %.0f MiB a slot\n", sessions,
                  sessions == 1 ? "" : "s", double(m.slot_bytes()) / (1 << 30), snaps, double(m.snap_bytes()) / (1 << 20));
+    // Warmup: the pipelines are built on first use (the matmul ones take ~0.1 s), so the first request paid for them.
+    // One short prefill on the matmul path, then the row counts a prompt's tail feeds (the last turn header) and a
+    // decode row, in slot 0, which reset() and the next prompt's positions overwrite. RAGON_METAL_WARMUP=0: none.
+    const char* wu = std::getenv("RAGON_METAL_WARMUP");
+    if (!wu || std::atoi(wu) != 0) {
+      const double tw = now_s();
+      const int n = std::min(chunk, wu && std::atoi(wu) > 1 ? std::atoi(wu) : 128);
+      std::vector<uint32_t> w(size_t(n + 8), uint32_t(sp.im_start >= 0 ? sp.im_start : 0));
+      m.prefill(w.data(), n);
+      m.forward(w.data(), 3, n, false);
+      m.forward(w.data(), 1, n + 3, false);
+      m.reset();
+      std::fprintf(stderr, "metal serve: warmup %.2f s\n", now_s() - tw);
+    }
     Engine engine(m, tok, sp, max_ctx, chunk, ignore_eos, spec_block);
     S.engine = &engine;
 

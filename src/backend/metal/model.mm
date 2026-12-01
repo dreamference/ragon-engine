@@ -284,7 +284,13 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk) {
     }
   }
 
-  const size_t C = size_t(pad64(C_));  // prefill matmuls write whole 64-row tiles
+  // A prompt's last chunk may run up to Ct_ rows (the chunk plus an eighth): a short tail joins the chunk before it
+  // instead of running as a chunk of its own, whose few rows take the GEMV path through every layer (15 rows after
+  // a 2048-row chunk cost 0.45 s on an M5 Max). RAGON_METAL_TAIL: the extra rows (0: none).
+  Ct_ = C_;
+  if (C_ >= 256) Ct_ = C_ + pad64(C_ / 8);
+  if (const char* v = std::getenv("RAGON_METAL_TAIL")) Ct_ = C_ + pad64(std::max(0, std::atoi(v)));
+  const size_t C = size_t(pad64(Ct_));  // prefill matmuls write whole 64-row tiles
   const size_t conv_w = size_t(2 * Hk_ * Dk_ + Hv_ * Dv_);
   ids_ = q.alloc(C * 4);
   h_ = q.alloc(C * hidden_ * 4);
@@ -309,7 +315,7 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk) {
   part_ = q.alloc(C * H_ * nchunk_max_ * (2 + D_) * 4);
   gb_ = q.alloc(C * ffn_ * 4);
   ub_ = q.alloc(C * ffn_ * 4);
-  logits_ = q.alloc(C * size_t(V_) * 4);
+  logits_ = q.alloc(size_t(pad64(C_)) * size_t(V_) * 4);  // all rows' logits: a chunk at most (forward)
   if (const char* pr = std::getenv("RAGON_METAL_PROF")) prof_ = std::max(1, std::atoi(pr));
   if (const char* c = std::getenv("RAGON_METAL_CONC")) conc_ = std::atoi(c) != 0;
   if (const char* mm = std::getenv("RAGON_METAL_MM_MIN")) mm_min_ = std::max(1, std::atoi(mm));
@@ -318,6 +324,7 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk) {
   xh_fuse_ = std::getenv("RAGON_METAL_XH_OLD") == nullptr;
   if (const char* v = std::getenv("RAGON_METAL_NORM_FOLD")) fold_ = std::atoi(v) != 0;
   if (const char* v = std::getenv("RAGON_METAL_LAYER_MAJOR")) layer_major_ = std::atoi(v) != 0;
+  if (const char* v = std::getenv("RAGON_METAL_DQ_PREFETCH")) pf_ = std::atoi(v) != 0;
   if (const char* v = std::getenv("RAGON_METAL_FLUSH")) flush_ = std::max(0, std::atoi(v));
   // Decode attention: the GQA-fused kernel by default; RAGON_METAL_ATTN_OLD=1 keeps the per-head kernel for A/B checks.
   attn_gqa_ = std::getenv("RAGON_METAL_ATTN_OLD") == nullptr;
@@ -354,6 +361,7 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk) {
         }
     const size_t kvp = size_t(pad64(max_ctx));
     wdq_ = q.alloc(wdq_cap_ * 2);
+    if (pf_ && !mm_old_) wdq2_ = q.alloc(wdq_cap_ * 2);
     xh_ = q.alloc(C * maxk * 2);
     if (xh_fuse_) xh2_ = q.alloc(C * size_t(ffn_) * 2);
     mmc_ = q.alloc(C * maxn * 4);
@@ -377,6 +385,30 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk) {
       cs[size_t(p) * hr + i] = float(std::cos(ang));
       sn[size_t(p) * hr + i] = float(std::sin(ang));
     }
+  plan_prefetch();
+}
+
+// The order of a prefill forward's weight matmuls (layer(), gdn(), attention(), then draft_materialize()), so that each
+// one's weight is expanded while the matmul before it runs; a call out of this order expands its own weight.
+void Model::plan_prefetch() {
+  mm_next_.clear();
+  if (wdq2_.empty()) return;
+  std::vector<const Lin*> seq;
+  auto add = [&](const Lin& l) {
+    if (l.N && use_mm(l, mm_min_)) seq.push_back(&l);
+  };
+  for (const Layer& L : layers_) {
+    if (L.attn)
+      for (const Lin* l : {&L.q, &L.k, &L.v, &L.o}) add(*l);
+    else
+      for (const Lin* l : {&L.qkv, &L.z, &L.a, &L.b, &L.out}) add(*l);
+    for (const Lin* l : {&L.gate, &L.up, &L.down}) add(*l);
+  }
+  for (const DraftLayer& L : dl_) {
+    add(L.k);
+    add(L.v);
+  }
+  for (size_t i = 0; i + 1 < seq.size(); ++i) mm_next_[seq[i]] = seq[i + 1];
 }
 
 void Model::to_q4(Lin& l) {
@@ -449,8 +481,11 @@ void Model::gemv(const Lin& l, View x, View y, int T, int ldx, int ldy, bool add
   if (use_mm(l, T)) {
     const uint32_t Mp = uint32_t(pad64(T));
     e = pm_sync(e, 5);
-    const View wd = l.dq_ready ? wlay_.at(l.dq_off) : wdq_;
-    if (!l.dq_ready) dequant(e, l, wdq_);
+    int slot = 0;  // the half weight: wlay_ (layer-major), else wdq_ (slot 0) or wdq2_ (slot 1)
+    if (!l.dq_ready && pf_lin_ == &l) slot = pf_slot_;  // expanded beside the matmul before this one
+    else if (!l.dq_ready) dequant(e, l, wdq_);
+    pf_lin_ = nullptr;
+    const View wd = l.dq_ready ? wlay_.at(l.dq_off) : slot ? wdq2_ : wdq_;
     e = pm_sync(e, 0);
     const bool have_x = !xa.empty() || ((reuse_x || fresh) && !mm_old_ && xh_buf_ == (__bridge const void*)x.buf &&
                                          xh_off_ == x.off && xh_k_ == l.K && xh_t_ == uint32_t(T) &&
@@ -478,6 +513,17 @@ void Model::gemv(const Lin& l, View x, View y, int T, int ldx, int ldy, bool add
       [e setBytes:&ea length:sizeof(ea) atIndex:3];
       [e setBuffer:(mode == 3 ? xh2_ : y).buf offset:(mode == 3 ? xh2_ : y).off atIndex:4];
       [q_->pre(e) dispatchThreadgroups:MTLSizeMake(l.N / (wide ? 128 : 64), Mp / 64, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+      if (q_->strict && q_->conc_enc_ && !wdq2_.empty() && !l.dq_ready) {
+        // the next matmul's weight expands beside this one (memory-bound beside compute-bound) into the other slot,
+        // which the matmul before this one read: the barrier before this matmul retired it
+        const auto nx = mm_next_.find(&l);
+        if (nx != mm_next_.end()) {
+          q_->overlap_now();
+          dequant(e, *nx->second, slot ? wdq_ : wdq2_);
+          pf_lin_ = nx->second;
+          pf_slot_ = slot ^ 1;
+        }
+      }
       e = pm_sync(e, 2);
       return;
     }
@@ -928,11 +974,15 @@ void Model::layer(size_t i, int T, int pos0, const Dump& dump) {
 }
 
 void Model::forward(const uint32_t* ids, int T, int pos0, bool all_logits, const Dump& dump) {
-  if (T > C_) fail("forward: T exceeds the chunk");
+  if (T > (all_logits ? C_ : Ct_)) fail("forward: T exceeds the chunk");
   if (pos0 + T > max_ctx_) fail("forward: context exceeds max_ctx");
   if (ids) std::memcpy(ids_.host<uint32_t>(), ids, size_t(T) * 4);  // null: the ids are already on the device
   if (ids && !verify_) sh_observe(ids, T, pos0);
   q_->concurrent = conc_ && T < mm_min_ && !prof_ && !dump;  // decode: independent small dispatches overlap
+  // prefill: a concurrent encoder only for the weight expansion beside each matmul; every other dispatch keeps its
+  // barrier (strict: the decode overlaps are off)
+  pf_lin_ = nullptr;
+  if (T >= mm_min_ && !wdq2_.empty() && !prof_ && !dump) q_->concurrent = q_->strict = true;
   id<MTLComputeCommandEncoder> e = q_->encoder();
   [e setComputePipelineState:q_->pipe("embed_bf16")];
   bind(e, {ids_, embed_, h_});
@@ -944,13 +994,13 @@ void Model::forward(const uint32_t* ids, int T, int pos0, bool all_logits, const
     dump("embed", h_, {T, hidden_});
   }
   const bool flush = flush_ > 0 && T < mm_min_ && !prof_ && !dump;
-  cap_lo_ = pos0;
+  cap_lo_ = std::max(pos0, pos0 + T - cap_rows_);  // a prompt's last chunk may run past the capture rows
   cap_hi_ = pos0 + T;
   for (size_t i = 0; i < layers_.size(); ++i) {
     layer(i, T, pos0, dump);
     if (flush && (i + 1) % size_t(flush_) == 0) q_->flush();
   }
-  if (has_draft() && !verify_) draft_materialize(T, pos0);  // verify rows: the commit writes the accepted ones
+  if (has_draft() && !verify_) draft_materialize(cap_hi_ - cap_lo_, cap_lo_);  // verify rows: the commit writes the accepted ones
   const int r0 = all_logits ? 0 : T - 1, rows = all_logits ? T : 1;
   View hr = h_.at(size_t(r0) * hidden_ * 4);
   fold_in_ = fold_ && T == 1 && !dump;  // the last down GEMV wrote fxw_ and fpart_ with the final norm's weight
@@ -961,7 +1011,7 @@ void Model::forward(const uint32_t* ids, int T, int pos0, bool all_logits, const
   }
   gemv(head_, xn_, logits_, rows, hidden_, V_, false);
   fold_in_ = false;
-  q_->concurrent = false;  // the encoder in use keeps its kind
+  q_->concurrent = q_->strict = false;  // the encoder in use keeps its kind
   if (verify_) {  // the target's greedy pick of every row, on the GPU
     struct {
       uint32_t n, nb, banned[8];
@@ -1018,8 +1068,17 @@ void Model::greedy_wait(int k) {
 }
 
 void Model::prefill(const uint32_t* ids, int P) {
-  if (!layer_major_ || P <= C_ || wdq_.empty()) {
-    for (int s = 0; s < P; s += C_) forward(ids + s, std::min(C_, P - s), s, false);
+  // chunks of C_ rows, the last one taking the rest up to Ct_ rows (a short tail joins the chunk before it)
+  std::vector<int> cs;
+  for (int s = 0; s < P;) {
+    const int T = P - s <= Ct_ ? P - s : C_;
+    cs.push_back(s);
+    s += T;
+  }
+  cs.push_back(P);
+  const int nc = int(cs.size()) - 1;
+  if (!layer_major_ || nc == 1 || wdq_.empty()) {
+    for (int c = 0; c < nc; ++c) forward(ids + cs[size_t(c)], cs[size_t(c) + 1] - cs[size_t(c)], cs[size_t(c)], false);
     return;
   }
   if (P > max_ctx_) fail("prefill: context exceeds max_ctx");
@@ -1035,15 +1094,14 @@ void Model::prefill(const uint32_t* ids, int P) {
     }
     wlay_ = q_->alloc(cap);
   }
-  const int nc = (P + C_ - 1) / C_;
-  const size_t row = size_t(hidden_) * 4, hb = size_t(nc) * C_ * row;
+  const size_t row = size_t(hidden_) * 4, hb = size_t(pad64(P)) * row;
   if (hall_.empty() || [hall_.buf length] < hb) hall_ = q_->alloc(hb);
   for (int c = 0; c < nc; ++c) {  // ids_ holds one chunk: embed and sync chunk by chunk
-    const int T = std::min(C_, P - c * C_);
-    std::memcpy(ids_.host<uint32_t>(), ids + size_t(c) * C_, size_t(T) * 4);
+    const int T = cs[size_t(c) + 1] - cs[size_t(c)];
+    std::memcpy(ids_.host<uint32_t>(), ids + cs[size_t(c)], size_t(T) * 4);
     id<MTLComputeCommandEncoder> e = q_->encoder();
     [e setComputePipelineState:q_->pipe("embed_bf16")];
-    bind(e, {ids_, embed_, hall_.at(size_t(c) * C_ * row)});
+    bind(e, {ids_, embed_, hall_.at(size_t(cs[size_t(c)]) * row)});
     const uint32_t dim = uint32_t(hidden_);
     [e setBytes:&dim length:4 atIndex:3];
     [q_->pre(e) dispatchThreads:MTLSizeMake(hidden_, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -1065,8 +1123,8 @@ void Model::prefill(const uint32_t* ids, int P) {
       }
     pm_sync(e, 0);
     for (int c = 0; c < nc; ++c) {
-      h_ = hall_.at(size_t(c) * C_ * row);
-      layer(i, std::min(C_, P - c * C_), c * C_, nullptr);
+      h_ = hall_.at(size_t(cs[size_t(c)]) * row);
+      layer(i, cs[size_t(c) + 1] - cs[size_t(c)], cs[size_t(c)], nullptr);
     }
     for (Lin* l : lins(L)) l->dq_ready = false;
     q_->sync();  // one command buffer a layer
@@ -1176,7 +1234,10 @@ void Model::draft_load(const std::string& dir) {
   }
   const size_t B = size_t(vmax_), H = size_t(dH_);
   cap_ = q_->alloc(size_t(cap_rows_) * nfeat_ * H * 4);
-  dctx_ = q_->alloc(size_t(cap_rows_) * H * 4);
+  dctx_ = q_->alloc(size_t(pad64(cap_rows_)) * H * 4);  // the fc matmul writes whole 64-row tiles
+  // a BF16 fc runs prefill's captured rows as a tensor matmul (bf16 in, f32 out) instead of a GEMV per row block
+  if (dfc_.fmt == Lin::kBf16 && !wdq_.empty() && cap_rows_ >= mm_min_ && dfc_.N % 64 == 0 && dfc_.K % 64 == 0)
+    dxb_ = q_->alloc(size_t(pad64(cap_rows_)) * dfc_.K * 2);
   dk_ = q_->alloc(size_t(cap_rows_) * kvw * 4);
   dv_ = q_->alloc(size_t(cap_rows_) * kvw * 4);
   dres_ = q_->alloc(B * H * 4);
@@ -1211,6 +1272,7 @@ void Model::draft_load(const std::string& dir) {
   }
   std::fprintf(stderr, "metal drafter: %d layers, block %d, window %d, %d target features, %.2f GB mapped\n", nl,
                dblock_, dwin_, nfeat_, dck_.mapped_bytes() / 1e9);
+  plan_prefetch();  // the drafter's matmuls follow the target's
 }
 
 struct ShArgsH {
@@ -1379,7 +1441,23 @@ void Model::capture(int T, int pos0, size_t layer) {
 void Model::draft_materialize(int n, int pos0) {
   if (n <= 0) return;
   const int H = dH_, kvw = dKV_ * 128;
-  gemv(dfc_, cap_, dctx_, n, nfeat_ * H, H, false);
+  if (n >= mm_min_ && !dxb_.empty()) {
+    // the captured rows rounded to bf16, then dctx = cap dfc^T on the matrix units (a BF16 weight has scale 1)
+    const uint32_t Mp = uint32_t(pad64(n)), K = dfc_.K;
+    id<MTLComputeCommandEncoder> e = q_->encoder();
+    const uint32_t xa[4] = {K, uint32_t(n), K, 0};
+    [e setComputePipelineState:q_->pipe("x_bf16")];
+    bind(e, {cap_, dxb_});
+    [e setBytes:xa length:16 atIndex:2];
+    [q_->pre(e) dispatchThreads:MTLSizeMake(K, Mp, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    MmArgs m{Mp, dfc_.N, K, K, K, uint32_t(H), 0, 0, 0, 1};
+    [e setComputePipelineState:q_->pipe("mm_nt_b")];
+    bind(e, {dxb_, dfc_.w, dctx_});
+    bind_args(e, 3, m);
+    [q_->pre(e) dispatchThreadgroups:MTLSizeMake(dfc_.N / 64, Mp / 64, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+  } else {
+    gemv(dfc_, cap_, dctx_, n, nfeat_ * H, H, false);
+  }
   norm(dctx_, dhnorm_, View{}, dctx_, n, H, 1, H, 0, H, 0, 3);
   for (DraftLayer& L : dl_) {
     gemv(L.k, dctx_, dk_, n, H, kvw, false);
