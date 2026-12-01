@@ -4,7 +4,7 @@
 // those of the 64-row launch, and stream_gemm_multi's targets bit for bit the single launches. The outputs are hashed
 // so two runs compare byte for byte. Inputs come from raw mt19937 words only (the standard fixes them).
 //
-// `--bench [name,...]`: the served shapes (grouped as the engine launches them) at 1 and 16 rows, event-timed over
+// `--bench [name,...]`: the served shapes (grouped as the engine launches them) at 1, 16, 32, 48 and 64 rows, event-timed over
 // enough weight copies that one pass walks >= 1.1 GB (the 32 MB MALL cannot hold it), 5 interleaved reps, the median
 // GB/s of codes + scales (the gate's method, scratch p1-hip-gemm-gate/vgs.ps1).
 #include "gpu_test.hpp"
@@ -403,9 +403,9 @@ bool test_multi() {
 
 // One split blob on two streams at once (a side prefill chunk beside the main step): each stream has its own split
 // counters, so every launch's bytes are those of the blob alone on the null stream.
-bool test_two_streams() {
+bool test_two_streams(int M) {
   std::mt19937 rng(31);
-  const int N = 1280, Kd = 5120, M = 16, reps = 40;  // the drafter conv projection: K split in 4
+  const int N = 1280, Kd = 5120, reps = 40;  // the drafter conv projection: K split in 4
   Mat w = make_mat(rng, N, Kd);
   bool ok = retile(w, "streams");
   K::stream_gemm_split_k(w.dw4, N, Kd), K::stream_gemm_split_k(w.dw8, N, Kd);
@@ -442,8 +442,9 @@ bool test_two_streams() {
     }
     const char* err = ragon::test::sync_error();
     ok &= same && !err;
-    std::printf("stream_gemm %-5s N=%d K=%d on two streams at once, %d launches each: bytes those of one stream %s%s%s\n",
-                fp4 ? "nvfp4" : "fp8", N, Kd, reps, same ? "yes ok" : "NO FAIL", err ? ", error " : "", err ? err : "");
+    std::printf("stream_gemm %-5s N=%d K=%d M=%d on two streams at once, %d launches each: bytes those of one stream "
+                "%s%s%s\n",
+                fp4 ? "nvfp4" : "fp8", N, Kd, M, reps, same ? "yes ok" : "NO FAIL", err ? ", error " : "", err ? err : "");
   }
   for (auto s : st) (void)gpu::stream_destroy(s);
   for (int j = 0; j < 2; ++j)
@@ -493,6 +494,8 @@ void bench(const std::string& only) {
   };
   const long long kMinBytes = 1100000000LL;
   const int kReps = 5;
+  // One sequence's verify is 16 rows; 32, 48 and 64 are two to four sequences batched (one weight read for all).
+  constexpr int kMs[] = {1, 16, 32, 48, 64}, kNM = 5, kMaxM = 64;
   hipEvent_t e0, e1;
   (void)hipEventCreate(&e0), (void)hipEventCreate(&e1);
   std::printf("ROW,name,fmt,K,N,bytes,copies,launches,M,us,ev_gbs,ev_min,ev_max\n");
@@ -537,17 +540,17 @@ void bench(const std::string& only) {
         }
         bufs.push_back(p);
       }
-    float* dx = ragon::test::alloc<float>(size_t(16) * Kd);
-    fill(reinterpret_cast<uint8_t*>(dx), size_t(16) * Kd * 4, 99u, 0);
-    std::vector<float> xs(size_t(16) * Kd);
+    float* dx = ragon::test::alloc<float>(size_t(kMaxM) * Kd);
+    fill(reinterpret_cast<uint8_t*>(dx), size_t(kMaxM) * Kd * 4, 99u, 0);
+    std::vector<float> xs(size_t(kMaxM) * Kd);
     std::mt19937 rng(3);
     for (auto& v : xs) v = value(rng);
     ragon::test::h2d(dx, xs.data(), xs.size() * 4);
-    uint16_t* xh = ragon::test::alloc<uint16_t>(size_t(16) * Kd);
-    float* xinv = ragon::test::alloc<float>(16);
-    to_half(dx, 16, Kd, xh, xinv);
+    uint16_t* xh = ragon::test::alloc<uint16_t>(size_t(kMaxM) * Kd);
+    float* xinv = ragon::test::alloc<float>(kMaxM);
+    to_half(dx, kMaxM, Kd, xh, xinv);
     std::vector<float*> ys;
-    for (int N : g.Ns) ys.push_back(ragon::test::alloc<float>(size_t(16) * N));
+    for (int N : g.Ns) ys.push_back(ragon::test::alloc<float>(size_t(kMaxM) * N));
     const auto* xhh = reinterpret_cast<const gpu::half*>(xh);
     auto launch = [&](int c, int M) {
       K::StreamTarget t[4];
@@ -557,14 +560,14 @@ void bench(const std::string& only) {
     const int per = static_cast<int>(
         std::max(1.0, std::min(std::max(1.0, 400.0 / L), std::ceil(8e9 / (double(bytes) * L)))));
     const int n = L * per;
-    for (int M : {1, 16})
+    for (int M : kMs)
       for (int w = 0; w < 2; ++w)
         for (int c = 0; c < L; ++c) launch(c, M);
     (void)hipDeviceSynchronize();
-    std::vector<double> ev[2];
+    std::vector<double> ev[kNM];
     for (int rep = 0; rep < kReps; ++rep)
-      for (int mi = 0; mi < 2; ++mi) {
-        const int M = mi ? 16 : 1;
+      for (int mi = 0; mi < kNM; ++mi) {
+        const int M = kMs[mi];
         (void)hipEventRecord(e0, nullptr);
         for (int i = 0; i < per; ++i)
           for (int c = 0; c < L; ++c) launch(c, M);
@@ -577,10 +580,10 @@ void bench(const std::string& only) {
     const char* err = ragon::test::sync_error();
     std::string ns;
     for (int i = 0; i < nt; ++i) ns += (i ? "|" : "") + std::to_string(g.Ns[i]);
-    for (int mi = 0; mi < 2; ++mi) {
+    for (int mi = 0; mi < kNM; ++mi) {
       const double med = median(ev[mi]);
       std::printf("ROW,%s,%s,%d,%s,%lld,%d,%d,%d,%.1f,%.1f,%.1f,%.1f%s%s\n", g.name, g.fp4 ? "nvfp4" : "fp8", Kd,
-                  ns.c_str(), bytes, L, n, mi ? 16 : 1, double(bytes) / (med * 1e3), med,
+                  ns.c_str(), bytes, L, n, kMs[mi], double(bytes) / (med * 1e3), med,
                   *std::min_element(ev[mi].begin(), ev[mi].end()), *std::max_element(ev[mi].begin(), ev[mi].end()),
                   err ? ",error " : "", err ? err : "");
     }
@@ -719,7 +722,8 @@ int main(int argc, char** argv) {
   ok &= test_gemm(4096, 1024, 19, true, {1, 16, 17, 64});   // 256 tiles: no split even marked
   ok &= test_gemm(1280, 5120, 29, true, {1, 16, 64});       // the drafter conv projection: K split in 4
   ok &= test_multi();
-  ok &= test_two_streams();
+  ok &= test_two_streams(16);
+  ok &= test_two_streams(33);  // three row tiles: every tile's partials in the stream's slot
   ok &= test_gather();
   std::printf("HASH gemm %016llx retile %016llx\n", static_cast<unsigned long long>(g_hash_gemm),
               static_cast<unsigned long long>(g_hash_retile));

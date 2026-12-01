@@ -42,10 +42,11 @@ typedef u32 v4u __attribute__((ext_vector_type(4)));
 typedef u32 v8u __attribute__((ext_vector_type(8)));
 
 constexpr int kTileK = 64;                 // K per tile
-constexpr int kKC = 256;                   // K per LDS chunk
+constexpr int kKC = 256;                   // K per split chunk (splits() and the one-tile LDS chunk)
 constexpr int kXPad = 16;                  // LDS row padding (halves)
-constexpr int kXSt = kKC + kXPad;          // LDS row stride
-constexpr int kRows = 16;                  // rows per pass (one WMMA tile); more rows run as 16-row passes
+constexpr int kRows = 16;                  // rows per WMMA tile; a launch runs up to kMaxRowTiles of them
+constexpr int kMaxRowTiles = kMaxStreamRows / kRows;
+constexpr int kPartStride = kMaxRowTiles * 256;  // split partial floats per (tile column, split)
 constexpr int kMaxTargets = 4;
 constexpr int kFp4Waves = 8;               // the gate's NVFP4 block: 256 threads
 constexpr int kFp8Waves = 32;              // the gate's FP8 block: 1024 threads
@@ -107,12 +108,86 @@ __device__ __forceinline__ void bar() {
   __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup");
 }
 
-// One wave: the 16 weight rows of tile column nt for all of K, against the pass's 16 activation rows. x is the pass's
-// first row; rows at or past M are staged as zeros.
-template <bool FP4, int BW>
+// x staging for MT 16-row tiles of rows: KC halves of every row per chunk, double-buffered in LDS; rows at or past M
+// are zeros. KC is 256 for one tile (the gate's) and 128 for more: four tiles' double buffer is then 36 KB of the 64 KB
+// a workgroup may hold (68 KB at 256). The chunk only stages x; a tile's WMMA order over K is the same at any chunk.
+template <int BW, int MT>
+struct Stage {
+  static constexpr int KC = MT == 1 ? kKC : kKC / 2;
+  static constexpr int XST = KC + kXPad;  // LDS row stride
+  static constexpr int BUF = MT * kRows * XST;  // halves per buffer
+  static constexpr u32 NV = MT * kRows * KC / 8;  // 16-byte loads per chunk
+  static constexpr u32 PER = (NV + BW * 32 - 1) / (BW * 32);
+  v4u pre[PER];
+  __device__ __forceinline__ void load(const hf* x, int M, int K, int kb, int kend, u32 tid) {
+    const int kc = min(KC, kend - kb);
+#pragma unroll
+    for (u32 p = 0; p < PER; p++) {
+      const u32 i = tid + p * BW * 32, r = i / (KC / 8), c = (i % (KC / 8)) * 8;
+      v4u v = {0, 0, 0, 0};
+      if (i < NV && (int)r < M && (int)c < kc) v = *(const v4u*)(x + (u64)r * K + kb + c);
+      pre[p] = v;
+    }
+  }
+  __device__ __forceinline__ void store(hf* buf, u32 tid) const {
+#pragma unroll
+    for (u32 p = 0; p < PER; p++) {
+      const u32 i = tid + p * BW * 32, r = i / (KC / 8), c = (i % (KC / 8)) * 8;
+      if (i < NV) *(v4u*)(buf + r * XST + c) = pre[p];
+    }
+  }
+};
+
+// The B operands of one 64-K step from the lane's 16 decoded halves of each 32-K half (own0, own1): swap halves
+// across the wave so lanes 0-15 hold K 0-15 / 16-31 and lanes 16-31 the other two quarters.
+__device__ __forceinline__ void b_operands(const v8u& own0, const v8u& own1, u32 half, v16h* bq) {
+  v8u oth0, oth1;
+#pragma unroll
+  for (int e = 0; e < 8; e++) { oth0[e] = xswap(own0[e]); oth1[e] = xswap(own1[e]); }
+  bq[0] = __builtin_bit_cast(v16h, half ? oth0 : own0);
+  bq[1] = __builtin_bit_cast(v16h, half ? oth1 : own1);
+  bq[2] = __builtin_bit_cast(v16h, half ? own0 : oth0);
+  bq[3] = __builtin_bit_cast(v16h, half ? own1 : oth1);
+}
+// One lane's 32 NVFP4 values (16 code bytes at c, two E4M3 block scales at s2) -> its 4 B operands.
+__device__ __forceinline__ void b_nvfp4(const uint8_t* c16, const uint8_t* s2p, u32 half, v16h* bq) {
+  const v4u c = __builtin_nontemporal_load((const v4u*)c16);
+  const u32 s2 = *(const unsigned short*)s2p;
+  const v2h sa = e4m3_h2(s2 & 0xFF), sb = e4m3_h2(s2 >> 8);
+  v8u own0, own1;
+  v2h o[8];
+  dec_fp4(c.x, sa, o);
+  dec_fp4(c.y, sa, o + 4);
+#pragma unroll
+  for (int e = 0; e < 8; e++) own0[e] = as_u(o[e]);
+  dec_fp4(c.z, sb, o);
+  dec_fp4(c.w, sb, o + 4);
+#pragma unroll
+  for (int e = 0; e < 8; e++) own1[e] = as_u(o[e]);
+  b_operands(own0, own1, half, bq);
+}
+// The decoded weight tile times every staged row tile: four WMMAs per tile, each tile's in K order.
+template <int MT, int XST>
+__device__ __forceinline__ void mma(const hf* xs, u32 r16, int kk, const v16h* bq, v8f* acc) {
+#pragma unroll
+  for (int q = 0; q < 4; q++)
+#pragma unroll
+    for (int t = 0; t < MT; t++) {
+      const v16h a = *(const v16h*)(xs + (t * kRows + r16) * XST + kk + q * 16);
+      acc[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, bq[q], acc[t]);
+    }
+}
+
+// One wave: the 16 weight rows of tile column nt for all of K (or its split's part), against every row of x in MT
+// 16-row tiles. Each weight tile is read and decoded once for all MT tiles: rows 17-64 cost WMMAs, not another
+// pass over the weights (the 16-row passes this replaced read the weights once per 16 rows, so a two-sequence verify
+// of 32 rows cost about twice a one-sequence one on gfx1151).
+template <bool FP4, int BW, int MT>
 __global__ void __launch_bounds__(BW * 32) stream_kernel(const gpu::half* __restrict__ xg,
                                                          const float* __restrict__ xinv, int M, int K, Targets T) {
-  __shared__ __attribute__((aligned(16))) hf XS[2 * kRows * kXSt];
+  using St = Stage<BW, MT>;
+  constexpr int KC = St::KC;
+  __shared__ __attribute__((aligned(16))) hf XS[2 * St::BUF];
   const hf* x = reinterpret_cast<const hf*>(xg);
   const int b = blockIdx.x;
   int ti = 0;
@@ -126,52 +201,22 @@ __global__ void __launch_bounds__(BW * 32) stream_kernel(const gpu::half* __rest
   const int S = T.S[ti], rel = b - T.b0[ti], s = rel / T.cb[ti];
   const u32 nt = (rel - s * T.cb[ti]) * BW + wave;
   const bool valid = nt < ntiles;  // wave-uniform
-  const int kbeg = s * (K / S), kend = kbeg + K / S;  // S > 1 only when K / S is a whole number of chunks
+  const int kbeg = s * (K / S), kend = kbeg + K / S;  // S > 1 only when K / S is a whole number of 256-K chunks
   const uint8_t* __restrict__ sc = w + static_cast<size_t>(N) * K / 2;
 
-  constexpr u32 NV = kRows * kKC / 8;  // 16-byte loads per chunk
-  constexpr u32 PER = (NV + BW * 32 - 1) / (BW * 32);
-  v4u pre[PER];
-  auto xload = [&](int kb) {
-    const int kc = min(kKC, kend - kb);
-#pragma unroll
-    for (u32 p = 0; p < PER; p++) {
-      const u32 i = tid + p * BW * 32, r = i / (kKC / 8), c = (i % (kKC / 8)) * 8;
-      v4u v = {0, 0, 0, 0};
-      if (i < NV && (int)r < M && (int)c < kc) v = *(const v4u*)(x + (u64)r * K + kb + c);
-      pre[p] = v;
-    }
-  };
-  auto xstore = [&](hf* buf) {
-#pragma unroll
-    for (u32 p = 0; p < PER; p++) {
-      const u32 i = tid + p * BW * 32, r = i / (kKC / 8), c = (i % (kKC / 8)) * 8;
-      if (i < NV) *(v4u*)(buf + r * kXSt + c) = pre[p];
-    }
-  };
-
-  v8f acc = {};
-  // One 64-K step of the wave's tile: decode, swap halves, four WMMAs.
+  St st;
+  v8f acc[MT] = {};
+  // One 64-K step of the wave's tile: decode, swap halves, 4 x MT WMMAs.
   auto step = [&](const hf* xs, int k0, int kk) {
     const u64 tile = (u64)((k0 + kk) / kTileK) * ntiles + nt;
-    v8u own0, own1;
+    v16h bq[4];
     if constexpr (FP4) {
-      const v4u c = __builtin_nontemporal_load((const v4u*)(w + tile * 512 + r16 * 32 + half * 16));
-      const u32 s2 = *(const unsigned short*)(sc + tile * 64 + r16 * 4 + half * 2);
-      const v2h sa = e4m3_h2(s2 & 0xFF), sb = e4m3_h2(s2 >> 8);
-      v2h o[8];
-      dec_fp4(c.x, sa, o);
-      dec_fp4(c.y, sa, o + 4);
-#pragma unroll
-      for (int e = 0; e < 8; e++) own0[e] = as_u(o[e]);
-      dec_fp4(c.z, sb, o);
-      dec_fp4(c.w, sb, o + 4);
-#pragma unroll
-      for (int e = 0; e < 8; e++) own1[e] = as_u(o[e]);
+      b_nvfp4(w + tile * 512 + r16 * 32 + half * 16, sc + tile * 64 + r16 * 4 + half * 2, half, bq);
     } else {
       const uint8_t* base = w + tile * 1024 + r16 * 64 + half * 32;
       const v4u c0 = __builtin_nontemporal_load((const v4u*)base);
       const v4u c1 = __builtin_nontemporal_load((const v4u*)(base + 16));
+      v8u own0, own1;
       v2h o[8];
       dec_fp8(c0.x, o); dec_fp8(c0.y, o + 2); dec_fp8(c0.z, o + 4); dec_fp8(c0.w, o + 6);
 #pragma unroll
@@ -179,65 +224,61 @@ __global__ void __launch_bounds__(BW * 32) stream_kernel(const gpu::half* __rest
       dec_fp8(c1.x, o); dec_fp8(c1.y, o + 2); dec_fp8(c1.z, o + 4); dec_fp8(c1.w, o + 6);
 #pragma unroll
       for (int e = 0; e < 8; e++) own1[e] = as_u(o[e]);
+      b_operands(own0, own1, half, bq);
     }
-    v8u oth0, oth1;
-#pragma unroll
-    for (int e = 0; e < 8; e++) { oth0[e] = xswap(own0[e]); oth1[e] = xswap(own1[e]); }
-    v16h bq[4];
-    bq[0] = __builtin_bit_cast(v16h, half ? oth0 : own0);
-    bq[1] = __builtin_bit_cast(v16h, half ? oth1 : own1);
-    bq[2] = __builtin_bit_cast(v16h, half ? own0 : oth0);
-    bq[3] = __builtin_bit_cast(v16h, half ? own1 : oth1);
-#pragma unroll
-    for (int q = 0; q < 4; q++) {
-      const v16h a = *(const v16h*)(xs + r16 * kXSt + kk + q * 16);
-      acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, bq[q], acc);
-    }
+    mma<MT, St::XST>(xs, r16, kk, bq, acc);
   };
 
-  xload(kbeg);
-  xstore(XS);
+  st.load(x, M, K, kbeg, kend, tid);
+  st.store(XS, tid);
   bar();
-  for (int k0 = kbeg; k0 < kend; k0 += kKC) {
-    const int c = (k0 - kbeg) / kKC;
-    const hf* xs = XS + (c & 1) * (kRows * kXSt);
-    const bool more = k0 + kKC < kend;
-    if (more) xload(k0 + kKC);
+  for (int k0 = kbeg; k0 < kend; k0 += KC) {
+    const int c = (k0 - kbeg) / KC;
+    const hf* xs = XS + (c & 1) * St::BUF;
+    const bool more = k0 + KC < kend;
+    if (more) st.load(x, M, K, k0 + KC, kend, tid);
     if (valid) {
-      if (k0 + kKC <= kend) {
+      if (k0 + KC <= kend) {
 #pragma unroll 2
-        for (int kk = 0; kk < kKC; kk += kTileK) step(xs, k0, kk);
+        for (int kk = 0; kk < KC; kk += kTileK) step(xs, k0, kk);
       } else {
         for (int kk = 0; kk < kend - k0; kk += kTileK) step(xs, k0, kk);
       }
     }
-    if (more) xstore(XS + ((c + 1) & 1) * (kRows * kXSt));
+    if (more) st.store(XS + ((c + 1) & 1) * St::BUF, tid);
     bar();
   }
   if (!valid) return;
   if (S > 1) {
-    // Split K: every split stores its partial tile and takes a ticket; the last one adds the S partials in split
-    // order (its own from registers: the same values), so the sum is fixed whichever block finishes last.
-    float* __restrict__ part = T.part[ti] + static_cast<u64>(nt) * S * 256 + lane * 8;
-    *(v8f*)(part + s * 256) = acc;
+    // Split K: every split stores its partial tiles and takes a ticket; the last one adds the S partials in split
+    // order (its own from registers: the same values), so the sum is fixed whichever block finishes last. Partials
+    // are [tile column][split][kMaxRowTiles][256] whatever MT.
+    float* __restrict__ part = T.part[ti] + static_cast<u64>(nt) * S * kPartStride + lane * 8;
+#pragma unroll
+    for (int t = 0; t < MT; t++) *(v8f*)(part + s * kPartStride + t * 256) = acc[t];
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
     u32 old = 0;
     if (lane == 0) old = __hip_atomic_fetch_add(T.cnt[ti] + nt, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
     old = __builtin_amdgcn_readfirstlane(old);
     if (old != static_cast<u32>(S - 1)) return;
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-    v8f sum = s == 0 ? acc : *(const v8f*)part;
-    for (int j = 1; j < S; ++j) sum += j == s ? acc : *(const v8f*)(part + j * 256);
-    acc = sum;
+#pragma unroll
+    for (int t = 0; t < MT; t++) {
+      v8f sum = s == 0 ? acc[t] : *(const v8f*)(part + t * 256);
+      for (int j = 1; j < S; ++j) sum += j == s ? acc[t] : *(const v8f*)(part + j * kPartStride + t * 256);
+      acc[t] = sum;
+    }
     if (lane == 0) __hip_atomic_store(T.cnt[ti] + nt, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
   }
   const float scale = T.scale[ti];
   float* __restrict__ y = T.y[ti];
 #pragma unroll
-  for (int r = 0; r < 8; r++) {
-    const int m = 2 * r + half;
-    if (m < M) y[(u64)m * N + nt * 16 + r16] = acc[r] * scale * xinv[m];
-  }
+  for (int t = 0; t < MT; t++)
+#pragma unroll
+    for (int r = 0; r < 8; r++) {
+      const int m = t * kRows + 2 * r + half;
+      if (m < M) y[(u64)m * N + nt * 16 + r16] = acc[t][r] * scale * xinv[m];
+    }
 }
 
 // The sparse head's gathered launch (stream_gemm_gather_nvfp4_kmajor): one wave per 16 output columns j0 .. j0 + 15 of
@@ -246,12 +287,14 @@ __global__ void __launch_bounds__(BW * 32) stream_kernel(const gpu::half* __rest
 // with S = 1, so a selected row's logit is bit for bit the full head's (WMMA's columns are independent: a column's
 // result depends only on its own B values and A). Columns at or past *nrows read row 0 and are written -inf; a wave
 // whose 16 columns are all past it only stages x.
-template <int BW>
+template <int BW, int MT>
 __global__ void __launch_bounds__(BW * 32) gather_kernel(const gpu::half* __restrict__ xg, const float* __restrict__ xinv,
                                                          int M, int K, const uint8_t* __restrict__ w, int N, float scale,
                                                          const int* __restrict__ rows, const int* __restrict__ nrows,
                                                          int cap, float* __restrict__ y) {
-  __shared__ __attribute__((aligned(16))) hf XS[2 * kRows * kXSt];
+  using St = Stage<BW, MT>;
+  constexpr int KC = St::KC;
+  __shared__ __attribute__((aligned(16))) hf XS[2 * St::BUF];
   const hf* x = reinterpret_cast<const hf*>(xg);
   const u32 tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, half = lane >> 4, r16 = lane & 15;
   const u32 ntiles = N / 16;
@@ -261,86 +304,44 @@ __global__ void __launch_bounds__(BW * 32) gather_kernel(const gpu::half* __rest
   const int n = (j < nr && j < cap) ? rows[j] : 0;
   const u64 rt = n >> 4, rr = n & 15;
   const uint8_t* __restrict__ sc = w + static_cast<size_t>(N) * K / 2;
-  const int kbeg = 0, kend = K;
 
-  constexpr u32 NV = kRows * kKC / 8;
-  constexpr u32 PER = (NV + BW * 32 - 1) / (BW * 32);
-  v4u pre[PER];
-  auto xload = [&](int kb) {
-    const int kc = min(kKC, kend - kb);
-#pragma unroll
-    for (u32 p = 0; p < PER; p++) {
-      const u32 i = tid + p * BW * 32, r = i / (kKC / 8), c = (i % (kKC / 8)) * 8;
-      v4u v = {0, 0, 0, 0};
-      if (i < NV && (int)r < M && (int)c < kc) v = *(const v4u*)(x + (u64)r * K + kb + c);
-      pre[p] = v;
-    }
-  };
-  auto xstore = [&](hf* buf) {
-#pragma unroll
-    for (u32 p = 0; p < PER; p++) {
-      const u32 i = tid + p * BW * 32, r = i / (kKC / 8), c = (i % (kKC / 8)) * 8;
-      if (i < NV) *(v4u*)(buf + r * kXSt + c) = pre[p];
-    }
-  };
-
-  v8f acc = {};
+  St st;
+  v8f acc[MT] = {};
   auto step = [&](const hf* xs, int k0, int kk) {
     const u64 tile = (u64)((k0 + kk) / kTileK) * ntiles + rt;
-    v8u own0, own1;
-    const v4u c = __builtin_nontemporal_load((const v4u*)(w + tile * 512 + rr * 32 + half * 16));
-    const u32 s2 = *(const unsigned short*)(sc + tile * 64 + rr * 4 + half * 2);
-    const v2h sa = e4m3_h2(s2 & 0xFF), sb = e4m3_h2(s2 >> 8);
-    v2h o[8];
-    dec_fp4(c.x, sa, o);
-    dec_fp4(c.y, sa, o + 4);
-#pragma unroll
-    for (int e = 0; e < 8; e++) own0[e] = as_u(o[e]);
-    dec_fp4(c.z, sb, o);
-    dec_fp4(c.w, sb, o + 4);
-#pragma unroll
-    for (int e = 0; e < 8; e++) own1[e] = as_u(o[e]);
-    v8u oth0, oth1;
-#pragma unroll
-    for (int e = 0; e < 8; e++) { oth0[e] = xswap(own0[e]); oth1[e] = xswap(own1[e]); }
     v16h bq[4];
-    bq[0] = __builtin_bit_cast(v16h, half ? oth0 : own0);
-    bq[1] = __builtin_bit_cast(v16h, half ? oth1 : own1);
-    bq[2] = __builtin_bit_cast(v16h, half ? own0 : oth0);
-    bq[3] = __builtin_bit_cast(v16h, half ? own1 : oth1);
-#pragma unroll
-    for (int q = 0; q < 4; q++) {
-      const v16h a = *(const v16h*)(xs + r16 * kXSt + kk + q * 16);
-      acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, bq[q], acc);
-    }
+    b_nvfp4(w + tile * 512 + rr * 32 + half * 16, sc + tile * 64 + rr * 4 + half * 2, half, bq);
+    mma<MT, St::XST>(xs, r16, kk, bq, acc);
   };
 
-  xload(kbeg);
-  xstore(XS);
+  st.load(x, M, K, 0, K, tid);
+  st.store(XS, tid);
   bar();
-  for (int k0 = kbeg; k0 < kend; k0 += kKC) {
-    const int c = (k0 - kbeg) / kKC;
-    const hf* xs = XS + (c & 1) * (kRows * kXSt);
-    const bool more = k0 + kKC < kend;
-    if (more) xload(k0 + kKC);
+  for (int k0 = 0; k0 < K; k0 += KC) {
+    const int c = k0 / KC;
+    const hf* xs = XS + (c & 1) * St::BUF;
+    const bool more = k0 + KC < K;
+    if (more) st.load(x, M, K, k0 + KC, K, tid);
     if (valid) {
-      if (k0 + kKC <= kend) {
+      if (k0 + KC <= K) {
 #pragma unroll 2
-        for (int kk = 0; kk < kKC; kk += kTileK) step(xs, k0, kk);
+        for (int kk = 0; kk < KC; kk += kTileK) step(xs, k0, kk);
       } else {
-        for (int kk = 0; kk < kend - k0; kk += kTileK) step(xs, k0, kk);
+        for (int kk = 0; kk < K - k0; kk += kTileK) step(xs, k0, kk);
       }
     }
-    if (more) xstore(XS + ((c + 1) & 1) * (kRows * kXSt));
+    if (more) st.store(XS + ((c + 1) & 1) * St::BUF, tid);
     bar();
   }
   if (j0 >= cap) return;
   const bool live = valid && j < nr;
 #pragma unroll
-  for (int r = 0; r < 8; r++) {
-    const int m = 2 * r + half;
-    if (m < M) y[(u64)m * cap + j] = live ? acc[r] * scale * xinv[m] : -INFINITY;
-  }
+  for (int t = 0; t < MT; t++)
+#pragma unroll
+    for (int r = 0; r < 8; r++) {
+      const int m = t * kRows + 2 * r + half;
+      if (m < M) y[(u64)m * cap + j] = live ? acc[t][r] * scale * xinv[m] : -INFINITY;
+    }
 }
 
 void check_shape(int N, int K, const char* what) {
@@ -369,7 +370,7 @@ int splits(int N, int K) {
 constexpr int kStreamSlots = 4;
 struct Scratch {
   int N = 0, K = 0, S = 0;
-  float* part = nullptr;  // [kStreamSlots][tiles * S * 256]
+  float* part = nullptr;  // [kStreamSlots][tiles * S * kPartStride]
   u32* cnt = nullptr;     // [kStreamSlots][tiles]
   gpu::Stream bound[kStreamSlots] = {};
   int nbound = 0;
@@ -410,12 +411,18 @@ int split_slot(const void* w, int N, int K, gpu::Stream st, Slot* slot) {
     e.bound[e.nbound++] = st;
   }
   const size_t tiles = N / 16;
-  slot->part = e.part + i * tiles * e.S * 256;
+  slot->part = e.part + i * tiles * e.S * kPartStride;
   slot->cnt = e.cnt + i * tiles;
   return e.S;
 }
 
-// The rows run in passes of 16 (each row's arithmetic is the same in any pass); the targets of one launch share x.
+// All M rows in one launch of ceil(M / 16) row tiles (each row's arithmetic is the same at any M); the targets of one
+// launch share x.
+template <bool FP4, int MT>
+void launch_stream(const gpu::half* x, const float* xinv, int M, int K, int blocks, const Targets& T, gpu::Stream s) {
+  constexpr int BW = FP4 ? kFp4Waves : kFp8Waves;
+  launch_kernel("stream_gemm", stream_kernel<FP4, BW, MT>, dim3(blocks), dim3(BW * 32), 0, s, x, xinv, M, K, T);
+}
 template <bool FP4>
 void dispatch(const gpu::half* x, const float* xinv, int M, const StreamTarget* t, int n, int K, gpu::Stream s) {
   if (M < 1 || M > kMaxStreamRows) throw std::runtime_error("stream_gemm: M must be in [1, 64]");
@@ -438,10 +445,12 @@ void dispatch(const gpu::half* x, const float* xinv, int M, const StreamTarget* 
     blocks += T.S[i] * T.cb[i];
   }
   T.b0[n] = blocks;
-  for (int m0 = 0; m0 < M; m0 += kRows) {
-    for (int i = 0; i < n; ++i) T.y[i] = t[i].y + static_cast<size_t>(m0) * t[i].N;
-    launch_kernel("stream_gemm", stream_kernel<FP4, BW>, dim3(blocks), dim3(BW * 32), 0, s,
-                  x + static_cast<size_t>(m0) * K, xinv + m0, std::min(kRows, M - m0), K, T);
+  for (int i = 0; i < n; ++i) T.y[i] = t[i].y;
+  switch ((M + kRows - 1) / kRows) {
+    case 1: launch_stream<FP4, 1>(x, xinv, M, K, blocks, T, s); break;
+    case 2: launch_stream<FP4, 2>(x, xinv, M, K, blocks, T, s); break;
+    case 3: launch_stream<FP4, 3>(x, xinv, M, K, blocks, T, s); break;
+    default: launch_stream<FP4, 4>(x, xinv, M, K, blocks, T, s); break;
   }
 }
 
@@ -652,6 +661,14 @@ void stream_gemm_multi(bool nvfp4, const gpu::half* x, const float* xinv, int M,
   else dispatch<false>(x, xinv, M, t, n, K, s);
 }
 
+template <int MT>
+void launch_gather(const gpu::half* x, const float* xinv, int M, int K, const uint8_t* w, int N, float scale2,
+                   const int* rows, const int* nrows, int cap, float* y, int blocks, gpu::Stream s) {
+  constexpr int BW = kFp4Waves;
+  launch_kernel("stream_gemm_gather", gather_kernel<BW, MT>, dim3(blocks), dim3(BW * 32), 0, s, x, xinv, M, K, w, N,
+                scale2, rows, nrows, cap, y);
+}
+
 void stream_gemm_gather_nvfp4_kmajor(const gpu::half* x, const float* xinv, int M, const uint8_t* w, float scale2,
                                      const int* rows, const int* nrows, int cap, float* y, int N, int K, gpu::Stream s) {
   check_shape(N, K, "stream_gemm_gather");
@@ -662,10 +679,12 @@ void stream_gemm_gather_nvfp4_kmajor(const gpu::half* x, const float* xinv, int 
   if (splits(N, K) != 1) throw std::runtime_error("stream_gemm_gather: a weight that splits K");
   constexpr int BW = kFp4Waves;
   const int blocks = (cap / 16 + BW - 1) / BW;
-  for (int m0 = 0; m0 < M; m0 += kRows)
-    launch_kernel("stream_gemm_gather", gather_kernel<BW>, dim3(blocks), dim3(BW * 32), 0, s,
-                  x + static_cast<size_t>(m0) * K, xinv + m0, std::min(kRows, M - m0), K, w, N, scale2, rows, nrows,
-                  cap, y + static_cast<size_t>(m0) * cap);
+  switch ((M + kRows - 1) / kRows) {  // all M rows in one launch, as dispatch()
+    case 1: launch_gather<1>(x, xinv, M, K, w, N, scale2, rows, nrows, cap, y, blocks, s); break;
+    case 2: launch_gather<2>(x, xinv, M, K, w, N, scale2, rows, nrows, cap, y, blocks, s); break;
+    case 3: launch_gather<3>(x, xinv, M, K, w, N, scale2, rows, nrows, cap, y, blocks, s); break;
+    default: launch_gather<4>(x, xinv, M, K, w, N, scale2, rows, nrows, cap, y, blocks, s); break;
+  }
 }
 
 void stream_gemm_split_k(const uint8_t* w, int N, int K) {
@@ -678,7 +697,7 @@ void stream_gemm_split_k(const uint8_t* w, int N, int K) {
   const size_t tiles = N / 16;
   Scratch n{N, K, S};
   const char* step = "partials";
-  gpu::Error err = gpu::device_alloc(&n.part, kStreamSlots * tiles * S * 256 * sizeof(float));
+  gpu::Error err = gpu::device_alloc(&n.part, kStreamSlots * tiles * S * kPartStride * sizeof(float));
   if (err == gpu::kSuccess) step = "counters", err = gpu::device_alloc(&n.cnt, kStreamSlots * tiles * sizeof(u32));
   if (err == gpu::kSuccess) step = "counter reset", err = gpu::memset_sync(n.cnt, 0, kStreamSlots * tiles * sizeof(u32));
   if (err != gpu::kSuccess) {
