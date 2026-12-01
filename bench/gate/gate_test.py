@@ -259,6 +259,16 @@ class Ballast(unittest.TestCase):
 
 
 class Driver(unittest.TestCase):
+    def test_loopback_port_free_or_refused(self):
+        import socket
+        p = g.loopback_port()
+        self.assertTrue(p and p > 0)
+        with socket.socket() as busy:
+            busy.bind(("127.0.0.1", 0))
+            busy.listen(1)
+            self.assertIsNone(g.loopback_port(busy.getsockname()[1]))
+        self.assertEqual(g.loopback_port(p), p)
+
     def test_override_replaces_and_appends(self):
         args = ["--max-context", "196608", "--sessions", "3", "--graphs"]
         self.assertEqual(g.override(args, {"--sessions": "8", "--max-context": 65536, "--admit-reserve-mb": 12288}),

@@ -37,6 +37,7 @@ import random
 import re
 import shlex
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -82,6 +83,18 @@ def override(args, extra):
     for k, v in extra.items():
         out += [k, str(v)]
     return out
+
+
+
+def loopback_port(port=0):
+    """A loopback port the gate's servers can bind: port 0 picks a free one, a given port must be free (else None).
+    A fixed default collided with a node's own services on the GB10 box (127.0.0.1:18100 is the accounts service)."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        try:
+            s.bind(("127.0.0.1", port))
+        except OSError:
+            return None
+        return s.getsockname()[1]
 
 
 def mem_now():
@@ -269,7 +282,10 @@ class Gate:
         self.profile = json.load(open(a.profile or HERE / f"{a.platform}.json"))
         pr = self.profile
         self.binary = Path(a.build).resolve() / "ragon-serve"
-        self.port = a.port
+        self.port = loopback_port(a.port)
+        if self.port is None:
+            print(f"gate: 127.0.0.1:{a.port} is in use; pass a free --port or leave it out", file=sys.stderr)
+            raise SystemExit(2)   # a setup error, as the other ones
         self.model_name = pr["served_model_name"]
         self.snaps = {k: snapshot(pr[k]) for k in ("model", "draft", "sparse_head")}
         self.serve_args = ["--model", str(self.snaps["model"]), "--served-model-name", self.model_name,
@@ -620,7 +636,7 @@ def main(argv=None):
     ap.add_argument("--profile", help="default bench/gate/<platform>.json")
     ap.add_argument("--commit", help="the build's commit, when its source is not a git checkout")
     ap.add_argument("--reps", type=int, default=3)
-    ap.add_argument("--port", type=int, default=18100)
+    ap.add_argument("--port", type=int, default=0, help="loopback port of the servers; default a free one")
     ap.add_argument("--deadline", help="HH:MM UTC: no step starts that cannot finish by then")
     ap.add_argument("--steps", help="only these steps (comma-separated: L3+L4,L1,L2-4-cold,...,P1,P2+P4,P3)")
     ap.add_argument("--l4-idle-s", type=float, default=3600)
