@@ -1180,7 +1180,13 @@ template [[host_name("attn_flash6_192")]] kernel void attn_flash<6, 12, 192, 16>
 // hold the same row's 16 consecutive columns starting at a multiple of 16 (a column chunk).
 // SPLIT (the verify rows, T <= 10): one 64-row tile, keys split in chunks of sp.x over grid x (sp.y chunks); o is
 // then the attn_combine partials [T][H][nchunks][2 + D] (m in natural log units, the row sum, the unnormalized O).
-template <uint G, uint BC, bool SPLIT>
+// LAY 0 (Apple 9/10, measured on M5 Max and M5 Pro): as described above. LAY 1 (measured on an M2 Ultra, Apple 8):
+// elements 4g..4g+3 of a thread are columns c, c+1, c+32, c+33 of one row, and lanes l, l^1, l^8, l^9 hold that row's
+// columns c0..c0+7 and c0+32..c0+39 (c0 a multiple of 8 below 32): the same 16-column chunks, interleaved. The engine
+// measures the layout at start (layout_probe) and runs the variant that matches, or none.
+template <uint LAY> inline uint f2_col(uint e) { return LAY == 0 ? e : (e & 1u) + (e >> 1) * 32u; }
+template <uint LAY> inline uint f2_chunk(uint c) { return LAY == 0 ? c / 16 : (c % 32) / 8; }
+template <uint G, uint BC, bool SPLIT, uint LAY>
 kernel void attn_flash2(device bfloat* qg [[buffer(0)]], device bfloat* kc [[buffer(1)]],
                         device bfloat* vc [[buffer(2)]], device float* o [[buffer(3)]],
                         constant PrefAttnArgs& a [[buffer(4)]], constant uint& dbg [[buffer(5)]],
@@ -1188,6 +1194,7 @@ kernel void attn_flash2(device bfloat* qg [[buffer(0)]], device bfloat* kc [[buf
                         uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
   constexpr uint D = 256, BR = 64, NSG = 8, NG = BR * BC / (32 * NSG * 4), NCH = BC / 16;
   constexpr float TAU = 8.0f;
+  static_assert(LAY == 0 || BC == 64, "the pair layout is measured for 64-key blocks");
   threadgroup bfloat sP[BR * BC];
   threadgroup float smx[NCH * BR];  // per column chunk row maxima, then the final per chunk row sums
   threadgroup float sa[BR];
@@ -1243,13 +1250,13 @@ kernel void attn_flash2(device bfloat* qg [[buffer(0)]], device bfloat* kc [[buf
 #pragma unroll
       for (uint e = 0; e < 4; ++e) {
         const uint i = 4 * k + e;
-        const float s = (full || j0 + cc[k] + e < nn[k]) ? cS[i] * M_LOG2E_F : -INFINITY;
+        const float s = (full || j0 + cc[k] + f2_col<LAY>(e) < nn[k]) ? cS[i] * M_LOG2E_F : -INFINITY;
         cS[i] = s;
         x = max(x, s);
       }
       x = max(x, simd_shuffle_xor(x, 1));
       x = max(x, simd_shuffle_xor(x, 8));
-      if (wr) smx[(cc[k] / 16) * BR + rr[k]] = x;
+      if (wr) smx[f2_chunk<LAY>(cc[k]) * BR + rr[k]] = x;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     bool resc = false;
@@ -1270,9 +1277,14 @@ kernel void attn_flash2(device bfloat* qg [[buffer(0)]], device bfloat* kc [[buf
       float4 p4;
 #pragma unroll
       for (uint e = 0; e < 4; ++e) p4[e] = m[k] == -INFINITY ? 0.0f : exp2(cS[4 * k + e] - m[k]);
-      *(threadgroup bfloat4*)(sP + r * BC + cc[k]) = bfloat4(p4);
+      if (LAY == 0) {
+        *(threadgroup bfloat4*)(sP + r * BC + cc[k]) = bfloat4(p4);
+      } else {
+        *(threadgroup bfloat2*)(sP + r * BC + cc[k]) = bfloat2(p4.xy);
+        *(threadgroup bfloat2*)(sP + r * BC + cc[k] + 32) = bfloat2(p4.zw);
+      }
       l[k] = l[k] * al + (p4[0] + p4[1] + p4[2] + p4[3]);
-      if (wr && cc[k] < 16) sa[r] = al;
+      if (wr && f2_chunk<LAY>(cc[k]) == 0) sa[r] = al;
     }
     if (resc) sflag = it;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1291,8 +1303,8 @@ kernel void attn_flash2(device bfloat* qg [[buffer(0)]], device bfloat* kc [[buf
     float x = l[k];
     x += simd_shuffle_xor(x, 1);
     x += simd_shuffle_xor(x, 8);
-    if (wr) smx[(cc[k] / 16) * BR + rr[k]] = x;
-    if (SPLIT && wr && cc[k] < 16) sa[rr[k]] = m[k];
+    if (wr) smx[f2_chunk<LAY>(cc[k]) * BR + rr[k]] = x;
+    if (SPLIT && wr && f2_chunk<LAY>(cc[k]) == 0) sa[rr[k]] = m[k];
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const uint H = a.H;
@@ -1326,8 +1338,10 @@ kernel void attn_flash2(device bfloat* qg [[buffer(0)]], device bfloat* kc [[buf
       o[(ulong)t * H * D + (kvh * G + r % G) * D + c] = t < a.T && s > 0.0f ? cO[i] / s : 0.0f;
     }
 }
-template [[host_name("attn_flash2_6")]] kernel void attn_flash2<6, 64, false>(device bfloat*, device bfloat*, device bfloat*, device float*, constant PrefAttnArgs&, constant uint&, constant uint2&, uint2, uint, uint, uint);
-template [[host_name("attn_flash2_6s")]] kernel void attn_flash2<6, 64, true>(device bfloat*, device bfloat*, device bfloat*, device float*, constant PrefAttnArgs&, constant uint&, constant uint2&, uint2, uint, uint, uint);
+template [[host_name("attn_flash2_6")]] kernel void attn_flash2<6, 64, false, 0>(device bfloat*, device bfloat*, device bfloat*, device float*, constant PrefAttnArgs&, constant uint&, constant uint2&, uint2, uint, uint, uint);
+template [[host_name("attn_flash2_6s")]] kernel void attn_flash2<6, 64, true, 0>(device bfloat*, device bfloat*, device bfloat*, device float*, constant PrefAttnArgs&, constant uint&, constant uint2&, uint2, uint, uint, uint);
+template [[host_name("attn_flash2_6p")]] kernel void attn_flash2<6, 64, false, 1>(device bfloat*, device bfloat*, device bfloat*, device float*, constant PrefAttnArgs&, constant uint&, constant uint2&, uint2, uint, uint, uint);
+template [[host_name("attn_flash2_6sp")]] kernel void attn_flash2<6, 64, true, 1>(device bfloat*, device bfloat*, device bfloat*, device float*, constant PrefAttnArgs&, constant uint&, constant uint2&, uint2, uint, uint, uint);
 
 // Causal softmax over S [H][Tp][kvp] f32 -> P bfloat (masked and padded entries 0). Grid (Tp, H), 256 threads.
 kernel void softmax_causal(device const float* S [[buffer(0)]], device bfloat* P [[buffer(1)]],
@@ -1831,12 +1845,14 @@ inline bool tk_better(float a, uint ia, float b, uint ib) { return a > b || (a =
 kernel void topk16_rows(device const float* x [[buffer(0)]], device float* vals [[buffer(1)]],
                         device uint* ids [[buffer(2)]], constant TopkArgs& a [[buffer(3)]],
                         uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-                        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+                        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                        uint nt [[threads_per_threadgroup]], uint nsg [[simdgroups_per_threadgroup]]) {
+  // nt is the pipeline's limit rounded to whole simdgroups (1024 on Apple 9/10, 832 on an M2 Ultra), at most 32 simdgroups
   float tv[16];
   uint ti[16];
   for (uint k = 0; k < 16; ++k) { tv[k] = -INFINITY; ti[k] = 0xFFFFFFFFu; }
   device const float* xr = x + (ulong)row * a.n;
-  const uint per = (a.n + 1023) / 1024, i0 = tid * per, i1 = min(i0 + per, a.n);
+  const uint per = (a.n + nt - 1) / nt, i0 = min(tid * per, a.n), i1 = min(i0 + per, a.n);
   for (uint i = i0; i < i1; ++i) {
     const float v = xr[i];
     if (!(v > tv[15])) continue;  // ids rise within a slice: an equal value never displaces an earlier one
@@ -1861,7 +1877,7 @@ kernel void topk16_rows(device const float* x [[buffer(0)]], device float* vals 
     if (tid == 0) {
       float b = sv[0];
       uint bix = si[0];
-      for (uint s = 1; s < 32; ++s)
+      for (uint s = 1; s < nsg; ++s)
         if (tk_better(sv[s], si[s], b, bix)) { b = sv[s]; bix = si[s]; }
       vals[row * 16 + r] = b;
       ids[row * 16 + r] = bix;
@@ -2065,4 +2081,48 @@ kernel void sh_write(device const uint* keys [[buffer(0)]], device const uchar* 
 kernel void sh_ids(device const uint* rows [[buffer(0)]], device uint* ids [[buffer(1)]], constant uint& n [[buffer(2)]],
                    uint i [[thread_position_in_grid]]) {
   if (i < n) ids[i] = rows[ids[i]];
+}
+
+// layout_probe: the per-thread element map of the cooperative destination attn_flash2 uses (a 64x64 float tile from
+// bfloat 64x256 by 256x64 over 8 simdgroups, operand types as there) and of the simdgroup 8x8 matrices gemv8 fills by
+// thread_elements(). out: [256 threads][17] (row << 16 | col per element, ~0 when not valid, then the capacity), then
+// [32 lanes][4] (the values a lane holds of a half and of a float 8x8 loaded from m[i][j] = 8i + j). One threadgroup of 256.
+kernel void layout_probe(device bfloat* qg [[buffer(0)]], device uint* out [[buffer(1)]],
+                         uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+  constexpr uint D = 256, BR = 64, BC = 64, NSG = 8;
+  auto tQ = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(qg, dextents<int32_t, 2>(D, BR), array<int32_t, 2>{1, int(D)});
+  auto tK = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(qg, dextents<int32_t, 2>(D, BC), array<int32_t, 2>{1, int(D)});
+  constexpr auto d1 = matmul2d_descriptor(BR, BC, D, false, true, false);
+  matmul2d<d1, execution_simdgroups<NSG>> op1;
+  auto mQ = tQ.slice(0, 0);
+  auto mK0 = tK.slice(0, 0);
+  auto cS = op1.template get_destination_cooperative_tensor<decltype(mQ), decltype(mK0), float>();
+  for (uint16_t i = 0; i < 16; ++i) {
+    uint v = ~0u;
+    if (i < cS.get_capacity() && cS.is_valid_element(i)) {
+      const auto ix = cS.get_multidimensional_index(i);
+      v = (uint(ix[1]) << 16) | uint(ix[0]);
+    }
+    out[tid * 17 + i] = v;
+  }
+  out[tid * 17 + 16] = uint(cS.get_capacity());
+  threadgroup half mh[64];
+  threadgroup float mf[64];
+  if (tid < 64) {
+    mh[tid] = half(tid);
+    mf[tid] = float(tid);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0) {
+    simdgroup_half8x8 A;
+    simdgroup_float8x8 F;
+    simdgroup_load(A, mh, 8);
+    simdgroup_load(F, mf, 8);
+    device uint* p = out + 256 * 17 + lane * 4;
+    p[0] = uint(float(A.thread_elements()[0]));
+    p[1] = uint(float(A.thread_elements()[1]));
+    p[2] = uint(F.thread_elements()[0]);
+    p[3] = uint(F.thread_elements()[1]);
+  }
 }

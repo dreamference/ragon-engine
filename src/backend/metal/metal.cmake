@@ -55,3 +55,11 @@ target_link_libraries(ragon-serve PRIVATE ragon_metal ragon_api_host)
 # The tokenizer tool (token ids of a text), to check the Mac's tokenization against the CUDA build's.
 add_executable(ragon-tokenize tools/ragon_tokenize.cpp)
 target_link_libraries(ragon-tokenize PRIVATE ragon_api_host)
+
+# The kernels whose correctness depends on the GPU generation (tensor-op tile layout, per-pipeline thread limits)
+# against CPU references on synthetic inputs; needs a Metal device, no model.
+enable_testing()
+add_executable(ragon-metal-kernel-tests tests/metal_kernel_tests.mm)
+target_compile_options(ragon-metal-kernel-tests PRIVATE -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+target_link_libraries(ragon-metal-kernel-tests PRIVATE ragon_metal)
+add_test(NAME metal_kernels COMMAND ragon-metal-kernel-tests)
