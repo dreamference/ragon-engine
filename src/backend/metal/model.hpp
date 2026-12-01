@@ -87,7 +87,9 @@ class Model {
  public:
   using Dump = std::function<void(const std::string& name, View v, std::vector<int64_t> shape)>;
 
-  void load(Queue& q, const std::string& dir, int max_ctx, int chunk);
+  // full_logits: logits() holds a whole chunk of rows (the run tool's dump and teacher modes); otherwise 64 rows,
+  // all that serving reads (one row, a speculative verify of <= 16, the drafter's block), and forward() stops on more.
+  void load(Queue& q, const std::string& dir, int max_ctx, int chunk, bool full_logits = false);
   // The start-up check load() ends with: a short fixed prompt through each attention path (a 64-row tile chunk, the
   // verify rows at 9 and 4 tokens, one decode token, and a 10-token sequence from position 0), twice; stops the
   // process when a logit is not finite or the two runs differ in any bit (a kernel this GPU does not run right).
@@ -274,7 +276,7 @@ class Model {
   View embed_, final_norm_;
   Lin head_;
   int H_ = 0, KV_ = 0, D_ = 0, Hk_ = 0, Hv_ = 0, Dk_ = 0, Dv_ = 0, hidden_ = 0, ffn_ = 0, V_ = 0, rot_ = 0;
-  int max_ctx_ = 0, C_ = 0, nchunk_max_ = 32, mm_min_ = 64;
+  int max_ctx_ = 0, C_ = 0, nchunk_max_ = 32, mm_min_ = 64, logit_rows_ = 0;
   bool attn_gqa_ = true;
   int mq_nch_ = 32;  // verify attention key chunks (RAGON_METAL_MQ_NCH, 0: the decode kernel per row)
   bool g8_ = true;  // the simdgroup-matrix GEMV for 2..8 rows (gemv8)
