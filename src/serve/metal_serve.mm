@@ -1101,9 +1101,11 @@ int main(int argc, char** argv) {
     // One short prefill on the matmul path, then the row counts a prompt's tail feeds (the last turn header) and a
     // decode row, in slot 0, which reset() and the next prompt's positions overwrite. RAGON_METAL_WARMUP=0: none.
     const char* wu = std::getenv("RAGON_METAL_WARMUP");
-    if (!wu || std::atoi(wu) != 0) {
+    // n + 4 positions must fit the context: a short --max-context gets a shorter warmup, below 5 none.
+    const int wn = std::min({chunk, max_ctx - 4, wu && std::atoi(wu) > 1 ? std::atoi(wu) : 128});
+    if ((!wu || std::atoi(wu) != 0) && wn >= 1) {
       const double tw = now_s();
-      const int n = std::min(chunk, wu && std::atoi(wu) > 1 ? std::atoi(wu) : 128);
+      const int n = wn;
       std::vector<uint32_t> w(size_t(n + 8), uint32_t(sp.im_start >= 0 ? sp.im_start : 0));
       m.prefill(w.data(), n);
       m.forward(w.data(), 3, n, false);
