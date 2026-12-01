@@ -55,3 +55,23 @@ inside a daytime GPU window, never beside another job.
 Each run writes one JSON file per load and step, and a summary that names, for every number (rule 7): the box, the
 build (commit), the model files (repository and revision), the prompts (the agentlong manifest's SHA-256), the
 repetitions, the one command that re-runs it, and whether the outputs agreed with the reference.
+
+## Running it
+
+    bench/gate/gate.sh --platform gb10 --build DIR --previous RUNDIR --out RUNDIR [--deadline HH:MM]
+
+The driver (`bench/gate/gate.py`) starts ragon-serve with the platform profile's flags (`bench/gate/gb10.json`:
+production's flags, the model, drafter and sparse-head revisions, and the P-step settings), runs the loads and steps
+above three times with the idle hour of L4 once per repetition and the other loads in between (about 2 h 15 min a
+repetition on the GB10 box), and writes `RUNDIR/rep<N>/<step>.json`, `samples.jsonl` (MemAvailable and memory
+pressure every 0.5 s) and `summary.json`; it exits 1 when the pass rule fails. Without `--previous` the run is the
+baseline the next release is compared with. `bench/gate/passrule.py SUMMARY --previous SUMMARY` re-evaluates a
+recorded run. The settings the GB10 profile uses:
+
+- P2: `--admit-reserve-mb 12288` and a ballast target of 10,240 MB (the reserve minus 2 GB). With the default
+  reserve of 8,192 MB, the reserve minus 2 GB would cross the 8,192 MB floor, which the ballast never does.
+- P3: `--sessions 8 --max-context 65536`, L2 at 16 streams `--warm`; eight sessions of 196,608 tokens do not fit.
+- L4: no bar yet; the time to first token is reported.
+
+The ballast (`bench/gate/ballast.py`) locks and writes anonymous memory until MemAvailable reaches its target, gives
+memory back within 1,024 MB of the floor, and frees everything when signalled or when the driver exits.
