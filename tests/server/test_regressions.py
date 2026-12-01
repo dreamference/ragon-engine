@@ -51,6 +51,17 @@ def greedy_completion(server, prompt, max_tokens=24, **extra):
     return server.post("/v1/completions", body)
 
 
+def pool_tokens(server, sessions):
+    """The token pool the harness budgets against: the resident sessions times max_model_len, or with paged KV
+    the positions the page pool holds when that is fewer (ragon:kv_pages_total pages of 64 positions)."""
+    pool = sessions * server.max_model_len
+    status, text = server.request("/metrics")
+    for line in text.splitlines() if status == 200 else []:
+        if line.startswith("ragon:kv_pages_total"):
+            pool = min(pool, int(float(line.rsplit(" ", 1)[1])) * 64)
+    return pool
+
+
 def resident_sessions(server):
     """The number of resident session slots (ragon:sessions in /metrics; 1 for a server without the gauge)."""
     status, text = server.request("/metrics")
@@ -682,7 +693,7 @@ def test_metrics_has_the_harness_gauges(server):
     /metrics and refuses to start while another client's request runs; its parallelism divides
     sglang:max_total_num_tokens by its per-task budget (API §6). Check: the three gauges are there,
     running is 1 while a request streams and 0 after, and the pool equals the resident sessions times
-    max_model_len (M4 §1)."""
+    max_model_len (M4 §1), or the page pool's positions when paged KV holds fewer."""
     def gauges():
         status, text = server.request("/metrics")
         assert status == 200
@@ -696,7 +707,7 @@ def test_metrics_has_the_harness_gauges(server):
     idle = gauges()
     assert set(idle) == {"sglang:num_running_reqs", "sglang:num_queue_reqs", "sglang:max_total_num_tokens"}, idle
     assert idle["sglang:num_running_reqs"] == 0 and idle["sglang:num_queue_reqs"] == 0
-    assert idle["sglang:max_total_num_tokens"] == resident_sessions(server) * server.max_model_len
+    assert idle["sglang:max_total_num_tokens"] == pool_tokens(server, resident_sessions(server))
     r = server.open_stream("/v1/completions", {"prompt": "Count from one to two hundred, separated by commas: 1, 2, 3,",
                                                "max_tokens": 300, "temperature": 0, "stream": True})
     try:
