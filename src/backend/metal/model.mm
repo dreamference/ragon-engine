@@ -892,8 +892,23 @@ void Model::ane_setup() {
     std::fprintf(stderr, "metal model: Neural Engine split off: %s\n", why.c_str());
     return;
   }
-  ane_in_ = q_->alloc(size_t(hidden_) * C_ * 2);
-  ane_out_ = q_->alloc(size_t(hidden_) * C_ * 2);
+  // The ANE's surfaces become GPU buffers over the same memory when the size is a whole number of pages (the chunk
+  // of 2048 rows is: 20 MB = 1280 pages), which saves two 20 MB copies a layer; otherwise the GPU side has its own
+  // buffers and the host copies.
+  const size_t sbytes = size_t(hidden_) * C_ * 2;
+  auto wrap = [&](void* p) -> View {
+    if (sbytes % 16384 || reinterpret_cast<uintptr_t>(p) % 16384) return {};
+    id<MTLBuffer> b = [q_->dev newBufferWithBytesNoCopy:p length:sbytes options:MTLResourceStorageModeShared deallocator:nil];
+    return b ? View{b, 0} : View{};
+  };
+  ane_in_ = wrap(ane_->in());
+  ane_out_ = wrap(const_cast<uint16_t*>(ane_->out()));
+  ane_copy_ = ane_in_.empty() || ane_out_.empty();
+  if (ane_copy_) {
+    ane_in_ = q_->alloc(sbytes);
+    ane_out_ = q_->alloc(sbytes);
+  }
+  std::fprintf(stderr, "metal model: Neural Engine surfaces %s\n", ane_copy_ ? "copied to the GPU buffers" : "shared with the GPU");
   ane_ne_ = -1;  // set from the first layer's weights (ane_calibrate)
 }
 
@@ -1032,7 +1047,7 @@ void Model::layer(size_t i, int T, int pos0, const Dump& dump) {
     [e setBytes:a length:12 atIndex:2];
     [q_->pre(e) dispatchThreads:MTLSizeMake(C_, hidden_, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
     q_->sync();  // the ANE reads the surface: the input must be complete before it starts
-    std::memcpy(ane_->in(), ane_in_.host<void>(), size_t(hidden_) * C_ * 2);
+    if (ane_copy_) std::memcpy(ane_->in(), ane_in_.host<void>(), size_t(hidden_) * C_ * 2);
     ane_->begin(int(i));
   }
   gemv(gate, xn_, gb_, T, hidden_, ffn_, false);
@@ -1059,7 +1074,7 @@ void Model::layer(size_t i, int T, int pos0, const Dump& dump) {
   if (ane) {
     q_->sync();
     if (ane_->join()) {
-      std::memcpy(ane_out_.host<void>(), ane_->out(), size_t(hidden_) * C_ * 2);
+      if (ane_copy_) std::memcpy(ane_out_.host<void>(), ane_->out(), size_t(hidden_) * C_ * 2);
       const uint32_t a[3] = {uint32_t(hidden_), uint32_t(T), uint32_t(C_)};
       e = q_->encoder();
       [e setComputePipelineState:q_->pipe("ane_add")];

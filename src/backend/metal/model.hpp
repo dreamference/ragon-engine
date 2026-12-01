@@ -303,7 +303,7 @@ class Model {
   // last ane_ne_ intermediate channels of layer-major prefill chunks run on the ANE while the GPU does the rest.
   int ane_mode_ = 0;  // 0 off, 1 on, 2 on with the compile forced to fail
   int ane_ne_ = 0;    // channels on the ANE (0: not set up, or given up for good)
-  bool ane_tried_ = false;
+  bool ane_tried_ = false, ane_copy_ = false;  // ane_copy_: the GPU buffers are copies of the ANE surfaces
   std::unique_ptr<ane::Ffn> ane_;
   View ane_in_, ane_out_;
   void ane_setup();                       // first layer-major prefill: open the client and pick the share
