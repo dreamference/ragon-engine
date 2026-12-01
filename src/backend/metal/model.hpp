@@ -152,9 +152,10 @@ class Model {
   void spec_lane_commit(int slot, int k);
   void spec_lane_drop(int slot);
   int verify_rows() const { return vrows_; }  // the most rows one spec_batch verifies
-  // Whether one spec_batch over the lanes beats the lanes taking turns on this GPU. Apple 10 (M5) only: on the M2
-  // Ultra a 32-row verify costs 4.2x an 8-row one (compute-bound), so 4 batched lanes run level with turn-taking
-  // and 2 lie 15 % behind. The serve engine's default; RAGON_METAL_BATCH=0|1 overrides it.
+  // Whether one spec_batch over the lanes beats the lanes taking turns on this GPU: on none measured yet. The 9..32-row
+  // forward runs on the simdgroup MMA, compute-bound: a 32-row verify costs 4.2x an 8-row one on the M2 Ultra and
+  // 2.6x on the M5 Pro, and 4 short streams ran 2 % (M2 Ultra) and 5 % (M5 Pro) slower batched than taking turns.
+  // The serve engine's default; RAGON_METAL_BATCH=1 turns the rounds on.
   bool batch_pays() const { return batch_pays_; }
   // Session slots (eng-metal-sessions-1): slots_init(n, snaps) after the drafter and the sparse head gives the model
   // n independent sequences, each with its own attention KV cache, GDN conv and recurrent state, drafter K/V ring and
