@@ -1,6 +1,6 @@
 // ragon-metal-run: greedy decode on the Metal backend (METAL spec, first lane), no drafter.
 //   ragon-metal-run --model DIR --prompts-ids FILE [--check FILE] [--max-tokens N] [--greedy-out FILE]
-//                   [--ban-eos] [--ctx N] [--chunk C]
+//                   [--ban-eos] [--ctx N] [--chunk C] [--logits-out FILE]
 //   ragon-metal-run --model DIR --prompts-ids FILE --teacher FILE    (argmax agreement on a reference continuation)
 //     [--teacher-chunk N]  feed the continuation N tokens a step (default --chunk; 1 scores the decode path)
 //   ragon-metal-run --model DIR --prompt-ids 1,2,3 --dump DIR      (per-layer check dumps, .npy f32)
@@ -184,7 +184,7 @@ int main(int argc, char** argv) {
     std::string model, prompts_file, check_file, greedy_out, dump_dir, teacher_file;
     std::vector<std::vector<uint32_t>> prompts;
     int max_tokens = 256, ctx = 40960, chunk = 128, teacher_chunk = 0, spec_block = 0;
-    std::string draft_dir, sparse_head_dir;
+    std::string draft_dir, sparse_head_dir, logits_out;
     bool step_curve = false;
     bool ban_eos = false, stdio = false;
     for (int i = 1; i < argc; ++i) {
@@ -211,6 +211,7 @@ int main(int argc, char** argv) {
       else if (a == "--stdio") stdio = true;
       else if (a == "--step-curve") step_curve = true;
       else if (a == "--draft") draft_dir = next();
+      else if (a == "--logits-out") logits_out = next();  // raw float32 logits of every prompt's last prefill row, appended
       else if (a == "--sparse-head-dir") sparse_head_dir = next();
       else if (a == "--spec-block") spec_block = std::stoi(next());
       else {
@@ -335,6 +336,13 @@ int main(int argc, char** argv) {
       const double tp = now();
       m.prefill(pr.data(), P);
       const double prefill_s = now() - tp;
+      if (!logits_out.empty()) {
+        std::FILE* lf = std::fopen(logits_out.c_str(), p == 0 ? "wb" : "ab");
+        if (lf) {
+          std::fwrite(m.logits(), 4, size_t(m.vocab()), lf);
+          std::fclose(lf);
+        }
+      }
       if (std::getenv("RAGON_METAL_LOGITS_HASH")) {  // exactness checks between prefill paths
         uint64_t hsh = 1469598103934665603ull;
         const unsigned char* b = reinterpret_cast<const unsigned char*>(m.logits());

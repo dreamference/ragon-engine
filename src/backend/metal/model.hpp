@@ -307,6 +307,7 @@ class Model {
   std::unique_ptr<ane::Ffn> ane_;
   View ane_in_, ane_out_;
   void ane_setup();                       // first layer-major prefill: open the client and pick the share
+  int ane_calibrate(Layer& L);            // the share: trial slices against the GPU's FFN time, kept on disk per machine
   void ane_build(size_t i, Layer& L);     // layer i's int8 slice from the dequantized half weights in wlay_
   bool ane_layer(size_t i, int T) const;  // layer i's chunk of T rows takes the split
   void ane_tail_gpu(Layer& L, int T);     // the slice on the GPU after an ANE failure
