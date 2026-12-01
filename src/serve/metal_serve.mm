@@ -58,6 +58,7 @@
 
 #include "backend/metal/model.hpp"
 #include "core/sampling.hpp"
+#include "core/session_start.hpp"
 #include "serve/api.hpp"
 #include "tokenizer/tokenizer.hpp"
 
@@ -225,10 +226,14 @@ struct Specials {
 
 class Engine {
  public:
-  Engine(Model& m, const Tokenizer& tok, Specials sp, int max_ctx, int chunk, bool ignore_eos, int spec_block)
-      : m_(m), tok_(tok), sp_(sp), max_ctx_(max_ctx), chunk_(chunk), spec_block_(m.has_draft() ? spec_block : 0) {
+  Engine(Model& m, const Tokenizer& tok, Specials sp, int max_ctx, int chunk, bool ignore_eos, int spec_block,
+         bool reopen)
+      : m_(m), tok_(tok), sp_(sp), max_ctx_(max_ctx), chunk_(chunk), spec_block_(m.has_draft() ? spec_block : 0),
+        reopen_(reopen) {
     sl_.resize(size_t(std::max(1, m.slots())));
-    for (Slot& s : sl_) s.snap_pos.assign(size_t(m.snaps()), -1), s.snap_used.assign(size_t(m.snaps()), 0);
+    for (Slot& s : sl_)
+      s.snap_pos.assign(size_t(m.snaps()), -1), s.snap_used.assign(size_t(m.snaps()), 0),
+          s.snap_full.assign(size_t(m.snaps()), 0);
     stop_ids_ = m.eos_ids;
     if (sp.im_end >= 0 && std::find(stop_ids_.begin(), stop_ids_.end(), sp.im_end) == stop_ids_.end())
       stop_ids_.push_back(sp.im_end);
@@ -305,27 +310,21 @@ class Engine {
       return;
     }
     std::vector<uint32_t> ids(j.prompt.begin(), j.prompt.end());
-    // The start (eng-metal-sessions-1): the session slot whose sequence the prompt extends, or the latest snapshot
-    // at or below the longest common prefix with any slot (restored in place, or copied into another slot: a fork),
-    // or a new sequence. The prompt always feeds at least one token. Snapshots are taken where the prompt starts
-    // feeding (the branch point of later forks), where its last turn header starts and where it ends.
+    // The start (eng-metal-sessions-1, core/session_start.hpp): the session slot whose sequence the prompt extends,
+    // or the latest snapshot at or below the longest common prefix with any slot (restored in place, or copied into
+    // another slot: a fork), or a new sequence. Snapshots are taken where the prompt starts feeding (the branch point
+    // of later forks), where its last turn header starts and where it ends; the last two also keep their logits row,
+    // so with --reopen the same prompt again (a reopened conversation) reads nothing.
     // A slot another running request holds (eng-metal-sessions-2) is never extended or taken: its rows below its
     // kept prefix and its snapshots there stay valid, so it can still be the source of a fork.
     const double tp = now_s();
-    int bs = -1, bk = -1;  // slot, snapshot (-1: the slot's sequence itself)
-    size_t reuse = 0;
-    for (size_t s = 0; s < sl_.size(); ++s) {
-      const std::vector<uint32_t>& f = sl_[s].fed;
-      size_t L = 0;
-      const size_t lim = std::min(f.size(), ids.size() - 1);
-      while (L < lim && f[L] == ids[L]) ++L;
-      if (!busy_[s] && !f.empty() && L == f.size() && (L > reuse || (L == reuse && bk >= 0)))
-        bs = int(s), bk = -1, reuse = L;
-      for (size_t k = 0; k < sl_[s].snap_pos.size(); ++k) {
-        const int p = sl_[s].snap_pos[k];
-        if (p > 0 && size_t(p) <= L && size_t(p) > reuse) bs = int(s), bk = int(k), reuse = size_t(p);
-      }
-    }
+    std::vector<ragon::StartSlot> view(sl_.size());
+    for (size_t s = 0; s < sl_.size(); ++s)
+      view[s] = ragon::StartSlot{&sl_[s].fed, &sl_[s].snap_pos, &sl_[s].snap_full, busy_[s] != 0};
+    const ragon::Start st = ragon::session_start(ids, view, reopen_);
+    const int bs = st.slot, bk = st.snap;  // slot, snapshot (-1: the slot's sequence itself)
+    const size_t reuse = st.reuse;
+    const bool again = reuse == size_t(P);  // the whole prompt is kept: nothing to read
     int ts = bs;  // the slot that runs the request
     if (bs < 0 || bk >= 0) {  // a new sequence or a snapshot: an empty free slot, else the free one used longest ago
       ts = -1;
@@ -355,14 +354,14 @@ class Engine {
     } else if (bs >= 0) {
       const double tc = now_s();
       if (ts != bs) {
-        how = "fork";
+        how = again ? "reopen fork" : "fork";
         forget(ts, 0);
         m_.copy_kv(bs, int(reuse));
       } else {
-        how = "restore";
+        how = again ? "reopen" : "restore";
         forget(ts, int(reuse));
       }
-      m_.snap_load(bs, bk);
+      m_.snap_load(bs, bk, again);
       sl_[size_t(bs)].snap_used[size_t(bk)] = ++tick_;
       copy_s = now_s() - tc;
     } else {
@@ -386,11 +385,11 @@ class Engine {
       m_.prefill(ids.data(), mid);
     }
     if (mid < P) {
-      save_snap(mid);
+      save_snap(mid, reopen_);
       feed(ids.data(), mid, P);
     }
     fed_ = ids;
-    if (m_.snaps() > 0 && size_t(P) > reuse) save_snap(P);
+    if (m_.snaps() > 0 && size_t(P) > reuse) save_snap(P, reopen_);
     const double prefill_s = now_s() - tp;
 
     const int ctx_left = max_ctx_ - P;
@@ -657,12 +656,14 @@ class Engine {
   std::vector<char> busy_;  // a slot a running request owns: never a target, but a fork may copy its kept prefix
   std::vector<std::thread> workers_;
   const bool feed8_ = !std::getenv("RAGON_METAL_FEED8") || std::atoi(std::getenv("RAGON_METAL_FEED8")) != 0;
+  const bool reopen_;  // --reopen: the snapshots where a prompt was read keep their logits row
   // A session slot: the sequence in the model's slot (prompt and the tokens fed after it) and the positions of its
-  // snapshots (-1: none).
+  // snapshots (-1: none), which of them kept their logits row.
   struct Slot {
     std::vector<uint32_t> fed;
     std::vector<int> snap_pos;
     std::vector<long> snap_used;
+    std::vector<char> snap_full;
     long used = 0;
   };
   std::vector<Slot> sl_;
@@ -675,19 +676,25 @@ class Engine {
     for (int& p : sl.snap_pos)
       if (p > from || from == 0) p = -1;
   }
-  // The current slot's state at pos into a free snapshot, else the one used longest ago.
-  void save_snap(int pos) {
+  // The current slot's state at pos into a free snapshot, else the one used longest ago. full: the model's logits
+  // are pos's row (a prompt was just read up to pos); a snapshot already at pos without them is taken again.
+  void save_snap(int pos, bool full = false) {
     Slot& sl = sl_[size_t(cs_)];
     size_t k = 0;
     long best = LONG_MAX;
     for (size_t i = 0; i < sl.snap_pos.size(); ++i) {
-      if (sl.snap_pos[i] == pos) return;  // already there
+      if (sl.snap_pos[i] == pos) {
+        if (sl.snap_full[i] || !full) return;  // already there
+        best = LONG_MIN, k = i;
+        break;
+      }
       const long u = sl.snap_pos[i] < 0 ? -1 : sl.snap_used[i];
       if (u < best) best = u, k = i;
     }
-    m_.snap_save(int(k));
+    m_.snap_save(int(k), full);
     sl.snap_pos[k] = pos;
     sl.snap_used[k] = ++tick_;
+    sl.snap_full[k] = full;
   }
   static std::string copy_note(double s) {
     if (s <= 0) return "";
@@ -1002,7 +1009,7 @@ int usage() {
                "usage: ragon-serve --model DIR [--host 127.0.0.1] [--port 8000] [--served-model-name NAME] "
                "[--max-context N] [--chunk C] [--keepalive-seconds N] [--repetition-detection P,p,R,K|off] "
                "[--repetition-report incomplete|completed] [--api-key KEY] [--pretokenizer production|checkpoint] "
-               "[--draft DIR [--spec-block N] [--sparse-head-dir DIR]] [--sessions N]\n");
+               "[--draft DIR [--spec-block N] [--sparse-head-dir DIR]] [--sessions N] [--reopen off|memory]\n");
   return 2;
 }
 
@@ -1012,7 +1019,7 @@ int main(int argc, char** argv) {
   @autoreleasepool {
     std::string model_dir, host = "127.0.0.1", name, pretokenizer = "production", repetition_arg, report = "incomplete";
     std::string api_key = std::getenv("RAGON_API_KEY") ? std::getenv("RAGON_API_KEY") : "";
-    std::string draft_dir, sparse_head_dir;
+    std::string draft_dir, sparse_head_dir, reopen = "off";
     int port = 8000, max_ctx = 65536, chunk = 2048, keepalive_s = 15, spec_block = 0, sessions = 1;
     for (int i = 1; i < argc; ++i) {
       const std::string a = argv[i];
@@ -1038,10 +1045,11 @@ int main(int argc, char** argv) {
       else if (a == "--spec-block") spec_block = std::atoi(next().c_str());
       else if (a == "--sparse-head-dir") sparse_head_dir = next();
       else if (a == "--sessions") sessions = std::atoi(next().c_str());
+      else if (a == "--reopen") reopen = next();
       else return usage();
     }
     if (model_dir.empty() || max_ctx < 2 || chunk < 1 || sessions < 1 || sessions > 16 || (report != "incomplete" && report != "completed") ||
-        (pretokenizer != "production" && pretokenizer != "checkpoint"))
+        (pretokenizer != "production" && pretokenizer != "checkpoint") || (reopen != "off" && reopen != "memory"))
       return usage();
     while (model_dir.size() > 1 && model_dir.back() == '/') model_dir.pop_back();
     if (name.empty()) name = model_dir.substr(model_dir.find_last_of('/') + 1);
@@ -1097,7 +1105,11 @@ int main(int argc, char** argv) {
     m.slots_init(sessions, snaps);
     std::fprintf(stderr, "metal serve: %d session slot%s of %.2f GiB, %d snapshots of %.0f MiB a slot\n", sessions,
                  sessions == 1 ? "" : "s", double(m.slot_bytes()) / (1 << 30), snaps, double(m.snap_bytes()) / (1 << 20));
-    Engine engine(m, tok, sp, max_ctx, chunk, ignore_eos, spec_block);
+    // --reopen memory: a prompt sent again (a reopened conversation) starts from the snapshot where it was read
+    // (its logits row kept with it, 0.95 MiB a snapshot) and reads nothing.
+    if (reopen != "off" && snaps == 0) std::fprintf(stderr, "metal serve: --reopen needs snapshots, off\n");
+    Engine engine(m, tok, sp, max_ctx, chunk, ignore_eos, spec_block, reopen != "off" && snaps > 0);
+    std::fprintf(stderr, "metal serve: reopen %s\n", reopen != "off" && snaps > 0 ? reopen.c_str() : "off");
     S.engine = &engine;
 
     signal(SIGPIPE, SIG_IGN);

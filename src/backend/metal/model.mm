@@ -1896,7 +1896,7 @@ void Model::copy_kv(int src, int rows) {
   }
 }
 
-void Model::snap_save(int k) {
+void Model::snap_save(int k, bool logits) {
   if (k < 0 || k >= nsnap_) fail("snap_save: no such snapshot");
   if (pend_n_) fail("snap_save: a deferred speculate step is not committed");
   Snap& P = slots_[size_t(cur_)].snaps[size_t(k)];
@@ -1926,14 +1926,22 @@ void Model::snap_save(int k) {
   // the mask is written by the host only (sh_observe), after every draft step that read it has finished
   if (sh_on_) P.mask.assign(sh_mask_.host<uint8_t>(), sh_mask_.host<uint8_t>() + V_);
   sh_get(P.sh);
+  if (logits) {
+    q_->sync();  // the forward that wrote the row has finished
+    P.logits.assign(logits_.host<float>(), logits_.host<float>() + V_);
+  } else {
+    P.logits.clear();
+  }
 }
 
-void Model::snap_load(int src, int k) {
+void Model::snap_load(int src, int k, bool logits) {
   if (src < 0 || src >= slots() || k < 0 || k >= nsnap_) fail("snap_load: no such snapshot");
   if (pend_n_) fail("snap_load: a deferred speculate step is not committed");
   const Snap& P = slots_[size_t(src)].snaps[size_t(k)];
   if (P.gdn.empty()) fail("snap_load: the snapshot was never saved");
-  q_->sync();  // nothing still running reads the mask the host overwrites below
+  if (logits && P.logits.size() != size_t(V_)) fail("snap_load: the snapshot kept no logits");
+  q_->sync();  // nothing still running reads the mask or the logits the host overwrites below
+  if (logits) std::memcpy(logits_.host<float>(), P.logits.data(), size_t(V_) * 4);
   size_t o = 0;
   for (const Layer& L : layers_) {
     if (L.attn) continue;
