@@ -31,6 +31,42 @@ void Queue::open() {
   NSError* err = nil;
   lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:kMetalKernelsSource] options:opts error:&err];
   if (!lib) die("kernel compile", err);
+  // The residency set is an optimisation: without it (older macOS, or creation fails) the engine runs as before.
+  if (@available(macOS 15.0, *)) {
+    MTLResidencySetDescriptor* rd = [MTLResidencySetDescriptor new];
+    rd.label = @"ragon";
+    rset = [dev newResidencySetWithDescriptor:rd error:&err];
+    if (rset) [q addResidencySet:rset];
+    else fprintf(stderr, "metal: no residency set (%s), continuing without\n",
+                 err ? err.localizedDescription.UTF8String : "unknown");
+  }
+}
+
+void Queue::keep_resident() {
+  if (!rset) return;
+  const double t = host_s();
+  if (made.size() == made_in_set && t - kept_at < 0.005) return;
+  if (made.size() != made_in_set) {
+    // A committed set retains its allocations, and a staged removal releases nothing until the next commit: empty
+    // the set and commit first, so a buffer the engine has dropped is freed now and its weak entry reads nil below
+    // (re-adding it would keep it alive for good).
+    [rset removeAllAllocations];
+    [rset commit];
+    size_t n = 0;
+    @autoreleasepool {
+      for (size_t i = 0; i < made.size(); ++i) {
+        id<MTLBuffer> b = made[i];
+        if (!b) continue;
+        [rset addAllocation:b];
+        made[n++] = b;
+      }
+    }
+    made.resize(n);
+    made_in_set = n;
+    [rset commit];
+  }
+  [rset requestResidency];
+  kept_at = t;
 }
 
 id<MTLComputePipelineState> Queue::pipe(const char* name, uint32_t rows, uint32_t fold) {
@@ -76,6 +112,7 @@ View Queue::alloc(size_t bytes) {
   id<MTLBuffer> b = [dev newBufferWithLength:(bytes ? bytes : 16) options:MTLResourceStorageModeShared];
   if (!b) die("buffer allocation", nil);
   std::memset([b contents], 0, [b length]);
+  if (rset) made.push_back(b);
   return {b, 0};
 }
 
@@ -94,6 +131,7 @@ void Queue::flush() {
   if (enc) [enc endEncoding];
   enc = nil;
   if (!cb) return;
+  keep_resident();
   [cb commit];
   if (trace) trace->emplace_back(cb, host_s());
   flushed.push_back(cb);
@@ -126,6 +164,7 @@ double Queue::sync() {
   enc = nil;
   if (!cb && flushed.empty()) return 0;
   if (cb) {
+    keep_resident();
     [cb commit];
     if (trace) trace->emplace_back(cb, host_s());
     flushed.push_back(cb);

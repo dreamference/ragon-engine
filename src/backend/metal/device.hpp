@@ -44,6 +44,13 @@ struct Queue {
   // RAGON_METAL_PROF=7 (measurement only): while set, every commit appends its buffer and the host time of the commit
   // (steady clock, the base of GPUStartTime); adds no wait, one pointer test a commit when unset.
   std::vector<std::pair<id<MTLCommandBuffer>, double>>* trace = nullptr;
+  // Residency: every buffer the engine makes or wraps (weights, KV, states, scratch) is listed weakly in made; the
+  // residency set attached to the queue holds the live ones, so the OS keeps them wired between requests instead
+  // of paging the mappings back in on the first steps after an idle or a long prefill.
+  id<MTLResidencySet> rset = nil;
+  std::vector<__weak id<MTLBuffer>> made;
+  size_t made_in_set = 0;  // made.size() when the set was last built
+  double kept_at = 0;      // host time of the last residency request
 
   // Opens the default device and compiles the kernels with safe math (no fast-math: correctness first).
   void open();
@@ -55,6 +62,12 @@ struct Queue {
   // (the M2 Ultra caps topk16_rows at 832 threads where the M5 allows 1024).
   uint32_t threads(const char* name, uint32_t want, bool shrink = false);
   View alloc(size_t bytes);  // shared storage, zeroed
+  void track(id<MTLBuffer> b) { if (rset) made.push_back(b); }  // a buffer made outside alloc (a wrapped checkpoint shard)
+  // Rebuilds the residency set from the live buffers when any were made since the last build (a replaced buffer
+  // drops out: the list is weak), then asks for residency; at most once in 5 ms (the OS may let a resident set's
+  // pages go cold while no request names it). Called at each commit: the first commit of a request after an idle
+  // asks again.
+  void keep_resident();
   id<MTLComputeCommandEncoder> encoder();
   id<MTLComputeCommandEncoder> pre(id<MTLComputeCommandEncoder> e) {
     if (conc_enc_ && !first_ && !overlap_) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];

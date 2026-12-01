@@ -94,6 +94,7 @@ void Checkpoint::open(Queue& q, const std::string& dir) {
       s.buf = [q.dev newBufferWithBytes:s.base length:s.size options:MTLResourceStorageModeShared];
       if (!s.buf) fail("buffer for " + s.path);
     }
+    q.track(s.buf);
     mapped_ += s.size;
   }
 }
@@ -1073,6 +1074,9 @@ void Model::trace_dump(double t0, const char* label, const std::vector<std::pair
                  ([b GPUStartTime] - t0) * 1e3, ([b GPUEndTime] - t0) * 1e3);
   }
   for (const auto& mk : marks) std::fprintf(stderr, "trace7 mark %s %.3f\n", mk.first, (mk.second - t0) * 1e3);
+  if (q_->rset)
+    std::fprintf(stderr, "trace7 resident %llu bytes in %llu buffers\n", (unsigned long long)[q_->rset allocatedSize],
+                 (unsigned long long)[q_->rset allocationCount]);
   std::fprintf(stderr, "trace7 end\n");
   trace_.clear();
 }
