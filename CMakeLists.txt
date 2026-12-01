@@ -155,6 +155,12 @@ add_test(NAME session_slots COMMAND ragon-session-slots-tests)
 add_executable(ragon-floor-tests tests/floor_tests.cpp)  # host only: the decode-rate floor (C3 A2/A3)
 target_include_directories(ragon-floor-tests PRIVATE src)
 add_test(NAME floor COMMAND ragon-floor-tests)
+add_executable(ragon-arrival-tests tests/arrival_tests.cpp)  # host only: arrivals read together
+target_include_directories(ragon-arrival-tests PRIVATE src)
+add_test(NAME arrival COMMAND ragon-arrival-tests)
+add_executable(ragon-fanout-tests tests/fanout_tests.cpp)  # host only: the wide regime's block
+target_include_directories(ragon-fanout-tests PRIVATE src)
+add_test(NAME fanout COMMAND ragon-fanout-tests)
 add_executable(ragon-drafter-routes-tests tests/drafter_routes_tests.cpp)  # host only: which drafter a request gets (MULTI_DRAFTER §2)
 target_include_directories(ragon-drafter-routes-tests PRIVATE src)
 target_link_libraries(ragon-drafter-routes-tests PRIVATE nlohmann_json::nlohmann_json)
