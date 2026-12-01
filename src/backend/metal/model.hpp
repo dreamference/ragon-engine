@@ -3,6 +3,7 @@
 // tokens at a position (prefill chunks and M=1 decode share it). Objective-C++ only.
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -154,6 +155,21 @@ class Model {
   void snap_save(int k, bool logits = false);
   void snap_load(int src, int k, bool logits = false);  // slot src's snapshot k into the current slot
   size_t slot_bytes() const, snap_bytes() const;
+  // The drive tier of reopen writes and reads a slot's state in place (unified memory: no staging copy). Both wait for
+  // the GPU first; the spans stay valid until the next call that queues work.
+  // kv_bytes: slot s's KV rows [row0, row0 + rows), every attention layer's K, V (and int8 scales) in layer order.
+  // snap_state: snapshot k of slot s with its logits: GDN and drafter state, sparse-head mask and window, the logits
+  // row; make: allocates them first (a snapshot loaded from the drive). snap_scalars: its sparse-head counters.
+  struct Bytes {
+    uint8_t* p;
+    size_t n;
+  };
+  std::vector<Bytes> kv_bytes(int s, int row0, int rows);
+  size_t kv_row_bytes() const;
+  std::vector<Bytes> snap_state(int s, int k, bool make);
+  size_t snap_state_bytes() const;
+  std::array<int32_t, 8> snap_scalars(int s, int k) const;
+  void snap_set_scalars(int s, int k, const std::array<int32_t, 8>& v);
   double spec_s[3] = {0, 0, 0};  // host seconds in the draft, the verify and the accept (commit encoding included)
   long spec_steps = 0, spec_tokens = 0;
   // RAGON_METAL_PROF=1: sync after each block and add its GPU seconds to prof[0..3] = attention, GDN, MLP, head;
