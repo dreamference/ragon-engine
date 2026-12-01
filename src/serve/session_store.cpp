@@ -218,13 +218,17 @@ SessionStore::SessionStore(const Options& o) : o_(o) {
     ::closedir(d);
   }
   ::mkdir(path_.c_str(), 0755);
-  quota_ = o_.quota;
-  if (!quota_) {
-    struct statvfs v{};
-    const uint64_t free_b = ::statvfs(o_.dir.c_str(), &v) == 0 ? uint64_t(v.f_bavail) * v.f_frsize : 0;
-    quota_ = std::min(free_b / 4, kQuotaCap);
-  }
+  quota_ = UINT64_MAX;
   scan();
+  // the room: a quarter of the space the store may use (the free space and its own files), at most 64 GiB; a
+  // smaller room when asked
+  struct statvfs v{};
+  const uint64_t free_b = ::statvfs(o_.dir.c_str(), &v) == 0 ? uint64_t(v.f_bavail) * v.f_frsize : 0;
+  quota_ = std::min((free_b + bytes_) / 4, kQuotaCap);
+  if (o_.quota) quota_ = std::min(quota_, o_.quota);
+  const size_t before = recs_.size();
+  gc(0, {});
+  if (recs_.size() < before) scan_note += " " + std::to_string(before - recs_.size()) + " removed for room;";
   if (dropped) scan_note += " removed " + std::to_string(dropped) + " files of another namespace;";
 }
 
@@ -310,7 +314,7 @@ void SessionStore::scan() {
     else ::unlink((path_ + "/" + n).c_str()), ++orphans;
   }
   scan_note = std::to_string(recs_.size()) + " saved conversations, " + std::to_string(named.size()) + " blocks, " +
-              std::to_string(bytes_ >> 20) + " MiB of " + std::to_string(quota_ >> 20) + " MiB;";
+              std::to_string(bytes_ >> 20) + " MiB;";
   if (bad) scan_note += " removed " + std::to_string(bad) + " unreadable records;";
   if (tmp + orphans) scan_note += " removed " + std::to_string(tmp + orphans) + " unfinished files;";
   gc(0, {});

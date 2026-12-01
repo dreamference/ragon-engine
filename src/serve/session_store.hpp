@@ -16,7 +16,7 @@
 // head, each block's own ids and predecessor equal to the record's, every segment's CRC32C. A refused record is
 // deleted and the prompt is read as without it; the reason is logged.
 //
-// Room: at most min(25 % of the free space at start, 64 GiB). Over it, the record used longest ago goes first, then
+// Room: at most min(25 % of the free space and the store at start, 64 GiB). Over it, the record used longest ago goes first, then
 // every block no record names (a shared head stays while any record names it). Files are written under a temporary
 // name and renamed, so a crash leaves at most a .tmp file or an unnamed block, both removed at the next start.
 //
@@ -57,7 +57,7 @@ class SessionStore {
     size_t row_bytes = 0;  // KV bytes of one row, all layers
     size_t state_bytes = 0;
     size_t block_rows = 2048;
-    uint64_t quota = 0;  // 0: min(25 % of the free space at start, 64 GiB)
+    uint64_t quota = 0;  // the room is min(25 % of the free space and the store at start, 64 GiB, quota if not 0)
     int threads = 4;
   };
   struct Found {

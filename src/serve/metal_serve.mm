@@ -1115,8 +1115,9 @@ int usage() {
 }  // namespace
 
 // The drive tier's namespace: what changes the saved bytes. The model, drafter and sparse-head files (name, size,
-// modification time), this executable, the chunk and every RAGON_ setting; another value of any of them starts an
-// empty store (the old one is deleted), so a saved state is never read by a build or a model that did not write it.
+// modification time), this executable, the chunk and every RAGON_ setting but the key, the keepalive and the room;
+// another value of any of them starts an empty store (the old one is deleted), so a saved state is never read by a
+// build or a model that did not write it.
 static uint64_t store_namespace(const std::vector<std::string>& dirs, int chunk, char** envp) {
   std::vector<std::string> parts{"chunk=" + std::to_string(chunk)};
   auto file = [&](const std::string& f) {
@@ -1133,8 +1134,12 @@ static uint64_t store_namespace(const std::vector<std::string>& dirs, int chunk,
   char exe[4096];
   uint32_t n = sizeof exe;
   if (_NSGetExecutablePath(exe, &n) == 0) file(exe);
-  for (char** e = envp; *e; ++e)
-    if (!std::strncmp(*e, "RAGON_", 6) && std::strncmp(*e, "RAGON_API_KEY=", 14)) parts.push_back(*e);
+  for (char** e = envp; *e; ++e) {
+    const std::string v = *e;
+    if (v.rfind("RAGON_", 0) == 0 && v.rfind("RAGON_API_KEY=", 0) && v.rfind("RAGON_KEEPALIVE_SECONDS=", 0) &&
+        v.rfind("RAGON_REOPEN_ROOM_GIB=", 0))
+      parts.push_back(v);
+  }
   std::sort(parts.begin(), parts.end());
   uint64_t h = 0x52474e5345535331ull;  // the namespace format, version 1
   for (const std::string& x : parts) {
@@ -1255,6 +1260,8 @@ int main(int argc, char** argv, char** envp) {
       o.ns = store_namespace(dirs, chunk, envp);
       o.row_bytes = m.kv_row_bytes();
       o.state_bytes = m.snap_state_bytes();
+      // RAGON_REOPEN_ROOM_GIB: a smaller room than the rule's min(25 % of the free space, 64 GiB), never a larger one
+      if (const char* r = std::getenv("RAGON_REOPEN_ROOM_GIB")) o.quota = uint64_t(std::max(0.0, std::atof(r)) * (1ull << 30));
       auto st = std::make_unique<ragon::SessionStore>(o);
       std::fprintf(stderr, "metal serve: reopen drive %s: %zu conversations, %.1f of %.1f GiB (%s)\n", st->path().c_str(),
                    st->records(), double(st->bytes()) / (1 << 30), double(st->quota()) / (1 << 30), st->scan_note.c_str());
