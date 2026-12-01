@@ -594,6 +594,7 @@ class Engine {
                  j.route.c_str(), P, reuse, P - int(reuse), prefill_s, prefill_s > 0 ? (P - reuse) / prefill_s : 0.0,
                  produced, reasoning, steps, spec_note, decode_s, produced > 0 ? produced / decode_s : 0.0,
                  finish.c_str(), ts, how, copy_note(copy_s).c_str());
+    if (std::getenv("RAGON_METAL_MEMLOG")) m_.mem_log("after a request");
     std::fflush(stderr);
     j.sink.done(finish, P, produced, int(reuse), reasoning);
   }
@@ -1097,6 +1098,7 @@ int main(int argc, char** argv) {
     m.slots_init(sessions, snaps);
     std::fprintf(stderr, "metal serve: %d session slot%s of %.2f GiB, %d snapshots of %.0f MiB a slot\n", sessions,
                  sessions == 1 ? "" : "s", double(m.slot_bytes()) / (1 << 30), snaps, double(m.snap_bytes()) / (1 << 20));
+    if (std::getenv("RAGON_METAL_MEMLOG")) m.mem_log("loaded");
     Engine engine(m, tok, sp, max_ctx, chunk, ignore_eos, spec_block);
     S.engine = &engine;
 
