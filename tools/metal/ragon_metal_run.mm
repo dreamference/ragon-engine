@@ -233,7 +233,7 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "device: %s\n", [[q.dev name] UTF8String]);
     Model m;
     const double t0 = now();
-    m.load(q, model, ctx, chunk);
+    m.load(q, model, ctx, chunk, !dump_dir.empty() || step_curve || !teacher_file.empty());  // modes reading every row
     if (!draft_dir.empty()) {
       m.draft_load(draft_dir);
       m.sparse_head_load(sparse_head_dir.empty() ? draft_dir + "/sparse-head" : sparse_head_dir);
