@@ -1020,6 +1020,12 @@ int Engine::kv_step_need(int session, bool spec, const KvGone* gone) const {
   return kv_book_->needed(s.kv_ids, s.pos, s.pos + kv_step_rows(s, spec), gone ? &refs : nullptr);
 }
 
+int Engine::kv_grow_need(int session, int to) const {
+  if (!kv_book_) return 0;
+  const Session& s = sessions_.at(session);
+  return to > s.pos ? kv_book_->needed(s.kv_ids, s.pos, to) : 0;
+}
+
 void Engine::kv_record_release() {
   // Every stream that could still read a released page: whatever is queued on it now finishes before retire().
   const cudaStream_t streams[3] = {main_stream(), side_stream(), commit_stream_};

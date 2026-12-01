@@ -223,6 +223,19 @@ void policy() {
   check(kv_verdict(10, v) == KvVerdict::Go && kv_verdict(15, v) == KvVerdict::Retire &&
             kv_verdict(35, v) == KvVerdict::Reclaim && kv_verdict(36, v) == KvVerdict::Wait,
         "verdicts: go, retire, reclaim, wait");
+  check(kv_may_overtake(false, 5000) && kv_may_overtake(true, kOvertakePages) &&
+            !kv_may_overtake(true, kOvertakePages + 1),
+        "behind a job waiting for pages only a small admission goes ahead");
+  // The running requests' reserve: the next 512 tokens of output (fewer near the limit) and a verify block; an
+  // admission that fits the free pages only by taking it waits (the 180K first turn of the ten-conversation mix
+  // against eight running requests: 2,850 + 64 pages, 2,900 free: it waits, while 2,850 alone would have gone).
+  check(kv_reserve_tokens(384, 0, 12) == 396 && kv_reserve_tokens(196608, 100, 12) == 524 &&
+            kv_reserve_tokens(384, 384, 12) == 12 && kv_reserve_tokens(100, 300, 0) == 0,
+        "reserve: the output left up to 512 tokens, plus the block");
+  check(kv_verdict(2850, KvPoolView{2900, 0, 0}) == KvVerdict::Go &&
+            kv_verdict(2850 + 8 * KvPool::pages_for(kv_reserve_tokens(384, 0, 12)), KvPoolView{2900, 0, 0}) ==
+                KvVerdict::Wait,
+        "reserve: an admission that would take the running requests' growth waits");
   // Reclaim (kv_reclaim): kept tier in order, stops once need() <= have(); source tier only when need() > reach_kept
   // and (bound <= reach_all or must); nothing evicted when need() > reach_kept, bound > reach_all and !must.
   std::vector<int> ev;
