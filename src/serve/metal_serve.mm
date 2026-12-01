@@ -826,7 +826,7 @@ class Engine {
   int ndec_ = 0;            // workers seated at the rounds
   bool round_ = false;
   std::chrono::steady_clock::time_point gather_until_{};
-  const bool batch_ = !std::getenv("RAGON_METAL_BATCH") || std::atoi(std::getenv("RAGON_METAL_BATCH")) != 0;
+  const bool batch_ = std::getenv("RAGON_METAL_BATCH") ? std::atoi(std::getenv("RAGON_METAL_BATCH")) != 0 : m_.batch_pays();
   std::mutex tm_;
   std::condition_variable tcv_;
   std::deque<long> turns_;

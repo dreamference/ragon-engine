@@ -152,6 +152,10 @@ class Model {
   void spec_lane_commit(int slot, int k);
   void spec_lane_drop(int slot);
   int verify_rows() const { return vrows_; }  // the most rows one spec_batch verifies
+  // Whether one spec_batch over the lanes beats the lanes taking turns on this GPU. Apple 10 (M5) only: on the M2
+  // Ultra a 32-row verify costs 4.2x an 8-row one (compute-bound), so 4 batched lanes run level with turn-taking
+  // and 2 lie 15 % behind. The serve engine's default; RAGON_METAL_BATCH=0|1 overrides it.
+  bool batch_pays() const { return batch_pays_; }
   // Session slots (eng-metal-sessions-1): slots_init(n, snaps) after the drafter and the sparse head gives the model
   // n independent sequences, each with its own attention KV cache, GDN conv and recurrent state, drafter K/V ring and
   // sparse-head context (slot 0 is the state load() made). use_slot(s) points every later forward at slot s.
@@ -306,6 +310,7 @@ class Model {
   View xh2_;               // half silu(gate)*up, the MLP down projection's A (mode 3)
   bool kv8_ = false;  // int8 KV cache option (RAGON_METAL_KV=int8)
   uint32_t flash_dbg_ = 0;  // flash timing probes (RAGON_METAL_FLASH_DBG, wrong results): skip 1 rescale, 2 PV, 4 softmax, 16 QK; 8 QK via registers
+  bool batch_pays_ = false;
   int flash_lay_ = 0;  // the attn_flash2 variant this GPU's tile layout needs (probe_layouts): 0 Apple 9/10, 1 M2
   int attn_flash_ = 2;  // prefill attention (RAGON_METAL_ATTN_FLASH): 0 = S/P matmuls; 2 = flash2 (softmax in registers);
                         // 4, 8, 128, 192 = the first flash kernel

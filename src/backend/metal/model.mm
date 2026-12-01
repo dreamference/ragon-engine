@@ -339,6 +339,7 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk) {
   {  // the kernels' register layouts on this GPU: choose the attention kernels that match, or stop
     bool g8ok = false;
     flash_lay_ = probe_layouts(q, &g8ok);
+    batch_pays_ = [q.dev supportsFamily:(MTLGPUFamily)1010];  // MTLGPUFamilyApple10, named only in newer SDKs
     // RAGON_METAL_FLASH_LAY=0|1 forces a variant (to reproduce a mismatch; the start-up self-check then judges it)
     if (const char* v = std::getenv("RAGON_METAL_FLASH_LAY")) flash_lay_ = std::atoi(v) == 1 ? 1 : 0;
     if (!g8ok) fail("this GPU's simdgroup 8x8 element layout is not the one gemv8 assumes: unsupported device");
