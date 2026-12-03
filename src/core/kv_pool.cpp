@@ -174,12 +174,23 @@ void KvPool::retain(int page) {
 void KvPool::release(int page) {
   if (page <= 0 || page >= static_cast<int>(refs_.size()) || refs_[page] <= 0)
     throw std::logic_error("KvPool::release: not a live page");
-  if (--refs_[page] == 0) pending_.push_back(page);
+  if (--refs_[page] == 0) pending_.push_back({page, open_});
+}
+
+void KvPool::complete(uint64_t serial) {
+  uint64_t seen = done_.load(std::memory_order_relaxed);
+  while (seen < serial && !done_.compare_exchange_weak(seen, serial, std::memory_order_release)) {
+  }
 }
 
 void KvPool::retire() {
-  free_.insert(free_.end(), pending_.rbegin(), pending_.rend());
-  pending_.clear();
+  const uint64_t done = tracked_ ? done_.load(std::memory_order_acquire) : UINT64_MAX;
+  std::vector<Pending> held;
+  for (auto it = pending_.rbegin(); it != pending_.rend(); ++it) {
+    if (it->stamp <= done) free_.push_back(it->page);
+    else held.push_back(*it);
+  }
+  pending_.assign(held.rbegin(), held.rend());
 }
 
 }  // namespace ragon

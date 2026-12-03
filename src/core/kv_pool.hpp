@@ -10,9 +10,15 @@
 //    (copy-on-write), and returns the copy for the engine to make before the write is launched;
 //  - a released page is not handed out again until retire() (the step boundary, after every stream that could still
 //    read it has joined): a reader on another stream never sees it rewritten.
+// A backend that encodes ahead of the device (Metal: command buffers queued while the host plans the next step) names
+// the buffers: track_buffers() once, seal() at every commit, complete(k) from the buffer's completion handler (any thread). A page released
+// while buffer k was being encoded is handed out again only once buffer k has completed, never at a host step boundary.
+// The GB10 engine uses none of them: retire() frees every release.
 #pragma once
 
+#include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <vector>
 
 namespace ragon {
@@ -26,6 +32,13 @@ class KvPool {
 
   // `pages` ids, 1 .. pages - 1 usable (id 0 reserved).
   explicit KvPool(int pages);
+  // Copies are what-if replays of the bookkeeping (tests): the completion mark is copied by value.
+  KvPool(const KvPool& o)
+      : refs_(o.refs_), free_(o.free_), pending_(o.pending_), tracked_(o.tracked_), open_(o.open_), done_(o.done_.load()) {}
+  KvPool& operator=(const KvPool& o) {
+    refs_ = o.refs_, free_ = o.free_, pending_ = o.pending_, tracked_ = o.tracked_, open_ = o.open_, done_.store(o.done_.load());
+    return *this;
+  }
 
   int capacity() const { return static_cast<int>(refs_.size()) - 1; }
   int free_pages() const { return static_cast<int>(free_.size()); }
@@ -73,13 +86,28 @@ class KvPool {
   int reclaimable(const Refs& refs) const;
   void retain(int page);
   void release(int page);
-  // The step boundary: pages released since the last call become free.
+  // Switches retire() to the command-buffer rule below (before the first release).
+  void track_buffers() { tracked_ = true; }
+  // The command buffer being encoded is committed: returns its serial (1, 2, ...) and opens the next one.
+  uint64_t seal() { return open_++; }
+  // Command buffer `serial` and every earlier one have finished on the device. Thread safe, the only member that is.
+  void complete(uint64_t serial);
+  // Pages released since the last call become free once the buffers that could read them have completed (all of
+  // them, when seal() is never used: the GB10 step boundary).
   void retire();
 
  private:
   int take();
   std::vector<int> refs_;
-  std::vector<int> free_, pending_;
+  struct Pending {
+    int page;
+    uint64_t stamp;  // the serial of the command buffer open when the last reference went
+  };
+  std::vector<int> free_;
+  std::vector<Pending> pending_;
+  bool tracked_ = false;
+  uint64_t open_ = 1;
+  std::atomic<uint64_t> done_{0};
 };
 
 }  // namespace ragon

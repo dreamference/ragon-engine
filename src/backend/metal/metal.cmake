@@ -63,3 +63,9 @@ add_executable(ragon-metal-kernel-tests tests/metal_kernel_tests.mm)
 target_compile_options(ragon-metal-kernel-tests PRIVATE -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
 target_link_libraries(ragon-metal-kernel-tests PRIVATE ragon_metal)
 add_test(NAME metal_kernels COMMAND ragon-metal-kernel-tests)
+
+# The page pool's bookkeeping and its encode-ahead stress test: host only, no device, no model.
+add_executable(ragon-kv-pool-stress-tests tests/kv_pool_stress_tests.cpp src/core/kv_pool.cpp)
+target_include_directories(ragon-kv-pool-stress-tests PRIVATE src)
+target_compile_features(ragon-kv-pool-stress-tests PRIVATE cxx_std_20)
+add_test(NAME kv_pool_stress COMMAND ragon-kv-pool-stress-tests)
