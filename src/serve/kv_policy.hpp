@@ -5,7 +5,8 @@
 //  1. Admission: a request's prompt pages plus two of growth (Engine::kv_admit_need) are taken when it is admitted; a
 //     request that does not fit waits in the queue (never refused for it: HTTP 503 stays the host-memory rule).
 //  2. Reclaim, cheapest first: the prefix KV store's entries, then idle sessions, least recently used first, the
-//     pool's need overriding --session-protect-seconds; an admission's own source (the store entries and the session
+//     pool's need overriding --session-protect-seconds (with automatic prefix sharing, R5: tail segments, parking
+//     idle sessions, head segments, shared leaves; kv_tail_first); an admission's own source (the store entries and the session
 //     it resumes from) last, and only when the rest is not enough (kv_reclaim). P4c: pages are shared (between
 //     sessions, and with the store), so what evicting frees is counted jointly (a page goes when its last holder
 //     does) and the unit's need is planned again after each eviction. Nothing is evicted unless that makes enough
@@ -69,6 +70,22 @@ inline bool kv_reclaim(const std::function<int()>& need, const std::function<int
     while (need() > have() && (*e)()) {
     }
   return need() <= have();
+}
+
+// R5 (automatic prefix sharing, design 2.5): the holders in reclaim order, for kv_reclaim's `kept` and `source`.
+//  1+2 one holder: a tail segment of a stored path (the least recently used leaf with another rung between it and the
+//      path's shared beginning) if there is one, else park the least recently used idle session (its pages move to
+//      the store and its tail segments become trimmable). One holder because kv_reclaim walks the list once: as two,
+//      a park after the walk had left the tails would leave its new tails behind while heads go.
+//  3   a head segment (the whole conversation goes with it), least recently used first;
+//  4   a shared leaf (a beginning two conversations matched, a branch point).
+// So every stored conversation loses its tail before any loses its head. Class 0 (the KV past a path's last rung) is
+// never held, and the source (class 5) and the last resort (6) stay kv_reclaim's and kv_last_resort's.
+struct KvTailFirst {
+  KvEvictNext tail, park, head, shared;
+};
+inline std::vector<KvEvictNext> kv_tail_first(const KvTailFirst& h) {
+  return {[tail = h.tail, park = h.park] { return tail() || park(); }, h.head, h.shared};
 }
 
 // A running request as the last resort sees it: when it was admitted (a counter), whether its next unit waits for

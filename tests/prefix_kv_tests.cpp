@@ -547,6 +547,38 @@ void auto_tests() {
     EXPECT(t.evict_lru_leaf() && t.match(q).len == 0 && t.nodes() == 0);
     EXPECT(t.audit().ok());
   }
+  // R5: reclaim by class with `unmapped` (a page no session maps). A resident session's stored prompt, older than the
+  // parked path, keeps its rungs: trimming it frees nothing. The parked path loses its tails (tail evictions, their
+  // positions) before its head; a head is not a tail eviction. Once the resident session is gone (parked), its path
+  // still has its segments and loses its tail first. A 32-position tail inside its parent's last page is taken too.
+  {
+    Paged h;
+    PrefixKvTree t(16 * kState, 0, kState, h.ops());
+    t.set_auto(true);
+    const std::vector<int> r = prompt({}, 1, 384), p = prompt({}, 2, 384), x = prompt({}, 3, 320);
+    h.run(r, {}, 0);
+    t.insert(r, 384, {128, 256, 384}, 1);
+    for (int c : {128, 256}) EXPECT(t.add_state(node_at(t, r, c), 1, K::Middle) != nullptr);
+    EXPECT(t.add_state(node_at(t, r, 384), 1, K::End) != nullptr);
+    std::vector<int> resident = h.table;  // the resident session keeps mapping its pages
+    for (int pg : resident) h.pool.retain(pg);
+    h.end_session();
+    store(h, t, p, {128, 256, 384}, {K::Middle, K::Middle, K::End}, 2);
+    store(h, t, x, {256, 288}, {K::Middle, K::End}, 3);
+    auto unmapped = [&](int pg) { return std::find(resident.begin(), resident.end(), pg) == resident.end(); };
+    EXPECT(t.leaf_class(node_at(t, r, 384)) == 1 && t.leaf_class(node_at(t, p, 384)) == 1);
+    EXPECT(t.evict_segment(1, {}, unmapped) && t.match(p).len == 256 && t.match(r).len == 384);
+    EXPECT(t.tail_evictions() == 1 && t.tail_evicted_tokens() == 128);
+    EXPECT(t.evict_segment(1, {}, unmapped) && t.match(p).len == 128);
+    EXPECT(t.evict_segment(1, {}, unmapped) && t.match(x).len == 256 && t.tail_evicted_tokens() == 128 + 128 + 32);
+    EXPECT(!t.evict_segment(1, {}, unmapped) && t.match(r).len == 384 && t.rungs(t.match(r)).size() == 3);
+    EXPECT(t.evict_segment(3, {}, unmapped) && t.match(p).len == 0 && t.tail_evictions() == 3);
+    EXPECT(t.evict_segment(3, {}, unmapped) && t.match(x).len == 0 && !t.evict_segment(3, {}, unmapped));
+    for (int pg : resident) h.pool.release(pg);  // the session leaves (parked: its path is already stored)
+    resident.clear();
+    EXPECT(t.evict_segment(1, {}, unmapped) && t.match(r).len == 256 && t.tail_evictions() == 4);
+    EXPECT(t.audit().ok());
+  }
   // A segment through a kept node is not cut below it: kept, nothing goes; unkept, the whole segment.
   {
     Paged h;

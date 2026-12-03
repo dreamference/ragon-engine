@@ -133,6 +133,7 @@
 #include "core/engine.hpp"
 #include "serve/admission.hpp"
 #include "serve/api.hpp"
+#include "serve/kv_policy.hpp"
 #include "serve/image_input.hpp"
 #include "tokenizer/chat_template.hpp"
 #include "tokenizer/tokenizer.hpp"
@@ -1568,23 +1569,35 @@ int main(int argc, char** argv) {
           si = engine.free_session(0.0, {});
           if (si >= 0) engine.hand_out(si);  // R3 (--auto-prefix): its conversation parked before the pages are planned
         }
-        // P4b: a short pool takes idle sessions' pages, least recently used first (P4c: the prefix KV store's first).
+        // P4b: a short pool takes idle sessions' pages, least recently used first (P4c: the prefix KV store's first;
+        // with --auto-prefix ragon-serve's tail-first order, serve/kv_policy.hpp kv_tail_first).
         auto make_room = [&](const std::function<bool()>& short_of_pages) {
           if (!engine.kv_paged()) return;
           std::vector<bool> busy(engine.sessions(), false);
           busy[si] = true;
-          while (short_of_pages()) {
-            if (engine.kv_store_evict()) {
+          auto store = [&](int cls) -> ragon::serve::KvEvictNext {
+            return [&engine, cls] {
+              if (!engine.kv_store_evict({}, cls)) return false;
               std::fprintf(stderr, "prefix-check: a prefix KV store entry evicted for KV pages\n");
               engine.kv_retire(true);
-              continue;
-            }
+              return true;
+            };
+          };
+          const ragon::serve::KvEvictNext idle = [&] {
             const int victim = engine.kv_lru_idle(busy);
-            if (victim < 0) break;
+            if (victim < 0) return false;
             std::fprintf(stderr, "prefix-check: session %d evicted for KV pages\n", victim);
             engine.kv_evict(victim);
             engine.kv_retire(true);
-          }
+            return true;
+          };
+          const ragon::serve::KvEvictNext any = store(0);
+          const std::vector<ragon::serve::KvEvictNext> order =
+              engine.auto_prefix() ? ragon::serve::kv_tail_first({store(1), idle, store(3), store(4)})
+                                   : std::vector<ragon::serve::KvEvictNext>{[&] { return any() || idle(); }};
+          for (const ragon::serve::KvEvictNext& e : order)
+            while (short_of_pages() && e()) {
+            }
         };
         make_room([&] { return engine.kv_admit_need(si, prompts[i]) > engine.kv_pages_free(); });
         activate(si, "", fresh_session);

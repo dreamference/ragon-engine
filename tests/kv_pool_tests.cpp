@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <map>
 #include <random>
+#include <string>
 #include <vector>
 
 #include "core/kv_pool.hpp"
@@ -561,6 +562,108 @@ void policy() {
   }
 }
 
+// R5 (serve/kv_policy.hpp kv_tail_first): the reclaim order with automatic prefix sharing, on a model of the store.
+// Each stored path has tail segments (1 page each) above a head segment (2 pages); an idle session parks into a path
+// of 2 tails and a head; shared leaves (3 pages each) go only after every head; the admission's own path (source)
+// only after everything else. Events: T a tail, P a park, H a head, S a shared leaf, O the source.
+void tail_first() {
+  using namespace ragon::serve;
+  struct Path {
+    int tails;
+    bool head;
+  };
+  struct World {
+    std::vector<Path> paths;  // least recently used first
+    int idle = 0, shared = 0, have = 0, source_pages = 0;
+    std::string ev;
+  };
+  auto holders = [](World& w) {
+    KvTailFirst h;
+    h.tail = [&w] {
+      for (Path& p : w.paths)
+        if (p.tails > 0) {
+          --p.tails;
+          w.have += 1;
+          w.ev += 'T';
+          return true;
+        }
+      return false;
+    };
+    h.park = [&w] {
+      if (w.idle == 0) return false;
+      --w.idle;
+      w.paths.push_back({2, true});  // its pages move to the store: nothing freed yet
+      w.ev += 'P';
+      return true;
+    };
+    h.head = [&w] {
+      for (Path& p : w.paths)
+        if (p.tails == 0 && p.head) {
+          p.head = false;
+          w.have += 2;
+          w.ev += 'H';
+          return true;
+        }
+      return false;
+    };
+    h.shared = [&w] {
+      if (w.shared == 0) return false;
+      --w.shared;
+      w.have += 3;
+      w.ev += 'S';
+      return true;
+    };
+    return h;
+  };
+  auto run = [&](World& w, int need, int reach_kept, bool use_source) {
+    const std::vector<KvEvictNext> kept = kv_tail_first(holders(w));
+    const std::vector<KvEvictNext> source = {[&w] {
+      if (w.source_pages == 0) return false;
+      --w.source_pages;
+      w.have += 1;
+      w.ev += 'O';
+      return true;
+    }};
+    return kv_reclaim([need] { return need; }, [&w] { return w.have; }, kept, need, reach_kept, source, need,
+                      use_source ? 1000 : 0, false);
+  };
+  {  // class 1 first: a tail of the least recently used path, nothing parked while a tail is left
+    World w;
+    w.paths = {{2, true}, {1, true}};
+    w.idle = 1;
+    check(run(w, 2, 100, false) && w.ev == "TT" && w.idle == 1, "tail first: tails go before any park");
+  }
+  {  // park creates tails, and the next eviction takes a tail, not a head
+    World w;
+    w.paths = {{0, true}};
+    w.idle = 1;
+    check(run(w, 2, 100, false) && w.ev == "PTT" && w.paths[0].head, "tail first: park, then the parked path's tails, "
+                                                                      "the older head kept");
+  }
+  {  // every path loses its tails before any path loses its head (E1), heads before shared leaves
+    World w;
+    w.paths = {{1, true}, {0, true}};
+    w.idle = 2;
+    w.shared = 1;
+    check(run(w, 14, 100, false) && w.ev == "TPTTPTTHHHHS", "tail first: tails and parks, then heads, then shared");
+  }
+  {  // the admission's own source (class 5) only when the rest is not enough
+    World w;
+    w.paths = {{1, true}};
+    w.source_pages = 2;
+    check(run(w, 4, 3, true) && w.ev == "THO", "tail first: the source last");
+    World u;
+    u.paths = {{1, true}};
+    u.source_pages = 2;
+    check(!run(u, 4, 3, false) && u.ev.empty(), "tail first: nothing evicted when even the source is not enough");
+  }
+  {  // stops as soon as the need is met
+    World w;
+    w.paths = {{3, true}};
+    check(run(w, 1, 100, false) && w.ev == "T" && w.paths[0].tails == 2, "tail first: one tail when one page is short");
+  }
+}
+
 }  // namespace
 
 // P4c: resume_need() against the calls it stands for, played on a copy of the pool: begin_prefill's share (a donor
@@ -733,6 +836,7 @@ int main() {
   random_walk();
   plan();
   policy();
+  tail_first();
   std::printf(failures ? "KV POOL TESTS FAILED (%d)\n" : "all kv pool tests passed\n", failures);
   return failures ? 1 : 0;
 }

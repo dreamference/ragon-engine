@@ -35,6 +35,13 @@ inline void count_kv_audit(PrefixShareCounters& c, int violations) {
   if (violations > 0) c.audit_violations += violations;
 }
 
+// One finished request's reuse: `tokens` prompt tokens not computed, taken from `src` (nothing for 0).
+inline void count_prefix_hit(PrefixShareCounters& c, PrefixSource src, int tokens) {
+  if (tokens <= 0) return;
+  c.hit_tokens[static_cast<int>(src)] += tokens;
+  c.hits[static_cast<int>(src)] += 1;
+}
+
 // Every series name, in render order (a harness or test greps for these).
 inline constexpr std::array<const char*, 12> kPrefixShareMetricNames = {
     "ragon:prefix_hit_tokens_total",     "ragon:prefix_hits_total",         "ragon:kv_shared_pages",

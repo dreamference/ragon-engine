@@ -243,6 +243,9 @@ struct EngineStats {
   int prefill_tokens = 0;
   int reused_tokens = 0;
   int store_tokens = 0;  // of those, restored from the prefix KV store (BACKLOG 35)
+  // Where the reused tokens came from: the session's own history, another session's (a donor) or the prefix KV store
+  // (None: a prefill from scratch). A fork's admission is the scheduler's to count.
+  enum class Reuse : uint8_t { None, Own, Donor, Tree } reuse_from = Reuse::None;
   int chunks = 0;
 };
 
@@ -578,8 +581,18 @@ class Engine {
   int kv_reclaimable(const std::vector<int>& sessions, bool store, const std::vector<int>& store_keep = {}) const;
   // P4c: the pages evicting the whole prefix KV store frees, and the eviction of its least recently used leaf other
   // than the nodes in `keep` (the pool's first reclaim, before idle sessions); false when no such leaf is left.
+  // With auto prefix (R5) a segment of leaf class `cls` (PrefixKvTree::leaf_class: 1 tail, 3 head, 4 shared; 0 any)
+  // that holds a page no session maps (serve/kv_policy.hpp kv_tail_first gives the order).
   int kv_store_pages() const;
-  bool kv_store_evict(const std::vector<int>& keep = {});
+  bool kv_store_evict(const std::vector<int>& keep = {}, int cls = 0);
+  // What the prefix KV store holds and has given up, for /metrics (zeros without --kv-pages): pool pages with two or
+  // more holders, distinct pages the tree holds, its states; tail trims and their positions; states dropped by tier.
+  struct KvShareGauges {
+    int shared_pages = 0, tree_pages = 0, states = 0;
+    long tail_evictions = 0, tail_tokens = 0;
+    std::array<long, PrefixKvTree::kTiers> state_drops{};
+  };
+  KvShareGauges kv_share_gauges() const;
   // P4c: where an admission's prompt resumes from, for the scheduler's reclaim (serve/kv_policy.hpp kv_reclaim): the
   // session whose pages it maps (-1 for none, or the session's own), the prefix KV store nodes whose pages it maps
   // (empty unless it resumes from the store), and what a prefill of it from scratch draws from the pool, the most

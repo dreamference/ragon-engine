@@ -37,7 +37,7 @@
 // session slot extends its own path and counts nothing, and a second conversation sharing a beginning counts once
 // per divergence. The node a new prompt creates starts at one hit.
 // Dropping a state never frees KV by itself: a state dropped at a leaf trims the leaf's run back to the deepest rung
-// left on its path in the same step (counted in tail_evictions()), and a drop is eligible only when nothing that
+// left on its path in the same step (a tail eviction), and a drop is eligible only when nothing that
 // trim frees is stamped at or after the epoch. Pool reclaim evicts segments (a leaf's run back to the previous rung)
 // by leaf class: 1 a tail segment (another rung lies between the leaf and the nearest shared node or the root),
 // 3 a head segment (none does), 4 a shared leaf.
@@ -195,11 +195,16 @@ class PrefixKvTree {
   int leaf_class(int node) const;
   // Evicts the least recently used leaf of class `cls` (0: any class) with its segment: the leaf, then each parent
   // left a leaf without a state, until a rung, a branch or the root. A leaf whose segment holds a node in `keep` is
-  // not taken (cut below the kept node, that node would be a leaf without a state). The node left takes the evicted
-  // segment's latest stamp. false: no such leaf.
-  bool evict_segment(int cls, const std::vector<int>& keep = {});
+  // not taken (cut below the kept node, that node would be a leaf without a state). With `unmapped` (R5), a segment
+  // is taken only when one of its pages passes it (a page no session maps): the tree cannot tell a parked path from
+  // a resident session's stored prompt, and trimming the latter frees nothing and costs its rungs (the session's own
+  // pages hold the KV). The node left takes the evicted segment's latest stamp. A class 1 segment counts as a tail
+  // eviction. false: no such leaf.
+  bool evict_segment(int cls, const std::vector<int>& keep = {},
+                     const std::function<bool(int page)>& unmapped = nullptr);
   long state_drops(int tier) const { return tier >= 1 && tier <= kTiers ? drops_[tier - 1] : 0; }
-  long tail_evictions() const { return tail_evictions_; }        // trims made by a dropped state (T6)
+  // Tail trims: a state dropped at a leaf (T6) and a class 1 segment evicted for pages (R5), and their positions.
+  long tail_evictions() const { return tail_evictions_; }
   long tail_evicted_tokens() const { return tail_tokens_; }
   const std::vector<Drop>& drop_log() const { return drop_log_; }  // since the last clear_drop_log()
   void clear_drop_log() { drop_log_.clear(); }

@@ -1036,11 +1036,38 @@ KvAudit Engine::kv_audit() const {
 
 long Engine::kv_store_rungs_attached() const { return kv_tree_ ? kv_tree_->attached() : 0; }
 
-bool Engine::kv_store_evict(const std::vector<int>& keep) {
+bool Engine::kv_store_evict(const std::vector<int>& keep, int cls) {
   if (!kv_tree_ || !kv_book_) return false;
   bool evicted = false;
-  kv_store_dropped([&] { evicted = kv_tree_->evict_lru_leaf(keep); });
+  if (!auto_prefix_) {
+    kv_store_dropped([&] { evicted = kv_tree_->evict_lru_leaf(keep); });
+    return evicted;
+  }
+  std::vector<char> mapped(static_cast<size_t>(kv_book_->capacity()) + 1, 0);
+  for (const Session& s : sessions_)
+    for (int pg : s.kv_ids)
+      if (pg > 0) mapped[pg] = 1;
+  kv_store_dropped([&] { evicted = kv_tree_->evict_segment(cls, keep, [&](int pg) { return !mapped[pg]; }); });
   return evicted;
+}
+
+Engine::KvShareGauges Engine::kv_share_gauges() const {
+  KvShareGauges g;
+  if (kv_book_)
+    for (int pg = 1; pg <= kv_book_->capacity(); ++pg) g.shared_pages += kv_book_->refs(pg) >= 2;
+  if (!kv_tree_) return g;
+  std::vector<char> held(kv_book_ ? static_cast<size_t>(kv_book_->capacity()) + 1 : 0, 0);
+  for (const std::vector<int>& l : kv_tree_->page_lists())
+    for (int pg : l)
+      if (pg > 0 && pg < static_cast<int>(held.size()) && !held[pg]) {
+        held[pg] = 1;
+        ++g.tree_pages;
+      }
+  g.states = kv_tree_->states();
+  g.tail_evictions = kv_tree_->tail_evictions();
+  g.tail_tokens = kv_tree_->tail_evicted_tokens();
+  for (int t = 1; t <= PrefixKvTree::kTiers; ++t) g.state_drops[t - 1] = kv_tree_->state_drops(t);
+  return g;
 }
 
 void Engine::kv_store_dropped(const std::function<void()>& op) {
@@ -2749,6 +2776,10 @@ Engine::PrefillCursor Engine::begin_prefill(const std::vector<int>& prompt, bool
   cur.window = window;
   cur.next = reuse;
   cur.stats.reused_tokens = reuse;
+  cur.stats.reuse_from = reuse == 0 ? EngineStats::Reuse::None
+                         : from_kv  ? EngineStats::Reuse::Tree
+                         : donor    ? EngineStats::Reuse::Donor
+                                    : EngineStats::Reuse::Own;
   cur.stats.prefill_tokens = L - reuse;
   for (const PrefillCursor::Span& sp : cur.spans)
     cur.stats.image_tokens += std::max(0, sp.start + sp.len - std::max(sp.start, reuse));

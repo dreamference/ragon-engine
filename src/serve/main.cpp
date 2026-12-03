@@ -459,6 +459,23 @@ struct Periods {
 
 // A request the scheduler is running (M4 §3): its prefill cursor, then what one decode step needs (what
 // generate() kept in locals when one request ran at a time).
+// /metrics: where a prefill's reused tokens came from (a fork's admission is counted by the scheduler), and the
+// prefix KV store's gauges and trim counters (R5).
+inline PrefixSource prefix_source(EngineStats::Reuse r) {
+  return r == EngineStats::Reuse::Tree ? PrefixSource::Tree
+         : r == EngineStats::Reuse::Donor ? PrefixSource::Donor
+                                          : PrefixSource::Own;
+}
+inline void set_store_gauges(PrefixShareCounters& c, const Engine::KvShareGauges& g) {
+  c.shared_pages = g.shared_pages;
+  c.tree_pages = g.tree_pages;
+  c.states = g.states;
+  c.tail_evictions = static_cast<double>(g.tail_evictions);
+  c.tail_evicted_tokens = static_cast<double>(g.tail_tokens);
+  for (size_t t = 0; t < g.state_drops.size() && t < c.state_drops.size(); ++t)
+    c.state_drops[t] = static_cast<double>(g.state_drops[t]);
+}
+
 struct Running {
   Job job;
   Engine::PrefillCursor cur;
@@ -489,6 +506,7 @@ struct Running {
   int step_rows = 0;     // the rows its last batched step verified (a block, or its tree)
   long admitted = 0;     // the order of admission (P4b: the last resort ends the request admitted last)
   bool kv_wait = false;  // its last decode turn waited for KV pages (P4b)
+  bool forked = false;   // admitted as a fork of a resident session (its whole prompt reused from the parent)
   Periods alone, beside;  // step periods without and with another request's prefill in between
   PassWindow window;      // the decode passes it took part in, in the trailing kFairWindow (--fair-pairing)
   // C3: the periods beside a prefill split by whether a chunk of it ran in between (flight) or it was held, waiting
@@ -875,6 +893,7 @@ class Scheduler {
     r->prefilling = false;
     r->cur.t0 = std::chrono::steady_clock::now();
     r->cur.stats.reused_tokens = static_cast<int>(r->job.prompt.size());
+    r->forked = true;
     bool done;
     try {
       begin_decode(*r);
@@ -1287,9 +1306,9 @@ class Scheduler {
       excl_kept = excl;
       if (src.donor >= 0) excl_kept[src.donor] = true;
       int dropped = 0;
-      auto store = [&](const std::vector<int>& keep_nodes) {
-        return [&eng, &dropped, &keep_nodes] {
-          if (!eng.kv_store_evict(keep_nodes)) return false;
+      auto store = [&](const std::vector<int>& keep_nodes, int cls = 0) {
+        return [&eng, &dropped, &keep_nodes, cls] {
+          if (!eng.kv_store_evict(keep_nodes, cls)) return false;
           ++dropped;
           return true;
         };
@@ -1310,12 +1329,16 @@ class Scheduler {
           return true;
         };
       };
-      // One step: a store entry, else an idle session. A parked session's pages move to the store, so the store is
-      // looked at again after each (without auto prefix an eviction adds nothing to it: the order is as before).
+      // Without auto prefix one step is a store entry, else an idle session. With it (R5) the order is tail-first
+      // (kv_tail_first): tail segments and parking idle sessions, then head segments, then shared leaves.
       auto either = [](KvEvictNext a, KvEvictNext b) -> KvEvictNext { return [a, b] { return a() || b(); }; };
+      auto order = [&](const std::vector<int>& keep_nodes, const std::vector<bool>& busy) {
+        if (!eng.auto_prefix()) return std::vector<KvEvictNext>{either(store(keep_nodes), session(busy))};
+        return kv_tail_first({store(keep_nodes, 1), session(busy), store(keep_nodes, 3), store(keep_nodes, 4)});
+      };
       const std::vector<int> no_nodes;
-      const std::vector<KvEvictNext> kept_order = {either(store(src.store_path), session(excl_kept))};
-      const std::vector<KvEvictNext> source_order = {either(store(no_nodes), session(excl))};
+      const std::vector<KvEvictNext> kept_order = order(src.store_path, excl_kept);
+      const std::vector<KvEvictNext> source_order = order(no_nodes, excl);
       kv_reclaim(need, [&eng] { return eng.kv_pages_free() + eng.kv_pages_pending(); }, kept_order,
                  need_with(&gone_kept, false), kept.free + kept.pending + kept.idle, source_order,
                  need_with(&gone_all, true), all.free + all.pending + all.idle, running_.empty() && src.cold > 0);
@@ -1415,6 +1438,7 @@ class Scheduler {
     ctx_.metrics.prefix_share.session_parks = static_cast<double>(eng.kv_parks());  // R3
     ctx_.metrics.prefix_share.session_reattaches = static_cast<double>(eng.kv_reattaches());
     ctx_.metrics.prefix_share.reattach_reprefill_tokens = static_cast<double>(eng.kv_reattach_reprefill_tokens());
+    set_store_gauges(ctx_.metrics.prefix_share, eng.kv_share_gauges());  // R5
   }
 
   // One batched step of the requests in `batch` (speculative, or plain: batch_with), then each one's tokens emitted
@@ -1765,6 +1789,8 @@ class Scheduler {
       std::lock_guard<std::mutex> l(m.mu);
       m.prompt_tokens += job.prompt.size();
       m.cached_tokens += stats.reused_tokens;
+      count_prefix_hit(m.prefix_share, r.forked ? PrefixSource::Fork : prefix_source(stats.reuse_from),
+                       stats.reused_tokens);
       m.generation_tokens += r.produced + (r.ended_by_eos ? 1 : 0);  // SGLang counts the stop token
       m.verify_calls += r.passes;
       m.e2e_sum += std::chrono::duration<double>(now - job.received).count();

@@ -743,8 +743,15 @@ int PrefixKvTree::leaf_class(int node) const {
   return 3;
 }
 
-bool PrefixKvTree::evict_segment(int cls, const std::vector<int>& keep) {
+bool PrefixKvTree::evict_segment(int cls, const std::vector<int>& keep, const std::function<bool(int page)>& unmapped) {
   auto kept = [&](int k) { return std::find(keep.begin(), keep.end(), k) != keep.end(); };
+  auto frees = [&](const std::vector<int>& chain) {
+    if (!unmapped) return true;
+    for (int k : chain)
+      for (int pg : nodes_[k].pages)
+        if (unmapped(pg)) return true;
+    return false;
+  };
   int victim = -1;
   for (size_t i = 1; i < nodes_.size(); ++i) {
     const Node& n = nodes_[i];
@@ -753,16 +760,16 @@ bool PrefixKvTree::evict_segment(int cls, const std::vector<int>& keep) {
     if (victim >= 0 && n.used >= nodes_[victim].used) continue;
     // A segment through a kept node is left whole: cut below it, the kept node would be a leaf without a state (T1).
     const std::vector<int> chain = trim_chain(static_cast<int>(i));
-    if (std::any_of(chain.begin(), chain.end(), kept)) continue;
+    if (std::any_of(chain.begin(), chain.end(), kept) || !frees(chain)) continue;
     victim = static_cast<int>(i);
   }
   if (victim < 0) return false;
-  const std::vector<int> chain = trim_chain(victim);
-  uint64_t stamp = 0;
-  for (int k : chain) stamp = std::max(stamp, nodes_[k].used);
-  const int left = nodes_[chain.back()].parent;
-  for (int k : chain) evict(k);
-  if (left > 0 && nodes_[left].kids.empty()) nodes_[left].used = std::max(nodes_[left].used, stamp);
+  const bool tail = leaf_class(victim) == 1;
+  const int tokens = trim_up(victim);
+  if (tail) {
+    ++tail_evictions_;
+    tail_tokens_ += tokens;
+  }
   return true;
 }
 

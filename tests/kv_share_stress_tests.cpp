@@ -119,6 +119,8 @@ struct Stats {
   long state_drops = 0;  // R2 auto mode
   long reserve_attached = 0, reserve_aborts = 0;  // R4: rung states reserved before a pass
   long cancelled = 0, held_released = 0, reattaches = 0;  // F6 and R3
+  long class_evictions[3] = {};  // R5: segments evicted for pages, classes 1 (tails), 3 (heads), 4 (shared)
+  long broken_promises = 0;      // R5: a reclaim the gate said was enough that its holders could not deliver
 };
 
 // T6 from outside the tree, a pure function of the tree's view before one op (an insert or a park with its states),
@@ -497,6 +499,29 @@ class Sim {
     ++st_.leaf_evictions;
     return true;
   }
+  // R5 (auto mode): a segment of leaf class `cls` holding a page no session maps (Engine::kv_store_evict).
+  bool tree_evict_class(const std::vector<int>& keep, int cls) {
+    std::vector<char> mapped(static_cast<size_t>(pages_) + 1, 0);
+    for (const Session& S : sessions_)
+      for (int pg : S.table)
+        if (pg > 0) mapped[pg] = 1;
+    const long tails = tree_->tail_evictions();
+    if (!tree_->evict_segment(cls, keep, [&](int pg) { return !mapped[pg]; })) return false;
+    CHECK(tree_->tail_evictions() == tails + (cls == 1), "R5: a tail eviction counted for a class 1 segment only");
+    ++st_.leaf_evictions;
+    ++st_.class_evictions[cls == 1 ? 0 : cls == 3 ? 1 : 2];
+    return true;
+  }
+  // The reclaim order (serve/kv_policy.hpp): with auto prefix tail-first (kv_tail_first, idle sessions parked as
+  // Engine::kv_evict parks them), else a store leaf before an idle session, as before.
+  std::vector<KvEvictNext> reclaim_order(const std::vector<int>& keep, int not_a, int not_b) {
+    if (!auto_)
+      return {[this, keep] { return tree_evict(keep); }, [this, not_a, not_b] { return evict_idle(not_a, not_b); }};
+    return ragon::serve::kv_tail_first({[this, keep] { return tree_evict_class(keep, 1); },
+                                        [this, not_a, not_b] { return evict_idle(not_a, not_b, true); },
+                                        [this, keep] { return tree_evict_class(keep, 3); },
+                                        [this, keep] { return tree_evict_class(keep, 4); }});
+  }
   void idle_refs(int not_a, int not_b, KvPool::Refs& refs) const {
     for (int s = 0; s < nsessions_; ++s)
       if (sessions_[s].conv >= 0 && s != not_a && s != not_b) refs.push_back(&sessions_[s].table);
@@ -589,11 +614,16 @@ class Sim {
       const int reach_kept = have() + pool_->reclaimable(gone_kept);
       const int need_all = pool_->resume_need(sessions_[s].table, 0, pages, nullptr, &gone_all);
       const int reach_all = have() + pool_->reclaimable(gone_all);
-      const std::vector<KvEvictNext> kept = {[&] { return tree_evict(keep); },
-                                             [&] { return evict_idle(s, donor); }};
-      const std::vector<KvEvictNext> source = {[&] { return tree_evict({}); }, [&] { return evict_idle(s, -1); }};
+      const std::vector<KvEvictNext> kept = reclaim_order(keep, s, donor), source = reclaim_order({}, s, -1);
       const bool must = rng_() % 4 == 0;
-      if (!ragon::serve::kv_reclaim(need, have, kept, need_kept, reach_kept, source, need_all, reach_all, must)) {
+      const bool room = ragon::serve::kv_reclaim(need, have, kept, need_kept, reach_kept, source, need_all, reach_all,
+                                                 must);
+      // The gate's promise: what reach_kept counted, the holders deliver (a skipped segment must not stall it).
+      if (auto_ && !room && need_kept <= reach_kept) {
+        ++st_.broken_promises;
+        fail("R5: the reclaim gate counted pages its holders could not free");
+      }
+      if (!room) {
         ++st_.waits;
         observe();
         return false;
@@ -683,8 +713,13 @@ class Sim {
         for (const auto& l : lists) gone.push_back(&l);
         const int need_kept = pool_->needed(S.table, at, at + 1, &gone);
         const int reach = have() + pool_->reclaimable(gone);
-        const std::vector<KvEvictNext> kept = {[&] { return tree_evict({}); }, [&] { return evict_idle(s, -1); }};
-        if (!ragon::serve::kv_reclaim(need, have, kept, need_kept, reach, {}, need_kept, reach, false)) {
+        const std::vector<KvEvictNext> kept = reclaim_order({}, s, -1);
+        const bool room = ragon::serve::kv_reclaim(need, have, kept, need_kept, reach, {}, need_kept, reach, false);
+        if (auto_ && !room && need_kept <= reach) {
+          ++st_.broken_promises;
+          fail("R5: the reclaim gate counted pages its holders could not free");
+        }
+        if (!room) {
           ++st_.waits;
           break;
         }
@@ -1074,12 +1109,14 @@ int main() {
     const Stats& s = sim.stats();
     const PrefixKvTree& t = sim.tree();
     std::printf("auto seed %llu: %d pages, %d sessions: %ld admits (tree %ld), %ld parks, %ld state drops (tiers "
-                "1-5: %ld %ld %ld %ld %ld), %ld trims (%ld tokens), %ld segment evictions, %ld reserved attached, %ld "
+                "1-5: %ld %ld %ld %ld %ld), %ld trims (%ld tokens), %ld segment evictions (classes 1/3/4: %ld %ld %ld), %ld "
+                "broken reclaim promises, %ld reserved attached, %ld "
                 "reserving passes aborted, %ld cancelled prefills (%ld held rungs given back), %ld end-rung resumes, %ld "
                 "audits: %s\n",
                 static_cast<unsigned long long>(seed), sim.pages(), sim.sessions(), s.admits, s.tree, s.parks,
                 s.state_drops, t.state_drops(1), t.state_drops(2), t.state_drops(3), t.state_drops(4),
-                t.state_drops(5), t.tail_evictions(), t.tail_evicted_tokens(), s.leaf_evictions, s.reserve_attached,
+                t.state_drops(5), t.tail_evictions(), t.tail_evicted_tokens(), s.leaf_evictions, s.class_evictions[0],
+                s.class_evictions[1], s.class_evictions[2], s.broken_promises, s.reserve_attached,
                 s.reserve_aborts, s.cancelled, s.held_released, s.reattaches, s.audits,
                 failures == before ? "ok" : "FAILED");
   }
