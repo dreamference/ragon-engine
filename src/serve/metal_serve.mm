@@ -415,14 +415,14 @@ class Engine {
           break;
         }
     if (reuse) {
-      feed(ids.data(), int(reuse), mid);
+      feed(ids.data(), int(reuse), P, mid);
     } else {
       m_.reset();
       m_.prefill(ids.data(), mid);
-    }
-    if (mid < P) {
-      save_snap(mid, reopen_);
-      feed(ids.data(), mid, P);
+      if (mid < P) {
+        save_snap(mid, reopen_);
+        feed(ids.data(), mid, P);
+      }
     }
     fed_ = ids;
     if (m_.snaps() > 0 && size_t(P) > reuse) save_snap(P, reopen_);
@@ -639,16 +639,18 @@ class Engine {
   Specials sp_;
   int max_ctx_, chunk_, spec_block_;
   std::vector<int> stop_ids_, banned_;
-  // ids[from, to) into the model at their positions, chunk_ tokens a forward. A piece shorter than the matmul path's
-  // 64 rows (a new turn, a fork's instruction) runs as 8-row forwards: the 2..8-row GEMV reads each weight once for
-  // 8 rows, the GEMV over 9..63 rows once a row (RAGON_METAL_FEED8=0: one forward).
+  // ids[from, to) into the model at their positions, chunk_ tokens a forward: a new turn's 9..63 rows are one
+  // forward (the model runs its 8-row GEMV over each group of 8 rows in it). at (from < at < to): a snapshot of the
+  // state at position at, taken inside the forward that crosses it.
   // A feed of 64 rows or more lets a waiting request take a step once it has held the model kFeedHold seconds (a
   // fork's short instruction runs to its first token at once).
-  void feed(const uint32_t* ids, int from, int to) {
+  void feed(const uint32_t* ids, int from, int to, int at = 0) {
     const int me = cs_;
     for (int s = from; s < to;) {
-      int n = std::min(chunk_, to - s);
-      if (feed8_ && n > 8 && n < 64) n = 8;
+      const int n = std::min(chunk_, to - s);
+      if (at == s) save_snap(at, reopen_ && s > from);  // after a forward: its last row's logits are at's
+      if (at > s && at < s + n)  // inside a forward: no logits row at at
+        if (const int k = snap_for(at); k >= 0) mark_snap(k, at, false), m_.snap_within(at - s, k);
       m_.forward(ids + s, n, s, false);
       s += n;
       if (s < to && to - from >= 64 && contended() && now_s() - held_since_ > kFeedHold) yield(me);
@@ -692,7 +694,6 @@ class Engine {
   double held_since_ = 0;
   std::vector<char> busy_;  // a slot a running request owns: never a target, but a fork may copy its kept prefix
   std::vector<std::thread> workers_;
-  const bool feed8_ = !std::getenv("RAGON_METAL_FEED8") || std::atoi(std::getenv("RAGON_METAL_FEED8")) != 0;
   const bool reopen_;  // --reopen: the snapshots where a prompt was read keep their logits row
   // A session slot: the sequence in the model's slot (prompt and the tokens fed after it) and the positions of its
   // snapshots (-1: none), which of them kept their logits row.
@@ -721,24 +722,29 @@ class Engine {
   // The current slot's state at pos into a free snapshot, else the one used longest ago. full: the model's logits
   // are pos's row (a prompt was just read up to pos); a snapshot already at pos without them is taken again.
   void save_snap(int pos, bool full = false) {
-    Slot& sl = sl_[size_t(cs_)];
-    size_t k = 0;
+    if (const int k = snap_for(pos, full); k >= 0) mark_snap(k, pos, full), m_.snap_save(k, full);
+  }
+  // The snapshot a state at pos goes into (-1: one already holds pos, with logits if full asks for them).
+  int snap_for(int pos, bool full = false) const {
+    const Slot& sl = sl_[size_t(cs_)];
+    int k = 0;
     long best = LONG_MAX;
     for (size_t i = 0; i < sl.snap_pos.size(); ++i) {
-      if (sl.snap_pos[i] == pos) {
-        if (sl.snap_full[i] || !full) return;  // already there
-        best = LONG_MIN, k = i;
-        break;
-      }
+      if (sl.snap_pos[i] == pos) return sl.snap_full[i] || !full ? -1 : int(i);
       const long u = sl.snap_pos[i] < 0 ? -1 : sl.snap_used[i];
-      if (u < best) best = u, k = i;
+      if (u < best) best = u, k = int(i);
     }
-    if (sl.snap_pos[k] >= 0 && sl.snap_pos[k] != pos) to_drive(cs_, int(k));  // the snapshot it replaces
-    m_.snap_save(int(k), full);
-    sl.snap_pos[k] = pos;
-    sl.snap_used[k] = ++tick_;
-    sl.snap_full[k] = full;
-    sl.snap_disk[k] = 0;
+    return k;
+  }
+  // Snapshot k now holds (or, inside the next forward, will hold) the state at pos. The one it replaces goes to the
+  // drive first, while its buffers still hold it.
+  void mark_snap(int k, int pos, bool full) {
+    Slot& sl = sl_[size_t(cs_)];
+    if (sl.snap_pos[size_t(k)] >= 0 && sl.snap_pos[size_t(k)] != pos) to_drive(cs_, k);
+    sl.snap_pos[size_t(k)] = pos;
+    sl.snap_used[size_t(k)] = ++tick_;
+    sl.snap_full[size_t(k)] = full;
+    sl.snap_disk[size_t(k)] = 0;
   }
   // The drive tier (--reopen DIR). The fixed rule: a conversation is written when the server is about to drop it
   // (its slot or snapshot reused, or the server stopping), never while it is in use and never twice; only snapshots
