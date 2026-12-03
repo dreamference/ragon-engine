@@ -216,7 +216,7 @@ Lin Model::lin_of(Checkpoint& ck_, const std::string& prefix) {
   return l;
 }
 
-void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk, bool full_logits) {
+void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk, bool full_logits, int kv_pages) {
   q_ = &q;
   if (const char* kv = std::getenv("RAGON_METAL_KV")) {
     if (std::string(kv) == "int8") kv8_ = true;
@@ -285,8 +285,11 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk, bool 
       Ly.q_norm = ck_.f32(a + "q_norm.weight");
       Ly.k_norm = ck_.f32(a + "k_norm.weight");
       const size_t kvb = kv8_ ? 1 : 2;
-      Ly.kc = q.alloc(size_t(pad64(max_ctx)) * KV_ * D_ * kvb);  // padded: prefill matmuls read whole 64-key tiles
-      Ly.vc = q.alloc(size_t(pad64(max_ctx)) * KV_ * D_ * kvb);
+      // paged: the layer's K and V pools, page p at rows [128 p, 128 p + 128); flat: padded, prefill matmuls read
+      // whole 64-key tiles
+      const size_t rows = kv_pages ? size_t(kv_pages) * KvPool128::kPageTokens : size_t(pad64(max_ctx));
+      Ly.kc = q.alloc(rows * KV_ * D_ * kvb);
+      Ly.vc = q.alloc(rows * KV_ * D_ * kvb);
       if (kv8_) {
         Ly.ks = q.alloc(size_t(pad64(max_ctx)) * KV_ * 4);
         Ly.vs = q.alloc(size_t(pad64(max_ctx)) * KV_ * 4);
@@ -395,6 +398,21 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk, bool 
                    [[q.dev name] UTF8String], flash_lay_ == 0 ? "apple9" : flash_lay_ == 1 ? "apple8-pair" : "UNKNOWN (slow kernels)", std::getenv("RAGON_METAL_FLASH_LAY") ? " (forced by RAGON_METAL_FLASH_LAY)" : "",
                    pre, ver, q.threads("topk16_rows", 1024, true));
     }
+  }
+  if (kv_pages) {
+    if (kv8_ || attn_flash_ != 2 || !attn_gqa_ || flash_lay_ < 0 || D_ != 256 || H_ != 6 * KV_)
+      fail("paged KV: needs bf16 KV, the flash2 prefill attention on a measured tile layout and the fused decode "
+           "attention (head dim 256, 6 query heads a kv head); unset RAGON_METAL_KV, RAGON_METAL_ATTN_FLASH and "
+           "RAGON_METAL_ATTN_OLD, or run without --paged-kv");
+    pool_ = std::make_unique<KvPool128>(kv_pages);
+    pool_->track_buffers();
+    for (View& t : ptab_) t = q.alloc(size_t(KvPool128::pages_for(max_ctx)) * 4);
+    KvPool128* pool = pool_.get();
+    q.on_commit = [this, pool](id<MTLCommandBuffer> cb) {
+      const uint64_t s = pool->seal();
+      sealed_ = s;
+      [cb addCompletedHandler:^(id<MTLCommandBuffer>) { pool->complete(s); }];
+    };
   }
   if (std::getenv("RAGON_METAL_GDN_OLD")) gdn_min_ = 0;
   if (const char* v = std::getenv("RAGON_METAL_GDN_MIN")) gdn_min_ = std::max(0, std::atoi(v));
@@ -859,10 +877,11 @@ void Model::attention(Layer& L, int T, int pos0, const Dump& dump, const std::st
     [e setBytes:kva length:16 atIndex:6];
     [q_->pre(e) dispatchThreadgroups:MTLSizeMake(KV_, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
   } else {
-    [e setComputePipelineState:q_->pipe("kv_write")];
+    [e setComputePipelineState:q_->pipe(pool_ ? "kv_write_pg" : "kv_write")];
     bind(e, {kb_, vb_, L.kc, L.vc});
     uint32_t kva[2] = {uint32_t(kw), uint32_t(pos0)};
     [e setBytes:kva length:8 atIndex:4];
+    if (pool_) [e setBuffer:pt_.buf offset:pt_.off atIndex:7];
     [q_->pre(e) dispatchThreads:MTLSizeMake(kw, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
   }
   if (dump) {
@@ -890,11 +909,13 @@ void Model::attention(Layer& L, int T, int pos0, const Dump& dump, const std::st
     chunk = std::max(64u, (chunk + 63) / 64 * 64);
     const uint32_t nch = (kvlen + chunk - 1) / chunk, sp[2] = {chunk, nch};
     if (size_t(T) * nch > part_rows_) fail("attention: more partials than part_ holds");
-    [e setComputePipelineState:q_->pipe(flash_lay_ == 1 ? "attn_flash2_6sp" : "attn_flash2_6s")];
+    [e setComputePipelineState:q_->pipe(flash_lay_ == 1 ? (pool_ ? "attn_flash2_6sp_pg" : "attn_flash2_6sp")
+                                                         : (pool_ ? "attn_flash2_6s_pg" : "attn_flash2_6s"))];
     bind(e, {qb_, L.kc, L.vc, part_});
     bind_args(e, 4, pa);
     [e setBytes:&flash_dbg_ length:4 atIndex:5];
     [e setBytes:sp length:8 atIndex:6];
+    if (pool_) [e setBuffer:pt_.buf offset:pt_.off atIndex:7];
     [q_->pre(e) dispatchThreadgroups:MTLSizeMake(nch, KV_, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     AttnArgs a{uint32_t(H_), uint32_t(KV_), D, uint32_t(qw), 2 * D, uint32_t(pos0), chunk, nch, 1.0f / std::sqrt(float(D_))};
     [e setComputePipelineState:q_->pipe("attn_combine")];
@@ -919,7 +940,7 @@ void Model::attention(Layer& L, int T, int pos0, const Dump& dump, const std::st
   if (size_t(T) * nch > part_rows_) fail("attention: more partials than part_ holds");
   AttnArgs a{uint32_t(H_), uint32_t(KV_), uint32_t(D_), uint32_t(qw), uint32_t(2 * D_), uint32_t(pos0),
              uint32_t(chunk), uint32_t(nch), 1.0f / std::sqrt(float(D_))};
-  [e setComputePipelineState:q_->pipe(fused ? (kv8_ ? "attn_gqa6_q8" : "attn_gqa6") : "attn_partial")];
+  [e setComputePipelineState:q_->pipe(fused ? (kv8_ ? "attn_gqa6_q8" : pool_ ? "attn_gqa6_pg" : "attn_gqa6") : "attn_partial")];
   bind(e, {qg_, L.kc, L.vc, part_});
   bind_args(e, 4, a);
   if (fused) {
@@ -927,6 +948,7 @@ void Model::attention(Layer& L, int T, int pos0, const Dump& dump, const std::st
     const View& vs = kv8_ ? L.vs : L.vc;
     [e setBuffer:ks.buf offset:ks.off atIndex:5];
     [e setBuffer:vs.buf offset:vs.off atIndex:6];
+    if (pool_) [e setBuffer:pt_.buf offset:pt_.off atIndex:7];
   }
   [q_->pre(e) dispatchThreadgroups:MTLSizeMake(nch, fused ? KV_ : H_, T) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
   [e setComputePipelineState:q_->pipe("attn_combine")];
@@ -971,7 +993,9 @@ void Model::attention_mm(Layer& L, int T, int pos0) {
   }
   if (flash) {
     // 2: flash2 (64 rows, 8 simdgroups); 4, 8: 64 query rows a threadgroup (4 or 8 simdgroups); 128, 192: taller tiles
-    const char* fn = attn_flash_ == 2 ? (flash_lay_ == 1 ? "attn_flash2_6p" : "attn_flash2_6") : attn_flash_ == 8 ? "attn_flash6_8" : attn_flash_ == 128 ? "attn_flash6_128"
+    const char* fn = attn_flash_ == 2 ? (flash_lay_ == 1 ? (pool_ ? "attn_flash2_6p_pg" : "attn_flash2_6p")
+                                                         : (pool_ ? "attn_flash2_6_pg" : "attn_flash2_6"))
+                     : attn_flash_ == 8 ? "attn_flash6_8" : attn_flash_ == 128 ? "attn_flash6_128"
                      : attn_flash_ == 192 ? "attn_flash6_192" : "attn_flash6";
     const uint32_t br = attn_flash_ >= 128 ? uint32_t(attn_flash_) : 64, nsg = attn_flash_ == 192 ? 12 : attn_flash_ == 4 ? 4 : 8;
     [e setComputePipelineState:q_->pipe(fn)];
@@ -980,6 +1004,7 @@ void Model::attention_mm(Layer& L, int T, int pos0) {
     [e setBytes:&flash_dbg_ length:4 atIndex:5];
     const uint32_t sp0[2] = {0, 0};
     [e setBytes:sp0 length:8 atIndex:6];
+    if (pool_) [e setBuffer:pt_.buf offset:pt_.off atIndex:7];
     [q_->pre(e) dispatchThreadgroups:MTLSizeMake(Tp * g / br, KV_, 1) threadsPerThreadgroup:MTLSizeMake(q_->threads(fn, 32 * nsg), 1, 1)];
     return;
   }
@@ -1051,10 +1076,56 @@ void Model::layer(size_t i, int T, int pos0, const Dump& dump) {
   }
 }
 
+void Model::kv_shuffle(unsigned seed) {
+  if (!pool_) fail("kv_shuffle: needs the paged KV (--paged-kv)");
+  q_->sync();
+  pool_->complete(sealed_);
+  pool_->truncate(tab_, 0);
+  pool_->retire();
+  std::vector<int> all;  // every free page, then released in a shuffled order: the free list is that order
+  if (!pool_->ensure(all, 0, pool_->free_pages() * KvPool128::kPageTokens, nullptr)) fail("kv_shuffle: pool");
+  std::mt19937 rng(seed);
+  std::shuffle(all.begin(), all.end(), rng);
+  for (int p : all) pool_->release(p);
+  pool_->complete(pool_->seal());
+  pool_->retire();
+}
+
+// Paged KV, before a step writes positions [from, to) of the current sequence: maps the missing pages and gives the
+// sequence a private copy of each shared page the write touches (blits before the step, in the same queue), then
+// copies the table into the next ring entry for the step's kernels. The previous entry's reads were all encoded by
+// now, into buffers up to the open one; an entry is reused once that buffer completed.
+void Model::kv_map(int from, int to) {
+  if (!pool_) return;
+  pool_->retire();
+  std::vector<KvPool128::Copy> cps;
+  if (!pool_->ensure(tab_, from, to, &cps))
+    fail("paged KV: no free page in the pool for positions " + std::to_string(from) + ".." + std::to_string(to) +
+         " (" + std::to_string(pool_->free_pages()) + " free, " + std::to_string(pool_->pending_pages()) + " pending)");
+  const size_t pb = size_t(KvPool128::kPageTokens) * KV_ * D_ * 2;
+  for (const KvPool128::Copy& c : cps)
+    for (Layer& L : layers_)
+      if (L.attn) {
+        q_->copy(L.kc.at(size_t(c.src) * pb), L.kc.at(size_t(c.dst) * pb), pb);
+        q_->copy(L.vc.at(size_t(c.src) * pb), L.vc.at(size_t(c.dst) * pb), pb);
+      }
+  ptab_ser_[ptab_i_] = pool_->open_serial();
+  ptab_i_ = (ptab_i_ + 1) % kTabRing;
+  if (pool_->completed() < ptab_ser_[ptab_i_]) {
+    q_->sync();
+    pool_->complete(sealed_);
+  }
+  uint32_t* t = ptab_[ptab_i_].host<uint32_t>();
+  const int n = KvPool128::pages_for(to);
+  for (int i = 0; i < n; ++i) t[i] = uint32_t(tab_[size_t(i)]);
+  pt_ = ptab_[ptab_i_];
+}
+
 void Model::forward(const uint32_t* ids, int T, int pos0, bool all_logits, const Dump& dump) {
   if (T > C_) fail("forward: T exceeds the chunk");
   if (pos0 + T > max_ctx_) fail("forward: context exceeds max_ctx");
   if (all_logits && T > logit_rows_) fail("forward: more rows of logits than loaded for (load with full_logits)");
+  kv_map(pos0, pos0 + T);
   if (ids) std::memcpy(ids_.host<uint32_t>(), ids, size_t(T) * 4);  // null: the ids are already on the device
   if (ids && !verify_) sh_observe(ids, T, pos0);
   q_->concurrent = conc_ && T < mm_min_ && !prof_ && !dump;  // decode: independent small dispatches overlap
@@ -1148,6 +1219,7 @@ void Model::prefill(const uint32_t* ids, int P) {
     return;
   }
   if (P > max_ctx_) fail("prefill: context exceeds max_ctx");
+  kv_map(0, P);
   sh_observe(ids, P, 0);  // the layer-major path does not go through forward()
   auto lins = [](Layer& L) { return std::array<Lin*, 10>{&L.qkv, &L.z, &L.out, &L.q, &L.k, &L.v, &L.o, &L.gate, &L.up, &L.down}; };
   if (wlay_.empty()) {
@@ -1880,8 +1952,11 @@ size_t Model::slot_bytes() const {
   size_t b = 0;
   const size_t kvb = kv8_ ? 1 : 2;
   for (const Layer& L : layers_) {
-    if (L.attn) b += 2 * size_t(pad64(max_ctx_)) * KV_ * D_ * kvb + (kv8_ ? 2 * size_t(pad64(max_ctx_)) * KV_ * 4 : 0);
-    else b += conv_bytes(L) + size_t(Hv_) * Dv_ * Dk_ * 4;
+    if (L.attn) {
+      if (!pool_) b += 2 * size_t(pad64(max_ctx_)) * KV_ * D_ * kvb + (kv8_ ? 2 * size_t(pad64(max_ctx_)) * KV_ * 4 : 0);
+    } else {
+      b += conv_bytes(L) + size_t(Hv_) * Dv_ * Dk_ * 4;
+    }
   }
   return b + dl_.size() * 2 * size_t(ring_) * dKV_ * 128 * 4 + size_t(V_);
 }
@@ -1908,7 +1983,9 @@ void Model::slots_init(int n, int snaps) {
     S.snaps.resize(size_t(nsnap_));
     for (size_t i = 0; i < layers_.size(); ++i) {
       const Layer& L = layers_[i];
-      if (L.attn) {
+      if (L.attn && pool_) {
+        continue;  // paged: one pool for every slot, a page table each
+      } else if (L.attn) {
         S.kc[i] = s ? q_->alloc(rows * KV_ * D_ * kvb) : L.kc;
         S.vc[i] = s ? q_->alloc(rows * KV_ * D_ * kvb) : L.vc;
         if (kv8_) {
@@ -1939,11 +2016,16 @@ void Model::use_slot(int s) {
   if (s == cur_) return;
   if (pend_n_) fail("use_slot: a deferred speculate step is not committed");
   sh_get(slots_[size_t(cur_)].sh);
+  if (pool_) {
+    slots_[size_t(cur_)].table.swap(tab_);
+    tab_.swap(slots_[size_t(s)].table);
+  }
   cur_ = s;
   Slot& S = slots_[size_t(s)];
   for (size_t i = 0; i < layers_.size(); ++i) {
     Layer& L = layers_[i];
     if (L.attn) {
+      if (pool_) continue;
       L.kc = S.kc[i], L.vc = S.vc[i];
       if (kv8_) L.ks = S.ks[i], L.vs = S.vs[i];
     } else {
@@ -1958,6 +2040,14 @@ void Model::use_slot(int s) {
 void Model::copy_kv(int src, int rows) {
   if (src < 0 || src >= slots() || rows < 0 || rows > max_ctx_) fail("copy_kv: bad slot or row count");
   if (src == cur_ || rows == 0) return;
+  if (pool_) {  // a reference to each of src's pages; the first write into a shared page copies it (kv_map)
+    try {
+      pool_->share(tab_, slots_[size_t(src)].table, rows);
+    } catch (const std::exception& x) {
+      fail(std::string("copy_kv: ") + x.what());
+    }
+    return;
+  }
   const Slot& S = slots_[size_t(src)];
   const size_t kvb = kv8_ ? 1 : 2;
   for (size_t i = 0; i < layers_.size(); ++i) {

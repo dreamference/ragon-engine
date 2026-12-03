@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
@@ -40,6 +41,9 @@ struct Queue {
   // dispatch (pre()) unless overlap() marked it independent of the dispatches since the last barrier.
   bool concurrent = false;
   bool conc_enc_ = false, first_ = true, overlap_ = false;  // conc_enc_: the open encoder is concurrent
+  // Called with each command buffer just before it is committed (flush, sync): the paged KV pool numbers the
+  // buffers there and learns from their completion when a released page may be handed out again.
+  std::function<void(id<MTLCommandBuffer>)> on_commit;
 
   // Opens the default device and compiles the kernels with safe math (no fast-math: correctness first).
   void open();

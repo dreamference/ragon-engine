@@ -93,6 +93,8 @@ class KvPoolOf {
   void track_buffers() { tracked_ = true; }
   // The command buffer being encoded is committed: returns its serial (1, 2, ...) and opens the next one.
   uint64_t seal() { return open_++; }
+  uint64_t open_serial() const { return open_; }    // the serial the buffer being encoded will get
+  uint64_t completed() const { return done_.load(); }  // the last serial complete() reported
   // Command buffer `serial` and every earlier one have finished on the device. Thread safe, the only member that is.
   void complete(uint64_t serial);
   // Pages released since the last call become free once the buffers that could read them have completed (all of
