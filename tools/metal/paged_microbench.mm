@@ -67,26 +67,48 @@ std::string paged_source(const std::string& base) {
   rewrite(gqa, "kv_row8<Q8>(vc, vs, min(jb + u, j1 - 1), W,", "kv_row8<Q8>(vc, vs, pg(pt, min(jb + u, j1 - 1)), W,");
   std::string fl = between(base, "template <uint G, uint BC, bool SPLIT, uint LAY>\nkernel void attn_flash2(",
                            "template [[host_name(\"attn_flash2_6\")]]");
-  rewrite(fl, "kernel void attn_flash2(", "kernel void attn_flash2_pg(");
-  rewrite(fl, "constant uint2& sp [[buffer(6)]], uint2 tg",
-          "constant uint2& sp [[buffer(6)]], device const uint* pt [[buffer(7)]], uint2 tg");
-  const std::string blk = "(kc + (ulong)pt[j0 >> 6] * (64 * kw) + kvh * D, dextents<int32_t, 2>(D, 64), "
-                          "array<int32_t, 2>{1, int(kw)})";
-  rewrite(fl, "auto mK = tK.slice(0, j0);", "auto mK = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>" + blk + ";");
-  rewrite(fl, "auto mV = tV.slice(0, j0);",
-          "auto mV = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(vc + (ulong)pt[j0 >> 6] * (64 * kw) + "
-          "kvh * D, dextents<int32_t, 2>(D, 64), array<int32_t, 2>{1, int(kw)});");
+  const std::string T2 = "tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>";
+  // pg: a table load and a 64-row tensor per block. pf: the same, the next block's page id loaded one block ahead.
+  // pg128: pages of 128 tokens, one 128-row tensor per two blocks, sliced for the 64-key blocks.
+  auto make = [&](const std::string& suffix, int mode) {
+    std::string k = fl;
+    rewrite(k, "kernel void attn_flash2(", "kernel void attn_flash2_" + suffix + "(");
+    rewrite(k, "constant uint2& sp [[buffer(6)]], uint2 tg",
+            "constant uint2& sp [[buffer(6)]], device const uint* pt [[buffer(7)]], uint2 tg");
+    if (mode == 2) {
+      rewrite(k, "  auto tP = ", "  auto tK2 = " + T2 + "(kc + kvh * D, dextents<int32_t, 2>(D, 128), array<int32_t, 2>{1, int(kw)});\n"
+                                "  auto tV2 = " + T2 + "(vc + kvh * D, dextents<int32_t, 2>(D, 128), array<int32_t, 2>{1, int(kw)});\n  auto tP = ");
+      rewrite(k, "auto mK = tK.slice(0, j0);",
+              "if ((j0 & 127u) == 0) {\n      tK2 = " + T2 + "(kc + (ulong)pt[j0 >> 7] * (128 * kw) + kvh * D, dextents<int32_t, 2>(D, 128), array<int32_t, 2>{1, int(kw)});\n"
+              "      tV2 = " + T2 + "(vc + (ulong)pt[j0 >> 7] * (128 * kw) + kvh * D, dextents<int32_t, 2>(D, 128), array<int32_t, 2>{1, int(kw)});\n    }\n"
+              "    auto mK = tK2.slice(0, j0 & 127u);");
+      rewrite(k, "auto mV = tV.slice(0, j0);", "auto mV = tV2.slice(0, j0 & 127u);");
+    } else {
+      const char* pg = mode == 1 ? "pcur" : "pt[j0 >> 6]";
+      if (mode == 1) {
+        rewrite(k, "  for (uint j0 = jb, it = 0; j0 < je; j0 += BC, ++it) {",
+                "  uint pcur = pt[jb >> 6];\n  for (uint j0 = jb, it = 0; j0 < je; j0 += BC, ++it) {\n    const uint pnext = pt[(j0 >> 6) + 1];");
+        rewrite(k, "op2.run(tP, mV, cO);", "op2.run(tP, mV, cO);\n    pcur = pnext;");
+      }
+      rewrite(k, "auto mK = tK.slice(0, j0);", "auto mK = " + T2 + "(kc + (ulong)" + pg + " * (64 * kw) + kvh * D, dextents<int32_t, 2>(D, 64), array<int32_t, 2>{1, int(kw)});");
+      rewrite(k, "auto mV = tV.slice(0, j0);", "auto mV = " + T2 + "(vc + (ulong)" + pg + " * (64 * kw) + kvh * D, dextents<int32_t, 2>(D, 64), array<int32_t, 2>{1, int(kw)});");
+    }
+    return k;
+  };
   std::string out = base;
   out += "\ninline uint pg(device const uint* pt, uint j) { return pt[j >> 6] * 64 + (j & 63); }\n";
   out += gqa;
   out += "template [[host_name(\"attn_gqa6_pg\")]] kernel void attn_gqa_pg<6, false>(device const float*, device const "
          "uchar*, device const uchar*, device float*, constant AttnArgs&, device const float*, device const float*, "
          "device const uint*, uint3, uint, uint);\n";
-  out += fl;
-  for (int lay = 0; lay < 2; ++lay)
-    out += std::string("template [[host_name(\"attn_flash2_6") + (lay ? "p" : "") + "_pg\")]] kernel void attn_flash2_pg<6, 64, false, " +
-           std::to_string(lay) + ">(device bfloat*, device bfloat*, device bfloat*, device float*, constant PrefAttnArgs&, "
-           "constant uint&, constant uint2&, device const uint*, uint2, uint, uint, uint);\n";
+  const char* names[3] = {"pg", "pf", "pg128"};
+  for (int m = 0; m < 3; ++m) {
+    out += make(names[m], m);
+    for (int lay = 0; lay < 2; ++lay)
+      out += std::string("template [[host_name(\"attn_flash2_6") + (lay ? "p" : "") + "_" + names[m] + "\")]] kernel void attn_flash2_" + names[m] + "<6, 64, false, " +
+             std::to_string(lay) + ">(device bfloat*, device bfloat*, device bfloat*, device float*, constant PrefAttnArgs&, "
+             "constant uint&, constant uint2&, device const uint*, uint2, uint, uint, uint);\n";
+  }
   return out;
 }
 
@@ -113,35 +135,46 @@ struct Ctx {
   id<MTLBuffer> buf(size_t bytes) { return [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared]; }
 };
 
-struct Cache {  // one layer's K and V, flat and paged (identity and shuffled tables)
-  id<MTLBuffer> kf, vf, kp, vp, ks, vs, pti, pts;
-  uint32_t pages;
+struct Paged {  // the flat cache cut into pages of `gran` positions and stored in a random order
+  id<MTLBuffer> k, v, pt;
 };
+struct Cache {  // one layer's K and V flat; the identity table over the flat buffers is the identity paged cache
+  id<MTLBuffer> kf, vf, id64, id128;
+  Paged sh64, sh128;
+  uint32_t pages;  // 64-token pages, even, plus one table entry of slack
+};
+
+Paged shuffled(Ctx& c, const Cache& k, uint32_t gran, std::mt19937& rng) {
+  const uint32_t n = k.pages * kPage / gran;
+  std::vector<uint32_t> sh(n + 1, 0);
+  std::iota(sh.begin(), sh.begin() + n, 0u);
+  std::shuffle(sh.begin(), sh.begin() + n, rng);
+  Paged p{c.buf(k.kf.length), c.buf(k.vf.length), c.buf((n + 1) * 4)};
+  std::memcpy([p.pt contents], sh.data(), (n + 1) * 4);
+  const size_t pe = size_t(gran) * KV * D;  // page i of the flat cache lives at page sh[i]
+  for (uint32_t i = 0; i < n; ++i) {
+    std::memcpy((uint16_t*)[p.k contents] + sh[i] * pe, (uint16_t*)[k.kf contents] + i * pe, pe * 2);
+    std::memcpy((uint16_t*)[p.v contents] + sh[i] * pe, (uint16_t*)[k.vf contents] + i * pe, pe * 2);
+  }
+  return p;
+}
 
 Cache make_cache(Ctx& c, uint32_t ctx, std::mt19937& rng) {
   Cache k;
-  k.pages = (ctx + kPage - 1) / kPage;
+  k.pages = ((ctx + kPage - 1) / kPage + 1) / 2 * 2;
   const size_t elems = size_t(k.pages) * kPage * KV * D;
-  k.kf = c.buf(elems * 2), k.vf = c.buf(elems * 2), k.kp = c.buf(elems * 2), k.vp = c.buf(elems * 2);
-  k.ks = c.buf(elems * 2), k.vs = c.buf(elems * 2);
+  k.kf = c.buf(elems * 2), k.vf = c.buf(elems * 2);
   std::uniform_real_distribution<float> u(-0.5f, 0.5f);
   uint16_t* a = (uint16_t*)[k.kf contents];
   uint16_t* b = (uint16_t*)[k.vf contents];
   for (size_t i = 0; i < elems; ++i) a[i] = bf16(u(rng)), b[i] = bf16(u(rng));
-  std::memcpy([k.kp contents], a, elems * 2);  // identity table: the flat layout
-  std::memcpy([k.vp contents], b, elems * 2);
-  std::vector<uint32_t> id(k.pages), sh(k.pages);
-  std::iota(id.begin(), id.end(), 0u);
-  std::iota(sh.begin(), sh.end(), 0u);
-  std::shuffle(sh.begin(), sh.end(), rng);
-  k.pti = c.buf(k.pages * 4), k.pts = c.buf(k.pages * 4);
-  std::memcpy([k.pti contents], id.data(), k.pages * 4);
-  std::memcpy([k.pts contents], sh.data(), k.pages * 4);
-  const size_t pe = size_t(kPage) * KV * D;  // page i of the flat cache lives at page sh[i] of the shuffled one
-  for (uint32_t i = 0; i < k.pages; ++i) {
-    std::memcpy((uint16_t*)[k.ks contents] + sh[i] * pe, a + i * pe, pe * 2);
-    std::memcpy((uint16_t*)[k.vs contents] + sh[i] * pe, b + i * pe, pe * 2);
-  }
+  std::vector<uint32_t> id(k.pages + 1, 0);
+  std::iota(id.begin(), id.begin() + k.pages, 0u);
+  k.id64 = c.buf((k.pages + 1) * 4), k.id128 = c.buf((k.pages + 1) * 4);
+  std::memcpy([k.id64 contents], id.data(), (k.pages + 1) * 4);
+  std::memcpy([k.id128 contents], id.data(), (k.pages / 2 + 1) * 4);
+  k.sh64 = shuffled(c, k, 64, rng);
+  k.sh128 = shuffled(c, k, 128, rng);
   return k;
 }
 
@@ -182,6 +215,7 @@ int main(int argc, char** argv) {
     std::vector<uint32_t> ctxs;
     for (int i = 2; i < argc; ++i) ctxs.push_back(uint32_t(std::atoi(argv[i])));
     if (ctxs.empty()) ctxs = {32768, 100000};
+    setvbuf(stdout, nullptr, _IOLBF, 0);
     Ctx c;
     c.dev = MTLCreateSystemDefaultDevice();
     if (!c.dev) die("no Metal device");
@@ -193,23 +227,17 @@ int main(int argc, char** argv) {
     NSError* err = nil;
     c.lib = [c.dev newLibraryWithSource:[NSString stringWithUTF8String:paged_source(ss.str()).c_str()] options:opts error:&err];
     if (!c.lib) die("kernel compile", err);
-    std::printf("device: %s, reps 3 (median), GPU ms per dispatch, one layer, K and V bf16\n", c.chip.c_str());
-    std::printf("%-26s %8s %10s %10s %8s %10s %8s  %s\n", "kernel", "ctx", "flat", "paged-id", "d%", "paged-shuf", "d%", "output");
+    std::printf("device: %s; median of 3 reps, GPU ms per dispatch, one layer, K and V bf16; d%% against flat\n", c.chip.c_str());
+    std::printf("pg64: page 64, table load + 64-row tensor per block; pf64: same, next page id loaded a block ahead;\n"
+                "pg128: pages of 128 tokens, one tensor per two blocks. out: paged output (identity and shuffled table) equals flat bit for bit.\n");
+    std::printf("%-30s %7s %9s | %9s %6s | %9s %6s | %9s %6s | %s\n", "kernel", "ctx", "flat", "pg64", "d%", "pf64", "d%", "pg128", "d%", "out");
     std::mt19937 rng(7);
     int bad = 0;
+    auto pct = [](double a, double b) { return 100 * (a / b - 1); };
     for (uint32_t ctx : ctxs) {
       Cache k = make_cache(c, ctx, rng);
       const uint32_t kvp = (ctx + 63) / 64 * 64;
       std::uniform_real_distribution<float> u(-0.5f, 0.5f);
-      auto bind5 = [&](id<MTLComputeCommandEncoder> e, id<MTLBuffer> kk, id<MTLBuffer> vv, id<MTLBuffer> q, id<MTLBuffer> o,
-                       const void* args, size_t alen, id<MTLBuffer> pt) {
-        [e setBuffer:q offset:0 atIndex:0];
-        [e setBuffer:kk offset:0 atIndex:1];
-        [e setBuffer:vv offset:0 atIndex:2];
-        [e setBuffer:o offset:0 atIndex:3];
-        [e setBytes:args length:alen atIndex:4];
-        if (pt) [e setBuffer:pt offset:0 atIndex:7];
-      };
       // decode: one query row at the last position, keys split in chunks as the engine does (about 32 of them)
       {
         const uint32_t kvlen = ctx, qw = H * 2 * D;
@@ -217,61 +245,84 @@ int main(int argc, char** argv) {
         chunk = (chunk + 7) / 8 * 8;
         const uint32_t nch = (kvlen + chunk - 1) / chunk;
         AttnArgs a{H, KV, D, qw, 2 * D, ctx - 1, chunk, nch, 1.0f / std::sqrt(float(D))};
-        id<MTLBuffer> q = c.buf(qw * 4), part = c.buf(size_t(H) * nch * (2 + D) * 4), part2 = c.buf(part.length), part3 = c.buf(part.length);
+        id<MTLBuffer> q = c.buf(qw * 4);
+        id<MTLBuffer> o[4];
+        for (auto& b : o) b = c.buf(size_t(H) * nch * (2 + D) * 4);
         for (uint32_t i = 0; i < qw; ++i) ((float*)[q contents])[i] = u(rng);
         id<MTLComputePipelineState> pf = c.pipe("attn_gqa6"), pp = c.pipe("attn_gqa6_pg");
         const MTLSize grid = MTLSizeMake(nch, KV, 1);
-        auto run = [&](id<MTLComputePipelineState> p, id<MTLBuffer> kk, id<MTLBuffer> vv, id<MTLBuffer> o, id<MTLBuffer> pt) {
+        auto run = [&](id<MTLComputePipelineState> p, id<MTLBuffer> kk, id<MTLBuffer> vv, id<MTLBuffer> out, id<MTLBuffer> pt) {
           return timed(c, p, 40, grid, [&](id<MTLComputeCommandEncoder> e) {
-            bind5(e, kk, vv, q, o, &a, sizeof a, pt);
+            [e setBuffer:q offset:0 atIndex:0];
+            [e setBuffer:kk offset:0 atIndex:1];
+            [e setBuffer:vv offset:0 atIndex:2];
+            [e setBuffer:out offset:0 atIndex:3];
+            [e setBytes:&a length:sizeof a atIndex:4];
             [e setBuffer:kk offset:0 atIndex:5];
             [e setBuffer:vv offset:0 atIndex:6];
+            if (pt) [e setBuffer:pt offset:0 atIndex:7];
           });
         };
-        std::vector<double> tf, ti, ts;
-        run(pf, k.kf, k.vf, part, nil);  // warm up
+        std::vector<double> tf, ti;
+        run(pf, k.kf, k.vf, o[0], nil);
         for (int r = 0; r < 3; ++r) {
-          tf.push_back(run(pf, k.kf, k.vf, part, nil));
-          ti.push_back(run(pp, k.kp, k.vp, part2, k.pti));
-          ts.push_back(run(pp, k.ks, k.vs, part3, k.pts));
+          tf.push_back(run(pf, k.kf, k.vf, o[0], nil));
+          ti.push_back(run(pp, k.kf, k.vf, o[1], k.id64));
         }
-        const bool ok = same(part, part2, part.length) && same(part, part3, part.length);
+        run(pp, k.sh64.k, k.sh64.v, o[2], k.sh64.pt);
+        run(pf, k.kf, k.vf, o[3], nil);
+        const bool ok = same(o[0], o[1], o[0].length) && same(o[0], o[2], o[0].length);
+        const bool det = same(o[0], o[3], o[0].length);
         bad += !ok;
-        std::printf("%-26s %8u %10.4f %10.4f %+7.1f%% %10.4f %+7.1f%%  %s\n", "decode attn_gqa6 (T=1)", ctx, median(tf), median(ti),
-                    100 * (median(ti) / median(tf) - 1), median(ts), 100 * (median(ts) / median(tf) - 1), ok ? "identical" : "DIFFERENT");
+        std::printf("%-30s %7u %9.4f | %9.4f %+5.1f%% | %9s %6s | %9s %6s | %s%s\n", "decode attn_gqa6 (T=1)", ctx, median(tf), median(ti),
+                    pct(median(ti), median(tf)), "-", "", "-", "", ok ? "identical" : "DIFFERENT", det ? "" : " (flat not repeatable)");
       }
-      // prefill: the last chunk of 2048 rows, both tensor-op layouts
+      // prefill: the last chunk of 2048 rows (the longest attention), both tensor-op layouts; one dispatch a command buffer
       for (int lay = 0; lay < 2; ++lay) {
         const uint32_t T = 2048, Tp = 2048, pos0 = ctx - T;
         PrefAttnArgs a{T, Tp, H, D, H * 2 * D, 2 * D, pos0, kvp, 1.0f / std::sqrt(float(D))};
-        id<MTLBuffer> qb = c.buf(size_t(H) * Tp * D * 2), o1 = c.buf(size_t(T) * H * D * 4), o2 = c.buf(o1.length), o3 = c.buf(o1.length);
+        id<MTLBuffer> qb = c.buf(size_t(H) * Tp * D * 2);
+        id<MTLBuffer> o[6];
+        for (auto& b : o) b = c.buf(size_t(T) * H * D * 4);
         uint16_t* qp = (uint16_t*)[qb contents];
         for (size_t i = 0; i < size_t(H) * Tp * D; ++i) qp[i] = bf16(u(rng));
-        const char* name = lay ? "attn_flash2_6p" : "attn_flash2_6";
-        const std::string pgname = std::string(name) + "_pg";
-        id<MTLComputePipelineState> pf = c.pipe(name), pp = c.pipe(pgname.c_str());
+        const std::string base = lay ? "attn_flash2_6p" : "attn_flash2_6";
+        id<MTLComputePipelineState> pf = c.pipe(base.c_str()), p64 = c.pipe((base + "_pg").c_str()),
+                                    ppf = c.pipe((base + "_pf").c_str()), p128 = c.pipe((base + "_pg128").c_str());
         const MTLSize grid = MTLSizeMake(Tp * G / 64, KV, 1);
         const uint32_t dbg = 0, sp[2] = {0, 0};
-        auto run = [&](id<MTLComputePipelineState> p, id<MTLBuffer> kk, id<MTLBuffer> vv, id<MTLBuffer> o, id<MTLBuffer> pt) {
-          return timed(c, p, 3, grid, [&](id<MTLComputeCommandEncoder> e) {
-            bind5(e, kk, vv, qb, o, &a, sizeof a, pt);
+        auto run = [&](id<MTLComputePipelineState> p, id<MTLBuffer> kk, id<MTLBuffer> vv, id<MTLBuffer> out, id<MTLBuffer> pt) {
+          return timed(c, p, 1, grid, [&](id<MTLComputeCommandEncoder> e) {
+            [e setBuffer:qb offset:0 atIndex:0];
+            [e setBuffer:kk offset:0 atIndex:1];
+            [e setBuffer:vv offset:0 atIndex:2];
+            [e setBuffer:out offset:0 atIndex:3];
+            [e setBytes:&a length:sizeof a atIndex:4];
             [e setBytes:&dbg length:4 atIndex:5];
             [e setBytes:sp length:8 atIndex:6];
+            if (pt) [e setBuffer:pt offset:0 atIndex:7];
           });
         };
-        std::vector<double> tf, ti, ts;
-        run(pf, k.kf, k.vf, o1, nil);
+        std::vector<double> tf, t64, tpf, t128;
+        run(pf, k.kf, k.vf, o[0], nil);
         for (int r = 0; r < 3; ++r) {
-          tf.push_back(run(pf, k.kf, k.vf, o1, nil));
-          ti.push_back(run(pp, k.kp, k.vp, o2, k.pti));
-          ts.push_back(run(pp, k.ks, k.vs, o3, k.pts));
+          tf.push_back(run(pf, k.kf, k.vf, o[0], nil));
+          t64.push_back(run(p64, k.kf, k.vf, o[1], k.id64));
+          tpf.push_back(run(ppf, k.kf, k.vf, o[2], k.id64));
+          t128.push_back(run(p128, k.kf, k.vf, o[3], k.id128));
         }
-        const bool ok = same(o1, o2, o1.length) && same(o1, o3, o1.length);
-        bad += !ok;
-        char label[48];
-        std::snprintf(label, sizeof label, "prefill %s (T=2048)", name);
-        std::printf("%-26s %8u %10.3f %10.3f %+7.1f%% %10.3f %+7.1f%%  %s\n", label, ctx, median(tf), median(ti),
-                    100 * (median(ti) / median(tf) - 1), median(ts), 100 * (median(ts) / median(tf) - 1), ok ? "identical" : "DIFFERENT");
+        run(p64, k.sh64.k, k.sh64.v, o[4], k.sh64.pt);
+        run(p128, k.sh128.k, k.sh128.v, o[5], k.sh128.pt);
+        const bool ok = same(o[0], o[1], o[0].length) && same(o[0], o[2], o[0].length) && same(o[0], o[3], o[0].length) &&
+                        same(o[0], o[4], o[0].length) && same(o[0], o[5], o[0].length);
+        run(pf, k.kf, k.vf, o[1], nil);
+        const bool det = same(o[0], o[1], o[0].length);
+        bad += !ok && det;  // a layout the GPU does not match (layout 0 on Apple 8) need not repeat; it is not shipped there
+        char label[64];
+        std::snprintf(label, sizeof label, "prefill %s (T=2048)", base.c_str());
+        std::printf("%-30s %7u %9.2f | %9.2f %+5.1f%% | %9.2f %+5.1f%% | %9.2f %+5.1f%% | %s%s\n", label, ctx, median(tf), median(t64),
+                    pct(median(t64), median(tf)), median(tpf), pct(median(tpf), median(tf)), median(t128), pct(median(t128), median(tf)),
+                    ok ? "identical" : "DIFFERENT", det ? "" : " (flat not repeatable: wrong layout for this GPU)");
       }
     }
     return bad ? 1 : 0;
