@@ -100,11 +100,17 @@ def evaluate(records, previous=None, reps=3):
         if step not in ref:
             add(f"{step} outputs equal to the previous release", None, "not compared")
             continue
-        bad = []
+        bad, compared = [], 0
         for r in recs:
             mine = r.get("outputs") or {}
-            keys = set(mine) if step == "P2" else set(mine) | set(ref[step])
+            # P2's ballast refuses a different set each run (one run finished 11 of 16 turns, the next a different
+            # 11): a turn either run refused has nothing to compare, so P2 compares the turns both runs finished.
+            keys = set(mine) & set(ref[step]) if step == "P2" else set(mine) | set(ref[step])
+            compared += len(keys)
             bad += [f"{k}#{r['rep']}" for k in sorted(keys) if mine.get(k) != ref[step].get(k)]
+        if not compared:
+            add(f"{step} outputs equal to the previous release", None, "not compared: no turn finished in both runs")
+            continue
         add(f"{step} outputs equal to the previous release", not bad, ", ".join(bad[:8]))
 
     mine_loads = loads(records)
