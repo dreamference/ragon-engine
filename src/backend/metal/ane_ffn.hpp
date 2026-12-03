@@ -20,6 +20,7 @@ class Ffn {
   bool add_layer(int layer, int ne, const uint16_t* gate, const uint16_t* up, const uint16_t* down, float gs, float us,
                  float ds, std::string* why);
   bool has_layer(int layer) const;
+  void drop_layer(int layer);  // unload a program (the calibration's trial slices)
   // fp16 [hidden][rows], channel-major: the caller writes the input here, reads the output there after join().
   uint16_t* in();
   const uint16_t* out() const;

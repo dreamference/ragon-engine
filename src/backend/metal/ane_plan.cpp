@@ -37,14 +37,37 @@ int ane_channels(int ffn, int ne_req, int align) {
 }
 
 void quantize_rows(const uint16_t* w, int rows, int cols, int8_t* q, uint16_t* scale) {
+  // One scale a row: the clip that minimises the squared error. A row's largest weights set the step, and most
+  // weights sit far below them; clipping the few outliers cut the next-token KL of a prompt from 4e-3 to (see report).
+  static const float clips[] = {1.0f, 0.9f, 0.8f, 0.7f, 0.6f};
+  std::vector<float> f(cols);
   for (int r = 0; r < rows; ++r) {
     float m = 0;
-    for (int c = 0; c < cols; ++c) m = std::max(m, std::fabs(half_to_float(w[size_t(r) * cols + c])));
-    const uint16_t sh = float_to_half(m / 127.0f);
-    const float s = half_to_float(sh);
-    scale[r] = sh;
+    for (int c = 0; c < cols; ++c) {
+      f[c] = half_to_float(w[size_t(r) * cols + c]);
+      m = std::max(m, std::fabs(f[c]));
+    }
+    float best_s = 0, best_e = INFINITY;
+    uint16_t best_h = 0;
+    for (float k : clips) {
+      const uint16_t sh = float_to_half(m * k / 127.0f);
+      const float s = half_to_float(sh);
+      if (s <= 0) continue;
+      float e = 0;
+      for (int c = 0; c < cols; ++c) {
+        const float v = std::fmax(-127.0f, std::fmin(127.0f, std::nearbyint(f[c] / s)));
+        const float d = f[c] - v * s;
+        e += d * d;
+      }
+      if (e < best_e) {
+        best_e = e;
+        best_s = s;
+        best_h = sh;
+      }
+    }
+    scale[r] = best_h;
     for (int c = 0; c < cols; ++c)
-      q[size_t(r) * cols + c] = s > 0 ? int8_t(std::lrintf(half_to_float(w[size_t(r) * cols + c]) / s)) : 0;
+      q[size_t(r) * cols + c] = best_s > 0 ? int8_t(std::fmax(-127.0f, std::fmin(127.0f, std::nearbyint(f[c] / best_s)))) : 0;
   }
 }
 
