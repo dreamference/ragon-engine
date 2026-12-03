@@ -440,5 +440,12 @@ class MacMemory(unittest.TestCase):
         self.assertEqual(b.check_target(pr["p2"]["target_mb"]), None)
         self.assertGreater(int(pr["p2"]["server_flags"]["--admit-reserve-mb"]), pr["p2"]["target_mb"])
 
+    def test_mac_loading_marker_sees_the_device_open_not_the_plan(self):
+        import re
+        m = json.load(open(os.path.join(HERE, "mac.json")))["loading_marker"]
+        self.assertTrue(re.search(m, "metal serve: memory plan 101.5 GB\nmetal: Apple M2 Ultra: tile layout", re.M))
+        self.assertTrue(re.search(m, "metal model: GDN prefill chunked", re.M))
+        self.assertFalse(re.search(m, "metal serve: memory plan 101.5 GB\nragon-serve: refused to start: x", re.M))
+
 if __name__ == "__main__":
     unittest.main()
