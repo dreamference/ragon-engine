@@ -89,6 +89,7 @@ void Queue::flush() {
   if (enc) [enc endEncoding];
   enc = nil;
   if (!cb) return;
+  if (on_commit) on_commit(cb);
   [cb commit];
   flushed.push_back(cb);
   cb = nil;
@@ -120,6 +121,7 @@ double Queue::sync() {
   enc = nil;
   if (!cb && flushed.empty()) return 0;
   if (cb) {
+    if (on_commit) on_commit(cb);
     [cb commit];
     flushed.push_back(cb);
     cb = nil;

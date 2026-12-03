@@ -6,11 +6,13 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <random>
 #include <string>
 #include <vector>
 
 #include "backend/metal/device.hpp"
+#include "core/kv_pool.hpp"
 
 namespace ragon::metal {
 
@@ -84,7 +86,15 @@ class Model {
 
   // full_logits: logits() holds a whole chunk of rows (the run tool's dump and teacher modes); otherwise 64 rows,
   // all that serving reads (one row, a speculative verify of <= 16, the drafter's block), and forward() stops on more.
-  void load(Queue& q, const std::string& dir, int max_ctx, int chunk, bool full_logits = false);
+  // kv_pages > 0 (--paged-kv): the attention KV lives in a pool of kv_pages pages of 128 positions shared by every
+  // sequence (KvPool128; page 0 reserved), each sequence holding a page table; max_ctx then caps one sequence.
+  // Refused with int8 KV and the attention kernels that have no paged form (RAGON_METAL_ATTN_FLASH other than 2,
+  // RAGON_METAL_ATTN_OLD, a GPU with neither flash2 tile layout).
+  void load(Queue& q, const std::string& dir, int max_ctx, int chunk, bool full_logits = false, int kv_pages = 0);
+  bool paged() const { return pool_ != nullptr; }
+  // Paged KV, a test of the page addressing: the current sequence gives back its pages and the free pages are
+  // handed out from now on in a random order (seeded) instead of the lowest id first.
+  void kv_shuffle(unsigned seed);
   // The start-up check load() ends with: a short fixed prompt through each attention path (a 64-row tile chunk, the
   // verify rows at 9 and 4 tokens, one decode token, and a 10-token sequence from position 0), twice; stops the
   // process when a logit is not finite or the two runs differ in any bit (a kernel this GPU does not run right).
@@ -154,7 +164,7 @@ class Model {
   int slot() const { return cur_; }
   int snaps() const { return nsnap_; }
   void use_slot(int s);
-  void copy_kv(int src, int rows);   // slot src's KV rows [0, rows) into the current slot
+  void copy_kv(int src, int rows);   // slot src's KV rows [0, rows) into the current slot (paged: shares its pages)
   void snap_save(int k);             // the current slot's state into its snapshot k
   void snap_load(int src, int k);    // slot src's snapshot k into the current slot
   size_t slot_bytes() const, snap_bytes() const;
@@ -226,6 +236,7 @@ class Model {
   };
   struct Slot {
     std::vector<View> kc, vc, ks, vs, conv, S, dkc, dvc;  // by layer index (empty where the layer has none)
+    std::vector<int> table;  // paged KV: the page table (in tab_ while the slot is current)
     View mask;
     ShHost sh;
     std::vector<Snap> snaps;
@@ -247,6 +258,17 @@ class Model {
   int vmax_ = 16;                       // verify rows the saved GDN inputs hold
   std::vector<View> vpre_, vg_, vbeta_;  // per GDN layer: the verify rows' conv input, g and beta
 
+  // Paged KV: the pool, the current sequence's page table, and the tables the steps read. The host rewrites a table
+  // (new pages, copy-on-write) while earlier steps still run, so each step reads its own copy, from a ring of
+  // kTabRing buffers; an entry is reused only once the command buffers that read it have completed (8 entries
+  // against 2 steps in flight: the wait never happens in the greedy loop).
+  std::unique_ptr<KvPool128> pool_;
+  std::vector<int> tab_;
+  static constexpr int kTabRing = 8;
+  View ptab_[kTabRing], pt_;
+  uint64_t ptab_ser_[kTabRing] = {}, sealed_ = 0;
+  int ptab_i_ = 0;
+  void kv_map(int from, int to);  // pages for positions [from, to) of the current sequence, and the step's table
   Queue* q_ = nullptr;
   Checkpoint ck_;
   std::vector<Layer> layers_;

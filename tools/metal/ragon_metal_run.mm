@@ -1,6 +1,8 @@
 // ragon-metal-run: greedy decode on the Metal backend (METAL spec, first lane), no drafter.
 //   ragon-metal-run --model DIR --prompts-ids FILE [--check FILE] [--max-tokens N] [--greedy-out FILE]
-//                   [--ban-eos] [--ctx N] [--chunk C]
+//                   [--ban-eos] [--ctx N] [--chunk C] [--paged-kv [--paged-kv-shuffle SEED]]
+//     --paged-kv: the KV cache in 128-token pages (a pool of --ctx positions); --paged-kv-shuffle hands the pages
+//     out in a random order instead of the lowest first (the output must not change)
 //   ragon-metal-run --model DIR --prompts-ids FILE --teacher FILE    (argmax agreement on a reference continuation)
 //     [--teacher-chunk N]  feed the continuation N tokens a step (default --chunk; 1 scores the decode path)
 //   ragon-metal-run --model DIR --prompt-ids 1,2,3 --dump DIR      (per-layer check dumps, .npy f32)
@@ -183,7 +185,8 @@ int main(int argc, char** argv) {
   @autoreleasepool {
     std::string model, prompts_file, check_file, greedy_out, dump_dir, teacher_file;
     std::vector<std::vector<uint32_t>> prompts;
-    int max_tokens = 256, ctx = 40960, chunk = 128, teacher_chunk = 0, spec_block = 0;
+    int max_tokens = 256, ctx = 40960, chunk = 128, teacher_chunk = 0, spec_block = 0, shuffle_seed = 0;
+    bool paged = false;
     std::string draft_dir, sparse_head_dir;
     bool step_curve = false;
     bool ban_eos = false, stdio = false;
@@ -208,6 +211,8 @@ int main(int argc, char** argv) {
       else if (a == "--ctx") ctx = std::stoi(next());
       else if (a == "--chunk") chunk = std::stoi(next());
       else if (a == "--ban-eos") ban_eos = true;
+      else if (a == "--paged-kv") paged = true;
+      else if (a == "--paged-kv-shuffle") shuffle_seed = std::stoi(next());
       else if (a == "--stdio") stdio = true;
       else if (a == "--step-curve") step_curve = true;
       else if (a == "--draft") draft_dir = next();
@@ -233,7 +238,9 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "device: %s\n", [[q.dev name] UTF8String]);
     Model m;
     const double t0 = now();
-    m.load(q, model, ctx, chunk, !dump_dir.empty() || step_curve || !teacher_file.empty());  // modes reading every row
+    m.load(q, model, ctx, chunk, !dump_dir.empty() || step_curve || !teacher_file.empty(),  // modes reading every row
+           paged ? ragon::KvPool128::pages_for(ctx) + 1 : 0);
+    if (shuffle_seed) m.kv_shuffle(unsigned(shuffle_seed));
     if (!draft_dir.empty()) {
       m.draft_load(draft_dir);
       m.sparse_head_load(sparse_head_dir.empty() ? draft_dir + "/sparse-head" : sparse_head_dir);
