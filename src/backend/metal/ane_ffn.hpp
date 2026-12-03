@@ -21,12 +21,12 @@ class Ffn {
                  float ds, std::string* why);
   bool has_layer(int layer) const;
   void drop_layer(int layer);  // unload a program (the calibration's trial slices)
-  // fp16 [hidden][rows], channel-major: the caller writes the input here, reads the output there after join().
+  // fp16 [hidden][rows], channel-major: the caller writes the input here, reads the output there after wait().
   uint16_t* in();
   const uint16_t* out() const;
-  // Starts the evaluation on a worker thread; join() waits and returns false when it failed.
-  void begin(int layer);
-  bool join();
+  // Starts the evaluation on a worker thread; wait() blocks until it is done and returns false when it failed.
+  void start(int layer);
+  bool wait();
   // Milliseconds of the last evaluation (for calibration).
   double last_ms() const;
 
