@@ -718,6 +718,7 @@ class Engine {
     std::vector<float*> gdn, conv;
   };
   StateSlot alloc_slot();
+  bool try_alloc_slot(StateSlot* out);  // alloc_slot, false when the device is short
   void copy_state(const StateSlot& slot, bool save);  // save: state -> slot; else slot -> state
   void reset_state();                                 // the zero state of an empty sequence
   // Keeps the state after history[0, pos) in the store. Full: the least recently used entry gives way, never one
@@ -1047,8 +1048,12 @@ class Engine {
   const StateSlot* keep_slot_ = nullptr;  // where forward()'s keep_at state goes: the snap, unless set
   const StateSlot& keep_target() const { return keep_slot_ ? *keep_slot_ : s_->snap; }
   std::unique_ptr<PrefixKvTree> kv_tree_;  // EngineOptions::prefix_kv_mb
-  std::unique_ptr<ArenaAlloc> kv_arena_;   // its buffers, carved from one allocation made at start
+  std::unique_ptr<ArenaAlloc> kv_arena_;   // flat slots: its buffers, carved from one allocation made at start
   void* kv_arena_base_ = nullptr;
+  // Page pool: the store's state buffers, allocated on first need (store_buffer) and kept for reuse once released.
+  std::map<size_t, std::vector<void*>> store_spare_;
+  std::map<void*, size_t> store_size_of_;
+  void* store_buffer(size_t n);
   uint64_t kv_epoch_ = 0;
   StateSlot state_view(const void* p) const;  // a store state buffer as a slot
   // The active session's KV for positions [from, to) into (to_buf) or out of a store buffer.
