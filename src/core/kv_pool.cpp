@@ -6,12 +6,14 @@
 
 namespace ragon {
 
-KvPool::KvPool(int pages) : refs_(std::max(pages, 1), 0) {
+template <int PT>
+KvPoolOf<PT>::KvPoolOf(int pages) : refs_(std::max(pages, 1), 0) {
   // Handed out from the back: the lowest ids first.
   for (int p = pages - 1; p >= 1; --p) free_.push_back(p);
 }
 
-int KvPool::take() {
+template <int PT>
+int KvPoolOf<PT>::take() {
   if (free_.empty()) throw std::logic_error("KvPool: no free page (needed() was not checked)");
   const int p = free_.back();
   free_.pop_back();
@@ -21,7 +23,7 @@ int KvPool::take() {
 
 namespace {
 // The references `gone` lists, per page.
-std::unordered_map<int, int> listed_refs(const KvPool::Refs* gone) {
+std::unordered_map<int, int> listed_refs(const std::vector<const std::vector<int>*>* gone) {
   std::unordered_map<int, int> listed;
   if (gone)
     for (const std::vector<int>* r : *gone)
@@ -32,7 +34,8 @@ std::unordered_map<int, int> listed_refs(const KvPool::Refs* gone) {
 }
 }  // namespace
 
-int KvPool::needed(const std::vector<int>& table, int from, int to, const Refs* gone) const {
+template <int PT>
+int KvPoolOf<PT>::needed(const std::vector<int>& table, int from, int to, const Refs* gone) const {
   const std::unordered_map<int, int> listed = listed_refs(gone);
   auto refs = [&](int p) {
     const auto it = listed.find(p);
@@ -47,7 +50,8 @@ int KvPool::needed(const std::vector<int>& table, int from, int to, const Refs* 
   return need;
 }
 
-int KvPool::net_need(const std::vector<int>& table, int pages) {
+template <int PT>
+int KvPoolOf<PT>::net_need(const std::vector<int>& table, int pages) {
   int need = 0;
   const int n = std::max(pages, static_cast<int>(table.size()));
   for (int i = 0; i < n; ++i) {
@@ -58,7 +62,8 @@ int KvPool::net_need(const std::vector<int>& table, int pages) {
   return std::max(need, 0);
 }
 
-bool KvPool::ensure(std::vector<int>& table, int from, int to, std::vector<Copy>* copies) {
+template <int PT>
+bool KvPoolOf<PT>::ensure(std::vector<int>& table, int from, int to, std::vector<Copy>* copies) {
   if (from < 0 || to < from) throw std::invalid_argument("KvPool::ensure: bad range");
   if (needed(table, from, to) > free_pages()) return false;
   const int n = pages_for(to), w0 = index_of(from);
@@ -77,7 +82,8 @@ bool KvPool::ensure(std::vector<int>& table, int from, int to, std::vector<Copy>
   return true;
 }
 
-void KvPool::share(std::vector<int>& dst, const std::vector<int>& src, int n) {
+template <int PT>
+void KvPoolOf<PT>::share(std::vector<int>& dst, const std::vector<int>& src, int n) {
   const int np = pages_for(n);
   if (np > static_cast<int>(src.size())) throw std::invalid_argument("KvPool::share: src does not hold [0, n)");
   if (static_cast<int>(dst.size()) < np) dst.resize(np, 0);
@@ -90,7 +96,8 @@ void KvPool::share(std::vector<int>& dst, const std::vector<int>& src, int n) {
   }
 }
 
-void KvPool::truncate(std::vector<int>& table, int n) {
+template <int PT>
+void KvPoolOf<PT>::truncate(std::vector<int>& table, int n) {
   for (int i = pages_for(std::max(n, 0)); i < static_cast<int>(table.size()); ++i)
     if (table[i] != 0) {
       release(table[i]);
@@ -98,7 +105,8 @@ void KvPool::truncate(std::vector<int>& table, int n) {
     }
 }
 
-void KvPool::unshare(std::vector<int>& table, int n) {
+template <int PT>
+void KvPoolOf<PT>::unshare(std::vector<int>& table, int n) {
   for (int i = pages_for(std::max(n, 0)); i < static_cast<int>(table.size()); ++i)
     if (table[i] != 0 && refs_[table[i]] > 1) {
       release(table[i]);
@@ -106,7 +114,8 @@ void KvPool::unshare(std::vector<int>& table, int n) {
     }
 }
 
-int KvPool::resume_need(const std::vector<int>& table, int reuse, int pages, const std::vector<int>* donor,
+template <int PT>
+int KvPoolOf<PT>::resume_need(const std::vector<int>& table, int reuse, int pages, const std::vector<int>* donor,
                         const Refs* gone) const {
   // The sequence of calls replayed on a copy of the table, with the reference changes it makes kept aside (the
   // references `gone` lists released before it).
@@ -158,32 +167,37 @@ int KvPool::resume_need(const std::vector<int>& table, int reuse, int pages, con
   return std::max(take - freed, 0);
 }
 
-int KvPool::reclaimable(const Refs& refs) const {
+template <int PT>
+int KvPoolOf<PT>::reclaimable(const Refs& refs) const {
   const std::unordered_map<int, int> listed = listed_refs(&refs);
   int n = 0;
   for (const auto& [p, k] : listed) n += k >= refs_.at(p);
   return n;
 }
 
-void KvPool::retain(int page) {
+template <int PT>
+void KvPoolOf<PT>::retain(int page) {
   if (page <= 0 || page >= static_cast<int>(refs_.size()) || refs_[page] <= 0)
     throw std::logic_error("KvPool::retain: not a live page");
   ++refs_[page];
 }
 
-void KvPool::release(int page) {
+template <int PT>
+void KvPoolOf<PT>::release(int page) {
   if (page <= 0 || page >= static_cast<int>(refs_.size()) || refs_[page] <= 0)
     throw std::logic_error("KvPool::release: not a live page");
   if (--refs_[page] == 0) pending_.push_back({page, open_});
 }
 
-void KvPool::complete(uint64_t serial) {
+template <int PT>
+void KvPoolOf<PT>::complete(uint64_t serial) {
   uint64_t seen = done_.load(std::memory_order_relaxed);
   while (seen < serial && !done_.compare_exchange_weak(seen, serial, std::memory_order_release)) {
   }
 }
 
-void KvPool::retire() {
+template <int PT>
+void KvPoolOf<PT>::retire() {
   const uint64_t done = tracked_ ? done_.load(std::memory_order_acquire) : UINT64_MAX;
   std::vector<Pending> held;
   for (auto it = pending_.rbegin(); it != pending_.rend(); ++it) {
@@ -192,5 +206,8 @@ void KvPool::retire() {
   }
   pending_.assign(held.rbegin(), held.rend());
 }
+
+template class KvPoolOf<64>;
+template class KvPoolOf<128>;
 
 }  // namespace ragon
