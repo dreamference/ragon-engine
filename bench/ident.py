@@ -157,6 +157,7 @@ class Client:
                         "lps": [t.get("logprob") for t in content], "finish": ch.get("finish_reason"),
                         "usage": c.get("usage")}
             rec = {"text": "", "deltas": [], "finish": None, "usage": None}
+            t0 = time.monotonic()
             def on(d):
                 if d.get("usage"):
                     rec["usage"] = d["usage"]
@@ -165,9 +166,11 @@ class Client:
                         rec["finish"] = ch["finish_reason"]
                     s = (ch.get("delta") or {}).get("content") or ""
                     if s:
+                        rec.setdefault("first_s", round(time.monotonic() - t0, 4))
                         rec["text"] += s
                         rec["deltas"].append(s)
             self.post("/v1/chat/completions", b, hdr, on)
+            rec["total_s"] = round(time.monotonic() - t0, 4)  # with first_s: the speed line of `compare`
             return rec
         except Exception as e:  # recorded; an error is a difference
             return {"error": f"{type(e).__name__}: {e}"[:300]}
@@ -374,6 +377,15 @@ def compare(rows, ref=None, on=(), out=print):
                 nd += 1
                 out(f"  {ps} {rid} {lb}: text differs at char {i}: {rr['text'][i:i + 20]!r} vs {r['text'][i:i + 20]!r}")
     out(f"compared {tot} streams against {ref}, {nd} differ")
+    # Speed, from the streamed `seq` pass (each prompt new to the server, one at a time): read = prompt tokens over
+    # the time to the first token, write = the tokens after the first over the time after it.
+    for lb in labels:
+        seq = [d[lb] for (ps, _), d in by.items() if ps == "seq" and lb in d and d[lb].get("first_s") and
+               d[lb].get("usage")]
+        if seq:
+            rd = sum(r["usage"]["prompt_tokens"] for r in seq) / sum(r["first_s"] for r in seq)
+            wr = sum(r["usage"]["completion_tokens"] - 1 for r in seq) / sum(r["total_s"] - r["first_s"] for r in seq)
+            out(f"  {lb} speed (seq, {len(seq)} prompts): read {rd:.0f} tok/s, write {wr:.2f} tok/s")
     bad = 0
     for lb in labels:
         m = mets.get(lb)
