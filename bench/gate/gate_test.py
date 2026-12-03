@@ -164,6 +164,21 @@ class PassRule(unittest.TestCase):
         prev = summary_of(r)
         self.assertEqual(failing(p.evaluate(r, prev)), [])
 
+    def test_p2_compares_only_turns_both_releases_finished(self):
+        r = run()
+        prev = summary_of(r)
+        prev["reference_outputs"]["P2"] = {k: v for k, v in outputs().items() if k < "t05"}
+        r["P2"][0]["outputs"] = {k: v for k, v in outputs().items() if "t03" <= k < "t10"}
+        self.assertEqual(failing(p.evaluate(r, prev)), [])
+        r["P2"][0]["outputs"]["t04#0"] = "other"
+        self.assertEqual(failing(p.evaluate(r, prev)), ["P2 outputs equal across repetitions",
+                                                        "P2 outputs equal to the previous release",
+                                                        "P2#1 finished requests equal to the unloaded run"])
+        r = run()
+        prev["reference_outputs"]["P2"] = {k: v for k, v in outputs().items() if k >= "t08"}
+        c = [c for c in p.evaluate(r, prev) if c["name"] == "P2 outputs equal to the previous release"]
+        self.assertEqual([(x["ok"], x["detail"]) for x in c], [(None, "not compared: no turn finished in both runs")])
+
     def test_p3(self):
         for change, name in (({"errors": 1}, "P3#1 no request failed"),
                              ({"evictions": 0}, "P3#1 sessions were evicted (LRU)"),
