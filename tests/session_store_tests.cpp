@@ -1,0 +1,247 @@
+// The drive tier of --reopen (serve/session_store.hpp): round trip across a restart, shared heads, the check values,
+// the namespace and the room rule, on fake KV and state bytes; host only.
+#include <dirent.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <string>
+#include <vector>
+
+#include "serve/session_store.hpp"
+
+namespace {
+
+using ragon::IoSpan;
+using ragon::SessionStore;
+using ragon::StoreIo;
+
+int failures = 0;
+
+void expect(bool ok, const std::string& what) {
+  if (!ok) {
+    std::printf("FAILED: %s\n", what.c_str());
+    ++failures;
+  }
+}
+
+constexpr size_t kRows = 64, kBR = 8, kL0 = 24, kL1 = 40, kState = 3000;  // two "layers" of 24 and 40 bytes a row
+
+// A session slot's memory: two layers of KV rows and a state in two pieces.
+struct Mem {
+  std::vector<uint8_t> l0 = std::vector<uint8_t>(kRows * kL0), l1 = std::vector<uint8_t>(kRows * kL1);
+  std::vector<uint8_t> s0 = std::vector<uint8_t>(1000), s1 = std::vector<uint8_t>(kState - 1000);
+  StoreIo io(std::array<int32_t, 8> sc = {}) {
+    StoreIo o;
+    o.kv = [this](size_t r0, size_t n) {
+      return std::vector<IoSpan>{{l0.data() + r0 * kL0, n * kL0}, {l1.data() + r0 * kL1, n * kL1}};
+    };
+    o.state = {{s0.data(), s0.size()}, {s1.data(), s1.size()}};
+    o.scalars = sc;
+    return o;
+  }
+  // row r's bytes depend on the ids up to r (as a model's do), the state on all of them
+  void fill(const std::vector<uint32_t>& ids, uint32_t salt = 0) {
+    uint32_t h = salt;
+    for (size_t r = 0; r < ids.size(); ++r) {
+      h = h * 31 + ids[r];
+      for (size_t k = 0; k < kL0; ++k) l0[r * kL0 + k] = uint8_t(h + k);
+      for (size_t k = 0; k < kL1; ++k) l1[r * kL1 + k] = uint8_t(h * 7 + k);
+    }
+    for (size_t k = 0; k < s0.size(); ++k) s0[k] = uint8_t(h + 3 * k);
+    for (size_t k = 0; k < s1.size(); ++k) s1[k] = uint8_t(h ^ k);
+  }
+  bool same_rows(const Mem& o, size_t n) const {
+    return !std::memcmp(l0.data(), o.l0.data(), n * kL0) && !std::memcmp(l1.data(), o.l1.data(), n * kL1);
+  }
+  bool same_state(const Mem& o) const { return s0 == o.s0 && s1 == o.s1; }
+};
+
+std::vector<uint32_t> seq(size_t n, uint32_t base) {
+  std::vector<uint32_t> v;
+  for (size_t i = 0; i < n; ++i) v.push_back(base + uint32_t(i));
+  return v;
+}
+
+std::vector<std::string> files(const std::string& dir, const char* ext) {
+  std::vector<std::string> v;
+  if (DIR* d = opendir(dir.c_str())) {
+    while (dirent* e = readdir(d)) {
+      const std::string n = e->d_name;
+      if (n.size() > 4 && n.compare(n.size() - 4, 4, ext) == 0) v.push_back(dir + "/" + n);
+    }
+    closedir(d);
+  }
+  return v;
+}
+
+void flip(const std::string& f, long off_from_end) {
+  std::fstream s(f, std::ios::in | std::ios::out | std::ios::binary);
+  s.seekg(0, std::ios::end);
+  const long at = long(s.tellg()) - off_from_end;
+  s.seekg(at);
+  char c;
+  s.read(&c, 1);
+  c ^= 0x10;
+  s.seekp(at);
+  s.write(&c, 1);
+}
+
+SessionStore::Options opts(const std::string& dir, uint64_t ns = 7, uint64_t quota = 1 << 20) {
+  SessionStore::Options o;
+  o.dir = dir, o.ns = ns, o.row_bytes = kL0 + kL1, o.state_bytes = kState, o.block_rows = kBR, o.quota = quota;
+  o.threads = 3;
+  return o;
+}
+
+}  // namespace
+
+int main() {
+  char tmpl[] = "/tmp/session-store-test-XXXXXX";
+  const std::string dir = mkdtemp(tmpl);
+  expect(ragon::crc32c("123456789", 9) == 0xE3069283u, "CRC32C of the standard check string");
+  expect(ragon::crc32c("56789", 5, ragon::crc32c("1234", 4)) == 0xE3069283u, "CRC32C continued over two pieces");
+  const std::array<int32_t, 8> sc{1, 2, 3, 4, 5, 6, 7, 8};
+  const std::vector<uint32_t> a = seq(21, 100);  // two whole blocks and 5 rows
+  Mem ma;
+  ma.fill(a);
+  std::string nsdir;
+  // a round trip across a restart: the same bytes, the same scalars
+  {
+    SessionStore s(opts(dir));
+    SessionStore::Stats st;
+    expect(s.save(a.data(), a.size(), ma.io(sc), &st).empty(), "save");
+    expect(s.records() == 1 && s.blocks() == 2 && st.blocks_shared == 0, "one record, two blocks");
+    expect(s.save(a.data(), a.size(), ma.io(sc)).empty() && s.records() == 1, "the same ids again: nothing written");
+    nsdir = s.path();
+  }
+  {
+    SessionStore s(opts(dir));
+    expect(s.records() == 1, "the record survives a restart: " + s.scan_note);
+    std::vector<uint32_t> longer = a;
+    longer.push_back(5);
+    expect(s.find(longer, 0).pos == 21 && s.find(a, 0).pos == 21, "found as the head of the prompt");
+    expect(s.find(a, 22).name.empty(), "not when shorter than min_pos");
+    expect(s.find(seq(21, 101), 0).name.empty(), "another prompt: none");
+    Mem m;
+    StoreIo io = m.io();
+    expect(s.load(s.find(a, 0).name, longer, io).empty(), "load");
+    expect(m.same_rows(ma, 21) && m.same_state(ma) && io.scalars == sc, "the bytes and scalars read back");
+  }
+  // a second conversation with the first one's head shares its whole blocks
+  std::vector<uint32_t> b(a.begin(), a.begin() + 16);
+  for (uint32_t t : seq(14, 500)) b.push_back(t);  // 30 ids: blocks 0, 1 shared, block 2 new, 6 tail rows
+  Mem mb;
+  mb.fill(b);
+  {
+    SessionStore s(opts(dir));
+    SessionStore::Stats st;
+    expect(s.save(b.data(), b.size(), mb.io(), &st).empty(), "save b");
+    expect(st.blocks_shared == 2 && s.blocks() == 3, "b shares a's two blocks");
+    // the same ids but other bytes (another forward path): not shared
+    std::vector<uint32_t> c(a.begin(), a.begin() + 17);
+    Mem mc;
+    mc.fill(c, 99);
+    expect(s.save(c.data(), c.size(), mc.io(), &st).empty() && st.blocks_shared == 0, "other bytes: own blocks");
+    expect(s.blocks() == 5, "five blocks");
+    Mem m;
+    StoreIo io = m.io();
+    expect(s.load(s.find(c, 0).name, c, io).empty() && m.same_rows(mc, 17) && m.same_state(mc), "c reads back");
+  }
+  // a flipped byte in a block: refused, the record deleted, the other conversation unharmed
+  {
+    SessionStore s(opts(dir));
+    const std::string an = s.find(a, 0).name;
+    // a's last state byte (the record file's last byte)
+    flip(nsdir + "/" + an, 1);
+    Mem m;
+    StoreIo io = m.io();
+    const std::string why = s.load(an, a, io);
+    expect(!why.empty(), "a flipped state byte is refused");
+    expect(!s.has(a.data(), a.size()) && s.records() == 2, "the refused record is deleted: " + why);
+    Mem m2;
+    StoreIo io2 = m2.io();
+    expect(s.load(s.find(b, 0).name, b, io2).empty() && m2.same_rows(mb, 30), "b still reads back");
+  }
+  {
+    SessionStore s(opts(dir));
+    expect(s.records() == 2 && s.blocks() == 5, "the shared blocks stay while b names them");
+    // a flipped byte in b's middle block (rows 8..15): refused
+    for (const std::string& f : files(nsdir, ".blk"))
+      if (f.find("/b000001-") != std::string::npos) flip(f, 3);
+    Mem m;
+    StoreIo io = m.io();
+    const std::string why = s.load(s.find(b, 0).name, b, io);
+    expect(!why.empty(), "a flipped block byte is refused");
+    expect(s.find(b, 0).name.empty(), "and the record deleted: " + why);
+  }
+  // ids that are not the record's are refused
+  {
+    SessionStore s(opts(dir));
+    const std::vector<uint32_t> c(a.begin(), a.begin() + 17);
+    std::vector<uint32_t> wrong = c;
+    wrong[3] ^= 1;
+    Mem m;
+    StoreIo io = m.io();
+    expect(!s.load(s.find(c, 0).name, wrong, io).empty() && s.records() == 0, "other ids refused");
+  }
+  // a truncated record and a .tmp file are removed at the start
+  {
+    SessionStore s(opts(dir));
+    expect(s.save(a.data(), a.size(), ma.io(sc)).empty(), "save a again");
+    const std::string f = nsdir + "/" + s.find(a, 0).name;
+    struct stat sb{};
+    stat(f.c_str(), &sb);
+    expect(truncate(f.c_str(), sb.st_size - 7) == 0, "truncate");
+    std::ofstream(nsdir + "/x.rec.tmp") << "half";
+  }
+  {
+    SessionStore s(opts(dir));
+    expect(s.records() == 0 && s.blocks() == 0 && files(nsdir, ".blk").empty() && files(nsdir, ".tmp").empty(),
+           "truncated record, its blocks and the .tmp file removed: " + s.scan_note);
+    expect(s.save(a.data(), a.size(), ma.io(sc)).empty(), "save a once more");
+  }
+  // another namespace (another model or build): the old files go, nothing is found
+  {
+    SessionStore s(opts(dir, 8));
+    expect(s.records() == 0 && s.find(a, 0).name.empty(), "another namespace finds nothing");
+    struct stat sb{};
+    expect(stat(nsdir.c_str(), &sb) != 0, "and the old namespace's directory is removed: " + s.scan_note);
+  }
+  // the room rule: the record used longest ago goes first; a head another record names stays
+  {
+    const uint64_t room = 130 * 1024;  // a + b = 90 KB; d needs 53 KB: a must go, b may stay
+    SessionStore s(opts(dir, 9, room));
+    expect(s.save(a.data(), a.size(), ma.io()).empty(), "room: a");
+    expect(s.save(b.data(), b.size(), mb.io()).empty(), "room: b");
+    const std::vector<uint32_t> d = seq(17, 9000);
+    Mem md;
+    md.fill(d);
+    {
+      Mem m;
+      StoreIo io = m.io();
+      expect(s.load(s.find(b, 0).name, b, io).empty(), "use b: a is now the oldest");
+    }
+    expect(s.save(d.data(), d.size(), md.io()).empty(), "room: d");
+    expect(s.bytes() <= room, "within the room: " + std::to_string(s.bytes()));
+    expect(s.find(a, 0).name.empty() && !s.find(b, 0).name.empty(), "a went first, b stays");
+    Mem m;
+    StoreIo io = m.io();
+    expect(s.load(s.find(b, 0).name, b, io).empty() && m.same_rows(mb, 30), "b's shared head is still on the drive");
+    // one conversation larger than the room is refused, not written
+    const std::vector<uint32_t> big = seq(kRows, 70000);
+    Mem mg;
+    mg.fill(big);
+    SessionStore t(opts(dir, 9, 40 * 1024));
+    expect(!t.save(big.data(), big.size(), mg.io()).empty(), "larger than the room: refused");
+  }
+  std::string rm = "rm -rf '" + dir + "'";
+  if (std::system(rm.c_str()) != 0) std::printf("could not remove %s\n", dir.c_str());
+  if (failures) return 1;
+  std::printf("session_store: all passed\n");
+  return 0;
+}

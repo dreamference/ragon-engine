@@ -4,7 +4,7 @@ project(ragon_engine LANGUAGES CXX VERSION 0.1.0)
 # The compute backend (specs/DREAMFERENCE_RAGON_ENGINE_BACKEND.md): one kernel interface (src/backend/backend.hpp,
 # core/kernels.cuh), one implementation per build. cuda is today's engine, unchanged; hip (the Windows node, BACKEND
 # §7) compiles the same .cu files as HIP and builds the kernels ported so far with their tests only; metal (the Mac
-# node) is not implemented yet.
+# node, BACKEND §8) builds its own targets on the same interface.
 set(RAGON_BACKEND cuda CACHE STRING "Compute backend: cuda, hip or metal")
 set_property(CACHE RAGON_BACKEND PROPERTY STRINGS cuda hip metal)
 if(RAGON_BACKEND STREQUAL "cuda")
@@ -16,7 +16,9 @@ elseif(RAGON_BACKEND STREQUAL "hip")
   endif()
   enable_language(HIP)
 elseif(RAGON_BACKEND STREQUAL "metal")
-  message(FATAL_ERROR "RAGON_BACKEND=${RAGON_BACKEND}: not implemented yet (BACKEND §8)")
+  # The Mac node (BACKEND §8, METAL spec): its own targets, none of the CUDA ones below.
+  include(src/backend/metal/metal.cmake)
+  return()
 else()
   message(FATAL_ERROR "RAGON_BACKEND=${RAGON_BACKEND}: unknown backend (cuda, hip or metal)")
 endif()
@@ -327,6 +329,13 @@ add_test(NAME pairing COMMAND ragon-pairing-tests)
 add_executable(ragon-session-slots-tests tests/session_slots_tests.cpp)  # host only: the session pool's slot policy
 target_include_directories(ragon-session-slots-tests PRIVATE src)
 add_test(NAME session_slots COMMAND ragon-session-slots-tests)
+add_executable(ragon-session-start-tests tests/session_start_tests.cpp)  # host only: where a request starts (reopen)
+target_include_directories(ragon-session-start-tests PRIVATE src)
+add_test(NAME session_start COMMAND ragon-session-start-tests)
+add_executable(ragon-session-store-tests tests/session_store_tests.cpp src/serve/session_store.cpp)  # host only: the drive tier of reopen
+target_include_directories(ragon-session-store-tests PRIVATE src)
+target_link_libraries(ragon-session-store-tests PRIVATE Threads::Threads)
+add_test(NAME session_store COMMAND ragon-session-store-tests)
 add_executable(ragon-floor-tests tests/floor_tests.cpp)  # host only: the decode-rate floor (C3 A2/A3)
 target_include_directories(ragon-floor-tests PRIVATE src)
 add_test(NAME floor COMMAND ragon-floor-tests)
