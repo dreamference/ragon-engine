@@ -19,8 +19,10 @@ Each repetition runs, each load on a server started for it as production starts 
   P2, P4  L2 at 8 streams with the admission reserve of the profile; the ballast takes MemAvailable under it; then
           the ballast is released and L1 runs on the same server
   P3      L2 at 16 streams, --warm, on a pool sized for 8 sessions
-MemAvailable and /proc/pressure/memory are sampled every 0.5 s (samples.jsonl) and mem_guard.sh runs beside every
-server. A finished step is not run again: re-running the same command resumes. --deadline stops before a step that
+Available memory and the memory pressure (hostmem.py: MemAvailable and PSI on Linux, the page counts and the kernel's
+pressure level on macOS) are sampled every 0.5 s (samples.jsonl) and mem_guard.sh runs beside every server. A gap
+of more than FREEZE_S between two samples is a freeze. On SIGTERM (mac-hold's expiry) the servers and the ballast
+are stopped before the driver exits. A finished step is not run again: re-running the same command resumes. --deadline stops before a step that
 cannot finish by then (exit 4, the summary says incomplete).
 
 Exit: 0 the pass rule holds, 1 it fails, 2 the run could not start, 4 incomplete.
@@ -48,6 +50,7 @@ HERE = Path(__file__).resolve().parent
 AGENTLONG = HERE.parent / "agentlong"
 sys.path.insert(0, str(AGENTLONG))
 sys.path.insert(0, str(HERE))
+import hostmem  # noqa: E402
 import passrule  # noqa: E402
 import run as al  # noqa: E402
 
@@ -70,7 +73,11 @@ def hub_cache():
     return Path.home() / ".cache" / "huggingface" / "hub"
 
 
-def snapshot(files):
+def snapshot(files, models=None):
+    """The files' directory: under --models by the profile's `local` name when given (a box without a Hugging Face
+    cache, as the Mac boxes), else the revision's snapshot in the cache."""
+    if models and files.get("local"):
+        return Path(models) / files["local"]
     return hub_cache() / ("models--" + files["repo"].replace("/", "--")) / "snapshots" / files["revision"]
 
 
@@ -97,26 +104,11 @@ def loopback_port(port=0):
         return s.getsockname()[1]
 
 
-def mem_now():
-    m = {}
-    with open("/proc/meminfo") as f:
-        for ln in f:
-            k, v = ln.split(":")
-            m[k] = int(v.split()[0]) // 1024
-    psi = {}
-    with open("/proc/pressure/memory") as f:
-        for ln in f:
-            kind, *kv = ln.split()
-            for x in kv:
-                k, v = x.split("=")
-                psi[f"{kind}_{k}"] = float(v)
-    return {"mem_available_mb": m["MemAvailable"], "cached_mb": m.get("Cached"), "swap_free_mb": m.get("SwapFree"),
-            "full_avg10": psi.get("full_avg10"), "full_avg60": psi.get("full_avg60"),
-            "some_avg10": psi.get("some_avg10")}
+mem_now = hostmem.sample
 
 
 class Sampler(threading.Thread):
-    """MemAvailable and memory pressure every 0.5 s, labelled with the step running."""
+    """Available memory and memory pressure every 0.5 s, labelled with the step running."""
 
     def __init__(self, path):
         super().__init__(daemon=True)
@@ -132,14 +124,35 @@ class Sampler(threading.Thread):
             self.rows.setdefault(self.label, []).append(s)
 
     def memory(self, label):
-        rows = self.rows.get(label) or []
-        p = [r["full_avg10"] for r in rows if r["full_avg10"] is not None]
-        m = [r["mem_available_mb"] for r in rows]
-        return {"samples": len(rows), "pressure_full_avg10_peak": max(p) if p else None,
-                "pressure_full_avg10_mean": round(sum(p) / len(p), 2) if p else None,
-                "mem_available_mb_min": min(m) if m else None,
-                "memory_pressure": "0" if p and max(p) == 0 else ("peak %.2f mean %.2f" % (max(p), sum(p) / len(p))
-                                                                   if p else None)}
+        return memory_summary(self.rows.get(label) or [])
+
+
+def memory_summary(rows):
+    """A step's memory record from its samples: available memory's minimum, the pressure's peak and mean, the
+    longest gap between two samples (a freeze stops the sampler too), and on macOS the compressor, swap and the
+    seconds the kernel spent at the warning (2) and critical (4) levels."""
+    p = [r["pressure"] for r in rows if r.get("pressure") is not None]
+    m = [r["mem_available_mb"] for r in rows]
+    t = [r["t"] for r in rows if r.get("t") is not None]
+    out = {"samples": len(rows), "pressure_peak": max(p) if p else None,
+           "pressure_mean": round(sum(p) / len(p), 2) if p else None,
+           "mem_available_mb_min": min(m) if m else None,
+           "longest_gap_s": round(max(b - a for a, b in zip(t, t[1:])), 2) if len(t) > 1 else None,
+           "memory_pressure": "0" if p and max(p) == 0 else ("peak %.2f mean %.2f" % (max(p), sum(p) / len(p))
+                                                              if p else None)}
+    if rows and "pressure_level" in rows[0]:
+        lv = [r.get("pressure_level") or 0 for r in rows]
+        sw = [r["swap_used_mb"] for r in rows if r.get("swap_used_mb") is not None]
+        so = [r["swapouts"] for r in rows if r.get("swapouts") is not None]
+        out.update({"memory_pressure": "level peak %d" % max(lv), "seconds_warning": 0.5 * sum(1 for x in lv if x >= 2),
+                    "seconds_critical": 0.5 * sum(1 for x in lv if x >= 4),
+                    "compressor_mb_peak": max(r.get("compressor_mb") or 0 for r in rows),
+                    "wired_mb_peak": max(r.get("wired_mb") or 0 for r in rows),
+                    "swap_used_mb_peak": max(sw) if sw else None,
+                    "swapouts": so[-1] - so[0] if len(so) > 1 else 0})
+    else:
+        out.update({"pressure_full_avg10_peak": out["pressure_peak"], "pressure_full_avg10_mean": out["pressure_mean"]})
+    return out
 
 
 class Server:
@@ -196,9 +209,12 @@ class Server:
         time.sleep(2)
 
     def record(self):
+        """The server as the step leaves it: alive, or its exit (a negative number is the signal that ended it; 9
+        with the guard silent is the kernel's, jetsam on macOS or the OOM killer on Linux)."""
         fired, line = self.guard_fired()
+        rc = self.p.poll() if self.p else None
         return {"args": self.args, "sparse_head": self.sparse_head(), "log": str(self.log.relative_to(self.g.out)),
-                "guard_fired": fired, "guard_line": line}
+                "guard_fired": fired, "guard_line": line, "alive": rc is None, "exit": rc}
 
     def __enter__(self):
         return self
@@ -296,7 +312,7 @@ class Gate:
             print(f"gate: 127.0.0.1:{a.port} is in use; pass a free --port or leave it out", file=sys.stderr)
             raise SystemExit(2)   # a setup error, as the other ones
         self.model_name = pr["served_model_name"]
-        self.snaps = {k: snapshot(pr[k]) for k in ("model", "draft", "sparse_head")}
+        self.snaps = {k: snapshot(pr[k], a.models) for k in ("model", "draft", "sparse_head")}
         self.serve_args = ["--model", str(self.snaps["model"]), "--served-model-name", self.model_name,
                            "--host", "127.0.0.1", "--port", str(self.port), "--draft", str(self.snaps["draft"]),
                            "--sparse-head-dir", str(self.snaps["sparse_head"])] + pr["serve_args"]
@@ -475,8 +491,10 @@ class Gate:
             t_rel = time.time()
             ballast.send_signal(signal.SIGUSR1)
             ballast.wait(60)
-            admitted = None
+            admitted = recovered = None
             while time.time() - t_rel < 120:
+                if recovered is None and mem_now()["mem_available_mb"] >= reserve:
+                    recovered = round(time.time() - t_rel, 2)
                 if post_probe(s.url, self.model_name).get("status") == 200:
                     admitted = round(time.time() - t_rel, 2)
                     break
@@ -486,7 +504,8 @@ class Gate:
             outputs, errors, metrics = self.load_requests(l1)
             # Its time to first token is a cache hit (P2 sent the same turns): only decode is compared with L1.
             self.save(rep, "P4", {"done": rc == 0 and admitted is not None, "exit": rc, "server": s.record(),
-                                  "admitted_after_s": admitted, "outputs_info": outputs, "errors": len(errors),
+                                  "admitted_after_s": admitted, "memory_recovered_after_s": recovered,
+                                  "outputs_info": outputs, "errors": len(errors),
                                   "metrics": metrics})
 
     def step_p3(self, rep):
@@ -518,6 +537,10 @@ class Gate:
                   ("P3", ["P3"], lambda: self.step_p3(rep), ESTIMATE["P3"])]
         only = set(self.a.steps.split(",")) if self.a.steps else None
         return [s for s in steps if only is None or s[0] in only]
+
+    def planned(self):
+        """The records the run makes (--steps), for the pass rule: a step left out is reported as not run."""
+        return [r for _, recs, _, _ in self.plan(1) for r in recs]
 
     def records(self):
         recs = {}
@@ -584,12 +607,15 @@ class Gate:
         prev = None
         if self.a.previous:
             prev = json.load(open(Path(self.a.previous) / "summary.json"))
-        checks = passrule.evaluate(recs, prev, self.a.reps)
+        checks = passrule.evaluate(recs, prev, self.a.reps, self.planned())
         ok = passrule.verdict(checks)
         manifest = (AGENTLONG / "manifest.json").read_bytes()
         cmd = [str(HERE / "gate.sh"), "--platform", self.a.platform, "--build", self.a.build, "--out", self.a.out]
         if self.a.previous:
             cmd += ["--previous", self.a.previous]
+        for k in ("models", "steps"):
+            if getattr(self.a, k):
+                cmd += ["--" + k, getattr(self.a, k)]
         ref = {}
         for step in passrule.OUTPUT_STEPS:
             r = [x for x in recs.get(step) or [] if x.get("done")]
@@ -602,7 +628,7 @@ class Gate:
             "model": pr["model"], "draft": pr["draft"], "sparse_head": pr["sparse_head"],
             "prompts": {"agentlong_manifest_sha256": hashlib.sha256(manifest).hexdigest(),
                         "l4_conversation_sha256": long_conversation()[2]},
-            "repetitions": self.a.reps, "command": shlex.join(cmd), "previous": self.a.previous,
+            "repetitions": self.a.reps, "steps": self.planned(), "command": shlex.join(cmd), "previous": self.a.previous,
             "l4_idle_s": self.a.l4_idle_s, "l1_first_set": json.loads((self.out / "L1-first.json").read_text())
             if (self.out / "L1-first.json").exists() else None,
             "serve_args": pr["serve_args"], "p_steps": {"p1_cases": pr["p1_cases"], "p2": pr["p2"], "p3": pr["p3"]},
@@ -635,6 +661,12 @@ def build_commit(build):
         return "unknown (pass --commit)"
 
 
+def stop_on_term(*_):
+    """mac-hold's expiry (and a plain kill) sends SIGTERM: leave through the context managers, which stop the servers;
+    the ballast sees its parent gone and frees its memory."""
+    raise KeyboardInterrupt("SIGTERM")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--platform", required=True)
@@ -649,8 +681,10 @@ def main(argv=None):
     ap.add_argument("--steps", help="only these steps (comma-separated: L3+L4,L1,L2-4-cold,...,P1,P2+P4,P3)")
     ap.add_argument("--l4-idle-s", type=float, default=3600)
     ap.add_argument("--bodies", default=os.path.expanduser("~/bench-sets/agentlong/bodies.jsonl"))
+    ap.add_argument("--models", help="directory holding the profile's `local` model directories (no Hugging Face cache)")
     ap.add_argument("--summarize", action="store_true", help="write the summary from the records so far")
     a = ap.parse_args(argv)
+    signal.signal(signal.SIGTERM, stop_on_term)
     g = Gate(a)
     if a.summarize:
         return g.summarize(True)

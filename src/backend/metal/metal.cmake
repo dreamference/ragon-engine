@@ -63,3 +63,10 @@ add_executable(ragon-metal-kernel-tests tests/metal_kernel_tests.mm)
 target_compile_options(ragon-metal-kernel-tests PRIVATE -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
 target_link_libraries(ragon-metal-kernel-tests PRIVATE ragon_metal)
 add_test(NAME metal_kernels COMMAND ragon-metal-kernel-tests)
+
+# The serving gate's quick check (bench/gate/gate_test.py: the pass rule, the ballast's arithmetic, macOS's memory
+# readings), the same test the CUDA build runs; no GPU, no weights.
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+  add_test(NAME serving_gate COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/bench/gate/gate_test.py)
+endif()
