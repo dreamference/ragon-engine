@@ -844,17 +844,23 @@ void Model::attention(Layer& L, int T, int pos0, const Dump& dump, const std::st
   if (T >= mm_min_ && (attn_flash_ || !S_.empty())) {
     attention_mm(L, T, pos0);
     e = q_->encoder();
-  } else if (mq_nch_ && T >= 2 && T <= 10 && !qb_.empty() && !kv8_ && D_ == 256 && H_ == 6 * KV_) {
-    // the verify rows: the G * T query rows of a kv head as one 64-row tensor-op tile, keys split in chunks
-    const uint32_t Tp = 16, D = uint32_t(D_), g = uint32_t(H_ / KV_), kvlen = uint32_t(pos0 + T);
-    PrefAttnArgs pa{uint32_t(T), Tp, uint32_t(H_), D, uint32_t(qw), 2 * D, uint32_t(pos0), uint32_t(pad64(pos0 + T)),
+  } else if (mq_nch_ && T >= 2 && T < mm_min_ && !qb_.empty() && !kv8_ && D_ == 256 && H_ == 6 * KV_) {
+    // The verify rows, a new turn's rows: the G * n query rows of a kv head as one 64-row tensor-op tile, keys split
+    // in chunks, so each group of at most 10 rows (6 heads x 10 = 60 tile rows) reads the cache once. One kernel a row
+    // read it once a row: 20 rows after 100K took 0.35 s against 0.20 s as 8-row forwards on an M5 Max.
+    const int ng = (T + 9) / 10;
+    for (int i = 0, r = 0, n = 0; i < ng; ++i, r += n) {
+    n = (T - r + ng - i - 1) / (ng - i);  // even groups: 19 rows are 10 + 9, never a group of 1
+    const int t0 = pos0 + r;
+    const uint32_t Tp = 16, D = uint32_t(D_), g = uint32_t(H_ / KV_), kvlen = uint32_t(t0 + n);
+    PrefAttnArgs pa{uint32_t(n), Tp, uint32_t(H_), D, uint32_t(qw), 2 * D, uint32_t(t0), uint32_t(pad64(t0 + n)),
                     1.0f / std::sqrt(float(D_))};
     [e setComputePipelineState:q_->pipe("q_bf16g")];
-    bind(e, {qg_, qb_});
+    bind(e, {qg_.at(size_t(r) * qw * 4), qb_});
     bind_args(e, 2, pa);
     [e setBytes:&g length:4 atIndex:3];
     [q_->pre(e) dispatchThreads:MTLSizeMake(D, Tp, H_) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    const uint32_t nmax = uint32_t(std::max(1, std::min(mq_nch_, C_ * nchunk_max_ / T)));
+    const uint32_t nmax = uint32_t(std::max(1, std::min(mq_nch_, C_ * nchunk_max_ / n)));
     uint32_t chunk = (kvlen + nmax - 1) / nmax;
     chunk = std::max(64u, (chunk + 63) / 64 * 64);
     const uint32_t nch = (kvlen + chunk - 1) / chunk, sp[2] = {chunk, nch};
@@ -864,11 +870,12 @@ void Model::attention(Layer& L, int T, int pos0, const Dump& dump, const std::st
     [e setBytes:&flash_dbg_ length:4 atIndex:5];
     [e setBytes:sp length:8 atIndex:6];
     [q_->pre(e) dispatchThreadgroups:MTLSizeMake(nch, KV_, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    AttnArgs a{uint32_t(H_), uint32_t(KV_), D, uint32_t(qw), 2 * D, uint32_t(pos0), chunk, nch, 1.0f / std::sqrt(float(D_))};
+    AttnArgs a{uint32_t(H_), uint32_t(KV_), D, uint32_t(qw), 2 * D, uint32_t(t0), chunk, nch, 1.0f / std::sqrt(float(D_))};
     [e setComputePipelineState:q_->pipe("attn_combine")];
-    bind(e, {part_, ob_});
+    bind(e, {part_, ob_.at(size_t(r) * H_ * D_ * 4)});
     bind_args(e, 2, a);
-    [q_->pre(e) dispatchThreadgroups:MTLSizeMake(H_, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [q_->pre(e) dispatchThreadgroups:MTLSizeMake(H_, n, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
   } else {
   const int kvlen = pos0 + T;
   const bool fused = attn_gqa_ && D_ == 256 && H_ == 6 * KV_;
