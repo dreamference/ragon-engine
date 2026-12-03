@@ -169,9 +169,14 @@ void Tokenizer::encode_segment(std::string_view raw, std::vector<int>& out) cons
     for (size_t k = a; k < b; ++k) piece += byte_to_unicode_[static_cast<unsigned char>(text[k])];
     bpe(piece, out);
   };
+  // In UTF mode pcre2_match checks the subject's UTF-8 from its start offset to the end on every call, which made a
+  // long prompt quadratic (100K tokens: 6 s). The first call, at offset 0, checks the whole text; every later offset
+  // is a match end or a character start, so later calls skip the check (same matches, same tokens).
+  uint32_t check = 0;
   while (offset <= text.size()) {
-    int rc = pcre2_match(re, reinterpret_cast<PCRE2_SPTR>(text.data()), text.size(), offset, 0, md, nullptr);
+    int rc = pcre2_match(re, reinterpret_cast<PCRE2_SPTR>(text.data()), text.size(), offset, check, md, nullptr);
     if (rc < 0) break;
+    check = PCRE2_NO_UTF_CHECK;
     PCRE2_SIZE* ov = pcre2_get_ovector_pointer(md);
     size_t s = ov[0], e = ov[1];
     if (e == s) {  // empty match: step one character
