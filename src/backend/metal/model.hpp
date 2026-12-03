@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "backend/metal/device.hpp"
+#include "backend/metal/slot_plan.hpp"
 
 namespace ragon::metal {
 
@@ -158,6 +159,10 @@ class Model {
   void snap_save(int k);             // the current slot's state into its snapshot k
   void snap_load(int src, int k);    // slot src's snapshot k into the current slot
   size_t slot_bytes() const, snap_bytes() const;
+  // The slot's shape as loaded, and as plan_shape() reads it from the checkpoints' config.json before anything is
+  // loaded (slot_plan.hpp): ragon-serve plans its memory with the second and checks it equals the first once loaded.
+  SlotShape slot_shape() const;
+  static SlotShape plan_shape(const std::string& dir, const std::string& draft_dir, int chunk);
   double spec_s[3] = {0, 0, 0};  // host seconds in the draft, the verify and the accept (commit encoding included)
   long spec_steps = 0, spec_tokens = 0;
   // RAGON_METAL_PROF=1: sync after each block and add its GPU seconds to prof[0..3] = attention, GDN, MLP, head;
@@ -171,6 +176,8 @@ class Model {
   double dpm[5] = {0, 0, 0, 0, 0};  // RAGON_METAL_PROF=5: draft-step sections (speculate)
 
  private:
+  static constexpr int kDraftWindow = 2048;  // the drafter's window when its config names none
+  static constexpr int kVerifyRows = 16;     // verify rows the saved GDN inputs hold
   // y[T][N] (=|+=) x[T][K] W^T: GEMV kernels for decode and short chunks, tensor-op matmul for T >= mm_min_.
   // mode 2 (prefill matmul only, see mm_fused()): y = silu(y) * (x W^T), the MLP up projection over the gate.
   // reuse_x: x is the input of the previous gemv call and unchanged since, so its half copy is kept.
@@ -238,13 +245,13 @@ class Model {
   std::vector<int> feat_;  // target layer -> feature slot (-1: none)
   Lin dfc_, dsel_;
   View dhnorm_, dnorm_, dpred_, dsucc_;
-  int dH_ = 0, dI_ = 0, dHq_ = 0, dKV_ = 0, dblock_ = 8, dgroups_ = 0, dwin_ = 2048, ring_ = 0, dmask_ = 0, nfeat_ = 0;
+  int dH_ = 0, dI_ = 0, dHq_ = 0, dKV_ = 0, dblock_ = 8, dgroups_ = 0, dwin_ = kDraftWindow, ring_ = 0, dmask_ = 0, nfeat_ = 0;
   float dtheta_ = 1e7f, deps_ = 1e-6f;
   int cap_lo_ = 0, cap_hi_ = 0, cap_rows_ = 0;
   View cap_, dctx_, dres_, dh_, dh2_, dcoef_, dq_, dk_, dv_, dattn_, dg_, du_, dout_, dunary_, dcand_, dhp_, dscores_,
       dids_, vout_;
   bool verify_ = false;
-  int vmax_ = 16;                       // verify rows the saved GDN inputs hold
+  int vmax_ = kVerifyRows;              // verify rows the saved GDN inputs hold
   std::vector<View> vpre_, vg_, vbeta_;  // per GDN layer: the verify rows' conv input, g and beta
 
   Queue* q_ = nullptr;

@@ -59,6 +59,7 @@
 #include "backend/metal/model.hpp"
 #include "core/sampling.hpp"
 #include "serve/api.hpp"
+#include "serve/host_memory.hpp"
 #include "tokenizer/tokenizer.hpp"
 
 using ragon::SamplingParams;
@@ -93,17 +94,17 @@ const char* reason_of(int status) {
   }
 }
 
-std::string head_of(int status, const std::string& content_type, long length) {
+std::string head_of(int status, const std::string& content_type, long length, const std::string& extra = "") {
   std::string h = "HTTP/1.1 " + std::to_string(status) + " " + reason_of(status) + "\r\nContent-Type: " + content_type +
-                  "\r\nConnection: close\r\n";
+                  "\r\nConnection: close\r\n" + extra;
   if (length >= 0) h += "Content-Length: " + std::to_string(length) + "\r\n";
   else h += "Cache-Control: no-cache\r\n";
   return h + "\r\n";
 }
 
-std::string json_response(int status, const json& body) {
+std::string json_response(int status, const json& body, const std::string& extra_headers = "") {
   const std::string b = dump_json(body);
-  return head_of(status, "application/json", long(b.size())) + b;
+  return head_of(status, "application/json", long(b.size()), extra_headers) + b;
 }
 
 bool write_all(int fd, const char* p, size_t n) {
@@ -239,6 +240,7 @@ class Engine {
     for (size_t i = 0; i < sl_.size(); ++i) workers_.emplace_back([this] { loop(); });
   }
   int max_context() const { return max_ctx_; }
+  long evictions() const { return evictions_.load(); }
   void submit(std::shared_ptr<Job> j) {
     {
       std::lock_guard<std::mutex> l(mu_);
@@ -339,6 +341,11 @@ class Engine {
     }
     if (ts < 0) throw std::logic_error("no free session slot");  // one worker a slot: cannot happen
     if (bs >= 0 && bk < 0 && ts != bs) throw std::logic_error("extend outside the slot");
+    // An eviction: a new sequence or a fork takes a slot that held another conversation, whose next turn prefills
+    // again (the CUDA server's ragon:session_evictions_total).
+    const bool evicts = (bs < 0 || ts != bs) && (!sl_[size_t(ts)].fed.empty() ||
+                                                 std::any_of(sl_[size_t(ts)].snap_pos.begin(),
+                                                             sl_[size_t(ts)].snap_pos.end(), [](int p) { return p >= 0; }));
     run_slot = ts;
     busy_[size_t(ts)] = 1;
     cs_ = ts;
@@ -368,6 +375,7 @@ class Engine {
     } else {
       forget(ts, 0);
     }
+    if (evicts) evictions_.fetch_add(1);
     // the kept prefix stays in fed_ while the rest feeds: a request that runs meanwhile may fork from it
     fed_.assign(ids.begin(), ids.begin() + std::ptrdiff_t(reuse));
     // A snapshot also where the last turn header starts: the next request re-renders this turn's answer (its
@@ -700,6 +708,7 @@ class Engine {
   std::mutex mu_;
   std::condition_variable cv_;
   std::deque<std::shared_ptr<Job>> q_;
+  std::atomic<long> evictions_{0};
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -713,6 +722,8 @@ struct Server {
   bool repetition_completed = false;
   int keepalive_ms = 15000;
   long started = std::time(nullptr);
+  long admit_reserve_mb = 8192;           // --admit-reserve-mb: 503 host_memory_low below it (0: off)
+  std::atomic<long> memory_refusals{0};
 };
 
 // Drains the job's outbox to the socket until the engine closes it; keep-alives while the engine has not written.
@@ -739,6 +750,18 @@ void pump(int fd, Outbox& box, Job& job, int keepalive_ms, const std::function<v
 }
 
 void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string& route) {
+  // Admission on host memory, the CUDA server's rule (serve/host_memory.hpp): while available memory is below
+  // --admit-reserve-mb a generation request is answered 503 host_memory_low with Retry-After before anything is
+  // parsed or queued; a request already running is not touched.
+  if (S.admit_reserve_mb > 0) {
+    const std::string why = refuse_request(mem_available_mb(), S.admit_reserve_mb);
+    if (!why.empty()) {
+      S.memory_refusals.fetch_add(1);
+      std::fprintf(stderr, "request refused: %s\n", why.c_str());
+      write_all(fd, json_response(503, error_body(why, "server_error", "host_memory_low"), "Retry-After: 5\r\n"));
+      return;
+    }
+  }
   const bool responses = route == "responses", chat = route == "chat";
   auto job = std::make_shared<Job>();
   job->route = route;
@@ -979,6 +1002,18 @@ void handle(Server& S, int fd) {
     write_all(fd, json_response(200, {{"object", "list"}, {"data", json::array({m})}}));
     return;
   }
+  if (hr.method == "GET" && hr.path == "/metrics") {
+    std::string out;
+    auto counter = [&](const char* name, long v, const char* help) {
+      out += std::string("# HELP ") + name + " " + help + "\n# TYPE " + name + " counter\n" + name + "{model_name=\"" +
+             S.model_name + "\"} " + std::to_string(v) + "\n";
+    };
+    counter("ragon:memory_refusals_total", S.memory_refusals.load(),
+            "Generation requests answered 503 because host memory was below --admit-reserve-mb.");
+    counter("ragon:session_evictions_total", S.engine->evictions(), "Resident sessions replaced by a new session.");
+    write_all(fd, head_of(200, "text/plain; version=0.0.4", long(out.size())) + out);
+    return;
+  }
   if (hr.method == "GET" && hr.path == "/model_info") {
     write_all(fd, json_response(200, {{"model_path", S.model_name}, {"backend", "metal"}, {"max_model_len", max_ctx},
                                       {"context_length", max_ctx}}));
@@ -997,13 +1032,19 @@ void handle(Server& S, int fd) {
 }
 
 constexpr int kSpecBlock = 8;  // the draft block on the M5 Max (lane 7 sweep)
+// What a server allocates after its start beside the checkpoints' files and the session slots: the plan counts every
+// checkpoint byte although the GPU wraps part of the files in place, so the start allocation itself fits in the plan
+// (Qwen3.8-27B, 4 x 262,144 on the M2 Ultra: device allocated 86.87 GiB, 3.6 GiB under files + slots); buffers made
+// on the first request add 0.45 GiB. 1 GiB covers that growth.
+constexpr size_t kMetalScratchBytes = size_t(1) << 30;
 
 int usage() {
   std::fprintf(stderr,
                "usage: ragon-serve --model DIR [--host 127.0.0.1] [--port 8000] [--served-model-name NAME] "
                "[--max-context N] [--chunk C] [--keepalive-seconds N] [--repetition-detection P,p,R,K|off] "
                "[--repetition-report incomplete|completed] [--api-key KEY] [--pretokenizer production|checkpoint] "
-               "[--draft DIR [--spec-block N] [--sparse-head-dir DIR]] [--sessions N]\n");
+               "[--draft DIR [--spec-block N] [--sparse-head-dir DIR]] [--sessions N] [--host-reserve-mb MB] "
+               "[--admit-reserve-mb MB]\n");
   return 2;
 }
 
@@ -1015,6 +1056,7 @@ int main(int argc, char** argv) {
     std::string api_key = std::getenv("RAGON_API_KEY") ? std::getenv("RAGON_API_KEY") : "";
     std::string draft_dir, sparse_head_dir;
     int port = 8000, max_ctx = 65536, chunk = 2048, keepalive_s = 15, spec_block = 0, sessions = 1;
+    long host_reserve_mb = 16384, admit_reserve_mb = 8192;  // the CUDA server's defaults
     for (int i = 1; i < argc; ++i) {
       const std::string a = argv[i];
       auto next = [&]() -> std::string {
@@ -1039,6 +1081,8 @@ int main(int argc, char** argv) {
       else if (a == "--spec-block") spec_block = std::atoi(next().c_str());
       else if (a == "--sparse-head-dir") sparse_head_dir = next();
       else if (a == "--sessions") sessions = std::atoi(next().c_str());
+      else if (a == "--host-reserve-mb") host_reserve_mb = std::atol(next().c_str());
+      else if (a == "--admit-reserve-mb") admit_reserve_mb = std::atol(next().c_str());
       else return usage();
     }
     if (model_dir.empty() || max_ctx < 2 || chunk < 1 || sessions < 1 || sessions > 16 || (report != "incomplete" && report != "completed") ||
@@ -1047,12 +1091,42 @@ int main(int argc, char** argv) {
     while (model_dir.size() > 1 && model_dir.back() == '/') model_dir.pop_back();
     if (name.empty()) name = model_dir.substr(model_dir.find_last_of('/') + 1);
     if (const char* k = std::getenv("RAGON_KEEPALIVE_SECONDS")) keepalive_s = std::atoi(k);
+    // Session slots: each has its own KV cache and recurrent state (no re-read when conversations alternate), and
+    // RAGON_METAL_SNAPSHOTS (default 4) snapshots of its recurrent state, for forks and re-rendered histories.
+    const char* sn = std::getenv("RAGON_METAL_SNAPSHOTS");
+    const int snaps = sn ? std::max(0, std::atoi(sn)) : 4;
+    const std::string head_dir = draft_dir.empty() ? "" : sparse_head_dir.empty() ? draft_dir + "/sparse-head"
+                                                                                  : sparse_head_dir;
+
+    // Admission at start, the CUDA server's rule (serve/host_memory.hpp) with the Metal plan: the checkpoints' files,
+    // every session slot with its snapshots at --max-context (slot_plan.hpp, read from config.json) and the scratch
+    // must leave --host-reserve-mb of available memory, else ragon-serve exits 3 with the reason before it opens
+    // the GPU or reads a weight. 0 switches it off.
+    const ragon::metal::SlotShape shape = Model::plan_shape(model_dir, draft_dir, chunk);
+    MemoryPlan plan;
+    plan.weights = checkpoint_bytes(model_dir) + checkpoint_bytes(draft_dir) + checkpoint_bytes(head_dir);
+    plan.per_session = ragon::metal::slot_bytes(shape, max_ctx) + size_t(snaps) * ragon::metal::snap_bytes(shape);
+    plan.session_count = sessions;
+    plan.sessions = plan.per_session * size_t(sessions);
+    plan.scratch = kMetalScratchBytes;
+    const long avail = mem_available_mb();
+    if (host_reserve_mb > 0) {
+      const std::string why = refuse_start(plan, avail, host_reserve_mb);
+      if (!why.empty()) {
+        std::fprintf(stderr, "ragon-serve: refused to start: %s\n", why.c_str());
+        return 3;
+      }
+    }
+    std::fprintf(stderr, "metal serve: memory plan %s (weights %s, %d sessions x %s, scratch %s), %ld MB available, "
+                 "kept free %ld MB; requests refused below %ld MB\n", gb(plan.total()).c_str(), gb(plan.weights).c_str(),
+                 sessions, gb(plan.per_session).c_str(), gb(plan.scratch).c_str(), avail, host_reserve_mb, admit_reserve_mb);
 
     Server S;
     S.model_name = name;
     S.model_dir = model_dir;
     S.api_key = api_key;
     S.keepalive_ms = std::max(0, keepalive_s) * 1000;
+    S.admit_reserve_mb = admit_reserve_mb;
     S.repetition_completed = report == "completed";
     if (repetition_arg == "off") {
       S.repetition = RepetitionDetection{0, 0, 0, 0};
@@ -1088,14 +1162,15 @@ int main(int argc, char** argv) {
       if (spec_block <= 0) spec_block = kSpecBlock;
       spec_block = std::min(spec_block, m.draft_block());
       // the drafter's sparse head (its own "drafter head: ..." line), <draft>/sparse-head without the flag
-      m.sparse_head_load(sparse_head_dir.empty() ? draft_dir + "/sparse-head" : sparse_head_dir);
+      m.sparse_head_load(head_dir);
       std::fprintf(stderr, "metal serve: drafter %s, block %d\n", draft_dir.c_str(), spec_block);
     }
-    // Session slots: each has its own KV cache and recurrent state (no re-read when conversations alternate), and
-    // RAGON_METAL_SNAPSHOTS (default 4) snapshots of its recurrent state, for forks and re-rendered histories.
-    const char* sn = std::getenv("RAGON_METAL_SNAPSHOTS");
-    const int snaps = sn ? std::max(0, std::atoi(sn)) : 4;
     m.slots_init(sessions, snaps);
+    if (!(m.slot_shape() == shape)) {  // the start's plan must be what was allocated
+      std::fprintf(stderr, "metal serve: the memory plan's slot (%zu bytes) is not the slot allocated (%zu bytes)\n",
+                   ragon::metal::slot_bytes(shape, max_ctx), m.slot_bytes());
+      return 2;
+    }
     std::fprintf(stderr, "metal serve: %d session slot%s of %.2f GiB, %d snapshots of %.0f MiB a slot\n", sessions,
                  sessions == 1 ? "" : "s", double(m.slot_bytes()) / (1 << 30), snaps, double(m.snap_bytes()) / (1 << 20));
     if (std::getenv("RAGON_METAL_MEMLOG")) m.mem_log("loaded");

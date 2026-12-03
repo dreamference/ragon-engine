@@ -63,6 +63,12 @@ add_executable(ragon-metal-kernel-tests tests/metal_kernel_tests.mm)
 target_compile_options(ragon-metal-kernel-tests PRIVATE -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
 target_link_libraries(ragon-metal-kernel-tests PRIVATE ragon_metal)
 add_test(NAME metal_kernels COMMAND ragon-metal-kernel-tests)
+# The memory plan (slot bytes from the model's shape, macOS's available memory, the start and request refusals): host
+# arithmetic, no GPU.
+add_executable(ragon-metal-plan-tests tests/metal_plan_tests.cpp)
+target_compile_features(ragon-metal-plan-tests PRIVATE cxx_std_20)
+target_include_directories(ragon-metal-plan-tests PRIVATE src)
+add_test(NAME metal_plan COMMAND ragon-metal-plan-tests)
 
 # The serving gate's quick check (bench/gate/gate_test.py: the pass rule, the ballast's arithmetic, macOS's memory
 # readings), the same test the CUDA build runs; no GPU, no weights.
