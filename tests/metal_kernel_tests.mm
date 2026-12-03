@@ -2,7 +2,8 @@
 // (no model). layout: probe_layouts finds the attn_flash2 variant for this GPU's tensor-op tile layout and the
 // simdgroup 8x8 map gemv8 assumes. flash2: prefill attention (64-row tiles) and the verify rows (keys split in
 // chunks, T 2..10) against a CPU reference, twice, bit for bit equal. topk16: the drafter's per-row top 16 against a
-// CPU selection over a vocabulary-sized row with ties, at the threadgroup size the engine dispatches.
+// CPU selection over a vocabulary-sized row with ties, at the threadgroup size the engine dispatches. gdn split: the
+// GDN conv and recurrence over a turn's rows in two pieces equal one pass bit for bit (the in-forward snapshot).
 // --lay N forces attn_flash2 variant N and --topk-threads N a topk16 threadgroup size: on an M2 Ultra, --lay 0 (the
 // kernel before the pair variant) and --topk-threads 1024 (the size dispatched before) fail. Exits 0 when all pass.
 #include <algorithm>
@@ -218,6 +219,75 @@ void test_topk16(Queue& q, uint32_t threads) {
   check(ok, b);
 }
 
+
+// gdn split: a turn's snapshot at its last header is taken inside one forward by running the GDN conv and recurrence
+// over rows [0, cut) and [cut, T) apart (Model::snap_within). Both pieces must leave every output and the final
+// state bit for bit as one pass over T rows does, and the state at cut must equal a pass over the first cut rows.
+// T = 19, cut = 16: the whole pass and the first piece take gdn_recurrent4, the 3-row piece gdn_recurrent.
+struct GdnArgsT {
+  uint32_t T, Hk, Hv, Dk, Dv, ldc, keep;
+};
+void test_gdn_split(Queue& q) {
+  const uint32_t Hk = 2, Hv = 4, D = 128, C = 2 * Hk * D + Hv * D, T = 19, cut = 16;
+  std::mt19937 rng(11);
+  std::normal_distribution<float> nd(0.0f, 1.0f);
+  std::uniform_real_distribution<float> ud(0.05f, 0.95f);
+  std::vector<float> x(size_t(T) * C), cw(size_t(C) * 4), cs(size_t(3) * C), S0(size_t(Hv) * D * D), g(T * Hv), b(T * Hv);
+  for (float& f : x) f = nd(rng);
+  for (float& f : cw) f = 0.5f * nd(rng);
+  for (float& f : cs) f = nd(rng);
+  for (float& f : S0) f = 0.1f * nd(rng);
+  for (float& f : g) f = ud(rng);
+  for (float& f : b) f = ud(rng);
+  auto up = [&](const std::vector<float>& v) {
+    View w = q.alloc(v.size() * 4);
+    std::memcpy(w.host<float>(), v.data(), v.size() * 4);
+    return w;
+  };
+  const View wv = up(cw), gv = up(g), bv = up(b);
+  struct Run {
+    View x, cs, S, y;
+  };
+  auto fresh = [&]() { return Run{up(x), up(cs), up(S0), q.alloc(size_t(T) * Hv * D * 4)}; };
+  auto conv = [&](Run& r, uint32_t r0, uint32_t n) {
+    id<MTLComputeCommandEncoder> e = q.encoder();
+    [e setComputePipelineState:q.pipe("gdn_conv")];
+    bind(e, {r.x.at(size_t(r0) * C * 4), r.cs, wv});
+    const uint32_t ca[4] = {C, n, 0, 0};
+    [e setBytes:ca length:16 atIndex:3];
+    [q.pre(e) dispatchThreads:MTLSizeMake(C, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  };
+  auto rec = [&](Run& r, uint32_t r0, uint32_t n) {
+    const bool four = n >= 16;
+    id<MTLComputeCommandEncoder> e = q.encoder();
+    [e setComputePipelineState:q.pipe(four ? "gdn_recurrent4" : "gdn_recurrent")];
+    bind(e, {r.x.at(size_t(r0) * C * 4), gv.at(size_t(r0) * Hv * 4), bv.at(size_t(r0) * Hv * 4), r.S,
+             r.y.at(size_t(r0) * Hv * D * 4)});
+    const GdnArgsT a{n, Hk, Hv, D, D, C, 0};
+    [e setBytes:&a length:sizeof a atIndex:5];
+    [q.pre(e) dispatchThreadgroups:MTLSizeMake(Hv * D / (four ? 32 : 8), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  };
+  auto same = [](View a, View b, size_t n) { return std::memcmp(a.host<float>(), b.host<float>(), n * 4) == 0; };
+  Run whole = fresh(), split = fresh(), head = fresh();
+  conv(whole, 0, T);
+  rec(whole, 0, T);
+  conv(head, 0, cut);
+  rec(head, 0, cut);
+  conv(split, 0, cut);
+  View cs_cut = q.alloc(size_t(3) * C * 4), S_cut = q.alloc(S0.size() * 4);
+  q.copy(split.cs, cs_cut, size_t(3) * C * 4);
+  conv(split, cut, T - cut);
+  rec(split, 0, cut);
+  q.copy(split.S, S_cut, S0.size() * 4);
+  rec(split, cut, T - cut);
+  q.sync();
+  check(same(whole.x, split.x, size_t(T) * C) && same(whole.cs, split.cs, size_t(3) * C),
+        "gdn_conv over 19 rows = rows [0,16) then [16,19): outputs and state bit for bit");
+  check(same(whole.y, split.y, size_t(T) * Hv * D) && same(whole.S, split.S, S0.size()),
+        "gdn recurrence over 19 rows = rows [0,16) then [16,19): outputs and state bit for bit");
+  check(same(cs_cut, head.cs, size_t(3) * C) && same(S_cut, head.S, S0.size()),
+        "gdn state copied at row 16 = the state after a 16-row pass");
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -241,6 +311,7 @@ int main(int argc, char** argv) {
   const int use = force_lay >= -1 ? force_lay : lay;
   if (use >= 0) test_flash2(q, use);
   test_topk16(q, topk_threads ? topk_threads : q.threads("topk16_rows", 1024, true));
+  test_gdn_split(q);
   std::printf("%s: %d failed\n", fails ? "FAIL" : "PASS", fails);
   return fails ? 1 : 0;
 }

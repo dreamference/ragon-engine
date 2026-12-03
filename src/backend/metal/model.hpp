@@ -150,6 +150,9 @@ class Model {
   void use_slot(int s);
   void copy_kv(int src, int rows);   // slot src's KV rows [0, rows) into the current slot
   void snap_save(int k);             // the current slot's state into its snapshot k
+  // The next forward() also saves the current slot's state after its first row rows (0 < row < T) into snapshot k:
+  // the snapshot at a turn's last header costs no second forward (each forward reads every weight once).
+  void snap_within(int row, int k);
   void snap_load(int src, int k);    // slot src's snapshot k into the current slot
   size_t slot_bytes() const, snap_bytes() const;
   double spec_s[3] = {0, 0, 0};  // host seconds in the draft, the verify and the accept (commit encoding included)
@@ -170,8 +173,9 @@ class Model {
   // reuse_x: x is the input of the previous gemv call and unchanged since, so its half copy is kept.
   // mode 3 (prefill matmul only): as mode 2, but the result goes only to xh2_ as half, the A of the next gemv;
   // xa: the half A that a mode-3 gemv wrote (skips the x_half pass; x is then unused).
+  // group: one group of a 9..63-row call (gemv8 even for a 1-row group).
   void gemv(const Lin& l, View x, View y, int T, int ldx, int ldy, bool add, int mode = 0, bool reuse_x = false,
-            View xa = View{});
+            View xa = View{}, bool group = false);
   bool mm_fused(const Lin& l, int T) const { return !mm_old_ && use_mm(l, T); }
   bool use_mm(const Lin& l, int T) const;
   void attention_mm(Layer& L, int T, int pos0);
@@ -188,7 +192,7 @@ class Model {
   Lin lin_of(Checkpoint& ck, const std::string& prefix);
   // drafter
   void capture(int T, int pos0, size_t layer);  // the target layer's rows inside [cap_lo_, cap_hi_) into cap_
-  void draft_materialize(int n, int pos0);        // cap_ rows 0 .. n-1 (positions pos0 ..) into the ring
+  void draft_materialize(int n, int pos0, int r0 = 0);  // cap_ rows r0 .. r0+n-1 (positions pos0 ..) into the ring
   void draft_forward(int B, uint32_t anchor, int pos);
   void sh_observe(const uint32_t* ids, int n, int pos0);  // tokens of the history at pos0 ..
   void sh_reset();
@@ -226,6 +230,11 @@ class Model {
   };
   std::vector<Slot> slots_;
   int cur_ = 0, nsnap_ = 0;
+  int cut_ = 0, cut_k_ = -1;  // snap_within: armed for the next forward, then the forward's own (gdn() reads it)
+  Snap& snap_buf(int k);       // the current slot's snapshot k, its buffers allocated on first use
+  size_t snap_gdn_off(size_t li) const;  // where GDN layer li's conv state (then its S) sits in Snap::gdn
+  void snap_ring(Snap& P);     // the drafter rings into P (GPU copies, ordered with the work)
+  void snap_host(Snap& P);     // the sparse head's host state into P
   void copy_rows(View src, View dst, int rows, int cols, int lds, int ldd);
   Checkpoint dck_;
   std::vector<DraftLayer> dl_;
