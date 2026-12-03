@@ -66,16 +66,23 @@ class Timer {
   Clock::time_point t0_;
 };
 
-// One line per phase: the time since the previous mark (the first mark counts from its own call). The device is
-// synchronised first, so a phase carries the GPU work it queued (an asynchronous memset, a kernel) and not the next one.
+// One line per phase: the time since the previous mark (the first mark counts from its own call) and the device
+// memory the phase took (gpu::mem_info's used bytes: the budget's usage on Windows), so every GB of the footprint has
+// an owner. The device is synchronised first, so a phase carries the GPU work it queued (an asynchronous memset, a
+// kernel) and not the next one.
 inline void mark(const char* phase) {
   if (!on()) return;
   (void)gpu::device_sync();
   static Clock::time_point last = Clock::now(), first = last;
+  static double used_last = -1;
+  size_t free_b = 0, total_b = 0;
+  const double used = gpu::mem_info(&free_b, &total_b) == gpu::kSuccess ? double(total_b - free_b) / 1e9 : 0;
   const Clock::time_point now = Clock::now();
-  std::fprintf(stderr, "load: %-24s %7.3f s (at %7.3f s)\n", phase, std::chrono::duration<double>(now - last).count(),
-               std::chrono::duration<double>(now - first).count());
+  std::fprintf(stderr, "load: %-24s %7.3f s (at %7.3f s) device %+7.3f GB (%7.3f GB)\n", phase,
+               std::chrono::duration<double>(now - last).count(), std::chrono::duration<double>(now - first).count(),
+               used_last < 0 ? 0.0 : used - used_last, used);
   last = now;
+  used_last = used;
 }
 
 // RAGON_LOAD_PROFILE=3: the host time since the previous stamp, one line (a phase's own steps, no device sync).
