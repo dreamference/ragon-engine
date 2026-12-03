@@ -37,6 +37,7 @@
 #include <nlohmann/json.hpp>
 
 #include "core/model.hpp"
+#include "serve/host_memory.hpp"
 
 namespace ragon::serve {
 
@@ -89,27 +90,6 @@ inline size_t session_bytes(const ModelConfig& c, int max_context, bool drafter,
   const size_t state = size_t(lin) * c.lin_v_heads * c.lin_k_dim * c.lin_v_dim * 4;
   const size_t conv = size_t(lin) * c.lin_conv_channels() * (c.conv_kernel - 1) * 4;
   return kv + 2 * (state + conv) + (drafter ? kDraftRingBytes : 0) + size_t(max_context) * 4;
-}
-
-struct MemoryPlan {
-  size_t weights = 0, per_session = 0, sessions = 0, scratch = kScratchBytes;
-  int session_count = 0;
-  // P4b: the KV page pool (its pages and the reserved page 0), and the pages it hands out; 0 without --kv-pages.
-  size_t kv_pool = 0;
-  long kv_pool_pages = 0;
-  // P4f: the prefix KV store's arena with the page pool (allocated before the pool, from the same budget); 0 flat.
-  size_t store = 0;
-  size_t total() const { return weights + sessions + scratch + kv_pool + store; }
-};
-
-// The bytes of the *.safetensors files in a checkpoint directory (what the engine uploads, within a few percent).
-inline size_t checkpoint_bytes(const std::string& dir) {
-  size_t n = 0;
-  std::error_code ec;
-  if (dir.empty() || !std::filesystem::is_directory(dir, ec)) return 0;
-  for (const auto& e : std::filesystem::directory_iterator(dir, ec))
-    if (e.path().extension() == ".safetensors") n += std::filesystem::file_size(e.path(), ec);
-  return n;
 }
 
 // `scratch` is kScratchBytes plus what else the start allocates beside weights and sessions (the vision tower's).
@@ -172,42 +152,6 @@ inline std::string describe_kv_pool(const MemoryPlan& p) {
   std::snprintf(b, sizeof b, "%.1f GB, %ld pages, %ld positions", p.kv_pool / 1e9, p.kv_pool_pages,
                 p.kv_pool_pages * long(kKvPageTokens));
   return b;
-}
-
-// MemAvailable in MB from a /proc/meminfo-shaped file; -1 when it cannot be read.
-inline long mem_available_mb(const std::string& path = "/proc/meminfo") {
-  std::ifstream f(path);
-  std::string key;
-  long kb = 0;
-  std::string unit;
-  while (f >> key >> kb) {
-    std::getline(f, unit);
-    if (key == "MemAvailable:") return kb / 1024;
-  }
-  return -1;
-}
-
-inline std::string gb(size_t bytes) {
-  char b[32];
-  std::snprintf(b, sizeof b, "%.1f GB", bytes / 1e9);
-  return b;
-}
-
-// Why the plan cannot start on a host with `avail_mb` available and `reserve_mb` to keep; empty when it can.
-inline std::string refuse_start(const MemoryPlan& p, long avail_mb, long reserve_mb) {
-  if (avail_mb < 0) return "";  // no /proc/meminfo: nothing to judge by
-  const long need_mb = static_cast<long>(p.total() >> 20);
-  if (need_mb + reserve_mb <= avail_mb) return "";
-  std::ostringstream o;
-  o << "ragon-serve would need " << gb(p.total()) << " (weights " << gb(p.weights) << ", " << p.session_count
-    << " sessions x " << gb(p.per_session) << ", scratch " << gb(p.scratch);
-  if (p.kv_pool) o << ", KV page pool " << gb(p.kv_pool);
-  if (p.store) o << ", prefix KV store " << gb(p.store);
-  o << ") and keep " << reserve_mb
-    << " MB free, but only " << avail_mb << " MB of host memory is available: short by "
-    << (need_mb + reserve_mb - avail_mb) << " MB. Use fewer --sessions, a smaller --max-context, or stop what else "
-    << "holds the memory (another model server?).";
-  return o.str();
 }
 
 // P4d: what the plan needs to know about the KV page pool. `store_bytes` is the prefix KV store's arena, allocated
@@ -345,15 +289,6 @@ inline SizeChoice choose_size(const ModelConfig& c, size_t weight_bytes, size_t 
   s.sessions = sessions.value_or(1);
   s.max_context = contexts.back();
   return s;
-}
-
-// The 503 a generation request gets while the host is below the admission reserve; empty when it may run.
-inline std::string refuse_request(long avail_mb, long reserve_mb) {
-  if (avail_mb < 0 || avail_mb >= reserve_mb) return "";
-  std::ostringstream o;
-  o << "host memory low: " << avail_mb << " MB available, below the " << reserve_mb
-    << " MB this server keeps free; the request was not started (retry later)";
-  return o.str();
 }
 
 }  // namespace ragon::serve
