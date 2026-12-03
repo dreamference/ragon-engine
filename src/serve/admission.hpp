@@ -175,7 +175,7 @@ inline std::string describe_kv_pool(const MemoryPlan& p) {
 }
 
 // MemAvailable in MB from a /proc/meminfo-shaped file; -1 when it cannot be read.
-inline long mem_available_mb(const std::string& path = "/proc/meminfo") {
+inline long mem_available_mb(const std::string& path) {
   std::ifstream f(path);
   std::string key;
   long kb = 0;
@@ -187,6 +187,12 @@ inline long mem_available_mb(const std::string& path = "/proc/meminfo") {
   return -1;
 }
 
+// The host's available memory in MB, the one figure the start check, auto-size, the KV page pool and the request
+// reserve judge by: MemAvailable on Linux; on Windows the available physical memory (free, zeroed and standby pages,
+// the "Available MBytes" counter), which a GPU allocation on a unified-memory box takes as well. -1 when it cannot be
+// read (src/serve/host_memory.cpp), and then nothing is judged.
+long host_available_mb();
+
 inline std::string gb(size_t bytes) {
   char b[32];
   std::snprintf(b, sizeof b, "%.1f GB", bytes / 1e9);
@@ -195,7 +201,7 @@ inline std::string gb(size_t bytes) {
 
 // Why the plan cannot start on a host with `avail_mb` available and `reserve_mb` to keep; empty when it can.
 inline std::string refuse_start(const MemoryPlan& p, long avail_mb, long reserve_mb) {
-  if (avail_mb < 0) return "";  // no /proc/meminfo: nothing to judge by
+  if (avail_mb < 0) return "";  // nothing to judge by
   const long need_mb = static_cast<long>(p.total() >> 20);
   if (need_mb + reserve_mb <= avail_mb) return "";
   std::ostringstream o;

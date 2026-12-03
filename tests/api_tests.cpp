@@ -1135,6 +1135,10 @@ EOF
       std::remove(path.c_str());
     }
     EXPECT(mem_available_mb("/nonexistent/meminfo") == -1);
+#if defined(__linux__) || defined(_WIN32)
+    // The host this runs on has a figure to judge by, on Linux and on Windows alike.
+    EXPECT(host_available_mb() > 0);
+#endif
 
     // Auto-size (BATCHING §5.6, the owner's decision of 2026-11-04): what is not given is chosen by the same plan.
     // node-b with nothing else on the GPU (§3.5): 109,423 MiB available, weights 23.47 GB, the 16,384 MiB reserve.
