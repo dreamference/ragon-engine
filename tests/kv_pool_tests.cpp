@@ -571,6 +571,7 @@ void tail_first() {
   struct Path {
     int tails;
     bool head;
+    int frees = -1;  // the path whose leaf this one's head leaves a tail (they share a beginning)
   };
   struct World {
     std::vector<Path> paths;  // least recently used first
@@ -602,6 +603,7 @@ void tail_first() {
           p.head = false;
           w.have += 2;
           w.ev += 'H';
+          if (p.frees >= 0) ++w.paths[p.frees].tails;
           return true;
         }
       return false;
@@ -646,6 +648,12 @@ void tail_first() {
     w.idle = 2;
     w.shared = 1;
     check(run(w, 14, 100, false) && w.ev == "TPTTPTTHHHHS", "tail first: tails and parks, then heads, then shared");
+  }
+  {  // a head that goes can leave another path a tail: taken next, before that path's head (Rv2: a walk that had left
+     // the tails behind stopped short here)
+    World w;
+    w.paths = {{0, true, 1}, {0, true}};
+    check(run(w, 4, 5, false) && w.ev == "HTH", "tail first: a tail a head left behind goes before the next head");
   }
   {  // the admission's own source (class 5) only when the rest is not enough
     World w;
