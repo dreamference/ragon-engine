@@ -1,3 +1,4 @@
+#include "backend/metal/ane_plan.hpp"
 #include "backend/metal/model.hpp"
 
 #include <dispatch/dispatch.h>
@@ -319,6 +320,7 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk) {
   if (const char* v = std::getenv("RAGON_METAL_NORM_FOLD")) fold_ = std::atoi(v) != 0;
   if (const char* v = std::getenv("RAGON_METAL_LAYER_MAJOR")) layer_major_ = std::atoi(v) != 0;
   if (const char* v = std::getenv("RAGON_METAL_FLUSH")) flush_ = std::max(0, std::atoi(v));
+  if (const char* v = std::getenv("RAGON_METAL_ANE")) ane_mode_ = std::string(v) == "fail" ? 2 : std::atoi(v) != 0 ? 1 : 0;
   // Decode attention: the GQA-fused kernel by default; RAGON_METAL_ATTN_OLD=1 keeps the per-head kernel for A/B checks.
   attn_gqa_ = std::getenv("RAGON_METAL_ATTN_OLD") == nullptr;
   if (const char* v = std::getenv("RAGON_METAL_ATTN_NCH")) attn_nch_ = std::max(1, std::atoi(v));
@@ -529,7 +531,7 @@ void Model::gemv(const Lin& l, View x, View y, int T, int ldx, int ldy, bool add
       // one pass: 64x128 tiles (64x64 when N is not a multiple of 128) with the scale, add and row clip fused in
       const bool wide = l.N % 128 == 0;
       const uint32_t md = mode >= 2 ? uint32_t(mode) : add ? 1u : 0u;
-      struct { uint32_t M, N, K, T, ldy, mode; float scale; } ea = {Mp, l.N, l.K, uint32_t(T), uint32_t(ldy), md, l.scale};
+      struct { uint32_t M, N, K, T, ldy, mode; float scale; uint32_t ldw; } ea = {Mp, l.N, l.K, uint32_t(T), uint32_t(ldy), md, l.scale, l.ldw ? l.ldw : l.K};
       [e setComputePipelineState:q_->pipe(wide ? "mm_ep_64x128" : "mm_ep_64x64")];
       bind(e, {xa.empty() ? xh_ : xa, wd, y});
       [e setBytes:&ea length:sizeof(ea) atIndex:3];
@@ -932,6 +934,57 @@ void Model::attention_mm(Layer& L, int T, int pos0) {
   [q_->pre(e) dispatchThreadgroups:MTLSizeMake(D / 64, Tp / 64, H) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 
+// The ANE split applies to layer-major prefill chunks: the half weights of the layer are dense in wlay_ then.
+bool Model::ane_layer(size_t i, int T) const {
+  const Layer& L = layers_[i];
+  return ane_ne_ > 0 && T >= 512 && ane_ && ane_->has_layer(int(i)) && L.gate.dq_ready && L.up.dq_ready && L.down.dq_ready;
+}
+
+void Model::ane_setup() {
+  ane_tried_ = true;
+  std::string why;
+  ane_ = ane::Ffn::open(hidden_, C_, ane_mode_ == 2, &why);
+  if (!ane_) {
+    std::fprintf(stderr, "metal model: Neural Engine split off: %s\n", why.c_str());
+    return;
+  }
+  ane_in_ = q_->alloc(size_t(hidden_) * C_ * 2);
+  ane_out_ = q_->alloc(size_t(hidden_) * C_ * 2);
+  ane_ne_ = ane::ane_channels(ffn_, 3840, 256);
+  std::fprintf(stderr, "metal model: Neural Engine split: %d of %d intermediate channels\n", ane_ne_, ffn_);
+}
+
+void Model::ane_build(size_t i, Layer& L) {
+  q_->sync();  // the layer's dequantized weights must be written before the CPU reads them
+  const size_t F = size_t(ffn_), H = size_t(hidden_), ne = size_t(ane_ne_);
+  const uint16_t* g = wlay_.at(L.gate.dq_off).host<uint16_t>() + (F - ne) * H;
+  const uint16_t* u = wlay_.at(L.up.dq_off).host<uint16_t>() + (F - ne) * H;
+  const uint16_t* d = wlay_.at(L.down.dq_off).host<uint16_t>();
+  std::vector<uint16_t> dg(H * ne);
+  for (size_t r = 0; r < H; ++r) std::memcpy(&dg[r * ne], d + r * F + (F - ne), ne * 2);
+  std::string why;
+  if (!ane_->add_layer(int(i), int(ne), g, u, dg.data(), L.gate.scale, L.up.scale, L.down.scale, &why)) {
+    std::fprintf(stderr, "metal model: Neural Engine split off at layer %zu: %s\n", i, why.c_str());
+    ane_ne_ = 0;
+  }
+}
+
+// The slice's channels through the GPU matmuls (a failed ANE evaluation); the leading channels are done already.
+void Model::ane_tail_gpu(Layer& L, int T) {
+  const uint32_t F = uint32_t(ffn_), ne = uint32_t(ane_ne_);
+  Lin g = L.gate, u = L.up, d = L.down;
+  g.N = u.N = ne;
+  g.dq_off += size_t(F - ne) * g.K * 2;
+  u.dq_off += size_t(F - ne) * u.K * 2;
+  d.K = ne;
+  d.ldw = L.down.K;
+  d.dq_off += size_t(F - ne) * 2;
+  const size_t co = size_t(F - ne) * 4;
+  gemv(g, xn_, gb_.at(co), T, hidden_, ffn_, false);
+  gemv(u, xn_, gb_.at(co), T, hidden_, ffn_, false, 2, false);
+  gemv(d, gb_.at(co), h_, T, ffn_, hidden_, true, 0, false);
+}
+
 void Model::layer(size_t i, int T, int pos0, const Dump& dump) {
   id<MTLComputeCommandEncoder> e;
   Layer& L = layers_[i];
@@ -955,15 +1008,32 @@ void Model::layer(size_t i, int T, int pos0, const Dump& dump) {
     q_->sync();
     dump(tag + "post_norm", xn_, {T, hidden_});
   }
-  gemv(L.gate, xn_, gb_, T, hidden_, ffn_, false);
-  const bool h3 = xh_fuse_ && mm_fused(L.up, T) && mm_fused(L.down, T);
+  // The ANE takes the last ane_ne_ intermediate channels: the GPU matmuls see the leading ones (gate/up rows, down columns).
+  const bool ane = !dump && ane_layer(i, T);
+  Lin gate = L.gate, up = L.up, down = L.down;
+  if (ane) {
+    gate.N = up.N = uint32_t(ffn_ - ane_ne_);
+    down.K = uint32_t(ffn_ - ane_ne_);
+    down.ldw = L.down.K;
+    const uint32_t a[3] = {uint32_t(hidden_), uint32_t(T), uint32_t(C_)};
+    e = q_->encoder();
+    [e setComputePipelineState:q_->pipe("ane_in")];
+    bind(e, {xn_, ane_in_});
+    [e setBytes:a length:12 atIndex:2];
+    [q_->pre(e) dispatchThreads:MTLSizeMake(C_, hidden_, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+    q_->sync();  // the ANE reads the surface: the input must be complete before it starts
+    std::memcpy(ane_->in(), ane_in_.host<void>(), size_t(hidden_) * C_ * 2);
+    ane_->begin(int(i));
+  }
+  gemv(gate, xn_, gb_, T, hidden_, ffn_, false);
+  const bool h3 = xh_fuse_ && mm_fused(up, T) && mm_fused(down, T);
   if (h3) {
-    gemv(L.up, xn_, gb_, T, hidden_, ffn_, false, 3, true);  // xh2 = half(silu(gate) * up), down's A
-  } else if (mm_fused(L.up, T)) {
-    gemv(L.up, xn_, gb_, T, hidden_, ffn_, false, 2, true);  // gb = silu(gate) * up in the matmul's store
+    gemv(up, xn_, gb_, T, hidden_, ffn_, false, 3, true);  // xh2 = half(silu(gate) * up), down's A
+  } else if (mm_fused(up, T)) {
+    gemv(up, xn_, gb_, T, hidden_, ffn_, false, 2, true);  // gb = silu(gate) * up in the matmul's store
   } else {
     q_->overlap();  // up reads xn_ like gate
-    gemv(L.up, xn_, ub_, T, hidden_, ffn_, false, 0, true);
+    gemv(up, xn_, ub_, T, hidden_, ffn_, false, 0, true);
     e = q_->encoder();
     [e setComputePipelineState:q_->pipe("silu_mul")];
     bind(e, {gb_, ub_, gb_});
@@ -974,8 +1044,24 @@ void Model::layer(size_t i, int T, int pos0, const Dump& dump) {
   }
   fold_in_ = false;
   if (fold) fold_out_ = i + 1 < layers_.size() ? layers_[i + 1].in_norm : final_norm_;
-  gemv(L.down, gb_, h_, T, ffn_, hidden_, true, 0, false, h3 ? xh2_ : View{});
+  gemv(down, gb_, h_, T, ffn_, hidden_, true, 0, false, h3 ? xh2_ : View{});
   fold_out_ = View{};
+  if (ane) {
+    q_->sync();
+    if (ane_->join()) {
+      std::memcpy(ane_out_.host<void>(), ane_->out(), size_t(hidden_) * C_ * 2);
+      const uint32_t a[3] = {uint32_t(hidden_), uint32_t(T), uint32_t(C_)};
+      e = q_->encoder();
+      [e setComputePipelineState:q_->pipe("ane_add")];
+      bind(e, {ane_out_, h_});
+      [e setBytes:a length:12 atIndex:2];
+      [q_->pre(e) dispatchThreads:MTLSizeMake(T, hidden_, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+    } else {
+      std::fprintf(stderr, "metal model: the Neural Engine evaluation failed at layer %zu; the GPU takes the slice from here\n", i);
+      ane_tail_gpu(L, T);
+      ane_ne_ = 0;
+    }
+  }
   if (!feat_.empty() && feat_[i] >= 0) capture(T, pos0, i);
   if (prof_) prof[2] += q_->sync();
   if (dump) {
@@ -1121,6 +1207,8 @@ void Model::prefill(const uint32_t* ids, int P) {
         off += size_t(l->N) * l->K * 2;
       }
     pm_sync(e, 0);
+    if (ane_mode_ && !ane_tried_) ane_setup();
+    if (ane_ne_ > 0 && !ane_->has_layer(int(i))) ane_build(i, L);
     for (int c = 0; c < nc; ++c) {
       h_ = hall_.at(size_t(c) * C_ * row);
       layer(i, std::min(C_, P - c * C_), c * C_, nullptr);

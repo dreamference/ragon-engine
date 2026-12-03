@@ -938,13 +938,15 @@ template [[host_name("mm_nn_b")]] kernel void mm_nn<bfloat>(device bfloat*, devi
 struct EpArgs {
   uint M, N, K, T, ldy, mode;
   float scale;
+  uint ldw;  // W's row length: K, or the full row when the matmul takes the leading K columns of it
 };
 template <uint BM, uint BN, uint NSG>
 kernel void mm_ep(device half* A [[buffer(0)]], device half* W [[buffer(1)]], device float* y [[buffer(2)]],
                   constant EpArgs& a [[buffer(3)]], device half* yh [[buffer(4)]],
                   uint2 tg [[threadgroup_position_in_grid]]) {
   auto tA = tensor<device half, dextents<int32_t, 2>, tensor_inline>(A, dextents<int32_t, 2>(a.K, a.M));
-  auto tW = tensor<device half, dextents<int32_t, 2>, tensor_inline>(W, dextents<int32_t, 2>(a.K, a.N));
+  auto tW = tensor<device half, dextents<int32_t, 2>, tensor_inline>(W, dextents<int32_t, 2>(a.K, a.N),
+                                                                      array<int32_t, 2>{1, int(a.ldw)});
   auto tY = tensor<device float, dextents<int32_t, 2>, tensor_inline>(y, dextents<int32_t, 2>(a.N, a.T),
                                                                       array<int32_t, 2>{1, int(a.ldy)});
   constexpr auto d = matmul2d_descriptor(BM, BN, static_cast<int>(dynamic_extent), false, true, false);
@@ -2125,4 +2127,18 @@ kernel void layout_probe(device bfloat* qg [[buffer(0)]], device uint* out [[buf
     p[2] = uint(F.thread_elements()[0]);
     p[3] = uint(F.thread_elements()[1]);
   }
+}
+
+// Neural Engine slice: the post-norm rows [T][H] float -> half [H][S] channel-major (zero from row T); one thread per value.
+kernel void ane_in(device const float* x [[buffer(0)]], device half* out [[buffer(1)]], constant uint3& a [[buffer(2)]],
+                   uint2 i [[thread_position_in_grid]]) {  // a = {H, T, S}; i = (t, c)
+  if (i.x >= a.z || i.y >= a.x) return;
+  out[(ulong)i.y * a.z + i.x] = i.x < a.y ? half(clamp(x[(ulong)i.x * a.x + i.y], -65504.0f, 65504.0f)) : half(0);
+}
+
+// The slice's output half [H][S] added into the residual rows h [T][H] float.
+kernel void ane_add(device const half* y [[buffer(0)]], device float* h [[buffer(1)]], constant uint3& a [[buffer(2)]],
+                    uint2 i [[thread_position_in_grid]]) {  // a = {H, T, S}; i = (t, c)
+  if (i.x >= a.y || i.y >= a.x) return;
+  h[(ulong)i.x * a.x + i.y] += float(y[(ulong)i.y * a.z + i.x]);
 }
