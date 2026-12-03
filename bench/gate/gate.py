@@ -4,6 +4,7 @@ three repetitions, one record per load and step, a summary with every rule-7 fie
 rule (passrule.py).
 
     gate.sh --platform gb10 --build DIR [--previous RUNDIR] --out RUNDIR [--deadline HH:MM]
+    python bench/gate/gate.py --platform win2 --build DIR ... (Windows: the same driver, bench/gate/win2.json)
 
 --build is the CMake build directory holding ragon-serve. --previous is the run of the previous release; without it
 the run is a baseline (outputs and throughput "not compared", every other check enforced). The platform profile
@@ -19,8 +20,10 @@ Each repetition runs, each load on a server started for it as production starts 
   P2, P4  L2 at 8 streams with the admission reserve of the profile; the ballast takes MemAvailable under it; then
           the ballast is released and L1 runs on the same server
   P3      L2 at 16 streams, --warm, on a pool sized for 8 sessions
-MemAvailable and /proc/pressure/memory are sampled every 0.5 s (samples.jsonl) and mem_guard.sh runs beside every
-server. A finished step is not run again: re-running the same command resumes. --deadline stops before a step that
+The host's available memory and its pressure figure (bench/agentlong/hostmem.py: /proc/pressure/memory on Linux,
+the hard page faults on Windows) are sampled every 0.5 s (samples.jsonl) and mem_guard.py runs beside every server.
+Freeze watch: the longest gap between samples and between answers to /health; every step's processes are killed
+by a watchdog after twice the step's estimate. A finished step is not run again: re-running the same command resumes. --deadline stops before a step that
 cannot finish by then (exit 4, the summary says incomplete).
 
 Exit: 0 the pass rule holds, 1 it fails, 2 the run could not start, 4 incomplete.
@@ -45,15 +48,21 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+WINDOWS = sys.platform == "win32"
+# The pressure figure sampled every 0.5 s: the kernel's `full avg10` (%) on Linux; Windows has none, so the hard page
+# faults, pages read from disk per second (bench/agentlong/hostmem.py).
+PRESSURE_FIGURE = "pages input/s" if WINDOWS else "full avg10 %"
 AGENTLONG = HERE.parent / "agentlong"
 sys.path.insert(0, str(AGENTLONG))
 sys.path.insert(0, str(HERE))
 import passrule  # noqa: E402
+from hostmem import mem_now  # noqa: E402
 import run as al  # noqa: E402
 
 PROBE = {"input": [{"role": "user", "content": [{"type": "input_text", "text": "Say ok."}]}], "stream": True,
          "store": False, "max_output_tokens": 4, "reasoning": {"effort": "none"}, "temperature": 0.0}
 
+FREEZE_S = 30   # no answer from the box (the sampler) or the server (/health) for longer is a freeze
 # The time each step takes on the GB10 validate box, with margin, for --deadline (seconds).
 ESTIMATE = {"L3+L4": 4200, "L1": 600, "L2": 600, "P1": 120, "P2+P4": 1200, "P3": 720}
 
@@ -97,24 +106,6 @@ def loopback_port(port=0):
         return s.getsockname()[1]
 
 
-def mem_now():
-    m = {}
-    with open("/proc/meminfo") as f:
-        for ln in f:
-            k, v = ln.split(":")
-            m[k] = int(v.split()[0]) // 1024
-    psi = {}
-    with open("/proc/pressure/memory") as f:
-        for ln in f:
-            kind, *kv = ln.split()
-            for x in kv:
-                k, v = x.split("=")
-                psi[f"{kind}_{k}"] = float(v)
-    return {"mem_available_mb": m["MemAvailable"], "cached_mb": m.get("Cached"), "swap_free_mb": m.get("SwapFree"),
-            "full_avg10": psi.get("full_avg10"), "full_avg60": psi.get("full_avg60"),
-            "some_avg10": psi.get("some_avg10")}
-
-
 class Sampler(threading.Thread):
     """MemAvailable and memory pressure every 0.5 s, labelled with the step running."""
 
@@ -133,11 +124,13 @@ class Sampler(threading.Thread):
 
     def memory(self, label):
         rows = self.rows.get(label) or []
-        p = [r["full_avg10"] for r in rows if r["full_avg10"] is not None]
+        p = [r["pressure"] for r in rows if r.get("pressure") is not None]
         m = [r["mem_available_mb"] for r in rows]
-        return {"samples": len(rows), "pressure_full_avg10_peak": max(p) if p else None,
-                "pressure_full_avg10_mean": round(sum(p) / len(p), 2) if p else None,
+        gaps = [b["t"] - a["t"] for a, b in zip(rows, rows[1:])]
+        return {"samples": len(rows), "pressure_figure": PRESSURE_FIGURE,
+                "pressure_peak": max(p) if p else None, "pressure_mean": round(sum(p) / len(p), 2) if p else None,
                 "mem_available_mb_min": min(m) if m else None,
+                "sample_gap_max_s": round(max(gaps), 1) if gaps else None,
                 "memory_pressure": "0" if p and max(p) == 0 else ("peak %.2f mean %.2f" % (max(p), sum(p) / len(p))
                                                                    if p else None)}
 
@@ -151,14 +144,16 @@ class Server:
         self.url = f"http://127.0.0.1:{gate.port}"
         self.log = d / "server.log"
         self.guard_log = d / "guard.log"
-        self.p = self.guard = None
+        self.p = self.guard = self.health = None
 
     def start(self):
         cmd = [str(self.g.binary)] + self.args
         (self.d / "server.cmd").write_text(shlex.join(cmd) + "\n")
         self.t_spawn = time.time()
-        self.p = subprocess.Popen(cmd, stdout=open(self.log, "w"), stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
-        self.guard = subprocess.Popen(["bash", str(AGENTLONG / "mem_guard.sh"), f"pid:{self.p.pid}",
+        self.p = subprocess.Popen(cmd, stdout=open(self.log, "w"), stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                  env=self.g.server_env)
+        self.g.watch(self.p)
+        self.guard = subprocess.Popen([sys.executable, str(AGENTLONG / "mem_guard.py"), f"pid:{self.p.pid}",
                                        str(self.guard_log)], stdin=subprocess.DEVNULL)
         return self
 
@@ -168,6 +163,7 @@ class Server:
             if self.p.poll() is not None:
                 raise RuntimeError(f"ragon-serve exited {self.p.returncode} while starting; see {self.log}")
             if http_status(self.url + "/health", timeout=2) == 200:
+                self.health = Health(self.url, self.p)
                 return time.time()
             time.sleep(0.2)
         raise RuntimeError(f"ragon-serve not ready after {timeout} s")
@@ -181,6 +177,8 @@ class Server:
         return (bool(lines), lines[0] if lines else "")
 
     def stop(self):
+        if self.health:
+            self.health.stop.set()
         if self.p and self.p.poll() is None:
             self.p.send_signal(signal.SIGTERM)
             try:
@@ -198,13 +196,34 @@ class Server:
     def record(self):
         fired, line = self.guard_fired()
         return {"args": self.args, "sparse_head": self.sparse_head(), "log": str(self.log.relative_to(self.g.out)),
-                "guard_fired": fired, "guard_line": line}
+                "guard_fired": fired, "guard_line": line,
+                "health_gap_max_s": self.health.gap_max() if self.health else None,
+                "exit": self.p.poll() if self.p else None}
 
     def __enter__(self):
         return self
 
     def __exit__(self, *exc):
         self.stop()
+
+
+class Health(threading.Thread):
+    """The freeze watch: /health every second from the server's readiness on; the longest time without an answer.
+    Over FREEZE_S (30 s) the box or the server froze (passrule)."""
+
+    def __init__(self, url, p):
+        super().__init__(daemon=True)
+        self.url, self.p, self.stop, self.last, self.gap = url, p, threading.Event(), time.time(), 0.0
+        self.start()
+
+    def run(self):
+        while not self.stop.wait(1.0) and self.p.poll() is None:
+            if http_status(self.url + "/health", timeout=FREEZE_S + 5) == 200:
+                self.last = time.time()
+            self.gap = max(self.gap, time.time() - self.last)
+
+    def gap_max(self):
+        return round(self.gap, 1)
 
 
 def http_status(url, timeout=5):
@@ -290,13 +309,16 @@ class Gate:
         self.out.mkdir(parents=True, exist_ok=True)
         self.profile = json.load(open(a.profile or HERE / f"{a.platform}.json"))
         pr = self.profile
-        self.binary = Path(a.build).resolve() / "ragon-serve"
+        self.binary = Path(a.build).resolve() / ("ragon-serve.exe" if WINDOWS else "ragon-serve")
         self.port = loopback_port(a.port)
         if self.port is None:
             print(f"gate: 127.0.0.1:{a.port} is in use; pass a free --port or leave it out", file=sys.stderr)
             raise SystemExit(2)   # a setup error, as the other ones
         self.model_name = pr["served_model_name"]
-        self.snaps = {k: snapshot(pr[k]) for k in ("model", "draft", "sparse_head")}
+        # A profile's file entry may name its directory ("dir", a box without a Hugging Face cache); else the cache.
+        self.snaps = {k: Path(pr[k]["dir"]) if pr[k].get("dir") else snapshot(pr[k])
+                      for k in ("model", "draft", "sparse_head")}
+        self.estimate = dict(ESTIMATE, **pr.get("estimate", {}))
         self.serve_args = ["--model", str(self.snaps["model"]), "--served-model-name", self.model_name,
                            "--host", "127.0.0.1", "--port", str(self.port), "--draft", str(self.snaps["draft"]),
                            "--sparse-head-dir", str(self.snaps["sparse_head"])] + pr["serve_args"]
@@ -307,6 +329,35 @@ class Gate:
             d = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
             self.deadline = (d if d > now else d + datetime.timedelta(days=1)).timestamp()
         self.sampler = Sampler(self.out / "samples.jsonl")
+        # The server's environment: the profile's variables, and its PATH entries first (a Windows box's runtime DLLs).
+        self.server_env = dict(os.environ, **pr.get("env", {}))
+        if pr.get("path"):
+            self.server_env["PATH"] = os.pathsep.join(pr["path"] + [self.server_env.get("PATH", "")])
+        self.procs, self.watchdog_line = [], None
+
+    # --- the step watchdog ---
+    def watch(self, p):
+        """A process the step watchdog kills when the step overruns (servers, the ballast)."""
+        self.procs.append(p)
+        return p
+
+    def arm(self, name, est):
+        """Before each step: after twice its estimate (at least 10 min) every process of the step is killed by its
+        process id and the step records why. A hung step is a FAIL, never a retry."""
+        self.procs, self.watchdog_line = [], None
+        done, limit = threading.Event(), max(2 * est, 600)
+
+        def fire():
+            if done.wait(limit):
+                return
+            self.watchdog_line = f"{utc()} watchdog: {name} over {limit:.0f} s; killed " + ", ".join(
+                str(p.pid) for p in self.procs if p.poll() is None)
+            print(self.watchdog_line, flush=True)
+            for p in self.procs:
+                if p.poll() is None:
+                    p.kill()
+        threading.Thread(target=fire, daemon=True).start()
+        return done
 
     # --- plumbing ---
     def path(self, rep, step):
@@ -318,6 +369,7 @@ class Gate:
 
     def save(self, rep, step, rec):
         rec.update(step=step, rep=rep)
+        rec.setdefault("watchdog", self.watchdog_line)
         rec.setdefault("memory", self.sampler.memory(f"{step}#{rep}"))
         p = self.path(rep, step)
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -350,7 +402,7 @@ class Gate:
         first_id, first_body = l3_first_turn(self.a.bodies)
         q1, q2, conv_sha = long_conversation()
         self.sampler.label = f"L3#{rep}"
-        cache_before = mem_now()["cached_mb"]
+        cache_before = mem_now().get("cached_mb")
         with Server(self, d).start() as s:
             t_ready = s.wait_ready()
             t_send = time.time()
@@ -415,7 +467,8 @@ class Gate:
             cmd = [str(self.binary)] + override(self.serve_args, extra)
             t0 = time.time()
             try:
-                p = subprocess.run(cmd, capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL)
+                p = subprocess.run(cmd, capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL,
+                                   env=self.server_env)
                 rc, txt = p.returncode, p.stdout + p.stderr
             except subprocess.TimeoutExpired as e:
                 rc, txt = None, (e.stdout or b"").decode(errors="replace") if isinstance(e.stdout, bytes) else ""
@@ -440,9 +493,9 @@ class Gate:
                                     stdin=subprocess.DEVNULL)
             time.sleep(cfg["ballast_after_s"])
             blog = d / "ballast.jsonl"
-            ballast = subprocess.Popen([sys.executable, str(HERE / "ballast.py"), "--target-mb",
-                                        str(cfg["target_mb"]), "--max-seconds", "3600", "--log", str(blog)],
-                                       stdin=subprocess.DEVNULL)
+            ballast = self.watch(subprocess.Popen([sys.executable, str(HERE / "ballast.py"), "--target-mb",
+                                                   str(cfg["target_mb"]), "--max-seconds", "3600", "--log",
+                                                   str(blog)], stdin=subprocess.DEVNULL))
             # /health every second; a probe request every second once MemAvailable is under the reserve; until the
             # load has finished and at least one probe was sent (or 300 s passed without the reserve crossed).
             probes, health, t_b, crossed = [], [], time.time(), None
@@ -473,7 +526,7 @@ class Gate:
 
             self.sampler.label = f"P4#{rep}"
             t_rel = time.time()
-            ballast.send_signal(signal.SIGUSR1)
+            ballast.terminate()   # SIGTERM on Linux (it frees and logs), TerminateProcess on Windows (the OS frees)
             ballast.wait(60)
             admitted = None
             while time.time() - t_rel < 120:
@@ -506,16 +559,16 @@ class Gate:
 
     # --- the run ---
     def plan(self, rep):
-        steps = [("L3+L4", ["L3", "L4"], lambda: self.step_l3_l4(rep), ESTIMATE["L3+L4"] - 3600 + self.a.l4_idle_s),
-                 ("L1", ["L1"], lambda: self.step_load(rep, "L1", 1, False), ESTIMATE["L1"])]
+        steps = [("L3+L4", ["L3", "L4"], lambda: self.step_l3_l4(rep), self.estimate["L3+L4"] - 3600 + self.a.l4_idle_s),
+                 ("L1", ["L1"], lambda: self.step_load(rep, "L1", 1, False), self.estimate["L1"])]
         for n in passrule.STREAMS:
             for m in ("cold", "warm"):
                 st = f"L2-{n}-{m}"
                 steps.append((st, [st], lambda st=st, n=n, m=m: self.step_load(rep, st, n, m == "warm"),
-                              ESTIMATE["L2"]))
-        steps += [("P1", ["P1"], lambda: self.step_p1(rep), ESTIMATE["P1"]),
-                  ("P2+P4", ["P2", "P4"], lambda: self.step_p2_p4(rep), ESTIMATE["P2+P4"]),
-                  ("P3", ["P3"], lambda: self.step_p3(rep), ESTIMATE["P3"])]
+                              self.estimate["L2"]))
+        steps += [("P1", ["P1"], lambda: self.step_p1(rep), self.estimate["P1"]),
+                  ("P2+P4", ["P2", "P4"], lambda: self.step_p2_p4(rep), self.estimate["P2+P4"]),
+                  ("P3", ["P3"], lambda: self.step_p3(rep), self.estimate["P3"])]
         only = set(self.a.steps.split(",")) if self.a.steps else None
         return [s for s in steps if only is None or s[0] in only]
 
@@ -548,6 +601,7 @@ class Gate:
                     complete = False
                     break
                 print(f"{utc()} rep {rep} {name}", flush=True)
+                armed = self.arm(f"{name} of repetition {rep}", est)
                 try:
                     fn()
                 except Exception as e:  # noqa: BLE001 - the step's failure is recorded, the run goes on
@@ -555,6 +609,8 @@ class Gate:
                         if not self.path(rep, r).exists():
                             self.save(rep, r, {"done": False, "failure": f"{type(e).__name__}: {e}"})
                     print(f"{utc()} rep {rep} {name} failed: {e}", flush=True)
+                finally:
+                    armed.set()
             if not complete:
                 break
         if complete:
@@ -570,7 +626,7 @@ class Gate:
             return True
         if (self.out / "L1-first.json").exists():
             return True
-        if not self.time_left(self.a.reps * ESTIMATE["L1"]):
+        if not self.time_left(self.a.reps * self.estimate["L1"]):
             return False
         (self.out / "L1-first.json").write_text(json.dumps(recs, indent=1) + "\n")
         for rep in range(1, self.a.reps + 1):
@@ -605,7 +661,8 @@ class Gate:
             "repetitions": self.a.reps, "command": shlex.join(cmd), "previous": self.a.previous,
             "l4_idle_s": self.a.l4_idle_s, "l1_first_set": json.loads((self.out / "L1-first.json").read_text())
             if (self.out / "L1-first.json").exists() else None,
-            "serve_args": pr["serve_args"], "p_steps": {"p1_cases": pr["p1_cases"], "p2": pr["p2"], "p3": pr["p3"]},
+            "serve_args": pr["serve_args"], "server_env": pr.get("env", {}), "pressure_figure": PRESSURE_FIGURE,
+            "p_steps": {"p1_cases": pr["p1_cases"], "p2": pr["p2"], "p3": pr["p3"]},
             "complete": complete, "pass": ok and complete,
             "outputs_agree_with_reference": passrule.agreement(checks),
             "loads": passrule.loads(recs), "memory_pressure": mem, "checks": checks,

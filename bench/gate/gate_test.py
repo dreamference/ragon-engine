@@ -14,6 +14,9 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import ballast as b  # noqa: E402
+sys.path.insert(0, os.path.join(HERE, "..", "agentlong"))
+import hostmem  # noqa: E402
+import mem_guard  # noqa: E402
 import gate as g  # noqa: E402
 import passrule as p  # noqa: E402
 
@@ -295,7 +298,7 @@ class Ballast(unittest.TestCase):
         self.assertEqual(h.held, 0)
 
     def test_maps_and_frees_real_memory(self):
-        c = b.Chunks()
+        c = b.WinChunks() if sys.platform == "win32" else b.Chunks()
         self.assertTrue(c.add(4))
         self.assertEqual(c.mb(), 4)
         c.drop_all()
@@ -340,15 +343,62 @@ class Driver(unittest.TestCase):
         self.assertEqual(sha, LONG_CONVERSATION_SHA256)
 
     def test_profile_names_every_field(self):
-        with open(os.path.join(HERE, "gb10.json")) as f:
-            pr = json.load(f)
-        for k in ("model", "draft", "sparse_head"):
-            self.assertEqual(set(pr[k]), {"repo", "revision"})
-        self.assertIn("--no-kv-pages", pr["serve_args"])
-        self.assertIsNone(b.check_target(pr["p2"]["target_mb"]))
-        self.assertLess(pr["p2"]["target_mb"], int(pr["p2"]["server_flags"]["--admit-reserve-mb"]))
-        self.assertEqual(pr["p3"]["server_flags"]["--sessions"], "8")
-        self.assertNotIn("--sparse-head-dir", pr["serve_args"])   # the driver adds it from the snapshot
+        for name in ("gb10", "win2"):
+            with open(os.path.join(HERE, f"{name}.json")) as f:
+                pr = json.load(f)
+            for k in ("model", "draft", "sparse_head"):
+                self.assertLessEqual({"repo", "revision"}, set(pr[k]))
+                self.assertLessEqual(set(pr[k]), {"repo", "revision", "dir"})
+            self.assertIsNone(b.check_target(pr["p2"]["target_mb"]))
+            self.assertLess(pr["p2"]["target_mb"], int(pr["p2"]["server_flags"]["--admit-reserve-mb"]))
+            self.assertEqual(pr["p3"]["server_flags"]["--sessions"], "8")
+            self.assertNotIn("--sparse-head-dir", pr["serve_args"])   # the driver adds it from the snapshot
+            self.assertLessEqual(set(pr.get("estimate", {})), set(g.ESTIMATE))
+            self.assertEqual(len(pr["p1_cases"]), 2)
+
+    def test_host_memory_is_readable_here(self):
+        m = hostmem.mem_now()
+        self.assertGreater(m["mem_available_mb"], 0)
+        self.assertIn("pressure", m)
+        self.assertGreater(hostmem.mem_available_mb(), 0)
+
+
+class Freeze(unittest.TestCase):
+    def test_a_gap_over_30_s_is_a_freeze(self):
+        r = run()
+        r["P2"][0]["memory"] = {"sample_gap_max_s": 31.0}
+        r["L1"][1].setdefault("server", {})["health_gap_max_s"] = 45.0
+        self.assertEqual(failing(p.evaluate(r)), ["L1#2 no freeze (no gap over 30 s, no watchdog kill)",
+                                                  "P2#1 no freeze (no gap over 30 s, no watchdog kill)"])
+
+    def test_gaps_up_to_30_s_pass_and_old_records_are_not_judged(self):
+        r = run()
+        r["P3"][0]["memory"] = {"sample_gap_max_s": 30.0}
+        r["P3"][0].setdefault("server", {})["health_gap_max_s"] = 12.5
+        checks = p.evaluate(r)
+        self.assertEqual(failing(checks), [])
+        self.assertEqual(len([c for c in checks if "no freeze" in c["name"]]), 1)
+
+    def test_a_watchdog_kill_fails(self):
+        r = run()
+        r["P3"][2]["watchdog"] = "watchdog: P3 of repetition 3 over 6000 s; killed 4242"
+        self.assertEqual(failing(p.evaluate(r)), ["P3#3 no freeze (no gap over 30 s, no watchdog kill)"])
+
+
+class Guard(unittest.TestCase):
+    def test_linux_rule(self):
+        ok = {"mem_available_mb": 20000, "full_avg10": 0.0, "full_avg60": 0.0}
+        self.assertEqual(mem_guard.verdict(ok, 0), (None, 0))
+        self.assertIn("floor", mem_guard.verdict(dict(ok, mem_available_mb=8000), 0)[0])
+        self.assertIn("avg60", mem_guard.verdict(dict(ok, full_avg60=25.0), 0)[0])
+        self.assertEqual(mem_guard.verdict(dict(ok, full_avg10=60.0), 3), (None, 4))
+        self.assertIn("for 5 s", mem_guard.verdict(dict(ok, full_avg10=60.0), 4)[0])
+
+    def test_windows_rule_is_the_floor_on_available_or_commit_headroom(self):
+        ok = {"mem_available_mb": 20000, "committed_mb": 90000, "commit_limit_mb": 136000, "pressure": 5000.0}
+        self.assertEqual(mem_guard.verdict(ok, 0), (None, 0))   # paging is recorded, not acted on
+        self.assertTrue(mem_guard.verdict(dict(ok, mem_available_mb=8191), 0)[0].startswith("available memory 8191"))
+        self.assertTrue(mem_guard.verdict(dict(ok, committed_mb=128000), 0)[0].startswith("commit headroom 8000"))
 
 
 LONG_CONVERSATION_SHA256 = "3ff604e15118094d066350de9f708936723d42b3874855606ad8fe5aa197c14f"

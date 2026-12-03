@@ -16,7 +16,7 @@ tokens spread evenly over its decode interval).
 
 On the server, sampled every 0.5 s from /metrics (both servers export SGLang's names): running and queued
 requests, generated tokens, verify passes (tokens per step = generated / passes over the run), and the host's
-MemAvailable (/proc/meminfo; this machine's GPU memory is the host's). From ragon-serve also /spec_stats before
+MemAvailable (bench/agentlong/hostmem.py; this machine's GPU memory is the host's). From ragon-serve also /spec_stats before
 and after (draft, verify, commit seconds, batched steps).
 
 --warm makes every turn a warm follow-up, as an agent's turns are: in rounds, each stream first sends its turn's
@@ -46,6 +46,7 @@ import zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import run as al  # noqa: E402
+import hostmem  # noqa: E402
 
 GAUGES = ("sglang:num_running_reqs", "sglang:num_queue_reqs")
 COUNTERS = ("sglang:generation_tokens_total", "sglang:spec_verify_calls_total", "sglang:prompt_tokens_total",
@@ -71,12 +72,9 @@ def scrape(url):
 
 def mem_available_mb():
     try:
-        for ln in open("/proc/meminfo"):
-            if ln.startswith("MemAvailable:"):
-                return int(ln.split()[1]) // 1024
-    except OSError:
-        pass
-    return None
+        return hostmem.mem_available_mb()
+    except (OSError, RuntimeError):
+        return None
 
 
 def overlap_rates(reqs, n):

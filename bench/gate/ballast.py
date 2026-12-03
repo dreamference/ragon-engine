@@ -5,13 +5,14 @@ down to a target and holds it there until signalled.
     ballast.py --target-mb 10240 [--floor-mb 8192] [--cap-mb 65536] [--max-seconds 1800] [--log FILE]
 
 It maps anonymous memory in chunks, locks each chunk (mlock, so the kernel cannot swap it out and give the memory
-back) and writes every page. Every 0.1 s it reads MemAvailable and adds a chunk while it is above the target, or
+back; on Windows VirtualAlloc'd and VirtualLock'ed within a working-set minimum raised to match) and writes every page. Every 0.1 s it reads MemAvailable and adds a chunk while it is above the target, or
 gives one back when it falls within the margin of the floor: the server's own allocations move MemAvailable too, and
 the floor (8,192 MB, the line mem_guard.sh kills a server at) must never be crossed. A target closer to the floor
 than the margin is refused at start.
 
-It stops and frees everything on SIGTERM, SIGINT or SIGUSR1, when the process that started it exits, and after
---max-seconds. Its OOM score is the highest the kernel allows, so it is the first process the kernel kills.
+It stops and frees everything on SIGTERM or SIGINT (on Windows the driver's terminate: the OS frees it at once), when
+the process that started it exits, and after --max-seconds. On Linux its OOM score is the highest the kernel allows,
+so it is the first process the kernel kills.
 One JSON line per change goes to --log: time, MemAvailable, the MB held.
 """
 from __future__ import annotations
@@ -22,21 +23,17 @@ import json
 import os
 import signal
 import sys
+import threading
 import time
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "agentlong"))
+from hostmem import mem_available_mb  # noqa: E402
 
 MB = 1 << 20
 FLOOR_MB = 8192
 MARGIN_MB = 1024   # the ballast gives memory back when MemAvailable is within this of the floor
 CHUNK_MB = 512     # the largest step; near the target the step is the remaining distance
 SETTLE_MB = 256    # within this of the target the ballast holds still
-
-
-def mem_available_mb(path="/proc/meminfo"):
-    with open(path) as f:
-        for ln in f:
-            if ln.startswith("MemAvailable:"):
-                return int(ln.split()[1]) // 1024
-    raise RuntimeError("no MemAvailable in " + path)
 
 
 def check_target(target_mb, floor_mb=FLOOR_MB):
@@ -80,13 +77,23 @@ class Chunks:
     def mb(self):
         return sum(n for _, n in self.held)
 
+    def _map(self, size):
+        p = self.libc.mmap(None, size, self.PROT_RW, self.MAP_PRIVATE_ANON, -1, 0)
+        return None if p in (None, ctypes.c_void_p(-1).value) else p
+
+    def _lock(self, p, size):
+        return self.libc.mlock(p, size) == 0   # RLIMIT_MEMLOCK: still touched, but the kernel may swap it
+
+    def _unmap(self, p, size):
+        self.libc.munmap(p, size)
+
     def add(self, n_mb):
         size = n_mb * MB
-        p = self.libc.mmap(None, size, self.PROT_RW, self.MAP_PRIVATE_ANON, -1, 0)
-        if p in (None, ctypes.c_void_p(-1).value):
+        p = self._map(size)
+        if p is None:
             return False
-        if self.libc.mlock(p, size) != 0:
-            self.locked = False   # RLIMIT_MEMLOCK: still touched, but the kernel may swap it
+        if not self._lock(p, size):
+            self.locked = False
         ctypes.memset(p, 0x5a, size)
         self.held.append((p, n_mb))
         return True
@@ -94,14 +101,58 @@ class Chunks:
     def drop(self, n_mb):
         while n_mb > 0 and self.held:
             p, n = self.held.pop()
-            self.libc.munmap(p, n * MB)
+            self._unmap(p, n * MB)
             n_mb -= n
 
     def drop_all(self):
         self.drop(1 << 40)
 
 
-def die_with_parent():
+class WinChunks(Chunks):
+    """The same on Windows: committed with VirtualAlloc, locked with VirtualLock. A lock needs the working-set minimum
+    to cover it, so the minimum (and the maximum above it) grow with every chunk; a refused lock leaves the chunk
+    touched but pageable, as RLIMIT_MEMLOCK does on Linux."""
+    MEM_COMMIT_RESERVE, MEM_RELEASE, PAGE_RW = 0x3000, 0x8000, 0x04
+
+    def __init__(self):
+        k = self.k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.VirtualAlloc.restype = ctypes.c_void_p
+        k.VirtualAlloc.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong, ctypes.c_ulong]
+        k.VirtualFree.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong]
+        k.VirtualLock.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        k.GetCurrentProcess.restype = ctypes.c_void_p
+        k.SetProcessWorkingSetSize.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t]
+        self.held, self.locked, self.base = [], True, 64 * MB
+
+    def _ws(self):
+        n = self.base + self.mb() * MB
+        return self.k.SetProcessWorkingSetSize(self.k.GetCurrentProcess(), n + 64 * MB, n + 128 * MB)
+
+    def _map(self, size):
+        return self.k.VirtualAlloc(None, size, self.MEM_COMMIT_RESERVE, self.PAGE_RW) or None
+
+    def _lock(self, p, size):
+        self.held.append((p, size // MB))   # counted while the working set grows to cover it
+        ok = bool(self._ws()) and bool(self.k.VirtualLock(p, size))
+        self.held.pop()
+        return ok
+
+    def _unmap(self, p, size):
+        self.k.VirtualFree(p, 0, self.MEM_RELEASE)
+
+
+def die_with_parent(stop):
+    """Stops when the process that started it exits: PR_SET_PDEATHSIG on Linux, a thread waiting on it on Windows."""
+    if sys.platform == "win32":
+        k = ctypes.WinDLL("kernel32")
+        k.OpenProcess.restype = ctypes.c_void_p
+        h = k.OpenProcess(0x00100000, False, os.getppid())   # SYNCHRONIZE
+        if h:
+            def wait():
+                k.WaitForSingleObject(ctypes.c_void_p(h), 0xFFFFFFFF)
+                stop.append(1)
+            threading.Thread(target=wait, daemon=True).start()
+        return
     try:
         ctypes.CDLL(None).prctl(1, signal.SIGKILL)   # PR_SET_PDEATHSIG
     except (OSError, AttributeError):
@@ -120,17 +171,17 @@ def main(argv=None):
     if why:
         print("ballast: " + why, file=sys.stderr)
         return 2
-    die_with_parent()
+    stop = []
+    die_with_parent(stop)
     try:
         with open("/proc/self/oom_score_adj", "w") as f:
             f.write("1000")
     except OSError:
         pass
-    stop = []
-    for s in (signal.SIGTERM, signal.SIGINT, signal.SIGUSR1):
+    for s in (signal.SIGTERM, signal.SIGINT):
         signal.signal(s, lambda *_: stop.append(1))
     log = open(a.log, "a") if a.log else sys.stdout
-    ch, t0, last = Chunks(), time.time(), None
+    ch, t0, last = (WinChunks() if sys.platform == "win32" else Chunks()), time.time(), None
     try:
         while not stop and time.time() - t0 < a.max_seconds:
             avail = mem_available_mb()

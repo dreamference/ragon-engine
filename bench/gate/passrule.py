@@ -10,7 +10,8 @@ The rule, as the document writes it:
   - every greedy output equal to the previous release (L1-L4, P2, P3);
   - L1 and L2 throughput at or above the previous median minus its spread;
   - L4 time to first token within the release plan's bar (no bar yet: the number is reported);
-  - P1-P4 as the table writes them, without exception.
+  - P1-P4 as the table writes them, without exception;
+  - no step froze: no gap over 30 s in the 0.5 s samples or the server's /health, no step killed by its watchdog.
 Two checks hold with or without a previous release: the repetitions of a load give equal outputs, and every server
 the gate started loaded the sparse drafter head (production's head; a run without it is not comparable).
 A run without --previous is a baseline: the comparisons with the previous release read "not compared", every other
@@ -33,6 +34,7 @@ THROUGHPUT = {"L1": ("stream_decode_tps_mean",)}
 THROUGHPUT.update({s: ("stream_decode_tps_mean", "aggregate_e2e_tps") for s in L2})
 REPORTED = {"L3": ("cold_start_s",), "L4": ("ttft_s",)}
 P4_ADMIT_S = 10.0
+FREEZE_S = 30            # a gap without an answer from the box or the server longer than this is a freeze (R84)
 L1_SPREAD_RERUN = 0.05   # an L1 spread above 5% of its median is run once more
 
 
@@ -135,6 +137,20 @@ def evaluate(records, previous=None, reps=3):
     l4 = (mine_loads.get("L4") or {}).get("ttft_s") or {}
     add("L4 time to first token after an hour idle", None,
         f"median {l4.get('median')} s, spread {l4.get('spread')} s; no bar in the release plan, reported")
+
+    # R84, the box must not freeze: no step's sampler or /health went more than FREEZE_S without an answer, and no
+    # step had to be killed by the watchdog. Steps recorded before the freeze watch existed carry neither figure.
+    for step in STEPS:
+        for r in records.get(step) or []:
+            gaps = {"sampler": (r.get("memory") or {}).get("sample_gap_max_s"),
+                    "/health": (r.get("server") or {}).get("health_gap_max_s")}
+            if all(v is None for v in gaps.values()) and not r.get("watchdog"):
+                continue
+            frozen = [f"{k} {v} s" for k, v in gaps.items() if v is not None and v > FREEZE_S]
+            add(f"{step}#{r.get('rep')} no freeze (no gap over {FREEZE_S} s, no watchdog kill)",
+                not frozen and not r.get("watchdog"),
+                "; ".join(frozen + ([r["watchdog"]] if r.get("watchdog") else [])) or
+                ", ".join(f"{k} {v} s" for k, v in gaps.items() if v is not None))
 
     for r in records.get("P1") or []:
         for c in r.get("refusals") or []:
