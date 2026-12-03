@@ -290,6 +290,21 @@ void stamps() {
   pool.complete(2);
   pool.retire();
   expect(pool.free_pages() == 7 && pool.pending_pages() == 0, "buffer 2 frees the rest");
+
+  // Reclaim inside one host step: a release stamps the open buffer, so retire() cannot give the page back before that
+  // buffer is committed and has completed. The caller drains first (seal, wait for completion), then retires.
+  std::vector<int> c;
+  pool.ensure(c, 0, 7 * kPage, nullptr);  // takes every page
+  pool.truncate(c, 0);
+  pool.retire();
+  std::vector<int> d;
+  expect(!pool.ensure(d, 0, kPage, nullptr), "a page released in the open buffer is not reusable in the same step");
+  const uint64_t k = pool.seal();
+  pool.retire();
+  expect(pool.free_pages() == 0, "sealed but not completed: still held");
+  pool.complete(k);
+  pool.retire();
+  expect(pool.ensure(d, 0, kPage, nullptr), "after seal, completion and retire the page is reusable");
 }
 
 }  // namespace
