@@ -76,3 +76,26 @@ recorded run. The settings the GB10 profile uses:
 
 The ballast (`bench/gate/ballast.py`) locks and writes anonymous memory until MemAvailable reaches its target, gives
 memory back within 1,024 MB of the floor, and frees everything when signalled or when the driver exits.
+
+## Windows (win2-box)
+
+    python bench\gate\gate.py --platform win2 --build DIR --previous RUNDIR --out RUNDIR
+
+The profile `bench/gate/win2.json` serves the same model, drafter and sparse head from the box's own copies (each
+model's `dir`, the revision its index's SHA-256), with the HIP build's runtime directories on `PATH` and without the
+vision tower (the HIP build has none). What differs from Linux:
+
+- The counters (`bench/agentlong/hostmem.py`, through PDH): "available" is the `Available MBytes` counter (free,
+  zeroed and standby pages; a GPU allocation on the unified-memory box takes from it), next to the commit charge and
+  the commit limit, and the GPU adapters' dedicated and shared usage. Windows has no pressure-stall figure: the
+  memory pressure reported is the hard-fault rate, `Pages Input/sec` (pages read from disk to resolve faults); the
+  summary names the figure it used (`pressure_figure`).
+- The commit limit: every GPU allocation is charged to the commit as well as taken from the available memory, and an
+  allocation past the commit limit fails even with pages available (the limit is the RAM plus the page file, 136.9 GB
+  on the box's 128 GB). The guard (`bench/agentlong/mem_guard.py`) therefore applies its 8,192 MB floor to the smaller
+  of the available memory and the commit headroom; there is no pressure rule.
+- The ballast commits and locks its chunks (`VirtualAlloc` and `VirtualLock`, the working set raised to hold them),
+  so they count against both figures the way a GPU allocation does.
+- Freezes: the driver asks `/health` every second through each step and records the longest gap; a gap over 30 s, or
+  a step the step watchdog had to stop (after twice its estimate, at least 10 min), fails the step (pass rule:
+  `<step> no freeze`). The same holds on Linux.
