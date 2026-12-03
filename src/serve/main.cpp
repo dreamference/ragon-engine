@@ -1055,9 +1055,14 @@ class Scheduler {
     return on;
   }
   Running* gang_prefill() {
-    if (Running* p = arrival_prefill()) return p;
+    // A turn that holds nothing ends the hold, whichever way it returns: a hold left open by an arrival's turn would
+    // keep its old start and expire on its first turn back, one decode pass ahead of a prefill held for up to 10 s.
+    Running* arrival = arrival_prefill();
     const bool gang = fanout_gang_above_ > 0 && static_cast<int>(running_.size()) > fanout_gang_above_;
-    if (!gang && !fork_batch()) return nullptr;
+    if (arrival || (!gang && !fork_batch())) {
+      gang_holding_ = false;
+      return arrival;
+    }
     Engine& eng = *ctx_.engine;
     int live = 0;
     Running* next = nullptr;
