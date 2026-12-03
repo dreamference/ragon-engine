@@ -17,6 +17,9 @@ import ballast as b  # noqa: E402
 import gate as g  # noqa: E402
 import passrule as p  # noqa: E402
 
+sys.path.insert(0, str(g.AGENTLONG))
+import n_streams as ns  # noqa: E402
+
 TURNS = [f"t{i:02d}#0" for i in range(16)]
 
 
@@ -215,6 +218,32 @@ class PassRule(unittest.TestCase):
                     self.assertEqual(p.main([cur, "--previous", prev]), 1)
                 finally:
                     sys.stdout = so
+
+
+class DecodeRate(unittest.TestCase):
+    @staticmethod
+    def req(stream, out, decode_s, t0=100.0):
+        return {"stream": stream, "out": out, "t_first": t0 + 1.0, "t_end": t0 + 1.0 + decode_s, "ttft": 1.0,
+                "prompt": 1000, "cached": 0, "error": None}
+
+    def summary(self, reqs, n):
+        return ns.summarize(reqs, n, 60.0, [], None, None, "test", "greedy")
+
+    def test_a_stream_whose_text_arrives_in_one_burst_has_no_decode_rate(self):
+        steady = [self.req(j, 601, 20.0) for j in range(3)]
+        for burst_s in (0.0, 0.001, 0.009):
+            s = self.summary(steady + [self.req(3, 598, burst_s)], 4)
+            self.assertEqual(s["stream_decode_tps"], [30.0, 30.0, 30.0, None], burst_s)
+            self.assertEqual(s["stream_decode_tps_mean"], 30.0)
+            self.assertEqual(s["output_tokens"], 3 * 601 + 598)   # the burst's tokens still count end to end
+
+    def test_ten_milliseconds_of_decode_is_a_rate(self):
+        s = self.summary([self.req(0, 601, 20.0), self.req(1, 11, 0.010)], 2)
+        self.assertEqual(s["stream_decode_tps"], [30.0, 1000.0])
+
+    def test_a_burst_beside_other_replies_of_the_stream_still_counts(self):
+        s = self.summary([self.req(0, 601, 20.0), self.req(0, 598, 0.0, t0=200.0)], 1)
+        self.assertEqual(s["stream_decode_tps"], [round(1197 / 20.0, 2)])
 
 
 class Host:
