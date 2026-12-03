@@ -938,7 +938,8 @@ void Model::attention_mm(Layer& L, int T, int pos0) {
 // The ANE split applies to layer-major prefill chunks: the half weights of the layer are dense in wlay_ then.
 bool Model::ane_layer(size_t i, int T) const {
   const Layer& L = layers_[i];
-  return ane_ne_ > 0 && T >= 512 && ane_ && ane_->has_layer(int(i)) && L.gate.dq_ready && L.up.dq_ready && L.down.dq_ready;
+  // the program always runs C_ rows: the split pays from about two thirds of a full chunk (12 ms slice against 18 ms GPU FFN on M5 Max)
+  return ane_ne_ > 0 && 3 * T >= 2 * C_ && ane_ && ane_->has_layer(int(i)) && L.gate.dq_ready && L.up.dq_ready && L.down.dq_ready;
 }
 
 void Model::ane_setup() {
@@ -982,7 +983,7 @@ int Model::ane_calibrate(Layer& L) {
   NSString* file = [dir stringByAppendingFormat:@"/ane-share-%@-%s-%d-%d-%d.txt", [name stringByReplacingOccurrencesOfString:@" " withString:@"_"], osb, hidden_, ffn_, C_];
   if (NSString* t = [NSString stringWithContentsOfFile:file encoding:NSUTF8StringEncoding error:nil]) {
     const int v = t.intValue;
-    if (v > 0 && v < ffn_) return v;
+    if (v > 0 && ane::ane_channels(ffn_, v, 256) == v && v <= 4096) return v;  // a hand-edited or stale value must keep the matmul tiles
   }
   const size_t F = size_t(ffn_), H = size_t(hidden_);
   // the GPU's full FFN over C_ rows (output into scratch: the residual must stay untouched)
@@ -999,8 +1000,10 @@ int Model::ane_calibrate(Layer& L) {
   int best = 0;
   double best_t = gfull;  // no ANE
   std::string why;
-  for (int ne = 2048; ne <= int(F) / 2; ne += 1024) {
-    if (ane::ane_channels(ffn_, ne, 256) != ne) continue;
+  // The share stops at 4096 channels: the worst of 5 prompts has next-token KL 6e-4 at 3072, 3.0e-3 at 5120 and 1.3e-2 at
+  // 8192 against the GPU-only path (gate 3e-3), while the prefill time on M5 Pro is level from 3072 to 5120.
+  for (int ne = 2048; ne <= std::min(int(F) / 2, 4096); ne += 512) {
+    if (ane::ane_channels(ffn_, ne, 512) != ne) continue;
     std::vector<uint16_t> dg(H * size_t(ne));
     const uint16_t* d = wlay_.at(L.down.dq_off).host<uint16_t>();
     for (size_t r = 0; r < H; ++r) std::memcpy(&dg[r * size_t(ne)], d + r * F + (F - ne), size_t(ne) * 2);
@@ -1011,8 +1014,8 @@ int Model::ane_calibrate(Layer& L) {
     }
     double a = 1e30;
     for (int r = 0; r < 4; ++r) {
-      ane_->begin(scratch);
-      if (!ane_->join()) {
+      ane_->start(scratch);
+      if (!ane_->wait()) {
         a = 1e30;
         break;
       }
@@ -1105,7 +1108,7 @@ void Model::layer(size_t i, int T, int pos0, const Dump& dump) {
     [q_->pre(e) dispatchThreads:MTLSizeMake(C_, hidden_, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
     q_->sync();  // the ANE reads the surface: the input must be complete before it starts
     if (ane_copy_) std::memcpy(ane_->in(), ane_in_.host<void>(), size_t(hidden_) * C_ * 2);
-    ane_->begin(int(i));
+    ane_->start(int(i));
   }
   gemv(gate, xn_, gb_, T, hidden_, ffn_, false);
   const bool h3 = xh_fuse_ && mm_fused(up, T) && mm_fused(down, T);
@@ -1130,7 +1133,7 @@ void Model::layer(size_t i, int T, int pos0, const Dump& dump) {
   fold_out_ = View{};
   if (ane) {
     q_->sync();
-    if (ane_->join()) {
+    if (ane_->wait()) {
       if (ane_copy_) std::memcpy(ane_out_.host<void>(), ane_->out(), size_t(hidden_) * C_ * 2);
       const uint32_t a[3] = {uint32_t(hidden_), uint32_t(T), uint32_t(C_)};
       e = q_->encoder();

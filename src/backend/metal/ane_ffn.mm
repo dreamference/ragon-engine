@@ -218,7 +218,7 @@ uint16_t* Ffn::in() {
 const uint16_t* Ffn::out() const { return static_cast<const uint16_t*>(IOSurfaceGetBaseAddress(p_->out_s)); }
 double Ffn::last_ms() const { return p_->ms; }
 
-void Ffn::begin(int layer) {
+void Ffn::start(int layer) {
   {
     std::lock_guard<std::mutex> lk(p_->mu);
     p_->done = false;
@@ -227,7 +227,7 @@ void Ffn::begin(int layer) {
   p_->cv.notify_all();
 }
 
-bool Ffn::join() {
+bool Ffn::wait() {
   std::unique_lock<std::mutex> lk(p_->mu);
   p_->cv.wait(lk, [&] { return p_->done; });
   return p_->ok;
