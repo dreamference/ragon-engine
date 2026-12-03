@@ -758,8 +758,11 @@ class Engine {
   int to_drive(int s, int k) {
     Slot& sl = sl_[size_t(s)];
     const int p = sl.snap_pos[size_t(k)];
-    if (!store_ || p < kDriveMin || !sl.snap_full[size_t(k)] || sl.snap_disk[size_t(k)] || size_t(p) > sl.fed.size())
+    if (p < kDriveMin || !sl.snap_full[size_t(k)] || sl.snap_disk[size_t(k)] || size_t(p) > sl.fed.size()) return 0;
+    if (!store_) {  // memory only: the conversation is gone, and says so
+      std::fprintf(stderr, "reopen: %d tokens dropped from memory (no drive tier): a reopen reads them again\n", p);
       return 0;
+    }
     sl.snap_disk[size_t(k)] = 1;
     if (store_->has(sl.fed.data(), size_t(p))) return 0;
     ragon::StoreIo io;
@@ -1276,7 +1279,7 @@ int main(int argc, char** argv, char** envp) {
           int again = 0;
           std::thread([] {
             std::this_thread::sleep_for(std::chrono::seconds(30));
-            std::fprintf(stderr, "metal serve: the save at exit took over 30 s: stopped\n");
+            std::fprintf(stderr, "metal serve: the save at exit took over 30 s: stopped, the rest not saved\n");
             _exit(1);
           }).detach();
           sigwait(&stop_sigs, &again);
