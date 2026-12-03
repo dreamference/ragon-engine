@@ -11,6 +11,9 @@
 #include <string>
 #include <vector>
 
+#include <memory>
+
+#include "backend/metal/ane_ffn.hpp"
 #include "backend/metal/device.hpp"
 
 namespace ragon::metal {
@@ -51,6 +54,7 @@ struct Lin {
   View w, sc;
   float scale = 1.0f;
   uint32_t N = 0, K = 0;
+  uint32_t ldw = 0;  // row length of the half weight when the matmul takes the leading K columns of it (0: K)
   // layer-major prefill: the half weight already sits at wlay_ + dq_off (dequantized once for all chunks)
   bool dq_ready = false;
   size_t dq_off = 0;
@@ -319,6 +323,17 @@ class Model {
   double gtp_[3] = {0, 0, 0};  // RAGON_METAL_PROF=3: the chunked kernels apart (measurement only)
   long gtn_ = 0;
   int gdn_min_ = 64;  // chunk sizes from which the chunked recurrence runs; 0 = never
+  // Neural Engine feed-forward slice (RAGON_METAL_ANE=1, off by default; "fail" forces every compile to fail): the
+  // last ane_ne_ intermediate channels of layer-major prefill chunks run on the ANE while the GPU does the rest.
+  int ane_mode_ = 0;  // 0 off, 1 on, 2 on with the compile forced to fail
+  int ane_ne_ = 0;    // channels on the ANE (0: not set up, or given up for good)
+  bool ane_tried_ = false;
+  std::unique_ptr<ane::Ffn> ane_;
+  View ane_in_, ane_out_;
+  void ane_setup();                       // first layer-major prefill: open the client and pick the share
+  void ane_build(size_t i, Layer& L);     // layer i's int8 slice from the dequantized half weights in wlay_
+  bool ane_layer(size_t i, int T) const;  // layer i's chunk of T rows takes the split
+  void ane_tail_gpu(Layer& L, int T);     // the slice on the GPU after an ANE failure
 };
 
 }  // namespace ragon::metal
