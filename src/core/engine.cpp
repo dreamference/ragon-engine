@@ -170,6 +170,7 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : opts_(opts) {
   const int C = c.lin_conv_channels(), Vs = c.lin_value_size();
   const int kvsize = c.kv_heads * c.head_dim;
   alloc_scratch();
+  loadprof::mark("scratch");
   pos_dev_ = alloc<int>(kernels::kMaxSeqs);
   rdelta_dev_ = alloc<int>(kernels::kMaxSeqs);
   check(gpu::memset_sync(rdelta_dev_, 0, kernels::kMaxSeqs * sizeof(int)), "rope deltas");
@@ -245,6 +246,7 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : opts_(opts) {
     // holds id * PT * D. The kernels see only a larger head stride: the same values, the same results. Verify passes
     // read faster so (4 sessions at 65,536: 35.1 tok/s against 33.8 interleaved). RAGON_KV_HEAD_MAJOR=0 interleaves.
     alloc_store_arena();  // P4f: the store first, the pool from what remains
+    loadprof::mark("prefix KV store");
     kv_page_elems_ = size_t(n_full) * 2 * kvsize * PT;
     const long cap = long(opts_.sessions) * pages_per_session;
     const int pool_pages = static_cast<int>(opts_.kv_pool_pages > 0 ? std::min<long>(opts_.kv_pool_pages, cap) : cap);
@@ -262,6 +264,7 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : opts_(opts) {
                  "max_context\n",
                  kv_page_elems_ * 2.0 * pool_pages / 1e9, pool_pages, PT, kv_page_elems_ * 2 / 1e6,
                  long(pool_pages) * PT, pages_per_session);
+    loadprof::mark("KV pool");
   } else {
     // Head-major KV caches: one KV head's keys are one contiguous stream for the attention kernels.
     kernels::set_kv_layout(size_t(opts_.max_context) * c.head_dim, c.head_dim);
@@ -293,7 +296,7 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : opts_(opts) {
   }
   s_ = &sessions_[0];
   for (int i = 0; i < opts_.prefix_checkpoints; ++i) ckpt_slots_.push_back(alloc_slot());
-  loadprof::mark("kv, state, scratch");
+  loadprof::mark("sessions, checkpoints");
   if (!opts_.draft_dir.empty()) {
     load_drafters();
     loadprof::mark("drafter weights");
