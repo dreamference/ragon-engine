@@ -23,7 +23,7 @@
 namespace {
 
 using ragon::KvPool;
-constexpr int kPage = KvPool::kPageTokens;
+using ragon::KvPool128;
 constexpr uint32_t kPoison = 0xDEADDEADu;
 
 int failures = 0;
@@ -48,8 +48,10 @@ struct Command {
   std::vector<uint32_t> expect;      // Read: the tokens it must see
 };
 
+template <class Pool>
 struct Sim {
-  KvPool pool;
+  static constexpr int kPage = Pool::kPageTokens;
+  Pool pool;
   std::vector<uint32_t> mem;
   std::map<int, Session> sessions;
   std::deque<std::vector<Command>> sealed;  // committed buffers, oldest first; the front has serial next_run
@@ -109,7 +111,7 @@ struct Sim {
   bool append(int id, int n) {
     Session& s = sessions[id];
     const int from = static_cast<int>(s.tokens.size());
-    std::vector<KvPool::Copy> copies;
+    std::vector<typename Pool::Copy> copies;
     const std::vector<int> before = s.table;
     if (!pool.ensure(s.table, from, from + n, &copies)) {
       ++refused;
@@ -141,8 +143,10 @@ struct Sim {
 };
 
 // One random history. Returns the read failures it produced.
+template <class Pool>
 int history(int pages, bool epochs, unsigned seed, int ops, int* refused, int* reads) {
-  Sim sim(pages, epochs, seed);
+  constexpr int kPage = Pool::kPageTokens;
+  Sim<Pool> sim(pages, epochs, seed);
   for (int op = 0; op < ops; ++op) {
     sim.retire();
     const int kind = sim.pick(100);
@@ -225,24 +229,28 @@ int history(int pages, bool epochs, unsigned seed, int ops, int* refused, int* r
   return sim.read_failures;
 }
 
+template <class Pool>
 void stress() {
   int refused = 0, reads = 0, bad = 0;
-  for (unsigned seed = 1; seed <= 150; ++seed) bad += history(40 + seed % 60, true, seed, 1500, &refused, &reads);
+  for (unsigned seed = 1; seed <= 150; ++seed) bad += history<Pool>(40 + seed % 60, true, seed, 1500, &refused, &reads);
   expect(bad == 0, "no read ever saw a recycled or overwritten page (epoch retire)");
-  std::printf("stress: 150 histories, %d reads checked, %d appends refused for want of pages, %d bad reads\n", reads,
+  std::printf("stress (page %d): 150 histories, %d reads checked, %d appends refused for want of pages, %d bad reads\n", Pool::kPageTokens, reads,
               refused, bad);
 
   // The negative control: without serials the pool frees at the next retire(), while buffers are still queued.
   int control_bad = 0, r2 = 0, k2 = 0;
-  for (unsigned seed = 1; seed <= 30; ++seed) control_bad += history(40 + seed % 60, false, seed, 1500, &r2, &k2);
+  for (unsigned seed = 1; seed <= 30; ++seed) control_bad += history<Pool>(40 + seed % 60, false, seed, 1500, &r2, &k2);
   expect(control_bad > 0, "the check detects a pool that frees at the step boundary (negative control)");
-  std::printf("control: step-boundary retire, %d bad reads in 30 histories (must be > 0)\n", control_bad);
+  std::printf("control (page %d): step-boundary retire, %d bad reads in 30 histories (must be > 0)\n", Pool::kPageTokens,
+              control_bad);
 }
 
 // complete() is the only call a completion handler makes, from another thread: it never moves the mark back, and
 // retire() on the host sees every page whose stamp the mark has passed.
+template <class Pool>
 void completion_thread() {
-  KvPool pool(512);
+  constexpr int kPage = Pool::kPageTokens;
+  Pool pool(512);
   pool.track_buffers();
   std::vector<std::vector<int>> tables;
   uint64_t sealed = 0;
@@ -272,8 +280,10 @@ void completion_thread() {
   expect(pool.free_pages() == pool.capacity() && pool.pending_pages() == 0, "all pages free once every buffer completed");
 }
 
+template <class Pool>
 void stamps() {
-  KvPool pool(8);
+  constexpr int kPage = Pool::kPageTokens;
+  Pool pool(8);
   pool.track_buffers();
   std::vector<int> a, b;
   pool.ensure(a, 0, kPage, nullptr);
@@ -310,9 +320,12 @@ void stamps() {
 }  // namespace
 
 int main() {
-  stamps();
-  completion_thread();
-  stress();
+  stamps<KvPool>();
+  stamps<KvPool128>();
+  completion_thread<KvPool>();
+  completion_thread<KvPool128>();
+  stress<KvPool>();
+  stress<KvPool128>();
   if (failures) {
     std::printf("%d kv pool stress check(s) failed\n", failures);
     return 1;

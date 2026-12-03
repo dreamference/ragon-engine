@@ -23,19 +23,22 @@
 
 namespace ragon {
 
-class KvPool {
+// PageTokens: positions a page; 64 on GB10 (kernels::kKvPageTokens, the `KvPool` below), 128 on Metal (one page
+// tensor serves two 64-key flash blocks there: 64-token pages cost +6.3 % of 32K prefill attention on an M2 Ultra).
+template <int PageTokens>
+class KvPoolOf {
  public:
-  static constexpr int kPageTokens = 64;  // kernels::kKvPageTokens
+  static constexpr int kPageTokens = PageTokens;
   struct Copy {
     int src, dst;  // a whole page, src into dst, before the write that needed it
   };
 
   // `pages` ids, 1 .. pages - 1 usable (id 0 reserved).
-  explicit KvPool(int pages);
+  explicit KvPoolOf(int pages);
   // Copies are what-if replays of the bookkeeping (tests): the completion mark is copied by value.
-  KvPool(const KvPool& o)
+  KvPoolOf(const KvPoolOf& o)
       : refs_(o.refs_), free_(o.free_), pending_(o.pending_), tracked_(o.tracked_), open_(o.open_), done_(o.done_.load()) {}
-  KvPool& operator=(const KvPool& o) {
+  KvPoolOf& operator=(const KvPoolOf& o) {
     refs_ = o.refs_, free_ = o.free_, pending_ = o.pending_, tracked_ = o.tracked_, open_ = o.open_, done_.store(o.done_.load());
     return *this;
   }
@@ -109,5 +112,8 @@ class KvPool {
   uint64_t open_ = 1;
   std::atomic<uint64_t> done_{0};
 };
+
+using KvPool = KvPoolOf<64>;
+using KvPool128 = KvPoolOf<128>;
 
 }  // namespace ragon
