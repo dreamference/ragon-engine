@@ -205,6 +205,8 @@ int PrefixKvTree::split(int node, int at) {
   a.kind = StateKind::Middle;
   a.ring = nullptr;
   a.ring_bytes = 0;
+  a.ring_drafter = -1;
+  a.ring_from = 0;
   a.kids = {b};
   return b;
 }
@@ -670,10 +672,6 @@ bool PrefixKvTree::drop_one(uint64_t epoch, int floor) {
   v.state = nullptr;
   v.kind = StateKind::Middle;
   bytes_ -= state_bytes_;
-  if (v.ring) {  // its end rung gone, its ring can serve no reattach
-    drop_ring(victim);
-    ++drops_[kTiers - 1];
-  }
   if (v.kids.empty()) {  // T6: the leaf is trimmed back to its deepest rung in the same step (T1)
     tail_tokens_ += trim_up(victim);
     ++tail_evictions_;
