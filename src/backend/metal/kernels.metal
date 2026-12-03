@@ -544,16 +544,29 @@ kernel void rope_rows(device float* x [[buffer(0)]], device const float* cs [[bu
   p[i + a.half_rot] = x2 * c + x1 * s;
 }
 
-// k, v rows [T][KV*D] f32 -> the layer's cache [pos][KV*D] bfloat
+// Paged KV (PG): the cache is a pool of pages of kKvPage positions, each [kKvPage][KV*D] like the flat cache, and a
+// session's page table pt (buffer 7, one page id per kKvPage positions) says which page holds positions
+// [kKvPage i, kKvPage i + kKvPage). 128, not 64: one page tensor serves two 64-key flash2 blocks, and 64-token pages
+// cost +6.3 % of 32K prefill attention on an M2 Ultra (128: -1.0 %). Host side: KvPool128.
+constant constexpr uint kKvPage = 128;
+inline uint kv_row(device const uint* pt, uint pos) { return pt[pos / kKvPage] * kKvPage + pos % kKvPage; }
+
+// k, v rows [T][KV*D] f32 -> the layer's cache [pos][KV*D] bfloat (PG: the row of pos in its page)
+template <bool PG>
 kernel void kv_write(device const float* k [[buffer(0)]], device const float* v [[buffer(1)]],
                      device bfloat* kc [[buffer(2)]], device bfloat* vc [[buffer(3)]],
-                     constant uint2& a [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
-  const uint width = a.x, pos0 = a.y;
+                     constant uint2& a [[buffer(4)]], device const uint* pt [[buffer(7)]],
+                     uint2 gid [[thread_position_in_grid]]) {
+  const uint width = a.x, pos = a.y + gid.y;
   if (gid.x >= width) return;
-  const ulong src = (ulong)gid.y * width + gid.x, dst = (ulong)(pos0 + gid.y) * width + gid.x;
+  const ulong src = (ulong)gid.y * width + gid.x, dst = (ulong)(PG ? kv_row(pt, pos) : pos) * width + gid.x;
   kc[dst] = bfloat(k[src]);
   vc[dst] = bfloat(v[src]);
 }
+template [[host_name("kv_write")]] kernel void kv_write<false>(device const float*, device const float*, device bfloat*,
+                                                               device bfloat*, constant uint2&, device const uint*, uint2);
+template [[host_name("kv_write_pg")]] kernel void kv_write<true>(device const float*, device const float*, device bfloat*,
+                                                                 device bfloat*, constant uint2&, device const uint*, uint2);
 
 struct AttnArgs {
   uint H, KV, D;     // query heads, kv heads, head dim (D == 256: 8 dims a lane)
@@ -643,7 +656,8 @@ kernel void attn_combine(device const float* part [[buffer(0)]], device float* o
 // (8 dims a lane). Each simdgroup takes blocks of 4 consecutive keys (loads issued together, one max/rescale a
 // block); scores are kept in the log2 domain. Writes the same part layout as attn_partial (m in natural log units),
 // so attn_combine folds the chunks unchanged. Q8: the int8 KV cache option (int8 [pos][KV*D] with one f32 scale a
-// row and kv head, ks/vs [pos][KV]); otherwise bfloat.
+// row and kv head, ks/vs [pos][KV]); otherwise bfloat. PG: paged bfloat cache (kv_write); the host keeps chunks a
+// multiple of 4, so a block of 4 keys lies in one page and takes one table load.
 template <bool Q8>
 inline void kv_row8(device const uchar* c, device const float* cs, uint j, uint W, uint KV, uint kvh, uint off,
                     thread float* o) {
@@ -659,11 +673,12 @@ inline void kv_row8(device const uchar* c, device const float* cs, uint j, uint 
   }
 }
 
-template <uint G, bool Q8>
+template <uint G, bool Q8, bool PG>
 kernel void attn_gqa(device const float* q [[buffer(0)]], device const uchar* kc [[buffer(1)]],
                      device const uchar* vc [[buffer(2)]], device float* part [[buffer(3)]],
                      constant AttnArgs& a [[buffer(4)]], device const float* ks [[buffer(5)]],
-                     device const float* vs [[buffer(6)]], uint3 tg [[threadgroup_position_in_grid]],
+                     device const float* vs [[buffer(6)]], device const uint* pt [[buffer(7)]],
+                     uint3 tg [[threadgroup_position_in_grid]],
                      uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
   const uint c = tg.x, kvh = tg.y, t = tg.z;
   const uint last = a.pos0 + t;  // inclusive
@@ -685,8 +700,11 @@ kernel void attn_gqa(device const float* q [[buffer(0)]], device const uchar* kc
   }
   const uint W = a.KV * a.D, off = kvh * a.D + lane * 8;
   for (uint jb = j0 + sg * 4; jb < j1; jb += 32) {
+    const uint pb = PG ? pt[jb / kKvPage] * kKvPage : 0;  // the block's page, as its first row
+    uint row[4];
+    for (uint u = 0; u < 4; ++u) row[u] = PG ? pb + min(jb + u, j1 - 1) % kKvPage : min(jb + u, j1 - 1);
     float kr[4][8];
-    for (uint u = 0; u < 4; ++u) kv_row8<Q8>(kc, ks, min(jb + u, j1 - 1), W, a.KV, kvh, off, kr[u]);
+    for (uint u = 0; u < 4; ++u) kv_row8<Q8>(kc, ks, row[u], W, a.KV, kvh, off, kr[u]);
     float s[G][4];
     for (uint u = 0; u < 4; ++u)
       for (uint g = 0; g < G; ++g) {
@@ -695,7 +713,7 @@ kernel void attn_gqa(device const float* q [[buffer(0)]], device const uchar* kc
         s[g][u] = simd_sum(d);
       }
     float vr[4][8];
-    for (uint u = 0; u < 4; ++u) kv_row8<Q8>(vc, vs, min(jb + u, j1 - 1), W, a.KV, kvh, off, vr[u]);
+    for (uint u = 0; u < 4; ++u) kv_row8<Q8>(vc, vs, row[u], W, a.KV, kvh, off, vr[u]);
     const uint nv = min(4u, j1 - jb);
     for (uint g = 0; g < G; ++g) {
       float bm = s[g][0];
@@ -739,14 +757,15 @@ kernel void attn_gqa(device const float* q [[buffer(0)]], device const uchar* kc
     pr[2 + d] = A;
   }
 }
-template [[host_name("attn_gqa6")]] kernel void attn_gqa<6, false>(device const float*, device const uchar*,
-                                                                   device const uchar*, device float*,
-                                                                   constant AttnArgs&, device const float*,
-                                                                   device const float*, uint3, uint, uint);
-template [[host_name("attn_gqa6_q8")]] kernel void attn_gqa<6, true>(device const float*, device const uchar*,
-                                                                     device const uchar*, device float*,
-                                                                     constant AttnArgs&, device const float*,
-                                                                     device const float*, uint3, uint, uint);
+template [[host_name("attn_gqa6")]] kernel void attn_gqa<6, false, false>(
+    device const float*, device const uchar*, device const uchar*, device float*, constant AttnArgs&,
+    device const float*, device const float*, device const uint*, uint3, uint, uint);
+template [[host_name("attn_gqa6_pg")]] kernel void attn_gqa<6, false, true>(
+    device const float*, device const uchar*, device const uchar*, device float*, constant AttnArgs&,
+    device const float*, device const float*, device const uint*, uint3, uint, uint);
+template [[host_name("attn_gqa6_q8")]] kernel void attn_gqa<6, true, false>(
+    device const float*, device const uchar*, device const uchar*, device float*, constant AttnArgs&,
+    device const float*, device const float*, device const uint*, uint3, uint, uint);
 
 // int8 KV cache write: grid (KV, T) threadgroups of D == 256 threads; symmetric per row and kv head (absmax / 127).
 kernel void kv_write8(device const float* k [[buffer(0)]], device const float* v [[buffer(1)]],
@@ -1184,17 +1203,20 @@ template [[host_name("attn_flash6_192")]] kernel void attn_flash<6, 12, 192, 16>
 // elements 4g..4g+3 of a thread are columns c, c+1, c+32, c+33 of one row, and lanes l, l^1, l^8, l^9 hold that row's
 // columns c0..c0+7 and c0+32..c0+39 (c0 a multiple of 8 below 32): the same 16-column chunks, interleaved. The engine
 // measures the layout at start (layout_probe) and runs the variant that matches, or none.
+// PG: paged cache (kv_write): K and V are one 128-row tensor per page, built at the first block and at each page
+// start (a split chunk may start in the middle of a page), and each 64-key block is a slice of it.
 template <uint LAY> inline uint f2_col(uint e) { return LAY == 0 ? e : (e & 1u) + (e >> 1) * 32u; }
 template <uint LAY> inline uint f2_chunk(uint c) { return LAY == 0 ? c / 16 : (c % 32) / 8; }
-template <uint G, uint BC, bool SPLIT, uint LAY>
+template <uint G, uint BC, bool SPLIT, uint LAY, bool PG>
 kernel void attn_flash2(device bfloat* qg [[buffer(0)]], device bfloat* kc [[buffer(1)]],
                         device bfloat* vc [[buffer(2)]], device float* o [[buffer(3)]],
                         constant PrefAttnArgs& a [[buffer(4)]], constant uint& dbg [[buffer(5)]],
-                        constant uint2& sp [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                        constant uint2& sp [[buffer(6)]], device const uint* pt [[buffer(7)]], uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                         uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
   constexpr uint D = 256, BR = 64, NSG = 8, NG = BR * BC / (32 * NSG * 4), NCH = BC / 16;
   constexpr float TAU = 8.0f;
   static_assert(LAY == 0 || BC == 64, "the pair layout is measured for 64-key blocks");
+  static_assert(!PG || kKvPage % BC == 0, "a key block lies in one page");
   threadgroup bfloat sP[BR * BC];
   threadgroup float smx[NCH * BR];  // per column chunk row maxima, then the final per chunk row sums
   threadgroup float sa[BR];
@@ -1202,9 +1224,12 @@ kernel void attn_flash2(device bfloat* qg [[buffer(0)]], device bfloat* kc [[buf
   const uint kvh = tg.y, r0 = SPLIT ? 0 : tg.x * BR, rows = a.Tp * G, kw = (a.H / G) * D;
   auto tQ = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
       qg + (ulong)kvh * rows * D, dextents<int32_t, 2>(D, rows), array<int32_t, 2>{1, int(D)});
-  auto tK = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(kc + kvh * D, dextents<int32_t, 2>(D, a.kvp),
+  const uint jb = SPLIT ? tg.x * sp.x : 0;  // the first key
+  const ulong pg0 = PG ? (ulong)pt[jb / kKvPage] * kKvPage * kw : 0;
+  const int kext = PG ? int(kKvPage) : int(a.kvp);
+  auto tK = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(kc + pg0 + kvh * D, dextents<int32_t, 2>(D, kext),
                                                                        array<int32_t, 2>{1, int(kw)});
-  auto tV = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(vc + kvh * D, dextents<int32_t, 2>(D, a.kvp),
+  auto tV = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(vc + pg0 + kvh * D, dextents<int32_t, 2>(D, kext),
                                                                        array<int32_t, 2>{1, int(kw)});
   auto tP = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>(sP, dextents<int32_t, 2>(BC, BR),
                                                                             array<int32_t, 2>{1, int(BC)});
@@ -1239,9 +1264,17 @@ kernel void attn_flash2(device bfloat* qg [[buffer(0)]], device bfloat* kc [[buf
   const uint tfirst = r0 / G;
   const uint kend = tfirst < a.T ? a.pos0 + min((r0 + BR - 1) / G, a.T - 1) + 1 : 0;  // keys [0, kend)
   const uint nmin = tfirst < a.T ? a.pos0 + tfirst + 1 : 0;  // blocks ending at or below nmin need no mask
-  const uint jb = SPLIT ? tg.x * sp.x : 0, je = SPLIT ? min(kend, jb + sp.x) : kend;
+  const uint je = SPLIT ? min(kend, jb + sp.x) : kend;
   for (uint j0 = jb, it = 0; j0 < je; j0 += BC, ++it) {
-    auto mK = tK.slice(0, j0);
+    if (PG && j0 != jb && j0 % kKvPage == 0) {
+      const ulong pg = (ulong)pt[j0 / kKvPage] * kKvPage * kw;
+      tK = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(kc + pg + kvh * D, dextents<int32_t, 2>(D, kext),
+                                                                      array<int32_t, 2>{1, int(kw)});
+      tV = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(vc + pg + kvh * D, dextents<int32_t, 2>(D, kext),
+                                                                      array<int32_t, 2>{1, int(kw)});
+    }
+    const uint jt = PG ? j0 % kKvPage : j0;  // the block's first row in tK and tV
+    auto mK = tK.slice(0, jt);
     op1.run(mQ, mK, cS);
     const bool full = j0 + BC <= nmin;
 #pragma unroll
@@ -1293,7 +1326,7 @@ kernel void attn_flash2(device bfloat* qg [[buffer(0)]], device bfloat* kc [[buf
       for (uint16_t i = 0; i < cO.get_capacity(); ++i)
         if (cO.is_valid_element(i)) cO[i] *= sa[cO.get_multidimensional_index(i)[1]];
     }
-    auto mV = tV.slice(0, j0);
+    auto mV = tV.slice(0, jt);
     op2.run(tP, mV, cO);
   }
   // row sums: lanes, then column chunks
@@ -1338,10 +1371,14 @@ kernel void attn_flash2(device bfloat* qg [[buffer(0)]], device bfloat* kc [[buf
       o[(ulong)t * H * D + (kvh * G + r % G) * D + c] = t < a.T && s > 0.0f ? cO[i] / s : 0.0f;
     }
 }
-template [[host_name("attn_flash2_6")]] kernel void attn_flash2<6, 64, false, 0>(device bfloat*, device bfloat*, device bfloat*, device float*, constant PrefAttnArgs&, constant uint&, constant uint2&, uint2, uint, uint, uint);
-template [[host_name("attn_flash2_6s")]] kernel void attn_flash2<6, 64, true, 0>(device bfloat*, device bfloat*, device bfloat*, device float*, constant PrefAttnArgs&, constant uint&, constant uint2&, uint2, uint, uint, uint);
-template [[host_name("attn_flash2_6p")]] kernel void attn_flash2<6, 64, false, 1>(device bfloat*, device bfloat*, device bfloat*, device float*, constant PrefAttnArgs&, constant uint&, constant uint2&, uint2, uint, uint, uint);
-template [[host_name("attn_flash2_6sp")]] kernel void attn_flash2<6, 64, true, 1>(device bfloat*, device bfloat*, device bfloat*, device float*, constant PrefAttnArgs&, constant uint&, constant uint2&, uint2, uint, uint, uint);
+template [[host_name("attn_flash2_6")]] kernel void attn_flash2<6, 64, false, 0, false>(device bfloat*, device bfloat*, device bfloat*, device float*, constant PrefAttnArgs&, constant uint&, constant uint2&, device const uint*, uint2, uint, uint, uint);
+template [[host_name("attn_flash2_6_pg")]] kernel void attn_flash2<6, 64, false, 0, true>(device bfloat*, device bfloat*, device bfloat*, device float*, constant PrefAttnArgs&, constant uint&, constant uint2&, device const uint*, uint2, uint, uint, uint);
+template [[host_name("attn_flash2_6s")]] kernel void attn_flash2<6, 64, true, 0, false>(device bfloat*, device bfloat*, device bfloat*, device float*, constant PrefAttnArgs&, constant uint&, constant uint2&, device const uint*, uint2, uint, uint, uint);
+template [[host_name("attn_flash2_6s_pg")]] kernel void attn_flash2<6, 64, true, 0, true>(device bfloat*, device bfloat*, device bfloat*, device float*, constant PrefAttnArgs&, constant uint&, constant uint2&, device const uint*, uint2, uint, uint, uint);
+template [[host_name("attn_flash2_6p")]] kernel void attn_flash2<6, 64, false, 1, false>(device bfloat*, device bfloat*, device bfloat*, device float*, constant PrefAttnArgs&, constant uint&, constant uint2&, device const uint*, uint2, uint, uint, uint);
+template [[host_name("attn_flash2_6p_pg")]] kernel void attn_flash2<6, 64, false, 1, true>(device bfloat*, device bfloat*, device bfloat*, device float*, constant PrefAttnArgs&, constant uint&, constant uint2&, device const uint*, uint2, uint, uint, uint);
+template [[host_name("attn_flash2_6sp")]] kernel void attn_flash2<6, 64, true, 1, false>(device bfloat*, device bfloat*, device bfloat*, device float*, constant PrefAttnArgs&, constant uint&, constant uint2&, device const uint*, uint2, uint, uint, uint);
+template [[host_name("attn_flash2_6sp_pg")]] kernel void attn_flash2<6, 64, true, 1, true>(device bfloat*, device bfloat*, device bfloat*, device float*, constant PrefAttnArgs&, constant uint&, constant uint2&, device const uint*, uint2, uint, uint, uint);
 
 // Causal softmax over S [H][Tp][kvp] f32 -> P bfloat (masked and padded entries 0). Grid (Tp, H), 256 threads.
 kernel void softmax_causal(device const float* S [[buffer(0)]], device bfloat* P [[buffer(1)]],
