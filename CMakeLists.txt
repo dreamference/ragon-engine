@@ -122,7 +122,7 @@ if(RAGON_BACKEND STREQUAL "hip")
     add_library(ragon_tokenizer STATIC src/tokenizer/tokenizer.cpp src/tokenizer/chat_template.cpp)
     target_include_directories(ragon_tokenizer PUBLIC src)
     target_link_libraries(ragon_tokenizer PUBLIC PCRE2::8BIT ICU::uc nlohmann_json::nlohmann_json)
-    add_library(ragon_api STATIC src/serve/api.cpp src/serve/image_input.cpp)
+    add_library(ragon_api STATIC src/serve/api.cpp src/serve/image_input.cpp src/serve/host_memory.cpp)
     target_link_libraries(ragon_api PUBLIC ragon_core ragon_tokenizer JPEG::JPEG PNG::PNG WebP::webpdecoder)
     add_executable(ragon-run tools/ragon_run.cpp)
     target_link_libraries(ragon-run PRIVATE ragon_api)
@@ -241,7 +241,7 @@ target_link_libraries(ragon-tokenizer-threads-tests PRIVATE ragon_tokenizer Thre
 # The API layer without the HTTP library, so it is testable on its own.
 # Image decoding (VISION §20.3 (c)): libpng, libwebp, libjpeg-turbo from the distribution; nvJPEG opened at run time.
 pkg_check_modules(IMAGE_LIBS REQUIRED IMPORTED_TARGET libpng libwebp libjpeg)
-add_library(ragon_api STATIC src/serve/api.cpp src/serve/image_input.cpp)
+add_library(ragon_api STATIC src/serve/api.cpp src/serve/image_input.cpp src/serve/host_memory.cpp)
 target_link_libraries(ragon_api PUBLIC ragon_core ragon_tokenizer PkgConfig::IMAGE_LIBS ${CMAKE_DL_LIBS})
 
 # ragon-run: token ids or text in, tokens out; the correctness and speed harness.

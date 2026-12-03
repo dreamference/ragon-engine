@@ -1993,7 +1993,7 @@ class Handler : public proxygen::RequestHandler {
   // the reserve (serve/admission.hpp). Returns whether it did.
   bool refuse_for_memory() {
     if (ctx_.admit_reserve_mb <= 0) return false;
-    const std::string why = refuse_request(mem_available_mb(), ctx_.admit_reserve_mb);
+    const std::string why = refuse_request(host_available_mb(), ctx_.admit_reserve_mb);
     if (why.empty()) return false;
     {
       std::lock_guard<std::mutex> l(ctx_.metrics.mu);
@@ -2978,7 +2978,7 @@ int main(int argc, char** argv) try {
     const size_t scratch = as::kScratchBytes + as::kEngineFixedBytes +
                            (opts.vision ? (size_t(1100 + vision_cache_mb) << 20) + as::kVisionTowerBytes : 0) +
                            size_t(opts.lora_slots) * as::kLoraSlotPlanBytes;
-    const long avail = as::mem_available_mb();
+    const long avail = as::host_available_mb();
     const int full_context = as::model_full_context(model_dir + "/config.json");  // 0: sized from 65,536
     // With paged KV the pool takes what the rest of the plan, the prefix KV store's budget and the reserve leave, or
     // --kv-pool-mb; auto-size sizes by the same plan. Since P4c the store's arena holds DeltaNet and conv states only
