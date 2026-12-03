@@ -782,6 +782,7 @@ void Engine::reset_session() {
   s_->constraint.reset();  // structured output: a constraint belongs to one request
   s_->armed = false;
   s_->prompt_len = 0;
+  s_->prefilled = 0;
   s_->turn_start = 0;
   s_->snap_pos = -1;
   s_->dkv_lo = 0;
@@ -887,6 +888,7 @@ bool Engine::activate_session(int i, const std::string& key, bool fresh, uint64_
     s_->history.clear();
     s_->sh_dirty = true;
     s_->prompt_len = 0;
+    s_->prefilled = 0;
     s_->turn_start = 0;
     s_->snap_pos = -1;
     s_->dkv_lo = 0;
@@ -1208,6 +1210,7 @@ void Engine::kv_evict(int session) {
   s.history.clear();
   s.sh_dirty = true;
   s.prompt_len = 0;
+  s.prefilled = 0;
   s.turn_start = 0;
   s.snap_pos = -1;
   s.dkv_lo = 0;
@@ -1256,6 +1259,7 @@ void Engine::adopt_prefix(const Session& from, int n) {
   // The copied ring holds what `from`'s holds: positions [dkv_from(from), from.history.size()); the
   // truncation below keeps the part before n.
   s_->history = from.history;
+  s_->prefilled = from.prefilled;  // the truncation below keeps it inside n
   s_->sh_dirty = true;  // the sparse head's context vocabulary is rebuilt from the adopted history (BACKLOG 19)
   s_->dkv_lo = dkv_from(from);
   s_->snap_pos = -1;  // the active session's own end-of-prompt state belongs to the history it replaced
@@ -1352,6 +1356,7 @@ void Engine::truncate_history(int n) {
   // before the history shrinks (positions [dkv_from, n) stay, the ones after n are rewritten later).
   s_->dkv_lo = std::min(dkv_from(*s_), n);
   if (n < static_cast<int>(s_->history.size())) s_->history.resize(n);
+  s_->prefilled = std::min(s_->prefilled, std::max(n, 0));
   // The sparse head's context keeps the forgotten tokens' rows (a superset only costs rows) and reads the tokens
   // that replace them (BACKLOG 19).
   if (static_cast<size_t>(std::max(n, 0)) < s_->sh_synced) s_->sh_rewin = true;
@@ -2321,9 +2326,8 @@ Engine::ResumePlan Engine::plan_resume(const Session& self, const std::vector<in
   // through the rows path, and a prompt's state must be the same however it was reached.
   auto best_in = [&](const Session& s) {
     if (s.scope != scope) return Source{};
-    const int n = std::min(static_cast<int>(s.history.size()), L);
-    int lcp = 0;
-    while (lcp < n && s.history[lcp] == prompt[lcp]) ++lcp;
+    // Only KV a prefill wrote counts, as only states a prefill left (core/session_slots.hpp's lendable_prefix).
+    const int lcp = lendable_prefix(s.history, s.prefilled, prompt);
     // Past the window's start the resume needs s's ring, which only the drafter that built it can read (MULTI_DRAFTER
     // §2.3); at or before it the prefill rebuilds the ring, so any session's state serves.
     auto usable = [&](int p) {
@@ -2540,6 +2544,7 @@ Engine::PrefillCursor Engine::begin_prefill(const std::vector<int>& prompt, bool
   if (from_kv) {  // the KV of [0, kv_reuse) out of the store, the state from the store or the checkpoint store
     kv_restore(kvm, kv_reuse);
     s_->history.assign(prompt.begin(), prompt.begin() + kv_reuse);
+    s_->prefilled = kv_reuse;  // the store holds prefills' KV only
     s_->sh_dirty = true;    // the sparse head's context vocabulary is rebuilt from the new history (BACKLOG 19)
     s_->dkv_lo = kv_reuse;  // no drafter context before kv_reuse (kv_reuse <= window)
     s_->snap_pos = -1;
@@ -2945,6 +2950,7 @@ bool Engine::chunk_end(PrefillCursor& cur, const ChunkRun& run) {
     if (first < pos0 + n) draft_materialize(pos0 + n - first, first, run.cap0 + first - pos0);  // still quantized_
   }
   s_->history.insert(s_->history.end(), prompt.begin() + i, prompt.begin() + end);
+  s_->prefilled = static_cast<int>(s_->history.size());
   cur.next = end;
   if (end == snap_at) {
     copy_state(s_->snap, true);

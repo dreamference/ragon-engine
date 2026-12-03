@@ -12,6 +12,7 @@ using ragon::ForkAdmit;
 using ragon::ForkQuery;
 using ragon::key_protects;
 using ragon::kForkYieldSeconds;
+using ragon::lendable_prefix;
 using ragon::lru_slot;
 using ragon::new_session_slot;
 using ragon::protect_lift_due;
@@ -137,6 +138,19 @@ void fork_admission() {
   expect(fork_admit(mixed, 4) == std::vector<A>{A::kFork, A::kPlain}, "only the forked session's continuer yields");
 }
 
+// A resume reads a session's KV only where a prefill wrote it: a fork of a context whose reply the parent decoded
+// shares the reply's tokens, but not the parent's KV for them (bench/fork's 50K exact probe).
+void lendable() {
+  const std::vector<int> prompt = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+  const std::vector<int> decoded = {1, 2, 3, 4, 5, 6, 7, 8, 20};  // prefilled [0, 5), then 6, 7, 8, 20 decoded
+  expect(lendable_prefix(decoded, 5, prompt) == 5, "a decoded tail lends nothing, though its tokens match");
+  expect(lendable_prefix(decoded, 9, prompt) == 8, "a prefilled history lends its whole common prefix");
+  expect(lendable_prefix(decoded, 0, prompt) == 0, "a session no prefill wrote lends nothing");
+  const std::vector<int> other = {1, 2, 9};
+  expect(lendable_prefix(other, 3, prompt) == 2, "the common prefix still bounds it");
+  expect(lendable_prefix(decoded, 9, {1, 2, 3}) == 3, "and so does the prompt's length");
+}
+
 }  // namespace
 
 int main() {
@@ -146,6 +160,7 @@ int main() {
   lifting();
   thread_keys();
   fork_admission();
+  lendable();
   if (failures == 0) std::printf("session slot tests: all passed\n");
   return failures == 0 ? 0 : 1;
 }
