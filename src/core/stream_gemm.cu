@@ -179,7 +179,7 @@ __device__ __forceinline__ uint32_t word_of(const uint4& v, int i) {
 // stream and the output is added into it, y + (sum * gscale * xinv) rounded as add_inplace rounds it (no contraction).
 // DYNRED (the megakernel's spanning kernel): the warps' reduction buffer is the launch's dynamic shared memory instead
 // of a static array of this instantiation, so several instantiations in one kernel share it; the same arithmetic.
-// GROUPS (batching P1: 33 to 64 rows, a batched verify of two trees): the tokens come in GROUPS groups of NT x 8, group
+// GROUPS (the gathered launch at 33 to 64 rows): the tokens come in GROUPS groups of NT x 8, group
 // q being tokens q x NT x 8 + g + 8j. Each chunk's weights are loaded and dequantized once and multiplied into every
 // group's accumulators in turn, so the weights are still read once per launch; the groups are reduced one after the
 // other through the same buffer. A token's column takes exactly the MMAs, chunks, warps and reduction order it takes
@@ -188,18 +188,14 @@ template <int NT, int TILES, bool FP4, int PF, bool CODED, bool RESID = false, b
           int GROUPS = 1, typename Wait>
 __device__ __forceinline__ void stream_gemm_body(const __half* __restrict__ x, const float* __restrict__ xinv, int M,
                                                  const StreamProblems& pr, int K, int ksplit, float* __restrict__ part,
-                                                 int bx, int by, Wait&& wait, int tok0 = 0) {
+                                                 int bx, int by, Wait&& wait) {
   // Several matrices with the same input in one launch (q|k|v, gate|up, ...): this block's matrix.
   int pi = 0;
   while (pi + 1 < pr.count && bx >= pr.block0[pi + 1]) ++pi;
   const uint8_t* __restrict__ w = pr.w[pi];
   const float gscale = pr.gscale[pi];
   const int N = pr.N[pi];
-  // tok0 (stream_gemm_pair_kernel): this block's tokens start at row tok0 of x, xinv and y.
-  float* __restrict__ y = pr.y[pi] + static_cast<size_t>(tok0) * N;
-  x += static_cast<size_t>(tok0) * K;
-  xinv += tok0;
-  M -= tok0;
+  float* __restrict__ y = pr.y[pi];
   using Red = float[kWarps][TILES * 16][NT * 8 + 1];
   __shared__ float red_static[DYNRED ? 1 : kWarps][TILES * 16][NT * 8 + 1];
   extern __shared__ __align__(16) unsigned char mk_dyn_smem[];
@@ -372,34 +368,12 @@ struct PdlBegin {
   __device__ __forceinline__ void operator()() const { pdl_begin(); }
 };
 
-template <int NT, int TILES, bool FP4, int PF, bool CODED = false, int GROUPS = 1>
+template <int NT, int TILES, bool FP4, int PF, bool CODED = false>
 __global__ void __launch_bounds__(kWarps * 32)
     stream_gemm_kernel(const __half* __restrict__ x, const float* __restrict__ xinv, int M, StreamProblems pr, int K,
                        int ksplit, float* __restrict__ part) {
-  stream_gemm_body<NT, TILES, FP4, PF, CODED, false, false, false, GROUPS>(x, xinv, M, pr, K, ksplit, part, blockIdx.x,
+  stream_gemm_body<NT, TILES, FP4, PF, CODED>(x, xinv, M, pr, K, ksplit, part, blockIdx.x,
                                                                            blockIdx.y, PdlBegin{});
-}
-
-// 33 to 64 rows (batching P1b): two blocks per tile, each the one-group body on its half of the tokens (tok0 0 or
-// NT x 8), the two neighbouring blocks (b & 1) so that the second read of a weight chunk is an L2 hit. Four tiles
-// per block: every block reads the whole of x for its rows, M / (4 x TILES) activation bytes per weight byte from L2,
-// and past 32 rows that traffic, not DRAM or the MMAs, capped the two-group launch (8 bytes per weight byte at 64
-// rows; four tiles over 32 tokens are 2). Four tiles' warp-reduction buffer passes the 48 KB of static shared
-// memory, so it is the launch's dynamic one (DYNRED). Each element's arithmetic is the one-group body's, so the bits
-// are the same.
-template <int NT, int TILES>
-constexpr size_t pair_red_bytes() {
-  return size_t(kWarps) * TILES * 16 * (NT * 8 + 1) * sizeof(float);
-}
-
-template <int NT, int TILES, bool FP4, int PF, bool CODED = false>
-__global__ void __launch_bounds__(kWarps * 32)
-    stream_gemm_pair_kernel(const __half* __restrict__ x, const float* __restrict__ xinv, int M, StreamProblems pr,
-                            int K) {
-  constexpr bool dyn = pair_red_bytes<NT, TILES>() > 48 * 1024;
-  const int b = blockIdx.x;
-  stream_gemm_body<NT, TILES, FP4, PF, CODED, false, dyn, false, 1>(x, xinv, M, pr, K, 1, nullptr, b >> 1, 0,
-                                                                     PdlBegin{}, (b & 1) * NT * 8);
 }
 
 template <int NT, int GROUPS = 1>
@@ -408,6 +382,245 @@ __global__ void __launch_bounds__(kWarps * 32)
                               int K) {
   stream_gemm_body<NT, 2, true, 2, false, false, false, true, GROUPS>(x, xinv, M, pr, K, 1, nullptr, blockIdx.x, 0,
                                                                       PdlBegin{});
+}
+
+// 33 to 64 rows (the batched verify of up to four 16-row trees): one block per 128 weight rows (eight tiles, one per
+// compute warp) and every token of the pass, so each weight byte is read from DRAM once, dequantized once and
+// multiplied into all the tokens, and x is read from L2 once per 128 rows instead of once per 64 rows and token half.
+// Each compute warp loads its own tile's weights straight into registers, PF chunks ahead; a ninth warp copies each
+// K chunk's x rows into a ring of shared-memory stages (16-byte async copies, mbarrier-counted), which the eight
+// warps read. Weights through shared memory (bulk copies or 16-byte async copies) stopped near 210 GB/s on GB10
+// whatever the stage count; plain register loads reach 241 GB/s there, and this kernel 211-219 GB/s at 48-64 rows.
+// Same bits as stream_gemm_body: an output's sum there is warp w's chunks w, w + 8, ... accumulated by the MMA in
+// that order, then the eight warps' sums added 0 + s0 + s1 + ... + s7. Here one warp owns the output and walks the
+// chunks in that order (w-major), adding each finished s_w to the running total, with the same MMA operands (the
+// lane's fragment of the tiled weight block, the same 32 K values of x) and the same epilogue.
+// The x rows sit 288 bytes apart, each as two 128-byte halves at 0 and 144, so the warp's 16-byte reads of the
+// fragments of eight tokens and four K slices hit 32 different banks.
+constexpr int kSg64XRow = 288, kSg64Codes = 64;
+
+template <int FMT>  // 0: FP8, 1: raw NVFP4, 2: coded NVFP4 (6-bit scale codes)
+struct Sg64Fmt {
+  static constexpr int kBlk = FMT == 0 ? kTileBytesFp8 : FMT == 1 ? kTileBytesFp4 : kValueBytesFp4;
+};
+
+template <int NT, int STAGES>
+struct Sg64Layout {
+  static constexpr int kTiles = kWarps;  // one 16-row tile per compute warp
+  static constexpr int kStage = NT * 8 * kSg64XRow;  // a stage is one K chunk of x
+  static constexpr size_t kRing = size_t(STAGES) * kStage;
+  static constexpr size_t kBytes = kRing + 2 * STAGES * sizeof(uint64_t) + 4 * kSg64Codes;
+};
+
+__device__ __forceinline__ uint32_t sg64_smem(const void* p) {
+  return static_cast<uint32_t>(__cvta_generic_to_shared(p));
+}
+__device__ __forceinline__ void sg64_bar_init(uint32_t bar, int count) {
+  asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(bar), "r"(count) : "memory");
+}
+__device__ __forceinline__ void sg64_arrive(uint32_t bar) {
+  asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(bar) : "memory");
+}
+__device__ __forceinline__ void sg64_wait(uint32_t bar, int parity) {
+  asm volatile(
+      "{\n\t.reg .pred P1;\n\tSG64_WAIT:\n\t"
+      "mbarrier.try_wait.parity.shared::cta.b64 P1, [%0], %1;\n\t"
+      "@P1 bra SG64_DONE;\n\tbra SG64_WAIT;\n\tSG64_DONE:\n\t}" ::"r"(bar),
+      "r"(parity)
+      : "memory");
+}
+// The K chunk of the block's i-th step, w-major: warp slot w's chunks w, w + 8, ... in turn, w = 0 .. 7.
+__device__ __forceinline__ int sg64_chunk(int i, int chunks) {
+  const int q = chunks / kWarps, r = chunks % kWarps;
+  int v = 0;
+  while (v < kWarps && i >= q + (v < r)) i -= q + (v < r), ++v;
+  return v + kWarps * i;
+}
+
+// A compute warp's weights for one K chunk of its tile: the lane's 16 (FP8: 32) value bytes of rows g and g + 8 and
+// their scales, loaded as stream_gemm_body loads them.
+template <int FMT>
+struct Sg64Regs {
+  uint4 v[2][FMT == 0 ? 2 : 1];
+  uint32_t sc[2];  // raw NVFP4: the two E4M3 scale pairs; coded: the low-byte word and the high-nibble byte
+};
+
+template <int NT, int FMT, int STAGES, int PF>
+__global__ void __launch_bounds__((kWarps + 1) * 32, 1)
+    stream_gemm64_kernel(const __half* __restrict__ x, const float* __restrict__ xinv, int M, StreamProblems pr,
+                         int K) {
+  using L = Sg64Layout<NT, STAGES>;
+  using F = Sg64Fmt<FMT>;
+  constexpr bool FP4 = FMT != 0;
+  extern __shared__ __align__(128) unsigned char sm[];
+  uint64_t* bars = reinterpret_cast<uint64_t*>(sm + L::kRing);  // full[STAGES], then empty[STAGES]
+  uint8_t* tab = reinterpret_cast<uint8_t*>(bars + 2 * STAGES);
+  const uint32_t ring = sg64_smem(sm), full0 = sg64_smem(bars), empty0 = full0 + 8 * STAGES;
+  const int chunks = K / kChunk, total = pr.block0[pr.count - 1] + (pr.N[pr.count - 1] + L::kTiles * 16 - 1) / (L::kTiles * 16);
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+  // Block tb's matrix and first row; the blocks of the grid take tb = blockIdx.x, + gridDim.x, ...
+  auto locate = [&](int tb, int& pi, int& row0) {
+    pi = 0;
+    while (pi + 1 < pr.count && tb >= pr.block0[pi + 1]) ++pi;
+    row0 = (tb - pr.block0[pi]) * L::kTiles * 16;
+  };
+
+  if (threadIdx.x == 0) {
+    // full: the copy warp's 32 lanes' cp.async arrivals; empty: the eight compute warps.
+    for (int s = 0; s < STAGES; ++s) sg64_bar_init(full0 + 8 * s, 32), sg64_bar_init(empty0 + 8 * s, kWarps);
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+  }
+  if constexpr (FMT == 2)
+    for (int e = threadIdx.x; e < pr.count * kSg64Codes; e += blockDim.x) tab[e] = pr.table[e / kSg64Codes][e % kSg64Codes];
+  __syncthreads();
+
+  if (warp == kWarps) {  // the copy warp: x of every K chunk of every block of this grid slot, in the warps' order
+    pdl_begin();
+    int i = 0;
+    for (int tb = blockIdx.x; tb < total; tb += gridDim.x)
+      for (int k = 0; k < chunks; ++k, ++i) {
+        const int s = i % STAGES, c = sg64_chunk(k, chunks);
+        if (i >= STAGES) sg64_wait(empty0 + 8 * s, (i / STAGES - 1) & 1);
+        const uint32_t st = ring + s * L::kStage;
+        // 16 bytes a lane: piece p of row n to n x 288 + (p / 8) x 144 + (p % 8) x 16; each lane's arrive fires when
+        // its pieces have landed.
+        for (int e = lane; e < M * 16; e += 32) {
+          const int n = e >> 4, p = e & 15;
+          asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(st + n * kSg64XRow + (p >> 3) * 144 + (p & 7) * 16),
+                       "l"(x + static_cast<size_t>(n) * K + c * kChunk + p * 8)
+                       : "memory");
+        }
+        asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(full0 + 8 * s) : "memory");
+      }
+    return;
+  }
+
+  // Compute warp `warp`: tile `warp` of each block. Its weights stream straight into registers, PF chunks ahead in
+  // the order they are used, across block boundaries (plain loads held 241 GB/s here; the async copies to shared
+  // memory about 210).
+  int ltb = blockIdx.x, lk = 0;  // the next chunk to load
+  auto load = [&](Sg64Regs<FMT>& r) {
+    if (ltb >= total) return;
+    int pi, row0;
+    locate(ltb, pi, row0);
+    const uint8_t* __restrict__ w = pr.w[pi];
+    const int N = pr.N[pi];
+    const size_t blk = static_cast<size_t>(min((row0 >> 4) + warp, N / 16 - 1)) * chunks + sg64_chunk(lk, chunks);
+    const uint8_t* base = w + blk * F::kBlk;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      if constexpr (FP4) {
+        const uint8_t* q = base + ((h * 8 + g) * 4 + t) * 16;
+        asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];"
+                     : "=r"(r.v[h][0].x), "=r"(r.v[h][0].y), "=r"(r.v[h][0].z), "=r"(r.v[h][0].w)
+                     : "l"(q));
+        if constexpr (FMT == 1) r.sc[h] = *reinterpret_cast<const uint16_t*>(base + 1024 + ((h * 8 + g) * 4 + t) * 2);
+      } else {
+#pragma unroll
+        for (int q = 0; q < 2; ++q) {
+          const uint8_t* a = base + (((h * 2 + q) * 8 + g) * 4 + t) * 16;
+          asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];"
+                       : "=r"(r.v[h][q].x), "=r"(r.v[h][q].y), "=r"(r.v[h][q].z), "=r"(r.v[h][q].w)
+                       : "l"(a));
+        }
+      }
+    }
+    if constexpr (FMT == 2) {
+      const uint8_t* codes = w + static_cast<size_t>(N / 16) * chunks * kValueBytesFp4 + blk * kCodeBytesFp4;
+      const int L4 = g * 4 + t;
+      r.sc[0] = *reinterpret_cast<const uint16_t*>(codes + 2 * L4);
+      r.sc[1] = codes[64 + L4];
+    }
+    if (++lk == chunks) lk = 0, ltb += gridDim.x;
+  };
+  Sg64Regs<FMT> buf[PF + 1];  // buf[0]: the chunk being computed; buf[1..PF]: in flight
+#pragma unroll
+  for (int p = 0; p < PF; ++p) load(buf[p]);  // the weights are immutable: before the wait (PDL, launch.cuh)
+  pdl_begin();
+  int i = 0;
+  for (int tb = blockIdx.x; tb < total; tb += gridDim.x) {
+    int pi, row0;
+    locate(tb, pi, row0);
+    const uint8_t* tabp = tab + pi * kSg64Codes;
+    (void)tabp;
+    float acc[NT][4], fin[NT][4];
+#pragma unroll
+    for (int j = 0; j < NT; ++j) fin[j][0] = fin[j][1] = fin[j][2] = fin[j][3] = 0.f;
+    for (int v = 0; v < kWarps; ++v) {
+#pragma unroll
+      for (int j = 0; j < NT; ++j) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.f;
+      for (int c = v; c < chunks; c += kWarps, ++i) {
+        load(buf[PF]);
+        const Sg64Regs<FMT>& cur = buf[0];
+        uint32_t sc_h2[2][2];
+        if constexpr (FP4) {
+#pragma unroll
+          for (int h = 0; h < 2; ++h) {
+            uint32_t pair = cur.sc[h];
+            if constexpr (FMT == 2) {  // the two codes -> the two E4M3 scale bytes, exactly the raw blob's
+              const uint32_t f = ((cur.sc[0] >> (8 * h)) & 0xffu) | (((cur.sc[1] >> (4 * h)) & 0xfu) << 8);
+              pair = uint32_t(tabp[f & 63u]) | (uint32_t(tabp[(f >> 6) & 63u]) << 8);
+            }
+            const uint32_t s2 = e4m3x2_to_h2(pair);  // low half: first 16 values, high: next 16
+            sc_h2[h][0] = (s2 & 0xffffu) | (s2 << 16);
+            sc_h2[h][1] = (s2 >> 16) | (s2 & 0xffff0000u);
+          }
+        }
+        const int s = i % STAGES;
+        sg64_wait(full0 + 8 * s, (i / STAGES) & 1);
+        // Plain loads (not asm): ordered after the wait's memory clobber, free to be scheduled among the MMAs.
+        const unsigned char* xs = sm + s * L::kStage;
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+          uint4 xw[NT];  // x words 4q .. 4q + 3 of tokens g + 8j: steps 2q and 2q + 1
+#pragma unroll
+          for (int j = 0; j < NT; ++j)
+            xw[j] = *reinterpret_cast<const uint4*>(xs + (8 * j + g) * kSg64XRow + (t >> 1) * 144 + (t & 1) * 64 + q * 16);
+#pragma unroll
+          for (int ss = 0; ss < 2; ++ss) {
+            const int sp = 2 * q + ss;
+            uint32_t a[2][2];
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+              if constexpr (FP4) {
+                const uint32_t word = word_of(cur.v[h][0], sp >> 1);
+                const uint32_t bytes = word >> (16 * (sp & 1));
+                const uint32_t scale = sc_h2[h][sp >> 2];
+                a[h][0] = hmul2(e2m1x2_to_h2(bytes & 0xffu), scale);
+                a[h][1] = hmul2(e2m1x2_to_h2((bytes >> 8) & 0xffu), scale);
+              } else {
+                const uint32_t word = word_of(cur.v[h][sp >> 2], sp & 3);
+                a[h][0] = e4m3x2_to_h2(word & 0xffffu);
+                a[h][1] = e4m3x2_to_h2(word >> 16);
+              }
+            }
+#pragma unroll
+            for (int j = 0; j < NT; ++j)
+              mma16816(acc[j], a[0][0], a[1][0], a[0][1], a[1][1], ss ? xw[j].z : xw[j].x, ss ? xw[j].w : xw[j].y);
+          }
+        }
+        __syncwarp();
+        if (lane == 0) sg64_arrive(empty0 + 8 * s);
+#pragma unroll
+        for (int p = 0; p < PF; ++p) buf[p] = buf[p + 1];
+      }
+#pragma unroll
+      for (int j = 0; j < NT; ++j)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) fin[j][e] += acc[j][e];  // stream_gemm_body's reduction: 0 + s0 + ... + s7
+    }
+    // Straight from the registers: eight lanes store eight consecutive rows of a token, one full 32-byte sector.
+    const int N = pr.N[pi];
+    const float gscale = pr.gscale[pi];
+    float* __restrict__ y = pr.y[pi];
+#pragma unroll
+    for (int j = 0; j < NT; ++j)
+#pragma unroll
+      for (int e = 0; e < 4; ++e) {
+        const int n = 8 * j + 2 * t + (e & 1), r = row0 + warp * 16 + g + 8 * (e >> 1);
+        if (n < M && r < N) y[static_cast<size_t>(n) * N + r] = fin[j][e] * gscale * xinv[n];
+      }
+  }
 }
 
 // The split-K partial sums, added in split order.
@@ -633,7 +846,7 @@ float* split_buffer(size_t floats) {
   return buf;
 }
 
-template <int NT, int TILES, bool FP4, int PF, bool CODED, int GROUPS = 1, bool PAIR = false>
+template <int NT, int TILES, bool FP4, int PF, bool CODED>
 void launch(const __half* x, const float* xinv, int M, const StreamTarget* t, int n, int K, cudaStream_t s) {
   StreamProblems pr{};
   int blocks = 0;
@@ -647,22 +860,10 @@ void launch(const __half* x, const float* xinv, int M, const StreamTarget* t, in
     blocks += (t[i].N + TILES * 16 - 1) / (TILES * 16);
   }
   pr.count = n;
-  if constexpr (PAIR) {
-    constexpr size_t red = pair_red_bytes<NT, TILES>();
-    constexpr size_t smem = red > 48 * 1024 ? red : 0;
-    if constexpr (smem > 0) {
-      static const cudaError_t set = cudaFuncSetAttribute(stream_gemm_pair_kernel<NT, TILES, FP4, PF, CODED>,
-                                                          cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem));
-      if (set != cudaSuccess) throw std::runtime_error(std::string("stream_gemm pair: ") + cudaGetErrorString(set));
-    }
-    launch_kernel("stream_gemm pair", stream_gemm_pair_kernel<NT, TILES, FP4, PF, CODED>, dim3(2 * blocks),
-                  dim3(kWarps * 32), smem, s, x, xinv, M, pr, K);
-    return;
-  }
   const int ksplit = n == 1 ? choose_ksplit(blocks, K) : 1;
   float* part = ksplit > 1 ? split_buffer(size_t(ksplit) * M * t[0].N) : nullptr;
   const dim3 grid(blocks, ksplit);
-  launch_kernel("stream_gemm", stream_gemm_kernel<NT, TILES, FP4, PF, CODED, GROUPS>, grid, dim3(kWarps * 32), 0, s, x, xinv,
+  launch_kernel("stream_gemm", stream_gemm_kernel<NT, TILES, FP4, PF, CODED>, grid, dim3(kWarps * 32), 0, s, x, xinv,
                 M, pr, K, ksplit, part);
   if (ksplit > 1)
     launch_kernel("stream_gemm split", split_reduce_kernel, dim3((M * t[0].N + 255) / 256), dim3(256), 0, s, part, ksplit,
@@ -696,19 +897,14 @@ bool nt3_on() {
   return on;
 }
 
-bool sg64_pair_on() {
-  static const bool on = sg_env("RAGON_SG64", 1) != 0;
-  return on;
-}
-
-template <int NT, bool FP4, int PF, bool CODED, int GROUPS = 1>
+template <int NT, bool FP4, int PF, bool CODED>
 void launch_t(int tiles, const __half* x, const float* xinv, int M, const StreamTarget* t, int n, int K, cudaStream_t s) {
-  if (tiles == 1) launch<NT, 1, FP4, PF, CODED, GROUPS>(x, xinv, M, t, n, K, s);
-  else if (tiles == 2 || NT >= 3 || GROUPS > 1) launch<NT, 2, FP4, PF, CODED, GROUPS>(x, xinv, M, t, n, K, s);  // no room
-  else launch<NT, (NT >= 3 || GROUPS > 1 ? 2 : 4), FP4, PF, CODED, GROUPS>(x, xinv, M, t, n, K, s);
+  if (tiles == 1) launch<NT, 1, FP4, PF, CODED>(x, xinv, M, t, n, K, s);
+  else if (tiles == 2 || NT >= 3) launch<NT, 2, FP4, PF, CODED>(x, xinv, M, t, n, K, s);  // no room
+  else launch<NT, (NT >= 3 ? 2 : 4), FP4, PF, CODED>(x, xinv, M, t, n, K, s);
 }
 
-template <int NT, bool FP4, int GROUPS = 1>
+template <int NT, bool FP4>
 void launch_k(int tiles, const __half* x, const float* xinv, int M, const StreamTarget* t, int n, int K, cudaStream_t s) {
   static const int pf = sg_env("RAGON_SG_PF", kInFlight);
   const bool coded = FP4 && t[0].wscale != nullptr;  // dispatch keeps a launch's matrices of one kind
@@ -716,39 +912,60 @@ void launch_k(int tiles, const __half* x, const float* xinv, int M, const Stream
   // arithmetic in the same order, only more weight chunks in flight per warp.
   if (coded) {
     if constexpr (FP4) {
-      if (pf == 4) launch_t<NT, FP4, 4, true, GROUPS>(tiles, x, xinv, M, t, n, K, s);
-      else if (pf == 3) launch_t<NT, FP4, 3, true, GROUPS>(tiles, x, xinv, M, t, n, K, s);
-      else if (pf == 2) launch_t<NT, FP4, 2, true, GROUPS>(tiles, x, xinv, M, t, n, K, s);
-      else launch_t<NT, FP4, 1, true, GROUPS>(tiles, x, xinv, M, t, n, K, s);
+      if (pf == 4) launch_t<NT, FP4, 4, true>(tiles, x, xinv, M, t, n, K, s);
+      else if (pf == 3) launch_t<NT, FP4, 3, true>(tiles, x, xinv, M, t, n, K, s);
+      else if (pf == 2) launch_t<NT, FP4, 2, true>(tiles, x, xinv, M, t, n, K, s);
+      else launch_t<NT, FP4, 1, true>(tiles, x, xinv, M, t, n, K, s);
     }
   } else if (pf == 4) {
-    launch_t<NT, FP4, 4, false, GROUPS>(tiles, x, xinv, M, t, n, K, s);
+    launch_t<NT, FP4, 4, false>(tiles, x, xinv, M, t, n, K, s);
   } else if (pf == 3) {
-    launch_t<NT, FP4, 3, false, GROUPS>(tiles, x, xinv, M, t, n, K, s);
+    launch_t<NT, FP4, 3, false>(tiles, x, xinv, M, t, n, K, s);
   } else if (pf == 2) {
-    launch_t<NT, FP4, 2, false, GROUPS>(tiles, x, xinv, M, t, n, K, s);
+    launch_t<NT, FP4, 2, false>(tiles, x, xinv, M, t, n, K, s);
   } else {
-    launch_t<NT, FP4, 1, false, GROUPS>(tiles, x, xinv, M, t, n, K, s);
+    launch_t<NT, FP4, 1, false>(tiles, x, xinv, M, t, n, K, s);
   }
 }
 
-// 33 to 64 rows: the pair launch, four tiles, one chunk in flight per warp (B64 measured 2026-11-08 with
-// ragon-stream-tests --bench-groups: the step's GEMMs at M = 64 90 ms, two groups 102-104 ms; at M = 48 83 against
-// 88 ms; two chunks in flight 95-97 ms at 64). RAGON_SG64=0 (experiment) brings back the two groups (P1),
-// RAGON_SG64_PF=2 two chunks in flight.
+// 33 to 64 rows: stream_gemm64_kernel, NT token groups of eight (M <= 8 NT), four x stages (18 KB each at 64 rows),
+// three weight chunks in flight per warp, one persistent block per SM (the step's GEMMs at 64 rows: 81-82 ms against
+// 94 ms for the two-blocks-per-tile launch it replaces).
+template <int NT, int FMT, int STAGES, int PF>
+void launch64(const __half* x, const float* xinv, int M, const StreamTarget* t, int n, int K, cudaStream_t s) {
+  using L = Sg64Layout<NT, STAGES>;
+  StreamProblems pr{};
+  int blocks = 0;
+  for (int i = 0; i < n; ++i) {
+    pr.w[i] = t[i].w;
+    pr.gscale[i] = t[i].scale;
+    pr.y[i] = t[i].y;
+    pr.N[i] = t[i].N;
+    pr.table[i] = t[i].wscale;
+    pr.block0[i] = blocks;
+    blocks += (t[i].N + L::kTiles * 16 - 1) / (L::kTiles * 16);
+  }
+  pr.count = n;
+  static const cudaError_t set = cudaFuncSetAttribute(stream_gemm64_kernel<NT, FMT, STAGES, PF>,
+                                                      cudaFuncAttributeMaxDynamicSharedMemorySize, int(L::kBytes));
+  if (set != cudaSuccess) throw std::runtime_error(std::string("stream_gemm64: ") + cudaGetErrorString(set));
+  static const int sms = [] {
+    int d = 0, n = 0;
+    cudaGetDevice(&d);
+    cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, d);
+    return n;
+  }();
+  launch_kernel("stream_gemm64", stream_gemm64_kernel<NT, FMT, STAGES, PF>, dim3(std::min(blocks, sms)), dim3((kWarps + 1) * 32),
+                L::kBytes, s, x, xinv, M, pr, K);
+}
+
 template <int NT, bool FP4>
-void launch_pair(const __half* x, const float* xinv, int M, const StreamTarget* t, int n, int K, cudaStream_t s) {
-  static const int pf = sg_env("RAGON_SG64_PF", 1);
-  const bool coded = FP4 && t[0].wscale != nullptr;
-  if (coded) {
-    if constexpr (FP4) {
-      if (pf == 2) launch<NT, 4, FP4, 2, true, 1, true>(x, xinv, M, t, n, K, s);
-      else launch<NT, 4, FP4, 1, true, 1, true>(x, xinv, M, t, n, K, s);
-    }
-  } else if (pf == 2) {
-    launch<NT, 4, FP4, 2, false, 1, true>(x, xinv, M, t, n, K, s);
+void launch64_f(const __half* x, const float* xinv, int M, const StreamTarget* t, int n, int K, cudaStream_t s) {
+  if constexpr (FP4) {
+    if (t[0].wscale != nullptr) launch64<NT, 2, 4, 3>(x, xinv, M, t, n, K, s);
+    else launch64<NT, 1, 4, 3>(x, xinv, M, t, n, K, s);
   } else {
-    launch<NT, 4, FP4, 1, false, 1, true>(x, xinv, M, t, n, K, s);
+    launch64<NT, 0, 4, 3>(x, xinv, M, t, n, K, s);
   }
 }
 
@@ -779,13 +996,11 @@ void dispatch(const __half* x, const float* xinv, int M, const StreamTarget* t, 
   else if (M <= 16) launch_k<2, FP4>(narrow ? tn : tw, x, xinv, M, t, n, K, s);
   else if (M <= 24 && nt3_on()) launch_k<3, FP4>(narrow ? tn4 : tw4, x, xinv, M, t, n, K, s);
   else if (M <= 32) launch_k<4, FP4>(narrow ? tn4 : tw4, x, xinv, M, t, n, K, s);
-  // 33 to 64 rows: two blocks per tile (launch_pair). P1, two groups over one weight stream (stream_gemm_body's
-  // GROUPS), two tiles per block, is RAGON_SG64=0.
-  else if (sg64_pair_on()) {
-    if (M <= 48 && nt3_on()) launch_pair<3, FP4>(x, xinv, M, t, n, K, s);
-    else launch_pair<4, FP4>(x, xinv, M, t, n, K, s);
-  } else if (M <= 48 && nt3_on()) launch_k<3, FP4, 2>(2, x, xinv, M, t, n, K, s);
-  else launch_k<4, FP4, 2>(2, x, xinv, M, t, n, K, s);
+  // 33 to 64 rows: one block per 128 weight rows and every token (stream_gemm64_kernel).
+  else if (M <= 40) launch64_f<5, FP4>(x, xinv, M, t, n, K, s);
+  else if (M <= 48) launch64_f<6, FP4>(x, xinv, M, t, n, K, s);
+  else if (M <= 56) launch64_f<7, FP4>(x, xinv, M, t, n, K, s);
+  else launch64_f<8, FP4>(x, xinv, M, t, n, K, s);
   const cudaError_t e = cudaGetLastError();
   if (e != cudaSuccess) throw std::runtime_error(std::string("stream_gemm: ") + cudaGetErrorString(e));
 }
