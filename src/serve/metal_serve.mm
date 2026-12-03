@@ -1111,7 +1111,7 @@ int usage() {
                "usage: ragon-serve --model DIR [--host 127.0.0.1] [--port 8000] [--served-model-name NAME] "
                "[--max-context N] [--chunk C] [--keepalive-seconds N] [--repetition-detection P,p,R,K|off] "
                "[--repetition-report incomplete|completed] [--api-key KEY] [--pretokenizer production|checkpoint] "
-               "[--draft DIR [--spec-block N] [--sparse-head-dir DIR]] [--sessions N] [--reopen off|memory|DIR]\n");
+               "[--draft DIR [--spec-block N] [--sparse-head-dir DIR]] [--sessions N] [--reopen memory|off|DIR (default memory)]\n");
   return 2;
 }
 
@@ -1156,7 +1156,10 @@ int main(int argc, char** argv, char** envp) {
   @autoreleasepool {
     std::string model_dir, host = "127.0.0.1", name, pretokenizer = "production", repetition_arg, report = "incomplete";
     std::string api_key = std::getenv("RAGON_API_KEY") ? std::getenv("RAGON_API_KEY") : "";
-    std::string draft_dir, sparse_head_dir, reopen = "off";
+    // --reopen memory is the default: it keeps 0.95 MiB of logits a snapshot (3.8 MiB a slot at 4 snapshots) and
+    // costs nothing per request (A/B on an M5 Pro: every row within 2 %); the drive tier (DIR) stays opt-in because
+    // the request that evicts a long conversation pays its write (0.8 s at 100K).
+    std::string draft_dir, sparse_head_dir, reopen = "memory";
     int port = 8000, max_ctx = 65536, chunk = 2048, keepalive_s = 15, spec_block = 0, sessions = 1;
     for (int i = 1; i < argc; ++i) {
       const std::string a = argv[i];
