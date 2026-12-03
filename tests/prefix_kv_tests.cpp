@@ -5,9 +5,11 @@
 // the tree's page references against a real KvPool, splits that share the straddling page, eviction, share scopes,
 // a failed hold, and random sessions whose every restored position is checked against its own prompt.
 #include "core/prefix_kv.hpp"
+#include "core/session_park.hpp"
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <algorithm>
 #include <cstdint>
 #include <map>
@@ -592,6 +594,123 @@ void auto_tests() {
     EXPECT(t.nodes() == 2 && t.audit().ok());
     EXPECT(!t.evict_segment(0, {node_at(t, a, 256)}) && t.nodes() == 2);
     EXPECT(t.evict_segment(0) && t.nodes() == 0 && t.audit().ok());
+  }
+  // R6: a parked conversation's drafter ring kept at its end rung (tier 6).
+  namespace sp = ragon::session_park;
+  {
+    // The 27B drafter's ring (5 layers, 8224 positions, 8 KV heads of 128): 168.4 MB per parked conversation.
+    const size_t rb = sp::ring_bytes(5, 8224, 8, 128);
+    EXPECT(rb == 168427520 && rb > 168.4e6 * 0.99 && rb < 168.4e6 * 1.01);
+    // Kept when it holds anything before the snap; a return of L' tokens uses it when it starts at or before L' - 2048
+    // (the drafter window). A regenerate (the decode tail D dropped, one new token) does for D <= 8224 - 2048 - 32 + 1;
+    // past that it resumes at the window rung. A return that keeps the tail and adds a turn always does.
+    auto from = [](int snap, int tail) { return sp::ring_from(0, snap + tail, 8224, 32); };
+    auto regenerate = [&](int snap, int tail) {
+      return sp::ring_keeps(from(snap, tail), snap) && from(snap, tail) <= snap + 1 - 2048;
+    };
+    EXPECT(regenerate(10000, 6100) && regenerate(10000, 6145) && !regenerate(10000, 6146) && !regenerate(10000, 6200));
+    EXPECT(regenerate(100000, 6100) && !regenerate(100000, 6200));
+    EXPECT(from(10000, 6200) <= 10000 + 6200 + 100 - 2048);  // the tail kept plus a 100-token turn
+    // The ring a prefill leaves starts at its prompt's window (L - 2048), above snap - 2048 (the snap is L aligned
+    // down): still kept, and any return that extends the prompt reaches it.
+    EXPECT(sp::ring_keeps(sp::ring_from(12345 - 2048, 12345 + 300, 8224, 32), 12288));
+    EXPECT(sp::ring_from(12345 - 2048, 12345 + 300, 8224, 32) <= 12345 + 300 + 50 - 2048);
+    EXPECT(sp::ring_keeps(0, 1500) && !sp::ring_keeps(1500, 1500) && !sp::ring_keeps(from(1000, 8200), 1000));
+    EXPECT(sp::ring_from(5000, 9000, 8224, 32) == 5000 && sp::ring_from(0, 9000, 8224, 32) == 808);
+  }
+  auto park = [](Paged& h, PrefixKvTree& t, const std::vector<int>& p, int snap, uint64_t epoch) {
+    h.run(p, {}, 0);
+    sp::Left l;
+    l.at = t.park(p, snap, {}, epoch, 0, 0);
+    l.parked = l.at.node > 0;
+    h.end_session();
+    return l;
+  };
+  // Byte-exact round trip, the lookup a return makes (its drafter, the window it needs), tier-6-first drops, a ring
+  // never taking a state's room, and a park that keeps no ring.
+  {
+    Paged h;
+    const size_t kRing = 3 * kState + 8;
+    PrefixKvTree t(10 * kState + 16, 0, kState, h.ops());
+    t.set_auto(true);
+    const std::vector<int> a = prompt({}, 1, 320), b = prompt({}, 2, 320), c = prompt({}, 3, 320);
+    const sp::Left la = park(h, t, a, 256, 1);
+    EXPECT(la.parked && la.at.state);
+    std::vector<unsigned char> ring(kRing);
+    for (size_t i = 0; i < kRing; ++i) ring[i] = static_cast<unsigned char>(i * 131 + 7);
+    EXPECT(sp::keep_ring(&t, la, 256, 0, 3, kRing, 1, [&](void* buf) { std::memcpy(buf, ring.data(), kRing); }));
+    const PrefixKvTree::Ring got = t.ring(la.at.node);
+    EXPECT(got.buf && got.drafter == 3 && got.from == 0 && std::memcmp(got.buf, ring.data(), kRing) == 0);
+    EXPECT(t.rings() == 1 && t.bytes() == kState + kRing && t.audit().ok());
+    std::vector<unsigned char> back(kRing);
+    std::memcpy(back.data(), got.buf, kRing);  // the restore's copy
+    EXPECT(back == ring);
+    const void* st = nullptr;
+    PrefixKvTree::Ring r;
+    EXPECT(t.ring_state(t.match(a), 319, 3, 0, &st, &r) == 256 && st == la.at.state && r.buf == got.buf);
+    EXPECT(t.ring_state(t.match(a), 319, 4, 0, &st, &r) == 0 && !r.buf && !st);  // another drafter's
+    EXPECT(t.ring_state(t.match(a), 255, 3, 0, &st, &r) == 0);                   // the end rung past the limit
+    const sp::Left lb = park(h, t, b, 256, 2);
+    EXPECT(!sp::keep_ring(&t, lb, 256, 256, 3, kRing, 2, [](void*) {}));  // nothing before the snap
+    EXPECT(sp::keep_ring(&t, lb, 256, 40, 3, kRing, 2, [](void*) {}));
+    EXPECT(t.ring_state(t.match(b), 319, 3, 39, &st, &r) == 0 && t.ring_state(t.match(b), 319, 3, 40, &st, &r) == 256);
+    EXPECT(t.rings() == 2 && t.bytes() == 2 * kState + 2 * kRing && t.audit().ok());
+    // Two more states fill the arena; the next one drops a ring first, the least recently used (a's).
+    for (int i = 0; i < 3; ++i) EXPECT(store(h, t, prompt({}, 10 + i, 128), {128}, {K::Middle}, 3 + i)[0] != nullptr);
+    EXPECT(t.state_drops(6) == 1 && !t.ring(la.at.node).buf && t.ring(lb.at.node).buf && t.states() == 5);
+    EXPECT(t.drop_log().back().tier == 6 && t.audit().ok());
+    // c's ring takes b's room (rings drop only rings); with no ring left to drop, a park keeps no ring and no state
+    // goes for one.
+    const sp::Left lc = park(h, t, c, 256, 6);
+    EXPECT(lc.parked && sp::keep_ring(&t, lc, 256, 0, 3, kRing, 6, [](void*) {}));
+    EXPECT(t.state_drops(6) == 2 && !t.ring(lb.at.node).buf && t.rings() == 1);
+    EXPECT(store(h, t, prompt({}, 20, 128), {128}, {K::Middle}, 7)[0] != nullptr && t.rings() == 1);
+    EXPECT(store(h, t, prompt({}, 21, 128), {128}, {K::Middle}, 8)[0] != nullptr && t.rings() == 0);
+    const int before = t.states();
+    const sp::Left ld = park(h, t, prompt({}, 4, 320), 256, 9);
+    EXPECT(ld.parked && t.states() == before + 1);
+    EXPECT(!sp::keep_ring(&t, ld, 256, 0, 3, kRing, 9, [](void*) {}) && t.states() == before + 1);
+    EXPECT(t.state_drops(6) == 3 && t.audit().ok());
+  }
+  // The ring stays with its end rung: through a split above it; dropped with the end rung's kind, its state or node.
+  {
+    Paged h;
+    PrefixKvTree t(1 << 20, 0, kState, h.ops());
+    t.set_auto(true);
+    const std::vector<int> a = prompt({}, 1, 320), b = prompt(std::vector<int>(a.begin(), a.begin() + 128), 2, 320);
+    const sp::Left la = park(h, t, a, 256, 1);
+    EXPECT(sp::keep_ring(&t, la, 256, 0, 1, 100, 1, [](void* p) { std::memset(p, 7, 100); }));
+    EXPECT(store(h, t, std::vector<int>(b.begin(), b.begin() + 256), {256}, {K::Middle}, 2)[0]);  // splits a's run
+    const int end = node_at(t, a, 256);
+    EXPECT(end > 0 && t.ring(end).buf && static_cast<const unsigned char*>(t.ring(end).buf)[99] == 7);
+    EXPECT(node_at(t, a, 128) > 0 && !t.ring(node_at(t, a, 128)).buf && t.audit().ok());
+    t.set_kind(end, K::Window);
+    EXPECT(t.rings() == 0 && t.bytes() == 2 * kState && t.audit().ok());
+    const sp::Left la2 = park(h, t, a, 256, 3);  // the end rung again (a rung there already)
+    EXPECT(la2.parked && la2.at.node == end && sp::keep_ring(&t, la2, 256, 0, 1, 100, 3, [](void*) {}));
+    EXPECT(!sp::keep_ring(&t, la2, 256, 0, 1, 100, 3, [](void*) {}));  // one ring per end rung
+    while (t.nodes() > 0 && t.evict_lru_leaf()) {
+    }
+    EXPECT(t.rings() == 0 && t.bytes() == 0 && t.audit().ok());
+    const sp::Left la3 = park(h, t, a, 256, 4);
+    EXPECT(sp::keep_ring(&t, la3, 256, 0, 1, 100, 4, [](void*) {}));
+    t.clear();
+    EXPECT(t.rings() == 0 && t.bytes() == 0 && t.audit().ok());
+  }
+  // The default arena in MB (4096, states of 157, rings of 168): 26 states fill it; a ring sits only in the room
+  // fewer states leave (25 states and one ring: 4093), and the 26th state drops it.
+  {
+    Paged h;
+    PrefixKvTree t(4096, 0, 157, h.ops());
+    t.set_auto(true);
+    for (int i = 0; i < 24; ++i) EXPECT(store(h, t, prompt({}, 100 + i, 64), {64}, {K::Middle}, 1 + i)[0] != nullptr);
+    const sp::Left la = park(h, t, prompt({}, 1, 128), 64, 30);
+    EXPECT(la.parked && sp::keep_ring(&t, la, 64, 0, 0, 168, 30, [](void*) {}) && t.bytes() == 25 * 157 + 168);
+    EXPECT(store(h, t, prompt({}, 200, 64), {64}, {K::Middle}, 31)[0] != nullptr);
+    EXPECT(t.states() == 26 && t.rings() == 0 && t.state_drops(6) == 1 && t.bytes() == 26 * 157);
+    const sp::Left lb = park(h, t, prompt({}, 2, 128), 64, 32);
+    EXPECT(lb.parked && !sp::keep_ring(&t, lb, 64, 0, 0, 168, 32, [](void*) {}) && t.states() == 26);
+    EXPECT(t.audit().ok());
   }
 }
 

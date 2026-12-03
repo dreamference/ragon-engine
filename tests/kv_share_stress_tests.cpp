@@ -121,6 +121,7 @@ struct Stats {
   long cancelled = 0, held_released = 0, reattaches = 0;  // F6 and R3
   long class_evictions[3] = {};  // R5: segments evicted for pages, classes 1 (tails), 3 (heads), 4 (shared)
   long broken_promises = 0;      // R5: a reclaim the gate said was enough that its holders could not deliver
+  long rings_kept = 0;           // R6: drafter rings kept at park (each a little more than a state)
 };
 
 // T6 from outside the tree, a pure function of the tree's view before one op (an insert or a park with its states),
@@ -490,6 +491,14 @@ class Sim {
     t6_end(before);
     active_ = nullptr;
     if (left.parked) CHECK(tree_->tier(left.at.node) <= 2, "park: the end rung is tier 2 or kept higher");
+    // R6: the ring with it, as the engine does (two drafters; an odd session's ring starts at the snap and is not
+    // kept). A ring takes only other rings' room, never a state's.
+    const int states = tree_->states();
+    if (session_park::keep_ring(tree_.get(), left, snap, s % 2 ? snap : 0, s % 2, 64 + 8, epoch_, [](void*) {})) {
+      ++st_.rings_kept;
+      CHECK(tree_->ring(left.at.node).buf && s % 2 == 0, "R6: a ring kept with nothing before the snap or elsewhere");
+    }
+    CHECK(tree_->states() == states, "R6: keeping a ring dropped a state");
     CHECK(S.held.empty(), "F6: the leave left held rungs on the slot");
     CHECK(tree_->reserved() == others, "F6: a cancelled prefill's reserved rungs outlived its session's eviction");
     return left.parked;
@@ -1110,13 +1119,14 @@ int main() {
     const PrefixKvTree& t = sim.tree();
     std::printf("auto seed %llu: %d pages, %d sessions: %ld admits (tree %ld), %ld parks, %ld state drops (tiers "
                 "1-5: %ld %ld %ld %ld %ld), %ld trims (%ld tokens), %ld segment evictions (classes 1/3/4: %ld %ld %ld), %ld "
-                "broken reclaim promises, %ld reserved attached, %ld "
+                "broken reclaim promises, %ld rings kept (%ld dropped), %ld reserved attached, %ld "
                 "reserving passes aborted, %ld cancelled prefills (%ld held rungs given back), %ld end-rung resumes, %ld "
                 "audits: %s\n",
                 static_cast<unsigned long long>(seed), sim.pages(), sim.sessions(), s.admits, s.tree, s.parks,
                 s.state_drops, t.state_drops(1), t.state_drops(2), t.state_drops(3), t.state_drops(4),
                 t.state_drops(5), t.tail_evictions(), t.tail_evicted_tokens(), s.leaf_evictions, s.class_evictions[0],
-                s.class_evictions[1], s.class_evictions[2], s.broken_promises, s.reserve_attached,
+                s.class_evictions[1], s.class_evictions[2], s.broken_promises, s.rings_kept, t.state_drops(6),
+                s.reserve_attached,
                 s.reserve_aborts, s.cancelled, s.held_released, s.reattaches, s.audits,
                 failures == before ? "ok" : "FAILED");
   }

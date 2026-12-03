@@ -29,7 +29,7 @@
 //   3  waiting window candidates (StateKind::Candidate)
 //   4  middle rungs of parked paths: a StateKind::Middle state with an end rung at or below its node
 //   5  middle rungs of resident sessions: the other Middle states
-//   6  drafter rings kept at park (R6; no state here has it yet)
+//   6  drafter rings kept at park (R6: add_ring, at a node holding an end rung; they go first, and with their rung)
 // Tier 4 against 5 by "an end rung at or below" is this file's reading of "parked path" (the tree does not know which
 // sessions are resident), and so is the floor: a state wanted at tier t drops only states of tier t or later.
 // A conversation is not keyed: a match counts a hit on the nodes it covers whole only when it diverges from the tree
@@ -124,6 +124,7 @@ class PrefixKvTree {
     bool state;
     StateKind kind;
     uint64_t used;
+    bool ring = false;  // R6: a drafter ring kept at the end rung
   };
 
   PrefixKvTree(size_t budget_bytes, size_t bytes_per_token, size_t state_bytes, Ops ops);
@@ -176,6 +177,22 @@ class PrefixKvTree {
   void release_reserved(void* buf);
   int reserved() const { return static_cast<int>(reserved_.size()); }
   long attached() const { return attached_; }  // reserved buffers attach_state gave a node, so far
+  // ---- R6: drafter rings kept at park ----
+  // A parked conversation's drafter context ring (its sliding window of drafter KV), kept at its end rung so a return
+  // that reattaches there resumes past L - window like an own-session resume. Taken from the arena as tier 6 (it
+  // drops only other rings, the least recently used first); a ring goes with its node's end rung and with the node.
+  // `drafter` is the drafter that wrote it (another one cannot read it), `from` the first position it holds. nullptr:
+  // no end rung at the node, a ring there already, or no room among the rings.
+  void* add_ring(int node, size_t bytes, int drafter, int from, uint64_t epoch);
+  struct Ring {
+    const void* buf = nullptr;
+    int drafter = -1, from = 0;
+  };
+  Ring ring(int node) const;
+  int rings() const;
+  // The deepest end rung on m's path at or before `limit` whose ring `drafter` wrote and holds every position from
+  // `from_max` on: its position (0: none), with its state and its ring.
+  int ring_state(const Match& m, int limit, int drafter, int from_max, const void** state, Ring* ring) const;
   // Re-labels a node's state (R4: the window rung moves deeper as a conversation grows; candidates below it become
   // middle rungs). No-op on a node without a state.
   void set_kind(int node, StateKind kind);
@@ -264,6 +281,9 @@ class PrefixKvTree {
     uint64_t scope = 0;       // the share scope (a root child's, inherited below it)
     void* state = nullptr;
     StateKind kind = StateKind::Middle;  // auto mode: what the state is for
+    void* ring = nullptr;                // R6: a drafter ring kept with an end rung (ring_bytes long)
+    size_t ring_bytes = 0;
+    int ring_drafter = -1, ring_from = 0;
     int hits = 1;                        // auto mode: conversations that matched it (see the top of this file)
     uint64_t used = 0;
     std::vector<int> kids;
@@ -278,6 +298,9 @@ class PrefixKvTree {
   int split(int node, int at);  // node becomes [start, at); returns the new node [at, end), its child
   bool make_room(size_t need, uint64_t epoch);
   bool make_room(size_t need, uint64_t epoch, int floor);  // auto mode: tiered state drops (T6)
+  bool drop_one(uint64_t epoch, int floor);                // auto mode: the next state or ring in tier order
+  void* alloc_room(size_t bytes, uint64_t epoch, int floor);  // auto mode: make_room, then drops until alloc fits
+  void drop_ring(int node);                                // R6: releases a node's ring (no count)
   std::vector<int> tiers() const;                           // auto mode: each node's tier (0: no state)
   int tier_of(int node, StateKind kind, bool has_end_below) const;
   bool end_below(int node) const;                           // an end rung strictly below node

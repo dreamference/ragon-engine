@@ -1221,6 +1221,14 @@ bool Engine::kv_leave(int session, bool park) {
     left = session_park::leave(
         kv_tree_.get(), parks, s.owned, s.history, s.snap_pos, {}, s.scope, session, ++kv_epoch_, s.held_rungs,
         [&](void* st) { copy_slot(state_view(st), s.snap); }, [&] { kv_release(s, 0); });
+    // R6: the drafter ring with it.
+    if (draft_ && left.parked) {
+      const int from =
+          session_park::ring_from(s.dkv_lo, static_cast<int>(s.history.size()), ring_, kernels::kMaxSeqRows);
+      if (session_park::keep_ring(kv_tree_.get(), left, s.snap_pos, from, s.drafter, ring_bytes(), kv_epoch_,
+                                  [&](void* buf) { ring_copy(s, buf, true); }))
+        ++kv_rings_kept_;
+    }
   });
   s.history.clear();
   s.sh_dirty = true;
@@ -1234,6 +1242,26 @@ bool Engine::kv_leave(int session, bool park) {
   s.key.clear();
   if (left.parked) ++kv_parks_;
   return left.parked;
+}
+
+size_t Engine::ring_bytes() const {
+  if (!draft_) return 0;
+  const DraftConfig& d = draft_->config();
+  static_assert(sizeof(__nv_bfloat16) == 2);
+  return session_park::ring_bytes(sessions_.empty() ? 0 : sessions_.front().dkc.size(), ring_, d.kv_heads, d.head_dim);
+}
+
+void Engine::ring_copy(Session& s, void* buf, bool out) {
+  // The buffer: each drafter layer's K ring, then each one's V ring, ring_ positions each.
+  const DraftConfig& d = draft_->config();
+  const size_t layer = size_t(ring_) * d.kv_heads * d.head_dim * sizeof(__nv_bfloat16);
+  char* b = static_cast<char*>(buf);
+  for (size_t l = 0; l < s.dkc.size(); ++l)
+    for (int v = 0; v < 2; ++v) {
+      char* r = reinterpret_cast<char*>((v ? s.dvc : s.dkc)[l]);
+      char* a = b + (v * s.dkc.size() + l) * layer;
+      check(cudaMemcpyAsync(out ? a : r, out ? r : a, layer, cudaMemcpyDeviceToDevice, stream_), "ring keep");
+    }
 }
 
 bool Engine::kv_evict(int session, bool park) {
@@ -2474,11 +2502,22 @@ Engine::ResumePlan Engine::plan_resume(const Session& self, const std::vector<in
     kvm = kv_tree_->match(prompt, scope);
     const int lim = std::min({kvm.len, draft_ ? window : L, L - 1});
     kv_reuse = kv_tree_->best_state(kvm, lim, &kv_state);
+    if (draft_) {  // R6: past the window, an end rung whose kept ring this drafter wrote and that reaches the window
+      const void* st = nullptr;
+      PrefixKvTree::Ring ring;
+      const int at = kv_tree_->ring_state(kvm, std::min(kvm.len, L - 1), drafter, window, &st, &ring);
+      if (at > kv_reuse) {
+        kv_reuse = at;
+        kv_state = st;
+        plan.kv_ring = ring;
+      }
+    }
     for (const Checkpoint& k : ckpts_)
       if (k.pos > kv_reuse && k.pos <= lim && ckpt_match(k, prompt, prefix_hash, scope)) {
         kv_reuse = k.pos;
         kv_state = nullptr;
         kv_ckpt = &ckpt_slots_[k.slot];
+        plan.kv_ring = {};
       }
   }
   plan.from_kv = kv_reuse > src.reuse;
@@ -2666,7 +2705,12 @@ Engine::PrefillCursor Engine::begin_prefill(const std::vector<int>& prompt, bool
     kv_restore(kvm, kv_reuse);
     s_->history.assign(prompt.begin(), prompt.begin() + kv_reuse);
     s_->sh_dirty = true;    // the sparse head's context vocabulary is rebuilt from the new history (BACKLOG 19)
-    s_->dkv_lo = kv_reuse;  // no drafter context before kv_reuse (kv_reuse <= window)
+    s_->dkv_lo = kv_reuse;  // no drafter context before kv_reuse (kv_reuse <= window) ...
+    if (plan.kv_ring.buf) {  // ... unless R6 kept the parked conversation's ring: it holds [from, kv_reuse)
+      ring_copy(*s_, const_cast<void*>(plan.kv_ring.buf), false);
+      s_->dkv_lo = plan.kv_ring.from;
+      ++kv_ring_reattaches_;
+    }
     s_->snap_pos = -1;
     s_->shadow.clear();
     copy_state(plan.kv_state ? state_view(plan.kv_state) : *plan.kv_ckpt, false);

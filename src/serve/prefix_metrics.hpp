@@ -24,6 +24,7 @@ struct PrefixShareCounters {
   double shared_pages = 0, tree_pages = 0, states = 0;  // gauges
   double tail_evictions = 0, tail_evicted_tokens = 0;
   double session_parks = 0, session_reattaches = 0, reattach_reprefill_tokens = 0;
+  double ring_reattaches = 0;  // R6
   std::array<double, kArenaTiers> state_drops{};  // tier t at index t - 1
   double audit_violations = 0;
 };
@@ -43,11 +44,12 @@ inline void count_prefix_hit(PrefixShareCounters& c, PrefixSource src, int token
 }
 
 // Every series name, in render order (a harness or test greps for these).
-inline constexpr std::array<const char*, 12> kPrefixShareMetricNames = {
+inline constexpr std::array<const char*, 13> kPrefixShareMetricNames = {
     "ragon:prefix_hit_tokens_total",     "ragon:prefix_hits_total",         "ragon:kv_shared_pages",
     "ragon:kv_tree_pages",               "ragon:prefix_states",             "ragon:kv_tail_evictions_total",
     "ragon:kv_tail_evicted_tokens_total", "ragon:session_parks_total",      "ragon:session_reattaches_total",
-    "ragon:reattach_reprefill_tokens_total", "ragon:prefix_state_drops_total", "ragon:kv_audit_violations_total"};
+    "ragon:reattach_reprefill_tokens_total", "ragon:session_ring_reattaches_total", "ragon:prefix_state_drops_total",
+    "ragon:kv_audit_violations_total"};
 
 // Appends the series in Prometheus text format, each labelled model_name="<model>" (plus source or tier).
 inline void render_prefix_share(std::string& out, const std::string& model, const PrefixShareCounters& c) {
@@ -85,6 +87,8 @@ inline void render_prefix_share(std::string& out, const std::string& model, cons
       "Requests that resumed from a parked conversation's path.");
   one("ragon:reattach_reprefill_tokens_total", "counter", c.reattach_reprefill_tokens,
       "Prompt tokens those reattaching requests computed again (from the resume rung to the prompt's end).");
+  one("ragon:session_ring_reattaches_total", "counter", c.ring_reattaches,
+      "Reattaches that resumed past the drafter window with the drafter ring kept at park.");
   head("ragon:prefix_state_drops_total", "counter",
        "Arena states dropped to make room, by tier (1 shared rungs .. 6 drafter rings; lowest tier first).");
   for (int t = 1; t <= kArenaTiers; ++t)

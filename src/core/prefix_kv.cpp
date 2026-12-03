@@ -61,6 +61,7 @@ PrefixKvTree::~PrefixKvTree() { clear(); }
 void PrefixKvTree::clear() {
   for (Node& n : nodes_) {
     if (n.live && n.state) ops_.release(n.state);
+    if (n.live && n.ring) ops_.release(n.ring);
     if (n.live)
       for (int pg : n.pages) ops_.drop(pg);
   }
@@ -190,6 +191,10 @@ int PrefixKvTree::split(int node, int at) {
   nb.scope = a.scope;
   nb.state = a.state;
   nb.kind = a.kind;
+  nb.ring = a.ring;  // R6: the ring belongs to the end rung, which stays at the run's end
+  nb.ring_bytes = a.ring_bytes;
+  nb.ring_drafter = a.ring_drafter;
+  nb.ring_from = a.ring_from;
   nb.hits = a.hits;  // both halves were matched by whoever matched the run
   nb.used = a.used;
   nb.kids = std::move(a.kids);
@@ -198,6 +203,8 @@ int PrefixKvTree::split(int node, int at) {
   a.end = at;
   a.state = nullptr;
   a.kind = StateKind::Middle;
+  a.ring = nullptr;
+  a.ring_bytes = 0;
   a.kids = {b};
   return b;
 }
@@ -210,6 +217,7 @@ void PrefixKvTree::evict(int leaf) {
     ops_.release(n.state);
     bytes_ -= state_bytes_;
   }
+  drop_ring(leaf);
   for (int pg : n.pages) ops_.drop(pg);
   if (n.buf >= 0) {
     Buffer& b = bufs_[n.buf];
@@ -349,9 +357,8 @@ std::vector<std::pair<int, int>> PrefixKvTree::insert(const std::vector<int>& pr
 
 void* PrefixKvTree::add_state(int node, uint64_t epoch, StateKind kind) {
   if (node <= 0 || node >= static_cast<int>(nodes_.size()) || !nodes_[node].live || nodes_[node].state) return nullptr;
-  if (auto_ ? !make_room(state_bytes_, epoch, tier_of(node, kind, end_below(node))) : !make_room(state_bytes_, epoch))
-    return nullptr;
-  void* p = ops_.alloc(state_bytes_);
+  void* p = auto_ ? alloc_room(state_bytes_, epoch, tier_of(node, kind, end_below(node)))
+                  : make_room(state_bytes_, epoch) ? ops_.alloc(state_bytes_) : nullptr;
   if (!p) return nullptr;
   nodes_[node].state = p;
   nodes_[node].kind = kind;
@@ -518,9 +525,18 @@ KvAudit PrefixKvTree::audit(const AuditOptions& opts) const {
   }
   for (const void* r : reserved_)
     if (!r || !states.insert(r).second) a.fail("tree: a reserved state buffer is null, held by a node or reserved twice");
-  const size_t want_bytes = (static_cast<size_t>(live_states) + reserved_.size()) * state_bytes_ + buffer_bytes;
+  size_t ring_bytes = 0;  // R6: a ring sits at a live node's end rung
+  for (size_t i = 1; i < count; ++i) {
+    const Node& n = nodes_[i];
+    if (!n.ring) continue;
+    ring_bytes += n.ring_bytes;
+    if (!n.live || !n.state || n.kind != StateKind::End || n.ring_bytes == 0 || !states.insert(n.ring).second)
+      a.fail("tree: " + node(i) + " holds a ring without its end rung, of no size, or a buffer held twice");
+  }
+  const size_t want_bytes =
+      (static_cast<size_t>(live_states) + reserved_.size()) * state_bytes_ + buffer_bytes + ring_bytes;
   if (bytes_ != want_bytes)
-    a.fail("tree: bytes " + std::to_string(bytes_) + ", the states, reserved states and buffers held make " +
+    a.fail("tree: bytes " + std::to_string(bytes_) + ", the states, reserved states, buffers and rings held make " +
            std::to_string(want_bytes));
   if (auto_ && !paged_) a.fail("tree: auto mode without pages");
   if (bytes_ > budget_) a.fail("tree: bytes " + std::to_string(bytes_) + " over the budget " + std::to_string(budget_));
@@ -616,41 +632,125 @@ int PrefixKvTree::trim_up(int leaf) {
 }
 
 bool PrefixKvTree::make_room(size_t need, uint64_t epoch, int floor) {
-  while (bytes_ + need > budget_) {
-    const std::vector<int> t = tiers();
-    int victim = -1;
-    for (size_t i = 1; i < nodes_.size(); ++i) {
-      const Node& x = nodes_[i];
-      if (!x.live || !x.state || x.used >= epoch || t[i] < floor) continue;
-      if (x.kids.empty()) {  // its drop trims: nothing the trim frees may belong to this prefill
-        bool stamped = false;
-        for (int k : trim_chain(static_cast<int>(i))) stamped = stamped || nodes_[k].used >= epoch;
-        if (stamped) continue;
-      }
-      if (victim < 0 || t[i] > t[victim] || (t[i] == t[victim] && x.used < nodes_[victim].used))
-        victim = static_cast<int>(i);
+  while (bytes_ + need > budget_)
+    if (!drop_one(epoch, floor)) return false;
+  return true;
+}
+
+bool PrefixKvTree::drop_one(uint64_t epoch, int floor) {
+  const std::vector<int> t = tiers();
+  int victim = -1, vt = 0;  // vt: the victim's tier (6: its ring)
+  for (size_t i = 1; i < nodes_.size(); ++i) {
+    const Node& x = nodes_[i];
+    if (!x.live || x.used >= epoch) continue;
+    int ti = 0;
+    if (x.ring) ti = kTiers;  // a ring goes before any state
+    else if (x.state && t[i] >= floor) ti = t[i];
+    else continue;
+    if (!x.ring && x.kids.empty()) {  // its drop trims: nothing the trim frees may belong to this prefill
+      bool stamped = false;
+      for (int k : trim_chain(static_cast<int>(i))) stamped = stamped || nodes_[k].used >= epoch;
+      if (stamped) continue;
     }
-    if (victim < 0) return false;
-    Node& v = nodes_[victim];
-    if (drop_log_.size() >= 4096) drop_log_.erase(drop_log_.begin(), drop_log_.begin() + 2048);
-    drop_log_.push_back({victim, v.end, t[victim], floor, v.used});
-    ++drops_[t[victim] - 1];
-    ops_.release(v.state);
-    v.state = nullptr;
-    v.kind = StateKind::Middle;
-    bytes_ -= state_bytes_;
-    if (v.kids.empty()) {  // T6: the leaf is trimmed back to its deepest rung in the same step (T1)
-      tail_tokens_ += trim_up(victim);
-      ++tail_evictions_;
+    if (victim < 0 || ti > vt || (ti == vt && x.used < nodes_[victim].used)) {
+      victim = static_cast<int>(i);
+      vt = ti;
     }
+  }
+  if (victim < 0) return false;
+  Node& v = nodes_[victim];
+  if (drop_log_.size() >= 4096) drop_log_.erase(drop_log_.begin(), drop_log_.begin() + 2048);
+  drop_log_.push_back({victim, v.end, vt, floor, v.used});
+  ++drops_[vt - 1];
+  if (vt == kTiers) {
+    drop_ring(victim);
+    return true;
+  }
+  ops_.release(v.state);
+  v.state = nullptr;
+  v.kind = StateKind::Middle;
+  bytes_ -= state_bytes_;
+  if (v.ring) {  // its end rung gone, its ring can serve no reattach
+    drop_ring(victim);
+    ++drops_[kTiers - 1];
+  }
+  if (v.kids.empty()) {  // T6: the leaf is trimmed back to its deepest rung in the same step (T1)
+    tail_tokens_ += trim_up(victim);
+    ++tail_evictions_;
   }
   return true;
 }
 
+void* PrefixKvTree::alloc_room(size_t bytes, uint64_t epoch, int floor) {
+  // The arena holds states and rings of two sizes, so a free byte count can still leave no range long enough:
+  // drop on in the same order until the allocation fits.
+  if (!make_room(bytes, epoch, floor)) return nullptr;
+  for (;;) {
+    if (void* p = ops_.alloc(bytes)) return p;
+    if (!drop_one(epoch, floor)) return nullptr;
+  }
+}
+
+void PrefixKvTree::drop_ring(int node) {
+  Node& n = nodes_[node];
+  if (!n.ring) return;
+  ops_.release(n.ring);
+  bytes_ -= n.ring_bytes;
+  n.ring = nullptr;
+  n.ring_bytes = 0;
+  n.ring_drafter = -1;
+  n.ring_from = 0;
+}
+
+void* PrefixKvTree::add_ring(int node, size_t bytes, int drafter, int from, uint64_t epoch) {
+  if (!auto_ || bytes == 0 || node <= 0 || node >= static_cast<int>(nodes_.size())) return nullptr;
+  Node& n = nodes_[node];
+  if (!n.live || !n.state || n.kind != StateKind::End || n.ring) return nullptr;
+  // Stamped at `epoch` first: the drops that make its room never take its own end rung.
+  n.used = std::max(n.used, epoch);
+  void* p = alloc_room(bytes, epoch, kTiers);
+  if (!p) return nullptr;
+  Node& m = nodes_[node];
+  m.ring = p;
+  m.ring_bytes = bytes;
+  m.ring_drafter = drafter;
+  m.ring_from = from;
+  bytes_ += bytes;
+  return p;
+}
+
+PrefixKvTree::Ring PrefixKvTree::ring(int node) const {
+  if (node <= 0 || node >= static_cast<int>(nodes_.size()) || !nodes_[node].live || !nodes_[node].ring) return {};
+  return {nodes_[node].ring, nodes_[node].ring_drafter, nodes_[node].ring_from};
+}
+
+int PrefixKvTree::ring_state(const Match& m, int limit, int drafter, int from_max, const void** state,
+                             Ring* ring) const {
+  int best = 0;
+  *state = nullptr;
+  *ring = {};
+  for (int k : m.path) {
+    const Node& c = nodes_[k];
+    if (c.end > m.len || c.end > limit) break;
+    if (c.state && c.kind == StateKind::End && c.ring && c.ring_drafter == drafter && c.ring_from <= from_max) {
+      best = c.end;
+      *state = c.state;
+      *ring = {c.ring, c.ring_drafter, c.ring_from};
+    }
+  }
+  return best;
+}
+
+int PrefixKvTree::rings() const {
+  int r = 0;
+  for (size_t i = 1; i < nodes_.size(); ++i) r += nodes_[i].live && nodes_[i].ring;
+  return r;
+}
+
 void* PrefixKvTree::reserve_state(uint64_t epoch, StateKind kind) {
   if (!paged_) return nullptr;
-  if (auto_ ? !make_room(state_bytes_, epoch, kind_floor(kind)) : !make_room(state_bytes_, epoch)) return nullptr;
-  void* p = ops_.alloc(state_bytes_);
+  void* p = auto_ ? alloc_room(state_bytes_, epoch, kind_floor(kind))
+                  : make_room(state_bytes_, epoch) ? ops_.alloc(state_bytes_) : nullptr;
   if (!p) return nullptr;
   reserved_.push_back(p);
   bytes_ += state_bytes_;
@@ -683,8 +783,10 @@ void PrefixKvTree::release_reserved(void* buf) {
 }
 
 void PrefixKvTree::set_kind(int node, StateKind kind) {
-  if (node > 0 && node < static_cast<int>(nodes_.size()) && nodes_[node].live && nodes_[node].state)
+  if (node > 0 && node < static_cast<int>(nodes_.size()) && nodes_[node].live && nodes_[node].state) {
     nodes_[node].kind = kind;
+    if (kind != StateKind::End) drop_ring(node);  // a ring serves its end rung only
+  }
 }
 
 std::vector<PrefixKvTree::Rung> PrefixKvTree::rungs(const Match& m) const {
@@ -779,7 +881,7 @@ std::vector<PrefixKvTree::View> PrefixKvTree::view() const {
     const Node& n = nodes_[i];
     if (!n.live) continue;
     out.push_back({static_cast<int>(i), n.parent, n.start, n.end, static_cast<int>(n.kids.size()), n.hits,
-                   n.state != nullptr, n.kind, n.used});
+                   n.state != nullptr, n.kind, n.used, n.ring != nullptr});
   }
   return out;
 }

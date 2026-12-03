@@ -1438,6 +1438,7 @@ class Scheduler {
     ctx_.metrics.prefix_share.session_parks = static_cast<double>(eng.kv_parks());  // R3
     ctx_.metrics.prefix_share.session_reattaches = static_cast<double>(eng.kv_reattaches());
     ctx_.metrics.prefix_share.reattach_reprefill_tokens = static_cast<double>(eng.kv_reattach_reprefill_tokens());
+    ctx_.metrics.prefix_share.ring_reattaches = static_cast<double>(eng.kv_ring_reattaches());  // R6
     set_store_gauges(ctx_.metrics.prefix_share, eng.kv_share_gauges());  // R5
   }
 

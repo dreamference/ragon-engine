@@ -649,6 +649,9 @@ class Engine {
   long kv_parks() const { return kv_parks_; }
   long kv_reattaches() const { return kv_reattaches_; }
   long kv_reattach_reprefill_tokens() const { return kv_reattach_reprefill_; }
+  // R6: drafter rings kept at park, and reattaches that resumed with one (past the drafter window).
+  long kv_rings_kept() const { return kv_rings_kept_; }
+  long kv_ring_reattaches() const { return kv_ring_reattaches_; }
   // The least recently used session that maps pages and is not in `busy` (running a request), or -1: what kv_evict
   // reclaims first. Protection (free_session's protect_seconds) does not count here: the pool's need overrides it.
   int kv_lru_idle(const std::vector<bool>& busy) const;
@@ -722,6 +725,11 @@ class Engine {
   std::unique_ptr<KvPool> kv_book_;
   long kv_evictions_ = 0;
   long kv_parks_ = 0, kv_reattaches_ = 0, kv_reattach_reprefill_ = 0;  // R3
+  long kv_rings_kept_ = 0, kv_ring_reattaches_ = 0;                   // R6
+  // R6: a drafter ring's bytes in the store (every drafter layer's K and V ring), and the copy of session s's ring
+  // into a store buffer (`out`) or back.
+  size_t ring_bytes() const;
+  void ring_copy(Session& s, void* buf, bool out);
   // kv_evict and hand_out: session_park::leave (parked when `park` and eligible), then the session emptied.
   bool kv_leave(int session, bool park);
   // Deferred frees: an event recorded on each stream that may read a page (the main stream, the side prefill's stream,
@@ -1129,6 +1137,7 @@ class Engine {
     const void* kv_state = nullptr;
     const StateSlot* kv_ckpt = nullptr;
     bool from_kv = false;                 // the store's beats the sessions'
+    PrefixKvTree::Ring kv_ring;           // R6: the end rung's kept drafter ring that kv_reuse past the window needs
     int reuse = 0;                        // where the prompt resumes
     int branch_at = 0;                    // the branch point (BACKLOG 34)
   };

@@ -1650,6 +1650,8 @@ int main(int argc, char** argv) {
                     "dropped without a park: %ld page-short evictions, %ld slots handed out\n",
                     engine.kv_parks(), engine.kv_reattaches(), engine.kv_reattach_reprefill_tokens(),
                     engine.kv_evictions(), engine.session_evictions());
+        std::printf("auto-prefix: %ld drafter rings kept at park, %ld reattaches resumed with one\n",
+                    engine.kv_rings_kept(), engine.kv_ring_reattaches());
         if (attached == 0 || store_resumes == 0) {
           ++failures;
           std::printf("auto-prefix: the rungs were not exercised (no rung attached or no resume from the store)\n");

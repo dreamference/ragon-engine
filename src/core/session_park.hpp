@@ -57,4 +57,34 @@ Left leave(PrefixKvTree* tree, bool auto_prefix, bool owned, const std::vector<i
   return out;
 }
 
+// R6: a drafter ring's bytes (every drafter layer's K and V rings of `ring` positions, BF16): 2 x 5 x 8224 x 8 x 128
+// x 2 = 168.4 MB for the 27B model's drafter, about 1.07 of its 157 MB states.
+constexpr size_t ring_bytes(size_t layers, size_t ring, size_t kv_heads, size_t head_dim) {
+  return 2 * layers * ring * kv_heads * head_dim * 2;
+}
+
+// The first position a ring of `ring` positions still holds for a history of `history` positions written from `lo` on:
+// once it wrapped, the oldest `rows` (a commit's rows written past the history) may be overwritten.
+inline int ring_from(int lo, int history, int ring, int rows) {
+  return history - ring > lo ? history - ring + rows : lo;
+}
+
+// R6: a parked conversation's drafter ring is kept with its end rung when it holds positions before the snap (`from`,
+// the first one it holds, below snap_pos). A return of L' tokens that resumes at the snap uses it when it holds the
+// drafter window, from <= L' - window (Engine::plan_resume); otherwise the return resumes at the window rung as without
+// it. A return that extends the conversation (the decode tail and a new turn after the snap) always can; one that drops
+// the tail (a regenerate) can while the tail is at most ring - window - commit rows (6144 for the 27B drafter).
+inline bool ring_keeps(int from, int snap_pos) { return from < snap_pos; }
+
+// After leave() parked the conversation: its ring goes into the store at the end rung (tier 6) when ring_keeps, and
+// copy_ring(buf) fills it. False: not kept (no park, nothing before the snap, or no room among the other rings).
+template <class CopyRing>
+bool keep_ring(PrefixKvTree* tree, const Left& left, int snap_pos, int from, int drafter, size_t bytes, uint64_t epoch,
+               CopyRing&& copy_ring) {
+  if (!tree || !left.parked || !ring_keeps(from, snap_pos)) return false;
+  void* buf = tree->add_ring(left.at.node, bytes, drafter, from, epoch);
+  if (buf) copy_ring(buf);
+  return buf != nullptr;
+}
+
 }  // namespace ragon::session_park

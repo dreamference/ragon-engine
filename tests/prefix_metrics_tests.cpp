@@ -37,7 +37,8 @@ const std::vector<std::pair<std::string, std::string>> kExpected = {
     {"ragon:prefix_states", "gauge"},                 {"ragon:kv_tail_evictions_total", "counter"},
     {"ragon:kv_tail_evicted_tokens_total", "counter"}, {"ragon:session_parks_total", "counter"},
     {"ragon:session_reattaches_total", "counter"},    {"ragon:reattach_reprefill_tokens_total", "counter"},
-    {"ragon:prefix_state_drops_total", "counter"},    {"ragon:kv_audit_violations_total", "counter"},
+    {"ragon:session_ring_reattaches_total", "counter"}, {"ragon:prefix_state_drops_total", "counter"},
+    {"ragon:kv_audit_violations_total", "counter"},
 };
 
 void names_present_at_zero() {
@@ -58,9 +59,9 @@ void names_present_at_zero() {
   for (int t = 1; t <= 6; ++t)
     EXPECT(has(out, "ragon:prefix_state_drops_total{model_name=\"m\",tier=\"" + std::to_string(t) + "\"} 0.000000\n"));
   EXPECT(has(out, "ragon:kv_audit_violations_total{model_name=\"m\"} 0.000000\n"));
-  // 4 + 4 sources, 6 tiers, 9 single series; every sample at zero, each series once.
+  // 4 + 4 sources, 6 tiers, 10 single series; every sample at zero, each series once.
   const auto lines = sample_lines(out);
-  EXPECT(lines.size() == 23);
+  EXPECT(lines.size() == 24);
   std::set<std::string> seen;
   for (const auto& l : lines) {
     EXPECT(l.size() > 9 && l.substr(l.size() - 9) == " 0.000000");
