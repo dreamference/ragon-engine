@@ -3,6 +3,7 @@
 #import <dlfcn.h>
 #import <objc/message.h>
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -141,9 +142,17 @@ bool Ffn::add_layer(int layer, int ne, const uint16_t* gate, const uint16_t* up,
   const int H = p.hidden;
   std::vector<int8_t> qg(size_t(ne) * H), qu(size_t(ne) * H), qd(size_t(H) * ne);
   std::vector<uint16_t> sg(ne), su(ne), sd(H);
-  quantize_rows(gate, ne, H, qg.data(), sg.data());
-  quantize_rows(up, ne, H, qu.data(), su.data());
-  quantize_rows(down, H, ne, qd.data(), sd.data());
+  // rows in 16 bands over the cores
+  auto quant = [](const uint16_t* w, int rows, int cols, int8_t* q, uint16_t* s) {
+    const int bands = 16, per = (rows + bands - 1) / bands;
+    dispatch_apply(bands, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t b) {
+      const int r0 = int(b) * per, r1 = std::min(rows, r0 + per);
+      if (r0 < r1) quantize_rows(w + size_t(r0) * cols, r1 - r0, cols, q + size_t(r0) * cols, s + r0);
+    });
+  };
+  quant(gate, ne, H, qg.data(), sg.data());
+  quant(up, ne, H, qu.data(), su.data());
+  quant(down, H, ne, qd.data(), sd.data());
   scale_rows(sg.data(), ne, gs);
   scale_rows(su.data(), ne, us);
   scale_rows(sd.data(), H, ds);
@@ -190,6 +199,16 @@ bool Ffn::add_layer(int layer, int ne, const uint16_t* gate, const uint16_t* up,
     p.requests[layer] = req;
   }
   return true;
+}
+
+void Ffn::drop_layer(int layer) {
+  if (!has_layer(layer)) return;
+  @autoreleasepool {
+    NSError* e = nil;
+    msg_unload(p_->models[layer], &e);
+  }
+  p_->models[layer] = nil;
+  p_->requests[layer] = nil;
 }
 
 bool Ffn::has_layer(int layer) const { return size_t(layer) < p_->models.size() && p_->models[layer] != nil; }

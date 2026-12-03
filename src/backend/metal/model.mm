@@ -6,6 +6,7 @@
 #include "core/accept.hpp"
 
 #include <fcntl.h>
+#include <sys/sysctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -950,12 +951,78 @@ void Model::ane_setup() {
   }
   ane_in_ = q_->alloc(size_t(hidden_) * C_ * 2);
   ane_out_ = q_->alloc(size_t(hidden_) * C_ * 2);
-  ane_ne_ = ane::ane_channels(ffn_, 3840, 256);
-  std::fprintf(stderr, "metal model: Neural Engine split: %d of %d intermediate channels\n", ane_ne_, ffn_);
+  ane_ne_ = -1;  // set from the first layer's weights (ane_calibrate)
+}
+
+// The share is the channel count where the ANE slice and the GPU's rest take equally long. Trial slices of layer 0 at
+// each candidate give the ANE time (chunk of C_ rows); the GPU's full FFN time scales with the channels left to it.
+// The result is kept per machine (device name, OS build, widths, chunk) so the trials run once.
+int Model::ane_calibrate(Layer& L) {
+  NSString* name = [q_->dev name];
+  char osb[64] = "";
+  size_t n = sizeof(osb);
+  sysctlbyname("kern.osversion", osb, &n, nullptr, 0);
+  NSString* dir = [NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject
+      stringByAppendingPathComponent:@"ragon"];
+  NSString* file = [dir stringByAppendingFormat:@"/ane-share-%@-%s-%d-%d-%d.txt", [name stringByReplacingOccurrencesOfString:@" " withString:@"_"], osb, hidden_, ffn_, C_];
+  if (NSString* t = [NSString stringWithContentsOfFile:file encoding:NSUTF8StringEncoding error:nil]) {
+    const int v = t.intValue;
+    if (v > 0 && v < ffn_) return v;
+  }
+  const size_t F = size_t(ffn_), H = size_t(hidden_);
+  // the GPU's full FFN over C_ rows (output into scratch: the residual must stay untouched)
+  auto gpu_ms = [&] {
+    gemv(L.gate, xn_, gb_, C_, hidden_, ffn_, false);
+    gemv(L.up, xn_, gb_, C_, hidden_, ffn_, false, 2, true);
+    gemv(L.down, gb_, ub_, C_, ffn_, hidden_, false);
+    return q_->sync() * 1000.0;
+  };
+  gpu_ms();
+  double gfull = 1e30;
+  for (int r = 0; r < 3; ++r) gfull = std::min(gfull, gpu_ms());
+  const int scratch = int(layers_.size());
+  int best = 0;
+  double best_t = gfull;  // no ANE
+  std::string why;
+  for (int ne = 2048; ne <= int(F) / 2; ne += 1024) {
+    if (ane::ane_channels(ffn_, ne, 256) != ne) continue;
+    std::vector<uint16_t> dg(H * size_t(ne));
+    const uint16_t* d = wlay_.at(L.down.dq_off).host<uint16_t>();
+    for (size_t r = 0; r < H; ++r) std::memcpy(&dg[r * size_t(ne)], d + r * F + (F - ne), size_t(ne) * 2);
+    if (!ane_->add_layer(scratch, ne, wlay_.at(L.gate.dq_off).host<uint16_t>() + (F - ne) * H,
+                         wlay_.at(L.up.dq_off).host<uint16_t>() + (F - ne) * H, dg.data(), 1.0f, 1.0f, 1.0f, &why)) {
+      std::fprintf(stderr, "metal model: Neural Engine split off: %s\n", why.c_str());
+      return 0;
+    }
+    double a = 1e30;
+    for (int r = 0; r < 4; ++r) {
+      ane_->begin(scratch);
+      if (!ane_->join()) {
+        a = 1e30;
+        break;
+      }
+      if (r > 0) a = std::min(a, ane_->last_ms());
+    }
+    ane_->drop_layer(scratch);
+    const double t = std::max(a, gfull * double(F - size_t(ne)) / double(F));
+    std::fprintf(stderr, "metal model: ANE trial %d channels: slice %.1f ms, GPU rest %.1f ms\n", ne, a, gfull * double(F - size_t(ne)) / double(F));
+    if (t < best_t) {
+      best_t = t;
+      best = ne;
+    }
+  }
+  [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+  [[NSString stringWithFormat:@"%d\n", best] writeToFile:file atomically:YES encoding:NSUTF8StringEncoding error:nil];
+  return best;
 }
 
 void Model::ane_build(size_t i, Layer& L) {
   q_->sync();  // the layer's dequantized weights must be written before the CPU reads them
+  if (ane_ne_ < 0) {
+    ane_ne_ = ane_calibrate(L);
+    std::fprintf(stderr, "metal model: Neural Engine split: %d of %d intermediate channels\n", ane_ne_, ffn_);
+    if (ane_ne_ <= 0) return;
+  }
   const size_t F = size_t(ffn_), H = size_t(hidden_), ne = size_t(ane_ne_);
   const uint16_t* g = wlay_.at(L.gate.dq_off).host<uint16_t>() + (F - ne) * H;
   const uint16_t* u = wlay_.at(L.up.dq_off).host<uint16_t>() + (F - ne) * H;
@@ -1208,7 +1275,7 @@ void Model::prefill(const uint32_t* ids, int P) {
       }
     pm_sync(e, 0);
     if (ane_mode_ && !ane_tried_) ane_setup();
-    if (ane_ne_ > 0 && !ane_->has_layer(int(i))) ane_build(i, L);
+    if (ane_ && ane_ne_ != 0 && !ane_->has_layer(int(i))) ane_build(i, L);
     for (int c = 0; c < nc; ++c) {
       h_ = hall_.at(size_t(c) * C_ * row);
       layer(i, std::min(C_, P - c * C_), c * C_, nullptr);

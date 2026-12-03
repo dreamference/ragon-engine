@@ -43,6 +43,21 @@ int main() {
     for (int c = 0; c < cols; ++c)
       worst = std::fmax(worst, std::fabs(half_to_float(w[r * cols + c]) - q[r * cols + c] * half_to_float(sc[r])) / half_to_float(sc[r]));
   CHECK(worst <= 0.51);
+  {  // the clip lowers the squared error of a row with one outlier against the plain max scale
+    std::vector<uint16_t> r(256);
+    for (int i = 0; i < 256; ++i) r[i] = float_to_half(i == 7 ? 8.0f : 0.5f * std::sin(float(i)));
+    std::vector<int8_t> qq(256);
+    uint16_t ss;
+    quantize_rows(r.data(), 1, 256, qq.data(), &ss);
+    double e = 0, e0 = 0;
+    const float s0 = 8.0f / 127.0f;
+    for (int i = 0; i < 256; ++i) {
+      const float v = half_to_float(r[i]);
+      e += std::pow(v - qq[i] * half_to_float(ss), 2);
+      e0 += std::pow(v - std::nearbyint(v / s0) * s0, 2);
+    }
+    CHECK(e < e0);
+  }
   uint16_t s2[4];
   std::memcpy(s2, sc.data(), 8);
   scale_rows(s2, 4, 2.0f);
