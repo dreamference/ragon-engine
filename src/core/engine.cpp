@@ -212,6 +212,8 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : opts_(opts) {
   const bool store_asked = store_mb > 0 && opts_.prefix_checkpoints > 0;
   size_t store_size = 0, store_free = 0, store_reserve = size_t(16384) << 20;
   if (const char* e = std::getenv("RAGON_PREFIX_KV_RESERVE_MB")) store_reserve = size_t(std::atoll(e)) << 20;
+  // With the page pool the store holds the DeltaNet states only: its budget is set here, and each state buffer is
+  // allocated when the store first needs it (kept for reuse once released), so an idle server does not hold the budget.
   auto alloc_store_arena = [&] {
     if (!store_asked) return;
     size_t total_b = 0;
@@ -219,7 +221,9 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : opts_(opts) {
     const size_t want = size_t(store_mb) << 20, avail = store_free > store_reserve ? store_free - store_reserve : 0;
     size_t size = std::min(want, avail);
     size -= size % (size_t(2) << 20);
-    if (size >= (size_t(512) << 20) && gpu::device_alloc(&kv_arena_base_, size) == gpu::kSuccess) {
+    if (size >= (size_t(512) << 20) && kv_pages_) {
+      store_size = size;
+    } else if (size >= (size_t(512) << 20) && gpu::device_alloc(&kv_arena_base_, size) == gpu::kSuccess) {
       store_size = size;
     } else {
       gpu::last_error();
@@ -296,7 +300,7 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : opts_(opts) {
     s.rng.seed(seed_source());
   }
   s_ = &sessions_[0];
-  for (int i = 0; i < opts_.prefix_checkpoints; ++i) ckpt_slots_.push_back(alloc_slot());
+  ckpt_slots_.resize(std::max(opts_.prefix_checkpoints, 0));  // each allocated when first written (save_checkpoint)
   loadprof::mark("sessions, checkpoints");
   if (!opts_.draft_dir.empty()) {
     load_drafters();
@@ -522,20 +526,24 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : opts_(opts) {
     const int mb = store_mb;
     const size_t free_b = store_free, reserve = store_reserve, size = store_size;
     const char* when = kv_pages_ ? "before the page pool" : "after the engine's own memory";
-    if (kv_arena_base_) {
-      kv_arena_ = std::make_unique<ArenaAlloc>(size, size_t(2) << 20);
+    if (store_size) {
+      if (kv_arena_base_) kv_arena_ = std::make_unique<ArenaAlloc>(size, size_t(2) << 20);
       const size_t per_token = size_t(c.layers - n_linear_) * 2 * c.kv_heads * c.head_dim * sizeof(gpu::bf16);
       const size_t state = size_t(n_linear_) * (size_t(c.lin_v_heads) * c.lin_k_dim * c.lin_v_dim +
                                                size_t(c.lin_conv_channels()) * (c.conv_kernel - 1)) * sizeof(float);
       PrefixKvTree::Ops ops;
       ops.alloc = [this](size_t n) -> void* {
+        if (!kv_arena_) return store_buffer(n);
         size_t off = 0;
         return kv_arena_->alloc(n, &off) ? static_cast<char*>(kv_arena_base_) + off : nullptr;
       };
       // Stream-ordered reuse: every copy into or out of a range is queued on stream_ (the main or, swapped, the side
       // stream, which starts after the main stream's work and is joined before any other prefill), so a range given
       // out again is written only after the copies that read it.
-      ops.release = [this](void* p) { kv_arena_->release(static_cast<char*>(p) - static_cast<char*>(kv_arena_base_)); };
+      ops.release = [this](void* p) {
+        if (!kv_arena_) return store_spare_[store_size_of_.at(p)].push_back(p);
+        kv_arena_->release(static_cast<char*>(p) - static_cast<char*>(kv_arena_base_));
+      };
       ops.store = [this](void* buf, int buf_start, int buf_len, int from, int to) {
         kv_copy(buf, buf_start, buf_len, from, to, true);
       };
@@ -558,8 +566,9 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : opts_(opts) {
         ops.drop = [this](int page) { kv_book_->release(page); };
       }
       kv_tree_ = std::make_unique<PrefixKvTree>(size, kv_book_ ? 0 : per_token, state, std::move(ops));
-      std::fprintf(stderr, "prefix KV store: %zu MB of %d asked (%zu MB free %s, %zu kept free; %zu KB a token, %zu MB a state)\n",
-                   size >> 20, mb, free_b >> 20, when, reserve >> 20, per_token >> 10, state >> 20);
+      std::fprintf(stderr, "prefix KV store: %zu MB of %d asked%s (%zu MB free %s, %zu kept free; %zu KB a token, %zu MB a state)\n",
+                   size >> 20, mb, kv_arena_base_ ? "" : ", allocated as used", free_b >> 20, when, reserve >> 20,
+                   per_token >> 10, state >> 20);
     } else {
       std::fprintf(stderr, "prefix KV store: off (%zu MB free %s, %zu kept free, %d asked)\n", free_b >> 20, when,
                    reserve >> 20, mb);
@@ -747,6 +756,7 @@ Engine::~Engine() {
   if (kv_amax_) dump_kv_calib();
   kv_tree_.reset();
   if (kv_arena_base_) gpu::device_free(kv_arena_base_);
+  for (auto& [p, n] : store_size_of_) gpu::device_free(p);
   for (auto& e : emb_) gpu::free_async(e.second.p, stream_);
   emb_.clear();
   if (stream_) gpu::stream_sync(stream_);
@@ -1344,6 +1354,32 @@ void Engine::set_draft_block(int b) {
   opts_.draft_block = b;
 }
 
+void* Engine::store_buffer(size_t n) {
+  std::vector<void*>& spare = store_spare_[n];
+  if (!spare.empty()) {
+    void* p = spare.back();
+    spare.pop_back();
+    return p;
+  }
+  void* p = nullptr;
+  if (gpu::device_alloc(&p, n) != gpu::kSuccess) {
+    gpu::last_error();
+    return nullptr;  // the device is short: the store keeps what it has (the prompt is served, not stored)
+  }
+  store_size_of_[p] = n;
+  return p;
+}
+
+bool Engine::try_alloc_slot(StateSlot* out) {
+  try {
+    *out = alloc_slot();
+    return true;
+  } catch (const std::exception&) {
+    gpu::last_error();
+    return false;
+  }
+}
+
 Engine::StateSlot Engine::alloc_slot() {
   const ModelConfig& c = model_->config();
   StateSlot s;
@@ -1529,6 +1565,11 @@ void Engine::save_checkpoint(int pos, uint64_t epoch, const StateSlot* from, boo
     if (victim < 0) return;
     slot = ckpts_[victim].slot;
     ckpts_.erase(ckpts_.begin() + victim);
+  }
+  if (ckpt_slots_[slot].gdn.empty() && n_linear_ > 0) {
+    StateSlot fresh;
+    if (!try_alloc_slot(&fresh)) return;  // the device is short: this position is not kept, nothing else changes
+    ckpt_slots_[slot] = std::move(fresh);
   }
   // Stream-ordered: the copy completes before any later restore reads the slot (one stream, M4 §1).
   if (from) copy_slot(ckpt_slots_[slot], *from);
