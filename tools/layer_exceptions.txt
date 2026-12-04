@@ -1,0 +1,22 @@
+# Includes that cross the layer order today (tools/check_layers.py; CONTRIBUTING.md, rule 3), as
+# "<source> <included path>". This list only shrinks: a line goes when the dependency goes, a new crossing is
+# fixed in the code instead of added here, and the check fails on a stale or a new line.
+
+# The engine reaches the operators past the model: device buffers, launch helpers and the stream types it holds.
+src/core/engine.cpp src/core/kernels.cuh
+src/core/engine.hpp src/core/kernels.cuh
+src/core/engine.hpp src/core/lora_kernels.cuh
+src/core/engine_fanout.cpp src/core/kernels.cuh
+src/core/speculate.cpp src/core/kernels.cuh
+src/core/tree.hpp src/core/kernels.cuh
+
+# The engine samples rows of logits itself (host sampling is an operator).
+src/core/engine.hpp src/core/sampling.hpp
+src/core/engine_fanout.cpp src/core/sampling.hpp
+src/core/walk.hpp src/core/sampling.hpp
+
+# The device attention body takes the operators' shared types and geometry from their header.
+src/core/attention_body.cuh src/core/kernels.cuh
+
+# The API layer checks an adapter's name with the model loader's rule (lora_name_ok).
+src/serve/api.cpp src/core/lora.hpp
