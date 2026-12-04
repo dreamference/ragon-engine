@@ -15,7 +15,9 @@ using ragon::kForkYieldSeconds;
 using ragon::lendable_prefix;
 using ragon::lru_slot;
 using ragon::new_session_slot;
+using ragon::plan_slots;
 using ragon::protect_lift_due;
+using ragon::SlotPick;
 using ragon::SlotState;
 using ragon::thread_session_key;
 
@@ -138,6 +140,23 @@ void fork_admission() {
   expect(fork_admit(mixed, 4) == std::vector<A>{A::kFork, A::kPlain}, "only the forked session's continuer yields");
 }
 
+void slot_plan() {
+  // Two siblings of session 0, slot 2 empty, slot 1 running: the first forks into slot 2, the second waits for it.
+  const std::vector<SlotState> three = {unkeyed(10), unkeyed(1), SlotState{}};
+  const std::vector<bool> one_busy = {false, true, false};
+  std::vector<SlotPick> p = plan_slots({fq(0, 0, false, false), fq(0, 0, false, false)}, three, one_busy, 0);
+  expect(p[0].slot == 2 && p[0].from == 0 && p[0].fresh, "a fork takes the empty slot");
+  expect(p[1].slot < 0, "the continuer yields while its sibling forks");
+  // Every other slot runs a request: the forks wait for one rather than move their source on in place.
+  const std::vector<bool> others_busy = {false, true, true};
+  p = plan_slots({fq(0, 0, false, true), fq(0, 0, false, true)}, three, others_busy, 0);
+  expect(p[0].slot < 0 && p[1].slot < 0, "forks wait for a slot while other requests run");
+  // A continuation of a running request's session waits for it; one of an idle session takes it in place.
+  p = plan_slots({fq(-1, 1, true, false), fq(-1, 0, true, false)}, three, one_busy, 0);
+  expect(p[0].slot < 0, "a running session's continuation waits");
+  expect(p[1].slot == 0 && p[1].from < 0 && !p[1].fresh, "an idle session's continuation runs in place");
+}
+
 // A resume reads a session's KV only where a prefill wrote it: a fork of a context whose reply the parent decoded
 // shares the reply's tokens, but not the parent's KV for them (bench/fork's 50K exact probe).
 void lendable() {
@@ -160,6 +179,7 @@ int main() {
   lifting();
   thread_keys();
   fork_admission();
+  slot_plan();
   lendable();
   if (failures == 0) std::printf("session slot tests: all passed\n");
   return failures == 0 ? 0 : 1;
