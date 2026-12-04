@@ -1174,10 +1174,14 @@ template [[host_name("attn_flash6_128")]] kernel void attn_flash<6, 8, 128, 32>(
 template [[host_name("attn_flash6_192")]] kernel void attn_flash<6, 12, 192, 16>(device bfloat*, device bfloat*, device bfloat*, device float*, constant PrefAttnArgs&, constant uint&, uint2, uint, uint, uint);
 
 // attn_flash2: as attn_flash, with the online softmax on the QK^T cooperative tile in registers (no S round trip
-// through threadgroup memory), one cross-simdgroup row-max exchange per key block, per-thread partial row sums (combined
-// once at the end), and a lazy rescale: a row's reference max moves only when the block max exceeds it by more than
-// 2^8 (log2 domain), so O is rescaled only in the blocks where some row's max moved that far. Exact math: the final
-// division uses the same reference max as the numerator. Layout of the MPP destination (measured for 64x64 and 64x128
+// through threadgroup memory), per-thread partial row sums (combined once at the end), and a lazy rescale: a row's
+// reference max moves only when the block max exceeds it by more than 2^8 (log2 domain), so O is rescaled only in the
+// blocks where some row's max moved that far. Exact math: the final division uses the same reference max as the
+// numerator. The row max exceeds the reference by TAU iff one of the row's 16-column chunks does, and the lanes holding
+// a chunk see that alone; so each block writes P with the current reference into one of two P buffers and sets a
+// per-parity flag if any chunk needs a new max, and only flagged blocks (the first of every tile, rarely a later one)
+// exchange the row maxima across simdgroups, rewrite P and rescale O. One barrier a block instead of two: 2048 rows
+// at 32K keys take 12 % less time on an M5 Pro, and P, l and O are the same bit for bit. Layout of the MPP destination (measured for 64x64 and 64x128
 // over 8 simdgroups; 128-key blocks were slower, register pressure): elements 4g..4g+3 of a thread are 4 consecutive columns of one row, and lanes l, l^1, l^8, l^9
 // hold the same row's 16 consecutive columns starting at a multiple of 16 (a column chunk).
 // SPLIT (the verify rows, T <= 10): one 64-row tile, keys split in chunks of sp.x over grid x (sp.y chunks); o is
@@ -1188,6 +1192,14 @@ template [[host_name("attn_flash6_192")]] kernel void attn_flash<6, 12, 192, 16>
 // measures the layout at start (layout_probe) and runs the variant that matches, or none.
 template <uint LAY> inline uint f2_col(uint e) { return LAY == 0 ? e : (e & 1u) + (e >> 1) * 32u; }
 template <uint LAY> inline uint f2_chunk(uint c) { return LAY == 0 ? c / 16 : (c % 32) / 8; }
+template <uint LAY> inline void f2_store(threadgroup bfloat* p, float4 v) {  // a thread's 4 P values of one row
+  if (LAY == 0) {
+    *(threadgroup bfloat4*)p = bfloat4(v);
+  } else {
+    *(threadgroup bfloat2*)p = bfloat2(v.xy);
+    *(threadgroup bfloat2*)(p + 32) = bfloat2(v.zw);
+  }
+}
 template <uint G, uint BC, bool SPLIT, uint LAY>
 kernel void attn_flash2(device bfloat* qg [[buffer(0)]], device bfloat* kc [[buffer(1)]],
                         device bfloat* vc [[buffer(2)]], device float* o [[buffer(3)]],
@@ -1197,10 +1209,10 @@ kernel void attn_flash2(device bfloat* qg [[buffer(0)]], device bfloat* kc [[buf
   constexpr uint D = 256, BR = 64, NSG = 8, NG = BR * BC / (32 * NSG * 4), NCH = BC / 16;
   constexpr float TAU = 8.0f;
   static_assert(LAY == 0 || BC == 64, "the pair layout is measured for 64-key blocks");
-  threadgroup bfloat sP[BR * BC];
+  threadgroup bfloat sP[2][BR * BC];  // block it writes sP[it & 1] while others may still read the other one
   threadgroup float smx[NCH * BR];  // per column chunk row maxima, then the final per chunk row sums
   threadgroup float sa[BR];
-  threadgroup uint sflag;
+  threadgroup uint sflag, sneed[2];
   const uint kvh = tg.y, r0 = SPLIT ? 0 : tg.x * BR, rows = a.Tp * G, kw = (a.H / G) * D;
   auto tQ = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
       qg + (ulong)kvh * rows * D, dextents<int32_t, 2>(D, rows), array<int32_t, 2>{1, int(D)});
@@ -1208,8 +1220,10 @@ kernel void attn_flash2(device bfloat* qg [[buffer(0)]], device bfloat* kc [[buf
                                                                        array<int32_t, 2>{1, int(kw)});
   auto tV = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(vc + kvh * D, dextents<int32_t, 2>(D, a.kvp),
                                                                        array<int32_t, 2>{1, int(kw)});
-  auto tP = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>(sP, dextents<int32_t, 2>(BC, BR),
-                                                                            array<int32_t, 2>{1, int(BC)});
+  auto tP0 = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>(sP[0], dextents<int32_t, 2>(BC, BR),
+                                                                             array<int32_t, 2>{1, int(BC)});
+  auto tP1 = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>(sP[1], dextents<int32_t, 2>(BC, BR),
+                                                                             array<int32_t, 2>{1, int(BC)});
   constexpr auto d1 = matmul2d_descriptor(BR, BC, D, false, true, false);
   constexpr auto d2 = matmul2d_descriptor(BR, D, BC, false, false, false,
                                           matmul2d_descriptor::mode::multiply_accumulate);
@@ -1218,14 +1232,14 @@ kernel void attn_flash2(device bfloat* qg [[buffer(0)]], device bfloat* kc [[buf
   auto mQ = tQ.slice(0, r0);
   auto mK0 = tK.slice(0, 0);
   auto mV0 = tV.slice(0, 0);
-  auto cO = op2.template get_destination_cooperative_tensor<decltype(tP), decltype(mV0), float>();
+  auto cO = op2.template get_destination_cooperative_tensor<decltype(tP0), decltype(mV0), float>();
 #pragma unroll
   for (uint16_t i = 0; i < cO.get_capacity(); ++i)
     if (cO.is_valid_element(i)) cO[i] = 0.0f;
   auto cS = op1.template get_destination_cooperative_tensor<decltype(mQ), decltype(mK0), float>();
   // this thread's element groups: row, first column, valid key count (fixed for every block); per group row state
   uint rr[NG], cc[NG], nn[NG];
-  float m[NG], l[NG];
+  float m[NG], l[NG], xs[NG], ps[NG];
 #pragma unroll
   for (uint k = 0; k < NG; ++k) {
     const auto ix = cS.get_multidimensional_index(uint16_t(4 * k));
@@ -1237,66 +1251,83 @@ kernel void attn_flash2(device bfloat* qg [[buffer(0)]], device bfloat* kc [[buf
     l[k] = 0.0f;
   }
   const bool wr = (lane & 9) == 0;
-  if (tid == 0) sflag = ~0u;
+  if (tid == 0) sflag = sneed[0] = sneed[1] = ~0u;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
   const uint tfirst = r0 / G;
   const uint kend = tfirst < a.T ? a.pos0 + min((r0 + BR - 1) / G, a.T - 1) + 1 : 0;  // keys [0, kend)
   const uint nmin = tfirst < a.T ? a.pos0 + tfirst + 1 : 0;  // blocks ending at or below nmin need no mask
   const uint jb = SPLIT ? tg.x * sp.x : 0, je = SPLIT ? min(kend, jb + sp.x) : kend;
   for (uint j0 = jb, it = 0; j0 < je; j0 += BC, ++it) {
+    threadgroup bfloat* P = sP[it & 1];
     auto mK = tK.slice(0, j0);
     op1.run(mQ, mK, cS);
     const bool full = j0 + BC <= nmin;
+    bool need = false;
 #pragma unroll
     for (uint k = 0; k < NG; ++k) {
       float x = -INFINITY;
+      float4 p4;
 #pragma unroll
       for (uint e = 0; e < 4; ++e) {
         const uint i = 4 * k + e;
         const float s = (full || j0 + cc[k] + f2_col<LAY>(e) < nn[k]) ? cS[i] * M_LOG2E_F : -INFINITY;
         cS[i] = s;
         x = max(x, s);
+        p4[e] = m[k] == -INFINITY ? 0.0f : exp2(s - m[k]);
       }
       x = max(x, simd_shuffle_xor(x, 1));
       x = max(x, simd_shuffle_xor(x, 8));
-      if (wr) smx[f2_chunk<LAY>(cc[k]) * BR + rr[k]] = x;
+      xs[k] = x;
+      need = need || x > m[k] + TAU;
+      f2_store<LAY>(P + rr[k] * BC + cc[k], p4);
+      ps[k] = p4[0] + p4[1] + p4[2] + p4[3];
     }
+    if (need) sneed[it & 1] = it;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    bool resc = false;
+    if (sneed[it & 1] == it) {  // the same value in every thread: exchange the row maxima, rewrite P, rescale O
+      if (wr) {
 #pragma unroll
-    for (uint k = 0; k < NG; ++k) {
-      const uint r = rr[k];
-      float mx = smx[r];
+        for (uint k = 0; k < NG; ++k) smx[f2_chunk<LAY>(cc[k]) * BR + rr[k]] = xs[k];
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      bool resc = false;
 #pragma unroll
-      for (uint c = 1; c < NCH; ++c) mx = max(mx, smx[c * BR + r]);
-      float al = 1.0f;
-      if (mx > m[k] + TAU) {  // also the first finite block (m = -inf); O and l are still 0 then
-        if (m[k] != -INFINITY) {
-          al = exp2(m[k] - mx);
-          resc = true;
+      for (uint k = 0; k < NG; ++k) {
+        const uint r = rr[k];
+        float mx = smx[r];
+#pragma unroll
+        for (uint c = 1; c < NCH; ++c) mx = max(mx, smx[c * BR + r]);
+        float al = 1.0f;
+        if (mx > m[k] + TAU) {  // also the first finite block (m = -inf); O and l are still 0 then
+          if (m[k] != -INFINITY) {
+            al = exp2(m[k] - mx);
+            resc = true;
+          }
+          m[k] = mx;
         }
-        m[k] = mx;
-      }
-      float4 p4;
+        float4 p4;
 #pragma unroll
-      for (uint e = 0; e < 4; ++e) p4[e] = m[k] == -INFINITY ? 0.0f : exp2(cS[4 * k + e] - m[k]);
-      if (LAY == 0) {
-        *(threadgroup bfloat4*)(sP + r * BC + cc[k]) = bfloat4(p4);
-      } else {
-        *(threadgroup bfloat2*)(sP + r * BC + cc[k]) = bfloat2(p4.xy);
-        *(threadgroup bfloat2*)(sP + r * BC + cc[k] + 32) = bfloat2(p4.zw);
+        for (uint e = 0; e < 4; ++e) p4[e] = m[k] == -INFINITY ? 0.0f : exp2(cS[4 * k + e] - m[k]);
+        f2_store<LAY>(P + r * BC + cc[k], p4);
+        l[k] = l[k] * al + (p4[0] + p4[1] + p4[2] + p4[3]);
+        if (wr && f2_chunk<LAY>(cc[k]) == 0) sa[r] = al;
       }
-      l[k] = l[k] * al + (p4[0] + p4[1] + p4[2] + p4[3]);
-      if (wr && f2_chunk<LAY>(cc[k]) == 0) sa[r] = al;
-    }
-    if (resc) sflag = it;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sflag == it) {
+      if (resc) sflag = it;
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (sflag == it) {
 #pragma unroll
-      for (uint16_t i = 0; i < cO.get_capacity(); ++i)
-        if (cO.is_valid_element(i)) cO[i] *= sa[cO.get_multidimensional_index(i)[1]];
+        for (uint16_t i = 0; i < cO.get_capacity(); ++i)
+          if (cO.is_valid_element(i)) cO[i] *= sa[cO.get_multidimensional_index(i)[1]];
+      }
+    } else {
+#pragma unroll
+      for (uint k = 0; k < NG; ++k) l[k] = l[k] * 1.0f + ps[k];
     }
     auto mV = tV.slice(0, j0);
-    op2.run(tP, mV, cO);
+    if (it & 1)
+      op2.run(tP1, mV, cO);
+    else
+      op2.run(tP0, mV, cO);
   }
   // row sums: lanes, then column chunks
   threadgroup_barrier(mem_flags::mem_threadgroup);
