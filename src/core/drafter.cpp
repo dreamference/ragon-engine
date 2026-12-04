@@ -1,6 +1,7 @@
 #include "core/drafter.hpp"
 
 #include "backend/runtime.hpp"
+#include "core/load_profile.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -52,16 +53,69 @@ DraftConfig DraftConfig::from_file(const std::string& path) {
   return c;
 }
 
-DraftModel::DraftModel(const std::string& dir, bool nvfp4_copies) {
+namespace {
+// The BF16 matrices that get NVFP4 copies (BACKLOG 33): the fc and every layer's two conv kernel projections.
+std::vector<std::string> rounded_names(const DraftConfig& cfg) {
+  std::vector<std::string> names = {"fc.weight"};
+  for (int i = 0; i < cfg.layers; ++i) {
+    const std::string p = "layers." + std::to_string(i) + ".";
+    names.push_back(p + "attention_conv.kernel_projection.weight");
+    names.push_back(p + "mlp_conv.kernel_projection.weight");
+  }
+  return names;
+}
+}  // namespace
+
+size_t draft_upload_bytes(const std::string& dir, bool nvfp4_copies) {
+  const Checkpoint ck(dir);
+  std::map<std::string, size_t> copies;  // name -> N * K, the matrix's elements
+  if (nvfp4_copies)
+    for (const std::string& name : rounded_names(DraftConfig::from_file(dir + "/config.json"))) {
+      const TensorView& t = ck.get(name);
+      if (t.shape.size() != 2) throw std::runtime_error(name + ": not a matrix");
+      copies[name] = size_t(t.shape[0]) * size_t(t.shape[1]);
+    }
+  size_t n = 0;
+  for (const auto& [name, t] : ck.tensors())
+    if (name == "fc.weight" || !copies.count(name)) n += Uploader::slice(t.bytes);
+  for (const auto& [name, nk] : copies)  // E2M1 values (K / 2 per row), E4M3 scales (K / 16), the scale code table
+    n += Uploader::slice(nk / 2) + Uploader::slice(nk / 16) + Uploader::slice(kernels::kScaleCodes);
+  return n;
+}
+
+DraftRoundings round_drafter(const std::string& dir, bool nvfp4_copies) {
+  DraftRoundings out;
+  if (!nvfp4_copies) return out;
+  const DraftConfig cfg = DraftConfig::from_file(dir + "/config.json");
+  const Checkpoint ck(dir);
+  const std::vector<std::string> names = rounded_names(cfg);
+  std::vector<uint8_t> host;
+  for (const std::string& name : names) {
+    const TensorView& t = ck.get(name);
+    if (t.dtype != "BF16" || t.shape.size() != 2) throw std::runtime_error(name + ": not a BF16 matrix");
+    host.resize(t.bytes);
+    t.read(0, t.bytes, host.data());  // from the file, as the uploads read (no page of the mapping is touched)
+    out[name] = quantize_nvfp4(reinterpret_cast<const gpu::bf16*>(host.data()), static_cast<int>(t.shape[0]),
+                               static_cast<int>(t.shape[1]));
+  }
+  return out;
+}
+
+DraftModel::DraftModel(const std::string& dir, bool nvfp4_copies, DraftRoundings rounded, Uploader* shared) {
   cfg_ = DraftConfig::from_file(dir + "/config.json");
   Checkpoint ck(dir);
+  std::unique_ptr<Uploader> own;
+  if (!shared) {
+    own = std::make_unique<Uploader>(allocations_);
+    own->expect(draft_upload_bytes(dir, nvfp4_copies));
+  }
+  Uploader* const up = shared ? shared : own.get();
   auto upload = [&](const std::string& name, const std::string& dtype) -> const void* {
     const TensorView& t = ck.get(name);
     if (t.dtype != dtype) throw std::runtime_error(name + " is " + t.dtype + ", expected " + dtype);
-    void* p = nullptr;
-    check(gpu::device_alloc(&p, t.bytes), "cudaMalloc " + name);
-    check(gpu::memcpy_sync(p, t.data, t.bytes, gpu::kH2D), "upload " + name);
-    allocations_.push_back(p);
+    void* p = up->alloc(t.bytes);
+    up->put(p, t);
+    loadprof::record(name, p, t.bytes);
     bytes_ += t.bytes;
     return p;
   };
@@ -81,7 +135,7 @@ DraftModel::DraftModel(const std::string& dir, bool nvfp4_copies) {
     if (t.dtype != "U8" || sc.dtype != "F8_E4M3") throw std::runtime_error(prefix + ": not NVFP4");
     w.N = static_cast<int>(t.shape[0]);
     w.K = static_cast<int>(t.shape[1] * 2);
-    const Fp4Upload u = upload_nvfp4(t, sc, w.N, w.K, &bytes_, allocations_);
+    const Fp4Upload u = upload_nvfp4(*up, t, sc, w.N, w.K, &bytes_);
     w.w = u.w, w.table = u.table, w.scales = u.scales;
     const TensorView& s2 = ck.get(prefix + ".weight_scale_2");
     if (s2.dtype != "F32" || s2.bytes != 4) throw std::runtime_error(prefix + ".weight_scale_2 is not an F32 scalar");
@@ -98,11 +152,13 @@ DraftModel::DraftModel(const std::string& dir, bool nvfp4_copies) {
     Fp4Weight w;
     w.N = static_cast<int>(t.shape[0]);
     w.K = static_cast<int>(t.shape[1]);
-    const Nvfp4Host q = quantize_nvfp4(reinterpret_cast<const gpu::bf16*>(t.data), w.N, w.K);
+    const auto it = rounded.find(name);
+    if (it == rounded.end()) throw std::runtime_error(name + ": no NVFP4 rounding (round_drafter)");
+    const Nvfp4Host& q = it->second;
     TensorView v, sc;
     v.dtype = "U8", v.shape = {w.N, w.K / 2}, v.data = q.values.data(), v.bytes = q.values.size();
     sc.dtype = "F8_E4M3", sc.shape = {w.N, w.K / 16}, sc.data = q.scales.data(), sc.bytes = q.scales.size();
-    const Fp4Upload u = upload_nvfp4(v, sc, w.N, w.K, &bytes_, allocations_);
+    const Fp4Upload u = upload_nvfp4(*up, v, sc, w.N, w.K, &bytes_);
     w.w = u.w, w.table = u.table, w.scales = u.scales;
     w.scale2 = q.scale2;  // in_scale stays 1: the copies only take the rows path
     rel_sq_error_ = std::max(rel_sq_error_, q.rel_sq_error);
@@ -155,6 +211,8 @@ DraftModel::DraftModel(const std::string& dir, bool nvfp4_copies) {
     if (L.attn_kproj.N != 2 * cfg_.conv_taps * cfg_.conv_groups) throw std::runtime_error("drafter conv projection shape");
     layers_.push_back(L);
   }
+  up->done();  // waits for the last copies and repacks
+  loadprof::print_split("drafter");
 }
 
 DraftModel::~DraftModel() {

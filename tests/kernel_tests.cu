@@ -8,6 +8,7 @@
 #include <random>
 #include <vector>
 
+#include "backend/runtime.hpp"
 #include "core/kernels.cuh"
 
 namespace {
@@ -153,6 +154,32 @@ int main() {
     cudaFree(by);
   }
 #endif
+  {  // memset_sync / memset_async (a fill kernel on HIP): every offset and length around the 16-byte words, guards kept
+    const size_t cap = (size_t(1) << 20) + 64;
+    std::vector<uint8_t> host(cap), want(cap);
+    uint8_t* d = nullptr;
+    bool fill_ok = ragon::gpu::device_alloc(&d, cap) == ragon::gpu::kSuccess;
+    const size_t lens[] = {0, 1, 7, 15, 16, 17, 31, 33, 255, 4096 + 5, (size_t(1) << 20) + 3};
+    for (size_t off = 0; fill_ok && off < 18; ++off)
+      for (size_t n : lens)
+        for (int v : {0x00, 0xa5}) {
+          for (size_t i = 0; i < cap; ++i) want[i] = static_cast<uint8_t>(i * 31 + 7);
+          fill_ok &= ragon::gpu::memcpy_sync(d, want.data(), cap, ragon::gpu::kH2D) == ragon::gpu::kSuccess;
+          if (n + off > cap) continue;
+          const bool async = (off + n) & 1;
+          fill_ok &= (async ? ragon::gpu::memset_async(d + off, v, n, nullptr) : ragon::gpu::memset_sync(d + off, v, n)) ==
+                     ragon::gpu::kSuccess;
+          fill_ok &= ragon::gpu::memcpy_sync(host.data(), d, cap, ragon::gpu::kD2H) == ragon::gpu::kSuccess;
+          for (size_t i = off; i < off + n; ++i) want[i] = static_cast<uint8_t>(v);
+          if (host != want) {
+            std::printf("fill off=%zu n=%zu v=%#x: wrong bytes\n", off, n, v);
+            fill_ok = false;
+          }
+        }
+    ragon::gpu::device_free(d);
+    std::printf("%-26s %s\n", "memset (fill)", fill_ok ? "ok" : "FAIL");
+    ok &= fill_ok;
+  }
   if (const char* e = ragon::test::sync_error()) {
     std::printf("GPU error: %s\n", e);
     return 1;

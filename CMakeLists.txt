@@ -67,7 +67,7 @@ if(RAGON_BACKEND STREQUAL "hip")
   set(CMAKE_HIP_STANDARD_REQUIRED ON)
   set(RAGON_HIP_SOURCES src/core/topk.cu src/core/kernels.cu src/core/draft_kernels.cu src/core/sparse_head.cu
                         src/core/stream_gemm_hip.cu src/core/prefill_gemm_hip.cu src/core/prefill_gdn_hip.cu
-                        src/core/gemm_bf16_hip.cu src/core/launch_log_hip.cu)
+                        src/core/gemm_bf16_hip.cu src/core/launch_log_hip.cu src/backend/hip/fill.cu)
   set_source_files_properties(${RAGON_HIP_SOURCES} tests/topk_tests.cu tests/kernel_tests.cu tests/w0_tests.cu
                               tests/stream_gemm_hip_tests.cu tests/prefill_hip_tests.cu tests/memset_order_tests.cu
                               PROPERTIES LANGUAGE HIP)
@@ -105,7 +105,13 @@ if(RAGON_BACKEND STREQUAL "hip")
     find_package(JPEG REQUIRED)
     find_package(PNG REQUIRED)
     find_package(WebP CONFIG REQUIRED)
-    find_package(PCRE2 CONFIG REQUIRED COMPONENTS 8BIT)
+    find_package(PCRE2 CONFIG QUIET COMPONENTS 8BIT)
+    if(NOT PCRE2_FOUND)
+      # Linux distributions ship PCRE2 without its CMake package (Ubuntu 24.04): pkg-config, as the CUDA build does.
+      find_package(PkgConfig REQUIRED)
+      pkg_check_modules(PCRE2_PC REQUIRED IMPORTED_TARGET GLOBAL libpcre2-8)
+      add_library(PCRE2::8BIT ALIAS PkgConfig::PCRE2_PC)
+    endif()
     find_package(ICU REQUIRED COMPONENTS uc)
     find_package(Threads REQUIRED)
     if(WIN32)
@@ -126,7 +132,7 @@ if(RAGON_BACKEND STREQUAL "hip")
     add_library(ragon_tokenizer STATIC src/tokenizer/tokenizer.cpp src/tokenizer/chat_template.cpp)
     target_include_directories(ragon_tokenizer PUBLIC src)
     target_link_libraries(ragon_tokenizer PUBLIC PCRE2::8BIT ICU::uc nlohmann_json::nlohmann_json)
-    add_library(ragon_api STATIC src/serve/api.cpp src/serve/image_input.cpp)
+    add_library(ragon_api STATIC src/serve/api.cpp src/serve/image_input.cpp src/serve/host_memory.cpp)
     target_link_libraries(ragon_api PUBLIC ragon_core ragon_tokenizer JPEG::JPEG PNG::PNG WebP::webpdecoder)
     add_executable(ragon-run tools/ragon_run.cpp)
     target_link_libraries(ragon-run PRIVATE ragon_api)
@@ -296,7 +302,7 @@ target_link_libraries(ragon-tokenizer-threads-tests PRIVATE ragon_tokenizer Thre
 # The API layer without the HTTP library, so it is testable on its own.
 # Image decoding (VISION §20.3 (c)): libpng, libwebp, libjpeg-turbo from the distribution; nvJPEG opened at run time.
 pkg_check_modules(IMAGE_LIBS REQUIRED IMPORTED_TARGET libpng libwebp libjpeg)
-add_library(ragon_api STATIC src/serve/api.cpp src/serve/image_input.cpp)
+add_library(ragon_api STATIC src/serve/api.cpp src/serve/image_input.cpp src/serve/host_memory.cpp)
 target_link_libraries(ragon_api PUBLIC ragon_core ragon_tokenizer PkgConfig::IMAGE_LIBS ${CMAKE_DL_LIBS})
 
 # ragon-run: token ids or text in, tokens out; the correctness and speed harness.

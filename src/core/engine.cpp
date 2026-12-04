@@ -5,6 +5,8 @@
 #endif
 
 #include "backend/trace.hpp"
+#include "core/load_profile.hpp"
+#include "core/safetensors.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -12,6 +14,7 @@
 #include <cstdlib>
 #include <cmath>
 #include <fstream>
+#include <future>
 #include <stdexcept>
 
 #include "core/joint_cut.hpp"
@@ -88,11 +91,27 @@ void destroy_side_stream(gpu::Stream st, void* green) {
 
 }  // namespace
 
+namespace {
+// The paged KV pool's elements, page 0 included: opts' kv_pool_pages, at most what every session at max_context maps.
+size_t kv_pool_elems(const ModelConfig& c, const EngineOptions& o) {
+  constexpr int PT = kernels::kKvPageTokens;
+  int n_full = 0;
+  for (bool f : c.full_attention) n_full += f;
+  const long cap = long(o.sessions) * ((o.max_context + PT - 1) / PT);
+  const int pages = static_cast<int>(o.kv_pool_pages > 0 ? std::min<long>(o.kv_pool_pages, cap) : cap);
+  return size_t(n_full) * 2 * c.kv_heads * c.head_dim * PT * (size_t(pages) + 1);
+}
+}  // namespace
+
 template <typename T>
 T* Engine::alloc(size_t count) {
   void* p = nullptr;
+  const bool big = count * sizeof(T) >= (size_t(256) << 20);
   check(gpu::device_alloc(&p, std::max<size_t>(count, 1) * sizeof(T)), "cudaMalloc buffer");
+  if (big) loadprof::stamp("large buffer alloc");
   check(gpu::memset_sync(p, 0, std::max<size_t>(count, 1) * sizeof(T)), "cudaMemset buffer");
+  if (big) loadprof::stamp("large buffer zero");
+  loadprof::settle("gpu buffer memset", std::max<size_t>(count, 1) * sizeof(T));
   buffers_.push_back(p);
   return static_cast<T*>(p);
 }
@@ -156,13 +175,40 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : opts_(opts) {
   // it. A prompt's result does not depend on how its prefill is split (--chunk-check), so this changes no output bit.
   if (const char* e = std::getenv("RAGON_PREFILL_CHUNK"))
     opts_.prefill_chunk = std::max(kResumeAlign, std::atoi(e) - std::atoi(e) % kResumeAlign);
-  model_ = std::make_unique<Model>(model_dir);
+  loadprof::mark("engine start");
+  if (loadprof::on()) {
+    (void)gpu::device_sync();  // the runtime's start, timed on its own
+    loadprof::mark("gpu runtime init");
+  }
+  // The drafter's host half (its NVFP4 roundings) runs beside the target's upload, which waits mostly on the driver.
+  if (!opts_.draft_dir.empty())
+    draft_rounded_ = std::async(std::launch::async, [dir = opts_.draft_dir, nv = draft_nvfp4()] {
+      return round_drafter(dir, nv);
+    });
+  // The target's weights, the general drafter's and the paged KV pool come from one device block (Uploader): on
+  // gfx1151 under Windows a large allocation costs ~0.06 s per GiB while no other large one is live and 0.17-0.23 s
+  // per GiB while one is (the pool alone took 0.50 s, the drafter's block 0.30 s). Read-only bytes first, the pool
+  // at the block's end, so a write past the pool leaves the block as it left the pool's own allocation. Extra
+  // drafters, flat KV slots and everything else keep allocations of their own.
+  kv_pages_ = opts_.kv_pages;
+  if (const char* e = std::getenv("RAGON_KV_PAGES")) kv_pages_ = std::atoi(e) != 0;
+  const size_t pool_bytes =
+      kv_pages_ ? kv_pool_elems(ModelConfig::from_file(model_dir + "/config.json"), opts_) * sizeof(gpu::bf16) : 0;
+  load_ = std::make_unique<Uploader>(load_blocks_);
+  load_->expect(Model::text_upload_bytes(ragon::Checkpoint(model_dir)) +
+                (pool_bytes ? Uploader::slice(pool_bytes) : 0) +
+                (opts_.draft_dir.empty() ? 0 : draft_upload_bytes(opts_.draft_dir, draft_nvfp4())));
+  gpu::bf16* const pool = pool_bytes ? static_cast<gpu::bf16*>(load_->alloc_back(pool_bytes)) : nullptr;
+  model_ = std::make_unique<Model>(model_dir, load_.get());
+  loadprof::mark("target weights");
   const ModelConfig& c = model_->config();
   check(gpu::stream_create(&stream_, gpu::kStreamNonBlocking), "stream");
 
   const int C = c.lin_conv_channels(), Vs = c.lin_value_size();
   const int kvsize = c.kv_heads * c.head_dim;
+  loadprof::stamp("kv phase start");
   alloc_scratch();
+  loadprof::mark("scratch");
   pos_dev_ = alloc<int>(kernels::kMaxSeqs);
   rdelta_dev_ = alloc<int>(kernels::kMaxSeqs);
   check(gpu::memset_sync(rdelta_dev_, 0, kernels::kMaxSeqs * sizeof(int)), "rope deltas");
@@ -203,29 +249,37 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : opts_(opts) {
   const bool store_asked = store_mb > 0 && opts_.prefix_checkpoints > 0;
   size_t store_size = 0, store_free = 0, store_reserve = size_t(16384) << 20;
   if (const char* e = std::getenv("RAGON_PREFIX_KV_RESERVE_MB")) store_reserve = size_t(std::atoll(e)) << 20;
+  // With the page pool the store holds the DeltaNet states only: its budget is set here, and each state buffer is
+  // allocated when the store first needs it (kept for reuse once released), so an idle server does not hold the budget.
   auto alloc_store_arena = [&] {
     if (!store_asked) return;
     size_t total_b = 0;
     check(gpu::mem_info(&store_free, &total_b), "memory info");
+    // The load block's bytes for the pool and the drafter are taken already; the store sizes itself as when they
+    // were allocated after it.
+    if (load_) store_free += load_->room() + (pool_bytes ? Uploader::slice(pool_bytes) : 0);  // flat slots: loaded
+    loadprof::stamp("memory info");
     const size_t want = size_t(store_mb) << 20, avail = store_free > store_reserve ? store_free - store_reserve : 0;
     size_t size = std::min(want, avail);
     size -= size % (size_t(2) << 20);
-    if (size >= (size_t(512) << 20) && gpu::device_alloc(&kv_arena_base_, size) == gpu::kSuccess) {
+    if (size >= (size_t(512) << 20) && kv_pages_) {
+      store_size = size;
+    } else if (size >= (size_t(512) << 20) && gpu::device_alloc(&kv_arena_base_, size) == gpu::kSuccess) {
       store_size = size;
     } else {
       gpu::last_error();
       kv_arena_base_ = nullptr;
     }
+    loadprof::stamp("store arena");
   };
 
+  loadprof::stamp("buffers, vision, lora");
   // The session slots (M4 §1), each allocated in full here: nothing is allocated while serving.
   if (opts_.sessions < 1) throw std::runtime_error("sessions must be at least 1");
   sessions_.resize(opts_.sessions);
   layer_slot_.resize(c.layers);
   int n_full = 0;
   for (int i = 0; i < c.layers; ++i) layer_slot_[i] = c.full_attention[i] ? n_full++ : n_linear_++;
-  kv_pages_ = opts_.kv_pages;
-  if (const char* e = std::getenv("RAGON_KV_PAGES")) kv_pages_ = std::atoi(e) != 0;
   constexpr int PT = kernels::kKvPageTokens;
   const int pages_per_session = (opts_.max_context + PT - 1) / PT;
   if (kv_pages_) {
@@ -238,6 +292,7 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : opts_(opts) {
     // holds id * PT * D. The kernels see only a larger head stride: the same values, the same results. Verify passes
     // read faster so (4 sessions at 65,536: 35.1 tok/s against 33.8 interleaved). RAGON_KV_HEAD_MAJOR=0 interleaves.
     alloc_store_arena();  // P4f: the store first, the pool from what remains
+    loadprof::mark("prefix KV store");
     kv_page_elems_ = size_t(n_full) * 2 * kvsize * PT;
     const long cap = long(opts_.sessions) * pages_per_session;
     const int pool_pages = static_cast<int>(opts_.kv_pool_pages > 0 ? std::min<long>(opts_.kv_pool_pages, cap) : cap);
@@ -245,8 +300,11 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : opts_(opts) {
     kv_head_stride_ = kv_head_major_ ? (size_t(pool_pages) + 1) * PT * c.head_dim : size_t(PT) * c.head_dim;
     kv_page_unit_ = kv_head_major_ ? size_t(PT) * c.head_dim : kv_page_elems_;
     kernels::set_kv_layout(kv_head_stride_, c.head_dim);
-    kv_pool_ = alloc<gpu::bf16>(kv_page_elems_ * (size_t(pool_pages) + 1));
-    check(gpu::memset_sync(kv_pool_, 0, kv_page_elems_ * (size_t(pool_pages) + 1) * sizeof(gpu::bf16)), "KV pool");
+    if (kv_page_elems_ * (size_t(pool_pages) + 1) * sizeof(gpu::bf16) != pool_bytes)
+      throw std::logic_error("the KV pool's size differs from its share of the load block");
+    kv_pool_ = pool;
+    check(gpu::memset_sync(kv_pool_, 0, pool_bytes), "KV pool zero");  // committed at start, not while serving
+    loadprof::stamp("store arena, KV pool");
     kv_book_ = std::make_unique<KvPool>(pool_pages + 1);
     for (gpu::Event& ev : kv_release_ev_) check(gpu::event_create_flags(&ev, gpu::kEventDisableTiming), "KV release");
     std::fprintf(stderr,
@@ -254,6 +312,7 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : opts_(opts) {
                  "max_context\n",
                  kv_page_elems_ * 2.0 * pool_pages / 1e9, pool_pages, PT, kv_page_elems_ * 2 / 1e6,
                  long(pool_pages) * PT, pages_per_session);
+    loadprof::mark("KV pool");
   } else {
     // Head-major KV caches: one KV head's keys are one contiguous stream for the attention kernels.
     kernels::set_kv_layout(size_t(opts_.max_context) * c.head_dim, c.head_dim);
@@ -276,20 +335,23 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : opts_(opts) {
         s.vcache.push_back(alloc<gpu::bf16>(size_t(opts_.max_context) * kvsize));
       }
     }
-    for (int i = 0; i < n_linear_; ++i) {
-      s.gdn.push_back(alloc<float>(size_t(c.lin_v_heads) * c.lin_k_dim * c.lin_v_dim));
-      s.conv.push_back(alloc<float>(size_t(C) * (c.conv_kernel - 1)));
-    }
+    StateSlot live = alloc_slot();
+    s.gdn = std::move(live.gdn);
+    s.conv = std::move(live.conv);
     s.snap = alloc_slot();
     s.rng.seed(seed_source());
   }
   s_ = &sessions_[0];
-  for (int i = 0; i < opts_.prefix_checkpoints; ++i) ckpt_slots_.push_back(alloc_slot());
+  ckpt_slots_.resize(std::max(opts_.prefix_checkpoints, 0));  // each allocated when first written (save_checkpoint)
+  loadprof::mark("sessions, checkpoints");
   if (!opts_.draft_dir.empty()) {
     load_drafters();
+    loadprof::mark("drafter weights");
     alloc_drafter();
+    loadprof::mark("drafter buffers");
     if (opts_.lora_slots > 0) lora_alloc_drafter();
     alloc_sparse_head();
+    loadprof::mark("sparse head");
     std::fprintf(stderr, "drafter: %.2f GB, block %d, fc and conv projections %s\n", draft_->device_bytes() / 1e9,
                  opts_.draft_block,
                  draft_->nvfp4_copies()
@@ -298,6 +360,7 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : opts_(opts) {
   } else if (opts_.sessions > 1) {
     alloc_verify_rows();  // for step_batch
   }
+  load_.reset();  // the general drafter was the last load from the block
   if (sessions_.size() > 1) std::fprintf(stderr, "sessions: %zu resident\n", sessions_.size());
   logits_.resize(c.vocab);
   logits_host_ = logits_.data();
@@ -506,20 +569,24 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : opts_(opts) {
     const int mb = store_mb;
     const size_t free_b = store_free, reserve = store_reserve, size = store_size;
     const char* when = kv_pages_ ? "before the page pool" : "after the engine's own memory";
-    if (kv_arena_base_) {
-      kv_arena_ = std::make_unique<ArenaAlloc>(size, size_t(2) << 20);
+    if (store_size) {
+      if (kv_arena_base_) kv_arena_ = std::make_unique<ArenaAlloc>(size, size_t(2) << 20);
       const size_t per_token = size_t(c.layers - n_linear_) * 2 * c.kv_heads * c.head_dim * sizeof(gpu::bf16);
       const size_t state = size_t(n_linear_) * (size_t(c.lin_v_heads) * c.lin_k_dim * c.lin_v_dim +
                                                size_t(c.lin_conv_channels()) * (c.conv_kernel - 1)) * sizeof(float);
       PrefixKvTree::Ops ops;
       ops.alloc = [this](size_t n) -> void* {
+        if (!kv_arena_) return store_buffer(n);
         size_t off = 0;
         return kv_arena_->alloc(n, &off) ? static_cast<char*>(kv_arena_base_) + off : nullptr;
       };
       // Stream-ordered reuse: every copy into or out of a range is queued on stream_ (the main or, swapped, the side
       // stream, which starts after the main stream's work and is joined before any other prefill), so a range given
       // out again is written only after the copies that read it.
-      ops.release = [this](void* p) { kv_arena_->release(static_cast<char*>(p) - static_cast<char*>(kv_arena_base_)); };
+      ops.release = [this](void* p) {
+        if (!kv_arena_) return store_spare_[store_size_of_.at(p)].push_back(p);
+        kv_arena_->release(static_cast<char*>(p) - static_cast<char*>(kv_arena_base_));
+      };
       ops.store = [this](void* buf, int buf_start, int buf_len, int from, int to) {
         kv_copy(buf, buf_start, buf_len, from, to, true);
       };
@@ -542,13 +609,16 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : opts_(opts) {
         ops.drop = [this](int page) { kv_book_->release(page); };
       }
       kv_tree_ = std::make_unique<PrefixKvTree>(size, kv_book_ ? 0 : per_token, state, std::move(ops));
-      std::fprintf(stderr, "prefix KV store: %zu MB of %d asked (%zu MB free %s, %zu kept free; %zu KB a token, %zu MB a state)\n",
-                   size >> 20, mb, free_b >> 20, when, reserve >> 20, per_token >> 10, state >> 20);
+      std::fprintf(stderr, "prefix KV store: %zu MB of %d asked%s (%zu MB free %s, %zu kept free; %zu KB a token, %zu MB a state)\n",
+                   size >> 20, mb, kv_arena_base_ ? "" : ", allocated as used", free_b >> 20, when, reserve >> 20,
+                   per_token >> 10, state >> 20);
     } else {
       std::fprintf(stderr, "prefix KV store: off (%zu MB free %s, %zu kept free, %d asked)\n", free_b >> 20, when,
                    reserve >> 20, mb);
     }
   }
+  loadprof::mark("engine rest");
+  loadprof::write_hashes();
 }
 
 void Engine::swap_side() {
@@ -729,6 +799,7 @@ Engine::~Engine() {
   if (kv_amax_) dump_kv_calib();
   kv_tree_.reset();
   if (kv_arena_base_) gpu::device_free(kv_arena_base_);
+  for (auto& [p, n] : store_size_of_) gpu::device_free(p);
   for (auto& e : emb_) gpu::free_async(e.second.p, stream_);
   emb_.clear();
   if (stream_) gpu::stream_sync(stream_);
@@ -755,6 +826,8 @@ Engine::~Engine() {
     std::fprintf(stderr, "topk batch: %ld shared launches covering %ld sequences\n", topk_batch_launches_,
                  topk_batch_seqs_);
   for (void* p : buffers_) gpu::device_free(p);
+  load_.reset();
+  for (void* p : load_blocks_) gpu::device_free(p);  // the target's and general drafter's weights, the KV pool
   if (commit_done_) gpu::event_destroy(commit_done_);
   if (pend_free_) gpu::event_destroy(pend_free_);
   for (gpu::Event ev : kv_release_ev_)
@@ -849,17 +922,27 @@ std::vector<SlotState> Engine::slot_states() const {
   return out;
 }
 
-void Engine::load_drafters() {
+bool Engine::draft_nvfp4() const {
   bool nvfp4 = opts_.draft_nvfp4;
   if (const char* e = std::getenv("RAGON_DRAFT_NVFP4")) nvfp4 = std::atoi(e) != 0;
-  drafters_.push_back(std::make_unique<DraftModel>(opts_.draft_dir, nvfp4));
+  return nvfp4;
+}
+
+void Engine::load_drafters() {
+  const bool nvfp4 = draft_nvfp4();
+  DraftRoundings rounded;
+  {
+    loadprof::Timer tm(loadprof::split().host, "drafter roundings wait");
+    rounded = draft_rounded_.get();
+  }
+  drafters_.push_back(std::make_unique<DraftModel>(opts_.draft_dir, nvfp4, std::move(rounded), load_.get()));
   drafter_ids_.push_back("general");
   draft_ = drafters_[0].get();
   const DraftConfig& a = draft_->config();
   for (const auto& [id, dir] : opts_.extra_drafters) {
     if (std::find(drafter_ids_.begin(), drafter_ids_.end(), id) != drafter_ids_.end())
       throw std::runtime_error("drafter " + id + " named twice");
-    auto d = std::make_unique<DraftModel>(dir, nvfp4);
+    auto d = std::make_unique<DraftModel>(dir, nvfp4, round_drafter(dir, nvfp4));
     const DraftConfig& b = d->config();
     // MULTI_DRAFTER §5.1: the rings, scratch buffers and the sparse head are one shape, the first drafter's.
     const bool same = a.hidden == b.hidden && a.intermediate == b.intermediate && a.layers == b.layers &&
@@ -1330,12 +1413,43 @@ void Engine::set_draft_block(int b) {
   opts_.draft_block = b;
 }
 
+void* Engine::store_buffer(size_t n) {
+  std::vector<void*>& spare = store_spare_[n];
+  if (!spare.empty()) {
+    void* p = spare.back();
+    spare.pop_back();
+    return p;
+  }
+  void* p = nullptr;
+  if (gpu::device_alloc(&p, n) != gpu::kSuccess) {
+    gpu::last_error();
+    return nullptr;  // the device is short: the store keeps what it has (the prompt is served, not stored)
+  }
+  store_size_of_[p] = n;
+  return p;
+}
+
+bool Engine::try_alloc_slot(StateSlot* out) {
+  try {
+    *out = alloc_slot();
+    return true;
+  } catch (const std::exception&) {
+    gpu::last_error();
+    return false;
+  }
+}
+
+// One allocation per slot, each layer's DeltaNet and conv state a 256-byte aligned slice of it: a device allocation
+// and its zeroing cost ~1 ms each under Windows (HIP), and a slot of the 27B model has 48 layers of two.
 Engine::StateSlot Engine::alloc_slot() {
   const ModelConfig& c = model_->config();
+  const size_t gdn = size_t(c.lin_v_heads) * c.lin_k_dim * c.lin_v_dim, conv = size_t(c.lin_conv_channels()) * (c.conv_kernel - 1);
+  auto pad = [](size_t floats) { return (floats * sizeof(float) + 255) / 256 * 256 / sizeof(float); };
+  float* p = alloc<float>((pad(gdn) + pad(conv)) * std::max(n_linear_, 1));
   StateSlot s;
-  for (int i = 0; i < n_linear_; ++i) {
-    s.gdn.push_back(alloc<float>(size_t(c.lin_v_heads) * c.lin_k_dim * c.lin_v_dim));
-    s.conv.push_back(alloc<float>(size_t(c.lin_conv_channels()) * (c.conv_kernel - 1)));
+  for (int i = 0; i < n_linear_; ++i, p += pad(gdn) + pad(conv)) {
+    s.gdn.push_back(p);
+    s.conv.push_back(p + pad(gdn));
   }
   return s;
 }
@@ -1515,6 +1629,11 @@ void Engine::save_checkpoint(int pos, uint64_t epoch, const StateSlot* from, boo
     if (victim < 0) return;
     slot = ckpts_[victim].slot;
     ckpts_.erase(ckpts_.begin() + victim);
+  }
+  if (ckpt_slots_[slot].gdn.empty() && n_linear_ > 0) {
+    StateSlot fresh;
+    if (!try_alloc_slot(&fresh)) return;  // the device is short: this position is not kept, nothing else changes
+    ckpt_slots_[slot] = std::move(fresh);
   }
   // Stream-ordered: the copy completes before any later restore reads the slot (one stream, M4 §1).
   if (from) copy_slot(ckpt_slots_[slot], *from);

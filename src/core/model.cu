@@ -17,6 +17,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "core/load_profile.hpp"
 #include "core/safetensors.hpp"
 
 namespace ragon {
@@ -50,6 +51,12 @@ bool codable(const Checkpoint& ck, std::initializer_list<std::string> prefixes) 
   return true;
 }
 
+size_t env_size(const char* name, size_t def) {
+  const char* e = std::getenv(name);
+  return e && *e ? static_cast<size_t>(std::strtoull(e, nullptr, 10)) : def;
+}
+constexpr size_t kSliceAlign = 4096;
+size_t align_up(size_t n, size_t a) { return (n + a - 1) / a * a; }
 }  // namespace
 
 ModelConfig ModelConfig::from_file(const std::string& path) {
@@ -89,15 +96,42 @@ ModelConfig ModelConfig::from_file(const std::string& path) {
   return c;
 }
 
-Model::Model(const std::string& dir) : dir_(dir) {
+namespace {
+// The served checkpoint nests the text model under model.language_model.; a text-only one (the all-NVFP4 checkpoint
+// of LOWBIT §8 a1) has it under model.
+std::string text_prefix(const Checkpoint& ck) {
+  return ck.has("model.language_model.embed_tokens.weight") ? "model.language_model." : "model.";
+}
+}  // namespace
+
+// The text model's bytes as the uploader slices them: what the blocks are sized by. The F32 scalars read on the host
+// are counted too (a few MB of the block stay unused); the vision tower and the MTP head are not.
+size_t Model::text_upload_bytes(const Checkpoint& ck) {
+  const std::string prefix = text_prefix(ck);
+  size_t n = 0;
+  for (const auto& [name, t] : ck.tensors())
+    if (name.rfind(prefix, 0) == 0 || name.rfind("lm_head.", 0) == 0) n += Uploader::slice(t.bytes);
+  return n;
+}
+
+Model::Model(const std::string& dir, Uploader* shared) : dir_(dir) {
+  loadprof::stamp("model start");
   cfg_ = ModelConfig::from_file(dir + "/config.json");
-  Checkpoint ck(dir);
-  // The served checkpoint nests the text model under model.language_model.; a text-only one (the all-NVFP4
-  // checkpoint of LOWBIT §8 a1) has it under model.
-  prefix_ = ck.has("model.language_model.embed_tokens.weight") ? "model.language_model." : "model.";
+  const Checkpoint ck(dir);
+  loadprof::stamp("checkpoint open");
+  if (shared) {
+    up_ = shared;
+  } else {
+    own_up_ = std::make_unique<Uploader>(allocations_);
+    own_up_->expect(text_upload_bytes(ck));
+    up_ = own_up_.get();
+  }
+  loadprof::stamp("uploader");
+  prefix_ = text_prefix(ck);
   embed_ = static_cast<const gpu::bf16*>(upload(ck, prefix_ + "embed_tokens.weight", "BF16"));
   final_norm_ = static_cast<const gpu::bf16*>(upload(ck, prefix_ + "norm.weight", "BF16"));
   lm_head_ = fp4(ck, "lm_head");
+  loadprof::stamp("embed, lm head");
   for (int i = 0; i < cfg_.layers; ++i) {
     const std::string p = prefix_ + "layers." + std::to_string(i) + ".";
     LayerWeights L;
@@ -131,11 +165,18 @@ Model::Model(const std::string& dir) : dir_(dir) {
         throw std::runtime_error("unexpected linear-attention projection shapes in layer " + std::to_string(i));
     }
     layers_.push_back(L);
+    if (i % 16 == 15) loadprof::stamp("16 layers");
   }
   int nv = 0, np = 0, coded = 0;
   for (const LayerWeights& L : layers_)
     for (const Fp8Weight* w : {&L.q, &L.k, &L.v, &L.o, &L.in_qkv, &L.in_z, &L.out})
       if (w->w) ++np, nv += w->fp4, coded += w->fp4 && w->table;
+  loadprof::stamp("layers rest");
+  up_->done();  // waits for the last copies and repacks
+  own_up_.reset();
+  up_ = nullptr;
+  loadprof::stamp("uploader end");
+  loadprof::print_split("model");
   if (nv)
     std::fprintf(stderr, "checkpoint: %d of %d mixer projections in NVFP4 (%d scale-coded), %.2f GB on the device\n",
                  nv, np, coded, bytes_ / 1e9);
@@ -148,11 +189,21 @@ Model::~Model() {
 const void* Model::upload(const Checkpoint& ck, const std::string& name, const std::string& dtype) {
   const TensorView& t = ck.get(name);
   if (t.dtype != dtype) throw std::runtime_error(name + " is " + t.dtype + ", expected " + dtype);
-  void* d = nullptr;
-  check(gpu::device_alloc(&d, t.bytes), "cudaMalloc " + name);
-  check(gpu::memcpy_sync(d, t.data, t.bytes, gpu::kH2D), "upload " + name);
-  allocations_.push_back(d);
-  bytes_ += t.bytes;
+  return put(name, t);
+}
+
+const void* Model::put_host(const std::string& label, const void* host, size_t bytes) {
+  TensorView v;
+  v.data = static_cast<const uint8_t*>(host);
+  v.bytes = bytes;
+  return put(label, v);
+}
+
+const void* Model::put(const std::string& label, const TensorView& src) {
+  void* d = up_->alloc(src.bytes);
+  up_->put(d, src);
+  loadprof::record(label, d, src.bytes);
+  bytes_ += src.bytes;
   return d;
 }
 
@@ -164,61 +215,244 @@ float Model::scalar(const Checkpoint& ck, const std::string& name) {
   return v;
 }
 
-const uint8_t* upload_tiled(const TensorView& values, const TensorView* scales, int N, int K, size_t* bytes) {
-  auto to_device = [](const TensorView& t) {
-    void* d = nullptr;
-    check(gpu::device_alloc(&d, t.bytes), "cudaMalloc staging");
-    check(gpu::memcpy_sync(d, t.data, t.bytes, gpu::kH2D), "upload staging");
-    return static_cast<uint8_t*>(d);
-  };
-  const size_t tiled = scales ? kernels::tiled_bytes_nvfp4(N, K) : kernels::tiled_bytes_fp8(N, K);
-  void* out = nullptr;
-  check(gpu::device_alloc(&out, tiled), "cudaMalloc tiled");
-  uint8_t* v = to_device(values);
-  uint8_t* sc = scales ? to_device(*scales) : nullptr;
-  if (scales) kernels::retile_nvfp4(v, sc, static_cast<uint8_t*>(out), N, K, nullptr);
-  else kernels::retile_fp8(v, static_cast<uint8_t*>(out), N, K, nullptr);
-  check(gpu::device_sync(), "retile");
-  gpu::device_free(v);
-  if (sc) gpu::device_free(sc);
-  *bytes += tiled;
-  return static_cast<const uint8_t*>(out);
+
+Uploader::Uploader(std::vector<void*>& owned) : owned_(owned) {
+  block_ = env_size("RAGON_LOAD_BLOCK_MB", 65536) << 20;
+  staging_ = std::max<size_t>(env_size("RAGON_LOAD_STAGING_MB", 64), 1) << 20;
+  staging_n_ = std::clamp<size_t>(env_size("RAGON_LOAD_STAGING_N", 4), 1, 16);
+  threads_ = static_cast<int>(std::clamp<size_t>(env_size("RAGON_LOAD_THREADS", 4), 1, MappedFile::kLanes));
+  check(gpu::stream_create(&stream_, gpu::kStreamNonBlocking), "load stream");
 }
 
-Fp4Upload upload_nvfp4(const TensorView& values, const TensorView& scales, int N, int K, size_t* bytes,
-                       std::vector<void*>& owned, bool allow_codes) {
+Uploader::~Uploader() {
+  done();
+  if (loadprof::on() && blocks_)
+    std::fprintf(stderr, "load: blocks %d, %.4f GB held, %.4f GB handed out, %.4f GB expected\n", blocks_, held_ / 1e9,
+                 handed_ / 1e9, expect_ / 1e9);
+  if (stream_) gpu::stream_destroy(stream_);
+}
+
+void Uploader::done() {
+  finish();
+  for (size_t i = 0; i < 3; ++i) {
+    if (scratch_[i]) gpu::device_free(scratch_[i]);
+    scratch_[i] = nullptr, scratch_bytes_[i] = 0;
+  }
+  for (gpu::Event e : done_) gpu::event_destroy(e);
+  for (void* p : pinned_) gpu::host_free(p);
+  done_.clear(), pinned_.clear(), next_ = 0;
+}
+
+void Uploader::finish() {
+  if (!stream_) return;
+  loadprof::Timer tm(loadprof::split().h2d, "finish");
+  check(gpu::stream_sync(stream_), "load stream sync");
+}
+
+size_t load_block_bytes(size_t need, size_t left, size_t max) {
+  if (!max) return need;
+  return std::max(need, std::min(max, left >= need ? left : size_t(64) << 20));
+}
+
+void* alloc_block(size_t& bytes, size_t need, const std::function<bool(void**, size_t)>& try_alloc) {
+  for (size_t b = bytes;; b = std::max(need, align_up(b / 2, kSliceAlign))) {
+    void* p = nullptr;
+    if (try_alloc(&p, b)) return bytes = b, p;
+    if (b == need) throw std::runtime_error("cudaMalloc load block: " + std::to_string(need) + " bytes not free");
+  }
+}
+
+namespace {
+void* device_block(size_t& bytes, size_t need) {
+  return alloc_block(bytes, need, [](void** p, size_t b) {
+    if (gpu::device_alloc(p, b) == gpu::kSuccess) return true;
+    (void)gpu::last_error();  // a refused allocation leaves its error behind; the next check must not see it
+    return false;
+  });
+}
+}  // namespace
+
+size_t Uploader::slice(size_t bytes) { return align_up(std::max<size_t>(bytes, 1), kSliceAlign); }
+
+// A new current block for a slice of n bytes: what is still expected (this slice included), at most block_.
+void Uploader::block(size_t n) {
+  const size_t left = expect_ > handed_ ? expect_ - handed_ : 0;
+  size_t cap = load_block_bytes(n, left, block_);
+  void* p = nullptr;
+  {
+    loadprof::Timer tm(loadprof::split().alloc, "alloc block", cap);
+    p = device_block(cap, n);
+  }
+  owned_.push_back(p);
+  ++blocks_, held_ += cap;
+  cur_ = static_cast<uint8_t*>(p), used_ = 0, cap_ = cap;
+}
+
+void* Uploader::alloc(size_t bytes) {
+  const size_t n = slice(bytes);
+  if (!cur_ || used_ + n > cap_) block(n);
+  void* d = cur_ + used_;
+  used_ += n;
+  handed_ += n;
+  return d;
+}
+
+void* Uploader::alloc_back(size_t bytes) {
+  const size_t n = slice(bytes);
+  if (!cur_) block(n);
+  if (used_ + n > cap_) return alloc(bytes);  // the block was cut down (memory pressure): a block of its own
+  cap_ -= n;
+  handed_ += n;
+  return cur_ + cap_;
+}
+
+void Uploader::put(void* dst, const void* src, size_t bytes) {
+  TensorView v;
+  v.data = static_cast<const uint8_t*>(src);
+  v.bytes = bytes;
+  put(dst, v);
+}
+
+void Uploader::put(void* dst, const TensorView& src) {
+  for (size_t i = pinned_.size(); i < staging_n_; ++i) {  // the ring, made on first use (and again after done())
+    void* p = nullptr;
+    gpu::Event e = nullptr;
+    check(gpu::host_alloc(&p, staging_, gpu::kHostAllocDefault), "pinned staging");
+    check(gpu::event_create_flags(&e, gpu::kEventDisableTiming), "staging event");
+    pinned_.push_back(p), done_.push_back(e);
+  }
+  uint8_t* d = static_cast<uint8_t*>(dst);
+  const size_t bytes = src.bytes;
+  for (size_t off = 0; off < bytes; off += staging_) {
+    const size_t n = std::min(staging_, bytes - off);
+    const int i = next_;
+    next_ = (next_ + 1) % static_cast<int>(pinned_.size());
+    {
+      loadprof::Timer tm(loadprof::split().h2d, "staging wait");
+      check(gpu::event_sync(done_[i]), "staging event wait");
+    }
+    uint8_t* p = static_cast<uint8_t*>(pinned_[i]);
+    {
+      // The host side of the copy: a checkpoint tensor is read from its file straight into the pinned buffer, a part
+      // per thread, each thread through a file handle of its own.
+      loadprof::Timer tm(loadprof::split().read, "stage", n);
+      const int t = n >= (size_t(4) << 20) ? threads_ : 1;
+      if (t == 1) {
+        src.read(off, n, p, 0);
+      } else {
+        std::vector<std::thread> ts;
+        std::vector<std::exception_ptr> err(t);
+        const size_t part = align_up((n + t - 1) / t, 4096);
+        for (int k = 1; k < t; ++k) {
+          const size_t a = std::min(n, part * k), b = std::min(n, part * (k + 1));
+          if (a < b)
+            ts.emplace_back([=, &src, &err] {
+              try {
+                src.read(off + a, b - a, p + a, k);
+              } catch (...) {
+                err[k] = std::current_exception();
+              }
+            });
+        }
+        try {
+          src.read(off, std::min(n, part), p, 0);
+        } catch (...) {
+          err[0] = std::current_exception();
+        }
+        for (std::thread& th : ts) th.join();
+        for (const std::exception_ptr& e : err)
+          if (e) std::rethrow_exception(e);
+      }
+    }
+    loadprof::Timer tm(loadprof::split().h2d, "h2d enqueue", n);
+    check(gpu::memcpy_async(d + off, p, n, gpu::kH2D, stream_), "upload");
+    check(gpu::event_record(done_[i], stream_), "staging event");
+  }
+}
+
+uint8_t* Uploader::scratch(int slot, size_t bytes) {
+  if (bytes > scratch_bytes_[slot]) {
+    if (scratch_[slot]) {
+      check(gpu::stream_sync(stream_), "load stream sync");  // the old scratch may still be read
+      gpu::device_free(scratch_[slot]);
+    }
+    const size_t n = std::max(bytes, slot == 2 ? size_t(4096) : size_t(64) << 20);
+    loadprof::Timer tm(loadprof::split().alloc, "alloc scratch", n);
+    check(gpu::device_alloc(&scratch_[slot], n), "cudaMalloc load scratch");
+    scratch_bytes_[slot] = n;
+  }
+  return static_cast<uint8_t*>(scratch_[slot]);
+}
+
+const uint8_t* upload_tiled(Uploader& up, const TensorView& values, const TensorView* scales, int N, int K,
+                            size_t* bytes) {
+  const size_t tiled = scales ? kernels::tiled_bytes_nvfp4(N, K) : kernels::tiled_bytes_fp8(N, K);
+  uint8_t* out = static_cast<uint8_t*>(up.alloc(tiled));
+  uint8_t* v = up.scratch(0, values.bytes);
+  up.put(v, values);
+  uint8_t* sc = nullptr;
+  if (scales) {
+    sc = up.scratch(1, scales->bytes);
+    up.put(sc, *scales);
+  }
+  {
+    loadprof::Timer tm(loadprof::split().repack, "retile enqueue");
+    if (scales) kernels::retile_nvfp4(v, sc, out, N, K, up.stream());
+    else kernels::retile_fp8(v, out, N, K, up.stream());
+    check(gpu::last_error(), "retile");
+  }
+  loadprof::record(scales ? "tiled nvfp4" : "tiled fp8", out, tiled);
+  *bytes += tiled;
+  return out;
+}
+
+Fp4Upload upload_nvfp4(Uploader& up, const TensorView& values, const TensorView& scales, int N, int K, size_t* bytes,
+                       bool allow_codes) {
   static const bool codes = [] {
     const char* e = std::getenv("RAGON_SCALE_CODES");
     return !(e && std::atoi(e) == 0);
   }();
   uint8_t table[kernels::kScaleCodes], code_of[256];
   Fp4Upload u;
-  if (!codes || !allow_codes || !kernels::scale_code_table(scales.data, scales.bytes, table, code_of)) {
-    u.w = upload_tiled(values, &scales, N, K, bytes);
-    owned.push_back(const_cast<uint8_t*>(u.w));
+  bool coded = false;
+  if (codes && allow_codes) {
+    loadprof::Timer tm(loadprof::split().host, "scale codes", scales.bytes);
+    coded = kernels::scale_code_table(scales.data, scales.bytes, table, code_of);
+  }
+  if (!coded) {
+    u.w = upload_tiled(up, values, &scales, N, K, bytes);
     return u;
   }
-  auto dev = [&](size_t n, const void* host) {
-    void* d = nullptr;
-    check(gpu::device_alloc(&d, n), "cudaMalloc coded");
-    if (host) check(gpu::memcpy_sync(d, host, n, gpu::kH2D), "upload coded");
-    return static_cast<uint8_t*>(d);
-  };
-  uint8_t* v = dev(values.bytes, values.data);
-  uint8_t* sc = dev(scales.bytes, scales.data);
-  uint8_t* map = dev(256, code_of);
-  uint8_t* blob = dev(kernels::tiled_bytes_nvfp4_coded(N, K), nullptr);
-  uint8_t* raw = dev(scales.bytes, nullptr);
-  uint8_t* tab = dev(kernels::kScaleCodes, table);
-  kernels::retile_nvfp4_coded(v, sc, map, blob, raw, N, K, nullptr);
-  check(gpu::device_sync(), "retile coded");
-  gpu::device_free(v), gpu::device_free(sc), gpu::device_free(map);
-  owned.push_back(blob), owned.push_back(raw), owned.push_back(tab);
-  *bytes += kernels::tiled_bytes_nvfp4_coded(N, K) + scales.bytes + kernels::kScaleCodes;
+  const size_t nblob = kernels::tiled_bytes_nvfp4_coded(N, K);
+  uint8_t* v = up.scratch(0, values.bytes);
+  uint8_t* sc = up.scratch(1, scales.bytes);
+  uint8_t* map = up.scratch(2, 256);
+  uint8_t* blob = static_cast<uint8_t*>(up.alloc(nblob));
+  uint8_t* raw = static_cast<uint8_t*>(up.alloc(scales.bytes));
+  uint8_t* tab = static_cast<uint8_t*>(up.alloc(kernels::kScaleCodes));
+  up.put(v, values);
+  up.put(sc, scales);
+  up.put(map, code_of, 256);
+  up.put(tab, table, kernels::kScaleCodes);
+  {
+    loadprof::Timer tm(loadprof::split().repack, "retile coded enqueue");
+    kernels::retile_nvfp4_coded(v, sc, map, blob, raw, N, K, up.stream());
+    check(gpu::last_error(), "retile coded");
+  }
+  loadprof::record("coded nvfp4", blob, nblob);
+  loadprof::record("coded scales", raw, scales.bytes);
+  loadprof::record("coded table", tab, kernels::kScaleCodes);
+  *bytes += nblob + scales.bytes + kernels::kScaleCodes;
   u.w = blob;
   u.table = tab;
   u.scales = raw;
   return u;
+}
+
+Fp4Upload upload_nvfp4(const TensorView& values, const TensorView& scales, int N, int K, size_t* bytes,
+                       std::vector<void*>& owned, bool allow_codes) {
+  Uploader up(owned);
+  return upload_nvfp4(up, values, scales, N, K, bytes, allow_codes);
 }
 
 Nvfp4Host quantize_nvfp4(const gpu::bf16* w, int N, int K) {
@@ -295,11 +529,15 @@ Fp4Weight Model::fp4(const Checkpoint& ck, const std::string& prefix, bool codes
   if (!ct && t.dtype == "BF16" && t.shape.size() == 2) {
     w.N = static_cast<int>(t.shape[0]);
     w.K = static_cast<int>(t.shape[1]);
-    const Nvfp4Host q = quantize_nvfp4(reinterpret_cast<const gpu::bf16*>(t.data), w.N, w.K);
+    Nvfp4Host q;
+    {
+      loadprof::Timer tm(loadprof::split().host, "quantize");
+      q = quantize_nvfp4(reinterpret_cast<const gpu::bf16*>(t.data), w.N, w.K);
+    }
     TensorView v, s;
     v.dtype = "U8", v.shape = {w.N, w.K / 2}, v.data = q.values.data(), v.bytes = q.values.size();
     s.dtype = "F8_E4M3", s.shape = {w.N, w.K / 16}, s.data = q.scales.data(), s.bytes = q.scales.size();
-    const Fp4Upload u = upload_nvfp4(v, s, w.N, w.K, &bytes_, allocations_);
+    const Fp4Upload u = upload_nvfp4(*up_, v, s, w.N, w.K, &bytes_);
     w.w = u.w, w.table = u.table, w.scales = u.scales;
     w.scale2 = q.scale2;
     w.in_scale = kHeadInScale;
@@ -311,7 +549,7 @@ Fp4Weight Model::fp4(const Checkpoint& ck, const std::string& prefix, bool codes
   if (t.dtype != "U8" || s.dtype != "F8_E4M3") throw std::runtime_error(prefix + ": not NVFP4");
   w.N = static_cast<int>(t.shape[0]);
   w.K = static_cast<int>(t.shape[1] * 2);
-  const Fp4Upload u = upload_nvfp4(t, s, w.N, w.K, &bytes_, allocations_, codes);
+  const Fp4Upload u = upload_nvfp4(*up_, t, s, w.N, w.K, &bytes_, codes);
   w.w = u.w, w.table = u.table, w.scales = u.scales;
   if (ct) {
     w.scale2 = 1.f / scalar(ck, prefix + ".weight_global_scale");
@@ -339,8 +577,7 @@ Fp8Weight Model::fp8(const Checkpoint& ck, const std::string& prefix, bool codes
   if (t.dtype != "F8_E4M3") throw std::runtime_error(prefix + ": not FP8");
   w.N = static_cast<int>(t.shape[0]);
   w.K = static_cast<int>(t.shape[1]);
-  w.w = upload_tiled(t, nullptr, w.N, w.K, &bytes_);
-  allocations_.push_back(const_cast<uint8_t*>(w.w));
+  w.w = upload_tiled(*up_, t, nullptr, w.N, w.K, &bytes_);
   w.scale = scalar(ck, prefix + ".weight_scale");
   w.in_scale = scalar(ck, prefix + ".input_scale");
   return w;
@@ -361,17 +598,15 @@ Bf16Weight Model::bf16_linear(const Checkpoint& ck, const std::string& prefix) {
   if (s.bytes != size_t(w.N) * (w.K / 16)) throw std::runtime_error(prefix + ": unexpected scale shape");
   const float g = scalar(ck, prefix + ".weight_global_scale");
   std::vector<gpu::bf16> h(size_t(w.N) * w.K);
-  for (size_t i = 0; i < h.size(); ++i) {
-    const uint8_t b = t.data[i / 2];
-    const float v = kE2M1[i % 2 ? b >> 4 : b & 15] * e4m3_value(s.data[i / 16]);
-    h[i] = gpu::bf16_from_float(v / g);
+  {
+    loadprof::Timer tm(loadprof::split().host, "dequant");
+    for (size_t i = 0; i < h.size(); ++i) {
+      const uint8_t b = t.data[i / 2];
+      const float v = kE2M1[i % 2 ? b >> 4 : b & 15] * e4m3_value(s.data[i / 16]);
+      h[i] = gpu::bf16_from_float(v / g);
+    }
   }
-  void* d = nullptr;
-  check(gpu::device_alloc(&d, h.size() * 2), "cudaMalloc " + prefix);
-  check(gpu::memcpy_sync(d, h.data(), h.size() * 2, gpu::kH2D), "upload " + prefix);
-  allocations_.push_back(d);
-  bytes_ += h.size() * 2;
-  w.w = static_cast<const gpu::bf16*>(d);
+  w.w = static_cast<const gpu::bf16*>(put_host(prefix, h.data(), h.size() * 2));
   return w;
 }
 
