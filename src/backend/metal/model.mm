@@ -331,11 +331,10 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk, bool 
     }
   }
 
-  // A prompt's last chunk may run up to Ct_ rows (the chunk plus an eighth): a short tail joins the chunk before it
-  // instead of running as a chunk of its own, whose few rows take the GEMV path through every layer (15 rows after
-  // a 2048-row chunk cost 0.45 s on an M5 Max).
+  // A prompt's last chunk may run up to Ct_ rows (the chunk plus an eighth): a tail of 64 rows or more joins the chunk
+  // before it instead of running as a chunk of its own (prefill(); 0.08 s off a 2148-token prompt on an M5 Pro).
   Ct_ = C_;
-  if (C_ >= 256) Ct_ = C_ + pad64(C_ / 8);
+  if (C_ >= 256 && C_ % 64 == 0) Ct_ = C_ + pad64(C_ / 8);  // a folded tail keeps the 64-row tiles of its own chunk
   const size_t C = size_t(pad64(Ct_));  // prefill matmuls write whole 64-row tiles
   const size_t conv_w = size_t(2 * Hk_ * Dk_ + Hv_ * Dv_);
   ids_ = q.alloc(C * 4);
@@ -1434,21 +1433,31 @@ void Model::greedy_wait(int k) {
 }
 
 void Model::prefill(const uint32_t* ids, int P) {
-  // chunks of C_ rows, the last one taking the rest up to Ct_ rows (a short tail joins the chunk before it)
+  // Chunks of C_ rows; the last one takes the rest up to Ct_ rows when the rows past C_ are at least fold_min: a tail
+  // that long runs the matmul, chunked-GDN and flash-attention paths as a chunk of its own would, row for row, so the
+  // fold leaves the output bit for bit. A shorter tail stays a chunk of its own: its rows take the GEMV, token-loop
+  // and multi-query paths, whose sums differ (folding 15 rows into 2048 moved a greedy token at 66 of 400).
+  const int fold_min = std::max(mm_min_, gdn_min_);
   std::vector<int> cs;
   for (int s = 0; s < P;) {
-    const int T = P - s <= Ct_ ? P - s : C_;
+    const int r = P - s, T = r <= C_ || (r <= Ct_ && r - C_ >= fold_min) ? r : C_;
     cs.push_back(s);
     s += T;
   }
-  cs.push_back(P);
+  // A last chunk under fold_min rows runs after the others as a forward of its own (the per-chunk path, same sums):
+  // inside the layer-major loop its rows cost 0.30 s on an M5 Pro, as a forward with its flushes 0.13 s.
+  const bool tail = cs.size() > 1 && P - cs.back() < fold_min;
+  const int Pm = tail ? cs.back() : P;  // the rows before the tail
+  if (tail) cs.pop_back();
+  cs.push_back(Pm);
   const int nc = int(cs.size()) - 1;
   if (!layer_major_ || nc == 1 || wdq_.empty()) {
     for (int c = 0; c < nc; ++c) forward(ids + cs[size_t(c)], cs[size_t(c) + 1] - cs[size_t(c)], cs[size_t(c)], false);
+    if (tail) forward(ids + Pm, P - Pm, Pm, false);
     return;
   }
   if (P > max_ctx_) fail("prefill: context exceeds max_ctx");
-  sh_observe(ids, P, 0);  // the layer-major path does not go through forward()
+  sh_observe(ids, Pm, 0);  // the layer-major path does not go through forward()
   auto lins = [](Layer& L) { return std::array<Lin*, 10>{&L.qkv, &L.z, &L.out, &L.q, &L.k, &L.v, &L.o, &L.gate, &L.up, &L.down}; };
   if (wlay_.empty()) {
     size_t cap = 0;
@@ -1467,8 +1476,8 @@ void Model::prefill(const uint32_t* ids, int P) {
   const size_t row = size_t(hidden_) * 4, hb = (size_t(win - 1) * C_ + size_t(pad64(Ct_))) * row;
   if (hall_.empty() || [hall_.buf length] < hb) hall_ = q_->alloc(hb);
   const View h0 = h_;
-  cap_lo_ = std::max(0, P - cap_rows_);  // the drafter's context: the prompt's last rows only
-  cap_hi_ = P;
+  cap_lo_ = std::max(0, Pm - cap_rows_);  // the drafter's context: the prompt's last rows only
+  cap_hi_ = Pm;
   int c0 = 0;
   for (; c0 < nc; c0 += win) {
     const int c1 = std::min(nc, c0 + win);
@@ -1509,6 +1518,11 @@ void Model::prefill(const uint32_t* ids, int P) {
   c0 -= win;  // the last window: it holds row P - 1
   h_ = h0;
   if (has_draft()) draft_materialize(cap_hi_ - cap_lo_, cap_lo_);
+  if (tail) {
+    q_->sync();
+    forward(ids + Pm, P - Pm, Pm, false);
+    return;
+  }
   norm(hall_.at((size_t(P - 1) - size_t(cs[size_t(c0)])) * row), final_norm_, View{}, xn_, 1, hidden_, 1, hidden_, 0, hidden_, 0, 0);
   gemv(head_, xn_, logits_, 1, hidden_, V_, false);
   const double th = q_->sync();
