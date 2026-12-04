@@ -357,6 +357,20 @@ class Driver(unittest.TestCase):
             self.assertLessEqual(set(pr.get("estimate", {})), set(g.ESTIMATE))
             self.assertEqual(len(pr["p1_cases"]), 2)
 
+    def test_p1_pool_case_exceeds_the_host(self):
+        # P1's second start must not fit: the engine shrinks an explicit --kv-pool-mb to what the sessions can use
+        # (win2 run of 2026-12-04: --kv-pool-mb 200000 alone gave a 39 GB pool for 3 sessions, served, no refusal), so
+        # the case asks for sessions whose KV at max context (64 KiB a token, the 27B model) fills the box on its own.
+        host_mb = {"gb10": 128 * 1024, "win2": 128 * 1024}
+        for name in ("gb10", "win2"):
+            with open(os.path.join(HERE, f"{name}.json")) as f:
+                pr = json.load(f)
+            args = dict(zip(pr["serve_args"][::2], pr["serve_args"][1::2]), **pr["p1_cases"]["pool-larger-than-host"])
+            need_mb = int(args["--sessions"]) * int(args["--max-context"]) * 64 // 1024
+            self.assertGreaterEqual(need_mb, host_mb[name], name)  # the KV alone fills the host; the weights come on top
+            if "--kv-pool-mb" in args:
+                self.assertGreater(int(args["--kv-pool-mb"]), host_mb[name], name)
+
     def test_host_memory_is_readable_here(self):
         m = hostmem.mem_now()
         self.assertGreater(m["mem_available_mb"], 0)

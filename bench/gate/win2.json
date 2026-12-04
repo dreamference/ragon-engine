@@ -15,7 +15,7 @@
  "path": ["C:\\TheRock\\build\\bin", "C:\\ragon-trial\\w1dt\\vcpkg\\installed\\x64-windows\\bin"],
  "p1_cases": {
   "host-reserve": {"--host-reserve-mb": "10000000"},
-  "pool-larger-than-host": {"--kv-pool-mb": "200000"}
+  "pool-larger-than-host": {"--max-context": "262144", "--sessions": "8", "--kv-pool-mb": "200000"}
  },
  "p2": {"server_flags": {"--admit-reserve-mb": "12288"}, "target_mb": 10240, "streams": 8, "ballast_after_s": 60},
  "p3": {"server_flags": {"--sessions": "8", "--max-context": "65536"}, "streams": 16, "warm": true},
