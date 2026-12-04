@@ -438,5 +438,19 @@ class Guard(unittest.TestCase):
 
 LONG_CONVERSATION_SHA256 = "3ff604e15118094d066350de9f708936723d42b3874855606ad8fe5aa197c14f"
 
+
+class TimeoutText(unittest.TestCase):
+    """A P1 start killed at its timeout keeps what it wrote on both streams, as str (Windows) or bytes."""
+
+    def test_both_streams_str_and_bytes(self):
+        import subprocess
+        sys.path.insert(0, HERE)
+        import gate
+        e = subprocess.TimeoutExpired(["x"], 300, output="loading weights\n", stderr="KV pool: 195 GB\n")
+        self.assertEqual(gate.timeout_text(e), "loading weights\nKV pool: 195 GB\n")
+        e = subprocess.TimeoutExpired(["x"], 300, output=b"loading\n", stderr=None)
+        self.assertEqual(gate.timeout_text(e), "loading\n")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -279,6 +279,15 @@ def eviction_count(url):
     return sum(float(x) for x in v) if v else None
 
 
+def timeout_text(e):
+    """What a process killed at its timeout wrote, both streams: subprocess.run gives them as str on Windows (it reads
+    them after the kill) and as bytes, possibly partial, elsewhere; P1 kept only bytes stdout, so on Windows a start
+    that did not refuse left an empty log (gate run of 2026-12-04)."""
+    def text(x):
+        return x.decode(errors="replace") if isinstance(x, bytes) else (x or "")
+    return text(e.stdout) + text(e.stderr)
+
+
 def l3_first_turn(bodies_path):
     """L3's request: the first agentlong turn, greedy as run.py sends it. The stored bodies carry no temperature, so
     as stored they are sampled at the checkpoint's default (1.0) from a seed drawn at each server start: 3 of 3 cold
@@ -478,7 +487,7 @@ class Gate:
                                    env=self.server_env)
                 rc, txt = p.returncode, p.stdout + p.stderr
             except subprocess.TimeoutExpired as e:
-                rc, txt = None, (e.stdout or b"").decode(errors="replace") if isinstance(e.stdout, bytes) else ""
+                rc, txt = None, timeout_text(e)
             (d / f"{case}.log").write_text(txt)
             reason = next((ln.strip() for ln in txt.splitlines() if "refus" in ln), "")
             res.append({"case": case, "flags": extra, "exit": rc, "seconds": round(time.time() - t0, 1),
