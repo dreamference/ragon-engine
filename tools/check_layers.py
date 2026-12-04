@@ -52,6 +52,8 @@ LAYERS: dict[str, tuple[str, ...]] = {
         # The scheduler's policies live beside the server but decide scheduling and memory.
         "src/serve/admission.hpp", "src/serve/floor.hpp", "src/serve/kv_policy.hpp", "src/serve/pairing.hpp",
         "src/serve/step_trace.hpp",
+        # Where a joint prefill chunk ends and where a request starts (a resumed session or a fresh one).
+        "src/core/joint_cut.hpp", "src/core/session_start.hpp",
     ),
     "model": (
         "src/core/model.hpp", "src/core/model.cu", "src/core/drafter.hpp", "src/core/drafter.cpp",
@@ -65,10 +67,13 @@ LAYERS: dict[str, tuple[str, ...]] = {
         "src/core/lora_kernels.cu", "src/core/stream_gemm.cu", "src/core/prefill_gemm.cu", "src/core/gemm_bf16.cu",
         "src/core/prefill_gdn.cu", "src/core/topk.cu", "src/core/sparse_head.cu", "src/core/draft_kernels.cu",
         "src/core/sampling.hpp", "src/core/sampling.cpp",
+        # The HIP build's translation units, each beside its CUDA twin.
+        "src/core/stream_gemm_hip.cu", "src/core/prefill_gemm_hip.cu", "src/core/gemm_bf16_hip.cu",
+        "src/core/prefill_gdn_hip.cu", "src/core/launch_log_hip.cu",
         "src/backend/metal/device.hpp", "src/backend/metal/device.mm",
     ),
     "kernels": (
-        "src/core/attention_body.cuh", "src/core/elem.cuh",
+        "src/core/attention_body.cuh", "src/core/attention_body_hip.cuh", "src/core/elem.cuh",
         "src/backend/metal/kernels.metal",
     ),
     PLATFORM: (

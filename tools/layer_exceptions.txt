@@ -20,3 +20,19 @@ src/core/attention_body.cuh src/core/kernels.cuh
 
 # The API layer checks an adapter's name with the model loader's rule (lora_name_ok).
 src/serve/api.cpp src/core/lora.hpp
+# The 0.9.10 line's crossings when the layer check met it (its platform backends and tools), listed as they were.
+# The HIP backend's persistent kernel and its stubs take the operators' launch API and the vision model's types.
+src/backend/hip/persistent.cpp src/core/kernels.cuh
+src/backend/hip/w1_stubs.cpp src/core/kernels.cuh
+src/backend/hip/w1_stubs.cpp src/core/lora_kernels.cuh
+src/backend/hip/w1_stubs.cpp src/core/vision.hpp
+# The Metal model accepts drafted tokens with the engine's rule.
+src/backend/metal/model.mm src/core/accept.hpp
+# The API layer and the Metal server sample with the operators' host sampling; the Metal server and its run tool
+# drive the Metal model directly (the Mac build has no engine layer of its own yet).
+src/serve/api.hpp src/core/sampling.hpp
+src/serve/metal_serve.mm src/core/sampling.hpp
+src/serve/metal_serve.mm src/backend/metal/model.hpp
+tools/metal/ragon_metal_run.mm src/backend/metal/model.hpp
+# The tensor hash tool reads checkpoints through the model loader.
+tools/ragon_tensor_hash.cpp src/core/safetensors.hpp
