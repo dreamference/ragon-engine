@@ -322,6 +322,7 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk) {
   if (const char* v = std::getenv("RAGON_METAL_NORM_FOLD")) fold_ = std::atoi(v) != 0;
   if (const char* v = std::getenv("RAGON_METAL_LAYER_MAJOR")) layer_major_ = std::atoi(v) != 0;
   if (const char* v = std::getenv("RAGON_METAL_FLUSH")) flush_ = std::max(0, std::atoi(v));
+  if (const char* v = std::getenv("RAGON_METAL_ROWS")) row_cost_ = std::string(v) == "cost";
   // Decode attention: the GQA-fused kernel by default; RAGON_METAL_ATTN_OLD=1 keeps the per-head kernel for A/B checks.
   attn_gqa_ = std::getenv("RAGON_METAL_ATTN_OLD") == nullptr;
   if (const char* v = std::getenv("RAGON_METAL_ATTN_NCH")) attn_nch_ = std::max(1, std::atoi(v));
@@ -1624,7 +1625,19 @@ int Model::speculate(uint32_t anchor, int pos, int B, const std::vector<int>& ba
   if (pend_n_) fail("speculate: the last deferred step is not committed");
   using clk = std::chrono::steady_clock;
   const auto t0 = clk::now();
-  const bool fix = fixed && !fixed->empty();
+  const bool cost = row_cost_ && !smp;
+  if (cost && row_pend_.bucket >= 0 && row_pend_.slot == cur_ && row_pend_.end == pos) {
+    const double ms = std::chrono::duration<double, std::milli>(t0 - row_pend_.t0).count();
+    row_record(row_pend_.bucket, row_pend_.shape, row_pend_.tok, ms);
+    if (row_pend_.bucket < 4) row_record(4, 0, row_pend_.tok, ms);  // a drafted step, against the lookup
+  }
+  row_pend_.bucket = -1;
+  ++row_step_;
+  bool fix = fixed && !fixed->empty();
+  if (fix && cost && !row_pick(4)) {
+    fix = false;
+    ++row_lookup_declined;
+  }
   if (fix) B = int(fixed->size()) + 1;
   if (B < 2 || (!fix && B > dblock_) || B > 15 || B > vmax_) fail("speculate: block length out of range");
   if (banned.size() > 8) fail("speculate: more than 8 banned ids");
@@ -1676,6 +1689,22 @@ int Model::speculate(uint32_t anchor, int pos, int B, const std::vector<int>& ba
   DraftTree tree;
   bool tr = !smp && !fix && mq_nch_ && !qb_.empty() && !kv8_ && D_ == 256 && H_ == 6 * KV_ &&
             pos + B + kTreeNodes <= max_ctx_;
+  int bucket = 4;
+  if (cost && !fix) {
+    // the chain's expected accepted length from its picks' probabilities (temperature 1), in quarters of E
+    double run = 1, len = 0;
+    for (int e = 0; e < E; ++e) {
+      const float* s = sc + (size_t(e) * 16 + size_t(e == 0 ? 0 : picks[e - 1])) * 16;
+      double z = 0;
+      for (int c = 0; c < 16; ++c) z += std::exp(double(s[c]) - double(s[picks[e]]));
+      len += run /= z;
+    }
+    bucket = std::min(3, int(len * 4 / E));
+    if (tr && !row_pick(bucket)) {
+      tr = false;
+      ++row_tree_declined;
+    }
+  }
   if (tr) {
     std::vector<int> ct(rows + 1, rows + B), cp(picks, picks + E), ci(cand, cand + size_t(E) * 16);
     TreeShape shape;
@@ -1753,6 +1782,7 @@ int Model::speculate(uint32_t anchor, int pos, int B, const std::vector<int>& ba
   pend_pos_ = pos;
   pend_h_[0] = anchor;  // the history grows by the anchor and the accepted drafts (the next anchor joins next step)
   for (int i = 0; i + 1 < n; ++i) pend_h_[i + 1] = out[i];
+  if (cost) row_pend_ = {bucket, bucket == 4 ? 1 : int(tr), cur_, pos + n, n, t0};
   if (!defer) spec_commit(n);
   const auto t3 = clk::now();
   spec_s[0] += std::chrono::duration<double>(t1 - t0).count();
@@ -1761,6 +1791,22 @@ int Model::speculate(uint32_t anchor, int pos, int B, const std::vector<int>& ba
   ++spec_steps;
   spec_tokens += n;
   return n;
+}
+
+bool Model::row_pick(int bucket) {
+  const RowStat& a = row_stat_[bucket][0];
+  const RowStat& b = row_stat_[bucket][1];
+  if (a.n < kRowTries || b.n < kRowTries) return b.n < a.n;  // the less tried first; ties to shape 0
+  if (row_step_ % kRowProbe == 0) return b.n < a.n;
+  return b.tok * a.ms > a.tok * b.ms;  // tokens per ms; ties to shape 0
+}
+
+void Model::row_record(int bucket, int shape, double tok, double ms) {
+  RowStat& r = row_stat_[bucket][shape];
+  const double w = r.n < kRowTries ? 1.0 / double(r.n + 1) : 1.0 / 16;
+  r.tok += w * (tok - r.tok);
+  r.ms += w * (ms - r.ms);
+  ++r.n;
 }
 
 void Model::gather_path(int k) {

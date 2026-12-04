@@ -367,7 +367,7 @@ int main(int argc, char** argv) {
         const Top t = top2(m.logits(), m.vocab(), banned);
         gen.push_back(t.id);
         std::fill(m.spec_s, m.spec_s + 3, 0.0);
-        m.spec_steps = m.spec_tokens = m.lookup_steps = m.tree_steps = m.tree_side = 0;
+        m.spec_steps = m.spec_tokens = m.lookup_steps = m.tree_steps = m.tree_side = m.row_lookup_declined = m.row_tree_declined = 0;
         uint32_t anchor = uint32_t(t.id), buf[16];
         int pos = P;
         td = now();
@@ -397,8 +397,9 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "spec B=%d: %ld steps, %.3f tokens a step; ms a step: draft %.3f, verify %.3f, accept %.3f\n",
                      spec_block, m.spec_steps, double(m.spec_tokens) / ns, 1e3 * m.spec_s[0] / ns,
                      1e3 * m.spec_s[1] / ns, 1e3 * m.spec_s[2] / ns);
-        std::fprintf(stderr, "lookup chains: %ld of the steps; trees %ld, %ld accepted off the chain\n", m.lookup_steps,
-                     m.tree_steps, m.tree_side);
+        std::fprintf(stderr, "lookup chains: %ld of the steps; trees %ld, %ld accepted off the chain; cost rule declined "
+                     "%ld lookups, %ld trees\n", m.lookup_steps, m.tree_steps, m.tree_side, m.row_lookup_declined,
+                     m.row_tree_declined);
         if (m.sparse_head())
           std::fprintf(stderr, "drafter head: %ld sparse steps, %ld full, %ld fallbacks\n", m.sh_sparse_steps,
                        m.sh_full_steps, m.sh_fallbacks);

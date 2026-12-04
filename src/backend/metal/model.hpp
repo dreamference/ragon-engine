@@ -3,6 +3,7 @@
 // tokens at a position (prefill chunks and M=1 decode share it). Objective-C++ only.
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -146,6 +147,14 @@ class Model {
   // continuation. Offline against fixed greedy ids on the M5 Pro: 5.70 -> 6.33 tokens a step on a short prompt.
   static constexpr int kTreeNodes = 7;
   long tree_steps = 0, tree_side = 0;  // tree verifies, and those whose accepted path left the chain
+  // Cost-driven rows (RAGON_METAL_ROWS=cost; off by default because step boundaries then follow measured times, so
+  // greedy text can differ from run to run). Each greedy step takes the shape with the most tokens per millisecond
+  // measured so far: before the draft, a lookup chain against drafting; after it, the tree against the chain alone,
+  // per bucket of the chain's expected accepted length. A cycle's time runs from one speculate() to the next on the
+  // same sequence (commit and host work included). Every (bucket, shape) is tried kRowTries times first and again on
+  // every kRowProbe-th step, so the table follows the context length as it grows.
+  static constexpr int kRowTries = 4, kRowProbe = 32;
+  long row_lookup_declined = 0, row_tree_declined = 0;  // steps the cost rule turned a lookup or a tree down
   void spec_commit(int k);
   void spec_drop() { pend_n_ = 0; }  // a failed request: the deferred step is never committed
   // Session slots (eng-metal-sessions-1): slots_init(n, snaps) after the drafter and the sparse head gives the model
@@ -221,6 +230,19 @@ class Model {
   uint32_t pend_path_[16] = {};  // its accepted rows (a tree's row indices; a chain's are 0, 1, ..)
   View tree_;                     // the step's TreeDesc (kernels.metal)
   bool tree_on_ = false;          // the forward running is a tree verify
+  struct RowStat {
+    double tok = 0, ms = 0;  // running means (weight 1/16 after the first kRowTries samples)
+    long n = 0;
+  };
+  bool row_cost_ = false;
+  RowStat row_stat_[5][2] = {};  // [bucket 0..3][chain, tree]; [4][draft, lookup]
+  long row_step_ = 0;
+  struct RowPending {
+    int bucket = -1, shape = 0, slot = 0, end = 0, tok = 0;
+    std::chrono::steady_clock::time_point t0;
+  } row_pend_;
+  bool row_pick(int bucket);  // true: shape 1 (tree, or the lookup in bucket 4)
+  void row_record(int bucket, int shape, double tok, double ms);
   struct ShHost {  // the sparse head's host state of one sequence
     int ctx = 0, n = 0, wpos = 0, wn = 0, novel = 0;
     bool full = true;
