@@ -8,7 +8,11 @@
 namespace {
 
 using ragon::checkpoint_plan;
+using ragon::CheckpointEntry;
 using ragon::CheckpointPlan;
+using ragon::checkpoint_victim;
+using ragon::kCheckpointDrop;
+using ragon::kCheckpointFree;
 int failures = 0;
 
 void expect(bool ok, const char* what) {
@@ -63,11 +67,27 @@ void soft_points() {
   expect((p.soft == std::vector<int>{4992}), "resumed past the branch point");
 }
 
+void store_slots() {
+  const int limit = 32768;
+  // A conversation's 100K branch point, which its siblings resume from, and two entries of other prompts. The owner's
+  // next turn saves its snap at 102,400 on the same prefix.
+  const std::vector<CheckpointEntry> store = {{2048, false, false, 5}, {4096, false, false, 6}, {100000, true, true, 7}};
+  expect(checkpoint_victim(store, false, 102400, true, limit, 10) == kCheckpointFree,
+         "a free slot: the branch point stays and the snap takes the free slot");
+  expect(checkpoint_victim(store, true, 102400, true, limit, 10) == 2, "a full store: the conversation's earlier one goes");
+  // Full, a chunk multiple: the least recently used entry not stamped by this prompt.
+  expect(checkpoint_victim(store, true, 6144, false, limit, 6) == 0, "least recently used first");
+  // Full of this prompt's own entries: a chunk multiple is dropped, a soft entry replaces the furthest chunk multiple.
+  expect(checkpoint_victim(store, true, 6144, false, limit, 5) == kCheckpointDrop, "own entries stay");
+  expect(checkpoint_victim(store, true, 30000, true, limit, 5) == 1, "a soft entry takes the furthest chunk multiple");
+}
+
 }  // namespace
 
 int main() {
   chunk_multiples();
   soft_points();
+  store_slots();
   if (failures == 0) std::printf("checkpoint plan tests: all passed\n");
   return failures == 0 ? 0 : 1;
 }
