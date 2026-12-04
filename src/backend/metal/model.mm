@@ -1335,25 +1335,26 @@ void Model::draft_load(const std::string& dir) {
     L.vc = q_->alloc(size_t(ring_) * kvw * 4);
     dl_.push_back(L);
   }
-  const size_t B = size_t(vmax_), H = size_t(dH_);
+  // the layer buffers hold every lane of a batched draft (draft_layers: vrows_ rows), the head's one lane
+  const size_t B = size_t(vmax_), H = size_t(dH_), BL = size_t(std::max(vrows_, vmax_));
   cap_ = q_->alloc(size_t(cap_rows_) * nfeat_ * H * 4);
   dctx_ = q_->alloc(size_t(cap_rows_) * H * 4);
-  dk_ = q_->alloc(size_t(cap_rows_) * kvw * 4);
-  dv_ = q_->alloc(size_t(cap_rows_) * kvw * 4);
-  dres_ = q_->alloc(B * H * 4);
-  dh_ = q_->alloc(B * H * 4);
-  dh2_ = q_->alloc(B * H * 4);
-  dout_ = q_->alloc(B * H * 4);
-  dcoef_ = q_->alloc(B * 4 * dgroups_ * 4);
-  dq_ = q_->alloc(B * dHq_ * 128 * 4);
-  dattn_ = q_->alloc(B * dHq_ * 128 * 4);
-  dg_ = q_->alloc(B * dI_ * 4);
-  du_ = q_->alloc(B * dI_ * 4);
+  dk_ = q_->alloc(size_t(std::max(cap_rows_, int(BL))) * kvw * 4);
+  dv_ = q_->alloc(size_t(std::max(cap_rows_, int(BL))) * kvw * 4);
+  dres_ = q_->alloc(BL * H * 4);
+  dh_ = q_->alloc(BL * H * 4);
+  dh2_ = q_->alloc(BL * H * 4);
+  dout_ = q_->alloc(BL * H * 4);
+  dcoef_ = q_->alloc(BL * 4 * dgroups_ * 4);
+  dq_ = q_->alloc(BL * dHq_ * 128 * 4);
+  dattn_ = q_->alloc(BL * dHq_ * 128 * 4);
+  dg_ = q_->alloc(BL * dI_ * 4);
+  du_ = q_->alloc(BL * dI_ * 4);
   dunary_ = q_->alloc(B * 16 * 4);
   dcand_ = q_->alloc(B * 16 * 4);
   dhp_ = q_->alloc(B * 256 * 4);
   dscores_ = q_->alloc(B * 256 * 4);
-  dids_ = q_->alloc(B * 4);
+  dids_ = q_->alloc(BL * 4);
   vrows_ = std::max(vrows_, vmax_);
   const size_t VR = size_t(vrows_);
   vout_ = q_->alloc(VR * 16);
@@ -1562,22 +1563,28 @@ void Model::draft_materialize(int n, int pos0, int r0) {
   }
 }
 
-void Model::draft_forward(int B, uint32_t anchor, int pos) {
-  const int H = dH_, E = B - 1, dq = dHq_ * 128, kvw = dKV_ * 128;
+// The drafter's layers over nl lanes of B rows each (lane l: rows l*B.., its anchor first, then mask rows), one pass
+// for all lanes: the projections and the MLP read each weight once for every lane (4 lanes = 32 rows on the tensor
+// units, mmt), rope, the KV store and attention run per lane in its own slot's ring at its own position. One lane keeps
+// the current slot. 4 lanes on the M5 Max: four passes 28.5 ms a round -> one (spec_batch).
+void Model::draft_layers(const DraftLane* ln, int nl, int B) {
+  const int H = dH_, R = nl * B, dq = dHq_ * 128, kvw = dKV_ * 128;
   uint32_t* ids = dids_.host<uint32_t>();
-  ids[0] = anchor;
-  for (int i = 1; i < B; ++i) ids[i] = uint32_t(dmask_);
+  for (int l = 0; l < nl; ++l) {
+    ids[l * B] = ln[l].anchor;
+    for (int i = 1; i < B; ++i) ids[l * B + i] = uint32_t(dmask_);
+  }
   id<MTLComputeCommandEncoder> e = q_->encoder();
   [e setComputePipelineState:q_->pipe("embed_bf16")];
   bind(e, {dids_, embed_, dres_});
   const uint32_t dim = uint32_t(H);
   [e setBytes:&dim length:4 atIndex:3];
-  [q_->pre(e) dispatchThreads:MTLSizeMake(H, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  [q_->pre(e) dispatchThreads:MTLSizeMake(H, R, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
   auto add = [&](View x, View y) {
     id<MTLComputeCommandEncoder> e2 = q_->encoder();
     [e2 setComputePipelineState:q_->pipe("add_rows")];
     bind(e2, {x, y});
-    const uint32_t n = uint32_t(B * H);
+    const uint32_t n = uint32_t(R * H);
     [e2 setBytes:&n length:4 atIndex:2];
     [q_->pre(e2) dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
   };
@@ -1587,9 +1594,9 @@ void Model::draft_forward(int B, uint32_t anchor, int pos) {
     bind(e2, {h, dcoef_, base, out});
     GconvArgsH a{uint32_t(H), uint32_t(dgroups_), uint32_t(B), uint32_t(side)};
     bind_args(e2, 4, a);
-    [q_->pre(e2) dispatchThreads:MTLSizeMake(H, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [q_->pre(e2) dispatchThreads:MTLSizeMake(H, R, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
   };
-  auto rope = [&](View x, View w, int heads, int ld) {
+  auto rope = [&](View x, View w, int heads, int ld, int pos) {
     id<MTLComputeCommandEncoder> e2 = q_->encoder();
     [e2 setComputePipelineState:q_->pipe("draft_qk_rope")];
     bind(e2, {x, w});
@@ -1603,57 +1610,69 @@ void Model::draft_forward(int B, uint32_t anchor, int pos) {
   for (size_t l = 0; l < dl_.size(); ++l) {
     DraftLayer& L = dl_[l];
     if (l > 0) add(dres_, dout_);
-    norm(dres_, L.in_norm, View{}, dh_, B, H, 1, H, 0, H, 0, 3);
-    gemv(L.attn_kproj, dh_, dcoef_, B, H, 4 * dgroups_, false);
+    norm(dres_, L.in_norm, View{}, dh_, R, H, 1, H, 0, H, 0, 3);
+    gemv(L.attn_kproj, dh_, dcoef_, R, H, 4 * dgroups_, false);
     gconv(dh_, L.attn_base, 0, dh2_);
     tick(3);
-    gemv(L.q, dh2_, dq_, B, H, dq, false);
+    gemv(L.q, dh2_, dq_, R, H, dq, false);
     q_->overlap();
-    gemv(L.k, dh2_, dk_, B, H, kvw, false, 0, true);
+    gemv(L.k, dh2_, dk_, R, H, kvw, false, 0, true);
     q_->overlap();
-    gemv(L.v, dh2_, dv_, B, H, kvw, false, 0, true);
+    gemv(L.v, dh2_, dv_, R, H, kvw, false, 0, true);
     tick(0);
-    rope(dq_, L.q_norm, dHq_, dq);
-    q_->overlap();
-    rope(dk_, L.k_norm, dKV_, kvw);
-    e = q_->encoder();
-    [e setComputePipelineState:q_->pipe("draft_store_kv")];
-    bind(e, {dk_, dv_, L.kc, L.vc});
-    DStoreArgsH sa{uint32_t(kvw), uint32_t(pos), uint32_t(ring_)};
-    bind_args(e, 4, sa);
-    [q_->pre(e) dispatchThreads:MTLSizeMake(kvw, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    [e setComputePipelineState:q_->pipe("draft_attn")];
-    bind(e, {dq_, L.kc, L.vc, dattn_});
-    DAttnArgsH aa{uint32_t(pos), uint32_t(B), uint32_t(dwin_ - 1), uint32_t(ring_), uint32_t(dHq_), uint32_t(dKV_)};
-    bind_args(e, 4, aa);
-    [q_->pre(e) dispatchThreadgroups:MTLSizeMake(B, dKV_, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    for (int l = 0; l < nl; ++l) {
+      if (nl > 1) use_slot(ln[l].slot);
+      const size_t qo = size_t(l) * B * dq * 4, ko = size_t(l) * B * kvw * 4;
+      const int pos = ln[l].pos;
+      rope(dq_.at(qo), L.q_norm, dHq_, dq, pos);
+      q_->overlap();
+      rope(dk_.at(ko), L.k_norm, dKV_, kvw, pos);
+      e = q_->encoder();
+      [e setComputePipelineState:q_->pipe("draft_store_kv")];
+      bind(e, {dk_.at(ko), dv_.at(ko), L.kc, L.vc});
+      DStoreArgsH sa{uint32_t(kvw), uint32_t(pos), uint32_t(ring_)};
+      bind_args(e, 4, sa);
+      [q_->pre(e) dispatchThreads:MTLSizeMake(kvw, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      [e setComputePipelineState:q_->pipe("draft_attn")];
+      bind(e, {dq_.at(qo), L.kc, L.vc, dattn_.at(qo)});
+      DAttnArgsH aa{uint32_t(pos), uint32_t(B), uint32_t(dwin_ - 1), uint32_t(ring_), uint32_t(dHq_), uint32_t(dKV_)};
+      bind_args(e, 4, aa);
+      [q_->pre(e) dispatchThreadgroups:MTLSizeMake(B, dKV_, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
     tick(1);
-    gemv(L.o, dattn_, dh2_, B, dq, H, false);
+    gemv(L.o, dattn_, dh2_, R, dq, H, false);
     tick(0);
     gconv(dh2_, L.attn_base, 1, dout_);
     add(dres_, dout_);
-    norm(dres_, L.post_norm, View{}, dh_, B, H, 1, H, 0, H, 0, 3);
-    gemv(L.mlp_kproj, dh_, dcoef_, B, H, 4 * dgroups_, false);
+    norm(dres_, L.post_norm, View{}, dh_, R, H, 1, H, 0, H, 0, 3);
+    gemv(L.mlp_kproj, dh_, dcoef_, R, H, 4 * dgroups_, false);
     gconv(dh_, L.mlp_base, 0, dh2_);
     tick(3);
-    gemv(L.gate, dh2_, dg_, B, H, dI_, false);
+    gemv(L.gate, dh2_, dg_, R, H, dI_, false);
     q_->overlap();
-    gemv(L.up, dh2_, du_, B, H, dI_, false, 0, true);
+    gemv(L.up, dh2_, du_, R, H, dI_, false, 0, true);
     tick(2);
     e = q_->encoder();
     [e setComputePipelineState:q_->pipe("silu_mul")];
     bind(e, {dg_, du_, dg_});
-    const uint32_t ng = uint32_t(B * dI_);
+    const uint32_t ng = uint32_t(R * dI_);
     [e setBytes:&ng length:4 atIndex:3];
     [q_->pre(e) dispatchThreads:MTLSizeMake(ng, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     tick(3);
-    gemv(L.down, dg_, dh2_, B, dI_, H, false);
+    gemv(L.down, dg_, dh2_, R, dI_, H, false);
     tick(2);
     gconv(dh2_, L.mlp_base, 1, dout_);
   }
   add(dres_, dout_);
-  norm(dres_.at(size_t(H) * 4), dnorm_, View{}, dh_, E, H, 1, H, 0, H, 0, 3);
   if (prof_ == 5) dpm[2] += q_->sync();
+}
+
+// The drafter's head for the lane whose B rows start at row r0 of the last draft_layers: the mask rows' final norm,
+// the (sparse) head, the candidate selector and the top-16 lattice, then a sync (draft_pick reads the results).
+void Model::draft_head(int B, uint32_t anchor, int r0) {
+  const int H = dH_, E = B - 1;
+  norm(dres_.at(size_t(r0 + 1) * H * 4), dnorm_, View{}, dh_, E, H, 1, H, 0, H, 0, 3);
+  id<MTLComputeCommandEncoder> e;
   const bool sparse = sh_on_ && E >= 2 && E <= 8 && sh_decide();
   if (sparse) {
     sh_head(E);
@@ -1684,6 +1703,12 @@ void Model::draft_forward(int B, uint32_t anchor, int pos) {
   [q_->pre(e) dispatchThreadgroups:MTLSizeMake(E, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
   if (prof_ == 5) dpm[4] += q_->sync();
   else q_->sync();
+}
+
+void Model::draft_forward(int B, uint32_t anchor, int pos) {
+  const DraftLane one{cur_, anchor, pos};
+  draft_layers(&one, 1, B);
+  draft_head(B, anchor, 0);
 }
 
 void Model::commit(int n, int pos0, int r0) {
@@ -1921,8 +1946,24 @@ void Model::spec_batch(SpecLane* ln, int nl, const std::vector<int>& banned) {
     for (int j = 0; j < l; ++j)
       if (ln[j].slot == s.slot) fail("spec_batch: a slot in two lanes");
     if (R + s.B > vrows_) fail("spec_batch: more verify rows than the buffers hold");
+    R += s.B;
+  }
+  // lanes of one block length draft in one pass (draft_layers), each then takes its head and picks its rows
+  bool joint = nl > 1;
+  std::vector<DraftLane> dln;
+  for (int l = 0; l < nl; ++l) {
+    joint = joint && ln[l].B == ln[0].B;
+    dln.push_back({ln[l].slot, ln[l].anchor, ln[l].pos});
+  }
+  if (joint) draft_layers(dln.data(), nl, ln[0].B);
+  R = 0;
+  for (int l = 0; l < nl; ++l) {
+    SpecLane& s = ln[l];
     use_slot(s.slot);
-    draft_forward(s.B, s.anchor, s.pos);
+    if (joint)
+      draft_head(s.B, s.anchor, R);
+    else
+      draft_forward(s.B, s.anchor, s.pos);
     draft_pick(s.B, s.anchor, s.smp, rows.data() + R, reinterpret_cast<double(*)[16]>(qs.data() + size_t(l) * 256));
     if (s.smp) std::memcpy(cands.data() + size_t(l) * 256, dcand_.host<uint32_t>(), size_t(s.B - 1) * 16 * 4);
     lanes_.push_back({s.slot, R, s.B, s.pos});

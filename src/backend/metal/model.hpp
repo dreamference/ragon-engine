@@ -204,6 +204,13 @@ class Model {
   // drafter
   void capture(int T, int pos0, size_t layer);  // the target layer's rows inside [cap_lo_, cap_hi_) into cap_
   void draft_materialize(int n, int pos0, int r0 = 0);  // cap_ rows r0 .. r0+n-1 (positions pos0 ..) into the ring
+  struct DraftLane {
+    int slot;
+    uint32_t anchor;
+    int pos;
+  };
+  void draft_layers(const DraftLane* lanes, int nl, int B);
+  void draft_head(int B, uint32_t anchor, int r0);
   void draft_forward(int B, uint32_t anchor, int pos);
   void sh_observe(const uint32_t* ids, int n, int pos0);  // tokens of the history at pos0 ..
   void sh_reset();
