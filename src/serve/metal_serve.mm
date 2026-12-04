@@ -414,7 +414,11 @@ class Engine {
           mid = i;
           break;
         }
-    if (reuse) {
+    // A new prompt that fits one chunk reads like a new turn: one forward, the header snapshot taken inside it (a
+    // 47-token chat prompt was a forward to the header and another for its 9 rows: 0.19 s a prompt on the M5 Max);
+    // a longer one prefills chunk by chunk (layer-major) up to the header.
+    if (reuse || P <= chunk_) {
+      if (!reuse) m_.reset();
       feed(ids.data(), int(reuse), P, mid);
     } else {
       m_.reset();
