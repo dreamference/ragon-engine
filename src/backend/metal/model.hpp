@@ -95,6 +95,21 @@ class Model {
   // Paged KV, a test of the page addressing: the current sequence gives back its pages and the free pages are
   // handed out from now on in a random order (seeded) instead of the lowest id first.
   void kv_shuffle(unsigned seed);
+  // Paged KV for the server (eng-metal-paged S2). The server plans with the pool and the slots' tables (the current
+  // slot's table is the model's while it is current); the model binds them and moves the bytes.
+  KvPool128* kv_pool() { return pool_.get(); }
+  std::vector<int>& kv_table(int s) { return s == cur_ || slots_.empty() ? tab_ : slots_.at(size_t(s)).table; }
+  // Pages for positions [from, to) of the current sequence now (new pages, a private copy of each shared page the
+  // write touches, blitted before the next step): false with nothing changed when the free list is short.
+  bool kv_room(int from, int to);
+  // Waits for every queued step, then frees the pages released meanwhile (a release waits for the buffer open at it).
+  void kv_drain();
+  // A new pool of `pages` pages for the attention KV, the old one dropped with every sequence's pages. The
+  // server sizes it once the weights, the drafter and the slots are loaded (load() made a small one for its check).
+  void kv_resize(int pages);
+  size_t kv_page_bytes() const;  // one page of K and V over every attention layer
+  size_t gpu_allocated() const;  // the device's currentAllocatedSize
+  size_t gpu_limit() const;      // its recommendedMaxWorkingSetSize
   // The start-up check load() ends with: a short fixed prompt through each attention path (a 64-row tile chunk, the
   // verify rows at 9 and 4 tokens, one decode token, and a 10-token sequence from position 0), twice; stops the
   // process when a logit is not finite or the two runs differ in any bit (a kernel this GPU does not run right).
@@ -164,7 +179,7 @@ class Model {
   int slot() const { return cur_; }
   int snaps() const { return nsnap_; }
   void use_slot(int s);
-  void copy_kv(int src, int rows);   // slot src's KV rows [0, rows) into the current slot (paged: shares its pages)
+  void copy_kv(int src, int rows);   // slot src's KV rows [0, rows) into the current slot (flat KV only)
   void snap_save(int k);             // the current slot's state into its snapshot k
   void snap_load(int src, int k);    // slot src's snapshot k into the current slot
   size_t slot_bytes() const, snap_bytes() const;
@@ -263,6 +278,7 @@ class Model {
   // kTabRing buffers; an entry is reused only once the command buffers that read it have completed (8 entries
   // against 2 steps in flight: the wait never happens in the greedy loop).
   std::unique_ptr<KvPool128> pool_;
+  std::vector<std::unique_ptr<KvPool128>> pool_old_;  // kv_resize: a completion handler may still name one
   std::vector<int> tab_;
   static constexpr int kTabRing = 8;
   View ptab_[kTabRing], pt_;

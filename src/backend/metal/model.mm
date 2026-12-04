@@ -1095,13 +1095,11 @@ void Model::kv_shuffle(unsigned seed) {
 // sequence a private copy of each shared page the write touches (blits before the step, in the same queue), then
 // copies the table into the next ring entry for the step's kernels. The previous entry's reads were all encoded by
 // now, into buffers up to the open one; an entry is reused once that buffer completed.
-void Model::kv_map(int from, int to) {
-  if (!pool_) return;
+bool Model::kv_room(int from, int to) {
+  if (!pool_) return true;
   pool_->retire();
   std::vector<KvPool128::Copy> cps;
-  if (!pool_->ensure(tab_, from, to, &cps))
-    fail("paged KV: no free page in the pool for positions " + std::to_string(from) + ".." + std::to_string(to) +
-         " (" + std::to_string(pool_->free_pages()) + " free, " + std::to_string(pool_->pending_pages()) + " pending)");
+  if (!pool_->ensure(tab_, from, to, &cps)) return false;
   const size_t pb = size_t(KvPool128::kPageTokens) * KV_ * D_ * 2;
   for (const KvPool128::Copy& c : cps)
     for (Layer& L : layers_)
@@ -1109,6 +1107,57 @@ void Model::kv_map(int from, int to) {
         q_->copy(L.kc.at(size_t(c.src) * pb), L.kc.at(size_t(c.dst) * pb), pb);
         q_->copy(L.vc.at(size_t(c.src) * pb), L.vc.at(size_t(c.dst) * pb), pb);
       }
+  return true;
+}
+
+void Model::kv_drain() {
+  if (!pool_) return;
+  q_->sync();
+  // sync commits nothing when the open buffer is empty: the releases stamped with its serial are then safe at once
+  pool_->complete(pool_->seal());
+  pool_->retire();
+}
+
+void Model::kv_resize(int pages) {
+  if (!pool_) fail("kv_resize: needs the paged KV");
+  if (pages < 2) fail("kv_resize: at least one page past the reserved page 0");
+  kv_drain();
+  tab_.clear();  // the old pool's pages: every sequence starts empty
+  for (Slot& S : slots_) S.table.clear();
+  const size_t rows = size_t(pages) * KvPool128::kPageTokens;
+  for (Layer& L : layers_)
+    if (L.attn) {
+      L.kc = View{};  // the old pool's buffers go before the new ones are made
+      L.vc = View{};
+      L.kc = q_->alloc(rows * KV_ * D_ * 2);
+      L.vc = q_->alloc(rows * KV_ * D_ * 2);
+    }
+  pool_old_.push_back(std::move(pool_));
+  pool_ = std::make_unique<KvPool128>(pages);
+  pool_->track_buffers();
+  KvPool128* pool = pool_.get();
+  q_->on_commit = [this, pool](id<MTLCommandBuffer> cb) {
+    const uint64_t s = pool->seal();
+    sealed_ = s;
+    [cb addCompletedHandler:^(id<MTLCommandBuffer>) { pool->complete(s); }];
+  };
+  for (uint64_t& s : ptab_ser_) s = 0;
+}
+
+size_t Model::kv_page_bytes() const {
+  size_t n = 0;
+  for (const Layer& L : layers_) n += L.attn ? 1 : 0;
+  return n * 2 * size_t(KvPool128::kPageTokens) * KV_ * D_ * 2;
+}
+
+size_t Model::gpu_allocated() const { return size_t([q_->dev currentAllocatedSize]); }
+size_t Model::gpu_limit() const { return size_t([q_->dev recommendedMaxWorkingSetSize]); }
+
+void Model::kv_map(int from, int to) {
+  if (!pool_) return;
+  if (!kv_room(from, to))
+    fail("paged KV: no free page in the pool for positions " + std::to_string(from) + ".." + std::to_string(to) +
+         " (" + std::to_string(pool_->free_pages()) + " free, " + std::to_string(pool_->pending_pages()) + " pending)");
   ptab_ser_[ptab_i_] = pool_->open_serial();
   ptab_i_ = (ptab_i_ + 1) % kTabRing;
   if (pool_->completed() < ptab_ser_[ptab_i_]) {
@@ -2040,14 +2089,7 @@ void Model::use_slot(int s) {
 void Model::copy_kv(int src, int rows) {
   if (src < 0 || src >= slots() || rows < 0 || rows > max_ctx_) fail("copy_kv: bad slot or row count");
   if (src == cur_ || rows == 0) return;
-  if (pool_) {  // a reference to each of src's pages; the first write into a shared page copies it (kv_map)
-    try {
-      pool_->share(tab_, slots_[size_t(src)].table, rows);
-    } catch (const std::exception& x) {
-      fail(std::string("copy_kv: ") + x.what());
-    }
-    return;
-  }
+  if (pool_) fail("copy_kv: the paged KV shares pages instead (serve/metal_pages.hpp)");
   const Slot& S = slots_[size_t(src)];
   const size_t kvb = kv8_ ? 1 : 2;
   for (size_t i = 0; i < layers_.size(); ++i) {

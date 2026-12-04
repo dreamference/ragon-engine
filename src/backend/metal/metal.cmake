@@ -70,3 +70,9 @@ add_executable(ragon-kv-pool-stress-tests tests/kv_pool_stress_tests.cpp src/cor
 target_include_directories(ragon-kv-pool-stress-tests PRIVATE src)
 target_compile_features(ragon-kv-pool-stress-tests PRIVATE cxx_std_20)
 add_test(NAME kv_pool_stress COMMAND ragon-kv-pool-stress-tests)
+
+# The Metal server's slot and page policy (serve/metal_pages.hpp) over a simulated page memory: host only.
+add_executable(ragon-metal-pages-tests tests/metal_pages_tests.cpp src/core/kv_pool.cpp)
+target_include_directories(ragon-metal-pages-tests PRIVATE src)
+target_compile_features(ragon-metal-pages-tests PRIVATE cxx_std_20)
+add_test(NAME metal_pages COMMAND ragon-metal-pages-tests)

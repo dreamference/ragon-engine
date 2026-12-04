@@ -34,6 +34,7 @@
 #include <netinet/tcp.h>
 #include <signal.h>
 #include <sys/socket.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -59,15 +60,20 @@
 #include "backend/metal/model.hpp"
 #include "core/sampling.hpp"
 #include "serve/api.hpp"
+#include "serve/metal_pages.hpp"
 #include "tokenizer/tokenizer.hpp"
 
 using ragon::SamplingParams;
 using ragon::Tokenizer;
 using ragon::metal::Model;
 using ragon::metal::Queue;
+using ragon::KvPool128;
 using namespace ragon::serve;
 
 namespace {
+
+// A request the paged KV pool cannot hold now (eng-metal-paged S2): HTTP 503 with Retry-After.
+constexpr const char* kKvPoolFull = "kv_pool_full";
 
 double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
@@ -93,17 +99,17 @@ const char* reason_of(int status) {
   }
 }
 
-std::string head_of(int status, const std::string& content_type, long length) {
+std::string head_of(int status, const std::string& content_type, long length, const std::string& extra = "") {
   std::string h = "HTTP/1.1 " + std::to_string(status) + " " + reason_of(status) + "\r\nContent-Type: " + content_type +
-                  "\r\nConnection: close\r\n";
+                  "\r\nConnection: close\r\n" + extra;
   if (length >= 0) h += "Content-Length: " + std::to_string(length) + "\r\n";
   else h += "Cache-Control: no-cache\r\n";
   return h + "\r\n";
 }
 
-std::string json_response(int status, const json& body) {
+std::string json_response(int status, const json& body, const std::string& extra = "") {
   const std::string b = dump_json(body);
-  return head_of(status, "application/json", long(b.size())) + b;
+  return head_of(status, "application/json", long(b.size()), extra) + b;
 }
 
 bool write_all(int fd, const char* p, size_t n) {
@@ -177,6 +183,11 @@ json error_body(const std::string& msg, const std::string& type, const std::stri
 std::string error_type(const std::string& code) {
   return code == kContextLengthExceeded ? "invalid_request_error" : "server_error";
 }
+int error_status(const std::string& code) { return code == kContextLengthExceeded ? 400 : code == kKvPoolFull ? 503 : 500; }
+std::string error_response(const std::string& msg, const std::string& code) {
+  return json_response(error_status(code), error_body(msg, error_type(code), code),
+                       code == kKvPoolFull ? "Retry-After: 5\r\n" : "");
+}
 
 // What the engine thread writes for one request, drained by its connection thread.
 struct Outbox {
@@ -185,9 +196,29 @@ struct Outbox {
   std::string buf;
   bool closed = false;
   bool wrote = false;  // the engine has written (keep-alives stop)
+  // A stream's head (status line, first events) waits here until something else is written, so a request refused
+  // before it starts (paged KV, eng-metal-paged S2) still gets its HTTP status; a keep-alive sends it.
+  std::string head;
+  void put_head(const std::string& s) {
+    std::lock_guard<std::mutex> l(mu);
+    head += s;
+  }
+  // The response `r` instead of the held head; false when the head went out already.
+  bool refuse(const std::string& r) {
+    {
+      std::lock_guard<std::mutex> l(mu);
+      if (head.empty()) return false;
+      head.clear();
+      buf += r;
+    }
+    cv.notify_one();
+    return true;
+  }
   void put(const std::string& s, bool from_engine = true) {
     {
       std::lock_guard<std::mutex> l(mu);
+      buf += head;
+      head.clear();
       buf += s;
       wrote = wrote || from_engine;
     }
@@ -228,17 +259,34 @@ class Engine {
   Engine(Model& m, const Tokenizer& tok, Specials sp, int max_ctx, int chunk, bool ignore_eos, int spec_block)
       : m_(m), tok_(tok), sp_(sp), max_ctx_(max_ctx), chunk_(chunk), spec_block_(m.has_draft() ? spec_block : 0) {
     sl_.resize(size_t(std::max(1, m.slots())));
-    for (Slot& s : sl_) s.snap_pos.assign(size_t(m.snaps()), -1), s.snap_used.assign(size_t(m.snaps()), 0);
+    for (MetalSlot& s : sl_) s.snap_pos.assign(size_t(m.snaps()), -1), s.snap_used.assign(size_t(m.snaps()), 0);
     stop_ids_ = m.eos_ids;
     if (sp.im_end >= 0 && std::find(stop_ids_.begin(), stop_ids_.end(), sp.im_end) == stop_ids_.end())
       stop_ids_.push_back(sp.im_end);
     if (ignore_eos) banned_ = stop_ids_;
     busy_.assign(sl_.size(), 0);
+    if (m.paged()) {
+      pages_ = std::make_unique<SlotPages>(*m.kv_pool(), [this](int s) -> std::vector<int>& { return m_.kv_table(s); });
+      kv_gauges();
+    }
     // One worker a session slot (eng-metal-sessions-2): up to slots() requests run at once, taking turns on the
     // model step by step (take/give/yield below); with one slot this is the old single request loop.
     for (size_t i = 0; i < sl_.size(); ++i) workers_.emplace_back([this] { loop(); });
   }
   int max_context() const { return max_ctx_; }
+  // The paged KV's counters and gauges (Prometheus text; empty without --paged-kv).
+  std::string kv_metrics() const {
+    if (!pages_) return "";
+    char b[640];
+    std::snprintf(b, sizeof b,
+                  "# TYPE kv_pages_free gauge\nkv_pages_free %d\n# TYPE kv_pages_pending gauge\nkv_pages_pending %d\n"
+                  "# TYPE kv_pages_evicted_total counter\nkv_pages_evicted_total %ld\n"
+                  "# TYPE kv_sessions_evicted_total counter\nkv_sessions_evicted_total %ld\n"
+                  "# TYPE kv_admission_refused_total counter\nkv_admission_refused_total %ld\n",
+                  kv_free_.load(), kv_pending_.load(), kv_pages_evicted_.load(), kv_sessions_evicted_.load(),
+                  kv_refused_.load());
+    return b;
+  }
   void submit(std::shared_ptr<Job> j) {
     {
       std::lock_guard<std::mutex> l(mu_);
@@ -305,46 +353,33 @@ class Engine {
       return;
     }
     std::vector<uint32_t> ids(j.prompt.begin(), j.prompt.end());
-    // The start (eng-metal-sessions-1): the session slot whose sequence the prompt extends, or the latest snapshot
-    // at or below the longest common prefix with any slot (restored in place, or copied into another slot: a fork),
-    // or a new sequence. The prompt always feeds at least one token. Snapshots are taken where the prompt starts
+    // The start (eng-metal-sessions-1, serve/metal_pages.hpp choose_slot): extend a slot's sequence, restore a
+    // snapshot in place or into another slot (a fork), or a new sequence. Snapshots are taken where the prompt starts
     // feeding (the branch point of later forks), where its last turn header starts and where it ends.
-    // A slot another running request holds (eng-metal-sessions-2) is never extended or taken: its rows below its
-    // kept prefix and its snapshots there stay valid, so it can still be the source of a fork.
     const double tp = now_s();
-    int bs = -1, bk = -1;  // slot, snapshot (-1: the slot's sequence itself)
-    size_t reuse = 0;
-    for (size_t s = 0; s < sl_.size(); ++s) {
-      const std::vector<uint32_t>& f = sl_[s].fed;
-      size_t L = 0;
-      const size_t lim = std::min(f.size(), ids.size() - 1);
-      while (L < lim && f[L] == ids[L]) ++L;
-      if (!busy_[s] && !f.empty() && L == f.size() && (L > reuse || (L == reuse && bk >= 0)))
-        bs = int(s), bk = -1, reuse = L;
-      for (size_t k = 0; k < sl_[s].snap_pos.size(); ++k) {
-        const int p = sl_[s].snap_pos[k];
-        if (p > 0 && size_t(p) <= L && size_t(p) > reuse) bs = int(s), bk = int(k), reuse = size_t(p);
-      }
-    }
-    int ts = bs;  // the slot that runs the request
-    if (bs < 0 || bk >= 0) {  // a new sequence or a snapshot: an empty free slot, else the free one used longest ago
-      ts = -1;
-      for (size_t s = 0; s < sl_.size() && ts < 0; ++s)
-        if (!busy_[s] && sl_[s].fed.empty() &&
-            std::all_of(sl_[s].snap_pos.begin(), sl_[s].snap_pos.end(), [](int p) { return p < 0; }))
-          ts = int(s);
-      if (ts < 0)
-        for (size_t s = 0; s < sl_.size(); ++s)
-          if (!busy_[s] && (ts < 0 || sl_[s].used < sl_[size_t(ts)].used)) ts = int(s);
-    }
+    const SlotChoice ch = choose_slot(sl_, busy_, ids);
+    const int bs = ch.bs, bk = ch.bk, ts = ch.ts;
+    size_t reuse = ch.reuse;
     if (ts < 0) throw std::logic_error("no free session slot");  // one worker a slot: cannot happen
     if (bs >= 0 && bk < 0 && ts != bs) throw std::logic_error("extend outside the slot");
     run_slot = ts;
     busy_[size_t(ts)] = 1;
     cs_ = ts;
     m_.use_slot(ts);
-    Slot& slot = sl_[size_t(ts)];
+    // Paged KV (eng-metal-paged S2): the pages the prompt takes are found before anything is fed, evicting parked
+    // slots when the pool is short; a request they cannot cover is refused (HTTP 503 with Retry-After).
+    const int donor = bs >= 0 && bk >= 0 && ts != bs ? bs : -1;
+    if (pages_ && !admit(ts, bs, int(reuse), P, donor)) {
+      kv_refused_.fetch_add(1);
+      std::fprintf(stderr, "[%s] refused: the KV pool cannot hold a prompt of %d (reused %zu): %d free, %d pending\n",
+                   j.route.c_str(), P, reuse, m_.kv_pool()->free_pages(), m_.kv_pool()->pending_pages());
+      kv_gauges();
+      j.sink.error("the KV memory is in use by running requests; retry shortly", kKvPoolFull);
+      return;
+    }
+    MetalSlot& slot = sl_[size_t(ts)];
     slot.used = ++tick_;
+    slot.stale = false;
     std::vector<uint32_t>& fed_ = slot.fed;
     const char* how = "new";
     double copy_s = 0;
@@ -357,7 +392,7 @@ class Engine {
       if (ts != bs) {
         how = "fork";
         forget(ts, 0);
-        m_.copy_kv(bs, int(reuse));
+        if (!pages_) m_.copy_kv(bs, int(reuse));
       } else {
         how = "restore";
         forget(ts, int(reuse));
@@ -368,6 +403,7 @@ class Engine {
     } else {
       forget(ts, 0);
     }
+    if (pages_) map_prompt(ts, int(reuse), P, donor);
     // the kept prefix stays in fed_ while the rest feeds: a request that runs meanwhile may fork from it
     fed_.assign(ids.begin(), ids.begin() + std::ptrdiff_t(reuse));
     // A snapshot also where the last turn header starts: the next request re-renders this turn's answer (its
@@ -404,6 +440,7 @@ class Engine {
     std::string finish = "length";
     bool in_think = req.reasoning;
     int newlines_after_think = 0, reasoning = 0, produced = 0;
+    bool kv_short = false;  // paged KV: a step found no page, the stream ends with finish_reason length
     const double td = now_s();
     int steps = 0;
     // accept(t): one produced token through the stop ids, the think accounting, the stop strings and the
@@ -475,7 +512,12 @@ class Engine {
       while (more) {
         yield(ts);  // between steps the slot is whole (spec_commit has run): another request may take a step
         const int pos = int(fed_.size());
-        if (pos + spec_block_ > max_ctx_) {  // no room for a whole block: one plain step
+        if (pos + spec_block_ > max_ctx_ || !step_room(pos, pos + spec_block_)) {  // no room for a block: one step
+          if (!step_room(pos, pos + 1)) {
+            finish = "length";
+            kv_short = true;
+            break;
+          }
           const uint32_t u = uint32_t(t);
           m_.forward(&u, 1, pos, false);
           fed_.push_back(u);
@@ -516,6 +558,11 @@ class Engine {
         m_.greedy_begin(uint32_t(t), banned_, nsteps);
         int enq = 0;
         auto enqueue = [&] {
+          if (kv_short) return;
+          if (!step_room(base + enq, base + enq + 1)) {  // no page for it: the stream ends after the steps in flight
+            kv_short = true;
+            return;
+          }
           m_.greedy_step(base + enq);
           ++enq;
         };
@@ -523,6 +570,10 @@ class Engine {
         if (nsteps > 1) enqueue();
         uint32_t fed_tok = uint32_t(t);  // the input of the oldest unfinished step
         for (int k = 0;; ++k) {
+          if (k >= enq) {
+            finish = "length";
+            break;
+          }
           m_.greedy_wait(k);
           fed_.push_back(fed_tok);
           ++steps;
@@ -567,6 +618,11 @@ class Engine {
     if (host_loop) {
       while (accept(t)) {
         yield(ts);
+        if (!step_room(int(fed_.size()), int(fed_.size()) + 1)) {
+          finish = "length";
+          kv_short = true;
+          break;
+        }
         const uint32_t u = uint32_t(t);
         m_.forward(&u, 1, int(fed_.size()), false);
         fed_.push_back(u);
@@ -594,6 +650,8 @@ class Engine {
                  j.route.c_str(), P, reuse, P - int(reuse), prefill_s, prefill_s > 0 ? (P - reuse) / prefill_s : 0.0,
                  produced, reasoning, steps, spec_note, decode_s, produced > 0 ? produced / decode_s : 0.0,
                  finish.c_str(), ts, how, copy_note(copy_s).c_str());
+    if (kv_short) std::fprintf(stderr, "[%s] ended: no KV page for the next step\n", j.route.c_str());
+    if (pages_) kv_gauges();
     if (std::getenv("RAGON_METAL_MEMLOG")) m_.mem_log("after a request");
     std::fflush(stderr);
     j.sink.done(finish, P, produced, int(reuse), reasoning);
@@ -658,27 +716,19 @@ class Engine {
   std::vector<char> busy_;  // a slot a running request owns: never a target, but a fork may copy its kept prefix
   std::vector<std::thread> workers_;
   const bool feed8_ = !std::getenv("RAGON_METAL_FEED8") || std::atoi(std::getenv("RAGON_METAL_FEED8")) != 0;
-  // A session slot: the sequence in the model's slot (prompt and the tokens fed after it) and the positions of its
-  // snapshots (-1: none).
-  struct Slot {
-    std::vector<uint32_t> fed;
-    std::vector<int> snap_pos;
-    std::vector<long> snap_used;
-    long used = 0;
-  };
-  std::vector<Slot> sl_;
+  std::vector<MetalSlot> sl_;
   int cs_ = 0;  // the slot of the running request
   long tick_ = 0;
   // Slot s writes from position from on: its snapshots past from no longer hold (from 0: none does).
   void forget(int s, int from) {
-    Slot& sl = sl_[size_t(s)];
+    MetalSlot& sl = sl_[size_t(s)];
     if (from == 0) sl.fed.clear();
     for (int& p : sl.snap_pos)
       if (p > from || from == 0) p = -1;
   }
   // The current slot's state at pos into a free snapshot, else the one used longest ago.
   void save_snap(int pos) {
-    Slot& sl = sl_[size_t(cs_)];
+    MetalSlot& sl = sl_[size_t(cs_)];
     size_t k = 0;
     long best = LONG_MAX;
     for (size_t i = 0; i < sl.snap_pos.size(); ++i) {
@@ -689,6 +739,68 @@ class Engine {
     m_.snap_save(int(k));
     sl.snap_pos[k] = pos;
     sl.snap_used[k] = ++tick_;
+  }
+  // Paged KV (eng-metal-paged S2; scratch/reports/eng-metal-paged-design.md sections 5-6). pages_: the slots' tables in
+  // the model's pool (null: the flat per-slot KV).
+  std::unique_ptr<SlotPages> pages_;
+  std::atomic<long> kv_refused_{0}, kv_pages_evicted_{0}, kv_sessions_evicted_{0};
+  std::atomic<int> kv_free_{0}, kv_pending_{0};
+  void kv_gauges() {
+    kv_free_.store(m_.kv_pool()->free_pages());
+    kv_pending_.store(m_.kv_pool()->pending_pages());
+  }
+  // A reclaim's eviction of parked slot s: whole (its sequence and snapshots gone) or its KV past its last snapshot
+  // (only a snapshot resumes it now).
+  void evicted(int s, bool whole) {
+    MetalSlot& sl = sl_[size_t(s)];
+    if (whole) {
+      forget(s, 0);
+      kv_sessions_evicted_.fetch_add(1);
+    } else {
+      sl.fed.resize(std::min(sl.fed.size(), size_t(last_snap(sl))));
+      sl.stale = true;
+    }
+  }
+  // Makes room for need(gone) pages, the slots in `keep` and every running one kept; drains the queued steps when
+  // the room is in released pages. False: not even evicting every parked slot makes it.
+  bool make_room(const std::function<int(const KvPool128::Refs*)>& need, const std::vector<int>& keep) {
+    KvPool128& pool = *m_.kv_pool();
+    const int before = pool.free_pages() + pool.pending_pages();
+    const double t0 = now_s();
+    const bool ok = need(nullptr) <= pages_->have() ||
+                    pages_->reclaim(need, sl_, busy_, keep, [&](int s, bool whole) { evicted(s, whole); });
+    const int gained = pool.free_pages() + pool.pending_pages() - before;
+    if (gained > 0) kv_pages_evicted_.fetch_add(gained);
+    if (ok && need(nullptr) > pool.free_pages()) m_.kv_drain();
+    if (gained > 0)
+      std::fprintf(stderr, "kv reclaim: %d pages in %.1f ms (%d free, %d pending)\n", gained, (now_s() - t0) * 1e3,
+                   pool.free_pages(), pool.pending_pages());
+    kv_gauges();
+    return ok && need(nullptr) <= pool.free_pages();
+  }
+  // Admission into slot ts (nothing changed yet): room for the prompt, keeping ts and the slot it resumes from.
+  bool admit(int ts, int bs, int reuse, int P, int donor) {
+    std::vector<int> keep = {ts};
+    if (bs >= 0) keep.push_back(bs);
+    return make_room([&](const KvPool128::Refs* gone) { return pages_->admit_need(ts, reuse, P, donor, gone); }, keep);
+  }
+  // The admitted prompt's pages: the donor's below reuse, new ones for the rest and the first decode position.
+  void map_prompt(int ts, int reuse, int P, int donor) {
+    pages_->admit(ts, reuse, P, donor);
+    if (!m_.kv_room(reuse, P + 1)) {
+      m_.kv_drain();
+      if (!m_.kv_room(reuse, P + 1)) throw std::logic_error("paged KV: an admitted prompt found no pages");
+    }
+    kv_gauges();
+  }
+  // Pages for a decode step writing [from, to) of the running slot; false: none even after reclaim (the stream
+  // ends with finish_reason length, its pages kept).
+  bool step_room(int from, int to) {
+    if (!pages_ || m_.kv_room(from, to)) return true;
+    const std::vector<int>& t = m_.kv_table(cs_);
+    KvPool128& pool = *m_.kv_pool();
+    return make_room([&](const KvPool128::Refs* gone) { return pool.needed(t, from, to, gone); }, {cs_}) &&
+           m_.kv_room(from, to);
   }
   static std::string copy_note(double s) {
     if (s <= 0) return "";
@@ -774,11 +886,13 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
       std::optional<OutputParser> parser;
       std::optional<ResponseItems> items;
       std::string id = new_id("resp_");
-      void emit(const std::string& type, json payload, bool from_engine = true) {
+      void emit(const std::string& type, json payload, bool from_engine = true, bool held = false) {
         if (!stream) return;
         payload["type"] = type;
         payload["sequence_number"] = seq++;
-        box->put("event: " + type + "\ndata: " + dump_json(payload) + "\n\n", from_engine);
+        const std::string e = "event: " + type + "\ndata: " + dump_json(payload) + "\n\n";
+        if (held) box->put_head(e);
+        else box->put(e, from_engine);
       }
     };
     auto st = std::make_shared<State>();
@@ -793,17 +907,21 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
     };
     auto fail = [=](const std::string& msg, const std::string& code) {
       std::lock_guard<std::mutex> l(st->mu);
+      if (code == kKvPoolFull && req.stream && box->refuse(error_response(msg, code))) {
+        box->close();
+        return;
+      }
       if (req.stream) {
         json failed = response_obj("failed");
         failed["error"] = {{"code", code}, {"message", msg}};
         st->emit("response.failed", {{"response", failed}});
       } else {
-        box->put(json_response(code == kContextLengthExceeded ? 400 : 500, error_body(msg, error_type(code), code)));
+        box->put(error_response(msg, code));
       }
       box->close();
     };
-    if (req.stream) box->put(head_of(200, "text/event-stream", -1), false);
-    st->emit("response.created", {{"response", response_obj("in_progress")}}, false);
+    if (req.stream) box->put_head(head_of(200, "text/event-stream", -1));
+    st->emit("response.created", {{"response", response_obj("in_progress")}}, false, true);
     if (exceeds_context(job->prompt.size(), max_ctx)) {
       fail(context_overflow_message(job->prompt.size(), max_ctx), kContextLengthExceeded);
     } else {
@@ -902,8 +1020,9 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
     };
     job->sink.error = [=](const std::string& msg, const std::string& code) {
       const json error = error_body(msg, error_type(code), code);
-      if (req.stream) box->put(stream_error_tail(error, chunk_of(json::object(), kStreamErrorFinish)));
-      else box->put(json_response(code == kContextLengthExceeded ? 400 : 500, error));
+      if (req.stream && !(code == kKvPoolFull && box->refuse(error_response(msg, code))))
+        box->put(stream_error_tail(error, chunk_of(json::object(), kStreamErrorFinish)));
+      else if (!req.stream) box->put(error_response(msg, code));
       box->close();
     };
     job->sink.done = [=](const std::string& finish_in, int prompt_tokens, int completion_tokens, int cached,
@@ -946,7 +1065,7 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
       box->close();
     };
     if (req.stream) {
-      box->put(head_of(200, "text/event-stream", -1), false);
+      box->put_head(head_of(200, "text/event-stream", -1));
       keepalive = [box] { box->put(": keep-alive\n\n", false); };
     }
     S.engine->submit(job);
@@ -963,6 +1082,11 @@ void handle(Server& S, int fd) {
   }
   if (hr.path == "/health" || hr.path == "/healthz") {
     write_all(fd, head_of(200, "text/plain", 2) + "ok");
+    return;
+  }
+  if (hr.method == "GET" && hr.path == "/metrics") {
+    const std::string b = S.engine->kv_metrics();
+    write_all(fd, head_of(200, "text/plain; version=0.0.4", long(b.size())) + b);
     return;
   }
   if (!S.api_key.empty()) {
@@ -1003,7 +1127,7 @@ int usage() {
                "usage: ragon-serve --model DIR [--host 127.0.0.1] [--port 8000] [--served-model-name NAME] "
                "[--max-context N] [--chunk C] [--keepalive-seconds N] [--repetition-detection P,p,R,K|off] "
                "[--repetition-report incomplete|completed] [--api-key KEY] [--pretokenizer production|checkpoint] "
-               "[--draft DIR [--spec-block N] [--sparse-head-dir DIR]] [--sessions N]\n");
+               "[--draft DIR [--spec-block N] [--sparse-head-dir DIR]] [--sessions N] [--paged-kv [--kv-pages N]]\n");
   return 2;
 }
 
@@ -1014,7 +1138,8 @@ int main(int argc, char** argv) {
     std::string model_dir, host = "127.0.0.1", name, pretokenizer = "production", repetition_arg, report = "incomplete";
     std::string api_key = std::getenv("RAGON_API_KEY") ? std::getenv("RAGON_API_KEY") : "";
     std::string draft_dir, sparse_head_dir;
-    int port = 8000, max_ctx = 65536, chunk = 2048, keepalive_s = 15, spec_block = 0, sessions = 1;
+    int port = 8000, max_ctx = 65536, chunk = 2048, keepalive_s = 15, spec_block = 0, sessions = 1, kv_pages = 0;
+    bool paged = false;
     for (int i = 1; i < argc; ++i) {
       const std::string a = argv[i];
       auto next = [&]() -> std::string {
@@ -1039,6 +1164,8 @@ int main(int argc, char** argv) {
       else if (a == "--spec-block") spec_block = std::atoi(next().c_str());
       else if (a == "--sparse-head-dir") sparse_head_dir = next();
       else if (a == "--sessions") sessions = std::atoi(next().c_str());
+      else if (a == "--paged-kv") paged = true;
+      else if (a == "--kv-pages") kv_pages = std::atoi(next().c_str());
       else return usage();
     }
     if (model_dir.empty() || max_ctx < 2 || chunk < 1 || sessions < 1 || sessions > 16 || (report != "incomplete" && report != "completed") ||
@@ -1078,7 +1205,8 @@ int main(int argc, char** argv) {
     q.open();
     Model m;
     const double t0 = now_s();
-    m.load(q, model_dir, max_ctx, chunk);
+    // --paged-kv: a small pool for load()'s check, sized once everything else is loaded (below)
+    m.load(q, model_dir, max_ctx, chunk, false, paged ? 4 : 0);
     const char* ie = std::getenv("RAGON_METAL_IGNORE_EOS");
     const bool ignore_eos = ie && std::atoi(ie) == 1;
     std::fprintf(stderr, "metal serve: %s loaded in %.1f s, max context %d, chunk %d%s\n", name.c_str(), now_s() - t0,
@@ -1098,6 +1226,38 @@ int main(int argc, char** argv) {
     m.slots_init(sessions, snaps);
     std::fprintf(stderr, "metal serve: %d session slot%s of %.2f GiB, %d snapshots of %.0f MiB a slot\n", sessions,
                  sessions == 1 ? "" : "s", double(m.slot_bytes()) / (1 << 30), snaps, double(m.snap_bytes()) / (1 << 20));
+    if (paged) {
+      // The pool from the device (eng-metal-paged design section 4): the working-set limit, less what is allocated
+      // now (weights, drafter, slots, snapshots: measured), the per-chunk working buffers and a margin; RAM less a
+      // reserve for the system caps the limit (RAGON_METAL_RESERVE_GB, 12 on a desktop). --kv-pages sets it instead.
+      const double G = double(1ull << 30);
+      uint64_t ram = 0;
+      size_t len = sizeof ram;
+      sysctlbyname("hw.memsize", &ram, &len, nullptr, 0);
+      const char* rv = std::getenv("RAGON_METAL_RESERVE_GB");
+      const double reserve = rv ? std::atof(rv) : 12.0, working = 1.6, margin = 1.0;
+      const double U = std::min(double(ram) / G - reserve, double(m.gpu_limit()) / G);
+      const double fixed = double(m.gpu_allocated()) / G, pool = U - fixed - working - margin;
+      const size_t pb = m.kv_page_bytes();
+      if (kv_pages <= 0) {
+        if (fixed + working > U) {
+          std::fprintf(stderr, "metal serve: this Mac cannot run the model: it needs %.1f GiB (%.1f loaded, %.1f working) and "
+                               "the GPU may use %.1f GiB\n", fixed + working, fixed, working, U);
+          return 1;
+        }
+        kv_pages = std::max(0, int(pool * G / double(pb)));
+      }
+      const int one = KvPool128::pages_for(max_ctx);
+      if (kv_pages < one)
+        std::fprintf(stderr, "metal serve: WARNING: the KV pool (%d pages) holds less than one %d-token context\n",
+                     kv_pages, max_ctx);
+      else if (kv_pages < 2 * one)
+        std::fprintf(stderr, "metal serve: warning: the KV pool holds one %d-token context, not two\n", max_ctx);
+      if (kv_pages < 2) return std::fprintf(stderr, "metal serve: no room for the KV pool\n"), 1;
+      m.kv_resize(kv_pages + 1);  // page 0 is reserved
+      std::fprintf(stderr, "metal serve: paged KV: %d pages of %d tokens (%.2f GiB; limit %.1f GiB, loaded %.1f GiB)\n",
+                   kv_pages, KvPool128::kPageTokens, double(kv_pages) * double(pb) / G, U, fixed);
+    }
     if (std::getenv("RAGON_METAL_MEMLOG")) m.mem_log("loaded");
     Engine engine(m, tok, sp, max_ctx, chunk, ignore_eos, spec_block);
     S.engine = &engine;

@@ -315,6 +315,26 @@ void stamps() {
   pool.complete(k);
   pool.retire();
   expect(pool.ensure(d, 0, kPage, nullptr), "after seal, completion and retire the page is reusable");
+
+  // The Metal server's reclaim (eng-metal-paged S2, Model::kv_drain): a step's buffer is committed and its completion
+  // handler has not run yet; an eviction then releases pages while nothing is encoded, so no commit will ever seal
+  // their serial. The drain waits for the queue, then seals that empty serial and completes it itself; the late
+  // handler of the step's buffer must not move the completed serial back.
+  pool.truncate(d, 0);
+  pool.complete(pool.seal());
+  pool.retire();
+  std::vector<int> e, f;
+  pool.ensure(e, 0, 4 * kPage, nullptr);
+  pool.ensure(f, 0, 3 * kPage, nullptr);  // the pool is full
+  const uint64_t step = pool.seal();       // the step's buffer, committed; its handler runs later
+  pool.truncate(e, 0);                     // the eviction, in the empty open buffer
+  pool.retire();
+  expect(pool.free_pages() == 0 && pool.pending_pages() == 4, "evicted pages wait for the open serial");
+  pool.complete(pool.seal());  // kv_drain after the queue is idle
+  pool.complete(step);         // the step's handler, late
+  pool.retire();
+  expect(pool.free_pages() == 4 && pool.pending_pages() == 0, "the drain frees pages released with nothing encoded");
+  expect(pool.ensure(e, 0, 4 * kPage, nullptr), "the admission then takes them");
 }
 
 }  // namespace
