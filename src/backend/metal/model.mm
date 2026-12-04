@@ -1444,9 +1444,10 @@ void Model::prefill(const uint32_t* ids, int P) {
     cs.push_back(s);
     s += T;
   }
-  // A last chunk under fold_min rows runs after the others as a forward of its own (the per-chunk path, same sums):
-  // inside the layer-major loop its rows cost 0.30 s on an M5 Pro, as a forward with its flushes 0.13 s.
-  const bool tail = cs.size() > 1 && P - cs.back() < fold_min;
+  // A last chunk of 2 to fold_min - 1 rows runs after the others as a forward of its own (the per-chunk path, same
+  // sums): inside the layer-major loop its rows cost 0.30 s on an M5 Pro, as a forward with its flushes 0.13 s.
+  // A single row stays in the loop: a one-row forward takes the decode path, and the last logits moved (2049 tokens).
+  const bool tail = cs.size() > 1 && P - cs.back() >= 2 && P - cs.back() < fold_min;
   const int Pm = tail ? cs.back() : P;  // the rows before the tail
   if (tail) cs.pop_back();
   cs.push_back(Pm);
