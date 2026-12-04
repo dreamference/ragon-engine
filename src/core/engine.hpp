@@ -268,6 +268,11 @@ struct SpecStats {
   long shadow_best = 0, shadow_total_steps = 0, shadow_dflash_all = 0;
 };
 
+// The GPU's own memory beside the host's, in bytes (gpu::own_memory): a carve-out's dedicated segment and what is free
+// in it now. Total 0 when the GPU has none (GB10, whose allocations are host memory) or it cannot be read; false when
+// the runtime call fails. ragon-serve's start plan judges by it (serve/admission.hpp, memory_budget).
+bool device_own_memory(size_t* free_b, size_t* total_b);
+
 // P4b: the KV page pool has no free page for a pass (Engine's KV page pool, below). Thrown before anything of the
 // pass is launched or changed; ragon-serve's scheduler admits and steps requests so that it is never reached.
 class KvPoolExhausted : public std::runtime_error {
