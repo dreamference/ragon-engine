@@ -299,7 +299,8 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : opts_(opts) {
     s.rng.seed(seed_source());
   }
   s_ = &sessions_[0];
-  ckpt_slots_.resize(std::max(opts_.prefix_checkpoints, 0));  // each allocated when first written (save_checkpoint)
+  ckpt_slots_.resize(std::max(opts_.prefix_checkpoints, 0));  // each made when first written (save_checkpoint)
+  slot_prefetch();  // the first one ahead, so the first checkpoint does not wait for it
   loadprof::mark("sessions, checkpoints");
   if (!opts_.draft_dir.empty()) {
     load_drafters();
@@ -564,7 +565,9 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : opts_(opts) {
         ops.retain = [this](int page) { kv_book_->retain(page); };
         ops.drop = [this](int page) { kv_book_->release(page); };
       }
+      store_budget_ = size;
       kv_tree_ = std::make_unique<PrefixKvTree>(size, kv_book_ ? 0 : per_token, state, std::move(ops));
+      if (!kv_arena_) store_prefetch(state);  // the first state buffer ahead
       std::fprintf(stderr, "prefix KV store: %zu MB of %d asked%s (%zu MB free %s, %zu kept free; %zu KB a token, %zu MB a state)\n",
                    size >> 20, mb, kv_arena_base_ ? "" : ", allocated as used", free_b >> 20, when, reserve >> 20,
                    per_token >> 10, state >> 20);
@@ -755,6 +758,11 @@ Engine::~Engine() {
   if (kv_amax_) dump_kv_calib();
   kv_tree_.reset();
   if (kv_arena_base_) gpu::device_free(kv_arena_base_);
+  if (store_next_.valid())
+    if (void* q = store_next_.get()) gpu::device_free(q);
+  if (slot_next_.valid())
+    if (void* q = slot_next_.get()) gpu::device_free(q);
+  for (void* q : slot_blocks_) gpu::device_free(q);
   for (auto& [p, n] : store_size_of_) gpu::device_free(p);
   for (auto& e : emb_) gpu::free_async(e.second.p, stream_);
   emb_.clear();
@@ -1331,28 +1339,74 @@ void Engine::set_draft_block(int b) {
 
 void* Engine::store_buffer(size_t n) {
   std::vector<void*>& spare = store_spare_[n];
+  void* p = nullptr;
   if (!spare.empty()) {
-    void* p = spare.back();
+    p = spare.back();
     spare.pop_back();
     return p;
   }
-  void* p = nullptr;
-  if (gpu::device_alloc(&p, n) != gpu::kSuccess) {
+  if (store_next_.valid() && store_next_n_ == n) p = store_next_.get();
+  if (!p && gpu::device_alloc(&p, n) != gpu::kSuccess) {
     gpu::last_error();
     return nullptr;  // the device is short: the store keeps what it has (the prompt is served, not stored)
   }
   store_size_of_[p] = n;
+  store_bytes_ += n;
+  store_prefetch(n);
   return p;
 }
 
-bool Engine::try_alloc_slot(StateSlot* out) {
-  try {
-    *out = alloc_slot();
-    return true;
-  } catch (const std::exception&) {
+namespace {
+// A device allocation made on a thread of its own (nullptr when the device is short).
+std::future<void*> alloc_ahead(size_t n) {
+  return std::async(std::launch::async, [n]() -> void* {
+    void* q = nullptr;
+    if (gpu::device_alloc(&q, n) == gpu::kSuccess) return q;
+    gpu::last_error();
+    return nullptr;
+  });
+}
+}  // namespace
+
+// The next buffer is allocated ahead on a thread (within the budget, from the start on), so a state the store keeps
+// does not wait for an allocation on the request's path (~35 ms for 149 MB on win2-box).
+void Engine::store_prefetch(size_t n) {
+  if (!store_next_.valid() && store_bytes_ + n <= store_budget_) store_next_n_ = n, store_next_ = alloc_ahead(n);
+}
+
+// A checkpoint slot's states in one block, carved per layer (256-byte aligned; written in full before it is read).
+size_t Engine::slot_bytes() const {
+  const ModelConfig& c = model_->config();
+  const size_t g = (size_t(c.lin_v_heads) * c.lin_k_dim * c.lin_v_dim * sizeof(float) + 255) / 256 * 256;
+  const size_t v = (size_t(c.lin_conv_channels()) * (c.conv_kernel - 1) * sizeof(float) + 255) / 256 * 256;
+  return size_t(n_linear_) * (g + v);
+}
+
+void Engine::slot_prefetch() {
+  if (!slot_next_.valid() && slots_made_ < static_cast<int>(ckpt_slots_.size()) && n_linear_ > 0)
+    slot_next_ = alloc_ahead(slot_bytes());
+}
+
+bool Engine::take_slot(StateSlot* out) {
+  void* p = slot_next_.valid() ? slot_next_.get() : nullptr;
+  if (!p && gpu::device_alloc(&p, slot_bytes()) != gpu::kSuccess) {
     gpu::last_error();
     return false;
   }
+  slot_blocks_.push_back(p);
+  ++slots_made_;
+  const ModelConfig& c = model_->config();
+  const size_t g = (size_t(c.lin_v_heads) * c.lin_k_dim * c.lin_v_dim * sizeof(float) + 255) / 256 * 256;
+  const size_t v = (size_t(c.lin_conv_channels()) * (c.conv_kernel - 1) * sizeof(float) + 255) / 256 * 256;
+  char* b = static_cast<char*>(p);
+  StateSlot s;
+  for (int i = 0; i < n_linear_; ++i, b += g + v) {
+    s.gdn.push_back(reinterpret_cast<float*>(b));
+    s.conv.push_back(reinterpret_cast<float*>(b + g));
+  }
+  *out = std::move(s);
+  slot_prefetch();  // the next slot ahead, while some are not made yet
+  return true;
 }
 
 Engine::StateSlot Engine::alloc_slot() {
@@ -1532,7 +1586,7 @@ void Engine::save_checkpoint(int pos, uint64_t epoch, const StateSlot* from, boo
   }
   if (ckpt_slots_[slot].gdn.empty() && n_linear_ > 0) {
     StateSlot fresh;
-    if (!try_alloc_slot(&fresh)) return;  // the device is short: this position is not kept, nothing else changes
+    if (!take_slot(&fresh)) return;  // the device is short: this position is not kept, nothing else changes
     ckpt_slots_[slot] = std::move(fresh);
   }
   // Stream-ordered: the copy completes before any later restore reads the slot (one stream, M4 §1).

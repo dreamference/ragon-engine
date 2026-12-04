@@ -18,6 +18,7 @@
 #include <utility>
 #include <chrono>
 #include <exception>
+#include <future>
 #include <map>
 #include <memory>
 #include <random>
@@ -718,7 +719,14 @@ class Engine {
     std::vector<float*> gdn, conv;
   };
   StateSlot alloc_slot();
-  bool try_alloc_slot(StateSlot* out);  // alloc_slot, false when the device is short
+  // Checkpoint slots are made on first use, each one block allocated ahead on a thread (take_slot: false when the
+  // device is short).
+  size_t slot_bytes() const;
+  void slot_prefetch();
+  bool take_slot(StateSlot* out);
+  std::future<void*> slot_next_;
+  std::vector<void*> slot_blocks_;
+  int slots_made_ = 0;
   void copy_state(const StateSlot& slot, bool save);  // save: state -> slot; else slot -> state
   void reset_state();                                 // the zero state of an empty sequence
   // Keeps the state after history[0, pos) in the store. Full: the least recently used entry gives way, never one
@@ -1053,7 +1061,10 @@ class Engine {
   // Page pool: the store's state buffers, allocated on first need (store_buffer) and kept for reuse once released.
   std::map<size_t, std::vector<void*>> store_spare_;
   std::map<void*, size_t> store_size_of_;
+  size_t store_bytes_ = 0, store_budget_ = 0, store_next_n_ = 0;
+  std::future<void*> store_next_;  // the next state buffer, allocated ahead
   void* store_buffer(size_t n);
+  void store_prefetch(size_t n);
   uint64_t kv_epoch_ = 0;
   StateSlot state_view(const void* p) const;  // a store state buffer as a slot
   // The active session's KV for positions [from, to) into (to_buf) or out of a store buffer.
