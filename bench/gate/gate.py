@@ -111,22 +111,29 @@ class Sampler(threading.Thread):
 
     def __init__(self, path):
         super().__init__(daemon=True)
-        self.f, self.label, self.stop = open(path, "a"), "idle", threading.Event()
-        self.rows = {}
+        self.f, self.label, self.stop = open(path, "a", encoding="utf-8"), "idle", threading.Event()
+        self.rows, self.last_t = {}, None
+
+    def add(self, s):
+        """Records one sample. dt is the time since the previous sample of any step, so a pause the step labels
+        apart (L4's idle hour) is no gap, while a stall at a change of step still is."""
+        s["dt"] = None if self.last_t is None else round(s["t"] - self.last_t, 2)
+        self.last_t = s["t"]
+        self.f.write(json.dumps(s) + "\n")
+        self.f.flush()
+        self.rows.setdefault(s["step"], []).append(s)
 
     def run(self):
         while not self.stop.wait(0.5):
             s = mem_now()
             s["t"], s["step"] = round(time.time(), 2), self.label
-            self.f.write(json.dumps(s) + "\n")
-            self.f.flush()
-            self.rows.setdefault(self.label, []).append(s)
+            self.add(s)
 
     def memory(self, label):
         rows = self.rows.get(label) or []
         p = [r["pressure"] for r in rows if r.get("pressure") is not None]
         m = [r["mem_available_mb"] for r in rows]
-        gaps = [b["t"] - a["t"] for a, b in zip(rows, rows[1:])]
+        gaps = [r["dt"] for r in rows if r.get("dt") is not None]
         return {"samples": len(rows), "pressure_figure": PRESSURE_FIGURE,
                 "pressure_peak": max(p) if p else None, "pressure_mean": round(sum(p) / len(p), 2) if p else None,
                 "mem_available_mb_min": min(m) if m else None,
@@ -150,8 +157,8 @@ class Server:
         cmd = [str(self.g.binary)] + self.args
         (self.d / "server.cmd").write_text(shlex.join(cmd) + "\n")
         self.t_spawn = time.time()
-        self.p = subprocess.Popen(cmd, stdout=open(self.log, "w"), stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                                  env=self.g.server_env)
+        self.p = subprocess.Popen(cmd, stdout=open(self.log, "w", encoding="utf-8"), stderr=subprocess.STDOUT,
+                                  stdin=subprocess.DEVNULL, env=self.g.server_env)
         self.g.watch(self.p)
         self.guard = subprocess.Popen([sys.executable, str(AGENTLONG / "mem_guard.py"), f"pid:{self.p.pid}",
                                        str(self.guard_log)], stdin=subprocess.DEVNULL)
@@ -276,7 +283,7 @@ def l3_first_turn(bodies_path):
     """L3's request: the first agentlong turn, greedy as run.py sends it. The stored bodies carry no temperature, so
     as stored they are sampled at the checkpoint's default (1.0) from a seed drawn at each server start: 3 of 3 cold
     starts gave 3 different outputs on GB10."""
-    with open(bodies_path) as f:
+    with open(bodies_path, encoding="utf-8") as f:
         first = json.loads(f.readline())
     return first["id"], dict(first["body"], temperature=0.0)
 
@@ -307,7 +314,7 @@ class Gate:
         self.a = a
         self.out = Path(a.out).resolve()
         self.out.mkdir(parents=True, exist_ok=True)
-        self.profile = json.load(open(a.profile or HERE / f"{a.platform}.json"))
+        self.profile = json.load(open(a.profile or HERE / f"{a.platform}.json", encoding="utf-8"))
         pr = self.profile
         self.binary = Path(a.build).resolve() / ("ragon-serve.exe" if WINDOWS else "ragon-serve")
         self.port = loopback_port(a.port)
@@ -365,7 +372,7 @@ class Gate:
 
     def done(self, rep, step):
         p = self.path(rep, step)
-        return p.exists() and json.load(open(p)).get("done")
+        return p.exists() and json.load(open(p, encoding="utf-8")).get("done")
 
     def save(self, rep, step, rec):
         rec.update(step=step, rep=rep)
@@ -383,7 +390,7 @@ class Gate:
     def n_streams(self, url, n, out, label, warm=False):
         cmd = [sys.executable, str(AGENTLONG / "n_streams.py"), "--url", url, "--streams", str(n), "--out", str(out),
                "--label", label, "--bodies", self.a.bodies] + (["--warm"] if warm else [])
-        with open(str(out) + ".log", "w") as log:
+        with open(str(out) + ".log", "w", encoding="utf-8") as log:
             rc = subprocess.call(cmd, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
         return rc
 
@@ -489,8 +496,8 @@ class Gate:
             req = d / "requests.jsonl"
             load = subprocess.Popen([sys.executable, str(AGENTLONG / "n_streams.py"), "--url", s.url, "--streams",
                                      str(cfg["streams"]), "--out", str(req), "--label", f"P2-rep{rep}", "--bodies",
-                                     self.a.bodies], stdout=open(str(req) + ".log", "w"), stderr=subprocess.STDOUT,
-                                    stdin=subprocess.DEVNULL)
+                                     self.a.bodies], stdout=open(str(req) + ".log", "w", encoding="utf-8"),
+                                    stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
             time.sleep(cfg["ballast_after_s"])
             blog = d / "ballast.jsonl"
             ballast = self.watch(subprocess.Popen([sys.executable, str(HERE / "ballast.py"), "--target-mb",
@@ -578,7 +585,7 @@ class Gate:
             for step in passrule.STEPS:
                 p = self.path(rep, step)
                 if p.exists():
-                    recs.setdefault(step, []).append(json.load(open(p)))
+                    recs.setdefault(step, []).append(json.load(open(p, encoding="utf-8")))
         return recs
 
     def run(self):
@@ -639,7 +646,7 @@ class Gate:
         recs = self.records()
         prev = None
         if self.a.previous:
-            prev = json.load(open(Path(self.a.previous) / "summary.json"))
+            prev = json.load(open(Path(self.a.previous) / "summary.json", encoding="utf-8"))
         checks = passrule.evaluate(recs, prev, self.a.reps)
         ok = passrule.verdict(checks)
         manifest = (AGENTLONG / "manifest.json").read_bytes()
@@ -678,13 +685,13 @@ class Gate:
 def al_load(path):
     if not Path(path).exists():
         return [], {}
-    recs = [json.loads(ln) for ln in open(path) if ln.strip()]
+    recs = [json.loads(ln) for ln in open(path, encoding="utf-8") if ln.strip()]
     return [r for r in recs if r.get("kind") == "request"], next((r for r in recs if r.get("summary")), {})
 
 
 def build_commit(build):
     try:
-        src = next(ln.split("=", 1)[1].strip() for ln in open(build / "CMakeCache.txt")
+        src = next(ln.split("=", 1)[1].strip() for ln in open(build / "CMakeCache.txt", encoding="utf-8")
                    if ln.startswith("CMAKE_HOME_DIRECTORY"))
         return subprocess.check_output(["git", "-C", src, "rev-parse", "HEAD"], text=True,
                                        stderr=subprocess.DEVNULL).strip()

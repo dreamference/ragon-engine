@@ -157,7 +157,7 @@ def summarize(reqs, n, wall, timeline, spec0, spec1, label, mode):
 
 
 def load(path):
-    recs = [json.loads(ln) for ln in open(path)]
+    recs = [json.loads(ln) for ln in open(path, encoding="utf-8")]
     return ([r for r in recs if r.get("kind") == "request"], next((r for r in recs if r.get("summary")), {}))
 
 
@@ -198,8 +198,8 @@ def main():
               f"{sb.get('streams')})")
         return 0 if same == n else 1
 
-    man = {t["id"]: t for t in json.load(open(a.manifest))["turns"]}
-    bodies = [json.loads(ln) for ln in open(a.bodies)]
+    man = {t["id"]: t for t in json.load(open(a.manifest, encoding="utf-8"))["turns"]}
+    bodies = [json.loads(ln) for ln in open(a.bodies, encoding="utf-8")]
     for b in bodies:
         if man.get(b["id"], {}).get("body_sha256") != hashlib.sha256(al.canonical(b["body"]).encode()).hexdigest():
             sys.exit(f"{b['id']}: the body's hash does not match the manifest")
@@ -291,7 +291,7 @@ def main():
     smp.join()
     spec1 = al.spec_stats(a.url)
     s = summarize(reqs, n, wall, timeline, spec0, spec1, a.label, a.mode)
-    with open(a.out, "w") as f:
+    with open(a.out, "w", encoding="utf-8") as f:
         f.write(json.dumps({"header": True, "label": a.label, "mode": a.mode, "streams": n, "repeat": a.repeat, "warm": a.warm,
                             "url": a.url, "t": t_start}) + "\n")
         for r in sorted(reqs, key=lambda r: (r["id"], r["rep"])):

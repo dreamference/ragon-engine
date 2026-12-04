@@ -4,6 +4,7 @@ the ballast's sizing arithmetic in a simulated host, and the driver's pieces tha
 
     python3 bench/gate/gate_test.py
 """
+import ast
 import copy
 import json
 import os
@@ -383,6 +384,40 @@ class Freeze(unittest.TestCase):
         r = run()
         r["P3"][2]["watchdog"] = "watchdog: P3 of repetition 3 over 6000 s; killed 4242"
         self.assertEqual(failing(p.evaluate(r)), ["P3#3 no freeze (no gap over 30 s, no watchdog kill)"])
+
+    def test_a_pause_labelled_apart_is_no_gap_but_a_stall_at_a_step_change_is(self):
+        # L4 labels its idle hour L4-idle#r between two stretches of L4#r: that hour is not a sampler gap.
+        s = g.Sampler(os.path.join(tempfile.mkdtemp(), "samples.jsonl"))
+        t = [1000.0]
+
+        def feed(label, n, first_after=0.5):
+            for i in range(n):
+                t[0] += first_after if i == 0 else 0.5
+                s.add({"mem_available_mb": 60000, "pressure": 0.0, "t": round(t[0], 2), "step": label})
+        feed("L4#1", 4)
+        feed("L4-idle#1", 7200)
+        feed("L4#1", 4)
+        self.assertEqual(s.memory("L4#1")["sample_gap_max_s"], 0.5)
+        self.assertEqual(s.memory("L4#1")["samples"], 8)
+        feed("L4#1", 1, first_after=31.0)
+        self.assertEqual(s.memory("L4#1")["sample_gap_max_s"], 31.0)
+        feed("P2#1", 3, first_after=31.0)
+        self.assertEqual(s.memory("P2#1")["sample_gap_max_s"], 31.0)
+        s.f.close()
+
+
+class TextFiles(unittest.TestCase):
+    def test_every_text_file_is_opened_as_utf8(self):
+        # Windows opens text as cp1252 by default; the agentlong bodies hold UTF-8 (L1 rep 1 on puffin-win3 died on
+        # byte 0x9d).
+        for path in [g.__file__, p.__file__, b.__file__, ns.__file__]:
+            tree = ast.parse(open(path, encoding="utf-8").read())
+            for n in ast.walk(tree):
+                if not (isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "open"):
+                    continue
+                mode = n.args[1].value if len(n.args) > 1 and isinstance(n.args[1], ast.Constant) else ""
+                if "b" not in mode:
+                    self.assertIn("encoding", [k.arg for k in n.keywords], f"{path}:{n.lineno}")
 
 
 class Guard(unittest.TestCase):

@@ -229,11 +229,11 @@ def main(argv=None):
     ap.add_argument("summary")
     ap.add_argument("--previous")
     a = ap.parse_args(argv)
-    with open(a.summary) as f:
+    with open(a.summary, encoding="utf-8") as f:
         s = json.load(f)
     prev = None
     if a.previous:
-        with open(a.previous) as f:
+        with open(a.previous, encoding="utf-8") as f:
             prev = json.load(f)
     checks = evaluate(s["records"], prev, s.get("repetitions", 3))
     print(render(checks))

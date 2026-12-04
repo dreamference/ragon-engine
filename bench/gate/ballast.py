@@ -174,13 +174,13 @@ def main(argv=None):
     stop = []
     die_with_parent(stop)
     try:
-        with open("/proc/self/oom_score_adj", "w") as f:
+        with open("/proc/self/oom_score_adj", "w", encoding="utf-8") as f:
             f.write("1000")
     except OSError:
         pass
     for s in (signal.SIGTERM, signal.SIGINT):
         signal.signal(s, lambda *_: stop.append(1))
-    log = open(a.log, "a") if a.log else sys.stdout
+    log = open(a.log, "a", encoding="utf-8") if a.log else sys.stdout
     ch, t0, last = (WinChunks() if sys.platform == "win32" else Chunks()), time.time(), None
     try:
         while not stop and time.time() - t0 < a.max_seconds:
