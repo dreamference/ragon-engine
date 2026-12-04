@@ -14,7 +14,6 @@
 #include <fstream>
 #include <stdexcept>
 
-#include "core/checkpoint_plan.hpp"
 #include "core/joint_cut.hpp"
 #include "core/kernels.cuh"
 
@@ -2605,10 +2604,8 @@ Engine::PrefillCursor Engine::begin_prefill(const std::vector<int>& prompt, bool
       const char* e = std::getenv("RAGON_CKPT_TRIM");
       return e && std::atoi(e) != 0;
     }();
-    CheckpointPlan p = checkpoint_plan(prompt, opts_.boundary_token, opts_.checkpoint_limit, opts_.prefill_chunk,
-                                       kResumeAlign, reuse, branch_at, inpass_, trim);
-    cur.bounds = std::move(p.bounds);
-    cur.soft = std::move(p.soft);
+    cur.ckpt = checkpoint_plan(prompt, opts_.boundary_token, opts_.checkpoint_limit, opts_.prefill_chunk, kResumeAlign,
+                               reuse, branch_at, inpass_, trim);
   }
   // What this prompt adds to the prefix KV store at its end: its first tokens up to the furthest of its first two
   // message ends and its branch point (the part another conversation can share), with states at those positions.
@@ -2729,7 +2726,7 @@ int Engine::joint_chunk_end(const PrefillCursor& cur) const {
     return e && *e == '1';
   }();
   const int chunk = std::max(kResumeAlign, opts_.prefill_chunk - opts_.prefill_chunk % kResumeAlign);
-  return joint_cut_end(cur.next, static_cast<int>(cur.prompt.size()), chunk, cur.bounds, cur.soft, last_only);
+  return joint_cut_end(cur.next, static_cast<int>(cur.prompt.size()), chunk, cur.ckpt.bounds, cur.ckpt.soft, last_only);
 }
 
 std::vector<std::exception_ptr> Engine::prefill_joint(std::span<PrefillCursor* const> curs) {
@@ -2837,7 +2834,7 @@ Engine::ChunkRun Engine::chunk_begin(PrefillCursor& cur, int max_tokens) {
   chunk = std::max(kResumeAlign, chunk - chunk % kResumeAlign);
   const int i = cur.next, snap_at = cur.snap_at;
   int end = std::min(i + chunk, L);
-  for (int b : cur.bounds)
+  for (int b : cur.ckpt.bounds)
     if (b > i && b < end) {
       end = b;
       break;
@@ -2845,7 +2842,7 @@ Engine::ChunkRun Engine::chunk_begin(PrefillCursor& cur, int max_tokens) {
   // The soft points inside the chunk (BACKLOG 35): the pass captures one state; the snap takes precedence (the first
   // soft point then ends the chunk), and a second soft point ends it too.
   std::vector<int> caught;
-  for (int b : cur.soft)
+  for (int b : cur.ckpt.soft)
     if (b > i && b < end) caught.push_back(b);
   if (snap_at > i && snap_at < end && !caught.empty()) {
     end = caught[0];
@@ -2937,9 +2934,9 @@ bool Engine::chunk_end(PrefillCursor& cur, const ChunkRun& run) {
     s_->snap_pos = snap_at;
   }
   if (run.soft_at > 0) save_checkpoint(run.soft_at, cur.ckpt_epoch, &soft_slot_, true);  // captured inside the pass
-  const bool soft_end = std::binary_search(cur.soft.begin(), cur.soft.end(), end);
-  if (end < L && (soft_end || std::binary_search(cur.bounds.begin(), cur.bounds.end(), end)))
-    save_checkpoint(end, cur.ckpt_epoch, nullptr, soft_end);
+  const std::vector<int>& bounds = cur.ckpt.bounds;
+  if (end < L && (cur.ckpt.soft_at(end) || std::binary_search(bounds.begin(), bounds.end(), end)))
+    save_checkpoint(end, cur.ckpt_epoch, nullptr, cur.ckpt.soft_at(end));
   cur.stats.chunks += 1;
   if (end < L) {
     cur.stats.compute_seconds +=

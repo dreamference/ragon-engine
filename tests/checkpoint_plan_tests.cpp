@@ -50,6 +50,14 @@ void soft_points() {
   p = checkpoint_plan(pr, kBoundary, 32768, kChunk, kAlign, 0, 2976, false, false);
   expect(p.soft.empty(), "no in-pass capture: nothing is captured inside a pass");
   expect((p.bounds == std::vector<int>{96, 2048, 2976, 4096, 4992, 6144, 8192}), "no in-pass capture: all chunk ends");
+  // A message end and the branch point are soft entries however their states are captured: the branch point of a
+  // long conversation past the limit too, and a message end that is also a chunk multiple.
+  const std::vector<int> long_pr = prompt_of(120000, {100, 2047});
+  for (bool inpass : {true, false}) {
+    p = checkpoint_plan(long_pr, kBoundary, 32768, kChunk, kAlign, 0, 100000, inpass, false);
+    expect(p.soft_at(96) && p.soft_at(2048) && p.soft_at(100000), "message ends and the branch point are soft");
+    expect(!p.soft_at(4096), "a chunk multiple is not");
+  }
   // A branch point at or before the resume point is not kept again.
   p = checkpoint_plan(pr, kBoundary, 32768, kChunk, kAlign, 4000, 2976, true, false);
   expect((p.soft == std::vector<int>{4992}), "resumed past the branch point");
