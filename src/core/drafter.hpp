@@ -55,12 +55,17 @@ struct DraftLayer {
 // work on the 27B model's drafter).
 using DraftRoundings = std::map<std::string, Nvfp4Host>;
 DraftRoundings round_drafter(const std::string& dir, bool nvfp4_copies);
+// The bytes DraftModel's uploads slice (Uploader::expect): every tensor and the NVFP4 copies, less the convolution
+// projections the copies replace (fc keeps its BF16 matrix). From the checkpoint's header alone, before any rounding.
+size_t draft_upload_bytes(const std::string& dir, bool nvfp4_copies);
 
 class DraftModel {
  public:
   // nvfp4_copies (BACKLOG 33): the fc and the conv kernel projections in NVFP4 for the rows path, from `rounded`
   // (round_drafter of the same dir).
-  DraftModel(const std::string& dir, bool nvfp4_copies, DraftRoundings rounded);
+  // `shared`: the uploader of a load that also places other bytes (Engine: the target, the KV pool), sized by its
+  // owner (draft_upload_bytes), who frees its blocks; without one the drafter makes its own.
+  DraftModel(const std::string& dir, bool nvfp4_copies, DraftRoundings rounded, Uploader* shared = nullptr);
   ~DraftModel();
   DraftModel(const DraftModel&) = delete;
   DraftModel& operator=(const DraftModel&) = delete;

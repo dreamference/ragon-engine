@@ -25,7 +25,8 @@ struct TensorView;
 // 8 GiB blocks (allocprobe seq, 12-04). Under memory pressure a block the device cannot give in one piece is halved
 // down to the slice that needs it; only when not even that fits does the load fail.
 // Host bytes go through a ring of pinned staging buffers (RAGON_LOAD_STAGING_MB each, default 64;
-// RAGON_LOAD_STAGING_N of them, default 4) with asynchronous copies on one stream: the host fills one buffer (a few
+// RAGON_LOAD_STAGING_N of them, default 4; made on the first put(), freed by done(), so an uploader shared by several
+// loads holds nothing pinned between them) with asynchronous copies on one stream: the host fills one buffer (a few
 // threads, RAGON_LOAD_THREADS, default 4, at most 8) while the device copies the last; a checkpoint tensor is read
 // from its file into the buffer, never copied out of the mapped view (on Windows 21.9 GB took 1.45 s read, 4.9 s
 // copied and unmapped). The repack kernels run on the same
@@ -41,11 +42,14 @@ class Uploader {
   void expect(size_t bytes) { expect_ = bytes; }           // the bytes the owner will alloc() in all (sizes blocks)
   static size_t slice(size_t bytes);                       // what alloc(bytes) takes of a block (for expect())
   void* alloc(size_t bytes);                               // a slice of a block, for the owner's lifetime
+  void* alloc_back(size_t bytes);                          // a slice from the block's end (writable memory last)
+  size_t room() const { return cur_ ? cap_ - used_ : 0; }  // bytes of the current block not handed out
   void put(void* dst, const TensorView& src);              // a tensor's bytes (read from its file), ordered on stream()
   void put(void* dst, const void* src, size_t bytes);      // host bytes, the same way
   uint8_t* scratch(int slot, size_t bytes);                // device scratch (slots 0-2) for a repack's inputs
   gpu::Stream stream() const { return stream_; }
   void finish();
+  void done();  // finish(), then the staging ring and the scratch are freed (a later put() makes the ring again)
 
  private:
   std::vector<void*>& owned_;
@@ -56,7 +60,8 @@ class Uploader {
   gpu::Stream stream_ = nullptr;
   std::vector<void*> pinned_;
   std::vector<gpu::Event> done_;
-  size_t staging_ = 0;
+  void block(size_t n);
+  size_t staging_ = 0, staging_n_ = 0;
   int next_ = 0, threads_ = 1;
   void* scratch_[3] = {nullptr, nullptr, nullptr};
   size_t scratch_bytes_[3] = {0, 0, 0};
@@ -176,7 +181,11 @@ struct LayerWeights {
 class Model {
  public:
   // Loads the text model from a checkpoint directory onto the current GPU.
-  explicit Model(const std::string& dir);
+  // `shared`: the uploader of a load that also places other bytes (Engine: the drafter, the KV pool); its owner sized
+  // it (text_upload_bytes) and frees its blocks. Without one the Model makes its own and owns the blocks.
+  explicit Model(const std::string& dir, Uploader* shared = nullptr);
+  // The bytes the Model's uploads slice (Uploader::expect) for the checkpoint in `dir`.
+  static size_t text_upload_bytes(const Checkpoint& ck);
   ~Model();
   Model(const Model&) = delete;
   Model& operator=(const Model&) = delete;
@@ -207,7 +216,8 @@ class Model {
   const gpu::bf16* final_norm_ = nullptr;
   Fp4Weight lm_head_;
   std::vector<void*> allocations_;
-  std::unique_ptr<Uploader> up_;  // during the constructor only
+  std::unique_ptr<Uploader> own_up_;  // during the constructor only, without a shared uploader
+  Uploader* up_ = nullptr;           // own_up_ or the shared one, during the constructor only
   size_t bytes_ = 0;
 };
 

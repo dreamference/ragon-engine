@@ -6,6 +6,7 @@
 
 #include "backend/trace.hpp"
 #include "core/load_profile.hpp"
+#include "core/safetensors.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -87,6 +88,18 @@ void destroy_side_stream(gpu::Stream st, void* green) {
 #endif
 }
 
+}  // namespace
+
+namespace {
+// The paged KV pool's elements, page 0 included: opts' kv_pool_pages, at most what every session at max_context maps.
+size_t kv_pool_elems(const ModelConfig& c, const EngineOptions& o) {
+  constexpr int PT = kernels::kKvPageTokens;
+  int n_full = 0;
+  for (bool f : c.full_attention) n_full += f;
+  const long cap = long(o.sessions) * ((o.max_context + PT - 1) / PT);
+  const int pages = static_cast<int>(o.kv_pool_pages > 0 ? std::min<long>(o.kv_pool_pages, cap) : cap);
+  return size_t(n_full) * 2 * c.kv_heads * c.head_dim * PT * (size_t(pages) + 1);
+}
 }  // namespace
 
 template <typename T>
@@ -171,7 +184,21 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : opts_(opts) {
     draft_rounded_ = std::async(std::launch::async, [dir = opts_.draft_dir, nv = draft_nvfp4()] {
       return round_drafter(dir, nv);
     });
-  model_ = std::make_unique<Model>(model_dir);
+  // The target's weights, the general drafter's and the paged KV pool come from one device block (Uploader): on
+  // gfx1151 under Windows only a process's first large allocation is cheap, ~0.06 s per GiB against ~0.17 s for each
+  // later one (the pool alone took 0.50 s, the drafter's block 0.30 s). Read-only bytes first, the pool at the
+  // block's end, so a write past the pool leaves the block as it left the pool's own allocation. Extra drafters,
+  // flat KV slots and everything else keep allocations of their own.
+  kv_pages_ = opts_.kv_pages;
+  if (const char* e = std::getenv("RAGON_KV_PAGES")) kv_pages_ = std::atoi(e) != 0;
+  const size_t pool_bytes =
+      kv_pages_ ? kv_pool_elems(ModelConfig::from_file(model_dir + "/config.json"), opts_) * sizeof(gpu::bf16) : 0;
+  load_ = std::make_unique<Uploader>(load_blocks_);
+  load_->expect(Model::text_upload_bytes(ragon::Checkpoint(model_dir)) +
+                (pool_bytes ? Uploader::slice(pool_bytes) : 0) +
+                (opts_.draft_dir.empty() ? 0 : draft_upload_bytes(opts_.draft_dir, draft_nvfp4())));
+  gpu::bf16* const pool = pool_bytes ? static_cast<gpu::bf16*>(load_->alloc_back(pool_bytes)) : nullptr;
+  model_ = std::make_unique<Model>(model_dir, load_.get());
   loadprof::mark("target weights");
   const ModelConfig& c = model_->config();
   check(gpu::stream_create(&stream_, gpu::kStreamNonBlocking), "stream");
@@ -225,6 +252,9 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : opts_(opts) {
     if (!store_asked) return;
     size_t total_b = 0;
     check(gpu::mem_info(&store_free, &total_b), "memory info");
+    // The load block's bytes for the pool and the drafter are taken already; the store sizes itself as when they
+    // were allocated after it.
+    store_free += load_->room() + (pool_bytes ? Uploader::slice(pool_bytes) : 0);
     loadprof::stamp("memory info");
     const size_t want = size_t(store_mb) << 20, avail = store_free > store_reserve ? store_free - store_reserve : 0;
     size_t size = std::min(want, avail);
@@ -245,8 +275,6 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : opts_(opts) {
   layer_slot_.resize(c.layers);
   int n_full = 0;
   for (int i = 0; i < c.layers; ++i) layer_slot_[i] = c.full_attention[i] ? n_full++ : n_linear_++;
-  kv_pages_ = opts_.kv_pages;
-  if (const char* e = std::getenv("RAGON_KV_PAGES")) kv_pages_ = std::atoi(e) != 0;
   constexpr int PT = kernels::kKvPageTokens;
   const int pages_per_session = (opts_.max_context + PT - 1) / PT;
   if (kv_pages_) {
@@ -266,7 +294,10 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : opts_(opts) {
     kv_head_stride_ = kv_head_major_ ? (size_t(pool_pages) + 1) * PT * c.head_dim : size_t(PT) * c.head_dim;
     kv_page_unit_ = kv_head_major_ ? size_t(PT) * c.head_dim : kv_page_elems_;
     kernels::set_kv_layout(kv_head_stride_, c.head_dim);
-    kv_pool_ = alloc<gpu::bf16>(kv_page_elems_ * (size_t(pool_pages) + 1));  // zeroed by alloc
+    if (kv_page_elems_ * (size_t(pool_pages) + 1) * sizeof(gpu::bf16) != pool_bytes)
+      throw std::logic_error("the KV pool's size differs from its share of the load block");
+    kv_pool_ = pool;
+    check(gpu::memset_sync(kv_pool_, 0, pool_bytes), "KV pool zero");  // committed at start, not while serving
     loadprof::stamp("store arena, KV pool");
     kv_book_ = std::make_unique<KvPool>(pool_pages + 1);
     for (gpu::Event& ev : kv_release_ev_) check(gpu::event_create_flags(&ev, gpu::kEventDisableTiming), "KV release");
@@ -324,6 +355,7 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : opts_(opts) {
   } else if (opts_.sessions > 1) {
     alloc_verify_rows();  // for step_batch
   }
+  load_.reset();  // the general drafter was the last load from the block
   if (sessions_.size() > 1) std::fprintf(stderr, "sessions: %zu resident\n", sessions_.size());
   logits_.resize(c.vocab);
   logits_host_ = logits_.data();
@@ -783,6 +815,8 @@ Engine::~Engine() {
     std::fprintf(stderr, "topk batch: %ld shared launches covering %ld sequences\n", topk_batch_launches_,
                  topk_batch_seqs_);
   for (void* p : buffers_) gpu::device_free(p);
+  load_.reset();
+  for (void* p : load_blocks_) gpu::device_free(p);  // the target's and general drafter's weights, the KV pool
   if (commit_done_) gpu::event_destroy(commit_done_);
   if (pend_free_) gpu::event_destroy(pend_free_);
   for (gpu::Event ev : kv_release_ev_)
@@ -869,7 +903,7 @@ void Engine::load_drafters() {
     loadprof::Timer tm(loadprof::split().host, "drafter roundings wait");
     rounded = draft_rounded_.get();
   }
-  drafters_.push_back(std::make_unique<DraftModel>(opts_.draft_dir, nvfp4, std::move(rounded)));
+  drafters_.push_back(std::make_unique<DraftModel>(opts_.draft_dir, nvfp4, std::move(rounded), load_.get()));
   drafter_ids_.push_back("general");
   draft_ = drafters_[0].get();
   const DraftConfig& a = draft_->config();
