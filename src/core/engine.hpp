@@ -1023,6 +1023,8 @@ class Engine {
   void load_drafters();
   bool draft_nvfp4() const;                     // opts_.draft_nvfp4 or RAGON_DRAFT_NVFP4
   std::future<DraftRoundings> draft_rounded_;  // the general drafter's roundings, made beside the target's upload
+  std::vector<void*> load_blocks_;   // the device block(s) of the target, the general drafter and the KV pool
+  std::unique_ptr<Uploader> load_;   // their uploader, during the constructor only
   gpu::Stream stream_ = nullptr;
   std::vector<void*> buffers_;
   template <typename T>

@@ -96,22 +96,38 @@ ModelConfig ModelConfig::from_file(const std::string& path) {
   return c;
 }
 
-Model::Model(const std::string& dir) : dir_(dir) {
+namespace {
+// The served checkpoint nests the text model under model.language_model.; a text-only one (the all-NVFP4 checkpoint
+// of LOWBIT §8 a1) has it under model.
+std::string text_prefix(const Checkpoint& ck) {
+  return ck.has("model.language_model.embed_tokens.weight") ? "model.language_model." : "model.";
+}
+}  // namespace
+
+// The text model's bytes as the uploader slices them: what the blocks are sized by. The F32 scalars read on the host
+// are counted too (a few MB of the block stay unused); the vision tower and the MTP head are not.
+size_t Model::text_upload_bytes(const Checkpoint& ck) {
+  const std::string prefix = text_prefix(ck);
+  size_t n = 0;
+  for (const auto& [name, t] : ck.tensors())
+    if (name.rfind(prefix, 0) == 0 || name.rfind("lm_head.", 0) == 0) n += Uploader::slice(t.bytes);
+  return n;
+}
+
+Model::Model(const std::string& dir, Uploader* shared) : dir_(dir) {
   loadprof::stamp("model start");
   cfg_ = ModelConfig::from_file(dir + "/config.json");
   const Checkpoint ck(dir);
   loadprof::stamp("checkpoint open");
-  up_ = std::make_unique<Uploader>(allocations_);
+  if (shared) {
+    up_ = shared;
+  } else {
+    own_up_ = std::make_unique<Uploader>(allocations_);
+    own_up_->expect(text_upload_bytes(ck));
+    up_ = own_up_.get();
+  }
   loadprof::stamp("uploader");
-  // The served checkpoint nests the text model under model.language_model.; a text-only one (the all-NVFP4
-  // checkpoint of LOWBIT §8 a1) has it under model.
-  prefix_ = ck.has("model.language_model.embed_tokens.weight") ? "model.language_model." : "model.";
-  // The text model's bytes as the uploader slices them: what the blocks are sized by. The F32 scalars read on the
-  // host are counted too (a few MB of the last block stay unused); the vision tower and the MTP head are not.
-  size_t expect = 0;
-  for (const auto& [name, t] : ck.tensors())
-    if (name.rfind(prefix_, 0) == 0 || name.rfind("lm_head.", 0) == 0) expect += Uploader::slice(t.bytes);
-  up_->expect(expect);
+  prefix_ = text_prefix(ck);
   embed_ = static_cast<const gpu::bf16*>(upload(ck, prefix_ + "embed_tokens.weight", "BF16"));
   final_norm_ = static_cast<const gpu::bf16*>(upload(ck, prefix_ + "norm.weight", "BF16"));
   lm_head_ = fp4(ck, "lm_head");
@@ -156,7 +172,9 @@ Model::Model(const std::string& dir) : dir_(dir) {
     for (const Fp8Weight* w : {&L.q, &L.k, &L.v, &L.o, &L.in_qkv, &L.in_z, &L.out})
       if (w->w) ++np, nv += w->fp4, coded += w->fp4 && w->table;
   loadprof::stamp("layers rest");
-  up_.reset();  // waits for the last copies and repacks
+  up_->done();  // waits for the last copies and repacks
+  own_up_.reset();
+  up_ = nullptr;
   loadprof::stamp("uploader end");
   loadprof::print_split("model");
   if (nv)
@@ -201,28 +219,28 @@ float Model::scalar(const Checkpoint& ck, const std::string& name) {
 Uploader::Uploader(std::vector<void*>& owned) : owned_(owned) {
   block_ = env_size("RAGON_LOAD_BLOCK_MB", 65536) << 20;
   staging_ = std::max<size_t>(env_size("RAGON_LOAD_STAGING_MB", 64), 1) << 20;
-  const size_t n = std::clamp<size_t>(env_size("RAGON_LOAD_STAGING_N", 4), 1, 16);
+  staging_n_ = std::clamp<size_t>(env_size("RAGON_LOAD_STAGING_N", 4), 1, 16);
   threads_ = static_cast<int>(std::clamp<size_t>(env_size("RAGON_LOAD_THREADS", 4), 1, MappedFile::kLanes));
   check(gpu::stream_create(&stream_, gpu::kStreamNonBlocking), "load stream");
-  for (size_t i = 0; i < n; ++i) {
-    void* p = nullptr;
-    gpu::Event e = nullptr;
-    check(gpu::host_alloc(&p, staging_, gpu::kHostAllocDefault), "pinned staging");
-    check(gpu::event_create_flags(&e, gpu::kEventDisableTiming), "staging event");
-    pinned_.push_back(p), done_.push_back(e);
-  }
 }
 
 Uploader::~Uploader() {
-  finish();
+  done();
   if (loadprof::on() && blocks_)
     std::fprintf(stderr, "load: blocks %d, %.4f GB held, %.4f GB handed out, %.4f GB expected\n", blocks_, held_ / 1e9,
                  handed_ / 1e9, expect_ / 1e9);
-  for (void*& p : scratch_)
-    if (p) gpu::device_free(p);
+  if (stream_) gpu::stream_destroy(stream_);
+}
+
+void Uploader::done() {
+  finish();
+  for (size_t i = 0; i < 3; ++i) {
+    if (scratch_[i]) gpu::device_free(scratch_[i]);
+    scratch_[i] = nullptr, scratch_bytes_[i] = 0;
+  }
   for (gpu::Event e : done_) gpu::event_destroy(e);
   for (void* p : pinned_) gpu::host_free(p);
-  if (stream_) gpu::stream_destroy(stream_);
+  done_.clear(), pinned_.clear(), next_ = 0;
 }
 
 void Uploader::finish() {
@@ -248,7 +266,7 @@ namespace {
 void* device_block(size_t& bytes, size_t need) {
   return alloc_block(bytes, need, [](void** p, size_t b) {
     if (gpu::device_alloc(p, b) == gpu::kSuccess) return true;
-    gpu::last_error();  // a refused allocation leaves its error behind; the next check must not see it
+    (void)gpu::last_error();  // a refused allocation leaves its error behind; the next check must not see it
     return false;
   });
 }
@@ -256,24 +274,36 @@ void* device_block(size_t& bytes, size_t need) {
 
 size_t Uploader::slice(size_t bytes) { return align_up(std::max<size_t>(bytes, 1), kSliceAlign); }
 
+// A new current block for a slice of n bytes: what is still expected (this slice included), at most block_.
+void Uploader::block(size_t n) {
+  const size_t left = expect_ > handed_ ? expect_ - handed_ : 0;
+  size_t cap = load_block_bytes(n, left, block_);
+  void* p = nullptr;
+  {
+    loadprof::Timer tm(loadprof::split().alloc, "alloc block", cap);
+    p = device_block(cap, n);
+  }
+  owned_.push_back(p);
+  ++blocks_, held_ += cap;
+  cur_ = static_cast<uint8_t*>(p), used_ = 0, cap_ = cap;
+}
+
 void* Uploader::alloc(size_t bytes) {
   const size_t n = slice(bytes);
-  if (!cur_ || used_ + n > cap_) {
-    const size_t left = expect_ > handed_ ? expect_ - handed_ : 0;  // this slice included
-    size_t cap = load_block_bytes(n, left, block_);
-    void* p = nullptr;
-    {
-      loadprof::Timer tm(loadprof::split().alloc, "alloc block", cap);
-      p = device_block(cap, n);
-    }
-    owned_.push_back(p);
-    ++blocks_, held_ += cap;
-    cur_ = static_cast<uint8_t*>(p), used_ = 0, cap_ = cap;
-  }
+  if (!cur_ || used_ + n > cap_) block(n);
   void* d = cur_ + used_;
   used_ += n;
   handed_ += n;
   return d;
+}
+
+void* Uploader::alloc_back(size_t bytes) {
+  const size_t n = slice(bytes);
+  if (!cur_) block(n);
+  if (used_ + n > cap_) return alloc(bytes);  // the block was cut down (memory pressure): a block of its own
+  cap_ -= n;
+  handed_ += n;
+  return cur_ + cap_;
 }
 
 void Uploader::put(void* dst, const void* src, size_t bytes) {
@@ -284,6 +314,13 @@ void Uploader::put(void* dst, const void* src, size_t bytes) {
 }
 
 void Uploader::put(void* dst, const TensorView& src) {
+  for (size_t i = pinned_.size(); i < staging_n_; ++i) {  // the ring, made on first use (and again after done())
+    void* p = nullptr;
+    gpu::Event e = nullptr;
+    check(gpu::host_alloc(&p, staging_, gpu::kHostAllocDefault), "pinned staging");
+    check(gpu::event_create_flags(&e, gpu::kEventDisableTiming), "staging event");
+    pinned_.push_back(p), done_.push_back(e);
+  }
   uint8_t* d = static_cast<uint8_t*>(dst);
   const size_t bytes = src.bytes;
   for (size_t off = 0; off < bytes; off += staging_) {
