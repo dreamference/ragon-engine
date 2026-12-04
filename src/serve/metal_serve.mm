@@ -247,6 +247,9 @@ struct Job {
   std::vector<int> prompt;
   Sink sink;
   std::shared_ptr<std::atomic<bool>> cancelled = std::make_shared<std::atomic<bool>>(false);
+  // Set once the engine took the request (paged KV: its pages were found). Keep-alives wait for it, so a stream's
+  // head is still unsent when the request is refused and the refusal is an HTTP 503 (eng-metal-paged S2).
+  std::shared_ptr<std::atomic<bool>> admitted = std::make_shared<std::atomic<bool>>(false);
   std::string route;
 };
 
@@ -274,6 +277,7 @@ class Engine {
     for (size_t i = 0; i < sl_.size(); ++i) workers_.emplace_back([this] { loop(); });
   }
   int max_context() const { return max_ctx_; }
+  bool paged() const { return pages_ != nullptr; }
   // The paged KV's counters and gauges (Prometheus text; empty without --paged-kv).
   std::string kv_metrics() const {
     if (!pages_) return "";
@@ -377,6 +381,7 @@ class Engine {
       j.sink.error("the KV memory is in use by running requests; retry shortly", kKvPoolFull);
       return;
     }
+    j.admitted->store(true);
     MetalSlot& slot = sl_[size_t(ts)];
     slot.used = ++tick_;
     slot.stale = false;
@@ -952,11 +957,13 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
       };
       if (req.stream) {
         const json in_progress = {{"response", response_obj("in_progress")}};
-        keepalive = [st, in_progress] {
+        keepalive = [st, in_progress, admitted = job->admitted] {
+          if (!admitted->load()) return;
           std::lock_guard<std::mutex> l(st->mu);
           st->emit("response.in_progress", in_progress, false);
         };
       }
+      if (!S.engine->paged()) job->admitted->store(true);  // flat: no admission, keep-alives at once as before
       S.engine->submit(job);
     }
   } else {
@@ -1066,8 +1073,11 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
     };
     if (req.stream) {
       box->put_head(head_of(200, "text/event-stream", -1));
-      keepalive = [box] { box->put(": keep-alive\n\n", false); };
+      keepalive = [box, admitted = job->admitted] {
+        if (admitted->load()) box->put(": keep-alive\n\n", false);
+      };
     }
+    if (!S.engine->paged()) job->admitted->store(true);  // flat: no admission, keep-alives at once as before
     S.engine->submit(job);
   }
   pump(fd, *box, *job, req.stream ? S.keepalive_ms : 0, keepalive);
@@ -1245,7 +1255,11 @@ int main(int argc, char** argv) {
                                "the GPU may use %.1f GiB\n", fixed + working, fixed, working, U);
           return 1;
         }
-        kv_pages = std::max(0, int(pool * G / double(pb)));
+        // never more than every slot at the context cap can hold: the whole pool is committed at its first use
+        // (a fixed pool; R6 grows it on demand), and 85 GiB of it on a 128 GB Mac slowed the first requests by
+        // about 40 % against a pool the slots can fill (eng-metal-paged S2, studio-2)
+        const int cap = sessions * (KvPool128::pages_for(max_ctx) + 1);
+        kv_pages = std::min(cap, std::max(0, int(pool * G / double(pb))));
       }
       const int one = KvPool128::pages_for(max_ctx);
       if (kv_pages < one)
