@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdint>
 #include <vector>
 
 namespace ragon {
@@ -59,6 +60,38 @@ inline CheckpointPlan checkpoint_plan(const std::vector<int>& prompt, int bounda
   std::sort(out.soft.begin(), out.soft.end());
   out.soft.erase(std::unique(out.soft.begin(), out.soft.end()), out.soft.end());
   return out;
+}
+
+// One entry of the checkpoint store as Engine::save_checkpoint's choice of a slot sees it.
+struct CheckpointEntry {
+  int pos = 0;
+  bool soft = false;  // a message end, a branch point or a resumed snap (CheckpointPlan::soft_at)
+  bool own = false;   // on the saving prompt's prefix, in its share scope
+  uint64_t used = 0;  // the store's clock when it was last saved or used
+};
+constexpr int kCheckpointFree = -1;  // checkpoint_victim: an unused slot takes the new entry
+constexpr int kCheckpointDrop = -2;  // checkpoint_victim: the new entry is not saved
+
+// Which entry a new one at `pos` replaces (its index), kCheckpointFree or kCheckpointDrop. An unused slot first: an
+// entry only gives way to a new one in a full store, since a branch point that other conversations resume from is
+// worth its slot while there is room (a sibling diverging at a 100K branch point re-reads 67K tokens without it).
+// Full: past `limit` a soft entry replaces this conversation's earlier soft one there (one per conversation, so a long
+// conversation does not walk its turn ends through the store and evict what other prompts resume from); else the
+// least recently used entry not stamped at or after `epoch` (entries on this prompt's own prefix stay: a prompt longer
+// than the store keeps its earliest positions); else, for a soft entry, the furthest chunk multiple.
+inline int checkpoint_victim(const std::vector<CheckpointEntry>& e, bool full, int pos, bool soft, int limit,
+                             uint64_t epoch) {
+  if (!full) return kCheckpointFree;
+  if (soft && pos > limit)
+    for (size_t i = 0; i < e.size(); ++i)
+      if (e[i].soft && e[i].own && e[i].pos > limit && e[i].pos < pos) return static_cast<int>(i);
+  int victim = -1;
+  for (size_t i = 0; i < e.size(); ++i)
+    if (e[i].used < epoch && (victim < 0 || e[i].used < e[victim].used)) victim = static_cast<int>(i);
+  if (victim < 0 && soft)
+    for (size_t i = 0; i < e.size(); ++i)
+      if (!e[i].soft && (victim < 0 || e[i].pos > e[victim].pos)) victim = static_cast<int>(i);
+  return victim < 0 ? kCheckpointDrop : victim;
 }
 
 }  // namespace ragon

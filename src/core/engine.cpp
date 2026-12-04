@@ -1480,35 +1480,22 @@ void Engine::save_checkpoint(int pos, uint64_t epoch, const StateSlot* from, boo
       k.used = ++ckpt_clock_;
       return;
     }
-  // Past checkpoint_limit only soft entries are saved, one per conversation: a later one on the same prefix (the
-  // next turn's snap, the next branch point) takes the earlier one's slot, so a long conversation does not walk its
-  // turn ends through the store and evict what other prompts resume from.
-  if (soft && pos > opts_.checkpoint_limit)
-    for (size_t i = 0; i < ckpts_.size(); ++i)
-      if (ckpts_[i].soft && ckpts_[i].pos > opts_.checkpoint_limit && ckpts_[i].pos < pos &&
-          ckpts_[i].scope == s_->scope && std::equal(ckpts_[i].tokens.begin(), ckpts_[i].tokens.end(), s_->history.begin())) {
-        ckpts_.erase(ckpts_.begin() + i);
-        break;
-      }
+  // Which slot it takes (core/checkpoint_plan.hpp's checkpoint_victim; the least recently used rule is the owner's
+  // decision of 2026-11-02).
   int slot = -1;
   std::vector<bool> used(ckpt_slots_.size(), false);
   for (const Checkpoint& k : ckpts_) used[k.slot] = true;
   for (size_t i = 0; i < used.size(); ++i)
     if (!used[i]) slot = static_cast<int>(i);
-  if (slot < 0) {
-    // Full: the least recently used entry gives way (the owner's decision of 2026-11-02; stage 1 dropped the
-    // latest position, so a store full of other prompts' earlier entries saved nothing new). Entries on this
-    // prompt's own prefix were stamped at or after `epoch` and stay: a prompt longer than the store keeps its
-    // earliest positions, which the sessions that share its system prompt resume from.
-    int victim = -1;
-    for (size_t i = 0; i < ckpts_.size(); ++i)
-      if (ckpts_[i].used < epoch && (victim < 0 || ckpts_[i].used < ckpts_[victim].used)) victim = static_cast<int>(i);
-    // A message end or a branch point (BACKLOG 35) is what other conversations resume from: when every entry is this
-    // prompt's own, it replaces the furthest chunk multiple among them instead of being dropped.
-    if (victim < 0 && soft)
-      for (size_t i = 0; i < ckpts_.size(); ++i)
-        if (!ckpts_[i].soft && (victim < 0 || ckpts_[i].pos > ckpts_[victim].pos)) victim = static_cast<int>(i);
-    if (victim < 0) return;
+  std::vector<CheckpointEntry> entries;
+  for (const Checkpoint& k : ckpts_)
+    entries.push_back({k.pos, k.soft,
+                       k.scope == s_->scope && k.tokens.size() <= s_->history.size() &&
+                           std::equal(k.tokens.begin(), k.tokens.end(), s_->history.begin()),
+                       k.used});
+  const int victim = checkpoint_victim(entries, slot < 0, pos, soft, opts_.checkpoint_limit, epoch);
+  if (victim == kCheckpointDrop) return;
+  if (victim >= 0) {
     slot = ckpts_[victim].slot;
     ckpts_.erase(ckpts_.begin() + victim);
   }
