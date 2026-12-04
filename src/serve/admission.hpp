@@ -251,9 +251,10 @@ inline StartPlan start_plan(const ModelConfig& c, size_t weight_bytes, size_t sc
 }
 
 // What the GPU's own memory keeps free when the plan judges by it: the plan's undercount measured on a carve-out
-// (39.1 GB held against 36.7 GB planned at one session) and the desktop's share of the segment, with room to spare, so
-// WDDM never moves the engine's buffers into shared (host) memory.
-inline constexpr long kDeviceReserveMb = 6144;
+// (39.1 GB held against 36.7 GB planned at one session), the desktop's share of the segment, and the driver's headroom.
+// 6,144 MB sized amd-box's 32,768 start to 23 sessions and a 50.0 GB pool (95.2 GB planned of 102.9 GB), which the
+// driver aborted in 10 of 16 starts; 12,288 sizes it to 21 sessions, and that layout (89.9 GB planned) served every start.
+inline constexpr long kDeviceReserveMb = 12288;
 
 // The memory the start check, auto-size and the KV page pool judge by, and what they keep free in it.
 struct MemoryBudget {
