@@ -567,7 +567,7 @@ void Model::dequant(id<MTLComputeCommandEncoder> e, const Lin& l, View out) {
 }
 
 void Model::gemv(const Lin& l, View x, View y, int T, int ldx, int ldy, bool add, int mode, bool reuse_x,
-                 View xa) {
+                 View xa, bool group) {
   id<MTLComputeCommandEncoder> e = q_->encoder();
   const bool fresh = xh_fresh_;
   xh_fresh_ = false;
@@ -622,8 +622,19 @@ void Model::gemv(const Lin& l, View x, View y, int T, int ldx, int ldy, bool add
     e = pm_sync(e, 3);
     return;
   }
-  if (g8_ && T >= 2 && T <= 8 && (l.fmt == Lin::kNvfp4 || l.fmt == Lin::kQ4) && l.K % 256 == 0 && l.N >= g8_min_n_ &&
-      size_t(l.K) * 16 <= xp8_cap_) {
+  const bool g8 = g8_ && (l.fmt == Lin::kNvfp4 || l.fmt == Lin::kQ4) && l.K % 256 == 0 && l.N >= g8_min_n_ &&
+                  size_t(l.K) * 16 <= xp8_cap_;
+  if (g8 && T > 8) {
+    // 9..63 rows (a new turn after a kept history, a short prompt): gemv8 over each group of 8 rows inside this one
+    // forward, so the piece pays one forward's fixed work; the row GEMV below took 0.9 s for 17 rows on an M5 Pro.
+    for (int r = 0; r < T; r += 8) {
+      q_->overlap_ = false;  // each group packs x into xp8_ again: after the reads of the dispatch before
+      gemv(l, x.at(size_t(r) * ldx * 4), y.at(size_t(r) * ldy * 4), std::min(8, T - r), ldx, ldy, add, 0, false, View{},
+           true);
+    }
+    return;
+  }
+  if (g8 && (T >= 2 || group) && T <= 8) {
     // the verify rows: x packed as half pairs, then the simdgroup-matrix GEMV (gemv8 in kernels.metal)
     const bool have = xp8_buf_ == (__bridge const void*)x.buf && xp8_off_ == x.off && xp8_k_ == l.K &&
                       xp8_t_ == uint32_t(T) && xp8_ld_ == uint32_t(ldx) && reuse_x;
@@ -715,6 +726,10 @@ struct GdnChunkArgs {
   uint32_t T, Hk, Hv, ldc;
 };
 
+namespace {
+size_t conv_bytes(const Layer& L) { return size_t(3) * L.qkv.N * 4; }
+}  // namespace
+
 void Model::gdn(Layer& L, int T, const Dump& dump, const std::string& tag) {
   const int cw = int(L.qkv.N), vw = Hv_ * Dv_;
   gemv(L.qkv, xn_, qkv_, T, hidden_, cw, false);
@@ -732,12 +747,24 @@ void Model::gdn(Layer& L, int T, const Dump& dump, const std::string& tag) {
   if (verify_) copy_rows(qkv_, vpre_[li], T, cw, cw, cw);  // the conv input, for the commit's replay
   id<MTLComputeCommandEncoder> e = q_->encoder();
   const bool chunked = !verify_ && gdn_min_ && T >= gdn_min_;  // the chunked path runs its own conv (half output)
+  // snap_within: the conv and the recurrence run rows [0, cut) and [cut, T) apart, the state copied in between
+  // (both walk the rows in order, so the split leaves every value as it was)
+  const int cut = chunked ? 0 : cut_;
+  View snap;
+  if (cut) snap = snap_buf(cut_k_).gdn.at(snap_gdn_off(li));
   if (!chunked) {
-    [e setComputePipelineState:q_->pipe("gdn_conv")];
-    bind(e, {qkv_, L.conv_state, L.conv_w});
-    uint32_t ca[4] = {uint32_t(cw), uint32_t(T), verify_ ? 1u : 0u, 0};
-    [e setBytes:ca length:16 atIndex:3];
-    [q_->pre(e) dispatchThreads:MTLSizeMake(cw, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    for (int r0 = 0; r0 < T;) {
+      const int n = r0 == 0 && cut ? cut : T - r0;
+      e = q_->encoder();
+      [e setComputePipelineState:q_->pipe("gdn_conv")];
+      bind(e, {qkv_.at(size_t(r0) * cw * 4), L.conv_state, L.conv_w});
+      uint32_t ca[4] = {uint32_t(cw), uint32_t(n), verify_ ? 1u : 0u, 0};
+      [e setBytes:ca length:16 atIndex:3];
+      [q_->pre(e) dispatchThreads:MTLSizeMake(cw, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      r0 += n;
+      if (r0 < T) q_->copy(L.conv_state, snap, conv_bytes(L));
+    }
+    e = q_->encoder();
   }
   if (!chunked) q_->overlap();  // the gates do not touch the conv's buffers
   [e setComputePipelineState:q_->pipe("gdn_gates")];
@@ -798,12 +825,19 @@ void Model::gdn(Layer& L, int T, const Dump& dump, const std::string& tag) {
       if (++gtn_ % 48 == 0) std::fprintf(stderr, "gdn chunk s: conv %.3f prep %.3f seq %.3f\n", gtp_[0], gtp_[1], gtp_[2]);
     }
   } else {
-    const bool four = T >= 16;  // prefill: four state rows a simdgroup
-    [e setComputePipelineState:q_->pipe(four ? "gdn_recurrent4" : "gdn_recurrent")];
-    bind(e, {qkv_, ab_, bb_, L.S, core_});
-    GdnArgs g{uint32_t(T), uint32_t(Hk_), uint32_t(Hv_), uint32_t(Dk_), uint32_t(Dv_), uint32_t(cw), verify_ ? 1u : 0u};
-    bind_args(e, 5, g);
-    [q_->pre(e) dispatchThreadgroups:MTLSizeMake(Hv_ * Dv_ / (four ? 32 : 8), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    for (int r0 = 0; r0 < T;) {
+      const int n = r0 == 0 && cut ? cut : T - r0;
+      const bool four = n >= 16;  // prefill: four state rows a simdgroup
+      e = q_->encoder();
+      [e setComputePipelineState:q_->pipe(four ? "gdn_recurrent4" : "gdn_recurrent")];
+      bind(e, {qkv_.at(size_t(r0) * cw * 4), ab_.at(size_t(r0) * Hv_ * 4), bb_.at(size_t(r0) * Hv_ * 4), L.S,
+               core_.at(size_t(r0) * vw * 4)});
+      GdnArgs g{uint32_t(n), uint32_t(Hk_), uint32_t(Hv_), uint32_t(Dk_), uint32_t(Dv_), uint32_t(cw), verify_ ? 1u : 0u};
+      bind_args(e, 5, g);
+      [q_->pre(e) dispatchThreadgroups:MTLSizeMake(Hv_ * Dv_ / (four ? 32 : 8), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      r0 += n;
+      if (r0 < T) q_->copy(L.S, snap.at(conv_bytes(L)), size_t(Hv_) * Dv_ * Dk_ * 4);
+    }
   }
   if (prof_) {
     const double tr = q_->sync();
@@ -878,32 +912,39 @@ void Model::attention(Layer& L, int T, int pos0, const Dump& dump, const std::st
   if (T >= mm_min_ && (attn_flash_ || !S_.empty())) {
     attention_mm(L, T, pos0);
     e = q_->encoder();
-  } else if (mq_nch_ && T >= 2 && T <= 10 && !qb_.empty() && !kv8_ && D_ == 256 && H_ == 6 * KV_) {
-    // the verify rows: the G * T query rows of a kv head as one 64-row tensor-op tile, keys split in chunks
-    const uint32_t Tp = 16, D = uint32_t(D_), g = uint32_t(H_ / KV_), kvlen = uint32_t(pos0 + T);
-    PrefAttnArgs pa{uint32_t(T), Tp, uint32_t(H_), D, uint32_t(qw), 2 * D, uint32_t(pos0), uint32_t(pad64(pos0 + T)),
+  } else if (mq_nch_ && T >= 2 && T < mm_min_ && !qb_.empty() && !kv8_ && D_ == 256 && H_ == 6 * KV_) {
+    // The verify rows, a new turn's rows: the G * n query rows of a kv head as one 64-row tensor-op tile, keys split
+    // in chunks, so each group of at most 10 rows (6 heads x 10 = 60 tile rows) reads the cache once. One kernel a row
+    // read it once a row: 20 rows after 100K took 0.35 s against 0.20 s as 8-row forwards on an M5 Max.
+    const int ng = (T + 9) / 10;
+    for (int i = 0, r = 0, n = 0; i < ng; ++i, r += n) {
+    n = (T - r + ng - i - 1) / (ng - i);  // even groups: 19 rows are 10 + 9, never a group of 1
+    const int t0 = pos0 + r;
+    const uint32_t Tp = 16, D = uint32_t(D_), g = uint32_t(H_ / KV_), kvlen = uint32_t(t0 + n);
+    PrefAttnArgs pa{uint32_t(n), Tp, uint32_t(H_), D, uint32_t(qw), 2 * D, uint32_t(t0), uint32_t(pad64(t0 + n)),
                     1.0f / std::sqrt(float(D_))};
     [e setComputePipelineState:q_->pipe("q_bf16g")];
-    bind(e, {qg_, qb_});
+    bind(e, {qg_.at(size_t(r) * qw * 4), qb_});
     bind_args(e, 2, pa);
     [e setBytes:&g length:4 atIndex:3];
     [q_->pre(e) dispatchThreads:MTLSizeMake(D, Tp, H_) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    const uint32_t nmax = uint32_t(std::max(1, std::min(mq_nch_, C_ * nchunk_max_ / T)));
+    const uint32_t nmax = uint32_t(std::max(1, std::min(mq_nch_, C_ * nchunk_max_ / n)));
     uint32_t chunk = (kvlen + nmax - 1) / nmax;
     chunk = std::max(64u, (chunk + 63) / 64 * 64);
     const uint32_t nch = (kvlen + chunk - 1) / chunk, sp[2] = {chunk, nch};
-    if (size_t(T) * nch > part_rows_) fail("attention: more partials than part_ holds");
+    if (size_t(n) * nch > part_rows_) fail("attention: more partials than part_ holds");
     [e setComputePipelineState:q_->pipe(flash_lay_ == 1 ? "attn_flash2_6sp" : "attn_flash2_6s")];
     bind(e, {qb_, L.kc, L.vc, part_});
     bind_args(e, 4, pa);
     [e setBytes:&flash_dbg_ length:4 atIndex:5];
     [e setBytes:sp length:8 atIndex:6];
     [q_->pre(e) dispatchThreadgroups:MTLSizeMake(nch, KV_, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    AttnArgs a{uint32_t(H_), uint32_t(KV_), D, uint32_t(qw), 2 * D, uint32_t(pos0), chunk, nch, 1.0f / std::sqrt(float(D_))};
+    AttnArgs a{uint32_t(H_), uint32_t(KV_), D, uint32_t(qw), 2 * D, uint32_t(t0), chunk, nch, 1.0f / std::sqrt(float(D_))};
     [e setComputePipelineState:q_->pipe("attn_combine")];
-    bind(e, {part_, ob_});
+    bind(e, {part_, ob_.at(size_t(r) * H_ * D_ * 4)});
     bind_args(e, 2, a);
-    [q_->pre(e) dispatchThreadgroups:MTLSizeMake(H_, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [q_->pre(e) dispatchThreadgroups:MTLSizeMake(H_, n, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
   } else {
   const int kvlen = pos0 + T;
   const bool fused = attn_gqa_ && D_ == 256 && H_ == 6 * KV_;
@@ -1226,8 +1267,27 @@ void Model::forward(const uint32_t* ids, int T, int pos0, bool all_logits, const
   if (T > C_) fail("forward: T exceeds the chunk");
   if (pos0 + T > max_ctx_) fail("forward: context exceeds max_ctx");
   if (all_logits && T > logit_rows_) fail("forward: more rows of logits than loaded for (load with full_logits)");
+  const int cut = cut_, ck = cut_k_;
+  cut_ = 0, cut_k_ = -1;
+  if (cut) {
+    if (cut < 0 || cut >= T || !ids || verify_ || all_logits || dump) fail("forward: bad snap_within row");
+    if (gdn_min_ && T >= gdn_min_) {  // the chunked recurrence has no state between its rows: two forwards
+      forward(ids, cut, pos0, false);
+      snap_save(ck);
+      forward(ids + cut, T - cut, pos0 + cut, false);
+      return;
+    }
+  }
   if (ids) std::memcpy(ids_.host<uint32_t>(), ids, size_t(T) * 4);  // null: the ids are already on the device
-  if (ids && !verify_) sh_observe(ids, T, pos0);
+  if (ids && !verify_) {
+    sh_observe(ids, cut ? cut : T, pos0);
+    if (cut) {
+      Snap& P = snap_buf(ck);
+      snap_host(P);
+      P.logits.clear();  // only the last row's logits are computed
+      sh_observe(ids + cut, T - cut, pos0 + cut);
+    }
+  }
   q_->concurrent = conc_ && T < mm_min_ && !prof_ && !dump;  // decode: independent small dispatches overlap
   id<MTLComputeCommandEncoder> e = q_->encoder();
   [e setComputePipelineState:q_->pipe("embed_bf16")];
@@ -1242,11 +1302,19 @@ void Model::forward(const uint32_t* ids, int T, int pos0, bool all_logits, const
   const bool flush = flush_ > 0 && T < mm_min_ && !prof_ && !dump;
   cap_lo_ = pos0;
   cap_hi_ = pos0 + T;
+  cut_ = cut, cut_k_ = ck;  // gdn() saves each layer's state at row cut
   for (size_t i = 0; i < layers_.size(); ++i) {
     layer(i, T, pos0, dump);
     if (flush && (i + 1) % size_t(flush_) == 0) q_->flush();
   }
-  if (has_draft() && !verify_) draft_materialize(T, pos0);  // verify rows: the commit writes the accepted ones
+  cut_ = 0, cut_k_ = -1;
+  if (has_draft() && !verify_) {  // verify rows: the commit writes the accepted ones
+    draft_materialize(cut ? cut : T, pos0);
+    if (cut) {
+      snap_ring(snap_buf(ck));
+      draft_materialize(T - cut, pos0 + cut, cut);
+    }
+  }
   const int r0 = all_logits ? 0 : T - 1, rows = all_logits ? T : 1;
   View hr = h_.at(size_t(r0) * hidden_ * 4);
   fold_in_ = fold_ && T == 1 && !dump;  // the last down GEMV wrote fxw_ and fpart_ with the final norm's weight
@@ -1682,10 +1750,10 @@ void Model::capture(int T, int pos0, size_t layer) {
             r1 - r0, hidden_, hidden_, nfeat_ * hidden_);
 }
 
-void Model::draft_materialize(int n, int pos0) {
+void Model::draft_materialize(int n, int pos0, int r0) {
   if (n <= 0) return;
   const int H = dH_, kvw = dKV_ * 128;
-  gemv(dfc_, cap_, dctx_, n, nfeat_ * H, H, false);
+  gemv(dfc_, cap_.at(size_t(r0) * nfeat_ * H * 4), dctx_, n, nfeat_ * H, H, false);
   norm(dctx_, dhnorm_, View{}, dctx_, n, H, 1, H, 0, H, 0, 3);
   for (DraftLayer& L : dl_) {
     gemv(L.k, dctx_, dk_, n, H, kvw, false);
@@ -2045,10 +2113,6 @@ void Model::sh_set(const ShHost& h) {
   if (sh_win_.size() != size_t(sh_W_)) sh_win_.assign(size_t(sh_W_), 0);
 }
 
-namespace {
-size_t conv_bytes(const Layer& L) { return size_t(3) * L.qkv.N * 4; }
-}  // namespace
-
 size_t Model::slot_bytes() const {
   size_t b = 0;
   const size_t kvb = kv8_ ? 1 : 2;
@@ -2145,17 +2209,47 @@ void Model::copy_kv(int src, int rows) {
   }
 }
 
-void Model::snap_save(int k, bool logits) {
-  if (k < 0 || k >= nsnap_) fail("snap_save: no such snapshot");
-  if (pend_n_) fail("snap_save: a deferred speculate step is not committed");
+Model::Snap& Model::snap_buf(int k) {
+  if (k < 0 || k >= nsnap_) fail("snapshot: no such snapshot");
+  if (pend_n_) fail("snapshot: a deferred speculate step is not committed");
   Snap& P = slots_[size_t(cur_)].snaps[size_t(k)];
   if (P.gdn.empty()) {
-    size_t g = 0;
-    for (const Layer& L : layers_)
-      if (!L.attn) g += conv_bytes(L) + size_t(Hv_) * Dv_ * Dk_ * 4;
-    P.gdn = q_->alloc(g);
+    P.gdn = q_->alloc(snap_gdn_off(layers_.size()));
     if (!dl_.empty()) P.ring = q_->alloc(dl_.size() * 2 * size_t(ring_) * dKV_ * 128 * 4);
   }
+  return P;
+}
+
+size_t Model::snap_gdn_off(size_t li) const {
+  size_t o = 0;
+  for (size_t i = 0; i < li; ++i)
+    if (!layers_[i].attn) o += conv_bytes(layers_[i]) + size_t(Hv_) * Dv_ * Dk_ * 4;
+  return o;
+}
+
+void Model::snap_ring(Snap& P) {
+  const size_t ringb = size_t(ring_) * dKV_ * 128 * 4;
+  size_t o = 0;
+  for (const DraftLayer& L : dl_) {
+    q_->copy(L.kc, P.ring.at(o), ringb);
+    q_->copy(L.vc, P.ring.at(o + ringb), ringb);
+    o += 2 * ringb;
+  }
+}
+
+void Model::snap_host(Snap& P) {
+  // the mask is written by the host only (sh_observe), after every draft step that read it has finished
+  if (sh_on_) P.mask.assign(sh_mask_.host<uint8_t>(), sh_mask_.host<uint8_t>() + V_);
+  sh_get(P.sh);
+}
+
+void Model::snap_within(int row, int k) {
+  snap_buf(k);
+  cut_ = row, cut_k_ = k;
+}
+
+void Model::snap_save(int k, bool logits) {
+  Snap& P = snap_buf(k);
   size_t o = 0;
   for (const Layer& L : layers_) {
     if (L.attn) continue;
@@ -2164,17 +2258,9 @@ void Model::snap_save(int k, bool logits) {
     q_->copy(L.S, P.gdn.at(o), size_t(Hv_) * Dv_ * Dk_ * 4);
     o += size_t(Hv_) * Dv_ * Dk_ * 4;
   }
-  const size_t ringb = size_t(ring_) * dKV_ * 128 * 4;
-  o = 0;
-  for (const DraftLayer& L : dl_) {
-    q_->copy(L.kc, P.ring.at(o), ringb);
-    q_->copy(L.vc, P.ring.at(o + ringb), ringb);
-    o += 2 * ringb;
-  }
+  snap_ring(P);
   q_->flush();
-  // the mask is written by the host only (sh_observe), after every draft step that read it has finished
-  if (sh_on_) P.mask.assign(sh_mask_.host<uint8_t>(), sh_mask_.host<uint8_t>() + V_);
-  sh_get(P.sh);
+  snap_host(P);
   if (logits) {
     q_->sync();  // the forward that wrote the row has finished
     P.logits.assign(logits_.host<float>(), logits_.host<float>() + V_);
