@@ -32,6 +32,7 @@
 #      and /root/.cache/dreamference), MODEL DRAFT SPARSE CHAT_TEMPLATE (paths inside the container),
 #      SGLANG_MOUNTS (extra -v args of the production launch), PORT (18100), RAGON_BIN (host path of a ragon-serve
 #      binary run in the image instead of its own; the ckl arm needs it), EXACT_ONLY=1 (no bench, the exact probe only)
+# Exits non-zero when the server tests, the bench or the exact probe failed (after stopping the server).
 set -u
 ARM=$1; OUT=$2; shift 2
 TAG=$ARM; TESTS=0
@@ -39,6 +40,7 @@ case $ARM in *-t) TESTS=1; ARM=${ARM%-t}
   [ -d "${TESTS_DIR:-}" ] || { echo "$(date -u +%T) $TAG: TESTS_DIR is not a directory"; exit 2; } ;; esac
 PORT=${PORT:-18100}; FLAT_SESSIONS=${FLAT_SESSIONS:-4}; FANOUT_SESSIONS=${FANOUT_SESSIONS:-10}; FANOUT_BATCH=${FANOUT_BATCH:-8}
 FIX_SESSIONS=${FIX_SESSIONS:-8}; CKPT_LIMIT=${CKPT_LIMIT:-196608}; BRANCH_MIN=${BRANCH_MIN:-64}; EXACT_SIZES=8000; BENCH=1
+RC=0  # the script's exit: the first failure of pytest, the bench or the exact probe (the client never fails an arm)
 HERE=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$OUT"
 NAME=forkbench-${ARM%-n}
@@ -105,19 +107,21 @@ echo "$(date -u +%T) $ARM up after $(( $(date +%s) - T0 )) s; $(docker logs "$NA
 if [ $TESTS = 1 ]; then
   RAGON_SERVE_URL="http://127.0.0.1:$PORT" ${PYTEST:-python3 -m pytest} -q -rfE "$TESTS_DIR/test_regressions.py" \
     "$TESTS_DIR/test_fanout.py" "$TESTS_DIR/test_sessions.py" > "$OUT/$TAG.pytest.log" 2>&1
-  echo "$(date -u +%T) $TAG pytest exit $?; $(tail -1 "$OUT/$TAG.pytest.log")"
+  RC=$?
+  echo "$(date -u +%T) $TAG pytest exit $RC; $(tail -1 "$OUT/$TAG.pytest.log")"
   if [ -n "${CLIENT_BIN:-}" ]; then  # the real client's thread fork (client.sh), after the tests
     bash "$HERE/client.sh" "http://127.0.0.1:$PORT" "$OUT/$TAG"
     echo "$(date -u +%T) $TAG client: $(grep -m1 '^forks done' "$OUT/$TAG.client.log")"
   fi
-  exit 0
+  exit $RC
 fi
 # the real client thread fork on the comparison arms too (after their bench, never fails the arm)
 case $ARM in sglang|tf-off|tf-flat) if [ -n "${CLIENT_BIN:-}" ] && [ "${EXACT_ONLY:-0}" != 1 ]; then CLIENT_AFTER=1; fi ;; esac
 [ "${EXACT_ONLY:-0}" = 1 ] && BENCH=0  # re-run of an arm whose window ended before its exact probe
 if [ $BENCH = 1 ]; then
   python3 "$HERE/run.py" "${RUNARGS[@]}" "$@" > "$OUT/$ARM.run.log" 2>&1
-  echo "$(date -u +%T) $ARM bench exit $?; $(grep -c . "$OUT/fork.jsonl" 2>/dev/null) rows"
+  RC=$?
+  echo "$(date -u +%T) $ARM bench exit $RC; $(grep -c . "$OUT/fork.jsonl" 2>/dev/null) rows"
 fi
 if [ "${CLIENT_AFTER:-0}" = 1 ]; then
   timeout 600 bash "$HERE/client.sh" "http://127.0.0.1:$PORT" "$OUT/$TAG" || true
@@ -126,4 +130,7 @@ fi
 case $ARM in *-n) ;; *)  # exactness probe: the same 8k history and 4 instructions on every arm; compare text_sha
   python3 "$HERE/run.py" --label "$ARM-exact" --url "http://127.0.0.1:$PORT" --out "$OUT/exact.jsonl" --fixed-nonce \
     --sizes "$EXACT_SIZES" --forks 4 --reps 1 --idle 0 --no-warmup > "$OUT/$ARM.exact.log" 2>&1
-  echo "$(date -u +%T) $ARM exact probe exit $?" ;; esac
+  E=$?
+  echo "$(date -u +%T) $ARM exact probe exit $E"
+  [ $RC = 0 ] && RC=$E ;; esac
+exit $RC

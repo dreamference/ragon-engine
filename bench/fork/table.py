@@ -45,8 +45,10 @@ def figures(row, a):
     f = row["forks"]
     ok = [x for x in f if not x.get("error")]
     ttft = sorted(x["ttft"] for x in ok if x.get("ttft") is not None)
-    prompt = sum(x.get("prompt_tokens") or 0 for x in ok)
-    cached = sum(x.get("cached_tokens") or 0 for x in ok)
+    # The n arm is one request: its shared prompt is prefilled once, and every choice carries the request's usage.
+    once = ok[:1] if row.get("arm") == "n" else ok
+    prompt = sum(x.get("prompt_tokens") or 0 for x in once)
+    cached = sum(x.get("cached_tokens") or 0 for x in once)
     if ok and all(x.get("cached_tokens") is None for x in ok):  # no usage report: the server's counters instead
         c = row["agg"]["counters"]
         prompt, cached = c.get("sglang:prompt_tokens_total"), c.get("sglang:cached_tokens_total")
