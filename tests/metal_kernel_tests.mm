@@ -109,6 +109,210 @@ double rel_err(const std::vector<float>& x, const std::vector<float>& r) {
   return e / m;
 }
 
+// ---- mmt (the batched verify's tensor-op GEMM) --------------------------------------------------------------
+struct GemvArgs {
+  uint32_t N, K, ldx, ldy, rows;
+  float scale;
+  uint32_t add;
+  float eps;
+  uint32_t npart;
+};
+
+float e4m3f(uint32_t b) {
+  const uint32_t e = (b >> 3) & 15u, m = b & 7u;
+  const float v = e ? std::ldexp(1.0f + m / 8.0f, int(e) - 7) : std::ldexp(m / 8.0f, -6);
+  return b & 0x80u ? -v : v;
+}
+float e2m1f(uint32_t c) {
+  const float t[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+  return c & 8u ? -t[c & 7u] : t[c & 7u];
+}
+
+// Random weights [N][K] in format F (0 NVFP4, 1 Q4, 2 FP8) and their values as the kernels decode them (half).
+struct Wts {
+  uint32_t F, N, K;
+  std::vector<uint8_t> w, sc;
+  std::vector<float> val;  // [N][K], already rounded as the kernel's half tile holds them
+  Wts(uint32_t F_, uint32_t N_, uint32_t K_, uint32_t seed, bool values = true) : F(F_), N(N_), K(K_) {
+    std::mt19937 rng(seed);
+    w.resize(F == 2 ? size_t(N) * K : size_t(N) * K / 2);
+    for (auto& b : w) {
+      b = uint8_t(rng());
+      if (F == 2 && (b & 0x7Fu) >= 0x70u) b &= 0xBFu;  // no e4m3 NaN, values up to about 2^7
+    }
+    if (F == 0) {
+      sc.resize(size_t(N) * K / 16);
+      for (auto& b : sc) b = uint8_t(0x28 + rng() % 24);  // positive scales 2^-2 .. 2^1
+    } else if (F == 1) {
+      sc.resize(size_t(N) * K / 64 * 4);
+      _Float16* h = reinterpret_cast<_Float16*>(sc.data());
+      for (size_t g = 0; g < size_t(N) * K / 64; ++g) {
+        h[2 * g] = _Float16(0.01f + 0.04f * float(rng() % 1000) / 1000.0f);
+        h[2 * g + 1] = _Float16(-0.3f * float(rng() % 1000) / 1000.0f);
+      }
+    }
+    if (!values) return;
+    val.resize(size_t(N) * K);
+    for (size_t n = 0; n < N; ++n)
+      for (size_t k = 0; k < K; ++k) {
+        const size_t i = n * K + k;
+        float v;
+        if (F == 2) v = e4m3f(w[i]);
+        else if (F == 0) v = e2m1f(w[i / 2] >> (4 * (i % 2)) & 15u) * e4m3f(sc[i / 16]);
+        else {
+          // a 32-bit word holds 8 values: value 2j in nibble j, value 2j + 1 in nibble j + 4
+          const uint32_t word = reinterpret_cast<const uint32_t*>(w.data())[i / 8], e = i % 8;
+          const uint32_t c = word >> (4 * (e % 2 ? e / 2 + 4 : e / 2)) & 15u;
+          const _Float16* h = reinterpret_cast<const _Float16*>(sc.data()) + 2 * (i / 64);
+          v = float(_Float16(float(c) * float(h[0]) + float(h[1])));
+        }
+        val[i] = v;
+      }
+  }
+  View up(Queue& q, const std::vector<uint8_t>& b) const {
+    View v = q.alloc(std::max<size_t>(b.size(), 16));
+    if (!b.empty()) std::memcpy(v.host<uint8_t>(), b.data(), b.size());
+    return v;
+  }
+};
+
+const char* kFmt[3] = {"nvfp4", "q4", "fp8"};
+
+// mmt at MR rows (16 or 32) split S ways over K: straight into y when S is 1, else partials in part and mmt_sum.
+void run_mmt(Queue& q, uint32_t F, uint32_t MR, uint32_t S, View xh, View w, View sc, View y, View part, uint32_t N,
+             uint32_t K, uint32_t T, float scale) {
+  const std::string fn = "mmt" + std::to_string(MR) + "_" + kFmt[F];
+  GemvArgs a{N, K, K, N, T, S == 1 ? scale : 1.0f, 0, 0, 0};
+  id<MTLComputeCommandEncoder> e = q.encoder();
+  [e setComputePipelineState:q.pipe(fn.c_str())];
+  bind(e, {xh, w, F == 2 ? w : sc, S == 1 ? y : part});
+  bind_args(e, 4, a);
+  [q.pre(e) dispatchThreadgroups:MTLSizeMake(N / 64, S, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+  if (S == 1) return;
+  const uint32_t sa[4] = {N, T, N, S};
+  const float f[2] = {scale, 0};
+  [e setComputePipelineState:q.pipe("mmt_sum")];
+  bind(e, {part, y});
+  [e setBytes:sa length:16 atIndex:2];
+  [e setBytes:f length:8 atIndex:3];
+  [q.pre(e) dispatchThreads:MTLSizeMake(N, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+// Against a CPU reference (x and the weights in half, sums in double); row independence: the rows of one lane (8
+// rows at 8..15 of a 32-row batch) give the same bits alone at rows 0..7 with the other rows zero, at 32 and at 16
+// rows a pass, split 1 and 4 ways; and whether the 16- and 32-row passes agree bit for bit (printed, not required).
+void test_mmt(Queue& q) {
+  const uint32_t N = 256, K = 1024, T = 32;
+  std::mt19937 rng(7);
+  std::normal_distribution<float> nd(0.0f, 1.0f);
+  std::vector<_Float16> x(size_t(32) * K);
+  for (auto& v : x) v = _Float16(nd(rng));
+  for (uint32_t F = 0; F < 3; ++F) {
+    Wts wt(F, N, K, 11 + F);
+    View w = wt.up(q, wt.w), sc = wt.up(q, wt.sc), xh = q.alloc(x.size() * 2), xa = q.alloc(x.size() * 2);
+    View part = q.alloc(size_t(4) * T * N * 4);
+    std::memcpy(xh.host<_Float16>(), x.data(), x.size() * 2);
+    std::memcpy(xa.host<_Float16>(), x.data() + size_t(8) * K, size_t(8) * K * 2);
+    std::vector<float> ref(size_t(T) * N);
+    for (uint32_t m = 0; m < T; ++m)
+      for (uint32_t n = 0; n < N; ++n) {
+        double s = 0;
+        for (uint32_t k = 0; k < K; ++k) s += double(float(x[size_t(m) * K + k])) * wt.val[size_t(n) * K + k];
+        ref[size_t(m) * N + n] = float(s);
+      }
+    std::vector<float> alone[2];
+    for (uint32_t MR : {32u, 16u})
+      for (uint32_t S : {1u, 4u}) {
+        const std::string fn = "mmt" + std::to_string(MR) + "_" + kFmt[F] + " split " + std::to_string(S);
+        const uint32_t TT = std::min(T, MR);
+        View y = q.alloc(size_t(T) * N * 4), ya = q.alloc(size_t(T) * N * 4);
+        run_mmt(q, F, MR, S, xh, w, sc, y, part, N, K, TT, 1.0f);
+        q.sync();
+        std::vector<float> got(y.host<float>(), y.host<float>() + size_t(TT) * N);
+        const double err = rel_err(got, std::vector<float>(ref.begin(), ref.begin() + size_t(TT) * N));
+        check(err < 1e-4, fn + ": max error " + std::to_string(err) + " of max |ref| vs the CPU reference");
+        run_mmt(q, F, MR, S, xa, w, sc, ya, part, N, K, 8, 1.0f);
+        q.sync();
+        check(!std::memcmp(ya.host<float>(), y.host<float>() + size_t(8) * N, size_t(8) * N * 4),
+              fn + ": rows 8..15 equal the same rows alone, bit for bit");
+        if (S == 1) alone[MR == 16].assign(ya.host<float>(), ya.host<float>() + size_t(8) * N);
+      }
+    std::printf("info mmt16_%s and mmt32_%s on the same 8 rows: %s\n", kFmt[F], kFmt[F],
+                alone[0] == alone[1] ? "identical bits" : "different bits");
+  }
+}
+
+// --gemm-bench: GPU time of one GEMM on the model's shapes: the MLP's NVFP4 up (N 17408 K 5120) and down (N 5120,
+// K 17408), and the projections' qkv (N 10240 K 5120) and out (N 5120 K 6144) as Q4 and FP8. Today's solo verify
+// (gemv8 at 8 rows; the FP8 rows through the row GEMV) against mmt at 8, 16 and 32 rows, split 1, 2, 4 and 8 ways
+// over K. Weights cycle through copies that together exceed the system cache, so every call reads memory.
+void gemm_bench(Queue& q) {
+  struct Shape { const char* name; uint32_t F, N, K; } shapes[] = {
+      {"up", 0, 17408, 5120}, {"down", 0, 5120, 17408}, {"qkv", 1, 10240, 5120}, {"out", 1, 5120, 6144},
+      {"qkv", 2, 10240, 5120}, {"out", 2, 5120, 6144}};
+  std::mt19937 rng(3);
+  std::normal_distribution<float> nd(0.0f, 1.0f);
+  for (const Shape& s : shapes) {
+    const double vb = s.F == 2 ? 1.0 : s.F == 0 ? 0.5 + 1.0 / 16 : 0.5 + 4.0 / 64;  // bytes a value
+    const uint32_t NC = uint32_t(std::max(2.0, std::ceil(300e6 / (double(s.N) * s.K * vb)))), R = 24;
+    std::vector<View> ws, ss;
+    for (uint32_t c = 0; c < NC; ++c) {
+      Wts wt(s.F, s.N, s.K, 100 + c, false);
+      ws.push_back(wt.up(q, wt.w));
+      ss.push_back(wt.up(q, wt.sc));
+    }
+    View xh = q.alloc(size_t(32) * s.K * 2), y = q.alloc(size_t(32) * s.N * 4), part = q.alloc(size_t(8) * 32 * s.N * 4);
+    View xp = q.alloc(size_t(s.K) * 16 * 4), xf = q.alloc(size_t(32) * s.K * 4);
+    for (uint32_t i = 0; i < 32 * s.K; ++i) {
+      xf.host<float>()[i] = nd(rng);
+      xh.host<_Float16>()[i] = _Float16(xf.host<float>()[i]);
+    }
+    auto timed = [&](const std::string& label, uint32_t T, auto&& enc) {
+      double best = 1e30;
+      for (int rep = 0; rep < 4; ++rep) {
+        for (uint32_t r = 0; r < R; ++r) enc(r % NC);
+        const double t = q.sync() / R;
+        if (rep) best = std::min(best, t);
+      }
+      std::printf("  %-4s %-5s %-16s T %2u: %8.1f us  %6.0f GB/s  %5.1f TFLOPS\n", s.name, kFmt[s.F], label.c_str(), T,
+                  best * 1e6, double(s.N) * s.K * vb / best / 1e9, 2.0 * s.N * s.K * T / best / 1e12);
+    };
+    if (s.F != 2) {  // gemv8 at 8 rows: x packed once
+      const uint32_t pa[4] = {s.K, 8, s.K, 0};
+      id<MTLComputeCommandEncoder> e = q.encoder();
+      [e setComputePipelineState:q.pipe("x_pack8")];
+      bind(e, {xf, xp});
+      [e setBytes:pa length:16 atIndex:2];
+      [q.pre(e) dispatchThreads:MTLSizeMake(s.K, 4, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      q.sync();
+      timed("gemv8", 8, [&](uint32_t c) {
+        GemvArgs a{s.N, s.K, s.K, s.N, 8, 1.0f, 0, 0, 0};
+        id<MTLComputeCommandEncoder> e2 = q.encoder();
+        [e2 setComputePipelineState:q.pipe(s.F ? "gemv8_q4" : "gemv8_nvfp4")];
+        bind(e2, {xp, ws[c], ss[c], y});
+        bind_args(e2, 4, a);
+        [q.pre(e2) dispatchThreadgroups:MTLSizeMake((s.N + 63) / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      });
+    } else {  // the row GEMV, 8 rows a pass
+      timed("gemv_fp8 rows", 8, [&](uint32_t c) {
+        GemvArgs a{s.N, s.K, s.K, s.N, 8, 1.0f, 0, 0, 0};
+        id<MTLComputeCommandEncoder> e2 = q.encoder();
+        [e2 setComputePipelineState:q.pipe("gemv_fp8", 8, 0)];
+        bind(e2, {xf, ws[c], y});
+        bind_args(e2, 3, a);
+        [q.pre(e2) dispatchThreadgroups:MTLSizeMake((s.N + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      });
+    }
+    for (uint32_t MR : {16u, 32u})
+      for (uint32_t S : {1u, 2u, 4u, 8u})
+        for (uint32_t T : {8u, 16u, 32u}) {
+          if (T > MR || (MR == 32 && T < 16)) continue;
+          timed("mmt" + std::to_string(MR) + " split " + std::to_string(S), T,
+                [&](uint32_t c) { run_mmt(q, s.F, MR, S, xh, ws[c], ss[c], y, part, s.N, s.K, T, 1.0f); });
+        }
+  }
+}
+
 std::vector<float> run_prefill(Queue& q, const Case& c, const char* fn) {
   View qb = upload(q, c.q), kb = upload(q, c.k), vb = upload(q, c.v), ob = q.alloc(size_t(c.T) * c.KV * c.G * c.D * 4);
   PrefAttnArgs a{c.T, c.Tp, c.KV * c.G, c.D, 0, 0, c.pos0, c.kvp, 0.0f};
@@ -223,11 +427,13 @@ void test_topk16(Queue& q, uint32_t threads) {
 int main(int argc, char** argv) {
   int force_lay = -2;
   uint32_t topk_threads = 0;
+  bool bench = false;
   for (int i = 1; i < argc; ++i) {
-    if (!std::strcmp(argv[i], "--lay") && i + 1 < argc) force_lay = std::atoi(argv[++i]);
+    if (!std::strcmp(argv[i], "--gemm-bench")) bench = true;
+    else if (!std::strcmp(argv[i], "--lay") && i + 1 < argc) force_lay = std::atoi(argv[++i]);
     else if (!std::strcmp(argv[i], "--topk-threads") && i + 1 < argc) topk_threads = uint32_t(std::atoi(argv[++i]));
     else {
-      std::fprintf(stderr, "usage: %s [--lay 0|1] [--topk-threads N]\n", argv[0]);
+      std::fprintf(stderr, "usage: %s [--lay 0|1] [--topk-threads N] [--gemm-bench]\n", argv[0]);
       return 2;
     }
   }
@@ -241,6 +447,8 @@ int main(int argc, char** argv) {
   const int use = force_lay >= -1 ? force_lay : lay;
   if (use >= 0) test_flash2(q, use);
   test_topk16(q, topk_threads ? topk_threads : q.threads("topk16_rows", 1024, true));
+  test_mmt(q);
+  if (bench) gemm_bench(q);
   std::printf("%s: %d failed\n", fails ? "FAIL" : "PASS", fails);
   return fails ? 1 : 0;
 }

@@ -826,7 +826,7 @@ class Engine {
   int ndec_ = 0;            // workers seated at the rounds
   bool round_ = false;
   std::chrono::steady_clock::time_point gather_until_{};
-  const bool batch_ = std::getenv("RAGON_METAL_BATCH") ? std::atoi(std::getenv("RAGON_METAL_BATCH")) != 0 : m_.batch_pays();
+  const bool batch_ = std::getenv("RAGON_METAL_BATCH") && std::atoi(std::getenv("RAGON_METAL_BATCH")) != 0;
   std::mutex tm_;
   std::condition_variable tcv_;
   std::deque<long> turns_;
@@ -1294,6 +1294,8 @@ int main(int argc, char** argv) {
       std::perror("bind/listen");
       return 1;
     }
+    std::fprintf(stderr, "metal serve: batched verify %s (RAGON_METAL_BATCH)\n",
+                 std::getenv("RAGON_METAL_BATCH") && std::atoi(std::getenv("RAGON_METAL_BATCH")) ? "on" : "off");
     std::fprintf(stderr, "metal serve: listening on %s:%d\n", host.c_str(), port);
     std::fflush(stderr);
     for (;;) {

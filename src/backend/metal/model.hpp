@@ -152,11 +152,6 @@ class Model {
   void spec_lane_commit(int slot, int k);
   void spec_lane_drop(int slot);
   int verify_rows() const { return vrows_; }  // the most rows one spec_batch verifies
-  // Whether one spec_batch over the lanes beats the lanes taking turns on this GPU: on none measured yet. The 9..32-row
-  // forward runs on the simdgroup MMA, compute-bound: a 32-row verify costs 4.2x an 8-row one on the M2 Ultra and
-  // 2.6x on the M5 Pro, and 4 short streams ran 2 % (M2 Ultra) and 5 % (M5 Pro) slower batched than taking turns.
-  // The serve engine's default; RAGON_METAL_BATCH=1 turns the rounds on.
-  bool batch_pays() const { return batch_pays_; }
   // Session slots (eng-metal-sessions-1): slots_init(n, snaps) after the drafter and the sparse head gives the model
   // n independent sequences, each with its own attention KV cache, GDN conv and recurrent state, drafter K/V ring and
   // sparse-head context (slot 0 is the state load() made). use_slot(s) points every later forward at slot s.
@@ -287,12 +282,13 @@ class Model {
   bool attn_gqa_ = true;
   int mq_nch_ = 32;  // verify attention key chunks (RAGON_METAL_MQ_NCH, 0: the decode kernel per row)
   bool g8_ = true;  // the simdgroup-matrix GEMV for 2..8 rows (gemv8)
-  // 9..32 rows (several sessions' verify rows), RAGON_METAL_MB: 1 mmq32 (default), 2 gemv8m, 0 the row GEMV
-  int mb_ = 1;
-  bool f8m_ = true;  // FP8 projections at 2..8 rows through mmq32 too (RAGON_METAL_F8M=0: the row GEMV)
   uint32_t g8_min_n_ = 0;  // gemv8 only for N at least this (RAGON_METAL_G8_MIN_N); smaller N take the row GEMV
-  View xp8_;
+  View xp8_;  // x for gemv8 (8 rows packed as half pairs) or mmt (half [16 or 32][K])
   size_t xp8_cap_ = 0;
+  // mmt's K-split partial sums [split][T][N], two slots taken in turn: a GEMM after q_->overlap() runs beside the
+  // previous one's mmt_sum, which still reads the other slot
+  View mmp_;
+  uint32_t mmp_turn_ = 0;
   const void* xp8_buf_ = nullptr;  // what xp8_ holds: x's buffer, offset, K, T, ldx
   size_t xp8_off_ = 0;
   uint32_t xp8_k_ = 0, xp8_t_ = 0, xp8_ld_ = 0;
@@ -311,7 +307,6 @@ class Model {
   View xh2_;               // half silu(gate)*up, the MLP down projection's A (mode 3)
   bool kv8_ = false;  // int8 KV cache option (RAGON_METAL_KV=int8)
   uint32_t flash_dbg_ = 0;  // flash timing probes (RAGON_METAL_FLASH_DBG, wrong results): skip 1 rescale, 2 PV, 4 softmax, 16 QK; 8 QK via registers
-  bool batch_pays_ = false;
   int flash_lay_ = 0;  // the attn_flash2 variant this GPU's tile layout needs (probe_layouts): 0 Apple 9/10, 1 M2
   int attn_flash_ = 2;  // prefill attention (RAGON_METAL_ATTN_FLASH): 0 = S/P matmuls; 2 = flash2 (softmax in registers);
                         // 4, 8, 128, 192 = the first flash kernel

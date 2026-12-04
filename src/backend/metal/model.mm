@@ -172,6 +172,16 @@ Lin Model::lin_of(Checkpoint& ck_, const std::string& prefix) {
   return l;
 }
 
+// mmt's K split: the fewest of 1, 2, 4, 8 threadgroups a 64-column strip that makes 1024 threadgroups (more loads in
+// flight: the down projection, N 5120 K 17408 at 32 rows, 500 us unsplit and 240 us split 4 ways on the M5 Max),
+// each split a whole number of 64-k steps.
+constexpr size_t kMmpSlot = size_t(2048) * 64 * 32 * 4;  // mmt_split stops below 2048 strips: 32 rows of each
+static uint32_t mmt_split(uint32_t N, uint32_t K) {
+  uint32_t s = 1;
+  while (s < 8 && N / 64 * s < 1024 && K / 64 % (2 * s) == 0) s *= 2;
+  return s;
+}
+
 void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk) {
   q_ = &q;
   if (const char* kv = std::getenv("RAGON_METAL_KV")) {
@@ -293,16 +303,11 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk) {
   fxw_ = q.alloc(hidden_ * 4);
   fpart_ = q.alloc(hidden_ / 8 * 4);
   g8_ = !std::getenv("RAGON_METAL_G8_OFF");
-  if (const char* v = std::getenv("RAGON_METAL_F8M")) f8m_ = std::string(v) != "0";
-  if (const char* v = std::getenv("RAGON_METAL_MB")) {
-    const std::string m = v;
-    mb_ = m == "mmq" ? 1 : m == "g8m" ? 2 : m == "off" ? 0 : -1;
-    if (mb_ < 0) fail("RAGON_METAL_MB: unknown value " + m + " (mmq, g8m or off)");
-  }
   if (const char* v = std::getenv("RAGON_METAL_G8_MIN_N")) g8_min_n_ = uint32_t(std::atoi(v));
   if (const char* v = std::getenv("RAGON_METAL_MQ_NCH")) mq_nch_ = std::max(0, std::atoi(v));
-  xp8_cap_ = size_t(std::max({hidden_, ffn_, H_ * D_, 8192})) * 16 * 4;  // up to 4 groups of 8 rows (gemv8m)
+  xp8_cap_ = size_t(std::max({hidden_, ffn_, H_ * D_, 8192})) * 16 * 4;  // 32 half rows of the widest K (mmt)
   xp8_ = q.alloc(xp8_cap_);
+  mmp_ = q.alloc(2 * kMmpSlot);
   qkv_ = q.alloc(C * std::max(conv_w, size_t(H_) * 2 * D_) * 4);
   zb_ = q.alloc(C * Hv_ * Dv_ * 4);
   ab_ = q.alloc(C * Hv_ * 4);
@@ -585,56 +590,42 @@ void Model::gemv(const Lin& l, View x, View y, int T, int ldx, int ldy, bool add
     [q_->pre(e) dispatchThreadgroups:MTLSizeMake((l.N + 63) / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     return;
   }
-  if (mb_ == 1 && ((T > 8 && T <= 32 && l.fmt != Lin::kBf16) || (f8m_ && T >= 2 && T <= 8 && l.fmt == Lin::kFp8)) &&
-      l.N % 32 == 0 && l.K % 64 == 0 && size_t(l.K) * 64 <= xp8_cap_) {
-    // several sessions' verify rows (the batched verify): x as half [32][K], then mmq32 (the weights decoded once
-    // for all rows)
+  if (((T > 8 && T <= 32 && l.fmt != Lin::kBf16) || (T >= 2 && T <= 8 && l.fmt == Lin::kFp8)) && l.N % 64 == 0 &&
+      l.K % 64 == 0 && size_t(l.K) * 64 <= xp8_cap_) {
+    // 9..32 rows (several sessions' verify rows, a short prefill) and FP8 verify rows: x as half [MR][K] (MR 16 or 32,
+    // rows >= T zero), then mmt on the tensor units, the weights decoded once for all rows, K split mmt_split ways
+    const uint32_t MR = T <= 16 ? 16 : 32, S = mmt_split(l.N, l.K);
     const bool have = xp8_buf_ == (__bridge const void*)x.buf && xp8_off_ == x.off && xp8_k_ == l.K &&
-                      xp8_t_ == uint32_t(T) + 1000u && xp8_ld_ == uint32_t(ldx) && reuse_x;
+                      xp8_t_ == uint32_t(T) + 1000u * MR && xp8_ld_ == uint32_t(ldx) && reuse_x;
     if (!have) {
       const uint32_t xa4[4] = {l.K, uint32_t(T), uint32_t(ldx), 0};
       [e setComputePipelineState:q_->pipe("x_half")];
       bind(e, {x, xp8_});
       [e setBytes:xa4 length:16 atIndex:2];
-      [q_->pre(e) dispatchThreads:MTLSizeMake(l.K, (T + 7) / 8 * 8, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      [q_->pre(e) dispatchThreads:MTLSizeMake(l.K, MR, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
       xp8_buf_ = (__bridge const void*)x.buf;
       xp8_off_ = x.off;
       xp8_k_ = l.K;
-      xp8_t_ = uint32_t(T) + 1000u;  // this layout, not x_pack8's
+      xp8_t_ = uint32_t(T) + 1000u * MR;  // this layout, not x_pack8's
       xp8_ld_ = uint32_t(ldx);
     }
-    GemvArgs a{l.N, l.K, uint32_t(ldx), uint32_t(ldy), uint32_t(T), l.scale, add ? 1u : 0u, eps_, 0};
-    [e setComputePipelineState:q_->pipe(l.fmt == Lin::kQ4 ? "mmq32_q4" : l.fmt == Lin::kFp8 ? "mmq32_fp8" : "mmq32_nvfp4",
-                                        uint32_t((T + 7) / 8))];
-    bind(e, {xp8_, l.w, l.fmt == Lin::kFp8 ? l.w : l.sc, y});
+    GemvArgs a{l.N, l.K, uint32_t(ldx), S == 1 ? uint32_t(ldy) : l.N, uint32_t(T), S == 1 ? l.scale : 1.0f,
+               S == 1 && add ? 1u : 0u, eps_, 0};
+    const char* fmt = l.fmt == Lin::kQ4 ? "q4" : l.fmt == Lin::kFp8 ? "fp8" : "nvfp4";
+    [e setComputePipelineState:q_->pipe(("mmt" + std::to_string(MR) + "_" + fmt).c_str())];
+    const View part = mmp_.at((mmp_turn_++ & 1u) * kMmpSlot);
+    bind(e, {xp8_, l.w, l.fmt == Lin::kFp8 ? l.w : l.sc, S == 1 ? y : part});
     bind_args(e, 4, a);
-    [q_->pre(e) dispatchThreadgroups:MTLSizeMake(l.N / 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-    return;
-  }
-  if (mb_ == 2 && T > 8 && T <= 32 && (l.fmt == Lin::kNvfp4 || l.fmt == Lin::kQ4) && l.K % 256 == 0 &&
-      l.N >= g8_min_n_ && size_t(l.K) * 16 * ((T + 7) / 8) <= xp8_cap_) {
-    // several sessions' verify rows (the batched verify): groups of 8 rows packed as x_pack8 does, one decode of the
-    // weights for all groups (gemv8m)
-    const uint32_t G = uint32_t((T + 7) / 8);
-    const bool have = xp8_buf_ == (__bridge const void*)x.buf && xp8_off_ == x.off && xp8_k_ == l.K &&
-                      xp8_t_ == uint32_t(T) && xp8_ld_ == uint32_t(ldx) && reuse_x;
-    if (!have) {
-      const uint32_t pa[4] = {l.K, uint32_t(T), uint32_t(ldx), 0};
-      [e setComputePipelineState:q_->pipe("x_pack8m")];
-      bind(e, {x, xp8_});
-      [e setBytes:pa length:16 atIndex:2];
-      [q_->pre(e) dispatchThreads:MTLSizeMake(l.K, 4 * G, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-      xp8_buf_ = (__bridge const void*)x.buf;
-      xp8_off_ = x.off;
-      xp8_k_ = l.K;
-      xp8_t_ = uint32_t(T);
-      xp8_ld_ = uint32_t(ldx);
+    [q_->pre(e) dispatchThreadgroups:MTLSizeMake(l.N / 64, S, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    if (S > 1) {
+      const uint32_t sa[4] = {l.N, uint32_t(T), uint32_t(ldy), S};
+      const float f[2] = {l.scale, add ? 1.0f : 0.0f};
+      [e setComputePipelineState:q_->pipe("mmt_sum")];
+      bind(e, {part, y});
+      [e setBytes:sa length:16 atIndex:2];
+      [e setBytes:f length:8 atIndex:3];
+      [q_->pre(e) dispatchThreads:MTLSizeMake(l.N, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
-    GemvArgs a{l.N, l.K, uint32_t(ldx), uint32_t(ldy), uint32_t(T), l.scale, add ? 1u : 0u, eps_, 0};
-    [e setComputePipelineState:q_->pipe(l.fmt == Lin::kQ4 ? "gemv8m_q4" : "gemv8m_nvfp4", G)];
-    bind(e, {xp8_, l.w, l.sc, y});
-    bind_args(e, 4, a);
-    [q_->pre(e) dispatchThreadgroups:MTLSizeMake((l.N + 63) / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     return;
   }
   const char* k = l.fmt == Lin::kNvfp4 ? "gemv_nvfp4"
@@ -1183,10 +1174,10 @@ void Model::greedy_wait(int k) {
 void Model::prefill(const uint32_t* ids, int P) {
   if (!layer_major_ || P <= C_ || wdq_.empty()) {
     // A piece of 33..mm_min_-1 rows would run the row GEMV (one weight read a row): it goes as 32-row forwards
-    // through mmq32 and the rest (a 47-token chat prompt: 1.0-1.2 s -> two forwards on the M2 Ultra).
+    // through mmt and the rest (a 47-token chat prompt: 1.0-1.2 s -> two forwards on the M2 Ultra).
     for (int s = 0; s < P;) {
       int n = std::min(C_, P - s);
-      if (mb_ == 1 && n > 32 && n < mm_min_) n = 32;
+      if (n > 32 && n < mm_min_) n = 32;
       forward(ids + s, n, s, false);
       s += n;
     }
