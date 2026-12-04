@@ -71,22 +71,14 @@ def test_fork_whose_source_is_evicted_is_not_counted(server):
     m = two_slot_small_pool(server)
     total = int(m["ragon:kv_pages_total"])
     tag = f"y{random.randrange(10**6)}"
-    # The parent's prompt maps its pages and two of growth: aim at leaving one page free, then correct by the gauge.
-    target = (total - 1) * 64 - 2 * 64 - 40
-    n = target
-    for attempt in range(8):
-        parent = text(f"{tag}{attempt}", n)
-        got = complete(server, parent, f"{tag}-p{attempt}", 1)["usage"]["prompt_tokens"]
-        time.sleep(1.5)  # the gauges are current once nothing runs
-        free = int(metrics(server)["ragon:kv_pages_free"])
-        if free == 1:
-            break
-        target += (free - 1) * 64
-        n = max(64, int(n * target / max(got, 1)))
-    else:
-        pytest.fail(f"could not size the parent to leave one free page (pool {total}, last free {free})")
+    # Prompt IDs give an exact length. Leave two pages for growth and one free page, with room in
+    # the last prompt page for the child's suffix so it would still fit cold.
+    length = (total - 3) * 64 - 4
+    parent = random.Random(tag).choices(range(256, 4096), k=length)
+    complete(server, parent, f"{tag}-parent", 1)
     before = metrics(server)
-    child = complete(server, parent + " and then", f"{tag}-child", 4)
+    assert before["ragon:kv_pages_free"] == 1, before["ragon:kv_pages_free"]
+    child = complete(server, parent + [500, 501], f"{tag}-child", 4)
     after = metrics(server)
     cached = child["usage"].get("prompt_tokens_details", {}).get("cached_tokens", 0)
     evictions = after["ragon:kv_session_evictions_total"] - before["ragon:kv_session_evictions_total"]
