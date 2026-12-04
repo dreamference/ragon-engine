@@ -269,7 +269,7 @@ void test_attention(Queue& q, const DraftTree& t, const View& tdv) {
       for (uint32_t d = 0; d < D; ++d) c[(pos0 + m) * D + d] = bf16(f[(pos0 + size_t(rows[m])) * D + d]);
     return upload(q, c);
   };
-  std::vector<int> all(size_t(T));
+  std::vector<int> all(static_cast<size_t>(T));
   for (int r = 0; r < T; ++r) all[size_t(r)] = r;
   const std::vector<float> tr = verify_attention(q, upload(q, qs), cache(ks, all), cache(vs, all), tdv, T, pos0, true);
   // the chain rows against today's 8-row chain verify: bit-identical

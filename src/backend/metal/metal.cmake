@@ -26,6 +26,9 @@ add_library(ragon_metal STATIC
   src/core/tree.cpp
   ${_metal_hdr})
 target_include_directories(ragon_metal PUBLIC src ${CMAKE_CURRENT_BINARY_DIR}/generated)
+# core/tree and core/lookup are shared with the CUDA engine: they see the Metal interface types (backend/backend.hpp)
+target_compile_definitions(ragon_metal PUBLIC RAGON_BACKEND_METAL)
+target_compile_features(ragon_metal PUBLIC cxx_std_20)
 target_compile_options(ragon_metal PRIVATE -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
 target_link_libraries(ragon_metal PUBLIC "-framework Metal" "-framework Foundation")
 
