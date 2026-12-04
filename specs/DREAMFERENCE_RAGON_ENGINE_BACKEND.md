@@ -9,7 +9,7 @@ It builds on [ARCHITECTURE §8–9](./DREAMFERENCE_RAGON_ENGINE_ARCHITECTURE.md)
 - **What.** Every kernel the serve layer launches (attention including the shared and cascade phases, GDN/DeltaNet, the FFN GEMMs, the LM head and the sparse head, the drafter, KV pages, the top-K behind the samplers and the grammar mask, LoRA, the vision tower) is a host function in namespace `ragon::kernels` declared in one of three interface headers. Those declarations name no vendor type: a stream is `gpu::Stream`, a 16-bit float `gpu::bf16` or `gpu::half`. A backend supplies those types (§3), its capabilities (§4) and the definitions of every entry point (§2).
 - **How it is chosen.** At compile time: one CMake flag `-DRAGON_BACKEND=cuda|hip|metal` (default `cuda`), one backend per binary, no virtual call (§1).
 - **CUDA.** The first implementation is today's `.cu` files, unchanged. The types are aliases of the CUDA ones, so every object file the compiler emits is the same code as before the interface (§6: identical PTX, host code and kernel code; only the debug line tables differ).
-- **HIP and Metal.** `RAGON_BACKEND=hip` builds the kernels ported so far (topk.cu first, bit-identical to CUDA, §7); `=metal` is reserved and refused with a message until its row lands (§8). Each one implements §2 against its own types; the serve layer does not change.
+- **HIP and Metal.** `RAGON_BACKEND=hip` builds the kernels ported so far (topk.cu first, bit-identical to CUDA, §7); `=metal` builds the Mac node's own targets (`src/backend/metal/metal.cmake`, §8). Each one implements §2 against its own types; the serve layer does not change.
 - **The runtime (tier 2).** The host files (engine.cpp, speculate.cpp, engine_fanout.cpp, engine_lora.cpp, drafter.cpp, serve/image_input.cpp) call the runtime through `src/backend/runtime.hpp` (streams, events, graphs, allocation, copies, §5.2); the green contexts stay CUDA-only behind `gpu::kGreenContexts`. The CUDA objects are unchanged (§6); the HIP build compiles the host files (§7).
 
 ## 1. The interface is a compile-time backend namespace, not an abstract class
@@ -204,12 +204,12 @@ What the kernels' `.cu` files spell differently between vendors, beyond the type
 
 ### 5.1 Tier 1: the kernels (done)
 
-- `src/backend/backend.hpp` picks the backend by macro: no macro is CUDA, `RAGON_BACKEND_HIP` is HIP (§7), `RAGON_BACKEND_METAL` stops with `#error` until its row lands.
+- `src/backend/backend.hpp` picks the backend by macro: no macro is CUDA, `RAGON_BACKEND_HIP` is HIP (§7), `RAGON_BACKEND_METAL` is Metal (§8).
 - `src/backend/cuda/types.hpp` includes `cuda_bf16.h`, `cuda_fp16.h` and `cuda_runtime.h`, defines the aliases and capabilities, and `RAGON_GPU_DEVICE_CODE` when nvcc compiles device code.
 - The three interface headers include `backend/backend.hpp` instead of the CUDA headers and spell `gpu::Stream`, `gpu::bf16`, `gpu::half`. The include block keeps the same number of lines (comment lines fill it), so every later line keeps its number and `-lineinfo` points where it pointed.
 - The kernel files ported to HIP (§7) include `backend/device.hpp` (and `backend/cub.hpp`) in place of the CUDA headers, again keeping the include block's line count, and spell the helpers of §3.1 instead of the CUDA intrinsics HIP lacks. Their CUDA objects are unchanged by the port (§6 at eng/hip-backend against its base 1ecaf82: 58 of 59 objects identical; the 59th is `tests/kernel_tests.cu`, moved onto `gpu_test.hpp` on purpose).
 - The definitions stay in today's files (`src/core/*.cu`), unmoved: about ten branches in flight edit them, and a move would turn each of their merges into a conflict. Moving them to `src/backend/cuda/` is a later, mechanical commit (a rename with no content change), best made when few branches are open.
-- CMake: `RAGON_BACKEND` (cache string, `cuda` by default, `hip` builds the ported kernels (§7), `metal` refused with a message). With `cuda` the CUDA language is enabled exactly as before; every compile line is unchanged.
+- CMake: `RAGON_BACKEND` (cache string, `cuda` by default, `hip` builds the ported kernels (§7), `metal` includes `src/backend/metal/metal.cmake`, the Mac node's own targets, §8). With `cuda` the CUDA language is enabled exactly as before; every compile line is unchanged.
 
 **Merging a branch that predates the interface.** Conflicts can only arise in the three interface headers. Apply to the branch's new lines there: `cudaStream_t` → `gpu::Stream`, `__nv_bfloat16` → `gpu::bf16`, `__half` → `gpu::half`. The `.cu` files and the host files may keep the CUDA spellings: under CUDA they are the same types.
 
