@@ -53,17 +53,42 @@ DraftConfig DraftConfig::from_file(const std::string& path) {
   return c;
 }
 
-DraftRoundings round_drafter(const std::string& dir, bool nvfp4_copies) {
-  DraftRoundings out;
-  if (!nvfp4_copies) return out;
-  const DraftConfig cfg = DraftConfig::from_file(dir + "/config.json");
-  const Checkpoint ck(dir);
+namespace {
+// The BF16 matrices that get NVFP4 copies (BACKLOG 33): the fc and every layer's two conv kernel projections.
+std::vector<std::string> rounded_names(const DraftConfig& cfg) {
   std::vector<std::string> names = {"fc.weight"};
   for (int i = 0; i < cfg.layers; ++i) {
     const std::string p = "layers." + std::to_string(i) + ".";
     names.push_back(p + "attention_conv.kernel_projection.weight");
     names.push_back(p + "mlp_conv.kernel_projection.weight");
   }
+  return names;
+}
+}  // namespace
+
+size_t draft_upload_bytes(const std::string& dir, bool nvfp4_copies) {
+  const Checkpoint ck(dir);
+  std::map<std::string, size_t> copies;  // name -> N * K, the matrix's elements
+  if (nvfp4_copies)
+    for (const std::string& name : rounded_names(DraftConfig::from_file(dir + "/config.json"))) {
+      const TensorView& t = ck.get(name);
+      if (t.shape.size() != 2) throw std::runtime_error(name + ": not a matrix");
+      copies[name] = size_t(t.shape[0]) * size_t(t.shape[1]);
+    }
+  size_t n = 0;
+  for (const auto& [name, t] : ck.tensors())
+    if (name == "fc.weight" || !copies.count(name)) n += Uploader::slice(t.bytes);
+  for (const auto& [name, nk] : copies)  // E2M1 values (K / 2 per row), E4M3 scales (K / 16), the scale code table
+    n += Uploader::slice(nk / 2) + Uploader::slice(nk / 16) + Uploader::slice(kernels::kScaleCodes);
+  return n;
+}
+
+DraftRoundings round_drafter(const std::string& dir, bool nvfp4_copies) {
+  DraftRoundings out;
+  if (!nvfp4_copies) return out;
+  const DraftConfig cfg = DraftConfig::from_file(dir + "/config.json");
+  const Checkpoint ck(dir);
+  const std::vector<std::string> names = rounded_names(cfg);
   std::vector<uint8_t> host;
   for (const std::string& name : names) {
     const TensorView& t = ck.get(name);
@@ -76,18 +101,15 @@ DraftRoundings round_drafter(const std::string& dir, bool nvfp4_copies) {
   return out;
 }
 
-DraftModel::DraftModel(const std::string& dir, bool nvfp4_copies, DraftRoundings rounded) {
+DraftModel::DraftModel(const std::string& dir, bool nvfp4_copies, DraftRoundings rounded, Uploader* shared) {
   cfg_ = DraftConfig::from_file(dir + "/config.json");
   Checkpoint ck(dir);
-  auto up = std::make_unique<Uploader>(allocations_);
-  // The bytes the uploads below slice (sizes the blocks): every tensor and the NVFP4 copies, less the convolution
-  // projections the copies replace (fc keeps its BF16 matrix; the F32 scalars, read on the host, are counted too).
-  size_t expect = 0;
-  for (const auto& [name, t] : ck.tensors())
-    if (!nvfp4_copies || name == "fc.weight" || !rounded.count(name)) expect += Uploader::slice(t.bytes);
-  for (const auto& [name, q] : rounded)
-    expect += Uploader::slice(q.values.size()) + Uploader::slice(q.scales.size()) + Uploader::slice(kernels::kScaleCodes);
-  up->expect(expect);
+  std::unique_ptr<Uploader> own;
+  if (!shared) {
+    own = std::make_unique<Uploader>(allocations_);
+    own->expect(draft_upload_bytes(dir, nvfp4_copies));
+  }
+  Uploader* const up = shared ? shared : own.get();
   auto upload = [&](const std::string& name, const std::string& dtype) -> const void* {
     const TensorView& t = ck.get(name);
     if (t.dtype != dtype) throw std::runtime_error(name + " is " + t.dtype + ", expected " + dtype);
@@ -189,7 +211,7 @@ DraftModel::DraftModel(const std::string& dir, bool nvfp4_copies, DraftRoundings
     if (L.attn_kproj.N != 2 * cfg_.conv_taps * cfg_.conv_groups) throw std::runtime_error("drafter conv projection shape");
     layers_.push_back(L);
   }
-  up.reset();  // waits for the last copies and repacks
+  up->done();  // waits for the last copies and repacks
   loadprof::print_split("drafter");
 }
 
