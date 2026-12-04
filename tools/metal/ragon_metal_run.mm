@@ -351,7 +351,7 @@ int main(int argc, char** argv) {
     }
 
     if (step_curve) {
-      // The cost of a T-row forward with every row's logits (a speculative verify) after each prompt, T = 1..16:
+      // The cost of a T-row forward with every row's logits (a speculative verify) after each prompt, T = 1..64:
       // five runs each at the same position (the rows' KV is overwritten), the median printed.
       for (size_t p = 0; p < prompts.size(); ++p) {
         const std::vector<uint32_t>& pr = prompts[p];
@@ -359,7 +359,7 @@ int main(int argc, char** argv) {
         m.reset();
         m.prefill(pr.data(), P);
         std::vector<uint32_t> rows(pr.begin(), pr.begin() + 64);
-        for (int T : {1, 2, 4, 8, 12, 16, 32, 64}) {
+        for (int T : {1, 2, 4, 8, 12, 16, 24, 32, 64}) {
           std::vector<double> ts;
           std::fill(m.prof, m.prof + 5, 0.0);
           std::fill(m.pm, m.pm + 6, 0.0);
