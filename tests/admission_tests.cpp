@@ -1,6 +1,7 @@
 // ragon-admission-tests: the start's memory plan with the KV page pool (serve/admission.hpp, P4d), on the host. The one
 // plan the start check, auto-size and --plan-only share (start_plan), the line --plan-only prints (plan_json), and
-// auto-size in paged mode (choose_size with KvPlanInputs). BATCHING §5.3 and §5.6, with §3.5's node-b figures.
+// auto-size in paged mode (choose_size with KvPlanInputs), and the memory they judge by (memory_budget: a carve-out's
+// own memory or host memory). BATCHING §5.3 and §5.6, with §3.5's node-b figures.
 // Exits 0 when everything holds.
 #include <cstdio>
 #include <nlohmann/json.hpp>
@@ -160,11 +161,84 @@ void paged_auto_size() {
   check(choose(kNodeB, kScratchBytes, {}).sessions == 3, "flat unchanged");
 }
 
+// The memory the plan judges by (memory_budget). A carve-out (the GPU's own memory, reserved in firmware) is judged by
+// that memory with kDeviceReserveMb kept free; a GPU that borrows host memory, GB10 (no own memory) and a server with
+// --host-reserve-mb 0 are judged as before, by host memory with --host-reserve-mb.
+void memory_judged() {
+  const ragon::ModelConfig c = qwen();
+  const size_t scratch = kScratchBytes + kEngineFixedBytes, store = size_t(4096) << 20;
+  const size_t fixed = kWeights + scratch + store;
+  const KvPlanInputs kv{true, store, -1};
+  auto start = [&](const MemoryBudget& m, int n, int ctx) {
+    return start_plan(c, kWeights, scratch, true, n, ctx, m.avail_mb, m.reserve_mb, kv, m.name());
+  };
+  auto size = [&](const MemoryBudget& m, std::optional<int> ctx) {
+    return choose_size(c, kWeights, scratch, true, m.avail_mb, m.reserve_mb, 262144, {}, ctx, true, kv);
+  };
+
+  // Carve-out, 96 GiB reserved: the host keeps 31.6 GiB, 15.3 GB of it available, below the 16,384 MB reserve.
+  const long host96 = 15300;
+  const MemoryBudget host_only{host96, kReserve, false};  // the plan before: the host judged
+  check(!start(host_only, 1, 32768).refusal.empty() && start(host_only, 1, 32768).plan.kv_pool_pages == 0,
+        "carve-out 96 GiB judged by the host: 32,768 refused with 0 pages (the defect)");
+  const MemoryBudget own96 = memory_budget(fixed, 98304 - 200, 98304, host96, kReserve);
+  check(own96.device && own96.avail_mb == 98104 && own96.reserve_mb == kDeviceReserveMb,
+        "carve-out 96 GiB: judged by the GPU's own memory, kDeviceReserveMb kept");
+  for (int ctx : {32768, 262144}) {
+    const SizeChoice sz = size(own96, ctx);
+    const StartPlan p = start(own96, sz.sessions, ctx);
+    check(sz.sized && sz.sessions >= 1 && p.refusal.empty() && refuse_kv_pool(p.plan, ctx).empty(),
+          "carve-out 96 GiB: 32,768 and 262,144 start with sessions sized");
+    check((p.plan.total() >> 20) + kDeviceReserveMb <= 98104, "carve-out 96 GiB: the plan leaves the reserve free");
+  }
+
+  // Carve-out, 64 GiB reserved: 65,360 MB dedicated, 180 MB of it the desktop's; the host has 56.5 GB available.
+  const MemoryBudget own64 = memory_budget(fixed, 65360 - 180, 65360, 56500, kReserve);
+  check(own64.device, "carve-out 64 GiB: judged by the GPU's own memory");
+  const StartPlan p64 = start(own64, size(own64, 262144).sessions, 262144);
+  check(p64.refusal.empty() && p64.plan.kv_pool_pages >= kv_pages_one_conversation(p64.plan, 262144),
+        "carve-out 64 GiB: one conversation at 262,144 fits the pool");
+
+  // A carve-out another process fills is refused by its own numbers, not by the host's 120 GB; with --kv-pool-mb the
+  // refusal names the memory.
+  const MemoryBudget busy = memory_budget(fixed, 20000, 98304, 120000, kReserve);
+  check(busy.device && !start(busy, 1, 32768).refusal.empty(), "busy carve-out: refused");
+  const std::string why =
+      start_plan(c, kWeights, scratch, true, 1, 32768, busy.avail_mb, busy.reserve_mb, {true, store, 2048}, busy.name())
+          .refusal;
+  check(why.find("MB of the GPU's own memory is available") != std::string::npos, "busy carve-out: memory named");
+
+  // Borrowed: 2 GiB of its own does not hold the weights, so the host judges with --host-reserve-mb; the plan and the
+  // sizes are the ones the host alone gives (the plan before).
+  for (long host : {120000L, kNodeB, 40000L}) {
+    const MemoryBudget borrowed = memory_budget(fixed, 1900, 2048, host, kReserve);
+    const MemoryBudget before{host, kReserve, false};
+    check(!borrowed.device && borrowed.avail_mb == host && borrowed.reserve_mb == kReserve,
+          "borrowed 2 GiB: judged by host memory");
+    for (std::optional<int> ctx : {std::optional<int>(), std::optional<int>(32768), std::optional<int>(262144)}) {
+      const SizeChoice a = size(borrowed, ctx), b = size(before, ctx);
+      check(a.sessions == b.sessions && a.max_context == b.max_context && a.sized == b.sized,
+            "borrowed: sizes unchanged");
+      const StartPlan pa = start(borrowed, a.sessions, a.max_context), pb = start(before, b.sessions, b.max_context);
+      check(pa.refusal == pb.refusal && pa.plan.kv_pool_pages == pb.plan.kv_pool_pages &&
+                pa.plan.total() == pb.plan.total(),
+            "borrowed: plan and refusal unchanged");
+    }
+  }
+
+  // GB10 (no own memory), a carve-out smaller than the weights, and --host-reserve-mb 0 (nothing judged): host memory.
+  check(!memory_budget(fixed, 0, 0, kNodeB, kReserve).device, "GB10: judged by host memory");
+  check(!memory_budget(fixed, 16000, 16384, kNodeB, kReserve).device, "16 GiB carve-out under the weights: host");
+  const MemoryBudget off = memory_budget(fixed, 98104, 98304, kNodeB, 0);
+  check(!off.device && off.reserve_mb == 0, "--host-reserve-mb 0: nothing judged, as before");
+}
+
 }  // namespace
 
 int main() {
   plan_only();
   paged_auto_size();
+  memory_judged();
   if (failures) {
     std::printf("%d check(s) failed\n", failures);
     return 1;

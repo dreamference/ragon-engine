@@ -20,7 +20,13 @@
 // session's fixed part only (state, snap, drafter ring, history) and the pool once. The pool's size is what MemAvailable
 // leaves after the rest of the plan, the prefix KV store's budget and --host-reserve-mb, at most what every session at
 // --max-context could map; or --kv-pool-mb, refused at start when the plan with it does not fit.
-// Host-only arithmetic, tested in ragon-api-tests and ragon-kv-pool-tests.
+//
+// The memory judged (memory_budget): host memory wherever the engine's allocations consume it, as on GB10 and on an
+// integrated GPU that borrows host memory; on an integrated GPU with a reserved carve-out (its own memory, sized in
+// firmware) that segment, which the GPU's allocations take first, with kDeviceReserveMb kept free. A 96 GiB carve-out
+// leaves the host 31.6 GiB, whose 15 GB available cannot hold --host-reserve-mb, so judging the host there refused a
+// 32,768 start with a pool of 0 pages while 90 GB of the GPU's own memory stood free.
+// Host-only arithmetic, tested in ragon-api-tests, ragon-admission-tests and ragon-kv-pool-tests.
 #pragma once
 
 #include <algorithm>
@@ -187,10 +193,10 @@ inline long mem_available_mb(const std::string& path) {
   return -1;
 }
 
-// The host's available memory in MB, the one figure the start check, auto-size, the KV page pool and the request
-// reserve judge by: MemAvailable on Linux; on Windows the available physical memory (free, zeroed and standby pages,
-// the "Available MBytes" counter), which a GPU allocation on a unified-memory box takes as well. -1 when it cannot be
-// read (src/serve/host_memory.cpp), and then nothing is judged.
+// The host's available memory in MB, the figure the request reserve judges by, and the start check, auto-size and the
+// KV page pool too unless the GPU has its own memory (memory_budget): MemAvailable on Linux; on Windows the available
+// physical memory (free, zeroed and standby pages, the "Available MBytes" counter), which a GPU allocation on a
+// unified-memory box takes as well. -1 when it cannot be read (src/serve/host_memory.cpp), and then nothing is judged.
 long host_available_mb();
 
 inline std::string gb(size_t bytes) {
@@ -199,8 +205,9 @@ inline std::string gb(size_t bytes) {
   return b;
 }
 
-// Why the plan cannot start on a host with `avail_mb` available and `reserve_mb` to keep; empty when it can.
-inline std::string refuse_start(const MemoryPlan& p, long avail_mb, long reserve_mb) {
+// Why the plan cannot start with `avail_mb` of `memory` available and `reserve_mb` to keep; empty when it can.
+inline std::string refuse_start(const MemoryPlan& p, long avail_mb, long reserve_mb,
+                                const char* memory = "host memory") {
   if (avail_mb < 0) return "";  // nothing to judge by
   const long need_mb = static_cast<long>(p.total() >> 20);
   if (need_mb + reserve_mb <= avail_mb) return "";
@@ -210,7 +217,7 @@ inline std::string refuse_start(const MemoryPlan& p, long avail_mb, long reserve
   if (p.kv_pool) o << ", KV page pool " << gb(p.kv_pool);
   if (p.store) o << ", prefix KV store " << gb(p.store);
   o << ") and keep " << reserve_mb
-    << " MB free, but only " << avail_mb << " MB of host memory is available: short by "
+    << " MB free, but only " << avail_mb << " MB of " << memory << " is available: short by "
     << (need_mb + reserve_mb - avail_mb) << " MB. Use fewer --sessions, a smaller --max-context, or stop what else "
     << "holds the memory (another model server?).";
   return o.str();
@@ -232,14 +239,41 @@ struct StartPlan {
   std::string refusal;
 };
 inline StartPlan start_plan(const ModelConfig& c, size_t weight_bytes, size_t scratch, bool drafter, int sessions,
-                            int max_context, long avail_mb, long reserve_mb, const KvPlanInputs& kv = {}) {
+                            int max_context, long avail_mb, long reserve_mb, const KvPlanInputs& kv = {},
+                            const char* memory = "host memory") {
   StartPlan s{plan_memory(c, weight_bytes, sessions, max_context, drafter, kv.on, scratch), {}};
   if (kv.on) {
     plan_kv_pool(s.plan, c, max_context, reserve_mb > 0 ? avail_mb : -1, reserve_mb, kv.store_bytes, kv.pool_mb);
     if (kv.pool_mb < 0 && reserve_mb > 0 && avail_mb >= 0) s.refusal = refuse_kv_pool(s.plan, max_context);
   }
-  if (s.refusal.empty() && reserve_mb > 0) s.refusal = refuse_start(s.plan, avail_mb, reserve_mb);
+  if (s.refusal.empty() && reserve_mb > 0) s.refusal = refuse_start(s.plan, avail_mb, reserve_mb, memory);
   return s;
+}
+
+// What the GPU's own memory keeps free when the plan judges by it: the plan's undercount measured on a carve-out
+// (39.1 GB held against 36.7 GB planned at one session) and the desktop's share of the segment, with room to spare, so
+// WDDM never moves the engine's buffers into shared (host) memory.
+inline constexpr long kDeviceReserveMb = 6144;
+
+// The memory the start check, auto-size and the KV page pool judge by, and what they keep free in it.
+struct MemoryBudget {
+  long avail_mb = -1, reserve_mb = 0;
+  bool device = false;  // the GPU's own memory, else host memory
+  const char* name() const { return device ? "the GPU's own memory" : "host memory"; }
+};
+
+// One rule: the GPU's own memory (dev_*_mb, a carve-out's dedicated segment, ragon::device_own_memory) when its total
+// holds the plan's fixed part (`fixed_bytes`: weights, scratch, the prefix KV store) and kDeviceReserveMb, because the
+// GPU's allocations take that segment first and host memory is not what they consume; else host memory with
+// --host-reserve-mb, as on GB10 (no own memory) and on a GPU that borrows host memory (512 MB to 2 GB of its own,
+// which 23 GB of weights do not fit). The total decides, not what is free, so a carve-out that another process fills
+// is refused by its own numbers. With host_reserve_mb <= 0 nothing is judged on either.
+inline MemoryBudget memory_budget(size_t fixed_bytes, long dev_free_mb, long dev_total_mb, long host_avail_mb,
+                                  long host_reserve_mb) {
+  if (host_reserve_mb > 0 && dev_total_mb > 0 && dev_free_mb >= 0 &&
+      (size_t(dev_total_mb) << 20) >= fixed_bytes + (size_t(kDeviceReserveMb) << 20))
+    return {dev_free_mb, kDeviceReserveMb, true};
+  return {host_avail_mb, host_reserve_mb, false};
 }
 
 // --plan-only's line (read by Ragon's pre-load check): what runs and the plan's bytes, the page pool and the prefix KV
