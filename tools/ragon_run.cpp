@@ -1252,7 +1252,14 @@ int main(int argc, char** argv) {
       bool failed = false;
       for (const int set : {0, 1, 2}) {
         const bool long_q = set == 1, branch = set == 2;
-        std::vector<int> parent = prefix, late = prefix;  // the branch set's parent goes on past the prefix
+        // The branch set's forks re-read from the chunk multiple below the branch point: 256 tokens past one, so that
+        // two or more of their first chunks fit one pass and cross the branch point there.
+        std::vector<int> base = prefix;
+        if (branch) {
+          const size_t chunk = static_cast<size_t>(engine.prefill_chunk_size());
+          base.resize((prefix.size() - 256) / chunk * chunk + 256);
+        }
+        std::vector<int> parent = base, late = base;  // the branch set's parent goes on past the prefix
         if (branch) {
           parent.insert(parent.end(), prefix.begin() + 7, prefix.begin() + 7 + 45);
           late.insert(late.end(), prefix.begin() + 301, prefix.begin() + 301 + 23);
@@ -1265,7 +1272,7 @@ int main(int argc, char** argv) {
           }();
           const size_t len = long_q ? 5 + (size_t(i) * 97) % 380 : qlen > 0 ? size_t(qlen) : 8 + (size_t(i) * 13) % 56;
           const size_t at = (size_t(i) * 131) % (prefix.size() - len);
-          prompt[i] = prefix;
+          prompt[i] = base;
           prompt[i].insert(prompt[i].end(), prefix.begin() + at, prefix.begin() + at + len);
         }
         auto arm = [&](bool joint) {
@@ -1293,11 +1300,9 @@ int main(int argc, char** argv) {
             seqs[i].pending = {engine.sample(engine.logits(), seqs[i].sp, engine.history())};
           };
           const auto t0 = std::chrono::steady_clock::now();
-          std::vector<ragon::Engine::PrefillCursor*> together;
           std::vector<int> idx;
           for (int i = 0; i < n; ++i) {
             if (joint && engine.joint_eligible(curs[i])) {
-              together.push_back(&curs[i]);
               idx.push_back(i);
               continue;
             }
@@ -1308,6 +1313,7 @@ int main(int argc, char** argv) {
           }
           // Joint: each pass runs every open cursor's next chunk; one that stopped at a bound takes the next pass.
           std::vector<int> open = idx;
+          std::vector<bool> shared(n, false);  // ran a chunk in a pass with another question
           while (!open.empty()) {
             std::vector<ragon::Engine::PrefillCursor*> pc;
             std::vector<int> pi;
@@ -1328,8 +1334,10 @@ int main(int argc, char** argv) {
             ++a.passes;
             for (size_t k = 0; k < pc.size(); ++k) {
               if (errs[k]) std::rethrow_exception(errs[k]);
+              if (engine.joint_shared(static_cast<int>(k))) shared[pi[k]] = true;
               if (!curs[pi[k]].done()) {
-                if (a.passes == 1) ++a.crossed;
+                // A cut inside a pass that ran two or more questions (a chunk that ran alone proves nothing joint).
+                if (engine.joint_shared(static_cast<int>(k))) ++a.crossed;
                 open.push_back(pi[k]);
                 continue;
               }
@@ -1338,7 +1346,7 @@ int main(int argc, char** argv) {
             }
           }
           a.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-          a.joint = static_cast<int>(together.size());
+          a.joint = static_cast<int>(std::count(shared.begin(), shared.end(), true));
           for (int i = 0; i < n; ++i) {
             engine.select_session(i);
             a.hash.push_back(engine.state_hash());
@@ -1387,7 +1395,7 @@ int main(int argc, char** argv) {
         };
         const Arm serial = arm(false), joint = arm(true);
         size_t rows = 0;
-        for (int i = 0; i < n; ++i) rows += prompt[i].size() - prefix.size();
+        for (int i = 0; i < n; ++i) rows += prompt[i].size() - base.size();
         std::printf("joint %s questions (%zu rows): %d sequences, %d joint in %d passes, %d past a bound; serial %.3f s, "
                     "joint %.3f s\n",
                     branch ? "branch" : long_q ? "long" : "short", rows, n, joint.joint, joint.passes, joint.crossed,

@@ -346,6 +346,8 @@ class Engine {
   int joint_chunk_end(const PrefillCursor& cur) const;  // the end of the chunk prefill_joint runs, -1 if it takes none
   std::vector<std::exception_ptr> prefill_joint(std::span<PrefillCursor* const> curs);
   void joint_select(int k);
+  // Whether cursor k of the last prefill_joint ran its chunk in one pass with another cursor's (not alone).
+  bool joint_shared(int k) const { return k >= 0 && k < static_cast<int>(joint_shared_.size()) && joint_shared_[k]; }
   // The same chunk beside other sessions' work (EngineOptions::side_prefill): prefill_chunk_launch queues the
   // chunk's pass on the side stream, with the side scratch, and returns at once; the caller goes on with other
   // sessions' steps on the main stream; side_ready() says whether the pass has finished on the GPU, and
@@ -1277,6 +1279,7 @@ class Engine {
   // A joint prefill's last-row logits, one row per cursor, and where the pass in flight writes its rows' logits.
   std::vector<float> joint_logits_;
   std::vector<int> joint_sessions_;
+  std::vector<bool> joint_shared_;  // per cursor of the last prefill_joint: its chunk shared a pass
   float* joint_dst_ = nullptr;
   bool joint_lm_rows_ = false;  // RAGON_JOINT_LM_ROWS=1: the joint lm_head one row per call (M=1, as alone)
   struct ChunkRun {
