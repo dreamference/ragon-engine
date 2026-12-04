@@ -20,9 +20,9 @@ struct TensorView;
 // slice of it, the block appended to `owned` for the owner to free. The owner says up front how many bytes it will
 // place (expect()) and the block is that size, at most RAGON_LOAD_BLOCK_MB (default 65536; 0 = a block per tensor;
 // past the cap, or past the expected bytes, further blocks hold what is still to come, 64 MiB when nothing is).
-// One block because on gfx1151 under Windows a process's first large device allocation costs ~0.06 s per GiB and
-// every later one ~0.17 s per GiB, whatever their sizes: the 20.15 GB target took 1.07 s in one block, 1.70 s in
-// 8 GiB blocks (allocprobe seq, 12-04). Under memory pressure a block the device cannot give in one piece is halved
+// One block because on gfx1151 under Windows a large device allocation costs ~0.06 s per GiB while no other large
+// one is live and 0.17-0.23 s per GiB of its own size while one is (allocprobe seq, 12-04): the 20.15 GB target
+// took 1.0 s in one block, 1.70 s in 8 GiB blocks. Under memory pressure a block the device cannot give in one piece is halved
 // down to the slice that needs it; only when not even that fits does the load fail.
 // Host bytes go through a ring of pinned staging buffers (RAGON_LOAD_STAGING_MB each, default 64;
 // RAGON_LOAD_STAGING_N of them, default 4; made on the first put(), freed by done(), so an uploader shared by several

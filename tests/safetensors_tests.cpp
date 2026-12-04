@@ -1,8 +1,10 @@
-// Host-side checks of the safetensors loader (no GPU): a single model.safetensors, a sharded checkpoint with its
-// index, a named adapter file, the refusals (no checkpoint, a truncated shard, a header longer than the file,
-// offsets past the data), the positional reads the weight upload makes (TensorView::read, eight threads at once) and
-// the sizes of the upload's device blocks (load_block_bytes, alloc_block). The files are written to a fresh temporary directory, so the platform's mapping (mmap,
-// or MapViewOfFile on Windows) is what is exercised.
+// Checks of the safetensors loader and the weight upload (no GPU but for one, skipped without a device): a single
+// model.safetensors, a sharded checkpoint with its index, a named adapter file, the refusals (no checkpoint, a
+// truncated shard, a header longer than the file, offsets past the data), the positional reads the weight upload makes
+// (TensorView::read, eight threads at once) and the sizes of the upload's device blocks (load_block_bytes,
+// alloc_block); with a device, the uploader's slices from a block's front and end (alloc_back), no weights. The files
+// are written to a fresh temporary directory, so the platform's mapping (mmap, or MapViewOfFile on Windows) is what is
+// exercised.
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -265,6 +267,30 @@ static void load_blocks() {
   EXPECT(bytes == 3 * MiB && calls == 2);
 }
 
+// The uploader's slices on a device, no weights: one block holds the front slices and the tail slice taken first,
+// in that order, without overlap and 4 KiB aligned, and nothing is left; past the expected bytes a block of its own.
+static void uploader_slices() {
+  std::vector<void*> owned;
+  try {
+    ragon::Uploader up(owned);
+    using U = ragon::Uploader;
+    const size_t a = 5000, b = size_t(3) << 20, tail = size_t(1) << 20;
+    up.expect(U::slice(a) + U::slice(b) + U::slice(tail));
+    auto* t = static_cast<uint8_t*>(up.alloc_back(tail));
+    auto* x = static_cast<uint8_t*>(up.alloc(a));
+    auto* y = static_cast<uint8_t*>(up.alloc(b));
+    EXPECT(owned.size() == 1 && x == owned[0]);
+    EXPECT(y == x + U::slice(a) && t == y + U::slice(b));
+    EXPECT(reinterpret_cast<uintptr_t>(y) % 4096 == 0 && reinterpret_cast<uintptr_t>(t) % 4096 == 0);
+    EXPECT(up.room() == 0);
+    up.alloc(100);
+    EXPECT(owned.size() == 2);
+  } catch (const std::exception& e) {
+    std::printf("uploader slices: no device (%s), skipped\n", e.what());
+  }
+  for (void* p : owned) (void)ragon::gpu::device_free(p);
+}
+
 int main() {
   const fs::path root =
       fs::temp_directory_path() / ("ragon-safetensors-tests-" + std::to_string(std::random_device{}()));
@@ -276,6 +302,7 @@ int main() {
     refusals(root / "refusals");
     file_reads(root / "reads");
     load_blocks();
+    uploader_slices();
   } catch (const std::exception& e) {
     std::printf("FAIL unexpected exception: %s\n", e.what());
     ++failures;

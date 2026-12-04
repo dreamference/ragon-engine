@@ -185,10 +185,10 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : opts_(opts) {
       return round_drafter(dir, nv);
     });
   // The target's weights, the general drafter's and the paged KV pool come from one device block (Uploader): on
-  // gfx1151 under Windows only a process's first large allocation is cheap, ~0.06 s per GiB against ~0.17 s for each
-  // later one (the pool alone took 0.50 s, the drafter's block 0.30 s). Read-only bytes first, the pool at the
-  // block's end, so a write past the pool leaves the block as it left the pool's own allocation. Extra drafters,
-  // flat KV slots and everything else keep allocations of their own.
+  // gfx1151 under Windows a large allocation costs ~0.06 s per GiB while no other large one is live and 0.17-0.23 s
+  // per GiB while one is (the pool alone took 0.50 s, the drafter's block 0.30 s). Read-only bytes first, the pool
+  // at the block's end, so a write past the pool leaves the block as it left the pool's own allocation. Extra
+  // drafters, flat KV slots and everything else keep allocations of their own.
   kv_pages_ = opts_.kv_pages;
   if (const char* e = std::getenv("RAGON_KV_PAGES")) kv_pages_ = std::atoi(e) != 0;
   const size_t pool_bytes =
@@ -254,7 +254,7 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : opts_(opts) {
     check(gpu::mem_info(&store_free, &total_b), "memory info");
     // The load block's bytes for the pool and the drafter are taken already; the store sizes itself as when they
     // were allocated after it.
-    store_free += load_->room() + (pool_bytes ? Uploader::slice(pool_bytes) : 0);
+    if (load_) store_free += load_->room() + (pool_bytes ? Uploader::slice(pool_bytes) : 0);  // flat slots: loaded
     loadprof::stamp("memory info");
     const size_t want = size_t(store_mb) << 20, avail = store_free > store_reserve ? store_free - store_reserve : 0;
     size_t size = std::min(want, avail);
