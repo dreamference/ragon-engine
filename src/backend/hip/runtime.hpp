@@ -67,7 +67,9 @@ inline Error pool_alloc_async(void** p, size_t bytes, MemPool pool, Stream s) {
   return hipMallocFromPoolAsync(p, bytes, pool, s);
 }
 
-// Copies and fills
+// Copies and fills. The fills are a kernel (backend/hip/fill.cu), not hipMemset: on gfx1151 under Windows hipMemset
+// fills at about 0.4 GB/s. Same ordering as hipMemset(Async): queued on the stream (memset_sync on the null stream).
+Error fill_bytes(void* p, int v, size_t bytes, Stream s);
 inline Error memcpy_sync(void* dst, const void* src, size_t bytes, CopyKind k) { return hipMemcpy(dst, src, bytes, k); }
 inline Error memcpy_async(void* dst, const void* src, size_t bytes, CopyKind k, Stream s) {
   return hipMemcpyAsync(dst, src, bytes, k, s);
@@ -76,14 +78,12 @@ inline Error memcpy_2d_async(void* dst, size_t dpitch, const void* src, size_t s
                               CopyKind k, Stream s) {
   return hipMemcpy2DAsync(dst, dpitch, src, spitch, width, height, k, s);
 }
-// A fill done when it returns. hipMemset on device memory returns before the fill ends and orders only the null
-// stream, which the engine's non-blocking streams do not wait for: the 4.3 GB KV pool's start-up fill on Windows was
-// still running when the first prefill wrote its KV, and zeroed part of it (tests/memset_order_tests.cu).
+// memset_sync also waits for its fill (cheap at memory speed), so no stream can see the bytes half written.
 inline Error memset_sync(void* p, int v, size_t bytes) {
-  const Error e = hipMemsetAsync(p, v, bytes, nullptr);
-  return e == hipSuccess ? hipStreamSynchronize(nullptr) : e;
+  const Error e = fill_bytes(p, v, bytes, nullptr);
+  return e != hipSuccess ? e : hipStreamSynchronize(nullptr);
 }
-inline Error memset_async(void* p, int v, size_t bytes, Stream s) { return hipMemsetAsync(p, v, bytes, s); }
+inline Error memset_async(void* p, int v, size_t bytes, Stream s) { return fill_bytes(p, v, bytes, s); }
 inline Error copy_d2d_async(void* dst, const void* src, size_t bytes, Stream s) {
   return hipMemcpyAsync(dst, src, bytes, hipMemcpyDeviceToDevice, s);
 }

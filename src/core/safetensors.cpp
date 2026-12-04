@@ -15,6 +15,7 @@
 #include <unistd.h>
 #endif
 
+#include <algorithm>
 #include <cstring>
 #include <fstream>
 #include <set>
@@ -30,6 +31,12 @@ int64_t TensorView::numel() const {
   return n;
 }
 
+void TensorView::read(size_t from, size_t n, void* dst, int lane) const {
+  if (from > bytes || n > bytes - from) throw std::runtime_error("read past the end of a tensor");
+  if (file) file->read(offset + from, n, dst, lane);
+  else std::memcpy(dst, data + from, n);
+}
+
 #ifdef _WIN32
 // Windows: the whole file mapped read-only (MapViewOfFile), the same view mmap gives on Linux. The path is UTF-8.
 MappedFile::MappedFile(const std::string& path) {
@@ -41,6 +48,7 @@ MappedFile::MappedFile(const std::string& path) {
                            FILE_ATTRIBUTE_NORMAL, nullptr);
   if (f == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot open " + path);
   file_ = f;
+  wpath_ = std::move(wpath);
   LARGE_INTEGER sz{};
   if (!::GetFileSizeEx(f, &sz) || sz.QuadPart < 0) throw std::runtime_error("cannot stat " + path);
   size_ = static_cast<size_t>(sz.QuadPart);
@@ -53,9 +61,37 @@ MappedFile::MappedFile(const std::string& path) {
 }
 
 MappedFile::~MappedFile() {
+  for (void* h : lanes_)
+    if (h) ::CloseHandle(static_cast<HANDLE>(h));
   if (data_) ::UnmapViewOfFile(data_);
   if (mapping_) ::CloseHandle(static_cast<HANDLE>(mapping_));
   if (file_) ::CloseHandle(static_cast<HANDLE>(file_));
+}
+
+void MappedFile::read(size_t offset, size_t n, void* dst, int lane) const {
+  if (offset > size_ || n > size_ - offset) throw std::runtime_error("read past the end of a checkpoint file");
+  if (lane < 0 || lane >= kLanes) throw std::runtime_error("bad read lane");
+  HANDLE h;
+  {
+    std::lock_guard<std::mutex> lock(lanes_mu_);
+    if (!lanes_[lane]) {
+      HANDLE o = ::CreateFileW(wpath_.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                               FILE_ATTRIBUTE_NORMAL, nullptr);
+      if (o == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot open a checkpoint file for reading");
+      lanes_[lane] = o;
+    }
+    h = static_cast<HANDLE>(lanes_[lane]);
+  }
+  uint8_t* d = static_cast<uint8_t*>(dst);
+  while (n > 0) {
+    const DWORD want = static_cast<DWORD>(std::min<size_t>(n, size_t(1) << 30));
+    OVERLAPPED ov{};
+    ov.Offset = static_cast<DWORD>(offset & 0xffffffffu);
+    ov.OffsetHigh = static_cast<DWORD>(offset >> 32);
+    DWORD got = 0;
+    if (!::ReadFile(h, d, want, &got, &ov) || got == 0) throw std::runtime_error("checkpoint file read failed");
+    d += got, offset += got, n -= got;
+  }
 }
 #else
 MappedFile::MappedFile(const std::string& path) {
@@ -72,6 +108,17 @@ MappedFile::MappedFile(const std::string& path) {
 MappedFile::~MappedFile() {
   if (data_) ::munmap(const_cast<uint8_t*>(data_), size_);
   if (fd_ >= 0) ::close(fd_);
+}
+
+void MappedFile::read(size_t offset, size_t n, void* dst, int lane) const {
+  if (offset > size_ || n > size_ - offset) throw std::runtime_error("read past the end of a checkpoint file");
+  if (lane < 0 || lane >= kLanes) throw std::runtime_error("bad read lane");
+  uint8_t* d = static_cast<uint8_t*>(dst);
+  while (n > 0) {
+    const ssize_t got = ::pread(fd_, d, std::min<size_t>(n, size_t(1) << 30), static_cast<off_t>(offset));
+    if (got <= 0) throw std::runtime_error("checkpoint file read failed");
+    d += got, offset += size_t(got), n -= size_t(got);
+  }
 }
 #endif
 
@@ -114,6 +161,8 @@ void Checkpoint::add_shard(const std::string& shard) {
     }
     view.data = base + offsets[0];
     view.bytes = offsets[1] - offsets[0];
+    view.file = file.get();
+    view.offset = 8 + header_len + offsets[0];
     tensors_[name] = view;
   }
   files_.push_back(std::move(file));

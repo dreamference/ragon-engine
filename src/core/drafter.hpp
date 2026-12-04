@@ -4,6 +4,7 @@
 // has no embedding or head of its own: it uses the target's.
 #pragma once
 
+#include <map>
 #include <string>
 #include <vector>
 
@@ -49,10 +50,22 @@ struct DraftLayer {
   const gpu::bf16* mlp_base = nullptr;
 };
 
+// The host half of a drafter's load (BACKLOG 33): the fc and the conv kernel projections rounded to NVFP4, by tensor
+// name; empty with the copies off. It needs no GPU, so the engine runs it beside the target's upload (0.65 s of host
+// work on the 27B model's drafter).
+using DraftRoundings = std::map<std::string, Nvfp4Host>;
+DraftRoundings round_drafter(const std::string& dir, bool nvfp4_copies);
+// The bytes DraftModel's uploads slice (Uploader::expect): every tensor and the NVFP4 copies, less the convolution
+// projections the copies replace (fc keeps its BF16 matrix). From the checkpoint's header alone, before any rounding.
+size_t draft_upload_bytes(const std::string& dir, bool nvfp4_copies);
+
 class DraftModel {
  public:
-  // nvfp4_copies (BACKLOG 33): round the fc and the conv kernel projections to NVFP4 at load for the rows path.
-  explicit DraftModel(const std::string& dir, bool nvfp4_copies = true);
+  // nvfp4_copies (BACKLOG 33): the fc and the conv kernel projections in NVFP4 for the rows path, from `rounded`
+  // (round_drafter of the same dir).
+  // `shared`: the uploader of a load that also places other bytes (Engine: the target, the KV pool), sized by its
+  // owner (draft_upload_bytes), who frees its blocks; without one the drafter makes its own.
+  DraftModel(const std::string& dir, bool nvfp4_copies, DraftRoundings rounded, Uploader* shared = nullptr);
   ~DraftModel();
   DraftModel(const DraftModel&) = delete;
   DraftModel& operator=(const DraftModel&) = delete;
