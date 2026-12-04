@@ -146,6 +146,10 @@ class Model {
   // lattice paths, best first at temperature 1.5, 15 rows in all; the accepted path is still the target's greedy
   // continuation. Offline against fixed greedy ids on the M5 Pro: 5.70 -> 6.33 tokens a step on a short prompt.
   static constexpr int kTreeNodes = 7;
+  // Past kTreeWidePos the tree keeps to one verify attention group of 8 rows (the drafter's first token plus 6
+  // best-first nodes): each group reads every key, so a 15-row tree pays the attention twice. On the M5 Max at
+  // 100K the 15-row tree cut writing speed from 142 to 128 tokens/s.
+  static constexpr int kTreeWidePos = 16384, kTreeNarrowNodes = 6;
   long tree_steps = 0, tree_side = 0;  // tree verifies, and those whose accepted path left the chain
   // Cost-driven rows (RAGON_METAL_ROWS=cost; off by default because step boundaries then follow measured times, so
   // greedy text can differ from run to run). Each greedy step takes the shape with the most tokens per millisecond

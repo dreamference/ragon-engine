@@ -1707,6 +1707,10 @@ int Model::speculate(uint32_t anchor, int pos, int B, const std::vector<int>& ba
     TreeShape shape;
     shape.nodes = kTreeNodes;
     shape.temp = 1.5;
+    if (pos > kTreeWidePos) {
+      shape.chain = 1;
+      shape.nodes = kTreeNarrowNodes;
+    }
     tree = build_tree(int(anchor), ci.data(), sc, E, 16, ct, cp, shape);
     tr = tree_desc(tree, *tree_.host<TreeDesc>());
     for (int r = 0; r < tree.rows() && tr; ++r) rows[r] = uint32_t(tree.token[r]);
