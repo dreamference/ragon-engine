@@ -613,6 +613,9 @@ class Scheduler {
           if (evicted) return false;
           continue;
         }
+        // The room cost the fork its source (the pool's last resort evicts it): the job is planned again without it,
+        // so it is not counted, logged and bound as a fork of an emptied session.
+        if (from >= 0 && eng.session_history(from) == 0) return pick(out);
       }
       // LORA §3: a job on an adapter is admitted with the adapter's GPU slot, and waits while every slot holds another
       // adapter a running request uses (max_loras_per_batch); the jobs behind it may still run.
