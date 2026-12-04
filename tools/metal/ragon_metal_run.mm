@@ -310,6 +310,7 @@ int main(int argc, char** argv) {
       prefill_all(bat);
       std::fill(m.spec_s, m.spec_s + 3, 0.0);
       m.spec_steps = m.spec_tokens = 0;
+      std::fill(m.prof, m.prof + 5, 0.0);
       long rounds = 0;
       double tb = now();
       std::vector<Model::SpecLane> ln;
@@ -337,14 +338,22 @@ int main(int argc, char** argv) {
       std::fprintf(stderr, "batch together: %d lanes, %.1f tok/s total, %ld rounds, ms a round: draft %.3f, verify %.3f, accept %.3f\n",
                    N, double(N) * (max_tokens - 1) / tb, rounds, 1e3 * m.spec_s[0] / rounds, 1e3 * m.spec_s[1] / rounds,
                    1e3 * m.spec_s[2] / rounds);
+      if (std::getenv("RAGON_METAL_PROF"))
+        std::fprintf(stderr, "batch together GPU ms a round: attention %.2f, GDN %.2f (recurrence %.2f), MLP %.2f, head %.2f\n",
+                     1e3 * m.prof[0] / rounds, 1e3 * m.prof[1] / rounds, 1e3 * m.prof[4] / rounds, 1e3 * m.prof[2] / rounds,
+                     1e3 * m.prof[3] / rounds);
       int same = 0;
       for (int l = 0; l < N; ++l) {
         const std::vector<int>&a = solo[size_t(l)], &b = bat[size_t(l)];
         int k = 0;
         while (k < int(a.size()) && k < int(b.size()) && a[size_t(k)] == b[size_t(k)]) ++k;
         same += k == int(a.size()) && a.size() == b.size();
-        std::fprintf(stderr, "lane %d: %zu solo tokens, %zu batched, first difference at %d\n", l, a.size(), b.size(),
-                     k == int(a.size()) && a.size() == b.size() ? -1 : k);
+        uint64_t ha = 1469598103934665603ull, hb = ha;  // FNV-1a of each lane's ids: runs compare by hash
+        for (int t : a) ha = (ha ^ uint32_t(t)) * 1099511628211ull;
+        for (int t : b) hb = (hb ^ uint32_t(t)) * 1099511628211ull;
+        std::fprintf(stderr, "lane %d: %zu solo tokens, %zu batched, first difference at %d, ids %016llx / %016llx\n", l,
+                     a.size(), b.size(), k == int(a.size()) && a.size() == b.size() ? -1 : k, (unsigned long long)ha,
+                     (unsigned long long)hb);
       }
       std::fprintf(stderr, "batch check: %d of %d lanes identical\n", same, N);
       return same == N ? 0 : 1;
