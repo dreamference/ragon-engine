@@ -14,6 +14,7 @@
 #include <fstream>
 #include <stdexcept>
 
+#include "core/checkpoint_plan.hpp"
 #include "core/joint_cut.hpp"
 #include "core/kernels.cuh"
 
@@ -2597,16 +2598,6 @@ Engine::PrefillCursor Engine::begin_prefill(const std::vector<int>& prompt, bool
   if (!ckpt_slots_.empty()) {
     // With inpass_ (BACKLOG 35) the message ends and the branch point are soft: their state is captured inside the
     // pass that crosses them (as the end-of-prompt snap is), so they do not cut a chunk short.
-    std::vector<int>& at = inpass_ ? cur.soft : cur.bounds;
-    int messages = 0;
-    for (int i = 0; i < L && i < opts_.checkpoint_limit && messages < 2; ++i)
-      if (prompt[i] == opts_.boundary_token) {
-        if (align(i + 1) > 0) at.push_back(align(i + 1));
-        ++messages;
-      }
-    for (int b = opts_.prefill_chunk; b < std::min(L, opts_.checkpoint_limit + 1); b += opts_.prefill_chunk)
-      cur.bounds.push_back(b);
-    if (branch_at > reuse && branch_at < L) at.push_back(branch_at);  // at any position, as the resumed snap above
     // RAGON_CKPT_TRIM=1 (BACKLOG 34, measured before any default): no chunk-multiple checkpoint past both the branch
     // point and the message ends. Those positions serve only this conversation, whose own snap covers its next turn,
     // and each one cuts a chunk short off the 2,048-token grid that the other bounds shift (one more pass).
@@ -2614,21 +2605,10 @@ Engine::PrefillCursor Engine::begin_prefill(const std::vector<int>& prompt, bool
       const char* e = std::getenv("RAGON_CKPT_TRIM");
       return e && std::atoi(e) != 0;
     }();
-    if (trim) {
-      int keep_to = branch_at;
-      for (int i = 0, messages = 0; i < L && i < opts_.checkpoint_limit && messages < 2; ++i)
-        if (prompt[i] == opts_.boundary_token) {
-          keep_to = std::max(keep_to, align(i + 1));
-          ++messages;
-        }
-      std::erase_if(cur.bounds, [&](int b) { return b > keep_to && b % opts_.prefill_chunk == 0; });
-    }
-    std::sort(cur.bounds.begin(), cur.bounds.end());
-    cur.bounds.erase(std::unique(cur.bounds.begin(), cur.bounds.end()), cur.bounds.end());
-    // A soft point that is also a chunk end needs no capture; the others stay sorted and unique.
-    std::erase_if(cur.soft, [&](int b) { return b <= reuse || b >= L || std::binary_search(cur.bounds.begin(), cur.bounds.end(), b); });
-    std::sort(cur.soft.begin(), cur.soft.end());
-    cur.soft.erase(std::unique(cur.soft.begin(), cur.soft.end()), cur.soft.end());
+    CheckpointPlan p = checkpoint_plan(prompt, opts_.boundary_token, opts_.checkpoint_limit, opts_.prefill_chunk,
+                                       kResumeAlign, reuse, branch_at, inpass_, trim);
+    cur.bounds = std::move(p.bounds);
+    cur.soft = std::move(p.soft);
   }
   // What this prompt adds to the prefix KV store at its end: its first tokens up to the furthest of its first two
   // message ends and its branch point (the part another conversation can share), with states at those positions.
