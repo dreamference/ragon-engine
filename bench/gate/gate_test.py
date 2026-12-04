@@ -399,11 +399,17 @@ Swapouts:                                         7.
 
 
 class MacMemory(unittest.TestCase):
-    def test_available_is_free_plus_file_backed_plus_purgeable(self):
+    def test_available_is_the_kernel_level_of_memsize(self):
+        self.assertEqual(hm.level_available_mb(97, 137438953472), 127139)   # idle 128 GiB M2 Ultra
+        self.assertEqual(hm.level_available_mb(18, 137438953472), 23592)    # under the ballast
+        self.assertIsNone(hm.level_available_mb(None, 137438953472))
+        self.assertIsNone(hm.level_available_mb(50, 0))
+
+    def test_vm_stat_counts(self):
         vm = hm.parse_vm_stat(VM_STAT)
         self.assertEqual(vm["page_size"], 16384)
         self.assertEqual((vm["free"], vm["file_backed"], vm["purgeable"]), (5347384, 2259387, 19770))
-        self.assertEqual(hm.mac_available_mb(vm), (5347384 + 2259387 + 19770) * 16384 // (1 << 20))   # 119,164 MB
+        self.assertEqual(hm.vm_available_mb(vm), (5347384 + 2259387 + 19770) * 16384 // (1 << 20))   # 119,164 MB
         self.assertEqual((vm["compressor"], vm["swapouts"]), (1000, 7))
 
     def test_swapusage(self):

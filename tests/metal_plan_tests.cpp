@@ -48,10 +48,10 @@ int main() {
   check(ragon::metal::snap_bytes(q) - ragon::metal::snap_bytes(plain) == size_t(5) * 2 * 2080 * 8 * 128 * 4,
         "the drafter's ring");
 
-  // vm_stat on an idle 128 GB M2 Ultra: free 5,347,384 (+ speculative 261,168 in the kernel's count), file-backed
-  // 2,259,387, purgeable 19,770 pages of 16 KiB
-  check(pages_available_mb(5347384 + 261168, 261168, 2259387, 19770, 16384) == 119164, "macOS available: 119,164 MB");
-  check(pages_available_mb(100, 200, 0, 0, 16384) == 0, "speculative above free counts as none");
+  // the kernel's level on a 128 GiB M2 Ultra: 97 % idle, 18 % under the gate's ballast
+  check(level_available_mb(97, 137438953472ull) == 127139, "macOS available: 97 % of 128 GiB is 127,139 MB");
+  check(level_available_mb(18, 137438953472ull) == 23592, "18 % is 23,592 MB");
+  check(level_available_mb(-1, 137438953472ull) == -1 && level_available_mb(50, 0) == -1, "unreadable is -1");
 #ifdef __APPLE__
   const long here = mem_available_mb();
   check(here > 0, "this Mac's available memory reads");
@@ -61,11 +61,11 @@ int main() {
   MemoryPlan p;
   p.weights = size_t(23.6e9), p.per_session = ragon::metal::slot_bytes(q, 262144) + 4 * ragon::metal::snap_bytes(q);
   p.session_count = 16, p.sessions = 16 * p.per_session, p.scratch = size_t(1) << 30;
-  const std::string why = refuse_start(p, 119164, 16384);
+  const std::string why = refuse_start(p, 127139, 16384);
   check(!why.empty() && why.find("16 sessions x 18.4 GB") != std::string::npos, "16 x 262,144 refused, with the sizes");
   p.session_count = 4, p.sessions = 4 * p.per_session;
-  check(refuse_start(p, 119164, 16384).empty(), "production's 4 x 262,144 starts on 119,164 MB");
-  check(!refuse_start(p, 119164, 10000000).empty(), "a reserve no machine has is refused");
+  check(refuse_start(p, 127139, 16384).empty(), "production's 4 x 262,144 starts on 127,139 MB");
+  check(!refuse_start(p, 127139, 10000000).empty(), "a reserve no machine has is refused");
   check(refuse_request(12287, 12288).find("host memory low: 12287 MB") == 0 && refuse_request(12288, 12288).empty(),
         "a request below the admission reserve is refused");
 

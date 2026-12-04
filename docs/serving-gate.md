@@ -86,14 +86,17 @@ memory back within 1,024 MB of the floor, and frees everything when signalled or
 head), the model directories under `--models` by their `local` names (the Mac boxes keep no Hugging Face cache).
 Unified memory has no MemAvailable and no PSI; `bench/gate/hostmem.py` and ragon-serve's reader use one definition:
 
-- available memory: free + file-backed + purgeable pages (wired, compressed and anonymous pages are not available);
-  119,164 MB on an idle 128 GB M2 Ultra;
+- available memory: the kernel's own figure, `kern.memorystatus_level` (the percent jetsam counts as available) of
+  `hw.memsize`: 127,139 MB (97 %) on an idle 128 GiB M2 Ultra. vm_stat's free + file-backed + purgeable pages, the
+  first definition, is sampled beside it but not used: under the ballast its free pages saw-tooth by ~12 GB about once
+  a second (median 18.5 GB, minimum 5.4 GB while the level held 18-19 % = 24 GB), so no floor can be read from it;
 - pressure: the kernel's level (`kern.memorystatus_vm_pressure_level`: 1 normal, 2 warning, 4 critical, where
   jetsam kills); beside it the compressor's occupancy, swap in use and swap-outs, reported per step.
 
 The floor and the stop rule are the GB10's, read the macOS way, and fixed before the first Mac run:
 `bench/agentlong/mem_guard.sh` kills the server when available memory is below 8,192 MB, when the level is critical
-for 5 s, or when swap in use grows by more than 2,048 MB. The ballast locks its pages (on macOS a locked page is
+for 5 s, or when swap in use grows by more than 2,048 MB. The Metal server locks its buffers and in-place weights
+(mlock): unlocked, macOS hands the slot pages a conversation has not reached yet to other processes. The ballast locks its pages (on macOS a locked page is
 wired, as Metal's buffers are while the GPU runs) and fills them with a random pattern, which the compressor cannot
 shrink. P1's cases are a host reserve no machine has and 16 sessions of 262,144 tokens (16 x 16.2 GiB). P2 and P3
 use the GB10's settings. A run leaves steps out with `--steps` (for instance the pressure steps and the loads they

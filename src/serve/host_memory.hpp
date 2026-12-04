@@ -12,7 +12,7 @@
 #include <string>
 
 #ifdef __APPLE__
-#include <mach/mach.h>
+#include <sys/sysctl.h>
 #endif
 
 namespace ragon::serve {
@@ -30,24 +30,24 @@ inline long mem_available_mb(const std::string& path) {
   return -1;
 }
 
-// macOS has no MemAvailable. Available there is free pages (the kernel's free count less its speculative pages, which
-// it also counts as file-backed) + file-backed pages + purgeable pages: wired, compressed and anonymous memory are
-// not available. bench/gate/hostmem.py reads the same counts from vm_stat; an idle 128 GB M2 Ultra has 119,164 MB.
-inline long pages_available_mb(uint64_t free_pages, uint64_t speculative, uint64_t file_backed, uint64_t purgeable,
-                               uint64_t page_size) {
-  const uint64_t f = free_pages > speculative ? free_pages - speculative : 0;
-  return long((f + file_backed + purgeable) * page_size >> 20);
+// macOS has no MemAvailable. Available there is the kernel's own figure, kern.memorystatus_level (the percent of
+// memory jetsam counts as available) of hw.memsize. vm_stat's free + file-backed + purgeable pages is not usable while
+// memory is being taken: free pages saw-tooth by ~12 GB about once a second (an M2 Ultra under the gate's ballast read
+// a median 18.5 GB, a minimum 5.4 GB, while the level held 18-19 % = 24 GB); idle both read ~127 GB of 128 GiB.
+inline long level_available_mb(long level_percent, uint64_t memsize) {
+  if (level_percent < 0 || level_percent > 100 || !memsize) return -1;
+  return long(memsize / 100 * uint64_t(level_percent) >> 20);
 }
 
 // This host's available memory in MB; -1 when it cannot be read.
 inline long mem_available_mb() {
 #ifdef __APPLE__
-  static const mach_port_t host = mach_host_self();
-  vm_statistics64_data_t v{};
-  mach_msg_type_number_t n = HOST_VM_INFO64_COUNT;
-  if (host_statistics64(host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&v), &n) != KERN_SUCCESS) return -1;
-  return pages_available_mb(v.free_count, v.speculative_count, v.external_page_count, v.purgeable_count,
-                            uint64_t(vm_kernel_page_size));
+  int level = -1;
+  uint64_t memsize = 0;
+  size_t n = sizeof level, m = sizeof memsize;
+  if (sysctlbyname("kern.memorystatus_level", &level, &n, nullptr, 0) != 0) return -1;
+  if (sysctlbyname("hw.memsize", &memsize, &m, nullptr, 0) != 0) return -1;
+  return level_available_mb(level, memsize);
 #else
   return mem_available_mb("/proc/meminfo");
 #endif
