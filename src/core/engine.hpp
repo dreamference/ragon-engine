@@ -607,6 +607,10 @@ class Engine {
   int kv_step_need(int session, bool spec, const KvGone* gone = nullptr) const;
   // The pool pages fork_session(from) takes on session `to` (0 with flat slots).
   int kv_fork_need(int from, int to, const KvGone* gone = nullptr) const;
+  // The pages a fork admission of `prompt` (share scope `scope`) takes on session `to`: fork_session(from)'s, and those
+  // its prefill then draws where it resumes (KvPool::fork_prefill_need).
+  int kv_fork_admit_need(int from, int to, const std::vector<int>& prompt, uint64_t scope,
+                         const KvGone* gone = nullptr) const;
   // Session i's pages released and the session emptied (an idle conversation evicted for the pool's sake: its next
   // turn prefills from scratch or from the prefix KV store). The slot becomes free for a new session.
   void kv_evict(int session);

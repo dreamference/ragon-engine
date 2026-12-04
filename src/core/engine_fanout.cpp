@@ -328,6 +328,17 @@ int Engine::kv_fork_need(int from, int to, const KvGone* gone) const {
   return kv_book_->resume_need(sessions_.at(to).kv_ids, L, kv_admit_pages(L), &parent.kv_ids, gone ? &gone_refs : nullptr);
 }
 
+int Engine::kv_fork_admit_need(int from, int to, const std::vector<int>& prompt, uint64_t scope,
+                               const KvGone* gone) const {
+  if (!kv_book_) return 0;
+  const Session& parent = sessions_.at(from);
+  const int L = static_cast<int>(parent.history.size());
+  // The fork is the parent's copy, so its prefill resumes where the parent's own would.
+  const int reuse = plan_resume(parent, prompt, false, scope, parent.drafter).reuse;
+  return kv_fork_need(from, to, gone) +
+         KvPool::fork_prefill_need(L, kv_admit_pages(L), reuse, kv_admit_pages(prompt.size()));
+}
+
 void Engine::fork_session(int from) {
   settle_tail();  // RAGON_COMMIT_NOSYNC: the last speculate's commit, unsynced
   Session& parent = sessions_.at(from);
