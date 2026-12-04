@@ -175,7 +175,10 @@ Lin Model::lin_of(Checkpoint& ck_, const std::string& prefix) {
 // mmt's K split: the fewest of 1, 2, 4, 8 threadgroups a 64-column strip that makes 1024 threadgroups (more loads in
 // flight: the down projection, N 5120 K 17408 at 32 rows, 500 us unsplit and 240 us split 4 ways on the M5 Max),
 // each split a whole number of 64-k steps.
-constexpr size_t kMmpSlot = size_t(2048) * 64 * 32 * 4;  // mmt_split stops below 2048 strips: 32 rows of each
+constexpr size_t kMmpSlot = size_t(2048) * 64 * 64 * 4;  // mmt_split stops below 2048 strips: 64 rows of each
+// mmt takes up to 128 rows (a short prompt, a new turn) instead of the whole-weight decode of the matmul path: that
+// decode is a fixed ~0.5 s a forward on the M5 Pro (64 rows 0.74 s vs 32 rows 0.16 s), mmt128 runs 1.5 ms a 17408x5120.
+constexpr int kMmtRows = 128;
 static uint32_t mmt_split(uint32_t N, uint32_t K) {
   uint32_t s = 1;
   while (s < 8 && N / 64 * s < 1024 && K / 64 % (2 * s) == 0) s *= 2;
@@ -305,7 +308,7 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk) {
   g8_ = !std::getenv("RAGON_METAL_G8_OFF");
   if (const char* v = std::getenv("RAGON_METAL_G8_MIN_N")) g8_min_n_ = uint32_t(std::atoi(v));
   if (const char* v = std::getenv("RAGON_METAL_MQ_NCH")) mq_nch_ = std::max(0, std::atoi(v));
-  xp8_cap_ = size_t(std::max({hidden_, ffn_, H_ * D_, 8192})) * 16 * 4;  // 32 half rows of the widest K (mmt)
+  xp8_cap_ = size_t(std::max({hidden_, ffn_, H_ * D_, 8192})) * 64 * 4;  // kMmtRows half rows of the widest K (mmt)
   xp8_ = q.alloc(xp8_cap_);
   mmp_ = q.alloc(2 * kMmpSlot);
   qkv_ = q.alloc(C * std::max(conv_w, size_t(H_) * 2 * D_) * 4);
@@ -484,7 +487,7 @@ struct MmArgs {
 };
 
 bool Model::use_mm(const Lin& l, int T) const {
-  return T >= mm_min_ && !wdq_.empty() && l.fmt != Lin::kBf16 && l.N % 64 == 0 && l.K % 64 == 0 &&
+  return T >= mm_min_ && T > kMmtRows && !wdq_.empty() && l.fmt != Lin::kBf16 && l.N % 64 == 0 && l.K % 64 == 0 &&
          size_t(l.N) * l.K <= wdq_cap_;
 }
 
@@ -590,11 +593,12 @@ void Model::gemv(const Lin& l, View x, View y, int T, int ldx, int ldy, bool add
     [q_->pre(e) dispatchThreadgroups:MTLSizeMake((l.N + 63) / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     return;
   }
-  if (((T > 8 && T <= 32 && l.fmt != Lin::kBf16) || (T >= 2 && T <= 8 && l.fmt == Lin::kFp8)) && l.N % 64 == 0 &&
-      l.K % 64 == 0 && size_t(l.K) * 64 <= xp8_cap_) {
-    // 9..32 rows (several sessions' verify rows, a short prefill) and FP8 verify rows: x as half [MR][K] (MR 16 or 32,
-    // rows >= T zero), then mmt on the tensor units, the weights decoded once for all rows, K split mmt_split ways
-    const uint32_t MR = T <= 16 ? 16 : 32, S = mmt_split(l.N, l.K);
+  if (((T > 8 && T <= kMmtRows && l.fmt != Lin::kBf16) || (T >= 2 && T <= 8 && l.fmt == Lin::kFp8)) &&
+      l.N % 64 == 0 && l.K % 64 == 0 && size_t(l.K) * 2 * kMmtRows <= xp8_cap_) {
+    // 9..128 rows (several sessions' verify rows, a short prompt or a new turn) and FP8 verify rows: x as half [MR][K]
+    // (MR 16, 32, 64 or 128, rows >= T zero), then mmt on the tensor units, the weights decoded once for all rows, K
+    // split mmt_split ways up to 64 rows (128 rows fill the GPU unsplit: 1.5 vs 1.6 ms split 2 on the M5 Pro)
+    const uint32_t MR = T <= 16 ? 16 : T <= 32 ? 32 : T <= 64 ? 64 : 128, S = MR > 64 ? 1 : mmt_split(l.N, l.K);
     const bool have = xp8_buf_ == (__bridge const void*)x.buf && xp8_off_ == x.off && xp8_k_ == l.K &&
                       xp8_t_ == uint32_t(T) + 1000u * MR && xp8_ld_ == uint32_t(ldx) && reuse_x;
     if (!have) {
@@ -1173,11 +1177,8 @@ void Model::greedy_wait(int k) {
 
 void Model::prefill(const uint32_t* ids, int P) {
   if (!layer_major_ || P <= C_ || wdq_.empty()) {
-    // A piece of 33..mm_min_-1 rows would run the row GEMV (one weight read a row): it goes as 32-row forwards
-    // through mmt and the rest (a 47-token chat prompt: 1.0-1.2 s -> two forwards on the M2 Ultra).
     for (int s = 0; s < P;) {
-      int n = std::min(C_, P - s);
-      if (n > 32 && n < mm_min_) n = 32;
+      const int n = std::min(C_, P - s);
       forward(ids + s, n, s, false);
       s += n;
     }

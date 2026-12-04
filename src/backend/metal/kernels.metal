@@ -1111,6 +1111,12 @@ MMT(1, "q4", 16)
 MMT(1, "q4", 32)
 MMT(2, "fp8", 16)
 MMT(2, "fp8", 32)
+MMT(0, "nvfp4", 64)
+MMT(1, "q4", 64)
+MMT(2, "fp8", 64)
+MMT(0, "nvfp4", 128)
+MMT(1, "q4", 128)
+MMT(2, "fp8", 128)
 
 // y[t][n] (=|+=) scale * (sum over the S splits of part[s][t][n]) for t < T: mmt's K splits, added in split order.
 kernel void mmt_sum(device const float* part [[buffer(0)]], device float* y [[buffer(1)]],

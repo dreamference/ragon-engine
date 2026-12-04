@@ -178,7 +178,8 @@ struct Wts {
 
 const char* kFmt[3] = {"nvfp4", "q4", "fp8"};
 
-// mmt at MR rows (16 or 32) split S ways over K: straight into y when S is 1, else partials in part and mmt_sum.
+// mmt at MR rows (16, 32, 64 or 128) split S ways over K: straight into y when S is 1, else partials in part and
+// mmt_sum.
 void run_mmt(Queue& q, uint32_t F, uint32_t MR, uint32_t S, View xh, View w, View sc, View y, View part, uint32_t N,
              uint32_t K, uint32_t T, float scale) {
   const std::string fn = "mmt" + std::to_string(MR) + "_" + kFmt[F];
@@ -202,15 +203,15 @@ void run_mmt(Queue& q, uint32_t F, uint32_t MR, uint32_t S, View xh, View w, Vie
 // rows at 8..15 of a 32-row batch) give the same bits alone at rows 0..7 with the other rows zero, at 32 and at 16
 // rows a pass, split 1 and 4 ways; and whether the 16- and 32-row passes agree bit for bit (printed, not required).
 void test_mmt(Queue& q) {
-  const uint32_t N = 256, K = 1024, T = 32;
+  const uint32_t N = 256, K = 1024, T = 64;
   std::mt19937 rng(7);
   std::normal_distribution<float> nd(0.0f, 1.0f);
-  std::vector<_Float16> x(size_t(32) * K);
+  std::vector<_Float16> x(size_t(T) * K);
   for (auto& v : x) v = _Float16(nd(rng));
   for (uint32_t F = 0; F < 3; ++F) {
     Wts wt(F, N, K, 11 + F);
-    View w = wt.up(q, wt.w), sc = wt.up(q, wt.sc), xh = q.alloc(x.size() * 2), xa = q.alloc(x.size() * 2);
-    View part = q.alloc(size_t(4) * T * N * 4);
+    View w = wt.up(q, wt.w), sc = wt.up(q, wt.sc), xh = q.alloc(x.size() * 4), xa = q.alloc(x.size() * 4);
+    View part = q.alloc(size_t(4) * 2 * T * N * 4);  // x and the partials sized for 128 rows (mmt128), rows >= T zero
     std::memcpy(xh.host<_Float16>(), x.data(), x.size() * 2);
     std::memcpy(xa.host<_Float16>(), x.data() + size_t(8) * K, size_t(8) * K * 2);
     std::vector<float> ref(size_t(T) * N);
@@ -221,11 +222,11 @@ void test_mmt(Queue& q) {
         ref[size_t(m) * N + n] = float(s);
       }
     std::vector<float> alone[2];
-    for (uint32_t MR : {32u, 16u})
+    for (uint32_t MR : {32u, 16u, 64u, 128u}) {
       for (uint32_t S : {1u, 4u}) {
         const std::string fn = "mmt" + std::to_string(MR) + "_" + kFmt[F] + " split " + std::to_string(S);
         const uint32_t TT = std::min(T, MR);
-        View y = q.alloc(size_t(T) * N * 4), ya = q.alloc(size_t(T) * N * 4);
+        View y = q.alloc(size_t(2) * T * N * 4), ya = q.alloc(size_t(2) * T * N * 4);
         run_mmt(q, F, MR, S, xh, w, sc, y, part, N, K, TT, 1.0f);
         q.sync();
         std::vector<float> got(y.host<float>(), y.host<float>() + size_t(TT) * N);
@@ -235,8 +236,9 @@ void test_mmt(Queue& q) {
         q.sync();
         check(!std::memcmp(ya.host<float>(), y.host<float>() + size_t(8) * N, size_t(8) * N * 4),
               fn + ": rows 8..15 equal the same rows alone, bit for bit");
-        if (S == 1) alone[MR == 16].assign(ya.host<float>(), ya.host<float>() + size_t(8) * N);
+        if (S == 1 && MR <= 32) alone[MR == 16].assign(ya.host<float>(), ya.host<float>() + size_t(8) * N);
       }
+    }
     std::printf("info mmt16_%s and mmt32_%s on the same 8 rows: %s\n", kFmt[F], kFmt[F],
                 alone[0] == alone[1] ? "identical bits" : "different bits");
   }
@@ -261,12 +263,13 @@ void gemm_bench(Queue& q) {
       ws.push_back(wt.up(q, wt.w));
       ss.push_back(wt.up(q, wt.sc));
     }
-    View xh = q.alloc(size_t(32) * s.K * 2), y = q.alloc(size_t(32) * s.N * 4), part = q.alloc(size_t(8) * 32 * s.N * 4);
+    View xh = q.alloc(size_t(128) * s.K * 2), y = q.alloc(size_t(128) * s.N * 4), part = q.alloc(size_t(8) * 128 * s.N * 4);
     View xp = q.alloc(size_t(s.K) * 16 * 4), xf = q.alloc(size_t(32) * s.K * 4);
     for (uint32_t i = 0; i < 32 * s.K; ++i) {
       xf.host<float>()[i] = nd(rng);
       xh.host<_Float16>()[i] = _Float16(xf.host<float>()[i]);
     }
+    for (uint32_t i = 32 * s.K; i < 128 * s.K; ++i) xh.host<_Float16>()[i] = _Float16(nd(rng));
     auto timed = [&](const std::string& label, uint32_t T, auto&& enc) {
       double best = 1e30;
       for (int rep = 0; rep < 4; ++rep) {
@@ -303,10 +306,11 @@ void gemm_bench(Queue& q) {
         [q.pre(e2) dispatchThreadgroups:MTLSizeMake((s.N + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
       });
     }
-    for (uint32_t MR : {16u, 32u})
+    // verify rows on mmt16/32; a short prompt's or a new turn's rows on mmt64 (48, 64) and mmt128 (128, unsplit)
+    for (uint32_t MR : {16u, 32u, 64u, 128u})
       for (uint32_t S : {1u, 2u, 4u, 8u})
-        for (uint32_t T : {8u, 16u, 32u}) {
-          if (T > MR || (MR == 32 && T < 16)) continue;
+        for (uint32_t T : {8u, 16u, 32u, 48u, 64u, 128u}) {
+          if (T > MR || T * 2 < MR || (MR == 32 && T < 16) || (MR == 128 && S > 1)) continue;
           timed("mmt" + std::to_string(MR) + " split " + std::to_string(S), T,
                 [&](uint32_t c) { run_mmt(q, s.F, MR, S, xh, ws[c], ss[c], y, part, s.N, s.K, T, 1.0f); });
         }

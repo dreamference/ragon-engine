@@ -180,7 +180,7 @@ class Model {
   double dpm[5] = {0, 0, 0, 0, 0};  // RAGON_METAL_PROF=5: draft-step sections (speculate)
 
  private:
-  // y[T][N] (=|+=) x[T][K] W^T: GEMV kernels for decode and short chunks, tensor-op matmul for T >= mm_min_.
+  // y[T][N] (=|+=) x[T][K] W^T: GEMV kernels for decode, mmt up to 128 rows, the matmul path above.
   // mode 2 (prefill matmul only, see mm_fused()): y = silu(y) * (x W^T), the MLP up projection over the gate.
   // reuse_x: x is the input of the previous gemv call and unchanged since, so its half copy is kept.
   // mode 3 (prefill matmul only): as mode 2, but the result goes only to xh2_ as half, the A of the next gemv;

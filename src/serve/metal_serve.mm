@@ -641,16 +641,14 @@ class Engine {
   Specials sp_;
   int max_ctx_, chunk_, spec_block_;
   std::vector<int> stop_ids_, banned_;
-  // ids[from, to) into the model at their positions, chunk_ tokens a forward. A piece shorter than the matmul path's
-  // 64 rows (a new turn, a fork's instruction) runs as 8-row forwards: the 2..8-row GEMV reads each weight once for
-  // 8 rows, the GEMV over 9..63 rows once a row (RAGON_METAL_FEED8=0: one forward).
+  // ids[from, to) into the model at their positions, chunk_ tokens a forward (9..128 rows go through mmt, the weights
+  // decoded once for all rows: a 40-row turn is one 0.2 s forward on the M5 Pro, not five 8-row ones).
   // A feed of 64 rows or more lets a waiting request take a step once it has held the model kFeedHold seconds (a
   // fork's short instruction runs to its first token at once).
   void feed(const uint32_t* ids, int from, int to) {
     const int me = cs_;
     for (int s = from; s < to;) {
-      int n = std::min(chunk_, to - s);
-      if (feed8_ && n > 8 && n < 64) n = 8;
+      const int n = std::min(chunk_, to - s);
       m_.forward(ids + s, n, s, false);
       s += n;
       if (s < to && to - from >= 64 && contended() && now_s() - held_since_ > kFeedHold) yield(me);
@@ -835,7 +833,6 @@ class Engine {
   double held_since_ = 0;
   std::vector<char> busy_;  // a slot a running request owns: never a target, but a fork may copy its kept prefix
   std::vector<std::thread> workers_;
-  const bool feed8_ = !std::getenv("RAGON_METAL_FEED8") || std::atoi(std::getenv("RAGON_METAL_FEED8")) != 0;
   // A session slot: the sequence in the model's slot (prompt and the tokens fed after it) and the positions of its
   // snapshots (-1: none).
   struct Slot {
