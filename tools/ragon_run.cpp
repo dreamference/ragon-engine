@@ -53,8 +53,10 @@
 // --prefix-check prefills each prompt after the one before it (so it resumes from a kept state: the end of
 // the previous prompt or a prefix checkpoint), then again from scratch, and checks that the DeltaNet and
 // conv state and the next token are the same both ways (M2: prefix checkpoints). With --draft it also
-// decodes 64 tokens speculatively (greedy) after each prefill and checks that the tokens, the state, the
-// steps and the accepted drafts are the same both ways (the drafter's context ring after a resume, M4 §1).
+// decodes 64 tokens speculatively after each prefill and checks that the tokens, the state, the steps and the
+// accepted drafts are the same both ways (the drafter's context ring after a resume, M4 §1). The decode is greedy,
+// or sampled with --temperature T > 0 (seeded by --seed or 1, per position): rejection sampling draws according to
+// the drafter's proposals, so only a sampled run shows that a reattached drafter ring equals a recompute.
 // --sessions N (M4 §1) keeps N resident sessions and binds each prompt to one as ragon-serve does (the
 // session it extends, else a free or the least recently used slot), so each prompt resumes from its own
 // session's state, from the shared checkpoint store, or from another session's KV.
@@ -1535,7 +1537,8 @@ int main(int argc, char** argv) {
         After a;
         if (!engine.has_drafter()) return a;
         ragon::SamplingParams gp;
-        gp.temperature = 0.f;
+        gp.temperature = temperature;  // 0 (the default here) = greedy
+        gp.seed = seed ? seed : 1;
         engine.reset_spec_stats();
         std::vector<int> pending = {engine.sample(logits, gp, engine.history())};
         while (true) {
