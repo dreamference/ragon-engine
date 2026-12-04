@@ -29,6 +29,7 @@
 
 #include "backend/runtime.hpp"  // gpu::Stream, Event, GraphExec, MemPool, bf16, half and the runtime calls (BACKEND §5.2)
 
+#include "core/checkpoint_plan.hpp"
 #include "core/constraint.hpp"
 #include "core/draft_guard.hpp"
 #include "core/drafter.hpp"
@@ -306,8 +307,7 @@ class Engine {
     int next = 0;          // the first position not yet processed
     int snap_at = 0;       // where the end-of-prompt state is kept
     int window = 0;        // the drafter's context starts here
-    std::vector<int> bounds;  // chunk ends where checkpoints are saved
-    std::vector<int> soft;    // positions whose states are captured inside a pass and saved (BACKLOG 35)
+    CheckpointPlan ckpt;  // where states are kept: chunk ends, in-pass captures, soft entries (core/checkpoint_plan.hpp)
     int kv_q = 0;              // the prefix KV store gets prompt[0, kv_q) at the end (BACKLOG 35)
     std::vector<int> kv_cuts;  // with states at these positions
     uint64_t kv_epoch = 0;
