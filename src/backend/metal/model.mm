@@ -137,6 +137,7 @@ Tensor Checkpoint::get(const std::string& name) {
     b = [q_->dev newBufferWithBytesNoCopy:(void*)lo length:hi - lo options:kWeightOpts
                               deallocator:nil];
     if (b) {
+      Queue::wire((const void*)lo, hi - lo);
       wrapped_ += hi - lo;
       t.v = {b, size_t(uintptr_t(p) - lo)};
       return t;
@@ -144,6 +145,7 @@ Tensor Checkpoint::get(const std::string& name) {
   }
   b = [q_->dev newBufferWithBytes:p length:(t.bytes ? t.bytes : 16) options:kWeightOpts];
   if (!b) fail("buffer for " + name);
+  Queue::wire([b contents], [b length]);
   copied_ += t.bytes;
   t.v = {b, 0};
   return t;
@@ -457,8 +459,9 @@ void Model::mem_log(const char* when) const {
   task_vm_info_data_t vi{};
   mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
   task_info(mach_task_self(), TASK_VM_INFO, task_info_t(&vi), &n);
-  std::fprintf(stderr, "metal memory (%s): device allocated %.2f GiB, process footprint %.2f GiB; checkpoints:\n", when,
-               double([q_->dev currentAllocatedSize]) / (1 << 30), double(vi.phys_footprint) / (1 << 30));
+  std::fprintf(stderr, "metal memory (%s): device allocated %.2f GiB, process footprint %.2f GiB, locked %.2f GiB (refused %.2f GiB); checkpoints:\n", when,
+               double([q_->dev currentAllocatedSize]) / (1 << 30), double(vi.phys_footprint) / (1 << 30),
+               double(Queue::wired_bytes) / (1 << 30), double(Queue::wire_refused_bytes) / (1 << 30));
   ck_.mem_log();
   dck_.mem_log();
   shck_.mem_log();

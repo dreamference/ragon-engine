@@ -1,8 +1,10 @@
 #include "backend/metal/device.hpp"
 
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <sys/mman.h>
 #include <map>
 #include <string>
 #include <vector>
@@ -71,7 +73,22 @@ View Queue::alloc(size_t bytes) {
   id<MTLBuffer> b = [dev newBufferWithLength:(bytes ? bytes : 16) options:MTLResourceStorageModeShared];
   if (!b) die("buffer allocation", nil);
   std::memset([b contents], 0, [b length]);
+  wire([b contents], [b length]);
   return {b, 0};
+}
+
+size_t Queue::wired_bytes = 0, Queue::wire_refused_bytes = 0;
+
+void Queue::wire(const void* p, size_t n) {
+  if (!n) return;
+  if (mlock(p, n) == 0) {
+    wired_bytes += n;
+    return;
+  }
+  if (!wire_refused_bytes)
+    std::fprintf(stderr, "metal: memory not locked (mlock: %s; vm.user_wire_limit reached?): macOS may hand it to other "
+                         "processes\n", std::strerror(errno));
+  wire_refused_bytes += n;
 }
 
 id<MTLComputeCommandEncoder> Queue::encoder() {
