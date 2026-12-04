@@ -1347,16 +1347,15 @@ class Scheduler {
         },
         s, src, evicted);
   }
-  // Room for job j's admission in session s as a fork of session `from` (fork admission): the pages the fork takes
-  // (Engine::kv_fork_need) and those its prompt adds past the parent's history.
+  // Room for job j's admission in session s as a fork of session `from` (fork admission): the pages the fork and
+  // its prefill take (Engine::kv_fork_admit_need).
   bool kv_fork_room(int s, int from, const Job& j, bool* evicted = nullptr) {
     Engine& eng = *ctx_.engine;
     Engine::KvSource src;
     src.donor = from;
-    const int grow = std::max(0, eng.kv_admit_pages(j.prompt.size()) -
-                                     eng.kv_admit_pages(static_cast<size_t>(eng.session_history(from))));
-    return kv_make_room([&](const Engine::KvGone* gone, bool) { return eng.kv_fork_need(from, s, gone) + grow; }, s,
-                        src, evicted);
+    return kv_make_room(
+        [&](const Engine::KvGone* gone, bool) { return eng.kv_fork_admit_need(from, s, j.prompt, j.req.share_scope, gone); },
+        s, src, evicted);
   }
   // Whether r's next decode step has its KV pages (Engine::kv_step_need), making room as kv_make_room does.
   bool kv_room(Running& r) {

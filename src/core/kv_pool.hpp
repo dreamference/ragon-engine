@@ -12,6 +12,7 @@
 //    read it has joined): a reader on another stream never sees it rewritten.
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <vector>
 
@@ -67,6 +68,14 @@ class KvPool {
   // With `gone`, as if the references it lists were released first (needed()).
   int resume_need(const std::vector<int>& table, int reuse, int pages, const std::vector<int>* donor,
                   const Refs* gone = nullptr) const;
+  // TRUE_FORK: what a fork's own prefill draws past its clone (resume_need with the parent as donor at L, page
+  // indices below fork_pages): its prompt's page indices past the clone's (`pages` in all), and a private copy of
+  // every page the clone still shares from the one `reuse` falls in up to the one L falls in. A prefill resumes only
+  // where a prefill wrote the KV, so a parent that decoded past its prompt hands the fork a clone it rewrites from its
+  // prompt's end: 2,048 decoded tokens are 32 pages more than the clone.
+  static int fork_prefill_need(int L, int fork_pages, int reuse, int pages) {
+    return std::max(0, pages - fork_pages) + std::max(0, index_of(L) - index_of(reuse));
+  }
   // P4c: the pages that become free once every reference listed in `refs` is released (each entry of each list one
   // reference, 0 ignored: a holder's table, or the prefix KV store's references): a page counts when every reference
   // to it is listed. What evicting those holders reclaims.

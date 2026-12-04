@@ -724,11 +724,69 @@ void fanout() {
   check(edge.free_pages() == 195, "the forks' pages are free");
 }
 
+// TRUE_FORK admission: a fork's clone (fork_session) and then its own prefill draw what resume_need of the clone plus
+// fork_prefill_need count. A parent that decoded past its prompt hands the fork a clone it rewrites from where a
+// prefill last wrote: the count includes those pages.
+void fork_prefill() {
+  const int G = 2 * T;  // the growth past a prompt's end, as kv_target
+  constexpr int kRefused = -1000000;
+  auto run = [&](int prefilled, int decoded, int reuse, int prompt, int held, int* need_out, int* old_out) {
+    KvPool pool(1 + 400);
+    std::vector<int> parent, child;
+    const int L = prefilled + decoded;
+    pool.ensure(parent, 0, L, nullptr);
+    if (held > 0) pool.ensure(child, 0, held, nullptr);  // the destination held another session
+    pool.retire();
+    const int fork_pages = KvPool::pages_for(L + G), pages = KvPool::pages_for(prompt + G);
+    const int clone = pool.resume_need(child, L, fork_pages, &parent);
+    *need_out = clone + KvPool::fork_prefill_need(L, fork_pages, reuse, pages);
+    *old_out = clone + std::max(0, pages - fork_pages);  // the clone and the prompt's growth only
+    const int free0 = pool.free_pages();
+    // fork_session: the pages past its target go, the parent's [0, L) shared, its own past L dropped, L's page copied.
+    pool.truncate(child, fork_pages * T);
+    pool.share(child, parent, L);
+    pool.unshare(child, L);
+    pool.retire();
+    if (!pool.ensure(child, L, fork_pages * T, nullptr)) return kRefused;
+    // begin_prefill resuming at reuse on the clone.
+    pool.truncate(child, pages * T);
+    pool.unshare(child, reuse);
+    pool.retire();
+    if (!pool.ensure(child, reuse, pages * T, nullptr)) return kRefused;
+    pool.retire();
+    return free0 - pool.free_pages();
+  };
+  int need = 0, old = 0;
+  // An empty destination, 4,096 prefilled tokens and 2,048 decoded ones: the fork resumes at 4,096 and rewrites the
+  // 32 decoded pages.
+  int used = run(4096, 2048, 4096, 6144 + 300, 0, &need, &old);
+  check(used == need, "fork prefill: the count is what the clone and the prefill draw");
+  check(old + 32 == used, "fork prefill: 32 pages past the clone and the prompt's growth");
+  // A parent that only prefilled: the fork resumes at its end and the count is the clone and the growth.
+  used = run(4096 + 2048, 0, 4096 + 2048, 6144 + 300, 0, &need, &old);
+  check(used == need && need == old, "fork prefill: no decoded tail, nothing to rewrite");
+  std::mt19937 rng(5);
+  for (int round = 0; round < 2000; ++round) {
+    const int prefilled = 1 + static_cast<int>(rng() % (40 * T)), decoded = static_cast<int>(rng() % (10 * T));
+    const int reuse = static_cast<int>(rng() % (prefilled + 1)) / 32 * 32;
+    const int prompt = prefilled + decoded + 1 + static_cast<int>(rng() % (8 * T));
+    const int held = rng() % 2 ? 0 : static_cast<int>(rng() % (20 * T));
+    used = run(prefilled, decoded, reuse, prompt, held, &need, &old);
+    if (used == kRefused || used > need) {
+      std::printf("  round %d: need %d, used %d (prefilled %d, decoded %d, reuse %d, prompt %d)\n", round, need, used,
+                  prefilled, decoded, reuse, prompt);
+      check(false, "fork prefill: the count covers what the clone and the prefill draw");
+      break;
+    }
+  }
+}
+
 int main() {
   basics();
   sharing();
   fanout();
   resume();
+  fork_prefill();
   admission();
   random_walk();
   plan();
