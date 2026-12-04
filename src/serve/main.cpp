@@ -481,8 +481,8 @@ struct Running {
   int chunks_beside = 0;  // prefill chunks run while another request was decoding (contended size, or on the side)
   bool forked = false;    // TRUE_FORK: admitted as a fork of an idle session (fork_into), its prefill only the suffix
   bool side_flight = false;  // one of its chunks is in flight on the engine's side stream
-  bool yielding = false;     // its prefill is letting a shorter one go first, since yield_t0 (C1)
-  std::chrono::steady_clock::time_point yield_t0;
+  // Since when its prefill has waited for its next chunk (its last chunk's end, or its start): prefill_next's bound.
+  std::chrono::steady_clock::time_point prefill_waiting = std::chrono::steady_clock::now();
   int batched = 0;       // its decode steps taken in a batch with another request (M4 stage 3)
   int step_rows = 0;     // the rows its last batched step verified (a block, or its tree)
   long admitted = 0;     // the order of admission (P4b: the last resort ends the request admitted last)
@@ -565,7 +565,11 @@ class Scheduler {
   // has waited the protection window: then it takes the least recently used slot that is not running and that no
   // job ahead of it continues, protected or not (core/session_slots.hpp's new_session_slot).
   // P4b (--kv-pages): a job is admitted only when its prompt's KV pages and two more are free (kv_make_room may evict
-  // idle sessions for them); otherwise it waits and the jobs behind it may still run.
+  // idle sessions for them); otherwise it waits, and of the jobs behind it only those whose admission adds at most
+  // kOvertakePages pages (a follow-up's append, a conversation up to 64K tokens) may run: a larger one would take the
+  // pages the first one waits for, so it waits too, and its idle session can be evicted for the first (kv_policy.hpp
+  // rule 1). Before, every job behind could overtake: a 180K prompt waited 1700 s while 100K prompts received after it
+  // were admitted.
   bool pick(Job& out) {
     Engine& eng = *ctx_.engine;
     kv_wait_ = false;
@@ -628,6 +632,11 @@ class Scheduler {
       if (s < 0) continue;
       if (eng.kv_paged() && eng.kv_admit_pages(queue_[j].prompt.size()) <= eng.kv_pages_total()) {
         // (A prompt whose pages the whole pool could never hold is admitted to be answered at once: start().)
+        const auto add = [&] {
+          return eng.kv_admit_need(s, queue_[j].prompt, queue_[j].req.share_scope, nullptr, nullptr, false,
+                                   queue_[j].req.drafter);
+        };
+        if (kv_wait_ && !kv_may_overtake(true, add())) continue;  // no overtaking a job that waits for pages
         bool evicted = false;
         if (!(from >= 0 ? kv_fork_room(s, from, queue_[j], &evicted) : kv_admit_room(s, queue_[j], &evicted))) {
           kv_wait_ = true;
@@ -835,7 +844,8 @@ class Scheduler {
     if (eng.kv_paged()) {
       Engine::KvSource src;
       src.donor = from;
-      const KvNeed need = [&](const Engine::KvGone* gone, bool) { return eng.kv_fork_need(from, s, gone); };
+      const int reserve = run_reserve();
+      const KvNeed need = [&](const Engine::KvGone* gone, bool) { return eng.kv_fork_need(from, s, gone) + reserve; };
       if (!kv_make_room(need, s, src)) return false;
     }
     int lslot = -1;
@@ -1031,11 +1041,7 @@ class Scheduler {
   // every decoding request arrived with it and has not run a pass yet.
   Running* arrival_prefill() const {
     if (ctx_.engine->side_busy()) return nullptr;
-    std::vector<ArrivalSeat> seats;
-    seats.reserve(running_.size());
-    for (const auto& o : running_)
-      seats.push_back({o->prefilling, o->side_flight, prefill_left(*o), o->passes, o->job.received});
-    const int i = arrival_pick(seats);
+    const int i = arrival_pick(prefill_seats());
     return i < 0 ? nullptr : running_[i].get();
   }
   // Fan-out's question prefills (BATCHING P4d): above --fanout-gang-above live requests (by default the plain
@@ -1358,14 +1364,30 @@ class Scheduler {
     if (running_.empty()) eng.kv_retire(true);
     return need() <= eng.kv_pages_free();
   }
-  // Room for job j's admission in session s (kv_make_room, its need planned by Engine::kv_admit_need each time).
+  // The running requests' reserve (kv_policy.hpp rule 1): the pages each still has to map for its next output
+  // (kv_reserve_tokens). An admission or a fork leaves them free.
+  int run_reserve() const {
+    Engine& eng = *ctx_.engine;
+    int pages = 0;
+    for (const auto& o : running_) {
+      const Job& j = o->job;
+      const int prompt = static_cast<int>(j.prompt.size()), ctx_left = eng.max_context() - prompt;
+      const int limit = !o->prefilling ? o->limit : j.req.max_tokens > 0 ? std::min(j.req.max_tokens, ctx_left) : ctx_left;
+      const int end = prompt + o->produced + kv_reserve_tokens(limit, o->produced, eng.draft_block());
+      pages += eng.kv_grow_need(j.session, std::min(end, eng.max_context()));
+    }
+    return pages;
+  }
+  // Room for job j's admission in session s (kv_make_room, its need planned by Engine::kv_admit_need each time, plus
+  // the running requests' reserve).
   bool kv_admit_room(int s, const Job& j, bool* evicted = nullptr) {
     Engine& eng = *ctx_.engine;
     Engine::KvSource src;
     eng.kv_admit_need(s, j.prompt, j.req.share_scope, &src, nullptr, false, j.req.drafter);
+    const int reserve = run_reserve();
     return kv_make_room(
         [&](const Engine::KvGone* gone, bool from_scratch) {
-          return eng.kv_admit_need(s, j.prompt, j.req.share_scope, nullptr, gone, from_scratch, j.req.drafter);
+          return eng.kv_admit_need(s, j.prompt, j.req.share_scope, nullptr, gone, from_scratch, j.req.drafter) + reserve;
         },
         s, src, evicted);
   }
@@ -1387,8 +1409,8 @@ class Scheduler {
                         r.job.session, Engine::KvSource{});
   }
   // A decode turn waited for pages. When every running request waits: pages being freed are waited for, else the
-  // last resort ends the request admitted last as if it had reached the context limit (finish_reason "length") and
-  // frees its pages; it is added to `ended`.
+  // last resort stops the request admitted last with an error that says why and frees its pages; it is added to
+  // `ended`.
   void kv_stalled(std::vector<Running*>& ended) {
     Engine& eng = *ctx_.engine;
     std::vector<KvRunner> rs;
@@ -1405,9 +1427,12 @@ class Scheduler {
     if (i < 0) return;
     Running& victim = *running_[i];
     std::fprintf(stderr, "KV pool exhausted: every running request waits for a page; session %d's request (%d tokens "
-                         "produced) ends at length\n", victim.job.session, victim.produced);
-    victim.finish = "length";
-    end(victim);
+                         "produced) is stopped with an error\n", victim.job.session, victim.produced);
+    // Never silent: the client is told why its answer stopped (a stream gets the error, then finish_reason "error").
+    victim.job.sink.error("the KV page pool is full: every running request waited for a page, so this one, admitted "
+                          "last, was stopped after " + std::to_string(victim.produced) + " tokens; retry when fewer "
+                          "conversations run",
+                          "kv_pool_exhausted");
     eng.kv_evict(victim.job.session);
     {
       std::lock_guard<std::mutex> m(ctx_.metrics.mu);
@@ -1522,6 +1547,7 @@ class Scheduler {
   // a decoder runs beside it (A3); ends r's hold and counts why the chunk went.
   void side_launch(Running& r) {
     const int cut = floor_side_chunk(decode_floor_, floor_side_chunk_, other_decoding(r), prefill_left(r));
+    chunk_taken(r);
     ctx_.engine->prefill_chunk_launch(r.cur, cut);
     r.side_flight = true;
     ++chunk_epoch_;
@@ -1556,31 +1582,34 @@ class Scheduler {
     return false;
   }
 
-  // The shortest prefill first (BATCHING §5.5, C1): of the requests waiting to prefill, the one with the fewest
-  // tokens left takes the next chunk. A warm follow-up's append is that request's whole time to first token, while a
-  // cold prompt of tens of thousands of tokens loses a chunk's time to it. Before, a long prefill on the side stream
-  // relaunched its next chunk the moment one finished, so a follow-up arriving meanwhile waited out the whole cold
-  // prompt (up to 55 s at four streams, W11). A request that has yielded for kMaxYield takes its next chunk anyway,
-  // so a long prompt still moves while short ones keep arriving. Only the order of units changes: every chunk runs
-  // in its own session's state, as it would alone.
-  static constexpr auto kMaxYield = std::chrono::seconds(5);
+  // The order of the waiting prefills (BATCHING §5.5; serve/arrival.hpp prefill_next): one that has read nothing for
+  // kPrefillWaitBound (30 s) goes first, else the oldest and the shortest take turns, the chosen one's floor hold
+  // waited out but by an append; so a follow-up never waits out a whole cold prompt (up to 55 s at four streams, W11),
+  // the oldest prompt reads every other chunk and no prompt waits unread behind both.
+  // Only the order of units changes: every chunk runs in its own session's state, as it would alone.
   static int prefill_left(const Running& r) { return static_cast<int>(r.cur.prompt.size()) - r.cur.next; }
-  // Whether r lets a shorter prefill that is waiting take the next chunk (and r's yield clock).
-  bool yield_prefill(Running& r) const {
-    const int left = prefill_left(r);
-    bool shorter = false;
+  std::vector<ArrivalSeat> prefill_seats() const {
+    std::vector<ArrivalSeat> seats;
+    seats.reserve(running_.size());
     for (const auto& o : running_)
-      if (o.get() != &r && o->prefilling && !o->side_flight && prefill_left(*o) < left) shorter = true;
-    const auto now = std::chrono::steady_clock::now();
-    if (!shorter || (r.yielding && now - r.yield_t0 >= kMaxYield)) {
-      r.yielding = false;
-      return false;
-    }
-    if (!r.yielding) {
-      r.yielding = true;
-      r.yield_t0 = now;
-    }
-    return true;
+      seats.push_back({o->prefilling, o->side_flight, prefill_left(*o), o->passes, o->job.received,
+                       o->floor_held && o->release == FloorVerdict::Hold, o->prefill_waiting});
+    return seats;
+  }
+  int seat_of(const Running& r) const {
+    for (int i = 0; i < static_cast<int>(running_.size()); ++i)
+      if (running_[i].get() == &r) return i;
+    return -1;
+  }
+  // Whether another waiting prefill takes the next chunk before r.
+  bool yield_prefill(const Running& r) const {
+    const int i = prefill_next(prefill_seats(), last_chunk_oldest_, std::chrono::steady_clock::now());
+    return i >= 0 && running_[i].get() != &r;
+  }
+  // Notes the order's turn: called as r's chunk starts.
+  void chunk_taken(const Running& r) {
+    const int i = seat_of(r);
+    last_chunk_oldest_ = i >= 0 && prefill_oldest(prefill_seats(), i);
   }
 
   // One prefill chunk or one decode step of `r`. Returns true when the request has ended (and was answered).
@@ -1606,6 +1635,7 @@ class Scheduler {
         if (contended && !eng.side_ready()) return false;
         r.side_flight = false;
         const bool last_chunk = eng.prefill_chunk_finish();
+        r.prefill_waiting = std::chrono::steady_clock::now();
         side_mark_ = decode_passes_;
         unit_kind_ = "side_finish";
         if (!last_chunk) {
@@ -1619,12 +1649,15 @@ class Scheduler {
         return emit(r) && end(r);
       }
       if (eng.side_busy()) return false;  // another request's chunk is in flight: no prefill beside it
-      if (yield_prefill(r)) {
+      // (A prefill the arrival path forced, gang_unit_, is that path's pick: it does not yield, or it would spin.)
+      if (!gang_unit_ && yield_prefill(r)) {
         unit_kind_ = "yield";
         return false;
       }
+      chunk_taken(r);
       unit_kind_ = "chunk";
       const bool last = eng.prefill_chunk(r.cur, contended ? contended_ : 0);
+      r.prefill_waiting = std::chrono::steady_clock::now();
       ++chunk_epoch_;
       if (contended) count_interleaved(r);
       if (!last) return false;
@@ -1867,6 +1900,7 @@ class Scheduler {
   bool stop_ = false;
   bool dirty_ = false;  // the queue or the running set changed since pick() last looked
   bool kv_wait_ = false;  // pick() left a job waiting for KV pages that eviction or retirement frees (P4b)
+  bool last_chunk_oldest_ = false;  // the last prefill chunk read was the oldest waiting prefill's (prefill_next)
   long admitted_ = 0;     // requests admitted so far (Running::admitted)
   std::chrono::steady_clock::time_point last_look_{};
   // Touched by the engine thread only.

@@ -605,6 +605,8 @@ class Engine {
   // The pages the next decode step of session i maps (a speculative one: every row its verify may write, the tree's
   // included; else one row). speculate() and speculate_batch() map them before anything else of the step.
   int kv_step_need(int session, bool spec, const KvGone* gone = nullptr) const;
+  // The pages session i still has to map to hold positions up to `to` (its output's growth past what it holds).
+  int kv_grow_need(int session, int to) const;
   // The pool pages fork_session(from) takes on session `to` (0 with flat slots).
   int kv_fork_need(int from, int to, const KvGone* gone = nullptr) const;
   // Session i's pages released and the session emptied (an idle conversation evicted for the pool's sake: its next
