@@ -481,6 +481,8 @@ struct Running {
   int chunks_beside = 0;  // prefill chunks run while another request was decoding (contended size, or on the side)
   bool forked = false;    // TRUE_FORK: admitted as a fork of an idle session (fork_into), its prefill only the suffix
   bool side_flight = false;  // one of its chunks is in flight on the engine's side stream
+  // Since when its prefill has waited for its next chunk (its last chunk's end, or its start): prefill_next's bound.
+  std::chrono::steady_clock::time_point prefill_waiting = std::chrono::steady_clock::now();
   int batched = 0;       // its decode steps taken in a batch with another request (M4 stage 3)
   int step_rows = 0;     // the rows its last batched step verified (a block, or its tree)
   long admitted = 0;     // the order of admission (P4b: the last resort ends the request admitted last)
@@ -1580,9 +1582,10 @@ class Scheduler {
     return false;
   }
 
-  // The order of the waiting prefills (BATCHING §5.5; serve/arrival.hpp prefill_next): the oldest and the shortest
-  // take turns, the chosen one's floor hold waited out but by an append, so a follow-up never waits out a whole cold
-  // prompt (up to 55 s at four streams, W11) and the oldest prompt reads every other chunk.
+  // The order of the waiting prefills (BATCHING §5.5; serve/arrival.hpp prefill_next): one that has read nothing for
+  // kPrefillWaitBound (30 s) goes first, else the oldest and the shortest take turns, the chosen one's floor hold
+  // waited out but by an append; so a follow-up never waits out a whole cold prompt (up to 55 s at four streams, W11),
+  // the oldest prompt reads every other chunk and no prompt waits unread behind both.
   // Only the order of units changes: every chunk runs in its own session's state, as it would alone.
   static int prefill_left(const Running& r) { return static_cast<int>(r.cur.prompt.size()) - r.cur.next; }
   std::vector<ArrivalSeat> prefill_seats() const {
@@ -1590,7 +1593,7 @@ class Scheduler {
     seats.reserve(running_.size());
     for (const auto& o : running_)
       seats.push_back({o->prefilling, o->side_flight, prefill_left(*o), o->passes, o->job.received,
-                       o->floor_held && o->release == FloorVerdict::Hold});
+                       o->floor_held && o->release == FloorVerdict::Hold, o->prefill_waiting});
     return seats;
   }
   int seat_of(const Running& r) const {
@@ -1600,7 +1603,7 @@ class Scheduler {
   }
   // Whether another waiting prefill takes the next chunk before r.
   bool yield_prefill(const Running& r) const {
-    const int i = prefill_next(prefill_seats(), last_chunk_oldest_);
+    const int i = prefill_next(prefill_seats(), last_chunk_oldest_, std::chrono::steady_clock::now());
     return i >= 0 && running_[i].get() != &r;
   }
   // Notes the order's turn: called as r's chunk starts.
@@ -1632,6 +1635,7 @@ class Scheduler {
         if (contended && !eng.side_ready()) return false;
         r.side_flight = false;
         const bool last_chunk = eng.prefill_chunk_finish();
+        r.prefill_waiting = std::chrono::steady_clock::now();
         side_mark_ = decode_passes_;
         unit_kind_ = "side_finish";
         if (!last_chunk) {
@@ -1653,6 +1657,7 @@ class Scheduler {
       chunk_taken(r);
       unit_kind_ = "chunk";
       const bool last = eng.prefill_chunk(r.cur, contended ? contended_ : 0);
+      r.prefill_waiting = std::chrono::steady_clock::now();
       ++chunk_epoch_;
       if (contended) count_interleaved(r);
       if (!last) return false;
