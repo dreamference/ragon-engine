@@ -140,15 +140,10 @@ struct SlotPick {
   bool lifted = false;
 };
 
-// The scheduler's slot plan for the queued requests `q`, in queue order (q[j].continues: the session it continues in
-// place, Engine::match_session; q[j].source: the idle session it could fork, -1 without fork admission), over `slots`
-// with `busy` the slots running requests hold. Sessions that a running request holds, a queued request continues or a
-// fork forks are pinned, so a new session never takes them. A request that continues a running request's session
-// waits for it (one request per session at a time); a new session's slot is new_session_slot's, never the slot the
-// request forks.
-inline std::vector<SlotPick> plan_slots(const std::vector<ForkQuery>& q, const std::vector<SlotState>& slots,
-                                        const std::vector<bool>& busy, double protect_s) {
-  const std::vector<ForkAdmit> admit = fork_admit(q, static_cast<int>(slots.size()));
+// plan_slots under the admission `admit` (fork_admit's, or every request plain).
+inline std::vector<SlotPick> plan_slots_with(const std::vector<ForkQuery>& q, const std::vector<SlotState>& slots,
+                                             const std::vector<bool>& busy, double protect_s,
+                                             const std::vector<ForkAdmit>& admit) {
   std::vector<bool> pinned = busy;
   for (size_t j = 0; j < q.size(); ++j) {
     if (q[j].continues >= 0) pinned[q[j].continues] = true;
@@ -172,6 +167,28 @@ inline std::vector<SlotPick> plan_slots(const std::vector<ForkQuery>& q, const s
     if (p.from >= 0) ahead[p.from] = true;  // never the slot it forks
     p.slot = new_session_slot(slots, protect_s, q[j].waited_s, pinned, ahead, &p.lifted);
   }
+  return out;
+}
+
+// The scheduler's slot plan for the queued requests `q`, in queue order (q[j].continues: the session it continues in
+// place, Engine::match_session; q[j].source: the idle session it could fork, -1 without fork admission), over `slots`
+// with `busy` the slots running requests hold. Sessions that a running request holds, a queued request continues or a
+// fork forks are pinned, so a new session never takes them. A request that continues a running request's session
+// waits for it (one request per session at a time); a new session's slot is new_session_slot's, never the slot the
+// request forks.
+//
+// Fork admission never leaves the engine idle: when nothing runs and it places no request, the plan is the one without
+// fork admission, where every request that shares a session's prefix continues that session in place. A fork needs a
+// second slot, and only a running request's end frees one; with nothing running, two queued forks of two parents in a
+// two-slot table each pinned the other's only destination and waited until a client gave up.
+inline std::vector<SlotPick> plan_slots(const std::vector<ForkQuery>& q, const std::vector<SlotState>& slots,
+                                        const std::vector<bool>& busy, double protect_s) {
+  const std::vector<ForkAdmit> admit = fork_admit(q, static_cast<int>(slots.size()));
+  std::vector<SlotPick> out = plan_slots_with(q, slots, busy, protect_s, admit);
+  const bool idle = std::none_of(busy.begin(), busy.end(), [](bool b) { return b; });
+  const bool placed = std::any_of(out.begin(), out.end(), [](const SlotPick& p) { return p.slot >= 0; });
+  const bool forks = std::any_of(admit.begin(), admit.end(), [](ForkAdmit a) { return a != ForkAdmit::kPlain; });
+  if (idle && !placed && forks) out = plan_slots_with(q, slots, busy, protect_s, std::vector<ForkAdmit>(q.size()));
   return out;
 }
 
