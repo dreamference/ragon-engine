@@ -25,11 +25,6 @@ namespace ragon::serve {
 
 inline constexpr auto kArrivalWindow = std::chrono::milliseconds(500);
 inline constexpr int kArrivalShort = 8192;  // about 3 s of reading at 2.6K tokens/s: a long prompt is never waited for
-// A waiting prefill that has read nothing for this long takes the next chunk (prefill_next). 30 s: each long prompt
-// waiting adds at most one ~1 s chunk per 30 s to the side stream, which kept the ten-conversation mix's output
-// (GB10: 51.8-53.1 against 47.6-49.6 tokens/s before); at 10 s the side stream read 70 % of the time and the output
-// fell to 40.
-inline constexpr auto kPrefillWaitBound = std::chrono::seconds(30);
 
 struct ArrivalSeat {
   bool prefilling = false;
@@ -38,7 +33,6 @@ struct ArrivalSeat {
   int passes = 0;            // decode passes it has run
   std::chrono::steady_clock::time_point received;
   bool held = false;  // the decode floor holds its next chunk
-  std::chrono::steady_clock::time_point waiting;  // since its last chunk ended, or its prefill began
 };
 
 // The index of the prefill to run ahead of the decode passes, or -1 for none.
@@ -54,20 +48,18 @@ inline int arrival_pick(const std::vector<ArrivalSeat>& seats) {
   return first;
 }
 
-// The prefill that takes the next chunk when several wait (BATCHING §5.5; waiting: prefilling, no chunk in flight).
-// One bound first: a prefill that has waited kPrefillWaitBound since its last chunk reads next, the one received first
-// when several have. Otherwise the oldest waiting one and the shortest waiting one take turns: a follow-up's append or
-// a short prompt waits about one chunk, and the oldest prompt reads every other chunk however many shorter ones
-// arrive. The chosen prefill's decode-floor hold is waited out, but by a short prefill (at most kArrivalShort tokens
-// left: an append), which reads in it and leaves the turn as it was.
-// Why each part (ten conversations of 2K to 180K tokens, a 32 GB page pool): shortest-first with a 5 s yield read a
-// 180K prompt at 109 tokens/s (1671 s to its first token); the two turns alone left a prompt that is neither oldest
-// nor shortest unread (a 30K follow-up read again from the start waited over 800 s, the second 180K prompt ~2950 s);
-// reading every long prompt in a hold took the mix's output from 49 to 38 tokens/s; strict arrival order put a 30K
-// follow-up behind every older long prompt.
+// The prefill that takes the next chunk when several wait (BATCHING §5.5): the oldest waiting one and the shortest
+// waiting one take turns (waiting: prefilling, no chunk in flight). So a follow-up's append or a short prompt waits
+// about one chunk, and the oldest prompt reads every other chunk however many shorter ones arrive. Before, the
+// shortest always went first and a longer one took a chunk only after yielding 5 s: under the ten-conversation mix a
+// 180K prompt read one chunk every 9.4 s (109 tokens/s, 1671 s to its first token). The chosen prefill's decode-floor
+// hold is waited out, but by a short prefill (at most kArrivalShort tokens left: an append), which reads in it and
+// leaves the turn as it was. Reading a long prompt in it passes the floor (tried: the side stream went from 59 % to
+// 83 % in flight and the mix's output from 49 to 38 tokens/s). Strict arrival order was tried too: a 30K follow-up
+// read again from the start waited out every older long prompt.
 // `last_oldest`: the last chunk went to the oldest waiting prefill. Returns the index, or -1 when none waits.
-inline int prefill_next(const std::vector<ArrivalSeat>& seats, bool last_oldest, std::chrono::steady_clock::time_point now) {
-  int oldest = -1, shortest = -1, free_short = -1, overdue = -1;
+inline int prefill_next(const std::vector<ArrivalSeat>& seats, bool last_oldest) {
+  int oldest = -1, shortest = -1, free_short = -1;
   const auto shorter = [&](int i, int than) {
     return than < 0 || seats[i].left < seats[than].left ||
            (seats[i].left == seats[than].left && seats[i].received < seats[than].received);
@@ -78,9 +70,7 @@ inline int prefill_next(const std::vector<ArrivalSeat>& seats, bool last_oldest,
     if (oldest < 0 || s.received < seats[oldest].received) oldest = i;
     if (shorter(i, shortest)) shortest = i;
     if (!s.held && s.left <= kArrivalShort && shorter(i, free_short)) free_short = i;
-    if (now - s.waiting >= kPrefillWaitBound && (overdue < 0 || s.received < seats[overdue].received)) overdue = i;
   }
-  if (overdue >= 0) return overdue;
   const int pick = last_oldest ? shortest : oldest;
   return pick >= 0 && seats[pick].held && free_short >= 0 ? free_short : pick;
 }
