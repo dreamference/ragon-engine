@@ -22,6 +22,8 @@ add_library(ragon_metal STATIC
   src/backend/metal/device.mm
   src/backend/metal/model.mm
   src/core/accept.cpp
+  src/core/lookup.cpp
+  src/core/tree.cpp
   ${_metal_hdr})
 target_include_directories(ragon_metal PUBLIC src ${CMAKE_CURRENT_BINARY_DIR}/generated)
 target_compile_options(ragon_metal PRIVATE -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
@@ -30,6 +32,11 @@ target_link_libraries(ragon_metal PUBLIC "-framework Metal" "-framework Foundati
 add_executable(ragon-metal-run tools/metal/ragon_metal_run.mm)
 target_compile_options(ragon-metal-run PRIVATE -fobjc-arc -Wall -Wextra)
 target_link_libraries(ragon-metal-run PRIVATE ragon_metal)
+
+# The quick check of the verify kernels without model weights (tests/metal_kernel_tests.mm): run it after a build.
+add_executable(ragon-metal-tests tests/metal_kernel_tests.mm)
+target_compile_options(ragon-metal-tests PRIVATE -fobjc-arc -Wall -Wextra)
+target_link_libraries(ragon-metal-tests PRIVATE ragon_metal)
 
 # ragon-serve on Metal (src/serve/metal_serve.mm): the serve's HTTP API layer (serve/api.cpp, built without the CUDA
 # engine: RAGON_API_HOST_ONLY), the tokenizer and the sampler, over ragon_metal. Needs nlohmann_json, PCRE2 and ICU

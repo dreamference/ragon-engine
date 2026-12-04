@@ -486,7 +486,10 @@ class Engine {
         }
         // deferred commit: a stop inside the block commits only the rows up to it, so the sequence the slot keeps
         // is the prompt and the kept tokens (the next turn's prompt extends it)
-        const int n = m_.speculate(uint32_t(t), pos, spec_block_, banned_, buf, sampled, true);
+        // a verbatim copy in progress verifies the context lookup's continuation instead of the drafter's chain
+        std::vector<uint32_t> lk = Model::lookup(fed_, uint32_t(t));
+        if (pos + int(lk.size()) + 1 > max_ctx_) lk.resize(size_t(std::max(0, max_ctx_ - pos - 1)));
+        const int n = m_.speculate(uint32_t(t), pos, spec_block_, banned_, buf, sampled, true, &lk);
         if (n < 0) {
           fed_.clear();
           throw ragon::NonFiniteLogits();

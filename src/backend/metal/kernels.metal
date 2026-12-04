@@ -235,12 +235,13 @@ kernel void dq_q4(device const uchar* w [[buffer(0)]], device const uchar* sb [[
 // pass of FMAs over decoded values. Fragment coordinates (lane -> row fm, columns fn, fn+1) follow the Apple layout.
 // k order: the sum runs over k, so a lane's fragment pairs take a contiguous run of its row's weights; tile t of
 // step s covers k = 32 (s + i/2) + 2t + i%2 for k-index i. x_pack8 lays x out to match: half2 pairs of activation
-// rows (2rp, 2rp+1) at ((s*2 + e)*4 + rp)*16 + t for k = 32s + 2t + e, rows >= T zero.
+// rows (2rp, 2rp+1) at ((s*2 + e)*4 + rp)*16 + t for k = 32s + 2t + e, rows >= T zero. Rows 8..15 (grid y 4..7)
+// form a second tile of the same layout K * 4 half2 further on (gemv16).
 kernel void x_pack8(device const float* x [[buffer(0)]], device half2* xp [[buffer(1)]],
                     constant uint4& a [[buffer(2)]], uint2 id [[thread_position_in_grid]]) {  // a: K, T, ldx
-  const uint k = id.x, rp = id.y;
+  const uint k = id.x, r0 = 2 * id.y, r1 = r0 + 1, rp = id.y & 3u;
   if (k >= a.x) return;
-  const uint r0 = 2 * rp, r1 = r0 + 1;
+  xp += (ulong)(id.y >> 2) * a.x * 4;
   const float v0 = r0 < a.y ? x[(ulong)r0 * a.z + k] : 0.0f;
   const float v1 = r1 < a.y ? x[(ulong)r1 * a.z + k] : 0.0f;
   const uint s = k >> 5, t = (k & 31u) >> 1, e = k & 1u;
@@ -251,7 +252,9 @@ kernel void x_pack8(device const float* x [[buffer(0)]], device half2* xp [[buff
 }
 
 // G = 1 (the drafter's sparse head): output column j is weight row gr[j] for j < gnr[0], -inf past it.
-template <uint F, uint G>  // F 0: NVFP4, 1: Q4
+// R = 2 (gemv16, 9..16 activation rows): each decoded weight fragment also meets the second 8-row tile, so the
+// weights are read once for 16 rows; every row's sum runs in the same order as in gemv8 (bit-identical rows).
+template <uint F, uint G, uint R>  // F 0: NVFP4, 1: Q4
 kernel void gemv8(device const half2* xp [[buffer(0)]], device const uchar* w [[buffer(1)]],
                   device const uchar* sc [[buffer(2)]], device float* y [[buffer(3)]],
                   constant GemvArgs& a [[buffer(4)]], device const uint* gr [[buffer(5)]],
@@ -271,6 +274,7 @@ kernel void gemv8(device const half2* xp [[buffer(0)]], device const uchar* w [[
   device const uint4* wr = (device const uint4*)(w + (ulong)n * (a.K / 2));
   const uint cw = fn / 2, cx = fm / 2, ex = fm & 1u, rp = fn / 2;
   simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 acc2 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
   const uint steps = a.K / 32;
   // two steps a pass: a row's 4 lanes read 128 contiguous weight bytes, both loads in flight before the MMAs
   for (uint it = 0; it < steps; it += 8) {
@@ -287,8 +291,10 @@ kernel void gemv8(device const half2* xp [[buffer(0)]], device const uchar* w [[
       for (uint h = 0; h < 2; ++h) sf[h] = float2(sp[(it + 4 * h + cw) >> 1]);
     }
     device const uint4* xr = (device const uint4*)xp + it * 32 + (cx * 2 + ex) * 4 + rp;
-    uint4 xq[8];
+    uint4 xq[8], xq2[R == 2 ? 8 : 1];
     for (uint j = 0; j < 8; ++j) xq[j] = xr[j * 32];
+    if (R == 2)
+      for (uint j = 0; j < 8; ++j) xq2[j] = xr[a.K + j * 32];
     for (uint h = 0; h < 2; ++h) {
       const uint4 q = q2[h];
       half2 wv[16];
@@ -306,28 +312,39 @@ kernel void gemv8(device const half2* xp [[buffer(0)]], device const uchar* w [[
         B.thread_elements()[0] = xv.x;
         B.thread_elements()[1] = xv.y;
         simdgroup_multiply_accumulate(acc, A, B, acc);
+        if (R == 2) {
+          const half2 xv2 = as_type<half2>(xq2[4 * h + t / 4][t % 4]);
+          B.thread_elements()[0] = xv2.x;
+          B.thread_elements()[1] = xv2.y;
+          simdgroup_multiply_accumulate(acc2, A, B, acc2);
+        }
       }
     }
   }
   const uint nn = n0 + fm;
   if (nn >= a.N) return;
-  const float c[2] = {acc.thread_elements()[0] * a.scale, acc.thread_elements()[1] * a.scale};
-  for (uint e = 0; e < 2; ++e) {
-    const uint r = fn + e;
-    if (r >= a.rows) continue;
-    device float* p = y + (ulong)r * a.ldy + nn;
-    if (G) *p = nn < nr ? c[e] : -INFINITY;
-    else *p = a.add ? *p + c[e] : c[e];
+  for (uint tile = 0; tile < R; ++tile) {
+    simdgroup_float8x8 at = tile ? acc2 : acc;
+    const float c[2] = {at.thread_elements()[0] * a.scale, at.thread_elements()[1] * a.scale};
+    for (uint e = 0; e < 2; ++e) {
+      const uint r = tile * 8 + fn + e;
+      if (r >= a.rows) continue;
+      device float* p = y + (ulong)r * a.ldy + nn;
+      if (G) *p = nn < nr ? c[e] : -INFINITY;
+      else *p = a.add ? *p + c[e] : c[e];
+    }
   }
 }
-#define GEMV8_INST(NAME, F, G)                                                                                     \
-  template [[host_name(NAME)]] kernel void gemv8<F, G>(device const half2*, device const uchar*, device const uchar*, \
-                                                      device float*, constant GemvArgs&, device const uint*,          \
-                                                      device const uint*, uint2, uint, uint);
-GEMV8_INST("gemv8_nvfp4", 0, 0)
-GEMV8_INST("gemv8_q4", 1, 0)
-GEMV8_INST("gemv8g_nvfp4", 0, 1)
-GEMV8_INST("gemv8g_q4", 1, 1)
+#define GEMV8_INST(NAME, F, G, R)                                                                                  \
+  template [[host_name(NAME)]] kernel void gemv8<F, G, R>(device const half2*, device const uchar*,                  \
+                                                         device const uchar*, device float*, constant GemvArgs&,     \
+                                                         device const uint*, device const uint*, uint2, uint, uint);
+GEMV8_INST("gemv8_nvfp4", 0, 0, 1)
+GEMV8_INST("gemv8_q4", 1, 0, 1)
+GEMV8_INST("gemv8g_nvfp4", 0, 1, 1)
+GEMV8_INST("gemv8g_q4", 1, 1, 1)
+GEMV8_INST("gemv16_nvfp4", 0, 0, 2)
+GEMV8_INST("gemv16_q4", 1, 0, 2)
 
 // FP8 [N][K] -> Q4: one thread per group of 64 values. Searches a shrunken [min, max] range for the least squared
 // error, refines (scale, bias) by least squares on the chosen codes, and quantizes with the half-rounded pair.
@@ -529,20 +546,51 @@ struct RopeArgs {
   uint pos0;             // position of the first token
 };
 
-// x[.. + i], x[.. + i + half] rotated by the host's cos/sin table [pos][half_rot].
+// The verify rows as a tree (Model::speculate; the CUDA design in core/tree.hpp): row m of a step sits at position
+// pos0 + depth[m], its key and value at cache slot pos0 + m, and every ancestor of a row has a lower index. The host
+// writes one TreeDesc a step; a chain is the tree whose rows are their own depths.
+constant constexpr uint kTreeLeaf = 1u << 8, kTreeWrite = 1u << 9, kTreeReset = 1u << 10;
+struct TreeDesc {
+  uint anc[16];     // row m: bit j set when row j is m or one of its ancestors
+  uint depth[16];
+  int parent[16];   // -1 for the anchor (row 0)
+  uint nsteps;      // the recurrence's walk: row | kTreeLeaf (computed from the state, not advancing it) |
+  uint step[64];    // kTreeWrite (writes the row's output) | kTreeReset (starts again from the step's state)
+};
+
+// x[.. + i], x[.. + i + half] rotated by the host's cos/sin table [pos][half_rot]. TREE: row t at pos0 + depth[t].
+template <bool TREE>
 kernel void rope_rows(device float* x [[buffer(0)]], device const float* cs [[buffer(1)]],
                       device const float* sn [[buffer(2)]], constant RopeArgs& a [[buffer(3)]],
-                      uint2 gid [[thread_position_in_grid]]) {
+                      device const TreeDesc& tr [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
   const uint i = gid.x;
   if (i >= a.half_rot) return;
   const uint t = gid.y / a.heads, h = gid.y % a.heads;
   device float* p = x + (ulong)t * a.ldt + (ulong)h * a.ldh;
-  const ulong ti = (ulong)(a.pos0 + t) * a.half_rot + i;
+  const ulong ti = (ulong)(a.pos0 + (TREE ? tr.depth[t] : t)) * a.half_rot + i;
   const float c = cs[ti], s = sn[ti];
   const float x1 = p[i], x2 = p[i + a.half_rot];
   p[i] = x1 * c - x2 * s;
   p[i + a.half_rot] = x2 * c + x1 * s;
 }
+template [[host_name("rope_rows")]] kernel void rope_rows<false>(device float*, device const float*, device const float*,
+                                                                 constant RopeArgs&, device const TreeDesc&, uint2);
+template [[host_name("rope_rows_tree")]] kernel void rope_rows<true>(device float*, device const float*,
+                                                                     device const float*, constant RopeArgs&,
+                                                                     device const TreeDesc&, uint2);
+
+// Rows path[d] -> d for d < n (path[0] = 0) of a [rows][ld] array, in place: the accepted path of a tree verify
+// moved to its depths before the commit. One thread a column, depths in order: path[d] >= d grows with d, so a row
+// is read before any write reaches it.
+template <typename T>
+kernel void gather_rows(device T* x [[buffer(0)]], constant uint4& a [[buffer(1)]],  // a: cols, n, ld
+                        constant uint* path [[buffer(2)]], uint c [[thread_position_in_grid]]) {
+  if (c >= a.x) return;
+  for (uint d = 1; d < a.y; ++d)
+    if (path[d] != d) x[(ulong)d * a.z + c] = x[(ulong)path[d] * a.z + c];
+}
+template [[host_name("gather_rows_f32")]] kernel void gather_rows<float>(device float*, constant uint4&, constant uint*, uint);
+template [[host_name("gather_rows_bf16")]] kernel void gather_rows<bfloat>(device bfloat*, constant uint4&, constant uint*, uint);
 
 // k, v rows [T][KV*D] f32 -> the layer's cache [pos][KV*D] bfloat
 kernel void kv_write(device const float* k [[buffer(0)]], device const float* v [[buffer(1)]],
@@ -817,6 +865,33 @@ kernel void gdn_conv(device float* x [[buffer(0)]], device float* state [[buffer
   state[2 * C + c] = s2;
 }
 
+// gdn_conv over the verify rows of a tree: a row's taps are its ancestors' inputs (raw, the rows before the conv),
+// then the state, in the order and with the arithmetic of the chain holding its path. The state is kept.
+kernel void gdn_conv_tree(device float* x [[buffer(0)]], device const float* state [[buffer(1)]],
+                          device const float* w [[buffer(2)]], constant uint4& a [[buffer(3)]],
+                          device const float* raw [[buffer(4)]], device const TreeDesc& tr [[buffer(5)]],
+                          uint c [[thread_position_in_grid]]) {
+  const uint C = a.x, T = a.y;
+  if (c >= C) return;
+  const float w0 = w[c * 4 + 0], w1 = w[c * 4 + 1], w2 = w[c * 4 + 2], w3 = w[c * 4 + 3];
+  const float st[3] = {state[c], state[C + c], state[2 * C + c]};
+  for (uint t = 0; t < T; ++t) {
+    float v[4];
+    v[3] = raw[(ulong)t * C + c];
+    int p = tr.parent[t], si = 2;
+    for (int k = 2; k >= 0; --k) {
+      if (p >= 0) {
+        v[k] = raw[(ulong)p * C + c];
+        p = tr.parent[p];
+      } else {
+        v[k] = st[si--];
+      }
+    }
+    const float o = w0 * v[0] + w1 * v[1] + w2 * v[2] + w3 * v[3];
+    x[(ulong)t * C + c] = o / (1.0f + exp(-o));
+  }
+}
+
 // g = exp(-exp(A_log) * softplus(a + dt_bias)), beta = sigmoid(b); in place over a [T][H] and b [T][H].
 kernel void gdn_gates(device float* av [[buffer(0)]], device float* bv [[buffer(1)]],
                       device const float* A_log [[buffer(2)]], device const float* dt_bias [[buffer(3)]],
@@ -865,6 +940,39 @@ kernel void gdn_recurrent(device const float* conv [[buffer(0)]], device const f
     if (lane == 0) y[(ulong)t * a.Hv * a.Dv + row] = o;
   }
   if (!a.keep) *(device float4*)Sr = s;
+}
+
+// gdn_recurrent over the verify rows of a tree, S kept: the host's walk (TreeDesc.step) advances the state along
+// root-to-node paths, each from S again (kTreeReset); a leaf is computed from its parent's state without advancing
+// it. Every row's arithmetic is the chain's for its path.
+kernel void gdn_recurrent_tree(device const float* conv [[buffer(0)]], device const float* g [[buffer(1)]],
+                               device const float* beta [[buffer(2)]], device const float* S [[buffer(3)]],
+                               device float* y [[buffer(4)]], constant GdnArgs& a [[buffer(5)]],
+                               device const TreeDesc& tr [[buffer(6)]], uint tg [[threadgroup_position_in_grid]],
+                               uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  const uint row = tg * 8 + sg;  // h * Dv + r
+  const uint h = row / a.Dv, r = row % a.Dv;
+  const uint hk = h / (a.Hv / a.Hk);
+  const float4 s0 = *(device const float4*)(S + (ulong)row * a.Dk + lane * 4);
+  float4 s = s0;
+  const float qscale = rsqrt(float(a.Dk));
+  for (uint i = 0; i < tr.nsteps; ++i) {
+    const uint st = tr.step[i], t = st & 255u;
+    if (st & kTreeReset) s = s0;
+    device const float* ct = conv + (ulong)t * a.ldc;
+    float4 q = *(device const float4*)(ct + hk * a.Dk + lane * 4);
+    float4 k = *(device const float4*)(ct + a.Hk * a.Dk + hk * a.Dk + lane * 4);
+    const float vr = ct[2 * a.Hk * a.Dk + h * a.Dv + r];
+    const float qn = simd_sum(dot(q, q)), kn = simd_sum(dot(k, k));
+    q *= qscale * rsqrt(qn + 1e-6f);
+    k *= rsqrt(kn + 1e-6f);
+    float4 u = s * g[t * a.Hv + h];
+    const float kv = simd_sum(dot(u, k));
+    u += k * ((vr - kv) * beta[t * a.Hv + h]);
+    const float o = simd_sum(dot(u, q));
+    if ((st & kTreeWrite) && lane == 0) y[(ulong)t * a.Hv * a.Dv + row] = o;
+    if (!(st & kTreeLeaf)) s = u;
+  }
 }
 
 // ---- prefill: Metal 4 tensor-op matmul (MetalPerformancePrimitives) ---------------------------------------------
@@ -1180,11 +1288,15 @@ template [[host_name("attn_flash6_192")]] kernel void attn_flash<6, 12, 192, 16>
 // hold the same row's 16 consecutive columns starting at a multiple of 16 (a column chunk).
 // SPLIT (the verify rows, T <= 10): one 64-row tile, keys split in chunks of sp.x over grid x (sp.y chunks); o is
 // then the attn_combine partials [T][H][nchunks][2 + D] (m in natural log units, the row sum, the unnormalized O).
-template <uint G, uint BC, bool SPLIT>
+// TREE (a tree verify, rows in groups of 8): row t of this group is the step's row tb.y + t; of the step's own keys
+// (slots tb.x ..) it sees its ancestors' and its own (TreeDesc.anc), the masked keys scoring -inf as past a chain's
+// end, so a chain row's arithmetic is unchanged.
+template <uint G, uint BC, bool SPLIT, bool TREE>
 kernel void attn_flash2(device bfloat* qg [[buffer(0)]], device bfloat* kc [[buffer(1)]],
                         device bfloat* vc [[buffer(2)]], device float* o [[buffer(3)]],
                         constant PrefAttnArgs& a [[buffer(4)]], constant uint& dbg [[buffer(5)]],
-                        constant uint2& sp [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                        constant uint2& sp [[buffer(6)]], device const TreeDesc& tr [[buffer(7)]],
+                        constant uint2& tb [[buffer(8)]], uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                         uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
   constexpr uint D = 256, BR = 64, NSG = 8, NG = BR * BC / (32 * NSG * 4), NCH = BC / 16;
   constexpr float TAU = 8.0f;
@@ -1217,6 +1329,7 @@ kernel void attn_flash2(device bfloat* qg [[buffer(0)]], device bfloat* kc [[buf
   // this thread's element groups: row, first column, valid key count (fixed for every block); per group row state
   uint rr[NG], cc[NG], nn[NG];
   float m[NG], l[NG];
+  uint an[NG];
 #pragma unroll
   for (uint k = 0; k < NG; ++k) {
     const auto ix = cS.get_multidimensional_index(uint16_t(4 * k));
@@ -1224,6 +1337,7 @@ kernel void attn_flash2(device bfloat* qg [[buffer(0)]], device bfloat* kc [[buf
     cc[k] = uint(ix[0]);
     const uint t = (r0 + rr[k]) / G;
     nn[k] = t < a.T ? a.pos0 + t + 1 : 0;  // valid keys j < nn
+    an[k] = TREE && t < a.T ? tr.anc[tb.y + t] : 0u;
     m[k] = -INFINITY;
     l[k] = 0.0f;
   }
@@ -1231,7 +1345,8 @@ kernel void attn_flash2(device bfloat* qg [[buffer(0)]], device bfloat* kc [[buf
   if (tid == 0) sflag = ~0u;
   const uint tfirst = r0 / G;
   const uint kend = tfirst < a.T ? a.pos0 + min((r0 + BR - 1) / G, a.T - 1) + 1 : 0;  // keys [0, kend)
-  const uint nmin = tfirst < a.T ? a.pos0 + tfirst + 1 : 0;  // blocks ending at or below nmin need no mask
+  // blocks ending at or below nmin need no mask (a tree: none of the step's own keys)
+  const uint nmin = tfirst < a.T ? (TREE ? min(tb.x, a.pos0 + tfirst + 1) : a.pos0 + tfirst + 1) : 0;
   const uint jb = SPLIT ? tg.x * sp.x : 0, je = SPLIT ? min(kend, jb + sp.x) : kend;
   for (uint j0 = jb, it = 0; j0 < je; j0 += BC, ++it) {
     auto mK = tK.slice(0, j0);
@@ -1243,7 +1358,9 @@ kernel void attn_flash2(device bfloat* qg [[buffer(0)]], device bfloat* kc [[buf
 #pragma unroll
       for (uint e = 0; e < 4; ++e) {
         const uint i = 4 * k + e;
-        const float s = (full || j0 + cc[k] + e < nn[k]) ? cS[i] * M_LOG2E_F : -INFINITY;
+        const uint j = j0 + cc[k] + e;
+        const bool vis = full || (j < nn[k] && (!TREE || j < tb.x || ((an[k] >> (j - tb.x)) & 1u)));
+        const float s = vis ? cS[i] * M_LOG2E_F : -INFINITY;
         cS[i] = s;
         x = max(x, s);
       }
@@ -1326,8 +1443,13 @@ kernel void attn_flash2(device bfloat* qg [[buffer(0)]], device bfloat* kc [[buf
       o[(ulong)t * H * D + (kvh * G + r % G) * D + c] = t < a.T && s > 0.0f ? cO[i] / s : 0.0f;
     }
 }
-template [[host_name("attn_flash2_6")]] kernel void attn_flash2<6, 64, false>(device bfloat*, device bfloat*, device bfloat*, device float*, constant PrefAttnArgs&, constant uint&, constant uint2&, uint2, uint, uint, uint);
-template [[host_name("attn_flash2_6s")]] kernel void attn_flash2<6, 64, true>(device bfloat*, device bfloat*, device bfloat*, device float*, constant PrefAttnArgs&, constant uint&, constant uint2&, uint2, uint, uint, uint);
+#define FLASH2_INST(NAME, SPLIT, TREE)                                                                              \
+  template [[host_name(NAME)]] kernel void attn_flash2<6, 64, SPLIT, TREE>(                                         \
+      device bfloat*, device bfloat*, device bfloat*, device float*, constant PrefAttnArgs&, constant uint&,         \
+      constant uint2&, device const TreeDesc&, constant uint2&, uint2, uint, uint, uint);
+FLASH2_INST("attn_flash2_6", false, false)
+FLASH2_INST("attn_flash2_6s", true, false)
+FLASH2_INST("attn_flash2_6st", true, true)
 
 // Causal softmax over S [H][Tp][kvp] f32 -> P bfloat (masked and padded entries 0). Grid (Tp, H), 256 threads.
 kernel void softmax_causal(device const float* S [[buffer(0)]], device bfloat* P [[buffer(1)]],

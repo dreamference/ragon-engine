@@ -129,8 +129,23 @@ class Model {
   int draft_block() const { return dblock_; }
   // defer: the accepted rows are not committed yet; spec_commit(k) then commits the first k of the n rows (1 <= k
   // <= n), so a request that stops inside the block leaves the model's sequence at exactly the tokens it kept.
+  // fixed (the context lookup's tokens, see lookup()): verified in place of the drafter's chain, B ignored; the
+  // drafter does not run that step (its ring takes the accepted rows at the commit as always).
   int speculate(uint32_t anchor, int pos, int B, const std::vector<int>& banned, uint32_t* out,
-                const SpecSampling* sampling = nullptr, bool defer = false);
+                const SpecSampling* sampling = nullptr, bool defer = false,
+                const std::vector<uint32_t>* fixed = nullptr);
+  // The context lookup (core/lookup.hpp, the CUDA engine's rule): when the history and the anchor end in a run of
+  // at least kLookupMatch tokens that occurred before, the tokens that followed it there, at most kLookupMax
+  // (a verify of up to 15 rows costs about what 8 do with gemv16); otherwise none. At 32K on the M5 Pro the copy
+  // chain lifts the tokens a step from 5.2 to 6.9 offline, against the same greedy ids.
+  static constexpr int kLookupMatch = 8, kLookupMax = 14;
+  static std::vector<uint32_t> lookup(const std::vector<uint32_t>& history, uint32_t anchor);
+  long lookup_steps = 0;  // speculate() steps that verified a lookup chain
+  // Greedy steps verify a tree (core/tree.hpp, the CUDA engine's shape): the drafter's chain plus kTreeNodes more
+  // lattice paths, best first at temperature 1.5, 15 rows in all; the accepted path is still the target's greedy
+  // continuation. Offline against fixed greedy ids on the M5 Pro: 5.70 -> 6.33 tokens a step on a short prompt.
+  static constexpr int kTreeNodes = 7;
+  long tree_steps = 0, tree_side = 0;  // tree verifies, and those whose accepted path left the chain
   void spec_commit(int k);
   void spec_drop() { pend_n_ = 0; }  // a failed request: the deferred step is never committed
   // Session slots (eng-metal-sessions-1): slots_init(n, snaps) after the drafter and the sparse head gives the model
@@ -200,8 +215,12 @@ class Model {
   double sh_hi_ = 0.15, sh_lo_ = 0.08;
   bool sh_verbose_ = false;
   void commit(int n, int pos0);
+  void gather_path(int k);  // a tree step's first k accepted rows to depths 0 .. k-1 (GDN inputs, KV, features)
   int pend_n_ = 0, pend_pos_ = 0;  // a deferred speculate step: its rows and the history they add
   uint32_t pend_h_[16] = {};
+  uint32_t pend_path_[16] = {};  // its accepted rows (a tree's row indices; a chain's are 0, 1, ..)
+  View tree_;                     // the step's TreeDesc (kernels.metal)
+  bool tree_on_ = false;          // the forward running is a tree verify
   struct ShHost {  // the sparse head's host state of one sequence
     int ctx = 0, n = 0, wpos = 0, wn = 0, novel = 0;
     bool full = true;
