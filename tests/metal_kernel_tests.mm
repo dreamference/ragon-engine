@@ -175,9 +175,10 @@ void test_flash2(Queue& q, int lay) {
                   p.spike != ~0u ? " late spike" : "", e, x1 == x2 ? "identical" : "DIFFERENT");
     check(e < 2e-2 && x1 == x2, b);
   }
-  if (lay == 0) {  // attn_flash2w: attn_flash2's output bit for bit, an odd number of 64-key blocks included
+  if (lay == 0) {  // attn_flash2w: attn_flash2's output bit for bit, an odd number of 64-key blocks included; the spike
+                   // at key 100 moves the maxima in block B right after block A moved them (first iteration)
     check(probe_w128(q), "probe_w128: attn_flash2w's 64x128 map holds");
-    for (P p : {P{64, 0, ~0u}, P{100, 37, ~0u}, P{130, 1000, ~0u}, P{64, 300, 200}, P{200, 2900, 2950}, P{128, 4000, ~0u}}) {
+    for (P p : {P{64, 0, ~0u}, P{100, 37, ~0u}, P{130, 1000, ~0u}, P{64, 300, 200}, P{64, 300, 100}, P{200, 2900, 2950}, P{128, 4000, ~0u}}) {
       Case c(p.T, p.pos0, (p.T + 63) / 64 * 64, 7 + p.T, p.spike);
       const std::vector<float> x = run_prefill(q, c, pre), w = run_prefill(q, c, "attn_flash2_6w");
       size_t nd = 0;
