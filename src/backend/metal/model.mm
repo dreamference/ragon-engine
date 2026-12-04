@@ -369,6 +369,7 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk, bool 
   mm_old_ = std::getenv("RAGON_METAL_MM_OLD") != nullptr;
   // Prefill: the norms and the MLP up matmul write the next matmul's half A themselves; =1 keeps the x_half passes.
   xh_fuse_ = std::getenv("RAGON_METAL_XH_OLD") == nullptr;
+  if (const char* v = std::getenv("RAGON_METAL_AB_MM")) ab_mm_ = std::atoi(v) != 0;
   if (const char* v = std::getenv("RAGON_METAL_NORM_FOLD")) fold_ = std::atoi(v) != 0;
   if (const char* v = std::getenv("RAGON_METAL_LAYER_MAJOR")) layer_major_ = std::atoi(v) != 0;
   if (const char* v = std::getenv("RAGON_METAL_PREFILL_WINDOW")) win_ = std::max(1, std::atoi(v));  // chunks a prefill window
@@ -782,9 +783,29 @@ void Model::gdn(Layer& L, int T, const Dump& dump, const std::string& tag) {
   q_->overlap();  // z, a and b read xn_ like qkv
   gemv(L.z, xn_, zb_, T, hidden_, vw, false, 0, true);
   q_->overlap();
-  gemv(L.a, xn_, ab_, T, hidden_, Hv_, false, 0, true);
-  q_->overlap();
-  gemv(L.b, xn_, bb_, T, hidden_, Hv_, false, 0, true);
+  const bool abmm = ab_mm_ && T >= mm_min_ && !xh_.empty() && !mm_old_ && L.a.fmt == Lin::kBf16 &&
+                    L.b.fmt == Lin::kBf16 && 2 * Hv_ <= 128 && hidden_ % 64 == 0 &&
+                    xh_buf_ == (__bridge const void*)xn_.buf && xh_off_ == xn_.off && xh_k_ == uint32_t(hidden_) &&
+                    xh_t_ == uint32_t(T) && xh_ld_ == uint32_t(hidden_);
+  if (abmm) {
+    if (L.abw.empty()) {  // built on first use: a's rows, then b's, the rest zero
+      const size_t rb = size_t(hidden_) * 2;
+      L.abw = q_->alloc(128 * rb);
+      std::memcpy(L.abw.host<char>(), L.a.w.host<char>(), Hv_ * rb);
+      std::memcpy(L.abw.host<char>() + Hv_ * rb, L.b.w.host<char>(), Hv_ * rb);
+    }
+    // the half x of the qkv matmul (xh_) times both weights in one pass: 2 x 64 columns of 64x64 tiles
+    id<MTLComputeCommandEncoder> e = q_->encoder();
+    GemvArgs ga{uint32_t(Hv_), uint32_t(hidden_), uint32_t(hidden_), uint32_t(Hv_), uint32_t(T), 1.0f, 0, eps_, 0};
+    [e setComputePipelineState:q_->pipe("ab_mm")];
+    bind(e, {xh_, L.abw, ab_, bb_});
+    bind_args(e, 4, ga);
+    [q_->pre(e) dispatchThreadgroups:MTLSizeMake(2, pad64(T) / 64, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+  } else {
+    gemv(L.a, xn_, ab_, T, hidden_, Hv_, false, 0, true);
+    q_->overlap();
+    gemv(L.b, xn_, bb_, T, hidden_, Hv_, false, 0, true);
+  }
   if (dump) {
     q_->sync();
     dump(tag + "qkv", qkv_, {T, cw});

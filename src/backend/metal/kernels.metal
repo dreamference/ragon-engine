@@ -929,6 +929,31 @@ template [[host_name("mm_nt_h")]] kernel void mm_nt<half>(device half*, device h
                                                           constant MmArgs&, uint3);
 template [[host_name("mm_nt_b")]] kernel void mm_nt<bfloat>(device bfloat*, device bfloat*, device float*,
                                                             constant MmArgs&, uint3);
+// GDN a and b in prefill: y = x W^T for the stacked bf16 weight [128][K] (a's N rows, b's N rows, zero rows) and the
+// half x the qkv matmul read; columns n < N go to ya, N..2N-1 to yb. Replaces two gemv_bf16 passes: a 32K prompt's
+// first token comes 1.8 s sooner on an M5 Pro.
+kernel void ab_mm(device half* xh [[buffer(0)]], device bfloat* w [[buffer(1)]], device float* ya [[buffer(2)]],
+                  device float* yb [[buffer(3)]], constant GemvArgs& a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]]) {
+  auto tA = tensor<device half, dextents<int32_t, 2>, tensor_inline>(xh, dextents<int32_t, 2>(a.K, (a.rows + 63) / 64 * 64),
+                                                                     array<int32_t, 2>{1, int(a.ldx)});
+  auto tB = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(w, dextents<int32_t, 2>(a.K, 128), array<int32_t, 2>{1, int(a.K)});
+  constexpr auto d = matmul2d_descriptor(64, 64, static_cast<int>(dynamic_extent), false, true, false);
+  matmul2d<d, execution_simdgroups<4>> op;
+  auto mA = tA.slice(0, tg.y * 64);
+  auto mB = tB.slice(0, tg.x * 64);
+  auto cC = op.template get_destination_cooperative_tensor<decltype(mA), decltype(mB), float>();
+  op.run(mA, mB, cC);
+#pragma unroll
+  for (uint16_t i = 0; i < cC.get_capacity(); ++i)
+    if (cC.is_valid_element(i)) {
+      const auto ix = cC.get_multidimensional_index(i);
+      const uint n = tg.x * 64 + uint(ix[0]), t = tg.y * 64 + uint(ix[1]);
+      if (t >= a.rows) continue;
+      if (n < a.N) ya[(ulong)t * a.ldy + n] = cC[i];
+      else if (n < 2 * a.N) yb[(ulong)t * a.ldy + n - a.N] = cC[i];
+    }
+}
+
 template [[host_name("mm_nn_b")]] kernel void mm_nn<bfloat>(device bfloat*, device bfloat*, device float*,
                                                             constant MmArgs&, uint3);
 

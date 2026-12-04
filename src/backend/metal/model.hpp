@@ -68,6 +68,7 @@ struct Layer {
   // gated delta net
   Lin qkv, z, a, b, out;
   View conv_w, A_log, dt_bias, gnorm, conv_state, S;
+  View abw;  // a and b stacked, bf16 [128][hidden] (rows 2 Hv.. zero): the prefill matmul of both, built on first use
   // full attention
   Lin q, k, v, o;
   View q_norm, k_norm, kc, vc;
@@ -304,6 +305,7 @@ class Model {
   size_t xh_off_ = 0;
   uint32_t xh_k_ = 0, xh_t_ = 0, xh_ld_ = 0;
   bool xh_fresh_ = false;  // a norm just wrote xh_ for the next gemv (as reuse_x for that one call)
+  bool ab_mm_ = true;      // prefill: GDN a and b as one tensor-op matmul of the half x (RAGON_METAL_AB_MM=0: two GEMVs)
   bool xh_fuse_ = true;    // RAGON_METAL_XH_OLD=1: the separate x_half passes (lane 3)
   // Decode (one row): the residual-stream rmsnorms after layer 0 fold into the GEMVs around them. The GEMV that adds
   // into h_ while fold_out_ is set writes fxw_ = h * (1 + fold_out_) and fpart_ (sums of h*h, 8 rows each); a GEMV
