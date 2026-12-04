@@ -76,6 +76,8 @@ struct Queue {
 // *g8 to whether the simdgroup 8x8 thread_elements map is the one gemv8 assumes. Layouts are implementation-defined
 // and differ between GPU generations, so the engine checks them instead of trusting the chip name.
 int probe_layouts(Queue& q, bool* g8);
+// attn_flash2w's 64x128 QK^T element map holds on this GPU (layout_probe_w)
+bool probe_w128(Queue& q);
 
 // Sets buffers 0..n-1 from views and the trailing argument struct (if any) with setBytes.
 inline void bind(id<MTLComputeCommandEncoder> e, std::initializer_list<View> vs) {
