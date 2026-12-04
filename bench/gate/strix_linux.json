@@ -1,0 +1,22 @@
+{
+ "platform": "strix_linux",
+ "box": "Strix Halo, Radeon 8060S gfx1151, 128 GB unified memory, Linux HIP",
+ "model": {"repo": "Qwen3.8-27B NVFP4 (modelopt whole-model conversion, 22 files, 21,945,295,073 bytes)",
+           "revision": "sha256 of model.safetensors.index.json 7aa103a2582b7d26",
+           "dir": "models/qwen3.8-27b-nvfp4"},
+ "draft": {"repo": "dreamference/qwen3.8-27b-dflash2-nvfp4-scalesearch", "revision": "models-2026-11-01",
+           "dir": "models/dflash2-scalesearch-2026-11-01"},
+ "sparse_head": {"repo": "dreamference/qwen3.8-27b-sparse-head", "revision": "models-2026-11-01",
+                 "dir": "models/qwen3.8-27b-sparse-head"},
+ "served_model_name": "RadixArk/Qwen3.8-27B-NVFP4",
+ "serve_args": ["--max-context", "196608", "--draft-block", "12", "--sessions", "3", "--batch", "3",
+                "--fair-pairing", "0"],
+ "env": {"RAGON_PROBE_SKIP": "1"},
+ "p1_cases": {
+  "host-reserve": {"--host-reserve-mb": "10000000"},
+  "pool-larger-than-host": {"--kv-pool-mb": "200000"}
+ },
+ "p2": {"server_flags": {"--admit-reserve-mb": "20480"}, "target_mb": 18432, "streams": 8, "ballast_after_s": 60},
+ "p3": {"server_flags": {"--sessions": "8", "--max-context": "65536", "--kv-pool-mb": "6144"}, "streams": 16, "warm": true},
+ "estimate": {"L3+L4": 4800, "L1": 2400, "L2": 2400, "P1": 300, "P2+P4": 5000, "P3": 3000}
+}

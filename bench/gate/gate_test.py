@@ -10,6 +10,8 @@ import os
 import sys
 import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -343,7 +345,7 @@ class Driver(unittest.TestCase):
         self.assertEqual(sha, LONG_CONVERSATION_SHA256)
 
     def test_profile_names_every_field(self):
-        for name in ("gb10", "win2"):
+        for name in ("gb10", "win2", "strix_linux"):
             with open(os.path.join(HERE, f"{name}.json")) as f:
                 pr = json.load(f)
             for k in ("model", "draft", "sparse_head"):
@@ -361,6 +363,65 @@ class Driver(unittest.TestCase):
         self.assertGreater(m["mem_available_mb"], 0)
         self.assertIn("pressure", m)
         self.assertGreater(hostmem.mem_available_mb(), 0)
+
+
+class AmdMemory(unittest.TestCase):
+    def test_driver_cards_only_and_partial_reads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            drm = Path(tmp)
+            driver = drm / "amdgpu"
+            driver.mkdir()
+            for name in ("card1", "card1-DP-1", "renderD128", "card0"):
+                device = drm / name / "device"
+                device.mkdir(parents=True)
+                if name != "card0":
+                    (device / "driver").symlink_to(driver)
+                for key in hostmem.AMD_COUNTERS:
+                    (device / ("mem_info_" + key)).write_text("123456789")
+            self.assertEqual(hostmem.amdgpu_memory(drm), {"card1": dict.fromkeys(hostmem.AMD_COUNTERS, 123456789)})
+            (drm / "card1/device/mem_info_gtt_used").unlink()
+            self.assertIsNone(hostmem.amdgpu_memory(drm)["card1"]["gtt_used"])
+
+    def test_release_checks_both_pools_and_requires_the_same_adapter(self):
+        base = {"card0": {"vram_used": 64, "vram_total": 64 << 30, "gtt_used": 77, "gtt_total": 32 << 30}}
+        for pool in ("vram_used", "gtt_used"):
+            sample = copy.deepcopy(base)
+            sample["card0"][pool] += 1 << 30
+            self.assertTrue(g.gpu_released(base, sample))
+            sample["card0"][pool] += 1
+            self.assertFalse(g.gpu_released(base, sample))
+            sample["card0"][pool] = None
+            self.assertFalse(g.gpu_released(base, sample))
+        self.assertFalse(g.gpu_released({}, {}))
+        self.assertFalse(g.gpu_released(base, {"card1": base["card0"]}))
+
+    def test_resume_requires_post_stop_reading_and_keeps_original_baseline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gate = g.Gate.__new__(g.Gate)
+            gate.out, gate.check_gpu = Path(tmp), True
+            step = gate.out / "rep1/L1"
+            step.mkdir(parents=True)
+            gate.path(1, "L1").write_text('{"done": true}')
+            base = {"card0": dict.fromkeys(hostmem.AMD_COUNTERS, 1024)}
+            path = step / "release.json"
+            with patch.object(g, "amdgpu_memory", return_value=base):
+                gate.begin_gpu_check(path)
+                self.assertFalse(gate.done(1, "L1"))
+                gate.end_gpu_check(path)
+                self.assertTrue(gate.done(1, "L1"))
+            with patch.object(g, "amdgpu_memory", return_value={}):
+                with self.assertRaises(g.GpuReleaseError):
+                    gate.begin_gpu_check(path)
+            r = run()
+            r["L1"][0]["gpu_release"] = {"release": {"ok": False}}
+            self.assertIn("L1#1 release VRAM and GTT returned to baseline", failing(p.evaluate(r)))
+
+    def test_missing_turn_and_absent_kv_pressure_fail(self):
+        r = run()
+        r["P2"][0]["turns_accounted"] = False
+        r["P3"][0]["kv_reclaims"] = 0
+        self.assertEqual(failing(p.evaluate(r)), ["P2#1 every request finished or was refused with host_memory_low",
+                                                  "P3#1 reclaimed KV pages under pressure"])
 
 
 class Freeze(unittest.TestCase):

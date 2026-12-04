@@ -33,6 +33,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import hashlib
+from contextlib import ExitStack
 import http.client
 import json
 import os
@@ -56,7 +57,7 @@ AGENTLONG = HERE.parent / "agentlong"
 sys.path.insert(0, str(AGENTLONG))
 sys.path.insert(0, str(HERE))
 import passrule  # noqa: E402
-from hostmem import mem_now  # noqa: E402
+from hostmem import AMD_COUNTERS, amdgpu_memory, mem_now  # noqa: E402
 import run as al  # noqa: E402
 
 PROBE = {"input": [{"role": "user", "content": [{"type": "input_text", "text": "Say ok."}]}], "stream": True,
@@ -115,24 +116,56 @@ class Sampler(threading.Thread):
         self.rows = {}
 
     def run(self):
+        last = time.monotonic()
         while not self.stop.wait(0.5):
             s = mem_now()
+            now = time.monotonic()
+            s["gap_s"], last = now - last, now
             s["t"], s["step"] = round(time.time(), 2), self.label
             self.f.write(json.dumps(s) + "\n")
             self.f.flush()
-            self.rows.setdefault(self.label, []).append(s)
+            self.rows.setdefault(s["step"], []).append(s)
 
     def memory(self, label):
         rows = self.rows.get(label) or []
         p = [r["pressure"] for r in rows if r.get("pressure") is not None]
         m = [r["mem_available_mb"] for r in rows]
-        gaps = [b["t"] - a["t"] for a, b in zip(rows, rows[1:])]
+        gaps = [r["gap_s"] for r in rows]
         return {"samples": len(rows), "pressure_figure": PRESSURE_FIGURE,
                 "pressure_peak": max(p) if p else None, "pressure_mean": round(sum(p) / len(p), 2) if p else None,
                 "mem_available_mb_min": min(m) if m else None,
                 "sample_gap_max_s": round(max(gaps), 1) if gaps else None,
                 "memory_pressure": "0" if p and max(p) == 0 else ("peak %.2f mean %.2f" % (max(p), sum(p) / len(p))
                                                                    if p else None)}
+
+
+def gpu_released(baseline, sample):
+    """Both pools on every baseline adapter must return to within 1 GiB of their idle use."""
+    if not baseline or sample.keys() != baseline.keys():
+        return False
+    for card, before in baseline.items():
+        after = sample[card]
+        if any(row.get(k) is None for row in (before, after) for k in AMD_COUNTERS):
+            return False
+        for pool in ("vram", "gtt"):
+            used, total = pool + "_used", pool + "_total"
+            if before[total] <= 0 or before[total] != after[total] or after[used] > before[used] + (1 << 30):
+                return False
+    return True
+
+
+class GpuReleaseError(RuntimeError):
+    """Another server must not start with the previous one's allocations still resident."""
+
+
+def stop_child(proc):
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
 
 
 class Server:
@@ -149,6 +182,7 @@ class Server:
     def start(self):
         cmd = [str(self.g.binary)] + self.args
         (self.d / "server.cmd").write_text(shlex.join(cmd) + "\n")
+        self.g.begin_gpu_check(self.d / "release.json")
         self.t_spawn = time.time()
         self.p = subprocess.Popen(cmd, stdout=open(self.log, "w"), stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                   env=self.g.server_env)
@@ -192,6 +226,7 @@ class Server:
             except subprocess.TimeoutExpired:
                 self.guard.kill()
         time.sleep(2)
+        self.g.end_gpu_check(self.d / "release.json")
 
     def record(self):
         fired, line = self.guard_fired()
@@ -218,12 +253,14 @@ class Health(threading.Thread):
 
     def run(self):
         while not self.stop.wait(1.0) and self.p.poll() is None:
-            if http_status(self.url + "/health", timeout=FREEZE_S + 5) == 200:
-                self.last = time.time()
-            self.gap = max(self.gap, time.time() - self.last)
+            status = http_status(self.url + "/health", timeout=FREEZE_S + 5)
+            now = time.time()
+            self.gap = max(self.gap, now - self.last)
+            if status == 200:
+                self.last = now
 
     def gap_max(self):
-        return round(self.gap, 1)
+        return round(max(self.gap, time.time() - self.last), 1)
 
 
 def http_status(url, timeout=5):
@@ -334,6 +371,43 @@ class Gate:
         if pr.get("path"):
             self.server_env["PATH"] = os.pathsep.join(pr["path"] + [self.server_env.get("PATH", "")])
         self.procs, self.watchdog_line = [], None
+        self.check_gpu = pr.get("platform") == "strix_linux"
+
+    def begin_gpu_check(self, path):
+        if not self.check_gpu:
+            return
+        before = amdgpu_memory()
+        baseline_file = self.out / "amdgpu-baseline.json"
+        baseline = json.loads(baseline_file.read_text()) if baseline_file.exists() else before
+        if not gpu_released(baseline, before):
+            raise GpuReleaseError(f"incomplete AMD counters or device above its idle baseline: {before}")
+        if not baseline_file.exists():
+            baseline_file.write_text(json.dumps(baseline) + "\n")
+        path.write_text(json.dumps({"baseline": baseline, "before": before, "ok": False}) + "\n")
+
+    def end_gpu_check(self, path):
+        if not self.check_gpu:
+            return
+        check = json.loads(path.read_text())
+        deadline = time.monotonic() + 10
+        while True:
+            check["after"] = amdgpu_memory()
+            check["ok"] = gpu_released(check["baseline"], check["after"])
+            if check["ok"] or time.monotonic() >= deadline:
+                break
+            time.sleep(0.5)
+        path.write_text(json.dumps(check) + "\n")
+        if not check["ok"]:
+            raise GpuReleaseError(f"AMD memory did not return to baseline; see {path}")
+
+    def releases(self, rep, step):
+        group = {"L3": "L3+L4", "L4": "L3+L4", "P2": "P2+P4", "P4": "P2+P4"}.get(step, step)
+        names = self.profile["p1_cases"] if step == "P1" else ["release"]
+        result = {}
+        for name in names:
+            path = self.out / f"rep{rep}" / group / (name + ".json")
+            result[name] = json.loads(path.read_text()) if path.exists() else {"ok": False}
+        return result
 
     # --- the step watchdog ---
     def watch(self, p):
@@ -365,7 +439,8 @@ class Gate:
 
     def done(self, rep, step):
         p = self.path(rep, step)
-        return p.exists() and json.load(open(p)).get("done")
+        return (p.exists() and json.loads(p.read_text()).get("done") and
+                (not self.check_gpu or all(c["ok"] for c in self.releases(rep, step).values())))
 
     def save(self, rep, step, rec):
         rec.update(step=step, rep=rep)
@@ -465,14 +540,25 @@ class Gate:
         res = []
         for case, extra in self.profile["p1_cases"].items():
             cmd = [str(self.binary)] + override(self.serve_args, extra)
+            check_path = d / (case + ".json")
+            self.begin_gpu_check(check_path)
             t0 = time.time()
-            try:
-                p = subprocess.run(cmd, capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL,
-                                   env=self.server_env)
-                rc, txt = p.returncode, p.stdout + p.stderr
-            except subprocess.TimeoutExpired as e:
-                rc, txt = None, (e.stdout or b"").decode(errors="replace") if isinstance(e.stdout, bytes) else ""
-            (d / f"{case}.log").write_text(txt)
+            with open(d / f"{case}.log", "w") as log:
+                with subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                      env=self.server_env) as proc:
+                    guard = subprocess.Popen([sys.executable, str(AGENTLONG / "mem_guard.py"), f"pid:{proc.pid}",
+                                              str(d / f"{case}-guard.log")])
+                    try:
+                        rc = proc.wait(300)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+                        rc = None
+                    finally:
+                        guard.terminate()
+                        guard.wait()
+            txt = (d / f"{case}.log").read_text(errors="replace")
+            self.end_gpu_check(check_path)
             reason = next((ln.strip() for ln in txt.splitlines() if "refus" in ln), "")
             res.append({"case": case, "flags": extra, "exit": rc, "seconds": round(time.time() - t0, 1),
                         "reason": reason[:300], "loading_seen": bool(re.search(r"^loading", txt, re.M))})
@@ -483,7 +569,7 @@ class Gate:
         d.mkdir(parents=True, exist_ok=True)
         cfg = self.profile["p2"]
         self.sampler.label = f"P2#{rep}"
-        with Server(self, d, cfg["server_flags"]).start() as s:
+        with Server(self, d, cfg["server_flags"]).start() as s, ExitStack() as children:
             s.wait_ready()
             reserve = int(cfg["server_flags"]["--admit-reserve-mb"])
             req = d / "requests.jsonl"
@@ -491,11 +577,13 @@ class Gate:
                                      str(cfg["streams"]), "--out", str(req), "--label", f"P2-rep{rep}", "--bodies",
                                      self.a.bodies], stdout=open(str(req) + ".log", "w"), stderr=subprocess.STDOUT,
                                     stdin=subprocess.DEVNULL)
+            children.callback(stop_child, self.watch(load))
             time.sleep(cfg["ballast_after_s"])
             blog = d / "ballast.jsonl"
             ballast = self.watch(subprocess.Popen([sys.executable, str(HERE / "ballast.py"), "--target-mb",
                                                    str(cfg["target_mb"]), "--max-seconds", "3600", "--log",
                                                    str(blog)], stdin=subprocess.DEVNULL))
+            children.callback(stop_child, ballast)
             # /health every second; a probe request every second once MemAvailable is under the reserve; until the
             # load has finished and at least one probe was sent (or 300 s passed without the reserve crossed).
             probes, health, t_b, crossed = [], [], time.time(), None
@@ -512,6 +600,14 @@ class Gate:
             fired, line = s.guard_fired()
             n_refused = sum(1 for e in errors if "503" in e and "host_memory_low" in e)
             other = [e for e in errors if not ("503" in e and "host_memory_low" in e)]
+            requests, _ = al_load(req)
+            finished = [r for r in requests if not r.get("error")]
+            overlap = sum(1 for r in finished if crossed and r.get("out", 0) > 0
+                          and r["t_first"] <= crossed <= r["t_end"])
+            with open(self.a.bodies) as bodies:
+                expected = sorted(f"{json.loads(line)['id']}#0" for line in bodies)
+            accounted = (sorted(f"{r['id']}#{r['rep']}" for r in requests) == expected
+                         and bool(finished) and all(r.get("status") in ("completed", "incomplete") for r in finished))
             p2_mem = self.sampler.memory(f"P2#{rep}")
             self.save(rep, "P2", {"done": load.returncode == 0, "exit": load.returncode, "server": s.record(),
                                   "admit_reserve_mb": reserve, "ballast_target_mb": cfg["target_mb"],
@@ -521,7 +617,7 @@ class Gate:
                                   "health_checks": len(health), "health_failures": sum(1 for h in health if h != 200),
                                   "guard_fired": fired, "guard_line": line,
                                   "mem_available_mb_min": p2_mem["mem_available_mb_min"], "memory": p2_mem,
-                                  "outputs": outputs, "refused": n_refused, "other_errors": other[:10],
+                                  "outputs": outputs, "turns_accounted": accounted, "streams_across_pressure": overlap, "refused": n_refused, "other_errors": other[:10],
                                   "metrics": metrics})
 
             self.sampler.label = f"P4#{rep}"
@@ -553,7 +649,11 @@ class Gate:
             rc = self.n_streams(s.url, cfg["streams"], d / "requests.jsonl", f"P3-rep{rep}", warm=cfg["warm"])
             e1 = eviction_count(s.url)
             outputs, errors, metrics = self.load_requests(d / "requests.jsonl")
-            self.save(rep, "P3", {"done": rc == 0, "exit": rc, "server": s.record(),
+            pressure = {}
+            if "--kv-pool-mb" in cfg["server_flags"]:
+                log = s.log.read_text(errors="replace")
+                pressure["kv_reclaims"] = len(re.findall(r"^KV pool: (?:idle session .* evicted|[0-9]+ prefix KV store entries evicted)", log, re.M))
+            self.save(rep, "P3", {**pressure, "done": rc == 0, "exit": rc, "server": s.record(),
                                   "outputs": outputs, "errors": len(errors), "error_lines": errors[:10],
                                   "evictions": None if e0 is None or e1 is None else e1 - e0, "metrics": metrics})
 
@@ -578,7 +678,10 @@ class Gate:
             for step in passrule.STEPS:
                 p = self.path(rep, step)
                 if p.exists():
-                    recs.setdefault(step, []).append(json.load(open(p)))
+                    record = json.load(open(p))
+                    if self.check_gpu:
+                        record["gpu_release"] = self.releases(rep, step)
+                    recs.setdefault(step, []).append(record)
         return recs
 
     def run(self):
@@ -604,6 +707,10 @@ class Gate:
                 armed = self.arm(f"{name} of repetition {rep}", est)
                 try:
                     fn()
+                except GpuReleaseError:
+                    self.sampler.stop.set()
+                    self.summarize(False)
+                    raise
                 except Exception as e:  # noqa: BLE001 - the step's failure is recorded, the run goes on
                     for r in recs:
                         if not self.path(rep, r).exists():

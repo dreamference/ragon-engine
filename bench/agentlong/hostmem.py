@@ -17,8 +17,31 @@ from __future__ import annotations
 import ctypes
 import sys
 import threading
+from pathlib import Path
 
 MB = 1 << 20
+
+
+AMD_COUNTERS = ("vram_used", "vram_total", "gtt_used", "gtt_total")
+
+
+def amdgpu_memory(drm=Path("/sys/class/drm")):
+    """Bytes per AMD adapter. A missing counter stays unknown, including after a device reset."""
+    result = {}
+    for card in drm.glob("card*"):
+        if not card.name[4:].isdigit():
+            continue
+        device = card / "device"
+        if (device / "driver").resolve().name != "amdgpu":
+            continue
+        counters = {}
+        for key in AMD_COUNTERS:
+            try:
+                counters[key] = int((device / ("mem_info_" + key)).read_text())
+            except (OSError, ValueError):
+                counters[key] = None
+        result[card.name] = counters
+    return result
 
 
 def _linux():
@@ -38,7 +61,7 @@ def _linux():
     except OSError:
         pass
     return {"mem_available_mb": m["MemAvailable"], "pressure": psi.get("full_avg10"), "cached_mb": m.get("Cached"),
-            "swap_free_mb": m.get("SwapFree"), "full_avg10": psi.get("full_avg10"),
+            "amdgpu": amdgpu_memory(), "swap_free_mb": m.get("SwapFree"), "full_avg10": psi.get("full_avg10"),
             "full_avg60": psi.get("full_avg60"), "some_avg10": psi.get("some_avg10")}
 
 

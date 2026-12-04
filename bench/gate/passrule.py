@@ -142,7 +142,10 @@ def evaluate(records, previous=None, reps=3):
     # step had to be killed by the watchdog. Steps recorded before the freeze watch existed carry neither figure.
     for step in STEPS:
         for r in records.get(step) or []:
-            gaps = {"sampler": (r.get("memory") or {}).get("sample_gap_max_s"),
+            for name, check in (r.get("gpu_release") or {}).items():
+                add(f"{step}#{r.get('rep')} {name} VRAM and GTT returned to baseline", check["ok"],
+                    f"after {check.get('after')}")
+            gaps = {"idle sampler": (r.get("idle_memory") or {}).get("sample_gap_max_s"), "sampler": (r.get("memory") or {}).get("sample_gap_max_s"),
                     "/health": (r.get("server") or {}).get("health_gap_max_s")}
             if all(v is None for v in gaps.values()) and not r.get("watchdog"):
                 continue
@@ -167,8 +170,11 @@ def evaluate(records, previous=None, reps=3):
         add(f"P2#{rep} a new request is refused with 503 host_memory_low and Retry-After",
             p.get("status") == 503 and p.get("code") == "host_memory_low" and bool(p.get("retry_after")),
             f"probe status {p.get('status')}, code {p.get('code')}, Retry-After {p.get('retry_after')}")
+        if "streams_across_pressure" in r:
+            add(f"P2#{rep} a running stream finished across the admission threshold", r["streams_across_pressure"] > 0,
+                f"{r['streams_across_pressure']} streams")
         other = r.get("other_errors") or []
-        add(f"P2#{rep} every request finished or was refused with host_memory_low", not other,
+        add(f"P2#{rep} every request finished or was refused with host_memory_low", not other and r.get("turns_accounted", True),
             f"{len(r.get('outputs') or {})} finished, {r.get('refused', 0)} refused" +
             (f"; other errors: {'; '.join(other[:3])}" if other else ""))
         base = unloaded.get(rep)
@@ -186,6 +192,8 @@ def evaluate(records, previous=None, reps=3):
     unloaded = {r["rep"]: r.get("outputs") or {} for r in records.get("L2-16-warm") or []}
     for r in records.get("P3") or []:
         rep = r["rep"]
+        if "kv_reclaims" in r:
+            add(f"P3#{rep} reclaimed KV pages under pressure", r["kv_reclaims"] > 0, f"{r['kv_reclaims']} reclaims")
         add(f"P3#{rep} no request failed", r.get("errors") == 0, f"{r.get('errors')} errors")
         add(f"P3#{rep} sessions were evicted (LRU)", (r.get("evictions") or 0) > 0, f"{r.get('evictions')} evictions")
         base = unloaded.get(rep)
