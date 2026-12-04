@@ -2,7 +2,7 @@
 #pragma once
 
 #include <cstdint>
-#include <future>
+#include <functional>
 #include <memory>
 #include <string>
 #include <thread>
@@ -16,17 +16,21 @@ namespace ragon {
 class Checkpoint;
 struct TensorView;
 
-// Puts a load's weights on the device. Device memory comes from a few large blocks (each tensor a 4 KiB-aligned
-// slice of one; RAGON_LOAD_BLOCK_MB, default 1024, 0 = a block per tensor), each block appended to `owned` for the
-// owner to free. Host bytes go through a ring of pinned staging buffers (RAGON_LOAD_STAGING_MB each, default 64;
+// Puts a load's weights on the device. Device memory comes from one block per load, each tensor a 4 KiB-aligned
+// slice of it, the block appended to `owned` for the owner to free. The owner says up front how many bytes it will
+// place (expect()) and the block is that size, at most RAGON_LOAD_BLOCK_MB (default 65536; 0 = a block per tensor;
+// past the cap, or past the expected bytes, further blocks hold what is still to come, 64 MiB when nothing is).
+// One block because on gfx1151 under Windows a process's first large device allocation costs ~0.06 s per GiB and
+// every later one ~0.17 s per GiB, whatever their sizes: the 20.15 GB target took 1.07 s in one block, 1.70 s in
+// 8 GiB blocks (allocprobe seq, 12-04). Under memory pressure a block the device cannot give in one piece is halved
+// down to the slice that needs it; only when not even that fits does the load fail.
+// Host bytes go through a ring of pinned staging buffers (RAGON_LOAD_STAGING_MB each, default 64;
 // RAGON_LOAD_STAGING_N of them, default 4) with asynchronous copies on one stream: the host fills one buffer (a few
 // threads, RAGON_LOAD_THREADS, default 4, at most 8) while the device copies the last; a checkpoint tensor is read
 // from its file into the buffer, never copied out of the mapped view (on Windows 21.9 GB took 1.45 s read, 4.9 s
 // copied and unmapped). The repack kernels run on the same
 // stream, so a copy, the kernel that reads it and the next copy into the same scratch keep their order. A source
-// may be freed as soon as put() returns. finish() (and the destructor) waits for the stream. The next block is
-// allocated on a background thread while the current one fills (a block's allocation is ~0.23 s per GiB on
-// gfx1151 under Windows); the one left over at the end is freed.
+// may be freed as soon as put() returns. finish() (and the destructor) waits for the stream.
 class Uploader {
  public:
   explicit Uploader(std::vector<void*>& owned);
@@ -34,6 +38,8 @@ class Uploader {
   Uploader(const Uploader&) = delete;
   Uploader& operator=(const Uploader&) = delete;
 
+  void expect(size_t bytes) { expect_ = bytes; }           // the bytes the owner will alloc() in all (sizes blocks)
+  static size_t slice(size_t bytes);                       // what alloc(bytes) takes of a block (for expect())
   void* alloc(size_t bytes);                               // a slice of a block, for the owner's lifetime
   void put(void* dst, const TensorView& src);              // a tensor's bytes (read from its file), ordered on stream()
   void put(void* dst, const void* src, size_t bytes);      // host bytes, the same way
@@ -44,8 +50,9 @@ class Uploader {
  private:
   std::vector<void*>& owned_;
   size_t block_ = 0, used_ = 0, cap_ = 0;
+  size_t expect_ = 0, handed_ = 0, held_ = 0;  // bytes expected, handed out as slices, held in blocks
+  int blocks_ = 0;
   uint8_t* cur_ = nullptr;
-  std::future<void*> next_block_;  // the block after cur_, allocated ahead (block_ bytes)
   gpu::Stream stream_ = nullptr;
   std::vector<void*> pinned_;
   std::vector<gpu::Event> done_;
@@ -57,6 +64,14 @@ class Uploader {
 
 // Uploads a checkpoint's NVFP4 (values and scales) or FP8 matrix and rewrites it on the GPU into the tiled
 // layout; returns the tiled device buffer (a slice of up's blocks) and adds its size to *bytes.
+// The size of a load's next block: the bytes still to come (`left`, from expect(); 0 when not given or used up), at
+// most `max`, never less than the slice that needs it (`need`). With nothing left to plan by a block is 64 MiB, at
+// most `max`: at most that much stays unused (the fixed 1 GiB blocks before left up to 1 GiB). `max` 0: `need`.
+size_t load_block_bytes(size_t need, size_t left, size_t max);
+// A device block of `bytes` through `try_alloc` (true when it got one); when the device cannot give that much in one
+// piece the size is halved (4 KiB multiples) down to `need`. Sets `bytes` to what it got; throws when not even `need`.
+void* alloc_block(size_t& bytes, size_t need, const std::function<bool(void**, size_t)>& try_alloc);
+
 const uint8_t* upload_tiled(Uploader& up, const TensorView& values, const TensorView* scales, int N, int K,
                             size_t* bytes);
 // An NVFP4 matrix with its scales as 6-bit codes when they take at most 64 values (B26, kernels.cuh): the coded

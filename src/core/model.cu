@@ -11,7 +11,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
-#include <future>
 #include <initializer_list>
 #include <stdexcept>
 #include <thread>
@@ -52,6 +51,12 @@ bool codable(const Checkpoint& ck, std::initializer_list<std::string> prefixes) 
   return true;
 }
 
+size_t env_size(const char* name, size_t def) {
+  const char* e = std::getenv(name);
+  return e && *e ? static_cast<size_t>(std::strtoull(e, nullptr, 10)) : def;
+}
+constexpr size_t kSliceAlign = 4096;
+size_t align_up(size_t n, size_t a) { return (n + a - 1) / a * a; }
 }  // namespace
 
 ModelConfig ModelConfig::from_file(const std::string& path) {
@@ -101,6 +106,12 @@ Model::Model(const std::string& dir) : dir_(dir) {
   // The served checkpoint nests the text model under model.language_model.; a text-only one (the all-NVFP4
   // checkpoint of LOWBIT §8 a1) has it under model.
   prefix_ = ck.has("model.language_model.embed_tokens.weight") ? "model.language_model." : "model.";
+  // The text model's bytes as the uploader slices them: what the blocks are sized by. The F32 scalars read on the
+  // host are counted too (a few MB of the last block stay unused); the vision tower and the MTP head are not.
+  size_t expect = 0;
+  for (const auto& [name, t] : ck.tensors())
+    if (name.rfind(prefix_, 0) == 0 || name.rfind("lm_head.", 0) == 0) expect += Uploader::slice(t.bytes);
+  up_->expect(expect);
   embed_ = static_cast<const gpu::bf16*>(upload(ck, prefix_ + "embed_tokens.weight", "BF16"));
   final_norm_ = static_cast<const gpu::bf16*>(upload(ck, prefix_ + "norm.weight", "BF16"));
   lm_head_ = fp4(ck, "lm_head");
@@ -186,19 +197,9 @@ float Model::scalar(const Checkpoint& ck, const std::string& name) {
   return v;
 }
 
-namespace {
-
-size_t env_size(const char* name, size_t def) {
-  const char* e = std::getenv(name);
-  return e && *e ? static_cast<size_t>(std::strtoull(e, nullptr, 10)) : def;
-}
-constexpr size_t kSliceAlign = 4096;
-size_t align_up(size_t n, size_t a) { return (n + a - 1) / a * a; }
-
-}  // namespace
 
 Uploader::Uploader(std::vector<void*>& owned) : owned_(owned) {
-  block_ = env_size("RAGON_LOAD_BLOCK_MB", 1024) << 20;
+  block_ = env_size("RAGON_LOAD_BLOCK_MB", 65536) << 20;
   staging_ = std::max<size_t>(env_size("RAGON_LOAD_STAGING_MB", 64), 1) << 20;
   const size_t n = std::clamp<size_t>(env_size("RAGON_LOAD_STAGING_N", 4), 1, 16);
   threads_ = static_cast<int>(std::clamp<size_t>(env_size("RAGON_LOAD_THREADS", 4), 1, MappedFile::kLanes));
@@ -214,12 +215,9 @@ Uploader::Uploader(std::vector<void*>& owned) : owned_(owned) {
 
 Uploader::~Uploader() {
   finish();
-  if (next_block_.valid()) {
-    try {
-      gpu::device_free(next_block_.get());
-    } catch (const std::exception&) {  // the spare block's allocation failed: nothing to free
-    }
-  }
+  if (loadprof::on() && blocks_)
+    std::fprintf(stderr, "load: blocks %d, %.4f GB held, %.4f GB handed out, %.4f GB expected\n", blocks_, held_ / 1e9,
+                 handed_ / 1e9, expect_ / 1e9);
   for (void*& p : scratch_)
     if (p) gpu::device_free(p);
   for (gpu::Event e : done_) gpu::event_destroy(e);
@@ -233,27 +231,48 @@ void Uploader::finish() {
   check(gpu::stream_sync(stream_), "load stream sync");
 }
 
+size_t load_block_bytes(size_t need, size_t left, size_t max) {
+  if (!max) return need;
+  return std::max(need, std::min(max, left >= need ? left : size_t(64) << 20));
+}
+
+void* alloc_block(size_t& bytes, size_t need, const std::function<bool(void**, size_t)>& try_alloc) {
+  for (size_t b = bytes;; b = std::max(need, align_up(b / 2, kSliceAlign))) {
+    void* p = nullptr;
+    if (try_alloc(&p, b)) return bytes = b, p;
+    if (b == need) throw std::runtime_error("cudaMalloc load block: " + std::to_string(need) + " bytes not free");
+  }
+}
+
+namespace {
+void* device_block(size_t& bytes, size_t need) {
+  return alloc_block(bytes, need, [](void** p, size_t b) {
+    if (gpu::device_alloc(p, b) == gpu::kSuccess) return true;
+    gpu::last_error();  // a refused allocation leaves its error behind; the next check must not see it
+    return false;
+  });
+}
+}  // namespace
+
+size_t Uploader::slice(size_t bytes) { return align_up(std::max<size_t>(bytes, 1), kSliceAlign); }
+
 void* Uploader::alloc(size_t bytes) {
-  const size_t n = align_up(std::max<size_t>(bytes, 1), kSliceAlign);
+  const size_t n = slice(bytes);
   if (!cur_ || used_ + n > cap_) {
-    const size_t cap = std::max(block_, n);
+    const size_t left = expect_ > handed_ ? expect_ - handed_ : 0;  // this slice included
+    size_t cap = load_block_bytes(n, left, block_);
     void* p = nullptr;
     {
       loadprof::Timer tm(loadprof::split().alloc, "alloc block", cap);
-      if (cap == block_ && next_block_.valid()) p = next_block_.get();  // rethrows the allocation's error
-      else check(gpu::device_alloc(&p, cap), "cudaMalloc load block");
+      p = device_block(cap, n);
     }
     owned_.push_back(p);
-    if (cap == block_ && block_ && !next_block_.valid())
-      next_block_ = std::async(std::launch::async, [b = block_] {
-        void* q = nullptr;
-        check(gpu::device_alloc(&q, b), "cudaMalloc load block");
-        return q;
-      });
+    ++blocks_, held_ += cap;
     cur_ = static_cast<uint8_t*>(p), used_ = 0, cap_ = cap;
   }
   void* d = cur_ + used_;
   used_ += n;
+  handed_ += n;
   return d;
 }
 

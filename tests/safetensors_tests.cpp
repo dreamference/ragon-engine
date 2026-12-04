@@ -1,6 +1,7 @@
 // Host-side checks of the safetensors loader (no GPU): a single model.safetensors, a sharded checkpoint with its
 // index, a named adapter file, the refusals (no checkpoint, a truncated shard, a header longer than the file,
-// offsets past the data), and the positional reads the weight upload makes (TensorView::read, eight threads at once). The files are written to a fresh temporary directory, so the platform's mapping (mmap,
+// offsets past the data), the positional reads the weight upload makes (TensorView::read, eight threads at once) and
+// the sizes of the upload's device blocks (load_block_bytes, alloc_block). The files are written to a fresh temporary directory, so the platform's mapping (mmap,
 // or MapViewOfFile on Windows) is what is exercised.
 #include <algorithm>
 #include <cstdint>
@@ -14,6 +15,7 @@
 #include <thread>
 #include <vector>
 
+#include "core/model.hpp"
 #include "core/safetensors.hpp"
 
 namespace fs = std::filesystem;
@@ -219,6 +221,50 @@ static void file_reads(const fs::path& dir) {
   EXPECT(refused([&] { big.read(0, 1, three, -1); }));
 }
 
+// The upload's blocks: sized by the bytes still to come, at most the cap, never under the slice; a block the device
+// cannot give in one piece is halved down to the slice, and only a slice that does not fit at all is refused.
+static void load_blocks() {
+  constexpr size_t MiB = size_t(1) << 20, GiB = size_t(1) << 30;
+  // The 27B text model (20.151 GB) with 8 GiB blocks: 8, 8, then the 2.77 GiB left in one block.
+  size_t left = 20151000000 / 4096 * 4096, held = 0;
+  std::vector<size_t> blocks;
+  while (left) {
+    const size_t b = ragon::load_block_bytes(4096, left, 8 * GiB);
+    blocks.push_back(b), held += b, left -= std::min(left, b);
+  }
+  EXPECT(blocks.size() == 3);
+  EXPECT(blocks[0] == 8 * GiB && blocks[1] == 8 * GiB);
+  EXPECT(held == 20151000000 / 4096 * 4096);  // the last block ends where the weights end
+  EXPECT(ragon::load_block_bytes(3 * GiB, GiB, 8 * GiB) == 3 * GiB);  // a slice larger than what was expected
+  EXPECT(ragon::load_block_bytes(4096, 0, 8 * GiB) == 64 * MiB);      // nothing expected: 64 MiB
+  EXPECT(ragon::load_block_bytes(4096, 0, 16 * MiB) == 16 * MiB);
+  EXPECT(ragon::load_block_bytes(5000, 20 * GiB, 0) == 5000);         // cap 0: a block per tensor
+  // A device that gives at most 3 MiB in one piece.
+  int calls = 0;
+  auto at_most_3 = [&](void** p, size_t b) {
+    ++calls;
+    static uint8_t dummy;
+    if (b > 3 * MiB) return false;
+    *p = &dummy;
+    return true;
+  };
+  size_t bytes = 16 * MiB;
+  EXPECT(ragon::alloc_block(bytes, MiB, at_most_3) != nullptr);
+  EXPECT(bytes == 2 * MiB && calls == 4);  // 16, 8, 4, 2 MiB
+  bytes = 5 * MiB;
+  bool refused = false;
+  try {
+    ragon::alloc_block(bytes, 5 * MiB, at_most_3);
+  } catch (const std::exception&) {
+    refused = true;
+  }
+  EXPECT(refused);
+  bytes = 3 * MiB + 4096;  // halving stops at the slice (3 MiB), not below it
+  calls = 0;
+  EXPECT(ragon::alloc_block(bytes, 3 * MiB, at_most_3) != nullptr);
+  EXPECT(bytes == 3 * MiB && calls == 2);
+}
+
 int main() {
   const fs::path root =
       fs::temp_directory_path() / ("ragon-safetensors-tests-" + std::to_string(std::random_device{}()));
@@ -229,6 +275,7 @@ int main() {
     named_file(root / "adapter");
     refusals(root / "refusals");
     file_reads(root / "reads");
+    load_blocks();
   } catch (const std::exception& e) {
     std::printf("FAIL unexpected exception: %s\n", e.what());
     ++failures;
