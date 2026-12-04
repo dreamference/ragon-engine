@@ -567,7 +567,7 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : opts_(opts) {
       }
       store_budget_ = size;
       kv_tree_ = std::make_unique<PrefixKvTree>(size, kv_book_ ? 0 : per_token, state, std::move(ops));
-      if (!kv_arena_) store_prefetch(state);  // the first state buffer ahead
+      if (!kv_arena_) store_prefetch(state);  // the first state buffers ahead
       std::fprintf(stderr, "prefix KV store: %zu MB of %d asked%s (%zu MB free %s, %zu kept free; %zu KB a token, %zu MB a state)\n",
                    size >> 20, mb, kv_arena_base_ ? "" : ", allocated as used", free_b >> 20, when, reserve >> 20,
                    per_token >> 10, state >> 20);
@@ -758,8 +758,8 @@ Engine::~Engine() {
   if (kv_amax_) dump_kv_calib();
   kv_tree_.reset();
   if (kv_arena_base_) gpu::device_free(kv_arena_base_);
-  if (store_next_.valid())
-    if (void* q = store_next_.get()) gpu::device_free(q);
+  for (std::future<void*>& f : store_ahead_)
+    if (void* q = f.get()) gpu::device_free(q);
   if (slot_next_.valid())
     if (void* q = slot_next_.get()) gpu::device_free(q);
   for (void* q : slot_blocks_) gpu::device_free(q);
@@ -1345,7 +1345,10 @@ void* Engine::store_buffer(size_t n) {
     spare.pop_back();
     return p;
   }
-  if (store_next_.valid() && store_next_n_ == n) p = store_next_.get();
+  if (!store_ahead_.empty() && store_ahead_n_ == n) {
+    p = store_ahead_.front().get();
+    store_ahead_.pop_front();
+  }
   if (!p && gpu::device_alloc(&p, n) != gpu::kSuccess) {
     gpu::last_error();
     return nullptr;  // the device is short: the store keeps what it has (the prompt is served, not stored)
@@ -1368,10 +1371,14 @@ std::future<void*> alloc_ahead(size_t n) {
 }
 }  // namespace
 
-// The next buffer is allocated ahead on a thread (within the budget, from the start on), so a state the store keeps
-// does not wait for an allocation on the request's path (~35 ms for 149 MB on win2-box).
+// The next buffers are allocated ahead on threads (kStoreAhead of them, within the budget, from the start on), so
+// the states a turn keeps do not wait for an allocation on the request's path (~35 ms for 149 MB on win2-box; a
+// cached second turn keeps two: one ahead made the second wait for the allocation just started).
 void Engine::store_prefetch(size_t n) {
-  if (!store_next_.valid() && store_bytes_ + n <= store_budget_) store_next_n_ = n, store_next_ = alloc_ahead(n);
+  if (!store_ahead_.empty() && store_ahead_n_ != n) return;
+  store_ahead_n_ = n;
+  while (store_ahead_.size() < kStoreAhead && store_bytes_ + (store_ahead_.size() + 1) * n <= store_budget_)
+    store_ahead_.push_back(alloc_ahead(n));
 }
 
 // A checkpoint slot's states in one block, carved per layer (256-byte aligned; written in full before it is read).

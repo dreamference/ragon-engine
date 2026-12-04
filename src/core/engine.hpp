@@ -17,6 +17,7 @@
 #include <initializer_list>
 #include <utility>
 #include <chrono>
+#include <deque>
 #include <exception>
 #include <future>
 #include <map>
@@ -1061,8 +1062,10 @@ class Engine {
   // Page pool: the store's state buffers, allocated on first need (store_buffer) and kept for reuse once released.
   std::map<size_t, std::vector<void*>> store_spare_;
   std::map<void*, size_t> store_size_of_;
-  size_t store_bytes_ = 0, store_budget_ = 0, store_next_n_ = 0;
-  std::future<void*> store_next_;  // the next state buffer, allocated ahead
+  size_t store_bytes_ = 0, store_budget_ = 0, store_ahead_n_ = 0;
+  // The next state buffers (kStoreAhead, within the budget), allocated ahead: a cached turn keeps two new states.
+  static constexpr size_t kStoreAhead = 2;
+  std::deque<std::future<void*>> store_ahead_;
   void* store_buffer(size_t n);
   void store_prefetch(size_t n);
   uint64_t kv_epoch_ = 0;
