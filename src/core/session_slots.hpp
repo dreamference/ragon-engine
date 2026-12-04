@@ -131,6 +131,50 @@ inline std::vector<ForkAdmit> fork_admit(const std::vector<ForkQuery>& q, int se
   return out;
 }
 
+// Where one queued request goes at this look of the scheduler, before its KV-page and LoRA checks: its slot (-1: it
+// waits), the session it forks (-1: none), whether the slot takes a new session, and whether protection was lifted.
+struct SlotPick {
+  int slot = -1;
+  int from = -1;
+  bool fresh = false;
+  bool lifted = false;
+};
+
+// The scheduler's slot plan for the queued requests `q`, in queue order (q[j].continues: the session it continues in
+// place, Engine::match_session; q[j].source: the idle session it could fork, -1 without fork admission), over `slots`
+// with `busy` the slots running requests hold. Sessions that a running request holds, a queued request continues or a
+// fork forks are pinned, so a new session never takes them. A request that continues a running request's session
+// waits for it (one request per session at a time); a new session's slot is new_session_slot's, never the slot the
+// request forks.
+inline std::vector<SlotPick> plan_slots(const std::vector<ForkQuery>& q, const std::vector<SlotState>& slots,
+                                        const std::vector<bool>& busy, double protect_s) {
+  const std::vector<ForkAdmit> admit = fork_admit(q, static_cast<int>(slots.size()));
+  std::vector<bool> pinned = busy;
+  for (size_t j = 0; j < q.size(); ++j) {
+    if (q[j].continues >= 0) pinned[q[j].continues] = true;
+    if (admit[j] == ForkAdmit::kFork) pinned[q[j].source] = true;
+  }
+  std::vector<SlotPick> out(q.size());
+  for (size_t j = 0; j < q.size(); ++j) {
+    if (admit[j] == ForkAdmit::kYield) continue;  // its session's forks start first
+    SlotPick& p = out[j];
+    p.from = admit[j] == ForkAdmit::kFork ? q[j].source : -1;
+    if (p.from < 0 && q[j].continues >= 0) {
+      if (!busy[q[j].continues]) p.slot = q[j].continues;
+      continue;
+    }
+    p.fresh = true;
+    std::vector<bool> ahead = busy;  // the running requests' sessions and those the requests ahead of this one continue
+    for (size_t k = 0; k < j; ++k) {
+      if (q[k].continues >= 0) ahead[q[k].continues] = true;
+      if (admit[k] == ForkAdmit::kFork) ahead[q[k].source] = true;
+    }
+    if (p.from >= 0) ahead[p.from] = true;  // never the slot it forks
+    p.slot = new_session_slot(slots, protect_s, q[j].waited_s, pinned, ahead, &p.lifted);
+  }
+  return out;
+}
+
 // How much of a session's history a prompt that resumes on that session's KV may read: their common prefix, but only
 // as far as a prefill wrote that KV (`prefilled`). A decode writes its output's KV through the rows path, whose sums
 // differ from a prefill's in the last bits, so a resume past that point answers differently from one whose source
