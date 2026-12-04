@@ -1379,6 +1379,200 @@ kernel void attn_flash2(device bfloat* qg [[buffer(0)]], device bfloat* kc [[buf
       o[(ulong)t * H * D + (kvh * G + r % G) * D + c] = t < a.T && s > 0.0f ? cO[i] / s : 0.0f;
     }
 }
+// attn_flash2w (prefill rows, LAY 0): attn_flash2 taking 128 keys an iteration as two of its 64-key blocks, A then B,
+// because the tensor units run a 64x128 QK^T and a K = 128 P V much faster than two 64-key ones (matmuls alone: 19 vs
+// 29 ms for 2048 rows at 32K keys on an M5 Max). QK^T is one 64x128 matmul: the thread holding (r, c) of block A holds
+// (r, c + 64) of block B, in its element groups g(k) = k/2*4 + k%2 and g(k) + 2 (measured with layout_probe's method).
+// When neither block moves a row's max, P of both goes through one K = 128 matmul with V; otherwise block A runs
+// attn_flash2's exchange and its own P V, and block B is tested again against the max after A. P, l and O are
+// attn_flash2's bit for bit (the kernel test compares them); P sits in one [64][128] buffer, so two barriers a
+// 128 keys, as attn_flash2 has one a 64. The block passes are macros: written as lambdas over the cooperative tensor
+// the kernel took x1.14 the time (no faster than attn_flash2_6, M5 Pro).
+#define F2W_FAST(CS, GO, J, COFF, XS, PS, NEED, FULL)                                                       \
+  _Pragma("unroll") for (uint k = 0; k < NG; ++k) {                                                    \
+    float x = -INFINITY;                                                                               \
+    float4 p4;                                                                                         \
+    _Pragma("unroll") for (uint e = 0; e < 4; ++e) {                                                   \
+      const uint i = 4 * ((k / 2) * 4 + k % 2 + (GO)) + e;                                             \
+      const float s = (FULL || (J) + cc[k] + e < nn[k]) ? CS[i] * M_LOG2E_F : -INFINITY;               \
+      CS[i] = s;                                                                                       \
+      x = max(x, s);                                                                                   \
+      p4[e] = m[k] == -INFINITY ? 0.0f : exp2(s - m[k]);                                               \
+    }                                                                                                  \
+    x = max(x, simd_shuffle_xor(x, 1));                                                                \
+    x = max(x, simd_shuffle_xor(x, 8));                                                                \
+    XS[k] = x;                                                                                         \
+    NEED = NEED || x > m[k] + TAU;                                                                     \
+    *(threadgroup bfloat4*)(sP + F2W_PADDR(rr[k], (COFF), cc[k])) = bfloat4(p4);                           \
+    PS[k] = p4[0] + p4[1] + p4[2] + p4[3];                                                             \
+  }
+#define F2W_SLOW(CS, GO, XS, COFF, TOK)                                                                     \
+  {                                                                                                    \
+    _Pragma("unroll") for (uint k = 0; k < NG; ++k) if (wr) smx[(cc[k] / 16) * BR + rr[k]] = XS[k];    \
+    threadgroup_barrier(mem_flags::mem_threadgroup);                                                   \
+    bool resc = false;                                                                                 \
+    _Pragma("unroll") for (uint k = 0; k < NG; ++k) {                                                  \
+      const uint r = rr[k];                                                                            \
+      float mx = smx[r];                                                                               \
+      _Pragma("unroll") for (uint c = 1; c < NCH; ++c) mx = max(mx, smx[c * BR + r]);                 \
+      float al = 1.0f;                                                                                 \
+      if (mx > m[k] + TAU) {                                                                           \
+        if (m[k] != -INFINITY) {                                                                       \
+          al = exp2(m[k] - mx);                                                                        \
+          resc = true;                                                                                 \
+        }                                                                                              \
+        m[k] = mx;                                                                                     \
+      }                                                                                                \
+      float4 p4;                                                                                       \
+      _Pragma("unroll") for (uint e = 0; e < 4; ++e) p4[e] = m[k] == -INFINITY ? 0.0f : exp2(CS[4 * ((k / 2) * 4 + k % 2 + (GO)) + e] - m[k]); \
+      *(threadgroup bfloat4*)(sP + F2W_PADDR(r, (COFF), cc[k])) = bfloat4(p4);                             \
+      l[k] = l[k] * al + (p4[0] + p4[1] + p4[2] + p4[3]);                                              \
+      if (wr && cc[k] / 16 == 0) sa[r] = al;                                                           \
+    }                                                                                                  \
+    if (resc) sflag = TOK;                                                                             \
+    threadgroup_barrier(mem_flags::mem_threadgroup);                                                   \
+    if (sflag == TOK) {                                                                                \
+      _Pragma("unroll") for (uint16_t i = 0; i < cO.get_capacity(); ++i)                              \
+        if (cO.is_valid_element(i)) cO[i] *= sa[cO.get_multidimensional_index(i)[1]];                  \
+    }                                                                                                  \
+  }
+#define F2W_PADDR(R, COFF, C) ((R) * W2 + (COFF) + (C))
+template <uint G>
+kernel void attn_flash2w(device bfloat* qg [[buffer(0)]], device bfloat* kc [[buffer(1)]],
+                        device bfloat* vc [[buffer(2)]], device float* o [[buffer(3)]],
+                        constant PrefAttnArgs& a [[buffer(4)]], constant uint& dbg [[buffer(5)]],
+                        constant uint2& sp [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  constexpr uint D = 256, BC = 64, W2 = 2 * BC, BR = 64, NSG = 8, NG = BR * BC / (32 * NSG * 4), NCH = BC / 16;
+  constexpr float TAU = 8.0f;
+  threadgroup bfloat sP[BR * W2];
+  threadgroup float smx[NCH * BR];
+  threadgroup float sa[BR];
+  threadgroup uint sflag, sneed[2], sre;
+  const uint kvh = tg.y, r0 = tg.x * BR, rows = a.Tp * G, kw = (a.H / G) * D;
+  auto tQ = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+      qg + (ulong)kvh * rows * D, dextents<int32_t, 2>(D, rows), array<int32_t, 2>{1, int(D)});
+  auto tK = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(kc + kvh * D, dextents<int32_t, 2>(D, a.kvp),
+                                                                       array<int32_t, 2>{1, int(kw)});
+  auto tV = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(vc + kvh * D, dextents<int32_t, 2>(D, a.kvp),
+                                                                       array<int32_t, 2>{1, int(kw)});
+  auto tPW = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>(sP, dextents<int32_t, 2>(W2, BR),
+                                                                             array<int32_t, 2>{1, int(W2)});
+  auto tPA = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>(sP, dextents<int32_t, 2>(BC, BR),
+                                                                             array<int32_t, 2>{1, int(W2)});
+  auto tPB = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>(sP + BC, dextents<int32_t, 2>(BC, BR),
+                                                                             array<int32_t, 2>{1, int(W2)});
+  constexpr auto d1 = matmul2d_descriptor(BR, W2, D, false, true, false);
+  constexpr auto d2 = matmul2d_descriptor(BR, D, BC, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+  constexpr auto d2w = matmul2d_descriptor(BR, D, W2, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<d1, execution_simdgroups<NSG>> op1;
+  matmul2d<d2, execution_simdgroups<NSG>> op2;
+  matmul2d<d2w, execution_simdgroups<NSG>> op2w;
+  auto mQ = tQ.slice(0, r0);
+  auto mK0 = tK.slice(0, 0);
+  auto mV0 = tV.slice(0, 0);
+  auto cO = op2.template get_destination_cooperative_tensor<decltype(tPA), decltype(mV0), float>();
+#pragma unroll
+  for (uint16_t i = 0; i < cO.get_capacity(); ++i)
+    if (cO.is_valid_element(i)) cO[i] = 0.0f;
+  auto cS = op1.template get_destination_cooperative_tensor<decltype(mQ), decltype(mK0), float>();
+  uint rr[NG], cc[NG], nn[NG];
+  float m[NG], l[NG], xa[NG], xb[NG], pa[NG], pb[NG];
+#pragma unroll
+  for (uint k = 0; k < NG; ++k) {
+    const auto ix = cS.get_multidimensional_index(uint16_t(4 * ((k / 2) * 4 + k % 2)));  // half A's group k
+    rr[k] = uint(ix[1]);
+    cc[k] = uint(ix[0]);
+    const uint t = (r0 + rr[k]) / G;
+    nn[k] = t < a.T ? a.pos0 + t + 1 : 0;
+    m[k] = -INFINITY;
+    l[k] = 0.0f;
+  }
+  const bool wr = (lane & 9) == 0;
+  if (tid == 0) sflag = sneed[0] = sneed[1] = sre = ~0u;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint tfirst = r0 / G;
+  const uint kend = tfirst < a.T ? a.pos0 + min((r0 + BR - 1) / G, a.T - 1) + 1 : 0;
+  const uint nmin = tfirst < a.T ? a.pos0 + tfirst + 1 : 0;
+  for (uint j0 = 0, it = 0; j0 < kend; j0 += W2, ++it) {
+    const bool two = j0 + BC < kend;  // attn_flash2 runs a block at j0 + 64 too
+    const uint tokA = 2 * it, tokB = 2 * it + 1;
+    auto mKA = tK.slice(0, j0);
+    auto mVA = tV.slice(0, j0);
+    auto mVB = tV.slice(0, j0 + BC);
+    op1.run(mQ, mKA, cS);  // both halves: the thread holding (r, c) of half A holds (r, c + 64) of half B
+    bool needA = false, needB = false;
+    F2W_FAST(cS, 0, j0, 0, xa, pa, needA, j0 + BC <= nmin)
+    if (two) { F2W_FAST(cS, 2, j0 + BC, BC, xb, pb, needB, j0 + W2 <= nmin) }
+    if (needA) sneed[0] = tokA;
+    if (needB) sneed[1] = tokB;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const bool slowA = sneed[0] == tokA, slowB = sneed[1] == tokB;
+    if (!slowA && !slowB) {
+#pragma unroll
+      for (uint k = 0; k < NG; ++k) {
+        l[k] = l[k] * 1.0f + pa[k];
+        if (two) l[k] = l[k] * 1.0f + pb[k];
+      }
+      if (two)
+        op2w.run(tPW, mVA, cO);
+      else
+        op2.run(tPA, mVA, cO);
+    } else {
+      if (slowA) F2W_SLOW(cS, 0, xa, 0, tokA)
+      else {
+#pragma unroll
+        for (uint k = 0; k < NG; ++k) l[k] = l[k] * 1.0f + pa[k];
+      }
+      op2.run(tPA, mVA, cO);
+      if (two) {
+        // half B against the max after half A: P_B again with the current m (the fast pass used the old one)
+        bool nb = false;
+#pragma unroll
+        for (uint k = 0; k < NG; ++k) {
+          nb = nb || xb[k] > m[k] + TAU;
+          float4 p4;
+#pragma unroll
+          for (uint e = 0; e < 4; ++e) p4[e] = m[k] == -INFINITY ? 0.0f : exp2(cS[4 * ((k / 2) * 4 + k % 2 + 2) + e] - m[k]);
+          *(threadgroup bfloat4*)(sP + F2W_PADDR(rr[k], BC, cc[k])) = bfloat4(p4);
+          pb[k] = p4[0] + p4[1] + p4[2] + p4[3];
+        }
+        if (nb) sre = tokB;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sre == tokB) F2W_SLOW(cS, 2, xb, BC, tokB)
+        else {
+#pragma unroll
+          for (uint k = 0; k < NG; ++k) l[k] = l[k] * 1.0f + pb[k];
+        }
+        op2.run(tPB, mVB, cO);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);  // every simdgroup is done with sP before the next fast pass
+  }
+#pragma unroll
+  for (uint k = 0; k < NG; ++k) {
+    float x = l[k];
+    x += simd_shuffle_xor(x, 1);
+    x += simd_shuffle_xor(x, 8);
+    if (wr) smx[(cc[k] / 16) * BR + rr[k]] = x;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint H = a.H;
+#pragma unroll
+  for (uint16_t i = 0; i < cO.get_capacity(); ++i)
+    if (cO.is_valid_element(i)) {
+      const auto ix = cO.get_multidimensional_index(i);
+      const uint rl = uint(ix[1]), r = r0 + rl, t = r / G, c = uint(ix[0]);
+      float s = 0.0f;
+#pragma unroll
+      for (uint q = 0; q < NCH; ++q) s += smx[q * BR + rl];
+      o[(ulong)t * H * D + (kvh * G + r % G) * D + c] = t < a.T && s > 0.0f ? cO[i] / s : 0.0f;
+    }
+}
+#undef F2W_FAST
+#undef F2W_SLOW
+#undef F2W_PADDR
+template [[host_name("attn_flash2_6w")]] kernel void attn_flash2w<6>(device bfloat*, device bfloat*, device bfloat*, device float*, constant PrefAttnArgs&, constant uint&, constant uint2&, uint2, uint, uint, uint);
 template [[host_name("attn_flash2_6")]] kernel void attn_flash2<6, 64, false, 0>(device bfloat*, device bfloat*, device bfloat*, device float*, constant PrefAttnArgs&, constant uint&, constant uint2&, uint2, uint, uint, uint);
 template [[host_name("attn_flash2_6s")]] kernel void attn_flash2<6, 64, true, 0>(device bfloat*, device bfloat*, device bfloat*, device float*, constant PrefAttnArgs&, constant uint&, constant uint2&, uint2, uint, uint, uint);
 template [[host_name("attn_flash2_6p")]] kernel void attn_flash2<6, 64, false, 1>(device bfloat*, device bfloat*, device bfloat*, device float*, constant PrefAttnArgs&, constant uint&, constant uint2&, uint2, uint, uint, uint);
@@ -2166,6 +2360,29 @@ kernel void layout_probe(device bfloat* qg [[buffer(0)]], device uint* out [[buf
     p[2] = uint(F.thread_elements()[0]);
     p[3] = uint(F.thread_elements()[1]);
   }
+}
+
+// layout_probe_w: the same map for attn_flash2w's 64x128 QK^T (bfloat 64x256 by 256x128, 8 simdgroups). out: [256][33]
+// (32 elements, then the capacity).
+kernel void layout_probe_w(device bfloat* qg [[buffer(0)]], device uint* out [[buffer(1)]],
+                           uint tid [[thread_index_in_threadgroup]]) {
+  constexpr uint D = 256, BR = 64, W2 = 128, NSG = 8;
+  auto tQ = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(qg, dextents<int32_t, 2>(D, BR), array<int32_t, 2>{1, int(D)});
+  auto tK = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(qg, dextents<int32_t, 2>(D, W2), array<int32_t, 2>{1, int(D)});
+  constexpr auto d1 = matmul2d_descriptor(BR, W2, D, false, true, false);
+  matmul2d<d1, execution_simdgroups<NSG>> op1;
+  auto mQ = tQ.slice(0, 0);
+  auto mK0 = tK.slice(0, 0);
+  auto cS = op1.template get_destination_cooperative_tensor<decltype(mQ), decltype(mK0), float>();
+  for (uint16_t i = 0; i < 32; ++i) {
+    uint v = ~0u;
+    if (i < cS.get_capacity() && cS.is_valid_element(i)) {
+      const auto ix = cS.get_multidimensional_index(i);
+      v = (uint(ix[1]) << 16) | uint(ix[0]);
+    }
+    out[tid * 33 + i] = v;
+  }
+  out[tid * 33 + 32] = uint(cS.get_capacity());
 }
 
 // Neural Engine slice: the post-norm rows [T][H] float -> half [H][S] channel-major (zero from row T); one thread per value.

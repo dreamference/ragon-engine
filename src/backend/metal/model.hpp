@@ -315,6 +315,7 @@ class Model {
   bool kv8_ = false;  // int8 KV cache option (RAGON_METAL_KV=int8)
   uint32_t flash_dbg_ = 0;  // flash timing probes (RAGON_METAL_FLASH_DBG, wrong results): skip 1 rescale, 2 PV, 4 softmax, 16 QK; 8 QK via registers
   int flash_lay_ = 0;  // the attn_flash2 variant this GPU's tile layout needs (probe_layouts): 0 Apple 9/10, 1 M2
+  bool flash_w_ = false;  // prefill rows through attn_flash2w (128 keys an iteration): layout 0 and probe_w128 (RAGON_METAL_FLASH_W=0: off)
   int attn_flash_ = 2;  // prefill attention (RAGON_METAL_ATTN_FLASH): 0 = S/P matmuls; 2 = flash2 (softmax in registers);
                         // 4, 8, 128, 192 = the first flash kernel
   View kdq_, vdq_;    // int8 KV: bfloat scratch of one layer's cache for the prefill matmuls
