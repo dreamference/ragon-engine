@@ -137,7 +137,7 @@ class Model {
                 const std::vector<uint32_t>* fixed = nullptr);
   // The context lookup (core/lookup.hpp, the CUDA engine's rule): when the history and the anchor end in a run of
   // at least kLookupMatch tokens that occurred before, the tokens that followed it there, at most kLookupMax
-  // (a verify of up to 15 rows costs about what 8 do with gemv16); otherwise none. At 32K on the M5 Pro the copy
+  // (a verify of up to 15 rows costs about what 8 do with gemv_tc); otherwise none. At 32K on the M5 Pro the copy
   // chain lifts the tokens a step from 5.2 to 6.9 offline, against the same greedy ids.
   static constexpr int kLookupMatch = 8, kLookupMax = 14;
   static std::vector<uint32_t> lookup(const std::vector<uint32_t>& history, uint32_t anchor);
@@ -287,13 +287,11 @@ class Model {
   int max_ctx_ = 0, C_ = 0, nchunk_max_ = 32, mm_min_ = 64;
   bool attn_gqa_ = true;
   int mq_nch_ = 32;  // verify attention key chunks (RAGON_METAL_MQ_NCH, 0: the decode kernel per row)
-  bool g8_ = true;  // the simdgroup-matrix GEMV for 2..8 rows (gemv8)
-  uint32_t g8_min_n_ = 0;  // gemv8 only for N at least this (RAGON_METAL_G8_MIN_N); smaller N take the row GEMV
-  View xp8_;
-  size_t xp8_cap_ = 0;
-  const void* xp8_buf_ = nullptr;  // what xp8_ holds: x's buffer, offset, K, T, ldx
-  size_t xp8_off_ = 0;
-  uint32_t xp8_k_ = 0, xp8_t_ = 0, xp8_ld_ = 0;
+  View xt_;  // x of a 2..16-row GEMV for gemv_tc: 16 half rows, k permuted per weight format (x_half_t)
+  size_t xt_cap_ = 0;
+  const void* xt_buf_ = nullptr;  // what xt_ holds: x's buffer, offset, K, T, ldx, weight format
+  size_t xt_off_ = 0;
+  uint32_t xt_k_ = 0, xt_t_ = 0, xt_ld_ = 0, xt_fmt_ = 0;
   bool mm_old_ = false;  // RAGON_METAL_MM_OLD=1: the lane 2 prefill matmul (64x64 tiles, separate store pass)
   const void* xh_buf_ = nullptr;  // what xh_ holds: x's buffer, offset, K, T, ldx
   size_t xh_off_ = 0;

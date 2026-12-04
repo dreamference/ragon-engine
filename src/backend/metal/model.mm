@@ -293,11 +293,9 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk) {
   xn_ = q.alloc(C * hidden_ * 4);
   fxw_ = q.alloc(hidden_ * 4);
   fpart_ = q.alloc(hidden_ / 8 * 4);
-  g8_ = !std::getenv("RAGON_METAL_G8_OFF");
-  if (const char* v = std::getenv("RAGON_METAL_G8_MIN_N")) g8_min_n_ = uint32_t(std::atoi(v));
   if (const char* v = std::getenv("RAGON_METAL_MQ_NCH")) mq_nch_ = std::max(0, std::atoi(v));
-  xp8_cap_ = size_t(std::max({hidden_, ffn_, H_ * D_, 8192})) * 32;  // two 8-row tiles (gemv16)
-  xp8_ = q.alloc(xp8_cap_);
+  xt_cap_ = size_t(std::max({hidden_, ffn_, H_ * D_, 8192})) * 32;  // 16 half rows
+  xt_ = q.alloc(xt_cap_);
   tree_ = q.alloc(sizeof(TreeDesc));
   qkv_ = q.alloc(C * std::max(conv_w, size_t(H_) * 2 * D_) * 4);
   zb_ = q.alloc(C * Hv_ * Dv_ * 4);
@@ -493,30 +491,29 @@ void Model::gemv(const Lin& l, View x, View y, int T, int ldx, int ldy, bool add
     e = pm_sync(e, 3);
     return;
   }
-  if (g8_ && T >= 2 && T <= 16 && (l.fmt == Lin::kNvfp4 || l.fmt == Lin::kQ4) && l.K % 256 == 0 && l.N >= g8_min_n_ &&
-      size_t(l.K) * 32 <= xp8_cap_) {
-    // the verify rows: x packed as half pairs, then the simdgroup-matrix GEMV (gemv8 in kernels.metal); 9..16 rows
-    // take gemv16, which reads the weights once for both 8-row tiles
-    const bool have = xp8_buf_ == (__bridge const void*)x.buf && xp8_off_ == x.off && xp8_k_ == l.K &&
-                      xp8_t_ == uint32_t(T) && xp8_ld_ == uint32_t(ldx) && reuse_x;
+  if (T >= 2 && T <= 16 && (l.fmt == Lin::kNvfp4 || l.fmt == Lin::kQ4) && l.K % 64 == 0 &&
+      size_t(l.K) * 32 <= xt_cap_) {
+    // the verify rows: x as 16 half rows with k permuted, then the matrix-unit GEMV (gemv_tc in kernels.metal)
+    const bool have = xt_buf_ == (__bridge const void*)x.buf && xt_off_ == x.off && xt_k_ == l.K &&
+                      xt_t_ == uint32_t(T) && xt_ld_ == uint32_t(ldx) && xt_fmt_ == uint32_t(l.fmt) && reuse_x;
     if (!have) {
       const uint32_t pa[4] = {l.K, uint32_t(T), uint32_t(ldx), 0};
-      [e setComputePipelineState:q_->pipe("x_pack8")];
-      bind(e, {x, xp8_});
+      [e setComputePipelineState:q_->pipe(l.fmt == Lin::kQ4 ? "x_half_t_q4" : "x_half_t_nvfp4")];
+      bind(e, {x, xt_});
       [e setBytes:pa length:16 atIndex:2];
-      [q_->pre(e) dispatchThreads:MTLSizeMake(l.K, T > 8 ? 8 : 4, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-      xp8_buf_ = (__bridge const void*)x.buf;
-      xp8_off_ = x.off;
-      xp8_k_ = l.K;
-      xp8_t_ = uint32_t(T);
-      xp8_ld_ = uint32_t(ldx);
+      [q_->pre(e) dispatchThreads:MTLSizeMake(l.K, 16, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      xt_buf_ = (__bridge const void*)x.buf;
+      xt_off_ = x.off;
+      xt_k_ = l.K;
+      xt_t_ = uint32_t(T);
+      xt_ld_ = uint32_t(ldx);
+      xt_fmt_ = uint32_t(l.fmt);
     }
     GemvArgs a{l.N, l.K, uint32_t(ldx), uint32_t(ldy), uint32_t(T), l.scale, add ? 1u : 0u, eps_, 0};
-    [e setComputePipelineState:q_->pipe(l.fmt == Lin::kQ4 ? (T > 8 ? "gemv16_q4" : "gemv8_q4")
-                                                           : (T > 8 ? "gemv16_nvfp4" : "gemv8_nvfp4"))];
-    bind(e, {xp8_, l.w, l.sc, y});
+    [e setComputePipelineState:q_->pipe(l.fmt == Lin::kQ4 ? "gemv_tc_q4" : "gemv_tc_nvfp4")];
+    bind(e, {xt_, l.w, l.sc, y});
     bind_args(e, 4, a);
-    [q_->pre(e) dispatchThreadgroups:MTLSizeMake((l.N + 63) / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [q_->pre(e) dispatchThreadgroups:MTLSizeMake((l.N + 15) / 16, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     return;
   }
   const char* k = l.fmt == Lin::kNvfp4 ? "gemv_nvfp4"
@@ -1204,10 +1201,10 @@ void Model::draft_load(const std::string& dir) {
       vbeta_[i] = q_->alloc(B * Hv_ * 4);
     }
   const size_t need = size_t(std::max({dI_, dH_, dHq_ * 128})) * 32;
-  if (need > xp8_cap_) {
-    xp8_cap_ = need;
-    xp8_ = q_->alloc(xp8_cap_);
-    xp8_buf_ = nullptr;
+  if (need > xt_cap_) {
+    xt_cap_ = need;
+    xt_ = q_->alloc(xt_cap_);
+    xt_buf_ = nullptr;
   }
   std::fprintf(stderr, "metal drafter: %d layers, block %d, window %d, %d target features, %.2f GB mapped\n", nl,
                dblock_, dwin_, nfeat_, dck_.mapped_bytes() / 1e9);
@@ -1352,20 +1349,20 @@ void Model::sh_head(int E) {
   bind(e, {sh_keys_, sh_mask_, sh_state_, sh_counts_, sh_rows_, sh_nrows_});
   bind_args(e, 6, a);
   [q_->pre(e) dispatchThreadgroups:MTLSizeMake(ntg, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
-  // the selected rows' exact logits: gemv8 over the gathered head rows (the full head's arithmetic per row)
+  // the selected rows' exact logits: gemv_tc over the gathered head rows (the full head's arithmetic per row)
   const uint32_t pa[4] = {uint32_t(dH_), uint32_t(E), uint32_t(dH_), 0};
-  [e setComputePipelineState:q_->pipe("x_pack8")];
-  bind(e, {dh_, xp8_});
+  [e setComputePipelineState:q_->pipe(head_.fmt == Lin::kQ4 ? "x_half_t_q4" : "x_half_t_nvfp4")];
+  bind(e, {dh_, xt_});
   [e setBytes:pa length:16 atIndex:2];
-  [q_->pre(e) dispatchThreads:MTLSizeMake(dH_, 4, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-  xp8_buf_ = nullptr;
+  [q_->pre(e) dispatchThreads:MTLSizeMake(dH_, 16, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  xt_buf_ = nullptr;
   GemvArgs g{uint32_t(sh_cap_), head_.K, uint32_t(dH_), uint32_t(sh_cap_), uint32_t(E), head_.scale, 0u, eps_, 0};
-  [e setComputePipelineState:q_->pipe(head_.fmt == Lin::kQ4 ? "gemv8g_q4" : "gemv8g_nvfp4")];
-  bind(e, {xp8_, head_.w, head_.sc, logits_});
+  [e setComputePipelineState:q_->pipe(head_.fmt == Lin::kQ4 ? "gemv_tcg_q4" : "gemv_tcg_nvfp4")];
+  bind(e, {xt_, head_.w, head_.sc, logits_});
   bind_args(e, 4, g);
   [e setBuffer:sh_rows_.buf offset:sh_rows_.off atIndex:5];
   [e setBuffer:sh_nrows_.buf offset:sh_nrows_.off atIndex:6];
-  [q_->pre(e) dispatchThreadgroups:MTLSizeMake((sh_cap_ + 63) / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  [q_->pre(e) dispatchThreadgroups:MTLSizeMake((sh_cap_ + 15) / 16, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 
 void Model::capture(int T, int pos0, size_t layer) {

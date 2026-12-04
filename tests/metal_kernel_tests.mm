@@ -1,5 +1,5 @@
-// The quick check of the Metal verify kernels, without model weights (random inputs, a few seconds): gemv16 against
-// gemv8, and each tree kernel against the chain kernel run on every row's root-to-row path, which is the rule a tree
+// The quick check of the Metal verify kernels, without model weights (random inputs, a few seconds): the matrix-unit
+// GEMV against a reference, and each tree kernel against the chain kernel run on every row's root-to-row path, which is the rule a tree
 // verify stands on (a row's result is the chain's for its path, so the accepted path is the target's greedy text).
 // Bit-identical except the attention of rows off the chain, whose key chunks differ from the path chain's.
 // Exit status 0 when every check passes.
@@ -83,49 +83,101 @@ std::vector<int> path_of(const DraftTree& t, int r) {
   return p;
 }
 
-void test_gemv16(Queue& q) {
-  const uint32_t N = 192, K = 512;
-  for (int fmt = 0; fmt < 2; ++fmt) {
-    std::uniform_int_distribution<int> byte(0, 255), sbyte(0x30, 0x38);
-    std::vector<uint8_t> w(size_t(N) * K / 2), sc(fmt == 0 ? size_t(N) * K / 16 : size_t(N) * (K / 64) * 4);
-    for (uint8_t& b : w) b = uint8_t(byte(rng));
-    if (fmt == 0) {
-      for (uint8_t& b : sc) b = uint8_t(sbyte(rng));
-    } else {  // Q4: a half2 (scale, bias) per 64 values
-      std::vector<float> f = randv(sc.size() / 2, 0.01f, 0.1f);
-      for (size_t i = 0; i < f.size(); ++i) {
-        const __fp16 h = __fp16(f[i]);
-        std::memcpy(&sc[i * 2], &h, 2);
+float half_bits(uint16_t h) {
+  __fp16 f;
+  std::memcpy(&f, &h, 2);
+  return float(f);
+}
+
+// gemv_tc (the verify GEMV on the matrix units) against a double-precision reference that decodes the weights as
+// the kernel does: within 1e-3 of the largest output. Also: a row's output does not depend on the other rows (the
+// tree and chain verify of a token agree), and the sparse head's gathered columns equal the full GEMV's bit for bit.
+void test_gemv_tc(Queue& q) {
+  for (const uint32_t K : {512u, 5120u})
+    for (int fmt = 0; fmt < 2; ++fmt) {
+      const uint32_t N = 200;  // not a multiple of the 16-column tile
+      std::uniform_int_distribution<int> byte(0, 255), sbyte(0x30, 0x38);
+      std::vector<uint8_t> w(size_t(N) * K / 2), sc(fmt == 0 ? size_t(N) * K / 16 : size_t(N) * (K / 64) * 4);
+      for (uint8_t& b : w) b = uint8_t(byte(rng));
+      if (fmt == 0) {
+        for (uint8_t& b : sc) b = uint8_t(sbyte(rng));
+      } else {  // Q4: a half2 (scale, bias) per 64 values
+        const std::vector<float> f = randv(sc.size() / 2, 0.01f, 0.1f);
+        for (size_t i = 0; i < f.size(); ++i) {
+          const __fp16 h = __fp16(f[i]);
+          std::memcpy(&sc[i * 2], &h, 2);
+        }
       }
-    }
-    const View wv = upload(q, w), sv = upload(q, sc);
-    for (int T : {9, 12, 16}) {
-      const std::vector<float> x = randv(size_t(T) * K);
-      const View xv = upload(q, x), xp = q.alloc(size_t(K) * 32 * 4);
-      auto run = [&](View xin, int rows, bool g16) {
-        const View y = q.alloc(size_t(rows) * N * 4);
-        id<MTLComputeCommandEncoder> e = q.encoder();
-        const uint32_t pa[4] = {K, uint32_t(rows), K, 0};
-        [e setComputePipelineState:q.pipe("x_pack8")];
-        bind(e, {xin, xp});
-        [e setBytes:pa length:16 atIndex:2];
-        [q.pre(e) dispatchThreads:MTLSizeMake(K, rows > 8 ? 8 : 4, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        const GemvArgs a{N, K, K, N, uint32_t(rows), 1.0f, 0, 0, 0};
-        [e setComputePipelineState:q.pipe(fmt == 0 ? (g16 ? "gemv16_nvfp4" : "gemv8_nvfp4")
-                                                  : (g16 ? "gemv16_q4" : "gemv8_q4"))];
-        bind(e, {xp, wv, sv, y});
-        bind_args(e, 4, a);
-        [q.pre(e) dispatchThreadgroups:MTLSizeMake(N / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        q.sync();
-        return std::vector<float>(y.host<float>(), y.host<float>() + size_t(rows) * N);
+      auto weight = [&](uint32_t n, uint32_t k) -> double {
+        if (fmt == 0) {
+          const uint32_t nib = (w[(size_t(n) * K + k) / 2] >> (4 * (k & 1))) & 15u, sb = sc[(size_t(n) * K + k) / 16];
+          const float v = half_bits(uint16_t(((nib & 7u) << 9) | ((nib & 8u) << 12))) * 16384.0f;
+          return double(v) * half_bits(uint16_t(((sb & 0x7Fu) << 7) | ((sb & 0x80u) << 8))) * 256.0;
+        }
+        uint32_t word;
+        std::memcpy(&word, &w[size_t(n) * K / 2 + (k / 8) * 4], 4);
+        const uint32_t j = (k % 8) / 2, q4 = (word >> ((k & 1) ? 16 + 4 * j : 4 * j)) & 15u;
+        uint16_t sh[2];
+        std::memcpy(sh, &sc[(size_t(n) * (K / 64) + k / 64) * 4], 4);
+        return double(__fp16(float(q4) * half_bits(sh[0]) + half_bits(sh[1])));
       };
-      const std::vector<float> y16 = run(xv, T, true), lo = run(xv, 8, false),
-                               hi = run(xv.at(size_t(8) * K * 4), T - 8, false);
-      const std::string tag = std::string(fmt == 0 ? "nvfp4" : "q4") + " T=" + std::to_string(T);
-      expect(same(y16.data(), lo.data(), size_t(8) * N), "gemv16 rows 0-7 == gemv8, " + tag);
-      expect(same(y16.data() + size_t(8) * N, hi.data(), size_t(T - 8) * N), "gemv16 rows 8+ == gemv8, " + tag);
+      const View wv = upload(q, w), sv = upload(q, sc), xt = q.alloc(size_t(16) * K * 2);
+      auto run = [&](const std::vector<float>& x, int T, uint32_t ncols, const View* gather) {
+        const View xv = upload(q, x), y = q.alloc(size_t(T) * ncols * 4);
+        id<MTLComputeCommandEncoder> e = q.encoder();
+        const uint32_t pa[4] = {K, uint32_t(T), K, 0};
+        [e setComputePipelineState:q.pipe(fmt == 0 ? "x_half_t_nvfp4" : "x_half_t_q4")];
+        bind(e, {xv, xt});
+        [e setBytes:pa length:16 atIndex:2];
+        [q.pre(e) dispatchThreads:MTLSizeMake(K, 16, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        const GemvArgs a{ncols, K, K, ncols, uint32_t(T), 1.0f, 0, 0, 0};
+        const char* k = gather ? (fmt == 0 ? "gemv_tcg_nvfp4" : "gemv_tcg_q4") : (fmt == 0 ? "gemv_tc_nvfp4" : "gemv_tc_q4");
+        [e setComputePipelineState:q.pipe(k)];
+        bind(e, {xt, wv, sv, y});
+        bind_args(e, 4, a);
+        if (gather) {
+          [e setBuffer:gather[0].buf offset:gather[0].off atIndex:5];
+          [e setBuffer:gather[1].buf offset:gather[1].off atIndex:6];
+        }
+        [q.pre(e) dispatchThreadgroups:MTLSizeMake((ncols + 15) / 16, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        q.sync();
+        return std::vector<float>(y.host<float>(), y.host<float>() + size_t(T) * ncols);
+      };
+      const std::string tag = std::string(fmt == 0 ? "nvfp4" : "q4") + " K=" + std::to_string(K);
+      const std::vector<float> x16 = randv(size_t(16) * K);
+      std::vector<float> y16;
+      for (int T : {2, 9, 16}) {
+        const std::vector<float> x(x16.begin(), x16.begin() + size_t(T) * K), y = run(x, T, N, nullptr);
+        double d = 0, mx = 0;
+        for (int r = 0; r < T; ++r)
+          for (uint32_t n = 0; n < N; ++n) {
+            double ref = 0;
+            for (uint32_t k = 0; k < K; ++k) ref += weight(n, k) * double(__fp16(x[size_t(r) * K + k]));
+            d = std::max(d, std::fabs(ref - double(y[size_t(r) * N + n])));
+            mx = std::max(mx, std::fabs(ref));
+          }
+        std::printf("     gemv_tc %s T=%d: largest difference %.3g of %.3g\n", tag.c_str(), T, d, mx);
+        expect(d <= 1e-3 * mx, "gemv_tc == reference within 1e-3 of the largest output, " + tag + " T=" + std::to_string(T));
+        if (T == 16) y16 = y;
+      }
+      std::vector<float> x2(x16.begin() + size_t(13) * K, x16.begin() + size_t(14) * K);  // rows 13, 0 of the 16
+      x2.insert(x2.end(), x16.begin(), x16.begin() + K);
+      const std::vector<float> y2 = run(x2, 2, N, nullptr);
+      expect(same(y2.data(), y16.data() + size_t(13) * N, N) && same(y2.data() + N, y16.data(), N),
+             "gemv_tc rows do not depend on the other rows, " + tag);
+      const uint32_t cap = 64, nr = 50;  // the sparse head: 50 of 64 columns selected
+      std::vector<uint32_t> gr(cap, 0), gn{nr};
+      for (uint32_t j = 0; j < nr; ++j) gr[j] = N - 1 - 3 * j;
+      const View gv[2] = {upload(q, gr), upload(q, gn)};
+      const std::vector<float> yg = run(x16, 16, cap, gv);
+      bool ok = true;
+      for (int r = 0; r < 16; ++r)
+        for (uint32_t j = 0; j < cap; ++j) {
+          const float v = yg[size_t(r) * cap + j];
+          ok = ok && (j < nr ? std::memcmp(&v, &y16[size_t(r) * N + gr[j]], 4) == 0 : v == -INFINITY);
+        }
+      expect(ok, "gemv_tcg columns == gemv_tc columns bit for bit, -inf past the selection, " + tag);
     }
-  }
 }
 
 void test_rope(Queue& q, const DraftTree& t, const View& tdv) {
@@ -328,7 +380,7 @@ int main() {
     const DraftTree t = test_tree();
     const View tdv = q.alloc(sizeof(TreeDesc));
     expect(tree_desc(t, *tdv.host<TreeDesc>()), "the test tree fits the descriptor");
-    test_gemv16(q);
+    test_gemv_tc(q);
     test_rope(q, t, tdv);
     test_gdn(q, t, tdv);
     test_attention(q, t, tdv);
