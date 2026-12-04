@@ -53,7 +53,30 @@ DraftConfig DraftConfig::from_file(const std::string& path) {
   return c;
 }
 
-DraftModel::DraftModel(const std::string& dir, bool nvfp4_copies) {
+DraftRoundings round_drafter(const std::string& dir, bool nvfp4_copies) {
+  DraftRoundings out;
+  if (!nvfp4_copies) return out;
+  const DraftConfig cfg = DraftConfig::from_file(dir + "/config.json");
+  const Checkpoint ck(dir);
+  std::vector<std::string> names = {"fc.weight"};
+  for (int i = 0; i < cfg.layers; ++i) {
+    const std::string p = "layers." + std::to_string(i) + ".";
+    names.push_back(p + "attention_conv.kernel_projection.weight");
+    names.push_back(p + "mlp_conv.kernel_projection.weight");
+  }
+  std::vector<uint8_t> host;
+  for (const std::string& name : names) {
+    const TensorView& t = ck.get(name);
+    if (t.dtype != "BF16" || t.shape.size() != 2) throw std::runtime_error(name + ": not a BF16 matrix");
+    host.resize(t.bytes);
+    t.read(0, t.bytes, host.data());  // from the file, as the uploads read (no page of the mapping is touched)
+    out[name] = quantize_nvfp4(reinterpret_cast<const gpu::bf16*>(host.data()), static_cast<int>(t.shape[0]),
+                               static_cast<int>(t.shape[1]));
+  }
+  return out;
+}
+
+DraftModel::DraftModel(const std::string& dir, bool nvfp4_copies, DraftRoundings rounded) {
   cfg_ = DraftConfig::from_file(dir + "/config.json");
   Checkpoint ck(dir);
   auto up = std::make_unique<Uploader>(allocations_);
@@ -61,8 +84,7 @@ DraftModel::DraftModel(const std::string& dir, bool nvfp4_copies) {
     const TensorView& t = ck.get(name);
     if (t.dtype != dtype) throw std::runtime_error(name + " is " + t.dtype + ", expected " + dtype);
     void* p = up->alloc(t.bytes);
-    loadprof::touch(t.data, t.bytes);
-    up->put(p, t.data, t.bytes);
+    up->put(p, t);
     loadprof::record(name, p, t.bytes);
     bytes_ += t.bytes;
     return p;
@@ -100,11 +122,9 @@ DraftModel::DraftModel(const std::string& dir, bool nvfp4_copies) {
     Fp4Weight w;
     w.N = static_cast<int>(t.shape[0]);
     w.K = static_cast<int>(t.shape[1]);
-    Nvfp4Host q;
-    {
-      loadprof::Timer tm(loadprof::split().host);
-      q = quantize_nvfp4(reinterpret_cast<const gpu::bf16*>(t.data), w.N, w.K);
-    }
+    const auto it = rounded.find(name);
+    if (it == rounded.end()) throw std::runtime_error(name + ": no NVFP4 rounding (round_drafter)");
+    const Nvfp4Host& q = it->second;
     TensorView v, sc;
     v.dtype = "U8", v.shape = {w.N, w.K / 2}, v.data = q.values.data(), v.bytes = q.values.size();
     sc.dtype = "F8_E4M3", sc.shape = {w.N, w.K / 16}, sc.data = q.scales.data(), sc.bytes = q.scales.size();

@@ -94,8 +94,7 @@ ModelConfig ModelConfig::from_file(const std::string& path) {
 Model::Model(const std::string& dir) : dir_(dir) {
   loadprof::stamp("model start");
   cfg_ = ModelConfig::from_file(dir + "/config.json");
-  auto ckp = std::make_unique<Checkpoint>(dir);
-  const Checkpoint& ck = *ckp;
+  const Checkpoint ck(dir);
   loadprof::stamp("checkpoint open");
   up_ = std::make_unique<Uploader>(allocations_);
   loadprof::stamp("uploader");
@@ -148,7 +147,6 @@ Model::Model(const std::string& dir) : dir_(dir) {
   loadprof::stamp("layers rest");
   up_.reset();  // waits for the last copies and repacks
   loadprof::stamp("uploader end");
-  release_ = std::thread([c = std::move(ckp)]() mutable { c.reset(); });
   loadprof::print_split("model");
   if (nv)
     std::fprintf(stderr, "checkpoint: %d of %d mixer projections in NVFP4 (%d scale-coded), %.2f GB on the device\n",
@@ -156,22 +154,27 @@ Model::Model(const std::string& dir) : dir_(dir) {
 }
 
 Model::~Model() {
-  if (release_.joinable()) release_.join();
   for (void* p : allocations_) gpu::device_free(p);
 }
 
 const void* Model::upload(const Checkpoint& ck, const std::string& name, const std::string& dtype) {
   const TensorView& t = ck.get(name);
   if (t.dtype != dtype) throw std::runtime_error(name + " is " + t.dtype + ", expected " + dtype);
-  return put_host(name, t.data, t.bytes);
+  return put(name, t);
 }
 
 const void* Model::put_host(const std::string& label, const void* host, size_t bytes) {
-  void* d = up_->alloc(bytes);
-  loadprof::touch(host, bytes);
-  up_->put(d, host, bytes);
-  loadprof::record(label, d, bytes);
-  bytes_ += bytes;
+  TensorView v;
+  v.data = static_cast<const uint8_t*>(host);
+  v.bytes = bytes;
+  return put(label, v);
+}
+
+const void* Model::put(const std::string& label, const TensorView& src) {
+  void* d = up_->alloc(src.bytes);
+  up_->put(d, src);
+  loadprof::record(label, d, src.bytes);
+  bytes_ += src.bytes;
   return d;
 }
 
@@ -198,7 +201,7 @@ Uploader::Uploader(std::vector<void*>& owned) : owned_(owned) {
   block_ = env_size("RAGON_LOAD_BLOCK_MB", 1024) << 20;
   staging_ = std::max<size_t>(env_size("RAGON_LOAD_STAGING_MB", 64), 1) << 20;
   const size_t n = std::clamp<size_t>(env_size("RAGON_LOAD_STAGING_N", 4), 1, 16);
-  threads_ = static_cast<int>(std::clamp<size_t>(env_size("RAGON_LOAD_THREADS", 4), 1, 32));
+  threads_ = static_cast<int>(std::clamp<size_t>(env_size("RAGON_LOAD_THREADS", 4), 1, MappedFile::kLanes));
   check(gpu::stream_create(&stream_, gpu::kStreamNonBlocking), "load stream");
   for (size_t i = 0; i < n; ++i) {
     void* p = nullptr;
@@ -255,8 +258,15 @@ void* Uploader::alloc(size_t bytes) {
 }
 
 void Uploader::put(void* dst, const void* src, size_t bytes) {
-  const uint8_t* s = static_cast<const uint8_t*>(src);
+  TensorView v;
+  v.data = static_cast<const uint8_t*>(src);
+  v.bytes = bytes;
+  put(dst, v);
+}
+
+void Uploader::put(void* dst, const TensorView& src) {
   uint8_t* d = static_cast<uint8_t*>(dst);
+  const size_t bytes = src.bytes;
   for (size_t off = 0; off < bytes; off += staging_) {
     const size_t n = std::min(staging_, bytes - off);
     const int i = next_;
@@ -267,20 +277,35 @@ void Uploader::put(void* dst, const void* src, size_t bytes) {
     }
     uint8_t* p = static_cast<uint8_t*>(pinned_[i]);
     {
-      // The host side of the copy: the mapped file's pages are faulted in here, on a few threads.
+      // The host side of the copy: a checkpoint tensor is read from its file straight into the pinned buffer, a part
+      // per thread, each thread through a file handle of its own.
       loadprof::Timer tm(loadprof::split().read, "stage", n);
       const int t = n >= (size_t(4) << 20) ? threads_ : 1;
       if (t == 1) {
-        std::memcpy(p, s + off, n);
+        src.read(off, n, p, 0);
       } else {
         std::vector<std::thread> ts;
+        std::vector<std::exception_ptr> err(t);
         const size_t part = align_up((n + t - 1) / t, 4096);
         for (int k = 1; k < t; ++k) {
           const size_t a = std::min(n, part * k), b = std::min(n, part * (k + 1));
-          if (a < b) ts.emplace_back([=] { std::memcpy(p + a, s + off + a, b - a); });
+          if (a < b)
+            ts.emplace_back([=, &src, &err] {
+              try {
+                src.read(off + a, b - a, p + a, k);
+              } catch (...) {
+                err[k] = std::current_exception();
+              }
+            });
         }
-        std::memcpy(p, s + off, std::min(n, part));
+        try {
+          src.read(off, std::min(n, part), p, 0);
+        } catch (...) {
+          err[0] = std::current_exception();
+        }
         for (std::thread& th : ts) th.join();
+        for (const std::exception_ptr& e : err)
+          if (e) std::rethrow_exception(e);
       }
     }
     loadprof::Timer tm(loadprof::split().h2d, "h2d enqueue", n);
@@ -308,13 +333,11 @@ const uint8_t* upload_tiled(Uploader& up, const TensorView& values, const Tensor
   const size_t tiled = scales ? kernels::tiled_bytes_nvfp4(N, K) : kernels::tiled_bytes_fp8(N, K);
   uint8_t* out = static_cast<uint8_t*>(up.alloc(tiled));
   uint8_t* v = up.scratch(0, values.bytes);
-  loadprof::touch(values.data, values.bytes);
-  up.put(v, values.data, values.bytes);
+  up.put(v, values);
   uint8_t* sc = nullptr;
   if (scales) {
     sc = up.scratch(1, scales->bytes);
-    loadprof::touch(scales->data, scales->bytes);
-    up.put(sc, scales->data, scales->bytes);
+    up.put(sc, *scales);
   }
   {
     loadprof::Timer tm(loadprof::split().repack, "retile enqueue");
@@ -351,10 +374,8 @@ Fp4Upload upload_nvfp4(Uploader& up, const TensorView& values, const TensorView&
   uint8_t* blob = static_cast<uint8_t*>(up.alloc(nblob));
   uint8_t* raw = static_cast<uint8_t*>(up.alloc(scales.bytes));
   uint8_t* tab = static_cast<uint8_t*>(up.alloc(kernels::kScaleCodes));
-  loadprof::touch(values.data, values.bytes);
-  up.put(v, values.data, values.bytes);
-  loadprof::touch(scales.data, scales.bytes);
-  up.put(sc, scales.data, scales.bytes);
+  up.put(v, values);
+  up.put(sc, scales);
   up.put(map, code_of, 256);
   up.put(tab, table, kernels::kScaleCodes);
   {
