@@ -2,19 +2,27 @@
 // wants KV pages, as arithmetic on page counts, so the policy is tested on the host (tests/kv_pool_tests.cpp) apart
 // from the engine and the HTTP server.
 //
-//  1. Admission: a request's prompt pages plus two of growth (Engine::kv_admit_need) are taken when it is admitted; a
-//     request that does not fit waits in the queue (never refused for it: HTTP 503 stays the host-memory rule).
+//  1. Admission: a request's prompt pages plus two of growth (Engine::kv_admit_need) are taken when it is admitted, and
+//     only while the running requests' reserve stays free besides (their next 512 tokens each, ragon-serve's
+//     run_reserve); a request that does not fit waits in the queue, and one behind it goes ahead only when its own
+//     admission adds at most kOvertakePages pages (a follow-up's append, a conversation up to 64K tokens), so a long
+//     prompt waits for no later long prompt.
+//     A prompt the whole pool could never hold is refused at once with the reason (HTTP 400,
+//     context_length_exceeded); HTTP 503 stays the host-memory rule.
 //  2. Reclaim, cheapest first: the prefix KV store's entries, then idle sessions, least recently used first, the
 //     pool's need overriding --session-protect-seconds; an admission's own source (the store entries and the session
 //     it resumes from) last, and only when the rest is not enough (kv_reclaim). P4c: pages are shared (between
 //     sessions, and with the store), so what evicting frees is counted jointly (a page goes when its last holder
 //     does) and the unit's need is planned again after each eviction. Nothing is evicted unless that makes enough
 //     pages, except for an admission while nothing runs, whose prompt always fits once everything else is gone.
-//  3. Decode growth: a running request's step that needs a page waits while the others run.
+//  3. Decode growth: a running request's step that needs a page takes it from the reserve rule 1 keeps; past its
+//     reserve it waits while the others run.
 //  4. The last resort: when every running request waits for a page and nothing is pending or reclaimable, the request
-//     admitted last ends as if it had reached the context limit (finish_reason "length") and its pages are freed.
+//     admitted last is stopped with an error that says why (code kv_pool_exhausted; a stream ends with finish_reason
+//     "error", never a silent "length") and its pages are freed.
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <functional>
 #include <vector>
@@ -40,6 +48,22 @@ inline KvVerdict kv_verdict(int need, const KvPoolView& v) {
   if (need <= v.free + v.pending) return KvVerdict::Retire;
   if (need <= v.free + v.pending + v.idle) return KvVerdict::Reclaim;
   return KvVerdict::Wait;
+}
+
+// The running requests' reserve (rule 1): a running request keeps room for its next kRunReserveTokens of output (fewer
+// when its limit is nearer) and one verify block; an admission is planned as its own need plus the pages the running
+// requests still have to map for that. 512 tokens: 8 pages a request, 64 of the default 8,192-page pool at --batch 8.
+inline constexpr int kRunReserveTokens = 512;
+// Rule 1: while a queued job waits for pages, a job behind it is admitted only when its admission adds at most this
+// many pages (65,536 tokens: a follow-up's append, or a conversation of up to 64K tokens read again), so a long
+// prompt is not overtaken by the long prompts behind it, and the short conversations' turns go on meanwhile. At 128
+// pages (eng-paged-long-starve f123-r1) a 30K turn read again from the start waited behind a 180K prompt, its idle
+// state was evicted for it, and the next turn read again too: 30K later turns 118 s at the median, 6.4 s before.
+inline constexpr int kOvertakePages = 1024;
+// Whether a queued job whose admission adds `need` pages may be admitted while a job ahead of it waits for pages.
+inline bool kv_may_overtake(bool ahead_waits, int need) { return !ahead_waits || need <= kOvertakePages; }
+inline int kv_reserve_tokens(int limit, int produced, int block) {
+  return std::min(std::max(0, limit - produced), kRunReserveTokens) + block;
 }
 
 // One kind of holder to evict, least recently used first (prefix KV store leaves, idle sessions): evicts the next one
