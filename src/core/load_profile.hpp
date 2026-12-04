@@ -1,9 +1,7 @@
 // Load-time instrumentation (eng-llama-gap-win-load), off unless asked for:
 //   RAGON_LOAD_PROFILE=1  one stderr line per start phase ("load: <phase> <s> s") and the weight upload's split
 //                         (device allocation, host-to-device copy, GPU repack, host-side rounding).
-//   RAGON_LOAD_PROFILE=2  the same, and every checkpoint tensor's pages are read once before its copy, so the copy
-//                         no longer pays the file read: the read gets a row of its own (slower start; measurement only).
-//   RAGON_LOAD_PROFILE=3  the same as 2, and every single timed step over 20 ms gets a line of its own (row, tag, size).
+//   RAGON_LOAD_PROFILE=3  the same, and every single timed step over 20 ms gets a line of its own (row, tag, size).
 //                         Also: a wait for each memset to finish (settle) and host stamps inside the target load.
 //   RAGON_LOAD_HASH=PATH  after the engine is built, every weight tensor the loader put on the device is read back and
 //                         hashed: one line per tensor (order, label, bytes, hash) into PATH and a summary on stderr. Two
@@ -100,18 +98,6 @@ inline void print_split(const char* what) {
   std::fprintf(stderr, "load: %s split: alloc %.3f s, read %.3f s, h2d %.3f s, repack %.3f s, host %.3f s\n", what,
                s.alloc, s.read, s.h2d, s.repack, s.host);
   s = Split{};
-}
-
-// RAGON_LOAD_PROFILE=2: every page of [p, p + n) read once (the file read, timed as its own row).
-inline void touch(const void* p, size_t n) {
-  if (level() < 2 || !n) return;
-  Timer t(split().read, "read", n);
-  const volatile uint8_t* b = static_cast<const volatile uint8_t*>(p);
-  uint8_t x = 0;
-  for (size_t i = 0; i < n; i += 4096) x ^= b[i];
-  x ^= b[n - 1];
-  static volatile uint8_t sink;
-  sink = x;
 }
 
 // RAGON_LOAD_PROFILE=3: waits for the device after a step that may finish asynchronously (a memset) and reports the

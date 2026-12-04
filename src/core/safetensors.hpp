@@ -1,21 +1,32 @@
 // Reads a sharded safetensors checkpoint (model.safetensors.index.json plus its shards) by mapping each
-// shard into memory; tensors are views into the mapping until they are copied to the GPU.
+// shard into memory; tensors are views into the mapping until they are copied to the GPU. The weight upload reads a
+// tensor's bytes from its file instead (MappedFile::read): on Windows a read of the cached file runs at ~15 GB/s on
+// four threads, a copy out of the mapped view at ~4.5 GB/s (page faults, then the unmap of every touched page).
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
 namespace ragon {
+
+class MappedFile;
 
 struct TensorView {
   std::string dtype;            // "BF16", "F32", "F8_E4M3", "U8", ...
   std::vector<int64_t> shape;
   const uint8_t* data = nullptr;
   size_t bytes = 0;
+  const MappedFile* file = nullptr;       // the shard that holds the bytes (null for a view of host memory)
+  size_t offset = 0;                       // where data starts in that file
+
+  // Copies [from, from + n) of the tensor's bytes to dst: from the file when the view has one (no page of the mapping
+  // is touched), else from data. Thread-safe; `lane` (0-7) picks the file handle a calling thread reads through.
+  void read(size_t from, size_t n, void* dst, int lane = 0) const;
 
   int64_t numel() const;
 };
@@ -28,11 +39,20 @@ class MappedFile {
   MappedFile& operator=(const MappedFile&) = delete;
   const uint8_t* data() const { return data_; }
   size_t size() const { return size_; }
+  // Reads [offset, offset + n) of the file into dst (positional, thread-safe). On Windows each lane (0-7) has a handle
+  // of its own: reads through one synchronous handle are serialised, so four threads on one handle read no faster
+  // than one.
+  void read(size_t offset, size_t n, void* dst, int lane) const;
+
+  static constexpr int kLanes = 8;
 
  private:
 #ifdef _WIN32
+  std::wstring wpath_;
   void* file_ = nullptr;     // the file's HANDLE (CreateFileW)
   void* mapping_ = nullptr;  // its read-only mapping (CreateFileMappingW), viewed whole by MapViewOfFile
+  mutable void* lanes_[kLanes] = {};  // read handles, opened on first use
+  mutable std::mutex lanes_mu_;
 #else
   int fd_ = -1;
 #endif
