@@ -1,7 +1,8 @@
 // Host-side checks of the safetensors loader (no GPU): a single model.safetensors, a sharded checkpoint with its
-// index, a named adapter file, and the refusals (no checkpoint, a truncated shard, a header longer than the file,
-// offsets past the data). The files are written to a fresh temporary directory, so the platform's mapping (mmap,
+// index, a named adapter file, the refusals (no checkpoint, a truncated shard, a header longer than the file,
+// offsets past the data), and the positional reads the weight upload makes (TensorView::read, eight threads at once). The files are written to a fresh temporary directory, so the platform's mapping (mmap,
 // or MapViewOfFile on Windows) is what is exercised.
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -10,6 +11,7 @@
 #include <fstream>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "core/safetensors.hpp"
@@ -160,6 +162,63 @@ static void refusals(const fs::path& dir) {
   EXPECT(throws(dir / "missing_shard"));
 }
 
+// TensorView::read gives the view's bytes from its file: any [from, from + n), from eight threads (one per lane) at
+// once, a 3 MiB tensor that starts at an odd offset after another one; a view of host memory reads from data; reads
+// past the tensor or with a lane outside 0-7 are refused.
+static void file_reads(const fs::path& dir) {
+  fs::create_directories(dir);
+  std::vector<uint8_t> data(7 + (size_t(3) << 20));
+  std::mt19937 rng(11);
+  for (uint8_t& b : data) b = static_cast<uint8_t>(rng());
+  write_shard(dir / "model.safetensors",
+              R"({"a":{"dtype":"U8","shape":[7],"data_offsets":[0,7]},)"
+              R"("big":{"dtype":"U8","shape":[3145728],"data_offsets":[7,3145735]}})",
+              data);
+  const ragon::Checkpoint ck(dir.string());
+  const ragon::TensorView& big = ck.get("big");
+  EXPECT(big.file != nullptr && big.bytes == (size_t(3) << 20));
+  EXPECT(std::memcmp(big.data, data.data() + 7, big.bytes) == 0);
+  std::vector<uint8_t> whole(big.bytes);
+  big.read(0, big.bytes, whole.data());
+  EXPECT(std::memcmp(whole.data(), data.data() + 7, big.bytes) == 0);
+  std::vector<std::vector<uint8_t>> part(8);
+  std::vector<std::thread> ts;
+  const size_t step = big.bytes / 8 + 5;
+  for (int k = 0; k < 8; ++k)
+    ts.emplace_back([&, k] {
+      const size_t a = std::min(big.bytes, step * k), b = std::min(big.bytes, step * (k + 1));
+      part[k].resize(b - a);
+      for (int rep = 0; rep < 4; ++rep) big.read(a, b - a, part[k].data(), k);
+    });
+  for (std::thread& t : ts) t.join();
+  for (int k = 0; k < 8; ++k) {
+    const size_t a = std::min(big.bytes, step * k);
+    EXPECT(std::memcmp(part[k].data(), data.data() + 7 + a, part[k].size()) == 0);
+  }
+  uint8_t three[3] = {};
+  ck.get("a").read(4, 3, three);
+  EXPECT(three[0] == data[4] && three[2] == data[6]);
+
+  ragon::TensorView host;
+  host.data = data.data();
+  host.bytes = 5;
+  host.read(1, 3, three);
+  EXPECT(three[0] == data[1] && three[2] == data[3]);
+
+  auto refused = [](auto f) {
+    try {
+      f();
+    } catch (const std::exception&) {
+      return true;
+    }
+    return false;
+  };
+  EXPECT(refused([&] { big.read(big.bytes - 2, 3, whole.data()); }));
+  EXPECT(refused([&] { host.read(6, 0, three); }));
+  EXPECT(refused([&] { big.read(0, 1, three, 8); }));
+  EXPECT(refused([&] { big.read(0, 1, three, -1); }));
+}
+
 int main() {
   const fs::path root =
       fs::temp_directory_path() / ("ragon-safetensors-tests-" + std::to_string(std::random_device{}()));
@@ -169,6 +228,7 @@ int main() {
     sharded(root / "sharded");
     named_file(root / "adapter");
     refusals(root / "refusals");
+    file_reads(root / "reads");
   } catch (const std::exception& e) {
     std::printf("FAIL unexpected exception: %s\n", e.what());
     ++failures;

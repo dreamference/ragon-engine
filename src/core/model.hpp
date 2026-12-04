@@ -20,7 +20,9 @@ struct TensorView;
 // slice of one; RAGON_LOAD_BLOCK_MB, default 1024, 0 = a block per tensor), each block appended to `owned` for the
 // owner to free. Host bytes go through a ring of pinned staging buffers (RAGON_LOAD_STAGING_MB each, default 64;
 // RAGON_LOAD_STAGING_N of them, default 4) with asynchronous copies on one stream: the host fills one buffer (a few
-// threads, RAGON_LOAD_THREADS, default 4) while the device copies the last. The repack kernels run on the same
+// threads, RAGON_LOAD_THREADS, default 4, at most 8) while the device copies the last; a checkpoint tensor is read
+// from its file into the buffer, never copied out of the mapped view (on Windows 21.9 GB took 1.45 s read, 4.9 s
+// copied and unmapped). The repack kernels run on the same
 // stream, so a copy, the kernel that reads it and the next copy into the same scratch keep their order. A source
 // may be freed as soon as put() returns. finish() (and the destructor) waits for the stream. The next block is
 // allocated on a background thread while the current one fills (a block's allocation is ~0.23 s per GiB on
@@ -33,7 +35,8 @@ class Uploader {
   Uploader& operator=(const Uploader&) = delete;
 
   void* alloc(size_t bytes);                               // a slice of a block, for the owner's lifetime
-  void put(void* dst, const void* src, size_t bytes);      // host to device, ordered on stream()
+  void put(void* dst, const TensorView& src);              // a tensor's bytes (read from its file), ordered on stream()
+  void put(void* dst, const void* src, size_t bytes);      // host bytes, the same way
   uint8_t* scratch(int slot, size_t bytes);                // device scratch (slots 0-2) for a repack's inputs
   gpu::Stream stream() const { return stream_; }
   void finish();
@@ -174,6 +177,7 @@ class Model {
  private:
   const void* upload(const Checkpoint& ck, const std::string& name, const std::string& dtype);
   const void* put_host(const std::string& label, const void* host, size_t bytes);
+  const void* put(const std::string& label, const TensorView& src);  // a slice of up_'s blocks, filled from src
   float scalar(const Checkpoint& ck, const std::string& name);
   Fp4Weight fp4(const Checkpoint& ck, const std::string& prefix, bool codes = true);
   Fp8Weight fp8(const Checkpoint& ck, const std::string& prefix, bool codes = true);
@@ -188,9 +192,6 @@ class Model {
   const gpu::bf16* final_norm_ = nullptr;
   Fp4Weight lm_head_;
   std::vector<void*> allocations_;
-  // The checkpoint's release (unmapping ~20 GB of file views takes seconds under Windows), run off the load's path
-  // while the engine sets up the rest; joined by the destructor.
-  std::thread release_;
   std::unique_ptr<Uploader> up_;  // during the constructor only
   size_t bytes_ = 0;
 };

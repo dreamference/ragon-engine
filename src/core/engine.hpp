@@ -19,6 +19,7 @@
 #include <chrono>
 #include <exception>
 #include <map>
+#include <future>
 #include <memory>
 #include <random>
 #include <span>
@@ -1002,6 +1003,8 @@ class Engine {
   std::vector<std::string> drafter_ids_;
   DraftModel* draft_ = nullptr;
   void load_drafters();
+  bool draft_nvfp4() const;                     // opts_.draft_nvfp4 or RAGON_DRAFT_NVFP4
+  std::future<DraftRoundings> draft_rounded_;  // the general drafter's roundings, made beside the target's upload
   gpu::Stream stream_ = nullptr;
   std::vector<void*> buffers_;
   template <typename T>

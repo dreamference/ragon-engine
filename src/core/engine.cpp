@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cmath>
 #include <fstream>
+#include <future>
 #include <stdexcept>
 
 #include "core/kernels.cuh"
@@ -162,6 +163,11 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : opts_(opts) {
     (void)gpu::device_sync();  // the runtime's start, timed on its own
     loadprof::mark("gpu runtime init");
   }
+  // The drafter's host half (its NVFP4 roundings) runs beside the target's upload, which waits mostly on the driver.
+  if (!opts_.draft_dir.empty())
+    draft_rounded_ = std::async(std::launch::async, [dir = opts_.draft_dir, nv = draft_nvfp4()] {
+      return round_drafter(dir, nv);
+    });
   model_ = std::make_unique<Model>(model_dir);
   loadprof::mark("target weights");
   const ModelConfig& c = model_->config();
@@ -169,7 +175,9 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : opts_(opts) {
 
   const int C = c.lin_conv_channels(), Vs = c.lin_value_size();
   const int kvsize = c.kv_heads * c.head_dim;
+  loadprof::stamp("kv phase start");
   alloc_scratch();
+  loadprof::stamp("scratch");
   pos_dev_ = alloc<int>(kernels::kMaxSeqs);
   rdelta_dev_ = alloc<int>(kernels::kMaxSeqs);
   check(gpu::memset_sync(rdelta_dev_, 0, kernels::kMaxSeqs * sizeof(int)), "rope deltas");
@@ -225,6 +233,7 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : opts_(opts) {
     }
   };
 
+  loadprof::stamp("buffers, vision, lora");
   // The session slots (M4 §1), each allocated in full here: nothing is allocated while serving.
   if (opts_.sessions < 1) throw std::runtime_error("sessions must be at least 1");
   sessions_.resize(opts_.sessions);
@@ -252,9 +261,8 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : opts_(opts) {
     kv_head_stride_ = kv_head_major_ ? (size_t(pool_pages) + 1) * PT * c.head_dim : size_t(PT) * c.head_dim;
     kv_page_unit_ = kv_head_major_ ? size_t(PT) * c.head_dim : kv_page_elems_;
     kernels::set_kv_layout(kv_head_stride_, c.head_dim);
-    kv_pool_ = alloc<gpu::bf16>(kv_page_elems_ * (size_t(pool_pages) + 1));
-    check(gpu::memset_sync(kv_pool_, 0, kv_page_elems_ * (size_t(pool_pages) + 1) * sizeof(gpu::bf16)), "KV pool");
-    loadprof::settle("gpu KV pool memset", kv_page_elems_ * (size_t(pool_pages) + 1) * sizeof(gpu::bf16));
+    kv_pool_ = alloc<gpu::bf16>(kv_page_elems_ * (size_t(pool_pages) + 1));  // zeroed by alloc
+    loadprof::stamp("store arena, KV pool");
     kv_book_ = std::make_unique<KvPool>(pool_pages + 1);
     for (gpu::Event& ev : kv_release_ev_) check(gpu::event_create_flags(&ev, gpu::kEventDisableTiming), "KV release");
     std::fprintf(stderr,
@@ -284,15 +292,16 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : opts_(opts) {
         s.vcache.push_back(alloc<gpu::bf16>(size_t(opts_.max_context) * kvsize));
       }
     }
-    for (int i = 0; i < n_linear_; ++i) {
-      s.gdn.push_back(alloc<float>(size_t(c.lin_v_heads) * c.lin_k_dim * c.lin_v_dim));
-      s.conv.push_back(alloc<float>(size_t(C) * (c.conv_kernel - 1)));
-    }
+    StateSlot live = alloc_slot();
+    s.gdn = std::move(live.gdn);
+    s.conv = std::move(live.conv);
     s.snap = alloc_slot();
     s.rng.seed(seed_source());
   }
   s_ = &sessions_[0];
+  loadprof::stamp("sessions");
   for (int i = 0; i < opts_.prefix_checkpoints; ++i) ckpt_slots_.push_back(alloc_slot());
+  loadprof::stamp("checkpoint slots");
   loadprof::mark("kv, state, scratch");
   if (!opts_.draft_dir.empty()) {
     load_drafters();
@@ -842,17 +851,27 @@ std::vector<SlotState> Engine::slot_states() const {
   return out;
 }
 
-void Engine::load_drafters() {
+bool Engine::draft_nvfp4() const {
   bool nvfp4 = opts_.draft_nvfp4;
   if (const char* e = std::getenv("RAGON_DRAFT_NVFP4")) nvfp4 = std::atoi(e) != 0;
-  drafters_.push_back(std::make_unique<DraftModel>(opts_.draft_dir, nvfp4));
+  return nvfp4;
+}
+
+void Engine::load_drafters() {
+  const bool nvfp4 = draft_nvfp4();
+  DraftRoundings rounded;
+  {
+    loadprof::Timer tm(loadprof::split().host, "drafter roundings wait");
+    rounded = draft_rounded_.get();
+  }
+  drafters_.push_back(std::make_unique<DraftModel>(opts_.draft_dir, nvfp4, std::move(rounded)));
   drafter_ids_.push_back("general");
   draft_ = drafters_[0].get();
   const DraftConfig& a = draft_->config();
   for (const auto& [id, dir] : opts_.extra_drafters) {
     if (std::find(drafter_ids_.begin(), drafter_ids_.end(), id) != drafter_ids_.end())
       throw std::runtime_error("drafter " + id + " named twice");
-    auto d = std::make_unique<DraftModel>(dir, nvfp4);
+    auto d = std::make_unique<DraftModel>(dir, nvfp4, round_drafter(dir, nvfp4));
     const DraftConfig& b = d->config();
     // MULTI_DRAFTER §5.1: the rings, scratch buffers and the sparse head are one shape, the first drafter's.
     const bool same = a.hidden == b.hidden && a.intermediate == b.intermediate && a.layers == b.layers &&
@@ -1316,12 +1335,17 @@ void Engine::set_draft_block(int b) {
   opts_.draft_block = b;
 }
 
+// One allocation per slot, each layer's DeltaNet and conv state a 256-byte aligned slice of it: a device allocation
+// and its zeroing cost ~1 ms each under Windows (HIP), and a slot of the 27B model has 48 layers of two.
 Engine::StateSlot Engine::alloc_slot() {
   const ModelConfig& c = model_->config();
+  const size_t gdn = size_t(c.lin_v_heads) * c.lin_k_dim * c.lin_v_dim, conv = size_t(c.lin_conv_channels()) * (c.conv_kernel - 1);
+  auto pad = [](size_t floats) { return (floats * sizeof(float) + 255) / 256 * 256 / sizeof(float); };
+  float* p = alloc<float>((pad(gdn) + pad(conv)) * std::max(n_linear_, 1));
   StateSlot s;
-  for (int i = 0; i < n_linear_; ++i) {
-    s.gdn.push_back(alloc<float>(size_t(c.lin_v_heads) * c.lin_k_dim * c.lin_v_dim));
-    s.conv.push_back(alloc<float>(size_t(c.lin_conv_channels()) * (c.conv_kernel - 1)));
+  for (int i = 0; i < n_linear_; ++i, p += pad(gdn) + pad(conv)) {
+    s.gdn.push_back(p);
+    s.conv.push_back(p + pad(gdn));
   }
   return s;
 }
