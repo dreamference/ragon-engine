@@ -80,6 +80,14 @@ DraftModel::DraftModel(const std::string& dir, bool nvfp4_copies, DraftRoundings
   cfg_ = DraftConfig::from_file(dir + "/config.json");
   Checkpoint ck(dir);
   auto up = std::make_unique<Uploader>(allocations_);
+  // The bytes the uploads below slice (sizes the blocks): every tensor and the NVFP4 copies, less the convolution
+  // projections the copies replace (fc keeps its BF16 matrix; the F32 scalars, read on the host, are counted too).
+  size_t expect = 0;
+  for (const auto& [name, t] : ck.tensors())
+    if (!nvfp4_copies || name == "fc.weight" || !rounded.count(name)) expect += Uploader::slice(t.bytes);
+  for (const auto& [name, q] : rounded)
+    expect += Uploader::slice(q.values.size()) + Uploader::slice(q.scales.size()) + Uploader::slice(kernels::kScaleCodes);
+  up->expect(expect);
   auto upload = [&](const std::string& name, const std::string& dtype) -> const void* {
     const TensorView& t = ck.get(name);
     if (t.dtype != dtype) throw std::runtime_error(name + " is " + t.dtype + ", expected " + dtype);

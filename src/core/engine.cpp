@@ -92,8 +92,11 @@ void destroy_side_stream(gpu::Stream st, void* green) {
 template <typename T>
 T* Engine::alloc(size_t count) {
   void* p = nullptr;
+  const bool big = count * sizeof(T) >= (size_t(256) << 20);
   check(gpu::device_alloc(&p, std::max<size_t>(count, 1) * sizeof(T)), "cudaMalloc buffer");
+  if (big) loadprof::stamp("large buffer alloc");
   check(gpu::memset_sync(p, 0, std::max<size_t>(count, 1) * sizeof(T)), "cudaMemset buffer");
+  if (big) loadprof::stamp("large buffer zero");
   loadprof::settle("gpu buffer memset", std::max<size_t>(count, 1) * sizeof(T));
   buffers_.push_back(p);
   return static_cast<T*>(p);
@@ -222,6 +225,7 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : opts_(opts) {
     if (!store_asked) return;
     size_t total_b = 0;
     check(gpu::mem_info(&store_free, &total_b), "memory info");
+    loadprof::stamp("memory info");
     const size_t want = size_t(store_mb) << 20, avail = store_free > store_reserve ? store_free - store_reserve : 0;
     size_t size = std::min(want, avail);
     size -= size % (size_t(2) << 20);
@@ -231,6 +235,7 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : opts_(opts) {
       gpu::last_error();
       kv_arena_base_ = nullptr;
     }
+    loadprof::stamp("store arena");
   };
 
   loadprof::stamp("buffers, vision, lora");
