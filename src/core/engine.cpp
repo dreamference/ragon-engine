@@ -2729,6 +2729,7 @@ std::vector<std::exception_ptr> Engine::prefill_joint(std::span<PrefillCursor* c
   std::vector<std::exception_ptr> out(n);
   if (joint_logits_.size() < n * V) joint_logits_.resize(n * V);
   joint_sessions_.assign(n, -1);
+  joint_shared_.assign(n, false);
   for (size_t k = 0; k < n; ++k)
     if (!joint_eligible(*curs[k])) throw std::runtime_error("prefill_joint: a cursor joint_eligible does not take");
   for (size_t a = 0; a < n;) {
@@ -2741,6 +2742,7 @@ std::vector<std::exception_ptr> Engine::prefill_joint(std::span<PrefillCursor* c
       rows += r;
       ++b;
     }
+    for (size_t k = a; b - a > 1 && k < b; ++k) joint_shared_[k] = true;
     if (b - a == 1) {  // alone: prefill_chunk itself
       PrefillCursor& cur = *curs[a];
       joint_sessions_[a] = cur.session;
