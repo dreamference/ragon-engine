@@ -101,6 +101,8 @@ wired, as Metal's buffers are while the GPU runs) and fills them with a random p
 shrink. P1's cases are a host reserve no machine has and 16 sessions of 262,144 tokens (16 x 16.2 GiB). P2 refuses
 below 24,576 MB (ragon-serve's Metal default) with a ballast target of 22,528 MB, not the GB10's 12,288 and 10,240:
 macOS defends ~15 % of memory by swapping, and with the server's ~95 GB locked on 128 GB a ballast aiming at 10 GB
-swapped 58,888 pages and stalled at 19.7 GB, while at 22-23.6 GB it swapped 404 pages in 300 s. P3 uses the GB10's
-settings. A run leaves steps out with `--steps` (for instance the pressure steps and the loads they
+swapped 58,888 pages and stalled at 19.7 GB, while at 22-23.6 GB it swapped 404 pages in 300 s. P3 keeps the GB10's 8
+sessions and 16 warm streams but serves at `--max-context 131072`: t14's prompt is 65,451 tokens, so at
+65,536 it stopped after 85 tokens with finish `length` where the unloaded run wrote 613, on both Studios. 8 slots at
+131,072 hold about as much as the default 4 at 262,144. A run leaves steps out with `--steps` (for instance the pressure steps and the loads they
 compare with: `--steps L1,L2-8-cold,L2-16-warm,P1,P2+P4,P3`); the pass rule reports a step left out as not run.
