@@ -28,7 +28,15 @@ every 0.5 s, and `bench/agentlong/mem_guard.sh` watches the server throughout.
 | P1 refused at start | a session count or context the host cannot hold (`bench/agentlong/admission_check.sh`) | `ragon-serve` exits 3 with the reason before it touches the GPU |
 | P2 held below the reserve | while L2 at 8 streams runs, the ballast takes MemAvailable below the server's admission reserve | new requests get HTTP 503 `host_memory_low` with Retry-After; running requests finish with output equal to the unloaded run; `/health` answers; the guard never fires; MemAvailable never below 8,192 MB |
 | P3 cache short | L2 at 16 streams with the KV pool sized for 8 | the cache evicts least recently used first; an evicted conversation prefills again with output equal to the unloaded run; no request fails |
-| P4 recovery | the ballast released | within 10 s requests are admitted again, and L1 is back within its spread |
+| P4 recovery | the ballast released | within 10 s requests are admitted again, and L1 decode is at or above the L1 bar: the L1 median minus the larger of the L1 spread and 2 % of the median (`P4_FLOOR_SHARE` in `bench/gate/passrule.py`) |
+
+Every server the gate starts finds the host as one that runs nothing else: before each start the gate's ballast
+pushes the page cache out (the server sizes its prefix KV store from free memory, which counts no page cache), and the
+store each server got is recorded from its `prefix KV store:` log line. An L1 or P2+P4 whose server got less store
+than it asked for is a setup fault, not a measurement: the gate runs it once more and keeps the first attempt beside
+it (`rep<N>/<step>-short-store`); a second short store ends the run as SETUP FAULT (exit 4), neither pass nor fail.
+L1 is three runs, each on a fresh server; the summary prints their median, spread, the 2 % floor and the bar used
+for P4, and the old bar (median minus spread) beside it for 0.9.10.
 
 The memory pressure figure is reported as a number (`memory pressure 0` when the kernel saw none), peak and mean
 over each step.
@@ -106,3 +114,7 @@ sessions and 16 warm streams but serves at `--max-context 131072`: t14's prompt 
 65,536 it stopped after 85 tokens with finish `length` where the unloaded run wrote 613, on both Studios. 8 slots at
 131,072 hold about as much as the default 4 at 262,144. A run leaves steps out with `--steps` (for instance the pressure steps and the loads they
 compare with: `--steps L1,L2-8-cold,L2-16-warm,P1,P2+P4,P3`); the pass rule reports a step left out as not run.
+The Metal server keeps no prefix KV store and prints no store line, so on the Mac the room before a server start is
+only the gate's ballast gone (no page cache squeeze), every server's store reads "none", and no Mac run is a store
+setup fault. P4 takes the same bar: on studio-2's three reps (L1 median 39.08 tok/s, spread 0.02) the 2 % floor
+sets it at 38.298.
