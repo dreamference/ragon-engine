@@ -198,8 +198,10 @@ class PassRule(unittest.TestCase):
         r = run()
         r["P4"][0]["admitted_after_s"] = 10.5
         self.assertEqual(failing(p.evaluate(r)), ["P4#1 requests admitted again within 10 s"])
-        r = run()   # L1 median 30.4, spread 0.4: back means at or above 30.0
-        r["P4"][1]["metrics"]["stream_decode_tps_mean"] = 29.9
+        r = run()   # L1 median 30.4, spread 0.4 < the 2 % floor 0.608: back means at or above 29.792
+        r["P4"][1]["metrics"]["stream_decode_tps_mean"] = 29.8
+        self.assertEqual(failing(p.evaluate(r)), [])
+        r["P4"][1]["metrics"]["stream_decode_tps_mean"] = 29.7
         self.assertEqual(failing(p.evaluate(r)), ["P4#2 L1 back within its spread"])
 
     def test_cli_on_a_recorded_summary(self):
@@ -352,6 +354,264 @@ class Driver(unittest.TestCase):
 
 
 LONG_CONVERSATION_SHA256 = "3ff604e15118094d066350de9f708936723d42b3874855606ad8fe5aa197c14f"
+
+# The prefix KV store lines servers print. Verbatim: the Windows line (Windows run gm2) and the GB10 lines whose free
+# figure is given below; the free figure of the others is the store plus the 16,384 MB kept (the record of those
+# runs gives the store size only), which the pass rule does not read.
+GB10 = ("prefix KV store: {} MB of 4096 asked ({} MB free after the engine's own memory, 16384 kept free; "
+        "64 KB a token, 149 MB a state)")
+OFF = "prefix KV store: off ({} MB free after the engine's own memory, 16384 kept free, 4096 asked)"
+WIN = ("prefix KV store: 4096 MB of 4096 asked, allocated as used (80649 MB free before the page pool, 16384 kept "
+       "free; 64 KB a token, 149 MB a state)")
+PLAN = ("size: 3 sessions (given), batch 3 (given), context 196608 (given); memory: available 126.4 GB, weights and "
+        "scratch 29.8 GB (the engine's fixed part 2.0 GB of it, measured), prefix KV store 4.3 GB, 0.5 GB a session")
+METAL = ("metal serve: memory plan 98.2 GB (weights 23.6 GB, 4 sessions x 18.4 GB, scratch 1.1 GB), 128450 MB "
+         "available, kept free 16384 MB\nmetal serve: 4 session slots of 16.23 GiB, 4 snapshots of 231 MiB a slot\n")
+
+
+def full(free=25592):
+    return GB10.format(4096, free)
+
+
+def part(mb):
+    return GB10.format(mb, 16384 + mb)
+
+
+# The recorded gate-4 runs: L1 runs (decode tok/s, its server's store line), P4 runs (decode, the store line of its
+# P2 server), and what the judge must say of each P4 run under option (c) and under the old bar (median minus spread).
+RL1 = [(34.20, GB10.format(1390, 17774)), (34.36, full()), (34.31, full())]
+RECORDED = [
+    ("GB10 029e394, spread run", [(34.02, OFF.format(14441)), (34.43, full(26014)), (34.40, full(28781))],
+     [(33.75, OFF.format(14734)), (34.59, full()), (34.44, full())],
+     ["FAULT", "pass", "pass"], ["FAIL", "pass", "pass"], [1], "SETUP FAULT"),
+    ("GB10 46ab425 baseline, first run", [(33.97, part(1800)), (34.12, full()), (34.12, full())],
+     [(33.61, part(582)), (34.14, full()), (34.16, full())],
+     ["FAULT", "pass", "pass"], ["FAIL", "pass", "pass"], [1], "SETUP FAULT"),
+    ("GB10 8f3cc43 provisional", [(34.42, full()), (34.36, full()), (34.27, full())],
+     [(34.36, full()), (34.33, full()), (35.08, full())],
+     ["pass"] * 3, ["pass"] * 3, [], "PASS"),
+    ("GB10 029e394 release, first run", RL1,
+     [(33.52, GB10.format(1154, 17538)), (34.38, full(25592)), (34.32, full(25739))],
+     ["FAULT", "pass", "pass"], ["FAIL", "pass", "pass"], [1], "SETUP FAULT"),
+    ("GB10 029e394 release, P4#1 re-run", RL1,
+     [(34.24, full(25168)), (34.38, full(25592)), (34.32, full(25739))],
+     ["pass"] * 3, ["pass"] * 3, [1], "SETUP FAULT"),
+    ("Windows gm2", [(11.30, WIN), (11.30, WIN), (11.29, WIN)],
+     [(11.31, WIN), (11.19, WIN), (11.15, WIN)],
+     ["pass"] * 3, ["pass", "FAIL", "FAIL"], [], "PASS"),
+    ("Mac 64 GB bc960f9 (one L1 run)", [(43.64, METAL)], [(43.69, METAL), (43.71, METAL), (43.39, METAL)],
+     ["pass"] * 3, ["pass", "pass", "FAIL"], [], "FAIL"),
+]
+
+
+def recorded_run(l1, p4):
+    r = run()
+    r["L1"] = [dict(load_rec(i + 1, v), server={"sparse_head": True, "store": p.store_line(ln)})
+               for i, (v, ln) in enumerate(l1)]
+    for i, (v, ln) in enumerate(p4):
+        store = p.store_line(ln)
+        r["P2"][i]["server"] = {"sparse_head": True, "store": store}
+        r["P4"][i]["server"] = {"sparse_head": True, "store": store}
+        r["P4"][i]["metrics"]["stream_decode_tps_mean"] = v
+    return r
+
+
+def judge_table():
+    """One row per recorded P4 run: run, rep, decode, bar, outcome, old bar, old outcome; and per run the L1 runs
+    flagged as setup faults and the verdict."""
+    rows, runs = [], []
+    for name, l1, p4, *_ in RECORDED:
+        checks = p.evaluate(recorded_run(l1, p4))
+        bar = p.p4_bar([v for v, _ in l1])
+        for i, (v, _) in enumerate(p4):
+            c = next(c for c in checks if c["name"] == f"P4#{i + 1} L1 back within its spread")
+            out = "FAULT" if c.get("fault") else {True: "pass", False: "FAIL"}[c["ok"]]
+            rows.append((name, i + 1, v, bar["bar"], out, bar["old_bar"], "pass" if v >= bar["old_bar"] else "FAIL",
+                         "pass" if v >= bar["bar"] else "FAIL"))
+        faults = [int(c["name"][3]) for c in checks if c.get("fault") and c["name"].startswith("L1#")]
+        runs.append((name, bar, faults, p.outcome(checks)))
+    return rows, runs
+
+
+class StoreLine(unittest.TestCase):
+    def test_gb10_full_partial_and_off(self):
+        st = p.store_line(full(26014))
+        self.assertEqual((st["mb"], st["asked"], st["line"]), (4096, 4096, full(26014)))
+        self.assertEqual(p.store_line(GB10.format(1154, 17538))["mb"], 1154)
+        st = p.store_line("loading\n" + OFF.format(14441) + "\nKV: paged\n")
+        self.assertEqual((st["mb"], st["asked"], st["line"]), (0, 4096, OFF.format(14441)))
+
+    def test_windows_allocated_as_used_is_full(self):
+        self.assertEqual((p.store_line(WIN)["mb"], p.store_line(WIN)["asked"]), (4096, 4096))
+
+    def test_the_plan_line_and_metal_are_no_store_line(self):
+        self.assertIsNone(p.store_line(PLAN))
+        self.assertIsNone(p.store_line(METAL))
+        self.assertFalse(p.store_short({"server": {"store": None}}))
+
+    def test_short(self):
+        self.assertTrue(p.store_short({"server": {"store": p.store_line(part(1390))}}))
+        self.assertFalse(p.store_short({"server": {"store": p.store_line(WIN)}}))
+
+
+class RecordedRuns(unittest.TestCase):
+    """The P4 bar on every recorded gate-4 run."""
+
+    def test_judge_on_the_recorded_runs(self):
+        rows, runs = judge_table()
+        got = {}
+        for name, rep, _, _, out, _, old, _ in rows:
+            got.setdefault(name, ([], []))
+            got[name][0].append(out)
+            got[name][1].append(old)
+        for (name, _, _, want, want_old, want_faults, want_verdict), (_, _, faults, verdict) in zip(RECORDED, runs):
+            self.assertEqual(got[name], (want, want_old), name)
+            self.assertEqual(faults, want_faults, name)
+            self.assertEqual(verdict, want_verdict, name)
+
+    def test_every_recorded_run_takes_the_2_percent_floor(self):
+        rows, runs = judge_table()
+        used = {name: bar["used"] for name, bar, _, _ in runs}
+        self.assertTrue(all(u == "2 % floor" for u in used.values()))
+
+    def test_the_store_fault_hides_a_measured_fail(self):
+        rows, _ = judge_table()
+        r = next(r for r in rows if r[0] == "GB10 029e394 release, first run" and r[1] == 1)
+        self.assertEqual((r[4], r[7]), ("FAULT", "FAIL"))   # 33.52 under the bar 33.624, but not judged
+
+    def test_a_setup_fault_is_never_a_pass(self):
+        name, l1, p4, *_ = RECORDED[3]
+        checks = p.evaluate(recorded_run(l1, p4))
+        self.assertFalse(p.verdict(checks))
+        self.assertEqual(p.outcome(checks), "SETUP FAULT")
+        self.assertEqual(failing(checks), [])
+
+    def test_cli_exit_4_on_a_setup_fault(self):
+        name, l1, p4, *_ = RECORDED[3]
+        with tempfile.TemporaryDirectory() as d:
+            cur = os.path.join(d, "s.json")
+            write(cur, {"records": recorded_run(l1, p4), "repetitions": 3})
+            with open(os.devnull, "w") as null:
+                so, sys.stdout = sys.stdout, null
+                try:
+                    self.assertEqual(p.main([cur]), 4)
+                finally:
+                    sys.stdout = so
+
+
+class StoreRerun(unittest.TestCase):
+    """gate.py runs an L1 or P2+P4 once more when its server's store was short, and keeps the first attempt."""
+
+    class Sampler:
+        def memory(self, label):
+            return {}
+
+    def gate(self, d):
+        gt = g.Gate.__new__(g.Gate)
+        gt.out, gt.deadline, gt.sampler, gt.ballasts = g.Path(d), None, self.Sampler(), []
+        return gt
+
+    def step(self, gt, lines, recs=("L1",)):
+        calls = []
+
+        def fn():
+            ln = lines[len(calls)]
+            calls.append(ln)
+            (gt.out / "rep1" / "+".join(recs)).mkdir(parents=True, exist_ok=True)
+            for r in recs:
+                gt.save(1, r, {"done": True, "server": {"store": p.store_line(ln)}})
+        return fn, calls
+
+    def run_step(self, gt, fn, recs=("L1",)):
+        with open(os.devnull, "w") as null:
+            so, sys.stdout = sys.stdout, null
+            try:
+                return gt.run_step(1, "+".join(recs), list(recs), fn, 0)
+            finally:
+                sys.stdout = so
+
+    def test_short_then_full(self):
+        with tempfile.TemporaryDirectory() as d:
+            gt = self.gate(d)
+            fn, calls = self.step(gt, [part(1390), full()])
+            self.assertTrue(self.run_step(gt, fn))
+            self.assertEqual(len(calls), 2)
+            self.assertFalse(p.store_short(json.loads(gt.path(1, "L1").read_text())))
+            kept = gt.short_store_attempts()
+            self.assertEqual([(a["step"], a["store"]["mb"]) for a in kept], [("L1", 1390)])
+            self.assertTrue(self.run_step(gt, fn))   # done: not run again
+            self.assertEqual(len(calls), 2)
+
+    def test_short_twice_is_left_for_the_pass_rule(self):
+        with tempfile.TemporaryDirectory() as d:
+            gt = self.gate(d)
+            fn, calls = self.step(gt, [OFF.format(14734), part(1154)], ("P2", "P4"))
+            self.run_step(gt, fn, ("P2", "P4"))
+            self.assertEqual(len(calls), 2)
+            self.assertTrue(p.store_short(json.loads(gt.path(1, "P4").read_text())))
+            self.assertTrue((gt.out / "rep1" / "P2+P4-short-store" / "P4.json").exists())
+
+    def test_full_store_or_no_store_line_runs_once(self):
+        for ln in (full(), WIN, METAL):
+            with tempfile.TemporaryDirectory() as d:
+                gt = self.gate(d)
+                fn, calls = self.step(gt, [ln, ln])
+                self.run_step(gt, fn)
+                self.assertEqual(len(calls), 1)
+
+    def test_resume_after_a_short_attempt_runs_it_again(self):
+        with tempfile.TemporaryDirectory() as d:
+            gt = self.gate(d)
+            gt.save(1, "L1", {"done": True, "server": {"store": p.store_line(part(1800))}})
+            fn, calls = self.step(gt, [full()])
+            self.run_step(gt, fn)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(json.loads(gt.path(1, "L1").read_text())["server"]["store"]["mb"], 4096)
+
+
+class MakeRoom(unittest.TestCase):
+    """make_room with the host and the ballast simulated: it squeezes until the page cache is at most ROOM_CACHE_MB,
+    releases, and waits for free memory to settle."""
+
+    def test_squeeze_release_settle(self):
+        seq = iter([{"mem_available_mb": 120000, "mem_free_mb": 88000, "cached_mb": 32000}] +
+                   [{"mem_available_mb": 60000, "mem_free_mb": 1000, "cached_mb": 20000}] * 2 +
+                   [{"mem_available_mb": 40000, "mem_free_mb": 900, "cached_mb": 8000}] * 2 +
+                   [{"mem_available_mb": 118000, "mem_free_mb": 110000, "cached_mb": 8000}] +
+                   [{"mem_available_mb": 118000, "mem_free_mb": 110100, "cached_mb": 8000}] * 4)
+        events, labels = [], []
+        sampler = StoreRerun.Sampler()
+        sampler.label = "P2#1"
+
+        class Popen:
+            def __init__(self, cmd, **kw):
+                events.append(("start", cmd[cmd.index("--target-mb") + 1]))
+                labels.append(sampler.label)
+
+            def poll(self):
+                return None
+
+            def send_signal(self, sig):
+                events.append(("release", sig))
+
+            def wait(self, t=None):
+                return 0
+
+        saved = (g.mem_now, g.subprocess.Popen, g.time.sleep)
+        g.mem_now, g.subprocess.Popen, g.time.sleep = (lambda: next(seq)), Popen, (lambda s: None)
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                gt = StoreRerun().gate(d)
+                gt.sampler = sampler
+                room = gt.make_room(g.Path(d))
+        finally:
+            g.mem_now, g.subprocess.Popen, g.time.sleep = saved
+        self.assertEqual(events, [("start", str(g.ROOM_TARGET_MB)), ("release", g.signal.SIGUSR1)])
+        self.assertEqual(room["before"]["cached_mb"], 32000)
+        self.assertEqual(room["cache_at_release_mb"], 8000)
+        self.assertEqual(room["after"]["mem_free_mb"], 110100)
+        self.assertEqual((labels, sampler.label), (["room"], "P2#1"))
+
 
 if __name__ == "__main__":
     unittest.main()

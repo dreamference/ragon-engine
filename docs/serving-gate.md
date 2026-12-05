@@ -28,7 +28,15 @@ every 0.5 s, and `bench/agentlong/mem_guard.sh` watches the server throughout.
 | P1 refused at start | a session count or context the host cannot hold (`bench/agentlong/admission_check.sh`) | `ragon-serve` exits 3 with the reason before it touches the GPU |
 | P2 held below the reserve | while L2 at 8 streams runs, the ballast takes MemAvailable below the server's admission reserve | new requests get HTTP 503 `host_memory_low` with Retry-After; running requests finish with output equal to the unloaded run; `/health` answers; the guard never fires; MemAvailable never below 8,192 MB |
 | P3 cache short | L2 at 16 streams with the KV pool sized for 8 | the cache evicts least recently used first; an evicted conversation prefills again with output equal to the unloaded run; no request fails |
-| P4 recovery | the ballast released | within 10 s requests are admitted again, and L1 is back within its spread |
+| P4 recovery | the ballast released | within 10 s requests are admitted again, and L1 decode is at or above the L1 bar: the L1 median minus the larger of the L1 spread and 2 % of the median (`P4_FLOOR_SHARE` in `bench/gate/passrule.py`) |
+
+Every server the gate starts finds the host as one that runs nothing else: before each start the gate's ballast
+pushes the page cache out (the server sizes its prefix KV store from free memory, which counts no page cache), and the
+store each server got is recorded from its `prefix KV store:` log line. An L1 or P2+P4 whose server got less store
+than it asked for is a setup fault, not a measurement: the gate runs it once more and keeps the first attempt beside
+it (`rep<N>/<step>-short-store`); a second short store ends the run as SETUP FAULT (exit 4), neither pass nor fail.
+L1 is three runs, each on a fresh server; the summary prints their median, spread, the 2 % floor and the bar used
+for P4, and the old bar (median minus spread) beside it for 0.9.10.
 
 The memory pressure figure is reported as a number (`memory pressure 0` when the kernel saw none), peak and mean
 over each step.

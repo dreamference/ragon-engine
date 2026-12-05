@@ -23,7 +23,11 @@ MemAvailable and /proc/pressure/memory are sampled every 0.5 s (samples.jsonl) a
 server. A finished step is not run again: re-running the same command resumes. --deadline stops before a step that
 cannot finish by then (exit 4, the summary says incomplete).
 
-Exit: 0 the pass rule holds, 1 it fails, 2 the run could not start, 4 incomplete.
+Before every server start the gate makes room (make_room: its ballast gone, the page cache pushed out), and records
+the prefix KV store each server got; an L1 or P2+P4 whose server got less than it asked for runs once more, the first
+attempt kept beside it, and a second short store leaves the run a SETUP FAULT.
+
+Exit: 0 the pass rule holds, 1 it fails, 2 the run could not start, 4 incomplete or a setup fault.
 """
 from __future__ import annotations
 
@@ -54,8 +58,17 @@ import run as al  # noqa: E402
 PROBE = {"input": [{"role": "user", "content": [{"type": "input_text", "text": "Say ok."}]}], "stream": True,
          "store": False, "max_output_tokens": 4, "reasoning": {"effort": "none"}, "temperature": 0.0}
 
-# The time each step takes on the GB10 validate box, with margin, for --deadline (seconds).
+# The time each step takes on the GB10 validate box, with margin, for --deadline (seconds); each server start adds
+# ROOM_WAIT_S at most for make_room.
 ESTIMATE = {"L3+L4": 4200, "L1": 600, "L2": 600, "P1": 120, "P2+P4": 1200, "P3": 720}
+
+# make_room: before every server start the gate's ballast pushes the page cache out, until the cache is at most
+# ROOM_CACHE_MB or MemAvailable is down to ROOM_TARGET_MB, within ROOM_WAIT_S. The prefix KV store sizes itself from
+# free memory, and free memory counts no page cache: on GB10 the server that started beside 32 GB of cache got no store
+# (14,441 MB free against 16,384 kept and 4,096 asked); the eight that started beside 7-24 GB all got 4,096 MB.
+ROOM_CACHE_MB = 16384
+ROOM_TARGET_MB = 10240   # P2's ballast target: the lowest MemAvailable the gate already takes the host to
+ROOM_WAIT_S = 120
 
 
 def utc():
@@ -110,7 +123,8 @@ def mem_now():
             for x in kv:
                 k, v = x.split("=")
                 psi[f"{kind}_{k}"] = float(v)
-    return {"mem_available_mb": m["MemAvailable"], "cached_mb": m.get("Cached"), "swap_free_mb": m.get("SwapFree"),
+    return {"mem_available_mb": m["MemAvailable"], "mem_free_mb": m.get("MemFree"), "cached_mb": m.get("Cached"),
+            "swap_free_mb": m.get("SwapFree"),
             "full_avg10": psi.get("full_avg10"), "full_avg60": psi.get("full_avg60"),
             "some_avg10": psi.get("some_avg10")}
 
@@ -152,8 +166,10 @@ class Server:
         self.log = d / "server.log"
         self.guard_log = d / "guard.log"
         self.p = self.guard = None
+        self.room = None
 
     def start(self):
+        self.room = self.g.make_room(self.d)
         cmd = [str(self.g.binary)] + self.args
         (self.d / "server.cmd").write_text(shlex.join(cmd) + "\n")
         self.t_spawn = time.time()
@@ -198,7 +214,8 @@ class Server:
     def record(self):
         fired, line = self.guard_fired()
         return {"args": self.args, "sparse_head": self.sparse_head(), "log": str(self.log.relative_to(self.g.out)),
-                "guard_fired": fired, "guard_line": line}
+                "guard_fired": fired, "guard_line": line,
+                "store": passrule.store_line(self.log.read_text(errors="replace")), "room": self.room}
 
     def __enter__(self):
         return self
@@ -307,6 +324,7 @@ class Gate:
             d = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
             self.deadline = (d if d > now else d + datetime.timedelta(days=1)).timestamp()
         self.sampler = Sampler(self.out / "samples.jsonl")
+        self.ballasts = []
 
     # --- plumbing ---
     def path(self, rep, step):
@@ -327,6 +345,41 @@ class Gate:
 
     def time_left(self, est):
         return self.deadline is None or time.time() + est <= self.deadline
+
+    def make_room(self, d):
+        """The host as a server should find it (ROOM_* above): no ballast of the gate's left, the page cache pushed
+        out by a short ballast, then free memory settled (two readings 1 s apart within 256 MB). Bounded by
+        ROOM_WAIT_S; the memory before and after goes in the server's record beside its prefix KV store."""
+        for b in self.ballasts:
+            if b.poll() is None:
+                b.terminate()
+                b.wait(60)
+        self.ballasts = []
+        label, self.sampler.label = self.sampler.label, "room"   # the squeeze is not the step's memory figure
+        t0, before = time.time(), mem_now()
+        cap = int(open("/proc/meminfo").readline().split()[1]) // 1024
+        squeeze = subprocess.Popen([sys.executable, str(HERE / "ballast.py"), "--target-mb", str(ROOM_TARGET_MB),
+                                    "--cap-mb", str(cap), "--max-seconds", str(ROOM_WAIT_S),
+                                    "--log", str(d / "room.jsonl")], stdin=subprocess.DEVNULL)
+        while time.time() - t0 < ROOM_WAIT_S and squeeze.poll() is None:
+            m = mem_now()
+            if m["cached_mb"] <= ROOM_CACHE_MB or m["mem_available_mb"] <= ROOM_TARGET_MB + 512:
+                break
+            time.sleep(0.2)
+        squeeze.send_signal(signal.SIGUSR1)
+        squeeze.wait(60)
+        squeezed = m = mem_now()
+        last = None
+        while time.time() - t0 < ROOM_WAIT_S:
+            m = mem_now()
+            if last is not None and abs(m["mem_free_mb"] - last) <= 256:
+                break
+            last = m["mem_free_mb"]
+            time.sleep(1.0)
+        self.sampler.label = label
+        keys = ("mem_available_mb", "mem_free_mb", "cached_mb")
+        return {"before": {k: before[k] for k in keys}, "cache_at_release_mb": squeezed["cached_mb"],
+                "after": {k: m[k] for k in keys}, "seconds": round(time.time() - t0, 1)}
 
     def n_streams(self, url, n, out, label, warm=False):
         cmd = [sys.executable, str(AGENTLONG / "n_streams.py"), "--url", url, "--streams", str(n), "--out", str(out),
@@ -350,8 +403,8 @@ class Gate:
         first_id, first_body = l3_first_turn(self.a.bodies)
         q1, q2, conv_sha = long_conversation()
         self.sampler.label = f"L3#{rep}"
-        cache_before = mem_now()["cached_mb"]
         with Server(self, d).start() as s:
+            cache_before = s.room["after"]["cached_mb"]
             t_ready = s.wait_ready()
             t_send = time.time()
             r = al.send(s.url, first_body)
@@ -443,6 +496,7 @@ class Gate:
             ballast = subprocess.Popen([sys.executable, str(HERE / "ballast.py"), "--target-mb",
                                         str(cfg["target_mb"]), "--max-seconds", "3600", "--log", str(blog)],
                                        stdin=subprocess.DEVNULL)
+            self.ballasts.append(ballast)
             # /health every second; a probe request every second once MemAvailable is under the reserve; until the
             # load has finished and at least one probe was sent (or 300 s passed without the reserve crossed).
             probes, health, t_b, crossed = [], [], time.time(), None
@@ -540,27 +594,66 @@ class Gate:
         complete = True
         for rep in range(1, self.a.reps + 1):
             for name, recs, fn, est in self.plan(rep):
-                if all(self.done(rep, r) for r in recs):
-                    continue
-                if not self.time_left(est):
-                    print(f"gate: {name} of repetition {rep} cannot finish before the deadline; stopping",
-                          file=sys.stderr)
+                if not self.run_step(rep, name, recs, fn, est):
                     complete = False
                     break
-                print(f"{utc()} rep {rep} {name}", flush=True)
-                try:
-                    fn()
-                except Exception as e:  # noqa: BLE001 - the step's failure is recorded, the run goes on
-                    for r in recs:
-                        if not self.path(rep, r).exists():
-                            self.save(rep, r, {"done": False, "failure": f"{type(e).__name__}: {e}"})
-                    print(f"{utc()} rep {rep} {name} failed: {e}", flush=True)
             if not complete:
                 break
         if complete:
             complete = self.rerun_l1()
         self.sampler.stop.set()
         return self.summarize(complete)
+
+    def run_step(self, rep, name, recs, fn, est):
+        """One step, unless it is done; once more when its server's prefix KV store was short. False: the deadline
+        stopped it."""
+        ran = False
+        while True:
+            short = self.store_short(rep, name, recs)
+            if not short and (ran or all(self.done(rep, r) for r in recs)):
+                return True
+            if not self.time_left(est + ROOM_WAIT_S):
+                print(f"gate: {name} of repetition {rep} cannot finish before the deadline; stopping", file=sys.stderr)
+                return False
+            if short:
+                self.keep_short_store(rep, name, recs)
+                print(f"{utc()} rep {rep} {name} again: its server's prefix KV store was short", flush=True)
+            else:
+                print(f"{utc()} rep {rep} {name}", flush=True)
+            ran = True
+            try:
+                fn()
+            except Exception as e:  # noqa: BLE001 - the step's failure is recorded, the run goes on
+                for r in recs:
+                    if not self.path(rep, r).exists():
+                        self.save(rep, r, {"done": False, "failure": f"{type(e).__name__}: {e}"})
+                print(f"{utc()} rep {rep} {name} failed: {e}", flush=True)
+
+    def store_short(self, rep, name, recs):
+        """An L1 or P2+P4 whose server got less prefix KV store than it asked for, not yet run again."""
+        if name not in ("L1", "P2+P4") or (self.out / f"rep{rep}" / f"{name}-short-store").exists():
+            return False
+        return any(self.done(rep, r) and passrule.store_short(json.loads(self.path(rep, r).read_text())) for r in recs)
+
+    def keep_short_store(self, rep, name, recs):
+        """The short-store attempt, kept whole beside the re-run: its directory and records go to <step>-short-store."""
+        keep = self.out / f"rep{rep}" / f"{name}-short-store"
+        src = self.out / f"rep{rep}" / name
+        if src.exists():
+            src.rename(keep)
+        keep.mkdir(parents=True, exist_ok=True)
+        for r in recs:
+            if self.path(rep, r).exists():
+                self.path(rep, r).rename(keep / f"{r}.json")
+
+    def short_store_attempts(self):
+        out = []
+        for p in sorted(self.out.glob("rep*/*-short-store/*.json")):
+            rec = json.loads(p.read_text())
+            out.append({"step": rec.get("step"), "rep": rec.get("rep"), "store": (rec.get("server") or {}).get("store"),
+                        "decode": (rec.get("metrics") or {}).get("stream_decode_tps_mean"),
+                        "kept": str(p.relative_to(self.out))})
+        return out
 
     def rerun_l1(self):
         """An L1 spread above 5% of its median: L1 once more, three times; the second set is the number."""
@@ -585,7 +678,7 @@ class Gate:
         if self.a.previous:
             prev = json.load(open(Path(self.a.previous) / "summary.json"))
         checks = passrule.evaluate(recs, prev, self.a.reps)
-        ok = passrule.verdict(checks)
+        ok, out = passrule.verdict(checks), passrule.outcome(checks)
         manifest = (AGENTLONG / "manifest.json").read_bytes()
         cmd = [str(HERE / "gate.sh"), "--platform", self.a.platform, "--build", self.a.build, "--out", self.a.out]
         if self.a.previous:
@@ -606,14 +699,21 @@ class Gate:
             "l4_idle_s": self.a.l4_idle_s, "l1_first_set": json.loads((self.out / "L1-first.json").read_text())
             if (self.out / "L1-first.json").exists() else None,
             "serve_args": pr["serve_args"], "p_steps": {"p1_cases": pr["p1_cases"], "p2": pr["p2"], "p3": pr["p3"]},
-            "complete": complete, "pass": ok and complete,
+            "complete": complete, "pass": ok and complete, "outcome": out, "setup_faults": passrule.faults(checks),
+            "prefix_kv_store": {f"{s}#{r.get('rep')}": (r.get("server") or {}).get("store")
+                                for s in passrule.STEPS for r in recs.get(s) or [] if r.get("server")},
+            "short_store_attempts": self.short_store_attempts(),
             "outputs_agree_with_reference": passrule.agreement(checks),
             "loads": passrule.loads(recs), "memory_pressure": mem, "checks": checks,
             "reference_outputs": ref, "records": recs, "written": utc()}
         (self.out / "summary.json").write_text(json.dumps(summary, indent=1) + "\n")
         print(passrule.render(checks))
-        print(("PASS" if ok else "FAIL") + ("" if complete else " (incomplete)"))
-        if not complete:
+        for k, st in summary["prefix_kv_store"].items():
+            print(f"store {k}: " + (f"{st['mb']} of {st['asked']} MB" if st else "no prefix KV store line"))
+        for a in summary["short_store_attempts"]:
+            print(f"short-store attempt {a['step']}#{a['rep']} kept at {a['kept']}: {a['store']['line']}")
+        print(out + ("" if complete else " (incomplete)"))
+        if not complete or out == "SETUP FAULT":
             return 4
         return 0 if ok else 1
 
