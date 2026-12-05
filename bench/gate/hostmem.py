@@ -74,6 +74,12 @@ def _linux_meminfo(path="/proc/meminfo"):
     return m
 
 
+def total_mb():
+    if MAC:
+        return int(_sysctl("hw.memsize")[0]) // MB
+    return _linux_meminfo()["MemTotal"]
+
+
 def available_mb():
     if MAC:
         return _mac_level()
@@ -100,6 +106,7 @@ def sample():
             for x in kv:
                 k, v = x.split("=")
                 psi[f"{kind}_{k}"] = float(v)
-    return {"mem_available_mb": m["MemAvailable"], "cached_mb": m.get("Cached"), "swap_free_mb": m.get("SwapFree"),
+    return {"mem_available_mb": m["MemAvailable"], "mem_free_mb": m.get("MemFree"), "cached_mb": m.get("Cached"),
+            "swap_free_mb": m.get("SwapFree"),
             "full_avg10": psi.get("full_avg10"), "full_avg60": psi.get("full_avg60"),
             "some_avg10": psi.get("some_avg10"), "pressure": psi.get("full_avg10")}

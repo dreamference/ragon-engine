@@ -10,7 +10,9 @@ The rule, as the document writes it:
   - every greedy output equal to the previous release (L1-L4, P2, P3);
   - L1 and L2 throughput at or above the previous median minus its spread;
   - L4 time to first token within the release plan's bar (no bar yet: the number is reported);
-  - P1-P4 as the table writes them, without exception.
+  - P1-P4 as the table writes them, without exception; P4's decode at or above the L1 bar (p4_bar).
+Every L1 and P2+P4 server must start with the prefix KV store it asked for (store_line): a server that got less is a
+setup fault, which gate.py re-runs once; one left in the records makes the run SETUP FAULT, neither PASS nor FAIL.
 Two checks hold with or without a previous release: the repetitions of a load give equal outputs, and every server
 the gate started loaded the sparse drafter head (production's head; a run without it is not comparable).
 A run without --previous is a baseline: the comparisons with the previous release read "not compared", every other
@@ -20,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import statistics
 import sys
 
@@ -35,6 +38,11 @@ REPORTED = {"L3": ("cold_start_s",), "L4": ("ttft_s",)}
 P4_ADMIT_S = 10.0
 FREEZE_S = 30.0          # a gap between two memory samples (taken every 0.5 s) above this is a freeze
 L1_SPREAD_RERUN = 0.05   # an L1 spread above 5% of its median is run once more
+# P4's bar is the L1 median minus the larger of the L1 spread and this share of the median. The spread of three
+# fresh-server L1 runs was 0.01 tok/s on Windows (one run on the Mac), while the same build's decode after pressure
+# measured 1.2 % below its L1 median there; GB10 across nine servers spread 0.85 %.
+P4_FLOOR_SHARE = 0.02
+STORE_STEPS = ("L1", "P2")   # the servers that must hold the full prefix KV store (P4 runs on P2's)
 
 
 def stats(values):
@@ -58,6 +66,41 @@ def loads(records):
     return out
 
 
+STORE_RE = re.compile(r"^prefix KV store: (?:(?P<mb>\d+) MB of (?P<asked>\d+) asked|off \((?P<free>\d+) MB free"
+                      r".*?(?P<asked_off>\d+) asked\))", re.M)
+
+
+def store_line(log_text):
+    """The prefix KV store a server started with, from its log line: {mb, asked, line}; None when the server prints
+    no such line (Metal has no prefix KV store)."""
+    m = STORE_RE.search(log_text or "")
+    if not m:
+        return None
+    line = log_text[m.start():].split("\n", 1)[0].strip()
+    if m["mb"] is not None:
+        return {"mb": int(m["mb"]), "asked": int(m["asked"]), "line": line}
+    return {"mb": 0, "asked": int(m["asked_off"]), "line": line}
+
+
+def store_short(rec):
+    """Whether a record's server got a smaller prefix KV store than it asked for."""
+    st = (rec.get("server") or {}).get("store")
+    return bool(st) and st["mb"] < st["asked"]
+
+
+def p4_bar(l1_values):
+    """P4's bar from the L1 runs: median minus max(spread, P4_FLOOR_SHARE of the median), and the old bar (median
+    minus spread) printed beside it for 0.9.10."""
+    st = stats(l1_values)
+    if st["median"] is None:
+        return None
+    floor = round(P4_FLOOR_SHARE * st["median"], 3)
+    slack = max(st["spread"], floor)
+    return {"n": len([v for v in l1_values if v is not None]), "median": st["median"], "spread": st["spread"],
+            "floor": floor, "used": "spread" if st["spread"] >= floor else f"{100 * P4_FLOOR_SHARE:g} % floor",
+            "bar": round(st["median"] - slack, 3), "old_bar": round(st["median"] - st["spread"], 3)}
+
+
 def diff(a, b):
     """Keys whose outputs differ, and keys present in only one of the two."""
     return sorted(k for k in set(a) | set(b) if a.get(k) != b.get(k))
@@ -68,8 +111,8 @@ def evaluate(records, previous=None, reps=3, steps=None):
     run left out (gate.py --steps; `steps` the records it planned, None for all)."""
     checks = []
 
-    def add(name, ok, detail=""):
-        checks.append({"name": name, "ok": ok, "detail": detail})
+    def add(name, ok, detail="", fault=False):
+        checks.append({"name": name, "ok": ok, "detail": detail, **({"fault": True} if fault else {})})
 
     for step in STEPS:
         recs = records.get(step) or []
@@ -195,23 +238,57 @@ def evaluate(records, previous=None, reps=3, steps=None):
         bad = diff(base, r.get("outputs") or {}) if base is not None else ["no unloaded L2-16-warm run"]
         add(f"P3#{rep} outputs equal to the unloaded run", not bad, ", ".join(bad[:8]))
 
-    l1 = (mine_loads.get("L1") or {}).get("stream_decode_tps_mean") or {}
+    for step in STORE_STEPS:
+        for r in records.get(step) or []:
+            st = (r.get("server") or {}).get("store")
+            if r.get("done") and st:
+                name = f"{step}#{r['rep']} server started with the full prefix KV store"
+                if st["mb"] < st["asked"]:
+                    add(name, None, f"{st['mb']} of {st['asked']} MB: SETUP FAULT (re-run once by the gate); "
+                        f"{st['line']}", fault=True)
+                else:
+                    add(name, True, f"{st['mb']} of {st['asked']} MB")
+
+    l1_runs = [(r.get("metrics") or {}).get("stream_decode_tps_mean") for r in records.get("L1") or [] if r.get("done")]
+    bar = p4_bar(l1_runs)
+    if bar:
+        add("L1 bar for P4", None, f"{bar['n']} fresh-server runs, median {bar['median']}, spread {bar['spread']}, "
+            f"{100 * P4_FLOOR_SHARE:g} % floor {bar['floor']}: bar {bar['bar']} (the {bar['used']}); "
+            f"the old bar (median minus spread) {bar['old_bar']}")
     for r in records.get("P4") or []:
         rep, t = r["rep"], r.get("admitted_after_s")
         add(f"P4#{rep} requests admitted again within {P4_ADMIT_S:.0f} s", t is not None and t <= P4_ADMIT_S,
             f"{t} s after the ballast was released")
         v = (r.get("metrics") or {}).get("stream_decode_tps_mean")
-        if l1.get("median") is None:
-            add(f"P4#{rep} L1 back within its spread", False, "no L1 median")
+        name = f"P4#{rep} L1 back within its spread"
+        if bar is None:
+            add(name, False, "no L1 median")
+            continue
+        ok = v is not None and v >= bar["bar"]
+        old = "pass" if v is not None and v >= bar["old_bar"] else "FAIL"
+        detail = (f"decode {v} tok/s against {bar['bar']} (L1 median {bar['median']} minus the {bar['used']}); "
+                  f"old bar {bar['old_bar']}: {old}")
+        if store_short(r):
+            add(name, None, f"not judged, its server's prefix KV store was short (SETUP FAULT); {detail}", fault=True)
         else:
-            bar = round(l1["median"] - l1["spread"], 3)
-            add(f"P4#{rep} L1 back within its spread", v is not None and v >= bar,
-                f"decode {v} tok/s against {bar} (L1 median {l1['median']}, spread {l1['spread']})")
+            add(name, ok, detail)
     return checks
 
 
 def verdict(checks):
-    return all(c["ok"] is not False for c in checks)
+    """True only when every check holds and none is a setup fault."""
+    return all(c["ok"] is not False for c in checks) and not faults(checks)
+
+
+def outcome(checks):
+    """PASS, FAIL, or SETUP FAULT (nothing failed, but a check could not be measured: the run says nothing)."""
+    if any(c["ok"] is False for c in checks):
+        return "FAIL"
+    return "SETUP FAULT" if faults(checks) else "PASS"
+
+
+def faults(checks):
+    return [c["name"] for c in checks if c.get("fault")]
 
 
 def agreement(checks):
@@ -224,7 +301,8 @@ def agreement(checks):
 
 def render(checks):
     mark = {True: "pass", False: "FAIL", None: "info"}
-    return "\n".join(f"{mark[c['ok']]:4}  {c['name']}" + (f": {c['detail']}" if c["detail"] else "") for c in checks)
+    return "\n".join(f"{'FAULT' if c.get('fault') else mark[c['ok']]:5} {c['name']}"
+                     + (f": {c['detail']}" if c["detail"] else "") for c in checks)
 
 
 def main(argv=None):
@@ -240,9 +318,9 @@ def main(argv=None):
             prev = json.load(f)
     checks = evaluate(s["records"], prev, s.get("repetitions", 3))
     print(render(checks))
-    ok = verdict(checks)
-    print("PASS" if ok else "FAIL")
-    return 0 if ok else 1
+    out = outcome(checks)
+    print(out)
+    return {"PASS": 0, "FAIL": 1}.get(out, 4)
 
 
 if __name__ == "__main__":
