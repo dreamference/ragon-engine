@@ -22,6 +22,9 @@ struct ChatOptions {
   std::vector<std::string>* images = nullptr;
 };
 
+// Image parts recognized by both admission and the chat template.
+bool is_image_part(const nlohmann::ordered_json& part);
+
 // `messages` and `tools` are the request's JSON (chat-completions shape). Throws std::invalid_argument
 // with a message for the client on malformed input.
 std::string render_chat(const nlohmann::ordered_json& messages, const nlohmann::ordered_json& tools,

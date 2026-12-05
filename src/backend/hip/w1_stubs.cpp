@@ -46,6 +46,8 @@ void embed_rows(const gpu::bf16* src, int rows, int hidden, float* h, gpu::Strea
 namespace ragon {
 
 // The vision tower (core/vision.cu); never constructed while its constructor is a stub.
+const char* VisionTower::unsupported_backend() { return "HIP"; }
+
 VisionTower::VisionTower(const std::string&, int) { not_ported("VisionTower::VisionTower"); }
 VisionTower::~VisionTower() { not_ported("VisionTower::~VisionTower"); }
 void VisionTower::forward(const uint16_t*, int, int, gpu::bf16*, gpu::Stream, int, std::vector<uint16_t>*) {

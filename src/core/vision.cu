@@ -422,6 +422,8 @@ const __nv_bfloat16* VisionTower::upload(const Checkpoint& ck, const std::string
   return static_cast<const __nv_bfloat16*>(p);
 }
 
+const char* VisionTower::unsupported_backend() { return nullptr; }
+
 VisionTower::VisionTower(const std::string& model_dir, int max_patches) : max_patches_(max_patches) {
   if (max_patches < 4 || max_patches % 4 != 0) throw std::runtime_error("vision: max_patches must be a multiple of 4");
   Checkpoint ck(model_dir);

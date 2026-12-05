@@ -378,6 +378,7 @@ struct ServerContext {
   // Images (VISION §20.3 (c)): on when the engine has the tower; <|image_pad|>'s id, each image's id in prompts, the
   // processor's settings.
   bool vision = false;
+  const char* unsupported_image_backend = nullptr;
   int image_pad = -1;
   ImageRegistry* images = nullptr;
   ProcessorConfig processor;
@@ -2183,7 +2184,7 @@ class Handler : public proxygen::RequestHandler {
       std::string text;
       if (auto buf = body_.move()) text = buf->moveToFbString().toStdString();
       json body = json::parse(text);
-      job.req = parse_request(body, chat, ctx_.vision);
+      job.req = parse_request(body, chat, ctx_.vision, ctx_.unsupported_image_backend);
       job.req.share_scope = share_scope_;
       if (job.req.session_key.empty()) job.req.session_key = thread_key_;
       job.lora = resolve_adapter(job.req);
@@ -2493,7 +2494,7 @@ class Handler : public proxygen::RequestHandler {
     try {
       std::string text;
       if (auto buf = body_.move()) text = buf->moveToFbString().toStdString();
-      job.req = parse_responses_request(json::parse(text), ctx_.vision);
+      job.req = parse_responses_request(json::parse(text), ctx_.vision, false, ctx_.unsupported_image_backend);
       job.req.share_scope = share_scope_;
       if (job.req.session_key.empty()) job.req.session_key = thread_key_;
       job.lora = resolve_adapter(job.req);
@@ -2701,11 +2702,7 @@ int main(int argc, char** argv) try {
   int sparse_head_dynamic = 16384;
   int sparse_head_batch = ragon::EngineOptions{}.sparse_head_batch;  // eng-fanout-policy
   bool draft_off_wide = false;                                  // eng-fanout-policy
-#if defined(RAGON_BACKEND_HIP)
-  std::string vision = "off", jpeg = "gpu";  // the HIP build has no vision tower yet (backend/hip/w1_stubs.cpp)
-#else
-  std::string vision = "on", jpeg = "gpu";  // images (VISION §20.3)
-#endif
+  std::string vision = ragon::VisionTower::unsupported_backend() ? "off" : "on", jpeg = "gpu";
   long vision_max_pixels = 16777216;
   int vision_cache_mb = 512;
   // LoRA adapters (LORA §4): the library, the adapters loaded at start (name=dir, each dir one name in the library),
@@ -3095,6 +3092,7 @@ int main(int argc, char** argv) try {
   ctx.im_end = tok.token_id("<|im_end|>");
   static ragon::serve::ImageRegistry image_registry;
   ctx.vision = engine.has_vision();
+  if (!ctx.vision) ctx.unsupported_image_backend = ragon::VisionTower::unsupported_backend();
   ctx.image_pad = tok.token_id("<|image_pad|>");
   ctx.images = &image_registry;
   ctx.processor.max_pixels = vision_max_pixels;

@@ -35,6 +35,9 @@ struct VisionConfig {
 
 class VisionTower {
  public:
+  // Null for a working tower, or the backend name for the client error from a stub build.
+  static const char* unsupported_backend();
+
   // Loads model.visual.* from the checkpoint directory onto the current GPU and allocates scratch for images of up to
   // `max_patches` patches (the processor's maximum is 65,536).
   VisionTower(const std::string& model_dir, int max_patches);
