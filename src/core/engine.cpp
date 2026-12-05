@@ -1821,6 +1821,18 @@ void Engine::forward_rows(const int* ids, int M, Pass pass, int keep_at, std::sp
     return use_dev_pos_ ? kernels::DevPos(g.s->pos + off, pos_dev_ + i, off).with_rope(0, rdelta_dev_ + i)
                         : kernels::DevPos(g.s->pos + off).with_rope(g.s->rope_delta, nullptr);
   };
+  // The siblings share one branch state, but each needs its own end-of-prompt snap. Only the
+  // capturing segment may need two state-kernel calls. The row-wise projections still run once.
+  auto prefill_ranges = [&](const Seg& sg, auto kernel) {
+    int first = 0;
+    if (sg.branch_keep > 0) {
+      const int end = sg.keep_at > sg.branch_keep ? sg.branch_keep : sg.rows;
+      kernel(sg.row0, end, sg.s->pos, soft_slot_, sg.branch_keep);
+      first = end;
+    }
+    if (first < sg.rows)
+      kernel(sg.row0 + first, sg.rows - first, sg.s->pos + first, sg.s->snap, sg.keep_at - first);
+  };
   // Several sequences (M4 stage 4): the state kernels take them all in one launch, each row at its sequence's
   // position and in its sequence's caches and state; a captured graph reads the positions from pos_dev_[i].
   const bool multi = segs.size() > 1;
@@ -2268,10 +2280,10 @@ void Engine::forward_rows(const int* ids, int M, Pass pass, int keep_at, std::sp
         }
       } else if (quantized_ && joint_prefill) {  // each sequence from its own conv window, its snap inside the pass
         for (const Seg& sg : segs) {
-          const size_t r0 = sg.row0;
-          const bool kp = sg.keep_at > 0 && sg.keep_at < sg.rows;
-          kernels::gdn_conv_prefill(t2_ + r0 * C, mixed + r0 * C, sg.s->conv[slot], L.conv, sg.rows, C, stream_,
-                                    kp ? sg.s->snap.conv[slot] : nullptr, sg.keep_at);
+          prefill_ranges(sg, [&](size_t row, int n, int, const StateSlot& target, int at) {
+            kernels::gdn_conv_prefill(t2_ + row * C, mixed + row * C, sg.s->conv[slot], L.conv, n, C, stream_,
+                                      at > 0 ? target.conv[slot] : nullptr, at);
+          });
         }
       } else if (quantized_) {
         kernels::gdn_conv_prefill(t2_, mixed, s_->conv[slot], L.conv, M, C, stream_,
@@ -2283,11 +2295,11 @@ void Engine::forward_rows(const int* ids, int M, Pass pass, int keep_at, std::sp
       mark("gdn_conv");
       if (quantized_ && joint_prefill)
         for (const Seg& sg : segs) {
-          const size_t r0 = sg.row0;
-          const bool kp = sg.keep_at > 0 && sg.keep_at < sg.rows;
-          kernels::gdn_recurrent_prefill(mixed + r0 * C, g + r0 * c.lin_v_heads, beta + r0 * c.lin_v_heads, sg.s->gdn[slot],
-                                         core_ + r0 * Vs, sg.rows, c.lin_k_heads, c.lin_v_heads, sg.s->pos, stream_,
-                                         kp ? sg.s->snap.gdn[slot] : nullptr, sg.keep_at);
+          prefill_ranges(sg, [&](size_t row, int n, int pos, const StateSlot& target, int at) {
+            kernels::gdn_recurrent_prefill(mixed + row * C, g + row * c.lin_v_heads, beta + row * c.lin_v_heads,
+                                           sg.s->gdn[slot], core_ + row * Vs, n, c.lin_k_heads, c.lin_v_heads,
+                                           pos, stream_, at > 0 ? target.gdn[slot] : nullptr, at);
+          });
         }
       else if (quantized_)
         kernels::gdn_recurrent_prefill(mixed, g, beta, s_->gdn[slot], core_, M, c.lin_k_heads, c.lin_v_heads, s_->pos,
@@ -2656,6 +2668,7 @@ Engine::PrefillCursor Engine::begin_prefill(const std::vector<int>& prompt, bool
   const int kv_reuse = plan.kv_reuse;
   const bool from_kv = plan.from_kv;
   const int branch_at = plan.branch_at;
+  cur.branch_at = branch_at;
   cur.kv_epoch = ++kv_epoch_;
   if (kv_tree_ && !from_scratch) kv_tree_->touch(kvm, cur.kv_epoch);
   // The store's clock (its LRU order): every entry on this prompt's prefix is used by this prefill, and the
@@ -2900,6 +2913,30 @@ std::vector<std::exception_ptr> Engine::prefill_joint(std::span<PrefillCursor* c
       rows += r;
       ++b;
     }
+    // Widen a batch only when its complete suffixes fit and its only interior cut is the
+    // same soft branch checkpoint. Keep the ordinary chunk plan for mixed batches.
+    auto shares_branch = [&](const PrefillCursor& cur) {
+      const auto& first = *curs[a];
+      const int pos = first.branch_at;
+      const int end = static_cast<int>(cur.prompt.size());
+      if (pos <= cur.next || pos >= end || cur.next != first.next || cur.branch_at != pos ||
+          sessions_[cur.session].scope != sessions_[first.session].scope ||
+          !std::binary_search(cur.soft.begin(), cur.soft.end(), pos)) return false;
+      auto bound = std::upper_bound(cur.bounds.begin(), cur.bounds.end(), cur.next);
+      auto soft = std::upper_bound(cur.soft.begin(), cur.soft.end(), cur.next);
+      return (bound == cur.bounds.end() || *bound >= end) && *soft == pos &&
+             (std::next(soft) == cur.soft.end() || *std::next(soft) >= end) &&
+             std::equal(cur.prompt.begin(), cur.prompt.begin() + pos, first.prompt.begin());
+    };
+    bool shared = b - a > 1;
+    int full_rows = 0;
+    for (size_t k = a; shared && k < b; ++k) {
+      const auto& cur = *curs[k];
+      const int count = static_cast<int>(cur.prompt.size()) - cur.next;
+      shared = count <= opts_.prefill_chunk - full_rows && shares_branch(cur);
+      if (shared) full_rows += count;
+    }
+    if (shared) rows = full_rows;
     if (b - a == 1) {  // alone: prefill_chunk itself
       PrefillCursor& cur = *curs[a];
       joint_sessions_[a] = cur.session;
@@ -2924,7 +2961,7 @@ std::vector<std::exception_ptr> Engine::prefill_joint(std::span<PrefillCursor* c
       ChunkRun r;
       r.t = t;
       r.i = cur.next;
-      r.end = joint_chunk_end(cur);
+      r.end = shared ? static_cast<int>(cur.prompt.size()) : joint_chunk_end(cur);
       r.n = r.end - r.i;
       r.pos0 = s.pos;
       r.cap0 = row;
@@ -2932,6 +2969,12 @@ std::vector<std::exception_ptr> Engine::prefill_joint(std::span<PrefillCursor* c
       if (r.keep_at > 0) s.snap_pos = -1;  // the snap is rewritten by the pass
       Seg g{&s, row, r.n};
       g.keep_at = r.keep_at;
+      if (shared) {
+        const auto& first = *curs[a];
+        const bool same_snap = first.snap_at == first.branch_at && first.snap_at < static_cast<int>(first.prompt.size());
+        r.branch_state = same_snap ? &sessions_[first.session].snap : &soft_slot_;
+        if (k == a && !same_snap) g.branch_keep = cur.branch_at - cur.next;
+      }
       segs.push_back(g);
       ids.insert(ids.end(), cur.prompt.begin() + r.i, cur.prompt.begin() + r.end);
       runs.push_back(r);
@@ -2953,6 +2996,8 @@ std::vector<std::exception_ptr> Engine::prefill_joint(std::span<PrefillCursor* c
       select_session(cur.session);
       std::copy(joint_logits_.begin() + k * V, joint_logits_.begin() + (k + 1) * V, logits_.begin());
       try {
+        // A non-finite leader cannot donate its captured state to the other sessions.
+        if (out[a]) runs[k - a].branch_state = nullptr;
         chunk_end(cur, runs[k - a]);
       } catch (...) {
         out[k] = std::current_exception();
@@ -3080,6 +3125,7 @@ bool Engine::chunk_end(PrefillCursor& cur, const ChunkRun& run) {
     s_->snap_pos = snap_at;
   }
   if (run.soft_at > 0) save_checkpoint(run.soft_at, cur.ckpt_epoch, &soft_slot_, true);  // captured inside the pass
+  if (run.branch_state) save_checkpoint(cur.branch_at, cur.ckpt_epoch, run.branch_state, true);
   const bool soft_end = std::binary_search(cur.soft.begin(), cur.soft.end(), end);
   if (end < L && (soft_end || std::binary_search(cur.bounds.begin(), cur.bounds.end(), end)))
     save_checkpoint(end, cur.ckpt_epoch, nullptr, soft_end);

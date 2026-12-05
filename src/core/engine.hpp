@@ -306,6 +306,7 @@ class Engine {
     std::vector<int> prompt;
     int next = 0;          // the first position not yet processed
     int snap_at = 0;       // where the end-of-prompt state is kept
+    int branch_at = 0;     // aligned end of the shared prefix, if any
     int window = 0;        // the drafter's context starts here
     std::vector<int> bounds;  // chunk ends where checkpoints are saved
     std::vector<int> soft;    // positions whose states are captured inside a pass and saved (BACKLOG 35)
@@ -637,6 +638,7 @@ class Engine {
     int row0, rows;
     const kernels::TreeDesc* td = nullptr;  // a batched verify's tree for this sequence (tree_ is the one-row step's)
     int keep_at = -1;  // a joint prefill's row (from row0) whose state goes to this sequence's snap (-1: none)
+    int branch_keep = -1;  // one sibling captures the shared checkpoint into soft_slot_
   };
   void forward_rows(const int* ids, int M, Pass pass, int keep_at, std::span<const Seg> segs);
   // The runs of segs whose sessions map the same KV pages (attention_rows_cascade); none in a flat cache.
@@ -1283,6 +1285,7 @@ class Engine {
   struct ChunkRun {
     int i = 0, end = 0, keep_at = -1, n = 0, pos0 = 0;
     int soft_at = -1;  // the soft point whose state the pass captured into soft_slot_ (-1: none, or the snap)
+    const StateSlot* branch_state = nullptr;  // the checkpoint captured by a sibling in this joint pass
     int cap0 = 0;      // the chunk's first row in the drafter capture (a joint prefill's segment row0)
     std::chrono::steady_clock::time_point t;
   };
