@@ -3036,6 +3036,14 @@ int main(int argc, char** argv) try {
   }
   opts.max_context = max_context;
   opts.sessions = sessions;
+  if (sessions == 1) {
+    // The scheduler overlaps a prefill only with a different resident session.
+    opts.side_prefill = 0;
+#if defined(RAGON_BACKEND_HIP) && defined(__linux__)
+    // Shorter tiles keep single-session scratch inside the UMA carve-out. Respect larger contended chunks.
+    if (contended <= 256) opts.prefill_chunk = 256;
+#endif
+  }
   std::cerr << "loading " << model_dir << " ...\n";
   ragon::Engine engine(model_dir, opts);
   std::cerr << "loaded " << engine.model().device_bytes() / 1e9 << " GB of weights\n";

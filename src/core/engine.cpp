@@ -439,8 +439,7 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : opts_(opts) {
   if (const char* e = std::getenv("RAGON_BRANCH_CKPT")) branch_checkpoints_ = std::atoi(e) != 0;
   inpass_ = opts_.inpass_checkpoints;
   if (const char* e = std::getenv("RAGON_CKPT_INPASS")) inpass_ = std::atoi(e) != 0;
-  if (inpass_ && !ckpt_slots_.empty()) soft_slot_ = alloc_slot();
-  else inpass_ = false;
+  inpass_ = inpass_ && !ckpt_slots_.empty();
   commit_overlap_ = opts_.commit_overlap && draft_ != nullptr;
   if (const char* e = std::getenv("RAGON_COMMIT_OVERLAP")) commit_overlap_ = draft_ != nullptr && std::atoi(e) != 0;
   if (const char* e = std::getenv("RAGON_COMMIT_NOSYNC")) commit_nosync_ = std::atoi(e) != 0;
@@ -454,6 +453,8 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : opts_(opts) {
   }
   gdn_fused_ = commit_overlap_ && commit_state_batch_;  // on by default since 2026-11-10 (exact; RAGON_MK_GDN_FUSED=0 turns it off)
   if (const char* e = std::getenv("RAGON_MK_GDN_FUSED")) gdn_fused_ = commit_overlap_ && commit_state_batch_ && std::atoi(e);
+  // Only a joint verify can defer a recurrence to the following verify.
+  gdn_fused_ = gdn_fused_ && sessions_.size() > 1;
   if (gdn_fused_) {
     pend_dev_ = alloc<int>(2 * kernels::kMaxSeqs);
     check(gpu::memset_sync(pend_dev_, 0, 2 * kernels::kMaxSeqs * sizeof(int)), "pending rows");
@@ -2993,6 +2994,12 @@ Engine::ChunkRun Engine::chunk_begin(PrefillCursor& cur, int max_tokens) {
   if (caught.size() > 1) {
     end = caught[1];
     caught.resize(1);
+  }
+  // Allocate the soft checkpoint's 149 MiB only on its first interior boundary. If the device is short,
+  // finish the chunk at that boundary, where the normal checkpoint path can save the live state.
+  if (!caught.empty() && n_linear_ > 0 && soft_slot_.gdn.empty() && !try_alloc_slot(&soft_slot_)) {
+    end = caught.front();
+    caught.clear();
   }
   // The end-of-prompt state at snap_at < end is captured inside the pass (no separate pass for the tail).
   int keep_at = snap_at > i && snap_at < end ? snap_at - i : -1;

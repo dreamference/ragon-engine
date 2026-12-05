@@ -38,11 +38,13 @@ void Engine::alloc_verify_rows() {
   topk_scratch_ = alloc<float>(kernels::topk_scratch_floats(B, 64));
   vals_dev_ = alloc<float>(size_t(B) * 64);
   ids_out_dev_ = alloc<int>(size_t(B) * 64);
+  // One sequence verifies at most 32 rows, including its tree. Only distinct sessions can share a batch.
+  const size_t verify_rows = sessions_.size() == 1 ? kernels::kMaxSeqRows : kernels::kMaxStreamRows;
   for (size_t i = 0; i < s_->gdn.size(); ++i) {
-    v_pre_.push_back(alloc<float>(size_t(B) * C));
-    v_post_.push_back(alloc<float>(size_t(B) * C));
-    v_g_.push_back(alloc<float>(size_t(B) * c.lin_v_heads));
-    v_beta_.push_back(alloc<float>(size_t(B) * c.lin_v_heads));
+    v_pre_.push_back(alloc<float>(verify_rows * C));
+    v_post_.push_back(alloc<float>(verify_rows * C));
+    v_g_.push_back(alloc<float>(verify_rows * c.lin_v_heads));
+    v_beta_.push_back(alloc<float>(verify_rows * c.lin_v_heads));
   }
 }
 
