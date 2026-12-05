@@ -173,6 +173,7 @@
 #include "serve/floor.hpp"
 #include "serve/pairing.hpp"
 #include "serve/step_trace.hpp"
+#include "serve/stop_ban.hpp"
 #ifdef RAGON_HAS_GRAMMAR
 #include "serve/structured.hpp"
 #endif
@@ -982,7 +983,8 @@ class Scheduler {
       for (Running* e : ended) {
         if (e->side_flight) ctx_.engine->side_abandon();  // its chunk's pass finishes before the session is reused
         ctx_.engine->touch_session(e->job.session);  // the session's clock restarts however the request ended
-        if (ctx_.structured) ctx_.engine->set_constraint(e->job.session, nullptr);  // the matcher ends with it
+        // The matcher or the stop ban ends with it (a reused session must not keep it).
+        if (ctx_.structured || ctx_.engine->constrained(e->job.session)) ctx_.engine->set_constraint(e->job.session, nullptr);
         release_lora(e->job);
         running_.erase(std::find_if(running_.begin(), running_.end(), [&](const auto& p) { return p.get() == e; }));
       }
@@ -1174,7 +1176,7 @@ class Scheduler {
     if (r.prefilling) return false;
     // A constrained speculative turn joins as a drafting sequence (its rows carry their masks); as a rider it steps
     // alone (riders sample unmasked on the device).
-    if (ctx_.structured && rider(r) && ctx_.engine->constrained(r.job.session)) return false;
+    if (rider(r) && ctx_.engine->constrained(r.job.session)) return false;
     return spec_step(r) ? batchable(r) : ctx_.engine->can_step_batch(r.job.session);
   }
   // The requests that step with r (r first, then the others in running order) while their rows fit one pass;
@@ -1717,8 +1719,10 @@ class Scheduler {
     r.in_think = j.req.reasoning;  // the prompt ends inside <think>
     r.logits = eng.logits();
     // Structured output: the request's matcher from here to its end, armed after `</think>` when it thinks.
-    if (ctx_.structured)
-      eng.set_constraint(j.session, j.constraint ? j.constraint() : nullptr, j.req.reasoning ? ctx_.think_end : -1);
+    // The stop ban (ignore_eos) holds from the first token, thinking included.
+    if (ctx_.structured || j.constraint)
+      eng.set_constraint(j.session, j.constraint ? j.constraint() : nullptr,
+                         j.req.reasoning && !j.req.ignore_eos ? ctx_.think_end : -1);
     // `pending` holds chosen tokens not yet emitted: the first from the prefill's logits, then a
     // speculative step's accepted drafts and its next token, or a plain step's sample.
     r.pending = {eng.sample(r.logits, j.req.sampling, eng.history())};
@@ -2213,6 +2217,9 @@ class Handler : public proxygen::RequestHandler {
       attach_images(job);
 #ifdef RAGON_HAS_GRAMMAR
       constrain(job);
+#endif
+      ban_stops(job);
+#ifdef RAGON_HAS_GRAMMAR
     } catch (const grammar::Error& e) {  // the schema or the tools outside the subset: stage 1's code and text
       send_json(downstream_, 400, error_body(e.what(), "invalid_request_error", e.code));
       return;
@@ -2470,6 +2477,16 @@ class Handler : public proxygen::RequestHandler {
       });
     }
     scheduler_.submit(std::move(job));
+  }
+
+  // `ignore_eos` (serve/stop_ban.hpp): the end-of-sequence token and <|im_end|> banned from the request's output, each
+  // choice its own ban. parse_request refuses it with structured output; a grammar here as well is a 400 too.
+  void ban_stops(Job& job) {
+    if (!job.req.ignore_eos) return;
+    if (job.constraint) throw std::invalid_argument("ignore_eos cannot be combined with structured output");
+    const int words = (ctx_.engine->config().vocab + 31) / 32;  // the grammar's width too (grammar::mask_words)
+    const std::vector<int> banned{ctx_.engine->config().eos_token, ctx_.im_end};
+    job.constraint = [words, banned] { return std::make_shared<StopBan>(words, banned); };
   }
 
 #ifdef RAGON_HAS_GRAMMAR

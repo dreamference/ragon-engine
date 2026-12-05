@@ -18,6 +18,8 @@
 #include "core/lookup.hpp"
 #include "core/tree.hpp"
 #include "core/walk.hpp"
+#include "core/sampling.hpp"
+#include "serve/stop_ban.hpp"
 
 namespace {
 
@@ -806,6 +808,67 @@ bool check_dead_accept() {
   return ok;
 }
 
+// ignore_eos (serve/stop_ban.hpp) over the toy vocabulary, 61 and 62 standing in for the end-of-sequence token and
+// <|im_end|>: the mask allows every id but those; the sampler and the drafter's chain walk never choose one; a walk
+// whose rows hold neither is the plain walk, so a request whose output would not have stopped is unchanged.
+bool check_stop_ban() {
+  bool ok = true;
+  constexpr int kEos = 61, kImEnd = 62;
+  ragon::serve::StopBan ban(kToyWords, {kEos, kImEnd, -1});
+  std::vector<int32_t> m(kToyWords, 0);
+  ban.fill(m.data());
+  for (int id = 0; id < kToyV; ++id) ok &= ragon::mask_allows(m.data(), id) == (id != kEos && id != kImEnd);
+  ok &= !ban.accept(kEos) && !ban.accept(kImEnd) && ban.accept(0) && ban.accept(63) && !ban.terminated();
+  // The sampler: the stop ranked first and second, greedy takes the third; a draw never lands on either.
+  std::vector<float> logits(kToyV, 0.f);
+  logits[kEos] = 9.f;
+  logits[kImEnd] = 8.f;
+  logits[7] = 7.f;
+  std::mt19937_64 rng(41);
+  ragon::SamplingParams greedy;
+  greedy.temperature = 0.f;
+  ok &= ragon::sample_logits(logits, greedy, {}, rng) == kEos;
+  ok &= ragon::sample_logits_masked(logits, greedy, {}, rng, m.data()) == 7;
+  ragon::SamplingParams drawn;  // the checkpoint's defaults: temperature 1, top_k 20, top_p 0.95
+  for (int i = 0; i < 2000; ++i) {
+    const int t = ragon::sample_logits_masked(logits, drawn, {}, rng, m.data());
+    ok &= t != kEos && t != kImEnd;
+  }
+  // The chain walk: no draft is a stop; without one among the candidates, the drafts are the plain walk's.
+  int same = 0;
+  for (int trial = 0; trial < 2000; ++trial) {
+    const bool g = trial % 2 == 0;
+    const int E = 1 + trial % 11;
+    Lattice l = random_lattice(rng, E, 4, kToyV - 1);
+    std::vector<int32_t> masks(size_t(E + 1) * kToyWords, 0);
+    std::mt19937_64 r1(trial), r2(trial);
+    ragon::ChainWalk w, plain;
+    for (ragon::ChainWalk* x : {&w, &plain}) {
+      x->E = E;
+      x->K = l.K;
+      x->cand = l.cand.data();
+      x->scores = l.scores.data();
+      x->greedy = g;
+      x->temperature = 0.7;
+    }
+    w.con = &ban;
+    w.armed = true;
+    w.masks = masks.data();
+    w.words = kToyWords;
+    ragon::walk_chain(w, r1);
+    ragon::walk_chain(plain, r2);
+    for (int e = 0; e < w.cut; ++e) ok &= w.drafts[e] != kEos && w.drafts[e] != kImEnd;
+    const bool stop_offered = std::any_of(l.cand.begin(), l.cand.end(), [](int c) { return c == kEos || c == kImEnd; });
+    if (!stop_offered) {
+      ok &= w.drafts == plain.drafts && w.q == plain.q && w.cut == E;
+      ++same;
+    }
+  }
+  ok &= same > 500;
+  std::printf("stop ban (ignore_eos): never chosen, otherwise the plain walk %s\n", ok ? "ok" : "FAIL");
+  return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -825,6 +888,7 @@ int main() {
   ok &= check_walk_tree();
   ok &= check_walk_fixed();
   ok &= check_dead_accept();
+  ok &= check_stop_ban();
   std::printf(ok ? "all spec tests passed\n" : "SPEC TESTS FAILED\n");
   return ok ? 0 : 1;
 }
