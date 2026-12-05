@@ -372,10 +372,52 @@ static void test_structured_fields() {
   EXPECT(r.tools.empty() && r.custom_formats.empty());
 }
 
+// `ignore_eos` (API §3): absent or null is off and changes nothing else; true needs a cap and no structured output; any
+// other value is a 400. Chat and completions read it.
+static void test_ignore_eos() {
+  namespace rs = ragon::serve;
+  const std::string msgs = R"("messages":[{"role":"user","content":"hi"}])";
+  auto chat = [&](const std::string& extra) { return rs::parse_request(json::parse("{" + msgs + extra + "}"), true); };
+  auto refused = [&](const std::string& extra) {
+    try {
+      chat(extra);
+    } catch (const std::invalid_argument&) {
+      return true;
+    }
+    return false;
+  };
+  EXPECT(!chat("").ignore_eos);
+  EXPECT(!chat(R"(,"ignore_eos":null,"max_tokens":8)").ignore_eos);
+  EXPECT(!chat(R"(,"ignore_eos":false)").ignore_eos);  // false needs no cap
+  {  // Fit's writing request, as the card sends it
+    const rs::Request r = chat(R"(,"max_tokens":256,"temperature":0,"stream":true,"stream_options":{"include_usage":true},
+      "chat_template_kwargs":{"enable_thinking":false},"ignore_eos":true)");
+    const rs::Request plain = chat(R"(,"max_tokens":256,"temperature":0,"stream":true,"stream_options":{"include_usage":true},
+      "chat_template_kwargs":{"enable_thinking":false})");
+    EXPECT(r.ignore_eos && r.max_tokens == 256 && r.include_usage && r.stream && !r.reasoning);
+    EXPECT(!plain.ignore_eos && plain.prompt_text == r.prompt_text && plain.sampling.temperature == r.sampling.temperature);
+  }
+  EXPECT(chat(R"(,"ignore_eos":true,"max_completion_tokens":128)").ignore_eos);
+  EXPECT(refused(R"(,"ignore_eos":"true","max_tokens":8)"));
+  EXPECT(refused(R"(,"ignore_eos":1,"max_tokens":8)"));
+  EXPECT(refused(R"(,"ignore_eos":true)"));  // no cap: it would run to the end of the context
+  EXPECT(refused(R"(,"ignore_eos":true,"max_tokens":0)"));
+  EXPECT(refused(R"(,"ignore_eos":true,"max_tokens":8,"response_format":{"type":"json_object"})"));
+  const std::string tools = R"(,"tools":[{"type":"function","function":{"name":"a","parameters":{"type":"object"}}}])";
+  EXPECT(refused(tools + R"(,"ignore_eos":true,"max_tokens":8,"tool_choice":"required")"));
+  EXPECT(refused(tools + R"(,"ignore_eos":true,"max_tokens":8,"tool_choice":{"type":"function","function":{"name":"a"}})"));
+  EXPECT(refused(tools + R"(,"ignore_eos":true,"max_tokens":8,"parallel_tool_calls":false)"));
+  EXPECT(!refused(tools + R"(,"ignore_eos":true,"max_tokens":8)"));  // tool_choice auto is not constrained
+  EXPECT(!refused(R"(,"ignore_eos":true,"max_tokens":8,"response_format":{"type":"text"})"));
+  const rs::Request c = rs::parse_request(json::parse(R"({"prompt":"hi","ignore_eos":true,"max_tokens":4})"), false);
+  EXPECT(c.ignore_eos && c.max_tokens == 4);
+}
+
 int main() {
   test_repetition();
   test_response_items();
   test_structured_fields();
+  test_ignore_eos();
 
   {
     // P4c: X-Ragon-Share-Scope is opaque; absent or empty is the unscoped scope 0, any value a scope that is never 0.
