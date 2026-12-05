@@ -42,7 +42,9 @@ Written down before each release's run, and the same for every release:
   that moves an output says why, and `tests/validate` holds its new references;
 - L1 and L2 throughput no lower than the previous release's median minus its spread;
 - L4 time to first token within the bar of the release plan;
-- P1-P4 as in the table, with no exception.
+- P1-P4 as in the table, with no exception;
+- during P2-P4 no freeze (two memory samples, taken every 0.5 s, never more than 30 s apart) and the server not
+  killed (by the guard or by the kernel).
 
 A failure blocks the release; the gate is not re-run until it passes.
 
@@ -76,3 +78,31 @@ recorded run. The settings the GB10 profile uses:
 
 The ballast (`bench/gate/ballast.py`) locks and writes anonymous memory until MemAvailable reaches its target, gives
 memory back within 1,024 MB of the floor, and frees everything when signalled or when the driver exits.
+
+## The Mac (Metal)
+
+`bench/gate/gate.sh --platform mac --build DIR --models DIR --out RUNDIR` with the profile `bench/gate/mac.json`: the
+128 GB recipe the Mac node starts (`--sessions 4 --max-context 262144 --chunk 2048`, the drafter and its sparse
+head), the model directories under `--models` by their `local` names (the Mac boxes keep no Hugging Face cache).
+Unified memory has no MemAvailable and no PSI; `bench/gate/hostmem.py` and ragon-serve's reader use one definition:
+
+- available memory: the kernel's own figure, `kern.memorystatus_level` (the percent jetsam counts as available) of
+  `hw.memsize`: 127,139 MB (97 %) on an idle 128 GiB M2 Ultra. vm_stat's free + file-backed + purgeable pages, the
+  first definition, is sampled beside it but not used: under the ballast its free pages saw-tooth by ~12 GB about once
+  a second (median 18.5 GB, minimum 5.4 GB while the level held 18-19 % = 24 GB), so no floor can be read from it;
+- pressure: the kernel's level (`kern.memorystatus_vm_pressure_level`: 1 normal, 2 warning, 4 critical, where
+  jetsam kills); beside it the compressor's occupancy, swap in use and swap-outs, reported per step.
+
+The floor and the stop rule are the GB10's, read the macOS way, and fixed before the first Mac run:
+`bench/agentlong/mem_guard.sh` kills the server when available memory is below 8,192 MB, when the level is critical
+for 5 s, or when swap in use grows by more than 2,048 MB. The Metal server locks its buffers and in-place weights
+(mlock): unlocked, macOS hands the slot pages a conversation has not reached yet to other processes. The ballast locks its pages (on macOS a locked page is
+wired, as Metal's buffers are while the GPU runs) and fills them with a random pattern, which the compressor cannot
+shrink. P1's cases are a host reserve no machine has and 16 sessions of 262,144 tokens (16 x 16.2 GiB). P2 refuses
+below 24,576 MB (ragon-serve's Metal default) with a ballast target of 22,528 MB, not the GB10's 12,288 and 10,240:
+macOS defends ~15 % of memory by swapping, and with the server's ~95 GB locked on 128 GB a ballast aiming at 10 GB
+swapped 58,888 pages and stalled at 19.7 GB, while at 22-23.6 GB it swapped 404 pages in 300 s. P3 keeps the GB10's 8
+sessions and 16 warm streams but serves at `--max-context 131072`: t14's prompt is 65,451 tokens, so at
+65,536 it stopped after 85 tokens with finish `length` where the unloaded run wrote 613, on both Studios. 8 slots at
+131,072 hold about as much as the default 4 at 262,144. A run leaves steps out with `--steps` (for instance the pressure steps and the loads they
+compare with: `--steps L1,L2-8-cold,L2-16-warm,P1,P2+P4,P3`); the pass rule reports a step left out as not run.

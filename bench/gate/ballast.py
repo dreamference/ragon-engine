@@ -5,13 +5,14 @@ down to a target and holds it there until signalled.
     ballast.py --target-mb 10240 [--floor-mb 8192] [--cap-mb 65536] [--max-seconds 1800] [--log FILE]
 
 It maps anonymous memory in chunks, locks each chunk (mlock, so the kernel cannot swap it out and give the memory
-back) and writes every page. Every 0.1 s it reads MemAvailable and adds a chunk while it is above the target, or
+back; on macOS a locked page is wired, as the GPU's buffers are while it runs) and writes every page with a random
+pattern (macOS compresses a page of one repeated byte to almost nothing, so an unlocked ballast of 0x5a held ~0). Every 0.1 s it reads MemAvailable and adds a chunk while it is above the target, or
 gives one back when it falls within the margin of the floor: the server's own allocations move MemAvailable too, and
 the floor (8,192 MB, the line mem_guard.sh kills a server at) must never be crossed. A target closer to the floor
 than the margin is refused at start.
 
 It stops and frees everything on SIGTERM, SIGINT or SIGUSR1, when the process that started it exits, and after
---max-seconds. Its OOM score is the highest the kernel allows, so it is the first process the kernel kills.
+--max-seconds. On Linux its OOM score is the highest the kernel allows, so it is the first process the kernel kills.
 One JSON line per change goes to --log: time, MemAvailable, the MB held.
 """
 from __future__ import annotations
@@ -24,6 +25,8 @@ import signal
 import sys
 import time
 
+import hostmem
+
 MB = 1 << 20
 FLOOR_MB = 8192
 MARGIN_MB = 1024   # the ballast gives memory back when MemAvailable is within this of the floor
@@ -31,12 +34,7 @@ CHUNK_MB = 512     # the largest step; near the target the step is the remaining
 SETTLE_MB = 256    # within this of the target the ballast holds still
 
 
-def mem_available_mb(path="/proc/meminfo"):
-    with open(path) as f:
-        for ln in f:
-            if ln.startswith("MemAvailable:"):
-                return int(ln.split()[1]) // 1024
-    raise RuntimeError("no MemAvailable in " + path)
+PATTERN = os.urandom(MB)   # one random MB, repeated: no 16 KiB page of it compresses
 
 
 def check_target(target_mb, floor_mb=FLOOR_MB):
@@ -65,7 +63,8 @@ def step_mb(avail_mb, target_mb, held_mb, floor_mb=FLOOR_MB, cap_mb=1 << 30, chu
 
 class Chunks:
     """Anonymous mappings made with libc, so they can be locked and unmapped exactly."""
-    PROT_RW, MAP_PRIVATE_ANON = 0x1 | 0x2, 0x02 | 0x20
+    PROT_RW = 0x1 | 0x2
+    MAP_PRIVATE_ANON = 0x02 | (0x1000 if hostmem.MAC else 0x20)   # MAP_ANON is 0x1000 on macOS, 0x20 on Linux
 
     def __init__(self):
         self.libc = ctypes.CDLL(None, use_errno=True)
@@ -87,7 +86,8 @@ class Chunks:
             return False
         if self.libc.mlock(p, size) != 0:
             self.locked = False   # RLIMIT_MEMLOCK: still touched, but the kernel may swap it
-        ctypes.memset(p, 0x5a, size)
+        for off in range(0, size, MB):
+            ctypes.memmove(p + off, PATTERN, min(MB, size - off))
         self.held.append((p, n_mb))
         return True
 
@@ -102,10 +102,12 @@ class Chunks:
 
 
 def die_with_parent():
+    """Linux: the kernel kills the ballast when its parent exits. macOS has no such call: the loop checks getppid."""
     try:
         ctypes.CDLL(None).prctl(1, signal.SIGKILL)   # PR_SET_PDEATHSIG
     except (OSError, AttributeError):
         pass
+    return os.getppid()
 
 
 def main(argv=None):
@@ -114,13 +116,14 @@ def main(argv=None):
     ap.add_argument("--floor-mb", type=int, default=FLOOR_MB)
     ap.add_argument("--cap-mb", type=int, default=96 * 1024)
     ap.add_argument("--max-seconds", type=float, default=1800)
+    ap.add_argument("--chunk-mb", type=int, default=CHUNK_MB)
     ap.add_argument("--log")
     a = ap.parse_args(argv)
     why = check_target(a.target_mb, a.floor_mb)
     if why:
         print("ballast: " + why, file=sys.stderr)
         return 2
-    die_with_parent()
+    parent = die_with_parent()
     try:
         with open("/proc/self/oom_score_adj", "w") as f:
             f.write("1000")
@@ -132,9 +135,9 @@ def main(argv=None):
     log = open(a.log, "a") if a.log else sys.stdout
     ch, t0, last = Chunks(), time.time(), None
     try:
-        while not stop and time.time() - t0 < a.max_seconds:
-            avail = mem_available_mb()
-            d = step_mb(avail, a.target_mb, ch.mb(), a.floor_mb, a.cap_mb)
+        while not stop and time.time() - t0 < a.max_seconds and os.getppid() == parent:
+            avail = hostmem.available_mb()
+            d = step_mb(avail, a.target_mb, ch.mb(), a.floor_mb, a.cap_mb, a.chunk_mb)
             if d > 0 and not ch.add(d):
                 d = 0
             elif d < 0:
@@ -149,7 +152,8 @@ def main(argv=None):
     finally:
         ch.drop_all()
         log.write(json.dumps({"t": round(time.time(), 2), "released": True,
-                              "reason": "signal" if stop else "max-seconds"}) + "\n")
+                              "reason": "signal" if stop else ("max-seconds" if os.getppid() == parent
+                                                                               else "parent exited")}) + "\n")
         log.flush()
     return 0
 
