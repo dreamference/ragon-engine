@@ -277,6 +277,46 @@ inline MemoryBudget memory_budget(size_t fixed_bytes, long dev_free_mb, long dev
   return {host_avail_mb, host_reserve_mb, false};
 }
 
+// The host's installed memory in MB (src/serve/host_memory.cpp); -1 when it cannot be read.
+long host_total_mb();
+
+// The smallest start the given configuration can make: one session at one KV page (64 positions) with the plan's fixed
+// part (weights, scratch, with --kv-pages the prefix KV store and a one-page pool). No --sessions, --max-context or
+// --kv-pool-mb makes a start smaller than this.
+inline MemoryPlan smallest_start(const ModelConfig& c, size_t weight_bytes, size_t scratch, bool drafter,
+                                 const KvPlanInputs& kv) {
+  MemoryPlan p = plan_memory(c, weight_bytes, 1, kKvPageTokens, drafter, kv.on, scratch);
+  if (kv.on) plan_kv_pool(p, c, kKvPageTokens, -1, 0, kv.store_bytes, -1);
+  return p;
+}
+
+inline std::string gib(size_t bytes) {
+  char b[32];
+  std::snprintf(b, sizeof b, "%.1f GiB", bytes / double(size_t(1) << 30));
+  return b;
+}
+
+// A refusal a user reads first when no start fits the machine at all: the smallest start (`least`) and the reserve
+// exceed the judged memory's installed total (`total_mb`: the carve-out's size, or the host's RAM), so no --sessions,
+// --max-context or closed program helps (a smaller prefix store or no drafter lowers the minimum itself). Empty when
+// some start could fit the total (the plan's own refusal then says what to change) or nothing is judged. Qwen3.8-27B NVFP4 with its drafter and the 4,096 MiB prefix store needs 32.2 GiB beside the
+// 16 GiB host reserve, so a machine with 32 GiB of shared memory is refused here.
+inline std::string refuse_machine(const MemoryPlan& least, long total_mb, const MemoryBudget& m,
+                                  const std::string& model) {
+  if (m.avail_mb < 0 || m.reserve_mb <= 0 || total_mb <= 0) return "";
+  if (long(least.total() >> 20) + m.reserve_mb <= total_mb) return "";
+  const size_t total = size_t(total_mb) << 20, keep = size_t(m.reserve_mb) << 20;
+  std::ostringstream o;
+  o << (m.device ? "This GPU has " : "This machine has ") << gib(total)
+    << (m.device ? " of its own memory" : " of memory") << " and keeps " << gib(keep)
+    << " of it free for the system, which leaves " << gib(total > keep ? total - keep : 0)
+    << " for the model; " << (model.empty() ? std::string("this model") : model) << " needs at least "
+    << gib(least.total()) << " (weights " << gib(least.weights) << ", working memory "
+    << gib(least.scratch + least.store) << ", the smallest context " << gib(least.sessions + least.kv_pool)
+    << "). Use a machine with more memory.";
+  return o.str();
+}
+
 // --plan-only's line (read by Ragon's pre-load check): what runs and the plan's bytes, the page pool and the prefix KV
 // store included (P4f; scratch_bytes holds the measured terms beside the weights, sessions, pool and store).
 // sessions, batch, max_context and planned_bytes are the contract; the pool's fields and the reserve are additive.
