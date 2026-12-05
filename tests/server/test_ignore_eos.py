@@ -18,6 +18,8 @@ SHORT = [{"role": "user", "content": "Answer with one word only: what colour is 
 FIT = {"temperature": 0, "stream": True, "stream_options": {"include_usage": True},
        "chat_template_kwargs": {"enable_thinking": False}, "repetition_detection": False}
 PLAIN = {"presence_penalty": 0.01}  # decodes without the drafter
+LONG = [{"role": "user", "content": "Write a long, detailed essay on the history of bridges, from stepping stones to "
+                                    "suspension bridges. Do not stop early."}]
 
 
 def run(server, messages, max_tokens, ignore_eos=None, extra=None):
@@ -49,17 +51,31 @@ def test_ignore_eos_false_is_the_default(server):
     assert run(server, SHORT, 64, ignore_eos=False) == run(server, SHORT, 64)
 
 
-def test_ignore_eos_four_streams_beside_a_default_request(server):
-    """Fit's step 4: four distinct prompts at once, 128 tokens each, and an ordinary request beside them."""
+def test_ignore_eos_four_streams_beside_default_requests(server):
+    """Fit's step 4: four distinct prompts at once, 128 tokens each, and two ordinary requests beside them: one that
+    stops early and one that runs to its cap, so its rows share the banned streams' verifies all the way."""
     prompts = [[{"role": "user", "content": f"Answer with one word only: what is {a} plus {a}?"}] for a in (1, 2, 3, 4)]
-    solo = run(server, SHORT, 64)
-    with concurrent.futures.ThreadPoolExecutor(5) as pool:
+    solo_short = run(server, SHORT, 64)
+    solo_long = run(server, LONG, 160)
+    assert solo_long[1] == "length" and solo_long[2] == 160, solo_long
+    with concurrent.futures.ThreadPoolExecutor(6) as pool:
         banned = [pool.submit(run, server, p, 128, True) for p in prompts]
-        beside = pool.submit(run, server, SHORT, 64)
+        beside_short = pool.submit(run, server, SHORT, 64)
+        beside_long = pool.submit(run, server, LONG, 160)
         results = [f.result() for f in banned]
-        assert beside.result() == solo
+        assert beside_short.result() == solo_short
+        assert beside_long.result() == solo_long
     for text, finish, n in results:
         assert finish == "length" and n == 128, (finish, n, text)
+
+
+def test_ignore_eos_with_several_choices(server):
+    """`n` choices: each its own ban, each to the cap (non-streamed; usage counts every choice's tokens)."""
+    body = {"model": server.model, "messages": SHORT, "max_tokens": 32, "temperature": 0, "n": 2, "ignore_eos": True,
+            "repetition_detection": False, "chat_template_kwargs": {"enable_thinking": False}}
+    out = server.post("/v1/chat/completions", body)
+    assert [c["finish_reason"] for c in out["choices"]] == ["length", "length"], out
+    assert out["usage"]["completion_tokens"] == 64, out["usage"]
 
 
 def test_ignore_eos_on_completions(server):
