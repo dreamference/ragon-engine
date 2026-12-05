@@ -130,37 +130,36 @@ void Engine::alloc_scratch() {
   const size_t M = opts_.prefill_chunk;
   const int C = c.lin_conv_channels(), Vs = c.lin_value_size();
   const int qsize = c.heads * c.head_dim, kvsize = c.kv_heads * c.head_dim;
+  const size_t partials = kernels::attention_rows_scratch_floats(std::max(kAttnSlice, kernels::kMaxStreamRows),
+                                                                 c.heads, c.head_dim, opts_.max_context);
   h_ = alloc<float>(M * c.hidden);
   xn_ = alloc<float>(M * c.hidden);
-  t1_ = alloc<float>(M * c.intermediate);
-  t2_ = alloc<float>(M * c.intermediate);
-  mixed_ = alloc<float>(M * C);
-  z_ = alloc<float>(M * Vs);
+  // The head writes logits after the last layer's FFN. Both use this pass's stream.
+  t1_ = logits_dev_ = alloc<float>(std::max(M * c.intermediate, size_t(kernels::kMaxStreamRows) * c.vocab));
+  // A layer runs either attention or DeltaNet, followed by its FFN. The DeltaNet projection
+  // and FFN use t2_; the attention mixer uses q_gate_. Each concurrent pass owns its own set.
+  t2_ = q_gate_ = alloc<float>(M * std::max({c.intermediate, C, 2 * qsize}));
+  mixed_ = attn_scratch_ = alloc<float>(std::max(M * C, partials));
+  z_ = q_ = alloc<float>(M * std::max(Vs, qsize));
+  core_ = gate_ = alloc<float>(M * std::max(Vs, qsize));
+  normed_ = attn_ = alloc<float>(M * std::max(Vs, qsize));
   a_ = alloc<float>(M * c.lin_v_heads);
   b_ = alloc<float>(M * c.lin_v_heads);
   g_ = alloc<float>(M * c.lin_v_heads);
   beta_ = alloc<float>(M * c.lin_v_heads);
-  core_ = alloc<float>(M * Vs);
-  normed_ = alloc<float>(M * Vs);
   lora_t_ = opts_.lora_slots > 0 ? alloc<float>(std::max<size_t>(M, kernels::kMaxStreamRows) * kernels::kLoraRankRows)
                                  : nullptr;  // the drafter's rows too
-  q_gate_ = alloc<float>(M * 2 * qsize);
   k_ = alloc<float>(M * kvsize);
   v_ = alloc<float>(M * kvsize);
-  q_ = alloc<float>(M * qsize);
-  gate_ = alloc<float>(M * qsize);
-  attn_ = alloc<float>(M * qsize);
-  attn_scratch_ = alloc<float>(kernels::attention_rows_scratch_floats(std::max(kAttnSlice, kernels::kMaxStreamRows),
-                                                                      c.heads, c.head_dim, opts_.max_context));
-  logits_dev_ = alloc<float>(size_t(kernels::kMaxStreamRows) * c.vocab);
   xh_ = alloc<gpu::half>(size_t(kernels::kMaxStreamRows) * std::max(c.intermediate, std::max(c.hidden, std::max(C, qsize))));
   xinv_ = alloc<float>(kernels::kMaxStreamRows);
   x_bf16_ = alloc<gpu::bf16>(M * std::max(c.intermediate, std::max(c.hidden, C)));
   const size_t widest = std::max<size_t>(c.intermediate, std::max(c.hidden, std::max(C, 2 * qsize)));
   xq_ = alloc<uint8_t>(M * widest);         // FP8 activations, or NVFP4 in the first half
   xsf_ = alloc<uint8_t>(M * widest / 16);  // NVFP4 block scales
-  xq2_ = alloc<uint8_t>(M * c.intermediate / 2);  // the FFN's fused gate/up output (the down projection's input)
-  xsf2_ = alloc<uint8_t>(M * c.intermediate / 16);
+  // The fused gate/up writes packed values and scales instead of the two FP32 intermediates.
+  xq2_ = reinterpret_cast<uint8_t*>(t1_);
+  xsf2_ = reinterpret_cast<uint8_t*>(t2_);
   // --prefill-bf16's tensors live in the FP32 buffers they replace (each BF16 [M][n] fits its FP32 [M][n]).
   xn_bf16_ = reinterpret_cast<gpu::bf16*>(xn_);
   t2_bf16_ = reinterpret_cast<gpu::bf16*>(t2_);
