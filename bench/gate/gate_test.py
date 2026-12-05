@@ -11,7 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -416,10 +416,36 @@ class AmdMemory(unittest.TestCase):
             r["L1"][0]["gpu_release"] = {"release": {"ok": False}}
             self.assertIn("L1#1 release VRAM and GTT returned to baseline", failing(p.evaluate(r)))
 
+    def test_paged_evictions_use_idle_sessions_and_recover_older_logs(self):
+        r = run()
+        rec = r["P3"][0]
+        rec.update(kv_reclaims=3, evictions=0)
+        with tempfile.TemporaryDirectory() as tmp:
+            gate = g.Gate.__new__(g.Gate)
+            gate.out, gate.check_gpu = Path(tmp), False
+            gate.a = Mock(reps=1)
+            log = gate.out / "rep1/P3/server.log"
+            log.parent.mkdir(parents=True)
+            record_path = gate.path(1, "P3")
+            record_path.write_text(json.dumps(rec))
+            prefix = "KV pool: 3 prefix KV store entries evicted for 10 pages"
+            idle = "KV pool: idle session 2 evicted (3 pages its own) for 10 pages"
+            for lines, expected in (([], None), ([prefix], 0), ([prefix, idle, idle], 2)):
+                if lines:
+                    log.write_text("\n".join(lines))
+                graded = gate.records()["P3"][0]
+                self.assertEqual(graded["kv_session_evictions"], expected)
+                r["P3"][0] = graded
+                self.assertEqual(failing(p.evaluate(r)), [] if expected else ["P3#1 sessions were evicted (LRU)"])
+            self.assertEqual(json.loads(record_path.read_text()), rec)
+            for measured in (0, None, 2):
+                record_path.write_text(json.dumps(dict(rec, kv_session_evictions=measured)))
+                self.assertEqual(gate.records()["P3"][0]["kv_session_evictions"], measured)
+
     def test_missing_turn_and_absent_kv_pressure_fail(self):
         r = run()
         r["P2"][0]["turns_accounted"] = False
-        r["P3"][0]["kv_reclaims"] = 0
+        r["P3"][0].update(kv_reclaims=0, kv_session_evictions=1)
         self.assertEqual(failing(p.evaluate(r)), ["P2#1 every request finished or was refused with host_memory_low",
                                                   "P3#1 reclaimed KV pages under pressure"])
 

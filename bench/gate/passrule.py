@@ -195,7 +195,8 @@ def evaluate(records, previous=None, reps=3):
         if "kv_reclaims" in r:
             add(f"P3#{rep} reclaimed KV pages under pressure", r["kv_reclaims"] > 0, f"{r['kv_reclaims']} reclaims")
         add(f"P3#{rep} no request failed", r.get("errors") == 0, f"{r.get('errors')} errors")
-        add(f"P3#{rep} sessions were evicted (LRU)", (r.get("evictions") or 0) > 0, f"{r.get('evictions')} evictions")
+        evicted = r.get("kv_session_evictions") if "kv_reclaims" in r else r.get("evictions")
+        add(f"P3#{rep} sessions were evicted (LRU)", (evicted or 0) > 0, f"{evicted} evictions")
         base = unloaded.get(rep)
         bad = diff(base, r.get("outputs") or {}) if base is not None else ["no unloaded L2-16-warm run"]
         add(f"P3#{rep} outputs equal to the unloaded run", not bad, ", ".join(bad[:8]))

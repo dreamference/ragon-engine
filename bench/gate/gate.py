@@ -298,14 +298,14 @@ def post_probe(url, model):
     return {"status": r.status, "code": code, "retry_after": r.getheader("Retry-After"), "t": round(time.time(), 2)}
 
 
-def eviction_count(url):
+def eviction_count(url, metric="session_evictions_total"):
     try:
         c = http.client.HTTPConnection("127.0.0.1", int(url.rsplit(":", 1)[1]), timeout=10)
         c.request("GET", "/metrics")
         txt = c.getresponse().read().decode()
     except OSError:
         return None
-    v = re.findall(r"^ragon:session_evictions_total(?:\{[^}]*\})? ([0-9.e+-]+)$", txt, re.M)
+    v = re.findall(r"^ragon:" + re.escape(metric) + r"(?:\{[^}]*\})? ([0-9.e+-]+)$", txt, re.M)
     return sum(float(x) for x in v) if v else None
 
 
@@ -645,12 +645,16 @@ class Gate:
         self.sampler.label = f"P3#{rep}"
         with Server(self, d, cfg["server_flags"]).start() as s:
             s.wait_ready()
+            paged = "--kv-pool-mb" in cfg["server_flags"]
             e0 = eviction_count(s.url)
+            kv0 = eviction_count(s.url, "kv_session_evictions_total") if paged else None
             rc = self.n_streams(s.url, cfg["streams"], d / "requests.jsonl", f"P3-rep{rep}", warm=cfg["warm"])
             e1 = eviction_count(s.url)
             outputs, errors, metrics = self.load_requests(d / "requests.jsonl")
             pressure = {}
-            if "--kv-pool-mb" in cfg["server_flags"]:
+            if paged:
+                kv1 = eviction_count(s.url, "kv_session_evictions_total")
+                pressure["kv_session_evictions"] = None if kv0 is None or kv1 is None else kv1 - kv0
                 log = s.log.read_text(errors="replace")
                 pressure["kv_reclaims"] = len(re.findall(r"^KV pool: (?:idle session .* evicted|[0-9]+ prefix KV store entries evicted)", log, re.M))
             self.save(rep, "P3", {**pressure, "done": rc == 0, "exit": rc, "server": s.record(),
@@ -678,7 +682,15 @@ class Gate:
             for step in passrule.STEPS:
                 p = self.path(rep, step)
                 if p.exists():
-                    record = json.load(open(p))
+                    record = json.loads(p.read_text())
+                    if step == "P3" and "kv_reclaims" in record and "kv_session_evictions" not in record:
+                        # Older pooled runs saved only the slot-replacement metric. Each idle-session
+                        # line accompanies one increment of kv_session_evictions_total in the server.
+                        log = p.parent / "P3/server.log"
+                        record["kv_session_evictions"] = None
+                        if log.is_file():
+                            events = re.findall(r"^KV pool: idle session [0-9]+ evicted \(", log.read_text(errors="replace"), re.M)
+                            record["kv_session_evictions"] = len(events)
                     if self.check_gpu:
                         record["gpu_release"] = self.releases(rep, step)
                     recs.setdefault(step, []).append(record)
