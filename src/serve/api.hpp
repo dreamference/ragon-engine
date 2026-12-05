@@ -121,6 +121,9 @@ struct Request {
   // `repetition_detection` (API §9): the fields the request set, -1 for those it left to the server's
   // default; `false` sets them all to 0 (off). resolve_repetition() makes the rule the request runs with.
   RepetitionDetection repetition{-1, -1, -1, -1};
+  // `ignore_eos` (chat, completions; API §3, the vLLM-shaped extension): the output runs to its token cap, the
+  // end-of-sequence token and <|im_end|> never chosen (serve/stop_ban.hpp). Needs a cap; refused with structured output.
+  bool ignore_eos = false;
 };
 
 // A model the server does not serve: a 404 with code model_not_found (LORA §5), where std::invalid_argument is a 400.

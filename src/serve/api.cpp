@@ -344,6 +344,20 @@ Request parse_request(const json& body, bool chat, bool vision) {
       throw std::invalid_argument("repetition_detection must be an object or a boolean");
     }
   }
+  if (body.contains("ignore_eos") && !body["ignore_eos"].is_null()) {
+    if (!body["ignore_eos"].is_boolean()) throw std::invalid_argument("ignore_eos must be a boolean");
+    r.ignore_eos = body["ignore_eos"].get<bool>();
+  }
+  if (r.ignore_eos) {
+    // Without a cap the output would run to the end of the context (65,536 tokens at --max-context's default).
+    if (r.max_tokens <= 0)
+      throw std::invalid_argument("ignore_eos needs max_tokens or max_completion_tokens above 0");
+    // One constraint per request: a grammar's end is a stop the ban would refuse.
+    if (!r.response_format.is_null() || r.tool_choice_required || !r.tool_choice_named.empty() ||
+        (!r.parallel_tool_calls && !r.tools.empty()))
+      throw std::invalid_argument("ignore_eos cannot be combined with structured output (response_format, a required "
+                                  "or named tool_choice, or parallel_tool_calls: false)");
+  }
   return r;
 }
 
