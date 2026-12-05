@@ -349,6 +349,39 @@ void test_template_and_expansion() {
   expect(code == "invalid_image", "placeholders and images must match");
 }
 
+void test_backend_without_vision() {
+  const json user = {{"role", "user"}, {"content", "continue"}};
+  const json assistant = {{"role", "assistant"}, {"content", "ok"}};
+  const json chat_part = {{"type", "image_url"}, {"image_url", {{"url", "data:image/png;base64,AA=="}}}};
+  const json response_part = {{"type", "input_image"}, {"image_url", "data:image/png;base64,AA=="}};
+  auto refused = [](const json& items, bool responses) {
+    try {
+      if (responses) parse_responses_request({{"input", items}}, false, false, "HIP");
+      else parse_request({{"messages", items}}, true, false, "HIP");
+    } catch (const std::invalid_argument& e) {
+      return std::string(e.what()) == "images are not supported on the HIP backend";
+    }
+    return false;
+  };
+  for (bool responses : {false, true}) {
+    const json image = {{"role", "user"}, {"content", json::array({responses ? response_part : chat_part})}};
+    expect(refused(json::array({image}), responses), "unsupported backend refuses the current image");
+    expect(refused(json::array({image, assistant, user}), responses), "unsupported backend refuses a historical image");
+  }
+  for (const char* type : {"function_call_output", "custom_tool_call_output"}) {
+    const json tool = {{"type", type}, {"call_id", "c"}, {"output", json::array({response_part})}};
+    expect(refused(json::array({tool, user}), true), "unsupported backend refuses a historical tool image");
+  }
+  // Image-looking text is ordinary input, including a literal placeholder token.
+  const std::string text = "explain image_url and <|image_pad|>";
+  const json chat = {{"messages", json::array({{{"role", "user"}, {"content", text}}})}};
+  const json response = {{"input", text}};
+  expect(parse_request(chat, true, false, "HIP").prompt_text == parse_request(chat, true).prompt_text,
+         "unsupported backend keeps the text-only chat prompt");
+  expect(parse_responses_request(response, false, false, "HIP").prompt_text == parse_responses_request(response).prompt_text,
+         "unsupported backend keeps the text-only Responses prompt");
+}
+
 void test_rope_rows() {
   // [a, b, <vs>, image 2 x 3 merged (6), <ve>, c, <vs>, image 4 x 1 (4), <ve>, d]: transformers' get_rope_index gives
   // text at its running position, an image's (t, h, w) = (P, P + r, P + c), then P + max(rows, cols).
@@ -393,6 +426,7 @@ int main() {
   test_resize();
   test_patches();
   test_template_and_expansion();
+  test_backend_without_vision();
   test_rope_rows();
   std::printf(failures ? "VISION INPUT TESTS FAILED (%d)\n" : "all vision input tests passed\n", failures);
   return failures ? 1 : 0;

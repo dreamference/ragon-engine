@@ -53,8 +53,7 @@ std::string render_content(const json& content, bool is_system, std::vector<std:
     std::string out;
     for (const json& item : content) {
       const std::string type = item.value("type", "");
-      if (item.contains("image") || item.contains("image_url") || type == "image" || type == "image_url" ||
-          type == "input_image") {
+      if (is_image_part(item)) {
         if (!vision) {
           // No vision encoder (--vision off): the image is stood in for by a placeholder, so the turn goes on. A
           // 400 here ends the turn in Codex (API §7).
@@ -109,6 +108,13 @@ void dump(const json& v, std::string& out) {
 }
 
 }  // namespace
+
+bool is_image_part(const json& part) {
+  if (!part.is_object()) return false;
+  const auto type = part.find("type");
+  return part.contains("image") || part.contains("image_url") ||
+         (type != part.end() && (*type == "image" || *type == "image_url" || *type == "input_image"));
+}
 
 std::string python_json(const json& v) {
   std::string out;

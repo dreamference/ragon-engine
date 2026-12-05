@@ -863,7 +863,7 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
     Request& q = job->req;
     if (q.n != 1) throw std::invalid_argument("n > 1 is not supported on the Metal backend");
     if (q.logprobs) throw std::invalid_argument("logprobs are not supported on the Metal backend");
-    if (!q.image_urls.empty()) throw std::invalid_argument("images are not supported on the Metal backend");
+    if (!q.image_urls.empty()) reject_backend_images("Metal");
     q.repetition = resolve_repetition(q, S.repetition);
     job->prompt = q.prompt_ids.empty() ? S.tok->encode(q.prompt_text) : q.prompt_ids;
     for (int t : job->prompt)

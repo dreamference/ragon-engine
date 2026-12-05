@@ -161,9 +161,13 @@ constexpr const char* kCustomToolInput = "input";
 // parameters; failing all that, the arguments text itself.
 std::string custom_tool_input(const std::string& arguments);
 
+// Backend-specific 400 invalid_request_error used when a build cannot accept image parts.
+[[noreturn]] void reject_backend_images(const char* backend);
+
+// A non-null unsupported_backend rejects image parts before normalization can discard them.
 // Throws std::invalid_argument with a message for the client. `vision`: the server has the vision tower, so
 // image parts render production's placeholder and fill Request::image_urls (without it they render `[image]`).
-Request parse_request(const json& body, bool chat, bool vision = false);
+Request parse_request(const json& body, bool chat, bool vision = false, const char* unsupported_backend = nullptr);
 
 // The Responses API (what Ragon's agent calls), converted to a chat request the way SGLang does:
 // instructions and developer messages become one leading system message, function calls and their
@@ -174,7 +178,8 @@ Request parse_request(const json& body, bool chat, bool vision = false);
 // `type: namespace` tool (Codex's multi_agent_v1) are offered as plain functions and Request::tool_namespaces maps
 // each name back, so ResponseItems returns the call with its `namespace` and the agent routes it. Hosted tools
 // (`web_search`) are not offered: the server has nothing to run them with.
-Request parse_responses_request(const json& body, bool vision = false, bool namespaces = false);
+Request parse_responses_request(const json& body, bool vision = false, bool namespaces = false,
+                                const char* unsupported_backend = nullptr);
 
 struct ToolCall {
   std::string name;

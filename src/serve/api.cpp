@@ -218,10 +218,35 @@ std::string workload_of(const json& body) {
     throw std::invalid_argument("ragon.workload must be a string");
   return declared_workload(body);
 }
+
+// Inspect message parts and tool result parts before the text-only parser normalizes them away.
+void check_image_input(const json& body, bool responses, const char* unsupported_backend) {
+  if (!unsupported_backend) return;
+  const auto items = body.find(responses ? "input" : "messages");
+  if (items == body.end() || !items->is_array()) return;
+  for (const json& item : *items) {
+    if (!item.is_object()) continue;
+    const char* field = "content";
+    if (responses) {
+      const auto type = item.find("type");
+      if (type != item.end() && (*type == "function_call_output" || *type == "custom_tool_call_output"))
+        field = "output";
+      else if (type != item.end() && *type != "message") continue;
+    }
+    const auto parts = item.find(field);
+    if (parts != item.end() && parts->is_array() && std::any_of(parts->begin(), parts->end(), is_image_part))
+      reject_backend_images(unsupported_backend);
+  }
+}
 }  // namespace
 
-Request parse_request(const json& body, bool chat, bool vision) {
+[[noreturn]] void reject_backend_images(const char* backend) {
+  throw std::invalid_argument(std::string("images are not supported on the ") + backend + " backend");
+}
+
+Request parse_request(const json& body, bool chat, bool vision, const char* unsupported_backend) {
   if (!body.is_object()) throw std::invalid_argument("the request body must be a JSON object");
+  if (chat) check_image_input(body, false, unsupported_backend);
   Request r;
   r.chat = chat;
   r.stream = get_or(body, "stream", false);
@@ -779,8 +804,9 @@ json as_parts(const json& c) {
 
 }  // namespace
 
-Request parse_responses_request(const json& body, bool vision, bool namespaces) {
+Request parse_responses_request(const json& body, bool vision, bool namespaces, const char* unsupported_backend) {
   if (!body.is_object()) throw std::invalid_argument("the request body must be a JSON object");
+  check_image_input(body, true, unsupported_backend);
   json messages = json::array();
   if (body.contains("instructions") && body["instructions"].is_string() && !body["instructions"].get<std::string>().empty())
     messages.push_back({{"role", "system"}, {"content", body["instructions"]}});
