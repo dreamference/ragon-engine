@@ -30,6 +30,7 @@
 
 #include "backend/runtime.hpp"  // gpu::Stream, Event, GraphExec, MemPool, bf16, half and the runtime calls (BACKEND §5.2)
 
+#include "core/checkpoint_plan.hpp"
 #include "core/constraint.hpp"
 #include "core/draft_guard.hpp"
 #include "core/drafter.hpp"
@@ -307,8 +308,7 @@ class Engine {
     int next = 0;          // the first position not yet processed
     int snap_at = 0;       // where the end-of-prompt state is kept
     int window = 0;        // the drafter's context starts here
-    std::vector<int> bounds;  // chunk ends where checkpoints are saved
-    std::vector<int> soft;    // positions whose states are captured inside a pass and saved (BACKLOG 35)
+    CheckpointPlan ckpt;  // where states are kept: chunk ends, in-pass captures, soft entries (core/checkpoint_plan.hpp)
     int kv_q = 0;              // the prefix KV store gets prompt[0, kv_q) at the end (BACKLOG 35)
     std::vector<int> kv_cuts;  // with states at these positions
     uint64_t kv_epoch = 0;
@@ -347,6 +347,8 @@ class Engine {
   int joint_chunk_end(const PrefillCursor& cur) const;  // the end of the chunk prefill_joint runs, -1 if it takes none
   std::vector<std::exception_ptr> prefill_joint(std::span<PrefillCursor* const> curs);
   void joint_select(int k);
+  // Whether cursor k of the last prefill_joint ran its chunk in one pass with another cursor's (not alone).
+  bool joint_shared(int k) const { return k >= 0 && k < static_cast<int>(joint_shared_.size()) && joint_shared_[k]; }
   // The same chunk beside other sessions' work (EngineOptions::side_prefill): prefill_chunk_launch queues the
   // chunk's pass on the side stream, with the side scratch, and returns at once; the caller goes on with other
   // sessions' steps on the main stream; side_ready() says whether the pass has finished on the GPU, and
@@ -603,6 +605,10 @@ class Engine {
   int kv_grow_need(int session, int to) const;
   // The pool pages fork_session(from) takes on session `to` (0 with flat slots).
   int kv_fork_need(int from, int to, const KvGone* gone = nullptr) const;
+  // The pages a fork admission of `prompt` (share scope `scope`) takes on session `to`: fork_session(from)'s, and those
+  // its prefill then draws where the cloned session resumes.
+  int kv_fork_admit_need(int from, int to, const std::vector<int>& prompt, uint64_t scope,
+                         const KvGone* gone = nullptr) const;
   // Session i's pages released and the session emptied (an idle conversation evicted for the pool's sake: its next
   // turn prefills from scratch or from the prefix KV store). The slot becomes free for a new session.
   void kv_evict(int session);
@@ -1100,12 +1106,12 @@ class Engine {
   };
   // `scope`: the share scope the prompt runs in (self's history counts only when it is self's).
   ResumePlan plan_resume(const Session& self, const std::vector<int>& prompt, bool from_scratch, uint64_t scope,
-                         int drafter) const;
+                         int drafter, const Session* replaced = nullptr, const KvGone* gone = nullptr) const;
   // KvPool::resume_need of the plan, for session `self` and a prompt of L tokens, plus the page the first decode step
   // copies when the prefix KV store will share it (kv_store_cuts: the store's last cut falls in the page that holds
   // position L, so the store holds a reference to the page the session writes next).
   int kv_resume_need(const Session& self, const ResumePlan& plan, const std::vector<int>& prompt,
-                     const KvGone* gone = nullptr) const;
+                     const KvGone* gone = nullptr, const KvPool::Resume* clone = nullptr) const;
   // The references of the holders `gone` names (tree: the store's lists, which refs points into).
   void kv_gone_refs(const KvGone& gone, std::vector<std::vector<int>>& tree, KvPool::Refs& refs) const;
   // The positions a prefill of `prompt` (branch point `branch_at`) adds to the prefix KV store at its end, ascending:
@@ -1278,6 +1284,7 @@ class Engine {
   // A joint prefill's last-row logits, one row per cursor, and where the pass in flight writes its rows' logits.
   std::vector<float> joint_logits_;
   std::vector<int> joint_sessions_;
+  std::vector<bool> joint_shared_;  // per cursor of the last prefill_joint: its chunk shared a pass
   float* joint_dst_ = nullptr;
   bool joint_lm_rows_ = false;  // RAGON_JOINT_LM_ROWS=1: the joint lm_head one row per call (M=1, as alone)
   struct ChunkRun {

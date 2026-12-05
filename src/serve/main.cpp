@@ -584,51 +584,29 @@ class Scheduler {
     }
     std::vector<bool> busy(eng.sessions(), false);
     for (const auto& r : running_) busy[r->job.session] = true;
-    std::vector<int> match(queue_.size());
-    std::vector<bool> pinned = busy;
-    for (size_t j = 0; j < queue_.size(); ++j) {
-      match[j] = queue_[j].fork ? -1 : eng.match_session(queue_[j].prompt, queue_[j].req.session_key, queue_[j].req.share_scope);
-      if (match[j] >= 0) pinned[match[j]] = true;
-    }
     const auto now = std::chrono::steady_clock::now();
     // TRUE_FORK, fork admission (core/session_slots.hpp's fork_admit): a request that shares an idle session's prefix
     // but is not that session's continuation starts as a fork of it in a slot of its own, so the session is not moved
     // on under its other branches; its continuation waits for them a while. The fork's source is pinned like a match.
+    // Which slot each job takes is core/session_slots.hpp's plan_slots.
     std::vector<ForkQuery> fq(queue_.size());
-    for (size_t j = 0; fork_admission_ && j < queue_.size(); ++j) {
+    for (size_t j = 0; j < queue_.size(); ++j) {
       const Job& q = queue_[j];
+      ForkQuery& f = fq[j];
+      f.waited_s = std::chrono::duration<double>(now - q.received).count();
       if (q.fork) continue;
       const std::string& key = q.req.session_key;
-      ForkQuery& f = fq[j];
-      f.continues = match[j];
+      f.continues = eng.match_session(q.prompt, key, q.req.share_scope);
+      if (!fork_admission_) continue;
       f.source = eng.fork_source(q.prompt, key, q.req.share_scope, q.req.drafter, busy);
-      f.owner = match[j] >= 0 && !key.empty() && eng.session_key(match[j]) == key;
+      f.owner = f.continues >= 0 && !key.empty() && eng.session_key(f.continues) == key;
       f.other_key = f.source >= 0 && !key.empty() && !eng.session_key(f.source).empty();
-      f.waited_s = std::chrono::duration<double>(now - q.received).count();
     }
-    const std::vector<ForkAdmit> admit =
-        fork_admission_ ? fork_admit(fq, eng.sessions()) : std::vector<ForkAdmit>(queue_.size(), ForkAdmit::kPlain);
-    for (size_t j = 0; j < queue_.size(); ++j)
-      if (admit[j] == ForkAdmit::kFork) pinned[fq[j].source] = true;
-    std::vector<SlotState> slots;  // taken at the first new session's job
+    const std::vector<SlotPick> plan = plan_slots(fq, eng.slot_states(), busy, protect_seconds_);
     for (size_t j = 0; j < queue_.size(); ++j) {
-      bool lifted = false;
-      if (admit[j] == ForkAdmit::kYield) continue;  // its session's forks start first
-      const int from = admit[j] == ForkAdmit::kFork ? fq[j].source : -1;
-      int s = from >= 0 ? -1 : match[j];
-      if (s >= 0 && busy[s]) continue;
-      const bool fresh = s < 0;
-      if (fresh) {
-        if (slots.empty()) slots = eng.slot_states();
-        std::vector<bool> ahead = busy;  // the running requests' sessions and those the jobs ahead of this one continue
-        for (size_t k = 0; k < j; ++k) {
-          if (match[k] >= 0) ahead[match[k]] = true;
-          if (admit[k] == ForkAdmit::kFork) ahead[fq[k].source] = true;
-        }
-        if (from >= 0) ahead[from] = true;  // never the slot it forks
-        const double waited = std::chrono::duration<double>(now - queue_[j].received).count();
-        s = new_session_slot(slots, protect_seconds_, waited, pinned, ahead, &lifted);
-      }
+      const bool lifted = plan[j].lifted, fresh = plan[j].fresh;
+      const int from = plan[j].from;
+      const int s = plan[j].slot;
       if (s < 0) continue;
       if (eng.kv_paged() && eng.kv_admit_pages(queue_[j].prompt.size()) <= eng.kv_pages_total()) {
         // (A prompt whose pages the whole pool could never hold is admitted to be answered at once: start().)
@@ -644,6 +622,9 @@ class Scheduler {
           if (evicted) return false;
           continue;
         }
+        // The room cost the fork its source (the pool's last resort evicts it): the job is planned again without it,
+        // so it is not counted, logged and bound as a fork of an emptied session.
+        if (from >= 0 && eng.session_history(from) == 0) return pick(out);
       }
       // LORA §3: a job on an adapter is admitted with the adapter's GPU slot, and waits while every slot holds another
       // adapter a running request uses (max_loras_per_batch); the jobs behind it may still run.
@@ -1391,16 +1372,15 @@ class Scheduler {
         },
         s, src, evicted);
   }
-  // Room for job j's admission in session s as a fork of session `from` (fork admission): the pages the fork takes
-  // (Engine::kv_fork_need) and those its prompt adds past the parent's history.
+  // Room for job j's admission in session s as a fork of session `from` (fork admission): the pages the fork and
+  // its prefill take (Engine::kv_fork_admit_need).
   bool kv_fork_room(int s, int from, const Job& j, bool* evicted = nullptr) {
     Engine& eng = *ctx_.engine;
     Engine::KvSource src;
     src.donor = from;
-    const int grow = std::max(0, eng.kv_admit_pages(j.prompt.size()) -
-                                     eng.kv_admit_pages(static_cast<size_t>(eng.session_history(from))));
-    return kv_make_room([&](const Engine::KvGone* gone, bool) { return eng.kv_fork_need(from, s, gone) + grow; }, s,
-                        src, evicted);
+    return kv_make_room(
+        [&](const Engine::KvGone* gone, bool) { return eng.kv_fork_admit_need(from, s, j.prompt, j.req.share_scope, gone); },
+        s, src, evicted);
   }
   // Whether r's next decode step has its KV pages (Engine::kv_step_need), making room as kv_make_room does.
   bool kv_room(Running& r) {

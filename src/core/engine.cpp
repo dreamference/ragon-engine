@@ -1598,35 +1598,22 @@ void Engine::save_checkpoint(int pos, uint64_t epoch, const StateSlot* from, boo
       k.used = ++ckpt_clock_;
       return;
     }
-  // Past checkpoint_limit only soft entries are saved, one per conversation: a later one on the same prefix (the
-  // next turn's snap, the next branch point) takes the earlier one's slot, so a long conversation does not walk its
-  // turn ends through the store and evict what other prompts resume from.
-  if (soft && pos > opts_.checkpoint_limit)
-    for (size_t i = 0; i < ckpts_.size(); ++i)
-      if (ckpts_[i].soft && ckpts_[i].pos > opts_.checkpoint_limit && ckpts_[i].pos < pos &&
-          ckpts_[i].scope == s_->scope && std::equal(ckpts_[i].tokens.begin(), ckpts_[i].tokens.end(), s_->history.begin())) {
-        ckpts_.erase(ckpts_.begin() + i);
-        break;
-      }
+  // Which slot it takes (core/checkpoint_plan.hpp's checkpoint_victim; the least recently used rule is the owner's
+  // decision of 2026-11-02).
   int slot = -1;
   std::vector<bool> used(ckpt_slots_.size(), false);
   for (const Checkpoint& k : ckpts_) used[k.slot] = true;
   for (size_t i = 0; i < used.size(); ++i)
     if (!used[i]) slot = static_cast<int>(i);
-  if (slot < 0) {
-    // Full: the least recently used entry gives way (the owner's decision of 2026-11-02; stage 1 dropped the
-    // latest position, so a store full of other prompts' earlier entries saved nothing new). Entries on this
-    // prompt's own prefix were stamped at or after `epoch` and stay: a prompt longer than the store keeps its
-    // earliest positions, which the sessions that share its system prompt resume from.
-    int victim = -1;
-    for (size_t i = 0; i < ckpts_.size(); ++i)
-      if (ckpts_[i].used < epoch && (victim < 0 || ckpts_[i].used < ckpts_[victim].used)) victim = static_cast<int>(i);
-    // A message end or a branch point (BACKLOG 35) is what other conversations resume from: when every entry is this
-    // prompt's own, it replaces the furthest chunk multiple among them instead of being dropped.
-    if (victim < 0 && soft)
-      for (size_t i = 0; i < ckpts_.size(); ++i)
-        if (!ckpts_[i].soft && (victim < 0 || ckpts_[i].pos > ckpts_[victim].pos)) victim = static_cast<int>(i);
-    if (victim < 0) return;
+  std::vector<CheckpointEntry> entries;
+  for (const Checkpoint& k : ckpts_)
+    entries.push_back({k.pos, k.soft,
+                       k.scope == s_->scope && k.tokens.size() <= s_->history.size() &&
+                           std::equal(k.tokens.begin(), k.tokens.end(), s_->history.begin()),
+                       k.used});
+  const int victim = checkpoint_victim(entries, slot < 0, pos, soft, opts_.checkpoint_limit, epoch);
+  if (victim == kCheckpointDrop) return;
+  if (victim >= 0) {
     slot = ckpts_[victim].slot;
     ckpts_.erase(ckpts_.begin() + victim);
   }
@@ -2426,7 +2413,7 @@ void Engine::forward_rows(const int* ids, int M, Pass pass, int keep_at, std::sp
 }
 
 Engine::ResumePlan Engine::plan_resume(const Session& self, const std::vector<int>& prompt, bool from_scratch,
-                                       uint64_t scope, int drafter) const {
+                                       uint64_t scope, int drafter, const Session* replaced, const KvGone* gone) const {
   // (begin_prefill's comment above its call says what is chosen and why.) Share scopes (P4c): only the sessions,
   // checkpoints and store entries of `scope` count; self's history only when it is that scope's (activate_session
   // clears it otherwise).
@@ -2462,12 +2449,19 @@ Engine::ResumePlan Engine::plan_resume(const Session& self, const std::vector<in
       if (k.pos > r.reuse && usable(k.pos) && ckpt_match(k, prompt, prefix_hash, scope)) r = {k.pos, &ckpt_slots_[k.slot]};
     return r;
   };
+  // For a planned clone, self supplies the child's state. The overwritten destination can no
+  // longer lend its old KV, and the original parent remains a sibling for branch-point cuts.
+  auto absent = [&](const Session& s) {
+    if (!gone) return &s == replaced;
+    const auto& removed = gone->sessions;
+    return &s == replaced || std::find(removed.begin(), removed.end(), &s - sessions_.data()) != removed.end();
+  };
   Source src;
   const Session* donor = nullptr;
   if (!from_scratch) {
     src = best_in(self);
     for (const Session& s : sessions_) {
-      if (&s == &self) continue;
+      if (&s == &self || absent(s)) continue;
       const Source d = best_in(s);
       if (d.reuse > src.reuse) {
         src = d;
@@ -2482,7 +2476,7 @@ Engine::ResumePlan Engine::plan_resume(const Session& self, const std::vector<in
   int& kv_reuse = plan.kv_reuse;
   const void*& kv_state = plan.kv_state;
   const StateSlot*& kv_ckpt = plan.kv_ckpt;
-  if (kv_tree_ && !from_scratch) {
+  if (kv_tree_ && !from_scratch && !(gone && gone->store && gone->store_keep.empty())) {
     kvm = kv_tree_->match(prompt, scope);
     const int lim = std::min({kvm.len, draft_ ? window : L, L - 1});
     kv_reuse = kv_tree_->best_state(kvm, lim, &kv_state);
@@ -2513,9 +2507,9 @@ Engine::ResumePlan Engine::plan_resume(const Session& self, const std::vector<in
       return static_cast<int>(i);
     };
     for (const Session& s : sessions_) {
-      if (s.history.empty() || s.scope != scope) continue;
+      if (absent(s) || s.history.empty() || s.scope != scope) continue;
       const int l = lcp_of(s.history);
-      if (&s == &self && s.prompt_len > 0 && l >= s.turn_start) continue;
+      if (!replaced && &s == &self && s.prompt_len > 0 && l >= s.turn_start) continue;
       branch_at = std::max(branch_at, l);
     }
     for (const Checkpoint& k : ckpts_)
@@ -2527,7 +2521,7 @@ Engine::ResumePlan Engine::plan_resume(const Session& self, const std::vector<in
 }
 
 int Engine::kv_resume_need(const Session& self, const ResumePlan& plan, const std::vector<int>& prompt,
-                           const KvGone* gone) const {
+                           const KvGone* gone, const KvPool::Resume* clone) const {
   std::vector<int> tree;
   const std::vector<int>* donor = nullptr;
   if (plan.from_kv) {
@@ -2537,19 +2531,20 @@ int Engine::kv_resume_need(const Session& self, const ResumePlan& plan, const st
     donor = &plan.donor->kv_ids;
   }
   const int L = static_cast<int>(prompt.size());
-  const int pages = kv_admit_pages(prompt.size());
+  KvPool::Resume prefill{plan.reuse, kv_target(prompt.size()), donor};
   std::vector<std::vector<int>> gone_tree;
   KvPool::Refs gone_refs;
   if (gone) kv_gone_refs(*gone, gone_tree, gone_refs);
-  int need = kv_book_->resume_need(self.kv_ids, plan.reuse, pages, donor, gone ? &gone_refs : nullptr);
+  const auto* removed = gone ? &gone_refs : nullptr;
   // The store's hold covers the pages up to its last cut: when that cut falls in the page position L is in, the store
   // shares the page the first decode step writes, which copies it first (one page more; counted even when the store
   // holds that run already, and only when the pool could hold it at all).
-  if (kv_tree_ && kv_tree_->paged() && L < opts_.max_context && pages < kv_book_->capacity()) {
+  if (kv_tree_ && kv_tree_->paged() && L < opts_.max_context && KvPool::pages_for(prefill.end) < kv_book_->capacity()) {
     const std::vector<int> cuts = kv_store_cuts(prompt, plan.branch_at);
-    if (!cuts.empty() && KvPool::index_of(cuts.back() - 1) == KvPool::index_of(L)) need += 1;
+    if (!cuts.empty() && KvPool::index_of(cuts.back() - 1) == KvPool::index_of(L)) prefill.reserve = 1;
   }
-  return need;
+  if (clone) return kv_book_->resume_need(self.kv_ids, {*clone, prefill}, removed);
+  return kv_book_->resume_need(self.kv_ids, {prefill}, removed);
 }
 
 std::vector<int> Engine::kv_store_cuts(const std::vector<int>& prompt, int branch_at) const {
@@ -2720,16 +2715,6 @@ Engine::PrefillCursor Engine::begin_prefill(const std::vector<int>& prompt, bool
   if (!ckpt_slots_.empty()) {
     // With inpass_ (BACKLOG 35) the message ends and the branch point are soft: their state is captured inside the
     // pass that crosses them (as the end-of-prompt snap is), so they do not cut a chunk short.
-    std::vector<int>& at = inpass_ ? cur.soft : cur.bounds;
-    int messages = 0;
-    for (int i = 0; i < L && i < opts_.checkpoint_limit && messages < 2; ++i)
-      if (prompt[i] == opts_.boundary_token) {
-        if (align(i + 1) > 0) at.push_back(align(i + 1));
-        ++messages;
-      }
-    for (int b = opts_.prefill_chunk; b < std::min(L, opts_.checkpoint_limit + 1); b += opts_.prefill_chunk)
-      cur.bounds.push_back(b);
-    if (branch_at > reuse && branch_at < L) at.push_back(branch_at);  // at any position, as the resumed snap above
     // RAGON_CKPT_TRIM=1 (BACKLOG 34, measured before any default): no chunk-multiple checkpoint past both the branch
     // point and the message ends. Those positions serve only this conversation, whose own snap covers its next turn,
     // and each one cuts a chunk short off the 2,048-token grid that the other bounds shift (one more pass).
@@ -2737,21 +2722,8 @@ Engine::PrefillCursor Engine::begin_prefill(const std::vector<int>& prompt, bool
       const char* e = std::getenv("RAGON_CKPT_TRIM");
       return e && std::atoi(e) != 0;
     }();
-    if (trim) {
-      int keep_to = branch_at;
-      for (int i = 0, messages = 0; i < L && i < opts_.checkpoint_limit && messages < 2; ++i)
-        if (prompt[i] == opts_.boundary_token) {
-          keep_to = std::max(keep_to, align(i + 1));
-          ++messages;
-        }
-      std::erase_if(cur.bounds, [&](int b) { return b > keep_to && b % opts_.prefill_chunk == 0; });
-    }
-    std::sort(cur.bounds.begin(), cur.bounds.end());
-    cur.bounds.erase(std::unique(cur.bounds.begin(), cur.bounds.end()), cur.bounds.end());
-    // A soft point that is also a chunk end needs no capture; the others stay sorted and unique.
-    std::erase_if(cur.soft, [&](int b) { return b <= reuse || b >= L || std::binary_search(cur.bounds.begin(), cur.bounds.end(), b); });
-    std::sort(cur.soft.begin(), cur.soft.end());
-    cur.soft.erase(std::unique(cur.soft.begin(), cur.soft.end()), cur.soft.end());
+    cur.ckpt = checkpoint_plan(prompt, opts_.boundary_token, opts_.checkpoint_limit, opts_.prefill_chunk, kResumeAlign,
+                               reuse, branch_at, inpass_, trim);
   }
   // What this prompt adds to the prefix KV store at its end: its first tokens up to the furthest of its first two
   // message ends and its branch point (the part another conversation can share), with states at those positions.
@@ -2872,7 +2844,7 @@ int Engine::joint_chunk_end(const PrefillCursor& cur) const {
     return e && *e == '1';
   }();
   const int chunk = std::max(kResumeAlign, opts_.prefill_chunk - opts_.prefill_chunk % kResumeAlign);
-  return joint_cut_end(cur.next, static_cast<int>(cur.prompt.size()), chunk, cur.bounds, cur.soft, last_only);
+  return joint_cut_end(cur.next, static_cast<int>(cur.prompt.size()), chunk, cur.ckpt.bounds, cur.ckpt.soft, last_only);
 }
 
 std::vector<std::exception_ptr> Engine::prefill_joint(std::span<PrefillCursor* const> curs) {
@@ -2888,6 +2860,7 @@ std::vector<std::exception_ptr> Engine::prefill_joint(std::span<PrefillCursor* c
   std::vector<std::exception_ptr> out(n);
   if (joint_logits_.size() < n * V) joint_logits_.resize(n * V);
   joint_sessions_.assign(n, -1);
+  joint_shared_.assign(n, false);
   for (size_t k = 0; k < n; ++k)
     if (!joint_eligible(*curs[k])) throw std::runtime_error("prefill_joint: a cursor joint_eligible does not take");
   for (size_t a = 0; a < n;) {
@@ -2900,6 +2873,7 @@ std::vector<std::exception_ptr> Engine::prefill_joint(std::span<PrefillCursor* c
       rows += r;
       ++b;
     }
+    for (size_t k = a; b - a > 1 && k < b; ++k) joint_shared_[k] = true;
     if (b - a == 1) {  // alone: prefill_chunk itself
       PrefillCursor& cur = *curs[a];
       joint_sessions_[a] = cur.session;
@@ -2980,7 +2954,7 @@ Engine::ChunkRun Engine::chunk_begin(PrefillCursor& cur, int max_tokens) {
   chunk = std::max(kResumeAlign, chunk - chunk % kResumeAlign);
   const int i = cur.next, snap_at = cur.snap_at;
   int end = std::min(i + chunk, L);
-  for (int b : cur.bounds)
+  for (int b : cur.ckpt.bounds)
     if (b > i && b < end) {
       end = b;
       break;
@@ -2988,7 +2962,7 @@ Engine::ChunkRun Engine::chunk_begin(PrefillCursor& cur, int max_tokens) {
   // The soft points inside the chunk (BACKLOG 35): the pass captures one state; the snap takes precedence (the first
   // soft point then ends the chunk), and a second soft point ends it too.
   std::vector<int> caught;
-  for (int b : cur.soft)
+  for (int b : cur.ckpt.soft)
     if (b > i && b < end) caught.push_back(b);
   if (snap_at > i && snap_at < end && !caught.empty()) {
     end = caught[0];
@@ -3080,9 +3054,9 @@ bool Engine::chunk_end(PrefillCursor& cur, const ChunkRun& run) {
     s_->snap_pos = snap_at;
   }
   if (run.soft_at > 0) save_checkpoint(run.soft_at, cur.ckpt_epoch, &soft_slot_, true);  // captured inside the pass
-  const bool soft_end = std::binary_search(cur.soft.begin(), cur.soft.end(), end);
-  if (end < L && (soft_end || std::binary_search(cur.bounds.begin(), cur.bounds.end(), end)))
-    save_checkpoint(end, cur.ckpt_epoch, nullptr, soft_end);
+  const std::vector<int>& bounds = cur.ckpt.bounds;
+  if (end < L && (cur.ckpt.soft_at(end) || std::binary_search(bounds.begin(), bounds.end(), end)))
+    save_checkpoint(end, cur.ckpt_epoch, nullptr, cur.ckpt.soft_at(end));
   cur.stats.chunks += 1;
   if (end < L) {
     cur.stats.compute_seconds +=

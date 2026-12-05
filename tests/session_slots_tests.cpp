@@ -15,7 +15,9 @@ using ragon::kForkYieldSeconds;
 using ragon::lendable_prefix;
 using ragon::lru_slot;
 using ragon::new_session_slot;
+using ragon::plan_slots;
 using ragon::protect_lift_due;
+using ragon::SlotPick;
 using ragon::SlotState;
 using ragon::thread_session_key;
 
@@ -138,6 +140,23 @@ void fork_admission() {
   expect(fork_admit(mixed, 4) == std::vector<A>{A::kFork, A::kPlain}, "only the forked session's continuer yields");
 }
 
+void slot_plan() {
+  // Two siblings of session 0, slot 2 empty, slot 1 running: the first forks into slot 2, the second waits for it.
+  const std::vector<SlotState> three = {unkeyed(10), unkeyed(1), SlotState{}};
+  const std::vector<bool> one_busy = {false, true, false};
+  std::vector<SlotPick> p = plan_slots({fq(0, 0, false, false), fq(0, 0, false, false)}, three, one_busy, 0);
+  expect(p[0].slot == 2 && p[0].from == 0 && p[0].fresh, "a fork takes the empty slot");
+  expect(p[1].slot < 0, "the continuer yields while its sibling forks");
+  // Every other slot runs a request: the forks wait for one rather than move their source on in place.
+  const std::vector<bool> others_busy = {false, true, true};
+  p = plan_slots({fq(0, 0, false, true), fq(0, 0, false, true)}, three, others_busy, 0);
+  expect(p[0].slot < 0 && p[1].slot < 0, "forks wait for a slot while other requests run");
+  // A continuation of a running request's session waits for it; one of an idle session takes it in place.
+  p = plan_slots({fq(-1, 1, true, false), fq(-1, 0, true, false)}, three, one_busy, 0);
+  expect(p[0].slot < 0, "a running session's continuation waits");
+  expect(p[1].slot == 0 && p[1].from < 0 && !p[1].fresh, "an idle session's continuation runs in place");
+}
+
 // A resume reads a session's KV only where a prefill wrote it: a fork of a context whose reply the parent decoded
 // shares the reply's tokens, but not the parent's KV for them (bench/fork's 50K exact probe).
 void lendable() {
@@ -151,6 +170,30 @@ void lendable() {
   expect(lendable_prefix(decoded, 9, {1, 2, 3}) == 3, "and so does the prompt's length");
 }
 
+void forks_never_idle() {
+  // Two slots hold unrelated parents 0 and 1; another thread's request extends each. Each fork's only destination is
+  // the other's source. With nothing running, both continue their parents in place rather than wait for each other.
+  const std::vector<SlotState> two = {unkeyed(5), unkeyed(3)};
+  const std::vector<ForkQuery> cross = {fq(0, 0, false, true), fq(1, 1, false, true)};
+  std::vector<SlotPick> p = plan_slots(cross, two, {false, false}, 0);
+  expect(p[0].slot == 0 && p[0].from < 0 && !p[0].fresh, "crossed forks, nothing running: the first runs in place");
+  expect(p[1].slot == 1 && p[1].from < 0, "crossed forks, nothing running: so does the second");
+  // The same under a 30 s protection window, the requests just queued: no wait for the window either.
+  p = plan_slots(cross, {keyed(5), keyed(3)}, {false, false}, 30);
+  expect(p[0].slot == 0 && p[0].from < 0, "crossed forks under protection: no wait for the window");
+  // One slot running a third request: the forks still wait for it, its end gives them a destination.
+  const std::vector<SlotState> three = {unkeyed(5), unkeyed(3), unkeyed(1)};
+  p = plan_slots(cross, three, {false, false, true}, 0);
+  expect(p[0].slot < 0 && p[1].slot < 0, "crossed forks while a request runs: they wait for its slot");
+  // A fork with a destination is not changed by the rule.
+  p = plan_slots(cross, {unkeyed(5), unkeyed(3), SlotState{}}, {false, false, false}, 0);
+  expect(p[0].slot == 2 && p[0].from == 0, "a fork with a free slot still forks");
+  // Nothing running and some request continues a session: something is placed, whatever forks and yields are queued.
+  const std::vector<ForkQuery> yielded = {fq(0, 0, false, true), fq(-1, 0, true, false), fq(1, 1, false, true)};
+  p = plan_slots(yielded, two, {false, false}, 0);
+  expect(p[0].slot == 0 && p[1].slot == 0 && p[2].slot == 1, "nothing running: the plan without fork admission");
+}
+
 }  // namespace
 
 int main() {
@@ -160,6 +203,8 @@ int main() {
   lifting();
   thread_keys();
   fork_admission();
+  slot_plan();
+  forks_never_idle();
   lendable();
   if (failures == 0) std::printf("session slot tests: all passed\n");
   return failures == 0 ? 0 : 1;

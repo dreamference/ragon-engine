@@ -315,6 +315,16 @@ def done_cases(path):
     return seen
 
 
+def rep_plan(label, arm, size, rep, forks, retention, seen):
+    """The fork cases one rep runs, as (k, record) in order: those not yet in `seen`, recorded. When the retention row
+    is still owed and every fork case is done (a restart after the last fork row), the last case runs again
+    unrecorded: the retention fork needs its parent and that fork history on the server."""
+    plan = [(k, True) for k in forks if f"{label}/{arm}/{size}/{k}/{rep}" not in seen]
+    if retention and not plan and f"{label}/{arm}/{size}/retention/{rep}" not in seen:
+        plan = [(forks[-1], False)]
+    return plan
+
+
 def emit(path, row):
     with open(path, "a") as f:
         f.write(json.dumps(row) + "\n")
@@ -363,17 +373,16 @@ def main():
     for size in sizes:
         for rep in range(a.reps):
             last_session = None
-            for k in forks:
+            for k, record in rep_plan(a.label, a.arm, size, rep, forks, a.idle > 0, seen):
                 case = f"{a.label}/{a.arm}/{size}/{k}/{rep}"
-                if case in seen:
-                    continue
                 nonce = f"exact/{size}/{k}/{rep}" if a.fixed_nonce else f"{case}/{time.time_ns()}"
                 session, bfig = build(a, size, nonce)
                 time.sleep(a.settle)
                 fk, agg = run_forks(a, session, k, salt=hash((size, k, rep)) & 0xffff, arm=a.arm)
-                emit(a.out, {"case": case, "kind": "fork", "label": a.label, "arm": a.arm, "size": size, "k": k,
-                             "rep": rep, "build": bfig, "forks": fk, "agg": agg, "max_new": a.max_new,
-                             "thinking": a.thinking, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+                if record:
+                    emit(a.out, {"case": case, "kind": "fork", "label": a.label, "arm": a.arm, "size": size, "k": k,
+                                 "rep": rep, "build": bfig, "forks": fk, "agg": agg, "max_new": a.max_new,
+                                 "thinking": a.thinking, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
                 last_session = session
                 time.sleep(a.settle)
             rcase = f"{a.label}/{a.arm}/{size}/retention/{rep}"
