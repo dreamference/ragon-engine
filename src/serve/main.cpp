@@ -3007,7 +3007,12 @@ int main(int argc, char** argv) try {
     plan = start.plan;
     const as::MemoryPlan& mp = plan;
     if (!start.refusal.empty()) {
-      std::cerr << "ragon-serve: refused to start: " << start.refusal << "\n";
+      // When no start fits the machine at all, the plain reason first, the plan's own detail after it.
+      const std::string machine =
+          as::refuse_machine(as::smallest_start(cfg, weights, scratch, !draft_dir.empty(), kv),
+                             mem.device ? long(own_total >> 20) : as::host_total_mb(), mem, name);
+      if (!machine.empty()) std::cerr << "ragon-serve: refused to start: " << machine << "\n";
+      std::cerr << "ragon-serve: " << (machine.empty() ? "refused to start: " : "detail: ") << start.refusal << "\n";
       return 3;
     }
     if (kv_pages) {
