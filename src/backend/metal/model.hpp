@@ -157,14 +157,12 @@ class Model {
   static constexpr int kLookupMatch = 8, kLookupMax = 14;
   static std::vector<uint32_t> lookup(const std::vector<uint32_t>& history, uint32_t anchor);
   long lookup_steps = 0;  // speculate() steps that verified a lookup chain
-  // Greedy steps verify a tree (core/tree.hpp, the CUDA engine's shape): the drafter's chain plus kTreeNodes more
-  // lattice paths, best first at temperature 1.5, 15 rows in all; the accepted path is still the target's greedy
-  // continuation. Offline against fixed greedy ids on the M5 Pro: 5.70 -> 6.33 tokens a step on a short prompt.
-  static constexpr int kTreeNodes = 7;
-  // Past kTreeWidePos the tree keeps to one verify attention group of 8 rows (the drafter's first token plus 6
-  // best-first nodes): each group reads every key, so a 15-row tree pays the attention twice. On the M5 Max at
-  // 100K the 15-row tree cut writing speed from 142 to 128 tokens/s.
-  static constexpr int kTreeWidePos = 16384, kTreeNarrowNodes = 6;
+  // Greedy steps verify a tree (core/tree.hpp) of 8 rows at every position: the anchor, the drafter's first token and
+  // kTreeNodes more lattice paths, best first at temperature 1.5; the accepted path is still the target's greedy
+  // continuation. Verify time follows the rows (M5 Max fp8 at a 46-token prompt: 8 rows 60.8 ms, 15 rows 94.2 ms)
+  // more than the 15-row chain-plus-7 tree gains in tokens (6.05 -> 5.77 a step), so writing a short fp8 prompt went
+  // from 61.2 to 84.7 tokens/s; one attention group of 8 rows also keeps long prompts from paying the attention twice.
+  static constexpr int kTreeChain = 1, kTreeNodes = 6;
   long tree_steps = 0, tree_side = 0;  // tree verifies, and those whose accepted path left the chain
   // Cost-driven rows (RAGON_METAL_ROWS=cost; off by default because step boundaries then follow measured times, so
   // greedy text can differ from run to run). Each greedy step takes the shape with the most tokens per millisecond

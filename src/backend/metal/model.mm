@@ -2150,7 +2150,7 @@ int Model::speculate(uint32_t anchor, int pos, int B, const std::vector<int>& ba
     picks[e] = pick;
     prev = pick;
   }
-  // greedy: the chain and kTreeNodes more lattice paths as one tree (the verify attention's tensor-op path only)
+  // greedy: the drafter's first token and kTreeNodes more lattice paths as one tree (the verify attention's tensor-op path only)
   DraftTree tree;
   bool tr = !smp && !fix && mq_nch_ && !qb_.empty() && !kv8_ && D_ == 256 && H_ == 6 * KV_ &&
             pos + B + kTreeNodes <= max_ctx_;
@@ -2173,12 +2173,9 @@ int Model::speculate(uint32_t anchor, int pos, int B, const std::vector<int>& ba
   if (tr) {
     std::vector<int> ct(rows + 1, rows + B), cp(picks, picks + E), ci(cand, cand + size_t(E) * 16);
     TreeShape shape;
+    shape.chain = kTreeChain;
     shape.nodes = kTreeNodes;
     shape.temp = 1.5;
-    if (pos > kTreeWidePos) {
-      shape.chain = 1;
-      shape.nodes = kTreeNarrowNodes;
-    }
     tree = build_tree(int(anchor), ci.data(), sc, E, 16, ct, cp, shape);
     tr = tree_desc(tree, *tree_.host<TreeDesc>());
     for (int r = 0; r < tree.rows() && tr; ++r) rows[r] = uint32_t(tree.token[r]);
