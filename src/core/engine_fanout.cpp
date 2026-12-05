@@ -325,7 +325,7 @@ int Engine::kv_fork_need(int from, int to, const KvGone* gone) const {
   std::vector<std::vector<int>> gone_tree;
   KvPool::Refs gone_refs;
   if (gone) kv_gone_refs(*gone, gone_tree, gone_refs);
-  return kv_book_->resume_need(sessions_.at(to).kv_ids, L, kv_admit_pages(L), &parent.kv_ids, gone ? &gone_refs : nullptr);
+  return kv_book_->resume_need(sessions_.at(to).kv_ids, {{L, kv_target(L), &parent.kv_ids}}, gone ? &gone_refs : nullptr);
 }
 
 int Engine::kv_fork_admit_need(int from, int to, const std::vector<int>& prompt, uint64_t scope,
@@ -333,10 +333,15 @@ int Engine::kv_fork_admit_need(int from, int to, const std::vector<int>& prompt,
   if (!kv_book_) return 0;
   const Session& parent = sessions_.at(from);
   const int L = static_cast<int>(parent.history.size());
-  // The fork is the parent's copy, so its prefill resumes where the parent's own would.
-  const int reuse = plan_resume(parent, prompt, false, scope, parent.drafter).reuse;
-  return kv_fork_need(from, to, gone) +
-         KvPool::fork_prefill_need(L, kv_admit_pages(L), reuse, kv_admit_pages(prompt.size()));
+  const Session& dest = sessions_.at(to);
+  // When reclaim evicts the source, pick replans the child before cloning. Its cold admission is
+  // the reachable alternative when deciding whether to evict the source in the first place.
+  if (!L) return 0;
+  if (gone && std::find(gone->sessions.begin(), gone->sessions.end(), from) != gone->sessions.end())
+    return kv_admit_need(to, prompt, scope, nullptr, gone, true, parent.drafter);
+  const auto plan = plan_resume(parent, prompt, false, scope, parent.drafter, &dest, gone);
+  const KvPool::Resume clone{L, kv_target(L), &parent.kv_ids};
+  return kv_resume_need(dest, plan, prompt, gone, &clone);
 }
 
 void Engine::fork_session(int from) {

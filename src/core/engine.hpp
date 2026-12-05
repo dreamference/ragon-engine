@@ -610,7 +610,7 @@ class Engine {
   // The pool pages fork_session(from) takes on session `to` (0 with flat slots).
   int kv_fork_need(int from, int to, const KvGone* gone = nullptr) const;
   // The pages a fork admission of `prompt` (share scope `scope`) takes on session `to`: fork_session(from)'s, and those
-  // its prefill then draws where it resumes (KvPool::fork_prefill_need).
+  // its prefill then draws where the cloned session resumes.
   int kv_fork_admit_need(int from, int to, const std::vector<int>& prompt, uint64_t scope,
                          const KvGone* gone = nullptr) const;
   // Session i's pages released and the session emptied (an idle conversation evicted for the pool's sake: its next
@@ -1101,12 +1101,12 @@ class Engine {
   };
   // `scope`: the share scope the prompt runs in (self's history counts only when it is self's).
   ResumePlan plan_resume(const Session& self, const std::vector<int>& prompt, bool from_scratch, uint64_t scope,
-                         int drafter) const;
+                         int drafter, const Session* replaced = nullptr, const KvGone* gone = nullptr) const;
   // KvPool::resume_need of the plan, for session `self` and a prompt of L tokens, plus the page the first decode step
   // copies when the prefix KV store will share it (kv_store_cuts: the store's last cut falls in the page that holds
   // position L, so the store holds a reference to the page the session writes next).
   int kv_resume_need(const Session& self, const ResumePlan& plan, const std::vector<int>& prompt,
-                     const KvGone* gone = nullptr) const;
+                     const KvGone* gone = nullptr, const KvPool::Resume* clone = nullptr) const;
   // The references of the holders `gone` names (tree: the store's lists, which refs points into).
   void kv_gone_refs(const KvGone& gone, std::vector<std::vector<int>>& tree, KvPool::Refs& refs) const;
   // The positions a prefill of `prompt` (branch point `branch_at`) adds to the prefix KV store at its end, ascending:

@@ -375,7 +375,7 @@ void policy() {
     int next = 0;
     std::vector<int>* idle[2] = {&a, &b};
     const int reach = p.free_pages() + p.reclaimable({&a, &b});
-    auto need = [&] { return p.resume_need(c, 0, 5, nullptr); };
+    auto need = [&] { return p.resume_need(c, {{0, 5 * T, nullptr}}); };
     auto have = [&] { return p.free_pages() + p.pending_pages(); };
     const std::vector<KvEvictNext> kept = {[&] {
       if (next >= 2) return false;
@@ -396,7 +396,7 @@ void policy() {
     p.ensure(keep, 0, 4 * T, nullptr);  // keep holds 4 pages, 1 page free
     p.share(store, keep, 4 * T);        // store shares all 4 with keep
     check(p.reclaimable({&store}) == 0, "keep+store: store's joint count excluding keep is 0");
-    auto need = [&] { return p.resume_need(keep, T, 5, nullptr); };
+    auto need = [&] { return p.resume_need(keep, {{T, 5 * T, nullptr}}); };
     auto have = [&] { return p.free_pages() + p.pending_pages(); };
     check(need() == 4 && have() == 1, "keep+store: before evicting the store, unsharing 3 shared pages needs 4 pages");
     bool store_evicted = false;
@@ -411,7 +411,7 @@ void policy() {
     // The gate plans the need with the store gone (its shared pages keep's own then): 1, which the free page covers,
     // so the store goes although nothing is reclaimable from it alone and `must` is false (something runs).
     const KvPool::Refs gone = {&store};
-    const int need_kept = p.resume_need(keep, T, 5, nullptr, &gone);
+    const int need_kept = p.resume_need(keep, {{T, 5 * T, nullptr}}, &gone);
     check(need_kept == 1, "keep+store: planned with the store gone, the need is 1");
     check(kv_reclaim(need, have, kept, need_kept, reach, {}, need_kept, reach, false) && store_evicted && need() == 1,
           "keep+store: evicting the store drops resume_need to 1 so it fits");
@@ -435,7 +435,7 @@ void policy() {
     play.retire();
     check(play.free_pages() - p.free_pages() == 1, "running+store: truncating the store frees only its private page");
     bool store_evicted = false;
-    auto need = [&] { return p.resume_need(keep, 0, 3, nullptr); };
+    auto need = [&] { return p.resume_need(keep, {{0, 3 * T, nullptr}}); };
     auto have = [&] { return p.free_pages() + p.pending_pages(); };
     const int reach = have() + p.reclaimable({&store});
     const std::vector<KvEvictNext> kept = {[&] {
@@ -460,7 +460,7 @@ void policy() {
           "donor protection: kept and all reclaimable counts");
     bool other_evicted = false, donor_evicted = false;
     auto need = [&] {
-      return donor_evicted ? p.resume_need(keep, 0, 6, nullptr) : p.resume_need(keep, 4 * T, 6, &donor);
+      return donor_evicted ? p.resume_need(keep, {{0, 6 * T, nullptr}}) : p.resume_need(keep, {{4 * T, 6 * T, &donor}});
     };
     auto have = [&] { return p.free_pages() + p.pending_pages(); };
     const int reach_kept = have() + p.reclaimable({&other});
@@ -480,7 +480,7 @@ void policy() {
       return true;
     }};
     const KvPool::Refs gone_kept = {&other};
-    const int need_kept = p.resume_need(keep, 4 * T, 6, &donor, &gone_kept);
+    const int need_kept = p.resume_need(keep, {{4 * T, 6 * T, &donor}}, &gone_kept);
     check(need_kept == 2 && reach_kept == 2, "donor protection: with the other session gone the warm plan needs 2");
     check(kv_reclaim(need, have, kept, need_kept, reach_kept, source, 6, reach_all, false) && other_evicted &&
               !donor_evicted,
@@ -501,7 +501,7 @@ void policy() {
           "donor protection (cold fallback): kept reclaims 1, all reclaims 6");
     std::vector<int> evicted;
     bool donor_gone = false;
-    auto need = [&] { return donor_gone ? p.resume_need(keep, 0, 6, nullptr) : p.resume_need(keep, 3 * T, 6, &donor); };
+    auto need = [&] { return donor_gone ? p.resume_need(keep, {{0, 6 * T, nullptr}}) : p.resume_need(keep, {{3 * T, 6 * T, &donor}}); };
     auto have = [&] { return p.free_pages() + p.pending_pages(); };
     const int reach_kept = have() + p.reclaimable({&other});
     const int reach_all = have() + p.reclaimable({&other, &donor});
@@ -521,7 +521,7 @@ void policy() {
       return true;
     }};
     const KvPool::Refs gone_kept = {&other};
-    const int need_kept = p.resume_need(keep, 3 * T, 6, &donor, &gone_kept);
+    const int need_kept = p.resume_need(keep, {{3 * T, 6 * T, &donor}}, &gone_kept);
     check(need_kept == 3 && reach_kept == 1, "donor protection (cold fallback): the warm plan needs 3, kept frees 1");
     check(kv_reclaim(need, have, kept, need_kept, reach_kept, source, 6, reach_all, true) &&
               evicted == (std::vector<int>{0, 1}) &&
@@ -591,7 +591,7 @@ void resume() {
     if (adopt) reuse = std::min<int>(reuse, int(t[other].size()) * T);
     else reuse = std::min<int>(reuse, int(t[self].size()) * T);
     const std::vector<int> donor = t[other];
-    const int need = pool.resume_need(t[self], reuse, pages, adopt ? &donor : nullptr);
+    const int need = pool.resume_need(t[self], {{reuse, pages * T, adopt ? &donor : nullptr}});
     KvPool play = pool;
     std::vector<int> table = t[self];
     const int free0 = play.free_pages();
@@ -660,7 +660,7 @@ void admission() {
       pool.retain(a[i]);
       store.push_back(a[i]);
     }
-    *need = pool.resume_need(a, reuse, pages, nullptr);
+    *need = pool.resume_need(a, {{reuse, pages * T, nullptr}});
     *p4b = KvPool::net_need(a, pages);
     // begin_prefill: truncate past the prompt's pages, unshare past reuse, ensure(reuse, end).
     pool.truncate(a, pages * T);
@@ -724,58 +724,90 @@ void fanout() {
   check(edge.free_pages() == 195, "the forks' pages are free");
 }
 
-// TRUE_FORK admission: a fork's clone (fork_session) and then its own prefill draw what resume_need of the clone plus
-// fork_prefill_need count. A parent that decoded past its prompt hands the fork a clone it rewrites from where a
-// prefill last wrote: the count includes those pages.
+// Replay fork_session and begin_prefill with the real allocator, including retirement before
+// ensure. Each mapping may release pages that pay for the next one.
+bool map_step(KvPool& pool, std::vector<int>& dest, const KvPool::Resume& step) {
+  pool.truncate(dest, step.end);
+  if (step.donor) pool.share(dest, *step.donor, step.reuse);
+  pool.unshare(dest, step.reuse);
+  pool.retire();
+  const bool ok = pool.ensure(dest, step.reuse, step.end, nullptr);
+  pool.retire();
+  return ok;
+}
+
+void shorter_fork(int history, int prompt, int free) {
+  const int growth = 2 * T, reuse = 4096;
+  KvPool pool(1 + history / T + 4 + free);
+  std::vector<int> parent, dest;
+  check(pool.ensure(parent, 0, history + growth, nullptr), "map parent");
+  const KvPool::Resume clone{history, history + growth, &parent}, prefill{reuse, prompt + growth, nullptr};
+  check(map_step(pool, dest, clone) && pool.free_pages() == free, "two idle siblings share the parent's pages");
+
+  const int need = pool.resume_need(dest, {clone, prefill});
+  int attempts = 0;
+  auto evict = [&] { ++attempts; return false; };
+  check(ragon::serve::kv_reclaim([&] { return need; }, [&] { return pool.free_pages(); },
+                                {evict}, need, free, {evict}, need, free + 2, false) && !attempts,
+        "an idle fork which fits proceeds without eviction");
+  check(map_step(pool, dest, clone) && pool.free_pages() == free, "recloning the shared destination costs zero");
+  check(map_step(pool, dest, prefill) && pool.free_pages() == 5 && need == free - 5,
+        "shorter child pays only for the pages its prefill keeps");
+}
+
+void stored_fork(int free) {
+  const int length = 4128, prompt = 4140, growth = 2 * T;
+  KvPool pool(1 + KvPool::pages_for(length + growth) + free);
+  std::vector<int> parent, dest, store;
+  check(pool.ensure(parent, 0, length + growth, nullptr), "map store case parent");
+  const KvPool::Resume clone{length, length + growth, &parent}, prefill{length, prompt + growth, nullptr, 1};
+  const int need = pool.resume_need(dest, {clone, prefill});
+  check(need == 4, "fork needs three clone pages plus the first write to the partially stored page");
+  check(map_step(pool, dest, clone) && map_step(pool, dest, prefill), "both mappings fit");
+  pool.share(store, dest, length);
+  check(pool.ensure(dest, prompt, prompt + 1, nullptr) == (need <= free), "forecast includes the store's actual COW");
+}
+
 void fork_prefill() {
-  const int G = 2 * T;  // the growth past a prompt's end, as kv_target
-  constexpr int kRefused = -1000000;
-  auto run = [&](int prefilled, int decoded, int reuse, int prompt, int held, int* need_out, int* old_out) {
-    KvPool pool(1 + 400);
-    std::vector<int> parent, child;
-    const int L = prefilled + decoded;
-    pool.ensure(parent, 0, L, nullptr);
-    if (held > 0) pool.ensure(child, 0, held, nullptr);  // the destination held another session
-    pool.retire();
-    const int fork_pages = KvPool::pages_for(L + G), pages = KvPool::pages_for(prompt + G);
-    const int clone = pool.resume_need(child, L, fork_pages, &parent);
-    *need_out = clone + KvPool::fork_prefill_need(L, fork_pages, reuse, pages);
-    *old_out = clone + std::max(0, pages - fork_pages);  // the clone and the prompt's growth only
-    const int free0 = pool.free_pages();
-    // fork_session: the pages past its target go, the parent's [0, L) shared, its own past L dropped, L's page copied.
-    pool.truncate(child, fork_pages * T);
-    pool.share(child, parent, L);
-    pool.unshare(child, L);
-    pool.retire();
-    if (!pool.ensure(child, L, fork_pages * T, nullptr)) return kRefused;
-    // begin_prefill resuming at reuse on the clone.
-    pool.truncate(child, pages * T);
-    pool.unshare(child, reuse);
-    pool.retire();
-    if (!pool.ensure(child, reuse, pages * T, nullptr)) return kRefused;
-    pool.retire();
-    return free0 - pool.free_pages();
-  };
-  int need = 0, old = 0;
-  // An empty destination, 4,096 prefilled tokens and 2,048 decoded ones: the fork resumes at 4,096 and rewrites the
-  // 32 decoded pages.
-  int used = run(4096, 2048, 4096, 6144 + 300, 0, &need, &old);
-  check(used == need, "fork prefill: the count is what the clone and the prefill draw");
-  check(old + 32 == used, "fork prefill: 32 pages past the clone and the prompt's growth");
-  // A parent that only prefilled: the fork resumes at its end and the count is the clone and the growth.
-  used = run(4096 + 2048, 0, 4096 + 2048, 6144 + 300, 0, &need, &old);
-  check(used == need && need == old, "fork prefill: no decoded tail, nothing to rewrite");
+  shorter_fork(6144, 4100, 6);
+  shorter_fork(8192, 6148, 38);
+  stored_fork(3);
+  stored_fork(4);
+
   std::mt19937 rng(5);
   for (int round = 0; round < 2000; ++round) {
-    const int prefilled = 1 + static_cast<int>(rng() % (40 * T)), decoded = static_cast<int>(rng() % (10 * T));
-    const int reuse = static_cast<int>(rng() % (prefilled + 1)) / 32 * 32;
-    const int prompt = prefilled + decoded + 1 + static_cast<int>(rng() % (8 * T));
-    const int held = rng() % 2 ? 0 : static_cast<int>(rng() % (20 * T));
-    used = run(prefilled, decoded, reuse, prompt, held, &need, &old);
-    if (used == kRefused || used > need) {
-      std::printf("  round %d: need %d, used %d (prefilled %d, decoded %d, reuse %d, prompt %d)\n", round, need, used,
-                  prefilled, decoded, reuse, prompt);
-      check(false, "fork prefill: the count covers what the clone and the prefill draw");
+    const int growth = 2 * T;
+    const int history = round < 2 ? 6144 : 1 + static_cast<int>(rng() % (50 * T));
+    const int prompt = round < 2 ? history + 300 : 1 + static_cast<int>(rng() % (60 * T));
+    const bool adopt = round >= 2 && round % 2;
+    const int max_reuse = adopt ? prompt - 1 : std::min(history, prompt - 1);
+    const int reuse = round < 2 ? 4096 + round * 2048 : static_cast<int>(rng() % (max_reuse + 1)) / 32 * 32;
+    KvPool pool(401);
+    std::vector<int> parent, dest, donor, evicted;
+    pool.ensure(parent, 0, history + growth, nullptr);
+    if (round >= 2) {
+      pool.ensure(dest, 0, rng() % (75 * T), nullptr);
+      pool.share(dest, parent, rng() % (history + 1));
+      pool.ensure(donor, 0, prompt, nullptr);
+      pool.share(donor, parent, rng() % (std::min(history, prompt) + 1));
+      pool.share(evicted, parent, rng() % (history + 1));
+      pool.retire();
+    }
+    const KvPool::Resume clone{history, history + growth, &parent};
+    const KvPool::Resume prefill{reuse, prompt + growth, adopt ? &donor : nullptr, round >= 2 && round % 3 == 1};
+    const KvPool::Refs gone{&evicted};
+    const int need = pool.resume_need(dest, {clone, prefill}, &gone);
+    pool.truncate(evicted, 0);
+    pool.retire();
+    const int free0 = pool.free_pages();
+    check(map_step(pool, dest, clone), "clone fits in reference pool");
+    const int after_clone = pool.free_pages();
+    check(map_step(pool, dest, prefill), "prefill fits in reference pool");
+    const int expected = std::max({0, free0 - after_clone, free0 - pool.free_pages() + prefill.reserve});
+    if (need != expected || (round == 0 && need != 39) || (round == 1 && need != 7)) {
+      std::printf("  fork round %d: forecast %d, replay %d, history %d, prompt %d, reuse %d\n",
+                  round, need, expected, history, prompt, reuse);
+      check(false, "forecast equals the peak free-page requirement of both phases");
       break;
     }
   }

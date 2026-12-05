@@ -2290,7 +2290,7 @@ void Engine::forward_rows(const int* ids, int M, Pass pass, int keep_at, std::sp
 }
 
 Engine::ResumePlan Engine::plan_resume(const Session& self, const std::vector<int>& prompt, bool from_scratch,
-                                       uint64_t scope, int drafter) const {
+                                       uint64_t scope, int drafter, const Session* replaced, const KvGone* gone) const {
   // (begin_prefill's comment above its call says what is chosen and why.) Share scopes (P4c): only the sessions,
   // checkpoints and store entries of `scope` count; self's history only when it is that scope's (activate_session
   // clears it otherwise).
@@ -2326,12 +2326,19 @@ Engine::ResumePlan Engine::plan_resume(const Session& self, const std::vector<in
       if (k.pos > r.reuse && usable(k.pos) && ckpt_match(k, prompt, prefix_hash, scope)) r = {k.pos, &ckpt_slots_[k.slot]};
     return r;
   };
+  // For a planned clone, self supplies the child's state. The overwritten destination can no
+  // longer lend its old KV, and the original parent remains a sibling for branch-point cuts.
+  auto absent = [&](const Session& s) {
+    if (!gone) return &s == replaced;
+    const auto& removed = gone->sessions;
+    return &s == replaced || std::find(removed.begin(), removed.end(), &s - sessions_.data()) != removed.end();
+  };
   Source src;
   const Session* donor = nullptr;
   if (!from_scratch) {
     src = best_in(self);
     for (const Session& s : sessions_) {
-      if (&s == &self) continue;
+      if (&s == &self || absent(s)) continue;
       const Source d = best_in(s);
       if (d.reuse > src.reuse) {
         src = d;
@@ -2346,7 +2353,7 @@ Engine::ResumePlan Engine::plan_resume(const Session& self, const std::vector<in
   int& kv_reuse = plan.kv_reuse;
   const void*& kv_state = plan.kv_state;
   const StateSlot*& kv_ckpt = plan.kv_ckpt;
-  if (kv_tree_ && !from_scratch) {
+  if (kv_tree_ && !from_scratch && !(gone && gone->store && gone->store_keep.empty())) {
     kvm = kv_tree_->match(prompt, scope);
     const int lim = std::min({kvm.len, draft_ ? window : L, L - 1});
     kv_reuse = kv_tree_->best_state(kvm, lim, &kv_state);
@@ -2377,9 +2384,9 @@ Engine::ResumePlan Engine::plan_resume(const Session& self, const std::vector<in
       return static_cast<int>(i);
     };
     for (const Session& s : sessions_) {
-      if (s.history.empty() || s.scope != scope) continue;
+      if (absent(s) || s.history.empty() || s.scope != scope) continue;
       const int l = lcp_of(s.history);
-      if (&s == &self && s.prompt_len > 0 && l >= s.turn_start) continue;
+      if (!replaced && &s == &self && s.prompt_len > 0 && l >= s.turn_start) continue;
       branch_at = std::max(branch_at, l);
     }
     for (const Checkpoint& k : ckpts_)
@@ -2391,7 +2398,7 @@ Engine::ResumePlan Engine::plan_resume(const Session& self, const std::vector<in
 }
 
 int Engine::kv_resume_need(const Session& self, const ResumePlan& plan, const std::vector<int>& prompt,
-                           const KvGone* gone) const {
+                           const KvGone* gone, const KvPool::Resume* clone) const {
   std::vector<int> tree;
   const std::vector<int>* donor = nullptr;
   if (plan.from_kv) {
@@ -2401,19 +2408,20 @@ int Engine::kv_resume_need(const Session& self, const ResumePlan& plan, const st
     donor = &plan.donor->kv_ids;
   }
   const int L = static_cast<int>(prompt.size());
-  const int pages = kv_admit_pages(prompt.size());
+  KvPool::Resume prefill{plan.reuse, kv_target(prompt.size()), donor};
   std::vector<std::vector<int>> gone_tree;
   KvPool::Refs gone_refs;
   if (gone) kv_gone_refs(*gone, gone_tree, gone_refs);
-  int need = kv_book_->resume_need(self.kv_ids, plan.reuse, pages, donor, gone ? &gone_refs : nullptr);
+  const auto* removed = gone ? &gone_refs : nullptr;
   // The store's hold covers the pages up to its last cut: when that cut falls in the page position L is in, the store
   // shares the page the first decode step writes, which copies it first (one page more; counted even when the store
   // holds that run already, and only when the pool could hold it at all).
-  if (kv_tree_ && kv_tree_->paged() && L < opts_.max_context && pages < kv_book_->capacity()) {
+  if (kv_tree_ && kv_tree_->paged() && L < opts_.max_context && KvPool::pages_for(prefill.end) < kv_book_->capacity()) {
     const std::vector<int> cuts = kv_store_cuts(prompt, plan.branch_at);
-    if (!cuts.empty() && KvPool::index_of(cuts.back() - 1) == KvPool::index_of(L)) need += 1;
+    if (!cuts.empty() && KvPool::index_of(cuts.back() - 1) == KvPool::index_of(L)) prefill.reserve = 1;
   }
-  return need;
+  if (clone) return kv_book_->resume_need(self.kv_ids, {*clone, prefill}, removed);
+  return kv_book_->resume_need(self.kv_ids, {prefill}, removed);
 }
 
 std::vector<int> Engine::kv_store_cuts(const std::vector<int>& prompt, int branch_at) const {
