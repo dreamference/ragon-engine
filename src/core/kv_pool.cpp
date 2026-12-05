@@ -106,56 +106,51 @@ void KvPool::unshare(std::vector<int>& table, int n) {
     }
 }
 
-int KvPool::resume_need(const std::vector<int>& table, int reuse, int pages, const std::vector<int>* donor,
-                        const Refs* gone) const {
-  // The sequence of calls replayed on a copy of the table, with the reference changes it makes kept aside (the
-  // references `gone` lists released before it).
+int KvPool::resume_need(const std::vector<int>& table, std::initializer_list<Resume> steps, const Refs* gone) const {
+  // Forecast on the destination's page table. A new private page has no external references, so its
+  // physical id is immaterial even when the next step replaces it with a different donor's page.
+  constexpr int fresh = -1;
+  std::vector<int> mapped = table;
   std::unordered_map<int, int> delta = listed_refs(gone);
   for (auto& [p, k] : delta) k = -k;
   auto refs = [&](int p) {
+    if (p == fresh) return 1;
     const auto it = delta.find(p);
     return refs_.at(p) + (it == delta.end() ? 0 : it->second);
   };
-  int take = 0, freed = 0;
+  int draw = 0, peak = 0;
   auto drop = [&](int p) {
-    if (refs(p) == 1) ++freed;
-    --delta[p];
+    if (refs(p) == 1) --draw;
+    if (p != fresh) --delta[p];
   };
-  std::vector<int> t = table;
-  const int pr = pages_for(std::max(reuse, 0));
-  if (donor) {  // share()
-    if (pr > static_cast<int>(donor->size())) throw std::invalid_argument("KvPool::resume_need: donor does not hold [0, reuse)");
-    if (static_cast<int>(t.size()) < pr) t.resize(pr, 0);
-    for (int i = 0; i < pr; ++i) {
-      const int q = (*donor)[i];
-      if (q == 0) throw std::invalid_argument("KvPool::resume_need: donor has an unmapped page below reuse");
-      if (t[i] == q) continue;
-      ++delta[q];
-      if (t[i] != 0) drop(t[i]);
-      t[i] = q;
+  for (const Resume& step : steps) {
+    if (step.reuse < 0 || step.end < step.reuse) throw std::invalid_argument("KvPool::resume_need: bad range");
+    const int pages = pages_for(step.end);
+    for (size_t i = pages; i < mapped.size(); ++i)
+      if (mapped[i]) drop(mapped[i]);
+    mapped.resize(pages, 0);
+    if (step.donor) {
+      for (int i = 0; i < pages_for(step.reuse); ++i) {
+        const int q = step.donor->at(i);
+        if (!q) throw std::invalid_argument("KvPool::resume_need: unmapped donor page");
+        if (mapped[i] == q) continue;
+        ++delta[q];
+        if (mapped[i]) drop(mapped[i]);
+        mapped[i] = q;
+      }
     }
+    // A shared page touched by the write is unshared or copied; both need one private page.
+    for (int i = 0; i < pages; ++i) {
+      int& p = mapped[i];
+      const bool copy = p && step.reuse < step.end && i >= index_of(step.reuse) && refs(p) > 1;
+      if (p && !copy) continue;
+      if (p) drop(p);
+      p = fresh;
+      ++draw;
+    }
+    peak = std::max(peak, draw + step.reserve);
   }
-  for (int i = pages; i < static_cast<int>(t.size()); ++i)  // truncate()
-    if (t[i] != 0) {
-      drop(t[i]);
-      t[i] = 0;
-    }
-  for (int i = pr; i < static_cast<int>(t.size()); ++i)  // unshare()
-    if (t[i] != 0 && refs(t[i]) > 1) {
-      drop(t[i]);
-      t[i] = 0;
-    }
-  const int w0 = index_of(std::max(reuse, 0));
-  for (int i = 0; i < pages; ++i) {  // ensure(reuse, end), end past reuse
-    const int p = i < static_cast<int>(t.size()) ? t[i] : 0;
-    if (p == 0) {
-      ++take;
-    } else if (i >= w0 && refs(p) > 1) {
-      ++take;
-      drop(p);
-    }
-  }
-  return std::max(take - freed, 0);
+  return peak;
 }
 
 int KvPool::reclaimable(const Refs& refs) const {

@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <initializer_list>
 #include <vector>
 
 namespace ragon {
@@ -59,23 +60,16 @@ class KvPool {
   // P4c: drops the holder's shared pages (refs > 1) at page indices pages_for(n) and up, leaving those indices
   // unmapped: a pass that rewrites every position there maps fresh pages instead of copying pages it overwrites.
   void unshare(std::vector<int>& table, int n);
-  // P4c: what a prefill draws from the free list, net, when it resumes at position `reuse` and maps every page index
-  // below `pages` (Engine::begin_prefill, in this order): the holder maps `donor`'s pages for [0, reuse) instead of its
-  // own when `donor` is given (another session's table, or the prefix KV store's pages for that run; share()), gives
-  // back its pages at or past `pages` (truncate), drops its shared pages from pages_for(reuse) on (unshare), and
-  // ensure(reuse, end) takes a page for every unmapped index and a private copy of the shared page `reuse` falls in.
-  // Pages the holder's releases make free count as free (they are once retired); at least 0. Exact for that sequence.
-  // With `gone`, as if the references it lists were released first (needed()).
-  int resume_need(const std::vector<int>& table, int reuse, int pages, const std::vector<int>* donor,
-                  const Refs* gone = nullptr) const;
-  // TRUE_FORK: what a fork's own prefill draws past its clone (resume_need with the parent as donor at L, page
-  // indices below fork_pages): its prompt's page indices past the clone's (`pages` in all), and a private copy of
-  // every page the clone still shares from the one `reuse` falls in up to the one L falls in. A prefill resumes only
-  // where a prefill wrote the KV, so a parent that decoded past its prompt hands the fork a clone it rewrites from its
-  // prompt's end: 2,048 decoded tokens are 32 pages more than the clone.
-  static int fork_prefill_need(int L, int fork_pages, int reuse, int pages) {
-    return std::max(0, pages - fork_pages) + std::max(0, index_of(L) - index_of(reuse));
-  }
+  struct Resume {
+    int reuse;  // share this many positions when a donor is given
+    int end;    // truncate and ensure through this position (including growth)
+    const std::vector<int>* donor;
+    int reserve = 0;  // additional free pages needed after this mapping
+  };
+  // Free pages needed at admission for these ordered mappings of one destination. Each step releases,
+  // shares and writes as the engine does. A fork has two steps: the clone and the child's own prefill.
+  // A page freed by the clone is available to the prefill; space needed by the clone must fit first.
+  int resume_need(const std::vector<int>& table, std::initializer_list<Resume> steps, const Refs* gone = nullptr) const;
   // P4c: the pages that become free once every reference listed in `refs` is released (each entry of each list one
   // reference, 0 ignored: a holder's table, or the prefix KV store's references): a page counts when every reference
   // to it is listed. What evicting those holders reclaims.
