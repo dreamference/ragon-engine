@@ -18,8 +18,11 @@ struct TensorView;
 
 // Puts a load's weights on the device. Device memory comes from one block per load, each tensor a 4 KiB-aligned
 // slice of it, the block appended to `owned` for the owner to free. The owner says up front how many bytes it will
-// place (expect()) and the block is that size, at most RAGON_LOAD_BLOCK_MB (default 65536; 0 = a block per tensor;
-// past the cap, or past the expected bytes, further blocks hold what is still to come, 64 MiB when nothing is).
+// place (expect()) and the block is that size, the KV pool included (load_block_cap(): no cap unless
+// RAGON_LOAD_BLOCK_MB names one; 0 = a block per tensor; past a cap, or past the expected bytes, further blocks hold
+// what is still to come, 64 MiB when nothing is). No default cap because a load split in two failed on a carve-out:
+// on gfx1151 under Windows (96 GiB reserved, 31.6 GiB RAM) a 64 GiB block and a 2.39 GB second one aborted the
+// process (0xC0000409) in 13 of 20 starts from an idle pagefile, the same 71.08 GB in one block in 0 of 20.
 // One block because on gfx1151 under Windows a large device allocation costs ~0.06 s per GiB while no other large
 // one is live and 0.17-0.23 s per GiB of its own size while one is (allocprobe seq, 12-04): the 20.15 GB target
 // took 1.0 s in one block, 1.70 s in 8 GiB blocks. Under memory pressure a block the device cannot give in one piece is halved
@@ -73,6 +76,8 @@ class Uploader {
 // most `max`, never less than the slice that needs it (`need`). With nothing left to plan by a block is 64 MiB, at
 // most `max`: at most that much stays unused (the fixed 1 GiB blocks before left up to 1 GiB). `max` 0: `need`.
 size_t load_block_bytes(size_t need, size_t left, size_t max);
+// The cap on a load's blocks: RAGON_LOAD_BLOCK_MB in bytes when set, else none.
+size_t load_block_cap();
 // A device block of `bytes` through `try_alloc` (true when it got one); when the device cannot give that much in one
 // piece the size is halved (4 KiB multiples) down to `need`. Sets `bytes` to what it got; throws when not even `need`.
 void* alloc_block(size_t& bytes, size_t need, const std::function<bool(void**, size_t)>& try_alloc);

@@ -217,7 +217,7 @@ float Model::scalar(const Checkpoint& ck, const std::string& name) {
 
 
 Uploader::Uploader(std::vector<void*>& owned) : owned_(owned) {
-  block_ = env_size("RAGON_LOAD_BLOCK_MB", 65536) << 20;
+  block_ = load_block_cap();
   staging_ = std::max<size_t>(env_size("RAGON_LOAD_STAGING_MB", 64), 1) << 20;
   staging_n_ = std::clamp<size_t>(env_size("RAGON_LOAD_STAGING_N", 4), 1, 16);
   threads_ = static_cast<int>(std::clamp<size_t>(env_size("RAGON_LOAD_THREADS", 4), 1, MappedFile::kLanes));
@@ -247,6 +247,11 @@ void Uploader::finish() {
   if (!stream_) return;
   loadprof::Timer tm(loadprof::split().h2d, "finish");
   check(gpu::stream_sync(stream_), "load stream sync");
+}
+
+size_t load_block_cap() {
+  const char* e = std::getenv("RAGON_LOAD_BLOCK_MB");
+  return e && *e ? env_size("RAGON_LOAD_BLOCK_MB", 0) << 20 : ~size_t(0);
 }
 
 size_t load_block_bytes(size_t need, size_t left, size_t max) {
