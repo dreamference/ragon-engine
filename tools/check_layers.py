@@ -53,12 +53,12 @@ LAYERS: dict[str, tuple[str, ...]] = {
         "src/serve/admission.hpp", "src/serve/floor.hpp", "src/serve/kv_policy.hpp", "src/serve/pairing.hpp",
         "src/serve/step_trace.hpp",
         # Where a joint prefill chunk ends and where a request starts (a resumed session or a fresh one).
-        "src/core/joint_cut.hpp", "src/core/session_start.hpp",
+        "src/core/joint_cut.hpp", "src/core/session_start.hpp", "src/core/checkpoint_plan.hpp",
     ),
     "model": (
         "src/core/model.hpp", "src/core/model.cu", "src/core/drafter.hpp", "src/core/drafter.cpp",
         "src/core/vision.hpp", "src/core/vision.cu", "src/core/lora.hpp", "src/core/lora.cpp",
-        "src/core/safetensors.hpp", "src/core/safetensors.cpp",
+        "src/core/safetensors.hpp", "src/core/safetensors.cpp", "src/core/load_profile.hpp",
         "src/backend/metal/model.hpp", "src/backend/metal/model.mm",
     ),
     "operators": (
