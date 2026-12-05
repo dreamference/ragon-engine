@@ -24,7 +24,7 @@ It builds on [ARCHITECTURE §8–9](./DREAMFERENCE_RAGON_ENGINE_ARCHITECTURE.md)
 | Targets | Mac mini M5 Pro 64 GB first; then Mac Studio (Max, Ultra) and MacBook Pro (Max); 36 GB the minimum, with short contexts. |
 | Timing | Next major release: this specification now, code after the current work is complete (2026-11-18). |
 
-**Out of scope.** Intel Macs; iPhone and iPad; any other model; MLX's or llama.cpp's formats or kernels; a quantization of the target other than the served checkpoint's ([LOWBIT](./DREAMFERENCE_RAGON_ENGINE_LOWBIT.md)'s candidates stay CUDA-first studies); the Apple Neural Engine (it is not programmable from Metal and has no published low-level interface); two machines serving one model.
+**Out of scope.** Intel Macs; iPhone and iPad; any other model; MLX's or llama.cpp's formats or kernels; a quantization of the target other than the served checkpoint's ([LOWBIT](./DREAMFERENCE_RAGON_ENGINE_LOWBIT.md)'s candidates stay CUDA-first studies); the Apple Neural Engine beyond one slice of the prefill feed-forward (it is not programmable from Metal and has no published low-level interface; that slice goes through Apple's private client, falls back to the GPU on any failure, and is on by default from 0.9.10, RAGON_METAL_ANE=0 turning it off); two machines serving one model.
 
 ## 2. Exactness across CUDA and Metal
 
