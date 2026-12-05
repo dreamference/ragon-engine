@@ -375,13 +375,17 @@ int main(int argc, char** argv) {
         const Top t = top2(m.logits(), m.vocab(), banned);
         gen.push_back(t.id);
         std::fill(m.spec_s, m.spec_s + 3, 0.0);
-        m.spec_steps = m.spec_tokens = 0;
+        m.spec_steps = m.spec_tokens = m.lookup_steps = m.tree_steps = m.tree_side = m.row_lookup_declined = m.row_tree_declined = 0;
         uint32_t anchor = uint32_t(t.id), buf[16];
         int pos = P;
         td = now();
         while (int(gen.size()) < max_tokens) {
           if (pos + spec_block > ctx) break;
-          const int n = m.speculate(anchor, pos, spec_block, banned, buf);
+          std::vector<uint32_t> hist(pr);  // the prompt and the tokens fed so far (the anchor is not fed yet)
+          hist.insert(hist.end(), gen.begin(), gen.end() - 1);
+          std::vector<uint32_t> lk = Model::lookup(hist, anchor);
+          if (pos + int(lk.size()) + 1 > ctx) lk.resize(size_t(std::max(0, ctx - pos - 1)));
+          const int n = m.speculate(anchor, pos, spec_block, banned, buf, nullptr, false, &lk);
           if (n < 0) {
             std::fprintf(stderr, "speculate: non-finite logits at position %d\n", pos);
             return 1;
@@ -401,6 +405,9 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "spec B=%d: %ld steps, %.3f tokens a step; ms a step: draft %.3f, verify %.3f, accept %.3f\n",
                      spec_block, m.spec_steps, double(m.spec_tokens) / ns, 1e3 * m.spec_s[0] / ns,
                      1e3 * m.spec_s[1] / ns, 1e3 * m.spec_s[2] / ns);
+        std::fprintf(stderr, "lookup chains: %ld of the steps; trees %ld, %ld accepted off the chain; cost rule declined "
+                     "%ld lookups, %ld trees\n", m.lookup_steps, m.tree_steps, m.tree_side, m.row_lookup_declined,
+                     m.row_tree_declined);
         if (m.sparse_head())
           std::fprintf(stderr, "drafter head: %ld sparse steps, %ld full, %ld fallbacks\n", m.sh_sparse_steps,
                        m.sh_full_steps, m.sh_fallbacks);
