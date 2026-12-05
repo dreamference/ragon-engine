@@ -4,6 +4,7 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -145,8 +146,35 @@ class Model {
   int draft_block() const { return dblock_; }
   // defer: the accepted rows are not committed yet; spec_commit(k) then commits the first k of the n rows (1 <= k
   // <= n), so a request that stops inside the block leaves the model's sequence at exactly the tokens it kept.
+  // fixed (the context lookup's tokens, see lookup()): verified in place of the drafter's chain, B ignored; the
+  // drafter does not run that step (its ring takes the accepted rows at the commit as always).
   int speculate(uint32_t anchor, int pos, int B, const std::vector<int>& banned, uint32_t* out,
-                const SpecSampling* sampling = nullptr, bool defer = false);
+                const SpecSampling* sampling = nullptr, bool defer = false,
+                const std::vector<uint32_t>* fixed = nullptr);
+  // The context lookup (core/lookup.hpp, the CUDA engine's rule): when the history and the anchor end in a run of
+  // at least kLookupMatch tokens that occurred before, the tokens that followed it there, at most kLookupMax
+  // (a verify of up to 15 rows costs about what 8 do with gemv_tc); otherwise none. At 32K on the M5 Pro the copy
+  // chain lifts the tokens a step from 5.2 to 6.9 offline, against the same greedy ids.
+  static constexpr int kLookupMatch = 8, kLookupMax = 14;
+  static std::vector<uint32_t> lookup(const std::vector<uint32_t>& history, uint32_t anchor);
+  long lookup_steps = 0;  // speculate() steps that verified a lookup chain
+  // Greedy steps verify a tree (core/tree.hpp, the CUDA engine's shape): the drafter's chain plus kTreeNodes more
+  // lattice paths, best first at temperature 1.5, 15 rows in all; the accepted path is still the target's greedy
+  // continuation. Offline against fixed greedy ids on the M5 Pro: 5.70 -> 6.33 tokens a step on a short prompt.
+  static constexpr int kTreeNodes = 7;
+  // Past kTreeWidePos the tree keeps to one verify attention group of 8 rows (the drafter's first token plus 6
+  // best-first nodes): each group reads every key, so a 15-row tree pays the attention twice. On the M5 Max at
+  // 100K the 15-row tree cut writing speed from 142 to 128 tokens/s.
+  static constexpr int kTreeWidePos = 16384, kTreeNarrowNodes = 6;
+  long tree_steps = 0, tree_side = 0;  // tree verifies, and those whose accepted path left the chain
+  // Cost-driven rows (RAGON_METAL_ROWS=cost; off by default because step boundaries then follow measured times, so
+  // greedy text can differ from run to run). Each greedy step takes the shape with the most tokens per millisecond
+  // measured so far: before the draft, a lookup chain against drafting; after it, the tree against the chain alone,
+  // per bucket of the chain's expected accepted length. A cycle's time runs from one speculate() to the next on the
+  // same sequence (commit and host work included). Every (bucket, shape) is tried kRowTries times first and again on
+  // every kRowProbe-th step, so the table follows the context length as it grows.
+  static constexpr int kRowTries = 4, kRowProbe = 32;
+  long row_lookup_declined = 0, row_tree_declined = 0;  // steps the cost rule turned a lookup or a tree down
   void spec_commit(int k);
   void spec_drop() { pend_n_ = 0; }  // a failed request: the deferred step is never committed
   // Session slots (eng-metal-sessions-1): slots_init(n, snaps) after the drafter and the sparse head gives the model
@@ -244,8 +272,25 @@ class Model {
   double sh_hi_ = 0.15, sh_lo_ = 0.08;
   bool sh_verbose_ = false;
   void commit(int n, int pos0);
+  void gather_path(int k);  // a tree step's first k accepted rows to depths 0 .. k-1 (GDN inputs, KV, features)
   int pend_n_ = 0, pend_pos_ = 0;  // a deferred speculate step: its rows and the history they add
   uint32_t pend_h_[16] = {};
+  uint32_t pend_path_[16] = {};  // its accepted rows (a tree's row indices; a chain's are 0, 1, ..)
+  View tree_;                     // the step's TreeDesc (kernels.metal)
+  bool tree_on_ = false;          // the forward running is a tree verify
+  struct RowStat {
+    double tok = 0, ms = 0;  // running means (weight 1/16 after the first kRowTries samples)
+    long n = 0;
+  };
+  bool row_cost_ = false;
+  RowStat row_stat_[5][2] = {};  // [bucket 0..3][chain, tree]; [4][draft, lookup]
+  long row_step_ = 0;
+  struct RowPending {
+    int bucket = -1, shape = 0, slot = 0, end = 0, tok = 0;
+    std::chrono::steady_clock::time_point t0;
+  } row_pend_;
+  bool row_pick(int bucket);  // true: shape 1 (tree, or the lookup in bucket 4)
+  void row_record(int bucket, int shape, double tok, double ms);
   struct ShHost {  // the sparse head's host state of one sequence
     int ctx = 0, n = 0, wpos = 0, wn = 0, novel = 0;
     bool full = true;
@@ -301,13 +346,11 @@ class Model {
   size_t part_rows_ = 0;  // rows x key chunks the attention partials buffer holds
   bool attn_gqa_ = true;
   int mq_nch_ = 32;  // verify attention key chunks (RAGON_METAL_MQ_NCH, 0: the decode kernel per row)
-  bool g8_ = true;  // the simdgroup-matrix GEMV for 2..8 rows (gemv8)
-  uint32_t g8_min_n_ = 0;  // gemv8 only for N at least this (RAGON_METAL_G8_MIN_N); smaller N take the row GEMV
-  View xp8_;
-  size_t xp8_cap_ = 0;
-  const void* xp8_buf_ = nullptr;  // what xp8_ holds: x's buffer, offset, K, T, ldx
-  size_t xp8_off_ = 0;
-  uint32_t xp8_k_ = 0, xp8_t_ = 0, xp8_ld_ = 0;
+  View xt_;  // x of a 2..16-row GEMV for gemv_tc: 16 half rows, k permuted per weight format (x_half_t)
+  size_t xt_cap_ = 0;
+  const void* xt_buf_ = nullptr;  // what xt_ holds: x's buffer, offset, K, T, ldx, weight format
+  size_t xt_off_ = 0;
+  uint32_t xt_k_ = 0, xt_t_ = 0, xt_ld_ = 0, xt_fmt_ = 0;
   bool mm_old_ = false;  // RAGON_METAL_MM_OLD=1: the lane 2 prefill matmul (64x64 tiles, separate store pass)
   const void* xh_buf_ = nullptr;  // what xh_ holds: x's buffer, offset, K, T, ldx
   size_t xh_off_ = 0;
