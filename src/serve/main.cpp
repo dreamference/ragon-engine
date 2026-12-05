@@ -2465,6 +2465,7 @@ class Handler : public proxygen::RequestHandler {
       fork.prompt = job.prompt;
       fork.images = job.images;
       fork.lora = job.lora;
+      fork.constraint = job.constraint;  // each choice its own matcher (structured output, ignore_eos), from one factory
       fork.cancelled = job.cancelled;
       fork.sink = sink_for(i);
       fork.fork = true;

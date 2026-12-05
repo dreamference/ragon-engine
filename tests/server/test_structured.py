@@ -77,6 +77,18 @@ def test_json_schema_sampled(structured):
         check_city(chat_text(out))
 
 
+def test_json_schema_several_choices(structured):
+    """`n` choices: each its own matcher, so every choice is an object of the schema (the forks once ran free)."""
+    out = structured.post("/v1/chat/completions", {
+        "messages": [{"role": "user", "content": "Describe a city you like, with three of its districts."}],
+        "temperature": 1.0, "top_p": 0.95, "seed": 7, "n": 2, "max_tokens": 1000, "response_format": schema_format(CITY),
+        "chat_template_kwargs": NO_THINK})
+    assert len(out["choices"]) == 2
+    for c in out["choices"]:
+        assert c["finish_reason"] == "stop", c["message"]["content"]
+        check_city(c["message"]["content"])
+
+
 def test_json_schema_streamed(structured):
     # The prompt bounds the list: greedy decoding can repeat inside an unbounded array until max_tokens (seen
     # 2026-11-09: "Tell me about Osaka." listed prefectures in a loop); test_bounded_array_stops bounds it by maxItems.
