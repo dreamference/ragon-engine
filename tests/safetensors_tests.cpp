@@ -7,6 +7,7 @@
 // exercised.
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <exception>
@@ -241,6 +242,11 @@ static void load_blocks() {
   EXPECT(ragon::load_block_bytes(4096, 0, 8 * GiB) == 64 * MiB);      // nothing expected: 64 MiB
   EXPECT(ragon::load_block_bytes(4096, 0, 16 * MiB) == 16 * MiB);
   EXPECT(ragon::load_block_bytes(5000, 20 * GiB, 0) == 5000);         // cap 0: a block per tensor
+  // No cap by default: amd-box's 32768-context load (weights, drafter and a 11776-page pool, 71.08 GB) in one block.
+  if (!std::getenv("RAGON_LOAD_BLOCK_MB")) {
+    const size_t load = 71081200000 / 4096 * 4096;
+    EXPECT(ragon::load_block_bytes(4096, load, ragon::load_block_cap()) == load);
+  }
   // A device that gives at most 3 MiB in one piece.
   int calls = 0;
   auto at_most_3 = [&](void** p, size_t b) {
