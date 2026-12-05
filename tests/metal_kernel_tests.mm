@@ -49,7 +49,8 @@ void check(bool ok, const std::string& what) {
 struct Case {
   uint32_t KV = 2, G = 6, D = 256, T, pos0, Tp, kvp;
   std::vector<uint16_t> q, k, v;
-  Case(uint32_t T_, uint32_t pos0_, uint32_t Tp_, uint32_t seed) : T(T_), pos0(pos0_), Tp(Tp_) {
+  // spike: a key 8x larger than the others, so a later key block moves rows' maxima past the lazy-rescale threshold
+  Case(uint32_t T_, uint32_t pos0_, uint32_t Tp_, uint32_t seed, uint32_t spike = ~0u) : T(T_), pos0(pos0_), Tp(Tp_) {
     kvp = (pos0 + T + 63) / 64 * 64;
     std::mt19937 rng(seed);
     std::normal_distribution<float> nd(0.0f, 1.0f);
@@ -62,7 +63,7 @@ struct Case {
         for (uint32_t d = 0; d < D; ++d) q[(size_t(h) * Tp * G + r) * D + d] = bf16(2.0f * nd(rng) * sc);
     for (uint32_t j = 0; j < pos0 + T; ++j)
       for (uint32_t x = 0; x < KV * D; ++x) {
-        k[size_t(j) * KV * D + x] = bf16(nd(rng));
+        k[size_t(j) * KV * D + x] = bf16((j == spike ? 8.0f : 1.0f) * nd(rng));
         v[size_t(j) * KV * D + x] = bf16(nd(rng));
       }
   }
@@ -163,20 +164,34 @@ void test_flash2(Queue& q, int lay) {
   const char* pre = lay == 1 ? "attn_flash2_6p" : "attn_flash2_6";
   const char* ver = lay == 1 ? "attn_flash2_6sp" : "attn_flash2_6s";
   struct P {
-    uint32_t T, pos0;
+    uint32_t T, pos0, spike;
   };
-  for (P p : {P{64, 0}, P{100, 37}, P{130, 1000}}) {
-    Case c(p.T, p.pos0, (p.T + 63) / 64 * 64, 7 + p.T);
+  for (P p : {P{64, 0, ~0u}, P{100, 37, ~0u}, P{130, 1000, ~0u}, P{64, 300, 200}}) {
+    Case c(p.T, p.pos0, (p.T + 63) / 64 * 64, 7 + p.T, p.spike);
     const std::vector<float> r = c.reference(), x1 = run_prefill(q, c, pre), x2 = run_prefill(q, c, pre);
     const double e = rel_err(x1, r);
     char b[160];
-    std::snprintf(b, sizeof b, "flash2 prefill %s T %u pos0 %u: rel err %.2e, rerun %s", pre, p.T, p.pos0, e,
-                  x1 == x2 ? "identical" : "DIFFERENT");
+    std::snprintf(b, sizeof b, "flash2 prefill %s T %u pos0 %u%s: rel err %.2e, rerun %s", pre, p.T, p.pos0,
+                  p.spike != ~0u ? " late spike" : "", e, x1 == x2 ? "identical" : "DIFFERENT");
     check(e < 2e-2 && x1 == x2, b);
+  }
+  if (lay == 0) {  // attn_flash2w: attn_flash2's output bit for bit, an odd number of 64-key blocks included; the spike
+                   // at key 100 moves the maxima in block B right after block A moved them (first iteration)
+    check(probe_w128(q), "probe_w128: attn_flash2w's 64x128 map holds");
+    for (P p : {P{64, 0, ~0u}, P{100, 37, ~0u}, P{130, 1000, ~0u}, P{64, 300, 200}, P{64, 300, 100}, P{200, 2900, 2950}, P{128, 4000, ~0u}}) {
+      Case c(p.T, p.pos0, (p.T + 63) / 64 * 64, 7 + p.T, p.spike);
+      const std::vector<float> x = run_prefill(q, c, pre), w = run_prefill(q, c, "attn_flash2_6w");
+      size_t nd = 0;
+      for (size_t i = 0; i < x.size(); ++i) nd += std::memcmp(&x[i], &w[i], 4) != 0;
+      char b[160];
+      std::snprintf(b, sizeof b, "flash2w prefill T %u pos0 %u%s: %zu of %zu values differ from %s", p.T, p.pos0,
+                    p.spike != ~0u ? " late spike" : "", nd, x.size(), pre);
+      check(nd == 0, b);
+    }
   }
   for (uint32_t T : {2u, 5u, 8u, 9u, 10u})
     for (uint32_t pos0 : {20u, 700u}) {
-      Case c(T, pos0, 16, 100 + T + pos0);
+      Case c(T, pos0, 16, 100 + T + pos0, pos0 == 700 && T == 9 ? 600u : ~0u);
       const std::vector<float> r = c.reference(), x1 = run_split(q, c, ver, 256), x2 = run_split(q, c, ver, 256);
       const double e = rel_err(x1, r);
       char b[160];

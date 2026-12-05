@@ -182,4 +182,33 @@ int probe_layouts(Queue& q, bool* g8) {
   return -1;
 }
 
+bool probe_w128(Queue& q) {
+  constexpr uint32_t NT = 256, W = 33;
+  View qg = q.alloc(128 * 256 * 2), out = q.alloc(NT * W * 4);
+  id<MTLComputeCommandEncoder> e = q.encoder();
+  [e setComputePipelineState:q.pipe("layout_probe_w")];
+  bind(e, {qg, out});
+  [q.pre(e) dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(NT, 1, 1)];
+  q.sync();
+  const uint32_t* o = out.host<uint32_t>();
+  auto g = [](uint32_t k, uint32_t h) { return (k / 2) * 4 + k % 2 + 2 * h; };  // attn_flash2w's group of block h
+  std::vector<int> seen(64 * 64, 0);
+  for (uint32_t t = 0; t < NT; ++t) {
+    const uint32_t* a = o + t * W;
+    if (a[32] != 32) return false;
+    const uint32_t lane = t % 32, w = t - lane + (lane & ~9u);
+    for (uint32_t k = 0; k < 4; ++k) {
+      const uint32_t b = a[4 * g(k, 0)], r = b >> 16, c0 = b & 0xFFFFu, wb = o[w * W + 4 * g(k, 0)];
+      // block A: a 16-column chunk's 4 columns, the writer (lane & 9) == 0 holds its first; block B: the same at + 64
+      if (b == ~0u || r >= 64 || c0 % 4 != 0 || c0 >= 64 || (wb >> 16) != r || (wb & 0xFFFFu) % 16 != 0 || c0 - (wb & 0xFFFFu) >= 16)
+        return false;
+      for (uint32_t e = 0; e < 4; ++e) {
+        if (a[4 * g(k, 0) + e] != ((r << 16) | (c0 + e)) || a[4 * g(k, 1) + e] != ((r << 16) | (c0 + 64 + e))) return false;
+        if (seen[r * 64 + c0 + e]++) return false;
+      }
+    }
+  }
+  return true;
+}
+
 }  // namespace ragon::metal

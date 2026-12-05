@@ -388,6 +388,8 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk, bool 
     flash_lay_ = probe_layouts(q, &g8ok);
     // RAGON_METAL_FLASH_LAY=0|1 forces a variant (to reproduce a mismatch; the start-up self-check then judges it)
     if (const char* v = std::getenv("RAGON_METAL_FLASH_LAY")) flash_lay_ = std::atoi(v) == 1 ? 1 : 0;
+    flash_w_ = flash_lay_ == 0 && probe_w128(q);
+    if (const char* v = std::getenv("RAGON_METAL_FLASH_W")) flash_w_ = flash_w_ && std::atoi(v) != 0;
     if (!g8ok) fail("this GPU's simdgroup 8x8 element layout is not the one gemv8 assumes: unsupported device");
     if (flash_lay_ < 0) {  // neither measured layout: the flash kernels whose softmax goes through threadgroup memory
       if (attn_flash_ == 2) attn_flash_ = 8;
@@ -396,7 +398,7 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk, bool 
     static bool said = false;
     if (!said) {
       said = true;
-      const char* pre = attn_flash_ == 2 ? (flash_lay_ == 1 ? "attn_flash2_6p" : "attn_flash2_6") : attn_flash_ == 8 ? "attn_flash6_8"
+      const char* pre = attn_flash_ == 2 ? (flash_lay_ == 1 ? "attn_flash2_6p" : flash_w_ ? "attn_flash2_6w" : "attn_flash2_6") : attn_flash_ == 8 ? "attn_flash6_8"
                         : attn_flash_ == 0 ? "S/P matmuls" : "attn_flash6 variant";
       const char* ver = mq_nch_ ? (flash_lay_ == 1 ? "attn_flash2_6sp" : "attn_flash2_6s") : "attn_gqa6 per row";
       std::fprintf(stderr, "metal: %s: tile layout %s%s; prefill attention %s, verify attention %s, topk16 threads %u\n",
@@ -1060,7 +1062,7 @@ void Model::attention_mm(Layer& L, int T, int pos0) {
   }
   if (flash) {
     // 2: flash2 (64 rows, 8 simdgroups); 4, 8: 64 query rows a threadgroup (4 or 8 simdgroups); 128, 192: taller tiles
-    const char* fn = attn_flash_ == 2 ? (flash_lay_ == 1 ? "attn_flash2_6p" : "attn_flash2_6") : attn_flash_ == 8 ? "attn_flash6_8" : attn_flash_ == 128 ? "attn_flash6_128"
+    const char* fn = attn_flash_ == 2 ? (flash_lay_ == 1 ? "attn_flash2_6p" : flash_w_ ? "attn_flash2_6w" : "attn_flash2_6") : attn_flash_ == 8 ? "attn_flash6_8" : attn_flash_ == 128 ? "attn_flash6_128"
                      : attn_flash_ == 192 ? "attn_flash6_192" : "attn_flash6";
     const uint32_t br = attn_flash_ >= 128 ? uint32_t(attn_flash_) : 64, nsg = attn_flash_ == 192 ? 12 : attn_flash_ == 4 ? 4 : 8;
     [e setComputePipelineState:q_->pipe(fn)];
