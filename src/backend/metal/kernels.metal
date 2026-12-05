@@ -1027,6 +1027,14 @@ kernel void x_half(device const float* x [[buffer(0)]], device half* out [[buffe
   out[(ulong)gid.y * a.x + gid.x] = half(clamp(v, -65504.0f, 65504.0f));
 }
 
+// The same for a bfloat A (the drafter's fc matmul): x [T][ldx] f32 -> out [Mp][K] bfloat, rows from T zero.
+kernel void x_bf16(device const float* x [[buffer(0)]], device bfloat* out [[buffer(1)]],
+                   constant uint4& a [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {  // a = (K, T, ldx, -)
+  if (gid.x >= a.x) return;
+  const float v = gid.y < a.y ? x[(ulong)gid.y * a.z + gid.x] : 0.0f;
+  out[(ulong)gid.y * a.x + gid.x] = bfloat(v);
+}
+
 // y[t][n] (=|+=) scale * c[t][n] for t < T.
 kernel void mm_store(device const float* c [[buffer(0)]], device float* y [[buffer(1)]],
                      constant uint4& a [[buffer(2)]], constant float2& f [[buffer(3)]],  // a = (N, T, ldy, add)
