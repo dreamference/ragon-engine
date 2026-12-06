@@ -174,6 +174,7 @@ struct EngineOptions {
   // second stream with its own scratch while other sessions decode on the main stream (prefill_chunk_launch /
   // prefill_chunk_finish). > 0: the second stream belongs to a green context of that many SMs, so the chunk's
   // kernels stay off the other SMs and the decode keeps them; -1: a plain second stream (no partition); 0: off.
+  // Off with one session (no other session decodes beside it).
   // The same kernels on the same inputs, so the same bits (--interleave-check with --side-prefill).
   int side_prefill = 0;
   // Tree verification (BACKLOG 26): this many drafter candidates beyond the chain verified in the same pass, as a

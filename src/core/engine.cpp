@@ -543,6 +543,9 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : opts_(opts) {
     std::fprintf(stderr, "probe: the DeltaNet chain beside the in_z projection (RAGON_GDN_FORK=%d)\n", fork_);
   }
   if (const char* e = std::getenv("RAGON_SIDE_PREFILL")) opts_.side_prefill = std::atoi(e);
+  // A side prefill runs beside another session's decode, so a one-session engine never runs one and keeps no side
+  // set: 1.2 GB of scratch and drafter rows on the 27B model with the drafter.
+  if (opts_.sessions < 2) opts_.side_prefill = 0;
   if (opts_.side_prefill != 0) {
     // The side set: its own scratch (as the main set's), the drafter's feature and context rows, a pinned buffer for
     // its logits, and its stream. Allocated with the side names in place, then swapped back.
