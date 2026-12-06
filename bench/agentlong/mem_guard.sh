@@ -7,8 +7,8 @@
 # server in time: node-b froze on 2026-11-04 at 08:42 UTC thirty seconds into an 8-session ragon-serve run.
 # macOS has no PSI: the twin rule reads the kernel's pressure level (kern.memorystatus_vm_pressure_level 4, critical,
 # where jetsam kills) for 5 s, swap in use grown by more than 2,048 MB since the guard started (Ragon's Mac
-# watchdog trips at the same 2 GiB), and the same floor on available memory as bench/gate/hostmem.py reads it (free
-# + file-backed + purgeable pages).
+# watchdog trips at the same 2 GiB), and the same floor on available memory as bench/gate/hostmem.py reads it (the kernel's
+# kern.memorystatus_level percent of hw.memsize).
 # Exits when the target is gone. Run it beside every server a bench starts.
 set -u
 T=$1; LOG=${2:-/dev/stderr}
@@ -18,8 +18,7 @@ kill_it() {
   echo "$(date -u +%FT%TZ) mem_guard: $1; killing $T" >> "$LOG"
   case $T in pid:*) kill -9 "${T#pid:}" ;; container:*) docker kill "${T#container:}" > /dev/null ;; esac
 }
-mac_avail() { vm_stat | awk '/page size of/ { ps = $8 } /^Pages free/ { f = $3 } /^File-backed pages/ { b = $3 }
-  /^Pages purgeable/ { p = $3 } END { print int((f + b + p) * ps / 1048576) }'; }
+mac_avail() { echo $(( $(sysctl -n hw.memsize) / 100 * $(sysctl -n kern.memorystatus_level) / 1048576 )); }
 mac_swap() { sysctl -n vm.swapusage | awk '{ v = $6; u = substr(v, length(v)); v += 0; print int(u == "G" ? v * 1024 : v) }'; }
 over=0
 if [ "$(uname)" = Darwin ]; then
