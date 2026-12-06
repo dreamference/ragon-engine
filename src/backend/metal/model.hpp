@@ -356,10 +356,12 @@ class Model {
   // rest. On by default because 39 SWE-bench tasks solved 28 with it against 25-27 without (M5 Max, 3584 channels).
   int ane_mode_ = 1;  // 0 off, 1 on, 2 on with the compile forced to fail
   int ane_ne_ = 0;    // channels on the ANE (0: not set up, or given up for good)
-  bool ane_tried_ = false, ane_copy_ = false;  // ane_copy_: the GPU buffers are copies of the ANE surfaces
+  bool ane_copy_ = false;  // the GPU buffers are copies of the ANE surfaces
   std::unique_ptr<ane::Ffn> ane_;
   View ane_in_, ane_out_;
-  void ane_setup();                       // first layer-major prefill: open the client and pick the share
+  void ane_setup();                       // at load (ane_prepare): open the client and pick the share
+  void ane_prepare();                     // at load: every layer's slice built, so no request pays the compile
+  void wlay_alloc();                      // the layer-major staging buffer wlay_, once
   int ane_calibrate(Layer& L);            // the share: trial slices against the GPU's FFN time, kept on disk per machine
   void ane_build(size_t i, Layer& L);     // layer i's int8 slice from the dequantized half weights in wlay_
   bool ane_layer(size_t i, int T) const;  // layer i's chunk of T rows takes the split
