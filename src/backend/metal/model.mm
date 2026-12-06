@@ -1,5 +1,6 @@
 #include "backend/metal/ane_plan.hpp"
 #include "backend/metal/model.hpp"
+#include "backend/metal/projection.hpp"
 
 #include <dispatch/dispatch.h>
 
@@ -312,24 +313,25 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk, bool 
     Ly.down = lin(p + "mlp.down_proj");
   }
 
-  // Projection weights: the checkpoint's FP8 as shipped (default) or the Mac-native 4-bit option, converted here.
-  if (const char* pj = std::getenv("RAGON_METAL_PROJ")) {
-    if (std::string(pj) == "q4") {
-      // RAGON_METAL_PROJ_KEEP: comma-separated projections that stay FP8 (qkv,z,a,b,out,q,k,v,o).
-      const char* kp = std::getenv("RAGON_METAL_PROJ_KEEP");
-      const std::string keep = std::string(",") + (kp ? kp : "") + ",";
-      static const char* names[] = {"qkv", "z", "a", "b", "out", "q", "k", "v", "o"};
-      for (Layer& Ly : layers_) {
-        Lin* lins[] = {&Ly.qkv, &Ly.z, &Ly.a, &Ly.b, &Ly.out, &Ly.q, &Ly.k, &Ly.v, &Ly.o};
-        for (int i = 0; i < 9; ++i)
-          if (lins[i]->fmt == Lin::kFp8 && lins[i]->N && keep.find(std::string(",") + names[i] + ",") == std::string::npos)
-            to_q4(*lins[i]);
-      }
-      q.sync();
-    } else if (std::string(pj) != "fp8") {
-      fail(std::string("RAGON_METAL_PROJ: unknown value ") + pj + " (fp8 or q4)");
+  // Projection weights: Q4 by default, converted here from the checkpoint's FP8; RAGON_METAL_PROJ=fp8 keeps the FP8
+  // as shipped (projection.hpp has the rule and its reason).
+  const char* pj = std::getenv("RAGON_METAL_PROJ");
+  const Proj proj = projection(pj);
+  if (proj == Proj::kUnknown) fail(std::string("RAGON_METAL_PROJ: unknown value ") + pj + " (q4 or fp8)");
+  if (proj == Proj::kQ4) {
+    // RAGON_METAL_PROJ_KEEP: comma-separated projections that stay FP8 (qkv,z,a,b,out,q,k,v,o).
+    const char* kp = std::getenv("RAGON_METAL_PROJ_KEEP");
+    const std::string keep = std::string(",") + (kp ? kp : "") + ",";
+    static const char* names[] = {"qkv", "z", "a", "b", "out", "q", "k", "v", "o"};
+    for (Layer& Ly : layers_) {
+      Lin* lins[] = {&Ly.qkv, &Ly.z, &Ly.a, &Ly.b, &Ly.out, &Ly.q, &Ly.k, &Ly.v, &Ly.o};
+      for (int i = 0; i < 9; ++i)
+        if (lins[i]->fmt == Lin::kFp8 && lins[i]->N && keep.find(std::string(",") + names[i] + ",") == std::string::npos)
+          to_q4(*lins[i]);
     }
+    q.sync();
   }
+  std::fprintf(stderr, "metal model: projections %s%s\n", projection_name(proj), pj ? " (RAGON_METAL_PROJ)" : " (default)");
 
   // A prompt's last chunk may run up to Ct_ rows (the chunk plus an eighth): a tail of 64 rows or more joins the chunk
   // before it instead of running as a chunk of its own (prefill(); 0.08 s off a 2148-token prompt on an M5 Pro).

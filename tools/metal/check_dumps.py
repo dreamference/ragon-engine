@@ -5,6 +5,8 @@
 Prints the relative L2 error of every tensor both sides wrote, in forward order, and exits 1 if any is above the
 tolerance. The Metal side dumps the fused q|gate projection as "qg" [T, H, 2D]; its first D columns of each head
 are the reference "q". The reference logits start at the last prompt row; the Metal logits hold every row.
+Run ragon-metal-run with RAGON_METAL_PROJ=fp8: the reference reads the checkpoint's FP8 projections, and the
+default Q4 rounds those weights a second time.
 """
 import argparse
 import os

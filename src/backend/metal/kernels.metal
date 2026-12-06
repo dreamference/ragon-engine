@@ -170,7 +170,7 @@ kernel void gemv_fp8(device const float* x [[buffer(0)]], device const uchar* w 
   gemv_store(y, a, rows, n, acc, kFp8Unscale, lane, ftp, fnw, fxw, fpo, sg, tg.x);
 }
 
-// ---- Q4: the Mac-native 4-bit projection option (affine, groups of 64) -------------------------------
+// ---- Q4: the Mac-native 4-bit projection format, the default (affine, groups of 64) -------------------
 // Built at load time from an FP8 projection (q4_quant). Layout per row n:
 //   w  [N][K/2] bytes: each 32-bit word holds 8 values; value 2j sits in nibble j, value 2j+1 in nibble j+4, so
 //      (word >> 4j) & 0x000F000F gives the pair (2j, 2j+1) as the low bits of two halves;
