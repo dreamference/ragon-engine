@@ -55,6 +55,14 @@ SPEC_KEYS = ("steps", "batched_steps", "accepted", "draft_seconds", "verify_seco
 # arrived within 1 ms, read 597,043 tok/s and lifted a sixteen-stream mean to 39,826. A decode rate needs at least
 # this much decode time.
 BURST_S = 0.010
+# A reply that streamed no delta (a tool call the Metal server sends whole) has no first-token time, so no decode
+# interval: dated from its send, five such turns of the Mac's L1 counted 1,100 s of prefill as decode and read the
+# stream at 3.96 tok/s where the server decoded 31.5. Such a request is left out of every decode rate.
+
+
+def timed(r):
+    """The request has a decode interval: more than one token and a first token seen."""
+    return r["out"] > 1 and r.get("t_first") is not None
 
 
 def scrape(url):
@@ -82,7 +90,7 @@ def mem_available_mb():
 def overlap_rates(reqs, n):
     """Aggregate decode tokens/s while exactly n and while at least one request was decoding, each request's
     tokens spread evenly over its decode interval [t_first, t_end]."""
-    iv = [(r["t_first"], r["t_end"], r["out"] - 1) for r in reqs if r["out"] > 1 and r["t_end"] > r["t_first"]]
+    iv = [(r["t_first"], r["t_end"], r["out"] - 1) for r in reqs if timed(r) and r["t_end"] > r["t_first"]]
     edges = sorted({t for a, b, _ in iv for t in (a, b)})
     t_n = tok_n = t_any = tok_any = 0.0
     for lo, hi in zip(edges, edges[1:]):
@@ -115,15 +123,15 @@ def summarize(reqs, n, wall, timeline, spec0, spec1, label, mode):
     s["aggregate_e2e_tps"] = round(out / wall, 2) if wall else None
     per = []
     for j in range(n):
-        rs = [r for r in ok if r["stream"] == j and r["out"] > 1]
+        rs = [r for r in ok if r["stream"] == j and timed(r)]
         g = sum(r["out"] - 1 for r in rs)
         d = sum(r["t_end"] - r["t_first"] for r in rs)
         per.append(round(g / d, 2) if d >= BURST_S else None)
     s["stream_decode_tps"] = per
     vals = [p for p in per if p]
     s["stream_decode_tps_mean"] = round(statistics.mean(vals), 2) if vals else None
-    g = sum(r["out"] - 1 for r in ok if r["out"] > 1)
-    d = sum(r["t_end"] - r["t_first"] for r in ok if r["out"] > 1)
+    g = sum(r["out"] - 1 for r in ok if timed(r))
+    d = sum(r["t_end"] - r["t_first"] for r in ok if timed(r))
     s["request_decode_tps_pooled"] = round(g / d, 2) if d >= BURST_S else None
     s["aggregate_decode_tps_all_n"], s["all_n_decoding_s"], s["aggregate_decode_tps_any"] = overlap_rates(ok, n)
     ttft = [r["ttft"] for r in ok if r.get("ttft") is not None]
@@ -246,13 +254,13 @@ def main():
         u = r.get("usage") or {}
         cached = ((u.get("input_tokens_details") or {}).get("cached_tokens")) or 0
         rec = {"kind": "request", "id": b["id"], "rep": rep, "stream": j, "t0": round(t0, 3),
-               "t_first": round(t0 + (r.get("ttft") or 0), 3), "t_end": round(t0 + r.get("t_total", 0), 3),
+               "t_first": round(t0 + r["ttft"], 3) if r.get("ttft") else None, "t_end": round(t0 + r.get("t_total", 0), 3),
                "ttft": round(r["ttft"], 3) if r.get("ttft") else None, "out": u.get("output_tokens", 0),
                "prompt": u.get("input_tokens", 0), "cached": cached, "status": r.get("status"),
                "text_sha256": r.get("text_sha256"), "error": r.get("error")}
         with lock:
             reqs.append(rec)
-        dec = rec["t_end"] - rec["t_first"]
+        dec = rec["t_end"] - rec["t_first"] if rec["t_first"] is not None else 0
         print(f"stream {j} {b['id']}#{rep} in {rec['prompt']} cached {cached} out {rec['out']} ttft "
               f"{rec['ttft']} s decode {(rec['out'] - 1) / dec if dec > 0 else 0:.1f} tok/s {rec['error'] or ''}",
               flush=True)
