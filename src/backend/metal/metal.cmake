@@ -20,6 +20,7 @@ add_custom_command(
 
 add_library(ragon_metal STATIC
   src/backend/metal/device.mm
+  src/backend/metal/timers.mm
   src/backend/metal/model.mm
   src/backend/metal/ane_plan.cpp
   src/backend/metal/ane_ffn.mm
@@ -71,6 +72,11 @@ add_test(NAME session_start COMMAND ragon-session-start-tests)
 add_executable(ragon-session-store-tests tests/session_store_tests.cpp src/serve/session_store.cpp)  # host only: the drive tier of reopen
 target_include_directories(ragon-session-store-tests PRIVATE src)
 add_test(NAME session_store COMMAND ragon-session-store-tests)
+# The stage timers' record and JSON line (RAGON_METAL_TIMERS) are plain C++ and tested without a GPU or a model.
+add_executable(ragon-metal-stage-dump-tests tests/metal_stage_dump_tests.cpp)
+target_include_directories(ragon-metal-stage-dump-tests PRIVATE src)
+target_compile_features(ragon-metal-stage-dump-tests PRIVATE cxx_std_20)
+add_test(NAME metal_stage_dump COMMAND ragon-metal-stage-dump-tests)
 # Neural Engine slice: the plan (int8 weights, blob, MIL text) is plain C++ and tested without an ANE or a model.
 add_executable(ragon-metal-ane-plan-tests tests/metal_ane_plan_tests.cpp)
 target_include_directories(ragon-metal-ane-plan-tests PRIVATE src)

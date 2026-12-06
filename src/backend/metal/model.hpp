@@ -185,6 +185,10 @@ class Model {
   std::array<int32_t, 8> snap_scalars(int s, int k) const;
   void snap_set_scalars(int s, int k, const std::array<int32_t, 8>& v);
   double spec_s[3] = {0, 0, 0};  // host seconds in the draft, the verify and the accept (commit encoding included)
+  // The stage timers (RAGON_METAL_TIMERS, timers.hpp); null when off. timers_finish waits for the GPU, then writes
+  // request r's line (nothing when off).
+  Timers* timers() const { return q_->tm; }
+  void timers_finish(StageRequest r);
   long spec_steps = 0, spec_tokens = 0;
   // RAGON_METAL_PROF=1: sync after each block and add its GPU seconds to prof[0..3] = attention, GDN, MLP, head;
   // prof[4] = the GDN recurrence alone (part of prof[1]).

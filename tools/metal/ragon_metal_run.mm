@@ -326,6 +326,7 @@ int main(int argc, char** argv) {
     for (size_t p = 0; p < prompts.size(); ++p) {
       const std::vector<uint32_t>& pr = prompts[p];
       const int P = int(pr.size());
+      if (ragon::metal::Timers* t = m.timers()) t->use(long(p) + 1);  // a stage line per prompt
       if (P + max_tokens > ctx) {
         std::fprintf(stderr, "prompt %zu: %d + %d tokens exceed --ctx %d\n", p, P, max_tokens, ctx);
         return 2;
@@ -479,6 +480,17 @@ int main(int argc, char** argv) {
         std::printf("\n");
       }
       std::fflush(stdout);
+      if (m.timers()) {
+        ragon::metal::StageRequest r;
+        r.req = long(p) + 1;
+        r.route = "ragon-metal-run";
+        r.prompt = P;
+        r.out = int(gen.size());
+        r.prefill_s = prefill_s;
+        r.decode_s = decode_s;
+        r.total_s = prefill_s + decode_s;
+        m.timers_finish(r);
+      }
       if (out) {
         std::fprintf(out, "{\"ids\":[");
         for (size_t i = 0; i < gen.size(); ++i) std::fprintf(out, "%s%d", i ? "," : "", gen[i]);

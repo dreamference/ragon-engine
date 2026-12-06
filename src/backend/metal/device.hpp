@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "backend/metal/timers.hpp"
 #include "backend/metal/types.hpp"
 
 namespace ragon::metal {
@@ -40,6 +41,7 @@ struct Queue {
   // dispatch (pre()) unless overlap() marked it independent of the dispatches since the last barrier.
   bool concurrent = false;
   bool conc_enc_ = false, first_ = true, overlap_ = false;  // conc_enc_: the open encoder is concurrent
+  Timers* tm = nullptr;  // the stage timers (RAGON_METAL_TIMERS); null: off
 
   // Opens the default device and compiles the kernels with safe math (no fast-math: correctness first).
   void open();

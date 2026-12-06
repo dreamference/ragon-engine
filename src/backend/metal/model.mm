@@ -600,6 +600,7 @@ void Model::dequant(id<MTLComputeCommandEncoder> e, const Lin& l, View out) {
 
 void Model::gemv(const Lin& l, View x, View y, int T, int ldx, int ldy, bool add, int mode, bool reuse_x,
                  View xa, bool group) {
+  const Stage st(q_->tm, Op::matmul);
   id<MTLComputeCommandEncoder> e = q_->encoder();
   const bool fresh = xh_fresh_;
   xh_fresh_ = false;
@@ -608,7 +609,11 @@ void Model::gemv(const Lin& l, View x, View y, int T, int ldx, int ldy, bool add
     e = pm_sync(e, 5);
     int slot = 0;  // the half weight: wlay_ (layer-major), else wdq_ (slot 0) or wdq2_ (slot 1)
     if (!l.dq_ready && pf_lin_ == &l) slot = pf_slot_;  // expanded beside the matmul before this one
-    else if (!l.dq_ready) dequant(e, l, wdq_);
+    else if (!l.dq_ready) {
+      const Stage sd(q_->tm, Op::dequant);
+      dequant(q_->encoder(), l, wdq_);
+    }
+    e = q_->encoder();
     pf_lin_ = nullptr;
     const View wd = l.dq_ready ? wlay_.at(l.dq_off) : slot ? wdq2_ : wdq_;
     e = pm_sync(e, 0);
@@ -616,6 +621,8 @@ void Model::gemv(const Lin& l, View x, View y, int T, int ldx, int ldy, bool add
                                          xh_off_ == x.off && xh_k_ == l.K && xh_t_ == uint32_t(T) &&
                                          xh_ld_ == uint32_t(ldx));
     if (!have_x) {
+      const Stage sx(q_->tm, Op::x_half);
+      e = q_->encoder();
       const uint32_t xa[4] = {l.K, uint32_t(T), uint32_t(ldx), 0};
       [e setComputePipelineState:q_->pipe("x_half")];
       bind(e, {x, xh_});
@@ -628,6 +635,7 @@ void Model::gemv(const Lin& l, View x, View y, int T, int ldx, int ldy, bool add
       xh_ld_ = uint32_t(ldx);
       e = pm_sync(e, 1);
     }
+    e = q_->encoder();
     if (!mm_old_) {
       // one pass: 64x128 tiles (64x64 when N is not a multiple of 128) with the scale, add and row clip fused in
       const bool wide = l.N % 128 == 0;
@@ -747,6 +755,7 @@ void Model::norm(View x, View w, View z, View out, int rows, int n, int rpt, int
   const bool ho = xh_fuse_ && next && T > 0 && mm_fused(*next, T) && int(next->K) == ldo_t && rows == T * rpt &&
                   ldo_t == n * rpt && (rpt == 1 || ldo_h == n);
   if (ho) rows = pad64(T) * rpt;  // the pad rows zero xh_ as x_half does
+  const Stage st(q_->tm, Op::norm);
   id<MTLComputeCommandEncoder> e = q_->encoder();
   [e setComputePipelineState:q_->pipe("rmsnorm_rows")];
   NormArgs a{uint32_t(n),  uint32_t(rpt), uint32_t(ldt), uint32_t(ldh), uint32_t(ldo_t), uint32_t(ldo_h), eps_,
@@ -778,6 +787,7 @@ size_t conv_bytes(const Layer& L) { return size_t(3) * L.qkv.N * 4; }
 }  // namespace
 
 void Model::gdn(Layer& L, int T, const Dump& dump, const std::string& tag) {
+  const Stage st(q_->tm, Op::gdn);
   const int cw = int(L.qkv.N), vw = Hv_ * Dv_;
   gemv(L.qkv, xn_, qkv_, T, hidden_, cw, false);
   q_->overlap();  // z, a and b read xn_ like qkv
@@ -915,6 +925,7 @@ struct AttnArgs {
 };
 
 void Model::attention(Layer& L, int T, int pos0, const Dump& dump, const std::string& tag) {
+  const Stage st(q_->tm, Op::attn);
   const int qw = H_ * 2 * D_, kw = KV_ * D_;
   gemv(L.q, xn_, qg_, T, hidden_, qw, false);
   q_->overlap();  // k and v read xn_ like q
@@ -935,6 +946,9 @@ void Model::attention(Layer& L, int T, int pos0, const Dump& dump, const std::st
   bind(e, {kb_, cos_, sin_});
   bind_args(e, 3, rk);
   [q_->pre(e) dispatchThreads:MTLSizeMake(rot_ / 2, T * KV_, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+  {
+  const Stage sk(q_->tm, Op::kv_write);
+  e = q_->encoder();
   if (kv8_) {
     if (D_ != 256) fail("int8 KV needs head dim 256");
     [e setComputePipelineState:q_->pipe("kv_write8")];
@@ -949,6 +963,8 @@ void Model::attention(Layer& L, int T, int pos0, const Dump& dump, const std::st
     [e setBytes:kva length:8 atIndex:4];
     [q_->pre(e) dispatchThreads:MTLSizeMake(kw, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
   }
+  }
+  e = q_->encoder();
   if (dump) {
     q_->sync();
     dump(tag + "qg", qg_, {T, H_, 2 * D_});
@@ -1227,6 +1243,7 @@ void Model::ane_tail_gpu(Layer& L, int T) {
 }
 
 void Model::layer(size_t i, int T, int pos0, const Dump& dump) {
+  const Stage st(q_->tm, Op::other, int(i));
   id<MTLComputeCommandEncoder> e;
   Layer& L = layers_[i];
   const bool inner = dump && (i == 0 || i == 3);
@@ -1257,11 +1274,14 @@ void Model::layer(size_t i, int T, int pos0, const Dump& dump) {
     down.K = uint32_t(ffn_ - ane_ne_);
     down.ldw = L.down.K;
     const uint32_t a[3] = {uint32_t(hidden_), uint32_t(T), uint32_t(C_)};
-    e = q_->encoder();
-    [e setComputePipelineState:q_->pipe("ane_in")];
-    bind(e, {xn_, ane_in_});
-    [e setBytes:a length:12 atIndex:2];
-    [q_->pre(e) dispatchThreads:MTLSizeMake(C_, hidden_, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+    {
+      const Stage sa(q_->tm, Op::ane_io);
+      e = q_->encoder();
+      [e setComputePipelineState:q_->pipe("ane_in")];
+      bind(e, {xn_, ane_in_});
+      [e setBytes:a length:12 atIndex:2];
+      [q_->pre(e) dispatchThreads:MTLSizeMake(C_, hidden_, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+    }
     q_->sync();  // the ANE reads the surface: the input must be complete before it starts
     if (ane_copy_) std::memcpy(ane_->in(), ane_in_.host<void>(), size_t(hidden_) * C_ * 2);
     ane_->start(int(i));
@@ -1275,6 +1295,7 @@ void Model::layer(size_t i, int T, int pos0, const Dump& dump) {
   } else {
     q_->overlap();  // up reads xn_ like gate
     gemv(up, xn_, ub_, T, hidden_, ffn_, false, 0, true);
+    const Stage sa(q_->tm, Op::act);
     e = q_->encoder();
     [e setComputePipelineState:q_->pipe("silu_mul")];
     bind(e, {gb_, ub_, gb_});
@@ -1289,9 +1310,16 @@ void Model::layer(size_t i, int T, int pos0, const Dump& dump) {
   fold_out_ = View{};
   if (ane) {
     q_->sync();
-    if (ane_->wait()) {
+    bool ok;
+    {
+      const HostSpan w(q_->tm, Span::ane_wait);
+      ok = ane_->wait();
+    }
+    if (q_->tm) q_->tm->ane(ane_->last_ms());
+    if (ok) {
       if (ane_copy_) std::memcpy(ane_out_.host<void>(), ane_->out(), size_t(hidden_) * C_ * 2);
       const uint32_t a[3] = {uint32_t(hidden_), uint32_t(T), uint32_t(C_)};
+      const Stage sa(q_->tm, Op::ane_io);
       e = q_->encoder();
       [e setComputePipelineState:q_->pipe("ane_add")];
       bind(e, {ane_out_, h_});
@@ -1315,6 +1343,7 @@ void Model::forward(const uint32_t* ids, int T, int pos0, bool all_logits, const
   if (T > (all_logits ? C_ : Ct_)) fail("forward: T exceeds the chunk");
   if (pos0 + T > max_ctx_) fail("forward: context exceeds max_ctx");
   if (all_logits && T > logit_rows_) fail("forward: more rows of logits than loaded for (load with full_logits)");
+  const Stage ph(q_->tm, verify_ ? Phase::verify : T == 1 ? Phase::decode : Phase::prefill);
   const int cut = cut_, ck = cut_k_;
   cut_ = 0, cut_k_ = -1;
   if (cut) {
@@ -1342,12 +1371,15 @@ void Model::forward(const uint32_t* ids, int T, int pos0, bool all_logits, const
   // barrier (strict: the decode overlaps are off)
   pf_lin_ = nullptr;
   if (T >= mm_min_ && !wdq2_.empty() && !prof_ && !dump) q_->concurrent = q_->strict = true;
-  id<MTLComputeCommandEncoder> e = q_->encoder();
-  [e setComputePipelineState:q_->pipe("embed_bf16")];
-  bind(e, {ids_, embed_, h_});
-  const uint32_t dim = uint32_t(hidden_);
-  [e setBytes:&dim length:4 atIndex:3];
-  [q_->pre(e) dispatchThreads:MTLSizeMake(hidden_, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  {
+    const Stage se(q_->tm, Op::embed);
+    id<MTLComputeCommandEncoder> e = q_->encoder();
+    [e setComputePipelineState:q_->pipe("embed_bf16")];
+    bind(e, {ids_, embed_, h_});
+    const uint32_t dim = uint32_t(hidden_);
+    [e setBytes:&dim length:4 atIndex:3];
+    [q_->pre(e) dispatchThreads:MTLSizeMake(hidden_, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  }
   if (dump) {
     q_->sync();
     dump("embed", h_, {T, hidden_});
@@ -1376,9 +1408,13 @@ void Model::forward(const uint32_t* ids, int T, int pos0, bool all_logits, const
     q_->sync();
     dump("final_norm", xn_, {rows, hidden_});
   }
-  gemv(head_, xn_, logits_, rows, hidden_, V_, false);
+  {
+    const Stage sh(q_->tm, Op::head);
+    gemv(head_, xn_, logits_, rows, hidden_, V_, false);
+  }
   fold_in_ = false;
   q_->concurrent = q_->strict = false;  // the encoder in use keeps its kind
+  const Stage ss(q_->tm, Op::sample);
   if (verify_) {  // the target's greedy pick of every row, on the GPU
     struct {
       uint32_t n, nb, banned[8];
@@ -1460,6 +1496,7 @@ void Model::prefill(const uint32_t* ids, int P) {
     return;
   }
   if (P > max_ctx_) fail("prefill: context exceeds max_ctx");
+  const Stage ph(q_->tm, Phase::prefill);
   sh_observe(ids, Pm, 0);  // the layer-major path does not go through forward()
   auto lins = [](Layer& L) { return std::array<Lin*, 10>{&L.qkv, &L.z, &L.out, &L.q, &L.k, &L.v, &L.o, &L.gate, &L.up, &L.down}; };
   if (wlay_.empty()) {
@@ -1488,6 +1525,7 @@ void Model::prefill(const uint32_t* ids, int P) {
     for (int c = c0; c < c1; ++c) {  // ids_ holds one chunk: embed and sync chunk by chunk
       const int T = cs[size_t(c) + 1] - cs[size_t(c)];
       std::memcpy(ids_.host<uint32_t>(), ids + cs[size_t(c)], size_t(T) * 4);
+      const Stage se(q_->tm, Op::embed);
       id<MTLComputeCommandEncoder> e = q_->encoder();
       [e setComputePipelineState:q_->pipe("embed_bf16")];
       bind(e, {ids_, embed_, hall_.at((size_t(cs[size_t(c)]) - r0) * row)});
@@ -1498,16 +1536,19 @@ void Model::prefill(const uint32_t* ids, int P) {
     }
     for (size_t i = 0; i < layers_.size(); ++i) {
       Layer& L = layers_[i];
-      size_t off = 0;
-      id<MTLComputeCommandEncoder> e = pm_sync(q_->encoder(), 5);
-      for (Lin* l : lins(L))
-        if (l->N && use_mm(*l, C_)) {
-          dequant(e, *l, wlay_.at(off));
-          l->dq_ready = true;
-          l->dq_off = off;
-          off += size_t(l->N) * l->K * 2;
-        }
-      pm_sync(e, 0);
+      {
+        const Stage sd(q_->tm, Op::dequant, int(i));
+        size_t off = 0;
+        id<MTLComputeCommandEncoder> e = pm_sync(q_->encoder(), 5);
+        for (Lin* l : lins(L))
+          if (l->N && use_mm(*l, C_)) {
+            dequant(e, *l, wlay_.at(off));
+            l->dq_ready = true;
+            l->dq_off = off;
+            off += size_t(l->N) * l->K * 2;
+          }
+        pm_sync(e, 0);
+      }
       if (ane_mode_ && !ane_tried_) ane_setup();
       if (ane_ && ane_ne_ != 0 && !ane_->has_layer(int(i))) ane_build(i, L);
       for (int c = c0; c < c1; ++c) {
@@ -1527,7 +1568,10 @@ void Model::prefill(const uint32_t* ids, int P) {
     return;
   }
   norm(hall_.at((size_t(P - 1) - size_t(cs[size_t(c0)])) * row), final_norm_, View{}, xn_, 1, hidden_, 1, hidden_, 0, hidden_, 0, 0);
-  gemv(head_, xn_, logits_, 1, hidden_, V_, false);
+  {
+    const Stage sh(q_->tm, Op::head);
+    gemv(head_, xn_, logits_, 1, hidden_, V_, false);
+  }
   const double th = q_->sync();
   if (prof_) prof[3] += th;
 }
@@ -1555,6 +1599,7 @@ struct DAttnArgsH {
 }  // namespace
 
 void Model::copy_rows(View src, View dst, int rows, int cols, int lds, int ldd) {
+  const Stage st(q_->tm, Op::copy);
   id<MTLComputeCommandEncoder> e = q_->encoder();
   [e setComputePipelineState:q_->pipe("copy_rows")];
   bind(e, {src, dst});
@@ -1781,6 +1826,7 @@ bool Model::sh_decide() {
 void Model::sh_head(int E) {
   const uint32_t ntg = uint32_t((V_ + 1023) / 1024);
   ShArgsH a{uint32_t(V_), uint32_t(dH_), uint32_t(E), uint32_t(sh_cap_), uint32_t(sh_dyn_), 0, ntg, 0};
+  const Stage st(q_->tm, Op::head);
   id<MTLComputeCommandEncoder> e = q_->encoder();
   [e setComputePipelineState:q_->pipe("sh_proj")];
   bind(e, {dh_, sh_vt_, sh_p_});
@@ -1826,6 +1872,7 @@ void Model::sh_head(int E) {
 }
 
 void Model::capture(int T, int pos0, size_t layer) {
+  const Stage st(q_->tm, Op::draft_kv);
   const int r0 = std::max(0, cap_lo_ - pos0), r1 = std::min(T, cap_hi_ - pos0);
   if (r1 <= r0) return;
   const size_t H = size_t(hidden_);
@@ -1835,6 +1882,7 @@ void Model::capture(int T, int pos0, size_t layer) {
 
 void Model::draft_materialize(int n, int pos0, int r0) {
   if (n <= 0) return;
+  const Stage st(q_->tm, Op::draft_kv);
   const int H = dH_, kvw = dKV_ * 128;
   if (n >= mm_min_ && !dxb_.empty()) {
     // the captured rows rounded to bf16, then dctx = cap dfc^T on the matrix units (a BF16 weight has scale 1)
@@ -1873,6 +1921,7 @@ void Model::draft_materialize(int n, int pos0, int r0) {
 }
 
 void Model::draft_forward(int B, uint32_t anchor, int pos) {
+  const Stage ph(q_->tm, Phase::draft);
   const int H = dH_, E = B - 1, dq = dHq_ * 128, kvw = dKV_ * 128;
   uint32_t* ids = dids_.host<uint32_t>();
   ids[0] = anchor;
@@ -1997,9 +2046,11 @@ void Model::draft_forward(int B, uint32_t anchor, int pos) {
 }
 
 void Model::commit(int n, int pos0) {
+  const Stage ph(q_->tm, Phase::commit);
   for (size_t i = 0; i < layers_.size(); ++i) {
     Layer& L = layers_[i];
     if (L.attn) continue;
+    const Stage sl(q_->tm, Op::gdn, int(i));
     const int cw = int(L.qkv.N);
     id<MTLComputeCommandEncoder> e = q_->encoder();
     [e setComputePipelineState:q_->pipe("gdn_conv")];
@@ -2188,9 +2239,22 @@ int Model::speculate(uint32_t anchor, int pos, int B, const std::vector<int>& ba
   spec_s[0] += std::chrono::duration<double>(t1 - t0).count();
   spec_s[1] += std::chrono::duration<double>(t2 - t1).count();
   spec_s[2] += std::chrono::duration<double>(t3 - t2).count();
+  if (q_->tm) {
+    q_->tm->host(Span::spec_draft, std::chrono::duration<double>(t1 - t0).count());
+    q_->tm->host(Span::spec_verify, std::chrono::duration<double>(t2 - t1).count());
+    q_->tm->host(Span::spec_accept, std::chrono::duration<double>(t3 - t2).count());
+  }
   ++spec_steps;
   spec_tokens += n;
   return n;
+}
+
+void Model::timers_finish(StageRequest r) {
+  if (!q_->tm) return;
+  q_->sync();
+  r.ane_channels = ane_ne_;
+  r.ffn = ffn_;
+  q_->tm->finish(std::move(r));
 }
 
 void Model::spec_commit(int k) {

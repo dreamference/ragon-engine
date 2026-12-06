@@ -69,7 +69,10 @@
 using ragon::SamplingParams;
 using ragon::Tokenizer;
 using ragon::metal::Model;
+using ragon::metal::HostSpan;
 using ragon::metal::Queue;
+using ragon::metal::Span;
+using ragon::metal::Timers;
 using namespace ragon::serve;
 
 namespace {
@@ -222,6 +225,9 @@ struct Job {
   Sink sink;
   std::shared_ptr<std::atomic<bool>> cancelled = std::make_shared<std::atomic<bool>>(false);
   std::string route;
+  // the stage timers' record (RAGON_METAL_TIMERS): the request number, when it was tokenised and queued
+  ragon::metal::StageRequest st;
+  double submitted = 0;
 };
 
 struct Specials {
@@ -243,6 +249,7 @@ class Engine {
       stop_ids_.push_back(sp.im_end);
     if (ignore_eos) banned_ = stop_ids_;
     busy_.assign(sl_.size(), 0);
+    req_of_slot_.assign(sl_.size(), 0);
     // One worker a session slot (eng-metal-sessions-2): up to slots() requests run at once, taking turns on the
     // model step by step (take/give/yield below); with one slot this is the old single request loop.
     for (size_t i = 0; i < sl_.size(); ++i) workers_.emplace_back([this] { loop(); });
@@ -261,6 +268,7 @@ class Engine {
     std::fflush(stderr);
   }
   void submit(std::shared_ptr<Job> j) {
+    j->submitted = now_s();
     {
       std::lock_guard<std::mutex> l(mu_);
       q_.push_back(std::move(j));
@@ -280,6 +288,13 @@ class Engine {
       }
       @autoreleasepool {
         take();
+        ragon::metal::StageRequest& st = j->st;
+        if (Timers* t = m_.timers()) {
+          st.req = ++nreq_;
+          st.route = j->route;
+          st.queue_s = now_s() - j->submitted;
+          t->use(st.req);
+        }
         int slot = -1;
         try {
           run(*j, slot);
@@ -288,6 +303,12 @@ class Engine {
           if (slot >= 0) forget(slot, 0, false);  // the slot's sequence is unknown now: nothing of it is saved
           std::fprintf(stderr, "request failed: %s\n", e.what());
           j->sink.error(e.what(), "server_error");
+          st.finish = "error";
+        }
+        if (m_.timers()) {
+          st.slot = slot;
+          st.total_s = now_s() - j->submitted;
+          m_.timers_finish(st);
         }
         if (slot >= 0) busy_[size_t(slot)] = 0;
         give();
@@ -296,6 +317,7 @@ class Engine {
   }
 
   int pick(const std::vector<int>& out, const SamplingParams& sp, std::mt19937_64& rng) {
+    const HostSpan hs(m_.timers(), Span::sample);
     const float* lg = m_.logits();
     const int V = m_.vocab();
     if (sp.temperature <= 0.f && sp.presence_penalty == 0.f && sp.repetition_penalty == 1.f) {
@@ -363,6 +385,7 @@ class Engine {
     if (ts < 0) throw std::logic_error("no free session slot");  // one worker a slot: cannot happen
     if (bs >= 0 && bk < 0 && ts != bs && !drive) throw std::logic_error("extend outside the slot");
     run_slot = ts;
+    req_of_slot_[size_t(ts)] = j.st.req;
     busy_[size_t(ts)] = 1;
     cs_ = ts;
     m_.use_slot(ts);
@@ -414,6 +437,7 @@ class Engine {
           mid = i;
           break;
         }
+    if (Timers* t = m_.timers()) t->host(Span::start, now_s() - tp);
     if (reuse) {
       feed(ids.data(), int(reuse), P, mid);
     } else {
@@ -444,6 +468,7 @@ class Engine {
     // accept(t): one produced token through the stop ids, the think accounting, the stop strings and the
     // repetition detector; false ends the request (finish says why).
     auto accept = [&](int t) -> bool {
+      const HostSpan hs(m_.timers(), Span::emit);
       if (j.cancelled->load()) {
         finish = "cancelled";
         return false;
@@ -610,6 +635,10 @@ class Engine {
       }
     }
     const double decode_s = now_s() - td;
+    ragon::metal::StageRequest& sr = j.st;
+    sr.prompt = P, sr.reused = int(reuse), sr.out = produced, sr.steps = steps;
+    sr.spec_steps = spec_steps, sr.spec_tokens = spec_tokens;
+    sr.prefill_s = prefill_s, sr.decode_s = decode_s, sr.finish = finish;
     if (finish == "cancelled") {
       std::fprintf(stderr, "[%s] cancelled after %d tokens\n", j.route.c_str(), produced);
       return;
@@ -681,8 +710,13 @@ class Engine {
   // The holder of slot ts lets the waiting requests take their turns, then takes ts back.
   void yield(int ts) {
     if (!contended()) return;
+    const double t0 = now_s();
     give();
     take();
+    if (Timers* t = m_.timers()) {
+      t->use(req_of_slot_[size_t(ts)]);
+      t->host(Span::turn_wait, now_s() - t0);
+    }
     cs_ = ts;
     m_.use_slot(ts);
   }
@@ -693,6 +727,8 @@ class Engine {
   std::atomic<int> nturn_{0};
   double held_since_ = 0;
   std::vector<char> busy_;  // a slot a running request owns: never a target, but a fork may copy its kept prefix
+  std::vector<long> req_of_slot_;  // the stage timers' request number of the request that runs in each slot
+  long nreq_ = 0;                  // the stage timers' requests so far
   std::vector<std::thread> workers_;
   const bool reopen_;  // --reopen: the snapshots where a prompt was read keep their logits row
   // A session slot: the sequence in the model's slot (prompt and the tokens fed after it) and the positions of its
@@ -865,7 +901,9 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
     if (q.logprobs) throw std::invalid_argument("logprobs are not supported on the Metal backend");
     if (!q.image_urls.empty()) throw std::invalid_argument("images are not supported on the Metal backend");
     q.repetition = resolve_repetition(q, S.repetition);
+    const double tt = now_s();
     job->prompt = q.prompt_ids.empty() ? S.tok->encode(q.prompt_text) : q.prompt_ids;
+    job->st.tokenise_s = now_s() - tt;
     for (int t : job->prompt)
       if (t < 0 || t >= S.tok->vocab_size())
         throw std::invalid_argument("prompt token " + std::to_string(t) + " is outside the vocabulary");

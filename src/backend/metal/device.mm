@@ -26,6 +26,7 @@ void Queue::open() {
   NSError* err = nil;
   lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:kMetalKernelsSource] options:opts error:&err];
   if (!lib) die("kernel compile", err);
+  tm = Timers::open(dev);
 }
 
 id<MTLComputePipelineState> Queue::pipe(const char* name, uint32_t rows, uint32_t fold) {
@@ -76,8 +77,13 @@ View Queue::alloc(size_t bytes) {
 
 id<MTLComputeCommandEncoder> Queue::encoder() {
   if (!cb) cb = [q commandBuffer];
+  if (enc && tm && tm->stale()) {  // the stage changed: its time goes into an encoder of its own
+    [enc endEncoding];
+    enc = nil;
+  }
   if (!enc) {
-    enc = [cb computeCommandEncoderWithDispatchType:concurrent ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial];
+    const MTLDispatchType type = concurrent ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial;
+    enc = tm ? tm->compute(cb, type) : [cb computeCommandEncoderWithDispatchType:type];
     conc_enc_ = concurrent;
     first_ = true;
     overlap_ = false;
@@ -90,16 +96,21 @@ void Queue::flush() {
   enc = nil;
   if (!cb) return;
   [cb commit];
+  if (tm) tm->committed(cb);
   flushed.push_back(cb);
   cb = nil;
 }
 
 void Queue::wait_for(id<MTLCommandBuffer> b) {
-  [b waitUntilCompleted];
+  {
+    HostSpan w(tm, Span::gpu_wait);
+    [b waitUntilCompleted];
+  }
   size_t n = 0;
   while (n < flushed.size()) {
     id<MTLCommandBuffer> f = flushed[n++];
     if ([f status] == MTLCommandBufferStatusError) die("command buffer", [f error]);
+    if (tm) tm->retired(f);
     if (f == b) break;
   }
   flushed.erase(flushed.begin(), flushed.begin() + long(n));
@@ -110,7 +121,7 @@ void Queue::copy(View src, View dst, size_t bytes) {
   if (enc) [enc endEncoding];
   enc = nil;
   if (!cb) cb = [q commandBuffer];
-  id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+  id<MTLBlitCommandEncoder> b = tm ? tm->blit(cb) : [cb blitCommandEncoder];
   [b copyFromBuffer:src.buf sourceOffset:src.off toBuffer:dst.buf destinationOffset:dst.off size:bytes];
   [b endEncoding];
 }
@@ -121,14 +132,19 @@ double Queue::sync() {
   if (!cb && flushed.empty()) return 0;
   if (cb) {
     [cb commit];
+    if (tm) tm->committed(cb);
     flushed.push_back(cb);
     cb = nil;
   }
   id<MTLCommandBuffer> last = flushed.back();
-  [last waitUntilCompleted];  // one queue: the buffers complete in commit order
+  {
+    HostSpan w(tm, Span::gpu_wait);
+    [last waitUntilCompleted];  // one queue: the buffers complete in commit order
+  }
   for (id<MTLCommandBuffer> b : flushed) {
     [b waitUntilCompleted];
     if ([b status] == MTLCommandBufferStatusError) die("command buffer", [b error]);
+    if (tm) tm->retired(b);
   }
   const double t = [last GPUEndTime] - [flushed.front() GPUStartTime];
   flushed.clear();
