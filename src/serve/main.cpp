@@ -29,7 +29,7 @@
 // normal step during a long prefill. A request that continues a running request's session waits for it. Nothing numeric
 // changes: every unit runs in its own session's state exactly as it would alone.
 //
-// --side-prefill N (drafts/M4-prefill-beside-decode.md, option B; default 40, 0 off): while another
+// --side-prefill N (drafts/M4-prefill-beside-decode.md, option B; default 40; off at 0 or --sessions 1): while another
 // request decodes, a prefill runs in full chunks on the engine's second stream, on a green context of N SMs (-1: a
 // plain second stream), at the same time as the other request's steps on the main stream, instead of alternating
 // contended chunks with them. The same kernels on the same inputs (ragon-run --interleave-check --side-prefill N).
