@@ -465,6 +465,7 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk, bool 
     }
   plan_prefetch();  // before the self-check: its forwards use the plan
   self_check();
+  if (ane_mode_ && layer_major_ && !wdq_.empty()) ane_prepare();
 }
 
 void Model::mem_log(const char* when) const {
@@ -1099,7 +1100,6 @@ bool Model::ane_layer(size_t i, int T) const {
 }
 
 void Model::ane_setup() {
-  ane_tried_ = true;
   std::string why;
   ane_ = ane::Ffn::open(hidden_, C_, ane_mode_ == 2, &why);
   if (!ane_) {
@@ -1208,6 +1208,51 @@ void Model::ane_build(size_t i, Layer& L) {
     std::fprintf(stderr, "metal model: Neural Engine split off at layer %zu: %s\n", i, why.c_str());
     ane_ne_ = 0;
   }
+}
+
+// The layer-major staging buffer: the largest layer's matmul weights in half.
+void Model::wlay_alloc() {
+  if (!wlay_.empty()) return;
+  size_t cap = 0;
+  for (Layer& L : layers_) {
+    size_t n = 0;
+    for (Lin* l : {&L.qkv, &L.z, &L.out, &L.q, &L.k, &L.v, &L.o, &L.gate, &L.up, &L.down})
+      if (l->N && use_mm(*l, C_)) n += size_t(l->N) * l->K * 2;
+    cap = std::max(cap, n);
+  }
+  wlay_ = q_->alloc(cap);
+}
+
+// The slices are built at load, not inside a request: quantizing and compiling 64 layers' programs takes about 20 s on
+// an M5 Pro, which the first long prompt after every start paid in its first-token time. Each layer's feed-forward
+// weights are expanded to half in wlay_ as the layer-major prefill does, and ane_build reads them from there.
+void Model::ane_prepare() {
+  const auto t0 = std::chrono::steady_clock::now();
+  wlay_alloc();
+  ane_setup();
+  int built = 0;
+  for (size_t i = 0; ane_ && i < layers_.size(); ++i) {
+    Layer& L = layers_[i];
+    if (!use_mm(L.gate, C_) || !use_mm(L.up, C_) || !use_mm(L.down, C_)) continue;  // ane_layer needs all three staged
+    id<MTLComputeCommandEncoder> e = q_->encoder();
+    size_t off = 0;
+    for (Lin* l : {&L.gate, &L.up, &L.down}) {
+      dequant(e, *l, wlay_.at(off));
+      l->dq_ready = true;
+      l->dq_off = off;
+      off += size_t(l->N) * l->K * 2;
+    }
+    ane_build(i, L);
+    for (Lin* l : {&L.gate, &L.up, &L.down}) l->dq_ready = false;
+    if (ane_ne_ == 0) break;
+    ++built;
+  }
+  q_->sync();
+  task_vm_info_data_t vi{};
+  mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+  task_info(mach_task_self(), TASK_VM_INFO, task_info_t(&vi), &n);
+  std::fprintf(stderr, "metal model: Neural Engine slices built at load: %d layers in %.1f s, process footprint %.2f GiB\n", built,
+               std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), double(vi.phys_footprint) / (1 << 30));
 }
 
 // The slice's channels through the GPU matmuls (a failed ANE evaluation); the leading channels are done already.
@@ -1462,16 +1507,7 @@ void Model::prefill(const uint32_t* ids, int P) {
   if (P > max_ctx_) fail("prefill: context exceeds max_ctx");
   sh_observe(ids, Pm, 0);  // the layer-major path does not go through forward()
   auto lins = [](Layer& L) { return std::array<Lin*, 10>{&L.qkv, &L.z, &L.out, &L.q, &L.k, &L.v, &L.o, &L.gate, &L.up, &L.down}; };
-  if (wlay_.empty()) {
-    size_t cap = 0;
-    for (Layer& L : layers_) {
-      size_t n = 0;
-      for (Lin* l : lins(L))
-        if (l->N && use_mm(*l, C_)) n += size_t(l->N) * l->K * 2;
-      cap = std::max(cap, n);
-    }
-    wlay_ = q_->alloc(cap);
-  }
+  wlay_alloc();
   // The prompt goes through in windows of win_ chunks: each layer runs a window's chunks in order and carries its KV
   // and GDN state into the next window, so the order per layer, and the result, is that of one window over the whole
   // prompt. hall_ holds one window's rows (640 MiB at 16 chunks of 2048), not the whole prompt's.
@@ -1508,8 +1544,6 @@ void Model::prefill(const uint32_t* ids, int P) {
           off += size_t(l->N) * l->K * 2;
         }
       pm_sync(e, 0);
-      if (ane_mode_ && !ane_tried_) ane_setup();
-      if (ane_ && ane_ne_ != 0 && !ane_->has_layer(int(i))) ane_build(i, L);
       for (int c = c0; c < c1; ++c) {
         h_ = hall_.at((size_t(cs[size_t(c)]) - r0) * row);
         layer(i, cs[size_t(c) + 1] - cs[size_t(c)], cs[size_t(c)], nullptr);
