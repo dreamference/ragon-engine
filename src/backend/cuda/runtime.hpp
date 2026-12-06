@@ -46,6 +46,12 @@ inline constexpr const char* (&error_string)(Error) = cudaGetErrorString;
 inline constexpr Error (&device_sync)() = cudaDeviceSynchronize;
 inline constexpr Error (&get_device)(int*) = cudaGetDevice;
 inline constexpr Error (&mem_info)(size_t*, size_t*) = cudaMemGetInfo;
+// The device's own memory beside the host's: none on GB10, whose allocations are host memory (total 0), so the plan
+// judges by host memory (serve/admission.hpp, memory_budget).
+inline Error own_memory(size_t* free_b, size_t* total_b) {
+  *free_b = *total_b = 0;
+  return cudaSuccess;
+}
 template <typename T>
 inline Error device_alloc(T** p, size_t bytes) { return cudaMalloc(p, bytes); }  // cuda_runtime.h's T** overload
 inline constexpr Error (&device_free)(void*) = cudaFree;

@@ -91,6 +91,11 @@ void destroy_side_stream(gpu::Stream st, void* green) {
 
 }  // namespace
 
+bool device_own_memory(size_t* free_b, size_t* total_b) {
+  *free_b = *total_b = 0;
+  return gpu::own_memory(free_b, total_b) == gpu::kSuccess;
+}
+
 namespace {
 // The paged KV pool's elements, page 0 included: opts' kv_pool_pages, at most what every session at max_context maps.
 size_t kv_pool_elems(const ModelConfig& c, const EngineOptions& o) {

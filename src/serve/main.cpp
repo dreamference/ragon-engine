@@ -3010,7 +3010,7 @@ int main(int argc, char** argv) try {
     const size_t scratch = as::kScratchBytes + as::kEngineFixedBytes +
                            (opts.vision ? (size_t(1100 + vision_cache_mb) << 20) + as::kVisionTowerBytes : 0) +
                            size_t(opts.lora_slots) * as::kLoraSlotPlanBytes;
-    const long avail = as::host_available_mb();
+    const long host_avail = as::host_available_mb();
     const int full_context = as::model_full_context(model_dir + "/config.json");  // 0: sized from 65,536
     // With paged KV the pool takes what the rest of the plan, the prefix KV store's budget and the reserve leave, or
     // --kv-pool-mb; auto-size sizes by the same plan. Since P4c the store's arena holds DeltaNet and conv states only
@@ -3023,17 +3023,28 @@ int main(int argc, char** argv) try {
       if (checkpoints <= 0 || store_mb < 0) store_mb = 0;
       kv.store_bytes = size_t(store_mb) << 20;
     }
-    const as::SizeChoice size = as::choose_size(cfg, weights, scratch, !draft_dir.empty(), avail, host_reserve_mb,
+    // The memory the plan is judged by: the GPU's own on a carve-out, else the host's (admission.hpp, memory_budget).
+    size_t own_free = 0, own_total = 0;
+    ragon::device_own_memory(&own_free, &own_total);
+    const as::MemoryBudget mem = as::memory_budget(weights + scratch + kv.store_bytes, long(own_free >> 20),
+                                                   long(own_total >> 20), host_avail, host_reserve_mb);
+    const long avail = mem.avail_mb;
+    const as::SizeChoice size = as::choose_size(cfg, weights, scratch, !draft_dir.empty(), avail, mem.reserve_mb,
                                                 full_context, sessions_arg, max_context_arg, auto_size != 0, kv);
     sessions = size.sessions;
     max_context = size.max_context;
     batch = batch_arg.value_or(size.sessions_auto ? sessions : as::kDefaultBatch);
     const as::StartPlan start = as::start_plan(cfg, weights, scratch, !draft_dir.empty(), sessions, max_context, avail,
-                                               host_reserve_mb, kv);
+                                               mem.reserve_mb, kv, mem.name());
     plan = start.plan;
     const as::MemoryPlan& mp = plan;
     if (!start.refusal.empty()) {
-      std::cerr << "ragon-serve: refused to start: " << start.refusal << "\n";
+      // When no start fits the machine at all, the plain reason first, the plan's own detail after it.
+      const std::string machine =
+          as::refuse_machine(as::smallest_start(cfg, weights, scratch, !draft_dir.empty(), kv),
+                             mem.device ? long(own_total >> 20) : as::host_total_mb(), mem, name);
+      if (!machine.empty()) std::cerr << "ragon-serve: refused to start: " << machine << "\n";
+      std::cerr << "ragon-serve: " << (machine.empty() ? "refused to start: " : "detail: ") << start.refusal << "\n";
       return 3;
     }
     if (kv_pages) {
@@ -3053,14 +3064,18 @@ int main(int argc, char** argv) try {
     auto why = [&](bool given, bool chosen) { return given ? "given" : chosen ? "auto" : off; };
     std::cerr << "size: " << sessions << " sessions (" << why(bool(sessions_arg), size.sessions_auto) << "), batch "
               << std::min(batch, sessions) << " (" << why(bool(batch_arg), size.sessions_auto) << "), context "
-              << max_context << " (" << why(bool(max_context_arg), size.context_auto) << "); memory: available "
+              << max_context << " (" << why(bool(max_context_arg), size.context_auto) << "); memory: " << mem.name()
+              << " available "
               << (avail >= 0 ? as::gb(size_t(avail) << 20) : std::string("unknown")) << ", weights and scratch "
               << as::gb(mp.weights + mp.scratch) << " (the engine's fixed part "
               << as::gb(as::kEngineFixedBytes + (opts.vision ? as::kVisionTowerBytes : 0)) << " of it, measured)"
               << (mp.store ? ", prefix KV store " + as::gb(mp.store) : std::string()) << ", "
               << as::gb(mp.per_session) << " a session, kept free "
-              << (host_reserve_mb > 0 ? as::gb(size_t(host_reserve_mb) << 20) : std::string("none")) << ", planned "
-              << as::gb(mp.total()) << "; requests refused below " << admit_reserve_mb << " MB\n";
+              << (mem.reserve_mb > 0 ? as::gb(size_t(mem.reserve_mb) << 20) : std::string("none")) << ", planned "
+              << as::gb(mp.total()) << "; requests refused below " << admit_reserve_mb << " MB of host memory"
+              << (mem.device && host_avail >= 0 ? " (" + as::gb(size_t(host_avail) << 20) + " available)"
+                                                  : std::string())
+              << "\n";
   }
   if (plan_only) {  // the host-safety check of the launcher asks for this before it loads (BATCHING §5.6)
     std::cout << ragon::serve::plan_json(sessions, batch, max_context, plan, kv_pages, host_reserve_mb) << "\n";
