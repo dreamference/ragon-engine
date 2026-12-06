@@ -43,12 +43,12 @@ missing or the output differs; the failure names the first differing token.
 Each platform has one validate box, a machine of the release train assigned to that role (the release tooling holds
 the assignment, so the repository names no machine); the references are recorded there and compared there.
 
-| platform | tools | state on 30 November 2026 |
+| platform | tools | state on 6 December 2026 |
 | --- | --- | --- |
-| `gb10` | `ragon-run` (`text`, `vision` defined) | references to record; no weights-record tool on main yet |
+| `gb10` | `ragon-run` (`text`, `vision`), `ragon-tensor-hash` (`weights`) | references recorded in `tests/validate/gb10/` |
 | `mac` | the Metal branch's runner | commands and references to add with the Metal branch |
 | `windows` | the HIP branch's `ragon-run` and `ragon-tensor-hash` | commands and references to add with the HIP branch |
 
-The weights record: the HIP branch's `ragon-tensor-hash` writes each tensor as the loader reads it from the
-checkpoint. The record of the weights as loaded, after the loader repacks them for the device, is the step after
-that; until it exists the `weights` check of every platform fails with "no weights command".
+The weights record: `ragon-tensor-hash` writes each tensor as the loader reads it from the checkpoint. The record of
+the weights as loaded, after the loader repacks them for the device, is the step after that; until a platform defines
+its `weights` command, that check fails with "no weights command".
