@@ -2989,6 +2989,7 @@ int main(int argc, char** argv) try {
     return 2;
   }
   ragon::serve::MemoryPlan plan;  // the start's plan, which --plan-only reports
+  bool plan_on_device = false;  // judged by the GPU's own memory (admission.hpp, memory_budget)
   {  // sizing and admission control at start (serve/admission.hpp; BATCHING §5.6), before anything is allocated
     namespace as = ragon::serve;
     const ragon::ModelConfig cfg = ragon::ModelConfig::from_file(model_dir + "/config.json");
@@ -3026,6 +3027,11 @@ int main(int argc, char** argv) try {
     const as::MemoryBudget mem = as::memory_budget(weights + scratch + kv.store_bytes, long(own_free >> 20),
                                                    long(own_total >> 20), host_avail, host_reserve_mb);
     const long avail = mem.avail_mb;
+#ifndef _WIN32
+    // None of it in host memory on Linux, where amdgpu's VRAM is the carve-out. WDDM may page a dedicated allocation
+    // out to shared memory, so on Windows --plan-only keeps the whole plan as host memory for the pre-load check.
+    plan_on_device = mem.device;
+#endif
     const as::SizeChoice size = as::choose_size(cfg, weights, scratch, !draft_dir.empty(), avail, mem.reserve_mb,
                                                 full_context, sessions_arg, max_context_arg, auto_size != 0, kv);
     sessions = size.sessions;
@@ -3075,7 +3081,8 @@ int main(int argc, char** argv) try {
               << "\n";
   }
   if (plan_only) {  // the host-safety check of the launcher asks for this before it loads (BATCHING §5.6)
-    std::cout << ragon::serve::plan_json(sessions, batch, max_context, plan, kv_pages, host_reserve_mb) << "\n";
+    std::cout << ragon::serve::plan_json(sessions, batch, max_context, plan, kv_pages, host_reserve_mb, plan_on_device)
+              << "\n";
     return 0;
   }
   opts.max_context = max_context;

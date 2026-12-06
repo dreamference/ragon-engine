@@ -202,6 +202,22 @@ void memory_judged() {
   check(p64.refusal.empty() && p64.plan.kv_pool_pages >= kv_pages_one_conversation(p64.plan, 262144),
         "carve-out 64 GiB: one conversation at 262,144 fits the pool");
 
+  // Linux on a 128 GB Strix Halo after host setup (amdgpu's VRAM counters: 65,536 MiB, 148 MiB used; 58,000 MB of the
+  // host's 62 GB available): Ragon's layout of 3 sessions at 160,064 with a 10,012 MB pool starts by the carve-out,
+  // which the host alone refused, and --plan-only says none of the plan is host memory.
+  const MemoryBudget strix = memory_budget(fixed, 65536 - 148, 65536, 58000, kReserve);
+  const KvPlanInputs layout{true, store, 10012};
+  const StartPlan ps = start_plan(c, kWeights, scratch, true, 3, 160064, strix.avail_mb, strix.reserve_mb, layout,
+                                  strix.name());
+  check(strix.device && ps.refusal.empty(), "Strix Linux: 3 sessions at 160,064 start by the GPU's own memory");
+  check(!start_plan(c, kWeights, scratch, true, 3, 160064, 58000, kReserve, layout).refusal.empty(),
+        "Strix Linux judged by the host: refused (the defect)");
+  const nlohmann::json js = nlohmann::json::parse(plan_json(3, 3, 160064, ps.plan, true, kReserve, strix.device));
+  check(js["host_planned_bytes"] == 0 && js["planned_bytes"].get<size_t>() == ps.plan.total(),
+        "Strix Linux: --plan-only puts none of the plan in host memory");
+  check(plan_json(3, 3, 160064, ps.plan, true, kReserve).find("host_planned_bytes") == std::string::npos,
+        "judged by host memory: the line as before");
+
   // A carve-out another process fills is refused by its own numbers, not by the host's 120 GB; with --kv-pool-mb the
   // refusal names the memory.
   const MemoryBudget busy = memory_budget(fixed, 20000, 98304, 120000, kReserve);

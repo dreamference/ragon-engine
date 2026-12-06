@@ -58,11 +58,10 @@ Error mem_info(size_t* free_b, size_t* total_b);
 Error own_memory(size_t* free_b, size_t* total_b);
 #else
 inline Error mem_info(size_t* free_b, size_t* total_b) { return hipMemGetInfo(free_b, total_b); }
-// Not read on Linux yet: the plan judges by host memory there (total 0).
-inline Error own_memory(size_t* free_b, size_t* total_b) {
-  *free_b = *total_b = 0;
-  return hipSuccess;
-}
+// The device's own memory: the amdgpu driver's VRAM of the device's PCI function, on an integrated GPU the carve-out
+// the firmware reserves (64 GiB on a 128 GB Strix Halo, which MemTotal leaves out), total less what every process
+// holds there (backend/hip/mem_info.cpp); total 0 when it cannot be read.
+Error own_memory(size_t* free_b, size_t* total_b);
 #endif
 template <typename T>
 inline Error device_alloc(T** p, size_t bytes) { return hipMalloc(reinterpret_cast<void**>(p), bytes); }
