@@ -613,7 +613,7 @@ void test_gemv_tc(Queue& q) {
         std::memcpy(sh, &sc[(size_t(n) * (K / 64) + k / 64) * 4], 4);
         return double(__fp16(float(q4) * half_bits(sh[0]) + half_bits(sh[1])));
       };
-      const View wv = upload(q, w), sv = upload(q, sc), xt = q.alloc(size_t(16) * K * 2);
+      const View wv = upload(q, w), sv = upload(q, sc), xt = q.alloc(size_t(32) * K * 2);
       auto run = [&](const std::vector<float>& x, int T, uint32_t ncols, const View* gather) {
         const View xv = upload(q, x), y = q.alloc(size_t(T) * ncols * 4);
         id<MTLComputeCommandEncoder> e = q.encoder();
@@ -621,9 +621,10 @@ void test_gemv_tc(Queue& q) {
         [e setComputePipelineState:q.pipe(fmt == 0 ? "x_half_t_nvfp4" : "x_half_t_q4")];
         bind(e, {xv, xt});
         [e setBytes:pa length:16 atIndex:2];
-        [q.pre(e) dispatchThreads:MTLSizeMake(K, 16, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [q.pre(e) dispatchThreads:MTLSizeMake(K, T > 16 ? 32 : 16, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         const GemvArgs a{ncols, K, K, ncols, uint32_t(T), 1.0f, 0, 0, 0};
         const char* k = gather ? (fmt == 0 ? "gemv_tcg_nvfp4" : "gemv_tcg_q4") : (fmt == 0 ? "gemv_tc_nvfp4" : "gemv_tc_q4");
+        if (T > 16) k = fmt == 0 ? "gemv_tc32_nvfp4" : "gemv_tc32_q4";
         [e setComputePipelineState:q.pipe(k)];
         bind(e, {xt, wv, sv, y});
         bind_args(e, 4, a);
@@ -657,6 +658,14 @@ void test_gemv_tc(Queue& q) {
       const std::vector<float> y2 = run(x2, 2, N, nullptr);
       expect(same(y2.data(), y16.data() + size_t(13) * N, N) && same(y2.data() + N, y16.data(), N),
              "gemv_tc rows do not depend on the other rows, " + tag);
+      const auto x32 = randv(size_t(32) * K);
+      const auto y32 = run(x32, 32, N, nullptr);
+      for (int first = 0; first < 32; first += 8) {
+        const std::vector<float> lane(x32.begin() + size_t(first) * K, x32.begin() + size_t(first + 8) * K);
+        const auto solo = run(lane, 8, N, nullptr);
+        expect(same(solo.data(), y32.data() + size_t(first) * N, size_t(8) * N),
+               "32-row GEMV equals solo lane " + std::to_string(first / 8) + ", " + tag);
+      }
       const uint32_t cap = 64, nr = 50;  // the sparse head: 50 of 64 columns selected
       std::vector<uint32_t> gr(cap, 0), gn{nr};
       for (uint32_t j = 0; j < nr; ++j) gr[j] = N - 1 - 3 * j;

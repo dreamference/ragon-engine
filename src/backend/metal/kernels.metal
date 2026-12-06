@@ -1016,7 +1016,7 @@ template [[host_name("x_half_t_q4")]] kernel void x_half_t<1>(device const float
 // end: K split 8 ways keeps enough simdgroups in flight (MLP 47 ms at 8 rows vs 55 with 4 per threadgroup, 2K step).
 // G = 1 (the drafter's sparse head): output column j is weight row gr[j] for j < gnr[0], -inf past it.
 constant constexpr uint kTcCols = 16, kTcSg = 8;
-template <uint F, uint G>
+template <uint F, uint G, uint Tiles>
 kernel void gemv_tc(device half* xh [[buffer(0)]], device const uchar* w [[buffer(1)]],
                     device const uchar* sc [[buffer(2)]], device float* y [[buffer(3)]],
                     constant GemvArgs& a [[buffer(4)]], device const uint* gr [[buffer(5)]],
@@ -1033,13 +1033,17 @@ kernel void gemv_tc(device half* xh [[buffer(0)]], device const uchar* w [[buffe
       for (uint r = 0; r < a.rows; ++r) y[(ulong)r * a.ldy + n0 + lane] = -INFINITY;
     return;
   }
-  auto tX = tensor<device half, dextents<int32_t, 2>, tensor_inline>(xh, dextents<int32_t, 2>(a.K, 16));
+  auto tX = tensor<device half, dextents<int32_t, 2>, tensor_inline>(xh, dextents<int32_t, 2>(a.K, 16 * Tiles));
   auto cR = op.template get_right_input_cooperative_tensor<half, half, float>();
   auto mX0 = tX.slice(0, 0);
   auto cT = op.template get_destination_cooperative_tensor<decltype(mX0), decltype(cR), float>();
+  auto cU = op.template get_destination_cooperative_tensor<decltype(mX0), decltype(cR), float>();
 #pragma unroll
   for (uint16_t i = 0; i < cT.get_capacity(); ++i)
-    if (cT.is_valid_element(i)) cT[i] = 0.0f;
+    if (cT.is_valid_element(i)) {
+      cT[i] = 0.0f;
+      if (Tiles == 2) cU[i] = 0.0f;
+    }
   const uint c = (lane & 1u) | (((lane >> 3) & 1u) << 1), nb = ((lane >> 1) & 3u) | (((lane >> 4) & 1u) << 2);
   uint wn[NI];
 #pragma unroll
@@ -1081,34 +1085,47 @@ kernel void gemv_tc(device half* xh [[buffer(0)]], device const uchar* w [[buffe
     }
     auto mX = tX.slice(k0, 0);
     op.run(mX, cR, cT);
-  }
-  if (sg > 0)
-#pragma unroll
-    for (uint16_t i = 0; i < cT.get_capacity(); ++i) red[sg - 1][i * 32 + lane] = cT[i];
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (sg > 0) return;
-#pragma unroll
-  for (uint16_t i = 0; i < cT.get_capacity(); ++i)
-    if (cT.is_valid_element(i)) {
-      float acc = cT[i];
-#pragma unroll
-      for (uint s2 = 0; s2 + 1 < kTcSg; ++s2) acc += red[s2][i * 32 + lane];
-      const auto ix = cT.get_multidimensional_index(i);  // (column, row)
-      const uint n = n0 + uint(ix[0]), r = uint(ix[1]);
-      if (r >= a.rows || n >= a.N) continue;
-      device float* p = y + (ulong)r * a.ldy + n;
-      if (G) *p = n < nr ? acc * a.scale : -INFINITY;
-      else *p = a.add ? *p + acc * a.scale : acc * a.scale;
+    if (Tiles == 2) {
+      auto mU = tX.slice(k0, 16);
+      op.run(mU, cR, cU);
     }
+  }
+#pragma unroll
+  for (uint tile = 0; tile < Tiles; ++tile) {
+
+    if (sg > 0)
+#pragma unroll
+      for (uint16_t i = 0; i < cT.get_capacity(); ++i) red[sg - 1][i * 32 + lane] = tile == 0 ? cT[i] : cU[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+#pragma unroll
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i)
+      if (cT.is_valid_element(i)) {
+        float acc = tile == 0 ? cT[i] : cU[i];
+#pragma unroll
+        for (uint s2 = 0; s2 + 1 < kTcSg; ++s2) acc += red[s2][i * 32 + lane];
+        const auto ix = cT.get_multidimensional_index(i);  // (column, row)
+        const uint n = n0 + uint(ix[0]), r = 16 * tile + uint(ix[1]);
+        if (r >= a.rows || n >= a.N) continue;
+        device float* p = y + (ulong)r * a.ldy + n;
+        if (G) *p = n < nr ? acc * a.scale : -INFINITY;
+        else *p = a.add ? *p + acc * a.scale : acc * a.scale;
+      }
+    }
+    if (tile + 1 < Tiles) threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
 }
-#define GEMV_TC_INST(NAME, F, G)                                                                                     \
-  template [[host_name(NAME)]] kernel void gemv_tc<F, G>(device half*, device const uchar*, device const uchar*,     \
+#define GEMV_TC_INST(NAME, F, G, T)                                                                                     \
+  template [[host_name(NAME)]] kernel void gemv_tc<F, G, T>(device half*, device const uchar*, device const uchar*,     \
                                                          device float*, constant GemvArgs&, device const uint*,      \
                                                          device const uint*, uint, uint, uint);
-GEMV_TC_INST("gemv_tc_nvfp4", 0, 0)
-GEMV_TC_INST("gemv_tc_q4", 1, 0)
-GEMV_TC_INST("gemv_tcg_nvfp4", 0, 1)
-GEMV_TC_INST("gemv_tcg_q4", 1, 1)
+GEMV_TC_INST("gemv_tc_nvfp4", 0, 0, 1)
+GEMV_TC_INST("gemv_tc_q4", 1, 0, 1)
+GEMV_TC_INST("gemv_tcg_nvfp4", 0, 1, 1)
+GEMV_TC_INST("gemv_tcg_q4", 1, 1, 1)
+
+GEMV_TC_INST("gemv_tc32_nvfp4", 0, 0, 2)
+GEMV_TC_INST("gemv_tc32_q4", 1, 0, 2)
 // ---- The batched verify's GEMM on the tensor units (9..32 activation rows: several sessions' verify rows) -------
 // y[T][N] (=|+=) scale * x[T][K] W^T for T <= MR (16 or 32), the weights decoded in the kernel: a threadgroup owns 64
 // output columns; each step of 64 k it decodes the 64 x 64 weight tile into threadgroup memory (32-value blocks) and

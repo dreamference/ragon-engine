@@ -359,7 +359,7 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk, bool 
   fxw_ = q.alloc(hidden_ * 4);
   fpart_ = q.alloc(hidden_ / 8 * 4);
   if (const char* v = std::getenv("RAGON_METAL_MQ_NCH")) mq_nch_ = std::max(0, std::atoi(v));
-  xt_cap_ = size_t(std::max({hidden_, ffn_, H_ * D_, 8192})) * 32;  // 16 half rows
+  xt_cap_ = size_t(std::max({hidden_, ffn_, H_ * D_, 8192})) * 64;  // 32 half rows
   xt_ = q.alloc(xt_cap_);
   tree_ = q.alloc(sizeof(TreeDesc));
   xp8_cap_ = size_t(std::max({hidden_, ffn_, H_ * D_, 8192})) * 64 * 4;  // kMmtRows half rows of the widest K (mmt)
@@ -681,7 +681,10 @@ void Model::gemv(const Lin& l, View x, View y, int T, int ldx, int ldy, bool add
     e = pm_sync(e, 3);
     return;
   }
-  if (!prefill_tail_ && ((T > 8 && (!verify_ || !lanes_.empty() || T > 16) && T <= kMmtRows && l.fmt != Lin::kBf16) || (T >= 2 && T <= 8 && l.fmt == Lin::kFp8)) &&
+  const bool lane_batch = !lanes_.empty() || draft_lane_rows_ != 0;
+  const bool packed_tc = lane_batch && (l.fmt == Lin::kNvfp4 || l.fmt == Lin::kQ4) &&
+                         l.K % 64 == 0 && size_t(l.K) * 64 <= xt_cap_ && T <= 32;
+  if (!prefill_tail_ && !packed_tc && ((T > 8 && (!verify_ || !lanes_.empty() || T > 16) && T <= kMmtRows && l.fmt != Lin::kBf16) || (T >= 2 && T <= 8 && l.fmt == Lin::kFp8)) &&
       l.N % 64 == 0 && l.K % 64 == 0 && size_t(l.K) * 2 * kMmtRows <= xp8_cap_) {
     // 9..128 rows (several sessions' verify rows, a short prompt or a new turn) and FP8 verify rows: x as half [MR][K]
     // (MR 16, 32, 64 or 128, rows >= T zero), then mmt on the tensor units, the weights decoded once for all rows, K
@@ -722,7 +725,7 @@ void Model::gemv(const Lin& l, View x, View y, int T, int ldx, int ldy, bool add
   }
   const bool tc = (l.fmt == Lin::kNvfp4 || l.fmt == Lin::kQ4) && l.K % 64 == 0 &&
                   size_t(l.K) * 32 <= xt_cap_;
-  if (tc && T > 16) {
+  if (tc && T > 16 && !packed_tc) {
     // Pack each group after the previous dispatch has finished reading the shared buffer.
     for (int r = 0; r < T; r += 16) {
       q_->overlap_ = false;
@@ -732,6 +735,7 @@ void Model::gemv(const Lin& l, View x, View y, int T, int ldx, int ldy, bool add
   }
   if (tc && (T >= 2 || group)) {
     // the verify rows: x as 16 half rows with k permuted, then the matrix-unit GEMV (gemv_tc in kernels.metal)
+    const int padded = T > 16 ? 32 : 16;
     const bool have = xt_buf_ == (__bridge const void*)x.buf && xt_off_ == x.off && xt_k_ == l.K &&
                       xt_t_ == uint32_t(T) && xt_ld_ == uint32_t(ldx) && xt_fmt_ == uint32_t(l.fmt) && reuse_x;
     if (!have) {
@@ -739,7 +743,7 @@ void Model::gemv(const Lin& l, View x, View y, int T, int ldx, int ldy, bool add
       [e setComputePipelineState:q_->pipe(l.fmt == Lin::kQ4 ? "x_half_t_q4" : "x_half_t_nvfp4")];
       bind(e, {x, xt_});
       [e setBytes:pa length:16 atIndex:2];
-      [q_->pre(e) dispatchThreads:MTLSizeMake(l.K, 16, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      [q_->pre(e) dispatchThreads:MTLSizeMake(l.K, padded, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
       xt_buf_ = (__bridge const void*)x.buf;
       xt_off_ = x.off;
       xt_k_ = l.K;
@@ -748,7 +752,9 @@ void Model::gemv(const Lin& l, View x, View y, int T, int ldx, int ldy, bool add
       xt_fmt_ = uint32_t(l.fmt);
     }
     GemvArgs a{l.N, l.K, uint32_t(ldx), uint32_t(ldy), uint32_t(T), l.scale, add ? 1u : 0u, eps_, 0};
-    [e setComputePipelineState:q_->pipe(l.fmt == Lin::kQ4 ? "gemv_tc_q4" : "gemv_tc_nvfp4")];
+    const char* kernel = T > 16 ? (l.fmt == Lin::kQ4 ? "gemv_tc32_q4" : "gemv_tc32_nvfp4")
+                                : (l.fmt == Lin::kQ4 ? "gemv_tc_q4" : "gemv_tc_nvfp4");
+    [e setComputePipelineState:q_->pipe(kernel)];
     bind(e, {xt_, l.w, l.sc, y});
     bind_args(e, 4, a);
     [q_->pre(e) dispatchThreadgroups:MTLSizeMake((l.N + 15) / 16, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -1800,7 +1806,7 @@ void Model::draft_load(const std::string& dir) {
       vg_[i] = q_->alloc(VR * Hv_ * 4);
       vbeta_[i] = q_->alloc(VR * Hv_ * 4);
     }
-  const size_t need = size_t(std::max({dI_, dH_, dHq_ * 128})) * 32;
+  const size_t need = size_t(std::max({dI_, dH_, dHq_ * 128})) * 64;
   if (need > xt_cap_) {
     xt_cap_ = need;
     xt_ = q_->alloc(xt_cap_);
@@ -2610,7 +2616,16 @@ void Model::spec_batch(SpecLane* ln, int nl, const std::vector<int>& banned) {
     joint = joint && ln[l].B == ln[0].B;
     dln.push_back({ln[l].slot, ln[l].anchor, ln[l].pos});
   }
-  if (joint) draft_layers(dln.data(), nl, ln[0].B);
+  if (joint) {
+    draft_lane_rows_ = ln[0].B;
+    try {
+      draft_layers(dln.data(), nl, ln[0].B);
+    } catch (...) {
+      draft_lane_rows_ = 0;
+      throw;
+    }
+    draft_lane_rows_ = 0;
+  }
   R = 0;
   for (int l = 0; l < nl; ++l) {
     SpecLane& s = ln[l];

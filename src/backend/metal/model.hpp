@@ -297,6 +297,7 @@ class Model {
   struct LaneRun {
     int slot, r0, T, pos;
   };
+  int draft_lane_rows_ = 0;
   std::vector<LaneRun> lanes_;  // non-empty: forward()'s rows are these slots' verify rows, lane after lane
   struct LanePend {
     int n = 0, pos = 0, r0 = 0;
