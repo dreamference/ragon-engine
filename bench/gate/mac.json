@@ -15,5 +15,5 @@
   "pool-larger-than-host": {"--max-context": "262144", "--sessions": "16"}
  },
  "p2": {"server_flags": {"--admit-reserve-mb": "24576"}, "target_mb": 22528, "streams": 8, "ballast_after_s": 60},
- "p3": {"server_flags": {"--sessions": "8", "--max-context": "65536"}, "streams": 16, "warm": true}
+ "p3": {"server_flags": {"--sessions": "8", "--max-context": "131072"}, "streams": 16, "warm": true}
 }
