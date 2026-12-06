@@ -155,7 +155,7 @@ class Model {
   // A snapshot holds a slot's position-free state at one position (GDN, drafter ring, sparse head): the KV cache is
   // indexed by position, so a slot's rows [0, pos) and its snapshot at pos restore that sequence exactly, in place
   // or in another slot (fork: copy_kv the prefix rows, then snap_load). Copies are GPU blits ordered with the work.
-  void slots_init(int n, int snaps);
+  void slots_init(int n, int snaps, bool reserve_snapshots = false);
   int slots() const { return int(slots_.size()); }
   int slot() const { return cur_; }
   int snaps() const { return nsnap_; }
@@ -254,11 +254,13 @@ class Model {
   void sh_get(ShHost& h) const;
   void sh_set(const ShHost& h);
   struct Snap {
+    bool saved = false;
     View gdn, ring;  // every GDN layer's conv state and S, every drafter layer's K/V ring, packed
     std::vector<uint8_t> mask;
     ShHost sh;
     std::vector<float> logits;  // empty: not kept
   };
+  void reserve_snap(Snap& snapshot);
   struct Slot {
     std::vector<View> kc, vc, ks, vs, conv, S, dkc, dvc;  // by layer index (empty where the layer has none)
     View mask;

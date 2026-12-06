@@ -102,11 +102,19 @@ inline int metal_default_context(uint64_t memsize) {
 }
 inline constexpr long kMetalStartMarginMb = 8192;
 
+// An entry Mac, 64 up to 96 GB: one session at 196,608 tokens leaves it no slack, so it locks every snapshot at start
+// (Model::slots_init) and keeps at least 16,384 MB for requests.
+inline bool metal_entry_tier(uint64_t memsize) {
+  return memsize >= (uint64_t{64} << 30) && memsize < (uint64_t{96} << 30);
+}
+
 // Requests are refused below 24,576 MB on a 128 GB Mac, not CUDA's 8,192: macOS defends ~15 % of memory by swapping, so
 // with the server's ~95 GB locked on a 128 GB M2 Ultra a ballast aiming at 10 GB swapped 58,888 pages and stalled at
-// 19.7 GB; at 22-23.6 GB available it swapped 404 pages in 300 s. A smaller Mac keeps the same share of its memory.
+// 19.7 GB; at 22-23.6 GB available it swapped 404 pages in 300 s. A smaller Mac keeps the same share of its memory,
+// an entry Mac (64 up to 96 GB) at least 16,384 MB.
 inline long metal_admit_reserve_mb(uint64_t memsize) {
-  return static_cast<long>(24576 * std::min(memsize, kFullMetalTier) / kFullMetalTier);
+  const long proportional = static_cast<long>(24576 * std::min(memsize, kFullMetalTier) / kFullMetalTier);
+  return metal_entry_tier(memsize) ? std::max(16384L, proportional) : proportional;
 }
 
 // A zero requested count selects the tier default. On smaller hosts try fewer slots at the same context.
