@@ -1,6 +1,7 @@
 // ragon-admission-tests: the start's memory plan with the KV page pool (serve/admission.hpp, P4d), on the host. The one
 // plan the start check, auto-size and --plan-only share (start_plan), the line --plan-only prints (plan_json), and
-// auto-size in paged mode (choose_size with KvPlanInputs). BATCHING §5.3 and §5.6, with §3.5's node-b figures.
+// auto-size in paged mode (choose_size with KvPlanInputs). BATCHING §5.3 and §5.6, with §3.5's node-b figures; and
+// MemoryRoom's rule on a GPU carve-out with a 128 GB Strix Halo's figures (carve_out).
 // Exits 0 when everything holds.
 #include <cstdio>
 #include <nlohmann/json.hpp>
@@ -44,7 +45,7 @@ void plan_only() {
   const StartPlan p = start_plan(c, kWeights, kScratchBytes, true, 4, 262144, kNodeB, kReserve, paged);
   check(p.refusal.empty(), "paged: four sessions at 262,144 start on node-b");
   check(p.plan.kv_pool > 0 && p.plan.kv_pool_pages > 0, "paged: the plan has a pool");
-  const nlohmann::json j = nlohmann::json::parse(plan_json(4, 4, 262144, p.plan, true, kReserve));
+  const nlohmann::json j = nlohmann::json::parse(plan_json(4, 4, 262144, p.plan, true, kReserve, kNodeB));
   check(j["sessions"] == 4 && j["batch"] == 4 && j["max_context"] == 262144, "what runs");
   check(j["planned_bytes"].get<size_t>() == p.plan.total(), "planned_bytes is the start's plan");
   check(j["kv_pages"] == true && j["kv_pool_bytes"].get<size_t>() == p.plan.kv_pool &&
@@ -56,7 +57,7 @@ void plan_only() {
   // P4f: the prefix KV store is allocated before the pool and counted in planned_bytes; the pool takes what remains.
   const KvPlanInputs paged_store{true, size_t(4096) << 20, -1};
   const StartPlan ps = start_plan(c, kWeights, kScratchBytes, true, 4, 262144, kNodeB, kReserve, paged_store);
-  const nlohmann::json js = nlohmann::json::parse(plan_json(4, 4, 262144, ps.plan, true, kReserve));
+  const nlohmann::json js = nlohmann::json::parse(plan_json(4, 4, 262144, ps.plan, true, kReserve, kNodeB));
   check(js["kv_store_bytes"].get<size_t>() == size_t(4096) << 20, "P4f: the store's field");
   check(js["planned_bytes"].get<size_t>() == ps.plan.total() &&
             ps.plan.total() >= kWeights + ps.plan.kv_pool + (size_t(4096) << 20),
@@ -68,11 +69,11 @@ void plan_only() {
   check(planned <= have && have - planned < 2 * kv_page_bytes(c), "the pool fills what the reserve leaves");
   // Without --kv-pages: the flat plan, no pool, and the same contract fields.
   const StartPlan f = start_plan(c, kWeights, kScratchBytes, true, 2, 65536, kNodeB, kReserve);
-  const nlohmann::json g = nlohmann::json::parse(plan_json(2, 2, 65536, f.plan, false, kReserve));
+  const nlohmann::json g = nlohmann::json::parse(plan_json(2, 2, 65536, f.plan, false, kReserve, kNodeB));
   check(f.refusal.empty() && g["kv_pages"] == false && g["kv_pool_bytes"] == 0 && g["kv_pool_pages"] == 0,
         "flat: no pool");
   check(g["planned_bytes"].get<size_t>() == plan_memory(c, kWeights, 2, 65536, true).total(), "flat: the flat plan");
-  check(plan_json(4, 8, 65536, f.plan, false, 0).find("\"batch\":4,") != std::string::npos, "batch never > sessions");
+  check(plan_json(4, 8, 65536, f.plan, false, 0, kNodeB).find("\"batch\":4,") != std::string::npos, "batch never > sessions");
   // The start's refusals, in order: flat four at 262,144 do not fit node-b; a too-small auto pool is refused; an
   // explicit --kv-pool-mb is judged only by refuse_start; with no reserve nothing is judged.
   check(!start_plan(c, kWeights, kScratchBytes, true, 4, 262144, kNodeB, kReserve).refusal.empty(), "flat 4: refused");
@@ -160,11 +161,53 @@ void paged_auto_size() {
   check(choose(kNodeB, kScratchBytes, {}).sessions == 3, "flat unchanged");
 }
 
+// A Strix Halo with 128 GB: a 64 GiB carve-out (65,388 MiB free at idle) and 62 GB of host memory, 52,691 MiB
+// available after host setup. The production layout with images on (3 sessions at 160,064, a 10,012 MiB pool, the
+// 4,096 MiB prefix store) plans 48.8 GB: judged against host memory it is refused, in the carve-out it starts and host
+// memory keeps only the reserve.
+void carve_out() {
+  const ragon::ModelConfig c = qwen();
+  const long carve = 65388, host = 52691;
+  const size_t scratch = size_t(8.9e9);
+  const KvPlanInputs prod{true, size_t(4096) << 20, 10012};
+  const StartPlan as_host = start_plan(c, size_t(23.5e9), scratch, true, 3, 160064, host, kReserve, prod);
+  check(as_host.refusal.find("of host memory is available") != std::string::npos,
+        "the plan judged against host memory: refused (the GB10 rule, unchanged)");
+  const MemoryRoom strix(carve, host);
+  const StartPlan in_carve = start_plan(c, size_t(23.5e9), scratch, true, 3, 160064, strix, kReserve, prod);
+  check(in_carve.refusal.empty(), "the plan in the carve-out with the reserve free in host memory: starts");
+  check(in_carve.plan.total() == as_host.plan.total(), "the same plan either way");
+  const std::string low_host =
+      start_plan(c, size_t(23.5e9), scratch, true, 3, 160064, MemoryRoom(carve, 10000), kReserve, prod).refusal;
+  check(low_host.find("MB of host memory free") != std::string::npos, "the reserve does not fit host memory: refused");
+  const std::string small =
+      start_plan(c, size_t(23.5e9), scratch, true, 3, 160064, MemoryRoom(40000, host), kReserve, prod).refusal;
+  check(small.find("of the GPU's carve-out is available") != std::string::npos, "the plan does not fit the carve-out: refused");
+  check(start_plan(c, size_t(23.5e9), scratch, true, 3, 160064, MemoryRoom::of(-1, host), kReserve, prod).refusal ==
+            as_host.refusal,
+        "no carve-out: host memory, as before");
+  // --plan-only: the host share appears only on a carve-out; a GPU that allocates from host memory prints the old line.
+  const std::string gb10 = plan_json(3, 3, 160064, as_host.plan, true, kReserve, host);
+  check(gb10.find("host_planned_bytes") == std::string::npos && gb10.back() == '}' &&
+            gb10.find(",\"host_reserve_bytes\":17179869184}") != std::string::npos,
+        "host memory: the line ends with the reserve, as before");
+  const nlohmann::json j = nlohmann::json::parse(plan_json(3, 3, 160064, in_carve.plan, true, kReserve, strix));
+  check(j["host_planned_bytes"] == 0 && j["planned_bytes"] == in_carve.plan.total(), "carve-out: none of the plan in host memory");
+  // Auto-size sizes the pool from the carve-out (no --kv-pool-mb): what the carve-out leaves above the plan and reserve.
+  const SizeChoice a = choose_size(c, size_t(23.5e9), scratch, true, strix, kReserve, 262144, 3, {}, true,
+                                   KvPlanInputs{true, size_t(4096) << 20, -1});
+  check(a.sized && a.sessions == 3 && a.max_context >= 32768, "auto-size in the carve-out: three sessions fit");
+  check(!start_plan(c, size_t(23.5e9), scratch, true, 3, 32768, host, kReserve, KvPlanInputs{true, size_t(4096) << 20, -1})
+             .refusal.empty(),
+        "the same against host memory: not even 32,768 fits");
+}
+
 }  // namespace
 
 int main() {
   plan_only();
   paged_auto_size();
+  carve_out();
   if (failures) {
     std::printf("%d check(s) failed\n", failures);
     return 1;

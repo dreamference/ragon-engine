@@ -3,8 +3,9 @@
 // container's --memory and earlyoom do not stop the engine in time; the engine has to refuse work itself.
 //
 //  - At start, before anything is allocated: the engine's own footprint (weights, the sessions' flat slots at
-//    --max-context, the drafter's rings, scratch) must leave --host-reserve-mb of MemAvailable, else ragon-serve
-//    refuses to start and says by how much. The prefix KV store already sizes itself from what is left above its own
+//    --max-context, the drafter's rings, scratch) must leave --host-reserve-mb of MemAvailable (of the GPU's carve-out
+//    where it has one, with the reserve also free in host memory: MemoryRoom), else ragon-serve refuses to start and
+//    says by how much. The prefix KV store already sizes itself from what is left above its own
 //    reserve (BACKLOG 35) and is not counted here.
 //  - While serving: a generation request that arrives while MemAvailable is below --admit-reserve-mb is answered
 //    HTTP 503 (code host_memory_low, Retry-After) before anything is streamed or queued.
@@ -125,7 +126,7 @@ inline MemoryPlan plan_memory(const ModelConfig& c, size_t weight_bytes, int ses
 }
 
 // P4b: sizes the plan's KV page pool (p from plan_memory with kv_pages). pool_mb >= 0 (--kv-pool-mb): that many MB of
-// pages; else what MemAvailable (avail_mb) leaves after the plan, `other_bytes` (the prefix KV store's arena, which
+// pages; else what the plan's memory (avail_mb, MemoryRoom::plan_mb) leaves after the plan, `other_bytes` (the prefix KV store's arena, which
 // the engine allocates before the pool; P4f: the plan counts it as `store` from here) and reserve_mb; with nothing to
 // judge by (avail_mb < 0, or no reserve) every session's max_context. Never more pages than sessions x max_context
 // positions need, never fewer than 0. Returns the pages.
@@ -187,11 +188,32 @@ inline long mem_available_mb(const std::string& path) {
   return -1;
 }
 
-// The host's available memory in MB, the one figure the start check, auto-size, the KV page pool and the request
-// reserve judge by: MemAvailable on Linux; on Windows the available physical memory (free, zeroed and standby pages,
-// the "Available MBytes" counter), which a GPU allocation on a unified-memory box takes as well. -1 when it cannot be
-// read (src/serve/host_memory.cpp), and then nothing is judged.
+// The host's available memory in MB, which the request reserve and the host side of the start check (MemoryRoom)
+// judge by: MemAvailable on Linux; on Windows the available physical memory (free, zeroed and standby pages, the
+// "Available MBytes" counter). -1 when it cannot be read (src/serve/host_memory.cpp), and then nothing is judged.
 long host_available_mb();
+
+// The free memory of the GPU's own carve-out in MB, when its allocations come from one: the Strix Halo's (the firmware
+// reserves it and the OS never counts it; HIP's free memory on Linux, the adapter's DXGI budget on Windows). -1 on a GPU
+// that allocates from host memory (GB10, Apple silicon) or when it cannot be read (src/serve/host_memory.cpp).
+long carve_out_free_mb();
+
+// The memory a start is judged against, one rule for every GPU: the plan and --host-reserve-mb fit in the free memory
+// the plan is allocated from, and the reserve stays free in host memory. A GPU that allocates from host memory has one
+// figure for both, MemAvailable, and one check. On a carve-out the plan is judged against the carve-out and host memory
+// keeps the reserve only: a 46.2 GB plan in a 64 GiB carve-out left a 62 GB host's MemAvailable within 1 GB of where
+// it was before the load (a 128 GB Strix Halo, 2026-12-06).
+struct MemoryRoom {
+  long plan_mb = -1;       // free MB of the memory the plan is allocated from; -1: unknown, nothing judged
+  long host_mb = -1;       // MemAvailable in MB; -1: unknown
+  bool carve_out = false;  // the plan is allocated from the GPU's carve-out, not from host memory
+  MemoryRoom(long host) : plan_mb(host), host_mb(host) {}  // NOLINT(google-explicit-constructor): one memory
+  MemoryRoom(long carve_out_mb, long host) : plan_mb(carve_out_mb), host_mb(host), carve_out(true) {}
+  // From what the platform reports: the carve-out when the GPU has one, else host memory alone.
+  static MemoryRoom of(long carve_out_mb, long host) {
+    return carve_out_mb >= 0 ? MemoryRoom(carve_out_mb, host) : MemoryRoom(host);
+  }
+};
 
 inline std::string gb(size_t bytes) {
   char b[32];
@@ -199,20 +221,24 @@ inline std::string gb(size_t bytes) {
   return b;
 }
 
-// Why the plan cannot start on a host with `avail_mb` available and `reserve_mb` to keep; empty when it can.
-inline std::string refuse_start(const MemoryPlan& p, long avail_mb, long reserve_mb) {
-  if (avail_mb < 0) return "";  // nothing to judge by
+// Why the plan cannot start with `room` and `reserve_mb` to keep (MemoryRoom's rule); empty when it can.
+inline std::string refuse_start(const MemoryPlan& p, const MemoryRoom& room, long reserve_mb) {
+  if (room.plan_mb < 0) return "";  // nothing to judge by
   const long need_mb = static_cast<long>(p.total() >> 20);
-  if (need_mb + reserve_mb <= avail_mb) return "";
   std::ostringstream o;
-  o << "ragon-serve would need " << gb(p.total()) << " (weights " << gb(p.weights) << ", " << p.session_count
-    << " sessions x " << gb(p.per_session) << ", scratch " << gb(p.scratch);
-  if (p.kv_pool) o << ", KV page pool " << gb(p.kv_pool);
-  if (p.store) o << ", prefix KV store " << gb(p.store);
-  o << ") and keep " << reserve_mb
-    << " MB free, but only " << avail_mb << " MB of host memory is available: short by "
-    << (need_mb + reserve_mb - avail_mb) << " MB. Use fewer --sessions, a smaller --max-context, or stop what else "
-    << "holds the memory (another model server?).";
+  if (need_mb + reserve_mb > room.plan_mb) {
+    o << "ragon-serve would need " << gb(p.total()) << " (weights " << gb(p.weights) << ", " << p.session_count
+      << " sessions x " << gb(p.per_session) << ", scratch " << gb(p.scratch);
+    if (p.kv_pool) o << ", KV page pool " << gb(p.kv_pool);
+    if (p.store) o << ", prefix KV store " << gb(p.store);
+    o << ") and keep " << reserve_mb << " MB free, but only " << room.plan_mb << " MB of "
+      << (room.carve_out ? "the GPU's carve-out" : "host memory") << " is available: short by "
+      << (need_mb + reserve_mb - room.plan_mb) << " MB. Use fewer --sessions, a smaller --max-context, or stop what "
+      << "else holds the memory (another model server?).";
+  } else if (room.carve_out && room.host_mb >= 0 && reserve_mb > room.host_mb) {
+    o << "ragon-serve keeps " << reserve_mb << " MB of host memory free, but only " << room.host_mb
+      << " MB is available: short by " << (reserve_mb - room.host_mb) << " MB. Stop what else holds the memory.";
+  }
   return o.str();
 }
 
@@ -226,33 +252,38 @@ struct KvPlanInputs {
 
 // The start's plan and why it is refused (empty when it starts), the one computation the start check, auto-size and
 // --plan-only share: plan_memory, with --kv-pages the pool (plan_kv_pool) and its floor (refuse_kv_pool, only for a
-// pool sized from a known MemAvailable), then refuse_start. With `reserve_mb` <= 0 nothing is judged.
+// pool sized from a known free memory), then refuse_start, against `room` (MemoryRoom's rule). With `reserve_mb` <= 0
+// nothing is judged.
 struct StartPlan {
   MemoryPlan plan;
   std::string refusal;
 };
 inline StartPlan start_plan(const ModelConfig& c, size_t weight_bytes, size_t scratch, bool drafter, int sessions,
-                            int max_context, long avail_mb, long reserve_mb, const KvPlanInputs& kv = {}) {
+                            int max_context, const MemoryRoom& room, long reserve_mb, const KvPlanInputs& kv = {}) {
   StartPlan s{plan_memory(c, weight_bytes, sessions, max_context, drafter, kv.on, scratch), {}};
   if (kv.on) {
-    plan_kv_pool(s.plan, c, max_context, reserve_mb > 0 ? avail_mb : -1, reserve_mb, kv.store_bytes, kv.pool_mb);
-    if (kv.pool_mb < 0 && reserve_mb > 0 && avail_mb >= 0) s.refusal = refuse_kv_pool(s.plan, max_context);
+    plan_kv_pool(s.plan, c, max_context, reserve_mb > 0 ? room.plan_mb : -1, reserve_mb, kv.store_bytes, kv.pool_mb);
+    if (kv.pool_mb < 0 && reserve_mb > 0 && room.plan_mb >= 0) s.refusal = refuse_kv_pool(s.plan, max_context);
   }
-  if (s.refusal.empty() && reserve_mb > 0) s.refusal = refuse_start(s.plan, avail_mb, reserve_mb);
+  if (s.refusal.empty() && reserve_mb > 0) s.refusal = refuse_start(s.plan, room, reserve_mb);
   return s;
 }
 
 // --plan-only's line (read by Ragon's pre-load check): what runs and the plan's bytes, the page pool and the prefix KV
 // store included (P4f; scratch_bytes holds the measured terms beside the weights, sessions, pool and store).
 // sessions, batch, max_context and planned_bytes are the contract; the pool's fields and the reserve are additive.
+// host_planned_bytes, the part of the plan in host memory, is written only when that is not all of it (a carve-out:
+// none of it); without it the whole plan is host memory, so a GPU that allocates from host memory prints what it did.
 inline std::string plan_json(int sessions, int batch, int max_context, const MemoryPlan& p, bool kv_pages,
-                             long reserve_mb) {
+                             long reserve_mb, const MemoryRoom& room) {
   std::ostringstream o;
   o << "{\"sessions\":" << sessions << ",\"batch\":" << std::min(batch, sessions) << ",\"max_context\":" << max_context
     << ",\"planned_bytes\":" << p.total() << ",\"kv_pages\":" << (kv_pages ? "true" : "false")
     << ",\"kv_pool_bytes\":" << p.kv_pool << ",\"kv_pool_pages\":" << p.kv_pool_pages
     << ",\"kv_store_bytes\":" << p.store << ",\"scratch_bytes\":" << p.scratch
-    << ",\"host_reserve_bytes\":" << (size_t(std::max(0L, reserve_mb)) << 20) << "}";
+    << ",\"host_reserve_bytes\":" << (size_t(std::max(0L, reserve_mb)) << 20);
+  if (room.carve_out) o << ",\"host_planned_bytes\":0";
+  o << "}";
   return o.str();
 }
 
@@ -302,29 +333,29 @@ struct SizeChoice {
 };
 
 // The sessions and context ragon-serve starts with: each given value as given, each other one chosen by the start
-// check's own plan (start_plan, nothing estimated twice) against `avail_mb` less `reserve_mb`.
+// check's own plan (start_plan, nothing estimated twice) against `room` (MemoryRoom's rule) less `reserve_mb`.
 // The context first: the full context, halved (to a multiple of 2,048) down to kAutoContextFloor, the first at which
 // the given sessions, or one session, fit; then as many sessions as fit at it, up to kAutoSessionsCap. When nothing
 // fits, the given values or one session at the floor, which the start check then refuses (exit 3). With `auto_size`
-// off, MemAvailable unknown (`avail_mb` < 0) or no reserve to keep (`reserve_mb` <= 0), the defaults fill in.
+// off, the plan's memory unknown (`room.plan_mb` < 0) or no reserve to keep (`reserve_mb` <= 0), the defaults fill in.
 // With `kv` on (--kv-pages) "fits" is the paged plan's: start_plan does not refuse it and paged_sessions_fit holds, with
 // kPagedFitShare for given sessions and the full pool (kAutoPagedFitShare) for sessions chosen here.
-inline SizeChoice choose_size(const ModelConfig& c, size_t weight_bytes, size_t scratch, bool drafter, long avail_mb,
-                              long reserve_mb, int full_context, std::optional<int> sessions,
+inline SizeChoice choose_size(const ModelConfig& c, size_t weight_bytes, size_t scratch, bool drafter,
+                              const MemoryRoom& room, long reserve_mb, int full_context, std::optional<int> sessions,
                               std::optional<int> max_context, bool auto_size = true, const KvPlanInputs& kv = {}) {
   SizeChoice s;
   s.sessions_auto = !sessions;
   s.context_auto = !max_context;
-  if (!auto_size || avail_mb < 0 || reserve_mb <= 0 || (sessions && max_context)) {
+  if (!auto_size || room.plan_mb < 0 || reserve_mb <= 0 || (sessions && max_context)) {
     s.sessions = sessions.value_or(kDefaultSessions);
     s.max_context = max_context.value_or(kDefaultContext);
     s.sessions_auto = s.context_auto = false;
-    s.sized = auto_size && avail_mb >= 0 && reserve_mb > 0;
+    s.sized = auto_size && room.plan_mb >= 0 && reserve_mb > 0;
     return s;
   }
   s.sized = true;
   auto fits = [&](int n, int ctx) {
-    const StartPlan p = start_plan(c, weight_bytes, scratch, drafter, n, ctx, avail_mb, reserve_mb, kv);
+    const StartPlan p = start_plan(c, weight_bytes, scratch, drafter, n, ctx, room, reserve_mb, kv);
     return p.refusal.empty() &&
            (!kv.on || paged_sessions_fit(p.plan, n, ctx, sessions ? kPagedFitShare : kAutoPagedFitShare));
   };
