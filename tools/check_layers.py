@@ -59,7 +59,7 @@ LAYERS: dict[str, tuple[str, ...]] = {
         "src/core/model.hpp", "src/core/model.cu", "src/core/drafter.hpp", "src/core/drafter.cpp",
         "src/core/vision.hpp", "src/core/vision.cu", "src/core/lora.hpp", "src/core/lora.cpp",
         "src/core/safetensors.hpp", "src/core/safetensors.cpp", "src/core/load_profile.hpp",
-        "src/backend/metal/model.hpp", "src/backend/metal/model.mm",
+        "src/backend/metal/model.hpp", "src/backend/metal/model.mm", "src/backend/metal/projection.hpp",
     ),
     "operators": (
         # The launch API and the translation units behind it; host sampling of a row of logits.

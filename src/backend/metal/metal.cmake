@@ -71,6 +71,9 @@ add_test(NAME session_start COMMAND ragon-session-start-tests)
 add_executable(ragon-session-store-tests tests/session_store_tests.cpp src/serve/session_store.cpp)  # host only: the drive tier of reopen
 target_include_directories(ragon-session-store-tests PRIVATE src)
 add_test(NAME session_store COMMAND ragon-session-store-tests)
+add_executable(ragon-metal-projection-tests tests/metal_projection_tests.cpp)  # host only: the projection format
+target_include_directories(ragon-metal-projection-tests PRIVATE src)
+add_test(NAME metal_projection COMMAND ragon-metal-projection-tests)
 # Neural Engine slice: the plan (int8 weights, blob, MIL text) is plain C++ and tested without an ANE or a model.
 add_executable(ragon-metal-ane-plan-tests tests/metal_ane_plan_tests.cpp)
 target_include_directories(ragon-metal-ane-plan-tests PRIVATE src)
