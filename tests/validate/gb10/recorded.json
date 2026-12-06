@@ -1,0 +1,10 @@
+{
+  "box": "the GB10 validate box",
+  "build": "e499c537672a0a2306886ca9d3be146431c5dbfc",
+  "model": {
+    "repo": "RadixArk/Qwen3.8-27B-NVFP4",
+    "revision": "52d1adc5f38aa5ebf099c29ed7025ba34cfbb854"
+  },
+  "max_tokens": 64,
+  "date": "2026-12-06T13:42Z"
+}

@@ -9,7 +9,7 @@
       "model": {"repo": "RadixArk/Qwen3.8-27B-NVFP4", "revision": "52d1adc5f38aa5ebf099c29ed7025ba34cfbb854"},
       "text": ["{build}/ragon-run", "--model", "{model}", "--prompts-file", "{prompts}", "--max-tokens", "{max_tokens}", "--ids-out"],
       "vision": ["{build}/ragon-run", "--model", "{model}", "--vision-prompts", "{vision}", "--max-tokens", "{max_tokens}", "--ids-out"],
-      "weights": null
+      "weights": ["{build}/ragon-tensor-hash", "{model}"]
     },
     "mac": {
       "box": "the Mac validate box",
