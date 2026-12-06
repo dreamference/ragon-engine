@@ -50,7 +50,7 @@ target_compile_definitions(ragon_api_host PUBLIC RAGON_API_HOST_ONLY)
 target_include_directories(ragon_api_host PUBLIC src)
 target_link_libraries(ragon_api_host PUBLIC PkgConfig::PCRE2 ICU::uc nlohmann_json::nlohmann_json)
 
-add_executable(ragon-serve src/serve/metal_serve.mm src/serve/session_store.cpp)
+add_executable(ragon-serve src/serve/metal_serve.mm src/serve/session_store.cpp src/serve/host_memory.cpp)
 target_compile_options(ragon-serve PRIVATE -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
 target_link_libraries(ragon-serve PRIVATE ragon_metal ragon_api_host)
 
@@ -81,6 +81,12 @@ target_link_libraries(ragon-metal-ane-plan-tests PRIVATE ragon_metal)
 add_executable(ragon-vision-input-tests tests/vision_input_tests.cpp)  # host only: the refusal of images (no vision tower)
 target_link_libraries(ragon-vision-input-tests PRIVATE ragon_api_host)
 add_test(NAME vision_input COMMAND ragon-vision-input-tests)
+# The memory plan (slot bytes from the model's shape, macOS's available memory, the start and request refusals): host
+# arithmetic, no GPU.
+add_executable(ragon-metal-plan-tests tests/metal_plan_tests.cpp src/serve/host_memory.cpp)
+target_compile_features(ragon-metal-plan-tests PRIVATE cxx_std_20)
+target_include_directories(ragon-metal-plan-tests PRIVATE src)
+add_test(NAME metal_plan COMMAND ragon-metal-plan-tests)
 
 # The serving gate's quick check (bench/gate/gate_test.py: the pass rule, the ballast's arithmetic, macOS's memory
 # readings), the same test the CUDA build runs; no GPU, no weights.
