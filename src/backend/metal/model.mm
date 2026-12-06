@@ -2292,7 +2292,7 @@ size_t Model::slot_bytes() const { return ragon::metal::slot_bytes(slot_shape(),
 
 size_t Model::snap_bytes() const { return ragon::metal::snap_bytes(slot_shape()); }
 
-void Model::slots_init(int n, int snaps) {
+void Model::slots_init(int n, int snaps, bool reserve_snapshots) {
   if (n < 1) fail("slots_init: at least one slot");
   q_->sync();
   nsnap_ = std::max(0, snaps);
@@ -2305,6 +2305,8 @@ void Model::slots_init(int n, int snaps) {
     S.conv.resize(layers_.size()), S.S.resize(layers_.size());
     S.dkc.resize(dl_.size()), S.dvc.resize(dl_.size());
     S.snaps.resize(size_t(nsnap_));
+    if (reserve_snapshots)
+      for (Snap& snapshot : S.snaps) reserve_snap(snapshot);
     for (size_t i = 0; i < layers_.size(); ++i) {
       const Layer& L = layers_[i];
       if (L.attn) {
@@ -2371,14 +2373,19 @@ void Model::copy_kv(int src, int rows) {
   }
 }
 
+// A snapshot's GPU state (every GDN layer's conv state and S, the drafter rings) is allocated on first use, or for
+// every snapshot at start on the entry tier (slots_init): there each running request draws from memory already backed
+// and locked, even if other processes take memory after it was admitted.
+void Model::reserve_snap(Snap& P) {
+  if (P.gdn.empty()) P.gdn = q_->alloc(snap_gdn_off(layers_.size()));
+  if (!dl_.empty() && P.ring.empty()) P.ring = q_->alloc(dl_.size() * 2 * size_t(ring_) * dKV_ * 128 * 4);
+}
+
 Model::Snap& Model::snap_buf(int k) {
   if (k < 0 || k >= nsnap_) fail("snapshot: no such snapshot");
   if (pend_n_) fail("snapshot: a deferred speculate step is not committed");
   Snap& P = slots_[size_t(cur_)].snaps[size_t(k)];
-  if (P.gdn.empty()) {
-    P.gdn = q_->alloc(snap_gdn_off(layers_.size()));
-    if (!dl_.empty()) P.ring = q_->alloc(dl_.size() * 2 * size_t(ring_) * dKV_ * 128 * 4);
-  }
+  reserve_snap(P);
   return P;
 }
 
@@ -2429,13 +2436,14 @@ void Model::snap_save(int k, bool logits) {
   } else {
     P.logits.clear();
   }
+  P.saved = true;
 }
 
 void Model::snap_load(int src, int k, bool logits) {
   if (src < 0 || src >= slots() || k < 0 || k >= nsnap_) fail("snap_load: no such snapshot");
   if (pend_n_) fail("snap_load: a deferred speculate step is not committed");
   const Snap& P = slots_[size_t(src)].snaps[size_t(k)];
-  if (P.gdn.empty()) fail("snap_load: the snapshot was never saved");
+  if (!P.saved) fail("snap_load: the snapshot was never saved");
   if (logits && P.logits.size() != size_t(V_)) fail("snap_load: the snapshot kept no logits");
   q_->sync();  // nothing still running reads the mask or the logits the host overwrites below
   if (logits) std::memcpy(logits_.host<float>(), P.logits.data(), size_t(V_) * 4);
@@ -2502,13 +2510,13 @@ std::vector<Model::Bytes> Model::snap_state(int s, int k, bool make) {
     if (!L.attn) g += conv_bytes(L) + size_t(Hv_) * Dv_ * Dk_ * 4;
   const size_t rb = dl_.size() * 2 * size_t(ring_) * dKV_ * 128 * 4;
   if (make) {
-    if (P.gdn.empty()) P.gdn = q_->alloc(g);
-    if (rb && P.ring.empty()) P.ring = q_->alloc(rb);
+    reserve_snap(P);
     P.mask.resize(sh_on_ ? size_t(V_) : 0);
     P.logits.resize(size_t(V_));
     P.sh.win.resize(size_t(sh_W_));
+    P.saved = true;  // the caller writes the state read from the drive
   }
-  if (P.gdn.empty() || P.logits.size() != size_t(V_) || P.sh.win.size() != size_t(sh_W_))
+  if (!P.saved || P.logits.size() != size_t(V_) || P.sh.win.size() != size_t(sh_W_))
     fail("snap_state: the snapshot kept no logits");
   std::vector<Bytes> v{{P.gdn.host<uint8_t>(), g}};
   if (rb) v.push_back({P.ring.host<uint8_t>(), rb});
