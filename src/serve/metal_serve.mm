@@ -859,11 +859,11 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
   job->route = route;
   try {
     const json body = json::parse(hr.body);
-    job->req = responses ? parse_responses_request(body, false, true) : parse_request(body, chat, false);
+    // No vision tower on Metal: image parts are refused (400) before the text-only parser would drop them.
+    job->req = responses ? parse_responses_request(body, false, true, "Metal") : parse_request(body, chat, false, "Metal");
     Request& q = job->req;
     if (q.n != 1) throw std::invalid_argument("n > 1 is not supported on the Metal backend");
     if (q.logprobs) throw std::invalid_argument("logprobs are not supported on the Metal backend");
-    if (!q.image_urls.empty()) reject_backend_images("Metal");
     q.repetition = resolve_repetition(q, S.repetition);
     job->prompt = q.prompt_ids.empty() ? S.tok->encode(q.prompt_text) : q.prompt_ids;
     for (int t : job->prompt)
