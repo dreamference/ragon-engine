@@ -1056,6 +1056,12 @@ kernel void gemv_tc(device half* xh [[buffer(0)]], device const uchar* w [[buffe
 #pragma unroll
     for (uint ni = 0; ni < NI; ++ni) {
       const uint n = wn[ni];
+      if (F == 2) {  // FP8: the lane's 16 k are 16 bytes, exact in a half; the per-tensor scale is a.scale
+        const uint4 q8 = *(device const uint4*)(w + (ulong)n * a.K + k0 + 16 * c);
+#pragma unroll
+        for (uint b = 0; b < 16; ++b) v[ni][b] = half(e4m3((q8[b >> 2] >> (8 * (b & 3u))) & 0xFFu));
+        continue;
+      }
       const uint2 q = *(device const uint2*)(w + (ulong)n * (a.K / 2) + k0 / 2 + 8 * c);
       if (F == 0) {
         const float s = e4m3(sc[(ulong)n * (a.K / 16) + k0 / 16 + c]) * kFp4Unscale;
@@ -1126,6 +1132,8 @@ GEMV_TC_INST("gemv_tcg_q4", 1, 1, 1)
 
 GEMV_TC_INST("gemv_tc32_nvfp4", 0, 0, 2)
 GEMV_TC_INST("gemv_tc32_q4", 1, 0, 2)
+GEMV_TC_INST("gemv_tc_fp8", 2, 0, 1)
+GEMV_TC_INST("gemv_tc32_fp8", 2, 0, 2)
 // ---- The batched verify's GEMM on the tensor units (9..32 activation rows: several sessions' verify rows) -------
 // y[T][N] (=|+=) scale * x[T][K] W^T for T <= MR (16 or 32), the weights decoded in the kernel: a threadgroup owns 64
 // output columns; each step of 64 k it decodes the 64 x 64 weight tile into threadgroup memory (32-value blocks) and

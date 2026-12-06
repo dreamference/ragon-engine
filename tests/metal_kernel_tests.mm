@@ -586,14 +586,17 @@ float half_bits(uint16_t h) {
 // tree and chain verify of a token agree), and the sparse head's gathered columns equal the full GEMV's bit for bit.
 void test_gemv_tc(Queue& q) {
   for (const uint32_t K : {512u, 5120u})
-    for (int fmt = 0; fmt < 2; ++fmt) {
+    for (int fmt = 0; fmt < 3; ++fmt) {  // NVFP4, Q4, FP8
       const uint32_t N = 200;  // not a multiple of the 16-column tile
       std::uniform_int_distribution<int> byte(0, 255), sbyte(0x30, 0x38);
-      std::vector<uint8_t> w(size_t(N) * K / 2), sc(fmt == 0 ? size_t(N) * K / 16 : size_t(N) * (K / 64) * 4);
+      std::vector<uint8_t> w(fmt == 2 ? size_t(N) * K : size_t(N) * K / 2),
+          sc(fmt == 0 ? size_t(N) * K / 16 : fmt == 1 ? size_t(N) * (K / 64) * 4 : 16);
       for (uint8_t& b : w) b = uint8_t(byte(rng));
+      if (fmt == 2)
+        for (uint8_t& b : w) b = (b & 0x7Fu) == 0x7Fu ? uint8_t(b ^ 1u) : b;  // e4m3 has no 0x7F (NaN)
       if (fmt == 0) {
         for (uint8_t& b : sc) b = uint8_t(sbyte(rng));
-      } else {  // Q4: a half2 (scale, bias) per 64 values
+      } else if (fmt == 1) {  // Q4: a half2 (scale, bias) per 64 values
         const std::vector<float> f = randv(sc.size() / 2, 0.01f, 0.1f);
         for (size_t i = 0; i < f.size(); ++i) {
           const __fp16 h = __fp16(f[i]);
@@ -601,6 +604,10 @@ void test_gemv_tc(Queue& q) {
         }
       }
       auto weight = [&](uint32_t n, uint32_t k) -> double {
+        if (fmt == 2) {
+          const uint32_t b = w[size_t(n) * K + k];
+          return double(half_bits(uint16_t(((b & 0x7Fu) << 7) | ((b & 0x80u) << 8)))) * 256.0;
+        }
         if (fmt == 0) {
           const uint32_t nib = (w[(size_t(n) * K + k) / 2] >> (4 * (k & 1))) & 15u, sb = sc[(size_t(n) * K + k) / 16];
           const float v = half_bits(uint16_t(((nib & 7u) << 9) | ((nib & 8u) << 12))) * 16384.0f;
@@ -618,14 +625,14 @@ void test_gemv_tc(Queue& q) {
         const View xv = upload(q, x), y = q.alloc(size_t(T) * ncols * 4);
         id<MTLComputeCommandEncoder> e = q.encoder();
         const uint32_t pa[4] = {K, uint32_t(T), K, 0};
-        [e setComputePipelineState:q.pipe(fmt == 0 ? "x_half_t_nvfp4" : "x_half_t_q4")];
+        [e setComputePipelineState:q.pipe(fmt == 1 ? "x_half_t_q4" : "x_half_t_nvfp4")];
         bind(e, {xv, xt});
         [e setBytes:pa length:16 atIndex:2];
         [q.pre(e) dispatchThreads:MTLSizeMake(K, T > 16 ? 32 : 16, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         const GemvArgs a{ncols, K, K, ncols, uint32_t(T), 1.0f, 0, 0, 0};
-        const char* k = gather ? (fmt == 0 ? "gemv_tcg_nvfp4" : "gemv_tcg_q4") : (fmt == 0 ? "gemv_tc_nvfp4" : "gemv_tc_q4");
-        if (T > 16) k = fmt == 0 ? "gemv_tc32_nvfp4" : "gemv_tc32_q4";
-        [e setComputePipelineState:q.pipe(k)];
+        const std::string f = fmt == 0 ? "nvfp4" : fmt == 1 ? "q4" : "fp8";
+        const std::string k = (gather ? "gemv_tcg_" : T > 16 ? "gemv_tc32_" : "gemv_tc_") + f;
+        [e setComputePipelineState:q.pipe(k.c_str())];
         bind(e, {xt, wv, sv, y});
         bind_args(e, 4, a);
         if (gather) {
@@ -636,7 +643,7 @@ void test_gemv_tc(Queue& q) {
         q.sync();
         return std::vector<float>(y.host<float>(), y.host<float>() + size_t(T) * ncols);
       };
-      const std::string tag = std::string(fmt == 0 ? "nvfp4" : "q4") + " K=" + std::to_string(K);
+      const std::string tag = std::string(fmt == 0 ? "nvfp4" : fmt == 1 ? "q4" : "fp8") + " K=" + std::to_string(K);
       const std::vector<float> x16 = randv(size_t(16) * K);
       std::vector<float> y16;
       for (int T : {2, 9, 16}) {
@@ -666,6 +673,7 @@ void test_gemv_tc(Queue& q) {
         expect(same(solo.data(), y32.data() + size_t(first) * N, size_t(8) * N),
                "32-row GEMV equals solo lane " + std::to_string(first / 8) + ", " + tag);
       }
+      if (fmt == 2) continue;  // the sparse head's gathered GEMV has no FP8 weights
       const uint32_t cap = 64, nr = 50;  // the sparse head: 50 of 64 columns selected
       std::vector<uint32_t> gr(cap, 0), gn{nr};
       for (uint32_t j = 0; j < nr; ++j) gr[j] = N - 1 - 3 * j;

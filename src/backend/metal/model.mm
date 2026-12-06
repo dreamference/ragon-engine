@@ -682,7 +682,9 @@ void Model::gemv(const Lin& l, View x, View y, int T, int ldx, int ldy, bool add
     return;
   }
   const bool lane_batch = !lanes_.empty() || draft_lane_rows_ != 0;
-  const bool packed_tc = lane_batch && (l.fmt == Lin::kNvfp4 || l.fmt == Lin::kQ4) &&
+  // Lane batches route FP8 through the same shared-decode GEMV (its x layout is NVFP4's): verify 144 -> ~120 ms a
+  // four-lane round on the M5 Pro if FP8 gains what Q4 did; solo FP8 rows keep mmt, so only batched output changes.
+  const bool packed_tc = lane_batch && (l.fmt == Lin::kNvfp4 || l.fmt == Lin::kQ4 || l.fmt == Lin::kFp8) &&
                          l.K % 64 == 0 && size_t(l.K) * 64 <= xt_cap_ && T <= 32;
   if (!prefill_tail_ && !packed_tc && ((T > 8 && (!verify_ || !lanes_.empty() || T > 16) && T <= kMmtRows && l.fmt != Lin::kBf16) || (T >= 2 && T <= 8 && l.fmt == Lin::kFp8)) &&
       l.N % 64 == 0 && l.K % 64 == 0 && size_t(l.K) * 2 * kMmtRows <= xp8_cap_) {
@@ -723,8 +725,8 @@ void Model::gemv(const Lin& l, View x, View y, int T, int ldx, int ldy, bool add
     }
     return;
   }
-  const bool tc = (l.fmt == Lin::kNvfp4 || l.fmt == Lin::kQ4) && l.K % 64 == 0 &&
-                  size_t(l.K) * 32 <= xt_cap_;
+  const bool tc = packed_tc || ((l.fmt == Lin::kNvfp4 || l.fmt == Lin::kQ4) && l.K % 64 == 0 &&
+                                 size_t(l.K) * 32 <= xt_cap_);
   if (tc && T > 16 && !packed_tc) {
     // Pack each group after the previous dispatch has finished reading the shared buffer.
     for (int r = 0; r < T; r += 16) {
@@ -752,10 +754,9 @@ void Model::gemv(const Lin& l, View x, View y, int T, int ldx, int ldy, bool add
       xt_fmt_ = uint32_t(l.fmt);
     }
     GemvArgs a{l.N, l.K, uint32_t(ldx), uint32_t(ldy), uint32_t(T), l.scale, add ? 1u : 0u, eps_, 0};
-    const char* kernel = T > 16 ? (l.fmt == Lin::kQ4 ? "gemv_tc32_q4" : "gemv_tc32_nvfp4")
-                                : (l.fmt == Lin::kQ4 ? "gemv_tc_q4" : "gemv_tc_nvfp4");
-    [e setComputePipelineState:q_->pipe(kernel)];
-    bind(e, {xt_, l.w, l.sc, y});
+    const char* f = l.fmt == Lin::kQ4 ? "q4" : l.fmt == Lin::kFp8 ? "fp8" : "nvfp4";
+    [e setComputePipelineState:q_->pipe((std::string(T > 16 ? "gemv_tc32_" : "gemv_tc_") + f).c_str())];
+    bind(e, {xt_, l.w, l.fmt == Lin::kFp8 ? l.w : l.sc, y});
     bind_args(e, 4, a);
     [q_->pre(e) dispatchThreadgroups:MTLSizeMake((l.N + 15) / 16, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     return;
