@@ -1,4 +1,4 @@
-// The host's available and installed memory (serve/admission.hpp, host_available_mb and host_total_mb).
+// The host's available and installed memory (serve/host_memory.hpp, host_available_mb and host_total_mb).
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -7,7 +7,7 @@
 #include <unistd.h>
 #endif
 
-#include "serve/admission.hpp"
+#include "serve/host_memory.hpp"
 
 namespace ragon::serve {
 
