@@ -103,6 +103,6 @@ The floor and the stop rule are the GB10's, read the macOS way, and fixed before
 `bench/agentlong/mem_guard.sh` kills the server when available memory is below 8,192 MB, when the level is critical
 for 5 s, or when swap in use grows by more than 2,048 MB. The ballast locks its pages (on macOS a locked page is
 wired, as Metal's buffers are while the GPU runs) and fills them with a random pattern, which the compressor cannot
-shrink. P1's cases are a host reserve no machine has and 16 sessions of 262,144 tokens (16 x 15.5 GiB). P2 and P3
+shrink. P1's cases are a host reserve no machine has and 16 sessions of 262,144 tokens (16 x 16.2 GiB). P2 and P3
 use the GB10's settings. A run leaves steps out with `--steps` (for instance the pressure steps and the loads they
 compare with: `--steps L1,L2-8-cold,L2-16-warm,P1,P2+P4,P3`); the pass rule reports a step left out as not run.
