@@ -695,6 +695,22 @@ class MacMemory(unittest.TestCase):
         self.assertEqual((m["compressor_mb_peak"], m["swap_used_mb_peak"], m["swapouts"]), (3000, 512, 943))
         self.assertEqual((m["seconds_warning"], m["seconds_critical"], m["memory_pressure"]), (1.0, 0.5, "level peak 4"))
 
+    def test_entry_pressure_keeps_the_same_stop_floor(self):
+        target = 16384 - 2048
+        self.assertIsNone(b.check_target(target))
+        self.assertEqual(b.step_mb(target, target, 8192), 0)
+        # Condensed samples from the failed entry run. A 503 alone cannot pass the pressure step.
+        rows = [{"t": t, "mem_available_mb": available, "pressure": level, "pressure_level": level,
+                 "wired_mb": wired, "compressor_mb": compressor}
+                for t, available, level, wired, compressor in
+                [(0, 11796, 1, 51043, 213), (0.99, 5242, 2, 51042, 8065)]]
+        memory = g.memory_summary(rows)
+        recs = run(reps=1)
+        recs["P2"][0].update(memory=memory, mem_available_mb_min=memory["mem_available_mb_min"], guard_fired=True)
+        checks = failing(p.evaluate(recs, reps=1))
+        self.assertIn("P2#1 available memory never below 8192 MB", checks)
+        self.assertIn("P2#1 the memory guard never fired", checks)
+
     def test_ballast_maps_anonymous_memory_with_the_platform_flag(self):
         self.assertEqual(b.Chunks.MAP_PRIVATE_ANON, 0x1002 if hm.MAC else 0x22)
         self.assertEqual(len(b.PATTERN), 1 << 20)

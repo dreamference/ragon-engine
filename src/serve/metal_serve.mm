@@ -1332,7 +1332,13 @@ int main(int argc, char** argv, char** envp) {
       m.sparse_head_load(head_dir);
       std::fprintf(stderr, "metal serve: drafter %s, block %d\n", draft_dir.c_str(), spec_block);
     }
-    m.slots_init(sessions, snaps);
+    const bool reserve_snapshots = metal_entry_tier(memsize);
+    m.slots_init(sessions, snaps, reserve_snapshots);
+    if (reserve_snapshots && Queue::wire_refused_bytes) {
+      std::fprintf(stderr, "ragon-serve: refused to start: %zu bytes could not be locked for the entry plan\n",
+                   Queue::wire_refused_bytes);
+      return 3;
+    }
     if (!(m.slot_shape() == shape)) {  // the start's plan must be what was allocated
       std::fprintf(stderr, "metal serve: the memory plan's slot (%zu bytes) is not the slot allocated (%zu bytes)\n",
                    ragon::metal::slot_bytes(shape, max_ctx), m.slot_bytes());

@@ -82,11 +82,16 @@ int main() {
   };
   check(metal_default_context(64ull << 30) == 196608 && metal_default_context(96ull << 30) == 196608 &&
             metal_default_context(128ull << 30) == 262144, "release context on entry and full tiers");
-  check(metal_admit_reserve_mb(64ull << 30) == 12288 && metal_admit_reserve_mb(96ull << 30) == 18432 &&
+  check(metal_admit_reserve_mb(64ull << 30) == 16384 && metal_admit_reserve_mb(96ull << 30) == 18432 &&
             metal_admit_reserve_mb(128ull << 30) == 24576 && metal_admit_reserve_mb(256ull << 30) == 24576,
-        "proportional admission up to the full-tier reserve");
+        "entry admission floor and unchanged larger tiers");
+  check(metal_entry_tier(64ull << 30) && !metal_entry_tier(96ull << 30) && !metal_entry_tier(128ull << 30),
+        "reserve all snapshot pages before serving the entry tier");
+  const long entry_reserve = metal_admit_reserve_mb(64ull << 30);
+  check(!refuse_request(16383, entry_reserve).empty() && refuse_request(16384, entry_reserve).empty(),
+        "entry admission boundary at 16 GiB");
   check(default_plan(64, 61603).empty() && p.session_count == 1, "64 GiB: one full-context slot at recorded idle");
-  check(default_plan(64, 57460).empty() && !default_plan(64, 57459).empty(), "64 GiB: enforce the last partial MiB");
+  check(default_plan(64, 61556).empty() && !default_plan(64, 61555).empty(), "64 GiB: enforce the last partial MiB");
   check(default_plan(96, 92405).empty() && p.session_count == 2, "96 GiB: two full-context slots");
   check(default_plan(96, 77043).empty() && p.session_count == 1, "96 GiB under load: drop a slot, keep context");
   check(default_plan(128, 127139).empty() && p.session_count == 4 && p.sessions == 4 * p.per_session,
