@@ -106,6 +106,9 @@ The floor and the stop rule are the GB10's, read the macOS way, and fixed before
 for 5 s, or when swap in use grows by more than 2,048 MB. The Metal server locks its buffers and in-place weights
 (mlock): unlocked, macOS hands the slot pages a conversation has not reached yet to other processes. The ballast locks its pages (on macOS a locked page is
 wired, as Metal's buffers are while the GPU runs) and fills them with a random pattern, which the compressor cannot
-shrink. P1's cases are a host reserve no machine has and 16 sessions of 262,144 tokens (16 x 16.2 GiB). P2 and P3
-use the GB10's settings. A run leaves steps out with `--steps` (for instance the pressure steps and the loads they
+shrink. P1's cases are a host reserve no machine has and 16 sessions of 262,144 tokens (16 x 16.2 GiB). P2 refuses
+below 24,576 MB (ragon-serve's Metal default) with a ballast target of 22,528 MB, not the GB10's 12,288 and 10,240:
+macOS defends ~15 % of memory by swapping, and with the server's ~95 GB locked on 128 GB a ballast aiming at 10 GB
+swapped 58,888 pages and stalled at 19.7 GB, while at 22-23.6 GB it swapped 404 pages in 300 s. P3 uses the GB10's
+settings. A run leaves steps out with `--steps` (for instance the pressure steps and the loads they
 compare with: `--steps L1,L2-8-cold,L2-16-warm,P1,P2+P4,P3`); the pass rule reports a step left out as not run.
