@@ -81,3 +81,10 @@ target_link_libraries(ragon-metal-ane-plan-tests PRIVATE ragon_metal)
 add_executable(ragon-vision-input-tests tests/vision_input_tests.cpp)  # host only: the refusal of images (no vision tower)
 target_link_libraries(ragon-vision-input-tests PRIVATE ragon_api_host)
 add_test(NAME vision_input COMMAND ragon-vision-input-tests)
+
+# The serving gate's quick check (bench/gate/gate_test.py: the pass rule, the ballast's arithmetic, macOS's memory
+# readings), the same test the CUDA build runs; no GPU, no weights.
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+  add_test(NAME serving_gate COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/bench/gate/gate_test.py)
+endif()
