@@ -8,6 +8,7 @@
  "sparse_head": {"repo": "dreamference/qwen3.8-27b-sparse-head", "revision": "models-2026-11-01",
                  "local": "dflash2-scalesearch/sparse-head"},
  "served_model_name": "RadixArk/Qwen3.8-27B-NVFP4",
+ "loading_marker": "^metal(:| model| drafter)",
  "serve_args": ["--max-context", "262144", "--sessions", "4", "--chunk", "2048"],
  "p1_cases": {
   "host-reserve": {"--host-reserve-mb": "10000000"},
