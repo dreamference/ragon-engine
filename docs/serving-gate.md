@@ -50,7 +50,9 @@ Written down before each release's run, and the same for every release:
   that moves an output says why, and `tests/validate` holds its new references;
 - L1 and L2 throughput no lower than the previous release's median minus its spread;
 - L4 time to first token within the bar of the release plan;
-- P1-P4 as in the table, with no exception.
+- P1-P4 as in the table, with no exception;
+- during P2-P4 no freeze (two memory samples, taken every 0.5 s, never more than 30 s apart) and the server not
+  killed (by the guard or by the kernel).
 
 A failure blocks the release; the gate is not re-run until it passes.
 
@@ -84,3 +86,23 @@ recorded run. The settings the GB10 profile uses:
 
 The ballast (`bench/gate/ballast.py`) locks and writes anonymous memory until MemAvailable reaches its target, gives
 memory back within 1,024 MB of the floor, and frees everything when signalled or when the driver exits.
+
+## The Mac (Metal)
+
+`bench/gate/gate.sh --platform mac --build DIR --models DIR --out RUNDIR` with the profile `bench/gate/mac.json`: the
+128 GB recipe the Mac node starts (`--sessions 4 --max-context 262144 --chunk 2048`, the drafter and its sparse
+head), the model directories under `--models` by their `local` names (the Mac boxes keep no Hugging Face cache).
+Unified memory has no MemAvailable and no PSI; `bench/gate/hostmem.py` and ragon-serve's reader use one definition:
+
+- available memory: free + file-backed + purgeable pages (wired, compressed and anonymous pages are not available);
+  119,164 MB on an idle 128 GB M2 Ultra;
+- pressure: the kernel's level (`kern.memorystatus_vm_pressure_level`: 1 normal, 2 warning, 4 critical, where
+  jetsam kills); beside it the compressor's occupancy, swap in use and swap-outs, reported per step.
+
+The floor and the stop rule are the GB10's, read the macOS way, and fixed before the first Mac run:
+`bench/agentlong/mem_guard.sh` kills the server when available memory is below 8,192 MB, when the level is critical
+for 5 s, or when swap in use grows by more than 2,048 MB. The ballast locks its pages (on macOS a locked page is
+wired, as Metal's buffers are while the GPU runs) and fills them with a random pattern, which the compressor cannot
+shrink. P1's cases are a host reserve no machine has and 16 sessions of 262,144 tokens (16 x 15.5 GiB). P2 and P3
+use the GB10's settings. A run leaves steps out with `--steps` (for instance the pressure steps and the loads they
+compare with: `--steps L1,L2-8-cold,L2-16-warm,P1,P2+P4,P3`); the pass rule reports a step left out as not run.
