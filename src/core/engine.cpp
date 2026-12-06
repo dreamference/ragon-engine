@@ -2913,19 +2913,16 @@ std::vector<std::exception_ptr> Engine::prefill_joint(std::span<PrefillCursor* c
       rows += r;
       ++b;
     }
-    // Widen a batch only when its complete suffixes fit and its only interior cut is the
-    // same soft branch checkpoint. Keep the ordinary chunk plan for mixed batches.
+    // Widen a batch only when its complete suffixes fit and share one branch point (joint_shared_suffix: chunk
+    // bounds inside a suffix do not cut it). Keep the ordinary chunk plan for mixed batches. With in-pass checkpoints
+    // the bounds are chunk multiples only.
     auto shares_branch = [&](const PrefillCursor& cur) {
       const auto& first = *curs[a];
       const int pos = first.branch_at;
       const int end = static_cast<int>(cur.prompt.size());
-      if (pos <= cur.next || pos >= end || cur.next != first.next || cur.branch_at != pos ||
-          sessions_[cur.session].scope != sessions_[first.session].scope ||
-          !std::binary_search(cur.soft.begin(), cur.soft.end(), pos)) return false;
-      auto bound = std::upper_bound(cur.bounds.begin(), cur.bounds.end(), cur.next);
-      auto soft = std::upper_bound(cur.soft.begin(), cur.soft.end(), cur.next);
-      return (bound == cur.bounds.end() || *bound >= end) && *soft == pos &&
-             (std::next(soft) == cur.soft.end() || *std::next(soft) >= end) &&
+      return inpass_ && cur.next == first.next && cur.branch_at == pos &&
+             sessions_[cur.session].scope == sessions_[first.session].scope &&
+             joint_shared_suffix(cur.next, end, pos, cur.bounds, cur.soft) &&
              std::equal(cur.prompt.begin(), cur.prompt.begin() + pos, first.prompt.begin());
     };
     bool shared = b - a > 1;
