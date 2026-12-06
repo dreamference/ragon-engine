@@ -61,6 +61,9 @@ struct Lin {
   // layer-major prefill: the half weight already sits at wlay_ + dq_off (dequantized once for all chunks)
   bool dq_ready = false;
   size_t dq_off = 0;
+  // RAGON_METAL_TP=1: a second copy of the weights on 64-row plane tiles, read by the lane batches' gemv_tp
+  View tp_w, tp_sc;
+  uint32_t tp_N = 0, tp_K = 0;  // the shape packed: a copy of the Lin cut to a slice (ANE split) falls back to gemv_tc
 };
 
 struct Layer {
@@ -411,7 +414,8 @@ class Model {
   int attn_flash_ = 2;  // prefill attention (RAGON_METAL_ATTN_FLASH): 0 = S/P matmuls; 2 = flash2 (softmax in registers);
                         // 4, 8, 128, 192 = the first flash kernel
   View kdq_, vdq_;    // int8 KV: bfloat scratch of one layer's cache for the prefill matmuls
-  void to_q4(Lin& l);  // the Mac-native 4-bit projection option (RAGON_METAL_PROJ=q4)
+  void to_q4(Lin& l);
+  void to_tp(Lin& l);  // RAGON_METAL_TP=1: the plane-tile copy of an NVFP4 or FP8 projection (gemv_tp)  // the Mac-native 4-bit projection option (RAGON_METAL_PROJ=q4)
   int attn_nch_ = 16, attn_chunk_min_ = 64;  // fused decode attention: max key chunks, min keys a chunk
   int prof_ = 0;
   size_t wdq_cap_ = 0;

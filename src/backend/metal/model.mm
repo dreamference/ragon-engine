@@ -346,6 +346,14 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk, bool 
       fail(std::string("RAGON_METAL_PROJ: unknown value ") + pj + " (fp8 or q4)");
     }
   }
+  // RAGON_METAL_TP=1: the lane batches read NVFP4 and FP8 projections from 64-row plane tiles (gemv_tp: the same
+  // arithmetic as gemv_tc, so the same output); a second copy of each, so a measurement option for now.
+  if (const char* tp = std::getenv("RAGON_METAL_TP"); tp && std::string(tp) == "1") {
+    for (Layer& Ly : layers_)
+      for (Lin* l : {&Ly.qkv, &Ly.z, &Ly.a, &Ly.b, &Ly.out, &Ly.q, &Ly.k, &Ly.v, &Ly.o, &Ly.gate, &Ly.up, &Ly.down})
+        to_tp(*l);
+    q.sync();
+  }
 
   // A prompt's last chunk may run up to Ct_ rows (the chunk plus an eighth): a tail of 64 rows or more joins the chunk
   // before it instead of running as a chunk of its own (prefill(); 0.08 s off a 2148-token prompt on an M5 Pro).
@@ -570,6 +578,27 @@ void Model::to_q4(Lin& l) {
   l.sc = sb;  // l.scale (the per-tensor FP8 scale) stays
 }
 
+// The lane batches' copy of an NVFP4/FP8 projection in plane tiles (gemv_tpc / gemv_tpmc32 read it). Adapted from
+// Splash (github.com/incoai/splash) at 63603d4, Apache-2.0 (third_party/splash/LICENSE); changed: the layout only,
+// packed on the GPU from our row-major weights at load (kernels.metal, "Plane tiles"). N and K multiples of 64.
+void Model::to_tp(Lin& l) {
+  if ((l.fmt != Lin::kNvfp4 && l.fmt != Lin::kFp8) || l.N == 0 || l.N % 64 || l.K % 64 || l.ldw) return;
+  const bool fp8 = l.fmt == Lin::kFp8;
+  l.tp_w = q_->alloc(fp8 ? size_t(l.N) * l.K : size_t(l.N) * l.K / 2);
+  if (!fp8) l.tp_sc = q_->alloc(size_t(l.N) * l.K / 16);
+  const uint32_t nk[2] = {l.N, l.K};
+  id<MTLComputeCommandEncoder> e = q_->encoder();
+  [e setComputePipelineState:q_->pipe(fp8 ? "tp_pack_fp8" : "tp_pack_fp4")];
+  if (fp8)
+    bind(e, {l.w, l.tp_w});
+  else
+    bind(e, {l.w, l.sc, l.tp_w, l.tp_sc});
+  [e setBytes:nk length:8 atIndex:fp8 ? 2 : 4];
+  l.tp_N = l.N;
+  l.tp_K = l.K;
+  [q_->pre(e) dispatchThreads:MTLSizeMake(l.K / (fp8 ? 16 : 32), l.N, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+}
+
 void Model::reset() {
   q_->sync();  // a commit still running may write the states the host clears here
   for (Layer& L : layers_) {
@@ -755,7 +784,19 @@ void Model::gemv(const Lin& l, View x, View y, int T, int ldx, int ldy, bool add
     }
     GemvArgs a{l.N, l.K, uint32_t(ldx), uint32_t(ldy), uint32_t(T), l.scale, add ? 1u : 0u, eps_, 0};
     const char* f = l.fmt == Lin::kQ4 ? "q4" : l.fmt == Lin::kFp8 ? "fp8" : "nvfp4";
-    [e setComputePipelineState:q_->pipe((std::string(T > 16 ? "gemv_tc32_" : "gemv_tc_") + f).c_str())];
+    // RAGON_METAL_TP=1: the plane-tile copy (gemv_tp, same output), only for the whole tensor it was packed from
+    const bool tp = l.tp_w.buf != nil && l.tp_N == l.N && l.tp_K == l.K && l.ldw == 0;
+    const View& w = tp ? l.tp_w : l.w;
+    if (tp) {  // plane tiles, 32 columns a simdgroup: 0.68-0.81x gemv_tc32's time at 32 rows, same output bit for bit
+      const std::string kn = std::string(T > 16 ? "gemv_tpmc32_" : "gemv_tpc_") + f;
+      [e setComputePipelineState:q_->pipe(kn.c_str())];
+      bind(e, {xt_, w, l.fmt == Lin::kFp8 ? w : l.tp_sc, y});
+      bind_args(e, 4, a);
+      [q_->pre(e) dispatchThreadgroups:MTLSizeMake(l.N / 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      return;
+    }
+    const std::string kn = std::string(T > 16 ? "gemv_tc32_" : "gemv_tc_") + f;
+    [e setComputePipelineState:q_->pipe(kn.c_str())];
     bind(e, {xt_, l.w, l.fmt == Lin::kFp8 ? l.w : l.sc, y});
     bind_args(e, 4, a);
     [q_->pre(e) dispatchThreadgroups:MTLSizeMake((l.N + 15) / 16, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -1771,6 +1812,11 @@ void Model::draft_load(const std::string& dir) {
     L.kc = q_->alloc(size_t(ring_) * kvw * 4);
     L.vc = q_->alloc(size_t(ring_) * kvw * 4);
     dl_.push_back(L);
+  }
+  if (const char* tp = std::getenv("RAGON_METAL_TP"); tp && std::string(tp) == "1") {
+    for (DraftLayer& L : dl_)
+      for (Lin* l : {&L.q, &L.k, &L.v, &L.o, &L.gate, &L.up, &L.down}) to_tp(*l);
+    q_->sync();
   }
   // the layer buffers hold every lane of a batched draft (draft_layers: vrows_ rows), the head's one lane
   const size_t B = size_t(vmax_), H = size_t(dH_), BL = size_t(std::max(vrows_, vmax_));
