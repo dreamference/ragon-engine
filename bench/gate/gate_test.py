@@ -15,6 +15,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import ballast as b  # noqa: E402
 import gate as g  # noqa: E402
+import hostmem as hm  # noqa: E402
 import passrule as p  # noqa: E402
 
 sys.path.insert(0, str(g.AGENTLONG))
@@ -53,11 +54,12 @@ def run(reps=3):
         recs["P2"].append({"done": True, "rep": rep, "server": {"sparse_head": True},
                            "probe": {"status": 503, "code": "host_memory_low", "retry_after": "5"},
                            "outputs": some, "refused": 8, "other_errors": [], "health_checks": 100,
-                           "health_failures": 0, "guard_fired": False, "mem_available_mb_min": 9900})
+                           "health_failures": 0, "guard_fired": False, "mem_available_mb_min": 9900,
+                           "memory": {"longest_gap_s": 0.6}})
         recs["P3"].append({"done": True, "rep": rep, "server": {"sparse_head": True}, "outputs": outputs(),
-                           "errors": 0, "evictions": 12})
+                           "errors": 0, "evictions": 12, "memory": {"longest_gap_s": 0.5}})
         recs["P4"].append({"done": True, "rep": rep, "server": {"sparse_head": True}, "admitted_after_s": 0.6,
-                           "metrics": {"stream_decode_tps_mean": 30.2}})
+                           "metrics": {"stream_decode_tps_mean": 30.2}, "memory": {"longest_gap_s": 0.5}})
     return recs
 
 
@@ -152,7 +154,7 @@ class PassRule(unittest.TestCase):
                  ({"other_errors": ["t09#0: HTTP 500"]}, "P2#2 every request finished or was refused with host_memory_low"),
                  ({"health_failures": 1}, "P2#2 /health answered throughout"),
                  ({"guard_fired": True}, "P2#2 the memory guard never fired"),
-                 ({"mem_available_mb_min": 8000}, "P2#2 MemAvailable never below 8192 MB")]
+                 ({"mem_available_mb_min": 8000}, "P2#2 available memory never below 8192 MB")]
         for change, name in cases:
             r = run()
             r["P2"][1].update(change)
@@ -612,6 +614,90 @@ class MakeRoom(unittest.TestCase):
         self.assertEqual(room["after"]["mem_free_mb"], 110100)
         self.assertEqual((labels, sampler.label), (["room"], "P2#1"))
 
+
+class PressureSafety(unittest.TestCase):
+    """The checks the Mac port added for every platform: no freeze, the server not killed, steps left out."""
+
+    def test_a_gap_over_30_s_between_samples_is_a_freeze(self):
+        r = run()
+        r["P2"][1]["memory"]["longest_gap_s"] = 31.0
+        self.assertEqual(failing(p.evaluate(r)), ["P2#2 no freeze (memory samples at most 30 s apart)"])
+
+    def test_a_server_killed_during_a_step_fails_and_says_by_whom(self):
+        r = run()
+        r["P3"][0]["server"].update(alive=False, exit=-9, guard_fired=False)
+        cs = p.evaluate(r)
+        self.assertEqual(failing(cs), ["P3#1 the server was not killed"])
+        self.assertIn("killed by the kernel", next(c["detail"] for c in cs if c["name"] == "P3#1 the server was not killed"))
+
+    def test_steps_left_out_are_not_run_not_failed(self):
+        r = run()
+        for st in ("L3", "L4", "L2-4-cold", "L2-4-warm", "L2-8-warm", "L2-16-cold"):
+            r[st] = []
+        cs = p.evaluate(r, steps=["L1", "L2-8-cold", "L2-16-warm", "P1", "P2", "P4", "P3"])
+        self.assertEqual(failing(cs), [])
+        self.assertIsNone(next(c["ok"] for c in cs if c["name"] == "L3 ran 3 times"))
+        # a planned step that did not run still fails
+        r["P3"] = []
+        self.assertIn("P3 ran 3 times", failing(p.evaluate(r, steps=["P3"])))
+
+
+VM_STAT = """Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                                  5347384.
+Pages active:                                1258529.
+Pages inactive:                              1317678.
+Pages speculative:                            261168.
+Pages wired down:                             150086.
+Pages purgeable:                               19770.
+"Translation faults":                      235186933.
+File-backed pages:                           2259387.
+Anonymous pages:                              577988.
+Pages occupied by compressor:                   1000.
+Swapouts:                                         7.
+"""
+
+
+class MacMemory(unittest.TestCase):
+    def test_available_is_free_plus_file_backed_plus_purgeable(self):
+        vm = hm.parse_vm_stat(VM_STAT)
+        self.assertEqual(vm["page_size"], 16384)
+        self.assertEqual((vm["free"], vm["file_backed"], vm["purgeable"]), (5347384, 2259387, 19770))
+        self.assertEqual(hm.mac_available_mb(vm), (5347384 + 2259387 + 19770) * 16384 // (1 << 20))   # 119,164 MB
+        self.assertEqual((vm["compressor"], vm["swapouts"]), (1000, 7))
+
+    def test_swapusage(self):
+        self.assertEqual(hm.parse_swapusage("total = 2048.00M  used = 1024.50M  free = 1023.50M  (encrypted)"), 1024)
+        self.assertEqual(hm.parse_swapusage("total = 4.00G  used = 1.50G  free = 2.50G"), 1536)
+        self.assertIsNone(hm.parse_swapusage(""))
+
+    def test_memory_summary_on_mac_samples(self):
+        rows = [{"t": 0.0, "mem_available_mb": 20000, "pressure": 1, "pressure_level": 1, "compressor_mb": 0,
+                 "wired_mb": 9000, "swap_used_mb": 0, "swapouts": 7},
+                {"t": 0.5, "mem_available_mb": 9000, "pressure": 2, "pressure_level": 2, "compressor_mb": 3000,
+                 "wired_mb": 60000, "swap_used_mb": 512, "swapouts": 900},
+                {"t": 40.5, "mem_available_mb": 12000, "pressure": 4, "pressure_level": 4, "compressor_mb": 100,
+                 "wired_mb": 9000, "swap_used_mb": 256, "swapouts": 950}]
+        m = g.memory_summary(rows)
+        self.assertEqual((m["mem_available_mb_min"], m["pressure_peak"], m["longest_gap_s"]), (9000, 4, 40.0))
+        self.assertEqual((m["compressor_mb_peak"], m["swap_used_mb_peak"], m["swapouts"]), (3000, 512, 943))
+        self.assertEqual((m["seconds_warning"], m["seconds_critical"], m["memory_pressure"]), (1.0, 0.5, "level peak 4"))
+
+    def test_ballast_maps_anonymous_memory_with_the_platform_flag(self):
+        self.assertEqual(b.Chunks.MAP_PRIVATE_ANON, 0x1002 if hm.MAC else 0x22)
+        self.assertEqual(len(b.PATTERN), 1 << 20)
+
+    def test_profile_model_directories_under_models(self):
+        files = {"repo": "a/b", "revision": "r1", "local": "b-dir"}
+        self.assertEqual(str(g.snapshot(files, "/m")), "/m/b-dir")
+        self.assertTrue(str(g.snapshot(files)).endswith("models--a--b/snapshots/r1"))
+
+    def test_mac_profile_is_production_recipe(self):
+        pr = json.load(open(os.path.join(HERE, "mac.json")))
+        a = pr["serve_args"]
+        self.assertEqual(a[a.index("--sessions") + 1], "4")
+        self.assertEqual(a[a.index("--max-context") + 1], "262144")
+        self.assertEqual(b.check_target(pr["p2"]["target_mb"]), None)
+        self.assertGreater(int(pr["p2"]["server_flags"]["--admit-reserve-mb"]), pr["p2"]["target_mb"])
 
 if __name__ == "__main__":
     unittest.main()
