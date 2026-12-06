@@ -51,7 +51,7 @@ LAYERS: dict[str, tuple[str, ...]] = {
         "src/core/kv_pool.hpp", "src/core/kv_pool.cpp", "src/core/prefix_kv.hpp", "src/core/prefix_kv.cpp",
         # The scheduler's policies live beside the server but decide scheduling and memory.
         "src/serve/admission.hpp", "src/serve/floor.hpp", "src/serve/kv_policy.hpp", "src/serve/pairing.hpp",
-        "src/serve/step_trace.hpp",
+        "src/serve/step_trace.hpp", "src/serve/host_memory.hpp",
         # Where a joint prefill chunk ends and where a request starts (a resumed session or a fresh one).
         "src/core/joint_cut.hpp", "src/core/session_start.hpp", "src/core/checkpoint_plan.hpp",
     ),
