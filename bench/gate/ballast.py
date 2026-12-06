@@ -116,6 +116,7 @@ def main(argv=None):
     ap.add_argument("--floor-mb", type=int, default=FLOOR_MB)
     ap.add_argument("--cap-mb", type=int, default=96 * 1024)
     ap.add_argument("--max-seconds", type=float, default=1800)
+    ap.add_argument("--chunk-mb", type=int, default=CHUNK_MB)
     ap.add_argument("--log")
     a = ap.parse_args(argv)
     why = check_target(a.target_mb, a.floor_mb)
@@ -136,7 +137,7 @@ def main(argv=None):
     try:
         while not stop and time.time() - t0 < a.max_seconds and os.getppid() == parent:
             avail = hostmem.available_mb()
-            d = step_mb(avail, a.target_mb, ch.mb(), a.floor_mb, a.cap_mb)
+            d = step_mb(avail, a.target_mb, ch.mb(), a.floor_mb, a.cap_mb, a.chunk_mb)
             if d > 0 and not ch.add(d):
                 d = 0
             elif d < 0:
