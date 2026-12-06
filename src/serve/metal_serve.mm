@@ -414,7 +414,11 @@ class Engine {
           mid = i;
           break;
         }
-    if (reuse) {
+    // A new prompt that fits one chunk reads like a new turn: one forward, the header snapshot taken inside it (a
+    // 47-token chat prompt was a forward to the header and another for its 9 rows: 0.19 s a prompt on the M5 Max);
+    // a longer one prefills chunk by chunk (layer-major) up to the header.
+    if (reuse || P <= chunk_) {
+      if (!reuse) m_.reset();
       feed(ids.data(), int(reuse), P, mid);
     } else {
       m_.reset();
@@ -507,6 +511,44 @@ class Engine {
       // committed, so fed_ holds exactly the rows the model has taken.
       uint32_t buf[16];
       bool more = accept(t);
+      if (batch_ && more && int(fed_.size()) + spec_block_ <= max_ctx_) {
+        // Decode rounds: this request's step joins the steps of the other decoding requests in one verify forward
+        // (Model::spec_batch); the worker holds the model only through its round's leader.
+        Seat seat(*this, ts);
+        Post p;
+        while (more && int(fed_.size()) + spec_block_ <= max_ctx_) {
+          p = Post{};
+          p.lane.slot = ts;
+          p.lane.pos = int(fed_.size());
+          p.lane.B = spec_block_;
+          p.lane.anchor = uint32_t(t);
+          p.lane.smp = sampled;
+          const int n = round_post(p);
+          if (n < 0) {
+            round_finish(p, -1);
+            fed_.clear();
+            throw ragon::NonFiniteLogits();
+          }
+          const uint32_t anchor = uint32_t(t);
+          int k = n;
+          try {
+            for (int i = 0; i < n && more; ++i) {
+              t = int(p.lane.out[i]);
+              more = accept(t);
+              if (!more) k = i + 1;
+            }
+          } catch (...) {
+            round_finish(p, -1);
+            throw;
+          }
+          round_finish(p, k);
+          ++spec_steps;
+          spec_tokens += k;
+          fed_.push_back(anchor);
+          for (int i = 0; i + 1 < k; ++i) fed_.push_back(p.lane.out[i]);
+          ++steps;
+        }
+      }
       while (more) {
         yield(ts);  // between steps the slot is whole (spec_commit has run): another request may take a step
         const int pos = int(fed_.size());
@@ -642,9 +684,9 @@ class Engine {
   Specials sp_;
   int max_ctx_, chunk_, spec_block_;
   std::vector<int> stop_ids_, banned_;
-  // ids[from, to) into the model at their positions, chunk_ tokens a forward: a new turn's 9..63 rows are one
-  // forward (the model runs its 8-row GEMV over each group of 8 rows in it). at (from < at < to): a snapshot of the
-  // state at position at, taken inside the forward that crosses it.
+  // ids[from, to) into the model at their positions, chunk_ tokens a forward (9..128 rows go through mmt, the weights
+  // decoded once for all rows: a 40-row turn is one 0.2 s forward on the M5 Pro, not five 8-row ones).
+  // Take an interior header snapshot in the forward that crosses it.
   // A feed of 64 rows or more lets a waiting request take a step once it has held the model kFeedHold seconds (a
   // fork's short instruction runs to its first token at once).
   void feed(const uint32_t* ids, int from, int to, int at = 0) {
@@ -689,6 +731,147 @@ class Engine {
     cs_ = ts;
     m_.use_slot(ts);
   }
+  // Decode rounds (eng-splash-gap-parallel; the policy follows internals.md "Prefill and decode scheduling",
+  // re-implemented): every decoding request posts its next speculative step (slot, anchor, position) on the board.
+  // A round starts when every decoder has posted, the posted rows fill the verify buffers, or kGather has passed
+  // since the last round ended; its leader takes the model, drafts every lane and verifies all their rows in one
+  // forward (projections and MLP once over all rows, attention and GDN per lane in its own slot). Each worker then
+  // runs its own accept loop and reports how many rows it keeps; the last to report commits every lane and gives the
+  // model back, so no other forward runs between a round's verify and its commits (they read the verify buffers).
+  // A prefill holding the model passes it on after kFeedHold when a round waits (feed), which bounds the decode gap.
+  struct Post {
+    Model::SpecLane lane;  // slot, pos, B, anchor, smp; the round fills n and out
+    int k = 0;             // rows the worker keeps; -1: drop the step
+    int state = 0;         // 0 posted, 1 verified, 2 kept rows reported, 3 committed or failed
+    std::string err;
+  };
+  // A decoding worker's seat at the rounds: it gives up the model on sitting down and takes it back on leaving.
+  struct Seat {
+    Engine& e;
+    int ts;
+    Seat(Engine& en, int s) : e(en), ts(s) {
+      {
+        std::lock_guard<std::mutex> l(e.bm_);
+        ++e.ndec_;
+      }
+      e.give();
+    }
+    ~Seat() {
+      {
+        std::lock_guard<std::mutex> l(e.bm_);
+        --e.ndec_;
+      }
+      e.bcv_.notify_all();
+      e.take();
+      e.cs_ = ts;
+      e.m_.use_slot(ts);
+    }
+  };
+  bool round_ready(std::chrono::steady_clock::time_point deadline) const {
+    if (round_ || board_.empty()) return false;
+    int rows = 0;
+    for (const Post* q : board_) rows += q->lane.B;
+    return int(board_.size()) >= ndec_ || rows + spec_block_ > m_.verify_rows() ||
+           std::chrono::steady_clock::now() >= deadline;
+  }
+  // Posts p and returns its step's n once a round has verified it (the ids in p.lane.out); throws if the round failed.
+  int round_post(Post& p) {
+    std::unique_lock<std::mutex> l(bm_);
+    board_.push_back(&p);
+    bcv_.notify_all();
+    for (;;) {
+      if (p.state >= 1) break;
+      const auto deadline = std::max(std::chrono::steady_clock::now(), gather_until_);
+      if (round_ready(gather_until_)) {
+        lead(l);
+        continue;
+      }
+      if (round_)
+        bcv_.wait(l);
+      else
+        bcv_.wait_until(l, deadline);
+    }
+    if (p.state == 3) throw std::runtime_error(p.err);
+    return p.lane.n;
+  }
+  // Runs one round over the oldest posts that fit the verify rows. Called with bm_ held; returns with it held.
+  void lead(std::unique_lock<std::mutex>& l) {
+    round_ = true;
+    int rows = 0;
+    std::vector<Post*>& run = cur_;
+    run.clear();
+    while (!board_.empty() && rows + board_.front()->lane.B <= m_.verify_rows()) {
+      rows += board_.front()->lane.B;
+      run.push_back(board_.front());
+      board_.pop_front();
+    }
+    l.unlock();
+    take();
+    std::vector<Model::SpecLane> ln;
+    for (Post* q : run) ln.push_back(q->lane);
+    std::string err;
+    try {
+      m_.spec_batch(ln.data(), int(ln.size()), banned_);
+    } catch (const std::exception& e) {
+      err = e.what();
+      for (const Model::SpecLane& x : ln) m_.spec_lane_drop(x.slot);
+    }
+    if (!err.empty()) give();
+    l.lock();
+    for (size_t i = 0; i < run.size(); ++i) {
+      run[i]->lane = ln[i];
+      run[i]->state = err.empty() ? 1 : 3;
+      run[i]->err = err;
+    }
+    if (!err.empty()) end_round();
+    bcv_.notify_all();
+  }
+  void end_round() {
+    cur_.clear();
+    round_ = false;
+    gather_until_ = std::chrono::steady_clock::now() + kGather;
+  }
+  // The worker keeps k rows of its verified step (-1: none); the last worker of the round to report commits every
+  // lane and gives the model back. Throws if p's commit failed.
+  void round_finish(Post& p, int k) {
+    std::unique_lock<std::mutex> l(bm_);
+    p.k = k;
+    p.state = 2;
+    bool last = true;
+    for (const Post* q : cur_) last = last && q->state >= 2;
+    if (last) {
+      std::vector<Post*> run = cur_;
+      l.unlock();
+      for (Post* q : run) {
+        try {
+          if (q->lane.n > 0 && q->k > 0)
+            m_.spec_lane_commit(q->lane.slot, q->k);
+          else
+            m_.spec_lane_drop(q->lane.slot);
+        } catch (const std::exception& e) {
+          q->err = e.what();
+          m_.spec_lane_drop(q->lane.slot);
+        }
+      }
+      give();
+      l.lock();
+      for (Post* q : run) q->state = 3;
+      end_round();
+      bcv_.notify_all();
+    } else {
+      bcv_.wait(l, [&] { return p.state == 3; });
+    }
+    if (!p.err.empty() && k >= 0) throw std::runtime_error(p.err);
+  }
+  static constexpr std::chrono::milliseconds kGather{3};
+  std::mutex bm_;
+  std::condition_variable bcv_;
+  std::deque<Post*> board_;
+  std::vector<Post*> cur_;  // the running round's posts
+  int ndec_ = 0;            // workers seated at the rounds
+  bool round_ = false;
+  std::chrono::steady_clock::time_point gather_until_{};
+  const bool batch_ = std::getenv("RAGON_METAL_BATCH") && std::atoi(std::getenv("RAGON_METAL_BATCH")) != 0;
   std::mutex tm_;
   std::condition_variable tcv_;
   std::deque<long> turns_;
@@ -1321,6 +1504,8 @@ int main(int argc, char** argv, char** envp) {
       std::perror("bind/listen");
       return 1;
     }
+    std::fprintf(stderr, "metal serve: batched verify %s (RAGON_METAL_BATCH)\n",
+                 std::getenv("RAGON_METAL_BATCH") && std::atoi(std::getenv("RAGON_METAL_BATCH")) ? "on" : "off");
     std::fprintf(stderr, "metal serve: listening on %s:%d\n", host.c_str(), port);
     std::fflush(stderr);
     for (;;) {

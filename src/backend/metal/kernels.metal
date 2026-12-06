@@ -1109,6 +1109,142 @@ GEMV_TC_INST("gemv_tc_nvfp4", 0, 0)
 GEMV_TC_INST("gemv_tc_q4", 1, 0)
 GEMV_TC_INST("gemv_tcg_nvfp4", 0, 1)
 GEMV_TC_INST("gemv_tcg_q4", 1, 1)
+// ---- The batched verify's GEMM on the tensor units (9..32 activation rows: several sessions' verify rows) -------
+// y[T][N] (=|+=) scale * x[T][K] W^T for T <= MR (16 or 32), the weights decoded in the kernel: a threadgroup owns 64
+// output columns; each step of 64 k it decodes the 64 x 64 weight tile into threadgroup memory (32-value blocks) and
+// runs one MR x 64 x 64 multiply-accumulate on the tensor units (x from xh, half [MR][K], rows >= T zero) into an
+// f32 accumulator that lives across the K loop. The next step's weight words are loaded before the multiply, so their
+// latency hides behind it. Weights are read once for all rows (4.5 bits a value for NVFP4), and row m's sums depend
+// on row m of x only, so a session's rows give the same bits whatever the other rows hold. F 0: NVFP4, 1: Q4, 2: FP8
+// (the formats of the projections). The grid's y splits K: threadgroup row s sums K / ny of it and writes
+// y + s * rows * ldy (mmt_sum adds the splits); a split of 4 keeps enough loads in flight to read the down
+// projection's 5120 columns in 240 us instead of 500 on the M5 Max.
+struct Blk32 {
+  uint4 a, b;  // the block's weight words (b: FP8's second half)
+  uint s;      // NVFP4: two e4m3 scales; Q4: the half2 (scale, bias)
+};
+template <uint F>
+inline Blk32 load32(device const uchar* w, device const uchar* sc, ulong i) {
+  Blk32 k;
+  if (F == 2) {
+    device const uint4* p = (device const uint4*)(w + i * 32);
+    k.a = p[0];
+    k.b = p[1];
+    k.s = 0;
+  } else {
+    k.a = ((device const uint4*)w)[i];
+    k.b = uint4(0);
+    k.s = F == 0 ? uint(((device const ushort*)sc)[i]) : ((device const uint*)sc)[i >> 1];
+  }
+  return k;
+}
+template <uint F>
+inline void put32(Blk32 k, threadgroup half2* o) {
+  if (F == 2) {
+    for (uint h = 0; h < 2; ++h) {
+      const uint4 q = h ? k.b : k.a;
+      for (uint j = 0; j < 4; ++j) {
+        o[h * 8 + 2 * j] = half2(fp8x2(q[j]) * kFp8Unscale);
+        o[h * 8 + 2 * j + 1] = half2(fp8x2(q[j] >> 16) * kFp8Unscale);
+      }
+    }
+  } else if (F == 0) {
+    const float s0 = e4m3(k.s & 0xFFu) * kFp4Unscale, s1 = e4m3(k.s >> 8) * kFp4Unscale;
+    for (uint j = 0; j < 4; ++j)
+      for (uint b = 0; b < 4; ++b) o[j * 4 + b] = half2(fp4x2(k.a[j] >> (8 * b)) * (j < 2 ? s0 : s1));
+  } else {
+    const float2 cb = float2(as_type<half2>(k.s));
+    for (uint j = 0; j < 4; ++j)
+      for (uint b = 0; b < 4; ++b) o[j * 4 + b] = half2(float2(q4x2(k.a[j], b)) * cb.x + cb.y);
+  }
+}
+
+// this thread's blocks of the BN x BK tile at k0: block b = tid + p NT is row b / (BK / 32), 32 values (b % (BK / 32))
+template <uint F, uint BK, uint NB, uint NT, uint PT>
+inline void fetch32(thread Blk32* nx, device const uchar* w, device const uchar* sc, uint tid, uint n0, uint N, uint kb,
+                    uint k0) {
+#pragma unroll
+  for (uint p = 0; p < PT; ++p) {
+    const uint b = tid + p * NT;
+    if (b < NB) nx[p] = load32<F>(w, sc, (ulong)min(n0 + b / (BK / 32), N - 1) * kb + k0 / 32 + b % (BK / 32));
+  }
+}
+
+template <uint F, uint MR>
+kernel void mmt(device const half* xh [[buffer(0)]], device const uchar* w [[buffer(1)]],
+                device const uchar* sc [[buffer(2)]], device float* y [[buffer(3)]],
+                constant GemvArgs& a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+                uint2 ng [[threadgroups_per_grid]], uint tid [[thread_index_in_threadgroup]]) {
+  constexpr uint BN = 64, BK = 64, NT = 128, NB = BN * BK / 32, PT = NB / NT;  // blocks a tile, blocks a thread
+  threadgroup half ws[BN * BK];
+  threadgroup half xs[MR * BK];
+  const uint n0 = tg.x * BN, kb = a.K / 32, kl = a.K / ng.y, kbeg = tg.y * kl;
+  y += (ulong)tg.y * a.rows * a.ldy;
+  auto tX = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(xs, dextents<int32_t, 2>(BK, MR),
+                                                                          array<int32_t, 2>{1, int(BK)});
+  auto tW = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(ws, dextents<int32_t, 2>(BK, BN),
+                                                                          array<int32_t, 2>{1, int(BK)});
+  constexpr auto d = matmul2d_descriptor(MR, BN, BK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<d, execution_simdgroups<4>> op;
+  auto cY = op.template get_destination_cooperative_tensor<decltype(tX), decltype(tW), float>();
+#pragma unroll
+  for (uint16_t i = 0; i < cY.get_capacity(); ++i)
+    if (cY.is_valid_element(i)) cY[i] = 0.0f;
+  Blk32 nx[PT];
+  fetch32<F, BK, NB, NT, PT>(nx, w, sc, tid, n0, a.N, kb, kbeg);
+  for (uint k0 = kbeg; k0 < kbeg + kl; k0 += BK) {
+#pragma unroll
+    for (uint p = 0; p < PT; ++p) {
+      const uint b = tid + p * NT;
+      put32<F>(nx[p], (threadgroup half2*)(ws + (b / (BK / 32)) * BK + (b % (BK / 32)) * 32));
+    }
+    if (k0 + BK < kbeg + kl) fetch32<F, BK, NB, NT, PT>(nx, w, sc, tid, n0, a.N, kb, k0 + BK);
+    for (uint j = tid; j < MR * BK / 8; j += NT) {
+      const uint r = j / (BK / 8), c = j % (BK / 8);
+      ((threadgroup uint4*)xs)[j] = ((device const uint4*)(xh + (ulong)r * a.K + k0))[c];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    op.run(tX, tW, cY);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+#pragma unroll
+  for (uint16_t i = 0; i < cY.get_capacity(); ++i)
+    if (cY.is_valid_element(i)) {
+      const auto ix = cY.get_multidimensional_index(i);
+      const uint m = uint(ix[1]), n = n0 + uint(ix[0]);
+      if (m >= a.rows || n >= a.N) continue;
+      device float* p = y + (ulong)m * a.ldy + n;
+      const float c = cY[i] * a.scale;
+      *p = a.add ? *p + c : c;
+    }
+}
+#define MMT(F, FN, MR)                                                                                               \
+  template [[host_name("mmt" #MR "_" FN)]] kernel void mmt<F, MR>(device const half*, device const uchar*,          \
+                                                                  device const uchar*, device float*,               \
+                                                                  constant GemvArgs&, uint2, uint2, uint);
+MMT(0, "nvfp4", 16)
+MMT(0, "nvfp4", 32)
+MMT(1, "q4", 16)
+MMT(1, "q4", 32)
+MMT(2, "fp8", 16)
+MMT(2, "fp8", 32)
+MMT(0, "nvfp4", 64)
+MMT(1, "q4", 64)
+MMT(2, "fp8", 64)
+MMT(0, "nvfp4", 128)
+MMT(1, "q4", 128)
+MMT(2, "fp8", 128)
+
+// y[t][n] (=|+=) scale * (sum over the S splits of part[s][t][n]) for t < T: mmt's K splits, added in split order.
+kernel void mmt_sum(device const float* part [[buffer(0)]], device float* y [[buffer(1)]],
+                    constant uint4& a [[buffer(2)]], constant float2& f [[buffer(3)]],  // a = (N, T, ldy, S), f = (scale, add)
+                    uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= a.x || gid.y >= a.y) return;
+  float s = 0.0f;
+  for (uint k = 0; k < a.w; ++k) s += part[((ulong)k * a.y + gid.y) * a.x + gid.x];
+  device float* p = y + (ulong)gid.y * a.z + gid.x;
+  *p = f.y != 0.0f ? *p + f.x * s : f.x * s;
+}
 
 // NVFP4 [N][K] -> half [N][K] (without the global scale): one thread per 32 values.
 kernel void dq_nvfp4(device const uchar* w [[buffer(0)]], device const uchar* sc [[buffer(1)]],

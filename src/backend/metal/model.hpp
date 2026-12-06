@@ -176,6 +176,21 @@ class Model {
   long row_lookup_declined = 0, row_tree_declined = 0;  // steps the cost rule turned a lookup or a tree down
   void spec_commit(int k);
   void spec_drop() { pend_n_ = 0; }  // a failed request: the deferred step is never committed
+  // Batched verify: several slots' speculate steps share one target forward. Each lane drafts on its own slot, then
+  // ONE forward runs every lane's verify rows: the projections, the MLP and the head once over all rows, attention
+  // and the GDN conv and recurrence per lane on that slot's KV cache and state. On return each lane's n is the rows
+  // it accepted (out[0..n)), or -1 when a row's logits were not finite. Every lane's step is deferred:
+  // spec_lane_commit(slot, k) commits the first k rows of that slot's step; all of them before the next spec_batch.
+  struct SpecLane {
+    int slot = 0, pos = 0, B = 0, n = 0;
+    uint32_t anchor = 0;
+    const SpecSampling* smp = nullptr;
+    uint32_t out[16] = {};
+  };
+  void spec_batch(SpecLane* lanes, int nl, const std::vector<int>& banned);
+  void spec_lane_commit(int slot, int k);
+  void spec_lane_drop(int slot);
+  int verify_rows() const { return vrows_; }  // the most rows one spec_batch verifies
   // Session slots (eng-metal-sessions-1): slots_init(n, snaps) after the drafter and the sparse head gives the model
   // n independent sequences, each with its own attention KV cache, GDN conv and recurrent state, drafter K/V ring and
   // sparse-head context (slot 0 is the state load() made). use_slot(s) points every later forward at slot s.
@@ -225,7 +240,7 @@ class Model {
   double dpm[5] = {0, 0, 0, 0, 0};  // RAGON_METAL_PROF=5: draft-step sections (speculate)
 
  private:
-  // y[T][N] (=|+=) x[T][K] W^T: GEMV kernels for decode and short chunks, tensor-op matmul for T >= mm_min_.
+  // y[T][N] (=|+=) x[T][K] W^T: GEMV kernels for decode, mmt up to 128 rows, the matmul path above.
   // mode 2 (prefill matmul only, see mm_fused()): y = silu(y) * (x W^T), the MLP up projection over the gate.
   // reuse_x: x is the input of the previous gemv call and unchanged since, so its half copy is kept.
   // mode 3 (prefill matmul only): as mode 2, but the result goes only to xh2_ as half, the A of the next gemv;
@@ -250,6 +265,13 @@ class Model {
   // drafter
   void capture(int T, int pos0, size_t layer);  // the target layer's rows inside [cap_lo_, cap_hi_) into cap_
   void draft_materialize(int n, int pos0, int r0 = 0);  // cap_ rows r0 .. r0+n-1 (positions pos0 ..) into the ring
+  struct DraftLane {
+    int slot;
+    uint32_t anchor;
+    int pos;
+  };
+  void draft_layers(const DraftLane* lanes, int nl, int B);
+  void draft_head(int B, uint32_t anchor, int r0);
   void draft_forward(int B, uint32_t anchor, int pos);
   void sh_observe(const uint32_t* ids, int n, int pos0);  // tokens of the history at pos0 ..
   void sh_reset();
@@ -264,8 +286,24 @@ class Model {
   int sh_wpos_ = 0, sh_wn_ = 0, sh_novel_ = 0;
   double sh_hi_ = 0.15, sh_lo_ = 0.08;
   bool sh_verbose_ = false;
-  void commit(int n, int pos0);
   void gather_path(int k);  // a tree step's first k accepted rows to depths 0 .. k-1 (GDN inputs, KV, features)
+  void commit(int n, int pos0, int r0 = 0);  // the saved verify rows r0 .. r0+n-1 into the current slot
+  // speculate's parts, shared with spec_batch: the drafted rows after draft_forward (q: the draft's distribution,
+  // sampling only), and the accepted count against the verify rows r0 .. r0+B-1 (out as speculate's)
+  void draft_pick(int B, uint32_t anchor, const SpecSampling* smp, uint32_t* rows, double (*q)[16]);
+  int accept_rows(const uint32_t* rows, int B, int r0, const SpecSampling* smp, const double (*q)[16],
+                  const uint32_t* cand, const std::vector<int>& banned, uint32_t* out);
+  void attn_core(Layer& L, int T, int pos0, const Dump& dump, const std::string& tag);  // rope .. combine
+  struct LaneRun {
+    int slot, r0, T, pos;
+  };
+  std::vector<LaneRun> lanes_;  // non-empty: forward()'s rows are these slots' verify rows, lane after lane
+  struct LanePend {
+    int n = 0, pos = 0, r0 = 0;
+    uint32_t h[16] = {};
+  };
+  std::vector<LanePend> lpend_;  // spec_batch's deferred steps, by slot
+  int vrows_ = 32;               // verify rows the saved GDN inputs and vout_ hold (several lanes' blocks)
   int pend_n_ = 0, pend_pos_ = 0;  // a deferred speculate step: its rows and the history they add
   uint32_t pend_h_[16] = {};
   uint32_t pend_path_[16] = {};  // its accepted rows (a tree's row indices; a chain's are 0, 1, ..)
@@ -342,6 +380,15 @@ class Model {
   const void* xt_buf_ = nullptr;  // what xt_ holds: x's buffer, offset, K, T, ldx, weight format
   size_t xt_off_ = 0;
   uint32_t xt_k_ = 0, xt_t_ = 0, xt_ld_ = 0, xt_fmt_ = 0;
+  View xp8_;  // x for mmt (up to 128 half rows)
+  size_t xp8_cap_ = 0;
+  // mmt's K-split partial sums [split][T][N], two slots taken in turn: a GEMM after q_->overlap() runs beside the
+  // previous one's mmt_sum, which still reads the other slot
+  View mmp_;
+  uint32_t mmp_turn_ = 0;
+  const void* xp8_buf_ = nullptr;  // what xp8_ holds: x's buffer, offset, K, T, ldx
+  size_t xp8_off_ = 0;
+  uint32_t xp8_k_ = 0, xp8_t_ = 0, xp8_ld_ = 0;
   bool mm_old_ = false;  // RAGON_METAL_MM_OLD=1: the lane 2 prefill matmul (64x64 tiles, separate store pass)
   const void* xh_buf_ = nullptr;  // what xh_ holds: x's buffer, offset, K, T, ldx
   size_t xh_off_ = 0;

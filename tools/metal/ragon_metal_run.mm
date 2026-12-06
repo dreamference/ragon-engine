@@ -186,6 +186,7 @@ int main(int argc, char** argv) {
     int max_tokens = 256, ctx = 40960, chunk = 128, teacher_chunk = 0, spec_block = 0;
     std::string draft_dir, sparse_head_dir, logits_out;
     bool step_curve = false;
+    int batch = 0;
     bool ban_eos = false, stdio = false;
     for (int i = 1; i < argc; ++i) {
       std::string a = argv[i];
@@ -210,6 +211,7 @@ int main(int argc, char** argv) {
       else if (a == "--ban-eos") ban_eos = true;
       else if (a == "--stdio") stdio = true;
       else if (a == "--step-curve") step_curve = true;
+      else if (a == "--batch") batch = std::stoi(next());
       else if (a == "--draft") draft_dir = next();
       else if (a == "--logits-out") logits_out = next();  // raw float32 logits of every prompt's last prefill row, appended
       else if (a == "--sparse-head-dir") sparse_head_dir = next();
@@ -256,8 +258,110 @@ int main(int argc, char** argv) {
       return 0;
     }
 
+    if (batch > 0) {
+      // Batched verify check: the first `batch` prompts, each in its own slot, decoded with the drafter once one
+      // slot after the other (speculate) and once together (spec_batch: one target forward over every lane's verify
+      // rows a step). Prints both rates and where each lane's batched greedy tokens first leave its solo tokens.
+      if (!m.has_draft() || spec_block < 2) {
+        std::fprintf(stderr, "--batch needs --draft\n");
+        return 2;
+      }
+      const int N = batch;
+      if (int(prompts.size()) < N) {
+        std::fprintf(stderr, "--batch %d needs %d prompts\n", N, N);
+        return 2;
+      }
+      const std::vector<int> banned = ban_eos ? m.eos_ids : std::vector<int>{};
+      m.slots_init(N, 0);
+      std::vector<std::vector<int>> solo(static_cast<size_t>(N)), bat(static_cast<size_t>(N));
+      std::vector<uint32_t> anchor(static_cast<size_t>(N));
+      std::vector<int> pos(static_cast<size_t>(N));
+      auto prefill_all = [&](std::vector<std::vector<int>>& gen) {
+        for (int l = 0; l < N; ++l) {
+          m.use_slot(l);
+          m.reset();
+          m.prefill(prompts[size_t(l)].data(), int(prompts[size_t(l)].size()));
+          const Top t = top2(m.logits(), m.vocab(), banned);
+          gen[size_t(l)] = {t.id};
+          anchor[size_t(l)] = uint32_t(t.id);
+          pos[size_t(l)] = int(prompts[size_t(l)].size());
+        }
+      };
+      prefill_all(solo);
+      std::fill(m.spec_s, m.spec_s + 3, 0.0);
+      m.spec_steps = m.spec_tokens = 0;
+      double ts = now();
+      for (int l = 0; l < N; ++l) {
+        m.use_slot(l);
+        std::vector<int>& g = solo[size_t(l)];
+        uint32_t buf[16];
+        while (int(g.size()) < max_tokens && pos[size_t(l)] + spec_block <= ctx) {
+          const int n = m.speculate(anchor[size_t(l)], pos[size_t(l)], spec_block, banned, buf);
+          if (n < 0) return 1;
+          for (int i = 0; i < n && int(g.size()) < max_tokens; ++i) g.push_back(int(buf[i]));
+          pos[size_t(l)] += n;
+          anchor[size_t(l)] = buf[n - 1];
+        }
+      }
+      ts = now() - ts;
+      long solo_steps = m.spec_steps;
+      std::fprintf(stderr, "batch solo: %d lanes, %.1f tok/s total, %ld steps, ms a step: draft %.3f, verify %.3f, accept %.3f\n",
+                   N, double(N) * (max_tokens - 1) / ts, solo_steps, 1e3 * m.spec_s[0] / solo_steps,
+                   1e3 * m.spec_s[1] / solo_steps, 1e3 * m.spec_s[2] / solo_steps);
+      prefill_all(bat);
+      std::fill(m.spec_s, m.spec_s + 3, 0.0);
+      m.spec_steps = m.spec_tokens = 0;
+      std::fill(m.prof, m.prof + 5, 0.0);
+      long rounds = 0;
+      double tb = now();
+      std::vector<Model::SpecLane> ln;
+      for (;;) {
+        ln.clear();
+        for (int l = 0; l < N; ++l)
+          if (int(bat[size_t(l)].size()) < max_tokens && pos[size_t(l)] + spec_block <= ctx) {
+            Model::SpecLane s;
+            s.slot = l, s.pos = pos[size_t(l)], s.B = spec_block, s.anchor = anchor[size_t(l)];
+            ln.push_back(s);
+          }
+        if (ln.empty()) break;
+        m.spec_batch(ln.data(), int(ln.size()), banned);
+        ++rounds;
+        for (const Model::SpecLane& s : ln) {
+          if (s.n < 0) return 1;
+          std::vector<int>& g = bat[size_t(s.slot)];
+          for (int i = 0; i < s.n && int(g.size()) < max_tokens; ++i) g.push_back(int(s.out[i]));
+          m.spec_lane_commit(s.slot, s.n);
+          pos[size_t(s.slot)] += s.n;
+          anchor[size_t(s.slot)] = s.out[s.n - 1];
+        }
+      }
+      tb = now() - tb;
+      std::fprintf(stderr, "batch together: %d lanes, %.1f tok/s total, %ld rounds, ms a round: draft %.3f, verify %.3f, accept %.3f\n",
+                   N, double(N) * (max_tokens - 1) / tb, rounds, 1e3 * m.spec_s[0] / rounds, 1e3 * m.spec_s[1] / rounds,
+                   1e3 * m.spec_s[2] / rounds);
+      if (std::getenv("RAGON_METAL_PROF"))
+        std::fprintf(stderr, "batch together GPU ms a round: attention %.2f, GDN %.2f (recurrence %.2f), MLP %.2f, head %.2f\n",
+                     1e3 * m.prof[0] / rounds, 1e3 * m.prof[1] / rounds, 1e3 * m.prof[4] / rounds, 1e3 * m.prof[2] / rounds,
+                     1e3 * m.prof[3] / rounds);
+      int same = 0;
+      for (int l = 0; l < N; ++l) {
+        const std::vector<int>&a = solo[size_t(l)], &b = bat[size_t(l)];
+        int k = 0;
+        while (k < int(a.size()) && k < int(b.size()) && a[size_t(k)] == b[size_t(k)]) ++k;
+        same += k == int(a.size()) && a.size() == b.size();
+        uint64_t ha = 1469598103934665603ull, hb = ha;  // FNV-1a of each lane's ids: runs compare by hash
+        for (int t : a) ha = (ha ^ uint32_t(t)) * 1099511628211ull;
+        for (int t : b) hb = (hb ^ uint32_t(t)) * 1099511628211ull;
+        std::fprintf(stderr, "lane %d: %zu solo tokens, %zu batched, first difference at %d, ids %016llx / %016llx\n", l,
+                     a.size(), b.size(), k == int(a.size()) && a.size() == b.size() ? -1 : k, (unsigned long long)ha,
+                     (unsigned long long)hb);
+      }
+      std::fprintf(stderr, "batch check: %d of %d lanes identical\n", same, N);
+      return same == N ? 0 : 1;
+    }
+
     if (step_curve) {
-      // The cost of a T-row forward with every row's logits (a speculative verify) after each prompt, T = 1..16:
+      // The cost of a T-row forward with every row's logits (a speculative verify) after each prompt, T = 1..64:
       // five runs each at the same position (the rows' KV is overwritten), the median printed.
       for (size_t p = 0; p < prompts.size(); ++p) {
         const std::vector<uint32_t>& pr = prompts[p];
@@ -265,7 +369,7 @@ int main(int argc, char** argv) {
         m.reset();
         m.prefill(pr.data(), P);
         std::vector<uint32_t> rows(pr.begin(), pr.begin() + 64);
-        for (int T : {1, 2, 4, 8, 12, 16, 32, 64}) {
+        for (int T : {1, 2, 4, 8, 12, 16, 24, 32, 64}) {
           std::vector<double> ts;
           std::fill(m.prof, m.prof + 5, 0.0);
           std::fill(m.pm, m.pm + 6, 0.0);
