@@ -1,7 +1,7 @@
 # Builds the HIP engine on Windows from a clean tree: ragon-serve.exe and ragon-run.exe with structured output,
 # the host tools and the host tests.
 #
-#   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build_windows_hip.ps1 -Build <dir> [-Test]
+#   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build_windows_hip.ps1 -Build <dir> [-Test -Model <dir>]
 #     [-HipPath <TheRock build or install>] [-VcpkgRoot <vcpkg>] [-XgrammarPrefix <dir>]
 #
 # Needs: Visual Studio 2022 (or its Build Tools) with the C++ workload, for vcvars64, cmake and ninja;
@@ -10,8 +10,10 @@
 # libpng and libwebp; -XgrammarPrefix (default RAGON_XGRAMMAR_PREFIX) = the install prefix of XGrammar, the grammar
 # library's dependency (cmake/grammar.cmake): when it holds no lib\xgrammar.lib, the script builds the release pinned
 # in scripts/build_xgrammar.sh there once, C++ core only, with the engine's own clang++ and C runtime (a static
-# archive must match both). -Test runs ctest with vcpkg's DLLs on PATH. The build directory is created fresh;
-# nothing outside it and the XGrammar prefix is written.
+# archive must match both). -Test runs ctest with vcpkg's DLLs on PATH and every test must run: the grammar and
+# structured tests read the model's tokenizer.json, so -Test needs -Model <model directory> (or RAGON_TOKENIZER_JSON
+# naming the file) and stops before building without one; a test that still skips fails the script. The build
+# directory is created fresh; nothing outside it and the XGrammar prefix is written.
 param(
   [Parameter(Mandatory = $true)][string]$Build,
   [string]$Source = '',
@@ -19,6 +21,7 @@ param(
   [string]$VcpkgRoot = $env:VCPKG_ROOT,
   [string]$XgrammarPrefix = $env:RAGON_XGRAMMAR_PREFIX,
   [switch]$Test,
+  [string]$Model = '',  # with -Test: the model directory whose tokenizer.json the grammar and structured tests read
   [switch]$KeepGoing  # build every target that can be built, past the first failure (ninja -k 0)
 )
 $ErrorActionPreference = 'Stop'
@@ -30,6 +33,13 @@ if (-not $VcpkgRoot -or -not (Test-Path "$VcpkgRoot\installed\x64-windows")) {
   throw '-VcpkgRoot (or VCPKG_ROOT) must name a vcpkg with the x64-windows triplet'
 }
 if (-not $XgrammarPrefix) { throw '-XgrammarPrefix (or RAGON_XGRAMMAR_PREFIX) must name the XGrammar install prefix' }
+if ($Test) {
+  if ($Model) { $env:RAGON_TOKENIZER_JSON = Join-Path $Model 'tokenizer.json' }
+  if (-not $env:RAGON_TOKENIZER_JSON -or -not (Test-Path $env:RAGON_TOKENIZER_JSON)) {
+    $why = if ($env:RAGON_TOKENIZER_JSON) { "not found: $env:RAGON_TOKENIZER_JSON" } else { 'none given' }
+    throw "-Test needs -Model <model directory> holding tokenizer.json (or RAGON_TOKENIZER_JSON naming the file): the grammar and structured tests read it ($why)"
+  }
+}
 # Both are resolved before vcvars64, which sets VCPKG_ROOT to Visual Studio's bundled vcpkg.
 $hip = (Resolve-Path $HipPath).Path
 $vcpkg = ((Resolve-Path $VcpkgRoot).Path -replace '\\', '/') + '/installed/x64-windows'
@@ -92,6 +102,8 @@ if ($LASTEXITCODE) { throw "build failed ($LASTEXITCODE)" }
 if ($Test) {
   # vcpkg's x64-windows triplet is dynamic: the executables load ICU, PCRE2 and the image codecs from its bin.
   $env:PATH = "$vcpkg/bin;$h/bin;$env:PATH" -replace '/', '\'
-  & (Join-Path (Split-Path $cmake) 'ctest.exe') --test-dir $Build --output-on-failure
+  & (Join-Path (Split-Path $cmake) 'ctest.exe') --test-dir $Build --output-on-failure | Tee-Object -Variable ct
   if ($LASTEXITCODE) { throw "tests failed ($LASTEXITCODE)" }
+  $skipped = @($ct | Where-Object { $_ -match '\(Skipped\)' })
+  if ($skipped) { throw "tests skipped, -Test runs every test: $($skipped -join '; ')" }
 }
