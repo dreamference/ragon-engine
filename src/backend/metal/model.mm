@@ -584,7 +584,7 @@ struct MmArgs {
 };
 
 bool Model::use_mm(const Lin& l, int T) const {
-  return T >= mm_min_ && T > kMmtRows && !wdq_.empty() && l.fmt != Lin::kBf16 && l.N % 64 == 0 && l.K % 64 == 0 &&
+  return T >= mm_min_ && (prefill_tail_ || T > kMmtRows) && !wdq_.empty() && l.fmt != Lin::kBf16 && l.N % 64 == 0 && l.K % 64 == 0 &&
          size_t(l.N) * l.K <= wdq_cap_;
 }
 
@@ -681,7 +681,7 @@ void Model::gemv(const Lin& l, View x, View y, int T, int ldx, int ldy, bool add
     e = pm_sync(e, 3);
     return;
   }
-  if (((T > 8 && (!verify_ || !lanes_.empty() || T > 16) && T <= kMmtRows && l.fmt != Lin::kBf16) || (T >= 2 && T <= 8 && l.fmt == Lin::kFp8)) &&
+  if (!prefill_tail_ && ((T > 8 && (!verify_ || !lanes_.empty() || T > 16) && T <= kMmtRows && l.fmt != Lin::kBf16) || (T >= 2 && T <= 8 && l.fmt == Lin::kFp8)) &&
       l.N % 64 == 0 && l.K % 64 == 0 && size_t(l.K) * 2 * kMmtRows <= xp8_cap_) {
     // 9..128 rows (several sessions' verify rows, a short prompt or a new turn) and FP8 verify rows: x as half [MR][K]
     // (MR 16, 32, 64 or 128, rows >= T zero), then mmt on the tensor units, the weights decoded once for all rows, K
@@ -1594,9 +1594,18 @@ void Model::prefill(const uint32_t* ids, int P) {
   if (tail) cs.pop_back();
   cs.push_back(Pm);
   const int nc = int(cs.size()) - 1;
+  // A separate tail must use the same projection reductions as before batched verify.
+  auto forward_tail = [&] {
+    struct TailGuard {
+      bool& flag;
+      ~TailGuard() { flag = false; }
+    } guard{prefill_tail_};
+    prefill_tail_ = true;
+    forward(ids + Pm, P - Pm, Pm, false);
+  };
   if (!layer_major_ || nc == 1 || wdq_.empty()) {
     for (int c = 0; c < nc; ++c) forward(ids + cs[size_t(c)], cs[size_t(c) + 1] - cs[size_t(c)], cs[size_t(c)], false);
-    if (tail) forward(ids + Pm, P - Pm, Pm, false);
+    if (tail) forward_tail();
     return;
   }
   if (P > max_ctx_) fail("prefill: context exceeds max_ctx");
@@ -1652,7 +1661,7 @@ void Model::prefill(const uint32_t* ids, int P) {
   if (has_draft()) draft_materialize(cap_hi_ - cap_lo_, cap_lo_);
   if (tail) {
     q_->sync();
-    forward(ids + Pm, P - Pm, Pm, false);
+    forward_tail();
     return;
   }
   norm(hall_.at((size_t(P - 1) - size_t(cs[size_t(c0)])) * row), final_norm_, View{}, xn_, 1, hidden_, 1, hidden_, 0, hidden_, 0, 0);
