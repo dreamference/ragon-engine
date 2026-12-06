@@ -3,11 +3,13 @@ the ballast and the tests.
 
 Available memory is what the kernel can hand out without compressing or swapping anything:
   - Linux: MemAvailable (/proc/meminfo); pressure is /proc/pressure/memory's `full avg10`.
-  - macOS: free pages (vm_stat's free count leaves out the speculative pages) + file-backed pages (they include the
-    speculative ones) + purgeable pages, times the page size. Wired and compressed pages and anonymous memory are not
-    available. On an idle 128 GB M2 Ultra this reads 119 GB; ragon-serve's own reader (serve/host_memory.hpp) uses
-    the same three counts. Pressure is the kernel's level (kern.memorystatus_vm_pressure_level: 1 normal, 2 warning,
-    4 critical; at 4 jetsam kills); the compressor's occupancy, swap in use and swap-outs are sampled beside it.
+  - macOS: the kernel's own figure, kern.memorystatus_level (the percent of memory jetsam counts as available) of
+    hw.memsize; ragon-serve's reader (serve/host_memory.hpp) is the same. vm_stat's free + file-backed + purgeable
+    pages is sampled beside it (vm_available_mb) but not used: while memory is being taken its free pages saw-tooth by
+    ~12 GB about once a second (median 18.5 GB, minimum 5.4 GB under the ballast while the level held 18-19 % =
+    24 GB on a 128 GiB M2 Ultra; idle both read ~127 GB). Pressure is the kernel's pressure level
+    (kern.memorystatus_vm_pressure_level: 1 normal, 2 warning, 4 critical; at 4 jetsam kills); the compressor's
+    occupancy, wired memory, swap in use and swap-outs are sampled beside it.
 """
 from __future__ import annotations
 
@@ -34,9 +36,21 @@ def parse_vm_stat(text):
     return out
 
 
-def mac_available_mb(vm):
-    """Available MB from parse_vm_stat's counts (the module docstring's definition)."""
+def vm_available_mb(vm):
+    """vm_stat's free + file-backed + purgeable pages in MB (sampled for the record, not the available memory)."""
     return (vm["free"] + vm["file_backed"] + vm.get("purgeable", 0)) * vm["page_size"] // MB
+
+
+def level_available_mb(level_percent, memsize):
+    """Available MB on macOS: kern.memorystatus_level percent of hw.memsize; None when unreadable."""
+    if level_percent is None or not 0 <= level_percent <= 100 or not memsize:
+        return None
+    return memsize // 100 * level_percent // MB
+
+
+def _mac_level():
+    lv, ms = (_sysctl("kern.memorystatus_level", "hw.memsize") + ["", ""])[:2]
+    return level_available_mb(int(lv) if lv.strip().isdigit() else None, int(ms) if ms.strip().isdigit() else 0)
 
 
 def parse_swapusage(text):
@@ -70,7 +84,7 @@ def total_mb():
 
 def available_mb():
     if MAC:
-        return mac_available_mb(parse_vm_stat(subprocess.run(["vm_stat"], capture_output=True, text=True).stdout))
+        return _mac_level()
     return _linux_meminfo()["MemAvailable"]
 
 
@@ -82,8 +96,8 @@ def sample():
         lv, sw = (_sysctl("kern.memorystatus_vm_pressure_level", "vm.swapusage") + ["", ""])[:2]
         ps = vm["page_size"]
         level = int(lv) if lv.strip().isdigit() else None
-        return {"mem_available_mb": mac_available_mb(vm), "mem_free_mb": vm.get("free", 0) * ps // MB,
-                "cached_mb": vm.get("file_backed", 0) * ps // MB,
+        return {"mem_available_mb": _mac_level(), "vm_available_mb": vm_available_mb(vm),
+                "mem_free_mb": vm.get("free", 0) * ps // MB, "cached_mb": vm.get("file_backed", 0) * ps // MB,
                 "wired_mb": vm.get("wired", 0) * ps // MB, "compressor_mb": vm.get("compressor", 0) * ps // MB,
                 "swap_used_mb": parse_swapusage(sw), "swapouts": vm.get("swapouts"), "pressure_level": level,
                 "pressure": level}

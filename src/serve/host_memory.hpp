@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -26,10 +27,20 @@ inline long mem_available_mb(const std::string& path) {
   return -1;
 }
 
+// macOS has no MemAvailable. Available there is the kernel's own figure, kern.memorystatus_level (the percent of
+// memory jetsam counts as available) of hw.memsize. vm_stat's free + file-backed + purgeable pages is not usable while
+// memory is being taken: free pages saw-tooth by ~12 GB about once a second (an M2 Ultra under the gate's ballast read
+// a median 18.5 GB, a minimum 5.4 GB, while the level held 18-19 % = 24 GB); idle both read ~127 GB of 128 GiB.
+inline long level_available_mb(long level_percent, uint64_t memsize) {
+  if (level_percent < 0 || level_percent > 100 || !memsize) return -1;
+  return long(memsize / 100 * uint64_t(level_percent) >> 20);
+}
+
 // The host's available memory in MB, the figure the request reserve judges by, and the start check, auto-size and the
 // KV page pool too unless the GPU has its own memory (memory_budget): MemAvailable on Linux; on Windows the available
 // physical memory (free, zeroed and standby pages, the "Available MBytes" counter), which a GPU allocation on a
-// unified-memory box takes as well. -1 when it cannot be read (src/serve/host_memory.cpp), and then nothing is judged.
+// unified-memory box takes as well; on macOS level_available_mb of the kernel's level. -1 when it cannot be read
+// (src/serve/host_memory.cpp), and then nothing is judged.
 long host_available_mb();
 
 inline std::string gb(size_t bytes) {
