@@ -2960,6 +2960,7 @@ int main(int argc, char** argv) try {
     return 2;
   }
   ragon::serve::MemoryPlan plan;  // the start's plan, which --plan-only reports
+  ragon::serve::MemoryRoom room(-1L);  // the memory it is judged against (admission.hpp, MemoryRoom)
   {  // sizing and admission control at start (serve/admission.hpp; BATCHING §5.6), before anything is allocated
     namespace as = ragon::serve;
     const ragon::ModelConfig cfg = ragon::ModelConfig::from_file(model_dir + "/config.json");
@@ -2978,7 +2979,8 @@ int main(int argc, char** argv) try {
     const size_t scratch = as::kScratchBytes + as::kEngineFixedBytes +
                            (opts.vision ? (size_t(1100 + vision_cache_mb) << 20) + as::kVisionTowerBytes : 0) +
                            size_t(opts.lora_slots) * as::kLoraSlotPlanBytes;
-    const long avail = as::host_available_mb();
+    room = as::MemoryRoom::of(as::carve_out_free_mb(), as::host_available_mb());
+    const long avail = room.plan_mb;
     const int full_context = as::model_full_context(model_dir + "/config.json");  // 0: sized from 65,536
     // With paged KV the pool takes what the rest of the plan, the prefix KV store's budget and the reserve leave, or
     // --kv-pool-mb; auto-size sizes by the same plan. Since P4c the store's arena holds DeltaNet and conv states only
@@ -2991,12 +2993,12 @@ int main(int argc, char** argv) try {
       if (checkpoints <= 0 || store_mb < 0) store_mb = 0;
       kv.store_bytes = size_t(store_mb) << 20;
     }
-    const as::SizeChoice size = as::choose_size(cfg, weights, scratch, !draft_dir.empty(), avail, host_reserve_mb,
+    const as::SizeChoice size = as::choose_size(cfg, weights, scratch, !draft_dir.empty(), room, host_reserve_mb,
                                                 full_context, sessions_arg, max_context_arg, auto_size != 0, kv);
     sessions = size.sessions;
     max_context = size.max_context;
     batch = batch_arg.value_or(size.sessions_auto ? sessions : as::kDefaultBatch);
-    const as::StartPlan start = as::start_plan(cfg, weights, scratch, !draft_dir.empty(), sessions, max_context, avail,
+    const as::StartPlan start = as::start_plan(cfg, weights, scratch, !draft_dir.empty(), sessions, max_context, room,
                                                host_reserve_mb, kv);
     plan = start.plan;
     const as::MemoryPlan& mp = plan;
@@ -3022,7 +3024,12 @@ int main(int argc, char** argv) try {
     std::cerr << "size: " << sessions << " sessions (" << why(bool(sessions_arg), size.sessions_auto) << "), batch "
               << std::min(batch, sessions) << " (" << why(bool(batch_arg), size.sessions_auto) << "), context "
               << max_context << " (" << why(bool(max_context_arg), size.context_auto) << "); memory: available "
-              << (avail >= 0 ? as::gb(size_t(avail) << 20) : std::string("unknown")) << ", weights and scratch "
+              << (avail >= 0 ? as::gb(size_t(avail) << 20) : std::string("unknown"))
+              << (room.carve_out ? " in the GPU's carve-out (host " +
+                                       (room.host_mb >= 0 ? as::gb(size_t(room.host_mb) << 20) : std::string("unknown")) +
+                                       ")"
+                                 : std::string())
+              << ", weights and scratch "
               << as::gb(mp.weights + mp.scratch) << " (the engine's fixed part "
               << as::gb(as::kEngineFixedBytes + (opts.vision ? as::kVisionTowerBytes : 0)) << " of it, measured)"
               << (mp.store ? ", prefix KV store " + as::gb(mp.store) : std::string()) << ", "
@@ -3031,7 +3038,7 @@ int main(int argc, char** argv) try {
               << as::gb(mp.total()) << "; requests refused below " << admit_reserve_mb << " MB\n";
   }
   if (plan_only) {  // the host-safety check of the launcher asks for this before it loads (BATCHING §5.6)
-    std::cout << ragon::serve::plan_json(sessions, batch, max_context, plan, kv_pages, host_reserve_mb) << "\n";
+    std::cout << ragon::serve::plan_json(sessions, batch, max_context, plan, kv_pages, host_reserve_mb, room) << "\n";
     return 0;
   }
   opts.max_context = max_context;
