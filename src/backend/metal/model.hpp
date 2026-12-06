@@ -15,6 +15,7 @@
 
 #include "backend/metal/ane_ffn.hpp"
 #include "backend/metal/device.hpp"
+#include "core/constraint.hpp"
 
 namespace ragon::metal {
 
@@ -144,8 +145,12 @@ class Model {
   int draft_block() const { return dblock_; }
   // defer: the accepted rows are not committed yet; spec_commit(k) then commits the first k of the n rows (1 <= k
   // <= n), so a request that stops inside the block leaves the model's sequence at exactly the tokens it kept.
+  // constraint (structured output, core/constraint.hpp): the matcher, already past the anchor. Each verify row
+  // then decides among the ids the matcher allows after the drafts before it (greedy: the allowed id with the
+  // highest logit; sampling: the top-k among the allowed ids), as the host loop's masked pick does; the matcher is
+  // rolled back to where it was, so the caller feeds it the kept tokens. No banned ids with a constraint.
   int speculate(uint32_t anchor, int pos, int B, const std::vector<int>& banned, uint32_t* out,
-                const SpecSampling* sampling = nullptr, bool defer = false);
+                const SpecSampling* sampling = nullptr, bool defer = false, TokenConstraint* constraint = nullptr);
   void spec_commit(int k);
   void spec_drop() { pend_n_ = 0; }  // a failed request: the deferred step is never committed
   // Session slots (eng-metal-sessions-1): slots_init(n, snaps) after the drafter and the sparse head gives the model

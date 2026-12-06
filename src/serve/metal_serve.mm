@@ -18,13 +18,18 @@
 // - otherwise plain greedy (temperature 0, no penalties) runs the GPU pick loop, two steps in flight
 //   (Model::greedy_step); RAGON_METAL_SERVE_HOST_LOOP=1 forces the host loop. Anything else uses the serve's
 //   sampler (core/sampling.hpp) on the host logits.
+// - structured output (a build with RAGON_GRAMMAR, on unless RAGON_STRUCTURED=0, as in the CUDA serve): the request's
+//   grammar (serve/structured.hpp) masks the host sampler (sample_logits_masked) from the first token, or from the
+//   one after `</think>` when it thinks; speculation verifies under per-row masks (Model::speculate), the GPU pick
+//   loop is off for such requests (it cannot mask). Every other request decodes exactly as without it. The launcher
+//   offers apply_patch as a grammar tool, so every agent turn is such a request.
 // - the HTTP layer is plain POSIX sockets, HTTP/1.1, one thread a connection, `Connection: close`. The engine
 //   thread never writes to a socket: it appends to the request's outbox, which the connection thread drains, so a
 //   slow client never stalls decoding; a failed write cancels the request.
 // - Responses requests take `type: namespace` function tools (Codex's multi_agent_v1) as plain functions and
 //   return their calls with the `namespace` field (parse_responses_request's `namespaces`). Hosted tools
 //   (`web_search`) are not offered: the server has nothing to run them with.
-// - n > 1, logprobs, images, adapters and structured output are refused or not supported (see the checks).
+// - n > 1, logprobs, images and adapters are refused or not supported (see the checks).
 // RAGON_METAL_IGNORE_EOS=1 bans the end tokens (benchmarks only: the decode-speed recipe runs 400 tokens).
 
 #import <Foundation/Foundation.h>
@@ -60,11 +65,15 @@
 #include <vector>
 
 #include "backend/metal/model.hpp"
+#include "core/constraint.hpp"
 #include "core/sampling.hpp"
 #include "core/session_start.hpp"
 #include "serve/api.hpp"
 #include "serve/session_store.hpp"
 #include "tokenizer/tokenizer.hpp"
+#ifdef RAGON_HAS_GRAMMAR
+#include "serve/structured.hpp"
+#endif
 
 using ragon::SamplingParams;
 using ragon::Tokenizer;
@@ -222,6 +231,7 @@ struct Job {
   Sink sink;
   std::shared_ptr<std::atomic<bool>> cancelled = std::make_shared<std::atomic<bool>>(false);
   std::string route;
+  std::shared_ptr<ragon::TokenConstraint> constraint;  // structured output: the request's matcher; null: none
 };
 
 struct Specials {
@@ -248,6 +258,7 @@ class Engine {
     for (size_t i = 0; i < sl_.size(); ++i) workers_.emplace_back([this] { loop(); });
   }
   int max_context() const { return max_ctx_; }
+  bool bans_stops() const { return !banned_.empty(); }  // RAGON_METAL_IGNORE_EOS
   // --reopen DIR: the drive tier (serve/session_store.hpp), set before the first request.
   void attach_store(std::unique_ptr<ragon::SessionStore> s) { store_ = std::move(s); }
   // At SIGTERM/SIGINT: every kept conversation not yet on the drive goes there, between the steps of running ones.
@@ -295,9 +306,11 @@ class Engine {
     }
   }
 
-  int pick(const std::vector<int>& out, const SamplingParams& sp, std::mt19937_64& rng) {
+  // mask: structured output's allowed ids (no stop ban then: such requests are refused with one).
+  int pick(const std::vector<int>& out, const SamplingParams& sp, std::mt19937_64& rng, const int32_t* mask = nullptr) {
     const float* lg = m_.logits();
     const int V = m_.vocab();
+    if (mask) return ragon::sample_logits_masked(std::span<const float>(lg, size_t(V)), sp, out, rng, mask);
     if (sp.temperature <= 0.f && sp.presence_penalty == 0.f && sp.repetition_penalty == 1.f) {
       int best = -1;
       float v = -INFINITY;
@@ -441,12 +454,28 @@ class Engine {
     int newlines_after_think = 0, reasoning = 0, produced = 0;
     const double td = now_s();
     int steps = 0;
-    // accept(t): one produced token through the stop ids, the think accounting, the stop strings and the
+    // Structured output (core Engine's set_constraint/sample/constraint_advance): the matcher masks every pick once
+    // armed, from the first token, or from the one after `</think>` when the request thinks; it takes every token.
+    ragon::TokenConstraint* const con = j.constraint.get();
+    const int arm_token = req.reasoning ? sp_.think_end : -1;
+    bool armed = con && arm_token < 0;
+    std::vector<int32_t> mask(con ? size_t(con->words()) : 0);
+    auto choose = [&] {
+      if (!armed || con->terminated()) return pick(out, req.sampling, rng);
+      con->fill(mask.data());
+      return pick(out, req.sampling, rng, mask.data());
+    };
+    // accept(t): one produced token through the matcher, the stop ids, the think accounting, the stop strings and the
     // repetition detector; false ends the request (finish says why).
     auto accept = [&](int t) -> bool {
       if (j.cancelled->load()) {
         finish = "cancelled";
         return false;
+      }
+      if (con) {
+        if (!armed) armed = t == arm_token;  // the thinking span ends: the grammar starts with the next token
+        else if (!con->terminated() && !con->accept(t))
+          throw ragon::ConstraintError("structured output: the grammar refuses token " + std::to_string(t));
       }
       if (std::find(stop_ids_.begin(), stop_ids_.end(), t) != stop_ids_.end()) {
         finish = "stop";
@@ -486,8 +515,8 @@ class Engine {
     const SamplingParams& spm = req.sampling;
     bool host_loop = false;
     const bool gpu_greedy = spm.temperature <= 0.f && spm.presence_penalty == 0.f && spm.repetition_penalty == 1.f &&
-                            banned_.size() <= 8 && !std::getenv("RAGON_METAL_SERVE_HOST_LOOP");
-    int t = pick(out, spm, rng);
+                            banned_.size() <= 8 && !con && !std::getenv("RAGON_METAL_SERVE_HOST_LOOP");
+    int t = choose();
     long spec_steps = 0, spec_tokens = 0;  // this request's (the model's counters run over every slot)
     // Speculation as core's can_speculate allows it: no penalties (they need the whole vocabulary), and greedy or
     // a top-k of at most 64 (the accept step builds the target's distribution from each row's top-k logits).
@@ -515,13 +544,15 @@ class Engine {
           m_.forward(&u, 1, pos, false);
           fed_.push_back(u);
           ++steps;
-          t = pick(out, spm, rng);
+          t = choose();
           more = accept(t);
           continue;
         }
         // deferred commit: a stop inside the block commits only the rows up to it, so the sequence the slot keeps
         // is the prompt and the kept tokens (the next turn's prompt extends it)
-        const int n = m_.speculate(uint32_t(t), pos, spec_block_, banned_, buf, sampled, true);
+        // structured output: the verify rows pick under the matcher's masks (Model::speculate)
+        const int n = m_.speculate(uint32_t(t), pos, spec_block_, banned_, buf, sampled, true,
+                                   armed && !con->terminated() ? con : nullptr);
         if (n < 0) {
           fed_.clear();
           throw ragon::NonFiniteLogits();
@@ -529,9 +560,13 @@ class Engine {
         const uint32_t anchor = uint32_t(t);
         int k = n;
         for (int i = 0; i < n && more; ++i) {
+          const bool was_armed = armed;
           t = int(buf[i]);
           more = accept(t);
-          if (!more) k = i + 1;
+          if (!more || (armed && !was_armed)) {  // `</think>` armed the grammar: the rows after it were unmasked
+            k = i + 1;
+            break;
+          }
         }
         m_.spec_commit(k);
         ++spec_steps;
@@ -606,7 +641,7 @@ class Engine {
         m_.forward(&u, 1, int(fed_.size()), false);
         fed_.push_back(u);
         ++steps;
-        t = pick(out, spm, rng);
+        t = choose();
       }
     }
     const double decode_s = now_s() - td;
@@ -828,6 +863,11 @@ struct Server {
   bool repetition_completed = false;
   int keepalive_ms = 15000;
   long started = std::time(nullptr);
+#ifdef RAGON_HAS_GRAMMAR
+  // Structured output: the vocabulary as the grammar sees it and the compiler (its cache locked inside); null: off.
+  const ragon::grammar::Vocab* grammar_vocab = nullptr;
+  ragon::grammar::Compiler* grammar_compiler = nullptr;
+#endif
 };
 
 // Drains the job's outbox to the socket until the engine closes it; keep-alives while the engine has not written.
@@ -869,6 +909,17 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
     for (int t : job->prompt)
       if (t < 0 || t >= S.tok->vocab_size())
         throw std::invalid_argument("prompt token " + std::to_string(t) + " is outside the vocabulary");
+#ifdef RAGON_HAS_GRAMMAR
+    if (S.grammar_compiler)
+      if (std::optional<ragon::grammar::Grammar> g = request_grammar(*S.grammar_compiler, q)) {
+        if (S.engine->bans_stops())
+          throw std::invalid_argument("RAGON_METAL_IGNORE_EOS cannot be combined with structured output");
+        job->constraint = std::make_shared<GrammarConstraint>(*g, S.grammar_vocab->words());
+      }
+  } catch (const ragon::grammar::Error& e) {  // the schema or the tools outside the subset: stage 1's code and text
+    write_all(fd, json_response(400, error_body(e.what(), "invalid_request_error", e.code)));
+    return;
+#endif
   } catch (const std::exception& e) {
     write_all(fd, json_response(400, error_body(e.what(), "invalid_request_error")));
     return;
@@ -1264,6 +1315,27 @@ int main(int argc, char** argv, char** envp) {
     if (reopen != "off" && snaps == 0) std::fprintf(stderr, "metal serve: --reopen needs snapshots, off\n");
     if (std::getenv("RAGON_METAL_MEMLOG")) m.mem_log("loaded");
     Engine engine(m, tok, sp, max_ctx, chunk, ignore_eos, spec_block, reopen != "off" && snaps > 0);
+    // Structured output is on by default in a build with RAGON_GRAMMAR; RAGON_STRUCTURED=0 turns it off (the CUDA
+    // serve's rule and log lines).
+#ifdef RAGON_HAS_GRAMMAR
+    std::unique_ptr<ragon::grammar::Vocab> grammar_vocab;
+    std::unique_ptr<ragon::grammar::Compiler> grammar_compiler;
+#endif
+    if (const char* e = std::getenv("RAGON_STRUCTURED"); !(e && std::string(e) == "0")) {
+#ifdef RAGON_HAS_GRAMMAR
+      grammar_vocab = std::make_unique<ragon::grammar::Vocab>(tok, m.vocab());
+      grammar_compiler = std::make_unique<ragon::grammar::Compiler>(*grammar_vocab);
+      S.grammar_vocab = grammar_vocab.get();
+      S.grammar_compiler = grammar_compiler.get();
+      std::fprintf(stderr, "structured output on: response_format, text.format, tool_choice, parallel_tool_calls and "
+                           "custom-tool grammars are enforced (RAGON_STRUCTURED=0 turns it off)\n");
+#else
+      if (e && std::string(e) == "1")
+        std::fprintf(stderr, "RAGON_STRUCTURED=1 ignored: this build has no grammar library (RAGON_GRAMMAR)\n");
+#endif
+    } else {
+      std::fprintf(stderr, "structured output off (RAGON_STRUCTURED=0): those fields are read and not enforced\n");
+    }
     std::fprintf(stderr, "metal serve: reopen %s\n", reopen == "off" || snaps == 0 ? "off" : drive ? "memory and drive" : "memory");
     S.engine = &engine;
     if (drive && snaps > 0) {
