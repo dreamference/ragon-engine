@@ -28,8 +28,6 @@ namespace ragon::metal {
   std::exit(2);
 }
 
-static int pad64(int n) { return (n + 63) / 64 * 64; }
-
 static NSDictionary* read_json(const std::string& path) {
   NSData* d = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:path.c_str()]];
   if (!d) fail("cannot read " + path);
@@ -2248,22 +2246,47 @@ void Model::sh_set(const ShHost& h) {
   if (sh_win_.size() != size_t(sh_W_)) sh_win_.assign(size_t(sh_W_), 0);
 }
 
-size_t Model::slot_bytes() const {
-  size_t b = 0;
-  const size_t kvb = kv8_ ? 1 : 2;
+SlotShape Model::slot_shape() const {
+  SlotShape s;
+  s.kv_heads = KV_, s.head_dim = D_, s.lin_v_heads = Hv_, s.lin_v_dim = Dv_, s.lin_k_dim = Dk_, s.vocab = V_, s.kv8 = kv8_;
   for (const Layer& L : layers_) {
-    if (L.attn) b += 2 * size_t(pad64(max_ctx_)) * KV_ * D_ * kvb + (kv8_ ? 2 * size_t(pad64(max_ctx_)) * KV_ * 4 : 0);
-    else b += conv_bytes(L) + size_t(Hv_) * Dv_ * Dk_ * 4;
+    if (L.attn) {
+      ++s.full_layers;
+    } else {
+      if (s.linear_layers++ && int(L.qkv.N) != s.conv_width) fail("GDN layers of different conv widths");
+      s.conv_width = int(L.qkv.N);
+    }
   }
-  return b + dl_.size() * 2 * size_t(ring_) * dKV_ * 128 * 4 + size_t(V_);
+  s.draft_layers = int(dl_.size()), s.draft_kv_heads = dKV_, s.draft_ring = ring_;
+  return s;
 }
 
-size_t Model::snap_bytes() const {
-  size_t b = 0;
-  for (const Layer& L : layers_)
-    if (!L.attn) b += conv_bytes(L) + size_t(Hv_) * Dv_ * Dk_ * 4;
-  return b + dl_.size() * 2 * size_t(ring_) * dKV_ * 128 * 4 + size_t(V_);
+SlotShape Model::plan_shape(const std::string& dir, const std::string& draft_dir, int chunk) {
+  SlotShape s;
+  NSDictionary* cfg = read_json(dir + "/config.json");
+  NSDictionary* tc = cfg[@"text_config"] ? cfg[@"text_config"] : cfg;
+  auto I = [&](NSString* k) { return [tc[k] intValue]; };
+  s.kv_heads = I(@"num_key_value_heads"), s.head_dim = I(@"head_dim");
+  s.lin_v_heads = I(@"linear_num_value_heads"), s.lin_v_dim = I(@"linear_value_head_dim");
+  s.lin_k_dim = I(@"linear_key_head_dim"), s.vocab = I(@"vocab_size");
+  s.conv_width = 2 * I(@"linear_num_key_heads") * s.lin_k_dim + s.lin_v_heads * s.lin_v_dim;
+  const char* kv = std::getenv("RAGON_METAL_KV");
+  s.kv8 = kv && std::string(kv) == "int8";
+  NSArray* types = tc[@"layer_types"];
+  for (int i = 0; i < I(@"num_hidden_layers"); ++i)
+    ([types[i] isEqualToString:@"full_attention"] ? s.full_layers : s.linear_layers) += 1;
+  if (!draft_dir.empty()) {
+    NSDictionary* dc = read_json(draft_dir + "/config.json");
+    s.draft_layers = [dc[@"num_hidden_layers"] intValue], s.draft_kv_heads = [dc[@"num_key_value_heads"] intValue];
+    const int win = dc[@"sliding_window"] ? [dc[@"sliding_window"] intValue] : kDraftWindow;
+    s.draft_ring = std::max(chunk, win) + 2 * kVerifyRows;   // draft_load's ring_
+  }
+  return s;
 }
+
+size_t Model::slot_bytes() const { return ragon::metal::slot_bytes(slot_shape(), max_ctx_); }
+
+size_t Model::snap_bytes() const { return ragon::metal::snap_bytes(slot_shape()); }
 
 void Model::slots_init(int n, int snaps) {
   if (n < 1) fail("slots_init: at least one slot");
