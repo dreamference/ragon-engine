@@ -233,6 +233,13 @@ class DecodeRate(unittest.TestCase):
     def summary(self, reqs, n):
         return ns.summarize(reqs, n, 60.0, [], None, None, "test", "greedy")
 
+    def test_a_reply_without_a_first_token_has_no_decode_interval(self):
+        no_ttft = dict(self.req(0, 49, 0.0), t_first=None, ttft=None, t_end=290.0)   # a tool call sent whole
+        s = self.summary([self.req(0, 601, 20.0), no_ttft], 1)
+        self.assertEqual(s["stream_decode_tps"], [30.0])
+        self.assertEqual(s["request_decode_tps_pooled"], 30.0)
+        self.assertEqual(s["output_tokens"], 601 + 49)
+
     def test_a_stream_whose_text_arrives_in_one_burst_has_no_decode_rate(self):
         steady = [self.req(j, 601, 20.0) for j in range(3)]
         for burst_s in (0.0, 0.001, 0.009):
