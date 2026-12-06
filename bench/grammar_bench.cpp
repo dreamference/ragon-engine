@@ -9,7 +9,6 @@
 // Per workload: one-row fill median and p99 over every position of the output; a 16-row step (16 matchers at
 // spread positions, one fill each) on 1, 2 and 4 threads; compile cold and cached; the compiled size.
 // The tokenizer comes from argv[1], RAGON_TOKENIZER_JSON, or the model snapshot in the Hugging Face cache.
-#include <glob.h>
 
 #include <algorithm>
 #include <atomic>
@@ -17,6 +16,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -35,13 +35,16 @@ namespace {
 std::string tokenizer_path(int argc, char** argv) {
   if (argc > 1) return argv[1];
   if (const char* p = std::getenv("RAGON_TOKENIZER_JSON")) return p;
+  // The first snapshot by name that holds one (glob's order), through std::filesystem so that Windows builds it too.
   const char* home = std::getenv("HOME");
-  const std::string pattern = std::string(home ? home : "") +
-                              "/.cache/huggingface/hub/models--RadixArk--Qwen3.8-27B-NVFP4/snapshots/*/tokenizer.json";
-  glob_t g{};
+  const std::filesystem::path snaps =
+      std::filesystem::path(home ? home : "") / ".cache/huggingface/hub/models--RadixArk--Qwen3.8-27B-NVFP4/snapshots";
   std::string out;
-  if (glob(pattern.c_str(), 0, nullptr, &g) == 0 && g.gl_pathc > 0) out = g.gl_pathv[0];
-  globfree(&g);
+  std::error_code ec;
+  for (const auto& d : std::filesystem::directory_iterator(snaps, ec)) {
+    const std::string f = (d.path() / "tokenizer.json").string();
+    if (std::filesystem::exists(f, ec) && (out.empty() || f < out)) out = f;
+  }
   return out;
 }
 

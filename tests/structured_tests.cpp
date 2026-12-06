@@ -3,10 +3,10 @@
 // custom-tool grammars as parse_request and parse_responses_request read them, the
 // grammar request_grammar builds from them (and its 400s), and GrammarConstraint driving the masked host sampler to
 // an answer that parses and validates. The tokenizer comes as in ragon-grammar-tests; without one, exit 77.
-#include <glob.h>
 
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <optional>
 #include <random>
 #include <stdexcept>
@@ -39,13 +39,16 @@ int g_words = 0, g_vocab_size = 0, g_im_end = -1;
 std::string tokenizer_path(int argc, char** argv) {
   if (argc > 1) return argv[1];
   if (const char* p = std::getenv("RAGON_TOKENIZER_JSON")) return p;
+  // The first snapshot by name that holds one (glob's order), through std::filesystem so that Windows builds it too.
   const char* home = std::getenv("HOME");
-  const std::string pattern = std::string(home ? home : "") +
-                              "/.cache/huggingface/hub/models--RadixArk--Qwen3.8-27B-NVFP4/snapshots/*/tokenizer.json";
-  glob_t g{};
+  const std::filesystem::path snaps =
+      std::filesystem::path(home ? home : "") / ".cache/huggingface/hub/models--RadixArk--Qwen3.8-27B-NVFP4/snapshots";
   std::string out;
-  if (glob(pattern.c_str(), 0, nullptr, &g) == 0 && g.gl_pathc > 0) out = g.gl_pathv[0];
-  globfree(&g);
+  std::error_code ec;
+  for (const auto& d : std::filesystem::directory_iterator(snaps, ec)) {
+    const std::string f = (d.path() / "tokenizer.json").string();
+    if (std::filesystem::exists(f, ec) && (out.empty() || f < out)) out = f;
+  }
   return out;
 }
 

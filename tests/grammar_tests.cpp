@@ -1,12 +1,13 @@
 // ragon-grammar-tests [TOKENIZER_JSON]: the grammar library (structured output, stage 1) against the model's
 // vocabulary. The tokenizer comes from argv[1], RAGON_TOKENIZER_JSON, or the model snapshot in the Hugging Face
 // cache; without one the test is skipped (exit 77).
-#include <glob.h>
 
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <functional>
+#include <optional>
 #include <random>
 #include <string>
 #include <thread>
@@ -53,13 +54,16 @@ int g_im_end = -1, g_eot = -1;
 std::string tokenizer_path(int argc, char** argv) {
   if (argc > 1) return argv[1];
   if (const char* p = std::getenv("RAGON_TOKENIZER_JSON")) return p;
+  // The first snapshot by name that holds one (glob's order), through std::filesystem so that Windows builds it too.
   const char* home = std::getenv("HOME");
-  const std::string pattern = std::string(home ? home : "") +
-                              "/.cache/huggingface/hub/models--RadixArk--Qwen3.8-27B-NVFP4/snapshots/*/tokenizer.json";
-  glob_t g{};
+  const std::filesystem::path snaps =
+      std::filesystem::path(home ? home : "") / ".cache/huggingface/hub/models--RadixArk--Qwen3.8-27B-NVFP4/snapshots";
   std::string out;
-  if (glob(pattern.c_str(), 0, nullptr, &g) == 0 && g.gl_pathc > 0) out = g.gl_pathv[0];
-  globfree(&g);
+  std::error_code ec;
+  for (const auto& d : std::filesystem::directory_iterator(snaps, ec)) {
+    const std::string f = (d.path() / "tokenizer.json").string();
+    if (std::filesystem::exists(f, ec) && (out.empty() || f < out)) out = f;
+  }
   return out;
 }
 
@@ -529,7 +533,10 @@ void test_tool_calls() {
 // response_format with no tools (stage 2): at most two newlines, then the JSON answer; refusals keep the s1 texts.
 void test_response_format() {
   const ojson sch = ojson::parse(R"({"type": "object", "properties": {"answer": {"type": "string"}}, "required": ["answer"]})");
-  Grammar rf = g_comp->response_format(sch, kSchemaParam);
+  // Built in place: against MSVC's std::optional, json's implicit conversion operator makes a bare ojson argument
+  // ambiguous (2 candidates), so the Windows build would not compile it.
+  const std::optional<ojson> osch(std::in_place, sch);
+  Grammar rf = g_comp->response_format(osch, kSchemaParam);
   ACCEPTS(rf, R"({"answer": "42"})");
   ACCEPTS(rf, "\n" + std::string(R"({"answer": "42"})"));
   ACCEPTS(rf, "\n\n" + std::string(R"({"answer": "42"})"));
@@ -545,7 +552,7 @@ void test_response_format() {
   Grammar js = g_comp->json_schema(sch, kSchemaParam);
   EXPECT(&js.impl() != &rf.impl());
   REJECTS(js, "\n\n" + std::string(R"({"answer": "42"})"));
-  EXPECT(&g_comp->response_format(sch, kSchemaParam).impl() == &rf.impl());
+  EXPECT(&g_comp->response_format(osch, kSchemaParam).impl() == &rf.impl());
   EXPECT_EQ(refusal([&] { (void)g_comp->response_format(ojson::parse(R"({"type": "string", "pattern": "a"})"), kSchemaParam); }),
             "unsupported_json_schema|" + kSchemaParam + ": the keyword 'pattern' at \"\"" + kSupported);
   // The stop token only once the answer is complete.

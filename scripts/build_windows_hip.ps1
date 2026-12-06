@@ -1,18 +1,23 @@
-# Builds the HIP engine on Windows from a clean tree: ragon-run.exe, the host tools and the host tests.
+# Builds the HIP engine on Windows from a clean tree: ragon-serve.exe and ragon-run.exe with structured output,
+# the host tools and the host tests.
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build_windows_hip.ps1 -Build <dir> [-Test]
-#     [-HipPath <TheRock build or install>] [-VcpkgRoot <vcpkg>]
+#     [-HipPath <TheRock build or install>] [-VcpkgRoot <vcpkg>] [-XgrammarPrefix <dir>]
 #
 # Needs: Visual Studio 2022 (or its Build Tools) with the C++ workload, for vcvars64, cmake and ninja;
 # -HipPath (default HIP_PATH) = a TheRock build or install (bin\ and lib\llvm\bin\clang++.exe); -VcpkgRoot
 # (default VCPKG_ROOT) = a vcpkg with the x64-windows triplet holding icu, pcre2, nlohmann-json, libjpeg-turbo,
-# libpng and libwebp. -Test runs ctest with vcpkg's DLLs on PATH. The build directory is created fresh; nothing
-# outside it is written.
+# libpng and libwebp; -XgrammarPrefix (default RAGON_XGRAMMAR_PREFIX) = the install prefix of XGrammar, the grammar
+# library's dependency (cmake/grammar.cmake): when it holds no lib\xgrammar.lib, the script builds the release pinned
+# in scripts/build_xgrammar.sh there once, C++ core only, with the engine's own clang++ and C runtime (a static
+# archive must match both). -Test runs ctest with vcpkg's DLLs on PATH. The build directory is created fresh;
+# nothing outside it and the XGrammar prefix is written.
 param(
   [Parameter(Mandatory = $true)][string]$Build,
   [string]$Source = '',
   [string]$HipPath = $env:HIP_PATH,
   [string]$VcpkgRoot = $env:VCPKG_ROOT,
+  [string]$XgrammarPrefix = $env:RAGON_XGRAMMAR_PREFIX,
   [switch]$Test,
   [switch]$KeepGoing  # build every target that can be built, past the first failure (ninja -k 0)
 )
@@ -24,6 +29,7 @@ if (-not $HipPath -or -not (Test-Path "$HipPath\lib\llvm\bin\clang++.exe")) {
 if (-not $VcpkgRoot -or -not (Test-Path "$VcpkgRoot\installed\x64-windows")) {
   throw '-VcpkgRoot (or VCPKG_ROOT) must name a vcpkg with the x64-windows triplet'
 }
+if (-not $XgrammarPrefix) { throw '-XgrammarPrefix (or RAGON_XGRAMMAR_PREFIX) must name the XGrammar install prefix' }
 # Both are resolved before vcvars64, which sets VCPKG_ROOT to Visual Studio's bundled vcpkg.
 $hip = (Resolve-Path $HipPath).Path
 $vcpkg = ((Resolve-Path $VcpkgRoot).Path -replace '\\', '/') + '/installed/x64-windows'
@@ -41,11 +47,45 @@ $cmake = "$vs\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
 $ninja = "$vs\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe"
 
 $h = $hip -replace '\\', '/'
+New-Item -ItemType Directory -Force $XgrammarPrefix | Out-Null
+$xg = (Resolve-Path $XgrammarPrefix).Path -replace '\\', '/'
+if (-not (Test-Path "$xg/lib/xgrammar.lib")) {
+  # The pin is build_xgrammar.sh's (one release for every platform), checked by commit sha before it is built.
+  $pin = Get-Content (Join-Path $Source 'scripts\build_xgrammar.sh')
+  $tag = ($pin | Select-String '^XGRAMMAR_TAG=(.+)$').Matches[0].Groups[1].Value
+  $sha = ($pin | Select-String '^XGRAMMAR_SHA=(.+)$').Matches[0].Groups[1].Value
+  $url = ($pin | Select-String '^XGRAMMAR_URL=(.+)$').Matches[0].Groups[1].Value
+  $src = "$xg/src"
+  if (Test-Path $src) { Remove-Item -Recurse -Force $src }
+  & git clone --quiet --branch $tag --depth 1 $url $src
+  if ($LASTEXITCODE) { throw "XGrammar clone failed ($LASTEXITCODE)" }
+  $got = (& git -C $src rev-parse HEAD).Trim()
+  if ($got -ne $sha) { throw "XGrammar $tag is $got, expected $sha; refusing to build" }
+  & git -C $src submodule update --quiet --init --depth 1 3rdparty/dlpack
+  if ($LASTEXITCODE) { throw "XGrammar dlpack submodule failed ($LASTEXITCODE)" }
+  # XGrammar's cmake/config.cmake sets its Python bindings ON with a plain set(); a config.cmake in the build
+  # directory is read first and replaces it (as build_xgrammar.sh does). Its flags carry -Werror and -flto=auto:
+  # no LTO, as on Linux, so the archive is plain objects; and its warnings stay warnings, since upstream builds
+  # Windows with MSVC and clang for the MSVC target finds 3 more kinds (the CRT's deprecations, GCC pragmas, a
+  # missing return after its unreachable macro).
+  New-Item -ItemType Directory -Force "$src/build-ragon" | Out-Null
+  @('set(XGRAMMAR_BUILD_PYTHON_BINDINGS OFF)', 'set(XGRAMMAR_BUILD_CXX_TESTS OFF)', 'set(XGRAMMAR_ENABLE_CPPTRACE OFF)',
+    'set(XGRAMMAR_ENABLE_COVERAGE OFF)', 'set(XGRAMMAR_ENABLE_INTERNAL_CHECK OFF)') | Set-Content "$src/build-ragon/config.cmake"
+  & $cmake -S $src -B "$src/build-ragon" -G Ninja "-DCMAKE_MAKE_PROGRAM=$ninja" -DCMAKE_BUILD_TYPE=Release `
+    "-DCMAKE_CXX_COMPILER=$h/lib/llvm/bin/clang++.exe" "-DCMAKE_C_COMPILER=$h/lib/llvm/bin/clang.exe" `
+    "-DCMAKE_INSTALL_PREFIX=$xg" "-DCMAKE_CXX_FLAGS=-fno-lto -Wno-error -D_CRT_SECURE_NO_WARNINGS"
+  if ($LASTEXITCODE) { throw "XGrammar configure failed ($LASTEXITCODE)" }
+  & $cmake --build "$src/build-ragon"
+  if ($LASTEXITCODE) { throw "XGrammar build failed ($LASTEXITCODE)" }
+  & $cmake --install "$src/build-ragon"
+  if ($LASTEXITCODE) { throw "XGrammar install failed ($LASTEXITCODE)" }
+  @("tag $tag", "sha $sha") | Set-Content "$xg/XGRAMMAR_VERSION"
+}
 if (Test-Path $Build) { Remove-Item -Recurse -Force $Build }
 & $cmake -S $Source -B $Build -G Ninja "-DCMAKE_MAKE_PROGRAM=$ninja" -DRAGON_BACKEND=hip -DCMAKE_BUILD_TYPE=Release `
   "-DCMAKE_CXX_COMPILER=$h/lib/llvm/bin/clang++.exe" "-DCMAKE_HIP_COMPILER=$h/lib/llvm/bin/clang++.exe" `
   "-DCMAKE_PREFIX_PATH=$vcpkg;$h" "-DCMAKE_HIP_FLAGS=--rocm-device-lib-path=$h/lib/llvm/amdgcn/bitcode" `
-  "-DCMAKE_HIP_FLAGS_RELEASE=-O3 -DNDEBUG" "-DCMAKE_EXE_LINKER_FLAGS="
+  "-DCMAKE_HIP_FLAGS_RELEASE=-O3 -DNDEBUG" "-DCMAKE_EXE_LINKER_FLAGS=" -DRAGON_GRAMMAR=ON "-DRAGON_XGRAMMAR_PREFIX=$xg"
 if ($LASTEXITCODE) { throw "configure failed ($LASTEXITCODE)" }
 if ($KeepGoing) { & $cmake --build $Build -- -k 0 } else { & $cmake --build $Build }
 if ($LASTEXITCODE) { throw "build failed ($LASTEXITCODE)" }
