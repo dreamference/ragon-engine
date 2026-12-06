@@ -39,6 +39,8 @@ if ($Test) {
     $why = if ($env:RAGON_TOKENIZER_JSON) { "not found: $env:RAGON_TOKENIZER_JSON" } else { 'none given' }
     throw "-Test needs -Model <model directory> holding tokenizer.json (or RAGON_TOKENIZER_JSON naming the file): the grammar and structured tests read it ($why)"
   }
+  # ctest runs each test in its build directory, so a relative path would name another file there.
+  $env:RAGON_TOKENIZER_JSON = (Resolve-Path $env:RAGON_TOKENIZER_JSON).Path
 }
 # Both are resolved before vcvars64, which sets VCPKG_ROOT to Visual Studio's bundled vcpkg.
 $hip = (Resolve-Path $HipPath).Path
