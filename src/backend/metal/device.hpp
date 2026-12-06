@@ -50,7 +50,16 @@ struct Queue {
   // else the engine stops: a dispatch above maxTotalThreadsPerThreadgroup is invalid and computes garbage
   // (the M2 Ultra caps topk16_rows at 832 threads where the M5 allows 1024).
   uint32_t threads(const char* name, uint32_t want, bool shrink = false);
-  View alloc(size_t bytes);  // shared storage, zeroed
+  View alloc(size_t bytes);  // shared storage, zeroed and locked (wire)
+  // Locks [p, p+n) in memory (mlock): every buffer and every in-place weight page. Unlocked, macOS hands the pages a
+  // slot has not touched yet to other processes and a GPU pass takes them back at once (on the M2 Ultra under a
+  // ballast: ~13 GB in one pass, while the ballast had pushed available memory to 12 GB), so the start's plan would
+  // not be held; locked, the 4 x 262,144 server holds its ~95 GB from the start at the same speed.
+  static void wire(const void* p, size_t n);
+  // Unlocks a buffer the model drops while loading (Model::to_q4: the FP8 source of a Q4 projection, wrapped in place,
+  // whose file pages would otherwise stay locked beside the Q4 copy: about half the projections' bytes again).
+  static void unwire(const View& v);
+  static size_t wired_bytes, wire_refused_bytes;
   id<MTLComputeCommandEncoder> encoder();
   id<MTLComputeCommandEncoder> pre(id<MTLComputeCommandEncoder> e) {
     if (conc_enc_ && !first_ && !overlap_) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];

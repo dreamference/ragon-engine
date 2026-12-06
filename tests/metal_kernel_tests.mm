@@ -327,6 +327,11 @@ int main(int argc, char** argv) {
   if (use >= 0) test_flash2(q, use);
   test_topk16(q, topk_threads ? topk_threads : q.threads("topk16_rows", 1024, true));
   test_gdn_split(q);
+  {  // every buffer is locked (device.hpp: unlocked, macOS hands untouched pages to other processes)
+    const size_t before = Queue::wired_bytes, n = size_t(64) << 20;
+    const View b = q.alloc(n);
+    check(Queue::wired_bytes - before == [b.buf length] && Queue::wire_refused_bytes == 0, "alloc locks its 64 MiB");
+  }
   std::printf("%s: %d failed\n", fails ? "FAIL" : "PASS", fails);
   return fails ? 1 : 0;
 }
