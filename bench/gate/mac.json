@@ -1,0 +1,18 @@
+{
+ "platform": "mac",
+ "box": "the Mac validate box (Mac Studio M2 Ultra, Apple GPU family 8, 128 GB unified memory)",
+ "model": {"repo": "RadixArk/Qwen3.8-27B-NVFP4", "revision": "52d1adc5f38aa5ebf099c29ed7025ba34cfbb854",
+           "local": "radixark-Qwen3.8-27B-NVFP4"},
+ "draft": {"repo": "dreamference/qwen3.8-27b-dflash2-nvfp4-scalesearch", "revision": "models-2026-11-01",
+           "local": "dflash2-scalesearch"},
+ "sparse_head": {"repo": "dreamference/qwen3.8-27b-sparse-head", "revision": "models-2026-11-01",
+                 "local": "dflash2-scalesearch/sparse-head"},
+ "served_model_name": "RadixArk/Qwen3.8-27B-NVFP4",
+ "serve_args": ["--max-context", "262144", "--sessions", "4", "--chunk", "2048"],
+ "p1_cases": {
+  "host-reserve": {"--host-reserve-mb": "10000000"},
+  "pool-larger-than-host": {"--max-context": "262144", "--sessions": "16"}
+ },
+ "p2": {"server_flags": {"--admit-reserve-mb": "12288"}, "target_mb": 10240, "streams": 8, "ballast_after_s": 60},
+ "p3": {"server_flags": {"--sessions": "8", "--max-context": "65536"}, "streams": 16, "warm": true}
+}

@@ -36,6 +36,7 @@ THROUGHPUT = {"L1": ("stream_decode_tps_mean",)}
 THROUGHPUT.update({s: ("stream_decode_tps_mean", "aggregate_e2e_tps") for s in L2})
 REPORTED = {"L3": ("cold_start_s",), "L4": ("ttft_s",)}
 P4_ADMIT_S = 10.0
+FREEZE_S = 30.0          # a gap between two memory samples (taken every 0.5 s) above this is a freeze
 L1_SPREAD_RERUN = 0.05   # an L1 spread above 5% of its median is run once more
 # P4's bar is the L1 median minus the larger of the L1 spread and this share of the median. The spread of three
 # fresh-server L1 runs was 0.01 tok/s on Windows (one run on the Mac), while the same build's decode after pressure
@@ -105,8 +106,9 @@ def diff(a, b):
     return sorted(k for k in set(a) | set(b) if a.get(k) != b.get(k))
 
 
-def evaluate(records, previous=None, reps=3):
-    """The checks, as a list of {name, ok, detail}; ok is True, False, or None for "not compared"."""
+def evaluate(records, previous=None, reps=3, steps=None):
+    """The checks, as a list of {name, ok, detail}; ok is True, False, or None for "not compared" and for a step the
+    run left out (gate.py --steps; `steps` the records it planned, None for all)."""
     checks = []
 
     def add(name, ok, detail="", fault=False):
@@ -115,6 +117,9 @@ def evaluate(records, previous=None, reps=3):
     for step in STEPS:
         recs = records.get(step) or []
         done = [r for r in recs if r.get("done")]
+        if steps is not None and step not in steps and not recs:
+            add(f"{step} ran {reps} times", None, "not run (left out of this run's steps)")
+            continue
         add(f"{step} ran {reps} times", len(done) == reps, f"{len(done)} of {reps}")
 
     servers = [(s, r.get("rep"), r["server"]) for s in STEPS for r in records.get(s) or [] if r.get("server")]
@@ -208,7 +213,21 @@ def evaluate(records, previous=None, reps=3):
             f"{r.get('health_failures')} failures in {r.get('health_checks')} checks")
         add(f"P2#{rep} the memory guard never fired", r.get("guard_fired") is False, r.get("guard_line") or "")
         m = r.get("mem_available_mb_min")
-        add(f"P2#{rep} MemAvailable never below {FLOOR_MB} MB", m is not None and m >= FLOOR_MB, f"minimum {m} MB")
+        add(f"P2#{rep} available memory never below {FLOOR_MB} MB", m is not None and m >= FLOOR_MB,
+            f"minimum {m} MB")
+
+    for step in ("P2", "P3", "P4"):
+        for r in records.get(step) or []:
+            if "failure" in r and "server" not in r:
+                continue   # the step's failure is its "ran" check
+            srv, mem = r.get("server") or {}, r.get("memory") or {}
+            add(f"{step}#{r['rep']} the server was not killed", srv.get("alive") is not False,
+                "alive" if srv.get("alive") is not False else f"exit {srv.get('exit')}" +
+                ("" if srv.get("guard_fired") else " with the guard silent: killed by the kernel"
+                 if srv.get("exit") == -9 else ""))
+            g = mem.get("longest_gap_s")
+            add(f"{step}#{r['rep']} no freeze (memory samples at most {FREEZE_S:.0f} s apart)",
+                g is not None and g <= FREEZE_S, f"longest gap {g} s")
 
     unloaded = {r["rep"]: r.get("outputs") or {} for r in records.get("L2-16-warm") or []}
     for r in records.get("P3") or []:
