@@ -25,8 +25,8 @@ of more than FREEZE_S between two samples is a freeze. On SIGTERM (mac-hold's ex
 are stopped before the driver exits. A finished step is not run again: re-running the same command resumes. --deadline stops before a step that
 cannot finish by then (exit 4, the summary says incomplete).
 
-Before every server start the gate makes room (make_room: its ballast gone, the page cache pushed out), and records
-the prefix KV store each server got; an L1 or P2+P4 whose server got less than it asked for runs once more, the first
+Before every server start the gate makes room (make_room: its ballast gone; on Linux the page cache pushed out), and
+records the prefix KV store each server got; an L1 or P2+P4 whose server got less than it asked for runs once more, the first
 attempt kept beside it, and a second short store leaves the run a SETUP FAULT.
 
 Exit: 0 the pass rule holds, 1 it fails, 2 the run could not start, 4 incomplete or a setup fault.
@@ -370,6 +370,13 @@ class Gate:
                 b.terminate()
                 b.wait(60)
         self.ballasts = []
+        keys = ("mem_available_mb", "mem_free_mb", "cached_mb")
+        if hostmem.MAC:
+            # The Metal server keeps no prefix KV store: its plan reads the kernel's level (128,450 MB available at
+            # every start on the 128 GB validate box), so there is no cache to push out and the room is the ballast gone.
+            m = mem_now()
+            return {"before": {k: m.get(k) for k in keys}, "cache_at_release_mb": None,
+                    "after": {k: m.get(k) for k in keys}, "seconds": 0.0, "squeeze": False}
         label, self.sampler.label = self.sampler.label, "room"   # the squeeze is not the step's memory figure
         t0, before = time.time(), mem_now()
         cap = hostmem.total_mb()
@@ -392,9 +399,8 @@ class Gate:
             last = m["mem_free_mb"]
             time.sleep(1.0)
         self.sampler.label = label
-        keys = ("mem_available_mb", "mem_free_mb", "cached_mb")
         return {"before": {k: before[k] for k in keys}, "cache_at_release_mb": squeezed["cached_mb"],
-                "after": {k: m[k] for k in keys}, "seconds": round(time.time() - t0, 1)}
+                "after": {k: m[k] for k in keys}, "seconds": round(time.time() - t0, 1), "squeeze": True}
 
     def n_streams(self, url, n, out, label, warm=False):
         cmd = [sys.executable, str(AGENTLONG / "n_streams.py"), "--url", url, "--streams", str(n), "--out", str(out),
@@ -735,7 +741,8 @@ class Gate:
         (self.out / "summary.json").write_text(json.dumps(summary, indent=1) + "\n")
         print(passrule.render(checks))
         for k, st in summary["prefix_kv_store"].items():
-            print(f"store {k}: " + (f"{st['mb']} of {st['asked']} MB" if st else "no prefix KV store line"))
+            print(f"store {k}: " + (f"{st['mb']} of {st['asked']} MB" if st else
+                                    "none (the server printed no prefix KV store line; Metal keeps none)"))
         for a in summary["short_store_attempts"]:
             print(f"short-store attempt {a['step']}#{a['rep']} kept at {a['kept']}: {a['store']['line']}")
         print(out + ("" if complete else " (incomplete)"))
