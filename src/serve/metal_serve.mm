@@ -837,7 +837,7 @@ struct Server {
   bool repetition_completed = false;
   int keepalive_ms = 15000;
   long started = std::time(nullptr);
-  long admit_reserve_mb = 8192;           // --admit-reserve-mb: 503 host_memory_low below it (0: off)
+  long admit_reserve_mb = 24576;          // --admit-reserve-mb: 503 host_memory_low below it (0: off)
   std::atomic<long> memory_refusals{0};
 };
 
@@ -1209,7 +1209,10 @@ int main(int argc, char** argv, char** envp) {
     // the request that evicts a long conversation pays its write (0.8 s at 100K).
     std::string draft_dir, sparse_head_dir, reopen = "memory";
     int port = 8000, max_ctx = 65536, chunk = 2048, keepalive_s = 15, spec_block = 0, sessions = 1;
-    long host_reserve_mb = 16384, admit_reserve_mb = 8192;  // the CUDA server's defaults
+    // The start keeps the CUDA server's 16,384 MB free. Requests are refused below 24,576 MB, not CUDA's 8,192: macOS
+    // defends ~15 % of memory by swapping, so with this server's ~95 GB locked on a 128 GB M2 Ultra a ballast aiming at
+    // 10 GB swapped 58,888 pages and stalled at 19.7 GB; at 22-23.6 GB available it swapped 404 pages in 300 s.
+    long host_reserve_mb = 16384, admit_reserve_mb = 24576;
     for (int i = 1; i < argc; ++i) {
       const std::string a = argv[i];
       auto next = [&]() -> std::string {
