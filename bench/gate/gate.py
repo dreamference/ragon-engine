@@ -490,7 +490,8 @@ class Gate:
             (d / f"{case}.log").write_text(txt)
             reason = next((ln.strip() for ln in txt.splitlines() if "refus" in ln), "")
             res.append({"case": case, "flags": extra, "exit": rc, "seconds": round(time.time() - t0, 1),
-                        "reason": reason[:300], "loading_seen": bool(re.search(r"^loading", txt, re.M))})
+                        "reason": reason[:300],
+                        "loading_seen": bool(re.search(self.profile.get("loading_marker", r"^loading"), txt, re.M))})
         self.save(rep, "P1", {"done": True, "refusals": res})
 
     def step_p2_p4(self, rep):
