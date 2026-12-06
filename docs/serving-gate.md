@@ -114,3 +114,7 @@ sessions and 16 warm streams but serves at `--max-context 131072`: t14's prompt 
 65,536 it stopped after 85 tokens with finish `length` where the unloaded run wrote 613, on both Studios. 8 slots at
 131,072 hold about as much as the default 4 at 262,144. A run leaves steps out with `--steps` (for instance the pressure steps and the loads they
 compare with: `--steps L1,L2-8-cold,L2-16-warm,P1,P2+P4,P3`); the pass rule reports a step left out as not run.
+The Metal server keeps no prefix KV store and prints no store line, so on the Mac the room before a server start is
+only the gate's ballast gone (no page cache squeeze), every server's store reads "none", and no Mac run is a store
+setup fault. P4 takes the same bar: on the Mac validate box's three reps (L1 median 39.08 tok/s, spread 0.02) the 2 % floor
+sets it at 38.298.
