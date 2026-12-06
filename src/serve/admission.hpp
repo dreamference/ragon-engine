@@ -214,8 +214,6 @@ inline MemoryBudget memory_budget(size_t fixed_bytes, long dev_free_mb, long dev
   return {host_avail_mb, host_reserve_mb, false};
 }
 
-// The host's installed memory in MB (src/serve/host_memory.cpp); -1 when it cannot be read.
-long host_total_mb();
 
 // The smallest start the given configuration can make: one session at one KV page (64 positions) with the plan's fixed
 // part (weights, scratch, with --kv-pages the prefix KV store and a one-page pool). No --sessions, --max-context or

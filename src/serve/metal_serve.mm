@@ -44,6 +44,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <climits>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -837,7 +838,7 @@ struct Server {
   bool repetition_completed = false;
   int keepalive_ms = 15000;
   long started = std::time(nullptr);
-  long admit_reserve_mb = 24576;          // --admit-reserve-mb: 503 host_memory_low below it (0: off)
+  long admit_reserve_mb = 0;              // --admit-reserve-mb: 503 host_memory_low below it (0: off)
   std::atomic<long> memory_refusals{0};
 };
 
@@ -1208,11 +1209,12 @@ int main(int argc, char** argv, char** envp) {
     // costs nothing per request (A/B on an M5 Pro: every row within 2 %); the drive tier (DIR) stays opt-in because
     // the request that evicts a long conversation pays its write (0.8 s at 100K).
     std::string draft_dir, sparse_head_dir, reopen = "memory";
-    int port = 8000, max_ctx = 65536, chunk = 2048, keepalive_s = 15, spec_block = 0, sessions = 1;
-    // The start keeps the CUDA server's 16,384 MB free. Requests are refused below 24,576 MB, not CUDA's 8,192: macOS
-    // defends ~15 % of memory by swapping, so with this server's ~95 GB locked on a 128 GB M2 Ultra a ballast aiming at
-    // 10 GB swapped 58,888 pages and stalled at 19.7 GB; at 22-23.6 GB available it swapped 404 pages in 300 s.
-    long host_reserve_mb = 16384, admit_reserve_mb = 24576;
+    const long total_mb = host_total_mb();
+    const uint64_t memsize = total_mb > 0 ? uint64_t(total_mb) << 20 : 0;
+    int port = 8000, max_ctx = metal_default_context(memsize), chunk = 2048, keepalive_s = 15, spec_block = 0;
+    std::optional<int> requested_sessions;
+    std::optional<long> requested_host_reserve_mb;
+    long admit_reserve_mb = metal_admit_reserve_mb(memsize);
     for (int i = 1; i < argc; ++i) {
       const std::string a = argv[i];
       auto next = [&]() -> std::string {
@@ -1236,13 +1238,15 @@ int main(int argc, char** argv, char** envp) {
       else if (a == "--draft") draft_dir = next();
       else if (a == "--spec-block") spec_block = std::atoi(next().c_str());
       else if (a == "--sparse-head-dir") sparse_head_dir = next();
-      else if (a == "--sessions") sessions = std::atoi(next().c_str());
+      else if (a == "--sessions") requested_sessions = std::atoi(next().c_str());
       else if (a == "--reopen") reopen = next();
-      else if (a == "--host-reserve-mb") host_reserve_mb = std::atol(next().c_str());
+      else if (a == "--host-reserve-mb") requested_host_reserve_mb = std::atol(next().c_str());
       else if (a == "--admit-reserve-mb") admit_reserve_mb = std::atol(next().c_str());
       else return usage();
     }
-    if (model_dir.empty() || max_ctx < 2 || chunk < 1 || sessions < 1 || sessions > 16 || (report != "incomplete" && report != "completed") ||
+    if (model_dir.empty() || max_ctx < 2 || chunk < 1 || (requested_sessions && (*requested_sessions < 1 || *requested_sessions > 16)) ||
+        requested_host_reserve_mb.value_or(0) < 0 || admit_reserve_mb < 0 || admit_reserve_mb > LONG_MAX - kMetalStartMarginMb ||
+        (report != "incomplete" && report != "completed") ||
         (pretokenizer != "production" && pretokenizer != "checkpoint") || reopen.empty())
       return usage();
     while (model_dir.size() > 1 && model_dir.back() == '/') model_dir.pop_back();
@@ -1263,25 +1267,23 @@ int main(int argc, char** argv, char** envp) {
     const std::string head_dir = draft_dir.empty() ? "" : sparse_head_dir.empty() ? draft_dir + "/sparse-head"
                                                                                   : sparse_head_dir;
 
-    // Admission at start, the CUDA server's rule (serve/host_memory.hpp) with the Metal plan: the checkpoints' files,
-    // every session slot with its snapshots at --max-context (slot_plan.hpp, read from config.json) and the scratch
-    // must leave --host-reserve-mb of available memory, else ragon-serve exits 3 with the reason before it opens
-    // the GPU or reads a weight. 0 switches it off.
+    // Keep room for admission and an additional 8 GiB while sizing the default. An explicit host reserve
+    // remains available for a manually sized pool. Both checks run before loading weights or opening Metal.
+    const long default_reserve_mb = std::max(16384L, admit_reserve_mb + kMetalStartMarginMb);
+    const long host_reserve_mb = requested_sessions ? requested_host_reserve_mb.value_or(default_reserve_mb)
+                                                   : std::max(default_reserve_mb, requested_host_reserve_mb.value_or(0));
     const ragon::metal::SlotShape shape = Model::plan_shape(model_dir, draft_dir, chunk);
     MemoryPlan plan;
     plan.weights = checkpoint_bytes(model_dir) + checkpoint_bytes(draft_dir) + checkpoint_bytes(head_dir);
     plan.per_session = ragon::metal::session_bytes(shape, max_ctx, snaps);
-    plan.session_count = sessions;
-    plan.sessions = plan.per_session * size_t(sessions);
     plan.scratch = kMetalScratchBytes;
     const long avail = host_available_mb();
-    if (host_reserve_mb > 0) {
-      const std::string why = refuse_start(plan, avail, host_reserve_mb);
-      if (!why.empty()) {
-        std::fprintf(stderr, "ragon-serve: refused to start: %s\n", why.c_str());
-        return 3;
-      }
+    const auto why = metal_session_plan(plan, memsize, avail, requested_sessions.value_or(0), host_reserve_mb);
+    if (!why.empty()) {
+      std::fprintf(stderr, "ragon-serve: refused to start: %d tokens per session: %s\n", max_ctx, why.c_str());
+      return 3;
     }
+    const int sessions = plan.session_count;
     std::fprintf(stderr, "metal serve: memory plan %s (weights %s, %d sessions x %s, scratch %s), %ld MB available, "
                  "kept free %ld MB; requests refused below %ld MB\n", gb(plan.total()).c_str(), gb(plan.weights).c_str(),
                  sessions, gb(plan.per_session).c_str(), gb(plan.scratch).c_str(), avail, host_reserve_mb, admit_reserve_mb);
