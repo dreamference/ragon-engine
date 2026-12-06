@@ -20,7 +20,7 @@ A follow-up message should cost one pass plus its new tokens, and a new session 
 
 **Long context.** The native 262,144 tokens are supported; the KV read then dominates the pass (8.6 GB in FP8), so decode slows to roughly a third less than the table's rows. A 4-bit KV option for sessions above 64k tokens is the mitigation, measured in M5. YaRN to 1M tokens is possible with the model card's `rope_parameters` override, costs 33 GB of KV per session, and is deferred.
 
-### 11.1 Automatic prefix sharing (0.9.10, paged pool only)
+### 11.1 Automatic prefix sharing (0.9.10, off by default; opt-in with `--auto-prefix`, paged pool only)
 
 This subsection holds only with `--kv-pages`. Without pages the engine behaves as before, byte for byte. The reclaim order and the state arena that serve it are in [BATCHING §5.3](./DREAMFERENCE_RAGON_ENGINE_BATCHING.md).
 
@@ -78,6 +78,6 @@ Park costs one 157 MB device copy (about 1 ms), plus the ring when it is kept. N
 
 **Output does not change.** Every resume, whatever its source (the session's own state, a donor session, a fork or the store), uses a state captured by a prefill at a multiple of 32, KV written by a prefill of the same tokens at the same positions, and recomputes every later position. That is what exact resumes already do. Parking only holds an exact source longer. For any request sequence and any pool size, at temperature 0 and a fixed seed, automatic sharing on and off give the same tokens and logprobs. The check runs at a pool small enough that parks, trims and reattaches happen, and it fails if those counters stay at 0.
 
-**The switch.** `--auto-prefix` is on by default whenever `--kv-pages` is on. `--no-auto-prefix` restores the earlier behaviour exactly: no rungs past 32,768 positions, no park, a session's eviction drops the whole conversation. Explicit forks and the store's shared beginnings work either way. `RAGON_AUTO_PREFIX=0` or `1` overrides both flags. `--prefix-rung-tokens 0` turns off the middle ladder only; window and end rungs stay. `/v1/models` lists the feature `"auto-prefix"` when it is on. If the 0.9.10 gates are not green by 2026-12-08, the release ships with `--no-auto-prefix` as its default and nothing else changes.
+**The switch.** Automatic prefix sharing is off by default in 0.9.10; it is opt-in with `--auto-prefix`, which needs the page pool (the server refuses `--auto-prefix` without `--kv-pages`). `--no-auto-prefix` (the default) keeps the earlier behaviour: no rungs past 32,768 positions, no park, a session's eviction drops the whole conversation. Explicit forks and the store's shared beginnings work either way. `RAGON_AUTO_PREFIX=0` or `1` overrides both flags. `--prefix-rung-tokens 0` turns off the middle ladder only; window and end rungs stay. `/v1/models` lists the feature `"auto-prefix"` when it is on.
 
 **Counters** (`/metrics`): `ragon:prefix_hit_tokens_total{source="own|fork|donor|tree"}` and `ragon:prefix_hits_total{source}` (`sglang:cached_tokens_total` stays their sum), `ragon:kv_shared_pages`, `ragon:kv_tree_pages`, `ragon:prefix_states`, `ragon:session_parks_total`, `ragon:session_reattaches_total`, `ragon:reattach_reprefill_tokens_total`, and the eviction counters listed in BATCHING §5.3.
