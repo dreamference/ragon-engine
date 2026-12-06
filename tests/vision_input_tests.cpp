@@ -3,12 +3,16 @@
 // independent reference, the patch order and normalisation, the registry, the expansion of the placeholders, the
 // template's placeholders and URL order on both routes, and the M-RoPE table against get_rope_index's rule. No GPU and
 // no model; the comparisons with production's own pixels need its image (ragon-run --vision-check).
+// The Metal build (RAGON_API_HOST_ONLY) has no image path, so there only the refusal of images runs: every image
+// part, current or historical, is a 400 before the text-only parser drops it (a dropped image is a made-up answer).
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#ifndef RAGON_API_HOST_ONLY
 #include <jpeglib.h>
 #include <png.h>
 #include <webp/encode.h>
+#endif
 
 #include <cmath>
 #include <cstdio>
@@ -18,9 +22,11 @@
 
 #include <nlohmann/json.hpp>
 
-#include "core/engine.hpp"
 #include "serve/api.hpp"
+#ifndef RAGON_API_HOST_ONLY
+#include "core/engine.hpp"
 #include "serve/image_input.hpp"
+#endif
 
 using json = nlohmann::ordered_json;
 using namespace ragon::serve;
@@ -35,6 +41,40 @@ void expect(bool ok, const std::string& what) {
   }
 }
 
+void test_backend_without_vision(const char* backend) {
+  const json user = {{"role", "user"}, {"content", "continue"}};
+  const json assistant = {{"role", "assistant"}, {"content", "ok"}};
+  const json chat_part = {{"type", "image_url"}, {"image_url", {{"url", "data:image/png;base64,AA=="}}}};
+  const json response_part = {{"type", "input_image"}, {"image_url", "data:image/png;base64,AA=="}};
+  auto refused = [&backend](const json& items, bool responses) {
+    try {
+      if (responses) parse_responses_request({{"input", items}}, false, false, backend);
+      else parse_request({{"messages", items}}, true, false, backend);
+    } catch (const std::invalid_argument& e) {
+      return std::string(e.what()) == std::string("images are not supported on the ") + backend + " backend";
+    }
+    return false;
+  };
+  for (bool responses : {false, true}) {
+    const json image = {{"role", "user"}, {"content", json::array({responses ? response_part : chat_part})}};
+    expect(refused(json::array({image}), responses), "unsupported backend refuses the current image");
+    expect(refused(json::array({image, assistant, user}), responses), "unsupported backend refuses a historical image");
+  }
+  for (const char* type : {"function_call_output", "custom_tool_call_output"}) {
+    const json tool = {{"type", type}, {"call_id", "c"}, {"output", json::array({response_part})}};
+    expect(refused(json::array({tool, user}), true), "unsupported backend refuses a historical tool image");
+  }
+  // Image-looking text is ordinary input, including a literal placeholder token.
+  const std::string text = "explain image_url and <|image_pad|>";
+  const json chat = {{"messages", json::array({{{"role", "user"}, {"content", text}}})}};
+  const json response = {{"input", text}};
+  expect(parse_request(chat, true, false, backend).prompt_text == parse_request(chat, true).prompt_text,
+         "unsupported backend keeps the text-only chat prompt");
+  expect(parse_responses_request(response, false, false, backend).prompt_text == parse_responses_request(response).prompt_text,
+         "unsupported backend keeps the text-only Responses prompt");
+}
+
+#ifndef RAGON_API_HOST_ONLY
 std::string b64(const std::string& bytes) {
   static const char* t = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   std::string out;
@@ -349,39 +389,6 @@ void test_template_and_expansion() {
   expect(code == "invalid_image", "placeholders and images must match");
 }
 
-void test_backend_without_vision() {
-  const json user = {{"role", "user"}, {"content", "continue"}};
-  const json assistant = {{"role", "assistant"}, {"content", "ok"}};
-  const json chat_part = {{"type", "image_url"}, {"image_url", {{"url", "data:image/png;base64,AA=="}}}};
-  const json response_part = {{"type", "input_image"}, {"image_url", "data:image/png;base64,AA=="}};
-  auto refused = [](const json& items, bool responses) {
-    try {
-      if (responses) parse_responses_request({{"input", items}}, false, false, "HIP");
-      else parse_request({{"messages", items}}, true, false, "HIP");
-    } catch (const std::invalid_argument& e) {
-      return std::string(e.what()) == "images are not supported on the HIP backend";
-    }
-    return false;
-  };
-  for (bool responses : {false, true}) {
-    const json image = {{"role", "user"}, {"content", json::array({responses ? response_part : chat_part})}};
-    expect(refused(json::array({image}), responses), "unsupported backend refuses the current image");
-    expect(refused(json::array({image, assistant, user}), responses), "unsupported backend refuses a historical image");
-  }
-  for (const char* type : {"function_call_output", "custom_tool_call_output"}) {
-    const json tool = {{"type", type}, {"call_id", "c"}, {"output", json::array({response_part})}};
-    expect(refused(json::array({tool, user}), true), "unsupported backend refuses a historical tool image");
-  }
-  // Image-looking text is ordinary input, including a literal placeholder token.
-  const std::string text = "explain image_url and <|image_pad|>";
-  const json chat = {{"messages", json::array({{{"role", "user"}, {"content", text}}})}};
-  const json response = {{"input", text}};
-  expect(parse_request(chat, true, false, "HIP").prompt_text == parse_request(chat, true).prompt_text,
-         "unsupported backend keeps the text-only chat prompt");
-  expect(parse_responses_request(response, false, false, "HIP").prompt_text == parse_responses_request(response).prompt_text,
-         "unsupported backend keeps the text-only Responses prompt");
-}
-
 void test_rope_rows() {
   // [a, b, <vs>, image 2 x 3 merged (6), <ve>, c, <vs>, image 4 x 1 (4), <ve>, d]: transformers' get_rope_index gives
   // text at its running position, an image's (t, h, w) = (P, P + r, P + c), then P + max(rows, cols).
@@ -416,9 +423,13 @@ void test_rope_rows() {
   expect(ragon::Engine::rope_delta_after(cur) == -3, "the delta after the prompt");
 }
 
+#endif  // RAGON_API_HOST_ONLY
+
 }  // namespace
 
 int main() {
+  for (const char* backend : {"HIP", "Metal"}) test_backend_without_vision(backend);
+#ifndef RAGON_API_HOST_ONLY
   set_jpeg_decoder(JpegDecoder::Cpu);
   test_smart_resize();
   test_urls_and_formats();
@@ -426,8 +437,8 @@ int main() {
   test_resize();
   test_patches();
   test_template_and_expansion();
-  test_backend_without_vision();
   test_rope_rows();
+#endif
   std::printf(failures ? "VISION INPUT TESTS FAILED (%d)\n" : "all vision input tests passed\n", failures);
   return failures ? 1 : 0;
 }
