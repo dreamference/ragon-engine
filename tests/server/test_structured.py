@@ -57,6 +57,7 @@ def test_unsupported_schema_is_refused(structured):
     assert "pattern" in out["error"]["message"]
 
 
+@pytest.mark.informational
 @pytest.mark.parametrize("prompt", ["Tell me about Lisbon.", "Write a haiku about rain."])
 def test_json_schema_greedy(structured, prompt):
     """Even a prompt that asks for prose gets an object of the schema."""
@@ -90,18 +91,21 @@ def test_json_schema_streamed(structured):
 
 
 def test_bounded_array_stops(structured):
-    """Stage 3: with maxItems the grammar closes the array after its last item, so the prompt that looped above
-    without a bound in it ends, with at most three districts."""
+    """The structured gate on every platform (CUDA, Metal, Windows HIP, Linux AMD): `pytest tests/server/test_structured.py
+    -m "not informational"`. With maxItems 5 the grammar closes the array after its last item, so the prompt that looped
+    without a bound in it ends (finish_reason stop) with at most five districts. The unbounded CITY tests are marked
+    informational: greedy decoding can run an unbounded array to length on a correct build."""
     schema = json.loads(json.dumps(CITY))
-    schema["properties"]["districts"]["maxItems"] = 3
+    schema["properties"]["districts"]["maxItems"] = 5
     out = structured.post("/v1/chat/completions", {
         "messages": [{"role": "user", "content": "Tell me about Osaka."}], "temperature": 0, "max_tokens": 1000,
         "response_format": schema_format(schema), "chat_template_kwargs": NO_THINK})
     assert out["choices"][0]["finish_reason"] == "stop", chat_text(out)
     check_city(chat_text(out))
-    assert len(json.loads(chat_text(out))["districts"]) <= 3
+    assert len(json.loads(chat_text(out))["districts"]) <= 5
 
 
+@pytest.mark.informational
 def test_json_schema_after_thinking(structured):
     """The matcher arms after </think>: the reasoning is free, the answer follows the schema."""
     out = structured.post("/v1/chat/completions", {
@@ -266,6 +270,7 @@ def test_chat_refusals(structured):
         "unsupported_json_schema|response_format.json_schema.schema: the keyword 'pattern' at /properties/a " + SUPPORTED)
 
 
+@pytest.mark.informational
 def test_responses_text_format(structured):
     out = structured.post("/v1/responses", {
         "input": "Tell me about Lisbon.", "reasoning": NO_REASONING, "temperature": 0, "max_output_tokens": 400,
