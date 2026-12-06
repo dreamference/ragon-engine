@@ -10,7 +10,8 @@
 //    "stages":[[PHASE,OP,LAYER,ms,encoders],..],
 //    "ane":{"channels":c,"ffn":f,"layers":n,"ms":..}}
 //   busy_ms  sum over the request's command buffers of GPUEndTime - GPUStartTime
-//   enc_ms   sum of the sampled encoders' end - start (busy_ms - enc_ms: the GPU between encoders of one buffer)
+//   enc_ms   sum of the sampled encoders' end - start; above busy_ms when encoders overlap (the GPU starts an
+//            encoder before the previous one ends when they share no buffer: 1-3 % of busy_ms on an M5 Pro)
 //   idle_ms  the GPU idle before each of the request's command buffers since the one retired before it (any
 //            request's), counted when that one ended after the request started and the idle is under 1 s; gaps:
 //            those idle times under 10 us, 10-100 us, 100 us-1 ms, over
