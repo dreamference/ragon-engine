@@ -320,14 +320,19 @@ inline std::string refuse_machine(const MemoryPlan& least, long total_mb, const 
 // --plan-only's line (read by Ragon's pre-load check): what runs and the plan's bytes, the page pool and the prefix KV
 // store included (P4f; scratch_bytes holds the measured terms beside the weights, sessions, pool and store).
 // sessions, batch, max_context and planned_bytes are the contract; the pool's fields and the reserve are additive.
+// host_planned_bytes, the plan's part in host memory, is written when none of it is (`on_device`: judged by the GPU's
+// own memory on Linux, memory_budget), so the pre-load check does not count a carve-out's 46.2 GB against a 62 GB
+// host. Without it all of the plan is host memory, and the line is what it was (GB10, Windows).
 inline std::string plan_json(int sessions, int batch, int max_context, const MemoryPlan& p, bool kv_pages,
-                             long reserve_mb) {
+                             long reserve_mb, bool on_device = false) {
   std::ostringstream o;
   o << "{\"sessions\":" << sessions << ",\"batch\":" << std::min(batch, sessions) << ",\"max_context\":" << max_context
     << ",\"planned_bytes\":" << p.total() << ",\"kv_pages\":" << (kv_pages ? "true" : "false")
     << ",\"kv_pool_bytes\":" << p.kv_pool << ",\"kv_pool_pages\":" << p.kv_pool_pages
     << ",\"kv_store_bytes\":" << p.store << ",\"scratch_bytes\":" << p.scratch
-    << ",\"host_reserve_bytes\":" << (size_t(std::max(0L, reserve_mb)) << 20) << "}";
+    << ",\"host_reserve_bytes\":" << (size_t(std::max(0L, reserve_mb)) << 20);
+  if (on_device) o << ",\"host_planned_bytes\":0";
+  o << "}";
   return o.str();
 }
 

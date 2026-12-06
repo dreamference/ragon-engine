@@ -1,5 +1,5 @@
 // gpu::mem_info and gpu::own_memory on Windows (HIP builds), read from the DXGI adapter the HIP device runs on, found
-// by its LUID. mem_info is the DXGI budget: hipMemGetInfo reports the carve-out plus shared memory under WDDM and
+// by its LUID; gpu::own_memory on Linux from the amdgpu driver's counters (at the end). mem_info is the DXGI budget: hipMemGetInfo reports the carve-out plus shared memory under WDDM and
 // over-reports what the process may use (AMD §1.1); the budget (IDXGIAdapter3::QueryVideoMemoryInfo, local segment)
 // is what the OS lets this process keep resident. No silent fallback: an adapter that cannot be found or queried is
 // an error.
@@ -117,6 +117,39 @@ Error own_memory(size_t* free_b, size_t* total_b) {
   }
   *total_b = static_cast<size_t>(desc.DedicatedVideoMemory);
   *free_b = *total_b > static_cast<size_t>(used) ? *total_b - static_cast<size_t>(used) : 0;
+  return hipSuccess;
+}
+
+}  // namespace ragon::gpu
+#else  // Linux
+#include <cctype>
+#include <fstream>
+#include <string>
+
+#include "backend/hip/runtime.hpp"
+
+namespace ragon::gpu {
+
+// own_memory: the amdgpu driver's VRAM of the HIP device's PCI function (mem_info_vram_total, mem_info_vram_used in
+// sysfs, which the container sees read-only): the dedicated segment, used by every process, as DXGI reports it on
+// Windows. Total 0 when the counters cannot be read, so the plan judges by host memory.
+Error own_memory(size_t* free_b, size_t* total_b) {
+  *free_b = *total_b = 0;
+  int dev = 0;
+  char bus[64] = {};
+  if (Error e = hipGetDevice(&dev); e != hipSuccess) return e;
+  if (Error e = hipDeviceGetPCIBusId(bus, sizeof bus, dev); e != hipSuccess) return e;
+  for (char* c = bus; *c; ++c) *c = static_cast<char>(std::tolower(static_cast<unsigned char>(*c)));
+  const std::string dir = std::string("/sys/bus/pci/devices/") + bus + "/";
+  auto read = [&](const char* name) {
+    long long v = -1;
+    std::ifstream f(dir + name);
+    return f >> v ? v : -1;
+  };
+  const long long total = read("mem_info_vram_total"), used = read("mem_info_vram_used");
+  if (total <= 0 || used < 0) return hipSuccess;
+  *total_b = static_cast<size_t>(total);
+  *free_b = total > used ? static_cast<size_t>(total - used) : 0;
   return hipSuccess;
 }
 
