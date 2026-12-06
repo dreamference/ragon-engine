@@ -4,6 +4,7 @@
 // rule.
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -36,6 +37,8 @@ inline long level_available_mb(long level_percent, uint64_t memsize) {
   return long(memsize / 100 * uint64_t(level_percent) >> 20);
 }
 
+// The host's installed memory in MB (src/serve/host_memory.cpp); -1 when it cannot be read.
+long host_total_mb();
 // The host's available memory in MB, the figure the request reserve judges by, and the start check, auto-size and the
 // KV page pool too unless the GPU has its own memory (memory_budget): MemAvailable on Linux; on Windows the available
 // physical memory (free, zeroed and standby pages, the "Available MBytes" counter), which a GPU allocation on a
@@ -73,11 +76,12 @@ inline size_t checkpoint_bytes(const std::string& dir) {
 }
 
 // Why the plan cannot start with `avail_mb` of `memory` available and `reserve_mb` to keep; empty when it can.
+// round_up counts a plan's last partial MB as a whole one (the Metal sizing, metal_session_plan).
 inline std::string refuse_start(const MemoryPlan& p, long avail_mb, long reserve_mb,
-                                const char* memory = "host memory") {
+                                const char* memory = "host memory", bool round_up = false) {
   if (avail_mb < 0) return "";  // nothing to judge by
-  const long need_mb = static_cast<long>(p.total() >> 20);
-  if (need_mb + reserve_mb <= avail_mb) return "";
+  const long need_mb = static_cast<long>(p.total() >> 20) + (round_up && (p.total() & 0xfffff));
+  if (reserve_mb <= avail_mb - need_mb) return "";
   std::ostringstream o;
   o << "ragon-serve would need " << gb(p.total()) << " (weights " << gb(p.weights) << ", " << p.session_count
     << " sessions x " << gb(p.per_session) << ", scratch " << gb(p.scratch);
@@ -85,9 +89,41 @@ inline std::string refuse_start(const MemoryPlan& p, long avail_mb, long reserve
   if (p.store) o << ", prefix KV store " << gb(p.store);
   o << ") and keep " << reserve_mb
     << " MB free, but only " << avail_mb << " MB of " << memory << " is available: short by "
-    << (need_mb + reserve_mb - avail_mb) << " MB. Use fewer --sessions, a smaller --max-context, or stop what else "
+    << (uint64_t(need_mb) + uint64_t(reserve_mb) - uint64_t(avail_mb))
+    << " MB. Use fewer --sessions, a smaller --max-context, or stop what else "
     << "holds the memory (another model server?).";
   return o.str();
+}
+
+// Release context on entry Macs, and the existing four-slot plan on the full Metal tier.
+inline constexpr uint64_t kFullMetalTier = uint64_t{128} << 30;
+inline int metal_default_context(uint64_t memsize) {
+  return memsize >= kFullMetalTier ? 262144 : 196608;
+}
+inline constexpr long kMetalStartMarginMb = 8192;
+
+// Requests are refused below 24,576 MB on a 128 GB Mac, not CUDA's 8,192: macOS defends ~15 % of memory by swapping, so
+// with the server's ~95 GB locked on a 128 GB M2 Ultra a ballast aiming at 10 GB swapped 58,888 pages and stalled at
+// 19.7 GB; at 22-23.6 GB available it swapped 404 pages in 300 s. A smaller Mac keeps the same share of its memory.
+inline long metal_admit_reserve_mb(uint64_t memsize) {
+  return static_cast<long>(24576 * std::min(memsize, kFullMetalTier) / kFullMetalTier);
+}
+
+// A zero requested count selects the tier default. On smaller hosts try fewer slots at the same context.
+// For a manually configured start, --host-reserve-mb sets its own headroom (including 0 to disable).
+inline std::string metal_session_plan(MemoryPlan& p, uint64_t memsize, long avail_mb, int requested,
+                                      long start_reserve_mb) {
+  if (!memsize || avail_mb < 0) return "could not read macOS physical or available memory to size the Metal plan";
+  const bool full_tier = memsize >= kFullMetalTier;
+  const int cap = full_tier ? 4 : (memsize >= (uint64_t{96} << 30) ? 2 : 1);
+  p.session_count = requested ? requested : cap;
+  for (;;) {
+    p.sessions = size_t(p.session_count) * p.per_session;
+    if (requested && start_reserve_mb == 0) return "";
+    const auto why = refuse_start(p, avail_mb, start_reserve_mb, "host memory", true);
+    if (why.empty() || requested || full_tier || p.session_count == 1) return why;
+    --p.session_count;
+  }
 }
 
 // The 503 a generation request gets while the host is below the admission reserve; empty when it may run.

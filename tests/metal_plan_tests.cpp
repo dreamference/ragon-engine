@@ -72,6 +72,31 @@ int main() {
   check(refuse_request(12287, 12288).find("host memory low: 12287 MB") == 0 && refuse_request(12288, 12288).empty(),
         "a request below the admission reserve is refused");
 
+  // The actual release snapshots (target, draft, sparse head) and the idle availability recorded on each Mac.
+  p.weights = 21921697280ull + 1550153248ull + 129892680ull;
+  p.scratch = size_t(1) << 30;
+  const auto default_plan = [&](int gib, long available) {
+    const uint64_t memsize = uint64_t(gib) << 30;
+    p.per_session = ragon::metal::session_bytes(q, metal_default_context(memsize), 4);
+    return metal_session_plan(p, memsize, available, 0, metal_admit_reserve_mb(memsize) + kMetalStartMarginMb);
+  };
+  check(metal_default_context(64ull << 30) == 196608 && metal_default_context(96ull << 30) == 196608 &&
+            metal_default_context(128ull << 30) == 262144, "release context on entry and full tiers");
+  check(metal_admit_reserve_mb(64ull << 30) == 12288 && metal_admit_reserve_mb(96ull << 30) == 18432 &&
+            metal_admit_reserve_mb(128ull << 30) == 24576 && metal_admit_reserve_mb(256ull << 30) == 24576,
+        "proportional admission up to the full-tier reserve");
+  check(default_plan(64, 61603).empty() && p.session_count == 1, "64 GiB: one full-context slot at recorded idle");
+  check(default_plan(64, 57460).empty() && !default_plan(64, 57459).empty(), "64 GiB: enforce the last partial MiB");
+  check(default_plan(96, 92405).empty() && p.session_count == 2, "96 GiB: two full-context slots");
+  check(default_plan(96, 77043).empty() && p.session_count == 1, "96 GiB under load: drop a slot, keep context");
+  check(default_plan(128, 127139).empty() && p.session_count == 4 && p.sessions == 4 * p.per_session,
+        "128 GiB: production's four full-context slots with four snapshots each");
+  check(!default_plan(128, 126473).empty() && p.session_count == 4, "refuse an undersized full tier with its plan intact");
+  check(!default_plan(64, -1).empty() && !default_plan(0, 61603).empty(), "refuse unreadable host memory");
+  const auto requested = metal_session_plan(p, 64ull << 30, 61603, 2, 16384);
+  check(!requested.empty() && p.session_count == 2 && requested.find("2 sessions") != std::string::npos,
+        "an explicit oversized count is refused as requested");
+
   if (failures) return 1;
   std::printf("metal plan tests: all passed\n");
   return 0;
