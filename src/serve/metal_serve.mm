@@ -4,7 +4,11 @@
 //   ragon-serve --model DIR [--host 127.0.0.1] [--port 8000] [--served-model-name NAME] [--max-context N]
 //               [--chunk C] [--keepalive-seconds N] [--repetition-detection P,p,R,K|off]
 //               [--repetition-report incomplete|completed] [--api-key KEY] [--pretokenizer production|checkpoint]
-//               [--draft DIR [--spec-block N] [--sparse-head-dir DIR]]
+//               [--draft DIR [--spec-block N] [--sparse-head-dir DIR]] [--start-wait-seconds S]
+//
+// A start the host's available memory cannot hold yet, though the Mac's physical memory can, waits for it: up to
+// --start-wait-seconds (default 120, RAGON_START_WAIT_SECONDS overrides, 0 refuses at once), re-reading once a second
+// (serve/host_memory.hpp, metal_start_plan).
 //
 // The request handling is the CUDA serve's own (serve/api.hpp: parse_request, parse_responses_request,
 // OutputParser, ResponseItems, StopScanner, RepetitionDetector, the context-overflow errors), and so are the
@@ -1160,7 +1164,7 @@ int usage() {
                "[--max-context N] [--chunk C] [--keepalive-seconds N] [--repetition-detection P,p,R,K|off] "
                "[--repetition-report incomplete|completed] [--api-key KEY] [--pretokenizer production|checkpoint] "
                "[--draft DIR [--spec-block N] [--sparse-head-dir DIR]] [--sessions N] [--reopen memory|off|DIR (default memory)] "
-               "[--host-reserve-mb MB] [--admit-reserve-mb MB]\n");
+               "[--host-reserve-mb MB] [--admit-reserve-mb MB] [--start-wait-seconds S (default 120)]\n");
   return 2;
 }
 
@@ -1189,7 +1193,7 @@ static uint64_t store_namespace(const std::vector<std::string>& dirs, int chunk,
   for (char** e = envp; *e; ++e) {
     const std::string v = *e;
     if (v.rfind("RAGON_", 0) == 0 && v.rfind("RAGON_API_KEY=", 0) && v.rfind("RAGON_KEEPALIVE_SECONDS=", 0) &&
-        v.rfind("RAGON_REOPEN_ROOM_GIB=", 0))
+        v.rfind("RAGON_REOPEN_ROOM_GIB=", 0) && v.rfind("RAGON_START_WAIT_SECONDS=", 0))
       parts.push_back(v);
   }
   std::sort(parts.begin(), parts.end());
@@ -1215,6 +1219,7 @@ int main(int argc, char** argv, char** envp) {
     std::optional<int> requested_sessions;
     std::optional<long> requested_host_reserve_mb;
     long admit_reserve_mb = metal_admit_reserve_mb(memsize);
+    long start_wait_s = kMetalStartWaitSeconds;
     for (int i = 1; i < argc; ++i) {
       const std::string a = argv[i];
       auto next = [&]() -> std::string {
@@ -1242,6 +1247,7 @@ int main(int argc, char** argv, char** envp) {
       else if (a == "--reopen") reopen = next();
       else if (a == "--host-reserve-mb") requested_host_reserve_mb = std::atol(next().c_str());
       else if (a == "--admit-reserve-mb") admit_reserve_mb = std::atol(next().c_str());
+      else if (a == "--start-wait-seconds") start_wait_s = std::atol(next().c_str());
       else return usage();
     }
     if (model_dir.empty() || max_ctx < 2 || chunk < 1 || (requested_sessions && (*requested_sessions < 1 || *requested_sessions > 16)) ||
@@ -1252,13 +1258,8 @@ int main(int argc, char** argv, char** envp) {
     while (model_dir.size() > 1 && model_dir.back() == '/') model_dir.pop_back();
     if (name.empty()) name = model_dir.substr(model_dir.find_last_of('/') + 1);
     if (const char* k = std::getenv("RAGON_KEEPALIVE_SECONDS")) keepalive_s = std::atoi(k);
-    // --reopen DIR: SIGTERM and SIGINT are taken by one thread (below) that saves the kept conversations first;
-    // blocked here, before any thread starts, so every thread inherits the mask.
-    const bool drive = reopen != "off" && reopen != "memory";
-    sigset_t stop_sigs;
-    sigemptyset(&stop_sigs);
-    sigaddset(&stop_sigs, SIGTERM), sigaddset(&stop_sigs, SIGINT);
-    if (drive) pthread_sigmask(SIG_BLOCK, &stop_sigs, nullptr);
+    if (const char* w = std::getenv("RAGON_START_WAIT_SECONDS")) start_wait_s = std::atol(w);
+    if (start_wait_s < 0) return usage();
 
     // Session slots: each has its own KV cache and recurrent state (no re-read when conversations alternate), and
     // RAGON_METAL_SNAPSHOTS (default 4) snapshots of its recurrent state, for forks and re-rendered histories.
@@ -1277,12 +1278,23 @@ int main(int argc, char** argv, char** envp) {
     plan.weights = checkpoint_bytes(model_dir) + checkpoint_bytes(draft_dir) + checkpoint_bytes(head_dir);
     plan.per_session = ragon::metal::session_bytes(shape, max_ctx, snaps);
     plan.scratch = kMetalScratchBytes;
-    const long avail = host_available_mb();
-    const auto why = metal_session_plan(plan, memsize, avail, requested_sessions.value_or(0), host_reserve_mb);
+    long avail = host_available_mb();
+    const StartWaitIo wait_io{host_available_mb, [] { std::this_thread::sleep_for(std::chrono::seconds(1)); },
+                              [](const std::string& line) { std::fprintf(stderr, "ragon-serve: %s\n", line.c_str()); }};
+    const auto why = metal_start_plan(plan, memsize, avail, requested_sessions.value_or(0), host_reserve_mb,
+                                      start_wait_s, wait_io);
     if (!why.empty()) {
       std::fprintf(stderr, "ragon-serve: refused to start: %d tokens per session: %s\n", max_ctx, why.c_str());
       return 3;
     }
+    // --reopen DIR: SIGTERM and SIGINT are taken by one thread (below) that saves the kept conversations first;
+    // blocked here, after the start's wait for memory (a stop during it ends the process) and before any thread
+    // starts, so every thread inherits the mask.
+    const bool drive = reopen != "off" && reopen != "memory";
+    sigset_t stop_sigs;
+    sigemptyset(&stop_sigs);
+    sigaddset(&stop_sigs, SIGTERM), sigaddset(&stop_sigs, SIGINT);
+    if (drive) pthread_sigmask(SIG_BLOCK, &stop_sigs, nullptr);
     const int sessions = plan.session_count;
     std::fprintf(stderr, "metal serve: memory plan %s (weights %s, %d sessions x %s, scratch %s), %ld MB available, "
                  "kept free %ld MB; requests refused below %ld MB\n", gb(plan.total()).c_str(), gb(plan.weights).c_str(),

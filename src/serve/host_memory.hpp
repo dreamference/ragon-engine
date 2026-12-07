@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <sstream>
 #include <string>
 
@@ -132,6 +133,46 @@ inline std::string metal_session_plan(MemoryPlan& p, uint64_t memsize, long avai
     if (why.empty() || requested || full_tier || p.session_count == 1) return why;
     --p.session_count;
   }
+}
+
+// The Metal start's default wait for memory (--start-wait-seconds, RAGON_START_WAIT_SECONDS).
+inline constexpr long kMetalStartWaitSeconds = 120;
+
+// What metal_start_plan reads and does while it waits; injected so the tests run without a Mac or a clock.
+struct StartWaitIo {
+  std::function<long()> available_mb;          // host_available_mb
+  std::function<void()> sleep_second;          // one second
+  std::function<void(const std::string&)> log;  // one line, no newline
+};
+
+// metal_session_plan, waiting for memory that is coming back. A start refused although its plan and reserve fit
+// the Mac's physical memory re-reads available memory once a second for at most wait_s seconds and starts once two
+// readings in a row fit: macOS returns a stopped server's locked pages over about a minute (128 GB M2 Ultra: 39,321 MB
+// available seconds after a 4 x 262,144 server stopped, 128,450 MB a minute later), so an update or a supervisor
+// restart would otherwise be refused. A plan above physical memory, unreadable memory or wait_s 0 refuses at once.
+// At the bound a plan that fits the last reading starts; else the reason ends "(after waiting N s)". avail_mb is
+// left at the last reading.
+inline std::string metal_start_plan(MemoryPlan& p, uint64_t memsize, long& avail_mb, int requested, long start_reserve_mb,
+                                    long wait_s, const StartWaitIo& io) {
+  std::string why = metal_session_plan(p, memsize, avail_mb, requested, start_reserve_mb);
+  if (why.empty() || wait_s <= 0 || avail_mb < 0 || !memsize) return why;
+  if (!refuse_start(p, long(memsize >> 20), start_reserve_mb, "host memory", true).empty()) return why;
+  const long need_mb = long(p.total() >> 20) + bool(p.total() & 0xfffff) + start_reserve_mb;
+  int fit = 0;
+  for (long t = 0; t < wait_s; ++t) {
+    if (t % 10 == 0)
+      io.log("waiting for memory: " + std::to_string(avail_mb) + " MB available, need " + std::to_string(need_mb) +
+             " MB, " + std::to_string(wait_s - t) + " s left");
+    io.sleep_second();
+    avail_mb = io.available_mb();
+    why = metal_session_plan(p, memsize, avail_mb, requested, start_reserve_mb);
+    fit = why.empty() ? fit + 1 : 0;
+    if (fit == 2) {
+      io.log("memory available after " + std::to_string(t + 1) + " s: " + std::to_string(avail_mb) + " MB");
+      return "";
+    }
+  }
+  return why.empty() ? why : why + " (after waiting " + std::to_string(wait_s) + " s)";
 }
 
 // The 503 a generation request gets while the host is below the admission reserve; empty when it may run.
