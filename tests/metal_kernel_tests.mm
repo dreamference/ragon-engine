@@ -663,11 +663,14 @@ void test_lookup() {
 }
 
 
-int run(Queue& q, int lay) {
+int run(Queue& q, int lay, int probed) {
   const DraftTree t = test_tree();
   const View tdv = q.alloc(sizeof(TreeDesc));
   expect(tree_desc(t, *tdv.host<TreeDesc>()), "the test tree fits the descriptor");
-  test_gemv_tc(q);
+  if (probed != 0)  // the M1/M2 pair layout or an unknown one: gemv_tc is wrong or unproven, the engine refuses the GPU (model.mm)
+    std::printf("skip gemv_tc: this GPU's tile layout is not Apple 9/10, which the engine refuses\n");
+  else
+    test_gemv_tc(q);
   test_rope(q, t, tdv);
   test_gdn(q, t, tdv);
   test_attention(q, t, tdv, lay);
@@ -704,7 +707,7 @@ int main(int argc, char** argv) {
     const View b = q.alloc(n);
     check(Queue::wired_bytes - before == [b.buf length] && Queue::wire_refused_bytes == 0, "alloc locks its 64 MiB");
   }
-  if (use >= 0) fails += verify::run(q, use);
+  if (use >= 0) fails += verify::run(q, use, lay);
   std::printf("%s: %d failed\n", fails ? "FAIL" : "PASS", fails);
   return fails ? 1 : 0;
 }
