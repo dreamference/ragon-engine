@@ -45,8 +45,7 @@ LAYERS: dict[str, tuple[str, ...]] = {
     ),
     "engine": (
         "src/core/engine.hpp", "src/core/engine.cpp", "src/core/engine_fanout.cpp", "src/core/engine_lora.cpp",
-        "src/core/speculate.cpp", "src/core/accept.hpp", "src/core/accept.cpp", "src/core/tree.hpp",
-        "src/core/tree.cpp", "src/core/lookup.hpp", "src/core/lookup.cpp", "src/core/walk.hpp",
+        "src/core/speculate.cpp", "src/core/walk.hpp",
         "src/core/constraint.hpp", "src/core/draft_guard.hpp", "src/core/session_slots.hpp",
         "src/core/kv_pool.hpp", "src/core/kv_pool.cpp", "src/core/prefix_kv.hpp", "src/core/prefix_kv.cpp",
         # The scheduler's policies live beside the server but decide scheduling and memory.
@@ -60,6 +59,10 @@ LAYERS: dict[str, tuple[str, ...]] = {
         "src/core/vision.hpp", "src/core/vision.cu", "src/core/lora.hpp", "src/core/lora.cpp",
         "src/core/safetensors.hpp", "src/core/safetensors.cpp", "src/core/load_profile.hpp",
         "src/backend/metal/model.hpp", "src/backend/metal/model.mm", "src/backend/metal/projection.hpp",
+        # Drafting on the host: the draft tree's shape, the context lookup, the acceptance rule that checks a draft
+        # against the model's rows, and the Metal arguments built from them. The engine calls them; both backends' models use them.
+        "src/core/tree.hpp", "src/core/tree.cpp", "src/core/lookup.hpp", "src/core/lookup.cpp", "src/core/accept.hpp",
+        "src/core/accept.cpp", "src/backend/metal/args.hpp",
     ),
     "operators": (
         # The launch API and the translation units behind it; host sampling of a row of logits.

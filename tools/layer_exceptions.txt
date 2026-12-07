@@ -8,7 +8,6 @@ src/core/engine.hpp src/core/kernels.cuh
 src/core/engine.hpp src/core/lora_kernels.cuh
 src/core/engine_fanout.cpp src/core/kernels.cuh
 src/core/speculate.cpp src/core/kernels.cuh
-src/core/tree.hpp src/core/kernels.cuh
 
 # The engine samples rows of logits itself (host sampling is an operator).
 src/core/engine.hpp src/core/sampling.hpp
@@ -26,8 +25,6 @@ src/backend/hip/persistent.cpp src/core/kernels.cuh
 src/backend/hip/w1_stubs.cpp src/core/kernels.cuh
 src/backend/hip/w1_stubs.cpp src/core/lora_kernels.cuh
 src/backend/hip/w1_stubs.cpp src/core/vision.hpp
-# The Metal model accepts drafted tokens with the engine's rule.
-src/backend/metal/model.mm src/core/accept.hpp
 # The API layer and the Metal server sample with the operators' host sampling; the Metal server and its run tool
 # drive the Metal model directly (the Mac build has no engine layer of its own yet).
 src/serve/api.hpp src/core/sampling.hpp
