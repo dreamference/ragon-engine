@@ -4,6 +4,8 @@
 // Exits 0 when everything holds.
 #include <cstdio>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "backend/metal/slot_plan.hpp"
 #include "serve/host_memory.hpp"
@@ -101,6 +103,77 @@ int main() {
   const auto requested = metal_session_plan(p, 64ull << 30, 61603, 2, 16384);
   check(!requested.empty() && p.session_count == 2 && requested.find("2 sessions") != std::string::npos,
         "an explicit oversized count is refused as requested");
+
+  // The start's wait for memory a stopped server is still returning (the 128 GB M2 Ultra: 39,321 MB available seconds
+  // after a 4 x 262,144 server stopped, 128,450 MB a minute later). Readings come from a list, the clock is a count.
+  struct Fake {
+    explicit Fake(std::vector<long> r = {}) : readings(std::move(r)) {}
+    std::vector<long> readings;
+    size_t next = 0;
+    int sleeps = 0;
+    std::vector<std::string> lines;
+    StartWaitIo io() {
+      return {[this] { return next < readings.size() ? readings[next++] : readings.back(); }, [this] { ++sleeps; },
+              [this](const std::string& l) { lines.push_back(l); }};
+    }
+  };
+  const uint64_t mac128 = 128ull << 30;
+  const long reserve128 = metal_admit_reserve_mb(mac128) + kMetalStartMarginMb;
+  p.per_session = ragon::metal::session_bytes(q, metal_default_context(mac128), 4);
+  {  // rising memory: starts after the second fitting reading, the plan intact
+    Fake f;
+    for (long mb = 41321; mb < 127139; mb += 2000) f.readings.push_back(mb);
+    f.readings.push_back(128450);  // the first fitting reading; the second is the same value again
+    long avail = 39321;
+    const auto why = metal_start_plan(p, mac128, avail, 0, reserve128, 120, f.io());
+    check(why.empty() && p.session_count == 4 && avail == 128450 && f.sleeps == int(f.readings.size()) + 1,
+          "rising memory: starts once two readings in a row fit");
+    check(!f.lines.empty() && f.lines[0] == "waiting for memory: 39321 MB available, need 126474 MB, 120 s left",
+          "the wait's first line names the reading, the need and the bound");
+    check(f.lines.size() == 1 + size_t(f.sleeps - 1) / 10 + 1 &&
+              f.lines.back().find("memory available after " + std::to_string(f.sleeps) + " s") == 0,
+          "one line per 10 s, and one when memory is there");
+  }
+  {  // flat memory: refused after the bound, with the existing reason and the wait
+    Fake f({39321});
+    long avail = 39321;
+    const auto why = metal_start_plan(p, mac128, avail, 0, reserve128, 120, f.io());
+    check(f.sleeps == 120 && f.lines.size() == 12 && f.lines[11].find(", 10 s left") != std::string::npos,
+          "flat memory: waits the whole bound, a line every 10 s");
+    check(why.find("only 39321 MB of host memory is available: short by 87153 MB") != std::string::npos &&
+              why.size() > 22 && why.compare(why.size() - 22, 22, " (after waiting 120 s)") == 0,
+          "flat memory: the old refusal, ending (after waiting 120 s)");
+  }
+  {  // one fitting reading between two short ones does not start
+    Fake f({127139, 60000, 127139, 127139});
+    long avail = 39321;
+    check(metal_start_plan(p, mac128, avail, 0, reserve128, 120, f.io()).empty() && f.sleeps == 4,
+          "a single fitting reading is not enough");
+  }
+  {  // a plan above physical memory (P1's 16 x 262,144) is refused at once
+    Fake f({127139});
+    long avail = 39321;
+    const auto why = metal_start_plan(p, mac128, avail, 16, 16384, 120, f.io());
+    check(!why.empty() && why.find("16 sessions") != std::string::npos && f.sleeps == 0 && f.lines.empty() &&
+              why.find("after waiting") == std::string::npos,
+          "above physical memory: refused at once, no wait");
+    check(!metal_start_plan(p, mac128, avail, 0, 10000000, 120, f.io()).empty() && f.sleeps == 0,
+          "a reserve no machine has: refused at once");
+  }
+  {  // bound 0: the old behaviour, the old text
+    Fake f({127139});
+    long avail = 39321;
+    const auto why = metal_start_plan(p, mac128, avail, 0, reserve128, 0, f.io());
+    MemoryPlan old = p;
+    check(why == metal_session_plan(old, mac128, 39321, 0, reserve128) && f.sleeps == 0 && f.lines.empty(),
+          "bound 0: refused at once with the old text");
+  }
+  {  // unreadable memory is refused at once, as before
+    Fake f({127139});
+    long avail = -1;
+    check(!metal_start_plan(p, mac128, avail, 0, reserve128, 120, f.io()).empty() && f.sleeps == 0,
+          "unreadable memory: refused at once");
+  }
 
   if (failures) return 1;
   std::printf("metal plan tests: all passed\n");
