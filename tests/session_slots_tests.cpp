@@ -196,7 +196,40 @@ void forks_never_idle() {
 
 }  // namespace
 
+// The binding rule (bound_session, Engine::match_session): a prompt is bound only to a session it extends; a compacted
+// conversation of the same thread (the key names its old session, the prompt keeps only the system prompt and the first
+// message) takes a new session. Before, the key's own session took it and resumed inside the dropped history.
+void binding() {
+  using ragon::bound_session;
+  using ragon::BindView;
+  // Session 0: a thread's long conversation (system 0-99, first user 100-199, turns up to 4000, last turn at 3800).
+  std::vector<int> old_history(4000);
+  for (int i = 0; i < 4000; ++i) old_history[i] = i;
+  // Session 1: another conversation sharing the system prompt only (last turn at 900).
+  std::vector<int> other(1000);
+  for (int i = 0; i < 1000; ++i) other[i] = i < 100 ? i : 50000 + i;
+  const std::vector<BindView> views = {{&old_history, 3800, true}, {&other, 900, false}};
+  // The next turn extends the old history: bound to it.
+  std::vector<int> next_turn = old_history;
+  next_turn.insert(next_turn.end(), {9001, 9002});
+  expect(bound_session(next_turn, views) == 0, "a next turn is bound to its session");
+  // The compacted conversation: system prompt and first message, then a summary.
+  std::vector<int> compacted(old_history.begin(), old_history.begin() + 200);
+  for (int i = 0; i < 1500; ++i) compacted.push_back(70000 + i);
+  expect(bound_session(compacted, views) == -1, "a compacted conversation takes a new session, not its thread's");
+  // An edit of the last turn (the common prefix reaches the last turn's start) is still bound.
+  std::vector<int> edited(old_history.begin(), old_history.begin() + 3800);
+  edited.push_back(9100);
+  expect(bound_session(edited, views) == 0, "a regenerated last turn is bound to its session");
+  // A tie between two extended sessions goes to the key's.
+  const std::vector<BindView> twins = {{&old_history, 3800, false}, {&old_history, 3800, true}};
+  expect(bound_session(next_turn, twins) == 1, "a tie goes to the key's session");
+  expect(bound_session(compacted, twins) == -1, "no session is extended: a new one, keyed or not");
+  expect(bound_session(compacted, {}) == -1, "no resident session");
+}
+
 int main() {
+  binding();
   free_slots_first();
   least_recently_used();
   protection();

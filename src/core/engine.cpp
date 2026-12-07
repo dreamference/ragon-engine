@@ -874,24 +874,16 @@ void Engine::reset_session() {
 }
 
 int Engine::match_session(const std::vector<int>& prompt, const std::string& key, uint64_t scope) const {
-  int best = -1, best_lcp = 0;
+  std::vector<BindView> views;
+  std::vector<int> index;
   for (size_t i = 0; i < sessions_.size(); ++i) {
     const Session& s = sessions_[i];
     if (!s.owned || s.history.empty() || s.prompt_len == 0 || s.scope != scope) continue;
-    const size_t n = std::min(s.history.size(), prompt.size());
-    size_t lcp = 0;
-    while (lcp < n && s.history[lcp] == prompt[lcp]) ++lcp;
-    if (static_cast<int>(lcp) < s.turn_start) continue;  // merely overlapping (a shared system prompt)
-    const bool keyed = !key.empty() && s.key == key;
-    if (static_cast<int>(lcp) > best_lcp || (static_cast<int>(lcp) == best_lcp && keyed)) {
-      best = static_cast<int>(i);
-      best_lcp = static_cast<int>(lcp);
-    }
+    views.push_back({&s.history, s.turn_start, !key.empty() && s.key == key});
+    index.push_back(static_cast<int>(i));
   }
-  if (best >= 0 || key.empty()) return best;
-  for (size_t i = 0; i < sessions_.size(); ++i)
-    if (sessions_[i].owned && sessions_[i].key == key && sessions_[i].scope == scope) return static_cast<int>(i);
-  return -1;
+  const int b = bound_session(prompt, views);
+  return b < 0 ? -1 : index[b];
 }
 
 int Engine::fork_source(const std::vector<int>& prompt, const std::string& key, uint64_t scope, int drafter,

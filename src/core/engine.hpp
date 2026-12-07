@@ -501,9 +501,9 @@ class Engine {
   int active_session() const { return static_cast<int>(s_ - sessions_.data()); }
   // The resident session a prompt continues, or -1 (a new session). A session is bound only when the
   // prompt extends it: the common prefix covers every complete message of the session's last prompt, so
-  // what differs is at most its last turn's generation prompt and output (a next turn re-renders them). Among those the longest common prefix wins, the key's
-  // session on a tie. When none is extended, the key's own session (the same thread, diverged: it
-  // re-prefills from the divergence). The key is a hint: the token prefix decides what is reused.
+  // what differs is at most its last turn's generation prompt and output (a next turn re-renders them). Among those the
+  // longest common prefix wins, the key's session on a tie. When none is extended (a compacted conversation), a new
+  // session, whatever the key (core/session_slots.hpp's bound_session). The key is a hint: the prefix decides.
   // Share scopes (P4c, X-Ragon-Share-Scope): only a session of the request's scope is bound or reused from (0 is the
   // unscoped requests' scope, separate from every other).
   int match_session(const std::vector<int>& prompt, const std::string& key, uint64_t scope = 0) const;
