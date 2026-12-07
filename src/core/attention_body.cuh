@@ -758,24 +758,28 @@ __device__ __forceinline__ void gdn_recurrent_tree_body(const float* __restrict_
         S[k] *= decay;
         kv = fmaf(S[k], ks[k], kv);
       }
+      gpu::lds_reload();
       const float d = (vv - kv) * b;
 #pragma unroll
       for (int k = 0; k < kGdnDk; ++k) {
         S[k] = fmaf(d, ks[k], S[k]);
         o = fmaf(S[k], qs[k], o);
       }
-    } else {
+    } else {  // a leaf: decay through opaque() so neither loop shares its products with the other or the inner rows
+      const float decay1 = gpu::opaque(decay);
 #pragma unroll
       for (int k = 0; k < kGdnDk; ++k) {
-        const float sk = S[k] * decay;
+        const float sk = S[k] * decay1;
         kv = fmaf(sk, ks[k], kv);
       }
+      gpu::lds_reload();
+      const float decay2 = gpu::opaque(decay);
       const float d = (vv - kv) * b;
 #pragma unroll
       for (int k = 0; k < kGdnDk; ++k) {
         // The same product as the first loop's, recomputed (an opaque multiply: kept products would double the live
         // registers and spill the state).
-        const float sd = gpu::mul_rn(S[k], decay);
+        const float sd = gpu::mul_rn(S[k], decay2);
 
         const float sk = fmaf(d, ks[k], sd);
         o = fmaf(sk, qs[k], o);

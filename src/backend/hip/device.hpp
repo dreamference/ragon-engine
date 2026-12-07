@@ -62,6 +62,19 @@ __device__ __forceinline__ float mul_rn(float x, float y) {
 // No L2 prefetch instruction is used on HIP: the hint is dropped (results unchanged).
 __device__ __forceinline__ void prefetch_l2(const void*) {}
 
+// Two hints that keep the DeltaNet recurrence's 128-float state column in registers (results unchanged: the same
+// operations on the same values). Without them gfx1151 spilled the state: the verify's tree kernel at 256 VGPRs with
+// 158 spilled, 15.7 ms of a 123 ms step; with them 167 VGPRs, none spilled.
+// Shared memory read after lds_reload() is read again, not kept in registers from before it (the 128 key values
+// read by both of a row's loops).
+__device__ __forceinline__ void lds_reload() { asm volatile("" ::: "memory"); }
+// x, which the compiler cannot match with x: a product of it is computed where it is written, not shared with the
+// same product elsewhere (a leaf row's S[k] * decay, kept beside the state it leaves unchanged).
+__device__ __forceinline__ float opaque(float x) {
+  asm volatile("" : "+v"(x));
+  return x;
+}
+
 // Launch sizing for the kernels' own files (the runtime calls are in backend/hip/runtime.hpp, §5.2).
 // Device 0's multiprocessor count into *n; the blocks of `kernel` that fit on one at once into *per.
 inline Error sm_count(int* n) { return hipDeviceGetAttribute(n, hipDeviceAttributeMultiprocessorCount, 0); }

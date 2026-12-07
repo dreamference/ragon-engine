@@ -48,6 +48,11 @@ __device__ __forceinline__ float mul_rn(float x, float y) {
 // A hint that the line at p is read soon (L2). No effect on results.
 __device__ __forceinline__ void prefetch_l2(const void* p) { asm volatile("prefetch.global.L2 [%0];" ::"l"(p)); }
 
+// The DeltaNet recurrence's register hints (backend/hip/device.hpp): nvcc keeps the state in registers without them
+// (mul_rn is already opaque here), so they emit nothing.
+__device__ __forceinline__ void lds_reload() {}
+__device__ __forceinline__ float opaque(float x) { return x; }
+
 // Launch sizing for the kernels' own files (the runtime calls are in backend/cuda/runtime.hpp, §5.2).
 // Device 0's multiprocessor count into *n; the blocks of `kernel` that fit on one at once into *per.
 inline Error sm_count(int* n) { return cudaDeviceGetAttribute(n, cudaDevAttrMultiProcessorCount, 0); }
