@@ -390,15 +390,17 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk, bool 
   {  // the kernels' register layouts on this GPU: choose the attention kernels that match, or stop
     bool g8ok = false;
     flash_lay_ = probe_layouts(q, &g8ok);
+    // The verify GEMV (gemv_tc) is proven only on the Apple 9/10 tile layout: on the M1/M2 pair layout its numbers are
+    // wrong (metal_kernel_tests on an M2 Ultra: error 145 on outputs of 86, every answer random tokens), and an unknown
+    // layout is unproven, so any other GPU stops here instead of serving wrong text.
+    if (flash_lay_ != 0)
+      fail(flash_lay_ == 1 ? "this GPU (Apple M1 or M2 generation) is not supported by Ragon's Metal engine"
+                           : "this GPU's matrix tile layout is unknown: not supported by Ragon's Metal engine");
     // RAGON_METAL_FLASH_LAY=0|1 forces a variant (to reproduce a mismatch; the start-up self-check then judges it)
     if (const char* v = std::getenv("RAGON_METAL_FLASH_LAY")) flash_lay_ = std::atoi(v) == 1 ? 1 : 0;
     flash_w_ = flash_lay_ == 0 && probe_w128(q);
     if (const char* v = std::getenv("RAGON_METAL_FLASH_W")) flash_w_ = flash_w_ && std::atoi(v) != 0;
     if (!g8ok) fail("this GPU's simdgroup 8x8 element layout is not the one gemv8 assumes: unsupported device");
-    if (flash_lay_ < 0) {  // neither measured layout: the flash kernels whose softmax goes through threadgroup memory
-      if (attn_flash_ == 2) attn_flash_ = 8;
-      mq_nch_ = 0;
-    }
     static bool said = false;
     if (!said) {
       said = true;
@@ -406,7 +408,7 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk, bool 
                         : attn_flash_ == 0 ? "S/P matmuls" : "attn_flash6 variant";
       const char* ver = mq_nch_ ? (flash_lay_ == 1 ? "attn_flash2_6sp" : "attn_flash2_6s") : "attn_gqa6 per row";
       std::fprintf(stderr, "metal: %s: tile layout %s%s; prefill attention %s, verify attention %s, topk16 threads %u\n",
-                   [[q.dev name] UTF8String], flash_lay_ == 0 ? "apple9" : flash_lay_ == 1 ? "apple8-pair" : "UNKNOWN (slow kernels)", std::getenv("RAGON_METAL_FLASH_LAY") ? " (forced by RAGON_METAL_FLASH_LAY)" : "",
+                   [[q.dev name] UTF8String], flash_lay_ == 0 ? "apple9" : "apple8-pair", std::getenv("RAGON_METAL_FLASH_LAY") ? " (forced by RAGON_METAL_FLASH_LAY)" : "",
                    pre, ver, q.threads("topk16_rows", 1024, true));
     }
   }
