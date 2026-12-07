@@ -431,6 +431,7 @@ __device__ __forceinline__ void gdn_recurrent_rows(float (&S)[kGdnDk], float* qs
       S[k] *= decay;
       kv = fmaf(S[k], ks[k], kv);
     }
+    gpu::lds_reload();
     const float d = (vv - kv) * b;
     float o = 0.f;
 #pragma unroll
