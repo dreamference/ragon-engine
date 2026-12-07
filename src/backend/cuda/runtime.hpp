@@ -9,6 +9,7 @@
 #include <cstddef>
 
 #include "backend/cuda/types.hpp"
+#include "backend/mem_track.hpp"
 
 namespace ragon::gpu {
 
@@ -52,16 +53,39 @@ inline Error own_memory(size_t* free_b, size_t* total_b) {
   *free_b = *total_b = 0;
   return cudaSuccess;
 }
+// The allocation funnels count what they hand out (backend/mem_track.hpp): wrappers, not references, since none of
+// them sits in a pass's code (§6's operand order concerns the step's compares, not its allocations).
 template <typename T>
-inline Error device_alloc(T** p, size_t bytes) { return cudaMalloc(p, bytes); }  // cuda_runtime.h's T** overload
-inline constexpr Error (&device_free)(void*) = cudaFree;
-inline constexpr Error (&host_alloc)(void**, size_t, unsigned) = cudaHostAlloc;
-inline constexpr Error (&host_free)(void*) = cudaFreeHost;
-inline constexpr Error (&free_async)(void*, Stream) = cudaFreeAsync;
+inline Error device_alloc(T** p, size_t bytes) {  // cuda_runtime.h's T** overload
+  const Error e = cudaMalloc(p, bytes);
+  if (e == cudaSuccess) mem::on_alloc(*p, bytes, mem::Kind::device);
+  return e;
+}
+inline Error device_free(void* p) {
+  mem::on_free(p);
+  return cudaFree(p);
+}
+inline Error host_alloc(void** p, size_t bytes, unsigned flags) {
+  const Error e = cudaHostAlloc(p, bytes, flags);
+  if (e == cudaSuccess) mem::on_alloc(*p, bytes, mem::Kind::pinned);
+  return e;
+}
+inline Error host_free(void* p) {
+  mem::on_free(p);
+  return cudaFreeHost(p);
+}
+inline Error free_async(void* p, Stream s) {
+  mem::on_free(p);
+  return cudaFreeAsync(p, s);
+}
 inline constexpr Error (&pool_create)(MemPool*, const MemPoolProps*) = cudaMemPoolCreate;
 inline constexpr Error (&pool_set_attribute)(MemPool, PoolAttr, void*) = cudaMemPoolSetAttribute;
 inline constexpr Error (&pool_destroy)(MemPool) = cudaMemPoolDestroy;
-inline constexpr Error (&pool_alloc_async)(void**, size_t, MemPool, Stream) = cudaMallocFromPoolAsync;
+inline Error pool_alloc_async(void** p, size_t bytes, MemPool pool, Stream s) {
+  const Error e = cudaMallocFromPoolAsync(p, bytes, pool, s);
+  if (e == cudaSuccess) mem::on_alloc(*p, bytes, mem::Kind::pool);
+  return e;
+}
 
 // Copies and fills
 inline constexpr Error (&memcpy_sync)(void*, const void*, size_t, CopyKind) = cudaMemcpy;
@@ -80,17 +104,39 @@ inline Error copy_d2d_async(void* dst, const void* src, size_t bytes, Stream s) 
 }
 
 // Streams
-inline constexpr Error (&stream_create)(Stream*, unsigned) = cudaStreamCreateWithFlags;
-inline constexpr Error (&stream_create_priority)(Stream*, unsigned, int) = cudaStreamCreateWithPriority;
+inline Error stream_create(Stream* s, unsigned flags) {
+  const Error e = cudaStreamCreateWithFlags(s, flags);
+  if (e == cudaSuccess) mem::on_handle(mem::Handle::stream, 1);
+  return e;
+}
+inline Error stream_create_priority(Stream* s, unsigned flags, int priority) {
+  const Error e = cudaStreamCreateWithPriority(s, flags, priority);
+  if (e == cudaSuccess) mem::on_handle(mem::Handle::stream, 1);
+  return e;
+}
 inline constexpr Error (&stream_priority_range)(int*, int*) = cudaDeviceGetStreamPriorityRange;
-inline constexpr Error (&stream_destroy)(Stream) = cudaStreamDestroy;
+inline Error stream_destroy(Stream s) {
+  mem::on_handle(mem::Handle::stream, -1);
+  return cudaStreamDestroy(s);
+}
 inline constexpr Error (&stream_sync)(Stream) = cudaStreamSynchronize;
 inline constexpr Error (&stream_wait_event)(Stream, Event, unsigned) = cudaStreamWaitEvent;
 
 // Events
-inline constexpr Error (&event_create)(Event*) = cudaEventCreate;
-inline constexpr Error (&event_create_flags)(Event*, unsigned) = cudaEventCreateWithFlags;
-inline constexpr Error (&event_destroy)(Event) = cudaEventDestroy;
+inline Error event_create(Event* ev) {
+  const Error e = cudaEventCreate(ev);
+  if (e == cudaSuccess) mem::on_handle(mem::Handle::event, 1);
+  return e;
+}
+inline Error event_create_flags(Event* ev, unsigned flags) {
+  const Error e = cudaEventCreateWithFlags(ev, flags);
+  if (e == cudaSuccess) mem::on_handle(mem::Handle::event, 1);
+  return e;
+}
+inline Error event_destroy(Event ev) {
+  mem::on_handle(mem::Handle::event, -1);
+  return cudaEventDestroy(ev);
+}
 inline constexpr Error (&event_record)(Event, Stream) = cudaEventRecord;
 inline constexpr Error (&event_sync)(Event) = cudaEventSynchronize;
 inline constexpr Error (&event_query)(Event) = cudaEventQuery;
@@ -100,9 +146,16 @@ inline constexpr Error (&event_elapsed)(float*, Event, Event) = cudaEventElapsed
 inline constexpr Error (&capture_begin)(Stream, CaptureMode) = cudaStreamBeginCapture;
 inline constexpr Error (&capture_end)(Stream, Graph*) = cudaStreamEndCapture;
 inline constexpr Error (&is_capturing)(Stream, CaptureStatus*) = cudaStreamIsCapturing;
-inline constexpr Error (&graph_instantiate)(GraphExec*, Graph, unsigned long long) = cudaGraphInstantiate;
+inline Error graph_instantiate(GraphExec* exec, Graph g, unsigned long long flags) {
+  const Error e = cudaGraphInstantiate(exec, g, flags);
+  if (e == cudaSuccess) mem::on_handle(mem::Handle::graph_exec, 1);
+  return e;
+}
 inline constexpr Error (&graph_launch)(GraphExec, Stream) = cudaGraphLaunch;
 inline constexpr Error (&graph_destroy)(Graph) = cudaGraphDestroy;
-inline constexpr Error (&graph_exec_destroy)(GraphExec) = cudaGraphExecDestroy;
+inline Error graph_exec_destroy(GraphExec exec) {
+  mem::on_handle(mem::Handle::graph_exec, -1);
+  return cudaGraphExecDestroy(exec);
+}
 
 }  // namespace ragon::gpu

@@ -112,7 +112,10 @@ void EventBase::clear() {
 namespace {
 thread_local EventBase* t_evb = nullptr;
 std::mutex g_pool_mu;
-std::vector<EventBase*> g_pool;  // free event bases; never freed (posts may still arrive for them)
+// Free event bases; never freed (posts may still arrive for them), so at most one per connection open at once. The
+// list itself is never destroyed either: as a plain global it was freed at exit before the leak check ran, and the
+// bases it held were reported as leaked (LeakSanitizer, docs/memory-tracking.md).
+std::vector<EventBase*>& g_pool = *new std::vector<EventBase*>();
 
 EventBase* acquire_evb() {
   EventBase* e = nullptr;

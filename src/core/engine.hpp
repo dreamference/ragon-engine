@@ -242,6 +242,33 @@ struct EngineStats {
   int chunks = 0;
 };
 
+// What the engine holds that may grow while serving (leak tracking, docs/memory-tracking.md), counted on the engine's
+// thread between steps. Each is bounded by an option or by the slots; one that keeps growing from idle point to idle
+// point after warm-up is a leak, and its name says where.
+struct EngineMemory {
+  int sessions_owned = 0;
+  long history_tokens = 0;        // every slot's history (the tokens whose KV it holds)
+  int checkpoints = 0;            // entries of the checkpoint store (at most --prefix-checkpoints)
+  long checkpoint_tokens = 0;     // the token prefixes those entries keep on the host
+  int checkpoint_slots = 0;       // checkpoint state slots allocated so far (allocated on first use, kept)
+  int store_buffers = 0;          // the store's state buffers allocated (kept for reuse once released)
+  int store_spare = 0;            // of those, released and waiting for reuse
+  long store_buffer_bytes = 0;
+  int prefix_kv_nodes = 0;        // the prefix KV store's live nodes (BACKLOG 35)
+  long prefix_kv_bytes = 0;
+  int embed_entries = 0;          // the image embedding cache (VISION §20.4)
+  long embed_bytes = 0;
+  int graphs = 0;                 // instantiated step graphs, every slot's
+  int shadow_records = 0;         // the lookup's shadow records not yet scored
+  int constraints = 0;            // slots holding a structured-output constraint
+  int kv_pages_mapped = 0;        // KV pages the slots map (P4b; 0 with flat slots)
+  struct Slot {
+    bool owned = false;
+    int history = 0, graphs = 0, shadow = 0, kv_pages = 0;
+  };
+  std::vector<Slot> slots;  // per slot, by index
+};
+
 // Counters of speculative steps since the last reset.
 struct SpecStats {
   long steps = 0;
@@ -551,6 +578,8 @@ class Engine {
   void reset_all();
   int sessions_resident() const;
   long session_evictions() const { return evictions_; }
+  // What the engine holds now (EngineMemory); between steps, on the engine's thread.
+  EngineMemory memory() const;
   // ---- The KV page pool (P4b, BATCHING §5.3; with kv_pages only, else every count is 0). ----
   // A session maps a page for every 64 positions it writes, when a pass first writes them (lazily); begin_prefill
   // takes the prompt's pages and kKvGrowthPages more at once, and gives back the session's pages past those; a

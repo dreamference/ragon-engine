@@ -19,6 +19,7 @@
 // g, g + 8, g + 16, g + 24. The MMA's K index is permuted so that each lane's fragments are those
 // contiguous values: logical k {2t, 2t+1, 2t+8, 2t+9} of step s are physical 32t + 4s + {0, 1, 2, 3},
 // for the weights (A) and the activations (B) alike.
+#include "backend/runtime.hpp"
 #include "core/kernels.cuh"
 #include "core/launch.cuh"
 #include "core/lora_kernels.cuh"
@@ -839,9 +840,10 @@ float* split_buffer(size_t floats) {
   static float* buf = nullptr;
   static size_t cap = 0;
   if (floats > cap) {
-    if (buf) cudaFree(buf);
+    if (buf) gpu::device_free(buf);
     cap = std::max(floats, size_t(8) << 20);
-    if (cudaMalloc(&buf, cap * sizeof(float)) != cudaSuccess) throw std::runtime_error("stream_gemm: split buffer");
+    if (gpu::device_alloc(&buf, cap * sizeof(float)) != gpu::kSuccess)
+      throw std::runtime_error("stream_gemm: split buffer");
   }
   return buf;
 }

@@ -9,6 +9,7 @@
 #include <cstdlib>
 
 #include "backend/hip/types.hpp"
+#include "backend/mem_track.hpp"
 
 namespace ragon::gpu {
 
@@ -64,16 +65,35 @@ inline Error mem_info(size_t* free_b, size_t* total_b) { return hipMemGetInfo(fr
 Error own_memory(size_t* free_b, size_t* total_b);
 #endif
 template <typename T>
-inline Error device_alloc(T** p, size_t bytes) { return hipMalloc(reinterpret_cast<void**>(p), bytes); }
-inline Error device_free(void* p) { return hipFree(p); }
-inline Error host_alloc(void** p, size_t bytes, unsigned flags) { return hipHostMalloc(p, bytes, flags); }
-inline Error host_free(void* p) { return hipHostFree(p); }
-inline Error free_async(void* p, Stream s) { return hipFreeAsync(p, s); }
+inline Error device_alloc(T** p, size_t bytes) {  // counted (backend/mem_track.hpp), as every funnel below
+  const Error e = hipMalloc(reinterpret_cast<void**>(p), bytes);
+  if (e == hipSuccess) mem::on_alloc(*p, bytes, mem::Kind::device);
+  return e;
+}
+inline Error device_free(void* p) {
+  mem::on_free(p);
+  return hipFree(p);
+}
+inline Error host_alloc(void** p, size_t bytes, unsigned flags) {
+  const Error e = hipHostMalloc(p, bytes, flags);
+  if (e == hipSuccess) mem::on_alloc(*p, bytes, mem::Kind::pinned);
+  return e;
+}
+inline Error host_free(void* p) {
+  mem::on_free(p);
+  return hipHostFree(p);
+}
+inline Error free_async(void* p, Stream s) {
+  mem::on_free(p);
+  return hipFreeAsync(p, s);
+}
 inline Error pool_create(MemPool* pool, const MemPoolProps* props) { return hipMemPoolCreate(pool, props); }
 inline Error pool_set_attribute(MemPool pool, PoolAttr a, void* v) { return hipMemPoolSetAttribute(pool, a, v); }
 inline Error pool_destroy(MemPool pool) { return hipMemPoolDestroy(pool); }
 inline Error pool_alloc_async(void** p, size_t bytes, MemPool pool, Stream s) {
-  return hipMallocFromPoolAsync(p, bytes, pool, s);
+  const Error e = hipMallocFromPoolAsync(p, bytes, pool, s);
+  if (e == hipSuccess) mem::on_alloc(*p, bytes, mem::Kind::pool);
+  return e;
 }
 
 // Copies and fills. The fills are a kernel (backend/hip/fill.cu), not hipMemset: on gfx1151 under Windows hipMemset
@@ -100,14 +120,23 @@ inline Error copy_d2d_async(void* dst, const void* src, size_t bytes, Stream s) 
 }
 
 // Streams
-inline Error stream_create(Stream* s, unsigned flags) { return hipStreamCreateWithFlags(s, flags); }
+inline Error stream_create(Stream* s, unsigned flags) {
+  const Error e = hipStreamCreateWithFlags(s, flags);
+  if (e == hipSuccess) mem::on_handle(mem::Handle::stream, 1);
+  return e;
+}
 inline Error stream_create_priority(Stream* s, unsigned flags, int priority) {
-  return hipStreamCreateWithPriority(s, flags, priority);
+  const Error e = hipStreamCreateWithPriority(s, flags, priority);
+  if (e == hipSuccess) mem::on_handle(mem::Handle::stream, 1);
+  return e;
 }
 inline Error stream_priority_range(int* least, int* greatest) {
   return hipDeviceGetStreamPriorityRange(least, greatest);
 }
-inline Error stream_destroy(Stream s) { return hipStreamDestroy(s); }
+inline Error stream_destroy(Stream s) {
+  mem::on_handle(mem::Handle::stream, -1);
+  return hipStreamDestroy(s);
+}
 // The decode step's waits after a graph (w5, TheRock #8786 on gfx1151/Windows): hipStreamSynchronize returns ~0.7 ms
 // after a large graph has finished, and the graph's last batch reaches the GPU only at a sync or a query.
 // RAGON_HIP_GRAPH_KICK: graph_launch queries the stream once right after hipGraphLaunch (the batch goes out at once).
@@ -149,9 +178,20 @@ inline Error stream_sync(Stream s) {
 inline Error stream_wait_event(Stream s, Event e, unsigned flags) { return hipStreamWaitEvent(s, e, flags); }
 
 // Events
-inline Error event_create(Event* e) { return hipEventCreate(e); }
-inline Error event_create_flags(Event* e, unsigned flags) { return hipEventCreateWithFlags(e, flags); }
-inline Error event_destroy(Event e) { return hipEventDestroy(e); }
+inline Error event_create(Event* ev) {
+  const Error e = hipEventCreate(ev);
+  if (e == hipSuccess) mem::on_handle(mem::Handle::event, 1);
+  return e;
+}
+inline Error event_create_flags(Event* ev, unsigned flags) {
+  const Error e = hipEventCreateWithFlags(ev, flags);
+  if (e == hipSuccess) mem::on_handle(mem::Handle::event, 1);
+  return e;
+}
+inline Error event_destroy(Event ev) {
+  mem::on_handle(mem::Handle::event, -1);
+  return hipEventDestroy(ev);
+}
 inline Error event_record(Event e, Stream s) { return hipEventRecord(e, s); }
 inline Error event_sync(Event e) { return hipEventSynchronize(e); }
 inline Error event_query(Event e) { return hipEventQuery(e); }
@@ -162,7 +202,9 @@ inline Error capture_begin(Stream s, CaptureMode mode) { return hipStreamBeginCa
 inline Error capture_end(Stream s, Graph* g) { return hipStreamEndCapture(s, g); }
 inline Error is_capturing(Stream s, CaptureStatus* status) { return hipStreamIsCapturing(s, status); }
 inline Error graph_instantiate(GraphExec* exec, Graph g, unsigned long long flags) {
-  return hipGraphInstantiateWithFlags(exec, g, flags);
+  const Error e = hipGraphInstantiateWithFlags(exec, g, flags);
+  if (e == hipSuccess) mem::on_handle(mem::Handle::graph_exec, 1);
+  return e;
 }
 inline Error graph_launch(GraphExec exec, Stream s) {
   const Error e = hipGraphLaunch(exec, s);
@@ -172,6 +214,9 @@ inline Error graph_launch(GraphExec exec, Stream s) {
   return e;
 }
 inline Error graph_destroy(Graph g) { return hipGraphDestroy(g); }
-inline Error graph_exec_destroy(GraphExec exec) { return hipGraphExecDestroy(exec); }
+inline Error graph_exec_destroy(GraphExec exec) {
+  mem::on_handle(mem::Handle::graph_exec, -1);
+  return hipGraphExecDestroy(exec);
+}
 
 }  // namespace ragon::gpu

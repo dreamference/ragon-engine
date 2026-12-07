@@ -1,0 +1,2 @@
+# LeakSanitizer suppressions for the sanitizer build (docs/memory-tracking.md). Each entry is a third-party
+# allocation that lives until exit by design; an engine frame never goes here (fix it, or list it in the doc).

@@ -54,10 +54,19 @@ set(CMAKE_CUDA_FLAGS_DEBUG "-G -g")
 set(CMAKE_CUDA_FLAGS_RELEASE "-O3 -lineinfo")
 string(APPEND CMAKE_CUDA_FLAGS " --expt-relaxed-constexpr")
 
-option(RAGON_SANITIZE "Build host code with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+# The sanitizer build (docs/memory-tracking.md): host code under AddressSanitizer, whose LeakSanitizer checks the heap
+# at every test's exit on Linux, and UndefinedBehaviorSanitizer; scripts/asan_check.sh configures, builds and runs it.
+option(RAGON_SANITIZE "Build host code with ASan (LeakSanitizer included) and UBSan" OFF)
 if(RAGON_SANITIZE)
-  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fsanitize=address,undefined>)
+  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fsanitize=address,undefined>
+                      $<$<COMPILE_LANGUAGE:CXX>:-fno-omit-frame-pointer>)
   add_link_options(-fsanitize=address,undefined)
+endif()
+# Leak hunts: every live device allocation keeps its call stack, and ragon-serve answers GET /mem_live with them
+# grouped (backend/mem_track.hpp). A map entry of 16 frames per allocation; for hunting builds, never a release.
+option(RAGON_MEM_BACKTRACE "Keep each live device allocation's call stack (GET /mem_live); leak hunts only" OFF)
+if(RAGON_MEM_BACKTRACE)
+  add_compile_definitions(RAGON_MEM_BACKTRACE=1)
 endif()
 
 # The HIP build (BACKEND §7): the kernels ported so far, compiled as HIP from the CUDA sources, and their tests. The
@@ -183,6 +192,18 @@ if(RAGON_BACKEND STREQUAL "hip")
       target_link_libraries(ragon-mini-http-tests PRIVATE ws2_32)
     endif()
     add_test(NAME mini_http COMMAND ragon-mini-http-tests)
+    # Leak tracking (docs/memory-tracking.md), as in the CUDA build's host-only tests.
+    add_executable(ragon-mem-track-tests tests/mem_track_tests.cpp)
+    target_include_directories(ragon-mem-track-tests PRIVATE src)
+    target_link_libraries(ragon-mem-track-tests PRIVATE Threads::Threads)
+    add_test(NAME mem_track COMMAND ragon-mem-track-tests)
+    add_executable(ragon-leak-cycles-tests tests/leak_cycles_tests.cpp src/serve/mini_http.cpp)
+    target_include_directories(ragon-leak-cycles-tests PRIVATE src)
+    target_link_libraries(ragon-leak-cycles-tests PRIVATE Threads::Threads)
+    if(WIN32)
+      target_link_libraries(ragon-leak-cycles-tests PRIVATE ws2_32)
+    endif()
+    add_test(NAME leak_cycles COMMAND ragon-leak-cycles-tests)
     # The attention tests of the CUDA build, ported (BACKEND §7, W1), and the rows path's invariance and probe.
     set_source_files_properties(tests/tree_tests.cu tests/paged_tests.cu tests/kvq8_tests.cu
                                 tests/attention_rows_tests.cu PROPERTIES LANGUAGE HIP)
@@ -245,6 +266,18 @@ add_executable(ragon-mini-http-tests tests/mini_http_tests.cpp src/serve/mini_ht
 target_include_directories(ragon-mini-http-tests PRIVATE src)
 target_link_libraries(ragon-mini-http-tests PRIVATE Threads::Threads)
 add_test(NAME mini_http COMMAND ragon-mini-http-tests)
+# host only, leak tracking (docs/memory-tracking.md): the allocation registry and the process footprint; the HTTP
+# front's cycles of completed and dropped requests back to the warm-up's threads and handles
+add_executable(ragon-mem-track-tests tests/mem_track_tests.cpp)
+target_include_directories(ragon-mem-track-tests PRIVATE src)
+target_link_libraries(ragon-mem-track-tests PRIVATE Threads::Threads)
+add_test(NAME mem_track COMMAND ragon-mem-track-tests)
+add_executable(ragon-leak-cycles-tests tests/leak_cycles_tests.cpp src/serve/mini_http.cpp)
+target_include_directories(ragon-leak-cycles-tests PRIVATE src)
+target_link_libraries(ragon-leak-cycles-tests PRIVATE Threads::Threads)
+add_test(NAME leak_cycles COMMAND ragon-leak-cycles-tests)
+# host only: the leak test's and the soak gate's rules on recorded series (bench/leak)
+add_test(NAME leak_rules COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/bench/leak/leak_test.py)
 # host only: the --fair-pairing merge gate (bench/agentlong/fair_gate.py)
 add_test(NAME fair_gate COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/bench/agentlong/fair_gate_test.py)
 add_test(NAME fork_bench COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/bench/fork/fork_bench_test.py)
@@ -432,12 +465,28 @@ else()
   message(WARNING "No CUDA compiler: only the host-only check tests are built (nvcc on PATH, or CMAKE_CUDA_COMPILER, builds the engine)")
 endif()  # CMAKE_CUDA_COMPILER
 
+# The sanitizer build's canary (Linux, where LeakSanitizer runs): a program that leaks on purpose must fail, or a
+# clean run proves nothing (LeakSanitizer turns itself off under a tracer or a sandbox that forbids it).
+if(RAGON_SANITIZE AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(ragon-lsan-canary-tests tests/lsan_canary_tests.cpp)
+  add_test(NAME lsan_canary COMMAND ragon-lsan-canary-tests)
+  set_tests_properties(lsan_canary PROPERTIES WILL_FAIL TRUE)
+endif()
+
 # Every test that is not a validate test is a check test; `check` builds every test program first.
 get_property(_ragon_tests DIRECTORY PROPERTY TESTS)
 foreach(t IN LISTS _ragon_tests)
   get_test_property(${t} LABELS _labels)
   if(NOT _labels)
     set_tests_properties(${t} PROPERTIES LABELS check)
+  endif()
+  # Under the sanitizers: the leak check at exit, the CUDA runtime's mappings allowed (protect_shadow_gap=0), the known
+  # third-party reports suppressed (tests/lsan.supp lists each with its reason).
+  if(RAGON_SANITIZE)
+    set_property(TEST ${t} APPEND PROPERTY ENVIRONMENT
+                 "ASAN_OPTIONS=detect_leaks=1:protect_shadow_gap=0:abort_on_error=0"
+                 "LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/lsan.supp:print_suppressions=0"
+                 "UBSAN_OPTIONS=print_stacktrace=1")
   endif()
 endforeach()
 get_property(_ragon_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)

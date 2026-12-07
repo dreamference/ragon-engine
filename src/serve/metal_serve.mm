@@ -28,6 +28,7 @@
 // RAGON_METAL_IGNORE_EOS=1 bans the end tokens (benchmarks only: the decode-speed recipe runs 400 tokens).
 
 #import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
 
 #include <arpa/inet.h>
 #include <dirent.h>
@@ -61,6 +62,7 @@
 
 #include "backend/metal/model.hpp"
 #include "core/sampling.hpp"
+#include "serve/process_stats.hpp"
 #include "core/session_start.hpp"
 #include "serve/api.hpp"
 #include "serve/session_store.hpp"
@@ -267,6 +269,12 @@ class Engine {
     }
     cv_.notify_one();
   }
+  // For /metrics: a leak reading is taken only when nothing runs or waits (bench/leak/rules.py is_idle).
+  int running() const { return running_.load(); }
+  int queued() {
+    std::lock_guard<std::mutex> l(mu_);
+    return int(q_.size());
+  }
 
  private:
   void loop() {
@@ -277,6 +285,7 @@ class Engine {
         cv_.wait(l, [&] { return !q_.empty(); });
         j = std::move(q_.front());
         q_.pop_front();
+        running_ = 1;
       }
       @autoreleasepool {
         take();
@@ -292,6 +301,7 @@ class Engine {
         if (slot >= 0) busy_[size_t(slot)] = 0;
         give();
       }
+      running_ = 0;
     }
   }
 
@@ -815,6 +825,7 @@ class Engine {
   std::mutex mu_;
   std::condition_variable cv_;
   std::deque<std::shared_ptr<Job>> q_;
+  std::atomic<int> running_{0};
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1097,6 +1108,27 @@ void handle(Server& S, int fd) {
   if (hr.method == "GET" && hr.path == "/model_info") {
     write_all(fd, json_response(200, {{"model_path", S.model_name}, {"backend", "metal"}, {"max_model_len", max_ctx},
                                       {"context_length", max_ctx}}));
+    return;
+  }
+  if (hr.method == "GET" && hr.path == "/metrics") {
+    // Leak tracking on Metal (docs/memory-tracking.md): the process footprint, threads and descriptors, and the bytes
+    // the device holds for this process, read at each scrape. A soak samples them every minute and gates their slope;
+    // the CUDA and HIP servers export the per-class counters beside these under the same names.
+    static id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    const ragon::serve::ProcessStats ps = ragon::serve::process_stats();
+    std::string b;
+    const auto line = [&](const char* name, double v) {
+      char num[32];
+      std::snprintf(num, sizeof num, "%.17g", v);
+      b += std::string(name) + "{model_name=\"" + S.model_name + "\"} " + num + "\n";
+    };
+    line("ragon:process_resident_bytes", double(ps.resident_bytes));
+    line("ragon:process_threads", double(ps.threads));
+    line("ragon:process_open_handles", double(ps.handles));
+    line("ragon:gpu_memory_used_bytes", dev ? double([dev currentAllocatedSize]) : -1.0);
+    line("sglang:num_running_reqs", double(S.engine->running()));
+    line("sglang:num_queue_reqs", double(S.engine->queued()));
+    write_all(fd, head_of(200, "text/plain; version=0.0.4", long(b.size())) + b);
     return;
   }
   if (hr.method == "POST") {

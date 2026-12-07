@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "backend/mem_track.hpp"
 #include "core/engine.hpp"
 
 namespace ragon {
@@ -25,6 +26,7 @@ size_t aligned(size_t elems) { return (elems + kAlign - 1) / kAlign * kAlign; }
 }  // namespace
 
 void Engine::lora_alloc() {
+  mem::Scope mem_scope(mem::Class::lora);
   const ModelConfig& c = model_->config();
   const int R = kLoraMaxRank, H = c.hidden, C = c.lin_conv_channels(), Vs = c.lin_value_size();
   const int qsize = c.heads * c.head_dim, kvsize = c.kv_heads * c.head_dim;
@@ -113,6 +115,7 @@ void copy_in(const LoraWeights& w, const SlotLayout& l, gpu::bf16* pool, kernels
 }  // namespace
 
 void Engine::lora_alloc_drafter() {
+  mem::Scope mem_scope(mem::Class::lora);
   const DraftConfig& d = draft_->config();
   const int R = kLoraMaxRank, H = d.hidden, dq = d.heads * d.head_dim, dkv = d.kv_heads * d.head_dim;
   size_t elems = 0;
