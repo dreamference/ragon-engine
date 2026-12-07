@@ -28,6 +28,7 @@
 // RAGON_METAL_IGNORE_EOS=1 bans the end tokens (benchmarks only: the decode-speed recipe runs 400 tokens).
 
 #import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
 
 #include <arpa/inet.h>
 #include <dirent.h>
@@ -61,6 +62,7 @@
 
 #include "backend/metal/model.hpp"
 #include "core/sampling.hpp"
+#include "serve/process_stats.hpp"
 #include "core/session_start.hpp"
 #include "serve/api.hpp"
 #include "serve/session_store.hpp"
@@ -1097,6 +1099,25 @@ void handle(Server& S, int fd) {
   if (hr.method == "GET" && hr.path == "/model_info") {
     write_all(fd, json_response(200, {{"model_path", S.model_name}, {"backend", "metal"}, {"max_model_len", max_ctx},
                                       {"context_length", max_ctx}}));
+    return;
+  }
+  if (hr.method == "GET" && hr.path == "/metrics") {
+    // Leak tracking on Metal (docs/memory-tracking.md): the process footprint, threads and descriptors, and the bytes
+    // the device holds for this process, read at each scrape. A soak samples them every minute and gates their slope;
+    // the CUDA and HIP servers export the per-class counters beside these under the same names.
+    static id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    const ragon::serve::ProcessStats ps = ragon::serve::process_stats();
+    std::string b;
+    const auto line = [&](const char* name, double v) {
+      char num[32];
+      std::snprintf(num, sizeof num, "%.17g", v);
+      b += std::string(name) + "{model_name=\"" + S.model_name + "\"} " + num + "\n";
+    };
+    line("ragon:process_resident_bytes", double(ps.resident_bytes));
+    line("ragon:process_threads", double(ps.threads));
+    line("ragon:process_open_handles", double(ps.handles));
+    line("ragon:gpu_memory_used_bytes", dev ? double([dev currentAllocatedSize]) : -1.0);
+    write_all(fd, head_of(200, "text/plain; version=0.0.4", long(b.size())) + b);
     return;
   }
   if (hr.method == "POST") {

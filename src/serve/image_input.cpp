@@ -173,6 +173,7 @@ bool decode_jpeg_gpu(const std::string& bytes, DecodedImage& img) {
   img.height = h[0];
   const size_t plane = size_t(w[0]) * h[0];
   uint8_t* d = nullptr;
+  ragon::mem::Scope mem_scope(ragon::mem::Class::image);
   if (gpu::device_alloc(&d, plane * 3) != gpu::kSuccess) return false;
   nvjpegImage_t out{};
   for (int c = 0; c < 3; ++c) {

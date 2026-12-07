@@ -4,6 +4,7 @@
 #include <cuda.h>  // the driver API, for the green contexts only (gpu::kGreenContexts)
 #endif
 
+#include "backend/mem_track.hpp"
 #include "backend/trace.hpp"
 #include "core/load_profile.hpp"
 #include "core/safetensors.hpp"
@@ -131,6 +132,7 @@ template uint64_t* Engine::alloc<uint64_t>(size_t);
 // last row's logits, the rows path's FP16 copies), into the members named now: the main set, or the side set while
 // swapped (side_prefill).
 void Engine::alloc_scratch() {
+  mem::Scope mem_scope(mem::Class::scratch);
   const ModelConfig& c = model_->config();
   const size_t M = opts_.prefill_chunk;
   const int C = c.lin_conv_channels(), Vs = c.lin_value_size();
@@ -176,6 +178,7 @@ void Engine::alloc_scratch() {
 }
 
 Engine::Engine(const std::string& model_dir, EngineOptions opts) : opts_(opts) {
+  mem::Scope mem_scope(mem::Class::weights);  // what the start allocates outside the narrower scopes below
   // BACKLOG 34: the prefill chunk (tokens per pass alone, a multiple of kResumeAlign); every scratch buffer is sized by
   // it. A prompt's result does not depend on how its prefill is split (--chunk-check), so this changes no output bit.
   if (const char* e = std::getenv("RAGON_PREFILL_CHUNK"))
@@ -232,6 +235,7 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : opts_(opts) {
     check(gpu::pool_set_attribute(emb_pool_, gpu::kPoolReleaseThreshold, &keep_all), "embedding cache");
     emb_cap_ = size_t(std::max(opts_.vision_cache_mb, 0)) << 20;
     if (emb_cap_) {  // reserve it now: the pool keeps what was freed
+      mem::Scope embed_scope(mem::Class::embed);
       void* p = nullptr;
       check(gpu::pool_alloc_async(&p, emb_cap_, emb_pool_, stream_), "embedding cache");
       check(gpu::free_async(p, stream_), "embedding cache");
@@ -258,6 +262,7 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : opts_(opts) {
   // allocated when the store first needs it (kept for reuse once released), so an idle server does not hold the budget.
   auto alloc_store_arena = [&] {
     if (!store_asked) return;
+    mem::Scope store_scope(mem::Class::store);
     size_t total_b = 0;
     check(gpu::mem_info(&store_free, &total_b), "memory info");
     // The load block's bytes for the pool and the drafter are taken already; the store sizes itself as when they
@@ -324,6 +329,7 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : opts_(opts) {
   }
   std::random_device seed_source;
   for (Session& s : sessions_) {
+    mem::Scope sessions_scope(mem::Class::sessions);
     if (kv_pages_) {
       const size_t lkv = size_t(c.kv_heads) * kv_head_stride_;  // one layer's K (or V) block
       for (int i = 0; i < n_full; ++i) {
@@ -1088,6 +1094,42 @@ int Engine::sessions_resident() const {
   return n;
 }
 
+EngineMemory Engine::memory() const {
+  EngineMemory m;
+  for (const Checkpoint& k : ckpts_) m.checkpoint_tokens += long(k.tokens.size());
+  m.checkpoints = static_cast<int>(ckpts_.size());
+  for (const StateSlot& k : ckpt_slots_) m.checkpoint_slots += !k.gdn.empty();
+  m.store_buffers = static_cast<int>(store_size_of_.size());
+  for (const auto& [p, n] : store_size_of_) m.store_buffer_bytes += long(n);
+  for (const auto& [n, spare] : store_spare_) m.store_spare += static_cast<int>(spare.size());
+  if (kv_tree_) {
+    m.prefix_kv_nodes = kv_tree_->nodes();
+    m.prefix_kv_bytes = long(kv_tree_->bytes());
+  }
+  m.embed_entries = static_cast<int>(emb_.size());
+  m.embed_bytes = long(emb_bytes_);
+  m.slots.resize(sessions_.size());
+  for (size_t i = 0; i < sessions_.size(); ++i) {
+    const Session& s = sessions_[i];
+    EngineMemory::Slot& o = m.slots[i];
+    o.owned = s.owned;
+    o.history = static_cast<int>(s.history.size());
+    o.shadow = static_cast<int>(s.shadow.size());
+    o.graphs = (s.draft_graph != nullptr) + (s.draft_graph_sparse != nullptr) +
+               static_cast<int>(s.verify_graphs.size() + s.tree_verify_graphs.size() + s.masked_verify_graphs.size() +
+                                s.batch_commit_graphs.size() + s.state_commit_graphs.size());
+    for (gpu::GraphExec g : s.commit_graphs) o.graphs += g != nullptr;
+    for (int id : s.kv_ids) o.kv_pages += id != 0;
+    m.sessions_owned += s.owned;
+    m.history_tokens += o.history;
+    m.shadow_records += o.shadow;
+    m.graphs += o.graphs;
+    m.kv_pages_mapped += o.kv_pages;
+    m.constraints += s.constraint != nullptr;
+  }
+  return m;
+}
+
 void Engine::kv_pages_adopt(const Session& from, int n) {
   // P4c: the active session maps `from`'s pages for [0, n) (a reference each), no copy. The last of them may be only
   // partly inside [0, n): whichever of the two writes it next gets a private copy first (kv_ensure's copy-on-write;
@@ -1422,6 +1464,7 @@ void Engine::set_draft_block(int b) {
 }
 
 void* Engine::store_buffer(size_t n) {
+  mem::Scope mem_scope(mem::Class::store);
   std::vector<void*>& spare = store_spare_[n];
   if (!spare.empty()) {
     void* p = spare.back();
@@ -1627,6 +1670,7 @@ void Engine::save_checkpoint(int pos, uint64_t epoch, const StateSlot* from, boo
   }
   if (ckpt_slots_[slot].gdn.empty() && n_linear_ > 0) {
     StateSlot fresh;
+    mem::Scope mem_scope(mem::Class::checkpoints);
     if (!try_alloc_slot(&fresh)) return;  // the device is short: this position is not kept, nothing else changes
     ckpt_slots_[slot] = std::move(fresh);
   }
@@ -2805,6 +2849,7 @@ const gpu::bf16* Engine::image_embedding(const PromptImage& im, const std::vecto
     emb_.erase(victim);
   }
   void* p = nullptr;
+  mem::Scope mem_scope(mem::Class::embed);
   check(gpu::pool_alloc_async(&p, bytes, emb_pool_, stream_), "embedding cache");
   gpu::Event e0 = nullptr, e1 = nullptr;
   check(gpu::event_create(&e0), "vision timing");

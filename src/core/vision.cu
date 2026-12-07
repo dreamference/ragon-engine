@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "backend/runtime.hpp"
 #include "core/kernels.cuh"
 #include "core/safetensors.hpp"
 
@@ -415,7 +416,7 @@ const __nv_bfloat16* VisionTower::upload(const Checkpoint& ck, const std::string
   for (int64_t d : shape) numel *= d;
   if (t.numel() != numel) throw std::runtime_error("vision: " + name + " has an unexpected shape");
   void* p = nullptr;
-  check(cudaMalloc(&p, t.bytes), "weights");
+  check(gpu::device_alloc(&p, t.bytes), "weights");
   check(cudaMemcpy(p, t.data, t.bytes, cudaMemcpyHostToDevice), "weights");
   owned_.push_back(p);
   weight_bytes_ += t.bytes;
@@ -454,7 +455,7 @@ VisionTower::VisionTower(const std::string& model_dir, int max_patches) : max_pa
       for (int r = 0; r < c.hidden; ++r)
         std::memcpy(pad.data() + size_t(r) * c.inter_pad, t.data + size_t(r) * c.inter * 2, size_t(c.inter) * 2);
       void* p = nullptr;
-      check(cudaMalloc(&p, pad.size() * 2), "fc2");
+      check(gpu::device_alloc(&p, pad.size() * 2), "fc2");
       check(cudaMemcpy(p, pad.data(), pad.size() * 2, cudaMemcpyHostToDevice), "fc2");
       owned_.push_back(p);
       weight_bytes_ += pad.size() * 2;
@@ -471,7 +472,7 @@ VisionTower::VisionTower(const std::string& model_dir, int max_patches) : max_pa
 
   auto alloc = [&](size_t bytes) {
     void* p = nullptr;
-    check(cudaMalloc(&p, bytes), "scratch");
+    check(gpu::device_alloc(&p, bytes), "scratch");
     owned_.push_back(p);
     scratch_bytes_ += bytes;
     return p;
@@ -490,7 +491,7 @@ VisionTower::VisionTower(const std::string& model_dir, int max_patches) : max_pa
 }
 
 VisionTower::~VisionTower() {
-  for (void* p : owned_) cudaFree(p);
+  for (void* p : owned_) gpu::device_free(p);
 }
 
 void VisionTower::linear(const __nv_bfloat16* x, int M, int K, const __nv_bfloat16* w, const __nv_bfloat16* b, int N,

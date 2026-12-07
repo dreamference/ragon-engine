@@ -162,6 +162,7 @@
 #include <optional>
 #include <thread>
 
+#include "backend/mem_track.hpp"
 #include "core/engine.hpp"
 #include "serve/admission.hpp"
 #include "serve/arrival.hpp"
@@ -172,6 +173,7 @@
 #include "serve/fanout.hpp"
 #include "serve/floor.hpp"
 #include "serve/pairing.hpp"
+#include "serve/process_stats.hpp"
 #include "serve/step_trace.hpp"
 #include "serve/stop_ban.hpp"
 #ifdef RAGON_HAS_GRAMMAR
@@ -235,6 +237,11 @@ struct Metrics {
   // P4b (--kv-pages): the KV page pool's pages and free pages, and the requests ended by its last resort.
   int kv_pages_total = 0, kv_pages_free = 0;
   double kv_pool_exhausted = 0, kv_evictions = 0;
+  // Leak tracking (docs/memory-tracking.md): what the engine holds, counted on its thread when it goes idle and at
+  // each request's end, and the device memory in use then (total less free; -1 before the first count).
+  EngineMemory mem;
+  double gpu_used_bytes = -1, gpu_total_bytes = -1;
+  double grammar_cache_entries = -1, grammar_cache_bytes = -1;  // -1: no grammar compiler in this build
 
   json spec_json() {
     std::lock_guard<std::mutex> l(mu);
@@ -344,7 +351,87 @@ struct Metrics {
     gauge("ragon:batch_rows", batch_rows, "Rows of the last decode pass (all its requests' rows when batched).");
     gauge("ragon:session_protect_seconds", protect_seconds,
           "How long a keyed session is protected from eviction after its last request.");
+    render_memory(out, lab);
     return out;
+  }
+
+  // Leak tracking (docs/memory-tracking.md): every series is a gauge that a soak samples; at an idle point after
+  // warm-up none of them may keep growing. The allocation registry and the process are read now; the engine's
+  // counts are those of its last idle point or request end.
+  void render_memory(std::string& out, const std::string& lab) {
+    char buf[96];
+    auto head = [&](const char* name, const char* help) {
+      out += std::string("# HELP ") + name + " " + help + "\n# TYPE " + name + " gauge\n";
+    };
+    auto value = [&](const char* name, const std::string& labels, double v) {
+      std::snprintf(buf, sizeof buf, "%.0f", v);
+      out += std::string(name) + labels + " " + buf + "\n";
+    };
+    const std::string model = lab.substr(0, lab.size() - 1);  // {model_name="..." without the closing brace
+    const mem::Totals t = mem::totals();
+    head("ragon:mem_live_bytes", "Live allocations made through the runtime's funnels, by kind and class.");
+    for (int k = 0; k < mem::kKinds; ++k)
+      for (int c = 0; c < mem::kClasses; ++c)
+        if (t.objects[k][c] != 0 || t.bytes[k][c] != 0)
+          value("ragon:mem_live_bytes", model + ",kind=\"" + mem::kind_name(mem::Kind(k)) + "\",class=\"" +
+                    mem::class_name(mem::Class(c)) + "\"}", double(t.bytes[k][c]));
+    head("ragon:mem_live_objects", "Live allocations made through the runtime's funnels, by kind and class.");
+    for (int k = 0; k < mem::kKinds; ++k)
+      for (int c = 0; c < mem::kClasses; ++c)
+        if (t.objects[k][c] != 0 || t.bytes[k][c] != 0)
+          value("ragon:mem_live_objects", model + ",kind=\"" + mem::kind_name(mem::Kind(k)) + "\",class=\"" +
+                    mem::class_name(mem::Class(c)) + "\"}", double(t.objects[k][c]));
+    head("ragon:mem_untracked_frees", "Frees of pointers the allocation registry never saw.");
+    value("ragon:mem_untracked_frees", lab, double(t.untracked_frees));
+    head("ragon:gpu_handles", "Live runtime handles (streams, events, instantiated graphs).");
+    for (int h = 0; h < mem::kHandles; ++h)
+      value("ragon:gpu_handles", model + ",handle=\"" + mem::handle_name(mem::Handle(h)) + "\"}",
+            double(mem::handles(mem::Handle(h))));
+    head("ragon:engine_objects", "What the engine holds that may grow while serving, by kind (each bounded).");
+    const std::pair<const char*, double> objects[] = {
+        {"sessions_owned", mem.sessions_owned},   {"history_tokens", double(mem.history_tokens)},
+        {"checkpoints", mem.checkpoints},         {"checkpoint_tokens", double(mem.checkpoint_tokens)},
+        {"checkpoint_slots", mem.checkpoint_slots}, {"store_buffers", mem.store_buffers},
+        {"store_spare", mem.store_spare},         {"store_buffer_bytes", double(mem.store_buffer_bytes)},
+        {"prefix_kv_nodes", mem.prefix_kv_nodes}, {"prefix_kv_bytes", double(mem.prefix_kv_bytes)},
+        {"embed_entries", mem.embed_entries},     {"embed_bytes", double(mem.embed_bytes)},
+        {"graphs", mem.graphs},                   {"shadow_records", mem.shadow_records},
+        {"constraints", mem.constraints},         {"kv_pages_mapped", mem.kv_pages_mapped}};
+    for (const auto& [kind, v] : objects) value("ragon:engine_objects", model + ",kind=\"" + kind + "\"}", v);
+    head("ragon:session_objects", "Per session slot: its history tokens, step graphs, shadow records and KV pages.");
+    for (size_t i = 0; i < mem.slots.size(); ++i) {
+      const EngineMemory::Slot& sl = mem.slots[i];
+      const std::string slot = model + ",slot=\"" + std::to_string(i) + "\",kind=\"";
+      value("ragon:session_objects", slot + "history_tokens\"}", sl.history);
+      value("ragon:session_objects", slot + "graphs\"}", sl.graphs);
+      value("ragon:session_objects", slot + "shadow_records\"}", sl.shadow);
+      value("ragon:session_objects", slot + "kv_pages\"}", sl.kv_pages);
+    }
+    head("ragon:gpu_memory_used_bytes", "Device memory in use by every process (total less free).");
+    value("ragon:gpu_memory_used_bytes", lab, gpu_used_bytes);
+    head("ragon:gpu_memory_total_bytes", "Device memory in total.");
+    value("ragon:gpu_memory_total_bytes", lab, gpu_total_bytes);
+    const ProcessStats ps = process_stats();
+    head("ragon:process_resident_bytes", "Resident memory (VmRSS; Windows: working set; macOS: footprint).");
+    value("ragon:process_resident_bytes", lab, double(ps.resident_bytes));
+    head("ragon:process_threads", "The server's threads.");
+    value("ragon:process_threads", lab, ps.threads);
+    head("ragon:process_open_handles", "The server's open file descriptors (handles on Windows).");
+    value("ragon:process_open_handles", lab, ps.handles);
+    head("ragon:http_live_objects", "Request handlers and exchanges alive (an aborted stream frees both).");
+    value("ragon:http_live_objects", model + ",kind=\"handlers\"}", double(live_handlers().load()));
+    value("ragon:http_live_objects", model + ",kind=\"exchanges\"}", double(live_exchanges().load()));
+    head("ragon:grammar_cache", "Compiled grammars in the compiler's cache (an LRU of 256 MiB): entries and bytes.");
+    value("ragon:grammar_cache", model + ",kind=\"entries\"}", grammar_cache_entries);
+    value("ragon:grammar_cache", model + ",kind=\"bytes\"}", grammar_cache_bytes);
+  }
+  static std::atomic<long>& live_handlers() {
+    static std::atomic<long> n{0};
+    return n;
+  }
+  static std::atomic<long>& live_exchanges() {
+    static std::atomic<long> n{0};
+    return n;
   }
 };
 
@@ -674,10 +761,12 @@ class Scheduler {
         }
         if (!running_.empty()) return true;
         kv_gauges();  // the pool's gauges stay current while nothing runs
+        if (!idle_counted_) memory_gauges(), idle_counted_ = true;  // once per idle point
         if (queue_.empty()) cv_.wait(l);
         else cv_.wait_for(l, std::chrono::seconds(1));
       }
     }
+    idle_counted_ = false;
     start(std::move(job));
     // Fan-out (BATCHING P4d): the rest of a burst of short prefills (forks' questions after a shared context) is admitted
     // in this turn too, one job at a time as above, so the gang's joint pass (joint_prefill) finds them together instead
@@ -704,6 +793,7 @@ class Scheduler {
       dirty_ = !queue_.empty();
     }
     const size_t before = running_.size();
+    idle_counted_ = false;
     start(std::move(job));
     return running_.size() > before;  // a job start() refused ends the burst (the next turn looks again)
   }
@@ -1423,6 +1513,31 @@ class Scheduler {
     }
     ended.push_back(&victim);
   }
+  // Leak tracking: the engine's counts and the device memory in use, into /metrics (on the engine's thread, between
+  // steps). Cost: a walk over the slots and the stores, about 10 us at 16 slots, once per request end or idle point.
+  void memory_gauges() {
+    Engine& eng = *ctx_.engine;
+    EngineMemory m = eng.memory();
+    size_t free_b = 0, total_b = 0;
+    const bool got = gpu::mem_info(&free_b, &total_b) == gpu::kSuccess;
+    if (!got) gpu::last_error();
+    double g_entries = -1, g_bytes = -1;
+#ifdef RAGON_HAS_GRAMMAR
+    if (ctx_.grammar_compiler) {  // its own lock, taken before (never inside) the metrics lock
+      const grammar::Compiler::Stats gs = ctx_.grammar_compiler->stats();
+      g_entries = double(gs.entries);
+      g_bytes = double(gs.bytes);
+    }
+#endif
+    std::lock_guard<std::mutex> l(ctx_.metrics.mu);
+    ctx_.metrics.mem = std::move(m);
+    ctx_.metrics.grammar_cache_entries = g_entries;
+    ctx_.metrics.grammar_cache_bytes = g_bytes;
+    if (got) {
+      ctx_.metrics.gpu_used_bytes = double(total_b - free_b);
+      ctx_.metrics.gpu_total_bytes = double(total_b);
+    }
+  }
   void kv_gauges() {
     Engine& eng = *ctx_.engine;
     if (!eng.kv_paged()) return;
@@ -1818,6 +1933,7 @@ class Scheduler {
       }
       m.spec = eng.spec_stats_total();
     }
+    memory_gauges();
     // Step periods (M4 §3): mean and max, apart from those with another request's prefill chunk between.
     char periods[200] = "";
     if (r.alone.n + r.beside.n > 0)
@@ -1884,6 +2000,7 @@ class Scheduler {
   std::deque<Job> queue_;
   bool stop_ = false;
   bool dirty_ = false;  // the queue or the running set changed since pick() last looked
+  bool idle_counted_ = false;  // memory_gauges ran since the engine last went idle
   bool kv_wait_ = false;  // pick() left a job waiting for KV pages that eviction or retirement frees (P4b)
   bool last_chunk_oldest_ = false;  // the last prefill chunk read was the oldest waiting prefill's (prefill_next)
   long admitted_ = 0;     // requests admitted so far (Running::admitted)
@@ -1896,6 +2013,10 @@ class Scheduler {
 
 // Lives as long as either the HTTP handler or the job needs it; touched only on the handler's thread.
 struct Exchange {
+  Exchange() { ++Metrics::live_exchanges(); }
+  ~Exchange() { --Metrics::live_exchanges(); }
+  Exchange(const Exchange&) = delete;
+  Exchange& operator=(const Exchange&) = delete;
   proxygen::ResponseHandler* downstream = nullptr;  // null once the client is gone
   folly::EventBase* evb = nullptr;
   std::shared_ptr<std::atomic<bool>> cancelled = std::make_shared<std::atomic<bool>>(false);
@@ -1973,7 +2094,8 @@ std::string error_type(const std::string& code) {
 
 class Handler : public proxygen::RequestHandler {
  public:
-  Handler(ServerContext& ctx, Scheduler& scheduler) : ctx_(ctx), scheduler_(scheduler) {}
+  Handler(ServerContext& ctx, Scheduler& scheduler) : ctx_(ctx), scheduler_(scheduler) { ++Metrics::live_handlers(); }
+  ~Handler() override { --Metrics::live_handlers(); }
 
   void onRequest(std::unique_ptr<HTTPMessage> headers) noexcept override {
     method_ = headers->getMethodString();
@@ -2060,6 +2182,14 @@ class Handler : public proxygen::RequestHandler {
           .sendWithEOM();
     } else if (method_ == "GET" && path_ == "/spec_stats") {
       send_json(downstream_, 200, ctx_.metrics.spec_json());
+#ifdef RAGON_MEM_BACKTRACE
+    } else if (method_ == "GET" && path_ == "/mem_live") {  // leak hunts: live allocations by call stack
+      ResponseBuilder(downstream_)
+          .status(200, "OK")
+          .header("Content-Type", "application/json")
+          .body(mem::live_json())
+          .sendWithEOM();
+#endif
     } else if (method_ == "POST" && (path_ == "/load_lora_adapter" || path_ == "/v1/load_lora_adapter" ||
                                      path_ == "/unload_lora_adapter" || path_ == "/v1/unload_lora_adapter")) {
       lora_route(path_.find("unload") == std::string::npos);
