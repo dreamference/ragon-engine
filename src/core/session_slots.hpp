@@ -192,6 +192,37 @@ inline std::vector<SlotPick> plan_slots(const std::vector<ForkQuery>& q, const s
   return out;
 }
 
+// One resident session as the binding rule sees it (Engine::match_session): its history, where its last prompt's last
+// turn starts, and whether it carries the request's key. Sessions of another scope or with no prompt are left out.
+struct BindView {
+  const std::vector<int>* history = nullptr;
+  int turn_start = 0;
+  bool keyed = false;
+};
+
+// The session a prompt continues, or -1 (a new session): bound only when the prompt extends it, that is their common
+// prefix covers every complete message of the session's last prompt (reaches turn_start), the longest such prefix
+// winning and the key's session on a tie. A prompt that extends none, a compacted conversation among them, takes a new
+// session even when its key names a resident one: it never resumes inside the session whose history it dropped, as
+// before the thread-id header became the key. Falling back to the key's own session resumed about 20 compacted agent
+// requests per SWE-bench night there and coincided with a few tasks lost; a new session reads the same prefix from
+// the checkpoint store. The old session stays an ordinary LRU victim (a thread-id key protects nothing).
+inline int bound_session(const std::vector<int>& prompt, const std::vector<BindView>& sessions) {
+  int best = -1, best_lcp = 0;
+  for (size_t i = 0; i < sessions.size(); ++i) {
+    const std::vector<int>& h = *sessions[i].history;
+    const size_t n = std::min(h.size(), prompt.size());
+    size_t lcp = 0;
+    while (lcp < n && h[lcp] == prompt[lcp]) ++lcp;
+    if (static_cast<int>(lcp) < sessions[i].turn_start) continue;  // merely overlapping (a shared system prompt)
+    if (static_cast<int>(lcp) > best_lcp || (static_cast<int>(lcp) == best_lcp && sessions[i].keyed)) {
+      best = static_cast<int>(i);
+      best_lcp = static_cast<int>(lcp);
+    }
+  }
+  return best;
+}
+
 // How much of a session's history a prompt that resumes on that session's KV may read: their common prefix, but only
 // as far as a prefill wrote that KV (`prefilled`). A decode writes its output's KV through the rows path, whose sums
 // differ from a prefill's in the last bits, so a resume past that point answers differently from one whose source

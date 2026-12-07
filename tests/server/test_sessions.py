@@ -245,3 +245,30 @@ def test_waiting_conversation_is_admitted_after_the_window(server):
     after = metrics(server)
     assert after["ragon:session_protect_lifts_total"] == before["ragon:session_protect_lifts_total"] + 1, after
     assert after["ragon:session_evictions_total"] >= before["ragon:session_evictions_total"] + 1, after
+
+
+def test_compacted_conversation_takes_a_new_session(server):
+    """A thread's compacted conversation (the same thread-id header, a prompt that keeps the system prompt and the
+    first question, then a summary instead of the turns) is not resumed inside the thread's old session: a new session
+    takes it, a free slot or an evicted one. Before the fix the old session took it and resumed inside the history
+    the prompt had dropped (the release candidate's bisect night: about 20 such resumes per run, none on 0.9.9)."""
+    if "session-fork" not in json.dumps(server.request("/v1/models")[1]):
+        pytest.skip("this server does not take the thread-id header as the session key")
+    tag = f"cmp{int(time.time() * 1000) % 10**8}"
+    thread = {"thread-id": f"compact-{tag}"}
+    messages = conversation(tag)
+    for q in ("And for x = 5?", "And for x = 7?", "And for x = 9?"):
+        reply = server.post("/v1/chat/completions", {"messages": messages, "temperature": 0, "max_tokens": 16,
+                                                     "chat_template_kwargs": NO_THINK}, headers=thread)
+        messages = next_turn(messages, reply, q)
+    server.post("/v1/chat/completions", {"messages": messages, "temperature": 0, "max_tokens": 16,
+                                         "chat_template_kwargs": NO_THINK}, headers=thread)
+    before = metrics(server)
+    compacted = messages[:2] + [{"role": "user", "content": f"Summary of the review so far ({tag}): three values "
+                                                            "were compared. Which function is the slowest to read?"}]
+    server.post("/v1/chat/completions", {"messages": compacted, "temperature": 0, "max_tokens": 16,
+                                         "chat_template_kwargs": NO_THINK}, headers=thread)
+    after = metrics(server)
+    opened = (after["ragon:sessions_resident"] - before["ragon:sessions_resident"]
+              + after["ragon:session_evictions_total"] - before["ragon:session_evictions_total"])
+    assert opened == 1, (before, after)
