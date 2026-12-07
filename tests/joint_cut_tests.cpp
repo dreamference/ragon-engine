@@ -59,6 +59,18 @@ int main() {
   expect(joint_cut_end(4096, 5000, 2048, none, none, true), 5000, "last-only, last chunk");
   expect(joint_cut_end(4096, 5000, 2048, none, {4992}, true), -1, "last-only, soft inside the last chunk");
   expect(joint_cut_end(4096, 5000, 2048, {4608}, none, true), -1, "last-only, a bound makes it not the last chunk");
+  // A fork sibling's whole suffix in one shared pass: the branch point inside it (soft or a chunk bound), no other soft
+  // point inside; a chunk bound before or past the branch point does not stop it.
+  using ragon::joint_shared_suffix;
+  expect(joint_shared_suffix(10144, 10250, 10208, none, {10208}), 1, "branch point soft, nothing else inside");
+  expect(joint_shared_suffix(10144, 10250, 10208, {10240}, {10208}), 1, "chunk bound past the branch point");
+  expect(joint_shared_suffix(10208, 10312, 10272, {10240}, {10272}), 1, "chunk bound before the branch point");
+  expect(joint_shared_suffix(10176, 10270, 10240, {10240}, none), 1, "branch point on a chunk bound");
+  expect(joint_shared_suffix(10144, 10250, 10208, none, {10208, 10224}), 0, "a second soft point inside");
+  expect(joint_shared_suffix(10144, 10250, 10208, none, {10176}), 0, "branch point neither soft nor a bound");
+  expect(joint_shared_suffix(10208, 10250, 10208, none, {10208}), 0, "branch point at the cursor");
+  expect(joint_shared_suffix(10144, 10208, 10208, none, {10208}), 0, "branch point at the prompt end");
+  expect(joint_shared_suffix(100, 5000, 1536, none, {64, 1536, 5000}), 1, "soft points outside the suffix do not count");
   if (failures) return 1;
   std::printf("joint cut tests passed\n");
   return 0;
