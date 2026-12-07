@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <optional>
 #include <random>
 #include <stdexcept>
 
@@ -219,12 +220,21 @@ std::string workload_of(const json& body) {
   return declared_workload(body);
 }
 
-// Inspect message parts and tool result parts before the text-only parser normalizes them away.
-void check_image_input(const json& body, bool responses, const char* unsupported_backend) {
-  if (!unsupported_backend) return;
-  const auto items = body.find(responses ? "input" : "messages");
-  if (items == body.end() || !items->is_array()) return;
-  for (const json& item : *items) {
+// The text an image becomes on a build without image input when it is not the current turn's.
+constexpr const char* kImageOmitted = "[image omitted: this build has no image input]";
+
+// On a build without image input (HIP, Metal; `backend` names it): an image in the current user turn, the last item
+// when it is a user message, is the 400, since an answer made up without the image is worse than none. Every other
+// image (an earlier turn, a tool output) becomes kImageOmitted text: the agent replays its whole history every turn,
+// so one refused screenshot or one view_image result would otherwise refuse all of that session's later turns.
+// Returns the request with those images replaced, or nothing when it holds none (a text-only request parses as sent).
+std::optional<json> omit_history_images(const json& body, bool responses, const char* backend) {
+  const char* list = responses ? "input" : "messages";
+  const auto items = body.find(list);
+  if (items == body.end() || !items->is_array()) return std::nullopt;
+  std::optional<json> out;
+  for (size_t i = 0; i < items->size(); ++i) {
+    const json& item = (*items)[i];
     if (!item.is_object()) continue;
     const char* field = "content";
     if (responses) {
@@ -234,9 +244,15 @@ void check_image_input(const json& body, bool responses, const char* unsupported
       else if (type != item.end() && *type != "message") continue;
     }
     const auto parts = item.find(field);
-    if (parts != item.end() && parts->is_array() && std::any_of(parts->begin(), parts->end(), is_image_part))
-      reject_backend_images(unsupported_backend);
+    if (parts == item.end() || !parts->is_array() || std::none_of(parts->begin(), parts->end(), is_image_part)) continue;
+    const auto role = item.find("role");  // a Responses message without one is the user's (normalize_item)
+    if (i + 1 == items->size() && std::string(field) == "content" && (role == item.end() || *role == "user"))
+      reject_backend_images(backend);
+    if (!out) out = body;
+    for (json& part : (*out)[list][i][field])
+      if (is_image_part(part)) part = json{{"type", responses ? "input_text" : "text"}, {"text", kImageOmitted}};
   }
+  return out;
 }
 }  // namespace
 
@@ -244,9 +260,11 @@ void check_image_input(const json& body, bool responses, const char* unsupported
   throw std::invalid_argument(std::string("images are not supported on the ") + backend + " backend");
 }
 
-Request parse_request(const json& body, bool chat, bool vision, const char* unsupported_backend) {
-  if (!body.is_object()) throw std::invalid_argument("the request body must be a JSON object");
-  if (chat) check_image_input(body, false, unsupported_backend);
+Request parse_request(const json& sent, bool chat, bool vision, const char* unsupported_backend) {
+  if (!sent.is_object()) throw std::invalid_argument("the request body must be a JSON object");
+  const std::optional<json> omitted =
+      chat && unsupported_backend ? omit_history_images(sent, false, unsupported_backend) : std::nullopt;
+  const json& body = omitted ? *omitted : sent;
   Request r;
   r.chat = chat;
   r.stream = get_or(body, "stream", false);
@@ -818,9 +836,10 @@ json as_parts(const json& c) {
 
 }  // namespace
 
-Request parse_responses_request(const json& body, bool vision, bool namespaces, const char* unsupported_backend) {
-  if (!body.is_object()) throw std::invalid_argument("the request body must be a JSON object");
-  check_image_input(body, true, unsupported_backend);
+Request parse_responses_request(const json& sent, bool vision, bool namespaces, const char* unsupported_backend) {
+  if (!sent.is_object()) throw std::invalid_argument("the request body must be a JSON object");
+  const std::optional<json> omitted = unsupported_backend ? omit_history_images(sent, true, unsupported_backend) : std::nullopt;
+  const json& body = omitted ? *omitted : sent;
   json messages = json::array();
   if (body.contains("instructions") && body["instructions"].is_string() && !body["instructions"].get<std::string>().empty())
     messages.push_back({{"role", "system"}, {"content", body["instructions"]}});

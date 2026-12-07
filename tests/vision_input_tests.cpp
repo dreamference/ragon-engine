@@ -3,8 +3,9 @@
 // independent reference, the patch order and normalisation, the registry, the expansion of the placeholders, the
 // template's placeholders and URL order on both routes, and the M-RoPE table against get_rope_index's rule. No GPU and
 // no model; the comparisons with production's own pixels need its image (ragon-run --vision-check).
-// The Metal build (RAGON_API_HOST_ONLY) has no image path, so there only the refusal of images runs: every image
-// part, current or historical, is a 400 before the text-only parser drops it (a dropped image is a made-up answer).
+// The Metal build (RAGON_API_HOST_ONLY) has no image path, so there only the no-image rule runs: an image in the
+// current user turn is a 400 (a dropped image is a made-up answer); one in an earlier turn or a tool output becomes
+// the placeholder text, so a session that once held an image goes on.
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -41,37 +42,107 @@ void expect(bool ok, const std::string& what) {
   }
 }
 
+// Every form the HIP and Metal probes send (rel10-metal-image-refuse, rel10-win-hip-image-refuse; `stream` changes
+// nothing in the parse), as a session replays them: the request must be refused, or parse to exactly the prompt of
+// the same request with each image part written as the placeholder text by hand.
 void test_backend_without_vision(const char* backend) {
+  const std::string placeholder = "[image omitted: this build has no image input]";
+  const std::string url = "data:image/png;base64,AA==";
+  const json chat_part = {{"type", "image_url"}, {"image_url", {{"url", url}}}};
+  const json chat_part_str = {{"type", "image_url"}, {"image_url", url}};
+  const json response_part = {{"type", "input_image"}, {"image_url", url}, {"detail", "high"}};
+  const json ask = {{"type", "text"}, {"text", "Describe this image."}};
+  const json rask = {{"type", "input_text"}, {"text", "Describe this image."}};
   const json user = {{"role", "user"}, {"content", "continue"}};
   const json assistant = {{"role", "assistant"}, {"content", "ok"}};
-  const json chat_part = {{"type", "image_url"}, {"image_url", {{"url", "data:image/png;base64,AA=="}}}};
-  const json response_part = {{"type", "input_image"}, {"image_url", "data:image/png;base64,AA=="}};
-  auto refused = [&backend](const json& items, bool responses) {
-    try {
-      if (responses) parse_responses_request({{"input", items}}, false, false, backend);
-      else parse_request({{"messages", items}}, true, false, backend);
-    } catch (const std::invalid_argument& e) {
-      return std::string(e.what()) == std::string("images are not supported on the ") + backend + " backend";
-    }
-    return false;
+  auto parse = [&backend](const json& items, bool responses, bool stream) {
+    json body = {{"model", "m"}, {"stream", stream}};
+    body[responses ? "input" : "messages"] = items;
+    return responses ? parse_responses_request(body, false, false, backend) : parse_request(body, true, false, backend);
   };
+  auto refused = [&](const json& items, bool responses) {
+    for (bool stream : {false, true}) {
+      try {
+        parse(items, responses, stream);
+        return false;
+      } catch (const std::invalid_argument& e) {
+        if (std::string(e.what()) != std::string("images are not supported on the ") + backend + " backend") return false;
+      }
+    }
+    return true;
+  };
+  // The hand-made twin: every image part becomes a text part holding the placeholder.
+  auto by_hand = [&](json items, bool responses) {
+    for (json& item : items)
+      for (const char* field : {"content", "output"})
+        if (item.is_object() && item.contains(field) && item[field].is_array())
+          for (json& part : item[field])
+            if (part.contains("image_url"))
+              part = json{{"type", responses ? "input_text" : "text"}, {"text", placeholder}};
+    return items;
+  };
+  auto omitted = [&](const json& items, bool responses) {
+    try {
+      const std::string twin = parse(by_hand(items, responses), responses, false).prompt_text;
+      for (bool stream : {false, true}) {
+        const std::string prompt = parse(items, responses, stream).prompt_text;
+        if (prompt != twin || prompt.find(placeholder) == std::string::npos || prompt.find("[image]") != std::string::npos)
+          return false;
+      }
+      return true;
+    } catch (const std::invalid_argument&) {  // refused: the session would end here
+      return false;
+    }
+  };
+  // A new image in the current user turn: refused, in every part form.
+  for (const json& part : {chat_part, chat_part_str})
+    expect(refused(json::array({{{"role", "user"}, {"content", json::array({ask, part})}}}), false),
+           "no-image build refuses the current chat image");
+  expect(refused(json::array({{{"role", "user"}, {"content", json::array({rask, response_part})}}}), true),
+         "no-image build refuses the current Responses image");
+  expect(refused(json::array({{{"type", "message"}, {"content", json::array({response_part})}}}), true),
+         "no-image build refuses a current Responses image without a role (the user's)");
+  // Images earlier in the conversation: the placeholder, the turn goes on.
   for (bool responses : {false, true}) {
-    const json image = {{"role", "user"}, {"content", json::array({responses ? response_part : chat_part})}};
-    expect(refused(json::array({image}), responses), "unsupported backend refuses the current image");
-    expect(refused(json::array({image, assistant, user}), responses), "unsupported backend refuses a historical image");
+    const json image = {{"role", "user"}, {"content", json::array({responses ? rask : ask, responses ? response_part : chat_part})}};
+    expect(omitted(json::array({image, assistant, user}), responses), "no-image build omits a historical image");
+    // A refused paste stays in the agent's history: the next turn must not be refused again.
+    expect(omitted(json::array({image, user}), responses), "no-image build omits a refused earlier paste");
+    expect(refused(json::array({image, assistant, image}), responses), "a new image after a historical one is refused");
   }
-  for (const char* type : {"function_call_output", "custom_tool_call_output"}) {
-    const json tool = {{"type", type}, {"call_id", "c"}, {"output", json::array({response_part})}};
-    expect(refused(json::array({tool, user}), true), "unsupported backend refuses a historical tool image");
+  // Tool outputs, also as the last item (the request right after the tool call).
+  const json call = {{"role", "assistant"},
+                     {"content", nullptr},
+                     {"tool_calls", json::array({{{"id", "t1"}, {"type", "function"}, {"function", {{"name", "shot"}, {"arguments", "{}"}}}}})}};
+  const json tool_message = {{"role", "tool"}, {"tool_call_id", "t1"}, {"content", json::array({chat_part})}};
+  expect(omitted(json::array({user, call, tool_message}), false), "no-image build omits a chat tool-message image");
+  expect(omitted(json::array({user, call, tool_message, user}), false), "no-image build omits an earlier tool-message image");
+  const json calls[] = {{{"type", "function_call"}, {"call_id", "c1"}, {"name", "shot"}, {"arguments", "{}"}},
+                        {{"type", "custom_tool_call"}, {"call_id", "c1"}, {"name", "shot"}, {"input", ""}}};
+  for (const json& tool_call : calls) {
+    const std::string kind = tool_call["type"].get<std::string>() + "_output";
+    const json output = {{"type", kind}, {"call_id", "c1"}, {"output", json::array({response_part})}};
+    expect(omitted(json::array({user, tool_call, output}), true), "no-image build omits a " + kind + " image");
+    expect(omitted(json::array({user, tool_call, output, user}), true), "no-image build omits an earlier " + kind + " image");
   }
-  // Image-looking text is ordinary input, including a literal placeholder token.
+  // A request without images parses exactly as on a build with no backend named: image-looking text stays text, and
+  // an agent turn (tools, a call, a text output) is unchanged.
   const std::string text = "explain image_url and <|image_pad|>";
   const json chat = {{"messages", json::array({{{"role", "user"}, {"content", text}}})}};
   const json response = {{"input", text}};
   expect(parse_request(chat, true, false, backend).prompt_text == parse_request(chat, true).prompt_text,
-         "unsupported backend keeps the text-only chat prompt");
+         "no-image build keeps the text-only chat prompt");
   expect(parse_responses_request(response, false, false, backend).prompt_text == parse_responses_request(response).prompt_text,
-         "unsupported backend keeps the text-only Responses prompt");
+         "no-image build keeps the text-only Responses prompt");
+  const json agent = {
+      {"instructions", "You are a coding agent."},
+      {"tools", json::array({{{"type", "function"}, {"name", "exec_command"}, {"description", "run a command"},
+                              {"parameters", {{"type", "object"}, {"properties", {{"cmd", {{"type", "string"}}}}}}}}})},
+      {"input", json::array({{{"role", "user"}, {"content", json::array({{{"type", "input_text"}, {"text", "size of red.png?"}}})}},
+                             {{"type", "function_call"}, {"call_id", "c1"}, {"name", "exec_command"}, {"arguments", "{\"cmd\":\"stat red.png\"}"}},
+                             {{"type", "function_call_output"}, {"call_id", "c1"}, {"output", json::array({{{"type", "input_text"}, {"text", "168"}}})}}})}};
+  expect(parse_responses_request(agent, false, false, backend).prompt_text == parse_responses_request(agent).prompt_text,
+         "no-image build keeps a text-only agent turn's prompt");
 }
 
 #ifndef RAGON_API_HOST_ONLY

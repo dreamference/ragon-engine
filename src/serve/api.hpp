@@ -167,7 +167,9 @@ std::string custom_tool_input(const std::string& arguments);
 // Backend-specific 400 invalid_request_error used when a build cannot accept image parts.
 [[noreturn]] void reject_backend_images(const char* backend);
 
-// A non-null unsupported_backend rejects image parts before normalization can discard them.
+// A non-null unsupported_backend (a build without image input) refuses an image in the current user turn, the last
+// item, with reject_backend_images' 400, and turns every earlier or tool-output image into the text
+// "[image omitted: this build has no image input]" so a session that once held an image goes on.
 // Throws std::invalid_argument with a message for the client. `vision`: the server has the vision tower, so
 // image parts render production's placeholder and fill Request::image_urls (without it they render `[image]`).
 Request parse_request(const json& body, bool chat, bool vision = false, const char* unsupported_backend = nullptr);
