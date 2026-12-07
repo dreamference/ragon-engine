@@ -1,10 +1,13 @@
 // Where the next joint-prefill chunk ends (Engine::joint_chunk_end): the chunk's length, cut at the first chunk bound and
-// at the first soft point inside it. A joint pass captures no soft state (the in-pass capture has a single slot), so a
-// soft point ends the chunk and chunk_end saves the state there, as chunk_begin does; every cut sits on the resume grid,
+// at the first soft point inside it. An ordinary joint pass captures no soft state (the in-pass capture has a single
+// slot; a shared pass of fork siblings, joint_shared_rows, captures their one branch point), so a soft point ends the
+// chunk and chunk_end saves the state there, as chunk_begin does; every cut sits on the resume grid,
 // so the bits are those of the serial chunks. Host only, so a test needs no weights.
 #pragma once
 
 #include <algorithm>
+#include <cstdint>
+#include <span>
 #include <vector>
 
 namespace ragon {
@@ -43,6 +46,37 @@ inline bool joint_shared_suffix(int next, int len, int pos, const std::vector<in
   for (auto it = std::upper_bound(soft.begin(), soft.end(), next); it != soft.end() && *it < len; ++it)
     if (*it != pos) return false;
   return true;
+}
+
+// A fork sibling as the shared-pass rule sees it (Engine::prefill_joint): its prompt and cursor, its branch point, its
+// share scope, and its checkpoint plan's chunk bounds and in-pass captures (CheckpointPlan::bounds, ::soft).
+struct JointSibling {
+  const std::vector<int>* prompt = nullptr;
+  int next = 0, branch_at = 0;
+  uint64_t scope = 0;
+  const std::vector<int>* bounds = nullptr;
+  const std::vector<int>* soft = nullptr;
+};
+
+// The rows of one shared joint pass that runs every sibling's whole suffix, or -1 when the batch keeps the ordinary
+// chunk plan. Shared only with in-pass checkpoints (the pass captures the branch state inside it), for two or more
+// siblings with the same cursor, branch point, scope and tokens up to the branch point, each suffix
+// joint_shared_suffix, and all suffixes together within `chunk` rows (one pass). 8k x4 forks on GB10: one 286 ms
+// pass instead of three cut passes of 534 ms together.
+inline int joint_shared_rows(std::span<const JointSibling> sibs, int chunk, bool inpass) {
+  if (!inpass || sibs.size() < 2) return -1;
+  const JointSibling& first = sibs[0];
+  const int pos = first.branch_at;
+  int rows = 0;
+  for (const JointSibling& s : sibs) {
+    const int len = static_cast<int>(s.prompt->size());
+    if (s.next != first.next || s.branch_at != pos || s.scope != first.scope || len - s.next > chunk - rows ||
+        !joint_shared_suffix(s.next, len, pos, *s.bounds, *s.soft) ||
+        !std::equal(s.prompt->begin(), s.prompt->begin() + pos, first.prompt->begin()))
+      return -1;
+    rows += len - s.next;
+  }
+  return rows;
 }
 
 }  // namespace ragon

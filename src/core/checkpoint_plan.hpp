@@ -62,6 +62,26 @@ inline CheckpointPlan checkpoint_plan(const std::vector<int>& prompt, int bounda
   return out;
 }
 
+// The checkpoints Engine::chunk_end saves when a chunk ending at `end` of an L-token prompt is done (-1: none): the
+// soft state the pass captured inside it (`captured`, soft), the branch state a shared joint pass captured for its
+// siblings (`branch`, soft), and the chunk's end when it is a chunk bound or a soft point short of the prompt's end
+// (the end-of-prompt snap covers the end itself). A shared pass runs a sibling's whole suffix, so a chunk bound
+// inside it saves nothing: the branch entry covers the positions before it.
+struct ChunkEndSaves {
+  int captured = -1, branch = -1, end = -1;
+  bool end_soft = false;
+};
+inline ChunkEndSaves chunk_end_saves(const CheckpointPlan& plan, int end, int L, int captured, int branch) {
+  ChunkEndSaves out;
+  out.captured = captured > 0 ? captured : -1;
+  out.branch = branch > 0 ? branch : -1;
+  if (end < L && (plan.soft_at(end) || std::binary_search(plan.bounds.begin(), plan.bounds.end(), end))) {
+    out.end = end;
+    out.end_soft = plan.soft_at(end);
+  }
+  return out;
+}
+
 // One entry of the checkpoint store as Engine::save_checkpoint's choice of a slot sees it.
 struct CheckpointEntry {
   int pos = 0;

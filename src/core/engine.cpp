@@ -2895,27 +2895,20 @@ std::vector<std::exception_ptr> Engine::prefill_joint(std::span<PrefillCursor* c
       ++b;
     }
     for (size_t k = a; b - a > 1 && k < b; ++k) joint_shared_[k] = true;
-    // Widen a batch only when its complete suffixes fit and share one branch point (joint_shared_suffix: chunk
-    // bounds inside a suffix do not cut it). Keep the ordinary chunk plan for mixed batches. With in-pass checkpoints
-    // the bounds are chunk multiples only.
-    auto shares_branch = [&](const PrefillCursor& cur) {
-      const auto& first = *curs[a];
-      const int pos = first.branch_at;
-      const int end = static_cast<int>(cur.prompt.size());
-      return inpass_ && cur.next == first.next && cur.branch_at == pos &&
-             sessions_[cur.session].scope == sessions_[first.session].scope &&
-             joint_shared_suffix(cur.next, end, pos, cur.ckpt.bounds, cur.ckpt.soft) &&
-             std::equal(cur.prompt.begin(), cur.prompt.begin() + pos, first.prompt.begin());
-    };
-    bool shared = b - a > 1;
-    int full_rows = 0;
-    for (size_t k = a; shared && k < b; ++k) {
-      const auto& cur = *curs[k];
-      const int count = static_cast<int>(cur.prompt.size()) - cur.next;
-      shared = count <= opts_.prefill_chunk - full_rows && shares_branch(cur);
-      if (shared) full_rows += count;
+    // Widen a batch to one pass of its whole suffixes when they share one branch point (joint_shared_rows); a mixed
+    // batch keeps the ordinary chunk plan.
+    bool shared = false;
+    if (b - a > 1) {
+      std::vector<JointSibling> sibs;
+      for (size_t k = a; k < b; ++k) {
+        const PrefillCursor& cur = *curs[k];
+        sibs.push_back({&cur.prompt, cur.next, cur.branch_at, sessions_[cur.session].scope, &cur.ckpt.bounds,
+                        &cur.ckpt.soft});
+      }
+      const int shared_rows = joint_shared_rows(sibs, opts_.prefill_chunk, inpass_);
+      shared = shared_rows >= 0;
+      if (shared) rows = shared_rows;
     }
-    if (shared) rows = full_rows;
     if (b - a == 1) {  // alone: prefill_chunk itself
       PrefillCursor& cur = *curs[a];
       joint_sessions_[a] = cur.session;
@@ -3103,11 +3096,10 @@ bool Engine::chunk_end(PrefillCursor& cur, const ChunkRun& run) {
     copy_state(s_->snap, true);
     s_->snap_pos = snap_at;
   }
-  if (run.soft_at > 0) save_checkpoint(run.soft_at, cur.ckpt_epoch, &soft_slot_, true);  // captured inside the pass
-  if (run.branch_state) save_checkpoint(cur.branch_at, cur.ckpt_epoch, run.branch_state, true);
-  const std::vector<int>& bounds = cur.ckpt.bounds;
-  if (end < L && (cur.ckpt.soft_at(end) || std::binary_search(bounds.begin(), bounds.end(), end)))
-    save_checkpoint(end, cur.ckpt_epoch, nullptr, cur.ckpt.soft_at(end));
+  const ChunkEndSaves saves = chunk_end_saves(cur.ckpt, end, L, run.soft_at, run.branch_state ? cur.branch_at : -1);
+  if (saves.captured > 0) save_checkpoint(saves.captured, cur.ckpt_epoch, &soft_slot_, true);  // captured in the pass
+  if (saves.branch > 0) save_checkpoint(saves.branch, cur.ckpt_epoch, run.branch_state, true);
+  if (saves.end > 0) save_checkpoint(saves.end, cur.ckpt_epoch, nullptr, saves.end_soft);
   cur.stats.chunks += 1;
   if (end < L) {
     cur.stats.compute_seconds +=

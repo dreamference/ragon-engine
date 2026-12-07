@@ -82,12 +82,37 @@ void store_slots() {
   expect(checkpoint_victim(store, true, 30000, true, limit, 5) == 1, "a soft entry takes the furthest chunk multiple");
 }
 
+// What Engine::chunk_end saves at a chunk's end: the in-pass capture and a shared pass's branch state as soft
+// entries, the chunk's end when it is a chunk multiple (hard) or a message end or branch point (soft), nothing at the
+// prompt's end.
+void chunk_end_saves() {
+  using ragon::chunk_end_saves;
+  // Message ends at 640 and 4096 (a chunk multiple), a branch point at 6208, resumed from 0.
+  const std::vector<int> prompt = prompt_of(9000, {639, 4095});
+  const CheckpointPlan p = checkpoint_plan(prompt, kBoundary, 32768, kChunk, kAlign, 0, 6208, true, false);
+  auto s = chunk_end_saves(p, 2048, 9000, -1, -1);
+  expect(s.end == 2048 && !s.end_soft && s.captured < 0 && s.branch < 0, "a chunk multiple: hard");
+  s = chunk_end_saves(p, 4096, 9000, -1, -1);
+  expect(s.end == 4096 && s.end_soft, "a chunk multiple that is a message end: soft");
+  s = chunk_end_saves(p, 6208, 9000, -1, -1);
+  expect(s.end == 6208 && s.end_soft, "a cut at the branch point: soft");
+  s = chunk_end_saves(p, 3000, 9000, -1, -1);
+  expect(s.end < 0, "a cut that is neither: nothing");
+  s = chunk_end_saves(p, 9000, 9000, -1, -1);
+  expect(s.end < 0, "the prompt's end: the snap covers it");
+  s = chunk_end_saves(p, 2048, 9000, 640, -1);
+  expect(s.captured == 640 && s.end == 2048, "an in-pass capture and the chunk end");
+  s = chunk_end_saves(p, 9000, 9000, -1, 6208);
+  expect(s.branch == 6208 && s.end < 0 && s.captured < 0, "a shared pass: the branch state only");
+}
+
 }  // namespace
 
 int main() {
   chunk_multiples();
   soft_points();
   store_slots();
+  chunk_end_saves();
   if (failures == 0) std::printf("checkpoint plan tests: all passed\n");
   return failures == 0 ? 0 : 1;
 }
