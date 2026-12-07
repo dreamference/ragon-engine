@@ -29,7 +29,12 @@
 // - Responses requests take `type: namespace` function tools (Codex's multi_agent_v1) as plain functions and
 //   return their calls with the `namespace` field (parse_responses_request's `namespaces`). Hosted tools
 //   (`web_search`) are not offered: the server has nothing to run them with.
-// - n > 1, logprobs, images and adapters are refused or not supported (see the checks).
+// - n > 1 (chat and completions, as on CUDA): choice 0 reads the prompt and keeps its snapshot there with the logits
+//   row; then the other choices are queued, each a fork of that snapshot (no prefill), with its own seed and matcher.
+//   They run in other session slots when free, else after it; a slot a choice takes is one kept conversation fewer.
+// - logprobs (chat and completions): from the raw logits row each token was chosen from (before the grammar's mask
+//   and the ban): the host row, or the speculative verify's row; the GPU pick loop (no host row) is off for them.
+// - images and adapters are refused (see the checks).
 // RAGON_METAL_IGNORE_EOS=1 bans the end tokens (benchmarks only: the decode-speed recipe runs 400 tokens).
 
 #import <Foundation/Foundation.h>
@@ -69,6 +74,7 @@
 #include "core/sampling.hpp"
 #include "core/session_start.hpp"
 #include "serve/api.hpp"
+#include "serve/choices.hpp"
 #include "serve/session_store.hpp"
 #include "tokenizer/tokenizer.hpp"
 #ifdef RAGON_HAS_GRAMMAR
@@ -223,6 +229,8 @@ struct Sink {
   std::function<void(const std::string&)> text;
   std::function<void(const std::string& finish, int prompt_tokens, int completion_tokens, int cached, int reasoning)> done;
   std::function<void(const std::string& msg, const std::string& code)> error;
+  // Per produced token when the request asks for logprobs: top_logprobs() of its raw row, before its text.
+  std::function<void(const std::vector<TokenLogprob>& entries)> logprobs;
 };
 
 struct Job {
@@ -232,6 +240,8 @@ struct Job {
   std::shared_ptr<std::atomic<bool>> cancelled = std::make_shared<std::atomic<bool>>(false);
   std::string route;
   std::shared_ptr<ragon::TokenConstraint> constraint;  // structured output: the request's matcher; null: none
+  std::vector<std::shared_ptr<Job>> forks;  // choices 1..n-1, queued once this one has read the prompt
+  bool fork = false;                        // a choice past the first: it starts from choice 0's snapshot at P
 };
 
 struct Specials {
@@ -350,7 +360,8 @@ class Engine {
     std::vector<ragon::StartSlot> view(sl_.size());
     for (size_t s = 0; s < sl_.size(); ++s)
       view[s] = ragon::StartSlot{&sl_[s].fed, &sl_[s].snap_pos, &sl_[s].snap_full, busy_[s] != 0};
-    const ragon::Start st = ragon::session_start(ids, view, reopen_);
+    // a fork may start from a snapshot at P with its logits row (choice 0 keeps one), as a reopen does
+    const ragon::Start st = ragon::session_start(ids, view, reopen_ || j.fork);
     const int bs = st.slot, bk = st.snap;  // slot, snapshot (-1: the slot's sequence itself)
     size_t reuse = st.reuse;
     // The drive (--reopen DIR): a saved conversation that is the head of the prompt is read from the drive when it
@@ -438,7 +449,9 @@ class Engine {
       }
     }
     fed_ = ids;
-    if (m_.snaps() > 0 && size_t(P) > reuse) save_snap(P, reopen_);
+    if (m_.snaps() > 0 && size_t(P) > reuse) save_snap(P, reopen_ || !j.forks.empty());
+    for (std::shared_ptr<Job>& f : j.forks) submit(std::move(f));  // after the snapshot they start from
+    j.forks.clear();
     const double prefill_s = now_s() - tp;
 
     const int ctx_left = max_ctx_ - P;
@@ -465,9 +478,11 @@ class Engine {
       con->fill(mask.data());
       return pick(out, req.sampling, rng, mask.data());
     };
-    // accept(t): one produced token through the matcher, the stop ids, the think accounting, the stop strings and the
+    // accept(t, row): one produced token through the matcher, the stop ids, the logprobs (row: the raw logits it was
+    // chosen from, read only when the request asks for them), the think accounting, the stop strings and the
     // repetition detector; false ends the request (finish says why).
-    auto accept = [&](int t) -> bool {
+    const int V = m_.vocab();
+    auto accept = [&](int t, const float* row) -> bool {
       if (j.cancelled->load()) {
         finish = "cancelled";
         return false;
@@ -483,6 +498,11 @@ class Engine {
       }
       ++produced;
       out.push_back(t);
+      if (req.logprobs) {  // the whole row is checked: a NaN never reaches the client
+        const std::span<const float> r(row, size_t(V));
+        ragon::require_finite(r);
+        j.sink.logprobs(top_logprobs(r, t, req.top_logprobs));
+      }
       if (in_think) {
         ++reasoning;
         if (t == sp_.think_end) {
@@ -515,7 +535,7 @@ class Engine {
     const SamplingParams& spm = req.sampling;
     bool host_loop = false;
     const bool gpu_greedy = spm.temperature <= 0.f && spm.presence_penalty == 0.f && spm.repetition_penalty == 1.f &&
-                            banned_.size() <= 8 && !con && !std::getenv("RAGON_METAL_SERVE_HOST_LOOP");
+                            banned_.size() <= 8 && !con && !req.logprobs && !std::getenv("RAGON_METAL_SERVE_HOST_LOOP");
     int t = choose();
     long spec_steps = 0, spec_tokens = 0;  // this request's (the model's counters run over every slot)
     // Speculation as core's can_speculate allows it: no penalties (they need the whole vocabulary), and greedy or
@@ -535,7 +555,7 @@ class Engine {
       // plain greedy decode), sampling accepts by the standard rule (Model::speculate). Only the rows up to a stop are
       // committed, so fed_ holds exactly the rows the model has taken.
       uint32_t buf[16];
-      bool more = accept(t);
+      bool more = accept(t, m_.logits());
       while (more) {
         yield(ts);  // between steps the slot is whole (spec_commit has run): another request may take a step
         const int pos = int(fed_.size());
@@ -545,7 +565,7 @@ class Engine {
           fed_.push_back(u);
           ++steps;
           t = choose();
-          more = accept(t);
+          more = accept(t, m_.logits());
           continue;
         }
         // deferred commit: a stop inside the block commits only the rows up to it, so the sequence the slot keeps
@@ -562,7 +582,7 @@ class Engine {
         for (int i = 0; i < n && more; ++i) {
           const bool was_armed = armed;
           t = int(buf[i]);
-          more = accept(t);
+          more = accept(t, m_.logits() + size_t(i) * size_t(V));  // verify row i chose buf[i]; read before the commit
           if (!more || (armed && !was_armed)) {  // `</think>` armed the grammar: the rows after it were unmasked
             k = i + 1;
             break;
@@ -580,7 +600,7 @@ class Engine {
       // produced last at position fed_.size() and leaves the next id in greedy_out(k). The host handles token k
       // while step k+1 runs, and encodes step k+2 only once token k is accepted, so a stop leaves exactly one step
       // in flight; that step's input (the stopping token) is then part of the model's sequence, and fed_ says so.
-      if (accept(t)) {
+      if (accept(t, m_.logits())) {
         const int base = int(fed_.size());
         const int nsteps = limit - produced;  // step k produces token produced+k+1
         m_.greedy_begin(uint32_t(t), banned_, nsteps);
@@ -605,7 +625,7 @@ class Engine {
           }
           t = int(o[0]);
           fed_tok = uint32_t(t);
-          const bool more = accept(t);
+          const bool more = accept(t, nullptr);  // no logprobs on this path
           if (!more) {
             if (enq > k + 1) {  // the step that took t as its input
               m_.greedy_wait(k + 1);
@@ -635,7 +655,7 @@ class Engine {
       host_loop = true;
     }
     if (host_loop) {
-      while (accept(t)) {
+      while (accept(t, m_.logits())) {
         yield(ts);
         const uint32_t u = uint32_t(t);
         m_.forward(&u, 1, int(fed_.size()), false);
@@ -897,13 +917,16 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
   const bool responses = route == "responses", chat = route == "chat";
   auto job = std::make_shared<Job>();
   job->route = route;
+#ifdef RAGON_HAS_GRAMMAR
+  std::optional<ragon::grammar::Grammar> grammar;  // the request's; every choice its own matcher of it
+#endif
   try {
     const json body = json::parse(hr.body);
     job->req = responses ? parse_responses_request(body, false, true) : parse_request(body, chat, false);
     Request& q = job->req;
-    if (q.n != 1) throw std::invalid_argument("n > 1 is not supported on the Metal backend");
-    if (q.logprobs) throw std::invalid_argument("logprobs are not supported on the Metal backend");
     if (!q.image_urls.empty()) throw std::invalid_argument("images are not supported on the Metal backend");
+    if (q.model.find('+') != std::string::npos)  // "<base>+<adapter>" (adapter_of): the Metal model loads none
+      throw std::invalid_argument("adapters are not supported on the Metal backend");
     q.repetition = resolve_repetition(q, S.repetition);
     job->prompt = q.prompt_ids.empty() ? S.tok->encode(q.prompt_text) : q.prompt_ids;
     for (int t : job->prompt)
@@ -914,8 +937,28 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
       if (std::optional<ragon::grammar::Grammar> g = request_grammar(*S.grammar_compiler, q)) {
         if (S.engine->bans_stops())
           throw std::invalid_argument("RAGON_METAL_IGNORE_EOS cannot be combined with structured output");
-        job->constraint = std::make_shared<GrammarConstraint>(*g, S.grammar_vocab->words());
+        grammar = std::move(g);
       }
+#endif
+    // Choices 1..n-1 (chat and completions): the same prompt, n = 1, their own seed and matcher, one cancel flag.
+    for (int i = 0; i < job->req.n; ++i) {
+      std::shared_ptr<Job> c = job;
+      if (i > 0) {
+        c = std::make_shared<Job>();
+        c->req = job->req;
+        c->req.n = 1;
+        c->req.sampling.seed = choice_seed(job->req.sampling.seed, i);
+        c->prompt = job->prompt;
+        c->route = route;
+        c->cancelled = job->cancelled;
+        c->fork = true;
+        job->forks.push_back(c);
+      }
+#ifdef RAGON_HAS_GRAMMAR
+      if (grammar) c->constraint = std::make_shared<GrammarConstraint>(*grammar, S.grammar_vocab->words());
+#endif
+    }
+#ifdef RAGON_HAS_GRAMMAR
   } catch (const ragon::grammar::Error& e) {  // the schema or the tools outside the subset: stage 1's code and text
     write_all(fd, json_response(400, error_body(e.what(), "invalid_request_error", e.code)));
     return;
@@ -1017,100 +1060,137 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
       std::string content, reasoning;
       std::vector<ToolCall> calls;
       bool first = true;
+      std::optional<ChoiceLogprobs> logprobs;
       State(bool r, const json& t) : parser(r, t) {}
     };
-    auto st = std::make_shared<State>(req.reasoning, req.tools);
+    // What the choices share. Every sink call runs on an engine worker while it holds the model's turn (Engine::take),
+    // so the choices' calls never overlap; the mutex says so where it matters, for the cost of an uncontended lock.
+    struct Shared {
+      std::mutex mu;
+      ChoiceFan fan;
+      explicit Shared(int n) : fan(n) {}
+    };
+    auto shared = std::make_shared<Shared>(req.n);
     const std::string id = new_id(chat ? "chatcmpl-" : "cmpl-");
-    auto chunk_of = [=](json delta, json finish) {
-      json c = {{"id", id}, {"object", chat ? "chat.completion.chunk" : "text_completion"}, {"created", created},
-                {"model", model}};
-      json choice = {{"index", 0}};
-      if (chat) choice["delta"] = std::move(delta);
-      else choice["text"] = delta.is_string() ? delta : json("");
-      choice["finish_reason"] = std::move(finish);
-      c["choices"] = json::array({choice});
-      return c;
-    };
-    auto sse = [box](const json& c) { box->put("data: " + dump_json(c) + "\n\n"); };
-    auto deliver = [=](const OutputParser::Delta& d) {
-      st->content += d.content;
-      st->reasoning += d.reasoning;
-      if (!req.stream) {
-        st->calls.insert(st->calls.end(), d.tool_calls.begin(), d.tool_calls.end());
-        return;
-      }
-      if (!chat) {
-        if (!d.content.empty()) sse(chunk_of(json(d.content), nullptr));
-        return;
-      }
-      json delta = json::object();
-      if (st->first) {
-        delta["role"] = "assistant";
-        st->first = false;
-      }
-      if (!d.reasoning.empty()) delta["reasoning_content"] = d.reasoning;
-      if (!d.content.empty()) delta["content"] = d.content;
-      if (!d.tool_calls.empty()) {
-        json calls = json::array();
-        for (const auto& c : d.tool_calls) {
-          calls.push_back({{"index", static_cast<int>(st->calls.size())},
-                           {"id", new_id("call_")},
-                           {"type", "function"},
-                           {"function", {{"name", c.name}, {"arguments", c.arguments}}}});
-          st->calls.push_back(c);
+    const Tokenizer* tok = S.tok;
+    auto cancelled = job->cancelled;
+    // One choice's callbacks: its index in the response, its own parser and logprobs.
+    auto sink_for = [&](const int index) {
+      Sink sink;
+      auto st = std::make_shared<State>(req.reasoning, req.tools);
+      if (req.logprobs)
+        st->logprobs.emplace(chat, req.top_logprobs, [tok](int t) { return tok->token_bytes(t); });
+      auto chunk_of = [=](json delta, json finish, json logprobs = json()) {
+        json c = {{"id", id}, {"object", chat ? "chat.completion.chunk" : "text_completion"}, {"created", created},
+                  {"model", model}};
+        json choice = {{"index", index}};
+        if (chat) choice["delta"] = std::move(delta);
+        else choice["text"] = delta.is_string() ? delta : json("");
+        if (!logprobs.is_null()) choice["logprobs"] = std::move(logprobs);
+        choice["finish_reason"] = std::move(finish);
+        c["choices"] = json::array({choice});
+        return c;
+      };
+      auto sse = [box](const json& c) { box->put("data: " + dump_json(c) + "\n\n"); };
+      // A streamed chunk carries the logprobs of the tokens produced since the previous chunk (a token's text may
+      // follow its entry by a chunk when the decoder or the parser held it back).
+      auto chunk_logprobs = [st] { return st->logprobs ? st->logprobs->take() : json(); };
+      auto deliver = [=](const OutputParser::Delta& d) {
+        st->content += d.content;
+        st->reasoning += d.reasoning;
+        if (!req.stream) {
+          st->calls.insert(st->calls.end(), d.tool_calls.begin(), d.tool_calls.end());
+          return;
         }
-        delta["tool_calls"] = calls;
-      }
-      if (delta.size() > 0) sse(chunk_of(delta, nullptr));
-    };
-    job->sink.text = [=](const std::string& piece) {
-      deliver(chat ? st->parser.push(piece) : OutputParser::Delta{{}, piece, {}});
-    };
-    job->sink.error = [=](const std::string& msg, const std::string& code) {
-      const json error = error_body(msg, error_type(code), code);
-      if (req.stream) box->put(stream_error_tail(error, chunk_of(json::object(), kStreamErrorFinish)));
-      else box->put(json_response(code == kContextLengthExceeded ? 400 : 500, error));
-      box->close();
-    };
-    job->sink.done = [=](const std::string& finish_in, int prompt_tokens, int completion_tokens, int cached,
-                         int reasoning_tokens) {
-      if (chat) deliver(st->parser.finish());
-      const std::string finish = !st->calls.empty() && finish_in == "stop" ? "tool_calls" : finish_in;
-      json usage = {{"prompt_tokens", prompt_tokens},
-                    {"completion_tokens", completion_tokens},
-                    {"total_tokens", prompt_tokens + completion_tokens},
-                    {"prompt_tokens_details", {{"cached_tokens", cached}}}};
-      if (chat) usage["completion_tokens_details"] = {{"reasoning_tokens", reasoning_tokens}};
-      if (req.stream) {
-        sse(chunk_of(json::object(), finish));
-        if (req.include_usage)
-          sse({{"id", id}, {"object", chat ? "chat.completion.chunk" : "text_completion"}, {"created", created},
-               {"model", model}, {"choices", json::array()}, {"usage", usage}});
-        box->put("data: [DONE]\n\n");
-        box->close();
-        return;
-      }
-      json choice = {{"index", 0}, {"finish_reason", finish}};
-      if (chat) {
-        json msg = {{"role", "assistant"},
-                    {"content", st->content.empty() && !st->calls.empty() ? json() : json(st->content)}};
-        if (!st->reasoning.empty()) msg["reasoning_content"] = st->reasoning;
-        if (!st->calls.empty()) {
+        if (!chat) {
+          if (!d.content.empty()) sse(chunk_of(json(d.content), nullptr, chunk_logprobs()));
+          return;
+        }
+        json delta = json::object();
+        if (st->first) {
+          delta["role"] = "assistant";
+          st->first = false;
+        }
+        if (!d.reasoning.empty()) delta["reasoning_content"] = d.reasoning;
+        if (!d.content.empty()) delta["content"] = d.content;
+        if (!d.tool_calls.empty()) {
           json calls = json::array();
-          for (const auto& c : st->calls)
-            calls.push_back({{"id", new_id("call_")}, {"type", "function"},
+          for (const auto& c : d.tool_calls) {
+            calls.push_back({{"index", static_cast<int>(st->calls.size())},
+                             {"id", new_id("call_")},
+                             {"type", "function"},
                              {"function", {{"name", c.name}, {"arguments", c.arguments}}}});
-          msg["tool_calls"] = calls;
+            st->calls.push_back(c);
+          }
+          delta["tool_calls"] = calls;
         }
-        choice["message"] = msg;
-      } else {
-        choice["text"] = st->content;
-      }
-      box->put(json_response(200, {{"id", id}, {"object", chat ? "chat.completion" : "text_completion"},
-                                   {"created", created}, {"model", model}, {"choices", json::array({choice})},
-                                   {"usage", usage}}));
-      box->close();
+        if (delta.size() > 0) sse(chunk_of(delta, nullptr, chunk_logprobs()));
+      };
+      sink.text = [=](const std::string& piece) {
+        std::lock_guard<std::mutex> l(shared->mu);
+        if (shared->fan.closed) return;
+        deliver(chat ? st->parser.push(piece) : OutputParser::Delta{{}, piece, {}});
+      };
+      if (req.logprobs)
+        sink.logprobs = [st](const std::vector<TokenLogprob>& entries) { st->logprobs->add(entries); };
+      sink.error = [=](const std::string& msg, const std::string& code) {
+        std::lock_guard<std::mutex> l(shared->mu);
+        if (shared->fan.closed) return;
+        const json error = error_body(msg, error_type(code), code);
+        if (req.stream) box->put(stream_error_tail(error, chunk_of(json::object(), kStreamErrorFinish)));
+        else box->put(json_response(code == kContextLengthExceeded ? 400 : 500, error));
+        shared->fan.closed = true;
+        cancelled->store(true);  // the other choices stop: the response is over
+        box->close();
+      };
+      sink.done = [=](const std::string& finish_in, int prompt_tokens, int completion_tokens, int cached,
+                      int reasoning_tokens) {
+        std::lock_guard<std::mutex> l(shared->mu);
+        if (shared->fan.closed) return;
+        if (chat) deliver(st->parser.finish());
+        const std::string finish = !st->calls.empty() && finish_in == "stop" ? "tool_calls" : finish_in;
+        ChoiceFan& fan = shared->fan;
+        const bool last = fan.finish(index, completion_tokens, reasoning_tokens, cached);
+        const json usage = fan.usage(prompt_tokens, chat);
+        if (req.stream) {
+          // Entries still pending (their text held back to the end) ride on the finish chunk.
+          sse(chunk_of(json::object(), finish, st->logprobs && st->logprobs->pending() ? st->logprobs->take() : json()));
+          if (!last) return;
+          if (req.include_usage)
+            sse({{"id", id}, {"object", chat ? "chat.completion.chunk" : "text_completion"}, {"created", created},
+                 {"model", model}, {"choices", json::array()}, {"usage", usage}});
+          box->put("data: [DONE]\n\n");
+          box->close();
+          return;
+        }
+        json choice = {{"index", index}, {"finish_reason", finish}};
+        if (chat) {
+          json msg = {{"role", "assistant"},
+                      {"content", st->content.empty() && !st->calls.empty() ? json() : json(st->content)}};
+          if (!st->reasoning.empty()) msg["reasoning_content"] = st->reasoning;
+          if (!st->calls.empty()) {
+            json calls = json::array();
+            for (const auto& c : st->calls)
+              calls.push_back({{"id", new_id("call_")}, {"type", "function"},
+                               {"function", {{"name", c.name}, {"arguments", c.arguments}}}});
+            msg["tool_calls"] = calls;
+          }
+          choice["message"] = msg;
+        } else {
+          choice["text"] = st->content;
+        }
+        if (st->logprobs) choice["logprobs"] = st->logprobs->take();
+        fan.choices[size_t(index)] = std::move(choice);
+        if (!last) return;
+        box->put(json_response(200, {{"id", id}, {"object", chat ? "chat.completion" : "text_completion"},
+                                     {"created", created}, {"model", model}, {"choices", fan.choices},
+                                     {"usage", usage}}));
+        box->close();
+      };
+      return sink;
     };
+    job->sink = sink_for(0);
+    for (size_t i = 0; i < job->forks.size(); ++i) job->forks[i]->sink = sink_for(int(i) + 1);
     if (req.stream) {
       box->put(head_of(200, "text/event-stream", -1), false);
       keepalive = [box] { box->put(": keep-alive\n\n", false); };
