@@ -44,7 +44,8 @@ is open where it is made, and is `other` if none is open. A free of a pointer th
 
 Metal has its own server, and its buffers are reference-counted Objective-C objects (ARC). Here a leak is a retain
 cycle or a cache that never evicts, not a missing free. Its `/metrics` gives the process footprint, threads and open
-descriptors, plus `gpu_memory_used_bytes` (the device's `currentAllocatedSize` for this process). The soak rule
+descriptors, plus `gpu_memory_used_bytes` (the device's `currentAllocatedSize` for this process), and the running and
+queued requests that mark idle points. The soak rule
 applies to these series as it does on the other backends. The per-class counters are CUDA and HIP only.
 
 ## The counters
@@ -65,8 +66,8 @@ applies to these series as it does on the other backends. The per-class counters
 
 Cost: allocations hit the funnels only at start, at a store eviction and on a cache miss. None happens inside the
 decode step. Each one takes one map insert under a mutex. The engine counts (`Engine::memory()`) are a walk over the
-slots and stores of about 10 us at 16 slots. It runs on the engine thread once per request end and once per idle
-point, never per token. No output changes, because nothing on the sampling path reads a counter.
+slots and stores, estimated at tens of microseconds at 16 slots (not yet timed). It runs on the engine thread once
+per request end and once per idle point, never per token. No output changes, because nothing on the sampling path reads a counter.
 
 **Allocation backtraces** (a debug build): `cmake -DRAGON_MEM_BACKTRACE=ON` records the stack of every live
 allocation, and `GET /mem_live` returns them grouped by stack with their bytes, largest first. Each allocation then
@@ -118,8 +119,8 @@ hour is warm-up and is not judged. After it:
    may not exceed the most it reaches at the idle points of the first half. Capped caches get 10 %. Each half needs
    at least 3 idle points, so the soak's driver has to drain for 2 minutes at least every 30 minutes.
 2. **Memory stays flat.** The least-squares slope of the resident memory and of the tracked device bytes stays at or
-   under **max(2 MiB/h, 0.25 % of the mean per hour)**. That is four times the worst slope of the 0.9.10 8-h soaks
-   (resident +0.49 MB/h, private +0.58 MB/h under load), so allocator noise passes and a leak of a few MB an hour
+   under **max(2 MiB/h, 0.25 % of the mean per hour)**. That is about 3.6 times the worst slope of the 0.9.10 8-h
+   soaks (resident +0.49 MB/h, private +0.58 MB/h under load), so allocator noise passes and a leak of a few MB an hour
    fails.
 3. The record has no gap over 10 minutes and at least 4 samples after warm-up.
 
@@ -128,14 +129,16 @@ gated.
 
 ## The GPU rows
 
-One row per backend, each on its own box class and inside the day window:
+One row per backend, each on its own box class and inside the day window. Every row starts by scraping `/metrics`
+from the real server: the counters are present and `workload.py` reads them (exit 2 means the format does not
+match).
 
 | backend | box | leak test | soak |
 | --- | --- | --- | --- |
 | CUDA | DGX Spark (GB10) | `workload.py --images`, 2 warm-up and 6 measured cycles, about 30 min | 8 h with `soak_sample.py` and the release soak's driver, then `soak_gate.py` |
 | HIP, Linux | Strix Halo (gfx1151) | the same | 8 h |
 | HIP, Windows | Strix Halo, Windows | the same | 8 h (the 0.9.10 Windows soak, now with the counters) |
-| Metal | Mac Studio M5 Max | `workload.py --metal` (no forks, grammars or images: Metal refuses them), on the process and device series | 8 h |
+| Metal | Mac Studio M5 Max | `workload.py --metal` (no forks, grammars or images: Metal refuses them), on the process, device and request series | 8 h |
 
 Each row also checks that the counters change nothing: a real-model greedy run with them is token for token the same
-as the run before them.
+as the run before them, and the cost of a count (`Engine::memory()`) is timed at 16 slots.

@@ -269,6 +269,12 @@ class Engine {
     }
     cv_.notify_one();
   }
+  // For /metrics: a leak reading is taken only when nothing runs or waits (bench/leak/rules.py is_idle).
+  int running() const { return running_.load(); }
+  int queued() {
+    std::lock_guard<std::mutex> l(mu_);
+    return int(q_.size());
+  }
 
  private:
   void loop() {
@@ -279,6 +285,7 @@ class Engine {
         cv_.wait(l, [&] { return !q_.empty(); });
         j = std::move(q_.front());
         q_.pop_front();
+        running_ = 1;
       }
       @autoreleasepool {
         take();
@@ -294,6 +301,7 @@ class Engine {
         if (slot >= 0) busy_[size_t(slot)] = 0;
         give();
       }
+      running_ = 0;
     }
   }
 
@@ -817,6 +825,7 @@ class Engine {
   std::mutex mu_;
   std::condition_variable cv_;
   std::deque<std::shared_ptr<Job>> q_;
+  std::atomic<int> running_{0};
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1117,6 +1126,8 @@ void handle(Server& S, int fd) {
     line("ragon:process_threads", double(ps.threads));
     line("ragon:process_open_handles", double(ps.handles));
     line("ragon:gpu_memory_used_bytes", dev ? double([dev currentAllocatedSize]) : -1.0);
+    line("sglang:num_running_reqs", double(S.engine->running()));
+    line("sglang:num_queue_reqs", double(S.engine->queued()));
     write_all(fd, head_of(200, "text/plain; version=0.0.4", long(b.size())) + b);
     return;
   }

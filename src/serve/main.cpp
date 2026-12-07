@@ -1514,7 +1514,8 @@ class Scheduler {
     ended.push_back(&victim);
   }
   // Leak tracking: the engine's counts and the device memory in use, into /metrics (on the engine's thread, between
-  // steps). Cost: a walk over the slots and the stores, about 10 us at 16 slots, once per request end or idle point.
+  // steps). Cost: a walk over the slots and the stores (tens of microseconds at 16 slots, an estimate), once per
+  // request end or idle point.
   void memory_gauges() {
     Engine& eng = *ctx_.engine;
     EngineMemory m = eng.memory();

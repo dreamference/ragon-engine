@@ -11,8 +11,8 @@ or queued: threads, sockets and handlers follow the load while it runs). After t
     grammar caches, the tokens and pages the slots hold) may exceed it by 10 %: they follow which conversations are
     resident, and their cap stops them; every other counter may not exceed it at all.
 Memory (bytes the process or the device holds): the least-squares slope after warm-up <= max(2 MiB/h, 0.25 %/h of
-the mean). The bound is four times the worst slope of the 0.9.10 Windows 8-h soaks (resident +0.49 MB/h, private
-+0.58 MB/h under load), so allocator noise passes and a steady leak of a few MB an hour fails.
+the mean). The bound is about 3.6 times the worst slope of the 0.9.10 Windows 8-h soaks (resident +0.49 MB/h,
+private +0.58 MB/h under load), so allocator noise passes and a steady leak of a few MB an hour fails.
 Reported, never gated: ragon:gpu_memory_used_bytes (every process's use of the device) and the per-slot series.
 """
 from __future__ import annotations
