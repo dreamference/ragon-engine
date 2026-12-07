@@ -9,11 +9,11 @@
  "sparse_head": {"repo": "dreamference/qwen3.8-27b-sparse-head", "revision": "models-2026-11-01",
                  "dir": "models/qwen3.8-27b-sparse-head"},
  "served_model_name": "RadixArk/Qwen3.8-27B-NVFP4",
- "serve_args": ["--max-context", "196608", "--draft-block", "12", "--sessions", "3", "--batch", "3",
-                "--fair-pairing", "0"],
+ "serve_args": ["--max-context", "160064", "--draft-block", "12", "--sessions", "3", "--batch", "3",
+                "--fair-pairing", "0", "--kv-pool-mb", "10012"],
  "env": {"RAGON_PROBE_SKIP": "1"},
  "p1_cases": {
-  "host-reserve": {"--host-reserve-mb": "10000000"},
+  "sessions-beyond-device": {"--sessions": "200"},
   "pool-larger-than-host": {"--kv-pool-mb": "200000"}
  },
  "p2": {"server_flags": {"--admit-reserve-mb": "20480"}, "target_mb": 18432, "streams": 8, "ballast_after_s": 60},
