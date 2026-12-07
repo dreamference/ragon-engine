@@ -30,4 +30,19 @@ inline int joint_cut_end(int next, int len, int chunk, const std::vector<int>& b
   return end;
 }
 
+// Whether a fork sibling's whole suffix [next, len) may run in one shared joint pass (Engine::prefill_joint): the
+// branch point `pos` lies inside it as a soft point or a chunk bound, and no other soft point does. The pass captures
+// the state at `pos` for every sibling. A chunk bound elsewhere inside does not cut the suffix: before `pos` the branch
+// checkpoint supersedes it, and past `pos` only this prompt's own re-prefill would resume there, which its
+// end-of-prompt snap covers. Without this, a suffix that crosses a chunk multiple (an 8K or 10K history sits next to
+// 8192 or 10240) runs in two or three passes instead of one: 10K x8 on GB10, first token 0.63-0.78 s instead of 0.43 s.
+inline bool joint_shared_suffix(int next, int len, int pos, const std::vector<int>& bounds, const std::vector<int>& soft) {
+  if (pos <= next || pos >= len) return false;
+  if (!std::binary_search(soft.begin(), soft.end(), pos) && !std::binary_search(bounds.begin(), bounds.end(), pos))
+    return false;
+  for (auto it = std::upper_bound(soft.begin(), soft.end(), next); it != soft.end() && *it < len; ++it)
+    if (*it != pos) return false;
+  return true;
+}
+
 }  // namespace ragon
