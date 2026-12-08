@@ -96,7 +96,7 @@ inline std::string refuse_start(const MemoryPlan& p, long avail_mb, long reserve
   return o.str();
 }
 
-// Release context on entry Macs, and the existing four-slot plan on the full Metal tier.
+// Release context on entry Macs, 262,144 tokens a session from 128 GB (metal_tier_sessions plans the slots).
 inline constexpr uint64_t kFullMetalTier = uint64_t{128} << 30;
 inline int metal_default_context(uint64_t memsize) {
   return memsize >= kFullMetalTier ? 262144 : 196608;
@@ -118,21 +118,47 @@ inline long metal_admit_reserve_mb(uint64_t memsize) {
   return metal_entry_tier(memsize) ? std::max(16384L, proportional) : proportional;
 }
 
-// A zero requested count selects the tier default. On smaller hosts try fewer slots at the same context.
-// For a manually configured start, --host-reserve-mb sets its own headroom (including 0 to disable).
+// The sessions a default start plans on a Mac of `memsize`: four from 128 GB, two from 96 GB, one below.
+inline int metal_tier_sessions(uint64_t memsize) {
+  return memsize >= kFullMetalTier ? 4 : memsize >= (uint64_t{96} << 30) ? 2 : 1;
+}
+
+// A zero requested count selects the tier default and, on every tier, drops sessions (never context) until the plan
+// and its reserve fit the available memory: an idle 128 GB M5 Max reads 124,518 MB (macOS level 95), 1,956 MB short
+// of four 262,144-token sessions with 32,768 MB kept free, and starts three. An explicit count is kept or refused;
+// --host-reserve-mb sets its own headroom (including 0 to disable).
 inline std::string metal_session_plan(MemoryPlan& p, uint64_t memsize, long avail_mb, int requested,
                                       long start_reserve_mb) {
   if (!memsize || avail_mb < 0) return "could not read macOS physical or available memory to size the Metal plan";
-  const bool full_tier = memsize >= kFullMetalTier;
-  const int cap = full_tier ? 4 : (memsize >= (uint64_t{96} << 30) ? 2 : 1);
-  p.session_count = requested ? requested : cap;
+  p.session_count = requested ? requested : metal_tier_sessions(memsize);
   for (;;) {
     p.sessions = size_t(p.session_count) * p.per_session;
     if (requested && start_reserve_mb == 0) return "";
     const auto why = refuse_start(p, avail_mb, start_reserve_mb, "host memory", true);
-    if (why.empty() || requested || full_tier || p.session_count == 1) return why;
+    if (why.empty() || requested || p.session_count == 1) return why;
     --p.session_count;
   }
+}
+
+// The MB a plan of `sessions` sessions needs available, its reserve included (the Metal sizing rounds up).
+inline long metal_need_mb(const MemoryPlan& p, int sessions, long start_reserve_mb) {
+  MemoryPlan q = p;
+  q.session_count = sessions, q.sessions = size_t(sessions) * p.per_session;
+  return long(q.total() >> 20) + bool(q.total() & 0xfffff) + start_reserve_mb;
+}
+
+// What a default start that dropped sessions says in its log and on /model_info; empty when it has its tier's count
+// or the count was asked for.
+inline std::string metal_sessions_note(const MemoryPlan& p, uint64_t memsize, long avail_mb, int requested,
+                                       long start_reserve_mb) {
+  const int tier = metal_tier_sessions(memsize);
+  if (requested || p.session_count >= tier) return "";
+  std::ostringstream o;
+  o << "started with " << p.session_count << " of the " << tier << " sessions a " << (memsize >> 30)
+    << " GB Mac plans: " << avail_mb << " MB available, " << tier << " sessions need "
+    << metal_need_mb(p, tier, start_reserve_mb) << " MB (" << start_reserve_mb
+    << " MB of it kept free); close applications and restart ragon-serve for all " << tier;
+  return o.str();
 }
 
 // The Metal start's default wait for memory (--start-wait-seconds, RAGON_START_WAIT_SECONDS).
@@ -145,30 +171,49 @@ struct StartWaitIo {
   std::function<void(const std::string&)> log;  // one line, no newline
 };
 
-// metal_session_plan, waiting for memory that is coming back. A start refused although its plan and reserve fit
-// the Mac's physical memory re-reads available memory once a second for at most wait_s seconds and starts once two
-// readings in a row fit: macOS returns a stopped server's locked pages over about a minute (128 GB M2 Ultra: 39,321 MB
-// available seconds after a 4 x 262,144 server stopped, 128,450 MB a minute later), so an update or a supervisor
-// restart would otherwise be refused. A plan above physical memory, unreadable memory or wait_s 0 refuses at once.
-// At the bound a plan that fits the last reading starts; else the reason ends "(after waiting N s)". avail_mb is
-// left at the last reading.
+// Readings in a row that may not rise before a default start takes fewer sessions than its tier's: while macOS
+// returns a stopped server's pages the reading rises, so the start waits for all of its sessions; at idle (or with
+// applications holding memory) it stays flat and the start goes on with what fits after this many seconds. Measured
+// on a 128 GB M5 Max (12-08, twice): after a 4 x 262,144 server exited the readings were 36,700, 89,128, then
+// 124,518 MB from the second second on, flat for the next 238 s.
+inline constexpr long kMetalSettleSeconds = 5;
+
+// metal_session_plan, waiting for memory that is coming back. A start whose full count (the tier's, or the one asked
+// for) does not fit now but fits the Mac's physical memory re-reads available memory once a second for at most wait_s
+// seconds and starts with the full count once two readings in a row fit it: macOS returns a stopped server's locked
+// pages over about a minute (128 GB M2 Ultra: 39,321 MB available seconds after a 4 x 262,144 server stopped,
+// 128,450 MB a minute later), so an update or a supervisor restart would otherwise be refused or, for a default
+// start, come up with fewer sessions. A default start takes fewer sessions once the reading has not risen for
+// kMetalSettleSeconds readings and they fit; at once when wait_s is 0. A plan above physical memory, unreadable
+// memory or wait_s 0 is decided at once. At the bound a plan that fits the last reading starts; else the reason
+// ends "(after waiting N s)". avail_mb is left at the last reading.
 inline std::string metal_start_plan(MemoryPlan& p, uint64_t memsize, long& avail_mb, int requested, long start_reserve_mb,
                                     long wait_s, const StartWaitIo& io) {
   std::string why = metal_session_plan(p, memsize, avail_mb, requested, start_reserve_mb);
-  if (why.empty() || wait_s <= 0 || avail_mb < 0 || !memsize) return why;
-  if (!refuse_start(p, long(memsize >> 20), start_reserve_mb, "host memory", true).empty()) return why;
-  const long need_mb = long(p.total() >> 20) + bool(p.total() & 0xfffff) + start_reserve_mb;
-  int fit = 0;
+  const int want = requested ? requested : metal_tier_sessions(memsize);
+  if ((why.empty() && p.session_count == want) || wait_s <= 0 || avail_mb < 0 || !memsize) return why;
+  MemoryPlan full = p;
+  full.session_count = want, full.sessions = size_t(want) * p.per_session;
+  if (!refuse_start(full, long(memsize >> 20), start_reserve_mb, "host memory", true).empty()) return why;
+  const long need_mb = metal_need_mb(p, want, start_reserve_mb);
+  int fit = 0, flat = 0;
   for (long t = 0; t < wait_s; ++t) {
     if (t % 10 == 0)
       io.log("waiting for memory: " + std::to_string(avail_mb) + " MB available, need " + std::to_string(need_mb) +
              " MB, " + std::to_string(wait_s - t) + " s left");
     io.sleep_second();
+    const long last = avail_mb;
     avail_mb = io.available_mb();
+    flat = avail_mb > last ? 0 : flat + 1;
     why = metal_session_plan(p, memsize, avail_mb, requested, start_reserve_mb);
-    fit = why.empty() ? fit + 1 : 0;
+    fit = why.empty() && p.session_count == want ? fit + 1 : 0;
     if (fit == 2) {
       io.log("memory available after " + std::to_string(t + 1) + " s: " + std::to_string(avail_mb) + " MB");
+      return "";
+    }
+    if (why.empty() && flat >= kMetalSettleSeconds) {
+      io.log("memory settled after " + std::to_string(t + 1) + " s at " + std::to_string(avail_mb) + " MB: " +
+             std::to_string(p.session_count) + " of " + std::to_string(want) + " sessions fit");
       return "";
     }
   }

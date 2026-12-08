@@ -240,6 +240,8 @@ Metal promises no co-residency of a grid's threadgroups, exposes no occupancy qu
 
 The Linux rules carry over in meaning ([BATCHING §5.6](./DREAMFERENCE_RAGON_ENGINE_BATCHING.md), [VALIDATION §18](./DREAMFERENCE_RAGON_ENGINE_VALIDATION.md), "Unified memory is not device memory"): plan everything at start, refuse to start (exit 3) when the plan would leave less than the reserve, answer 503 `host_memory_low` while memory is short, and allocate nothing that depends on traffic after start. The inputs differ: the plan is checked against the GPU cap and the device's current allocation; "memory is short" is macOS's memory-pressure level (warning or critical) instead of MemAvailable (`admission.hpp:72-80`). Ragon's PSI watchdog has no macOS equivalent; its launcher subscribes to memory-pressure events instead.
 
+A default start (no `--sessions`) on any tier drops sessions, never context, until the plan and its reserve fit what macOS reports available (`metal_session_plan`, `serve/host_memory.hpp`): a 128 GB Mac keeps 32,768 MB free (the 24,576 MB request reserve and an 8,192 MB start margin), so four 262,144-token sessions need 126,474 MB and three 108,931 MB; an idle M5 Max reads 124,518 MB (level 95) and starts three. While the reading still rises (a stopped server's pages coming back, about 2 s on an M5 Max) the start waits for its full count; once five readings in a row have not risen it takes what fits (`kMetalSettleSeconds`). It says so in its log (`started with 3 of the 4 sessions …`), on `/model_info` (`sessions`, `sessions_planned`, `sessions_note`) and in `/metrics` (`ragon:sessions`, `ragon:sessions_planned`). An explicit `--sessions` is kept or refused (exit 3), never reduced.
+
 ## 5. Expected performance
 
 ### 5.1 Method

@@ -942,6 +942,8 @@ struct Server {
   long started = std::time(nullptr);
   long admit_reserve_mb = 0;              // --admit-reserve-mb: 503 host_memory_low below it (0: off)
   std::atomic<long> memory_refusals{0};
+  int sessions = 0, sessions_planned = 0;  // the start's session slots, and the count its Mac's tier plans
+  std::string sessions_note;              // metal_sessions_note: why a default start has fewer; empty when it has all
 #ifdef RAGON_HAS_GRAMMAR
   // Structured output: the vocabulary as the grammar sees it and the compiler (its cache locked inside); null: off.
   const ragon::grammar::Vocab* grammar_vocab = nullptr;
@@ -1305,12 +1307,20 @@ void handle(Server& S, int fd) {
     counter("ragon:memory_refusals_total", S.memory_refusals.load(),
             "Generation requests answered 503 because host memory was below --admit-reserve-mb.");
     counter("ragon:session_evictions_total", S.engine->evictions(), "Resident sessions replaced by a new session.");
+    auto gauge = [&](const char* name, long v, const char* help) {
+      out += std::string("# HELP ") + name + " " + help + "\n# TYPE " + name + " gauge\n" + name + "{model_name=\"" +
+             S.model_name + "\"} " + std::to_string(v) + "\n";
+    };
+    gauge("ragon:sessions", S.sessions, "Resident session slots.");
+    gauge("ragon:sessions_planned", S.sessions_planned,
+          "Session slots this Mac's tier plans (or --sessions); more than ragon:sessions when memory was short at start.");
     write_all(fd, head_of(200, "text/plain; version=0.0.4", long(out.size())) + out);
     return;
   }
   if (hr.method == "GET" && hr.path == "/model_info") {
     write_all(fd, json_response(200, {{"model_path", S.model_name}, {"backend", "metal"}, {"max_model_len", max_ctx},
-                                      {"context_length", max_ctx}}));
+                                      {"context_length", max_ctx}, {"sessions", S.sessions},
+                                      {"sessions_planned", S.sessions_planned}, {"sessions_note", S.sessions_note}}));
     return;
   }
   if (hr.method == "POST") {
@@ -1473,6 +1483,9 @@ int main(int argc, char** argv, char** envp) {
     std::fprintf(stderr, "metal serve: memory plan %s (weights %s, %d sessions x %s, scratch %s), %ld MB available, "
                  "kept free %ld MB; requests refused below %ld MB\n", gb(plan.total()).c_str(), gb(plan.weights).c_str(),
                  sessions, gb(plan.per_session).c_str(), gb(plan.scratch).c_str(), avail, host_reserve_mb, admit_reserve_mb);
+    const std::string sessions_note =
+        metal_sessions_note(plan, memsize, avail, requested_sessions.value_or(0), host_reserve_mb);
+    if (!sessions_note.empty()) std::fprintf(stderr, "metal serve: %s\n", sessions_note.c_str());
 
     Server S;
     S.model_name = name;
@@ -1480,6 +1493,8 @@ int main(int argc, char** argv, char** envp) {
     S.api_key = api_key;
     S.keepalive_ms = std::max(0, keepalive_s) * 1000;
     S.admit_reserve_mb = admit_reserve_mb;
+    S.sessions = sessions, S.sessions_note = sessions_note;
+    S.sessions_planned = requested_sessions.value_or(metal_tier_sessions(memsize));
     S.repetition_completed = report == "completed";
     if (repetition_arg == "off") {
       S.repetition = RepetitionDetection{0, 0, 0, 0};
