@@ -43,7 +43,10 @@ ojson function_tag(const Tool& t) {
                       {"end", "\n</parameter>\n"}});
   }
   ojson content;
-  if (params.empty()) content = {{"type", "const_string"}, {"value", ""}};
+  // A function that declares no parameter names (an open schema, or none) takes any body; only its name is checked.
+  // Closed to no parameters, an open-schema tool could not be called with arguments at all, and under auto every
+  // request with tools takes this grammar.
+  if (params.empty()) content = {{"type", "any_text"}};
   else if (params.size() == 1) content = {{"type", "star"}, {"content", params[0]}};
   else content = {{"type", "star"}, {"content", {{"type", "or"}, {"elements", params}}}};
   return {{"type", "tag"},

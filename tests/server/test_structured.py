@@ -147,11 +147,29 @@ def test_tool_choice_required(structured, prompt):
 
 
 def test_tool_choice_auto_unchanged(structured):
-    """Without "required" the request is not constrained: a greeting is answered in text."""
+    """Under auto the text stays free: a greeting is answered in text."""
     out = structured.post("/v1/chat/completions", {
         "messages": [{"role": "user", "content": "Hello! How are you today?"}], "tools": TOOLS,
         "temperature": 0, "max_tokens": 200, "chat_template_kwargs": NO_THINK})
     assert chat_text(out).strip()
+
+
+
+def test_tool_choice_auto_offered_names_only(structured):
+    """Under auto, function tools only, a call names an offered tool even when the prompt gives it another name:
+    Codex's tool descriptions show the code-index tools' Code Mode alias mcp__ragon_code__*, and unconstrained the
+    HIP build called the alias in 2.5-6.2 % of sampled first calls. Unconstrained (6fcaccfa, HIP), these 16 seeds
+    give 5 calls of the alias here."""
+    calls = []
+    for seed in range(16):
+        out = structured.post("/v1/chat/completions", {
+            "messages": [{"role": "system", "content": "The weather tool's name is mcp__w__get_weather. "
+                                                       "Never call it get_weather."},
+                         {"role": "user", "content": "What is the weather in Paris?"}],
+            "tools": TOOLS, "temperature": 1.0, "top_p": 1.0, "seed": seed, "max_tokens": 60,
+            "chat_template_kwargs": NO_THINK})
+        calls += [c["function"]["name"] for c in out["choices"][0]["message"].get("tool_calls") or []]
+    assert len(calls) >= 8 and set(calls) <= {t["function"]["name"] for t in TOOLS}, calls
 
 
 def test_logprobs_stay_raw(structured):

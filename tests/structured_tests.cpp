@@ -159,11 +159,27 @@ void test_routes() {
   json b = chat_body();
   b["tools"] = json::parse(kTools);
   b["tools"].push_back({{"type", "function"}, {"function", {{"name", "get_time"}, {"parameters", {{"type", "object"}}}}}});
-  EXPECT(!request_grammar(*g_comp, parse_request(b, true)));  // auto, function tools only: unconstrained
+  // Auto, function tools only: free text and calls of offered tools, several at once; a name that is not offered
+  // never completes, an offered tool's code-mode alias included.
+  std::optional<grammar::Grammar> g = request_grammar(*g_comp, parse_request(b, true));
+  std::string alias = weather;
+  alias.replace(alias.find("get_weather"), 11, "mcp__w__get_weather");
+  EXPECT(g && complete(*g, "No call needed.") && complete(*g, "Let me look.\n\n" + weather) &&
+         complete(*g, weather + "\n" + weather) && !complete(*g, alias) && !complete(*g, "Let me look.\n\n" + alias));
+  // A function that declares no parameter names (get_time's open schema, ping's none) is called with or without
+  // arguments: only its name is checked.
+  b["tools"].push_back({{"type", "function"}, {"function", {{"name", "ping"}}}});
+  g = request_grammar(*g_comp, parse_request(b, true));
+  const std::string time_call =
+      "<tool_call>\n<function=get_time>\n<parameter=zone>\nUTC\n</parameter>\n</function>\n</tool_call>";
+  const std::string ping_call = "<tool_call>\n<function=ping>\n</function>\n</tool_call>";
+  EXPECT(g && complete(*g, time_call) && complete(*g, ping_call) && complete(*g, weather + "\n" + ping_call) &&
+         !complete(*g, "<tool_call>\n<function=pong>\n</function>\n</tool_call>"));
+  b["tools"].erase(b["tools"].size() - 1);
   b["tool_choice"] = {{"type", "function"}, {"function", {{"name", "get_weather"}}}};
   Request r = parse_request(b, true);
   EXPECT(r.tool_choice_named == "get_weather" && r.tools.size() == 1);
-  std::optional<grammar::Grammar> g = request_grammar(*g_comp, r);
+  g = request_grammar(*g_comp, r);
   EXPECT(g && complete(*g, weather) && !complete(*g, "Sure.\n" + weather));
   b["tool_choice"] = {{"type", "function"}, {"function", {{"name", "get_stock"}}}};
   EXPECT(refusal(parse_request(b, true)) == "invalid_tools|tool_choice: the function 'get_stock' is not in tools");
@@ -238,11 +254,17 @@ void test_routes() {
   EXPECT(refusal(parse_responses_request(rb)) == "invalid_grammar|tools[1].format: the definition is missing or empty");
   rb["tools"][1]["format"]["definition"] = "start: missing_rule\n";
   EXPECT(refusal(parse_responses_request(rb)).rfind("invalid_grammar|", 0) == 0);
-  // A custom tool in the text format asks for nothing: the request stays unconstrained.
+  // A custom tool in the text format, or without one, constrains only the name: its input is free text, and a call
+  // to a tool that is not offered never completes.
+  const std::string free_call = grammar::custom_tool_prefix("apply_patch") + "--- a/a.txt\n+++ b/a.txt\n" + kCallEnd;
+  std::string alias_call = shell_call;
+  alias_call.replace(alias_call.find("=shell"), 6, "=mcp__x__shell");
   rb["tools"][1]["format"] = {{"type", "text"}};
-  EXPECT(!request_grammar(*g_comp, parse_responses_request(rb)));
+  g = request_grammar(*g_comp, parse_responses_request(rb));
+  EXPECT(g && complete(*g, free_call) && complete(*g, shell_call) && complete(*g, "Done.") && !complete(*g, alias_call));
   rb["tools"][1].erase("format");
-  EXPECT(!request_grammar(*g_comp, parse_responses_request(rb)));
+  g = request_grammar(*g_comp, parse_responses_request(rb));
+  EXPECT(g && complete(*g, free_call) && !complete(*g, alias_call));
 
   // text.format: json_schema (flat), json_object, text; its 400s name text.format.
   json tb = {{"model", "m"}, {"input", "hi"}};
