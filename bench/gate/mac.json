@@ -9,7 +9,7 @@
                  "local": "dflash2-scalesearch/sparse-head"},
  "served_model_name": "RadixArk/Qwen3.8-27B-NVFP4",
  "loading_marker": "^metal(:| model| drafter)",
- "serve_args": ["--max-context", "262144", "--sessions", "4", "--chunk", "2048"],
+ "serve_args": ["--max-context", "262144", "--chunk", "2048"],
  "p1_cases": {
   "host-reserve": {"--host-reserve-mb": "10000000"},
   "pool-larger-than-host": {"--max-context": "262144", "--sessions": "16"}
