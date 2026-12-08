@@ -22,7 +22,7 @@
 // - otherwise plain greedy (temperature 0, no penalties) runs the GPU pick loop, two steps in flight
 //   (Model::greedy_step); RAGON_METAL_SERVE_HOST_LOOP=1 forces the host loop. Anything else uses the serve's
 //   sampler (core/sampling.hpp) on the host logits.
-// - structured output (a build with RAGON_GRAMMAR, on unless RAGON_STRUCTURED=0, as in the CUDA serve): the request's
+// - structured output (a build with RAGON_GRAMMAR; off on Metal unless RAGON_STRUCTURED=1): the request's
 //   grammar (serve/structured.hpp) masks the host sampler (sample_logits_masked) from the first token, or from the
 //   one after `</think>` when it thinks; speculation verifies under per-row masks (Model::speculate), the GPU pick
 //   loop is off for such requests (it cannot mask). Every other request decodes exactly as without it. The launcher
@@ -1537,26 +1537,27 @@ int main(int argc, char** argv, char** envp) {
     if (reopen != "off" && snaps == 0) std::fprintf(stderr, "metal serve: --reopen needs snapshots, off\n");
     if (std::getenv("RAGON_METAL_MEMLOG")) m.mem_log("loaded");
     Engine engine(m, tok, sp, max_ctx, chunk, ignore_eos, spec_block, reopen != "off" && snaps > 0);
-    // Structured output is on by default in a build with RAGON_GRAMMAR; RAGON_STRUCTURED=0 turns it off (the CUDA
-    // serve's rule and log lines).
+    // Structured output on Metal is OFF by default until its paired quality night reads EQUAL (every agent turn is
+    // a constrained request, and its masked acceptance changes sampled text); RAGON_STRUCTURED=1 turns it on in a
+    // build with RAGON_GRAMMAR. Off, those fields are read and not enforced, as before the grammar was wired in.
 #ifdef RAGON_HAS_GRAMMAR
     std::unique_ptr<ragon::grammar::Vocab> grammar_vocab;
     std::unique_ptr<ragon::grammar::Compiler> grammar_compiler;
 #endif
-    if (const char* e = std::getenv("RAGON_STRUCTURED"); !(e && std::string(e) == "0")) {
+    if (const char* e = std::getenv("RAGON_STRUCTURED"); e && std::string(e) == "1") {
 #ifdef RAGON_HAS_GRAMMAR
       grammar_vocab = std::make_unique<ragon::grammar::Vocab>(tok, m.vocab());
       grammar_compiler = std::make_unique<ragon::grammar::Compiler>(*grammar_vocab);
       S.grammar_vocab = grammar_vocab.get();
       S.grammar_compiler = grammar_compiler.get();
       std::fprintf(stderr, "structured output on: response_format, text.format, tool_choice, parallel_tool_calls and "
-                           "custom-tool grammars are enforced (RAGON_STRUCTURED=0 turns it off)\n");
+                           "custom-tool grammars are enforced (RAGON_STRUCTURED=1)\n");
 #else
-      if (e && std::string(e) == "1")
-        std::fprintf(stderr, "RAGON_STRUCTURED=1 ignored: this build has no grammar library (RAGON_GRAMMAR)\n");
+      std::fprintf(stderr, "RAGON_STRUCTURED=1 ignored: this build has no grammar library (RAGON_GRAMMAR)\n");
 #endif
     } else {
-      std::fprintf(stderr, "structured output off (RAGON_STRUCTURED=0): those fields are read and not enforced\n");
+      std::fprintf(stderr, "structured output off (the Metal default; RAGON_STRUCTURED=1 turns it on): those fields "
+                           "are read and not enforced\n");
     }
     std::fprintf(stderr, "metal serve: reopen %s\n", reopen == "off" || snaps == 0 ? "off" : drive ? "memory and drive" : "memory");
     S.engine = &engine;
