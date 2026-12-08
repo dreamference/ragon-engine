@@ -163,6 +163,32 @@ class PassRule(unittest.TestCase):
         r["P2"][1]["outputs"]["t03#0"] = "other"
         self.assertIn("P2#2 finished requests equal to the unloaded run", failing(p.evaluate(r)))
 
+    def test_p2_mac_swap_is_judged_against_the_ballast_only_control(self):
+        # owner ruling 12-08: the engine's own swap beyond the ballast-only control may be at most 2,048 MB
+        name = "P2#2 swap growth at most the ballast-only control's + 2048 MB"
+        r = run()
+        r["P2"][1].update(control={"swap_growth_mb": 8075, "hold_s": 90}, swap_growth_mb=2861)
+        cs = p.evaluate(r)
+        self.assertEqual(failing(cs), [])
+        self.assertIn("limit 10123 MB", next(c["detail"] for c in cs if c["name"] == name))
+        r["P2"][1].update(swap_growth_mb=10124)
+        self.assertEqual(failing(p.evaluate(r)), [name])
+        r["P2"][1].update(control={"swap_growth_mb": None, "hold_s": 90}, swap_growth_mb=0)
+        self.assertEqual(failing(p.evaluate(r)), [name])
+        # P2 is saved with the control pending before P4; a run cut there fails the check, it does not pass
+        r["P2"][1].update(control={"swap_growth_mb": None, "pending": True}, swap_growth_mb=2861)
+        cs = p.evaluate(r)
+        self.assertEqual(failing(cs), [name])
+        self.assertIn("the control did not run", next(c["detail"] for c in cs if c["name"] == name))
+        # a control whose server was killed is a lower bound: judged, and said
+        r["P2"][1].update(control={"swap_growth_mb": 5000, "hold_s": 70, "server": {"alive": False}}, swap_growth_mb=2861)
+        cs = p.evaluate(r)
+        self.assertEqual(failing(cs), [])
+        self.assertIn("lower bound", next(c["detail"] for c in cs if c["name"] == name))
+        # without a control (GB10, and Mac records from before the ruling) the check is not made
+        r = run()
+        self.assertNotIn(name, [c["name"] for c in p.evaluate(r)])
+
     def test_p2_refused_set_may_differ_between_repetitions(self):
         r = run()
         r["P2"][2]["outputs"] = {k: v for k, v in outputs().items() if k < "t05"}
@@ -647,6 +673,117 @@ class PressureSafety(unittest.TestCase):
         # a planned step that did not run still fails
         r["P3"] = []
         self.assertIn("P3 ran 3 times", failing(p.evaluate(r, steps=["P3"])))
+
+
+class P2Control(unittest.TestCase):
+    """macOS P2: the ballast-only control before P2 and the swap limit the P2 guard gets from it."""
+
+    def test_swap_growth_is_peak_minus_first_sample(self):
+        self.assertEqual(g.swap_growth([{"swap_used_mb": 314}, {"swap_used_mb": 8389}, {"swap_used_mb": 4361}]), 8075)
+        self.assertIsNone(g.swap_growth([{"mem_available_mb": 1}]))
+
+    def test_settle_waits_until_available_stops_rising(self):
+        seq = iter([36700, 89128, 124518, 124518, 124518, 124518, 124518, 124518])
+        naps = []
+        self.assertTrue(g.settle(read=lambda: next(seq), sleep=naps.append))
+        self.assertEqual(len(naps), 7)   # two rises, then five flat readings
+        self.assertFalse(g.settle(read=iter(range(10 ** 6)).__next__, sleep=lambda s: None, limit_s=20))
+
+    def test_control_runs_the_idle_p2_server_with_the_ballast_as_long_as_p2_held_it(self):
+        seen = {}
+
+        class FakeSampler:
+            label = None
+            # a first attempt's samples under the same label must not count
+            rows = {"P2-control#1": [{"swap_used_mb": 99999}]}
+
+            def memory(self, label):
+                raise AssertionError("the control summarises only its own samples")
+
+        sampler = FakeSampler()
+
+        class FakeServer:
+            def __init__(self, gate, d, extra=None, guard_swap_mb=None):
+                seen.update(extra=extra, guard_swap_mb=guard_swap_mb)
+
+            def start(self):
+                return self
+
+            def wait_ready(self):
+                sampler.rows[sampler.label] += [{"swap_used_mb": 314, "mem_available_mb": 52428, "t": 1.0},
+                                                {"swap_used_mb": 8389, "mem_available_mb": 0, "t": 1.5}]
+
+            def record(self):
+                return {"alive": True}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                pass
+
+        class FakeBallast:
+            def send_signal(self, sig):
+                seen["released"] = sig
+
+            def wait(self, t):
+                pass
+
+        gate = g.Gate.__new__(g.Gate)
+        gate.sampler, gate.ballasts = sampler, []
+        gate.start_ballast = lambda cfg, log: FakeBallast()
+        cfg = {"server_flags": {"--admit-reserve-mb": "24576"}, "target_mb": 22528, "ballast_after_s": 60}
+        naps = []
+        old = (g.Server, g.time.sleep, g.settle)
+        g.Server, g.time.sleep, g.settle = FakeServer, naps.append, (lambda: True)
+        try:
+            with tempfile.TemporaryDirectory() as t:
+                rec = g.Gate.p2_control(gate, 1, g.Path(t), cfg, 75.04)
+                self.assertTrue((g.Path(t) / "control" / "control.json").exists())
+        finally:
+            g.Server, g.time.sleep, g.settle = old
+        self.assertEqual(seen["extra"], {"--admit-reserve-mb": "24576"})
+        self.assertEqual(seen["guard_swap_mb"], g.NO_SWAP_RULE_MB)   # the control's guard has no swap rule
+        self.assertEqual(naps, [60, 75.04])                         # P2's delay, then P2's hold
+        self.assertEqual((rec["swap_growth_mb"], rec["hold_s"], rec["settled_before"]), (8075, 75.0, True))
+        self.assertEqual(rec["memory"]["mem_available_mb_min"], 0)
+
+    def test_every_guard_gets_its_swap_limit_explicitly(self):
+        class FakeGate:
+            serve_args, port, binary = [], 0, "ragon-serve"
+
+            def make_room(self, d):
+                return None
+
+        calls = []
+
+        class FakePopen:
+            pid = 1
+
+            def __init__(self, cmd, env=None, **kw):
+                calls.append((cmd, env))
+
+        old_popen, old_env = g.subprocess.Popen, os.environ.get("MEM_GUARD_SWAP_MB")
+        g.subprocess.Popen = FakePopen
+        os.environ["MEM_GUARD_SWAP_MB"] = "5"   # an operator's export must not reach the gate's guards
+        try:
+            with tempfile.TemporaryDirectory() as t:
+                for limit, want in ((None, "2048"), (g.NO_SWAP_RULE_MB, str(g.NO_SWAP_RULE_MB))):
+                    calls.clear()
+                    g.Server(FakeGate(), g.Path(t), guard_swap_mb=limit).start()
+                    guard = [env for cmd, env in calls if any("mem_guard.sh" in str(c) for c in cmd)]
+                    self.assertEqual([e["MEM_GUARD_SWAP_MB"] for e in guard], [want])
+        finally:
+            g.subprocess.Popen = old_popen
+            if old_env is None:
+                os.environ.pop("MEM_GUARD_SWAP_MB", None)
+            else:
+                os.environ["MEM_GUARD_SWAP_MB"] = old_env
+
+    def test_mem_guard_takes_its_swap_limit_from_the_environment(self):
+        text = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "agentlong", "mem_guard.sh")).read()
+        self.assertIn("SWAP_MB=${MEM_GUARD_SWAP_MB:-2048}", text)
+        self.assertIn('-gt "$SWAP_MB"', text)
 
 
 VM_STAT = """Mach Virtual Memory Statistics: (page size of 16384 bytes)

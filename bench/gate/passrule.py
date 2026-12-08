@@ -27,6 +27,9 @@ import statistics
 import sys
 
 FLOOR_MB = 8192
+# Mac P2 (owner ruling 12-08): the engine's own swap, beyond what the ballast alone swaps beside the idle server in the
+# same session (on studio-1, macOS 27.2, that control alone swapped +8,075 MB), may be at most Ragon's 2 GiB watchdog.
+SWAP_OWN_MB = 2048
 STREAMS = (4, 8, 16)
 L2 = [f"L2-{n}-{m}" for n in STREAMS for m in ("cold", "warm")]
 LOADS = ["L3", "L4", "L1"] + L2
@@ -215,6 +218,16 @@ def evaluate(records, previous=None, reps=3, steps=None):
         m = r.get("mem_available_mb_min")
         add(f"P2#{rep} available memory never below {FLOOR_MB} MB", m is not None and m >= FLOOR_MB,
             f"minimum {m} MB")
+        c = r.get("control")
+        if c is not None:   # macOS: judged against the ballast-only control of the same step
+            g, cg = r.get("swap_growth_mb"), c.get("swap_growth_mb")
+            lim = None if cg is None else cg + SWAP_OWN_MB
+            add(f"P2#{rep} swap growth at most the ballast-only control's + {SWAP_OWN_MB} MB",
+                g is not None and lim is not None and g <= lim,
+                f"P2 +{g} MB, control +{cg} MB (ballast held {c.get('hold_s')} s beside the idle server" +
+                ("; the control did not run" if c.get("pending") else "") +
+                ("; the control's server was killed, so its swap is a lower bound"
+                 if (c.get("server") or {}).get("alive") is False else "") + f"): limit {lim} MB")
 
     for step in ("P2", "P3", "P4"):
         for r in records.get(step) or []:

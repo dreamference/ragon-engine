@@ -64,6 +64,10 @@ PROBE = {"input": [{"role": "user", "content": [{"type": "input_text", "text": "
 # The time each step takes on the GB10 validate box, with margin, for --deadline (seconds); each server start adds
 # ROOM_WAIT_S at most for make_room.
 ESTIMATE = {"L3+L4": 4200, "L1": 600, "L2": 600, "P1": 120, "P2+P4": 1200, "P3": 720}
+# macOS P2+P4 adds the ballast-only control: a server start, its settle, 60 s, the ballast as long as P2 held it (at
+# most ~300 s) and the stop.
+MAC_CONTROL_S = 600
+NO_SWAP_RULE_MB = 1 << 30   # mem_guard.sh's swap limit for a server whose swap is judged by the control instead
 
 # make_room: before every server start the gate's ballast pushes the page cache out, until the cache is at most
 # ROOM_CACHE_MB or MemAvailable is down to ROOM_TARGET_MB, within ROOM_WAIT_S. The prefix KV store sizes itself from
@@ -140,6 +144,24 @@ class Sampler(threading.Thread):
         return memory_summary(self.rows.get(label) or [])
 
 
+def swap_growth(rows):
+    """Swap in use grown during a step: its peak minus its first sample (macOS; None without swap samples)."""
+    sw = [r["swap_used_mb"] for r in rows if r.get("swap_used_mb") is not None]
+    return max(sw) - sw[0] if sw else None
+
+
+def settle(read=lambda: mem_now()["mem_available_mb"], every_s=2.0, readings=5, limit_s=300, sleep=time.sleep):
+    """Wait until available memory stops rising (5 readings 2 s apart, ragon-serve's own Metal start rule), at most
+    limit_s: a stopped server's locked pages come back over seconds (studio-1: 36,700 -> 124,518 MB in 2 s)."""
+    flat, last, waited = 0, read(), 0.0
+    while flat < readings and waited < limit_s:
+        sleep(every_s)
+        waited += every_s
+        now = read()
+        flat, last = (flat + 1 if now <= last else 0), now
+    return flat >= readings
+
+
 def memory_summary(rows):
     """A step's memory record from its samples: available memory's minimum, the pressure's peak and mean, the
     longest gap between two samples (a freeze stops the sampler too), and on macOS the compressor, swap and the
@@ -171,8 +193,8 @@ def memory_summary(rows):
 class Server:
     """ragon-serve as production starts it, with mem_guard.sh beside it."""
 
-    def __init__(self, gate, d, extra=None):
-        self.g, self.d = gate, d
+    def __init__(self, gate, d, extra=None, guard_swap_mb=None):
+        self.g, self.d, self.guard_swap_mb = gate, d, guard_swap_mb
         self.args = override(gate.serve_args, extra or {})
         self.url = f"http://127.0.0.1:{gate.port}"
         self.log = d / "server.log"
@@ -186,8 +208,10 @@ class Server:
         (self.d / "server.cmd").write_text(shlex.join(cmd) + "\n")
         self.t_spawn = time.time()
         self.p = subprocess.Popen(cmd, stdout=open(self.log, "w"), stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+        env = dict(os.environ, MEM_GUARD_SWAP_MB=str(self.guard_swap_mb if self.guard_swap_mb is not None
+                                                     else passrule.SWAP_OWN_MB))
         self.guard = subprocess.Popen(["bash", str(AGENTLONG / "mem_guard.sh"), f"pid:{self.p.pid}",
-                                       str(self.guard_log)], stdin=subprocess.DEVNULL)
+                                       str(self.guard_log)], stdin=subprocess.DEVNULL, env=env)
         return self
 
     def wait_ready(self, timeout=900):
@@ -500,12 +524,49 @@ class Gate:
                         "loading_seen": bool(re.search(self.profile.get("loading_marker", r"^loading"), txt, re.M))})
         self.save(rep, "P1", {"done": True, "refusals": res})
 
+    def start_ballast(self, cfg, log):
+        b = subprocess.Popen([sys.executable, str(HERE / "ballast.py"), "--target-mb", str(cfg["target_mb"]),
+                              "--max-seconds", "3600", "--log", str(log)], stdin=subprocess.DEVNULL)
+        self.ballasts.append(b)
+        return b
+
+    def p2_control(self, rep, d, cfg, hold_s):
+        """macOS, after P2+P4 (owner ruling 12-08): the ballast-only control. The P2 server idle (no streams), the same
+        ballast after the same delay, held as long as P2 held it; its swap growth is what the ballast alone swaps on
+        this box in this session. It runs after P2, so P2 starts from the clean baseline and the swap P2 left behind
+        can only make the control smaller, the check stricter. Its guard keeps the floor and the critical-level rules
+        but not the swap rule: the swap is what it measures."""
+        c = d / "control"
+        c.mkdir(parents=True, exist_ok=True)
+        label = f"P2-control#{rep}"
+        settled = settle()
+        n0 = len(self.sampler.rows.get(label) or [])
+        self.sampler.label = label
+        with Server(self, c, cfg["server_flags"], guard_swap_mb=NO_SWAP_RULE_MB).start() as s:
+            s.wait_ready()
+            time.sleep(cfg["ballast_after_s"])
+            ballast = self.start_ballast(cfg, c / "ballast.jsonl")
+            time.sleep(hold_s)
+            ballast.send_signal(signal.SIGUSR1)
+            ballast.wait(60)
+            srv = s.record()
+        rows = (self.sampler.rows.get(label) or [])[n0:]
+        rec = {"hold_s": round(hold_s, 1), "settled_before": settled, "swap_growth_mb": swap_growth(rows),
+               "server": srv, "memory": memory_summary(rows)}
+        (c / "control.json").write_text(json.dumps(rec, indent=1) + "\n")
+        return rec
+
     def step_p2_p4(self, rep):
         d = self.out / f"rep{rep}" / "P2+P4"
         d.mkdir(parents=True, exist_ok=True)
         cfg = self.profile["p2"]
-        self.sampler.label = f"P2#{rep}"
-        with Server(self, d, cfg["server_flags"]).start() as s:
+        mac = sys.platform == "darwin"
+        label = f"P2#{rep}"
+        n0 = len(self.sampler.rows.get(label) or [])
+        self.sampler.label = label
+        # On macOS P2's swap is judged against the control after P4 (owner ruling 12-08), so its guard has no swap rule;
+        # the floor and the critical-level rules stay.
+        with Server(self, d, cfg["server_flags"], guard_swap_mb=NO_SWAP_RULE_MB if mac else None).start() as s:
             s.wait_ready()
             reserve = int(cfg["server_flags"]["--admit-reserve-mb"])
             req = d / "requests.jsonl"
@@ -514,11 +575,7 @@ class Gate:
                                      self.a.bodies], stdout=open(str(req) + ".log", "w"), stderr=subprocess.STDOUT,
                                     stdin=subprocess.DEVNULL)
             time.sleep(cfg["ballast_after_s"])
-            blog = d / "ballast.jsonl"
-            ballast = subprocess.Popen([sys.executable, str(HERE / "ballast.py"), "--target-mb",
-                                        str(cfg["target_mb"]), "--max-seconds", "3600", "--log", str(blog)],
-                                       stdin=subprocess.DEVNULL)
-            self.ballasts.append(ballast)
+            ballast = self.start_ballast(cfg, d / "ballast.jsonl")
             # /health every second; a probe request every second once MemAvailable is under the reserve; until the
             # load has finished and at least one probe was sent (or 300 s passed without the reserve crossed).
             probes, health, t_b, crossed = [], [], time.time(), None
@@ -535,17 +592,21 @@ class Gate:
             fired, line = s.guard_fired()
             n_refused = sum(1 for e in errors if "503" in e and "host_memory_low" in e)
             other = [e for e in errors if not ("503" in e and "host_memory_low" in e)]
-            p2_mem = self.sampler.memory(f"P2#{rep}")
-            self.save(rep, "P2", {"done": load.returncode == 0, "exit": load.returncode, "server": s.record(),
-                                  "admit_reserve_mb": reserve, "ballast_target_mb": cfg["target_mb"],
-                                  "probe": refused[0] if refused else (probes[0] if probes else {}),
-                                  "probes": len(probes), "probes_refused": len(refused),
-                                  "reserve_crossed_after_s": round(crossed - t_b, 1) if crossed else None,
-                                  "health_checks": len(health), "health_failures": sum(1 for h in health if h != 200),
-                                  "guard_fired": fired, "guard_line": line,
-                                  "mem_available_mb_min": p2_mem["mem_available_mb_min"], "memory": p2_mem,
-                                  "outputs": outputs, "refused": n_refused, "other_errors": other[:10],
-                                  "metrics": metrics})
+            p2_rows = (self.sampler.rows.get(label) or [])[n0:]
+            p2_mem = memory_summary(p2_rows)
+            p2 = {"done": load.returncode == 0, "exit": load.returncode, "server": s.record(),
+                  "admit_reserve_mb": reserve, "ballast_target_mb": cfg["target_mb"],
+                  "probe": refused[0] if refused else (probes[0] if probes else {}),
+                  "probes": len(probes), "probes_refused": len(refused),
+                  "reserve_crossed_after_s": round(crossed - t_b, 1) if crossed else None,
+                  "health_checks": len(health), "health_failures": sum(1 for h in health if h != 200),
+                  "guard_fired": fired, "guard_line": line,
+                  "mem_available_mb_min": p2_mem["mem_available_mb_min"], "memory": p2_mem,
+                  "outputs": outputs, "refused": n_refused, "other_errors": other[:10],
+                  "metrics": metrics}
+            if mac:   # until the control has run the swap check fails (a run cut here is not a pass)
+                p2.update(swap_growth_mb=swap_growth(p2_rows), control={"swap_growth_mb": None, "pending": True})
+            self.save(rep, "P2", p2)
 
             self.sampler.label = f"P4#{rep}"
             t_rel = time.time()
@@ -567,6 +628,9 @@ class Gate:
                                   "admitted_after_s": admitted, "memory_recovered_after_s": recovered,
                                   "outputs_info": outputs, "errors": len(errors),
                                   "metrics": metrics})
+        if mac:
+            p2.update(ballast_hold_s=round(t_rel - t_b, 1), control=self.p2_control(rep, d, cfg, t_rel - t_b))
+            self.save(rep, "P2", p2)
 
     def step_p3(self, rep):
         d = self.out / f"rep{rep}" / "P3"
@@ -593,7 +657,8 @@ class Gate:
                 steps.append((st, [st], lambda st=st, n=n, m=m: self.step_load(rep, st, n, m == "warm"),
                               ESTIMATE["L2"]))
         steps += [("P1", ["P1"], lambda: self.step_p1(rep), ESTIMATE["P1"]),
-                  ("P2+P4", ["P2", "P4"], lambda: self.step_p2_p4(rep), ESTIMATE["P2+P4"]),
+                  ("P2+P4", ["P2", "P4"], lambda: self.step_p2_p4(rep),
+                   ESTIMATE["P2+P4"] + (MAC_CONTROL_S if sys.platform == "darwin" else 0)),
                   ("P3", ["P3"], lambda: self.step_p3(rep), ESTIMATE["P3"])]
         only = set(self.a.steps.split(",")) if self.a.steps else None
         return [s for s in steps if only is None or s[0] in only]

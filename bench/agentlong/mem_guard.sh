@@ -6,13 +6,15 @@
 # GPU allocation is host memory that no cgroup is charged for, so neither docker's --memory nor earlyoom stops a
 # server in time: node-b froze on 2026-11-04 at 08:42 UTC thirty seconds into an 8-session ragon-serve run.
 # macOS has no PSI: the twin rule reads the kernel's pressure level (kern.memorystatus_vm_pressure_level 4, critical,
-# where jetsam kills) for 5 s, swap in use grown by more than 2,048 MB since the guard started (Ragon's Mac
-# watchdog trips at the same 2 GiB), and the same floor on available memory as bench/gate/hostmem.py reads it (the kernel's
+# where jetsam kills) for 5 s, swap in use grown by more than MEM_GUARD_SWAP_MB (default 2,048 MB) since the guard
+# started (Ragon's Mac watchdog trips at the same 2 GiB; the gate's Mac P2 lifts it and judges its swap against a
+# ballast-only control instead, docs/serving-gate.md), and the same floor on available memory as bench/gate/hostmem.py reads it (the kernel's
 # kern.memorystatus_level percent of hw.memsize).
 # Exits when the target is gone. Run it beside every server a bench starts.
 set -u
 T=$1; LOG=${2:-/dev/stderr}
 FLOOR=${MEM_FLOOR_MB:-8192}
+SWAP_MB=${MEM_GUARD_SWAP_MB:-2048}
 alive() { case $T in pid:*) kill -0 "${T#pid:}" 2> /dev/null ;; container:*) [ -n "$(docker ps -q -f "name=^${T#container:}$")" ] ;; esac; }
 kill_it() {
   echo "$(date -u +%FT%TZ) mem_guard: $1; killing $T" >> "$LOG"
@@ -26,7 +28,7 @@ if [ "$(uname)" = Darwin ]; then
   while alive; do
     avail=$(mac_avail); level=$(sysctl -n kern.memorystatus_vm_pressure_level); swap=$(mac_swap)
     if [ "$avail" -lt "$FLOOR" ]; then kill_it "available memory ${avail} MB below the ${FLOOR} MB floor"; break; fi
-    if [ $((swap - swap0)) -gt 2048 ]; then kill_it "swap in use grew by $((swap - swap0)) MB"; break; fi
+    if [ $((swap - swap0)) -gt "$SWAP_MB" ]; then kill_it "swap in use grew by $((swap - swap0)) MB"; break; fi
     if [ "$level" -ge 4 ]; then over=$((over + 1)); else over=0; fi
     if [ $over -ge 5 ]; then kill_it "memory pressure level critical (4) for 5 s"; break; fi
     sleep 1
