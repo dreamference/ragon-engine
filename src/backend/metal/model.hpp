@@ -364,6 +364,7 @@ class Model {
   void wlay_alloc();                      // the layer-major staging buffer wlay_, once
   int ane_calibrate(Layer& L);            // the share: trial slices against the GPU's FFN time, kept on disk per machine
   void ane_build(size_t i, Layer& L);     // layer i's int8 slice from the dequantized half weights in wlay_
+  bool ane_rows(int T) const;             // a part of T rows takes the split (when its layer has a slice)
   bool ane_layer(size_t i, int T) const;  // layer i's chunk of T rows takes the split
   int ane_parts(int T) const;             // the parts a layer-major chunk of T rows runs as
   uint64_t ane_send(size_t i, int T);     // queue layer i's slice of xn_; the event value its output is ready at

@@ -1095,12 +1095,16 @@ void Model::attention_mm(Layer& L, int T, int pos0) {
 }
 
 // The ANE split applies to layer-major prefill parts: the half weights of the layer are dense in wlay_ then.
+// The program always runs R rows: the split pays from about two thirds of them (12 ms slice against 18 ms GPU FFN at
+// 2048 rows on M5 Max) and takes at most R.
+bool Model::ane_rows(int T) const {
+  const int R = ane_ne_ > 0 && ane_ ? ane_->rows() : 0;
+  return R && 3 * T >= 2 * R && T <= R;
+}
+
 bool Model::ane_layer(size_t i, int T) const {
   const Layer& L = layers_[i];
-  // the program always runs R rows (half a chunk): the split pays from about two thirds of them (12 ms slice against
-  // 18 ms GPU FFN at 2048 rows on M5 Max) and takes at most R
-  const int R = ane_ ? ane_->rows() : 0;
-  return ane_ne_ > 0 && 3 * T >= 2 * R && T <= R && ane_->has_layer(int(i)) && L.gate.dq_ready && L.up.dq_ready && L.down.dq_ready;
+  return ane_rows(T) && ane_->has_layer(int(i)) && L.gate.dq_ready && L.up.dq_ready && L.down.dq_ready;
 }
 
 // The parts a chunk of T rows runs as in layer-major prefill: n = ceil(T / R) of near-equal rows when each takes the
@@ -1536,9 +1540,11 @@ void Model::prefill(const uint32_t* ids, int P) {
   if (tail) cs.pop_back();
   cs.push_back(Pm);
   const int nc = int(cs.size()) - 1;
-  // One chunk goes layer-major only for the Neural Engine split: as two parts its feed-forward halves overlap the
-  // GPU's (ane_parts); else the per-chunk forward is the same sums with fewer commands.
-  if (!layer_major_ || wdq_.empty() || (nc == 1 && ane_parts(cs[1] - cs[0]) < 2)) {
+  // One chunk goes layer-major only when it takes the Neural Engine split (the per-chunk forward has no split: its
+  // weights are not dense in wlay_); else the per-chunk forward is the same sums with fewer commands. A 2K prompt
+  // (2048 rows and a tail) prefills in 5.56 s instead of 6.53 s on M2 Ultra.
+  const int T0 = cs[1] - cs[0];
+  if (!layer_major_ || wdq_.empty() || (nc == 1 && !ane_rows(T0 / ane_parts(T0)))) {
     for (int c = 0; c < nc; ++c) forward(ids + cs[size_t(c)], cs[size_t(c) + 1] - cs[size_t(c)], cs[size_t(c)], false);
     if (tail) forward(ids + Pm, P - Pm, Pm, false);
     return;
