@@ -785,6 +785,29 @@ class P2Control(unittest.TestCase):
         self.assertIn("SWAP_MB=${MEM_GUARD_SWAP_MB:-2048}", text)
         self.assertIn('-gt "$SWAP_MB"', text)
 
+    def test_a_p2_whose_control_is_pending_is_run_again_on_resume(self):
+        with tempfile.TemporaryDirectory() as d:
+            gt = g.Gate.__new__(g.Gate)
+            gt.out = g.Path(d)
+            (gt.out / "rep1").mkdir()
+            pending = {"done": True, "control": {"swap_growth_mb": None, "pending": True}}
+            gt.path(1, "P2").write_text(json.dumps(pending))
+            self.assertFalse(gt.done(1, "P2"))
+            gt.path(1, "P2").write_text(json.dumps({"done": True, "control": {"swap_growth_mb": 848}}))
+            self.assertTrue(gt.done(1, "P2"))
+            gt.path(1, "P4").write_text(json.dumps({"done": True}))
+            self.assertTrue(gt.done(1, "P4"))
+            self.assertFalse(gt.done(1, "P3"))
+
+    def test_control_estimate_holds_the_ballast_as_long_as_the_reps_l2_at_p2_streams(self):
+        with tempfile.TemporaryDirectory() as d:
+            gt = g.Gate.__new__(g.Gate)
+            gt.out, gt.profile = g.Path(d), {"p2": {"streams": 8}}
+            self.assertEqual(gt.control_estimate(1), g.MAC_CONTROL_S + g.ESTIMATE["P2+P4"])
+            (gt.out / "rep1").mkdir()
+            gt.path(1, "L2-8-cold").write_text(json.dumps({"done": True, "metrics": {"wall_s": 1430.5}}))
+            self.assertEqual(gt.control_estimate(1), g.MAC_CONTROL_S + 1430.5)
+
 
 VM_STAT = """Mach Virtual Memory Statistics: (page size of 16384 bytes)
 Pages free:                                  5347384.

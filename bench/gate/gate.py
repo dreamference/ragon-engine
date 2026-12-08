@@ -64,8 +64,8 @@ PROBE = {"input": [{"role": "user", "content": [{"type": "input_text", "text": "
 # The time each step takes on the GB10 validate box, with margin, for --deadline (seconds); each server start adds
 # ROOM_WAIT_S at most for make_room.
 ESTIMATE = {"L3+L4": 4200, "L1": 600, "L2": 600, "P1": 120, "P2+P4": 1200, "P3": 720}
-# macOS P2+P4 adds the ballast-only control: a server start, its settle, 60 s, the ballast as long as P2 held it (at
-# most ~300 s) and the stop.
+# macOS P2+P4 adds the ballast-only control: a server start, its settle, 60 s and the stop (MAC_CONTROL_S), plus the
+# ballast held as long as P2 held it, which is about as long as the rep's L2 run at P2's stream count took.
 MAC_CONTROL_S = 600
 NO_SWAP_RULE_MB = 1 << 30   # mem_guard.sh's swap limit for a server whose swap is judged by the control instead
 
@@ -370,8 +370,19 @@ class Gate:
         return self.out / f"rep{rep}" / f"{step}.json"
 
     def done(self, rep, step):
+        """A P2 whose ballast-only control has not run is not done: a resume runs P2+P4 and the control again."""
         p = self.path(rep, step)
-        return p.exists() and json.load(open(p)).get("done")
+        if not p.exists():
+            return False
+        rec = json.load(open(p))
+        return bool(rec.get("done")) and not (rec.get("control") or {}).get("pending")
+
+    def control_estimate(self, rep):
+        """macOS: the control's seconds for --deadline; before the rep's L2 at P2's stream count has run, the whole
+        P2+P4 estimate stands in for the hold."""
+        p = self.path(rep, f"L2-{self.profile['p2']['streams']}-cold")
+        wall = (json.load(open(p)).get("metrics") or {}).get("wall_s") if p.exists() else None
+        return MAC_CONTROL_S + (wall if wall else ESTIMATE["P2+P4"])
 
     def save(self, rep, step, rec):
         rec.update(step=step, rep=rep)
@@ -658,7 +669,8 @@ class Gate:
                               ESTIMATE["L2"]))
         steps += [("P1", ["P1"], lambda: self.step_p1(rep), ESTIMATE["P1"]),
                   ("P2+P4", ["P2", "P4"], lambda: self.step_p2_p4(rep),
-                   ESTIMATE["P2+P4"] + (MAC_CONTROL_S if sys.platform == "darwin" else 0)),
+                   (lambda: ESTIMATE["P2+P4"] + self.control_estimate(rep)) if sys.platform == "darwin"
+                   else ESTIMATE["P2+P4"]),
                   ("P3", ["P3"], lambda: self.step_p3(rep), ESTIMATE["P3"])]
         only = set(self.a.steps.split(",")) if self.a.steps else None
         return [s for s in steps if only is None or s[0] in only]
@@ -702,6 +714,7 @@ class Gate:
         """One step, unless it is done; once more when its server's prefix KV store was short. False: the deadline
         stopped it."""
         ran = False
+        est = est() if callable(est) else est   # macOS P2+P4: known once the rep's L2 has run
         while True:
             short = self.store_short(rep, name, recs)
             if not short and (ran or all(self.done(rep, r) for r in recs)):
