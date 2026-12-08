@@ -80,69 +80,72 @@ int main() {
   const auto default_plan = [&](int gib, long available) {
     const uint64_t memsize = uint64_t(gib) << 30;
     p.per_session = ragon::metal::session_bytes(q, metal_default_context(memsize), 4);
-    return metal_session_plan(p, memsize, available, 0, metal_admit_reserve_mb(memsize) + kMetalStartMarginMb);
+    return metal_session_plan(p, memsize, available, 0, metal_admit_reserve_mb(memsize));
   };
   check(metal_default_context(64ull << 30) == 196608 && metal_default_context(96ull << 30) == 196608 &&
             metal_default_context(128ull << 30) == 262144, "release context on entry and full tiers");
-  check(metal_admit_reserve_mb(64ull << 30) == 16384 && metal_admit_reserve_mb(96ull << 30) == 18432 &&
-            metal_admit_reserve_mb(128ull << 30) == 24576 && metal_admit_reserve_mb(256ull << 30) == 24576,
-        "entry admission floor and unchanged larger tiers");
+  // The start keeps the request reserve free and no more (owner ruling 12-08): 18.75 % of the Mac, uncapped above
+  // 128 GB, 16,384 MB at least on an entry Mac.
+  check(metal_admit_reserve_mb(32ull << 30) == 6144 && metal_admit_reserve_mb(48ull << 30) == 9216 &&
+            metal_admit_reserve_mb(64ull << 30) == 16384 && metal_admit_reserve_mb(96ull << 30) == 18432 &&
+            metal_admit_reserve_mb(128ull << 30) == 24576 && metal_admit_reserve_mb(256ull << 30) == 49152,
+        "the request reserve on 32, 48, 64, 96, 128 and 256 GB");
   check(metal_entry_tier(64ull << 30) && !metal_entry_tier(96ull << 30) && !metal_entry_tier(128ull << 30),
         "reserve all snapshot pages before serving the entry tier");
+  check(metal_small_mac(32ull << 30) && metal_small_mac(48ull << 30) && !metal_small_mac(64ull << 30) &&
+            !metal_small_mac(0), "below 64 GB is a small Mac");
   const long entry_reserve = metal_admit_reserve_mb(64ull << 30);
   check(!refuse_request(16383, entry_reserve).empty() && refuse_request(16384, entry_reserve).empty(),
         "entry admission boundary at 16 GiB");
   check(default_plan(64, 61603).empty() && p.session_count == 1, "64 GiB: one full-context slot at recorded idle");
-  check(default_plan(64, 61556).empty() && !default_plan(64, 61555).empty(), "64 GiB: enforce the last partial MiB");
+  check(default_plan(64, 53364).empty() && !default_plan(64, 53363).empty(), "64 GiB: enforce the last partial MiB");
   check(default_plan(96, 92405).empty() && p.session_count == 2, "96 GiB: two full-context slots");
-  check(default_plan(96, 77043).empty() && p.session_count == 1, "96 GiB under load: drop a slot, keep context");
+  check(default_plan(96, 68859).empty() && p.session_count == 1, "96 GiB under load: drop a slot, keep context");
   check(default_plan(128, 127139).empty() && p.session_count == 4 && p.sessions == 4 * p.per_session,
         "128 GiB: production's four full-context slots with four snapshots each");
-  // The full tier drops sessions like the entry tiers (12-08: an idle M5 Max reads 124,518 MB, level 95, and four
-  // sessions need 126,474 MB with 32,768 kept free). What each count needs, from the release snapshots:
-  for (int gib : {64, 96, 128}) {
+  // What each count needs, from the release snapshots, with the request reserve kept free:
+  for (int gib : {32, 64, 96, 128, 256}) {
     const uint64_t memsize = uint64_t(gib) << 30;
     p.per_session = ragon::metal::session_bytes(q, metal_default_context(memsize), 4);
     std::printf("%d GB Mac, %d tokens a session, kept free %ld MB: need", gib, metal_default_context(memsize),
-                metal_admit_reserve_mb(memsize) + kMetalStartMarginMb);
+                metal_admit_reserve_mb(memsize));
     for (int n = 1; n <= metal_tier_sessions(memsize); ++n)
-      std::printf(" %d:%ld", n, metal_need_mb(p, n, metal_admit_reserve_mb(memsize) + kMetalStartMarginMb));
+      std::printf(" %d:%ld", n, metal_need_mb(p, n, metal_admit_reserve_mb(memsize)));
     std::printf(" MB\n");
   }
   check(metal_tier_sessions(64ull << 30) == 1 && metal_tier_sessions(96ull << 30) == 2 &&
             metal_tier_sessions(128ull << 30) == 4 && metal_tier_sessions(256ull << 30) == 4, "the tiers' session counts");
-  check(default_plan(128, 126474).empty() && p.session_count == 4, "128 GiB: four at exactly their need");
-  check(default_plan(128, 126473).empty() && p.session_count == 3, "128 GiB one MB short of four: three, not a refusal");
-  check(default_plan(128, 124518).empty() && p.session_count == 3 && p.sessions == 3 * p.per_session,
-        "128 GiB idle M5 Max (level 95, 124,518 MB): three full-context sessions");
-  {
-    const long r128 = metal_admit_reserve_mb(128ull << 30) + kMetalStartMarginMb;
-    const std::string note = metal_sessions_note(p, 128ull << 30, 124518, 0, r128);
-    check(note == "started with 3 of the 4 sessions a 128 GB Mac plans: 124518 MB available, 4 sessions need 126474 MB "
-                  "(32768 MB of it kept free); close applications and restart ragon-serve for all 4",
-          "the shrunk start says what it started with, and why");
-    check(metal_sessions_note(p, 128ull << 30, 124518, 3, r128).empty(), "an asked-for count has no note");
-  }
+  check(default_plan(128, 118282).empty() && p.session_count == 4, "128 GiB: four at exactly their need");
+  check(default_plan(128, 118281).empty() && p.session_count == 3, "128 GiB one MB short of four: three, not a refusal");
+  check(default_plan(128, 124518).empty() && p.session_count == 4 && p.sessions == 4 * p.per_session &&
+            metal_sessions_note(p, 128ull << 30, 124518, 0, 24576).empty(),
+        "128 GiB idle M5 Max (level 95, 124,518 MB): all four full-context sessions, no note");
   // 128 GB with applications open: macOS levels 85, 75 and 60 (1,311 MB a level)
   check(default_plan(128, 111411).empty() && p.session_count == 3, "128 GiB, level 85: three");
+  {
+    const long r128 = metal_admit_reserve_mb(128ull << 30);
+    const std::string note = metal_sessions_note(p, 128ull << 30, 111411, 0, r128);
+    check(note == "started with 3 of the 4 sessions a 128 GB Mac plans: 111411 MB available, 4 sessions need 118282 MB "
+                  "(24576 MB of it kept free); close applications and restart ragon-serve for all 4",
+          "the shrunk start says what it started with, and why");
+    check(metal_sessions_note(p, 128ull << 30, 111411, 3, r128).empty(), "an asked-for count has no note");
+  }
   check(default_plan(128, 98304).empty() && p.session_count == 2, "128 GiB, level 75: two");
   check(default_plan(128, 78643).empty() && p.session_count == 1, "128 GiB, level 60: one");
-  check(!default_plan(128, 60000).empty() && p.session_count == 1 &&
-            metal_sessions_note(p, 128ull << 30, 60000, 0, 32768) == "started with 1 of the 4 sessions a 128 GB Mac "
-            "plans: 60000 MB available, 4 sessions need 126474 MB (32768 MB of it kept free); close applications and "
-            "restart ragon-serve for all 4",
-        "128 GiB below one session: refused with the one-session plan");
-  check(default_plan(128, 127139).empty() && p.session_count == 4 &&
-            metal_sessions_note(p, 128ull << 30, 127139, 0, 32768).empty(), "four sessions: no note");
-  // 64 GB: one session, as before (nothing to drop)
+  check(!default_plan(128, 60000).empty() && p.session_count == 1, "128 GiB below one session: refused");
+  // 64 GB: one session, as before (nothing to drop), now with 8,239 MB to spare at idle
   check(default_plan(64, 61603).empty() && p.session_count == 1 &&
-            metal_sessions_note(p, 64ull << 30, 61603, 0, 16384 + kMetalStartMarginMb).empty(),
+            metal_sessions_note(p, 64ull << 30, 61603, 0, 16384).empty(),
         "64 GiB idle: its one session, no note");
   check(!default_plan(64, 50000).empty() && p.session_count == 1, "64 GiB with applications: refused as before");
   check(!default_plan(64, -1).empty() && !default_plan(0, 61603).empty(), "refuse unreadable host memory");
   const auto requested = metal_session_plan(p, 64ull << 30, 61603, 2, 16384);
   check(!requested.empty() && p.session_count == 2 && requested.find("2 sessions") != std::string::npos,
         "an explicit oversized count is refused as requested");
+  // 256 GB (computed idle, level 95: 249,036 MB): four by default, the recipe's eight asked for fit too
+  check(default_plan(256, 249036).empty() && p.session_count == 4, "256 GiB idle: four by default");
+  check(metal_session_plan(p, 256ull << 30, 249036, 8, metal_admit_reserve_mb(256ull << 30)).empty() &&
+            metal_need_mb(p, 8, 49152) == 213032, "256 GiB: eight asked for fit with 49,152 MB kept free");
 
   // The start's wait for memory a stopped server is still returning (the 128 GB M2 Ultra: 39,321 MB available seconds
   // after a 4 x 262,144 server stopped, 128,450 MB a minute later). Readings come from a list, the clock is a count.
@@ -158,17 +161,17 @@ int main() {
     }
   };
   const uint64_t mac128 = 128ull << 30;
-  const long reserve128 = metal_admit_reserve_mb(mac128) + kMetalStartMarginMb;
+  const long reserve128 = metal_admit_reserve_mb(mac128);
   p.per_session = ragon::metal::session_bytes(q, metal_default_context(mac128), 4);
   {  // rising memory: starts after the second fitting reading, the plan intact
     Fake f;
-    for (long mb = 41321; mb < 127139; mb += 2000) f.readings.push_back(mb);
+    for (long mb = 41321; mb < 118000; mb += 2000) f.readings.push_back(mb);
     f.readings.push_back(128450);  // the first fitting reading; the second is the same value again
     long avail = 39321;
     const auto why = metal_start_plan(p, mac128, avail, 0, reserve128, 120, f.io());
     check(why.empty() && p.session_count == 4 && avail == 128450 && f.sleeps == int(f.readings.size()) + 1,
           "rising memory: starts once two readings in a row fit");
-    check(!f.lines.empty() && f.lines[0] == "waiting for memory: 39321 MB available, need 126474 MB, 120 s left",
+    check(!f.lines.empty() && f.lines[0] == "waiting for memory: 39321 MB available, need 118282 MB, 120 s left",
           "the wait's first line names the reading, the need and the bound");
     check(f.lines.size() == 1 + size_t(f.sleeps - 1) / 10 + 1 &&
               f.lines.back().find("memory available after " + std::to_string(f.sleeps) + " s") == 0,
@@ -210,14 +213,20 @@ int main() {
     check(why == metal_session_plan(old, mac128, 39321, 0, reserve128) && f.sleeps == 0 && f.lines.empty(),
           "bound 0: refused at once with the old text");
   }
-  {  // an idle 128 GB Mac short of four (124,518 MB, flat): three after kMetalSettleSeconds readings, said in the log
+  {  // an idle 128 GB M5 Max (124,518 MB): four at once, no wait
     Fake f({124518});
     long avail = 124518;
+    check(metal_start_plan(p, mac128, avail, 0, reserve128, 120, f.io()).empty() && p.session_count == 4 &&
+              f.sleeps == 0 && f.lines.empty(), "idle M5 Max: four sessions at once");
+  }
+  {  // applications holding ~13 GB (111,411 MB, flat): three after kMetalSettleSeconds readings, said in the log
+    Fake f({111411});
+    long avail = 111411;
     const auto why = metal_start_plan(p, mac128, avail, 0, reserve128, 120, f.io());
     check(why.empty() && p.session_count == 3 && f.sleeps == int(kMetalSettleSeconds) && f.lines.size() == 2 &&
-              f.lines[0] == "waiting for memory: 124518 MB available, need 126474 MB, 120 s left" &&
-              f.lines[1] == "memory settled after 5 s at 124518 MB: 3 of 4 sessions fit",
-          "idle and short: three sessions after the settle window, not a refusal");
+              f.lines[0] == "waiting for memory: 111411 MB available, need 118282 MB, 120 s left" &&
+              f.lines[1] == "memory settled after 5 s at 111411 MB: 3 of 4 sessions fit",
+          "short of four: three sessions after the settle window, not a refusal");
   }
   {  // applications open (level 85, flat): three; level 75: two
     Fake f({111411});
@@ -231,25 +240,25 @@ int main() {
   }
   {  // a restart whose memory comes back to below four's need: waits while it rises, then three
     Fake f;
-    for (long mb = 41321; mb < 120000; mb += 2000) f.readings.push_back(mb);
-    f.readings.push_back(120000);
+    for (long mb = 41321; mb < 112000; mb += 2000) f.readings.push_back(mb);
+    f.readings.push_back(112000);
     const int rising = int(f.readings.size());
     long avail = 39321;
     check(metal_start_plan(p, mac128, avail, 0, reserve128, 120, f.io()).empty() && p.session_count == 3 &&
-              avail == 120000 && f.sleeps == rising + int(kMetalSettleSeconds),
+              avail == 112000 && f.sleeps == rising + int(kMetalSettleSeconds),
           "rising to a plateau: no shrink while rising, three once flat");
   }
   {  // bound 0: no wait, the count that fits now
-    Fake f({124518});
-    long avail = 124518;
+    Fake f({111411});
+    long avail = 111411;
     check(metal_start_plan(p, mac128, avail, 0, reserve128, 0, f.io()).empty() && p.session_count == 3 &&
               f.sleeps == 0 && f.lines.empty(), "bound 0: three at once");
   }
-  {  // an asked-for count is never dropped: four asked at 124,518 MB flat is refused after the bound
-    Fake f({124518});
-    long avail = 124518;
+  {  // an asked-for count is never dropped: four asked at 111,411 MB flat is refused after the bound
+    Fake f({111411});
+    long avail = 111411;
     const auto why = metal_start_plan(p, mac128, avail, 4, reserve128, 120, f.io());
-    check(!why.empty() && p.session_count == 4 && f.sleeps == 120 && why.find("short by 1956 MB") != std::string::npos,
+    check(!why.empty() && p.session_count == 4 && f.sleeps == 120 && why.find("short by 6871 MB") != std::string::npos,
           "--sessions 4 is kept or refused, never shrunk");
   }
   {  // unreadable memory is refused at once, as before
@@ -257,6 +266,78 @@ int main() {
     long avail = -1;
     check(!metal_start_plan(p, mac128, avail, 0, reserve128, 120, f.io()).empty() && f.sleeps == 0,
           "unreadable memory: refused at once");
+  }
+
+  // The whole start (metal_start) with the injected reader on each Mac tier, from the release default context.
+  const auto per_session = [&](int c) { return ragon::metal::session_bytes(q, c, 4); };
+  const auto start = [&](int gib, std::vector<long> readings, int requested, int& ctx, bool context_given,
+                         std::string& warning, Fake& f) {
+    const uint64_t memsize = uint64_t(gib) << 30;
+    if (!context_given) ctx = metal_default_context(memsize);
+    p.per_session = per_session(ctx);
+    long avail = readings.front();
+    f.readings = std::move(readings);
+    return metal_start(p, memsize, avail, requested, metal_admit_reserve_mb(memsize), 120, f.io(), ctx, context_given,
+                       per_session, warning);
+  };
+  {  // 32 GB (idle, computed at level 95: 31,129 MB): starts one 32,768-token session with the warning
+    Fake f;
+    int ctx = 0;
+    std::string warning;
+    const auto why = start(32, {31129}, 0, ctx, false, warning, f);
+    check(why.empty() && ctx == 32768 && p.session_count == 1 && f.sleeps == 0, "32 GiB: starts, 1 x 32,768");
+    check(warning == "WARNING: this 32 GB Mac is below the 64 GB Ragon's model is sized for; started anyway with 1 "
+                     "session x 32768 tokens (plan 26740 MB, 31129 MB available, 6144 MB should stay free): macOS may "
+                     "swap, and requests are refused (503 host_memory_low) while less than 6144 MB is available; close "
+                     "applications to make room",
+          "32 GiB: the warning says what it started with and what it risks");
+    check(!refuse_request(31129 - 26740, metal_admit_reserve_mb(32ull << 30)).empty(),
+          "32 GiB: the request guard stays on (computed after-start available is below its reserve)");
+    Fake g;
+    check(!start(32, {31129}, 1, ctx, false, warning, g).empty(), "32 GiB: an asked-for count is still refused");
+    Fake h;
+    ctx = 262144;
+    const auto above = start(32, {31129}, 0, ctx, true, warning, h);
+    check(above.find("more than this 32 GB Mac has") != std::string::npos && warning.empty(),
+          "32 GiB: a context above physical memory is refused");
+    Fake k;
+    ctx = 65536;
+    check(start(32, {31129}, 0, ctx, true, warning, k).empty() && ctx == 65536 &&
+              warning.find("1 session x 65536 tokens (plan 28788 MB") != std::string::npos,
+          "32 GiB: an asked-for context that fits the Mac starts, with the warning");
+  }
+  {  // 36 and 48 GB (idle at level 95): the largest release context that fits with the reserve, no warning
+    Fake f, g;
+    int ctx = 0;
+    std::string warning;
+    check(start(36, {35021}, 0, ctx, false, warning, f).empty() && ctx == 32768 && warning.empty(),
+          "36 GiB: 1 x 32,768 fits its 6,912 MB reserve");
+    check(start(48, {46694}, 0, ctx, false, warning, g).empty() && ctx == 196608 && p.session_count == 1 &&
+              warning.empty() && g.sleeps == 0, "48 GiB: 1 x 196,608, no warning");
+  }
+  {  // 64 GB: unchanged plan (1 x 196,608), a shortfall still refused: the fallback is only below 64 GB
+    Fake f, g;
+    int ctx = 0;
+    std::string warning;
+    check(start(64, {61603}, 0, ctx, false, warning, f).empty() && ctx == 196608 && p.session_count == 1 &&
+              warning.empty(), "64 GiB idle: 1 x 196,608");
+    check(!start(64, {50000}, 0, ctx, false, warning, g).empty() && ctx == 196608, "64 GiB short: refused");
+  }
+  {  // 128 GB: four at idle, three with applications open
+    Fake f, g;
+    int ctx = 0;
+    std::string warning;
+    check(start(128, {124518}, 0, ctx, false, warning, f).empty() && ctx == 262144 && p.session_count == 4,
+          "128 GiB idle: 4 x 262,144");
+    check(start(128, {111411}, 0, ctx, false, warning, g).empty() && p.session_count == 3 && warning.empty(),
+          "128 GiB with applications: 3 x 262,144");
+  }
+  {  // 256 GB: four by default with 49,152 MB kept free
+    Fake f;
+    int ctx = 0;
+    std::string warning;
+    check(start(256, {249036}, 0, ctx, false, warning, f).empty() && ctx == 262144 && p.session_count == 4,
+          "256 GiB idle: 4 x 262,144");
   }
 
   if (failures) return 1;

@@ -13,6 +13,8 @@
 #include <functional>
 #include <sstream>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace ragon::serve {
 
@@ -101,7 +103,6 @@ inline constexpr uint64_t kFullMetalTier = uint64_t{128} << 30;
 inline int metal_default_context(uint64_t memsize) {
   return memsize >= kFullMetalTier ? 262144 : 196608;
 }
-inline constexpr long kMetalStartMarginMb = 8192;
 
 // An entry Mac, 64 up to 96 GB: one session at 196,608 tokens leaves it no slack, so it locks every snapshot at start
 // (Model::slots_init) and keeps at least 16,384 MB for requests.
@@ -111,11 +112,51 @@ inline bool metal_entry_tier(uint64_t memsize) {
 
 // Requests are refused below 24,576 MB on a 128 GB Mac, not CUDA's 8,192: macOS defends ~15 % of memory by swapping, so
 // with the server's ~95 GB locked on a 128 GB M2 Ultra a ballast aiming at 10 GB swapped 58,888 pages and stalled at
-// 19.7 GB; at 22-23.6 GB available it swapped 404 pages in 300 s. A smaller Mac keeps the same share of its memory,
-// an entry Mac (64 up to 96 GB) at least 16,384 MB.
+// 19.7 GB; at 22-23.6 GB available it swapped 404 pages in 300 s. Every Mac keeps the same share of its memory (6,144 MB
+// on 32 GB, 49,152 on 256 GB), an entry Mac (64 up to 96 GB) at least 16,384 MB. A default start keeps the same reserve
+// free (owner ruling 12-08: no start margin on top), so an idle 128 GB M5 Max starts all four sessions.
 inline long metal_admit_reserve_mb(uint64_t memsize) {
-  const long proportional = static_cast<long>(24576 * std::min(memsize, kFullMetalTier) / kFullMetalTier);
+  const long proportional = static_cast<long>(24576 * memsize / kFullMetalTier);
   return metal_entry_tier(memsize) ? std::max(16384L, proportional) : proportional;
+}
+
+// A Mac below 64 GB (32, 36, 48 GB) is under the release plan: one 196,608-token session needs ~37 GB.
+inline constexpr uint64_t kEntryMetalTier = uint64_t{64} << 30;
+inline bool metal_small_mac(uint64_t memsize) { return memsize && memsize < kEntryMetalTier; }
+inline constexpr int kMetalSmallMacContexts[] = {196608, 131072, 65536, 32768};
+
+// A default start (no --sessions) on a Mac below 64 GB: one session at the largest of `contexts` (the release
+// contexts, or the one --max-context asked for) whose plan fits with start_reserve_mb kept free; when none does it
+// starts anyway with the last and returns a warning (owner ruling 12-08: a 32 GB Mac starts with a clear warning, not
+// a refusal; requests are still refused while less than the reserve is available). Returns the context (p sized for
+// it), or 0 when even that plan is above the Mac's physical memory (`warning` then says why it cannot start).
+inline int metal_small_mac_plan(MemoryPlan& p, uint64_t memsize, long avail_mb, long start_reserve_mb,
+                                const std::vector<int>& contexts, const std::function<size_t(int)>& per_session,
+                                std::string& warning) {
+  warning.clear();
+  if (!memsize || contexts.empty()) return 0;
+  p.session_count = 1;
+  int ctx = 0;
+  for (const int c : contexts) {
+    ctx = c, p.per_session = per_session(c), p.sessions = p.per_session;
+    if (avail_mb >= 0 && refuse_start(p, avail_mb, start_reserve_mb, "host memory", true).empty()) break;
+  }
+  const long plan_mb = long(p.total() >> 20) + bool(p.total() & 0xfffff);
+  const long gib = long(memsize >> 30);
+  std::ostringstream o;
+  if (plan_mb > long(memsize >> 20)) {
+    o << "one session of " << ctx << " tokens needs " << plan_mb << " MB, more than this " << gib
+      << " GB Mac has; use a smaller --max-context";
+    warning = o.str();
+    return 0;
+  }
+  if (avail_mb >= 0 && plan_mb + start_reserve_mb <= avail_mb) return ctx;
+  o << "WARNING: this " << gib << " GB Mac is below the 64 GB Ragon's model is sized for; started anyway with 1 session x "
+    << ctx << " tokens (plan " << plan_mb << " MB, " << avail_mb << " MB available, "
+    << start_reserve_mb << " MB should stay free): macOS may swap, and requests are refused (503 host_memory_low) "
+    << "while less than " << start_reserve_mb << " MB is available; close applications to make room";
+  warning = o.str();
+  return ctx;
 }
 
 // The sessions a default start plans on a Mac of `memsize`: four from 128 GB, two from 96 GB, one below.
@@ -124,8 +165,9 @@ inline int metal_tier_sessions(uint64_t memsize) {
 }
 
 // A zero requested count selects the tier default and, on every tier, drops sessions (never context) until the plan
-// and its reserve fit the available memory: an idle 128 GB M5 Max reads 124,518 MB (macOS level 95), 1,956 MB short
-// of four 262,144-token sessions with 32,768 MB kept free, and starts three. An explicit count is kept or refused;
+// and its reserve fit the available memory: an idle 128 GB M5 Max reads 124,518 MB (macOS level 95), 6,236 MB more
+// than four 262,144-token sessions with 24,576 MB kept free need, and starts four; with applications holding ~6 GB
+// more it starts three. An explicit count is kept or refused;
 // --host-reserve-mb sets its own headroom (including 0 to disable).
 inline std::string metal_session_plan(MemoryPlan& p, uint64_t memsize, long avail_mb, int requested,
                                       long start_reserve_mb) {
@@ -218,6 +260,25 @@ inline std::string metal_start_plan(MemoryPlan& p, uint64_t memsize, long& avail
     }
   }
   return why.empty() ? why : why + " (after waiting " + std::to_string(wait_s) + " s)";
+}
+
+// The Metal start: metal_start_plan, then on a Mac below 64 GB a default start (requested 0) that would be refused
+// takes metal_small_mac_plan instead: the release contexts largest first, or only `ctx` when --max-context set it
+// (context_given). ctx is set to the context started with; warning is set when the start keeps less than its reserve
+// free (the log line and /model_info's sessions_note). Returns why it cannot start; empty when it can.
+inline std::string metal_start(MemoryPlan& p, uint64_t memsize, long& avail_mb, int requested, long start_reserve_mb,
+                               long wait_s, const StartWaitIo& io, int& ctx, bool context_given,
+                               const std::function<size_t(int)>& per_session, std::string& warning) {
+  warning.clear();
+  std::string why = metal_start_plan(p, memsize, avail_mb, requested, start_reserve_mb, wait_s, io);
+  if (why.empty() || requested || !metal_small_mac(memsize)) return why;
+  const std::vector<int> contexts =
+      context_given ? std::vector<int>{ctx}
+                    : std::vector<int>(std::begin(kMetalSmallMacContexts), std::end(kMetalSmallMacContexts));
+  const int c = metal_small_mac_plan(p, memsize, avail_mb, start_reserve_mb, contexts, per_session, warning);
+  if (!c) return std::exchange(warning, std::string());
+  ctx = c;
+  return "";
 }
 
 // The 503 a generation request gets while the host is below the admission reserve; empty when it may run.

@@ -91,7 +91,7 @@ memory back within 1,024 MB of the floor, and frees everything when signalled or
 
 `bench/gate/gate.sh --platform mac --build DIR --models DIR --out RUNDIR` with the profile `bench/gate/mac.json`: the
 128 GB recipe the Mac node starts (`--max-context 262144 --chunk 2048` and no `--sessions`: the tier's four sessions, fewer when
-macOS reports less than they need with 32,768 MB kept free, three on an idle M5 Max; the drafter and its sparse
+macOS reports less than they need with the 24,576 MB request reserve kept free, four on an idle M5 Max; the drafter and its sparse
 head), the model directories under `--models` by their `local` names (the Mac boxes keep no Hugging Face cache).
 Unified memory has no MemAvailable and no PSI; `bench/gate/hostmem.py` and ragon-serve's reader use one definition:
 

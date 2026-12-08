@@ -1401,6 +1401,7 @@ int main(int argc, char** argv, char** envp) {
     const uint64_t memsize = total_mb > 0 ? uint64_t(total_mb) << 20 : 0;
     int port = 8000, max_ctx = metal_default_context(memsize), chunk = 2048, keepalive_s = 15, spec_block = 0;
     std::optional<int> requested_sessions;
+    bool context_given = false;
     std::optional<long> requested_host_reserve_mb;
     long admit_reserve_mb = metal_admit_reserve_mb(memsize);
     long start_wait_s = kMetalStartWaitSeconds;
@@ -1417,7 +1418,7 @@ int main(int argc, char** argv, char** envp) {
       else if (a == "--host") host = next();
       else if (a == "--port") port = std::atoi(next().c_str());
       else if (a == "--served-model-name") name = next();
-      else if (a == "--max-context") max_ctx = std::atoi(next().c_str());
+      else if (a == "--max-context") max_ctx = std::atoi(next().c_str()), context_given = true;
       else if (a == "--chunk") chunk = std::atoi(next().c_str());
       else if (a == "--keepalive-seconds") keepalive_s = std::atoi(next().c_str());
       else if (a == "--repetition-detection") repetition_arg = next();
@@ -1435,7 +1436,7 @@ int main(int argc, char** argv, char** envp) {
       else return usage();
     }
     if (model_dir.empty() || max_ctx < 2 || chunk < 1 || (requested_sessions && (*requested_sessions < 1 || *requested_sessions > 16)) ||
-        requested_host_reserve_mb.value_or(0) < 0 || admit_reserve_mb < 0 || admit_reserve_mb > LONG_MAX - kMetalStartMarginMb ||
+        requested_host_reserve_mb.value_or(0) < 0 || admit_reserve_mb < 0 ||
         (report != "incomplete" && report != "completed") ||
         (pretokenizer != "production" && pretokenizer != "checkpoint") || reopen.empty())
       return usage();
@@ -1452,9 +1453,10 @@ int main(int argc, char** argv, char** envp) {
     const std::string head_dir = draft_dir.empty() ? "" : sparse_head_dir.empty() ? draft_dir + "/sparse-head"
                                                                                   : sparse_head_dir;
 
-    // Keep room for admission and an additional 8 GiB while sizing the default. An explicit host reserve
+    // A default start keeps the request reserve free (owner ruling 12-08: no start margin on top), never less than the
+    // tier's own (--admit-reserve-mb 0 disables the request guard, not the start's headroom). An explicit host reserve
     // remains available for a manually sized pool. Both checks run before loading weights or opening Metal.
-    const long default_reserve_mb = std::max(16384L, admit_reserve_mb + kMetalStartMarginMb);
+    const long default_reserve_mb = std::max(metal_admit_reserve_mb(memsize), admit_reserve_mb);
     const long host_reserve_mb = requested_sessions ? requested_host_reserve_mb.value_or(default_reserve_mb)
                                                    : std::max(default_reserve_mb, requested_host_reserve_mb.value_or(0));
     const ragon::metal::SlotShape shape = Model::plan_shape(model_dir, draft_dir, chunk);
@@ -1465,8 +1467,11 @@ int main(int argc, char** argv, char** envp) {
     long avail = host_available_mb();
     const StartWaitIo wait_io{host_available_mb, [] { std::this_thread::sleep_for(std::chrono::seconds(1)); },
                               [](const std::string& line) { std::fprintf(stderr, "ragon-serve: %s\n", line.c_str()); }};
-    const auto why = metal_start_plan(plan, memsize, avail, requested_sessions.value_or(0), host_reserve_mb,
-                                      start_wait_s, wait_io);
+    // Below 64 GB a default start does not refuse: one session at a context that fits, else with a warning.
+    std::string small_mac_warning;
+    const auto why = metal_start(plan, memsize, avail, requested_sessions.value_or(0), host_reserve_mb, start_wait_s,
+                                 wait_io, max_ctx, context_given,
+                                 [&](int c) { return ragon::metal::session_bytes(shape, c, snaps); }, small_mac_warning);
     if (!why.empty()) {
       std::fprintf(stderr, "ragon-serve: refused to start: %d tokens per session: %s\n", max_ctx, why.c_str());
       return 3;
@@ -1484,7 +1489,8 @@ int main(int argc, char** argv, char** envp) {
                  "kept free %ld MB; requests refused below %ld MB\n", gb(plan.total()).c_str(), gb(plan.weights).c_str(),
                  sessions, gb(plan.per_session).c_str(), gb(plan.scratch).c_str(), avail, host_reserve_mb, admit_reserve_mb);
     const std::string sessions_note =
-        metal_sessions_note(plan, memsize, avail, requested_sessions.value_or(0), host_reserve_mb);
+        !small_mac_warning.empty() ? small_mac_warning
+                                   : metal_sessions_note(plan, memsize, avail, requested_sessions.value_or(0), host_reserve_mb);
     if (!sessions_note.empty()) std::fprintf(stderr, "metal serve: %s\n", sessions_note.c_str());
 
     Server S;
