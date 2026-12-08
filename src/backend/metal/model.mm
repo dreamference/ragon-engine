@@ -1095,8 +1095,8 @@ void Model::attention_mm(Layer& L, int T, int pos0) {
 }
 
 // The ANE split applies to layer-major prefill parts: the half weights of the layer are dense in wlay_ then.
-// The program always runs R rows: the split pays from about two thirds of them (12 ms slice against 18 ms GPU FFN at
-// 2048 rows on M5 Max) and takes at most R.
+// The program always runs R rows: the split pays from about two thirds of them (a 900-token prompt prefills in 0.98 s
+// instead of 1.10 s on M5 Max with programs of 1024 rows) and takes at most R.
 bool Model::ane_rows(int T) const {
   const int R = ane_ne_ > 0 && ane_ ? ane_->rows() : 0;
   return R && 3 * T >= 2 * R && T <= R;
@@ -1118,8 +1118,10 @@ int Model::ane_parts(int T) const {
 
 void Model::ane_setup() {
   std::string why;
-  // Programs of a whole chunk: one evaluation a chunk.
-  ane_ = ane::Ffn::open((__bridge void*)q_->dev, hidden_, C_, ane_mode_ == 2, &why);
+  // Programs of half a chunk: a chunk runs as two parts (ane_parts), so one half's slice runs beside the GPU's mixer
+  // of the next (Splash's split). Reason: a whole chunk's slice is the M5 Max's bottleneck (16.8 ms against 13.9 ms of
+  // GPU work at 4096 channels); a half's is not (8.5 ms against 10.7 ms), and 32K first token drops 29.72 s -> 29.20 s.
+  ane_ = ane::Ffn::open((__bridge void*)q_->dev, hidden_, C_ / 2, ane_mode_ == 2, &why);
   if (!ane_) {
     std::fprintf(stderr, "metal model: Neural Engine split off: %s\n", why.c_str());
     return;
