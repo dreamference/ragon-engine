@@ -729,6 +729,12 @@ void test_matcher_ops() {
   Matcher f = m.fork();
   EXPECT(f.accept(ids[ids.size() - 2]) && f.accept(ids.back()) && f.can_stop());
   EXPECT(!m.can_stop());
+  // A drafted stop the walk accepts and rolls back (core walk_fixed): the matcher is live again after it.
+  Matcher t(g);
+  for (int id : ids) EXPECT(t.accept(id));
+  EXPECT(t.accept(g_tok->token_id("<|im_end|>")) && t.terminated());
+  t.rollback(3);
+  EXPECT(!t.terminated() && t.accept(ids[ids.size() - 2]) && t.accept(ids.back()) && t.can_stop());
   EXPECT(!m.accept(g_tok->token_id("<|im_start|>")));
   m.reset();
   EXPECT(!m.accept(ids.back()) || ids.back() == ids.front());

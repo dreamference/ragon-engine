@@ -1,7 +1,8 @@
 # Structured output (BACKLOG §19.17): the grammar library on the CPU, against the XGrammar prebuilt that
-# scripts/build_xgrammar.sh (Linux) or scripts/build_windows_hip.ps1 (Windows) installs. Included by every backend
-# once its ragon_tokenizer, ragon_api, ragon-serve and ragon-run exist, so one switch serves CUDA and HIP alike.
-# OFF by default; OFF leaves the build as it was.
+# scripts/build_xgrammar.sh (Linux, macOS) or scripts/build_windows_hip.ps1 (Windows) installs. Included by every
+# backend once its ragon_tokenizer, ragon_api and ragon-serve (and ragon-run where it has one) exist, so one switch
+# serves CUDA, HIP and Metal alike. OFF by default (the Metal build sets it ON, src/backend/metal/metal.cmake); OFF
+# leaves the build as it was.
 option(RAGON_GRAMMAR "Build the grammar library (structured output) against the XGrammar prebuilt" OFF)
 set(RAGON_XGRAMMAR_PREFIX "$ENV{HOME}/ragon-deps/xgrammar" CACHE PATH "Install prefix of the XGrammar prebuilt")
 if(RAGON_GRAMMAR)

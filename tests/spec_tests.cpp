@@ -808,6 +808,106 @@ bool check_dead_accept() {
   return ok;
 }
 
+// A tree verify under the grammar (the Metal model's rule over walk_tree): random trees over the toy grammar and
+// random rows of logits, each node's row picking its allowed id with the highest logit (a row the walk left all ones:
+// its plain argmax). The accepted path and the token after it equal masked greedy decoding read off the same rows,
+// token by token; the walk may stop sooner only after the grammar's end (that node's children are dead), never
+// later. The matcher ends where it was.
+bool check_masked_tree_greedy() {
+  std::mt19937_64 rng(53);
+  std::uniform_real_distribution<float> uni(-4.f, 4.f);
+  bool ok = true;
+  int deep = 0, ended = 0, steps = 0;
+  auto pick = [](const float* row, const int32_t* mask) {
+    int best = -1;
+    for (int i = 0; i < kToyV; ++i)
+      if ((!mask || ragon::mask_allows(mask, i)) && (best < 0 || row[i] > row[best])) best = i;
+    return best;
+  };
+  for (int trial = 0; trial < 2000; ++trial) {
+    const int E = 1 + int(rng() % 11), n = E + 1 + int(rng() % 8);
+    ragon::DraftTree t;
+    t.E = E;
+    t.parent.assign(n, -1);
+    t.token.assign(n, 0);
+    t.children.assign(n, {});
+    ToyConstraint con;
+    const int start = int(rng() % 5);
+    for (int i = 0; i < start; ++i) con.accept(i % 3);
+    const std::vector<int> before = con.acc;
+    std::vector<int> depth(n, int(before.size()));
+    for (int r = 1; r < n; ++r) {
+      t.parent[r] = r <= E ? r - 1 : int(rng() % r);
+      t.children[t.parent[r]].push_back(r);
+      depth[r] = depth[t.parent[r]] + 1;
+      const int d = depth[t.parent[r]], roll = int(rng() % 10);
+      t.token[r] = roll < 7 ? (d % 3) + 3 * int(rng() % 20) : roll < 9 ? int(rng() % 63) : kToyStop;
+      if (t.token[r] >= kToyV) t.token[r] = d % 3;
+    }
+    // Rows that often prefer one of the node's children, so paths run deep.
+    std::vector<float> lg(size_t(n) * kToyV);
+    for (float& x : lg) x = uni(rng);
+    for (int r = 0; r < n; ++r)
+      if (!t.children[r].empty() && rng() % 10 < 8)
+        lg[size_t(r) * kToyV + t.token[t.children[r][rng() % t.children[r].size()]]] += 8.f;
+    std::vector<int32_t> masks(size_t(n) * kToyWords, 0x5a5a5a5a);
+    ragon::TreeMaskWalk w;
+    w.token = &t.token;
+    w.children = &t.children;
+    w.E = E;
+    w.con = &con;
+    w.armed = true;
+    w.masks = masks.data();
+    w.words = kToyWords;
+    ragon::walk_tree(w);
+    t.dead = w.dead;
+    ok &= con.acc == before;
+    int argmax[32];
+    for (int r = 0; r < n; ++r) {
+      const int32_t* m = masks.data() + size_t(r) * kToyWords;
+      const bool ones = std::all_of(m, m + kToyWords, [](int32_t x) { return x == -1; });
+      argmax[r] = pick(lg.data() + size_t(r) * kToyV, w.masked && !ones ? m : nullptr);
+    }
+    int next = -1;
+    const std::vector<int> path = ragon::accept_tree_greedy(t, argmax, next);
+    // Masked greedy over the same rows: at node u the matcher's state after u's path masks row u's pick.
+    ToyConstraint seq;
+    seq.acc = before;
+    std::vector<int> ref;
+    std::vector<char> ref_done;
+    for (int u = 0;;) {
+      std::vector<int32_t> m(kToyWords);
+      if (!seq.done) seq.fill(m.data());
+      const int x = pick(lg.data() + size_t(u) * kToyV, seq.done ? nullptr : m.data());
+      ref.push_back(x);
+      ref_done.push_back(seq.done);
+      int c = -1;
+      for (int k : t.children[u])
+        if (t.token[k] == x) {  // the first such child, as the accept rule takes it
+          c = k;
+          break;
+        }
+      if (c < 0 || x < 0) break;
+      if (!seq.done) seq.accept(x);
+      u = c;
+    }
+    std::vector<int> got;
+    for (size_t i = 1; i < path.size(); ++i) got.push_back(t.token[path[i]]);
+    got.push_back(next);
+    const bool same = got.size() <= ref.size() && std::equal(got.begin(), got.end(), ref.begin());
+    // stopping sooner is allowed only where the grammar had ended at the node the walk stopped on
+    const bool sooner_ok = got.size() == ref.size() || ref_done[got.size() - 1];
+    ok &= same && sooner_ok;
+    deep += path.size() > 3;
+    ended += got.size() < ref.size();
+    steps += int(path.size());
+  }
+  ok &= deep > 100 && ended > 0;
+  std::printf("tree verify under the grammar = masked greedy (%d deep paths, %d stopped at the grammar's end, %d rows) %s\n",
+              deep, ended, steps, ok ? "ok" : "FAIL");
+  return ok;
+}
+
 // ignore_eos (serve/stop_ban.hpp) over the toy vocabulary, 61 and 62 standing in for the end-of-sequence token and
 // <|im_end|>: the mask allows every id but those; the sampler and the drafter's chain walk never choose one; a walk
 // whose rows hold neither is the plain walk, so a request whose output would not have stopped is unchanged.
@@ -888,6 +988,7 @@ int main() {
   ok &= check_walk_tree();
   ok &= check_walk_fixed();
   ok &= check_dead_accept();
+  ok &= check_masked_tree_greedy();
   ok &= check_stop_ban();
   std::printf(ok ? "all spec tests passed\n" : "SPEC TESTS FAILED\n");
   return ok ? 0 : 1;

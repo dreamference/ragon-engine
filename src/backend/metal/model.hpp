@@ -20,6 +20,23 @@
 
 namespace ragon::metal {
 
+// Structured output's masks for one verify step. The model drafts and verifies; the caller owns the grammar's
+// matcher (on Metal the serve, with core walk_fixed and walk_tree, the CUDA engine's walks), so the model layer
+// never sees the grammar. A mask is words() int32 words, bit i allowing token i; all ones leaves a row unmasked.
+class RowMasks {
+ public:
+  virtual ~RowMasks() = default;
+  virtual int words() const = 0;
+  // A chain of E drafts after the anchor: row r's mask is the matcher's state after drafts[0..r). Returns the last
+  // masked row (the walk stops at the first draft its row refuses, or after the draft that ends the grammar), or
+  // -1 when no row is masked.
+  virtual int chain(const int* drafts, int E, int32_t* masks) = 0;
+  // A tree (rows' tokens and children, its chain rows 1 .. E): each node's row is the state after its path; dead[r]
+  // marks a node the grammar refuses, or one after the grammar's end. Returns false when no row is masked.
+  virtual bool tree(const std::vector<int>& token, const std::vector<std::vector<int>>& children, int E,
+                    int32_t* masks, std::vector<char>& dead) = 0;
+};
+
 struct Tensor {
   View v;
   std::string dtype;
@@ -148,9 +165,17 @@ class Model {
   // <= n), so a request that stops inside the block leaves the model's sequence at exactly the tokens it kept.
   // fixed (the context lookup's tokens, see lookup()): verified in place of the drafter's chain, B ignored; the
   // drafter does not run that step (its ring takes the accepted rows at the commit as always).
+  // masks (structured output, RowMasks): the matcher, already past the anchor. Each verify row then decides among
+  // the ids it allows after the tokens before it on its path (greedy: the allowed id with the highest logit;
+  // sampling: the top-k among the allowed ids), as the host loop's masked pick does; a tree's dead nodes are never
+  // accepted (the CUDA engine's rule). The matcher ends where it was, so the caller feeds it the kept tokens. No
+  // banned ids with masks.
   int speculate(uint32_t anchor, int pos, int B, const std::vector<int>& banned, uint32_t* out,
                 const SpecSampling* sampling = nullptr, bool defer = false,
-                const std::vector<uint32_t>* fixed = nullptr);
+                const std::vector<uint32_t>* fixed = nullptr, RowMasks* masks = nullptr);
+  // The verify row the last speculate() step chose its i-th returned token from (0 <= i < n): i on a chain, the
+  // accepted path's row on a tree; logits() + row * vocab() is that row's raw logits until the next forward.
+  int spec_row(int i) const { return int(pend_path_[i]); }
   // The context lookup (core/lookup.hpp, the CUDA engine's rule): when the history and the anchor end in a run of
   // at least kLookupMatch tokens that occurred before, the tokens that followed it there, at most kLookupMax
   // (a verify of up to 15 rows costs about what 8 do with gemv_tc); otherwise none. At 32K on the M5 Pro the copy
