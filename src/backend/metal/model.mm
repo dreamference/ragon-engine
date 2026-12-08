@@ -1118,6 +1118,8 @@ int Model::ane_parts(int T) const {
 
 void Model::ane_setup() {
   std::string why;
+  // Adapted from Splash (github.com/incoai/splash) at 63603d4, Apache-2.0 (third_party/splash/LICENSE); changed: the
+  // half-chunk split of its prefill as programs of C_ / 2 rows with our parts rule (ane_parts, 3T >= 2R) and share.
   // Programs of half a chunk: a chunk runs as two parts (ane_parts), so one half's slice runs beside the GPU's mixer
   // of the next (Splash's split). Reason: a whole chunk's slice is the M5 Max's bottleneck (16.8 ms against 13.9 ms of
   // GPU work at 4096 channels); a half's is not (8.5 ms against 10.7 ms), and 32K first token drops 29.72 s -> 29.20 s.
@@ -1360,6 +1362,9 @@ void Model::ffn(size_t i, int T, int ne, bool fold) {
 // The Neural Engine's half of layer i's feed-forward for the T rows of xn_ (ane_layer): xn_ goes channel-major into
 // its input surface, the GPU raises the shared event to the job's value there, and the job (queued here, before the
 // command is committed) starts on it. Returns the value the job raises the event to when its output is written.
+// Adapted from Splash (github.com/incoai/splash) at 63603d4, Apache-2.0 (third_party/splash/LICENSE); changed: the
+// GPU side of runtime/ane/Handoff.mm's shared-event hand-off (signal after the input, wait before the output) rewritten
+// over our queue, with the command buffer split below and the join after the next part's mixer (ours).
 // Rule: a command buffer that binds the ANE's surfaces is committed at the signal, and the wait opens a new one, so
 // the GPU work beside a running job sits in command buffers that never bind them. Reason: on M2 Ultra the GPU lost
 // about one job's run per job while a command buffer in flight bound a surface the ANE was using (32K prefill 147.0 s
