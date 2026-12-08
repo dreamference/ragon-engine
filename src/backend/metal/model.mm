@@ -369,6 +369,12 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk, bool 
   if (const char* pr = std::getenv("RAGON_METAL_PROF")) prof_ = std::max(1, std::atoi(pr));
   if (const char* c = std::getenv("RAGON_METAL_CONC")) conc_ = std::atoi(c) != 0;
   if (const char* mm = std::getenv("RAGON_METAL_MM_MIN")) mm_min_ = std::max(1, std::atoi(mm));
+  // FP8 verify rows (2..63, one lane) on the matrix-unit GEMV instead of the per-row gemv_fp8: OFF until its paired
+  // quality night, because the half x and the tile's summation order change the greedy ids; RAGON_METAL_FP8_VERIFY_TC=1
+  // turns it on (M5 Max, 16 FP8 verify rows: 98 -> 47 ms a verify step).
+  if (const char* v = std::getenv("RAGON_METAL_FP8_VERIFY_TC"); v && std::string(v) == "1") fp8_tc_ = true;
+  std::fprintf(stderr, "metal model: fp8 verify GEMV %s\n",
+               fp8_tc_ ? "gemv_tc (RAGON_METAL_FP8_VERIFY_TC=1)" : "per-row gemv_fp8 (the default; RAGON_METAL_FP8_VERIFY_TC=1 turns gemv_tc on)");
   mm_old_ = std::getenv("RAGON_METAL_MM_OLD") != nullptr;
   // Prefill: the norms and the MLP up matmul write the next matmul's half A themselves; =1 keeps the x_half passes.
   xh_fuse_ = std::getenv("RAGON_METAL_XH_OLD") == nullptr;
@@ -671,7 +677,8 @@ void Model::gemv(const Lin& l, View x, View y, int T, int ldx, int ldy, bool add
     e = pm_sync(e, 3);
     return;
   }
-  const bool tc = (l.fmt == Lin::kNvfp4 || l.fmt == Lin::kQ4) && l.K % 64 == 0 &&
+  const bool fp8_tc = fp8_tc_ && verify_ && l.fmt == Lin::kFp8;  // x in NVFP4's layout, the per-tensor scale in a.scale
+  const bool tc = (l.fmt == Lin::kNvfp4 || l.fmt == Lin::kQ4 || fp8_tc) && l.K % 64 == 0 &&
                   size_t(l.K) * 32 <= xt_cap_;
   if (tc && T > 16) {
     // Pack each group after the previous dispatch has finished reading the shared buffer.
@@ -699,8 +706,8 @@ void Model::gemv(const Lin& l, View x, View y, int T, int ldx, int ldy, bool add
       xt_fmt_ = uint32_t(l.fmt);
     }
     GemvArgs a{l.N, l.K, uint32_t(ldx), uint32_t(ldy), uint32_t(T), l.scale, add ? 1u : 0u, eps_, 0};
-    [e setComputePipelineState:q_->pipe(l.fmt == Lin::kQ4 ? "gemv_tc_q4" : "gemv_tc_nvfp4")];
-    bind(e, {xt_, l.w, l.sc, y});
+    [e setComputePipelineState:q_->pipe(l.fmt == Lin::kQ4 ? "gemv_tc_q4" : fp8_tc ? "gemv_tc_fp8" : "gemv_tc_nvfp4")];
+    bind(e, {xt_, l.w, fp8_tc ? l.w : l.sc, y});
     bind_args(e, 4, a);
     [q_->pre(e) dispatchThreadgroups:MTLSizeMake((l.N + 15) / 16, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     return;
