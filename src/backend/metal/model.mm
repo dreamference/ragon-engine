@@ -1125,9 +1125,15 @@ void Model::ane_setup() {
   ane_ne_ = -1;  // set from the first layer's weights (ane_calibrate)
 }
 
+// The share's ceiling: the trials stop at 5120 channels, where an M5 Pro's prefill is fastest (32K prompt 70.5 s at 4096,
+// 68.3 s at 5120); an M5 Max balances below it (3584). Above 4096 the greedy output moves against the GPU-only path
+// (worst of 5 prompts: next-token KL 6e-4 at 3072, 3.0e-3 at 5120, 1.3e-2 at 8192), so this ceiling ships only after
+// a quality night says EQUAL; 4096 is the exact-output ceiling.
+constexpr int kAneShareMax = 5120;
+
 // The share is the channel count where the ANE slice and the GPU's rest take equally long. Trial slices of layer 0 at
 // each candidate give the ANE time (chunk of C_ rows); the GPU's full FFN time scales with the channels left to it.
-// The result is kept per machine (device name, OS build, widths, chunk) so the trials run once.
+// The result is kept per machine (device name, OS build, widths, chunk, ceiling) so the trials run once.
 int Model::ane_calibrate(Layer& L) {
   NSString* name = [q_->dev name];
   char osb[64] = "";
@@ -1135,10 +1141,10 @@ int Model::ane_calibrate(Layer& L) {
   sysctlbyname("kern.osversion", osb, &n, nullptr, 0);
   NSString* dir = [NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject
       stringByAppendingPathComponent:@"ragon"];
-  NSString* file = [dir stringByAppendingFormat:@"/ane-share-%@-%s-%d-%d-%d.txt", [name stringByReplacingOccurrencesOfString:@" " withString:@"_"], osb, hidden_, ffn_, C_];
+  NSString* file = [dir stringByAppendingFormat:@"/ane-share-%@-%s-%d-%d-%d-%d.txt", [name stringByReplacingOccurrencesOfString:@" " withString:@"_"], osb, hidden_, ffn_, C_, kAneShareMax];
   if (NSString* t = [NSString stringWithContentsOfFile:file encoding:NSUTF8StringEncoding error:nil]) {
     const int v = t.intValue;
-    if (v > 0 && ane::ane_channels(ffn_, v, 256) == v && v <= 4096) return v;  // a hand-edited or stale value must keep the matmul tiles
+    if (v > 0 && ane::ane_channels(ffn_, v, 256) == v && v <= kAneShareMax) return v;  // a hand-edited or stale value must keep the matmul tiles
   }
   const size_t F = size_t(ffn_), H = size_t(hidden_);
   // the GPU's full FFN over C_ rows (output into scratch: the residual must stay untouched)
@@ -1155,9 +1161,7 @@ int Model::ane_calibrate(Layer& L) {
   int best = 0;
   double best_t = gfull;  // no ANE
   std::string why;
-  // The share stops at 4096 channels: the worst of 5 prompts has next-token KL 6e-4 at 3072, 3.0e-3 at 5120 and 1.3e-2 at
-  // 8192 against the GPU-only path (gate 3e-3), while the prefill time on M5 Pro is level from 3072 to 5120.
-  for (int ne = 2048; ne <= std::min(int(F) / 2, 4096); ne += 512) {
+  for (int ne = 2048; ne <= std::min(int(F) / 2, kAneShareMax); ne += 512) {
     if (ane::ane_channels(ffn_, ne, 512) != ne) continue;
     std::vector<uint16_t> dg(H * size_t(ne));
     const uint16_t* d = wlay_.at(L.down.dq_off).host<uint16_t>();
