@@ -1498,7 +1498,10 @@ void Model::prefill(const uint32_t* ids, int P) {
   if (tail) cs.pop_back();
   cs.push_back(Pm);
   const int nc = int(cs.size()) - 1;
-  if (!layer_major_ || nc == 1 || wdq_.empty()) {
+  // One chunk takes the per-chunk path unless the ANE split can run it (ane_layer's rows): then the layer-major path
+  // stages the half weights the slice needs (a 2063-token prompt 0.39 s faster on an M5 Pro; the output moves).
+  const bool ane_one = nc == 1 && ane_ne_ > 0 && 3 * cs[1] >= 2 * C_ && cs[1] <= C_;
+  if (!layer_major_ || (nc == 1 && !ane_one) || wdq_.empty()) {
     for (int c = 0; c < nc; ++c) forward(ids + cs[size_t(c)], cs[size_t(c) + 1] - cs[size_t(c)], cs[size_t(c)], false);
     if (tail) forward(ids + Pm, P - Pm, Pm, false);
     return;
