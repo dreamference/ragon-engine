@@ -23,6 +23,8 @@ elseif(RAGON_BACKEND STREQUAL "hip")
 elseif(RAGON_BACKEND STREQUAL "metal")
   # The Mac node (BACKEND §8, METAL spec): its own targets, none of the CUDA ones below.
   include(src/backend/metal/metal.cmake)
+  # Structured output on Metal: the same grammar library as CUDA and HIP; it must come before return().
+  include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/grammar.cmake)
   return()
 else()
   message(FATAL_ERROR "RAGON_BACKEND=${RAGON_BACKEND}: unknown backend (cuda, hip or metal)")

@@ -7,6 +7,7 @@
 
 #include "core/accept.hpp"
 #include "core/lookup.hpp"
+#include "core/sampling.hpp"
 
 #include <fcntl.h>
 #include <mach/mach.h>
@@ -2083,12 +2084,16 @@ Dist row_dist(const float* vals, const int* ids, int k, const Model::SpecSamplin
   return d;
 }
 
-// The k largest logits of a row (descending) and their ids, banned ids left out; false when one is not finite.
-bool row_topk(const float* lg, int V, int k, const std::vector<int>& banned, float* vals, int* ids) {
+// The k largest logits of a row (descending) and their ids, banned ids left out and, with a grammar mask, only the
+// ids it allows (fewer than k when it allows fewer, as sample_logits_masked takes them); returns how many, or -1
+// when one is not finite or the row has fewer than k without a mask (none at all with one).
+int row_topk(const float* lg, int V, int k, const std::vector<int>& banned, const int32_t* mask, float* vals,
+             int* ids) {
   int n = 0;  // vals[0..n) ascending while scanning
   for (int i = 0; i < V; ++i) {
     const float x = lg[i];
     if (n == k && !(x > vals[0])) continue;
+    if (mask && !mask_allows(mask, i)) continue;
     if (!banned.empty() && std::find(banned.begin(), banned.end(), i) != banned.end()) continue;
     int j = n < k ? n++ : 0;
     if (n == k && j == 0) {  // drop the smallest, sift x up
@@ -2109,10 +2114,21 @@ bool row_topk(const float* lg, int V, int k, const std::vector<int>& banned, flo
   }
   std::reverse(vals, vals + n);
   std::reverse(ids, ids + n);
-  if (n < k) return false;
+  if (n < (mask ? 1 : k)) return -1;
   for (int i = 0; i < n; ++i)
-    if (!std::isfinite(vals[i])) return false;
-  return true;
+    if (!std::isfinite(vals[i])) return -1;
+  return n;
+}
+
+// The allowed id with the highest logit, ties to the lower id (sample_logits_masked at temperature zero); -1 when
+// the grammar allows none or a logit is not finite.
+int row_masked_argmax(const float* lg, int V, const int32_t* mask) {
+  int best = -1;
+  for (int i = 0; i < V; ++i) {
+    if (!std::isfinite(lg[i])) return -1;
+    if (mask_allows(mask, i) && (best < 0 || lg[i] > lg[best])) best = i;
+  }
+  return best;
 }
 }  // namespace
 
@@ -2125,9 +2141,11 @@ std::vector<uint32_t> Model::lookup(const std::vector<uint32_t>& history, uint32
 }
 
 int Model::speculate(uint32_t anchor, int pos, int B, const std::vector<int>& banned, uint32_t* out,
-                     const SpecSampling* smp, bool defer, const std::vector<uint32_t>* fixed) {
+                     const SpecSampling* smp, bool defer, const std::vector<uint32_t>* fixed,
+                     RowMasks* con) {
   if (!has_draft()) fail("speculate: no drafter loaded");
   if (pend_n_) fail("speculate: the last deferred step is not committed");
+  if (con && !banned.empty()) fail("speculate: banned ids with masks");
   using clk = std::chrono::steady_clock;
   const auto t0 = clk::now();
   const bool cost = row_cost_ && !smp;
@@ -2238,19 +2256,63 @@ int Model::speculate(uint32_t anchor, int pos, int B, const std::vector<int>& ba
     std::memcpy(&top, vo + size_t(i) * 3 + 1, 4);
     if (!std::isfinite(top)) return -1;
   }
+  // With masks, row r's mask is the matcher's state after the anchor and the tokens before row r on its path.
+  // A chain (drafted, the lookup's, sampled): the walk stops at the first draft its row refuses (that row then picks
+  // another id, so no later row is read) or after the draft that ends the grammar (rows after it unmasked, as the
+  // host loop then picks). A tree: each node's row under its path's state, the nodes the grammar refuses, and those
+  // after its end, dead; the accept rule never enters a dead node, and a row left all ones takes the GPU's pick.
+  const int32_t* mrow[16] = {};
+  std::vector<int32_t> masks;
+  if (con && tr) {
+    const int W = con->words();
+    masks.resize(size_t(T) * size_t(W));
+    if (con->tree(tree.token, tree.children, tree.E, masks.data(), tree.dead))
+      for (int r = 0; r < T; ++r) {
+        const int32_t* m = masks.data() + size_t(r) * size_t(W);
+        if (tree.live(r) && !std::all_of(m, m + W, [](int32_t x) { return x == -1; })) mrow[r] = m;
+      }
+  } else if (con) {
+    const int W = con->words();
+    masks.resize(size_t(B) * size_t(W));
+    int drafts[15];
+    for (int e = 0; e < E; ++e) drafts[e] = int(rows[e + 1]);
+    const int cut = con->chain(drafts, E, masks.data());
+    for (int r = 0; r <= cut; ++r) mrow[r] = masks.data() + size_t(r) * size_t(W);
+  }
+  const float* lg = logits_.host<float>();
   int a = 0;
   uint32_t next = 0;
   for (int i = 0; i < 16; ++i) pend_path_[i] = uint32_t(i);
   if (tr) {
     int argmax[16], nx = 0;
     for (int r = 0; r < T; ++r) argmax[r] = int(vo[size_t(r) * 3]);
+    if (con) {  // a masked row's pick: the allowed id with the highest logit (-1: none allowed, or a NaN in the row)
+      const int V = V_;
+      int* pp = argmax;
+      const int32_t* const* mp = mrow;
+      dispatch_apply(size_t(T), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t r) {
+        if (mp[r]) pp[r] = row_masked_argmax(lg + r * size_t(V), V, mp[r]);
+      });
+    }
     const std::vector<int> path = accept_tree_greedy(tree, argmax, nx);
+    if (nx < 0) return -1;
     a = int(path.size()) - 1;
     for (int i = 0; i <= a; ++i) pend_path_[i] = uint32_t(path[size_t(i)]);
     for (int i = 0; i < a; ++i) rows[i + 1] = uint32_t(tree.token[size_t(path[size_t(i) + 1])]);
     next = uint32_t(nx);
     ++tree_steps;
     if (a > 0 && pend_path_[a] != uint32_t(a)) ++tree_side;
+  } else if (!smp && con) {
+    int pick[16];
+    const int V = V_;
+    int* pp = pick;
+    const int32_t* const* mp = mrow;
+    dispatch_apply(size_t(B), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t r) {
+      pp[r] = mp[r] ? row_masked_argmax(lg + r * size_t(V), V, mp[r]) : int(vo[r * 3]);
+    });
+    while (a < E && pick[a] >= 0 && rows[a + 1] == uint32_t(pick[a])) ++a;
+    if (pick[a] < 0) return -1;
+    next = uint32_t(pick[a]);
   } else if (!smp) {
     while (a < E && rows[a + 1] == vo[size_t(a) * 3]) ++a;
     next = vo[size_t(a) * 3];
@@ -2258,21 +2320,22 @@ int Model::speculate(uint32_t anchor, int pos, int B, const std::vector<int>& ba
     const int k = smp->top_k;
     std::vector<float> vals(size_t(B) * size_t(k));
     std::vector<int> ids(size_t(B) * size_t(k));
-    bool finite[16];
+    int kept[16];
     // one row per core: blocks capture by value, so the block gets plain pointers
-    const float* lg = logits_.host<float>();
     float* vp = vals.data();
     int* ip = ids.data();
-    bool* fp = finite;
+    int* kp = kept;
+    const int32_t* const* mp = mrow;
     const std::vector<int>* bp = &banned;
     const int V = V_;
     dispatch_apply(size_t(B), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t r) {
-      fp[r] = row_topk(lg + r * size_t(V), V, k, *bp, vp + r * size_t(k), ip + r * size_t(k));
+      kp[r] = row_topk(lg + r * size_t(V), V, k, *bp, mp[r], vp + r * size_t(k), ip + r * size_t(k));
     });
     for (int r = 0; r < B; ++r)
-      if (!finite[r]) return -1;
+      if (kept[r] < 0) return -1;
     std::vector<Dist> P(static_cast<size_t>(B));
-    for (int r = 0; r < B; ++r) P[size_t(r)] = row_dist(vals.data() + size_t(r) * k, ids.data() + size_t(r) * k, k, *smp);
+    for (int r = 0; r < B; ++r)
+      P[size_t(r)] = row_dist(vals.data() + size_t(r) * k, ids.data() + size_t(r) * k, kept[r], *smp);
     auto q_of = [&](int e, int token) {
       if (fix) return token == int(rows[e + 1]) ? 1.0 : 0.0;  // a deterministic proposal
       double qt = 0;

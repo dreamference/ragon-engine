@@ -59,6 +59,14 @@ add_executable(ragon-serve src/serve/metal_serve.mm src/serve/session_store.cpp 
 target_compile_options(ragon-serve PRIVATE -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
 target_link_libraries(ragon-serve PRIVATE ragon_metal ragon_api_host)
 
+# Structured output (cmake/grammar.cmake, included after this file): ON here, because the Mac build has no image
+# script to pass it; -DRAGON_GRAMMAR=OFF builds without it. ragon_api_host is this build's tokenizer and API
+# library, under the names the grammar block links.
+set(RAGON_GRAMMAR ON CACHE BOOL "Build the grammar library (structured output) against the XGrammar prebuilt")
+find_package(Threads REQUIRED)
+add_library(ragon_tokenizer ALIAS ragon_api_host)
+add_library(ragon_api ALIAS ragon_api_host)
+
 # The tokenizer tool (token ids of a text), to check the Mac's tokenization against the CUDA build's.
 add_executable(ragon-tokenize tools/ragon_tokenize.cpp)
 target_link_libraries(ragon-tokenize PRIVATE ragon_api_host)
@@ -79,6 +87,10 @@ add_test(NAME session_store COMMAND ragon-session-store-tests)
 add_executable(ragon-metal-projection-tests tests/metal_projection_tests.cpp)  # host only: the projection format
 target_include_directories(ragon-metal-projection-tests PRIVATE src)
 add_test(NAME metal_projection COMMAND ragon-metal-projection-tests)
+# host only: drafting, acceptance and structured output's walks (core), as the CUDA build's spec test
+add_executable(ragon-spec-tests tests/spec_tests.cpp)
+target_link_libraries(ragon-spec-tests PRIVATE ragon_metal ragon_api_host)
+add_test(NAME spec COMMAND ragon-spec-tests)
 # Neural Engine slice: the plan (int8 weights, blob, MIL text) is plain C++ and tested without an ANE or a model.
 add_executable(ragon-metal-ane-plan-tests tests/metal_ane_plan_tests.cpp)
 target_include_directories(ragon-metal-ane-plan-tests PRIVATE src)
