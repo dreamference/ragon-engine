@@ -104,7 +104,13 @@ Unified memory has no MemAvailable and no PSI; `bench/gate/hostmem.py` and ragon
 
 The floor and the stop rule are the GB10's, read the macOS way, and fixed before the first Mac run:
 `bench/agentlong/mem_guard.sh` kills the server when available memory is below 8,192 MB, when the level is critical
-for 5 s, or when swap in use grows by more than 2,048 MB. The Metal server locks its buffers and in-place weights
+for 5 s, or when swap in use grows by more than 2,048 MB. On macOS P2 judges the engine's own swap instead (owner
+ruling 12-08): after P4 the gate runs a ballast-only control, the P2 server idle with no streams, the same ballast
+after the same 60 s, held as long as P2 held it. P2 passes its swap check when its swap growth is at most the
+control's + 2,048 MB; its guard keeps the 8,192 MB floor and the critical-level rule but has no swap rule, and so
+does the control's. The control runs after P2, so P2 starts from a clean swap baseline and whatever P2 left in swap
+can only shrink the control. On studio-1 (macOS 27.2) the ballast beside an idle server swapped +8,075 MB within
+3 min, while P2 with 8 streams swapped +2.5-2.9 GB. Every other P2 check is unchanged. The Metal server locks its buffers and in-place weights
 (mlock): unlocked, macOS hands the slot pages a conversation has not reached yet to other processes. The ballast locks its pages (on macOS a locked page is
 wired, as Metal's buffers are while the GPU runs) and fills them with a random pattern, which the compressor cannot
 shrink. P1's cases are a host reserve no machine has and 16 sessions of 262,144 tokens (16 x 16.2 GiB). P2 refuses
