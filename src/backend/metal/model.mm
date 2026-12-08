@@ -374,6 +374,7 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk, bool 
   if (const char* v = std::getenv("RAGON_METAL_LAYER_MAJOR")) layer_major_ = std::atoi(v) != 0;
   if (const char* v = std::getenv("RAGON_METAL_PREFILL_WINDOW")) win_ = std::max(1, std::atoi(v));  // chunks a prefill window
   if (const char* v = std::getenv("RAGON_METAL_FLUSH")) flush_ = std::max(0, std::atoi(v));
+  ane_stats_ = std::getenv("RAGON_METAL_ANE_STATS") != nullptr;  // measurement: a line per layer-major window
   if (const char* v = std::getenv("RAGON_METAL_ANE")) ane_mode_ = std::string(v) == "fail" ? 2 : std::atoi(v) != 0 ? 1 : 0;
   // Decode attention: the GQA-fused kernel by default; RAGON_METAL_ATTN_OLD=1 keeps the per-head kernel for A/B checks.
   attn_gqa_ = std::getenv("RAGON_METAL_ATTN_OLD") == nullptr;
@@ -1093,25 +1094,35 @@ void Model::attention_mm(Layer& L, int T, int pos0) {
   [q_->pre(e) dispatchThreadgroups:MTLSizeMake(D / 64, Tp / 64, H) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 
-// The ANE split applies to layer-major prefill chunks: the half weights of the layer are dense in wlay_ then.
+// The ANE split applies to layer-major prefill parts: the half weights of the layer are dense in wlay_ then.
 bool Model::ane_layer(size_t i, int T) const {
   const Layer& L = layers_[i];
-  // the program always runs C_ rows: the split pays from about two thirds of a full chunk (12 ms slice against 18 ms GPU FFN on M5 Max)
-  // and at most C_ rows: a prompt's last chunk that took a folded tail runs on the GPU alone
-  return ane_ne_ > 0 && 3 * T >= 2 * C_ && T <= C_ && ane_ && ane_->has_layer(int(i)) && L.gate.dq_ready && L.up.dq_ready && L.down.dq_ready;
+  // the program always runs R rows (half a chunk): the split pays from about two thirds of them (12 ms slice against
+  // 18 ms GPU FFN at 2048 rows on M5 Max) and takes at most R
+  const int R = ane_ ? ane_->rows() : 0;
+  return ane_ne_ > 0 && 3 * T >= 2 * R && T <= R && ane_->has_layer(int(i)) && L.gate.dq_ready && L.up.dq_ready && L.down.dq_ready;
+}
+
+// The parts a chunk of T rows runs as in layer-major prefill: n = ceil(T / R) of near-equal rows when each takes the
+// split (ane_layer), so the ANE's feed-forward of one part runs beside the GPU's mixer of the next; else the chunk whole.
+int Model::ane_parts(int T) const {
+  const int R = ane_ne_ > 0 && ane_ ? ane_->rows() : 0;
+  if (!R || T <= R) return 1;
+  const int n = (T + R - 1) / R;
+  return 3 * (T / n) >= 2 * R ? n : 1;
 }
 
 void Model::ane_setup() {
   std::string why;
-  ane_ = ane::Ffn::open(hidden_, C_, ane_mode_ == 2, &why);
+  // Programs of a whole chunk: one evaluation a chunk.
+  ane_ = ane::Ffn::open((__bridge void*)q_->dev, hidden_, C_, ane_mode_ == 2, &why);
   if (!ane_) {
     std::fprintf(stderr, "metal model: Neural Engine split off: %s\n", why.c_str());
     return;
   }
-  // The ANE's surfaces become GPU buffers over the same memory when the size is a whole number of pages (the chunk
-  // of 2048 rows is: 20 MB = 1280 pages), which saves two 20 MB copies a layer; otherwise the GPU side has its own
-  // buffers and the host copies.
-  const size_t sbytes = size_t(hidden_) * C_ * 2;
+  // The ANE's surfaces are GPU buffers over the same memory (the hand-off has no CPU step to copy in): the size must
+  // be a whole number of pages (half a chunk of 2048 rows is: 10 MB = 640 pages).
+  const size_t sbytes = size_t(hidden_) * size_t(ane_->rows()) * 2;
   auto wrap = [&](void* p) -> View {
     if (sbytes % 16384 || reinterpret_cast<uintptr_t>(p) % 16384) return {};
     id<MTLBuffer> b = [q_->dev newBufferWithBytesNoCopy:p length:sbytes options:MTLResourceStorageModeShared deallocator:nil];
@@ -1119,44 +1130,52 @@ void Model::ane_setup() {
   };
   ane_in_ = wrap(ane_->in());
   ane_out_ = wrap(const_cast<uint16_t*>(ane_->out()));
-  ane_copy_ = ane_in_.empty() || ane_out_.empty();
-  if (ane_copy_) {
-    ane_in_ = q_->alloc(sbytes);
-    ane_out_ = q_->alloc(sbytes);
+  if (ane_in_.empty() || ane_out_.empty()) {
+    std::fprintf(stderr, "metal model: Neural Engine split off: its surfaces (%zu bytes) are not whole pages\n", sbytes);
+    ane_.reset();
+    return;
   }
-  std::fprintf(stderr, "metal model: Neural Engine surfaces %s\n", ane_copy_ ? "copied to the GPU buffers" : "shared with the GPU");
   ane_ne_ = -1;  // set from the first layer's weights (ane_calibrate)
 }
 
-// The share is the channel count where the ANE slice and the GPU's rest take equally long. Trial slices of layer 0 at
-// each candidate give the ANE time (chunk of C_ rows); the GPU's full FFN time scales with the channels left to it.
-// The result is kept per machine (device name, OS build, widths, chunk) so the trials run once.
+// The share is the channel count where the ANE slice takes as long as the GPU work beside it: the GPU's rest of the
+// feed-forward and, when a chunk runs as two parts (ane_parts), the next part's mixer matmuls, which the GPU encodes
+// while the ANE works. Trial slices of layer 0 at each candidate give the ANE time (R rows, run from the CPU); the
+// GPU's full FFN time over R rows scales with the channels left to it, and the mixer's with its multiply-adds against
+// the FFN's (layer 0, DeltaNet: 0.43 of the FFN at 27B). Kept per machine (device, OS build, widths, rows) so the trials run once.
 int Model::ane_calibrate(Layer& L) {
+  const int R = ane_->rows();
   NSString* name = [q_->dev name];
   char osb[64] = "";
   size_t n = sizeof(osb);
   sysctlbyname("kern.osversion", osb, &n, nullptr, 0);
   NSString* dir = [NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject
       stringByAppendingPathComponent:@"ragon"];
-  NSString* file = [dir stringByAppendingFormat:@"/ane-share-%@-%s-%d-%d-%d.txt", [name stringByReplacingOccurrencesOfString:@" " withString:@"_"], osb, hidden_, ffn_, C_];
+  NSString* file = [dir stringByAppendingFormat:@"/ane-share-ev-%@-%s-%d-%d-%d.txt", [name stringByReplacingOccurrencesOfString:@" " withString:@"_"], osb, hidden_, ffn_, R];
   if (NSString* t = [NSString stringWithContentsOfFile:file encoding:NSUTF8StringEncoding error:nil]) {
     const int v = t.intValue;
     if (v > 0 && ane::ane_channels(ffn_, v, 256) == v && v <= 4096) return v;  // a hand-edited or stale value must keep the matmul tiles
   }
   const size_t F = size_t(ffn_), H = size_t(hidden_);
-  // the GPU's full FFN over C_ rows (output into scratch: the residual must stay untouched)
+  // the GPU's full FFN over R rows (output into scratch: the residual must stay untouched)
   auto gpu_ms = [&] {
-    gemv(L.gate, xn_, gb_, C_, hidden_, ffn_, false);
-    gemv(L.up, xn_, gb_, C_, hidden_, ffn_, false, 2, true);
-    gemv(L.down, gb_, ub_, C_, ffn_, hidden_, false);
+    gemv(L.gate, xn_, gb_, R, hidden_, ffn_, false);
+    gemv(L.up, xn_, gb_, R, hidden_, ffn_, false, 2, true);
+    gemv(L.down, gb_, ub_, R, ffn_, hidden_, false);
     return q_->sync() * 1000.0;
   };
   gpu_ms();
   double gfull = 1e30;
   for (int r = 0; r < 3; ++r) gfull = std::min(gfull, gpu_ms());
+  double mix = 0;  // the next part's mixer matmuls (none when a chunk is one part)
+  if (C_ / R >= 2) {
+    double macs = 0;
+    for (const Lin* l : {&L.qkv, &L.z, &L.out, &L.q, &L.k, &L.v, &L.o}) macs += double(l->N) * double(l->K);
+    mix = gfull * macs / (3.0 * double(F) * double(H));
+  }
   const int scratch = int(layers_.size());
   int best = 0;
-  double best_t = gfull;  // no ANE
+  double best_t = gfull + mix;  // no ANE
   std::string why;
   // The share stops at 4096 channels: the worst of 5 prompts has next-token KL 6e-4 at 3072, 3.0e-3 at 5120 and 1.3e-2 at
   // 8192 against the GPU-only path (gate 3e-3), while the prefill time on M5 Pro is level from 3072 to 5120.
@@ -1172,16 +1191,21 @@ int Model::ane_calibrate(Layer& L) {
     }
     double a = 1e30;
     for (int r = 0; r < 4; ++r) {
-      ane_->start(scratch);
-      if (!ane_->wait()) {
+      const double ms = ane_->run(scratch);
+      if (ms < 0) {
         a = 1e30;
         break;
       }
-      if (r > 0) a = std::min(a, ane_->last_ms());
+      if (r > 0) a = std::min(a, ms);
     }
     ane_->drop_layer(scratch);
-    const double t = std::max(a, gfull * double(F - size_t(ne)) / double(F));
-    std::fprintf(stderr, "metal model: ANE trial %d channels: slice %.1f ms, GPU rest %.1f ms\n", ne, a, gfull * double(F - size_t(ne)) / double(F));
+    if (!ane_->ok()) {
+      std::fprintf(stderr, "metal model: Neural Engine split off: %s\n", ane_->reason().c_str());
+      return 0;
+    }
+    const double rest = gfull * double(F - size_t(ne)) / double(F) + mix;
+    const double t = std::max(a, rest);
+    std::fprintf(stderr, "metal model: ANE trial %d channels: slice %.1f ms, GPU beside it %.1f ms\n", ne, a, rest);
     if (t < best_t) {
       best_t = t;
       best = ne;
@@ -1257,28 +1281,23 @@ void Model::ane_prepare() {
                std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), double(vi.phys_footprint) / (1 << 30));
 }
 
-// The slice's channels through the GPU matmuls (a failed ANE evaluation); the leading channels are done already.
-void Model::ane_tail_gpu(Layer& L, int T) {
-  const uint32_t F = uint32_t(ffn_), ne = uint32_t(ane_ne_);
-  Lin g = L.gate, u = L.up, d = L.down;
-  g.N = u.N = ne;
-  g.dq_off += size_t(F - ne) * g.K * 2;
-  u.dq_off += size_t(F - ne) * u.K * 2;
-  d.K = ne;
-  d.ldw = L.down.K;
-  d.dq_off += size_t(F - ne) * 2;
-  const size_t co = size_t(F - ne) * 4;
-  gemv(g, xn_, gb_.at(co), T, hidden_, ffn_, false);
-  gemv(u, xn_, gb_.at(co), T, hidden_, ffn_, false, 2, false);
-  gemv(d, gb_.at(co), h_, T, ffn_, hidden_, true, 0, false);
+void Model::layer(size_t i, int T, int pos0, const Dump& dump) {
+  const bool fold = fold_ && T == 1 && !dump;  // decode: the GEMVs that read xn_ norm the residual row themselves
+  mixer(i, T, pos0, dump, fold);
+  ffn(i, T, 0, fold);
+  if (!feat_.empty() && feat_[i] >= 0) capture(T, pos0, i);
+  if (prof_) prof[2] += q_->sync();
+  if (dump) {
+    q_->sync();
+    dump("h" + std::to_string(i), h_, {T, hidden_});
+  }
 }
 
-void Model::layer(size_t i, int T, int pos0, const Dump& dump) {
-  id<MTLComputeCommandEncoder> e;
+// Layer i's input norm, attention or GDN with its residual add into h_, and the post-norm into xn_.
+void Model::mixer(size_t i, int T, int pos0, const Dump& dump, bool fold) {
   Layer& L = layers_[i];
   const bool inner = dump && (i == 0 || i == 3);
   const std::string tag = "l" + std::to_string(i) + ".";
-  const bool fold = fold_ && T == 1 && !dump;  // decode: the GEMVs that read xn_ norm the residual row themselves
   fold_in_ = fold && i > 0;  // the previous layer's down GEMV wrote fxw_ and fpart_
   if (!fold_in_) norm(h_, L.in_norm, View{}, xn_, T, hidden_, 1, hidden_, 0, hidden_, 0, 0, 1.0f, L.attn ? &L.q : &L.qkv, T);
   if (inner) {
@@ -1296,22 +1315,18 @@ void Model::layer(size_t i, int T, int pos0, const Dump& dump) {
     q_->sync();
     dump(tag + "post_norm", xn_, {T, hidden_});
   }
-  // The ANE takes the last ane_ne_ intermediate channels: the GPU matmuls see the leading ones (gate/up rows, down columns).
-  const bool ane = !dump && ane_layer(i, T);
+}
+
+// Layer i's feed-forward of xn_ added into h_, over the leading ffn_ - ne intermediate channels (gate and up rows,
+// down columns): the last ne are the Neural Engine's (0: all on the GPU).
+void Model::ffn(size_t i, int T, int ne, bool fold) {
+  id<MTLComputeCommandEncoder> e;
+  Layer& L = layers_[i];
   Lin gate = L.gate, up = L.up, down = L.down;
-  if (ane) {
-    gate.N = up.N = uint32_t(ffn_ - ane_ne_);
-    down.K = uint32_t(ffn_ - ane_ne_);
+  if (ne) {
+    gate.N = up.N = uint32_t(ffn_ - ne);
+    down.K = uint32_t(ffn_ - ne);
     down.ldw = L.down.K;
-    const uint32_t a[3] = {uint32_t(hidden_), uint32_t(T), uint32_t(C_)};
-    e = q_->encoder();
-    [e setComputePipelineState:q_->pipe("ane_in")];
-    bind(e, {xn_, ane_in_});
-    [e setBytes:a length:12 atIndex:2];
-    [q_->pre(e) dispatchThreads:MTLSizeMake(C_, hidden_, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
-    q_->sync();  // the ANE reads the surface: the input must be complete before it starts
-    if (ane_copy_) std::memcpy(ane_->in(), ane_in_.host<void>(), size_t(hidden_) * C_ * 2);
-    ane_->start(int(i));
   }
   gemv(gate, xn_, gb_, T, hidden_, ffn_, false);
   const bool h3 = xh_fuse_ && mm_fused(up, T) && mm_fused(down, T);
@@ -1334,28 +1349,48 @@ void Model::layer(size_t i, int T, int pos0, const Dump& dump) {
   if (fold) fold_out_ = i + 1 < layers_.size() ? layers_[i + 1].in_norm : final_norm_;
   gemv(down, gb_, h_, T, ffn_, hidden_, true, 0, false, h3 ? xh2_ : View{});
   fold_out_ = View{};
-  if (ane) {
-    q_->sync();
-    if (ane_->wait()) {
-      if (ane_copy_) std::memcpy(ane_out_.host<void>(), ane_->out(), size_t(hidden_) * C_ * 2);
-      const uint32_t a[3] = {uint32_t(hidden_), uint32_t(T), uint32_t(C_)};
-      e = q_->encoder();
-      [e setComputePipelineState:q_->pipe("ane_add")];
-      bind(e, {ane_out_, h_});
-      [e setBytes:a length:12 atIndex:2];
-      [q_->pre(e) dispatchThreads:MTLSizeMake(T, hidden_, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
-    } else {
-      std::fprintf(stderr, "metal model: the Neural Engine evaluation failed at layer %zu; the GPU takes the slice from here\n", i);
-      ane_tail_gpu(L, T);
-      ane_ne_ = 0;
-    }
-  }
-  if (!feat_.empty() && feat_[i] >= 0) capture(T, pos0, i);
-  if (prof_) prof[2] += q_->sync();
-  if (dump) {
-    q_->sync();
-    dump("h" + std::to_string(i), h_, {T, hidden_});
-  }
+}
+
+// The Neural Engine's half of layer i's feed-forward for the T rows of xn_ (ane_layer): xn_ goes channel-major into
+// its input surface, the GPU raises the shared event to the job's value there, and the job (queued here, before the
+// command is committed) starts on it. Returns the value the job raises the event to when its output is written.
+// Rule: a command buffer that binds the ANE's surfaces is committed at the signal, and the wait opens a new one, so
+// the GPU work beside a running job sits in command buffers that never bind them. Reason: on M2 Ultra the GPU lost
+// about one job's run per job while a command buffer in flight bound a surface the ANE was using (32K prefill 147.0 s
+// with one command buffer a layer, 122.9 s split; 122.8 s with no ANE job at all and the same GPU work).
+uint64_t Model::ane_send(size_t i, int T) {
+  const int R = ane_->rows();
+  const uint32_t a[3] = {uint32_t(hidden_), uint32_t(T), uint32_t(R)};
+  id<MTLComputeCommandEncoder> e = q_->encoder();
+  [e setComputePipelineState:q_->pipe("ane_in")];
+  bind(e, {xn_, ane_in_});
+  [e setBytes:a length:12 atIndex:2];
+  [q_->pre(e) dispatchThreads:MTLSizeMake(R, hidden_, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+  const uint64_t v = ane_->enqueue(int(i));
+  q_->signal_event((__bridge id<MTLSharedEvent>)ane_->event(), v);
+  q_->flush();
+  return v + 1;
+}
+
+// The GPU waits for the job's value, then adds its output into the T rows at h_ (in a new command buffer: ane_send).
+void Model::ane_recv(int T, uint64_t v) {
+  q_->flush();
+  q_->wait_event((__bridge id<MTLSharedEvent>)ane_->event(), v);
+  const uint32_t a[3] = {uint32_t(hidden_), uint32_t(T), uint32_t(ane_->rows())};
+  id<MTLComputeCommandEncoder> e = q_->encoder();
+  [e setComputePipelineState:q_->pipe("ane_add")];
+  bind(e, {ane_out_, h_});
+  [e setBytes:a length:12 atIndex:2];
+  [q_->pre(e) dispatchThreads:MTLSizeMake(T, hidden_, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+}
+
+// A pending job's output into its rows, and the rows' capture for the drafter (taken after the whole layer).
+void Model::ane_join(AneJob& j) {
+  if (!j.v) return;
+  h_ = j.h;
+  ane_recv(j.T, j.v);
+  if (!feat_.empty() && feat_[j.layer] >= 0) capture(j.T, j.s, j.layer);
+  j = {};
 }
 
 void Model::forward(const uint32_t* ids, int T, int pos0, bool all_logits, const Dump& dump) {
@@ -1501,7 +1536,9 @@ void Model::prefill(const uint32_t* ids, int P) {
   if (tail) cs.pop_back();
   cs.push_back(Pm);
   const int nc = int(cs.size()) - 1;
-  if (!layer_major_ || nc == 1 || wdq_.empty()) {
+  // One chunk goes layer-major only for the Neural Engine split: as two parts its feed-forward halves overlap the
+  // GPU's (ane_parts); else the per-chunk forward is the same sums with fewer commands.
+  if (!layer_major_ || wdq_.empty() || (nc == 1 && ane_parts(cs[1] - cs[0]) < 2)) {
     for (int c = 0; c < nc; ++c) forward(ids + cs[size_t(c)], cs[size_t(c) + 1] - cs[size_t(c)], cs[size_t(c)], false);
     if (tail) forward(ids + Pm, P - Pm, Pm, false);
     return;
@@ -1517,6 +1554,8 @@ void Model::prefill(const uint32_t* ids, int P) {
   const size_t row = size_t(hidden_) * 4, hb = (size_t(win - 1) * C_ + size_t(pad64(Ct_))) * row;
   if (hall_.empty() || [hall_.buf length] < hb) hall_ = q_->alloc(hb);
   const View h0 = h_;
+  AneJob pend;
+  id<MTLCommandBuffer> prev = nil;
   cap_lo_ = std::max(0, Pm - cap_rows_);  // the drafter's context: the prompt's last rows only
   cap_hi_ = Pm;
   int c0 = 0;
@@ -1546,12 +1585,56 @@ void Model::prefill(const uint32_t* ids, int P) {
           off += size_t(l->N) * l->K * 2;
         }
       pm_sync(e, 0);
+      // A chunk runs as ane_parts(T) parts. A part's Neural Engine job is joined after the next part's mixer (the
+      // next layer's first, for a layer's last part): the mixer of rows never reads the feed-forward output of later
+      // rows of its layer, so the ANE's slice runs beside the GPU's rest and that mixer (1.9 ms of GPU per layer
+      // hidden at 2048 rows on M5 Max). Rows whose own pending output the mixer reads join first.
       for (int c = c0; c < c1; ++c) {
-        h_ = hall_.at((size_t(cs[size_t(c)]) - r0) * row);
-        layer(i, cs[size_t(c) + 1] - cs[size_t(c)], cs[size_t(c)], nullptr);
+        const int T = cs[size_t(c) + 1] - cs[size_t(c)], n = ane_parts(T);
+        for (int k = 0; k < n; ++k) {
+          const int s = cs[size_t(c)] + T * k / n, t = T * (k + 1) / n - T * k / n;
+          const View hv = hall_.at((size_t(s) - r0) * row);
+          if (pend.v && pend.s == s) ane_join(pend);
+          // a one-row chunk (the window's last) folds its norms into the GEMVs as layer() does
+          const bool fold = fold_ && t == 1;
+          h_ = hv;
+          mixer(i, t, s, nullptr, fold);
+          ane_join(pend);
+          h_ = hv;
+          if (ane_layer(i, t)) {
+            pend = {i, hv, s, t, ane_send(i, t)};
+            ffn(i, t, ane_ne_, false);
+          } else {
+            ffn(i, t, 0, fold);
+            if (!feat_.empty() && feat_[i] >= 0) capture(t, s, i);
+          }
+          if (prof_) prof[2] += q_->sync();
+        }
       }
       for (Lin* l : lins(L)) l->dq_ready = false;
-      q_->sync();  // one command buffer a layer
+      // A layer's command buffers are committed without a wait (split at every ANE signal and wait: ane_send); the CPU
+      // encodes the next layer while the GPU runs this one and waits only for the one before (two layers in flight: at
+      // most 64 ANE jobs queued at 16 chunks).
+      q_->flush();
+      id<MTLCommandBuffer> cur = q_->flushed.empty() ? nil : q_->flushed.back();
+      if (prev) q_->wait_for(prev);
+      prev = cur;
+      if (ane_ && ane_ne_ > 0 && !ane_->ok()) break;
+    }
+    ane_join(pend);  // hall_ takes the next window's rows
+    q_->sync();
+    prev = nil;
+    if (ane_ && ane_stats_) std::fprintf(stderr, "metal model: Neural Engine window of %d chunks: %s\n", c1 - c0, ane_->stats().c_str());
+    if (ane_ && ane_ne_ > 0 && !ane_->ok(true)) {
+      // The split retired: what the GPU computed with its output is void. The prompt runs again on the GPU alone.
+      std::fprintf(stderr, "metal model: prefill of %d tokens runs again on the GPU alone: %s\n", P, ane_->reason().c_str());
+      ane_ne_ = 0;
+      for (Layer& L : layers_)
+        for (Lin* l : lins(L)) l->dq_ready = false;
+      h_ = h0;
+      reset();
+      prefill(ids, P);
+      return;
     }
   }
   c0 -= win;  // the last window: it holds row P - 1

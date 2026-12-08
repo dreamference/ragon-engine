@@ -356,7 +356,7 @@ class Model {
   // rest. On by default because 39 SWE-bench tasks solved 28 with it against 25-27 without (M5 Max, 3584 channels).
   int ane_mode_ = 1;  // 0 off, 1 on, 2 on with the compile forced to fail
   int ane_ne_ = 0;    // channels on the ANE (0: not set up, or given up for good)
-  bool ane_copy_ = false;  // the GPU buffers are copies of the ANE surfaces
+  bool ane_stats_ = false;  // RAGON_METAL_ANE_STATS: the jobs' wait and run times per layer-major window
   std::unique_ptr<ane::Ffn> ane_;
   View ane_in_, ane_out_;
   void ane_setup();                       // at load (ane_prepare): open the client and pick the share
@@ -365,7 +365,18 @@ class Model {
   int ane_calibrate(Layer& L);            // the share: trial slices against the GPU's FFN time, kept on disk per machine
   void ane_build(size_t i, Layer& L);     // layer i's int8 slice from the dequantized half weights in wlay_
   bool ane_layer(size_t i, int T) const;  // layer i's chunk of T rows takes the split
-  void ane_tail_gpu(Layer& L, int T);     // the slice on the GPU after an ANE failure
+  int ane_parts(int T) const;             // the parts a layer-major chunk of T rows runs as
+  uint64_t ane_send(size_t i, int T);     // queue layer i's slice of xn_; the event value its output is ready at
+  void ane_recv(int T, uint64_t v);       // wait for v and add the slice's output into h_
+  struct AneJob {                         // a slice queued and not yet added: its layer, rows and ready value
+    size_t layer = 0;
+    View h;
+    int s = 0, T = 0;
+    uint64_t v = 0;
+  };
+  void ane_join(AneJob& j);               // add a pending slice into its rows (and capture them); clears j
+  void mixer(size_t i, int T, int pos0, const Dump& dump, bool fold);  // layer i up to the post-norm in xn_
+  void ffn(size_t i, int T, int ne, bool fold);  // layer i's feed-forward without its last ne channels
 };
 
 }  // namespace ragon::metal

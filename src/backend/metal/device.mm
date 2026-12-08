@@ -115,6 +115,20 @@ void Queue::copy(View src, View dst, size_t bytes) {
   [b endEncoding];
 }
 
+void Queue::signal_event(id<MTLSharedEvent> event, uint64_t v) {
+  if (enc) [enc endEncoding];
+  enc = nil;
+  if (!cb) cb = [q commandBuffer];
+  [cb encodeSignalEvent:event value:v];
+}
+
+void Queue::wait_event(id<MTLSharedEvent> event, uint64_t v) {
+  if (enc) [enc endEncoding];
+  enc = nil;
+  if (!cb) cb = [q commandBuffer];
+  [cb encodeWaitForEvent:event value:v];
+}
+
 double Queue::sync() {
   if (enc) [enc endEncoding];
   enc = nil;

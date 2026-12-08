@@ -69,6 +69,10 @@ struct Queue {
   // Ends the encoder, commits and waits; returns the GPU time of the buffer in seconds (with flushed buffers before
   // it: from the first one's start to the last one's end).
   double sync();
+  // End the open encoder and encode, between the encoders, a signal of event to v once the work encoded before has
+  // completed, or a wait for event to reach v before the work encoded after starts (the Neural Engine hand-off).
+  void signal_event(id<MTLSharedEvent> event, uint64_t v);
+  void wait_event(id<MTLSharedEvent> event, uint64_t v);
   // Encodes a GPU copy of bytes from src to dst into the current command buffer (a blit pass between the compute
   // encoders, ordered with them; multiples of 4 bytes). Nothing runs before the next flush() or sync().
   void copy(View src, View dst, size_t bytes);
