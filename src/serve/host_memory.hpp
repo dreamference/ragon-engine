@@ -129,17 +129,23 @@ inline constexpr int kMetalSmallMacContexts[] = {196608, 131072, 65536, 32768};
 // contexts, or the one --max-context asked for) whose plan fits with start_reserve_mb kept free; when none does it
 // starts anyway with the last and returns a warning (owner ruling 12-08: a 32 GB Mac starts with a clear warning, not
 // a refusal; requests are still refused while less than the reserve is available). Returns the context (p sized for
-// it), or 0 when even that plan is above the Mac's physical memory (`warning` then says why it cannot start).
+// it), or 0 when even that plan is above the Mac's physical memory or above what is available now, or available memory
+// cannot be read (`warning` then says why it cannot start). Only a start without --sessions comes here, and it takes
+// the reserve it is given (an explicit --host-reserve-mb included) as what should stay free.
 inline int metal_small_mac_plan(MemoryPlan& p, uint64_t memsize, long avail_mb, long start_reserve_mb,
                                 const std::vector<int>& contexts, const std::function<size_t(int)>& per_session,
                                 std::string& warning) {
   warning.clear();
   if (!memsize || contexts.empty()) return 0;
+  if (avail_mb < 0) {
+    warning = "could not read macOS available memory to size the Metal plan";
+    return 0;
+  }
   p.session_count = 1;
   int ctx = 0;
   for (const int c : contexts) {
     ctx = c, p.per_session = per_session(c), p.sessions = p.per_session;
-    if (avail_mb >= 0 && refuse_start(p, avail_mb, start_reserve_mb, "host memory", true).empty()) break;
+    if (refuse_start(p, avail_mb, start_reserve_mb, "host memory", true).empty()) break;
   }
   const long plan_mb = long(p.total() >> 20) + bool(p.total() & 0xfffff);
   const long gib = long(memsize >> 30);
@@ -150,7 +156,13 @@ inline int metal_small_mac_plan(MemoryPlan& p, uint64_t memsize, long avail_mb, 
     warning = o.str();
     return 0;
   }
-  if (avail_mb >= 0 && plan_mb + start_reserve_mb <= avail_mb) return ctx;
+  if (plan_mb > avail_mb) {  // the plan itself does not fit what is free: starting would swap, not warn
+    o << "one session of " << ctx << " tokens needs " << plan_mb << " MB and only " << avail_mb
+      << " MB is available; close applications and start again";
+    warning = o.str();
+    return 0;
+  }
+  if (plan_mb + start_reserve_mb <= avail_mb) return ctx;
   o << "WARNING: this " << gib << " GB Mac is below the 64 GB Ragon's model is sized for; started anyway with 1 session x "
     << ctx << " tokens (plan " << plan_mb << " MB, " << avail_mb << " MB available, "
     << start_reserve_mb << " MB should stay free): macOS may swap, and requests are refused (503 host_memory_low) "

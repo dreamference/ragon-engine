@@ -305,6 +305,12 @@ int main() {
     check(start(32, {31129}, 0, ctx, true, warning, k).empty() && ctx == 65536 &&
               warning.find("1 session x 65536 tokens (plan 28788 MB") != std::string::npos,
           "32 GiB: an asked-for context that fits the Mac starts, with the warning");
+    Fake m, n;
+    ctx = 0;
+    const auto busy = start(32, {20000}, 0, ctx, false, warning, m);
+    check(busy.find("needs 26740 MB and only 20000 MB is available") != std::string::npos && warning.empty(),
+          "32 GiB with applications holding memory: refused, the plan itself does not fit what is free");
+    check(!start(32, {-1}, 0, ctx, false, warning, n).empty(), "32 GiB, unreadable memory: refused");
   }
   {  // 36 and 48 GB (idle at level 95): the largest release context that fits with the reserve, no warning
     Fake f, g;
