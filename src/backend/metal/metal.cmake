@@ -91,6 +91,9 @@ add_test(NAME metal_projection COMMAND ragon-metal-projection-tests)
 add_executable(ragon-spec-tests tests/spec_tests.cpp)
 target_link_libraries(ragon-spec-tests PRIVATE ragon_metal ragon_api_host)
 add_test(NAME spec COMMAND ragon-spec-tests)
+add_executable(ragon-choices-tests tests/choices_tests.cpp)  # host only: choice seeds, logprobs shapes, usage over n
+target_link_libraries(ragon-choices-tests PRIVATE ragon_api_host)
+add_test(NAME choices COMMAND ragon-choices-tests)
 # Neural Engine slice: the plan (int8 weights, blob, MIL text) is plain C++ and tested without an ANE or a model.
 add_executable(ragon-metal-ane-plan-tests tests/metal_ane_plan_tests.cpp)
 target_include_directories(ragon-metal-ane-plan-tests PRIVATE src)
