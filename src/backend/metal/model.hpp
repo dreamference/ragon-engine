@@ -357,6 +357,7 @@ class Model {
   View cap_, dctx_, dres_, dh_, dh2_, dcoef_, dq_, dk_, dv_, dattn_, dg_, du_, dout_, dunary_, dcand_, dhp_, dscores_,
       dids_, vout_;
   bool verify_ = false;
+  bool fp8_tc_ = false;  // RAGON_METAL_FP8_VERIFY_TC=1: FP8 verify rows on gemv_tc (model.mm, off until its quality night)
   int vmax_ = kVerifyRows;              // verify rows the saved GDN inputs hold
   std::vector<View> vpre_, vg_, vbeta_;  // per GDN layer: the verify rows' conv input, g and beta
 

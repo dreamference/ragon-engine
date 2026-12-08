@@ -1052,6 +1052,12 @@ kernel void gemv_tc(device half* xh [[buffer(0)]], device const uchar* w [[buffe
 #pragma unroll
     for (uint ni = 0; ni < NI; ++ni) {
       const uint n = wn[ni];
+      if (F == 2) {  // FP8: the lane's 16 k are 16 bytes, exact in a half; the per-tensor scale is a.scale
+        const uint4 q8 = *(device const uint4*)(w + (ulong)n * a.K + k0 + 16 * c);
+#pragma unroll
+        for (uint b = 0; b < 16; ++b) v[ni][b] = half(e4m3((q8[b >> 2] >> (8 * (b & 3u))) & 0xFFu));
+        continue;
+      }
       const uint2 q = *(device const uint2*)(w + (ulong)n * (a.K / 2) + k0 / 2 + 8 * c);
       if (F == 0) {
         const float s = e4m3(sc[(ulong)n * (a.K / 16) + k0 / 16 + c]) * kFp4Unscale;
@@ -1109,6 +1115,7 @@ GEMV_TC_INST("gemv_tc_nvfp4", 0, 0)
 GEMV_TC_INST("gemv_tc_q4", 1, 0)
 GEMV_TC_INST("gemv_tcg_nvfp4", 0, 1)
 GEMV_TC_INST("gemv_tcg_q4", 1, 1)
+GEMV_TC_INST("gemv_tc_fp8", 2, 0)  // x in NVFP4's layout; only the verify switch in model.mm uses it
 
 // NVFP4 [N][K] -> half [N][K] (without the global scale): one thread per 32 values.
 kernel void dq_nvfp4(device const uchar* w [[buffer(0)]], device const uchar* sc [[buffer(1)]],
