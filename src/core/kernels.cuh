@@ -493,7 +493,7 @@ size_t topk_scratch_floats(int rows, int K);
 void topk_rows(const float* x, int rows, int V, int K, float* scratch, float* vals, int* ids, gpu::Stream s);
 // The same under a token mask per row (structured output): mask [rows][words] int32, bit id%32 of word id/32 set
 // when id is allowed. Disallowed ids count as -inf: they never appear. A row allowing m < K ids ends in K - m empty
-// entries (-FLT_MAX, 0x7fffffff).
+// entries (-FLT_MAX, 0x7fffffff). The mask may be device memory or page-locked host memory (read in place).
 void topk_rows_masked(const float* x, int rows, int V, int K, const int32_t* mask, int words, float* scratch,
                       float* vals, int* ids, gpu::Stream s);
 

@@ -957,10 +957,11 @@ class Engine {
     int lora_slot[kernels::kMaxSeqs];          // the step's sequences' adapter slots (-1: the base), for lora_seq_dev_
   };
   StepPinned* pin_ = nullptr;
-  // Structured output: page-locked mask rows for a verify [kMaxStreamRows][mask_words_] (a graph's memcpy node reads
-  // them), their device copy, and one row for the host draws. Allocated by the first set_constraint, kept after.
+  // Structured output: page-locked mask rows for a verify [kMaxStreamRows][mask_words_], and one row for the host
+  // draws. Allocated by the first set_constraint, kept after. The masked top-K reads mask_pin_ in place, with no copy:
+  // a copy of the rows (~400 KB a step) went to a DMA engine, which on HIP queued it behind a prefill chunk running on
+  // the side stream, so a constrained decode step waited for the whole chunk (about 1.4 s instead of 0.45 s).
   int32_t* mask_pin_ = nullptr;
-  int32_t* mask_dev_ = nullptr;
   int mask_words_ = 0;
   std::vector<int32_t> mask_host_;
 

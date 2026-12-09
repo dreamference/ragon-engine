@@ -28,11 +28,15 @@
 #define GPU_H2D hipMemcpyHostToDevice
 #define GPU_D2H hipMemcpyDeviceToHost
 #define GPU_PROP hipDeviceProp_t
+#define GPU_HOST_ALLOC(p, n) hipHostMalloc(p, n, hipHostMallocDefault)
+#define GPU_HOST_FREE hipHostFree
 #else
 #define GPU(name) cuda##name
 #define GPU_H2D cudaMemcpyHostToDevice
 #define GPU_D2H cudaMemcpyDeviceToHost
 #define GPU_PROP cudaDeviceProp
+#define GPU_HOST_ALLOC(p, n) cudaHostAlloc(p, n, cudaHostAllocDefault)
+#define GPU_HOST_FREE cudaFreeHost
 #endif
 
 namespace {
@@ -182,6 +186,65 @@ bool run_masked() {
   return ok;
 }
 
+// The engine's path: masks in page-locked host memory read in place by a captured graph, the host rewriting them
+// between replays (as each step writes its rows). Each replay must equal the eager call on a device copy of the same
+// masks, bit for bit, so a stale or partial read shows. Not hashed: the recorded outputs stay run_masked's.
+bool run_masked_pinned() {
+  const int rows = 4, W = (V + 31) / 32, K = 16;
+  const auto x = coarse_rows(21, rows);
+  float* dx = upload(x);
+  int32_t* pm = nullptr;
+  CK(GPU_HOST_ALLOC(reinterpret_cast<void**>(&pm), size_t(rows) * W * sizeof(int32_t)));
+  float *scratch, *vals, *vals_ref;
+  int *ids, *ids_ref;
+  CK(GPU(Malloc)(reinterpret_cast<void**>(&scratch), ragon::kernels::topk_scratch_floats(rows, K) * sizeof(float)));
+  CK(GPU(Malloc)(reinterpret_cast<void**>(&vals), size_t(rows) * K * sizeof(float)));
+  CK(GPU(Malloc)(reinterpret_cast<void**>(&ids), size_t(rows) * K * sizeof(int)));
+  CK(GPU(Malloc)(reinterpret_cast<void**>(&vals_ref), size_t(rows) * K * sizeof(float)));
+  CK(GPU(Malloc)(reinterpret_cast<void**>(&ids_ref), size_t(rows) * K * sizeof(int)));
+  GPU(Stream_t) st;
+  CK(GPU(StreamCreateWithFlags)(&st, GPU(StreamNonBlocking)));
+  GPU(Graph_t) graph;
+  GPU(GraphExec_t) exec;
+  CK(GPU(StreamBeginCapture)(st, GPU(StreamCaptureModeThreadLocal)));
+  ragon::kernels::topk_rows_masked(dx, rows, V, K, pm, W, scratch, vals, ids, st);
+  CK(GPU(StreamEndCapture)(st, &graph));
+  CK(GPU(GraphInstantiateWithFlags)(&exec, graph, 0));
+  std::mt19937 rng(22);
+  bool ok = true;
+  for (int round = 0; round < 6; ++round) {  // a new mask set each replay: sparse, one id, and every id allowed
+    std::vector<int32_t> mask(size_t(rows) * W, 0);
+    for (int r = 0; r < rows; ++r) {
+      int32_t* m = mask.data() + size_t(r) * W;
+      const int n = round % 3 == 2 && r == 0 ? -1 : 1 + int(rng() % 200u) * (r + round);
+      if (n < 0) std::fill(m, m + W, -1);
+      for (int i = 0; i < n; ++i) {
+        const int id = int(rng() % uint32_t(V));
+        m[id >> 5] |= int32_t(1u << (id & 31));
+      }
+    }
+    std::copy(mask.begin(), mask.end(), pm);
+    CK(GPU(GraphLaunch)(exec, st));
+    CK(GPU(StreamSynchronize)(st));
+    int32_t* dm = upload(mask);
+    ragon::kernels::topk_rows_masked(dx, rows, V, K, dm, W, scratch, vals_ref, ids_ref, nullptr);
+    const auto gv = download(vals, size_t(rows) * K), rv = download(vals_ref, size_t(rows) * K);
+    const auto gi = download(ids, size_t(rows) * K), ri = download(ids_ref, size_t(rows) * K);
+    bool good = gi == ri;
+    for (size_t i = 0; i < gv.size(); ++i) good &= bits(gv[i]) == bits(rv[i]);
+    std::printf("masked pinned replay %d %s\n", round, good ? "ok" : "FAIL");
+    ok &= good;
+    CK(GPU(Free)(dm));
+  }
+  CK(GPU(GraphExecDestroy)(exec));
+  CK(GPU(GraphDestroy)(graph));
+  CK(GPU(StreamDestroy)(st));
+  CK(GPU_HOST_FREE(pm));
+  CK(GPU(Free)(scratch)); CK(GPU(Free)(vals)); CK(GPU(Free)(ids)); CK(GPU(Free)(vals_ref)); CK(GPU(Free)(ids_ref));
+  CK(GPU(Free)(dx));
+  return ok;
+}
+
 // Coarse rows salted with +inf, -0 and +0 (equal, the lower id first) and subnormals (no flush to zero allowed).
 std::vector<float> special_rows() {
   auto x = coarse_rows(13, 2);
@@ -245,6 +308,7 @@ int main(int argc, char** argv) {
 
   bool ok = run_plain("plain", coarse_rows(5, 5), 5);
   ok &= run_masked();
+  ok &= run_masked_pinned();
   ok &= run_plain("special", special_rows(), 2);
 
   const uint64_t h = fnv1a(g_out);

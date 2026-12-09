@@ -1101,11 +1101,8 @@ void Engine::verify_launch(int V, int K, bool tree, bool masked) {
     throw;
   }
   tree_ = nullptr;
-  if (masked) {  // structured output: each row's mask (plan_walk wrote mask_pin_'s first V rows)
-    check(gpu::memcpy_async(mask_dev_, mask_pin_, size_t(V) * mask_words_ * sizeof(int32_t), gpu::kH2D,
-                          stream_),
-          "masks");
-    kernels::topk_rows_masked(logits_dev_, V, c.vocab, K, mask_dev_, mask_words_, topk_scratch_, vals_dev_,
+  if (masked) {  // structured output: each row's mask (plan_walk wrote mask_pin_'s first V rows), read in place
+    kernels::topk_rows_masked(logits_dev_, V, c.vocab, K, mask_pin_, mask_words_, topk_scratch_, vals_dev_,
                               ids_out_dev_, stream_);
   } else {
     kernels::topk_rows(logits_dev_, V, c.vocab, K, topk_scratch_, vals_dev_, ids_out_dev_, stream_);
@@ -1605,12 +1602,8 @@ void Engine::verify_batch_launch(std::span<StepPlan> plans, int V) {
     const StepPlan& last = plans[i + sp.topk_run - 1];
     const int rows = last.row0 + last.V - sp.row0;
     const size_t at = sp.topk_at, n = size_t(rows) * sp.K;
-    if (sp.masked) {
-      int32_t* dev = mask_dev_ + size_t(sp.row0) * mask_words_;
-      check(gpu::memcpy_async(dev, sp.mask, size_t(sp.V) * mask_words_ * sizeof(int32_t), gpu::kH2D,
-                            stream_),
-            "masks");
-      kernels::topk_rows_masked(logits_dev_ + size_t(sp.row0) * c.vocab, sp.V, c.vocab, sp.K, dev, mask_words_,
+    if (sp.masked) {  // its masks read in place from the page-locked rows (verify_launch says why)
+      kernels::topk_rows_masked(logits_dev_ + size_t(sp.row0) * c.vocab, sp.V, c.vocab, sp.K, sp.mask, mask_words_,
                                 topk_scratch_, vals_dev_ + at, ids_out_dev_ + at, stream_);
     } else {
       kernels::topk_rows(logits_dev_ + size_t(sp.row0) * c.vocab, rows, c.vocab, sp.K, topk_scratch_, vals_dev_ + at,
