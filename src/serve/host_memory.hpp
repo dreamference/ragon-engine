@@ -98,14 +98,17 @@ inline std::string refuse_start(const MemoryPlan& p, long avail_mb, long reserve
   return o.str();
 }
 
-// Release context on entry Macs, 262,144 tokens a session from 128 GB (metal_tier_sessions plans the slots).
+// Release context a session: 262,144 tokens from 128 GB, 131,072 on an entry Mac (64 up to 96 GB: two conversations,
+// owner ruling 12-08), 196,608 otherwise (metal_tier_sessions plans the slots).
 inline constexpr uint64_t kFullMetalTier = uint64_t{128} << 30;
 inline int metal_default_context(uint64_t memsize) {
-  return memsize >= kFullMetalTier ? 262144 : 196608;
+  return memsize >= kFullMetalTier                                              ? 262144
+         : memsize >= (uint64_t{64} << 30) && memsize < (uint64_t{96} << 30) ? 131072
+                                                                                : 196608;
 }
 
-// An entry Mac, 64 up to 96 GB: one session at 196,608 tokens leaves it no slack, so it locks every snapshot at start
-// (Model::slots_init) and keeps at least 16,384 MB for requests.
+// An entry Mac, 64 up to 96 GB: two sessions at 131,072 tokens leave it little slack (2,983 MB at an M5 Pro's idle), so
+// it locks every snapshot at start (Model::slots_init) and keeps at least 16,384 MB for requests.
 inline bool metal_entry_tier(uint64_t memsize) {
   return memsize >= (uint64_t{64} << 30) && memsize < (uint64_t{96} << 30);
 }
@@ -171,16 +174,17 @@ inline int metal_small_mac_plan(MemoryPlan& p, uint64_t memsize, long avail_mb, 
   return ctx;
 }
 
-// The sessions a default start plans on a Mac of `memsize`: four from 128 GB, two from 96 GB, one below.
+// The sessions a default start plans on a Mac of `memsize`: four from 128 GB, two from 64 GB, one below.
 inline int metal_tier_sessions(uint64_t memsize) {
-  return memsize >= kFullMetalTier ? 4 : memsize >= (uint64_t{96} << 30) ? 2 : 1;
+  return memsize >= kFullMetalTier ? 4 : memsize >= (uint64_t{64} << 30) ? 2 : 1;
 }
 
 // A zero requested count selects the tier default and, on every tier, drops sessions (never context) until the plan
 // and its reserve fit the available memory: an idle 128 GB M5 Max reads 124,518 MB (macOS level 95), 6,236 MB more
 // than four 262,144-token sessions with 24,576 MB kept free need, and starts four; with applications holding ~6 GB
-// more it starts three. An explicit count is kept or refused;
-// --host-reserve-mb sets its own headroom (including 0 to disable).
+// more it starts three. An explicit count (--sessions N) drops the same way (owner ruling 12-09: shrink and say so, no
+// refusal; metal_sessions_note); a start is refused only when one session does not fit. --host-reserve-mb sets its own
+// headroom (with --sessions, 0 disables the check).
 inline std::string metal_session_plan(MemoryPlan& p, uint64_t memsize, long avail_mb, int requested,
                                       long start_reserve_mb) {
   if (!memsize || avail_mb < 0) return "could not read macOS physical or available memory to size the Metal plan";
@@ -189,7 +193,7 @@ inline std::string metal_session_plan(MemoryPlan& p, uint64_t memsize, long avai
     p.sessions = size_t(p.session_count) * p.per_session;
     if (requested && start_reserve_mb == 0) return "";
     const auto why = refuse_start(p, avail_mb, start_reserve_mb, "host memory", true);
-    if (why.empty() || requested || p.session_count == 1) return why;
+    if (why.empty() || p.session_count == 1) return why;
     --p.session_count;
   }
 }
@@ -201,17 +205,21 @@ inline long metal_need_mb(const MemoryPlan& p, int sessions, long start_reserve_
   return long(q.total() >> 20) + bool(q.total() & 0xfffff) + start_reserve_mb;
 }
 
-// What a default start that dropped sessions says in its log and on /model_info; empty when it has its tier's count
-// or the count was asked for.
+// What a start that dropped sessions says in its log, on /model_info and (as the two counts) in /metrics; empty when
+// it has the full count, its tier's or the one asked for.
 inline std::string metal_sessions_note(const MemoryPlan& p, uint64_t memsize, long avail_mb, int requested,
                                        long start_reserve_mb) {
-  const int tier = metal_tier_sessions(memsize);
-  if (requested || p.session_count >= tier) return "";
+  const int want = requested ? requested : metal_tier_sessions(memsize);
+  if (p.session_count >= want) return "";
   std::ostringstream o;
-  o << "started with " << p.session_count << " of the " << tier << " sessions a " << (memsize >> 30)
-    << " GB Mac plans: " << avail_mb << " MB available, " << tier << " sessions need "
-    << metal_need_mb(p, tier, start_reserve_mb) << " MB (" << start_reserve_mb
-    << " MB of it kept free); close applications and restart ragon-serve for all " << tier;
+  o << "started with " << p.session_count << " of the " << want;
+  if (requested)
+    o << " sessions asked for (--sessions " << requested << ")";
+  else
+    o << " sessions a " << (memsize >> 30) << " GB Mac plans";
+  o << ": " << avail_mb << " MB available, " << want << " sessions need " << metal_need_mb(p, want, start_reserve_mb)
+    << " MB (" << start_reserve_mb << " MB of it kept free); close applications and restart ragon-serve for all "
+    << want;
   return o.str();
 }
 
@@ -236,8 +244,8 @@ inline constexpr long kMetalSettleSeconds = 5;
 // for) does not fit now but fits the Mac's physical memory re-reads available memory once a second for at most wait_s
 // seconds and starts with the full count once two readings in a row fit it: macOS returns a stopped server's locked
 // pages over about a minute (128 GB M2 Ultra: 39,321 MB available seconds after a 4 x 262,144 server stopped,
-// 128,450 MB a minute later), so an update or a supervisor restart would otherwise be refused or, for a default
-// start, come up with fewer sessions. A default start takes fewer sessions once the reading has not risen for
+// 128,450 MB a minute later), so an update or a supervisor restart would otherwise be refused or
+// come up with fewer sessions. A start takes fewer sessions than its full count once the reading has not risen for
 // kMetalSettleSeconds readings and they fit; at once when wait_s is 0. A plan above physical memory, unreadable
 // memory or wait_s 0 is decided at once. At the bound a plan that fits the last reading starts; else the reason
 // ends "(after waiting N s)". avail_mb is left at the last reading.

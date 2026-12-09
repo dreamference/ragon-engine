@@ -90,8 +90,8 @@ memory back within 1,024 MB of the floor, and frees everything when signalled or
 ## The Mac (Metal)
 
 `bench/gate/gate.sh --platform mac --build DIR --models DIR --out RUNDIR` with the profile `bench/gate/mac.json`: the
-128 GB recipe the Mac node starts (`--max-context 262144 --chunk 2048` and no `--sessions`: the tier's four sessions, fewer when
-macOS reports less than they need with the 24,576 MB request reserve kept free, four on an idle M5 Max; the drafter and its sparse
+128 GB recipe the Mac node starts (`--max-context 262144 --sessions 4 --chunk 2048`: four sessions, fewer, said in the log and
+on `/model_info`, when macOS reports less than they need with the 24,576 MB request reserve kept free; the drafter and its sparse
 head), the model directories under `--models` by their `local` names (the Mac boxes keep no Hugging Face cache).
 Unified memory has no MemAvailable and no PSI; `bench/gate/hostmem.py` and ragon-serve's reader use one definition:
 
@@ -107,7 +107,8 @@ The floor and the stop rule are the GB10's, read the macOS way, and fixed before
 for 5 s, or when swap in use grows by more than 2,048 MB. The Metal server locks its buffers and in-place weights
 (mlock): unlocked, macOS hands the slot pages a conversation has not reached yet to other processes. The ballast locks its pages (on macOS a locked page is
 wired, as Metal's buffers are while the GPU runs) and fills them with a random pattern, which the compressor cannot
-shrink. P1's cases are a host reserve no machine has and 16 sessions of 262,144 tokens (16 x 16.2 GiB). P2 refuses
+shrink. P1's cases are a host reserve no machine has and one session of 2,097,152 tokens, more than the Mac has (a larger
+`--sessions` is not refused on a Mac: it starts with the sessions that fit). P2 refuses
 below 24,576 MB (ragon-serve's Metal default) with a ballast target of 22,528 MB, not the GB10's 12,288 and 10,240:
 macOS defends ~15 % of memory by swapping, and with the server's ~95 GB locked on 128 GB a ballast aiming at 10 GB
 swapped 58,888 pages and stalled at 19.7 GB, while at 22-23.6 GB it swapped 404 pages in 300 s. P3 keeps the GB10's 8

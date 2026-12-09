@@ -723,7 +723,8 @@ class MacMemory(unittest.TestCase):
     def test_mac_profile_is_production_recipe(self):
         pr = json.load(open(os.path.join(HERE, "mac.json")))
         a = pr["serve_args"]
-        self.assertNotIn("--sessions", a)  # the Mac's default start: its tier's four, fewer when memory is short
+        self.assertEqual(a[a.index("--sessions") + 1], "4")  # fewer when memory is short (said), never refused
+        self.assertEqual(pr["p1_cases"]["pool-larger-than-host"]["--sessions"], "1")  # more would shrink, not refuse
         self.assertEqual(a[a.index("--max-context") + 1], "262144")
         self.assertEqual(b.check_target(pr["p2"]["target_mb"]), None)
         self.assertGreater(int(pr["p2"]["server_flags"]["--admit-reserve-mb"]), pr["p2"]["target_mb"])

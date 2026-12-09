@@ -9,10 +9,10 @@
                  "local": "dflash2-scalesearch/sparse-head"},
  "served_model_name": "RadixArk/Qwen3.8-27B-NVFP4",
  "loading_marker": "^metal(:| model| drafter)",
- "serve_args": ["--max-context", "262144", "--chunk", "2048"],
+ "serve_args": ["--max-context", "262144", "--sessions", "4", "--chunk", "2048"],
  "p1_cases": {
   "host-reserve": {"--host-reserve-mb": "10000000"},
-  "pool-larger-than-host": {"--max-context": "262144", "--sessions": "16"}
+  "pool-larger-than-host": {"--max-context": "2097152", "--sessions": "1"}
  },
  "p2": {"server_flags": {"--admit-reserve-mb": "24576"}, "target_mb": 22528, "streams": 8, "ballast_after_s": 60},
  "p3": {"server_flags": {"--sessions": "8", "--max-context": "131072"}, "streams": 16, "warm": true}
