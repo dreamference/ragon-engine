@@ -3217,10 +3217,11 @@ void Engine::set_constraint(int i, std::shared_ptr<TokenConstraint> c, int arm_t
       throw std::runtime_error("set_constraint: the constraint's mask is shorter than the vocabulary");
     if (!mask_pin_) {  // once, between steps (never inside a capture); kept for the engine's lifetime
       // A batch's walks may write a block past kMaxStreamRows before its row count is checked (plan_mask_rows).
+      // Page-locked memory is mapped for the device under unified addressing (both backends), so the masked top-K
+      // takes this pointer as it is; the host writes a step's rows only after the previous verify has synchronized.
       const size_t rows = size_t(kernels::kMaxStreamRows) + kernels::kMaxSeqRows;
       check(gpu::host_alloc(reinterpret_cast<void**>(&mask_pin_), rows * words * sizeof(int32_t), gpu::kHostAllocDefault),
             "mask rows");
-      mask_dev_ = reinterpret_cast<int32_t*>(alloc<int>(rows * words));
       mask_words_ = words;
     } else if (words != mask_words_) {
       throw std::runtime_error("set_constraint: a mask of another width");

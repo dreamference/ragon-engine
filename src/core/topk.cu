@@ -102,6 +102,8 @@ __global__ void topk_stage1(const float* __restrict__ x, int V, int K, float* __
 // topk_stage1 under a token mask (structured output): row r reads mask row r (`words` int32 words, bit id%32 of
 // word id/32); a disallowed id is skipped as a NaN is, so it never enters the list. A row that allows fewer than K
 // ids ends in the empty entries (-FLT_MAX, 0x7fffffff). Separate from topk_stage1 so the unmasked kernel is untouched.
+// The engine passes its page-locked host rows here (no copy; Engine::mask_pin_ says why): each warp step reads one
+// word for its 32 ids.
 __global__ void topk_stage1_masked(const float* __restrict__ x, int V, int K, float* __restrict__ pv,
                                    int* __restrict__ pi, const int32_t* __restrict__ mask, int words) {
   pdl_begin();  // first statement: see launch.cuh
