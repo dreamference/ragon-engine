@@ -391,22 +391,25 @@ int main() {
     using ragon::metal::ane::working_set_mb;
     check(working_set_mb(5120) == 6437 && working_set_mb(3584) == 4506 && working_set_mb(0) == 0,
           "split working set: 6,437 MB at 5120 channels (M5 Pro), 4,506 at 3584 (M5 Max), none off");
-    check(default_plan(64, 61603).empty() && p.session_count == 2 && metal_ane_room_mb(p, 61603, 16384) == 2983 &&
+    check(default_plan(64, 61603).empty() && p.session_count == 2 && metal_ane_room_mb(p, 61603, 16384, 16384) == 2983 &&
               working_set_mb(5120) > 2983 && working_set_mb(2048) <= 2983,
           "64 GiB idle M5 Pro: two 131,072 sessions leave 2,983 MB: the calibrated 5120 split is off");
-    check(default_plan(64, 55000).empty() && p.session_count == 1 && metal_ane_room_mb(p, 55000, 16384) == 5732 &&
+    check(default_plan(64, 55000).empty() && p.session_count == 1 && metal_ane_room_mb(p, 55000, 16384, 16384) == 5732 &&
               working_set_mb(5120) > 5732,
           "64 GiB with applications: one session, the split still off");
-    check(default_plan(128, 124518).empty() && p.session_count == 4 && metal_ane_room_mb(p, 124518, 24576) == 6236 &&
+    check(default_plan(128, 124518).empty() && p.session_count == 4 && metal_ane_room_mb(p, 124518, 24576, 24576) == 6236 &&
               working_set_mb(3584) <= 6236 && working_set_mb(5120) > 6236,
           "128 GiB idle M5 Max: four 262,144 sessions leave 6,236 MB: its 3584 split runs, a 5120 one would not");
-    check(default_plan(128, 111411).empty() && p.session_count == 3 && metal_ane_room_mb(p, 111411, 24576) > 6437,
+    check(default_plan(128, 111411).empty() && p.session_count == 3 && metal_ane_room_mb(p, 111411, 24576, 24576) > 6437,
           "128 GiB level 85: three sessions, the split runs (sessions are shed first, then the split)");
-    check(metal_ane_room_mb(p, -1, 24576) == 0 && metal_ane_room_mb(p, 1000, 24576) == 0,
+    check(metal_ane_room_mb(p, -1, 24576, 24576) == 0 && metal_ane_room_mb(p, 1000, 24576, 24576) == 0,
           "unreadable or short memory: no room");
+    check(default_plan(64, 61603).empty() && metal_ane_room_mb(p, 61603, 0, 16384) == 2983 &&
+              metal_ane_room_mb(p, 61603, 0, 0) == 19367,
+          "--host-reserve-mb 0: the request reserve still bounds the room; only --admit-reserve-mb 0 frees it");
     const uint64_t mac64 = 64ull << 30;
     p.per_session = ragon::metal::session_bytes(q, 196608, 4);
-    check(metal_session_plan(p, mac64, 61603, 1, 16384).empty() && metal_ane_room_mb(p, 61603, 16384) >= 6437,
+    check(metal_session_plan(p, mac64, 61603, 1, 16384).empty() && metal_ane_room_mb(p, 61603, 16384, 16384) >= 6437,
           "64 GiB --sessions 1 --max-context 196608: the split runs beside one session");
   }
 

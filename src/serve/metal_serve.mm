@@ -1532,7 +1532,7 @@ int main(int argc, char** argv, char** envp) {
     Model m;
     const double t0 = now_s();
     // The Neural Engine split runs only in the memory the plan leaves (metal_ane_room_mb) unless RAGON_METAL_ANE is set.
-    m.set_ane_room_mb(std::getenv("RAGON_METAL_ANE") ? -1 : metal_ane_room_mb(plan, avail, host_reserve_mb));
+    m.set_ane_room_mb(std::getenv("RAGON_METAL_ANE") ? -1 : metal_ane_room_mb(plan, avail, host_reserve_mb, admit_reserve_mb));
     m.load(q, model_dir, max_ctx, chunk);
     S.ane_channels = m.ane_channels(), S.ane_note = m.ane_note();
     const char* ie = std::getenv("RAGON_METAL_IGNORE_EOS");
