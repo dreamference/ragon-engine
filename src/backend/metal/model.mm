@@ -431,6 +431,7 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk, bool 
     // RAGON_METAL_FLASH_LAY=0|1 forces a variant (to reproduce a mismatch; the start-up self-check then judges it)
     if (const char* v = std::getenv("RAGON_METAL_FLASH_LAY")) flash_lay_ = std::atoi(v) == 1 ? 1 : 0;
     flash_w_ = flash_lay_ == 0 && probe_w128(q);
+    tc_solo32_ = flash_lay_ == 0;
     if (const char* v = std::getenv("RAGON_METAL_FLASH_W")) flash_w_ = flash_w_ && std::atoi(v) != 0;
     if (!g8ok) fail("this GPU's simdgroup 8x8 element layout is not the one gemv8 assumes: unsupported device");
     if (flash_lay_ < 0) {  // neither measured layout: the flash kernels whose softmax goes through threadgroup memory
@@ -936,12 +937,11 @@ void Model::gemv(const Lin& l, View x, View y, int T, int ldx, int ldy, bool add
     }
     GemvArgs a{l.N, l.K, uint32_t(ldx), uint32_t(ldy), uint32_t(T), l.scale, add ? 1u : 0u, eps_, 0};
     const char* f = l.fmt == Lin::kQ4 ? "q4" : l.fmt == Lin::kFp8 ? "fp8" : "nvfp4";
-    // NVFP4/FP8 tiles: 17..32 rows (lane batches) 32 columns a simdgroup on Apple 9/10 (gemv_tpmc32: 0.68-0.81x the
-    // 16-column kernel's time at 32 rows on an M5 Pro), 16 columns on an M2 (the 32-column kernel takes 1.09-1.23x
-    // there); up to 16 rows (one stream's verify) 16 columns (gemv_tc: 0.83x the 32-column time at 8 rows on an M2
-    // Ultra). Every choice gives the same bits. Q4: gemv_tc / gemv_tc32
-    const bool wide = l.fmt != Lin::kQ4 && T > 16 && flash_lay_ == 0;
-    const std::string kn = std::string(wide ? "gemv_tpmc32_" : T > 16 ? "gemv_tc32_" : "gemv_tc_") + f;
+    // NVFP4/FP8 tiles: 32 columns a simdgroup on Apple 9/10 (gemv_tpc up to 16 rows, gemv_tpmc32 17..32; one
+    // stream's q4 verify step 79.7 ms against 82.0 with 16 columns on an M5 Pro), 16 columns on an M2 (gemv_tc /
+    // gemv_tc32: the 32-column kernels take 1.03-1.43x there). Every choice gives the same bits. Q4: gemv_tc / gemv_tc32
+    const bool wide = l.fmt != Lin::kQ4 && (T > 16 ? flash_lay_ == 0 : tc_solo32_);
+    const std::string kn = std::string(wide ? (T > 16 ? "gemv_tpmc32_" : "gemv_tpc_") : T > 16 ? "gemv_tc32_" : "gemv_tc_") + f;
     const uint32_t C = wide ? 32 : 16;
     [e setComputePipelineState:q_->pipe(kn.c_str())];
     bind(e, {xt_, l.w, l.fmt == Lin::kFp8 ? l.w : l.sc, y});

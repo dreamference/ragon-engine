@@ -1186,6 +1186,8 @@ GEMV_TC_INST("gemv_tc32_nvfp4", 0, 0, 2, 16, 16)
 GEMV_TC_INST("gemv_tc32_fp8", 2, 0, 2, 16, 16)
 GEMV_TC_INST("gemv_tpmc32_nvfp4", 0, 0, 2, 32, 32)
 GEMV_TC_INST("gemv_tpmc32_fp8", 2, 0, 2, 32, 32)
+GEMV_TC_INST("gemv_tpc_nvfp4", 0, 0, 1, 16, 32)
+GEMV_TC_INST("gemv_tpc_fp8", 2, 0, 1, 16, 32)
 
 // ---- The batched verify's GEMM on the tensor units (9..32 activation rows: several sessions' verify rows) -------
 // y[T][N] (=|+=) scale * x[T][K] W^T for T <= MR (16 or 32), the weights decoded in the kernel: a threadgroup owns 64
