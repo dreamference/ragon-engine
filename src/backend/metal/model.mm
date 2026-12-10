@@ -1,6 +1,7 @@
 #include "backend/metal/ane_plan.hpp"
 #include "backend/metal/model.hpp"
 #include "backend/metal/args.hpp"
+#include "backend/metal/tiles.hpp"
 
 #include <dispatch/dispatch.h>
 
@@ -12,6 +13,7 @@
 #include <sys/sysctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -78,6 +80,7 @@ void Checkpoint::open(Queue& q, const std::string& dir) {
     struct stat st;
     fstat(fd, &st);
     s.size = size_t(st.st_size);
+    s.mtime_ns = int64_t(st.st_mtimespec.tv_sec) * 1000000000 + st.st_mtimespec.tv_nsec;
     const size_t len = (s.size + page - 1) / page * page;
     void* p = mmap(nullptr, len, PROT_READ, MAP_SHARED, fd, 0);
     ::close(fd);
@@ -113,6 +116,13 @@ void Checkpoint::mem_log() const {
   if (!shards_.empty())
     std::fprintf(stderr, "  wrapped no-copy %.2f GiB, copied %.2f GiB\n", double(wrapped_) / (1 << 30),
                  double(copied_) / (1 << 30));
+}
+
+std::string Checkpoint::identity() const {
+  std::string id;
+  for (const Shard& s : shards_)
+    id += s.path + " " + std::to_string(s.size) + " " + std::to_string(s.mtime_ns) + "\n";
+  return id;
 }
 
 const uint8_t* Checkpoint::locate(const std::string& name, Tensor& t) {
@@ -328,6 +338,13 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk, bool 
     Ly.down = lin(p + "mlp.down_proj");
   }
 
+  {
+    std::vector<Lin*> ls{&head_};
+    for (Layer& Ly : layers_)
+      for (Lin* l : {&Ly.qkv, &Ly.z, &Ly.a, &Ly.b, &Ly.out, &Ly.q, &Ly.k, &Ly.v, &Ly.o, &Ly.gate, &Ly.up, &Ly.down})
+        ls.push_back(l);
+    tile(ck_, ls);
+  }
   // Projection weights: the checkpoint's FP8 as shipped (default) or the Mac-native 4-bit option, converted here.
   if (const char* pj = std::getenv("RAGON_METAL_PROJ")) {
     if (std::string(pj) == "q4") {
@@ -345,14 +362,6 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk, bool 
     } else if (std::string(pj) != "fp8") {
       fail(std::string("RAGON_METAL_PROJ: unknown value ") + pj + " (fp8 or q4)");
     }
-  }
-  // RAGON_METAL_TP=1: the lane batches read NVFP4 and FP8 projections from 64-row plane tiles (gemv_tp: the same
-  // arithmetic as gemv_tc, so the same output); a second copy of each, so a measurement option for now.
-  if (const char* tp = std::getenv("RAGON_METAL_TP"); tp && std::string(tp) == "1") {
-    for (Layer& Ly : layers_)
-      for (Lin* l : {&Ly.qkv, &Ly.z, &Ly.a, &Ly.b, &Ly.out, &Ly.q, &Ly.k, &Ly.v, &Ly.o, &Ly.gate, &Ly.up, &Ly.down})
-        to_tp(*l);
-    q.sync();
   }
 
   // A prompt's last chunk may run up to Ct_ rows (the chunk plus an eighth): a tail of 64 rows or more joins the chunk
@@ -569,34 +578,139 @@ void Model::to_q4(Lin& l) {
   const uint32_t ng = l.N * (l.K / 64);
   View w = q_->alloc(size_t(l.N) * l.K / 2), sb = q_->alloc(size_t(ng) * 4);
   id<MTLComputeCommandEncoder> e = q_->encoder();
+  if (!l.tiles) fail("q4: the FP8 source is not in tiles");
+  const uint32_t gk[2] = {ng, l.K};
   [e setComputePipelineState:q_->pipe("q4_quant")];
   bind(e, {l.w, w, sb});
-  [e setBytes:&ng length:4 atIndex:3];
+  [e setBytes:gk length:8 atIndex:3];
   [q_->pre(e) dispatchThreads:MTLSizeMake(ng, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
   l.fmt = Lin::kQ4;
+  l.tiles = false;
   l.w = w;
   l.sc = sb;  // l.scale (the per-tensor FP8 scale) stays
 }
 
-// The lane batches' copy of an NVFP4/FP8 projection in plane tiles (gemv_tpc / gemv_tpmc32 read it). Adapted from
-// Splash (github.com/incoai/splash) at 63603d4, Apache-2.0 (third_party/splash/LICENSE); changed: the layout only,
-// packed on the GPU from our row-major weights at load (kernels.metal, "Plane tiles"). N and K multiples of 64.
-void Model::to_tp(Lin& l) {
-  if ((l.fmt != Lin::kNvfp4 && l.fmt != Lin::kFp8) || l.N == 0 || l.N % 64 || l.K % 64 || l.ldw) return;
-  const bool fp8 = l.fmt == Lin::kFp8;
-  l.tp_w = q_->alloc(fp8 ? size_t(l.N) * l.K : size_t(l.N) * l.K / 2);
-  if (!fp8) l.tp_sc = q_->alloc(size_t(l.N) * l.K / 16);
-  const uint32_t nk[2] = {l.N, l.K};
-  id<MTLComputeCommandEncoder> e = q_->encoder();
-  [e setComputePipelineState:q_->pipe(fp8 ? "tp_pack_fp8" : "tp_pack_fp4")];
-  if (fp8)
-    bind(e, {l.w, l.tp_w});
-  else
-    bind(e, {l.w, l.sc, l.tp_w, l.tp_sc});
-  [e setBytes:nk length:8 atIndex:fp8 ? 2 : 4];
-  l.tp_N = l.N;
-  l.tp_K = l.K;
-  [q_->pre(e) dispatchThreads:MTLSizeMake(l.K / (fp8 ? 16 : 32), l.N, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+// Every NVFP4 and FP8 projection is read in 64-row plane tiles (tiles.hpp; adapted from Splash 63603d4, Apache-2.0,
+// third_party/splash/LICENSE; changed: the layout only, packed on the host), the only copy in memory. The tiles live
+// in a file packed once on the first load into the user's cache directory, then mapped and wrapped no-copy like the
+// checkpoint itself: they stay file-backed, out of the process footprint and dropped and re-read under memory
+// pressure (an in-memory copy instead took the 27B FP8 serve from 19 to 36 GB footprint on an M5 Pro). The file is
+// keyed by the checkpoint's paths, sizes and times and the tensors' shapes; without room for it the tiles are packed
+// into memory (same layout, a warning says so).
+void Model::tile(Checkpoint& ck, const std::vector<Lin*>& all) {
+  std::vector<Lin*> ls;
+  for (Lin* l : all)
+    if ((l->fmt == Lin::kNvfp4 || l->fmt == Lin::kFp8) && l->N && !l->tiles) ls.push_back(l);
+  if (ls.empty()) return;
+  const auto t0 = std::chrono::steady_clock::now();
+  const size_t page = size_t(getpagesize());
+  auto up = [&](size_t b) { return (b + page - 1) / page * page; };
+  std::string key = "ragon metal plane tiles 1\n" + ck.identity();
+  for (Lin* l : ls) {
+    if (l->ldw || l->K % (l->fmt == Lin::kFp8 ? 64 : 32)) fail("tiles: K not a whole number of groups");
+    key += std::to_string(int(l->fmt)) + " " + std::to_string(l->N) + " " + std::to_string(l->K) + "\n";
+  }
+  std::vector<size_t> woff(ls.size()), soff(ls.size());
+  size_t total = up(16 + key.size());
+  for (size_t i = 0; i < ls.size(); ++i) {
+    const Lin& l = *ls[i];
+    const bool fp8 = l.fmt == Lin::kFp8;
+    woff[i] = total;
+    total += up(fp8 ? tiles::fp8_bytes(l.N, l.K) : tiles::fp4_bytes(l.N, l.K));
+    soff[i] = total;
+    if (!fp8) total += up(tiles::fp4_scale_bytes(l.N, l.K));
+  }
+  uint64_t h = 1469598103934665603ull;  // FNV-1a of the key: the file name; the key itself is checked in the header
+  for (unsigned char c : key) h = (h ^ c) * 1099511628211ull;
+  char hx[17];
+  std::snprintf(hx, sizeof hx, "%016llx", (unsigned long long)h);
+  NSString* dir = [NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject
+      stringByAppendingPathComponent:@"ragon"];
+  [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+  const std::string path = std::string([dir UTF8String]) + "/tiles-" + hx + ".bin";
+  auto header_ok = [&](const uint8_t* b) {
+    uint64_t n;
+    std::memcpy(&n, b + 8, 8);
+    return std::memcmp(b, "RGTILES1", 8) == 0 && n == key.size() && std::memcmp(b + 16, key.data(), n) == 0;
+  };
+  auto pack = [&](uint8_t* base) {  // every tile of every Lin, spread over the CPU cores
+    std::vector<std::pair<uint32_t, uint32_t>> jobs;
+    for (size_t i = 0; i < ls.size(); ++i)
+      for (size_t t = 0; t < tiles::rows64(ls[i]->N) / 64; ++t) jobs.emplace_back(uint32_t(i), uint32_t(t));
+    dispatch_apply(jobs.size(), DISPATCH_APPLY_AUTO, ^(size_t j) {
+      const Lin& l = *ls[jobs[j].first];
+      if (l.fmt == Lin::kFp8)
+        tiles::pack_fp8_tile(l.w.host<uint8_t>(), l.N, l.K, jobs[j].second, base + woff[jobs[j].first]);
+      else
+        tiles::pack_fp4_tile(l.w.host<uint8_t>(), l.sc.host<uint8_t>(), l.N, l.K, jobs[j].second,
+                             base + woff[jobs[j].first], base + soff[jobs[j].first]);
+    });
+  };
+  const uint8_t* map = nullptr;
+  const char* how = "mapped";
+  if (int fd = ::open(path.c_str(), O_RDONLY); fd >= 0) {
+    struct stat st;
+    if (fstat(fd, &st) == 0 && size_t(st.st_size) == total) {
+      void* p = mmap(nullptr, total, PROT_READ, MAP_SHARED, fd, 0);
+      if (p != MAP_FAILED && header_ok(static_cast<const uint8_t*>(p))) map = static_cast<const uint8_t*>(p);
+      else if (p != MAP_FAILED) munmap(p, total);
+    }
+    ::close(fd);
+  }
+  if (!map) {  // pack into a new file beside it, then rename: a crash or a second loader never sees half a file
+    struct statvfs vs;
+    const bool room = statvfs([dir UTF8String], &vs) == 0 && uint64_t(vs.f_bavail) * vs.f_frsize > total + (size_t(2) << 30);
+    const std::string tmp = path + ".tmp" + std::to_string(getpid());
+    int fd = room ? ::open(tmp.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644) : -1;
+    if (fd >= 0 && ftruncate(fd, off_t(total)) == 0) {
+      void* p = mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+      if (p != MAP_FAILED) {
+        uint8_t* b = static_cast<uint8_t*>(p);
+        const uint64_t n = key.size();
+        std::memcpy(b, "RGTILES1", 8);
+        std::memcpy(b + 8, &n, 8);
+        std::memcpy(b + 16, key.data(), n);
+        pack(b);
+        const bool ok = msync(p, total, MS_SYNC) == 0;
+        munmap(p, total);
+        if (ok && ::rename(tmp.c_str(), path.c_str()) == 0) {
+          void* r = mmap(nullptr, total, PROT_READ, MAP_SHARED, fd, 0);
+          if (r != MAP_FAILED) map = static_cast<const uint8_t*>(r);
+        }
+      }
+    }
+    if (fd >= 0) ::close(fd);
+    if (!map) ::unlink(tmp.c_str());
+    how = "packed into the cache";
+  }
+  if (!map) {  // no room or no cache directory: the same tiles in memory
+    std::fprintf(stderr, "metal model: WARNING: cannot write the weight tiles to %s (%.1f GiB): packed in memory, the "
+                 "process footprint grows by that much\n", path.c_str(), double(total) / (1 << 30));
+    View v = q_->alloc(total);
+    pack(v.host<uint8_t>());
+    for (size_t i = 0; i < ls.size(); ++i) {
+      ls[i]->w = v.at(woff[i]);
+      if (ls[i]->fmt == Lin::kNvfp4) ls[i]->sc = v.at(soff[i]);
+      ls[i]->tiles = true;
+    }
+    return;
+  }
+  auto wrap = [&](size_t off, size_t len) {
+    id<MTLBuffer> b = [q_->dev newBufferWithBytesNoCopy:(void*)(map + off) length:up(len) options:kWeightOpts
+                                            deallocator:nil];
+    if (!b) fail("tiles: cannot wrap " + path);
+    return View{b, 0};
+  };
+  for (size_t i = 0; i < ls.size(); ++i) {  // the checkpoint's row-major views are dropped here: never wired again
+    Lin& l = *ls[i];
+    const bool fp8 = l.fmt == Lin::kFp8;
+    l.w = wrap(woff[i], fp8 ? tiles::fp8_bytes(l.N, l.K) : tiles::fp4_bytes(l.N, l.K));
+    if (!fp8) l.sc = wrap(soff[i], tiles::fp4_scale_bytes(l.N, l.K));
+    l.tiles = true;
+  }
+  std::fprintf(stderr, "metal model: weight tiles %s (%.2f GiB, %zu tensors, %.1f s): %s\n", how,
+               double(total) / (1 << 30), ls.size(),
+               std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), path.c_str());
 }
 
 void Model::reset() {
@@ -625,17 +739,20 @@ id<MTLComputeCommandEncoder> Model::pm_sync(id<MTLComputeCommandEncoder> e, int 
 
 void Model::dequant(id<MTLComputeCommandEncoder> e, const Lin& l, View out) {
   if (l.fmt == Lin::kNvfp4 || l.fmt == Lin::kQ4) {
-    const uint32_t n32 = l.N * (l.K / 32);
+    const uint32_t n32 = l.N * (l.K / 32), nk[2] = {n32, l.K};
+    if (l.fmt == Lin::kNvfp4 && !l.tiles) fail("dequant: NVFP4 weights not in tiles");
     [e setComputePipelineState:q_->pipe(l.fmt == Lin::kQ4 ? "dq_q4" : "dq_nvfp4")];
     bind(e, {l.w, l.sc, out});
-    [e setBytes:&n32 length:4 atIndex:3];
+    if (l.fmt == Lin::kQ4) [e setBytes:&n32 length:4 atIndex:3];
+    else [e setBytes:nk length:8 atIndex:3];
     [q_->pre(e) dispatchThreads:MTLSizeMake(n32, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
   } else {
-    const uint32_t n16 = l.N * (l.K / 16);
+    const uint32_t nk[2] = {l.N * (l.K / 16), l.K};
+    if (!l.tiles) fail("dequant: FP8 weights not in tiles");
     [e setComputePipelineState:q_->pipe("dq_fp8")];
     bind(e, {l.w, out});
-    [e setBytes:&n16 length:4 atIndex:2];
-    [q_->pre(e) dispatchThreads:MTLSizeMake(n16, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [e setBytes:nk length:8 atIndex:2];
+    [q_->pre(e) dispatchThreads:MTLSizeMake(nk[0], 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
   }
 }
 
@@ -710,6 +827,8 @@ void Model::gemv(const Lin& l, View x, View y, int T, int ldx, int ldy, bool add
     e = pm_sync(e, 3);
     return;
   }
+  if ((l.fmt == Lin::kNvfp4 || l.fmt == Lin::kFp8) && (!l.tiles || l.ldw))
+    fail("gemv: NVFP4/FP8 weights must be whole tensors in tiles (a slice reads its half copy)");
   const bool lane_batch = !lanes_.empty() || draft_lane_rows_ != 0;
   // Lane batches route FP8 through the same shared-decode GEMV (its x layout is NVFP4's): verify 144 -> ~120 ms a
   // four-lane round on the M5 Pro if FP8 gains what Q4 did; solo FP8 rows keep mmt, so only batched output changes.
@@ -784,22 +903,15 @@ void Model::gemv(const Lin& l, View x, View y, int T, int ldx, int ldy, bool add
     }
     GemvArgs a{l.N, l.K, uint32_t(ldx), uint32_t(ldy), uint32_t(T), l.scale, add ? 1u : 0u, eps_, 0};
     const char* f = l.fmt == Lin::kQ4 ? "q4" : l.fmt == Lin::kFp8 ? "fp8" : "nvfp4";
-    // RAGON_METAL_TP=1: the plane-tile copy (gemv_tp, same output), only for the whole tensor it was packed from
-    const bool tp = l.tp_w.buf != nil && l.tp_N == l.N && l.tp_K == l.K && l.ldw == 0;
-    const View& w = tp ? l.tp_w : l.w;
-    if (tp) {  // plane tiles, 32 columns a simdgroup: 0.68-0.81x gemv_tc32's time at 32 rows, same output bit for bit
-      const std::string kn = std::string(T > 16 ? "gemv_tpmc32_" : "gemv_tpc_") + f;
-      [e setComputePipelineState:q_->pipe(kn.c_str())];
-      bind(e, {xt_, w, l.fmt == Lin::kFp8 ? w : l.tp_sc, y});
-      bind_args(e, 4, a);
-      [q_->pre(e) dispatchThreadgroups:MTLSizeMake(l.N / 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-      return;
-    }
-    const std::string kn = std::string(T > 16 ? "gemv_tc32_" : "gemv_tc_") + f;
+    // NVFP4/FP8 tiles, 32 columns a simdgroup (gemv_tpc up to 16 rows, gemv_tpmc32 17..32): 0.68-0.81x the
+    // row-major 16-column kernel's time at 32 rows on an M5 Pro, the same output bit for bit; Q4 rows: gemv_tc
+    const bool q4 = l.fmt == Lin::kQ4;
+    const std::string kn = std::string(q4 ? (T > 16 ? "gemv_tc32_" : "gemv_tc_") : (T > 16 ? "gemv_tpmc32_" : "gemv_tpc_")) + f;
+    const uint32_t C = q4 ? 16 : 32;
     [e setComputePipelineState:q_->pipe(kn.c_str())];
     bind(e, {xt_, l.w, l.fmt == Lin::kFp8 ? l.w : l.sc, y});
     bind_args(e, 4, a);
-    [q_->pre(e) dispatchThreadgroups:MTLSizeMake((l.N + 15) / 16, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [q_->pre(e) dispatchThreadgroups:MTLSizeMake((l.N + C - 1) / C, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     return;
   }
   const char* k = l.fmt == Lin::kNvfp4 ? "gemv_nvfp4"
@@ -1813,10 +1925,11 @@ void Model::draft_load(const std::string& dir) {
     L.vc = q_->alloc(size_t(ring_) * kvw * 4);
     dl_.push_back(L);
   }
-  if (const char* tp = std::getenv("RAGON_METAL_TP"); tp && std::string(tp) == "1") {
+  {
+    std::vector<Lin*> ls{&dfc_, &dsel_};
     for (DraftLayer& L : dl_)
-      for (Lin* l : {&L.q, &L.k, &L.v, &L.o, &L.gate, &L.up, &L.down}) to_tp(*l);
-    q_->sync();
+      for (Lin* l : {&L.q, &L.k, &L.v, &L.o, &L.gate, &L.up, &L.down, &L.attn_kproj, &L.mlp_kproj}) ls.push_back(l);
+    tile(dck_, ls);
   }
   // the layer buffers hold every lane of a batched draft (draft_layers: vrows_ rows), the head's one lane
   const size_t B = size_t(vmax_), H = size_t(dH_), BL = size_t(std::max(vrows_, vmax_));

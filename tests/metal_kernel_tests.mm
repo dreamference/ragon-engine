@@ -18,6 +18,7 @@
 #include "backend/metal/args.hpp"
 #include "backend/metal/device.hpp"
 #include "backend/metal/model.hpp"
+#include "backend/metal/tiles.hpp"
 
 using namespace ragon::metal;
 
@@ -166,6 +167,29 @@ struct Wts {
     if (!b.empty()) std::memcpy(v.host<uint8_t>(), b.data(), b.size());
     return v;
   }
+  // the weights as the kernels read them: NVFP4 and FP8 in plane tiles (tiles.hpp), Q4 row-major
+  std::vector<uint8_t> tw, tsc;
+  void tile() {
+    if (F == 1) {
+      tw = w;
+      tsc = sc;
+      return;
+    }
+    tw.assign(F == 2 ? tiles::fp8_bytes(N, K) : tiles::fp4_bytes(N, K), 0);
+    tsc.assign(F == 0 ? tiles::fp4_scale_bytes(N, K) : 0, 0);
+    for (size_t t = 0; t < tiles::rows64(N) / 64; ++t) {
+      if (F == 2) tiles::pack_fp8_tile(w.data(), N, K, t, tw.data());
+      else tiles::pack_fp4_tile(w.data(), sc.data(), N, K, t, tw.data(), tsc.data());
+    }
+  }
+  View dw(Queue& q) {
+    if (tw.empty()) tile();
+    return up(q, tw);
+  }
+  View dsc(Queue& q) {
+    if (tw.empty()) tile();
+    return up(q, tsc);
+  }
 };
 
 const char* kFmt[3] = {"nvfp4", "q4", "fp8"};
@@ -173,8 +197,8 @@ const char* kFmt[3] = {"nvfp4", "q4", "fp8"};
 // mmt at MR rows (16, 32, 64 or 128) split S ways over K: straight into y when S is 1, else partials in part and
 // mmt_sum.
 void run_mmt(Queue& q, uint32_t F, uint32_t MR, uint32_t S, View xh, View w, View sc, View y, View part, uint32_t N,
-             uint32_t K, uint32_t T, float scale) {
-  const std::string fn = "mmt" + std::to_string(MR) + "_" + kFmt[F];
+             uint32_t K, uint32_t T, float scale, const char* sfx = "") {
+  const std::string fn = "mmt" + std::to_string(MR) + "_" + kFmt[F] + sfx;
   GemvArgs a{N, K, K, N, T, S == 1 ? scale : 1.0f, 0, 0, 0};
   id<MTLComputeCommandEncoder> e = q.encoder();
   [e setComputePipelineState:q.pipe(fn.c_str())];
@@ -202,7 +226,7 @@ void test_mmt(Queue& q) {
   for (auto& v : x) v = _Float16(nd(rng));
   for (uint32_t F = 0; F < 3; ++F) {
     Wts wt(F, N, K, 11 + F);
-    View w = wt.up(q, wt.w), sc = wt.up(q, wt.sc), xh = q.alloc(x.size() * 4), xa = q.alloc(x.size() * 4);
+    View w = wt.dw(q), sc = wt.dsc(q), xh = q.alloc(x.size() * 4), xa = q.alloc(x.size() * 4);
     View part = q.alloc(size_t(4) * 2 * T * N * 4);  // x and the partials sized for 128 rows (mmt128), rows >= T zero
     std::memcpy(xh.host<_Float16>(), x.data(), x.size() * 2);
     std::memcpy(xa.host<_Float16>(), x.data() + size_t(8) * K, size_t(8) * K * 2);
@@ -249,14 +273,16 @@ void gemm_bench(Queue& q) {
   for (const Shape& s : shapes) {
     const double vb = s.F == 2 ? 1.0 : s.F == 0 ? 0.5 + 1.0 / 16 : 0.5 + 4.0 / 64;  // bytes a value
     const uint32_t NC = uint32_t(std::max(2.0, std::ceil(300e6 / (double(s.N) * s.K * vb)))), R = 24;
-    std::vector<View> ws, ss;
+    std::vector<View> ws, ss, wr, sr;  // the weights as the kernels read them (NVFP4/FP8 tiles); row-major (_rm)
     for (uint32_t c = 0; c < NC; ++c) {
       Wts wt(s.F, s.N, s.K, 100 + c, false);
-      ws.push_back(wt.up(q, wt.w));
-      ss.push_back(wt.up(q, wt.sc));
+      ws.push_back(wt.dw(q));
+      ss.push_back(wt.dsc(q));
+      wr.push_back(wt.up(q, wt.w));
+      sr.push_back(wt.up(q, wt.sc));
     }
     View xh = q.alloc(size_t(128) * s.K * 2), y = q.alloc(size_t(128) * s.N * 4), part = q.alloc(size_t(8) * 128 * s.N * 4);
-    View xp = q.alloc(size_t(s.K) * 16 * 4), xp32 = q.alloc(size_t(s.K) * 32 * 2), xf = q.alloc(size_t(32) * s.K * 4);
+    View xp32 = q.alloc(size_t(s.K) * 32 * 2), xf = q.alloc(size_t(32) * s.K * 4), wd = q.alloc(size_t(s.N) * s.K * 2);
     for (uint32_t i = 0; i < 32 * s.K; ++i) {
       xf.host<float>()[i] = nd(rng);
       xh.host<_Float16>()[i] = _Float16(xf.host<float>()[i]);
@@ -272,80 +298,64 @@ void gemm_bench(Queue& q) {
       std::printf("  %-4s %-5s %-16s T %2u: %8.1f us  %6.0f GB/s  %5.1f TFLOPS\n", s.name, kFmt[s.F], label.c_str(), T,
                   best * 1e6, double(s.N) * s.K * vb / best / 1e9, 2.0 * s.N * s.K * T / best / 1e12);
     };
-    if (s.F != 2) {  // gemv_tc at 8 rows: x packed once
-      const uint32_t pa[4] = {s.K, 8, s.K, 0};
+    const std::string f = kFmt[s.F];
+    for (uint32_t T : {8u, 16u, 32u}) {  // the verify GEMV on the matrix units: x as 16/32 half rows, k permuted
+      const uint32_t pa[4] = {s.K, T, s.K, 0};
       id<MTLComputeCommandEncoder> e = q.encoder();
-      [e setComputePipelineState:q.pipe(s.F ? "x_half_t_q4" : "x_half_t_nvfp4")];
-      bind(e, {xf, xp});
+      [e setComputePipelineState:q.pipe(s.F == 1 ? "x_half_t_q4" : "x_half_t_nvfp4")];
+      bind(e, {xf, xp32});
       [e setBytes:pa length:16 atIndex:2];
-      [q.pre(e) dispatchThreads:MTLSizeMake(s.K, 16, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      [q.pre(e) dispatchThreads:MTLSizeMake(s.K, 32, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
       q.sync();
-      timed("gemv_tc", 8, [&](uint32_t c) {
-        GemvArgs a{s.N, s.K, s.K, s.N, 8, 1.0f, 0, 0, 0};
-        id<MTLComputeCommandEncoder> e2 = q.encoder();
-        [e2 setComputePipelineState:q.pipe(s.F ? "gemv_tc_q4" : "gemv_tc_nvfp4")];
-        bind(e2, {xp, ws[c], ss[c], y});
-        bind_args(e2, 4, a);
-        [q.pre(e2) dispatchThreadgroups:MTLSizeMake((s.N + 15) / 16, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-      });
+      for (int rm = 0; rm < 2; ++rm) {  // rm 1: the row-major kernel (16 columns a simdgroup) on row-major weights
+        if (s.F == 1 && rm) continue;
+        const std::string k = s.F == 1 || rm ? std::string(T > 16 ? "gemv_tc32_" : "gemv_tc_") + f + (rm ? "_rm" : "")
+                                              : std::string(T > 16 ? "gemv_tpmc32_" : "gemv_tpc_") + f;
+        const uint32_t C = s.F == 1 || rm ? 16 : 32;
+        timed(k, T, [&](uint32_t c) {
+          GemvArgs a{s.N, s.K, s.K, s.N, T, 1.0f, 0, 0, 0};
+          id<MTLComputeCommandEncoder> e2 = q.encoder();
+          [e2 setComputePipelineState:q.pipe(k.c_str())];
+          bind(e2, {xp32, rm ? wr[c] : ws[c], s.F == 2 ? (rm ? wr[c] : ws[c]) : rm ? sr[c] : ss[c], y});
+          bind_args(e2, 4, a);
+          [q.pre(e2) dispatchThreadgroups:MTLSizeMake((s.N + C - 1) / C, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        });
+      }
     }
-    if (s.F != 1) {  // the lane batches' path today: gemv_tc at 16 rows, gemv_tc32 at 32 rows (FP8 too since fp8tc)
-      const char* f = s.F == 0 ? "nvfp4" : "fp8";
-      std::vector<View> wps, sps;  // the same weights on plane tiles (gemv_tpc, gemv_tpmc32)
-      for (uint32_t c = 0; c < NC; ++c) {
-        const uint32_t nk[2] = {s.N, s.K};
-        wps.push_back(q.alloc(s.F == 2 ? size_t(s.N) * s.K : size_t(s.N) * s.K / 2));
-        sps.push_back(q.alloc(s.F == 0 ? size_t(s.N) * s.K / 16 : 16));
-        id<MTLComputeCommandEncoder> e = q.encoder();
-        if (s.F == 0) {
-          [e setComputePipelineState:q.pipe("tp_pack_fp4")];
-          bind(e, {ws[c], ss[c], wps[c], sps[c]});
-          [e setBytes:nk length:8 atIndex:4];
-          [q.pre(e) dispatchThreads:MTLSizeMake(s.K / 32, s.N, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    for (uint32_t T : {1u, 8u})  // the row GEMV: decode (1 row) and 8 rows a pass
+      for (int rm = 0; rm < 2; ++rm) {
+        if (s.F == 1 && rm) continue;
+        const std::string k = "gemv_" + f + (rm ? "_rm" : "");
+        timed(k + " rows", T, [&](uint32_t c) {
+          GemvArgs a{s.N, s.K, s.K, s.N, T, 1.0f, 0, 0, 0};
+          id<MTLComputeCommandEncoder> e2 = q.encoder();
+          [e2 setComputePipelineState:q.pipe(k.c_str(), T == 1 ? 1 : 8, 0)];
+          if (s.F == 2) {
+            bind(e2, {xf, rm ? wr[c] : ws[c], y});
+            bind_args(e2, 3, a);
+          } else {
+            bind(e2, {xf, rm ? wr[c] : ws[c], rm ? sr[c] : ss[c], y});
+            bind_args(e2, 4, a);
+          }
+          [q.pre(e2) dispatchThreadgroups:MTLSizeMake((s.N + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        });
+      }
+    for (int rm = 0; rm < 2; ++rm) {  // the prefill's weight expansion
+      if (s.F == 1 && rm) continue;
+      const std::string k = (s.F == 1 ? std::string("dq_q4") : "dq_" + f) + (rm ? "_rm" : "");
+      timed(k, 0, [&](uint32_t c) {
+        id<MTLComputeCommandEncoder> e2 = q.encoder();
+        const uint32_t per = s.F == 2 ? 16 : 32, nk[2] = {s.N * (s.K / per), s.K};
+        [e2 setComputePipelineState:q.pipe(k.c_str())];
+        if (s.F == 2) {
+          bind(e2, {rm ? wr[c] : ws[c], wd});
+          [e2 setBytes:nk length:8 atIndex:2];
         } else {
-          [e setComputePipelineState:q.pipe("tp_pack_fp8")];
-          bind(e, {ws[c], wps[c]});
-          [e setBytes:nk length:8 atIndex:2];
-          [q.pre(e) dispatchThreads:MTLSizeMake(s.K / 16, s.N, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+          bind(e2, {rm ? wr[c] : ws[c], rm ? sr[c] : ss[c], wd});
+          if (s.F == 1) [e2 setBytes:nk length:4 atIndex:3];
+          else [e2 setBytes:nk length:8 atIndex:3];
         }
-        q.sync();
-      }
-      for (uint32_t T : {8u, 16u, 32u}) {
-        {  // x as 32 half rows with k permuted (FP8's lane batches use NVFP4's x layout)
-          const uint32_t pa[4] = {s.K, T, s.K, 0};
-          id<MTLComputeCommandEncoder> e = q.encoder();
-          [e setComputePipelineState:q.pipe("x_half_t_nvfp4")];
-          bind(e, {xf, xp32});
-          [e setBytes:pa length:16 atIndex:2];
-          [q.pre(e) dispatchThreads:MTLSizeMake(s.K, 32, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-          q.sync();
-        }
-        timed(std::string(T > 16 ? "gemv_tc32_" : "gemv_tc_") + f, T, [&](uint32_t c) {
-          GemvArgs a{s.N, s.K, s.K, s.N, T, 1.0f, 0, 0, 0};
-          id<MTLComputeCommandEncoder> e2 = q.encoder();
-          [e2 setComputePipelineState:q.pipe((std::string(T > 16 ? "gemv_tc32_" : "gemv_tc_") + f).c_str())];
-          bind(e2, {xp32, ws[c], s.F == 2 ? ws[c] : ss[c], y});
-          bind_args(e2, 4, a);
-          [q.pre(e2) dispatchThreadgroups:MTLSizeMake((s.N + 15) / 16, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        });
-        timed(std::string(T > 16 ? "gemv_tpmc32_" : "gemv_tpc_") + f, T, [&](uint32_t c) {  // the wired path
-          GemvArgs a{s.N, s.K, s.K, s.N, T, 1.0f, 0, 0, 0};
-          id<MTLComputeCommandEncoder> e2 = q.encoder();
-          [e2 setComputePipelineState:q.pipe((std::string(T > 16 ? "gemv_tpmc32_" : "gemv_tpc_") + f).c_str())];
-          bind(e2, {xp32, wps[c], s.F == 2 ? wps[c] : sps[c], y});
-          bind_args(e2, 4, a);
-          [q.pre(e2) dispatchThreadgroups:MTLSizeMake(s.N / 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        });
-      }
-    }
-    if (s.F == 2) {  // the row GEMV, 8 rows a pass
-      timed("gemv_fp8 rows", 8, [&](uint32_t c) {
-        GemvArgs a{s.N, s.K, s.K, s.N, 8, 1.0f, 0, 0, 0};
-        id<MTLComputeCommandEncoder> e2 = q.encoder();
-        [e2 setComputePipelineState:q.pipe("gemv_fp8", 8, 0)];
-        bind(e2, {xf, ws[c], y});
-        bind_args(e2, 3, a);
-        [q.pre(e2) dispatchThreadgroups:MTLSizeMake((s.N + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [q.pre(e2) dispatchThreads:MTLSizeMake(nk[0], 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
       });
     }
     // verify rows on mmt16/32; a short prompt's or a new turn's rows on mmt64 (48, 64) and mmt128 (128, unsplit)
@@ -355,6 +365,9 @@ void gemm_bench(Queue& q) {
           if (T > MR || T * 2 < MR || (MR == 32 && T < 16) || (MR == 128 && S > 1)) continue;
           timed("mmt" + std::to_string(MR) + " split " + std::to_string(S), T,
                 [&](uint32_t c) { run_mmt(q, s.F, MR, S, xh, ws[c], ss[c], y, part, s.N, s.K, T, 1.0f); });
+          if (s.F != 1)
+            timed("mmt" + std::to_string(MR) + "_rm split " + std::to_string(S), T,
+                  [&](uint32_t c) { run_mmt(q, s.F, MR, S, xh, wr[c], sr[c], y, part, s.N, s.K, T, 1.0f, "_rm"); });
         }
   }
 }
@@ -670,7 +683,16 @@ void test_gemv_tc(Queue& q) {
         std::memcpy(sh, &sc[(size_t(n) * (K / 64) + k / 64) * 4], 4);
         return double(__fp16(float(q4) * half_bits(sh[0]) + half_bits(sh[1])));
       };
-      const View wv = upload(q, w), sv = upload(q, sc), xt = q.alloc(size_t(32) * K * 2);
+      std::vector<uint8_t> tw = w, ts = sc;  // NVFP4 and FP8 as the kernels read them: plane tiles
+      if (fmt != 1) {
+        tw.assign(fmt == 2 ? tiles::fp8_bytes(N, K) : tiles::fp4_bytes(N, K), 0);
+        ts.assign(fmt == 0 ? tiles::fp4_scale_bytes(N, K) : 16, 0);
+        for (size_t t = 0; t < tiles::rows64(N) / 64; ++t) {
+          if (fmt == 2) tiles::pack_fp8_tile(w.data(), N, K, t, tw.data());
+          else tiles::pack_fp4_tile(w.data(), sc.data(), N, K, t, tw.data(), ts.data());
+        }
+      }
+      const View wv = upload(q, tw), sv = upload(q, ts), xt = q.alloc(size_t(32) * K * 2);
       auto run = [&](const std::vector<float>& x, int T, uint32_t ncols, const View* gather) {
         const View xv = upload(q, x), y = q.alloc(size_t(T) * ncols * 4);
         id<MTLComputeCommandEncoder> e = q.encoder();
@@ -681,7 +703,8 @@ void test_gemv_tc(Queue& q) {
         [q.pre(e) dispatchThreads:MTLSizeMake(K, T > 16 ? 32 : 16, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         const GemvArgs a{ncols, K, K, ncols, uint32_t(T), 1.0f, 0, 0, 0};
         const std::string f = fmt == 0 ? "nvfp4" : fmt == 1 ? "q4" : "fp8";
-        const std::string k = (gather ? "gemv_tcg_" : T > 16 ? "gemv_tc32_" : "gemv_tc_") + f;
+        const bool tp = fmt != 1 && !gather;  // NVFP4/FP8: 32 columns a simdgroup (the sparse head's gather: 16)
+        const std::string k = (gather ? "gemv_tcg_" : tp ? (T > 16 ? "gemv_tpmc32_" : "gemv_tpc_") : T > 16 ? "gemv_tc32_" : "gemv_tc_") + f;
         [e setComputePipelineState:q.pipe(k.c_str())];
         bind(e, {xt, wv, sv, y});
         bind_args(e, 4, a);
@@ -689,7 +712,8 @@ void test_gemv_tc(Queue& q) {
           [e setBuffer:gather[0].buf offset:gather[0].off atIndex:5];
           [e setBuffer:gather[1].buf offset:gather[1].off atIndex:6];
         }
-        [q.pre(e) dispatchThreadgroups:MTLSizeMake((ncols + 15) / 16, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [q.pre(e) dispatchThreadgroups:MTLSizeMake((ncols + (tp ? 31 : 15)) / (tp ? 32 : 16), 1, 1)
+                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         q.sync();
         return std::vector<float>(y.host<float>(), y.host<float>() + size_t(T) * ncols);
       };
@@ -739,64 +763,139 @@ void test_gemv_tc(Queue& q) {
     }
 }
 
-// gemv_tpc / gemv_tpmc32 (gemv_tc on plane tiles, tp_pack_*, 32 columns a simdgroup) equal gemv_tc bit for bit: same
-// values, same arithmetic, same order; only the weight addresses differ. NVFP4 and FP8 at 3, 9, 16, 17 and 32 rows.
-void test_gemv_tp(Queue& q) {
-  for (const uint32_t K : {512u, 5120u})
-    for (int fmt : {0, 2}) {  // NVFP4, FP8
-      const uint32_t N = 256;  // plane tiles are 64 rows
-      std::uniform_int_distribution<int> byte(0, 255), sbyte(0x30, 0x38);
-      std::vector<uint8_t> w(fmt == 2 ? size_t(N) * K : size_t(N) * K / 2), sc(fmt == 0 ? size_t(N) * K / 16 : 16);
-      for (uint8_t& b : w) b = uint8_t(byte(rng));
-      if (fmt == 2)
-        for (uint8_t& b : w) b = (b & 0x7Fu) == 0x7Fu ? uint8_t(b ^ 1u) : b;  // e4m3 has no 0x7F (NaN)
-      for (uint8_t& b : sc) b = uint8_t(sbyte(rng));
-      const View wv = upload(q, w), sv = upload(q, sc), wp = q.alloc(w.size()), sp = q.alloc(sc.size());
-      {
-        const uint32_t nk[2] = {N, K};
-        id<MTLComputeCommandEncoder> e = q.encoder();
-        if (fmt == 0) {
-          [e setComputePipelineState:q.pipe("tp_pack_fp4")];
-          bind(e, {wv, sv, wp, sp});
-          [e setBytes:nk length:8 atIndex:4];
-          [q.pre(e) dispatchThreads:MTLSizeMake(K / 32, N, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-        } else {
-          [e setComputePipelineState:q.pipe("tp_pack_fp8")];
-          bind(e, {wv, wp});
-          [e setBytes:nk length:8 atIndex:2];
-          [q.pre(e) dispatchThreads:MTLSizeMake(K / 16, N, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+// Every reader of the plane tiles (tiles.hpp) against its row-major predecessor (_rm), bit for bit: same values, same
+// arithmetic, same order; only the weight addresses differ. NVFP4 and FP8, N 200 (a padded last tile) and 256, K 512,
+// 5120 and 17408: the row GEMV (1, 5 and 8 rows, with and without the norm folds), the matrix-unit GEMV (3..32 rows,
+// and the sparse head's gather), mmt16..128 split 1 and 4, the prefill's dequant and the Q4 conversion from FP8.
+void test_tiles(Queue& q) {
+  for (const uint32_t K : {512u, 5120u, 17408u})
+    for (const uint32_t N : {200u, 256u})
+      for (uint32_t F : {0u, 2u}) {
+        if (K == 17408 && N == 256) continue;
+        Wts wt(F, N, K, 31 + K + N + F, false);
+        const View wr = upload(q, wt.w), sr = upload(q, wt.sc.empty() ? std::vector<uint8_t>(16) : wt.sc),
+                   wp = wt.dw(q), sp = F == 0 ? wt.dsc(q) : wr;
+        const std::string f = kFmt[F], tag = f + " N=" + std::to_string(N) + " K=" + std::to_string(K);
+        auto pair = [&](auto&& enc, size_t n_out, const std::string& what) {  // enc(rm, y) for rm 1 then 0
+          std::vector<float> out[2];
+          for (int rm = 1; rm >= 0; --rm) {
+            const View y = q.alloc(n_out * 4);
+            enc(rm, y);
+            q.sync();
+            out[rm].assign(y.host<float>(), y.host<float>() + n_out);
+          }
+          expect(same(out[0].data(), out[1].data(), n_out), what + " tiles == row-major bit for bit, " + tag);
+        };
+        // the row GEMV (decode 1 row; 5 and 8 rows a pass), flags: 1 norm fold in, 2 fold out
+        for (uint32_t T : {1u, 5u, 8u})
+          for (uint32_t flags : {0u, 1u, 2u, 3u}) {
+            if (T > 1 && flags) continue;
+            const View x = upload(q, randv(size_t(T) * K)), fp = upload(q, randv(K / 8, 0.5f, 1.0f)),
+                       nw = upload(q, randv(N)), fxw = q.alloc(size_t(N) * 4), fpo = q.alloc(size_t(N) * 4);
+            const GemvArgs a{N, K, K, N, T, 0.75f, 0, 1e-6f, K / 8};
+            pair([&](int rm, View y) {
+              id<MTLComputeCommandEncoder> e = q.encoder();
+              [e setComputePipelineState:q.pipe(("gemv_" + f + (rm ? "_rm" : "")).c_str(), T == 1 ? 1 : 8, flags)];
+              if (F == 2) {
+                bind(e, {x, rm ? wr : wp, y});
+                bind_args(e, 3, a);
+              } else {
+                bind(e, {x, rm ? wr : wp, rm ? sr : sp, y});
+                bind_args(e, 4, a);
+              }
+              [e setBuffer:fp.buf offset:0 atIndex:6];
+              [e setBuffer:nw.buf offset:0 atIndex:7];
+              [e setBuffer:fxw.buf offset:0 atIndex:8];
+              [e setBuffer:fpo.buf offset:0 atIndex:9];
+              [q.pre(e) dispatchThreadgroups:MTLSizeMake((N + 7) / 8, (T + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }, size_t(T) * N, "gemv_" + f + " T=" + std::to_string(T) + " fold " + std::to_string(flags));
+          }
+        // the matrix-unit GEMV: gemv_tc (16 columns) on rows vs gemv_tpc / gemv_tpmc32 (32 columns) on tiles
+        const View xt = q.alloc(size_t(32) * K * 2);
+        for (uint32_t T : {3u, 9u, 16u, 17u, 32u}) {
+          const View xv = upload(q, randv(size_t(T) * K));
+          pair([&](int rm, View y) {
+            const uint32_t pa[4] = {K, T, K, 0};
+            id<MTLComputeCommandEncoder> e = q.encoder();
+            [e setComputePipelineState:q.pipe("x_half_t_nvfp4")];
+            bind(e, {xv, xt});
+            [e setBytes:pa length:16 atIndex:2];
+            [q.pre(e) dispatchThreads:MTLSizeMake(K, T > 16 ? 32 : 16, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            const GemvArgs a{N, K, K, N, T, 1.0f, 0, 0, 0};
+            const std::string k = rm ? std::string(T > 16 ? "gemv_tc32_" : "gemv_tc_") + f + "_rm"
+                                     : std::string(T > 16 ? "gemv_tpmc32_" : "gemv_tpc_") + f;
+            [e setComputePipelineState:q.pipe(k.c_str())];
+            bind(e, {xt, rm ? wr : wp, F == 2 ? (rm ? wr : wp) : rm ? sr : sp, y});
+            bind_args(e, 4, a);
+            [q.pre(e) dispatchThreadgroups:MTLSizeMake((N + (rm ? 15 : 31)) / (rm ? 16 : 32), 1, 1)
+                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+          }, size_t(T) * N, "gemv_tc T=" + std::to_string(T));
         }
-        q.sync();
-      }
-      const View xt = q.alloc(size_t(32) * K * 2);
-      const std::string f = fmt == 0 ? "nvfp4" : "fp8";
-      for (int T : {3, 9, 16, 17, 32}) {
-        const View xv = upload(q, randv(size_t(T) * K));
-        const uint32_t pa[4] = {K, uint32_t(T), K, 0};
-        std::vector<float> out[2];
-        for (int planar = 0; planar < 2; ++planar) {
-          const View y = q.alloc(size_t(T) * N * 4);
-          id<MTLComputeCommandEncoder> e = q.encoder();
-          [e setComputePipelineState:q.pipe("x_half_t_nvfp4")];
-          bind(e, {xv, xt});
-          [e setBytes:pa length:16 atIndex:2];
-          [q.pre(e) dispatchThreads:MTLSizeMake(K, T > 16 ? 32 : 16, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-          const GemvArgs a{N, K, K, N, uint32_t(T), 1.0f, 0, 0, 0};
-          const std::string k = planar ? std::string(T > 16 ? "gemv_tpmc32_" : "gemv_tpc_") + f
-                                       : std::string(T > 16 ? "gemv_tc32_" : "gemv_tc_") + f;
-          [e setComputePipelineState:q.pipe(k.c_str())];
-          const View& wk = planar ? wp : wv;
-          bind(e, {xt, wk, fmt == 2 ? wk : planar ? sp : sv, y});
-          bind_args(e, 4, a);
-          [q.pre(e) dispatchThreadgroups:MTLSizeMake(N / (planar ? 32 : 16), 1, 1)
-                   threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-          q.sync();
-          out[planar].assign(y.host<float>(), y.host<float>() + size_t(T) * N);
+        if (F == 0) {  // the sparse head's gathered GEMV: 50 of 64 columns
+          const uint32_t cap = 64, nr = 50;
+          std::vector<uint32_t> gr(cap, 0), gn{nr};
+          for (uint32_t j = 0; j < nr; ++j) gr[j] = N - 1 - 3 * j;
+          const View g0 = upload(q, gr), g1 = upload(q, gn), xv = upload(q, randv(size_t(16) * K));
+          pair([&](int rm, View y) {
+            const uint32_t pa[4] = {K, 16, K, 0};
+            id<MTLComputeCommandEncoder> e = q.encoder();
+            [e setComputePipelineState:q.pipe("x_half_t_nvfp4")];
+            bind(e, {xv, xt});
+            [e setBytes:pa length:16 atIndex:2];
+            [q.pre(e) dispatchThreads:MTLSizeMake(K, 16, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            const GemvArgs a{cap, K, K, cap, 16, 1.0f, 0, 0, 0};
+            [e setComputePipelineState:q.pipe(rm ? "gemv_tcg_nvfp4_rm" : "gemv_tcg_nvfp4")];
+            bind(e, {xt, rm ? wr : wp, rm ? sr : sp, y});
+            bind_args(e, 4, a);
+            [e setBuffer:g0.buf offset:0 atIndex:5];
+            [e setBuffer:g1.buf offset:0 atIndex:6];
+            [q.pre(e) dispatchThreadgroups:MTLSizeMake(cap / 16, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+          }, size_t(16) * cap, "gemv_tcg");
         }
-        expect(same(out[0].data(), out[1].data(), size_t(T) * N),
-               "gemv_tp{c,mc32} == gemv_tc bit for bit, " + f + " K=" + std::to_string(K) + " T=" + std::to_string(T));
+        // mmt (several sessions' verify rows, short prompts): 16..128 rows, K split 1 and 4 ways
+        const uint32_t Np = N / 64 * 64;  // mmt runs whole 64-column tiles (the model sends N a multiple of 64)
+        if (Np == N) {
+          const std::vector<float> xr = randv(size_t(128) * K);
+          std::vector<_Float16> xv(xr.begin(), xr.end());
+          const View xh = upload(q, xv.data(), xv.size() * 2), part = q.alloc(size_t(4) * 128 * N * 4);
+          for (uint32_t MR : {16u, 32u, 64u, 128u})
+            for (uint32_t S : {1u, 4u}) {
+              if (MR == 128 && S > 1) continue;
+              pair([&](int rm, View y) { run_mmt(q, F, MR, S, xh, rm ? wr : wp, rm ? sr : sp, y, part, N, K, MR - 3, 1.0f, rm ? "_rm" : ""); },
+                   size_t(MR - 3) * N, "mmt" + std::to_string(MR) + " split " + std::to_string(S));
+            }
+        }
+        {  // dequant (the prefill's half weights), compared as bits
+          const uint32_t per = F == 2 ? 16 : 32, nk[2] = {N * (K / per), K};
+          pair([&](int rm, View y) {
+            id<MTLComputeCommandEncoder> e = q.encoder();
+            [e setComputePipelineState:q.pipe(("dq_" + f + (rm ? "_rm" : "")).c_str())];
+            if (F == 2) {
+              bind(e, {rm ? wr : wp, y});
+              [e setBytes:nk length:8 atIndex:2];
+            } else {
+              bind(e, {rm ? wr : wp, rm ? sr : sp, y});
+              [e setBytes:nk length:8 atIndex:3];
+            }
+            [q.pre(e) dispatchThreads:MTLSizeMake(nk[0], 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+          }, size_t(N) * K / 2, "dq_" + f);
+        }
+        if (F == 2) {  // the Q4 option's conversion reads the FP8 tiles
+          const uint32_t gk[2] = {N * (K / 64), K};
+          for (int part = 0; part < 2; ++part)
+            pair([&](int rm, View y) {
+              const View w4 = q.alloc(size_t(N) * K / 2), sb = q.alloc(size_t(gk[0]) * 4);
+              id<MTLComputeCommandEncoder> e = q.encoder();
+              [e setComputePipelineState:q.pipe(rm ? "q4_quant_rm" : "q4_quant")];
+              bind(e, {rm ? wr : wp, w4, sb});
+              [e setBytes:gk length:8 atIndex:3];
+              [q.pre(e) dispatchThreads:MTLSizeMake(gk[0], 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+              q.sync();
+              const View& src = part ? sb : w4;
+              std::memcpy(y.host<uint8_t>(), src.host<uint8_t>(), part ? size_t(gk[0]) * 4 : size_t(N) * K / 2);
+            }, part ? size_t(gk[0]) : size_t(N) * K / 8, part ? "q4_quant scales" : "q4_quant codes");
+        }
       }
-    }
 }
 
 void test_rope(Queue& q, const DraftTree& t, const View& tdv) {
@@ -996,7 +1095,7 @@ int run(Queue& q, int lay) {
   const View tdv = q.alloc(sizeof(TreeDesc));
   expect(tree_desc(t, *tdv.host<TreeDesc>()), "the test tree fits the descriptor");
   test_gemv_tc(q);
-  test_gemv_tp(q);
+  test_tiles(q);
   test_rope(q, t, tdv);
   test_gdn(q, t, tdv);
   test_attention(q, t, tdv, lay);
