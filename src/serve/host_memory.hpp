@@ -301,6 +301,16 @@ inline std::string metal_start(MemoryPlan& p, uint64_t memsize, long& avail_mb, 
   return "";
 }
 
+// The MB a start leaves beyond its plan and its reserve: the room for the Neural Engine split, whose working set
+// (ane::working_set_mb) the plan does not hold. The sessions come first: the split runs only in what they leave, so
+// the 64 GB default (2 x 131,072 at idle: 2,983 MB) runs without it and the 128 GB default (4 x 262,144 at idle:
+// 6,236 MB) keeps the M5 Max's 3584 channels (4,506 MB). Row 35 (12-10) is why: with the split on, two sessions on
+// a 64 GB M5 Pro fell to 14,417 MB available, under their 16,384 MB reserve, and refused their own requests.
+inline long metal_ane_room_mb(const MemoryPlan& p, long avail_mb, long start_reserve_mb) {
+  if (avail_mb < 0) return 0;
+  return std::max(0L, avail_mb - metal_need_mb(p, p.session_count, start_reserve_mb));
+}
+
 // The 503 a generation request gets while the host is below the admission reserve; empty when it may run.
 inline std::string refuse_request(long avail_mb, long reserve_mb) {
   if (avail_mb < 0 || avail_mb >= reserve_mb) return "";

@@ -17,6 +17,14 @@ uint16_t float_to_half(float f);
 // ffn, and the GPU's remainder must keep the matmul's 64-wide tiles (ffn - ne a multiple of 64).
 int ane_channels(int ffn, int ne_req, int align = 64);
 
+// The split's memory beside the start plan, in MB, for `channels` intermediate channels of the 64-layer target. macOS
+// wires the slices' int8 weights (64 x 3 x 5120 x channels bytes) and surfaces while the ANE runs a short layer-major
+// window (the first request, a long prompt's 2- or 3-chunk tail) and lets them go 15-20 s later; the start plan does
+// not hold them. Measured on an M5 Pro 64 GB (12-10, 1 x 131,072 at share 5120): available memory fell 5,781 MB
+// under the plan's loaded figure, never under it with the split off. This is that plus one macOS level (655 MB),
+// scaled by the channels: 6,437 MB at 5120 (the M5 Pro's share), 4,506 MB at 3584 (the M5 Max's).
+inline long working_set_mb(int channels) { return channels <= 0 ? 0 : (long(channels) * 6437 + 5119) / 5120; }
+
 // rows x cols half values -> int8 + one fp16 scale per row (row max / 127).
 void quantize_rows(const uint16_t* w, int rows, int cols, int8_t* q, uint16_t* scale);
 

@@ -478,7 +478,22 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk, bool 
     }
   plan_prefetch();  // before the self-check: its forwards use the plan
   self_check();
-  if (ane_mode_ && layer_major_ && !wdq_.empty()) ane_prepare();
+  if (ane_mode_ && layer_major_ && !wdq_.empty()) {
+    if (ane_room_mb_ >= 0 && ane::working_set_mb(2048) > ane_room_mb_)  // not even the smallest trial share fits
+      ane_room_off(2048);
+    else
+      ane_prepare();
+  }
+}
+
+// The split off because its working set does not fit the room the start left (set_ane_room_mb).
+void Model::ane_room_off(int channels) {
+  ane_note_ = "Neural Engine split off: " + std::to_string(channels) + " channels need " +
+              std::to_string(ane::working_set_mb(channels)) + " MB beside the memory plan and the start left " +
+              std::to_string(ane_room_mb_) +
+              " MB (long prompts read about 8% slower; close applications and restart ragon-serve for it)";
+  std::fprintf(stderr, "metal model: %s\n", ane_note_.c_str());
+  ane_ne_ = 0;
 }
 
 void Model::mem_log(const char* when) const {
@@ -1206,6 +1221,7 @@ void Model::ane_build(size_t i, Layer& L) {
     ane_ne_ = ane_calibrate(L);
     std::fprintf(stderr, "metal model: Neural Engine split: %d of %d intermediate channels\n", ane_ne_, ffn_);
     if (ane_ne_ <= 0) return;
+    if (ane_room_mb_ >= 0 && ane::working_set_mb(ane_ne_) > ane_room_mb_) return ane_room_off(ane_ne_);
   }
   const size_t F = size_t(ffn_), H = size_t(hidden_), ne = size_t(ane_ne_);
   const uint16_t* g = wlay_.at(L.gate.dq_off).host<uint16_t>() + (F - ne) * H;

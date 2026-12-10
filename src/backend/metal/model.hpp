@@ -108,6 +108,12 @@ class Model {
 
   // full_logits: logits() holds a whole chunk of rows (the run tool's dump and teacher modes); otherwise 64 rows,
   // all that serving reads (one row, a speculative verify of <= 16, the drafter's block), and forward() stops on more.
+  // The MB the start leaves beside its plan for the Neural Engine split (before load; -1: no limit): after the share
+  // is calibrated the split runs only if its working set (ane::working_set_mb) fits, else it is off and ane_note says
+  // why. RAGON_METAL_ANE set by hand is not limited (the serve passes -1 then).
+  void set_ane_room_mb(long mb) { ane_room_mb_ = mb; }
+  int ane_channels() const { return ane_ne_ > 0 ? ane_ne_ : 0; }  // the split's channels after load; 0: off
+  const std::string& ane_note() const { return ane_note_; }      // why the room turned it off; empty otherwise
   void load(Queue& q, const std::string& dir, int max_ctx, int chunk, bool full_logits = false);
   // The start-up check load() ends with: a short fixed prompt through each attention path (a 64-row tile chunk, the
   // verify rows at 9 and 4 tokens, one decode token, and a 10-token sequence from position 0), twice; stops the
@@ -434,6 +440,8 @@ class Model {
   // rest. On by default because 39 SWE-bench tasks solved 28 with it against 25-27 without (M5 Max, 3584 channels).
   int ane_mode_ = 1;  // 0 off, 1 on, 2 on with the compile forced to fail
   int ane_ne_ = 0;    // channels on the ANE (0: not set up, or given up for good)
+  long ane_room_mb_ = -1;  // set_ane_room_mb
+  std::string ane_note_;
   bool ane_copy_ = false;  // the GPU buffers are copies of the ANE surfaces
   std::unique_ptr<ane::Ffn> ane_;
   View ane_in_, ane_out_;
@@ -442,6 +450,7 @@ class Model {
   void wlay_alloc();                      // the layer-major staging buffer wlay_, once
   int ane_calibrate(Layer& L);            // the share: trial slices against the GPU's FFN time, kept on disk per machine
   void ane_build(size_t i, Layer& L);     // layer i's int8 slice from the dequantized half weights in wlay_
+  void ane_room_off(int channels);        // the split off: its working set does not fit ane_room_mb_ (ane_note_)
   bool ane_layer(size_t i, int T) const;  // layer i's chunk of T rows takes the split
   void ane_tail_gpu(Layer& L, int T);     // the slice on the GPU after an ANE failure
 };
