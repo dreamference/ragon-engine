@@ -113,7 +113,6 @@ inline void gemv_store(device float* y, constant GemvArgs& a, uint rows, uint n,
 }
 
 // One simdgroup per output row n, 8 rows a threadgroup; each lane takes 16 weight bytes (32 values) a step.
-template <uint P>
 kernel void gemv_nvfp4(device const float* x [[buffer(0)]], device const uchar* w [[buffer(1)]],
                        device const uchar* sc [[buffer(2)]], device float* y [[buffer(3)]],
                        constant GemvArgs& a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
@@ -126,13 +125,13 @@ kernel void gemv_nvfp4(device const float* x [[buffer(0)]], device const uchar* 
   y += (ulong)tg.y * 8 * a.ldy;
   // plane tiles: the lane's 16 bytes of step s (values 32s..32s+31) are 1024 bytes after step s - 1's, the two scales
   // 128 bytes after; the 8 rows of the threadgroup read 128 contiguous bytes a step
-  device const uchar* wr = P ? w + tp_fp4(n, 0, a.K) : w + (ulong)n * (a.K / 2);
-  device const uchar* sr = P ? sc + tp_fp4_scale(n, 0, a.K) : sc + (ulong)n * (a.K / 16);
+  device const uchar* wr = w + tp_fp4(n, 0, a.K);
+  device const uchar* sr = sc + tp_fp4_scale(n, 0, a.K);
   float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
   const uint steps = a.K / 32;
   for (uint s = lane; s < steps; s += 32) {
-    const uint4 q = *(device const uint4*)(wr + (ulong)s * (P ? 1024 : 16));
-    const uint sv = *(device const ushort*)(sr + (ulong)s * (P ? 128 : 2));
+    const uint4 q = *(device const uint4*)(wr + (ulong)s * 1024);
+    const uint sv = *(device const ushort*)(sr + (ulong)s * 128);
     const float s0 = e4m3(sv & 0xFFu), s1 = e4m3(sv >> 8);
     float2 v[16];  // v[k] = values 2k, 2k+1 of the 32
     for (uint i = 0; i < 4; ++i)
@@ -155,7 +154,6 @@ kernel void gemv_nvfp4(device const float* x [[buffer(0)]], device const uchar* 
 }
 
 // FP8 rows: each lane takes 16 weight bytes (16 values) a step.
-template <uint P>
 kernel void gemv_fp8(device const float* x [[buffer(0)]], device const uchar* w [[buffer(1)]],
                      device float* y [[buffer(2)]], constant GemvArgs& a [[buffer(3)]],
                      uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
@@ -167,11 +165,11 @@ kernel void gemv_fp8(device const float* x [[buffer(0)]], device const uchar* w 
   x += (ulong)tg.y * 8 * a.ldx;
   y += (ulong)tg.y * 8 * a.ldy;
   // plane tiles: 4 steps (64 values) of the row are contiguous, the next 64 values 4096 bytes on
-  device const uchar* wr = P ? w + tp_fp8(n, 0, a.K) : w + (ulong)n * a.K;
+  device const uchar* wr = w + tp_fp8(n, 0, a.K);
   float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
   const uint steps = a.K / 16;
   for (uint s = lane; s < steps; s += 32) {
-    const uint4 q = *(device const uint4*)(wr + (P ? (ulong)(s >> 2) * 4096 + (s & 3u) * 16 : (ulong)s * 16));
+    const uint4 q = *(device const uint4*)(wr + (ulong)(s >> 2) * 4096 + (s & 3u) * 16);
     float2 v[8];
     for (uint i = 0; i < 4; ++i) {
       v[2 * i] = fp8x2(q[i]);
@@ -191,14 +189,6 @@ kernel void gemv_fp8(device const float* x [[buffer(0)]], device const uchar* w 
   fold_scale(acc, fpart, a, lane, sg, ftp);
   gemv_store(y, a, rows, n, acc, kFp8Unscale, lane, ftp, fnw, fxw, fpo, sg, tg.x);
 }
-
-#define GEMV_ROW_INST(K, NAME, P, ...)                                                                                 \
-  template [[host_name(NAME)]] kernel void K<P>(__VA_ARGS__, uint2, uint, uint, device const float*,                  \
-                                                 device const float*, device float*, device float*);
-GEMV_ROW_INST(gemv_nvfp4, "gemv_nvfp4", 1, device const float*, device const uchar*, device const uchar*, device float*, constant GemvArgs&)
-GEMV_ROW_INST(gemv_nvfp4, "gemv_nvfp4_rm", 0, device const float*, device const uchar*, device const uchar*, device float*, constant GemvArgs&)
-GEMV_ROW_INST(gemv_fp8, "gemv_fp8", 1, device const float*, device const uchar*, device float*, constant GemvArgs&)
-GEMV_ROW_INST(gemv_fp8, "gemv_fp8_rm", 0, device const float*, device const uchar*, device float*, constant GemvArgs&)
 
 // ---- Q4: the Mac-native 4-bit projection option (affine, groups of 64) -------------------------------
 // Built at load time from an FP8 projection (q4_quant). Layout per row n:
@@ -261,13 +251,12 @@ kernel void dq_q4(device const uchar* w [[buffer(0)]], device const uchar* sb [[
 
 // FP8 [N][K] -> Q4: one thread per group of 64 values. Searches a shrunken [min, max] range for the least squared
 // error, refines (scale, bias) by least squares on the chosen codes, and quantizes with the half-rounded pair.
-template <uint P>
 kernel void q4_quant(device const uchar* src [[buffer(0)]], device uchar* w [[buffer(1)]],
                      device half2* sb [[buffer(2)]], constant uint2& ng [[buffer(3)]],  // (groups, K)
                      uint i [[thread_position_in_grid]]) {
   if (i >= ng.x) return;
   const uint kg = ng.y / 64;  // group i = row i / kg, values 64 (i % kg) .. + 63: one 64-byte run of the FP8 tiles
-  device const uint4* sr = (device const uint4*)(src + (P ? tp_fp8(i / kg, 64 * (i % kg), ng.y) : (ulong)i * 64));
+  device const uint4* sr = (device const uint4*)(src + tp_fp8(i / kg, 64 * (i % kg), ng.y));
   float v[64];
   for (uint k = 0; k < 4; ++k) {
     const uint4 q = sr[k];
@@ -341,8 +330,6 @@ kernel void q4_quant(device const uchar* src [[buffer(0)]], device uchar* w [[bu
     wo[word] = o;
   }
 }
-template [[host_name("q4_quant")]] kernel void q4_quant<1>(device const uchar*, device uchar*, device half2*, constant uint2&, uint);
-template [[host_name("q4_quant_rm")]] kernel void q4_quant<0>(device const uchar*, device uchar*, device half2*, constant uint2&, uint);
 
 // BF16 rows: each lane takes 16 bytes (8 values) a step.
 kernel void gemv_bf16(device const float* x [[buffer(0)]], device const uchar* w [[buffer(1)]],
@@ -1050,13 +1037,12 @@ template [[host_name("x_half_t_q4")]] kernel void x_half_t<1>(device const float
 // end: K split 8 ways keeps enough simdgroups in flight (MLP 47 ms at 8 rows vs 55 with 4 per threadgroup, 2K step).
 // G = 1 (the drafter's sparse head): output column j is weight row gr[j] for j < gnr[0], -inf past it.
 constant constexpr uint kTcCols = 16, kTcSg = 8;
-// P = 1 reads the weights in plane tiles (tp_pack below) instead of rows: the 64 rows of a tile lie side by side per
-// group of k, so the 8 consecutive columns a simdgroup decodes are one contiguous 128-byte run per load instead of 8
-// runs a row apart. Same values, same arithmetic, same order: the output is bit-identical to P = 0.
-// MR (16 or 32) activation rows a matmul and C (16 or 32) columns a simdgroup. The lane batches run P 1 with C 32:
-// one 32x32x64 op at 17..32 rows (MR 32) feeds each decoded weight tile to the matrix unit once for both row tiles,
-// and C 32 halves the x loads a column; 0.68x gemv_tc32's time on the 27B's MLP down at 32 rows (M5 Pro).
-template <uint F, uint G, uint Tiles, uint P = 0, uint MR = 16, uint C = kTcCols>
+// NVFP4 and FP8 weights come from the plane tiles: the 8 consecutive columns a simdgroup decodes are one contiguous
+// 128-byte run per load (rows: 8 runs a row apart); Q4 stays in rows.
+// MR (16 or 32) activation rows a matmul and C (16 or 32) columns a simdgroup. NVFP4/FP8 run C 32: one 32x32x64 op at
+// 17..32 rows (MR 32) feeds each decoded weight tile to the matrix unit once for both row tiles, and C 32 halves the x
+// loads a column; 0.68x the 16-column row-major kernel's time on the 27B's MLP down at 32 rows (M5 Pro).
+template <uint F, uint G, uint Tiles, uint MR = 16, uint C = kTcCols>
 kernel void gemv_tc(device half* xh [[buffer(0)]], device const uchar* w [[buffer(1)]],
                     device const uchar* sc [[buffer(2)]], device float* y [[buffer(3)]],
                     constant GemvArgs& a [[buffer(4)]], device const uint* gr [[buffer(5)]],
@@ -1097,14 +1083,14 @@ kernel void gemv_tc(device half* xh [[buffer(0)]], device const uchar* w [[buffe
     for (uint ni = 0; ni < NI; ++ni) {
       const uint n = wn[ni];
       if (F == 2) {  // FP8: the lane's 16 k are 16 bytes, exact in a half; the per-tensor scale is a.scale
-        const uint4 q8 = *(device const uint4*)(w + (P ? tp_fp8(n, k0, a.K) : (ulong)n * a.K + k0) + 16 * c);
+        const uint4 q8 = *(device const uint4*)(w + tp_fp8(n, k0, a.K) + 16 * c);
 #pragma unroll
         for (uint b = 0; b < 16; ++b) v[ni][b] = half(e4m3((q8[b >> 2] >> (8 * (b & 3u))) & 0xFFu));
         continue;
       }
-      const uint2 q = *(device const uint2*)(w + (P && F == 0 ? tp_fp4(n, k0 + 16 * c, a.K) : (ulong)n * (a.K / 2) + k0 / 2 + 8 * c));
+      const uint2 q = *(device const uint2*)(w + (F == 0 ? tp_fp4(n, k0 + 16 * c, a.K) : (ulong)n * (a.K / 2) + k0 / 2 + 8 * c));
       if (F == 0) {
-        const float s = e4m3(sc[P ? tp_fp4_scale(n, k0 + 16 * c, a.K) : (ulong)n * (a.K / 16) + k0 / 16 + c]) * kFp4Unscale;
+        const float s = e4m3(sc[tp_fp4_scale(n, k0 + 16 * c, a.K)]) * kFp4Unscale;
 #pragma unroll
         for (uint b = 0; b < 8; ++b) {
           const float2 f = fp4x2((b < 4 ? q.x : q.y) >> (8 * (b & 3u))) * s;
@@ -1161,29 +1147,18 @@ kernel void gemv_tc(device half* xh [[buffer(0)]], device const uchar* w [[buffe
     if (tile + 1 < NOps) threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
-#define GEMV_TC_INST(NAME, F, G, T) GEMV_TCP_INST(NAME, F, G, T, 0)
-#define GEMV_TCP_INST(NAME, F, G, T, P)                                                                                 \
-  template [[host_name(NAME)]] kernel void gemv_tc<F, G, T, P>(device half*, device const uchar*, device const uchar*,     \
-                                                         device float*, constant GemvArgs&, device const uint*,      \
-                                                         device const uint*, uint, uint, uint);
-GEMV_TC_INST("gemv_tc_nvfp4_rm", 0, 0, 1)
-GEMV_TC_INST("gemv_tc_q4", 1, 0, 1)
-GEMV_TCP_INST("gemv_tcg_nvfp4", 0, 1, 1, 1)
-GEMV_TC_INST("gemv_tcg_nvfp4_rm", 0, 1, 1)
-GEMV_TC_INST("gemv_tcg_q4", 1, 1, 1)
-
-GEMV_TC_INST("gemv_tc32_nvfp4_rm", 0, 0, 2)
-GEMV_TC_INST("gemv_tc32_q4", 1, 0, 2)
-GEMV_TC_INST("gemv_tc_fp8_rm", 2, 0, 1)
-GEMV_TC_INST("gemv_tc32_fp8_rm", 2, 0, 2)
-#define GEMV_TCX_INST(NAME, F, T, P, MR, C)                                                                           \
-  template [[host_name(NAME)]] kernel void gemv_tc<F, 0, T, P, MR, C>(device half*, device const uchar*,                 \
+#define GEMV_TC_INST(NAME, F, G, T, MR, C)                                                                            \
+  template [[host_name(NAME)]] kernel void gemv_tc<F, G, T, MR, C>(device half*, device const uchar*,                   \
                                                         device const uchar*, device float*, constant GemvArgs&,        \
                                                         device const uint*, device const uint*, uint, uint, uint);
-GEMV_TCX_INST("gemv_tpmc32_nvfp4", 0, 2, 1, 32, 32)
-GEMV_TCX_INST("gemv_tpmc32_fp8", 2, 2, 1, 32, 32)
-GEMV_TCX_INST("gemv_tpc_nvfp4", 0, 1, 1, 16, 32)
-GEMV_TCX_INST("gemv_tpc_fp8", 2, 1, 1, 16, 32)
+GEMV_TC_INST("gemv_tc_q4", 1, 0, 1, 16, 16)
+GEMV_TC_INST("gemv_tc32_q4", 1, 0, 2, 16, 16)
+GEMV_TC_INST("gemv_tcg_nvfp4", 0, 1, 1, 16, 16)
+GEMV_TC_INST("gemv_tcg_q4", 1, 1, 1, 16, 16)
+GEMV_TC_INST("gemv_tpc_nvfp4", 0, 0, 1, 16, 32)
+GEMV_TC_INST("gemv_tpc_fp8", 2, 0, 1, 16, 32)
+GEMV_TC_INST("gemv_tpmc32_nvfp4", 0, 0, 2, 32, 32)
+GEMV_TC_INST("gemv_tpmc32_fp8", 2, 0, 2, 32, 32)
 
 // ---- The batched verify's GEMM on the tensor units (9..32 activation rows: several sessions' verify rows) -------
 // y[T][N] (=|+=) scale * x[T][K] W^T for T <= MR (16 or 32), the weights decoded in the kernel: a threadgroup owns 64
@@ -1199,24 +1174,24 @@ struct Blk32 {
   uint4 a, b;  // the block's weight words (b: FP8's second half)
   uint s;      // NVFP4: two e4m3 scales; Q4: the half2 (scale, bias)
 };
-// block kb32 of row n (values 32 kb32 .. + 31; kb = K / 32 blocks a row); P 1: NVFP4/FP8 plane tiles
-template <uint F, uint P>
+// block kb32 of row n (values 32 kb32 .. + 31; kb = K / 32 blocks a row): NVFP4/FP8 from the plane tiles, Q4 rows
+template <uint F>
 inline Blk32 load32(device const uchar* w, device const uchar* sc, uint n, uint kb32, uint kb) {
   Blk32 k;
-  const ulong i = (ulong)n * kb + kb32;
   if (F == 2) {
-    device const uint4* p = (device const uint4*)(w + (P ? tp_fp8(n, 32 * kb32 & ~63u, 32 * kb) + (32 * kb32 & 63u) : i * 32));
+    device const uint4* p = (device const uint4*)(w + tp_fp8(n, 32 * kb32 & ~63u, 32 * kb) + (32 * kb32 & 63u));
     k.a = p[0];
     k.b = p[1];
     k.s = 0;
-  } else if (F == 0 && P) {
+  } else if (F == 0) {
     k.a = *(device const uint4*)(w + tp_fp4(n, 32 * kb32, 32 * kb));
     k.b = uint4(0);
     k.s = *(device const ushort*)(sc + tp_fp4_scale(n, 32 * kb32, 32 * kb));
   } else {
+    const ulong i = (ulong)n * kb + kb32;
     k.a = ((device const uint4*)w)[i];
     k.b = uint4(0);
-    k.s = F == 0 ? uint(((device const ushort*)sc)[i]) : ((device const uint*)sc)[i >> 1];
+    k.s = ((device const uint*)sc)[i >> 1];
   }
   return k;
 }
@@ -1242,17 +1217,17 @@ inline void put32(Blk32 k, threadgroup half2* o) {
 }
 
 // this thread's blocks of the BN x BK tile at k0: block b = tid + p NT is row b / (BK / 32), 32 values (b % (BK / 32))
-template <uint F, uint P, uint BK, uint NB, uint NT, uint PT>
+template <uint F, uint BK, uint NB, uint NT, uint PT>
 inline void fetch32(thread Blk32* nx, device const uchar* w, device const uchar* sc, uint tid, uint n0, uint N, uint kb,
                     uint k0) {
 #pragma unroll
   for (uint p = 0; p < PT; ++p) {
     const uint b = tid + p * NT;
-    if (b < NB) nx[p] = load32<F, P>(w, sc, min(n0 + b / (BK / 32), N - 1), k0 / 32 + b % (BK / 32), kb);
+    if (b < NB) nx[p] = load32<F>(w, sc, min(n0 + b / (BK / 32), N - 1), k0 / 32 + b % (BK / 32), kb);
   }
 }
 
-template <uint F, uint MR, uint P = (F != 1)>
+template <uint F, uint MR>
 kernel void mmt(device const half* xh [[buffer(0)]], device const uchar* w [[buffer(1)]],
                 device const uchar* sc [[buffer(2)]], device float* y [[buffer(3)]],
                 constant GemvArgs& a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
@@ -1273,14 +1248,14 @@ kernel void mmt(device const half* xh [[buffer(0)]], device const uchar* w [[buf
   for (uint16_t i = 0; i < cY.get_capacity(); ++i)
     if (cY.is_valid_element(i)) cY[i] = 0.0f;
   Blk32 nx[PT];
-  fetch32<F, P, BK, NB, NT, PT>(nx, w, sc, tid, n0, a.N, kb, kbeg);
+  fetch32<F, BK, NB, NT, PT>(nx, w, sc, tid, n0, a.N, kb, kbeg);
   for (uint k0 = kbeg; k0 < kbeg + kl; k0 += BK) {
 #pragma unroll
     for (uint p = 0; p < PT; ++p) {
       const uint b = tid + p * NT;
       put32<F>(nx[p], (threadgroup half2*)(ws + (b / (BK / 32)) * BK + (b % (BK / 32)) * 32));
     }
-    if (k0 + BK < kbeg + kl) fetch32<F, P, BK, NB, NT, PT>(nx, w, sc, tid, n0, a.N, kb, k0 + BK);
+    if (k0 + BK < kbeg + kl) fetch32<F, BK, NB, NT, PT>(nx, w, sc, tid, n0, a.N, kb, k0 + BK);
     for (uint j = tid; j < MR * BK / 8; j += NT) {
       const uint r = j / (BK / 8), c = j % (BK / 8);
       ((threadgroup uint4*)xs)[j] = ((device const uint4*)(xh + (ulong)r * a.K + k0))[c];
@@ -1300,9 +1275,8 @@ kernel void mmt(device const half* xh [[buffer(0)]], device const uchar* w [[buf
       *p = a.add ? *p + c : c;
     }
 }
-#define MMT(F, FN, MR) MMTP(F, FN, MR, (F != 1), "")
-#define MMTP(F, FN, MR, P, SFX)                                                                                      \
-  template [[host_name("mmt" #MR "_" FN SFX)]] kernel void mmt<F, MR, P>(device const half*, device const uchar*,   \
+#define MMT(F, FN, MR)                                                                                               \
+  template [[host_name("mmt" #MR "_" FN)]] kernel void mmt<F, MR>(device const half*, device const uchar*,          \
                                                                   device const uchar*, device float*,               \
                                                                   constant GemvArgs&, uint2, uint2, uint);
 MMT(0, "nvfp4", 16)
@@ -1317,14 +1291,6 @@ MMT(2, "fp8", 64)
 MMT(0, "nvfp4", 128)
 MMT(1, "q4", 128)
 MMT(2, "fp8", 128)
-MMTP(0, "nvfp4", 16, 0, "_rm")
-MMTP(0, "nvfp4", 32, 0, "_rm")
-MMTP(0, "nvfp4", 64, 0, "_rm")
-MMTP(0, "nvfp4", 128, 0, "_rm")
-MMTP(2, "fp8", 16, 0, "_rm")
-MMTP(2, "fp8", 32, 0, "_rm")
-MMTP(2, "fp8", 64, 0, "_rm")
-MMTP(2, "fp8", 128, 0, "_rm")
 
 // y[t][n] (=|+=) scale * (sum over the S splits of part[s][t][n]) for t < T: mmt's K splits, added in split order.
 kernel void mmt_sum(device const float* part [[buffer(0)]], device float* y [[buffer(1)]],
@@ -1338,14 +1304,13 @@ kernel void mmt_sum(device const float* part [[buffer(0)]], device float* y [[bu
 }
 
 // NVFP4 tiles -> half [N][K] (without the global scale): one thread per 32 values; nk = (N K / 32, K).
-template <uint P>
 kernel void dq_nvfp4(device const uchar* w [[buffer(0)]], device const uchar* sc [[buffer(1)]],
                      device half* out [[buffer(2)]], constant uint2& nk [[buffer(3)]],
                      uint i [[thread_position_in_grid]]) {
   if (i >= nk.x) return;
   const uint n = i / (nk.y / 32), k = 32 * (i % (nk.y / 32));
-  const uint4 q = P ? *(device const uint4*)(w + tp_fp4(n, k, nk.y)) : ((device const uint4*)w)[i];
-  const uint sv = P ? *(device const ushort*)(sc + tp_fp4_scale(n, k, nk.y)) : ((device const ushort*)sc)[i];
+  const uint4 q = *(device const uint4*)(w + tp_fp4(n, k, nk.y));
+  const uint sv = *(device const ushort*)(sc + tp_fp4_scale(n, k, nk.y));
   const float s0 = e4m3(sv & 0xFFu) * kFp4Unscale, s1 = e4m3(sv >> 8) * kFp4Unscale;
   device half2* o = (device half2*)(out + (ulong)i * 32);
   for (uint k = 0; k < 4; ++k)
@@ -1353,23 +1318,17 @@ kernel void dq_nvfp4(device const uchar* w [[buffer(0)]], device const uchar* sc
 }
 
 // FP8 tiles -> half [N][K] (without the per-tensor scale): one thread per 16 values; nk = (N K / 16, K).
-template <uint P>
 kernel void dq_fp8(device const uchar* w [[buffer(0)]], device half* out [[buffer(1)]],
                    constant uint2& nk [[buffer(2)]], uint i [[thread_position_in_grid]]) {
   if (i >= nk.x) return;
   const uint n = i / (nk.y / 16), k = 16 * (i % (nk.y / 16));
-  const uint4 q = *(device const uint4*)(w + (P ? tp_fp8(n, k & ~63u, nk.y) + (k & 63u) : (ulong)i * 16));
+  const uint4 q = *(device const uint4*)(w + tp_fp8(n, k & ~63u, nk.y) + (k & 63u));
   device half2* o = (device half2*)(out + (ulong)i * 16);
   for (uint k = 0; k < 4; ++k) {
     o[2 * k] = half2(fp8x2(q[k]) * kFp8Unscale);
     o[2 * k + 1] = half2(fp8x2(q[k] >> 16) * kFp8Unscale);
   }
 }
-
-template [[host_name("dq_nvfp4")]] kernel void dq_nvfp4<1>(device const uchar*, device const uchar*, device half*, constant uint2&, uint);
-template [[host_name("dq_nvfp4_rm")]] kernel void dq_nvfp4<0>(device const uchar*, device const uchar*, device half*, constant uint2&, uint);
-template [[host_name("dq_fp8")]] kernel void dq_fp8<1>(device const uchar*, device half*, constant uint2&, uint);
-template [[host_name("dq_fp8_rm")]] kernel void dq_fp8<0>(device const uchar*, device half*, constant uint2&, uint);
 
 // x [T][ldx] f32 -> half [Mpad][K] (rows >= T zero; saturated to the half range).
 kernel void x_half(device const float* x [[buffer(0)]], device half* out [[buffer(1)]],
