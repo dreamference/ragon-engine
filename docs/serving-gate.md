@@ -48,7 +48,8 @@ Written down before each release's run, and the same for every release:
 - every greedy output equal, token for token, to the previous release's output for the same request (L1-L4, P2,
   P3; in P2 the requests both releases finished, since the ballast refuses a different set each run); a change
   that moves an output says why, and `tests/validate` holds its new references;
-- L1 and L2 throughput no lower than the previous release's median minus its spread;
+- L1 and L2 throughput no lower than the previous release's median minus its spread, with no request refused or
+  failed in L1, L2 or P4 (a speed row measures only the requests that ran);
 - L4 time to first token within the bar of the release plan;
 - P1-P4 as in the table, with no exception;
 - during P2-P4 no freeze (two memory samples, taken every 0.5 s, never more than 30 s apart) and the server not
