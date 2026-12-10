@@ -8,7 +8,9 @@
 #include "core/accept.hpp"
 #include "core/lookup.hpp"
 
+#include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <mach/mach.h>
 #include <sys/sysctl.h>
 #include <sys/mman.h>
@@ -209,21 +211,25 @@ static const char* kPfx = "model.language_model.";
 
 Lin Model::lin_of(Checkpoint& ck_, const std::string& prefix) {
   Lin l;
-  Tensor w = ck_.get(prefix + ".weight");
-  l.w = w.v;
+  Tensor w;
+  const uint8_t* wb = ck_.bytes(prefix + ".weight", w);
   l.N = uint32_t(w.shape[0]);
-  if (w.dtype == "U8") {
+  if (w.dtype == "U8") {  // NVFP4 and FP8: read by Model::tile only (the GPU reads the tiles)
     l.fmt = Lin::kNvfp4;
     l.K = uint32_t(w.shape[1] * 2);
-    l.sc = ck_.get(prefix + ".weight_scale").v;
+    l.src_w = wb;
+    Tensor s;
+    l.src_sc = ck_.bytes(prefix + ".weight_scale", s);
     l.scale = ck_.scalar(prefix + ".weight_scale_2");
   } else if (w.dtype == "F8_E4M3") {
     l.fmt = Lin::kFp8;
     l.K = uint32_t(w.shape[1]);
+    l.src_w = wb;
     l.scale = ck_.scalar(prefix + ".weight_scale");
   } else if (w.dtype == "BF16") {
     l.fmt = Lin::kBf16;
     l.K = uint32_t(w.shape[1]);
+    l.w = ck_.get(prefix + ".weight").v;
   } else {
     fail(prefix + ": unsupported weight dtype " + w.dtype);
   }
@@ -605,7 +611,15 @@ void Model::tile(Checkpoint& ck, const std::vector<Lin*>& all) {
   const auto t0 = std::chrono::steady_clock::now();
   const size_t page = size_t(getpagesize());
   auto up = [&](size_t b) { return (b + page - 1) / page * page; };
-  std::string key = "ragon metal plane tiles 1\n" + ck.identity();
+  // line 2 names the checkpoint's files alone: a tile file with the same line 2 and another key is stale (the
+  // checkpoint changed in place) and goes when this one is written
+  const std::string ident = ck.identity();
+  std::string files = "files";
+  for (size_t a = 0, b; (b = ident.find('\n', a)) != std::string::npos; a = b + 1) {
+    const std::string ln = ident.substr(a, b - a);
+    files += " " + ln.substr(0, ln.rfind(' ', ln.rfind(' ') - 1));
+  }
+  std::string key = "ragon metal plane tiles 1\n" + files + "\n" + ident;
   for (Lin* l : ls) {
     if (l->ldw || l->K % (l->fmt == Lin::kFp8 ? 64 : 32)) fail("tiles: K not a whole number of groups");
     key += std::to_string(int(l->fmt)) + " " + std::to_string(l->N) + " " + std::to_string(l->K) + "\n";
@@ -640,9 +654,9 @@ void Model::tile(Checkpoint& ck, const std::vector<Lin*>& all) {
     dispatch_apply(jobs.size(), DISPATCH_APPLY_AUTO, ^(size_t j) {
       const Lin& l = *ls[jobs[j].first];
       if (l.fmt == Lin::kFp8)
-        tiles::pack_fp8_tile(l.w.host<uint8_t>(), l.N, l.K, jobs[j].second, base + woff[jobs[j].first]);
+        tiles::pack_fp8_tile(l.src_w, l.N, l.K, jobs[j].second, base + woff[jobs[j].first]);
       else
-        tiles::pack_fp4_tile(l.w.host<uint8_t>(), l.sc.host<uint8_t>(), l.N, l.K, jobs[j].second,
+        tiles::pack_fp4_tile(l.src_w, l.src_sc, l.N, l.K, jobs[j].second,
                              base + woff[jobs[j].first], base + soff[jobs[j].first]);
     });
   };
@@ -658,6 +672,23 @@ void Model::tile(Checkpoint& ck, const std::vector<Lin*>& all) {
     ::close(fd);
   }
   if (!map) {  // pack into a new file beside it, then rename: a crash or a second loader never sees half a file
+    for (NSString* f in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:dir error:nil]) {
+      const std::string old = std::string([dir UTF8String]) + "/" + [f UTF8String];
+      if (![f hasPrefix:@"tiles-"]) continue;
+      if (NSRange r = [f rangeOfString:@".bin.tmp"]; r.location != NSNotFound) {  // a loader killed while packing
+        const int pid = int([[f substringFromIndex:r.location + r.length] intValue]);
+        if (pid > 0 && kill(pid, 0) != 0 && errno == ESRCH) ::unlink(old.c_str());
+        continue;
+      }
+      if (![f hasSuffix:@".bin"] || old == path) continue;
+      char hb[4096] = {};
+      const int ofd = ::open(old.c_str(), O_RDONLY);
+      if (ofd < 0) continue;
+      const ssize_t got = ::read(ofd, hb, sizeof hb - 1);
+      ::close(ofd);
+      const char* l2 = got > 16 ? std::strchr(hb + 16, '\n') : nullptr;
+      if (l2 && std::strncmp(l2 + 1, (files + "\n").c_str(), files.size() + 1) == 0) ::unlink(old.c_str());
+    }
     struct statvfs vs;
     const bool room = statvfs([dir UTF8String], &vs) == 0 && uint64_t(vs.f_bavail) * vs.f_frsize > total + (size_t(2) << 30);
     const std::string tmp = path + ".tmp" + std::to_string(getpid());
@@ -692,6 +723,7 @@ void Model::tile(Checkpoint& ck, const std::vector<Lin*>& all) {
       ls[i]->w = v.at(woff[i]);
       if (ls[i]->fmt == Lin::kNvfp4) ls[i]->sc = v.at(soff[i]);
       ls[i]->tiles = true;
+      ls[i]->src_w = ls[i]->src_sc = nullptr;
     }
     return;
   }
@@ -701,12 +733,13 @@ void Model::tile(Checkpoint& ck, const std::vector<Lin*>& all) {
     if (!b) fail("tiles: cannot wrap " + path);
     return View{b, 0};
   };
-  for (size_t i = 0; i < ls.size(); ++i) {  // the checkpoint's row-major views are dropped here: never wired again
+  for (size_t i = 0; i < ls.size(); ++i) {
     Lin& l = *ls[i];
     const bool fp8 = l.fmt == Lin::kFp8;
     l.w = wrap(woff[i], fp8 ? tiles::fp8_bytes(l.N, l.K) : tiles::fp4_bytes(l.N, l.K));
     if (!fp8) l.sc = wrap(soff[i], tiles::fp4_scale_bytes(l.N, l.K));
     l.tiles = true;
+    l.src_w = l.src_sc = nullptr;
   }
   std::fprintf(stderr, "metal model: weight tiles %s (%.2f GiB, %zu tensors, %.1f s): %s\n", how,
                double(total) / (1 << 30), ls.size(),

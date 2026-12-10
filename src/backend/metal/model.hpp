@@ -33,6 +33,7 @@ class Checkpoint {
   void open(Queue& q, const std::string& dir);
   bool has(const std::string& name) const { return where_.count(name) != 0; }
   Tensor get(const std::string& name);    // a view over the tensor's pages (copied if not 16-byte aligned)
+  const uint8_t* bytes(const std::string& name, Tensor& t) { return locate(name, t); }  // no GPU buffer
   View f32(const std::string& name);       // a small tensor converted to f32 on the host
   float scalar(const std::string& name);
   size_t mapped_bytes() const { return mapped_; }
@@ -65,6 +66,8 @@ struct Lin {
   size_t dq_off = 0;
   // NVFP4 and FP8: w (and NVFP4's sc) hold 64-row plane tiles (tiles.hpp), the only copy; every reader checks it
   bool tiles = false;
+  const uint8_t* src_w = nullptr;   // NVFP4/FP8 until Model::tile: the checkpoint's row-major bytes (no GPU buffer:
+  const uint8_t* src_sc = nullptr;  // a tile file already packed leaves these pages untouched)
 };
 
 struct Layer {
