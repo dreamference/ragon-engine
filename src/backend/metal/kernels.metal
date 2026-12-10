@@ -113,42 +113,58 @@ inline void gemv_store(device float* y, constant GemvArgs& a, uint rows, uint n,
 }
 
 // One simdgroup per output row n, 8 rows a threadgroup; each lane takes 16 weight bytes (32 values) a step.
+// Plane tiles put a row's 16 bytes of step s 1024 bytes after those of step s - 1: read lane by lane, one load
+// touches 32 cache lines (up N 17408 K 5120 decode: 160 us against 105 us row-major on an M2 Ultra). So the
+// threadgroup stages 32 steps of its 8 rows (128 contiguous bytes a step) in threadgroup memory first; every lane
+// then does the row-major kernel's arithmetic in its order (same bits).
 kernel void gemv_nvfp4(device const float* x [[buffer(0)]], device const uchar* w [[buffer(1)]],
                        device const uchar* sc [[buffer(2)]], device float* y [[buffer(3)]],
                        constant GemvArgs& a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
-                       uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], FOLD_ARGS) {
+                       uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                       uint tid [[thread_index_in_threadgroup]], FOLD_ARGS) {
   threadgroup float ftp[8];
+  threadgroup uint4 tw[32][8];   // [step][row]: the codes of 32 steps
+  threadgroup ushort ts[32][8];  // their two E4M3 scales
   const uint n = tg.x * 8 + sg;
-  if (n >= a.N) return;
+  const bool live = n < a.N;  // a row past N still stages: the tile's padding rows are in the buffer (zero)
   const uint rows = min(kRows, a.rows - tg.y * 8);
   x += (ulong)tg.y * 8 * a.ldx;
   y += (ulong)tg.y * 8 * a.ldy;
-  // plane tiles: the lane's 16 bytes of step s (values 32s..32s+31) are 1024 bytes after step s - 1's, the two scales
-  // 128 bytes after; the 8 rows of the threadgroup read 128 contiguous bytes a step
-  device const uchar* wr = w + tp_fp4(n, 0, a.K);
-  device const uchar* sr = sc + tp_fp4_scale(n, 0, a.K);
+  device const uchar* wt = w + tp_fp4(tg.x * 8, 0, a.K);  // the 8 rows sit in one tile: row r is 16 r bytes on
+  device const uchar* st = sc + tp_fp4_scale(tg.x * 8, 0, a.K);
   float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
   const uint steps = a.K / 32;
-  for (uint s = lane; s < steps; s += 32) {
-    const uint4 q = *(device const uint4*)(wr + (ulong)s * 1024);
-    const uint sv = *(device const ushort*)(sr + (ulong)s * 128);
-    const float s0 = e4m3(sv & 0xFFu), s1 = e4m3(sv >> 8);
-    float2 v[16];  // v[k] = values 2k, 2k+1 of the 32
-    for (uint i = 0; i < 4; ++i)
-      for (uint j = 0; j < 4; ++j) v[i * 4 + j] = fp4x2(q[i] >> (8 * j));
-    for (uint m = 0; m < kRows; ++m) {
-      if (m >= rows) break;
-      device const float4* xr = (device const float4*)(x + (ulong)m * a.ldx + s * 32);
-      float b0 = 0, b1 = 0;
-      for (uint i = 0; i < 4; ++i) {
-        const float4 xa = xr[i];
-        b0 += dot(v[2 * i], xa.xy) + dot(v[2 * i + 1], xa.zw);
-        const float4 xb = xr[i + 4];
-        b1 += dot(v[8 + 2 * i], xb.xy) + dot(v[8 + 2 * i + 1], xb.zw);
-      }
-      acc[m] += s0 * b0 + s1 * b1;
+  for (uint s0 = 0; s0 < steps; s0 += 32) {
+    const uint j = tid >> 3, r = tid & 7u;
+    if (s0 + j < steps) {
+      tw[j][r] = *(device const uint4*)(wt + (ulong)(s0 + j) * 1024 + r * 16);
+      ts[j][r] = *(device const ushort*)(st + (ulong)(s0 + j) * 128 + r * 2);
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint s = s0 + lane;
+    if (live && s < steps) {
+      const uint4 q = tw[lane][sg];
+      const uint sv = ts[lane][sg];
+      const float s0f = e4m3(sv & 0xFFu), s1f = e4m3(sv >> 8);
+      float2 v[16];  // v[k] = values 2k, 2k+1 of the 32
+      for (uint i = 0; i < 4; ++i)
+        for (uint k = 0; k < 4; ++k) v[i * 4 + k] = fp4x2(q[i] >> (8 * k));
+      for (uint m = 0; m < kRows; ++m) {
+        if (m >= rows) break;
+        device const float4* xr = (device const float4*)(x + (ulong)m * a.ldx + s * 32);
+        float b0 = 0, b1 = 0;
+        for (uint i = 0; i < 4; ++i) {
+          const float4 xa = xr[i];
+          b0 += dot(v[2 * i], xa.xy) + dot(v[2 * i + 1], xa.zw);
+          const float4 xb = xr[i + 4];
+          b1 += dot(v[8 + 2 * i], xb.xy) + dot(v[8 + 2 * i + 1], xb.zw);
+        }
+        acc[m] += s0f * b0 + s1f * b1;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
+  if (!live) return;
   fold_scale(acc, fpart, a, lane, sg, ftp);
   gemv_store(y, a, rows, n, acc, kFp4Unscale, lane, ftp, fnw, fxw, fpo, sg, tg.x);
 }
