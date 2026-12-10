@@ -2,7 +2,8 @@
 """The memory ballast of the serving gate (docs/serving-gate.md, steps P2 and P4): takes the host's MemAvailable
 down to a target and holds it there until signalled.
 
-    ballast.py --target-mb 10240 [--floor-mb 8192] [--cap-mb 65536] [--max-seconds 1800] [--log FILE]
+    ballast.py --target-mb 10240 [--floor-mb 8192] [--cap-mb 65536] [--allow-no-server]
+    [--max-seconds 1800] [--log FILE]
 
 It maps anonymous memory in chunks, locks each chunk (mlock, so the kernel cannot swap it out and give the memory
 back; on macOS a locked page is wired, as the GPU's buffers are while it runs) and writes every page with a random
@@ -22,6 +23,7 @@ import ctypes
 import json
 import os
 import signal
+import subprocess
 import sys
 import time
 
@@ -35,6 +37,57 @@ SETTLE_MB = 256    # within this of the target the ballast holds still
 
 
 PATTERN = os.urandom(MB)   # one random MB, repeated: no 16 KiB page of it compresses
+
+
+WIRE_MARGIN_MB = 8192      # macOS: kept clear of the kernel's wired limit
+WIRE_MAX_MB = 98304        # macOS: never more than 96 GiB wired, on any host
+WIRE_FRACTION = 0.75       # macOS: nor more than this share of hw.memsize
+
+
+def wired_ceiling_mb(total_mb, user_wire_limit_bytes=None):
+    """macOS: the most the ballast may wire: min(96 GiB, 75% of memory), and when the user wire limit is readable,
+    that limit less 8 GiB (64 GiB mini: 45,547 MB). 0 when the host's memory is unknown. It bounds a runaway; it did
+    not cause or prevent the 12-09 watchdog panic (studio-1, no server, 58,880 MB locked, ceiling 98,304 MB): the
+    no-server refusal in guard() is what covers that case."""
+    if not total_mb or total_mb <= 0:
+        return 0
+    ceiling = min(WIRE_MAX_MB, int(total_mb * WIRE_FRACTION))
+    if user_wire_limit_bytes and user_wire_limit_bytes > 0:
+        ceiling = min(ceiling, max(0, user_wire_limit_bytes // MB - WIRE_MARGIN_MB))
+    return ceiling
+
+
+def read_wire_limit():
+    """macOS: the bytes of vm.global_user_wire_limit (else vm.user_wire_limit), None when unreadable."""
+    for name in ("vm.global_user_wire_limit", "vm.user_wire_limit"):
+        out = (hostmem._sysctl(name) + [""])[0].strip()
+        if out.isdigit() and int(out) > 0:
+            return int(out)
+    return None
+
+
+def server_running():
+    """True when a ragon-serve process is alive (exact process name)."""
+    try:
+        return subprocess.run(["pgrep", "-x", "ragon-serve"], capture_output=True).returncode == 0
+    except OSError:
+        return False
+
+
+def guard(cap_mb, allow_no_server=False, darwin=None, total_mb=None, wire_limit="read", server=None):
+    """(cap_mb to use, error or None). Off macOS the cap is returned unchanged. On macOS the cap is clamped to the
+    wired ceiling and a run with no ragon-serve alive is refused unless allow_no_server."""
+    if not (hostmem.MAC if darwin is None else darwin):
+        return cap_mb, None
+    total = hostmem.total_mb() if total_mb is None else total_mb
+    ceiling = wired_ceiling_mb(total, read_wire_limit() if wire_limit == "read" else wire_limit)
+    if ceiling <= 0:
+        return 0, ("host memory unreadable: refusing to lock memory" if not total or total <= 0 else
+                   f"the wired ceiling of this {total} MB host is 0 MB: refusing to lock memory")
+    cap_mb = min(cap_mb, ceiling)
+    if not (server_running() if server is None else server) and not allow_no_server:
+        return 0, "no ragon-serve is running: refusing to wire memory (pass --allow-no-server for a control run)"
+    return cap_mb, None
 
 
 def check_target(target_mb, floor_mb=FLOOR_MB):
@@ -116,6 +169,8 @@ def main(argv=None):
     ap.add_argument("--floor-mb", type=int, default=FLOOR_MB)
     ap.add_argument("--cap-mb", type=int, default=96 * 1024)
     ap.add_argument("--max-seconds", type=float, default=1800)
+    ap.add_argument("--allow-no-server", action="store_true",
+                    help="macOS: run although no ragon-serve is alive (the cap is still clamped)")
     ap.add_argument("--chunk-mb", type=int, default=CHUNK_MB)
     ap.add_argument("--log")
     a = ap.parse_args(argv)
@@ -123,6 +178,11 @@ def main(argv=None):
     if why:
         print("ballast: " + why, file=sys.stderr)
         return 2
+    cap, why = guard(a.cap_mb, a.allow_no_server)
+    if why:
+        print("ballast: " + why, file=sys.stderr)
+        return 3
+    a.cap_mb = cap
     parent = die_with_parent()
     try:
         with open("/proc/self/oom_score_adj", "w") as f:

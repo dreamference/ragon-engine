@@ -1187,5 +1187,60 @@ class MakeRoom(unittest.TestCase):
         self.assertEqual(room["after"], {"mem_available_mb": 103800, "mem_free_mb": None, "cached_mb": 9000})
 
 
+class WiredCap(unittest.TestCase):
+    """macOS: the wired ceiling and the no-server refusal (12-09 watchdog incident); Linux and Windows unchanged."""
+
+    def test_ceiling_64_gib_with_sysctl_limit(self):
+        self.assertEqual(b.wired_ceiling_mb(65536, 56349970923), 56349970923 // (1 << 20) - 8192)
+        self.assertEqual(b.wired_ceiling_mb(65536), 49152)
+
+    def test_ceiling_128_gib(self):
+        self.assertEqual(b.wired_ceiling_mb(131072), 98304)
+        self.assertEqual(b.wired_ceiling_mb(131072, 120 << 30), 98304)   # 120 GiB limit - 8 GiB = 112 GiB: 96 GiB wins
+        self.assertEqual(b.wired_ceiling_mb(131072, 100 << 30), 100 * 1024 - 8192)
+
+    def test_unknown_memory(self):
+        self.assertEqual(b.wired_ceiling_mb(0), 0)
+        self.assertEqual(b.guard(65536, darwin=True, total_mb=0, wire_limit=None, server=True)[0], 0)
+        self.assertIsNotNone(b.guard(65536, darwin=True, total_mb=0, wire_limit=None, server=True)[1])
+
+    def test_small_host_says_its_ceiling_is_zero(self):
+        cap, why = b.guard(1000, darwin=True, total_mb=8192, wire_limit=6270652252, server=True)
+        self.assertEqual(cap, 0)
+        self.assertIn("ceiling of this 8192 MB host is 0 MB", why)
+
+    def test_cap_is_clamped_on_darwin(self):
+        self.assertEqual(b.guard(1 << 30, darwin=True, total_mb=65536, wire_limit=56349970923, server=True),
+                         (56349970923 // (1 << 20) - 8192, None))
+        self.assertEqual(b.guard(1000, darwin=True, total_mb=131072, wire_limit=None, server=True), (1000, None))
+        self.assertEqual(b.guard(131072, darwin=True, total_mb=131072, wire_limit=None, server=True), (98304, None))
+
+    def test_no_server_refused_on_darwin(self):
+        cap, why = b.guard(1000, darwin=True, total_mb=65536, wire_limit=None, server=False)
+        self.assertEqual(cap, 0)
+        self.assertIn("no ragon-serve", why)
+
+    def test_no_server_allowed_with_flag_keeps_the_clamp(self):
+        self.assertEqual(b.guard(1 << 30, allow_no_server=True, darwin=True, total_mb=131072, wire_limit=None,
+                                 server=False), (98304, None))
+
+    def test_other_platforms_unchanged(self):
+        self.assertEqual(b.guard(1 << 30, darwin=False, total_mb=65536, server=False), (1 << 30, None))
+
+    def test_main_refuses_without_a_server_on_darwin(self):
+        import unittest.mock as um
+        with um.patch.object(b.hostmem, "MAC", True), um.patch.object(b.hostmem, "total_mb", return_value=65536), \
+                um.patch.object(b, "read_wire_limit", return_value=None), \
+                um.patch.object(b, "server_running", return_value=False), \
+                um.patch.object(b.hostmem, "available_mb", side_effect=AssertionError("must not read memory")):
+            self.assertEqual(b.main(["--target-mb", "20000"]), 3)
+
+    def test_gate_room_squeeze_passes_allow_no_server(self):
+        import re
+        src = open(os.path.join(HERE, "gate.py")).read()
+        self.assertIn('"--cap-mb", str(cap), "--allow-no-server"', src)
+        self.assertIsNone(re.search(r'start_ballast.*allow-no-server', src))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -416,7 +416,7 @@ class Gate:
         t0, before = time.time(), mem_now()
         cap = hostmem.total_mb()
         squeeze = subprocess.Popen([sys.executable, str(HERE / "ballast.py"), "--target-mb", str(ROOM_TARGET_MB),
-                                    "--cap-mb", str(cap), "--max-seconds", str(ROOM_WAIT_S),
+                                    "--cap-mb", str(cap), "--allow-no-server", "--max-seconds", str(ROOM_WAIT_S),
                                     "--log", str(d / "room.jsonl")], stdin=subprocess.DEVNULL)
         while time.time() - t0 < ROOM_WAIT_S and squeeze.poll() is None:
             m = mem_now()
