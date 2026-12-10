@@ -305,9 +305,9 @@ void gemm_bench(Queue& q) {
       [e setBytes:pa length:16 atIndex:2];
       [q.pre(e) dispatchThreads:MTLSizeMake(s.K, 32, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
       q.sync();
-      const std::string k = s.F == 1 ? std::string(T > 16 ? "gemv_tc32_" : "gemv_tc_") + f
-                                     : std::string(T > 16 ? "gemv_tpmc32_" : "gemv_tpc_") + f;
-      const uint32_t C = s.F == 1 ? 16 : 32;
+      const bool wide = s.F != 1 && T > 16;  // as Model::gemv
+      const std::string k = std::string(wide ? "gemv_tpmc32_" : T > 16 ? "gemv_tc32_" : "gemv_tc_") + f;
+      const uint32_t C = wide ? 32 : 16;
       timed(k, T, [&](uint32_t c) {
         GemvArgs a{s.N, s.K, s.K, s.N, T, 1.0f, 0, 0, 0};
         id<MTLComputeCommandEncoder> e2 = q.encoder();
@@ -692,8 +692,8 @@ void test_gemv_tc(Queue& q) {
         [q.pre(e) dispatchThreads:MTLSizeMake(K, T > 16 ? 32 : 16, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         const GemvArgs a{ncols, K, K, ncols, uint32_t(T), 1.0f, 0, 0, 0};
         const std::string f = fmt == 0 ? "nvfp4" : fmt == 1 ? "q4" : "fp8";
-        const bool tp = fmt != 1 && !gather;  // NVFP4/FP8: 32 columns a simdgroup (the sparse head's gather: 16)
-        const std::string k = (gather ? "gemv_tcg_" : tp ? (T > 16 ? "gemv_tpmc32_" : "gemv_tpc_") : T > 16 ? "gemv_tc32_" : "gemv_tc_") + f;
+        const bool tp = fmt != 1 && !gather && T > 16;  // NVFP4/FP8 lane batches: 32 columns a simdgroup (else 16)
+        const std::string k = (gather ? "gemv_tcg_" : tp ? "gemv_tpmc32_" : T > 16 ? "gemv_tc32_" : "gemv_tc_") + f;
         [e setComputePipelineState:q.pipe(k.c_str())];
         bind(e, {xt, wv, sv, y});
         bind_args(e, 4, a);
