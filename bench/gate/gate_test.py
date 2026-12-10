@@ -163,6 +163,24 @@ class PassRule(unittest.TestCase):
         r["P2"][1]["outputs"]["t03#0"] = "other"
         self.assertIn("P2#2 finished requests equal to the unloaded run", failing(p.evaluate(r)))
 
+    def test_p2_and_p3_fall_back_to_the_first_repetitions_unloaded_run(self):
+        # row 35 (12-10, mini-2) ran L2-8-cold once and copied it into reps 2 and 3, still labelled rep 1
+        r = run()
+        r["L2-8-cold"] = [dict(r["L2-8-cold"][0]) for _ in range(3)]
+        r["L2-16-warm"] = [r["L2-16-warm"][0]]
+        cs = p.evaluate(r)
+        self.assertNotIn("P2#2 finished requests equal to the unloaded run", failing(cs))
+        d = {c["name"]: c["detail"] for c in cs}
+        p2_3 = d["P2#3 finished requests equal to the unloaded run"]
+        self.assertTrue(p2_3.startswith("against rep 1's unloaded run"), p2_3)
+        self.assertEqual(d["P2#1 finished requests equal to the unloaded run"], "")
+        self.assertTrue(d["P3#2 outputs equal to the unloaded run"].startswith("against rep 1's unloaded run"))
+        r["P2"][2]["outputs"]["t03#0"] = "other"
+        self.assertIn("P2#3 finished requests equal to the unloaded run", failing(p.evaluate(r)))
+        r = run()
+        r["L2-8-cold"] = []
+        self.assertIn("P2#2 finished requests equal to the unloaded run", failing(p.evaluate(r)))
+
     def test_a_refused_request_fails_a_speed_row(self):
         # 12-10 mini-2: L1 passed with 12 of 16 turns refused with host_memory_low and no ballast
         line = ("t04#0: HTTP 503: host memory low: 14417 MB available, below the 16384 MB this server keeps free")

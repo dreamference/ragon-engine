@@ -109,6 +109,19 @@ def diff(a, b):
     return sorted(k for k in set(a) | set(b) if a.get(k) != b.get(k))
 
 
+def reference(records, step, rep):
+    """The unloaded run of `step` that P2 or P3 of repetition `rep` is compared with, and its repetition: the
+    repetition's own run, else the first repetition's (the Mac rows run the unloaded load once per build; greedy
+    unloaded outputs are equal across repetitions, which "outputs equal across repetitions" checks). (None, None)
+    when the run has none."""
+    runs = {r["rep"]: r.get("outputs") or {} for r in records.get(step) or []}
+    if rep in runs:
+        return runs[rep], rep
+    if runs:
+        return runs[min(runs)], min(runs)
+    return None, None
+
+
 def evaluate(records, previous=None, reps=3, steps=None):
     """The checks, as a list of {name, ok, detail}; ok is True, False, or None for "not compared" and for a step the
     run left out (gate.py --steps; `steps` the records it planned, None for all)."""
@@ -208,7 +221,6 @@ def evaluate(records, previous=None, reps=3, steps=None):
             add(f"{step}#{r['rep']} no request refused or failed", r["errors"] == 0,
                 f"{r['errors']} of {n} requests" + (f"; {first}" if first else ""))
 
-    unloaded = {r["rep"]: r.get("outputs") or {} for r in records.get("L2-8-cold") or []}
     for r in records.get("P2") or []:
         rep, p = r["rep"], r.get("probe") or {}
         add(f"P2#{rep} a new request is refused with 503 host_memory_low and Retry-After",
@@ -218,12 +230,14 @@ def evaluate(records, previous=None, reps=3, steps=None):
         add(f"P2#{rep} every request finished or was refused with host_memory_low", not other,
             f"{len(r.get('outputs') or {})} finished, {r.get('refused', 0)} refused" +
             (f"; other errors: {'; '.join(other[:3])}" if other else ""))
-        base = unloaded.get(rep)
+        base, of = reference(records, "L2-8-cold", rep)
         if base is None:
             add(f"P2#{rep} finished requests equal to the unloaded run", False, "no unloaded L2-8-cold run")
         else:
             bad = [k for k in r.get("outputs") or {} if r["outputs"][k] != base.get(k)]
-            add(f"P2#{rep} finished requests equal to the unloaded run", not bad, ", ".join(bad[:8]))
+            add(f"P2#{rep} finished requests equal to the unloaded run", not bad,
+                "; ".join(x for x in ((f"against rep {of}'s unloaded run" if of != rep else ""),
+                                      ", ".join(bad[:8])) if x))
         add(f"P2#{rep} /health answered throughout", r.get("health_failures") == 0 and r.get("health_checks", 0) > 0,
             f"{r.get('health_failures')} failures in {r.get('health_checks')} checks")
         add(f"P2#{rep} the memory guard never fired", r.get("guard_fired") is False, r.get("guard_line") or "")
@@ -254,14 +268,15 @@ def evaluate(records, previous=None, reps=3, steps=None):
             add(f"{step}#{r['rep']} no freeze (memory samples at most {FREEZE_S:.0f} s apart)",
                 g is not None and g <= FREEZE_S, f"longest gap {g} s")
 
-    unloaded = {r["rep"]: r.get("outputs") or {} for r in records.get("L2-16-warm") or []}
     for r in records.get("P3") or []:
         rep = r["rep"]
         add(f"P3#{rep} no request failed", r.get("errors") == 0, f"{r.get('errors')} errors")
         add(f"P3#{rep} sessions were evicted (LRU)", (r.get("evictions") or 0) > 0, f"{r.get('evictions')} evictions")
-        base = unloaded.get(rep)
+        base, of = reference(records, "L2-16-warm", rep)
         bad = diff(base, r.get("outputs") or {}) if base is not None else ["no unloaded L2-16-warm run"]
-        add(f"P3#{rep} outputs equal to the unloaded run", not bad, ", ".join(bad[:8]))
+        add(f"P3#{rep} outputs equal to the unloaded run", not bad,
+            "; ".join(x for x in ((f"against rep {of}'s unloaded run" if base is not None and of != rep else ""),
+                                  ", ".join(bad[:8])) if x))
 
     for step in STORE_STEPS:
         for r in records.get(step) or []:
