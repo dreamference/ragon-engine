@@ -936,10 +936,11 @@ void Model::gemv(const Lin& l, View x, View y, int T, int ldx, int ldy, bool add
     }
     GemvArgs a{l.N, l.K, uint32_t(ldx), uint32_t(ldy), uint32_t(T), l.scale, add ? 1u : 0u, eps_, 0};
     const char* f = l.fmt == Lin::kQ4 ? "q4" : l.fmt == Lin::kFp8 ? "fp8" : "nvfp4";
-    // NVFP4/FP8 tiles: 17..32 rows (lane batches) 32 columns a simdgroup (gemv_tpmc32: 0.68-0.81x the 16-column
-    // kernel's time at 32 rows on an M5 Pro); up to 16 rows (one stream's verify) 16 columns (gemv_tc: 0.83x the
-    // 32-column time at 8 rows on an M2 Ultra). Every choice gives the same bits. Q4: gemv_tc / gemv_tc32
-    const bool wide = l.fmt != Lin::kQ4 && T > 16;
+    // NVFP4/FP8 tiles: 17..32 rows (lane batches) 32 columns a simdgroup on Apple 9/10 (gemv_tpmc32: 0.68-0.81x the
+    // 16-column kernel's time at 32 rows on an M5 Pro), 16 columns on an M2 (the 32-column kernel takes 1.09-1.23x
+    // there); up to 16 rows (one stream's verify) 16 columns (gemv_tc: 0.83x the 32-column time at 8 rows on an M2
+    // Ultra). Every choice gives the same bits. Q4: gemv_tc / gemv_tc32
+    const bool wide = l.fmt != Lin::kQ4 && T > 16 && flash_lay_ == 0;
     const std::string kn = std::string(wide ? "gemv_tpmc32_" : T > 16 ? "gemv_tc32_" : "gemv_tc_") + f;
     const uint32_t C = wide ? 32 : 16;
     [e setComputePipelineState:q_->pipe(kn.c_str())];

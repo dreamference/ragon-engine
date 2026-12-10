@@ -1093,20 +1093,29 @@ kernel void gemv_tc(device half* xh [[buffer(0)]], device const uchar* w [[buffe
     const uint j = min(n0 + nb + 8 * ni, nr - 1);
     wn[ni] = G ? gr[j] : j;
   }
+  // the lane's weight and scale bytes at k0 = 0; a step adds whole blocks (tiles: k0 / 32 groups, FP8 k0 / 64), so the
+  // tile address is not recomputed per load
+  ulong wb[NI], sb[NI];
+#pragma unroll
+  for (uint ni = 0; ni < NI; ++ni) {
+    const uint n = wn[ni];
+    wb[ni] = F == 2 ? tp_fp8(n, 0, a.K) + 16 * c : F == 0 ? tp_fp4(n, 16 * c, a.K) : (ulong)n * (a.K / 2) + 8 * c;
+    sb[ni] = F == 0 ? tp_fp4_scale(n, 16 * c, a.K) : 0;
+  }
   for (uint k0 = sg * KS; k0 < a.K; k0 += kTcSg * KS) {
     half v[NI][16];  // v[ni][psi]: column nb + 8 ni, nibble psi of the lane's 8 bytes
 #pragma unroll
     for (uint ni = 0; ni < NI; ++ni) {
       const uint n = wn[ni];
       if (F == 2) {  // FP8: the lane's 16 k are 16 bytes, exact in a half; the per-tensor scale is a.scale
-        const uint4 q8 = *(device const uint4*)(w + tp_fp8(n, k0, a.K) + 16 * c);
+        const uint4 q8 = *(device const uint4*)(w + wb[ni] + (ulong)(k0 / 64) * 4096);
 #pragma unroll
         for (uint b = 0; b < 16; ++b) v[ni][b] = half(e4m3((q8[b >> 2] >> (8 * (b & 3u))) & 0xFFu));
         continue;
       }
-      const uint2 q = *(device const uint2*)(w + (F == 0 ? tp_fp4(n, k0 + 16 * c, a.K) : (ulong)n * (a.K / 2) + k0 / 2 + 8 * c));
+      const uint2 q = *(device const uint2*)(w + wb[ni] + (F == 0 ? (ulong)(k0 / 32) * 1024 : k0 / 2));
       if (F == 0) {
-        const float s = e4m3(sc[tp_fp4_scale(n, k0 + 16 * c, a.K)]) * kFp4Unscale;
+        const float s = e4m3(sc[sb[ni] + (ulong)(k0 / 32) * 128]) * kFp4Unscale;
 #pragma unroll
         for (uint b = 0; b < 8; ++b) {
           const float2 f = fp4x2((b < 4 ? q.x : q.y) >> (8 * (b & 3u))) * s;
@@ -1173,6 +1182,8 @@ GEMV_TC_INST("gemv_tcg_nvfp4", 0, 1, 1, 16, 16)
 GEMV_TC_INST("gemv_tcg_q4", 1, 1, 1, 16, 16)
 GEMV_TC_INST("gemv_tc_nvfp4", 0, 0, 1, 16, 16)
 GEMV_TC_INST("gemv_tc_fp8", 2, 0, 1, 16, 16)
+GEMV_TC_INST("gemv_tc32_nvfp4", 0, 0, 2, 16, 16)
+GEMV_TC_INST("gemv_tc32_fp8", 2, 0, 2, 16, 16)
 GEMV_TC_INST("gemv_tpmc32_nvfp4", 0, 0, 2, 32, 32)
 GEMV_TC_INST("gemv_tpmc32_fp8", 2, 0, 2, 32, 32)
 

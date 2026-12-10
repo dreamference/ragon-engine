@@ -305,17 +305,20 @@ void gemm_bench(Queue& q) {
       [e setBytes:pa length:16 atIndex:2];
       [q.pre(e) dispatchThreads:MTLSizeMake(s.K, 32, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
       q.sync();
-      const bool wide = s.F != 1 && T > 16;  // as Model::gemv
-      const std::string k = std::string(wide ? "gemv_tpmc32_" : T > 16 ? "gemv_tc32_" : "gemv_tc_") + f;
-      const uint32_t C = wide ? 32 : 16;
-      timed(k, T, [&](uint32_t c) {
-        GemvArgs a{s.N, s.K, s.K, s.N, T, 1.0f, 0, 0, 0};
-        id<MTLComputeCommandEncoder> e2 = q.encoder();
-        [e2 setComputePipelineState:q.pipe(k.c_str())];
-        bind(e2, {xp32, ws[c], s.F == 2 ? ws[c] : ss[c], y});
-        bind_args(e2, 4, a);
-        [q.pre(e2) dispatchThreadgroups:MTLSizeMake((s.N + C - 1) / C, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-      });
+      for (int narrow = 0; narrow < 2; ++narrow) {  // 17..32 rows: gemv_tpmc32 (Apple 9/10) and gemv_tc32 (M2)
+        if (narrow && (s.F == 1 || T <= 16)) continue;
+        const bool wide = s.F != 1 && T > 16 && !narrow;
+        const std::string k = std::string(wide ? "gemv_tpmc32_" : T > 16 ? "gemv_tc32_" : "gemv_tc_") + f;
+        const uint32_t C = wide ? 32 : 16;
+        timed(k, T, [&](uint32_t c) {
+          GemvArgs a{s.N, s.K, s.K, s.N, T, 1.0f, 0, 0, 0};
+          id<MTLComputeCommandEncoder> e2 = q.encoder();
+          [e2 setComputePipelineState:q.pipe(k.c_str())];
+          bind(e2, {xp32, ws[c], s.F == 2 ? ws[c] : ss[c], y});
+          bind_args(e2, 4, a);
+          [q.pre(e2) dispatchThreadgroups:MTLSizeMake((s.N + C - 1) / C, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        });
+      }
     }
     for (uint32_t T : {1u, 8u}) {  // the row GEMV: decode (1 row) and 8 rows a pass
       const std::string k = "gemv_" + f;
@@ -682,7 +685,7 @@ void test_gemv_tc(Queue& q) {
         }
       }
       const View wv = upload(q, tw), sv = upload(q, ts), xt = q.alloc(size_t(32) * K * 2);
-      auto run = [&](const std::vector<float>& x, int T, uint32_t ncols, const View* gather) {
+      auto run = [&](const std::vector<float>& x, int T, uint32_t ncols, const View* gather, bool narrow = false) {
         const View xv = upload(q, x), y = q.alloc(size_t(T) * ncols * 4);
         id<MTLComputeCommandEncoder> e = q.encoder();
         const uint32_t pa[4] = {K, uint32_t(T), K, 0};
@@ -692,7 +695,7 @@ void test_gemv_tc(Queue& q) {
         [q.pre(e) dispatchThreads:MTLSizeMake(K, T > 16 ? 32 : 16, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         const GemvArgs a{ncols, K, K, ncols, uint32_t(T), 1.0f, 0, 0, 0};
         const std::string f = fmt == 0 ? "nvfp4" : fmt == 1 ? "q4" : "fp8";
-        const bool tp = fmt != 1 && !gather && T > 16;  // NVFP4/FP8 lane batches: 32 columns a simdgroup (else 16)
+        const bool tp = fmt != 1 && !gather && T > 16 && !narrow;  // NVFP4/FP8 lane batches: 32 columns (else 16)
         const std::string k = (gather ? "gemv_tcg_" : tp ? "gemv_tpmc32_" : T > 16 ? "gemv_tc32_" : "gemv_tc_") + f;
         [e setComputePipelineState:q.pipe(k.c_str())];
         bind(e, {xt, wv, sv, y});
@@ -730,6 +733,9 @@ void test_gemv_tc(Queue& q) {
              "gemv_tc rows do not depend on the other rows, " + tag);
       const auto x32 = randv(size_t(32) * K);
       const auto y32 = run(x32, 32, N, nullptr);
+      if (fmt != 1)  // the M2's lane batches: 16 columns
+        expect(same(run(x32, 32, N, nullptr, true).data(), y32.data(), size_t(32) * N),
+               "gemv_tc32 (16 columns) == gemv_tpmc32 (32 columns) bit for bit, " + tag);
       for (int first = 0; first < 32; first += 8) {
         const std::vector<float> lane(x32.begin() + size_t(first) * K, x32.begin() + size_t(first + 8) * K);
         const auto solo = run(lane, 8, N, nullptr);
