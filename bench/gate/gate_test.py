@@ -59,7 +59,7 @@ def run(reps=3):
         recs["P3"].append({"done": True, "rep": rep, "server": {"sparse_head": True}, "outputs": outputs(),
                            "errors": 0, "evictions": 12, "memory": {"longest_gap_s": 0.5}})
         recs["P4"].append({"done": True, "rep": rep, "server": {"sparse_head": True}, "admitted_after_s": 0.6,
-                           "metrics": {"stream_decode_tps_mean": 30.2}, "memory": {"longest_gap_s": 0.5}})
+                           "errors": 0, "metrics": {"stream_decode_tps_mean": 30.2}, "memory": {"longest_gap_s": 0.5}})
     return recs
 
 
@@ -162,6 +162,27 @@ class PassRule(unittest.TestCase):
         r = run()
         r["P2"][1]["outputs"]["t03#0"] = "other"
         self.assertIn("P2#2 finished requests equal to the unloaded run", failing(p.evaluate(r)))
+
+    def test_a_refused_request_fails_a_speed_row(self):
+        # 12-10 mini-2: L1 passed with 12 of 16 turns refused with host_memory_low and no ballast
+        line = ("t04#0: HTTP 503: host memory low: 14417 MB available, below the 16384 MB this server keeps free")
+        for step, name in (("L1", "L1#2 no request refused or failed"),
+                           ("L2-8-cold", "L2-8-cold#2 no request refused or failed"),
+                           ("P4", "P4#2 no request refused or failed")):
+            r = run()
+            r[step][1].update(errors=12, error_lines=[line])
+            r[step][1].setdefault("metrics", {})["requests"] = 16
+            cs = p.evaluate(r)
+            self.assertEqual(failing(cs), [name], step)
+            detail = next(c["detail"] for c in cs if c["name"] == name)
+            self.assertTrue(detail.startswith("12 of 16 requests; t04#0: HTTP 503"), detail)
+        r = run()
+        del r["L1"][1]["errors"]
+        r["L1"][1]["done"] = False
+        self.assertEqual(failing(p.evaluate(r)), ["L1 ran 3 times"])   # no load ran: only its "ran" line
+        cs = p.evaluate(run())
+        self.assertEqual(len([c for c in cs if c["name"].endswith("no request refused or failed")]),
+                         3 * (2 + len(p.L2)))
 
     def test_p2_mac_swap_is_judged_against_the_ballast_only_control(self):
         # owner ruling 12-08: the engine's own swap beyond the ballast-only control may be at most 2,048 MB

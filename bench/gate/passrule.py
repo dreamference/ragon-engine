@@ -8,7 +8,7 @@ re-evaluates a recorded run, for instance against another previous release.
 
 The rule, as the document writes it:
   - every greedy output equal to the previous release (L1-L4, P2, P3);
-  - L1 and L2 throughput at or above the previous median minus its spread;
+  - L1 and L2 throughput at or above the previous median minus its spread, with no request refused or failed (P4 too);
   - L4 time to first token within the release plan's bar (no bar yet: the number is reported);
   - P1-P4 as the table writes them, without exception; P4's decode at or above the L1 bar (p4_bar).
 Every L1 and P2+P4 server must start with the prefix KV store it asked for (store_line): a server that got less is a
@@ -195,6 +195,18 @@ def evaluate(records, previous=None, reps=3, steps=None):
                 + ("; it started loading" if c.get("loading_seen") else ""))
         if not r.get("refusals"):
             add(f"P1#{r.get('rep')} refusals recorded", False, "none")
+
+    # A speed row measures the requests that ran, so a refused or failed one fails it (12-10, mini-2: L1 passed with
+    # 12 of 16 turns refused with host_memory_low and no ballast). P4's run comes after the release and is held to the
+    # same; P2 refuses by design and P3 has its own line.
+    for step in ["L1"] + L2 + ["P4"]:
+        for r in records.get(step) or []:
+            if "errors" not in r:   # a step that stopped before its load has its "ran" line
+                continue
+            first = (r.get("error_lines") or [""])[0][:160]
+            n = (r.get("metrics") or {}).get("requests")
+            add(f"{step}#{r['rep']} no request refused or failed", r["errors"] == 0,
+                f"{r['errors']} of {n} requests" + (f"; {first}" if first else ""))
 
     unloaded = {r["rep"]: r.get("outputs") or {} for r in records.get("L2-8-cold") or []}
     for r in records.get("P2") or []:

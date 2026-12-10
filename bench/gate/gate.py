@@ -637,7 +637,7 @@ class Gate:
             # Its time to first token is a cache hit (P2 sent the same turns): only decode is compared with L1.
             self.save(rep, "P4", {"done": rc == 0 and admitted is not None, "exit": rc, "server": s.record(),
                                   "admitted_after_s": admitted, "memory_recovered_after_s": recovered,
-                                  "outputs_info": outputs, "errors": len(errors),
+                                  "outputs_info": outputs, "errors": len(errors), "error_lines": errors[:10],
                                   "metrics": metrics})
         if mac:
             p2.update(ballast_hold_s=round(t_rel - t_b, 1), control=self.p2_control(rep, d, cfg, t_rel - t_b))
