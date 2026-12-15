@@ -171,6 +171,7 @@
 #include "serve/kv_policy.hpp"
 #include "serve/fanout.hpp"
 #include "serve/floor.hpp"
+#include "serve/idle_trim.hpp"
 #include "serve/pairing.hpp"
 #include "serve/step_trace.hpp"
 #include "serve/stop_ban.hpp"
@@ -659,6 +660,18 @@ class Scheduler {
       while (true) {
         if (stop_) return false;
         const auto now = std::chrono::steady_clock::now();
+        // The idle trim (serve/idle_trim.hpp): kIdleTrimAfter (20 s) with nothing queued or running returns the
+        // heap's free pages, once per idle period. Outside mu_, so submit() never waits for it; a job that arrives
+        // during it (3-5 ms) is looked at on the next turn.
+        if (kHeapTrim && idle_trim_.due(!running_.empty() || !queue_.empty(), now)) {
+          l.unlock();
+          trim_heap();
+          const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - now).count();
+          std::fprintf(stderr, "heap: idle trim after %llds, %.1f ms\n",
+                       static_cast<long long>(kIdleTrimAfter.count()), ms);
+          l.lock();
+          continue;
+        }
         // A job that could not be placed is looked at again when something changed (a new job, a request
         // ended) or once a second (a protection expires, a waiting client leaves).
         // A job waiting for KV pages that are being freed (P4b) is looked at again at every turn.
@@ -674,8 +687,9 @@ class Scheduler {
         }
         if (!running_.empty()) return true;
         kv_gauges();  // the pool's gauges stay current while nothing runs
-        if (queue_.empty()) cv_.wait(l);
-        else cv_.wait_for(l, std::chrono::seconds(1));
+        if (!queue_.empty()) cv_.wait_for(l, std::chrono::seconds(1));
+        else if (const auto until = idle_trim_.deadline()) cv_.wait_until(l, *until);  // the idle trim's turn
+        else cv_.wait(l);
       }
     }
     start(std::move(job));
@@ -1887,6 +1901,7 @@ class Scheduler {
   bool kv_wait_ = false;  // pick() left a job waiting for KV pages that eviction or retirement frees (P4b)
   bool last_chunk_oldest_ = false;  // the last prefill chunk read was the oldest waiting prefill's (prefill_next)
   long admitted_ = 0;     // requests admitted so far (Running::admitted)
+  IdleTrim idle_trim_;    // the idle period's heap trim (serve/idle_trim.hpp), under mu_
   std::chrono::steady_clock::time_point last_look_{};
   // Touched by the engine thread only.
   std::vector<std::unique_ptr<Running>> running_;
@@ -2672,6 +2687,7 @@ class Factory : public proxygen::RequestHandlerFactory {
 constexpr long kFanoutPlainAboveDrafting = 6;
 
 int main(int argc, char** argv) try {
+  ragon::serve::fix_mmap_threshold();  // before the heap grows (serve/idle_trim.hpp)
   std::string model_dir, host = "0.0.0.0", name;
   double draft_off_below = 1.5;  // the drafter-off guard (BACKLOG 10)
   int port = 8000, max_context = 0, draft_block = 12, lookup = 1, lookup_min = 8, checkpoints = 8, tree_nodes = 7, prefix_kv_mb = -1,
