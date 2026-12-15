@@ -53,8 +53,9 @@ enum class IdleNext {
 };
 
 // The idle rule: one trim per idle period, kIdleTrimAfter after it began. A period begins at the first turn with
-// nothing running, nothing queued and no HTTP request open (the first turn after start included) and ends at the
-// next turn with any of them, or when a job is admitted (busy()).
+// nothing running, nothing queued and no HTTP request open (the first turn after start included). It ends when a
+// request opens (request_open(), at once, so a request that opens and closes between two turns still ends it), when a
+// job is admitted (busy()), and at a turn that sees a job running or queued.
 class IdleTrim {
  public:
   using Clock = std::chrono::steady_clock;
@@ -67,7 +68,15 @@ class IdleTrim {
     trimmed_ = false;
   }
 
-  IdleNext next(bool running, bool queued, bool open, Clock::time_point now) {
+  // An HTTP request that may submit a job opened or closed; the scheduler calls these under its lock.
+  void request_open() {
+    ++open_;
+    busy();
+  }
+  void request_closed() { --open_; }
+
+  IdleNext next(bool running, bool queued, Clock::time_point now) {
+    const bool open = open_ > 0;
     if (running || queued || open) {
       busy();
       return running ? IdleNext::Run : queued ? IdleNext::Poll : IdleNext::Forever;
@@ -88,6 +97,7 @@ class IdleTrim {
 
  private:
   bool on_;
+  int open_ = 0;  // HTTP requests open
   std::optional<Clock::time_point> idle_since_;
   bool trimmed_ = false;
 };

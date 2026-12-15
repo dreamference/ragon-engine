@@ -7,6 +7,8 @@
 // - Each connection has one thread, which is the "event base" of the request on it: the handler's callbacks
 //   (onRequest, onBody, onEOM, requestComplete, onError) and every closure posted with runInEventBaseThread or
 //   tryRunAfterDelay run on it, one at a time, posted closures in post order.
+// - onRequest() comes once the request's head is read, as in proxygen, and its body follows (onBody, onEOM); a body
+//   that cannot be read (the client leaves, or it is malformed) ends the request with onError() instead of onEOM().
 // - requestComplete() is called once the response's EOM has been written, after the callback or closure that wrote it
 //   has returned (never from inside sendWithEOM, since Handler::finish deletes the handler); onError() instead when the
 //   client goes away first (a failed write, or the peer closing the connection, checked every 100 ms while a response

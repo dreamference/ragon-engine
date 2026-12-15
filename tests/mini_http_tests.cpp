@@ -30,7 +30,7 @@ using proxygen::ResponseBuilder;
 
 namespace {
 
-std::atomic<int> g_completed{0}, g_errors{0};
+std::atomic<int> g_completed{0}, g_errors{0}, g_started{0};
 
 class Toy : public proxygen::RequestHandler {
  public:
@@ -39,6 +39,7 @@ class Toy : public proxygen::RequestHandler {
     method_ = m->getMethodString();
     probe_ = m->getHeaders().getSingleOrEmpty("x-probe");
     evb_ = folly::EventBaseManager::get()->getEventBase();
+    g_started++;
   }
   void onBody(std::unique_ptr<folly::IOBuf> b) noexcept override { body_.append(std::move(b)); }
   void onEOM() noexcept override {
@@ -212,6 +213,35 @@ int main() {
     const std::string r = get_until(s, "\x01never", buf);  // until the server closes
     check(r.find("POST:abcd") != std::string::npos && r.find("Connection: close") != std::string::npos,
           "content-length body, connection closed after the response");
+    close_sock(s);
+  }
+  {  // a body still arriving: the handler has the request from its head on, then the body and the answer
+    const int before = g_started.load();
+    sock_t s = dial(port);
+    std::string buf;
+    put(s, "POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\nab");
+    check(wait_for(g_started, before + 1, 2000), "onRequest once the head is read, before the body is complete");
+    put(s, "cd");
+    const std::string r = get_until(s, "POST:abcd", buf);
+    check(r.find("POST:abcd") != std::string::npos, "the body that arrived later is delivered whole");
+    close_sock(s);
+  }
+  {  // the client goes away during its upload: onError, the handler is released
+    const int before_err = g_errors.load(), before_start = g_started.load();
+    sock_t s = dial(port);
+    put(s, "POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 100\r\n\r\nabc");
+    check(wait_for(g_started, before_start + 1, 2000), "the upload's request has started");
+    close_sock(s);
+    check(wait_for(g_errors, before_err + 1, 2000), "a client leaving during its upload calls onError");
+  }
+  {  // a malformed body: onError, then 400
+    const int before_err = g_errors.load();
+    sock_t s = dial(port);
+    std::string buf;
+    put(s, "POST /echo HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n");
+    const std::string r = get_until(s, "\r\n\r\n", buf);
+    check(r.find("400 Bad Request") != std::string::npos, "a malformed chunk answers 400");
+    check(wait_for(g_errors, before_err + 1, 2000), "and calls onError");
     close_sock(s);
   }
   {  // the client goes away while its response is open: onError, not requestComplete

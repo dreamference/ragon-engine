@@ -278,8 +278,8 @@ namespace {
 
 enum class ReadResult { kRequest, kClosed, kBad };
 
-// Reads one request (head and body) off the connection. HTTP/1.1 with Content-Length or a chunked body.
-ReadResult read_request(Connection& c, HTTPMessage& msg, std::string& body, bool& keep_alive, int idle_ms) {
+// Reads one request's head off the connection. HTTP/1.1; its body follows (read_body).
+ReadResult read_head(Connection& c, HTTPMessage& msg, bool& keep_alive, int idle_ms) {
   size_t end;
   while ((end = c.in_.find("\r\n\r\n")) == std::string::npos) {
     if (c.in_.size() > kMaxHead) return ReadResult::kBad;
@@ -309,6 +309,11 @@ ReadResult read_request(Connection& c, HTTPMessage& msg, std::string& body, bool
   }
   const std::string conn = msg.headers_.getSingleOrEmpty("Connection");
   keep_alive = msg.http10_ ? iequals(conn, "keep-alive") : !iequals(conn, "close");
+  return ReadResult::kRequest;
+}
+
+// Reads the body of the request whose head is msg: Content-Length or chunked, none without either.
+ReadResult read_body(Connection& c, const HTTPMessage& msg, std::string& body, int idle_ms) {
   body.clear();
   const std::string te = msg.headers_.getSingleOrEmpty("Transfer-Encoding");
   const std::string cl = msg.headers_.getSingleOrEmpty("Content-Length");
@@ -369,11 +374,10 @@ void serve_connection(sock_t s, RequestHandlerFactory* factory, int idle_ms) {
   folly::t_evb = evb;
   for (;;) {
     HTTPMessage msg;
-    std::string body;
     bool keep_alive = true;
-    const ReadResult rr = read_request(c, msg, body, keep_alive, idle_ms);
+    const std::string bad = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    const ReadResult rr = read_head(c, msg, keep_alive, idle_ms);
     if (rr == ReadResult::kBad) {
-      const std::string bad = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
       c.send_all(bad.data(), bad.size());
       break;
     }
@@ -383,7 +387,16 @@ void serve_connection(sock_t s, RequestHandlerFactory* factory, int idle_ms) {
     RequestHandler* h = factory->onRequest(nullptr, &msg);
     if (!h) break;
     h->setResponseHandler(&resp);
+    // As proxygen: the handler has the request from its head on, while its body is still arriving; a body that
+    // cannot be read ends it with onError.
     h->onRequest(std::make_unique<HTTPMessage>(msg));
+    std::string body;
+    const ReadResult rb = read_body(c, msg, body, idle_ms);
+    if (rb != ReadResult::kRequest) {
+      h->onError(rb == ReadResult::kBad ? kErrorRead : kErrorEOF);
+      if (rb == ReadResult::kBad) c.send_all(bad.data(), bad.size());
+      break;
+    }
     if (!body.empty()) h->onBody(std::make_unique<folly::IOBuf>(std::move(body)));
     h->onEOM();
     // The response is open until its EOM is written or the client goes; closures run one at a time meanwhile.

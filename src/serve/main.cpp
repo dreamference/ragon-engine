@@ -550,16 +550,18 @@ class Scheduler {
   }
   // An HTTP request that may submit a job (a POST) is open from its headers to the end of its response (Handler), so
   // the idle trim waits for it; the trim runs under mu_, so a request that opens during one waits for it to end.
+  // Opening ends the idle period at once (IdleTrim::request_open), so one that opens and closes between two turns
+  // still restarts it.
   void request_open() {
     if constexpr (!kHeapTrim) return;
     std::lock_guard<std::mutex> l(mu_);
-    ++http_open_;
+    idle_trim_.request_open();
   }
   void request_closed() {
     if constexpr (!kHeapTrim) return;
     {
       std::lock_guard<std::mutex> l(mu_);
-      --http_open_;
+      idle_trim_.request_closed();
     }
     cv_.notify_one();  // the idle period may start now
   }
@@ -690,7 +692,7 @@ class Scheduler {
           }
         }
         // Read after pick(), which drops the cancelled jobs: a queue that held only those is idle from this turn.
-        const IdleNext next = idle_trim_.next(!running_.empty(), !queue_.empty(), http_open_ > 0, now);
+        const IdleNext next = idle_trim_.next(!running_.empty(), !queue_.empty(), now);
         if (next == IdleNext::Run) return true;
         kv_gauges();  // the pool's gauges stay current while nothing runs
         if (next == IdleNext::Trim) {
@@ -1918,7 +1920,6 @@ class Scheduler {
   bool last_chunk_oldest_ = false;  // the last prefill chunk read was the oldest waiting prefill's (prefill_next)
   long admitted_ = 0;     // requests admitted so far (Running::admitted)
   IdleTrim idle_trim_;    // the idle period's heap trim (serve/idle_trim.hpp), under mu_
-  int http_open_ = 0;     // HTTP requests open (request_open .. request_closed), under mu_
   std::chrono::steady_clock::time_point last_look_{};
   // Touched by the engine thread only.
   std::vector<std::unique_ptr<Running>> running_;
