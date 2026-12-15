@@ -1,5 +1,5 @@
-// The heap's idle trim (serve/idle_trim.hpp): once per idle period, kIdleTrimAfter after it began, never while a
-// request is open; host only.
+// The heap's idle trim (serve/idle_trim.hpp): what the scheduler does at the end of a turn. One trim per idle
+// period, kIdleTrimAfter after it began, never while a job runs or waits or an HTTP request is open; host only.
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -24,57 +24,94 @@ void expect(bool ok, const char* what) {
 
 const Clock::time_point t0{};
 
+// A turn with nothing running, nothing queued, no HTTP request open.
+IdleNext idle(IdleTrim& t, Clock::time_point now) { return t.next(false, false, false, now); }
+
 void fires_once_per_idle_period() {
-  IdleTrim t;
-  expect(!t.due(false, t0), "the period's first turn does not trim");
-  expect(t.deadline() == t0 + kIdleTrimAfter, "the wait ends when the trim is due");
-  expect(!t.due(false, t0 + kIdleTrimAfter - milliseconds(1)), "not before kIdleTrimAfter");
-  expect(t.due(false, t0 + kIdleTrimAfter), "at kIdleTrimAfter it trims");
-  expect(!t.deadline(), "after the trim the wait has no end");
-  expect(!t.due(false, t0 + kIdleTrimAfter + seconds(1)), "no second trim in the same period");
-  expect(!t.due(false, t0 + seconds(3600)), "not an hour later either");
+  IdleTrim t(true);
+  expect(idle(t, t0) == IdleNext::Until, "the period's first turn waits for the deadline");
+  expect(t.deadline() == t0 + kIdleTrimAfter, "the deadline is kIdleTrimAfter after the period began");
+  expect(idle(t, t0 + kIdleTrimAfter - milliseconds(1)) == IdleNext::Until, "not before kIdleTrimAfter");
+  expect(idle(t, t0 + kIdleTrimAfter) == IdleNext::Trim, "at kIdleTrimAfter it trims");
+  expect(!t.deadline(), "after the trim nothing is owed");
+  expect(idle(t, t0 + kIdleTrimAfter + seconds(1)) == IdleNext::Forever, "no second trim in the same period");
+  expect(idle(t, t0 + seconds(3600)) == IdleNext::Forever, "not an hour later either");
 }
 
 void late_turn_trims_once() {
-  // A turn that comes long after the deadline (a spurious wakeup, a slow host) trims once, then never again.
-  IdleTrim t;
-  t.due(false, t0);
-  expect(t.due(false, t0 + seconds(300)), "a late turn trims");
-  expect(!t.due(false, t0 + seconds(301)), "once");
+  // A turn long after the deadline (a slow host) trims once, then never again in that period.
+  IdleTrim t(true);
+  idle(t, t0);
+  expect(idle(t, t0 + seconds(300)) == IdleNext::Trim, "a late turn trims");
+  expect(idle(t, t0 + seconds(301)) == IdleNext::Forever, "once");
 }
 
-void never_while_open() {
-  IdleTrim t;
-  // A request open for a whole minute: no trim at any turn, however long since start.
-  for (int s = 0; s <= 60; ++s) expect(!t.due(true, t0 + seconds(s)), "never while a request is open");
-  expect(!t.deadline(), "no deadline while a request is open");
-  // It closes at 60 s: the period starts there, not at start.
-  expect(!t.due(false, t0 + seconds(60)), "the period starts when the request closes");
-  expect(!t.due(false, t0 + seconds(79)), "19 s after it closed: not yet");
-  expect(t.due(false, t0 + seconds(80)), "20 s after it closed: trims");
+void never_while_a_job_runs_or_waits() {
+  IdleTrim t(true);
+  for (int s = 0; s <= 60; ++s) {
+    expect(t.next(true, false, false, t0 + seconds(s)) == IdleNext::Run, "a running job: back to stepping");
+    expect(t.next(false, true, false, t0 + seconds(s)) == IdleNext::Poll, "a waiting job: look again in a second");
+  }
+  expect(!t.deadline(), "nothing owed while jobs run or wait");
+  expect(idle(t, t0 + seconds(60)) == IdleNext::Until, "the period starts when the last job is gone");
+  expect(idle(t, t0 + seconds(79)) == IdleNext::Until, "19 s later: not yet");
+  expect(idle(t, t0 + seconds(80)) == IdleNext::Trim, "20 s later: trims");
 }
 
-void request_before_deadline_cancels() {
-  IdleTrim t;
-  t.due(false, t0);
-  expect(!t.due(true, t0 + seconds(19)), "a request at 19 s: no trim");
-  expect(!t.due(false, t0 + seconds(21)), "the idle period restarts at its end, the old deadline is gone");
-  expect(t.deadline() == t0 + seconds(21) + kIdleTrimAfter, "the new deadline counts from the new period");
-  expect(t.due(false, t0 + seconds(41)), "20 s into the new period: trims");
+void never_while_an_http_request_is_open() {
+  // A POST still sending its body (nothing queued yet): the scheduler waits for a notification, owes nothing.
+  IdleTrim t(true);
+  idle(t, t0);
+  for (int s = 1; s <= 60; ++s)
+    expect(t.next(false, false, true, t0 + seconds(s)) == IdleNext::Forever, "an open request: no trim, no deadline");
+  expect(!t.deadline(), "nothing owed while a request is open");
+  // It closes at 61 s (request_closed notifies): the period starts there.
+  expect(idle(t, t0 + seconds(61)) == IdleNext::Until, "the period starts when the request closes");
+  expect(t.deadline() == t0 + seconds(81), "and its trim is due 20 s later");
+  expect(idle(t, t0 + seconds(81)) == IdleNext::Trim, "trims then");
+}
+
+void cancelled_last_job() {
+  // The review case: the only queued job is cancelled with nothing running. The turn that sees it waiting polls; the
+  // next turn's pick() drops it, and that turn's next() (read after pick()) must start the idle period with a deadline,
+  // not wait without one (which would never trim).
+  IdleTrim t(true);
+  expect(t.next(false, true, false, t0) == IdleNext::Poll, "a waiting job: poll");
+  expect(idle(t, t0 + seconds(1)) == IdleNext::Until, "queue emptied by pick(): idle with a deadline");
+  expect(t.deadline() == t0 + seconds(21), "the deadline counts from that turn");
+  expect(idle(t, t0 + seconds(21)) == IdleNext::Trim, "and the trim comes");
+}
+
+void admission_ends_the_period() {
+  // A job admitted at 10 s that ends within its own start (no turn saw it running): the old period's 20 s do not
+  // carry over; the next period counts from the turn after it.
+  IdleTrim t(true);
+  idle(t, t0);
+  t.busy();
+  expect(idle(t, t0 + seconds(25)) == IdleNext::Until, "the old period is gone");
+  expect(t.deadline() == t0 + seconds(45), "the new one counts from its first turn");
 }
 
 void rearms_after_each_request() {
-  // Three idle periods separated by requests: one trim each.
-  IdleTrim t;
+  // Three idle periods of 45 s separated by 5 s requests, a turn a second: one trim each.
+  IdleTrim t(true);
   int trims = 0;
   Clock::time_point now = t0;
   for (int period = 0; period < 3; ++period) {
-    for (int s = 0; s <= 45; ++s) trims += t.due(false, now + seconds(s));  // idle 45 s, a turn a second
+    for (int s = 0; s <= 45; ++s) trims += idle(t, now + seconds(s)) == IdleNext::Trim;
     now += seconds(46);
-    for (int s = 0; s < 5; ++s) trims += t.due(true, now + seconds(s));  // a request for 5 s
+    for (int s = 0; s < 5; ++s) trims += t.next(true, false, false, now + seconds(s)) == IdleNext::Trim;
     now += seconds(5);
   }
   expect(trims == 3, "one trim per idle period");
+}
+
+void off_waits_as_before() {
+  // Without a trimming C library the scheduler waits as it always did: no deadline, no trim.
+  IdleTrim t(false);
+  for (int s = 0; s <= 120; ++s) expect(idle(t, t0 + seconds(s)) == IdleNext::Forever, "off: an untimed wait");
+  expect(t.next(false, true, false, t0) == IdleNext::Poll, "off: a waiting job still polls");
+  expect(!t.deadline(), "off: nothing owed");
 }
 
 void fixed_mmap_threshold() {
@@ -103,9 +140,12 @@ void fixed_mmap_threshold() {
 int main() {
   fires_once_per_idle_period();
   late_turn_trims_once();
-  never_while_open();
-  request_before_deadline_cancels();
+  never_while_a_job_runs_or_waits();
+  never_while_an_http_request_is_open();
+  cancelled_last_job();
+  admission_ends_the_period();
   rearms_after_each_request();
+  off_waits_as_before();
   fixed_mmap_threshold();
   if (failures) return 1;
   std::printf("idle trim: all passed (heap trim %s)\n", kHeapTrim ? "on" : "off on this C library");

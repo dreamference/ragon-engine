@@ -548,6 +548,21 @@ class Scheduler {
     cv_.notify_all();
     thread_.join();
   }
+  // An HTTP request that may submit a job (a POST) is open from its headers to the end of its response (Handler), so
+  // the idle trim waits for it; the trim runs under mu_, so a request that opens during one waits for it to end.
+  void request_open() {
+    if constexpr (!kHeapTrim) return;
+    std::lock_guard<std::mutex> l(mu_);
+    ++http_open_;
+  }
+  void request_closed() {
+    if constexpr (!kHeapTrim) return;
+    {
+      std::lock_guard<std::mutex> l(mu_);
+      --http_open_;
+    }
+    cv_.notify_one();  // the idle period may start now
+  }
   void submit(Job job) {
     std::lock_guard<std::mutex> l(mu_);
     queue_.push_back(std::move(job));
@@ -660,18 +675,6 @@ class Scheduler {
       while (true) {
         if (stop_) return false;
         const auto now = std::chrono::steady_clock::now();
-        // The idle trim (serve/idle_trim.hpp): kIdleTrimAfter (20 s) with nothing queued or running returns the
-        // heap's free pages, once per idle period. Outside mu_, so submit() never waits for it; a job that arrives
-        // during it (3-5 ms) is looked at on the next turn.
-        if (kHeapTrim && idle_trim_.due(!running_.empty() || !queue_.empty(), now)) {
-          l.unlock();
-          trim_heap();
-          const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - now).count();
-          std::fprintf(stderr, "heap: idle trim after %llds, %.1f ms\n",
-                       static_cast<long long>(kIdleTrimAfter.count()), ms);
-          l.lock();
-          continue;
-        }
         // A job that could not be placed is looked at again when something changed (a new job, a request
         // ended) or once a second (a protection expires, a waiting client leaves).
         // A job waiting for KV pages that are being freed (P4b) is looked at again at every turn.
@@ -682,13 +685,26 @@ class Scheduler {
           last_look_ = now;
           if (pick(job)) {
             dirty_ = !queue_.empty();  // a burst: the jobs behind this one are looked at on the next turn, not in a second
+            idle_trim_.busy();
             break;
           }
         }
-        if (!running_.empty()) return true;
+        // Read after pick(), which drops the cancelled jobs: a queue that held only those is idle from this turn.
+        const IdleNext next = idle_trim_.next(!running_.empty(), !queue_.empty(), http_open_ > 0, now);
+        if (next == IdleNext::Run) return true;
         kv_gauges();  // the pool's gauges stay current while nothing runs
-        if (!queue_.empty()) cv_.wait_for(l, std::chrono::seconds(1));
-        else if (const auto until = idle_trim_.deadline()) cv_.wait_until(l, *until);  // the idle trim's turn
+        if (next == IdleNext::Trim) {
+          // The idle trim (serve/idle_trim.hpp): 20 s with no request open returns the heap's free pages, once per idle
+          // period. Under mu_: requests open (request_open) and jobs are submitted only under mu_, so none starts
+          // while it runs; one that arrives waits for it (3-5 ms on the Linux AMD node).
+          trim_heap();
+          const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - now).count();
+          std::fprintf(stderr, "heap: idle trim after %llds, %.1f ms\n",
+                       static_cast<long long>(kIdleTrimAfter.count()), ms);
+          continue;
+        }
+        if (next == IdleNext::Poll) cv_.wait_for(l, std::chrono::seconds(1));
+        else if (next == IdleNext::Until) cv_.wait_until(l, *idle_trim_.deadline());
         else cv_.wait(l);
       }
     }
@@ -1902,6 +1918,7 @@ class Scheduler {
   bool last_chunk_oldest_ = false;  // the last prefill chunk read was the oldest waiting prefill's (prefill_next)
   long admitted_ = 0;     // requests admitted so far (Running::admitted)
   IdleTrim idle_trim_;    // the idle period's heap trim (serve/idle_trim.hpp), under mu_
+  int http_open_ = 0;     // HTTP requests open (request_open .. request_closed), under mu_
   std::chrono::steady_clock::time_point last_look_{};
   // Touched by the engine thread only.
   std::vector<std::unique_ptr<Running>> running_;
@@ -1998,6 +2015,10 @@ class Handler : public proxygen::RequestHandler {
     thread_key_ = fork_admission_on() ? thread_session_key(headers->getHeaders().getSingleOrEmpty("thread-id"))
                                       : std::string();
     authorization_ = headers->getHeaders().getSingleOrEmpty("Authorization");
+    if (method_ == "POST") {  // open until finish(): the idle trim waits for it (Scheduler::request_open)
+      scheduler_.request_open();
+      counted_ = true;
+    }
     ex_->downstream = downstream_;
     ex_->evb = folly::EventBaseManager::get()->getEventBase();
   }
@@ -2020,6 +2041,7 @@ class Handler : public proxygen::RequestHandler {
   void finish() {
     ex_->downstream = nullptr;
     ex_->cancelled->store(true);
+    if (counted_) scheduler_.request_closed();
     delete this;
   }
 
@@ -2663,6 +2685,7 @@ class Handler : public proxygen::RequestHandler {
   std::string authorization_;  // the Authorization header (the adapter routes' key)
   folly::IOBufQueue body_{folly::IOBufQueue::cacheChainLength()};
   bool too_large_ = false;
+  bool counted_ = false;  // a POST: Scheduler::request_open was called, request_closed is due in finish()
   std::shared_ptr<Exchange> ex_ = std::make_shared<Exchange>();
 };
 
