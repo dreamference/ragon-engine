@@ -16,6 +16,9 @@ static void close_sock(sock_t s) { closesocket(s); }
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#endif
+#ifdef __linux__
+#include <dirent.h>
 using sock_t = int;
 static void close_sock(sock_t s) { ::close(s); }
 #endif
@@ -154,6 +157,20 @@ void check(bool ok, const char* what) {
   if (!ok) ++failures;
 }
 
+// The process's threads (Linux; -1 elsewhere): a server's connection threads must all be gone once start() returns.
+int thread_count() {
+#ifdef __linux__
+  DIR* d = opendir("/proc/self/task");
+  if (!d) return -1;
+  int n = 0;
+  while (dirent* e = readdir(d)) n += e->d_name[0] != '.';
+  closedir(d);
+  return n;
+#else
+  return -1;
+#endif
+}
+
 bool wait_for(const std::atomic<int>& v, int want, int ms) {
   for (int i = 0; i < ms / 10; ++i) {
     if (v.load() >= want) return true;
@@ -266,10 +283,8 @@ int main() {
     proxygen::HTTPServerOptions o2;
     o2.shutdownOn = {};
     o2.handlerFactories = proxygen::RequestHandlerChain().addThen<ToyFactory>().build();
-    std::vector<proxygen::HTTPServer::IPConfig> ips2 = {
-        {folly::SocketAddress("127.0.0.1", 0, true), proxygen::HTTPServer::Protocol::HTTP}};
     proxygen::HTTPServer server2(std::move(o2));
-    server2.bind(ips2);
+    server2.bind(ips);
     std::thread t2([&] { server2.start(); });
     const int before_err = g_errors.load(), before_start = g_started.load();
     sock_t s = dial(server2.port());
@@ -308,6 +323,29 @@ int main() {
   std::this_thread::sleep_for(std::chrono::milliseconds(2500));  // the hold threads' late posts land on pooled bases
   server.stop();
   t.join();
+  {  // shutdown racing the last connection's own end: the request completes and its connection closes while the server
+     // stops; start() returns only once that connection's thread has ended, so the server can go at once
+    const int base = thread_count();
+    bool threads_ok = true;
+    for (int i = 0; i < 50; ++i) {
+      proxygen::HTTPServerOptions o;
+      o.shutdownOn = {};
+      o.handlerFactories = proxygen::RequestHandlerChain().addThen<ToyFactory>().build();
+      auto srv = std::make_unique<proxygen::HTTPServer>(std::move(o));
+      srv->bind(ips);
+      std::thread ts([&srv] { srv->start(); });
+      const int done = g_completed.load();
+      sock_t s = dial(srv->port());
+      put(s, "GET /hello HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
+      wait_for(g_completed, done + 1, 2000);  // the connection is ending now
+      srv->stop();
+      ts.join();
+      srv.reset();
+      close_sock(s);
+      if (base > 0 && thread_count() != base) threads_ok = false;
+    }
+    check(threads_ok, "no connection thread outlives start() (50 shutdowns racing a connection's end)");
+  }
   std::printf("%s (%d failures)\n", failures ? "FAILED" : "ALL OK", failures);
   return failures ? 1 : 0;
 }

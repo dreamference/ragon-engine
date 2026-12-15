@@ -374,22 +374,18 @@ ReadResult read_body(Connection& c, const HTTPMessage& msg, std::string& body, i
 // runs before the socket is closed (start()'s shutdown never reaches a closed or reused socket).
 struct LiveEntry {
   std::mutex& mu;
-  std::condition_variable& cv;
   std::vector<intptr_t>& live;
   sock_t s;
   ~LiveEntry() {
-    {
-      std::lock_guard<std::mutex> l(mu);
-      live.erase(std::find(live.begin(), live.end(), static_cast<intptr_t>(s)));
-    }
-    cv.notify_all();
+    std::lock_guard<std::mutex> l(mu);
+    live.erase(std::find(live.begin(), live.end(), static_cast<intptr_t>(s)));
   }
 };
 
 void serve_connection(sock_t s, RequestHandlerFactory* factory, int idle_ms, std::mutex* live_mu,
-                      std::condition_variable* live_cv, std::vector<intptr_t>* live) {
+                      std::vector<intptr_t>* live) {
   Connection c(s);
-  LiveEntry entry{*live_mu, *live_cv, *live, s};
+  LiveEntry entry{*live_mu, *live, s};
   folly::EventBase* evb = folly::acquire_evb();
   folly::t_evb = evb;
   for (;;) {
@@ -501,7 +497,24 @@ void HTTPServer::start() {
   if (!factory) throw std::runtime_error("no handler factory");
   for (auto& f : options_.handlerFactories) f->onServerStart(nullptr);
   const int idle_ms = static_cast<int>(std::max<long long>(1000, options_.idleTimeout.count()));
+  // Every connection thread is joined: the finished ones at each turn of the accept loop, the rest at shutdown.
+  struct Worker {
+    std::thread thread;
+    std::shared_ptr<std::atomic<bool>> done;
+  };
+  std::vector<Worker> workers;
+  const auto join = [&workers](bool all) {
+    for (auto it = workers.begin(); it != workers.end();) {
+      if (!all && !it->done->load()) {
+        ++it;
+        continue;
+      }
+      it->thread.join();
+      it = workers.erase(it);
+    }
+  };
   while (!stop_.load() && !g_signalled.load()) {
+    join(false);
     for (intptr_t l : listeners_) {
       const sock_t ls = static_cast<sock_t>(l);
       if (poll_one(ls, listeners_.size() == 1 ? 250 : 50) <= 0) continue;
@@ -513,16 +526,21 @@ void HTTPServer::start() {
         std::lock_guard<std::mutex> g(live_mu_);
         live_.push_back(static_cast<intptr_t>(s));
       }
-      std::thread(serve_connection, s, factory, idle_ms, &live_mu_, &live_cv_, &live_).detach();
+      auto done = std::make_shared<std::atomic<bool>>(false);
+      workers.push_back({std::thread([this, s, factory, idle_ms, done] {
+                           serve_connection(s, factory, idle_ms, &live_mu_, &live_);
+                           done->store(true);
+                         }),
+                         done});
     }
   }
   // Shutdown: every open connection's reads and writes fail at once (an idle keep-alive, an upload, a streamed
-  // response), its handler gets its terminal callback, and its thread ends; wait for all of them.
+  // response), its handler gets its terminal callback, and its thread ends; join all of them.
   {
-    std::unique_lock<std::mutex> g(live_mu_);
+    std::lock_guard<std::mutex> g(live_mu_);
     for (intptr_t c : live_) shutdown_socket(static_cast<sock_t>(c));
-    live_cv_.wait(g, [this] { return live_.empty(); });
   }
+  join(true);
   for (auto& f : options_.handlerFactories) f->onServerStop();
 }
 
