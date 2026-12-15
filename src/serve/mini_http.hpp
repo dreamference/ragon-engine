@@ -266,7 +266,9 @@ class HTTPServer {
   // Binds and listens (throws std::runtime_error on failure); port 0 picks a free port (port()).
   void bind(std::vector<IPConfig>& addresses);
   void bind(std::vector<IPConfig>&& addresses) { bind(addresses); }
-  // Accepts until stop() or a signal of options.shutdownOn; each connection on its own thread.
+  // Accepts until stop() or a signal of options.shutdownOn; each connection on its own thread. Before it returns it
+  // shuts the open connections down and waits for their threads, so no handler callback runs after start() returns
+  // (main.cpp destroys the scheduler the handlers call once it has).
   void start();
   void stop();
   uint16_t port() const { return port_; }
@@ -276,6 +278,11 @@ class HTTPServer {
   std::vector<intptr_t> listeners_;
   uint16_t port_ = 0;
   std::atomic<bool> stop_{false};
+  // The connections being served (their sockets), under live_mu_; a connection's thread removes its own before it
+  // closes the socket and notifies live_cv_.
+  std::mutex live_mu_;
+  std::condition_variable live_cv_;
+  std::vector<intptr_t> live_;
 };
 
 }  // namespace proxygen

@@ -31,6 +31,9 @@ using proxygen::ResponseBuilder;
 namespace {
 
 std::atomic<int> g_completed{0}, g_errors{0}, g_started{0};
+// /order: the client sets g_got_400 once it has read its 400; the handler's onError records whether it had by then.
+std::atomic<bool> g_got_400{false};
+std::atomic<int> g_order{0};  // 1: onError came after the 400 was out, 2: before
 
 class Toy : public proxygen::RequestHandler {
  public:
@@ -82,6 +85,12 @@ class Toy : public proxygen::RequestHandler {
     delete this;
   }
   void onError(proxygen::ProxygenError) noexcept override {
+    if (path_ == "/order") {  // a terminal callback before the 400 is written would wait here in vain
+      const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+      while (!g_got_400.load() && std::chrono::steady_clock::now() < until)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      g_order = g_got_400.load() ? 1 : 2;
+    }
     g_errors++;
     alive_->store(false);
     delete this;
@@ -242,6 +251,36 @@ int main() {
     const std::string r = get_until(s, "\r\n\r\n", buf);
     check(r.find("400 Bad Request") != std::string::npos, "a malformed chunk answers 400");
     check(wait_for(g_errors, before_err + 1, 2000), "and calls onError");
+    close_sock(s);
+  }
+  {  // a malformed body: the 400 is written first, then the terminal callback (the request is open until then)
+    sock_t s = dial(port);
+    std::string buf;
+    put(s, "POST /order HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n");
+    const std::string r = get_until(s, "\r\n\r\n", buf);
+    g_got_400 = r.find("400 Bad Request") != std::string::npos;
+    check(wait_for(g_order, 1, 3000) && g_order.load() == 1, "onError after the 400 was written, not before");
+    close_sock(s);
+  }
+  {  // shutdown with an upload open: start() returns only after the handler's terminal callback
+    proxygen::HTTPServerOptions o2;
+    o2.shutdownOn = {};
+    o2.handlerFactories = proxygen::RequestHandlerChain().addThen<ToyFactory>().build();
+    std::vector<proxygen::HTTPServer::IPConfig> ips2 = {
+        {folly::SocketAddress("127.0.0.1", 0, true), proxygen::HTTPServer::Protocol::HTTP}};
+    proxygen::HTTPServer server2(std::move(o2));
+    server2.bind(ips2);
+    std::thread t2([&] { server2.start(); });
+    const int before_err = g_errors.load(), before_start = g_started.load();
+    sock_t s = dial(server2.port());
+    put(s, "POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 100\r\n\r\nabc");
+    check(wait_for(g_started, before_start + 1, 2000), "the upload's request has started");
+    const auto t0 = std::chrono::steady_clock::now();
+    server2.stop();
+    t2.join();
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    check(g_errors.load() == before_err + 1, "the open upload's onError ran before start() returned");
+    check(ms < 2000, "shutdown with an open upload ends within 2 s");
     close_sock(s);
   }
   {  // the client goes away while its response is open: onError, not requestComplete

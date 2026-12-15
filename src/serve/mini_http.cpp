@@ -13,6 +13,7 @@
 using sock_t = SOCKET;
 static const sock_t kNoSocket = INVALID_SOCKET;
 static void close_socket(sock_t s) { closesocket(s); }
+static void shutdown_socket(sock_t s) { ::shutdown(s, SD_BOTH); }
 static int poll_one(sock_t s, int timeout_ms) {
   WSAPOLLFD p{};
   p.fd = s;
@@ -31,6 +32,7 @@ static const int kSendFlags = 0;
 using sock_t = int;
 static const sock_t kNoSocket = -1;
 static void close_socket(sock_t s) { ::close(s); }
+static void shutdown_socket(sock_t s) { ::shutdown(s, SHUT_RDWR); }
 static int poll_one(sock_t s, int timeout_ms) {
   pollfd p{};
   p.fd = s;
@@ -368,8 +370,26 @@ ReadResult read_body(Connection& c, const HTTPMessage& msg, std::string& body, i
   }
 }
 
-void serve_connection(sock_t s, RequestHandlerFactory* factory, int idle_ms) {
+// Removes a served connection from the server's live list when its thread ends; declared after the Connection, so it
+// runs before the socket is closed (start()'s shutdown never reaches a closed or reused socket).
+struct LiveEntry {
+  std::mutex& mu;
+  std::condition_variable& cv;
+  std::vector<intptr_t>& live;
+  sock_t s;
+  ~LiveEntry() {
+    {
+      std::lock_guard<std::mutex> l(mu);
+      live.erase(std::find(live.begin(), live.end(), static_cast<intptr_t>(s)));
+    }
+    cv.notify_all();
+  }
+};
+
+void serve_connection(sock_t s, RequestHandlerFactory* factory, int idle_ms, std::mutex* live_mu,
+                      std::condition_variable* live_cv, std::vector<intptr_t>* live) {
   Connection c(s);
+  LiveEntry entry{*live_mu, *live_cv, *live, s};
   folly::EventBase* evb = folly::acquire_evb();
   folly::t_evb = evb;
   for (;;) {
@@ -393,8 +413,9 @@ void serve_connection(sock_t s, RequestHandlerFactory* factory, int idle_ms) {
     std::string body;
     const ReadResult rb = read_body(c, msg, body, idle_ms);
     if (rb != ReadResult::kRequest) {
-      h->onError(rb == ReadResult::kBad ? kErrorRead : kErrorEOF);
+      // The 400 is written before the terminal callback, so the request stays open until its answer is out.
       if (rb == ReadResult::kBad) c.send_all(bad.data(), bad.size());
+      h->onError(rb == ReadResult::kBad ? kErrorRead : kErrorEOF);
       break;
     }
     if (!body.empty()) h->onBody(std::make_unique<folly::IOBuf>(std::move(body)));
@@ -488,8 +509,19 @@ void HTTPServer::start() {
       if (s == kNoSocket) continue;
       int one = 1;
       setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof one);
-      std::thread(serve_connection, s, factory, idle_ms).detach();
+      {
+        std::lock_guard<std::mutex> g(live_mu_);
+        live_.push_back(static_cast<intptr_t>(s));
+      }
+      std::thread(serve_connection, s, factory, idle_ms, &live_mu_, &live_cv_, &live_).detach();
     }
+  }
+  // Shutdown: every open connection's reads and writes fail at once (an idle keep-alive, an upload, a streamed
+  // response), its handler gets its terminal callback, and its thread ends; wait for all of them.
+  {
+    std::unique_lock<std::mutex> g(live_mu_);
+    for (intptr_t c : live_) shutdown_socket(static_cast<sock_t>(c));
+    live_cv_.wait(g, [this] { return live_.empty(); });
   }
   for (auto& f : options_.handlerFactories) f->onServerStop();
 }
