@@ -12,7 +12,8 @@
 // - requestComplete() is called once the response's EOM has been written, after the callback or closure that wrote it
 //   has returned (never from inside sendWithEOM, since Handler::finish deletes the handler); onError() instead when the
 //   client goes away first (a failed write, or the peer closing the connection, checked every 100 ms while a response
-//   is open, so a disconnect during a long prefill cancels it). Exactly one of the two, once.
+//   is open, so a disconnect during a long prefill cancels it) or the server shuts down while the response is open.
+//   Exactly one of the two, once.
 // - Headers are written with the first send; a response whose first write carries its EOM gets a Content-Length, any
 //   other is chunked (HTTP/1.1) or close-delimited (HTTP/1.0). Keep-alive connections are reused; idle ones close after
 //   HTTPServerOptions::idleTimeout.
@@ -278,6 +279,9 @@ class HTTPServer {
   std::vector<intptr_t> listeners_;
   uint16_t port_ = 0;
   std::atomic<bool> stop_{false};
+  // Set by start() at shutdown: an open response ends with onError at its next check (within 100 ms) instead of
+  // waiting for its producer, and no further request on a connection is read.
+  std::atomic<bool> closing_{false};
   // The connections being served (their sockets), under live_mu_; a connection's thread removes its own before it
   // closes the socket.
   std::mutex live_mu_;

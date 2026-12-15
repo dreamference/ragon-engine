@@ -383,12 +383,12 @@ struct LiveEntry {
 };
 
 void serve_connection(sock_t s, RequestHandlerFactory* factory, int idle_ms, std::mutex* live_mu,
-                      std::vector<intptr_t>* live) {
+                      std::vector<intptr_t>* live, const std::atomic<bool>* closing) {
   Connection c(s);
   LiveEntry entry{*live_mu, *live, s};
   folly::EventBase* evb = folly::acquire_evb();
   folly::t_evb = evb;
-  for (;;) {
+  while (!closing->load()) {
     HTTPMessage msg;
     bool keep_alive = true;
     const std::string bad = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -416,7 +416,9 @@ void serve_connection(sock_t s, RequestHandlerFactory* factory, int idle_ms, std
     }
     if (!body.empty()) h->onBody(std::make_unique<folly::IOBuf>(std::move(body)));
     h->onEOM();
-    // The response is open until its EOM is written or the client goes; closures run one at a time meanwhile.
+    // The response is open until its EOM is written, the client goes or the server shuts down; closures run one at a
+    // time meanwhile. Shutdown is checked on its own: the socket's shutdown fails only writes, and a response whose
+    // producer is quiet writes nothing, while peer_closed() sees the next request's bytes still queued after it.
     auto last_check = std::chrono::steady_clock::now();
     bool ok = true;
     for (;;) {
@@ -425,8 +427,9 @@ void serve_connection(sock_t s, RequestHandlerFactory* factory, int idle_ms, std
         break;
       }
       const auto now = std::chrono::steady_clock::now();
-      if (resp.failed() || (now - last_check >= std::chrono::milliseconds(kDisconnectCheckMs) &&
-                            (last_check = now, c.peer_closed()))) {
+      if (resp.failed() || closing->load() ||
+          (now - last_check >= std::chrono::milliseconds(kDisconnectCheckMs) &&
+           (last_check = now, c.peer_closed()))) {
         h->onError(resp.failed() ? kErrorWrite : kErrorEOF);
         ok = false;
         break;
@@ -528,14 +531,16 @@ void HTTPServer::start() {
       }
       auto done = std::make_shared<std::atomic<bool>>(false);
       workers.push_back({std::thread([this, s, factory, idle_ms, done] {
-                           serve_connection(s, factory, idle_ms, &live_mu_, &live_);
+                           serve_connection(s, factory, idle_ms, &live_mu_, &live_, &closing_);
                            done->store(true);
                          }),
                          done});
     }
   }
   // Shutdown: every open connection's reads and writes fail at once (an idle keep-alive, an upload, a streamed
-  // response), its handler gets its terminal callback, and its thread ends; join all of them.
+  // response), an open response ends at its next check (closing_), its handler gets its terminal callback, and its
+  // thread ends; join all of them.
+  closing_.store(true);
   {
     std::lock_guard<std::mutex> g(live_mu_);
     for (intptr_t c : live_) shutdown_socket(static_cast<sock_t>(c));

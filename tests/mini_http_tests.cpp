@@ -16,16 +16,17 @@ static void close_sock(sock_t s) { closesocket(s); }
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
+using sock_t = int;
+static void close_sock(sock_t s) { ::close(s); }
 #endif
 #ifdef __linux__
 #include <dirent.h>
-using sock_t = int;
-static void close_sock(sock_t s) { ::close(s); }
 #endif
 
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <thread>
 
@@ -298,6 +299,41 @@ int main() {
     check(ms < 2000, "shutdown with an open upload ends within 2 s");
     close_sock(s);
   }
+  {  // shutdown with an open, quiet response and the next request already queued behind it: the response ends with
+     // onError and start() returns (the queued bytes keep peer_closed() false, so only the shutdown signal ends it)
+    proxygen::HTTPServerOptions o3;
+    o3.shutdownOn = {};
+    o3.handlerFactories = proxygen::RequestHandlerChain().addThen<ToyFactory>().build();
+    proxygen::HTTPServer server3(std::move(o3));
+    server3.bind(ips);
+    std::atomic<int> returned{0};
+    std::thread t3([&] {
+      server3.start();
+      returned = 1;
+    });
+    const int before_err = g_errors.load(), before_done = g_completed.load(), before_start = g_started.load();
+    sock_t s = dial(server3.port());
+    put(s, "GET /silent HTTP/1.1\r\nHost: a\r\n\r\n");
+    check(wait_for(g_started, before_start + 1, 2000), "the quiet response is open");
+    // Sent once the first head is read, so these bytes stay in the socket (not in the connection's read buffer).
+    put(s, "GET /hello HTTP/1.1\r\nHost: a\r\n\r\n");
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));  // past a few peer checks: the connection stays open
+    check(g_errors.load() == before_err, "a queued next request does not end the open response");
+    const auto t0 = std::chrono::steady_clock::now();
+    server3.stop();
+    if (!wait_for(returned, 1, 3000)) {  // start() would wait for the response's producer forever: stop here
+      check(false, "shutdown ends an open, quiet response with a request queued behind it");
+      std::printf("FAILED (%d failures)\n", failures);
+      std::fflush(stdout);
+      std::_Exit(1);
+    }
+    t3.join();
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    check(g_errors.load() == before_err + 1 && g_completed.load() == before_done && g_started.load() == before_start + 1,
+          "shutdown ends an open, quiet response with onError once; the queued request is not started");
+    check(ms < 2000, "shutdown with an open, quiet response ends within 2 s");
+    close_sock(s);
+  }
   {  // the client goes away while its response is open: onError, not requestComplete
     const int before_err = g_errors.load(), before_done = g_completed.load();
     sock_t s = dial(port);
@@ -342,7 +378,15 @@ int main() {
       ts.join();
       srv.reset();
       close_sock(s);
-      if (base > 0 && thread_count() != base) threads_ok = false;
+      // join() returns when the thread has exited, a moment before the kernel drops its /proc entry: allow 500 ms.
+      if (base > 0) {
+        int n = thread_count();
+        for (int k = 0; k < 50 && n != base; ++k) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(10));
+          n = thread_count();
+        }
+        if (n != base) threads_ok = false;
+      }
     }
     check(threads_ok, "no connection thread outlives start() (50 shutdowns racing a connection's end)");
   }

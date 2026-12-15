@@ -10,9 +10,7 @@
 //   from a POST's headers to the end of its response (GETs are answered at once and do not count: a health poll every
 //   few seconds would keep the trim from ever running). The scheduler trims under its lock, and a request opens and a
 //   job is submitted only under that lock, so no request starts while a trim runs: one that arrives waits for it, at
-//   most once per idle period; a trim took 3-5 ms on the Linux AMD node.
-// Together they ended a 135-min soak on the Linux AMD node at 238.6 MB anonymous memory against 282.9 MB without
-// them, outputs token-identical, first token and decode within 0.2 %.
+//   most once per idle period.
 //
 // Other C libraries (macOS, Windows) have neither call: there both are no-ops, next() never answers Trim or Until, and
 // the scheduler waits as it did before.

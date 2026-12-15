@@ -698,7 +698,7 @@ class Scheduler {
         if (next == IdleNext::Trim) {
           // The idle trim (serve/idle_trim.hpp): 20 s with no request open returns the heap's free pages, once per idle
           // period. Under mu_: requests open (request_open) and jobs are submitted only under mu_, so none starts
-          // while it runs; one that arrives waits for it (3-5 ms on the Linux AMD node).
+          // while it runs; one that arrives waits for it.
           trim_heap();
           const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - now).count();
           std::fprintf(stderr, "heap: idle trim after %llds, %.1f ms\n",
