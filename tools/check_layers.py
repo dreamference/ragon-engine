@@ -44,7 +44,8 @@ LAYERS: dict[str, tuple[str, ...]] = {
         "tools/",
     ),
     "engine": (
-        "src/core/engine.hpp", "src/core/engine.cpp", "src/core/engine_fanout.cpp", "src/core/engine_lora.cpp",
+        "src/core/engine.hpp", "src/core/engine_memory.hpp", "src/core/engine.cpp", "src/core/engine_fanout.cpp",
+        "src/core/engine_lora.cpp",
         "src/core/speculate.cpp", "src/core/accept.hpp", "src/core/accept.cpp", "src/core/tree.hpp",
         "src/core/tree.cpp", "src/core/lookup.hpp", "src/core/lookup.cpp", "src/core/walk.hpp",
         "src/core/constraint.hpp", "src/core/draft_guard.hpp", "src/core/session_slots.hpp",
