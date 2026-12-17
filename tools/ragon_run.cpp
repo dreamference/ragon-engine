@@ -759,7 +759,7 @@ int main(int argc, char** argv) {
     struct Result {
       std::vector<int> tokens;
       uint64_t hash = 0, draft = 0;  // the state, and the drafter's context (Engine::draft_hash)
-      long steps = 0, accepted = 0;
+      int64_t steps = 0, accepted = 0;
       bool operator==(const Result& o) const {
         return tokens == o.tokens && hash == o.hash && draft == o.draft && steps == o.steps && accepted == o.accepted;
       }
@@ -802,13 +802,14 @@ int main(int argc, char** argv) {
         const bool same = r[0] == r[1] && next[0] == next[1] && ctx[0] == ctx[1];
         failures += !same;
         std::printf("prompt %zu: %zu tokens, %d chunks (%.2f s) against %d chunks of %d (%.2f s): state %s, next token %s, "
-                    "drafter context %s, continuation %zu tokens (%s) %ld steps %ld accepted against %ld steps %ld "
+                    "drafter context %s, continuation %zu tokens (%s) %lld steps %lld accepted against %lld steps %lld "
                     "accepted: %s\n",
                     i, prompts[i].size(), st[0].chunks, st[0].compute_seconds, st[1].chunks, chunk_check,
                     st[1].compute_seconds, r[0].hash == r[1].hash ? "identical" : "DIFFERS",
                     next[0] == next[1] ? "identical" : "DIFFERS", ctx[0] == ctx[1] ? "identical" : "DIFFERS",
-                    r[1].tokens.size(), r[0].tokens == r[1].tokens ? "identical" : "DIFFER", r[0].steps,
-                    r[0].accepted, r[1].steps, r[1].accepted, same ? "identical" : "DIFFERS");
+                    r[1].tokens.size(), r[0].tokens == r[1].tokens ? "identical" : "DIFFER", (long long)r[0].steps,
+                    (long long)r[0].accepted, (long long)r[1].steps, (long long)r[1].accepted,
+                    same ? "identical" : "DIFFERS");
       }
       std::printf(failures ? "CHUNK CHECK FAILED\n" : "chunk check passed\n");
       return failures ? 1 : 0;
@@ -832,7 +833,8 @@ int main(int argc, char** argv) {
             engine.prefill(P, nullptr, false, IMG);
             first.pending = {engine.sample(engine.logits(), sp, engine.history())};
             while (!first.done) advance(first, max_tokens);
-            const long steps0 = engine.session_spec_stats(0).steps, accepted0 = engine.session_spec_stats(0).accepted;
+            const int64_t steps0 = engine.session_spec_stats(0).steps,
+            accepted0 = engine.session_spec_stats(0).accepted;
             std::vector<int> next = P;
             next.insert(next.end(), first.out.begin(), first.out.end());
             next.insert(next.end(), P.begin(), P.begin() + std::min<size_t>(P.size(), 16));
@@ -867,11 +869,13 @@ int main(int argc, char** argv) {
             }
             const bool same = switched.tokens == cold.tokens && same_plain && switched.hash == cold.hash && counted;
             failures += !same;
-            std::printf("prompt %zu, %s, %s -> %s: %zu tokens, %d re-prefilled (%d reused) in %.3f s, %zu out, %ld steps %ld "
-                        "accepted (cold %ld, %ld), tokens against cold: %s, against plain: %s, state: %s, ring: %s\n",
+            std::printf("prompt %zu, %s, %s -> %s: %zu tokens, %d re-prefilled (%d reused) in %.3f s, %zu out, %lld "
+                        "steps %lld "
+                        "accepted (cold %lld, %lld), tokens against cold: %s, against plain: %s, state: %s, ring: %s\n",
                         pi, sampled ? "sampled" : "greedy", engine.drafter_id(from).c_str(), engine.drafter_id(to).c_str(),
                         next.size(), stats.prefill_tokens, stats.reused_tokens, switch_s, switched.tokens.size(),
-                        switched.steps, switched.accepted, cold.steps, cold.accepted,
+                        (long long)switched.steps, (long long)switched.accepted, (long long)cold.steps,
+                        (long long)cold.accepted,
                         switched.tokens == cold.tokens ? "identical" : "DIFFERS",
                         sampled ? "not compared" : (same_plain ? "identical" : "DIFFERS"),
                         switched.hash == cold.hash ? "identical" : "DIFFERS",
@@ -942,19 +946,22 @@ int main(int argc, char** argv) {
             const Result ra = result_of(a), rb = result_of(b);
             const bool same_a = ra == alone[0], same_b = rb == alone[1];
             failures += !same_a + !same_b;
-            std::printf("pair %zu%s, %s: A %zu prompt tokens, %zu out, %ld steps %ld accepted: %s | B %zu prompt tokens "
-                        "(%d chunks, %d beside A's steps), %zu out, %ld steps %ld accepted: %s\n",
+            std::printf("pair %zu%s, %s: A %zu prompt tokens, %zu out, %lld steps %lld accepted: %s | B %zu prompt "
+                        "tokens "
+                        "(%d chunks, %d beside A's steps), %zu out, %lld steps %lld accepted: %s\n",
                         pi / 2, swapped ? " swapped" : "", sampled ? "sampled" : "greedy", A.size(), ra.tokens.size(),
-                        ra.steps, ra.accepted, same_a ? "identical" : "DIFFERS", B.size(), cur.stats.chunks, chunks_beside,
-                        rb.tokens.size(), rb.steps, rb.accepted, same_b ? "identical" : "DIFFERS");
+                        (long long)ra.steps, (long long)ra.accepted, same_a ? "identical" : "DIFFERS", B.size(),
+                        cur.stats.chunks, chunks_beside,
+                        rb.tokens.size(), (long long)rb.steps, (long long)rb.accepted,
+                        same_b ? "identical" : "DIFFERS");
             if (!same_a)
-              std::printf("  A alone: %zu out, %ld steps %ld accepted, state %s, drafter context %s\n",
-                          alone[0].tokens.size(), alone[0].steps, alone[0].accepted,
+              std::printf("  A alone: %zu out, %lld steps %lld accepted, state %s, drafter context %s\n",
+                          alone[0].tokens.size(), (long long)alone[0].steps, (long long)alone[0].accepted,
                           alone[0].hash == ra.hash ? "identical" : "differs",
                           alone[0].draft == ra.draft ? "identical" : "differs");
             if (!same_b)
-              std::printf("  B alone: %zu out, %ld steps %ld accepted, state %s, drafter context %s\n",
-                          alone[1].tokens.size(), alone[1].steps, alone[1].accepted,
+              std::printf("  B alone: %zu out, %lld steps %lld accepted, state %s, drafter context %s\n",
+                          alone[1].tokens.size(), (long long)alone[1].steps, (long long)alone[1].accepted,
                           alone[1].hash == rb.hash ? "identical" : "differs",
                           alone[1].draft == rb.draft ? "identical" : "differs");
           }
@@ -1029,10 +1036,12 @@ int main(int argc, char** argv) {
           run_batch({&q[0], &q[1]});
           const ragon::SpecStats& s = engine.session_spec_stats(q[0].session);
           const ragon::SpecStats& o = engine.session_spec_stats(q[1].session);
-          std::printf("batch bench pair %zu: A %zu out, %ld steps (%ld batched, %ld trees); B %zu out, %ld steps (%ld batched, "
-                      "%ld trees); A's step %.1f ms; B's %.1f ms (draft %.1f, verify %.1f, commit %.1f)\n",
-                      pi / 2, q[0].out.size(), s.steps, s.batched_steps, s.tree_steps, q[1].out.size(), o.steps,
-                      o.batched_steps, o.tree_steps,
+          std::printf("batch bench pair %zu: A %zu out, %lld steps (%lld batched, %lld trees); B %zu out, %lld steps "
+                      "(%lld batched, "
+                      "%lld trees); A's step %.1f ms; B's %.1f ms (draft %.1f, verify %.1f, commit %.1f)\n",
+                      pi / 2, q[0].out.size(), (long long)s.steps, (long long)s.batched_steps, (long long)s.tree_steps,
+                      q[1].out.size(), (long long)o.steps,
+                      (long long)o.batched_steps, (long long)o.tree_steps,
                       1e3 * (s.draft_seconds + s.verify_seconds + s.commit_seconds) / s.steps,
                       1e3 * (o.draft_seconds + o.verify_seconds + o.commit_seconds) / o.steps,
                       1e3 * o.draft_seconds / o.steps, 1e3 * o.verify_seconds / o.steps, 1e3 * o.commit_seconds / o.steps);
@@ -1085,7 +1094,7 @@ int main(int argc, char** argv) {
               run_batch({&q[f], &q[o]});
             }
             Result r[2];
-            long batched[2], trees[2];
+            int64_t batched[2], trees[2];
             for (int k = 0; k < 2; ++k) {
               r[k] = result_of(q[k]);
               batched[k] = engine.session_spec_stats(q[k].session).batched_steps;
@@ -1093,22 +1102,25 @@ int main(int argc, char** argv) {
             }
             const bool same[2] = {r[0] == alone[0], r[1] == alone[1]};
             failures += !same[0] + !same[1];
-            std::printf("pair %zu, %s, %s%s: A %zu prompt tokens, %zu out, %ld steps (%ld batched, %ld trees) %ld accepted: "
-                        "%s | B %zu prompt tokens, %zu out, %ld steps (%ld batched, %ld trees) %ld accepted: %s\n",
+            std::printf("pair %zu, %s, %s%s: A %zu prompt tokens, %zu out, %lld steps (%lld batched, %lld trees) %lld "
+                        "accepted: "
+                        "%s | B %zu prompt tokens, %zu out, %lld steps (%lld batched, %lld trees) %lld accepted: %s\n",
                         pi / 2, sampled ? "sampled" : "greedy", names[run],
                         run >= 2 ? (" (" + std::to_string(chunks_beside) + " chunks beside " +
                                     std::to_string(steps_beside) + " steps)").c_str()
                                  : "",
-                        P[0]->size(), r[0].tokens.size(), r[0].steps, batched[0], trees[0], r[0].accepted,
-                        same[0] ? "identical" : "DIFFERS", P[1]->size(), r[1].tokens.size(), r[1].steps, batched[1],
-                        trees[1], r[1].accepted, same[1] ? "identical" : "DIFFERS");
+                        P[0]->size(), r[0].tokens.size(), (long long)r[0].steps, (long long)batched[0],
+                        (long long)trees[0], (long long)r[0].accepted,
+                        same[0] ? "identical" : "DIFFERS", P[1]->size(), r[1].tokens.size(), (long long)r[1].steps,
+                        (long long)batched[1],
+                        (long long)trees[1], (long long)r[1].accepted, same[1] ? "identical" : "DIFFERS");
             for (int k = 0; k < 2; ++k)
               if (!same[k]) {
                 size_t i = 0;
                 while (i < r[k].tokens.size() && i < alone[k].tokens.size() && r[k].tokens[i] == alone[k].tokens[i]) ++i;
-                std::printf("  %c alone: %zu out, %ld steps %ld accepted, state %s, drafter context %s; first token "
+                std::printf("  %c alone: %zu out, %lld steps %lld accepted, state %s, drafter context %s; first token "
                             "difference at %zu\n",
-                            "AB"[k], alone[k].tokens.size(), alone[k].steps, alone[k].accepted,
+                            "AB"[k], alone[k].tokens.size(), (long long)alone[k].steps, (long long)alone[k].accepted,
                             alone[k].hash == r[k].hash ? "identical" : "differs",
                             alone[k].draft == r[k].draft ? "identical" : "differs", i);
               }
@@ -1570,7 +1582,7 @@ int main(int argc, char** argv) {
       // With a drafter: 64 tokens decoded speculatively (greedy) from the state the prefill left.
       struct After {
         std::vector<int> tokens;
-        long steps = 0, accepted = 0;
+        int64_t steps = 0, accepted = 0;
         uint64_t hash = 0;
       };
       auto continue_spec = [&](const std::vector<float>& logits) {
@@ -1644,8 +1656,10 @@ int main(int argc, char** argv) {
                     fresh_st.prefill_seconds, h_resumed == h_fresh ? "identical" : "DIFFERS",
                     resumed == fresh ? "identical" : "DIFFERS");
         if (engine.has_drafter())
-          std::printf("; speculative continuation %zu tokens, %ld steps %ld accepted against %ld steps %ld accepted: %s",
-                      a_resumed.tokens.size(), a_resumed.steps, a_resumed.accepted, a_fresh.steps, a_fresh.accepted,
+          std::printf("; speculative continuation %zu tokens, %lld steps %lld accepted against %lld steps %lld "
+                      "accepted: %s",
+                      a_resumed.tokens.size(), (long long)a_resumed.steps, (long long)a_resumed.accepted,
+                      (long long)a_fresh.steps, (long long)a_fresh.accepted,
                       spec_same ? "identical" : "DIFFERS");
         std::printf("\n");
         // The session is left as a server would leave it after prompt i (and its continuation).
@@ -1669,22 +1683,25 @@ int main(int argc, char** argv) {
           engine.reset_spec_stats();
           const std::vector<int> eager = generate(prompt, gp, true, true, &t_eager);
           const uint64_t h_eager = engine.state_hash();
-          const long steps_eager = engine.spec_stats().steps, acc_eager = engine.spec_stats().accepted;
+          const int64_t steps_eager = engine.spec_stats().steps, acc_eager = engine.spec_stats().accepted;
           const ragon::SpecStats st_eager = engine.spec_stats();
           engine.set_step_graphs(true);
           if (!engine.step_graphs()) throw std::runtime_error("--graph-check: step graphs are unavailable");
           engine.reset_spec_stats();
           const std::vector<int> graph = generate(prompt, gp, true, true, &t_graph);
           const uint64_t h_graph = engine.state_hash();
-          const long steps_graph = engine.spec_stats().steps, acc_graph = engine.spec_stats().accepted;
+          const int64_t steps_graph = engine.spec_stats().steps, acc_graph = engine.spec_stats().accepted;
           const ragon::SpecStats st_graph = engine.spec_stats();
           const bool same = eager == graph, state = h_eager == h_graph;
           const bool accept = steps_eager == steps_graph && acc_eager == acc_graph;
           failures += !same + !state + !accept;
-          std::printf("prompt %zu tokens, %s: eager %zu tokens %.2f tok/s, %ld steps %ld accepted | graphs %zu tokens "
-                      "%.2f tok/s, %ld steps %ld accepted | tokens %s, state %s, acceptance %s\n",
-                      prompt.size(), sampled ? "sampled" : "greedy", eager.size(), eager.size() / t_eager, steps_eager,
-                      acc_eager, graph.size(), graph.size() / t_graph, steps_graph, acc_graph,
+          std::printf("prompt %zu tokens, %s: eager %zu tokens %.2f tok/s, %lld steps %lld accepted | graphs %zu "
+                      "tokens "
+                      "%.2f tok/s, %lld steps %lld accepted | tokens %s, state %s, acceptance %s\n",
+                      prompt.size(), sampled ? "sampled" : "greedy", eager.size(), eager.size() / t_eager,
+                      (long long)steps_eager,
+                      (long long)acc_eager, graph.size(), graph.size() / t_graph, (long long)steps_graph,
+                      (long long)acc_graph,
                       same ? "identical" : "DIFFER", state ? "identical" : "DIFFERS", accept ? "identical" : "DIFFERS");
           // The step's split in ms per step (draft, verify, commit), each mode: where the graphs save their time.
           auto split = [](const ragon::SpecStats& st) {
@@ -1772,13 +1789,16 @@ int main(int argc, char** argv) {
         const bool ended = !plain.empty() && is_end(plain.back());
         std::vector<int> answer(plain.begin() + from, plain.end() - (ended ? 1 : 0));
         failures += !same + !state + !rows_plain + !rows_spec;
-        std::printf("prompt %zu tokens, constrained: plain %zu tokens %.2f tok/s | spec %zu tokens %.2f tok/s, %ld steps, "
-                    "%.2f tokens/step, %.1f ms/step, %ld trees (%ld left the chain), %ld lookup | tokens %s, state %s, rows plain %s, "
+        std::printf("prompt %zu tokens, constrained: plain %zu tokens %.2f tok/s | spec %zu tokens %.2f tok/s, %lld "
+                    "steps, "
+                    "%.2f tokens/step, %.1f ms/step, %lld trees (%lld left the chain), %lld lookup | tokens %s, state "
+                    "%s, rows plain %s, "
                     "rows spec %s, %s\n",
-                    prompt.size(), plain.size(), plain.size() / t_plain, fast.size(), fast.size() / t_spec, st.steps,
+                    prompt.size(), plain.size(), plain.size() / t_plain, fast.size(), fast.size() / t_spec,
+                    (long long)st.steps,
                     st.steps ? double(st.accepted + st.steps) / st.steps : 0.0,
                     st.steps ? 1e3 * (st.draft_seconds + st.verify_seconds + st.commit_seconds) / st.steps : 0.0,
-                    st.tree_steps, st.tree_branch_steps, st.lookup_steps,
+                    (long long)st.tree_steps, (long long)st.tree_branch_steps, (long long)st.lookup_steps,
                     same ? "identical" : "DIFFER", state ? "identical" : "DIFFERS", rows_plain ? "identical" : "DIFFER",
                     rows_spec ? "identical" : "DIFFER", ended ? "ended" : "cut at --max-tokens");
         if (!same) {
@@ -1816,17 +1836,17 @@ int main(int argc, char** argv) {
           const uint64_t h_plain = engine.state_hash(), d_plain = engine.draft_hash();
           const bool same = plain == fast, state = h_spec == h_plain, ring = d_spec == d_plain;
           failures += !same + !state + !ring;
-          std::printf("prompt %zu tokens%s: plain %zu tokens %.2f tok/s | spec %zu tokens %.2f tok/s, %ld steps, %.2f "
+          std::printf("prompt %zu tokens%s: plain %zu tokens %.2f tok/s | spec %zu tokens %.2f tok/s, %lld steps, %.2f "
                       "tokens/step | tokens %s, state %s, drafter context %s\n",
                       prompt.size(), label, plain.size(), plain.size() / t_plain, fast.size(), fast.size() / t_spec,
-                      st.steps, st.steps ? double(st.accepted + st.steps) / st.steps : 0.0,
+                      (long long)st.steps, st.steps ? double(st.accepted + st.steps) / st.steps : 0.0,
                       same ? "identical" : "DIFFER", state ? "identical" : "DIFFERS", ring ? "identical" : "DIFFERS");
           if (st.tree_steps)
-            std::printf("  tree: %ld steps, %ld left the chain (%ld off-chain tokens)\n", st.tree_steps,
-                        st.tree_branch_steps, st.tree_off_chain);
+            std::printf("  tree: %lld steps, %lld left the chain (%lld off-chain tokens)\n", (long long)st.tree_steps,
+                        (long long)st.tree_branch_steps, (long long)st.tree_off_chain);
           if (st.drafter_off_steps || st.drafter_switches)
-            std::printf("  drafter-off guard: %ld plain steps, %ld switches\n", st.drafter_off_steps,
-                        st.drafter_switches);
+            std::printf("  drafter-off guard: %lld plain steps, %lld switches\n", (long long)st.drafter_off_steps,
+                        (long long)st.drafter_switches);
           if (!same) {
             size_t i = 0;
             while (i < plain.size() && i < fast.size() && plain[i] == fast[i]) ++i;
@@ -1861,22 +1881,25 @@ int main(int argc, char** argv) {
       std::fprintf(stderr, "decode: %zu tokens in %.3f s (%.2f tok/s)\n", out.size(), dt, out.size() / dt);
       if (spec) {
         const ragon::SpecStats& st = engine.spec_stats();
-        std::fprintf(stderr, "spec: %ld steps, %.2f tokens/step, %.1f ms/step (draft %.1f, verify %.1f, commit %.1f)\n",
-                     st.steps, st.steps ? double(st.accepted + st.steps) / st.steps : 0.0,
+        std::fprintf(stderr, "spec: %lld steps, %.2f tokens/step, %.1f ms/step (draft %.1f, verify %.1f, commit "
+                             "%.1f)\n",
+                     (long long)st.steps, st.steps ? double(st.accepted + st.steps) / st.steps : 0.0,
                      st.steps ? 1e3 * (st.draft_seconds + st.verify_seconds + st.commit_seconds) / st.steps : 0.0,
                      st.steps ? 1e3 * st.draft_seconds / st.steps : 0.0, st.steps ? 1e3 * st.verify_seconds / st.steps : 0.0,
                      st.steps ? 1e3 * st.commit_seconds / st.steps : 0.0);
         if (st.tree_steps)
-          std::fprintf(stderr, "tree: %ld steps, %ld left the chain (%ld off-chain tokens)\n", st.tree_steps,
-                       st.tree_branch_steps, st.tree_off_chain);
+          std::fprintf(stderr, "tree: %lld steps, %lld left the chain (%lld off-chain tokens)\n",
+                               (long long)st.tree_steps,
+                       (long long)st.tree_branch_steps, (long long)st.tree_off_chain);
         if (st.drafter_off_steps || st.drafter_switches)
-          std::fprintf(stderr, "drafter-off guard: %ld plain steps, %ld switches\n", st.drafter_off_steps,
-                       st.drafter_switches);
+          std::fprintf(stderr, "drafter-off guard: %lld plain steps, %lld switches\n", (long long)st.drafter_off_steps,
+                       (long long)st.drafter_switches);
         if (st.sparse_steps || st.sparse_fallbacks)
-          std::fprintf(stderr, "sparse head: %ld of %ld steps, %ld fallbacks to the full head\n", st.sparse_steps,
-                       st.steps, st.sparse_fallbacks);
+          std::fprintf(stderr, "sparse head: %lld of %lld steps, %lld fallbacks to the full head\n",
+                               (long long)st.sparse_steps,
+                       (long long)st.steps, (long long)st.sparse_fallbacks);
         if (st.lookup_steps)
-          std::fprintf(stderr, "lookup: %ld steps verified its chain, %.2f tokens/step\n", st.lookup_steps,
+          std::fprintf(stderr, "lookup: %lld steps verified its chain, %.2f tokens/step\n", (long long)st.lookup_steps,
                        double(st.lookup_accepted + st.lookup_steps) / st.lookup_steps);
         if (st.shadow_total_steps) {
           std::fprintf(stderr, "lookup shadow: drafter alone %.2f accepted/step, best of both %.2f\n",
@@ -1884,8 +1907,8 @@ int main(int argc, char** argv) {
           const char* names[5] = {"3", "4-7", "8-15", "16-31", "32+"};
           for (int b = 0; b < 5; ++b)
             if (st.shadow_steps[b])
-              std::fprintf(stderr, "  match %-5s %5ld steps: lookup %.2f, drafter %.2f accepted/step\n", names[b],
-                           st.shadow_steps[b], double(st.shadow_lookup[b]) / st.shadow_steps[b],
+              std::fprintf(stderr, "  match %-5s %5lld steps: lookup %.2f, drafter %.2f accepted/step\n", names[b],
+                           (long long)st.shadow_steps[b], double(st.shadow_lookup[b]) / st.shadow_steps[b],
                            double(st.shadow_dflash[b]) / st.shadow_steps[b]);
         }
       }

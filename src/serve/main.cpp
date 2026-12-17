@@ -170,6 +170,7 @@
 #include "tokenizer/tokenizer.hpp"
 #include "serve/image_input.hpp"
 #include "serve/kv_policy.hpp"
+#include "serve/memory_metrics.hpp"
 #include "serve/fanout.hpp"
 #include "serve/floor.hpp"
 #include "serve/pairing.hpp"
@@ -387,26 +388,7 @@ struct Metrics {
     for (int h = 0; h < mem::kHandles; ++h)
       value("ragon:gpu_handles", model + ",handle=\"" + mem::handle_name(mem::Handle(h)) + "\"}",
             double(mem::handles(mem::Handle(h))));
-    head("ragon:engine_objects", "What the engine holds that may grow while serving, by kind (each bounded).");
-    const std::pair<const char*, double> objects[] = {
-        {"sessions_owned", mem.sessions_owned},   {"history_tokens", double(mem.history_tokens)},
-        {"checkpoints", mem.checkpoints},         {"checkpoint_tokens", double(mem.checkpoint_tokens)},
-        {"checkpoint_slots", mem.checkpoint_slots}, {"store_buffers", mem.store_buffers},
-        {"store_spare", mem.store_spare},         {"store_buffer_bytes", double(mem.store_buffer_bytes)},
-        {"prefix_kv_nodes", mem.prefix_kv_nodes}, {"prefix_kv_bytes", double(mem.prefix_kv_bytes)},
-        {"embed_entries", mem.embed_entries},     {"embed_bytes", double(mem.embed_bytes)},
-        {"graphs", mem.graphs},                   {"shadow_records", mem.shadow_records},
-        {"constraints", mem.constraints},         {"kv_pages_mapped", mem.kv_pages_mapped}};
-    for (const auto& [kind, v] : objects) value("ragon:engine_objects", model + ",kind=\"" + kind + "\"}", v);
-    head("ragon:session_objects", "Per session slot: its history tokens, step graphs, shadow records and KV pages.");
-    for (size_t i = 0; i < mem.slots.size(); ++i) {
-      const EngineMemory::Slot& sl = mem.slots[i];
-      const std::string slot = model + ",slot=\"" + std::to_string(i) + "\",kind=\"";
-      value("ragon:session_objects", slot + "history_tokens\"}", sl.history);
-      value("ragon:session_objects", slot + "graphs\"}", sl.graphs);
-      value("ragon:session_objects", slot + "shadow_records\"}", sl.shadow);
-      value("ragon:session_objects", slot + "kv_pages\"}", sl.kv_pages);
-    }
+    render_engine_memory(out, model, mem);
     head("ragon:gpu_memory_used_bytes", "Device memory in use by every process (total less free).");
     value("ragon:gpu_memory_used_bytes", lab, gpu_used_bytes);
     head("ragon:gpu_memory_total_bytes", "Device memory in total.");
@@ -564,7 +546,7 @@ struct Running {
   bool ended_by_eos = false;
   double ttft = -1;
   std::chrono::steady_clock::time_point t_decode, last_step;
-  long steps0 = 0, drafted0 = 0, accepted0 = 0;
+  int64_t steps0 = 0, drafted0 = 0, accepted0 = 0;
   double draft_seconds0 = 0, commit_seconds0 = 0;
   bool drafter_changed = false;  // its request took a resident session over to another drafter (MULTI_DRAFTER §2.3)
   int chunks_beside = 0;  // prefill chunks run while another request was decoding (contended size, or on the side)
@@ -1899,7 +1881,7 @@ class Scheduler {
     const auto now = std::chrono::steady_clock::now();
     const double decode_s = std::chrono::duration<double>(now - r.t_decode).count();
     const SpecStats& s = eng.session_spec_stats(job.session);
-    const long steps = s.steps - r.steps0;
+    const int64_t steps = s.steps - r.steps0;
     const EngineStats& stats = r.cur.stats;
     {
       Metrics& m = ctx_.metrics;
