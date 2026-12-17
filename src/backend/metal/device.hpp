@@ -90,6 +90,9 @@ struct Queue {
 int probe_layouts(Queue& q, bool* g8);
 // attn_flash2w's 64x128 QK^T element map holds on this GPU (layout_probe_w)
 bool probe_w128(Queue& q);
+// gemv_tc's right-input map holds on this GPU (layout_probe_tc): every lane holds exactly the (k, column) elements
+// gemv_tc writes from its registers, k = 4c + e + 16j and column nb + 8i for the lane's c and nb (kernels.metal).
+bool probe_tc(Queue& q);
 
 // Sets buffers 0..n-1 from views and the trailing argument struct (if any) with setBytes.
 inline void bind(id<MTLComputeCommandEncoder> e, std::initializer_list<View> vs) {

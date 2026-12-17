@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "backend/metal/ane_plan.hpp"
+#include "backend/metal/gpu_plan.hpp"
 #include "backend/metal/slot_plan.hpp"
 #include "serve/host_memory.hpp"
 
@@ -411,6 +412,25 @@ int main() {
     p.per_session = ragon::metal::session_bytes(q, 196608, 4);
     check(metal_session_plan(p, mac64, 61603, 1, 16384).empty() && metal_ane_room_mb(p, 61603, 16384, 16384) >= 6437,
           "64 GiB --sessions 1 --max-context 196608: the split runs beside one session");
+  }
+
+  {  // the GPU's kernel path from its measured layouts (gpu_plan.hpp), as the start-up probes on these chips report them
+    using ragon::metal::gpu_plan;
+    const auto m5 = gpu_plan(0, true, true);  // M5 Max, M5 Pro: tile layout 0, both maps hold
+    check(!m5.refuse && m5.flash_lay == 0 && m5.matrix_gemv, "Apple 9/10 layout with gemv_tc's map: the fast path");
+    const auto m2 = gpu_plan(1, true, false);  // M2 Ultra: the pair layout
+    check(!m2.refuse && m2.flash_lay == 1 && !m2.matrix_gemv, "M1/M2 pair layout: served by the fallback");
+    check(!gpu_plan(1, true, true).matrix_gemv, "the pair layout never takes gemv_tc, even where its map would hold");
+    const auto l0 = gpu_plan(0, true, false);
+    check(!l0.refuse && l0.flash_lay == 0 && !l0.matrix_gemv,
+          "Apple 9/10 attention layout but another matrix-input map: the fallback's GEMV with the fast attention");
+    const auto unk = gpu_plan(-1, true, true);
+    check(unk.refuse && std::string(unk.refuse).find("Apple 9/10 tile layout (fast path)") != std::string::npos &&
+              std::string(unk.refuse).find("M1/M2 pair layout (slower fallback)") != std::string::npos,
+          "an unknown tile layout is refused with a message naming what is supported");
+    const auto ng8 = gpu_plan(0, false, true);
+    check(ng8.refuse && std::string(ng8.refuse).find("simdgroup 8x8") != std::string::npos,
+          "a different simdgroup 8x8 map is refused, naming that map");
   }
 
   if (failures) return 1;

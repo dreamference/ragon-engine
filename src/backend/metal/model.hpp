@@ -383,6 +383,7 @@ class Model {
   const void* xt_buf_ = nullptr;  // what xt_ holds: x's buffer, offset, K, T, ldx, weight format
   size_t xt_off_ = 0;
   uint32_t xt_k_ = 0, xt_t_ = 0, xt_ld_ = 0, xt_fmt_ = 0;
+  static constexpr uint32_t kXtPack8 = 0xFFu;  // xt_fmt_ when xt_ holds x_pack8's layout (the fallback's gemv8)
   bool mm_old_ = false;  // RAGON_METAL_MM_OLD=1: the lane 2 prefill matmul (64x64 tiles, separate store pass)
   const void* xh_buf_ = nullptr;  // what xh_ holds: x's buffer, offset, K, T, ldx
   size_t xh_off_ = 0;
@@ -399,6 +400,7 @@ class Model {
   bool kv8_ = false;  // int8 KV cache option (RAGON_METAL_KV=int8)
   uint32_t flash_dbg_ = 0;  // flash timing probes (RAGON_METAL_FLASH_DBG, wrong results): skip 1 rescale, 2 PV, 4 softmax, 16 QK; 8 QK via registers
   int flash_lay_ = 0;  // the attn_flash2 variant this GPU's tile layout needs (probe_layouts): 0 Apple 9/10, 1 M2
+  bool tc_ = true;  // verify rows and the sparse head on gemv_tc (gpu_plan's fast path); false: on gemv8 (the fallback)
   bool flash_w_ = false;  // prefill rows through attn_flash2w (128 keys an iteration): layout 0 and probe_w128 (RAGON_METAL_FLASH_W=0: off)
   int attn_flash_ = 2;  // prefill attention (RAGON_METAL_ATTN_FLASH): 0 = S/P matmuls; 2 = flash2 (softmax in registers);
                         // 4, 8, 128, 192 = the first flash kernel

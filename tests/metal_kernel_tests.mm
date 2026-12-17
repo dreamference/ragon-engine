@@ -1,6 +1,7 @@
 // ragon-metal-kernel-tests: the Metal kernels whose correctness depends on the GPU generation, on synthetic inputs
 // (no model). layout: probe_layouts finds the attn_flash2 variant for this GPU's tensor-op tile layout and the
-// simdgroup 8x8 map gemv8 assumes. flash2: prefill attention (64-row tiles) and the verify rows (keys split in
+// simdgroup 8x8 map gemv8 assumes, probe_tc whether gemv_tc's matrix-input map holds; gpu_plan picks the fast path
+// (gemv_tc) or the fallback (gemv8) from them. gemv: the verify GEMVs of both paths and the per-row one. flash2: prefill attention (64-row tiles) and the verify rows (keys split in
 // chunks, T 2..10) against a CPU reference, twice, bit for bit equal. topk16: the drafter's per-row top 16 against a
 // CPU selection over a vocabulary-sized row with ties, at the threadgroup size the engine dispatches. gdn split: the
 // GDN conv and recurrence over a turn's rows in two pieces equal one pass bit for bit (the in-forward snapshot).
@@ -17,6 +18,7 @@
 
 #include "backend/metal/args.hpp"
 #include "backend/metal/device.hpp"
+#include "backend/metal/gpu_plan.hpp"
 #include "backend/metal/model.hpp"
 
 using namespace ragon::metal;
@@ -380,12 +382,19 @@ float half_bits(uint16_t h) {
   return float(f);
 }
 
-// gemv_tc (the verify GEMV on the matrix units) against a double-precision reference that decodes the weights as
-// the kernel does: within 1e-3 of the largest output. Also: a row's output does not depend on the other rows (the
-// tree and chain verify of a token agree), and the sparse head's gathered columns equal the full GEMV's bit for bit.
-void test_gemv_tc(Queue& q) {
+// The verify GEMVs against a double-precision reference that decodes the weights as the kernel does. kTc: gemv_tc (the
+// fast path, 16 rows a pass); kG8: gemv8 (the fallback, 8 rows a pass); both take half x, within 1e-3 of the largest
+// output. kRows: the per-row gemv_nvfp4/q4/fp8 (decode, and the fallback's FP8 rows; float x, within 1e-4). Also: a
+// row's output does not depend on the other rows (the tree and chain verify of a token agree), and the sparse head's
+// gathered columns (gemv_tcg, gemv8g) equal the full GEMV's bit for bit.
+enum GemvKind { kRows, kTc, kG8 };
+void test_gemv_verify(Queue& q, GemvKind kind) {
+  const bool tc = kind == kTc, half_x = kind != kRows;
+  const std::string kname = kind == kTc ? "gemv_tc" : kind == kG8 ? "gemv8" : "gemv rows";
+  const double tol = half_x ? 1e-3 : 1e-4;
+  const int R = kind == kG8 ? 8 : 16;  // rows a pass
   for (const uint32_t K : {512u, 5120u})
-    for (int fmt = 0; fmt < 3; ++fmt) {  // NVFP4, Q4, FP8
+    for (int fmt = 0; fmt < (kind == kG8 ? 2 : 3); ++fmt) {  // NVFP4, Q4, FP8 (gemv8 has no FP8)
       const uint32_t N = 200;  // not a multiple of the 16-column tile
       std::uniform_int_distribution<int> byte(0, 255), sbyte(0x30, 0x38);
       std::vector<uint8_t> w(fmt == 2 ? size_t(N) * K : size_t(N) * K / 2),
@@ -417,12 +426,46 @@ void test_gemv_tc(Queue& q) {
         const uint32_t j = (k % 8) / 2, q4 = (word >> ((k & 1) ? 16 + 4 * j : 4 * j)) & 15u;
         uint16_t sh[2];
         std::memcpy(sh, &sc[(size_t(n) * (K / 64) + k / 64) * 4], 4);
+        if (kind == kRows) return double(q4) * half_bits(sh[0]) + half_bits(sh[1]);  // gemv_q4: scale * q + bias in float
         return double(__fp16(float(q4) * half_bits(sh[0]) + half_bits(sh[1])));
       };
       const View wv = upload(q, w), sv = upload(q, sc), xt = q.alloc(size_t(16) * K * 2);
       auto run = [&](const std::vector<float>& x, int T, uint32_t ncols, const View* gather) {
         const View xv = upload(q, x), y = q.alloc(size_t(T) * ncols * 4);
         id<MTLComputeCommandEncoder> e = q.encoder();
+        if (kind == kG8) {  // x packed as half pairs, then 8 output rows a simdgroup, 64 a threadgroup
+          const uint32_t pa[4] = {K, uint32_t(T), K, 0};
+          [e setComputePipelineState:q.pipe("x_pack8")];
+          bind(e, {xv, xt});
+          [e setBytes:pa length:16 atIndex:2];
+          [q.pre(e) dispatchThreads:MTLSizeMake(K, 4, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+          const GemvArgs a{ncols, K, K, ncols, uint32_t(T), 1.0f, 0, 0, 0};
+          const std::string k = std::string(gather ? "gemv8g_" : "gemv8_") + (fmt == 0 ? "nvfp4" : "q4");
+          [e setComputePipelineState:q.pipe(k.c_str())];
+          bind(e, {xt, wv, sv, y});
+          bind_args(e, 4, a);
+          if (gather) {
+            [e setBuffer:gather[0].buf offset:gather[0].off atIndex:5];
+            [e setBuffer:gather[1].buf offset:gather[1].off atIndex:6];
+          }
+          [q.pre(e) dispatchThreadgroups:MTLSizeMake((ncols + 63) / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+          q.sync();
+          return std::vector<float>(y.host<float>(), y.host<float>() + size_t(T) * ncols);
+        }
+        if (kind == kRows) {  // model.mm's per-row GEMV: 8 output rows a threadgroup, 8 activation rows a pass
+          const GemvArgs a{ncols, K, K, ncols, uint32_t(T), 1.0f, 0, 0, K / 8};
+          [e setComputePipelineState:q.pipe(fmt == 0 ? "gemv_nvfp4" : fmt == 1 ? "gemv_q4" : "gemv_fp8", 8)];
+          if (fmt == 2) {
+            bind(e, {xv, wv, y});
+            bind_args(e, 3, a);
+          } else {
+            bind(e, {xv, wv, sv, y});
+            bind_args(e, 4, a);
+          }
+          [q.pre(e) dispatchThreadgroups:MTLSizeMake((ncols + 7) / 8, (T + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+          q.sync();
+          return std::vector<float>(y.host<float>(), y.host<float>() + size_t(T) * ncols);
+        }
         const uint32_t pa[4] = {K, uint32_t(T), K, 0};
         [e setComputePipelineState:q.pipe(fmt == 1 ? "x_half_t_q4" : "x_half_t_nvfp4")];
         bind(e, {xv, xt});
@@ -443,40 +486,42 @@ void test_gemv_tc(Queue& q) {
         return std::vector<float>(y.host<float>(), y.host<float>() + size_t(T) * ncols);
       };
       const std::string tag = std::string(fmt == 0 ? "nvfp4" : fmt == 1 ? "q4" : "fp8") + " K=" + std::to_string(K);
-      const std::vector<float> x16 = randv(size_t(16) * K);
+      const std::vector<float> x16 = randv(size_t(R) * K);  // R rows
       std::vector<float> y16;
-      for (int T : {2, 9, 16}) {
+      for (int T : {2, R / 2 + 1, R}) {
         const std::vector<float> x(x16.begin(), x16.begin() + size_t(T) * K), y = run(x, T, N, nullptr);
         double d = 0, mx = 0;
         for (int r = 0; r < T; ++r)
           for (uint32_t n = 0; n < N; ++n) {
             double ref = 0;
-            for (uint32_t k = 0; k < K; ++k) ref += weight(n, k) * double(__fp16(x[size_t(r) * K + k]));
+            for (uint32_t k = 0; k < K; ++k)
+              ref += weight(n, k) * (half_x ? double(__fp16(x[size_t(r) * K + k])) : double(x[size_t(r) * K + k]));
             d = std::max(d, std::fabs(ref - double(y[size_t(r) * N + n])));
             mx = std::max(mx, std::fabs(ref));
           }
-        std::printf("     gemv_tc %s T=%d: largest difference %.3g of %.3g\n", tag.c_str(), T, d, mx);
-        expect(d <= 1e-3 * mx, "gemv_tc == reference within 1e-3 of the largest output, " + tag + " T=" + std::to_string(T));
-        if (T == 16) y16 = y;
+        std::printf("     %s %s T=%d: largest difference %.3g of %.3g\n", kname.c_str(), tag.c_str(), T, d, mx);
+        expect(d <= tol * mx, kname + " == reference within " + std::to_string(tol) + " of the largest output, " + tag +
+                                  " T=" + std::to_string(T));
+        if (T == R) y16 = y;
       }
-      std::vector<float> x2(x16.begin() + size_t(13) * K, x16.begin() + size_t(14) * K);  // rows 13, 0 of the 16
+      std::vector<float> x2(x16.begin() + size_t(R - 3) * K, x16.begin() + size_t(R - 2) * K);  // rows R - 3, 0
       x2.insert(x2.end(), x16.begin(), x16.begin() + K);
       const std::vector<float> y2 = run(x2, 2, N, nullptr);
-      expect(same(y2.data(), y16.data() + size_t(13) * N, N) && same(y2.data() + N, y16.data(), N),
-             "gemv_tc rows do not depend on the other rows, " + tag);
-      if (fmt == 2) continue;  // the sparse head's gathered GEMV has no FP8 weights
+      expect(same(y2.data(), y16.data() + size_t(R - 3) * N, N) && same(y2.data() + N, y16.data(), N),
+             kname + " rows do not depend on the other rows, " + tag);
+      if (fmt == 2 || kind == kRows) continue;  // the sparse head's gathered GEMV has no FP8 weights
       const uint32_t cap = 64, nr = 50;  // the sparse head: 50 of 64 columns selected
       std::vector<uint32_t> gr(cap, 0), gn{nr};
       for (uint32_t j = 0; j < nr; ++j) gr[j] = N - 1 - 3 * j;
       const View gv[2] = {upload(q, gr), upload(q, gn)};
-      const std::vector<float> yg = run(x16, 16, cap, gv);
+      const std::vector<float> yg = run(x16, R, cap, gv);
       bool ok = true;
-      for (int r = 0; r < 16; ++r)
+      for (int r = 0; r < R; ++r)
         for (uint32_t j = 0; j < cap; ++j) {
           const float v = yg[size_t(r) * cap + j];
           ok = ok && (j < nr ? std::memcmp(&v, &y16[size_t(r) * N + gr[j]], 4) == 0 : v == -INFINITY);
         }
-      expect(ok, "gemv_tcg columns == gemv_tc columns bit for bit, -inf past the selection, " + tag);
+      expect(ok, kname + " gathered columns == its full columns bit for bit, -inf past the selection, " + tag);
     }
 }
 
@@ -672,14 +717,16 @@ void test_lookup() {
 }
 
 
-int run(Queue& q, int lay, int probed) {
+int run(Queue& q, int lay, bool tc) {
   const DraftTree t = test_tree();
   const View tdv = q.alloc(sizeof(TreeDesc));
   expect(tree_desc(t, *tdv.host<TreeDesc>()), "the test tree fits the descriptor");
-  if (probed != 0)  // the M1/M2 pair layout or an unknown one: gemv_tc is wrong or unproven, the engine refuses the GPU (model.mm)
-    std::printf("skip gemv_tc: this GPU's tile layout is not Apple 9/10, which the engine refuses\n");
-  else
-    test_gemv_tc(q);
+  test_gemv_verify(q, kRows);
+  test_gemv_verify(q, kG8);  // the fallback's verify GEMV: correct on every GPU whose 8x8 map probes as gemv8's
+  if (tc)
+    test_gemv_verify(q, kTc);
+  else  // gpu_plan's fallback (the M1/M2 pair layout): the engine never dispatches gemv_tc here
+    std::printf("skip gemv_tc: this GPU takes the fallback path (gpu_plan), which does not use it\n");
   test_rope(q, t, tdv);
   test_gdn(q, t, tdv);
   test_attention(q, t, tdv, lay);
@@ -707,6 +754,10 @@ int main(int argc, char** argv) {
   const int lay = probe_layouts(q, &g8);
   check(lay >= 0, "probe_layouts: tensor-op tile layout " + std::to_string(lay) + " (0 Apple 9/10, 1 M2 pair, -1 unknown)");
   check(g8, "probe_layouts: simdgroup 8x8 map is the one gemv8 assumes");
+  const GpuPlan plan = gpu_plan(lay, g8, probe_tc(q));
+  check(plan.refuse == nullptr, plan.refuse ? plan.refuse : "gpu_plan: the engine runs on this GPU");
+  std::printf("gpu_plan: %s path (tile layout %d, gemv_tc input map %s)\n", plan.matrix_gemv ? "fast" : "FALLBACK", lay,
+              probe_tc(q) ? "holds" : "differs");
   const int use = force_lay >= -1 ? force_lay : lay;
   if (use >= 0) test_flash2(q, use);
   test_topk16(q, topk_threads ? topk_threads : q.threads("topk16_rows", 1024, true));
@@ -716,7 +767,7 @@ int main(int argc, char** argv) {
     const View b = q.alloc(n);
     check(Queue::wired_bytes - before == [b.buf length] && Queue::wire_refused_bytes == 0, "alloc locks its 64 MiB");
   }
-  if (use >= 0) fails += verify::run(q, use, lay);
+  if (use >= 0) fails += verify::run(q, use, plan.matrix_gemv);
   std::printf("%s: %d failed\n", fails ? "FAIL" : "PASS", fails);
   return fails ? 1 : 0;
 }

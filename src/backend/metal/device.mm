@@ -205,6 +205,29 @@ int probe_layouts(Queue& q, bool* g8) {
   return -1;
 }
 
+bool probe_tc(Queue& q) {
+  constexpr uint32_t W = 65;
+  View out = q.alloc(32 * W * 4);
+  id<MTLComputeCommandEncoder> e = q.encoder();
+  [e setComputePipelineState:q.pipe("layout_probe_tc")];
+  bind(e, {out});
+  [q.pre(e) dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+  q.sync();
+  const uint32_t* o = out.host<uint32_t>();
+  std::vector<int> seen(64 * 16, 0);
+  for (uint32_t lane = 0; lane < 32; ++lane) {
+    const uint32_t* a = o + lane * W;
+    if (a[64] > 64) return false;
+    const uint32_t c = (lane & 1u) | (((lane >> 3) & 1u) << 1), nb = ((lane >> 1) & 3u) | (((lane >> 4) & 1u) << 2);
+    for (uint32_t i = 0; i < a[64]; ++i) {
+      if (a[i] == ~0u) continue;
+      const uint32_t k = a[i] >> 16, col = a[i] & 0xFFFFu;
+      if (k >= 64 || col >= 16 || seen[k * 16 + col]++ || ((k >> 2) & 3u) != c || (col & 7u) != nb) return false;
+    }
+  }
+  return std::all_of(seen.begin(), seen.end(), [](int n) { return n == 1; });
+}
+
 bool probe_w128(Queue& q) {
   constexpr uint32_t NT = 256, W = 33;
   View qg = q.alloc(128 * 256 * 2), out = q.alloc(NT * W * 4);
