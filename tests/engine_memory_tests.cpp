@@ -20,7 +20,7 @@ bool has_line(const std::string& text, const std::string& line) { return text.fi
 int main() {
   const int64_t two31 = int64_t{1} << 31, two32 = int64_t{1} << 32;
   ragon::EngineMemory m;
-  m.store_buffer_bytes = 4236115968;  // the win2-box soak's store buffers (read -58851328 as a 32-bit long)
+  m.store_buffer_bytes = 4236115968;  // a Windows HIP soak's store buffers (read -58851328 as a 32-bit long)
   m.prefix_kv_bytes = two32 + 5;
   m.embed_bytes = two31;
   m.history_tokens = two31 + 1;

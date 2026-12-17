@@ -243,9 +243,9 @@ struct EngineStats {
   int chunks = 0;
 };
 
-// Counters of speculative steps since the last reset (reset_all only, so they add up over the server's life).
-// int64_t, never `long` (32 bits on Windows): at about 2,000 drafted tokens a second, four busy slots pass 2^31 in
-// under two weeks.
+// Counters of speculative steps since the last reset (the server never resets them, so they add up over its life).
+// int64_t, never `long` (32 bits on Windows): at an estimated 2,000 drafted tokens a second, four busy slots would
+// pass 2^31 in under two weeks.
 struct SpecStats {
   int64_t steps = 0;
   int64_t drafted = 0;   // drafted tokens offered to the verify
