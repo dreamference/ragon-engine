@@ -2,7 +2,7 @@
 // thread between steps. Each is bounded by an option or by the slots; one that keeps growing from idle point to idle
 // point after warm-up is a leak, and its name says where.
 //
-// Bytes and tokens are int64_t, never `long`: `long` is 32 bits on Windows, where 3.0 GB of store buffers read as
+// Bytes and tokens are int64_t, never `long`: `long` is 32 bits on Windows, where 4.24 GB of store buffers read as
 // -58851328 bytes (wrapped at 2^31) and the leak test flagged the wrap as growth.
 #pragma once
 

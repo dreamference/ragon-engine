@@ -1,5 +1,5 @@
 // engine_memory_tests: the engine's byte and token counts (core/engine_memory.hpp) hold values past 2^31 and 2^32 and
-// reach /metrics exactly (serve/memory_metrics.hpp), on Windows too, where `long` is 32 bits: there 3.0 GB of store
+// reach /metrics exactly (serve/memory_metrics.hpp), on Windows too, where `long` is 32 bits: there 4.24 GB of store
 // buffers read -58851328 before the counts became int64_t. No GPU, no model.
 #include "core/engine_memory.hpp"
 #include "serve/memory_metrics.hpp"
@@ -20,12 +20,12 @@ bool has_line(const std::string& text, const std::string& line) { return text.fi
 int main() {
   const int64_t two31 = int64_t{1} << 31, two32 = int64_t{1} << 32;
   ragon::EngineMemory m;
-  m.store_buffer_bytes = 3000000000;  // the win2-box soak's store buffers
+  m.store_buffer_bytes = 4236115968;  // the win2-box soak's store buffers (read -58851328 as a 32-bit long)
   m.prefix_kv_bytes = two32 + 5;
   m.embed_bytes = two31;
   m.history_tokens = two31 + 1;
   m.checkpoint_tokens = two32 * 3 + 7;
-  check(m.store_buffer_bytes == 3000000000 && m.prefix_kv_bytes == two32 + 5 && m.embed_bytes == two31,
+  check(m.store_buffer_bytes == 4236115968 && m.prefix_kv_bytes == two32 + 5 && m.embed_bytes == two31,
         "byte counts above 2^31 and 2^32 keep their value");
   check(m.history_tokens == two31 + 1 && m.checkpoint_tokens == two32 * 3 + 7,
         "token counts above 2^31 and 2^32 keep their value");
@@ -39,7 +39,7 @@ int main() {
   std::string text;
   ragon::serve::render_engine_memory(text, "{model_name=\"m\"", m);
   const std::string obj = "ragon:engine_objects{model_name=\"m\",kind=\"";
-  check(has_line(text, obj + "store_buffer_bytes\"} 3000000000"), "store_buffer_bytes 3.0e9 in the metrics text");
+  check(has_line(text, obj + "store_buffer_bytes\"} 4236115968"), "store_buffer_bytes 4.24e9 in the metrics text");
   check(has_line(text, obj + "prefix_kv_bytes\"} 4294967301"), "prefix_kv_bytes 2^32 + 5 in the metrics text");
   check(has_line(text, obj + "embed_bytes\"} 2147483648"), "embed_bytes 2^31 in the metrics text");
   check(has_line(text, obj + "history_tokens\"} 2147483649"), "history_tokens 2^31 + 1 in the metrics text");
