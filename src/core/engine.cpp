@@ -1096,18 +1096,18 @@ int Engine::sessions_resident() const {
 
 EngineMemory Engine::memory() const {
   EngineMemory m;
-  for (const Checkpoint& k : ckpts_) m.checkpoint_tokens += long(k.tokens.size());
+  for (const Checkpoint& k : ckpts_) m.checkpoint_tokens += int64_t(k.tokens.size());
   m.checkpoints = static_cast<int>(ckpts_.size());
   for (const StateSlot& k : ckpt_slots_) m.checkpoint_slots += !k.gdn.empty();
   m.store_buffers = static_cast<int>(store_size_of_.size());
-  for (const auto& [p, n] : store_size_of_) m.store_buffer_bytes += long(n);
+  for (const auto& [p, n] : store_size_of_) m.store_buffer_bytes += int64_t(n);
   for (const auto& [n, spare] : store_spare_) m.store_spare += static_cast<int>(spare.size());
   if (kv_tree_) {
     m.prefix_kv_nodes = kv_tree_->nodes();
-    m.prefix_kv_bytes = long(kv_tree_->bytes());
+    m.prefix_kv_bytes = int64_t(kv_tree_->bytes());
   }
   m.embed_entries = static_cast<int>(emb_.size());
-  m.embed_bytes = long(emb_bytes_);
+  m.embed_bytes = int64_t(emb_bytes_);
   m.slots.resize(sessions_.size());
   for (size_t i = 0; i < sessions_.size(); ++i) {
     const Session& s = sessions_[i];
