@@ -14,6 +14,10 @@ struct GpuPlan {
   bool matrix_gemv = false;
 };
 
+// The path's name as the server reports it (/model_info "gpu_path", the ragon:gpu_fallback gauge), so a client labels
+// a slower Mac from what runs, not from its chip name: the fallback writes 40 against 25 tok/s only without the tree.
+inline const char* gpu_path_name(const GpuPlan& p) { return p.refuse ? "refused" : p.matrix_gemv ? "fast" : "fallback"; }
+
 // lay: probe_layouts' attention layout (0, 1 or -1 for neither); g8: the simdgroup 8x8 map gemv8 assumes holds;
 // tc: the matrix-input map gemv_tc assumes holds (probe_tc). gemv_tc takes both maps as given, and was proven only
 // where both hold (M5 Max, M5 Pro); on the M2 Ultra's pair layout it is off by 145 on outputs of 86, so the pair
