@@ -114,6 +114,8 @@ class Model {
   void set_ane_room_mb(long mb) { ane_room_mb_ = mb; }
   int ane_channels() const { return ane_ne_ > 0 ? ane_ne_ : 0; }  // the split's channels after load; 0: off
   const std::string& ane_note() const { return ane_note_; }      // why the room turned it off; empty otherwise
+  const char* gpu_path() const { return gpu_path_; }            // gpu_plan's path after load: "fast" or "fallback"
+  const char* projections() const { return proj_name_; }        // the projections' format after load: "q4" or "fp8"
   void load(Queue& q, const std::string& dir, int max_ctx, int chunk, bool full_logits = false);
   // The start-up check load() ends with: a short fixed prompt through each attention path (a 64-row tile chunk, the
   // verify rows at 9 and 4 tokens, one decode token, and a 10-token sequence from position 0), twice; stops the
@@ -400,6 +402,8 @@ class Model {
   bool kv8_ = false;  // int8 KV cache option (RAGON_METAL_KV=int8)
   uint32_t flash_dbg_ = 0;  // flash timing probes (RAGON_METAL_FLASH_DBG, wrong results): skip 1 rescale, 2 PV, 4 softmax, 16 QK; 8 QK via registers
   int flash_lay_ = 0;  // the attn_flash2 variant this GPU's tile layout needs (probe_layouts): 0 Apple 9/10, 1 M2
+  const char* gpu_path_ = "fast";  // gpu_path_name of the plan load() chose
+  const char* proj_name_ = "q4";   // projection_name of RAGON_METAL_PROJ as load() applied it
   bool tc_ = true;  // verify rows and the sparse head on gemv_tc (gpu_plan's fast path); false: on gemv8 (the fallback)
   bool flash_w_ = false;  // prefill rows through attn_flash2w (128 keys an iteration): layout 0 and probe_w128 (RAGON_METAL_FLASH_W=0: off)
   int attn_flash_ = 2;  // prefill attention (RAGON_METAL_ATTN_FLASH): 0 = S/P matmuls; 2 = flash2 (softmax in registers);
