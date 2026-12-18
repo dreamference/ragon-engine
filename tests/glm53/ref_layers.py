@@ -199,9 +199,9 @@ def indexer_select(x, q_resid, W, n_heads, topk, pool=4):
 def mla_layer(x, W, heads, dn, dv, sel=None):
     """Dense causal NoPE MLA (sel None) or over the indexer's selection. Returns (out, latent cache)."""
     T = x.shape[0]
-    q_resid = bf16(rmsnorm(bf16(x @ W["q_a"].T), W["q_a_norm"]))
+    q_resid = bf16(bf16(rmsnorm(bf16(x @ W["q_a"].T))) * W["q_a_norm"])  # upstream rounds twice
     q = bf16(q_resid @ W["q_b"].T).reshape(T, heads, dn)
-    c = bf16(rmsnorm(bf16(x @ W["kv_a"].T), W["kv_a_norm"]))     # [T, R]: the per-token cache
+    c = bf16(bf16(rmsnorm(bf16(x @ W["kv_a"].T))) * W["kv_a_norm"])  # [T, R]: the per-token cache
     kv = bf16(c @ W["kv_b"].T).reshape(T, heads, dn + dv)
     kn, vv = kv[..., :dn], kv[..., dn:]
     out = np.zeros((T, heads, dv))
@@ -218,7 +218,16 @@ def mla_layer(x, W, heads, dn, dv, sel=None):
 def clamped_swiglu(x, gate, up, down, limit=10.0):
     g = np.minimum(bf16(x @ gate.T), limit)
     u = np.clip(bf16(x @ up.T), -limit, limit)
-    return bf16(bf16(silu(g) * u) @ down.T)
+    return bf16(bf16(bf16(silu(g)) * u) @ down.T)                # silu(gate) is BF16 upstream
+
+
+def combine(rows, idx, w):
+    """Upstream's index_add_: each expert's weighted row rounded to BF16, added in BF16 in ascending expert order."""
+    out = np.zeros((idx.shape[0], next(iter(rows.values())).shape[-1]))
+    for t in range(idx.shape[0]):
+        for j in np.argsort(idx[t], kind="stable"):
+            out[t] = bf16(out[t] + bf16(rows[int(idx[t, j])][t] * w[t, j]))
+    return out
 
 
 def router(x, gate_w, bias, topk, scale=2.5):
@@ -232,12 +241,8 @@ def router(x, gate_w, bias, topk, scale=2.5):
 
 def moe(x, W, topk):
     idx, w = router(x, W["gate"], W["bias"], topk)
-    out = np.zeros_like(x)
-    for t in range(x.shape[0]):
-        for j in range(topk):
-            e = idx[t, j]
-            out[t] += clamped_swiglu(x[t:t + 1], W["eg"][e], W["eu"][e], W["ed"][e])[0] * w[t, j]
-    return bf16(bf16(out) + clamped_swiglu(x, W["sg"], W["su"], W["sd"])), idx, w
+    rows = {int(e): clamped_swiglu(x, W["eg"][e], W["eu"][e], W["ed"][e]) for e in np.unique(idx)}
+    return bf16(combine(rows, idx, w) + clamped_swiglu(x, W["sg"], W["su"], W["sd"])), idx, w
 
 
 # ---- fixtures ----------------------------------------------------------------------------------------------------
@@ -341,7 +346,7 @@ def self_checks(c):
     eye = np.eye(2)
     got = clamped_swiglu(np.array([[1.0, 0.0]]) * 30, eye, eye, eye)        # gate 30 -> 10, up 30 -> 10
     neg = clamped_swiglu(np.array([[-1.0, 0.0]]) * 30, eye, -eye, eye)      # gate -30 stays, up 30 -> 10
-    if got[0, 0] != bf16(silu(10.0) * 10.0) or neg[0, 0] != bf16(silu(-30.0) * 10.0):
+    if got[0, 0] != bf16(bf16(silu(10.0)) * 10.0) or neg[0, 0] != bf16(bf16(silu(-30.0)) * 10.0):
         fails.append("moe: SwiGLU clamps are not gate <= 10 and |up| <= 10")
     m = c["moe"]
     if not np.allclose(m["topk_w"].sum(-1), 2.5):

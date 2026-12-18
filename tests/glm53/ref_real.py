@@ -31,7 +31,7 @@ sys.path.insert(0, HERE)
 
 import g53bin  # noqa: E402
 import nvfp4  # noqa: E402
-from ref_layers import bf16, clamped_swiglu, kda_layer, mhc_post, mhc_pre, mla_layer, rmsnorm, router, silu  # noqa: E402
+from ref_layers import bf16, clamped_swiglu, combine, kda_layer, mhc_post, mhc_pre, mla_layer, rmsnorm, router, silu  # noqa: E402
 
 P = "model.language_model."
 
@@ -97,7 +97,7 @@ def swiglu_nvfp4(x, W, prefix, limit=10.0):
     dw, ds = W.nvfp4(prefix + ".down_proj")
     g = np.minimum(bf16(a4(x, gs) @ gw.T), limit)
     u = np.clip(bf16(a4(x, us) @ uw.T), -limit, limit)
-    return bf16(a4(bf16(silu(g) * u), ds) @ dw.T)
+    return bf16(a4(bf16(bf16(silu(g)) * u), ds) @ dw.T)
 
 
 def kda_weights(W, L):
@@ -121,13 +121,10 @@ def mla_weights(W, L):
 def moe(x, W, L, topk=8):
     p = f"{P}layers.{L}.mlp."
     idx, w = router(x, W.f(p + "gate.weight"), W.f(p + "gate.e_score_correction_bias"), topk)
-    # Each chosen expert once, on all its tokens (row-wise identical to one token at a time), then the weighted
-    # sum in each token's own choice order, as the per-token loop of ref_layers.moe adds them.
+    # Each chosen expert once, on all its tokens (row-wise identical to one token at a time), then combined as
+    # upstream's index_add_ does (ref_layers.combine).
     rows = {e: swiglu_nvfp4(x, W, f"{p}experts.{e}") for e in sorted({int(e) for e in idx.ravel()})}
-    out = np.zeros_like(x)
-    for t in range(x.shape[0]):
-        for j in range(topk):
-            out[t] += rows[int(idx[t, j])][t] * w[t, j]
+    out = combine(rows, idx, w)
     shared = clamped_swiglu(x, W.f(p + "shared_experts.gate_proj.weight"), W.f(p + "shared_experts.up_proj.weight"),
                             W.f(p + "shared_experts.down_proj.weight"))
     return bf16(bf16(out) + shared), idx, w
