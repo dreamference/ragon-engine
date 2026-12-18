@@ -264,7 +264,9 @@ model fails compare.py's per-prompt rule against itself on 46 of 120 items, so "
   activations, top-2 margin); none is waved through. Each is also run with the upstream-form reference (BF16 MLA
   scores, change 2 of rung c); if that form gives the captured token at more of them than the absorbed form, change 2
   is revisited before rung f is called passed.
-- Rung f passes on f1, f3 and f4 on both boxes (the two-box engine of rung e). compare.py computes f2-f4
+- Rung f passes on f1, f3, f4 and f5 on both boxes (the two-box engine of rung e): every first difference is a bug
+  until shown to be the provider's, so a BUG without a stated cause, or one the upstream-form check turns into the
+  captured token more often than the absorbed form, fails the rung. compare.py computes f2-f4
   (`--leave-one-out`), added with its TRUNCATED fix before the first run.
 
 ## 8. Known divergence sources against the rented model (to measure, not assume)
