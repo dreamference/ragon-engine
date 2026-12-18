@@ -276,7 +276,10 @@ int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, int 
       ++left;
       continue;
     }
-    if (l && !l->wait_up(up_wait)) std::fprintf(stderr, "the link is still down after %llds\n", (long long)up_wait.count());
+    if (l && !l->wait_up(up_wait)) {
+      std::fprintf(stderr, "the link is still down after %llds: %s\n", (long long)up_wait.count(),
+                   l->stats().last_failure.c_str());
+    }
     g.max_new = j.max_new;
     const Answer r = d.generate(j.tokens, g);
     nlohmann::ordered_json o;
