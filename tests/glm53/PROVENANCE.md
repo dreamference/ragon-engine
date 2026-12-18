@@ -13,7 +13,24 @@ Reproduce: `python3 tests/glm53/ref_layers.py --write` (numpy, seed 20261218, ~1
 `python3 tests/glm53/text_refs.py <checkpoint files>` (tokenizers and jinja2) rewrites `text/`; `ragon-glm53-text-tests`
 (ctest `glm53_chat_template`, `glm53_tokenizer`) compares the engine with it.
 
-Not yet done (owner of the next step: the engine lane): the port is checked by its own invariants (chunked KDA
-equals the recurrence to 1e-9, sparse DSA equals dense inside the budget, Sinkhorn converges, router weights sum
-to 2.5); a one-off cross-check of the port against the upstream functions themselves needs torch on a box where
-installing it in a scratch environment is allowed, and its result belongs in this file.
+Cross-check against the upstream functions (2026-12-18, CPU torch, the modeling file above with the same sha256,
+loaded into transformers 5.16.1; six imports the file needs and 5.16.1 lacks were stubbed, one of them,
+`build_attention_mask_from_topk`, on the DSA path, where the dense case equals a causal mask). The fixtures' own
+weights and inputs were fed to the upstream modules and the outputs compared:
+
+- In F32 (the port's `bf16()` set to the identity) every layer agrees with upstream to about 1e-7 relative: mHC
+  bit for bit, the KDA core (output 2.5e-7, state 2e-7), router weights 1.2e-7 with sums 2.5, MoE, MLA dense.
+- In BF16 the fixtures differ from upstream at five places; each one, patched into the port, makes that layer
+  equal to upstream bit for bit:
+  1. KDA: upstream rounds `sigmoid(b_proj(x))` (beta) to BF16; the port keeps it F32 (layer error 0.57 %).
+  2. MoE: upstream rounds `silu(gate)` to BF16 before the product with `up`, in the routed and the shared expert.
+  3. MoE: upstream rounds each expert's weighted output to BF16 and accumulates in BF16 in expert order
+     (`index_add_`); the port accumulates in F32 (with 2 and 3: output error 0.81 %, 128 BF16 steps).
+  4. MLA: `Glm5NextTextRMSNorm` computes `bf16(w * bf16(norm(x)))`, two roundings, for the q_a and kv_a norms;
+     the port rounds once (dense error 0.69 %, the latent one BF16 step off).
+  5. Indexer ties: at t=15 and t=20 three pooled groups score exactly 0 and `torch.topk` leaves their order
+     undefined; upstream picked groups {0,2}, the port {0,1}. With `deterministic=True` upstream picks the port's
+     lower-index-first order at all 23 positions.
+- Not compared: the cached decode path (stepped output, recurrent and conv state).
+
+`ref_draft.py` reuses `mla_layer` and `moe`, so `draft.npz` carries differences 2-4 until the port takes them.
