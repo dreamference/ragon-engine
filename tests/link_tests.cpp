@@ -677,7 +677,7 @@ void test_back_pressure() {
 
 // One full prefill chunk (1,024 GLM-5.3-Flash rows, 32 MiB) over plain loopback with the default heartbeat: the
 // I/O thread caps each write turn at 4 MiB, and must come straight back for the rest rather than sleep until the
-// next PING (500 ms per 4 MiB).
+// next PING (500 ms per 4 MiB, about 4 s for the chunk). 69-207 ms measured; the bound is 1 s so a loaded host passes.
 void test_big_chunk() {
   Model m;
   m.row_bytes = 32768;
@@ -713,7 +713,7 @@ void test_big_chunk() {
   }
   std::printf("loopback: a 32 MiB prefill chunk arrived after %.0f ms\n", ms);
   expect(ms >= 0 && intact, "big chunk: 1,024 rows arrive whole");
-  expect(ms >= 0 && ms < 300, "big chunk: 32 MiB crosses loopback in under 0.3 s");
+  expect(ms >= 0 && ms < 1000, "big chunk: 32 MiB crosses loopback in under 1 s");
 }
 
 void test_decode_overtakes_prefill() {
