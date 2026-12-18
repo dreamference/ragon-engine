@@ -1,0 +1,97 @@
+# The stage link: wire format and protocol (advisor engine, N stages)
+
+The advisor engine runs a model's layers in stages on separate boxes. Stage 0 holds the API front, the embedding and
+the first layers; stage N-1 holds the last layers, the head and the sampler. The stage link carries a conversation's
+hidden rows from stage to stage and the sampled tokens back to stage 0. It knows nothing of the model: a row is
+`row_bytes` opaque bytes (GLM-5.3-Flash: `4 x 4096` BF16 = 32,768 B, design note `glm53-advisor-seq.md` section 4).
+The code is `src/link/`; `tools/ragon_link_probe.cpp` is the measurement setup runs. This note extends section 5 of
+the design note; where they differ, this note is the protocol.
+
+## 1. Transport and keys
+
+- TCP, `TCP_NODELAY`, keep-alive, inside **mutual TLS 1.3 from the first byte** (OpenSSL 3; AES-256-GCM or
+  ChaCha20-Poly1305). There is no plain-text mode, in tests either (owner ruling: the link is always encrypted;
+  this replaces the design note's "M1 without TLS").
+- Each stage proves an Ed25519 key, the node pairing's kind (`ssh-ed25519`, OpenSSH private key file); its TLS
+  certificate is made in memory from that key at start. Each stage pins its peers' raw public keys (a file of
+  `ssh-ed25519 AAAA...` lines). The handshake fails, before one application byte is read, when the peer's key is not
+  pinned. The engine takes both as arguments (`--link-key`, `--link-peers`); advisor setup writes them from the
+  pairing, the engine never reads the node's records.
+- Stage `i` listens for stage `i-1` and dials stage `i+1`; stage N-1 dials stage 0 when N > 2. With N = 2 the one
+  connection carries both directions. The dialer reconnects by itself (50 ms, doubling to 2 s).
+
+## 2. Frames
+
+Every frame is a 40-byte little-endian header and `bytes` of payload (the design note's header, `reserved` now `seq`;
+`HELLO` and `HELLO_ACK` are frame 0 of each direction):
+
+| off | field | |
+|---|---|---|
+| 0 | `magic u32` | `'GLMS'` |
+| 4 | `ver u16` | 1; a different version is refused at `HELLO` |
+| 6 | `kind u16` | below |
+| 8 | `flags u32` | `MORE` (another fragment of the message follows), `FINAL` (stage N-1 runs the head and samples), `DRAFT` (rows after the first are drafts), `EOS`, `STOP` |
+| 12 | `session u32` | 0 for link frames |
+| 16 | `epoch u32` | the connection's number, set by the dialer's `HELLO`; every frame of the connection carries it |
+| 20 | `seq u32` | frame counter per direction, from 0 on each connection: a lost, repeated or reordered frame is a protocol error |
+| 24 | `step u64` | the position of the first row (ROWS), the position answered (TOKEN, ACK); `PING`/`PONG`: send time in ns |
+| 32 | `rows u32` | rows in this frame (ROWS), tokens (TOKEN) |
+| 36 | `bytes u32` | payload bytes of this frame (at most one fragment, 256 KiB by default) |
+
+Link frames (never fragmented, no credit): `HELLO`, `HELLO_ACK` (identity: wire version, build, manifest sha256, row
+bytes, stage index and count, session window, largest message; any mismatch closes the link with
+`pair_version_mismatch`), `PING`, `PONG`, `CREDIT` (session, `step` = bytes returned), `BYE`.
+Session frames: `OPEN` (JSON: sampling state, the prompt's token ids for penalties; `step` = the starting position),
+`ROWS` (`rows x row_bytes`), `ACK` (a non-final chunk is done), `TOKEN` (`rows` token ids, `u32` each), `CANCEL`,
+`CLOSE`, `ERROR` (`u32` code + text).
+
+## 3. Messages, fragments and order
+
+- A message larger than one fragment travels as fragments with `MORE` on all but the last; a ROWS message is one
+  chunk, and its fragments are whole numbers of rows with their own `step` and `rows`, so every fragment is checkable
+  on its own. The receiver hands the stage whole messages (a prefill chunk of 1,024 rows is 32 MiB in 128 fragments).
+- Fragments of different sessions interleave; a session's messages never do. The sender sends link frames first, then
+  the session whose head message has the fewest bytes left: a 33 KB decode row of one conversation waits for at most
+  one 256 KiB fragment of another's prefill (52 ms on a 5 MB/s link, 0.25 ms on 1 GB/s), never for the whole chunk.
+  The kernel takes a write only while less than one fragment waits unsent in it (`TCP_NOTSENT_LOWAT`): bytes already in
+  the kernel are past this order, and its default buffer of up to 4 MiB would be 0.8 s on a 5 MB/s link.
+- Positions are explicit. After a chunk without `DRAFT` ending at `e`, the next chunk starts at `e`. After a `DRAFT`
+  batch `[p, p+M)`, the next chunk starts in `[p+1, p+M]`: the receiving stage first drops its state past that start
+  (the rejected drafts), so every stage rolls back without a frame of its own. Anything else is a bug and closes the
+  link.
+
+## 4. Flow control and liveness
+
+- Credit per session: a session may have at most `session_window` payload bytes (default 64 MiB, at least the largest
+  message) sent but not yet taken by the receiving stage; the receiver returns credit as the stage takes messages.
+  A full window blocks only that session's sender (back-pressure); other sessions keep moving.
+- `PING` every 500 ms, answered by `PONG` (the round trip is measured all the time). A connection with nothing
+  received for 3 s is dead.
+- A dead or failed connection (TLS error, protocol error, timeout, peer gone) fails every session that crossed it:
+  stage 0 answers those requests with `advisor_peer_lost`, every stage drops their state, nothing is retransmitted or
+  resumed (owner ruling: fail the answer cleanly, Ragon never blocks). New conversations go out as soon as the dialer
+  is connected again.
+
+## 5. N stages and the waiting box
+
+Frames only flow forward round the ring `0 -> 1 -> ... -> N-1 -> 0`: OPEN, ROWS, CANCEL and CLOSE go down the chain
+(each stage forwards OPEN, CANCEL and CLOSE as is and ROWS after its layers); stage N-1 answers TOKEN or ACK to
+stage 0. Several conversations are in flight at once, each at one stage at a time: while stage 1 runs conversation A,
+stage 0 runs B (ping-pong), so neither box waits. A drafted step is one ROWS message of `M` rows with `DRAFT`
+(`4 x 32 KiB` = 131 KB for M = 4); stage N-1 samples every row and answers one TOKEN frame with the M tokens; stage 0
+keeps token `j` while the draft fed at row `j+1` equals token `j` (sample, then compare: the same tokens as without
+drafts), and the next step's position tells every stage how many rows to keep.
+
+## 6. The link check setup runs (`ragon-link-probe`)
+
+`ragon-link-probe serve` on stage 1 runs an echo stage over the same code; `ragon-link-probe check` on stage 0
+measures over the encrypted link: 400 single-row steps (33 KB out, one TOKEN back), 400 four-row steps (131 KB), the
+round trip of `PING` while the steps run, and the goodput of 4 MiB chunks sent back to back for 5 s. Bytes on the wire are TCP payload bytes (TLS records
+included) read from the kernel. Verdict, fixed before the first measurement (spec section 3.4):
+
+- **refused**: goodput below 5 MB/s, or the 33 KB step's p99 above 80 ms, or a step lost; exit code 4.
+- **good**: goodput at least 100 MB/s and the 131 KB step's p99 at most 2.5 ms (a wired gigabit link or better).
+- **usable**: anything else (a healthy Wi-Fi link); exit code 0 as for good, the verdict line and `--json` say which.
+
+The per-token cost it prints: one decode token costs the 33 KB step's round trip; a drafted 131 KB step costs its round
+trip divided by the accepted tokens, between that round trip (1 accepted) and a quarter of it (4 accepted).
