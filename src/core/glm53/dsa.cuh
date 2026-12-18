@@ -58,8 +58,9 @@ size_t dsa_scratch_bytes(int M, int heads);
 // out [M][heads][256] BF16 (o_proj's input) for queries q [M][heads][256] = q_b(q_resid) attending the latents of
 // their `sel` rows; kv_b [heads * 512][512] (per head 256 key rows, then 256 value rows); scale 256^-0.5. A row's
 // result depends only on its own query and selection, never on M (the decode step and the prompt chunk give the
-// same bits).
+// same bits). trace (diagnosis only, nullptr in serving): [M][heads][kDsaMaxAttend] BF16, the rounded softmax weights
+// p_j the value sum uses, at the row's selection index j < its count (later entries untouched).
 void dsa_attend(const gpu::bf16* q, const DsaCache& c, const int* sel, const gpu::bf16* kv_b, int M, int heads,
-                void* scratch, gpu::bf16* out, gpu::Stream s);
+                void* scratch, gpu::bf16* out, gpu::Stream s, gpu::bf16* trace = nullptr);
 
 }  // namespace ragon::kernels::glm53

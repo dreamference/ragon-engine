@@ -150,7 +150,7 @@ void Glm53Model::kda(const Glm53Layer& L, int kda_i, const gpu::bf16* x, int M, 
   k::linear_bf16(ga, M, W.g_b, C, Kd, gate, s);
   k::linear_bf16(x, M, W.b, H, D, b, s);
   k::kda_core(q, kk, v, f, b, gate, W.q_conv, W.k_conv, W.v_conv, W.dt_bias, W.A_log, W.o_norm,
-              ses.kda_state[kda_i], ses.kda_conv[kda_i], M, H, o_, s, kda_trace_);
+              ses.kda_state[kda_i], ses.kda_conv[kda_i], M, H, o_, s, trace_);
   k::linear_bf16(o_, M, W.o, D, C, y_, s);
 }
 
@@ -170,7 +170,7 @@ void Glm53Model::dsa(const Glm53Layer& L, int dsa_i, const gpu::bf16* x, int M, 
   k::linear_bf16(qr_, M, W.wq_b, IH * Id, Rq, qi_, s);
   k::linear_bf16(x, M, W.weights_proj, IH, D, wi_, s);
   k::dsa_select(cache, ses.pos, M, qi_, wi_, IH, select_scratch_, sel_, s);
-  k::dsa_attend(proj_, cache, sel_, W.kv_b, M, H, attend_scratch_, o_, s);
+  k::dsa_attend(proj_, cache, sel_, W.kv_b, M, H, attend_scratch_, o_, s, trace_);
   k::linear_bf16(o_, M, W.o, D, H * c.v_head_dim, y_, s);
 }
 
