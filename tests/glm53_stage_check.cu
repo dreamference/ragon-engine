@@ -109,7 +109,7 @@ int main(int argc, char** argv) {
   const size_t SN = size_t(M) * 4 * D;
 
   // The plan the memory guard judges: the weights' blocks and the load's staging, the model's scratch, three
-  // sessions, and the streams below (the KDA trace of RAGON_GLM53_DUMP runs is not counted).
+  // sessions, and the streams below (the mixer trace of RAGON_GLM53_DUMP runs is not counted).
   const ragon::Glm53LoadPlan lp = Glm53Weights::plan(ckpt, cfg, st);
   const size_t planned = lp.held + lp.transient + Glm53Model::scratch_plan(cfg, st, M, 4096) +
                          3 * Glm53Model::session_plan(cfg, st, 4096) + (2 * SN + size_t(M) * D) * 2;

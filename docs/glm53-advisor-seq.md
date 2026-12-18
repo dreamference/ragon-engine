@@ -263,7 +263,17 @@ Changes (1-4 before any real-weight run; 5 after it, to the reference only; 6 af
    Measured on box 1: short-00 and short-03, DSA layers 3 to 43, from 1 to 166 unexplained per failing layer to 0
    (every layer prints ok; the new dumps hold the old ones' bits); on the synthetic checkpoint the clean kernel prints
    ok, a softmax scale off by 0.2 % FAILS (434 P elements), a scale of 1/8 FAILS (5,737 P elements), kv_b's key and
-   value rows swapped FAIL (425,193 q_abs, 212,592 core elements).
+   value rows swapped FAIL (425,193 q_abs, 212,592 core elements). Edited copies of the clean synthetic dump each
+   FAIL at their step: one q_resid or one latent element moved 12 ulp, one P entry moved 3 ulp, one P entry written
+   past its row, a dump without q_resid and P (refused by size).
+   Disclosed: the first form of the new q_resid step (and the latent step with it) judged against the BF16 of the
+   float64 chain or within two steps; it left 3 elements on the clean synthetic run and 1 to 11 per real layer, every
+   one equal to the reference's own rounded chain (a value just under a power of two, where two steps of the lower
+   binade are short of the triple rounding). The final form keeps the latent rule's old base: the reference's rounded
+   chain, or within two steps of float64, plus the allowance. Resolution: q is now judged from the kernel's q_resid,
+   so an error in q_a or its norm is caught at q_resid, within two steps, where the old q step judged it within one;
+   the 0.2 % scale mutant leaves 434 unexplained elements instead of 32,022. o_lat stays within two steps; at one
+   step every layer above also prints ok.
 
 The synthetic checkpoint (random weights at the real sizes) misses the streams cosine at layers 0, 1 and 3
 (0.99974, 0.99963, 0.99982) while every block on the reference's input passes: the random weights' conditioning
