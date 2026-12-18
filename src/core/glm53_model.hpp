@@ -44,6 +44,9 @@ class Glm53Model {
   void close_session(Glm53Session& s);
   size_t session_bytes() const;  // device bytes one session holds
   size_t scratch_bytes() const { return scratch_bytes_; }
+  // The same two figures before the weights load (the stages' memory plan, advisor/memory_guard.hpp).
+  static size_t session_plan(const Glm53Config& c, const Glm53Stage& st, int max_context);
+  static size_t scratch_plan(const Glm53Config& c, const Glm53Stage& st, int max_chunk, int max_context);
 
   // Stage 0: tokens (device, M ids) -> streams [M][4][D].
   void embed(const int* tokens, int M, gpu::bf16* streams, gpu::Stream s) const;

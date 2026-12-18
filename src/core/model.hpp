@@ -44,6 +44,9 @@ class Uploader {
 
   void expect(size_t bytes) { expect_ = bytes; }           // the bytes the owner will alloc() in all (sizes blocks)
   static size_t slice(size_t bytes);                       // what alloc(bytes) takes of a block (for expect())
+  static size_t staging_bytes();                           // the pinned staging ring put() makes
+  static size_t scratch_slot_bytes(int slot, size_t bytes);  // what scratch(slot, bytes) allocates
+  size_t held() const { return held_; }                    // the bytes of the blocks made so far
   void* alloc(size_t bytes);                               // a slice of a block, for the owner's lifetime
   void* alloc_back(size_t bytes);                          // a slice from the block's end (writable memory last)
   size_t room() const { return cur_ ? cap_ - used_ : 0; }  // bytes of the current block not handed out

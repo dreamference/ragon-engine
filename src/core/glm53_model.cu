@@ -79,6 +79,25 @@ Glm53Model::Glm53Model(const Glm53Weights& w, int max_chunk, int max_context)
     scratch_bytes_ += sel + sb + ab;
     break;
   }
+  if (scratch_bytes_ != scratch_plan(c, w.stage(), max_chunk, max_context))
+    throw std::logic_error("glm53 model: the scratch differs from scratch_plan()");
+}
+
+size_t Glm53Model::scratch_plan(const Glm53Config& c, const Glm53Stage& st, int max_chunk, int max_context) {
+  const size_t M = max_chunk, D = c.hidden;
+  const size_t kda_w = size_t(c.kda_heads) * c.kda_head_dim, attn_w = size_t(c.heads) * c.v_head_dim;
+  size_t bf = 5 * M * D + M * std::max(5 * kda_w + 2 * c.kda_head_dim + c.kda_heads, size_t(c.heads) * c.qk_nope_dim) +
+              M * std::max(kda_w, attn_w);
+  size_t n = M * (kStreams + kStreams * kStreams) * 4 + k::moe_scratch_bytes(max_chunk);
+  for (int i = st.layer_begin; i < st.layer_end; ++i) {
+    if (c.mixer[i] != Glm53Mixer::kDsa) continue;
+    const size_t IH = c.index_heads, Id = c.index_head_dim;
+    bf += M * (2 * size_t(c.q_lora_rank) + c.kv_lora_rank + 2 * Id + IH * Id + IH);
+    n += M * k::kDsaMaxAttend * sizeof(int) + k::dsa_select_scratch_bytes(max_context, max_chunk) +
+         k::dsa_scratch_bytes(max_chunk, c.heads);
+    break;
+  }
+  return n + bf * 2;
 }
 
 Glm53Model::~Glm53Model() {
@@ -119,14 +138,15 @@ void Glm53Model::close_session(Glm53Session& s) {
   s = Glm53Session{};
 }
 
-size_t Glm53Model::session_bytes() const {
-  const Glm53Config& c = w_.config();
+size_t Glm53Model::session_bytes() const { return session_plan(w_.config(), w_.stage(), max_context_); }
+
+size_t Glm53Model::session_plan(const Glm53Config& c, const Glm53Stage& st, int max_context) {
   size_t n = 0;
-  for (const Glm53Layer& L : w_.layers())
-    n += L.mixer == Glm53Mixer::kKda
+  for (int i = st.layer_begin; i < st.layer_end; ++i)
+    n += c.mixer[i] == Glm53Mixer::kKda
              ? size_t(c.kda_heads) * c.kda_head_dim * c.kda_head_dim * 4 +
                    size_t(3) * (c.conv_kernel - 1) * c.kda_heads * c.kda_head_dim * 4
-             : dsa_cache_bytes(c, max_context_);
+             : dsa_cache_bytes(c, max_context);
   return n;
 }
 

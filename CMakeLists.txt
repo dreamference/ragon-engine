@@ -414,6 +414,14 @@ foreach(k ${GLM53_KINDS})
   add_test(NAME glm53_${k} COMMAND ragon-glm53-${k}-tests ${CMAKE_CURRENT_BINARY_DIR}/glm53_fixtures)
   set_tests_properties(glm53_${k} PROPERTIES FIXTURES_REQUIRED glm53_fixtures)
 endforeach()
+# The GLM-5.3 stages' memory guard (host only): the load refusal and the watchdog on a fake /proc/meminfo (the
+# exit-code check forks: not on Windows, where the stages do not run).
+if(NOT WIN32)
+  add_executable(ragon-memory-guard-tests tests/memory_guard_tests.cpp)
+  target_include_directories(ragon-memory-guard-tests PRIVATE src)
+  target_link_libraries(ragon-memory-guard-tests PRIVATE Threads::Threads)
+  add_test(NAME memory_guard COMMAND ragon-memory-guard-tests)
+endif()
 # Rung c: a stage of the real checkpoint against tests/glm53/ref_real.py's dumps (needs both; not a ctest).
 add_executable(ragon-glm53-stage-check tests/glm53_stage_check.cu)
 target_include_directories(ragon-glm53-stage-check PRIVATE tests)

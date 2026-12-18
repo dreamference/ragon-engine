@@ -57,6 +57,9 @@ size_t env_size(const char* name, size_t def) {
 }
 constexpr size_t kSliceAlign = 4096;
 size_t align_up(size_t n, size_t a) { return (n + a - 1) / a * a; }
+// The pinned staging ring: RAGON_LOAD_STAGING_N buffers of RAGON_LOAD_STAGING_MB (Uploader).
+size_t staging_buffer_bytes() { return std::max<size_t>(env_size("RAGON_LOAD_STAGING_MB", 64), 1) << 20; }
+size_t staging_buffers() { return std::clamp<size_t>(env_size("RAGON_LOAD_STAGING_N", 4), 1, 16); }
 }  // namespace
 
 ModelConfig ModelConfig::from_file(const std::string& path) {
@@ -218,8 +221,8 @@ float Model::scalar(const Checkpoint& ck, const std::string& name) {
 
 Uploader::Uploader(std::vector<void*>& owned) : owned_(owned) {
   block_ = load_block_cap();
-  staging_ = std::max<size_t>(env_size("RAGON_LOAD_STAGING_MB", 64), 1) << 20;
-  staging_n_ = std::clamp<size_t>(env_size("RAGON_LOAD_STAGING_N", 4), 1, 16);
+  staging_ = staging_buffer_bytes();
+  staging_n_ = staging_buffers();
   threads_ = static_cast<int>(std::clamp<size_t>(env_size("RAGON_LOAD_THREADS", 4), 1, MappedFile::kLanes));
   check(gpu::stream_create(&stream_, gpu::kStreamNonBlocking), "load stream");
 }
@@ -278,6 +281,12 @@ void* device_block(size_t& bytes, size_t need) {
 }  // namespace
 
 size_t Uploader::slice(size_t bytes) { return align_up(std::max<size_t>(bytes, 1), kSliceAlign); }
+
+size_t Uploader::staging_bytes() { return staging_buffer_bytes() * staging_buffers(); }
+
+size_t Uploader::scratch_slot_bytes(int slot, size_t bytes) {
+  return std::max(bytes, slot == 2 ? size_t(4096) : size_t(64) << 20);
+}
 
 // A new current block for a slice of n bytes: what is still expected (this slice included), at most block_.
 void Uploader::block(size_t n) {
@@ -381,7 +390,7 @@ uint8_t* Uploader::scratch(int slot, size_t bytes) {
       check(gpu::stream_sync(stream_), "load stream sync");  // the old scratch may still be read
       gpu::device_free(scratch_[slot]);
     }
-    const size_t n = std::max(bytes, slot == 2 ? size_t(4096) : size_t(64) << 20);
+    const size_t n = scratch_slot_bytes(slot, bytes);
     loadprof::Timer tm(loadprof::split().alloc, "alloc scratch", n);
     check(gpu::device_alloc(&scratch_[slot], n), "cudaMalloc load scratch");
     scratch_bytes_[slot] = n;

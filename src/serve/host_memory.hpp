@@ -16,20 +16,11 @@
 #include <utility>
 #include <vector>
 
+#include "core/meminfo.hpp"
+
 namespace ragon::serve {
 
-// MemAvailable in MB from a /proc/meminfo-shaped file; -1 when it cannot be read.
-inline long mem_available_mb(const std::string& path) {
-  std::ifstream f(path);
-  std::string key;
-  long kb = 0;
-  std::string unit;
-  while (f >> key >> kb) {
-    std::getline(f, unit);
-    if (key == "MemAvailable:") return kb / 1024;
-  }
-  return -1;
-}
+using ragon::mem_available_mb;  // core/meminfo.hpp: the one reader of MemAvailable
 
 // macOS has no MemAvailable. Available there is the kernel's own figure, kern.memorystatus_level (the percent of
 // memory jetsam counts as available) of hw.memsize. vm_stat's free + file-backed + purgeable pages is not usable while

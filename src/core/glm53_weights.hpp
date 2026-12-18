@@ -73,12 +73,21 @@ struct Glm53Layer {
   Glm53Experts moe;      // mlp == kMoe
 };
 
+// What loading a stage takes on the device, before it loads: `held`, the slices of its weights, exact (the load
+// takes them as one block); `transient`, the uploader's pinned staging ring and the expert repack's two scratch
+// slots, held during the load only.
+struct Glm53LoadPlan {
+  size_t held = 0, transient = 0;
+};
+
 class Glm53Weights {
  public:
   // Uploads target layers [stage.layer_begin, stage.layer_end) of the checkpoint in `dir`, plus the embedding
   // (stage.embed) or the final norm and lm_head (stage.head). Throws on a missing tensor or an unexpected shape.
   Glm53Weights(const std::string& dir, const Glm53Config& cfg, const Glm53Stage& stage);
   ~Glm53Weights();
+  // The plan of the same load from the checkpoint's headers (no device memory is touched).
+  static Glm53LoadPlan plan(const std::string& dir, const Glm53Config& cfg, const Glm53Stage& stage);
   Glm53Weights(const Glm53Weights&) = delete;
   Glm53Weights& operator=(const Glm53Weights&) = delete;
 
@@ -89,15 +98,23 @@ class Glm53Weights {
   const gpu::bf16* norm() const { return norm_; }        // [4096] (last stage)
   const gpu::bf16* lm_head() const { return lm_head_; }  // [vocab][4096] (last stage)
   size_t device_bytes() const { return bytes_; }         // the checkpoint bytes uploaded
+  size_t held_bytes() const { return held_; }            // the device blocks that hold them
 
  private:
   Glm53Config cfg_;
   Glm53Stage stage_;
   std::vector<Glm53Layer> layers_;
   const gpu::bf16 *embed_ = nullptr, *norm_ = nullptr, *lm_head_ = nullptr;
-  size_t bytes_ = 0;
+  size_t bytes_ = 0, held_ = 0;
   std::vector<void*> allocations_;
   std::unique_ptr<Uploader> up_;
+  bool planning_ = false;  // walk() counts plan_ only: no uploader, no device memory
+  Glm53LoadPlan plan_;     // while loading, plan_.held counts the slices taken (checked against the plan)
+  size_t scratch_[2] = {0, 0};
+
+  Glm53Weights(const Checkpoint& ck, const Glm53Config& cfg, const Glm53Stage& stage, std::nullptr_t);  // planning
+  void walk(const Checkpoint& ck);
+  void* take(size_t bytes);  // a slice for the load (nullptr while planning)
 
   const void* put(const Checkpoint& ck, const std::string& name, const char* dtype,
                   std::initializer_list<int64_t> shape);

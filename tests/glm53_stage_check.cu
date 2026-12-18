@@ -2,7 +2,8 @@
 // Usage: ragon-glm53-stage-check CKPT_DIR REF_DIR FIRST LAST
 //   loads layers FIRST..LAST (plus the embedding when FIRST is 0), reads the prompt's tokens from REF_DIR, and runs
 //   each layer twice: teacher-forced (fed the reference's input streams, judged by the rule below) and free-running
-//   (fed its own previous layer, reported, not judged). Prints the memory the stage holds.
+//   (fed its own previous layer, reported, not judged). Prints the memory the stage holds. Refuses to load, and exits
+//   while running, with code 75 when the box's memory is short (advisor/memory_guard.hpp).
 // Pass rule (fixed before the first run on real weights; amended 2026-12-18 before that run, after the synthetic
 // rehearsal showed the reference itself moving 6e-2 under one-ulp input noise, so a chained tap judges the model's
 // conditioning, not the kernels). KDA and DSA mixers are also judged step by step from the kernel's own input by
@@ -19,6 +20,7 @@
 //     cosine similarity at least 0.9999 against the reference.
 // Reported, not judged: the other chained taps (attn, mlp_in, mlp) and the free-running run.
 #include "glm53/check.hpp"
+#include "advisor/memory_guard.hpp"
 
 #include <chrono>
 #include <algorithm>
@@ -47,14 +49,6 @@ std::vector<uint16_t> u16(const void* d, size_t n) {
   std::vector<uint16_t> h(n);
   d2h(h.data(), d, n * 2);
   return h;
-}
-
-double mem_available_gb() {
-  std::ifstream f("/proc/meminfo");
-  std::string line;
-  while (std::getline(f, line))
-    if (line.rfind("MemAvailable:", 0) == 0) return std::stod(line.substr(13)) / 1048576.0;  // kB
-  return -1;
 }
 
 // kAudited: a DSA mixer (docs/glm53-advisor-seq.md section 7, change 3): relative L2 and cosine judged here; below
@@ -114,16 +108,29 @@ int main(int argc, char** argv) {
   const int M = static_cast<int>(tokens.size()), D = cfg.hidden;
   const size_t SN = size_t(M) * 4 * D;
 
-  const double avail0 = mem_available_gb();
+  // The plan the memory guard judges: the weights' blocks and the load's staging, the model's scratch, three
+  // sessions, and the streams below (the KDA trace of RAGON_GLM53_DUMP runs is not counted).
+  const ragon::Glm53LoadPlan lp = Glm53Weights::plan(ckpt, cfg, st);
+  const size_t planned = lp.held + lp.transient + Glm53Model::scratch_plan(cfg, st, M, 4096) +
+                         3 * Glm53Model::session_plan(cfg, st, 4096) + (2 * SN + size_t(M) * D) * 2;
+  const long avail0 = ragon::mem_available_mb(ragon::advisor::kMeminfo);
+  const std::string why = ragon::advisor::refuse_load(avail0, planned);
+  if (!why.empty()) {
+    std::fprintf(stderr, "ragon-glm53-stage-check: refused: %s\n", why.c_str());
+    return ragon::advisor::kLowMemoryExit;
+  }
+  const ragon::advisor::MemoryWatchdog guard;
   const auto t0 = std::chrono::steady_clock::now();
   Glm53Weights w(ckpt, cfg, st);
   const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   Glm53Model model(w, M, 4096);
   Glm53Session forced = model.open_session(), iso = model.open_session(), free_run = model.open_session();
-  std::printf("stage layers %d-%d: weights %.2f GB (load %.0f s), scratch %.2f GB, session %.3f GB x 3; "
-              "MemAvailable %.1f -> %.1f GB\n",
-              first, last, w.device_bytes() / 1e9, load_s, model.scratch_bytes() / 1e9, model.session_bytes() / 1e9,
-              avail0, mem_available_gb());
+  const double gib = 1 << 30;
+  std::printf("stage layers %d-%d: weights %.2f GB = %.2f GiB in %.2f GiB of blocks (load %.0f s), scratch %.3f GiB, "
+              "session %.3f GiB x 3; planned %.2f GiB; MemAvailable %.1f -> %.1f GiB\n",
+              first, last, w.device_bytes() / 1e9, w.device_bytes() / gib, w.held_bytes() / gib, load_s,
+              model.scratch_bytes() / gib, model.session_bytes() / gib, planned / gib, avail0 / 1024.0,
+              ragon::mem_available_mb(ragon::advisor::kMeminfo) / 1024.0);
 
   auto* tf = alloc<gpu::bf16>(SN);  // teacher-forced streams
   auto* fr = alloc<gpu::bf16>(SN);  // free-running streams

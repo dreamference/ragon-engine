@@ -50,6 +50,17 @@ Glm53StageModel::Glm53StageModel(const std::string& dir, int first, int last, in
   host_logits_.resize(head_ ? vocab_ : 0);
 }
 
+size_t Glm53StageModel::plan_bytes(const std::string& dir, int first, int last, int max_chunk, int max_context,
+                                   int sessions) {
+  const Glm53Config cfg = Glm53Config::from_file(dir + "/config.json");
+  const ragon::Glm53Stage st{first == 0 ? 0 : 1, first, last + 1, first == 0, last == cfg.layers - 1};
+  const Glm53LoadPlan lp = Glm53Weights::plan(dir, cfg, st);
+  const size_t rows = size_t(max_chunk) * cfg.hc_mult * cfg.hidden * 2 + size_t(max_chunk) * sizeof(int);
+  return lp.held + lp.transient + Glm53Model::scratch_plan(cfg, st, max_chunk, max_context) +
+         size_t(sessions) * Glm53Model::session_plan(cfg, st, max_context) + rows +
+         (st.head ? size_t(cfg.vocab) * 4 : 0);
+}
+
 Glm53StageModel::~Glm53StageModel() {
   for (auto& [id, s] : sessions_) m_->close_session(*s);
   gpu::device_free(streams_);

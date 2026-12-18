@@ -21,6 +21,8 @@
 // render differs from the reference's ids_sha256. --max-seconds S starts no answer after S seconds (exit code 4
 // while answers are left): runs in blocks that fit a GPU hold. Both stages must run the same binary on the same
 // checkpoint at the same cut: HELLO refuses anything else.
+// A stage refuses to load, and exits while running, with code 75 when its box's memory is short: what it plans to
+// hold must leave 10 GiB available, and it goes at once below 8 GiB (advisor/memory_guard.hpp).
 // Options: --max-chunk N (prefill rows per run, default 512), --max-context N (default 65,536: the longest reference
 // prompt, 31,331 tokens, and a high-effort answer of 4,096).
 //   ragon-glm53-pair --check-render --prompts FILE --tokenizer FILE [--efforts E]   checks the renders only (no model)
@@ -38,6 +40,7 @@
 #include <nlohmann/json.hpp>
 
 #include "advisor/glm53_stage.hpp"
+#include "advisor/memory_guard.hpp"
 #include "advisor/pair.hpp"
 #include "advisor/pair_run.hpp"
 #include "link/link.hpp"
@@ -345,9 +348,19 @@ int main(int argc, char** argv) {
         return 5;
       }
     }
+    const int max_context = a.count("--max-context") ? std::stoi(a.at("--max-context")) : 65536;
+    // Stage 0 holds the one conversation it drives, stage 1 the most its server holds per connection.
+    const int sessions = stage == 0 ? 1 : int(StageServer::kMaxSessions);
+    const size_t planned = Glm53StageModel::plan_bytes(a.at("--ckpt"), first, last, max_chunk, max_context, sessions);
+    const std::string why = ragon::advisor::refuse_load(ragon::mem_available_mb(ragon::advisor::kMeminfo), planned);
+    if (!why.empty()) {
+      std::fprintf(stderr, "ragon-glm53-pair: refused: %s\n", why.c_str());
+      return ragon::advisor::kLowMemoryExit;
+    }
+    std::fprintf(stderr, "stage %d: plans %.2f GiB (%d conversations)\n", stage, planned / double(1 << 30), sessions);
+    const ragon::advisor::MemoryWatchdog guard;  // from before the first weight load to the end of the run
     const auto t0 = std::chrono::steady_clock::now();
-    Glm53StageModel st(a.at("--ckpt"), first, last, max_chunk,
-                       a.count("--max-context") ? std::stoi(a.at("--max-context")) : 65536);
+    Glm53StageModel st(a.at("--ckpt"), first, last, max_chunk, max_context);
     std::fprintf(stderr, "stage %d: layers %d-%d of %d%s%s loaded in %.1f s, %.2f GB per conversation\n", stage, first,
                  last, st.layers(), st.has_embed() ? ", embedding" : "", st.has_head() ? ", head" : "",
                  std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),

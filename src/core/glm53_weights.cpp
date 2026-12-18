@@ -2,6 +2,7 @@
 // shape the model's config implies before it is uploaded, so a changed checkpoint fails at load, not in a kernel.
 #include "core/glm53_weights.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <stdexcept>
 
@@ -27,10 +28,36 @@ void check(gpu::Error e, const std::string& what) {
 
 }  // namespace
 
+// Rule: the uploader is told the exact bytes the load will take (one walk below, run twice: plan, then load), so the
+// stage is one device block. Without it every slice went into 64 MiB blocks; 13.5 MiB experts fill four of them per
+// block, and layers 0-23 (88.2 GiB) held 106.8 GiB, past what a 128 GB box has with the model server stopped.
 Glm53Weights::Glm53Weights(const std::string& dir, const Glm53Config& cfg, const Glm53Stage& stage)
     : cfg_(cfg), stage_(stage) {
   const Checkpoint ck(dir);
+  const Glm53LoadPlan plan = Glm53Weights(ck, cfg, stage, nullptr).plan_;
   up_ = std::make_unique<Uploader>(allocations_);
+  up_->expect(plan.held);
+  walk(ck);
+  up_->done();
+  held_ = up_->held();
+  up_.reset();
+  if (plan_.held != plan.held) throw std::logic_error("glm53: the load took other slices than its plan");
+}
+
+Glm53Weights::Glm53Weights(const Checkpoint& ck, const Glm53Config& cfg, const Glm53Stage& stage, std::nullptr_t)
+    : cfg_(cfg), stage_(stage), planning_(true) {
+  walk(ck);
+  plan_.transient = Uploader::staging_bytes() + scratch_[0] + scratch_[1];
+}
+
+Glm53LoadPlan Glm53Weights::plan(const std::string& dir, const Glm53Config& cfg, const Glm53Stage& stage) {
+  return Glm53Weights(Checkpoint(dir), cfg, stage, nullptr).plan_;
+}
+
+// Every tensor of the stage in load order; while planning only the slices and the scratch sizes are counted.
+void Glm53Weights::walk(const Checkpoint& ck) {
+  const Glm53Config& cfg = cfg_;
+  const Glm53Stage& stage = stage_;
   const int D = cfg.hidden, V = cfg.vocab, Hc = cfg.hc_mult, NW = (2 + Hc) * Hc;
   const int KD = cfg.kda_heads * cfg.kda_head_dim;  // 8192
   const int QH = cfg.heads * cfg.qk_nope_dim, OH = cfg.heads * cfg.v_head_dim;
@@ -104,17 +131,22 @@ Glm53Weights::Glm53Weights(const std::string& dir, const Glm53Config& cfg, const
       const std::string sh = m + "shared_experts.";
       const TensorView& sg = checked(ck, sh + "gate_proj.weight", "BF16", {SI, D});
       const TensorView& su = checked(ck, sh + "up_proj.weight", "BF16", {SI, D});
-      auto* gu = static_cast<uint8_t*>(up_->alloc(sg.bytes + su.bytes));
-      up_->put(gu, sg);
-      up_->put(gu + sg.bytes, su);
+      auto* gu = static_cast<uint8_t*>(take(sg.bytes + su.bytes));
+      if (!planning_) {
+        up_->put(gu, sg);
+        up_->put(gu + sg.bytes, su);
+      }
       bytes_ += sg.bytes + su.bytes;
       e.shared_gu = reinterpret_cast<const gpu::bf16*>(gu);
       e.shared_down = bf16(ck, sh + "down_proj.weight", {D, SI});
     }
     layers_.push_back(std::move(L));
   }
-  up_->done();
-  up_.reset();
+}
+
+void* Glm53Weights::take(size_t bytes) {
+  plan_.held += Uploader::slice(bytes);
+  return planning_ ? nullptr : up_->alloc(bytes);
 }
 
 Glm53Weights::~Glm53Weights() {
@@ -133,8 +165,8 @@ const TensorView& Glm53Weights::checked(const Checkpoint& ck, const std::string&
 const void* Glm53Weights::put(const Checkpoint& ck, const std::string& name, const char* dtype,
                               std::initializer_list<int64_t> shape) {
   const TensorView& t = checked(ck, name, dtype, shape);
-  void* d = up_->alloc(t.bytes);
-  up_->put(d, t);
+  void* d = take(t.bytes);
+  if (!planning_) up_->put(d, t);
   bytes_ += t.bytes;
   return d;
 }
@@ -161,20 +193,26 @@ Glm53ExpertSet Glm53Weights::expert_set(const Checkpoint& ck, const std::vector<
   float input[3] = {0.f, 0.f, 0.f};
   for (int e = 0; e < n; ++e) {
     size_t off = 0;
-    auto* block = static_cast<uint8_t*>(up_->alloc(2 * k::expert_tiled_bytes(width, D) + k::expert_tiled_bytes(D, width)));
+    auto* block = static_cast<uint8_t*>(take(2 * k::expert_tiled_bytes(width, D) + k::expert_tiled_bytes(D, width)));
     blocks[e] = block;
     for (int j = 0; j < 3; ++j) {
       const int N = shape[j][0], K = shape[j][1];
       const std::string x = prefixes[e] + proj[j];
       const TensorView& v = checked(ck, x + ".weight", "U8", {N, K / 2});
       const TensorView& sc = checked(ck, x + ".weight_scale", "F8_E4M3", {N, K / 16});
+      uint8_t* const out = block + off;
+      off += k::expert_tiled_bytes(N, K);
+      if (planning_) {  // the two scratch slots grow to the largest values and scales (Uploader::scratch)
+        scratch_[0] = std::max(scratch_[0], Uploader::scratch_slot_bytes(0, v.bytes));
+        scratch_[1] = std::max(scratch_[1], Uploader::scratch_slot_bytes(1, sc.bytes));
+        continue;
+      }
       uint8_t* dv = up_->scratch(0, v.bytes);
       up_->put(dv, v);
       uint8_t* ds = up_->scratch(1, sc.bytes);
       up_->put(ds, sc);
-      k::retile_expert_nvfp4(dv, ds, block + off, N, K, up_->stream());
+      k::retile_expert_nvfp4(dv, ds, out, N, K, up_->stream());
       check(gpu::last_error(), "retile " + x);
-      off += k::expert_tiled_bytes(N, K);
       float s2 = 0.f, in = 0.f;
       for (auto [dst, name] : {std::pair{&s2, ".weight_scale_2"}, std::pair{&in, ".input_scale"}}) {
         const TensorView& t = ck.get(x + name);
@@ -189,10 +227,12 @@ Glm53ExpertSet Glm53Weights::expert_set(const Checkpoint& ck, const std::vector<
     bytes_ += off;
   }
   Glm53ExpertSet set;
-  auto* table = static_cast<const uint8_t**>(up_->alloc(n * sizeof(void*)));
-  up_->put(table, blocks.data(), n * sizeof(void*));
-  auto* s2 = static_cast<float*>(up_->alloc(scale2.size() * 4));
-  up_->put(s2, scale2.data(), scale2.size() * 4);
+  auto* table = static_cast<const uint8_t**>(take(n * sizeof(void*)));
+  auto* s2 = static_cast<float*>(take(scale2.size() * 4));
+  if (!planning_) {
+    up_->put(table, blocks.data(), n * sizeof(void*));
+    up_->put(s2, scale2.data(), scale2.size() * 4);
+  }
   set.blocks = table;
   set.scale2 = s2;
   set.a13 = input[0];
