@@ -1,5 +1,5 @@
 // GLM-5.3-Flash's text side without weights: the chat template and the tokenizer against the reference
-// implementations' own output (tests/glm53/text, written by tests/glm53/fix_text.py from jinja2 and the Hugging Face
+// implementations' own output (tests/glm53/text, written by tests/glm53/text_refs.py from jinja2 and the Hugging Face
 // tokenizers library). One line per case, `ok` or `FAIL` with the first difference.
 //
 //   ragon-glm53-text-tests template GLM53_DIR                    renderings byte for byte, refusals, template choice

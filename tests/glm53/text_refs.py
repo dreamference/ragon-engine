@@ -2,7 +2,7 @@
 """Writes the GLM-5.3-Flash text fixtures: expected token ids and chat-template renderings, from the reference
 implementations themselves (the Hugging Face `tokenizers` library and jinja2), for tests/glm53_text_tests.cpp.
 
-    fix_text.py MODEL_FILES_DIR [OUT_DIR]   (needs: pip install tokenizers jinja2; default OUT_DIR tests/glm53/text)
+    text_refs.py MODEL_FILES_DIR [OUT_DIR]   (needs: pip install tokenizers jinja2; default OUT_DIR tests/glm53/text)
 
 MODEL_FILES_DIR holds the checkpoint's tokenizer.json and chat_template.jinja (sha256 in tests/glm53/PROVENANCE.md).
 
