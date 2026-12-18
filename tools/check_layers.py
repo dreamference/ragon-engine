@@ -55,6 +55,8 @@ LAYERS: dict[str, tuple[str, ...]] = {
         "src/core/joint_cut.hpp", "src/core/session_start.hpp", "src/core/checkpoint_plan.hpp",
         # The advisor engine's stage link and its stand-in stage (docs/stage-link.md).
         "src/link/",
+        # The advisor pair: the greedy loop and the stage server over the link, and the model behind each stage.
+        "src/advisor/",
     ),
     "model": (
         "src/core/model.hpp", "src/core/model.cu", "src/core/drafter.hpp", "src/core/drafter.cpp",

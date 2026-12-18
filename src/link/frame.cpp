@@ -166,4 +166,27 @@ std::string Checker::check_rows(Session& s, const Header& h) {
   return {};
 }
 
+std::vector<uint8_t> encode_picks(const std::vector<Pick>& picks) {
+  std::vector<uint8_t> p(picks.size() * kPickBytes);
+  for (size_t i = 0; i < picks.size(); ++i) {
+    uint8_t* o = p.data() + i * kPickBytes;
+    std::memcpy(o, &picks[i].token, 4);
+    std::memcpy(o + 4, &picks[i].gap, 4);
+    std::memcpy(o + 8, &picks[i].digest, 8);
+  }
+  return p;
+}
+
+bool decode_picks(const std::vector<uint8_t>& payload, uint32_t rows, std::vector<Pick>* picks) {
+  if (payload.size() != size_t(rows) * kPickBytes) return false;
+  picks->resize(rows);
+  for (uint32_t i = 0; i < rows; ++i) {
+    const uint8_t* o = payload.data() + size_t(i) * kPickBytes;
+    std::memcpy(&(*picks)[i].token, o, 4);
+    std::memcpy(&(*picks)[i].gap, o + 4, 4);
+    std::memcpy(&(*picks)[i].digest, o + 8, 8);
+  }
+  return true;
+}
+
 }  // namespace ragon::link

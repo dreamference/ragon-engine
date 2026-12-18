@@ -42,7 +42,7 @@ Link frames (never fragmented, no credit): `HELLO`, `HELLO_ACK` (identity: wire 
 bytes, stage index and count, session window, largest message; any mismatch closes the link with
 `pair_version_mismatch`), `PING`, `PONG`, `CREDIT` (session, `step` = bytes returned), `BYE`.
 Session frames: `OPEN` (JSON: sampling state, the prompt's token ids for penalties; `step` = the starting position),
-`ROWS` (`rows x row_bytes`), `ACK` (a non-final chunk is done), `TOKEN` (`rows` token ids, `u32` each), `CANCEL`,
+`ROWS` (`rows x row_bytes`), `ACK` (a non-final chunk is done), `TOKEN` (`rows` picks of 16 bytes: the token id `u32`, its logit's lead over the runner-up `f32` and an FNV-1a digest `u64` of the row's F32 logits; `link/frame.hpp` `Pick`), `CANCEL`,
 `CLOSE`, `ERROR` (`u32` code + text).
 
 ## 3. Messages, fragments and order
@@ -95,3 +95,16 @@ two in flight, for 5 s. Bytes on the wire are TCP payload bytes (TLS records inc
 
 The per-token cost it prints: one decode token costs the 33 KB step's round trip; a drafted 131 KB step costs its round
 trip divided by the accepted tokens, between that round trip (1 accepted) and a quarter of it (4 accepted).
+
+## 7. The pair (advisor milestone 1: `src/advisor/pair.hpp`, `tools/ragon_glm53_pair.cpp`)
+
+Stage 0 runs the greedy loop: it renders and tokenizes the prompt, prefills in chunks of `--max-chunk` rows sent back
+to back (stage 0 computes chunk k+1 while stage 1 computes chunk k; every chunk but the last is answered by `ACK`),
+then sends one row per step with `FINAL` and takes the `TOKEN` pick until a stop token (the model's
+`generation_config.json` `eos_token_id` set) or `--max-new`. Stage 1 holds the remaining layers and the head; it runs
+the head on the last row of a `FINAL` chunk only. A row is the stream tensor `[4][4096]` BF16 as the layers leave it,
+so two stages compute exactly what one process with every layer computes: the tool run with every layer in one
+process (`--layers 0-L`, no `--peer`) is the comparison, token for token and digest for digest. Stage 1 answers a
+chunk that does not start at the conversation's position with `ERROR` and drops that conversation; a lost link fails
+the answer on stage 0 with `advisor_peer_lost` and the next prompt goes out when the dialer is connected again.
+`HELLO`'s manifest names the checkpoint's config digest and the cut, so stages of different splits never pair.

@@ -1,0 +1,103 @@
+// The advisor pair: a model split over stages joined by the stage link (docs/stage-link.md), and the greedy loop that
+// turns a prompt into tokens over it. Engine layer, host only: a stage's model sits behind StageModel
+// (GLM-5.3-Flash: advisor/glm53_stage.hpp; tests/pair_tests.cpp: integer arithmetic), so the loop and the stage
+// server are tested without weights or a GPU.
+//
+// Two stages for now (design note section 4): stage 0 holds the embedding, its layers and the loop; stage 1 holds
+// the remaining layers and the head and answers each finished chunk with the pick of its last row. The wire format
+// is the link's (N stages); a middle stage that forwards rows is the step after the pair.
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+#include <map>
+#include <string>
+#include <vector>
+
+#include "link/link.hpp"
+
+namespace ragon::advisor {
+
+// What the head answers for one position (the TOKEN frame's payload, link/frame.hpp): the greedy token (the first of
+// equal maxima), its top-2 logit gap and the digest of the whole logit row.
+using link::Pick;
+
+// FNV-1a 64 over bytes: the logit row's digest.
+uint64_t fnv1a(const void* data, size_t bytes);
+
+// One stage's model, per conversation. A run takes up to max_rows() positions at the conversation's position and
+// advances it; its output rows stay in the stage until read_rows() or pick().
+class StageModel {
+ public:
+  virtual ~StageModel() = default;
+  virtual uint32_t row_bytes() const = 0;
+  virtual uint32_t max_rows() const = 0;
+  virtual bool has_embed() const = 0;
+  virtual bool has_head() const = 0;
+  virtual void open(uint32_t session) = 0;   // a new conversation at position 0
+  virtual void close(uint32_t session) = 0;  // frees its state; an unknown session is ignored
+  virtual bool knows(uint32_t session) const = 0;
+  virtual uint64_t position(uint32_t session) const = 0;
+  // The stage with the embedding: n tokens through the embedding and the stage's layers.
+  virtual void run_tokens(uint32_t session, const uint32_t* tokens, uint32_t n) = 0;
+  // Every other stage: n rows of the previous stage through the stage's layers.
+  virtual void run_rows(uint32_t session, const uint8_t* rows, uint32_t n) = 0;
+  virtual void read_rows(uint8_t* rows) = 0;  // the last run's rows [n][row_bytes()]
+  virtual Pick pick() = 0;                    // the stage with the head: the last run's last row
+};
+
+struct GenerateConfig {
+  uint32_t max_new = 0;
+  std::vector<uint32_t> stop;  // a generated token in this set ends the answer; it is kept (compare.py counts it)
+  link::Ms chunk_deadline{60000};
+  link::Ms decode_deadline{30000};
+};
+
+struct Answer {
+  enum class End { kStop, kMaxNew, kFailed };
+  std::vector<uint32_t> tokens;  // generated, the stop token included
+  std::vector<Pick> picks;       // picks[i] chose tokens[i]; picks[0] answers the prompt's last position
+  End end = End::kFailed;
+  link::Code code = link::Code::kNone;  // kFailed: why, in the link's codes (kPeerLost: advisor_peer_lost)
+  std::string why;
+  double prefill_ms = 0, decode_ms = 0;
+};
+
+// Stage 0 and the greedy loop: prefill in max_rows() chunks sent back to back (stage 0 computes chunk k+1 while
+// stage 1 computes chunk k), then one token per step until a stop token or max_new. With `link` == nullptr the stage
+// holds every layer and the head: the single-process run the pair must equal bit for bit. One conversation at a
+// time per Driver; a lost link fails the answer at once (no retry: Ragon never waits on the pair), and the next
+// generate() runs once the link is back.
+class Driver {
+ public:
+  Driver(StageModel& stage, link::Link* link);
+  Answer generate(const std::vector<uint32_t>& prompt, const GenerateConfig& g);
+
+ private:
+  bool wait_answer(uint32_t session, uint32_t epoch, link::Ms deadline, link::Message* m, Answer* a);
+  StageModel& stage_;
+  link::Link* link_;
+  uint32_t next_session_ = 1;
+};
+
+// The last stage of a pair: takes OPEN, ROWS, CANCEL and CLOSE from the link it listens on, runs its layers, and
+// answers a chunk without FINAL by ACK and a FINAL chunk by TOKEN with the pick of its last row. A chunk that does
+// not start at the conversation's position, or a run that throws, ends that conversation with ERROR; a lost
+// connection drops every conversation that crossed it.
+class StageServer {
+ public:
+  StageServer(StageModel& stage, link::Link& link);
+  void run();   // until stop()
+  void stop();  // from another thread
+  uint64_t rows_done() const { return rows_done_; }
+
+ private:
+  void fail(uint32_t session, uint32_t epoch, link::Code code, const std::string& why);
+  StageModel& stage_;
+  link::Link& link_;
+  std::map<uint32_t, uint32_t> epoch_of_;  // open conversations and the connection they came on
+  std::atomic<bool> stop_{false};
+  std::atomic<uint64_t> rows_done_{0};
+};
+
+}  // namespace ragon::advisor

@@ -1,0 +1,300 @@
+#include "advisor/pair.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cstring>
+#include <exception>
+#include <new>
+#include <stdexcept>
+
+namespace ragon::advisor {
+
+using link::Code;
+using link::decode_picks;
+using link::encode_picks;
+using link::Event;
+using link::Header;
+using link::Kind;
+using link::Message;
+using link::Ms;
+namespace flag = link::flag;
+
+namespace {
+
+double ms_since(std::chrono::steady_clock::time_point t) {
+  return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+}
+
+// An ERROR frame's payload: the code u32, then the reason in words.
+std::vector<uint8_t> error_payload(Code code, const std::string& why) {
+  std::vector<uint8_t> p(4 + why.size());
+  const uint32_t c = uint32_t(code);
+  std::memcpy(p.data(), &c, 4);
+  std::memcpy(p.data() + 4, why.data(), why.size());
+  return p;
+}
+
+}  // namespace
+
+uint64_t fnv1a(const void* data, size_t bytes) {
+  const auto* p = static_cast<const uint8_t*>(data);
+  uint64_t h = 1469598103934665603ull;
+  for (size_t i = 0; i < bytes; ++i) h = (h ^ p[i]) * 1099511628211ull;
+  return h;
+}
+
+Driver::Driver(StageModel& stage, link::Link* link) : stage_(stage), link_(link) {
+  if (!stage.has_embed()) throw std::invalid_argument("the driver's stage holds the embedding");
+  if ((link == nullptr) != stage.has_head()) {
+    throw std::invalid_argument(link ? "a stage with the head has no next stage" : "a stage without the head needs a link");
+  }
+}
+
+bool Driver::wait_answer(uint32_t session, uint32_t epoch, Ms deadline, Message* m, Answer* a) {
+  const auto end = std::chrono::steady_clock::now() + deadline;
+  Event e;
+  while (true) {
+    const auto left = std::chrono::duration_cast<Ms>(end - std::chrono::steady_clock::now());
+    if (left.count() <= 0 || !link_->next(&e, left)) {
+      a->code = Code::kPeerLost;
+      a->why = "no answer within " + std::to_string(deadline.count()) + " ms";
+      return false;
+    }
+    if (e.type == Event::Type::kDown && e.epoch == epoch) {
+      a->code = Code::kPeerLost;
+      a->why = "link lost: " + e.why;
+      return false;
+    }
+    // Answers of conversations that already ended, and connections before this one, are dropped.
+    if (e.type != Event::Type::kMessage || e.epoch != epoch || e.msg.h.session != session) continue;
+    if (e.msg.h.kind == Kind::Error) {
+      uint32_t c = 0;
+      if (e.msg.payload.size() >= 4) std::memcpy(&c, e.msg.payload.data(), 4);
+      a->code = Code(c);
+      a->why = "stage 1: " + std::string(e.msg.payload.begin() + std::min<size_t>(4, e.msg.payload.size()),
+                                         e.msg.payload.end());
+      return false;
+    }
+    *m = std::move(e.msg);
+    return true;
+  }
+}
+
+Answer Driver::generate(const std::vector<uint32_t>& prompt, const GenerateConfig& g) {
+  if (prompt.empty() || g.max_new == 0) throw std::invalid_argument("a prompt and at least one new token");
+  Answer a;
+  const uint32_t session = next_session_++;
+  const uint32_t epoch = link_ ? link_->epoch() : 0;
+  if (link_ && epoch == 0) {
+    a.code = Code::kPeerLost;
+    a.why = "the pair is not connected";
+    return a;
+  }
+  std::vector<uint8_t> rows;
+  auto send = [&](Header h, std::vector<uint8_t> payload, Ms wait) {
+    h.session = session;
+    const Code c = link_->send(epoch, h, std::move(payload), wait);
+    if (c != Code::kNone) {
+      a.code = c;
+      a.why = std::string("send: ") + link::code_name(c);
+    }
+    return c == Code::kNone;
+  };
+  auto finish = [&](Answer::End end) {
+    a.end = end;
+    if (link_) {
+      Header h;
+      h.kind = end == Answer::End::kFailed ? Kind::Cancel : Kind::Close;
+      h.session = session;
+      link_->send(epoch, h, {}, Ms(0));
+    }
+    stage_.close(session);
+    return a;
+  };
+  // Runs n tokens at the conversation's position; with a link, sends the rows (FINAL: stage 1 answers a pick).
+  auto run = [&](const uint32_t* tokens, uint32_t n, bool final, Ms wait) {
+    const uint64_t pos = stage_.position(session);
+    stage_.run_tokens(session, tokens, n);
+    if (!link_) return true;
+    rows.resize(size_t(n) * stage_.row_bytes());
+    stage_.read_rows(rows.data());
+    Header h;
+    h.kind = Kind::Rows;
+    h.step = pos;
+    h.rows = n;
+    h.flags = final ? flag::kFinal : 0;
+    return send(h, std::move(rows), wait);
+  };
+  // The pick of the last run's last row: from this stage's head, or from stage 1's TOKEN for position `pos`.
+  auto answer = [&](uint64_t pos, Ms wait, Pick* p) {
+    if (!link_) {
+      *p = stage_.pick();
+      return true;
+    }
+    Message m;
+    if (!wait_answer(session, epoch, wait, &m, &a)) return false;
+    std::vector<Pick> picks;
+    if (m.h.kind != Kind::Token || m.h.step != pos || !decode_picks(m.payload, m.h.rows, &picks) ||
+        picks.size() != 1) {
+      a.code = Code::kProtocol;
+      a.why = std::string("stage 1 answered ") + link::kind_name(m.h.kind) + " at " + std::to_string(m.h.step) +
+              " where TOKEN at " + std::to_string(pos) + " was due";
+      return false;
+    }
+    *p = picks[0];
+    return true;
+  };
+
+  try {
+    stage_.open(session);
+    if (link_) {
+      Header open;
+      open.kind = Kind::Open;
+      const std::string json = "{\"prompt_tokens\":" + std::to_string(prompt.size()) + "}";
+      if (!send(open, std::vector<uint8_t>(json.begin(), json.end()), g.chunk_deadline)) {
+        return finish(Answer::End::kFailed);
+      }
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    const uint32_t chunk = stage_.max_rows();
+    uint32_t chunks = 0;
+    uint64_t last_pos = 0;
+    for (uint64_t pos = 0; pos < prompt.size(); pos += chunk) {
+      const uint32_t n = uint32_t(std::min<uint64_t>(chunk, prompt.size() - pos));
+      last_pos = pos;
+      if (!run(prompt.data() + pos, n, pos + n == prompt.size(), g.chunk_deadline)) return finish(Answer::End::kFailed);
+      ++chunks;
+    }
+    // Every chunk but the last is answered by an ACK (stage 1 took it), the last by the prompt's pick.
+    for (uint32_t i = 0; link_ && i + 1 < chunks; ++i) {
+      Message m;
+      if (!wait_answer(session, epoch, g.chunk_deadline, &m, &a)) return finish(Answer::End::kFailed);
+      if (m.h.kind != Kind::Ack) {
+        a.code = Code::kProtocol;
+        a.why = std::string("stage 1 answered ") + link::kind_name(m.h.kind) + " where ACK was due";
+        return finish(Answer::End::kFailed);
+      }
+    }
+    Pick p;
+    if (!answer(last_pos, g.chunk_deadline, &p)) return finish(Answer::End::kFailed);
+    a.prefill_ms = ms_since(t0);
+    const auto t1 = std::chrono::steady_clock::now();
+    while (true) {
+      a.tokens.push_back(p.token);
+      a.picks.push_back(p);
+      if (std::find(g.stop.begin(), g.stop.end(), p.token) != g.stop.end()) {
+        a.decode_ms = ms_since(t1);
+        return finish(Answer::End::kStop);
+      }
+      if (a.tokens.size() >= g.max_new) {
+        a.decode_ms = ms_since(t1);
+        return finish(Answer::End::kMaxNew);
+      }
+      const uint64_t pos = stage_.position(session);
+      if (!run(&p.token, 1, true, g.decode_deadline) || !answer(pos, g.decode_deadline, &p)) {
+        return finish(Answer::End::kFailed);
+      }
+    }
+  } catch (const std::exception& e) {
+    a.code = Code::kProtocol;
+    a.why = std::string("stage 0: ") + e.what();
+    return finish(Answer::End::kFailed);
+  }
+}
+
+StageServer::StageServer(StageModel& stage, link::Link& link) : stage_(stage), link_(link) {
+  if (stage.has_embed() || !stage.has_head()) {
+    throw std::invalid_argument("the stage server is the last stage of a pair: the head, no embedding");
+  }
+}
+
+void StageServer::stop() { stop_ = true; }
+
+void StageServer::fail(uint32_t session, uint32_t epoch, Code code, const std::string& why) {
+  Header h;
+  h.kind = Kind::Error;
+  h.session = session;
+  link_.send(epoch, h, error_payload(code, why), Ms(1000));
+  stage_.close(session);
+  epoch_of_.erase(session);
+}
+
+void StageServer::run() {
+  Event e;
+  std::vector<uint8_t> rows;
+  while (!stop_) {
+    if (!link_.next(&e, Ms(100))) continue;
+    if (e.type == Event::Type::kDown) {
+      for (auto it = epoch_of_.begin(); it != epoch_of_.end();) {
+        if (it->second != e.epoch) {
+          ++it;
+          continue;
+        }
+        stage_.close(it->first);
+        it = epoch_of_.erase(it);
+      }
+      continue;
+    }
+    if (e.type != Event::Type::kMessage) continue;
+    const Header& in = e.msg.h;
+    const uint32_t id = in.session;
+    if (in.kind == Kind::Open) {
+      stage_.close(id);
+      try {
+        stage_.open(id);
+        epoch_of_[id] = e.epoch;
+      } catch (const std::exception& x) {
+        fail(id, e.epoch, Code::kOom, std::string("open: ") + x.what());
+      }
+      continue;
+    }
+    auto it = epoch_of_.find(id);
+    if (it == epoch_of_.end() || it->second != e.epoch) continue;  // a conversation that already ended
+    if (in.kind == Kind::Cancel || in.kind == Kind::Close) {
+      stage_.close(id);
+      epoch_of_.erase(it);
+      continue;
+    }
+    if (in.kind != Kind::Rows) continue;
+    if (in.step != stage_.position(id)) {
+      fail(id, e.epoch, Code::kProtocol,
+           "rows at " + std::to_string(in.step) + ", the conversation is at " + std::to_string(stage_.position(id)));
+      continue;
+    }
+    if (in.rows > stage_.max_rows()) {
+      fail(id, e.epoch, Code::kUnsupported, std::to_string(in.rows) + " rows, above the chunk of " +
+                                                std::to_string(stage_.max_rows()));
+      continue;
+    }
+    Header out;
+    out.session = id;
+    out.step = in.step;
+    std::vector<uint8_t> payload;
+    try {
+      stage_.run_rows(id, e.msg.payload.data(), in.rows);
+      if (in.flags & flag::kFinal) {
+        out.kind = Kind::Token;
+        out.rows = 1;
+        payload = encode_picks({stage_.pick()});
+      } else {
+        out.kind = Kind::Ack;
+      }
+    } catch (const std::length_error& x) {
+      fail(id, e.epoch, Code::kContextLimit, x.what());
+      continue;
+    } catch (const std::bad_alloc& x) {
+      fail(id, e.epoch, Code::kOom, x.what());
+      continue;
+    } catch (const std::exception& x) {
+      fail(id, e.epoch, Code::kProtocol, std::string("run: ") + x.what());
+      continue;
+    }
+    rows_done_ += in.rows;
+    if (link_.send(e.epoch, out, std::move(payload), Ms(30000)) != Code::kNone) {
+      stage_.close(id);
+      epoch_of_.erase(id);
+    }
+  }
+}
+
+}  // namespace ragon::advisor

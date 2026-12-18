@@ -1,0 +1,304 @@
+// The advisor pair's greedy loop and stage server (src/advisor/pair.hpp) without weights or a GPU: the stand-in
+// stage's integer arithmetic (link/standin.hpp) behind StageModel, over a real encrypted link on loopback. Every run
+// must give the tokens standin::reference() computes in one process position by position.
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "advisor/pair.hpp"
+#include "link/link.hpp"
+#include "link/secure.hpp"
+#include "link/standin.hpp"
+
+using namespace ragon::link;
+using namespace ragon::advisor;
+using standin::History;
+
+namespace {
+
+int failures = 0;
+
+void expect(bool ok, const std::string& what) {
+  std::printf("%s %s\n", ok ? "ok  " : "FAIL", what.c_str());
+  if (!ok) ++failures;
+}
+
+OwnKey key() {
+  static std::mt19937_64 rng(20261218);
+  Ed25519Key seed;
+  for (auto& b : seed) b = uint8_t(rng());
+  return key_from_seed(seed);
+}
+
+const standin::Model kModel{256, 2, 50};  // 64 floats a row, two stages, a vocabulary of 50
+
+// Stages [first, last] of the stand-in model as one StageModel; `skip_first` drops the first stage's arithmetic
+// (a stage that skipped a layer must change the tokens).
+class Standin final : public StageModel {
+ public:
+  Standin(uint32_t first, uint32_t last, uint32_t max_rows, bool skip_first = false, std::chrono::microseconds per_run = {})
+      : first_(first), last_(last), max_rows_(max_rows), skip_first_(skip_first), per_run_(per_run),
+        rows_(size_t(max_rows) * kModel.floats()) {}
+  uint32_t row_bytes() const override { return kModel.row_bytes; }
+  uint32_t max_rows() const override { return max_rows_; }
+  bool has_embed() const override { return first_ == 0; }
+  bool has_head() const override { return last_ + 1 == kModel.stages; }
+  void open(uint32_t s) override {
+    hist_[s] = std::vector<History>(last_ - first_ + 1);
+    open_ = int(hist_.size());
+  }
+  void close(uint32_t s) override {
+    hist_.erase(s);
+    open_ = int(hist_.size());
+  }
+  int open_count() const { return open_; }  // readable from another thread
+  bool knows(uint32_t s) const override { return hist_.count(s) != 0; }
+  uint64_t position(uint32_t s) const override { return hist_.at(s)[0].end(); }
+  void run_tokens(uint32_t s, const uint32_t* tokens, uint32_t n) override {
+    for (uint32_t i = 0; i < n; ++i) kModel.embed(tokens[i], rows_.data() + size_t(i) * kModel.floats());
+    apply(s, n);
+  }
+  void run_rows(uint32_t s, const uint8_t* rows, uint32_t n) override {
+    std::memcpy(rows_.data(), rows, size_t(n) * kModel.row_bytes);
+    apply(s, n);
+  }
+  void read_rows(uint8_t* rows) override { std::memcpy(rows, rows_.data(), size_t(n_) * kModel.row_bytes); }
+  Pick pick() override {
+    const float* row = rows_.data() + size_t(n_ - 1) * kModel.floats();
+    return {kModel.sample(row), 0.f, fnv1a(row, kModel.row_bytes)};
+  }
+
+ private:
+  void apply(uint32_t s, uint32_t n) {
+    if (n > max_rows_) throw std::invalid_argument("more rows than a run takes");
+    std::vector<History>& h = hist_.at(s);
+    const uint64_t pos = h[0].end();
+    for (uint32_t st = first_; st <= last_; ++st) {
+      History& hs = h[st - first_];
+      if (st == first_ && skip_first_) {
+        for (uint32_t r = 0; r < n; ++r) hs.prefix.push_back(hs.prefix.back());
+        continue;
+      }
+      standin::apply_stage(kModel, st, hs, pos, rows_.data(), n);
+    }
+    n_ = n;
+    if (per_run_.count()) std::this_thread::sleep_for(per_run_);
+  }
+  uint32_t first_, last_, max_rows_;
+  bool skip_first_;
+  std::chrono::microseconds per_run_;
+  std::vector<float> rows_;
+  uint32_t n_ = 0;
+  std::map<uint32_t, std::vector<History>> hist_;
+  std::atomic<int> open_{0};
+};
+
+LinkConfig config(uint32_t stage, bool listen, const OwnKey& own, const OwnKey& peer, uint16_t port) {
+  LinkConfig c;
+  c.listen = listen;
+  c.host = "127.0.0.1";
+  c.port = port;
+  c.key = own;
+  c.pinned = {peer.pub};
+  c.me.build = "pair-test";
+  c.me.manifest = "standin";
+  c.me.row_bytes = kModel.row_bytes;
+  c.me.stage = stage;
+  c.me.stages = 2;
+  c.ping_every = Ms(100);
+  c.dead_after = Ms(600);
+  c.reconnect_min = Ms(20);
+  c.reconnect_max = Ms(200);
+  return c;
+}
+
+// Stage 1 on its own thread behind a listening link; destroyed = killed.
+struct Stage1 {
+  std::unique_ptr<Link> link;
+  Standin model;
+  std::unique_ptr<StageServer> server;
+  std::thread thread;
+  Stage1(const OwnKey& k1, const OwnKey& k0, uint16_t port, uint32_t chunk, bool skip_first = false)
+      : link(std::make_unique<Link>(config(1, true, k1, k0, port))), model(1, 1, chunk, skip_first) {
+    server = std::make_unique<StageServer>(model, *link);
+    thread = std::thread([this] { server->run(); });
+  }
+  ~Stage1() {
+    server->stop();
+    thread.join();
+    link->stop();
+  }
+};
+
+std::vector<uint32_t> prompt_of(size_t n, uint32_t seed) {
+  std::vector<uint32_t> p(n);
+  for (size_t i = 0; i < n; ++i) p[i] = (seed * 31 + uint32_t(i) * 17) % 50;
+  return p;
+}
+
+GenerateConfig gen(uint32_t max_new, std::vector<uint32_t> stop = {}) {
+  GenerateConfig g;
+  g.max_new = max_new;
+  g.stop = std::move(stop);
+  g.chunk_deadline = Ms(5000);
+  g.decode_deadline = Ms(5000);
+  return g;
+}
+
+// One process with both stages: the reference's tokens, whatever the chunking.
+void test_single() {
+  for (uint32_t chunk : {1u, 3u, 64u}) {
+    Standin whole(0, 1, chunk);
+    Driver d(whole, nullptr);
+    for (size_t n : {1, 7, 10}) {
+      const auto p = prompt_of(n, uint32_t(n));
+      const Answer a = d.generate(p, gen(40));
+      expect(a.end == Answer::End::kMaxNew && a.tokens == standin::reference(kModel, p, 40) && a.picks.size() == 40,
+             "single process, chunk " + std::to_string(chunk) + ", prompt " + std::to_string(n) + ": the reference");
+      expect(whole.open_count() == 0, "single process: the conversation's state is freed");
+    }
+  }
+}
+
+// Two stages over the link equal one process, token and digest; a stop token ends the answer and is kept.
+void test_pair() {
+  const OwnKey k0 = key(), k1 = key();
+  Stage1 s1(k1, k0, 0, 3);
+  Link l0(config(0, false, k0, k1, s1.link->port()));
+  expect(l0.wait_up(Ms(3000)), "pair: the link comes up");
+  Standin st0(0, 0, 3), whole(0, 1, 3);
+  Driver pair(st0, &l0), one(whole, nullptr);
+  for (size_t n : {1, 3, 10}) {
+    const auto p = prompt_of(n, uint32_t(n) + 5);
+    const Answer a = pair.generate(p, gen(30)), b = one.generate(p, gen(30));
+    bool digests = a.picks.size() == b.picks.size();
+    for (size_t i = 0; digests && i < a.picks.size(); ++i) digests = a.picks[i].digest == b.picks[i].digest;
+    expect(a.end == Answer::End::kMaxNew && a.tokens == standin::reference(kModel, p, 30) && digests,
+           "pair, prompt " + std::to_string(n) + " (" + std::to_string((n + 2) / 3) +
+               " chunks): the reference's tokens and the single process's digests");
+  }
+  const auto p = prompt_of(9, 2);
+  const auto ref = standin::reference(kModel, p, 30);
+  const uint32_t stop = ref[6];
+  const size_t first = size_t(std::find(ref.begin(), ref.end(), stop) - ref.begin());
+  const Answer a = pair.generate(p, gen(30, {49 == stop ? 48u : 49u, stop}));
+  expect(a.end == Answer::End::kStop && a.tokens == std::vector<uint32_t>(ref.begin(), ref.begin() + first + 1),
+         "pair: the first stop token ends the answer and is kept (" + std::to_string(a.tokens.size()) + " tokens)");
+  const Answer m = pair.generate(prompt_of(4, 1), gen(1));
+  expect(m.end == Answer::End::kMaxNew && m.tokens.size() == 1, "pair: max_new 1 is the prompt's pick only");
+  // Stage 1 frees on the CLOSE frame, which may still be on its way.
+  for (int i = 0; i < 100 && s1.model.open_count() != 0; ++i) std::this_thread::sleep_for(Ms(10));
+  expect(st0.open_count() == 0 && s1.model.open_count() == 0, "pair: both stages free a finished conversation");
+}
+
+// A stage 1 that skips its first layer gives other tokens; rows at a wrong position end the conversation with ERROR.
+void test_wrong() {
+  const OwnKey k0 = key(), k1 = key();
+  {
+    Stage1 s1(k1, k0, 0, 4, true);
+    Link l0(config(0, false, k0, k1, s1.link->port()));
+    l0.wait_up(Ms(3000));
+    Standin st0(0, 0, 4);
+    Driver d(st0, &l0);
+    const auto p = prompt_of(8, 3);
+    expect(d.generate(p, gen(20)).tokens != standin::reference(kModel, p, 20), "mutation: a skipped layer is seen");
+  }
+  Stage1 s1(k1, k0, 0, 4);
+  Link l0(config(0, false, k0, k1, s1.link->port()));
+  l0.wait_up(Ms(3000));
+  const uint32_t e = l0.epoch();
+  Header open;
+  open.kind = Kind::Open;
+  open.session = 7;
+  l0.send(e, open, {}, Ms(1000));
+  Header rows;
+  rows.kind = Kind::Rows;
+  rows.session = 7;
+  rows.rows = 1;
+  rows.flags = flag::kFinal;
+  rows.step = 0;
+  l0.send(e, rows, std::vector<uint8_t>(kModel.row_bytes), Ms(1000));
+  Event ev;
+  bool token = false;
+  while (l0.next(&ev, Ms(2000))) {
+    if (ev.type == Event::Type::kMessage) { token = ev.msg.h.kind == Kind::Token; break; }
+  }
+  // A conversation opened at position 5 (the link allows it) that this stage holds at 0.
+  open.session = 8;
+  open.step = 5;
+  l0.send(e, open, {}, Ms(1000));
+  rows.session = 8;
+  rows.step = 5;
+  l0.send(e, rows, std::vector<uint8_t>(kModel.row_bytes), Ms(1000));
+  bool error = false;
+  while (l0.next(&ev, Ms(2000))) {
+    if (ev.type == Event::Type::kMessage) { error = ev.msg.h.kind == Kind::Error && ev.msg.h.session == 8; break; }
+  }
+  expect(token && error && s1.model.open_count() == 1 && l0.epoch() == e,
+         "a chunk at a position the stage does not hold: ERROR, that conversation dropped, the link stays");
+}
+
+// Stage 1 killed mid-answer: that answer fails at once with advisor_peer_lost; the next runs once stage 1 is back.
+void test_kill() {
+  const OwnKey k0 = key(), k1 = key();
+  auto s1 = std::make_unique<Stage1>(k1, k0, 0, 4);
+  const uint16_t port = s1->link->port();
+  Link l0(config(0, false, k0, k1, port));
+  l0.wait_up(Ms(3000));
+  Standin st0(0, 0, 4, false, std::chrono::microseconds(1000));
+  Driver d(st0, &l0);
+  std::thread killer([&] {
+    std::this_thread::sleep_for(Ms(300));
+    s1.reset();
+  });
+  const auto t0 = std::chrono::steady_clock::now();
+  const Answer a = d.generate(prompt_of(6, 4), gen(1000000));
+  const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  killer.join();
+  expect(a.end == Answer::End::kFailed && a.code == Code::kPeerLost && !a.tokens.empty() && ms < 3000,
+         "kill: the answer fails with " + std::string(code_name(a.code)) + " after " + std::to_string(a.tokens.size()) +
+             " tokens, " + std::to_string(int(ms - 300)) + " ms after the kill");
+  expect(st0.open_count() == 0, "kill: stage 0 frees the failed conversation");
+  const Answer down = d.generate(prompt_of(6, 4), gen(5));
+  expect(down.end == Answer::End::kFailed && down.code == Code::kPeerLost, "kill: while down, an answer fails at once");
+  s1 = std::make_unique<Stage1>(k1, k0, port, 4);
+  expect(l0.wait_up(Ms(5000)), "kill: the link comes back by itself");
+  const auto p = prompt_of(6, 4);
+  const Answer b = d.generate(p, gen(25));
+  expect(b.end == Answer::End::kMaxNew && b.tokens == standin::reference(kModel, p, 25),
+         "kill: the next answer runs and equals the reference");
+}
+
+void test_picks_payload() {
+  const std::vector<Pick> p{{154820, 1.5f, 0x0123456789abcdefull}, {7, 0.f, 1}};
+  std::vector<Pick> q;
+  const auto bytes = encode_picks(p);
+  expect(bytes.size() == 2 * ragon::link::kPickBytes && decode_picks(bytes, 2, &q) && q[0].token == 154820 && q[0].gap == 1.5f &&
+             q[0].digest == 0x0123456789abcdefull && q[1].token == 7 && !decode_picks(bytes, 3, &q),
+         "TOKEN payload: 16 bytes per pick, the row count checked");
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  const std::string only = argc > 1 ? argv[1] : "";
+  struct Case {
+    const char* name;
+    void (*fn)();
+  } cases[] = {{"payload", test_picks_payload}, {"single", test_single}, {"pair", test_pair},
+               {"wrong", test_wrong},           {"kill", test_kill}};
+  for (const Case& c : cases) {
+    if (only.empty() || only == c.name) c.fn();
+  }
+  std::printf("%s\n", failures ? "FAIL" : "all ok");
+  return failures ? 1 : 0;
+}

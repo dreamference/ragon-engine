@@ -52,6 +52,14 @@ struct Runner {
   }
 };
 
+// FNV-1a 64 of the last row's logits: the digest ragon-glm53-pair prints per token (link/frame.hpp's Pick).
+unsigned long long digest_last(const std::vector<float>& logits, int M, int vocab) {
+  const auto* p = reinterpret_cast<const unsigned char*>(logits.data() + size_t(M - 1) * vocab);
+  unsigned long long h = 1469598103934665603ull;
+  for (size_t i = 0; i < size_t(vocab) * 4; ++i) h = (h ^ p[i]) * 1099511628211ull;
+  return h;
+}
+
 int argmax_last(const std::vector<float>& logits, int M, int vocab) {
   const float* row = logits.data() + size_t(M - 1) * vocab;
   return int(std::max_element(row, row + vocab) - row);
@@ -92,8 +100,9 @@ int main(int argc, char** argv) {
     for (size_t i = 0; i < a.size(); ++i)
       if (std::memcmp(&a[i], &b[i], 4) != 0 && diff++ == 0) first = i;
     const int ta = argmax_last(a, n, V), tb = argmax_last(b, n, V);
-    std::printf("%s %d: %zu logits, %zu differ%s, greedy %d vs %d\n", k ? "step" : "prefill", k, a.size(), diff,
-                diff ? (" (first [" + std::to_string(first) + "])").c_str() : "", ta, tb);
+    std::printf("%s %d: %zu logits, %zu differ%s, greedy %d vs %d, last row digest %016llx\n", k ? "step" : "prefill",
+                k, a.size(), diff, diff ? (" (first [" + std::to_string(first) + "])").c_str() : "", ta, tb,
+                digest_last(a, n, V));
     ok &= diff == 0 && ta == tb;
     greedy.push_back(ta);
     h2d(tok, &ta, sizeof(int));

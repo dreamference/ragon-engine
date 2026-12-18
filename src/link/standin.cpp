@@ -15,15 +15,19 @@ uint64_t checksum(const float* row, size_t n) {
   return c % 65521;
 }
 
+// TOKEN payloads (frame.hpp's picks): the stand-in has no logits, so gap and digest stay 0.
 std::vector<uint8_t> tokens_payload(const std::vector<uint32_t>& t) {
-  std::vector<uint8_t> p(t.size() * 4);
-  std::memcpy(p.data(), t.data(), p.size());
-  return p;
+  std::vector<Pick> picks(t.size());
+  for (size_t i = 0; i < t.size(); ++i) picks[i].token = t[i];
+  return encode_picks(picks);
 }
 
-std::vector<uint32_t> payload_tokens(const std::vector<uint8_t>& p) {
-  std::vector<uint32_t> t(p.size() / 4);
-  std::memcpy(t.data(), p.data(), t.size() * 4);
+// The tokens of a TOKEN message; empty when its payload does not hold its rows' picks.
+std::vector<uint32_t> payload_tokens(const Message& m) {
+  std::vector<Pick> picks;
+  if (!decode_picks(m.payload, m.h.rows, &picks)) return {};
+  std::vector<uint32_t> t;
+  for (const Pick& p : picks) t.push_back(p.token);
   return t;
 }
 
@@ -294,7 +298,7 @@ Result Front::generate(const std::vector<uint32_t>& prompt, uint32_t max_new) {
   for (uint32_t got = 0; got < chunks; ++got) {
     if (!wait_message(id, cfg_.chunk_deadline, &m, &r)) return finish(r.code, r.why);
     if (m.h.kind == Kind::Token) {
-      std::vector<uint32_t> t = payload_tokens(m.payload);
+      std::vector<uint32_t> t = payload_tokens(m);
       if (t.size() != 1 || got + 1 != chunks) return finish(Code::kProtocol, "unexpected TOKEN in prefill");
       next = t[0];
     } else if (m.h.kind != Kind::Ack) {
@@ -332,7 +336,7 @@ Result Front::generate(const std::vector<uint32_t>& prompt, uint32_t max_new) {
     h.flags = flag::kFinal | (n > 1 ? flag::kDraft : 0);
     if (!send(h, std::move(payload), cfg_.decode_deadline)) return finish(r.code, r.why);
     if (!wait_message(id, cfg_.decode_deadline, &m, &r)) return finish(r.code, r.why);
-    std::vector<uint32_t> t = payload_tokens(m.payload);
+    std::vector<uint32_t> t = payload_tokens(m);
     if (m.h.kind != Kind::Token || m.h.step != pos || t.size() != n) {
       return finish(Code::kProtocol, "TOKEN does not answer the step");
     }

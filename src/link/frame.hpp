@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace ragon::link {
 
@@ -62,6 +63,20 @@ enum class Code : uint32_t {
   kWindowFull = 9,        // local only: the session's window stayed full for the whole wait (back-pressure)
 };
 const char* code_name(Code c);
+
+// A TOKEN frame's payload: 16 bytes per sampled row, its token id u32, the lead of that token's logit over the
+// runner-up f32 (the top-2 gap: at a first difference from a reference, a small gap points to a near tie) and a
+// digest u64 of the row's logits (FNV-1a over the F32 values: equal digests are bit-identical logits; 0 when the
+// stage has no logits, as the stand-in).
+struct Pick {
+  uint32_t token = 0;
+  float gap = 0;
+  uint64_t digest = 0;
+};
+inline constexpr size_t kPickBytes = 16;
+std::vector<uint8_t> encode_picks(const std::vector<Pick>& picks);
+// False unless the payload holds exactly `rows` picks.
+bool decode_picks(const std::vector<uint8_t>& payload, uint32_t rows, std::vector<Pick>* picks);
 
 // The receive check (docs/stage-link.md sections 2-3) for one direction of one connection. It owns the rules that
 // make a lost, repeated or reordered frame visible: the frame counter, the fragment chain of a session's message and
