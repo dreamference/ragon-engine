@@ -42,9 +42,15 @@ void dsa_append(const DsaCache& c, int p, int M, const gpu::bf16* kv, const gpu:
                 const gpu::bf16* k_norm_w, const gpu::bf16* k_norm_b, const gpu::bf16* gate, const gpu::bf16* ape,
                 gpu::Stream s);
 
-// The tokens each query attends, sel [M][kDsaMaxAttend], ascending, -1 after the last. Milestone 1: every causal
-// token (the selector picks exactly these while a query sees at most 2,051 tokens); a longer context throws.
-void dsa_select_causal(int p, int M, int* sel, gpu::Stream s);
+// The indexer's selection: the tokens each query attends, sel [M][kDsaMaxAttend], ascending token ids, -1 after the
+// last. For the query at position p + m: the top 512 complete groups by sum_h (wi_h / sqrt(heads)) relu((qi_h . K_g)
+// / sqrt(128)) (ties: the lower group first), expanded into their 4 tokens, then the unfinished group's tokens; while
+// at most 512 groups are complete that is every causal token. qi [M][heads][128] = wq_b(q_resid), wi [M][heads] =
+// weights_proj(x), both BF16; heads <= 32. Call after dsa_append for the same tokens. Scratch:
+// dsa_select_scratch_bytes(p, M).
+size_t dsa_select_scratch_bytes(int p, int M);
+void dsa_select(const DsaCache& c, int p, int M, const gpu::bf16* qi, const gpu::bf16* wi, int heads, void* scratch,
+                int* sel, gpu::Stream s);
 
 // Scratch for dsa_attend: q_abs [M][heads][512] then o_lat [M][heads][512], BF16.
 size_t dsa_scratch_bytes(int M, int heads);
