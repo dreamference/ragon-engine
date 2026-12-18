@@ -8,7 +8,7 @@
 #include <vector>
 
 #include "backend/device.hpp"
-#include "core/glm53/mlp.cuh"
+#include "core/glm53/dsa.cuh"
 #include "core/glm53_weights.hpp"
 
 namespace ragon {
@@ -18,15 +18,18 @@ struct Glm53Session {
   int pos = 0;                     // tokens already through this stage
   std::vector<float*> kda_state;   // per KDA layer: [64][128][128] F32
   std::vector<float*> kda_conv;    // per KDA layer: q, k, v windows, [3][3][8192] F32
-  std::vector<gpu::bf16*> latent;  // per DSA layer: [max_context][512] BF16
+  std::vector<kernels::glm53::DsaCache> dsa;  // per DSA layer: latents, pooled indexer keys, the unfinished group
 };
 
 // What one layer leaves for a comparison (tests/glm53/ref_real.py's names), each [M][4096] BF16.
 struct Glm53Taps {
   const gpu::bf16 *attn_in, *attn, *mlp_in, *mlp;
-  // KDA layers only: the projections [q, k, v, f, gate: M x H*K each][f_a, g_a: M x K each][b: M x H] and the
-  // gated-norm output before o_proj [M][H*K].
-  const gpu::bf16 *kda_proj, *kda_out;
+  // The mixer's projections: KDA [q, k, v, f, gate: M x H*K each][f_a, g_a: M x K each][b: M x H]; DSA q [M][H*256].
+  const gpu::bf16* proj;
+  // The mixer's core output before o_proj: KDA (gated norm) [M][H*K]; DSA [M][H*256].
+  const gpu::bf16* core;
+  // DSA only: q_abs [M][H][512], then o_lat [M][H][512].
+  const gpu::bf16* lat;
 };
 
 class Glm53Model {
@@ -56,10 +59,9 @@ class Glm53Model {
   void mixer_from(int i, const gpu::bf16* x, int M, Glm53Session& session, gpu::Stream s);
   void mlp_from(int i, const gpu::bf16* x, int M, gpu::Stream s);
   // The last layer()'s taps (valid until the next call).
-  Glm53Taps taps() const { return {h_, y_, h2_, m_, proj_, o_}; }
-  // The last MoE layer's choices [M][experts_per_token] and weights (host copies).
-  const std::vector<int>& last_experts() const { return experts_; }
-  const std::vector<float>& last_expert_weights() const { return expert_w_; }
+  Glm53Taps taps() const { return {h_, y_, h2_, m_, proj_, o_, static_cast<const gpu::bf16*>(attend_scratch_)}; }
+  // The last MoE layer's choices [M][experts_per_token] (ascending) and weights, copied to the host (synchronises).
+  void last_experts(std::vector<int>* experts, std::vector<float>* weights) const;
 
   const Glm53Weights& weights() const { return w_; }
 
@@ -71,14 +73,16 @@ class Glm53Model {
   std::vector<void*> owned_;
   float *post_ = nullptr, *comb_ = nullptr;
   gpu::bf16 *col_ = nullptr, *h_ = nullptr, *h2_ = nullptr, *y_ = nullptr, *m_ = nullptr;
-  gpu::bf16* proj_ = nullptr;  // the mixer's projections (KDA: q, k, v, f, gate [M][8192] each, then f_a, g_a, b)
+  gpu::bf16* proj_ = nullptr;  // the mixer's projections (KDA: q, k, v, f, gate [M][8192] each, then f_a, g_a, b; DSA: q)
   gpu::bf16* o_ = nullptr;     // the mixer's core output [M][16384]
-  void* mlp_scratch_ = nullptr;
-  void* moe_scratch_ = nullptr;
-  void* mla_scratch_ = nullptr;
-  std::vector<std::vector<kernels::glm53::Nvfp4Linear>> experts_ops_;  // per stage layer: gate[E], up[E], down[E]
-  std::vector<int> experts_;
-  std::vector<float> expert_w_;
+  void* moe_scratch_ = nullptr;  // kernels::glm53::moe_scratch, shared by the dense and the MoE layers
+  int moe_rows_ = 0;             // M of the last MoE call
+  // DSA: the projections (q_a, q_resid, kv, ik, gate, qi, wi; q is in proj_), the selection [M][kDsaMaxAttend],
+  // the scratches.
+  gpu::bf16 *qa_ = nullptr, *qr_ = nullptr, *kv_ = nullptr, *ik_ = nullptr, *ig_ = nullptr, *qi_ = nullptr,
+            *wi_ = nullptr;
+  int* sel_ = nullptr;
+  void *select_scratch_ = nullptr, *attend_scratch_ = nullptr;
   void* alloc(size_t bytes);
   void kda(const Glm53Layer& L, int kda_i, const gpu::bf16* x, int M, Glm53Session& s, gpu::Stream st);
   void dsa(const Glm53Layer& L, int dsa_i, const gpu::bf16* x, int M, Glm53Session& s, gpu::Stream st);

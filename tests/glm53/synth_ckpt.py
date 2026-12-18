@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""A synthetic GLM-5.3-Flash checkpoint the engine's kernels can run: the real tensor names, dtypes and per-head
-sizes (KDA heads of 128, MLA heads of 256 + 256, latent 512, NVFP4 MLPs and experts) with few heads, layers and
-experts and a small hidden size, so rung c's whole path (ref_real.py's references, ragon-glm53-stage-check on a GPU)
-runs before the real weights are on a box.
+"""A synthetic GLM-5.3-Flash checkpoint the engine's kernels can run: the real tensor names, dtypes and sizes (the
+kernels are built for this model's shapes: hidden 4096, 288 experts of width 2048, dense width 12288) with 5 layers
+(KDA + dense MLP x3, DSA + MoE, KDA + MoE) and a 1,000-token vocabulary, about 10 GB, so rung c's whole path
+(ref_real.py's references, ragon-glm53-stage-check on a GPU) and the two-stage tools run before the real weights
+are on a box.
 
 Usage: synth_ckpt.py TEMPLATE_CONFIG OUT_DIR
   TEMPLATE_CONFIG: the published config.json (its text_config is kept and the sizes below replace its own).
@@ -20,12 +21,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 import g53bin  # noqa: E402
-import nvfp4  # noqa: E402
 
 P = "model.language_model."
-SIZES = dict(hidden_size=512, num_hidden_layers=5, vocab_size=1000, linear_num_heads=4, num_attention_heads=2,
-             q_lora_rank=512, kv_lora_rank=512, intermediate_size=512, moe_intermediate_size=256, n_routed_experts=8,
-             num_experts_per_tok=2, first_k_dense_replace=3)
+SIZES = dict(num_hidden_layers=5, vocab_size=1000, first_k_dense_replace=3)
+# E4M3 block-scale codes of 0.5 .. 1.875 (exponent fields 6 and 7): the random weights' block scales.
+SCALE_CODES = np.array([(e << 3) | m for e in (6, 7) for m in range(8)], dtype=np.uint8)
+FP4_RMS = 2.9  # root mean square of the 16 E2M1 values, which uniform random bytes draw equally
 TYPES = ["linear_attention"] * 3 + ["deepseek_sparse_attention", "linear_attention"]
 
 
@@ -41,12 +42,13 @@ def build(c, rng):
         return (rng.standard_normal(s) * (sc if sc is not None else 1 / np.sqrt(s[-1]))).astype(np.float32)
 
     def nv(name, n, k):
-        p, s, s2 = nvfp4.quant_weight(r(n, k))
-        t[name + ".weight"], t[name + ".weight_scale"] = p, s
-        t[name + ".weight_scale_2"] = np.array(s2, dtype=np.float32)
+        # Random codes and block scales drawn directly (no float weight to quantize: 288 experts are 7.2 G values),
+        # with scale2 chosen for unit gain over the fan-in, as r() gives the BF16 projections.
+        t[name + ".weight"] = rng.integers(0, 256, size=(n, k // 2), dtype=np.uint8)
+        t[name + ".weight_scale"] = SCALE_CODES[rng.integers(0, len(SCALE_CODES), size=(n, k // 16))]
+        t[name + ".weight_scale_2"] = np.array(1 / (FP4_RMS * 1.2 * np.sqrt(k)), dtype=np.float32)
         # Calibrated as the real checkpoint's are (amax / (6 * 448)): normed inputs reach about 8, the down
-        # projection's silu(g) * u about 64. (Raising the down scale from 8 to 64 did not change how far a one-ulp
-        # input change moves the reference's MLP output, 6e-2: the random layers are chaotic either way.)
+        # projection's silu(g) * u about 64. One gate/up scale and one down scale per layer, as the checkpoint has.
         amax = 64.0 if name.endswith("down_proj") else 8.0
         t[name + ".input_scale"] = np.array(amax / (6 * 448), dtype=np.float32)
 
@@ -108,17 +110,17 @@ def write(d, tensors, config):
         shards[i % 2][k] = v
     for s, ts in enumerate(shards):
         name = f"model-{s + 1:05d}-of-00002.safetensors"
-        hdr, blobs, off = {}, [], 0
+        hdr, off = {}, 0
         for k, v in ts.items():
-            v = np.ascontiguousarray(v)
             dt = "F8_E4M3" if k.endswith(".weight_scale") else code[v.dtype]
             hdr[k] = dict(dtype=dt, shape=list(v.shape), data_offsets=[off, off + v.nbytes])
-            blobs.append(v.tobytes())
             off += v.nbytes
             where[k] = name
         h = json.dumps(hdr).encode()
-        with open(os.path.join(d, name), "wb") as f:
-            f.write(struct.pack("<Q", len(h)) + h + b"".join(blobs))
+        with open(os.path.join(d, name), "wb") as f:  # tensor by tensor: no second copy of 9 GB in memory
+            f.write(struct.pack("<Q", len(h)) + h)
+            for v in ts.values():
+                np.ascontiguousarray(v).tofile(f)
     json.dump(dict(metadata={}, weight_map=where), open(os.path.join(d, "model.safetensors.index.json"), "w"))
     json.dump(config, open(os.path.join(d, "config.json"), "w"), indent=1)
 

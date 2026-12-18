@@ -1,6 +1,6 @@
 // GLM-5.3-Flash: one stage's weights on the device (docs/glm53-advisor-seq.md sections 2 and 6). Model layer.
-// Every tensor of the stage's layers is uploaded as the checkpoint stores it (BF16, F32, NVFP4 values + E4M3 block
-// scales + the two F32 scalars); a kernel that wants another layout rewrites it at load, in its own module.
+// Every tensor of the stage's layers is uploaded as the checkpoint stores it (BF16, F32), except the NVFP4 MLPs,
+// whose bytes are reordered into the expert store's order at load (one layout for dense and routed experts).
 #pragma once
 #include <cstddef>
 #include <cstdint>
@@ -17,13 +17,13 @@ class Checkpoint;
 class Uploader;
 struct TensorView;
 
-// An NVFP4 linear: y = (x quantized with 1 / input_scale) . W^T * scale2, the checkpoint's codes and E4M3 block
-// scales retiled at load for the block-scaled GEMM (kernels::retile_nvfp4; the same bytes, another order).
-struct Glm53Nvfp4 {
-  const uint8_t* tiled = nullptr;
-  float scale2 = 0.f;              // weight_scale_2
-  float input_scale = 0.f;         // the activation's static global scale
-  int N = 0, K = 0;
+// NVFP4 SwiGLU MLPs of one width in the expert store's order (kernels/glm53/moe.cuh, retile_expert_nvfp4: the
+// checkpoint's bytes, reordered at load): the 288 routed experts of an MoE layer, or the one dense MLP of layers 0-2.
+struct Glm53ExpertSet {
+  const uint8_t* const* blocks = nullptr;  // device [n]: expert e's gate | up | down
+  const float* scale2 = nullptr;           // device [n][3]: weight_scale_2 of gate, up, down
+  float a13 = 0.f, a2 = 0.f;               // input_scale of the gate/up products and of the down product
+  int n = 0, width = 0;
 };
 
 struct Glm53Hc {  // one hyper-connection: fn BF16 [24][4D], base F32 [24], scale F32 [3]
@@ -56,8 +56,9 @@ struct Glm53Dsa {
 struct Glm53Experts {
   const gpu::bf16* gate = nullptr;  // router [288][4096]
   const float* bias = nullptr;      // e_score_correction_bias [288]
-  std::vector<Glm53Nvfp4> gate_proj, up_proj, down_proj;  // per expert: [2048][4096], [2048][4096], [4096][2048]
-  const gpu::bf16 *shared_gate = nullptr, *shared_up = nullptr, *shared_down = nullptr;
+  Glm53ExpertSet routed;            // 288 experts of width 2048
+  const gpu::bf16* shared_gu = nullptr;    // [2 * 2048][4096]: shared gate_proj rows, then up_proj rows
+  const gpu::bf16* shared_down = nullptr;  // [4096][2048]
 };
 
 struct Glm53Layer {
@@ -68,7 +69,7 @@ struct Glm53Layer {
   const gpu::bf16 *input_norm = nullptr, *post_norm = nullptr;
   Glm53Kda kda;          // mixer == kKda
   Glm53Dsa dsa;          // mixer == kDsa
-  Glm53Nvfp4 dense[3];   // mlp == kDense: gate, up, down
+  Glm53ExpertSet dense;  // mlp == kDense: one MLP of width 12288
   Glm53Experts moe;      // mlp == kMoe
 };
 
@@ -102,7 +103,10 @@ class Glm53Weights {
                   std::initializer_list<int64_t> shape);
   const gpu::bf16* bf16(const Checkpoint& ck, const std::string& name, std::initializer_list<int64_t> shape);
   const float* f32(const Checkpoint& ck, const std::string& name, std::initializer_list<int64_t> shape);
-  Glm53Nvfp4 nvfp4(const Checkpoint& ck, const std::string& prefix, int N, int K);
+  const TensorView& checked(const Checkpoint& ck, const std::string& name, const char* dtype,
+                           std::initializer_list<int64_t> shape) const;
+  // The MLPs at `prefixes` (each holding gate_proj, up_proj, down_proj) into one set of width `width`.
+  Glm53ExpertSet expert_set(const Checkpoint& ck, const std::vector<std::string>& prefixes, int width);
 };
 
 }  // namespace ragon

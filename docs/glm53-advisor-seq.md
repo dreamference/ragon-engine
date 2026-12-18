@@ -185,20 +185,48 @@ boxes must be free of other model servers (each showed ~90 GB in use by other wo
 |---|---|---|---|
 | a. Loader + manifest | `tests/glm53/check_manifest.py <dir>` compares every tensor's name, dtype, shape and byte size against `tests/glm53/manifest.json` (pattern table + sha256 over the sorted full list); C++ `glm53_load_tests` loads one stage's tensors through `Checkpoint` and counts them | headers only for the Python test | all 147,661 present, digest equal; stage 0 / stage 1 tensor sets disjoint and their union = all non-vision tensors |
 | b. Layer kinds | `tests/glm53/ref_layers.py` (numpy, reduced sizes, fixed seeds) writes fixtures; the CUDA tests `glm53_kernel_tests` run the same inputs | no | KDA recurrent vs chunked <= 1e-5 rel; each engine kernel vs fixture: cosine >= 0.99999, max rel err <= 2e-3 (BF16 I/O) |
-| c. Single box, first K layers | teacher-forced hidden streams after layers 0..K-1 on 4 public prompts vs a CPU float reference computed from the real weights of those layers | yes (box 0 shard) | cosine >= 0.9999 per layer |
+| c. Single box, first K layers | teacher-forced hidden streams after layers 0..K-1 on 4 public prompts vs a CPU float reference computed from the real weights of those layers | yes (box 0 shard) | the rung c rule below (fixed before any real-weight run) |
 | d. Two stages, one process | stage 0 + stage 1 objects in one process, residual handed over in memory, vs one-stage forward of all 45 layers | yes | identical logits bit for bit |
 | e. Two stages, two boxes | the same through the stage link | yes, both boxes | identical tokens and logits to rung d, 20 prompts |
-| f. Text vs rented model | greedy, 20 fixed public prompts, 128 new tokens, chat template, thinking off | yes | report agreement per token position; first divergence explained (top-2 margin, FP8 KV, A4 activations), never waved through |
+| f. Text vs rented model | greedy on the 60 public prompts of `tests/glm53/ref/prompts.jsonl` at reasoning effort low and high (the rented providers refuse thinking off, so there is no reference without thinking), chat template, `tests/tools/glm53_ref/compare.py` | yes, both boxes | the same text as the rented reference within its measured noise floor (`tests/glm53/ref/NOISE.md`: the rented model does not repeat itself at temperature 0); every first difference outside it explained (top-2 margin, FP8 KV, A4 activations), never waved through |
 
 Rung c's CPU reference reuses the rung b numpy functions on real weights (dequantised NVFP4), one layer at a time
-(`tests/glm53/ref_real.py`), and `ragon-glm53-stage-check CKPT REF FIRST LAST` compares one stage against it. Besides
-the cosine rule above it judges each block on the reference's own input (the mixer on `attn_in`, the MLP or MoE on
-`mlp_in`, the head on the final streams), because a chained tap measures the model's conditioning as much as the
-kernels: on the synthetic checkpoint (`tests/glm53/synth_ckpt.py`, which rehearses the run end to end) the reference
-itself moves its MLP output by 6e-2 relative L2 when ten of 26,624 input elements move by one ulp, and its KDA output
-by 3e-3 (random weights; how much of that the A4 quantisers add and how much the random layers do is not separated).
-Every KDA deviation is traced with `tests/glm53/audit_kda.py`: on the synthetic run all came from BF16 midpoint
-seeds (projection outputs, a conv output), the kernel's F32 state otherwise within 1.2e-7 relative. The free-running run is reported, never judged.
+(`tests/glm53/ref_real.py`), and `ragon-glm53-stage-check CKPT REF FIRST LAST` compares one stage against it.
+
+**Rung c pass rule** (`ragon-glm53-stage-check`; written before any run on real weights, each change recorded here
+with its reason before that run):
+- Each layer runs teacher-forced (fed the reference's input streams). `attn_in` within 2 BF16 ulp, >= 95 % bit-exact.
+- Each block on the reference's own input: the mixer on `attn_in`, the MLP or MoE on `mlp_in`: >= 99 % of elements
+  within 1 ulp and relative L2 <= 5e-3; MoE layers the same expert set for >= 99 % of tokens; the head's argmax on
+  every position and relative L2 <= 1e-2.
+- The streams after each teacher-forced layer: cosine >= 0.9999.
+- KDA and DSA mixers: every element beyond 1 ulp is traced with `tests/glm53/audit_kda.py` or
+  `tests/glm53/audit_dsa.py` (each step recomputed in float64 from the kernel's own input to it); a deviation that a
+  BF16 rounding seed does not explain FAILS. A DSA mixer is judged by this audit and the relative L2 bound instead
+  of the 99 % clause (third change below).
+- Memory: weights, scratch and sessions against 128 GB (MemAvailable before and after the load).
+- The free-running pass and the chained taps are reported, never judged.
+
+Changes, all before any real-weight run:
+1. Blocks are judged on the reference's own input, not chained: a chained tap measures the model's conditioning as
+   much as the kernels. On the synthetic checkpoint (`tests/glm53/synth_ckpt.py`) the reference itself moves its MLP
+   output by 6e-2 relative L2 when ten of 26,624 input elements move by one ulp (the A4 quantiser re-picks block
+   scales), while the same MLP on the reference's input is bit-exact.
+2. MLA scores and softmax in F32 with P rounded to BF16 for the value sum (the serving kernels' form, ruling 6)
+   instead of upstream eager torch's BF16 scores, whose one-ulp flips (0.125 at a score of 16) move a peaked softmax
+   by percents.
+3. The DSA attention, in the engine and in the reference, is the absorbed form (`ref_layers.mla_layer`: the query
+   taken into the latent through kv_b's key rows, the result expanded through its value rows), the form the serving
+   kernels run; expanding every cached token costs T x 64 x 512 x 512 multiply-adds per step. On the real-size
+   synthetic checkpoint the kernel's DSA output is 97.9 % within 1 ulp of the reference (relative L2 1.0e-3), and
+   `audit_dsa.py` explains all of it: 0.06 % of q's elements flip at BF16 midpoints (F32 against float64 sums) and the
+   softmax spreads them; every later step recomputed from the kernel's own input is bit-exact or a seed flip. The
+   99 % clause cannot separate that from a bug; the audit can.
+
+The synthetic checkpoint (random weights at the real sizes) misses the streams cosine at layers 0, 1 and 3
+(0.99974, 0.99963, 0.99982) while every block on the reference's input passes: the random weights' conditioning
+(uniform random FP4 codes are heavier-tailed than trained weights). The clause stays: if the real weights miss it,
+rung c fails as written and the cause is reported before any rule changes.
 
 ## 8. Known divergence sources against the rented model (to measure, not assume)
 
@@ -207,9 +235,11 @@ seeds (projection outputs, a conv output), the kernel's F32 state otherwise with
    `input_scale`. The fixed rule for M1: do the same (A4) in decode and prefill for NVFP4 layers; BF16
    activations are tried only if rung f shows A4 does not match better.
 2. **FP8 KV latent** on the rented side (checkpoint `kv_cache_scheme: FP8`).
-3. **MLA absorption** (`q . kv_b c` vs `(kv_b^T q) . c`) changes rounding only; the reference expands.
-4. Near ties in greedy argmax: a divergence where the reference's top-2 margin is under 0.05 logits is
-   reported as a tie with its margin.
+3. **MLA absorption** (`q . kv_b c` vs `(kv_b^T q) . c`) changes rounding only; the engine and the rung c
+   reference absorb (the serving kernels' form); upstream's model code expands.
+4. Near ties in greedy argmax: a first divergence inside the rented model's own measured noise (its repeats at
+   temperature 0 part at logprob gaps up to about 4 nats, `tests/glm53/ref/NOISE.md`) is reported with its margin as
+   noise, not as a match.
 
 ## 9. Test plan summary and order of work
 

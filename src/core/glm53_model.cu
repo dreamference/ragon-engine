@@ -8,8 +8,6 @@
 #include "core/glm53/kda.cuh"
 #include "core/glm53/linear.cuh"
 #include "core/glm53/mhc.cuh"
-#include "core/glm53/mla.cuh"
-#include "core/glm53/mlp.cuh"
 #include "core/glm53/moe.cuh"
 
 namespace ragon {
@@ -22,27 +20,13 @@ void check(gpu::Error e, const std::string& what) {
   if (e != gpu::kSuccess) throw std::runtime_error("glm53 model: " + what + ": " + gpu::error_string(e));
 }
 
-k::Nvfp4Linear op(const Glm53Nvfp4& w) { return {w.tiled, w.input_scale, w.scale2, w.N, w.K}; }
-
-k::MoeWeights moe_weights(const Glm53Config& c, const Glm53Experts& x, const std::vector<k::Nvfp4Linear>& ops) {
-  k::MoeWeights w;
-  const int E = c.experts;
-  w.router = x.gate, w.bias = x.bias;
-  w.gate = ops.data(), w.up = ops.data() + E, w.down = ops.data() + 2 * E;
-  w.shared_gate = x.shared_gate, w.shared_up = x.shared_up, w.shared_down = x.shared_down;
-  w.E = E, w.H = c.hidden, w.I = c.moe_intermediate, w.Is = c.moe_intermediate * c.shared_experts;
-  w.topk = c.experts_per_token, w.scale = c.routed_scale, w.limit = c.swiglu_limit;
-  return w;
+// One DSA layer's cache for one session: latents [ctx][512], pooled keys [ctx/4 + 1][128], tail [2][4][128] (BF16).
+size_t dsa_cache_bytes(const Glm53Config& c, int ctx) {
+  return (size_t(ctx) * c.kv_lora_rank + size_t(ctx / c.index_kpool + 1) * c.index_head_dim +
+          size_t(2) * c.index_kpool * c.index_head_dim) * 2;
 }
 
-k::MlaWeights mla_weights(const Glm53Config& c, const Glm53Dsa& d) {
-  k::MlaWeights w;
-  w.q_a = d.q_a, w.q_a_norm = d.q_a_norm, w.q_b = d.q_b, w.kv_a = d.kv_a, w.kv_a_norm = d.kv_a_norm, w.kv_b = d.kv_b;
-  w.o = d.o;
-  w.D = c.hidden, w.Rq = c.q_lora_rank, w.R = c.kv_lora_rank, w.H = c.heads, w.dn = c.qk_nope_dim, w.dv = c.v_head_dim;
-  w.eps = c.eps;
-  return w;
-}
+k::ExpertSet expert_set(const Glm53ExpertSet& e) { return {e.blocks, e.scale2, e.a13, e.a2, e.width}; }
 
 }  // namespace
 
@@ -71,28 +55,29 @@ Glm53Model::Glm53Model(const Glm53Weights& w, int max_chunk, int max_context)
   h2_ = bf(M * D);
   y_ = bf(M * D);
   m_ = bf(M * D);
-  proj_ = bf(M * (5 * kda_w + 2 * c.kda_head_dim + c.kda_heads));
+  proj_ = bf(M * std::max(5 * kda_w + 2 * c.kda_head_dim + c.kda_heads, size_t(c.heads) * c.qk_nope_dim));
   o_ = bf(M * std::max(kda_w, attn_w));
-  const size_t mb = k::MlpScratch::bytes(max_chunk, c.hidden, std::max(c.intermediate, c.moe_intermediate));
-  mlp_scratch_ = alloc(mb);
+  if (max_chunk > k::kMoeMaxRows) throw std::invalid_argument("glm53 model: max_chunk > kMoeMaxRows");
+  const size_t mb = k::moe_scratch_bytes(max_chunk);
+  moe_scratch_ = alloc(mb);
   scratch_bytes_ += mb;
-  for (const Glm53Layer& L : w.layers())
-    if (L.mixer == Glm53Mixer::kDsa && !mla_scratch_) {
-      const size_t b = k::MlaScratch::bytes(max_chunk, max_context, mla_weights(c, L.dsa));
-      mla_scratch_ = alloc(b);
-      scratch_bytes_ += b;
-    }
-  experts_ops_.resize(w.layers().size());
-  for (size_t i = 0; i < w.layers().size(); ++i) {
-    const Glm53Layer& L = w.layers()[i];
-    if (L.mlp != Glm53Mlp::kMoe) continue;
-    for (const auto* v : {&L.moe.gate_proj, &L.moe.up_proj, &L.moe.down_proj})
-      for (const Glm53Nvfp4& e : *v) experts_ops_[i].push_back(op(e));
-    if (!moe_scratch_) {
-      const size_t b = k::MoeScratch::bytes(max_chunk, moe_weights(c, L.moe, experts_ops_[i]));
-      moe_scratch_ = alloc(b);
-      scratch_bytes_ += b;
-    }
+  for (const Glm53Layer& L : w.layers()) {
+    if (L.mixer != Glm53Mixer::kDsa) continue;
+    const size_t H = c.heads, IH = c.index_heads, Id = c.index_head_dim;
+    qa_ = bf(M * c.q_lora_rank);
+    qr_ = bf(M * c.q_lora_rank);
+    kv_ = bf(M * c.kv_lora_rank);
+    ik_ = bf(M * Id);
+    ig_ = bf(M * Id);
+    qi_ = bf(M * IH * Id);
+    wi_ = bf(M * IH);
+    const size_t sel = M * k::kDsaMaxAttend * sizeof(int), sb = k::dsa_select_scratch_bytes(max_context, max_chunk),
+                 ab = k::dsa_scratch_bytes(max_chunk, c.heads);
+    sel_ = static_cast<int*>(alloc(sel));
+    select_scratch_ = alloc(sb);
+    attend_scratch_ = alloc(ab);
+    scratch_bytes_ += sel + sb + ab;
+    break;
   }
 }
 
@@ -115,9 +100,13 @@ Glm53Session Glm53Model::open_session() {
       s.kda_state.push_back(static_cast<float*>(a));
       s.kda_conv.push_back(static_cast<float*>(b));
     } else {
+      const size_t bytes = dsa_cache_bytes(c, max_context_);
       void* a = nullptr;
-      check(gpu::device_alloc(&a, size_t(max_context_) * c.kv_lora_rank * 2), "session latent");
-      s.latent.push_back(static_cast<gpu::bf16*>(a));
+      check(gpu::device_alloc(&a, bytes), "session DSA cache");
+      check(gpu::memset_sync(a, 0, bytes), "session DSA cache");
+      auto* p = static_cast<gpu::bf16*>(a);
+      const size_t latent = size_t(max_context_) * c.kv_lora_rank, pooled = size_t(max_context_ / c.index_kpool + 1) * c.index_head_dim;
+      s.dsa.push_back({p, p + latent, p + latent + pooled});
     }
   }
   return s;
@@ -126,7 +115,7 @@ Glm53Session Glm53Model::open_session() {
 void Glm53Model::close_session(Glm53Session& s) {
   for (float* p : s.kda_state) gpu::device_free(p);
   for (float* p : s.kda_conv) gpu::device_free(p);
-  for (gpu::bf16* p : s.latent) gpu::device_free(p);
+  for (const k::DsaCache& d : s.dsa) gpu::device_free(d.latent);
   s = Glm53Session{};
 }
 
@@ -137,7 +126,7 @@ size_t Glm53Model::session_bytes() const {
     n += L.mixer == Glm53Mixer::kKda
              ? size_t(c.kda_heads) * c.kda_head_dim * c.kda_head_dim * 4 +
                    size_t(3) * (c.conv_kernel - 1) * c.kda_heads * c.kda_head_dim * 4
-             : size_t(max_context_) * c.kv_lora_rank * 2;
+             : dsa_cache_bytes(c, max_context_);
   return n;
 }
 
@@ -167,22 +156,43 @@ void Glm53Model::kda(const Glm53Layer& L, int kda_i, const gpu::bf16* x, int M, 
 
 void Glm53Model::dsa(const Glm53Layer& L, int dsa_i, const gpu::bf16* x, int M, Glm53Session& ses, gpu::Stream s) {
   const Glm53Config& c = w_.config();
-  if (ses.pos + M > std::min(c.dense_dsa_context(), max_context_))
-    throw std::logic_error("glm53 model: past the dense DSA context (the indexer is not built yet)");
-  const auto mw = mla_weights(c, L.dsa);
-  k::mla_dense_layer(x, M, ses.pos, mw, ses.latent[dsa_i], k::MlaScratch::carve(mla_scratch_, max_chunk_, max_context_, mw),
-                     y_, s);
+  if (ses.pos + M > max_context_) throw std::logic_error("glm53 model: past the session's context");
+  const Glm53Dsa& W = L.dsa;
+  const int D = c.hidden, Rq = c.q_lora_rank, H = c.heads, IH = c.index_heads, Id = c.index_head_dim;
+  const k::DsaCache& cache = ses.dsa[dsa_i];
+  k::linear_bf16(x, M, W.q_a, Rq, D, qa_, s);
+  k::rmsnorm(qa_, W.q_a_norm, M, Rq, c.eps, qr_, s);
+  k::linear_bf16(qr_, M, W.q_b, H * c.qk_nope_dim, Rq, proj_, s);
+  k::linear_bf16(x, M, W.kv_a, c.kv_lora_rank, D, kv_, s);
+  k::linear_bf16(x, M, W.wk, Id, D, ik_, s);
+  k::linear_bf16(x, M, W.compress_gate, Id, D, ig_, s);
+  k::dsa_append(cache, ses.pos, M, kv_, W.kv_a_norm, ik_, W.k_norm_w, W.k_norm_b, ig_, W.ape, s);
+  k::linear_bf16(qr_, M, W.wq_b, IH * Id, Rq, qi_, s);
+  k::linear_bf16(x, M, W.weights_proj, IH, D, wi_, s);
+  k::dsa_select(cache, ses.pos, M, qi_, wi_, IH, select_scratch_, sel_, s);
+  k::dsa_attend(proj_, cache, sel_, W.kv_b, M, H, attend_scratch_, o_, s);
+  k::linear_bf16(o_, M, W.o, D, H * c.v_head_dim, y_, s);
 }
 
 void Glm53Model::mlp(const Glm53Layer& L, const gpu::bf16* x, int M, gpu::Stream s) {
-  const Glm53Config& c = w_.config();
+  const k::MoeScratch t = k::moe_scratch(moe_scratch_, max_chunk_);
   if (L.mlp == Glm53Mlp::kMoe) {
-    const auto mw = moe_weights(c, L.moe, experts_ops_.at(&L - w_.layers().data()));
-    k::moe_nvfp4(x, M, mw, k::MoeScratch::carve(moe_scratch_, max_chunk_, mw), m_, s, &experts_, &expert_w_);
+    const Glm53Experts& e = L.moe;
+    k::moe_forward(x, M, {expert_set(e.routed), e.gate, e.bias, e.shared_gu, e.shared_down}, t, m_, s);
+    moe_rows_ = M;
     return;
   }
-  const auto t = k::MlpScratch::carve(mlp_scratch_, M, c.hidden, std::max(c.intermediate, c.moe_intermediate));
-  k::mlp_nvfp4(x, M, op(L.dense[0]), op(L.dense[1]), op(L.dense[2]), t, m_, s, c.swiglu_limit);
+  k::dense_mlp_forward(x, M, expert_set(L.dense), t, m_, s);
+}
+
+void Glm53Model::last_experts(std::vector<int>* experts, std::vector<float>* weights) const {
+  const k::MoeScratch t = k::moe_scratch(moe_scratch_, max_chunk_);
+  const size_t n = size_t(moe_rows_) * k::kTopK;
+  experts->resize(n);
+  weights->resize(n);
+  check(gpu::device_sync(), "sync");
+  check(gpu::memcpy_sync(experts->data(), t.idx, n * sizeof(int), gpu::kD2H), "experts");
+  check(gpu::memcpy_sync(weights->data(), t.w, n * sizeof(float), gpu::kD2H), "expert weights");
 }
 
 int Glm53Model::mixer_index(int i) const {

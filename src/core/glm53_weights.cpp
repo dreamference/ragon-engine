@@ -8,6 +8,7 @@
 #include "backend/runtime.hpp"
 #include "core/model.hpp"
 #include "core/safetensors.hpp"
+#include "core/glm53/moe.cuh"
 
 namespace ragon {
 namespace {
@@ -18,6 +19,10 @@ std::string shape_text(const std::vector<int64_t>& s) {
   std::string t = "[";
   for (size_t i = 0; i < s.size(); ++i) t += (i ? ", " : "") + std::to_string(s[i]);
   return t + "]";
+}
+
+void check(gpu::Error e, const std::string& what) {
+  if (e != gpu::kSuccess) throw std::runtime_error("glm53: " + what + ": " + gpu::error_string(e));
 }
 
 }  // namespace
@@ -87,24 +92,24 @@ Glm53Weights::Glm53Weights(const std::string& dir, const Glm53Config& cfg, const
     }
     const std::string m = p + "mlp.";
     if (L.mlp == Glm53Mlp::kDense) {
-      L.dense[0] = nvfp4(ck, m + "gate_proj", cfg.intermediate, D);
-      L.dense[1] = nvfp4(ck, m + "up_proj", cfg.intermediate, D);
-      L.dense[2] = nvfp4(ck, m + "down_proj", D, cfg.intermediate);
+      L.dense = expert_set(ck, {m}, cfg.intermediate);
     } else {
       Glm53Experts& e = L.moe;
-      const int I = cfg.moe_intermediate;
+      const int I = cfg.moe_intermediate, SI = I * cfg.shared_experts;
       e.gate = bf16(ck, m + "gate.weight", {cfg.experts, D});
       e.bias = f32(ck, m + "gate.e_score_correction_bias", {cfg.experts});
-      for (int j = 0; j < cfg.experts; ++j) {
-        const std::string x = m + "experts." + std::to_string(j) + ".";
-        e.gate_proj.push_back(nvfp4(ck, x + "gate_proj", I, D));
-        e.up_proj.push_back(nvfp4(ck, x + "up_proj", I, D));
-        e.down_proj.push_back(nvfp4(ck, x + "down_proj", D, I));
-      }
-      const int SI = I * cfg.shared_experts;
-      e.shared_gate = bf16(ck, m + "shared_experts.gate_proj.weight", {SI, D});
-      e.shared_up = bf16(ck, m + "shared_experts.up_proj.weight", {SI, D});
-      e.shared_down = bf16(ck, m + "shared_experts.down_proj.weight", {D, SI});
+      std::vector<std::string> experts;
+      for (int j = 0; j < cfg.experts; ++j) experts.push_back(m + "experts." + std::to_string(j) + ".");
+      e.routed = expert_set(ck, experts, I);
+      const std::string sh = m + "shared_experts.";
+      const TensorView& sg = checked(ck, sh + "gate_proj.weight", "BF16", {SI, D});
+      const TensorView& su = checked(ck, sh + "up_proj.weight", "BF16", {SI, D});
+      auto* gu = static_cast<uint8_t*>(up_->alloc(sg.bytes + su.bytes));
+      up_->put(gu, sg);
+      up_->put(gu + sg.bytes, su);
+      bytes_ += sg.bytes + su.bytes;
+      e.shared_gu = reinterpret_cast<const gpu::bf16*>(gu);
+      e.shared_down = bf16(ck, sh + "down_proj.weight", {D, SI});
     }
     layers_.push_back(std::move(L));
   }
@@ -116,12 +121,18 @@ Glm53Weights::~Glm53Weights() {
   for (void* p : allocations_) gpu::device_free(p);
 }
 
-const void* Glm53Weights::put(const Checkpoint& ck, const std::string& name, const char* dtype,
-                              std::initializer_list<int64_t> shape) {
+const TensorView& Glm53Weights::checked(const Checkpoint& ck, const std::string& name, const char* dtype,
+                                       std::initializer_list<int64_t> shape) const {
   const TensorView& t = ck.get(name);
   if (t.dtype != dtype || t.shape != std::vector<int64_t>(shape))
     throw std::runtime_error("glm53: " + name + " is " + t.dtype + " " + shape_text(t.shape) + ", expected " + dtype +
                              " " + shape_text(std::vector<int64_t>(shape)));
+  return t;
+}
+
+const void* Glm53Weights::put(const Checkpoint& ck, const std::string& name, const char* dtype,
+                              std::initializer_list<int64_t> shape) {
+  const TensorView& t = checked(ck, name, dtype, shape);
   void* d = up_->alloc(t.bytes);
   up_->put(d, t);
   bytes_ += t.bytes;
@@ -137,24 +148,58 @@ const float* Glm53Weights::f32(const Checkpoint& ck, const std::string& name, st
   return static_cast<const float*>(put(ck, name, "F32", shape));
 }
 
-Glm53Nvfp4 Glm53Weights::nvfp4(const Checkpoint& ck, const std::string& prefix, int N, int K) {
-  Glm53Nvfp4 w;
-  w.N = N;
-  w.K = K;
-  const TensorView& v = ck.get(prefix + ".weight");
-  const TensorView& sc = ck.get(prefix + ".weight_scale");
-  if (v.dtype != "U8" || v.shape != std::vector<int64_t>{N, K / 2} || sc.dtype != "F8_E4M3" ||
-      sc.shape != std::vector<int64_t>{N, K / 16})
-    throw std::runtime_error("glm53: " + prefix + " is " + v.dtype + " " + shape_text(v.shape) + " / " + sc.dtype +
-                             " " + shape_text(sc.shape) + ", expected U8 " + shape_text({N, K / 2}) +
-                             " / F8_E4M3 " + shape_text({N, K / 16}));
-  w.tiled = upload_tiled(*up_, v, &sc, N, K, &bytes_);
-  for (auto [dst, name] : {std::pair{&w.scale2, ".weight_scale_2"}, std::pair{&w.input_scale, ".input_scale"}}) {
-    const TensorView& t = ck.get(prefix + name);
-    if (t.dtype != "F32" || t.bytes != 4) throw std::runtime_error("glm53: " + prefix + name + " is not an F32 scalar");
-    t.read(0, 4, dst);
+// Rule: the kernels take ONE activation scale per set for the gate/up products and one for the down product (x is
+// quantized once per token for all its experts); the checkpoint was calibrated that way (one gate_up and one down
+// input quantizer per MoE layer), and the load refuses a checkpoint that is not, instead of using a wrong scale.
+Glm53ExpertSet Glm53Weights::expert_set(const Checkpoint& ck, const std::vector<std::string>& prefixes, int width) {
+  namespace k = kernels::glm53;
+  const int D = cfg_.hidden, n = static_cast<int>(prefixes.size());
+  const int shape[3][2] = {{width, D}, {width, D}, {D, width}};
+  const char* proj[3] = {"gate_proj", "up_proj", "down_proj"};
+  std::vector<const uint8_t*> blocks(n);
+  std::vector<float> scale2(size_t(n) * 3);
+  float input[3] = {0.f, 0.f, 0.f};
+  for (int e = 0; e < n; ++e) {
+    size_t off = 0;
+    auto* block = static_cast<uint8_t*>(up_->alloc(2 * k::expert_tiled_bytes(width, D) + k::expert_tiled_bytes(D, width)));
+    blocks[e] = block;
+    for (int j = 0; j < 3; ++j) {
+      const int N = shape[j][0], K = shape[j][1];
+      const std::string x = prefixes[e] + proj[j];
+      const TensorView& v = checked(ck, x + ".weight", "U8", {N, K / 2});
+      const TensorView& sc = checked(ck, x + ".weight_scale", "F8_E4M3", {N, K / 16});
+      uint8_t* dv = up_->scratch(0, v.bytes);
+      up_->put(dv, v);
+      uint8_t* ds = up_->scratch(1, sc.bytes);
+      up_->put(ds, sc);
+      k::retile_expert_nvfp4(dv, ds, block + off, N, K, up_->stream());
+      check(gpu::last_error(), "retile " + x);
+      off += k::expert_tiled_bytes(N, K);
+      float s2 = 0.f, in = 0.f;
+      for (auto [dst, name] : {std::pair{&s2, ".weight_scale_2"}, std::pair{&in, ".input_scale"}}) {
+        const TensorView& t = ck.get(x + name);
+        if (t.dtype != "F32" || t.bytes != 4) throw std::runtime_error("glm53: " + x + name + " is not an F32 scalar");
+        t.read(0, 4, dst);
+      }
+      scale2[size_t(e) * 3 + j] = s2;
+      if (e == 0 && j != 1) input[j] = in;
+      if (in != input[j == 1 ? 0 : j])
+        throw std::runtime_error("glm53: " + x + ".input_scale differs from the set's (one per set expected)");
+    }
+    bytes_ += off;
   }
-  return w;
+  Glm53ExpertSet set;
+  auto* table = static_cast<const uint8_t**>(up_->alloc(n * sizeof(void*)));
+  up_->put(table, blocks.data(), n * sizeof(void*));
+  auto* s2 = static_cast<float*>(up_->alloc(scale2.size() * 4));
+  up_->put(s2, scale2.data(), scale2.size() * 4);
+  set.blocks = table;
+  set.scale2 = s2;
+  set.a13 = input[0];
+  set.a2 = input[2];
+  set.n = n;
+  set.width = width;
+  return set;
 }
 
 }  // namespace ragon

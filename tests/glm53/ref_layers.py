@@ -180,7 +180,9 @@ def indexer_select(x, q_resid, W, n_heads, topk, pool=4):
     for gidx in range(G):
         z = gi[gidx * pool:(gidx + 1) * pool] + W["ape"]
         a = np.exp(z - z.max(0)) / np.exp(z - z.max(0)).sum(0)
-        keys[gidx] = bf16((bf16(a) * ki[gidx * pool:(gidx + 1) * pool]).sum(0))
+        # Every product rounded to BF16, then summed in F32 and rounded once: upstream's (weights * keys).sum() is a
+        # BF16 tensor product (checked against upstream torch: 100 % bit-exact, against 68 % without the rounding).
+        keys[gidx] = bf16(bf16(bf16(a) * ki[gidx * pool:(gidx + 1) * pool]).sum(0))
     w = bf16(x @ W["weights_proj"].T) * n_heads ** -0.5
     hd = qi.shape[-1]
     sel = []
@@ -197,24 +199,27 @@ def indexer_select(x, q_resid, W, n_heads, topk, pool=4):
 
 
 def mla_layer(x, W, heads, dn, dv, sel=None):
-    """Dense causal NoPE MLA (sel None) or over the indexer's selection. Returns (out, latent cache)."""
+    """NoPE MLA, dense causal (sel None) or over the indexer's selection, in the absorbed form the serving kernels run
+    (the rented model's; ruling 6): the query is taken into the latent space through kv_b's key rows, attends over the
+    cached latents, and the result is expanded through kv_b's value rows. Rounding points: q_abs = bf16(q . kv_b_k);
+    scores and softmax in F32 (not upstream's eager BF16 scores, whose one-ulp flips, 0.125 at a score of 16, move a
+    peaked softmax by percents); P rounded to BF16; o_lat = bf16(sum_j p_j c_j); out = bf16(o_lat . kv_b_v). Upstream's
+    model code expands every cached token instead: the same math with other roundings (on the real-size synthetic
+    checkpoint 72 % of the outputs within 1 ulp of it, relative L2 4e-3). Returns (out, latent cache, q_resid)."""
     T = x.shape[0]
     q_resid = bf16(bf16(rmsnorm(bf16(x @ W["q_a"].T))) * W["q_a_norm"])  # upstream rounds twice
     q = bf16(q_resid @ W["q_b"].T).reshape(T, heads, dn)
     c = bf16(bf16(rmsnorm(bf16(x @ W["kv_a"].T))) * W["kv_a_norm"])  # [T, R]: the per-token cache
-    kv = bf16(c @ W["kv_b"].T).reshape(T, heads, dn + dv)
-    kn, vv = kv[..., :dn], kv[..., dn:]
+    kvb = W["kv_b"].reshape(heads, dn + dv, c.shape[1])
+    q_abs = bf16(np.einsum("thd,hdr->thr", q, kvb[:, :dn]))
     out = np.zeros((T, heads, dv))
     for t in range(T):
         idx = list(range(t + 1)) if sel is None else sel[t]
-        # Scores and softmax in F32, P rounded to BF16 for the product with V: the serving kernels' form (the
-        # rented model's; ruling 6), not upstream torch's eager BF16 scores, whose one-ulp flips (0.125 at a score
-        # of 16) move a peaked softmax by percents.
-        s = np.einsum("hd,jhd->hj", q[t], kn[idx]) * dn ** -0.5
+        s = (q_abs[t] @ c[idx].T) * dn ** -0.5
         p = np.exp(s - s.max(-1, keepdims=True))
         p = bf16(p / p.sum(-1, keepdims=True))
-        out[t] = np.einsum("hj,jhd->hd", p, vv[idx])
-    return bf16(bf16(out.reshape(T, -1)) @ W["o_proj"].T), c, q_resid
+        out[t] = bf16(np.einsum("hr,hvr->hv", bf16(p @ c[idx]), kvb[:, dn:]))
+    return bf16(out.reshape(T, -1) @ W["o_proj"].T), c, q_resid
 
 
 # ---- MoE ---------------------------------------------------------------------------------------------------------

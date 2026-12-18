@@ -366,7 +366,7 @@ add_test(NAME kernels COMMAND ragon-kernel-tests)
 
 # GLM-5.3-Flash layer kernels, one file per kind (src/core/glm53/<kind>.cu with tests/glm53_<kind>_tests.cu), each
 # checked against the fixtures tests/glm53/fixtures.py writes into the build directory (docs/glm53-advisor-seq.md).
-set(GLM53_KINDS mhc linear kda mlp moe mla dsa)
+set(GLM53_KINDS mhc linear kda moe dsa)
 add_test(NAME glm53_fixtures COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53/fixtures.py
          ${CMAKE_CURRENT_BINARY_DIR}/glm53_fixtures)
 set_tests_properties(glm53_fixtures PROPERTIES FIXTURES_SETUP glm53_fixtures)

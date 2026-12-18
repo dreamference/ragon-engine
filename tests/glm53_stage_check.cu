@@ -122,7 +122,7 @@ int main(int argc, char** argv) {
   auto* fr = alloc<gpu::bf16>(SN);  // free-running streams
   auto* blk = alloc<gpu::bf16>(size_t(M) * D);  // a block's input from the reference
   bool ok = true;
-  const char* dump = std::getenv("RAGON_GLM53_DUMP");  // a directory: per-KDA-layer projections and output
+  const char* dump = std::getenv("RAGON_GLM53_DUMP");  // a directory: per-layer mixer internals (audit_*.py)
   if (first == 0) {
     int* tok = upload(tokens);
     model.embed(tok, M, fr, nullptr);
@@ -163,7 +163,7 @@ int main(int argc, char** argv) {
     if (dump && w.layers()[i].mixer == ragon::Glm53Mixer::kKda) {  // diagnosis: the KDA projections and output
       const int C = cfg.kda_heads * cfg.kda_head_dim;
       const size_t np = size_t(M) * (5 * C + 2 * cfg.kda_head_dim + cfg.kda_heads), no = size_t(M) * C;
-      const auto pr = u16(model.taps().kda_proj, np), o = u16(model.taps().kda_out, no);
+      const auto pr = u16(model.taps().proj, np), o = u16(model.taps().core, no);
       std::ofstream(std::string(dump) + "/kda_" + std::to_string(L) + ".bin", std::ios::binary)
           .write(reinterpret_cast<const char*>(pr.data()), np * 2)
           .write(reinterpret_cast<const char*>(o.data()), no * 2);
@@ -174,13 +174,25 @@ int main(int argc, char** argv) {
       std::ofstream(std::string(dump) + "/kda_" + std::to_string(L) + ".state", std::ios::binary)
           .write(reinterpret_cast<const char*>(st.data()), ns * 4);
     }
+    if (dump && w.layers()[i].mixer == ragon::Glm53Mixer::kDsa) {  // diagnosis: q, q_abs, o_lat, core, attn, latents
+      const size_t nq = size_t(M) * cfg.heads * cfg.qk_nope_dim, nl = size_t(M) * cfg.heads * cfg.kv_lora_rank;
+      int slot = 0;  // this layer's DSA slot in the session
+      for (int j = 0; j < i; ++j) slot += w.layers()[j].mixer == ragon::Glm53Mixer::kDsa;
+      const auto t = model.taps();
+      std::ofstream f(std::string(dump) + "/dsa_" + std::to_string(L) + ".bin", std::ios::binary);
+      for (const auto& v : {u16(t.proj, nq), u16(t.lat, 2 * nl), u16(t.core, nq), u16(t.attn, n),
+                            u16(iso.dsa[slot].latent, size_t(M) * cfg.kv_lora_rank)})
+        f.write(reinterpret_cast<const char*>(v.data()), v.size() * 2);
+    }
     h2d(blk, need(r, "mlp_in").raw.data(), n * 2);
     model.mlp_from(i, blk, M, nullptr);
     if (const char* e = sync_error()) { std::printf("CUDA error at layer %d: %s\nFAIL\n", L, e); return 1; }
     ok &= judge("mlp", u16(model.taps().mlp, n), need(r, "mlp").f32(), Rule::kBlock);
     if (r.count("experts")) {
       const auto want = need(r, "experts").i32();
-      const auto& got = model.last_experts();
+      std::vector<int> got;
+      std::vector<float> got_w;
+      model.last_experts(&got, &got_w);
       const int k = static_cast<int>(want.size()) / M;
       int same = 0;
       for (int t = 0; t < M; ++t) {
