@@ -195,8 +195,10 @@ Rung c's CPU reference reuses the rung b numpy functions on real weights (dequan
 the cosine rule above it judges each block on the reference's own input (the mixer on `attn_in`, the MLP or MoE on
 `mlp_in`, the head on the final streams), because a chained tap measures the model's conditioning as much as the
 kernels: on the synthetic checkpoint (`tests/glm53/synth_ckpt.py`, which rehearses the run end to end) the reference
-itself moves its MLP output by 6e-2 relative L2 when ten of 26,624 input elements move by one ulp (the A4 quantiser
-re-picks a block's scale). The free-running run is reported, never judged.
+itself moves its MLP output by 6e-2 relative L2 when ten of 26,624 input elements move by one ulp, and its KDA output
+by 3e-3 (random weights; how much of that the A4 quantisers add and how much the random layers do is not separated).
+Every KDA deviation is traced with `tests/glm53/audit_kda.py`: on the synthetic run all came from BF16 midpoint
+seeds (projection outputs, a conv output), the kernel's F32 state otherwise within 1.2e-7 relative. The free-running run is reported, never judged.
 
 ## 8. Known divergence sources against the rented model (to measure, not assume)
 

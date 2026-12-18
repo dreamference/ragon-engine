@@ -45,8 +45,8 @@ def build(c, rng):
         t[name + ".weight"], t[name + ".weight_scale"] = p, s
         t[name + ".weight_scale_2"] = np.array(s2, dtype=np.float32)
         # Calibrated as the real checkpoint's are (amax / (6 * 448)): normed inputs reach about 8, the down
-        # projection's silu(g) * u about 64. A scale far below the amax saturates the FP8 block scales and
-        # makes the layer chaotic (a 1-ulp input change moved the reference's MLP output by 6e-2).
+        # projection's silu(g) * u about 64. (Raising the down scale from 8 to 64 did not change how far a one-ulp
+        # input change moves the reference's MLP output, 6e-2: the random layers are chaotic either way.)
         amax = 64.0 if name.endswith("down_proj") else 8.0
         t[name + ".input_scale"] = np.array(amax / (6 * 448), dtype=np.float32)
 

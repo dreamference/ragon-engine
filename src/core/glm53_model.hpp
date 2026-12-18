@@ -24,6 +24,9 @@ struct Glm53Session {
 // What one layer leaves for a comparison (tests/glm53/ref_real.py's names), each [M][4096] BF16.
 struct Glm53Taps {
   const gpu::bf16 *attn_in, *attn, *mlp_in, *mlp;
+  // KDA layers only: the projections [q, k, v, f, gate: M x H*K each][f_a, g_a: M x K each][b: M x H] and the
+  // gated-norm output before o_proj [M][H*K].
+  const gpu::bf16 *kda_proj, *kda_out;
 };
 
 class Glm53Model {
@@ -53,7 +56,7 @@ class Glm53Model {
   void mixer_from(int i, const gpu::bf16* x, int M, Glm53Session& session, gpu::Stream s);
   void mlp_from(int i, const gpu::bf16* x, int M, gpu::Stream s);
   // The last layer()'s taps (valid until the next call).
-  Glm53Taps taps() const { return {h_, y_, h2_, m_}; }
+  Glm53Taps taps() const { return {h_, y_, h2_, m_, proj_, o_}; }
   // The last MoE layer's choices [M][experts_per_token] and weights (host copies).
   const std::vector<int>& last_experts() const { return experts_; }
   const std::vector<float>& last_expert_weights() const { return expert_w_; }

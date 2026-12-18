@@ -4,8 +4,8 @@
 //   each layer twice: teacher-forced (fed the reference's input streams, judged by the rule below) and free-running
 //   (fed its own previous layer, reported, not judged). Prints the memory the stage holds.
 // Pass rule (fixed before the first run on real weights; amended 2026-12-18 before that run, after the synthetic
-// rehearsal showed the reference itself moving 6e-2 under one-ulp input noise through the A4 quantizers, so a chained
-// tap judges the model's conditioning, not the kernels). Each block is judged on the reference's own input:
+// rehearsal showed the reference itself moving 6e-2 under one-ulp input noise, so a chained tap judges the model's
+// conditioning, not the kernels). KDA deviations are traced to their seeds with tests/glm53/audit_kda.py. Each block is judged on the reference's own input:
 //   - attn_in (the layer's mhc + norm, teacher-forced): every element within 2 BF16 ulp, at least 95 % bit-exact;
 //   - attn (the mixer fed the reference's attn_in, its own session) and mlp (the MLP / MoE fed the reference's
 //     mlp_in): at least 99 % within one ulp and relative L2 error at most 5e-3 (KDA midpoint flips and MLA P
@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <string>
 
@@ -121,6 +122,7 @@ int main(int argc, char** argv) {
   auto* fr = alloc<gpu::bf16>(SN);  // free-running streams
   auto* blk = alloc<gpu::bf16>(size_t(M) * D);  // a block's input from the reference
   bool ok = true;
+  const char* dump = std::getenv("RAGON_GLM53_DUMP");  // a directory: per-KDA-layer projections and output
   if (first == 0) {
     int* tok = upload(tokens);
     model.embed(tok, M, fr, nullptr);
@@ -158,6 +160,20 @@ int main(int argc, char** argv) {
     model.mixer_from(i, blk, M, iso, nullptr);
     if (const char* e = sync_error()) { std::printf("CUDA error at layer %d: %s\nFAIL\n", L, e); return 1; }
     ok &= judge("attn", u16(model.taps().attn, n), need(r, "attn").f32(), Rule::kBlock);
+    if (dump && w.layers()[i].mixer == ragon::Glm53Mixer::kKda) {  // diagnosis: the KDA projections and output
+      const int C = cfg.kda_heads * cfg.kda_head_dim;
+      const size_t np = size_t(M) * (5 * C + 2 * cfg.kda_head_dim + cfg.kda_heads), no = size_t(M) * C;
+      const auto pr = u16(model.taps().kda_proj, np), o = u16(model.taps().kda_out, no);
+      std::ofstream(std::string(dump) + "/kda_" + std::to_string(L) + ".bin", std::ios::binary)
+          .write(reinterpret_cast<const char*>(pr.data()), np * 2)
+          .write(reinterpret_cast<const char*>(o.data()), no * 2);
+      int slot = 0;  // this layer's KDA slot in the session
+      for (int j = 0; j < i; ++j) slot += w.layers()[j].mixer == ragon::Glm53Mixer::kKda;
+      const size_t ns = size_t(cfg.kda_heads) * cfg.kda_head_dim * cfg.kda_head_dim;
+      const auto st = download(iso.kda_state[slot], ns);
+      std::ofstream(std::string(dump) + "/kda_" + std::to_string(L) + ".state", std::ios::binary)
+          .write(reinterpret_cast<const char*>(st.data()), ns * 4);
+    }
     h2d(blk, need(r, "mlp_in").raw.data(), n * 2);
     model.mlp_from(i, blk, M, nullptr);
     if (const char* e = sync_error()) { std::printf("CUDA error at layer %d: %s\nFAIL\n", L, e); return 1; }
