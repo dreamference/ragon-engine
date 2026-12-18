@@ -190,7 +190,13 @@ boxes must be free of other model servers (each showed ~90 GB in use by other wo
 | e. Two stages, two boxes | the same through the stage link | yes, both boxes | identical tokens and logits to rung d, 20 prompts |
 | f. Text vs rented model | greedy, 20 fixed public prompts, 128 new tokens, chat template, thinking off | yes | report agreement per token position; first divergence explained (top-2 margin, FP8 KV, A4 activations), never waved through |
 
-Rung c's CPU reference reuses the rung b numpy functions on real weights (dequantised NVFP4), one layer at a time.
+Rung c's CPU reference reuses the rung b numpy functions on real weights (dequantised NVFP4), one layer at a time
+(`tests/glm53/ref_real.py`), and `ragon-glm53-stage-check CKPT REF FIRST LAST` compares one stage against it. Besides
+the cosine rule above it judges each block on the reference's own input (the mixer on `attn_in`, the MLP or MoE on
+`mlp_in`, the head on the final streams), because a chained tap measures the model's conditioning as much as the
+kernels: on the synthetic checkpoint (`tests/glm53/synth_ckpt.py`, which rehearses the run end to end) the reference
+itself moves its MLP output by 6e-2 relative L2 when ten of 26,624 input elements move by one ulp (the A4 quantiser
+re-picks a block's scale). The free-running run is reported, never judged.
 
 ## 8. Known divergence sources against the rented model (to measure, not assume)
 

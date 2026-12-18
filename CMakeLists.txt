@@ -299,6 +299,9 @@ add_library(ragon_core STATIC
   src/core/lora_kernels.cu
   src/core/kv_pool.cpp
   src/core/vision.cu
+  src/core/glm53_config.cpp
+  src/core/glm53_weights.cpp
+  src/core/glm53_model.cu
 )
 target_include_directories(ragon_core PUBLIC src)
 target_link_libraries(ragon_core PUBLIC CUDA::cudart CUDA::cuda_driver CUDA::nvtx3 nlohmann_json::nlohmann_json)
@@ -375,6 +378,10 @@ foreach(k ${GLM53_KINDS})
   add_test(NAME glm53_${k} COMMAND ragon-glm53-${k}-tests ${CMAKE_CURRENT_BINARY_DIR}/glm53_fixtures)
   set_tests_properties(glm53_${k} PROPERTIES FIXTURES_REQUIRED glm53_fixtures)
 endforeach()
+# Rung c: a stage of the real checkpoint against tests/glm53/ref_real.py's dumps (needs both; not a ctest).
+add_executable(ragon-glm53-stage-check tests/glm53_stage_check.cu)
+target_include_directories(ragon-glm53-stage-check PRIVATE tests)
+target_link_libraries(ragon-glm53-stage-check PRIVATE ragon_core)
 add_executable(ragon-tree-tests tests/tree_tests.cu)
 target_link_libraries(ragon-tree-tests PRIVATE ragon_core)
 add_test(NAME tree COMMAND ragon-tree-tests)

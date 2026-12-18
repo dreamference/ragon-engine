@@ -1,0 +1,215 @@
+// Rung c: one stage of the real checkpoint against tests/glm53/ref_real.py's per-layer dumps of the same prompt.
+// Usage: ragon-glm53-stage-check CKPT_DIR REF_DIR FIRST LAST
+//   loads layers FIRST..LAST (plus the embedding when FIRST is 0), reads the prompt's tokens from REF_DIR, and runs
+//   each layer twice: teacher-forced (fed the reference's input streams, judged by the rule below) and free-running
+//   (fed its own previous layer, reported, not judged). Prints the memory the stage holds.
+// Pass rule (fixed before the first run on real weights; amended 2026-12-18 before that run, after the synthetic
+// rehearsal showed the reference itself moving 6e-2 under one-ulp input noise through the A4 quantizers, so a chained
+// tap judges the model's conditioning, not the kernels). Each block is judged on the reference's own input:
+//   - attn_in (the layer's mhc + norm, teacher-forced): every element within 2 BF16 ulp, at least 95 % bit-exact;
+//   - attn (the mixer fed the reference's attn_in, its own session) and mlp (the MLP / MoE fed the reference's
+//     mlp_in): at least 99 % within one ulp and relative L2 error at most 5e-3 (KDA midpoint flips and MLA P
+//     rounding flips, bounded in their unit tests, propagate);
+//   - MoE layers, on the reference's mlp_in: the same expert set for at least 99 % of the tokens;
+//   - the embedding: as attn_in; the head (last stage), fed the reference's final streams: the same argmax for
+//     every token, logits relative L2 error at most 1e-2.
+//   - the design's rung c rule (docs/glm53-advisor-seq.md section 7): the teacher-forced layer's output streams with
+//     cosine similarity at least 0.9999 against the reference.
+// Reported, not judged: the other chained taps (attn, mlp_in, mlp) and the free-running run.
+#include "glm53/check.hpp"
+
+#include <chrono>
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <fstream>
+#include <string>
+
+#include "core/glm53_config.hpp"
+#include "core/glm53_model.hpp"
+#include "core/glm53_weights.hpp"
+
+using namespace ragon::test;
+namespace gpu = ragon::gpu;
+using ragon::Glm53Config;
+using ragon::Glm53Model;
+using ragon::Glm53Session;
+using ragon::Glm53Stage;
+using ragon::Glm53Taps;
+using ragon::Glm53Weights;
+
+namespace {
+
+std::vector<uint16_t> u16(const void* d, size_t n) {
+  std::vector<uint16_t> h(n);
+  d2h(h.data(), d, n * 2);
+  return h;
+}
+
+double mem_available_gb() {
+  std::ifstream f("/proc/meminfo");
+  std::string line;
+  while (std::getline(f, line))
+    if (line.rfind("MemAvailable:", 0) == 0) return std::stod(line.substr(13)) / 1048576.0;  // kB
+  return -1;
+}
+
+enum class Rule { kTight, kBlock, kCosine, kReport };
+
+// One tap against the reference. The ulp is the reference element's, floored at 1e-3 of the tap's RMS so values
+// that cancel to near zero do not print 1e30 ulp. Prints one line (and the worst element); returns pass.
+bool judge(const std::string& what, const std::vector<uint16_t>& got, const std::vector<float>& want, Rule rule) {
+  double w2 = 0;
+  for (float w : want) w2 += double(w) * w;
+  const double n = double(want.size()), floor = 1e-3 * std::sqrt(w2 / std::max(n, 1.0));
+  size_t exact = 0, one = 0, worst = 0;
+  double maxu = 0, e2 = 0, gw = 0, g2 = 0;
+  for (size_t i = 0; i < want.size(); ++i) {
+    const float g = bf16_to_f(got[i]), w = want[i];
+    const double ulp = std::ldexp(1.0, std::ilogb(std::fmax(std::fabs(w), std::fmax(floor, 1e-30))) - 7);
+    const double u = std::fabs(double(g) - w) / ulp;
+    exact += g == w;
+    one += u <= 1.0;
+    if (u > maxu) maxu = u, worst = i;
+    e2 += (double(g) - w) * (double(g) - w);
+    gw += double(g) * w;
+    g2 += double(g) * g;
+  }
+  const double cosine = gw / std::sqrt(std::max(g2 * w2, 1e-300));
+  const double rel = std::sqrt(e2 / std::max(w2, 1e-300));
+  const bool ok = rule == Rule::kTight   ? maxu <= 2.0 && exact >= 0.95 * n
+                  : rule == Rule::kBlock  ? rel <= 5e-3 && one >= 0.99 * n
+                  : rule == Rule::kCosine ? cosine >= 0.9999
+                                         : true;
+  std::printf("  %-22s exact %.4f  <=1ulp %.4f  max %.1f ulp  relL2 %.2e  cos %.7f  %s", what.c_str(), exact / n,
+              one / n, maxu, rel, cosine, rule == Rule::kReport ? "(reported)" : ok ? "ok" : "FAIL");
+  if (maxu > 1.0) std::printf("  worst [%zu] %.6g vs %.6g", worst, bf16_to_f(got[worst]), want[worst]);
+  std::printf("\n");
+  return ok;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  if (argc < 5) { std::fprintf(stderr, "usage: %s CKPT_DIR REF_DIR FIRST LAST\n", argv[0]); return 2; }
+  const std::string ckpt = argv[1], ref = argv[2];
+  const int first = std::stoi(argv[3]), last = std::stoi(argv[4]);
+  const Glm53Config cfg = Glm53Config::from_file(ckpt + "/config.json");
+  Glm53Stage st;
+  st.index = first == 0 ? 0 : 1;
+  st.layer_begin = first;
+  st.layer_end = last + 1;
+  st.embed = first == 0;
+  st.head = last == cfg.layers - 1;
+  const G53 r0 = read_g53(ref + "/layer_" + std::to_string(first) + ".g53");
+  const std::vector<int32_t> tokens = need(r0, "tokens").i32();
+  const int M = static_cast<int>(tokens.size()), D = cfg.hidden;
+  const size_t SN = size_t(M) * 4 * D;
+
+  const double avail0 = mem_available_gb();
+  const auto t0 = std::chrono::steady_clock::now();
+  Glm53Weights w(ckpt, cfg, st);
+  const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  Glm53Model model(w, M, 4096);
+  Glm53Session forced = model.open_session(), iso = model.open_session(), free_run = model.open_session();
+  std::printf("stage layers %d-%d: weights %.2f GB (load %.0f s), scratch %.2f GB, session %.3f GB x 3; "
+              "MemAvailable %.1f -> %.1f GB\n",
+              first, last, w.device_bytes() / 1e9, load_s, model.scratch_bytes() / 1e9, model.session_bytes() / 1e9,
+              avail0, mem_available_gb());
+
+  auto* tf = alloc<gpu::bf16>(SN);  // teacher-forced streams
+  auto* fr = alloc<gpu::bf16>(SN);  // free-running streams
+  auto* blk = alloc<gpu::bf16>(size_t(M) * D);  // a block's input from the reference
+  bool ok = true;
+  if (first == 0) {
+    int* tok = upload(tokens);
+    model.embed(tok, M, fr, nullptr);
+    if (const char* e = sync_error()) { std::printf("CUDA error: %s\nFAIL\n", e); return 1; }
+    const G53 e = read_g53(ref + "/embed.g53");
+    ok &= judge("embed streams", u16(fr, SN), need(e, "streams").f32(), Rule::kTight);
+  } else {
+    const G53 p = read_g53(ref + "/layer_" + std::to_string(first - 1) + ".g53");
+    h2d(fr, need(p, "streams").raw.data(), SN * 2);
+  }
+  for (int L = first; L <= last; ++L) {
+    const G53 r = read_g53(ref + "/layer_" + std::to_string(L) + ".g53");
+    const int i = L - first;
+    // Teacher-forced input: the reference's streams before this layer (the embedding for layer 0).
+    if (L == 0) h2d(tf, need(read_g53(ref + "/embed.g53"), "streams").raw.data(), SN * 2);
+    else if (L == first) d2d(tf, fr, SN * 2);
+    else h2d(tf, need(read_g53(ref + "/layer_" + std::to_string(L - 1) + ".g53"), "streams").raw.data(), SN * 2);
+    const auto t1 = std::chrono::steady_clock::now();
+    model.layer(i, tf, M, forced, nullptr);
+    if (const char* e = sync_error()) { std::printf("CUDA error at layer %d: %s\nFAIL\n", L, e); return 1; }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
+    std::printf("layer %d (%s, %s) %.1f ms\n", L, w.layers()[i].mixer == ragon::Glm53Mixer::kKda ? "KDA" : "DSA",
+                w.layers()[i].mlp == ragon::Glm53Mlp::kDense ? "dense" : "MoE", ms);
+    const size_t n = size_t(M) * D;
+    {
+      const Glm53Taps t = model.taps();
+      ok &= judge("attn_in", u16(t.attn_in, n), need(r, "attn_in").f32(), Rule::kTight);
+      judge("attn (chained)", u16(t.attn, n), need(r, "attn").f32(), Rule::kReport);
+      judge("mlp_in (chained)", u16(t.mlp_in, n), need(r, "mlp_in").f32(), Rule::kReport);
+      judge("mlp (chained)", u16(t.mlp, n), need(r, "mlp").f32(), Rule::kReport);
+      ok &= judge("streams (chained)", u16(tf, SN), need(r, "streams").f32(), Rule::kCosine);
+    }
+    // Each block on the reference's own input.
+    h2d(blk, need(r, "attn_in").raw.data(), n * 2);
+    model.mixer_from(i, blk, M, iso, nullptr);
+    if (const char* e = sync_error()) { std::printf("CUDA error at layer %d: %s\nFAIL\n", L, e); return 1; }
+    ok &= judge("attn", u16(model.taps().attn, n), need(r, "attn").f32(), Rule::kBlock);
+    h2d(blk, need(r, "mlp_in").raw.data(), n * 2);
+    model.mlp_from(i, blk, M, nullptr);
+    if (const char* e = sync_error()) { std::printf("CUDA error at layer %d: %s\nFAIL\n", L, e); return 1; }
+    ok &= judge("mlp", u16(model.taps().mlp, n), need(r, "mlp").f32(), Rule::kBlock);
+    if (r.count("experts")) {
+      const auto want = need(r, "experts").i32();
+      const auto& got = model.last_experts();
+      const int k = static_cast<int>(want.size()) / M;
+      int same = 0;
+      for (int t = 0; t < M; ++t) {
+        std::vector<int> a(got.begin() + t * k, got.begin() + (t + 1) * k), b(want.begin() + t * k, want.begin() + (t + 1) * k);
+        std::sort(a.begin(), a.end());
+        std::sort(b.begin(), b.end());
+        if (a == b) { ++same; continue; }
+        std::printf("    token %d experts differ:", t);
+        for (int e : a) std::printf(" %d", e);
+        std::printf(" vs");
+        for (int e : b) std::printf(" %d", e);
+        std::printf("\n");
+      }
+      const bool eok = same >= 0.99 * M;
+      std::printf("  %-22s %d/%d tokens the same set %s\n", "experts", same, M, eok ? "ok" : "FAIL");
+      ok &= eok;
+    }
+    model.layer(i, fr, M, free_run, nullptr);
+    if (const char* e = sync_error()) { std::printf("CUDA error at layer %d: %s\nFAIL\n", L, e); return 1; }
+    judge("streams free-running", u16(fr, SN), need(r, "streams").f32(), Rule::kReport);
+  }
+  if (st.head) {
+    const G53 hd = read_g53(ref + "/head.g53");
+    h2d(tf, need(read_g53(ref + "/layer_" + std::to_string(last) + ".g53"), "streams").raw.data(), SN * 2);
+    float* logits = alloc<float>(size_t(M) * cfg.vocab);
+    model.head(tf, M, logits, nullptr);
+    if (const char* e = sync_error()) { std::printf("CUDA error in head: %s\nFAIL\n", e); return 1; }
+    const auto got = download(logits, size_t(M) * cfg.vocab);
+    const auto want = need(hd, "logits").f32();
+    const auto am = need(hd, "argmax").i32();
+    double e2 = 0, w2 = 0;
+    int same = 0;
+    for (int t = 0; t < M; ++t) {
+      const auto* row = got.data() + size_t(t) * cfg.vocab;
+      same += int(std::max_element(row, row + cfg.vocab) - row) == am[t];
+    }
+    for (size_t i = 0; i < want.size(); ++i) e2 += (got[i] - want[i]) * double(got[i] - want[i]), w2 += double(want[i]) * want[i];
+    const double rel = std::sqrt(e2 / w2);
+    const bool hok = same == M && rel <= 1e-2;
+    std::printf("head: argmax %d/%d the same, logits relative L2 %.2e %s\n", same, M, rel, hok ? "ok" : "FAIL");
+    ok &= hok;
+  }
+  model.close_session(forced);
+  model.close_session(iso);
+  model.close_session(free_run);
+  std::printf("%s\n", ok ? "ok" : "FAIL");
+  return ok ? 0 : 1;
+}
