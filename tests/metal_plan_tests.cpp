@@ -431,6 +431,10 @@ int main() {
     const auto ng8 = gpu_plan(0, false, true);
     check(ng8.refuse && std::string(ng8.refuse).find("simdgroup 8x8") != std::string::npos,
           "a different simdgroup 8x8 map is refused, naming that map");
+    using ragon::metal::gpu_path_name;
+    check(std::string(gpu_path_name(m5)) == "fast" && std::string(gpu_path_name(m2)) == "fallback" &&
+              std::string(gpu_path_name(l0)) == "fallback" && std::string(gpu_path_name(unk)) == "refused",
+          "the reported path: fast with gemv_tc, fallback without it, refused for an unknown layout");
   }
 
   if (failures) return 1;
