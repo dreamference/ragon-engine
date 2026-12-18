@@ -251,7 +251,8 @@ add_test(NAME glm53_config COMMAND ragon-glm53-config-tests ${CMAKE_CURRENT_SOUR
 # The advisor engine's stage link (docs/stage-link.md): host only, always encrypted, so built where OpenSSL 3 is found.
 find_package(OpenSSL 3)
 if(OpenSSL_FOUND)
-  add_library(ragon_link STATIC src/link/frame.cpp src/link/secure.cpp src/link/link.cpp src/link/standin.cpp)
+  add_library(ragon_link STATIC src/link/frame.cpp src/link/secure.cpp src/link/link.cpp src/link/standin.cpp
+                            src/link/check.cpp)
   target_include_directories(ragon_link PUBLIC src)
   target_link_libraries(ragon_link PUBLIC OpenSSL::SSL OpenSSL::Crypto nlohmann_json::nlohmann_json Threads::Threads)
   add_executable(ragon-link-tests tests/link_tests.cpp)

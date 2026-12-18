@@ -3,7 +3,7 @@
 // drafts, against one process computing alone; faults injected into the encrypted byte stream by a proxy (a flipped
 // byte, dropped bytes, swapped segments, a stall, a cut connection): a conversation ends with the right tokens or a
 // clean error, never a wrong token, and the pair reconnects by itself; two conversations filling each other's gaps;
-// back-pressure per conversation; a decode row overtaking a prefill chunk on a slow link.
+// back-pressure per conversation; a decode row overtaking a prefill chunk on a slow link; the link check's verdict.
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -25,6 +25,7 @@
 #include <thread>
 #include <vector>
 
+#include "link/check.hpp"
 #include "link/frame.hpp"
 #include "link/link.hpp"
 #include "link/secure.hpp"
@@ -760,6 +761,65 @@ void test_decode_overtakes_prefill() {
 }
 
 
+CheckResult link_result(double goodput, double p99_1, double p99_4, bool lost = false) {
+  CheckResult r;
+  r.goodput_MBps = goodput;
+  r.step1_ms.assign(100, p99_1);
+  r.step4_ms.assign(100, p99_4);
+  r.lost = lost;
+  r.lost_why = lost ? "link down" : "";
+  return r;
+}
+
+void test_verdict() {
+  struct Case {
+    CheckResult r;
+    Verdict want;
+    const char* what;
+  };
+  Case cases[] = {
+      {link_result(4.9, 1, 1), Verdict::kRefused, "4.9 MB/s"},
+      {link_result(5.0, 1, 1), Verdict::kUsable, "5.0 MB/s"},
+      {link_result(50, 81, 81), Verdict::kRefused, "33 KB step p99 81 ms"},
+      {link_result(50, 80, 80), Verdict::kUsable, "33 KB step p99 80 ms"},
+      {link_result(150, 1, 1, true), Verdict::kRefused, "a lost step"},
+      {link_result(150, 1, 2.4), Verdict::kGood, "150 MB/s, 131 KB step p99 2.4 ms"},
+      {link_result(150, 1, 3.0), Verdict::kUsable, "150 MB/s, 131 KB step p99 3.0 ms"},
+      {link_result(99, 1, 1), Verdict::kUsable, "99 MB/s"},
+      {link_result(150, 1, 1), Verdict::kGood, "150 MB/s"},
+      {CheckResult{}, Verdict::kRefused, "no samples"},
+  };
+  for (const Case& c : cases) {
+    Judgement j = judge(c.r);
+    expect(j.verdict == c.want, std::string("verdict for ") + c.what + ": " + verdict_name(j.verdict) + " (" +
+                                    j.reason + "), want " + verdict_name(c.want));
+  }
+  // The whole check over TLS through a throttled proxy: a 20 MB/s link is usable, a 2 MB/s link refused.
+  for (auto [rate, want] : {std::pair{20e6, Verdict::kUsable}, std::pair{2e6, Verdict::kRefused}}) {
+    Model m;
+    m.row_bytes = 32768;
+    OwnKey k0 = random_key(), k1 = random_key();
+    Link l1(config(m, 1, true, k1, {k0.pub}));
+    StageNode stage(m, 1, l1, nullptr, Us(0));
+    Proxy proxy(l1.port());
+    proxy.rate(rate);
+    Link l0(config(m, 0, false, k0, {k1.pub}, proxy.port()));
+    expect(l0.wait_up(Ms(3000)), "check: connected through the proxy");
+    CheckConfig cfg;
+    cfg.steps = 30;
+    cfg.seconds = 1;
+    cfg.chunk_rows = 16;
+    CheckResult r = measure(l0, m.row_bytes, cfg);
+    Judgement j = judge(r);
+    std::printf("check at %.0f MB/s: %s (%s); goodput %.1f MB/s, 33 KB step p50 %.1f ms p99 %.1f ms\n", rate / 1e6,
+                verdict_name(j.verdict), j.reason.c_str(), r.goodput_MBps, percentile(r.step1_ms, 0.5),
+                percentile(r.step1_ms, 0.99));
+    expect(!r.lost, "check: no step lost through the throttled proxy (" + r.lost_why + ")");
+    expect(r.step1_ms.size() == 30 && r.step4_ms.size() == 30, "check: every step measured");
+    expect(j.verdict == want, std::string("check at ") + std::to_string(int(rate / 1e6)) + " MB/s: " +
+                                  verdict_name(j.verdict) + ", want " + verdict_name(want));
+  }
+}
 
 }  // namespace
 
@@ -782,6 +842,7 @@ int main(int argc, char** argv) {
       {"back_pressure", test_back_pressure},
       {"overtake", test_decode_overtakes_prefill},
       {"big_chunk", test_big_chunk},
+      {"verdict", test_verdict},
   };
   for (const Case& c : cases) {
     if (!only.empty() && only != c.name) continue;
