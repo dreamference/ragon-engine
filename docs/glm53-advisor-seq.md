@@ -255,6 +255,15 @@ The synthetic checkpoint (random weights at the real sizes) misses the streams c
 (uniform random FP4 codes are heavier-tailed than trained weights). The clause stays: if the real weights miss it,
 rung c fails as written and the cause is reported before any rule changes.
 
+**Rung e on the real weights** (written 2026-12-18 before any two-box run on real weights): rung d's one process
+cannot hold all 45 layers on one box (each stage needs about 95 GB of 121 GB), so "identical to rung d" is proven
+where both fit and the real weights are held to determinism:
+- Synthetic checkpoint (random weights, 5 layers, cut at 3), over the wired link between the two boxes: the pair's
+  greedy tokens and per-token logit digests bit-identical to the in-process two-stage check, 20 prompts x 9 tokens.
+- Real weights over the same link: the first 20 prompts of `tests/glm53/ref/prompts.jsonl` at effort low, run twice
+  (fresh answer files, servers stopped): every answer's tokens and digests identical across the two runs.
+The real answers then count for rung f.
+
 **Rung f pass rule** (written 2026-12-18 before any engine run on real weights, after review found that the rented
 model fails compare.py's per-prompt rule against itself on 46 of 120 items with one Pareto capture held out, so "no
 BUG" cannot be the bar):
