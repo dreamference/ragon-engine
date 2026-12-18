@@ -18,8 +18,9 @@ stop ids, settings). Re-capture: tests/tools/glm53_ref (about 0.15 USD for all 7
 - Pareto returns top-20 logprobs for answer tokens only (not for thinking); CoreWeave refuses top-k logprobs and
   returns the chosen token's only. Pareto's chosen token is the top-1 of its own list at all 19,524 positions, and
   CoreWeave never chose a token below p = 0.1: both decode greedily.
-- A tool without a required parameter is rendered one token shorter than the published template renders it, at both
-  providers; the set gives every tool a required parameter.
+- A tool with properties but no required parameter is rendered one token shorter than the published template renders
+  it, at both providers (7 of 7 probes; a tool without properties matched; the model's copy of the tool block shows
+  the same JSON, so the cause is not visible); the set gives every tool a required parameter.
 
 ## Noise floor: the rented model does not repeat itself
 ### Agreement

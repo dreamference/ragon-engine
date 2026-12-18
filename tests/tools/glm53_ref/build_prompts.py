@@ -78,8 +78,9 @@ TOOLS = {
                      "parameters": {"type": "object", "properties": {
                          "pattern": {"type": "string"}, "path": {"type": "string"},
                          "max_results": {"type": "integer"}}, "required": ["pattern"]}},
-    # every tool has a required parameter: both rented providers render a tool with none one token shorter than the
-    # published template does (10 of 10 such probes), so such a tool would not give a token-exact reference
+    # every tool has a required parameter: both rented providers render a tool that has properties but no required
+    # parameter one token shorter than the published template does (7 of 7 probes; a tool without properties
+    # matched), so such a tool would not give a token-exact reference
     "run_tests": {"name": "run_tests", "description": "Run the test suite or a named test.",
                   "parameters": {"type": "object", "properties": {
                       "test": {"type": "string", "description": "Test name; empty for all"},
