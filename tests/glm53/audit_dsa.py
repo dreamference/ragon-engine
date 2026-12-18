@@ -2,8 +2,8 @@
 # kernel's OWN input to that step, so one rounding flip does not cascade into the next step.
 # Usage: RAGON_GLM53_DUMP=DIR ragon-glm53-stage-check CKPT REF FIRST LAST, then
 #   python3 tests/glm53/audit_dsa.py tests/glm53 CKPT REF DIR L1,L2,...
-# Steps: q = q_resid . q_b (q_resid from the reference's attn_in, as the kernel's) and the cached latents against
-# the reference's; q_abs = q . kv_b_k;
+# Steps: q = q_resid . q_b (q_resid from the reference's attn_in, as the kernel's); the cached latents against the
+# float64 chain kv_a, norm, weight (within two steps: three roundings); q_abs = q . kv_b_k;
 # o_lat = BF16(P) . latents with P = softmax of q_abs . latents / 16 (P is rounded to BF16 inside the kernel and not
 # dumped, so o_lat is judged within 1 ulp); core = o_lat . kv_b_v; attn = core . o_proj^T.
 # Rule (the kernels' unit-test rule for an F32 dot product): an element is explained when it equals the BF16 rounding
@@ -57,7 +57,13 @@ for L in [int(a) for a in sys.argv[5].split(",")]:
     print(f"layer {L} (DSA): {T} tokens, {H} heads")
     q_resid = bf16(bf16(rmsnorm(bf16(x @ Wm["q_a"].T))) * Wm["q_a_norm"])
     c_ref = bf16(bf16(rmsnorm(bf16(x @ Wm["kv_a"].T))) * Wm["kv_a_norm"])
-    print(f"  latents {np.mean(c_k != c_ref):.5f} differ from the reference's")
+    # Latents: three roundings (kv_a, the norm, the weight) from one float64 chain; a flip moves an element by at most
+    # two steps of the unrounded value (a kv_a flip also moves its row's rms by < 2^-8 / sqrt(R) relative).
+    c_raw = rmsnorm(x @ Wm["kv_a"].T) * Wm["kv_a_norm"]
+    d = c_k != c_ref
+    bad = d & (np.abs(c_k - c_raw) > 2 * step(c_raw))
+    print(f"  latent {d.mean():.5f} differ from the reference's ({d.sum()}), unexplained {bad.sum()}")
+    fails += int(bad.sum())
     fails += judge("q", q_k, (q_resid @ Wm["q_b"].T).reshape(T, H, dn), (np.abs(q_resid) @ np.abs(Wm["q_b"]).T).reshape(T, H, dn))
     kvb = Wm["kv_b"].reshape(H, 2 * dn, R)
     wk, wv = kvb[:, :dn], kvb[:, dn:]

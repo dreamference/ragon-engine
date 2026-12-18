@@ -48,7 +48,8 @@ __global__ void __launch_bounds__(D) kda_core_kernel(
     const gpu::bf16* __restrict__ f, const gpu::bf16* __restrict__ b, const gpu::bf16* __restrict__ gate,
     const float* __restrict__ q_conv, const float* __restrict__ k_conv, const float* __restrict__ v_conv,
     const float* __restrict__ dt_bias, const float* __restrict__ A_log, const gpu::bf16* __restrict__ o_norm,
-    float* __restrict__ state, float* __restrict__ window, int M, int heads, gpu::bf16* __restrict__ out) {
+    float* __restrict__ state, float* __restrict__ window, int M, int heads, gpu::bf16* __restrict__ out,
+    gpu::bf16* __restrict__ trace) {
   pdl_begin();
   __shared__ float red[kWarps];
   __shared__ float qs[D], ks[D], decay[D];
@@ -96,6 +97,13 @@ __global__ void __launch_bounds__(D) kda_core_kernel(
       o += S[kk] * qs[kk];
     }
     o = rbf(o);
+    if (trace) {  // diagnosis only: every value is already BF16, so the copies are exact
+      gpu::bf16* tr = trace + static_cast<size_t>(t) * 4 * C + c;
+      tr[0] = __float2bfloat16(qc);
+      tr[C] = __float2bfloat16(kc);
+      tr[2 * C] = __float2bfloat16(vc);
+      tr[3 * C] = __float2bfloat16(o);
+    }
     const float r = rsqrtf(head_sum(o * o, red) / static_cast<float>(D) + 1e-5f);
     const float gt = ld(gate + row);
     out[row] = __float2bfloat16(nw * (o * r) * (1.f / (1.f + expf(-gt))));
@@ -114,10 +122,10 @@ __global__ void __launch_bounds__(D) kda_core_kernel(
 void kda_core(const gpu::bf16* q, const gpu::bf16* k, const gpu::bf16* v, const gpu::bf16* f, const gpu::bf16* b,
               const gpu::bf16* gate, const float* q_conv, const float* k_conv, const float* v_conv,
               const float* dt_bias, const float* A_log, const gpu::bf16* o_norm, float* state, float* window,
-              int M, int heads, gpu::bf16* out, gpu::Stream s) {
+              int M, int heads, gpu::bf16* out, gpu::Stream s, gpu::bf16* trace) {
   if (M <= 0 || heads <= 0) throw std::invalid_argument("glm53 kda_core: M > 0, heads > 0");
   launch_kernel("glm53_kda_core", kda_core_kernel, dim3(heads), dim3(D), 0, s, q, k, v, f, b, gate, q_conv, k_conv,
-                v_conv, dt_bias, A_log, o_norm, state, window, M, heads, out);
+                v_conv, dt_bias, A_log, o_norm, state, window, M, heads, out, trace);
 }
 
 }  // namespace ragon::kernels::glm53

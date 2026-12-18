@@ -150,7 +150,7 @@ void Glm53Model::kda(const Glm53Layer& L, int kda_i, const gpu::bf16* x, int M, 
   k::linear_bf16(ga, M, W.g_b, C, Kd, gate, s);
   k::linear_bf16(x, M, W.b, H, D, b, s);
   k::kda_core(q, kk, v, f, b, gate, W.q_conv, W.k_conv, W.v_conv, W.dt_bias, W.A_log, W.o_norm,
-              ses.kda_state[kda_i], ses.kda_conv[kda_i], M, H, o_, s);
+              ses.kda_state[kda_i], ses.kda_conv[kda_i], M, H, o_, s, kda_trace_);
   k::linear_bf16(o_, M, W.o, D, C, y_, s);
 }
 

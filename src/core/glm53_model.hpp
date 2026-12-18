@@ -65,7 +65,11 @@ class Glm53Model {
 
   const Glm53Weights& weights() const { return w_; }
 
+  // Diagnosis only (the rung c checker): the KDA kernel writes its conv outputs and o here ([M][4][C] BF16).
+  void set_kda_trace(gpu::bf16* p) { kda_trace_ = p; }
+
  private:
+  gpu::bf16* kda_trace_ = nullptr;
   int mixer_index(int i) const;  // layer i's slot among the stage's KDA or DSA layers
   const Glm53Weights& w_;
   int max_chunk_, max_context_;

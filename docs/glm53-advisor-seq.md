@@ -188,7 +188,7 @@ boxes must be free of other model servers (each showed ~90 GB in use by other wo
 | c. Single box, first K layers | teacher-forced hidden streams after layers 0..K-1 on 4 public prompts vs a CPU float reference computed from the real weights of those layers | yes (box 0 shard) | the rung c rule below (fixed before any real-weight run) |
 | d. Two stages, one process | stage 0 + stage 1 objects in one process, residual handed over in memory, vs one-stage forward of all 45 layers | yes | identical logits bit for bit |
 | e. Two stages, two boxes | the same through the stage link | yes, both boxes | identical tokens and logits to rung d, 20 prompts |
-| f. Text vs rented model | greedy on the 60 public prompts of `tests/glm53/ref/prompts.jsonl` at reasoning effort low and high (the rented providers refuse thinking off, so there is no reference without thinking), chat template, `tests/tools/glm53_ref/compare.py` | yes, both boxes | the same text as the rented reference within its measured noise floor (`tests/glm53/ref/NOISE.md`: the rented model does not repeat itself at temperature 0); every first difference outside it explained (top-2 margin, FP8 KV, A4 activations), never waved through |
+| f. Text vs rented model | greedy on the 60 public prompts of `tests/glm53/ref/prompts.jsonl` at reasoning effort low and high (the rented providers refuse thinking off, so there is no reference without thinking), chat template, `tests/tools/glm53_ref/compare.py` | yes, both boxes | the same text as the rented reference within its measured noise floor (`tests/glm53/ref/NOISE.md`: the rented model does not repeat itself at temperature 0), judged by the statistical rule in section 7 (f1-f5: complete answers, a BUG rate and a first-divergence depth no worse than the rented model against itself); every first difference listed and explained (top-2 margin, FP8 KV, A4 activations), never waved through |
 
 Rung c's CPU reference reuses the rung b numpy functions on real weights (dequantised NVFP4), one layer at a time
 (`tests/glm53/ref_real.py`), and `ragon-glm53-stage-check CKPT REF FIRST LAST` compares one stage against it.
@@ -203,7 +203,17 @@ with its reason before that run):
 - KDA and DSA mixers: every element beyond 1 ulp is traced with `tests/glm53/audit_kda.py` or
   `tests/glm53/audit_dsa.py` (each step recomputed in float64 from the kernel's own input to it); a deviation that a
   BF16 rounding seed does not explain FAILS. A DSA mixer is judged by this audit and the relative L2 bound instead
-  of the 99 % clause (third change below).
+  of the 99 % clause (third change below). The checker lists the layers to audit and exits 3 (1 without
+  `RAGON_GLM53_DUMP`); rung c passes only when each listed audit prints ok and exits 0. An element is explained when
+  it is the BF16 rounding of the float64 value or lies within one BF16 step + 2^-20 * sum|terms| of it. Steps: KDA
+  projections, conv + SiLU, recurrence (from the kernel's own BF16 q, k, v, which the checker dumps through the
+  kernel's diagnosis-only trace pointer), gated norm; DSA latents (within two steps of the float64 chain kv_a, norm,
+  weight: three roundings), q, q_abs, o_lat (within two steps: P is rounded inside the kernel), core, attn.
+  Checked before the real run, on the synthetic checkpoint: the clean kernels print ok; one KDA output element moved
+  by 12 ulp in the dump FAILS; a softmax scale off by 0.2 % in the DSA kernel FAILS the audit (32,022 unexplained
+  o_lat elements) while the checker's relative L2 (3.75e-3) and cosine pass it; a KDA q scale off by 0.2 % FAILS
+  both the 99 % clause and the audit. The audit resolves about one BF16 step per element; a systematic error below
+  that is bounded only by the relative L2 and the 99 % clause.
 - Memory: weights, scratch and sessions against 128 GB (MemAvailable before and after the load).
 - The free-running pass and the chained taps are reported, never judged.
 
@@ -223,10 +233,39 @@ Changes, all before any real-weight run:
    softmax spreads them; every later step recomputed from the kernel's own input is bit-exact or a seed flip. The
    99 % clause cannot separate that from a bug; the audit can.
 
+4. Disclosed by review (12-18): the authors' own first draft of this rule (11:25Z, stricter than the pre-registered
+   cosine-only rule) also had "attn: every element within 2 ulp". It was dropped at 12:05Z without a line here,
+   after a synthetic KDA layer missed it by 48 ulp against the chained reference. Its replacement is the audit
+   clause above (every element beyond 1 ulp traced step by step, else FAIL); until 13:50Z audit_kda.py had no exit
+   status, so that clause could not fail for KDA.
+
 The synthetic checkpoint (random weights at the real sizes) misses the streams cosine at layers 0, 1 and 3
 (0.99974, 0.99963, 0.99982) while every block on the reference's input passes: the random weights' conditioning
 (uniform random FP4 codes are heavier-tailed than trained weights). The clause stays: if the real weights miss it,
 rung c fails as written and the cause is reported before any rule changes.
+
+**Rung f pass rule** (written 2026-12-18 before any engine run on real weights, after review found that the rented
+model fails compare.py's per-prompt rule against itself on 46 of 120 items, so "no BUG" cannot be the bar):
+- Items: the 60 prompts at effort low and high (120). The engine runs each once, greedy, at the captures' token
+  budget. Captures: the 6 per item in `rented.jsonl.gz` (3 Pareto, 3 CoreWeave; identical answers count once each).
+- f1. Complete: every engine answer is non-empty and ends with a stop id, or reaches the captures' budget. Anything
+  else is TRUNCATED and rung f fails (compare.py's class; an empty answer is never a match).
+- f2. Calibration, on the reference alone, written to NOISE.md and committed before the engine's first rung f run:
+  each capture in turn plays the engine against the other 5 with compare.py's rule. F0 = the number of items whose
+  held-out capture is BUG, averaged over the 6 roles; D0(item) = the median over the 6 roles of the held-out
+  capture's agreement length (tokens of the capture it follows longest; the whole answer when it agrees to the end).
+- f3. Fail rate: the engine against each 5-capture subset (one capture left out, 6 subsets, so it never sees more
+  captures than a held-out capture does). Fe = BUG items averaged over the 6 subsets. Pass when
+  Fe <= F0 + 2.33 * sqrt(F0 * (1 - F0 / 120)) (one-sided 99 % binomial margin; with F0 = 46 that is Fe <= 58).
+- f4. Depth: De(item) = the median over the 6 subsets of the engine's agreement length. Over the items where
+  De != D0 (n of them), the count with De < D0 must be at most n / 2 + 1.163 * sqrt(n) (one-sided 99 % sign test):
+  the engine must not leave the reference earlier than the rented model leaves itself.
+- f5. Every engine BUG is listed with its first divergence, region, margin and a suspected cause (FP8 KV, A4
+  activations, top-2 margin); none is waved through. Each is also run with the upstream-form reference (BF16 MLA
+  scores, change 2 of rung c); if that form gives the captured token at more of them than the absorbed form, change 2
+  is revisited before rung f is called passed.
+- Rung f passes on f1, f3 and f4 on both boxes (the two-box engine of rung e). compare.py computes f2-f4
+  (`--leave-one-out`), added with its TRUNCATED fix before the first run.
 
 ## 8. Known divergence sources against the rented model (to measure, not assume)
 

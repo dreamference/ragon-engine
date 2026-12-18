@@ -13,9 +13,11 @@ constexpr int kKdaConv = 4;  // conv width; the window keeps kKdaConv - 1 inputs
 // A_log [heads] F32, o_norm [128] BF16. State, read and written: S [heads][128 k][128 v] F32 and the conv window
 // [3 (q, k, v)][3 taps, oldest first][C] F32. Out [M][C] BF16: the gated-normed output, o_proj's input.
 // Tokens run in order inside the launch, so a prompt in one call and the same tokens one by one give the same bits.
+// trace (diagnosis only, nullptr in serving): [M][4][C] BF16, the conv + SiLU outputs q, k, v and the recurrence
+// output o before the gated norm, so tests/glm53/audit_kda.py can judge each step from the kernel's own input.
 void kda_core(const gpu::bf16* q, const gpu::bf16* k, const gpu::bf16* v, const gpu::bf16* f, const gpu::bf16* b,
               const gpu::bf16* gate, const float* q_conv, const float* k_conv, const float* v_conv,
               const float* dt_bias, const float* A_log, const gpu::bf16* o_norm, float* state, float* window,
-              int M, int heads, gpu::bf16* out, gpu::Stream s);
+              int M, int heads, gpu::bf16* out, gpu::Stream s, gpu::bf16* trace = nullptr);
 
 }  // namespace ragon::kernels::glm53

@@ -5,7 +5,9 @@
 //   (fed its own previous layer, reported, not judged). Prints the memory the stage holds.
 // Pass rule (fixed before the first run on real weights; amended 2026-12-18 before that run, after the synthetic
 // rehearsal showed the reference itself moving 6e-2 under one-ulp input noise, so a chained tap judges the model's
-// conditioning, not the kernels). KDA deviations are traced to their seeds with tests/glm53/audit_kda.py. Each block is judged on the reference's own input:
+// conditioning, not the kernels). KDA and DSA mixers are also judged step by step from the kernel's own input by
+// tests/glm53/audit_kda.py and audit_dsa.py (exit 3 lists the layers; section 7). Each block is judged on the
+// reference's own input:
 //   - attn_in (the layer's mhc + norm, teacher-forced): every element within 2 BF16 ulp, at least 95 % bit-exact;
 //   - attn (the mixer fed the reference's attn_in, its own session) and mlp (the MLP / MoE fed the reference's
 //     mlp_in): at least 99 % within one ulp and relative L2 error at most 5e-3 (KDA midpoint flips and MLA P
@@ -127,8 +129,11 @@ int main(int argc, char** argv) {
   auto* fr = alloc<gpu::bf16>(SN);  // free-running streams
   auto* blk = alloc<gpu::bf16>(size_t(M) * D);  // a block's input from the reference
   bool ok = true;
-  std::vector<int> audit;  // DSA layers whose attn needs audit_dsa.py
+  std::vector<int> audit;      // DSA layers whose attn needs audit_dsa.py
+  std::vector<int> audit_kda;  // KDA layers with an attn element beyond 1 ulp: audit_kda.py
   const char* dump = std::getenv("RAGON_GLM53_DUMP");  // a directory: per-layer mixer internals (audit_*.py)
+  // The KDA kernel's own conv outputs and o for audit_kda.py (only with RAGON_GLM53_DUMP).
+  auto* ktrace = dump ? alloc<gpu::bf16>(size_t(M) * 4 * cfg.kda_heads * cfg.kda_head_dim) : nullptr;
   if (first == 0) {
     int* tok = upload(tokens);
     model.embed(tok, M, fr, nullptr);
@@ -163,7 +168,10 @@ int main(int argc, char** argv) {
     }
     // Each block on the reference's own input.
     h2d(blk, need(r, "attn_in").raw.data(), n * 2);
+    const bool is_kda = w.layers()[i].mixer == ragon::Glm53Mixer::kKda;
+    model.set_kda_trace(is_kda ? ktrace : nullptr);
     model.mixer_from(i, blk, M, iso, nullptr);
+    model.set_kda_trace(nullptr);
     if (const char* e = sync_error()) { std::printf("CUDA error at layer %d: %s\nFAIL\n", L, e); return 1; }
     if (w.layers()[i].mixer == ragon::Glm53Mixer::kDsa) {
       const auto got = u16(model.taps().attn, n);
@@ -175,7 +183,12 @@ int main(int argc, char** argv) {
         std::printf("    below 99 %% within 1 ulp: audit_dsa.py must explain it\n");
       }
     } else {
-      ok &= judge("attn", u16(model.taps().attn, n), need(r, "attn").f32(), Rule::kBlock);
+      double one = 0;
+      ok &= judge("attn", u16(model.taps().attn, n), need(r, "attn").f32(), Rule::kBlock, &one);
+      if (one < 1.0) {  // section 7: every KDA element beyond 1 ulp is traced to a seed
+        audit_kda.push_back(L);
+        std::printf("    elements beyond 1 ulp: audit_kda.py must explain them\n");
+      }
     }
     if (dump && w.layers()[i].mixer == ragon::Glm53Mixer::kKda) {  // diagnosis: the KDA projections and output
       const int C = cfg.kda_heads * cfg.kda_head_dim;
@@ -190,6 +203,9 @@ int main(int argc, char** argv) {
       const auto st = download(iso.kda_state[slot], ns);
       std::ofstream(std::string(dump) + "/kda_" + std::to_string(L) + ".state", std::ios::binary)
           .write(reinterpret_cast<const char*>(st.data()), ns * 4);
+      const auto tr = u16(ktrace, size_t(M) * 4 * C);
+      std::ofstream(std::string(dump) + "/kda_" + std::to_string(L) + ".trace", std::ios::binary)
+          .write(reinterpret_cast<const char*>(tr.data()), tr.size() * 2);
     }
     if (dump && w.layers()[i].mixer == ragon::Glm53Mixer::kDsa) {  // diagnosis: q, q_abs, o_lat, core, attn, latents
       const size_t nq = size_t(M) * cfg.heads * cfg.qk_nope_dim, nl = size_t(M) * cfg.heads * cfg.kv_lora_rank;
@@ -256,11 +272,23 @@ int main(int argc, char** argv) {
   model.close_session(forced);
   model.close_session(iso);
   model.close_session(free_run);
-  if (ok && !audit.empty()) {  // the verdict waits for the audit (exit 3)
-    std::string layers;
-    for (int L : audit) layers += (layers.empty() ? "" : ",") + std::to_string(L);
-    std::printf("AUDIT: rung c passes only if python3 tests/glm53/audit_dsa.py tests/glm53 %s %s <RAGON_GLM53_DUMP> %s "
-                "prints ok\n", ckpt.c_str(), ref.c_str(), layers.c_str());
+  if (ok && (!audit.empty() || !audit_kda.empty())) {  // the verdict waits for the audits (exit 3)
+    if (!dump) {
+      std::printf("FAIL: the audits need the mixer internals: rerun with RAGON_GLM53_DUMP=DIR\n");
+      return 1;
+    }
+    const auto list = [](const std::vector<int>& v) {
+      std::string s;
+      for (int L : v) s += (s.empty() ? "" : ",") + std::to_string(L);
+      return s;
+    };
+    std::printf("AUDIT: rung c passes only if each of these prints ok (exit 0):\n");
+    if (!audit.empty())
+      std::printf("  python3 tests/glm53/audit_dsa.py tests/glm53 %s %s %s %s\n", ckpt.c_str(), ref.c_str(), dump,
+                  list(audit).c_str());
+    if (!audit_kda.empty())
+      std::printf("  python3 tests/glm53/audit_kda.py tests/glm53 %s %s %s %s\n", ckpt.c_str(), ref.c_str(), dump,
+                  list(audit_kda).c_str());
     return 3;
   }
   std::printf("%s\n", ok ? "ok" : "FAIL");
