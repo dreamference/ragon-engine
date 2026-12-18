@@ -323,7 +323,7 @@ target_include_directories(ragon_core PUBLIC src)
 target_link_libraries(ragon_core PUBLIC CUDA::cudart CUDA::cuda_driver CUDA::nvtx3 nlohmann_json::nlohmann_json)
 set_target_properties(ragon_core PROPERTIES CUDA_SEPARABLE_COMPILATION OFF)
 
-# The tokenizer: byte-level BPE with Qwen's pre-tokenizer pattern (PCRE2) and NFC (ICU).
+# The tokenizer: byte-level BPE with the pre-tokenizer pattern (PCRE2) and normalizer (ICU NFC or none) of tokenizer.json.
 add_library(ragon_tokenizer STATIC src/tokenizer/tokenizer.cpp src/tokenizer/chat_template.cpp)
 target_include_directories(ragon_tokenizer PUBLIC src)
 target_link_libraries(ragon_tokenizer PUBLIC PkgConfig::PCRE2 ICU::uc nlohmann_json::nlohmann_json)
@@ -335,6 +335,13 @@ target_link_libraries(ragon-tokenize PRIVATE ragon_tokenizer)
 # ragon-tokenizer-threads-tests TOKENIZER_JSON TEXT: one tokenizer shared by 16 threads, as ragon-serve's HTTP workers share it.
 add_executable(ragon-tokenizer-threads-tests tests/tokenizer_threads_tests.cpp)
 target_link_libraries(ragon-tokenizer-threads-tests PRIVATE ragon_tokenizer Threads::Threads)
+# GLM-5.3-Flash's chat template and tokenizer against jinja2's and the reference tokenizer's own output (host only;
+# the tokenizer half needs the checkpoint's tokenizer.json and is skipped without it).
+add_executable(ragon-glm53-text-tests tests/glm53_text_tests.cpp)
+target_link_libraries(ragon-glm53-text-tests PRIVATE ragon_tokenizer)
+add_test(NAME glm53_chat_template COMMAND ragon-glm53-text-tests template ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53)
+add_test(NAME glm53_tokenizer COMMAND ragon-glm53-text-tests tokenizer ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53)
+set_tests_properties(glm53_tokenizer PROPERTIES SKIP_RETURN_CODE 77)
 
 # The API layer without the HTTP library, so it is testable on its own.
 # Image decoding (VISION §20.3 (c)): libpng, libwebp, libjpeg-turbo from the distribution; nvJPEG opened at run time.

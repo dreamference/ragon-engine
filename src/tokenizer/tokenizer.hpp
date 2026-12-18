@@ -1,5 +1,6 @@
-// Qwen's tokenizer in C++: byte-level BPE, NFC normalization, the Split pre-tokenizer pattern from
-// tokenizer.json, and added tokens matched before anything else (as the reference tokenizer does).
+// A byte-level BPE tokenizer in C++ (Qwen's and GLM-5.3-Flash's): the normalizer and the Split pre-tokenizer pattern
+// from tokenizer.json, and added tokens matched before anything else, wherever they start (as the reference
+// tokenizer does).
 #pragma once
 
 #include <cstdint>
@@ -45,6 +46,8 @@ class Tokenizer {
   std::vector<std::string> id_to_token_;
   std::unordered_map<std::string, int> merge_rank_;  // "a b" -> rank
   std::vector<std::pair<std::string, int>> added_;    // sorted longest first
+  bool added_first_[256] = {};                         // the bytes an added token starts with
+  bool nfc_ = false;                                   // tokenizer.json's normalizer is NFC (Qwen's); null: none (GLM's)
   std::vector<bool> special_;
   std::string byte_to_unicode_[256];
   std::unordered_map<std::string, uint8_t> unicode_to_byte_;

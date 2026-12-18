@@ -1,5 +1,6 @@
 #include "tokenizer/chat_template.hpp"
 
+#include <algorithm>
 #include <stdexcept>
 
 namespace ragon {
@@ -262,6 +263,228 @@ std::string render_chat(const json& messages, const json& tools, const ChatOptio
   if (opts.add_generation_prompt) {
     out += "<|im_start|>assistant\n";
     out += (opts.enable_thinking.has_value() && !*opts.enable_thinking) ? "<think>\n\n</think>\n\n" : "<think>\n";
+  }
+  return out;
+}
+
+ChatFormat chat_format_of(const nlohmann::json& config) {
+  const nlohmann::json& t = config.contains("text_config") ? config["text_config"] : config;
+  return t.value("model_type", "") == "glm5_next_text" ? ChatFormat::Glm : ChatFormat::ChatML;
+}
+
+namespace {
+
+// Jinja's truth value of a JSON value: null, false, 0, "" and empty containers are false.
+bool truthy(const json& v) {
+  switch (v.type()) {
+    case json::value_t::null: return false;
+    case json::value_t::boolean: return v.get<bool>();
+    case json::value_t::string: return !v.get_ref<const std::string&>().empty();
+    case json::value_t::array:
+    case json::value_t::object: return !v.empty();
+    case json::value_t::number_float: return v.get<double>() != 0.0;
+    default: return v.get<long long>() != 0;
+  }
+}
+
+const json& field(const json& obj, const char* key) {
+  static const json null_value;
+  if (!obj.is_object()) return null_value;
+  auto it = obj.find(key);
+  return it == obj.end() ? null_value : *it;
+}
+
+// Jinja's str() of a scalar as the template prints it (ids, names): a string as it is, anything else as JSON.
+std::string str_of(const json& v) { return v.is_string() ? v.get<std::string>() : python_json(v); }
+
+// Python's str.strip(): every character str.isspace() accepts, ASCII and Unicode (U+00A0, U+3000, ...).
+bool py_space(uint32_t c) {
+  return (c >= 0x09 && c <= 0x0D) || (c >= 0x1C && c <= 0x20) || c == 0x85 || c == 0xA0 || c == 0x1680 ||
+         (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000;
+}
+uint32_t cp_at(const std::string& s, size_t i, size_t& n) {
+  const unsigned char c = static_cast<unsigned char>(s[i]);
+  n = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : 4;
+  if (i + n > s.size()) return n = 1, 0xFFFD;
+  uint32_t cp = n == 1 ? c : n == 2 ? c & 0x1F : n == 3 ? c & 0x0F : c & 0x07;
+  for (size_t k = 1; k < n; ++k) cp = (cp << 6) | (static_cast<unsigned char>(s[i + k]) & 0x3F);
+  return cp;
+}
+std::string py_strip(const std::string& s) {
+  size_t a = 0, n = 0;
+  while (a < s.size() && py_space(cp_at(s, a, n))) a += n;
+  size_t b = s.size();
+  while (b > a) {
+    size_t k = b - 1;
+    while (k > a && (static_cast<unsigned char>(s[k]) & 0xC0) == 0x80) --k;
+    if (!py_space(cp_at(s, k, n))) break;
+    b = k;
+  }
+  return s.substr(a, b - a);
+}
+
+// The template's visible_text(content): a string as it is, a list's text parts and strings joined, other parts
+// skipped. Null is empty text. Image, video and audio parts are refused: the advisor model is served text only.
+std::string glm_text(const json& content) {
+  if (content.is_null()) return {};
+  if (content.is_string()) return content.get<std::string>();
+  if (!content.is_array()) throw std::invalid_argument("Unexpected content type.");
+  std::string out;
+  for (const json& item : content) {
+    if (item.is_string()) {
+      out += item.get<std::string>();
+    } else if (item.is_object()) {
+      const std::string type = str_of(field(item, "type"));
+      if (type == "text") {
+        const json& t = field(item, "text");
+        if (!t.is_string()) throw std::invalid_argument("a text part has no text");
+        out += t.get<std::string>();
+      } else if (type == "image" || type == "image_url" || type == "video" || type == "video_url" ||
+                 type == "audio" || type == "audio_url" || type == "input_audio") {
+        throw std::invalid_argument("this model takes text only: " + type + " parts are not accepted");
+      }
+    }
+  }
+  return out;
+}
+
+// The template's id_of(obj): tool_call_id, else id, else empty.
+std::string glm_id(const json& obj) {
+  if (truthy(field(obj, "tool_call_id"))) return str_of(field(obj, "tool_call_id"));
+  if (truthy(field(obj, "id"))) return str_of(field(obj, "id"));
+  return {};
+}
+
+// One tool message's result: `<tool_response>text</tool_response>`. The Responses shapes the template also knows
+// (a list of {output} entries, tool references) are refused.
+std::string glm_tool_response(const json& m) {
+  const json& c = field(m, "content");
+  if (c.is_array() && !c.empty() && c[0].is_object() &&
+      (field(c[0], "type") == "tool_reference" || c[0].contains("output")))
+    throw std::invalid_argument("tool results as lists of outputs or tool references are not accepted: send text");
+  return "<tool_response>" + glm_text(c) + "</tool_response>";
+}
+
+}  // namespace
+
+std::string render_glm_chat(const json& messages, const json& tools, const ChatOptions& opts) {
+  if (!messages.is_array() || messages.empty()) throw std::invalid_argument("No messages provided.");
+  const std::string effort = opts.reasoning_effort.value_or("");
+  std::string out = "[gMASK]<sop><|system|>Reasoning Effort: ";
+  out += effort == "low" ? "Low" : effort == "high" ? "High" : "Max";
+  if (truthy(tools)) {
+    if (!tools.is_array()) throw std::invalid_argument("tools must be an array");
+    out += "<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are "
+           "provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
+    for (json tool : tools) {
+      if (tool.is_object() && tool.contains("function")) tool = tool["function"];
+      if (!tool.is_object()) throw std::invalid_argument("a tool must be an object");
+      if (truthy(field(tool, "defer_loading"))) continue;
+      // The template's tool_to_json: the keys as written (not escaped), values as json.dumps, `strict` and
+      // `defer_loading` left out.
+      std::string j = "{";
+      bool first = true;
+      for (auto it = tool.begin(); it != tool.end(); ++it) {
+        if (it.key() == "defer_loading" || it.key() == "strict") continue;
+        if (!first) j += ", ";
+        first = false;
+        j += "\"" + it.key() + "\": " + python_json(it.value());
+      }
+      out += j + "}\n";
+    }
+    out += "</tools>\n\nFor each function call, output the function name and arguments within the following XML "
+           "format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value>"
+           "<arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call>";
+  }
+
+  long last_user = -1;
+  for (size_t i = 0; i < messages.size(); ++i)
+    if (field(messages[i], "role") == "user") last_user = static_cast<long>(i);
+  const bool clear_thinking = opts.clear_thinking.value_or(false);
+
+  for (size_t i = 0; i < messages.size(); ++i) {
+    const json& m = messages[i];
+    if (!m.is_object()) throw std::invalid_argument("a message must be an object");
+    const std::string role = str_of(field(m, "role"));
+    if (role == "user") {
+      out += "<|user|>" + glm_text(field(m, "content"));
+    } else if (role == "system") {
+      out += "<|system|>" + glm_text(field(m, "content"));
+    } else if (role == "assistant") {
+      out += "<|assistant|>";
+      std::string content = glm_text(field(m, "content"));
+      std::optional<std::string> reasoning;
+      if (field(m, "reasoning_content").is_string()) {
+        reasoning = field(m, "reasoning_content").get<std::string>();
+      } else if (const size_t end = content.find("</think>"); end != std::string::npos) {
+        // content.split('</think>')[0].split('<think>')[-1], then content.split('</think>')[-1]
+        const std::string head = content.substr(0, end);
+        const size_t open = head.rfind("<think>");
+        reasoning = open == std::string::npos ? head : head.substr(open + 7);
+        content = content.substr(content.rfind("</think>") + 8);
+      }
+      if ((!clear_thinking || static_cast<long>(i) > last_user) && reasoning) out += "<think>" + *reasoning + "</think>";
+      else out += "<think></think>";
+      out += py_strip(content);
+      const json& calls = field(m, "tool_calls");
+      if (truthy(calls)) {
+        if (!calls.is_array()) throw std::invalid_argument("tool_calls must be an array");
+        for (const json& outer : calls) {
+          const json& call = truthy(field(outer, "function")) ? field(outer, "function") : outer;
+          const json& name = field(call, "name");
+          if (!name.is_string()) throw std::invalid_argument("a tool call has no name");
+          json args = field(call, "arguments");
+          // The template iterates a mapping; clients send the OpenAI shape, a JSON string, which is parsed here.
+          if (args.is_string()) args = json::parse(args.get<std::string>(), nullptr, false);
+          if (!args.is_object())
+            throw std::invalid_argument("Assistant tool call function.arguments must be a JSON object.");
+          out += "<tool_call>" + name.get<std::string>();
+          for (auto it = args.begin(); it != args.end(); ++it)
+            out += "<arg_key>" + it.key() + "</arg_key><arg_value>" +
+                   (it.value().is_string() ? it.value().get<std::string>() : python_json(it.value())) + "</arg_value>";
+          out += "</tool_call>";
+        }
+      }
+    } else if (role == "tool") {
+      if (i > 0 && field(messages[i - 1], "role") == "tool") continue;  // written with its block
+      // A block of consecutive tool messages follows one `<|observation|>`. When the assistant turn before it called
+      // tools and every result names a distinct call by id (every call id present and distinct too), the results
+      // are written in the calls' order; otherwise in the messages' order.
+      out += "<|observation|>";
+      size_t end = i;
+      while (end + 1 < messages.size() && field(messages[end + 1], "role") == "tool") ++end;
+      for (size_t k = i; k <= end; ++k) glm_tool_response(messages[k]);  // refuse unsupported shapes in any order
+      const json* calls = nullptr;
+      if (i > 0 && field(messages[i - 1], "role") == "assistant" && truthy(field(messages[i - 1], "tool_calls")))
+        calls = &messages[i - 1]["tool_calls"];
+      bool sorted = calls != nullptr && calls->is_array();
+      std::vector<std::string> call_ids;
+      if (sorted)
+        for (const json& c : *calls) call_ids.push_back(glm_id(c));
+      for (size_t k = i; sorted && k <= end; ++k) {
+        const std::string id = glm_id(messages[k]);
+        size_t same = 0;
+        for (size_t q = i; q <= end; ++q) same += glm_id(messages[q]) == id;
+        if (id.empty() || same > 1 || std::find(call_ids.begin(), call_ids.end(), id) == call_ids.end()) sorted = false;
+      }
+      for (size_t a = 0; sorted && a < call_ids.size(); ++a) {
+        if (call_ids[a].empty()) sorted = false;
+        for (size_t b = a + 1; b < call_ids.size(); ++b)
+          if (call_ids[b] == call_ids[a]) sorted = false;
+      }
+      if (sorted) {
+        for (const std::string& id : call_ids)
+          for (size_t k = i; k <= end; ++k)
+            if (glm_id(messages[k]) == id) out += glm_tool_response(messages[k]);
+      } else {
+        for (size_t k = i; k <= end; ++k) out += glm_tool_response(messages[k]);
+      }
+    }
+    // Other roles are not rendered, as in the template.
+  }
+  if (opts.add_generation_prompt) {
+    out += "<|assistant|><think>";
+    if (opts.enable_thinking.has_value() && !*opts.enable_thinking) out += "</think>";
   }
   return out;
 }

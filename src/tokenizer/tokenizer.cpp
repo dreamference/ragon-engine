@@ -80,9 +80,20 @@ Tokenizer::Tokenizer(const std::string& path, const std::string& pattern_overrid
     std::string key = m.is_string() ? m.get<std::string>() : m[0].get<std::string>() + " " + m[1].get<std::string>();
     merge_rank_.emplace(std::move(key), rank++);
   }
+  // The normalizer: NFC (Qwen's file) or none (GLM's: NFC there would change the ids of decomposed text, "e" + U+0301
+  // is 2 tokens unnormalized and 1 after NFC). Any other normalizer is refused rather than skipped.
+  const nlohmann::json& norm = j["normalizer"];
+  if (norm.is_object() && norm.value("type", "") == "NFC") nfc_ = true;
+  else if (!norm.is_null()) throw std::runtime_error("unsupported normalizer in " + path + ": " + norm.dump());
   for (const auto& a : j["added_tokens"]) {
     const std::string content = a["content"];
     const int id = a["id"];
+    // Matched as written, never stripped or bounded: a file asking for more (lstrip, rstrip, single_word, or matching
+    // after normalization) is refused. Qwen's 33 and GLM's 36 added tokens set none of the four.
+    for (const char* flag : {"lstrip", "rstrip", "single_word", "normalized"})
+      if (a.value(flag, false)) throw std::runtime_error("added token " + content + " sets " + flag + ", which is not supported");
+    if (content.empty()) throw std::runtime_error("empty added token in " + path);
+    added_first_[static_cast<unsigned char>(content[0])] = true;
     added_.emplace_back(content, id);
     id_to_token_[id] = content;
     vocab_[content] = id;
@@ -140,7 +151,7 @@ std::vector<int> Tokenizer::encode(std::string_view text) const {
   size_t start = 0, i = 0;
   while (i < text.size()) {
     bool matched = false;
-    if (text[i] == '<') {
+    if (added_first_[static_cast<unsigned char>(text[i])]) {  // GLM's [gMASK] starts with '[', /nothink with '/'
       for (const auto& [content, id] : added_) {
         if (text.compare(i, content.size(), content) == 0) {
           if (i > start) encode_segment(text.substr(start, i - start), out);
@@ -159,7 +170,7 @@ std::vector<int> Tokenizer::encode(std::string_view text) const {
 }
 
 void Tokenizer::encode_segment(std::string_view raw, std::vector<int>& out) const {
-  const std::string text = nfc(raw);
+  const std::string text = nfc_ ? nfc(raw) : std::string(raw);
   pcre2_code* re = static_cast<pcre2_code*>(regex_);
   pcre2_match_data* md = pcre2_match_data_create_from_pattern(re, nullptr);
   size_t offset = 0, last = 0;

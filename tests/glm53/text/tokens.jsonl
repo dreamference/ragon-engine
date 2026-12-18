@@ -1,0 +1,56 @@
+{"text": "Hello, world! The quick brown fox jumps over the lazy dog.", "ids": [9703, 11, 1879, 0, 576, 3974, 13867, 38627, 34041, 916, 279, 15666, 5562, 13]}
+{"text": "1 12 123 1234 12345 123456 1234567", "ids": [16, 220, 98886, 220, 108714, 220, 108714, 19, 220, 108714, 100461, 220, 108714, 100461, 21, 220, 108714, 100461, 21, 22]}
+{"text": "a1b22c333d4444e55555f666666g7777777", "ids": [64, 16, 65, 99241, 66, 121577, 67, 101723, 19, 19, 68, 101130, 20, 101130, 69, 101478, 21, 101478, 21, 70, 102114, 22, 102114, 22, 22]}
+{"text": "3.14159 1e-9 0x1F 2026-12-18", "ids": [18, 13, 122804, 102573, 220, 16, 68, 12, 24, 220, 15, 87, 16, 37, 220, 115937, 21, 12, 98886, 12, 99243]}
+{"text": "这是一个测试句子，包含中文标点。日本語のテキスト。한국어 문장입니다.", "ids": [103974, 100838, 108259, 3837, 101934, 102169, 98593, 98428, 1773, 99799, 131513, 15755, 56451, 61369, 70008, 1773, 23508, 130419, 30953, 53079, 40626, 78318, 13]}
+{"text": "Emoji: 😀👍🏽👨‍👩‍👧‍👦 🇺🇸 ✅", "ids": [91952, 25, 89570, 151901, 151821, 151928, 124564, 151929, 124564, 151927, 124564, 151926, 11157, 229, 118, 9281, 229, 116, 25442, 227]}
+{"text": "def f(x):\n\tif x:\n\t\treturn x ** 2  # square\n\n\n    print(f(3))\r\n", "ids": [750, 282, 2075, 982, 743, 856, 510, 197, 853, 856, 3070, 220, 17, 220, 671, 9331, 1406, 262, 1173, 955, 7, 18, 5784]}
+{"text": "#include <vector>\nint main() { std::vector<int> v{1,2,3}; return v.size(); }\n", "ids": [1067, 366, 3215, 397, 396, 1887, 368, 314, 1460, 486, 3215, 4159, 29, 348, 90, 16, 11, 17, 11, 18, 11056, 470, 348, 2486, 2129, 456]}
+{"text": "I'm sure it's fine, they've said we'll go and you'd agree. DON'T SHOUT", "ids": [40, 2776, 2704, 432, 594, 6915, 11, 807, 3003, 1053, 582, 3278, 728, 323, 498, 4172, 7503, 13, 44017, 17302, 6434, 3656]}
+{"text": "café vs café, Å vs Å", "ids": [924, 1859, 53481, 6165, 51609, 11, 362, 151466, 6165, 78615]}
+{"text": "   \n\n   \t\t \n", "ids": [33770, 262, 38604]}
+{"text": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "ids": [68926, 68926, 68926, 68926, 68926, 68926, 68926, 68926, 68926, 68926, 68926, 68926, 68926, 68926, 68926, 68926, 68926, 68926, 68926, 68926, 68926, 68926, 68926, 68926, 68926, 68926, 68926, 68926, 68926, 68926, 68926, 68926, 68926, 68926, 68926, 68926, 68926, 28358]}
+{"text": "!!!???...,,,;;;:::", "ids": [12063, 32858, 1112, 60298, 36144, 486, 25]}
+{"text": "path/to/nothinking and /nothink and x/nothinky", "ids": [2343, 32283, 154851, 287, 323, 220, 154851, 323, 856, 154851, 88]}
+{"text": "[MASK][gMASK][sMASK] [gMASK]<sop>tail", "ids": [154821, 154822, 154823, 220, 154822, 154824, 14576]}
+{"text": "<think>reasoning</think>answer<|user|>", "ids": [154841, 19857, 287, 154842, 9214, 154827]}
+{"text": "<tool_call>f<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>", "ids": [154843, 69, 154847, 74, 154848, 154849, 85, 154850, 154844]}
+{"text": "<|im_start|>user\nnot GLM tokens<|im_end|>", "ids": [27, 91, 318, 4906, 91, 29, 872, 198, 1921, 5588, 44, 11206, 27, 91, 318, 6213, 91, 29]}
+{"text": "mixed中文English123数字", "ids": [56303, 102169, 22515, 108714, 100295]}
+{"text": "​ zero width ﻿ bom", "ids": [15680, 7168, 2374, 75177, 18138]}
+{"text": "x/nothinky /nothinkz", "ids": [87, 154851, 88, 220, 154851, 89]}
+{"text": "x</arg_key>y </arg_key>z", "ids": [87, 154848, 88, 220, 154848, 89]}
+{"text": "x</arg_value>y </arg_value>z", "ids": [87, 154850, 88, 220, 154850, 89]}
+{"text": "x</think>y </think>z", "ids": [87, 154842, 88, 220, 154842, 89]}
+{"text": "x</tool_call>y </tool_call>z", "ids": [87, 154844, 88, 220, 154844, 89]}
+{"text": "x</tool_response>y </tool_response>z", "ids": [87, 154846, 88, 220, 154846, 89]}
+{"text": "x<arg_key>y <arg_key>z", "ids": [87, 154847, 88, 220, 154847, 89]}
+{"text": "x<arg_value>y <arg_value>z", "ids": [87, 154849, 88, 220, 154849, 89]}
+{"text": "x<eop>y <eop>z", "ids": [87, 154825, 88, 220, 154825, 89]}
+{"text": "x<sop>y <sop>z", "ids": [87, 154824, 88, 220, 154824, 89]}
+{"text": "x<think>y <think>z", "ids": [87, 154841, 88, 220, 154841, 89]}
+{"text": "x<tool_call>y <tool_call>z", "ids": [87, 154843, 88, 220, 154843, 89]}
+{"text": "x<tool_response>y <tool_response>z", "ids": [87, 154845, 88, 220, 154845, 89]}
+{"text": "x<|assistant|>y <|assistant|>z", "ids": [87, 154828, 88, 220, 154828, 89]}
+{"text": "x<|begin_of_audio|>y <|begin_of_audio|>z", "ids": [87, 154834, 88, 220, 154834, 89]}
+{"text": "x<|begin_of_box|>y <|begin_of_box|>z", "ids": [87, 154852, 88, 220, 154852, 89]}
+{"text": "x<|begin_of_image|>y <|begin_of_image|>z", "ids": [87, 154830, 88, 220, 154830, 89]}
+{"text": "x<|begin_of_transcription|>y <|begin_of_transcription|>z", "ids": [87, 154836, 88, 220, 154836, 89]}
+{"text": "x<|begin_of_video|>y <|begin_of_video|>z", "ids": [87, 154832, 88, 220, 154832, 89]}
+{"text": "x<|code_middle|>y <|code_middle|>z", "ids": [87, 154839, 88, 220, 154839, 89]}
+{"text": "x<|code_prefix|>y <|code_prefix|>z", "ids": [87, 154838, 88, 220, 154838, 89]}
+{"text": "x<|code_suffix|>y <|code_suffix|>z", "ids": [87, 154840, 88, 220, 154840, 89]}
+{"text": "x<|end_of_audio|>y <|end_of_audio|>z", "ids": [87, 154835, 88, 220, 154835, 89]}
+{"text": "x<|end_of_box|>y <|end_of_box|>z", "ids": [87, 154853, 88, 220, 154853, 89]}
+{"text": "x<|end_of_image|>y <|end_of_image|>z", "ids": [87, 154831, 88, 220, 154831, 89]}
+{"text": "x<|end_of_transcription|>y <|end_of_transcription|>z", "ids": [87, 154837, 88, 220, 154837, 89]}
+{"text": "x<|end_of_video|>y <|end_of_video|>z", "ids": [87, 154833, 88, 220, 154833, 89]}
+{"text": "x<|endoftext|>y <|endoftext|>z", "ids": [87, 154820, 88, 220, 154820, 89]}
+{"text": "x<|image|>y <|image|>z", "ids": [87, 154854, 88, 220, 154854, 89]}
+{"text": "x<|observation|>y <|observation|>z", "ids": [87, 154829, 88, 220, 154829, 89]}
+{"text": "x<|system|>y <|system|>z", "ids": [87, 154826, 88, 220, 154826, 89]}
+{"text": "x<|user|>y <|user|>z", "ids": [87, 154827, 88, 220, 154827, 89]}
+{"text": "x<|video|>y <|video|>z", "ids": [87, 154855, 88, 220, 154855, 89]}
+{"text": "x[MASK]y [MASK]z", "ids": [87, 154821, 88, 220, 154821, 89]}
+{"text": "x[gMASK]y [gMASK]z", "ids": [87, 154822, 88, 220, 154822, 89]}
+{"text": "x[sMASK]y [sMASK]z", "ids": [87, 154823, 88, 220, 154823, 89]}
