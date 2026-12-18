@@ -10,9 +10,12 @@ weights. The GPU stage (rung c) is compared with these files layer by layer: the
 the BF16 one-ulp rule is where to look. Stage 0 starts from the embedding; a later stage takes `--streams-in`
 (a layer file of the previous stage).
 
-NVFP4 linears (the dense MLPs of layers 0-2 and the routed experts) are computed as the checkpoint defines them:
-weights dequantized exactly (nvfp4.dequant_weight), activations through the W4A4 quantizer (nvfp4.fake_quant_act)
-with each projection's static input_scale. Everything else is BF16 as the model code rounds it (ref_layers.py).
+NVFP4 linears (the dense MLPs of layers 0-2 and the routed experts) are computed in the form of the serving
+kernels on the boxes' GPU class (a CUTLASS block-scaled GEMM: F32 accumulator, alpha applied once in an F32 epilogue,
+BF16 out; docs/glm53-advisor-seq.md section 7): activations through the W4A4 quantizer (nvfp4.quant_act) with each
+projection's static input_scale; the sum of (E2M1 code x E4M3 block scale) products in float64, rounded to F32; times
+alpha = F32(input_scale * weight_scale_2) in F32; then BF16. The accumulator's own summation order is not modelled.
+Everything else is BF16 as the model code rounds it (ref_layers.py).
 Needs numpy only; reads the shards with memmap, so the stage's weights are never all in memory at once.
 """
 from __future__ import annotations
@@ -72,15 +75,24 @@ class Weights:
         return np.float32(np.asarray(self.raw(name)[0])[0])
 
     def nvfp4(self, prefix):
-        """(dequantized F32 weight [N, K], input_scale) of an NVFP4 linear."""
-        w = nvfp4.dequant_weight(np.asarray(self.raw(prefix + ".weight")[0]),
-                                 np.asarray(self.raw(prefix + ".weight_scale")[0]), self.scalar(prefix + ".weight_scale_2"))
-        return w.astype(np.float64), self.scalar(prefix + ".input_scale")
+        """(weight units [N, K] = E2M1 code x E4M3 block scale, exact in F64; input_scale; alpha) of an NVFP4 linear."""
+        u = nvfp4.E2M1[nvfp4.unpack(np.asarray(self.raw(prefix + ".weight")[0]))].astype(np.float64)
+        s = nvfp4.E4M3[np.asarray(self.raw(prefix + ".weight_scale")[0], dtype=np.uint8)].astype(np.float64)
+        isc = self.scalar(prefix + ".input_scale")
+        return u * np.repeat(s, 16, axis=-1), isc, np.float32(isc * self.scalar(prefix + ".weight_scale_2"))
 
 
-def a4(x, input_scale):
-    """The activation of a W4A4 product (BF16 in, as the model hands it over)."""
-    return nvfp4.fake_quant_act(np.asarray(x, dtype=np.float32), input_scale).astype(np.float64)
+def nvfp4_mm(x, w):
+    """BF16(F32(alpha) * F32(sum of activation units x weight units)): the kernels' epilogue, as fix_moe.nvfp4_linear."""
+    wu, isc, alpha = w
+    q, sc = nvfp4.quant_act(np.asarray(x, dtype=np.float32), isc)
+    xu = nvfp4.E2M1[q].astype(np.float64) * np.repeat(nvfp4.E4M3[sc].astype(np.float64), 16, axis=-1)
+    return nvfp4_product(xu, wu, alpha)
+
+
+def nvfp4_product(xu, wu, alpha):
+    """The epilogue: the float64 unit sum rounded to F32 (the accumulator), one F32 multiply by alpha, then BF16."""
+    return bf16(np.float32(alpha) * (xu @ wu.T).astype(np.float32))
 
 
 def block_norm(x, w):
@@ -92,12 +104,9 @@ def block_norm(x, w):
 
 def swiglu_nvfp4(x, W, prefix, limit=10.0):
     """The clamped SwiGLU with NVFP4 gate/up/down and W4A4 activations."""
-    gw, gs = W.nvfp4(prefix + ".gate_proj")
-    uw, us = W.nvfp4(prefix + ".up_proj")
-    dw, ds = W.nvfp4(prefix + ".down_proj")
-    g = np.minimum(bf16(a4(x, gs) @ gw.T), limit)
-    u = np.clip(bf16(a4(x, us) @ uw.T), -limit, limit)
-    return bf16(a4(bf16(bf16(silu(g)) * u), ds) @ dw.T)
+    g = np.minimum(nvfp4_mm(x, W.nvfp4(prefix + ".gate_proj")), limit)
+    u = np.clip(nvfp4_mm(x, W.nvfp4(prefix + ".up_proj")), -limit, limit)
+    return nvfp4_mm(bf16(bf16(silu(g)) * u), W.nvfp4(prefix + ".down_proj"))
 
 
 def kda_weights(W, L):

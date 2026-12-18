@@ -217,7 +217,7 @@ with its reason before that run):
 - Memory: weights, scratch and sessions against 128 GB (MemAvailable before and after the load).
 - The free-running pass and the chained taps are reported, never judged.
 
-Changes, all before any real-weight run:
+Changes (1-4 before any real-weight run; 5 after it, to the reference only):
 1. Blocks are judged on the reference's own input, not chained: a chained tap measures the model's conditioning as
    much as the kernels. On the synthetic checkpoint (`tests/glm53/synth_ckpt.py`) the reference itself moves its MLP
    output by 6e-2 relative L2 when ten of 26,624 input elements move by one ulp (the A4 quantiser re-picks block
@@ -238,6 +238,17 @@ Changes, all before any real-weight run:
    after a synthetic KDA layer missed it by 48 ulp against the chained reference. Its replacement is the audit
    clause above (every element beyond 1 ulp traced step by step, else FAIL); until 13:50Z audit_kda.py had no exit
    status, so that clause could not fail for KDA.
+
+5. After the first real-weight run (12-18, decided by the lane's coordinator before any reference was regenerated),
+   a change to the REFERENCE, not to the rule: `ref_real.py`'s NVFP4 products take the serving kernels' epilogue form,
+   BF16(F32(alpha) * F32(sum of code x block-scale products)), the form `fix_moe.py` already gives the kernel tests.
+   Before, each weight was scaled by its global scale in F32 before the sum. Cause: on short-00, one layer-4 up_proj
+   value lies 0.15 F32 ulp from a BF16 midpoint; the F32 accumulator lands on the midpoint and BF16 ties to even, the
+   old reference rounded it the other way, and one E2M1 code of the down input flipped (1,255 elements of one token
+   beyond 1 ulp; mlp 98.82 % within 1 ulp). The upstream serving kernels for the boxes' GPU class round the same way
+   as the engine (CUTLASS block-scaled MoE GEMM: F32 accumulator, alpha once in an F32 epilogue, BF16 out; pinned in
+   `tests/glm53/PROVENANCE.md`); no upstream path rounds the exact sum once. With the new form the same layer gives
+   mlp 99.99 % within 1 ulp, max 4 ulp. No threshold changed; rung c stays judged as written above.
 
 The synthetic checkpoint (random weights at the real sizes) misses the streams cosine at layers 0, 1 and 3
 (0.99974, 0.99963, 0.99982) while every block on the reference's input passes: the random weights' conditioning
@@ -283,6 +294,16 @@ BUG" cannot be the bar):
 4. Near ties in greedy argmax: a first divergence inside the rented model's own measured noise (its repeats at
    temperature 0 part at logprob gaps up to about 4 nats, `tests/glm53/ref/NOISE.md`) is reported with its margin as
    noise, not as a match.
+5. **MoE gate/up on the rented GPUs.** Their default NVFP4 MoE path (a fused GEMM on the SM100 class) never writes
+   gate/up as BF16: SwiGLU and the FP4 quantisation of the down input run on the F32 accumulators in its epilogue.
+   The engine, the rung c reference and the serving path for the boxes' own GPU class round gate/up to BF16 first.
+6. **SwiGLU rounding.** The engine and the reference take the model code's form (silu(gate) rounded to BF16 before
+   the product with up, the product rounded again); every serving path computes silu(gate) * up in F32 from the BF16
+   inputs and rounds once.
+7. **Expert combine.** The engine adds the weighted expert rows in BF16 in ascending expert order (the model code);
+   serving paths accumulate the top-8 in F32 and round once, or add BF16 rows with atomics in no fixed order.
+   Items 5-7 move single E2M1 codes of MoE inputs; a rung f BUG whose first divergence follows such a flip is listed
+   with the item as its suspected cause (f5) and re-run with that form before any engine change.
 
 ## 9. Test plan summary and order of work
 

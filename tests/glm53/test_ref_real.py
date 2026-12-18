@@ -23,6 +23,7 @@ sys.path.insert(0, HERE)
 import g53bin  # noqa: E402
 import nvfp4  # noqa: E402
 from ref_layers import router  # noqa: E402
+from ref_real import nvfp4_product  # noqa: E402
 
 P = "model.language_model."
 D, H, KD, E, TOPK, NL = 64, 4, 16, 8, 2, 5
@@ -115,6 +116,21 @@ def run(*args):
     subprocess.run([sys.executable, os.path.join(HERE, "ref_real.py"), *args], check=True, stdout=subprocess.DEVNULL)
 
 
+def product_form():
+    """The NVFP4 product rounds where the kernels' epilogue rounds: F32 accumulator, F32 alpha, then BF16.
+
+    Three 16-blocks give a unit sum of 1028 + 2^-16 (block scales 16x4, 1x1, 2^-9 x 2^-7), alpha 2^-10: the exact
+    value 1 + 2^-8 + 2^-26 lies 1/8 F32 ulp above a BF16 midpoint. The accumulator holds 1028 (2^-16 is below its
+    half ulp), the midpoint ties to even: 1.0. Rounding the exact value once would give 1.0078125.
+    """
+    xu = np.zeros((1, 48)); wu = np.zeros((1, 48))
+    xu[0, 0], wu[0, 0] = 4 * 16.0, 4 * 4.0
+    xu[0, 16], wu[0, 16] = 1.0, 4.0
+    xu[0, 32], wu[0, 32] = 2.0 ** -9, 2.0 ** -7
+    got = float(nvfp4_product(xu, wu, np.float32(2.0 ** -10))[0, 0])
+    return [] if got == 1.0 else [f"NVFP4 product form: {got} (the epilogue form gives 1.0)"]
+
+
 def main() -> int:
     rng = np.random.default_rng(20261218)
     tensors = build(rng)
@@ -127,7 +143,7 @@ def main() -> int:
         run(ck, os.path.join(d, "s0"), "--tokens", toks, "--layers", "0-1")
         run(ck, os.path.join(d, "s1"), "--tokens", toks, "--layers", f"2-{NL - 1}",
             "--streams-in", os.path.join(d, "s0", "layer_1.g53"))
-        fails = []
+        fails = product_form()
         for L in range(2, NL):
             a = g53bin.read(os.path.join(d, "one", f"layer_{L}.g53"))["streams"]
             b = g53bin.read(os.path.join(d, "s1", f"layer_{L}.g53"))["streams"]
