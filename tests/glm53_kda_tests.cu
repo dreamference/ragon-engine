@@ -3,7 +3,8 @@
 // Usage: ragon-glm53-kda-tests FIXTURE_DIR. Pass rules: the state F32 within 1e-4, the window exact; the output is
 // rounded to BF16 twice (the recurrence's output, then the gated norm's), so where the F32 recurrence and the
 // float64 reference fall on two sides of the first rounding the output may move 2 ulp: every element beyond one
-// ulp must be such a case (the reference's unrounded value within 2e-6 relative of a BF16 midpoint) and there may
+// ulp must be such a case (the reference's unrounded value within 2e-6 relative of a BF16 midpoint, the output
+// within 3 ulp) and there may
 // be at most 0.1 % of them; the rest is check.hpp's BF16 rule.
 #include "glm53/check.hpp"
 
@@ -60,7 +61,7 @@ int main(int argc, char** argv) {
       ++moved;
       const float r = raw[i], step = std::ldexp(1.f, std::ilogb(std::fmax(std::fabs(r), 1e-30f)) - 7);
       const float mid = std::floor(r / step) * step + 0.5f * step;  // the BF16 midpoint next to the raw value
-      if (!(std::fabs(r - mid) <= 2e-6f * std::fabs(r))) ++unexplained;
+      if (!(std::fabs(r - mid) <= 2e-6f * std::fabs(r)) || std::fabs(g - w) > 3 * ulp) ++unexplained;
       want_kept[i] = g;  // judged here; check_bf16 judges the rest
     }
     const bool rule = unexplained == 0 && moved * 1000 <= want.size();
