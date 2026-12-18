@@ -358,6 +358,21 @@ endif()
 add_executable(ragon-kernel-tests tests/kernel_tests.cu)
 target_link_libraries(ragon-kernel-tests PRIVATE ragon_core)
 add_test(NAME kernels COMMAND ragon-kernel-tests)
+
+# GLM-5.3-Flash layer kernels, one file per kind (src/core/glm53/<kind>.cu with tests/glm53_<kind>_tests.cu), each
+# checked against the fixtures tests/glm53/fixtures.py writes into the build directory (docs/glm53-advisor-seq.md).
+set(GLM53_KINDS mhc)
+add_test(NAME glm53_fixtures COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53/fixtures.py
+         ${CMAKE_CURRENT_BINARY_DIR}/glm53_fixtures)
+set_tests_properties(glm53_fixtures PROPERTIES FIXTURES_SETUP glm53_fixtures)
+foreach(k ${GLM53_KINDS})
+  target_sources(ragon_core PRIVATE src/core/glm53/${k}.cu)
+  add_executable(ragon-glm53-${k}-tests tests/glm53_${k}_tests.cu)
+  target_include_directories(ragon-glm53-${k}-tests PRIVATE tests)
+  target_link_libraries(ragon-glm53-${k}-tests PRIVATE ragon_core)
+  add_test(NAME glm53_${k} COMMAND ragon-glm53-${k}-tests ${CMAKE_CURRENT_BINARY_DIR}/glm53_fixtures)
+  set_tests_properties(glm53_${k} PROPERTIES FIXTURES_REQUIRED glm53_fixtures)
+endforeach()
 add_executable(ragon-tree-tests tests/tree_tests.cu)
 target_link_libraries(ragon-tree-tests PRIVATE ragon_core)
 add_test(NAME tree COMMAND ragon-tree-tests)

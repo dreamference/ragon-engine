@@ -75,6 +75,8 @@ LAYERS: dict[str, tuple[str, ...]] = {
         "src/core/stream_gemm_hip.cu", "src/core/prefill_gemm_hip.cu", "src/core/gemm_bf16_hip.cu",
         "src/core/prefill_gdn_hip.cu", "src/core/launch_log_hip.cu",
         "src/backend/metal/device.hpp", "src/backend/metal/device.mm",
+        # GLM-5.3-Flash layer kernels, one header and translation unit per layer kind.
+        "src/core/glm53/",
     ),
     "kernels": (
         "src/core/attention_body.cuh", "src/core/attention_body_hip.cuh", "src/core/elem.cuh",
