@@ -20,8 +20,11 @@ weights and inputs were fed to the upstream modules and the outputs compared:
 
 - In F32 (the port's `bf16()` set to the identity) every layer agrees with upstream to about 1e-7 relative: mHC
   bit for bit, the KDA core (output 2.5e-7, state 2e-7), router weights 1.2e-7 with sums 2.5, MoE, MLA dense.
-- In BF16 the fixtures differ from upstream at five places; each one, patched into the port, makes that layer
-  equal to upstream bit for bit:
+- In BF16 the fixtures differed from upstream at five places when this cross-check ran; each one, patched into the
+  port, made that layer equal to upstream bit for bit. The port has since taken 1-4 (it rounds where upstream
+  rounds), and 5 stays a tie order, the one upstream picks with `deterministic=True`. Since then its MLA attention
+  is the absorbed form with F32 scores of the serving kernels (design note section 7, changes 2 and 3), so MLA
+  layers no longer equal upstream's eager attention bit for bit; their norms (4) still round as upstream does:
   1. KDA: upstream rounds `sigmoid(b_proj(x))` (beta) to BF16; the port keeps it F32 (layer error 0.57 %).
   2. MoE: upstream rounds `silu(gate)` to BF16 before the product with `up`, in the routed and the shared expert.
   3. MoE: upstream rounds each expert's weighted output to BF16 and accumulates in BF16 in expert order
@@ -33,4 +36,5 @@ weights and inputs were fed to the upstream modules and the outputs compared:
      lower-index-first order at all 23 positions.
 - Not compared: the cached decode path (stepped output, recurrent and conv state).
 
-`ref_draft.py` reuses `mla_layer` and `moe`, so `draft.npz` carries differences 2-4 until the port takes them.
+`ref_draft.py` reuses `mla_layer` and `moe`: in `draft.npz` the MoE and the MLA norms round where upstream rounds
+(differences 2-4 taken) and the MLA attention is the absorbed form above.
