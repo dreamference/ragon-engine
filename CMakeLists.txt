@@ -254,6 +254,9 @@ add_test(NAME fork_bench COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DI
 add_test(NAME layers COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_layers.py)
 add_test(NAME layers_selftest COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_layers_test.py)
 add_test(NAME validate_selftest COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/validate/validate_test.py)
+# GLM-5.3-Flash ladder rungs a and b without weights (docs/glm53-advisor-seq.md section 7).
+add_test(NAME glm53_manifest COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53/test_manifest.py)
+add_test(NAME glm53_ref_layers COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53/ref_layers.py)
 # host only: the serving gate's pass rule and ballast sizing (bench/gate, docs/serving-gate.md)
 add_test(NAME serving_gate COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/bench/gate/gate_test.py)
 
