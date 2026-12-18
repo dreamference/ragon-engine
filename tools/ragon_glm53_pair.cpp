@@ -16,7 +16,8 @@
 // seconds, default 900: stage 1 reloads its weights after a restart); the exit code is then 3. Answers already in
 // --out are skipped and new ones appended, so a run resumes; --max-seconds S starts no answer after S seconds (exit
 // code 4 while answers are left): runs in blocks that fit a GPU hold.
-// Options: --max-chunk N (prefill rows per run, default 512), --max-context N (default 32768).
+// Options: --max-chunk N (prefill rows per run, default 512), --max-context N (default 65,536: the longest reference
+// prompt, 31,331 tokens, and a high-effort answer of 4,096).
 //   ragon-glm53-pair --check-render --prompts FILE --tokenizer FILE [--efforts E]   checks the renders only (no model)
 #include <openssl/evp.h>
 
@@ -321,7 +322,7 @@ int main(int argc, char** argv) {
     const auto t0 = std::chrono::steady_clock::now();
     Glm53StageModel st(a.at("--ckpt"), first, last,
                        a.count("--max-chunk") ? std::stoi(a.at("--max-chunk")) : 512,
-                       a.count("--max-context") ? std::stoi(a.at("--max-context")) : 32768);
+                       a.count("--max-context") ? std::stoi(a.at("--max-context")) : 65536);
     std::fprintf(stderr, "stage %d: layers %d-%d of %d%s%s loaded in %.1f s, %.2f GB per conversation\n", stage, first,
                  last, st.layers(), st.has_embed() ? ", embedding" : "", st.has_head() ? ", head" : "",
                  std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),

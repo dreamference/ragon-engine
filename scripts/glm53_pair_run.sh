@@ -10,7 +10,7 @@
 # DIR (on both boxes): ragon-glm53-pair, prompts.jsonl, tokenizer.json, the link keys k0 (box 0) and k1 (box 1) and
 # the peer files peers0 (box 1's public key) and peers1 (box 0's); advisor setup writes these from the node pairing.
 # CKPT (on both boxes): the checkpoint directory. Stage 0 = layers 0..cut-1 with the embedding on box 0, stage 1 =
-# the rest with the head on box 1. Answers go to DIR/pair-<effort>.jsonl on box 0 and are copied to LOCAL_DIR; a run
+# the rest with the head on box 1. Answers go to DIR/pair.jsonl on box 0 and are copied to LOCAL_DIR; a run
 # resumes where the last stopped. --max-seconds bounds one block (stage 0 starts no answer after it; exit 4 while
 # answers are left). --compare REPO --refs REFS runs REPO/tests/tools/glm53_ref/compare.py per effort (exit 1: a BUG).
 # Each stage needs its whole weights in memory (about 95 GB): free the boxes first.
@@ -47,19 +47,16 @@ ssh "$box1" "timeout 900 bash -c 'until grep -q listening $dir/stage1.log; do ki
 ssh "$box1" "head -n 1 $dir/stage1.log"
 
 rc=0
-for e in ${efforts//,/ }; do
-  echo "== stage 0: layers 0-$((cut - 1)) on $box0, effort $e"
-  ssh "$box0" "cd $dir && ./ragon-glm53-pair --ckpt $ckpt --stage 0 --layers 0-$((cut - 1)) --peer $addr1:$port \
-    --link-key k0 --link-peers peers0 --prompts prompts.jsonl --tokenizer tokenizer.json --efforts $e $only_arg \
-    --max-seconds $max_seconds --out pair-$e.jsonl 2> stage0-$e.log" || rc=$?
-  ssh "$box0" "tail -n 3 $dir/stage0-$e.log"
-  scp -q "$box0:$dir/pair-$e.jsonl" "$box0:$dir/stage0-$e.log" "$out/"
-done
+echo "== stage 0: layers 0-$((cut - 1)) on $box0, efforts $efforts"
+ssh "$box0" "cd $dir && ./ragon-glm53-pair --ckpt $ckpt --stage 0 --layers 0-$((cut - 1)) --peer $addr1:$port \
+  --link-key k0 --link-peers peers0 --prompts prompts.jsonl --tokenizer tokenizer.json --efforts $efforts $only_arg \
+  --max-seconds $max_seconds --out pair.jsonl 2>> stage0.log" || rc=$?
+ssh "$box0" "tail -n 3 $dir/stage0.log"
+scp -q "$box0:$dir/pair.jsonl" "$box0:$dir/stage0.log" "$out/"
 scp -q "$box1:$dir/stage1.log" "$out/"
 if [ -n "$compare" ] && [ -n "$refs" ]; then
   echo "== rung f: the answers against the rented reference"
   scp -q "$box0:$dir/tokenizer.json" "$out/"
-  for e in ${efforts//,/ }; do cat "$out/pair-$e.jsonl"; done > "$out/pair.jsonl"
   python3 "$compare/tests/tools/glm53_ref/compare.py" --refs "$refs" --tokenizer "$out/tokenizer.json" \
     --engine "$out/pair.jsonl" --json "$out/compare.json" | tail -n 8 || rc=1
 fi
