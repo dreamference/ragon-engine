@@ -25,6 +25,11 @@ using link::Pick;
 // FNV-1a 64 over bytes: the logit row's digest.
 uint64_t fnv1a(const void* data, size_t bytes);
 
+// The greedy pick of a logit row of n: the first of equal maxima, its gap to the runner-up and the row's digest.
+// Any non-finite logit throws std::domain_error naming it: with a NaN in the row the maximum means nothing, so the
+// answer fails instead of going on with an arbitrary token.
+Pick pick_of(const float* logits, size_t n);
+
 // One stage's model, per conversation. A run takes up to max_rows() positions at the conversation's position and
 // advances it; its output rows stay in the stage until read_rows() or pick().
 class StageModel {
@@ -86,7 +91,11 @@ class Driver {
 // connection drops every conversation that crossed it.
 class StageServer {
  public:
-  StageServer(StageModel& stage, link::Link& link);
+  // A connection holds at most this many open conversations: each holds its cache on the GPU, and an OPEN beyond
+  // it is answered by ERROR oom and opens nothing. Four is the pair's first several-at-once target; the loop holds
+  // one at a time.
+  static constexpr size_t kMaxSessions = 4;
+  StageServer(StageModel& stage, link::Link& link, size_t max_sessions = kMaxSessions);
   void run();   // until stop()
   void stop();  // from another thread
   uint64_t rows_done() const { return rows_done_; }
@@ -95,6 +104,7 @@ class StageServer {
   void fail(uint32_t session, uint32_t epoch, link::Code code, const std::string& why);
   StageModel& stage_;
   link::Link& link_;
+  size_t max_sessions_;
   std::map<uint32_t, uint32_t> epoch_of_;  // open conversations and the connection they came on
   std::atomic<bool> stop_{false};
   std::atomic<uint64_t> rows_done_{0};

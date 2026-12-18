@@ -5,7 +5,13 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cmath>
 #include <cstring>
+#include <functional>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <sstream>
 #include <map>
 #include <memory>
 #include <random>
@@ -14,7 +20,10 @@
 #include <thread>
 #include <vector>
 
+#include <unistd.h>
+
 #include "advisor/pair.hpp"
+#include "advisor/pair_run.hpp"
 #include "link/link.hpp"
 #include "link/secure.hpp"
 #include "link/standin.hpp"
@@ -127,8 +136,9 @@ struct Stage1 {
   Standin model;
   std::unique_ptr<StageServer> server;
   std::thread thread;
-  Stage1(const OwnKey& k1, const OwnKey& k0, uint16_t port, uint32_t chunk, bool skip_first = false)
-      : link(std::make_unique<Link>(config(1, true, k1, k0, port))), model(1, 1, chunk, skip_first) {
+  Stage1(const OwnKey& k1, const OwnKey& k0, uint16_t port, uint32_t chunk, bool skip_first = false,
+         std::chrono::microseconds per_run = {})
+      : link(std::make_unique<Link>(config(1, true, k1, k0, port))), model(1, 1, chunk, skip_first, per_run) {
     server = std::make_unique<StageServer>(model, *link);
     thread = std::thread([this] { server->run(); });
   }
@@ -287,6 +297,180 @@ void test_picks_payload() {
          "TOKEN payload: 16 bytes per pick, the row count checked");
 }
 
+// The greedy pick: the first of equal maxima and its gap; any non-finite logit anywhere in the row fails the pick.
+void test_pick() {
+  const std::vector<float> row{1.f, 3.f, 3.f, 2.5f};
+  const Pick p = pick_of(row.data(), row.size());
+  expect(p.token == 1 && p.gap == 0.f && p.digest == fnv1a(row.data(), 16), "pick: the first of equal maxima, gap 0");
+  const std::vector<float> lead{0.f, -1.f, 2.f};
+  expect(pick_of(lead.data(), 3).token == 2 && pick_of(lead.data(), 3).gap == 2.f, "pick: the top-2 gap");
+  for (float bad : {std::nanf(""), std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity()}) {
+    for (size_t at : {0, 2, 3}) {
+      std::vector<float> l{1.f, 5.f, 2.f, 0.f};
+      l[at] = bad;
+      bool threw = false;
+      try {
+        pick_of(l.data(), l.size());
+      } catch (const std::domain_error&) {
+        threw = true;
+      }
+      expect(threw, "pick: " + std::to_string(bad) + " at " + std::to_string(at) + " fails the pick");
+    }
+  }
+}
+
+bool refused(const std::function<void()>& f, const std::string& word) {
+  try {
+    f();
+  } catch (const RunMismatch& e) {
+    return std::string(e.what()).find(word) != std::string::npos;
+  }
+  return false;
+}
+
+// The pair tool's run record: renders judged against the reference hash; resume only into the same run identity.
+void test_run_record() {
+  expect(ids_sha256({1, 2, 154820}) == "710d038521d72e31297720d0ff460970bc2da3f39fe8fe4a3da2a19ecc98173e",
+         "run record: ids_sha256 is the sha256 of json.dumps(ids)");
+  const PairJob a{"p1", "low", {1, 2, 154820}, 2048, ids_sha256({1, 2, 154820})};
+  PairJob b{"p2", "high", {7, 8}, 4096, ids_sha256({7, 9})}, c{"p3", "low", {5}, 2048, ""};
+  const auto bad = render_mismatches({a, b, c});
+  expect(bad == std::vector<std::string>{"p2 high"}, "run record: a render that differs from its hash is named");
+
+  nlohmann::ordered_json run;
+  run["build"] = "aa";
+  run["ckpt"] = {{"revision", "r1"}, {"digest", "0011"}};
+  run["cut"] = 24;
+  run["layers"] = 46;
+  run["stop"] = {154820, 154827};
+  run["max_chunk"] = 512;
+  auto line = [&](const PairJob& j, const nlohmann::ordered_json& r) {
+    nlohmann::ordered_json o;
+    o["prompt_id"] = j.id;
+    o["effort"] = j.effort;
+    o["run"] = r;
+    o["prompt_sha256"] = ids_sha256(j.tokens);
+    o["max_new"] = j.max_new;
+    o["ids"] = {3, 154820};
+    return o.dump() + "\n";
+  };
+  std::istringstream same(line(a, run));
+  const AnsweredMap done = read_answered(same, run);
+  expect(done.size() == 1 && already_answered(done, a) && !already_answered(done, c),
+         "run record: an answer of the same run is kept, others run");
+  for (const char* key : {"build", "cut", "stop", "max_chunk"}) {
+    nlohmann::ordered_json other = run;
+    other[key] = 1;
+    expect(refused([&] { std::istringstream in(line(a, other)); read_answered(in, run); }, key),
+           std::string("run record: another ") + key + " is refused");
+  }
+  nlohmann::ordered_json rev = run;
+  rev["ckpt"]["revision"] = "r2";
+  expect(refused([&] { std::istringstream in(line(a, rev)); read_answered(in, run); }, "ckpt"),
+         "run record: another checkpoint revision is refused");
+  nlohmann::ordered_json old = nlohmann::ordered_json::parse(line(a, run));
+  old.erase("run");
+  expect(refused([&] { std::istringstream in(old.dump()); read_answered(in, run); }, "no run identity"),
+         "run record: a line from before the record is refused");
+  PairJob more = a;
+  more.max_new = 4096;
+  expect(refused([&] { already_answered(done, more); }, "max_new"), "run record: another max_new is refused");
+  PairJob other_prompt = a;
+  other_prompt.tokens = {1, 2, 154827};
+  expect(refused([&] { already_answered(done, other_prompt); }, "prompt ids"),
+         "run record: another render of the same prompt is refused");
+
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::temp_directory_path() / ("pair-tests-ckpt-" + std::to_string(::getpid()));
+  fs::create_directories(dir);
+  auto write = [&](const fs::path& f, const std::string& text) { std::ofstream(f, std::ios::binary) << text; };
+  write(dir / "config.json", "{\"num_hidden_layers\": 46}");
+  write(dir / "model-00001-of-00002.safetensors", "12345678");
+  write(dir / "model-00002-of-00002.safetensors", "1234");
+  const auto c1 = checkpoint_identity(dir.string());
+  const auto c1_slash = checkpoint_identity(dir.string() + "/");
+  write(dir / "model-00002-of-00002.safetensors", "12345");
+  const auto c2 = checkpoint_identity(dir.string());
+  write(dir.string() + ".revision", "1d00738646cbb0c6d0a9eb403dac5f366f1473a7\n");
+  const auto c3 = checkpoint_identity(dir.string());
+  write(dir / "config.json", "{\"num_hidden_layers\": 47}");
+  const auto c4 = checkpoint_identity(dir.string());
+  expect(c1 == c1_slash && c1["revision"] == "" && c1 != c2 && c2["digest"] == c3["digest"] &&
+             c3["revision"] == "1d00738646cbb0c6d0a9eb403dac5f366f1473a7" && c3["digest"] != c4["digest"],
+         "run record: the checkpoint identity follows a weight file's size, the config and the revision file");
+  fs::remove_all(dir);
+  fs::remove(dir.string() + ".revision");
+}
+
+// Stage 1 holds at most kMaxSessions conversations per connection: one more OPEN is answered by ERROR oom.
+void test_session_cap() {
+  const OwnKey k0 = key(), k1 = key();
+  Stage1 s1(k1, k0, 0, 4);
+  Link l0(config(0, false, k0, k1, s1.link->port()));
+  l0.wait_up(Ms(3000));
+  const uint32_t e = l0.epoch();
+  Header open;
+  open.kind = Kind::Open;
+  const uint32_t cap = uint32_t(StageServer::kMaxSessions);
+  for (uint32_t id = 1; id <= cap + 1; ++id) {
+    open.session = id;
+    l0.send(e, open, {}, Ms(1000));
+  }
+  Event ev;
+  uint32_t err_session = 0, err_code = 0;
+  while (l0.next(&ev, Ms(2000))) {
+    if (ev.type == Event::Type::kMessage && ev.msg.h.kind == Kind::Error) {
+      err_session = ev.msg.h.session;
+      if (ev.msg.payload.size() >= 4) std::memcpy(&err_code, ev.msg.payload.data(), 4);
+      break;
+    }
+  }
+  expect(err_session == cap + 1 && Code(err_code) == Code::kOom && s1.model.open_count() == int(cap),
+         "cap: OPEN number " + std::to_string(cap + 1) + " on one connection gets ERROR " +
+             code_name(Code(err_code)) + ", " + std::to_string(s1.model.open_count()) + " stay open");
+  Header close;
+  close.kind = Kind::Close;
+  close.session = 1;
+  l0.send(e, close, {}, Ms(1000));
+  open.session = cap + 2;
+  l0.send(e, open, {}, Ms(1000));
+  std::string error;
+  while (l0.next(&ev, Ms(500))) {
+    if (ev.type == Event::Type::kMessage && ev.msg.h.kind == Kind::Error) {
+      error += " ERROR on " + std::to_string(ev.msg.h.session);
+    } else if (ev.type != Event::Type::kMessage) {
+      error += " link event " + std::to_string(int(ev.type));
+    }
+  }
+  expect(error.empty() && s1.model.open_count() == int(cap) && l0.epoch() == e,
+         "cap: a CLOSE frees a place for the next OPEN (" + std::to_string(s1.model.open_count()) +
+             " open" + error + ")");
+}
+
+// Answers that fail while the link stays up (stage 1 too slow for the deadline) release stage 1's conversation:
+// more failures than the cap on one connection, then an answer that runs and equals the reference.
+void test_release() {
+  const OwnKey k0 = key(), k1 = key();
+  Stage1 s1(k1, k0, 0, 4, false, std::chrono::microseconds(30000));
+  Link l0(config(0, false, k0, k1, s1.link->port()));
+  l0.wait_up(Ms(3000));
+  Standin st0(0, 0, 4);
+  Driver d(st0, &l0);
+  const auto p = prompt_of(6, 9);
+  int failed = 0;
+  const int n = int(StageServer::kMaxSessions) * 2 + 1;
+  for (int i = 0; i < n; ++i) {
+    GenerateConfig g = gen(5);
+    g.chunk_deadline = Ms(5);
+    failed += d.generate(p, g).end == Answer::End::kFailed;
+  }
+  const Answer b = d.generate(p, gen(5));
+  for (int i = 0; i < 100 && s1.model.open_count() != 0; ++i) std::this_thread::sleep_for(Ms(10));
+  expect(failed == n && b.end == Answer::End::kMaxNew && b.tokens == standin::reference(kModel, p, 5) &&
+             s1.model.open_count() == 0,
+         "release: " + std::to_string(failed) + " timed-out answers free stage 1's conversations; the next runs");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -294,8 +478,9 @@ int main(int argc, char** argv) {
   struct Case {
     const char* name;
     void (*fn)();
-  } cases[] = {{"payload", test_picks_payload}, {"single", test_single}, {"pair", test_pair},
-               {"wrong", test_wrong},           {"kill", test_kill}};
+  } cases[] = {{"payload", test_picks_payload}, {"single", test_single},   {"pair", test_pair},
+               {"wrong", test_wrong},           {"kill", test_kill},       {"pick", test_pick},
+               {"run", test_run_record},        {"cap", test_session_cap}, {"release", test_release}};
   for (const Case& c : cases) {
     if (only.empty() || only == c.name) c.fn();
   }

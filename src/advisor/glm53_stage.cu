@@ -1,7 +1,6 @@
 #include "advisor/glm53_stage.hpp"
 
 #include <algorithm>
-#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -127,13 +126,7 @@ Pick Glm53StageModel::pick() {
   const auto* last = static_cast<const gpu::bf16*>(streams_) + size_t(last_n_ - 1) * (row_bytes_ / 2);
   m_->head(last, 1, logits_, nullptr);
   check(gpu::memcpy_sync(host_logits_.data(), logits_, host_logits_.size() * 4, gpu::kD2H), "logits");
-  const float* l = host_logits_.data();
-  const int best = int(std::max_element(l, l + vocab_) - l);
-  float second = -std::numeric_limits<float>::infinity();
-  for (int i = 0; i < vocab_; ++i) {
-    if (i != best) second = std::max(second, l[i]);
-  }
-  return {uint32_t(best), l[best] - second, fnv1a(l, host_logits_.size() * 4)};
+  return pick_of(host_logits_.data(), host_logits_.size());
 }
 
 }  // namespace ragon::advisor

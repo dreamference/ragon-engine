@@ -1,0 +1,130 @@
+#include "advisor/pair_run.hpp"
+
+#include <openssl/evp.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+
+#include "advisor/pair.hpp"
+
+namespace ragon::advisor {
+namespace fs = std::filesystem;
+
+namespace {
+
+std::string hex(const unsigned char* b, unsigned n) {
+  static const char* d = "0123456789abcdef";
+  std::string out;
+  for (unsigned i = 0; i < n; ++i) {
+    out += d[b[i] >> 4];
+    out += d[b[i] & 15];
+  }
+  return out;
+}
+
+std::string sha256_hex(const std::string& s) {
+  unsigned char md[EVP_MAX_MD_SIZE];
+  unsigned int n = 0;
+  EVP_Digest(s.data(), s.size(), md, &n, EVP_sha256(), nullptr);
+  return hex(md, n);
+}
+
+std::string read_all(const std::string& path) {
+  std::ifstream f(path, std::ios::binary);
+  if (!f) throw std::runtime_error("cannot read " + path);
+  std::stringstream ss;
+  ss << f.rdbuf();
+  return ss.str();
+}
+
+}  // namespace
+
+std::string ids_sha256(const std::vector<uint32_t>& ids) {
+  std::string dumped = "[";
+  for (size_t i = 0; i < ids.size(); ++i) {
+    if (i) dumped += ", ";
+    dumped += std::to_string(ids[i]);
+  }
+  return sha256_hex(dumped + "]");
+}
+
+std::string file_sha256(const std::string& path) { return sha256_hex(read_all(path)); }
+
+std::vector<std::string> render_mismatches(const std::vector<PairJob>& jobs) {
+  std::vector<std::string> bad;
+  for (const PairJob& j : jobs) {
+    if (!j.want_sha256.empty() && ids_sha256(j.tokens) != j.want_sha256) bad.push_back(j.id + " " + j.effort);
+  }
+  return bad;
+}
+
+nlohmann::ordered_json checkpoint_identity(const std::string& dir) {
+  const fs::path d = fs::path(dir).lexically_normal();
+  const fs::path base = d.has_filename() ? d : d.parent_path();
+  std::string revision;
+  std::ifstream rev(base.string() + ".revision");
+  if (rev) std::getline(rev, revision);
+  std::string acc;
+  for (const char* f : {"config.json", "generation_config.json", "model.safetensors.index.json"}) {
+    if (fs::exists(base / f)) acc += std::string(f) + "\n" + read_all((base / f).string()) + "\n";
+  }
+  std::vector<std::pair<std::string, uintmax_t>> weights;
+  for (const auto& e : fs::directory_iterator(base)) {
+    if (e.is_regular_file() && e.path().extension() == ".safetensors") {
+      weights.push_back({e.path().filename().string(), e.file_size()});
+    }
+  }
+  if (weights.empty()) throw std::runtime_error("no *.safetensors in " + base.string());
+  std::sort(weights.begin(), weights.end());
+  for (const auto& [name, size] : weights) acc += name + " " + std::to_string(size) + "\n";
+  char digest[17];
+  std::snprintf(digest, sizeof digest, "%016llx", static_cast<unsigned long long>(fnv1a(acc.data(), acc.size())));
+  nlohmann::ordered_json j;
+  j["revision"] = revision;
+  j["digest"] = digest;
+  return j;
+}
+
+AnsweredMap read_answered(std::istream& in, const nlohmann::ordered_json& run) {
+  AnsweredMap done;
+  int n = 0;
+  for (std::string line; std::getline(in, line);) {
+    ++n;
+    if (line.empty()) continue;
+    const auto o = nlohmann::ordered_json::parse(line);
+    const std::string where = "line " + std::to_string(n) + " (" + o.value("prompt_id", "?") + " " +
+                              o.value("effort", "?") + ")";
+    if (!o.contains("run")) throw RunMismatch(where + " has no run identity: written before the run record");
+    const auto& r = o["run"];
+    for (auto it = run.begin(); it != run.end(); ++it) {
+      if (!r.contains(it.key()) || r[it.key()] != it.value()) {
+        throw RunMismatch(where + ": " + it.key() + " " + (r.contains(it.key()) ? r[it.key()].dump() : "missing") +
+                          ", this run's " + it.value().dump());
+      }
+    }
+    if (r.size() != run.size()) throw RunMismatch(where + ": its run identity has keys this run does not");
+    done[{o.at("prompt_id").get<std::string>(), o.at("effort").get<std::string>()}] = {
+        o.at("prompt_sha256").get<std::string>(), o.at("max_new").get<uint32_t>()};
+  }
+  return done;
+}
+
+bool already_answered(const AnsweredMap& done, const PairJob& job) {
+  const auto it = done.find({job.id, job.effort});
+  if (it == done.end()) return false;
+  const std::string sha = ids_sha256(job.tokens);
+  if (it->second.prompt_sha256 != sha) {
+    throw RunMismatch(job.id + " " + job.effort + ": answered for prompt ids " + it->second.prompt_sha256 +
+                      ", this run's " + sha);
+  }
+  if (it->second.max_new != job.max_new) {
+    throw RunMismatch(job.id + " " + job.effort + ": answered with max_new " + std::to_string(it->second.max_new) +
+                      ", this run's " + std::to_string(job.max_new));
+  }
+  return true;
+}
+
+}  // namespace ragon::advisor

@@ -11,7 +11,8 @@
 # the peer files peers0 (box 1's public key) and peers1 (box 0's); advisor setup writes these from the node pairing.
 # CKPT (on both boxes): the checkpoint directory. Stage 0 = layers 0..cut-1 with the embedding on box 0, stage 1 =
 # the rest with the head on box 1. Answers go to DIR/pair.jsonl on box 0 and are copied to LOCAL_DIR; a run
-# resumes where the last stopped. --max-seconds bounds one block (stage 0 starts no answer after it; exit 4 while
+# resumes where the last stopped, but only with the same binary, checkpoint, cut and budgets: stage 0 refuses a
+# pair.jsonl of another run (exit 5, nothing copied or compared; move DIR/pair.jsonl away to start over). --max-seconds bounds one block (stage 0 starts no answer after it; exit 4 while
 # answers are left). --compare REPO --refs REFS runs REPO/tests/tools/glm53_ref/compare.py per effort (exit 1: a BUG).
 # Each stage needs its whole weights in memory (about 95 GB): free the boxes first.
 set -euo pipefail
@@ -52,6 +53,10 @@ ssh "$box0" "cd $dir && ./ragon-glm53-pair --ckpt $ckpt --stage 0 --layers 0-$((
   --link-key k0 --link-peers peers0 --prompts prompts.jsonl --tokenizer tokenizer.json --efforts $efforts $only_arg \
   --max-seconds $max_seconds --out pair.jsonl 2>> stage0.log" || rc=$?
 ssh "$box0" "tail -n 3 $dir/stage0.log"
+if [ "$rc" = 5 ]; then
+  echo "stage 0 refused the run (above): nothing copied or compared" >&2
+  exit 5
+fi
 scp -q "$box0:$dir/pair.jsonl" "$box0:$dir/stage0.log" "$out/"
 scp -q "$box1:$dir/stage1.log" "$out/"
 if [ -n "$compare" ] && [ -n "$refs" ]; then

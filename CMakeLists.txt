@@ -261,7 +261,7 @@ if(OpenSSL_FOUND)
   add_executable(ragon-link-probe tools/ragon_link_probe.cpp)
   target_link_libraries(ragon-link-probe PRIVATE ragon_link)
   # The advisor pair over the link: the greedy loop and the stage server (host only; the model is behind StageModel).
-  add_library(ragon_pair STATIC src/advisor/pair.cpp)
+  add_library(ragon_pair STATIC src/advisor/pair.cpp src/advisor/pair_run.cpp)
   target_link_libraries(ragon_pair PUBLIC ragon_link)
   add_executable(ragon-pair-tests tests/pair_tests.cpp)
   target_link_libraries(ragon-pair-tests PRIVATE ragon_pair)

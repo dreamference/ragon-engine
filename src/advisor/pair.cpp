@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <exception>
+#include <limits>
 #include <new>
 #include <stdexcept>
 
@@ -41,6 +43,22 @@ uint64_t fnv1a(const void* data, size_t bytes) {
   uint64_t h = 1469598103934665603ull;
   for (size_t i = 0; i < bytes; ++i) h = (h ^ p[i]) * 1099511628211ull;
   return h;
+}
+
+Pick pick_of(const float* l, size_t n) {
+  if (n == 0) throw std::invalid_argument("pick of an empty logit row");
+  size_t best = 0;
+  for (size_t i = 0; i < n; ++i) {
+    if (!std::isfinite(l[i])) {
+      throw std::domain_error("logit " + std::to_string(i) + " is " + std::to_string(l[i]) + ": no greedy pick");
+    }
+    if (l[i] > l[best]) best = i;
+  }
+  float second = -std::numeric_limits<float>::infinity();
+  for (size_t i = 0; i < n; ++i) {
+    if (i != best) second = std::max(second, l[i]);
+  }
+  return {uint32_t(best), l[best] - second, fnv1a(l, n * sizeof(float))};
 }
 
 Driver::Driver(StageModel& stage, link::Link* link) : stage_(stage), link_(link) {
@@ -202,7 +220,8 @@ Answer Driver::generate(const std::vector<uint32_t>& prompt, const GenerateConfi
   }
 }
 
-StageServer::StageServer(StageModel& stage, link::Link& link) : stage_(stage), link_(link) {
+StageServer::StageServer(StageModel& stage, link::Link& link, size_t max_sessions)
+    : stage_(stage), link_(link), max_sessions_(max_sessions) {
   if (stage.has_embed() || !stage.has_head()) {
     throw std::invalid_argument("the stage server is the last stage of a pair: the head, no embedding");
   }
@@ -240,6 +259,14 @@ void StageServer::run() {
     const uint32_t id = in.session;
     if (in.kind == Kind::Open) {
       stage_.close(id);
+      epoch_of_.erase(id);
+      const size_t open_here = size_t(std::count_if(epoch_of_.begin(), epoch_of_.end(),
+                                                     [&](const auto& kv) { return kv.second == e.epoch; }));
+      if (open_here >= max_sessions_) {
+        fail(id, e.epoch, Code::kOom,
+             "open: " + std::to_string(open_here) + " conversations are open on this connection, the most it holds");
+        continue;
+      }
       try {
         stage_.open(id);
         epoch_of_[id] = e.epoch;

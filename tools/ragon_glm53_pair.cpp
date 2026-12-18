@@ -13,21 +13,23 @@
 // reads, {"prompt_id", "effort", "ids"} (the stop token included), with the pick's gap and logit digest per token,
 // "end" ("stop" or "max_new") and timings. A failed answer (the link lost, stage 1's ERROR) goes to stderr as a
 // JSON line with "error" instead and the run goes on with the next prompt once the link is back (at most --up-wait
-// seconds, default 900: stage 1 reloads its weights after a restart); the exit code is then 3. Answers already in
-// --out are skipped and new ones appended, so a run resumes; --max-seconds S starts no answer after S seconds (exit
-// code 4 while answers are left): runs in blocks that fit a GPU hold.
+// seconds, default 900: stage 1 reloads its weights after a restart); the exit code is then 3. Every line carries
+// the run identity (advisor/pair_run.hpp: this binary's sha256, the checkpoint, the cut, the stop set, the chunk)
+// with the prompt ids' sha256 and max_new; answers already in --out are skipped and new ones appended, so a run
+// resumes, but only into an --out of the same identity: any other (a rebuilt binary, another cut, checkpoint or
+// --max-new, a file from before the record) is refused before the model loads, exit code 5. So is a prompt whose
+// render differs from the reference's ids_sha256. --max-seconds S starts no answer after S seconds (exit code 4
+// while answers are left): runs in blocks that fit a GPU hold. Both stages must run the same binary on the same
+// checkpoint at the same cut: HELLO refuses anything else.
 // Options: --max-chunk N (prefill rows per run, default 512), --max-context N (default 65,536: the longest reference
 // prompt, 31,331 tokens, and a high-effort answer of 4,096).
 //   ragon-glm53-pair --check-render --prompts FILE --tokenizer FILE [--efforts E]   checks the renders only (no model)
-#include <openssl/evp.h>
-
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <fstream>
 #include <map>
 #include <memory>
-#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -37,6 +39,7 @@
 
 #include "advisor/glm53_stage.hpp"
 #include "advisor/pair.hpp"
+#include "advisor/pair_run.hpp"
 #include "link/link.hpp"
 #include "link/secure.hpp"
 #include "tokenizer/chat_template.hpp"
@@ -48,6 +51,7 @@ using ragon::advisor::Answer;
 using ragon::advisor::Driver;
 using ragon::advisor::GenerateConfig;
 using ragon::advisor::Glm53StageModel;
+using ragon::advisor::PairJob;
 using ragon::advisor::StageServer;
 namespace link = ragon::link;
 
@@ -91,19 +95,6 @@ std::string hex64(uint64_t v) {
   return b;
 }
 
-std::string sha256_hex(const std::string& s) {
-  unsigned char md[32];
-  unsigned int n = 0;
-  EVP_Digest(s.data(), s.size(), md, &n, EVP_sha256(), nullptr);
-  std::string out;
-  for (unsigned i = 0; i < n; ++i) {
-    char b[3];
-    std::snprintf(b, sizeof b, "%02x", md[i]);
-    out += b;
-  }
-  return out;
-}
-
 // The layer range "A-B", inclusive.
 void layer_range(const std::string& s, int* a, int* b) {
   const size_t dash = s.find('-');
@@ -132,16 +123,21 @@ std::vector<uint32_t> stop_set(const std::string& dir) {
   return {};
 }
 
+// The decoder layers in the checkpoint's config.json (text_config's when it has one).
+int config_layers(const std::string& dir) {
+  const nlohmann::json c = nlohmann::json::parse(read_file(dir + "/config.json"));
+  return (c.contains("text_config") ? c["text_config"] : c).at("num_hidden_layers").get<int>();
+}
+
 link::LinkConfig link_config(const std::map<std::string, std::string>& a, const Glm53StageModel& st, int cut,
                              uint32_t stage) {
   if (!a.count("--link-key") || !a.count("--link-peers")) usage();
   link::LinkConfig c;
   c.key = link::load_own_key(a.at("--link-key"));
   c.pinned = link::load_pinned_keys(a.at("--link-peers"));
-  c.me.build = "ragon-glm53-pair-1";
-  // Both stages must hold the same checkpoint split at the same layer: HELLO refuses anything else.
-  const std::string config = read_file(a.at("--ckpt") + "/config.json");
-  c.me.manifest = "glm53 config " + hex64(ragon::advisor::fnv1a(config.data(), config.size())) + " cut " +
+  // Both stages must run the same binary on the same checkpoint split at the same layer: HELLO refuses anything else.
+  c.me.build = "ragon-glm53-pair " + ragon::advisor::file_sha256("/proc/self/exe").substr(0, 16);
+  c.me.manifest = "glm53 ckpt " + ragon::advisor::checkpoint_identity(a.at("--ckpt")).dump() + " cut " +
                   std::to_string(cut) + " of " + std::to_string(st.layers());
   c.me.row_bytes = st.row_bytes();
   c.me.stage = stage;
@@ -149,21 +145,14 @@ link::LinkConfig link_config(const std::map<std::string, std::string>& a, const 
   return c;
 }
 
-struct Job {
-  std::string id, effort;
-  std::vector<uint32_t> tokens;
-  uint32_t max_new = 0;
-  std::string render_check;  // "" (no reference hash), "ok" or "mismatch"
-};
-
-std::vector<Job> jobs_from(const std::map<std::string, std::string>& a) {
-  std::vector<Job> jobs;
+std::vector<PairJob> jobs_from(const std::map<std::string, std::string>& a) {
+  std::vector<PairJob> jobs;
   const uint32_t max_new = a.count("--max-new") ? uint32_t(std::stoul(a.at("--max-new"))) : 0;
   if (a.count("--tokens")) {
     if (!max_new) usage();
     int k = 0;
     for (const std::string& p : split(a.at("--tokens"), ';')) {
-      Job j{"t" + std::to_string(k++), "", {}, max_new, ""};
+      PairJob j{"t" + std::to_string(k++), "", {}, max_new, ""};
       for (const std::string& t : split(p, ',')) j.tokens.push_back(uint32_t(std::stoul(t)));
       jobs.push_back(std::move(j));
     }
@@ -184,17 +173,9 @@ std::vector<Job> jobs_from(const std::map<std::string, std::string>& a) {
       ragon::ChatOptions o;
       o.reasoning_effort = eff;
       const std::string text = ragon::render_glm_chat(p.at("messages"), p.value("tools", nlohmann::ordered_json()), o);
-      Job j{id, eff, {}, max_new ? max_new : (eff == "low" ? 2048u : 4096u), ""};
-      std::string dumped = "[";  // Python's json.dumps(ids), whose sha256 build_prompts.py stored
-      for (int t : tok.encode(text)) {
-        if (j.tokens.size()) dumped += ", ";
-        dumped += std::to_string(t);
-        j.tokens.push_back(uint32_t(t));
-      }
-      dumped += "]";
-      if (p.contains("render") && p["render"].contains(eff)) {
-        j.render_check = sha256_hex(dumped) == p["render"][eff].value("ids_sha256", "") ? "ok" : "mismatch";
-      }
+      PairJob j{id, eff, {}, max_new ? max_new : (eff == "low" ? 2048u : 4096u), ""};
+      for (int t : tok.encode(text)) j.tokens.push_back(uint32_t(t));
+      if (p.contains("render") && p["render"].contains(eff)) j.want_sha256 = p["render"][eff].value("ids_sha256", "");
       jobs.push_back(std::move(j));
     }
   }
@@ -204,14 +185,53 @@ std::vector<Job> jobs_from(const std::map<std::string, std::string>& a) {
 // --check-render: the prompts rendered and tokenized against build_prompts.py's hashes, without the model.
 int check_render(const std::map<std::string, std::string>& a) {
   int bad = 0, n = 0;
-  for (const Job& j : jobs_from(a)) {
+  for (const PairJob& j : jobs_from(a)) {
     ++n;
-    bad += j.render_check != "ok";
-    std::printf("%s %s %s: %zu tokens\n", j.render_check.empty() ? "no-hash" : j.render_check.c_str(), j.id.c_str(),
-                j.effort.c_str(), j.tokens.size());
+    const char* r = j.want_sha256.empty()                             ? "no-hash"
+                    : ragon::advisor::render_mismatches({j}).empty() ? "ok"
+                                                                      : "mismatch";
+    bad += std::string(r) != "ok";
+    std::printf("%s %s %s: %zu tokens\n", r, j.id.c_str(), j.effort.c_str(), j.tokens.size());
   }
   std::printf("%d of %d renders equal the reference's token ids\n", n - bad, n);
   return bad ? 1 : 0;
+}
+
+// Stage 0 before the model loads: the jobs, every render against its reference hash, the run identity and the
+// answers already in --out of that identity. Throws RunMismatch (exit 5) on a render mismatch or another run's --out.
+struct Plan {
+  std::vector<PairJob> jobs;
+  nlohmann::ordered_json run;
+  ragon::advisor::AnsweredMap done;
+};
+
+Plan plan_for(const std::map<std::string, std::string>& a, int last, int max_chunk) {
+  Plan p;
+  p.jobs = jobs_from(a);
+  const auto bad = ragon::advisor::render_mismatches(p.jobs);
+  if (!bad.empty()) {
+    throw ragon::advisor::RunMismatch(std::to_string(bad.size()) + " renders differ from the reference's ids_sha256, " +
+                                      "first " + bad[0] + " (--check-render lists them)");
+  }
+  p.run["build"] = ragon::advisor::file_sha256("/proc/self/exe");
+  p.run["ckpt"] = ragon::advisor::checkpoint_identity(a.at("--ckpt"));
+  p.run["cut"] = last + 1;
+  p.run["layers"] = config_layers(a.at("--ckpt"));
+  p.run["stop"] = stop_set(a.at("--ckpt"));
+  p.run["max_chunk"] = max_chunk;
+  if (a.count("--out")) {
+    std::ifstream prev(a.at("--out"));
+    if (prev) {
+      try {
+        p.done = ragon::advisor::read_answered(prev, p.run);
+        for (const PairJob& j : p.jobs) ragon::advisor::already_answered(p.done, j);
+      } catch (const ragon::advisor::RunMismatch& e) {
+        throw ragon::advisor::RunMismatch(a.at("--out") + " holds another run's answers: " + e.what() +
+                                          "; move it away or write to another --out");
+      }
+    }
+  }
+  return p;
 }
 
 int serve(const std::map<std::string, std::string>& a, Glm53StageModel& st, int first) {
@@ -226,8 +246,7 @@ int serve(const std::map<std::string, std::string>& a, Glm53StageModel& st, int 
   return 0;
 }
 
-int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, int last) {
-  const std::vector<Job> jobs = jobs_from(a);
+int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, int last, const Plan& plan) {
   std::unique_ptr<link::Link> l;
   if (!st.has_head()) {
     if (!a.count("--peer")) usage();
@@ -236,30 +255,22 @@ int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, int 
     l = std::make_unique<link::Link>(c);
   }
   const auto up_wait = std::chrono::seconds(a.count("--up-wait") ? std::stoi(a.at("--up-wait")) : 900);
-  // Answers already in --out are kept and skipped: a run stopped by --max-seconds or a failure resumes.
-  std::set<std::pair<std::string, std::string>> done;
-  if (a.count("--out")) {
-    std::ifstream prev(a.at("--out"));
-    for (std::string line; std::getline(prev, line);) {
-      if (line.empty()) continue;
-      const auto o = nlohmann::json::parse(line);
-      done.insert({o.at("prompt_id").get<std::string>(), o.at("effort").get<std::string>()});
-    }
-  }
   FILE* out = a.count("--out") ? std::fopen(a.at("--out").c_str(), "a") : stdout;
   if (!out) throw std::runtime_error("cannot write " + a.at("--out"));
   const auto start = std::chrono::steady_clock::now();
   const double max_seconds = a.count("--max-seconds") ? std::stod(a.at("--max-seconds")) : 0;
   Driver d(st, l.get());
   GenerateConfig g;
-  g.stop = stop_set(a.at("--ckpt"));
+  g.stop = plan.run.at("stop").get<std::vector<uint32_t>>();
   std::fprintf(stderr, "stop set:");
   for (uint32_t s : g.stop) std::fprintf(stderr, " %u", s);
   std::fprintf(stderr, "%s\n", g.stop.empty() ? " none (every answer runs to --max-new)" : "");
   int failed = 0;
   int left = 0;
-  for (const Job& j : jobs) {
-    if (done.count({j.id, j.effort})) continue;
+  for (const PairJob& j : plan.jobs) {
+    // Answers already in --out (of this run's identity: plan_for) are kept: a run stopped by --max-seconds or a
+    // failure resumes.
+    if (ragon::advisor::already_answered(plan.done, j)) continue;
     if (max_seconds > 0 &&
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() > max_seconds) {
       ++left;
@@ -271,7 +282,9 @@ int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, int 
     nlohmann::ordered_json o;
     o["prompt_id"] = j.id;
     o["effort"] = j.effort;
-    if (!j.render_check.empty()) o["render"] = j.render_check;
+    o["run"] = plan.run;
+    o["prompt_sha256"] = ragon::advisor::ids_sha256(j.tokens);
+    o["max_new"] = j.max_new;
     o["n_prompt"] = j.tokens.size();
     if (r.end == Answer::End::kFailed) {
       o["error"] = link::code_name(r.code);
@@ -319,15 +332,24 @@ int main(int argc, char** argv) {
     layer_range(a.at("--layers"), &first, &last);
     const int stage = std::stoi(a.at("--stage"));
     if ((stage == 0) != (first == 0)) throw std::invalid_argument("stage 0 starts at layer 0, stage 1 after it");
+    const int max_chunk = a.count("--max-chunk") ? std::stoi(a.at("--max-chunk")) : 512;
+    Plan plan;
+    if (stage == 0) {
+      try {
+        plan = plan_for(a, last, max_chunk);
+      } catch (const ragon::advisor::RunMismatch& e) {
+        std::fprintf(stderr, "ragon-glm53-pair: refused: %s\n", e.what());
+        return 5;
+      }
+    }
     const auto t0 = std::chrono::steady_clock::now();
-    Glm53StageModel st(a.at("--ckpt"), first, last,
-                       a.count("--max-chunk") ? std::stoi(a.at("--max-chunk")) : 512,
+    Glm53StageModel st(a.at("--ckpt"), first, last, max_chunk,
                        a.count("--max-context") ? std::stoi(a.at("--max-context")) : 65536);
     std::fprintf(stderr, "stage %d: layers %d-%d of %d%s%s loaded in %.1f s, %.2f GB per conversation\n", stage, first,
                  last, st.layers(), st.has_embed() ? ", embedding" : "", st.has_head() ? ", head" : "",
                  std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
                  st.session_bytes() / 1e9);
-    return stage == 0 ? drive(a, st, last) : serve(a, st, first);
+    return stage == 0 ? drive(a, st, last, plan) : serve(a, st, first);
   } catch (const std::exception& e) {
     std::fprintf(stderr, "ragon-glm53-pair: %s\n", e.what());
     return 2;
