@@ -207,7 +207,10 @@ def mla_layer(x, W, heads, dn, dv, sel=None):
     out = np.zeros((T, heads, dv))
     for t in range(T):
         idx = list(range(t + 1)) if sel is None else sel[t]
-        s = bf16(bf16(np.einsum("hd,jhd->hj", q[t], kn[idx])) * dn ** -0.5)
+        # Scores and softmax in F32, P rounded to BF16 for the product with V: the serving kernels' form (the
+        # rented model's; ruling 6), not upstream torch's eager BF16 scores, whose one-ulp flips (0.125 at a score
+        # of 16) move a peaked softmax by percents.
+        s = np.einsum("hd,jhd->hj", q[t], kn[idx]) * dn ** -0.5
         p = np.exp(s - s.max(-1, keepdims=True))
         p = bf16(p / p.sum(-1, keepdims=True))
         out[t] = np.einsum("hj,jhd->hd", p, vv[idx])

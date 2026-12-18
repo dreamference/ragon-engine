@@ -68,6 +68,10 @@ void nvfp4_linear(const uint8_t* q, const uint8_t* sf, int M, const Nvfp4Linear&
   launch_kernel("glm53_to_bf16", to_bf16_kernel, dim3(blocks_for(n)), dim3(kThreads), 0, s, f32, n, y);
 }
 
+void swiglu_bf16(const gpu::bf16* gu, size_t n, float limit, gpu::bf16* h, gpu::Stream s) {
+  launch_kernel("glm53_swiglu", swiglu_kernel, dim3(blocks_for(n)), dim3(kThreads), 0, s, gu, n, limit, h);
+}
+
 size_t MlpScratch::bytes(int M, int H, int I) {
   const size_t m = M, w = std::max(H, I);
   auto al = [](size_t b) { return (b + 255) / 256 * 256; };
@@ -97,7 +101,7 @@ void mlp_nvfp4(const gpu::bf16* x, int M, const Nvfp4Linear& gate, const Nvfp4Li
   nvfp4_linear(t.q, t.sf, M, gate, t.f32, t.gu, s);
   quant_act_bf16(x, M, H, up.input_scale, t.f32, t.q, t.sf, s);
   nvfp4_linear(t.q, t.sf, M, up, t.f32, t.gu + n, s);
-  launch_kernel("glm53_swiglu", swiglu_kernel, dim3(blocks_for(n)), dim3(kThreads), 0, s, t.gu, n, limit, t.h);
+  swiglu_bf16(t.gu, n, limit, t.h, s);
   quant_act_bf16(t.h, M, I, down.input_scale, t.f32, t.q, t.sf, s);
   nvfp4_linear(t.q, t.sf, M, down, t.f32, out, s);
 }

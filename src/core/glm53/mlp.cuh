@@ -30,6 +30,9 @@ void quant_act_bf16(const gpu::bf16* x, int M, int K, float input_scale, float* 
 void nvfp4_linear(const uint8_t* q, const uint8_t* sf, int M, const Nvfp4Linear& w, float* f32, gpu::bf16* y,
                   gpu::Stream s);
 
+// h [n] = bf16(bf16(silu(min(g, limit))) * clamp(u, -limit, limit)) of gu = g [n] then u [n] (BF16).
+void swiglu_bf16(const gpu::bf16* gu, size_t n, float limit, gpu::bf16* h, gpu::Stream s);
+
 // Scratch for mlp_nvfp4 with up to M rows and intermediate size I (hidden H).
 struct MlpScratch {
   float* f32 = nullptr;      // [M][max(H, 2 I)]
