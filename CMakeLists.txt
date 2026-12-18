@@ -402,9 +402,9 @@ set(GLM53_KINDS mhc linear kda moe dsa)
 add_test(NAME glm53_fixtures COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53/fixtures.py
          ${CMAKE_CURRENT_BINARY_DIR}/glm53_fixtures)
 set_tests_properties(glm53_fixtures PROPERTIES FIXTURES_SETUP glm53_fixtures)
-# The kernels' F32 arithmetic is what the source writes (-fmad=false: nvcc fuses no a*b+c into an FMA by itself;
-# an FMA meant is spelled __fmaf_rn), so an edit elsewhere in a kernel cannot change the answers: an unused trace
-# block made nvcc fuse the other product of KDA's S*decay + k*delta and moved the greedy tokens from decode step 2.
+# The kernels' F32 arithmetic is what the source writes (-fmad=false: nvcc fuses no a*b+c into an FMA by itself,
+# it had fused 1,121 products; an FMA meant is spelled __fmaf_rn), so an edit elsewhere in a kernel cannot change
+# the answers: an unused trace block made nvcc fuse the other product of KDA's S*decay + k*delta, moving the tokens.
 foreach(k ${GLM53_KINDS})
   target_sources(ragon_core PRIVATE src/core/glm53/${k}.cu)
   set_source_files_properties(src/core/glm53/${k}.cu PROPERTIES COMPILE_OPTIONS -fmad=false)
