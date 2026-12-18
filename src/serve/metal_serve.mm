@@ -946,6 +946,9 @@ struct Server {
   std::string sessions_note;              // metal_sessions_note: why a default start has fewer; empty when it has all
   int ane_channels = 0;                   // the Neural Engine split's channels (0: off)
   std::string ane_note;                   // why the start's memory turned the split off; empty otherwise
+  std::string gpu_path = "fast";          // Model::gpu_path: "fallback" on GPUs without gemv_tc (the slower Macs)
+  std::string projections = "q4";         // Model::projections: "q4", or "fp8" with RAGON_METAL_PROJ=fp8
+  bool speculative = false;               // a drafter is loaded (--draft)
 #ifdef RAGON_HAS_GRAMMAR
   // Structured output: the vocabulary as the grammar sees it and the compiler (its cache locked inside); null: off.
   const ragon::grammar::Vocab* grammar_vocab = nullptr;
@@ -1316,6 +1319,8 @@ void handle(Server& S, int fd) {
     gauge("ragon:sessions", S.sessions, "Resident session slots.");
     gauge("ragon:sessions_planned", S.sessions_planned,
           "Session slots this Mac's tier plans (or --sessions); more than ragon:sessions when memory was short at start.");
+    gauge("ragon:gpu_fallback", S.gpu_path == "fallback" ? 1 : 0,
+          "1 when this GPU runs the slower fallback path (no matrix-unit GEMV, no tree verify); 0 on the fast path.");
     gauge("ragon:neural_engine_channels", S.ane_channels,
           "Intermediate channels of the Neural Engine split; 0 when it is off (no room beside the sessions, or not set up).");
     write_all(fd, head_of(200, "text/plain; version=0.0.4", long(out.size())) + out);
@@ -1325,7 +1330,9 @@ void handle(Server& S, int fd) {
     write_all(fd, json_response(200, {{"model_path", S.model_name}, {"backend", "metal"}, {"max_model_len", max_ctx},
                                       {"context_length", max_ctx}, {"sessions", S.sessions},
                                       {"sessions_planned", S.sessions_planned}, {"sessions_note", S.sessions_note},
-                                      {"neural_engine_channels", S.ane_channels}, {"neural_engine_note", S.ane_note}}));
+                                      {"neural_engine_channels", S.ane_channels}, {"neural_engine_note", S.ane_note},
+                                      {"gpu_path", S.gpu_path}, {"projections", S.projections},
+                                      {"speculative", S.speculative}}));
     return;
   }
   if (hr.method == "POST") {
@@ -1535,6 +1542,7 @@ int main(int argc, char** argv, char** envp) {
     m.set_ane_room_mb(std::getenv("RAGON_METAL_ANE") ? -1 : metal_ane_room_mb(plan, avail, host_reserve_mb, admit_reserve_mb));
     m.load(q, model_dir, max_ctx, chunk);
     S.ane_channels = m.ane_channels(), S.ane_note = m.ane_note();
+    S.gpu_path = m.gpu_path(), S.projections = m.projections(), S.speculative = !draft_dir.empty();
     const char* ie = std::getenv("RAGON_METAL_IGNORE_EOS");
     const bool ignore_eos = ie && std::atoi(ie) == 1;
     std::fprintf(stderr, "metal serve: %s loaded in %.1f s, max context %d, chunk %d%s\n", name.c_str(), now_s() - t0,

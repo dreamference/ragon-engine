@@ -335,6 +335,7 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk, bool 
     }
     q.sync();
   }
+  proj_name_ = projection_name(proj);
   std::fprintf(stderr, "metal model: projections %s%s\n", projection_name(proj), pj ? " (RAGON_METAL_PROJ)" : " (default)");
 
   // A prompt's last chunk may run up to Ct_ rows (the chunk plus an eighth): a tail of 64 rows or more joins the chunk
@@ -403,6 +404,7 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk, bool 
     if (gp.refuse) fail(gp.refuse);
     flash_lay_ = gp.flash_lay;
     tc_ = gp.matrix_gemv;
+    gpu_path_ = gpu_path_name(gp);
     // RAGON_METAL_FLASH_LAY=0|1 forces a variant (to reproduce a mismatch; the start-up self-check then judges it)
     if (const char* v = std::getenv("RAGON_METAL_FLASH_LAY")) flash_lay_ = std::atoi(v) == 1 ? 1 : 0;
     flash_w_ = flash_lay_ == 0 && probe_w128(q);
