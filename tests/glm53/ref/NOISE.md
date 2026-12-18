@@ -2,14 +2,15 @@
 
 `prompts.jsonl`: 60 public prompts (20 short, 20 code, 10 long context from 3K to 31K tokens, 10 with tools and a
 forced tool call), each with the token count and SHA-256 of its rendering by the model's published chat template at
-reasoning effort low and high. Long contexts are public-domain books (Project Gutenberg, header and licence footer
+reasoning effort low and high, rendered as transformers renders it (trim_blocks, lstrip_blocks). Long contexts are public-domain books (Project Gutenberg, header and licence footer
 removed) and this repository's own source at fd37dc3. All 60 renderings have exactly the prompt token count that
 both providers report.
 
 `rented.jsonl.gz`: greedy answers of the rented model (temperature 0, top_p 1, seed 1234), three repeats per
 prompt and effort at each of two providers, Pareto (pinned) and CoreWeave, both NVFP4: 720 answers, 442 distinct.
-Each distinct answer holds its token ids (the provider's text rebuilt through the chat template; for 600 of 720
-answers the id count equals the provider's completion-token count, the rest are tool calls and spelled-out words),
+Each distinct answer holds its token ids (the provider's text rebuilt through the chat template; for 660 of 720
+answers the id count equals the provider's completion-token count; the rest are CoreWeave's tool calls, which it
+counts 2 to 5 tokens lower, and spelled-out words),
 the captures that gave it and one logprob window. The first line is the meta record compare.py reads (near-tie bound,
 stop ids, settings). Re-capture: tests/tools/glm53_ref (about 0.15 USD for all 720 calls).
 
@@ -18,9 +19,8 @@ stop ids, settings). Re-capture: tests/tools/glm53_ref (about 0.15 USD for all 7
 - Pareto returns top-20 logprobs for answer tokens only (not for thinking); CoreWeave refuses top-k logprobs and
   returns the chosen token's only. Pareto's chosen token is the top-1 of its own list at all 19,524 positions, and
   CoreWeave never chose a token below p = 0.1: both decode greedily.
-- A tool with properties but no required parameter is rendered one token shorter than the published template renders
-  it, at both providers (7 of 7 probes; a tool without properties matched; the model's copy of the tool block shows
-  the same JSON, so the cause is not visible); the set gives every tool a required parameter.
+- Both providers render the chat template the way transformers does (trim_blocks, lstrip_blocks): the prompt
+  token counts of all 60 prompts at both efforts equal the providers' usage.prompt_tokens.
 
 ## Noise floor: the rented model does not repeat itself
 ### Agreement

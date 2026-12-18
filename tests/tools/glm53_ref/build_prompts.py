@@ -4,7 +4,8 @@
 20 short, 20 code, 10 long-context (3K..32K tokens: public-domain books from Project Gutenberg with the
 Gutenberg header/footer removed, and the public engine source at commit fd37dc3), 10 tool prompts with a
 forced (named) tool call. Every prompt is rendered with the model's published chat template
-(chat_template.jinja) for each reasoning effort and tokenized with the published tokenizer.json.
+(chat_template.jinja) for each reasoning effort in the environment transformers renders it in (trim_blocks,
+lstrip_blocks), as both rented providers do, and tokenized with the published tokenizer.json.
 
 usage: build_prompts.py <adv-ref dir> <gutenberg dir> <engine clone> <out.jsonl>
 """
@@ -14,8 +15,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-import jinja2
 from tokenizers import Tokenizer
+from transformers.utils.chat_template_utils import render_jinja_template
 
 EFFORTS = ("low", "high")
 
@@ -78,9 +79,7 @@ TOOLS = {
                      "parameters": {"type": "object", "properties": {
                          "pattern": {"type": "string"}, "path": {"type": "string"},
                          "max_results": {"type": "integer"}}, "required": ["pattern"]}},
-    # every tool has a required parameter: both rented providers render a tool that has properties but no required
-    # parameter one token shorter than the published template does (7 of 7 probes; a tool without properties
-    # matched), so such a tool would not give a token-exact reference
+    # run_tests's "test" is required only because the captures were made with this definition
     "run_tests": {"name": "run_tests", "description": "Run the test suite or a named test.",
                   "parameters": {"type": "object", "properties": {
                       "test": {"type": "string", "description": "Test name; empty for all"},
@@ -127,11 +126,17 @@ LONG = [
 ]
 
 
-def template(adv_ref):
-    env = jinja2.Environment(extensions=["jinja2.ext.loopcontrols"])
-    # the published template calls tojson(ensure_ascii=False); jinja2's own tojson HTML-escapes, transformers' does not
-    env.filters["tojson"] = lambda v, ensure_ascii=False, indent=None: json.dumps(v, ensure_ascii=ensure_ascii, indent=indent)
-    return env.from_string((adv_ref / "chat_template.jinja").read_text())
+class template:
+    """The published chat template, rendered by transformers: its jinja environment strips block whitespace
+    (trim_blocks, lstrip_blocks), and a plain jinja2 environment gives a different text for the tool block."""
+
+    def __init__(self, adv_ref):
+        self.src = (adv_ref / "chat_template.jinja").read_text()
+
+    def render(self, messages, tools, add_generation_prompt, reasoning_effort):
+        out, _ = render_jinja_template([messages], tools=tools, chat_template=self.src,
+                                       add_generation_prompt=add_generation_prompt, reasoning_effort=reasoning_effort)
+        return out[0]
 
 
 def gutenberg_body(path):
