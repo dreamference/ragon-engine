@@ -674,6 +674,47 @@ void test_back_pressure() {
   taker.join();
 }
 
+// One full prefill chunk (1,024 GLM-5.3-Flash rows, 32 MiB) over plain loopback with the default heartbeat: the
+// I/O thread caps each write turn at 4 MiB, and must come straight back for the rest rather than sleep until the
+// next PING (500 ms per 4 MiB).
+void test_big_chunk() {
+  Model m;
+  m.row_bytes = 32768;
+  OwnKey k0 = random_key(), k1 = random_key();
+  LinkConfig c1 = config(m, 1, true, k1, {k0.pub});
+  LinkConfig c0 = config(m, 0, false, k0, {k1.pub});
+  c0.ping_every = c1.ping_every = Ms(500);
+  c0.dead_after = c1.dead_after = Ms(3000);
+  Link l1(c1);
+  c0.port = l1.port();
+  Link l0(c0);
+  l0.wait_up(Ms(3000));
+  l1.wait_up(Ms(3000));
+  uint32_t e = l0.epoch();
+  Header h;
+  h.kind = Kind::Open;
+  h.session = 1;
+  l0.send(e, h, {}, Ms(100));
+  h.kind = Kind::Rows;
+  h.rows = 1024;
+  h.flags = flag::kFinal;
+  std::vector<uint8_t> chunk(1024u * m.row_bytes);
+  for (size_t i = 0; i < chunk.size(); ++i) chunk[i] = uint8_t(i * 7 % 253);
+  auto t0 = Clock::now();
+  l0.send(e, h, chunk, Ms(1000));
+  Event ev;
+  double ms = -1;
+  bool intact = false;
+  while (since_ms(t0) < 5000 && ms < 0) {
+    if (!l1.next(&ev, Ms(50)) || ev.type != Event::Type::kMessage || ev.msg.h.kind != Kind::Rows) continue;
+    ms = since_ms(t0);
+    intact = ev.msg.payload == chunk && ev.msg.h.rows == 1024 && ev.msg.h.step == 0;
+  }
+  std::printf("loopback: a 32 MiB prefill chunk arrived after %.0f ms\n", ms);
+  expect(ms >= 0 && intact, "big chunk: 1,024 rows arrive whole");
+  expect(ms >= 0 && ms < 300, "big chunk: 32 MiB crosses loopback in under 0.3 s");
+}
+
 void test_decode_overtakes_prefill() {
   Model m;
   m.row_bytes = 32768;
@@ -718,6 +759,8 @@ void test_decode_overtakes_prefill() {
   expect(row_ms >= 0 && row_ms < 400, "slow link: the decode row waits under 0.4 s behind an 8 MiB chunk");
 }
 
+
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -738,6 +781,7 @@ int main(int argc, char** argv) {
       {"ping_pong", test_ping_pong},
       {"back_pressure", test_back_pressure},
       {"overtake", test_decode_overtakes_prefill},
+      {"big_chunk", test_big_chunk},
   };
   for (const Case& c : cases) {
     if (!only.empty() && only != c.name) continue;

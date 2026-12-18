@@ -763,6 +763,9 @@ void Link::io_loop() {
         roff_ += kHeaderBytes + h.bytes;
       }
     }
+    // A turn that stopped at the cap leaves work poll() cannot see (bytes TLS already decrypted, or a write the
+    // socket would take): the next turn starts at once.
+    bool capped = turn >= kTurnBytes;
     turn = 0;
     while (conn_.fd >= 0 && turn < kTurnBytes) {
       if (woff_ == wbuf_.size()) {
@@ -784,6 +787,7 @@ void Link::io_loop() {
       if (err == SSL_ERROR_WANT_READ) break;
       drop(Code::kPeerLost, "connection lost on write: " + tls_error() + " (" + std::string(strerror(errno)) + ")");
     }
+    capped = capped || turn >= kTurnBytes;
     if (conn_.fd < 0) continue;
     auto now = Clock::now();
     if (now - last_rx_ > cfg_.dead_after) {
@@ -799,7 +803,7 @@ void Link::io_loop() {
       continue;
     }
     auto until = std::min(next_ping_, last_rx_ + cfg_.dead_after);
-    int timeout = int(std::chrono::duration_cast<Ms>(until - now).count()) + 1;
+    int timeout = capped ? 0 : int(std::chrono::duration_cast<Ms>(until - now).count()) + 1;
     pollfd fds[2] = {{conn_.fd, short(POLLIN | (want_out ? POLLOUT : 0)), 0}, {wake_[0], POLLIN, 0}};
     poll(fds, 2, timeout);
     if (fds[1].revents) {
