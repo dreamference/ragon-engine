@@ -245,7 +245,8 @@ The synthetic checkpoint (random weights at the real sizes) misses the streams c
 rung c fails as written and the cause is reported before any rule changes.
 
 **Rung f pass rule** (written 2026-12-18 before any engine run on real weights, after review found that the rented
-model fails compare.py's per-prompt rule against itself on 46 of 120 items, so "no BUG" cannot be the bar):
+model fails compare.py's per-prompt rule against itself on 46 of 120 items with one Pareto capture held out, so "no
+BUG" cannot be the bar):
 - Items: the 60 prompts at effort low and high (120). The engine runs each once, greedy, at the captures' token
   budget. Captures: the 6 per item in `rented.jsonl.gz` (3 Pareto, 3 CoreWeave; identical answers count once each).
 - f1. Complete: every engine answer is non-empty and ends with a stop id, or reaches the captures' budget. Anything
@@ -256,7 +257,8 @@ model fails compare.py's per-prompt rule against itself on 46 of 120 items, so "
   capture's agreement length (tokens of the capture it follows longest; the whole answer when it agrees to the end).
 - f3. Fail rate: the engine against each 5-capture subset (one capture left out, 6 subsets, so it never sees more
   captures than a held-out capture does). Fe = BUG items averaged over the 6 subsets. Pass when
-  Fe <= F0 + 2.33 * sqrt(F0 * (1 - F0 / 120)) (one-sided 99 % binomial margin; with F0 = 46 that is Fe <= 58).
+  Fe <= F0 + 2.33 * sqrt(F0 * (1 - F0 / 120)) (one-sided 99 % binomial margin; NOISE.md's f2 measured F0 = 32.17
+  over the 6 roles, so Fe <= 43.47).
 - f4. Depth: De(item) = the median over the 6 subsets of the engine's agreement length. Over the items where
   De != D0 (n of them), the count with De < D0 must be at most n / 2 + 1.163 * sqrt(n) (one-sided 99 % sign test):
   the engine must not leave the reference earlier than the rented model leaves itself.
