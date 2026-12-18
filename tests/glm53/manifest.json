@@ -2,6 +2,7 @@
 "bytes": 204419115456,
 "patterns": [
 {
+"bytes": 1268776960,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -14,6 +15,7 @@
 ]
 },
 {
+"bytes": 1268776960,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -26,6 +28,7 @@
 ]
 },
 {
+"bytes": 67108864,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -38,6 +41,7 @@
 ]
 },
 {
+"bytes": 8192,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -49,6 +53,7 @@
 ]
 },
 {
+"bytes": 4320,
 "count": 45,
 "dtype": "F32",
 "layers": [
@@ -104,6 +109,7 @@
 ]
 },
 {
+"bytes": 35389440,
 "count": 45,
 "dtype": "BF16",
 "layers": [
@@ -160,6 +166,7 @@
 ]
 },
 {
+"bytes": 540,
 "count": 45,
 "dtype": "F32",
 "layers": [
@@ -215,6 +222,7 @@
 ]
 },
 {
+"bytes": 4320,
 "count": 45,
 "dtype": "F32",
 "layers": [
@@ -270,6 +278,7 @@
 ]
 },
 {
+"bytes": 35389440,
 "count": 45,
 "dtype": "BF16",
 "layers": [
@@ -326,6 +335,7 @@
 ]
 },
 {
+"bytes": 540,
 "count": 45,
 "dtype": "F32",
 "layers": [
@@ -381,6 +391,7 @@
 ]
 },
 {
+"bytes": 8192,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -392,6 +403,7 @@
 ]
 },
 {
+"bytes": 376832,
 "count": 46,
 "dtype": "BF16",
 "layers": [
@@ -448,6 +460,7 @@
 ]
 },
 {
+"bytes": 12,
 "count": 3,
 "dtype": "F32",
 "layers": [
@@ -459,6 +472,7 @@
 "shape": []
 },
 {
+"bytes": 12,
 "count": 3,
 "dtype": "F32",
 "layers": [
@@ -470,6 +484,7 @@
 "shape": []
 },
 {
+"bytes": 9437184,
 "count": 3,
 "dtype": "F8_E4M3",
 "layers": [
@@ -484,6 +499,7 @@
 ]
 },
 {
+"bytes": 75497472,
 "count": 3,
 "dtype": "U8",
 "layers": [
@@ -498,6 +514,7 @@
 ]
 },
 {
+"bytes": 48384,
 "count": 12096,
 "dtype": "F32",
 "layers": [
@@ -548,6 +565,7 @@
 "shape": []
 },
 {
+"bytes": 48384,
 "count": 12096,
 "dtype": "F32",
 "layers": [
@@ -598,6 +616,7 @@
 "shape": []
 },
 {
+"bytes": 6341787648,
 "count": 12096,
 "dtype": "F8_E4M3",
 "layers": [
@@ -651,6 +670,7 @@
 ]
 },
 {
+"bytes": 4831838208,
 "count": 288,
 "dtype": "BF16",
 "layers": [
@@ -663,6 +683,7 @@
 ]
 },
 {
+"bytes": 50734301184,
 "count": 12096,
 "dtype": "U8",
 "layers": [
@@ -716,6 +737,7 @@
 ]
 },
 {
+"bytes": 48384,
 "count": 12096,
 "dtype": "F32",
 "layers": [
@@ -766,6 +788,7 @@
 "shape": []
 },
 {
+"bytes": 48384,
 "count": 12096,
 "dtype": "F32",
 "layers": [
@@ -816,6 +839,7 @@
 "shape": []
 },
 {
+"bytes": 6341787648,
 "count": 12096,
 "dtype": "F8_E4M3",
 "layers": [
@@ -869,6 +893,7 @@
 ]
 },
 {
+"bytes": 4831838208,
 "count": 288,
 "dtype": "BF16",
 "layers": [
@@ -881,6 +906,7 @@
 ]
 },
 {
+"bytes": 50734301184,
 "count": 12096,
 "dtype": "U8",
 "layers": [
@@ -934,6 +960,7 @@
 ]
 },
 {
+"bytes": 48384,
 "count": 12096,
 "dtype": "F32",
 "layers": [
@@ -984,6 +1011,7 @@
 "shape": []
 },
 {
+"bytes": 48384,
 "count": 12096,
 "dtype": "F32",
 "layers": [
@@ -1034,6 +1062,7 @@
 "shape": []
 },
 {
+"bytes": 6341787648,
 "count": 12096,
 "dtype": "F8_E4M3",
 "layers": [
@@ -1087,6 +1116,7 @@
 ]
 },
 {
+"bytes": 4831838208,
 "count": 288,
 "dtype": "BF16",
 "layers": [
@@ -1099,6 +1129,7 @@
 ]
 },
 {
+"bytes": 50734301184,
 "count": 12096,
 "dtype": "U8",
 "layers": [
@@ -1152,6 +1183,7 @@
 ]
 },
 {
+"bytes": 49536,
 "count": 43,
 "dtype": "F32",
 "layers": [
@@ -1205,6 +1237,7 @@
 ]
 },
 {
+"bytes": 101449728,
 "count": 43,
 "dtype": "BF16",
 "layers": [
@@ -1259,6 +1292,7 @@
 ]
 },
 {
+"bytes": 12,
 "count": 3,
 "dtype": "F32",
 "layers": [
@@ -1270,6 +1304,7 @@
 "shape": []
 },
 {
+"bytes": 12,
 "count": 3,
 "dtype": "F32",
 "layers": [
@@ -1281,6 +1316,7 @@
 "shape": []
 },
 {
+"bytes": 9437184,
 "count": 3,
 "dtype": "F8_E4M3",
 "layers": [
@@ -1295,6 +1331,7 @@
 ]
 },
 {
+"bytes": 75497472,
 "count": 3,
 "dtype": "U8",
 "layers": [
@@ -1309,6 +1346,7 @@
 ]
 },
 {
+"bytes": 721420288,
 "count": 43,
 "dtype": "BF16",
 "layers": [
@@ -1363,6 +1401,7 @@
 ]
 },
 {
+"bytes": 721420288,
 "count": 43,
 "dtype": "BF16",
 "layers": [
@@ -1417,6 +1456,7 @@
 ]
 },
 {
+"bytes": 721420288,
 "count": 43,
 "dtype": "BF16",
 "layers": [
@@ -1471,6 +1511,7 @@
 ]
 },
 {
+"bytes": 12,
 "count": 3,
 "dtype": "F32",
 "layers": [
@@ -1482,6 +1523,7 @@
 "shape": []
 },
 {
+"bytes": 12,
 "count": 3,
 "dtype": "F32",
 "layers": [
@@ -1493,6 +1535,7 @@
 "shape": []
 },
 {
+"bytes": 9437184,
 "count": 3,
 "dtype": "F8_E4M3",
 "layers": [
@@ -1507,6 +1550,7 @@
 ]
 },
 {
+"bytes": 75497472,
 "count": 3,
 "dtype": "U8",
 "layers": [
@@ -1521,6 +1565,7 @@
 ]
 },
 {
+"bytes": 376832,
 "count": 46,
 "dtype": "BF16",
 "layers": [
@@ -1577,6 +1622,7 @@
 ]
 },
 {
+"bytes": 8704,
 "count": 34,
 "dtype": "F32",
 "layers": [
@@ -1621,6 +1667,7 @@
 ]
 },
 {
+"bytes": 17825792,
 "count": 34,
 "dtype": "BF16",
 "layers": [
@@ -1666,6 +1713,7 @@
 ]
 },
 {
+"bytes": 1114112,
 "count": 34,
 "dtype": "F32",
 "layers": [
@@ -1710,6 +1758,7 @@
 ]
 },
 {
+"bytes": 35651584,
 "count": 34,
 "dtype": "BF16",
 "layers": [
@@ -1755,6 +1804,7 @@
 ]
 },
 {
+"bytes": 71303168,
 "count": 34,
 "dtype": "BF16",
 "layers": [
@@ -1800,6 +1850,7 @@
 ]
 },
 {
+"bytes": 35651584,
 "count": 34,
 "dtype": "BF16",
 "layers": [
@@ -1845,6 +1896,7 @@
 ]
 },
 {
+"bytes": 71303168,
 "count": 34,
 "dtype": "BF16",
 "layers": [
@@ -1890,6 +1942,7 @@
 ]
 },
 {
+"bytes": 12288,
 "count": 12,
 "dtype": "BF16",
 "layers": [
@@ -1913,6 +1966,7 @@
 ]
 },
 {
+"bytes": 12582912,
 "count": 12,
 "dtype": "BF16",
 "layers": [
@@ -1936,6 +1990,7 @@
 ]
 },
 {
+"bytes": 3072,
 "count": 12,
 "dtype": "BF16",
 "layers": [
@@ -1958,6 +2013,7 @@
 ]
 },
 {
+"bytes": 3072,
 "count": 12,
 "dtype": "BF16",
 "layers": [
@@ -1980,6 +2036,7 @@
 ]
 },
 {
+"bytes": 3145728,
 "count": 12,
 "dtype": "BF16",
 "layers": [
@@ -2003,6 +2060,7 @@
 ]
 },
 {
+"bytes": 12582912,
 "count": 12,
 "dtype": "BF16",
 "layers": [
@@ -2026,6 +2084,7 @@
 ]
 },
 {
+"bytes": 150994944,
 "count": 12,
 "dtype": "BF16",
 "layers": [
@@ -2049,6 +2108,7 @@
 ]
 },
 {
+"bytes": 4456448,
 "count": 34,
 "dtype": "F32",
 "layers": [
@@ -2095,6 +2155,7 @@
 ]
 },
 {
+"bytes": 2281701376,
 "count": 34,
 "dtype": "BF16",
 "layers": [
@@ -2140,6 +2201,7 @@
 ]
 },
 {
+"bytes": 12288,
 "count": 12,
 "dtype": "BF16",
 "layers": [
@@ -2162,6 +2224,7 @@
 ]
 },
 {
+"bytes": 50331648,
 "count": 12,
 "dtype": "BF16",
 "layers": [
@@ -2185,6 +2248,7 @@
 ]
 },
 {
+"bytes": 402653184,
 "count": 12,
 "dtype": "BF16",
 "layers": [
@@ -2208,6 +2272,7 @@
 ]
 },
 {
+"bytes": 8704,
 "count": 34,
 "dtype": "BF16",
 "layers": [
@@ -2252,6 +2317,7 @@
 ]
 },
 {
+"bytes": 1610612736,
 "count": 12,
 "dtype": "BF16",
 "layers": [
@@ -2275,6 +2341,7 @@
 ]
 },
 {
+"bytes": 2281701376,
 "count": 34,
 "dtype": "BF16",
 "layers": [
@@ -2320,6 +2387,7 @@
 ]
 },
 {
+"bytes": 36864,
 "count": 12,
 "dtype": "BF16",
 "layers": [
@@ -2342,6 +2410,7 @@
 ]
 },
 {
+"bytes": 150994944,
 "count": 12,
 "dtype": "BF16",
 "layers": [
@@ -2365,6 +2434,7 @@
 ]
 },
 {
+"bytes": 603979776,
 "count": 12,
 "dtype": "BF16",
 "layers": [
@@ -2388,6 +2458,7 @@
 ]
 },
 {
+"bytes": 4456448,
 "count": 34,
 "dtype": "F32",
 "layers": [
@@ -2434,6 +2505,7 @@
 ]
 },
 {
+"bytes": 2281701376,
 "count": 34,
 "dtype": "BF16",
 "layers": [
@@ -2479,6 +2551,7 @@
 ]
 },
 {
+"bytes": 4456448,
 "count": 34,
 "dtype": "F32",
 "layers": [
@@ -2525,6 +2598,7 @@
 ]
 },
 {
+"bytes": 2281701376,
 "count": 34,
 "dtype": "BF16",
 "layers": [
@@ -2570,6 +2644,7 @@
 ]
 },
 {
+"bytes": 8192,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -2581,6 +2656,7 @@
 ]
 },
 {
+"bytes": 8192,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -2592,6 +2668,7 @@
 ]
 },
 {
+"bytes": 128,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -2603,6 +2680,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -2614,6 +2692,7 @@
 ]
 },
 {
+"bytes": 2097152,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -2626,6 +2705,7 @@
 ]
 },
 {
+"bytes": 128,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -2637,6 +2717,7 @@
 ]
 },
 {
+"bytes": 6144,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -2648,6 +2729,7 @@
 ]
 },
 {
+"bytes": 6291456,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -2660,6 +2742,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -2671,6 +2754,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -2683,6 +2767,7 @@
 ]
 },
 {
+"bytes": 8192,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -2694,6 +2779,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -2706,6 +2792,7 @@
 ]
 },
 {
+"bytes": 8192,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -2717,6 +2804,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -2729,6 +2817,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -2740,6 +2829,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -2751,6 +2841,7 @@
 ]
 },
 {
+"bytes": 128,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -2762,6 +2853,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -2773,6 +2865,7 @@
 ]
 },
 {
+"bytes": 2097152,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -2785,6 +2878,7 @@
 ]
 },
 {
+"bytes": 128,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -2796,6 +2890,7 @@
 ]
 },
 {
+"bytes": 6144,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -2807,6 +2902,7 @@
 ]
 },
 {
+"bytes": 6291456,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -2819,6 +2915,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -2830,6 +2927,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -2842,6 +2940,7 @@
 ]
 },
 {
+"bytes": 8192,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -2853,6 +2952,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -2865,6 +2965,7 @@
 ]
 },
 {
+"bytes": 8192,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -2876,6 +2977,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -2888,6 +2990,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -2899,6 +3002,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -2910,6 +3014,7 @@
 ]
 },
 {
+"bytes": 128,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -2921,6 +3026,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -2932,6 +3038,7 @@
 ]
 },
 {
+"bytes": 2097152,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -2944,6 +3051,7 @@
 ]
 },
 {
+"bytes": 128,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -2955,6 +3063,7 @@
 ]
 },
 {
+"bytes": 6144,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -2966,6 +3075,7 @@
 ]
 },
 {
+"bytes": 6291456,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -2978,6 +3088,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -2989,6 +3100,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3001,6 +3113,7 @@
 ]
 },
 {
+"bytes": 8192,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3012,6 +3125,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3024,6 +3138,7 @@
 ]
 },
 {
+"bytes": 8192,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3035,6 +3150,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3047,6 +3163,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3058,6 +3175,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3069,6 +3187,7 @@
 ]
 },
 {
+"bytes": 128,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3080,6 +3199,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3091,6 +3211,7 @@
 ]
 },
 {
+"bytes": 2097152,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3103,6 +3224,7 @@
 ]
 },
 {
+"bytes": 128,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3114,6 +3236,7 @@
 ]
 },
 {
+"bytes": 6144,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3125,6 +3248,7 @@
 ]
 },
 {
+"bytes": 6291456,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3137,6 +3261,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3148,6 +3273,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3160,6 +3286,7 @@
 ]
 },
 {
+"bytes": 8192,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3171,6 +3298,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3183,6 +3311,7 @@
 ]
 },
 {
+"bytes": 8192,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3194,6 +3323,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3206,6 +3336,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3217,6 +3348,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3228,6 +3360,7 @@
 ]
 },
 {
+"bytes": 128,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3239,6 +3372,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3250,6 +3384,7 @@
 ]
 },
 {
+"bytes": 2097152,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3262,6 +3397,7 @@
 ]
 },
 {
+"bytes": 128,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3273,6 +3409,7 @@
 ]
 },
 {
+"bytes": 6144,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3284,6 +3421,7 @@
 ]
 },
 {
+"bytes": 6291456,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3296,6 +3434,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3307,6 +3446,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3319,6 +3459,7 @@
 ]
 },
 {
+"bytes": 8192,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3330,6 +3471,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3342,6 +3484,7 @@
 ]
 },
 {
+"bytes": 8192,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3353,6 +3496,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3365,6 +3509,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3376,6 +3521,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3387,6 +3533,7 @@
 ]
 },
 {
+"bytes": 128,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3398,6 +3545,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3409,6 +3557,7 @@
 ]
 },
 {
+"bytes": 2097152,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3421,6 +3570,7 @@
 ]
 },
 {
+"bytes": 128,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3432,6 +3582,7 @@
 ]
 },
 {
+"bytes": 6144,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3443,6 +3594,7 @@
 ]
 },
 {
+"bytes": 6291456,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3455,6 +3607,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3466,6 +3619,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3478,6 +3632,7 @@
 ]
 },
 {
+"bytes": 8192,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3489,6 +3644,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3501,6 +3657,7 @@
 ]
 },
 {
+"bytes": 8192,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3512,6 +3669,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3524,6 +3682,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3535,6 +3694,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3546,6 +3706,7 @@
 ]
 },
 {
+"bytes": 128,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3557,6 +3718,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3568,6 +3730,7 @@
 ]
 },
 {
+"bytes": 2097152,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3580,6 +3743,7 @@
 ]
 },
 {
+"bytes": 128,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3591,6 +3755,7 @@
 ]
 },
 {
+"bytes": 6144,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3602,6 +3767,7 @@
 ]
 },
 {
+"bytes": 6291456,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3614,6 +3780,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3625,6 +3792,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3637,6 +3805,7 @@
 ]
 },
 {
+"bytes": 8192,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3648,6 +3817,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3660,6 +3830,7 @@
 ]
 },
 {
+"bytes": 8192,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3671,6 +3842,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3683,6 +3855,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3694,6 +3867,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3705,6 +3879,7 @@
 ]
 },
 {
+"bytes": 128,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3716,6 +3891,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3727,6 +3903,7 @@
 ]
 },
 {
+"bytes": 2097152,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3739,6 +3916,7 @@
 ]
 },
 {
+"bytes": 128,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3750,6 +3928,7 @@
 ]
 },
 {
+"bytes": 6144,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3761,6 +3940,7 @@
 ]
 },
 {
+"bytes": 6291456,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3773,6 +3953,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3784,6 +3965,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3796,6 +3978,7 @@
 ]
 },
 {
+"bytes": 8192,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3807,6 +3990,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3819,6 +4003,7 @@
 ]
 },
 {
+"bytes": 8192,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3830,6 +4015,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3842,6 +4028,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3853,6 +4040,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3864,6 +4052,7 @@
 ]
 },
 {
+"bytes": 128,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3875,6 +4064,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3886,6 +4076,7 @@
 ]
 },
 {
+"bytes": 2097152,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3898,6 +4089,7 @@
 ]
 },
 {
+"bytes": 128,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3909,6 +4101,7 @@
 ]
 },
 {
+"bytes": 6144,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3920,6 +4113,7 @@
 ]
 },
 {
+"bytes": 6291456,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3932,6 +4126,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3943,6 +4138,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3955,6 +4151,7 @@
 ]
 },
 {
+"bytes": 8192,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3966,6 +4163,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3978,6 +4176,7 @@
 ]
 },
 {
+"bytes": 8192,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -3989,6 +4188,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4001,6 +4201,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4012,6 +4213,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4023,6 +4225,7 @@
 ]
 },
 {
+"bytes": 128,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4034,6 +4237,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4045,6 +4249,7 @@
 ]
 },
 {
+"bytes": 2097152,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4057,6 +4262,7 @@
 ]
 },
 {
+"bytes": 128,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4068,6 +4274,7 @@
 ]
 },
 {
+"bytes": 6144,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4079,6 +4286,7 @@
 ]
 },
 {
+"bytes": 6291456,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4091,6 +4299,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4102,6 +4311,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4114,6 +4324,7 @@
 ]
 },
 {
+"bytes": 8192,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4125,6 +4336,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4137,6 +4349,7 @@
 ]
 },
 {
+"bytes": 8192,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4148,6 +4361,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4160,6 +4374,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4171,6 +4386,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4182,6 +4398,7 @@
 ]
 },
 {
+"bytes": 128,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4193,6 +4410,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4204,6 +4422,7 @@
 ]
 },
 {
+"bytes": 2097152,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4216,6 +4435,7 @@
 ]
 },
 {
+"bytes": 128,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4227,6 +4447,7 @@
 ]
 },
 {
+"bytes": 6144,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4238,6 +4459,7 @@
 ]
 },
 {
+"bytes": 6291456,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4250,6 +4472,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4261,6 +4484,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4273,6 +4497,7 @@
 ]
 },
 {
+"bytes": 8192,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4284,6 +4509,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4296,6 +4522,7 @@
 ]
 },
 {
+"bytes": 8192,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4307,6 +4534,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4319,6 +4547,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4330,6 +4559,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4341,6 +4571,7 @@
 ]
 },
 {
+"bytes": 128,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4352,6 +4583,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4363,6 +4595,7 @@
 ]
 },
 {
+"bytes": 2097152,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4375,6 +4608,7 @@
 ]
 },
 {
+"bytes": 128,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4386,6 +4620,7 @@
 ]
 },
 {
+"bytes": 6144,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4397,6 +4632,7 @@
 ]
 },
 {
+"bytes": 6291456,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4409,6 +4645,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4420,6 +4657,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4432,6 +4670,7 @@
 ]
 },
 {
+"bytes": 8192,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4443,6 +4682,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4455,6 +4695,7 @@
 ]
 },
 {
+"bytes": 8192,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4466,6 +4707,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4478,6 +4720,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4489,6 +4732,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4500,6 +4744,7 @@
 ]
 },
 {
+"bytes": 128,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4511,6 +4756,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4522,6 +4768,7 @@
 ]
 },
 {
+"bytes": 2097152,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4534,6 +4781,7 @@
 ]
 },
 {
+"bytes": 128,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4545,6 +4793,7 @@
 ]
 },
 {
+"bytes": 6144,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4556,6 +4805,7 @@
 ]
 },
 {
+"bytes": 6291456,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4568,6 +4818,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4579,6 +4830,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4591,6 +4843,7 @@
 ]
 },
 {
+"bytes": 8192,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4602,6 +4855,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4614,6 +4868,7 @@
 ]
 },
 {
+"bytes": 8192,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4625,6 +4880,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4637,6 +4893,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4648,6 +4905,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4659,6 +4917,7 @@
 ]
 },
 {
+"bytes": 128,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4670,6 +4929,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4681,6 +4941,7 @@
 ]
 },
 {
+"bytes": 2097152,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4693,6 +4954,7 @@
 ]
 },
 {
+"bytes": 128,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4704,6 +4966,7 @@
 ]
 },
 {
+"bytes": 6144,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4715,6 +4978,7 @@
 ]
 },
 {
+"bytes": 6291456,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4727,6 +4991,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4738,6 +5003,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4750,6 +5016,7 @@
 ]
 },
 {
+"bytes": 8192,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4761,6 +5028,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4773,6 +5041,7 @@
 ]
 },
 {
+"bytes": 8192,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4784,6 +5053,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4796,6 +5066,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4807,6 +5078,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4818,6 +5090,7 @@
 ]
 },
 {
+"bytes": 128,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4829,6 +5102,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4840,6 +5114,7 @@
 ]
 },
 {
+"bytes": 2097152,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4852,6 +5127,7 @@
 ]
 },
 {
+"bytes": 128,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4863,6 +5139,7 @@
 ]
 },
 {
+"bytes": 6144,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4874,6 +5151,7 @@
 ]
 },
 {
+"bytes": 6291456,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4886,6 +5164,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4897,6 +5176,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4909,6 +5189,7 @@
 ]
 },
 {
+"bytes": 8192,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4920,6 +5201,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4932,6 +5214,7 @@
 ]
 },
 {
+"bytes": 8192,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4943,6 +5226,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4955,6 +5239,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4966,6 +5251,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4977,6 +5263,7 @@
 ]
 },
 {
+"bytes": 128,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4988,6 +5275,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -4999,6 +5287,7 @@
 ]
 },
 {
+"bytes": 2097152,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5011,6 +5300,7 @@
 ]
 },
 {
+"bytes": 128,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5022,6 +5312,7 @@
 ]
 },
 {
+"bytes": 6144,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5033,6 +5324,7 @@
 ]
 },
 {
+"bytes": 6291456,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5045,6 +5337,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5056,6 +5349,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5068,6 +5362,7 @@
 ]
 },
 {
+"bytes": 8192,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5079,6 +5374,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5091,6 +5387,7 @@
 ]
 },
 {
+"bytes": 8192,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5102,6 +5399,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5114,6 +5412,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5125,6 +5424,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5136,6 +5436,7 @@
 ]
 },
 {
+"bytes": 128,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5147,6 +5448,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5158,6 +5460,7 @@
 ]
 },
 {
+"bytes": 2097152,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5170,6 +5473,7 @@
 ]
 },
 {
+"bytes": 128,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5181,6 +5485,7 @@
 ]
 },
 {
+"bytes": 6144,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5192,6 +5497,7 @@
 ]
 },
 {
+"bytes": 6291456,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5204,6 +5510,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5215,6 +5522,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5227,6 +5535,7 @@
 ]
 },
 {
+"bytes": 8192,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5238,6 +5547,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5250,6 +5560,7 @@
 ]
 },
 {
+"bytes": 8192,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5261,6 +5572,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5273,6 +5585,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5284,6 +5597,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5295,6 +5609,7 @@
 ]
 },
 {
+"bytes": 128,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5306,6 +5621,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5317,6 +5633,7 @@
 ]
 },
 {
+"bytes": 2097152,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5329,6 +5646,7 @@
 ]
 },
 {
+"bytes": 128,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5340,6 +5658,7 @@
 ]
 },
 {
+"bytes": 6144,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5351,6 +5670,7 @@
 ]
 },
 {
+"bytes": 6291456,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5363,6 +5683,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5374,6 +5695,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5386,6 +5708,7 @@
 ]
 },
 {
+"bytes": 8192,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5397,6 +5720,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5409,6 +5733,7 @@
 ]
 },
 {
+"bytes": 8192,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5420,6 +5745,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5432,6 +5758,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5443,6 +5770,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5454,6 +5782,7 @@
 ]
 },
 {
+"bytes": 128,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5465,6 +5794,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5476,6 +5806,7 @@
 ]
 },
 {
+"bytes": 2097152,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5488,6 +5819,7 @@
 ]
 },
 {
+"bytes": 128,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5499,6 +5831,7 @@
 ]
 },
 {
+"bytes": 6144,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5510,6 +5843,7 @@
 ]
 },
 {
+"bytes": 6291456,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5522,6 +5856,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5533,6 +5868,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5545,6 +5881,7 @@
 ]
 },
 {
+"bytes": 8192,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5556,6 +5893,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5568,6 +5906,7 @@
 ]
 },
 {
+"bytes": 8192,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5579,6 +5918,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5591,6 +5931,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5602,6 +5943,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5613,6 +5955,7 @@
 ]
 },
 {
+"bytes": 128,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5624,6 +5967,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5635,6 +5979,7 @@
 ]
 },
 {
+"bytes": 2097152,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5647,6 +5992,7 @@
 ]
 },
 {
+"bytes": 128,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5658,6 +6004,7 @@
 ]
 },
 {
+"bytes": 6144,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5669,6 +6016,7 @@
 ]
 },
 {
+"bytes": 6291456,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5681,6 +6029,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5692,6 +6041,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5704,6 +6054,7 @@
 ]
 },
 {
+"bytes": 8192,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5715,6 +6066,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5727,6 +6079,7 @@
 ]
 },
 {
+"bytes": 8192,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5738,6 +6091,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5750,6 +6104,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5761,6 +6116,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5772,6 +6128,7 @@
 ]
 },
 {
+"bytes": 128,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5783,6 +6140,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5794,6 +6152,7 @@
 ]
 },
 {
+"bytes": 2097152,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5806,6 +6165,7 @@
 ]
 },
 {
+"bytes": 128,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5817,6 +6177,7 @@
 ]
 },
 {
+"bytes": 6144,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5828,6 +6189,7 @@
 ]
 },
 {
+"bytes": 6291456,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5840,6 +6202,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5851,6 +6214,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5863,6 +6227,7 @@
 ]
 },
 {
+"bytes": 8192,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5874,6 +6239,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5886,6 +6252,7 @@
 ]
 },
 {
+"bytes": 8192,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5897,6 +6264,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5909,6 +6277,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5920,6 +6289,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5931,6 +6301,7 @@
 ]
 },
 {
+"bytes": 128,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5942,6 +6313,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5953,6 +6325,7 @@
 ]
 },
 {
+"bytes": 2097152,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5965,6 +6338,7 @@
 ]
 },
 {
+"bytes": 128,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5976,6 +6350,7 @@
 ]
 },
 {
+"bytes": 6144,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5987,6 +6362,7 @@
 ]
 },
 {
+"bytes": 6291456,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -5999,6 +6375,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -6010,6 +6387,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -6022,6 +6400,7 @@
 ]
 },
 {
+"bytes": 8192,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -6033,6 +6412,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -6045,6 +6425,7 @@
 ]
 },
 {
+"bytes": 8192,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -6056,6 +6437,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -6068,6 +6450,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -6079,6 +6462,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -6090,6 +6474,7 @@
 ]
 },
 {
+"bytes": 128,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -6101,6 +6486,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -6112,6 +6498,7 @@
 ]
 },
 {
+"bytes": 2097152,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -6124,6 +6511,7 @@
 ]
 },
 {
+"bytes": 128,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -6135,6 +6523,7 @@
 ]
 },
 {
+"bytes": 6144,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -6146,6 +6535,7 @@
 ]
 },
 {
+"bytes": 6291456,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -6158,6 +6548,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -6169,6 +6560,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -6181,6 +6573,7 @@
 ]
 },
 {
+"bytes": 8192,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -6192,6 +6585,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -6204,6 +6598,7 @@
 ]
 },
 {
+"bytes": 8192,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -6215,6 +6610,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -6227,6 +6623,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -6238,6 +6635,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -6249,6 +6647,7 @@
 ]
 },
 {
+"bytes": 128,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -6260,6 +6659,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -6271,6 +6671,7 @@
 ]
 },
 {
+"bytes": 2097152,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -6283,6 +6684,7 @@
 ]
 },
 {
+"bytes": 128,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -6294,6 +6696,7 @@
 ]
 },
 {
+"bytes": 6144,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -6305,6 +6708,7 @@
 ]
 },
 {
+"bytes": 6291456,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -6317,6 +6721,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -6328,6 +6733,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -6340,6 +6746,7 @@
 ]
 },
 {
+"bytes": 8192,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -6351,6 +6758,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -6363,6 +6771,7 @@
 ]
 },
 {
+"bytes": 8192,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -6374,6 +6783,7 @@
 ]
 },
 {
+"bytes": 8388608,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -6386,6 +6796,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -6397,6 +6808,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -6408,6 +6820,7 @@
 ]
 },
 {
+"bytes": 8192,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -6419,6 +6832,7 @@
 ]
 },
 {
+"bytes": 33554432,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -6433,6 +6847,7 @@
 ]
 },
 {
+"bytes": 83886080,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -6445,6 +6860,7 @@
 ]
 },
 {
+"bytes": 83886080,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -6457,6 +6873,7 @@
 ]
 },
 {
+"bytes": 8192,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -6468,6 +6885,7 @@
 ]
 },
 {
+"bytes": 8192,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -6479,6 +6897,7 @@
 ]
 },
 {
+"bytes": 33554432,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -6491,6 +6910,7 @@
 ]
 },
 {
+"bytes": 83886080,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -6503,6 +6923,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -6514,6 +6935,7 @@
 ]
 },
 {
+"bytes": 2408448,
 "count": 1,
 "dtype": "BF16",
 "layers": [
@@ -6529,6 +6951,7 @@
 ]
 },
 {
+"bytes": 2048,
 "count": 1,
 "dtype": "BF16",
 "layers": [

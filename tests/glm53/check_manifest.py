@@ -67,8 +67,9 @@ def build_manifest(entries):
     for name, (dtype, shape, nbytes) in entries.items():
         p, layer = pattern(name)
         key = f"{p}|{dtype}|{json.dumps(shape)}"
-        r = rows.setdefault(key, {"pattern": p, "dtype": dtype, "shape": shape, "count": 0, "layers": set()})
+        r = rows.setdefault(key, {"pattern": p, "dtype": dtype, "shape": shape, "count": 0, "bytes": 0, "layers": set()})
         r["count"] += 1
+        r["bytes"] += nbytes
         r["layers"].add(layer)
     lines = "\n".join(f"{n} {d} {json.dumps(s)} {b}" for n, (d, s, b) in sorted(entries.items()))
     stage_bytes = [0, 0]
@@ -105,8 +106,8 @@ def check_entries(entries, manifest):
     for k in sorted(set(have) - set(want)):
         problems.append(f"unexpected pattern {k}")
     for k in sorted(set(want) & set(have)):
-        if (want[k]["count"], want[k]["layers"]) != (have[k]["count"], have[k]["layers"]):
-            problems.append(f"{k}: count/layers differ")
+        if [want[k][f] for f in ("count", "bytes", "layers")] != [have[k][f] for f in ("count", "bytes", "layers")]:
+            problems.append(f"{k}: count, bytes or layers differ")
     if got["sha256"] != manifest["sha256"] and not problems:
         problems.append("sha256 of the sorted tensor list differs (a name changed)")
     # The two stages partition every tensor milestone 1 loads.

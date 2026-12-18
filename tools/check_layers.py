@@ -56,6 +56,7 @@ LAYERS: dict[str, tuple[str, ...]] = {
     ),
     "model": (
         "src/core/model.hpp", "src/core/model.cu", "src/core/drafter.hpp", "src/core/drafter.cpp",
+        "src/core/glm53_config.hpp", "src/core/glm53_config.cpp",
         "src/core/vision.hpp", "src/core/vision.cu", "src/core/lora.hpp", "src/core/lora.cpp",
         "src/core/safetensors.hpp", "src/core/safetensors.cpp", "src/core/load_profile.hpp",
         "src/backend/metal/model.hpp", "src/backend/metal/model.mm", "src/backend/metal/projection.hpp",

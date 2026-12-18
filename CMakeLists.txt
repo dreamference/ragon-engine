@@ -243,6 +243,10 @@ add_executable(ragon-drafter-routes-tests tests/drafter_routes_tests.cpp)  # hos
 target_include_directories(ragon-drafter-routes-tests PRIVATE src)
 target_link_libraries(ragon-drafter-routes-tests PRIVATE nlohmann_json::nlohmann_json)
 add_test(NAME drafter_routes COMMAND ragon-drafter-routes-tests)
+add_executable(ragon-glm53-config-tests tests/glm53_config_tests.cpp src/core/glm53_config.cpp)  # host only: GLM-5.3-Flash shape and stage split
+target_include_directories(ragon-glm53-config-tests PRIVATE src)
+target_link_libraries(ragon-glm53-config-tests PRIVATE nlohmann_json::nlohmann_json)
+add_test(NAME glm53_config COMMAND ragon-glm53-config-tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53)
 add_executable(ragon-mini-http-tests tests/mini_http_tests.cpp src/serve/mini_http.cpp)
 target_include_directories(ragon-mini-http-tests PRIVATE src)
 target_link_libraries(ragon-mini-http-tests PRIVATE Threads::Threads)
