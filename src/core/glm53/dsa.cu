@@ -96,11 +96,130 @@ __global__ void __launch_bounds__(kIndexKeyDim) index_append_kernel(
   }
 }
 
-__global__ void select_causal_kernel(int p, int* __restrict__ sel) {
+constexpr int kMaxIndexHeads = 32;  // index_n_heads
+constexpr int kTopGroups = kIndexTopk / kIndexPool;
+
+// Group scores for query rows m (position p + m) over the complete groups g < (p + m + 1) / 4, one thread per group:
+// sum_h (w_h / sqrt(heads)) relu((qi_h . K_g) / sqrt(128)) in F32, each dot in dimension order, the heads in order
+// (Glm5NextTextIndexerSelector.forward). A zero score is stored as +0 so the selection's ties compare as the
+// model's sort does (-0 == +0).
+__global__ void __launch_bounds__(128) index_score_kernel(int p, const gpu::bf16* __restrict__ qi,
+                                                          const gpu::bf16* __restrict__ wi, int heads, float wscale,
+                                                          const gpu::bf16* __restrict__ pooled, int stride,
+                                                          float* __restrict__ scores) {
   pdl_begin();
-  const int last = p + blockIdx.x;
-  int* row = sel + static_cast<size_t>(blockIdx.x) * kDsaMaxAttend;
-  for (int j = threadIdx.x; j < kDsaMaxAttend; j += blockDim.x) row[j] = j <= last ? j : -1;
+  __shared__ float qs[kMaxIndexHeads][kIndexKeyDim];
+  __shared__ float ws[kMaxIndexHeads];
+  const int m = blockIdx.y, n = (p + m + 1) / kIndexPool, g = blockIdx.x * blockDim.x + threadIdx.x;
+  for (int i = threadIdx.x; i < heads * kIndexKeyDim; i += blockDim.x)
+    qs[i / kIndexKeyDim][i % kIndexKeyDim] = ld(qi + static_cast<size_t>(m) * heads * kIndexKeyDim + i);
+  for (int h = threadIdx.x; h < heads; h += blockDim.x) ws[h] = ld(wi + static_cast<size_t>(m) * heads + h) * wscale;
+  __syncthreads();
+  if (g >= n) return;
+  float acc[kMaxIndexHeads] = {};
+  const gpu::bf16* key = pooled + static_cast<size_t>(g) * kIndexKeyDim;
+  for (int k0 = 0; k0 < kIndexKeyDim; k0 += 8) {
+    const uint4 raw = *reinterpret_cast<const uint4*>(key + k0);
+    const gpu::bf16* e = reinterpret_cast<const gpu::bf16*>(&raw);
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      const float kv = __bfloat162float(e[k]);
+#pragma unroll
+      for (int h = 0; h < kMaxIndexHeads; ++h)
+        if (h < heads) acc[h] += qs[h][k0 + k] * kv;
+    }
+  }
+  float sc = 0.f;
+#pragma unroll
+  for (int h = 0; h < kMaxIndexHeads; ++h)
+    if (h < heads) sc += ws[h] * fmaxf(acc[h] * 0.08838834764831845f, 0.f);  // 128^-0.5
+  scores[static_cast<size_t>(m) * stride + g] = sc == 0.f ? 0.f : sc;
+}
+
+// A float's order as an unsigned key (larger float, larger key).
+__device__ __forceinline__ uint32_t order_key(float f) {
+  const uint32_t u = __float_as_uint(f);
+  return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+constexpr int kSelThreads = 1024;
+
+// Exclusive prefix sum over the block in thread order; returns this thread's prefix, `total` gets the block's sum.
+__device__ int block_scan(int v, int* warp_tot, int& total) {
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  int x = v;
+  for (int o = 1; o < 32; o <<= 1) {
+    const int y = __shfl_up_sync(0xffffffffu, x, o);
+    if (lane >= o) x += y;
+  }
+  __syncthreads();
+  if (lane == 31) warp_tot[warp] = x;
+  __syncthreads();
+  int before = 0;
+  total = 0;
+  for (int w = 0; w < kSelThreads / 32; ++w) {
+    if (w < warp) before += warp_tot[w];
+    total += warp_tot[w];
+  }
+  return before + x - v;
+}
+
+// One block per query row: the top 512 groups by score (ties: the lower index, the model's deterministic order),
+// found by a radix select on the order keys (four 8-bit passes), every group when at most 512 are complete; written
+// as ascending token ids, then the unfinished group's tokens, then -1.
+__global__ void __launch_bounds__(kSelThreads) index_select_kernel(int p, const float* __restrict__ scores, int stride,
+                                                                   int* __restrict__ sel) {
+  pdl_begin();
+  __shared__ int hist[256];
+  __shared__ int warp_tot[kSelThreads / 32];
+  __shared__ uint32_t s_prefix;
+  __shared__ int s_need;
+  const int m = blockIdx.x, last = p + m, n = (last + 1) / kIndexPool;
+  const float* row = scores + static_cast<size_t>(m) * stride;
+  int* out = sel + static_cast<size_t>(m) * kDsaMaxAttend;
+  const bool all = n <= kTopGroups;
+  uint32_t thr = 0;
+  int need = 0;  // how many groups whose key equals thr are taken, lowest index first
+  if (!all) {
+    if (threadIdx.x == 0) s_prefix = 0, s_need = kTopGroups;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+      for (int i = threadIdx.x; i < 256; i += kSelThreads) hist[i] = 0;
+      __syncthreads();
+      const uint32_t prefix = s_prefix, mask = shift == 24 ? 0u : ~0u << (shift + 8);
+      for (int g = threadIdx.x; g < n; g += kSelThreads) {
+        const uint32_t k = order_key(row[g]);
+        if ((k & mask) == prefix) atomicAdd(&hist[(k >> shift) & 0xff], 1);
+      }
+      __syncthreads();
+      if (threadIdx.x == 0) {
+        int want = s_need, b = 255;
+        while (hist[b] < want) want -= hist[b--];
+        s_need = want;
+        s_prefix = prefix | (static_cast<uint32_t>(b) << shift);
+      }
+      __syncthreads();
+    }
+    thr = s_prefix;
+    need = s_need;
+  }
+  int written = 0, ties = 0;
+  for (int g0 = 0; g0 < n; g0 += kSelThreads) {
+    const int g = g0 + threadIdx.x;
+    const uint32_t k = g < n ? order_key(row[g]) : 0u;
+    const int eq = g < n && !all && k == thr;
+    int tot;
+    const int tie_rank = ties + block_scan(eq, warp_tot, tot);
+    ties += tot;
+    const int take = g < n && (all || k > thr || (eq && tie_rank < need));
+    const int at = written + block_scan(take, warp_tot, tot);
+    written += tot;
+    if (take)
+#pragma unroll
+      for (int o = 0; o < kIndexPool; ++o) out[at * kIndexPool + o] = g * kIndexPool + o;
+  }
+  const int tail0 = written * kIndexPool, open = last + 1 - n * kIndexPool;
+  for (int j = tail0 + threadIdx.x; j < kDsaMaxAttend; j += kSelThreads)
+    out[j] = j < tail0 + open ? n * kIndexPool + (j - tail0) : -1;
 }
 
 // q_abs [M][H][512] = bf16(sum_d q[m][h][d] kv_b[h*512 + d][r]), d in order. Block (head, 8 rows), thread r.
@@ -260,11 +379,16 @@ void dsa_append(const DsaCache& c, int p, int M, const gpu::bf16* kv, const gpu:
                 k_norm_w, k_norm_b, gate, ape, c.pooled, c.tail);
 }
 
-void dsa_select_causal(int p, int M, int* sel, gpu::Stream s) {
-  need(p >= 0 && M > 0, "dsa_select_causal: p >= 0, M > 0");
-  if (p + M > kDsaMaxAttend)
-    throw std::invalid_argument("glm53: a DSA context above 2,051 tokens needs the indexer's selection (milestone 1)");
-  launch_kernel("glm53_select_causal", select_causal_kernel, dim3(M), dim3(256), 0, s, p, sel);
+size_t dsa_select_scratch_bytes(int p, int M) { return size_t(M) * ((p + M) / kIndexPool + 1) * sizeof(float); }
+
+void dsa_select(const DsaCache& c, int p, int M, const gpu::bf16* qi, const gpu::bf16* wi, int heads, void* scratch,
+                int* sel, gpu::Stream s) {
+  need(p >= 0 && M > 0 && heads > 0 && heads <= kMaxIndexHeads, "dsa_select: p >= 0, M > 0, 0 < heads <= 32");
+  const int stride = (p + M) / kIndexPool + 1;
+  auto* scores = static_cast<float*>(scratch);
+  launch_kernel("glm53_index_score", index_score_kernel, dim3((stride + 127) / 128, M), dim3(128), 0, s, p, qi, wi,
+                heads, static_cast<float>(1.0 / std::sqrt(static_cast<double>(heads))), c.pooled, stride, scores);
+  launch_kernel("glm53_index_select", index_select_kernel, dim3(M), dim3(kSelThreads), 0, s, p, scores, stride, sel);
 }
 
 size_t dsa_scratch_bytes(int M, int heads) { return size_t(2) * M * heads * kMlaLatent * sizeof(gpu::bf16); }

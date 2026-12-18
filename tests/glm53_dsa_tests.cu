@@ -7,12 +7,23 @@
 //   after the first run, where 1, 25 and 82 such elements fell beyond one ulp; see check_sum).
 // - The absorbed form against the model code's expanded form: the kernel's out is at least as close to the exact
 //   math (out_exact) as the model code's own BF16 roundings (out_up), in max abs and in RMS.
-// - The same 73 tokens appended and attended as 70 + 1 + 1 + 1, as one call of 73 and as 5 + 65 + 3 give the
-//   same bits (latent, pooled keys, the tail's valid slot, out).
+// - The same 73 tokens appended, selected and attended as 70 + 1 + 1 + 1, as one call of 73 and as 5 + 65 + 3
+//   give the same bits (latent, pooled keys, the tail's valid slot, selection, out); the selection is every causal
+//   token (73 tokens are inside the indexer's window).
+// - Past the window (dsa_long: 2 heads, 4 indexer heads, 2,303 tokens): every query's selection equals the
+//   reference's (upstream's sort with ties to the lower index, checked against the model code), except near-ties
+//   (each differing group within 1e-5 of the score range from the 512th score, not all exactly equal to it: exact
+//   ties go to the lower index), at most 1 % of queries; on the
+//   reference's sample rows, o_lat by the long-sum rule and out stage by stage (see there; the first run judged out
+//   end to end and found 0.53 % beyond one ulp, all inside the long-sum bound); 1024 + 1024 + 252 + 1 + 1 + 1 == one
+//   call, bit for bit.
 #include "glm53/check.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <functional>
+#include <iterator>
 #include <cstdio>
 #include <cstdlib>
 #include <random>
@@ -34,7 +45,65 @@ std::vector<uint16_t> u16(const void* d, size_t n) {
 
 struct Run {
   std::vector<uint16_t> latent, pooled, tail, out, q_abs, o_lat;
+  std::vector<int> sel;
 };
+
+// The fixture's tokens through append, select and attend in the given chunks, on a fresh cache.
+Run run(const G53& f, const std::vector<int>& chunks) {
+  const int T = need(f, "q").dims[0], H = need(f, "q").dims[1], IH = need(f, "qi").dims[1];
+  const int R = g::kMlaLatent, D = g::kMlaHeadDim, K = g::kIndexKeyDim, G = T / g::kIndexPool, S = g::kDsaMaxAttend;
+  auto in = [&](const char* n) { return static_cast<const gpu::bf16*>(upload_raw(need(f, n))); };
+  const gpu::bf16 *q = in("q"), *kv = in("kv"), *kv_a_norm = in("kv_a_norm"), *kv_b = in("kv_b"), *ik = in("ik");
+  const gpu::bf16 *knw = in("k_norm_w"), *knb = in("k_norm_b"), *gate = in("gate"), *ape = in("ape");
+  const gpu::bf16 *qi = in("qi"), *wi = in("wi");
+  auto* sel = alloc<int>(size_t(T) * S);
+  void* scratch = alloc_bytes(g::dsa_scratch_bytes(T, H));
+  void* sel_scratch = alloc_bytes(g::dsa_select_scratch_bytes(0, T));
+  auto* out = alloc<gpu::bf16>(size_t(T) * H * D);
+  g::DsaCache c{alloc<gpu::bf16>(size_t(T) * R), alloc<gpu::bf16>(size_t(G + 1) * K),
+                alloc<gpu::bf16>(size_t(2) * g::kIndexPool * K)};
+  zero(c.latent, size_t(T) * R * 2), zero(c.pooled, size_t(G + 1) * K * 2), zero(c.tail, size_t(8) * K * 2);
+  Run r;
+  r.q_abs.resize(size_t(T) * H * R), r.o_lat.resize(size_t(T) * H * R);
+  int p = 0;
+  for (const int M : chunks) {
+    g::dsa_append(c, p, M, kv + size_t(p) * R, kv_a_norm, ik + size_t(p) * K, knw, knb, gate + size_t(p) * K, ape,
+                  nullptr);
+    g::dsa_select(c, p, M, qi + size_t(p) * IH * K, wi + size_t(p) * IH, IH, sel_scratch, sel + size_t(p) * S,
+                  nullptr);
+    g::dsa_attend(q + size_t(p) * H * D, c, sel + size_t(p) * S, kv_b, M, H, scratch, out + size_t(p) * H * D,
+                  nullptr);
+    const auto s = u16(scratch, size_t(2) * M * H * R);
+    std::copy(s.begin(), s.begin() + size_t(M) * H * R, r.q_abs.begin() + size_t(p) * H * R);
+    std::copy(s.begin() + size_t(M) * H * R, s.end(), r.o_lat.begin() + size_t(p) * H * R);
+    p += M;
+  }
+  r.latent = u16(c.latent, size_t(T) * R);
+  r.pooled = u16(c.pooled, size_t(G) * K);
+  const auto tail = u16(c.tail, size_t(8) * K);
+  for (int pos = G * g::kIndexPool; pos < T; ++pos)  // the valid slots: keys, then gates
+    for (int half = 0; half < 2; ++half) {
+      const auto* t = tail.data() + (half * g::kIndexPool + pos % g::kIndexPool) * K;
+      r.tail.insert(r.tail.end(), t, t + K);
+    }
+  r.out = u16(out, size_t(T) * H * D);
+  r.sel.resize(size_t(T) * S);
+  d2h(r.sel.data(), sel, r.sel.size() * 4);
+  return r;
+}
+
+uint16_t round_bf16(float x) {
+  uint32_t u;
+  std::memcpy(&u, &x, 4);
+  return static_cast<uint16_t>((u + 0x7FFF + ((u >> 16) & 1)) >> 16);
+}
+
+bool same_run(const char* what, const Run& x, const Run& y) {
+  const bool same = x.latent == y.latent && x.pooled == y.pooled && x.tail == y.tail && x.sel == y.sel &&
+                    x.out == y.out;
+  std::printf("%-28s %s\n", what, same ? "ok" : "FAIL");
+  return same;
+}
 
 // check.hpp's BF16 rule for an output that is a long sum: an element beyond one ulp is accepted only within
 // 2^-7 * sum|terms| (the reach of one-ulp differences in the sum's BF16 inputs, and far above the F32 summation
@@ -82,26 +151,32 @@ int time_decode(int N) {
   const gpu::bf16 *kv_b = rand_bf16(size_t(H) * 2 * D * R, 0.044f), *q = rand_bf16(size_t(H) * D, 2.f);
   const gpu::bf16 *kv = rand_bf16(R, 1.f), *nw = rand_bf16(R, 1.f), *ik = rand_bf16(K, 1.f), *gt = rand_bf16(K, 1.f);
   const gpu::bf16 *knw = rand_bf16(K, 1.f), *knb = rand_bf16(K, 1.f), *ape = rand_bf16(4 * K, 1.f);
+  const int IH = 32;
+  const gpu::bf16 *qi = rand_bf16(size_t(IH) * K, 1.f), *wi = rand_bf16(IH, 1.f);
   auto* sel = alloc<int>(g::kDsaMaxAttend);
   void* scratch = alloc_bytes(g::dsa_scratch_bytes(1, H));
+  void* sel_scratch = alloc_bytes(g::dsa_select_scratch_bytes(N - 1, 1));
   auto* out = alloc<gpu::bf16>(size_t(H) * D);
   const int p = N - 1;  // the step appends token N-1 and attends over N tokens
-  double t_app = 0, t_att = 0;
+  double t_app = 0, t_sel = 0, t_att = 0;
+  using clock = std::chrono::steady_clock;
+  auto us = [](clock::time_point a, clock::time_point b) { return std::chrono::duration<double, std::micro>(b - a).count(); };
   for (int it = 0; it < 220; ++it) {
     sync_error();
-    const auto t0 = std::chrono::steady_clock::now();
+    const auto t0 = clock::now();
     g::dsa_append(c, p, 1, kv, nw, ik, knw, knb, gt, ape, nullptr);
     sync_error();
-    const auto t1 = std::chrono::steady_clock::now();
-    g::dsa_select_causal(p, 1, sel, nullptr);
+    const auto t1 = clock::now();
+    g::dsa_select(c, p, 1, qi, wi, IH, sel_scratch, sel, nullptr);
+    sync_error();
+    const auto t2 = clock::now();
     g::dsa_attend(q, c, sel, kv_b, 1, H, scratch, out, nullptr);
     if (const char* e = sync_error()) { std::printf("CUDA error: %s\n", e); return 1; }
-    const auto t2 = std::chrono::steady_clock::now();
-    if (it >= 20) t_app += std::chrono::duration<double, std::micro>(t1 - t0).count(),
-                  t_att += std::chrono::duration<double, std::micro>(t2 - t1).count();
+    const auto t3 = clock::now();
+    if (it >= 20) t_app += us(t0, t1), t_sel += us(t1, t2), t_att += us(t2, t3);
   }
-  std::printf("decode step, %d cached tokens, 64 heads: append %.1f us, select + attend %.1f us\n", N, t_app / 200,
-              t_att / 200);
+  std::printf("decode step, %d cached tokens, 64 heads, 32 indexer heads: append %.1f us, select %.1f us, "
+              "attend %.1f us (wall, per call)\n", N, t_app / 200, t_sel / 200, t_att / 200);
   return 0;
 }
 
@@ -110,83 +185,136 @@ int time_decode(int N) {
 int main(int argc, char** argv) {
   if (argc == 3 && std::string(argv[1]) == "--time") return time_decode(std::atoi(argv[2]));
   if (argc < 2) { std::fprintf(stderr, "usage: %s FIXTURE_DIR | --time N\n", argv[0]); return 2; }
-  const G53 f = read_g53(std::string(argv[1]) + "/dsa.g53");
-  const int T = need(f, "q").dims[0], H = need(f, "q").dims[1], P = need(f, "prompt").i32()[0];
-  const int R = g::kMlaLatent, D = g::kMlaHeadDim, K = g::kIndexKeyDim, G = T / g::kIndexPool;
-  auto in = [&](const char* n) { return static_cast<const gpu::bf16*>(upload_raw(need(f, n))); };
-  const gpu::bf16 *q = in("q"), *kv = in("kv"), *kv_a_norm = in("kv_a_norm"), *kv_b = in("kv_b"), *ik = in("ik");
-  const gpu::bf16 *knw = in("k_norm_w"), *knb = in("k_norm_b"), *gate = in("gate"), *ape = in("ape");
-  auto* sel = alloc<int>(size_t(T) * g::kDsaMaxAttend);
-  void* scratch = alloc_bytes(g::dsa_scratch_bytes(T, H));
-  auto* out = alloc<gpu::bf16>(size_t(T) * H * D);
-
-  auto run = [&](const std::vector<int>& chunks) {
-    g::DsaCache c{alloc<gpu::bf16>(size_t(T) * R), alloc<gpu::bf16>(size_t(G + 1) * K),
-                  alloc<gpu::bf16>(size_t(2) * g::kIndexPool * K)};
-    zero(c.latent, size_t(T) * R * 2), zero(c.pooled, size_t(G + 1) * K * 2), zero(c.tail, size_t(8) * K * 2);
-    Run r;
-    r.q_abs.resize(size_t(T) * H * R), r.o_lat.resize(size_t(T) * H * R);
-    int p = 0;
-    for (const int M : chunks) {
-      g::dsa_append(c, p, M, kv + size_t(p) * R, kv_a_norm, ik + size_t(p) * K, knw, knb, gate + size_t(p) * K, ape,
-                    nullptr);
-      g::dsa_select_causal(p, M, sel, nullptr);
-      g::dsa_attend(q + size_t(p) * H * D, c, sel, kv_b, M, H, scratch, out + size_t(p) * H * D, nullptr);
-      const auto s = u16(scratch, size_t(2) * M * H * R);
-      std::copy(s.begin(), s.begin() + size_t(M) * H * R, r.q_abs.begin() + size_t(p) * H * R);
-      std::copy(s.begin() + size_t(M) * H * R, s.end(), r.o_lat.begin() + size_t(p) * H * R);
-      p += M;
-    }
-    r.latent = u16(c.latent, size_t(T) * R);
-    r.pooled = u16(c.pooled, size_t(G) * K);
-    const auto tail = u16(c.tail, size_t(8) * K);
-    for (int pos = G * g::kIndexPool; pos < T; ++pos)  // the valid slots: keys, then gates
-      for (int half = 0; half < 2; ++half) {
-        const auto* s = tail.data() + (half * g::kIndexPool + pos % g::kIndexPool) * K;
-        r.tail.insert(r.tail.end(), s, s + K);
-      }
-    r.out = u16(out, size_t(T) * H * D);
-    return r;
-  };
-  const Run a = run({P, 1, 1, 1}), b = run({T}), c3 = run({5, 65, 3});
-  if (const char* e = sync_error()) { std::printf("CUDA error: %s\nFAIL\n", e); return 1; }
-
   bool ok = true;
-  ok &= check_bf16("dsa latent", a.latent, need(f, "latent").f32());
-  ok &= check_bf16("dsa pooled keys", a.pooled, need(f, "pooled").f32());
   {
-    const auto ki = need(f, "ki").f32(), gt = need(f, "gate").f32();
-    std::vector<uint16_t> keys, gates;
-    std::vector<float> want_k, want_g;
-    for (int pos = G * g::kIndexPool, i = 0; pos < T; ++pos, ++i) {
-      keys.insert(keys.end(), a.tail.begin() + 2 * i * K, a.tail.begin() + (2 * i + 1) * K);
-      gates.insert(gates.end(), a.tail.begin() + (2 * i + 1) * K, a.tail.begin() + (2 * i + 2) * K);
-      want_k.insert(want_k.end(), ki.begin() + size_t(pos) * K, ki.begin() + size_t(pos + 1) * K);
-      want_g.insert(want_g.end(), gt.begin() + size_t(pos) * K, gt.begin() + size_t(pos + 1) * K);
+    const G53 f = read_g53(std::string(argv[1]) + "/dsa.g53");
+    const int T = need(f, "q").dims[0], P = need(f, "prompt").i32()[0];
+    const int K = g::kIndexKeyDim, G = T / g::kIndexPool, S = g::kDsaMaxAttend;
+    const Run a = run(f, {P, 1, 1, 1}), b = run(f, {T}), c3 = run(f, {5, 65, 3});
+    if (const char* e = sync_error()) { std::printf("CUDA error: %s\nFAIL\n", e); return 1; }
+    ok &= check_bf16("dsa latent", a.latent, need(f, "latent").f32());
+    ok &= check_bf16("dsa pooled keys", a.pooled, need(f, "pooled").f32());
+    {
+      const auto ki = need(f, "ki").f32(), gt = need(f, "gate").f32();
+      std::vector<uint16_t> keys, gates;
+      std::vector<float> want_k, want_g;
+      for (int pos = G * g::kIndexPool, i = 0; pos < T; ++pos, ++i) {
+        keys.insert(keys.end(), a.tail.begin() + 2 * i * K, a.tail.begin() + (2 * i + 1) * K);
+        gates.insert(gates.end(), a.tail.begin() + (2 * i + 1) * K, a.tail.begin() + (2 * i + 2) * K);
+        want_k.insert(want_k.end(), ki.begin() + size_t(pos) * K, ki.begin() + size_t(pos + 1) * K);
+        want_g.insert(want_g.end(), gt.begin() + size_t(pos) * K, gt.begin() + size_t(pos + 1) * K);
+      }
+      ok &= check_bf16("dsa tail keys", keys, want_k);
+      ok &= check_bf16("dsa tail gates", gates, want_g, 1.0);
     }
-    ok &= check_bf16("dsa tail keys", keys, want_k);
-    ok &= check_bf16("dsa tail gates", gates, want_g, 1.0);
+    {
+      bool causal = true;  // within the window the selection is every causal token
+      for (int t = 0; t < T; ++t)
+        for (int j = 0; j < S; ++j) causal &= a.sel[size_t(t) * S + j] == (j <= t ? j : -1);
+      std::printf("%-28s %s\n", "dsa selection == causal", causal ? "ok" : "FAIL");
+      ok &= causal;
+    }
+    ok &= check_sum("dsa q_abs", a.q_abs, need(f, "q_abs").f32(), need(f, "q_abs_sum").f32());
+    ok &= check_sum("dsa o_lat", a.o_lat, need(f, "o_lat").f32(), need(f, "o_lat_sum").f32());
+    ok &= check_sum("dsa out", a.out, need(f, "out").f32(), need(f, "out_sum").f32());
+    {
+      const auto ex = need(f, "out_exact").f32(), up = need(f, "out_up").f32();
+      double km = 0, ks = 0, um = 0, us = 0;
+      for (size_t i = 0; i < ex.size(); ++i) {
+        const double dk = bf16_to_f(a.out[i]) - double(ex[i]), du = double(up[i]) - ex[i];
+        km = std::fmax(km, std::fabs(dk)), ks += dk * dk, um = std::fmax(um, std::fabs(du)), us += du * du;
+      }
+      ks = std::sqrt(ks / ex.size()), us = std::sqrt(us / ex.size());
+      const bool rule = km <= um && ks <= us;
+      std::printf("%-28s absorbed max %.3e rms %.3e, model code's expanded max %.3e rms %.3e %s\n",
+                  "dsa out v exact math", km, ks, um, us, rule ? "ok" : "FAIL");
+      ok &= rule;
+    }
+    ok &= same_run("dsa one call == steps", b, a);
+    ok &= same_run("dsa 5 + 65 + 3 == steps", c3, a);
   }
-  ok &= check_sum("dsa q_abs", a.q_abs, need(f, "q_abs").f32(), need(f, "q_abs_sum").f32());
-  ok &= check_sum("dsa o_lat", a.o_lat, need(f, "o_lat").f32(), need(f, "o_lat_sum").f32());
-  ok &= check_sum("dsa out", a.out, need(f, "out").f32(), need(f, "out_sum").f32());
   {
-    const auto ex = need(f, "out_exact").f32(), up = need(f, "out_up").f32();
-    double km = 0, ks = 0, um = 0, us = 0;
-    for (size_t i = 0; i < ex.size(); ++i) {
-      const double dk = bf16_to_f(a.out[i]) - double(ex[i]), du = double(up[i]) - ex[i];
-      km = std::fmax(km, std::fabs(dk)), ks += dk * dk, um = std::fmax(um, std::fabs(du)), us += du * du;
+    // Past the window: 2,300 prompt tokens then 3 decode tokens, 575 groups for 512 places.
+    const G53 f = read_g53(std::string(argv[1]) + "/dsa_long.g53");
+    const int T = need(f, "q").dims[0], H = need(f, "q").dims[1], P = need(f, "prompt").i32()[0];
+    const int D = g::kMlaHeadDim, S = g::kDsaMaxAttend;
+    const Run a = run(f, {1024, 1024, P - 2048, 1, 1, 1}), b = run(f, {T});
+    if (const char* e = sync_error()) { std::printf("CUDA error: %s\nFAIL\n", e); return 1; }
+    ok &= check_bf16("dsa long pooled keys", a.pooled, need(f, "pooled").f32());
+    // The selection: identical to the reference's, except where the groups in one set and not the other score
+    // within 1e-5 of the reference's score range from the reference's 512th score (an F32 near-tie) and are not all
+    // exactly equal to it (exact ties, e.g. scores of 0, go to the lower index); at most 1 % of queries.
+    const auto want = need(f, "selected").i32();
+    const auto sc = need(f, "scores").f32();
+    const int first = S, stride = need(f, "scores").dims[1];
+    std::vector<char> same_sel(T, 1);
+    size_t differ = 0, unexplained = 0;
+    for (int t = 0; t < T; ++t) {
+      const int* x = a.sel.data() + size_t(t) * S;
+      const int* w = want.data() + size_t(t) * S;
+      if (std::equal(x, x + S, w)) continue;
+      same_sel[t] = 0, ++differ;
+      if (t < first) { ++unexplained; continue; }
+      const float* row = sc.data() + size_t(t - first) * stride;
+      const int n = (t + 1) / g::kIndexPool;
+      std::vector<float> sorted(row, row + n);
+      std::sort(sorted.begin(), sorted.end(), std::greater<float>());
+      const float thr = sorted[g::kIndexTopk / g::kIndexPool - 1], span = sorted.front() - sorted.back();
+      std::vector<int> gx, gw;
+      for (int j = 0; j < S; ++j) {
+        if (x[j] >= 0 && x[j] < n * 4 && x[j] % 4 == 0) gx.push_back(x[j] / 4);
+        if (w[j] >= 0 && w[j] < n * 4 && w[j] % 4 == 0) gw.push_back(w[j] / 4);
+      }
+      std::vector<int> sym;
+      std::set_symmetric_difference(gx.begin(), gx.end(), gw.begin(), gw.end(), std::back_inserter(sym));
+      bool near = true, exact_tie = true;  // a swap among exact ties is the tie rule broken, not a near-tie
+      for (const int gg : sym) near &= std::fabs(row[gg] - thr) <= 1e-5f * span, exact_tie &= row[gg] == thr;
+      if (!near || exact_tie) ++unexplained;
     }
-    ks = std::sqrt(ks / ex.size()), us = std::sqrt(us / ex.size());
-    const bool rule = km <= um && ks <= us;
-    std::printf("%-28s absorbed max %.3e rms %.3e, model code's expanded max %.3e rms %.3e %s\n",
-                "dsa out v exact math", km, ks, um, us, rule ? "ok" : "FAIL");
-    ok &= rule;
-  }
-  for (const auto& [name, r] : {std::pair{"one call", &b}, std::pair{"5 + 65 + 3", &c3}}) {
-    const bool same = r->latent == a.latent && r->pooled == a.pooled && r->tail == a.tail && r->out == a.out;
-    std::printf("dsa %-24s %s\n", (std::string(name) + " == steps").c_str(), same ? "ok" : "FAIL");
-    ok &= same;
+    const bool sel_ok = unexplained == 0 && differ * 100 <= size_t(T);
+    std::printf("%-28s %zu of %d queries differ, %zu not at a near-tie %s\n", "dsa long selection", differ, T,
+                unexplained, sel_ok ? "ok" : "FAIL");
+    ok &= sel_ok;
+    // The attention over the selection, on the reference's sample rows whose selection is the reference's. A sum
+    // over 2,051 tokens passes one-ulp differences on through three BF16 roundings, so each stage is judged on its
+    // own input: o_lat against the reference (the long-sum rule); out against the kernel's own o_lat expanded here
+    // in double (check.hpp's rule); and out against the reference within the long-sum rule's bound.
+    const auto rows = need(f, "rows").i32();
+    const auto wl = need(f, "o_lat").f32(), wls = need(f, "o_lat_sum").f32();
+    const auto wo = need(f, "out").f32(), ws = need(f, "out_sum").f32(), kvb = need(f, "kv_b").f32();
+    const int R = g::kMlaLatent;
+    std::vector<uint16_t> got_l, got_o;
+    std::vector<float> want_l, want_ls, want_o, want_s, chain;
+    for (size_t i = 0; i < rows.size(); ++i) {
+      if (!same_sel[rows[i]]) continue;
+      const size_t nl = size_t(H) * R, no = size_t(H) * D;
+      got_l.insert(got_l.end(), a.o_lat.begin() + rows[i] * nl, a.o_lat.begin() + (rows[i] + 1) * nl);
+      want_l.insert(want_l.end(), wl.begin() + i * nl, wl.begin() + (i + 1) * nl);
+      want_ls.insert(want_ls.end(), wls.begin() + i * nl, wls.begin() + (i + 1) * nl);
+      got_o.insert(got_o.end(), a.out.begin() + rows[i] * no, a.out.begin() + (rows[i] + 1) * no);
+      want_o.insert(want_o.end(), wo.begin() + i * no, wo.begin() + (i + 1) * no);
+      want_s.insert(want_s.end(), ws.begin() + i * no, ws.begin() + (i + 1) * no);
+      for (int h = 0; h < H; ++h)
+        for (int e = 0; e < D; ++e) {
+          double v = 0;
+          for (int r = 0; r < R; ++r)
+            v += double(bf16_to_f(a.o_lat[rows[i] * nl + size_t(h) * R + r])) *
+                 kvb[(size_t(h) * 2 * D + D + e) * R + r];
+          chain.push_back(bf16_to_f(round_bf16(float(v))));
+        }
+    }
+    std::printf("%-28s %zu of %zu sample rows\n", "dsa long rows judged", got_o.size() / (size_t(H) * D),
+                rows.size());
+    ok &= check_sum("dsa long o_lat", got_l, want_l, want_ls);
+    ok &= check_bf16("dsa long out (own o_lat)", got_o, chain);
+    {
+      size_t outside = 0;
+      for (size_t i = 0; i < got_o.size(); ++i)
+        if (!(std::fabs(bf16_to_f(got_o[i]) - want_o[i]) <= std::ldexp(want_s[i], -7))) ++outside;
+      std::printf("%-28s %zu beyond 2^-7 sum|terms| %s\n", "dsa long out", outside, outside ? "FAIL" : "ok");
+      ok &= outside == 0;
+    }
+    ok &= same_run("dsa long one call == chunks", b, a);
   }
   std::printf("%s\n", ok ? "ok" : "FAIL");
   return ok ? 0 : 1;

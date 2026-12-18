@@ -30,8 +30,10 @@ from fix_mhc import rmsnorm_bf16
 from g53bin import Bf16
 from ref_layers import bf16
 
-H, DN, R, KI, POOL = 4, 256, 512, 128, 4
-T0, T1 = 70, 3  # the prompt ends inside a group; the second decode token completes one
+DN, R, KI, POOL, TOPK = 256, 512, 128, 4, 2048
+H, T0, T1 = 4, 70, 3  # the prompt ends inside a group; the second decode token completes one
+# Past the window: 2 heads, 4 indexer heads, 2,300 prompt tokens then 3 decode tokens (575 groups for 512 places).
+HL, IH, TL0 = 2, 4, 2300
 
 
 def layernorm_bf16(x, w, b, eps=1e-6):
@@ -59,7 +61,7 @@ def pool_keys(ki, gate, ape):
 
 def attend(q, lat, kv_b):
     """Causal attention of every token: (absorbed out, q_abs, o_lat), upstream's expanded out, the exact out."""
-    T = q.shape[0]
+    T, H = q.shape[:2]
     wk = kv_b.reshape(H, 2 * DN, R)[:, :DN]            # [H][256][512]
     wv = kv_b.reshape(H, 2 * DN, R)[:, DN:]            # [H][256][512]
     q_abs = bf16(np.einsum("thd,hdr->thr", q, wk))
@@ -86,9 +88,45 @@ def attend(q, lat, kv_b):
     return out, q_abs, o_lat, up, ex, (q_abs_s, o_lat_s, out_s)
 
 
-def cases():
-    rng = np.random.default_rng(2026121806)
-    T = T0 + T1
+def group_scores(qi, wi, pooled, t):
+    """Indexer score of every complete group for the query at position t (Glm5NextTextIndexerSelector.forward):
+    sum_h (wi_h / sqrt(heads)) relu(qi_h . K_g / sqrt(128)), here in float64."""
+    n = (t + 1) // POOL
+    d = np.maximum(qi[t] @ pooled[:n].T * KI ** -0.5, 0)            # [heads][n]
+    return (wi[t] * qi.shape[1] ** -0.5) @ d
+
+
+def select(qi, wi, pooled, t):
+    """select_compression_indices: the top TOPK / 4 complete groups (ties: the lower index first, upstream's
+    deterministic order), expanded into tokens, ascending, then the unfinished group's tokens."""
+    n = (t + 1) // POOL
+    sc = group_scores(qi, wi, pooled, t)
+    top = np.sort(np.argsort(-sc, kind="stable")[: TOPK // POOL])
+    return [int(g) * POOL + o for g in top for o in range(POOL)] + list(range(n * POOL, t + 1)), sc
+
+
+def attend_rows(q, lat, kv_b, sel, rows):
+    """The absorbed form (as attend) for the given query rows over their selections: o_lat, out and their sums of
+    |terms|."""
+    H = q.shape[1]
+    wk = kv_b.reshape(H, 2 * DN, R)[:, :DN]
+    wv = kv_b.reshape(H, 2 * DN, R)[:, DN:]
+    out, out_s = np.zeros((len(rows), H, DN)), np.zeros((len(rows), H, DN))
+    o_lat, o_lat_s = np.zeros((len(rows), H, R)), np.zeros((len(rows), H, R))
+    for i, t in enumerate(rows):
+        c = lat[sel[t]]
+        qa = bf16(np.einsum("hd,hdr->hr", q[t], wk))
+        sc = qa @ c.T / 16
+        p = np.exp(sc - sc.max(-1, keepdims=True))
+        pb = bf16(p / p.sum(-1, keepdims=True))
+        o = o_lat[i] = bf16(pb @ c)
+        o_lat_s[i] = pb @ np.abs(c)
+        out[i] = bf16(np.einsum("hr,hdr->hd", o, wv))
+        out_s[i] = np.einsum("hr,hdr->hd", np.abs(o), np.abs(wv))
+    return o_lat, o_lat_s, out, out_s
+
+
+def inputs(rng, T, H, IH):
     q = bf16(rng.standard_normal((T, H, DN)) * 2.0)
     kv = bf16(rng.standard_normal((T, R)) * 0.7)
     kv_a_norm = bf16(1 + rng.standard_normal(R) * 0.1)
@@ -97,15 +135,47 @@ def cases():
     ik = bf16(rng.standard_normal((T, KI)) * 1.5 + 0.3)
     k_norm_w, k_norm_b = bf16(1 + rng.standard_normal(KI) * 0.1), bf16(rng.standard_normal(KI) * 0.1)
     gate, ape = bf16(rng.standard_normal((T, KI)) * 2), bf16(rng.standard_normal((POOL, KI)))
-    lat = rmsnorm_bf16(kv, kv_a_norm)
-    ki = layernorm_bf16(ik, k_norm_w, k_norm_b)
-    pooled = pool_keys(ki, gate, ape)
-    out, q_abs, o_lat, up, ex, sums = attend(q, lat, kv_b)
-    return {
-        "dsa": dict(q=Bf16(q), kv=Bf16(kv), kv_a_norm=Bf16(kv_a_norm), kv_b=Bf16(kv_b), ik=Bf16(ik),
-                    k_norm_w=Bf16(k_norm_w), k_norm_b=Bf16(k_norm_b), gate=Bf16(gate), ape=Bf16(ape),
-                    latent=Bf16(lat), ki=Bf16(ki), pooled=Bf16(pooled), q_abs=Bf16(q_abs), o_lat=Bf16(o_lat),
-                    out=Bf16(out), out_up=Bf16(up), out_exact=ex.astype(np.float32),
-                    q_abs_sum=sums[0].astype(np.float32), o_lat_sum=sums[1].astype(np.float32),
-                    out_sum=sums[2].astype(np.float32), prompt=np.array([T0], dtype=np.int32)),
-    }
+    qi, wi = bf16(rng.standard_normal((T, IH, KI))), bf16(rng.standard_normal((T, IH)))
+    return dict(q=q, kv=kv, kv_a_norm=kv_a_norm, kv_b=kv_b, ik=ik, k_norm_w=k_norm_w, k_norm_b=k_norm_b, gate=gate,
+                ape=ape, qi=qi, wi=wi)
+
+
+def cache(A):
+    lat = rmsnorm_bf16(A["kv"], A["kv_a_norm"])
+    ki = layernorm_bf16(A["ik"], A["k_norm_w"], A["k_norm_b"])
+    return lat, ki, pool_keys(ki, A["gate"], A["ape"])
+
+
+def cases():
+    rng = np.random.default_rng(2026121806)
+    T = T0 + T1
+    A = inputs(rng, T, H, 2)
+    lat, ki, pooled = cache(A)
+    out, q_abs, o_lat, up, ex, sums = attend(A["q"], lat, A["kv_b"])
+    dsa = {k: Bf16(v) for k, v in A.items()}
+    dsa.update(latent=Bf16(lat), ki=Bf16(ki), pooled=Bf16(pooled), q_abs=Bf16(q_abs), o_lat=Bf16(o_lat), out=Bf16(out),
+               out_up=Bf16(up), out_exact=ex.astype(np.float32), q_abs_sum=sums[0].astype(np.float32),
+               o_lat_sum=sums[1].astype(np.float32), out_sum=sums[2].astype(np.float32),
+               prompt=np.array([T0], dtype=np.int32))
+
+    rng = np.random.default_rng(2026121807)
+    T = TL0 + T1
+    A = inputs(rng, T, HL, IH)
+    lat, _, pooled = cache(A)
+    sel = np.full((T, TOPK + POOL - 1), -1, dtype=np.int32)
+    first = TOPK + POOL - 1                      # the first query that sees more than 2,051 tokens
+    scores = np.zeros((T - first, T // POOL), dtype=np.float32)
+    rows_sel = []
+    for t in range(T):
+        idx, sc = select(A["qi"], A["wi"], pooled, t)
+        sel[t, :len(idx)] = idx
+        rows_sel.append(idx)
+        if t >= first:
+            scores[t - first, :len(sc)] = sc
+    rows = sorted(set(range(0, T, 97)) | set(range(first - 4, first + 12)) | {T - 3, T - 2, T - 1})
+    o_lat, o_lat_s, out, out_s = attend_rows(A["q"], lat, A["kv_b"], rows_sel, rows)
+    long = {k: Bf16(v) for k, v in A.items()}
+    long.update(pooled=Bf16(pooled), selected=sel, scores=scores, rows=np.array(rows, dtype=np.int32),
+                o_lat=Bf16(o_lat), o_lat_sum=o_lat_s.astype(np.float32), out=Bf16(out),
+                out_sum=out_s.astype(np.float32), prompt=np.array([TL0], dtype=np.int32))
+    return {"dsa": dsa, "dsa_long": long}
