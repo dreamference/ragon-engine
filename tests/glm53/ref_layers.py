@@ -87,7 +87,7 @@ def l2n(x):
 
 
 def kda_gate(x, f_a, f_b, dt_bias, A_log, heads, lower=-5.0):
-    g = (x @ f_a.T) @ f_b.T + dt_bias                            # [T, H*K]
+    g = bf16(bf16(x @ f_a.T) @ f_b.T) + dt_bias                  # [T, H*K], projections in BF16, bias F32
     g = g.reshape(x.shape[0], heads, -1)
     return lower * sigmoid(np.exp(A_log)[None, :, None] * g)
 
@@ -170,18 +170,18 @@ def kda_layer(x, W, heads, state=None):
 def indexer_select(x, q_resid, W, n_heads, topk, pool=4):
     """Selected token indices per query (causal), as the model code's selector with the tail always taken."""
     T = x.shape[0]
-    qi = (q_resid @ W["wq_b"].T).reshape(T, n_heads, -1)
-    kr = x @ W["wk"].T
+    qi = bf16(q_resid @ W["wq_b"].T).reshape(T, n_heads, -1)
+    kr = bf16(x @ W["wk"].T)
     mu, var = kr.mean(-1, keepdims=True), kr.var(-1, keepdims=True)
-    ki = (kr - mu) / np.sqrt(var + 1e-6) * W["k_norm_w"] + W["k_norm_b"]
-    gi = x @ W["compress_gate"].T
+    ki = bf16((kr - mu) / np.sqrt(var + 1e-6) * W["k_norm_w"] + W["k_norm_b"])
+    gi = bf16(x @ W["compress_gate"].T)
     G = T // pool
     keys = np.zeros((G, ki.shape[1]))
     for gidx in range(G):
         z = gi[gidx * pool:(gidx + 1) * pool] + W["ape"]
         a = np.exp(z - z.max(0)) / np.exp(z - z.max(0)).sum(0)
-        keys[gidx] = (a * ki[gidx * pool:(gidx + 1) * pool]).sum(0)
-    w = (x @ W["weights_proj"].T) * n_heads ** -0.5
+        keys[gidx] = bf16((bf16(a) * ki[gidx * pool:(gidx + 1) * pool]).sum(0))
+    w = bf16(x @ W["weights_proj"].T) * n_heads ** -0.5
     hd = qi.shape[-1]
     sel = []
     for t in range(T):
@@ -207,7 +207,7 @@ def mla_layer(x, W, heads, dn, dv, sel=None):
     out = np.zeros((T, heads, dv))
     for t in range(T):
         idx = list(range(t + 1)) if sel is None else sel[t]
-        s = np.einsum("hd,jhd->hj", q[t], kn[idx]) * dn ** -0.5
+        s = bf16(bf16(np.einsum("hd,jhd->hj", q[t], kn[idx])) * dn ** -0.5)
         p = np.exp(s - s.max(-1, keepdims=True))
         p = bf16(p / p.sum(-1, keepdims=True))
         out[t] = np.einsum("hj,jhd->hd", p, vv[idx])
@@ -249,7 +249,7 @@ def cases():
     rng = np.random.default_rng(20261218)
     D, N, T = 64, 4, 11
     out = {}
-    # mHC around a stand-in block (y = bf16(collapsed * 0.5)).
+    # mHC around a stand-in block (y = bf16(rmsnorm(collapsed) * 0.5)).
     x = rnd(rng, T, N, D)
     fn, base, scale = rnd(rng, 24, N * D, s=0.05), f32(rng.standard_normal(24) * 0.5), f32([0.7, 0.9, 1.3])
     post, comb, col = mhc_pre(x, fn, base, scale)
@@ -287,8 +287,9 @@ def cases():
     sparse, _, _ = mla_layer(xm, Wm, Hm, dn, dn, sel)
     sel_m = np.full((Tm, TK + 3), -1, dtype=np.int32)
     for t, s in enumerate(sel):
-        sel_m[t, :len(s)] = s
+        sel_m[t, :min(len(s), TK + 3)] = s[:TK + 3]
     out["dsa"] = dict(x=xm, dense=dense, latent=cache, sparse=sparse, selected=sel_m,
+                      n_selected=np.array([len(s) for s in sel], dtype=np.int32),
                       **{"w_" + k: v for k, v in Wm.items()})
     # MoE: 16 experts, top 4, expert width 32, shared width 32; inputs scaled so the clamp at 10 is hit.
     E, Fe, TKe = 16, 32, 4
@@ -308,7 +309,7 @@ def self_checks(c):
     if not (np.abs(comb.sum(-2) - 1).max() < 1e-5 and np.abs(comb.sum(-1) - 1).max() < 1e-3):
         fails.append("mhc: comb is not close to doubly stochastic after 20 iterations")
     k = c["kda"]
-    if np.abs(k["out"] - k["out_stepped"]).max() > 0.02 * np.abs(k["out"]).max():
+    if np.abs(k["out"] - k["out_stepped"]).max() > 0:
         fails.append("kda: prompt + stepped decode differs from one pass")
     rng = np.random.default_rng(7)
     T, H, K, V = 37, 3, 8, 8
@@ -321,12 +322,27 @@ def self_checks(c):
         fails.append("kda: chunked form differs from the recurrence")
     d = c["dsa"]
     # At most top-k tokens + 3 tail per query; with every causal token inside the budget sparse == dense.
-    if (d["selected"] >= 0).sum(1).max() > 8 + 3:
-        fails.append("dsa: selection larger than budget + tail")
-    if np.abs(d["sparse"][:8] - d["dense"][:8]).max() != 0:
-        fails.append("dsa: within the budget the selection is not all causal tokens")
-    if np.abs(d["sparse"][12:] - d["dense"][12:]).max() == 0:
-        fails.append("dsa: past the budget the sparse output should differ from dense")
+    # Budget 8 tokens = 2 groups of 4, plus a tail of at most 3: queries 0..10 (context <= 8 + 3) see every causal
+    # token, so sparse == dense there exactly; from query 11 on (3 complete groups) one group is dropped.
+    nsel = d["n_selected"]
+    if not np.array_equal(nsel[:11], np.arange(1, 12)) or nsel[11:].max() > 8 + 3:
+        fails.append("dsa: selection sizes are not min(t + 1, budget + tail)")
+    if np.abs(d["sparse"][:11] - d["dense"][:11]).max() != 0:
+        fails.append("dsa: within budget + tail the selection is not all causal tokens")
+    if np.abs(d["sparse"][11:] - d["dense"][11:]).max() == 0:
+        fails.append("dsa: past budget + tail the sparse output should differ from dense")
+    # mhc_post mixes with comb[m][n] (stream n takes from every m); an untransposed mix differs for this comb.
+    h = c["mhc"]
+    m0 = h["comb"][0]
+    want = bf16(bf16(bf16(h["post"][0])[:, None] * h["y"][0][None, :]) + bf16(bf16(m0).T @ h["x"][0]))
+    if np.abs(m0 - m0.T).max() < 1e-3 or not np.array_equal(want, h["streams"][0]):
+        fails.append("mhc: post-mix is not post[n] y + sum_m comb[m][n] x[m]")
+    # Clamped SwiGLU: the gate is clamped above only, up on both sides.
+    eye = np.eye(2)
+    got = clamped_swiglu(np.array([[1.0, 0.0]]) * 30, eye, eye, eye)        # gate 30 -> 10, up 30 -> 10
+    neg = clamped_swiglu(np.array([[-1.0, 0.0]]) * 30, eye, -eye, eye)      # gate -30 stays, up 30 -> 10
+    if got[0, 0] != bf16(silu(10.0) * 10.0) or neg[0, 0] != bf16(silu(-30.0) * 10.0):
+        fails.append("moe: SwiGLU clamps are not gate <= 10 and |up| <= 10")
     m = c["moe"]
     if not np.allclose(m["topk_w"].sum(-1), 2.5):
         fails.append("moe: routed weights do not sum to the scaling factor")

@@ -104,11 +104,29 @@ class CheckedInManifest(unittest.TestCase):
         r = self.row("layers.L.hc_attn_fn", "BF16")
         self.assertEqual((r["shape"], r["layers"]), ([24, 16384], list(range(45))))
 
-    def test_stage_split_fits_box_zero(self):
-        s0, s1 = self.m["stage_bytes"]
-        self.assertEqual(s0, 94743712264)       # embed + layers 0..23
-        self.assertLess(s0, 113.4e9 - 4e9)      # the safe limit less cache and scratch (design note section 6)
-        self.assertGreater(s1, 113.4e9 - 14.87e9 - 4e9)  # stage 1 includes raw BF16 layer 45 (not loaded in M1)
+    def stage_totals(self):
+        """Stage bytes recomputed from the pattern rows through stage_of; layer 45 separately."""
+        totals, mtp = [0, 0], 0
+        for r in self.m["patterns"]:
+            per_layer = r["bytes"] // len(r["layers"])
+            for layer in r["layers"]:
+                name = r["pattern"].replace("layers.L.", f"layers.{layer}.").replace("experts.E.", "experts.0.")
+                s = cm.stage_of(name)
+                if s is None:
+                    continue
+                totals[s] += per_layer
+                if layer == cm.TARGET_LAYERS:
+                    mtp += per_layer
+        return totals, mtp
+
+    def test_stage_split_fits_both_boxes(self):
+        (s0, s1), mtp = self.stage_totals()
+        self.assertEqual([s0, s1], self.m["stage_bytes"])
+        safe = 113.4e9 - 4e9                    # the safe limit less cache and scratch (design note section 6)
+        self.assertLess(s0, safe)               # embed + layers 0..23: 94.74 GB
+        self.assertLess(s1 - mtp, safe)         # layers 24..44 + norm + head: 93.68 GB (M1 loads no layer 45)
+        self.assertGreater(s1, safe - 1e9)      # the raw BF16 layer 45 would leave under 1 GB: M1 skips it
+        self.assertLess(abs(s0 - (s1 - mtp)) / s0, 0.03)  # the cut at 24 balances the boxes within 3 %
 
     def test_stage_of(self):
         self.assertEqual(cm.stage_of("model.language_model.embed_tokens.weight"), 0)

@@ -82,8 +82,8 @@ the same clamped SwiGLU with intermediate 12,288 (NVFP4).
 |---|---|---|---|
 | Safetensors reader | `Checkpoint`, `MappedFile`, `TensorView` | 33 shards, 147,661 tensors, F8_E4M3 scales, scalar F32 | **reused unchanged** |
 | NVFP4 upload + retile | `upload_nvfp4`, `retile_nvfp4`, scale codes | same layout (U8 [N, K/2], E4M3 [N, K/16], F32 `weight_scale_2`, `input_scale`) | **reused unchanged** |
-| NVFP4 decode GEMV / prefill GEMM | `stream_gemm.cu`, `prefill_gemm.cu` | dense layers and experts (K = 4096 or 2048) | reused; experts need a grouped launch (new) |
-| BF16 GEMM | `gemm_bf16.cu` | all mixer projections, shared expert, router, `lm_head` (Map A) | **reused unchanged** |
+| NVFP4 decode GEMV / prefill GEMM | `stream_gemm.cu`, `prefill_gemm.cu` | dense layers (K = 4096; down K = 12,288) and experts (K = 4096 or 2048) | reused; experts need a grouped launch (new) |
+| BF16 GEMM | `gemm_bf16.cu` (large-M tiles, FP32 out); `bf16_rows` (decode, K a multiple of 1,024) | all mixer projections, shared expert, router, `lm_head` (Map A) | prefill reused (FP32 out, rounded to BF16 where the model rounds); **new** small-M BF16 GEMV for K = 128 (`f_b`, `g_b`), 512 (`kv_b`) and 1,536 (`q_b`, `wq_b`) |
 | NVFP4 host quantizer | `quantize_nvfp4` | layer 45 experts (later, MTP step) | reused unchanged |
 | Model config | `ModelConfig` (one Qwen shape) | `Glm53Config` with layer-kind lists | **new**, beside it; no Qwen field reused for a GLM meaning |
 | Layer weights | `LayerWeights` (GDN / GQA / dense) | KDA, DSA, dense MLP, MoE, mHC per layer | **new** `Glm53LayerWeights` |
@@ -92,22 +92,26 @@ the same clamped SwiGLU with intermediate 12,288 (NVFP4).
 | Full attention | GQA 24/4 x 256, M-RoPE, paged BF16 KV | NoPE MLA latent 512, 64 heads, indexer | **new**; the paged pool's page bookkeeping reused, page payload new (512 latent + indexer) |
 | MoE | none | F32 sigmoid top-8 router, 288-expert store, grouped NVFP4 | **new** router kernel, expert store (one tiled blob per projection, 288 slices) and grouped GEMV/GEMM |
 | Sampler | `sampling.cpp` greedy / top-p | vocab 154,880, 3 EOS ids | **reused unchanged** (vocab is a parameter) |
-| Tokenizer | byte-level BPE, Split pattern from tokenizer.json, NFC | byte-level BPE, pattern with `\p{N}{1,3}`, **no normalizer**, 36 added tokens | reused; the NFC step follows the file's `normalizer` (null here) instead of always on |
+| Tokenizer | byte-level BPE, Split pattern from tokenizer.json, NFC | byte-level BPE, pattern with `\p{N}{1,3}`, **no normalizer**, 36 added tokens | reused with two changes: the NFC step follows the file's `normalizer` (null here) instead of always on, and added tokens are matched wherever they start (today only at `<`; `[gMASK]`, `[MASK]`, `[sMASK]` start with `[`) |
 | Chat template | Qwen ChatML | `[gMASK]<sop><|system|>...<|user|>...<|assistant|><think>` | **new** GLM template beside ChatML |
 | Drafter / speculation | DFlash2, tree verify, KDA-style snapshot + replay | MTP layer 45 | later (after rung f); snapshot + replay reused then |
-| Two-stage runtime | single process | stage 0 / stage 1 over TCP | **new** `src/core/stage.hpp` (host) + `src/serve/pair_link.cpp` |
+| Two-stage runtime | single process | stage 0 / stage 1 over TCP | **new** `src/core/stage.hpp` (engine: `StageLink` interface + stage loop) + `src/serve/pair_link.cpp` (TCP implementation, injected) |
 | Vision | `vision.cu` | 24-layer ViT | not loaded (0 bytes) |
 
-Layering (RULES 3): the stage split lives in the engine layer (requests, scheduling) and calls the model layer
-through one function `Glm53Model::forward(layer_begin, layer_end, streams, cache)`; the transport is a
-frontend/server concern that hands bytes to the engine. Kernels know nothing of stages.
+Layering (RULES 3): the stage loop lives in the engine layer (requests, scheduling) and calls the model layer
+through `Glm53Model::embed(tokens) -> streams` (stage 0), `forward(layer_begin, layer_end, streams, cache)` and
+`head(streams) -> logits` (last stage: stream mean, norm, `lm_head`). The engine declares an abstract
+`StageLink` (send rows, receive token / ack, deadlines) in `src/core/stage.hpp`; the TCP implementation in
+`src/serve/pair_link.cpp` implements it and is injected by the server at start, so the engine never includes a
+server file and the server never sees the cut tensor's meaning, only bytes. Kernels know nothing of stages.
+Every new `src/core` file is registered in `tools/check_layers.py` (the config is in the model layer).
 
 ## 3. Caches per layer kind
 
 | Kind | Per session, fixed | Per token | Box 0 (layers 0-23) | Box 1 (24-44) |
 |---|---|---|---|---|
 | KDA | state 64x128x128 F32 = 4 MiB; conv 3 x 24,576 F32 = 288 KiB | 0 | 18 layers: 77 MiB | 16 layers: 69 MiB |
-| DSA | indexer tail 4 x (128 + 128) BF16 | latent 512 BF16 = 1,024 B; pooled key 128 BF16 per 4 tokens = 64 B | 6 layers: 6.4 KB/token | 5 layers: 5.3 KB/token |
+| DSA | indexer tail 4 x (128 + 128) BF16 | latent 512 BF16 = 1,024 B; pooled key 128 BF16 per 4 tokens = 64 B | 6 layers: 6.53 KB/token | 5 layers: 5.44 KB/token |
 
 Milestone 1 keeps the latent in BF16 (the reference text path); the checkpoint declares an FP8 KV scheme, used
 by the rented server and therefore a known divergence source to measure in rung (f), and the FP8 page is a
@@ -120,7 +124,8 @@ Box 0: `embed_tokens` + layers 0-23 (3 dense KDA, 15 MoE KDA, 6 MoE DSA). Box 1:
 
 Per decode token (sequential, depth 1):
 1. box 0 embeds token `t`, runs layers 0-23, sends `[1, 4, 4096]` BF16 = 32,768 B + 32 B header;
-2. box 1 runs 24-44, head, greedy/top-p sample, replies 16 B (token id, flags, step);
+2. box 1 runs 24-44, head, samples with the session's sampling state, replies one `TOKEN` frame (40 B header +
+   16 B payload: token id, flags, step);
 3. box 0 starts the next token. One round trip per token, both boxes idle half the time (accepted for M1).
 
 The cut tensor is the BF16 residual the reference itself holds between layers, so sending it in BF16 loses
@@ -136,28 +141,42 @@ TCP, `TCP_NODELAY`, one connection per pair, box 1 listens. Milestone 1 runs on 
 network without TLS; mutual TLS 1.3 with pinned node keys (spec 3.5) is added before the link leaves the lab,
 in the same transport class, with no plain-text mode kept afterwards.
 
-Frame: `magic u32 'GLMS' | ver u16 | kind u16 | session u32 | epoch u32 | step u64 | rows u32 | bytes u32 | payload`.
-Kinds: `HELLO` (build sha, wire version, manifest sha256, cut layer 24, hc_mult 4, dtype BF16) - a mismatch
-closes the link with `pair_version_mismatch`; `RESET` (session); `ROWS` (prefill chunk or decode row, payload
-`rows x 4 x 4096` BF16, positions implicit from the session's committed length); `TOKEN` (reply); `ACK` (chunk);
-`BYE`. Deadlines: 5 s decode, 30 s prefill chunk; on expiry both sides drop the session state (KDA state and
-DSA pages of that session) and box 0 returns `advisor_peer_lost`. Positions are not sent: both sides count
-committed rows per session and the header's `step` must equal the receiver's count (a mismatch is a bug, the
-link is closed).
+Frame header, 40 B, little-endian: `magic u32 'GLMS' | ver u16 | kind u16 | flags u32 | session u32 |
+epoch u32 | step u64 | rows u32 | bytes u32 | reserved u32`, then `bytes` of payload.
+Flags: `FINAL` on the last prefill chunk and on every decode row (box 1 runs the head and samples only then;
+other chunks get an `ACK` and skip the head).
+Kinds, box 0 -> box 1: `HELLO` (build sha, wire version, manifest sha256, cut layer 24, hc_mult 4, dtype BF16);
+`OPEN` (session id and its sampling state: temperature, top-k, top-p, min-p, penalties, seed, stop ids, the
+prompt's token ids for the penalties' history; JSON payload, sent once per request); `ROWS` (payload
+`rows x 4 x 4096` BF16; positions implicit from the session's committed length); `CANCEL` (session);
+`BYE`. Box 1 -> box 0: `HELLO_ACK` (its own identity tuple), `ACK` (chunk), `TOKEN` (token id, flags EOS /
+stop, step), `ERROR` (session, code, text: e.g. `context_limit` above 2,051 tokens in M1, `oom`).
+A grammar-constrained request needs the token mask on box 1; M1 refuses `response_format` and tools on the
+pair (`ERROR unsupported`) until the grammar state is carried in `OPEN`.
+`HELLO` / `HELLO_ACK` mismatch closes the link with `pair_version_mismatch`. Deadlines: 5 s decode, 30 s per
+prefill chunk; a deadline or `ERROR` drops only that session's state on both sides (KDA state, DSA pages,
+sampling state; `CANCEL` and `ERROR` are acknowledged by the next frame of that session never arriving) and box 0
+returns `advisor_peer_lost` or the error to that request; the link stays up for other sessions. Positions are not
+sent: both sides count committed rows per session and the header's `step` must equal the receiver's count; a
+mismatch is a bug and closes the link.
 
 ## 6. Memory per box (Map A, milestone 1)
 
 | Item | Box 0 | Box 1 |
 |---|---|---|
-| Weights from the checkpoint | 94.74 GB (embed 1.27 + 93.47) | 93.69 GB (layers 92.41 + lm_head 1.27 + norms) |
+| Weights from the checkpoint | 94.74 GB (embed 1.27 + 93.47) | 93.68 GB (layers 92.41 + lm_head 1.27 + norms) |
 | KDA state, 1 session | 0.08 GB | 0.07 GB |
 | DSA cache, 32K tokens, 1 session | 0.21 GB | 0.18 GB |
 | Prefill scratch (1,024-token chunk: streams 32 MiB, MoE gather, MLA expanded K/V of one chunk) | <= 2.5 GB | <= 2.5 GB |
-| Total | ~97.5 GB | ~96.4 GB |
+| Upload overheads (4 KiB slice padding of ~70,000 tensors) | ~0.3 GB | ~0.3 GB |
+| Total | ~97.8 GB | ~96.7 GB |
 | Safe limit (MemAvailable - 16 GiB, spec 6.4) | 113.4 GB on an idle box | 113.4 GB |
 
-Layer 45 in its raw BF16 form (14.87 GB) does not fit box 1's margin; it waits for the MTP step and its
-NVFP4 compile (4.45 GB). A `--plan-only` check refuses start (exit 3) when the sum exceeds the safe limit; both
+Layer 45 in its raw BF16 form (14.87 GB) would leave box 1 with under 1 GB before the upload overheads, so it
+waits for the MTP step and its NVFP4 compile (4.45 GB). M1 uploads NVFP4 weights without the 6-bit scale codes
+(`allow_codes = false`): a coded blob keeps the raw E4M3 scales beside it for the prefill GEMM, and those are 1/8
+of the values' bytes, about +9.5 GB on box 0 (21 MoE layers x 0.45 GB); codes come back only with a measured
+decode gain and a plan that fits. The loader's plan prints the exact figure and rung a records it. A `--plan-only` check refuses start (exit 3) when the sum exceeds the safe limit; both
 boxes must be free of other model servers (each showed ~90 GB in use by other work at design time).
 
 ## 7. Correctness ladder (each rung has a test that can fail)
