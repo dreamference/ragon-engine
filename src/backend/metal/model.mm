@@ -1,6 +1,7 @@
 #include "backend/metal/ane_plan.hpp"
 #include "backend/metal/model.hpp"
 #include "backend/metal/args.hpp"
+#include "backend/metal/gpu_plan.hpp"
 #include "backend/metal/projection.hpp"
 
 #include <dispatch/dispatch.h>
@@ -396,27 +397,26 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk, bool 
   if (const char* v = std::getenv("RAGON_METAL_FLASH_DBG")) flash_dbg_ = uint32_t(std::atoi(v));
   {  // the kernels' register layouts on this GPU: choose the attention kernels that match, or stop
     bool g8ok = false;
-    flash_lay_ = probe_layouts(q, &g8ok);
-    // The verify GEMV (gemv_tc) is proven only on the Apple 9/10 tile layout: on the M1/M2 pair layout its numbers are
-    // wrong (metal_kernel_tests on an M2 Ultra: error 145 on outputs of 86, every answer random tokens), and an unknown
-    // layout is unproven, so any other GPU stops here instead of serving wrong text.
-    if (flash_lay_ != 0)
-      fail(flash_lay_ == 1 ? "this GPU (Apple M1 or M2 generation) is not supported by Ragon's Metal engine"
-                           : "this GPU's matrix tile layout is unknown: not supported by Ragon's Metal engine");
+    const int lay = probe_layouts(q, &g8ok);
+    // the fast path where the matrix-unit GEMV's layouts hold, the fallback on the M1/M2 pair layout (gpu_plan.hpp)
+    const GpuPlan gp = gpu_plan(lay, g8ok, probe_tc(q));
+    if (gp.refuse) fail(gp.refuse);
+    flash_lay_ = gp.flash_lay;
+    tc_ = gp.matrix_gemv;
     // RAGON_METAL_FLASH_LAY=0|1 forces a variant (to reproduce a mismatch; the start-up self-check then judges it)
     if (const char* v = std::getenv("RAGON_METAL_FLASH_LAY")) flash_lay_ = std::atoi(v) == 1 ? 1 : 0;
     flash_w_ = flash_lay_ == 0 && probe_w128(q);
     if (const char* v = std::getenv("RAGON_METAL_FLASH_W")) flash_w_ = flash_w_ && std::atoi(v) != 0;
-    if (!g8ok) fail("this GPU's simdgroup 8x8 element layout is not the one gemv8 assumes: unsupported device");
     static bool said = false;
     if (!said) {
       said = true;
       const char* pre = attn_flash_ == 2 ? (flash_lay_ == 1 ? "attn_flash2_6p" : flash_w_ ? "attn_flash2_6w" : "attn_flash2_6") : attn_flash_ == 8 ? "attn_flash6_8"
                         : attn_flash_ == 0 ? "S/P matmuls" : "attn_flash6 variant";
       const char* ver = mq_nch_ ? (flash_lay_ == 1 ? "attn_flash2_6sp" : "attn_flash2_6s") : "attn_gqa6 per row";
-      std::fprintf(stderr, "metal: %s: tile layout %s%s; prefill attention %s, verify attention %s, topk16 threads %u\n",
+      std::fprintf(stderr, "metal: %s: tile layout %s%s; prefill attention %s, verify attention %s, topk16 threads %u%s\n",
                    [[q.dev name] UTF8String], flash_lay_ == 0 ? "apple9" : "apple8-pair", std::getenv("RAGON_METAL_FLASH_LAY") ? " (forced by RAGON_METAL_FLASH_LAY)" : "",
-                   pre, ver, q.threads("topk16_rows", 1024, true));
+                   pre, ver, q.threads("topk16_rows", 1024, true),
+                   tc_ ? "" : "; FALLBACK path (slower): verify GEMV gemv8, no gemv_tc");
     }
   }
   if (std::getenv("RAGON_METAL_GDN_OLD")) gdn_min_ = 0;
@@ -693,7 +693,7 @@ void Model::gemv(const Lin& l, View x, View y, int T, int ldx, int ldy, bool add
     return;
   }
   const bool fp8_tc = fp8_tc_ && verify_ && l.fmt == Lin::kFp8;  // x in NVFP4's layout, the per-tensor scale in a.scale
-  const bool tc = (l.fmt == Lin::kNvfp4 || l.fmt == Lin::kQ4 || fp8_tc) && l.K % 64 == 0 &&
+  const bool tc = tc_ && (l.fmt == Lin::kNvfp4 || l.fmt == Lin::kQ4 || fp8_tc) && l.K % 64 == 0 &&
                   size_t(l.K) * 32 <= xt_cap_;
   if (tc && T > 16) {
     // Pack each group after the previous dispatch has finished reading the shared buffer.
@@ -725,6 +725,38 @@ void Model::gemv(const Lin& l, View x, View y, int T, int ldx, int ldy, bool add
     bind(e, {xt_, l.w, fp8_tc ? l.w : l.sc, y});
     bind_args(e, 4, a);
     [q_->pre(e) dispatchThreadgroups:MTLSizeMake((l.N + 15) / 16, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    return;
+  }
+  // gpu_plan's fallback (no gemv_tc): 2..8 rows on gemv8, the simdgroup 8x8 GEMV; more rows go 8 at a time
+  const bool g8 = !tc_ && (l.fmt == Lin::kNvfp4 || l.fmt == Lin::kQ4) && l.K % 256 == 0 && size_t(l.K) * 16 <= xt_cap_;
+  if (g8 && T > 8) {
+    for (int r = 0; r < T; r += 8) {
+      q_->overlap_ = false;  // each group packs x into xt_ again: after the reads of the dispatch before
+      gemv(l, x.at(size_t(r) * ldx * 4), y.at(size_t(r) * ldy * 4), std::min(8, T - r), ldx, ldy, add, 0, false, View{}, true);
+    }
+    return;
+  }
+  if (g8 && (T >= 2 || group)) {
+    const bool have = xt_buf_ == (__bridge const void*)x.buf && xt_off_ == x.off && xt_k_ == l.K &&
+                      xt_t_ == uint32_t(T) && xt_ld_ == uint32_t(ldx) && xt_fmt_ == kXtPack8 && reuse_x;
+    if (!have) {
+      const uint32_t pa[4] = {l.K, uint32_t(T), uint32_t(ldx), 0};
+      [e setComputePipelineState:q_->pipe("x_pack8")];
+      bind(e, {x, xt_});
+      [e setBytes:pa length:16 atIndex:2];
+      [q_->pre(e) dispatchThreads:MTLSizeMake(l.K, 4, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      xt_buf_ = (__bridge const void*)x.buf;
+      xt_off_ = x.off;
+      xt_k_ = l.K;
+      xt_t_ = uint32_t(T);
+      xt_ld_ = uint32_t(ldx);
+      xt_fmt_ = kXtPack8;
+    }
+    GemvArgs a{l.N, l.K, uint32_t(ldx), uint32_t(ldy), uint32_t(T), l.scale, add ? 1u : 0u, eps_, 0};
+    [e setComputePipelineState:q_->pipe(l.fmt == Lin::kQ4 ? "gemv8_q4" : "gemv8_nvfp4")];
+    bind(e, {xt_, l.w, l.sc, y});
+    bind_args(e, 4, a);
+    [q_->pre(e) dispatchThreadgroups:MTLSizeMake((l.N + 63) / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     return;
   }
   const char* k = l.fmt == Lin::kNvfp4 ? "gemv_nvfp4"
@@ -1874,6 +1906,21 @@ void Model::sh_head(int E) {
   [q_->pre(e) dispatchThreadgroups:MTLSizeMake(ntg, 1, 1) threadsPerThreadgroup:MTLSizeMake(q_->threads("sh_write", 1024), 1, 1)];
   // the selected rows' exact logits: gemv_tc over the gathered head rows (the full head's arithmetic per row)
   const uint32_t pa[4] = {uint32_t(dH_), uint32_t(E), uint32_t(dH_), 0};
+  if (!tc_) {  // gpu_plan's fallback: gemv8 over the gathered rows (E <= 8 here)
+    [e setComputePipelineState:q_->pipe("x_pack8")];
+    bind(e, {dh_, xt_});
+    [e setBytes:pa length:16 atIndex:2];
+    [q_->pre(e) dispatchThreads:MTLSizeMake(dH_, 4, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    xt_buf_ = nullptr;
+    GemvArgs g{uint32_t(sh_cap_), head_.K, uint32_t(dH_), uint32_t(sh_cap_), uint32_t(E), head_.scale, 0u, eps_, 0};
+    [e setComputePipelineState:q_->pipe(head_.fmt == Lin::kQ4 ? "gemv8g_q4" : "gemv8g_nvfp4")];
+    bind(e, {xt_, head_.w, head_.sc, logits_});
+    bind_args(e, 4, g);
+    [e setBuffer:sh_rows_.buf offset:sh_rows_.off atIndex:5];
+    [e setBuffer:sh_nrows_.buf offset:sh_nrows_.off atIndex:6];
+    [q_->pre(e) dispatchThreadgroups:MTLSizeMake((sh_cap_ + 63) / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    return;
+  }
   [e setComputePipelineState:q_->pipe(head_.fmt == Lin::kQ4 ? "x_half_t_q4" : "x_half_t_nvfp4")];
   bind(e, {dh_, xt_});
   [e setBytes:pa length:16 atIndex:2];
@@ -2238,9 +2285,11 @@ int Model::speculate(uint32_t anchor, int pos, int B, const std::vector<int>& ba
     picks[e] = pick;
     prev = pick;
   }
-  // greedy: the chain and kTreeNodes more lattice paths as one tree (the verify attention's tensor-op path only)
+  // greedy: the chain and kTreeNodes more lattice paths as one tree (the verify attention's tensor-op path only).
+  // Not on the fallback (no gemv_tc): its 16 verify rows cost two gemv8 passes, and on the M2 Ultra decode was 25 tok/s
+  // with the tree against 40 without at 2K (52 against 79 on a short prompt; 42 against 40 at 32K).
   DraftTree tree;
-  bool tr = !smp && !fix && mq_nch_ && !qb_.empty() && !kv8_ && D_ == 256 && H_ == 6 * KV_ &&
+  bool tr = tc_ && !smp && !fix && mq_nch_ && !qb_.empty() && !kv8_ && D_ == 256 && H_ == 6 * KV_ &&
             pos + B + kTreeNodes <= max_ctx_;
   int bucket = 4;
   if (cost && !fix) {

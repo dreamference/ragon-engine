@@ -985,6 +985,108 @@ template [[host_name("mm_ep_64x128")]] kernel void mm_ep<64, 128, 4>(device half
 template [[host_name("mm_ep_64x64")]] kernel void mm_ep<64, 64, 4>(device half*, device half*, device float*,
                                                                    constant EpArgs&, device half*, uint2);
 
+// ---- The fallback's small-T GEMV (2..8 activation rows: the verify and the drafter's gathered head, when gpu_plan
+// has no gemv_tc) on the simdgroup matrix units. The per-row GEMV in its place is ALU-bound: on the M2 Ultra a
+// speculative step took about 450 ms and short answers came at 10-30 tok/s, against 52 tok/s with gemv8.
+// The weights are decoded once into the 8x8 A fragments of a simdgroup that owns 8 output rows; each 8x8x8 MMA
+// takes 8 k values of 8 output rows against those k of the 8 activation rows, so the per-row cost is one MMA, not a
+// pass of FMAs over decoded values. Fragment coordinates (lane -> row fm, columns fn, fn+1) follow the Apple layout.
+// k order: the sum runs over k, so a lane's fragment pairs take a contiguous run of its row's weights; tile t of
+// step s covers k = 32 (s + i/2) + 2t + i%2 for k-index i. x_pack8 lays x out to match: half2 pairs of activation
+// rows (2rp, 2rp+1) at ((s*2 + e)*4 + rp)*16 + t for k = 32s + 2t + e, rows >= T zero.
+kernel void x_pack8(device const float* x [[buffer(0)]], device half2* xp [[buffer(1)]],
+                    constant uint4& a [[buffer(2)]], uint2 id [[thread_position_in_grid]]) {  // a: K, T, ldx
+  const uint k = id.x, rp = id.y;
+  if (k >= a.x) return;
+  const uint r0 = 2 * rp, r1 = r0 + 1;
+  const float v0 = r0 < a.y ? x[(ulong)r0 * a.z + k] : 0.0f;
+  const float v1 = r1 < a.y ? x[(ulong)r1 * a.z + k] : 0.0f;
+  const uint s = k >> 5, t = (k & 31u) >> 1, e = k & 1u;
+  // coalesced for gemv8: a lane's slot (s % 4, e, rp) takes 4 consecutive t as one 16-byte load, and the 32 slots
+  // of a load sit side by side
+  const uint slot = ((s & 3u) * 2 + e) * 4 + rp;
+  xp[(((s >> 2) * 4 + (t >> 2)) * 32 + slot) * 4 + (t & 3u)] = half2(clamp(float2(v0, v1), -65504.0f, 65504.0f));
+}
+
+// G = 1 (the drafter's sparse head): output column j is weight row gr[j] for j < gnr[0], -inf past it.
+template <uint F, uint G>  // F 0: NVFP4, 1: Q4
+kernel void gemv8(device const half2* xp [[buffer(0)]], device const uchar* w [[buffer(1)]],
+                  device const uchar* sc [[buffer(2)]], device float* y [[buffer(3)]],
+                  constant GemvArgs& a [[buffer(4)]], device const uint* gr [[buffer(5)]],
+                  device const uint* gnr [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
+                  uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  const uint n0 = (tg.x * 8 + sg) * 8;
+  if (n0 >= a.N) return;
+  const uint nr = G ? gnr[0] : a.N;
+  if (G && n0 >= nr) {  // columns past the selection: -inf for the top 16
+    if (lane < 8 && n0 + lane < a.N)
+      for (uint r = 0; r < a.rows; ++r) y[(ulong)r * a.ldy + n0 + lane] = -INFINITY;
+    return;
+  }
+  const uint qid = lane / 4;
+  const uint fm = (qid & 4u) + ((lane / 2) % 4), fn = (qid & 2u) * 2 + (lane % 2) * 2;
+  const uint n = G ? gr[min(n0 + fm, nr - 1)] : min(n0 + fm, a.N - 1);
+  device const uint4* wr = (device const uint4*)(w + (ulong)n * (a.K / 2));
+  const uint cw = fn / 2, cx = fm / 2, ex = fm & 1u, rp = fn / 2;
+  simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  const uint steps = a.K / 32;
+  // two steps a pass: a row's 4 lanes read 128 contiguous weight bytes, both loads in flight before the MMAs
+  for (uint it = 0; it < steps; it += 8) {
+    uint4 q2[2] = {wr[it + cw], wr[it + 4 + cw]};
+    float2 sf[2];
+    if (F == 0) {
+      device const ushort* sp = (device const ushort*)(sc + (ulong)n * (a.K / 16));
+      for (uint h = 0; h < 2; ++h) {
+        const uint sv = sp[it + 4 * h + cw];
+        sf[h] = float2(e4m3(sv & 0xFFu), e4m3(sv >> 8)) * kFp4Unscale;
+      }
+    } else {
+      device const half2* sp = (device const half2*)(sc + (ulong)n * (a.K / 64) * 4);
+      for (uint h = 0; h < 2; ++h) sf[h] = float2(sp[(it + 4 * h + cw) >> 1]);
+    }
+    device const uint4* xr = (device const uint4*)xp + it * 32 + (cx * 2 + ex) * 4 + rp;
+    uint4 xq[8];
+    for (uint j = 0; j < 8; ++j) xq[j] = xr[j * 32];
+    for (uint h = 0; h < 2; ++h) {
+      const uint4 q = q2[h];
+      half2 wv[16];
+      if (F == 0) {
+        for (uint t = 0; t < 16; ++t) wv[t] = half2(fp4x2(q[t / 4] >> (8 * (t % 4))) * (t < 8 ? sf[h].x : sf[h].y));
+      } else {
+        const half2 sc2 = half2(sf[h].x), bi2 = half2(sf[h].y);
+        for (uint t = 0; t < 16; ++t) wv[t] = q4x2(q[t / 4], t % 4) * sc2 + bi2;
+      }
+      for (uint t = 0; t < 16; ++t) {
+        simdgroup_half8x8 A, B;
+        const half2 xv = as_type<half2>(xq[4 * h + t / 4][t % 4]);
+        A.thread_elements()[0] = wv[t].x;
+        A.thread_elements()[1] = wv[t].y;
+        B.thread_elements()[0] = xv.x;
+        B.thread_elements()[1] = xv.y;
+        simdgroup_multiply_accumulate(acc, A, B, acc);
+      }
+    }
+  }
+  const uint nn = n0 + fm;
+  if (nn >= a.N) return;
+  const float c[2] = {acc.thread_elements()[0] * a.scale, acc.thread_elements()[1] * a.scale};
+  for (uint e = 0; e < 2; ++e) {
+    const uint r = fn + e;
+    if (r >= a.rows) continue;
+    device float* p = y + (ulong)r * a.ldy + nn;
+    if (G) *p = nn < nr ? c[e] : -INFINITY;
+    else *p = a.add ? *p + c[e] : c[e];
+  }
+}
+#define GEMV8_INST(NAME, F, G)                                                                                     \
+  template [[host_name(NAME)]] kernel void gemv8<F, G>(device const half2*, device const uchar*, device const uchar*, \
+                                                      device float*, constant GemvArgs&, device const uint*,          \
+                                                      device const uint*, uint2, uint, uint);
+GEMV8_INST("gemv8_nvfp4", 0, 0)
+GEMV8_INST("gemv8_q4", 1, 0)
+GEMV8_INST("gemv8g_nvfp4", 0, 1)
+GEMV8_INST("gemv8g_q4", 1, 1)
+
 // ---- Small-T GEMV (2..16 activation rows: the speculative verify, the drafter) on the matrix units ------------
 // y[t][n] (=|+=) scale * x[t] . W[n] for t < rows. One simdgroup multiplies the 16 rows of x (half, rows from
 // a.rows zero) against 16 output columns, 64 k at a time (matmul2d); the NVFP4 (F 0) or Q4 (F 1) weights are decoded
@@ -2521,6 +2623,25 @@ kernel void layout_probe_w(device bfloat* qg [[buffer(0)]], device uint* out [[b
     out[tid * 33 + i] = v;
   }
   out[tid * 33 + 32] = uint(cS.get_capacity());
+}
+
+// layout_probe_tc: the (k, column) map of gemv_tc's right-input cooperative tensor (its 64 x 16 slice, one simdgroup,
+// operand types as there), which gemv_tc fills from registers on the lane map it assumes. out: [32 lanes][65]
+// (k << 16 | column per element, ~0 when not valid, then the capacity).
+kernel void layout_probe_tc(device uint* out [[buffer(0)]], uint lane [[thread_index_in_simdgroup]]) {
+  constexpr auto d = matmul2d_descriptor(16, kTcCols, 64, false, true, false,
+                                         matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<d, execution_simdgroup> op;
+  auto cR = op.template get_right_input_cooperative_tensor<half, half, float>();
+  for (uint16_t i = 0; i < 64; ++i) {
+    uint v = ~0u;
+    if (i < cR.get_capacity() && cR.is_valid_element(i)) {
+      const auto ix = cR.get_multidimensional_index(i);
+      v = (uint(ix[0]) << 16) | uint(ix[1]);
+    }
+    out[lane * 65 + i] = v;
+  }
+  out[lane * 65 + 64] = uint(cR.get_capacity());
 }
 
 // Neural Engine slice: the post-norm rows [T][H] float -> half [H][S] channel-major (zero from row T); one thread per value.
