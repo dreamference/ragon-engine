@@ -123,7 +123,7 @@ Box 0: `embed_tokens` + layers 0-23 (3 dense KDA, 15 MoE KDA, 6 MoE DSA). Box 1:
 5 MoE DSA), `norm`, `lm_head`, sampler. Layer 45 joins box 1 with the MTP step.
 
 Per decode token (sequential, depth 1):
-1. box 0 embeds token `t`, runs layers 0-23, sends `[1, 4, 4096]` BF16 = 32,768 B + 32 B header;
+1. box 0 embeds token `t`, runs layers 0-23, sends `[1, 4, 4096]` BF16 = 32,768 B + 40 B header;
 2. box 1 runs 24-44, head, samples with the session's sampling state, replies one `TOKEN` frame (40 B header +
    16 B payload: token id, flags, step);
 3. box 0 starts the next token. One round trip per token, both boxes idle half the time (accepted for M1).
