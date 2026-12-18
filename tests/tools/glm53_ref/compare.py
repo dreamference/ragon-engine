@@ -17,6 +17,17 @@ such gap among the captures themselves, stored in the reference's meta line); ot
 stopped at max_tokens is compared up to its end. An engine answer that is empty, or that has no stop token and is
 shorter than the longest capture (so it did not run to the captures' budget), is TRUNCATED: never a match.
 Exit code: 0 no BUG and no TRUNCATED, 1 at least one BUG, TRUNCATED or prompt without engine output, 2 bad input.
+
+    compare.py --leave-one-out --refs ... --tokenizer ... [--engine OUT] [--noise-md FILE] [--json FILE]
+
+Rung f (docs/glm53-advisor-seq.md, section 7) on every prompt x effort of the reference (120 items, 6 captures each).
+f2: each capture in turn plays the engine against the other 5 with the rule above; F0 = BUG items averaged over the
+6 roles, D0(item) = the median over the roles of the held-out capture's agreement length. Without --engine it prints
+F0, the f3 bound and D0 per item (--noise-md appends them to a NOISE.md). With --engine: f1, every engine answer
+against all 6 captures, no TRUNCATED or missing answer; f3, Fe = engine BUG items averaged over the 6 five-capture
+subsets, at most F0 + 2.33 * sqrt(F0 * (1 - F0 / N)); f4, De(item) = the median over the subsets of the engine's
+agreement length, and over the n items with De != D0 at most n / 2 + 1.163 * sqrt(n) have De < D0.
+Exit code: 0 f2 computed (no engine) or f1, f3 and f4 pass, 1 one of them fails, 2 bad input.
 """
 from __future__ import annotations
 
@@ -25,7 +36,10 @@ import gzip
 import json
 import math
 import re
+import statistics
 import sys
+import textwrap
+import time
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -215,20 +229,194 @@ def summary(rows: list[dict]) -> str:
     return "\n".join(lines)
 
 
+# ---- rung f: leave-one-out calibration (f2) and the engine's f1, f3, f4 ----
+
+def without(refs: list[dict], tag: str) -> list[dict]:
+    """The reference with one capture left out: its tag leaves its answer's capture list, an answer no other capture
+    gave leaves the reference, and the logprob window goes when it came from the left-out capture (no other capture's
+    window was kept). f2 and f3 both build their 5-capture references here, so neither sees more than the other."""
+    out = []
+    for r in refs:
+        caps = [c for c in r["captures"] if c != tag]
+        if not caps:
+            continue
+        o = dict(r, captures=caps)
+        if r.get("lp_from") == tag:
+            o.update(lp_from=None, lp_offset=None, lp=None)
+        out.append(o)
+    return out
+
+
+def agreement(res: dict, answer: list[int], refs: list[dict]) -> int:
+    """Agreement length in tokens: where compare() left the capture it followed longest, its token index there (the
+    capture tokens before the first divergence); the whole answer when it agrees to the end (MATCH, TEXT_MATCH, SEEN);
+    the whole capture when the answer runs on past a capture that stopped. A TRUNCATED answer agrees for 0 tokens
+    (it fails f1 anyway; none of the 720 captures is TRUNCATED as a held-out answer)."""
+    st = res["status"]
+    if st in ("MATCH", "TEXT_MATCH", "SEEN"):
+        return len(answer)
+    if st == "TRUNCATED":
+        return 0
+    if res.get("pos") is not None:
+        return res["pos"]
+    return len(next(r for r in refs if r["captures"] == res["captures"])["ids"])
+
+
+def f3_bound(f0: float, n_items: int = 120) -> float:
+    """One-sided 99 % binomial margin on F0 (z = 2.33): with F0 = 46 of 120 it is 58.4, so Fe <= 58 passes."""
+    return f0 + 2.33 * math.sqrt(f0 * (1 - f0 / n_items))
+
+
+def f4_limit(n: int) -> float:
+    """One-sided 99 % sign test: at most n / 2 + 1.163 * sqrt(n) of the n items with De != D0 may have De < D0."""
+    return n / 2 + 1.163 * math.sqrt(n)
+
+
+def capture_tags(groups: dict) -> list[str]:
+    """The capture tags every item has (pareto:0..2, coreweave:0..2); a ValueError when the items differ."""
+    tags = None
+    for key, refs in sorted(groups.items()):
+        t = sorted(c for r in refs for c in r["captures"])
+        if len(set(t)) != len(t) or (tags is not None and t != tags):
+            raise ValueError(f"{key[0]} {key[1]}: captures {t}, expected {tags}")
+        tags = t
+    if not tags or len(tags) < 2:
+        raise ValueError("leave-one-out needs at least 2 captures per item")
+    return tags
+
+
+def calibrate(groups: dict, vocab: Vocab, near_tie: float, pinned: str, eos: set[int]) -> dict:
+    """f2: each capture plays the engine against the others. F0, the BUG count per role and D0 per item."""
+    tags = capture_tags(groups)
+    bugs, d0, status = Counter(), {}, Counter()
+    for key, refs in sorted(groups.items()):
+        lens = []
+        for tag in tags:
+            held = next(r for r in refs if tag in r["captures"])
+            rest = without(refs, tag)
+            res = compare(held["ids"], rest, vocab, near_tie, pinned, eos)
+            status[res["status"]] += 1
+            bugs[tag] += res["status"] == "BUG"
+            lens.append(agreement(res, held["ids"], rest))
+        d0[key] = statistics.median(lens)
+    return {"tags": tags, "bugs": dict(bugs), "F0": sum(bugs.values()) / len(tags), "D0": d0, "status": dict(status),
+            "n_items": len(groups)}
+
+
+def judge(engine: dict, groups: dict, cal: dict, vocab: Vocab, near_tie: float, pinned: str, eos: set[int]) -> dict:
+    """f1, f3 and f4 for the engine's answers, given the calibration."""
+    tags, rows = cal["tags"], []
+    bugs, de = Counter(), {}
+    for key, refs in sorted(groups.items()):
+        row = {"prompt_id": key[0], "effort": key[1], "D0": cal["D0"][key]}
+        ids = engine.get(key)
+        if ids is None:
+            row.update(status="MISSING", De=0)
+            rows.append(row)
+            de[key] = 0
+            continue
+        # f1 against all 6 captures: a subset without the longest capture could hide a cut-short answer
+        row["status"] = compare(ids, refs, vocab, near_tie, pinned, eos)["status"]
+        lens, sub = [], []
+        for tag in tags:
+            rest = without(refs, tag)
+            res = compare(ids, rest, vocab, near_tie, pinned, eos)
+            bugs[tag] += res["status"] == "BUG"
+            sub.append(res["status"])
+            lens.append(agreement(res, ids, rest))
+        de[key] = row["De"] = statistics.median(lens)
+        row["subsets"] = sub
+        rows.append(row)
+    f1_bad = [r for r in rows if r["status"] in ("TRUNCATED", "MISSING")]
+    fe = sum(bugs.values()) / len(tags)
+    bound = f3_bound(cal["F0"], cal["n_items"])
+    diff = [k for k in de if de[k] != cal["D0"][k]]
+    earlier = sum(de[k] < cal["D0"][k] for k in diff)
+    limit = f4_limit(len(diff))
+    return {"rows": rows, "f1_bad": f1_bad, "Fe": fe, "bound": bound, "bugs": dict(bugs), "n": len(diff),
+            "earlier": earlier, "limit": limit, "f1": not f1_bad, "f3": fe <= bound, "f4": earlier <= limit}
+
+
+def noise_lines(cal: dict, argv: list[str]) -> list[str]:
+    # the tokenizer lives outside the repository: the recorded command names it as the docstring does
+    argv = ["<model>/tokenizer.json" if i and argv[i - 1] == "--tokenizer" else x for i, x in enumerate(argv)]
+    d0 = cal["D0"]
+    vals = sorted(d0.values())
+    q = statistics.quantiles(vals, n=4) if len(vals) >= 2 else vals * 3
+    eff = sorted({k[1] for k in d0})
+    text = (f"Each of the {len(cal['tags'])} captures of the {cal['n_items']} items plays the engine against the "
+            f"other {len(cal['tags']) - 1} with compare.py's rule. BUG items per held-out capture: "
+            + ", ".join(f"{t} {cal['bugs'].get(t, 0)}" for t in cal["tags"]) + ". "
+            f"F0 = {cal['F0']:.2f}; the f3 bound F0 + 2.33 * sqrt(F0 * (1 - F0 / {cal['n_items']})) = "
+            f"{f3_bound(cal['F0'], cal['n_items']):.2f} (the engine passes f3 when Fe is at most this). "
+            f"D0 in tokens (the median over the roles of the held-out capture's agreement length): min {vals[0]:g}, "
+            f"quartiles {q[0]:g} / {q[1]:g} / {q[2]:g}, max {vals[-1]:g}.")
+    L = ["", "## Rung f calibration (f2, leave-one-out)", "", f"{time.strftime('%Y-%m-%d', time.gmtime())}:", "",
+         f"    compare.py {' '.join(argv)}", "", textwrap.fill(text, 120, break_on_hyphens=False), "",
+         "| prompt | " + " | ".join(f"D0 {e}" for e in eff) + " |", "|---" * (len(eff) + 1) + "|"]
+    for pid in sorted({k[0] for k in d0}):
+        L.append(f"| {pid} | " + " | ".join(f"{d0[(pid, e)]:g}" if (pid, e) in d0 else "-" for e in eff) + " |")
+    return L
+
+
+def main_loo(a, meta: dict, groups: dict, prompts: list[dict], vocab: Vocab, argv: list[str]) -> int:
+    t = a.near_tie if a.near_tie is not None else float(meta.get("near_tie", 0.0))
+    eos = set(meta.get("eos_ids", []))
+    pinned = meta.get("pinned", "pareto")
+    try:
+        cal = calibrate(groups, vocab, t, pinned, eos)
+        engine = load_engine(a.engine, [p["id"] for p in prompts], a.effort) if a.engine else None
+    except (OSError, ValueError, KeyError) as e:
+        print(f"compare: bad input: {e}", file=sys.stderr)
+        return 2
+    print(f"near-tie bound T = {t:g} nats; pinned provider {pinned}; "
+          f"{cal['n_items']} items x {len(cal['tags'])} captures")
+    print("f2: BUG items per held-out capture: " + ", ".join(f"{k} {cal['bugs'].get(k, 0)}" for k in cal["tags"]))
+    print(f"f2: F0 = {cal['F0']:.4f}; f3 bound = {f3_bound(cal['F0'], cal['n_items']):.4f}")
+    if engine is None:
+        print("f2: D0 per item: " + " ".join(f"{p}/{e}={v:g}" for (p, e), v in sorted(cal["D0"].items())))
+        if a.noise_md:
+            with open(a.noise_md, "a", encoding="utf-8") as f:
+                f.write("\n".join(noise_lines(cal, argv)) + "\n")
+        if a.json:
+            a.json.write_text("".join(json.dumps({"prompt_id": p, "effort": e, "D0": v}) + "\n"
+                                      for (p, e), v in sorted(cal["D0"].items())))
+        return 0
+    j = judge(engine, groups, cal, vocab, t, pinned, eos)
+    if a.json:
+        a.json.write_text("".join(json.dumps(r) + "\n" for r in j["rows"]))
+    for r in j["f1_bad"][:40]:
+        print(f"f1: {r['status']} {r['prompt_id']} {r['effort']}")
+    ok = lambda b: "pass" if b else "FAIL"  # noqa: E731
+    print(f"f1: {len(j['f1_bad'])} TRUNCATED or missing: {ok(j['f1'])}")
+    print("f3: engine BUG items per 5-capture subset (named by the capture left out): "
+          + ", ".join(f"{k} {j['bugs'].get(k, 0)}" for k in cal["tags"]))
+    print(f"f3: Fe = {j['Fe']:.4f} <= {j['bound']:.4f}: {ok(j['f3'])}")
+    print(f"f4: n = {j['n']} items with De != D0, {j['earlier']} with De < D0 <= {j['limit']:.4f}: {ok(j['f4'])}")
+    return 0 if j["f1"] and j["f3"] and j["f4"] else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--refs", required=True, type=Path)
     ap.add_argument("--prompts", type=Path, help="default: prompts.jsonl beside --refs")
     ap.add_argument("--tokenizer", required=True, type=Path)
-    ap.add_argument("--engine", required=True, type=Path)
+    ap.add_argument("--engine", type=Path, help="the engine's answers (required unless --leave-one-out)")
     ap.add_argument("--effort", help="the reasoning effort of plain id lines (low, high)")
     ap.add_argument("--near-tie", type=float, help="override the meta line's near-tie bound T (nats)")
     ap.add_argument("--json", type=Path, help="write every row as JSON lines here")
+    ap.add_argument("--leave-one-out", action="store_true", help="rung f: f2, then f1, f3, f4 with --engine")
+    ap.add_argument("--noise-md", type=Path, help="with --leave-one-out and no --engine: append f2 to this NOISE.md")
     a = ap.parse_args(argv)
+    if a.engine is None and not a.leave_one_out:
+        print("compare: bad input: --engine is required (or --leave-one-out)", file=sys.stderr)
+        return 2
     try:
         meta, groups = load_refs(a.refs)
         ppath = a.prompts or a.refs.parent / "prompts.jsonl"
         prompts = [json.loads(l) for l in ppath.read_text(encoding="utf-8").splitlines() if l.strip()]
+        if a.leave_one_out:
+            return main_loo(a, meta, groups, prompts, Vocab(a.tokenizer), sys.argv[1:] if argv is None else argv)
         engine = load_engine(a.engine, [p["id"] for p in prompts], a.effort)
         vocab = Vocab(a.tokenizer)
     except (OSError, ValueError, KeyError) as e:

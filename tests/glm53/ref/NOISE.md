@@ -90,3 +90,82 @@ CoreWeave repeats 34 / 27, Pareto against CoreWeave 19 / 13. At the same prefix 
 Calibration of compare.py's rule on the provider itself: with Pareto's third repeat as the "engine" and the other
 five answers as the reference, 46 of 120 prompts are BUG (27 with no logprobs at the divergence, which is the
 thinking text, 10 lower bounds, 9 token-boundary cases); CoreWeave's third repeat against the other five gives 21 BUG.
+
+## Rung f calibration (f2, leave-one-out)
+
+2026-12-18:
+
+    compare.py --leave-one-out --refs tests/glm53/ref/rented.jsonl.gz --tokenizer <model>/tokenizer.json --noise-md tests/glm53/ref/NOISE.md
+
+Each of the 6 captures of the 120 items plays the engine against the other 5 with compare.py's rule. BUG items per
+held-out capture: coreweave:0 23, coreweave:1 16, coreweave:2 21, pareto:0 47, pareto:1 40, pareto:2 46. F0 = 32.17; the
+f3 bound F0 + 2.33 * sqrt(F0 * (1 - F0 / 120)) = 43.47 (the engine passes f3 when Fe is at most this). D0 in tokens (the
+median over the roles of the held-out capture's agreement length): min 2, quartiles 20 / 34.75 / 81.875, max 385.5.
+
+| prompt | D0 high | D0 low |
+|---|---|---|
+| code-00 | 137.5 | 246 |
+| code-01 | 25 | 188.5 |
+| code-02 | 183 | 137 |
+| code-03 | 131.5 | 159 |
+| code-04 | 66 | 100 |
+| code-05 | 238 | 90.5 |
+| code-06 | 385.5 | 338 |
+| code-07 | 136 | 87 |
+| code-08 | 25 | 49.5 |
+| code-09 | 76 | 245.5 |
+| code-10 | 20 | 222.5 |
+| code-11 | 14 | 155.5 |
+| code-12 | 85 | 284.5 |
+| code-13 | 50 | 53.5 |
+| code-14 | 21 | 196 |
+| code-15 | 285.5 | 107 |
+| code-16 | 317.5 | 201 |
+| code-17 | 93.5 | 61 |
+| code-18 | 2 | 207.5 |
+| code-19 | 37 | 85 |
+| long-00 | 42 | 49 |
+| long-01 | 20 | 40 |
+| long-02 | 34 | 35 |
+| long-03 | 29 | 47 |
+| long-04 | 28.5 | 41 |
+| long-05 | 38 | 41 |
+| long-06 | 23 | 13 |
+| long-07 | 37 | 34.5 |
+| long-08 | 22 | 40 |
+| long-09 | 10 | 13 |
+| short-00 | 11 | 6 |
+| short-01 | 6 | 6 |
+| short-02 | 30 | 16 |
+| short-03 | 51 | 19 |
+| short-04 | 38.5 | 45 |
+| short-05 | 51 | 50 |
+| short-06 | 111 | 26 |
+| short-07 | 16 | 33.5 |
+| short-08 | 109.5 | 67.5 |
+| short-09 | 27 | 21 |
+| short-10 | 34 | 23 |
+| short-11 | 47.5 | 17.5 |
+| short-12 | 81.5 | 82 |
+| short-13 | 45 | 33 |
+| short-14 | 64 | 20 |
+| short-15 | 26.5 | 31 |
+| short-16 | 72 | 19 |
+| short-17 | 29 | 57 |
+| short-18 | 37.5 | 30 |
+| short-19 | 14 | 20 |
+| tool-00 | 19 | 15.5 |
+| tool-01 | 20 | 20 |
+| tool-02 | 17.5 | 17.5 |
+| tool-03 | 28 | 28 |
+| tool-04 | 20 | 20 |
+| tool-05 | 25 | 25 |
+| tool-06 | 25 | 25 |
+| tool-07 | 14 | 14 |
+| tool-08 | 13 | 13 |
+| tool-09 | 25 | 25 |
+
+The 46 in the paragraph above is one role (pareto:2) and reproduces here; the rule's worked example (F0 = 46, so
+Fe <= 58) took that one role for F0. Averaged over the 6 roles as the rule defines it, F0 is 32.17 and the bound 43.47.
+Agreement length: compare.py's first-divergence token in the capture the answer follows longest, or the whole answer
+when it agrees to the end. No held-out capture is TRUNCATED.

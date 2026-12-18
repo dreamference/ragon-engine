@@ -134,6 +134,128 @@ class CompareTest(unittest.TestCase):
         self.assertEqual(self.run_main(refs, ["0", "5,10"], ["--effort", "low"])[0], 1)
 
 
+TAGS = ["coreweave:0", "coreweave:1", "coreweave:2", "pareto:0", "pareto:1", "pareto:2"]
+
+
+class LeaveOneOutTest(unittest.TestCase):
+    """Rung f (f1 to f4) on synthetic items of 6 captures each."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = Path(self.tmp.name)
+        self.vocab = compare.Vocab(write_tokenizer(self.d))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    @staticmethod
+    def item(prompt, odd=(0, 2, USER), lp=None):
+        """Five captures give 'ab', coreweave:2 gives 'ac' (no logprobs there: it is a BUG against the others)."""
+        return [ref([0, 1, USER], [t for t in TAGS if t != "coreweave:2"], lp=lp, prompt=prompt),
+                ref(list(odd), ["coreweave:2"], prompt=prompt)]
+
+    def run_loo(self, refs, engine=None, extra=()):
+        prompts = sorted({r["prompt_id"] for r in refs})
+        meta = {"meta": {"near_tie": 0.5, "eos_ids": EOS, "pinned": "pareto", "efforts": ["low"]}}
+        (self.d / "rented.jsonl").write_text("".join(json.dumps(x) + "\n" for x in [meta] + refs))
+        (self.d / "prompts.jsonl").write_text("".join(json.dumps({"id": p, "class": "short"}) + "\n"
+                                                      for p in prompts))
+        args = ["--leave-one-out", "--refs", str(self.d / "rented.jsonl"),
+                "--tokenizer", str(self.d / "tokenizer.json")]
+        if engine is not None:
+            (self.d / "engine.jsonl").write_text("".join(
+                json.dumps({"prompt_id": p, "effort": "low", "ids": ids}) + "\n" for p, ids in engine.items()))
+            args += ["--engine", str(self.d / "engine.jsonl")]
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = compare.main(args + list(extra))
+        return code, out.getvalue()
+
+    def test_f2_calibration_known_answer(self):
+        # p0: only coreweave:2 is BUG when held out (D0 = median(3, 3, 3, 3, 3, 1) = 3).
+        # p1: pareto:0 and pareto:1 each gave a unique answer, BUG when held out (median(1, 1, 2, 2, 2, 2) = 2).
+        refs = self.item("p0") + [ref([5, 6, USER], ["pareto:0"], prompt="p1"),
+                                  ref([5, 0, USER], ["pareto:1"], prompt="p1"),
+                                  ref([5, USER], TAGS[:3] + ["pareto:2"], prompt="p1")]
+        _, groups = self.load(refs)
+        cal = compare.calibrate(groups, self.vocab, 0.5, "pareto", set(EOS))
+        self.assertEqual({k: v for k, v in cal["bugs"].items() if v}, {"coreweave:2": 1, "pareto:0": 1, "pareto:1": 1})
+        self.assertEqual(cal["F0"], 0.5)  # 3 BUG items over 6 roles
+        self.assertEqual(cal["D0"], {("p0", "low"): 3, ("p1", "low"): 2})
+        code, out = self.run_loo(refs, extra=["--noise-md", str(self.d / "NOISE.md")])
+        self.assertEqual(code, 0)
+        self.assertIn("F0 = 0.5000", out)
+        md = (self.d / "NOISE.md").read_text()
+        self.assertIn("| p1 | 2 |", md)
+        self.assertIn("--tokenizer <model>/tokenizer.json", md)
+
+    def load(self, refs):
+        (self.d / "r.jsonl").write_text("".join(json.dumps(x) + "\n" for x in refs))
+        return compare.load_refs(self.d / "r.jsonl")
+
+    def test_f3_bound_arithmetic(self):
+        b = compare.f3_bound(46, 120)
+        self.assertAlmostEqual(b, 46 + 2.33 * math.sqrt(46 * 74 / 120))
+        self.assertEqual(math.floor(b), 58)  # the pre-registered example: Fe <= 58 passes, 59 fails
+        self.assertTrue(58 <= b < 59)
+        self.assertAlmostEqual(compare.f4_limit(16), 8 + 1.163 * 4)
+
+    def test_f4_sign_test_pass(self):
+        # D0 = 3 on all 6 items. The engine answers 'ab' on 3 items (De = 3) and 'a' then token 5 on the other 3,
+        # a near tie in the logprob window (De = 1 < D0): n = 3, 3 earlier <= 1.5 + 1.163 * sqrt(3).
+        lp = [[-0.01, [[0, -0.01]]], [-0.1, [[1, -0.1], [5, -0.2]]]]
+        refs = [r for i in range(6) for r in self.item(f"p{i}", lp=lp)]
+        engine = {f"p{i}": [0, 1, USER] if i < 3 else [0, 5, USER] for i in range(6)}
+        code, out = self.run_loo(refs, engine)
+        self.assertIn("F0 = 1.0000", out)  # coreweave:2 held out is a lower-bound BUG on every item
+        # the window came from coreweave:0 (ref() takes the first capture's): the subset without it has none, so
+        # the engine's near tie is a BUG there (3 items / 6 subsets)
+        self.assertIn("Fe = 0.5000", out)
+        self.assertIn("n = 3 items with De != D0, 3 with De < D0", out)
+        self.assertEqual(code, 0, out)
+
+    def test_f4_sign_test_fail(self):
+        lp = [[-0.01, [[0, -0.01]]], [-0.1, [[1, -0.1], [5, -0.2]]]]
+        refs = [r for i in range(6) for r in self.item(f"p{i}", lp=lp)]
+        code, out = self.run_loo(refs, {f"p{i}": [0, 5, USER] for i in range(6)})
+        self.assertIn("f3: Fe = 1.0000", out)
+        self.assertIn(": pass", out.split("f3:")[2])  # f3 passes (1 <= 3.13), f4 alone fails
+        self.assertIn("n = 6 items with De != D0, 6 with De < D0 <= 5.8488: FAIL", out)
+        self.assertEqual(code, 1)
+
+    def test_f3_fails_alone(self):
+        # all 6 captures agree on every item: F0 = 0 and the bound is 0, so one engine BUG item fails f3 (Fe = 1)
+        # while f4 passes (n = 1, 1 <= 0.5 + 1.163)
+        refs = [ref([0, 1, USER], TAGS, prompt=f"p{i}") for i in range(3)]
+        code, out = self.run_loo(refs, {"p0": [0, 2, USER], "p1": [0, 1, USER], "p2": [0, 1, USER]})
+        self.assertIn("f3: Fe = 1.0000 <= 0.0000: FAIL", out)
+        self.assertIn("f4: n = 1 items with De != D0, 1 with De < D0 <= 1.6630: pass", out)
+        self.assertEqual(code, 1)
+
+    def test_truncated_fails_in_leave_one_out(self):
+        refs = [r for i in range(2) for r in self.item(f"p{i}")]
+        code, out = self.run_loo(refs, {"p0": [0, 1, USER], "p1": [0]})
+        self.assertEqual(code, 1)
+        self.assertIn("f1: TRUNCATED p1 low", out)
+        # f1 is judged against all 6 captures: without coreweave:2 (the longest, 5 tokens) a 4-token answer with no
+        # stop token would reach the subset's budget and pass
+        refs = self.item("p0") + self.item("p1", odd=(0, 2, 5, 5, USER))
+        code, out = self.run_loo(refs, {"p0": [0, 1, USER], "p1": [0, 1, 5, 5]})
+        self.assertEqual(code, 1)
+        self.assertIn("f1: TRUNCATED p1 low", out)
+        code, out = self.run_loo(refs, {"p0": [0, 1, USER]})  # a missing answer fails f1 too
+        self.assertEqual(code, 1)
+        self.assertIn("f1: MISSING p1 low", out)
+
+    def test_bad_input(self):
+        refs = self.item("p0") + [ref([5, USER], TAGS[:5], prompt="p1")]  # p1 has 5 captures
+        self.assertEqual(self.run_loo(refs)[0], 2)
+        with redirect_stdout(io.StringIO()):
+            code = compare.main(["--refs", str(self.d / "rented.jsonl"),
+                                 "--tokenizer", str(self.d / "tokenizer.json")])
+        self.assertEqual(code, 2)  # the default mode still needs --engine
+
+
 class ReferenceTest(unittest.TestCase):
     def test_fold_and_near_tie_bound(self):
         tmp = tempfile.TemporaryDirectory()
