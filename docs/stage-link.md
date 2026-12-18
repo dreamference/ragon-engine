@@ -85,9 +85,9 @@ drafts), and the next step's position tells every stage how many rows to keep.
 ## 6. The link check setup runs (`ragon-link-probe`)
 
 `ragon-link-probe serve` on stage 1 runs an echo stage over the same code; `ragon-link-probe check` on stage 0
-measures over the encrypted link: 400 single-row steps (33 KB out, one TOKEN back), 400 four-row steps (131 KB), the
-round trip of `PING` while the steps run, and the goodput of 4 MiB chunks sent back to back for 5 s. Bytes on the wire are TCP payload bytes (TLS records
-included) read from the kernel. Verdict, fixed before the first measurement (spec section 3.4):
+measures over the encrypted link (`src/link/check.cpp`, `measure` and `judge`): 400 single-row steps (33 KB out, one
+TOKEN back), 400 four-row steps (131 KB), the round trip of `PING` while the steps run, and the goodput of 4 MiB chunks,
+two in flight, for 5 s. Bytes on the wire are TCP payload bytes (TLS records included) read from the kernel. Verdict, fixed before the first measurement (spec section 3.4):
 
 - **refused**: goodput below 5 MB/s, or the 33 KB step's p99 above 80 ms, or a step lost; exit code 4.
 - **good**: goodput at least 100 MB/s and the 131 KB step's p99 at most 2.5 ms (a wired gigabit link or better).
