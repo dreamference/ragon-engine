@@ -55,11 +55,14 @@ double mem_available_gb() {
   return -1;
 }
 
-enum class Rule { kTight, kBlock, kCosine, kReport };
+// kAudited: a DSA mixer (docs/glm53-advisor-seq.md section 7, change 3): relative L2 and cosine judged here; below
+// 99 % within 1 ulp the layer goes to audit_dsa.py, which must explain every such element for rung c to pass.
+enum class Rule { kTight, kBlock, kCosine, kAudited, kReport };
 
 // One tap against the reference. The ulp is the reference element's, floored at 1e-3 of the tap's RMS so values
 // that cancel to near zero do not print 1e30 ulp. Prints one line (and the worst element); returns pass.
-bool judge(const std::string& what, const std::vector<uint16_t>& got, const std::vector<float>& want, Rule rule) {
+bool judge(const std::string& what, const std::vector<uint16_t>& got, const std::vector<float>& want, Rule rule,
+           double* within_one = nullptr) {
   double w2 = 0;
   for (float w : want) w2 += double(w) * w;
   const double n = double(want.size()), floor = 1e-3 * std::sqrt(w2 / std::max(n, 1.0));
@@ -81,11 +84,13 @@ bool judge(const std::string& what, const std::vector<uint16_t>& got, const std:
   const bool ok = rule == Rule::kTight   ? maxu <= 2.0 && exact >= 0.95 * n
                   : rule == Rule::kBlock  ? rel <= 5e-3 && one >= 0.99 * n
                   : rule == Rule::kCosine ? cosine >= 0.9999
+                  : rule == Rule::kAudited ? rel <= 5e-3 && cosine >= 0.9999
                                          : true;
   std::printf("  %-22s exact %.4f  <=1ulp %.4f  max %.1f ulp  relL2 %.2e  cos %.7f  %s", what.c_str(), exact / n,
               one / n, maxu, rel, cosine, rule == Rule::kReport ? "(reported)" : ok ? "ok" : "FAIL");
   if (maxu > 1.0) std::printf("  worst [%zu] %.6g vs %.6g", worst, bf16_to_f(got[worst]), want[worst]);
   std::printf("\n");
+  if (within_one) *within_one = one / n;
   return ok;
 }
 
@@ -122,6 +127,7 @@ int main(int argc, char** argv) {
   auto* fr = alloc<gpu::bf16>(SN);  // free-running streams
   auto* blk = alloc<gpu::bf16>(size_t(M) * D);  // a block's input from the reference
   bool ok = true;
+  std::vector<int> audit;  // DSA layers whose attn needs audit_dsa.py
   const char* dump = std::getenv("RAGON_GLM53_DUMP");  // a directory: per-layer mixer internals (audit_*.py)
   if (first == 0) {
     int* tok = upload(tokens);
@@ -159,7 +165,18 @@ int main(int argc, char** argv) {
     h2d(blk, need(r, "attn_in").raw.data(), n * 2);
     model.mixer_from(i, blk, M, iso, nullptr);
     if (const char* e = sync_error()) { std::printf("CUDA error at layer %d: %s\nFAIL\n", L, e); return 1; }
-    ok &= judge("attn", u16(model.taps().attn, n), need(r, "attn").f32(), Rule::kBlock);
+    if (w.layers()[i].mixer == ragon::Glm53Mixer::kDsa) {
+      const auto got = u16(model.taps().attn, n);
+      const auto want = need(r, "attn").f32();
+      double one = 0;
+      ok &= judge("attn", got, want, Rule::kAudited, &one);
+      if (one < 0.99) {
+        audit.push_back(L);
+        std::printf("    below 99 %% within 1 ulp: audit_dsa.py must explain it\n");
+      }
+    } else {
+      ok &= judge("attn", u16(model.taps().attn, n), need(r, "attn").f32(), Rule::kBlock);
+    }
     if (dump && w.layers()[i].mixer == ragon::Glm53Mixer::kKda) {  // diagnosis: the KDA projections and output
       const int C = cfg.kda_heads * cfg.kda_head_dim;
       const size_t np = size_t(M) * (5 * C + 2 * cfg.kda_head_dim + cfg.kda_heads), no = size_t(M) * C;
@@ -200,7 +217,8 @@ int main(int argc, char** argv) {
         std::sort(a.begin(), a.end());
         std::sort(b.begin(), b.end());
         if (a == b) { ++same; continue; }
-        std::printf("    token %d experts differ:", t);
+        std::printf("    token %d experts differ (reference's router gap, 8th minus 9th choice score: %.3g):", t,
+                    r.count("router_gap") ? need(r, "router_gap").f32()[t] : -1.0);
         for (int e : a) std::printf(" %d", e);
         std::printf(" vs");
         for (int e : b) std::printf(" %d", e);
@@ -238,6 +256,13 @@ int main(int argc, char** argv) {
   model.close_session(forced);
   model.close_session(iso);
   model.close_session(free_run);
+  if (ok && !audit.empty()) {  // the verdict waits for the audit (exit 3)
+    std::string layers;
+    for (int L : audit) layers += (layers.empty() ? "" : ",") + std::to_string(L);
+    std::printf("AUDIT: rung c passes only if python3 tests/glm53/audit_dsa.py tests/glm53 %s %s <RAGON_GLM53_DUMP> %s "
+                "prints ok\n", ckpt.c_str(), ref.c_str(), layers.c_str());
+    return 3;
+  }
   std::printf("%s\n", ok ? "ok" : "FAIL");
   return ok ? 0 : 1;
 }

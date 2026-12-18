@@ -31,7 +31,7 @@ sys.path.insert(0, HERE)
 
 import g53bin  # noqa: E402
 import nvfp4  # noqa: E402
-from ref_layers import bf16, clamped_swiglu, combine, kda_layer, mhc_post, mhc_pre, mla_layer, rmsnorm, router, silu  # noqa: E402
+from ref_layers import bf16, clamped_swiglu, combine, f32, kda_layer, mhc_post, mhc_pre, mla_layer, rmsnorm, router, sigmoid, silu  # noqa: E402
 
 P = "model.language_model."
 
@@ -121,13 +121,15 @@ def mla_weights(W, L):
 def moe(x, W, L, topk=8):
     p = f"{P}layers.{L}.mlp."
     idx, w = router(x, W.f(p + "gate.weight"), W.f(p + "gate.e_score_correction_bias"), topk)
+    choice = np.sort(sigmoid(f32(x) @ f32(W.f(p + "gate.weight")).T) + W.f(p + "gate.e_score_correction_bias"), -1)
+    gap = choice[:, -topk] - choice[:, -topk - 1]  # how far the 8th choice is from the 9th (a flip's distance)
     # Each chosen expert once, on all its tokens (row-wise identical to one token at a time), then combined as
     # upstream's index_add_ does (ref_layers.combine).
     rows = {e: swiglu_nvfp4(x, W, f"{p}experts.{e}") for e in sorted({int(e) for e in idx.ravel()})}
     out = combine(rows, idx, w)
     shared = clamped_swiglu(x, W.f(p + "shared_experts.gate_proj.weight"), W.f(p + "shared_experts.up_proj.weight"),
                             W.f(p + "shared_experts.down_proj.weight"))
-    return bf16(bf16(out) + shared), idx, w
+    return bf16(bf16(out) + shared), idx, w, gap
 
 
 def hc(W, L, which):
@@ -174,8 +176,8 @@ def main() -> int:
         if L < cfg["first_k_dense_replace"]:
             m = swiglu_nvfp4(h2, W, p + "mlp")
         else:
-            m, idx, w = moe(h2, W, L, cfg["num_experts_per_tok"])
-            extra = dict(experts=idx.astype(np.int32), expert_w=w.astype(np.float32))
+            m, idx, w, gap = moe(h2, W, L, cfg["num_experts_per_tok"])
+            extra = dict(experts=idx.astype(np.int32), expert_w=w.astype(np.float32), router_gap=gap.astype(np.float32))
         x = mhc_post(m, post, comb, x)
         g53bin.write(os.path.join(a.out, f"layer_{L}.g53"),
                      dict(tokens=toks, attn_in=g53bin.Bf16(h), attn=g53bin.Bf16(y), mlp_in=g53bin.Bf16(h2),
