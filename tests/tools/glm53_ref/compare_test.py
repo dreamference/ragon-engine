@@ -83,9 +83,18 @@ class CompareTest(unittest.TestCase):
         r = self.cmp([0, 2, USER], [ref([0, 1, USER], ["pareto:0"])], t=100.0)
         self.assertEqual((r["status"], r["margin_kind"]), ("BUG", "none"))
 
-    def test_truncated_reference_or_engine_compares_to_its_end(self):
+    def test_truncated_reference_compares_to_its_end(self):
         self.assertEqual(self.cmp([0, 1, 2, 5, USER], [ref([0, 1], ["pareto:0"], finish="length")])["status"], "MATCH")
-        self.assertEqual(self.cmp([0, 1], [ref([0, 1, 2, USER], ["pareto:0"])])["status"], "MATCH")
+        # an engine at the captures' budget (as long as the longest capture, no stop token) is compared to its end
+        self.assertEqual(self.cmp([0, 1, 2, 5], [ref([0, 1, 2, USER], ["pareto:0"])])["status"], "BUG")
+        self.assertEqual(self.cmp([0, 1, 2, 5], [ref([0, 1, 2, 5], ["pareto:0"], finish="length")])["status"],
+                         "MATCH")
+
+    def test_empty_or_short_engine_answer_is_truncated_never_a_match(self):
+        refs = [ref([0, 1, 2, USER], ["pareto:0"])]
+        self.assertEqual(self.cmp([], refs)["status"], "TRUNCATED")
+        self.assertEqual(self.cmp([0], refs)["status"], "TRUNCATED")
+        self.assertEqual(self.cmp([0, 1], refs)["status"], "TRUNCATED")
         # an engine that stopped early (its stop token) is not a truncation
         self.assertEqual(self.cmp([0, USER], [ref([0, 1, 2, USER], ["pareto:0"])])["status"], "BUG")
 
@@ -116,7 +125,13 @@ class CompareTest(unittest.TestCase):
         self.assertEqual(self.run_main(refs, ["0,1,10", "5,10"])[0], 2)  # plain lines without --effort
         code, out = self.run_main(refs, [json.dumps({"prompt_id": "p0", "effort": "low", "ids": [0, 1, 10]})])
         self.assertEqual(code, 1)
-        self.assertIn("| 0 | 0 | 0 | 0 | 1 |", out)  # p1 MISSING
+        self.assertIn("| 0 | 0 | 0 | 0 | 0 | 1 |", out)  # p1 MISSING
+        # an empty or one-token engine answer fails the run (exit 1), as review found it passed before
+        code, out = self.run_main(refs, [json.dumps({"prompt_id": "p0", "effort": "low", "ids": []}),
+                                         json.dumps({"prompt_id": "p1", "effort": "low", "ids": [5, 10]})])
+        self.assertEqual(code, 1)
+        self.assertIn("TRUNCATED p0 low", out)
+        self.assertEqual(self.run_main(refs, ["0", "5,10"], ["--effort", "low"])[0], 1)
 
 
 class ReferenceTest(unittest.TestCase):

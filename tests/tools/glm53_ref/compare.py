@@ -14,8 +14,9 @@ only the tokenization differs); if it agrees to the end with another capture it 
 that answer). Otherwise the first byte where it leaves every capture is the first divergence. It is NEAR_TIE when a
 capture that shares the prefix gives the engine's token a logprob within T of its own token there (T: the largest
 such gap among the captures themselves, stored in the reference's meta line); otherwise it is a BUG. A capture that
-stopped at max_tokens, or an engine run that stopped before its stop token, is compared up to its end.
-Exit code: 0 no BUG, 1 at least one BUG or a prompt without engine output, 2 bad input.
+stopped at max_tokens is compared up to its end. An engine answer that is empty, or that has no stop token and is
+shorter than the longest capture (so it did not run to the captures' budget), is TRUNCATED: never a match.
+Exit code: 0 no BUG and no TRUNCATED, 1 at least one BUG, TRUNCATED or prompt without engine output, 2 bad input.
 """
 from __future__ import annotations
 
@@ -115,6 +116,8 @@ def compare(engine_ids: list[int], refs: list[dict], vocab: Vocab, near_tie: flo
             eos: set[int]) -> dict:
     e_bytes, e_starts = vocab.spans(engine_ids)
     e_trunc = not engine_ids or engine_ids[-1] not in eos
+    if not engine_ids or (e_trunc and len(engine_ids) < max(len(r["ids"]) for r in refs)):
+        return {"status": "TRUNCATED", "engine_len": len(engine_ids), "captures": []}
     primary = max((r for r in refs if any(c.startswith(pinned + ":") for c in r["captures"])),
                   key=lambda r: sum(c.startswith(pinned + ":") for c in r["captures"]), default=refs[0])
     scored = []
@@ -200,7 +203,7 @@ def load_engine(path: Path, prompt_ids: list[str], effort: str | None) -> dict:
 
 def summary(rows: list[dict]) -> str:
     keys = sorted({(r["class"], r["effort"]) for r in rows})
-    cols = ("MATCH", "TEXT_MATCH", "SEEN", "NEAR_TIE", "BUG", "MISSING")
+    cols = ("MATCH", "TEXT_MATCH", "SEEN", "NEAR_TIE", "BUG", "TRUNCATED", "MISSING")
     lines = ["| class | effort | n | " + " | ".join(cols) + " | median first divergence (token) |",
              "|---" * (len(cols) + 4) + "|"]
     for k in keys + [("all", "all")]:
