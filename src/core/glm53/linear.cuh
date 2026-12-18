@@ -1,0 +1,15 @@
+// GLM-5.3-Flash BF16 projections (every mixer projection, the shared expert, the router input side, the head):
+// y [M][N] = x [M][K] . W [N][K]^T, F32 accumulation, one rounding to BF16 (or F32 out where the model keeps F32).
+// Row-invariant: a row's result does not depend on M or on the other rows (the decode step and the prompt's
+// chunk give the same bits for the same token). K % 8 == 0.
+#pragma once
+#include "backend/device.hpp"
+
+namespace ragon::kernels::glm53 {
+
+void linear_bf16(const gpu::bf16* x, int M, const gpu::bf16* w, int N, int K, gpu::bf16* y, gpu::Stream s);
+void linear_bf16_f32out(const gpu::bf16* x, int M, const gpu::bf16* w, int N, int K, float* y, gpu::Stream s);
+// The embedding: streams [M][4][D] = embed[token] copied into each of the four streams.
+void embed_streams(const int* tokens, int M, const gpu::bf16* embed, int D, gpu::bf16* streams, gpu::Stream s);
+
+}  // namespace ragon::kernels::glm53
