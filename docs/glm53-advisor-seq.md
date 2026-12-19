@@ -313,6 +313,19 @@ BUG" cannot be the bar):
   activations, top-2 margin); none is waved through. Each is also run with the upstream-form reference (BF16 MLA
   scores, change 2 of rung c); if that form gives the captured token at more of them than the absorbed form, change 2
   is revisited before rung f is called passed.
+- f5 counting rule (written 2026-12-19 after the first-look result (post-hoc); it takes the widest set, so it loosens
+  nothing; `tests/tools/glm53_ref/f5_prep.py` and `f5_table.py` apply it): M = every item that is BUG in at least one
+  of the six 5-capture subsets of the frozen `compare.py --leave-one-out --json` rows of the first look (65 items). An
+  item's divergence is compare()'s against all 6 captures when it is BUG there, else against the first subset (capture
+  order) where it is BUG; the prefix is that reference's best capture (longest byte agreement, ties to the pinned
+  provider) up to the divergence's token p, p = 0 included (an empty prefix: the probe is one free step). A captured
+  token is the token at p of any of that reference's captures whose ids equal the prefix. The probe
+  (`ragon-glm53-pair --force`) feeds the prefix as decode steps in both forms; N (upstream form) and K (absorbed form)
+  count the items whose pick at p is a captured token. N > K fails rung f; N = K does not. The same count over the
+  items BUG against all 6 captures alone also fails it on N > K, so an added item can add a failure but never hide
+  one. An item with no capture token at p counts in M and in neither; a missing probe line gives no count. Where the
+  prefix is the engine's own ids, the absorbed probe must reproduce the rung f run's digests, else the count means
+  nothing. Reported beside it and never offsetting N > K: where each form's pick leaves the forced tokens before p.
 - Rung f passes on f1, f3, f4 and f5 on both boxes (the two-box engine of rung e): every first difference is a bug
   until shown to be the provider's, so a BUG without a stated cause, or one the upstream-form check turns into the
   captured token more often than the absorbed form, fails the rung. compare.py computes f2-f4
