@@ -32,11 +32,26 @@ subsets of the engine's agreement length, and over the n items with De != D0 at 
 De < D0.
 Exit code: 0 f2 computed (no engine) or f1, f3 and f4 pass, 1 one of them fails, 2 bad input. f5 (every engine BUG
 listed with its cause) is not judged here: exit 0 is not a rung f pass.
+
+    compare.py --cross-provider --refs ... --tokenizer ... [--engine OUT | --near-tie T] [--noise-md FILE] [--json FILE]
+
+Rung f pass rule version 2 (docs/glm53-advisor-seq.md, section 7, owner ruling 12-19 22:11Z): the floor is judged
+across providers. A provider's reference is the answers it gave with only its own 3 captures, pinned to itself (MATCH
+v SEEN refer to it), and an answer's logprob window stays only when it came from one of those captures (else the
+margin is unknown and a divergence is BUG, fail closed). f2x: each of the 6 captures in turn is held out and judged
+against the OTHER provider's reference; F0x = BUG items averaged over the 6 roles, D0x(item) = the median over the
+roles of the held-out capture's agreement length. With --engine: f1 as above (all 6 captures, the meta line's pinned
+provider); f3x, the engine against each provider's reference (pinned provider first), Fex = BUG items averaged over
+the 2, at most F0x + 2.33 * sqrt(F0x * (1 - F0x / N)); f4x, De(item) = the mean of the engine's agreement lengths
+against the 2 references, and over the n items with De != D0x at most n / 2 + 1.163 * sqrt(n) have De < D0x. --json
+rows carry each reference's status (refs) for f5_prep.py --cross-provider. Exit codes as --leave-one-out's; f5x is
+not judged here.
 """
 from __future__ import annotations
 
 import argparse
 import gzip
+import hashlib
 import json
 import math
 import re
@@ -341,6 +356,161 @@ def judge(engine: dict, groups: dict, cal: dict, vocab: Vocab, near_tie: float, 
             "earlier": earlier, "limit": limit, "f1": not f1_bad, "f3": fe <= bound, "f4": earlier <= limit}
 
 
+# ---- rung f version 2: the floor across providers (f2x) and the engine's f3x, f4x ----
+
+def provider_of(tag: str) -> str:
+    return tag.split(":")[0]
+
+
+def providers(tags: list[str], meta: dict) -> list[str]:
+    """The two providers of the captures, the meta line's pinned provider first (Pareto), then its second."""
+    provs = sorted({provider_of(t) for t in tags})
+    first = meta.get("pinned", "pareto")
+    if len(provs) != 2 or first not in provs:
+        raise ValueError(f"cross-provider needs exactly 2 providers, the pinned one among them: {provs}")
+    second = next(p for p in provs if p != first)
+    if meta.get("second", second) != second:
+        raise ValueError(f"the meta line's second provider {meta['second']} is not among the captures {provs}")
+    return [first, second]
+
+
+def only(refs: list[dict], provider: str) -> list[dict]:
+    """One provider's reference: the answers it gave, each with only that provider's captures; the logprob window
+    stays only when it came from one of those captures (an answer both providers gave keeps its text, never the other
+    provider's window)."""
+    out = []
+    for r in refs:
+        caps = [c for c in r["captures"] if provider_of(c) == provider]
+        if not caps:
+            continue
+        o = dict(r, captures=caps)
+        if r.get("lp_from") not in caps:
+            o.update(lp_from=None, lp_offset=None, lp=None)
+        out.append(o)
+    return out
+
+
+def calibrate_x(groups: dict, vocab: Vocab, near_tie: float, provs: list[str], eos: set[int]) -> dict:
+    """f2x: each capture held out against the other provider's reference. F0x, BUG count per role, D0x per item and
+    every role's result (roles[(item, tag)])."""
+    tags = capture_tags(groups)
+    bugs, d0, status, roles = Counter(), {}, Counter(), {}
+    for key, refs in sorted(groups.items()):
+        lens = []
+        for tag in tags:
+            held = next(r for r in refs if tag in r["captures"])
+            other = next(p for p in provs if p != provider_of(tag))
+            ref = only(refs, other)
+            res = compare(held["ids"], ref, vocab, near_tie, other, eos)
+            roles[(key, tag)] = res
+            status[res["status"]] += 1
+            bugs[tag] += res["status"] == "BUG"
+            lens.append(agreement(res, held["ids"], ref))
+        d0[key] = statistics.median(lens)
+    return {"tags": tags, "provs": provs, "bugs": dict(bugs), "F0": sum(bugs.values()) / len(tags), "D0": d0,
+            "status": dict(status), "n_items": len(groups), "roles": roles}
+
+
+def judge_x(engine: dict, groups: dict, cal: dict, vocab: Vocab, near_tie: float, pinned: str, eos: set[int]) -> dict:
+    """f1 (all 6 captures, the meta line's pinned provider), f3x and f4x (each provider's reference, pinned to it)."""
+    provs, rows = cal["provs"], []
+    bugs, de = Counter(), {}
+    for key, refs in sorted(groups.items()):
+        row = {"prompt_id": key[0], "effort": key[1], "D0x": cal["D0"][key]}
+        ids = engine.get(key)
+        if ids is None:
+            row.update(status="MISSING", De=0, refs={p: "MISSING" for p in provs})
+            rows.append(row)
+            de[key] = 0
+            continue
+        row["status"] = compare(ids, refs, vocab, near_tie, pinned, eos)["status"]
+        lens, st = [], {}
+        for p in provs:
+            ref = only(refs, p)
+            res = compare(ids, ref, vocab, near_tie, p, eos)
+            bugs[p] += res["status"] == "BUG"
+            st[p] = res["status"]
+            lens.append(agreement(res, ids, ref))
+        de[key] = row["De"] = sum(lens) / len(lens)
+        row["refs"] = st
+        rows.append(row)
+    f1_bad = [r for r in rows if r["status"] in ("TRUNCATED", "MISSING")]
+    fe = sum(bugs.values()) / len(provs)
+    bound = f3_bound(cal["F0"], cal["n_items"])
+    diff = [k for k in de if de[k] != cal["D0"][k]]
+    earlier = sum(de[k] < cal["D0"][k] for k in diff)
+    limit = f4_limit(len(diff))
+    return {"rows": rows, "f1_bad": f1_bad, "Fe": fe, "bound": bound, "bugs": dict(bugs), "n": len(diff),
+            "earlier": earlier, "limit": limit, "f1": not f1_bad, "f3": fe <= bound, "f4": earlier <= limit}
+
+
+def noise_lines_x(cal: dict, argv: list[str], refs_sha: str) -> list[str]:
+    argv = ["<model>/tokenizer.json" if i and argv[i - 1] == "--tokenizer" else x for i, x in enumerate(argv)]
+    d0 = cal["D0"]
+    vals = sorted(d0.values())
+    q = statistics.quantiles(vals, n=4) if len(vals) >= 2 else vals * 3
+    eff = sorted({k[1] for k in d0})
+    st = ", ".join(f"{k} {v}" for k, v in sorted(cal["status"].items()))
+    text = (f"Each of the {len(cal['tags'])} captures of the {cal['n_items']} items is held out and judged with "
+            f"compare.py's rule against only the other provider's captures (pinned to that provider; a logprob window "
+            f"kept only when it came from one of them). BUG items per held-out capture: "
+            + ", ".join(f"{t} {cal['bugs'].get(t, 0)}" for t in cal["tags"]) + f". Statuses over the "
+            f"{len(cal['tags']) * cal['n_items']} roles: {st}. "
+            f"F0x = {cal['F0']:.2f}; the f3x bound F0x + 2.33 * sqrt(F0x * (1 - F0x / {cal['n_items']})) = "
+            f"{f3_bound(cal['F0'], cal['n_items']):.2f} (the engine passes f3x when Fex is at most this). "
+            f"D0x in tokens (the median over the roles of the held-out capture's agreement length): min {vals[0]:g}, "
+            f"quartiles {q[0]:g} / {q[1]:g} / {q[2]:g}, max {vals[-1]:g}.")
+    L = ["", "## Rung f calibration, version 2 (f2x, across providers)", "",
+         f"{time.strftime('%Y-%m-%d', time.gmtime())}, reference sha256 {refs_sha}:", "",
+         f"    compare.py {' '.join(argv)}", "", NOISE_APPENDS, "",
+         textwrap.fill(text, 120, break_on_hyphens=False), "",
+         "| prompt | " + " | ".join(f"D0x {e}" for e in eff) + " |", "|---" * (len(eff) + 1) + "|"]
+    for pid in sorted({k[0] for k in d0}):
+        L.append(f"| {pid} | " + " | ".join(f"{d0[(pid, e)]:g}" if (pid, e) in d0 else "-" for e in eff) + " |")
+    return L
+
+
+def main_cross(a, meta: dict, groups: dict, prompts: list[dict], vocab: Vocab, argv: list[str]) -> int:
+    t = a.near_tie if a.near_tie is not None else float(meta.get("near_tie", 0.0))
+    eos = set(meta.get("eos_ids", []))
+    pinned = meta.get("pinned", "pareto")
+    try:
+        provs = providers(capture_tags(groups), meta)
+        cal = calibrate_x(groups, vocab, t, provs, eos)
+        engine = load_engine(a.engine, [p["id"] for p in prompts], a.effort) if a.engine else None
+    except (OSError, ValueError, KeyError) as e:
+        print(f"compare: bad input: {e}", file=sys.stderr)
+        return 2
+    print(f"near-tie bound T = {t:g} nats; across providers: references {', '.join(provs)}, each pinned to itself; "
+          f"{cal['n_items']} items x {len(cal['tags'])} captures")
+    print("f2x: BUG items per held-out capture (against the other provider's captures): "
+          + ", ".join(f"{k} {cal['bugs'].get(k, 0)}" for k in cal["tags"]))
+    print("f2x: statuses over all roles: " + ", ".join(f"{k} {v}" for k, v in sorted(cal["status"].items())))
+    print(f"f2x: F0x = {cal['F0']:.4f}; f3x bound = {f3_bound(cal['F0'], cal['n_items']):.4f}")
+    if engine is None:
+        print("f2x: D0x per item: " + " ".join(f"{p}/{e}={v:g}" for (p, e), v in sorted(cal["D0"].items())))
+        if a.noise_md:
+            sha = hashlib.sha256(Path(a.refs).read_bytes()).hexdigest()
+            with open(a.noise_md, "a", encoding="utf-8") as f:
+                f.write("\n".join(noise_lines_x(cal, argv, sha)) + "\n")
+        if a.json:
+            a.json.write_text("".join(json.dumps({"prompt_id": p, "effort": e, "D0x": v}) + "\n"
+                                      for (p, e), v in sorted(cal["D0"].items())))
+        return 0
+    j = judge_x(engine, groups, cal, vocab, t, pinned, eos)
+    if a.json:
+        a.json.write_text("".join(json.dumps(r) + "\n" for r in j["rows"]))
+    for r in j["f1_bad"][:40]:
+        print(f"f1: {r['status']} {r['prompt_id']} {r['effort']}")
+    ok = lambda b: "pass" if b else "FAIL"  # noqa: E731
+    print(f"f1: {len(j['f1_bad'])} TRUNCATED or missing: {ok(j['f1'])}")
+    print("f3x: engine BUG items per reference: " + ", ".join(f"{k} {j['bugs'].get(k, 0)}" for k in provs))
+    print(f"f3x: Fex = {j['Fe']:.4f} <= {j['bound']:.4f}: {ok(j['f3'])}")
+    print(f"f4x: n = {j['n']} items with De != D0x, {j['earlier']} with De < D0x <= {j['limit']:.4f}: {ok(j['f4'])}")
+    print("f5x: not judged here (f5_prep.py --cross-provider, then f5_table.py --placebo)")
+    return 0 if j["f1"] and j["f3"] and j["f4"] else 1
+
+
 NOISE_APPENDS = "The command appends this section to the --noise-md file: a re-run adds a second one."
 
 
@@ -417,9 +587,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--json", type=Path, help="write every row as JSON lines here")
     ap.add_argument("--leave-one-out", action="store_true", help="rung f: f2, then f1, f3, f4 with --engine")
     ap.add_argument("--noise-md", type=Path, help="with --leave-one-out and no --engine: append f2 to this NOISE.md")
+    ap.add_argument("--cross-provider", action="store_true",
+                    help="rung f version 2: f2x across providers, then f1, f3x, f4x with --engine")
     a = ap.parse_args(argv)
-    if a.engine is None and not a.leave_one_out:
+    if a.engine is None and not (a.leave_one_out or a.cross_provider):
         print("compare: bad input: --engine is required (or --leave-one-out)", file=sys.stderr)
+        return 2
+    if a.leave_one_out and a.cross_provider:
+        print("compare: bad input: --leave-one-out and --cross-provider are two rules: name one", file=sys.stderr)
         return 2
     if a.engine is not None and a.near_tie is not None:
         print("compare: bad input: --near-tie with --engine (an engine is judged at the meta line's T)",
@@ -429,6 +604,8 @@ def main(argv: list[str] | None = None) -> int:
         meta, groups = load_refs(a.refs)
         ppath = a.prompts or a.refs.parent / "prompts.jsonl"
         prompts = [json.loads(l) for l in ppath.read_text(encoding="utf-8").splitlines() if l.strip()]
+        if a.cross_provider:
+            return main_cross(a, meta, groups, prompts, Vocab(a.tokenizer), sys.argv[1:] if argv is None else argv)
         if a.leave_one_out:
             return main_loo(a, meta, groups, prompts, Vocab(a.tokenizer), sys.argv[1:] if argv is None else argv)
         engine = load_engine(a.engine, [p["id"] for p in prompts], a.effort)
