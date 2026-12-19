@@ -42,7 +42,7 @@ def judge(name, got, raw, terms):
     2^-20 * sum|terms| of it (F32 arithmetic in another order); returns the count of the others."""
     want = bf16(raw); d = got != want
     st = 2.0 ** (np.floor(np.log2(np.abs(raw) + 1e-300)) - 7)
-    bad = d & (np.abs(got - raw) > st + 2.0 ** -20 * terms)
+    bad = d & ~(np.abs(got - raw) <= st + 2.0 ** -20 * terms)  # a NaN is never explained
     print(f"  {name:5s} {d.mean():.5f} differ ({d.sum()}), unexplained {bad.sum()}"
           + (f", worst |got-raw| {np.abs(got - raw)[d].max():.3e}" if d.any() else ""))
     for t, c in list(zip(*np.nonzero(bad)))[:8]:

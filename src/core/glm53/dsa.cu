@@ -267,7 +267,8 @@ __device__ __forceinline__ void load_row16(const gpu::bf16* c, int lane, float (
 __global__ void __launch_bounds__(kAttThreads) attend_kernel(const gpu::bf16* __restrict__ q_abs,
                                                              const gpu::bf16* __restrict__ latent,
                                                              const int* __restrict__ sel, int H,
-                                                             gpu::bf16* __restrict__ o_lat) {
+                                                             gpu::bf16* __restrict__ o_lat,
+                                                             gpu::bf16* __restrict__ trace) {
   pdl_begin();
   __shared__ float qa[kMlaLatent];
   __shared__ float sc[kDsaMaxAttend];
@@ -313,7 +314,10 @@ __global__ void __launch_bounds__(kAttThreads) attend_kernel(const gpu::bf16* __
   float l = 0.f;
   for (int j = threadIdx.x; j < n; j += kAttThreads) l += (sc[j] = expf(sc[j] - mx));
   l = block_sum<kAttWarps>(l, lw);
-  for (int j = threadIdx.x; j < n; j += kAttThreads) sc[j] = rbf(sc[j] / l);
+  for (int j = threadIdx.x; j < n; j += kAttThreads) {
+    sc[j] = rbf(sc[j] / l);
+    if (trace) trace[(static_cast<size_t>(m) * H + h) * kDsaMaxAttend + j] = __float2bfloat16(sc[j]);  // exact copy
+  }
   __syncthreads();
   const int per = (n + kAttWarps - 1) / kAttWarps, j0 = warp * per, j1 = min(n, j0 + per);
   float acc[16] = {};
@@ -394,7 +398,7 @@ void dsa_select(const DsaCache& c, int p, int M, const gpu::bf16* qi, const gpu:
 size_t dsa_scratch_bytes(int M, int heads) { return size_t(2) * M * heads * kMlaLatent * sizeof(gpu::bf16); }
 
 void dsa_attend(const gpu::bf16* q, const DsaCache& c, const int* sel, const gpu::bf16* kv_b, int M, int heads,
-                void* scratch, gpu::bf16* out, gpu::Stream s) {
+                void* scratch, gpu::bf16* out, gpu::Stream s, gpu::bf16* trace) {
   need(M > 0 && heads > 0, "dsa_attend: M > 0, heads > 0");
   auto* q_abs = static_cast<gpu::bf16*>(scratch);
   gpu::bf16* o_lat = q_abs + static_cast<size_t>(M) * heads * kMlaLatent;
@@ -402,7 +406,7 @@ void dsa_attend(const gpu::bf16* q, const DsaCache& c, const int* sel, const gpu
   launch_kernel("glm53_mla_absorb", absorb_kernel, dim3(heads, tiles), dim3(kMlaLatent), 0, s, q, kv_b, M, heads,
                 q_abs);
   launch_kernel("glm53_dsa_attend", attend_kernel, dim3(heads, M), dim3(kAttThreads), 0, s, q_abs, c.latent, sel,
-                heads, o_lat);
+                heads, o_lat, trace);
   launch_kernel("glm53_mla_expand", expand_kernel, dim3(heads, kMlaHeadDim / 8, tiles), dim3(256), 0, s, o_lat, kv_b,
                 M, heads, out);
 }

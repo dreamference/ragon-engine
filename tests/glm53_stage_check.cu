@@ -109,7 +109,7 @@ int main(int argc, char** argv) {
   const size_t SN = size_t(M) * 4 * D;
 
   // The plan the memory guard judges: the weights' blocks and the load's staging, the model's scratch, three
-  // sessions, and the streams below (the KDA trace of RAGON_GLM53_DUMP runs is not counted).
+  // sessions, and the streams below (the mixer trace of RAGON_GLM53_DUMP runs is not counted).
   const ragon::Glm53LoadPlan lp = Glm53Weights::plan(ckpt, cfg, st);
   const size_t planned = lp.held + lp.transient + Glm53Model::scratch_plan(cfg, st, M, 4096) +
                          3 * Glm53Model::session_plan(cfg, st, 4096) + (2 * SN + size_t(M) * D) * 2;
@@ -139,8 +139,13 @@ int main(int argc, char** argv) {
   std::vector<int> audit;      // DSA layers whose attn needs audit_dsa.py
   std::vector<int> audit_kda;  // KDA layers with an attn element beyond 1 ulp: audit_kda.py
   const char* dump = std::getenv("RAGON_GLM53_DUMP");  // a directory: per-layer mixer internals (audit_*.py)
-  // The KDA kernel's own conv outputs and o for audit_kda.py (only with RAGON_GLM53_DUMP).
-  auto* ktrace = dump ? alloc<gpu::bf16>(size_t(M) * 4 * cfg.kda_heads * cfg.kda_head_dim) : nullptr;
+  // The mixer kernel's own internals for the audits (only with RAGON_GLM53_DUMP): KDA its conv outputs and o
+  // [M][4][C], DSA its rounded softmax weights P [M][H][kDsaMaxAttend].
+  const size_t ntr_kda = size_t(M) * 4 * cfg.kda_heads * cfg.kda_head_dim,
+               ntr_dsa = size_t(M) * cfg.heads * ragon::kernels::glm53::kDsaMaxAttend;
+  auto* trace = dump ? alloc<gpu::bf16>(std::max(ntr_kda, ntr_dsa)) : nullptr;
+  // P entries past a row's selection stay at this NaN pattern, so the audit sees which ones the kernel wrote.
+  const std::vector<uint16_t> unwritten(dump ? ntr_dsa : 0, 0xFFFF);
   if (first == 0) {
     int* tok = upload(tokens);
     model.embed(tok, M, fr, nullptr);
@@ -176,9 +181,10 @@ int main(int argc, char** argv) {
     // Each block on the reference's own input.
     h2d(blk, need(r, "attn_in").raw.data(), n * 2);
     const bool is_kda = w.layers()[i].mixer == ragon::Glm53Mixer::kKda;
-    model.set_kda_trace(is_kda ? ktrace : nullptr);
+    if (dump && !is_kda) h2d(trace, unwritten.data(), ntr_dsa * 2);
+    model.set_trace(trace);
     model.mixer_from(i, blk, M, iso, nullptr);
-    model.set_kda_trace(nullptr);
+    model.set_trace(nullptr);
     if (const char* e = sync_error()) { std::printf("CUDA error at layer %d: %s\nFAIL\n", L, e); return 1; }
     if (w.layers()[i].mixer == ragon::Glm53Mixer::kDsa) {
       const auto got = u16(model.taps().attn, n);
@@ -210,18 +216,20 @@ int main(int argc, char** argv) {
       const auto st = download(iso.kda_state[slot], ns);
       std::ofstream(std::string(dump) + "/kda_" + std::to_string(L) + ".state", std::ios::binary)
           .write(reinterpret_cast<const char*>(st.data()), ns * 4);
-      const auto tr = u16(ktrace, size_t(M) * 4 * C);
+      const auto tr = u16(trace, ntr_kda);
       std::ofstream(std::string(dump) + "/kda_" + std::to_string(L) + ".trace", std::ios::binary)
           .write(reinterpret_cast<const char*>(tr.data()), tr.size() * 2);
     }
-    if (dump && w.layers()[i].mixer == ragon::Glm53Mixer::kDsa) {  // diagnosis: q, q_abs, o_lat, core, attn, latents
+    if (dump && w.layers()[i].mixer == ragon::Glm53Mixer::kDsa) {
+      // diagnosis: q, q_abs, o_lat, core, attn, latents, q_resid, P
       const size_t nq = size_t(M) * cfg.heads * cfg.qk_nope_dim, nl = size_t(M) * cfg.heads * cfg.kv_lora_rank;
       int slot = 0;  // this layer's DSA slot in the session
       for (int j = 0; j < i; ++j) slot += w.layers()[j].mixer == ragon::Glm53Mixer::kDsa;
       const auto t = model.taps();
       std::ofstream f(std::string(dump) + "/dsa_" + std::to_string(L) + ".bin", std::ios::binary);
       for (const auto& v : {u16(t.proj, nq), u16(t.lat, 2 * nl), u16(t.core, nq), u16(t.attn, n),
-                            u16(iso.dsa[slot].latent, size_t(M) * cfg.kv_lora_rank)})
+                            u16(iso.dsa[slot].latent, size_t(M) * cfg.kv_lora_rank),
+                            u16(t.q_resid, size_t(M) * cfg.q_lora_rank), u16(trace, ntr_dsa)})
         f.write(reinterpret_cast<const char*>(v.data()), v.size() * 2);
     }
     h2d(blk, need(r, "mlp_in").raw.data(), n * 2);

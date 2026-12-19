@@ -30,6 +30,8 @@ struct Glm53Taps {
   const gpu::bf16* core;
   // DSA only: q_abs [M][H][512], then o_lat [M][H][512].
   const gpu::bf16* lat;
+  // DSA only: q_resid [M][q_lora_rank], the q_a norm output q_b and wq_b take.
+  const gpu::bf16* q_resid;
 };
 
 class Glm53Model {
@@ -62,17 +64,19 @@ class Glm53Model {
   void mixer_from(int i, const gpu::bf16* x, int M, Glm53Session& session, gpu::Stream s);
   void mlp_from(int i, const gpu::bf16* x, int M, gpu::Stream s);
   // The last layer()'s taps (valid until the next call).
-  Glm53Taps taps() const { return {h_, y_, h2_, m_, proj_, o_, static_cast<const gpu::bf16*>(attend_scratch_)}; }
+  Glm53Taps taps() const { return {h_, y_, h2_, m_, proj_, o_, static_cast<const gpu::bf16*>(attend_scratch_), qr_}; }
   // The last MoE layer's choices [M][experts_per_token] (ascending) and weights, copied to the host (synchronises).
   void last_experts(std::vector<int>* experts, std::vector<float>* weights) const;
 
   const Glm53Weights& weights() const { return w_; }
 
-  // Diagnosis only (the rung c checker): the KDA kernel writes its conv outputs and o here ([M][4][C] BF16).
-  void set_kda_trace(gpu::bf16* p) { kda_trace_ = p; }
+  // Diagnosis only (the rung c checker): the mixer kernel writes its internals here. KDA: its conv outputs and o,
+  // [M][4][C] BF16 (kernels::glm53::kda_core); DSA: the rounded softmax weights, [M][H][kDsaMaxAttend] BF16
+  // (kernels::glm53::dsa_attend).
+  void set_trace(gpu::bf16* p) { trace_ = p; }
 
  private:
-  gpu::bf16* kda_trace_ = nullptr;
+  gpu::bf16* trace_ = nullptr;
   int mixer_index(int i) const;  // layer i's slot among the stage's KDA or DSA layers
   const Glm53Weights& w_;
   int max_chunk_, max_context_;

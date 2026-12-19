@@ -207,17 +207,22 @@ with its reason before that run):
   `RAGON_GLM53_DUMP`); rung c passes only when each listed audit prints ok and exits 0. An element is explained when
   it is the BF16 rounding of the float64 value or lies within one BF16 step + 2^-20 * sum|terms| of it. Steps: KDA
   projections, conv + SiLU, recurrence (from the kernel's own BF16 q, k, v, which the checker dumps through the
-  kernel's diagnosis-only trace pointer), gated norm; DSA latents (within two steps of the float64 chain kv_a, norm,
-  weight: three roundings), q, q_abs, o_lat (within two steps: P is rounded inside the kernel), core, attn.
+  kernel's diagnosis-only trace pointer), gated norm; DSA q_resid and latents (the reference's rounded chain x . W,
+  norm, weight, or within two steps of the float64 chain: three roundings), q from the kernel's own q_resid, q_abs,
+  P (the kernel's rounded softmax weights, through the same trace pointer, against the float64 softmax of its own
+  scores), o_lat from the kernel's own P (one step), core, attn; a normed value's allowance is its dot
+  product's 2^-20 * sum|terms| times the norm factor, a p_j's is p_j (A_j + sum_k p_k A_k) with A_k the score's
+  sum|terms| (sixth change below).
   Checked before the real run, on the synthetic checkpoint: the clean kernels print ok; one KDA output element moved
   by 12 ulp in the dump FAILS; a softmax scale off by 0.2 % in the DSA kernel FAILS the audit (32,022 unexplained
-  o_lat elements) while the checker's relative L2 (3.75e-3) and cosine pass it; a KDA q scale off by 0.2 % FAILS
+  o_lat elements; 434 unexplained P elements since the sixth change) while the checker's relative L2 (3.75e-3) and
+  cosine pass it; a KDA q scale off by 0.2 % FAILS
   both the 99 % clause and the audit. The audit resolves about one BF16 step per element; a systematic error below
   that is bounded only by the relative L2 and the 99 % clause.
 - Memory: weights, scratch and sessions against 128 GB (MemAvailable before and after the load).
 - The free-running pass and the chained taps are reported, never judged.
 
-Changes (1-4 before any real-weight run; 5 after it, to the reference only):
+Changes (1-4 before any real-weight run; 5 after it, to the reference only; 6 after it, to the audit only):
 1. Blocks are judged on the reference's own input, not chained: a chained tap measures the model's conditioning as
    much as the kernels. On the synthetic checkpoint (`tests/glm53/synth_ckpt.py`) the reference itself moves its MLP
    output by 6e-2 relative L2 when ten of 26,624 input elements move by one ulp (the A4 quantiser re-picks block
@@ -249,6 +254,28 @@ Changes (1-4 before any real-weight run; 5 after it, to the reference only):
    as the engine (CUTLASS block-scaled MoE GEMM: F32 accumulator, alpha once in an F32 epilogue, BF16 out; pinned in
    `tests/glm53/PROVENANCE.md`); no upstream path rounds the exact sum once. With the new form the same layer gives
    mlp 99.99 % within 1 ulp, max 4 ulp. No threshold changed; rung c stays judged as written above.
+
+6. 2026-12-18, after the real-weight run, a change to the AUDIT decided by the coordinator (16:00Z): `audit_dsa.py`
+   reads the kernel's own q_resid and P (dumped through the trace pointer) instead of recomputing them from the
+   reference, judges q_resid and P as steps of their own, and gives the latent step the 2^-20 * sum|terms| allowance
+   the other steps have. o_lat tightened from two steps to one (coordinator ruling). Cause: every unexplained DSA element of short-00 and short-03 was one
+   q_a flip, one p_j flip or one latent under total cancellation, each within F32 rounding of a rounding boundary.
+   Measured on box 1: short-00 and short-03, DSA layers 3 to 43, from 1 to 166 unexplained per failing layer to 0
+   (every layer prints ok; the new dumps hold the old ones' bits); on the synthetic checkpoint the clean kernel prints
+   ok, a softmax scale off by 0.2 % FAILS (434 P elements), a scale of 1/8 FAILS (5,737 P elements), kv_b's key and
+   value rows swapped FAIL (425,193 q_abs, 212,592 core elements). Edited copies of the clean synthetic dump each
+   FAIL at their step: one q_resid or one latent element moved 12 ulp, one P entry moved 3 ulp, one P entry written
+   past its row, a dump without q_resid and P (refused by size).
+   Disclosed: the first form of the new q_resid step (and the latent step with it) judged against the BF16 of the
+   float64 chain or within two steps; it left 3 elements on the clean synthetic run and 1 to 11 per real layer, every
+   one equal to the reference's own rounded chain (a value just under a power of two, where two steps of the lower
+   binade are short of the triple rounding). The final form keeps the latent rule's old base: the reference's rounded
+   chain, or within two steps of float64, plus the allowance. Resolution: q is now judged from the kernel's q_resid,
+   so an error in q_a or its norm is caught at q_resid, within two steps, where the old q step judged it within one;
+   the 0.2 % scale mutant leaves 434 unexplained elements instead of 32,022. o_lat is judged within one step: its
+   second step covered P's rounding inside the kernel, and o_lat now starts from the dumped P. Every layer above prints
+   ok at one step; one BF16 ulp added to every 5th o_lat element of a real dump (short-03 layer 15) leaves 81,541
+   o_lat elements unexplained at one step, 456 at two. A NaN element is unexplained (it compared as explained before).
 
 The synthetic checkpoint (random weights at the real sizes) misses the streams cosine at layers 0, 1 and 3
 (0.99974, 0.99963, 0.99982) while every block on the reference's input passes: the random weights' conditioning
