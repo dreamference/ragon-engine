@@ -115,6 +115,30 @@ class CompareTest(unittest.TestCase):
                                  "--engine", str(self.d / "engine.txt"), *extra])
         return code, out.getvalue()
 
+    def test_answer_past_a_stopped_capture_agrees_for_the_whole_capture(self):
+        # the closest capture stopped after 'ab' (no stop token kept); the engine runs on: no reference token at the
+        # divergence (pos None), so the agreement length is that capture's whole length
+        refs = [ref([0, 1], ["pareto:0"]), ref([0, 2, USER], TAGS[1:])]
+        engine = [0, 1, 5, USER]
+        res = self.cmp(engine, refs)
+        self.assertEqual(res["status"], "BUG")
+        self.assertIsNone(res["pos"])
+        self.assertEqual(res["captures"], ["pareto:0"])
+        self.assertEqual(compare.agreement(res, engine, refs), 2)
+
+    def test_without_drops_the_left_out_capture_and_its_window(self):
+        lp = [[-0.01, [[0, -0.01]]]]
+        refs = [ref([0, 1, USER], ["coreweave:0", "pareto:0"], lp=lp), ref([0, 2, USER], ["coreweave:1"])]
+        out = compare.without(refs, "coreweave:0")  # the window came from coreweave:0: it goes
+        self.assertEqual([r["captures"] for r in out], [["pareto:0"], ["coreweave:1"]])
+        self.assertEqual((out[0]["lp_from"], out[0]["lp_offset"], out[0]["lp"]), (None, None, None))
+        out = compare.without(refs, "pareto:0")  # another capture left out: the window stays
+        self.assertEqual((out[0]["lp_from"], out[0]["lp"]), ("coreweave:0", lp))
+        out = compare.without(refs, "coreweave:1")  # an answer only the left-out capture gave leaves the reference
+        self.assertEqual([r["captures"] for r in out], [["coreweave:0", "pareto:0"]])
+        self.assertEqual(refs[0]["captures"], ["coreweave:0", "pareto:0"])  # the input is not changed
+        self.assertEqual(refs[0]["lp"], lp)
+
     def test_cli_exit_codes(self):
         refs = [ref([0, 1, USER], ["pareto:0"]), ref([5, USER], ["pareto:0"], prompt="p1")]
         self.assertEqual(self.run_main(refs, ["0,1,10", "5,10"], ["--effort", "low"])[0], 0)
@@ -188,6 +212,9 @@ class LeaveOneOutTest(unittest.TestCase):
         md = (self.d / "NOISE.md").read_text()
         self.assertIn("| p1 | 2 |", md)
         self.assertIn("--tokenizer <model>/tokenizer.json", md)
+        self.assertIn(compare.NOISE_APPENDS, md)
+        self.run_loo(refs, extra=["--noise-md", str(self.d / "NOISE.md")])
+        self.assertEqual((self.d / "NOISE.md").read_text().count("## Rung f calibration"), 2)
 
     def load(self, refs):
         (self.d / "r.jsonl").write_text("".join(json.dumps(x) + "\n" for x in refs))
@@ -213,6 +240,7 @@ class LeaveOneOutTest(unittest.TestCase):
         self.assertIn("Fe = 0.5000", out)
         self.assertIn("n = 3 items with De != D0, 3 with De < D0", out)
         self.assertEqual(code, 0, out)
+        self.assertIn("f5: not judged here", out)  # exit 0 is f1, f3 and f4 only
 
     def test_f4_sign_test_fail(self):
         lp = [[-0.01, [[0, -0.01]]], [-0.1, [[1, -0.1], [5, -0.2]]]]
@@ -246,6 +274,19 @@ class LeaveOneOutTest(unittest.TestCase):
         code, out = self.run_loo(refs, {"p0": [0, 1, USER]})  # a missing answer fails f1 too
         self.assertEqual(code, 1)
         self.assertIn("f1: MISSING p1 low", out)
+
+    def test_near_tie_only_for_f2_without_an_engine(self):
+        refs = [r for i in range(2) for r in self.item(f"p{i}")]
+        engine = {"p0": [0, 1, USER], "p1": [0, 1, USER]}
+        self.assertEqual(self.run_loo(refs, engine, extra=["--near-tie", "100"])[0], 2)
+        self.assertEqual(self.run_loo(refs, engine)[0], 0)
+        with redirect_stdout(io.StringIO()):  # the plain comparison refuses it too
+            code = compare.main(["--refs", str(self.d / "rented.jsonl"), "--tokenizer", str(self.d / "tokenizer.json"),
+                                 "--engine", str(self.d / "engine.jsonl"), "--near-tie", "100"])
+        self.assertEqual(code, 2)
+        code, out = self.run_loo(refs, extra=["--near-tie", "100"])
+        self.assertEqual(code, 0)
+        self.assertIn("near-tie bound T = 100 nats", out)
 
     def test_bad_input(self):
         refs = self.item("p0") + [ref([5, USER], TAGS[:5], prompt="p1")]  # p1 has 5 captures

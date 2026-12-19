@@ -97,6 +97,8 @@ thinking text, 10 lower bounds, 9 token-boundary cases); CoreWeave's third repea
 
     compare.py --leave-one-out --refs tests/glm53/ref/rented.jsonl.gz --tokenizer <model>/tokenizer.json --noise-md tests/glm53/ref/NOISE.md
 
+The command appends this section to the --noise-md file: a re-run adds a second one.
+
 Each of the 6 captures of the 120 items plays the engine against the other 5 with compare.py's rule. BUG items per
 held-out capture: coreweave:0 23, coreweave:1 16, coreweave:2 21, pareto:0 47, pareto:1 40, pareto:2 46. F0 = 32.17; the
 f3 bound F0 + 2.33 * sqrt(F0 * (1 - F0 / 120)) = 43.47 (the engine passes f3 when Fe is at most this). D0 in tokens (the

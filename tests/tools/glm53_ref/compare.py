@@ -2,7 +2,7 @@
 """Compare the engine's greedy output with the rented GLM-5.3-Flash reference, by token position.
 
     compare.py --refs tests/glm53/ref/rented.jsonl.gz --tokenizer <model>/tokenizer.json --engine OUT [--effort E]
-               [--near-tie T] [--json FILE]
+               [--json FILE]
 
 OUT holds the engine's generated ids (after the prompt, the stop token included when the engine stopped):
 either JSON lines {"prompt_id", "effort", "ids"} or, as validate.py's tools print them, one line of comma-separated
@@ -18,16 +18,20 @@ stopped at max_tokens is compared up to its end. An engine answer that is empty,
 shorter than the longest capture (so it did not run to the captures' budget), is TRUNCATED: never a match.
 Exit code: 0 no BUG and no TRUNCATED, 1 at least one BUG, TRUNCATED or prompt without engine output, 2 bad input.
 
-    compare.py --leave-one-out --refs ... --tokenizer ... [--engine OUT] [--noise-md FILE] [--json FILE]
+    compare.py --leave-one-out --refs ... --tokenizer ... [--engine OUT | --near-tie T] [--noise-md FILE] [--json FILE]
 
-Rung f (docs/glm53-advisor-seq.md, section 7) on every prompt x effort of the reference (120 items, 6 captures each).
-f2: each capture in turn plays the engine against the other 5 with the rule above; F0 = BUG items averaged over the
-6 roles, D0(item) = the median over the roles of the held-out capture's agreement length. Without --engine it prints
-F0, the f3 bound and D0 per item (--noise-md appends them to a NOISE.md). With --engine: f1, every engine answer
-against all 6 captures, no TRUNCATED or missing answer; f3, Fe = engine BUG items averaged over the 6 five-capture
-subsets, at most F0 + 2.33 * sqrt(F0 * (1 - F0 / N)); f4, De(item) = the median over the subsets of the engine's
-agreement length, and over the n items with De != D0 at most n / 2 + 1.163 * sqrt(n) have De < D0.
-Exit code: 0 f2 computed (no engine) or f1, f3 and f4 pass, 1 one of them fails, 2 bad input.
+Rung f (docs/glm53-advisor-seq.md, section 7) on every prompt x effort of the reference (120 items, 6 captures
+each). f2: each capture in turn plays the engine against the other 5 with the rule above; F0 = BUG items averaged
+over the 6 roles, D0(item) = the median over the roles of the held-out capture's agreement length. Without --engine
+it prints F0, the f3 bound and D0 per item (--noise-md appends them to a NOISE.md; --near-tie recomputes them at
+another T). An engine is always judged at the meta line's T: f3's bound is registered at that T, so --near-tie with
+--engine is bad input (raising T turns the engine's exact-gap BUGs into NEAR_TIE while F0 stays put). With --engine:
+f1, every engine answer against all 6 captures, no TRUNCATED or missing answer; f3, Fe = engine BUG items averaged
+over the 6 five-capture subsets, at most F0 + 2.33 * sqrt(F0 * (1 - F0 / N)); f4, De(item) = the median over the
+subsets of the engine's agreement length, and over the n items with De != D0 at most n / 2 + 1.163 * sqrt(n) have
+De < D0.
+Exit code: 0 f2 computed (no engine) or f1, f3 and f4 pass, 1 one of them fails, 2 bad input. f5 (every engine BUG
+listed with its cause) is not judged here: exit 0 is not a rung f pass.
 """
 from __future__ import annotations
 
@@ -337,6 +341,9 @@ def judge(engine: dict, groups: dict, cal: dict, vocab: Vocab, near_tie: float, 
             "earlier": earlier, "limit": limit, "f1": not f1_bad, "f3": fe <= bound, "f4": earlier <= limit}
 
 
+NOISE_APPENDS = "The command appends this section to the --noise-md file: a re-run adds a second one."
+
+
 def noise_lines(cal: dict, argv: list[str]) -> list[str]:
     # the tokenizer lives outside the repository: the recorded command names it as the docstring does
     argv = ["<model>/tokenizer.json" if i and argv[i - 1] == "--tokenizer" else x for i, x in enumerate(argv)]
@@ -352,7 +359,8 @@ def noise_lines(cal: dict, argv: list[str]) -> list[str]:
             f"D0 in tokens (the median over the roles of the held-out capture's agreement length): min {vals[0]:g}, "
             f"quartiles {q[0]:g} / {q[1]:g} / {q[2]:g}, max {vals[-1]:g}.")
     L = ["", "## Rung f calibration (f2, leave-one-out)", "", f"{time.strftime('%Y-%m-%d', time.gmtime())}:", "",
-         f"    compare.py {' '.join(argv)}", "", textwrap.fill(text, 120, break_on_hyphens=False), "",
+         f"    compare.py {' '.join(argv)}", "", NOISE_APPENDS, "",
+         textwrap.fill(text, 120, break_on_hyphens=False), "",
          "| prompt | " + " | ".join(f"D0 {e}" for e in eff) + " |", "|---" * (len(eff) + 1) + "|"]
     for pid in sorted({k[0] for k in d0}):
         L.append(f"| {pid} | " + " | ".join(f"{d0[(pid, e)]:g}" if (pid, e) in d0 else "-" for e in eff) + " |")
@@ -393,6 +401,7 @@ def main_loo(a, meta: dict, groups: dict, prompts: list[dict], vocab: Vocab, arg
           + ", ".join(f"{k} {j['bugs'].get(k, 0)}" for k in cal["tags"]))
     print(f"f3: Fe = {j['Fe']:.4f} <= {j['bound']:.4f}: {ok(j['f3'])}")
     print(f"f4: n = {j['n']} items with De != D0, {j['earlier']} with De < D0 <= {j['limit']:.4f}: {ok(j['f4'])}")
+    print("f5: not judged here (each engine BUG listed with its cause, docs/glm53-advisor-seq.md section 7)")
     return 0 if j["f1"] and j["f3"] and j["f4"] else 1
 
 
@@ -403,13 +412,18 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--tokenizer", required=True, type=Path)
     ap.add_argument("--engine", type=Path, help="the engine's answers (required unless --leave-one-out)")
     ap.add_argument("--effort", help="the reasoning effort of plain id lines (low, high)")
-    ap.add_argument("--near-tie", type=float, help="override the meta line's near-tie bound T (nats)")
+    ap.add_argument("--near-tie", type=float,
+                    help="f2 at another near-tie bound T (nats): --leave-one-out without --engine only")
     ap.add_argument("--json", type=Path, help="write every row as JSON lines here")
     ap.add_argument("--leave-one-out", action="store_true", help="rung f: f2, then f1, f3, f4 with --engine")
     ap.add_argument("--noise-md", type=Path, help="with --leave-one-out and no --engine: append f2 to this NOISE.md")
     a = ap.parse_args(argv)
     if a.engine is None and not a.leave_one_out:
         print("compare: bad input: --engine is required (or --leave-one-out)", file=sys.stderr)
+        return 2
+    if a.engine is not None and a.near_tie is not None:
+        print("compare: bad input: --near-tie with --engine (an engine is judged at the meta line's T)",
+              file=sys.stderr)
         return 2
     try:
         meta, groups = load_refs(a.refs)
@@ -422,7 +436,7 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, ValueError, KeyError) as e:
         print(f"compare: bad input: {e}", file=sys.stderr)
         return 2
-    t = a.near_tie if a.near_tie is not None else float(meta.get("near_tie", 0.0))
+    t = float(meta.get("near_tie", 0.0))
     eos = set(meta.get("eos_ids", []))
     pinned = meta.get("pinned", "pareto")
     cls = {p["id"]: p["class"] for p in prompts}
