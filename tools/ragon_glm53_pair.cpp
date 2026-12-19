@@ -23,6 +23,11 @@
 // checkpoint at the same cut: HELLO refuses anything else.
 // A stage refuses to load, and exits while running, with code 75 when its box's memory is short: what it plans to
 // hold must leave 10 GiB available, and it goes at once below 8 GiB (advisor/memory_guard.hpp).
+// --force FILE (with --prompts) is the forced-prefix probe of rung f's f5: each line {"prompt_id", "effort",
+// "prefix": [ids]} runs that job with the prefix fed as decode steps in place of the picks (advisor/pair.hpp's
+// GenerateConfig::forced) and one free step after it (an empty prefix: the one free step); --max-new is ignored. Its lines add "forced" (the prefix length)
+// and "picks" (the pick at every position; the last is the engine's choice after the prefix), and its run identity
+// adds the force file's sha256, so a probe never resumes into a rung f answer file or one of another prefix list.
 // Options: --max-chunk N (prefill rows per run, default 512), --max-context N (default 65,536: the longest reference
 // prompt, 31,331 tokens, and a high-effort answer of 4,096).
 //   ragon-glm53-pair --check-render --prompts FILE --tokenizer FILE [--efforts E]   checks the renders only (no model)
@@ -32,6 +37,7 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -64,7 +70,7 @@ namespace link = ragon::link;
                "       ragon-glm53-pair --ckpt DIR --stage 0 --layers 0-K [--peer HOST:PORT --link-key F --link-peers F]\n"
                "         (--tokens IDS[;IDS...] --max-new N | --prompts FILE --tokenizer FILE [--efforts low,high]\n"
                "          [--only ID,...] [--max-new N]) [--out FILE] [--max-chunk N] [--max-context N] [--up-wait S]\n"
-               "         [--max-seconds S]\n"
+               "         [--max-seconds S] [--force FILE]\n"
                "       ragon-glm53-pair --check-render --prompts FILE --tokenizer FILE [--efforts low,high]\n");
   std::exit(64);
 }
@@ -155,7 +161,7 @@ std::vector<PairJob> jobs_from(const std::map<std::string, std::string>& a) {
     if (!max_new) usage();
     int k = 0;
     for (const std::string& p : split(a.at("--tokens"), ';')) {
-      PairJob j{"t" + std::to_string(k++), "", {}, max_new, ""};
+      PairJob j{"t" + std::to_string(k++), "", {}, max_new, "", std::nullopt};
       for (const std::string& t : split(p, ',')) j.tokens.push_back(uint32_t(std::stoul(t)));
       jobs.push_back(std::move(j));
     }
@@ -176,7 +182,7 @@ std::vector<PairJob> jobs_from(const std::map<std::string, std::string>& a) {
       ragon::ChatOptions o;
       o.reasoning_effort = eff;
       const std::string text = ragon::render_glm_chat(p.at("messages"), p.value("tools", nlohmann::ordered_json()), o);
-      PairJob j{id, eff, {}, max_new ? max_new : (eff == "low" ? 2048u : 4096u), ""};
+      PairJob j{id, eff, {}, max_new ? max_new : (eff == "low" ? 2048u : 4096u), "", std::nullopt};
       for (int t : tok.encode(text)) j.tokens.push_back(uint32_t(t));
       if (p.contains("render") && p["render"].contains(eff)) j.want_sha256 = p["render"][eff].value("ids_sha256", "");
       jobs.push_back(std::move(j));
@@ -216,12 +222,19 @@ Plan plan_for(const std::map<std::string, std::string>& a, int last, int max_chu
     throw ragon::advisor::RunMismatch(std::to_string(bad.size()) + " renders differ from the reference's ids_sha256, " +
                                       "first " + bad[0] + " (--check-render lists them)");
   }
+  if (a.count("--force")) {
+    if (!a.count("--prompts")) usage();
+    std::ifstream force(a.at("--force"));
+    if (!force) throw std::runtime_error("cannot read " + a.at("--force"));
+    p.jobs = ragon::advisor::forced_jobs(p.jobs, force);
+  }
   p.run["build"] = ragon::advisor::file_sha256("/proc/self/exe");
   p.run["ckpt"] = ragon::advisor::checkpoint_identity(a.at("--ckpt"));
   p.run["cut"] = last + 1;
   p.run["layers"] = config_layers(a.at("--ckpt"));
   p.run["stop"] = stop_set(a.at("--ckpt"));
   p.run["max_chunk"] = max_chunk;
+  if (a.count("--force")) p.run["force"] = ragon::advisor::file_sha256(a.at("--force"));
   if (a.count("--out")) {
     std::ifstream prev(a.at("--out"));
     if (prev) {
@@ -284,6 +297,7 @@ int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, int 
                    l->stats().last_failure.c_str());
     }
     g.max_new = j.max_new;
+    g.forced = j.forced.value_or(std::vector<uint32_t>{});
     const Answer r = d.generate(j.tokens, g);
     nlohmann::ordered_json o;
     o["prompt_id"] = j.id;
@@ -302,6 +316,9 @@ int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, int 
     }
     o["ids"] = r.tokens;
     o["end"] = r.end == Answer::End::kStop ? "stop" : "max_new";
+    std::vector<uint32_t> picks;
+    for (const auto& p : r.picks) picks.push_back(p.token);
+    ragon::advisor::add_probe_fields(o, j, picks);
     auto& gaps = o["gaps"] = nlohmann::ordered_json::array();
     auto& digests = o["digests"] = nlohmann::ordered_json::array();
     for (const auto& p : r.picks) {

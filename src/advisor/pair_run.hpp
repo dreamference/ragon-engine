@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <istream>
 #include <map>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -26,7 +27,21 @@ struct PairJob {
   std::vector<uint32_t> tokens;
   uint32_t max_new = 0;
   std::string want_sha256;  // the reference's ids_sha256 of this render; "" when the prompt file has none
+  // The probe's forced answer prefix (forced_jobs), possibly empty (a divergence at the answer's first token: the
+  // probe is then one free step); none in a free run.
+  std::optional<std::vector<uint32_t>> forced;
 };
+
+// The forced-prefix probe's jobs (ragon-glm53-pair --force FILE, rung f's f5): each line {"prompt_id", "effort",
+// "prefix": [ids]} keeps the job it names with forced = prefix and max_new = prefix + 1, so the answer's last pick is
+// the engine's choice after the prefix; jobs no line names are dropped. An empty prefix is one free step (7 of the 54
+// provisional f5 items diverge at the answer's first token). Throws std::invalid_argument naming a line that names no
+// job or names one twice.
+std::vector<PairJob> forced_jobs(const std::vector<PairJob>& jobs, std::istream& force);
+
+// A probe job's answer line also carries "forced" (the prefix length) and "picks" (the pick at every position; the
+// last is the engine's choice after the prefix), whatever the prefix length; a free run's line gets neither.
+void add_probe_fields(nlohmann::ordered_json& line, const PairJob& job, const std::vector<uint32_t>& picks);
 
 // sha256 (hex) of the ids as Python's json.dumps writes them ("[1, 2, 3]"), build_prompts.py's ids_sha256.
 std::string ids_sha256(const std::vector<uint32_t>& ids);

@@ -54,14 +54,20 @@ class StageModel {
 struct GenerateConfig {
   uint32_t max_new = 0;
   std::vector<uint32_t> stop;  // a generated token in this set ends the answer; it is kept (compare.py counts it)
+  // The forced-prefix probe (rung f's f5): the answer's first forced.size() tokens are these instead of the picks,
+  // each run as a decode step, exactly as a free run reaches that position (prefill and decode use different kernels,
+  // so a prefix appended to the prompt would not reproduce the engine's state). Their picks are still recorded: with
+  // max_new = forced.size() + 1 the last pick is the engine's choice after a capture's prefix. A stop id inside the
+  // forced tokens does not end the answer.
+  std::vector<uint32_t> forced;
   link::Ms chunk_deadline{60000};
   link::Ms decode_deadline{30000};
 };
 
 struct Answer {
   enum class End { kStop, kMaxNew, kFailed };
-  std::vector<uint32_t> tokens;  // generated, the stop token included
-  std::vector<Pick> picks;       // picks[i] chose tokens[i]; picks[0] answers the prompt's last position
+  std::vector<uint32_t> tokens;  // generated, the stop token included (the first g.forced.size() are the forced ones)
+  std::vector<Pick> picks;       // picks[i] chose tokens[i] (was the pick at a forced one); picks[0] answers the prompt
   End end = End::kFailed;
   link::Code code = link::Code::kNone;  // kFailed: why, in the link's codes (kPeerLost: advisor_peer_lost)
   std::string why;

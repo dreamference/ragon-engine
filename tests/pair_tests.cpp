@@ -210,6 +210,98 @@ void test_pair() {
   expect(st0.open_count() == 0 && s1.model.open_count() == 0, "pair: both stages free a finished conversation");
 }
 
+// The forced-prefix probe: forced tokens replace the picks as decode steps, their picks are still recorded, and the
+// step after them is the model's choice after prompt + prefix; pair and single process agree bit for bit.
+void test_forced() {
+  const OwnKey k0 = key(), k1 = key();
+  Stage1 s1(k1, k0, 0, 3);
+  Link l0(config(0, false, k0, k1, s1.link->port()));
+  expect(l0.wait_up(Ms(3000)), "forced: the link comes up");
+  Standin st0(0, 0, 3), whole(0, 1, 3);
+  Driver pair(st0, &l0), one(whole, nullptr);
+  const auto p = prompt_of(7, 3);
+  const Answer free = one.generate(p, gen(20));
+  auto same_picks = [](const std::vector<Pick>& a, const std::vector<Pick>& b, size_t n) {
+    if (a.size() < n || b.size() < n) return false;
+    for (size_t i = 0; i < n; ++i)
+      if (a[i].token != b[i].token || a[i].gap != b[i].gap || a[i].digest != b[i].digest) return false;
+    return true;
+  };
+  for (Driver* d : {&one, &pair}) {
+    const std::string who = d == &one ? "single process" : "pair";
+    GenerateConfig g = gen(13);
+    g.forced.assign(free.tokens.begin(), free.tokens.begin() + 12);
+    const Answer own = d->generate(p, g);
+    expect(own.end == Answer::End::kMaxNew && own.tokens == std::vector<uint32_t>(free.tokens.begin(), free.tokens.begin() + 13) &&
+               same_picks(own.picks, free.picks, 13),
+           "forced, " + who + ": its own free run's prefix gives the free run's tokens, gaps and digests");
+    // Another token at position 3: every later pick is the model's choice after prompt + the forced tokens before it.
+    GenerateConfig h = gen(6);
+    h.forced.assign(free.tokens.begin(), free.tokens.begin() + 5);
+    h.forced[3] = (h.forced[3] + 1) % 50;
+    h.stop = {h.forced[1], h.forced[4]};  // a stop id among the forced tokens does not end the answer
+    const Answer alt = d->generate(p, h);
+    bool picks = alt.picks.size() == 6;
+    for (size_t i = 0; picks && i < 6; ++i) {
+      std::vector<uint32_t> hist = p;
+      hist.insert(hist.end(), h.forced.begin(), h.forced.begin() + i);
+      picks = alt.picks[i].token == standin::reference(kModel, hist, 1)[0];
+    }
+    expect(alt.tokens.size() == 6 && std::equal(h.forced.begin(), h.forced.end(), alt.tokens.begin()) &&
+               alt.tokens[5] == alt.picks[5].token && picks,
+           "forced, " + who + ": an altered prefix runs to its end and each pick is the reference's after it");
+    if (d == &pair) {
+      const Answer alone = one.generate(p, h);
+      expect(same_picks(alt.picks, alone.picks, 6), "forced: the pair's picks equal the single process's bit for bit");
+    }
+    // An empty prefix (an item that diverges at the answer's first token) is one free step: the free run's first pick.
+    GenerateConfig e = gen(1);
+    e.forced.clear();
+    const Answer first = d->generate(p, e);
+    expect(first.end != Answer::End::kFailed && first.tokens == std::vector<uint32_t>{free.tokens[0]} &&
+               first.picks.size() == 1 && same_picks(first.picks, free.picks, 1),
+           "forced, " + who + ": an empty prefix gives the free run's first pick, its gap and digest");
+  }
+}
+
+// --force's file: the jobs it names, each with its prefix and max_new = prefix + 1 (an empty prefix: one free step);
+// a bad line is refused; a probe line carries "forced" and "picks" whatever its prefix length, a free run's neither.
+void test_forced_jobs() {
+  const std::vector<PairJob> jobs = {{"p1", "low", {1, 2}, 2048, "", {}}, {"p1", "high", {1, 3}, 4096, "", {}},
+                                     {"p2", "low", {4}, 2048, "", {}}};
+  std::istringstream f("{\"prompt_id\": \"p2\", \"effort\": \"low\", \"prefix\": [9, 8, 7]}\n\n"
+                       "{\"prompt_id\": \"p1\", \"effort\": \"high\", \"prefix\": [5]}\n"
+                       "{\"prompt_id\": \"p1\", \"effort\": \"low\", \"prefix\": []}\n");
+  const auto got = forced_jobs(jobs, f);
+  expect(got.size() == 3 && got[1].id == "p1" && got[1].effort == "high" && got[1].forced == std::vector<uint32_t>{5} &&
+             got[1].max_new == 2 && got[1].tokens == jobs[1].tokens && got[2].id == "p2" &&
+             got[2].forced == std::vector<uint32_t>{9, 8, 7} && got[2].max_new == 4,
+         "forced jobs: the named jobs in prompt order, each with its prefix and max_new = prefix + 1");
+  expect(got.size() == 3 && got[0].id == "p1" && got[0].effort == "low" && got[0].forced &&
+             got[0].forced->empty() && got[0].max_new == 1 && got[0].tokens == jobs[0].tokens,
+         "forced jobs: an empty prefix is kept as one free step (max_new 1)");
+  if (got.size() == 3) {
+    nlohmann::ordered_json at0, free_line;
+    add_probe_fields(at0, got[0], {42});
+    add_probe_fields(free_line, jobs[0], {42});
+    expect(at0.contains("forced") && at0["forced"] == 0 && at0["picks"] == nlohmann::ordered_json::array({42}),
+           "forced jobs: an empty prefix's line carries forced 0 and its one pick");
+    expect(!free_line.contains("forced") && !free_line.contains("picks"), "forced jobs: a free run's line has neither");
+  }
+  for (const char* bad : {"{\"prompt_id\": \"p3\", \"effort\": \"low\", \"prefix\": [1]}",
+                          "{\"prompt_id\": \"p1\", \"effort\": \"low\", \"prefix\": [1]}\n"
+                          "{\"prompt_id\": \"p1\", \"effort\": \"low\", \"prefix\": [2]}"}) {
+    std::istringstream b(bad);
+    bool refused = false;
+    try {
+      forced_jobs(jobs, b);
+    } catch (const std::invalid_argument&) {
+      refused = true;
+    }
+    expect(refused, std::string("forced jobs: refused: ") + bad);
+  }
+}
+
 // A stage 1 that skips its first layer gives other tokens; rows at a wrong position end the conversation with ERROR.
 void test_wrong() {
   const OwnKey k0 = key(), k1 = key();
@@ -480,7 +572,8 @@ int main(int argc, char** argv) {
     void (*fn)();
   } cases[] = {{"payload", test_picks_payload}, {"single", test_single},   {"pair", test_pair},
                {"wrong", test_wrong},           {"kill", test_kill},       {"pick", test_pick},
-               {"run", test_run_record},        {"cap", test_session_cap}, {"release", test_release}};
+               {"run", test_run_record},        {"cap", test_session_cap}, {"release", test_release},
+               {"forced", test_forced},         {"forced-jobs", test_forced_jobs}};
   for (const Case& c : cases) {
     if (only.empty() || only == c.name) c.fn();
   }

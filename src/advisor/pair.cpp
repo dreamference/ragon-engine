@@ -198,9 +198,11 @@ Answer Driver::generate(const std::vector<uint32_t>& prompt, const GenerateConfi
     a.prefill_ms = ms_since(t0);
     const auto t1 = std::chrono::steady_clock::now();
     while (true) {
-      a.tokens.push_back(p.token);
+      const bool forced = a.tokens.size() < g.forced.size();
+      const uint32_t next = forced ? g.forced[a.tokens.size()] : p.token;
+      a.tokens.push_back(next);
       a.picks.push_back(p);
-      if (std::find(g.stop.begin(), g.stop.end(), p.token) != g.stop.end()) {
+      if (!forced && std::find(g.stop.begin(), g.stop.end(), next) != g.stop.end()) {
         a.decode_ms = ms_since(t1);
         return finish(Answer::End::kStop);
       }
@@ -209,7 +211,7 @@ Answer Driver::generate(const std::vector<uint32_t>& prompt, const GenerateConfi
         return finish(Answer::End::kMaxNew);
       }
       const uint64_t pos = stage_.position(session);
-      if (!run(&p.token, 1, true, g.decode_deadline) || !answer(pos, g.decode_deadline, &p)) {
+      if (!run(&next, 1, true, g.decode_deadline) || !answer(pos, g.decode_deadline, &p)) {
         return finish(Answer::End::kFailed);
       }
     }

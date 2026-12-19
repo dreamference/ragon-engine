@@ -112,6 +112,38 @@ AnsweredMap read_answered(std::istream& in, const nlohmann::ordered_json& run) {
   return done;
 }
 
+std::vector<PairJob> forced_jobs(const std::vector<PairJob>& jobs, std::istream& force) {
+  std::map<std::pair<std::string, std::string>, std::vector<uint32_t>> prefix;
+  int n = 0;
+  for (std::string line; std::getline(force, line);) {
+    ++n;
+    if (line.empty()) continue;
+    const auto o = nlohmann::ordered_json::parse(line);
+    const std::pair<std::string, std::string> k{o.at("prompt_id").get<std::string>(), o.at("effort").get<std::string>()};
+    const std::string where = "force line " + std::to_string(n) + " (" + k.first + " " + k.second + ")";
+    auto ids = o.at("prefix").get<std::vector<uint32_t>>();
+    if (!prefix.emplace(k, std::move(ids)).second) throw std::invalid_argument(where + ": the job twice");
+    if (std::none_of(jobs.begin(), jobs.end(), [&](const PairJob& j) { return j.id == k.first && j.effort == k.second; })) {
+      throw std::invalid_argument(where + ": no such prompt and effort");
+    }
+  }
+  std::vector<PairJob> out;
+  for (const PairJob& j : jobs) {
+    const auto it = prefix.find({j.id, j.effort});
+    if (it == prefix.end()) continue;
+    out.push_back(j);
+    out.back().forced = it->second;
+    out.back().max_new = uint32_t(it->second.size() + 1);
+  }
+  return out;
+}
+
+void add_probe_fields(nlohmann::ordered_json& line, const PairJob& job, const std::vector<uint32_t>& picks) {
+  if (!job.forced) return;
+  line["forced"] = job.forced->size();
+  line["picks"] = picks;
+}
+
 bool already_answered(const AnsweredMap& done, const PairJob& job) {
   const auto it = done.find({job.id, job.effort});
   if (it == done.end()) return false;
