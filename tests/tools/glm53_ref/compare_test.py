@@ -297,6 +297,173 @@ class LeaveOneOutTest(unittest.TestCase):
         self.assertEqual(code, 2)  # the default mode still needs --engine
 
 
+NEAR = [[-0.01, [[0, -0.01]]], [-0.5, [[1, -0.5], [2, -0.8]]]]  # 'c' 0.3 below 'b' at token 1: a near tie at T 0.5
+PARETO, COREWEAVE = TAGS[3:], TAGS[:3]
+
+
+class CrossProviderTest(unittest.TestCase):
+    """Rung f version 2 (f2x, f3x, f4x): each provider's 3 captures are one reference, pinned to itself."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = Path(self.tmp.name)
+        self.vocab = compare.Vocab(write_tokenizer(self.d))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def groups(self, refs):
+        g = {}
+        for r in refs:
+            g.setdefault((r["prompt_id"], r["effort"]), []).append(r)
+        return g
+
+    def cal(self, refs):
+        return compare.calibrate_x(self.groups(refs), self.vocab, 0.5, ["pareto", "coreweave"], set(EOS))
+
+    def run_x(self, refs, engine=None, extra=()):
+        prompts = sorted({r["prompt_id"] for r in refs})
+        meta = {"meta": {"near_tie": 0.5, "eos_ids": EOS, "pinned": "pareto", "second": "coreweave",
+                         "efforts": ["low"]}}
+        (self.d / "rented.jsonl").write_text("".join(json.dumps(x) + "\n" for x in [meta] + refs))
+        (self.d / "prompts.jsonl").write_text("".join(json.dumps({"id": p, "class": "short"}) + "\n"
+                                                      for p in prompts))
+        args = ["--cross-provider", "--refs", str(self.d / "rented.jsonl"),
+                "--tokenizer", str(self.d / "tokenizer.json")]
+        if engine is not None:
+            (self.d / "engine.jsonl").write_text("".join(
+                json.dumps({"prompt_id": p, "effort": "low", "ids": ids}) + "\n" for p, ids in engine.items()))
+            args += ["--engine", str(self.d / "engine.jsonl")]
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = compare.main(args + list(extra))
+        return code, out.getvalue()
+
+    def test_providers_pinned_first_from_the_meta_line(self):
+        self.assertEqual(compare.providers(TAGS, {"pinned": "pareto"}), ["pareto", "coreweave"])  # tags sort coreweave first
+        self.assertEqual(compare.providers(TAGS, {"pinned": "coreweave"}), ["coreweave", "pareto"])
+        with self.assertRaises(ValueError):
+            compare.providers(TAGS + ["third:0"], {"pinned": "pareto"})
+        with self.assertRaises(ValueError):
+            compare.providers(TAGS, {"pinned": "pareto", "second": "other"})
+        with self.assertRaises(ValueError):
+            compare.providers(PARETO, {"pinned": "pareto"})
+
+    def test_only_keeps_one_providers_captures_and_only_its_own_window(self):
+        refs = [ref([0, 1, USER], ["pareto:0", "pareto:1", "coreweave:0"], lp=NEAR),  # window from pareto:0
+                ref([0, 2, USER], ["coreweave:1", "coreweave:2", "pareto:2"])]
+        par, cw = compare.only(refs, "pareto"), compare.only(refs, "coreweave")
+        self.assertEqual([r["captures"] for r in par], [["pareto:0", "pareto:1"], ["pareto:2"]])
+        self.assertEqual((par[0]["lp_from"], par[0]["lp"]), ("pareto:0", NEAR))
+        self.assertEqual([r["captures"] for r in cw], [["coreweave:0"], ["coreweave:1", "coreweave:2"]])
+        self.assertEqual((cw[0]["lp_from"], cw[0]["lp_offset"], cw[0]["lp"]), (None, None, None))
+        self.assertEqual(compare.only([ref([0, 1, USER], PARETO)], "coreweave"), [])
+        self.assertEqual(refs[0]["lp"], NEAR)  # the input is not changed
+
+    def test_f2x_known_answer(self):
+        # p0: pareto says 'ab', coreweave 'ac', no windows: every held-out capture is BUG against the other provider
+        # at token 1 (D0x 1). p1: all 6 say 'ab': MATCH (pinned provider's modal answer) for all 6 (D0x 3).
+        # p2: pareto 'ab' with a near-tie window for 'c'; coreweave 'ac' with a chosen-only window: a held-out
+        # coreweave capture is a NEAR_TIE against pareto, a held-out pareto capture a BUG against coreweave.
+        cw_lp = [[-0.01, [[0, -0.01]]], [-0.69, [[2, -0.69]]]]
+        refs = [ref([0, 1, USER], PARETO), ref([0, 2, USER], COREWEAVE),
+                ref([0, 1, USER], TAGS, prompt="p1"),
+                ref([0, 1, USER], PARETO, lp=NEAR, prompt="p2"), ref([0, 2, USER], COREWEAVE, lp=cw_lp, prompt="p2")]
+        cal = self.cal(refs)
+        self.assertEqual(cal["bugs"], {t: (2 if t.startswith("pareto") else 1) for t in TAGS})
+        self.assertAlmostEqual(cal["F0"], 9 / 6)
+        self.assertEqual(cal["status"], {"BUG": 9, "MATCH": 6, "NEAR_TIE": 3})
+        self.assertEqual(cal["D0"], {("p0", "low"): 1, ("p1", "low"): 3, ("p2", "low"): 1})
+        role = cal["roles"][(("p2", "low"), "coreweave:0")]
+        self.assertEqual((role["status"], role["margin_kind"]), ("NEAR_TIE", "exact"))
+
+    def test_an_answer_both_gave_never_lends_the_other_providers_window(self):
+        # 'ab' from pareto:0, pareto:1 and all of coreweave, its window from pareto:0; pareto:2 alone says 'ac'.
+        # v1 (5 captures left) keeps pareto:0's window: NEAR_TIE. v2 judges pareto:2 against coreweave's captures
+        # only: the window is not theirs, the margin unknown, so BUG (fail closed).
+        refs = [ref([0, 1, USER], ["pareto:0", "pareto:1"] + COREWEAVE, lp=NEAR), ref([0, 2, USER], ["pareto:2"])]
+        v1 = compare.compare([0, 2, USER], compare.without(refs, "pareto:2"), self.vocab, 0.5, "pareto", set(EOS))
+        self.assertEqual(v1["status"], "NEAR_TIE")
+        cal = self.cal(refs)
+        self.assertEqual(cal["roles"][(("p0", "low"), "pareto:2")]["status"], "BUG")
+        self.assertEqual(cal["roles"][(("p0", "low"), "coreweave:0")]["status"], "MATCH")  # pareto's modal answer
+        # the engine path: all 6 say 'ab', the window from pareto:0; the engine's 'ac' is a near tie against pareto
+        # (its own window) and a BUG against coreweave (v1: NEAR_TIE in every subset)
+        refs = [ref([0, 1, USER], PARETO + COREWEAVE, lp=NEAR)]
+        cal = self.cal(refs)
+        j = compare.judge_x({("p0", "low"): [0, 2, USER]}, self.groups(refs), cal, self.vocab, 0.5, "pareto",
+                            set(EOS))
+        self.assertEqual(j["rows"][0]["refs"], {"pareto": "NEAR_TIE", "coreweave": "BUG"})
+        self.assertEqual(list(j["rows"][0]["refs"]), ["pareto", "coreweave"])
+        self.assertEqual((j["Fe"], j["rows"][0]["De"]), (0.5, 1.0))
+
+    def test_a_held_out_capture_judged_by_judge_x_reproduces_its_role(self):
+        refs = [ref([0, 1, USER], PARETO), ref([0, 2, USER], COREWEAVE),
+                ref([0, 1, USER], TAGS[1:], prompt="p1"), ref([5, USER], TAGS[:1], prompt="p1")]
+        cal = self.cal(refs)
+        for tag in TAGS:
+            eng = {k: next(r for r in rs if tag in r["captures"])["ids"] for k, rs in self.groups(refs).items()}
+            j = compare.judge_x(eng, self.groups(refs), cal, self.vocab, 0.5, "pareto", set(EOS))
+            other = "coreweave" if tag.startswith("pareto") else "pareto"
+            for row in j["rows"]:
+                self.assertEqual(row["refs"][other], cal["roles"][((row["prompt_id"], "low"), tag)]["status"])
+            self.assertEqual(j["bugs"][other], cal["bugs"][tag])
+
+    def test_f3x_f4x_pass_and_fail(self):
+        # 4 items where the providers disagree (pareto 'ab', coreweave 'ac', no windows): F0x = 4, bound 4 + 2.33 *
+        # sqrt(4 * (1 - 4 / 4)) = 4. D0x 1 everywhere.
+        refs = []
+        for p in ("p0", "p1", "p2", "p3"):
+            refs += [ref([0, 1, USER], PARETO, prompt=p), ref([0, 2, USER], COREWEAVE, prompt=p)]
+        copy = {p: [0, 1, USER] for p in ("p0", "p1", "p2", "p3")}  # pareto's answer: MATCH v pareto, BUG v coreweave
+        code, out = self.run_x(refs, copy)
+        self.assertEqual(code, 0, out)
+        self.assertIn("f2x: F0x = 4.0000; f3x bound = 4.0000", out)
+        self.assertIn("f3x: engine BUG items per reference: pareto 0, coreweave 4", out)
+        self.assertIn("f3x: Fex = 2.0000 <= 4.0000: pass", out)
+        # De = mean(3, 1) = 2 > D0x = 1 on all 4: none earlier
+        self.assertIn("f4x: n = 4 items with De != D0x, 0 with De < D0x", out)
+        wrong = {p: [5, USER] for p in ("p0", "p1", "p2", "p3")}  # leaves both at token 0: BUG v both, De 0 < 1
+        code, out = self.run_x(refs, wrong)
+        self.assertEqual(code, 0)  # at the bound, and 4 of 4 earlier is within 4 / 2 + 1.163 * 2
+        self.assertIn("f3x: Fex = 4.0000 <= 4.0000: pass", out)
+        self.assertIn("f4x: n = 4 items with De != D0x, 4 with De < D0x <= 4.3260: pass", out)
+        refs += [ref([0, 1, USER], TAGS, prompt=p) for p in ("q0", "q1", "q2", "q3", "q4", "q5")]
+        wrong.update({p: [5, USER] for p in ("q0", "q1", "q2", "q3", "q4", "q5")})
+        code, out = self.run_x(refs, wrong)
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL", out.split("f3x: Fex")[1].splitlines()[0])
+        self.assertIn("f4x: n = 10 items with De != D0x, 10 with De < D0x", out)
+
+    def test_f1_against_all_captures_and_json_rows(self):
+        refs = [ref([0, 1, USER], PARETO), ref([0, 2, USER], COREWEAVE), ref([0, 1, USER], TAGS, prompt="p1")]
+        code, out = self.run_x(refs, {"p0": [0, 2, USER], "p1": []}, ["--json", str(self.d / "rows.jsonl")])
+        self.assertEqual(code, 1)
+        self.assertIn("f1: TRUNCATED p1 low", out)
+        rows = [json.loads(l) for l in (self.d / "rows.jsonl").read_text().splitlines()]
+        self.assertEqual(rows[0], {"prompt_id": "p0", "effort": "low", "D0x": 1, "status": "SEEN",
+                                   "refs": {"pareto": "BUG", "coreweave": "MATCH"}, "De": 2.0})
+
+    def test_floor_cli_noise_md_and_bad_input(self):
+        refs = [ref([0, 1, USER], PARETO), ref([0, 2, USER], COREWEAVE), ref([0, 1, USER], TAGS, prompt="p1")]
+        noise = self.d / "NOISE-v2.md"
+        code, out = self.run_x(refs, None, ["--noise-md", str(noise), "--json", str(self.d / "d0.jsonl")])
+        self.assertEqual(code, 0)
+        self.assertIn("f2x: statuses over all roles: BUG 6, MATCH 6", out)
+        self.assertIn("f2x: D0x per item: p0/low=1 p1/low=3", out)
+        text = noise.read_text()
+        import hashlib
+        self.assertIn(hashlib.sha256((self.d / "rented.jsonl").read_bytes()).hexdigest(), text)
+        self.assertIn("## Rung f calibration, version 2 (f2x, across providers)", text)
+        self.assertIn("--tokenizer <model>/tokenizer.json", text)
+        self.assertIn("| p0 | 1 |", text)
+        self.assertEqual(self.run_x(refs, None, ["--leave-one-out"])[0], 2)
+        self.assertEqual(self.run_x(refs, {"p0": [0, 1, USER], "p1": [0, 1, USER]}, ["--near-tie", "1"])[0], 2)
+        self.assertEqual(self.run_x(refs, None, ["--near-tie", "1"])[0], 0)
+        odd = refs + [ref([0, 1, USER], ["third:0"], prompt="p1")]
+        self.assertEqual(self.run_x([r for r in odd if r["prompt_id"] == "p1"])[0], 2)  # 3 providers
+
+
 class ReferenceTest(unittest.TestCase):
     def test_fold_and_near_tie_bound(self):
         tmp = tempfile.TemporaryDirectory()

@@ -138,5 +138,167 @@ class F5Test(unittest.TestCase):
         self.assertIn("leaves at 0", out)
 
 
+PARETO, COREWEAVE = TAGS[3:], TAGS[:3]
+META_X = dict(META, second="coreweave")
+
+
+class F5CrossTest(unittest.TestCase):
+    """Rule version 2 (f5x): M from the per-provider references, three forms, the upstream v placebo sign test."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = Path(self.tmp.name)
+        self.vocab = compare.Vocab(write_tokenizer(self.d))
+        self.groups, self.engine = {}, {}
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def add(self, pid, refs, engine_ids):
+        self.groups[(pid, "low")] = [dict(r, prompt_id=pid) for r in refs]
+        self.engine[(pid, "low")] = line(pid, engine_ids)
+
+    def add_kind(self, pid, kind):
+        """both: all 6 say 'ab', the engine 'xb' (BUG against both at p = 0); pareto / coreweave: only that provider
+        says 'ab', the other 'xb' as the engine does (BUG against that provider alone at p = 0); none: never BUG."""
+        if kind == "both":
+            self.add(pid, [ref([0, 1, USER], TAGS)], [5, 1, USER])
+        elif kind == "none":
+            self.add(pid, [ref([0, 1, USER], TAGS)], [0, 1, USER])
+        else:
+            own, other = (PARETO, COREWEAVE) if kind == "pareto" else (COREWEAVE, PARETO)
+            self.add(pid, [ref([0, 1, USER], own), ref([5, 1, USER], other)], [5, 1, USER])
+
+    def rows(self):
+        cal = compare.calibrate_x(self.groups, self.vocab, 0.5, ["pareto", "coreweave"], set(EOS))
+        eng = {k: o["ids"] for k, o in self.engine.items()}
+        return compare.judge_x(eng, self.groups, cal, self.vocab, 0.5, "pareto", set(EOS))["rows"]
+
+    def prep(self, rows=None):
+        return f5_prep.prepare_x(rows or self.rows(), self.groups, self.engine, self.vocab, META_X)
+
+    def test_m_reference_pareto_first_and_captured_per_provider(self):
+        self.add_kind("pA", "both")
+        self.add_kind("pB", "pareto")
+        self.add_kind("pC", "coreweave")
+        self.add_kind("pE", "none")
+        # pD: BUG against both at different tokens: pareto 'ab' leaves the engine's 'ac' at token 1, coreweave's 'xb'
+        # at token 0: pareto's divergence is used
+        self.add("pD", [ref([0, 1, USER], PARETO), ref([5, 1, USER], COREWEAVE)], [0, 2, USER])
+        items, force = self.prep()
+        got = {i["prompt_id"]: (i["reference"], i["both_bug"], i["p"], i["captured"]) for i in items}
+        self.assertEqual(got, {"pA": ("pareto", True, 0, {"0": PARETO}),
+                               "pB": ("pareto", False, 0, {"0": PARETO}),
+                               "pC": ("coreweave", False, 0, {"0": COREWEAVE}),
+                               "pD": ("pareto", True, 1, {"1": PARETO})})
+        self.assertEqual([f["prefix"] for f in force], [[], [], [], [0]])
+        d = next(i for i in items if i["prompt_id"] == "pD")
+        self.assertEqual((d["refs"], d["prefix_is_engine"], d["engine_token"]),
+                         ({"pareto": "BUG", "coreweave": "BUG"}, True, 2))
+
+    def test_a_window_survives_only_from_the_references_own_captures(self):
+        # all 6 say 'ab', the near-tie window for 'c' came from pareto:0: the engine's 'ac' is NEAR_TIE against
+        # pareto and BUG against coreweave (margin unknown): in M, reference coreweave, not both
+        near = [[-0.01, [[0, -0.01]]], [-0.5, [[1, -0.5], [2, -0.8]]]]
+        self.add("pW", [ref([0, 1, USER], PARETO + COREWEAVE, lp=near)], [0, 2, USER])
+        items, _ = self.prep()
+        self.assertEqual([(i["reference"], i["both_bug"], i["refs"]) for i in items],
+                         [("coreweave", False, {"pareto": "NEAR_TIE", "coreweave": "BUG"})])
+        self.assertEqual((items[0]["provider_margin"], items[0]["margin_kind"]), (None, "none"))
+
+    def test_rows_that_disagree_with_compare_are_refused(self):
+        self.add_kind("pA", "both")
+        self.add_kind("pB", "pareto")
+        rows = self.rows()
+        bad = [dict(rows[0], refs={"pareto": "BUG", "coreweave": "SEEN"}), rows[1]]
+        with self.assertRaises(ValueError):
+            self.prep(bad)
+        with self.assertRaises(ValueError):
+            self.prep([dict(rows[0], status="MATCH"), rows[1]])
+        with self.assertRaises(ValueError):
+            self.prep([dict(rows[0], refs={"pareto": "BUG"}), rows[1]])  # one provider's status missing
+
+    def probe(self, pid, pick, digest=None):
+        return line(pid, [pick], [digest or f"x{pid}"], forced=0, picks=[pick])
+
+    def table(self, kinds: dict, up_hit: set, plc_hit: set, ab_hit=frozenset(), edit=None):
+        """Items of the given kinds (all at p = 0, captured token 0, the engine's pick 5); each form picks 0
+        (captured) on its hit set, else 5. The absorbed form reproduces the engine's digest unless it hits."""
+        for pid, kind in kinds.items():
+            self.add_kind(pid, kind)
+        items, _ = self.prep()
+        if edit:
+            edit(items)
+        forms = {"ab": [self.probe(p, 0 if p in ab_hit else 5, None if p in ab_hit else f"d{p}0") for p in kinds],
+                 "up": [self.probe(p, 0 if p in up_hit else 5) for p in kinds],
+                 "plc": [self.probe(p, 0 if p in plc_hit else 5) for p in kinds]}
+        paths = []
+        for name, lines in forms.items():
+            path = self.d / f"{name}.jsonl"
+            path.write_text("".join(json.dumps(o) + "\n" for o in lines))
+            paths.append(str(path))
+        (self.d / "items.json").write_text(json.dumps(items))
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = f5_table.main(["--placebo", str(self.d / "items.json")] + paths)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_sign_test_edges(self):
+        self.assertAlmostEqual(f5_table.sign_p(6, 9)[0], 0.849121, places=5)  # the first look's numbers
+        self.assertEqual(f5_table.sign_p(6, 9)[1], False)
+        self.assertEqual(f5_table.sign_p(0, 30), (1.0, False))  # K v P on the first look: never a fail of b
+        self.assertEqual(f5_table.sign_p(0, 0), (1.0, False))
+        self.assertEqual(f5_table.sign_p(7, 0), (1 / 128, True))
+        self.assertEqual(f5_table.sign_p(6, 0), (1 / 64, False))
+        self.assertEqual(f5_table.sign_p(10, 1)[1], True)  # 12 / 2048
+        self.assertEqual(f5_table.sign_p(10, 2)[1], False)  # 79 / 4096 = 0.0193
+
+    def test_upstream_beats_placebo_on_m_fails(self):
+        kinds = {f"p{i}": "pareto" for i in range(7)}
+        code, out, _ = self.table(kinds, up_hit=set(kinds), plc_hit=set())
+        self.assertEqual(code, 1)
+        self.assertIn("M (BUG against at least one reference): 7 items; captured token: upstream N = 7, absorbed "
+                      "K = 0, placebo P = 0", out)
+        self.assertIn("upstream v placebo: b = 7, c = 0, one-sided p = 0.007812: FAIL (p < 0.01)", out)
+        self.assertIn("the items BUG against both: 0 items", out)
+        self.assertIn("f5x FAILS", out)
+
+    def test_both_bug_set_fails_on_its_own(self):
+        # both-BUG items: upstream 7, placebo 0 (p = 1/128); M adds 3 pareto-only items where only the placebo
+        # gets the captured token: b 7, c 3 on M, p = 0.17, a pass there; the both-BUG test still fails
+        kinds = {**{f"b{i}": "both" for i in range(7)}, **{f"o{i}": "pareto" for i in range(3)}}
+        both = {f"b{i}" for i in range(7)}
+        code, out, _ = self.table(kinds, up_hit=both, plc_hit={f"o{i}" for i in range(3)})
+        self.assertIn("upstream v placebo: b = 7, c = 3, one-sided p = 0.1719: pass", out)
+        self.assertIn("the items BUG against both: 7 items", out)
+        self.assertIn("b = 7, c = 0, one-sided p = 0.007812: FAIL", out)
+        self.assertEqual(code, 1)
+
+    def test_placebo_sized_gap_passes_and_k_v_p_is_only_reported(self):
+        # upstream 6, placebo 9 of 12 (the first look's b 6, c 9 shape); absorbed never captured: K v P b 0, c 9
+        kinds = {f"p{i}": "both" for i in range(15)}
+        code, out, _ = self.table(kinds, up_hit={f"p{i}" for i in range(6)}, plc_hit={f"p{i}" for i in range(6, 15)})
+        self.assertEqual(code, 0, out)
+        self.assertIn("b = 6, c = 9, one-sided p = 0.8491: pass", out)
+        self.assertIn("reported beside only: absorbed v placebo b = 0, c = 9", out)
+        self.assertIn("f5x passes", out)
+        self.assertIn("reproduces the rung f run's digests (prefix = the engine's own ids): 15 of 15", out)
+
+    def test_missing_line_and_digest_gate(self):
+        kinds = {"p0": "both", "p1": "pareto"}
+        code, out, err = self.table(kinds, set(), set(), edit=lambda items: items.append(
+            dict(items[0], prompt_id="p9")))  # an item with no probe line in any form
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("p9 low: no absorbed probe line", err)
+        self.groups, self.engine = {}, {}
+        code, out, err = self.table(kinds, set(), set(), ab_hit={"p0"})  # absorbed picks 0, not the run's token 5
+        self.assertEqual(code, 3)
+        self.assertIn("means nothing", err)
+
+    def test_v1_call_unchanged(self):
+        self.assertEqual(f5_table.main(["a", "b"]), 2)
+        self.assertEqual(f5_table.main(["--placebo", "a", "b", "c"]), 2)
+
+
 if __name__ == "__main__":
     unittest.main()
