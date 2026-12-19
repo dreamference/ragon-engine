@@ -158,7 +158,7 @@ if(RAGON_BACKEND STREQUAL "hip")
     endforeach()
     add_executable(ragon-prefix-kv-tests tests/prefix_kv_tests.cpp)
     target_link_libraries(ragon-prefix-kv-tests PRIVATE ragon_core)
-    foreach(t draft_guard pairing session_slots floor idle_trim drafter_routes checkpoint_plan)
+    foreach(t draft_guard pairing session_slots floor idle_trim graph_cap drafter_routes checkpoint_plan)
       string(REPLACE "_" "-" exe "ragon-${t}-tests")
       add_executable(${exe} tests/${t}_tests.cpp)
       target_include_directories(${exe} PRIVATE src)
@@ -230,6 +230,9 @@ add_test(NAME floor COMMAND ragon-floor-tests)
 add_executable(ragon-idle-trim-tests tests/idle_trim_tests.cpp)  # host only: the heap's idle trim
 target_include_directories(ragon-idle-trim-tests PRIVATE src)
 add_test(NAME idle_trim COMMAND ragon-idle-trim-tests)
+add_executable(ragon-graph-cap-tests tests/graph_cap_tests.cpp)  # host only: the bound on the step graphs
+target_include_directories(ragon-graph-cap-tests PRIVATE src)
+add_test(NAME graph_cap COMMAND ragon-graph-cap-tests)
 add_executable(ragon-arrival-tests tests/arrival_tests.cpp)  # host only: arrivals read together
 target_include_directories(ragon-arrival-tests PRIVATE src)
 add_test(NAME arrival COMMAND ragon-arrival-tests)

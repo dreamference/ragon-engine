@@ -604,12 +604,22 @@ void Engine::set_step_graphs(bool on) {
 void Engine::clear_graphs() {
   if (commit_stream_) gpu::stream_sync(commit_stream_);  // a replay may still run there
   for (Session& s : sessions_) clear_session_graphs(s);
-  for (auto& [order, bg] : batch_graphs_) {
-    if (bg.draft) gpu::graph_exec_destroy(bg.draft);
-    for (auto& [k, g] : bg.draft_sparse) gpu::graph_exec_destroy(g);
-    for (auto& [k, g] : bg.verify) gpu::graph_exec_destroy(g);
-  }
-  batch_graphs_.clear();
+  batch_graphs_.clear([this](BatchGraphs& bg) { destroy_batch_graphs(bg); });
+}
+
+void Engine::destroy_batch_graphs(BatchGraphs& bg) {
+  if (bg.draft) gpu::graph_exec_destroy(bg.draft);
+  bg.draft = nullptr;
+  for (auto& [k, g] : bg.draft_sparse) gpu::graph_exec_destroy(g);
+  bg.draft_sparse.clear();
+  for (auto& [k, g] : bg.verify) gpu::graph_exec_destroy(g);
+  bg.verify.clear();
+}
+
+// Before a graph is destroyed to make room: a replay may still be queued or running on either stream.
+void Engine::sync_before_graph_evict() {
+  if (commit_stream_) gpu::stream_sync(commit_stream_);
+  gpu::stream_sync(stream_);
 }
 
 void Engine::clear_session_graphs(Session& s) {
@@ -1131,7 +1141,8 @@ void Engine::commit_state_launch(int row0, int n, gpu::Stream st) {
 void Engine::commit_state_async(int row0, int n, bool graph) {
   // Every replay queues on commit_stream_, so a batch's sequences replay in order and commit_done_ (recorded after
   // the last) covers them all.
-  if (graph) run_graph(s_->state_commit_graphs[{row0, n}], "commit state", [&] { commit_state_launch(row0, n, commit_stream_); },
+  if (graph) run_graph(core::slot_in_capped(s_->state_commit_graphs, std::make_pair(row0, n), core::kStateCommitPerSession,
+                                  [&](gpu::GraphExec& old) { sync_before_graph_evict(); gpu::graph_exec_destroy(old); }), "commit state", [&] { commit_state_launch(row0, n, commit_stream_); },
                        commit_stream_);
   else commit_state_launch(row0, n, commit_stream_);
   check(gpu::event_record(commit_done_, commit_stream_), "commit event");
@@ -1718,7 +1729,20 @@ void Engine::speculate_batch(std::span<SeqStep> seqs) {
   // for a comparison.
   static const bool keep_trees = env_flag("RAGON_CASCADE_TREES"), graph_verify = env_flag("RAGON_CASCADE_GRAPH");
   const bool cascade = cascade_batch(plans), trees = !cascade || keep_trees || n <= kCascadeTreesUpTo;
-  BatchGraphs* bg = graph ? &batch_graphs_[order] : nullptr;
+  static const size_t order_cap = [] {
+    const char* e = std::getenv("RAGON_BATCH_GRAPH_ORDERS");
+    return e && *e ? static_cast<size_t>(std::strtoul(e, nullptr, 10)) : core::kBatchGraphOrders;
+  }();
+  batch_graphs_.set_cap(order_cap);
+  BatchGraphs* bg = nullptr;
+  if (graph) {
+    bool evicting = false;
+    bg = &batch_graphs_.touch(order, [&](BatchGraphs& old) {
+      if (!evicting) sync_before_graph_evict();
+      evicting = true;
+      destroy_batch_graphs(old);
+    });
+  }
   if (graph) {  // the positions every graph of this step reads
     for (int i = 0; i < n; ++i) pin_->seq_pos[i] = plans[i].s->pos;
     check(gpu::memcpy_async(pos_dev_, pin_->seq_pos, n * sizeof(int), gpu::kH2D, stream_), "positions");
@@ -1748,7 +1772,7 @@ void Engine::speculate_batch(std::span<SeqStep> seqs) {
       sparse |= si ? 1u << i : 0u;
     }
     if (graph)
-      run_graph(sparse ? bg->draft_sparse[sparse] : bg->draft, "draft", [&] { draft_batch_launch(drafting, B, sparse); });
+      run_graph(sparse ? core::slot_in_capped(bg->draft_sparse, sparse, core::kDraftSparsePerOrder, [&](gpu::GraphExec& g) { sync_before_graph_evict(); gpu::graph_exec_destroy(g); }) : bg->draft, "draft", [&] { draft_batch_launch(drafting, B, sparse); });
     else
       draft_batch_launch(drafting, B, sparse);
     for (int i = 0; i < nd; ++i) {
@@ -1859,7 +1883,7 @@ void Engine::speculate_batch(std::span<SeqStep> seqs) {
   if (graph && !(cascade && !any_tree && !graph_verify)) {
     std::vector<int> ks(n);  // each sequence's top K, and whether it is a tree (a full one: its rows are fixed)
     for (int i = 0; i < n; ++i) ks[i] = 2 * plans[i].K + (plans[i].tree ? 1 : 0) + (plans[i].masked ? 256 : 0);
-    run_graph(bg->verify[ks], "verify", [&] { verify_batch_launch(plans, V); });
+    run_graph(core::slot_in_capped(bg->verify, ks, core::kVerifyGraphsPerOrder, [&](gpu::GraphExec& g) { sync_before_graph_evict(); gpu::graph_exec_destroy(g); }), "verify", [&] { verify_batch_launch(plans, V); });
   } else {
     verify_batch_launch(plans, V);
   }
@@ -1948,7 +1972,8 @@ void Engine::speculate_batch(std::span<SeqStep> seqs) {
         if (s_->commit_graphs.size() < count) s_->commit_graphs.resize(count, nullptr);
         g = &s_->commit_graphs[k];
       } else {
-        g = &s_->batch_commit_graphs[{i, sp.row0, k}];
+        g = &core::slot_in_capped(s_->batch_commit_graphs, std::make_tuple(i, sp.row0, k), core::kBatchCommitPerSession,
+                                    [&](gpu::GraphExec& old) { sync_before_graph_evict(); gpu::graph_exec_destroy(old); });
       }
       dpos_slot_ = i;
       try {

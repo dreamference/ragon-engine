@@ -33,6 +33,7 @@
 #include "core/checkpoint_plan.hpp"
 #include "core/constraint.hpp"
 #include "core/draft_guard.hpp"
+#include "core/graph_cap.hpp"
 #include "core/drafter.hpp"
 #include "core/kernels.cuh"
 #include "core/kv_pool.hpp"
@@ -913,7 +914,9 @@ class Engine {
     std::map<unsigned, gpu::GraphExec> draft_sparse;  // with the sparse head, by which sequences take it (BACKLOG 19)
     std::map<std::vector<int>, gpu::GraphExec> verify;
   };
-  std::map<std::vector<int>, BatchGraphs> batch_graphs_;
+  // Bounded (core/graph_cap.hpp): every instantiated graph holds host memory in the HIP runtime, and the orders are
+  // combinations that keep appearing; the least recently used order is destroyed at the cap (RAGON_BATCH_GRAPH_ORDERS, 0 = no cap).
+  core::GraphLru<std::vector<int>, BatchGraphs> batch_graphs_;
 
   // CUDA graphs of the step (M3). The variable part of a step is the accepted count, which only the commit
   // depends on, so there is one commit graph per count; the draft and verify graphs have fixed shapes
@@ -935,6 +938,8 @@ class Engine {
   // state pointers into their kernels' arguments.
   // Runs `body` as the graph in `slot` (captured on first use), or eagerly when graphs are off. A failed
   // capture turns graphs off for the engine's lifetime, says why, and runs `body` eagerly.
+  void destroy_batch_graphs(BatchGraphs& bg);
+  void sync_before_graph_evict();
   void run_graph(gpu::GraphExec& slot, const char* what, const std::function<void()>& body,
                  gpu::Stream st = nullptr);  // st: the stream to capture and launch on (stream_ by default)
   gpu::GraphExec capture(const std::function<void()>& body, gpu::Stream st);
