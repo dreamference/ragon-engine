@@ -331,6 +331,61 @@ BUG" cannot be the bar):
   captured token more often than the absorbed form, fails the rung. compare.py computes f2-f4
   (`--leave-one-out`), added with its TRUNCATED fix before the first run.
 
+**Rung f pass rule, version 2** (owner ruling 12-19 22:11Z, written after the first look; frozen 2026-12-19 about
+22:30Z before the confirmatory run; the text above is version 1, kept as it was). The rulings: (1) the noise floor is
+judged across providers; the engine fails f5 only if it disagrees clearly more than the one-ulp placebo (one-sided
+sign test, p < 0.01); the search for the fault continues beside it. (2) The confirmatory run is on 12-20.
+- Disclosure: written AFTER the first look (12-19 00:49-01:20Z answers, f5 count 14:23Z, forms counts 18:35Z). On
+  that data f5 v2 reads upstream 36 v PLACEBO 39 (b 6, c 9, p 0.85), on version 1's M (65 items); version 2's M will
+  differ. f3 and f4 had not been computed under version 2 when it was written, and f3x/f4x/f5x are not computed on
+  engine answers before the rule's text is frozen. The engine is deterministic: the confirmatory answers are expected
+  to equal the first look's, so the f3x/f4x outcome is already fixed by data in hand, unknown only because it is not
+  computed. Every part not named below is unchanged from version 1 (items, captures, budget, compare.py's per-item
+  rule, near-tie bound, pinned provider, f1, the f5 listing duty).
+- f2x (floor, on the reference alone, written to `tests/glm53/ref/NOISE-v2.md` before the engine's confirmatory run):
+  each of the 6 captures in turn is held out and judged with compare.py's rule against ONLY the OTHER provider's 3
+  captures (a Pareto capture against the 3 CoreWeave captures, and the reverse; the logprob window kept only if it
+  came from one of those 3). F0x = BUG items averaged over the 6 roles; D0x(item) = the median over the 6 roles of
+  the held-out capture's agreement length. NOISE-v2.md measured F0x = 66.83, so the f3x bound is 79.51.
+- f3x: the engine is judged against each provider's 3 captures (2 references: Pareto-3, CoreWeave-3), so it sees
+  exactly as many captures, all from one provider, as a held-out capture does. Fex = BUG items averaged over the 2
+  references. Pass when Fex <= F0x + 2.33 * sqrt(F0x * (1 - F0x / 120)).
+- f4x: De(item) = the mean of the engine's agreement lengths against the 2 references (= the median over 6 roles
+  where each reference counts 3 times). Over the n items with De != D0x, the count with De < D0x must be at most
+  n / 2 + 1.163 * sqrt(n).
+- f5x: M = every item that is BUG against at least one of the 2 references of f3x on the confirmatory run.
+  Divergence, prefix, p (p = 0 included) and "captured token" as in the f5 counting rule, with "the reference" = the
+  provider reference where it is BUG (Pareto first when both). The probe (`ragon-glm53-pair --force`) runs each item
+  in three forms: absorbed (K), upstream BF16 scores (N), and PLACEBO = the absorbed engine with one BF16 ulp added at
+  one embedding column (the 12-19 placebo, binary pair-plc, kept). b = items where the upstream pick is a captured
+  token and the placebo's is not; c = the reverse. f5x FAILS (change 2 is revisited before rung f is called passed)
+  iff the one-sided p = P(Bin(b + c, 1/2) >= b) < 0.01. The same test over the items BUG against both references
+  alone also fails it at p < 0.01. Reported beside and never offsetting: N, K, P, and the K v P count. Where the
+  prefix is the engine's own ids, the absorbed probe must reproduce the run's digests, else the count means nothing
+  (unchanged).
+- Why f5x compares the UPSTREAM form (not the shipped absorbed engine) with the placebo: f5 exists to ask whether
+  change 2 (absorbed MLA scores) costs the engine the providers' tokens; the upstream form is the alternative, the
+  placebo is the same engine nudged by one ulp, so "upstream beats placebo at p < 0.01" means change 2 costs more
+  than rounding chaos does. The literal engine-v-placebo count (K v P) cannot be the test: M is selected where the
+  engine's own pick lost to a capture, so K is near 0 by construction (first look: K 9 v P 39, b 0, c 30), a fail for
+  any engine; K v P is reported beside only.
+- Pinned provider inside a one-provider reference: compare() runs with pinned = that reference's own provider (so
+  MATCH v SEEN refers to it). A logprob window survives only if it came from one of the reference's 3 captures;
+  without one the margin is unknown and a divergence is BUG, as in version 1 (fail closed, for the floor and the
+  engine alike).
+- Binaries: absorbed = eng/advisor-seq d5a6900 (first-look f5 binary pair-abs sha256 cdbd9304..., deleted; rebuilt
+  from d5a6900), upstream = d5a6900 + the measurement-only patch a8372e3 (`-DRAGON_F5_BF16_SCORES=ON`; kept outside
+  the repository as a patch file; first-look binary 7d9d3234...), placebo = the first look's pair-plc (kept).
+  Rebuilt binaries need not be byte-identical; the digest gate below decides.
+- Rung f passes on f1, f3x, f4x and f5x on the two-box engine (box 0 + box 1). Every engine BUG is still listed with
+  first divergence, region, margin and suspected cause; none is waved through.
+- Sanity gates (fail closed: no verdict, not a pass): the confirmatory answers' digests reproduce the first look's
+  item by item (binary sha256 recorded), else the difference is reported as a finding before any count; compare.py's
+  version 2 mode reproduces the frozen version 1 numbers (F0 32.17) when run in version 1 mode on the same data.
+- Tools: `compare.py --cross-provider` (f2x without `--engine`; f1, f3x, f4x with it; `--json` rows carry each
+  reference's status), `f5_prep.py --cross-provider` (M and the prefixes from those rows) and
+  `f5_table.py --placebo` (K, N, P, the sign tests on M and on the both-BUG items, K v P beside).
+
 ## 8. Known divergence sources against the rented model (to measure, not assume)
 
 1. **Activation quantisation.** The checkpoint is W4A4 (`input_activations: 4 bit, static global scale`); the
