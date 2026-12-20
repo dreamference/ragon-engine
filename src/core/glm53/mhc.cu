@@ -31,8 +31,11 @@ __device__ float block_sum(float v, float* red) {
 // The pre-mix projection f = (x / rms(x)) . fn^T, the 24 sums split over gridDim.x blocks per row (blockIdx.x takes
 // weights j with j % gridDim.x == blockIdx.x). Every block recomputes the row's norm and every sum keeps the one-block
 // order (thread i adds elements i, i + 256, ... in turn, then the warp butterfly), so the split changes no bit; it
-// exists because one block per row left decode on a single SM: 134 us a call, 48 calls a token on a stage.
+// exists because one block per row left decode on a single SM: 134 us a call, 48 calls a token on a stage. A thread
+// loads kBatch elements before it adds them (in the same order): its 64 loads otherwise wait one after another.
 // parts [M][8][24]: each warp's sum.
+constexpr int kBatch = 8;
+
 __global__ void __launch_bounds__(kThreads) mhc_project_kernel(const gpu::bf16* __restrict__ x,
                                                                const gpu::bf16* __restrict__ fn, int D, float eps,
                                                                float* __restrict__ parts) {
@@ -41,27 +44,36 @@ __global__ void __launch_bounds__(kThreads) mhc_project_kernel(const gpu::bf16* 
   const int t = blockIdx.y, W = kStreams * D, g = blockIdx.x, groups = gridDim.x;
   const gpu::bf16* xr = x + static_cast<size_t>(t) * W;
   float ss = 0.f;
-  for (int i = threadIdx.x; i < W; i += kThreads) {
-    const float v = __bfloat162float(xr[i]);
-    ss += v * v;
+  for (int i0 = threadIdx.x; i0 < W; i0 += kThreads * kBatch) {
+    float xv[kBatch];
+#pragma unroll
+    for (int b = 0; b < kBatch; ++b) xv[b] = i0 + b * kThreads < W ? __bfloat162float(xr[i0 + b * kThreads]) : 0.f;
+#pragma unroll
+    for (int b = 0; b < kBatch; ++b)
+      if (i0 + b * kThreads < W) ss += xv[b] * xv[b];
   }
   const float rinv = rsqrtf(block_sum(ss, red) / static_cast<float>(W) + eps);
-  float acc[kHcWeights];
-#pragma unroll
-  for (int j = 0; j < kHcWeights; ++j) acc[j] = 0.f;
-  for (int i = threadIdx.x; i < W; i += kThreads) {
-    const float v = __bfloat162float(xr[i]) * rinv;
-#pragma unroll
-    for (int j = 0; j < kHcWeights; ++j)
-      if (j % groups == g) acc[j] += v * __bfloat162float(fn[static_cast<size_t>(j) * W + i]);
-  }
   float* pr = parts + (static_cast<size_t>(t) * (kThreads / 32) + (threadIdx.x >> 5)) * kHcWeights;
+  for (int j = g; j < kHcWeights; j += groups) {
+    const gpu::bf16* fr = fn + static_cast<size_t>(j) * W;
+    float acc = 0.f;
+    for (int i0 = threadIdx.x; i0 < W; i0 += kThreads * kBatch) {
+      float xv[kBatch], fv[kBatch];
 #pragma unroll
-  for (int j = 0; j < kHcWeights; ++j) {
-    if (j % groups != g) continue;
-    float v = acc[j];
-    for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-    if ((threadIdx.x & 31) == 0) pr[j] = v;
+      for (int b = 0; b < kBatch; ++b) {
+        const bool in = i0 + b * kThreads < W;
+        xv[b] = in ? __bfloat162float(xr[i0 + b * kThreads]) : 0.f;
+        fv[b] = in ? __bfloat162float(fr[i0 + b * kThreads]) : 0.f;
+      }
+#pragma unroll
+      for (int b = 0; b < kBatch; ++b) {
+        if (i0 + b * kThreads >= W) break;
+        const float v = xv[b] * rinv;
+        acc += v * fv[b];
+      }
+    }
+    for (int o = 16; o; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+    if ((threadIdx.x & 31) == 0) pr[j] = acc;
   }
 }
 
