@@ -218,6 +218,32 @@ class F5CrossTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.prep([dict(rows[0], refs={"pareto": "BUG"}), rows[1]])  # one provider's status missing
 
+    def test_the_floors_rows_and_an_empty_file_are_refused(self):
+        # the floor's --json rows carry D0x only: no BUG anywhere, so without the shape check M = 0 and f5x passes
+        self.add_kind("pA", "both")
+        self.add_kind("pE", "none")
+        floor = [{"prompt_id": pid, "effort": "low", "D0x": 6.0} for pid in ("pA", "pE")]
+        with self.assertRaises(ValueError):
+            self.prep(floor)
+        with self.assertRaises(ValueError):
+            f5_prep.prepare_x([], self.groups, self.engine, self.vocab, META_X)
+
+    def test_version_1_rows_and_rows_short_of_the_reference_are_refused(self):
+        # version 1's leave-one-out rows: a status and 6 subsets, no per-provider statuses, BUG or not
+        self.add_kind("pA", "both")
+        self.add_kind("pE", "none")
+        for st in ("BUG", "MATCH"):
+            loo = [{"prompt_id": pid, "effort": "low", "D0": 9.0, "status": st, "De": 9.0, "subsets": [st] * 6}
+                   for pid in ("pA", "pE")]
+            with self.assertRaises(ValueError):
+                self.prep(loo)
+        rows = self.rows()
+        self.assertEqual(len(self.prep(rows)[0]), 1)
+        with self.assertRaises(ValueError):
+            self.prep(rows[:1])  # one item of the reference has no row
+        with self.assertRaises(ValueError):
+            self.prep(rows + rows[:1])  # a second row for one item
+
     def probe(self, pid, pick, digest=None):
         return line(pid, [pick], [digest or f"x{pid}"], forced=0, picks=[pick])
 

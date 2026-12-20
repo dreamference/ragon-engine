@@ -116,18 +116,30 @@ def item_at(key, e: list[int], eo: dict, used: list[dict], r: dict, vocab, base:
 
 def prepare_x(rows: list[dict], groups: dict, engine_lines: dict, vocab, meta: dict) -> tuple[list[dict], list[dict]]:
     """Rule version 2: items.json's records and force.jsonl's lines for every item BUG against at least one provider's
-    reference, in CROSS_JSONL's order; a ValueError when a row disagrees with compare() on the answers."""
+    reference, in CROSS_JSONL's order; a ValueError when a row disagrees with compare() on the answers.
+
+    Fail closed on the rows' shape: every row, BUG or not, carries the status over all captures and exactly one status
+    per provider, and the rows cover every item of the reference once (120 in the rented one). Another tool's rows
+    (the floor's D0x-only rows, version 1's leave-one-out rows) would otherwise give M = 0 and a passing f5x."""
     t, eos, pinned = float(meta.get("near_tie", 0.0)), set(meta.get("eos_ids", [])), meta.get("pinned", "pareto")
     provs = C.providers(C.capture_tags(groups), meta)
-    items, force = [], []
+    if not rows:
+        raise ValueError("no rows: CROSS_JSONL is empty")
+    items, force, seen = [], [], set()
     for row in rows:
-        key = (row["prompt_id"], row["effort"])
-        st = row.get("refs") or {}
+        key = (row.get("prompt_id"), row.get("effort"))
+        st = row.get("refs")
+        if (not isinstance(st, dict) or sorted(st) != sorted(provs)
+                or not all(isinstance(s, str) and s for s in [row.get("status"), *st.values()])):
+            raise ValueError(f"{key[0]} {key[1]}: not a row of compare.py --cross-provider --engine --json (the "
+                             f"status over all captures and one status per provider {provs})")
+        if key not in groups or key in seen:
+            raise ValueError(f"{key[0]} {key[1]}: not an item of the references, or a second row for it")
+        seen.add(key)
         if "BUG" not in st.values():
             continue
-        if sorted(st) != sorted(provs) or key not in groups or key not in engine_lines:
-            raise ValueError(f"{key[0]} {key[1]}: not in the references or the answers, or not one status per "
-                             f"provider {provs}")
+        if key not in engine_lines:
+            raise ValueError(f"{key[0]} {key[1]}: BUG in the rows but not in the answers")
         eo = engine_lines[key]
         e = [int(x) for x in eo["ids"]]
         refs = groups[key]
@@ -150,6 +162,8 @@ def prepare_x(rows: list[dict], groups: dict, engine_lines: dict, vocab, meta: d
         items.append(item)
         if f is not None:
             force.append(f)
+    if len(seen) != len(groups):
+        raise ValueError(f"the rows cover {len(seen)} of the references' {len(groups)} items")
     return items, force
 
 
