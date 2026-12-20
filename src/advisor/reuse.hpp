@@ -1,0 +1,75 @@
+// Context reuse for the advisor pair: a stage keeps the state of prompt prefixes it has computed, so a later prompt
+// that starts with one of them runs only its suffix. Engine layer, host only: the device side sits behind StageModel's
+// reuse_* calls (advisor/pair.hpp), so the rules are tested without a GPU (tests/pair_tests.cpp).
+//
+// The store is the node's prefix KV tree (core/prefix_kv.hpp) in buffer mode, keyed by the prompt's token ids: the
+// per-position cache (GLM-5.3's DSA latents and indexer keys) in buffers, the recurrent state (KDA states, conv
+// windows, DSA tails) at node ends. A state is the costly part (about 81 MB on stage 0, 72 MB on stage 1, against
+// 15.7 MB of per-position cache per 2,048 tokens), so states are taken on a fixed grid only: every kStride tokens of
+// a prefill. A grid point is a chunk boundary of every prefill (the stride is a multiple of the chunk), so a resumed
+// prompt runs exactly the chunks an uncached run of it runs from there: the tokens are the same, bit for bit.
+//
+// Both stages of a pair hold one each, filled by the same rule from the same tokens; stage 0 names the grid points
+// it can resume a prompt from in its OPEN, stage 1 resumes from the largest one it also holds and answers it, and
+// stage 0 resumes from that one (or from 0): a box that evicted or restarted costs a recomputation, never a wrong
+// answer. The memory is one region of budget bytes taken when the stage loads (it never grows while serving);
+// least recently used prefixes are evicted to make room.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+#include "core/prefix_kv.hpp"
+
+namespace ragon::advisor {
+
+class StageModel;
+
+class PrefixReuse {
+ public:
+  // Tokens between two state snapshots: a resume loses at most this many tokens of the shared prefix (about 16 s of
+  // prefill at 129 tokens a second); halving it doubles the state bytes per cached token (81 MB per point on stage 0).
+  static constexpr uint32_t kStride = 2048;
+
+  // Takes `budget_bytes` of the stage's memory now (StageModel::reuse_region). `stride` must be a multiple of the
+  // stage's chunk (max_rows) and of its reuse_align(); throws std::invalid_argument otherwise.
+  PrefixReuse(StageModel& stage, size_t budget_bytes, uint32_t stride = kStride);
+  ~PrefixReuse();
+  PrefixReuse(const PrefixReuse&) = delete;
+  PrefixReuse& operator=(const PrefixReuse&) = delete;
+
+  uint32_t stride() const { return stride_; }
+  // A new conversation: what it uses or stores from now on is spared by the evictions of later inserts until a newer
+  // conversation begins.
+  void begin();
+  // The grid points this stage can resume `prompt` from, largest first, each below prompt.size() (the prompt's last
+  // token always runs: its row gives the first pick).
+  std::vector<uint32_t> have(const std::vector<uint32_t>& prompt) const;
+  // Puts the state after prompt[0, at) into `session` (just opened, at position 0) and returns true; false, with the
+  // session untouched, if this stage does not hold it.
+  bool restore(uint32_t session, const std::vector<uint32_t>& prompt, uint32_t at);
+  // After a run of `session` that ended at position `end`: a grid point within the prompt is stored (its cache from
+  // the last stored point on, and its state), evicting older prefixes when the budget is full.
+  void after_run(uint32_t session, const std::vector<uint32_t>& prompt, uint64_t end);
+
+  size_t budget() const { return tree_->budget(); }
+  size_t bytes() const { return tree_->bytes(); }     // held by the store: never above budget()
+  size_t region_in_use() const;                         // the region's bytes in use: never above budget()
+  uint64_t restores() const { return restores_; }
+  uint64_t restored_tokens() const { return restored_tokens_; }
+  int states() const { return tree_->states(); }
+
+ private:
+  StageModel& stage_;
+  uint32_t stride_;
+  uint8_t* region_ = nullptr;
+  std::unique_ptr<ArenaAlloc> arena_;
+  std::unique_ptr<PrefixKvTree> tree_;
+  uint32_t session_ = 0;  // the session the tree's store op copies from
+  uint64_t epoch_ = 0;
+  uint64_t restores_ = 0, restored_tokens_ = 0;
+};
+
+}  // namespace ragon::advisor

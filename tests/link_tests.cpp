@@ -286,6 +286,25 @@ void test_checker() {
     expect(!c.check(frame(Kind::Token, q++, 9, 0, 1)).empty(), "checker: another kind inside a message is caught");
   }
   {
+    // OPEN with RESUME at 8: the first chunk starts anywhere in [0, 8], the chunks after it continue as always.
+    for (uint64_t start : {0ull, 4ull, 8ull, 9ull}) {
+      Checker c = fresh();
+      uint32_t q = 1;
+      c.check(frame(Kind::Open, q++, 9, 8, 0, flag::kResume));
+      const bool ok = c.check(frame(Kind::Rows, q++, 9, start, 4)).empty();
+      expect(ok == (start <= 8), "checker: after an OPEN resuming at most at 8, a first chunk at " +
+                                     std::to_string(start) + (ok ? " passed" : " failed"));
+      if (ok) {
+        expect(!c.check(frame(Kind::Rows, q++, 9, start, 4)).empty(),
+               "checker: after the resumed first chunk the next must continue at its end");
+      }
+    }
+    Checker c = fresh();
+    uint32_t q = 1;
+    c.check(frame(Kind::Open, q++, 9, 8));
+    expect(!c.check(frame(Kind::Rows, q++, 9, 0, 4)).empty(), "checker: without RESUME the first chunk is at the OPEN's step");
+  }
+  {
     // Draft batch [10, 14): the next step may start at 11..14, never at 10 or 15.
     for (uint64_t start : {10ull, 11ull, 14ull, 15ull}) {
       Checker c = fresh();
