@@ -8,12 +8,13 @@ namespace ragon::kernels::glm53 {
 constexpr int kStreams = 4;     // hc_mult
 constexpr int kHcWeights = 24;  // (2 + 4) * 4: pre, post, comb
 constexpr int kSinkhornIters = 20;
+constexpr int kHcParts = 8 * kHcWeights;  // mhc_pre's scratch per row: 8 partial sums of each projection
 
 // Per token: f = rmsnorm_unweighted(x flattened, F32) . fn^T (24 values; fn BF16 [24][4D]); post [M][4] F32,
 // comb [M][4][4] F32 (softmax rows, then Sinkhorn: one column pass, then 19 row+column passes, each sum + 1e-6),
-// collapsed [M][D] = bf16(sum_n pre[n] x[n]) summed in F32. D % 256 == 0.
+// collapsed [M][D] = bf16(sum_n pre[n] x[n]) summed in F32. `parts` is scratch of M * kHcParts floats. D % 256 == 0.
 void mhc_pre(const gpu::bf16* x, const gpu::bf16* fn, const float* base, const float* scale, int M, int D,
-             float eps, float* post, float* comb, gpu::bf16* collapsed, gpu::Stream s);
+             float eps, float* parts, float* post, float* comb, gpu::bf16* collapsed, gpu::Stream s);
 // out[n] = bf16(bf16(bf16(post[n]) y) + bf16(sum_m bf16(comb[m][n]) residual[m])), the mix summed in F32 in stream
 // order. `out` may be `residual` (in place). D % 2 == 0.
 void mhc_post(const gpu::bf16* y, const float* post, const float* comb, const gpu::bf16* residual, gpu::bf16* out,

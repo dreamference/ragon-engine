@@ -28,17 +28,17 @@ __device__ float block_sum(float v, float* red) {
   return t;
 }
 
-__global__ void __launch_bounds__(kThreads) mhc_pre_kernel(const gpu::bf16* __restrict__ x,
-                                                           const gpu::bf16* __restrict__ fn,
-                                                           const float* __restrict__ base,
-                                                           const float* __restrict__ scale, int D, float eps,
-                                                           float* __restrict__ post, float* __restrict__ comb,
-                                                           gpu::bf16* __restrict__ collapsed) {
+// The pre-mix projection f = (x / rms(x)) . fn^T, the 24 sums split over gridDim.x blocks per row (blockIdx.x takes
+// weights j with j % gridDim.x == blockIdx.x). Every block recomputes the row's norm and every sum keeps the one-block
+// order (thread i adds elements i, i + 256, ... in turn, then the warp butterfly), so the split changes no bit; it
+// exists because one block per row left decode on a single SM: 134 us a call, 48 calls a token on a stage.
+// parts [M][8][24]: each warp's sum.
+__global__ void __launch_bounds__(kThreads) mhc_project_kernel(const gpu::bf16* __restrict__ x,
+                                                               const gpu::bf16* __restrict__ fn, int D, float eps,
+                                                               float* __restrict__ parts) {
   pdl_begin();
   __shared__ float red[kThreads / 32];
-  __shared__ float part[kThreads / 32][kHcWeights];
-  __shared__ float pre_s[kStreams];
-  const int t = blockIdx.x, W = kStreams * D;
+  const int t = blockIdx.y, W = kStreams * D, g = blockIdx.x, groups = gridDim.x;
   const gpu::bf16* xr = x + static_cast<size_t>(t) * W;
   float ss = 0.f;
   for (int i = threadIdx.x; i < W; i += kThreads) {
@@ -52,56 +52,74 @@ __global__ void __launch_bounds__(kThreads) mhc_pre_kernel(const gpu::bf16* __re
   for (int i = threadIdx.x; i < W; i += kThreads) {
     const float v = __bfloat162float(xr[i]) * rinv;
 #pragma unroll
-    for (int j = 0; j < kHcWeights; ++j) acc[j] += v * __bfloat162float(fn[static_cast<size_t>(j) * W + i]);
+    for (int j = 0; j < kHcWeights; ++j)
+      if (j % groups == g) acc[j] += v * __bfloat162float(fn[static_cast<size_t>(j) * W + i]);
   }
+  float* pr = parts + (static_cast<size_t>(t) * (kThreads / 32) + (threadIdx.x >> 5)) * kHcWeights;
 #pragma unroll
   for (int j = 0; j < kHcWeights; ++j) {
+    if (j % groups != g) continue;
     float v = acc[j];
     for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5][j] = v;
+    if ((threadIdx.x & 31) == 0) pr[j] = v;
+  }
+}
+
+// One block per row: f[j] = the warps' sums in warp order, then pre, post and comb (lanes 0-15 of warp 0 hold one
+// comb entry each; every row and column sum is taken in index order by each lane, as one thread did), then the
+// collapse.
+__global__ void __launch_bounds__(kThreads) mhc_mix_kernel(const gpu::bf16* __restrict__ x,
+                                                           const float* __restrict__ parts,
+                                                           const float* __restrict__ base,
+                                                           const float* __restrict__ scale, int D,
+                                                           float* __restrict__ post, float* __restrict__ comb,
+                                                           gpu::bf16* __restrict__ collapsed) {
+  pdl_begin();
+  __shared__ float f[kHcWeights];
+  __shared__ float c[kStreams][kStreams];
+  __shared__ float pre_s[kStreams];
+  const int t = blockIdx.x, W = kStreams * D;
+  const gpu::bf16* xr = x + static_cast<size_t>(t) * W;
+  if (threadIdx.x < kHcWeights) {
+    const float* pr = parts + static_cast<size_t>(t) * (kThreads / 32) * kHcWeights;
+    float v = 0.f;
+    for (int w = 0; w < kThreads / 32; ++w) v += pr[w * kHcWeights + threadIdx.x];
+    f[threadIdx.x] = v;
   }
   __syncthreads();
-  if (threadIdx.x == 0) {
-    float f[kHcWeights];
-    for (int j = 0; j < kHcWeights; ++j) {
-      float v = 0.f;
-      for (int w = 0; w < kThreads / 32; ++w) v += part[w][j];
-      f[j] = v;
+  const float hc_eps = 1e-6f;
+  if (threadIdx.x < kStreams) {
+    const int n = threadIdx.x;
+    pre_s[n] = sigm(f[n] * scale[0] + base[n]) + hc_eps;
+    post[t * kStreams + n] = 2.f * sigm(f[kStreams + n] * scale[1] + base[kStreams + n]);
+  }
+  if (threadIdx.x < kStreams * kStreams) {
+    constexpr unsigned kLanes = (1u << (kStreams * kStreams)) - 1;
+    const int m = threadIdx.x / kStreams, n = threadIdx.x % kStreams;
+    float z[kStreams], mx = -INFINITY, sum = 0.f;  // softmax over the last index, then + eps
+    for (int q = 0; q < kStreams; ++q) {
+      const int k = 2 * kStreams + m * kStreams + q;
+      z[q] = f[k] * scale[2] + base[k];
+      mx = fmaxf(mx, z[q]);
     }
-    const float hc_eps = 1e-6f;
-    for (int n = 0; n < kStreams; ++n) {
-      pre_s[n] = sigm(f[n] * scale[0] + base[n]) + hc_eps;
-      post[t * kStreams + n] = 2.f * sigm(f[kStreams + n] * scale[1] + base[kStreams + n]);
-    }
-    float c[kStreams][kStreams];
-    for (int m = 0; m < kStreams; ++m) {  // softmax over the last index, then + eps
-      float z[kStreams], mx = -INFINITY, sum = 0.f;
-      for (int n = 0; n < kStreams; ++n) {
-        const int k = 2 * kStreams + m * kStreams + n;
-        z[n] = f[k] * scale[2] + base[k];
-        mx = fmaxf(mx, z[n]);
-      }
-      for (int n = 0; n < kStreams; ++n) sum += (z[n] = expf(z[n] - mx));
-      for (int n = 0; n < kStreams; ++n) c[m][n] = z[n] / sum + hc_eps;
-    }
-    auto cols = [&] {
-      for (int n = 0; n < kStreams; ++n) {
-        float s = 0.f;
-        for (int m = 0; m < kStreams; ++m) s += c[m][n];
-        for (int m = 0; m < kStreams; ++m) c[m][n] /= s + hc_eps;
-      }
+    for (int q = 0; q < kStreams; ++q) sum += (z[q] = expf(z[q] - mx));
+    float cv = z[n] / sum + hc_eps;
+    c[m][n] = cv;
+    __syncwarp(kLanes);
+    auto pass = [&](bool cols) {
+      float s = 0.f;
+      for (int q = 0; q < kStreams; ++q) s += cols ? c[q][n] : c[m][q];
+      __syncwarp(kLanes);
+      cv /= s + hc_eps;
+      c[m][n] = cv;
+      __syncwarp(kLanes);
     };
-    cols();
+    pass(true);
     for (int it = 0; it < kSinkhornIters - 1; ++it) {
-      for (int m = 0; m < kStreams; ++m) {
-        float s = 0.f;
-        for (int n = 0; n < kStreams; ++n) s += c[m][n];
-        for (int n = 0; n < kStreams; ++n) c[m][n] /= s + hc_eps;
-      }
-      cols();
+      pass(false);
+      pass(true);
     }
-    for (int m = 0; m < kStreams; ++m)
-      for (int n = 0; n < kStreams; ++n) comb[(t * kStreams + m) * kStreams + n] = c[m][n];
+    comb[(t * kStreams + m) * kStreams + n] = cv;
   }
   __syncthreads();
   for (int d = threadIdx.x; d < D; d += kThreads) {
@@ -166,10 +184,18 @@ void need(bool ok, const char* what) {
 }  // namespace
 
 void mhc_pre(const gpu::bf16* x, const gpu::bf16* fn, const float* base, const float* scale, int M, int D,
-             float eps, float* post, float* comb, gpu::bf16* collapsed, gpu::Stream s) {
+             float eps, float* parts, float* post, float* comb, gpu::bf16* collapsed, gpu::Stream s) {
   need(D % kThreads == 0 && M > 0, "mhc_pre: D % 256 == 0, M > 0");
-  launch_kernel("glm53_mhc_pre", mhc_pre_kernel, dim3(M), dim3(kThreads), 0, s, x, fn, base, scale, D, eps, post,
-                comb, collapsed);
+  static_assert(kHcParts == kThreads / 32 * kHcWeights, "parts: one sum per warp and weight");
+  // Blocks per row: the smallest divisor of 24 that gives at least 64 blocks (24 at decode, 1 from 64 rows on), so
+  // the GPU's SMs share the projection and a prefill row's norm is not recomputed 24 times.
+  int groups = 1;
+  while (groups < kHcWeights && M * groups < 64) {
+    do ++groups; while (kHcWeights % groups);
+  }
+  launch_kernel("glm53_mhc_project", mhc_project_kernel, dim3(groups, M), dim3(kThreads), 0, s, x, fn, D, eps, parts);
+  launch_kernel("glm53_mhc_mix", mhc_mix_kernel, dim3(M), dim3(kThreads), 0, s, x, static_cast<const float*>(parts),
+                base, scale, D, post, comb, collapsed);
 }
 
 void mhc_post(const gpu::bf16* y, const float* post, const float* comb, const gpu::bf16* residual, gpu::bf16* out,

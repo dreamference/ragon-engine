@@ -49,7 +49,8 @@ Glm53Model::Glm53Model(const Glm53Weights& w, int max_chunk, int max_context)
   };
   post_ = static_cast<float*>(alloc(M * kStreams * 4));
   comb_ = static_cast<float*>(alloc(M * kStreams * kStreams * 4));
-  scratch_bytes_ += M * (kStreams + kStreams * kStreams) * 4;
+  hc_parts_ = static_cast<float*>(alloc(M * k::kHcParts * 4));
+  scratch_bytes_ += M * (kStreams + kStreams * kStreams + k::kHcParts) * 4;
   col_ = bf(M * D);
   h_ = bf(M * D);
   h2_ = bf(M * D);
@@ -88,7 +89,7 @@ size_t Glm53Model::scratch_plan(const Glm53Config& c, const Glm53Stage& st, int 
   const size_t kda_w = size_t(c.kda_heads) * c.kda_head_dim, attn_w = size_t(c.heads) * c.v_head_dim;
   size_t bf = 5 * M * D + M * std::max(5 * kda_w + 2 * c.kda_head_dim + c.kda_heads, size_t(c.heads) * c.qk_nope_dim) +
               M * std::max(kda_w, attn_w);
-  size_t n = M * (kStreams + kStreams * kStreams) * 4 + k::moe_scratch_bytes(max_chunk);
+  size_t n = M * (kStreams + kStreams * kStreams + k::kHcParts) * 4 + k::moe_scratch_bytes(max_chunk);
   for (int i = st.layer_begin; i < st.layer_end; ++i) {
     if (c.mixer[i] != Glm53Mixer::kDsa) continue;
     const size_t IH = c.index_heads, Id = c.index_head_dim;
@@ -237,11 +238,13 @@ void Glm53Model::layer(int i, gpu::bf16* streams, int M, Glm53Session& ses, gpu:
   const Glm53Config& c = w_.config();
   const int D = c.hidden;
   const Glm53Layer& L = w_.layers().at(i);
-  k::mhc_pre(streams, L.attn_hc.fn, L.attn_hc.base, L.attn_hc.scale, M, D, c.eps, post_, comb_, col_, s);
+  k::mhc_pre(streams, L.attn_hc.fn, L.attn_hc.base, L.attn_hc.scale, M, D, c.eps, hc_parts_, post_, comb_, col_,
+             s);
   k::rmsnorm(col_, L.input_norm, M, D, c.eps, h_, s);
   mixer_from(i, h_, M, ses, s);
   k::mhc_post(y_, post_, comb_, streams, streams, M, D, s);
-  k::mhc_pre(streams, L.ffn_hc.fn, L.ffn_hc.base, L.ffn_hc.scale, M, D, c.eps, post_, comb_, col_, s);
+  k::mhc_pre(streams, L.ffn_hc.fn, L.ffn_hc.base, L.ffn_hc.scale, M, D, c.eps, hc_parts_, post_, comb_, col_,
+             s);
   k::rmsnorm(col_, L.post_norm, M, D, c.eps, h2_, s);
   mlp(L, h2_, M, s);
   k::mhc_post(m_, post_, comb_, streams, streams, M, D, s);
