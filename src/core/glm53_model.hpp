@@ -82,7 +82,7 @@ class Glm53Model {
   int max_chunk_, max_context_;
   size_t scratch_bytes_ = 0;
   std::vector<void*> owned_;
-  float *post_ = nullptr, *comb_ = nullptr;
+  float *post_ = nullptr, *comb_ = nullptr, *hc_parts_ = nullptr;
   gpu::bf16 *col_ = nullptr, *h_ = nullptr, *h2_ = nullptr, *y_ = nullptr, *m_ = nullptr;
   gpu::bf16* proj_ = nullptr;  // the mixer's projections (KDA: q, k, v, f, gate [M][8192] each, then f_a, g_a, b; DSA: q)
   gpu::bf16* o_ = nullptr;     // the mixer's core output [M][16384]
