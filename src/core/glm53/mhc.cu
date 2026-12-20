@@ -28,12 +28,12 @@ __device__ float block_sum(float v, float* red) {
   return t;
 }
 
-// The pre-mix projection f = (x / rms(x)) . fn^T, the 24 sums split over gridDim.x blocks per row (blockIdx.x takes
-// weights j with j % gridDim.x == blockIdx.x). Every block recomputes the row's norm and every sum keeps the one-block
-// order (thread i adds elements i, i + 256, ... in turn, then the warp butterfly), so the split changes no bit; it
-// exists because one block per row left decode on a single SM: 134 us a call, 48 calls a token on a stage. A thread
-// loads kBatch elements before it adds them (in the same order): its 64 loads otherwise wait one after another.
-// parts [M][8][24]: each warp's sum.
+// The pre-mix projection f = (x / rms(x)) . fn^T, the 24 sums split over gridDim.y blocks per row (blockIdx.y takes
+// weights j with j % gridDim.y == blockIdx.y; the row is blockIdx.x, so M may exceed grid.y's 65,535). Every block
+// recomputes the row's norm and every sum keeps the one-block order (thread i adds elements i, i + 256, ... in turn,
+// then the warp butterfly), so the split changes no bit; it exists because one block per row left decode on a single
+// SM: 134 us a call, 48 calls a token on a stage. A thread loads kBatch elements before it adds them (in the same
+// order): its 64 loads otherwise wait one after another. parts [M][8][24]: each warp's sum.
 constexpr int kBatch = 8;
 
 __global__ void __launch_bounds__(kThreads) mhc_project_kernel(const gpu::bf16* __restrict__ x,
@@ -41,7 +41,7 @@ __global__ void __launch_bounds__(kThreads) mhc_project_kernel(const gpu::bf16* 
                                                                float* __restrict__ parts) {
   pdl_begin();
   __shared__ float red[kThreads / 32];
-  const int t = blockIdx.y, W = kStreams * D, g = blockIdx.x, groups = gridDim.x;
+  const int t = blockIdx.x, W = kStreams * D, g = blockIdx.y, groups = gridDim.y;
   const gpu::bf16* xr = x + static_cast<size_t>(t) * W;
   float ss = 0.f;
   for (int i0 = threadIdx.x; i0 < W; i0 += kThreads * kBatch) {
@@ -199,13 +199,14 @@ void mhc_pre(const gpu::bf16* x, const gpu::bf16* fn, const float* base, const f
              float eps, float* parts, float* post, float* comb, gpu::bf16* collapsed, gpu::Stream s) {
   need(D % kThreads == 0 && M > 0, "mhc_pre: D % 256 == 0, M > 0");
   static_assert(kHcParts == kThreads / 32 * kHcWeights, "parts: one sum per warp and weight");
-  // Blocks per row: the smallest divisor of 24 that gives at least 64 blocks (24 at decode, 1 from 64 rows on), so
-  // the GPU's SMs share the projection and a prefill row's norm is not recomputed 24 times.
+  // Blocks per row: the smallest divisor of 24 that brings the launch to 64 blocks, at most 24 a row (24 at decode,
+  // so 1 or 2 rows stay below 64; 1 from 64 rows on): the GPU's SMs share the projection and a prefill row's norm is
+  // not recomputed 24 times. Rows go on grid.x (up to 2^31 - 1), the groups on grid.y.
   int groups = 1;
   while (groups < kHcWeights && M * groups < 64) {
     do ++groups; while (kHcWeights % groups);
   }
-  launch_kernel("glm53_mhc_project", mhc_project_kernel, dim3(groups, M), dim3(kThreads), 0, s, x, fn, D, eps, parts);
+  launch_kernel("glm53_mhc_project", mhc_project_kernel, dim3(M, groups), dim3(kThreads), 0, s, x, fn, D, eps, parts);
   launch_kernel("glm53_mhc_mix", mhc_mix_kernel, dim3(M), dim3(kThreads), 0, s, x, static_cast<const float*>(parts),
                 base, scale, D, post, comb, collapsed);
 }
