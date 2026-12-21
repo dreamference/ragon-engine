@@ -9,6 +9,7 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 
 #include <nlohmann/json.hpp>
 
@@ -107,11 +108,9 @@ void failed_open(const Glm53Config& c) {
 
 // A checkpoint of headers only (a sparse file: the plan reads shapes and dtypes, never the bytes) holding what stage
 // {44..44, head, draft} loads: layer 44 (KDA + MoE, NVFP4 experts), the head, the embedding and the draft layer
-// (DSA + MoE, BF16 experts), at the real config's sizes.
+// (DSA + MoE, BF16 experts), at the real config's sizes; into `dir`, which exists and is empty.
 std::string write_headers(const Glm53Config& c, const std::string& config_dir, const std::string& dir) {
   namespace fs = std::filesystem;
-  fs::remove_all(dir);
-  fs::create_directories(dir);
   nlohmann::json hdr, index;
   size_t off = 0;
   auto add = [&](const std::string& name, const char* dt, std::vector<int64_t> shape) {
@@ -214,35 +213,84 @@ std::string write_headers(const Glm53Config& c, const std::string& config_dir, c
   return dir;
 }
 
+// A directory of this run's own under the temporary directory (mkdtemp: created exclusively, so two runs never share
+// one), removed with everything in it when this goes out of scope, also by an exception; nothing else is touched.
+struct OwnDir {
+  std::string path;
+  OwnDir() {
+    std::string t = (std::filesystem::temp_directory_path() / "glm53_admission_XXXXXX").string();
+    if (!mkdtemp(t.data())) throw std::runtime_error("mkdtemp " + t + " failed");
+    path = t;
+  }
+  ~OwnDir() {
+    std::error_code ec;
+    std::filesystem::remove_all(path, ec);
+  }
+  OwnDir(const OwnDir&) = delete;
+  OwnDir& operator=(const OwnDir&) = delete;
+};
+
 // The load plan counts the three scratch slots the BF16 expert conversion uses, and the stage's plan counts the head's
 // logits on the device and on the host.
 void admission_plan(const Glm53Config& c, const std::string& config_dir) {
   namespace fs = std::filesystem;
-  const std::string dir = (fs::current_path() / "glm53_admission_ckpt").string();
-  write_headers(c, config_dir, dir);
-  const Glm53Stage st = stage(44, 45, true);
-  const Glm53LoadPlan lp = Glm53Weights::plan(dir, c, st);
-  // Slots 0 and 1 hold the largest projection (16 MiB) up to their 64 MiB floor; slot 2 is the amax's 4,096 bytes.
-  check(lp.transient == Uploader::staging_bytes() + 2 * (size_t(64) << 20) + 4096,
-        "the load plan's transient bytes = staging + slots 0, 1 and 2 (" + std::to_string(lp.transient) + ")");
-  const int K = 3, sessions = 0;
-  const size_t held = advisor::Glm53StageModel::plan_bytes(dir, 44, 44, kChunk, kContext, sessions, K);
-  const size_t rest = lp.held + lp.transient + Glm53Model::scratch_plan(c, st, kChunk, kContext) +
-                      size_t(kChunk) * (c.hc_mult * c.hidden * 2 + 4) + size_t(kChunk) * c.hidden * 2;  // rows, hidden
-  const size_t logits = size_t(K + 1) * c.vocab * 4;
-  check(held == rest + 2 * logits, "plan_bytes counts the logits twice, device and host: " + std::to_string(held - rest) +
-                                       " v " + std::to_string(2 * logits));
-  fs::remove_all(dir);
+  std::string used;
+  {
+    const OwnDir own;
+    used = own.path;
+    const std::string dir = write_headers(c, config_dir, own.path);
+    const Glm53Stage st = stage(44, 45, true);
+    const Glm53LoadPlan lp = Glm53Weights::plan(dir, c, st);
+    // Slots 0 and 1 hold the largest projection (16 MiB) up to their 64 MiB floor; slot 2 is the amax's 4,096 bytes.
+    check(lp.transient == Uploader::staging_bytes() + 2 * (size_t(64) << 20) + 4096,
+          "the load plan's transient bytes = staging + slots 0, 1 and 2 (" + std::to_string(lp.transient) + ")");
+    const int K = 3, sessions = 0;
+    const size_t held = advisor::Glm53StageModel::plan_bytes(dir, 44, 44, kChunk, kContext, sessions, K);
+    const size_t rest = lp.held + lp.transient + Glm53Model::scratch_plan(c, st, kChunk, kContext) +
+                        size_t(kChunk) * (c.hc_mult * c.hidden * 2 + 4) +
+                        size_t(kChunk) * c.hidden * 2;  // rows, hidden
+    const size_t logits = size_t(K + 1) * c.vocab * 4;
+    check(held == rest + 2 * logits, "plan_bytes counts the logits twice, device and host: " +
+                                         std::to_string(held - rest) + " v " + std::to_string(2 * logits));
+  }
+  check(!fs::exists(used), "the test's own checkpoint directory is gone after the test (" + used + ")");
+}
+
+// admission_plan touches nothing of the directory it runs in: run from a working directory of this run's own that
+// holds a glm53_admission_ckpt directory (the name the test once wrote to), that directory is left as it was.
+void leaves_working_directory(const Glm53Config& c, const std::string& config_dir) {
+  namespace fs = std::filesystem;
+  const fs::path back = fs::current_path();
+  const OwnDir work;
+  const fs::path other = fs::path(work.path) / "glm53_admission_ckpt";
+  fs::create_directories(other);
+  std::ofstream(other / "keep") << "not the test's";
+  fs::current_path(work.path);
+  try {
+    admission_plan(c, config_dir);
+  } catch (...) {
+    fs::current_path(back);
+    throw;
+  }
+  fs::current_path(back);
+  check(fs::exists(other / "keep"), "a glm53_admission_ckpt directory in the working directory is left as it was");
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
   if (argc != 2) return std::printf("usage: %s CONFIG_DIR\n", argv[0]), 2;
-  const Glm53Config c = Glm53Config::from_file(std::string(argv[1]) + "/config.json");
-  draft_only_scratch(c);
-  failed_open(c);
-  admission_plan(c, argv[1]);
+  // A throw is caught here, so the directories the test made are removed on the way out (no unwinding past main).
+  try {
+    const std::string config_dir = std::filesystem::absolute(argv[1]).string();
+    const Glm53Config c = Glm53Config::from_file(config_dir + "/config.json");
+    draft_only_scratch(c);
+    failed_open(c);
+    leaves_working_directory(c, config_dir);
+  } catch (const std::exception& e) {
+    std::printf("FAILED: %s\n", e.what());
+    return 1;
+  }
   std::printf(failures ? "%d FAILED\n" : "all passed\n", failures);
   return failures != 0;
 }
