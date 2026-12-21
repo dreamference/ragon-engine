@@ -51,6 +51,20 @@ Glm53Weights::Glm53Weights(const Checkpoint& ck, const Glm53Config& cfg, const G
   plan_.transient = Uploader::staging_bytes() + scratch_[0] + scratch_[1];
 }
 
+Glm53Weights::Glm53Weights(const Glm53Config& cfg, const Glm53Stage& stage) : cfg_(cfg), stage_(stage) {
+  for (int i = stage.layer_begin; i < stage.layer_end; ++i) {
+    Glm53Layer L;
+    L.index = i;
+    L.mixer = cfg.mixer[i];
+    L.mlp = cfg.mlp[i];
+    layers_.push_back(L);
+  }
+}
+
+Glm53Weights Glm53Weights::shape_only(const Glm53Config& cfg, const Glm53Stage& stage) {
+  return Glm53Weights(cfg, stage);
+}
+
 Glm53LoadPlan Glm53Weights::plan(const std::string& dir, const Glm53Config& cfg, const Glm53Stage& stage) {
   return Glm53Weights(Checkpoint(dir), cfg, stage, nullptr).plan_;
 }
