@@ -30,7 +30,8 @@ inline constexpr const char* kMeminfo = "/proc/meminfo";
 // Why a stage that plans to hold `planned` bytes must not load with `avail_mb` available; empty when it may. An
 // unreadable MemAvailable (-1) refuses too: the stages run on Linux only, where it always reads.
 inline std::string refuse_load(long avail_mb, size_t planned, long reserve_mb = kStartReserveMb) {
-  const long need_mb = static_cast<long>((planned + (size_t(1) << 20) - 1) >> 20);
+  // Whole MiB rounded up without adding to `planned`: planned + 1 MiB - 1 wraps to 0 in size_t's last MiB.
+  const long need_mb = static_cast<long>((planned >> 20) + ((planned & ((size_t(1) << 20) - 1)) != 0));
   if (avail_mb >= 0 && avail_mb - need_mb >= reserve_mb) return "";
   std::ostringstream o;
   if (avail_mb < 0) {
