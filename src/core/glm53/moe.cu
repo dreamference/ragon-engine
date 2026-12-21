@@ -527,7 +527,11 @@ MoeScratch moe_scratch(void* base, int max_m) {
   return s;
 }
 
-void moe_forward(const gpu::bf16* x, int M, const MoeWeights& w, const MoeScratch& s, gpu::bf16* out, gpu::Stream st) {
+namespace {
+
+template <typename WT>
+void forward(const gpu::bf16* x, int M, const MoeWeightsOf<WT>& w, const MoeScratch& s, gpu::bf16* out,
+             gpu::Stream st) {
   need(M > 0 && M <= kMoeMaxRows && w.experts.width == kExpertWidth, "moe_forward: 1 <= M <= 1024, width 2048");
   const int groups = std::min(kExperts, M * kTopK);
   linear_bf16_f32out(x, M, w.router, kExperts, kMoeHidden, s.logits, st);
@@ -539,6 +543,17 @@ void moe_forward(const gpu::bf16* x, int M, const MoeWeights& w, const MoeScratc
   swiglu_bf16(s.sh_gu, M, kExpertWidth, s.sh_h, st);
   linear_bf16(s.sh_h, M, w.shared_down, kMoeHidden, kExpertWidth, s.sh, st);
   moe_combine(s.y, s.w, s.sh, M, out, st);
+}
+
+}  // namespace
+
+void moe_forward(const gpu::bf16* x, int M, const MoeWeights& w, const MoeScratch& s, gpu::bf16* out, gpu::Stream st) {
+  forward(x, M, w, s, out, st);
+}
+
+void moe_forward(const gpu::bf16* x, int M, const MoeWeightsW8& w, const MoeScratch& s, gpu::bf16* out,
+                 gpu::Stream st) {
+  forward(x, M, w, s, out, st);
 }
 
 void dense_mlp_forward(const gpu::bf16* x, int M, const ExpertSet& set, const MoeScratch& s, gpu::bf16* out,

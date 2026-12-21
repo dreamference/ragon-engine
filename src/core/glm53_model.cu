@@ -152,7 +152,7 @@ size_t Glm53Model::session_plan(const Glm53Config& c, const Glm53Stage& st, int 
 }
 
 void Glm53Model::embed(const int* tokens, int M, gpu::bf16* streams, gpu::Stream s) const {
-  if (!w_.embed()) throw std::logic_error("glm53 model: embed() on a stage without the embedding");
+  if (!w_.embed().q) throw std::logic_error("glm53 model: embed() on a stage without the embedding");
   k::embed_streams(tokens, M, w_.embed(), w_.config().hidden, streams, s);
 }
 
@@ -260,7 +260,7 @@ void Glm53Model::forward(gpu::bf16* streams, int M, Glm53Session& ses, gpu::Stre
 }
 
 void Glm53Model::head(const gpu::bf16* streams, int M, float* logits, gpu::Stream s) {
-  if (!w_.lm_head()) throw std::logic_error("glm53 model: head() on a stage without the head");
+  if (!w_.lm_head().q) throw std::logic_error("glm53 model: head() on a stage without the head");
   const Glm53Config& c = w_.config();
   k::stream_mean(streams, M, c.hidden, col_, s);
   k::rmsnorm(col_, w_.norm(), M, c.hidden, c.eps, h_, s);
