@@ -38,9 +38,21 @@ struct DsaCache {
 // 1e-5), ik [M][128] = wk(x) (LayerNorm with k_norm_w / k_norm_b, eps 1e-6), gate [M][128] = compress_gate(x),
 // ape [4][128]; every group of 4 the append completes is pooled into `pooled`. A prompt in one call, in chunks or
 // one token at a time leaves the same bits.
+// keys (a drafted batch, nullptr otherwise): [M][2][128], each row's normed indexer key and its gate, so the tail can
+// be rebuilt when the batch's later rows are dropped (dsa_rewind_tail).
 void dsa_append(const DsaCache& c, int p, int M, const gpu::bf16* kv, const gpu::bf16* kv_a_norm, const gpu::bf16* ik,
                 const gpu::bf16* k_norm_w, const gpu::bf16* k_norm_b, const gpu::bf16* gate, const gpu::bf16* ape,
-                gpu::Stream s);
+                gpu::Stream s, gpu::bf16* keys = nullptr);
+
+// Bytes of the tail ([2][4][128] BF16) and of one row of dsa_append's `keys`.
+constexpr size_t kDsaTailBytes = size_t(2) * kIndexPool * kIndexKeyDim * 2;
+constexpr size_t kDsaKeyRowBytes = size_t(2) * kIndexKeyDim * 2;
+// Drops the rows after `pos` of a batch appended at [start, end) (start < pos <= end): latents and pooled keys are
+// kept by position (a later append overwrites them; a group is pooled again when it completes again), but the tail
+// holds the unfinished group and the batch may have moved it on. It is rebuilt for positions [pos - pos % 4, pos)
+// from `before` (the tail as it was before the batch, for positions before start) and `keys` (the batch's rows).
+void dsa_rewind_tail(const DsaCache& c, const gpu::bf16* before, const gpu::bf16* keys, int start, int pos,
+                     gpu::Stream s);
 
 // The indexer's selection: the tokens each query attends, sel [M][kDsaMaxAttend], ascending token ids, -1 after the
 // last. For the query at position p + m: the top 512 complete groups by sum_h (wi_h / sqrt(heads)) relu((qi_h . K_g)

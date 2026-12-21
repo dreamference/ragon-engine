@@ -52,7 +52,18 @@ class StageModel {
   // Every other stage: n rows of the previous stage through the stage's layers.
   virtual void run_rows(uint32_t session, const uint8_t* rows, uint32_t n) = 0;
   virtual void read_rows(uint8_t* rows) = 0;  // the last run's rows [n][row_bytes()]
-  virtual Pick pick() = 0;                    // the stage with the head: the last run's last row
+  // The stage with the head: the picks of the last run's last n rows, in order.
+  virtual std::vector<Pick> picks(uint32_t n) = 0;
+  Pick pick() { return picks(1)[0]; }  // the last run's last row
+
+  // Speculation (docs/stage-link.md sections 3 and 5). Drops the conversation's state past `pos`, the rejected drafts
+  // of its last run: last run's start < pos <= the conversation's position.
+  virtual void rewind(uint32_t session, uint64_t pos) = 0;
+  // The stage with the head and a draft model. The draft model reads the first `rows` rows of the last run, whose
+  // next tokens are next[0 .. rows) (the token at each row's position + 1), after dropping its own state past the
+  // run's start; then it drafts k tokens after next[rows - 1] into out[0 .. k). k = 0 only extends its state (a
+  // prompt chunk that is not the last). A stage without a draft model throws.
+  virtual void draft(uint32_t session, uint32_t rows, const uint32_t* next, uint32_t k, uint32_t* out) = 0;
 
   // Context reuse (advisor/reuse.hpp); a stage without it keeps the defaults and PrefixReuse refuses it. The cache of
   // one position and the state after a prefix, in bytes; positions a state may be taken at are multiples of
@@ -88,6 +99,10 @@ struct GenerateConfig {
   // max_new = forced.size() + 1 the last pick is the engine's choice after a capture's prefix. A stop id inside the
   // forced tokens does not end the answer.
   std::vector<uint32_t> forced;
+  // Drafted tokens per step (0: off, one token a step). With k > 0 every decode step runs the committed token and
+  // the head stage's k drafts as one batch; the head stage keeps draft i while it equals the pick before it, so the
+  // tokens and picks are the ones of k = 0. Not with `forced`.
+  uint32_t draft = 0;
   link::Ms chunk_deadline{60000};
   link::Ms decode_deadline{30000};
 };
@@ -101,7 +116,31 @@ struct Answer {
   std::string why;
   double prefill_ms = 0, decode_ms = 0;
   uint32_t reused = 0;  // prompt positions taken from the reuse store instead of computed (both stages agreed)
+  uint32_t steps = 0;     // decode steps (round trips after the prompt's)
+  uint32_t drafted = 0;   // drafts sent for verification
+  uint32_t accepted = 0;  // of them kept
 };
+
+// The head stage's speculation state of one conversation: the prompt (the draft model's next tokens over the prompt),
+// the last answer's drafts and the token the next batch starts with.
+struct DraftState {
+  uint32_t k = 0;
+  std::vector<uint32_t> prompt;
+  std::vector<uint32_t> drafts;
+};
+
+// The head stage's answer to a run of `rows` rows at `step` (decode_head): FINAL picks the last row, or every row of a
+// drafted batch; with st.k > 0 the draft model then reads the run's kept rows and drafts st.k tokens. Returns the
+// picks; `kept` is the number of drafts the batch kept (0 without one); `drafts` the new drafts.
+std::vector<Pick> head_answer(StageModel& stage, uint32_t session, DraftState& st, uint64_t step, uint32_t rows,
+                              bool final, bool drafted, uint32_t* kept, std::vector<uint32_t>* drafts);
+// The number of drafts a batch keeps: draft i (fed at row i + 1) while it equals pick i.
+uint32_t kept_drafts(const std::vector<Pick>& picks, const std::vector<uint32_t>& drafts);
+// OPEN's payload: {"prompt_tokens":N} and, with drafts, ,"draft":K} then a newline and the N prompt ids (u32 LE).
+std::vector<uint8_t> open_payload(const std::vector<uint32_t>& prompt, uint32_t draft);
+// parse_open reads only the draft fields: an OPEN without "draft" (or with 0) is accepted with k = 0 whatever else it
+// carries; with "draft" the id list must follow and hold exactly prompt_tokens ids.
+bool parse_open(const std::vector<uint8_t>& payload, DraftState* st);
 
 // Stage 0 and the greedy loop: prefill in max_rows() chunks sent back to back (stage 0 computes chunk k+1 while
 // stage 1 computes chunk k), then one token per step until a stop token or max_new. With `link` == nullptr the stage
@@ -154,6 +193,7 @@ class StageServer {
   PrefixReuse* reuse_;
   std::map<uint32_t, std::vector<uint32_t>> prompt_of_;  // with reuse: the open conversations' prompts
   std::map<uint32_t, uint32_t> epoch_of_;  // open conversations and the connection they came on
+  std::map<uint32_t, DraftState> draft_of_;  // their speculation state (k = 0: none)
   std::atomic<bool> stop_{false};
   std::atomic<uint64_t> rows_done_{0};
 };

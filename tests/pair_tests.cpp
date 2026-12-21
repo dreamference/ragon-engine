@@ -67,12 +67,17 @@ uint64_t g_context = 1 << 20;
 
 // Stages [first, last] of the stand-in model as one StageModel; `skip_first` drops the first stage's arithmetic
 // (a stage that skipped a layer must change the tokens).
+// A draft model for the stand-in: from `seen` (seen[j] is the token at position j + 1 of the conversation) drafts k
+// tokens after seen.back() into out.
+using Drafter = std::function<void(const std::vector<uint32_t>& seen, uint32_t k, uint32_t* out)>;
+
 class Standin final : public StageModel {
  public:
-  Standin(uint32_t first, uint32_t last, uint32_t max_rows, bool skip_first = false, std::chrono::microseconds per_run = {})
+  Standin(uint32_t first, uint32_t last, uint32_t max_rows, bool skip_first = false, std::chrono::microseconds per_run = {},
+          Drafter drafter = {})
       : first_(first), last_(last), max_rows_(max_rows), skip_first_(skip_first), per_run_(per_run),
-        rows_(size_t(max_rows) * kModel.floats()), kv_sensitive_(g_kv_sensitive), kv_bytes_(g_kv_bytes),
-        context_(g_context) {}
+        drafter_(std::move(drafter)), rows_(size_t(max_rows) * kModel.floats()), kv_sensitive_(g_kv_sensitive),
+        kv_bytes_(g_kv_bytes), context_(g_context) {}
   // Faults: the n-th next cache or state store throws (0: the next one); a restore flips the cache value of one
   // earlier position (a corrupted entry the tokens must show).
   int fail_kv_in = -1, fail_state_in = -1, corrupt_restore_pos = -1;
@@ -87,6 +92,7 @@ class Standin final : public StageModel {
   }
   void close(uint32_t s) override {
     hist_.erase(s);
+    seen_.erase(s);
     open_ = int(hist_.size());
   }
   int open_count() const { return open_; }  // readable from another thread
@@ -101,9 +107,14 @@ class Standin final : public StageModel {
     apply(s, n);
   }
   void read_rows(uint8_t* rows) override { std::memcpy(rows, rows_.data(), size_t(n_) * kModel.row_bytes); }
-  Pick pick() override {
-    const float* row = rows_.data() + size_t(n_ - 1) * kModel.floats();
-    return {kModel.sample(row), 0.f, fnv1a(row, kModel.row_bytes)};
+  std::vector<Pick> picks(uint32_t n) override {
+    if (n == 0 || n > n_) throw std::logic_error("picks of rows the last run did not have");
+    std::vector<Pick> p;
+    for (uint32_t r = n_ - n; r < n_; ++r) {
+      const float* row = rows_.data() + size_t(r) * kModel.floats();
+      p.push_back({kModel.sample(row), 0.f, fnv1a(row, kModel.row_bytes)});
+    }
+    return p;
   }
   uint64_t rows_run() const { return rows_run_; }  // positions computed, readable from another thread
 
@@ -155,6 +166,23 @@ class Standin final : public StageModel {
     }
     if (corrupt_restore_pos >= 0 && corrupt_restore_pos + 1 < n) h[0].prefix[size_t(corrupt_restore_pos) + 1] ^= 1;
   }
+  void rewind(uint32_t s, uint64_t pos) override {
+    std::vector<History>& h = hist_.at(s);
+    const uint64_t end = h[0].end();
+    if (pos <= end - n_ || pos > end) throw std::logic_error("rewind outside the last run");
+    for (History& hs : h) hs.rewind(pos);
+    n_ -= uint32_t(end - pos);
+    rewinds_++;
+  }
+  void draft(uint32_t s, uint32_t rows, const uint32_t* next, uint32_t k, uint32_t* out) override {
+    if (!drafter_) throw std::logic_error("no draft model");
+    if (rows == 0 || rows > n_) throw std::logic_error("draft over rows the last run did not have");
+    std::vector<uint32_t>& seen = seen_[s];
+    seen.resize(hist_.at(s)[0].end() - n_);  // the draft model's own state drops what follows the run's start
+    seen.insert(seen.end(), next, next + rows);
+    if (k) drafter_(seen, k, out);
+  }
+  int rewinds() const { return rewinds_; }
 
  private:
   void apply(uint32_t s, uint32_t n) {
@@ -186,6 +214,9 @@ class Standin final : public StageModel {
   uint32_t first_, last_, max_rows_;
   bool skip_first_;
   std::chrono::microseconds per_run_;
+  Drafter drafter_;
+  std::map<uint32_t, std::vector<uint32_t>> seen_;
+  std::atomic<int> rewinds_{0};
   std::vector<float> rows_;
   uint32_t n_ = 0;
   std::map<uint32_t, std::vector<History>> hist_;
@@ -227,8 +258,9 @@ struct Stage1 {
   std::unique_ptr<StageServer> server;
   std::thread thread;
   Stage1(const OwnKey& k1, const OwnKey& k0, uint16_t port, uint32_t chunk, bool skip_first = false,
-         std::chrono::microseconds per_run = {}, size_t reuse_bytes = 0, uint32_t stride = 0)
-      : link(std::make_unique<Link>(config(1, true, k1, k0, port))), model(1, 1, chunk, skip_first, per_run) {
+         std::chrono::microseconds per_run = {}, size_t reuse_bytes = 0, uint32_t stride = 0, Drafter drafter = {})
+      : link(std::make_unique<Link>(config(1, true, k1, k0, port))),
+        model(1, 1, chunk, skip_first, per_run, std::move(drafter)) {
     if (reuse_bytes) reuse = std::make_unique<PrefixReuse>(model, reuse_bytes, stride);
     server = std::make_unique<StageServer>(model, *link, StageServer::kMaxSessions, reuse.get());
     thread = std::thread([this] { server->run(); });
@@ -654,6 +686,152 @@ void test_release() {
          "release: " + std::to_string(failed) + " timed-out answers free stage 1's conversations; the next runs");
 }
 
+
+// Draft models for the speculation tests. `truth` is prompt + the reference's answer: seen[j] is truth[j + 1].
+Drafter oracle(std::vector<uint32_t> truth) {
+  return [truth](const std::vector<uint32_t>& seen, uint32_t k, uint32_t* out) {
+    for (uint32_t i = 0; i < k; ++i) {
+      const size_t at = seen.size() + 1 + i;
+      out[i] = at < truth.size() ? truth[at] : 0;
+    }
+  };
+}
+Drafter never(std::vector<uint32_t> truth) {
+  const Drafter right = oracle(std::move(truth));
+  return [right](const std::vector<uint32_t>& seen, uint32_t k, uint32_t* out) {
+    right(seen, k, out);
+    for (uint32_t i = 0; i < k; ++i) out[i] = (out[i] + 1) % kModel.vocab;
+  };
+}
+// Right except at positions divisible by 3: batches end at every kind of cut.
+Drafter mixed(std::vector<uint32_t> truth) {
+  const Drafter right = oracle(std::move(truth));
+  return [right](const std::vector<uint32_t>& seen, uint32_t k, uint32_t* out) {
+    right(seen, k, out);
+    for (uint32_t i = 0; i < k; ++i) {
+      if ((seen.size() + 1 + i) % 3 == 0) out[i] = (out[i] + 1) % kModel.vocab;
+    }
+  };
+}
+
+bool same_digests(const Answer& a, const Answer& b) {
+  if (a.picks.size() != b.picks.size()) return false;
+  for (size_t i = 0; i < a.picks.size(); ++i) {
+    if (a.picks[i].digest != b.picks[i].digest || a.picks[i].token != b.picks[i].token) return false;
+  }
+  return true;
+}
+
+GenerateConfig drafted(uint32_t max_new, uint32_t k, std::vector<uint32_t> stop = {}) {
+  GenerateConfig g = gen(max_new, std::move(stop));
+  g.draft = k;
+  return g;
+}
+
+// The acceptance rule: draft i is kept while it equals pick i; the last pick is never compared.
+void test_kept() {
+  auto picks = [](std::vector<uint32_t> t) {
+    std::vector<Pick> p;
+    for (uint32_t x : t) p.push_back({x, 0.f, 0});
+    return p;
+  };
+  expect(kept_drafts(picks({5, 6, 7, 8}), {5, 6, 7}) == 3, "kept: every draft equal to the pick before it is kept");
+  expect(kept_drafts(picks({5, 6, 7, 8}), {5, 9, 7}) == 1, "kept: the first mismatch ends the batch (a later match does not count)");
+  expect(kept_drafts(picks({5, 6, 7, 8}), {4, 6, 7}) == 0, "kept: a wrong first draft keeps none");
+  expect(kept_drafts(picks({5}), {}) == 0, "kept: no drafts, nothing kept");
+  std::vector<uint32_t> prompt{3, 1, 4, 1, 5};
+  DraftState st;
+  expect(parse_open(open_payload(prompt, 0), &st) && st.k == 0 &&
+             open_payload(prompt, 0) == std::vector<uint8_t>({'{', '"', 'p', 'r', 'o', 'm', 'p', 't', '_', 't', 'o', 'k',
+                                                              'e', 'n', 's', '"', ':', '5', '}'}),
+         "open: without drafts the payload is unchanged");
+  expect(parse_open(open_payload(prompt, 3), &st) && st.k == 3 && st.prompt == prompt,
+         "open: with drafts the head stage gets k and the prompt's ids");
+  auto bad = open_payload(prompt, 3);
+  bad.pop_back();
+  expect(!parse_open(bad, &st), "open: a short id list is refused");
+}
+
+// One process: drafted runs give the tokens and the picks (digests) of the run without drafts, whatever the drafts,
+// the batch size, the chunking and the cut; right drafts take fewer steps, wrong ones none fewer.
+void test_draft_single() {
+  for (uint32_t chunk : {1u, 4u, 64u}) {
+    for (size_t n : {1, 6, 11}) {
+      const auto p = prompt_of(n, uint32_t(n) * 3 + chunk);
+      const auto ref = standin::reference(kModel, p, 40);
+      std::vector<uint32_t> truth = p;
+      truth.insert(truth.end(), ref.begin(), ref.end());
+      Standin plain(0, 1, chunk);
+      Driver d0(plain, nullptr);
+      const Answer base = d0.generate(p, gen(40));
+      struct Kind {
+        const char* name;
+        Drafter dr;
+      } kinds[] = {{"right", oracle(truth)}, {"wrong", never(truth)}, {"mixed", mixed(truth)}};
+      for (const Kind& kd : kinds) {
+        for (uint32_t k : {1u, 3u, 4u}) {
+          Standin whole(0, 1, std::max(chunk, k + 1), false, {}, kd.dr);
+          Driver d(whole, nullptr);
+          const Answer a = d.generate(p, drafted(40, k));
+          const std::string what = std::string("draft single, ") + kd.name + ", k " + std::to_string(k) + ", chunk " +
+                                   std::to_string(chunk) + ", prompt " + std::to_string(n);
+          expect(a.end == Answer::End::kMaxNew && a.tokens == ref && same_digests(a, base),
+                 what + ": the tokens and digests of the run without drafts");
+          if (kd.name[0] == 'r') {
+            expect(a.accepted == a.drafted && a.steps <= (39 + k) / (k + 1) + 1,
+                   what + ": every draft kept (" + std::to_string(a.steps) + " steps for 39 tokens)");
+          } else if (kd.name[0] == 'w') {
+            expect(a.accepted == 0 && a.steps == 39 && whole.rewinds() == 38,
+                   what + ": none kept, one step a token, every step rewound");
+          } else {
+            expect(a.accepted > 0 && a.accepted < a.drafted, what + ": some kept (" + std::to_string(a.accepted) +
+                                                                 " of " + std::to_string(a.drafted) + ")");
+          }
+          expect(whole.open_count() == 0, what + ": state freed");
+        }
+      }
+    }
+  }
+}
+
+// Two stages over the link: drafted batches with rejected suffixes roll both stages back; the answer equals the
+// single process without drafts token for token and digest for digest; a stop token inside a kept batch ends it.
+void test_draft_pair() {
+  const OwnKey k0 = key(), k1 = key();
+  const auto p = prompt_of(10, 77);
+  const auto ref = standin::reference(kModel, p, 60);
+  std::vector<uint32_t> truth = p;
+  truth.insert(truth.end(), ref.begin(), ref.end());
+  for (int kind = 0; kind < 3; ++kind) {
+    const Drafter dr = kind == 0 ? oracle(truth) : kind == 1 ? mixed(truth) : never(truth);
+    Stage1 s1(k1, k0, 0, 4, false, {}, 0, 0, dr);
+    Link l0(config(0, false, k0, k1, s1.link->port()));
+    expect(l0.wait_up(Ms(3000)), "draft pair: the link comes up");
+    Standin st0(0, 0, 4), whole(0, 1, 4);
+    Driver pair(st0, &l0), one(whole, nullptr);
+    const Answer base = one.generate(p, gen(60));
+    const Answer a = pair.generate(p, drafted(60, 3));
+    const std::string what = std::string("draft pair, ") + (kind == 0 ? "right" : kind == 1 ? "mixed" : "wrong");
+    expect(a.end == Answer::End::kMaxNew && a.tokens == ref && same_digests(a, base),
+           what + ": the reference's tokens and the single process's digests (" + std::to_string(a.steps) +
+               " steps, " + std::to_string(a.accepted) + " of " + std::to_string(a.drafted) + " kept)");
+    expect(kind != 0 || a.steps < 20, what + ": right drafts take a quarter of the round trips");
+    expect(kind == 0 || (st0.rewinds() > 0 && s1.model.rewinds() > 0), what + ": both stages rolled back");
+    // A stop token in the middle of a batch: the answer ends there, as without drafts.
+    const uint32_t stop = ref[22];
+    const size_t first = size_t(std::find(ref.begin(), ref.end(), stop) - ref.begin());
+    const Answer b = pair.generate(p, drafted(60, 3, {stop}));
+    expect(b.end == Answer::End::kStop && b.tokens == std::vector<uint32_t>(ref.begin(), ref.begin() + first + 1),
+           what + ": a stop token inside a batch ends the answer there (" + std::to_string(b.tokens.size()) + ")");
+    // max_new inside a batch: exactly max_new tokens.
+    const Answer c = pair.generate(p, drafted(9, 3));
+    expect(c.end == Answer::End::kMaxNew && c.tokens == std::vector<uint32_t>(ref.begin(), ref.begin() + 9),
+           what + ": max_new inside a batch gives exactly max_new tokens");
+    for (int i = 0; i < 100 && s1.model.open_count() != 0; ++i) std::this_thread::sleep_for(Ms(10));
+    expect(st0.open_count() == 0 && s1.model.open_count() == 0, what + ": both stages free the conversations");
+  }
+}
+
 }  // namespace
 
 // Context reuse (advisor/reuse.hpp). Chunk 4, a state every 8 positions: a prompt resumes from the largest multiple
@@ -666,13 +844,6 @@ std::vector<uint32_t> spliced(const std::vector<uint32_t>& head, size_t keep, si
   for (uint32_t t : prompt_of(n - keep, seed)) p.push_back(t);
   if (keep < head.size() && keep < n && p[keep] == head[keep]) p[keep] = (head[keep] + 1) % 50;  // diverge AT keep
   return p;
-}
-
-bool same_digests(const Answer& a, const Answer& b) {
-  if (a.picks.size() != b.picks.size()) return false;
-  for (size_t i = 0; i < a.picks.size(); ++i)
-    if (a.picks[i].digest != b.picks[i].digest || a.picks[i].token != b.picks[i].token) return false;
-  return true;
 }
 
 // A pair with reuse on both stages, and an uncached single process to compare against.
@@ -1320,7 +1491,8 @@ int main(int argc, char** argv) {
                {"reuse-copy-fail", test_reuse_copy_fail}, {"reuse-chunk", test_reuse_chunk_change},
                {"reuse-state-only", test_reuse_state_only}, {"reuse-budget-input", test_reuse_budget_input},
                {"reuse-live-evict", test_reuse_live_evict},   {"reuse-rows-bound", test_reuse_rows_bound},
-               {"reuse-state-only-copy-fail", test_reuse_state_only_copy_fail}};
+               {"reuse-state-only-copy-fail", test_reuse_state_only_copy_fail},
+               {"kept", test_kept}, {"draft-single", test_draft_single}, {"draft-pair", test_draft_pair}};
   int ran = 0;
   for (const Case& c : cases) {
     if (only.empty() || only == c.name) {

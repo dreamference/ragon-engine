@@ -9,6 +9,7 @@
 #include "backend/runtime.hpp"
 #include "core/model.hpp"
 #include "core/safetensors.hpp"
+#include "core/glm53/draft.cuh"
 #include "core/glm53/moe.cuh"
 
 namespace ragon {
@@ -58,21 +59,40 @@ Glm53LoadPlan Glm53Weights::plan(const std::string& dir, const Glm53Config& cfg,
 void Glm53Weights::walk(const Checkpoint& ck) {
   const Glm53Config& cfg = cfg_;
   const Glm53Stage& stage = stage_;
-  const int D = cfg.hidden, V = cfg.vocab, Hc = cfg.hc_mult, NW = (2 + Hc) * Hc;
-  const int KD = cfg.kda_heads * cfg.kda_head_dim;  // 8192
-  const int QH = cfg.heads * cfg.qk_nope_dim, OH = cfg.heads * cfg.v_head_dim;
+  const int D = cfg.hidden, V = cfg.vocab;
   if (stage.embed) embed_ = bf16(ck, kPrefix + "embed_tokens.weight", {V, D});
   if (stage.head) {
     norm_ = bf16(ck, kPrefix + "norm.weight", {D});
     lm_head_ = bf16(ck, "lm_head.weight", {V, D});
   }
-  for (int i = stage.layer_begin; i < stage.layer_end; ++i) {
+  for (int i = stage.layer_begin; i < stage.layer_end; ++i) layers_.push_back(layer(ck, i));
+  if (stage.draft) {
+    if (!stage.head || stage.layer_end != cfg.layers || cfg.mtp_layers < 1 || layers_.empty())
+      throw std::invalid_argument("glm53: the draft layer loads on the last stage of a checkpoint that has one");
+    const std::string p = kPrefix + "layers." + std::to_string(cfg.layers) + ".";
+    draft_.embed = bf16(ck, kPrefix + "embed_tokens.weight", {V, D});
+    draft_.eh_proj = bf16(ck, p + "eh_proj.weight", {D, 2 * D});
+    draft_.enorm = bf16(ck, p + "enorm.weight", {D});
+    draft_.hnorm = bf16(ck, p + "hnorm.weight", {D});
+    draft_.head_norm = bf16(ck, p + "shared_head.norm.weight", {D});
+    draft_.layer = layer(ck, cfg.layers);
+  }
+}
+
+Glm53Layer Glm53Weights::layer(const Checkpoint& ck, int i) {
+  const Glm53Config& cfg = cfg_;
+  const int D = cfg.hidden, Hc = cfg.hc_mult, NW = (2 + Hc) * Hc;
+  const int KD = cfg.kda_heads * cfg.kda_head_dim;  // 8192
+  const int QH = cfg.heads * cfg.qk_nope_dim, OH = cfg.heads * cfg.v_head_dim;
+  const bool draft = i == cfg.layers;  // DSA + MoE, no hyper-connections, BF16 experts
+  {
     const std::string p = kPrefix + "layers." + std::to_string(i) + ".";
     Glm53Layer L;
     L.index = i;
-    L.mixer = cfg.mixer[i];
-    L.mlp = cfg.mlp[i];
+    L.mixer = draft ? Glm53Mixer::kDsa : cfg.mixer[i];
+    L.mlp = draft ? Glm53Mlp::kMoe : cfg.mlp[i];
     for (auto [hc, w] : {std::pair{&L.attn_hc, "attn"}, std::pair{&L.ffn_hc, "ffn"}}) {
+      if (draft) break;
       hc->fn = bf16(ck, p + "hc_" + w + "_fn", {NW, Hc * D});
       hc->base = f32(ck, p + "hc_" + w + "_base", {NW});
       hc->scale = f32(ck, p + "hc_" + w + "_scale", {3});
@@ -127,7 +147,12 @@ void Glm53Weights::walk(const Checkpoint& ck) {
       e.bias = f32(ck, m + "gate.e_score_correction_bias", {cfg.experts});
       std::vector<std::string> experts;
       for (int j = 0; j < cfg.experts; ++j) experts.push_back(m + "experts." + std::to_string(j) + ".");
-      e.routed = expert_set(ck, experts, I);
+      if (draft) {
+        const Glm53ExpertSet& last = layers_.back().moe.routed;  // layer 44's calibrated activation scales
+        e.routed = expert_set_bf16(ck, experts, I, last.a13, last.a2);
+      } else {
+        e.routed = expert_set(ck, experts, I);
+      }
       const std::string sh = m + "shared_experts.";
       const TensorView& sg = checked(ck, sh + "gate_proj.weight", "BF16", {SI, D});
       const TensorView& su = checked(ck, sh + "up_proj.weight", "BF16", {SI, D});
@@ -140,7 +165,7 @@ void Glm53Weights::walk(const Checkpoint& ck) {
       e.shared_gu = reinterpret_cast<const gpu::bf16*>(gu);
       e.shared_down = bf16(ck, sh + "down_proj.weight", {D, SI});
     }
-    layers_.push_back(std::move(L));
+    return L;
   }
 }
 
@@ -237,6 +262,62 @@ Glm53ExpertSet Glm53Weights::expert_set(const Checkpoint& ck, const std::vector<
   set.scale2 = s2;
   set.a13 = input[0];
   set.a2 = input[2];
+  set.n = n;
+  set.width = width;
+  return set;
+}
+
+Glm53ExpertSet Glm53Weights::expert_set_bf16(const Checkpoint& ck, const std::vector<std::string>& prefixes,
+                                             int width, float a13, float a2) {
+  namespace k = kernels::glm53;
+  const int D = cfg_.hidden, n = static_cast<int>(prefixes.size());
+  const int shape[3][2] = {{width, D}, {width, D}, {D, width}};
+  const char* proj[3] = {"gate_proj", "up_proj", "down_proj"};
+  std::vector<const uint8_t*> blocks(n);
+  std::vector<float> scale2(size_t(n) * 3);
+  for (int e = 0; e < n; ++e) {
+    size_t off = 0;
+    auto* block = static_cast<uint8_t*>(take(2 * k::expert_tiled_bytes(width, D) + k::expert_tiled_bytes(D, width)));
+    blocks[e] = block;
+    for (int j = 0; j < 3; ++j) {
+      const int N = shape[j][0], K = shape[j][1];
+      const std::string x = prefixes[e] + proj[j] + ".weight";
+      const TensorView& w = checked(ck, x, "BF16", {N, K});
+      const size_t qb = size_t(N) * K / 2, sb = size_t(N) * K / 16;
+      uint8_t* const out = block + off;
+      off += k::expert_tiled_bytes(N, K);
+      if (planning_) {  // slot 0: the BF16 projection; slot 1: its codes and scales; slot 2: the amax
+        scratch_[0] = std::max(scratch_[0], Uploader::scratch_slot_bytes(0, w.bytes));
+        scratch_[1] = std::max(scratch_[1], Uploader::scratch_slot_bytes(1, qb + sb));
+        continue;
+      }
+      auto* dw = reinterpret_cast<gpu::bf16*>(up_->scratch(0, w.bytes));
+      up_->put(dw, w);
+      auto* amax = reinterpret_cast<float*>(up_->scratch(2, sizeof(float)));
+      k::amax_bf16(dw, size_t(N) * K, amax, up_->stream());
+      float a = 0.f;
+      check(gpu::stream_sync(up_->stream()), "amax " + x);
+      check(gpu::memcpy_sync(&a, amax, sizeof(float), gpu::kD2H), "amax " + x);
+      const float s2 = a > 0.f ? a / (6.f * 448.f) : 1.f;
+      uint8_t* q = up_->scratch(1, qb + sb);
+      k::quant_rows_nvfp4(dw, N, K, s2, q, q + qb, up_->stream());
+      k::retile_expert_nvfp4(q, q + qb, out, N, K, up_->stream());
+      check(gpu::last_error(), "quantize " + x);
+      scale2[size_t(e) * 3 + j] = s2;
+    }
+    bytes_ += off;
+  }
+  Glm53ExpertSet set;
+  auto* table = static_cast<const uint8_t**>(take(n * sizeof(void*)));
+  auto* s2 = static_cast<float*>(take(scale2.size() * 4));
+  if (!planning_) {
+    up_->put(table, blocks.data(), n * sizeof(void*));
+    up_->put(s2, scale2.data(), scale2.size() * 4);
+  }
+  set.blocks = table;
+  set.scale2 = s2;
+  set.a13 = a13;
+  set.a2 = a2;
   set.n = n;
   set.width = width;
   return set;
