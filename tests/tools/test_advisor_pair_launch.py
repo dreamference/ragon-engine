@@ -1,6 +1,7 @@
 """Exercise the feature switch through its launcher, with a CPU-only stand-in executable."""
 from pathlib import Path
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -45,6 +46,53 @@ class PairLaunchTest(unittest.TestCase):
             with self.subTest(cuts=cuts):
                 run = self.launch("[features]\nadvisor_windows_pair = true", "--cuts", cuts)
                 self.assertEqual((run.returncode, run.stdout.strip()), (0, f"1 --stage 0 --stage-cuts {cuts}"))
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "Spark runner uses bash")
+    def test_spark_stage_commands(self):
+        runner = LAUNCH.with_name("glm53_pair_run.sh")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            calls = root / "calls"
+            config = root / "config.toml"
+            ssh = root / "ssh"
+            ssh.write_text(
+                '#!/bin/sh\nprintf "%s\\0" "$1" "$2" >> "$CALLS"\n'
+                'case "$2" in *num_hidden_layers*) echo 40;; *"setsid nohup"*) echo 123;; esac\n'
+            )
+            scp = root / "scp"
+            scp.write_text("#!/bin/sh\nexit 0\n")
+            for stub in (ssh, scp):
+                stub.chmod(0o700)
+            env = dict(HOME=directory, PATH=directory + os.pathsep + os.environ["PATH"],
+                       CALLS=str(calls), DREAMFERENCE_CONFIG_PATH=str(config))
+            for switch in (None, False, True):
+                with self.subTest(switch=switch):
+                    calls.write_bytes(b"")
+                    if switch is not None:
+                        config.write_text(f"[features]\nadvisor_windows_pair = {str(switch).lower()}\n")
+                    result = subprocess.run(
+                        ["bash", str(runner), "--box0", "driver", "--box1", "receiver",
+                         "--addr1", "receiver", "--dir", "stage", "--ckpt", "weights",
+                         "--out", str(root / "out"), "--cut", "13"],
+                        cwd=root, env=env, capture_output=True, text=True, timeout=10,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    fields = calls.read_bytes().decode().split("\0")[:-1]
+                    launches = [(box, " ".join(cmd.split())) for box, cmd in zip(fields[::2], fields[1::2])
+                                if "./ragon-glm53-pair " in cmd]
+                    binary = ("env RAGON_ADVISOR_WINDOWS_PAIR=1 ./ragon-glm53-pair --stage-cuts 13"
+                              if switch else "./ragon-glm53-pair")
+                    self.assertEqual(launches, [
+                        ("driver", "cd stage && ./ragon-glm53-pair --check-render --prompts prompts.jsonl "
+                         "--tokenizer tokenizer.json --efforts low,high"),
+                        ("receiver", f"cd stage || exit 1; setsid nohup {binary} --ckpt weights --stage 1 "
+                         "--layers 13-39 --listen 18210 --link-key k1 --link-peers peers1 "
+                         "> stage1.log 2>&1 < /dev/null & echo $!"),
+                        ("driver", f"cd stage && {binary} --ckpt weights --stage 0 --layers 0-12 "
+                         "--peer receiver:18210 --link-key k0 --link-peers peers0 --prompts prompts.jsonl "
+                         "--tokenizer tokenizer.json --efforts low,high --max-seconds 0 --out pair.jsonl "
+                         "2>> stage0.log"),
+                    ])
 
 
 if __name__ == "__main__":
