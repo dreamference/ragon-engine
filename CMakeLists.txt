@@ -441,6 +441,9 @@ if(TARGET ragon_pair)
   # Greedy only: an option the tool does not read (a sampling one) is refused before anything loads.
   add_test(NAME glm53_pair_options COMMAND ragon-glm53-pair --stage 0 --temperature 0.7)
   set_tests_properties(glm53_pair_options PROPERTIES PASS_REGULAR_EXPRESSION "unknown option --temperature")
+  # ... and exits non-zero (a pass regular expression alone ignores the exit status).
+  add_test(NAME glm53_pair_options_exit COMMAND ragon-glm53-pair --stage 0 --temperature 0.7)
+  set_tests_properties(glm53_pair_options_exit PROPERTIES WILL_FAIL TRUE)
   # Speculation against the plain greedy run on the synthetic checkpoint with its draft layer (synth_ckpt.py --mtp).
   add_executable(ragon-glm53-draft-check tests/glm53_draft_check.cu src/advisor/glm53_stage.cu)
   target_include_directories(ragon-glm53-draft-check PRIVATE src)
