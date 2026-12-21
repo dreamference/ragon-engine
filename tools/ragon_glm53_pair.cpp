@@ -30,6 +30,10 @@
 // adds the force file's sha256, so a probe never resumes into a rung f answer file or one of another prefix list.
 // Options: --max-chunk N (prefill rows per run, default 512), --max-context N (default 65,536: the longest reference
 // prompt, 31,331 tokens, and a high-effort answer of 4,096).
+// --reuse-mb N (both stages; default 0 = off): context reuse (advisor/reuse.hpp) in a store of N MiB taken at load and
+// counted in the stage's memory plan; a prompt resumes from the longest prefix both stages hold, on a grid of
+// PrefixReuse::kStride tokens. The link manifest names it, so a pair whose stages differ in it does not connect. Each
+// answer line adds "reused" (the prompt positions not computed).
 //   ragon-glm53-pair --check-render --prompts FILE --tokenizer FILE [--efforts E]   checks the renders only (no model)
 #include <algorithm>
 #include <chrono>
@@ -49,6 +53,7 @@
 #include "advisor/memory_guard.hpp"
 #include "advisor/pair.hpp"
 #include "advisor/pair_run.hpp"
+#include "advisor/reuse.hpp"
 #include "link/link.hpp"
 #include "link/secure.hpp"
 #include "tokenizer/chat_template.hpp"
@@ -70,7 +75,7 @@ namespace link = ragon::link;
                "       ragon-glm53-pair --ckpt DIR --stage 0 --layers 0-K [--peer HOST:PORT --link-key F --link-peers F]\n"
                "         (--tokens IDS[;IDS...] --max-new N | --prompts FILE --tokenizer FILE [--efforts low,high]\n"
                "          [--only ID,...] [--max-new N]) [--out FILE] [--max-chunk N] [--max-context N] [--up-wait S]\n"
-               "         [--max-seconds S] [--force FILE]\n"
+               "         [--max-seconds S] [--force FILE] [--reuse-mb N]   (stage 1 too: [--reuse-mb N])\n"
                "       ragon-glm53-pair --check-render --prompts FILE --tokenizer FILE [--efforts low,high]\n");
   std::exit(64);
 }
@@ -138,6 +143,20 @@ int config_layers(const std::string& dir) {
   return (c.contains("text_config") ? c["text_config"] : c).at("num_hidden_layers").get<int>();
 }
 
+size_t reuse_mb(const std::map<std::string, std::string>& a) {
+  return a.count("--reuse-mb") ? size_t(std::stoull(a.at("--reuse-mb"))) : 0;
+}
+
+// The stage's reuse store, or none without --reuse-mb.
+std::unique_ptr<ragon::advisor::PrefixReuse> reuse_for(const std::map<std::string, std::string>& a,
+                                                       Glm53StageModel& st) {
+  if (reuse_mb(a) == 0) return nullptr;
+  auto r = std::make_unique<ragon::advisor::PrefixReuse>(st, reuse_mb(a) << 20);
+  std::fprintf(stderr, "context reuse: %zu MiB, a state every %u tokens (%.1f MB each, %zu bytes a position)\n",
+               reuse_mb(a), r->stride(), st.reuse_state_bytes() / 1e6, st.reuse_kv_bytes());
+  return r;
+}
+
 link::LinkConfig link_config(const std::map<std::string, std::string>& a, const Glm53StageModel& st, int cut,
                              uint32_t stage) {
   if (!a.count("--link-key") || !a.count("--link-peers")) usage();
@@ -148,6 +167,8 @@ link::LinkConfig link_config(const std::map<std::string, std::string>& a, const 
   c.me.build = "ragon-glm53-pair " + ragon::advisor::file_sha256("/proc/self/exe").substr(0, 16);
   c.me.manifest = "glm53 ckpt " + ragon::advisor::checkpoint_identity(a.at("--ckpt")).dump() + " cut " +
                   std::to_string(cut) + " of " + std::to_string(st.layers());
+  // Reuse changes the OPEN's exchange (pair.hpp), so both stages must agree on it.
+  if (reuse_mb(a) > 0) c.me.manifest += " reuse " + std::to_string(ragon::advisor::PrefixReuse::kStride);
   c.me.row_bytes = st.row_bytes();
   c.me.stage = stage;
   c.me.stages = 2;
@@ -257,7 +278,8 @@ int serve(const std::map<std::string, std::string>& a, Glm53StageModel& st, int 
   host_port(a.at("--listen"), &c.host, &c.port);
   link::Link l(c);
   std::fprintf(stderr, "stage 1 listening on port %u\n", unsigned(l.port()));
-  StageServer server(st, l);
+  const auto reuse = reuse_for(a, st);
+  StageServer server(st, l, StageServer::kMaxSessions, reuse.get());
   server.run();
   return 0;
 }
@@ -275,7 +297,8 @@ int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, int 
   if (!out) throw std::runtime_error("cannot write " + a.at("--out"));
   const auto start = std::chrono::steady_clock::now();
   const double max_seconds = a.count("--max-seconds") ? std::stod(a.at("--max-seconds")) : 0;
-  Driver d(st, l.get());
+  const auto reuse = reuse_for(a, st);
+  Driver d(st, l.get(), reuse.get());
   GenerateConfig g;
   g.stop = plan.run.at("stop").get<std::vector<uint32_t>>();
   std::fprintf(stderr, "stop set:");
@@ -327,6 +350,7 @@ int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, int 
     }
     o["prefill_ms"] = r.prefill_ms;
     o["decode_ms"] = r.decode_ms;
+    if (reuse) o["reused"] = r.reused;
     std::fprintf(out, "%s\n", o.dump().c_str());
     std::fflush(out);
     std::fprintf(stderr, "%s %s: %zu prompt tokens, %zu generated (%s), prefill %.0f ms, decode %.1f tok/s\n",
@@ -334,6 +358,11 @@ int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, int 
                  r.prefill_ms, r.tokens.size() > 1 ? (r.tokens.size() - 1) * 1000.0 / r.decode_ms : 0.0);
   }
   if (out != stdout) std::fclose(out);
+  if (reuse) {
+    std::fprintf(stderr, "context reuse: %llu resumes, %llu prompt positions not computed, store %.2f of %.2f GiB\n",
+                 (unsigned long long)reuse->restores(), (unsigned long long)reuse->restored_tokens(),
+                 reuse->bytes() / double(1 << 30), reuse->budget() / double(1 << 30));
+  }
   if (left) std::fprintf(stderr, "--max-seconds reached: %d answers left for the next run\n", left);
   return failed ? 3 : left ? 4 : 0;
 }
@@ -368,7 +397,8 @@ int main(int argc, char** argv) {
     const int max_context = a.count("--max-context") ? std::stoi(a.at("--max-context")) : 65536;
     // Stage 0 holds the one conversation it drives, stage 1 the most its server holds per connection.
     const int sessions = stage == 0 ? 1 : int(StageServer::kMaxSessions);
-    const size_t planned = Glm53StageModel::plan_bytes(a.at("--ckpt"), first, last, max_chunk, max_context, sessions);
+    const size_t planned =
+        Glm53StageModel::plan_bytes(a.at("--ckpt"), first, last, max_chunk, max_context, sessions, reuse_mb(a) << 20);
     const std::string why = ragon::advisor::refuse_load(ragon::mem_available_mb(ragon::advisor::kMeminfo), planned);
     if (!why.empty()) {
       std::fprintf(stderr, "ragon-glm53-pair: refused: %s\n", why.c_str());

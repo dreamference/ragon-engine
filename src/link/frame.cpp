@@ -118,6 +118,7 @@ std::string Checker::check(const Header& h) {
     if (!continuing) {
       it = sessions_.emplace(h.session, Session{}).first;
       it->second.end = h.step;
+      it->second.resume = (h.flags & flag::kResume) != 0;
     }
   } else if (h.kind == Kind::Rows && it == sessions_.end()) {
     return "ROWS of session " + std::to_string(h.session) + " that was never opened";
@@ -155,12 +156,18 @@ std::string Checker::check_rows(Session& s, const Header& h) {
       return "ROWS at " + std::to_string(h.step) + " after a draft batch [" + std::to_string(s.draft_from) + ", " +
              std::to_string(s.end) + ")";
     }
+  } else if (s.resume) {
+    // After an OPEN with RESUME at p the first chunk starts anywhere in [0, p]: where both stages resumed from.
+    if (h.step > s.end) {
+      return "ROWS at " + std::to_string(h.step) + " after an OPEN that resumes at most at " + std::to_string(s.end);
+    }
   } else if (h.step != s.end) {
     return "ROWS at " + std::to_string(h.step) + ", expected " + std::to_string(s.end);
   }
   if (first_fragment) {
     s.draft_from = h.step;
     s.last_draft = (h.flags & flag::kDraft) != 0;
+    s.resume = false;
   }
   s.end = h.step + h.rows;
   return {};

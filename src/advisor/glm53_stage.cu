@@ -48,17 +48,24 @@ Glm53StageModel::Glm53StageModel(const std::string& dir, int first, int last, in
   tokens_ = device<int>(max_rows_, "tokens");
   if (head_) logits_ = device<float>(size_t(vocab_), "logits");
   host_logits_.resize(head_ ? vocab_ : 0);
+  for (int i = first; i <= last; ++i) (cfg.mixer[i] == Glm53Mixer::kKda ? kda_layers_ : dsa_layers_) += 1;
+  kpool_ = uint32_t(cfg.index_kpool);
+  latent_row_ = size_t(cfg.kv_lora_rank) * 2;
+  key_row_ = size_t(cfg.index_head_dim) * 2;
+  kda_state_ = size_t(cfg.kda_heads) * cfg.kda_head_dim * cfg.kda_head_dim * 4;
+  kda_conv_ = size_t(3) * (cfg.conv_kernel - 1) * cfg.kda_heads * cfg.kda_head_dim * 4;
+  dsa_tail_ = size_t(2) * cfg.index_kpool * cfg.index_head_dim * 2;
 }
 
 size_t Glm53StageModel::plan_bytes(const std::string& dir, int first, int last, int max_chunk, int max_context,
-                                   int sessions) {
+                                   int sessions, size_t reuse_bytes) {
   const Glm53Config cfg = Glm53Config::from_file(dir + "/config.json");
   const ragon::Glm53Stage st{first == 0 ? 0 : 1, first, last + 1, first == 0, last == cfg.layers - 1};
   const Glm53LoadPlan lp = Glm53Weights::plan(dir, cfg, st);
   const size_t rows = size_t(max_chunk) * cfg.hc_mult * cfg.hidden * 2 + size_t(max_chunk) * sizeof(int);
   return lp.held + lp.transient + Glm53Model::scratch_plan(cfg, st, max_chunk, max_context) +
          size_t(sessions) * Glm53Model::session_plan(cfg, st, max_context) + rows +
-         (st.head ? size_t(cfg.vocab) * 4 : 0);
+         (st.head ? size_t(cfg.vocab) * 4 : 0) + reuse_bytes;
 }
 
 Glm53StageModel::~Glm53StageModel() {
@@ -66,6 +73,7 @@ Glm53StageModel::~Glm53StageModel() {
   gpu::device_free(streams_);
   gpu::device_free(tokens_);
   if (logits_) gpu::device_free(logits_);
+  if (reuse_region_) gpu::device_free(reuse_region_);
 }
 
 int Glm53StageModel::layers() const { return w_->config().layers; }
@@ -138,6 +146,109 @@ Pick Glm53StageModel::pick() {
   m_->head(last, 1, logits_, nullptr);
   check(gpu::memcpy_sync(host_logits_.data(), logits_, host_logits_.size() * 4, gpu::kD2H), "logits");
   return pick_of(host_logits_.data(), host_logits_.size());
+}
+
+}  // namespace ragon::advisor
+
+namespace ragon::advisor {
+
+void* Glm53StageModel::reuse_region(size_t bytes) {
+  if (reuse_region_) throw std::logic_error("glm53 stage: the reuse region is taken once");
+  reuse_region_ = device<uint8_t>(bytes, "reuse region");
+  return reuse_region_;
+}
+
+// The groups whose last position p (p % kpool == kpool - 1) lies in [from, to): the first such p and their count.
+static void key_positions(int from, int to, int kpool, int* first, int* count) {
+  int p = from / kpool * kpool + kpool - 1;
+  if (p < from) p += kpool;
+  *first = p;
+  *count = p < to ? (to - 1 - p) / kpool + 1 : 0;
+}
+
+void Glm53StageModel::reuse_store_kv(uint32_t id, void* buf, int buf_start, int buf_len, int from, int to) {
+  const Glm53Session& s = session(id);
+  if (from < buf_start || to > buf_start + buf_len || from >= to || to > s.pos) {
+    throw std::logic_error("glm53 stage: reuse store of [" + std::to_string(from) + ", " + std::to_string(to) + ")");
+  }
+  int kfirst = 0, kcount = 0;
+  key_positions(from, to, int(kpool_), &kfirst, &kcount);
+  auto* base = static_cast<uint8_t*>(buf);
+  for (size_t d = 0; d < s.dsa.size(); ++d) {
+    // Layer d's block: latents [buf_len][512], then keys [buf_len][128] (only the groups' last positions written).
+    uint8_t* lat = base + d * size_t(buf_len) * (latent_row_ + key_row_);
+    uint8_t* key = lat + size_t(buf_len) * latent_row_;
+    check(gpu::memcpy_sync(lat + size_t(from - buf_start) * latent_row_,
+                           reinterpret_cast<const uint8_t*>(s.dsa[d].latent) + size_t(from) * latent_row_,
+                           size_t(to - from) * latent_row_, gpu::kD2D),
+          "reuse store latents");
+    if (kcount) {
+      check(gpu::memcpy_2d_async(key + size_t(kfirst - buf_start) * key_row_, kpool_ * key_row_,
+                                 reinterpret_cast<const uint8_t*>(s.dsa[d].pooled) + size_t(kfirst / kpool_) * key_row_,
+                                 key_row_, key_row_, size_t(kcount), gpu::kD2D, nullptr),
+            "reuse store keys");
+    }
+  }
+  check(gpu::device_sync(), "reuse store");
+}
+
+void Glm53StageModel::reuse_store_state(uint32_t id, void* dst) {
+  const Glm53Session& s = session(id);
+  if (s.pos % int(kpool_) != 0) throw std::logic_error("glm53 stage: a state inside a group of the indexer");
+  auto* o = static_cast<uint8_t*>(dst);
+  for (size_t k = 0; k < s.kda_state.size(); ++k) {
+    check(gpu::memcpy_sync(o, s.kda_state[k], kda_state_, gpu::kD2D), "reuse store state");
+    check(gpu::memcpy_sync(o + kda_state_, s.kda_conv[k], kda_conv_, gpu::kD2D), "reuse store conv");
+    o += kda_state_ + kda_conv_;
+  }
+  for (const auto& c : s.dsa) {
+    check(gpu::memcpy_sync(o, c.tail, dsa_tail_, gpu::kD2D), "reuse store tail");
+    o += dsa_tail_;
+  }
+}
+
+void Glm53StageModel::reuse_restore(uint32_t id, const std::vector<PrefixKvTree::Segment>& segments, int n,
+                                    const void* state) {
+  Glm53Session& s = session(id);
+  if (s.pos != 0 || n <= 0 || n % int(kpool_) != 0 || n > max_context_) {
+    throw std::logic_error("glm53 stage: reuse restore of " + std::to_string(n) + " positions into a session at " +
+                           std::to_string(s.pos));
+  }
+  int covered = 0;
+  for (const PrefixKvTree::Segment& g : segments) {
+    if (g.from != covered || g.to <= g.from || g.to > n) throw std::logic_error("glm53 stage: reuse segments");
+    covered = g.to;
+    int kfirst = 0, kcount = 0;
+    key_positions(g.from, g.to, int(kpool_), &kfirst, &kcount);
+    const auto* base = static_cast<const uint8_t*>(g.buf);
+    for (size_t d = 0; d < s.dsa.size(); ++d) {
+      const uint8_t* lat = base + d * size_t(g.buf_len) * (latent_row_ + key_row_);
+      const uint8_t* key = lat + size_t(g.buf_len) * latent_row_;
+      check(gpu::memcpy_sync(reinterpret_cast<uint8_t*>(s.dsa[d].latent) + size_t(g.from) * latent_row_,
+                             lat + size_t(g.from - g.buf_start) * latent_row_, size_t(g.to - g.from) * latent_row_,
+                             gpu::kD2D),
+            "reuse restore latents");
+      if (kcount) {
+        check(gpu::memcpy_2d_async(reinterpret_cast<uint8_t*>(s.dsa[d].pooled) + size_t(kfirst / kpool_) * key_row_,
+                                   key_row_, key + size_t(kfirst - g.buf_start) * key_row_, kpool_ * key_row_,
+                                   key_row_, size_t(kcount), gpu::kD2D, nullptr),
+              "reuse restore keys");
+      }
+    }
+  }
+  if (covered != n) throw std::logic_error("glm53 stage: reuse segments end at " + std::to_string(covered));
+  const auto* in = static_cast<const uint8_t*>(state);
+  for (size_t k = 0; k < s.kda_state.size(); ++k) {
+    check(gpu::memcpy_sync(s.kda_state[k], in, kda_state_, gpu::kD2D), "reuse restore state");
+    check(gpu::memcpy_sync(s.kda_conv[k], in + kda_state_, kda_conv_, gpu::kD2D), "reuse restore conv");
+    in += kda_state_ + kda_conv_;
+  }
+  for (const auto& c : s.dsa) {
+    check(gpu::memcpy_sync(c.tail, in, dsa_tail_, gpu::kD2D), "reuse restore tail");
+    in += dsa_tail_;
+  }
+  check(gpu::device_sync(), "reuse restore");
+  s.pos = n;
 }
 
 }  // namespace ragon::advisor

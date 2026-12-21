@@ -62,6 +62,10 @@ if(RAGON_SANITIZE)
   add_link_options(-fsanitize=address,undefined)
 endif()
 
+# The prefix KV store's tree (host only): the node engine's (ragon_core) and the advisor pair's context reuse.
+add_library(ragon_prefix_kv STATIC src/core/prefix_kv.cpp)
+target_include_directories(ragon_prefix_kv PUBLIC src)
+
 # The HIP build (BACKEND §7): the kernels ported so far, compiled as HIP from the CUDA sources, and their tests. The
 # rest of the engine (and its host dependencies) joins as its kernels do.
 if(RAGON_BACKEND STREQUAL "hip")
@@ -123,11 +127,11 @@ if(RAGON_BACKEND STREQUAL "hip")
     set_source_files_properties(src/core/model.cu PROPERTIES LANGUAGE HIP)
     add_library(ragon_core STATIC src/core/safetensors.cpp src/core/model.cu src/core/drafter.cpp
                 src/core/speculate.cpp src/core/lookup.cpp src/core/accept.cpp src/core/tree.cpp src/core/sampling.cpp
-                src/core/engine.cpp src/core/engine_lora.cpp src/core/engine_fanout.cpp src/core/prefix_kv.cpp
+                src/core/engine.cpp src/core/engine_lora.cpp src/core/engine_fanout.cpp
                 src/core/lora.cpp src/core/kv_pool.cpp src/backend/hip/mem_info.cpp src/backend/hip/persistent.cpp
                 src/backend/hip/w1_stubs.cpp)
     target_include_directories(ragon_core PUBLIC src)
-    target_link_libraries(ragon_core PUBLIC ragon_kernels_hip hip::host nlohmann_json::nlohmann_json)
+    target_link_libraries(ragon_core PUBLIC ragon_kernels_hip ragon_prefix_kv hip::host nlohmann_json::nlohmann_json)
     if(WIN32)
       target_link_libraries(ragon_core PUBLIC dxgi pdh)  # gpu::mem_info and gpu::own_memory (backend/hip/mem_info.cpp)
     endif()
@@ -261,8 +265,8 @@ if(OpenSSL_FOUND)
   add_executable(ragon-link-probe tools/ragon_link_probe.cpp)
   target_link_libraries(ragon-link-probe PRIVATE ragon_link)
   # The advisor pair over the link: the greedy loop and the stage server (host only; the model is behind StageModel).
-  add_library(ragon_pair STATIC src/advisor/pair.cpp src/advisor/pair_run.cpp)
-  target_link_libraries(ragon_pair PUBLIC ragon_link)
+  add_library(ragon_pair STATIC src/advisor/pair.cpp src/advisor/pair_run.cpp src/advisor/reuse.cpp)
+  target_link_libraries(ragon_pair PUBLIC ragon_link ragon_prefix_kv)
   add_executable(ragon-pair-tests tests/pair_tests.cpp)
   target_link_libraries(ragon-pair-tests PRIVATE ragon_pair)
   add_test(NAME advisor_pair COMMAND ragon-pair-tests)
@@ -321,7 +325,6 @@ add_library(ragon_core STATIC
   src/core/engine.cpp
   src/core/engine_lora.cpp
   src/core/engine_fanout.cpp
-  src/core/prefix_kv.cpp
   src/core/lora.cpp
   src/core/lora_kernels.cu
   src/core/kv_pool.cpp
@@ -331,7 +334,8 @@ add_library(ragon_core STATIC
   src/core/glm53_model.cu
 )
 target_include_directories(ragon_core PUBLIC src)
-target_link_libraries(ragon_core PUBLIC CUDA::cudart CUDA::cuda_driver CUDA::nvtx3 nlohmann_json::nlohmann_json)
+target_link_libraries(ragon_core PUBLIC ragon_prefix_kv CUDA::cudart CUDA::cuda_driver CUDA::nvtx3
+                      nlohmann_json::nlohmann_json)
 set_target_properties(ragon_core PROPERTIES CUDA_SEPARABLE_COMPILATION OFF)
 
 # The tokenizer: byte-level BPE with the pre-tokenizer pattern (PCRE2) and normalizer (ICU NFC or none) of tokenizer.json.
@@ -435,6 +439,9 @@ target_link_libraries(ragon-glm53-two-stage-check PRIVATE ragon_core)
 if(TARGET ragon_pair)
   add_executable(ragon-glm53-pair tools/ragon_glm53_pair.cpp src/advisor/glm53_stage.cu)
   target_link_libraries(ragon-glm53-pair PRIVATE ragon_pair ragon_core ragon_tokenizer)
+  # Context reuse on the real kernels: resumed against uncached on the synthetic checkpoint (needs it; not a ctest).
+  add_executable(ragon-glm53-reuse-check tests/glm53_reuse_check.cu src/advisor/glm53_stage.cu)
+  target_link_libraries(ragon-glm53-reuse-check PRIVATE ragon_pair ragon_core)
 endif()
 add_executable(ragon-tree-tests tests/tree_tests.cu)
 target_link_libraries(ragon-tree-tests PRIVATE ragon_core)

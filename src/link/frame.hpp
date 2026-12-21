@@ -26,7 +26,10 @@ inline constexpr uint32_t kFinal = 1u << 1;  // stage N-1 runs the head and samp
 inline constexpr uint32_t kDraft = 1u << 2;  // rows after the first are drafts the next step may drop
 inline constexpr uint32_t kEos = 1u << 3;
 inline constexpr uint32_t kStop = 1u << 4;
-inline constexpr uint32_t kKnown = (1u << 5) - 1;
+// OPEN: the session resumes from a stored prefix (advisor/reuse.hpp): its first chunk starts at any position up to the
+// OPEN's step, the one the last stage answers by ACK.
+inline constexpr uint32_t kResume = 1u << 5;
+inline constexpr uint32_t kKnown = (1u << 6) - 1;
 }  // namespace flag
 
 struct Header {
@@ -95,6 +98,7 @@ class Checker {
     uint64_t end = 0;            // the position after the last row received
     uint64_t draft_from = 0;     // with a DRAFT batch last: its first position; the next chunk may start in (from, end]
     bool last_draft = false;
+    bool resume = false;         // opened with RESUME and no ROWS yet: the first chunk starts in [0, end]
     bool in_message = false;     // fragments with MORE are open
     Kind message_kind = Kind::Rows;
     uint64_t message_bytes = 0;
