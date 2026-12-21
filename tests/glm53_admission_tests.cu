@@ -3,15 +3,21 @@
 // draft layer, an OPEN that fails midway, the load plan's scratch slots and the head's logits.
 // Usage: ragon-glm53-admission-tests CONFIG_DIR (tests/glm53)
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <cstdlib>
 #include <map>
 #include <stdexcept>
 #include <string>
 
+#include <nlohmann/json.hpp>
+
+#include "advisor/glm53_stage.hpp"
 #include "backend/runtime.hpp"
 #include "core/glm53_config.hpp"
 #include "core/glm53_model.hpp"
 #include "core/glm53_weights.hpp"
+#include "core/model.hpp"
 
 using namespace ragon;
 
@@ -99,6 +105,136 @@ void failed_open(const Glm53Config& c) {
   check(mem.bytes() == 0, "closing the first session leaves nothing");
 }
 
+// A checkpoint of headers only (a sparse file: the plan reads shapes and dtypes, never the bytes) holding what stage
+// {44..44, head, draft} loads: layer 44 (KDA + MoE, NVFP4 experts), the head, the embedding and the draft layer
+// (DSA + MoE, BF16 experts), at the real config's sizes.
+std::string write_headers(const Glm53Config& c, const std::string& config_dir, const std::string& dir) {
+  namespace fs = std::filesystem;
+  fs::remove_all(dir);
+  fs::create_directories(dir);
+  nlohmann::json hdr, index;
+  size_t off = 0;
+  auto add = [&](const std::string& name, const char* dt, std::vector<int64_t> shape) {
+    size_t n = std::string(dt) == "BF16" ? 2 : std::string(dt) == "F32" ? 4 : 1;
+    for (int64_t d : shape) n *= size_t(d);
+    hdr[name] = {{"dtype", dt}, {"shape", shape}, {"data_offsets", {off, off + n}}};
+    index["weight_map"][name] = "shard.safetensors";
+    off += n;
+  };
+  const std::string P = "model.language_model.";
+  const int64_t D = c.hidden, V = c.vocab, E = c.experts, I = c.moe_intermediate, KD = c.kda_heads * c.kda_head_dim,
+                R = c.kda_head_dim, QH = c.heads * c.qk_nope_dim, OH = c.heads * c.v_head_dim, QR = c.q_lora_rank,
+                KR = c.kv_lora_rank, IX = c.index_heads * c.index_head_dim, ID = c.index_head_dim;
+  add(P + "embed_tokens.weight", "BF16", {V, D});
+  add(P + "norm.weight", "BF16", {D});
+  add("lm_head.weight", "BF16", {V, D});
+  auto layer = [&](int i, bool draft) {
+    const std::string p = P + "layers." + std::to_string(i) + ".";
+    if (!draft) {
+      for (const char* w : {"attn", "ffn"}) {
+        add(p + "hc_" + w + "_fn", "BF16", {24, 4 * D});
+        add(p + "hc_" + w + "_base", "F32", {24});
+        add(p + "hc_" + w + "_scale", "F32", {3});
+      }
+    }
+    add(p + "input_layernorm.weight", "BF16", {D});
+    add(p + "post_attention_layernorm.weight", "BF16", {D});
+    const std::string a = p + "self_attn.";
+    if (!draft) {
+      for (const char* n : {"q", "k", "v"}) {
+        add(a + n + "_proj.weight", "BF16", {KD, D});
+        add(a + n + "_conv1d.weight", "F32", {KD, 1, c.conv_kernel});
+      }
+      for (const char* n : {"f", "g"}) {
+        add(a + n + "_a_proj.weight", "BF16", {R, D});
+        add(a + n + "_b_proj.weight", "BF16", {KD, R});
+      }
+      add(a + "b_proj.weight", "BF16", {c.kda_heads, D});
+      add(a + "dt_bias", "F32", {KD});
+      add(a + "A_log", "F32", {c.kda_heads});
+      add(a + "o_norm.weight", "BF16", {R});
+      add(a + "o_proj.weight", "BF16", {D, KD});
+    } else {
+      add(a + "q_a_proj.weight", "BF16", {QR, D});
+      add(a + "q_a_layernorm.weight", "BF16", {QR});
+      add(a + "q_b_proj.weight", "BF16", {QH, QR});
+      add(a + "kv_a_proj_with_mqa.weight", "BF16", {KR, D});
+      add(a + "kv_a_layernorm.weight", "BF16", {KR});
+      add(a + "kv_b_proj.weight", "BF16", {QH + OH, KR});
+      add(a + "o_proj.weight", "BF16", {D, OH});
+      const std::string x = a + "indexer.";
+      add(x + "wq_b.weight", "BF16", {IX, QR});
+      add(x + "wk.weight", "BF16", {ID, D});
+      add(x + "k_norm.weight", "BF16", {ID});
+      add(x + "k_norm.bias", "BF16", {ID});
+      add(x + "index_kpool_compress_gate", "BF16", {ID, D});
+      add(x + "index_kpool_compress_ape", "BF16", {c.index_kpool, ID});
+      add(x + "weights_proj.weight", "BF16", {c.index_heads, D});
+    }
+    const std::string m = p + "mlp.";
+    add(m + "gate.weight", "BF16", {E, D});
+    add(m + "gate.e_score_correction_bias", "F32", {E});
+    for (int e = 0; e < E; ++e) {
+      for (const char* n : {"gate_proj", "up_proj", "down_proj"}) {
+        const std::string x = m + "experts." + std::to_string(e) + "." + n;
+        const bool down = std::string(n) == "down_proj";
+        const int64_t N = down ? D : I, K = down ? I : D;
+        if (draft) {
+          add(x + ".weight", "BF16", {N, K});
+        } else {
+          add(x + ".weight", "U8", {N, K / 2});
+          add(x + ".weight_scale", "F8_E4M3", {N, K / 16});
+          add(x + ".weight_scale_2", "F32", {});
+          add(x + ".input_scale", "F32", {});
+        }
+      }
+    }
+    const int64_t SI = I * c.shared_experts;
+    add(m + "shared_experts.gate_proj.weight", "BF16", {SI, D});
+    add(m + "shared_experts.up_proj.weight", "BF16", {SI, D});
+    add(m + "shared_experts.down_proj.weight", "BF16", {D, SI});
+  };
+  layer(c.layers - 1, false);
+  const std::string d = P + "layers." + std::to_string(c.layers) + ".";
+  add(d + "eh_proj.weight", "BF16", {D, 2 * D});
+  add(d + "enorm.weight", "BF16", {D});
+  add(d + "hnorm.weight", "BF16", {D});
+  add(d + "shared_head.norm.weight", "BF16", {D});
+  layer(c.layers, true);
+  const std::string h = hdr.dump();
+  {
+    std::ofstream f(dir + "/shard.safetensors", std::ios::binary);
+    const uint64_t n = h.size();
+    f.write(reinterpret_cast<const char*>(&n), 8);
+    f.write(h.data(), std::streamsize(h.size()));
+  }
+  fs::resize_file(dir + "/shard.safetensors", 8 + h.size() + off);
+  std::ofstream(dir + "/model.safetensors.index.json") << index.dump();
+  fs::copy_file(config_dir + "/config.json", dir + "/config.json");
+  return dir;
+}
+
+// The load plan counts the three scratch slots the BF16 expert conversion uses, and the stage's plan counts the head's
+// logits on the device and on the host.
+void admission_plan(const Glm53Config& c, const std::string& config_dir) {
+  namespace fs = std::filesystem;
+  const std::string dir = (fs::current_path() / "glm53_admission_ckpt").string();
+  write_headers(c, config_dir, dir);
+  const Glm53Stage st = stage(44, 45, true);
+  const Glm53LoadPlan lp = Glm53Weights::plan(dir, c, st);
+  // Slots 0 and 1 hold the largest projection (16 MiB) up to their 64 MiB floor; slot 2 is the amax's 4,096 bytes.
+  check(lp.transient == Uploader::staging_bytes() + 2 * (size_t(64) << 20) + 4096,
+        "the load plan's transient bytes = staging + slots 0, 1 and 2 (" + std::to_string(lp.transient) + ")");
+  const int K = 3, sessions = 0;
+  const size_t held = advisor::Glm53StageModel::plan_bytes(dir, 44, 44, kChunk, kContext, sessions, K);
+  const size_t rest = lp.held + lp.transient + Glm53Model::scratch_plan(c, st, kChunk, kContext) +
+                      size_t(kChunk) * (c.hc_mult * c.hidden * 2 + 4) + size_t(kChunk) * c.hidden * 2;  // rows, hidden
+  const size_t logits = size_t(K + 1) * c.vocab * 4;
+  check(held == rest + 2 * logits, "plan_bytes counts the logits twice, device and host: " + std::to_string(held - rest) +
+                                       " v " + std::to_string(2 * logits));
+  fs::remove_all(dir);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -106,6 +242,7 @@ int main(int argc, char** argv) {
   const Glm53Config c = Glm53Config::from_file(std::string(argv[1]) + "/config.json");
   draft_only_scratch(c);
   failed_open(c);
+  admission_plan(c, argv[1]);
   std::printf(failures ? "%d FAILED\n" : "all passed\n", failures);
   return failures != 0;
 }

@@ -48,7 +48,7 @@ Glm53Weights::Glm53Weights(const std::string& dir, const Glm53Config& cfg, const
 Glm53Weights::Glm53Weights(const Checkpoint& ck, const Glm53Config& cfg, const Glm53Stage& stage, std::nullptr_t)
     : cfg_(cfg), stage_(stage), planning_(true) {
   walk(ck);
-  plan_.transient = Uploader::staging_bytes() + scratch_[0] + scratch_[1];
+  plan_.transient = Uploader::staging_bytes() + scratch_[0] + scratch_[1] + scratch_[2];
 }
 
 Glm53Weights::Glm53Weights(const Glm53Config& cfg, const Glm53Stage& stage) : cfg_(cfg), stage_(stage) {
@@ -241,7 +241,7 @@ Glm53ExpertSet Glm53Weights::expert_set(const Checkpoint& ck, const std::vector<
       const TensorView& sc = checked(ck, x + ".weight_scale", "F8_E4M3", {N, K / 16});
       uint8_t* const out = block + off;
       off += k::expert_tiled_bytes(N, K);
-      if (planning_) {  // the two scratch slots grow to the largest values and scales (Uploader::scratch)
+      if (planning_) {  // slots 0 and 1 grow to the largest values and scales (Uploader::scratch)
         scratch_[0] = std::max(scratch_[0], Uploader::scratch_slot_bytes(0, v.bytes));
         scratch_[1] = std::max(scratch_[1], Uploader::scratch_slot_bytes(1, sc.bytes));
         continue;
@@ -303,6 +303,7 @@ Glm53ExpertSet Glm53Weights::expert_set_bf16(const Checkpoint& ck, const std::ve
       if (planning_) {  // slot 0: the BF16 projection; slot 1: its codes and scales; slot 2: the amax
         scratch_[0] = std::max(scratch_[0], Uploader::scratch_slot_bytes(0, w.bytes));
         scratch_[1] = std::max(scratch_[1], Uploader::scratch_slot_bytes(1, qb + sb));
+        scratch_[2] = std::max(scratch_[2], Uploader::scratch_slot_bytes(2, sizeof(float)));
         continue;
       }
       auto* dw = reinterpret_cast<gpu::bf16*>(up_->scratch(0, w.bytes));

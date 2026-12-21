@@ -62,7 +62,8 @@ size_t Glm53StageModel::plan_bytes(const std::string& dir, int first, int last, 
   const size_t rows = size_t(max_chunk) * cfg.hc_mult * cfg.hidden * 2 + size_t(max_chunk) * sizeof(int);
   return lp.held + lp.transient + Glm53Model::scratch_plan(cfg, st, max_chunk, max_context) +
          size_t(sessions) * Glm53Model::session_plan(cfg, st, max_context, draft > 0 ? draft + 1 : 0) + rows +
-         (st.head ? size_t(draft + 1) * cfg.vocab * 4 : 0) +
+         // The head's logits twice: logits_ on the device and host_logits_ (unified memory counts against the same pool).
+         (st.head ? 2 * size_t(draft + 1) * cfg.vocab * 4 : 0) +
          (st.draft ? size_t(max_chunk) * cfg.hidden * 2 : 0);
 }
 
