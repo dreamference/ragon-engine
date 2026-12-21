@@ -445,6 +445,10 @@ if(TARGET ragon_pair)
   # Context reuse on the real kernels: resumed against uncached on the synthetic checkpoint (needs it; not a ctest).
   add_executable(ragon-glm53-reuse-check tests/glm53_reuse_check.cu src/advisor/glm53_stage.cu)
   target_link_libraries(ragon-glm53-reuse-check PRIVATE ragon_pair ragon_core)
+  # Speculation against the plain greedy run on the synthetic checkpoint with its draft layer (synth_ckpt.py --mtp).
+  add_executable(ragon-glm53-draft-check tests/glm53_draft_check.cu src/advisor/glm53_stage.cu)
+  target_include_directories(ragon-glm53-draft-check PRIVATE src)
+  target_link_libraries(ragon-glm53-draft-check PRIVATE ragon_pair ragon_core)
 endif()
 add_executable(ragon-tree-tests tests/tree_tests.cu)
 target_link_libraries(ragon-tree-tests PRIVATE ragon_core)
