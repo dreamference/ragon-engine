@@ -23,8 +23,31 @@ void w8_pack(const gpu::bf16* w, int64_t N, int64_t K, int8_t* q, float* s, gpu:
 void w8_pack_host(const uint16_t* w, int64_t N, int64_t K, int8_t* q, float* s);
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
-__device__ __forceinline__ float w8_at(const W8& w, size_t row, size_t K, size_t col) {
+// The element a kernel reads, w[row][col] of a matrix [N][K]: the BF16 value, or s[row] * float(q) in F32. Kernels
+// are written once over the weight type; the BF16 form stays for the fixture tests.
+__device__ __forceinline__ float w_at(const gpu::bf16* w, size_t row, size_t K, size_t col) {
+  return __bfloat162float(w[row * K + col]);
+}
+__device__ __forceinline__ float w_at(const W8& w, size_t row, size_t K, size_t col) {
   return w.s[row] * static_cast<float>(w.q[row * K + col]);
+}
+// Eight consecutive elements w[row][col .. col + 7] in one load (col % 8 == 0, K % 8 == 0: 16 or 8 aligned bytes).
+__device__ __forceinline__ void w_load8(const gpu::bf16* w, size_t row, size_t K, size_t col, float* f) {
+  const uint4 u = *reinterpret_cast<const uint4*>(w + row * K + col);
+  const gpu::bf16x2* h = reinterpret_cast<const gpu::bf16x2*>(&u);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float2 v = __bfloat1622float2(h[i]);
+    f[2 * i] = v.x;
+    f[2 * i + 1] = v.y;
+  }
+}
+__device__ __forceinline__ void w_load8(const W8& w, size_t row, size_t K, size_t col, float* f) {
+  const uint2 u = *reinterpret_cast<const uint2*>(w.q + row * K + col);
+  const int8_t* q = reinterpret_cast<const int8_t*>(&u);
+  const float s = w.s[row];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) f[i] = s * static_cast<float>(q[i]);
 }
 #endif
 
