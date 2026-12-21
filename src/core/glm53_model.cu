@@ -118,63 +118,78 @@ Glm53Model::~Glm53Model() {
   for (void* p : owned_) gpu::device_free(p);
 }
 
+void* Glm53Model::session_alloc(size_t bytes, const char* what) {
+  void* p = nullptr;
+  check(session_mem_ ? session_mem_->alloc(&p, bytes) : gpu::device_alloc(&p, bytes), what);
+  if (const gpu::Error e = gpu::memset_sync(p, 0, bytes); e != gpu::kSuccess) {
+    if (session_mem_) session_mem_->free(p); else gpu::device_free(p);
+    check(e, what);
+  }
+  return p;
+}
+
+// Rule: every allocation is in the session the moment it exists, so a failure at any later one closes what the OPEN
+// took: a KDA layer's state alone is 4 MiB, and a pressured box fails late allocations first.
 Glm53Session Glm53Model::open_session() {
   const Glm53Config& c = w_.config();
   Glm53Session s;
-  const size_t state = size_t(c.kda_heads) * c.kda_head_dim * c.kda_head_dim * 4;
-  const size_t conv = size_t(3) * (c.conv_kernel - 1) * c.kda_heads * c.kda_head_dim * 4;
-  for (const Glm53Layer& L : w_.layers()) {
-    if (L.mixer == Glm53Mixer::kKda) {
-      void *a = nullptr, *b = nullptr;
-      check(gpu::device_alloc(&a, state), "session state");
-      check(gpu::device_alloc(&b, conv), "session conv");
-      check(gpu::memset_sync(a, 0, state), "session state");
-      check(gpu::memset_sync(b, 0, conv), "session conv");
-      s.kda_state.push_back(static_cast<float*>(a));
-      s.kda_conv.push_back(static_cast<float*>(b));
-    } else {
-      const size_t bytes = dsa_cache_bytes(c, max_context_);
-      void* a = nullptr;
-      check(gpu::device_alloc(&a, bytes), "session DSA cache");
-      check(gpu::memset_sync(a, 0, bytes), "session DSA cache");
-      auto* p = static_cast<gpu::bf16*>(a);
-      const size_t latent = size_t(max_context_) * c.kv_lora_rank, pooled = size_t(max_context_ / c.index_kpool + 1) * c.index_head_dim;
+  try {
+    const size_t layers = w_.layers().size(), spec = draft_rows_ > 0 ? layers : 0;
+    s.kda_state.reserve(layers);
+    s.kda_conv.reserve(layers);
+    s.dsa.reserve(layers + 1);
+    s.kda_steps.reserve(spec);
+    s.dsa_keep.reserve(spec);
+    const size_t state = size_t(c.kda_heads) * c.kda_head_dim * c.kda_head_dim * 4;
+    const size_t conv = size_t(3) * (c.conv_kernel - 1) * c.kda_heads * c.kda_head_dim * 4;
+    const size_t latent = size_t(max_context_) * c.kv_lora_rank,
+                 pooled = size_t(max_context_ / c.index_kpool + 1) * c.index_head_dim;
+    auto dsa_cache = [&](const char* what) {
+      auto* p = static_cast<gpu::bf16*>(session_alloc(dsa_cache_bytes(c, max_context_), what));
       s.dsa.push_back({p, p + latent, p + latent + pooled});
+    };
+    for (const Glm53Layer& L : w_.layers()) {
+      if (L.mixer == Glm53Mixer::kKda) {
+        s.kda_state.push_back(static_cast<float*>(session_alloc(state, "session state")));
+        s.kda_conv.push_back(static_cast<float*>(session_alloc(conv, "session conv")));
+      } else {
+        dsa_cache("session DSA cache");
+      }
     }
-  }
-  auto dev = [&](size_t bytes, const char* what) {
-    void* a = nullptr;
-    check(gpu::device_alloc(&a, bytes), what);
-    check(gpu::memset_sync(a, 0, bytes), what);
-    return a;
-  };
-  if (draft_rows_ > 0) {
-    for (size_t i = 0; i < s.kda_state.size(); ++i) {
-      s.kda_steps.push_back(draft_rows_ > 1 ? static_cast<float*>(dev(size_t(draft_rows_ - 1) *
-                                                                           k::kda_step_floats(c.kda_heads) * 4,
-                                                                       "session KDA steps"))
-                                            : nullptr);
+    if (draft_rows_ > 0) {
+      for (size_t i = 0; i < s.kda_state.size(); ++i) {
+        s.kda_steps.push_back(draft_rows_ > 1
+                                  ? static_cast<float*>(session_alloc(
+                                        size_t(draft_rows_ - 1) * k::kda_step_floats(c.kda_heads) * 4,
+                                        "session KDA steps"))
+                                  : nullptr);
+      }
+      for (size_t i = 0; i < s.dsa.size(); ++i)
+        s.dsa_keep.push_back(static_cast<gpu::bf16*>(
+            session_alloc(k::kDsaTailBytes + size_t(draft_rows_) * k::kDsaKeyRowBytes, "session DSA keep")));
     }
-    for (size_t i = 0; i < s.dsa.size(); ++i)
-      s.dsa_keep.push_back(static_cast<gpu::bf16*>(
-          dev(k::kDsaTailBytes + size_t(draft_rows_) * k::kDsaKeyRowBytes, "session DSA keep")));
-  }
-  if (w_.draft()) {  // the draft layer's cache after the target layers'
-    auto* p = static_cast<gpu::bf16*>(dev(dsa_cache_bytes(c, max_context_), "session draft cache"));
-    const size_t latent = size_t(max_context_) * c.kv_lora_rank, pooled = size_t(max_context_ / c.index_kpool + 1) * c.index_head_dim;
-    s.dsa.push_back({p, p + latent, p + latent + pooled});
-    s.draft_mark_tail = static_cast<gpu::bf16*>(dev(k::kDsaTailBytes, "session draft mark"));
+    if (w_.draft()) {  // the draft layer's cache after the target layers'
+      dsa_cache("session draft cache");
+      s.draft_mark_tail = static_cast<gpu::bf16*>(session_alloc(k::kDsaTailBytes, "session draft mark"));
+    }
+  } catch (...) {
+    close_session(s);
+    throw;
   }
   return s;
 }
 
 void Glm53Model::close_session(Glm53Session& s) {
-  for (float* p : s.kda_state) gpu::device_free(p);
-  for (float* p : s.kda_conv) gpu::device_free(p);
-  for (const k::DsaCache& d : s.dsa) gpu::device_free(d.latent);
-  for (float* p : s.kda_steps) gpu::device_free(p);
-  for (gpu::bf16* p : s.dsa_keep) gpu::device_free(p);
-  if (s.draft_mark_tail) gpu::device_free(s.draft_mark_tail);
+  auto release = [&](void* p) {
+    if (!p) return;
+    if (session_mem_) session_mem_->free(p); else gpu::device_free(p);
+  };
+  for (float* p : s.kda_state) release(p);
+  for (float* p : s.kda_conv) release(p);
+  for (const k::DsaCache& d : s.dsa) release(d.latent);
+  for (float* p : s.kda_steps) release(p);
+  for (gpu::bf16* p : s.dsa_keep) release(p);
+  if (s.draft_mark_tail) release(s.draft_mark_tail);
   s = Glm53Session{};
 }
 
