@@ -117,7 +117,7 @@ the answer on stage 0 with `advisor_peer_lost` and the next prompt goes out when
 `HELLO`'s build names the binary's sha256 and its manifest the checkpoint (revision and digest) and the cut, so
 stages of different builds or splits never pair. Stage 1 holds at most four conversations per connection (each holds
 its cache); one more `OPEN` is answered by `ERROR` `oom`, checked before anything of it is copied (a drafted `OPEN`'s
-ids, a flagged one's offer), and an allocation that fails while an `OPEN` is admitted is that `OPEN`'s `ERROR` `oom`. A logit row with a non-finite value fails the answer
+ids, a flagged one's offer), and an allocation that fails while an `OPEN` is admitted is that `OPEN`'s `ERROR` `oom`; any message whose handling fails on stage 1 ends that conversation with `ERROR`, never the stage. A logit row with a non-finite value fails the answer
 instead of picking. Every answer line names its run (the binary, checkpoint, cut, stop set, chunk, max_new and the
 prompt ids' sha256); a run resumes only into an `--out` of the same run and a prompt whose render differs from the
 reference's hash is refused, both before the model loads (exit 5).
