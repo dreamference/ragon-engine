@@ -31,9 +31,10 @@ void check(gpu::Error e, const std::string& what) {
 // Rule: the uploader is told the exact bytes the load will take (one walk below, run twice: plan, then load), so the
 // stage is one device block. Without it every slice went into 64 MiB blocks; 13.5 MiB experts fill four of them per
 // block, and layers 0-23 (88.2 GiB) held 106.8 GiB, past what a 128 GB box has with the model server stopped.
-Glm53Weights::Glm53Weights(const std::string& dir, const Glm53Config& cfg, const Glm53Stage& stage)
+Glm53Weights::Glm53Weights(const std::string& dir, const Glm53Config& cfg, const Glm53Stage& stage,
+                           const std::vector<std::string>& local_shards)
     : cfg_(cfg), stage_(stage) {
-  const Checkpoint ck(dir);
+  const Checkpoint ck(dir, local_shards);
   const Glm53LoadPlan plan = Glm53Weights(ck, cfg, stage, nullptr).plan_;
   up_ = std::make_unique<Uploader>(allocations_);
   up_->expect(plan.held);
@@ -50,8 +51,9 @@ Glm53Weights::Glm53Weights(const Checkpoint& ck, const Glm53Config& cfg, const G
   plan_.transient = Uploader::staging_bytes() + scratch_[0] + scratch_[1];
 }
 
-Glm53LoadPlan Glm53Weights::plan(const std::string& dir, const Glm53Config& cfg, const Glm53Stage& stage) {
-  return Glm53Weights(Checkpoint(dir), cfg, stage, nullptr).plan_;
+Glm53LoadPlan Glm53Weights::plan(const std::string& dir, const Glm53Config& cfg, const Glm53Stage& stage,
+                                 const std::vector<std::string>& local_shards) {
+  return Glm53Weights(Checkpoint(dir, local_shards), cfg, stage, nullptr).plan_;
 }
 
 // Every tensor of the stage in load order; while planning only the slices and the scratch sizes are counted.

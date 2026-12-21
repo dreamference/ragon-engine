@@ -79,6 +79,9 @@ class StageModel {
   }
 };
 
+inline constexpr link::Ms kPrefillDeadline{60000};
+inline constexpr link::Ms kReplyDeadline{30000};
+
 struct GenerateConfig {
   uint32_t max_new = 0;
   std::vector<uint32_t> stop;  // a generated token in this set ends the answer; it is kept (compare.py counts it)
@@ -88,8 +91,8 @@ struct GenerateConfig {
   // max_new = forced.size() + 1 the last pick is the engine's choice after a capture's prefix. A stop id inside the
   // forced tokens does not end the answer.
   std::vector<uint32_t> forced;
-  link::Ms chunk_deadline{60000};
-  link::Ms decode_deadline{30000};
+  link::Ms chunk_deadline{kPrefillDeadline};
+  link::Ms decode_deadline{kReplyDeadline};
   bool confirm_admission = false;  // wait for the last stage before computing the first row
 };
 

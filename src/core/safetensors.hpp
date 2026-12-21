@@ -63,7 +63,8 @@ class MappedFile {
 class Checkpoint {
  public:
   // `dir` holds config.json, model.safetensors.index.json and the shards.
-  explicit Checkpoint(const std::string& dir);
+  // An explicit stage shard list avoids opening siblings that live on other machines.
+  explicit Checkpoint(const std::string& dir, const std::vector<std::string>& local_shards = {});
   // One named file of a directory (a LoRA adapter's adapter_model.safetensors), without an index.
   Checkpoint(const std::string& dir, const std::string& file);
 

@@ -3,9 +3,12 @@
 #include <openssl/evp.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <memory>
+#include <set>
 #include <sstream>
 
 #include "advisor/pair.hpp"
@@ -51,7 +54,24 @@ std::string ids_sha256(const std::vector<uint32_t>& ids) {
   return sha256_hex(dumped + "]");
 }
 
-std::string file_sha256(const fs::path& path) { return sha256_hex(read_all(path)); }
+std::string file_sha256(const fs::path& path) {
+  std::ifstream input(path, std::ios::binary);
+  if (!input) throw std::runtime_error("cannot read " + path.string());
+  std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> hash(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+  if (!hash || EVP_DigestInit_ex(hash.get(), EVP_sha256(), nullptr) != 1)
+    throw std::runtime_error("cannot initialize checkpoint digest");
+  std::array<char, 65536> buffer;
+  while (input) {
+    input.read(buffer.data(), buffer.size());
+    if (EVP_DigestUpdate(hash.get(), buffer.data(), size_t(input.gcount())) != 1)
+      throw std::runtime_error("cannot hash " + path.string());
+  }
+  unsigned char digest[EVP_MAX_MD_SIZE];
+  unsigned size = 0;
+  if (input.bad() || !input.eof() || EVP_DigestFinal_ex(hash.get(), digest, &size) != 1)
+    throw std::runtime_error("cannot finish reading " + path.string());
+  return hex(digest, size);
+}
 
 std::vector<std::string> render_mismatches(const std::vector<PairJob>& jobs) {
   std::vector<std::string> bad;
@@ -61,7 +81,7 @@ std::vector<std::string> render_mismatches(const std::vector<PairJob>& jobs) {
   return bad;
 }
 
-nlohmann::ordered_json checkpoint_identity(const std::string& dir) {
+StageCheckpoint stage_checkpoint(const std::string& dir, int stage, const fs::path& manifest) {
   const fs::path d = fs::path(dir).lexically_normal();
   const fs::path base = d.has_filename() ? d : d.parent_path();
   std::string revision;
@@ -78,6 +98,46 @@ nlohmann::ordered_json checkpoint_identity(const std::string& dir) {
     }
   }
   if (weights.empty()) throw std::runtime_error("no *.safetensors in " + base.string());
+  const fs::path pack = manifest.empty() ? base / "manifest.json" : manifest;
+  if (stage >= 0 && (!manifest.empty() || fs::exists(pack))) {
+    const auto model = nlohmann::json::parse(read_all(pack));
+    const auto& files = model.at("files");
+    if (!files.is_array()) throw std::invalid_argument("expected a model manifest file list");
+    std::set<std::string> declared;
+    std::vector<std::string> local;
+    for (const auto& entry : files) {
+      const auto name = entry.at("name").get<std::string>();
+      if (name.empty() || name == "." || name == ".." || name.find('\0') != std::string::npos ||
+          name.find_first_of("/\\:") != std::string::npos ||
+          !declared.insert(name).second)
+        throw std::invalid_argument("invalid or duplicate model manifest file name");
+      const auto& half = entry.at("half");
+      if (half.is_null() || half.get<int>() == stage) {
+        if (!fs::is_regular_file(base / name)) throw std::runtime_error("missing checkpoint file: " + name);
+        if (file_sha256(base / name) != entry.at("sha256").get<std::string>())
+          throw std::runtime_error("checkpoint hash mismatch: " + name);
+        if (fs::path(name).extension() == ".safetensors") local.push_back(name);
+      }
+    }
+    if (local.empty()) throw std::runtime_error("no weights assigned to stage " + std::to_string(stage));
+    for (const auto& weight : weights)
+      if (!declared.count(weight.first)) throw std::runtime_error("unlisted checkpoint shard: " + weight.first);
+    return {{{"revision", revision}, {"manifest_sha256", sha256_hex(acc + model.dump())}}, std::move(local)};
+  }
+  if (stage >= 0 && fs::exists(base / "model.safetensors.index.json")) {
+    const auto index = nlohmann::json::parse(read_all(base / "model.safetensors.index.json"));
+    const auto& mapping = index.at("weight_map");
+    if (!mapping.is_object()) throw std::invalid_argument("expected a checkpoint weight map");
+    std::set<std::string> indexed;
+    for (const auto& shard : mapping) indexed.insert(shard.get<std::string>());
+    std::vector<std::string> local;
+    for (const auto& weight : weights) {
+      const auto& name = weight.first;
+      if (!indexed.count(name)) throw std::runtime_error("unindexed checkpoint shard: " + name);
+      local.push_back(name);
+    }
+    return {{{"revision", revision}, {"index_sha256", sha256_hex(acc)}}, std::move(local)};
+  }
   std::sort(weights.begin(), weights.end());
   for (const auto& [name, size] : weights) acc += name + " " + std::to_string(size) + "\n";
   char digest[17];
@@ -85,7 +145,11 @@ nlohmann::ordered_json checkpoint_identity(const std::string& dir) {
   nlohmann::ordered_json j;
   j["revision"] = revision;
   j["digest"] = digest;
-  return j;
+  return {std::move(j), {}};
+}
+
+nlohmann::ordered_json checkpoint_identity(const std::string& dir) {
+  return stage_checkpoint(dir, -1).identity;
 }
 
 AnsweredMap read_answered(std::istream& in, const nlohmann::ordered_json& run) {

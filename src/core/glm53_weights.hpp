@@ -84,10 +84,12 @@ class Glm53Weights {
  public:
   // Uploads target layers [stage.layer_begin, stage.layer_end) of the checkpoint in `dir`, plus the embedding
   // (stage.embed) or the final norm and lm_head (stage.head). Throws on a missing tensor or an unexpected shape.
-  Glm53Weights(const std::string& dir, const Glm53Config& cfg, const Glm53Stage& stage);
+  Glm53Weights(const std::string& dir, const Glm53Config& cfg, const Glm53Stage& stage,
+               const std::vector<std::string>& local_shards = {});
   ~Glm53Weights();
   // The plan of the same load from the checkpoint's headers (no device memory is touched).
-  static Glm53LoadPlan plan(const std::string& dir, const Glm53Config& cfg, const Glm53Stage& stage);
+  static Glm53LoadPlan plan(const std::string& dir, const Glm53Config& cfg, const Glm53Stage& stage,
+                            const std::vector<std::string>& local_shards = {});
   Glm53Weights(const Glm53Weights&) = delete;
   Glm53Weights& operator=(const Glm53Weights&) = delete;
 

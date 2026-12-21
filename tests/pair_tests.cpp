@@ -268,7 +268,8 @@ struct ChainStage {
   std::unique_ptr<Link> incoming, outgoing;
   std::unique_ptr<StageServer> server;
   std::thread thread;
-  ChainStage(uint32_t index, uint32_t count) : model(index, index, 3, false, {}, count) {}
+  ChainStage(uint32_t index, uint32_t count, Ms delay)
+      : model(index, index, 3, false, delay, count) {}
   ~ChainStage() {
     if (server) server->stop();
     if (thread.joinable()) thread.join();
@@ -277,20 +278,22 @@ struct ChainStage {
 
 struct Chain {
   std::vector<std::unique_ptr<ChainStage>> nodes;
-  Chain(uint32_t count, uint32_t refuse_at = 0) : nodes(count) {
+  Chain(uint32_t count, uint32_t refuse_at = 0, Ms final_delay = {}) : nodes(count) {
     std::vector<OwnKey> keys(count);
     for (auto& k : keys) k = key();
     for (uint32_t n = count; n-- > 0;) {
-      auto& node = nodes[n] = std::make_unique<ChainStage>(n, count);
+      auto& node = nodes[n] = std::make_unique<ChainStage>(n, count, n + 1 == count ? final_delay : Ms(0));
       if (n + 1 < count) {
         auto cfg = config(n, false, keys[n], keys[n+1], nodes[n+1]->incoming->port());
         cfg.me.stages = count;
+        if (final_delay.count()) cfg.max_message = cfg.window = 3 * kModel.row_bytes;
         node->outgoing = std::make_unique<Link>(cfg);
         if (!node->outgoing->wait_up(Ms(3000))) throw std::runtime_error("test stage did not connect");
       }
       if (n > 0) {
         auto cfg = config(n, true, keys[n], keys[n-1], 0);
         cfg.me.stages = count;
+        if (final_delay.count()) cfg.max_message = cfg.window = 3 * kModel.row_bytes;
         node->incoming = std::make_unique<Link>(cfg);
         node->server = std::make_unique<StageServer>(node->model, *node->incoming, n == refuse_at ? 0 : 1,
                                                      nullptr, node->outgoing.get());
@@ -318,7 +321,7 @@ struct Chain {
 
 void test_chain_order() {
   const auto p = prompt_of(11, 2);
-  for (uint32_t count : {2u, 4u}) {
+  for (uint32_t count : {2u, 3u, 4u}) {
     Chain chain(count);
     Standin whole(0, count-1, 3, false, {}, count);
     Driver oracle(whole, nullptr);
@@ -333,29 +336,46 @@ void test_chain_order() {
 }
 
 void test_chain_refuse() {
-  for (uint32_t refused : {1u, 2u, 3u}) {
-    Chain chain(4, refused);
-    const auto a = chain.generate(prompt_of(5, 1), 2);
-    expect(a.end == Answer::End::kFailed && a.code == Code::kOom && a.tokens.empty() &&
-           a.why.find("stage " + std::to_string(refused)) != std::string::npos &&
-           std::all_of(chain.nodes.begin(), chain.nodes.end(), [](const auto& n) { return n->model.rows_run() == 0; }),
-           "stage " + std::to_string(refused) + " refuses before any prompt rows run");
-    expect(chain.released(), "admission refusal rolls back previously opened stages");
+  for (uint32_t count : {2u, 3u, 4u}) {
+    for (uint32_t refused = 1; refused < count; ++refused) {
+      Chain chain(count, refused);
+      const auto a = chain.generate(prompt_of(5, 1), 2);
+      expect(a.end == Answer::End::kFailed && a.code == Code::kOom && a.tokens.empty() &&
+             a.why.find("stage " + std::to_string(refused)) != std::string::npos &&
+             std::all_of(chain.nodes.begin(), chain.nodes.end(), [](const auto& n) { return n->model.rows_run() == 0; }),
+             "stage " + std::to_string(refused) + " refuses before any prompt rows run");
+      expect(chain.released(), "admission refusal rolls back previously opened stages");
+    }
   }
 }
 
 void test_chain_loss() {
-  Chain chain(4);
-  const auto p = prompt_of(3, 5);
-  chain.nodes[0]->model.before_tokens = [&] {
-    if (chain.nodes[0]->model.rows_run() == p.size()) chain.nodes[2].reset();
-  };
-  const auto start = std::chrono::steady_clock::now();
-  const auto a = chain.generate(p, 4);
-  expect(a.end == Answer::End::kFailed && a.code == Code::kPeerLost && a.tokens.size() == 1 && a.why.find("stage 2") != std::string::npos &&
-         std::chrono::steady_clock::now() - start < Ms(2500),
-         "loss of the second intermediate reaches the live driver before its five-second deadline");
-  expect(chain.released(), "loss frees surviving stages");
+  for (uint32_t count : {2u, 3u, 4u}) {
+    Chain chain(count);
+    const uint32_t lost = count == 4 ? 2 : 1;
+    const auto p = prompt_of(3, 5);
+    chain.nodes[0]->model.before_tokens = [&] {
+      if (chain.nodes[0]->model.rows_run() == p.size()) chain.nodes[lost].reset();
+    };
+    const auto start = std::chrono::steady_clock::now();
+    const auto a = chain.generate(p, 4);
+    expect(a.end == Answer::End::kFailed && a.code == Code::kPeerLost && a.tokens.size() == 1 &&
+           (lost == 1 || a.why.find("stage 2") != std::string::npos) &&
+           std::chrono::steady_clock::now() - start < Ms(2500),
+           std::to_string(count) + " stages: active receiver loss reaches the driver before its deadline");
+    expect(chain.released(), "loss frees surviving stages");
+  }
+}
+
+void test_chain_backpressure() {
+  // Three chunks fill the one-chunk window behind a slow final stage.
+  const auto prompt = prompt_of(9, 2);
+  Chain chain(4, 0, Ms(1250));
+  const auto answer = chain.generate(prompt, 1);
+  const auto expected = standin::reference({kModel.row_bytes, 4, kModel.vocab}, prompt, 1);
+  expect(answer.end == Answer::End::kMaxNew && answer.tokens == expected,
+         "four stages: a blocked prefill hop waits for credit and returns the reference token");
+  expect(chain.released(), "slow prefill releases all stages");
 }
 
 void test_dedicated_admission() {
@@ -1432,7 +1452,7 @@ int main(int argc, char** argv) {
     const char* name;
     void (*fn)();
   } cases[] = {{"chain-order", test_chain_order}, {"chain-refuse", test_chain_refuse},
-               {"chain-loss", test_chain_loss}, {"dedicated-admission", test_dedicated_admission},
+               {"chain-loss", test_chain_loss}, {"chain-backpressure", test_chain_backpressure}, {"dedicated-admission", test_dedicated_admission},
                {"payload", test_picks_payload}, {"single", test_single},   {"pair", test_pair},
                {"wrong", test_wrong},           {"kill", test_kill},       {"pick", test_pick},
                {"run", test_run_record},        {"cap", test_session_cap}, {"release", test_release},

@@ -34,6 +34,21 @@ if(Python3_FOUND)
   add_test(NAME advisor_pair_switch COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/test_advisor_pair_launch.py)
 endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  # Exercise the actual CLI with a four-layer CPU model when its tokenizer dependencies are available.
+  find_package(PkgConfig QUIET)
+  if(PkgConfig_FOUND)
+    pkg_check_modules(PAIR_TEXT QUIET IMPORTED_TARGET libpcre2-8 icu-uc)
+  endif()
+  find_program(PAIR_KEYGEN ssh-keygen)
+  if(Python3_FOUND AND TARGET PkgConfig::PAIR_TEXT AND PAIR_KEYGEN)
+    add_executable(ragon-pair-cli-tests tools/ragon_glm53_pair.cpp src/core/glm53_config.cpp src/core/safetensors.cpp
+                   src/serve/host_memory.cpp src/tokenizer/tokenizer.cpp src/tokenizer/chat_template.cpp)
+    target_include_directories(ragon-pair-cli-tests BEFORE PRIVATE tests/advisor_fixture)
+    target_link_libraries(ragon-pair-cli-tests PRIVATE ragon_pair PkgConfig::PAIR_TEXT)
+    add_test(NAME advisor_pair_cli COMMAND ${Python3_EXECUTABLE}
+             ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/advisor_pair_cli.py $<TARGET_FILE:ragon-pair-cli-tests> ${PAIR_KEYGEN})
+    set_tests_properties(advisor_pair_cli PROPERTIES TIMEOUT 90)
+  endif()
   # The traffic shaper uses accept4 and MSG_NOSIGNAL.
   add_executable(ragon-link-tests tests/link_tests.cpp)
   target_link_libraries(ragon-link-tests PRIVATE ragon_link)

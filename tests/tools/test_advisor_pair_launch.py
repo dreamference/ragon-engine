@@ -42,7 +42,7 @@ class PairLaunchTest(unittest.TestCase):
             self.assertEqual(run.stdout, "")
 
     def test_on(self):
-        for cuts in ("24", "12,24,36"):
+        for cuts in ("24", "12,24", "12,24,36"):
             with self.subTest(cuts=cuts):
                 run = self.launch("[features]\nadvisor_windows_pair = true", "--cuts", cuts)
                 self.assertEqual((run.returncode, run.stdout.strip()), (0, f"1 --stage 0 --stage-cuts {cuts}"))

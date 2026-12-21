@@ -336,7 +336,7 @@ void StageServer::downstream_event(Event& e) {
       fail(id, hop.epoch, Code::kProtocol, "unexpected downstream reply");
       return;
     }
-    if (link_.send(hop.epoch, reply, std::move(e.msg.payload), Ms(1000)) != Code::kNone ||
+    if (link_.send(hop.epoch, reply, std::move(e.msg.payload), kReplyDeadline) != Code::kNone ||
         reply.kind == Kind::Error) forget(id);
     return;
   }
@@ -401,7 +401,7 @@ void StageServer::run() {
         hop.next_id = next_id_;
         Header open = in;
         open.session = hop.next_id;
-        const Code code = downstream_->send(hop.next_epoch, open, std::move(e.msg.payload), Ms(1000));
+        const Code code = downstream_->send(hop.next_epoch, open, std::move(e.msg.payload), kPrefillDeadline);
         if (code != Code::kNone) fail(id, e.epoch, code, "OPEN to stage " + std::to_string(link_.identity().stage + 1) + " failed");
         continue;  // the last stage returns admission through every hop
       }
@@ -427,7 +427,7 @@ void StageServer::run() {
       ack.kind = Kind::Ack;
       ack.session = id;
       ack.step = at;
-      if (link_.send(e.epoch, ack, {}, Ms(30000)) != Code::kNone) {
+      if (link_.send(e.epoch, ack, {}, kReplyDeadline) != Code::kNone) {
         forget(id);
       }
       continue;
@@ -482,7 +482,7 @@ void StageServer::run() {
         stage_.read_rows(rows.data());
         Header forward = in;
         forward.session = it->second.next_id;
-        const Code code = downstream_->send(it->second.next_epoch, forward, std::move(rows), Ms(1000));
+        const Code code = downstream_->send(it->second.next_epoch, forward, std::move(rows), kPrefillDeadline);
         if (code != Code::kNone) fail(id, e.epoch, code, "ROWS to stage " + std::to_string(link_.identity().stage + 1) + " failed");
         else rows_done_ += in.rows;
         continue;
@@ -509,7 +509,7 @@ void StageServer::run() {
       continue;
     }
     rows_done_ += in.rows;
-    if (link_.send(e.epoch, out, std::move(payload), Ms(30000)) != Code::kNone) {
+    if (link_.send(e.epoch, out, std::move(payload), kReplyDeadline) != Code::kNone) {
       forget(id);
     }
   }

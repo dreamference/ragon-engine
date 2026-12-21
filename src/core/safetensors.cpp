@@ -122,7 +122,11 @@ void MappedFile::read(size_t offset, size_t n, void* dst, int lane) const {
 }
 #endif
 
-Checkpoint::Checkpoint(const std::string& dir) : dir_(dir) {
+Checkpoint::Checkpoint(const std::string& dir, const std::vector<std::string>& local_shards) : dir_(dir) {
+  if (!local_shards.empty()) {
+    for (const auto& shard : local_shards) add_shard(shard);
+    return;
+  }
   // A sharded checkpoint has an index; a small one (the drafter) is a single model.safetensors.
   std::set<std::string> shards;
   std::ifstream index_file(dir + "/model.safetensors.index.json");

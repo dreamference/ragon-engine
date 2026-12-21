@@ -23,13 +23,15 @@ class Glm53StageModel final : public StageModel {
  public:
   // Loads layers [first, last] (inclusive, as the tool's --layers) of the checkpoint in `dir`: the embedding when
   // first is 0, the head when last is the model's last layer.
-  Glm53StageModel(const std::string& dir, int first, int last, int max_chunk, int max_context, int index = -1);
+  Glm53StageModel(const std::string& dir, int first, int last, int max_chunk, int max_context, int index = -1,
+                  const std::vector<std::string>& local_shards = {});
   // Check that this process owns exactly its declared slice of the shared manifest.
   static void check_split(int layers, const std::vector<int>& cuts, int stage, int first, int last);
   // The device bytes the same stage plans to hold with `sessions` conversations open, from the checkpoint's headers
   // before anything loads: the weights' blocks and the load's staging, the model's scratch, the sessions, the rows.
   // A context reuse store's region is added by the caller (advisor::plan_with_reuse).
-  static size_t plan_bytes(const std::string& dir, int first, int last, int max_chunk, int max_context, int sessions, int index = -1);
+  static size_t plan_bytes(const std::string& dir, int first, int last, int max_chunk, int max_context, int sessions, int index = -1,
+                           const std::vector<std::string>& local_shards = {});
 #ifdef _WIN32
   static long dedicated_available_mb();
 #endif
