@@ -9,6 +9,7 @@
 #include <limits>
 #include <new>
 #include <stdexcept>
+#include <string_view>
 #include <string>
 
 #include "advisor/reuse.hpp"
@@ -32,7 +33,7 @@ double ms_since(std::chrono::steady_clock::time_point t) {
 }
 
 // An ERROR frame's payload: the code u32, then the reason in words.
-std::vector<uint8_t> error_payload(Code code, const std::string& why) {
+std::vector<uint8_t> error_payload(Code code, std::string_view why) {
   std::vector<uint8_t> p(4 + why.size());
   const uint32_t c = uint32_t(code);
   std::memcpy(p.data(), &c, 4);
@@ -132,7 +133,8 @@ std::vector<uint8_t> open_payload(const std::vector<uint32_t>& prompt, uint32_t 
 namespace {
 
 // OPEN's JSON object, read in place by JSON's grammar: the three draft fields at the top level, every other value
-// skipped. Nesting deeper than 32 is refused: an OPEN header never nests, and the recursion stays bounded.
+// skipped. Nesting deeper than 32 is refused: an OPEN header never nests, and the recursion stays bounded. Nothing is
+// allocated (keys are compared in a fixed buffer), so a request is read before admission at no cost in memory.
 class OpenHeader {
  public:
   explicit OpenHeader(const std::vector<uint8_t>& p) : p_(p) {}
@@ -144,12 +146,12 @@ class OpenHeader {
     if (!eat('}')) {
       do {
         ws();
-        std::string key;
+        Key key;
         if (!string(&key)) return false;
         ws();
         if (!eat(':')) return false;
         ws();
-        Field* f = key == "prompt_tokens" ? &n : key == "draft" ? &k : key == "context" ? &c : nullptr;
+        Field* f = key.is("prompt_tokens") ? &n : key.is("draft") ? &k : key.is("context") ? &c : nullptr;
         if (f ? (f->present || !integer(&f->v)) : !value(1)) return false;
         if (f) f->present = true;
         ws();
@@ -159,25 +161,26 @@ class OpenHeader {
     *end = i_;
     return true;
   }
-  // Whether the object names `key` at its top level before anything that is not JSON: every value is skipped by
-  // JSON's grammar alone and keys may repeat, so a field that read() refuses does not hide the key behind it.
-  bool names(const char* key) {
+  // Whether the object names "draft" at its top level: every value is skipped by JSON's grammar alone and keys may
+  // repeat, so a field that read() refuses does not hide the key behind it. Absent only when the object was read to
+  // its closing brace; a scan that stops before it (text that is not JSON, nesting past 32) cannot rule the key out.
+  DraftKey draft_key() {
     ws();
-    if (!eat('{')) return false;
+    if (!eat('{')) return DraftKey::kUnread;
     ws();
-    if (eat('}')) return false;
+    if (eat('}')) return DraftKey::kAbsent;
     do {
       ws();
-      std::string k;
-      if (!string(&k)) return false;
-      if (k == key) return true;
+      Key k;
+      if (!string(&k)) return DraftKey::kUnread;
+      if (k.is("draft")) return DraftKey::kNamed;
       ws();
-      if (!eat(':')) return false;
+      if (!eat(':')) return DraftKey::kUnread;
       ws();
-      if (!value(1)) return false;
+      if (!value(1)) return DraftKey::kUnread;
       ws();
     } while (eat(','));
-    return false;
+    return eat('}') ? DraftKey::kAbsent : DraftKey::kUnread;
   }
   // After read(): only JSON whitespace up to the payload's end (an OPEN without drafts is the object and nothing else).
   bool only_whitespace_left() {
@@ -190,6 +193,19 @@ class OpenHeader {
   } n, k, c;
 
  private:
+  // A key decoded into 16 bytes: the longest name looked for has 13, so a longer key names none of them.
+  struct Key {
+    char s[16];
+    size_t n = 0;
+    void push_back(char ch) {
+      if (n < sizeof s) s[n] = ch;
+      ++n;
+    }
+    bool is(const char* w) const {
+      const size_t m = std::strlen(w);
+      return n == m && std::memcmp(s, w, m) == 0;
+    }
+  };
   bool more() const { return i_ < p_.size(); }
   bool eat(char ch) {
     if (!more() || p_[i_] != uint8_t(ch)) return false;
@@ -209,7 +225,7 @@ class OpenHeader {
   // A string as JSON text holds it: UTF-8 throughout (no overlong form, no surrogate, at most U+10FFFF) and
   // a \\u escape of a surrogate only as a high-low pair, so every string decodes to Unicode. *out (when given) gets it
   // with its escapes resolved, a \\u escape above 0x7f as 0x01 (no key has one).
-  bool string(std::string* out) {
+  bool string(Key* out) {
     if (!eat('"')) return false;
     while (more()) {
       const uint8_t ch = p_[i_++];
@@ -241,7 +257,7 @@ class OpenHeader {
   }
   // The rest of a UTF-8 sequence whose lead byte (above 0x7f) was just read: 1 to 3 continuation bytes, the first one's
   // range narrowed after E0, ED, F0 and F4 so that overlong forms, surrogates and code points past U+10FFFF fail.
-  bool utf8(uint8_t lead, std::string* out) {
+  bool utf8(uint8_t lead, Key* out) {
     int tail = 0;
     uint8_t lo = 0x80, hi = 0xbf;
     if (lead >= 0xc2 && lead <= 0xdf) {
@@ -334,8 +350,9 @@ class OpenHeader {
 
 }  // namespace
 
-bool parse_open(const std::vector<uint8_t>& payload, DraftState* st) {
+bool parse_open(const std::vector<uint8_t>& payload, DraftState* st, size_t* ids_at) {
   *st = DraftState{};
+  *ids_at = payload.size();
   if (payload.empty()) return true;  // an OPEN without a header: no drafts
   OpenHeader h(payload);
   size_t end = 0;
@@ -348,12 +365,16 @@ bool parse_open(const std::vector<uint8_t>& payload, DraftState* st) {
   }
   st->k = uint32_t(h.k.v);
   st->context = h.c.v;
-  st->prompt.resize(n);
-  std::memcpy(st->prompt.data(), payload.data() + end + 1, n * 4);
+  *ids_at = end + 1;
   return true;
 }
 
-bool open_names_draft(const std::vector<uint8_t>& payload) { return OpenHeader(payload).names("draft"); }
+void open_prompt(const std::vector<uint8_t>& payload, size_t ids_at, DraftState* st) {
+  st->prompt.resize((payload.size() - ids_at) / 4);
+  std::memcpy(st->prompt.data(), payload.data() + ids_at, st->prompt.size() * 4);
+}
+
+DraftKey open_draft_key(const std::vector<uint8_t>& payload) { return OpenHeader(payload).draft_key(); }
 
 Driver::Driver(StageModel& stage, link::Link* link, PrefixReuse* reuse) : stage_(stage), link_(link), reuse_(reuse) {
   if (!stage.has_embed()) throw std::invalid_argument("the driver's stage holds the embedding");
@@ -611,11 +632,15 @@ StageServer::StageServer(StageModel& stage, link::Link& link, size_t max_session
 
 void StageServer::stop() { stop_ = true; }
 
-void StageServer::fail(uint32_t session, uint32_t epoch, Code code, const std::string& why) {
+void StageServer::fail(uint32_t session, uint32_t epoch, Code code, std::string_view why) {
   Header h;
   h.kind = Kind::Error;
   h.session = session;
-  link_.send(epoch, h, error_payload(code, why), Ms(1000));
+  // The answer is best effort: if its few bytes cannot be allocated or queued, the conversation still ends here.
+  try {
+    link_.send(epoch, h, error_payload(code, why), Ms(1000));
+  } catch (const std::exception&) {
+  }
   forget(session);
   epoch_of_.erase(session);
   draft_of_.erase(session);
@@ -624,6 +649,102 @@ void StageServer::fail(uint32_t session, uint32_t epoch, Code code, const std::s
 void StageServer::forget(uint32_t session) {
   stage_.close(session);
   if (reuse_) prompt_of_.erase(session);
+}
+
+// One OPEN: refused, or admitted (and, flagged, answered by ACK at the point it resumes from).
+void StageServer::admit(const Event& e) {
+  const Header& in = e.msg.h;
+  const uint32_t id = in.session;
+  forget(id);
+  epoch_of_.erase(id);
+  draft_of_.erase(id);
+  // The RESUME flag alone asks for reuse: an unflagged OPEN is the exchange without reuse, its payload read
+  // for drafts only (parse_open); a flagged one is checked before it is admitted. Speculation and reuse are
+  // one or the other on every stage 1, before anything is opened: a flagged OPEN that names drafts, or whose
+  // JSON object does not read to its closing brace (the key could follow where the scan stopped), is refused
+  // whether or not this stage keeps a store (a stage without one answers any other flagged OPEN by ACK 0), and
+  // a stage with a store refuses an unflagged OPEN with drafts (it holds no draft layer: the first draft step
+  // would fail after the prompt's rows ran).
+  // Admission runs in two parts. First the refusals that read the payload in place and copy nothing of it (the
+  // draft fields, the draft key, the session cap); then, for an OPEN that passed them, everything that copies or
+  // opens (the offer's check, the prompt's ids, the session) inside this request's handler: an allocation that
+  // fails there answers ERROR oom and ends this request only, and a refused OPEN never copies its ids (up to 4 bytes
+  // a context token). run() catches whatever else an OPEN throws.
+  const bool resume = (in.flags & flag::kResume) != 0;
+  DraftState ds;
+  size_t ids_at = 0;
+  if (resume) {
+    const DraftKey d = open_draft_key(e.msg.payload);
+    if (d != DraftKey::kAbsent) {
+      fail(id, e.epoch, Code::kProtocol,
+           d == DraftKey::kNamed
+               ? "open: a RESUME OPEN with drafts: speculation does not resume a prefix"
+               : "open: a RESUME OPEN whose JSON object does not read to its end: drafts cannot be ruled out");
+      return;
+    }
+  } else {
+    if (!parse_open(e.msg.payload, &ds, &ids_at)) {
+      fail(id, e.epoch, Code::kProtocol, "open: an unreadable payload");
+      return;
+    }
+    if (ds.k > 0 && reuse_) {
+      fail(id, e.epoch, Code::kProtocol, "open: drafts on a stage with context reuse: refused (no draft layer)");
+      return;
+    }
+  }
+  const size_t open_here = size_t(std::count_if(epoch_of_.begin(), epoch_of_.end(),
+                                                 [&](const auto& kv) { return kv.second == e.epoch; }));
+  if (open_here >= max_sessions_) {
+    fail(id, e.epoch, Code::kOom,
+         "open: " + std::to_string(open_here) + " conversations are open on this connection, the most it holds");
+    return;
+  }
+  std::vector<uint32_t> tokens, have;
+  try {
+    if (resume && reuse_) {
+      const std::string why = reuse_->check_offer(e.msg.payload, in.step, &tokens, &have);
+      if (!why.empty()) {
+        fail(id, e.epoch, Code::kProtocol, "open: " + why);
+        return;
+      }
+    }
+    if (ds.k > 0) open_prompt(e.msg.payload, ids_at, &ds);
+    stage_.open(id);
+    epoch_of_[id] = e.epoch;
+    if (ds.k > 0) draft_of_[id] = std::move(ds);
+  } catch (const std::exception& x) {
+    fail(id, e.epoch, Code::kOom, std::string("open: ") + x.what());
+    return;
+  }
+  if (!resume) return;
+  // Stage 0 named the points it can resume from: resume from the largest this stage holds and answer it.
+  uint32_t at = 0;
+  if (reuse_) {
+    try {
+      reuse_->begin();
+      for (uint32_t p : have) {
+        if (reuse_->restore(id, tokens, p)) {
+          at = p;
+          break;
+        }
+      }
+      prompt_of_[id] = std::move(tokens);
+    } catch (const std::bad_alloc& x) {
+      fail(id, e.epoch, Code::kOom, std::string("open: restore: ") + x.what());
+      return;
+    } catch (const std::exception& x) {
+      fail(id, e.epoch, Code::kProtocol, std::string("open: restore: ") + x.what());
+      return;
+    }
+  }
+  Header ack;
+  ack.kind = Kind::Ack;
+  ack.session = id;
+  ack.step = at;
+  if (link_.send(e.epoch, ack, {}, Ms(30000)) != Code::kNone) {
+    forget(id);
+    epoch_of_.erase(id);
+  }
 }
 
 void StageServer::run() {
@@ -647,80 +768,14 @@ void StageServer::run() {
     const Header& in = e.msg.h;
     const uint32_t id = in.session;
     if (in.kind == Kind::Open) {
-      forget(id);
-      epoch_of_.erase(id);
-      draft_of_.erase(id);
-      // The RESUME flag alone asks for reuse: an unflagged OPEN is the exchange without reuse, its payload read
-      // for drafts only (parse_open); a flagged one is checked before it is admitted. Speculation and reuse are
-      // one or the other on every stage 1, before anything is opened: a flagged OPEN that names drafts is refused
-      // whether or not this stage keeps a store (a stage without one answers any other flagged OPEN by ACK 0), and
-      // a stage with a store refuses an unflagged OPEN with drafts (it holds no draft layer: the first draft step
-      // would fail after the prompt's rows ran).
-      const bool resume = (in.flags & flag::kResume) != 0;
-      std::vector<uint32_t> tokens, have;
-      DraftState ds;
-      if (resume) {
-        if (open_names_draft(e.msg.payload)) {
-          fail(id, e.epoch, Code::kProtocol, "open: a RESUME OPEN with drafts: speculation does not resume a prefix");
-          continue;
-        }
-        if (reuse_) {
-          const std::string why = reuse_->check_offer(e.msg.payload, in.step, &tokens, &have);
-          if (!why.empty()) {
-            fail(id, e.epoch, Code::kProtocol, "open: " + why);
-            continue;
-          }
-        }
-      } else {
-        if (!parse_open(e.msg.payload, &ds)) {
-          fail(id, e.epoch, Code::kProtocol, "open: an unreadable payload");
-          continue;
-        }
-        if (ds.k > 0 && reuse_) {
-          fail(id, e.epoch, Code::kProtocol, "open: drafts on a stage with context reuse: refused (no draft layer)");
-          continue;
-        }
-      }
-      const size_t open_here = size_t(std::count_if(epoch_of_.begin(), epoch_of_.end(),
-                                                     [&](const auto& kv) { return kv.second == e.epoch; }));
-      if (open_here >= max_sessions_) {
-        fail(id, e.epoch, Code::kOom,
-             "open: " + std::to_string(open_here) + " conversations are open on this connection, the most it holds");
-        continue;
-      }
+      // No exception leaves an OPEN's handling: whatever admit() throws past its own handlers (a failed allocation
+      // in a refusal's message or the ACK's queueing) ends that OPEN with ERROR, and the server goes on.
       try {
-        stage_.open(id);
-        epoch_of_[id] = e.epoch;
-        if (ds.k > 0) draft_of_[id] = std::move(ds);
-      } catch (const std::exception& x) {
-        fail(id, e.epoch, Code::kOom, std::string("open: ") + x.what());
-        continue;
-      }
-      if (!resume) continue;
-      // Stage 0 named the points it can resume from: resume from the largest this stage holds and answer it.
-      uint32_t at = 0;
-      if (reuse_) {
-        try {
-          reuse_->begin();
-          for (uint32_t p : have) {
-            if (reuse_->restore(id, tokens, p)) {
-              at = p;
-              break;
-            }
-          }
-        } catch (const std::exception& x) {
-          fail(id, e.epoch, Code::kProtocol, std::string("open: restore: ") + x.what());
-          continue;
-        }
-        prompt_of_[id] = std::move(tokens);
-      }
-      Header ack;
-      ack.kind = Kind::Ack;
-      ack.session = id;
-      ack.step = at;
-      if (link_.send(e.epoch, ack, {}, Ms(30000)) != Code::kNone) {
-        forget(id);
-        epoch_of_.erase(id);
+        admit(e);
+      } catch (const std::bad_alloc&) {
+        fail(id, e.epoch, Code::kOom, "open: out of memory");
+      } catch (const std::exception&) {
+        fail(id, e.epoch, Code::kProtocol, "open: failed");
       }
       continue;
     }

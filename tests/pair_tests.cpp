@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cmath>
 #include <cstring>
 #include <functional>
@@ -15,6 +16,7 @@
 #include <map>
 #include <mutex>
 #include <memory>
+#include <new>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -36,6 +38,24 @@
 using namespace ragon::link;
 using namespace ragon::advisor;
 using standin::History;
+
+// A controlled allocation failure: while g_fail_size is set, the next allocation of exactly that many bytes, on any
+// thread (stage 1's server runs on its own), throws std::bad_alloc once and counts in g_fail_fired; every other
+// allocation is malloc's. A test arms it with a size only the allocation under test has.
+static std::atomic<size_t> g_fail_size{0};
+static std::atomic<int> g_fail_fired{0};
+
+void* operator new(std::size_t n) {
+  size_t want = n;
+  if (g_fail_size.load(std::memory_order_relaxed) == n && n != 0 && g_fail_size.compare_exchange_strong(want, 0)) {
+    ++g_fail_fired;
+    throw std::bad_alloc();
+  }
+  if (void* p = std::malloc(n ? n : 1)) return p;
+  throw std::bad_alloc();
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 
 namespace {
 
@@ -754,22 +774,46 @@ void test_kept() {
   expect(kept_drafts(picks({5}), {}) == 0, "kept: no drafts, nothing kept");
   std::vector<uint32_t> prompt{3, 1, 4, 1, 5};
   DraftState st;
-  expect(parse_open(open_payload(prompt, 0, 4096), &st) && st.k == 0 &&
+  // parse_open reads in place; the server copies the ids (open_prompt) only once it admits the OPEN.
+  size_t at = 0;
+  const auto read_open = [&](const std::vector<uint8_t>& p) {
+    if (!parse_open(p, &st, &at)) return false;
+    if (st.k > 0) open_prompt(p, at, &st);
+    return true;
+  };
+  {
+    const auto p = open_payload(prompt, 3, 4096);
+    g_fail_fired = 0;
+    g_fail_size = prompt.size() * 4;
+    const bool read = parse_open(p, &st, &at) && st.k == 3 && st.prompt.empty();
+    const int before = g_fail_fired;
+    bool copy_failed = false;
+    try {
+      open_prompt(p, at, &st);
+    } catch (const std::bad_alloc&) {
+      copy_failed = true;
+    }
+    g_fail_size = 0;
+    expect(read && before == 0 && copy_failed && g_fail_fired == 1,
+           "open: parse_open allocates nothing; the ids' copy is open_prompt's (the armed 20-byte fault fired " +
+               std::to_string(g_fail_fired.load()) + " time(s), " + std::to_string(before) + " in parse_open)");
+  }
+  expect(read_open(open_payload(prompt, 0, 4096)) && st.k == 0 &&
              open_payload(prompt, 0, 4096) == std::vector<uint8_t>({'{', '"', 'p', 'r', 'o', 'm', 'p', 't', '_', 't', 'o', 'k',
                                                               'e', 'n', 's', '"', ':', '5', '}'}),
          "open: without drafts the payload is unchanged");
-  expect(parse_open(open_payload(prompt, 3, 4096), &st) && st.k == 3 && st.prompt == prompt && st.context == 4096,
+  expect(read_open(open_payload(prompt, 3, 4096)) && st.k == 3 && st.prompt == prompt && st.context == 4096,
          "open: with drafts the head stage gets k, the driver's context and the prompt's ids");
-  expect(parse_open(open_payload(prompt, 3, uint64_t(1) << 40), &st) && st.context == 999999999,
+  expect(read_open(open_payload(prompt, 3, uint64_t(1) << 40)) && st.context == 999999999,
          "open: a context past 9 digits is sent as 999,999,999");
   auto bad = open_payload(prompt, 3, 4096);
   bad.pop_back();
-  expect(!parse_open(bad, &st), "open: a short id list is refused");
+  expect(!read_open(bad), "open: a short id list is refused");
   auto refused = [&](const std::string& json, size_t ids) {
     std::vector<uint8_t> p(json.begin(), json.end());
     p.resize(p.size() + ids * 4);
     try {
-      return !parse_open(p, &st);
+      return !read_open(p);
     } catch (const std::exception&) {
       return false;  // a throw escapes the server's OPEN handling
     }
@@ -780,7 +824,7 @@ void test_kept() {
   expect(refused("{\"prompt_tokens\":4611686018427387909,\"draft\":3}\n", 5),
          "open: a count past the bytes received is refused before anything is allocated");
   expect(refused("{\"draft\":3}\n", 0), "open: drafts without a prompt count are refused");
-  expect(parse_open(open_payload(prompt, 0, 4096), &st) && st.k == 0 &&
+  expect(read_open(open_payload(prompt, 0, 4096)) && st.k == 0 &&
              !refused("{\"prompt_tokens\":5,\"draft\":0}", 0),
          "open: \"draft\":0 and no draft field are both k = 0 (an OPEN of a build before drafts)");
   // The header is a JSON object read by its grammar: whitespace where JSON allows it, the fields at its top level.
@@ -788,7 +832,7 @@ void test_kept() {
     std::vector<uint8_t> p(json.begin(), json.end());
     for (size_t i = 0; i < ids; ++i) p.insert(p.end(), {uint8_t(i), 0, 0, 0});
     try {
-      return parse_open(p, &st);
+      return read_open(p);
     } catch (const std::exception&) {
       return false;
     }
@@ -1793,6 +1837,168 @@ void test_draft_reuse_refused() {
   }
 }
 
+std::vector<uint8_t> bytes_of(const std::string& s) { return std::vector<uint8_t>(s.begin(), s.end()); }
+
+std::string error_text(const Message& m) {
+  return m.payload.size() > 4 ? std::string(m.payload.begin() + 4, m.payload.end()) : std::string();
+}
+
+// Waits up to 2 s for stage 1 to hold `want` open conversations; returns what it holds.
+int open_count(RawStage0& r, int want) {
+  for (int i = 0; i < 200 && r.s1->model.open_count() != want; ++i) std::this_thread::sleep_for(Ms(10));
+  return r.s1->model.open_count();
+}
+
+// The OPEN header's reader keeps JSON's nesting to 32 (a value 33 deep stops it). A RESUME OPEN whose scan stops there
+// cannot have "draft" ruled out, so every stage 1 refuses it (ERROR protocol, opening nothing), as it refuses one that
+// is not JSON; a stage without a store answers by ACK 0 only an object read to its end without the key. An unflagged
+// OPEN at the limit is unreadable (ERROR protocol); one at 32 is admitted.
+void test_open_nesting() {
+  g_context = 4096;
+  const auto p = prompt_of(30, 47);
+  // A value n deep: n arrays (or objects) inside each other, the innermost empty.
+  const auto deep = [](int n, bool object) {
+    std::string v = object ? "{}" : "[]";
+    for (int i = 1; i < n; ++i) v = object ? "{\"a\":" + v + "}" : "[" + v + "]";
+    return v;
+  };
+  const std::string reuse_tail = R"("reuse":{"stride":8,"have":[],"tokens":[]}})";
+  struct Try {
+    std::string what, json;
+    bool named;  // refused for naming drafts (else: does not read to its end)
+  };
+  const std::vector<Try> refused = {
+      {"\"draft\" after an array 32 deep", "{\"x\":" + deep(32, false) + ",\"draft\":3," + reuse_tail, true},
+      {"\"draft\" after an array 33 deep", "{\"x\":" + deep(33, false) + ",\"draft\":3," + reuse_tail, false},
+      {"\"draft\" after an object 33 deep", "{\"x\":" + deep(33, true) + ",\"draft\":3," + reuse_tail, false},
+      {"an array 33 deep, no \"draft\"", "{\"prompt_tokens\":30,\"x\":" + deep(33, false) + "," + reuse_tail, false},
+      {"text that is not JSON before the end", "{\"prompt_tokens\":30,\"x\":tru,\"draft\":3}", false},
+      {"an object that does not close", "{\"prompt_tokens\":30", false},
+      {"no JSON object at all (an empty payload)", "", false}};
+  for (const size_t budget : {size_t(0), size_t(1) << 20}) {
+    const std::string stage = budget ? "stage 1 with a store: " : "stage 1 without a store: ";
+    RawStage0 r(budget);
+    uint32_t session = 500;
+    for (const Try& t : refused) {
+      r.open(++session, flag::kResume, 0, t.json);
+      Message m;
+      const bool got = r.answer(session, Ms(2000), &m);
+      const std::string why = got ? error_text(m) : "";
+      const bool reason = budget || why.find(t.named ? "with drafts" : "ruled out") != std::string::npos;
+      expect(got && m.h.kind == Kind::Error && Code(error_code(m)) == Code::kProtocol && reason &&
+                 open_count(r, 0) == 0,
+             "open nesting, " + stage + "a RESUME OPEN with " + t.what + ": ERROR protocol, nothing opened (" +
+                 (got ? kind_name(m.h.kind) : "nothing") + ": " + why + ")");
+      if (got && m.h.kind != Kind::Error) r.send(Kind::Close, session, 0, 0);
+    }
+    // "draft" only inside a value (an object in 30 arrays, its 3 at depth 32) is not the OPEN's: a stage without a
+    // store resumes from 0; one with a store refuses the extra field as any offer not exactly {prompt_tokens, reuse}.
+    nlohmann::json j = nlohmann::json::parse(offer(30, {}, p));
+    std::string nested = "{\"draft\":3}";
+    for (int i = 0; i < 30; ++i) nested = "[" + nested + "]";
+    const std::string inner = "{\"x\":" + nested + "," + j.dump().substr(1);
+    r.open(++session, flag::kResume, 0, inner);
+    Message m;
+    bool got = r.answer(session, Ms(2000), &m);
+    expect(got && (budget ? Code(error_code(m)) == Code::kProtocol : m.h.kind == Kind::Ack && m.h.step == 0),
+           "open nesting, " + stage + "\"draft\" inside a nested value is not the OPEN's (" +
+               (got ? kind_name(m.h.kind) : "nothing") + ")");
+    if (got && m.h.kind == Kind::Ack) r.send(Kind::Close, session, 0, 0);
+    open_count(r, 0);
+    // The ordinary offer is still answered by ACK 0.
+    r.open(++session, flag::kResume, 0, offer(30, {}, p));
+    got = r.answer(session, Ms(2000), &m);
+    expect(got && m.h.kind == Kind::Ack && m.h.step == 0 && open_count(r, 1) == 1,
+           "open nesting, " + stage + "the ordinary offer after them is answered by ACK 0");
+    r.send(Kind::Close, session, 0, 0);
+    open_count(r, 0);
+    // Unflagged: a value 33 deep is unreadable; 32 deep is admitted without drafts (no answer).
+    r.send(Kind::Open, ++session, 0, 0, bytes_of("{\"prompt_tokens\":30,\"x\":" + deep(33, false) + "}"));
+    got = r.answer(session, Ms(2000), &m);
+    expect(got && Code(error_code(m)) == Code::kProtocol && open_count(r, 0) == 0,
+           "open nesting, " + stage + "an unflagged OPEN with a value 33 deep: ERROR protocol, nothing opened");
+    r.send(Kind::Open, ++session, 0, 0, bytes_of("{\"prompt_tokens\":30,\"x\":" + deep(32, true) + "}"));
+    expect(open_count(r, 1) == 1 && !r.answer(session, Ms(200), &m),
+           "open nesting, " + stage + "an unflagged OPEN with a value 32 deep is admitted");
+    r.send(Kind::Close, session, 0, 0);
+  }
+}
+
+// An allocation that fails while stage 1 admits an OPEN ends that OPEN with ERROR oom and opens nothing; the server goes
+// on, and the same OPEN is admitted once memory is there. An OPEN refused before admission (the session cap, drafts
+// on a stage with a store) copies nothing: the armed fault does not fire. The fault is the copy of a drafted OPEN's
+// prompt, 777 ids or 3,108 bytes, a size nothing else on the path allocates.
+void test_open_oom() {
+  g_context = 4096;
+  const auto p = prompt_of(777, 61);
+  const size_t ids_bytes = p.size() * 4;
+  const std::vector<uint8_t> drafted = open_payload(p, 3, 4096), plain = open_payload(p, 0, 4096);
+  const auto armed = [&](RawStage0& r, uint32_t session, const std::vector<uint8_t>& payload, Message* m) {
+    g_fail_fired = 0;
+    g_fail_size = ids_bytes;
+    r.send(Kind::Open, session, 0, 0, payload);
+    const bool got = r.answer(session, Ms(2000), m);
+    g_fail_size = 0;
+    return got;
+  };
+  {
+    RawStage0 r(0);
+    Message m;
+    bool got = armed(r, 400, drafted, &m);
+    expect(got && m.h.kind == Kind::Error && Code(error_code(m)) == Code::kOom && g_fail_fired == 1 &&
+               open_count(r, 0) == 0,
+           "open oom: the prompt's copy failing answers that OPEN by ERROR oom, opening nothing (" + error_text(m) +
+               ", fault fired " + std::to_string(g_fail_fired.load()) + ")");
+    r.send(Kind::Open, 401, 0, 0, drafted);
+    r.send(Kind::Open, 402, 0, 0, plain);
+    expect(open_count(r, 2) == 2 && !r.answer(401, Ms(200), &m) && !r.answer(402, Ms(200), &m),
+           "open oom: the server goes on: the same drafted OPEN and an ordinary one are then admitted");
+    r.send(Kind::Open, 403, 0, 0, plain);
+    r.send(Kind::Open, 404, 0, 0, plain);
+    const int full = open_count(r, 4);
+    got = armed(r, 405, drafted, &m);
+    expect(full == 4 && got && Code(error_code(m)) == Code::kOom &&
+               error_text(m).find("the most it holds") != std::string::npos && g_fail_fired == 0 &&
+               open_count(r, 4) == 4,
+           "open oom: a drafted OPEN past the session cap is refused before its ids are copied (" + error_text(m) +
+               ", fault fired " + std::to_string(g_fail_fired.load()) + ")");
+    for (uint32_t s = 401; s <= 404; ++s) r.send(Kind::Close, s, 0, 0);
+  }
+  {
+    RawStage0 r(1 << 20);
+    Message m;
+    const bool got = armed(r, 410, drafted, &m);
+    expect(got && Code(error_code(m)) == Code::kProtocol && error_text(m).find("context reuse") != std::string::npos &&
+               g_fail_fired == 0 && open_count(r, 0) == 0,
+           "open oom: drafts on a stage with a store are refused before the ids are copied (fault fired " +
+               std::to_string(g_fail_fired.load()) + ")");
+  }
+}
+
+// The RESUME path: the offer's check copies the prompt's ids (777, 3,108 bytes) after the session cap; that copy
+// failing answers the OPEN by ERROR oom, opens nothing, and the same offer then resumes from 0.
+void test_resume_oom() {
+  g_context = 4096;
+  const auto p = prompt_of(777, 62);
+  const std::string json = offer(p.size(), {}, p);
+  RawStage0 r(1 << 20);
+  g_fail_fired = 0;
+  g_fail_size = p.size() * 4;
+  r.open(420, flag::kResume, 0, json);
+  Message m;
+  bool got = r.answer(420, Ms(2000), &m);
+  g_fail_size = 0;
+  expect(got && m.h.kind == Kind::Error && Code(error_code(m)) == Code::kOom && g_fail_fired == 1 &&
+             open_count(r, 0) == 0,
+         "resume oom: the offer's copy failing answers ERROR oom, opening nothing (" + error_text(m) + ", fault fired " +
+             std::to_string(g_fail_fired.load()) + ")");
+  r.open(421, flag::kResume, 0, json);
+  got = r.answer(421, Ms(2000), &m);
+  expect(got && m.h.kind == Kind::Ack && m.h.step == 0 && open_count(r, 1) == 1,
+         "resume oom: the server goes on: the same offer is then answered by ACK 0");
+  r.send(Kind::Close, 421, 0, 0);
+}
+
 int main(int argc, char** argv) {
   const std::string only = argc > 1 ? argv[1] : "";
   struct Case {
@@ -1812,7 +2018,8 @@ int main(int argc, char** argv) {
                {"reuse-state-only-copy-fail", test_reuse_state_only_copy_fail},
                {"kept", test_kept}, {"draft-single", test_draft_single}, {"draft-pair", test_draft_pair},
                {"draft-context", test_draft_context}, {"draft-states", test_draft_states},
-               {"draft-reuse-refused", test_draft_reuse_refused}};
+               {"draft-reuse-refused", test_draft_reuse_refused}, {"open-nesting", test_open_nesting},
+               {"open-oom", test_open_oom}, {"resume-oom", test_resume_oom}};
   int ran = 0;
   for (const Case& c : cases) {
     if (only.empty() || only == c.name) {

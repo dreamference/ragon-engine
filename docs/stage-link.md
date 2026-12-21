@@ -116,7 +116,8 @@ chunk that does not start at the conversation's position with `ERROR` and drops 
 the answer on stage 0 with `advisor_peer_lost` and the next prompt goes out when the dialer is connected again.
 `HELLO`'s build names the binary's sha256 and its manifest the checkpoint (revision and digest) and the cut, so
 stages of different builds or splits never pair. Stage 1 holds at most four conversations per connection (each holds
-its cache); one more `OPEN` is answered by `ERROR` `oom`. A logit row with a non-finite value fails the answer
+its cache); one more `OPEN` is answered by `ERROR` `oom`, checked before anything of it is copied (a drafted `OPEN`'s
+ids, a flagged one's offer), and an allocation that fails while an `OPEN` is admitted is that `OPEN`'s `ERROR` `oom`. A logit row with a non-finite value fails the answer
 instead of picking. Every answer line names its run (the binary, checkpoint, cut, stop set, chunk, max_new and the
 prompt ids' sha256); a run resumes only into an `--out` of the same run and a prompt whose render differs from the
 reference's hash is refused, both before the model loads (exit 5).
@@ -128,7 +129,7 @@ prompt prefixes it computed, on a grid of 2,048 tokens, in N MiB taken at load. 
 `have` it also holds and answers an empty `ACK` at it (0: none); both run from there. A box that evicted or
 restarted holds less and the pair resumes from what both hold, or from 0. The flag alone asks for reuse: an `OPEN`
 without it is the plain exchange, its payload read only for drafts (section 2) and not answered. Speculation does not resume: a flagged
-`OPEN` whose leading JSON object names `draft` at its top level (whatever the values hold) is refused (`ERROR` protocol, opening nothing) by every stage 1, with a
+`OPEN` whose leading JSON object names `draft` at its top level (whatever the values hold), or does not read by JSON's grammar to its closing brace (text that is not JSON, nesting past 32: the key could follow), is refused (`ERROR` protocol, opening nothing) by every stage 1, with a
 store or without one (which answers any other flagged `OPEN` by `ACK` 0); a stage 1 with a store also refuses an
 unflagged `OPEN` with drafts the same way (it loads no draft layer); and the pair tool refuses `--draft` with
 `--reuse-mb`, because the store holds no cache of the draft layer. Stage 1 checks a flagged `OPEN` before it
