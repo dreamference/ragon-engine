@@ -4,12 +4,18 @@
 // chunk give the same bits for the same token). K % 8 == 0.
 #pragma once
 #include "backend/device.hpp"
+#include "core/glm53/w8.cuh"
 
 namespace ragon::kernels::glm53 {
 
 void linear_bf16(const gpu::bf16* x, int M, const gpu::bf16* w, int N, int K, gpu::bf16* y, gpu::Stream s);
 void linear_bf16_f32out(const gpu::bf16* x, int M, const gpu::bf16* w, int N, int K, float* y, gpu::Stream s);
-// The embedding: streams [M][4][D] = embed[token] copied into each of the four streams.
+// The same with W stored at 8 bits (w8.cuh): each element read as s[n] * q in F32, the sum as above.
+void linear_bf16(const gpu::bf16* x, int M, const W8& w, int N, int K, gpu::bf16* y, gpu::Stream s);
+void linear_bf16_f32out(const gpu::bf16* x, int M, const W8& w, int N, int K, float* y, gpu::Stream s);
+// The embedding: streams [M][4][D] = embed[token] copied into each of the four streams (an 8-bit row: each element
+// s * q rounded to BF16).
 void embed_streams(const int* tokens, int M, const gpu::bf16* embed, int D, gpu::bf16* streams, gpu::Stream s);
+void embed_streams(const int* tokens, int M, const W8& embed, int D, gpu::bf16* streams, gpu::Stream s);
 
 }  // namespace ragon::kernels::glm53
