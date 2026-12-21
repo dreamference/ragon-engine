@@ -451,6 +451,11 @@ if(TARGET ragon_pair)
   # ... and exits non-zero (a pass regular expression alone ignores the exit status).
   add_test(NAME glm53_pair_options_exit COMMAND ragon-glm53-pair --stage 0 --temperature 0.7)
   set_tests_properties(glm53_pair_options_exit PROPERTIES WILL_FAIL TRUE)
+  # Speculation and context reuse are refused together, before anything loads.
+  add_test(NAME glm53_pair_draft_reuse COMMAND ragon-glm53-pair --stage 1 --draft 3 --reuse-mb 64)
+  set_tests_properties(glm53_pair_draft_reuse PROPERTIES PASS_REGULAR_EXPRESSION "--draft with --reuse-mb is refused")
+  add_test(NAME glm53_pair_draft_reuse_exit COMMAND ragon-glm53-pair --stage 1 --draft 3 --reuse-mb 64)
+  set_tests_properties(glm53_pair_draft_reuse_exit PROPERTIES WILL_FAIL TRUE)
   # Speculation against the plain greedy run on the synthetic checkpoint with its draft layer (synth_ckpt.py --mtp).
   add_executable(ragon-glm53-draft-check tests/glm53_draft_check.cu src/advisor/glm53_stage.cu)
   target_include_directories(ragon-glm53-draft-check PRIVATE src)

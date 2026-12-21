@@ -78,7 +78,8 @@ namespace link = ragon::link;
                "         (--tokens IDS[;IDS...] --max-new N | --prompts FILE --tokenizer FILE [--efforts low,high]\n"
                "          [--only ID,...] [--max-new N]) [--out FILE] [--max-chunk N] [--max-context N] [--up-wait S]\n"
                "         [--max-seconds S] [--force FILE] [--reuse-mb N]   (stage 1 too: [--reuse-mb N])\n"
-               "       both stages: [--draft K] (speculation: K drafted tokens a step from the draft layer; 0 = off)\n"
+               "       both stages: [--draft K] (speculation: K drafted tokens a step from the draft layer; 0 = off;\n"
+               "         not with --reuse-mb)\n"
                "       ragon-glm53-pair --check-render --prompts FILE --tokenizer FILE [--efforts low,high]\n");
   std::exit(64);
 }
@@ -408,6 +409,13 @@ int main(int argc, char** argv) {
     return 64;
   }
   try {
+    // Speculation does not resume a reused prefix (the store keeps no draft-layer cache): either option, not both,
+    // refused on either stage before anything loads.
+    if (a.count("--draft") && std::stoi(a.at("--draft")) > 0 && reuse_bytes(a) > 0) {
+      std::fprintf(stderr, "ragon-glm53-pair: --draft with --reuse-mb is refused: speculation does not resume a "
+                           "reused prefix\n");
+      return 64;
+    }
     if (a.count("--check-render")) return check_render(a);
     if (!a.count("--ckpt") || !a.count("--stage") || !a.count("--layers")) usage();
     int first = 0, last = 0;

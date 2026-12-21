@@ -1689,6 +1689,46 @@ void test_reuse_budget_input() {
          "reuse budget: the guard rounds a partial MiB up (5 GiB + 1 byte needs 5,121 MiB)");
 }
 
+// Speculation and context reuse are refused together: the store holds no cache of the draft layer, so a resumed
+// conversation's draft layer would not have read the prefix. The driver refuses before it opens anything; stage 1
+// answers a RESUME OPEN that names drafts by ERROR protocol, opening nothing; each feature alone still runs there.
+void test_draft_reuse_refused() {
+  const auto p = prompt_of(30, 91);
+  const auto ref = standin::reference(kModel, p, 10);
+  {
+    Standin whole(0, 1, kReuseChunk, false, {}, never(p));
+    PrefixReuse r(whole, 1 << 20, kReuseStride);
+    Driver d(whole, nullptr, &r);
+    bool refused = false;
+    try {
+      d.generate(p, drafted(10, 3));
+    } catch (const std::invalid_argument&) {
+      refused = true;
+    }
+    expect(refused && whole.open_count() == 0, "draft with reuse: the driver refuses K = 3 before it opens anything");
+    const Answer a = d.generate(p, gen(10));
+    expect(a.end == Answer::End::kMaxNew && a.tokens == ref, "draft with reuse: the same driver runs K = 0");
+  }
+  {
+    RawStage0 r(1 << 20);
+    nlohmann::json j = nlohmann::json::parse(offer(30, {}, p));
+    j["draft"] = 3;
+    r.open(200, flag::kResume, 0, j.dump());
+    Message m;
+    const bool got = r.answer(200, Ms(2000), &m);
+    const std::string why = got && m.payload.size() > 4 ? std::string(m.payload.begin() + 4, m.payload.end()) : "";
+    expect(got && m.h.kind == Kind::Error && Code(error_code(m)) == Code::kProtocol &&
+               why.find("with drafts") != std::string::npos && r.s1->model.open_count() == 0,
+           "draft with reuse: stage 1 refuses a RESUME OPEN with drafts by ERROR protocol, opening nothing (" + why +
+               ")");
+    // The same OPEN without drafts is admitted: ACK at 0.
+    r.open(201, flag::kResume, 0, offer(30, {}, p));
+    const bool acked = r.answer(201, Ms(2000), &m) && m.h.kind == Kind::Ack && m.h.step == 0;
+    expect(acked, "draft with reuse: the RESUME OPEN without drafts is answered by ACK 0");
+    r.send(Kind::Close, 201, 0, 0);
+  }
+}
+
 int main(int argc, char** argv) {
   const std::string only = argc > 1 ? argv[1] : "";
   struct Case {
@@ -1707,7 +1747,8 @@ int main(int argc, char** argv) {
                {"reuse-live-evict", test_reuse_live_evict},   {"reuse-rows-bound", test_reuse_rows_bound},
                {"reuse-state-only-copy-fail", test_reuse_state_only_copy_fail},
                {"kept", test_kept}, {"draft-single", test_draft_single}, {"draft-pair", test_draft_pair},
-               {"draft-context", test_draft_context}, {"draft-states", test_draft_states}};
+               {"draft-context", test_draft_context}, {"draft-states", test_draft_states},
+               {"draft-reuse-refused", test_draft_reuse_refused}};
   int ran = 0;
   for (const Case& c : cases) {
     if (only.empty() || only == c.name) {
