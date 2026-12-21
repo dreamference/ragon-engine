@@ -29,6 +29,7 @@ class Substituted : public StageModel {
   uint32_t max_rows() const override { return s_.max_rows(); }
   bool has_embed() const override { return s_.has_embed(); }
   bool has_head() const override { return s_.has_head(); }
+  uint64_t max_context() const override { return s_.max_context(); }
   void open(uint32_t id) override { s_.open(id); }
   void close(uint32_t id) override { s_.close(id); }
   bool knows(uint32_t id) const override { return s_.knows(id); }
