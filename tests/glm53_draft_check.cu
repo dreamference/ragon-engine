@@ -95,14 +95,21 @@ int main(int argc, char** argv) {
   g.max_new = uint32_t(std::stoul(argv[4]));
   bool ok = true;
   for (int chunk : {64, 4}) {
-    Glm53StageModel st(argv[1], 0, std::stoi(argv[2]), chunk, 4096, 3);
-    Driver plain(st, nullptr);
-    const Answer ref = plain.generate(prompt, g);
+    // The reference comes from a stage built without drafts (no draft layer, no step buffers, no kept keys), freed
+    // before the speculative stage loads: a fault shared by the drafting kernels cannot hide in both answers.
+    Answer ref;
+    {
+      Glm53StageModel off(argv[1], 0, std::stoi(argv[2]), chunk, 4096, 0);
+      Driver d0(off, nullptr);
+      ref = d0.generate(prompt, g);
+    }
     if (ref.end == Answer::End::kFailed) {
       std::printf("reference failed: %s\n", ref.why.c_str());
       return 1;
     }
-    std::printf("chunk %d: reference %zu tokens\n", chunk, ref.tokens.size());
+    std::printf("chunk %d: reference %zu tokens (stage without drafts)\n", chunk, ref.tokens.size());
+    Glm53StageModel st(argv[1], 0, std::stoi(argv[2]), chunk, 4096, 3);
+    Driver plain(st, nullptr);
     for (uint32_t k : {1u, 3u}) {
       GenerateConfig d = g;
       d.draft = k;
