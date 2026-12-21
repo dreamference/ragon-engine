@@ -394,7 +394,8 @@ void StageServer::run() {
                  ") off this stage's chunk grid of " + std::to_string(c) + ": reuse needs one chunk on both stages");
         continue;
       }
-      // A reused prompt's prefill ends at the offered length: a chunk across it would store points of other ids.
+      // A reused prompt's prefill ends at the offered length: rows past it are positions the checked offer never
+      // declared (after_run stores nothing past it, so they would run unchecked); the driver sends the exact remainder.
       if (p != prompt_of_.end() && in.step < p->second.size() && in.step + in.rows > p->second.size()) {
         fail(id, e.epoch, Code::kProtocol,
              "rows [" + std::to_string(in.step) + ", " + std::to_string(in.step + in.rows) + ") past the offered " +
