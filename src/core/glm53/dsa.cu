@@ -52,9 +52,10 @@ __device__ float layernorm_ch(const gpu::bf16* row, const gpu::bf16* w, const gp
 // to BF16; their F32 sum in position order rounded once (the model's `(weights.to(bf16) * keys).sum(2)`). Positions
 // before p come from the tail. Block 0 alone also writes the new unfinished group's tokens into the tail, after it
 // has read the old tail, so no block reads a slot another block writes.
+template <typename WT>
 __global__ void __launch_bounds__(kIndexKeyDim) index_append_kernel(
     int p, int M, const gpu::bf16* __restrict__ ik, const gpu::bf16* __restrict__ w, const gpu::bf16* __restrict__ b,
-    const gpu::bf16* __restrict__ gate, const gpu::bf16* __restrict__ ape, gpu::bf16* __restrict__ pooled,
+    const gpu::bf16* __restrict__ gate, const WT ape, gpu::bf16* __restrict__ pooled,
     gpu::bf16* __restrict__ tail) {
   pdl_begin();
   __shared__ float red[kIndexKeyDim / 32];
@@ -73,7 +74,7 @@ __global__ void __launch_bounds__(kIndexKeyDim) index_append_kernel(
         key[s] = layernorm_ch(ik + row, w, b, red);
         z[s] = ld(gate + row + ch);
       }
-      z[s] += ld(ape + s * kIndexKeyDim + ch);
+      z[s] += w_at(ape, s, kIndexKeyDim, ch);
     }
     float mx = z[0];
 #pragma unroll
@@ -223,9 +224,9 @@ __global__ void __launch_bounds__(kSelThreads) index_select_kernel(int p, const 
 }
 
 // q_abs [M][H][512] = bf16(sum_d q[m][h][d] kv_b[h*512 + d][r]), d in order. Block (head, 8 rows), thread r.
-__global__ void __launch_bounds__(kMlaLatent) absorb_kernel(const gpu::bf16* __restrict__ q,
-                                                            const gpu::bf16* __restrict__ kv_b, int M, int H,
-                                                            gpu::bf16* __restrict__ q_abs) {
+template <typename WT>
+__global__ void __launch_bounds__(kMlaLatent) absorb_kernel(const gpu::bf16* __restrict__ q, const WT kv_b, int M,
+                                                            int H, gpu::bf16* __restrict__ q_abs) {
   pdl_begin();
   __shared__ float qs[kRows][kMlaHeadDim];
   const int h = blockIdx.x, m0 = blockIdx.y * kRows, r = threadIdx.x, rows = min(kRows, M - m0);
@@ -235,10 +236,10 @@ __global__ void __launch_bounds__(kMlaLatent) absorb_kernel(const gpu::bf16* __r
   }
   __syncthreads();
   float acc[kRows] = {};
-  const gpu::bf16* wk = kv_b + static_cast<size_t>(h) * 2 * kMlaHeadDim * kMlaLatent + r;
+  const size_t row0 = static_cast<size_t>(h) * 2 * kMlaHeadDim;  // head h's key rows
 #pragma unroll 4
   for (int d = 0; d < kMlaHeadDim; ++d) {
-    const float wv = ld(wk + static_cast<size_t>(d) * kMlaLatent);
+    const float wv = w_at(kv_b, row0 + d, kMlaLatent, r);
 #pragma unroll
     for (int i = 0; i < kRows; ++i) acc[i] += qs[i][d] * wv;
   }
@@ -341,8 +342,8 @@ __global__ void __launch_bounds__(kAttThreads) attend_kernel(const gpu::bf16* __
 
 // out [M][H][256] = bf16(sum_r o_lat[m][h][r] kv_b[h*512 + 256 + e][r]). Block (head, 8 outputs e, 8 rows); a warp
 // per e, lanes over r in a fixed tree.
-__global__ void __launch_bounds__(256) expand_kernel(const gpu::bf16* __restrict__ o_lat,
-                                                     const gpu::bf16* __restrict__ kv_b, int M, int H,
+template <typename WT>
+__global__ void __launch_bounds__(256) expand_kernel(const gpu::bf16* __restrict__ o_lat, const WT kv_b, int M, int H,
                                                      gpu::bf16* __restrict__ out) {
   pdl_begin();
   __shared__ float os[kRows][kMlaLatent];
@@ -353,9 +354,11 @@ __global__ void __launch_bounds__(256) expand_kernel(const gpu::bf16* __restrict
     os[mi][r] = mi < rows ? ld(o_lat + (static_cast<size_t>(m0 + mi) * H + h) * kMlaLatent + r) : 0.f;
   }
   __syncthreads();
-  const gpu::bf16* wv = kv_b + (static_cast<size_t>(h) * 2 * kMlaHeadDim + kMlaHeadDim + e) * kMlaLatent;
-  float wr[16];
-  load_row16(wv, lane, wr);
+  const size_t row = static_cast<size_t>(h) * 2 * kMlaHeadDim + kMlaHeadDim + e;  // head h's value row e
+  float wr[16];  // the dims load_row16 gives this lane: r = half * 256 + lane * 8 + k
+#pragma unroll
+  for (int half = 0; half < 2; ++half)
+    w_load8(kv_b, row, kMlaLatent, half * (kMlaLatent / 2) + lane * 8, wr + half * 8);
   for (int i = 0; i < rows; ++i) {
     float v = 0.f;
 #pragma unroll
@@ -371,16 +374,43 @@ void need(bool ok, const char* what) {
   if (!ok) throw std::invalid_argument(std::string("glm53: ") + what);
 }
 
+template <typename WT>
+void append(const DsaCache& c, int p, int M, const gpu::bf16* kv, const gpu::bf16* kv_a_norm, const gpu::bf16* ik,
+            const gpu::bf16* k_norm_w, const gpu::bf16* k_norm_b, const gpu::bf16* gate, const WT& ape, gpu::Stream s) {
+  need(p >= 0 && M > 0, "dsa_append: p >= 0, M > 0");
+  rmsnorm(kv, kv_a_norm, M, kMlaLatent, 1e-5f, c.latent + static_cast<size_t>(p) * kMlaLatent, s);
+  const int groups = (p + M - 1) / kIndexPool - p / kIndexPool + 1;
+  launch_kernel("glm53_index_append", index_append_kernel<WT>, dim3(groups), dim3(kIndexKeyDim), 0, s, p, M, ik,
+                k_norm_w, k_norm_b, gate, ape, c.pooled, c.tail);
+}
+
+template <typename WT>
+void attend(const gpu::bf16* q, const DsaCache& c, const int* sel, const WT& kv_b, int M, int heads, void* scratch,
+            gpu::bf16* out, gpu::Stream s, gpu::bf16* trace) {
+  need(M > 0 && heads > 0, "dsa_attend: M > 0, heads > 0");
+  auto* q_abs = static_cast<gpu::bf16*>(scratch);
+  gpu::bf16* o_lat = q_abs + static_cast<size_t>(M) * heads * kMlaLatent;
+  const int tiles = (M + kRows - 1) / kRows;
+  launch_kernel("glm53_mla_absorb", absorb_kernel<WT>, dim3(heads, tiles), dim3(kMlaLatent), 0, s, q, kv_b, M, heads,
+                q_abs);
+  launch_kernel("glm53_dsa_attend", attend_kernel, dim3(heads, M), dim3(kAttThreads), 0, s, q_abs, c.latent, sel,
+                heads, o_lat, trace);
+  launch_kernel("glm53_mla_expand", expand_kernel<WT>, dim3(heads, kMlaHeadDim / 8, tiles), dim3(256), 0, s, o_lat,
+                kv_b, M, heads, out);
+}
+
 }  // namespace
 
 void dsa_append(const DsaCache& c, int p, int M, const gpu::bf16* kv, const gpu::bf16* kv_a_norm, const gpu::bf16* ik,
                 const gpu::bf16* k_norm_w, const gpu::bf16* k_norm_b, const gpu::bf16* gate, const gpu::bf16* ape,
                 gpu::Stream s) {
-  need(p >= 0 && M > 0, "dsa_append: p >= 0, M > 0");
-  rmsnorm(kv, kv_a_norm, M, kMlaLatent, 1e-5f, c.latent + static_cast<size_t>(p) * kMlaLatent, s);
-  const int groups = (p + M - 1) / kIndexPool - p / kIndexPool + 1;
-  launch_kernel("glm53_index_append", index_append_kernel, dim3(groups), dim3(kIndexKeyDim), 0, s, p, M, ik,
-                k_norm_w, k_norm_b, gate, ape, c.pooled, c.tail);
+  append(c, p, M, kv, kv_a_norm, ik, k_norm_w, k_norm_b, gate, ape, s);
+}
+
+void dsa_append(const DsaCache& c, int p, int M, const gpu::bf16* kv, const gpu::bf16* kv_a_norm, const gpu::bf16* ik,
+                const gpu::bf16* k_norm_w, const gpu::bf16* k_norm_b, const gpu::bf16* gate, const W8& ape,
+                gpu::Stream s) {
+  append(c, p, M, kv, kv_a_norm, ik, k_norm_w, k_norm_b, gate, ape, s);
 }
 
 size_t dsa_select_scratch_bytes(int p, int M) { return size_t(M) * ((p + M) / kIndexPool + 1) * sizeof(float); }
@@ -399,16 +429,12 @@ size_t dsa_scratch_bytes(int M, int heads) { return size_t(2) * M * heads * kMla
 
 void dsa_attend(const gpu::bf16* q, const DsaCache& c, const int* sel, const gpu::bf16* kv_b, int M, int heads,
                 void* scratch, gpu::bf16* out, gpu::Stream s, gpu::bf16* trace) {
-  need(M > 0 && heads > 0, "dsa_attend: M > 0, heads > 0");
-  auto* q_abs = static_cast<gpu::bf16*>(scratch);
-  gpu::bf16* o_lat = q_abs + static_cast<size_t>(M) * heads * kMlaLatent;
-  const int tiles = (M + kRows - 1) / kRows;
-  launch_kernel("glm53_mla_absorb", absorb_kernel, dim3(heads, tiles), dim3(kMlaLatent), 0, s, q, kv_b, M, heads,
-                q_abs);
-  launch_kernel("glm53_dsa_attend", attend_kernel, dim3(heads, M), dim3(kAttThreads), 0, s, q_abs, c.latent, sel,
-                heads, o_lat, trace);
-  launch_kernel("glm53_mla_expand", expand_kernel, dim3(heads, kMlaHeadDim / 8, tiles), dim3(256), 0, s, o_lat, kv_b,
-                M, heads, out);
+  attend(q, c, sel, kv_b, M, heads, scratch, out, s, trace);
+}
+
+void dsa_attend(const gpu::bf16* q, const DsaCache& c, const int* sel, const W8& kv_b, int M, int heads,
+                void* scratch, gpu::bf16* out, gpu::Stream s, gpu::bf16* trace) {
+  attend(q, c, sel, kv_b, M, heads, scratch, out, s, trace);
 }
 
 }  // namespace ragon::kernels::glm53
