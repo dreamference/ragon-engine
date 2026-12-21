@@ -1239,6 +1239,41 @@ void test_reuse_state_only() {
   g_kv_bytes = 64;
 }
 
+// A stage of recurrent layers only: a state copy that fails stores no run for its prefix. Such a run would hold no
+// budget bytes, so no eviction would ever take it; 20 failed first consults of distinct prompts leave stage 0's tree
+// at its 3 runs. Earlier states stay usable, and a retry stores and resumes.
+void test_reuse_state_only_copy_fail() {
+  g_kv_bytes = 0;
+  {
+    ReusePair r;
+    const auto a = prompt_of(30, 91);
+    r.run(a, 0, "reuse state-only copy fail: first prompt (stores 8, 16, 24)");
+    const int stored = r.r0->nodes();
+    bool failed = true;
+    for (uint32_t i = 0; i < 20; ++i) {
+      r.st0.fail_state_in = 0;
+      const Answer f = r.pair->generate(prompt_of(30, 400 + i), gen(4));
+      std::this_thread::sleep_for(Ms(100));
+      failed = failed && f.end == Answer::End::kFailed;
+    }
+    expect(failed && stored == 3 && r.r0->nodes() == stored && r.r0->region_in_use() == r.r0->bytes(),
+           "reuse state-only copy fail: 20 failed state copies of distinct prompts leave stage 0's tree at " +
+               std::to_string(stored) + " runs (holds " + std::to_string(r.r0->nodes()) + ")");
+    // Sharing a's first 20 positions: resumes from 16, its copy at 24 fails; a's run [16, 24) stays, cut at 20.
+    r.st0.fail_state_in = 0;
+    const Answer s = r.pair->generate(spliced(a, 20, 30, 92), gen(4));
+    std::this_thread::sleep_for(Ms(100));
+    expect(s.end == Answer::End::kFailed && r.r0->nodes() == stored + 1,
+           "reuse state-only copy fail: a failed copy after a shared prefix keeps only the cut (" +
+               std::to_string(r.r0->nodes()) + " runs)");
+    r.run(a, 24, "reuse state-only copy fail: the earlier prompt still resumes from 24");
+    const auto f0 = prompt_of(30, 400);
+    r.run(f0, 0, "reuse state-only copy fail: the retry of a failed prompt");
+    r.run(f0, 24, "reuse state-only copy fail: the retried prompt resumes from 24");
+  }
+  g_kv_bytes = 64;
+}
+
 // --reuse-mb: a whole non-negative decimal number of MiB whose bytes fit; the plan plus the budget must fit too.
 void test_reuse_budget_input() {
   expect(reuse_budget_bytes("0") == 0 && reuse_budget_bytes("4096") == (size_t(4096) << 20),
@@ -1284,7 +1319,8 @@ int main(int argc, char** argv) {
                {"reuse-open-checks", test_reuse_open_checks}, {"reuse-interleaved", test_reuse_interleaved},
                {"reuse-copy-fail", test_reuse_copy_fail}, {"reuse-chunk", test_reuse_chunk_change},
                {"reuse-state-only", test_reuse_state_only}, {"reuse-budget-input", test_reuse_budget_input},
-               {"reuse-live-evict", test_reuse_live_evict},   {"reuse-rows-bound", test_reuse_rows_bound}};
+               {"reuse-live-evict", test_reuse_live_evict},   {"reuse-rows-bound", test_reuse_rows_bound},
+               {"reuse-state-only-copy-fail", test_reuse_state_only_copy_fail}};
   int ran = 0;
   for (const Case& c : cases) {
     if (only.empty() || only == c.name) {

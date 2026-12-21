@@ -8,6 +8,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <algorithm>
 #include <cstdint>
 #include <map>
@@ -501,6 +502,58 @@ int main() {
       EXPECT(t.buffers() == 0 && h.live.size() == static_cast<size_t>(t.states()) && t.bytes() <= 3 * kState &&
              t.bytes() == static_cast<size_t>(t.states()) * kState);
     }
+  }
+  {
+    // No per-position bytes: a state that is not stored (its copy throws, or no room) leaves no run behind. Such a
+    // run would hold nothing the budget counts, so no eviction would reach it; 50 failed prefixes keep the tree at
+    // its 2 runs. Earlier states stay, a retry stores and restores.
+    Host h;
+    ragon::PrefixKvTree t(3 * kState, 0, kState, h.ops());
+    const auto tag = [](int v) { return [v](void* p) { std::memcpy(p, &v, sizeof v); }; };
+    const auto boom = [](void*) { throw std::runtime_error("state copy failed"); };
+    const auto failed = [&](const std::vector<int>& p, int q, uint64_t epoch) {
+      h.session = p;
+      int threw = 0;
+      for (const auto& [node, at] : t.insert(p, q, {q}, epoch)) {
+        try {
+          t.add_state(node, epoch, boom);
+        } catch (const std::runtime_error&) {
+          ++threw;
+        }
+      }
+      return threw;
+    };
+    const std::vector<int> a = prompt({}, 1, 40);
+    h.session = a;
+    for (const auto& [node, at] : t.insert(a, 40, {20, 40}, 1)) EXPECT(t.add_state(node, 1, tag(at)) != nullptr);
+    EXPECT(t.nodes() == 2 && t.states() == 2);
+    for (int i = 0; i < 50; ++i) EXPECT(failed(prompt({}, 100 + i, 30), 30, 2 + i) == 1);
+    EXPECT(t.nodes() == 2 && t.states() == 2 && t.bytes() == 2 * kState && h.live.size() == 2);
+    // A failed prefix sharing a's first 30: a's run [20, 40) is cut at 30 (the cut stays, a's state at 40 is below
+    // it), the failed run [30, 35) goes.
+    std::vector<int> b(a.begin(), a.begin() + 30);
+    b = prompt(b, 7, 5);
+    EXPECT(failed(b, 35, 60) == 1);
+    EXPECT(t.nodes() == 3 && t.states() == 2 && t.match(b).len == 30);
+    const void* st = nullptr;
+    int v = 0;
+    EXPECT(t.best_state(t.match(a), 40, &st) == 40 && st && (std::memcpy(&v, st, sizeof v), v == 40));
+    EXPECT(t.best_state(t.match(a), 39, &st) == 20 && st && (std::memcpy(&v, st, sizeof v), v == 20));
+    // The retry of a failed prefix stores its state and finds it.
+    const std::vector<int> f = prompt({}, 100, 30);
+    h.session = f;
+    for (const auto& [node, at] : t.insert(f, 30, {30}, 61)) EXPECT(t.add_state(node, 61, tag(at)) != nullptr);
+    EXPECT(t.nodes() == 4 && t.states() == 3 && t.bytes() == 3 * kState);
+    EXPECT(t.best_state(t.match(f), 30, &st) == 30 && st && (std::memcpy(&v, st, sizeof v), v == 30));
+    // No room (the budget is full and every run is stamped by the current prefill): add_state gives nullptr and
+    // the new run goes too.
+    t.touch(t.match(a), 62);
+    t.touch(t.match(f), 62);
+    t.touch(t.match(b), 62);
+    const std::vector<int> c = prompt({}, 300, 30);
+    h.session = c;
+    for (const auto& [node, at] : t.insert(c, 30, {30}, 62)) EXPECT(t.add_state(node, 62) == nullptr);
+    EXPECT(t.nodes() == 4 && t.states() == 3 && t.match(c).len == 0 && h.live.size() == 3);
   }
   std::printf(failures ? "prefix kv tests: %d FAILED\n" : "all prefix kv tests passed\n", failures);
   return failures ? 1 : 0;
