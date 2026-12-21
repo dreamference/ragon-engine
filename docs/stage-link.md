@@ -44,9 +44,11 @@ bytes, stage index and count, session window, largest message; any mismatch clos
 Session frames: `OPEN` (one JSON object, `step` = the starting position: the pair sends `{"prompt_tokens":N}`, with
 drafts `{"prompt_tokens":N,"draft":K,"context":C}`, a newline and the N prompt ids `u32` LE, where C is the driver's
 context, so the head drafts only what fits in the smaller of its own and C; the top-level members `prompt_tokens`,
-`draft` and `context` appear at most once, as integers of 1 to 9 digits; other members are skipped; no `draft` means
-no drafts, nor does an empty payload; anything else is refused with `ERROR`; with `RESUME`, `step` is the largest
-position the session may resume from and the JSON is the reuse offer of section 7, which asks for no drafts),
+`draft` and `context` appear at most once, as integers of 1 to 9 digits; other members are skipped; every string is
+valid UTF-8 and its `\u` escapes decode to Unicode (a surrogate only as a pair); no `draft` means no drafts, nor does
+an empty payload, and then only JSON whitespace follows the object; anything else is refused with `ERROR`; with
+`RESUME`, `step` is the largest position the session may resume from and the JSON is the reuse offer of section 7,
+which asks for no drafts),
 `ROWS` (`rows x row_bytes`), `ACK` (a non-final chunk is done), `TOKEN` (`rows` picks of 16 bytes: the token id `u32`, its logit's lead over the runner-up `f32` and an FNV-1a digest `u64` of the row's F32 logits; `link/frame.hpp` `Pick`), `CANCEL`,
 `CLOSE`, `ERROR` (`u32` code + text).
 

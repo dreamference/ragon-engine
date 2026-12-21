@@ -827,6 +827,43 @@ void test_kept() {
   expect(refused("{\"prompt_tokens\":5,\"draft\":3}\n", 5) &&
              refused("{\"prompt_tokens\":5,\"draft\":3,\"context\":0}\n", 5),
          "open: drafts without the driver's context are refused");
+  // Without drafts the object is the whole header: JSON whitespace may follow it, nothing else.
+  expect(opened("{}", 0) && st.k == 0 && opened("{\"prompt_tokens\":5} \r\n\t", 0) && st.k == 0 &&
+             opened("{\"prompt_tokens\":5,\"draft\":0}\n", 0) && st.k == 0,
+         "open: without drafts (no draft field or draft 0), whitespace after the object is accepted");
+  expect(refused("{}{\"prompt_tokens\":5,\"draft\":3,\"context\":100}\n", 5) &&
+             refused("{\"prompt_tokens\":5}{\"draft\":3}", 0) &&
+             refused("{\"prompt_tokens\":5,\"draft\":0} {\"draft\":3}", 0),
+         "open: a second JSON object after the first is refused, not read as k 0");
+  expect(refused("{\"prompt_tokens\":5}x", 0) && refused("{\"prompt_tokens\":5}\n", 5),
+         "open: without drafts, bytes other than whitespace after the object (ids, text) are refused");
+  // Every string is UTF-8 that decodes to Unicode: keys, skipped values and nested strings alike.
+  expect(opened("{\"note\":\"caf\xc3\xa9 \xe2\x82\xac \xf0\x9f\x98\x80 \xf4\x8f\xbf\xbf\",\"n\xc3\xb6te\":[\"\xed\x9f\xbf\"],"
+                "\"e\":\"\\ud83d\\ude00\\u00e9\",\"prompt_tokens\":5,\"draft\":3,\"context\":100}\n",
+                5) &&
+             st.k == 3,
+         "open: valid non-ASCII strings (2, 3 and 4 bytes, U+10FFFF, a key, an escaped surrogate pair) are accepted");
+  const char* invalid[] = {
+      "\xff",              // never a UTF-8 byte
+      "\x80",              // a continuation byte where a sequence starts
+      "\xc3",              // a sequence cut by the closing quote
+      "\xc0\xaf",          // overlong
+      "\xe0\x80\xaf",      // overlong
+      "\xed\xa0\x80",      // a surrogate
+      "\xf4\x90\x80\x80",  // past U+10FFFF
+      "\xf5\x80\x80\x80",  // never a lead byte
+      "\\ud800",           // a high surrogate escape alone
+      "\\udc00",           // a low surrogate escape alone
+      "\\ud800\\u0041",    // a high surrogate escape followed by a non-surrogate
+  };
+  bool all_refused = true;
+  for (const char* bad_string : invalid) {
+    const std::string s = bad_string;
+    all_refused = all_refused && refused("{\"note\":\"a" + s + "b\",\"prompt_tokens\":5}", 0) &&
+                  refused("{\"prompt_tokens\":5,\"x\":{\"y\":[\"" + s + "\"]},\"draft\":3,\"context\":100}\n", 5) &&
+                  refused("{\"" + s + "\":1,\"prompt_tokens\":5}", 0);
+  }
+  expect(all_refused, "open: a string that is not valid UTF-8 or escapes a lone surrogate is refused (value, nested, key)");
 }
 
 // One process: drafted runs give the tokens and the picks (digests) of the run without drafts, whatever the drafts,
