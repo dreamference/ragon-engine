@@ -438,6 +438,9 @@ target_link_libraries(ragon-glm53-two-stage-check PRIVATE ragon_core)
 if(TARGET ragon_pair)
   add_executable(ragon-glm53-pair tools/ragon_glm53_pair.cpp src/advisor/glm53_stage.cu)
   target_link_libraries(ragon-glm53-pair PRIVATE ragon_pair ragon_core ragon_tokenizer)
+  # Greedy only: an option the tool does not read (a sampling one) is refused before anything loads.
+  add_test(NAME glm53_pair_options COMMAND ragon-glm53-pair --stage 0 --temperature 0.7)
+  set_tests_properties(glm53_pair_options PROPERTIES PASS_REGULAR_EXPRESSION "unknown option --temperature")
   # Speculation against the plain greedy run on the synthetic checkpoint with its draft layer (synth_ckpt.py --mtp).
   add_executable(ragon-glm53-draft-check tests/glm53_draft_check.cu src/advisor/glm53_stage.cu)
   target_include_directories(ragon-glm53-draft-check PRIVATE src)

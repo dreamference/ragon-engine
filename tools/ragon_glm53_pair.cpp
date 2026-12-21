@@ -38,6 +38,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -355,6 +356,18 @@ int main(int argc, char** argv) {
     if (k.rfind("--", 0) != 0) usage();
     const bool value = i + 1 < argc && std::string(argv[i + 1]).rfind("--", 0) != 0;
     a[k] = value ? argv[++i] : "";
+  }
+  // Every option is one this tool reads: decoding is greedy only, so a sampling option (--temperature, --top-p) would
+  // be dropped and the answer silently greedy; it is refused like any other unknown option, before anything loads.
+  static const std::set<std::string> kOptions{
+      "--check-render", "--ckpt",  "--draft",  "--efforts", "--force",       "--layers",      "--link-key",
+      "--link-peers",   "--listen", "--max-chunk", "--max-context", "--max-new", "--max-seconds", "--only",
+      "--out",          "--peer",  "--prompts", "--stage",   "--tokenizer",   "--tokens",      "--up-wait"};
+  for (const auto& [k, v] : a) {
+    if (kOptions.count(k)) continue;
+    std::fprintf(stderr, "ragon-glm53-pair: unknown option %s (decoding is greedy only: no sampling options)\n",
+                 k.c_str());
+    return 64;
   }
   try {
     if (a.count("--check-render")) return check_render(a);
