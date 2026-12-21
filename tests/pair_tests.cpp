@@ -24,6 +24,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "advisor/memory_guard.hpp"
 #include "advisor/pair.hpp"
 #include "advisor/pair_run.hpp"
 #include "advisor/reuse.hpp"
@@ -935,7 +936,7 @@ void test_reuse_open_checks() {
       std::string json;
     };
     const std::vector<uint32_t> long_ids(5000, 7);
-    const std::vector<Bad> bad = {
+    std::vector<Bad> bad = {
         {"no reuse fields", 0, "{\"prompt_tokens\":30}"},
         {"not JSON", 0, "{\"prompt_tokens\":"},
         {"29 ids for 30 tokens", 0, offer(30, {}, std::vector<uint32_t>(p.begin(), p.end() - 1))},
@@ -947,6 +948,38 @@ void test_reuse_open_checks() {
         {"5,000 tokens against a context of 4,096", 0, offer(5000, {}, long_ids)},
         {"another stride (16)", 0, offer(30, {}, p, 16)},
     };
+    // Wire values by JSON type and range, checked before conversion: a fraction or a number past 32 bits would
+    // otherwise convert into a valid stride, id or point (8.5 -> 8, 2^32 + 8 -> 8, -1 -> 2^32 - 1).
+    const auto edited = [&](uint64_t step, const std::vector<uint32_t>& have,
+                            const std::function<void(nlohmann::json&)>& edit) {
+      nlohmann::json j = nlohmann::json::parse(offer(30, have, p));
+      edit(j);
+      return Bad{"", step, j.dump()};
+    };
+    const uint64_t past32 = uint64_t(1) << 32;
+    std::vector<std::pair<const char*, Bad>> typed = {
+        {"a fractional stride (8.5)", edited(0, {}, [](nlohmann::json& j) { j["reuse"]["stride"] = 8.5; })},
+        {"a stride of 8.0", edited(0, {}, [](nlohmann::json& j) { j["reuse"]["stride"] = 8.0; })},
+        {"a stride of 2^32 + 8", edited(0, {}, [&](nlohmann::json& j) { j["reuse"]["stride"] = past32 + 8; })},
+        {"prompt_tokens 30.0", edited(0, {}, [](nlohmann::json& j) { j["prompt_tokens"] = 30.0; })},
+        {"prompt_tokens -30", edited(0, {}, [](nlohmann::json& j) { j["prompt_tokens"] = -30; })},
+        {"an id of 2^32 + id", edited(0, {}, [&](nlohmann::json& j) { j["reuse"]["tokens"][3] = past32 + p[3]; })},
+        {"an id of -1", edited(0, {}, [](nlohmann::json& j) { j["reuse"]["tokens"][3] = -1; })},
+        {"an id of 7.5", edited(0, {}, [](nlohmann::json& j) { j["reuse"]["tokens"][3] = 7.5; })},
+        {"a point of 2^32 + 8", edited(8, {8}, [&](nlohmann::json& j) { j["reuse"]["have"][0] = past32 + 8; })},
+        {"a point of 8.0", edited(8, {8}, [](nlohmann::json& j) { j["reuse"]["have"][0] = 8.0; })},
+        {"tokens not an array", edited(0, {}, [](nlohmann::json& j) { j["reuse"]["tokens"] = "abc"; })},
+        {"have not an array", edited(0, {}, [](nlohmann::json& j) { j["reuse"]["have"] = 8; })},
+        {"an extra top-level field", edited(0, {}, [](nlohmann::json& j) { j["model"] = "x"; })},
+        {"an extra reuse field", edited(0, {}, [](nlohmann::json& j) { j["reuse"]["chunk"] = 4; })},
+        {"more points than the grid holds", edited(0, {}, [](nlohmann::json& j) {
+           j["reuse"]["have"] = std::vector<uint32_t>(1000, 8);
+         })},
+    };
+    for (auto& [what, b] : typed) {
+      b.what = what;
+      bad.push_back(b);
+    }
     uint32_t session = 100;
     for (const Bad& b : bad) {
       r.open(++session, flag::kResume, b.step, b.json);
@@ -955,6 +988,7 @@ void test_reuse_open_checks() {
       expect(got && Code(error_code(m)) == Code::kProtocol,
              std::string("reuse OPEN checks: ") + b.what + ": ERROR protocol (got " +
                  (got ? kind_name(m.h.kind) : "nothing") + ")");
+      if (got && m.h.kind != Kind::Error) r.send(Kind::Close, session, 0, 0);  // each case starts with nothing open
     }
     // Unflagged, with reuse fields naming 8: the old exchange, no answer to the OPEN; its first chunk runs at 0.
     r.open(++session, 0, 0, offer(30, {8}, p));
@@ -1039,6 +1073,88 @@ void test_reuse_interleaved() {
     expect(third, "reuse interleaved: a third conversation resumes from " + std::to_string(at) + ", right");
   }
   g_kv_sensitive = false;
+}
+
+// Eviction while two conversations are live: a's points, stored before b's OPEN, are pushed out by b's points while a
+// is still open (b's OPEN starts a later epoch, so a's leaves are no longer protected); both answers equal the
+// uncached run. Budget 3,072 bytes: one 40-token prompt's four points (768 bytes each), a's two must go.
+void test_reuse_live_evict() {
+  g_kv_sensitive = true;
+  {
+    RawStage0 r(3072);
+    Standin whole(0, 1, kReuseChunk);
+    Driver one(whole, nullptr);
+    const auto a = prompt_of(40, 101), b = prompt_of(40, 102);
+    Message m;
+    const auto open = [&](uint32_t s, const std::vector<uint32_t>& p) {
+      r.open(s, flag::kResume, 0, offer(40, {}, p));
+      r.st0.open(s);
+      return r.answer(s, Ms(2000), &m) && m.h.kind == Kind::Ack && m.h.step == 0;
+    };
+    Pick last[2];
+    const auto run = [&](uint32_t s, const std::vector<uint32_t>& p, uint64_t from, uint64_t to) {
+      bool ok = true;
+      for (uint64_t pos = from; ok && pos < to; pos += kReuseChunk) {
+        r.rows(s, p, pos, kReuseChunk, true);
+        const bool final_chunk = pos + kReuseChunk == p.size();
+        std::vector<Pick> picks;
+        ok = r.answer(s, Ms(2000), &m) && m.h.kind == (final_chunk ? Kind::Token : Kind::Ack);
+        if (ok && final_chunk) ok = decode_picks(m.payload, m.h.rows, &picks) && picks.size() == 1;
+        if (ok && final_chunk) last[s - 1] = picks[0];
+      }
+      return ok;
+    };
+    bool right = open(1, a) && run(1, a, 0, 16);
+    const std::vector<uint32_t> held_a = r.s1->reuse->have(a);
+    expect(right && held_a == std::vector<uint32_t>{16, 8}, "reuse live evict: a's points 16 and 8 are held, a open");
+    right = right && open(2, b) && run(2, b, 0, 40);
+    const std::vector<uint32_t> after_b = r.s1->reuse->have(a), held_b = r.s1->reuse->have(b);
+    expect(right && after_b.empty() && held_b == std::vector<uint32_t>{32, 24, 16, 8},
+           "reuse live evict: b's points pushed a's out while a is open (a holds " + std::to_string(after_b.size()) +
+               ", b " + std::to_string(held_b.size()) + ")");
+    right = right && run(1, a, 16, 40);
+    const bool within = r.s1->reuse->bytes() <= 3072 && r.s1->reuse->region_in_use() <= 3072;
+    for (uint32_t s : {1u, 2u}) {
+      const Answer u = one.generate(s == 1 ? a : b, gen(1));
+      right = right && !u.picks.empty() && u.picks[0].token == last[s - 1].token &&
+              u.picks[0].digest == last[s - 1].digest;
+      r.send(Kind::Close, s, 0, 0);
+      r.st0.close(s);
+    }
+    expect(right && within, "reuse live evict: both live answers equal the uncached run, the store within budget");
+  }
+  g_kv_sensitive = false;
+}
+
+// A reused prompt's prefill ROWS end at the offered length: a full chunk that crosses it is refused before it runs,
+// the exact remainder runs.
+void test_reuse_rows_bound() {
+  RawStage0 r(1 << 20);
+  const auto p32 = prompt_of(32, 103);
+  const std::vector<uint32_t> p30(p32.begin(), p32.begin() + 30);
+  uint32_t session = 200;
+  for (const uint32_t last_rows : {4u, 2u}) {
+    ++session;
+    r.open(session, flag::kResume, 0, offer(30, {}, p30));
+    r.st0.open(session);
+    Message m;
+    bool ok = r.answer(session, Ms(2000), &m) && m.h.kind == Kind::Ack;
+    for (uint64_t pos = 0; ok && pos < 28; pos += kReuseChunk) {
+      r.rows(session, p30, pos, kReuseChunk, true);
+      ok = r.answer(session, Ms(2000), &m) && m.h.kind == Kind::Ack;
+    }
+    r.rows(session, last_rows == 4 ? p32 : p30, 28, last_rows, true);
+    const bool got = ok && r.answer(session, Ms(2000), &m);
+    if (last_rows == 4) {
+      expect(got && Code(error_code(m)) == Code::kProtocol,
+             std::string("reuse rows bound: rows [28, 32) of a 30-token prompt: ERROR protocol (got ") +
+                 (got ? kind_name(m.h.kind) : "nothing") + ")");
+    } else {
+      expect(got && m.h.kind == Kind::Token, "reuse rows bound: rows [28, 30) end the prompt and answer a token");
+    }
+    r.send(Kind::Close, session, 0, 0);
+    r.st0.close(session);
+  }
 }
 
 // A copy into the store that fails fails its answer, and leaves the store as if it had not been tried: the retry
@@ -1143,6 +1259,14 @@ void test_reuse_budget_input() {
     over = true;
   }
   expect(over, "reuse budget: a plan plus a budget past the largest size is refused");
+  // The admission decision itself: the largest budget plus a 1-byte plan lies in size_t's last MiB, where rounding
+  // up by adding 1 MiB - 1 wraps to 0 MiB and would load. It must refuse even with a huge MemAvailable.
+  const size_t biggest = reuse_budget_bytes(std::to_string(std::numeric_limits<size_t>::max() >> 20));
+  const size_t total = plan_with_reuse(1, biggest);
+  expect(!refuse_load(long(1) << 40, total).empty(), "reuse budget: the guard refuses a plan in size_t's last MiB");
+  expect(refuse_load(10240 + 5121, (size_t(5120) << 20) + 1).empty() &&
+             !refuse_load(10240 + 5120, (size_t(5120) << 20) + 1).empty(),
+         "reuse budget: the guard rounds a partial MiB up (5 GiB + 1 byte needs 5,121 MiB)");
 }
 
 int main(int argc, char** argv) {
@@ -1159,7 +1283,8 @@ int main(int argc, char** argv) {
                {"reuse-fragmented", test_reuse_fragmented_open}, {"reuse-kv-oracle", test_reuse_kv_oracle},
                {"reuse-open-checks", test_reuse_open_checks}, {"reuse-interleaved", test_reuse_interleaved},
                {"reuse-copy-fail", test_reuse_copy_fail}, {"reuse-chunk", test_reuse_chunk_change},
-               {"reuse-state-only", test_reuse_state_only}, {"reuse-budget-input", test_reuse_budget_input}};
+               {"reuse-state-only", test_reuse_state_only}, {"reuse-budget-input", test_reuse_budget_input},
+               {"reuse-live-evict", test_reuse_live_evict},   {"reuse-rows-bound", test_reuse_rows_bound}};
   int ran = 0;
   for (const Case& c : cases) {
     if (only.empty() || only == c.name) {
