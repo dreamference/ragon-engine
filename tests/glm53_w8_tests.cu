@@ -1,7 +1,12 @@
 // The 8-bit stored weights (glm53/w8.cuh) on synthetic rows, no checkpoint: the device pack equals the host rule bit
 // for bit; every element comes back within half its row's scale; q stays in [-127, 127]; a row's peak packs to
-// +-127; a zero row packs to s = 1, q = 0; ties round to even; a tiny row keeps a nonzero scale. Usage: [FIXTURE_DIR]
-// (ignored: the kinds share one command line).
+// +-127; a zero row packs to s = 1, q = 0; ties round to even; a tiny row keeps a nonzero scale; two matrices
+// packed into consecutive rows equal the pack of their concatenation. Then every kernel that reads an 8-bit matrix,
+// on a LOSSLESS matrix (row n = 2^e_n * q, |q| <= 127, one |q| = 127, e_n different per row: the pack is exact) gives
+// the BF16 kernel's bits: linear (and F32 out), embed, mHC fn, the DSA indexer's ape, MLA absorb and expand on kv_b;
+// a wrong row, column or scale index moves them. The 8-bit linear on random rows is within F32 summation error of a
+// double reference on the stored values, and row-invariant. Usage: [FIXTURE_DIR] (ignored: the kinds share one
+// command line).
 #include "glm53/check.hpp"
 
 #include <cmath>
@@ -9,6 +14,9 @@
 #include <cstring>
 #include <random>
 
+#include "core/glm53/dsa.cuh"
+#include "core/glm53/linear.cuh"
+#include "core/glm53/mhc.cuh"
 #include "core/glm53/w8.cuh"
 
 using namespace ragon::test;
@@ -31,6 +39,184 @@ float fb(uint16_t b) {
 bool report(const char* what, bool ok) {
   std::printf("%-40s %s\n", what, ok ? "ok" : "FAIL");
   return ok;
+}
+
+// A lossless matrix [N][K]: row n = 2^e_n * q with integers |q| <= 127 (exact in BF16), q = +-127 at one column.
+std::vector<uint16_t> lossless(int N, int K, std::mt19937& rng) {
+  std::uniform_int_distribution<int> qd(-127, 127);
+  std::vector<uint16_t> w(size_t(N) * K);
+  for (int n = 0; n < N; ++n) {
+    const float sc = std::ldexp(1.f, (n * 5) % 13 - 12);
+    for (int k = 0; k < K; ++k) w[size_t(n) * K + k] = bf(sc * qd(rng));
+    w[size_t(n) * K + (n * 7) % K] = bf(sc * (n % 2 ? -127.f : 127.f));
+  }
+  return w;
+}
+std::vector<uint16_t> randbf(size_t n, float spread, std::mt19937& rng) {
+  std::normal_distribution<float> nd(0.f, spread);
+  std::vector<uint16_t> v(n);
+  for (auto& x : v) x = bf(nd(rng));
+  return v;
+}
+const gpu::bf16* dev(const std::vector<uint16_t>& h) { return reinterpret_cast<const gpu::bf16*>(upload(h)); }
+// The matrix packed on the device.
+g::W8 pack(const std::vector<uint16_t>& h, int N, int K) {
+  auto* q = alloc<int8_t>(size_t(N) * K);
+  auto* s = alloc<float>(N);
+  g::w8_pack(dev(h), N, K, q, s, nullptr);
+  return g::W8{q, s};
+}
+template <typename T>
+bool same(const T* a, const T* b, size_t n) {
+  if (const char* e = sync_error()) { std::printf("CUDA error: %s\n", e); return false; }
+  const auto x = download(a, n), y = download(b, n);
+  return std::memcmp(x.data(), y.data(), n * sizeof(T)) == 0;
+}
+
+bool lossless_kernels() {
+  std::mt19937 rng(203);
+  bool ok = true;
+  {  // linear: M = 5 crosses the 4-row group; N not a multiple of the 8 warps
+    constexpr int M = 5, N = 37, K = 264;
+    const auto w = lossless(N, K, rng);
+    const gpu::bf16* x = dev(randbf(size_t(M) * K, 1.f, rng));
+    const g::W8 w8 = pack(w, N, K);
+    auto* a = alloc<gpu::bf16>(size_t(M) * N);
+    auto* b = alloc<gpu::bf16>(size_t(M) * N);
+    g::linear_bf16(x, M, dev(w), N, K, a, nullptr);
+    g::linear_bf16(x, M, w8, N, K, b, nullptr);
+    ok &= report("w8 lossless: linear == BF16 bits", same(a, b, size_t(M) * N));
+    auto* fa = alloc<float>(size_t(M) * N);
+    auto* fb32 = alloc<float>(size_t(M) * N);
+    g::linear_bf16_f32out(x, M, dev(w), N, K, fa, nullptr);
+    g::linear_bf16_f32out(x, M, w8, N, K, fb32, nullptr);
+    ok &= report("w8 lossless: linear F32 out == BF16 bits", same(fa, fb32, size_t(M) * N));
+  }
+  {  // embed: rows are tokens
+    constexpr int V = 11, D = 300, M = 4;
+    const auto e = lossless(V, D, rng);
+    const int* tok = upload(std::vector<int>{7, 0, 10, 7});
+    auto* a = alloc<gpu::bf16>(size_t(M) * 4 * D);
+    auto* b = alloc<gpu::bf16>(size_t(M) * 4 * D);
+    g::embed_streams(tok, M, dev(e), D, a, nullptr);
+    g::embed_streams(tok, M, pack(e, V, D), D, b, nullptr);
+    ok &= report("w8 lossless: embed == BF16 bits", same(a, b, size_t(M) * 4 * D));
+  }
+  {  // mHC pre-mix: fn [24][4D]
+    constexpr int M = 3, D = 256, W = g::kStreams * D;
+    const auto fn = lossless(g::kHcWeights, W, rng);
+    const gpu::bf16* x = dev(randbf(size_t(M) * W, 1.f, rng));
+    std::vector<float> base(g::kHcWeights), scale{0.05f, 0.04f, 0.03f};
+    for (int j = 0; j < g::kHcWeights; ++j) base[j] = 0.01f * (j % 5);
+    const float *db = upload(base), *dsc = upload(scale);
+    float* parts = alloc<float>(size_t(M) * g::kHcParts);
+    float *pa = alloc<float>(M * 4), *pb = alloc<float>(M * 4), *ca = alloc<float>(M * 16), *cb = alloc<float>(M * 16);
+    auto *xa = alloc<gpu::bf16>(size_t(M) * D), *xb = alloc<gpu::bf16>(size_t(M) * D);
+    g::mhc_pre(x, dev(fn), db, dsc, M, D, 1e-6f, parts, pa, ca, xa, nullptr);
+    g::mhc_pre(x, pack(fn, g::kHcWeights, W), db, dsc, M, D, 1e-6f, parts, pb, cb, xb, nullptr);
+    ok &= report("w8 lossless: mhc_pre == BF16 bits",
+                 same(pa, pb, M * 4) && same(ca, cb, M * 16) && same(xa, xb, size_t(M) * D));
+  }
+  {  // DSA: the indexer's ape [4][128] (append, two complete groups), kv_b [H * 512][512] (absorb rows d with their
+     // own scales inside the sum; expand rows h*512 + 256 + e)
+    constexpr int M = 8, H = 2, L = g::kMlaLatent, I = g::kIndexKeyDim, HD = g::kMlaHeadDim;
+    const auto ape = lossless(g::kIndexPool, I, rng);
+    const auto kvb = lossless(H * 2 * HD, L, rng);
+    const gpu::bf16 *kv = dev(randbf(size_t(M) * L, 1.f, rng)), *nw = dev(randbf(L, 1.f, rng));
+    const gpu::bf16 *ik = dev(randbf(size_t(M) * I, 1.f, rng)), *gate = dev(randbf(size_t(M) * I, 1.f, rng));
+    const gpu::bf16 *knw = dev(randbf(I, 1.f, rng)), *knb = dev(randbf(I, 0.1f, rng));
+    auto cache = [&] {
+      g::DsaCache c;
+      c.latent = alloc<gpu::bf16>(size_t(M) * L);
+      c.pooled = alloc<gpu::bf16>(size_t(M / g::kIndexPool + 1) * I);
+      c.tail = alloc<gpu::bf16>(size_t(2) * g::kIndexPool * I);
+      zero(c.pooled, size_t(M / g::kIndexPool + 1) * I * 2);
+      zero(c.tail, size_t(2) * g::kIndexPool * I * 2);
+      return c;
+    };
+    const g::DsaCache ca = cache(), cb = cache();
+    g::dsa_append(ca, 0, M - 1, kv, nw, ik, knw, knb, gate, dev(ape), nullptr);  // 7 tokens: one group open
+    g::dsa_append(ca, M - 1, 1, kv + size_t(M - 1) * L, nw, ik + size_t(M - 1) * I, knw, knb,
+                  gate + size_t(M - 1) * I, dev(ape), nullptr);
+    const g::W8 ape8 = pack(ape, g::kIndexPool, I);
+    g::dsa_append(cb, 0, M - 1, kv, nw, ik, knw, knb, gate, ape8, nullptr);
+    g::dsa_append(cb, M - 1, 1, kv + size_t(M - 1) * L, nw, ik + size_t(M - 1) * I, knw, knb,
+                  gate + size_t(M - 1) * I, ape8, nullptr);
+    ok &= report("w8 lossless: dsa_append ape == BF16 bits",
+                 same(ca.pooled, cb.pooled, size_t(M / g::kIndexPool) * I) &&
+                     same(ca.latent, cb.latent, size_t(M) * L));
+    std::vector<int> sel(size_t(M) * g::kDsaMaxAttend, -1);
+    for (int m = 0; m < M; ++m)
+      for (int j = 0; j <= m; ++j) sel[size_t(m) * g::kDsaMaxAttend + j] = j;
+    const int* dsel = upload(sel);
+    const gpu::bf16* q = dev(randbf(size_t(M) * H * HD, 1.f, rng));
+    void* scratch = alloc_bytes(g::dsa_scratch_bytes(M, H));
+    auto *oa = alloc<gpu::bf16>(size_t(M) * H * HD), *ob = alloc<gpu::bf16>(size_t(M) * H * HD);
+    g::dsa_attend(q, ca, dsel, dev(kvb), M, H, scratch, oa, nullptr);
+    g::dsa_attend(q, ca, dsel, pack(kvb, H * 2 * HD, L), M, H, scratch, ob, nullptr);
+    ok &= report("w8 lossless: dsa_attend kv_b == BF16 bits", same(oa, ob, size_t(M) * H * HD));
+  }
+  return ok;
+}
+
+// The 8-bit linear on random rows: within F32 summation error of the double sum over the STORED values s * q, and a
+// row's bits do not depend on M.
+bool linear_random() {
+  std::mt19937 rng(54);
+  constexpr int M = 6, N = 45, K = 512;
+  std::vector<uint16_t> w(size_t(N) * K);
+  for (int n = 0; n < N; ++n) {
+    const auto r = randbf(K, std::ldexp(1.f, n % 9 - 6), rng);
+    std::copy(r.begin(), r.end(), w.begin() + size_t(n) * K);
+  }
+  const auto xh = randbf(size_t(M) * K, 1.f, rng);
+  const gpu::bf16* x = dev(xh);
+  const g::W8 w8 = pack(w, N, K);
+  auto* y = alloc<float>(size_t(M) * N);
+  g::linear_bf16_f32out(x, M, w8, N, K, y, nullptr);
+  auto* y1 = alloc<float>(N);
+  g::linear_bf16_f32out(x + size_t(4) * K, 1, w8, N, K, y1, nullptr);
+  if (const char* e = sync_error()) { std::printf("CUDA error: %s\n", e); return false; }
+  const auto got = download(y, size_t(M) * N), one = download(y1, N);
+  const auto q = download(w8.q, size_t(N) * K);
+  const auto s = download(w8.s, N);
+  bool close = true;
+  for (int m = 0; m < M; ++m)
+    for (int n = 0; n < N; ++n) {
+      double ref = 0.0, mag = 0.0;
+      for (int k = 0; k < K; ++k) {
+        const double t = double(fb(xh[size_t(m) * K + k])) * (double(s[n]) * q[size_t(n) * K + k]);
+        ref += t;
+        mag += std::fabs(t);
+      }
+      close &= std::fabs(got[size_t(m) * N + n] - ref) <= 2e-6 * mag + 1e-30;
+    }
+  bool inv = std::memcmp(one.data(), got.data() + size_t(4) * N, N * 4) == 0;
+  return report("w8 linear random: double ref, |err| <= 2e-6 sum|xw|", close) &
+         report("w8 linear: row-invariant (M = 1 == row 4 of M = 6)", inv);
+}
+
+// Two matrices packed into consecutive rows of one buffer (the shared expert's gate rows, then its up rows) equal the
+// host pack of their concatenation.
+bool stacked() {
+  std::mt19937 rng(55);
+  constexpr int A = 3, B = 4, K = 72;
+  const auto wa = randbf(size_t(A) * K, 1.f, rng), wb = randbf(size_t(B) * K, 3.f, rng);
+  std::vector<uint16_t> cat(wa);
+  cat.insert(cat.end(), wb.begin(), wb.end());
+  std::vector<int8_t> hq(cat.size());
+  std::vector<float> hs(A + B);
+  g::w8_pack_host(cat.data(), A + B, K, hq.data(), hs.data());
+  auto* q = alloc<int8_t>(cat.size());
+  auto* sc = alloc<float>(A + B);
+  g::w8_pack(dev(wa), A, K, q, sc, nullptr);
+  g::w8_pack(dev(wb), B, K, q + size_t(A) * K, sc + A, nullptr);
+  if (const char* e = sync_error()) { std::printf("CUDA error: %s\n", e); return false; }
+  const auto dq = download(q, cat.size());
+  const auto ds = download(sc, A + B);
+  return report("w8 stacked pack == pack of the concatenation",
+                std::memcmp(dq.data(), hq.data(), dq.size()) == 0 &&
+                    std::memcmp(ds.data(), hs.data(), ds.size() * 4) == 0);
 }
 
 }  // namespace
@@ -89,6 +275,9 @@ int main() {
   ok &= report("w8 ties round half to even", tie);
   ok &= report("w8 negative peak row: q = -127", q[size_t(5) * K] == -127 && s[5] == float(1.0 / 127.0));
   ok &= report("w8 tiny row keeps a nonzero scale", s[6] > 0.f && std::isfinite(s[6]));
+  ok &= stacked();
+  ok &= lossless_kernels();
+  ok &= linear_random();
   std::printf("%s\n", ok ? "ok" : "FAIL");
   return ok ? 0 : 1;
 }
