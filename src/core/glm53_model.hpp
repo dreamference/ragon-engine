@@ -45,6 +45,13 @@ struct Glm53Taps {
   const gpu::bf16* q_resid;
 };
 
+// Where a session's device memory comes from (the device unless a test replaces it to fail an allocation).
+struct Glm53SessionMemory {
+  virtual ~Glm53SessionMemory() = default;
+  virtual gpu::Error alloc(void** p, size_t bytes) = 0;
+  virtual void free(void* p) = 0;
+};
+
 class Glm53Model {
  public:
   // `max_chunk`: the most tokens one forward() takes (prefill chunk); `max_context`: a session's token limit.
@@ -54,7 +61,9 @@ class Glm53Model {
   Glm53Model(const Glm53Model&) = delete;
   Glm53Model& operator=(const Glm53Model&) = delete;
 
+  // Throws with nothing of the failed session left on the device.
   Glm53Session open_session();
+  void set_session_memory(Glm53SessionMemory* m) { session_mem_ = m; }
   void close_session(Glm53Session& s);
   size_t session_bytes() const;  // device bytes one session holds
   size_t scratch_bytes() const { return scratch_bytes_; }
@@ -122,6 +131,8 @@ class Glm53Model {
   int* sel_ = nullptr;
   void *select_scratch_ = nullptr, *attend_scratch_ = nullptr;
   void* alloc(size_t bytes);
+  Glm53SessionMemory* session_mem_ = nullptr;
+  void* session_alloc(size_t bytes, const char* what);  // zeroed
   void kda(const Glm53Layer& L, int kda_i, const gpu::bf16* x, int M, Glm53Session& s, gpu::Stream st);
   void dsa(const Glm53Layer& L, int dsa_i, const gpu::bf16* x, int M, int pos, Glm53Session& s, gpu::Stream st);
   void mlp(const Glm53Layer& L, const gpu::bf16* x, int M, gpu::Stream st);

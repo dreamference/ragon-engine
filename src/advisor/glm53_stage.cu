@@ -80,7 +80,13 @@ size_t Glm53StageModel::session_bytes() const { return m_->session_bytes(); }
 
 void Glm53StageModel::open(uint32_t id) {
   close(id);
-  sessions_[id] = std::make_unique<Glm53Session>(m_->open_session());
+  const auto it = sessions_.emplace(id, std::make_unique<Glm53Session>()).first;
+  try {
+    *it->second = m_->open_session();
+  } catch (...) {
+    sessions_.erase(it);  // a failed OPEN leaves no entry: the server's cleanup closes what the map holds
+    throw;
+  }
 }
 
 void Glm53StageModel::close(uint32_t id) {
