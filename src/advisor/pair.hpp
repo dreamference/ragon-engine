@@ -196,7 +196,8 @@ class Driver {
 // open_draft_key), and with `reuse` an unflagged one with drafts too (no draft layer); without `reuse` any other flagged
 // OPEN is answered by ACK 0. The refusals and the session cap read the payload in place, copying nothing of it; an
 // allocation that fails while an OPEN is handled (the offer's check, the prompt's ids, the session, its restore, a
-// refusal's message) ends that OPEN with ERROR oom, never the server.
+// refusal's message) ends that OPEN with ERROR oom, and any message whose handling throws ends its conversation with
+// ERROR, never the server.
 class StageServer {
  public:
   // A connection holds at most this many open conversations: each holds its cache on the GPU, and an OPEN beyond
@@ -211,7 +212,8 @@ class StageServer {
   size_t draft_states() const { return draft_of_.size(); }
 
  private:
-  void admit(const link::Event& e);  // one OPEN
+  void handle(const link::Event& e);  // one message; run() ends its conversation with ERROR if it throws
+  void admit(const link::Event& e);   // one OPEN
   // Answers ERROR (best effort, never throws for the answer) and ends the conversation.
   void fail(uint32_t session, uint32_t epoch, link::Code code, std::string_view why);
   void forget(uint32_t session);  // closes it and drops its prompt

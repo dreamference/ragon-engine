@@ -669,7 +669,7 @@ void StageServer::admit(const Event& e) {
   // draft fields, the draft key, the session cap); then, for an OPEN that passed them, everything that copies or
   // opens (the offer's check, the prompt's ids, the session) inside this request's handler: an allocation that
   // fails there answers ERROR oom and ends this request only, and a refused OPEN never copies its ids (up to 4 bytes
-  // a context token). run() catches whatever else an OPEN throws.
+  // a context token). run() catches whatever else a message throws.
   const bool resume = (in.flags & flag::kResume) != 0;
   DraftState ds;
   size_t ids_at = 0;
@@ -747,9 +747,111 @@ void StageServer::admit(const Event& e) {
   }
 }
 
+// One message of a conversation: an OPEN (admit()), its end (CANCEL, CLOSE) or a run of rows.
+void StageServer::handle(const Event& e) {
+  const Header& in = e.msg.h;
+  const uint32_t id = in.session;
+  if (in.kind == Kind::Open) {
+    admit(e);
+    return;
+  }
+  auto it = epoch_of_.find(id);
+  if (it == epoch_of_.end() || it->second != e.epoch) return;  // a conversation that already ended
+  if (in.kind == Kind::Cancel || in.kind == Kind::Close) {
+    forget(id);
+    epoch_of_.erase(it);
+    draft_of_.erase(id);
+    return;
+  }
+  if (in.kind != Kind::Rows) return;
+  auto dit = draft_of_.find(id);
+  DraftState plain;  // a conversation without drafts: k = 0, nothing allocated
+  DraftState& ds = dit == draft_of_.end() ? plain : dit->second;
+  // After a drafted batch the next one may start inside it (the link's check holds it to the batch): the rows past
+  // that start were rejected drafts.
+  if (ds.k > 0 && in.step < stage_.position(id)) {
+    try {
+      stage_.rewind(id, in.step);
+    } catch (const std::exception& x) {
+      fail(id, e.epoch, Code::kProtocol, std::string("rewind: ") + x.what());
+      return;
+    }
+  }
+  if (in.step != stage_.position(id)) {
+    fail(id, e.epoch, Code::kProtocol,
+         "rows at " + std::to_string(in.step) + ", the conversation is at " + std::to_string(stage_.position(id)));
+    return;
+  }
+  if (in.rows > stage_.max_rows()) {
+    fail(id, e.epoch, Code::kUnsupported, std::to_string(in.rows) + " rows, above the chunk of " +
+                                              std::to_string(stage_.max_rows()));
+    return;
+  }
+  if (reuse_) {
+    // A stored point must have the chunk history of every run that resumes from it: a reused prompt's chunks start
+    // on this stage's chunk grid and are full, but for the one that ends the prompt. A stage 0 with another chunk
+    // (say a restart with another --max-chunk; the pair tool's manifest names the chunk too) is refused here.
+    const auto p = prompt_of_.find(id);
+    const uint32_t c = stage_.max_rows();
+    if (p != prompt_of_.end() && in.step < p->second.size() &&
+        (in.step % c != 0 || (in.rows != c && in.step + in.rows != p->second.size()))) {
+      fail(id, e.epoch, Code::kProtocol,
+           "rows [" + std::to_string(in.step) + ", " + std::to_string(in.step + in.rows) +
+               ") off this stage's chunk grid of " + std::to_string(c) + ": reuse needs one chunk on both stages");
+      return;
+    }
+    // A reused prompt's prefill ends at the offered length: rows past it are positions the checked offer never
+    // declared (after_run stores nothing past it, so they would run unchecked); the driver sends the exact remainder.
+    if (p != prompt_of_.end() && in.step < p->second.size() && in.step + in.rows > p->second.size()) {
+      fail(id, e.epoch, Code::kProtocol,
+           "rows [" + std::to_string(in.step) + ", " + std::to_string(in.step + in.rows) + ") past the offered " +
+               std::to_string(p->second.size()) + " tokens");
+      return;
+    }
+  }
+  Header out;
+  out.session = id;
+  out.step = in.step;
+  std::vector<uint8_t> payload;
+  try {
+    stage_.run_rows(id, e.msg.payload.data(), in.rows);
+    uint32_t kept = 0;
+    std::vector<uint32_t> drafts;
+    std::vector<Pick> picks = head_answer(stage_, id, ds, in.step, in.rows, (in.flags & flag::kFinal) != 0,
+                                          (in.flags & flag::kDraft) != 0, &kept, &drafts);
+    if (in.flags & flag::kFinal) {
+      out.kind = Kind::Token;
+      for (uint32_t d : drafts) picks.push_back(Pick{d, 0.f, 0});
+      out.rows = uint32_t(picks.size());
+      out.flags = ds.k > 0 ? flag::kDraft : 0;
+      payload = encode_picks(picks);
+    } else {
+      out.kind = Kind::Ack;
+    }
+    if (reuse_) {
+      const auto p = prompt_of_.find(id);
+      if (p != prompt_of_.end()) reuse_->after_run(id, p->second, stage_.position(id));
+    }
+  } catch (const std::length_error& x) {
+    fail(id, e.epoch, Code::kContextLimit, x.what());
+    return;
+  } catch (const std::bad_alloc& x) {
+    fail(id, e.epoch, Code::kOom, x.what());
+    return;
+  } catch (const std::exception& x) {
+    fail(id, e.epoch, Code::kProtocol, std::string("run: ") + x.what());
+    return;
+  }
+  rows_done_ += in.rows;
+  if (link_.send(e.epoch, out, std::move(payload), Ms(30000)) != Code::kNone) {
+    forget(id);
+    epoch_of_.erase(id);
+    draft_of_.erase(id);
+  }
+}
+
 void StageServer::run() {
   Event e;
-  std::vector<uint8_t> rows;
   while (!stop_) {
     if (!link_.next(&e, Ms(100))) continue;
     if (e.type == Event::Type::kDown) {
@@ -765,112 +867,15 @@ void StageServer::run() {
       continue;
     }
     if (e.type != Event::Type::kMessage) continue;
-    const Header& in = e.msg.h;
-    const uint32_t id = in.session;
-    if (in.kind == Kind::Open) {
-      // No exception leaves an OPEN's handling: whatever admit() throws past its own handlers (a failed allocation
-      // in a refusal's message or the ACK's queueing) ends that OPEN with ERROR, and the server goes on.
-      try {
-        admit(e);
-      } catch (const std::bad_alloc&) {
-        fail(id, e.epoch, Code::kOom, "open: out of memory");
-      } catch (const std::exception&) {
-        fail(id, e.epoch, Code::kProtocol, "open: failed");
-      }
-      continue;
-    }
-    auto it = epoch_of_.find(id);
-    if (it == epoch_of_.end() || it->second != e.epoch) continue;  // a conversation that already ended
-    if (in.kind == Kind::Cancel || in.kind == Kind::Close) {
-      forget(id);
-      epoch_of_.erase(it);
-      draft_of_.erase(id);
-      continue;
-    }
-    if (in.kind != Kind::Rows) continue;
-    auto dit = draft_of_.find(id);
-    DraftState plain;  // a conversation without drafts: k = 0, nothing allocated
-    DraftState& ds = dit == draft_of_.end() ? plain : dit->second;
-    // After a drafted batch the next one may start inside it (the link's check holds it to the batch): the rows past
-    // that start were rejected drafts.
-    if (ds.k > 0 && in.step < stage_.position(id)) {
-      try {
-        stage_.rewind(id, in.step);
-      } catch (const std::exception& x) {
-        fail(id, e.epoch, Code::kProtocol, std::string("rewind: ") + x.what());
-        continue;
-      }
-    }
-    if (in.step != stage_.position(id)) {
-      fail(id, e.epoch, Code::kProtocol,
-           "rows at " + std::to_string(in.step) + ", the conversation is at " + std::to_string(stage_.position(id)));
-      continue;
-    }
-    if (in.rows > stage_.max_rows()) {
-      fail(id, e.epoch, Code::kUnsupported, std::to_string(in.rows) + " rows, above the chunk of " +
-                                                std::to_string(stage_.max_rows()));
-      continue;
-    }
-    if (reuse_) {
-      // A stored point must have the chunk history of every run that resumes from it: a reused prompt's chunks start
-      // on this stage's chunk grid and are full, but for the one that ends the prompt. A stage 0 with another chunk
-      // (say a restart with another --max-chunk; the pair tool's manifest names the chunk too) is refused here.
-      const auto p = prompt_of_.find(id);
-      const uint32_t c = stage_.max_rows();
-      if (p != prompt_of_.end() && in.step < p->second.size() &&
-          (in.step % c != 0 || (in.rows != c && in.step + in.rows != p->second.size()))) {
-        fail(id, e.epoch, Code::kProtocol,
-             "rows [" + std::to_string(in.step) + ", " + std::to_string(in.step + in.rows) +
-                 ") off this stage's chunk grid of " + std::to_string(c) + ": reuse needs one chunk on both stages");
-        continue;
-      }
-      // A reused prompt's prefill ends at the offered length: rows past it are positions the checked offer never
-      // declared (after_run stores nothing past it, so they would run unchecked); the driver sends the exact remainder.
-      if (p != prompt_of_.end() && in.step < p->second.size() && in.step + in.rows > p->second.size()) {
-        fail(id, e.epoch, Code::kProtocol,
-             "rows [" + std::to_string(in.step) + ", " + std::to_string(in.step + in.rows) + ") past the offered " +
-                 std::to_string(p->second.size()) + " tokens");
-        continue;
-      }
-    }
-    Header out;
-    out.session = id;
-    out.step = in.step;
-    std::vector<uint8_t> payload;
+    // No exception leaves a message's handling: whatever handle() throws past its own handlers (a failed allocation
+    // in a refusal's message, an ACK's or an answer's queueing) ends that conversation with ERROR, and the server
+    // goes on with the others.
     try {
-      stage_.run_rows(id, e.msg.payload.data(), in.rows);
-      uint32_t kept = 0;
-      std::vector<uint32_t> drafts;
-      std::vector<Pick> picks = head_answer(stage_, id, ds, in.step, in.rows, (in.flags & flag::kFinal) != 0,
-                                            (in.flags & flag::kDraft) != 0, &kept, &drafts);
-      if (in.flags & flag::kFinal) {
-        out.kind = Kind::Token;
-        for (uint32_t d : drafts) picks.push_back(Pick{d, 0.f, 0});
-        out.rows = uint32_t(picks.size());
-        out.flags = ds.k > 0 ? flag::kDraft : 0;
-        payload = encode_picks(picks);
-      } else {
-        out.kind = Kind::Ack;
-      }
-      if (reuse_) {
-        const auto p = prompt_of_.find(id);
-        if (p != prompt_of_.end()) reuse_->after_run(id, p->second, stage_.position(id));
-      }
-    } catch (const std::length_error& x) {
-      fail(id, e.epoch, Code::kContextLimit, x.what());
-      continue;
-    } catch (const std::bad_alloc& x) {
-      fail(id, e.epoch, Code::kOom, x.what());
-      continue;
-    } catch (const std::exception& x) {
-      fail(id, e.epoch, Code::kProtocol, std::string("run: ") + x.what());
-      continue;
-    }
-    rows_done_ += in.rows;
-    if (link_.send(e.epoch, out, std::move(payload), Ms(30000)) != Code::kNone) {
-      forget(id);
-      epoch_of_.erase(id);
-      draft_of_.erase(id);
+      handle(e);
+    } catch (const std::bad_alloc&) {
+      fail(e.msg.h.session, e.epoch, Code::kOom, "out of memory");
+    } catch (const std::exception&) {
+      fail(e.msg.h.session, e.epoch, Code::kProtocol, "failed");
     }
   }
 }
