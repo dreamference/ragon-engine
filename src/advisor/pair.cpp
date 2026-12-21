@@ -159,6 +159,11 @@ class OpenHeader {
     *end = i_;
     return true;
   }
+  // After read(): only JSON whitespace up to the payload's end (an OPEN without drafts is the object and nothing else).
+  bool only_whitespace_left() {
+    ws();
+    return !more();
+  }
   struct Field {
     bool present = false;
     uint64_t v = 0;
@@ -181,13 +186,19 @@ class OpenHeader {
     for (*v = 0; digit(); ++i_, ++digits) *v = *v * 10 + uint64_t(p_[i_] - '0');
     return digits >= 1 && digits <= 9 && !(digits > 1 && p_[i_ - digits] == '0');  // a '.' or 'e' after: no ',' or '}'
   }
-  // A string; *out (when given) gets it with its escapes resolved, a \\u escape above 0x7f as 0x01 (no key has one).
+  // A string as JSON text holds it: UTF-8 throughout (no overlong form, no surrogate, at most U+10FFFF) and
+  // a \\u escape of a surrogate only as a high-low pair, so every string decodes to Unicode. *out (when given) gets it
+  // with its escapes resolved, a \\u escape above 0x7f as 0x01 (no key has one).
   bool string(std::string* out) {
     if (!eat('"')) return false;
     while (more()) {
       const uint8_t ch = p_[i_++];
       if (ch == '"') return true;
       if (ch < 0x20) return false;
+      if (ch >= 0x80) {
+        if (!utf8(ch, out)) return false;
+        continue;
+      }
       if (ch != '\\') {
         if (out) out->push_back(char(ch));
         continue;
@@ -199,18 +210,53 @@ class OpenHeader {
         if (out) out->push_back(kTo[at - kFrom]);
         continue;
       }
-      if (e != 'u' || i_ + 4 > p_.size()) return false;
-      uint32_t u = 0;
-      for (int j = 0; j < 4; ++j, ++i_) {
-        const uint8_t h = p_[i_];
-        const int d = h >= '0' && h <= '9' ? h - '0' : h >= 'a' && h <= 'f' ? h - 'a' + 10
-                      : h >= 'A' && h <= 'F' ? h - 'A' + 10 : -1;
-        if (d < 0) return false;
-        u = u * 16 + uint32_t(d);
+      uint32_t u = 0, low = 0;
+      if (e != 'u' || !hex4(&u) || (u >= 0xdc00 && u <= 0xdfff)) return false;
+      if (u >= 0xd800 && u <= 0xdbff && !(eat('\\') && eat('u') && hex4(&low) && low >= 0xdc00 && low <= 0xdfff)) {
+        return false;
       }
       if (out) out->push_back(u < 0x80 ? char(u) : '\x01');
     }
     return false;
+  }
+  // The rest of a UTF-8 sequence whose lead byte (above 0x7f) was just read: 1 to 3 continuation bytes, the first one's
+  // range narrowed after E0, ED, F0 and F4 so that overlong forms, surrogates and code points past U+10FFFF fail.
+  bool utf8(uint8_t lead, std::string* out) {
+    int tail = 0;
+    uint8_t lo = 0x80, hi = 0xbf;
+    if (lead >= 0xc2 && lead <= 0xdf) {
+      tail = 1;
+    } else if (lead >= 0xe0 && lead <= 0xef) {
+      tail = 2;
+      if (lead == 0xe0) lo = 0xa0;
+      if (lead == 0xed) hi = 0x9f;
+    } else if (lead >= 0xf0 && lead <= 0xf4) {
+      tail = 3;
+      if (lead == 0xf0) lo = 0x90;
+      if (lead == 0xf4) hi = 0x8f;
+    } else {
+      return false;  // a continuation byte, C0, C1 or F5..FF where a sequence starts
+    }
+    if (out) out->push_back(char(lead));
+    for (int j = 0; j < tail; ++j, lo = 0x80, hi = 0xbf) {
+      if (!more() || p_[i_] < lo || p_[i_] > hi) return false;
+      if (out) out->push_back(char(p_[i_]));
+      ++i_;
+    }
+    return true;
+  }
+  // The 4 hex digits of a \\u escape.
+  bool hex4(uint32_t* u) {
+    if (i_ + 4 > p_.size()) return false;
+    *u = 0;
+    for (int j = 0; j < 4; ++j, ++i_) {
+      const uint8_t h = p_[i_];
+      const int d = h >= '0' && h <= '9' ? h - '0' : h >= 'a' && h <= 'f' ? h - 'a' + 10
+                    : h >= 'A' && h <= 'F' ? h - 'A' + 10 : -1;
+      if (d < 0) return false;
+      *u = *u * 16 + uint32_t(d);
+    }
+    return true;
   }
   bool number() {
     eat('-');
@@ -274,7 +320,7 @@ bool parse_open(const std::vector<uint8_t>& payload, DraftState* st) {
   OpenHeader h(payload);
   size_t end = 0;
   if (!h.read(&end)) return false;
-  if (!h.k.present || h.k.v == 0) return true;  // no drafts: nothing after the object is read
+  if (!h.k.present || h.k.v == 0) return h.only_whitespace_left();  // no drafts: the object is the whole header
   const uint64_t n = h.n.v;
   if (!h.n.present || !h.c.present || h.c.v == 0 || h.k.v > 64 || end >= payload.size() || payload[end] != '\n' ||
       payload.size() - end - 1 != n * 4) {

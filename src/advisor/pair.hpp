@@ -144,12 +144,13 @@ uint32_t kept_drafts(const std::vector<Pick>& picks, const std::vector<uint32_t>
 // OPEN's payload: {"prompt_tokens":N} and, with drafts, {"prompt_tokens":N,"draft":K,"context":C} then a newline and
 // the N prompt ids (u32 LE); C is the sender's max_context(), sent as at most 999,999,999.
 std::vector<uint8_t> open_payload(const std::vector<uint32_t>& prompt, uint32_t draft, uint64_t context);
-// parse_open reads an empty payload as k = 0 and any other as one JSON object (whitespace where JSON allows it). Its
-// top-level members "prompt_tokens", "draft" and "context" are each present at most once and, when present, a
-// non-negative integer of 1 to 9 digits; any other member is skipped whatever it holds, nested members included. No
-// "draft" or "draft":0 is k = 0 (an OPEN of a build before drafts) and nothing after the object is read. With k > 0
-// (at most 64) "prompt_tokens" and a "context" above 0 are required, and one newline and exactly prompt_tokens ids
-// follow the object, checked against the bytes received before anything is allocated. Anything else returns false.
+// parse_open reads an empty payload as k = 0 and any other as one JSON object (whitespace where JSON allows it, every
+// string valid UTF-8 whose escapes decode to Unicode). Its top-level members "prompt_tokens", "draft" and "context"
+// are each present at most once and, when present, a non-negative integer of 1 to 9 digits; any other member is
+// skipped whatever it holds, nested members included. No "draft" or "draft":0 is k = 0 (an OPEN of a build before
+// drafts) and then only JSON whitespace may follow the object. With k > 0 (at most 64) "prompt_tokens" and a "context"
+// above 0 are required, and one newline and exactly prompt_tokens ids follow the object, checked against the bytes
+// received before anything is allocated. Anything else returns false.
 bool parse_open(const std::vector<uint8_t>& payload, DraftState* st);
 
 // Stage 0 and the greedy loop: prefill in max_rows() chunks sent back to back (stage 0 computes chunk k+1 while
