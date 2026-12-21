@@ -1,7 +1,5 @@
 #include "advisor/pair.hpp"
 
-#include <nlohmann/json.hpp>
-
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -169,51 +167,55 @@ Answer Driver::generate(const std::vector<uint32_t>& prompt, const GenerateConfi
 
   try {
     stage_.open(session);
-    auto t0 = std::chrono::steady_clock::now();  // after the OPEN went out: the prefill and, with reuse, its answer
-    std::vector<uint32_t> have;  // the points this stage can resume the prompt from, largest first
-    if (reuse_) {
-      reuse_->begin();
-      have = reuse_->have(prompt);
-    }
+    std::chrono::steady_clock::time_point t0;
     uint32_t from = 0;
-    if (link_) {
-      Header open;
-      open.kind = Kind::Open;
-      if (reuse_) {
-        open.flags = flag::kResume;  // the first chunk starts where stage 1 answers, at most at have[0]
-        open.step = have.empty() ? 0 : have[0];
-      }
-      std::string json = "{\"prompt_tokens\":" + std::to_string(prompt.size()) + "}";
-      if (reuse_) {
-        json = nlohmann::json{{"prompt_tokens", prompt.size()},
-                              {"reuse", {{"stride", reuse_->stride()}, {"have", have}, {"tokens", prompt}}}}
-                   .dump();
-      }
-      if (!send(open, std::vector<uint8_t>(json.begin(), json.end()), g.chunk_deadline)) {
-        return finish(Answer::End::kFailed);
+    if (!reuse_) {
+      if (link_) {
+        Header open;
+        open.kind = Kind::Open;
+        const std::string json = "{\"prompt_tokens\":" + std::to_string(prompt.size()) + "}";
+        if (!send(open, std::vector<uint8_t>(json.begin(), json.end()), g.chunk_deadline)) {
+          return finish(Answer::End::kFailed);
+        }
       }
       t0 = std::chrono::steady_clock::now();
-      if (reuse_) {
-        // Stage 1 answers the point it resumed from: one this stage named, or 0.
+    } else {
+      // With reuse the prefill's time starts before the points are found: the offer, the OPEN and stage 1's answer
+      // are part of what a resume costs.
+      t0 = std::chrono::steady_clock::now();
+      reuse_->begin();
+      const std::vector<uint32_t> have = reuse_->have(prompt);  // largest first
+      if (link_) {
+        Header open;
+        open.kind = Kind::Open;
+        open.flags = flag::kResume;  // the first chunk starts where stage 1 answers, at most at have[0]
+        open.step = have.empty() ? 0 : have[0];
+        const std::string json = reuse_->offer(prompt, have);
+        if (!send(open, std::vector<uint8_t>(json.begin(), json.end()), g.chunk_deadline)) {
+          return finish(Answer::End::kFailed);
+        }
+        // Stage 1 answers by an empty ACK at the point it resumed from: one this stage named, or 0.
         Message m;
         if (!wait_answer(session, epoch, g.chunk_deadline, &m, &a)) return finish(Answer::End::kFailed);
-        if (m.h.kind != Kind::Ack || (m.h.step != 0 && std::find(have.begin(), have.end(), m.h.step) == have.end())) {
+        if (m.h.kind != Kind::Ack || m.h.rows != 0 || !m.payload.empty() ||
+            (m.h.step != 0 && std::find(have.begin(), have.end(), m.h.step) == have.end())) {
           a.code = Code::kProtocol;
           a.why = std::string("stage 1 answered the OPEN by ") + link::kind_name(m.h.kind) + " at " +
-                  std::to_string(m.h.step) + ", not a point stage 0 named";
+                  std::to_string(m.h.step) + " (" + std::to_string(m.payload.size()) +
+                  " payload bytes), not an empty ACK at a point stage 0 named";
           return finish(Answer::End::kFailed);
         }
         from = uint32_t(m.h.step);
+      } else if (!have.empty()) {
+        from = have[0];
       }
-    } else if (!have.empty()) {
-      from = have[0];
+      if (from != 0 && !reuse_->restore(session, prompt, from)) {
+        a.code = Code::kProtocol;
+        a.why = "stage 0 no longer holds the prefix of " + std::to_string(from) + " it named";
+        return finish(Answer::End::kFailed);
+      }
+      a.reused = from;
     }
-    if (from != 0 && !reuse_->restore(session, prompt, from)) {
-      a.code = Code::kProtocol;
-      a.why = "stage 0 no longer holds the prefix of " + std::to_string(from) + " it named";
-      return finish(Answer::End::kFailed);
-    }
-    a.reused = from;
     const uint32_t chunk = stage_.max_rows();
     uint32_t chunks = 0;
     uint64_t last_pos = from;
@@ -283,7 +285,7 @@ void StageServer::fail(uint32_t session, uint32_t epoch, Code code, const std::s
 
 void StageServer::forget(uint32_t session) {
   stage_.close(session);
-  prompt_of_.erase(session);
+  if (reuse_) prompt_of_.erase(session);
 }
 
 void StageServer::run() {
@@ -308,6 +310,17 @@ void StageServer::run() {
     if (in.kind == Kind::Open) {
       forget(id);
       epoch_of_.erase(id);
+      // The RESUME flag alone asks for reuse: an unflagged OPEN is the exchange without reuse, its payload not read.
+      // A flagged one is checked before it is admitted; a stage without reuse answers it by ACK 0 unread.
+      const bool resume = (in.flags & flag::kResume) != 0;
+      std::vector<uint32_t> tokens, have;
+      if (resume && reuse_) {
+        const std::string why = reuse_->check_offer(e.msg.payload, in.step, &tokens, &have);
+        if (!why.empty()) {
+          fail(id, e.epoch, Code::kProtocol, "open: " + why);
+          continue;
+        }
+      }
       const size_t open_here = size_t(std::count_if(epoch_of_.begin(), epoch_of_.end(),
                                                      [&](const auto& kv) { return kv.second == e.epoch; }));
       if (open_here >= max_sessions_) {
@@ -322,30 +335,23 @@ void StageServer::run() {
         fail(id, e.epoch, Code::kOom, std::string("open: ") + x.what());
         continue;
       }
-      const nlohmann::json j = nlohmann::json::parse(e.msg.payload.begin(), e.msg.payload.end(), nullptr, false);
-      if (!j.is_object() || !j.contains("reuse")) continue;
+      if (!resume) continue;
       // Stage 0 named the points it can resume from: resume from the largest this stage holds and answer it.
       uint32_t at = 0;
-      try {
-        if (reuse_) {
-          const nlohmann::json& r = j.at("reuse");
-          if (r.at("stride").get<uint32_t>() != reuse_->stride()) {
-            throw std::invalid_argument("reuse stride " + r.at("stride").dump() + " against this stage's " +
-                                        std::to_string(reuse_->stride()));
-          }
-          std::vector<uint32_t> tokens = r.at("tokens").get<std::vector<uint32_t>>();
+      if (reuse_) {
+        try {
           reuse_->begin();
-          for (uint32_t p : r.at("have").get<std::vector<uint32_t>>()) {
+          for (uint32_t p : have) {
             if (reuse_->restore(id, tokens, p)) {
               at = p;
               break;
             }
           }
-          prompt_of_[id] = std::move(tokens);
+        } catch (const std::exception& x) {
+          fail(id, e.epoch, Code::kProtocol, std::string("open: restore: ") + x.what());
+          continue;
         }
-      } catch (const std::exception& x) {
-        fail(id, e.epoch, Code::kProtocol, std::string("open: ") + x.what());
-        continue;
+        prompt_of_[id] = std::move(tokens);
       }
       Header ack;
       ack.kind = Kind::Ack;
@@ -374,6 +380,20 @@ void StageServer::run() {
       fail(id, e.epoch, Code::kUnsupported, std::to_string(in.rows) + " rows, above the chunk of " +
                                                 std::to_string(stage_.max_rows()));
       continue;
+    }
+    if (reuse_) {
+      // A stored point must have the chunk history of every run that resumes from it: a reused prompt's chunks start
+      // on this stage's chunk grid and are full, but for the one that ends the prompt. A stage 0 with another chunk
+      // (say a restart with another --max-chunk; the pair tool's manifest names the chunk too) is refused here.
+      const auto p = prompt_of_.find(id);
+      const uint32_t c = stage_.max_rows();
+      if (p != prompt_of_.end() && in.step < p->second.size() &&
+          (in.step % c != 0 || (in.rows != c && in.step + in.rows != p->second.size()))) {
+        fail(id, e.epoch, Code::kProtocol,
+             "rows [" + std::to_string(in.step) + ", " + std::to_string(in.step + in.rows) +
+                 ") off this stage's chunk grid of " + std::to_string(c) + ": reuse needs one chunk on both stages");
+        continue;
+      }
     }
     Header out;
     out.session = id;

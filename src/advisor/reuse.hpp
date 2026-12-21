@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "core/prefix_kv.hpp"
@@ -27,10 +28,17 @@ namespace ragon::advisor {
 
 class StageModel;
 
+// --reuse-mb's text as bytes: only decimal digits, at most 2^44 - 1 MiB (the bytes must fit a size_t); throws
+// std::invalid_argument otherwise, so a typo is refused before the memory guard reads the plan.
+size_t reuse_budget_bytes(const std::string& mib);
+// A stage's memory plan with the reuse store's budget added; throws std::overflow_error if the sum does not fit.
+size_t plan_with_reuse(size_t planned, size_t budget);
+
 class PrefixReuse {
  public:
-  // Tokens between two state snapshots: a resume loses at most this many tokens of the shared prefix (about 16 s of
-  // prefill at 129 tokens a second); halving it doubles the state bytes per cached token (81 MB per point on stage 0).
+  // Tokens between two state snapshots: while the shared prefix's points are held, a resume loses at most this many
+  // of its tokens (about 16 s of prefill at 129 tokens a second); an evicted point costs one stride more. Halving it
+  // doubles the state bytes per cached token (81 MB per point on stage 0).
   static constexpr uint32_t kStride = 2048;
 
   // Takes `budget_bytes` of the stage's memory now (StageModel::reuse_region). `stride` must be a multiple of the
@@ -41,6 +49,13 @@ class PrefixReuse {
   PrefixReuse& operator=(const PrefixReuse&) = delete;
 
   uint32_t stride() const { return stride_; }
+  // Stage 0's OPEN payload: the prompt's length, the stride, the points `have` (largest first) and the token ids.
+  std::string offer(const std::vector<uint32_t>& prompt, const std::vector<uint32_t>& have) const;
+  // Stage 1's check of an OPEN flagged RESUME whose header step is `step`: the payload must be offer()'s, with this
+  // stride, as many ids as prompt_tokens, at most the stage's context, points on the grid below the prompt's length
+  // and largest first, and `step` the largest point (0 when none). Returns "" and fills `tokens` and `have`, or why not.
+  std::string check_offer(const std::vector<uint8_t>& payload, uint64_t step, std::vector<uint32_t>* tokens,
+                          std::vector<uint32_t>* have) const;
   // A new conversation: what it uses or stores from now on is spared by the evictions of later inserts until a newer
   // conversation begins.
   void begin();
@@ -59,7 +74,6 @@ class PrefixReuse {
   size_t region_in_use() const;                         // the region's bytes in use: never above budget()
   uint64_t restores() const { return restores_; }
   uint64_t restored_tokens() const { return restored_tokens_; }
-  int states() const { return tree_->states(); }
 
  private:
   StageModel& stage_;

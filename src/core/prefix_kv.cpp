@@ -12,6 +12,7 @@ ArenaAlloc::ArenaAlloc(size_t size, size_t align) : size_(size - size % align), 
 }
 
 bool ArenaAlloc::alloc(size_t bytes, size_t* offset) {
+  if (bytes == 0) return false;
   bytes = (bytes + align_ - 1) / align_ * align_;
   for (auto it = free_.begin(); it != free_.end(); ++it)
     if (it->second >= bytes) {
@@ -68,6 +69,7 @@ void PrefixKvTree::clear() {
   nodes_[0].live = true;
   bufs_.clear();
   free_nodes_.clear();
+  free_bufs_.clear();
   bytes_ = 0;
 }
 
@@ -129,6 +131,7 @@ std::vector<PrefixKvTree::Segment> PrefixKvTree::segments(const Match& m, int n)
   for (int k : m.path) {
     const Node& c = nodes_[k];
     if (c.start >= n) break;
+    if (c.buf < 0) continue;  // no per-position bytes: nothing to copy
     const Buffer& b = bufs_[c.buf];
     const int to = std::min(c.end, n);
     if (!out.empty() && out.back().buf == b.ptr && out.back().to == c.start) out.back().to = to;  // one run, split
@@ -198,8 +201,9 @@ void PrefixKvTree::evict(int leaf) {
     Buffer& b = bufs_[n.buf];
     if (--b.refs == 0) {
       ops_.release(b.ptr);
-      b.ptr = nullptr;
       bytes_ -= b.bytes;
+      b = Buffer{};
+      free_bufs_.push_back(n.buf);
     }
   }
   n = Node{};
@@ -283,11 +287,26 @@ std::vector<std::pair<int, int>> PrefixKvTree::insert(const std::vector<int>& pr
     m = match(head, scope);
   } else if (m.len < q && make_room(static_cast<size_t>(q - m.len) * per_token_, epoch)) {
     const size_t bytes = static_cast<size_t>(q - m.len) * per_token_;
-    if (void* p = ops_.alloc(bytes)) {
-      ops_.store(p, m.len, q - m.len, m.len, q);
-      bufs_.push_back({p, m.len, q - m.len, bytes, 0});
-      const int buf = static_cast<int>(bufs_.size()) - 1;
-      bytes_ += bytes;
+    void* p = bytes ? ops_.alloc(bytes) : nullptr;
+    if (p || bytes == 0) {
+      int buf = -1;  // no per-position bytes: the runs hold no buffer
+      if (p) {
+        try {
+          ops_.store(p, m.len, q - m.len, m.len, q);
+        } catch (...) {
+          ops_.release(p);
+          throw;
+        }
+        if (free_bufs_.empty()) {
+          bufs_.emplace_back();
+          buf = static_cast<int>(bufs_.size()) - 1;
+        } else {
+          buf = free_bufs_.back();
+          free_bufs_.pop_back();
+        }
+        bufs_[buf] = {p, m.len, q - m.len, bytes, 0};
+        bytes_ += bytes;
+      }
       int parent = m.path.empty() ? 0 : m.path.back();
       std::vector<int> ends;
       for (int c : cuts)
@@ -304,7 +323,7 @@ std::vector<std::pair<int, int>> PrefixKvTree::insert(const std::vector<int>& pr
         n.buf = buf;
         n.scope = scope;
         n.used = epoch;
-        bufs_[buf].refs += 1;
+        if (buf >= 0) bufs_[buf].refs += 1;
         nodes_[parent].kids.push_back(k);
         parent = k;
         start = e;
@@ -322,11 +341,21 @@ std::vector<std::pair<int, int>> PrefixKvTree::insert(const std::vector<int>& pr
   return want;
 }
 
-void* PrefixKvTree::add_state(int node, uint64_t epoch) {
+void* PrefixKvTree::add_state(int node, uint64_t epoch) { return add_state(node, epoch, nullptr); }
+
+void* PrefixKvTree::add_state(int node, uint64_t epoch, const std::function<void(void*)>& fill) {
   if (node <= 0 || node >= static_cast<int>(nodes_.size()) || !nodes_[node].live || nodes_[node].state) return nullptr;
   if (!make_room(state_bytes_, epoch)) return nullptr;
   void* p = ops_.alloc(state_bytes_);
   if (!p) return nullptr;
+  if (fill) {
+    try {
+      fill(p);
+    } catch (...) {
+      ops_.release(p);
+      throw;
+    }
+  }
   nodes_[node].state = p;
   nodes_[node].used = std::max(nodes_[node].used, epoch);
   bytes_ += state_bytes_;

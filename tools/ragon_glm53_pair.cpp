@@ -32,8 +32,9 @@
 // prompt, 31,331 tokens, and a high-effort answer of 4,096).
 // --reuse-mb N (both stages; default 0 = off): context reuse (advisor/reuse.hpp) in a store of N MiB taken at load and
 // counted in the stage's memory plan; a prompt resumes from the longest prefix both stages hold, on a grid of
-// PrefixReuse::kStride tokens. The link manifest names it, so a pair whose stages differ in it does not connect. Each
-// answer line adds "reused" (the prompt positions not computed).
+// PrefixReuse::kStride tokens. The link manifest names it and the chunk, so a pair whose stages differ in either does
+// not connect. With it (only), each answer line adds "reused" (the prompt positions not computed) and the run identity
+// names the budget, so the answers of an arm with reuse never resume a file of an arm without it.
 //   ragon-glm53-pair --check-render --prompts FILE --tokenizer FILE [--efforts E]   checks the renders only (no model)
 #include <algorithm>
 #include <chrono>
@@ -143,17 +144,19 @@ int config_layers(const std::string& dir) {
   return (c.contains("text_config") ? c["text_config"] : c).at("num_hidden_layers").get<int>();
 }
 
-size_t reuse_mb(const std::map<std::string, std::string>& a) {
-  return a.count("--reuse-mb") ? size_t(std::stoull(a.at("--reuse-mb"))) : 0;
+// --reuse-mb in bytes, 0 without it (throws on anything but a whole number of MiB that fits).
+size_t reuse_bytes(const std::map<std::string, std::string>& a) {
+  return a.count("--reuse-mb") ? ragon::advisor::reuse_budget_bytes(a.at("--reuse-mb")) : 0;
 }
 
 // The stage's reuse store, or none without --reuse-mb.
 std::unique_ptr<ragon::advisor::PrefixReuse> reuse_for(const std::map<std::string, std::string>& a,
                                                        Glm53StageModel& st) {
-  if (reuse_mb(a) == 0) return nullptr;
-  auto r = std::make_unique<ragon::advisor::PrefixReuse>(st, reuse_mb(a) << 20);
+  const size_t bytes = reuse_bytes(a);
+  if (bytes == 0) return nullptr;
+  auto r = std::make_unique<ragon::advisor::PrefixReuse>(st, bytes);
   std::fprintf(stderr, "context reuse: %zu MiB, a state every %u tokens (%.1f MB each, %zu bytes a position)\n",
-               reuse_mb(a), r->stride(), st.reuse_state_bytes() / 1e6, st.reuse_kv_bytes());
+               bytes >> 20, r->stride(), st.reuse_state_bytes() / 1e6, st.reuse_kv_bytes());
   return r;
 }
 
@@ -168,7 +171,11 @@ link::LinkConfig link_config(const std::map<std::string, std::string>& a, const 
   c.me.manifest = "glm53 ckpt " + ragon::advisor::checkpoint_identity(a.at("--ckpt")).dump() + " cut " +
                   std::to_string(cut) + " of " + std::to_string(st.layers());
   // Reuse changes the OPEN's exchange (pair.hpp), so both stages must agree on it.
-  if (reuse_mb(a) > 0) c.me.manifest += " reuse " + std::to_string(ragon::advisor::PrefixReuse::kStride);
+  // A stored point is only right for runs with its chunk history, so the chunk is named too.
+  if (reuse_bytes(a) > 0) {
+    c.me.manifest += " reuse " + std::to_string(ragon::advisor::PrefixReuse::kStride) + " chunk " +
+                     std::to_string(st.max_rows());
+  }
   c.me.row_bytes = st.row_bytes();
   c.me.stage = stage;
   c.me.stages = 2;
@@ -255,6 +262,8 @@ Plan plan_for(const std::map<std::string, std::string>& a, int last, int max_chu
   p.run["layers"] = config_layers(a.at("--ckpt"));
   p.run["stop"] = stop_set(a.at("--ckpt"));
   p.run["max_chunk"] = max_chunk;
+  // A run with reuse is another arm of an A/B: its answers must not be taken for a run's without it.
+  if (reuse_bytes(a) > 0) p.run["reuse_mb"] = reuse_bytes(a) >> 20;
   if (a.count("--force")) p.run["force"] = ragon::advisor::file_sha256(a.at("--force"));
   if (a.count("--out")) {
     std::ifstream prev(a.at("--out"));
@@ -397,8 +406,8 @@ int main(int argc, char** argv) {
     const int max_context = a.count("--max-context") ? std::stoi(a.at("--max-context")) : 65536;
     // Stage 0 holds the one conversation it drives, stage 1 the most its server holds per connection.
     const int sessions = stage == 0 ? 1 : int(StageServer::kMaxSessions);
-    const size_t planned =
-        Glm53StageModel::plan_bytes(a.at("--ckpt"), first, last, max_chunk, max_context, sessions, reuse_mb(a) << 20);
+    size_t planned = Glm53StageModel::plan_bytes(a.at("--ckpt"), first, last, max_chunk, max_context, sessions);
+    if (const size_t reuse = reuse_bytes(a)) planned = ragon::advisor::plan_with_reuse(planned, reuse);
     const std::string why = ragon::advisor::refuse_load(ragon::mem_available_mb(ragon::advisor::kMeminfo), planned);
     if (!why.empty()) {
       std::fprintf(stderr, "ragon-glm53-pair: refused: %s\n", why.c_str());

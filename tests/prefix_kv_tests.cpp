@@ -13,6 +13,7 @@
 #include <map>
 #include <random>
 #include <set>
+#include <stdexcept>
 #include <vector>
 
 namespace {
@@ -439,6 +440,68 @@ int main() {
     EXPECT(a.in_use() == 0 && a.alloc(100, &w) && w == 0);
   }
   paged_tests();
+  {
+    // Churn: 2,000 distinct prompts through a budget of ten runs. The buffers' host descriptors are reused, so they
+    // stay bounded by what the budget holds, not by the inserts made.
+    Host h;
+    ragon::PrefixKvTree t(10 * 16 * kTok, kTok, kState, h.ops());
+    for (int i = 0; i < 2000; ++i) {
+      const std::vector<int> p = prompt({}, i + 1, 16);
+      h.session = p;
+      t.insert(p, 16, {16}, static_cast<uint64_t>(i + 1));
+    }
+    EXPECT(t.buffers() <= 10 && t.buffer_slots() <= 16);
+  }
+  {
+    // A store that throws leaves nothing behind: its buffer is given back and the tree is as before.
+    Host h;
+    ragon::PrefixKvTree::Ops ops = h.ops();
+    const auto store = ops.store;
+    bool fail = true;
+    ops.store = [&](void* b, int start, int len, int from, int to) {
+      if (fail) throw std::runtime_error("copy failed");
+      store(b, start, len, from, to);
+    };
+    ragon::PrefixKvTree t(1 << 20, kTok, kState, ops);
+    const std::vector<int> a = prompt({}, 1, 32);
+    h.session = a;
+    bool threw = false;
+    try {
+      t.insert(a, 32, {32}, 1);
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    EXPECT(threw && h.live.empty() && t.bytes() == 0 && t.nodes() == 0 && t.match(a).len == 0);
+    fail = false;
+    EXPECT(t.insert(a, 32, {32}, 2).size() == 1 && t.match(a).len == 32 && t.bytes() == 32 * kTok);
+  }
+  {
+    // The arena refuses a zero-length range: it would share its offset with the next allocation, and releasing it
+    // would free that allocation's bytes.
+    ragon::ArenaAlloc arena(4096, 256);
+    size_t zero = 0, state = 0, next = 0;
+    EXPECT(!arena.alloc(0, &zero));
+    EXPECT(arena.alloc(256, &state) && arena.alloc(256, &next) && next != state && arena.in_use() == 512);
+  }
+  {
+    // No per-position bytes (a stage of recurrent layers only): runs without buffers, states alone in memory, through
+    // splits and evictions.
+    Host h;
+    ragon::PrefixKvTree t(3 * kState, 0, kState, h.ops());
+    std::mt19937 rng(5);
+    std::vector<std::vector<int>> seen;
+    for (int i = 0; i < 300; ++i) {
+      std::vector<int> p = seen.empty() || rng() % 3 == 0 ? prompt({}, i + 1, 20) : seen[rng() % seen.size()];
+      p.resize(1 + rng() % p.size());
+      for (int k = 0; k < 8; ++k) p.push_back(5000 + i * 10 + k);
+      seen.push_back(p);
+      h.session = p;
+      const int q = static_cast<int>(p.size());
+      for (const auto& [node, at] : t.insert(p, q, {q / 2, q}, static_cast<uint64_t>(i + 1))) t.add_state(node, i + 1);
+      EXPECT(t.buffers() == 0 && h.live.size() == static_cast<size_t>(t.states()) && t.bytes() <= 3 * kState &&
+             t.bytes() == static_cast<size_t>(t.states()) * kState);
+    }
+  }
   std::printf(failures ? "prefix kv tests: %d FAILED\n" : "all prefix kv tests passed\n", failures);
   return failures ? 1 : 0;
 }
