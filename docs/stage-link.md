@@ -30,7 +30,7 @@ Every frame is a 40-byte little-endian header and `bytes` of payload (the design
 | 0 | `magic u32` | `'GLMS'` |
 | 4 | `ver u16` | 1; a different version is refused at `HELLO` |
 | 6 | `kind u16` | below |
-| 8 | `flags u32` | `MORE` (another fragment of the message follows), `FINAL` (stage N-1 runs the head and samples), `DRAFT` (rows after the first are drafts), `EOS`, `STOP` |
+| 8 | `flags u32` | `MORE` (another fragment of the message follows), `FINAL` (stage N-1 runs the head and samples), `DRAFT` (rows after the first are drafts), `EOS`, `STOP`, `RESUME` (an `OPEN` whose first chunk may start at any position up to its `step`) |
 | 12 | `session u32` | 0 for link frames |
 | 16 | `epoch u32` | the connection's number, set by the dialer's `HELLO`; every frame of the connection carries it |
 | 20 | `seq u32` | frame counter per direction, from 0 on each connection: a lost, repeated or reordered frame is a protocol error |
@@ -41,7 +41,8 @@ Every frame is a 40-byte little-endian header and `bytes` of payload (the design
 Link frames (never fragmented, no credit): `HELLO`, `HELLO_ACK` (identity: wire version, build, manifest sha256, row
 bytes, stage index and count, session window, largest message; any mismatch closes the link with
 `pair_version_mismatch`), `PING`, `PONG`, `CREDIT` (session, `step` = bytes returned), `BYE`.
-Session frames: `OPEN` (JSON: sampling state, the prompt's token ids for penalties; `step` = the starting position),
+Session frames: `OPEN` (JSON: sampling state, the prompt's token ids for penalties; `step` = the starting position, or
+with `RESUME` the largest position the session may resume from),
 `ROWS` (`rows x row_bytes`), `ACK` (a non-final chunk is done), `TOKEN` (`rows` picks of 16 bytes: the token id `u32`, its logit's lead over the runner-up `f32` and an FNV-1a digest `u64` of the row's F32 logits; `link/frame.hpp` `Pick`), `CANCEL`,
 `CLOSE`, `ERROR` (`u32` code + text).
 
@@ -113,3 +114,16 @@ its cache); one more `OPEN` is answered by `ERROR` `oom`. A logit row with a non
 instead of picking. Every answer line names its run (the binary, checkpoint, cut, stop set, chunk, max_new and the
 prompt ids' sha256); a run resumes only into an `--out` of the same run and a prompt whose render differs from the
 reference's hash is refused, both before the model loads (exit 5).
+
+Context reuse (`--reuse-mb N` on both stages, `src/advisor/reuse.hpp`): each stage keeps the cache and state of
+prompt prefixes it computed, on a grid of 2,048 tokens, in N MiB taken at load. Stage 0's `OPEN` then carries
+`RESUME`, `step` = the largest grid point it holds for the prompt, and JSON `{"prompt_tokens", "reuse": {"stride",
+"have": [grid points, largest first], "tokens": [the prompt's ids]}}`; stage 1 resumes from the largest point in
+`have` it also holds and answers an empty `ACK` at it (0: none); both run from there. A box that evicted or
+restarted holds less and the pair resumes from what both hold, or from 0. The flag alone asks for reuse: an `OPEN`
+without it is the plain exchange, its payload not read and not answered. Stage 1 checks a flagged `OPEN` before it
+admits it and answers `ERROR` protocol, opening nothing, unless the JSON has exactly these fields, its stride,
+`prompt_tokens` ids (at most its context), points on the grid below `prompt_tokens`, largest first, and `step` equal
+to the first point (0 when none). A reused prompt's chunks must start on stage 1's chunk grid and be full, but for the
+one that ends the prompt (`ERROR` protocol otherwise): a stored point is only right for runs of its chunk history.
+The manifest names reuse and the chunk (`reuse 2048 chunk 512`), so stages that differ in either do not pair.
