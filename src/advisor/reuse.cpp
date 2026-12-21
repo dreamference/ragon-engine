@@ -94,61 +94,6 @@ std::string PrefixReuse::offer(const std::vector<uint32_t>& prompt, const std::v
       .dump();
 }
 
-std::string PrefixReuse::check_offer(const std::vector<uint8_t>& payload, uint64_t step, std::vector<uint32_t>* tokens,
-                                     std::vector<uint32_t>* have) const {
-  using nlohmann::json;
-  // Every number is checked by its JSON type and range before it is converted: the library's conversions would turn
-  // 8.5 into 8, -1 into 2^32 - 1 and 2^32 + 8 into 8, each a valid-looking stride, id or point.
-  const auto u64 = [](const json& v, uint64_t* out) {
-    if (!v.is_number_unsigned()) return false;
-    *out = v.get<uint64_t>();
-    return true;
-  };
-  const auto u32s = [&](const json& v, size_t most, std::vector<uint32_t>* out) {
-    if (!v.is_array() || v.size() > most) return false;
-    out->clear();
-    out->reserve(v.size());
-    for (const json& x : v) {
-      uint64_t u = 0;
-      if (!u64(x, &u) || u > std::numeric_limits<uint32_t>::max()) return false;
-      out->push_back(uint32_t(u));
-    }
-    return true;
-  };
-  const json j = json::parse(payload.begin(), payload.end(), nullptr, false);
-  if (!j.is_object() || j.size() != 2 || !j.contains("prompt_tokens") || !j.contains("reuse") ||
-      !j["reuse"].is_object()) {
-    return "a RESUME OPEN whose JSON is not exactly {prompt_tokens, reuse}";
-  }
-  const json& r = j["reuse"];
-  if (r.size() != 3 || !r.contains("stride") || !r.contains("have") || !r.contains("tokens")) {
-    return "a RESUME OPEN whose reuse is not exactly {stride, have, tokens}";
-  }
-  uint64_t n = 0, stride = 0;
-  if (!u64(j["prompt_tokens"], &n) || n == 0) return "prompt_tokens " + j["prompt_tokens"].dump() + ": not a count";
-  if (n > stage_.max_context()) {
-    return "a prompt of " + std::to_string(n) + " tokens, above the context of " + std::to_string(stage_.max_context());
-  }
-  if (!u64(r["stride"], &stride) || stride != stride_) {
-    return "reuse stride " + r["stride"].dump() + " against this stage's " + std::to_string(stride_);
-  }
-  // n is at most the context here, so the arrays are bounded before they are copied: n ids, one point per grid step.
-  if (!u32s(r["tokens"], n, tokens) || tokens->size() != n) {
-    return "reuse.tokens: not " + std::to_string(n) + " ids of 32 bits";
-  }
-  if (!u32s(r["have"], n / stride_, have)) return "reuse.have: not at most " + std::to_string(n / stride_) + " points";
-  for (size_t i = 0; i < have->size(); ++i) {
-    const uint32_t p = (*have)[i];
-    if (p == 0 || p % stride_ != 0 || p >= n || (i > 0 && p >= (*have)[i - 1])) {
-      return "reuse point " + std::to_string(p) + ": not a grid point below " + std::to_string(n) + ", largest first";
-    }
-  }
-  if (step != (have->empty() ? 0 : (*have)[0])) {
-    return "OPEN step " + std::to_string(step) + " is not the largest point named";
-  }
-  return "";
-}
-
 bool PrefixReuse::restore(uint32_t session, const std::vector<uint32_t>& prompt, uint32_t at) {
   if (at == 0 || at % stride_ != 0 || at >= prompt.size()) return false;
   const PrefixKvTree::Match m = tree_->match(ids_of(prompt, at));

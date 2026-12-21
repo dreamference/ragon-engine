@@ -39,15 +39,19 @@ using namespace ragon::link;
 using namespace ragon::advisor;
 using standin::History;
 
-// A controlled allocation failure: while g_fail_size is set, the next allocation of exactly that many bytes, on any
-// thread (stage 1's server runs on its own), throws std::bad_alloc once and counts in g_fail_fired; every other
-// allocation is malloc's. A test arms it with a size only the allocation under test has.
-static std::atomic<size_t> g_fail_size{0};
+// Controlled allocation failures. t_allocs counts this thread's allocations (a reader that must allocate nothing shows
+// no change). Armed with a thread and n (fail_nth), the n-th allocation on that thread from then on throws
+// std::bad_alloc once and counts in g_fail_fired: stage 1's server runs on its own thread, so a sweep over n reaches
+// every allocation one request makes there, in order. Every other allocation is malloc's.
+static thread_local uint64_t t_allocs = 0;
+static std::atomic<std::thread::id> g_fail_thread{};
+static std::atomic<int> g_fail_nth{0};
 static std::atomic<int> g_fail_fired{0};
 
 void* operator new(std::size_t n) {
-  size_t want = n;
-  if (g_fail_size.load(std::memory_order_relaxed) == n && n != 0 && g_fail_size.compare_exchange_strong(want, 0)) {
+  ++t_allocs;
+  if (g_fail_nth.load(std::memory_order_relaxed) > 0 &&
+      g_fail_thread.load(std::memory_order_relaxed) == std::this_thread::get_id() && g_fail_nth.fetch_sub(1) == 1) {
     ++g_fail_fired;
     throw std::bad_alloc();
   }
@@ -82,9 +86,11 @@ const standin::Model kModel{256, 2, 50};  // 64 floats a row, two stages, a voca
 // g_kv_bytes: the reuse cache per position; 0 is a stage of recurrent layers only (GLM-5.3's KDA): the state alone
 // carries the history, no per-position cache is kept.
 // g_context: the most positions a conversation holds.
+// g_draft_cap: the drafts a step a stage with a draft model verifies (max_draft()); -1: one row less than its chunk.
 bool g_kv_sensitive = false;
 size_t g_kv_bytes = 64;
 uint64_t g_context = 1 << 20;
+int g_draft_cap = -1;
 
 // Stages [first, last] of the stand-in model as one StageModel; `skip_first` drops the first stage's arithmetic
 // (a stage that skipped a layer must change the tokens).
@@ -98,11 +104,13 @@ class Standin final : public StageModel {
           Drafter drafter = {})
       : first_(first), last_(last), max_rows_(max_rows), skip_first_(skip_first), per_run_(per_run),
         drafter_(std::move(drafter)), rows_(size_t(max_rows) * kModel.floats()), kv_sensitive_(g_kv_sensitive),
-        kv_bytes_(g_kv_bytes), context_(g_context) {}
+        kv_bytes_(g_kv_bytes), context_(g_context),
+        draft_cap_(g_draft_cap >= 0 ? uint32_t(g_draft_cap) : max_rows - 1) {}
   // Faults: the n-th next cache or state store throws (0: the next one); a restore flips the cache value of one
   // earlier position (a corrupted entry the tokens must show).
   int fail_kv_in = -1, fail_state_in = -1, corrupt_restore_pos = -1;
   uint64_t max_context() const override { return context_; }
+  uint32_t max_draft() const override { return drafter_ ? draft_cap_ : 0; }
   uint32_t row_bytes() const override { return kModel.row_bytes; }
   uint32_t max_rows() const override { return max_rows_; }
   bool has_embed() const override { return first_ == 0; }
@@ -256,13 +264,16 @@ class Standin final : public StageModel {
   bool kv_sensitive_;
   size_t kv_bytes_;
   uint64_t context_;
+  uint32_t draft_cap_;
 };
 
 uint32_t g_fragment = 0;  // a test's smaller fragment (both stages), 0: the link's default
+uint64_t g_window = 0;    // a test's smaller session window (both stages), 0: the link's default
 
 LinkConfig config(uint32_t stage, bool listen, const OwnKey& own, const OwnKey& peer, uint16_t port) {
   LinkConfig c;
   if (g_fragment) c.fragment_bytes = g_fragment;
+  if (g_window) c.window = c.max_message = g_window;
   c.listen = listen;
   c.host = "127.0.0.1";
   c.port = port;
@@ -772,142 +783,6 @@ void test_kept() {
   expect(kept_drafts(picks({5, 6, 7, 8}), {5, 9, 7}) == 1, "kept: the first mismatch ends the batch (a later match does not count)");
   expect(kept_drafts(picks({5, 6, 7, 8}), {4, 6, 7}) == 0, "kept: a wrong first draft keeps none");
   expect(kept_drafts(picks({5}), {}) == 0, "kept: no drafts, nothing kept");
-  std::vector<uint32_t> prompt{3, 1, 4, 1, 5};
-  DraftState st;
-  // parse_open reads in place; the server copies the ids (open_prompt) only once it admits the OPEN.
-  size_t at = 0;
-  const auto read_open = [&](const std::vector<uint8_t>& p) {
-    if (!parse_open(p, &st, &at)) return false;
-    if (st.k > 0) open_prompt(p, at, &st);
-    return true;
-  };
-  {
-    const auto p = open_payload(prompt, 3, 4096);
-    g_fail_fired = 0;
-    g_fail_size = prompt.size() * 4;
-    const bool read = parse_open(p, &st, &at) && st.k == 3 && st.prompt.empty();
-    const int before = g_fail_fired;
-    bool copy_failed = false;
-    try {
-      open_prompt(p, at, &st);
-    } catch (const std::bad_alloc&) {
-      copy_failed = true;
-    }
-    g_fail_size = 0;
-    expect(read && before == 0 && copy_failed && g_fail_fired == 1,
-           "open: parse_open allocates nothing; the ids' copy is open_prompt's (the armed 20-byte fault fired " +
-               std::to_string(g_fail_fired.load()) + " time(s), " + std::to_string(before) + " in parse_open)");
-  }
-  expect(read_open(open_payload(prompt, 0, 4096)) && st.k == 0 &&
-             open_payload(prompt, 0, 4096) == std::vector<uint8_t>({'{', '"', 'p', 'r', 'o', 'm', 'p', 't', '_', 't', 'o', 'k',
-                                                              'e', 'n', 's', '"', ':', '5', '}'}),
-         "open: without drafts the payload is unchanged");
-  expect(read_open(open_payload(prompt, 3, 4096)) && st.k == 3 && st.prompt == prompt && st.context == 4096,
-         "open: with drafts the head stage gets k, the driver's context and the prompt's ids");
-  expect(read_open(open_payload(prompt, 3, uint64_t(1) << 40)) && st.context == 999999999,
-         "open: a context past 9 digits is sent as 999,999,999");
-  auto bad = open_payload(prompt, 3, 4096);
-  bad.pop_back();
-  expect(!read_open(bad), "open: a short id list is refused");
-  auto refused = [&](const std::string& json, size_t ids) {
-    std::vector<uint8_t> p(json.begin(), json.end());
-    p.resize(p.size() + ids * 4);
-    try {
-      return !read_open(p);
-    } catch (const std::exception&) {
-      return false;  // a throw escapes the server's OPEN handling
-    }
-  };
-  expect(refused("{\"prompt_tokens\":5,\"draft\":x}", 0), "open: a draft field that is not a number is refused");
-  expect(refused("{\"prompt_tokens\":5,\"draft\":3x}\n", 5), "open: a numeric prefix is refused");
-  expect(refused("{\"prompt_tokens\":5x,\"draft\":3}\n", 5), "open: a prompt count with a suffix is refused");
-  expect(refused("{\"prompt_tokens\":4611686018427387909,\"draft\":3}\n", 5),
-         "open: a count past the bytes received is refused before anything is allocated");
-  expect(refused("{\"draft\":3}\n", 0), "open: drafts without a prompt count are refused");
-  expect(read_open(open_payload(prompt, 0, 4096)) && st.k == 0 &&
-             !refused("{\"prompt_tokens\":5,\"draft\":0}", 0),
-         "open: \"draft\":0 and no draft field are both k = 0 (an OPEN of a build before drafts)");
-  // The header is a JSON object read by its grammar: whitespace where JSON allows it, the fields at its top level.
-  auto opened = [&](const std::string& json, size_t ids) {
-    std::vector<uint8_t> p(json.begin(), json.end());
-    for (size_t i = 0; i < ids; ++i) p.insert(p.end(), {uint8_t(i), 0, 0, 0});
-    try {
-      return read_open(p);
-    } catch (const std::exception&) {
-      return false;
-    }
-  };
-  expect(opened("{ \"prompt_tokens\" : 5 ,\t\"draft\" :3, \"context\"\r\n: 100 }\n", 5) && st.k == 3 &&
-             st.context == 100 && st.prompt.size() == 5 && st.prompt[4] == 4,
-         "open: whitespace before and after a colon and a value is read as JSON reads it (k " + std::to_string(st.k) +
-             ")");
-  expect(opened("{\"prompt_tokens\":5 ,\"draft\":3 ,\"context\":100 }\n", 5) && st.k == 3,
-         "open: whitespace after a value is accepted");
-  expect(refused("{\"prompt_tokens\":5,\"draft\":0,\"draft\":3,\"context\":100}\n", 5) &&
-             refused("{\"prompt_tokens\":5,\"draft\":3,\"draft\":0,\"context\":100}\n", 5) &&
-             refused("{\"prompt_tokens\":5,\"prompt_tokens\":5,\"draft\":3,\"context\":100}\n", 5),
-         "open: a field given twice is refused");
-  expect(opened("{\"prompt_tokens\":5,\"sampling\":{\"draft\":3,\"context\":100}}", 0) && st.k == 0,
-         "open: a nested draft field is not the OPEN's (k 0)");
-  expect(opened("{\"note\":\"\\\"draft\\\":3,\",\"prompt_tokens\":5}", 0) && st.k == 0,
-         "open: a draft field inside a string is not the OPEN's (k 0)");
-  expect(opened("{\"prompt_tokens\":5,\"sampling\":{\"draft\":0},\"draft\":3,\"context\":100}\n", 5) && st.k == 3,
-         "open: the top-level draft field counts, not a nested one before it");
-  expect(opened("{\"dr\\u0061ft\":3,\"prompt_tokens\":5,\"context\":100}\n", 5) && st.k == 3,
-         "open: an escaped key is the key it spells");
-  expect(refused("{\"prompt_tokens\":5,\"draft\":\"3\",\"context\":100}\n", 5) &&
-             refused("{\"prompt_tokens\":5,\"draft\":3.0,\"context\":100}\n", 5) &&
-             refused("{\"prompt_tokens\":5,\"draft\":-1,\"context\":100}\n", 5) &&
-             refused("{\"prompt_tokens\":5,\"draft\":03,\"context\":100}\n", 5) &&
-             refused("{\"prompt_tokens\":5,\"draft\":3e0,\"context\":100}\n", 5),
-         "open: a draft field that is not a plain integer is refused, not read as no drafts");
-  expect(opened("", 0) && st.k == 0, "open: an empty payload is k = 0 (no header at all)");
-  expect(refused("{\"prompt_tokens\":5", 0) && refused("{\"prompt_tokens\":5,}", 0) && refused(" ", 0) &&
-             refused("{\"prompt_tokens\":5,\"x\":[1,}", 0),
-         "open: a header that is not a JSON object is refused, also without drafts");
-  expect(refused("{\"prompt_tokens\":5,\"draft\":3,\"context\":100} \n", 5) &&
-             refused("{\"prompt_tokens\":5,\"draft\":3,\"context\":100}\r\n", 5),
-         "open: with drafts the newline follows the object directly (the ids start after it)");
-  expect(refused("{\"prompt_tokens\":5,\"draft\":3}\n", 5) &&
-             refused("{\"prompt_tokens\":5,\"draft\":3,\"context\":0}\n", 5),
-         "open: drafts without the driver's context are refused");
-  // Without drafts the object is the whole header: JSON whitespace may follow it, nothing else.
-  expect(opened("{}", 0) && st.k == 0 && opened("{\"prompt_tokens\":5} \r\n\t", 0) && st.k == 0 &&
-             opened("{\"prompt_tokens\":5,\"draft\":0}\n", 0) && st.k == 0,
-         "open: without drafts (no draft field or draft 0), whitespace after the object is accepted");
-  expect(refused("{}{\"prompt_tokens\":5,\"draft\":3,\"context\":100}\n", 5) &&
-             refused("{\"prompt_tokens\":5}{\"draft\":3}", 0) &&
-             refused("{\"prompt_tokens\":5,\"draft\":0} {\"draft\":3}", 0),
-         "open: a second JSON object after the first is refused, not read as k 0");
-  expect(refused("{\"prompt_tokens\":5}x", 0) && refused("{\"prompt_tokens\":5}\n", 5),
-         "open: without drafts, bytes other than whitespace after the object (ids, text) are refused");
-  // Every string is UTF-8 that decodes to Unicode: keys, skipped values and nested strings alike.
-  expect(opened("{\"note\":\"caf\xc3\xa9 \xe2\x82\xac \xf0\x9f\x98\x80 \xf4\x8f\xbf\xbf\",\"n\xc3\xb6te\":[\"\xed\x9f\xbf\"],"
-                "\"e\":\"\\ud83d\\ude00\\u00e9\",\"prompt_tokens\":5,\"draft\":3,\"context\":100}\n",
-                5) &&
-             st.k == 3,
-         "open: valid non-ASCII strings (2, 3 and 4 bytes, U+10FFFF, a key, an escaped surrogate pair) are accepted");
-  const char* invalid[] = {
-      "\xff",              // never a UTF-8 byte
-      "\x80",              // a continuation byte where a sequence starts
-      "\xc3",              // a sequence cut by the closing quote
-      "\xc0\xaf",          // overlong
-      "\xe0\x80\xaf",      // overlong
-      "\xed\xa0\x80",      // a surrogate
-      "\xf4\x90\x80\x80",  // past U+10FFFF
-      "\xf5\x80\x80\x80",  // never a lead byte
-      "\\ud800",           // a high surrogate escape alone
-      "\\udc00",           // a low surrogate escape alone
-      "\\ud800\\u0041",    // a high surrogate escape followed by a non-surrogate
-  };
-  bool all_refused = true;
-  for (const char* bad_string : invalid) {
-    const std::string s = bad_string;
-    all_refused = all_refused && refused("{\"note\":\"a" + s + "b\",\"prompt_tokens\":5}", 0) &&
-                  refused("{\"prompt_tokens\":5,\"x\":{\"y\":[\"" + s + "\"]},\"draft\":3,\"context\":100}\n", 5) &&
-                  refused("{\"" + s + "\":1,\"prompt_tokens\":5}", 0);
-  }
-  expect(all_refused, "open: a string that is not valid UTF-8 or escapes a lone surrogate is refused (value, nested, key)");
 }
 
 // One process: drafted runs give the tokens and the picks (digests) of the run without drafts, whatever the drafts,
@@ -1286,12 +1161,13 @@ struct RawStage0 {
   std::unique_ptr<Link> l0;
   Standin st0{0, 0, kReuseChunk};
   std::map<uint32_t, std::vector<Message>> inbox;  // answers read while waiting for another session's
-  explicit RawStage0(size_t budget1) {
-    s1 = std::make_unique<Stage1>(k1, k0, 0, kReuseChunk, false, std::chrono::microseconds{}, budget1, kReuseStride);
+  explicit RawStage0(size_t budget1, Drafter drafter1 = {}) {
+    s1 = std::make_unique<Stage1>(k1, k0, 0, kReuseChunk, false, std::chrono::microseconds{}, budget1, kReuseStride,
+                                  std::move(drafter1));
     l0 = std::make_unique<Link>(config(0, false, k0, k1, s1->link->port()));
     l0->wait_up(Ms(3000));
   }
-  void send(Kind kind, uint32_t session, uint64_t step, uint32_t flags, std::vector<uint8_t> payload = {},
+  Code send(Kind kind, uint32_t session, uint64_t step, uint32_t flags, std::vector<uint8_t> payload = {},
             uint32_t rows = 0) {
     Header h;
     h.kind = kind;
@@ -1299,7 +1175,7 @@ struct RawStage0 {
     h.step = step;
     h.flags = flags;
     h.rows = rows;
-    l0->send(l0->epoch(), h, std::move(payload), Ms(1000));
+    return l0->send(l0->epoch(), h, std::move(payload), Ms(1000));
   }
   void open(uint32_t session, uint32_t flags, uint64_t step, const std::string& json) {
     send(Kind::Open, session, step, flags, std::vector<uint8_t>(json.begin(), json.end()));
@@ -1364,7 +1240,7 @@ void test_reuse_stage1_off() {
     std::string what;
   };
   const auto bytes = [](const std::string& x) { return std::vector<uint8_t>(x.begin(), x.end()); };
-  // "draft" behind a field parse_open would refuse (a fraction, a string, a repeat) is named all the same.
+  // "draft" behind a field the offer grammar refuses (a fraction, a string, a repeat) is named all the same.
   const std::string reuse_tail = R"("reuse":{"stride":8,"have":[],"tokens":[]}})";
   const Try tries[] = {
       {300, bytes(with_draft), "the offer with \"draft\":3"},
@@ -1412,7 +1288,6 @@ void test_reuse_open_checks() {
         {"points not largest first", 8, offer(30, {8, 16}, p)},
         {"a point not below the prompt (32)", 32, offer(30, {32}, p)},
         {"step 16 against the largest point 8", 16, offer(30, {8}, p)},
-        {"5,000 tokens against a context of 4,096", 0, offer(5000, {}, long_ids)},
         {"another stride (16)", 0, offer(30, {}, p, 16)},
     };
     // Wire values by JSON type and range, checked before conversion: a fraction or a number past 32 bits would
@@ -1457,6 +1332,11 @@ void test_reuse_open_checks() {
                  (got ? kind_name(m.h.kind) : "nothing") + ")");
       if (got && m.h.kind != Kind::Error) r.send(Kind::Close, session, 0, 0);  // each case starts with nothing open
     }
+    // A prompt longer than stage 1's context: ERROR context_limit, nothing opened.
+    r.open(++session, flag::kResume, 0, offer(5000, {}, long_ids));
+    Message over;
+    expect(r.answer(session, Ms(2000), &over) && Code(error_code(over)) == Code::kContextLimit,
+           "reuse OPEN checks: 5,000 tokens against a context of 4,096: ERROR context_limit");
     // Unflagged, with reuse fields naming 8: the old exchange, no answer to the OPEN; its first chunk runs at 0.
     r.open(++session, 0, 0, offer(30, {8}, p));
     Message m;
@@ -1821,10 +1701,10 @@ void test_draft_reuse_refused() {
     r.send(Kind::Open, 202, 0, 0, open_payload(p, 3, 4096));
     const bool got2 = r.answer(202, Ms(2000), &m);
     const std::string why2 = got2 && m.payload.size() > 4 ? std::string(m.payload.begin() + 4, m.payload.end()) : "";
-    expect(got2 && m.h.kind == Kind::Error && Code(error_code(m)) == Code::kProtocol &&
+    expect(got2 && m.h.kind == Kind::Error && Code(error_code(m)) == Code::kUnsupported &&
                why2.find("context reuse") != std::string::npos && r.s1->model.open_count() == 0,
-           "draft with reuse: stage 1 with a store refuses an unflagged OPEN with drafts by ERROR protocol, opening "
-           "nothing (" + why2 + ")");
+           "draft with reuse: stage 1 with a store (no draft layer) refuses an unflagged OPEN with drafts by ERROR "
+           "unsupported, opening nothing (" + why2 + ")");
     // The unflagged OPEN without drafts is still admitted there (no answer; the conversation is open).
     r.send(Kind::Open, 203, 0, 0, open_payload(p, 0, 4096));
     bool opened = false;
@@ -1851,7 +1731,7 @@ int open_count(RawStage0& r, int want) {
 
 // The OPEN header's reader keeps JSON's nesting to 32 (a value 33 deep stops it). A RESUME OPEN whose scan stops there
 // cannot have "draft" ruled out, so every stage 1 refuses it (ERROR protocol, opening nothing), as it refuses one that
-// is not JSON; a stage without a store answers by ACK 0 only an object read to its end without the key. An unflagged
+// is not JSON; a stage without a store answers by ACK 0 only an exact offer read to its end. An unflagged
 // OPEN at the limit is unreadable (ERROR protocol); one at 32 is admitted.
 void test_open_nesting() {
   g_context = 4096;
@@ -1891,8 +1771,8 @@ void test_open_nesting() {
                  (got ? kind_name(m.h.kind) : "nothing") + ": " + why + ")");
       if (got && m.h.kind != Kind::Error) r.send(Kind::Close, session, 0, 0);
     }
-    // "draft" only inside a value (an object in 30 arrays, its 3 at depth 32) is not the OPEN's: a stage without a
-    // store resumes from 0; one with a store refuses the extra field as any offer not exactly {prompt_tokens, reuse}.
+    // "draft" only inside a value (an object in 30 arrays, its 3 at depth 32) is not the OPEN's: every stage 1 then
+    // refuses the extra field as any offer not exactly {prompt_tokens, reuse}.
     nlohmann::json j = nlohmann::json::parse(offer(30, {}, p));
     std::string nested = "{\"draft\":3}";
     for (int i = 0; i < 30; ++i) nested = "[" + nested + "]";
@@ -1900,8 +1780,8 @@ void test_open_nesting() {
     r.open(++session, flag::kResume, 0, inner);
     Message m;
     bool got = r.answer(session, Ms(2000), &m);
-    expect(got && (budget ? Code(error_code(m)) == Code::kProtocol : m.h.kind == Kind::Ack && m.h.step == 0),
-           "open nesting, " + stage + "\"draft\" inside a nested value is not the OPEN's (" +
+    expect(got && Code(error_code(m)) == Code::kProtocol && error_text(m).find("not exactly") != std::string::npos,
+           "open nesting, " + stage + "\"draft\" inside a nested value is not the OPEN's, the extra member is (" +
                (got ? kind_name(m.h.kind) : "nothing") + ")");
     if (got && m.h.kind == Kind::Ack) r.send(Kind::Close, session, 0, 0);
     open_count(r, 0);
@@ -1924,79 +1804,794 @@ void test_open_nesting() {
   }
 }
 
-// An allocation that fails while stage 1 admits an OPEN ends that OPEN with ERROR oom and opens nothing; the server goes
-// on, and the same OPEN is admitted once memory is there. An OPEN refused before admission (the session cap, drafts
-// on a stage with a store) copies nothing: the armed fault does not fire. The fault is the copy of a drafted OPEN's
-// prompt, 777 ids or 3,108 bytes, a size nothing else on the path allocates.
-void test_open_oom() {
-  g_context = 4096;
-  const auto p = prompt_of(777, 61);
-  const size_t ids_bytes = p.size() * 4;
-  const std::vector<uint8_t> drafted = open_payload(p, 3, 4096), plain = open_payload(p, 0, 4096);
-  const auto armed = [&](RawStage0& r, uint32_t session, const std::vector<uint8_t>& payload, Message* m) {
-    g_fail_fired = 0;
-    g_fail_size = ids_bytes;
-    r.send(Kind::Open, session, 0, 0, payload);
-    const bool got = r.answer(session, Ms(2000), m);
-    g_fail_size = 0;
-    return got;
+// ---------------------------------------------------------------------------------------------------------------
+// check_open(), the one admission check, called directly (no link): each OPEN's verdict against the one its fields
+// call for, in the order pair.hpp gives. No call may allocate: g_check_allocs counts those that did.
+
+int g_check_allocs = 0;
+
+OpenVerdict checked(const Header& h, const std::vector<uint8_t>& p, const OpenLimits& lim) {
+  const uint64_t before = t_allocs;
+  const OpenVerdict v = check_open(h, p, lim);
+  if (t_allocs != before) ++g_check_allocs;
+  return v;
+}
+
+Header open_header(uint32_t flags, uint64_t step) {
+  Header h;
+  h.kind = Kind::Open;
+  h.session = 1;
+  h.flags = flags;
+  h.step = step;
+  return h;
+}
+
+OpenLimits limits(uint64_t context, uint32_t max_draft, uint32_t stride, size_t open = 0) {
+  OpenLimits l;
+  l.context = context;
+  l.max_draft = max_draft;
+  l.stride = stride;
+  l.open = open;
+  l.max_open = StageServer::kMaxSessions;
+  return l;
+}
+
+std::vector<uint8_t> with_ids(const std::string& json, const std::vector<uint32_t>& ids) {
+  std::vector<uint8_t> p(json.begin(), json.end());
+  const size_t at = p.size();
+  p.resize(at + ids.size() * 4);
+  if (!ids.empty()) std::memcpy(p.data() + at, ids.data(), ids.size() * 4);
+  return p;
+}
+
+std::string code_text(Code c) { return code_name(c); }
+
+// The unflagged header's grammar (strings, numbers, whitespace, nesting, the tail after the object), on a stage
+// whose limits admit every well-formed OPEN: what is not refused is admitted with the fields it names.
+void test_admit_grammar() {
+  const OpenLimits lim = limits(4096, 64, 0);
+  OpenVerdict v;
+  std::vector<uint32_t> ids;
+  const auto read = [&](const std::vector<uint8_t>& p) {
+    v = checked(open_header(0, 0), p, lim);
+    if (v.code == Code::kNone) copy_prompt(p, v, &ids);
+    return v.code == Code::kNone;
   };
-  {
-    RawStage0 r(0);
-    Message m;
-    bool got = armed(r, 400, drafted, &m);
-    expect(got && m.h.kind == Kind::Error && Code(error_code(m)) == Code::kOom && g_fail_fired == 1 &&
-               open_count(r, 0) == 0,
-           "open oom: the prompt's copy failing answers that OPEN by ERROR oom, opening nothing (" + error_text(m) +
-               ", fault fired " + std::to_string(g_fail_fired.load()) + ")");
-    r.send(Kind::Open, 401, 0, 0, drafted);
-    r.send(Kind::Open, 402, 0, 0, plain);
-    expect(open_count(r, 2) == 2 && !r.answer(401, Ms(200), &m) && !r.answer(402, Ms(200), &m),
-           "open oom: the server goes on: the same drafted OPEN and an ordinary one are then admitted");
-    r.send(Kind::Open, 403, 0, 0, plain);
-    r.send(Kind::Open, 404, 0, 0, plain);
-    const int full = open_count(r, 4);
-    got = armed(r, 405, drafted, &m);
-    expect(full == 4 && got && Code(error_code(m)) == Code::kOom &&
-               error_text(m).find("the most it holds") != std::string::npos && g_fail_fired == 0 &&
-               open_count(r, 4) == 4,
-           "open oom: a drafted OPEN past the session cap is refused before its ids are copied (" + error_text(m) +
-               ", fault fired " + std::to_string(g_fail_fired.load()) + ")");
-    for (uint32_t s = 401; s <= 404; ++s) r.send(Kind::Close, s, 0, 0);
+  const auto with_n = [](const std::string& json, size_t n) {
+    std::vector<uint8_t> p(json.begin(), json.end());
+    for (size_t i = 0; i < n; ++i) p.insert(p.end(), {uint8_t(i), 0, 0, 0});
+    return p;
+  };
+  const auto opened = [&](const std::string& json, size_t n) { return read(with_n(json, n)); };
+  const auto refused = [&](const std::string& json, size_t n) {
+    return !read(with_n(json, n)) && v.code == Code::kProtocol;
+  };
+  const std::vector<uint32_t> prompt{3, 1, 4, 1, 5};
+  expect(read(open_payload(prompt, 0, 4096)) && v.k == 0 && v.prompt == 5 && ids.empty() &&
+             open_payload(prompt, 0, 4096) == bytes_of("{\"prompt_tokens\":5}"),
+         "admit grammar: without drafts the payload is {\"prompt_tokens\":N} and nothing is copied");
+  expect(read(open_payload(prompt, 3, 4096)) && v.k == 3 && ids == prompt && v.context == 4096 && v.prompt == 5,
+         "admit grammar: with drafts the head stage gets K, the driver's context and the prompt's ids");
+  expect(read(open_payload(prompt, 3, uint64_t(1) << 40)) && v.context == 999999999,
+         "admit grammar: a context past 9 digits is sent as 999,999,999");
+  auto short_list = open_payload(prompt, 3, 4096);
+  short_list.pop_back();
+  expect(!read(short_list) && v.code == Code::kProtocol, "admit grammar: a short id list is refused");
+  expect(refused("{\"prompt_tokens\":5,\"draft\":x}", 0), "admit grammar: a draft field that is not a number");
+  expect(refused("{\"prompt_tokens\":5,\"draft\":3x}\n", 5), "admit grammar: a numeric prefix");
+  expect(refused("{\"prompt_tokens\":5x,\"draft\":3}\n", 5), "admit grammar: a prompt count with a suffix");
+  expect(refused("{\"prompt_tokens\":4611686018427387909,\"draft\":3}\n", 5),
+         "admit grammar: a count past 9 digits (and past the bytes received)");
+  expect(refused("{\"draft\":3}\n", 0), "admit grammar: drafts without a prompt count");
+  expect(opened("{\"prompt_tokens\":5,\"draft\":0}", 0) && v.k == 0,
+         "admit grammar: \"draft\":0 is no drafts (an OPEN of a build before drafts)");
+  expect(opened("{ \"prompt_tokens\" : 5 ,\t\"draft\" :3, \"context\"\r\n: 100 }\n", 5) && v.k == 3 &&
+             v.context == 100 && ids.size() == 5 && ids[4] == 4,
+         "admit grammar: whitespace where JSON allows it");
+  expect(refused("{\"prompt_tokens\":5,\"draft\":0,\"draft\":3,\"context\":100}\n", 5) &&
+             refused("{\"prompt_tokens\":5,\"draft\":3,\"draft\":0,\"context\":100}\n", 5) &&
+             refused("{\"prompt_tokens\":5,\"prompt_tokens\":5,\"draft\":3,\"context\":100}\n", 5) &&
+             refused("{\"prompt_tokens\":5,\"draft\":3,\"context\":100,\"context\":100}\n", 5),
+         "admit grammar: a field given twice is refused");
+  expect(opened("{\"prompt_tokens\":5,\"sampling\":{\"draft\":3,\"context\":100}}", 0) && v.k == 0 &&
+             opened("{\"note\":\"\\\"draft\\\":3,\",\"prompt_tokens\":5}", 0) && v.k == 0 &&
+             opened("{\"prompt_tokens\":5,\"sampling\":{\"draft\":0},\"draft\":3,\"context\":100}\n", 5) && v.k == 3,
+         "admit grammar: only the top-level draft field counts (not one nested or inside a string)");
+  expect(opened("{\"dr\\u0061ft\":3,\"prompt_tokens\":5,\"context\":100}\n", 5) && v.k == 3,
+         "admit grammar: an escaped key is the key it spells");
+  expect(refused("{\"prompt_tokens\":5,\"draft\":\"3\",\"context\":100}\n", 5) &&
+             refused("{\"prompt_tokens\":5,\"draft\":3.0,\"context\":100}\n", 5) &&
+             refused("{\"prompt_tokens\":5,\"draft\":-1,\"context\":100}\n", 5) &&
+             refused("{\"prompt_tokens\":5,\"draft\":03,\"context\":100}\n", 5) &&
+             refused("{\"prompt_tokens\":5,\"draft\":3e0,\"context\":100}\n", 5),
+         "admit grammar: a draft field that is not a plain integer is refused, not read as no drafts");
+  expect(opened("", 0) && v.k == 0 && v.prompt == 0, "admit grammar: an empty payload is the plain OPEN");
+  expect(refused("{\"prompt_tokens\":5", 0) && refused("{\"prompt_tokens\":5,}", 0) && refused(" ", 0) &&
+             refused("{\"prompt_tokens\":5,\"x\":[1,}", 0),
+         "admit grammar: a header that is not a JSON object is refused");
+  expect(refused("{\"prompt_tokens\":5,\"draft\":3,\"context\":100} \n", 5) &&
+             refused("{\"prompt_tokens\":5,\"draft\":3,\"context\":100}\r\n", 5),
+         "admit grammar: with drafts the newline follows the object directly");
+  expect(refused("{\"prompt_tokens\":5,\"draft\":3}\n", 5) &&
+             refused("{\"prompt_tokens\":5,\"draft\":3,\"context\":0}\n", 5),
+         "admit grammar: drafts without the driver's context are refused");
+  expect(opened("{}", 0) && opened("{\"prompt_tokens\":5} \r\n\t", 0) && opened("{\"prompt_tokens\":5,\"draft\":0}\n", 0),
+         "admit grammar: without drafts JSON whitespace may follow the object");
+  expect(refused("{}{\"prompt_tokens\":5,\"draft\":3,\"context\":100}\n", 5) &&
+             refused("{\"prompt_tokens\":5}{\"draft\":3}", 0) && refused("{\"prompt_tokens\":5}x", 0) &&
+             refused("{\"prompt_tokens\":5}\n", 5),
+         "admit grammar: without drafts nothing but whitespace follows the object");
+  expect(opened("{\"note\":\"caf\xc3\xa9 \xe2\x82\xac \xf0\x9f\x98\x80 \xf4\x8f\xbf\xbf\",\"n\xc3\xb6te\":[\"\xed\x9f\xbf\"],"
+                "\"e\":\"\\ud83d\\ude00\\u00e9\",\"prompt_tokens\":5,\"draft\":3,\"context\":100}\n",
+                5) &&
+             v.k == 3,
+         "admit grammar: valid non-ASCII strings (2, 3, 4 bytes, U+10FFFF, a key, an escaped surrogate pair)");
+  bool all_refused = true;
+  for (const char* bad : {"\xff", "\x80", "\xc3", "\xc0\xaf", "\xe0\x80\xaf", "\xed\xa0\x80", "\xf4\x90\x80\x80",
+                          "\xf5\x80\x80\x80", "\\ud800", "\\udc00", "\\ud800\\u0041"}) {
+    const std::string x = bad;
+    all_refused = all_refused && refused("{\"note\":\"a" + x + "b\",\"prompt_tokens\":5}", 0) &&
+                  refused("{\"prompt_tokens\":5,\"x\":{\"y\":[\"" + x + "\"]},\"draft\":3,\"context\":100}\n", 5) &&
+                  refused("{\"" + x + "\":1,\"prompt_tokens\":5}", 0);
   }
+  expect(all_refused, "admit grammar: a string that is not valid UTF-8 or escapes a lone surrogate is refused");
+  // Nesting: a value 32 deep below the object is read, 33 deep is not.
+  const auto deep = [](int n) {
+    std::string x = "[]";
+    for (int i = 1; i < n; ++i) x = "[" + x + "]";
+    return x;
+  };
+  expect(opened("{\"prompt_tokens\":5,\"x\":" + deep(32) + "}", 0) && refused("{\"prompt_tokens\":5,\"x\":" + deep(33) + "}", 0) &&
+             opened("{\"prompt_tokens\":5,\"x\":" + deep(32) + ",\"draft\":3,\"context\":100}\n", 5) &&
+             refused("{\"prompt_tokens\":5,\"x\":" + deep(33) + ",\"draft\":3,\"context\":100}\n", 5),
+         "admit grammar: nesting 32 below the object is read, 33 is refused, with and without drafts");
+  expect(g_check_allocs == 0, "admit grammar: check_open allocated in " + std::to_string(g_check_allocs) + " calls");
+}
+
+// Unflagged OPENs at and around every limit: K (0 .. 65 against a stage loaded for 0, 3 or 64, with or without a
+// store), N (0, 1 and the smaller context -1, at, +1, with stage 1 or the driver the smaller), the ids received
+// (one fewer, exact, one more), the step (0, 1) and the session cap (one below, at).
+void test_admit_unflagged_grid() {
+  int cases = 0, wrong = 0;
+  std::string first_wrong;
+  const std::vector<std::pair<uint64_t, uint64_t>> contexts = {{64, 40}, {40, 64}, {48, 48}};  // stage 1, driver
+  for (uint32_t store : {0u, 8u}) {
+    for (uint32_t cap : {0u, 3u, 64u}) {  // 64: the wire's largest K, admitted where the stage drafts that many
+      if (store && cap) continue;  // a stage with a store loads no draft layer (the server refuses one)
+      for (const auto& [S, C] : contexts) {
+        const uint64_t ctx = std::min(S, C);
+        for (uint32_t K : {0u, 1u, 2u, 3u, 4u, 64u, 65u}) {
+          for (uint64_t N : {uint64_t(0), uint64_t(1), ctx - 1, ctx, ctx + 1, S + 1}) {
+            for (int delta : {-1, 0, 1}) {
+              if ((K == 0 && delta != 0) || int64_t(N) + delta < 0) continue;
+              std::vector<uint32_t> ids(size_t(int64_t(N) + delta));
+              for (size_t i = 0; i < ids.size(); ++i) ids[i] = uint32_t(i * 2654435761u);
+              const std::string json = K == 0 ? "{\"prompt_tokens\":" + std::to_string(N) + "}"
+                                              : "{\"prompt_tokens\":" + std::to_string(N) + ",\"draft\":" +
+                                                    std::to_string(K) + ",\"context\":" + std::to_string(C) + "}\n";
+              const std::vector<uint8_t> p = K == 0 ? bytes_of(json) : with_ids(json, ids);
+              for (uint64_t step : {uint64_t(0), uint64_t(1)}) {
+                for (size_t open : {size_t(3), size_t(4)}) {
+                  Code want = Code::kNone;
+                  if (K > 64 || (K > 0 && delta != 0)) want = Code::kProtocol;
+                  else if (step != 0) want = Code::kProtocol;
+                  else if (K > cap) want = Code::kUnsupported;
+                  else if (N == 0) want = Code::kProtocol;
+                  else if (N > (K > 0 ? ctx : S)) want = Code::kContextLimit;
+                  else if (open >= StageServer::kMaxSessions) want = Code::kOom;
+                  const OpenVerdict v = checked(open_header(0, step), p, limits(S, cap, store, open));
+                  bool ok = v.code == want;
+                  if (ok && want == Code::kNone) {
+                    std::vector<uint32_t> got;
+                    copy_prompt(p, v, &got);
+                    ok = !v.resume && v.k == K && v.prompt == N && v.context == (K > 0 ? C : 0) &&
+                         got == (K > 0 ? ids : std::vector<uint32_t>{});
+                  }
+                  ok = ok && (want != Code::kUnsupported || !store ||
+                              std::string(v.why).find("context reuse") != std::string::npos);
+                  ++cases;
+                  if (!ok && wrong++ == 0) {
+                    first_wrong = "store " + std::to_string(store) + " cap " + std::to_string(cap) + " S " +
+                                  std::to_string(S) + " C " + std::to_string(C) + " K " + std::to_string(K) +
+                                  " N " + std::to_string(N) + " ids " + std::to_string(ids.size()) + " step " +
+                                  std::to_string(step) + " open " + std::to_string(open) + ": want " +
+                                  code_text(want) + ", got " + code_text(v.code) + " (" + v.why + ")";
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  expect(wrong == 0 && cases == 5184, "admit grid, unflagged: " + std::to_string(cases) + " OPENs, " +
+                                          std::to_string(wrong) + " wrong" +
+                                          (wrong ? " (first: " + first_wrong + ")" : std::string()));
+  expect(g_check_allocs == 0, "admit grid, unflagged: check_open allocated in " + std::to_string(g_check_allocs) +
+                                  " calls");
+}
+
+// The reuse offer as text, its members in the order given (so a test can repeat, reorder or add one).
+std::string list_text(const std::vector<uint64_t>& v) {
+  std::string t = "[";
+  for (size_t i = 0; i < v.size(); ++i) t += (i ? "," : "") + std::to_string(v[i]);
+  return t + "]";
+}
+
+// RESUME OPENs at and around every limit, on a stage with a store (stride 8) and without one: N (0, 1, 24, the
+// context 64 -1, at, +1), the stride (0, 8, 16), the ids (one fewer, exact, one more; the largest 32-bit id, one
+// past it), the points (none, on and off the grid, out of order, repeated, at N, more than N / stride, past 32
+// bits), the step (the largest point, 8 past it) and the session cap.
+void test_admit_resume_grid() {
+  int cases = 0, wrong = 0;
+  std::string first_wrong;
+  const uint64_t S = 64, past32 = uint64_t(1) << 32;
+  const std::vector<std::vector<uint64_t>> haves = {
+      {}, {8}, {16, 8}, {8, 16}, {8, 8}, {24}, {7}, {0}, {56, 48, 40, 32, 24, 16, 8}, {past32 + 8}};
+  for (uint32_t store : {0u, 8u}) {
+    for (uint64_t N : {uint64_t(0), uint64_t(1), uint64_t(24), S - 1, S, S + 1}) {
+      for (uint64_t stride : {uint64_t(0), uint64_t(8), uint64_t(16)}) {
+        for (int delta : {-1, 0, 1}) {
+          if (int64_t(N) + delta < 0) continue;
+          for (int idv : {0, 1, 2}) {  // ids as made, the last one 2^32 - 1, the last one 2^32
+            if (idv && (N == 0 || delta != 0)) continue;
+            std::vector<uint64_t> tokens(size_t(int64_t(N) + delta));
+            for (size_t i = 0; i < tokens.size(); ++i) tokens[i] = (i * 7919) % 50;
+            if (idv == 1) tokens.back() = past32 - 1;
+            if (idv == 2) tokens.back() = past32;
+            for (const auto& have : haves) {
+              const std::string json = "{\"prompt_tokens\":" + std::to_string(N) + ",\"reuse\":{\"stride\":" +
+                                       std::to_string(stride) + ",\"have\":" + list_text(have) +
+                                       ",\"tokens\":" + list_text(tokens) + "}}";
+              const std::vector<uint8_t> p = bytes_of(json);
+              const uint64_t largest = have.empty() ? 0 : have[0];
+              for (uint64_t step : {largest, largest + 8}) {
+                for (size_t open : {size_t(3), size_t(4)}) {
+                  bool points_ok = true;
+                  for (size_t i = 0; i < have.size(); ++i) {
+                    const uint64_t at = have[i];
+                    points_ok = points_ok && at != 0 && stride != 0 && at % stride == 0 && at < N &&
+                                (i == 0 || at < have[i - 1]);
+                  }
+                  bool over32 = idv == 2;
+                  for (uint64_t at : have) over32 = over32 || at >= past32;
+                  Code want = Code::kNone;
+                  if (over32) want = Code::kProtocol;
+                  else if (N == 0) want = Code::kProtocol;
+                  else if (N > S) want = Code::kContextLimit;
+                  else if (stride == 0 || (store && stride != store)) want = Code::kProtocol;
+                  else if (tokens.size() != N) want = Code::kProtocol;
+                  else if (have.size() > N / stride) want = Code::kProtocol;
+                  else if (!points_ok) want = Code::kProtocol;
+                  else if (step != largest) want = Code::kProtocol;
+                  else if (open >= StageServer::kMaxSessions) want = Code::kOom;
+                  const OpenVerdict v = checked(open_header(flag::kResume, step), p, limits(S, 0, store, open));
+                  bool ok = v.code == want;
+                  if (ok && want == Code::kNone) {
+                    std::vector<uint32_t> got_tokens, got_have;
+                    copy_offer(p, v, &got_tokens, &got_have);
+                    ok = v.resume && v.k == 0 && v.prompt == N && v.stride == stride &&
+                         std::vector<uint64_t>(got_tokens.begin(), got_tokens.end()) == tokens &&
+                         std::vector<uint64_t>(got_have.begin(), got_have.end()) == have;
+                  }
+                  ++cases;
+                  if (!ok && wrong++ == 0) {
+                    first_wrong = "store " + std::to_string(store) + " " + json.substr(0, 120) + " step " +
+                                  std::to_string(step) + " open " + std::to_string(open) + ": want " +
+                                  code_text(want) + ", got " + code_text(v.code) + " (" + v.why + ")";
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  expect(wrong == 0 && cases > 3000, "admit grid, RESUME: " + std::to_string(cases) + " OPENs, " +
+                                          std::to_string(wrong) + " wrong" +
+                                          (wrong ? " (first: " + first_wrong + ")" : std::string()));
+  expect(g_check_allocs == 0, "admit grid, RESUME: check_open allocated in " + std::to_string(g_check_allocs) +
+                                  " calls");
+}
+
+// The RESUME offer's form: drafts named, nesting, each member given twice, another member, member order, whitespace,
+// number forms; on a stage with a store and on one without.
+void test_admit_resume_forms() {
+  const std::string ids = list_text({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24});
+  const std::string reuse = "{\"stride\":8,\"have\":[16,8],\"tokens\":" + ids + "}";
+  const std::string good = "{\"prompt_tokens\":24,\"reuse\":" + reuse + "}";
+  const auto deep = [](int n) {
+    std::string x = "{}";
+    for (int i = 1; i < n; ++i) x = "{\"a\":" + x + "}";
+    return x;
+  };
+  struct Form {
+    const char* what;
+    std::string json;
+    bool admitted;
+    const char* reason;  // in a refusal's text
+  };
+  const std::vector<Form> forms = {
+      {"the offer", good, true, ""},
+      {"\"reuse\" first, \"tokens\" before \"have\"",
+       "{\"reuse\":{\"tokens\":" + ids + ",\"stride\":8,\"have\":[16,8]},\"prompt_tokens\":24}", true, ""},
+      {"whitespace everywhere JSON allows it",
+       " {\n\"prompt_tokens\" :24 ,\t\"reuse\":{ \"stride\": 8 ,\"have\" :[ 16 , 8 ] ,\"tokens\":" + ids + " } }\r\n", true,
+       ""},
+      {"an escaped member name", "{\"prompt_tok\\u0065ns\":24,\"reuse\":" + reuse + "}", true, ""},
+      {"\"draft\" named", "{\"prompt_tokens\":24,\"draft\":3,\"reuse\":" + reuse + "}", false, "with drafts"},
+      {"\"draft\" after a value 32 deep", "{\"x\":" + deep(32) + ",\"draft\":3,\"prompt_tokens\":24,\"reuse\":" + reuse + "}",
+       false, "with drafts"},
+      {"\"draft\" after a value 33 deep", "{\"x\":" + deep(33) + ",\"draft\":3,\"prompt_tokens\":24,\"reuse\":" + reuse + "}",
+       false, "ruled out"},
+      {"a value 33 deep, no \"draft\"", "{\"x\":" + deep(33) + ",\"prompt_tokens\":24,\"reuse\":" + reuse + "}", false,
+       "ruled out"},
+      {"a value 32 deep, no \"draft\" (not the offer)", "{\"x\":" + deep(32) + ",\"prompt_tokens\":24,\"reuse\":" + reuse + "}",
+       false, "not exactly"},
+      {"\"prompt_tokens\" twice (5, then 24)", "{\"prompt_tokens\":5,\"prompt_tokens\":24,\"reuse\":" + reuse + "}", false,
+       "not exactly"},
+      {"\"reuse\" twice", "{\"prompt_tokens\":24,\"reuse\":{\"stride\":8,\"have\":[],\"tokens\":[1]},\"reuse\":" + reuse + "}",
+       false, "not exactly"},
+      {"\"stride\" twice (16, then 8)",
+       "{\"prompt_tokens\":24,\"reuse\":{\"stride\":16,\"stride\":8,\"have\":[16,8],\"tokens\":" + ids + "}}", false,
+       "not exactly"},
+      {"\"have\" twice", "{\"prompt_tokens\":24,\"reuse\":{\"stride\":8,\"have\":[8],\"have\":[16,8],\"tokens\":" + ids + "}}",
+       false, "not exactly"},
+      {"\"tokens\" twice ([1], then 24 ids)",
+       "{\"prompt_tokens\":24,\"reuse\":{\"stride\":8,\"have\":[16,8],\"tokens\":[1],\"tokens\":" + ids + "}}", false,
+       "not exactly"},
+      {"another top-level member", "{\"prompt_tokens\":24,\"model\":\"x\",\"reuse\":" + reuse + "}", false, "not exactly"},
+      {"another reuse member", "{\"prompt_tokens\":24,\"reuse\":{\"chunk\":4,\"stride\":8,\"have\":[16,8],\"tokens\":" + ids + "}}",
+       false, "not exactly"},
+      {"no \"reuse\"", "{\"prompt_tokens\":24}", false, "not exactly"},
+      {"an empty object", "{}", false, "not exactly"},
+      {"an empty payload", "", false, "ruled out"},
+      {"text after the object", good + "x", false, "not exactly"},
+      {"a second object after it", good + "{}", false, "not exactly"},
+      {"prompt_tokens 24.0", "{\"prompt_tokens\":24.0,\"reuse\":" + reuse + "}", false, "not exactly"},
+      {"prompt_tokens 2.4e1", "{\"prompt_tokens\":2.4e1,\"reuse\":" + reuse + "}", false, "not exactly"},
+      {"prompt_tokens -24", "{\"prompt_tokens\":-24,\"reuse\":" + reuse + "}", false, "not exactly"},
+      {"prompt_tokens 024", "{\"prompt_tokens\":024,\"reuse\":" + reuse + "}", false, "ruled out"},  // not JSON
+      {"prompt_tokens \"24\"", "{\"prompt_tokens\":\"24\",\"reuse\":" + reuse + "}", false, "not exactly"},
+      {"tokens an object", "{\"prompt_tokens\":24,\"reuse\":{\"stride\":8,\"have\":[16,8],\"tokens\":{}}}", false,
+       "not exactly"},
+      {"an id of 20 digits",
+       "{\"prompt_tokens\":1,\"reuse\":{\"stride\":8,\"have\":[],\"tokens\":[12345678901234567890]}}", false,
+       "not exactly"},
+  };
+  for (uint32_t store : {0u, 8u}) {
+    int wrong = 0;
+    std::string first;
+    for (const Form& f : forms) {
+      const OpenVerdict v = checked(open_header(flag::kResume, 16), bytes_of(f.json), limits(64, 0, store));
+      const bool ok = f.admitted ? v.code == Code::kNone && v.resume && v.prompt == 24
+                                 : v.code == Code::kProtocol && std::string(v.why).find(f.reason) != std::string::npos;
+      if (!ok && wrong++ == 0) first = std::string(f.what) + ": " + code_text(v.code) + " (" + v.why + ")";
+    }
+    expect(wrong == 0, std::string("admit forms, RESUME on a stage ") + (store ? "with" : "without") + " a store: " +
+                           std::to_string(forms.size()) + " forms, " + std::to_string(wrong) + " wrong" +
+                           (wrong ? " (first: " + first + ")" : std::string()));
+  }
+  expect(g_check_allocs == 0, "admit forms: check_open allocated in " + std::to_string(g_check_allocs) + " calls");
+}
+
+// nlohmann's reading of a JSON text, as an oracle independent of check_open: repeated member names (with the
+// depth of their object: 1 is the top level) and the deepest nesting of objects and arrays.
+struct Sax : nlohmann::json_sax<nlohmann::json> {
+  int depth = 0, deepest = 0;
+  std::vector<std::vector<std::string>> names;  // per open object
+  std::vector<int> repeated_at;                 // depths with a repeated name
+  bool null() override { return true; }
+  bool boolean(bool) override { return true; }
+  bool number_integer(number_integer_t) override { return true; }
+  bool number_unsigned(number_unsigned_t) override { return true; }
+  bool number_float(number_float_t, const string_t&) override { return true; }
+  bool string(string_t&) override { return true; }
+  bool binary(binary_t&) override { return true; }
+  bool start_object(std::size_t) override {
+    deepest = std::max(deepest, ++depth);
+    names.emplace_back();
+    return true;
+  }
+  bool key(string_t& k) override {
+    auto& n = names.back();
+    if (std::find(n.begin(), n.end(), k) != n.end()) repeated_at.push_back(depth);
+    n.push_back(k);
+    return true;
+  }
+  bool end_object() override {
+    --depth;
+    names.pop_back();
+    return true;
+  }
+  bool start_array(std::size_t) override {
+    deepest = std::max(deepest, ++depth);
+    return true;
+  }
+  bool end_array() override {
+    --depth;
+    return true;
+  }
+  bool parse_error(std::size_t, const std::string&, const nlohmann::detail::exception&) override { return false; }
+};
+
+// Whether an OPEN check_open admitted is one the rules admit, read by nlohmann: the soundness side of the mutation runs.
+bool admitted_by_oracle(const Header& h, const std::vector<uint8_t>& p, const OpenVerdict& v, const OpenLimits& lim,
+                        std::string* why) {
+  using nlohmann::json;
+  const auto u = [](const json& x, uint64_t most) { return x.is_number_unsigned() && x.get<uint64_t>() <= most; };
+  if (h.flags & flag::kResume) {
+    const std::string text(p.begin(), p.end());
+    Sax sax;
+    if (!json::sax_parse(text, &sax) || !sax.repeated_at.empty()) return *why = "not JSON, or a repeated member", false;
+    const json j = json::parse(text);
+    if (!j.is_object() || j.size() != 2 || !j.contains("prompt_tokens") || !j.contains("reuse")) return *why = "members", false;
+    const json& r = j["reuse"];
+    if (!r.is_object() || r.size() != 3 || !r.contains("stride") || !r.contains("have") || !r.contains("tokens")) {
+      return *why = "reuse members", false;
+    }
+    if (!u(j["prompt_tokens"], lim.context) || j["prompt_tokens"].get<uint64_t>() == 0 || !u(r["stride"], UINT32_MAX) ||
+        r["stride"].get<uint64_t>() == 0 || (lim.stride && r["stride"].get<uint64_t>() != lim.stride)) {
+      return *why = "a count or the stride", false;
+    }
+    const uint64_t n = j["prompt_tokens"], stride = r["stride"];
+    if (!r["tokens"].is_array() || r["tokens"].size() != n || !r["have"].is_array() || r["have"].size() > n / stride) {
+      return *why = "the arrays' sizes", false;
+    }
+    for (const json& x : r["tokens"]) if (!u(x, UINT32_MAX)) return *why = "an id", false;
+    uint64_t prev = 0;
+    for (size_t i = 0; i < r["have"].size(); ++i) {
+      const json& x = r["have"][i];
+      if (!u(x, UINT32_MAX) || x.get<uint64_t>() == 0 || x.get<uint64_t>() % stride || x.get<uint64_t>() >= n ||
+          (i && x.get<uint64_t>() >= prev)) {
+        return *why = "a point", false;
+      }
+      prev = x;
+    }
+    if (h.step != (r["have"].empty() ? 0 : r["have"][0].get<uint64_t>())) return *why = "the step", false;
+    return v.resume && v.prompt == n && v.stride == stride && v.have == r["have"].size();
+  }
+  if (h.step != 0) return *why = "the step", false;
+  if (p.empty()) return v.k == 0;
+  const bool drafts = v.k > 0;
+  if (drafts && (v.ids_at == 0 || v.ids_at > p.size() || p[v.ids_at - 1] != '\n')) return *why = "the newline", false;
+  const std::string text(p.begin(), drafts ? p.begin() + long(v.ids_at) - 1 : p.end());
+  Sax sax;
+  if (!json::sax_parse(text, &sax) || sax.deepest > 33) return *why = "not JSON, or nested past 33", false;
+  const json j = json::parse(text);
+  if (!j.is_object()) return *why = "not an object", false;
+  for (const char* f : {"prompt_tokens", "draft", "context"}) {
+    if (j.contains(f) && !u(j[f], 999999999)) return *why = std::string(f) + " not 1 to 9 digits", false;
+  }
+  // Repeats of the three fields at the top level: count them in the text's top-level names.
   {
-    RawStage0 r(1 << 20);
-    Message m;
-    const bool got = armed(r, 410, drafted, &m);
-    expect(got && Code(error_code(m)) == Code::kProtocol && error_text(m).find("context reuse") != std::string::npos &&
-               g_fail_fired == 0 && open_count(r, 0) == 0,
-           "open oom: drafts on a stage with a store are refused before the ids are copied (fault fired " +
-               std::to_string(g_fail_fired.load()) + ")");
+    struct Top : Sax {
+      std::map<std::string, int> count;
+      bool key(string_t& k) override {
+        if (depth == 1) ++count[k];
+        return Sax::key(k);
+      }
+    } top;
+    json::sax_parse(text, &top);
+    for (const char* f : {"prompt_tokens", "draft", "context"}) {
+      if (top.count[f] > 1) return *why = std::string(f) + " repeated", false;
+    }
+  }
+  const uint64_t k = j.contains("draft") ? j["draft"].get<uint64_t>() : 0;
+  if (k != v.k || k > lim.max_draft) return *why = "K", false;
+  if (k == 0) return v.prompt == (j.contains("prompt_tokens") ? j["prompt_tokens"].get<uint64_t>() : 0);
+  if (!j.contains("prompt_tokens") || !j.contains("context") || j["context"].get<uint64_t>() == 0) {
+    return *why = "a drafted OPEN's fields", false;
+  }
+  const uint64_t n = j["prompt_tokens"], c = j["context"];
+  if (n == 0 || n > std::min(lim.context, c) || p.size() - v.ids_at != n * 4) return *why = "the ids", false;
+  return v.prompt == n && v.context == c;
+}
+
+// Every payload one edit away from four valid ones (each prefix, and each byte replaced by each of 15 that matter to
+// the grammar): check_open never allocates, and whatever it admits nlohmann's reading admits too.
+void test_admit_mutations() {
+  const auto p5 = prompt_of(5, 75);
+  const std::string ids = list_text({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24});
+  const std::string offer24 = "{\"prompt_tokens\":24,\"reuse\":{\"have\":[16,8],\"stride\":8,\"tokens\":" + ids + "}}";
+  struct Seed {
+    const char* what;
+    Header h;
+    std::vector<uint8_t> p;
+    OpenLimits lim;
+  };
+  const std::vector<Seed> seeds = {
+      {"a drafted OPEN", open_header(0, 0), open_payload(p5, 3, 100), limits(4096, 3, 0)},
+      {"a plain OPEN with a nested member", open_header(0, 0),
+       bytes_of("{\"prompt_tokens\":5,\"x\":[1,{\"y\":\"z\\u00e9\"},[true,null]],\"draft\":0}"), limits(4096, 3, 0)},
+      {"an offer, stage with a store", open_header(flag::kResume, 16), bytes_of(offer24), limits(64, 0, 8)},
+      {"an offer, stage without one", open_header(flag::kResume, 16), bytes_of(offer24), limits(64, 0, 0)},
+  };
+  const uint8_t edits[] = {0x00, '"', '{', '}', '[', ']', ',', ':', '0', '9', '\\', 0x80, 0xff, ' ', '\n'};
+  int runs = 0, admitted = 0, unsound = 0;
+  std::string first;
+  for (const Seed& seed : seeds) {
+    std::string why;
+    const OpenVerdict v0 = checked(seed.h, seed.p, seed.lim);
+    expect(v0.code == Code::kNone && admitted_by_oracle(seed.h, seed.p, v0, seed.lim, &why),
+           std::string("admit mutations: the seed is admitted by both: ") + seed.what + " (" + v0.why + why + ")");
+    std::vector<std::vector<uint8_t>> variants;
+    for (size_t i = 0; i < seed.p.size(); ++i) variants.emplace_back(seed.p.begin(), seed.p.begin() + long(i));
+    for (size_t i = 0; i < seed.p.size(); ++i) {
+      for (uint8_t b : edits) {
+        if (seed.p[i] == b) continue;
+        variants.push_back(seed.p);
+        variants.back()[i] = b;
+      }
+    }
+    for (const auto& p : variants) {
+      const OpenVerdict v = checked(seed.h, p, seed.lim);
+      ++runs;
+      if (v.code != Code::kNone) continue;
+      ++admitted;
+      if (!admitted_by_oracle(seed.h, p, v, seed.lim, &why) && unsound++ == 0) {
+        first = std::string(seed.what) + ": " + std::string(p.begin(), p.end()).substr(0, 100) + " (" + why + ")";
+      }
+    }
+  }
+  expect(unsound == 0 && runs > 5000, "admit mutations: " + std::to_string(runs) + " payloads, " +
+                                          std::to_string(admitted) + " admitted, " + std::to_string(unsound) +
+                                          " of them refused by nlohmann's reading" +
+                                          (unsound ? " (first: " + first + ")" : std::string()));
+  expect(g_check_allocs == 0, "admit mutations: check_open allocated in " + std::to_string(g_check_allocs) + " calls");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Admission over the link, as stage 0 sends each OPEN: these need nothing but the wire, so they hold for any stage
+// server, whatever its admission is made of.
+
+// An OPEN's outcome on stage 1: its ERROR's code, an ACK ("ack <step>"), or, unflagged and not answered within
+// 300 ms, "open" when stage 1 then holds `opens` conversations.
+std::string open_outcome(RawStage0& r, uint32_t session, int opens) {
+  Message m;
+  if (r.answer(session, Ms(300), &m)) {
+    if (m.h.kind == Kind::Error) return std::string("error ") + code_text(Code(error_code(m)));
+    if (m.h.kind == Kind::Ack) return "ack " + std::to_string(m.h.step);
+    return kind_name(m.h.kind);
+  }
+  return open_count(r, opens) == opens ? "open" : "nothing";
+}
+
+// K above the drafts stage 1 was loaded for, or any K on a stage without a draft model, is refused before
+// anything opens; up to it, admitted.
+void test_admit_draft_cap() {
+  g_context = 4096;
+  const auto p = prompt_of(30, 71);
+  g_draft_cap = 3;
+  {
+    RawStage0 r(0, never(p));
+    uint32_t session = 600;
+    for (uint32_t k : {1u, 2u, 3u, 4u, 63u}) {
+      r.send(Kind::Open, ++session, 0, 0, open_payload(p, k, 4096));
+      const std::string got = open_outcome(r, session, k <= 3 ? 1 : 0);
+      const std::string want = k <= 3 ? "open" : "error unsupported";
+      expect(got == want && open_count(r, k <= 3 ? 1 : 0) == (k <= 3 ? 1 : 0),
+             "admit draft cap: K = " + std::to_string(k) + " on a stage loaded for 3: " + want + " (got " + got + ")");
+      if (got == "open") r.send(Kind::Close, session, 0, 0);
+      open_count(r, 0);
+    }
+  }
+  g_draft_cap = -1;
+  {
+    RawStage0 r(0);  // no draft model
+    r.send(Kind::Open, 700, 0, 0, open_payload(p, 1, 4096));
+    const std::string got = open_outcome(r, 700, 0);
+    expect(got == "error unsupported" && open_count(r, 0) == 0,
+           "admit draft cap: K = 1 on a stage without a draft model: ERROR unsupported, nothing opened (got " + got + ")");
+    r.send(Kind::Open, 701, 0, 0, open_payload(p, 0, 4096));
+    expect(open_outcome(r, 701, 1) == "open", "admit draft cap: K = 0 there is admitted");
+  }
+  g_context = 1 << 20;
+}
+
+// A prompt of 0 tokens, or longer than the smaller context (stage 1's or, with drafts, the driver's), is
+// refused before its ids are copied; exactly the smaller context is admitted.
+void test_admit_prompt_bounds() {
+  g_context = 64;
+  const auto big = prompt_of(65, 72);
+  const auto ids = [&](size_t n) { return std::vector<uint32_t>(big.begin(), big.begin() + long(n)); };
+  RawStage0 r(0, never(big));
+  struct Try {
+    const char* what;
+    std::vector<uint8_t> payload;
+    std::string want;
+  };
+  const std::vector<Try> tries = {
+      {"K = 3, a prompt of 0", open_payload({}, 3, 4096), "error protocol_error"},
+      {"K = 3, 64 ids, stage 1's context of 64 the smaller", open_payload(ids(64), 3, 4096), "open"},
+      {"K = 3, 65 ids, one past stage 1's 64", open_payload(ids(65), 3, 4096), "error context_limit"},
+      {"K = 3, 40 ids, the driver's context of 40 the smaller", open_payload(ids(40), 3, 40), "open"},
+      {"K = 3, 41 ids, one past the driver's 40", open_payload(ids(41), 3, 40), "error context_limit"},
+      {"no drafts, prompt_tokens 64", open_payload(ids(64), 0, 4096), "open"},
+      {"no drafts, prompt_tokens 65", open_payload(ids(65), 0, 4096), "error context_limit"},
+      {"no drafts, prompt_tokens 0", bytes_of("{\"prompt_tokens\":0}"), "error protocol_error"},
+      {"the plain OPEN's empty payload", {}, "open"},
+  };
+  uint32_t session = 620;
+  for (const Try& t : tries) {
+    r.send(Kind::Open, ++session, 0, 0, t.payload);
+    const int opens = t.want == "open" ? 1 : 0;
+    const std::string got = open_outcome(r, session, opens);
+    expect(got == t.want && open_count(r, opens) == opens,
+           std::string("admit prompt bounds: ") + t.what + ": " + t.want + " (got " + got + ")");
+    if (got == "open") r.send(Kind::Close, session, 0, 0);
+    open_count(r, 0);
+  }
+  g_context = 1 << 20;
+}
+
+// A RESUME offer that gives a member twice is refused (a parser keeping the last of each would read a
+// valid offer), on a stage with a store and on one without; the plain offer is then still admitted.
+void test_admit_offer_repeats() {
+  g_context = 4096;
+  const auto p = prompt_of(30, 73);
+  const std::string ids = nlohmann::json(p).dump();
+  const std::string reuse = "{\"stride\":8,\"have\":[],\"tokens\":" + ids + "}";
+  const std::vector<std::pair<const char*, std::string>> repeats = {
+      {"prompt_tokens twice (5, then 30)", "{\"prompt_tokens\":5,\"prompt_tokens\":30,\"reuse\":" + reuse + "}"},
+      {"reuse twice", "{\"prompt_tokens\":30,\"reuse\":{\"stride\":8,\"have\":[],\"tokens\":[1]},\"reuse\":" + reuse + "}"},
+      {"stride twice (16, then 8)", "{\"prompt_tokens\":30,\"reuse\":{\"stride\":16,\"stride\":8,\"have\":[],\"tokens\":" + ids + "}}"},
+      {"have twice ([8], then [])", "{\"prompt_tokens\":30,\"reuse\":{\"stride\":8,\"have\":[8],\"have\":[],\"tokens\":" + ids + "}}"},
+      {"tokens twice ([1], then 30 ids)", "{\"prompt_tokens\":30,\"reuse\":{\"stride\":8,\"have\":[],\"tokens\":[1],\"tokens\":" + ids + "}}"},
+  };
+  for (const size_t budget : {size_t(0), size_t(1) << 20}) {
+    const std::string stage = budget ? "with a store" : "without a store";
+    RawStage0 r(budget);
+    uint32_t session = 640;
+    for (const auto& [what, json] : repeats) {
+      r.open(++session, flag::kResume, 0, json);
+      const std::string got = open_outcome(r, session, 0);
+      expect(got == "error protocol_error" && open_count(r, 0) == 0,
+             "admit offer repeats, " + stage + ": " + what + ": ERROR protocol, nothing opened (got " + got + ")");
+      if (got.rfind("ack", 0) == 0) r.send(Kind::Close, session, 0, 0);
+      open_count(r, 0);
+    }
+    r.open(++session, flag::kResume, 0, offer(30, {}, p));
+    expect(open_outcome(r, session, 1) == "ack 0", "admit offer repeats, " + stage + ": the offer is answered by ACK 0");
   }
 }
 
-// The RESUME path: the offer's check copies the prompt's ids (777, 3,108 bytes) after the session cap; that copy
-// failing answers the OPEN by ERROR oom, opens nothing, and the same offer then resumes from 0.
-void test_resume_oom() {
+// An OPEN without RESUME starts a conversation at 0; one at another step is refused before it opens (the
+// link would hold its first ROWS to that step, the stage to 0).
+void test_admit_fresh_step() {
   g_context = 4096;
-  const auto p = prompt_of(777, 62);
-  const std::string json = offer(p.size(), {}, p);
-  RawStage0 r(1 << 20);
-  g_fail_fired = 0;
-  g_fail_size = p.size() * 4;
-  r.open(420, flag::kResume, 0, json);
+  const auto p = prompt_of(30, 76);
+  RawStage0 r(0, never(p));
+  uint32_t session = 660;
+  for (const auto& [step, payload] : std::vector<std::pair<uint64_t, std::vector<uint8_t>>>{
+           {1, open_payload(p, 0, 4096)}, {5, open_payload(p, 0, 4096)}, {4, open_payload(p, 3, 4096)}, {7, {}}}) {
+    r.send(Kind::Open, ++session, step, 0, payload);
+    const std::string got = open_outcome(r, session, 0);
+    expect(got == "error protocol_error" && open_count(r, 0) == 0,
+           "admit fresh step: an OPEN without RESUME at step " + std::to_string(step) +
+               ": ERROR protocol, nothing opened (got " + got + ")");
+    if (got == "open") r.send(Kind::Close, session, 0, 0);
+    open_count(r, 0);
+  }
+  r.send(Kind::Open, ++session, 0, 0, open_payload(p, 0, 4096));
+  r.st0.open(session);
+  r.rows(session, p, 0, kReuseChunk, true);
   Message m;
-  bool got = r.answer(420, Ms(2000), &m);
-  g_fail_size = 0;
-  expect(got && m.h.kind == Kind::Error && Code(error_code(m)) == Code::kOom && g_fail_fired == 1 &&
-             open_count(r, 0) == 0,
-         "resume oom: the offer's copy failing answers ERROR oom, opening nothing (" + error_text(m) + ", fault fired " +
-             std::to_string(g_fail_fired.load()) + ")");
-  r.open(421, flag::kResume, 0, json);
-  got = r.answer(421, Ms(2000), &m);
-  expect(got && m.h.kind == Kind::Ack && m.h.step == 0 && open_count(r, 1) == 1,
-         "resume oom: the server goes on: the same offer is then answered by ACK 0");
-  r.send(Kind::Close, 421, 0, 0);
+  expect(r.answer(session, Ms(2000), &m) && m.h.kind == Kind::Ack,
+         "admit fresh step: at step 0 it is admitted and its first chunk runs");
+}
+
+// A run of rows the head cannot answer is refused before it runs: a drafted batch in a conversation without drafts,
+// a prompt chunk past the prompt OPEN gave. The stage's rows-run count does not move.
+void test_admit_rows_checked() {
+  g_context = 4096;
+  const auto p = prompt_of(30, 77);
+  RawStage0 r(0, never(p));
+  const auto send_rows = [&](uint32_t session, const std::vector<uint32_t>& tokens, uint32_t flags) {
+    r.st0.open(session);
+    r.st0.run_tokens(session, tokens.data(), uint32_t(tokens.size()));
+    std::vector<uint8_t> out(tokens.size() * kModel.row_bytes);
+    r.st0.read_rows(out.data());
+    r.send(Kind::Rows, session, 0, flags, std::move(out), uint32_t(tokens.size()));
+  };
+  r.send(Kind::Open, 680, 0, 0, open_payload(p, 0, 4096));
+  open_count(r, 1);
+  uint64_t before = r.s1->model.rows_run();
+  send_rows(680, {p[0]}, flag::kFinal | flag::kDraft);
+  Message m;
+  bool got = r.answer(680, Ms(2000), &m);
+  expect(got && Code(error_code(m)) == Code::kProtocol && r.s1->model.rows_run() == before && open_count(r, 0) == 0,
+         "admit rows: a drafted batch in a conversation without drafts: ERROR protocol before it runs (rows run " +
+             std::to_string(r.s1->model.rows_run() - before) + ")");
+  const std::vector<uint32_t> three(p.begin(), p.begin() + 3);
+  r.send(Kind::Open, 681, 0, 0, open_payload(three, 3, 4096));
+  open_count(r, 1);
+  before = r.s1->model.rows_run();
+  send_rows(681, std::vector<uint32_t>(p.begin(), p.begin() + 4), 0);
+  got = r.answer(681, Ms(2000), &m);
+  expect(got && Code(error_code(m)) == Code::kProtocol && r.s1->model.rows_run() == before && open_count(r, 0) == 0,
+         "admit rows: a chunk of 4 past a prompt of 3 (K = 3): ERROR protocol before it runs (rows run " +
+             std::to_string(r.s1->model.rows_run() - before) + ")");
+}
+
+// Every allocation from a message's delivery to its answer: for one OPEN of each kind (plain, drafted, RESUME on a stage
+// without a store, RESUME that restores a stored point), the n-th allocation on stage 1's server thread fails, for
+// n = 1, 2, ... until the OPEN is admitted untouched. The message's delivery (link next()) and every step that
+// follows are on that thread. Each failure is that OPEN's ERROR oom with nothing open, the server goes on, and the
+// session's window comes back: all the sweep's OPENs go on one session (CANCEL between them), 3,000 ids each,
+// far more than its 32 KiB window holds.
+void test_admit_oom_sweep() {
+  g_context = 4096;
+  g_window = 32u << 10;
+  const auto p = prompt_of(3000, 78);
+  struct Case {
+    const char* what;
+    size_t budget;
+    bool drafter;
+    uint32_t flags;
+    uint64_t step;
+    std::vector<uint8_t> payload;
+    std::string admitted;  // open_outcome once admitted
+  };
+  const std::vector<Case> cases = {
+      {"plain OPEN", 0, false, 0, 0, bytes_of("{\"prompt_tokens\":3000}"), "open"},
+      {"drafted OPEN (K = 3, 3,000 ids)", 0, true, 0, 0, open_payload(p, 3, 4096), "open"},
+      {"RESUME OPEN, stage without a store", 0, false, flag::kResume, 0, bytes_of(offer(3000, {}, p)), "ack 0"},
+      {"RESUME OPEN restoring point 8", size_t(1) << 20, false, flag::kResume, 8, bytes_of(offer(3000, {8}, p)), "ack 8"},
+  };
+  for (const Case& c : cases) {
+    RawStage0 r(c.budget, c.drafter ? never(p) : Drafter{});
+    if (c.budget) {  // stage 1 stores point 8 of p: a resumed conversation runs [0, 8) in two chunks
+      r.open(900, flag::kResume, 0, offer(3000, {}, p));
+      Message m;
+      r.answer(900, Ms(2000), &m);
+      r.st0.open(900);
+      r.rows(900, p, 0, kReuseChunk, true);
+      r.rows(900, p, kReuseChunk, kReuseChunk, true);
+      r.answer(900, Ms(2000), &m);
+      r.answer(900, Ms(2000), &m);
+      r.send(Kind::Close, 900, 0, 0);
+      open_count(r, 0);
+    }
+    const uint32_t s = 901;
+    int failed = 0;
+    bool admitted = false, sends = true, each_oom = true;
+    std::string bad;
+    for (int n = 1; n <= 300 && !admitted; ++n) {
+      g_fail_fired = 0;
+      g_fail_thread = r.s1->thread.get_id();
+      g_fail_nth = n;
+      sends = sends && r.send(Kind::Open, s, c.step, c.flags, c.payload) == Code::kNone;
+      std::string got = open_outcome(r, s, c.admitted == "open" ? 1 : 0);
+      if (got == "open") std::this_thread::sleep_for(Ms(200));  // admission done; a fault after the open would show
+      const bool fired = g_fail_fired > 0;
+      g_fail_nth = 0;
+      if (fired && got == "open") got = open_outcome(r, s, 0);
+      if (!fired) {
+        admitted = got == c.admitted;
+        if (!admitted && bad.empty()) bad = "n " + std::to_string(n) + ": no fault and " + got;
+        continue;
+      }
+      ++failed;
+      if ((got != "error oom" || open_count(r, 0) != 0) && each_oom) {
+        each_oom = false;
+        bad = "n " + std::to_string(n) + ": " + got;
+      }
+      r.send(Kind::Cancel, s, 0, 0);
+    }
+    expect(admitted && each_oom && sends && failed >= 1,
+           std::string("admit oom sweep, ") + c.what + ": " + std::to_string(failed) +
+               " allocations failed in turn, each ERROR oom with nothing open, then admitted (" + c.admitted +
+               "); every send within the window" + (bad.empty() ? "" : " (" + bad + ")"));
+    if (c.admitted.rfind("ack", 0) == 0 || c.admitted == "open") r.send(Kind::Close, s, 0, 0);
+    open_count(r, 0);
+    r.send(Kind::Open, 950, 0, 0, bytes_of("{\"prompt_tokens\":30}"));
+    expect(open_outcome(r, 950, 1) == "open", std::string("admit oom sweep, ") + c.what + ": the server goes on");
+  }
+  g_window = 0;
+  g_context = 1 << 20;
 }
 
 int main(int argc, char** argv) {
@@ -2019,7 +2614,12 @@ int main(int argc, char** argv) {
                {"kept", test_kept}, {"draft-single", test_draft_single}, {"draft-pair", test_draft_pair},
                {"draft-context", test_draft_context}, {"draft-states", test_draft_states},
                {"draft-reuse-refused", test_draft_reuse_refused}, {"open-nesting", test_open_nesting},
-               {"open-oom", test_open_oom}, {"resume-oom", test_resume_oom}};
+               {"admit-grammar", test_admit_grammar}, {"admit-grid", test_admit_unflagged_grid},
+               {"admit-resume-grid", test_admit_resume_grid}, {"admit-resume-forms", test_admit_resume_forms},
+               {"admit-mutations", test_admit_mutations}, {"admit-draft-cap", test_admit_draft_cap},
+               {"admit-prompt-bounds", test_admit_prompt_bounds}, {"admit-offer-repeats", test_admit_offer_repeats},
+               {"admit-fresh-step", test_admit_fresh_step}, {"admit-rows", test_admit_rows_checked},
+               {"admit-oom-sweep", test_admit_oom_sweep}};
   int ran = 0;
   for (const Case& c : cases) {
     if (only.empty() || only == c.name) {

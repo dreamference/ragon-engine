@@ -30,6 +30,7 @@ class Substituted : public StageModel {
   bool has_embed() const override { return s_.has_embed(); }
   bool has_head() const override { return s_.has_head(); }
   uint64_t max_context() const override { return s_.max_context(); }
+  uint32_t max_draft() const override { return s_.max_draft(); }
   void open(uint32_t id) override { s_.open(id); }
   void close(uint32_t id) override { s_.close(id); }
   bool knows(uint32_t id) const override { return s_.knows(id); }
@@ -100,6 +101,11 @@ int main(int argc, char** argv) {
     Answer ref;
     {
       Glm53StageModel off(argv[1], 0, std::stoi(argv[2]), chunk, 4096, 0);
+      // The drafts a stage 1 admits (an OPEN's K) are the ones it was loaded for: none here.
+      if (off.max_draft() != 0) {
+        std::printf("FAILED: a stage loaded without drafts admits %u a step\n", off.max_draft());
+        ok = false;
+      }
       Driver d0(off, nullptr);
       ref = d0.generate(prompt, g);
     }
@@ -109,6 +115,10 @@ int main(int argc, char** argv) {
     }
     std::printf("chunk %d: reference %zu tokens (stage without drafts)\n", chunk, ref.tokens.size());
     Glm53StageModel st(argv[1], 0, std::stoi(argv[2]), chunk, 4096, 3);
+    if (st.max_draft() != (st.has_head() ? 3u : 0u)) {
+      std::printf("FAILED: a stage loaded for 3 drafts admits %u a step\n", st.max_draft());
+      ok = false;
+    }
     Driver plain(st, nullptr);
     for (uint32_t k : {1u, 3u}) {
       GenerateConfig d = g;

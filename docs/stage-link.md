@@ -41,12 +41,14 @@ Every frame is a 40-byte little-endian header and `bytes` of payload (the design
 Link frames (never fragmented, no credit): `HELLO`, `HELLO_ACK` (identity: wire version, build, manifest sha256, row
 bytes, stage index and count, session window, largest message; any mismatch closes the link with
 `pair_version_mismatch`), `PING`, `PONG`, `CREDIT` (session, `step` = bytes returned), `BYE`.
-Session frames: `OPEN` (one JSON object, `step` = the starting position: the pair sends `{"prompt_tokens":N}`, with
+Session frames: `OPEN` (one JSON object, `step` = the starting position, 0 without `RESUME`: the pair sends `{"prompt_tokens":N}`, with
 drafts `{"prompt_tokens":N,"draft":K,"context":C}`, a newline and the N prompt ids `u32` LE, where C is the driver's
 context, so the head drafts only what fits in the smaller of its own and C; the top-level members `prompt_tokens`,
 `draft` and `context` appear at most once, as integers of 1 to 9 digits; other members are skipped; every string is
 valid UTF-8 and its `\u` escapes decode to Unicode (a surrogate only as a pair); no `draft` means no drafts, nor does
-an empty payload, and then only JSON whitespace follows the object; anything else is refused with `ERROR`; with
+an empty payload, and then only JSON whitespace follows the object; anything else is refused with `ERROR`; a named N
+is 1 to the context (with drafts the smaller of the receiver's and C; `ERROR` `context_limit` above it) and K at most
+what the receiver was loaded to draft (`ERROR` `unsupported` above it; a receiver without a draft layer drafts none); with
 `RESUME`, `step` is the largest position the session may resume from and the JSON is the reuse offer of section 7,
 which asks for no drafts),
 `ROWS` (`rows x row_bytes`), `ACK` (a non-final chunk is done), `TOKEN` (`rows` picks of 16 bytes: the token id `u32`, its logit's lead over the runner-up `f32` and an FNV-1a digest `u64` of the row's F32 logits; `link/frame.hpp` `Pick`), `CANCEL`,
@@ -116,8 +118,16 @@ chunk that does not start at the conversation's position with `ERROR` and drops 
 the answer on stage 0 with `advisor_peer_lost` and the next prompt goes out when the dialer is connected again.
 `HELLO`'s build names the binary's sha256 and its manifest the checkpoint (revision and digest) and the cut, so
 stages of different builds or splits never pair. Stage 1 holds at most four conversations per connection (each holds
-its cache); one more `OPEN` is answered by `ERROR` `oom`, checked before anything of it is copied (a drafted `OPEN`'s
-ids, a flagged one's offer), and an allocation that fails while an `OPEN` is admitted is that `OPEN`'s `ERROR` `oom`; any message whose handling fails on stage 1 ends that conversation with `ERROR`, never the stage. A logit row with a non-finite value fails the answer
+its cache); one more `OPEN` is answered by `ERROR` `oom`. Stage 1 admits or refuses every `OPEN` by one check that
+reads the payload in place and allocates nothing (`check_open`, `src/advisor/pair.hpp`; sections 2 and 7 are its
+rules, in that order, the session cap last); only an admitted `OPEN` is copied (a drafted one's ids, a flagged one's
+offer) and opened, and an allocation that fails after admission is that `OPEN`'s `ERROR` `oom`. A `ROWS` the head
+cannot answer (a drafted batch without drafts, a prompt chunk past the prompt) is refused before it runs. Any message
+whose handling fails on stage 1 ends that conversation with `ERROR`, never the stage; on the link, handing a message
+to the stage allocates nothing (its credit is accounted in the entry its frames made), a send that cannot allocate
+queues and charges nothing (`oom`), and an allocation that fails on the I/O thread ends the connection, not the
+process: its DOWN (`oom`) reaches the stage even when it cannot be queued, so the connection's conversations are
+freed. A logit row with a non-finite value fails the answer
 instead of picking. Every answer line names its run (the binary, checkpoint, cut, stop set, chunk, max_new and the
 prompt ids' sha256); a run resumes only into an `--out` of the same run and a prompt whose render differs from the
 reference's hash is refused, both before the model loads (exit 5).
@@ -130,11 +140,13 @@ prompt prefixes it computed, on a grid of 2,048 tokens, in N MiB taken at load. 
 restarted holds less and the pair resumes from what both hold, or from 0. The flag alone asks for reuse: an `OPEN`
 without it is the plain exchange, its payload read only for drafts (section 2) and not answered. Speculation does not resume: a flagged
 `OPEN` whose leading JSON object names `draft` at its top level (whatever the values hold), or does not read by JSON's grammar to its closing brace (text that is not JSON, nesting past 32: the key could follow), is refused (`ERROR` protocol, opening nothing) by every stage 1, with a
-store or without one (which answers any other flagged `OPEN` by `ACK` 0); a stage 1 with a store also refuses an
-unflagged `OPEN` with drafts the same way (it loads no draft layer); and the pair tool refuses `--draft` with
-`--reuse-mb`, because the store holds no cache of the draft layer. Stage 1 checks a flagged `OPEN` before it
-admits it and answers `ERROR` protocol, opening nothing, unless the JSON has exactly these fields and no others,
-every number a JSON unsigned integer (no fraction, no sign; ids and points within 32 bits), its stride, `prompt_tokens` ids (at most its context), points on the grid below `prompt_tokens`, largest first, and `step` equal
-to the first point (0 when none). A reused prompt's chunks must start on stage 1's chunk grid and be full, but for the
+store or without one; a stage 1 with a store loads no draft layer (it drafts none, so an unflagged `OPEN` with drafts
+is `ERROR` `unsupported` there); and the pair tool refuses `--draft` with `--reuse-mb`, because the store holds no
+cache of the draft layer. Every stage 1, with a store or without one, then answers a flagged `OPEN` by `ERROR`,
+opening nothing, unless its JSON is exactly the offer: these members, each once and no others at either level, only
+JSON whitespace after it, every number a JSON unsigned integer (no fraction, no sign; ids and points within 32 bits),
+`prompt_tokens` 1 to the receiver's context (`context_limit` above it), a stride above 0 (with a store, its own),
+`prompt_tokens` ids, at most `prompt_tokens / stride` points on the grid below `prompt_tokens`, largest first, and
+`step` equal to the first point (0 when none). A stage without a store answers such an `OPEN` by `ACK` 0. A reused prompt's chunks must start on stage 1's chunk grid and be full, but for the
 one that ends the prompt, and none runs past `prompt_tokens` (`ERROR` protocol otherwise): a stored point is only right for runs of its chunk history.
 The manifest names reuse and the chunk (`reuse 2048 chunk 512`), so stages that differ in either do not pair.
