@@ -96,6 +96,9 @@ class Glm53Weights {
   // (stage.embed) or the final norm and lm_head (stage.head). Throws on a missing tensor or an unexpected shape.
   Glm53Weights(const std::string& dir, const Glm53Config& cfg, const Glm53Stage& stage);
   ~Glm53Weights();
+  // Only the layers' kinds, no tensor and no device memory: what the model's scratch and session sizing read
+  // (tests without a checkpoint).
+  static Glm53Weights shape_only(const Glm53Config& cfg, const Glm53Stage& stage);
   // The plan of the same load from the checkpoint's headers (no device memory is touched).
   static Glm53LoadPlan plan(const std::string& dir, const Glm53Config& cfg, const Glm53Stage& stage);
   Glm53Weights(const Glm53Weights&) = delete;
@@ -125,6 +128,7 @@ class Glm53Weights {
   size_t scratch_[2] = {0, 0};
 
   Glm53Weights(const Checkpoint& ck, const Glm53Config& cfg, const Glm53Stage& stage, std::nullptr_t);  // planning
+  Glm53Weights(const Glm53Config& cfg, const Glm53Stage& stage);  // shape_only
   void walk(const Checkpoint& ck);
   void* take(size_t bytes);  // a slice for the load (nullptr while planning)
 
