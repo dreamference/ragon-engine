@@ -91,8 +91,8 @@ bool Driver::wait_answer(uint32_t session, uint32_t epoch, Ms deadline, Message*
       uint32_t c = 0;
       if (e.msg.payload.size() >= 4) std::memcpy(&c, e.msg.payload.data(), 4);
       a->code = Code(c);
-      a->why = "stage 1: " + std::string(e.msg.payload.begin() + std::min<size_t>(4, e.msg.payload.size()),
-                                         e.msg.payload.end());
+      a->why.assign(e.msg.payload.begin() + std::min<size_t>(4, e.msg.payload.size()), e.msg.payload.end());
+      if (link_->identity().stages == 2) a->why.insert(0, "stage 1: ");
       return false;
     }
     *m = std::move(e.msg);
@@ -173,9 +173,20 @@ Answer Driver::generate(const std::vector<uint32_t>& prompt, const GenerateConfi
       if (link_) {
         Header open;
         open.kind = Kind::Open;
+        // RESUME at zero requests an admission ACK at zero, even without a prefix store.
+        if (g.confirm_admission) open.flags = flag::kResume;
         const std::string json = "{\"prompt_tokens\":" + std::to_string(prompt.size()) + "}";
         if (!send(open, std::vector<uint8_t>(json.begin(), json.end()), g.chunk_deadline)) {
           return finish(Answer::End::kFailed);
+        }
+        if (g.confirm_admission) {
+          Message admitted;
+          if (!wait_answer(session, epoch, g.chunk_deadline, &admitted, &a)) return finish(Answer::End::kFailed);
+          if (admitted.h.kind != Kind::Ack || admitted.h.step || admitted.h.rows || !admitted.payload.empty()) {
+            a.code = Code::kProtocol;
+            a.why = "expected an admission ACK at position zero";
+            return finish(Answer::End::kFailed);
+          }
         }
       }
       t0 = std::chrono::steady_clock::now();
@@ -265,42 +276,87 @@ Answer Driver::generate(const std::vector<uint32_t>& prompt, const GenerateConfi
   }
 }
 
-StageServer::StageServer(StageModel& stage, link::Link& link, size_t max_sessions, PrefixReuse* reuse)
-    : stage_(stage), link_(link), max_sessions_(max_sessions), reuse_(reuse) {
-  if (stage.has_embed() || !stage.has_head()) {
-    throw std::invalid_argument("the stage server is the last stage of a pair: the head, no embedding");
+StageServer::StageServer(StageModel& stage, link::Link& link, size_t max_sessions, PrefixReuse* reuse,
+                         link::Link* downstream)
+    : stage_(stage), link_(link), max_sessions_(max_sessions), reuse_(reuse),
+      downstream_(downstream) {
+  if (stage.has_embed() || stage.has_head() != (downstream == nullptr))
+    throw std::invalid_argument("only the final receiving stage holds the head");
+  if (downstream_) {
+    if (reuse_) throw std::invalid_argument("an intermediate cannot restore a two-stage prefix");
+    events_ = std::make_shared<link::EventSignal>();
+    link_.notify_on_event(events_);
+    downstream_->notify_on_event(events_);
   }
 }
 
-void StageServer::stop() { stop_ = true; }
+void StageServer::stop() {
+  stop_ = true;
+  if (events_) events_->notify();
+}
 
 void StageServer::fail(uint32_t session, uint32_t epoch, Code code, const std::string& why) {
   Header h;
   h.kind = Kind::Error;
   h.session = session;
-  link_.send(epoch, h, error_payload(code, why), Ms(1000));
+  const auto& me = link_.identity();
+  const auto origin = me.stages > 2 ? "stage " + std::to_string(me.stage) + ": " : "";
+  link_.send(epoch, h, error_payload(code, origin + why), Ms(1000));
   forget(session);
-  epoch_of_.erase(session);
 }
 
-void StageServer::forget(uint32_t session) {
+void StageServer::forget(uint32_t session, Kind end) {
+  const auto it = epoch_of_.find(session);
+  if (it != epoch_of_.end()) {
+    if (downstream_ && it->second.next_epoch) {
+      Header h;
+      h.kind = end;
+      h.session = it->second.next_id;
+      downstream_->send(it->second.next_epoch, h, {}, Ms(0));
+    }
+    epoch_of_.erase(it);
+  }
   stage_.close(session);
   if (reuse_) prompt_of_.erase(session);
+}
+
+void StageServer::downstream_event(Event& e) {
+  if (e.type == Event::Type::kUp) return;
+  for (auto it = epoch_of_.begin(); it != epoch_of_.end();) {
+    const auto [id, hop] = *it++;
+    if (hop.next_epoch != e.epoch) continue;
+    if (e.type == Event::Type::kDown) {
+      fail(id, hop.epoch, Code::kPeerLost, "lost stage " + std::to_string(link_.identity().stage + 1) + ": " + e.why);
+      continue;
+    }
+    if (hop.next_id != e.msg.h.session) continue;
+    Header reply = e.msg.h;
+    reply.session = id;
+    if (reply.kind != Kind::Ack && reply.kind != Kind::Token && reply.kind != Kind::Error) {
+      fail(id, hop.epoch, Code::kProtocol, "unexpected downstream reply");
+      return;
+    }
+    if (link_.send(hop.epoch, reply, std::move(e.msg.payload), Ms(1000)) != Code::kNone ||
+        reply.kind == Kind::Error) forget(id);
+    return;
+  }
 }
 
 void StageServer::run() {
   Event e;
   std::vector<uint8_t> rows;
   while (!stop_) {
-    if (!link_.next(&e, Ms(100))) continue;
+    // Take one event per direction per turn so a busy prefill cannot starve errors.
+    const bool returned = downstream_ && downstream_->next(&e, Ms(0));
+    if (returned) downstream_event(e);
+    if (!link_.next(&e, downstream_ ? Ms(0) : Ms(100))) {
+      if (downstream_ && !returned) events_->wait(Ms(100));
+      continue;
+    }
     if (e.type == Event::Type::kDown) {
       for (auto it = epoch_of_.begin(); it != epoch_of_.end();) {
-        if (it->second != e.epoch) {
-          ++it;
-          continue;
-        }
-        forget(it->first);
-        it = epoch_of_.erase(it);
+        const auto [id, hop] = *it++;
+        if (hop.epoch == e.epoch) forget(id);
       }
       continue;
     }
@@ -309,7 +365,6 @@ void StageServer::run() {
     const uint32_t id = in.session;
     if (in.kind == Kind::Open) {
       forget(id);
-      epoch_of_.erase(id);
       // The RESUME flag alone asks for reuse: an unflagged OPEN is the exchange without reuse, its payload not read.
       // A flagged one is checked before it is admitted; a stage without reuse answers it by ACK 0 unread.
       const bool resume = (in.flags & flag::kResume) != 0;
@@ -322,7 +377,7 @@ void StageServer::run() {
         }
       }
       const size_t open_here = size_t(std::count_if(epoch_of_.begin(), epoch_of_.end(),
-                                                     [&](const auto& kv) { return kv.second == e.epoch; }));
+                                                     [&](const auto& kv) { return kv.second.epoch == e.epoch; }));
       if (open_here >= max_sessions_) {
         fail(id, e.epoch, Code::kOom,
              "open: " + std::to_string(open_here) + " conversations are open on this connection, the most it holds");
@@ -330,10 +385,25 @@ void StageServer::run() {
       }
       try {
         stage_.open(id);
-        epoch_of_[id] = e.epoch;
+        epoch_of_[id] = {e.epoch, 0, 0};
       } catch (const std::exception& x) {
         fail(id, e.epoch, Code::kOom, std::string("open: ") + x.what());
         continue;
+      }
+      if (downstream_) {
+        if (in.step != 0) {
+          fail(id, e.epoch, Code::kUnsupported, "a chain opens at position zero");
+          continue;
+        }
+        Hop& hop = epoch_of_.at(id);
+        hop.next_epoch = downstream_->epoch();
+        if (++next_id_ == 0) ++next_id_;
+        hop.next_id = next_id_;
+        Header open = in;
+        open.session = hop.next_id;
+        const Code code = downstream_->send(hop.next_epoch, open, std::move(e.msg.payload), Ms(1000));
+        if (code != Code::kNone) fail(id, e.epoch, code, "OPEN to stage " + std::to_string(link_.identity().stage + 1) + " failed");
+        continue;  // the last stage returns admission through every hop
       }
       if (!resume) continue;
       // Stage 0 named the points it can resume from: resume from the largest this stage holds and answer it.
@@ -359,15 +429,13 @@ void StageServer::run() {
       ack.step = at;
       if (link_.send(e.epoch, ack, {}, Ms(30000)) != Code::kNone) {
         forget(id);
-        epoch_of_.erase(id);
       }
       continue;
     }
     auto it = epoch_of_.find(id);
-    if (it == epoch_of_.end() || it->second != e.epoch) continue;  // a conversation that already ended
+    if (it == epoch_of_.end() || it->second.epoch != e.epoch) continue;  // a conversation that already ended
     if (in.kind == Kind::Cancel || in.kind == Kind::Close) {
-      forget(id);
-      epoch_of_.erase(it);
+      forget(id, in.kind);
       continue;
     }
     if (in.kind != Kind::Rows) continue;
@@ -409,6 +477,16 @@ void StageServer::run() {
     std::vector<uint8_t> payload;
     try {
       stage_.run_rows(id, e.msg.payload.data(), in.rows);
+      if (downstream_) {
+        rows.resize(e.msg.payload.size());
+        stage_.read_rows(rows.data());
+        Header forward = in;
+        forward.session = it->second.next_id;
+        const Code code = downstream_->send(it->second.next_epoch, forward, std::move(rows), Ms(1000));
+        if (code != Code::kNone) fail(id, e.epoch, code, "ROWS to stage " + std::to_string(link_.identity().stage + 1) + " failed");
+        else rows_done_ += in.rows;
+        continue;
+      }
       if (in.flags & flag::kFinal) {
         out.kind = Kind::Token;
         out.rows = 1;
@@ -433,9 +511,9 @@ void StageServer::run() {
     rows_done_ += in.rows;
     if (link_.send(e.epoch, out, std::move(payload), Ms(30000)) != Code::kNone) {
       forget(id);
-      epoch_of_.erase(id);
     }
   }
+  while (!epoch_of_.empty()) forget(epoch_of_.begin()->first);
 }
 
 }  // namespace ragon::advisor

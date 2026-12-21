@@ -1,0 +1,189 @@
+// The socket and wake descriptors of one encrypted stage link.
+#pragma once
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
+#include <chrono>
+#include <cerrno>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include <system_error>
+
+namespace ragon::link::net {
+#ifdef _WIN32
+using Socket = SOCKET;
+using Length = int;
+using Poll = WSAPOLLFD;
+constexpr Socket invalid = INVALID_SOCKET;
+inline void start() {
+  struct Runtime {
+    Runtime() {
+      WSADATA data;
+      if (WSAStartup(MAKEWORD(2, 2), &data)) throw std::runtime_error("cannot initialize Winsock");
+    }
+    ~Runtime() { WSACleanup(); }
+  };
+  static Runtime runtime;
+}
+inline void close(Socket fd) { closesocket(fd); }
+inline int error() { return WSAGetLastError(); }
+inline std::string address_error(int code) { return gai_strerrorA(code); }
+inline bool connecting() { return error() == WSAEWOULDBLOCK; }
+inline int poll(Poll* fds, int n, int ms) { return WSAPoll(fds, n, ms); }
+inline void block_sigpipe() {}
+inline Socket open(int family, int type, int protocol) {
+  return WSASocketW(family, type, protocol, nullptr, 0, WSA_FLAG_NO_HANDLE_INHERIT);
+}
+inline Socket accept(Socket fd) { return ::accept(fd, nullptr, nullptr); }
+inline bool nonblocking(Socket fd, bool on) {
+  u_long flag = on;
+  return ioctlsocket(fd, FIONBIO, &flag) == 0;
+}
+#else
+using Socket = int;
+using Length = socklen_t;
+using Poll = pollfd;
+constexpr Socket invalid = -1;
+inline void start() {}
+inline void close(Socket fd) { ::close(fd); }
+inline int error() { return errno; }
+inline std::string address_error(int code) { return gai_strerror(code); }
+inline bool connecting() { return errno == EINPROGRESS; }
+using ::poll;
+inline void block_sigpipe() {
+  sigset_t s;
+  sigemptyset(&s);
+  sigaddset(&s, SIGPIPE);
+  pthread_sigmask(SIG_BLOCK, &s, nullptr);
+}
+inline Socket private_fd(Socket fd) {
+  if (fd != invalid && fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
+    close(fd);
+    return invalid;
+  }
+  return fd;
+}
+inline Socket open(int family, int type, int protocol) {
+#ifdef __linux__
+  return socket(family, type | SOCK_CLOEXEC, protocol);
+#else
+  return private_fd(socket(family, type, protocol));
+#endif
+}
+inline Socket accept(Socket fd) {
+#ifdef __linux__
+  return accept4(fd, nullptr, nullptr, SOCK_CLOEXEC);
+#else
+  return private_fd(::accept(fd, nullptr, nullptr));
+#endif
+}
+inline bool nonblocking(Socket fd, bool on) {
+  const int flags = fcntl(fd, F_GETFL);
+  return flags >= 0 && fcntl(fd, F_SETFL, on ? flags | O_NONBLOCK : flags & ~O_NONBLOCK) == 0;
+}
+#endif
+
+inline std::string message(int code = error()) { return std::system_category().message(code); }
+
+template<class T>
+inline void option(Socket fd, int level, int name, const T& value) {
+  setsockopt(fd, level, name, reinterpret_cast<const char*>(&value), sizeof(value));
+}
+
+inline void timeouts(Socket fd, std::chrono::milliseconds t) {
+#ifdef _WIN32
+  const DWORD value = static_cast<DWORD>(t.count());
+#else
+  const timeval value{long(t.count() / 1000), static_cast<decltype(timeval::tv_usec)>((t.count() % 1000) * 1000)};
+#endif
+  option(fd, SOL_SOCKET, SO_RCVTIMEO, value);
+  option(fd, SOL_SOCKET, SO_SNDTIMEO, value);
+}
+
+inline bool connected(Socket fd, std::chrono::milliseconds timeout, std::string* why) {
+  Poll p{fd, POLLOUT, 0};
+  int ready = net::poll(&p, 1, int(timeout.count()));
+  int err = 0;
+  Length len = sizeof(err);
+  if (ready > 0 && getsockopt(fd, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&err), &len) == 0 && err == 0 &&
+      (p.revents & POLLOUT)) return true;
+  *why = ready == 0 ? "connect timed out" : "connect: " + message(err ? err : error());
+  return false;
+}
+
+// A pollable wakeup for the I/O thread; the descriptors live as long as their Link.
+class Wake {
+ public:
+  Wake() {
+    start();
+#ifdef _WIN32
+    // WSAPoll accepts sockets only. Bind both ends to ephemeral loopback ports and connect
+    // them to one another so an unrelated datagram cannot enter this private wake queue.
+    sockaddr_in addr[2]{};
+    bool ok = true;
+    for (int i = 0; i != 2 && ok; ++i) {
+      fds_[i] = open(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+      addr[i].sin_family = AF_INET;
+      addr[i].sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      int len = sizeof(addr[i]);
+      ok = fds_[i] != invalid && bind(fds_[i], reinterpret_cast<sockaddr*>(&addr[i]), len) == 0 &&
+           getsockname(fds_[i], reinterpret_cast<sockaddr*>(&addr[i]), &len) == 0;
+    }
+    for (int i = 0; i != 2 && ok; ++i)
+      ok = connect(fds_[i], reinterpret_cast<sockaddr*>(&addr[1-i]), sizeof(addr[i])) == 0 && nonblocking(fds_[i], true);
+#elif defined(__linux__)
+    bool ok = pipe2(fds_, O_NONBLOCK | O_CLOEXEC) == 0;
+#else
+    bool ok = pipe(fds_) == 0;
+    for (int i = 0; i != 2 && ok; ++i)
+      ok = fcntl(fds_[i], F_SETFD, FD_CLOEXEC) == 0 && nonblocking(fds_[i], true);
+#endif
+    if (!ok) {
+      const auto why = message();
+      release();
+      throw std::runtime_error("link wakeup: " + why);
+    }
+  }
+  ~Wake() { release(); }
+  Wake(const Wake&) = delete;
+  Wake& operator=(const Wake&) = delete;
+  Socket reader() const { return fds_[0]; }
+  void notify() {
+    const char byte = 1;
+#ifdef _WIN32
+    send(fds_[1], &byte, 1, 0);
+#else
+    (void)write(fds_[1], &byte, 1);
+#endif
+  }
+  void drain() {
+    char buf[64];
+#ifdef _WIN32
+    while (recv(fds_[0], buf, sizeof(buf), 0) > 0) {}
+#else
+    while (read(fds_[0], buf, sizeof(buf)) > 0) {}
+#endif
+  }
+ private:
+  Socket fds_[2] = {invalid, invalid};
+  void release() {
+    for (auto fd : fds_) if (fd != invalid) net::close(fd);
+  }
+};
+}  // namespace ragon::link::net

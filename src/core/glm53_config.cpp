@@ -106,9 +106,20 @@ Glm53Config Glm53Config::from_file(const std::string& path) {
 }
 
 std::vector<Glm53Stage> glm53_stages(const Glm53Config& c, int cut) {
-  if (cut <= 0 || cut >= c.layers) throw std::runtime_error("glm53 stages: cut " + std::to_string(cut) + " outside 1.." +
-                                                            std::to_string(c.layers - 1));
-  return {Glm53Stage{0, 0, cut, true, false}, Glm53Stage{1, cut, c.layers, false, true}};
+  return glm53_stages(c.layers, {cut});
+}
+
+std::vector<Glm53Stage> glm53_stages(int layers, const std::vector<int>& cuts) {
+  if (cuts.empty()) throw std::invalid_argument("the stage split needs at least one cut");
+  std::vector<Glm53Stage> stages;
+  int first = 0;
+  for (int end : cuts) {
+    if (end <= first || end >= layers) throw std::runtime_error("glm53 stages: overlapping or out-of-range cut");
+    stages.push_back({int(stages.size()), first, end, first == 0, false});
+    first = end;
+  }
+  stages.push_back({int(stages.size()), first, layers, false, true});
+  return stages;
 }
 
 int glm53_stage_of(const std::string& name, const std::vector<Glm53Stage>& stages, const Glm53Config& c) {

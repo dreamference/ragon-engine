@@ -6,7 +6,9 @@
 // process that goes. Host-only.
 #pragma once
 
+#include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdio>
@@ -31,8 +33,8 @@ inline constexpr const char* kMeminfo = "/proc/meminfo";
 // unreadable MemAvailable (-1) refuses too: the stages run on Linux only, where it always reads.
 inline std::string refuse_load(long avail_mb, size_t planned, long reserve_mb = kStartReserveMb) {
   // Whole MiB rounded up without adding to `planned`: planned + 1 MiB - 1 wraps to 0 in size_t's last MiB.
-  const long need_mb = static_cast<long>((planned >> 20) + ((planned & ((size_t(1) << 20) - 1)) != 0));
-  if (avail_mb >= 0 && avail_mb - need_mb >= reserve_mb) return "";
+  const int64_t need_mb = int64_t(planned >> 20) + ((planned & ((size_t(1) << 20) - 1)) != 0);
+  if (avail_mb >= 0 && int64_t(avail_mb) - need_mb >= reserve_mb) return "";
   std::ostringstream o;
   if (avail_mb < 0) {
     o << "cannot read MemAvailable; the stage does not load without it";
@@ -44,6 +46,29 @@ inline std::string refuse_load(long avail_mb, size_t planned, long reserve_mb = 
   return o.str();
 }
 
+// A dedicated Windows adapter has three independent limits. Device free is the
+// adapter-wide dedicated counter; shared system memory cannot stand in for it.
+struct StageMemory {
+  long host_mb;
+  long dedicated_mb = -1;
+  long commit_mb = -1;
+  bool dedicated = false;
+  std::string refusal(size_t planned) const {
+    if (!dedicated) return refuse_load(host_mb, planned);
+    if (host_mb < kStartReserveMb) return "host physical memory is below the stage reserve";
+    if (dedicated_mb < 0) return "cannot read dedicated device memory";
+    if (commit_mb < 0) return "cannot read system commit headroom";
+    if (const auto why = refuse_load(dedicated_mb, planned, 12288); !why.empty())
+      return "dedicated device memory: " + why;
+    if (const auto why = refuse_load(commit_mb, planned); !why.empty())
+      return "system commit headroom: " + why;
+    return {};
+  }
+  long available_mb() const {
+    return dedicated ? std::min({host_mb, dedicated_mb, commit_mb}) : host_mb;
+  }
+};
+
 // Reads MemAvailable from `path` every `period` on a thread of its own, from construction to destruction, and calls
 // `on_low(avail_mb)` once when a reading is below `floor_mb`; then it stops reading. An unreadable reading is skipped
 // (refuse_load judged readability before the load). The default on_low exits the process: exit_low.
@@ -53,7 +78,11 @@ class MemoryWatchdog {
 
   explicit MemoryWatchdog(std::string path = kMeminfo, long floor_mb = kFloorMb,
                           std::chrono::milliseconds period = std::chrono::milliseconds(100), OnLow on_low = exit_low)
-      : path_(std::move(path)), floor_mb_(floor_mb), period_(period), on_low_(std::move(on_low)) {
+      : MemoryWatchdog([path = std::move(path)] { return mem_available_mb(path); }, floor_mb, period, std::move(on_low)) {}
+
+  explicit MemoryWatchdog(std::function<long()> available, long floor_mb = kFloorMb,
+                          std::chrono::milliseconds period = std::chrono::milliseconds(100), OnLow on_low = exit_low)
+      : available_(std::move(available)), floor_mb_(floor_mb), period_(period), on_low_(std::move(on_low)) {
     thread_ = std::thread([this] { run(); });
   }
   ~MemoryWatchdog() {
@@ -82,7 +111,7 @@ class MemoryWatchdog {
   void run() {
     std::unique_lock<std::mutex> l(m_);
     while (!stop_) {
-      const long avail = mem_available_mb(path_);
+      const long avail = available_();
       if (avail >= 0 && avail < floor_mb_) {
         l.unlock();
         on_low_(avail);
@@ -92,7 +121,7 @@ class MemoryWatchdog {
     }
   }
 
-  std::string path_;
+  std::function<long()> available_;
   long floor_mb_;
   std::chrono::milliseconds period_;
   OnLow on_low_;

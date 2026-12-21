@@ -21,10 +21,9 @@ elseif(RAGON_BACKEND STREQUAL "hip")
   endif()
   enable_language(HIP)
 elseif(RAGON_BACKEND STREQUAL "metal")
-  # The Mac node (BACKEND §8, METAL spec): its own targets, none of the CUDA ones below.
   include(src/backend/metal/metal.cmake)
-  # Structured output on Metal: the same grammar library as CUDA and HIP; it must come before return().
-  include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/grammar.cmake)
+  include(cmake/grammar.cmake)
+  include(cmake/advisor.cmake)
   return()
 else()
   message(FATAL_ERROR "RAGON_BACKEND=${RAGON_BACKEND}: unknown backend (cuda, hip or metal)")
@@ -62,9 +61,8 @@ if(RAGON_SANITIZE)
   add_link_options(-fsanitize=address,undefined)
 endif()
 
-# The prefix KV store's tree (host only): the node engine's (ragon_core) and the advisor pair's context reuse.
-add_library(ragon_prefix_kv STATIC src/core/prefix_kv.cpp)
-target_include_directories(ragon_prefix_kv PUBLIC src)
+# The prefix KV store and the host-only advisor runtime are shared by all backends.
+include(cmake/advisor.cmake)
 
 # The HIP build (BACKEND §7): the kernels ported so far, compiled as HIP from the CUDA sources, and their tests. The
 # rest of the engine (and its host dependencies) joins as its kernels do.
@@ -252,27 +250,6 @@ target_include_directories(ragon-glm53-config-tests PRIVATE src)
 target_link_libraries(ragon-glm53-config-tests PRIVATE nlohmann_json::nlohmann_json)
 add_test(NAME glm53_config COMMAND ragon-glm53-config-tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53)
 
-# The advisor engine's stage link (docs/stage-link.md): host only, always encrypted, so built where OpenSSL 3 is found.
-find_package(OpenSSL 3)
-if(OpenSSL_FOUND)
-  add_library(ragon_link STATIC src/link/frame.cpp src/link/secure.cpp src/link/link.cpp src/link/standin.cpp
-                            src/link/check.cpp)
-  target_include_directories(ragon_link PUBLIC src)
-  target_link_libraries(ragon_link PUBLIC OpenSSL::SSL OpenSSL::Crypto nlohmann_json::nlohmann_json Threads::Threads)
-  add_executable(ragon-link-tests tests/link_tests.cpp)
-  target_link_libraries(ragon-link-tests PRIVATE ragon_link)
-  add_test(NAME link COMMAND ragon-link-tests)
-  add_executable(ragon-link-probe tools/ragon_link_probe.cpp)
-  target_link_libraries(ragon-link-probe PRIVATE ragon_link)
-  # The advisor pair over the link: the greedy loop and the stage server (host only; the model is behind StageModel).
-  add_library(ragon_pair STATIC src/advisor/pair.cpp src/advisor/pair_run.cpp src/advisor/reuse.cpp)
-  target_link_libraries(ragon_pair PUBLIC ragon_link ragon_prefix_kv)
-  add_executable(ragon-pair-tests tests/pair_tests.cpp)
-  target_link_libraries(ragon-pair-tests PRIVATE ragon_pair)
-  add_test(NAME advisor_pair COMMAND ragon-pair-tests)
-else()
-  message(WARNING "OpenSSL 3 not found: the advisor stage link (ragon_link, ragon-link-probe) is not built")
-endif()
 add_executable(ragon-mini-http-tests tests/mini_http_tests.cpp src/serve/mini_http.cpp)
 target_include_directories(ragon-mini-http-tests PRIVATE src)
 target_link_libraries(ragon-mini-http-tests PRIVATE Threads::Threads)
@@ -437,7 +414,7 @@ target_include_directories(ragon-glm53-two-stage-check PRIVATE tests)
 target_link_libraries(ragon-glm53-two-stage-check PRIVATE ragon_core)
 # Milestone 1 of the advisor: GLM-5.3-Flash over two stage processes joined by the link, greedy text.
 if(TARGET ragon_pair)
-  add_executable(ragon-glm53-pair tools/ragon_glm53_pair.cpp src/advisor/glm53_stage.cu)
+  add_executable(ragon-glm53-pair tools/ragon_glm53_pair.cpp src/advisor/glm53_stage.cu src/serve/host_memory.cpp)
   target_link_libraries(ragon-glm53-pair PRIVATE ragon_pair ragon_core ragon_tokenizer)
   # Context reuse on the real kernels: resumed against uncached on the synthetic checkpoint (needs it; not a ctest).
   add_executable(ragon-glm53-reuse-check tests/glm53_reuse_check.cu src/advisor/glm53_stage.cu)

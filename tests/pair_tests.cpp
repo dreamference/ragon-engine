@@ -20,7 +20,11 @@
 #include <thread>
 #include <vector>
 
+#ifdef _WIN32
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
 
 #include <nlohmann/json.hpp>
 
@@ -69,8 +73,9 @@ uint64_t g_context = 1 << 20;
 // (a stage that skipped a layer must change the tokens).
 class Standin final : public StageModel {
  public:
-  Standin(uint32_t first, uint32_t last, uint32_t max_rows, bool skip_first = false, std::chrono::microseconds per_run = {})
-      : first_(first), last_(last), max_rows_(max_rows), skip_first_(skip_first), per_run_(per_run),
+  Standin(uint32_t first, uint32_t last, uint32_t max_rows, bool skip_first = false, std::chrono::microseconds per_run = {},
+          uint32_t stages = 2)
+      : stages_(stages), first_(first), last_(last), max_rows_(max_rows), skip_first_(skip_first), per_run_(per_run),
         rows_(size_t(max_rows) * kModel.floats()), kv_sensitive_(g_kv_sensitive), kv_bytes_(g_kv_bytes),
         context_(g_context) {}
   // Faults: the n-th next cache or state store throws (0: the next one); a restore flips the cache value of one
@@ -80,7 +85,7 @@ class Standin final : public StageModel {
   uint32_t row_bytes() const override { return kModel.row_bytes; }
   uint32_t max_rows() const override { return max_rows_; }
   bool has_embed() const override { return first_ == 0; }
-  bool has_head() const override { return last_ + 1 == kModel.stages; }
+  bool has_head() const override { return last_ + 1 == stages_; }
   void open(uint32_t s) override {
     hist_[s] = std::vector<History>(last_ - first_ + 1);
     open_ = int(hist_.size());
@@ -92,7 +97,9 @@ class Standin final : public StageModel {
   int open_count() const { return open_; }  // readable from another thread
   bool knows(uint32_t s) const override { return hist_.count(s) != 0; }
   uint64_t position(uint32_t s) const override { return hist_.at(s)[0].end(); }
+  std::function<void()> before_tokens;
   void run_tokens(uint32_t s, const uint32_t* tokens, uint32_t n) override {
+    if (before_tokens) before_tokens();
     for (uint32_t i = 0; i < n; ++i) kModel.embed(tokens[i], rows_.data() + size_t(i) * kModel.floats());
     apply(s, n);
   }
@@ -183,7 +190,7 @@ class Standin final : public StageModel {
     rows_run_ += n;
     if (per_run_.count()) std::this_thread::sleep_for(per_run_);
   }
-  uint32_t first_, last_, max_rows_;
+  uint32_t stages_, first_, last_, max_rows_;
   bool skip_first_;
   std::chrono::microseconds per_run_;
   std::vector<float> rows_;
@@ -253,6 +260,116 @@ GenerateConfig gen(uint32_t max_new, std::vector<uint32_t> stop = {}) {
   g.chunk_deadline = Ms(5000);
   g.decode_deadline = Ms(5000);
   return g;
+}
+
+// A chain of real StageServers and pinned loopback links around deterministic CPU stage models.
+struct ChainStage {
+  Standin model;
+  std::unique_ptr<Link> incoming, outgoing;
+  std::unique_ptr<StageServer> server;
+  std::thread thread;
+  ChainStage(uint32_t index, uint32_t count) : model(index, index, 3, false, {}, count) {}
+  ~ChainStage() {
+    if (server) server->stop();
+    if (thread.joinable()) thread.join();
+  }
+};
+
+struct Chain {
+  std::vector<std::unique_ptr<ChainStage>> nodes;
+  Chain(uint32_t count, uint32_t refuse_at = 0) : nodes(count) {
+    std::vector<OwnKey> keys(count);
+    for (auto& k : keys) k = key();
+    for (uint32_t n = count; n-- > 0;) {
+      auto& node = nodes[n] = std::make_unique<ChainStage>(n, count);
+      if (n + 1 < count) {
+        auto cfg = config(n, false, keys[n], keys[n+1], nodes[n+1]->incoming->port());
+        cfg.me.stages = count;
+        node->outgoing = std::make_unique<Link>(cfg);
+        if (!node->outgoing->wait_up(Ms(3000))) throw std::runtime_error("test stage did not connect");
+      }
+      if (n > 0) {
+        auto cfg = config(n, true, keys[n], keys[n-1], 0);
+        cfg.me.stages = count;
+        node->incoming = std::make_unique<Link>(cfg);
+        node->server = std::make_unique<StageServer>(node->model, *node->incoming, n == refuse_at ? 0 : 1,
+                                                     nullptr, node->outgoing.get());
+        node->thread = std::thread([server = node->server.get()] { server->run(); });
+      }
+    }
+  }
+
+  Answer generate(const std::vector<uint32_t>& p, uint32_t tokens) {
+    Driver d(nodes[0]->model, nodes[0]->outgoing.get());
+    auto g = gen(tokens);
+    g.confirm_admission = true;
+    return d.generate(p, g);
+  }
+  bool released() const {
+    const auto end = std::chrono::steady_clock::now() + Ms(1500);
+    do {
+      if (std::all_of(nodes.begin(), nodes.end(), [](const auto& n) { return !n || !n->model.open_count(); }))
+        return true;
+      std::this_thread::sleep_for(Ms(5));
+    } while (std::chrono::steady_clock::now() < end);
+    return false;
+  }
+};
+
+void test_chain_order() {
+  const auto p = prompt_of(11, 2);
+  for (uint32_t count : {2u, 4u}) {
+    Chain chain(count);
+    Standin whole(0, count-1, 3, false, {}, count);
+    Driver oracle(whole, nullptr);
+    const auto a = chain.generate(p, 14), b = oracle.generate(p, gen(14));
+    const auto expected = standin::reference({kModel.row_bytes, count, kModel.vocab}, p, 14);
+    expect(a.end == Answer::End::kMaxNew && a.tokens == expected && a.picks.size() == b.picks.size() &&
+           std::equal(a.picks.begin(), a.picks.end(), b.picks.begin(),
+                      [](const Pick& x, const Pick& y) { return x.digest == y.digest; }),
+           std::to_string(count) + " stages: ordered prefill and decode equal the whole model");
+    expect(chain.released(), "CLOSE frees every hop");
+  }
+}
+
+void test_chain_refuse() {
+  for (uint32_t refused : {1u, 2u, 3u}) {
+    Chain chain(4, refused);
+    const auto a = chain.generate(prompt_of(5, 1), 2);
+    expect(a.end == Answer::End::kFailed && a.code == Code::kOom && a.tokens.empty() &&
+           a.why.find("stage " + std::to_string(refused)) != std::string::npos &&
+           std::all_of(chain.nodes.begin(), chain.nodes.end(), [](const auto& n) { return n->model.rows_run() == 0; }),
+           "stage " + std::to_string(refused) + " refuses before any prompt rows run");
+    expect(chain.released(), "admission refusal rolls back previously opened stages");
+  }
+}
+
+void test_chain_loss() {
+  Chain chain(4);
+  const auto p = prompt_of(3, 5);
+  chain.nodes[0]->model.before_tokens = [&] {
+    if (chain.nodes[0]->model.rows_run() == p.size()) chain.nodes[2].reset();
+  };
+  const auto start = std::chrono::steady_clock::now();
+  const auto a = chain.generate(p, 4);
+  expect(a.end == Answer::End::kFailed && a.code == Code::kPeerLost && a.tokens.size() == 1 && a.why.find("stage 2") != std::string::npos &&
+         std::chrono::steady_clock::now() - start < Ms(2500),
+         "loss of the second intermediate reaches the live driver before its five-second deadline");
+  expect(chain.released(), "loss frees surviving stages");
+}
+
+void test_dedicated_admission() {
+  const size_t plan = size_t(84) << 30;
+  StageMemory budget{20000, 96*1024, 100*1024, true};
+  expect(budget.refusal(plan).empty(), "a plan leaving the device reserve fits");
+  --budget.dedicated_mb;
+  expect(!budget.refusal(plan).empty(), "one MiB below the dedicated reserve refuses despite free host RAM");
+  ++budget.dedicated_mb;
+  budget.commit_mb = 100;
+  expect(!budget.refusal(plan).empty() && budget.available_mb() == 100, "commit headroom limits load and watchdog");
+  budget.commit_mb = 100*1024;
+  budget.host_mb = -1;
+  expect(!budget.refusal(plan).empty() && budget.available_mb() == -1, "an unreadable host counter refuses admission");
 }
 
 // One process with both stages: the reference's tokens, whatever the chunking.
@@ -564,7 +681,12 @@ void test_run_record() {
          "run record: another render of the same prompt is refused");
 
   namespace fs = std::filesystem;
-  const fs::path dir = fs::temp_directory_path() / ("pair-tests-ckpt-" + std::to_string(::getpid()));
+#ifdef _WIN32
+  const auto pid = _getpid();
+#else
+  const auto pid = getpid();
+#endif
+  const fs::path dir = fs::temp_directory_path() / ("pair-tests-ckpt-" + std::to_string(pid));
   fs::create_directories(dir);
   auto write = [&](const fs::path& f, const std::string& text) { std::ofstream(f, std::ios::binary) << text; };
   write(dir / "config.json", "{\"num_hidden_layers\": 46}");
@@ -1309,7 +1431,9 @@ int main(int argc, char** argv) {
   struct Case {
     const char* name;
     void (*fn)();
-  } cases[] = {{"payload", test_picks_payload}, {"single", test_single},   {"pair", test_pair},
+  } cases[] = {{"chain-order", test_chain_order}, {"chain-refuse", test_chain_refuse},
+               {"chain-loss", test_chain_loss}, {"dedicated-admission", test_dedicated_admission},
+               {"payload", test_picks_payload}, {"single", test_single},   {"pair", test_pair},
                {"wrong", test_wrong},           {"kill", test_kill},       {"pick", test_pick},
                {"run", test_run_record},        {"cap", test_session_cap}, {"release", test_release},
                {"forced", test_forced},         {"forced-jobs", test_forced_jobs},

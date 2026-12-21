@@ -75,6 +75,22 @@ int main(int argc, char** argv) {
     expect(throws(j.dump()), "a missing field is refused");
   }
 
+  const auto chain = ragon::glm53_stages(c.layers, {8, 21, 33});
+  expect(chain.size() == 4 && chain[0].embed && !chain[0].head && chain[3].head && !chain[3].embed &&
+         chain[1].layer_begin == 8 && chain[1].layer_end == 21 && chain[2].layer_begin == 21 &&
+         chain[2].layer_end == 33 && chain[3].layer_end == c.layers &&
+         ragon::glm53_stage_of("model.language_model.layers.21.mlp.gate.weight", chain, c) == 2,
+         "four contiguous stages give the boundary layer to its next stage");
+  for (const std::vector<int>& cuts : std::vector<std::vector<int>>{{}, {0}, {8, 8}, {8, 5}, {8, c.layers}}) {
+    bool refused = false;
+    try {
+      ragon::glm53_stages(c.layers, cuts);
+    } catch (const std::exception&) {
+      refused = true;
+    }
+    expect(refused, "an empty, overlapping or out-of-range split is refused");
+  }
+
   // The split at 24: every checkpoint tensor's bytes land on the stage the manifest's (independent) Python split
   // puts them, so the C++ loader and the shard planner agree on what each box reads.
   const auto stages = ragon::glm53_stages(c, 24);

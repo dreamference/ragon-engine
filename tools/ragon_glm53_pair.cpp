@@ -38,6 +38,11 @@
 //   ragon-glm53-pair --check-render --prompts FILE --tokenizer FILE [--efforts E]   checks the renders only (no model)
 #include <algorithm>
 #include <chrono>
+#include <charconv>
+#include <cstdlib>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 #include <cstdio>
 #include <fstream>
 #include <map>
@@ -57,6 +62,7 @@
 #include "advisor/reuse.hpp"
 #include "link/link.hpp"
 #include "link/secure.hpp"
+#include "serve/host_memory.hpp"
 #include "tokenizer/chat_template.hpp"
 #include "tokenizer/tokenizer.hpp"
 
@@ -160,25 +166,76 @@ std::unique_ptr<ragon::advisor::PrefixReuse> reuse_for(const std::map<std::strin
   return r;
 }
 
+ragon::advisor::StageMemory stage_memory() {
+#ifdef _WIN32
+  MEMORYSTATUSEX status{};
+  status.dwLength = sizeof(status);
+  if (!GlobalMemoryStatusEx(&status)) return {-1, -1, -1, true};
+  return {long(status.ullAvailPhys >> 20), Glm53StageModel::dedicated_available_mb(),
+          long(status.ullAvailPageFile >> 20), true};
+#else
+  return {ragon::serve::host_available_mb()};
+#endif
+}
+
+// The driver records the running image and peers compare the same digest at HELLO.
+std::filesystem::path image_path() {
+#ifdef _WIN32
+  std::vector<wchar_t> path(32768);
+  DWORD n = GetModuleFileNameW(nullptr, path.data(), DWORD(path.size()));
+  if (!n || n >= path.size()) throw std::runtime_error("cannot locate the engine image");
+  return std::wstring(path.data(), n);
+#elif defined(__APPLE__)
+  uint32_t n = 0;
+  _NSGetExecutablePath(nullptr, &n);
+  std::vector<char> path(n);
+  if (_NSGetExecutablePath(path.data(), &n) != 0) throw std::runtime_error("cannot locate the engine image");
+  return path.data();
+#else
+  return "/proc/self/exe";
+#endif
+}
+
+std::vector<int> stage_cuts(const std::string& value) {
+  std::vector<int> cuts;
+  size_t at = 0;
+  for (;;) {
+    size_t comma = value.find(',', at);
+    const char* end = value.data() + (comma == std::string::npos ? value.size() : comma);
+    int cut = 0;
+    auto parsed = std::from_chars(value.data() + at, end, cut);
+    if (parsed.ec != std::errc{} || parsed.ptr != end) throw std::invalid_argument("invalid stage cuts");
+    cuts.push_back(cut);
+    if (comma == std::string::npos) return cuts;
+    at = comma + 1;
+  }
+}
+
 link::LinkConfig link_config(const std::map<std::string, std::string>& a, const Glm53StageModel& st, int cut,
-                             uint32_t stage) {
+                             uint32_t stage, bool next_peer = false) {
   if (!a.count("--link-key") || !a.count("--link-peers")) usage();
   link::LinkConfig c;
   c.key = link::load_own_key(a.at("--link-key"));
-  c.pinned = link::load_pinned_keys(a.at("--link-peers"));
+  c.pinned = link::load_pinned_keys(a.at(next_peer ? "--next-link-peers" : "--link-peers"));
   // Both stages must run the same binary on the same checkpoint split at the same layer: HELLO refuses anything else.
-  c.me.build = "ragon-glm53-pair " + ragon::advisor::file_sha256("/proc/self/exe").substr(0, 16);
-  c.me.manifest = "glm53 ckpt " + ragon::advisor::checkpoint_identity(a.at("--ckpt")).dump() + " cut " +
-                  std::to_string(cut) + " of " + std::to_string(st.layers());
-  // Reuse changes the OPEN's exchange (pair.hpp), so both stages must agree on it.
-  // A stored point is only right for runs with its chunk history, so the chunk is named too.
+  c.me.build = "ragon-glm53-pair " + ragon::advisor::file_sha256(image_path()).substr(0, 16);
+  const bool shared = a.count("--stage-cuts") != 0;
+  std::string split = " cut " + std::to_string(cut);
+  if (shared) {
+    const auto cuts = stage_cuts(a.at("--stage-cuts"));
+    split = " stage cuts " + nlohmann::json(cuts).dump();
+    c.me.stages = uint32_t(cuts.size() + 1);
+  }
+  c.me.manifest = "glm53 ckpt " + ragon::advisor::checkpoint_identity(a.at("--ckpt")).dump() +
+                  split + " of " + std::to_string(st.layers());
+  // Shared stages must agree on chunk size before the driver pipelines prefill.
+  if (shared) c.me.manifest += " chunk " + std::to_string(st.max_rows());
   if (reuse_bytes(a) > 0) {
     c.me.manifest += " reuse " + std::to_string(ragon::advisor::PrefixReuse::kStride) + " chunk " +
                      std::to_string(st.max_rows());
   }
   c.me.row_bytes = st.row_bytes();
   c.me.stage = stage;
-  c.me.stages = 2;
   return c;
 }
 
@@ -256,9 +313,10 @@ Plan plan_for(const std::map<std::string, std::string>& a, int last, int max_chu
     if (!force) throw std::runtime_error("cannot read " + a.at("--force"));
     p.jobs = ragon::advisor::forced_jobs(p.jobs, force);
   }
-  p.run["build"] = ragon::advisor::file_sha256("/proc/self/exe");
+  p.run["build"] = ragon::advisor::file_sha256(image_path());
   p.run["ckpt"] = ragon::advisor::checkpoint_identity(a.at("--ckpt"));
   p.run["cut"] = last + 1;
+  if (a.count("--stage-cuts")) p.run["stage_cuts"] = stage_cuts(a.at("--stage-cuts"));
   p.run["layers"] = config_layers(a.at("--ckpt"));
   p.run["stop"] = stop_set(a.at("--ckpt"));
   p.run["max_chunk"] = max_chunk;
@@ -280,15 +338,22 @@ Plan plan_for(const std::map<std::string, std::string>& a, int last, int max_chu
   return p;
 }
 
-int serve(const std::map<std::string, std::string>& a, Glm53StageModel& st, int first) {
-  if (!a.count("--listen") || st.has_embed() || !st.has_head()) usage();
-  link::LinkConfig c = link_config(a, st, first, 1);
+int serve(const std::map<std::string, std::string>& a, Glm53StageModel& st, int first, int stage, int sessions) {
+  if (!a.count("--listen") || st.has_embed()) usage();
+  link::LinkConfig c = link_config(a, st, first, stage);
+  std::unique_ptr<link::Link> next;
+  if (!st.has_head()) {
+    if (!a.count("--stage-cuts") || !a.count("--peer") || !a.count("--next-link-peers")) usage();
+    auto d = link_config(a, st, first, stage, true);
+    host_port(a.at("--peer"), &d.host, &d.port);
+    next = std::make_unique<link::Link>(d);
+  }
   c.listen = true;
   host_port(a.at("--listen"), &c.host, &c.port);
   link::Link l(c);
-  std::fprintf(stderr, "stage 1 listening on port %u\n", unsigned(l.port()));
+  std::fprintf(stderr, "stage %d listening on port %u\n", stage, unsigned(l.port()));
   const auto reuse = reuse_for(a, st);
-  StageServer server(st, l, StageServer::kMaxSessions, reuse.get());
+  StageServer server(st, l, sessions, reuse.get(), next.get());
   server.run();
   return 0;
 }
@@ -309,6 +374,7 @@ int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, int 
   const auto reuse = reuse_for(a, st);
   Driver d(st, l.get(), reuse.get());
   GenerateConfig g;
+  g.confirm_admission = a.count("--stage-cuts") != 0;
   g.stop = plan.run.at("stop").get<std::vector<uint32_t>>();
   std::fprintf(stderr, "stop set:");
   for (uint32_t s : g.stop) std::fprintf(stderr, " %u", s);
@@ -393,6 +459,22 @@ int main(int argc, char** argv) {
     layer_range(a.at("--layers"), &first, &last);
     const int stage = std::stoi(a.at("--stage"));
     if ((stage == 0) != (first == 0)) throw std::invalid_argument("stage 0 starts at layer 0, stage 1 after it");
+    if (a.count("--stage-cuts")) {
+      const char* enabled = std::getenv("RAGON_ADVISOR_WINDOWS_PAIR");
+      if (!enabled || std::string(enabled) != "1")
+        throw std::invalid_argument("stage cuts require [features] advisor_windows_pair = true");
+      const auto cuts = stage_cuts(a.at("--stage-cuts"));
+      Glm53StageModel::check_split(config_layers(a.at("--ckpt")), cuts, stage, first, last);
+      const bool has_previous = stage != 0;
+      const bool has_next = size_t(stage) < cuts.size();
+      if (!a.count("--link-key") || !a.count("--link-peers") || (has_previous && !a.count("--listen")) ||
+          (has_next && !a.count("--peer")) || (has_previous && has_next && !a.count("--next-link-peers")))
+        throw std::invalid_argument("each stage needs an endpoint and pinned peer file for each neighbor");
+      if (cuts.size() > 1 && reuse_bytes(a) != 0)
+        throw std::invalid_argument("prefix reuse requires a two-stage split");
+    } else if (stage != 0 && stage != 1) {
+      throw std::invalid_argument("the Spark pair has stages zero and one");
+    }
     const int max_chunk = a.count("--max-chunk") ? std::stoi(a.at("--max-chunk")) : 512;
     Plan plan;
     if (stage == 0) {
@@ -404,24 +486,30 @@ int main(int argc, char** argv) {
       }
     }
     const int max_context = a.count("--max-context") ? std::stoi(a.at("--max-context")) : 65536;
-    // Stage 0 holds the one conversation it drives, stage 1 the most its server holds per connection.
-    const int sessions = stage == 0 ? 1 : int(StageServer::kMaxSessions);
-    size_t planned = Glm53StageModel::plan_bytes(a.at("--ckpt"), first, last, max_chunk, max_context, sessions);
+    // The shared split budgets one full-context conversation on every box. The original
+    // pair keeps its receiving stage's four-slot plan. Admission uses this same count.
+    const int sessions = stage == 0 || a.count("--stage-cuts") ? 1 : int(StageServer::kMaxSessions);
+    size_t planned = Glm53StageModel::plan_bytes(a.at("--ckpt"), first, last, max_chunk, max_context, sessions, stage);
     if (const size_t reuse = reuse_bytes(a)) planned = ragon::advisor::plan_with_reuse(planned, reuse);
-    const std::string why = ragon::advisor::refuse_load(ragon::mem_available_mb(ragon::advisor::kMeminfo), planned);
+    const std::string why = stage_memory().refusal(planned);
     if (!why.empty()) {
       std::fprintf(stderr, "ragon-glm53-pair: refused: %s\n", why.c_str());
       return ragon::advisor::kLowMemoryExit;
     }
     std::fprintf(stderr, "stage %d: plans %.2f GiB (%d conversations)\n", stage, planned / double(1 << 30), sessions);
-    const ragon::advisor::MemoryWatchdog guard;  // from before the first weight load to the end of the run
+    const ragon::advisor::MemoryWatchdog guard([] {
+      const auto memory = stage_memory();
+      const long avail = memory.available_mb();
+      // An unknown dedicated or commit counter cannot establish headroom during loading.
+      return memory.dedicated && avail < 0 ? 0L : avail;
+    });  // from before the first weight load to the end of the run
     const auto t0 = std::chrono::steady_clock::now();
-    Glm53StageModel st(a.at("--ckpt"), first, last, max_chunk, max_context);
+    Glm53StageModel st(a.at("--ckpt"), first, last, max_chunk, max_context, stage);
     std::fprintf(stderr, "stage %d: layers %d-%d of %d%s%s loaded in %.1f s, %.2f GB per conversation\n", stage, first,
                  last, st.layers(), st.has_embed() ? ", embedding" : "", st.has_head() ? ", head" : "",
                  std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
                  st.session_bytes() / 1e9);
-    return stage == 0 ? drive(a, st, last, plan) : serve(a, st, first);
+    return stage == 0 ? drive(a, st, last, plan) : serve(a, st, first, stage, sessions);
   } catch (const std::exception& e) {
     std::fprintf(stderr, "ragon-glm53-pair: %s\n", e.what());
     return 2;

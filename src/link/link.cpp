@@ -1,16 +1,8 @@
 #include "link/link.hpp"
 
-#include <fcntl.h>
-#include <netdb.h>
-#include <netinet/in.h>
-#include <poll.h>
-#include <pthread.h>
-#include <signal.h>
-#include <sys/socket.h>
-#include <unistd.h>
 #ifdef __linux__
 #include <linux/tcp.h>
-#else
+#elif !defined(_WIN32)
 #include <netinet/tcp.h>
 #endif
 
@@ -18,7 +10,7 @@
 #include <openssl/ssl.h>
 
 #include <algorithm>
-#include <cerrno>
+#include <climits>
 #include <cstring>
 #include <random>
 #include <stdexcept>
@@ -34,33 +26,10 @@ uint64_t now_ns() {
   return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count());
 }
 
-// A write to a socket the peer closed raises SIGPIPE; the link's threads block it so the write fails with EPIPE
-// and the connection is dropped instead of the process ending.
-void block_sigpipe() {
-  sigset_t s;
-  sigemptyset(&s);
-  sigaddset(&s, SIGPIPE);
-  pthread_sigmask(SIG_BLOCK, &s, nullptr);
-}
-
-void set_timeouts(int fd, Ms t) {
-  timeval tv{};
-  tv.tv_sec = long(t.count() / 1000);
-  tv.tv_usec = long((t.count() % 1000) * 1000);
-  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-}
-
-void tune(int fd, Ms handshake) {
-  int one = 1;
-  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-  setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
-  set_timeouts(fd, handshake);
-}
-
-void set_nonblocking(int fd, bool on) {
-  int fl = fcntl(fd, F_GETFL, 0);
-  fcntl(fd, F_SETFL, on ? (fl | O_NONBLOCK) : (fl & ~O_NONBLOCK));
+void tune(net::Socket fd, Ms handshake) {
+  net::option(fd, IPPROTO_TCP, TCP_NODELAY, 1);
+  net::option(fd, SOL_SOCKET, SO_KEEPALIVE, 1);
+  net::timeouts(fd, handshake);
 }
 
 bool write_all(SSL* ssl, const uint8_t* p, size_t n) {
@@ -125,6 +94,18 @@ std::string error_text(Code code, const std::string& text) {
 
 }  // namespace
 
+void EventSignal::notify() {
+  std::lock_guard lock(mu_);
+  pending_ = true;
+  cv_.notify_one();
+}
+
+void EventSignal::wait(Ms timeout) {
+  std::unique_lock lock(mu_);
+  cv_.wait_for(lock, timeout, [&] { return pending_; });
+  pending_ = false;
+}
+
 Link::Link(LinkConfig cfg) : cfg_(std::move(cfg)) {
   if (cfg_.me.row_bytes == 0 || cfg_.fragment_bytes < cfg_.me.row_bytes) {
     throw std::invalid_argument("a fragment must hold at least one row");
@@ -134,7 +115,6 @@ Link::Link(LinkConfig cfg) : cfg_(std::move(cfg)) {
   tls_ = std::make_unique<Tls>(cfg_.key, cfg_.pinned, cfg_.listen);
   std::random_device rd;
   next_epoch_ = (rd() & 0x7fffffffu) | 1u;  // a restarted dialer never reuses its last connection's number
-  if (pipe2(wake_, O_NONBLOCK | O_CLOEXEC) != 0) throw std::runtime_error("pipe: " + std::string(strerror(errno)));
   if (cfg_.listen) {
     addrinfo hints{}, *res = nullptr;
     hints.ai_family = AF_UNSPEC;
@@ -142,24 +122,27 @@ Link::Link(LinkConfig cfg) : cfg_(std::move(cfg)) {
     hints.ai_flags = AI_PASSIVE;
     std::string port = std::to_string(cfg_.port);
     int rc = getaddrinfo(cfg_.host.empty() ? nullptr : cfg_.host.c_str(), port.c_str(), &hints, &res);
-    if (rc != 0) throw std::runtime_error("listen address: " + std::string(gai_strerror(rc)));
+    if (rc != 0) throw std::runtime_error("listen address: " + net::address_error(rc));
     std::string why = "no address";
-    for (addrinfo* a = res; a && listen_fd_ < 0; a = a->ai_next) {
-      int fd = socket(a->ai_family, a->ai_socktype | SOCK_CLOEXEC, a->ai_protocol);
-      if (fd < 0) continue;
-      int one = 1;
-      setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    for (addrinfo* a = res; a && listen_fd_ == net::invalid; a = a->ai_next) {
+      auto fd = net::open(a->ai_family, a->ai_socktype, a->ai_protocol);
+      if (fd == net::invalid) continue;
+#ifdef _WIN32
+      net::option(fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, 1);
+#else
+      net::option(fd, SOL_SOCKET, SO_REUSEADDR, 1);
+#endif
       if (bind(fd, a->ai_addr, a->ai_addrlen) == 0 && listen(fd, 8) == 0) {
         listen_fd_ = fd;
       } else {
-        why = strerror(errno);
-        close(fd);
+        why = net::message();
+        net::close(fd);
       }
     }
     freeaddrinfo(res);
-    if (listen_fd_ < 0) throw std::runtime_error("cannot listen on port " + port + ": " + why);
+    if (listen_fd_ == net::invalid) throw std::runtime_error("cannot listen on port " + port + ": " + why);
     sockaddr_storage ss{};
-    socklen_t len = sizeof(ss);
+    net::Length len = sizeof(ss);
     getsockname(listen_fd_, reinterpret_cast<sockaddr*>(&ss), &len);
     port_ = ntohs(ss.ss_family == AF_INET6 ? reinterpret_cast<sockaddr_in6*>(&ss)->sin6_port
                                            : reinterpret_cast<sockaddr_in*>(&ss)->sin_port);
@@ -183,25 +166,17 @@ void Link::stop() {
   if (io_.joinable()) io_.join();
   if (helper_.joinable()) helper_.join();
   if (incoming_) close_conn(*incoming_);
-  if (listen_fd_ >= 0) close(listen_fd_);
-  for (int fd : wake_) {
-    if (fd >= 0) close(fd);
-  }
-  listen_fd_ = wake_[0] = wake_[1] = -1;
+  if (listen_fd_ != net::invalid) net::close(listen_fd_);
+  listen_fd_ = net::invalid;
 }
 
-void Link::wake() {
-  if (wake_[1] >= 0) {
-    char c = 1;
-    [[maybe_unused]] ssize_t n = write(wake_[1], &c, 1);
-  }
-}
+void Link::wake() { wake_.notify(); }
 
 void Link::close_conn(Conn& c) {
   if (c.ssl) SSL_free(c.ssl);
-  if (c.fd >= 0) close(c.fd);
+  if (c.fd != net::invalid) net::close(c.fd);
   c.ssl = nullptr;
-  c.fd = -1;
+  c.fd = net::invalid;
 }
 
 uint32_t Link::epoch() const {
@@ -225,9 +200,9 @@ LinkStats Link::stats() const {
   s.frames_sent = frames_sent_;
   s.frames_received = frames_received_;
 #ifdef __linux__
-  if (conn_fd_ >= 0) {
+  if (conn_fd_ != net::invalid) {
     tcp_info ti{};
-    socklen_t len = sizeof(ti);
+    net::Length len = sizeof(ti);
     if (getsockopt(conn_fd_, IPPROTO_TCP, TCP_INFO, &ti, &len) == 0) {
       s.tcp_bytes_sent = ti.tcpi_bytes_acked;
       s.tcp_bytes_received = ti.tcpi_bytes_received;
@@ -266,6 +241,11 @@ Code Link::send(uint32_t epoch, Header h, std::vector<uint8_t> payload, Ms wait)
   return Code::kNone;
 }
 
+void Link::notify_on_event(std::shared_ptr<EventSignal> signal) {
+  std::lock_guard lock(mu_);
+  event_signal_ = std::move(signal);
+}
+
 bool Link::next(Event* e, Ms wait) {
   std::unique_lock lk(mu_);
   cv_.wait_for(lk, wait, [&] { return stopping_ || !events_.empty(); });
@@ -289,6 +269,16 @@ bool Link::next(Event* e, Ms wait) {
   return true;
 }
 
+SSL* Link::handshake(net::Socket fd, std::string* why) {
+#ifdef _WIN32
+  if (fd > static_cast<net::Socket>(INT_MAX)) {
+    *why = "socket handle exceeds the OpenSSL socket BIO range";
+    return nullptr;
+  }
+#endif
+  return tls_->handshake(static_cast<int>(fd), why);
+}
+
 std::optional<Link::Conn> Link::dial(std::string* why) {
   addrinfo hints{}, *res = nullptr;
   hints.ai_family = AF_UNSPEC;
@@ -296,40 +286,33 @@ std::optional<Link::Conn> Link::dial(std::string* why) {
   std::string port = std::to_string(cfg_.port);
   int rc = getaddrinfo(cfg_.host.c_str(), port.c_str(), &hints, &res);
   if (rc != 0) {
-    *why = "resolve " + cfg_.host + ": " + gai_strerror(rc);
+    *why = "resolve " + cfg_.host + ": " + net::address_error(rc);
     return std::nullopt;
   }
   Conn c;
   *why = "no address";
-  for (addrinfo* a = res; a && c.fd < 0; a = a->ai_next) {
-    int fd = socket(a->ai_family, a->ai_socktype | SOCK_CLOEXEC, a->ai_protocol);
-    if (fd < 0) continue;
-    set_nonblocking(fd, true);
-    int r = connect(fd, a->ai_addr, a->ai_addrlen);
-    if (r != 0 && errno == EINPROGRESS) {
-      pollfd p{fd, POLLOUT, 0};
-      r = poll(&p, 1, int(cfg_.handshake_timeout.count())) == 1 ? 0 : -1;
-      int err = 0;
-      socklen_t len = sizeof(err);
-      if (r == 0 && (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) != 0 || err != 0)) {
-        errno = err;
-        r = -1;
-      } else if (r != 0) {
-        errno = ETIMEDOUT;
-      }
+  for (addrinfo* a = res; a && c.fd == net::invalid; a = a->ai_next) {
+    auto fd = net::open(a->ai_family, a->ai_socktype, a->ai_protocol);
+    if (fd == net::invalid) continue;
+    if (!net::nonblocking(fd, true)) {
+      net::close(fd);
+      continue;
     }
-    if (r == 0) {
-      set_nonblocking(fd, false);
+    bool ok = connect(fd, a->ai_addr, a->ai_addrlen) == 0;
+    if (!ok) {
+      if (net::connecting()) ok = net::connected(fd, cfg_.handshake_timeout, why);
+      else *why = "connect: " + net::message();
+    }
+    if (ok && net::nonblocking(fd, false)) {
       c.fd = fd;
     } else {
-      *why = "connect: " + std::string(strerror(errno));
-      close(fd);
+      net::close(fd);
     }
   }
   freeaddrinfo(res);
-  if (c.fd < 0) return std::nullopt;
+  if (c.fd == net::invalid) return std::nullopt;
   tune(c.fd, cfg_.handshake_timeout);
-  c.ssl = tls_->handshake(c.fd, why);
+  c.ssl = handshake(c.fd, why);
   if (!c.ssl || !hello_exchange(c, true, why)) {
     close_conn(c);
     return std::nullopt;
@@ -439,7 +422,7 @@ bool Link::hello_exchange(Conn& c, bool dialer, std::string* why) {
 }
 
 void Link::connector_loop() {
-  block_sigpipe();
+  net::block_sigpipe();
   Ms backoff = cfg_.reconnect_min;
   std::unique_lock lk(mu_);
   while (!stopping_) {
@@ -467,21 +450,21 @@ void Link::connector_loop() {
 }
 
 void Link::acceptor_loop() {
-  block_sigpipe();
+  net::block_sigpipe();
   for (;;) {
     {
       std::lock_guard lk(mu_);
       if (stopping_) return;
     }
-    pollfd p{listen_fd_, POLLIN, 0};
-    if (poll(&p, 1, 100) != 1) continue;
-    int fd = accept4(listen_fd_, nullptr, nullptr, SOCK_CLOEXEC);
-    if (fd < 0) continue;
+    net::Poll p{listen_fd_, POLLIN, 0};
+    if (net::poll(&p, 1, 100) != 1) continue;
+    auto fd = net::accept(listen_fd_);
+    if (fd == net::invalid) continue;
     tune(fd, cfg_.handshake_timeout);
     Conn c;
     c.fd = fd;
     std::string why;
-    c.ssl = tls_->handshake(fd, &why);
+    c.ssl = handshake(fd, &why);
     if (!c.ssl || !hello_exchange(c, false, &why)) {
       close_conn(c);
       std::lock_guard lk(mu_);
@@ -510,13 +493,14 @@ void Link::drop_locked(Code code, const std::string& why) {
   e.code = code;
   e.why = why;
   epoch_ = 0;
-  conn_fd_ = -1;
+  conn_fd_ = net::invalid;
   peer_window_ = 0;
   out_.clear();  // queued messages of the dead connection's conversations are dropped with them
   credit_due_.clear();
   held_.clear();
   last_failure_ = why;
   events_.push_back(std::move(e));
+  if (event_signal_) event_signal_->notify();
   cv_.notify_all();
 }
 
@@ -526,8 +510,12 @@ void Link::drop(Code code, const std::string& why) {
 }
 
 void Link::adopt_locked(Conn c) {
-  set_nonblocking(c.fd, true);
-  set_timeouts(c.fd, Ms(0));
+  if (!net::nonblocking(c.fd, true)) {
+    close_conn(c);
+    last_failure_ = "could not set the stage socket nonblocking";
+    return;
+  }
+  net::timeouts(c.fd, Ms(0));
 #ifdef __linux__
   // The kernel takes a write only while less than one fragment waits unsent: bytes in the kernel are past the
   // scheduler, and a decode row queued now would wait behind all of them (4 MiB of socket buffer is 0.8 s on a
@@ -554,6 +542,7 @@ void Link::adopt_locked(Conn c) {
   e.epoch = c.epoch;
   e.why = fingerprint(c.peer_key);
   events_.push_back(std::move(e));
+  if (event_signal_) event_signal_->notify();
   conn_ = std::move(c);
   cv_.notify_all();
 }
@@ -684,11 +673,12 @@ void Link::handle_frame(const Header& h, const uint8_t* payload) {
   e.msg = std::move(m);
   assembling_.erase(it);
   events_.push_back(std::move(e));
+  if (event_signal_) event_signal_->notify();
   cv_.notify_all();
 }
 
 void Link::io_loop() {
-  block_sigpipe();
+  net::block_sigpipe();
   constexpr size_t kReadChunk = 256u << 10;
   for (;;) {
     {
@@ -696,18 +686,16 @@ void Link::io_loop() {
       if (stopping_) break;
       if (incoming_) {
         // The listener's peer came back on a new connection: the old one is dead even if no error showed yet.
-        if (conn_.fd >= 0) drop_locked(Code::kPeerLost, "replaced by a new connection from the peer");
+        if (conn_.fd != net::invalid) drop_locked(Code::kPeerLost, "replaced by a new connection from the peer");
         adopt_locked(std::move(*incoming_));
         incoming_.reset();
         continue;
       }
     }
-    if (conn_.fd < 0) {
-      pollfd p{wake_[0], POLLIN, 0};
-      poll(&p, 1, 200);
-      char buf[64];
-      while (read(wake_[0], buf, sizeof(buf)) > 0) {
-      }
+    if (conn_.fd == net::invalid) {
+      net::Poll p{wake_.reader(), POLLIN, 0};
+      net::poll(&p, 1, 200);
+      wake_.drain();
       continue;
     }
     bool want_out = false;
@@ -715,7 +703,7 @@ void Link::io_loop() {
     // way never starves the PONGs and credits the other way.
     constexpr size_t kTurnBytes = 4u << 20;
     size_t turn = 0;
-    while (conn_.fd >= 0 && turn < kTurnBytes) {
+    while (conn_.fd != net::invalid && turn < kTurnBytes) {
       if (roff_ == rbuf_.size()) {
         rbuf_.clear();
         roff_ = 0;
@@ -736,12 +724,12 @@ void Link::io_loop() {
         }
         drop(Code::kPeerLost, err == SSL_ERROR_ZERO_RETURN ? "the peer closed the connection"
                                                            : "connection lost: " + tls_error() + " (" +
-                                                                 std::string(strerror(errno)) + ")");
+                                                                 net::message() + ")");
         break;
       }
       last_rx_ = Clock::now();
       turn += size_t(n);
-      while (conn_.fd >= 0 && rbuf_.size() - roff_ >= kHeaderBytes) {
+      while (conn_.fd != net::invalid && rbuf_.size() - roff_ >= kHeaderBytes) {
         Header h;
         if (!decode(rbuf_.data() + roff_, &h)) {
           drop(Code::kProtocol, "bad magic");
@@ -759,7 +747,7 @@ void Link::io_loop() {
         }
         ++frames_received_;
         handle_frame(h, rbuf_.data() + roff_ + kHeaderBytes);
-        if (conn_.fd < 0) break;
+        if (conn_.fd == net::invalid) break;
         roff_ += kHeaderBytes + h.bytes;
       }
     }
@@ -767,7 +755,7 @@ void Link::io_loop() {
     // socket would take): the next turn starts at once.
     bool capped = turn >= kTurnBytes;
     turn = 0;
-    while (conn_.fd >= 0 && turn < kTurnBytes) {
+    while (conn_.fd != net::invalid && turn < kTurnBytes) {
       if (woff_ == wbuf_.size()) {
         wbuf_.clear();
         woff_ = 0;
@@ -785,10 +773,10 @@ void Link::io_loop() {
         break;
       }
       if (err == SSL_ERROR_WANT_READ) break;
-      drop(Code::kPeerLost, "connection lost on write: " + tls_error() + " (" + std::string(strerror(errno)) + ")");
+      drop(Code::kPeerLost, "connection lost on write: " + tls_error() + " (" + net::message() + ")");
     }
     capped = capped || turn >= kTurnBytes;
-    if (conn_.fd < 0) continue;
+    if (conn_.fd == net::invalid) continue;
     auto now = Clock::now();
     if (now - last_rx_ > cfg_.dead_after) {
       drop(Code::kPeerLost, "nothing received for " + std::to_string(cfg_.dead_after.count()) + " ms");
@@ -804,16 +792,14 @@ void Link::io_loop() {
     }
     auto until = std::min(next_ping_, last_rx_ + cfg_.dead_after);
     int timeout = capped ? 0 : int(std::chrono::duration_cast<Ms>(until - now).count()) + 1;
-    pollfd fds[2] = {{conn_.fd, short(POLLIN | (want_out ? POLLOUT : 0)), 0}, {wake_[0], POLLIN, 0}};
-    poll(fds, 2, timeout);
+    net::Poll fds[2] = {{conn_.fd, short(POLLIN | (want_out ? POLLOUT : 0)), 0}, {wake_.reader(), POLLIN, 0}};
+    net::poll(fds, 2, timeout);
     if (fds[1].revents) {
-      char buf[64];
-      while (read(wake_[0], buf, sizeof(buf)) > 0) {
-      }
+      wake_.drain();
     }
   }
   // Stopping: say BYE when no frame is half written, so the peer ends at once instead of after dead_after.
-  if (conn_.fd >= 0) {
+  if (conn_.fd != net::invalid) {
     if (woff_ == wbuf_.size()) {
       Header bye;
       bye.kind = Kind::Bye;

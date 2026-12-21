@@ -25,7 +25,7 @@ T* device(size_t count, const char* what) {
 
 }  // namespace
 
-Glm53StageModel::Glm53StageModel(const std::string& dir, int first, int last, int max_chunk, int max_context)
+Glm53StageModel::Glm53StageModel(const std::string& dir, int first, int last, int max_chunk, int max_context, int index)
     : max_context_(max_context) {
   const Glm53Config cfg = Glm53Config::from_file(dir + "/config.json");
   if (first < 0 || last < first || last >= cfg.layers) {
@@ -38,7 +38,7 @@ Glm53StageModel::Glm53StageModel(const std::string& dir, int first, int last, in
   }
   embed_ = first == 0;
   head_ = last == cfg.layers - 1;
-  const ragon::Glm53Stage st{embed_ ? 0 : 1, first, last + 1, embed_, head_};
+  const ragon::Glm53Stage st{index < 0 ? int(!embed_) : index, first, last + 1, embed_, head_};
   w_ = std::make_unique<Glm53Weights>(dir, cfg, st);
   m_ = std::make_unique<Glm53Model>(*w_, max_chunk, max_context);
   row_bytes_ = uint32_t(cfg.hc_mult) * cfg.hidden * 2;
@@ -50,16 +50,31 @@ Glm53StageModel::Glm53StageModel(const std::string& dir, int first, int last, in
   host_logits_.resize(head_ ? vocab_ : 0);
 }
 
+void Glm53StageModel::check_split(int layers, const std::vector<int>& cuts, int stage, int first, int last) {
+  const auto stages = glm53_stages(layers, cuts);
+  if (stage < 0 || size_t(stage) >= stages.size() || stages[stage].layer_begin != first ||
+      stages[stage].layer_end - 1 != last)
+    throw std::invalid_argument("local stage and layer range disagree with the ordered cuts");
+}
+
 size_t Glm53StageModel::plan_bytes(const std::string& dir, int first, int last, int max_chunk, int max_context,
-                                   int sessions) {
+                                   int sessions, int index) {
   const Glm53Config cfg = Glm53Config::from_file(dir + "/config.json");
-  const ragon::Glm53Stage st{first == 0 ? 0 : 1, first, last + 1, first == 0, last == cfg.layers - 1};
+  const ragon::Glm53Stage st{index < 0 ? int(first != 0) : index, first, last + 1, first == 0, last == cfg.layers - 1};
   const Glm53LoadPlan lp = Glm53Weights::plan(dir, cfg, st);
   const size_t rows = size_t(max_chunk) * cfg.hc_mult * cfg.hidden * 2 + size_t(max_chunk) * sizeof(int);
   return lp.held + lp.transient + Glm53Model::scratch_plan(cfg, st, max_chunk, max_context) +
          size_t(sessions) * Glm53Model::session_plan(cfg, st, max_context) + rows +
          (st.head ? size_t(cfg.vocab) * 4 : 0);
 }
+
+#ifdef _WIN32
+long Glm53StageModel::dedicated_available_mb() {
+  size_t free = 0, total = 0;
+  if (gpu::own_memory(&free, &total) != gpu::kSuccess || !total) return -1;
+  return static_cast<long>(free >> 20);
+}
+#endif
 
 Glm53StageModel::~Glm53StageModel() {
   for (auto& [id, s] : sessions_) m_->close_session(*s);

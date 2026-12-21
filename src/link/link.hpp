@@ -18,6 +18,7 @@
 #include <thread>
 #include <vector>
 
+#include "link/socket.hpp"
 #include "link/frame.hpp"
 #include "link/secure.hpp"
 
@@ -32,6 +33,18 @@ struct Identity {
   uint32_t row_bytes = 0;   // one hidden row (GLM-5.3-Flash: 4 x 4096 BF16 = 32,768)
   uint32_t stage = 0;
   uint32_t stages = 2;
+};
+
+// A stage with two links sleeps until either has an event. A pending notification survives
+// the interval between checking their queues and starting the wait.
+class EventSignal {
+ public:
+  void notify();
+  void wait(Ms timeout);
+ private:
+  std::mutex mu_;
+  std::condition_variable cv_;
+  bool pending_ = false;
 };
 
 struct LinkConfig {
@@ -89,6 +102,9 @@ class Link {
   Code send(uint32_t epoch, Header h, std::vector<uint8_t> payload, Ms wait);
   // The next event, waiting at most `wait`; false on timeout or when stopped.
   bool next(Event* e, Ms wait);
+  // Notify the stage's shared waiter whenever an event becomes available on this link.
+  void notify_on_event(std::shared_ptr<EventSignal> signal);
+  const Identity& identity() const { return cfg_.me; }
   uint32_t epoch() const;
   bool wait_up(Ms wait);
   LinkStats stats() const;
@@ -97,7 +113,7 @@ class Link {
 
  private:
   struct Conn {
-    int fd = -1;
+    net::Socket fd = net::invalid;
     SSL* ssl = nullptr;
     uint32_t epoch = 0;
     Identity peer;
@@ -117,6 +133,7 @@ class Link {
   void connector_loop();
   void acceptor_loop();
   void io_loop();
+  SSL* handshake(net::Socket fd, std::string* why);
   std::optional<Conn> dial(std::string* why);
   bool hello_exchange(Conn& c, bool dialer, std::string* why);
   std::string identity_mismatch(const Identity& peer, uint64_t peer_window) const;
@@ -130,21 +147,22 @@ class Link {
 
   LinkConfig cfg_;
   std::unique_ptr<Tls> tls_;
-  int listen_fd_ = -1;
+  net::Socket listen_fd_ = net::invalid;
   uint16_t port_ = 0;
-  int wake_[2] = {-1, -1};
+  net::Wake wake_;
 
   mutable std::mutex mu_;
   std::condition_variable cv_;  // send() waiters, event waiters, the connector, wait_up()
   bool stopping_ = false;
   std::optional<Conn> incoming_;  // a ready connection handed to the I/O thread
   uint32_t epoch_ = 0;
-  int conn_fd_ = -1;              // the current connection's socket, for stats()
+  net::Socket conn_fd_ = net::invalid;              // the current connection's socket, for stats()
   uint64_t peer_window_ = 0;
   std::map<uint32_t, OutSession> out_;
   std::map<uint32_t, uint64_t> credit_due_;  // payload bytes the stage took, to return to the sender
   std::map<uint32_t, uint64_t> held_;        // payload bytes received and not yet taken, per session
   std::deque<Event> events_;
+  std::shared_ptr<EventSignal> event_signal_;
   uint64_t connections_ = 0;
   std::string last_failure_;
   std::deque<double> rtt_ms_;

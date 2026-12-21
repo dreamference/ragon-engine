@@ -1,0 +1,5 @@
+/.github/apps/CODEOWNERS                @dreamference/engine
+/cmake/advisor.cmake                    @dreamference/engine
+/scripts/advisor_pair_launch.py         @dreamference/engine
+/src/link/socket.hpp                    @dreamference/engine
+/tests/tools/test_advisor_pair_launch.py @dreamference/engine

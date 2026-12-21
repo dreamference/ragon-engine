@@ -90,6 +90,7 @@ struct GenerateConfig {
   std::vector<uint32_t> forced;
   link::Ms chunk_deadline{60000};
   link::Ms decode_deadline{30000};
+  bool confirm_admission = false;  // wait for the last stage before computing the first row
 };
 
 struct Answer {
@@ -126,7 +127,8 @@ class Driver {
   uint32_t next_session_ = 1;
 };
 
-// The last stage of a pair: takes OPEN, ROWS, CANCEL and CLOSE from the link it listens on, runs its layers, and
+// A receiving stage takes OPEN, ROWS, CANCEL and CLOSE on its upstream link. An intermediate runs
+// its layers and forwards the new rows. Replies travel back over the same connections. The final stage
 // answers a chunk without FINAL by ACK and a FINAL chunk by TOKEN with the pick of its last row. A chunk that does
 // not start at the conversation's position, or a run that throws, ends that conversation with ERROR; a lost
 // connection drops every conversation that crossed it. The RESUME flag alone asks for reuse: an OPEN without it is
@@ -140,20 +142,30 @@ class StageServer {
   // it is answered by ERROR oom and opens nothing. Four is the pair's first several-at-once target; the loop holds
   // one at a time.
   static constexpr size_t kMaxSessions = 4;
-  StageServer(StageModel& stage, link::Link& link, size_t max_sessions = kMaxSessions, PrefixReuse* reuse = nullptr);
+  StageServer(StageModel& stage, link::Link& link, size_t max_sessions = kMaxSessions, PrefixReuse* reuse = nullptr,
+              link::Link* downstream = nullptr);
   void run();   // until stop()
   void stop();  // from another thread
   uint64_t rows_done() const { return rows_done_; }
 
  private:
   void fail(uint32_t session, uint32_t epoch, link::Code code, const std::string& why);
-  void forget(uint32_t session);  // closes it and drops its prompt
+  void downstream_event(link::Event& event);
+  void forget(uint32_t session, link::Kind end = link::Kind::Cancel);  // closes it and drops its prompt
   StageModel& stage_;
   link::Link& link_;
   size_t max_sessions_;
   PrefixReuse* reuse_;
   std::map<uint32_t, std::vector<uint32_t>> prompt_of_;  // with reuse: the open conversations' prompts
-  std::map<uint32_t, uint32_t> epoch_of_;  // open conversations and the connection they came on
+  struct Hop {
+    uint32_t epoch;       // upstream connection
+    uint32_t next_epoch;  // pinned at OPEN, never reuse a replacement connection
+    uint32_t next_id;     // upstream session numbers can repeat after reconnect
+  };
+  link::Link* downstream_;
+  std::shared_ptr<link::EventSignal> events_;
+  uint32_t next_id_ = 0;
+  std::map<uint32_t, Hop> epoch_of_;  // open conversations and the connection they came on
   std::atomic<bool> stop_{false};
   std::atomic<uint64_t> rows_done_{0};
 };

@@ -32,9 +32,9 @@ std::string sha256_hex(const std::string& s) {
   return hex(md, n);
 }
 
-std::string read_all(const std::string& path) {
+std::string read_all(const fs::path& path) {
   std::ifstream f(path, std::ios::binary);
-  if (!f) throw std::runtime_error("cannot read " + path);
+  if (!f) throw std::runtime_error("cannot read " + path.string());
   std::stringstream ss;
   ss << f.rdbuf();
   return ss.str();
@@ -51,7 +51,7 @@ std::string ids_sha256(const std::vector<uint32_t>& ids) {
   return sha256_hex(dumped + "]");
 }
 
-std::string file_sha256(const std::string& path) { return sha256_hex(read_all(path)); }
+std::string file_sha256(const fs::path& path) { return sha256_hex(read_all(path)); }
 
 std::vector<std::string> render_mismatches(const std::vector<PairJob>& jobs) {
   std::vector<std::string> bad;
@@ -69,7 +69,7 @@ nlohmann::ordered_json checkpoint_identity(const std::string& dir) {
   if (rev) std::getline(rev, revision);
   std::string acc;
   for (const char* f : {"config.json", "generation_config.json", "model.safetensors.index.json"}) {
-    if (fs::exists(base / f)) acc += std::string(f) + "\n" + read_all((base / f).string()) + "\n";
+    if (fs::exists(base / f)) acc += std::string(f) + "\n" + read_all(base / f) + "\n";
   }
   std::vector<std::pair<std::string, uintmax_t>> weights;
   for (const auto& e : fs::directory_iterator(base)) {

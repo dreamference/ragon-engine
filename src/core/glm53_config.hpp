@@ -70,6 +70,7 @@ struct Glm53Stage {
 
 // The split at `cut` (24 for the network pair: equal weight bytes within 3 %, design note section 4).
 std::vector<Glm53Stage> glm53_stages(const Glm53Config& c, int cut);
+std::vector<Glm53Stage> glm53_stages(int layers, const std::vector<int>& cuts);
 
 // The stage whose box loads tensor `name`, or -1 for tensors no stage loads (the vision tower).
 int glm53_stage_of(const std::string& name, const std::vector<Glm53Stage>& stages, const Glm53Config& c);

@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <istream>
+#include <filesystem>
 #include <map>
 #include <optional>
 #include <stdexcept>
@@ -47,7 +48,7 @@ void add_probe_fields(nlohmann::ordered_json& line, const PairJob& job, const st
 std::string ids_sha256(const std::vector<uint32_t>& ids);
 
 // sha256 (hex) of a file's bytes; throws if it cannot be read.
-std::string file_sha256(const std::string& path);
+std::string file_sha256(const std::filesystem::path& path);
 
 // "id effort" of every job whose render differs from the reference's hash (jobs without a hash are not judged).
 std::vector<std::string> render_mismatches(const std::vector<PairJob>& jobs);
