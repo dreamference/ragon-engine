@@ -365,8 +365,8 @@ void Glm53Model::draft(const gpu::bf16* hidden, const uint32_t* next, int n, int
       throw std::logic_error("glm53 model: draft at " + std::to_string(pos) + ", its cache is at " +
                              std::to_string(ses.draft_pos));
     check(gpu::memcpy_async(ses.dsa.back().tail, ses.draft_mark_tail, k::kDsaTailBytes, gpu::kD2D, s), "draft back");
+    ses.draft_mark_pos = -1;  // only a restore uses the mark up: the draft steps after it keep it
   }
-  ses.draft_mark_pos = -1;
   for (int i = 0; i < n; ++i) {  // the next tokens' embedding rows
     if (next[i] >= uint32_t(c.vocab)) throw std::invalid_argument("glm53 model: draft token past the vocabulary");
     check(gpu::memcpy_async(col_ + size_t(i) * D, d->embed + size_t(next[i]) * D, size_t(D) * 2, gpu::kD2D, s),
