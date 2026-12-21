@@ -105,9 +105,10 @@ std::vector<Pick> head_answer(StageModel& stage, uint32_t session, DraftState& s
       }
     }
   }
-  // The next batch starts at the committed position c and runs 1 + d rows: d <= max_context - c - 1 (the draft steps
-  // then stay inside the context too). At the context's end d = 0 and the answer ends as without drafts.
-  const uint64_t committed = step + read, limit = stage.max_context();
+  // The next batch starts at the committed position c and runs 1 + d rows on every stage: d <= limit - c - 1 with the
+  // smaller context of this stage and the driver's (the draft steps then stay inside it too). At its end d = 0 and the
+  // answer ends as without drafts.
+  const uint64_t committed = step + read, limit = std::min(stage.max_context(), st.context);
   const uint64_t room = limit > committed ? limit - committed - 1 : 0;
   drafts->resize(final ? uint32_t(std::min<uint64_t>(st.k, room)) : 0);
   stage.draft(session, read, next.data(), uint32_t(drafts->size()), drafts->data());
@@ -115,10 +116,11 @@ std::vector<Pick> head_answer(StageModel& stage, uint32_t session, DraftState& s
   return picks;
 }
 
-std::vector<uint8_t> open_payload(const std::vector<uint32_t>& prompt, uint32_t draft) {
+std::vector<uint8_t> open_payload(const std::vector<uint32_t>& prompt, uint32_t draft, uint64_t context) {
   std::string json = "{\"prompt_tokens\":" + std::to_string(prompt.size());
   if (draft == 0) json += "}";
-  else json += ",\"draft\":" + std::to_string(draft) + "}\n";
+  else json += ",\"draft\":" + std::to_string(draft) + ",\"context\":" +
+               std::to_string(std::min<uint64_t>(context, 999999999)) + "}\n";
   std::vector<uint8_t> p(json.begin(), json.end());
   if (draft == 0) return p;
   const size_t at = p.size();
@@ -127,32 +129,161 @@ std::vector<uint8_t> open_payload(const std::vector<uint32_t>& prompt, uint32_t 
   return p;
 }
 
-bool parse_open(const std::vector<uint8_t>& payload, DraftState* st) {
-  *st = DraftState{};
-  const std::string text(payload.begin(), std::find(payload.begin(), payload.end(), uint8_t('\n')));
-  // A field: absent (false in *present), or 1 to 9 digits ended by ',' or '}'; anything else is refused.
-  auto field = [&](const char* name, uint64_t* v, bool* present) {
-    const std::string key = std::string("\"") + name + "\":";
-    const size_t at = text.find(key);
-    *present = at != std::string::npos;
-    if (!*present) return true;
-    size_t i = at + key.size(), digits = 0;
-    for (*v = 0; i < text.size() && text[i] >= '0' && text[i] <= '9' && digits < 10; ++i, ++digits) {
-      *v = *v * 10 + uint64_t(text[i] - '0');
+namespace {
+
+// OPEN's JSON object, read in place by JSON's grammar: the three draft fields at the top level, every other value
+// skipped. Nesting deeper than 32 is refused: an OPEN header never nests, and the recursion stays bounded.
+class OpenHeader {
+ public:
+  explicit OpenHeader(const std::vector<uint8_t>& p) : p_(p) {}
+  // Reads the object; *end is the offset after its '}'.
+  bool read(size_t* end) {
+    ws();
+    if (!eat('{')) return false;
+    ws();
+    if (!eat('}')) {
+      do {
+        ws();
+        std::string key;
+        if (!string(&key)) return false;
+        ws();
+        if (!eat(':')) return false;
+        ws();
+        Field* f = key == "prompt_tokens" ? &n : key == "draft" ? &k : key == "context" ? &c : nullptr;
+        if (f ? (f->present || !integer(&f->v)) : !value(1)) return false;
+        if (f) f->present = true;
+        ws();
+      } while (eat(','));
+      if (!eat('}')) return false;
     }
-    return digits >= 1 && digits <= 9 && i < text.size() && (text[i] == ',' || text[i] == '}');
-  };
-  uint64_t n = 0, k = 0;
-  bool has_k = false, has_n = false;
-  if (!field("draft", &k, &has_k)) return false;
-  if (!has_k || k == 0) return true;  // no drafts: the rest of the payload is not read
-  if (!field("prompt_tokens", &n, &has_n) || !has_n || k > 64 || text.size() >= payload.size() ||
-      payload.size() - text.size() - 1 != n * 4) {
+    *end = i_;
+    return true;
+  }
+  struct Field {
+    bool present = false;
+    uint64_t v = 0;
+  } n, k, c;
+
+ private:
+  bool more() const { return i_ < p_.size(); }
+  bool eat(char ch) {
+    if (!more() || p_[i_] != uint8_t(ch)) return false;
+    ++i_;
+    return true;
+  }
+  void ws() {
+    while (more() && (p_[i_] == ' ' || p_[i_] == '\t' || p_[i_] == '\n' || p_[i_] == '\r')) ++i_;
+  }
+  bool digit() const { return more() && p_[i_] >= '0' && p_[i_] <= '9'; }
+  // A draft field: 0, or 1 to 9 digits without a leading zero; no sign, fraction or exponent.
+  bool integer(uint64_t* v) {
+    size_t digits = 0;
+    for (*v = 0; digit(); ++i_, ++digits) *v = *v * 10 + uint64_t(p_[i_] - '0');
+    return digits >= 1 && digits <= 9 && !(digits > 1 && p_[i_ - digits] == '0');  // a '.' or 'e' after: no ',' or '}'
+  }
+  // A string; *out (when given) gets it with its escapes resolved, a \\u escape above 0x7f as 0x01 (no key has one).
+  bool string(std::string* out) {
+    if (!eat('"')) return false;
+    while (more()) {
+      const uint8_t ch = p_[i_++];
+      if (ch == '"') return true;
+      if (ch < 0x20) return false;
+      if (ch != '\\') {
+        if (out) out->push_back(char(ch));
+        continue;
+      }
+      if (!more()) return false;
+      const uint8_t e = p_[i_++];
+      static const char kFrom[] = "\"\\/bfnrt", kTo[] = "\"\\/\b\f\n\r\t";
+      if (const char* at = e ? std::strchr(kFrom, e) : nullptr) {
+        if (out) out->push_back(kTo[at - kFrom]);
+        continue;
+      }
+      if (e != 'u' || i_ + 4 > p_.size()) return false;
+      uint32_t u = 0;
+      for (int j = 0; j < 4; ++j, ++i_) {
+        const uint8_t h = p_[i_];
+        const int d = h >= '0' && h <= '9' ? h - '0' : h >= 'a' && h <= 'f' ? h - 'a' + 10
+                      : h >= 'A' && h <= 'F' ? h - 'A' + 10 : -1;
+        if (d < 0) return false;
+        u = u * 16 + uint32_t(d);
+      }
+      if (out) out->push_back(u < 0x80 ? char(u) : '\x01');
+    }
     return false;
   }
-  st->k = uint32_t(k);
+  bool number() {
+    eat('-');
+    if (!digit()) return false;
+    if (!eat('0')) while (digit()) ++i_;
+    if (eat('.')) {
+      if (!digit()) return false;
+      while (digit()) ++i_;
+    }
+    if (more() && (p_[i_] == 'e' || p_[i_] == 'E')) {
+      ++i_;
+      if (!eat('+')) eat('-');
+      if (!digit()) return false;
+      while (digit()) ++i_;
+    }
+    return true;
+  }
+  bool literal(const char* w) {
+    const size_t n = std::strlen(w);
+    if (i_ + n > p_.size() || std::memcmp(p_.data() + i_, w, n) != 0) return false;
+    i_ += n;
+    return true;
+  }
+  // Any JSON value, skipped; `depth` counts the objects and arrays around it.
+  bool value(int depth) {
+    if (!more() || depth > 32) return false;
+    const uint8_t ch = p_[i_];
+    if (ch == '"') return string(nullptr);
+    if (ch == '{' || ch == '[') {
+      const char close = ch == '{' ? '}' : ']';
+      ++i_;
+      ws();
+      if (eat(close)) return true;
+      do {
+        ws();
+        if (ch == '{') {
+          if (!string(nullptr)) return false;
+          ws();
+          if (!eat(':')) return false;
+          ws();
+        }
+        if (!value(depth + 1)) return false;
+        ws();
+      } while (eat(','));
+      return eat(close);
+    }
+    if (ch == 't') return literal("true");
+    if (ch == 'f') return literal("false");
+    if (ch == 'n') return literal("null");
+    return number();
+  }
+  const std::vector<uint8_t>& p_;
+  size_t i_ = 0;
+};
+
+}  // namespace
+
+bool parse_open(const std::vector<uint8_t>& payload, DraftState* st) {
+  *st = DraftState{};
+  if (payload.empty()) return true;  // an OPEN without a header: no drafts
+  OpenHeader h(payload);
+  size_t end = 0;
+  if (!h.read(&end)) return false;
+  if (!h.k.present || h.k.v == 0) return true;  // no drafts: nothing after the object is read
+  const uint64_t n = h.n.v;
+  if (!h.n.present || !h.c.present || h.c.v == 0 || h.k.v > 64 || end >= payload.size() || payload[end] != '\n' ||
+      payload.size() - end - 1 != n * 4) {
+    return false;
+  }
+  st->k = uint32_t(h.k.v);
+  st->context = h.c.v;
   st->prompt.resize(n);
-  std::memcpy(st->prompt.data(), payload.data() + text.size() + 1, n * 4);
+  std::memcpy(st->prompt.data(), payload.data() + end + 1, n * 4);
   return true;
 }
 
@@ -229,6 +360,7 @@ Answer Driver::generate(const std::vector<uint32_t>& prompt, const GenerateConfi
   // Without a link this stage is also the head: its speculation state, as stage 1's server keeps it.
   DraftState local;
   local.k = g.draft;
+  local.context = stage_.max_context();
   if (!link_ && g.draft) local.prompt = prompt;
   // Runs n tokens at the conversation's position; with a link, sends the rows (FINAL: stage 1 answers a pick; DRAFT:
   // every row's pick); without one, the head answers here. `answer` needs the same run's arguments.
@@ -286,7 +418,9 @@ Answer Driver::generate(const std::vector<uint32_t>& prompt, const GenerateConfi
       if (link_) {
         Header open;
         open.kind = Kind::Open;
-        if (!send(open, open_payload(prompt, g.draft), g.chunk_deadline)) return finish(Answer::End::kFailed);
+        if (!send(open, open_payload(prompt, g.draft, stage_.max_context()), g.chunk_deadline)) {
+          return finish(Answer::End::kFailed);
+        }
       }
       t0 = std::chrono::steady_clock::now();
     } else {
@@ -462,13 +596,13 @@ void StageServer::run() {
              "open: " + std::to_string(open_here) + " conversations are open on this connection, the most it holds");
         continue;
       }
-      // Drafts are asked for by an unflagged OPEN only (a RESUME OPEN's payload is the reuse offer).
-      DraftState ds;
-      if (!resume && !parse_open(e.msg.payload, &ds)) {
-        fail(id, e.epoch, Code::kProtocol, "open: an unreadable payload");
-        continue;
-      }
       try {
+        // Drafts are asked for by an unflagged OPEN only (a RESUME OPEN's payload is the reuse offer).
+        DraftState ds;
+        if (!resume && !parse_open(e.msg.payload, &ds)) {
+          fail(id, e.epoch, Code::kProtocol, "open: an unreadable payload");
+          continue;
+        }
         stage_.open(id);
         epoch_of_[id] = e.epoch;
         if (ds.k > 0) draft_of_[id] = std::move(ds);
