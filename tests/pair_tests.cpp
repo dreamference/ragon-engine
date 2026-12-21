@@ -1317,9 +1317,17 @@ void test_reuse_stage1_off() {
   struct Try {
     uint32_t session;
     std::vector<uint8_t> payload;
-    const char* what;
-  } tries[] = {{300, std::vector<uint8_t>(with_draft.begin(), with_draft.end()), "the offer with \"draft\":3"},
-               {301, drafted, "a drafted OPEN's payload (K = 3, the ids after the JSON)"}};
+    std::string what;
+  };
+  const auto bytes = [](const std::string& x) { return std::vector<uint8_t>(x.begin(), x.end()); };
+  // "draft" behind a field parse_open would refuse (a fraction, a string, a repeat) is named all the same.
+  const std::string reuse_tail = R"("reuse":{"stride":8,"have":[],"tokens":[]}})";
+  const Try tries[] = {
+      {300, bytes(with_draft), "the offer with \"draft\":3"},
+      {301, drafted, "a drafted OPEN's payload (K = 3, the ids after the JSON)"},
+      {303, bytes(R"({"prompt_tokens":30.0,"draft":3,)" + reuse_tail), "\"draft\" after \"prompt_tokens\":30.0"},
+      {304, bytes(R"({"context":"x","draft":3})"), "\"draft\" after \"context\":\"x\""},
+      {305, bytes(R"({"prompt_tokens":1,"prompt_tokens":1,"draft":3})"), "\"draft\" after a repeated key"}};
   for (const Try& t : tries) {
     r.send(Kind::Open, t.session, 0, flag::kResume, t.payload);
     Message m;
@@ -1751,6 +1759,13 @@ void test_draft_reuse_refused() {
                why.find("with drafts") != std::string::npos && r.s1->model.open_count() == 0,
            "draft with reuse: stage 1 refuses a RESUME OPEN with drafts by ERROR protocol, opening nothing (" + why +
                ")");
+    // So is one naming drafts behind a field the offer's check would refuse first: the reason is still the drafts.
+    r.open(204, flag::kResume, 0, R"({"prompt_tokens":30.0,"draft":3,"reuse":{"stride":8,"have":[],"tokens":[]}})");
+    const bool got4 = r.answer(204, Ms(2000), &m);
+    const std::string why4 = got4 && m.payload.size() > 4 ? std::string(m.payload.begin() + 4, m.payload.end()) : "";
+    expect(got4 && m.h.kind == Kind::Error && Code(error_code(m)) == Code::kProtocol &&
+               why4.find("with drafts") != std::string::npos && r.s1->model.open_count() == 0,
+           "draft with reuse: stage 1 refuses \"draft\" after \"prompt_tokens\":30.0 for its drafts (" + why4 + ")");
     // The same OPEN without drafts is admitted: ACK at 0.
     r.open(201, flag::kResume, 0, offer(30, {}, p));
     const bool acked = r.answer(201, Ms(2000), &m) && m.h.kind == Kind::Ack && m.h.step == 0;
