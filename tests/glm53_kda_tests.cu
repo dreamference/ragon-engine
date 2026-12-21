@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cstdio>
 
+#include "backend/runtime.hpp"
 #include "core/glm53/kda.cuh"
 
 using namespace ragon::test;
@@ -76,6 +77,33 @@ int main(int argc, char** argv) {
   const bool same = a == c && download(S, sn) == download(S1, sn);
   std::printf("%-28s %s\n", "kda one call == steps", same ? "ok" : "FAIL");
   ok &= same;
+  {
+    // A drafted batch: the first T - 4 tokens, then 4 tokens in one call keeping the state after each of the first
+    // 3; dropping the batch's last rows is copying step j back, and the tokens after it then give the bits of a run
+    // that never had the dropped rows (state, window and output), for every cut.
+    const int B = 4, Q = T - B;
+    const size_t step = g::kda_step_floats(H);
+    float* steps = alloc<float>(size_t(B - 1) * step);
+    auto* o2 = alloc<gpu::bf16>(size_t(T) * C);
+    bool cuts = true;
+    for (int keep = 1; keep < B; ++keep) {
+      float *S2 = alloc<float>(sn), *W2 = alloc<float>(wn);
+      zero(S2, sn * 4), zero(W2, wn * 4);
+      run(0, Q, S2, W2, o2);
+      const size_t r = size_t(Q) * C;
+      g::kda_core(q + r, k + r, v + r, fg + r, b + size_t(Q) * H, gate + r, qc, kc, vc, dt, al, on, S2, W2, B, H,
+                  o2 + r, nullptr, nullptr, steps, B - 1);
+      gpu::memcpy_sync(S2, steps + size_t(keep - 1) * step, sn * 4, gpu::kD2D);
+      gpu::memcpy_sync(W2, steps + size_t(keep - 1) * step + sn, wn * 4, gpu::kD2D);
+      for (int t = Q + keep; t < T; ++t) run(t, 1, S2, W2, o2);  // the same tokens as the straight run
+      if (const char* e = sync_error()) { std::printf("CUDA error: %s\nFAIL\n", e); return 1; }
+      const bool same_cut = u16(o2, size_t(T) * C) == a && download(S2, sn) == download(S, sn) &&
+                            download(W2, wn) == download(W, wn);
+      std::printf("kda batch of %d, keep %d, rest one by one == straight run %s\n", B, keep, same_cut ? "ok" : "FAIL");
+      cuts &= same_cut;
+    }
+    ok &= cuts;
+  }
   std::printf("%s\n", ok ? "ok" : "FAIL");
   return ok ? 0 : 1;
 }

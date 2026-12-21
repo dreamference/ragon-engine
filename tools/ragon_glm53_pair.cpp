@@ -71,6 +71,7 @@ namespace link = ragon::link;
                "         (--tokens IDS[;IDS...] --max-new N | --prompts FILE --tokenizer FILE [--efforts low,high]\n"
                "          [--only ID,...] [--max-new N]) [--out FILE] [--max-chunk N] [--max-context N] [--up-wait S]\n"
                "         [--max-seconds S] [--force FILE]\n"
+               "       both stages: [--draft K] (speculation: K drafted tokens a step from the draft layer; 0 = off)\n"
                "       ragon-glm53-pair --check-render --prompts FILE --tokenizer FILE [--efforts low,high]\n");
   std::exit(64);
 }
@@ -235,6 +236,7 @@ Plan plan_for(const std::map<std::string, std::string>& a, int last, int max_chu
   p.run["stop"] = stop_set(a.at("--ckpt"));
   p.run["max_chunk"] = max_chunk;
   if (a.count("--force")) p.run["force"] = ragon::advisor::file_sha256(a.at("--force"));
+  if (a.count("--draft") && std::stoi(a.at("--draft")) > 0) p.run["draft"] = std::stoi(a.at("--draft"));
   if (a.count("--out")) {
     std::ifstream prev(a.at("--out"));
     if (prev) {
@@ -297,6 +299,7 @@ int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, int 
                    l->stats().last_failure.c_str());
     }
     g.max_new = j.max_new;
+    g.draft = a.count("--draft") ? uint32_t(std::stoul(a.at("--draft"))) : 0;
     g.forced = j.forced.value_or(std::vector<uint32_t>{});
     const Answer r = d.generate(j.tokens, g);
     nlohmann::ordered_json o;
@@ -327,6 +330,11 @@ int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, int 
     }
     o["prefill_ms"] = r.prefill_ms;
     o["decode_ms"] = r.decode_ms;
+    if (g.draft) {
+      o["steps"] = r.steps;
+      o["drafted"] = r.drafted;
+      o["accepted"] = r.accepted;
+    }
     std::fprintf(out, "%s\n", o.dump().c_str());
     std::fflush(out);
     std::fprintf(stderr, "%s %s: %zu prompt tokens, %zu generated (%s), prefill %.0f ms, decode %.1f tok/s\n",
@@ -368,7 +376,9 @@ int main(int argc, char** argv) {
     const int max_context = a.count("--max-context") ? std::stoi(a.at("--max-context")) : 65536;
     // Stage 0 holds the one conversation it drives, stage 1 the most its server holds per connection.
     const int sessions = stage == 0 ? 1 : int(StageServer::kMaxSessions);
-    const size_t planned = Glm53StageModel::plan_bytes(a.at("--ckpt"), first, last, max_chunk, max_context, sessions);
+    const int draft = a.count("--draft") ? std::stoi(a.at("--draft")) : 0;
+    const size_t planned =
+        Glm53StageModel::plan_bytes(a.at("--ckpt"), first, last, max_chunk, max_context, sessions, draft);
     const std::string why = ragon::advisor::refuse_load(ragon::mem_available_mb(ragon::advisor::kMeminfo), planned);
     if (!why.empty()) {
       std::fprintf(stderr, "ragon-glm53-pair: refused: %s\n", why.c_str());
@@ -377,7 +387,7 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "stage %d: plans %.2f GiB (%d conversations)\n", stage, planned / double(1 << 30), sessions);
     const ragon::advisor::MemoryWatchdog guard;  // from before the first weight load to the end of the run
     const auto t0 = std::chrono::steady_clock::now();
-    Glm53StageModel st(a.at("--ckpt"), first, last, max_chunk, max_context);
+    Glm53StageModel st(a.at("--ckpt"), first, last, max_chunk, max_context, draft);
     std::fprintf(stderr, "stage %d: layers %d-%d of %d%s%s loaded in %.1f s, %.2f GB per conversation\n", stage, first,
                  last, st.layers(), st.has_embed() ? ", embedding" : "", st.has_head() ? ", head" : "",
                  std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),

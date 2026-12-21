@@ -3,11 +3,13 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <limits>
 #include <new>
 #include <stdexcept>
+#include <string>
 
 namespace ragon::advisor {
 
@@ -61,6 +63,82 @@ Pick pick_of(const float* l, size_t n) {
   return {uint32_t(best), l[best] - second, fnv1a(l, n * sizeof(float))};
 }
 
+uint32_t kept_drafts(const std::vector<Pick>& picks, const std::vector<uint32_t>& drafts) {
+  uint32_t n = 0;
+  while (n < drafts.size() && n + 1 < picks.size() && picks[n].token == drafts[n]) ++n;
+  return n;
+}
+
+std::vector<Pick> head_answer(StageModel& stage, uint32_t session, DraftState& st, uint64_t step, uint32_t rows,
+                              bool final, bool drafted, uint32_t* kept, std::vector<uint32_t>* drafts) {
+  *kept = 0;
+  drafts->clear();
+  std::vector<Pick> picks;
+  if (final) picks = stage.picks(drafted ? rows : 1);
+  if (st.k == 0) {
+    if (drafted) throw std::logic_error("a drafted batch in a conversation without drafts");
+    return picks;
+  }
+  std::vector<uint32_t> next;
+  uint32_t read = rows;
+  if (drafted) {
+    if (!final || st.drafts.size() + 1 != rows) {
+      throw std::logic_error("a drafted batch of " + std::to_string(rows) + " rows after " +
+                             std::to_string(st.drafts.size()) + " drafts");
+    }
+    *kept = kept_drafts(picks, st.drafts);
+    read = *kept + 1;
+    next.assign(st.drafts.begin(), st.drafts.begin() + *kept);
+    next.push_back(picks[*kept].token);
+  } else {
+    // A prompt chunk: row i's next token is the prompt's at step + i + 1; after the prompt's last, the pick.
+    for (uint32_t i = 0; i < rows; ++i) {
+      const uint64_t at = step + i + 1;
+      if (at < st.prompt.size()) {
+        next.push_back(st.prompt[at]);
+      } else if (final && i + 1 == rows && at == st.prompt.size()) {
+        next.push_back(picks.back().token);
+      } else {
+        throw std::logic_error("a prompt chunk past the " + std::to_string(st.prompt.size()) + " tokens OPEN gave");
+      }
+    }
+  }
+  drafts->resize(final ? st.k : 0);
+  stage.draft(session, read, next.data(), uint32_t(drafts->size()), drafts->data());
+  st.drafts = *drafts;
+  return picks;
+}
+
+std::vector<uint8_t> open_payload(const std::vector<uint32_t>& prompt, uint32_t draft) {
+  std::string json = "{\"prompt_tokens\":" + std::to_string(prompt.size());
+  if (draft == 0) json += "}";
+  else json += ",\"draft\":" + std::to_string(draft) + "}\n";
+  std::vector<uint8_t> p(json.begin(), json.end());
+  if (draft == 0) return p;
+  const size_t at = p.size();
+  p.resize(at + prompt.size() * 4);
+  std::memcpy(p.data() + at, prompt.data(), prompt.size() * 4);
+  return p;
+}
+
+bool parse_open(const std::vector<uint8_t>& payload, DraftState* st) {
+  *st = DraftState{};
+  const std::string text(payload.begin(), std::find(payload.begin(), payload.end(), uint8_t('\n')));
+  auto field = [&](const char* name, unsigned long* v) {
+    const size_t at = text.find(std::string("\"") + name + "\":");
+    if (at == std::string::npos) return false;
+    *v = std::strtoul(text.c_str() + at + std::strlen(name) + 3, nullptr, 10);
+    return true;
+  };
+  unsigned long n = 0, k = 0;
+  if (!field("draft", &k) || k == 0) return true;  // no drafts: the payload is not read
+  if (!field("prompt_tokens", &n) || k > 64 || text.size() + 1 + n * 4 != payload.size()) return false;
+  st->k = uint32_t(k);
+  st->prompt.resize(n);
+  std::memcpy(st->prompt.data(), payload.data() + text.size() + 1, n * 4);
+  return true;
+}
+
 Driver::Driver(StageModel& stage, link::Link* link) : stage_(stage), link_(link) {
   if (!stage.has_embed()) throw std::invalid_argument("the driver's stage holds the embedding");
   if ((link == nullptr) != stage.has_head()) {
@@ -100,6 +178,8 @@ bool Driver::wait_answer(uint32_t session, uint32_t epoch, Ms deadline, Message*
 
 Answer Driver::generate(const std::vector<uint32_t>& prompt, const GenerateConfig& g) {
   if (prompt.empty() || g.max_new == 0) throw std::invalid_argument("a prompt and at least one new token");
+  if (g.draft && !g.forced.empty()) throw std::invalid_argument("forced tokens run without drafts");
+  if (g.draft > 64) throw std::invalid_argument("at most 64 drafts a step");
   Answer a;
   const uint32_t session = next_session_++;
   const uint32_t epoch = link_ ? link_->epoch() : 0;
@@ -129,37 +209,54 @@ Answer Driver::generate(const std::vector<uint32_t>& prompt, const GenerateConfi
     stage_.close(session);
     return a;
   };
-  // Runs n tokens at the conversation's position; with a link, sends the rows (FINAL: stage 1 answers a pick).
-  auto run = [&](const uint32_t* tokens, uint32_t n, bool final, Ms wait) {
+  // Without a link this stage is also the head: its speculation state, as stage 1's server keeps it.
+  DraftState local;
+  local.k = g.draft;
+  if (!link_ && g.draft) local.prompt = prompt;
+  // Runs n tokens at the conversation's position; with a link, sends the rows (FINAL: stage 1 answers a pick; DRAFT:
+  // every row's pick); without one, the head answers here. `answer` needs the same run's arguments.
+  std::vector<Pick> local_picks;
+  std::vector<uint32_t> local_drafts;
+  auto run = [&](const uint32_t* tokens, uint32_t n, bool final, bool drafted, Ms wait) {
     const uint64_t pos = stage_.position(session);
     stage_.run_tokens(session, tokens, n);
-    if (!link_) return true;
+    if (!link_) {
+      uint32_t kept = 0;
+      local_picks = head_answer(stage_, session, local, pos, n, final, drafted, &kept, &local_drafts);
+      return true;
+    }
     rows.resize(size_t(n) * stage_.row_bytes());
     stage_.read_rows(rows.data());
     Header h;
     h.kind = Kind::Rows;
     h.step = pos;
     h.rows = n;
-    h.flags = final ? flag::kFinal : 0;
+    h.flags = (final ? flag::kFinal : 0) | (drafted ? flag::kDraft : 0);
     return send(h, std::move(rows), wait);
   };
-  // The pick of the last run's last row: from this stage's head, or from stage 1's TOKEN for position `pos`.
-  auto answer = [&](uint64_t pos, Ms wait, Pick* p) {
+  // The answer to the last run (n picks, then g.draft drafts when drafting): from this stage's head, or from stage
+  // 1's TOKEN for position `pos`.
+  auto answer = [&](uint64_t pos, uint32_t n, Ms wait, std::vector<Pick>* p, std::vector<uint32_t>* drafts) {
+    drafts->clear();
     if (!link_) {
-      *p = stage_.pick();
+      *p = local_picks;
+      *drafts = local_drafts;
       return true;
     }
     Message m;
     if (!wait_answer(session, epoch, wait, &m, &a)) return false;
     std::vector<Pick> picks;
+    const bool drafting = (m.h.flags & flag::kDraft) != 0;
     if (m.h.kind != Kind::Token || m.h.step != pos || !decode_picks(m.payload, m.h.rows, &picks) ||
-        picks.size() != 1) {
+        drafting != (g.draft > 0) || picks.size() != n + g.draft) {
       a.code = Code::kProtocol;
       a.why = std::string("stage 1 answered ") + link::kind_name(m.h.kind) + " at " + std::to_string(m.h.step) +
-              " where TOKEN at " + std::to_string(pos) + " was due";
+              " where TOKEN at " + std::to_string(pos) + " with " + std::to_string(n + g.draft) + " rows was due";
       return false;
     }
-    *p = picks[0];
+    for (uint32_t i = n; i < picks.size(); ++i) drafts->push_back(picks[i].token);
+    picks.resize(n);
+    *p = std::move(picks);
     return true;
   };
 
@@ -168,10 +265,7 @@ Answer Driver::generate(const std::vector<uint32_t>& prompt, const GenerateConfi
     if (link_) {
       Header open;
       open.kind = Kind::Open;
-      const std::string json = "{\"prompt_tokens\":" + std::to_string(prompt.size()) + "}";
-      if (!send(open, std::vector<uint8_t>(json.begin(), json.end()), g.chunk_deadline)) {
-        return finish(Answer::End::kFailed);
-      }
+      if (!send(open, open_payload(prompt, g.draft), g.chunk_deadline)) return finish(Answer::End::kFailed);
     }
     const auto t0 = std::chrono::steady_clock::now();
     const uint32_t chunk = stage_.max_rows();
@@ -180,7 +274,9 @@ Answer Driver::generate(const std::vector<uint32_t>& prompt, const GenerateConfi
     for (uint64_t pos = 0; pos < prompt.size(); pos += chunk) {
       const uint32_t n = uint32_t(std::min<uint64_t>(chunk, prompt.size() - pos));
       last_pos = pos;
-      if (!run(prompt.data() + pos, n, pos + n == prompt.size(), g.chunk_deadline)) return finish(Answer::End::kFailed);
+      if (!run(prompt.data() + pos, n, pos + n == prompt.size(), false, g.chunk_deadline)) {
+        return finish(Answer::End::kFailed);
+      }
       ++chunks;
     }
     // Every chunk but the last is answered by an ACK (stage 1 took it), the last by the prompt's pick.
@@ -193,27 +289,44 @@ Answer Driver::generate(const std::vector<uint32_t>& prompt, const GenerateConfi
         return finish(Answer::End::kFailed);
       }
     }
-    Pick p;
-    if (!answer(last_pos, g.chunk_deadline, &p)) return finish(Answer::End::kFailed);
+    std::vector<Pick> picks;    // the picks to emit, in order
+    std::vector<uint32_t> drafts;  // the head's drafts after the last of them
+    if (!answer(last_pos, 1, g.chunk_deadline, &picks, &drafts)) return finish(Answer::End::kFailed);
     a.prefill_ms = ms_since(t0);
     const auto t1 = std::chrono::steady_clock::now();
+    uint64_t pos = prompt.size();  // the committed position: the next run starts here
+    std::vector<uint32_t> batch;
     while (true) {
-      const bool forced = a.tokens.size() < g.forced.size();
-      const uint32_t next = forced ? g.forced[a.tokens.size()] : p.token;
-      a.tokens.push_back(next);
-      a.picks.push_back(p);
-      if (!forced && std::find(g.stop.begin(), g.stop.end(), next) != g.stop.end()) {
-        a.decode_ms = ms_since(t1);
-        return finish(Answer::End::kStop);
+      uint32_t next = 0;
+      for (const Pick& p : picks) {
+        const bool forced = a.tokens.size() < g.forced.size();
+        next = forced ? g.forced[a.tokens.size()] : p.token;
+        a.tokens.push_back(next);
+        a.picks.push_back(p);
+        if (!forced && std::find(g.stop.begin(), g.stop.end(), next) != g.stop.end()) {
+          a.decode_ms = ms_since(t1);
+          return finish(Answer::End::kStop);
+        }
+        if (a.tokens.size() >= g.max_new) {
+          a.decode_ms = ms_since(t1);
+          return finish(Answer::End::kMaxNew);
+        }
       }
-      if (a.tokens.size() >= g.max_new) {
-        a.decode_ms = ms_since(t1);
-        return finish(Answer::End::kMaxNew);
-      }
-      const uint64_t pos = stage_.position(session);
-      if (!run(&next, 1, true, g.decode_deadline) || !answer(pos, g.decode_deadline, &p)) {
-        return finish(Answer::End::kFailed);
-      }
+      // The rows past the committed position were rejected drafts: this stage drops them; the next stage drops its
+      // own when the batch below starts there.
+      if (stage_.position(session) > pos) stage_.rewind(session, pos);
+      batch.assign(1, next);
+      batch.insert(batch.end(), drafts.begin(), drafts.end());
+      const uint32_t n = uint32_t(batch.size());
+      if (!run(batch.data(), n, true, n > 1, g.decode_deadline)) return finish(Answer::End::kFailed);
+      const std::vector<uint32_t> fed(batch.begin() + 1, batch.end());
+      if (!answer(pos, n, g.decode_deadline, &picks, &drafts)) return finish(Answer::End::kFailed);
+      const uint32_t kept = kept_drafts(picks, fed);
+      ++a.steps;
+      a.drafted += n - 1;
+      a.accepted += kept;
+      picks.resize(kept + 1);
+      pos += kept + 1;
     }
   } catch (const std::exception& e) {
     a.code = Code::kProtocol;
@@ -238,6 +351,7 @@ void StageServer::fail(uint32_t session, uint32_t epoch, Code code, const std::s
   link_.send(epoch, h, error_payload(code, why), Ms(1000));
   stage_.close(session);
   epoch_of_.erase(session);
+  draft_of_.erase(session);
 }
 
 void StageServer::run() {
@@ -252,6 +366,7 @@ void StageServer::run() {
           continue;
         }
         stage_.close(it->first);
+        draft_of_.erase(it->first);
         it = epoch_of_.erase(it);
       }
       continue;
@@ -269,9 +384,15 @@ void StageServer::run() {
              "open: " + std::to_string(open_here) + " conversations are open on this connection, the most it holds");
         continue;
       }
+      DraftState ds;
+      if (!parse_open(e.msg.payload, &ds)) {
+        fail(id, e.epoch, Code::kProtocol, "open: an unreadable payload");
+        continue;
+      }
       try {
         stage_.open(id);
         epoch_of_[id] = e.epoch;
+        draft_of_[id] = std::move(ds);
       } catch (const std::exception& x) {
         fail(id, e.epoch, Code::kOom, std::string("open: ") + x.what());
       }
@@ -282,9 +403,21 @@ void StageServer::run() {
     if (in.kind == Kind::Cancel || in.kind == Kind::Close) {
       stage_.close(id);
       epoch_of_.erase(it);
+      draft_of_.erase(id);
       continue;
     }
     if (in.kind != Kind::Rows) continue;
+    DraftState& ds = draft_of_[id];
+    // After a drafted batch the next one may start inside it (the link's check holds it to the batch): the rows past
+    // that start were rejected drafts.
+    if (ds.k > 0 && in.step < stage_.position(id)) {
+      try {
+        stage_.rewind(id, in.step);
+      } catch (const std::exception& x) {
+        fail(id, e.epoch, Code::kProtocol, std::string("rewind: ") + x.what());
+        continue;
+      }
+    }
     if (in.step != stage_.position(id)) {
       fail(id, e.epoch, Code::kProtocol,
            "rows at " + std::to_string(in.step) + ", the conversation is at " + std::to_string(stage_.position(id)));
@@ -301,10 +434,16 @@ void StageServer::run() {
     std::vector<uint8_t> payload;
     try {
       stage_.run_rows(id, e.msg.payload.data(), in.rows);
+      uint32_t kept = 0;
+      std::vector<uint32_t> drafts;
+      std::vector<Pick> picks = head_answer(stage_, id, ds, in.step, in.rows, (in.flags & flag::kFinal) != 0,
+                                            (in.flags & flag::kDraft) != 0, &kept, &drafts);
       if (in.flags & flag::kFinal) {
         out.kind = Kind::Token;
-        out.rows = 1;
-        payload = encode_picks({stage_.pick()});
+        for (uint32_t d : drafts) picks.push_back(Pick{d, 0.f, 0});
+        out.rows = uint32_t(picks.size());
+        out.flags = ds.k > 0 ? flag::kDraft : 0;
+        payload = encode_picks(picks);
       } else {
         out.kind = Kind::Ack;
       }
@@ -322,6 +461,7 @@ void StageServer::run() {
     if (link_.send(e.epoch, out, std::move(payload), Ms(30000)) != Code::kNone) {
       stage_.close(id);
       epoch_of_.erase(id);
+      draft_of_.erase(id);
     }
   }
 }
