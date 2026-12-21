@@ -72,6 +72,7 @@ class PrefixReuse {
   size_t budget() const { return tree_->budget(); }
   size_t bytes() const { return tree_->bytes(); }     // held by the store: never above budget()
   size_t region_in_use() const;                         // the region's bytes in use: never above budget()
+  int nodes() const { return tree_->nodes(); }          // the tree's live runs (their token ids are host memory)
   uint64_t restores() const { return restores_; }
   uint64_t restored_tokens() const { return restored_tokens_; }
 

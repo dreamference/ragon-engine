@@ -345,14 +345,21 @@ void* PrefixKvTree::add_state(int node, uint64_t epoch) { return add_state(node,
 
 void* PrefixKvTree::add_state(int node, uint64_t epoch, const std::function<void(void*)>& fill) {
   if (node <= 0 || node >= static_cast<int>(nodes_.size()) || !nodes_[node].live || nodes_[node].state) return nullptr;
-  if (!make_room(state_bytes_, epoch)) return nullptr;
+  if (!make_room(state_bytes_, epoch)) {
+    drop_empty(node);
+    return nullptr;
+  }
   void* p = ops_.alloc(state_bytes_);
-  if (!p) return nullptr;
+  if (!p) {
+    drop_empty(node);
+    return nullptr;
+  }
   if (fill) {
     try {
       fill(p);
     } catch (...) {
       ops_.release(p);
+      drop_empty(node);
       throw;
     }
   }
@@ -360,6 +367,15 @@ void* PrefixKvTree::add_state(int node, uint64_t epoch, const std::function<void
   nodes_[node].used = std::max(nodes_[node].used, epoch);
   bytes_ += state_bytes_;
   return p;
+}
+
+void PrefixKvTree::drop_empty(int node) {
+  while (node > 0 && nodes_[node].live && nodes_[node].kids.empty() && !nodes_[node].state && nodes_[node].buf < 0 &&
+         nodes_[node].pages.empty()) {
+    const int parent = nodes_[node].parent;
+    evict(node);
+    node = parent;
+  }
 }
 
 int PrefixKvTree::nodes() const {

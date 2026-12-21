@@ -108,9 +108,13 @@ class PrefixKvTree {
   std::vector<std::pair<int, int>> insert(const std::vector<int>& prompt, int q, const std::vector<int>& cuts,
                                           uint64_t epoch, uint64_t scope = 0);
   // Gives node `node` a state buffer of state_bytes (allocated here, accounted in the budget); returns it, or nullptr.
+  // A node left without a state that holds nothing else (no buffer, no pages: a stage with no per-position bytes) and
+  // has no children is removed, with each parent this leaves the same way: it could serve no restore and costs 0
+  // budget bytes, so no eviction would ever take it (each such leaf keeps its token ids on the host).
   void* add_state(int node, uint64_t epoch);
   // The same, with `fill` copying the state into the buffer before the node holds it: a fill that throws leaves the
-  // node without a state (the buffer given back) and rethrows, so a failed copy is never found by best_state().
+  // node without a state (the buffer given back, the node removed by the rule above) and rethrows, so a failed copy
+  // is never found by best_state().
   void* add_state(int node, uint64_t epoch, const std::function<void(void*)>& fill);
 
   // Evicts the least recently used live leaf whatever its stamp (the engine's reclaim of pool pages before idle
@@ -153,6 +157,7 @@ class PrefixKvTree {
   int split(int node, int at);  // node becomes [start, at); returns the new node [at, end), its child
   bool make_room(size_t need, uint64_t epoch);
   void evict(int leaf);
+  void drop_empty(int node);  // add_state's rule for a node it leaves without a state
   int new_node();
 
   size_t budget_, per_token_, state_bytes_, bytes_ = 0;
