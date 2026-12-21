@@ -4,6 +4,7 @@
 #include "core/glm53/dsa.cuh"
 
 #include "core/glm53/mhc.cuh"
+#include "backend/runtime.hpp"
 #include "core/launch.cuh"
 
 #include <cmath>
@@ -55,7 +56,7 @@ __device__ float layernorm_ch(const gpu::bf16* row, const gpu::bf16* w, const gp
 __global__ void __launch_bounds__(kIndexKeyDim) index_append_kernel(
     int p, int M, const gpu::bf16* __restrict__ ik, const gpu::bf16* __restrict__ w, const gpu::bf16* __restrict__ b,
     const gpu::bf16* __restrict__ gate, const gpu::bf16* __restrict__ ape, gpu::bf16* __restrict__ pooled,
-    gpu::bf16* __restrict__ tail) {
+    gpu::bf16* __restrict__ tail, gpu::bf16* __restrict__ keys) {
   pdl_begin();
   __shared__ float red[kIndexKeyDim / 32];
   const int ch = threadIdx.x, end = p + M, g = p / kIndexPool + blockIdx.x, first = g * kIndexPool;
@@ -85,6 +86,13 @@ __global__ void __launch_bounds__(kIndexKeyDim) index_append_kernel(
 #pragma unroll
     for (int s = 0; s < kIndexPool; ++s) acc += rbf(rbf(e[s] / sum) * key[s]);
     pooled[static_cast<size_t>(g) * kIndexKeyDim + ch] = __float2bfloat16(acc);
+  }
+  if (blockIdx.x == 0 && keys) {  // every row's key and gate, the same values the tail takes
+    for (int pos = p; pos < end; ++pos) {
+      const size_t row = static_cast<size_t>(pos - p) * kIndexKeyDim;
+      keys[2 * row + ch] = __float2bfloat16(layernorm_ch(ik + row, w, b, red));
+      keys[2 * row + kIndexKeyDim + ch] = gate[row + ch];
+    }
   }
   if (blockIdx.x == 0 && end % kIndexPool != 0) {
     for (int pos = max(p, end - end % kIndexPool); pos < end; ++pos) {
@@ -375,12 +383,26 @@ void need(bool ok, const char* what) {
 
 void dsa_append(const DsaCache& c, int p, int M, const gpu::bf16* kv, const gpu::bf16* kv_a_norm, const gpu::bf16* ik,
                 const gpu::bf16* k_norm_w, const gpu::bf16* k_norm_b, const gpu::bf16* gate, const gpu::bf16* ape,
-                gpu::Stream s) {
+                gpu::Stream s, gpu::bf16* keys) {
   need(p >= 0 && M > 0, "dsa_append: p >= 0, M > 0");
   rmsnorm(kv, kv_a_norm, M, kMlaLatent, 1e-5f, c.latent + static_cast<size_t>(p) * kMlaLatent, s);
   const int groups = (p + M - 1) / kIndexPool - p / kIndexPool + 1;
   launch_kernel("glm53_index_append", index_append_kernel, dim3(groups), dim3(kIndexKeyDim), 0, s, p, M, ik,
-                k_norm_w, k_norm_b, gate, ape, c.pooled, c.tail);
+                k_norm_w, k_norm_b, gate, ape, c.pooled, c.tail, keys);
+}
+
+void dsa_rewind_tail(const DsaCache& c, const gpu::bf16* before, const gpu::bf16* keys, int start, int pos,
+                     gpu::Stream s) {
+  need(start >= 0 && pos > start, "dsa_rewind_tail: start < pos");
+  constexpr size_t kRow = kIndexKeyDim * 2;  // bytes of one key or one gate
+  for (int x = pos - pos % kIndexPool; x < pos; ++x) {
+    const int slot = x % kIndexPool;
+    const gpu::bf16* key = x < start ? before + slot * kIndexKeyDim : keys + size_t(x - start) * 2 * kIndexKeyDim;
+    const gpu::bf16* gate = x < start ? before + (kIndexPool + slot) * kIndexKeyDim : key + kIndexKeyDim;
+    if (gpu::memcpy_async(c.tail + slot * kIndexKeyDim, key, kRow, gpu::kD2D, s) != gpu::kSuccess ||
+        gpu::memcpy_async(c.tail + (kIndexPool + slot) * kIndexKeyDim, gate, kRow, gpu::kD2D, s) != gpu::kSuccess)
+      throw std::runtime_error("glm53 dsa_rewind_tail: copy");
+  }
 }
 
 size_t dsa_select_scratch_bytes(int p, int M) { return size_t(M) * ((p + M) / kIndexPool + 1) * sizeof(float); }
