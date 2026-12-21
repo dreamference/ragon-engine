@@ -374,6 +374,10 @@ Answer Driver::generate(const std::vector<uint32_t>& prompt, const GenerateConfi
   if (prompt.empty() || g.max_new == 0) throw std::invalid_argument("a prompt and at least one new token");
   if (g.draft && !g.forced.empty()) throw std::invalid_argument("forced tokens run without drafts");
   if (g.draft > 64) throw std::invalid_argument("at most 64 drafts a step");
+  // A resumed conversation's draft layer never read the reused prefix (the store holds the target layers' cache and
+  // state only), so its drafts would come from a cache that is not the prompt's: speculation and reuse are one or the
+  // other until the store keeps the draft layer too.
+  if (g.draft && reuse_) throw std::invalid_argument("drafts with context reuse: refused (no draft-layer cache stored)");
   Answer a;
   const uint32_t session = next_session_++;
   const uint32_t epoch = link_ ? link_->epoch() : 0;
@@ -624,7 +628,8 @@ void StageServer::run() {
       forget(id);
       epoch_of_.erase(id);
       draft_of_.erase(id);
-      // The RESUME flag alone asks for reuse: an unflagged OPEN is the exchange without reuse, its payload not read.
+      // The RESUME flag alone asks for reuse: an unflagged OPEN is the exchange without reuse, its payload read
+      // for drafts only (parse_open).
       // A flagged one is checked before it is admitted; a stage without reuse answers it by ACK 0 unread.
       const bool resume = (in.flags & flag::kResume) != 0;
       std::vector<uint32_t> tokens, have;

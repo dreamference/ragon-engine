@@ -180,7 +180,7 @@ class Driver {
 // answers a chunk without FINAL by ACK and a FINAL chunk by TOKEN with the pick of its last row. A chunk that does
 // not start at the conversation's position, or a run that throws, ends that conversation with ERROR; a lost
 // connection drops every conversation that crossed it. The RESUME flag alone asks for reuse: an OPEN without it is
-// handled as before (payload not read, no answer, nothing stored). With `reuse`, a flagged OPEN is checked first
+// handled as before (payload read for drafts only, no answer, nothing stored). With `reuse`, a flagged OPEN is checked first
 // (PrefixReuse::check_offer; ERROR protocol and nothing opened if it fails), resumes from the largest point named that
 // this stage holds and is answered by an empty ACK at it; its prefill chunks must then sit on this stage's chunk grid.
 // Without `reuse` a flagged OPEN is answered by ACK 0, its payload not read.
