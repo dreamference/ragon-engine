@@ -122,8 +122,8 @@ prompt prefixes it computed, on a grid of 2,048 tokens, in N MiB taken at load. 
 `have` it also holds and answers an empty `ACK` at it (0: none); both run from there. A box that evicted or
 restarted holds less and the pair resumes from what both hold, or from 0. The flag alone asks for reuse: an `OPEN`
 without it is the plain exchange, its payload not read and not answered. Stage 1 checks a flagged `OPEN` before it
-admits it and answers `ERROR` protocol, opening nothing, unless the JSON has exactly these fields, its stride,
-`prompt_tokens` ids (at most its context), points on the grid below `prompt_tokens`, largest first, and `step` equal
+admits it and answers `ERROR` protocol, opening nothing, unless the JSON has exactly these fields and no others,
+every number a JSON unsigned integer (no fraction, no sign; ids and points within 32 bits), its stride, `prompt_tokens` ids (at most its context), points on the grid below `prompt_tokens`, largest first, and `step` equal
 to the first point (0 when none). A reused prompt's chunks must start on stage 1's chunk grid and be full, but for the
-one that ends the prompt (`ERROR` protocol otherwise): a stored point is only right for runs of its chunk history.
+one that ends the prompt, and none runs past `prompt_tokens` (`ERROR` protocol otherwise): a stored point is only right for runs of its chunk history.
 The manifest names reuse and the chunk (`reuse 2048 chunk 512`), so stages that differ in either do not pair.
