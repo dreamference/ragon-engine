@@ -78,6 +78,10 @@ class Standin final : public StageModel {
   int open_count() const { return open_; }  // readable from another thread
   bool knows(uint32_t s) const override { return hist_.count(s) != 0; }
   uint64_t position(uint32_t s) const override { return hist_.at(s)[0].end(); }
+  // As the GPU stage: a run past the context throws length_error, and so does a draft step past it (the draft
+  // model's steps after the rows sit at the positions that follow them).
+  uint64_t max_context() const override { return max_context_; }
+  void set_max_context(uint64_t n) { max_context_ = n; }  // before the conversations start
   void run_tokens(uint32_t s, const uint32_t* tokens, uint32_t n) override {
     for (uint32_t i = 0; i < n; ++i) kModel.embed(tokens[i], rows_.data() + size_t(i) * kModel.floats());
     apply(s, n);
@@ -110,6 +114,7 @@ class Standin final : public StageModel {
     std::vector<uint32_t>& seen = seen_[s];
     seen.resize(hist_.at(s)[0].end() - n_);  // the draft model's own state drops what follows the run's start
     seen.insert(seen.end(), next, next + rows);
+    if (k > 1 && seen.size() + k - 1 > max_context_) throw std::length_error("a draft step past the context");
     if (k) drafter_(seen, k, out);
   }
   int rewinds() const { return rewinds_; }
@@ -119,6 +124,7 @@ class Standin final : public StageModel {
     if (n > max_rows_) throw std::invalid_argument("more rows than a run takes");
     std::vector<History>& h = hist_.at(s);
     const uint64_t pos = h[0].end();
+    if (pos + n > max_context_) throw std::length_error("context of " + std::to_string(max_context_) + " exceeded");
     for (uint32_t st = first_; st <= last_; ++st) {
       History& hs = h[st - first_];
       if (st == first_ && skip_first_) {
@@ -140,6 +146,7 @@ class Standin final : public StageModel {
   uint32_t n_ = 0;
   std::map<uint32_t, std::vector<History>> hist_;
   std::atomic<int> open_{0};
+  uint64_t max_context_ = uint64_t(1) << 40;
 };
 
 LinkConfig config(uint32_t stage, bool listen, const OwnKey& own, const OwnKey& peer, uint16_t port) {
@@ -659,6 +666,23 @@ void test_kept() {
   auto bad = open_payload(prompt, 3);
   bad.pop_back();
   expect(!parse_open(bad, &st), "open: a short id list is refused");
+  auto refused = [&](const std::string& json, size_t ids) {
+    std::vector<uint8_t> p(json.begin(), json.end());
+    p.resize(p.size() + ids * 4);
+    try {
+      return !parse_open(p, &st);
+    } catch (const std::exception&) {
+      return false;  // a throw escapes the server's OPEN handling
+    }
+  };
+  expect(refused("{\"prompt_tokens\":5,\"draft\":x}", 0), "open: a draft field that is not a number is refused");
+  expect(refused("{\"prompt_tokens\":5,\"draft\":3x}\n", 5), "open: a numeric prefix is refused");
+  expect(refused("{\"prompt_tokens\":5x,\"draft\":3}\n", 5), "open: a prompt count with a suffix is refused");
+  expect(refused("{\"prompt_tokens\":4611686018427387909,\"draft\":3}\n", 5),
+         "open: a count past the bytes received is refused before anything is allocated");
+  expect(refused("{\"draft\":3}\n", 0), "open: drafts without a prompt count are refused");
+  expect(parse_open(open_payload(prompt, 0), &st) && st.k == 0 && !refused("{\"prompt_tokens\":5,\"draft\":0}", 0),
+         "open: \"draft\":0 and no draft field are both k = 0 (an OPEN of a build before drafts)");
 }
 
 // One process: drafted runs give the tokens and the picks (digests) of the run without drafts, whatever the drafts,
@@ -741,6 +765,87 @@ void test_draft_pair() {
   }
 }
 
+// The end of the context: with r = 0 .. K positions left after the prompt, an answer with K = 3 ends, stops and fails
+// where the one without drafts does, with its tokens, digests and code, in one process and over the link.
+void test_draft_context() {
+  const OwnKey k0 = key(), k1 = key();
+  const uint32_t K = 3;
+  const auto p = prompt_of(9, 41);
+  const auto ref = standin::reference(kModel, p, 20);
+  std::vector<uint32_t> truth = p;
+  truth.insert(truth.end(), ref.begin(), ref.end());
+  for (uint32_t r = 0; r <= K; ++r) {
+    const uint64_t limit = p.size() + r;
+    // max_new at the last position that fits; a stop token there; no end before the context runs out.
+    const GenerateConfig cases[] = {gen(r + 1), gen(20, {ref[r]}), gen(20)};
+    for (int dk = 0; dk < 2; ++dk) {
+      const Drafter dr = dk == 0 ? oracle(truth) : mixed(truth);
+      for (size_t c = 0; c < 3; ++c) {
+        GenerateConfig g = cases[c];
+        const std::string what = "draft context, room " + std::to_string(r) + (dk ? ", mixed" : ", right") +
+                                 (c == 0 ? ", max_new at the end" : c == 1 ? ", stop at the end" : ", runs out");
+        Standin plain(0, 1, 4), whole(0, 1, 4, false, {}, dr);
+        plain.set_max_context(limit);
+        whole.set_max_context(limit);
+        Driver d0(plain, nullptr), d(whole, nullptr);
+        g.draft = 0;
+        const Answer base = d0.generate(p, g);
+        g.draft = K;
+        const Answer a = d.generate(p, g);
+        expect(base.tokens.size() == r + 1 || c == 1, what + ": without drafts, " + std::to_string(r + 1) + " tokens");
+        expect(a.end == base.end && a.code == base.code && a.tokens == base.tokens && same_digests(a, base),
+               what + ", one process: the end, code, tokens and digests of the run without drafts (" +
+                   std::to_string(a.tokens.size()) + " v " + std::to_string(base.tokens.size()) + " tokens: " +
+                   a.why + ")");
+        Stage1 s1(k1, k0, 0, 4, false, {}, dr), s1p(k1, k0, 0, 4);
+        s1.model.set_max_context(limit);
+        s1p.model.set_max_context(limit);
+        Link l0(config(0, false, k0, k1, s1.link->port())), l0p(config(0, false, k0, k1, s1p.link->port()));
+        expect(l0.wait_up(Ms(3000)) && l0p.wait_up(Ms(3000)), what + ": the links come up");
+        Standin st0(0, 0, 4), st0p(0, 0, 4);
+        st0.set_max_context(limit);
+        st0p.set_max_context(limit);
+        Driver pair(st0, &l0), pair0(st0p, &l0p);
+        g.draft = 0;
+        const Answer pbase = pair0.generate(p, g);
+        g.draft = K;
+        const Answer pa = pair.generate(p, g);
+        expect(pa.end == pbase.end && pa.code == pbase.code && pa.tokens == pbase.tokens && same_digests(pa, pbase) &&
+                   pa.tokens == base.tokens,
+               what + ", pair: the end, code, tokens and digests of the pair without drafts (" +
+                   std::to_string(pa.tokens.size()) + " v " + std::to_string(pbase.tokens.size()) + " tokens: " +
+                   pa.why + ")");
+      }
+    }
+  }
+}
+
+// The stage server keeps speculation state only for conversations with drafts: a plain pair holds none.
+void test_draft_states() {
+  const OwnKey k0 = key(), k1 = key();
+  const auto p = prompt_of(6, 5);
+  const auto ref = standin::reference(kModel, p, 30);
+  std::vector<uint32_t> truth = p;
+  truth.insert(truth.end(), ref.begin(), ref.end());
+  Stage1 s1(k1, k0, 0, 4, false, std::chrono::milliseconds(20), oracle(truth));
+  Link l0(config(0, false, k0, k1, s1.link->port()));
+  expect(l0.wait_up(Ms(3000)), "draft states: the link comes up");
+  Standin st0(0, 0, 4);
+  Driver pair(st0, &l0);
+  for (uint32_t k : {0u, 3u}) {
+    size_t held = 99;
+    std::thread t([&] { pair.generate(p, drafted(30, k)); });
+    for (int i = 0; i < 300 && s1.model.open_count() == 0; ++i) std::this_thread::sleep_for(Ms(2));
+    std::this_thread::sleep_for(Ms(5));  // inside a run: the server sleeps 20 ms a run (per_run)
+    held = s1.server->draft_states();
+    t.join();
+    expect(held == (k ? 1u : 0u), "draft states, k " + std::to_string(k) + ": " + std::to_string(held) +
+                                      " held while the conversation is open (" + (k ? "1" : "none") + " due)");
+  }
+  for (int i = 0; i < 100 && s1.model.open_count() != 0; ++i) std::this_thread::sleep_for(Ms(10));
+  expect(s1.server->draft_states() == 0, "draft states: none left after the conversations close");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -752,7 +857,8 @@ int main(int argc, char** argv) {
                {"wrong", test_wrong},           {"kill", test_kill},       {"pick", test_pick},
                {"run", test_run_record},        {"cap", test_session_cap}, {"release", test_release},
                {"forced", test_forced},         {"forced-jobs", test_forced_jobs}, {"kept", test_kept},
-               {"draft-single", test_draft_single}, {"draft-pair", test_draft_pair}};
+               {"draft-single", test_draft_single}, {"draft-pair", test_draft_pair},
+               {"draft-context", test_draft_context}, {"draft-states", test_draft_states}};
   for (const Case& c : cases) {
     if (only.empty() || only == c.name) c.fn();
   }

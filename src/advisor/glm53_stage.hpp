@@ -36,6 +36,7 @@ class Glm53StageModel final : public StageModel {
   uint32_t max_rows() const override { return max_rows_; }
   bool has_embed() const override { return embed_; }
   bool has_head() const override { return head_; }
+  uint64_t max_context() const override { return uint64_t(max_context_); }
   void open(uint32_t session) override;
   void close(uint32_t session) override;
   bool knows(uint32_t session) const override { return sessions_.count(session) != 0; }

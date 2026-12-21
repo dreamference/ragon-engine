@@ -43,6 +43,7 @@ class StageModel {
   virtual void close(uint32_t session) = 0;  // frees its state; an unknown session is ignored
   virtual bool knows(uint32_t session) const = 0;
   virtual uint64_t position(uint32_t session) const = 0;
+  virtual uint64_t max_context() const = 0;  // the positions a conversation holds; a run past them throws length_error
   // The stage with the embedding: n tokens through the embedding and the stage's layers.
   virtual void run_tokens(uint32_t session, const uint32_t* tokens, uint32_t n) = 0;
   // Every other stage: n rows of the previous stage through the stage's layers.
@@ -66,14 +67,15 @@ struct GenerateConfig {
   uint32_t max_new = 0;
   std::vector<uint32_t> stop;  // a generated token in this set ends the answer; it is kept (compare.py counts it)
   // The forced-prefix probe (rung f's f5): the answer's first forced.size() tokens are these instead of the picks,
-  // each run as a decode step, exactly as a free run reaches that position (prefill and decode use different kernels,
-  // so a prefix appended to the prompt would not reproduce the engine's state). Their picks are still recorded: with
+  // each run as a decode step, exactly as a free run reaches that position (a free run feeds each pick back as the
+  // next step's token; the probe takes that same path with its own tokens). Their picks are still recorded: with
   // max_new = forced.size() + 1 the last pick is the engine's choice after a capture's prefix. A stop id inside the
   // forced tokens does not end the answer.
   std::vector<uint32_t> forced;
   // Drafted tokens per step (0: off, one token a step). With k > 0 every decode step runs the committed token and
-  // the head stage's k drafts as one batch; the head stage keeps draft i while it equals the pick before it, so the
-  // tokens and picks are the ones of k = 0. Not with `forced`.
+  // the head stage's drafts as one batch; the head stage keeps draft i while it equals the pick before it, so the
+  // tokens and picks are the ones of k = 0. The head drafts fewer than k only where the next batch would run past
+  // max_context(), none at its end: there the answer ends as with k = 0. Not with `forced`.
   uint32_t draft = 0;
   link::Ms chunk_deadline{60000};
   link::Ms decode_deadline{30000};
@@ -92,8 +94,8 @@ struct Answer {
   uint32_t accepted = 0;  // of them kept
 };
 
-// The head stage's speculation state of one conversation: the prompt (the draft model's next tokens over the prompt),
-// the last answer's drafts and the token the next batch starts with.
+// The head stage's speculation state of one conversation with drafts (k > 0): the prompt (the draft model's next
+// tokens over the prompt) and the last answer's drafts.
 struct DraftState {
   uint32_t k = 0;
   std::vector<uint32_t> prompt;
@@ -101,16 +103,18 @@ struct DraftState {
 };
 
 // The head stage's answer to a run of `rows` rows at `step` (decode_head): FINAL picks the last row, or every row of a
-// drafted batch; with st.k > 0 the draft model then reads the run's kept rows and drafts st.k tokens. Returns the
-// picks; `kept` is the number of drafts the batch kept (0 without one); `drafts` the new drafts.
+// drafted batch; with st.k > 0 the draft model then reads the run's kept rows and drafts st.k tokens, or fewer so
+// that the next batch (the committed token and the drafts) fits in stage.max_context(). Returns the picks; `kept` is
+// the number of drafts the batch kept (0 without one); `drafts` the new drafts.
 std::vector<Pick> head_answer(StageModel& stage, uint32_t session, DraftState& st, uint64_t step, uint32_t rows,
                               bool final, bool drafted, uint32_t* kept, std::vector<uint32_t>* drafts);
 // The number of drafts a batch keeps: draft i (fed at row i + 1) while it equals pick i.
 uint32_t kept_drafts(const std::vector<Pick>& picks, const std::vector<uint32_t>& drafts);
 // OPEN's payload: {"prompt_tokens":N} and, with drafts, ,"draft":K} then a newline and the N prompt ids (u32 LE).
 std::vector<uint8_t> open_payload(const std::vector<uint32_t>& prompt, uint32_t draft);
-// parse_open reads only the draft fields: an OPEN without "draft" (or with 0) is accepted with k = 0 whatever else it
-// carries; with "draft" the id list must follow and hold exactly prompt_tokens ids.
+// parse_open reads only the draft fields: an OPEN without "draft" is accepted with k = 0 whatever else it carries. A
+// present field must be 1 to 9 digits ended by ',' or '}' ("draft":0 is k = 0); with k > 0 (at most 64) the id list
+// must follow and hold exactly prompt_tokens ids, checked against the bytes received before anything is allocated.
 bool parse_open(const std::vector<uint8_t>& payload, DraftState* st);
 
 // Stage 0 and the greedy loop: prefill in max_rows() chunks sent back to back (stage 0 computes chunk k+1 while
@@ -144,6 +148,7 @@ class StageServer {
   void run();   // until stop()
   void stop();  // from another thread
   uint64_t rows_done() const { return rows_done_; }
+  size_t draft_states() const { return draft_of_.size(); }  // conversations holding speculation state
 
  private:
   void fail(uint32_t session, uint32_t epoch, link::Code code, const std::string& why);
@@ -151,7 +156,7 @@ class StageServer {
   link::Link& link_;
   size_t max_sessions_;
   std::map<uint32_t, uint32_t> epoch_of_;  // open conversations and the connection they came on
-  std::map<uint32_t, DraftState> draft_of_;  // their speculation state (k = 0: none)
+  std::map<uint32_t, DraftState> draft_of_;  // the speculation state of those with drafts; none for k = 0
   std::atomic<bool> stop_{false};
   std::atomic<uint64_t> rows_done_{0};
 };
