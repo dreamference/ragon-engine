@@ -25,10 +25,9 @@ class Glm53StageModel final : public StageModel {
   // first is 0, the head when last is the model's last layer.
   Glm53StageModel(const std::string& dir, int first, int last, int max_chunk, int max_context);
   // The device bytes the same stage plans to hold with `sessions` conversations open, from the checkpoint's headers
-  // before anything loads: the weights' blocks and the load's staging, the model's scratch, the sessions, the rows,
-  // and the context reuse store's region (`reuse_bytes`, 0 without reuse).
-  static size_t plan_bytes(const std::string& dir, int first, int last, int max_chunk, int max_context, int sessions,
-                           size_t reuse_bytes = 0);
+  // before anything loads: the weights' blocks and the load's staging, the model's scratch, the sessions, the rows.
+  // A context reuse store's region is added by the caller (advisor::plan_with_reuse).
+  static size_t plan_bytes(const std::string& dir, int first, int last, int max_chunk, int max_context, int sessions);
   ~Glm53StageModel() override;
 
   uint32_t row_bytes() const override { return row_bytes_; }
@@ -49,11 +48,12 @@ class Glm53StageModel final : public StageModel {
   // holds the group's last position, so a prefix that ends inside a group never mixes two prompts' keys). The state:
   // per KDA layer its state and conv windows, per DSA layer its unfinished group's tail. Taken only at multiples of
   // index_kpool, where no group is unfinished.
-  size_t reuse_kv_bytes() const override { return size_t(dsa_layers_) * (latent_row_ + key_row_); }
-  size_t reuse_state_bytes() const override {
-    return size_t(kda_layers_) * (kda_state_ + kda_conv_) + size_t(dsa_layers_) * dsa_tail_;
-  }
-  uint32_t reuse_align() const override { return kpool_; }
+  // A stage cut inside the KDA layers keeps no per-position cache (0 bytes): its states carry everything.
+  // The sizes are worked out from the config when reuse asks for them, so a stage without reuse does no reuse work.
+  size_t reuse_kv_bytes() const override;
+  size_t reuse_state_bytes() const override;
+  uint32_t reuse_align() const override;
+  uint64_t max_context() const override { return uint64_t(max_context_); }
   void* reuse_region(size_t bytes) override;
   void reuse_store_kv(uint32_t session, void* buf, int buf_start, int buf_len, int from, int to) override;
   void reuse_store_state(uint32_t session, void* dst) override;
@@ -77,11 +77,14 @@ class Glm53StageModel final : public StageModel {
   float* logits_ = nullptr;  // [vocab]
   uint32_t last_n_ = 0;
   std::vector<float> host_logits_;
-  // Context reuse: the layer counts and byte sizes above, and the region (freed with the stage).
-  int kda_layers_ = 0, dsa_layers_ = 0;
-  uint32_t kpool_ = 1;
-  size_t latent_row_ = 0, key_row_ = 0, kda_state_ = 0, kda_conv_ = 0, dsa_tail_ = 0;
-  void* reuse_region_ = nullptr;
+  // Context reuse: the layer counts and byte sizes of this stage's cache and state.
+  struct ReuseSizes {
+    int kda = 0, dsa = 0;
+    uint32_t kpool = 1;
+    size_t latent_row = 0, key_row = 0, kda_state = 0, kda_conv = 0, dsa_tail = 0;
+  };
+  ReuseSizes reuse_sizes() const;
+  void* reuse_region_ = nullptr;  // the reuse store's region, freed with the stage
 };
 
 }  // namespace ragon::advisor

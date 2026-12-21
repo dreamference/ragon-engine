@@ -22,6 +22,8 @@
 
 #include <unistd.h>
 
+#include <nlohmann/json.hpp>
+
 #include "advisor/pair.hpp"
 #include "advisor/pair_run.hpp"
 #include "advisor/reuse.hpp"
@@ -51,13 +53,29 @@ OwnKey key() {
 
 const standin::Model kModel{256, 2, 50};  // 64 floats a row, two stages, a vocabulary of 50
 
+// Options of the stages a test makes from here on (read when a Standin is made).
+// g_kv_sensitive: each row first adds a sum over its stage's whole history, so every earlier position's cache value
+// changes the tokens and digests (standin::apply_stage alone reads only the last one, the state). Such runs are
+// compared with an uncached run of the same stages, not with standin::reference().
+// g_kv_bytes: the reuse cache per position; 0 is a stage of recurrent layers only (GLM-5.3's KDA): the state alone
+// carries the history, no per-position cache is kept.
+// g_context: the most positions a conversation holds.
+bool g_kv_sensitive = false;
+size_t g_kv_bytes = 64;
+uint64_t g_context = 1 << 20;
+
 // Stages [first, last] of the stand-in model as one StageModel; `skip_first` drops the first stage's arithmetic
 // (a stage that skipped a layer must change the tokens).
 class Standin final : public StageModel {
  public:
   Standin(uint32_t first, uint32_t last, uint32_t max_rows, bool skip_first = false, std::chrono::microseconds per_run = {})
       : first_(first), last_(last), max_rows_(max_rows), skip_first_(skip_first), per_run_(per_run),
-        rows_(size_t(max_rows) * kModel.floats()) {}
+        rows_(size_t(max_rows) * kModel.floats()), kv_sensitive_(g_kv_sensitive), kv_bytes_(g_kv_bytes),
+        context_(g_context) {}
+  // Faults: the n-th next cache or state store throws (0: the next one); a restore flips the cache value of one
+  // earlier position (a corrupted entry the tokens must show).
+  int fail_kv_in = -1, fail_state_in = -1, corrupt_restore_pos = -1;
+  uint64_t max_context() const override { return context_; }
   uint32_t row_bytes() const override { return kModel.row_bytes; }
   uint32_t max_rows() const override { return max_rows_; }
   bool has_embed() const override { return first_ == 0; }
@@ -91,7 +109,7 @@ class Standin final : public StageModel {
   // Context reuse: a position's cache is each stage's history value after it, the state is the value at the
   // session's position (a restore takes it from there, not from the cache: a wrong state changes the tokens). The
   // sizes are padded so the store's budget, not the arena's 256-byte rounding, decides what fits.
-  size_t reuse_kv_bytes() const override { return 64; }
+  size_t reuse_kv_bytes() const override { return kv_bytes_; }
   size_t reuse_state_bytes() const override { return 256; }
   uint32_t reuse_align() const override { return 2; }
   void* reuse_region(size_t bytes) override {
@@ -101,6 +119,8 @@ class Standin final : public StageModel {
   void reuse_store_kv(uint32_t s, void* buf, int buf_start, int buf_len, int from, int to) override {
     const std::vector<History>& h = hist_.at(s);
     if (from < buf_start || to > buf_start + buf_len || uint64_t(to) > h[0].end()) throw std::logic_error("store");
+    if (fail_kv_in >= 0 && fail_kv_in-- == 0) throw std::runtime_error("reuse store: copy failed");
+    if (kv_bytes_ == 0) return;
     auto* b = static_cast<uint8_t*>(buf);
     for (int p = from; p < to; ++p)
       for (size_t k = 0; k < h.size(); ++k)
@@ -108,6 +128,7 @@ class Standin final : public StageModel {
   }
   void reuse_store_state(uint32_t s, void* dst) override {
     const std::vector<History>& h = hist_.at(s);
+    if (fail_state_in >= 0 && fail_state_in-- == 0) throw std::runtime_error("reuse state: copy failed");
     for (size_t k = 0; k < h.size(); ++k) std::memcpy(static_cast<uint8_t*>(dst) + k * 8, &h[k].prefix.back(), 8);
   }
   void reuse_restore(uint32_t s, const std::vector<ragon::PrefixKvTree::Segment>& segs, int n,
@@ -115,6 +136,11 @@ class Standin final : public StageModel {
     std::vector<History>& h = hist_.at(s);
     if (h[0].end() != 0) throw std::logic_error("restore into a used session");
     for (size_t k = 0; k < h.size(); ++k) {
+      if (kv_bytes_ == 0) {  // no cache: the positions before the state hold the state's value (never read)
+        uint64_t v = 0;
+        std::memcpy(&v, static_cast<const uint8_t*>(state) + k * 8, 8);
+        for (int p = 0; p + 1 < n; ++p) h[k].prefix.push_back(v);
+      }
       for (const auto& g : segs)
         for (int p = g.from; p < g.to && p + 1 < n; ++p) {
           uint64_t v = 0;
@@ -126,6 +152,7 @@ class Standin final : public StageModel {
       h[k].prefix.push_back(v);
       if (h[k].end() != uint64_t(n)) throw std::logic_error("restore: segments do not cover the prefix");
     }
+    if (corrupt_restore_pos >= 0 && corrupt_restore_pos + 1 < n) h[0].prefix[size_t(corrupt_restore_pos) + 1] ^= 1;
   }
 
  private:
@@ -139,7 +166,17 @@ class Standin final : public StageModel {
         for (uint32_t r = 0; r < n; ++r) hs.prefix.push_back(hs.prefix.back());
         continue;
       }
-      standin::apply_stage(kModel, st, hs, pos, rows_.data(), n);
+      if (!kv_sensitive_) {
+        standin::apply_stage(kModel, st, hs, pos, rows_.data(), n);
+        continue;
+      }
+      for (uint32_t r = 0; r < n; ++r) {
+        float* row = rows_.data() + size_t(r) * kModel.floats();
+        uint64_t sum = 0;
+        for (uint64_t v : hs.prefix) sum = sum * 31 + v;
+        for (size_t j = 0; j < kModel.floats(); ++j) row[j] += float((sum >> (j % 8)) % 5);
+        standin::apply_stage(kModel, st, hs, pos + r, row, 1);
+      }
     }
     n_ = n;
     rows_run_ += n;
@@ -154,6 +191,9 @@ class Standin final : public StageModel {
   std::atomic<int> open_{0};
   std::atomic<uint64_t> rows_run_{0};
   std::vector<uint8_t> region_;
+  bool kv_sensitive_;
+  size_t kv_bytes_;
+  uint64_t context_;
 };
 
 uint32_t g_fragment = 0;  // a test's smaller fragment (both stages), 0: the link's default
@@ -662,7 +702,7 @@ struct ReusePair {
     const uint64_t want = p.size() - want_reused + max_new - 1;
     for (int i = 0; i < 100 && s1->model.rows_run() - rows1 < want; ++i) std::this_thread::sleep_for(Ms(5));
     const uint64_t ran0 = st0.rows_run() - rows0, ran1 = s1->model.rows_run() - rows1;
-    expect(a.end == Answer::End::kMaxNew && a.tokens == standin::reference(kModel, p, max_new) &&
+    expect(a.end == Answer::End::kMaxNew && (g_kv_sensitive || a.tokens == standin::reference(kModel, p, max_new)) &&
                same_digests(a, b),
            what + ": the uncached run's tokens and digests" + (a.why.empty() ? "" : " (" + a.why + ")"));
     expect(a.reused == want_reused && ran0 == want && ran1 == want,
@@ -798,6 +838,313 @@ void test_reuse_stage1_off() {
   r.run(spliced(a, 27, 40, 42), 0, "reuse, stage 1 without: resumes from 0, right");
 }
 
+// The cache-sensitive oracle: with every earlier cache value feeding the rows, a resumed answer still equals the
+// uncached one, and a restore that corrupts a single earlier position's value (3 of 24) is seen in the digests.
+void test_reuse_kv_oracle() {
+  g_kv_sensitive = true;
+  {
+    ReusePair r;
+    const auto a = prompt_of(30, 61);
+    r.run(a, 0, "reuse, cache-sensitive: a");
+    r.run(spliced(a, 27, 40, 62), 24, "reuse, cache-sensitive: shares 27 with a");
+    const auto c = spliced(a, 27, 44, 63);
+    r.st0.corrupt_restore_pos = 3;
+    const Answer bad = r.pair->generate(c, gen(12));
+    r.st0.corrupt_restore_pos = -1;
+    const Answer good = r.one->generate(c, gen(12));
+    expect(bad.reused == 24 && bad.end == Answer::End::kMaxNew && !same_digests(bad, good),
+           "reuse, cache-sensitive: a restore with position 3's cache value corrupted changes the digests");
+  }
+  g_kv_sensitive = false;
+}
+
+// Stage 0 by hand on its own link: OPENs and ROWS as the driver sends them, for tests of what stage 1 accepts.
+struct RawStage0 {
+  OwnKey k0 = key(), k1 = key();
+  std::unique_ptr<Stage1> s1;
+  std::unique_ptr<Link> l0;
+  Standin st0{0, 0, kReuseChunk};
+  std::map<uint32_t, std::vector<Message>> inbox;  // answers read while waiting for another session's
+  explicit RawStage0(size_t budget1) {
+    s1 = std::make_unique<Stage1>(k1, k0, 0, kReuseChunk, false, std::chrono::microseconds{}, budget1, kReuseStride);
+    l0 = std::make_unique<Link>(config(0, false, k0, k1, s1->link->port()));
+    l0->wait_up(Ms(3000));
+  }
+  void send(Kind kind, uint32_t session, uint64_t step, uint32_t flags, std::vector<uint8_t> payload = {},
+            uint32_t rows = 0) {
+    Header h;
+    h.kind = kind;
+    h.session = session;
+    h.step = step;
+    h.flags = flags;
+    h.rows = rows;
+    l0->send(l0->epoch(), h, std::move(payload), Ms(1000));
+  }
+  void open(uint32_t session, uint32_t flags, uint64_t step, const std::string& json) {
+    send(Kind::Open, session, step, flags, std::vector<uint8_t>(json.begin(), json.end()));
+  }
+  // The next answer for `session` within `wait`; false if none came.
+  bool answer(uint32_t session, Ms wait, Message* m) {
+    const auto until = std::chrono::steady_clock::now() + wait;
+    while (true) {
+      auto& q = inbox[session];
+      if (!q.empty()) {
+        *m = q.front();
+        q.erase(q.begin());
+        return true;
+      }
+      const auto left = std::chrono::duration_cast<Ms>(until - std::chrono::steady_clock::now());
+      Event ev;
+      if (left.count() <= 0 || !l0->next(&ev, left)) return false;
+      if (ev.type == Event::Type::kMessage) inbox[ev.msg.h.session].push_back(ev.msg);
+    }
+  }
+  // Stage 0's rows of prompt[pos, pos + n) for `session` (computed here), sent as one ROWS frame.
+  void rows(uint32_t session, const std::vector<uint32_t>& prompt, uint64_t pos, uint32_t n, bool send_it) {
+    st0.run_tokens(session, prompt.data() + pos, n);
+    std::vector<uint8_t> out(size_t(n) * kModel.row_bytes);
+    st0.read_rows(out.data());
+    if (send_it) send(Kind::Rows, session, pos, pos + n == prompt.size() ? flag::kFinal : 0, std::move(out), n);
+  }
+};
+
+std::string offer(size_t prompt_tokens, const std::vector<uint32_t>& have, const std::vector<uint32_t>& tokens,
+                  uint32_t stride = kReuseStride) {
+  return nlohmann::json{{"prompt_tokens", prompt_tokens},
+                        {"reuse", {{"stride", stride}, {"have", have}, {"tokens", tokens}}}}
+      .dump();
+}
+
+uint32_t error_code(const Message& m) {
+  uint32_t c = 0;
+  if (m.h.kind == Kind::Error && m.payload.size() >= 4) std::memcpy(&c, m.payload.data(), 4);
+  return c;
+}
+
+// Stage 1 admits an OPEN only when its RESUME flag, payload and step agree: a flagged OPEN with missing or
+// inconsistent reuse fields gets ERROR at once and holds nothing; an unflagged OPEN is the old exchange whatever its
+// payload holds (no answer, no restore).
+void test_reuse_open_checks() {
+  g_context = 4096;
+  {
+    RawStage0 r(1 << 20);
+    const auto p = prompt_of(30, 91);
+    struct Bad {
+      const char* what;
+      uint64_t step;
+      std::string json;
+    };
+    const std::vector<uint32_t> long_ids(5000, 7);
+    const std::vector<Bad> bad = {
+        {"no reuse fields", 0, "{\"prompt_tokens\":30}"},
+        {"not JSON", 0, "{\"prompt_tokens\":"},
+        {"29 ids for 30 tokens", 0, offer(30, {}, std::vector<uint32_t>(p.begin(), p.end() - 1))},
+        {"step 8 with nothing named", 8, offer(30, {}, p)},
+        {"a point off the grid (6)", 6, offer(30, {6}, p)},
+        {"points not largest first", 8, offer(30, {8, 16}, p)},
+        {"a point not below the prompt (32)", 32, offer(30, {32}, p)},
+        {"step 16 against the largest point 8", 16, offer(30, {8}, p)},
+        {"5,000 tokens against a context of 4,096", 0, offer(5000, {}, long_ids)},
+        {"another stride (16)", 0, offer(30, {}, p, 16)},
+    };
+    uint32_t session = 100;
+    for (const Bad& b : bad) {
+      r.open(++session, flag::kResume, b.step, b.json);
+      Message m;
+      const bool got = r.answer(session, Ms(2000), &m);
+      expect(got && Code(error_code(m)) == Code::kProtocol,
+             std::string("reuse OPEN checks: ") + b.what + ": ERROR protocol (got " +
+                 (got ? kind_name(m.h.kind) : "nothing") + ")");
+    }
+    // Unflagged, with reuse fields naming 8: the old exchange, no answer to the OPEN; its first chunk runs at 0.
+    r.open(++session, 0, 0, offer(30, {8}, p));
+    Message m;
+    const bool early = r.answer(session, Ms(300), &m);
+    r.st0.open(session);
+    r.rows(session, p, 0, kReuseChunk, true);
+    const bool acked = r.answer(session, Ms(2000), &m) && m.h.kind == Kind::Ack && m.h.step == 0;
+    expect(!early && acked, std::string("reuse OPEN checks: an unflagged OPEN is not answered") +
+                                (early ? " (it was)" : "") + " and its first chunk at 0 runs");
+    r.send(Kind::Close, session, 0, 0);
+    // A consistent flagged OPEN: ACK at 0.
+    r.open(++session, flag::kResume, 0, offer(30, {}, p));
+    const bool ok = r.answer(session, Ms(2000), &m) && m.h.kind == Kind::Ack && m.h.step == 0;
+    for (int i = 0; i < 100 && r.s1->model.open_count() != 1; ++i) std::this_thread::sleep_for(Ms(10));
+    expect(ok && r.s1->model.open_count() == 1,
+           "reuse OPEN checks: a consistent OPEN gets ACK 0; refused OPENs hold nothing (" +
+               std::to_string(r.s1->model.open_count()) + " open, want 1)");
+  }
+  g_context = 1 << 20;
+}
+
+// Two live conversations on stage 1, their chunks interleaved, in a store that holds about one of them: each
+// evicts the other's older points while it runs. Both answers equal the uncached run, and a third conversation
+// resumes from what is left, right.
+void test_reuse_interleaved() {
+  g_kv_sensitive = true;
+  {
+    const size_t budget = 4096;  // a 40-position prompt stores 4 states and 32 positions: 3,072 bytes
+    RawStage0 r(budget);
+    Standin whole(0, 1, kReuseChunk);
+    Driver one(whole, nullptr);
+    const auto a = prompt_of(40, 95), b = prompt_of(40, 96);
+    const std::vector<uint32_t> ids[2] = {a, b};
+    for (uint32_t s : {1u, 2u}) {
+      r.open(s, flag::kResume, 0, offer(40, {}, ids[s - 1]));
+      r.st0.open(s);
+    }
+    bool acks = true;
+    Message m;
+    for (uint32_t s : {1u, 2u}) acks = acks && r.answer(s, Ms(2000), &m) && m.h.kind == Kind::Ack && m.h.step == 0;
+    Pick last[2];
+    bool right = acks;
+    for (uint64_t pos = 0; pos < 40; pos += kReuseChunk) {
+      for (uint32_t s : {1u, 2u}) {
+        r.rows(s, ids[s - 1], pos, kReuseChunk, true);
+        const bool final_chunk = pos + kReuseChunk == 40;
+        std::vector<Pick> picks;
+        right = right && r.answer(s, Ms(2000), &m) && m.h.kind == (final_chunk ? Kind::Token : Kind::Ack);
+        if (right && final_chunk) right = decode_picks(m.payload, m.h.rows, &picks) && picks.size() == 1;
+        if (right && final_chunk) last[s - 1] = picks[0];
+      }
+    }
+    const bool within = r.s1->reuse->bytes() <= budget && r.s1->reuse->region_in_use() <= budget;
+    for (uint32_t s : {1u, 2u}) {
+      const Answer u = one.generate(ids[s - 1], gen(1));
+      right = right && !u.picks.empty() && u.picks[0].token == last[s - 1].token &&
+              u.picks[0].digest == last[s - 1].digest;
+      r.send(Kind::Close, s, 0, 0);
+      r.st0.close(s);
+    }
+    expect(right && within, "reuse interleaved: two live conversations through evictions equal the uncached run, "
+                            "the store within " + std::to_string(budget) + " bytes");
+    // A third resumes b's prefix from the largest point stage 1 still holds.
+    const auto c = spliced(b, 37, 40, 97);
+    r.open(3, flag::kResume, 32, offer(40, {32, 24, 16, 8}, c));
+    r.st0.open(3);
+    const bool ack = r.answer(3, Ms(2000), &m) && m.h.kind == Kind::Ack;
+    const uint64_t at = ack ? m.h.step : 0;
+    bool third = ack && at >= kReuseStride;
+    for (uint64_t pos = 0; third && pos < 40; pos += kReuseChunk) {
+      r.rows(3, c, pos, kReuseChunk, pos >= at);
+      if (pos < at) continue;
+      const bool final_chunk = pos + kReuseChunk == 40;
+      std::vector<Pick> picks;
+      third = r.answer(3, Ms(2000), &m) && m.h.kind == (final_chunk ? Kind::Token : Kind::Ack);
+      if (third && final_chunk) {
+        const Answer u = one.generate(c, gen(1));
+        third = decode_picks(m.payload, m.h.rows, &picks) && picks.size() == 1 && picks[0].digest == u.picks[0].digest;
+      }
+    }
+    expect(third, "reuse interleaved: a third conversation resumes from " + std::to_string(at) + ", right");
+  }
+  g_kv_sensitive = false;
+}
+
+// A copy into the store that fails fails its answer, and leaves the store as if it had not been tried: the retry
+// equals the uncached run (no half-copied point is offered) and the region holds what the store accounts.
+void test_reuse_copy_fail() {
+  g_kv_sensitive = true;
+  {
+    ReusePair r;
+    const auto a = prompt_of(30, 71);
+    r.st0.fail_state_in = 0;
+    const Answer f = r.pair->generate(a, gen(12));
+    std::this_thread::sleep_for(Ms(100));
+    expect(f.end == Answer::End::kFailed && r.r0->region_in_use() == r.r0->bytes(),
+           "reuse copy fail: a failed state copy fails the answer (" + f.why + "); region " +
+               std::to_string(r.r0->region_in_use()) + " = store " + std::to_string(r.r0->bytes()) + " bytes");
+    r.run(a, 0, "reuse copy fail: the retry after a failed state copy");
+    const auto c = prompt_of(30, 72);
+    r.st0.fail_kv_in = 0;
+    const Answer g = r.pair->generate(c, gen(12));
+    std::this_thread::sleep_for(Ms(100));
+    expect(g.end == Answer::End::kFailed && r.r0->region_in_use() == r.r0->bytes(),
+           "reuse copy fail: a failed cache copy fails the answer and gives its space back; region " +
+               std::to_string(r.r0->region_in_use()) + " = store " + std::to_string(r.r0->bytes()) + " bytes");
+    r.run(c, 0, "reuse copy fail: the retry after a failed cache copy");
+  }
+  g_kv_sensitive = false;
+}
+
+// A stage 0 whose chunk differs from stage 1's (a restart with another --max-chunk) cannot fill or use stage 1's
+// store: its chunks are off stage 1's grid, so stage 1 refuses them; the stage 0 with the right chunk still resumes.
+void test_reuse_chunk_change() {
+  ReusePair r;
+  const auto a = prompt_of(30, 81);
+  r.run(a, 0, "reuse chunk: a, chunk 4");
+  {
+    Standin other(0, 0, 2);
+    PrefixReuse ro(other, 1 << 20, kReuseStride);
+    Driver d(other, r.l0.get(), &ro);
+    const Answer x = d.generate(spliced(a, 27, 40, 82), gen(12));
+    expect(x.end == Answer::End::kFailed && x.code == Code::kProtocol,
+           "reuse chunk: a stage 0 with chunk 2 against stage 1's 4 is refused (" + x.why + ")");
+  }
+  std::this_thread::sleep_for(Ms(100));
+  r.run(spliced(a, 27, 40, 83), 24, "reuse chunk: the chunk-4 stage 0 still resumes from 24");
+}
+
+// A stage of recurrent layers only (no per-position cache, GLM-5.3 cut inside its KDA layers): the store keeps
+// states alone. Prompts that share prefixes and diverge anywhere (splits), through constant eviction: every answer
+// equals the uncached run and each region holds exactly the bytes its store accounts.
+void test_reuse_state_only() {
+  g_kv_bytes = 0;
+  {
+    const size_t budget = 4 * 256;  // four states
+    ReusePair r(budget, budget);
+    std::mt19937 rng(11);
+    std::vector<std::vector<uint32_t>> seen;
+    bool right = true, held = true;
+    int resumed = 0;
+    for (int i = 0; i < 80; ++i) {
+      std::vector<uint32_t> p;
+      if (!seen.empty() && rng() % 4) {
+        const auto& h = seen[rng() % seen.size()];
+        const size_t keep = 1 + rng() % h.size();
+        p = spliced(h, keep, keep + 1 + rng() % 24, 200 + uint32_t(i));
+      } else {
+        p = prompt_of(9 + rng() % 40, 300 + uint32_t(i));
+      }
+      seen.push_back(p);
+      const Answer x = r.pair->generate(p, gen(4));
+      const Answer y = r.one->generate(p, gen(4));
+      right = right && x.end == Answer::End::kMaxNew && same_digests(x, y);
+      resumed += x.reused > 0;
+      for (int k = 0; k < 100 && r.s1->model.open_count(); ++k) std::this_thread::sleep_for(Ms(2));
+      held = held && r.r0->region_in_use() == r.r0->bytes() && r.s1->reuse->region_in_use() == r.s1->reuse->bytes() &&
+             r.r0->bytes() <= budget && r.s1->reuse->bytes() <= budget;
+    }
+    expect(right, "reuse, states only: 80 prompts sharing prefixes, every answer equals the uncached run (" +
+                      std::to_string(resumed) + " resumed)");
+    expect(held && resumed >= 10, "reuse, states only: each region holds exactly what its store accounts, within " +
+                                      std::to_string(budget) + " bytes");
+  }
+  g_kv_bytes = 64;
+}
+
+// --reuse-mb: a whole non-negative decimal number of MiB whose bytes fit; the plan plus the budget must fit too.
+void test_reuse_budget_input() {
+  expect(reuse_budget_bytes("0") == 0 && reuse_budget_bytes("4096") == (size_t(4096) << 20),
+         "reuse budget: 0 and 4096 MiB are read");
+  for (const char* bad : {"", "-1", "12abc", " 12", "+5", "0x10", "1e3", "18446744073709551615", "17592186044416"}) {
+    bool refused = false;
+    try {
+      reuse_budget_bytes(bad);
+    } catch (const std::exception&) {
+      refused = true;
+    }
+    expect(refused, std::string("reuse budget: --reuse-mb '") + bad + "' is refused");
+  }
+  bool over = false;
+  try {
+    plan_with_reuse(std::numeric_limits<size_t>::max() - 5, size_t(1) << 20);
+  } catch (const std::overflow_error&) {
+    over = true;
+  }
+  expect(over, "reuse budget: a plan plus a budget past the largest size is refused");
+}
+
 int main(int argc, char** argv) {
   const std::string only = argc > 1 ? argv[1] : "";
   struct Case {
@@ -809,9 +1156,20 @@ int main(int argc, char** argv) {
                {"forced", test_forced},         {"forced-jobs", test_forced_jobs},
                {"reuse", test_reuse_hit_miss_partial}, {"reuse-bound", test_reuse_bound},
                {"reuse-restart", test_reuse_restart}, {"reuse-stage1-off", test_reuse_stage1_off},
-               {"reuse-fragmented", test_reuse_fragmented_open}};
+               {"reuse-fragmented", test_reuse_fragmented_open}, {"reuse-kv-oracle", test_reuse_kv_oracle},
+               {"reuse-open-checks", test_reuse_open_checks}, {"reuse-interleaved", test_reuse_interleaved},
+               {"reuse-copy-fail", test_reuse_copy_fail}, {"reuse-chunk", test_reuse_chunk_change},
+               {"reuse-state-only", test_reuse_state_only}, {"reuse-budget-input", test_reuse_budget_input}};
+  int ran = 0;
   for (const Case& c : cases) {
-    if (only.empty() || only == c.name) c.fn();
+    if (only.empty() || only == c.name) {
+      c.fn();
+      ++ran;
+    }
+  }
+  if (ran == 0) {  // a misspelt case must not pass for a green run
+    std::printf("no case named %s\n", only.c_str());
+    return 2;
   }
   std::printf("%s\n", failures ? "FAIL" : "all ok");
   return failures ? 1 : 0;

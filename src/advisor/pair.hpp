@@ -58,6 +58,8 @@ class StageModel {
   // one position and the state after a prefix, in bytes; positions a state may be taken at are multiples of
   // reuse_align().
   virtual size_t reuse_kv_bytes() const { return 0; }
+  // The most positions a conversation holds (no limit known: the largest value).
+  virtual uint64_t max_context() const { return UINT64_MAX; }
   virtual size_t reuse_state_bytes() const { return 0; }
   virtual uint32_t reuse_align() const { return 1; }
   // The store's memory, taken once (the stage frees it with itself).
@@ -127,9 +129,11 @@ class Driver {
 // The last stage of a pair: takes OPEN, ROWS, CANCEL and CLOSE from the link it listens on, runs its layers, and
 // answers a chunk without FINAL by ACK and a FINAL chunk by TOKEN with the pick of its last row. A chunk that does
 // not start at the conversation's position, or a run that throws, ends that conversation with ERROR; a lost
-// connection drops every conversation that crossed it. With `reuse`, an OPEN that carries the prompt's reuse fields
-// resumes from the largest point named that this stage holds and is answered by ACK at it; an OPEN without them is
-// handled as before (no answer, nothing stored).
+// connection drops every conversation that crossed it. The RESUME flag alone asks for reuse: an OPEN without it is
+// handled as before (payload not read, no answer, nothing stored). With `reuse`, a flagged OPEN is checked first
+// (PrefixReuse::check_offer; ERROR protocol and nothing opened if it fails), resumes from the largest point named that
+// this stage holds and is answered by an empty ACK at it; its prefill chunks must then sit on this stage's chunk grid.
+// Without `reuse` a flagged OPEN is answered by ACK 0, its payload not read.
 class StageServer {
  public:
   // A connection holds at most this many open conversations: each holds its cache on the GPU, and an OPEN beyond

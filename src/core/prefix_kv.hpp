@@ -37,7 +37,9 @@ namespace ragon {
 class ArenaAlloc {
  public:
   ArenaAlloc(size_t size, size_t align);
-  bool alloc(size_t bytes, size_t* offset);  // false: no free range is large enough
+  // false: no free range is large enough, or bytes is 0 (a zero-length range would share its offset with the next
+  // allocation, and releasing one would free the other's bytes).
+  bool alloc(size_t bytes, size_t* offset);
   void release(size_t offset);
   size_t size() const { return size_; }
   size_t in_use() const { return in_use_; }
@@ -74,6 +76,8 @@ class PrefixKvTree {
     std::vector<int> path;   // the nodes from the root's first child to the one holding position len - 1
   };
 
+  // bytes_per_token 0 in buffer mode: a model whose state alone carries the prefix (recurrent layers only); runs
+  // then hold no buffer and segments() is empty.
   PrefixKvTree(size_t budget_bytes, size_t bytes_per_token, size_t state_bytes, Ops ops);
   ~PrefixKvTree();
   PrefixKvTree(const PrefixKvTree&) = delete;
@@ -98,13 +102,16 @@ class PrefixKvTree {
   // Stores the KV of prompt[0, q) (the active session holds it), splitting runs so that each position in `cuts`
   // (sorted, in (0, q]) is a node end. Returns the cut nodes still without a state: (node, position) pairs for
   // set_state. Nothing is evicted that was stamped at or after `epoch`; when the budget cannot make room the insert
-  // keeps what it has stored.
+  // keeps what it has stored. A `store` that throws adds no run (its buffer is given back) and rethrows.
   // In paged mode each new node [start, e) holds the session's pages for its run (Ops::hold), and the KV needs no
   // room in the budget. `scope` is the share scope the prompt is stored under (see match()).
   std::vector<std::pair<int, int>> insert(const std::vector<int>& prompt, int q, const std::vector<int>& cuts,
                                           uint64_t epoch, uint64_t scope = 0);
   // Gives node `node` a state buffer of state_bytes (allocated here, accounted in the budget); returns it, or nullptr.
   void* add_state(int node, uint64_t epoch);
+  // The same, with `fill` copying the state into the buffer before the node holds it: a fill that throws leaves the
+  // node without a state (the buffer given back) and rethrows, so a failed copy is never found by best_state().
+  void* add_state(int node, uint64_t epoch, const std::function<void(void*)>& fill);
 
   // Evicts the least recently used live leaf whatever its stamp (the engine's reclaim of pool pages before idle
   // sessions, §5.3 "A full pool"), never one of the nodes in `keep` (P4c: the path an admitted prompt resumes from);
@@ -117,6 +124,7 @@ class PrefixKvTree {
   int nodes() const;     // live nodes, the root excluded
   int states() const;
   int buffers() const;
+  size_t buffer_slots() const { return bufs_.size(); }  // buffer descriptors on the host, live or not
   bool paged() const { return paged_; }
   int pages_held() const;  // the page references the tree holds, a page counted once per node holding it
   // Paged mode: each live node's page ids (its references; KvPool::reclaimable counts what evicting them frees), the
@@ -153,6 +161,7 @@ class PrefixKvTree {
   std::vector<Node> nodes_;  // nodes_[0] is the root (the empty prefix)
   std::vector<Buffer> bufs_;
   std::vector<int> free_nodes_;
+  std::vector<int> free_bufs_;  // bufs_ slots whose buffer was released: reused, so bufs_ stays within what fits
 };
 
 }  // namespace ragon

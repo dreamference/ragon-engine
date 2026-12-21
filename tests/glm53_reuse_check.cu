@@ -60,7 +60,7 @@ int main(int argc, char** argv) {
     const int last = ragon::Glm53Config::from_file(dir + "/config.json").layers - 1;
     const size_t budget = size_t(512) << 20;
     const size_t plain = Glm53StageModel::plan_bytes(dir, 0, last, kChunk, kContext, 1);
-    const size_t with = Glm53StageModel::plan_bytes(dir, 0, last, kChunk, kContext, 1, budget);
+    const size_t with = ragon::advisor::plan_with_reuse(plain, budget);
     expect(with - plain == budget, "the memory plan counts the reuse store's budget (" +
                                        std::to_string(budget >> 20) + " MiB)");
     Glm53StageModel st(dir, 0, last, kChunk, kContext);
