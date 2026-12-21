@@ -19,7 +19,9 @@
 #include <fstream>
 #include <functional>
 #include <list>
+#include <memory>
 #include <mutex>
+#include <new>
 #include <random>
 #include <string>
 #include <thread>
@@ -34,6 +36,26 @@
 using namespace ragon::link;
 using namespace ragon::link::standin;
 using Clock = std::chrono::steady_clock;
+
+// Allocation faults: every allocation on the thread that sets t_fail_all fails, or the next allocation of exactly
+// g_fail_bytes on any thread does (once); with g_sticky set, every later allocation on that thread fails too until
+// g_sticky is cleared.
+static thread_local bool t_fail_all = false;
+static thread_local bool t_hit = false;
+static std::atomic<size_t> g_fail_bytes{0};
+static std::atomic<bool> g_sticky{false};
+void* operator new(std::size_t n) {
+  if (t_fail_all || (t_hit && g_sticky.load())) throw std::bad_alloc();
+  size_t armed = n;
+  if (n > 0 && g_fail_bytes.compare_exchange_strong(armed, 0)) {
+    t_hit = true;
+    throw std::bad_alloc();
+  }
+  if (void* p = std::malloc(n ? n : 1)) return p;
+  throw std::bad_alloc();
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 
 namespace {
 
@@ -840,6 +862,171 @@ void test_verdict() {
   }
 }
 
+
+// A pair of links with a 16 KiB window per session (the largest message too): stage 0 dials stage 1.
+struct SmallPair {
+  Model m;
+  OwnKey k0 = random_key(), k1 = random_key();
+  std::unique_ptr<Link> l1, l0;
+  SmallPair() {
+    m.row_bytes = 4096;
+    LinkConfig c1 = config(m, 1, true, k1, {k0.pub});
+    LinkConfig c0 = config(m, 0, false, k0, {k1.pub});
+    for (LinkConfig* c : {&c0, &c1}) c->window = c->max_message = 16u << 10;
+    l1 = std::make_unique<Link>(c1);
+    c0.port = l1->port();
+    l0 = std::make_unique<Link>(c0);
+    l0->wait_up(Ms(3000));
+    l1->wait_up(Ms(3000));
+  }
+  // The next message on `l`, skipping UP and DOWN events; false after `wait`.
+  static bool message(Link& l, Event* ev, Ms wait) {
+    auto t = Clock::now();
+    while (since_ms(t) < wait.count()) {
+      if (l.next(ev, Ms(50)) && ev->type == Event::Type::kMessage) return true;
+    }
+    return false;
+  }
+};
+
+Header open_header(uint32_t session) {
+  Header h;
+  h.kind = Kind::Open;
+  h.session = session;
+  return h;
+}
+
+// Taking a message allocates nothing: the credit it returns is kept in the session's entry, made when its first frame
+// arrived, so a stage whose heap is exhausted still takes its messages and the sender's window still opens.
+void test_next_no_alloc() {
+  SmallPair p;
+  const uint32_t e = p.l0->epoch();
+  expect(p.l0->send(e, open_header(7), std::vector<uint8_t>(5000, 7), Ms(1000)) == Code::kNone,
+         "next without allocation: a 5,000-byte OPEN is sent");
+  // Wait for the message to be queued at stage 1 before taking it with every allocation failing.
+  auto t = Clock::now();
+  Event ev;
+  bool took = false, threw = false;
+  while (since_ms(t) < 3000 && !took && !threw) {
+    t_fail_all = true;
+    try {
+      took = p.l1->next(&ev, Ms(50)) && ev.type == Event::Type::kMessage;
+    } catch (const std::bad_alloc&) {
+      threw = true;
+    }
+    t_fail_all = false;
+  }
+  expect(!threw && took && ev.msg.h.session == 7 && ev.msg.payload.size() == 5000,
+         std::string("next without allocation: stage 1 takes the OPEN with every allocation failing (") +
+             (threw ? "next() threw bad_alloc" : took ? "taken" : "nothing taken") + ")");
+  // The 5,000 bytes came back as credit: a message the size of the whole window goes on the same session.
+  Header rows;
+  rows.kind = Kind::Rows;
+  rows.session = 7;
+  rows.rows = 4;
+  expect(p.l0->send(e, rows, std::vector<uint8_t>(4 * p.m.row_bytes, 1), Ms(2000)) == Code::kNone,
+         "next without allocation: the credit returns and a 16 KiB ROWS fills the window");
+  expect(SmallPair::message(*p.l1, &ev, Ms(3000)) && ev.msg.h.kind == Kind::Rows && ev.msg.h.session == 7,
+         "next without allocation: the ROWS arrives");
+}
+
+// A send whose queue entry cannot be allocated answers kOom: it queues nothing and charges nothing to the window.
+void test_send_oom() {
+  SmallPair p;
+  const uint32_t e = p.l0->epoch();
+  Code c = Code::kNone;
+  bool threw = false;
+  std::vector<uint8_t> half(8192, 9);
+  t_fail_all = true;
+  try {
+    c = p.l0->send(e, open_header(9), std::move(half), Ms(100));
+  } catch (const std::bad_alloc&) {
+    threw = true;
+  }
+  t_fail_all = false;
+  expect(!threw && c == Code::kOom, std::string("send oom: a send with every allocation failing answers kOom (") +
+                                        (threw ? "threw bad_alloc" : code_name(c)) + ")");
+  expect(p.l0->send(e, open_header(9), std::vector<uint8_t>(16u << 10, 3), Ms(500)) == Code::kNone,
+         "send oom: the failed send charged nothing, a 16 KiB OPEN on the same session goes at once");
+  Event ev;
+  expect(SmallPair::message(*p.l1, &ev, Ms(3000)) && ev.msg.h.session == 9 && ev.msg.payload.size() == (16u << 10),
+         "send oom: stage 1 receives the 16 KiB OPEN and not the failed one");
+}
+
+// An allocation that fails on the I/O thread (here a message's assembly) ends the connection with kOom; the process
+// lives, the pair reconnects, and the next message is delivered.
+void test_io_oom() {
+  SmallPair p;
+  const uint32_t e = p.l0->epoch();
+  std::vector<uint8_t> payload(12345, 4);  // made before the fault is armed: only stage 1's assembly is that size
+  g_fail_bytes = 12345;
+  expect(p.l0->send(e, open_header(11), std::move(payload), Ms(1000)) == Code::kNone,
+         "io oom: a 12,345-byte OPEN is sent");
+  Event ev;
+  bool down = false, up = false;
+  Code why = Code::kNone;
+  auto t = Clock::now();
+  while (since_ms(t) < 5000 && !up) {
+    if (!p.l1->next(&ev, Ms(50))) continue;
+    if (ev.type == Event::Type::kDown && !down) {
+      down = true;
+      why = ev.code;
+    }
+    if (ev.type == Event::Type::kUp && down) up = true;
+  }
+  g_fail_bytes = 0;
+  expect(down && why == Code::kOom && p.l1->stats().last_failure.find("out of memory") != std::string::npos,
+         std::string("io oom: stage 1 drops the connection with oom (") + (down ? code_name(why) : "no drop") + ", " +
+             p.l1->stats().last_failure + ")");
+  expect(up, "io oom: the pair reconnects");
+  p.l0->wait_up(Ms(3000));
+  const uint32_t e2 = p.l0->epoch();
+  expect(e2 != 0 && e2 != e, "io oom: stage 0 is on a new connection");
+  expect(p.l0->send(e2, open_header(12), std::vector<uint8_t>(100, 5), Ms(1000)) == Code::kNone &&
+             SmallPair::message(*p.l1, &ev, Ms(3000)) && ev.msg.h.session == 12 && ev.msg.payload.size() == 100,
+         "io oom: the next message is delivered on the new connection");
+}
+
+// The same fault, but every allocation on the I/O thread fails from then on for 300 ms: the reason in words and the
+// event queue cannot grow, and stage 1 still gets its DOWN (oom) so it can free the connection's conversations; a new
+// connection that arrives meanwhile is closed, and once memory is back the pair reconnects and delivers.
+void test_io_oom_sustained() {
+  SmallPair p;
+  const uint32_t e = p.l0->epoch();
+  std::vector<uint8_t> payload(12345, 6);
+  g_sticky = true;
+  g_fail_bytes = 12345;
+  expect(p.l0->send(e, open_header(13), std::move(payload), Ms(1000)) == Code::kNone,
+         "io oom sustained: a 12,345-byte OPEN is sent");
+  Event ev;
+  bool down = false;
+  Code why = Code::kNone;
+  uint32_t down_epoch = 0;
+  auto t = Clock::now();
+  while (since_ms(t) < 3000 && !down) {
+    if (p.l1->next(&ev, Ms(50)) && ev.type == Event::Type::kDown) {
+      down = true;
+      why = ev.code;
+      down_epoch = ev.epoch;
+    }
+  }
+  std::this_thread::sleep_for(Ms(300));
+  g_sticky = false;
+  g_fail_bytes = 0;
+  expect(down && why == Code::kOom && down_epoch != 0,
+         std::string("io oom sustained: stage 1 gets its DOWN (") + (down ? code_name(why) : "none") + ", epoch " +
+             std::to_string(down_epoch) + ") with the I/O thread out of memory");
+  bool up = false;
+  t = Clock::now();
+  while (since_ms(t) < 5000 && !up) up = p.l1->next(&ev, Ms(50)) && ev.type == Event::Type::kUp;
+  expect(up, "io oom sustained: the pair reconnects once memory is back");
+  p.l0->wait_up(Ms(3000));
+  const uint32_t e2 = p.l0->epoch();
+  expect(e2 != 0 && e2 != e && p.l0->send(e2, open_header(14), std::vector<uint8_t>(100, 5), Ms(1000)) == Code::kNone &&
+             SmallPair::message(*p.l1, &ev, Ms(3000)) && ev.msg.h.session == 14,
+         "io oom sustained: the next message is delivered on the new connection");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -862,6 +1049,10 @@ int main(int argc, char** argv) {
       {"overtake", test_decode_overtakes_prefill},
       {"big_chunk", test_big_chunk},
       {"verdict", test_verdict},
+      {"next_no_alloc", test_next_no_alloc},
+      {"send_oom", test_send_oom},
+      {"io_oom", test_io_oom},
+      {"io_oom_sustained", test_io_oom_sustained},
   };
   for (const Case& c : cases) {
     if (!only.empty() && only != c.name) continue;

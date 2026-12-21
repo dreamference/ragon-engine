@@ -5,8 +5,9 @@
 // Host only, no model: the stand-in stage (link/standin.hpp) and tests/link_tests.cpp drive it.
 #pragma once
 
-#include <chrono>
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -85,7 +86,8 @@ class Link {
 
   // Queues a session message for the connection `epoch`. Blocks while the session's window at the receiver is full
   // (back-pressure), at most `wait`: kWindowFull then. kPeerLost when the connection is down or not `epoch`.
-  // The link fills in epoch, seq and bytes and splits the message into fragments.
+  // kOom when queueing it cannot allocate (nothing queued or charged). The link fills in epoch, seq and bytes and
+  // splits the message into fragments.
   Code send(uint32_t epoch, Header h, std::vector<uint8_t> payload, Ms wait);
   // The next event, waiting at most `wait`; false on timeout or when stopped.
   bool next(Event* e, Ms wait);
@@ -122,7 +124,9 @@ class Link {
   std::string identity_mismatch(const Identity& peer, uint64_t peer_window) const;
   void adopt_locked(Conn c);
   void drop(Code code, const std::string& why);
+  // Never throws: the reason in words is best effort, the DOWN event always reaches next() (lost_).
   void drop_locked(Code code, const std::string& why);
+  void drop_oom();  // an allocation failed on the I/O thread: the connection ends
   bool fill_write_buffer();
   void handle_frame(const Header& h, const uint8_t* payload);
   void wake();
@@ -142,9 +146,24 @@ class Link {
   int conn_fd_ = -1;              // the current connection's socket, for stats()
   uint64_t peer_window_ = 0;
   std::map<uint32_t, OutSession> out_;
-  std::map<uint32_t, uint64_t> credit_due_;  // payload bytes the stage took, to return to the sender
-  std::map<uint32_t, uint64_t> held_;        // payload bytes received and not yet taken, per session
+  struct Received {
+    uint64_t held = 0;  // payload bytes received and not yet taken by the stage
+    uint64_t due = 0;   // payload bytes the stage took, to return to the sender as CREDIT
+  };
+  // Per session: made by the I/O thread with the first frame that brings bytes, so next() hands a message over
+  // without allocating; erased once nothing is held or due.
+  std::map<uint32_t, Received> received_;
   std::deque<Event> events_;
+  // DOWN events that could not be queued for want of memory, oldest first, each with the number of events queued
+  // ahead of it: next() hands each out in its place without allocating. Eight is eight connections lost in a row
+  // with no event taken between them; a ninth is not kept.
+  struct LostDown {
+    uint32_t epoch = 0;
+    Code code = Code::kNone;
+    size_t ahead = 0;
+  };
+  std::array<LostDown, 8> lost_{};
+  size_t lost_n_ = 0;
   uint64_t connections_ = 0;
   std::string last_failure_;
   std::deque<double> rtt_ms_;

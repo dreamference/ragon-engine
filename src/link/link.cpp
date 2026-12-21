@@ -30,6 +30,9 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
+// Made at start-up, so ending a connection for want of memory needs none.
+const std::string kOomWhy = "out of memory on the link's I/O thread";
+
 uint64_t now_ns() {
   return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count());
 }
@@ -258,9 +261,21 @@ Code Link::send(uint32_t epoch, Header h, std::vector<uint8_t> payload, Ms wait)
       return Code::kWindowFull;
     }
   }
-  OutSession& s = out_[h.session];
-  s.outstanding += payload.size();
-  s.q.push_back(OutMsg{h, std::move(payload), 0});
+  // The bytes count against the window only once the message is queued: an allocation that fails (the session's
+  // entry, the queue's block) queues nothing, charges nothing and answers kOom, so no credit is held for bytes never
+  // sent.
+  try {
+    auto [it, fresh] = out_.try_emplace(h.session);
+    try {
+      it->second.q.push_back(OutMsg{h, std::move(payload), 0});
+    } catch (const std::bad_alloc&) {
+      if (fresh) out_.erase(it);
+      throw;
+    }
+    it->second.outstanding += h.bytes;
+  } catch (const std::bad_alloc&) {
+    return Code::kOom;
+  }
   lk.unlock();
   wake();
   return Code::kNone;
@@ -268,22 +283,35 @@ Code Link::send(uint32_t epoch, Header h, std::vector<uint8_t> payload, Ms wait)
 
 bool Link::next(Event* e, Ms wait) {
   std::unique_lock lk(mu_);
-  cv_.wait_for(lk, wait, [&] { return stopping_ || !events_.empty(); });
+  cv_.wait_for(lk, wait, [&] { return stopping_ || !events_.empty() || lost_n_ > 0; });
+  if (lost_n_ > 0 && lost_[0].ahead == 0) {  // a DOWN that could not be queued, in its place
+    e->type = Event::Type::kDown;
+    e->epoch = lost_[0].epoch;
+    e->code = lost_[0].code;
+    e->why.clear();
+    e->msg = Message{};
+    std::move(lost_.begin() + 1, lost_.begin() + lost_n_, lost_.begin());
+    --lost_n_;
+    return true;
+  }
   if (events_.empty()) return false;
   *e = std::move(events_.front());
   events_.pop_front();
+  for (size_t i = 0; i < lost_n_; ++i) --lost_[i].ahead;
   if (e->type == Event::Type::kMessage && e->epoch == epoch_ && epoch_ != 0) {
-    // The stage took the message: its bytes leave the window and go back to the sender as credit.
-    uint64_t n = e->msg.payload.size();
-    auto it = held_.find(e->msg.h.session);
-    if (it != held_.end()) {
-      it->second -= std::min(it->second, n);
-      if (it->second == 0) held_.erase(it);
-    }
-    if (n > 0) {
-      credit_due_[e->msg.h.session] += n;
-      lk.unlock();
-      wake();
+    // The stage took the message: its bytes leave the window and go back to the sender as credit. The frames that
+    // brought them made the session's entry, so this moves bytes within it and allocates nothing: a message is
+    // either still queued or delivered with its credit due, never half accounted.
+    const uint64_t n = e->msg.payload.size();
+    auto it = received_.find(e->msg.h.session);
+    if (it != received_.end()) {
+      it->second.held -= std::min(it->second.held, n);
+      it->second.due += n;
+      if (it->second.held == 0 && it->second.due == 0) received_.erase(it);
+      if (n > 0) {
+        lk.unlock();
+        wake();
+      }
     }
   }
   return true;
@@ -495,6 +523,18 @@ void Link::acceptor_loop() {
   }
 }
 
+void Link::drop_oom() {
+  std::lock_guard lk(mu_);
+  if (conn_.fd >= 0 || epoch_ != 0) {
+    drop_locked(Code::kOom, kOomWhy);
+    return;
+  }
+  try {  // no connection to end (a new one failed before it was adopted): only the reason, best effort
+    last_failure_ = kOomWhy;
+  } catch (const std::bad_alloc&) {
+  }
+}
+
 void Link::drop_locked(Code code, const std::string& why) {
   close_conn(conn_);
   checker_.reset();
@@ -508,15 +548,24 @@ void Link::drop_locked(Code code, const std::string& why) {
   e.type = Event::Type::kDown;
   e.epoch = epoch_;
   e.code = code;
-  e.why = why;
   epoch_ = 0;
   conn_fd_ = -1;
   peer_window_ = 0;
   out_.clear();  // queued messages of the dead connection's conversations are dropped with them
-  credit_due_.clear();
-  held_.clear();
-  last_failure_ = why;
-  events_.push_back(std::move(e));
+  received_.clear();
+  // The connection is down from here (epoch 0: every send answers kPeerLost). Its reason in words is best effort; its
+  // DOWN event is not: a stage frees the connection's conversations on it, so one that cannot be queued is kept in a
+  // fixed slot and next() hands it out in its place.
+  try {
+    e.why = why;
+    last_failure_ = why;
+  } catch (const std::bad_alloc&) {
+  }
+  try {
+    events_.push_back(std::move(e));
+  } catch (const std::bad_alloc&) {
+    if (lost_n_ < lost_.size()) lost_[lost_n_++] = LostDown{e.epoch, code, events_.size()};
+  }
   cv_.notify_all();
 }
 
@@ -535,7 +584,21 @@ void Link::adopt_locked(Conn c) {
   int lowat = int(cfg_.fragment_bytes);
   setsockopt(c.fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &lowat, sizeof(lowat));
 #endif
-  checker_ = std::make_unique<Checker>(c.epoch, cfg_.me.row_bytes, cfg_.fragment_bytes, cfg_.max_message);
+  // Everything the connection needs is allocated before any state changes: out of memory the new connection is
+  // closed and the link stays as it was (down), and the peer dials again.
+  std::unique_ptr<Checker> checker;
+  try {
+    checker = std::make_unique<Checker>(c.epoch, cfg_.me.row_bytes, cfg_.fragment_bytes, cfg_.max_message);
+    Event e;
+    e.type = Event::Type::kUp;
+    e.epoch = c.epoch;
+    e.why = fingerprint(c.peer_key);
+    events_.push_back(std::move(e));
+  } catch (const std::bad_alloc&) {
+    close_conn(c);
+    throw;
+  }
+  checker_ = std::move(checker);
   send_seq_ = 1;
   last_rx_ = Clock::now();
   next_ping_ = last_rx_;
@@ -549,11 +612,6 @@ void Link::adopt_locked(Conn c) {
   woff_ = 0;
   assembling_.clear();
   ctrl_.clear();
-  Event e;
-  e.type = Event::Type::kUp;
-  e.epoch = c.epoch;
-  e.why = fingerprint(c.peer_key);
-  events_.push_back(std::move(e));
   conn_ = std::move(c);
   cv_.notify_all();
 }
@@ -568,12 +626,13 @@ bool Link::fill_write_buffer() {
     ctrl_.pop_front();
   } else {
     lk.lock();
-    if (!credit_due_.empty()) {
-      auto it = credit_due_.begin();
+    auto due = std::find_if(received_.begin(), received_.end(), [](const auto& kv) { return kv.second.due > 0; });
+    if (due != received_.end()) {
       h.kind = Kind::Credit;
-      h.session = it->first;
-      h.step = it->second;
-      credit_due_.erase(it);
+      h.session = due->first;
+      h.step = due->second.due;
+      due->second.due = 0;
+      if (due->second.held == 0) received_.erase(due);
     } else {
       // The session whose head message has the fewest bytes left goes first: a decode row overtakes a prefill chunk.
       auto best = out_.end();
@@ -658,7 +717,7 @@ void Link::handle_frame(const Header& h, const uint8_t* payload) {
       break;
   }
   std::lock_guard lk(mu_);
-  uint64_t& held = held_[h.session];
+  uint64_t& held = received_[h.session].held;
   held += h.bytes;
   if (held > cfg_.window) {
     drop_locked(Code::kProtocol, "the peer overran session " + std::to_string(h.session) + "'s window");
@@ -691,125 +750,133 @@ void Link::io_loop() {
   block_sigpipe();
   constexpr size_t kReadChunk = 256u << 10;
   for (;;) {
-    {
-      std::unique_lock lk(mu_);
-      if (stopping_) break;
-      if (incoming_) {
-        // The listener's peer came back on a new connection: the old one is dead even if no error showed yet.
-        if (conn_.fd >= 0) drop_locked(Code::kPeerLost, "replaced by a new connection from the peer");
-        adopt_locked(std::move(*incoming_));
-        incoming_.reset();
+    // An allocation that fails on this thread (the read buffer, a frame's assembly, its event, a PING, a CREDIT, a
+    // new connection's state) ends the connection, never the process: every conversation on it fails as on any lost
+    // connection and the peer reconnects. A 64 MiB message is assembled here, the largest allocation on a request's path.
+    try {
+      {
+        std::unique_lock lk(mu_);
+        if (stopping_) break;
+        if (incoming_) {
+          // The listener's peer came back on a new connection: the old one is dead even if no error showed yet.
+          if (conn_.fd >= 0) drop_locked(Code::kPeerLost, "replaced by a new connection from the peer");
+          Conn c = std::move(*incoming_);
+          incoming_.reset();
+          adopt_locked(std::move(c));
+          continue;
+        }
+      }
+      if (conn_.fd < 0) {
+        pollfd p{wake_[0], POLLIN, 0};
+        poll(&p, 1, 200);
+        char buf[64];
+        while (read(wake_[0], buf, sizeof(buf)) > 0) {
+        }
         continue;
       }
-    }
-    if (conn_.fd < 0) {
-      pollfd p{wake_[0], POLLIN, 0};
-      poll(&p, 1, 200);
-      char buf[64];
-      while (read(wake_[0], buf, sizeof(buf)) > 0) {
+      bool want_out = false;
+      // Read what is there, then write: each side is capped per turn (4 MiB, 0.04 s at 1 GB/s) so a steady stream one
+      // way never starves the PONGs and credits the other way.
+      constexpr size_t kTurnBytes = 4u << 20;
+      size_t turn = 0;
+      while (conn_.fd >= 0 && turn < kTurnBytes) {
+        if (roff_ == rbuf_.size()) {
+          rbuf_.clear();
+          roff_ = 0;
+        } else if (roff_ > (1u << 20)) {
+          rbuf_.erase(rbuf_.begin(), rbuf_.begin() + long(roff_));
+          roff_ = 0;
+        }
+        size_t have = rbuf_.size();
+        rbuf_.resize(have + kReadChunk);
+        int n = SSL_read(conn_.ssl, rbuf_.data() + have, int(kReadChunk));
+        rbuf_.resize(have + size_t(std::max(n, 0)));
+        if (n <= 0) {
+          int err = SSL_get_error(conn_.ssl, n);
+          if (err == SSL_ERROR_WANT_READ) break;
+          if (err == SSL_ERROR_WANT_WRITE) {
+            want_out = true;
+            break;
+          }
+          drop(Code::kPeerLost, err == SSL_ERROR_ZERO_RETURN ? "the peer closed the connection"
+                                                             : "connection lost: " + tls_error() + " (" +
+                                                                   std::string(strerror(errno)) + ")");
+          break;
+        }
+        last_rx_ = Clock::now();
+        turn += size_t(n);
+        while (conn_.fd >= 0 && rbuf_.size() - roff_ >= kHeaderBytes) {
+          Header h;
+          if (!decode(rbuf_.data() + roff_, &h)) {
+            drop(Code::kProtocol, "bad magic");
+            break;
+          }
+          if (h.bytes > cfg_.fragment_bytes) {
+            drop(Code::kProtocol, "frame of " + std::to_string(h.bytes) + " bytes");
+            break;
+          }
+          if (rbuf_.size() - roff_ < kHeaderBytes + h.bytes) break;
+          std::string bad = checker_->check(h);
+          if (!bad.empty()) {
+            drop(Code::kProtocol, "protocol error: " + bad);
+            break;
+          }
+          ++frames_received_;
+          handle_frame(h, rbuf_.data() + roff_ + kHeaderBytes);
+          if (conn_.fd < 0) break;
+          roff_ += kHeaderBytes + h.bytes;
+        }
       }
-      continue;
-    }
-    bool want_out = false;
-    // Read what is there, then write: each side is capped per turn (4 MiB, 0.04 s at 1 GB/s) so a steady stream one
-    // way never starves the PONGs and credits the other way.
-    constexpr size_t kTurnBytes = 4u << 20;
-    size_t turn = 0;
-    while (conn_.fd >= 0 && turn < kTurnBytes) {
-      if (roff_ == rbuf_.size()) {
-        rbuf_.clear();
-        roff_ = 0;
-      } else if (roff_ > (1u << 20)) {
-        rbuf_.erase(rbuf_.begin(), rbuf_.begin() + long(roff_));
-        roff_ = 0;
-      }
-      size_t have = rbuf_.size();
-      rbuf_.resize(have + kReadChunk);
-      int n = SSL_read(conn_.ssl, rbuf_.data() + have, int(kReadChunk));
-      rbuf_.resize(have + size_t(std::max(n, 0)));
-      if (n <= 0) {
+      // A turn that stopped at the cap leaves work poll() cannot see (bytes TLS already decrypted, or a write the
+      // socket would take): the next turn starts at once.
+      bool capped = turn >= kTurnBytes;
+      turn = 0;
+      while (conn_.fd >= 0 && turn < kTurnBytes) {
+        if (woff_ == wbuf_.size()) {
+          wbuf_.clear();
+          woff_ = 0;
+          if (!fill_write_buffer()) break;
+        }
+        int n = SSL_write(conn_.ssl, wbuf_.data() + woff_, int(wbuf_.size() - woff_));
+        if (n > 0) {
+          woff_ += size_t(n);
+          turn += size_t(n);
+          continue;
+        }
         int err = SSL_get_error(conn_.ssl, n);
-        if (err == SSL_ERROR_WANT_READ) break;
         if (err == SSL_ERROR_WANT_WRITE) {
           want_out = true;
           break;
         }
-        drop(Code::kPeerLost, err == SSL_ERROR_ZERO_RETURN ? "the peer closed the connection"
-                                                           : "connection lost: " + tls_error() + " (" +
-                                                                 std::string(strerror(errno)) + ")");
-        break;
+        if (err == SSL_ERROR_WANT_READ) break;
+        drop(Code::kPeerLost, "connection lost on write: " + tls_error() + " (" + std::string(strerror(errno)) + ")");
       }
-      last_rx_ = Clock::now();
-      turn += size_t(n);
-      while (conn_.fd >= 0 && rbuf_.size() - roff_ >= kHeaderBytes) {
-        Header h;
-        if (!decode(rbuf_.data() + roff_, &h)) {
-          drop(Code::kProtocol, "bad magic");
-          break;
-        }
-        if (h.bytes > cfg_.fragment_bytes) {
-          drop(Code::kProtocol, "frame of " + std::to_string(h.bytes) + " bytes");
-          break;
-        }
-        if (rbuf_.size() - roff_ < kHeaderBytes + h.bytes) break;
-        std::string bad = checker_->check(h);
-        if (!bad.empty()) {
-          drop(Code::kProtocol, "protocol error: " + bad);
-          break;
-        }
-        ++frames_received_;
-        handle_frame(h, rbuf_.data() + roff_ + kHeaderBytes);
-        if (conn_.fd < 0) break;
-        roff_ += kHeaderBytes + h.bytes;
-      }
-    }
-    // A turn that stopped at the cap leaves work poll() cannot see (bytes TLS already decrypted, or a write the
-    // socket would take): the next turn starts at once.
-    bool capped = turn >= kTurnBytes;
-    turn = 0;
-    while (conn_.fd >= 0 && turn < kTurnBytes) {
-      if (woff_ == wbuf_.size()) {
-        wbuf_.clear();
-        woff_ = 0;
-        if (!fill_write_buffer()) break;
-      }
-      int n = SSL_write(conn_.ssl, wbuf_.data() + woff_, int(wbuf_.size() - woff_));
-      if (n > 0) {
-        woff_ += size_t(n);
-        turn += size_t(n);
+      capped = capped || turn >= kTurnBytes;
+      if (conn_.fd < 0) continue;
+      auto now = Clock::now();
+      if (now - last_rx_ > cfg_.dead_after) {
+        drop(Code::kPeerLost, "nothing received for " + std::to_string(cfg_.dead_after.count()) + " ms");
         continue;
       }
-      int err = SSL_get_error(conn_.ssl, n);
-      if (err == SSL_ERROR_WANT_WRITE) {
-        want_out = true;
-        break;
+      if (now >= next_ping_) {
+        Header ping;
+        ping.kind = Kind::Ping;
+        ping.step = now_ns();
+        ctrl_.push_back(ping);
+        next_ping_ = now + cfg_.ping_every;
+        continue;
       }
-      if (err == SSL_ERROR_WANT_READ) break;
-      drop(Code::kPeerLost, "connection lost on write: " + tls_error() + " (" + std::string(strerror(errno)) + ")");
-    }
-    capped = capped || turn >= kTurnBytes;
-    if (conn_.fd < 0) continue;
-    auto now = Clock::now();
-    if (now - last_rx_ > cfg_.dead_after) {
-      drop(Code::kPeerLost, "nothing received for " + std::to_string(cfg_.dead_after.count()) + " ms");
-      continue;
-    }
-    if (now >= next_ping_) {
-      Header ping;
-      ping.kind = Kind::Ping;
-      ping.step = now_ns();
-      ctrl_.push_back(ping);
-      next_ping_ = now + cfg_.ping_every;
-      continue;
-    }
-    auto until = std::min(next_ping_, last_rx_ + cfg_.dead_after);
-    int timeout = capped ? 0 : int(std::chrono::duration_cast<Ms>(until - now).count()) + 1;
-    pollfd fds[2] = {{conn_.fd, short(POLLIN | (want_out ? POLLOUT : 0)), 0}, {wake_[0], POLLIN, 0}};
-    poll(fds, 2, timeout);
-    if (fds[1].revents) {
-      char buf[64];
-      while (read(wake_[0], buf, sizeof(buf)) > 0) {
+      auto until = std::min(next_ping_, last_rx_ + cfg_.dead_after);
+      int timeout = capped ? 0 : int(std::chrono::duration_cast<Ms>(until - now).count()) + 1;
+      pollfd fds[2] = {{conn_.fd, short(POLLIN | (want_out ? POLLOUT : 0)), 0}, {wake_[0], POLLIN, 0}};
+      poll(fds, 2, timeout);
+      if (fds[1].revents) {
+        char buf[64];
+        while (read(wake_[0], buf, sizeof(buf)) > 0) {
+        }
       }
+    } catch (const std::bad_alloc&) {
+      drop_oom();
     }
   }
   // Stopping: say BYE when no frame is half written, so the peer ends at once instead of after dead_after.
