@@ -84,7 +84,7 @@ struct Glm53Draft {
 };
 
 // What loading a stage takes on the device, before it loads: `held`, the slices of its weights, exact (the load
-// takes them as one block); `transient`, the uploader's pinned staging ring and the expert repack's two scratch
+// takes them as one block); `transient`, the uploader's pinned staging ring and the expert repack's three scratch
 // slots, held during the load only.
 struct Glm53LoadPlan {
   size_t held = 0, transient = 0;
@@ -125,7 +125,7 @@ class Glm53Weights {
   std::unique_ptr<Uploader> up_;
   bool planning_ = false;  // walk() counts plan_ only: no uploader, no device memory
   Glm53LoadPlan plan_;     // while loading, plan_.held counts the slices taken (checked against the plan)
-  size_t scratch_[2] = {0, 0};
+  size_t scratch_[3] = {0, 0, 0};  // the repack's scratch slots (Uploader::scratch)
 
   Glm53Weights(const Checkpoint& ck, const Glm53Config& cfg, const Glm53Stage& stage, std::nullptr_t);  // planning
   Glm53Weights(const Glm53Config& cfg, const Glm53Stage& stage);  // shape_only
