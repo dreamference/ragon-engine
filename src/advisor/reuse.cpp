@@ -116,9 +116,6 @@ std::string PrefixReuse::check_offer(const std::vector<uint8_t>& payload, uint64
     return true;
   };
   const json j = json::parse(payload.begin(), payload.end(), nullptr, false);
-  // Speculation never resumes: the store holds no draft-layer cache, so a resumed draft layer would not have read
-  // the prefix. Named apart from the other field errors so a pair that asks for both learns why.
-  if (j.is_object() && j.contains("draft")) return "a RESUME OPEN with drafts: speculation does not resume a prefix";
   if (!j.is_object() || j.size() != 2 || !j.contains("prompt_tokens") || !j.contains("reuse") ||
       !j["reuse"].is_object()) {
     return "a RESUME OPEN whose JSON is not exactly {prompt_tokens, reuse}";
