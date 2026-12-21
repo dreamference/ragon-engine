@@ -152,8 +152,9 @@ std::vector<uint8_t> open_payload(const std::vector<uint32_t>& prompt, uint32_t 
 // above 0 are required, and one newline and exactly prompt_tokens ids follow the object, checked against the bytes
 // received before anything is allocated. Anything else returns false.
 bool parse_open(const std::vector<uint8_t>& payload, DraftState* st);
-// Whether the payload's leading JSON object names "draft" at its top level, read as parse_open reads it (whatever
-// follows the object, and even when the value itself is not a valid count): a RESUME OPEN that does is refused.
+// Whether the payload's leading JSON object names "draft" at its top level, whatever the values (that one and those
+// before it) hold and whatever follows the object: a RESUME OPEN that does is refused. Text that is not JSON before
+// the key hides it (such an OPEN is refused by a stage with a store as unreadable, answered by ACK 0 by one without).
 bool open_names_draft(const std::vector<uint8_t>& payload);
 
 // Stage 0 and the greedy loop: prefill in max_rows() chunks sent back to back (stage 0 computes chunk k+1 while
@@ -186,7 +187,8 @@ class Driver {
 // handled as before (payload read for drafts only, no answer, nothing stored). With `reuse`, a flagged OPEN is checked first
 // (PrefixReuse::check_offer; ERROR protocol and nothing opened if it fails), resumes from the largest point named that
 // this stage holds and is answered by an empty ACK at it; its prefill chunks must then sit on this stage's chunk grid.
-// Without `reuse` a flagged OPEN is answered by ACK 0, its payload not read.
+// Every flagged OPEN that names drafts is refused (ERROR protocol, nothing opened: open_names_draft), and with `reuse` an
+// unflagged one with drafts too (no draft layer); without `reuse` any other flagged OPEN is answered by ACK 0.
 class StageServer {
  public:
   // A connection holds at most this many open conversations: each holds its cache on the GPU, and an OPEN beyond

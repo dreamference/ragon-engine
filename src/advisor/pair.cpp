@@ -150,7 +150,6 @@ class OpenHeader {
         if (!eat(':')) return false;
         ws();
         Field* f = key == "prompt_tokens" ? &n : key == "draft" ? &k : key == "context" ? &c : nullptr;
-        if (f == &k) draft_named = true;  // named even when its value then fails to read
         if (f ? (f->present || !integer(&f->v)) : !value(1)) return false;
         if (f) f->present = true;
         ws();
@@ -159,6 +158,26 @@ class OpenHeader {
     }
     *end = i_;
     return true;
+  }
+  // Whether the object names `key` at its top level before anything that is not JSON: every value is skipped by
+  // JSON's grammar alone and keys may repeat, so a field that read() refuses does not hide the key behind it.
+  bool names(const char* key) {
+    ws();
+    if (!eat('{')) return false;
+    ws();
+    if (eat('}')) return false;
+    do {
+      ws();
+      std::string k;
+      if (!string(&k)) return false;
+      if (k == key) return true;
+      ws();
+      if (!eat(':')) return false;
+      ws();
+      if (!value(1)) return false;
+      ws();
+    } while (eat(','));
+    return false;
   }
   // After read(): only JSON whitespace up to the payload's end (an OPEN without drafts is the object and nothing else).
   bool only_whitespace_left() {
@@ -169,7 +188,6 @@ class OpenHeader {
     bool present = false;
     uint64_t v = 0;
   } n, k, c;
-  bool draft_named = false;  // a top-level "draft" key was reached
 
  private:
   bool more() const { return i_ < p_.size(); }
@@ -335,12 +353,7 @@ bool parse_open(const std::vector<uint8_t>& payload, DraftState* st) {
   return true;
 }
 
-bool open_names_draft(const std::vector<uint8_t>& payload) {
-  OpenHeader h(payload);
-  size_t end = 0;
-  h.read(&end);
-  return h.draft_named;
-}
+bool open_names_draft(const std::vector<uint8_t>& payload) { return OpenHeader(payload).names("draft"); }
 
 Driver::Driver(StageModel& stage, link::Link* link, PrefixReuse* reuse) : stage_(stage), link_(link), reuse_(reuse) {
   if (!stage.has_embed()) throw std::invalid_argument("the driver's stage holds the embedding");
