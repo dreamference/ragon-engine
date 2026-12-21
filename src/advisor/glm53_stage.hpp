@@ -37,6 +37,7 @@ class Glm53StageModel final : public StageModel {
   uint32_t max_rows() const override { return max_rows_; }
   bool has_embed() const override { return embed_; }
   bool has_head() const override { return head_; }
+  uint64_t max_context() const override { return uint64_t(max_context_); }
   void open(uint32_t session) override;
   void close(uint32_t session) override;
   bool knows(uint32_t session) const override { return sessions_.count(session) != 0; }
@@ -58,7 +59,6 @@ class Glm53StageModel final : public StageModel {
   size_t reuse_kv_bytes() const override;
   size_t reuse_state_bytes() const override;
   uint32_t reuse_align() const override;
-  uint64_t max_context() const override { return uint64_t(max_context_); }
   void* reuse_region(size_t bytes) override;
   void reuse_store_kv(uint32_t session, void* buf, int buf_start, int buf_len, int from, int to) override;
   void reuse_store_state(uint32_t session, void* dst) override;

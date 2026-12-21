@@ -105,7 +105,11 @@ std::vector<Pick> head_answer(StageModel& stage, uint32_t session, DraftState& s
       }
     }
   }
-  drafts->resize(final ? st.k : 0);
+  // The next batch starts at the committed position c and runs 1 + d rows: d <= max_context - c - 1 (the draft steps
+  // then stay inside the context too). At the context's end d = 0 and the answer ends as without drafts.
+  const uint64_t committed = step + read, limit = stage.max_context();
+  const uint64_t room = limit > committed ? limit - committed - 1 : 0;
+  drafts->resize(final ? uint32_t(std::min<uint64_t>(st.k, room)) : 0);
   stage.draft(session, read, next.data(), uint32_t(drafts->size()), drafts->data());
   st.drafts = *drafts;
   return picks;
@@ -126,15 +130,26 @@ std::vector<uint8_t> open_payload(const std::vector<uint32_t>& prompt, uint32_t 
 bool parse_open(const std::vector<uint8_t>& payload, DraftState* st) {
   *st = DraftState{};
   const std::string text(payload.begin(), std::find(payload.begin(), payload.end(), uint8_t('\n')));
-  auto field = [&](const char* name, unsigned long* v) {
-    const size_t at = text.find(std::string("\"") + name + "\":");
-    if (at == std::string::npos) return false;
-    *v = std::strtoul(text.c_str() + at + std::strlen(name) + 3, nullptr, 10);
-    return true;
+  // A field: absent (false in *present), or 1 to 9 digits ended by ',' or '}'; anything else is refused.
+  auto field = [&](const char* name, uint64_t* v, bool* present) {
+    const std::string key = std::string("\"") + name + "\":";
+    const size_t at = text.find(key);
+    *present = at != std::string::npos;
+    if (!*present) return true;
+    size_t i = at + key.size(), digits = 0;
+    for (*v = 0; i < text.size() && text[i] >= '0' && text[i] <= '9' && digits < 10; ++i, ++digits) {
+      *v = *v * 10 + uint64_t(text[i] - '0');
+    }
+    return digits >= 1 && digits <= 9 && i < text.size() && (text[i] == ',' || text[i] == '}');
   };
-  unsigned long n = 0, k = 0;
-  if (!field("draft", &k) || k == 0) return true;  // no drafts: the payload is not read
-  if (!field("prompt_tokens", &n) || k > 64 || text.size() + 1 + n * 4 != payload.size()) return false;
+  uint64_t n = 0, k = 0;
+  bool has_k = false, has_n = false;
+  if (!field("draft", &k, &has_k)) return false;
+  if (!has_k || k == 0) return true;  // no drafts: the rest of the payload is not read
+  if (!field("prompt_tokens", &n, &has_n) || !has_n || k > 64 || text.size() >= payload.size() ||
+      payload.size() - text.size() - 1 != n * 4) {
+    return false;
+  }
   st->k = uint32_t(k);
   st->prompt.resize(n);
   std::memcpy(st->prompt.data(), payload.data() + text.size() + 1, n * 4);
@@ -250,10 +265,11 @@ Answer Driver::generate(const std::vector<uint32_t>& prompt, const GenerateConfi
     std::vector<Pick> picks;
     const bool drafting = (m.h.flags & flag::kDraft) != 0;
     if (m.h.kind != Kind::Token || m.h.step != pos || !decode_picks(m.payload, m.h.rows, &picks) ||
-        drafting != (g.draft > 0) || picks.size() != n + g.draft) {
+        drafting != (g.draft > 0) || picks.size() < n || picks.size() > n + g.draft) {
       a.code = Code::kProtocol;
       a.why = std::string("stage 1 answered ") + link::kind_name(m.h.kind) + " at " + std::to_string(m.h.step) +
-              " where TOKEN at " + std::to_string(pos) + " with " + std::to_string(n + g.draft) + " rows was due";
+              " where TOKEN at " + std::to_string(pos) + " with " + std::to_string(n) + " to " +
+              std::to_string(n + g.draft) + " rows was due";
       return false;
     }
     for (uint32_t i = n; i < picks.size(); ++i) drafts->push_back(picks[i].token);
@@ -361,7 +377,9 @@ Answer Driver::generate(const std::vector<uint32_t>& prompt, const GenerateConfi
       batch.assign(1, next);
       batch.insert(batch.end(), drafts.begin(), drafts.end());
       const uint32_t n = uint32_t(batch.size());
-      if (!run(batch.data(), n, true, n > 1, g.decode_deadline)) return finish(Answer::End::kFailed);
+      // With drafts on, every decode batch is a drafted one, also with no drafts at the end of the context (1 row):
+      // the head verifies it and drafts again, where a plain chunk would be read as part of the prompt.
+      if (!run(batch.data(), n, true, g.draft > 0, g.decode_deadline)) return finish(Answer::End::kFailed);
       const std::vector<uint32_t> fed(batch.begin() + 1, batch.end());
       if (!answer(pos, n, g.decode_deadline, &picks, &drafts)) return finish(Answer::End::kFailed);
       const uint32_t kept = kept_drafts(picks, fed);
@@ -425,6 +443,7 @@ void StageServer::run() {
     if (in.kind == Kind::Open) {
       forget(id);
       epoch_of_.erase(id);
+      draft_of_.erase(id);
       // The RESUME flag alone asks for reuse: an unflagged OPEN is the exchange without reuse, its payload not read.
       // A flagged one is checked before it is admitted; a stage without reuse answers it by ACK 0 unread.
       const bool resume = (in.flags & flag::kResume) != 0;
@@ -452,7 +471,7 @@ void StageServer::run() {
       try {
         stage_.open(id);
         epoch_of_[id] = e.epoch;
-        draft_of_[id] = std::move(ds);
+        if (ds.k > 0) draft_of_[id] = std::move(ds);
       } catch (const std::exception& x) {
         fail(id, e.epoch, Code::kOom, std::string("open: ") + x.what());
         continue;
@@ -494,7 +513,9 @@ void StageServer::run() {
       continue;
     }
     if (in.kind != Kind::Rows) continue;
-    DraftState& ds = draft_of_[id];
+    auto dit = draft_of_.find(id);
+    DraftState plain;  // a conversation without drafts: k = 0, nothing allocated
+    DraftState& ds = dit == draft_of_.end() ? plain : dit->second;
     // After a drafted batch the next one may start inside it (the link's check holds it to the batch): the rows past
     // that start were rejected drafts.
     if (ds.k > 0 && in.step < stage_.position(id)) {
