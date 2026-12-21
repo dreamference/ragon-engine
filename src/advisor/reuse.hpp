@@ -51,11 +51,6 @@ class PrefixReuse {
   uint32_t stride() const { return stride_; }
   // Stage 0's OPEN payload: the prompt's length, the stride, the points `have` (largest first) and the token ids.
   std::string offer(const std::vector<uint32_t>& prompt, const std::vector<uint32_t>& have) const;
-  // Stage 1's check of an OPEN flagged RESUME whose header step is `step`: the payload must be offer()'s, with this
-  // stride, as many ids as prompt_tokens, at most the stage's context, points on the grid below the prompt's length
-  // and largest first, and `step` the largest point (0 when none). Returns "" and fills `tokens` and `have`, or why not.
-  std::string check_offer(const std::vector<uint8_t>& payload, uint64_t step, std::vector<uint32_t>* tokens,
-                          std::vector<uint32_t>* have) const;
   // A new conversation: what it uses or stores from now on is spared by the evictions of later inserts until a newer
   // conversation begins.
   void begin();
