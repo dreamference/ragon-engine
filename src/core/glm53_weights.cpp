@@ -10,6 +10,7 @@
 #include "core/model.hpp"
 #include "core/safetensors.hpp"
 #include "core/glm53/moe.cuh"
+#include "core/glm53/w8.cuh"
 
 namespace ragon {
 namespace {
@@ -61,10 +62,10 @@ void Glm53Weights::walk(const Checkpoint& ck) {
   const int D = cfg.hidden, V = cfg.vocab, Hc = cfg.hc_mult, NW = (2 + Hc) * Hc;
   const int KD = cfg.kda_heads * cfg.kda_head_dim;  // 8192
   const int QH = cfg.heads * cfg.qk_nope_dim, OH = cfg.heads * cfg.v_head_dim;
-  if (stage.embed) embed_ = bf16(ck, kPrefix + "embed_tokens.weight", {V, D});
+  if (stage.embed) embed_ = w8(ck, kPrefix + "embed_tokens.weight", {V, D});
   if (stage.head) {
     norm_ = bf16(ck, kPrefix + "norm.weight", {D});
-    lm_head_ = bf16(ck, "lm_head.weight", {V, D});
+    lm_head_ = w8(ck, "lm_head.weight", {V, D});
   }
   for (int i = stage.layer_begin; i < stage.layer_end; ++i) {
     const std::string p = kPrefix + "layers." + std::to_string(i) + ".";
@@ -73,7 +74,7 @@ void Glm53Weights::walk(const Checkpoint& ck) {
     L.mixer = cfg.mixer[i];
     L.mlp = cfg.mlp[i];
     for (auto [hc, w] : {std::pair{&L.attn_hc, "attn"}, std::pair{&L.ffn_hc, "ffn"}}) {
-      hc->fn = bf16(ck, p + "hc_" + w + "_fn", {NW, Hc * D});
+      hc->fn = w8(ck, p + "hc_" + w + "_fn", {NW, Hc * D});
       hc->base = f32(ck, p + "hc_" + w + "_base", {NW});
       hc->scale = f32(ck, p + "hc_" + w + "_scale", {3});
     }
@@ -83,39 +84,39 @@ void Glm53Weights::walk(const Checkpoint& ck) {
     if (L.mixer == Glm53Mixer::kKda) {
       Glm53Kda& k = L.kda;
       const int R = cfg.kda_head_dim;  // the gates' bottleneck rank (128)
-      k.q = bf16(ck, a + "q_proj.weight", {KD, D});
-      k.k = bf16(ck, a + "k_proj.weight", {KD, D});
-      k.v = bf16(ck, a + "v_proj.weight", {KD, D});
+      k.q = w8(ck, a + "q_proj.weight", {KD, D});
+      k.k = w8(ck, a + "k_proj.weight", {KD, D});
+      k.v = w8(ck, a + "v_proj.weight", {KD, D});
       k.q_conv = f32(ck, a + "q_conv1d.weight", {KD, 1, cfg.conv_kernel});
       k.k_conv = f32(ck, a + "k_conv1d.weight", {KD, 1, cfg.conv_kernel});
       k.v_conv = f32(ck, a + "v_conv1d.weight", {KD, 1, cfg.conv_kernel});
-      k.f_a = bf16(ck, a + "f_a_proj.weight", {R, D});
-      k.f_b = bf16(ck, a + "f_b_proj.weight", {KD, R});
-      k.g_a = bf16(ck, a + "g_a_proj.weight", {R, D});
-      k.g_b = bf16(ck, a + "g_b_proj.weight", {KD, R});
-      k.b = bf16(ck, a + "b_proj.weight", {cfg.kda_heads, D});
+      k.f_a = w8(ck, a + "f_a_proj.weight", {R, D});
+      k.f_b = w8(ck, a + "f_b_proj.weight", {KD, R});
+      k.g_a = w8(ck, a + "g_a_proj.weight", {R, D});
+      k.g_b = w8(ck, a + "g_b_proj.weight", {KD, R});
+      k.b = w8(ck, a + "b_proj.weight", {cfg.kda_heads, D});
       k.dt_bias = f32(ck, a + "dt_bias", {KD});
       k.A_log = f32(ck, a + "A_log", {cfg.kda_heads});
       k.o_norm = bf16(ck, a + "o_norm.weight", {cfg.kda_head_dim});
-      k.o = bf16(ck, a + "o_proj.weight", {D, KD});
+      k.o = w8(ck, a + "o_proj.weight", {D, KD});
     } else {
       Glm53Dsa& s = L.dsa;
       const int QR = cfg.q_lora_rank, KR = cfg.kv_lora_rank, IH = cfg.index_heads * cfg.index_head_dim;
-      s.q_a = bf16(ck, a + "q_a_proj.weight", {QR, D});
+      s.q_a = w8(ck, a + "q_a_proj.weight", {QR, D});
       s.q_a_norm = bf16(ck, a + "q_a_layernorm.weight", {QR});
-      s.q_b = bf16(ck, a + "q_b_proj.weight", {QH, QR});
-      s.kv_a = bf16(ck, a + "kv_a_proj_with_mqa.weight", {KR, D});
+      s.q_b = w8(ck, a + "q_b_proj.weight", {QH, QR});
+      s.kv_a = w8(ck, a + "kv_a_proj_with_mqa.weight", {KR, D});
       s.kv_a_norm = bf16(ck, a + "kv_a_layernorm.weight", {KR});
-      s.kv_b = bf16(ck, a + "kv_b_proj.weight", {QH + OH, KR});
-      s.o = bf16(ck, a + "o_proj.weight", {D, OH});
+      s.kv_b = w8(ck, a + "kv_b_proj.weight", {QH + OH, KR});
+      s.o = w8(ck, a + "o_proj.weight", {D, OH});
       const std::string x = a + "indexer.";
-      s.wq_b = bf16(ck, x + "wq_b.weight", {IH, QR});
-      s.wk = bf16(ck, x + "wk.weight", {cfg.index_head_dim, D});
+      s.wq_b = w8(ck, x + "wq_b.weight", {IH, QR});
+      s.wk = w8(ck, x + "wk.weight", {cfg.index_head_dim, D});
       s.k_norm_w = bf16(ck, x + "k_norm.weight", {cfg.index_head_dim});
       s.k_norm_b = bf16(ck, x + "k_norm.bias", {cfg.index_head_dim});
-      s.compress_gate = bf16(ck, x + "index_kpool_compress_gate", {cfg.index_head_dim, D});
-      s.ape = bf16(ck, x + "index_kpool_compress_ape", {cfg.index_kpool, cfg.index_head_dim});
-      s.weights_proj = bf16(ck, x + "weights_proj.weight", {cfg.index_heads, D});
+      s.compress_gate = w8(ck, x + "index_kpool_compress_gate", {cfg.index_head_dim, D});
+      s.ape = w8(ck, x + "index_kpool_compress_ape", {cfg.index_kpool, cfg.index_head_dim});
+      s.weights_proj = w8(ck, x + "weights_proj.weight", {cfg.index_heads, D});
     }
     const std::string m = p + "mlp.";
     if (L.mlp == Glm53Mlp::kDense) {
@@ -123,7 +124,7 @@ void Glm53Weights::walk(const Checkpoint& ck) {
     } else {
       Glm53Experts& e = L.moe;
       const int I = cfg.moe_intermediate, SI = I * cfg.shared_experts;
-      e.gate = bf16(ck, m + "gate.weight", {cfg.experts, D});
+      e.gate = w8(ck, m + "gate.weight", {cfg.experts, D});
       e.bias = f32(ck, m + "gate.e_score_correction_bias", {cfg.experts});
       std::vector<std::string> experts;
       for (int j = 0; j < cfg.experts; ++j) experts.push_back(m + "experts." + std::to_string(j) + ".");
@@ -131,14 +132,8 @@ void Glm53Weights::walk(const Checkpoint& ck) {
       const std::string sh = m + "shared_experts.";
       const TensorView& sg = checked(ck, sh + "gate_proj.weight", "BF16", {SI, D});
       const TensorView& su = checked(ck, sh + "up_proj.weight", "BF16", {SI, D});
-      auto* gu = static_cast<uint8_t*>(take(sg.bytes + su.bytes));
-      if (!planning_) {
-        up_->put(gu, sg);
-        up_->put(gu + sg.bytes, su);
-      }
-      bytes_ += sg.bytes + su.bytes;
-      e.shared_gu = reinterpret_cast<const gpu::bf16*>(gu);
-      e.shared_down = bf16(ck, sh + "down_proj.weight", {D, SI});
+      e.shared_gu = w8(ck, {&sg, &su}, D, sh + "gate_proj/up_proj");
+      e.shared_down = w8(ck, sh + "down_proj.weight", {D, SI});
     }
     layers_.push_back(std::move(L));
   }
@@ -178,6 +173,37 @@ const gpu::bf16* Glm53Weights::bf16(const Checkpoint& ck, const std::string& nam
 
 const float* Glm53Weights::f32(const Checkpoint& ck, const std::string& name, std::initializer_list<int64_t> shape) {
   return static_cast<const float*>(put(ck, name, "F32", shape));
+}
+
+// Rule: a BF16 matrix is held at one byte a weight plus one F32 scale a row (glm53/w8.cuh: the Windows pair's
+// packing, so a verdict on the DGX Spark holds there); the stage's 8.87 GB of front matrices take 4.44 GB. The BF16
+// bytes pass through scratch slot 0 (the largest: the embedding or the head) and are packed on the stream.
+W8 Glm53Weights::w8(const Checkpoint& ck, std::initializer_list<const TensorView*> parts, int64_t K,
+                    const std::string& what) {
+  int64_t N = 0;
+  for (const TensorView* t : parts) N += t->shape[0];
+  auto* q = static_cast<int8_t*>(take(size_t(N) * K));
+  auto* sc = static_cast<float*>(take(size_t(N) * sizeof(float)));
+  bytes_ += size_t(N) * K + size_t(N) * sizeof(float);
+  int64_t row = 0;
+  for (const TensorView* t : parts) {
+    if (planning_) {
+      scratch_[0] = std::max(scratch_[0], Uploader::scratch_slot_bytes(0, t->bytes));
+      continue;
+    }
+    uint8_t* d = up_->scratch(0, t->bytes);
+    up_->put(d, *t);
+    kernels::glm53::w8_pack(reinterpret_cast<const gpu::bf16*>(d), t->shape[0], K, q + row * K, sc + row,
+                            up_->stream());
+    check(gpu::last_error(), "pack " + what);
+    row += t->shape[0];
+  }
+  return W8{q, sc};
+}
+
+W8 Glm53Weights::w8(const Checkpoint& ck, const std::string& name, std::initializer_list<int64_t> shape) {
+  if (shape.size() != 2) throw std::logic_error("glm53: " + name + ": an 8-bit matrix is rank 2");
+  return w8(ck, {&checked(ck, name, "BF16", shape)}, shape.begin()[1], name);
 }
 
 // Rule: the kernels take ONE activation scale per set for the gate/up products and one for the down product (x is
