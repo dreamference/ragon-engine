@@ -13,6 +13,7 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "core/prefix_kv.hpp"
@@ -150,12 +151,16 @@ std::vector<uint8_t> open_payload(const std::vector<uint32_t>& prompt, uint32_t 
 // skipped whatever it holds, nested members included. No "draft" or "draft":0 is k = 0 (an OPEN of a build before
 // drafts) and then only JSON whitespace may follow the object. With k > 0 (at most 64) "prompt_tokens" and a "context"
 // above 0 are required, and one newline and exactly prompt_tokens ids follow the object, checked against the bytes
-// received before anything is allocated. Anything else returns false.
-bool parse_open(const std::vector<uint8_t>& payload, DraftState* st);
+// received. Anything else returns false. It reads in place and allocates nothing: it sets k and context, and *ids_at
+// to where the ids start (the payload's end without drafts); open_prompt copies them once the OPEN is admitted.
+bool parse_open(const std::vector<uint8_t>& payload, DraftState* st, size_t* ids_at);
+void open_prompt(const std::vector<uint8_t>& payload, size_t ids_at, DraftState* st);
 // Whether the payload's leading JSON object names "draft" at its top level, whatever the values (that one and those
-// before it) hold and whatever follows the object: a RESUME OPEN that does is refused. Text that is not JSON before
-// the key hides it (such an OPEN is refused by a stage with a store as unreadable, answered by ACK 0 by one without).
-bool open_names_draft(const std::vector<uint8_t>& payload);
+// before it) hold and whatever follows the object. Absent only when the object reads to its closing brace by JSON's
+// grammar without the key; text that is not JSON, or nesting past 32, before that leaves it unread. A RESUME OPEN is
+// admitted only when the key is absent.
+enum class DraftKey { kAbsent, kNamed, kUnread };
+DraftKey open_draft_key(const std::vector<uint8_t>& payload);
 
 // Stage 0 and the greedy loop: prefill in max_rows() chunks sent back to back (stage 0 computes chunk k+1 while
 // stage 1 computes chunk k), then one token per step until a stop token or max_new. With `link` == nullptr the stage
@@ -187,8 +192,11 @@ class Driver {
 // handled as before (payload read for drafts only, no answer, nothing stored). With `reuse`, a flagged OPEN is checked first
 // (PrefixReuse::check_offer; ERROR protocol and nothing opened if it fails), resumes from the largest point named that
 // this stage holds and is answered by an empty ACK at it; its prefill chunks must then sit on this stage's chunk grid.
-// Every flagged OPEN that names drafts is refused (ERROR protocol, nothing opened: open_names_draft), and with `reuse` an
-// unflagged one with drafts too (no draft layer); without `reuse` any other flagged OPEN is answered by ACK 0.
+// Every flagged OPEN that names drafts or does not read to its object's end is refused (ERROR protocol, nothing opened:
+// open_draft_key), and with `reuse` an unflagged one with drafts too (no draft layer); without `reuse` any other flagged
+// OPEN is answered by ACK 0. The refusals and the session cap read the payload in place, copying nothing of it; an
+// allocation that fails while an OPEN is handled (the offer's check, the prompt's ids, the session, its restore, a
+// refusal's message) ends that OPEN with ERROR oom, never the server.
 class StageServer {
  public:
   // A connection holds at most this many open conversations: each holds its cache on the GPU, and an OPEN beyond
@@ -203,7 +211,9 @@ class StageServer {
   size_t draft_states() const { return draft_of_.size(); }
 
  private:
-  void fail(uint32_t session, uint32_t epoch, link::Code code, const std::string& why);
+  void admit(const link::Event& e);  // one OPEN
+  // Answers ERROR (best effort, never throws for the answer) and ends the conversation.
+  void fail(uint32_t session, uint32_t epoch, link::Code code, std::string_view why);
   void forget(uint32_t session);  // closes it and drops its prompt
   StageModel& stage_;
   link::Link& link_;
