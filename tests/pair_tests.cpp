@@ -1215,15 +1215,6 @@ void test_reuse_fragmented_open() {
   g_fragment = 0;
 }
 
-// A stage 1 without reuse still answers an OPEN that carries the reuse fields (resume from 0) instead of leaving
-// stage 0 waiting; the pair tool's manifest keeps such a pair from connecting at all.
-void test_reuse_stage1_off() {
-  ReusePair r(1 << 20, 0, false);
-  const auto a = prompt_of(30, 41);
-  r.run(a, 0, "reuse, stage 1 without: a");
-  r.run(spliced(a, 27, 40, 42), 0, "reuse, stage 1 without: resumes from 0, right");
-}
-
 // The cache-sensitive oracle: with every earlier cache value feeding the rows, a resumed answer still equals the
 // uncached one, and a restore that corrupts a single earlier position's value (3 of 24) is seen in the digests.
 void test_reuse_kv_oracle() {
@@ -1305,6 +1296,45 @@ uint32_t error_code(const Message& m) {
   uint32_t c = 0;
   if (m.h.kind == Kind::Error && m.payload.size() >= 4) std::memcpy(&c, m.payload.data(), 4);
   return c;
+}
+
+// A stage 1 without reuse still answers an OPEN that carries the reuse fields (resume from 0) instead of leaving
+// stage 0 waiting; the pair tool's manifest keeps such a pair from connecting at all. A RESUME OPEN that names drafts
+// is refused there too (ERROR protocol, opening nothing), as by a stage with a store: speculation does not resume.
+void test_reuse_stage1_off() {
+  {
+    ReusePair r(1 << 20, 0, false);
+    const auto a = prompt_of(30, 41);
+    r.run(a, 0, "reuse, stage 1 without: a");
+    r.run(spliced(a, 27, 40, 42), 0, "reuse, stage 1 without: resumes from 0, right");
+  }
+  RawStage0 r(0);
+  const auto p = prompt_of(30, 43);
+  nlohmann::json j = nlohmann::json::parse(offer(30, {}, p));
+  j["draft"] = 3;
+  const std::string with_draft = j.dump();
+  const std::vector<uint8_t> drafted = open_payload(p, 3, 4096);  // the drafted OPEN's payload, ids after the JSON
+  struct Try {
+    uint32_t session;
+    std::vector<uint8_t> payload;
+    const char* what;
+  } tries[] = {{300, std::vector<uint8_t>(with_draft.begin(), with_draft.end()), "the offer with \"draft\":3"},
+               {301, drafted, "a drafted OPEN's payload (K = 3, the ids after the JSON)"}};
+  for (const Try& t : tries) {
+    r.send(Kind::Open, t.session, 0, flag::kResume, t.payload);
+    Message m;
+    const bool got = r.answer(t.session, Ms(2000), &m);
+    const std::string why = got && m.payload.size() > 4 ? std::string(m.payload.begin() + 4, m.payload.end()) : "";
+    expect(got && m.h.kind == Kind::Error && Code(error_code(m)) == Code::kProtocol &&
+               why.find("with drafts") != std::string::npos && r.s1->model.open_count() == 0,
+           std::string("reuse, stage 1 without: a RESUME OPEN naming drafts is refused by ERROR protocol, opening "
+                       "nothing: ") + t.what + " (" + why + ")");
+  }
+  r.open(302, flag::kResume, 0, offer(30, {}, p));
+  Message m;
+  const bool acked = r.answer(302, Ms(2000), &m) && m.h.kind == Kind::Ack && m.h.step == 0;
+  expect(acked && r.s1->model.open_count() == 1, "reuse, stage 1 without: the offer without drafts is answered by ACK 0");
+  r.send(Kind::Close, 302, 0, 0);
 }
 
 // Stage 1 admits an OPEN only when its RESUME flag, payload and step agree: a flagged OPEN with missing or
@@ -1726,6 +1756,25 @@ void test_draft_reuse_refused() {
     const bool acked = r.answer(201, Ms(2000), &m) && m.h.kind == Kind::Ack && m.h.step == 0;
     expect(acked, "draft with reuse: the RESUME OPEN without drafts is answered by ACK 0");
     r.send(Kind::Close, 201, 0, 0);
+    for (int i = 0; i < 100 && r.s1->model.open_count() != 0; ++i) std::this_thread::sleep_for(Ms(10));
+    // An unflagged OPEN with drafts (valid: K = 3, its ids after the JSON) asks for no reuse, but this stage keeps a
+    // store and so no draft layer: refused before it opens anything. Unflagged OPENs are not answered when admitted.
+    r.send(Kind::Open, 202, 0, 0, open_payload(p, 3, 4096));
+    const bool got2 = r.answer(202, Ms(2000), &m);
+    const std::string why2 = got2 && m.payload.size() > 4 ? std::string(m.payload.begin() + 4, m.payload.end()) : "";
+    expect(got2 && m.h.kind == Kind::Error && Code(error_code(m)) == Code::kProtocol &&
+               why2.find("context reuse") != std::string::npos && r.s1->model.open_count() == 0,
+           "draft with reuse: stage 1 with a store refuses an unflagged OPEN with drafts by ERROR protocol, opening "
+           "nothing (" + why2 + ")");
+    // The unflagged OPEN without drafts is still admitted there (no answer; the conversation is open).
+    r.send(Kind::Open, 203, 0, 0, open_payload(p, 0, 4096));
+    bool opened = false;
+    for (int i = 0; i < 200 && !opened; ++i) {
+      opened = r.s1->model.open_count() == 1;
+      if (!opened) std::this_thread::sleep_for(Ms(10));
+    }
+    expect(opened && !r.answer(203, Ms(200), &m), "draft with reuse: an unflagged OPEN without drafts is admitted");
+    r.send(Kind::Close, 203, 0, 0);
   }
 }
 

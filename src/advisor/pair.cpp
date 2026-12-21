@@ -150,6 +150,7 @@ class OpenHeader {
         if (!eat(':')) return false;
         ws();
         Field* f = key == "prompt_tokens" ? &n : key == "draft" ? &k : key == "context" ? &c : nullptr;
+        if (f == &k) draft_named = true;  // named even when its value then fails to read
         if (f ? (f->present || !integer(&f->v)) : !value(1)) return false;
         if (f) f->present = true;
         ws();
@@ -168,6 +169,7 @@ class OpenHeader {
     bool present = false;
     uint64_t v = 0;
   } n, k, c;
+  bool draft_named = false;  // a top-level "draft" key was reached
 
  private:
   bool more() const { return i_ < p_.size(); }
@@ -331,6 +333,13 @@ bool parse_open(const std::vector<uint8_t>& payload, DraftState* st) {
   st->prompt.resize(n);
   std::memcpy(st->prompt.data(), payload.data() + end + 1, n * 4);
   return true;
+}
+
+bool open_names_draft(const std::vector<uint8_t>& payload) {
+  OpenHeader h(payload);
+  size_t end = 0;
+  h.read(&end);
+  return h.draft_named;
 }
 
 Driver::Driver(StageModel& stage, link::Link* link, PrefixReuse* reuse) : stage_(stage), link_(link), reuse_(reuse) {
@@ -629,14 +638,33 @@ void StageServer::run() {
       epoch_of_.erase(id);
       draft_of_.erase(id);
       // The RESUME flag alone asks for reuse: an unflagged OPEN is the exchange without reuse, its payload read
-      // for drafts only (parse_open).
-      // A flagged one is checked before it is admitted; a stage without reuse answers it by ACK 0 unread.
+      // for drafts only (parse_open); a flagged one is checked before it is admitted. Speculation and reuse are
+      // one or the other on every stage 1, before anything is opened: a flagged OPEN that names drafts is refused
+      // whether or not this stage keeps a store (a stage without one answers any other flagged OPEN by ACK 0), and
+      // a stage with a store refuses an unflagged OPEN with drafts (it holds no draft layer: the first draft step
+      // would fail after the prompt's rows ran).
       const bool resume = (in.flags & flag::kResume) != 0;
       std::vector<uint32_t> tokens, have;
-      if (resume && reuse_) {
-        const std::string why = reuse_->check_offer(e.msg.payload, in.step, &tokens, &have);
-        if (!why.empty()) {
-          fail(id, e.epoch, Code::kProtocol, "open: " + why);
+      DraftState ds;
+      if (resume) {
+        if (open_names_draft(e.msg.payload)) {
+          fail(id, e.epoch, Code::kProtocol, "open: a RESUME OPEN with drafts: speculation does not resume a prefix");
+          continue;
+        }
+        if (reuse_) {
+          const std::string why = reuse_->check_offer(e.msg.payload, in.step, &tokens, &have);
+          if (!why.empty()) {
+            fail(id, e.epoch, Code::kProtocol, "open: " + why);
+            continue;
+          }
+        }
+      } else {
+        if (!parse_open(e.msg.payload, &ds)) {
+          fail(id, e.epoch, Code::kProtocol, "open: an unreadable payload");
+          continue;
+        }
+        if (ds.k > 0 && reuse_) {
+          fail(id, e.epoch, Code::kProtocol, "open: drafts on a stage with context reuse: refused (no draft layer)");
           continue;
         }
       }
@@ -648,12 +676,6 @@ void StageServer::run() {
         continue;
       }
       try {
-        // Drafts are asked for by an unflagged OPEN only (a RESUME OPEN's payload is the reuse offer).
-        DraftState ds;
-        if (!resume && !parse_open(e.msg.payload, &ds)) {
-          fail(id, e.epoch, Code::kProtocol, "open: an unreadable payload");
-          continue;
-        }
         stage_.open(id);
         epoch_of_[id] = e.epoch;
         if (ds.k > 0) draft_of_[id] = std::move(ds);

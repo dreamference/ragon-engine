@@ -152,6 +152,9 @@ std::vector<uint8_t> open_payload(const std::vector<uint32_t>& prompt, uint32_t 
 // above 0 are required, and one newline and exactly prompt_tokens ids follow the object, checked against the bytes
 // received before anything is allocated. Anything else returns false.
 bool parse_open(const std::vector<uint8_t>& payload, DraftState* st);
+// Whether the payload's leading JSON object names "draft" at its top level, read as parse_open reads it (whatever
+// follows the object, and even when the value itself is not a valid count): a RESUME OPEN that does is refused.
+bool open_names_draft(const std::vector<uint8_t>& payload);
 
 // Stage 0 and the greedy loop: prefill in max_rows() chunks sent back to back (stage 0 computes chunk k+1 while
 // stage 1 computes chunk k), then one token per step until a stop token or max_new. With `link` == nullptr the stage

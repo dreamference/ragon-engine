@@ -128,8 +128,10 @@ prompt prefixes it computed, on a grid of 2,048 tokens, in N MiB taken at load. 
 `have` it also holds and answers an empty `ACK` at it (0: none); both run from there. A box that evicted or
 restarted holds less and the pair resumes from what both hold, or from 0. The flag alone asks for reuse: an `OPEN`
 without it is the plain exchange, its payload read only for drafts (section 2) and not answered. Speculation does not resume: a flagged
-`OPEN` that names `draft` is refused (`ERROR` protocol), and the pair tool refuses `--draft` with `--reuse-mb`, because
-the store holds no cache of the draft layer. Stage 1 checks a flagged `OPEN` before it
+`OPEN` whose leading JSON object names `draft` is refused (`ERROR` protocol, opening nothing) by every stage 1, with a
+store or without one (which answers any other flagged `OPEN` by `ACK` 0); a stage 1 with a store also refuses an
+unflagged `OPEN` with drafts the same way (it loads no draft layer); and the pair tool refuses `--draft` with
+`--reuse-mb`, because the store holds no cache of the draft layer. Stage 1 checks a flagged `OPEN` before it
 admits it and answers `ERROR` protocol, opening nothing, unless the JSON has exactly these fields and no others,
 every number a JSON unsigned integer (no fraction, no sign; ids and points within 32 bits), its stride, `prompt_tokens` ids (at most its context), points on the grid below `prompt_tokens`, largest first, and `step` equal
 to the first point (0 when none). A reused prompt's chunks must start on stage 1's chunk grid and be full, but for the
