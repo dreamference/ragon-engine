@@ -1,5 +1,7 @@
 #include "advisor/pair.hpp"
 
+#include <nlohmann/json.hpp>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -8,6 +10,8 @@
 #include <limits>
 #include <new>
 #include <stdexcept>
+
+#include "advisor/reuse.hpp"
 
 namespace ragon::advisor {
 
@@ -61,7 +65,7 @@ Pick pick_of(const float* l, size_t n) {
   return {uint32_t(best), l[best] - second, fnv1a(l, n * sizeof(float))};
 }
 
-Driver::Driver(StageModel& stage, link::Link* link) : stage_(stage), link_(link) {
+Driver::Driver(StageModel& stage, link::Link* link, PrefixReuse* reuse) : stage_(stage), link_(link), reuse_(reuse) {
   if (!stage.has_embed()) throw std::invalid_argument("the driver's stage holds the embedding");
   if ((link == nullptr) != stage.has_head()) {
     throw std::invalid_argument(link ? "a stage with the head has no next stage" : "a stage without the head needs a link");
@@ -165,22 +169,59 @@ Answer Driver::generate(const std::vector<uint32_t>& prompt, const GenerateConfi
 
   try {
     stage_.open(session);
+    auto t0 = std::chrono::steady_clock::now();  // after the OPEN went out: the prefill and, with reuse, its answer
+    std::vector<uint32_t> have;  // the points this stage can resume the prompt from, largest first
+    if (reuse_) {
+      reuse_->begin();
+      have = reuse_->have(prompt);
+    }
+    uint32_t from = 0;
     if (link_) {
       Header open;
       open.kind = Kind::Open;
-      const std::string json = "{\"prompt_tokens\":" + std::to_string(prompt.size()) + "}";
+      if (reuse_) {
+        open.flags = flag::kResume;  // the first chunk starts where stage 1 answers, at most at have[0]
+        open.step = have.empty() ? 0 : have[0];
+      }
+      std::string json = "{\"prompt_tokens\":" + std::to_string(prompt.size()) + "}";
+      if (reuse_) {
+        json = nlohmann::json{{"prompt_tokens", prompt.size()},
+                              {"reuse", {{"stride", reuse_->stride()}, {"have", have}, {"tokens", prompt}}}}
+                   .dump();
+      }
       if (!send(open, std::vector<uint8_t>(json.begin(), json.end()), g.chunk_deadline)) {
         return finish(Answer::End::kFailed);
       }
+      t0 = std::chrono::steady_clock::now();
+      if (reuse_) {
+        // Stage 1 answers the point it resumed from: one this stage named, or 0.
+        Message m;
+        if (!wait_answer(session, epoch, g.chunk_deadline, &m, &a)) return finish(Answer::End::kFailed);
+        if (m.h.kind != Kind::Ack || (m.h.step != 0 && std::find(have.begin(), have.end(), m.h.step) == have.end())) {
+          a.code = Code::kProtocol;
+          a.why = std::string("stage 1 answered the OPEN by ") + link::kind_name(m.h.kind) + " at " +
+                  std::to_string(m.h.step) + ", not a point stage 0 named";
+          return finish(Answer::End::kFailed);
+        }
+        from = uint32_t(m.h.step);
+      }
+    } else if (!have.empty()) {
+      from = have[0];
     }
-    const auto t0 = std::chrono::steady_clock::now();
+    if (from != 0 && !reuse_->restore(session, prompt, from)) {
+      a.code = Code::kProtocol;
+      a.why = "stage 0 no longer holds the prefix of " + std::to_string(from) + " it named";
+      return finish(Answer::End::kFailed);
+    }
+    a.reused = from;
     const uint32_t chunk = stage_.max_rows();
     uint32_t chunks = 0;
-    uint64_t last_pos = 0;
-    for (uint64_t pos = 0; pos < prompt.size(); pos += chunk) {
+    uint64_t last_pos = from;
+    for (uint64_t pos = from; pos < prompt.size(); pos += chunk) {
       const uint32_t n = uint32_t(std::min<uint64_t>(chunk, prompt.size() - pos));
       last_pos = pos;
       if (!run(prompt.data() + pos, n, pos + n == prompt.size(), g.chunk_deadline)) return finish(Answer::End::kFailed);
+      if (reuse_) reuse_->after_run(session, prompt, pos + n);
       ++chunks;
     }
     // Every chunk but the last is answered by an ACK (stage 1 took it), the last by the prompt's pick.
@@ -222,8 +263,8 @@ Answer Driver::generate(const std::vector<uint32_t>& prompt, const GenerateConfi
   }
 }
 
-StageServer::StageServer(StageModel& stage, link::Link& link, size_t max_sessions)
-    : stage_(stage), link_(link), max_sessions_(max_sessions) {
+StageServer::StageServer(StageModel& stage, link::Link& link, size_t max_sessions, PrefixReuse* reuse)
+    : stage_(stage), link_(link), max_sessions_(max_sessions), reuse_(reuse) {
   if (stage.has_embed() || !stage.has_head()) {
     throw std::invalid_argument("the stage server is the last stage of a pair: the head, no embedding");
   }
@@ -236,8 +277,13 @@ void StageServer::fail(uint32_t session, uint32_t epoch, Code code, const std::s
   h.kind = Kind::Error;
   h.session = session;
   link_.send(epoch, h, error_payload(code, why), Ms(1000));
-  stage_.close(session);
+  forget(session);
   epoch_of_.erase(session);
+}
+
+void StageServer::forget(uint32_t session) {
+  stage_.close(session);
+  prompt_of_.erase(session);
 }
 
 void StageServer::run() {
@@ -251,7 +297,7 @@ void StageServer::run() {
           ++it;
           continue;
         }
-        stage_.close(it->first);
+        forget(it->first);
         it = epoch_of_.erase(it);
       }
       continue;
@@ -260,7 +306,7 @@ void StageServer::run() {
     const Header& in = e.msg.h;
     const uint32_t id = in.session;
     if (in.kind == Kind::Open) {
-      stage_.close(id);
+      forget(id);
       epoch_of_.erase(id);
       const size_t open_here = size_t(std::count_if(epoch_of_.begin(), epoch_of_.end(),
                                                      [&](const auto& kv) { return kv.second == e.epoch; }));
@@ -274,13 +320,47 @@ void StageServer::run() {
         epoch_of_[id] = e.epoch;
       } catch (const std::exception& x) {
         fail(id, e.epoch, Code::kOom, std::string("open: ") + x.what());
+        continue;
+      }
+      const nlohmann::json j = nlohmann::json::parse(e.msg.payload.begin(), e.msg.payload.end(), nullptr, false);
+      if (!j.is_object() || !j.contains("reuse")) continue;
+      // Stage 0 named the points it can resume from: resume from the largest this stage holds and answer it.
+      uint32_t at = 0;
+      try {
+        if (reuse_) {
+          const nlohmann::json& r = j.at("reuse");
+          if (r.at("stride").get<uint32_t>() != reuse_->stride()) {
+            throw std::invalid_argument("reuse stride " + r.at("stride").dump() + " against this stage's " +
+                                        std::to_string(reuse_->stride()));
+          }
+          std::vector<uint32_t> tokens = r.at("tokens").get<std::vector<uint32_t>>();
+          reuse_->begin();
+          for (uint32_t p : r.at("have").get<std::vector<uint32_t>>()) {
+            if (reuse_->restore(id, tokens, p)) {
+              at = p;
+              break;
+            }
+          }
+          prompt_of_[id] = std::move(tokens);
+        }
+      } catch (const std::exception& x) {
+        fail(id, e.epoch, Code::kProtocol, std::string("open: ") + x.what());
+        continue;
+      }
+      Header ack;
+      ack.kind = Kind::Ack;
+      ack.session = id;
+      ack.step = at;
+      if (link_.send(e.epoch, ack, {}, Ms(30000)) != Code::kNone) {
+        forget(id);
+        epoch_of_.erase(id);
       }
       continue;
     }
     auto it = epoch_of_.find(id);
     if (it == epoch_of_.end() || it->second != e.epoch) continue;  // a conversation that already ended
     if (in.kind == Kind::Cancel || in.kind == Kind::Close) {
-      stage_.close(id);
+      forget(id);
       epoch_of_.erase(it);
       continue;
     }
@@ -308,6 +388,10 @@ void StageServer::run() {
       } else {
         out.kind = Kind::Ack;
       }
+      if (reuse_) {
+        const auto p = prompt_of_.find(id);
+        if (p != prompt_of_.end()) reuse_->after_run(id, p->second, stage_.position(id));
+      }
     } catch (const std::length_error& x) {
       fail(id, e.epoch, Code::kContextLimit, x.what());
       continue;
@@ -320,7 +404,7 @@ void StageServer::run() {
     }
     rows_done_ += in.rows;
     if (link_.send(e.epoch, out, std::move(payload), Ms(30000)) != Code::kNone) {
-      stage_.close(id);
+      forget(id);
       epoch_of_.erase(id);
     }
   }

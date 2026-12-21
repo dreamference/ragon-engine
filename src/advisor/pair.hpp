@@ -11,12 +11,16 @@
 #include <atomic>
 #include <cstdint>
 #include <map>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
+#include "core/prefix_kv.hpp"
 #include "link/link.hpp"
 
 namespace ragon::advisor {
+
+class PrefixReuse;
 
 // What the head answers for one position (the TOKEN frame's payload, link/frame.hpp): the greedy token (the first of
 // equal maxima), its top-2 logit gap and the digest of the whole logit row.
@@ -49,6 +53,28 @@ class StageModel {
   virtual void run_rows(uint32_t session, const uint8_t* rows, uint32_t n) = 0;
   virtual void read_rows(uint8_t* rows) = 0;  // the last run's rows [n][row_bytes()]
   virtual Pick pick() = 0;                    // the stage with the head: the last run's last row
+
+  // Context reuse (advisor/reuse.hpp); a stage without it keeps the defaults and PrefixReuse refuses it. The cache of
+  // one position and the state after a prefix, in bytes; positions a state may be taken at are multiples of
+  // reuse_align().
+  virtual size_t reuse_kv_bytes() const { return 0; }
+  virtual size_t reuse_state_bytes() const { return 0; }
+  virtual uint32_t reuse_align() const { return 1; }
+  // The store's memory, taken once (the stage frees it with itself).
+  virtual void* reuse_region(size_t bytes) { (void)bytes; throw std::logic_error("this stage has no context reuse"); }
+  // Copies the session's cache of positions [from, to) into `buf`, which holds buf_len positions from buf_start.
+  virtual void reuse_store_kv(uint32_t session, void* buf, int buf_start, int buf_len, int from, int to) {
+    (void)session, (void)buf, (void)buf_start, (void)buf_len, (void)from, (void)to;
+  }
+  // Copies the session's state (at its position) into `dst` of reuse_state_bytes().
+  virtual void reuse_store_state(uint32_t session, void* dst) { (void)session, (void)dst; }
+  // A session just opened (position 0) takes the cache of [0, n) from `segments` and the state after it, and is
+  // then at position n, exactly as if it had run those n positions.
+  virtual void reuse_restore(uint32_t session, const std::vector<PrefixKvTree::Segment>& segments, int n,
+                             const void* state) {
+    (void)session, (void)segments, (void)n, (void)state;
+    throw std::logic_error("this stage has no context reuse");
+  }
 };
 
 struct GenerateConfig {
@@ -72,6 +98,7 @@ struct Answer {
   link::Code code = link::Code::kNone;  // kFailed: why, in the link's codes (kPeerLost: advisor_peer_lost)
   std::string why;
   double prefill_ms = 0, decode_ms = 0;
+  uint32_t reused = 0;  // prompt positions taken from the reuse store instead of computed (both stages agreed)
 };
 
 // Stage 0 and the greedy loop: prefill in max_rows() chunks sent back to back (stage 0 computes chunk k+1 while
@@ -79,38 +106,49 @@ struct Answer {
 // holds every layer and the head: the single-process run the pair must equal bit for bit. One conversation at a
 // time per Driver; a lost link fails the answer at once (no retry: Ragon never waits on the pair), and the next
 // generate() runs once the link is back.
+//
+// With `reuse`, a prompt resumes from the longest prefix both stages hold (advisor/reuse.hpp): the OPEN names the
+// points stage 0 can resume from and the token ids, stage 1 answers ACK at the point it resumed from (0: none), and
+// only the positions after it run. Stage 1 must then run with reuse too (the pair tool puts it in the link manifest,
+// so a pair that differs does not connect); without it the OPEN and everything after it are as before.
 class Driver {
  public:
-  Driver(StageModel& stage, link::Link* link);
+  Driver(StageModel& stage, link::Link* link, PrefixReuse* reuse = nullptr);
   Answer generate(const std::vector<uint32_t>& prompt, const GenerateConfig& g);
 
  private:
   bool wait_answer(uint32_t session, uint32_t epoch, link::Ms deadline, link::Message* m, Answer* a);
   StageModel& stage_;
   link::Link* link_;
+  PrefixReuse* reuse_;
   uint32_t next_session_ = 1;
 };
 
 // The last stage of a pair: takes OPEN, ROWS, CANCEL and CLOSE from the link it listens on, runs its layers, and
 // answers a chunk without FINAL by ACK and a FINAL chunk by TOKEN with the pick of its last row. A chunk that does
 // not start at the conversation's position, or a run that throws, ends that conversation with ERROR; a lost
-// connection drops every conversation that crossed it.
+// connection drops every conversation that crossed it. With `reuse`, an OPEN that carries the prompt's reuse fields
+// resumes from the largest point named that this stage holds and is answered by ACK at it; an OPEN without them is
+// handled as before (no answer, nothing stored).
 class StageServer {
  public:
   // A connection holds at most this many open conversations: each holds its cache on the GPU, and an OPEN beyond
   // it is answered by ERROR oom and opens nothing. Four is the pair's first several-at-once target; the loop holds
   // one at a time.
   static constexpr size_t kMaxSessions = 4;
-  StageServer(StageModel& stage, link::Link& link, size_t max_sessions = kMaxSessions);
+  StageServer(StageModel& stage, link::Link& link, size_t max_sessions = kMaxSessions, PrefixReuse* reuse = nullptr);
   void run();   // until stop()
   void stop();  // from another thread
   uint64_t rows_done() const { return rows_done_; }
 
  private:
   void fail(uint32_t session, uint32_t epoch, link::Code code, const std::string& why);
+  void forget(uint32_t session);  // closes it and drops its prompt
   StageModel& stage_;
   link::Link& link_;
   size_t max_sessions_;
+  PrefixReuse* reuse_;
+  std::map<uint32_t, std::vector<uint32_t>> prompt_of_;  // with reuse: the open conversations' prompts
   std::map<uint32_t, uint32_t> epoch_of_;  // open conversations and the connection they came on
   std::atomic<bool> stop_{false};
   std::atomic<uint64_t> rows_done_{0};

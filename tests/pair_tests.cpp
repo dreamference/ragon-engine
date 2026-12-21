@@ -24,6 +24,7 @@
 
 #include "advisor/pair.hpp"
 #include "advisor/pair_run.hpp"
+#include "advisor/reuse.hpp"
 #include "link/link.hpp"
 #include "link/secure.hpp"
 #include "link/standin.hpp"
@@ -85,6 +86,47 @@ class Standin final : public StageModel {
     const float* row = rows_.data() + size_t(n_ - 1) * kModel.floats();
     return {kModel.sample(row), 0.f, fnv1a(row, kModel.row_bytes)};
   }
+  uint64_t rows_run() const { return rows_run_; }  // positions computed, readable from another thread
+
+  // Context reuse: a position's cache is each stage's history value after it, the state is the value at the
+  // session's position (a restore takes it from there, not from the cache: a wrong state changes the tokens). The
+  // sizes are padded so the store's budget, not the arena's 256-byte rounding, decides what fits.
+  size_t reuse_kv_bytes() const override { return 64; }
+  size_t reuse_state_bytes() const override { return 256; }
+  uint32_t reuse_align() const override { return 2; }
+  void* reuse_region(size_t bytes) override {
+    region_.assign(bytes, 0);
+    return region_.data();
+  }
+  void reuse_store_kv(uint32_t s, void* buf, int buf_start, int buf_len, int from, int to) override {
+    const std::vector<History>& h = hist_.at(s);
+    if (from < buf_start || to > buf_start + buf_len || uint64_t(to) > h[0].end()) throw std::logic_error("store");
+    auto* b = static_cast<uint8_t*>(buf);
+    for (int p = from; p < to; ++p)
+      for (size_t k = 0; k < h.size(); ++k)
+        std::memcpy(b + size_t(p - buf_start) * 64 + k * 8, &h[k].prefix[size_t(p) + 1], 8);
+  }
+  void reuse_store_state(uint32_t s, void* dst) override {
+    const std::vector<History>& h = hist_.at(s);
+    for (size_t k = 0; k < h.size(); ++k) std::memcpy(static_cast<uint8_t*>(dst) + k * 8, &h[k].prefix.back(), 8);
+  }
+  void reuse_restore(uint32_t s, const std::vector<ragon::PrefixKvTree::Segment>& segs, int n,
+                     const void* state) override {
+    std::vector<History>& h = hist_.at(s);
+    if (h[0].end() != 0) throw std::logic_error("restore into a used session");
+    for (size_t k = 0; k < h.size(); ++k) {
+      for (const auto& g : segs)
+        for (int p = g.from; p < g.to && p + 1 < n; ++p) {
+          uint64_t v = 0;
+          std::memcpy(&v, static_cast<const uint8_t*>(g.buf) + size_t(p - g.buf_start) * 64 + k * 8, 8);
+          h[k].prefix.push_back(v);
+        }
+      uint64_t v = 0;
+      std::memcpy(&v, static_cast<const uint8_t*>(state) + k * 8, 8);
+      h[k].prefix.push_back(v);
+      if (h[k].end() != uint64_t(n)) throw std::logic_error("restore: segments do not cover the prefix");
+    }
+  }
 
  private:
   void apply(uint32_t s, uint32_t n) {
@@ -100,6 +142,7 @@ class Standin final : public StageModel {
       standin::apply_stage(kModel, st, hs, pos, rows_.data(), n);
     }
     n_ = n;
+    rows_run_ += n;
     if (per_run_.count()) std::this_thread::sleep_for(per_run_);
   }
   uint32_t first_, last_, max_rows_;
@@ -109,10 +152,15 @@ class Standin final : public StageModel {
   uint32_t n_ = 0;
   std::map<uint32_t, std::vector<History>> hist_;
   std::atomic<int> open_{0};
+  std::atomic<uint64_t> rows_run_{0};
+  std::vector<uint8_t> region_;
 };
+
+uint32_t g_fragment = 0;  // a test's smaller fragment (both stages), 0: the link's default
 
 LinkConfig config(uint32_t stage, bool listen, const OwnKey& own, const OwnKey& peer, uint16_t port) {
   LinkConfig c;
+  if (g_fragment) c.fragment_bytes = g_fragment;
   c.listen = listen;
   c.host = "127.0.0.1";
   c.port = port;
@@ -134,12 +182,14 @@ LinkConfig config(uint32_t stage, bool listen, const OwnKey& own, const OwnKey& 
 struct Stage1 {
   std::unique_ptr<Link> link;
   Standin model;
+  std::unique_ptr<PrefixReuse> reuse;  // with reuse_bytes > 0
   std::unique_ptr<StageServer> server;
   std::thread thread;
   Stage1(const OwnKey& k1, const OwnKey& k0, uint16_t port, uint32_t chunk, bool skip_first = false,
-         std::chrono::microseconds per_run = {})
+         std::chrono::microseconds per_run = {}, size_t reuse_bytes = 0, uint32_t stride = 0)
       : link(std::make_unique<Link>(config(1, true, k1, k0, port))), model(1, 1, chunk, skip_first, per_run) {
-    server = std::make_unique<StageServer>(model, *link);
+    if (reuse_bytes) reuse = std::make_unique<PrefixReuse>(model, reuse_bytes, stride);
+    server = std::make_unique<StageServer>(model, *link, StageServer::kMaxSessions, reuse.get());
     thread = std::thread([this] { server->run(); });
   }
   ~Stage1() {
@@ -565,6 +615,189 @@ void test_release() {
 
 }  // namespace
 
+// Context reuse (advisor/reuse.hpp). Chunk 4, a state every 8 positions: a prompt resumes from the largest multiple
+// of 8 below the length it shares with a stored prompt (and below its own length), on both stages; the tokens and
+// digests equal an uncached run's and only the positions after the resume point are computed.
+constexpr uint32_t kReuseChunk = 4, kReuseStride = 8;
+
+std::vector<uint32_t> spliced(const std::vector<uint32_t>& head, size_t keep, size_t n, uint32_t seed) {
+  std::vector<uint32_t> p(head.begin(), head.begin() + keep);
+  for (uint32_t t : prompt_of(n - keep, seed)) p.push_back(t);
+  if (keep < head.size() && keep < n && p[keep] == head[keep]) p[keep] = (head[keep] + 1) % 50;  // diverge AT keep
+  return p;
+}
+
+bool same_digests(const Answer& a, const Answer& b) {
+  if (a.picks.size() != b.picks.size()) return false;
+  for (size_t i = 0; i < a.picks.size(); ++i)
+    if (a.picks[i].digest != b.picks[i].digest || a.picks[i].token != b.picks[i].token) return false;
+  return true;
+}
+
+// A pair with reuse on both stages, and an uncached single process to compare against.
+struct ReusePair {
+  OwnKey k0 = key(), k1 = key();
+  std::unique_ptr<Stage1> s1;
+  uint16_t port = 0;
+  std::unique_ptr<Link> l0;
+  Standin st0{0, 0, kReuseChunk}, whole{0, 1, kReuseChunk};
+  std::unique_ptr<PrefixReuse> r0;
+  std::unique_ptr<Driver> pair, one;
+  explicit ReusePair(size_t budget0 = 1 << 20, size_t budget1 = 1 << 20, bool reuse1 = true) {
+    s1 = std::make_unique<Stage1>(k1, k0, 0, kReuseChunk, false, std::chrono::microseconds{}, reuse1 ? budget1 : 0,
+                                  kReuseStride);
+    port = s1->link->port();
+    l0 = std::make_unique<Link>(config(0, false, k0, k1, port));
+    l0->wait_up(Ms(3000));
+    r0 = std::make_unique<PrefixReuse>(st0, budget0, kReuseStride);
+    pair = std::make_unique<Driver>(st0, l0.get(), r0.get());
+    one = std::make_unique<Driver>(whole, nullptr);
+  }
+  // Runs `p` on the pair; checks it against the uncached run, the reuse point and the positions each stage computed.
+  Answer run(const std::vector<uint32_t>& p, uint32_t want_reused, const std::string& what, uint32_t max_new = 12) {
+    const uint64_t rows0 = st0.rows_run(), rows1 = s1->model.rows_run();
+    const Answer a = pair->generate(p, gen(max_new));
+    const Answer b = one->generate(p, gen(max_new));
+    // Stage 1 counts the last decode step's rows after it answered: wait for it.
+    const uint64_t want = p.size() - want_reused + max_new - 1;
+    for (int i = 0; i < 100 && s1->model.rows_run() - rows1 < want; ++i) std::this_thread::sleep_for(Ms(5));
+    const uint64_t ran0 = st0.rows_run() - rows0, ran1 = s1->model.rows_run() - rows1;
+    expect(a.end == Answer::End::kMaxNew && a.tokens == standin::reference(kModel, p, max_new) &&
+               same_digests(a, b),
+           what + ": the uncached run's tokens and digests" + (a.why.empty() ? "" : " (" + a.why + ")"));
+    expect(a.reused == want_reused && ran0 == want && ran1 == want,
+           what + ": resumed at " + std::to_string(a.reused) + " (want " + std::to_string(want_reused) +
+               "), computed " + std::to_string(ran0) + " / " + std::to_string(ran1) + " positions (want " +
+               std::to_string(want) + ")");
+    return a;
+  }
+};
+
+void test_reuse_hit_miss_partial() {
+  ReusePair r;
+  const auto a = prompt_of(30, 7);
+  r.run(a, 0, "reuse: first prompt (a miss)");
+  // Shares 27 positions with a: resumes from 24, the largest state at most 27 (8, 16, 24 were stored).
+  const auto b = spliced(a, 27, 40, 11);
+  r.run(b, 24, "reuse: hit, shares 27 of 30");
+  // b again: its own states up to 40 are stored, but its last position always runs: resumes from 32.
+  r.run(b, 32, "reuse: the same prompt again");
+  // A shorter shared prefix: 13 positions, so 8.
+  r.run(spliced(a, 13, 20, 12), 8, "reuse: partial prefix of 13");
+  // Fewer than one stride shared: a miss.
+  r.run(spliced(a, 7, 20, 13), 0, "reuse: 7 shared, below the first state");
+  r.run(prompt_of(25, 40), 0, "reuse: nothing shared");
+  // A prompt that ends exactly on a stored state: the state before it.
+  r.run(std::vector<uint32_t>(a.begin(), a.begin() + 24), 16, "reuse: a stored prefix as the whole prompt");
+  // Single process with reuse: the same rule without the exchange.
+  Standin solo(0, 1, kReuseChunk);
+  PrefixReuse rs(solo, 1 << 20, kReuseStride);
+  Driver d(solo, nullptr, &rs);
+  d.generate(a, gen(5));
+  const uint64_t before = solo.rows_run();
+  const Answer s = d.generate(b, gen(5));
+  expect(s.reused == 24 && solo.rows_run() - before == 40 - 24 + 4 && s.tokens == standin::reference(kModel, b, 5),
+         "reuse: single process resumes from 24 and equals the reference");
+  for (int i = 0; i < 100 && (r.st0.open_count() || r.s1->model.open_count()); ++i) std::this_thread::sleep_for(Ms(5));
+  expect(r.st0.open_count() == 0 && r.s1->model.open_count() == 0, "reuse: both stages free finished conversations");
+}
+
+// The store's bound: whatever is asked, it never holds more than its budget, in the tree's account and in the region;
+// the least recently used prefixes go first.
+void test_reuse_bound() {
+  bool threw = false;
+  try {
+    Standin t(0, 0, kReuseChunk);
+    PrefixReuse bad(t, 1 << 20, 6);  // not a multiple of the chunk
+  } catch (const std::invalid_argument&) {
+    threw = true;
+  }
+  expect(threw, "reuse bound: a stride off the chunk grid is refused");
+  threw = false;
+  try {
+    Standin t(0, 0, kReuseChunk);
+    PrefixReuse bad(t, 100, kReuseStride);  // below one state
+  } catch (const std::invalid_argument&) {
+    threw = true;
+  }
+  expect(threw, "reuse bound: a budget below one state is refused");
+  // One 30-position prompt stores 3 states (3 x 256) and 24 positions (24 x 64): 2,304 bytes; 4,096 holds one.
+  const size_t budget = 4096;
+  ReusePair r(budget, budget);
+  const auto a = prompt_of(30, 21);
+  r.run(a, 0, "reuse bound: a");
+  r.run(spliced(a, 29, 33, 22), 24, "reuse bound: a's prefix is held");
+  r.run(prompt_of(30, 23), 0, "reuse bound: c, unrelated, evicts a's oldest leaves");
+  bool within = r.r0->bytes() <= budget && r.r0->region_in_use() <= budget && r.s1->reuse->bytes() <= budget &&
+                r.s1->reuse->region_in_use() <= budget;
+  std::mt19937 rng(7);
+  std::vector<uint32_t> last;
+  for (int i = 0; i < 30; ++i) {
+    const size_t n = 9 + rng() % 40;  // up to 48 positions: 6 states and 48 positions, 4,608 bytes, above the budget
+    auto p = prompt_of(n, 100 + uint32_t(i));
+    if (p[0] == a[0]) p[0] = (p[0] + 1) % 50;  // nothing of a: a's prefixes only age
+    last = p;
+    const Answer x = r.pair->generate(p, gen(3));
+    within = within && x.end == Answer::End::kMaxNew && x.tokens == standin::reference(kModel, p, 3) &&
+             r.r0->bytes() <= budget && r.r0->region_in_use() <= budget && r.s1->reuse->bytes() <= budget &&
+             r.s1->reuse->region_in_use() <= budget;
+  }
+  expect(within, "reuse bound: 30 more prompts, every answer right and both stores within " +
+                     std::to_string(budget) + " bytes (stage 0 holds " + std::to_string(r.r0->bytes()) + ")");
+  // Evicting does not stop storing: the last prompt is held on both stages.
+  const Answer h = r.pair->generate(last, gen(3));
+  expect(h.reused >= kReuseStride && h.tokens == standin::reference(kModel, last, 3),
+         "reuse bound: after the evictions the last prompt (" + std::to_string(last.size()) + " positions) resumes from " +
+             std::to_string(h.reused));
+  // a was used least recently: it is gone (or only partly there); the answer is still right.
+  const Answer again = r.pair->generate(a, gen(5));
+  expect(again.reused < 24 && again.tokens == standin::reference(kModel, a, 5),
+         "reuse bound: a after the others resumes from " + std::to_string(again.reused) + " (evicted) and is right");
+}
+
+// A restart of either box empties its store: the next prompt resumes from 0 (the points both hold), right; the one
+// after it is cached again on both.
+void test_reuse_restart() {
+  ReusePair r;
+  const auto a = prompt_of(30, 31);
+  const auto b = spliced(a, 27, 40, 32);
+  r.run(a, 0, "reuse restart: a");
+  r.s1.reset();
+  r.s1 = std::make_unique<Stage1>(r.k1, r.k0, r.port, kReuseChunk, false, std::chrono::microseconds{}, 1 << 20,
+                                  kReuseStride);
+  expect(r.l0->wait_up(Ms(5000)), "reuse restart: the link comes back to the new stage 1");
+  r.run(b, 0, "reuse restart: stage 1 restarted, stage 0 holds a: resumes from 0");
+  r.run(spliced(b, 39, 44, 33), 32, "reuse restart: both hold b again");
+  r.pair.reset();
+  r.r0.reset();
+  r.r0 = std::make_unique<PrefixReuse>(r.st0, 1 << 20, kReuseStride);
+  r.pair = std::make_unique<Driver>(r.st0, r.l0.get(), r.r0.get());
+  r.run(spliced(b, 39, 44, 34), 0, "reuse restart: stage 0 restarted, stage 1 holds b: resumes from 0");
+  r.run(spliced(b, 39, 44, 35), 32, "reuse restart: both hold it again");
+}
+
+// An OPEN with the prompt's ids larger than one fragment (4 KiB here; 256 KiB on the pair, about 37,000 ids) arrives
+// whole, RESUME and all.
+void test_reuse_fragmented_open() {
+  g_fragment = 4096;
+  {
+    ReusePair r;
+    const auto a = prompt_of(2000, 51);  // the OPEN's JSON is about 6.6 KB: two fragments
+    r.run(a, 0, "reuse, fragmented OPEN: a (2,000 positions)");
+    r.run(spliced(a, 1990, 2010, 52), 1984, "reuse, fragmented OPEN: shares 1,990");
+  }
+  g_fragment = 0;
+}
+
+// A stage 1 without reuse still answers an OPEN that carries the reuse fields (resume from 0) instead of leaving
+// stage 0 waiting; the pair tool's manifest keeps such a pair from connecting at all.
+void test_reuse_stage1_off() {
+  ReusePair r(1 << 20, 0, false);
+  const auto a = prompt_of(30, 41);
+  r.run(a, 0, "reuse, stage 1 without: a");
+  r.run(spliced(a, 27, 40, 42), 0, "reuse, stage 1 without: resumes from 0, right");
+}
+
 int main(int argc, char** argv) {
   const std::string only = argc > 1 ? argv[1] : "";
   struct Case {
@@ -573,7 +806,10 @@ int main(int argc, char** argv) {
   } cases[] = {{"payload", test_picks_payload}, {"single", test_single},   {"pair", test_pair},
                {"wrong", test_wrong},           {"kill", test_kill},       {"pick", test_pick},
                {"run", test_run_record},        {"cap", test_session_cap}, {"release", test_release},
-               {"forced", test_forced},         {"forced-jobs", test_forced_jobs}};
+               {"forced", test_forced},         {"forced-jobs", test_forced_jobs},
+               {"reuse", test_reuse_hit_miss_partial}, {"reuse-bound", test_reuse_bound},
+               {"reuse-restart", test_reuse_restart}, {"reuse-stage1-off", test_reuse_stage1_off},
+               {"reuse-fragmented", test_reuse_fragmented_open}};
   for (const Case& c : cases) {
     if (only.empty() || only == c.name) c.fn();
   }
