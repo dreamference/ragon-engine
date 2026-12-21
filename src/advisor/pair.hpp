@@ -100,8 +100,9 @@ struct GenerateConfig {
   std::vector<uint32_t> forced;
   // Drafted tokens per step (0: off, one token a step). With k > 0 every decode step runs the committed token and
   // the head stage's drafts as one batch; the head stage keeps draft i while it equals the pick before it, so the
-  // tokens and picks are the ones of k = 0. The head drafts fewer than k only where the next batch would run past
-  // max_context(), none at its end: there the answer ends as with k = 0. Not with `forced`.
+  // tokens and picks are the ones of k = 0. The head drafts fewer than k only where the next batch would run past the
+  // smaller max_context() of the two stages (OPEN carries the driver's), none at its end: there the answer ends as
+  // with k = 0. Not with `forced`.
   uint32_t draft = 0;
   link::Ms chunk_deadline{60000};
   link::Ms decode_deadline{30000};
@@ -122,26 +123,33 @@ struct Answer {
 };
 
 // The head stage's speculation state of one conversation with drafts (k > 0): the prompt (the draft model's next
-// tokens over the prompt) and the last answer's drafts.
+// tokens over the prompt), the driver's context (a batch runs on both stages, so drafts stop at the smaller one) and
+// the last answer's drafts.
 struct DraftState {
   uint32_t k = 0;
+  uint64_t context = 0;
   std::vector<uint32_t> prompt;
   std::vector<uint32_t> drafts;
 };
 
 // The head stage's answer to a run of `rows` rows at `step` (decode_head): FINAL picks the last row, or every row of a
 // drafted batch; with st.k > 0 the draft model then reads the run's kept rows and drafts st.k tokens, or fewer so
-// that the next batch (the committed token and the drafts) fits in stage.max_context(). Returns the picks; `kept` is
+// that the next batch (the committed token and the drafts) fits in min(stage.max_context(), st.context). Returns the
+// picks; `kept` is
 // the number of drafts the batch kept (0 without one); `drafts` the new drafts.
 std::vector<Pick> head_answer(StageModel& stage, uint32_t session, DraftState& st, uint64_t step, uint32_t rows,
                               bool final, bool drafted, uint32_t* kept, std::vector<uint32_t>* drafts);
 // The number of drafts a batch keeps: draft i (fed at row i + 1) while it equals pick i.
 uint32_t kept_drafts(const std::vector<Pick>& picks, const std::vector<uint32_t>& drafts);
-// OPEN's payload: {"prompt_tokens":N} and, with drafts, ,"draft":K} then a newline and the N prompt ids (u32 LE).
-std::vector<uint8_t> open_payload(const std::vector<uint32_t>& prompt, uint32_t draft);
-// parse_open reads only the draft fields: an OPEN without "draft" is accepted with k = 0 whatever else it carries. A
-// present field must be 1 to 9 digits ended by ',' or '}' ("draft":0 is k = 0); with k > 0 (at most 64) the id list
-// must follow and hold exactly prompt_tokens ids, checked against the bytes received before anything is allocated.
+// OPEN's payload: {"prompt_tokens":N} and, with drafts, {"prompt_tokens":N,"draft":K,"context":C} then a newline and
+// the N prompt ids (u32 LE); C is the sender's max_context(), sent as at most 999,999,999.
+std::vector<uint8_t> open_payload(const std::vector<uint32_t>& prompt, uint32_t draft, uint64_t context);
+// parse_open reads an empty payload as k = 0 and any other as one JSON object (whitespace where JSON allows it). Its
+// top-level members "prompt_tokens", "draft" and "context" are each present at most once and, when present, a
+// non-negative integer of 1 to 9 digits; any other member is skipped whatever it holds, nested members included. No
+// "draft" or "draft":0 is k = 0 (an OPEN of a build before drafts) and nothing after the object is read. With k > 0
+// (at most 64) "prompt_tokens" and a "context" above 0 are required, and one newline and exactly prompt_tokens ids
+// follow the object, checked against the bytes received before anything is allocated. Anything else returns false.
 bool parse_open(const std::vector<uint8_t>& payload, DraftState* st);
 
 // Stage 0 and the greedy loop: prefill in max_rows() chunks sent back to back (stage 0 computes chunk k+1 while
@@ -185,7 +193,8 @@ class StageServer {
   void run();   // until stop()
   void stop();  // from another thread
   uint64_t rows_done() const { return rows_done_; }
-  size_t draft_states() const { return draft_of_.size(); }  // conversations holding speculation state
+  // Conversations holding speculation state. Not synchronized: read it on the server's thread (a model's run).
+  size_t draft_states() const { return draft_of_.size(); }
 
  private:
   void fail(uint32_t session, uint32_t epoch, link::Code code, const std::string& why);
