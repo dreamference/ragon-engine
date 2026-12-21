@@ -41,7 +41,11 @@ Every frame is a 40-byte little-endian header and `bytes` of payload (the design
 Link frames (never fragmented, no credit): `HELLO`, `HELLO_ACK` (identity: wire version, build, manifest sha256, row
 bytes, stage index and count, session window, largest message; any mismatch closes the link with
 `pair_version_mismatch`), `PING`, `PONG`, `CREDIT` (session, `step` = bytes returned), `BYE`.
-Session frames: `OPEN` (JSON: sampling state, the prompt's token ids for penalties; `step` = the starting position),
+Session frames: `OPEN` (one JSON object, `step` = the starting position: the pair sends `{"prompt_tokens":N}`, with
+drafts `{"prompt_tokens":N,"draft":K,"context":C}`, a newline and the N prompt ids `u32` LE, where C is the driver's
+context, so the head drafts only what fits in the smaller of its own and C; the top-level members `prompt_tokens`,
+`draft` and `context` appear at most once, as integers of 1 to 9 digits; other members are skipped; no `draft` means
+no drafts, nor does an empty payload; anything else is refused with `ERROR`),
 `ROWS` (`rows x row_bytes`), `ACK` (a non-final chunk is done), `TOKEN` (`rows` picks of 16 bytes: the token id `u32`, its logit's lead over the runner-up `f32` and an FNV-1a digest `u64` of the row's F32 logits; `link/frame.hpp` `Pick`), `CANCEL`,
 `CLOSE`, `ERROR` (`u32` code + text).
 

@@ -13,6 +13,7 @@
 #include <limits>
 #include <sstream>
 #include <map>
+#include <mutex>
 #include <memory>
 #include <random>
 #include <stdexcept>
@@ -76,6 +77,8 @@ class Standin final : public StageModel {
     open_ = int(hist_.size());
   }
   int open_count() const { return open_; }  // readable from another thread
+  // Called at the end of every run on the thread that runs it (stage 1: the server's); set before that thread starts.
+  void set_on_run(std::function<void()> f) { on_run_ = std::move(f); }
   bool knows(uint32_t s) const override { return hist_.count(s) != 0; }
   uint64_t position(uint32_t s) const override { return hist_.at(s)[0].end(); }
   // As the GPU stage: a run past the context throws length_error, and so does a draft step past it (the draft
@@ -135,11 +138,13 @@ class Standin final : public StageModel {
     }
     n_ = n;
     if (per_run_.count()) std::this_thread::sleep_for(per_run_);
+    if (on_run_) on_run_();
   }
   uint32_t first_, last_, max_rows_;
   bool skip_first_;
   std::chrono::microseconds per_run_;
   Drafter drafter_;
+  std::function<void()> on_run_;
   std::map<uint32_t, std::vector<uint32_t>> seen_;
   std::atomic<int> rewinds_{0};
   std::vector<float> rows_;
@@ -168,17 +173,20 @@ LinkConfig config(uint32_t stage, bool listen, const OwnKey& own, const OwnKey& 
   return c;
 }
 
-// Stage 1 on its own thread behind a listening link; destroyed = killed.
+// Stage 1 on its own thread behind a listening link; destroyed = killed. `on_run` runs on the server's thread after
+// each of the model's runs (installed before the thread starts).
 struct Stage1 {
   std::unique_ptr<Link> link;
   Standin model;
   std::unique_ptr<StageServer> server;
   std::thread thread;
   Stage1(const OwnKey& k1, const OwnKey& k0, uint16_t port, uint32_t chunk, bool skip_first = false,
-         std::chrono::microseconds per_run = {}, Drafter drafter = {})
+         std::chrono::microseconds per_run = {}, Drafter drafter = {},
+         std::function<void(const StageServer&)> on_run = {})
       : link(std::make_unique<Link>(config(1, true, k1, k0, port))),
         model(1, 1, chunk, skip_first, per_run, std::move(drafter)) {
     server = std::make_unique<StageServer>(model, *link);
+    if (on_run) model.set_on_run([this, on_run] { on_run(*server); });
     thread = std::thread([this] { server->run(); });
   }
   ~Stage1() {
@@ -657,13 +665,15 @@ void test_kept() {
   expect(kept_drafts(picks({5}), {}) == 0, "kept: no drafts, nothing kept");
   std::vector<uint32_t> prompt{3, 1, 4, 1, 5};
   DraftState st;
-  expect(parse_open(open_payload(prompt, 0), &st) && st.k == 0 &&
-             open_payload(prompt, 0) == std::vector<uint8_t>({'{', '"', 'p', 'r', 'o', 'm', 'p', 't', '_', 't', 'o', 'k',
+  expect(parse_open(open_payload(prompt, 0, 4096), &st) && st.k == 0 &&
+             open_payload(prompt, 0, 4096) == std::vector<uint8_t>({'{', '"', 'p', 'r', 'o', 'm', 'p', 't', '_', 't', 'o', 'k',
                                                               'e', 'n', 's', '"', ':', '5', '}'}),
          "open: without drafts the payload is unchanged");
-  expect(parse_open(open_payload(prompt, 3), &st) && st.k == 3 && st.prompt == prompt,
-         "open: with drafts the head stage gets k and the prompt's ids");
-  auto bad = open_payload(prompt, 3);
+  expect(parse_open(open_payload(prompt, 3, 4096), &st) && st.k == 3 && st.prompt == prompt && st.context == 4096,
+         "open: with drafts the head stage gets k, the driver's context and the prompt's ids");
+  expect(parse_open(open_payload(prompt, 3, uint64_t(1) << 40), &st) && st.context == 999999999,
+         "open: a context past 9 digits is sent as 999,999,999");
+  auto bad = open_payload(prompt, 3, 4096);
   bad.pop_back();
   expect(!parse_open(bad, &st), "open: a short id list is refused");
   auto refused = [&](const std::string& json, size_t ids) {
@@ -681,8 +691,53 @@ void test_kept() {
   expect(refused("{\"prompt_tokens\":4611686018427387909,\"draft\":3}\n", 5),
          "open: a count past the bytes received is refused before anything is allocated");
   expect(refused("{\"draft\":3}\n", 0), "open: drafts without a prompt count are refused");
-  expect(parse_open(open_payload(prompt, 0), &st) && st.k == 0 && !refused("{\"prompt_tokens\":5,\"draft\":0}", 0),
+  expect(parse_open(open_payload(prompt, 0, 4096), &st) && st.k == 0 &&
+             !refused("{\"prompt_tokens\":5,\"draft\":0}", 0),
          "open: \"draft\":0 and no draft field are both k = 0 (an OPEN of a build before drafts)");
+  // The header is a JSON object read by its grammar: whitespace where JSON allows it, the fields at its top level.
+  auto opened = [&](const std::string& json, size_t ids) {
+    std::vector<uint8_t> p(json.begin(), json.end());
+    for (size_t i = 0; i < ids; ++i) p.insert(p.end(), {uint8_t(i), 0, 0, 0});
+    try {
+      return parse_open(p, &st);
+    } catch (const std::exception&) {
+      return false;
+    }
+  };
+  expect(opened("{ \"prompt_tokens\" : 5 ,\t\"draft\" :3, \"context\"\r\n: 100 }\n", 5) && st.k == 3 &&
+             st.context == 100 && st.prompt.size() == 5 && st.prompt[4] == 4,
+         "open: whitespace before and after a colon and a value is read as JSON reads it (k " + std::to_string(st.k) +
+             ")");
+  expect(opened("{\"prompt_tokens\":5 ,\"draft\":3 ,\"context\":100 }\n", 5) && st.k == 3,
+         "open: whitespace after a value is accepted");
+  expect(refused("{\"prompt_tokens\":5,\"draft\":0,\"draft\":3,\"context\":100}\n", 5) &&
+             refused("{\"prompt_tokens\":5,\"draft\":3,\"draft\":0,\"context\":100}\n", 5) &&
+             refused("{\"prompt_tokens\":5,\"prompt_tokens\":5,\"draft\":3,\"context\":100}\n", 5),
+         "open: a field given twice is refused");
+  expect(opened("{\"prompt_tokens\":5,\"sampling\":{\"draft\":3,\"context\":100}}", 0) && st.k == 0,
+         "open: a nested draft field is not the OPEN's (k 0)");
+  expect(opened("{\"note\":\"\\\"draft\\\":3,\",\"prompt_tokens\":5}", 0) && st.k == 0,
+         "open: a draft field inside a string is not the OPEN's (k 0)");
+  expect(opened("{\"prompt_tokens\":5,\"sampling\":{\"draft\":0},\"draft\":3,\"context\":100}\n", 5) && st.k == 3,
+         "open: the top-level draft field counts, not a nested one before it");
+  expect(opened("{\"dr\\u0061ft\":3,\"prompt_tokens\":5,\"context\":100}\n", 5) && st.k == 3,
+         "open: an escaped key is the key it spells");
+  expect(refused("{\"prompt_tokens\":5,\"draft\":\"3\",\"context\":100}\n", 5) &&
+             refused("{\"prompt_tokens\":5,\"draft\":3.0,\"context\":100}\n", 5) &&
+             refused("{\"prompt_tokens\":5,\"draft\":-1,\"context\":100}\n", 5) &&
+             refused("{\"prompt_tokens\":5,\"draft\":03,\"context\":100}\n", 5) &&
+             refused("{\"prompt_tokens\":5,\"draft\":3e0,\"context\":100}\n", 5),
+         "open: a draft field that is not a plain integer is refused, not read as no drafts");
+  expect(opened("", 0) && st.k == 0, "open: an empty payload is k = 0 (no header at all)");
+  expect(refused("{\"prompt_tokens\":5", 0) && refused("{\"prompt_tokens\":5,}", 0) && refused(" ", 0) &&
+             refused("{\"prompt_tokens\":5,\"x\":[1,}", 0),
+         "open: a header that is not a JSON object is refused, also without drafts");
+  expect(refused("{\"prompt_tokens\":5,\"draft\":3,\"context\":100} \n", 5) &&
+             refused("{\"prompt_tokens\":5,\"draft\":3,\"context\":100}\r\n", 5),
+         "open: with drafts the newline follows the object directly (the ids start after it)");
+  expect(refused("{\"prompt_tokens\":5,\"draft\":3}\n", 5) &&
+             refused("{\"prompt_tokens\":5,\"draft\":3,\"context\":0}\n", 5),
+         "open: drafts without the driver's context are refused");
 }
 
 // One process: drafted runs give the tokens and the picks (digests) of the run without drafts, whatever the drafts,
@@ -766,7 +821,8 @@ void test_draft_pair() {
 }
 
 // The end of the context: with r = 0 .. K positions left after the prompt, an answer with K = 3 ends, stops and fails
-// where the one without drafts does, with its tokens, digests and code, in one process and over the link.
+// where the one without drafts does, with its tokens, digests and code, in one process and over the link, also when
+// the two stages hold different contexts (the smaller one ends the answer).
 void test_draft_context() {
   const OwnKey k0 = key(), k1 = key();
   const uint32_t K = 3;
@@ -797,53 +853,71 @@ void test_draft_context() {
                what + ", one process: the end, code, tokens and digests of the run without drafts (" +
                    std::to_string(a.tokens.size()) + " v " + std::to_string(base.tokens.size()) + " tokens: " +
                    a.why + ")");
-        Stage1 s1(k1, k0, 0, 4, false, {}, dr), s1p(k1, k0, 0, 4);
-        s1.model.set_max_context(limit);
-        s1p.model.set_max_context(limit);
-        Link l0(config(0, false, k0, k1, s1.link->port())), l0p(config(0, false, k0, k1, s1p.link->port()));
-        expect(l0.wait_up(Ms(3000)) && l0p.wait_up(Ms(3000)), what + ": the links come up");
-        Standin st0(0, 0, 4), st0p(0, 0, 4);
-        st0.set_max_context(limit);
-        st0p.set_max_context(limit);
-        Driver pair(st0, &l0), pair0(st0p, &l0p);
-        g.draft = 0;
-        const Answer pbase = pair0.generate(p, g);
-        g.draft = K;
-        const Answer pa = pair.generate(p, g);
-        expect(pa.end == pbase.end && pa.code == pbase.code && pa.tokens == pbase.tokens && same_digests(pa, pbase) &&
-                   pa.tokens == base.tokens,
-               what + ", pair: the end, code, tokens and digests of the pair without drafts (" +
-                   std::to_string(pa.tokens.size()) + " v " + std::to_string(pbase.tokens.size()) + " tokens: " +
-                   pa.why + ")");
+        // Over the link, the stages' contexts equal or either one larger: the answer runs out at the smaller.
+        const uint64_t sizes[][2] = {{limit, limit}, {limit, limit + K}, {limit + K, limit}, {limit, limit + 1},
+                                     {limit + 1, limit}};
+        for (const auto& sz : sizes) {
+          const std::string at = what + ", pair, contexts " + std::to_string(sz[0]) + " (driver) and " +
+                                 std::to_string(sz[1]) + " (head)";
+          Stage1 s1(k1, k0, 0, 4, false, {}, dr), s1p(k1, k0, 0, 4);
+          s1.model.set_max_context(sz[1]);
+          s1p.model.set_max_context(sz[1]);
+          Link l0(config(0, false, k0, k1, s1.link->port())), l0p(config(0, false, k0, k1, s1p.link->port()));
+          expect(l0.wait_up(Ms(3000)) && l0p.wait_up(Ms(3000)), at + ": the links come up");
+          Standin st0(0, 0, 4), st0p(0, 0, 4);
+          st0.set_max_context(sz[0]);
+          st0p.set_max_context(sz[0]);
+          Driver pair(st0, &l0), pair0(st0p, &l0p);
+          g.draft = 0;
+          const Answer pbase = pair0.generate(p, g);
+          g.draft = K;
+          const Answer pa = pair.generate(p, g);
+          expect(pa.end == pbase.end && pa.code == pbase.code && pa.tokens == pbase.tokens &&
+                     same_digests(pa, pbase) && pa.tokens == base.tokens,
+                 at + ": the end, code, tokens and digests of the pair without drafts (" +
+                     std::to_string(pa.tokens.size()) + " v " + std::to_string(pbase.tokens.size()) + " tokens: " +
+                     pa.why + ")");
+        }
       }
     }
   }
 }
 
-// The stage server keeps speculation state only for conversations with drafts: a plain pair holds none.
+// The stage server keeps speculation state only for conversations with drafts: a plain pair holds none, and a closed
+// one leaves none. Read on the server's thread in each of stage 1's runs: the conversation's OPEN, and the CLOSE of
+// the one before it (a connection's frames arrive in order), are done by then.
 void test_draft_states() {
   const OwnKey k0 = key(), k1 = key();
   const auto p = prompt_of(6, 5);
   const auto ref = standin::reference(kModel, p, 30);
   std::vector<uint32_t> truth = p;
   truth.insert(truth.end(), ref.begin(), ref.end());
-  Stage1 s1(k1, k0, 0, 4, false, std::chrono::milliseconds(20), oracle(truth));
+  std::mutex mu;
+  std::vector<size_t> held;  // one entry a run of stage 1
+  Stage1 s1(k1, k0, 0, 4, false, {}, oracle(truth), [&](const StageServer& server) {
+    const size_t n = server.draft_states();
+    std::lock_guard<std::mutex> l(mu);
+    held.push_back(n);
+  });
   Link l0(config(0, false, k0, k1, s1.link->port()));
   expect(l0.wait_up(Ms(3000)), "draft states: the link comes up");
   Standin st0(0, 0, 4);
   Driver pair(st0, &l0);
-  for (uint32_t k : {0u, 3u}) {
-    size_t held = 99;
-    std::thread t([&] { pair.generate(p, drafted(30, k)); });
-    for (int i = 0; i < 300 && s1.model.open_count() == 0; ++i) std::this_thread::sleep_for(Ms(2));
-    std::this_thread::sleep_for(Ms(5));  // inside a run: the server sleeps 20 ms a run (per_run)
-    held = s1.server->draft_states();
-    t.join();
-    expect(held == (k ? 1u : 0u), "draft states, k " + std::to_string(k) + ": " + std::to_string(held) +
-                                      " held while the conversation is open (" + (k ? "1" : "none") + " due)");
+  // k 0, then k 3, then k 0 again: the last one's runs see the k 3 conversation closed.
+  for (uint32_t k : {0u, 3u, 0u}) {
+    {
+      std::lock_guard<std::mutex> l(mu);
+      held.clear();
+    }
+    const Answer a = pair.generate(p, drafted(30, k));
+    std::lock_guard<std::mutex> l(mu);  // the answer came after the runs: their entries are in
+    const size_t due = k ? 1 : 0;
+    const bool all = !held.empty() && std::all_of(held.begin(), held.end(), [&](size_t n) { return n == due; });
+    std::string seen;
+    for (size_t n : held) seen += std::to_string(n);
+    expect(a.end == Answer::End::kMaxNew && all, "draft states, k " + std::to_string(k) + ": " + std::to_string(due) +
+                                                     " held in each of stage 1's runs (" + seen + ")");
   }
-  for (int i = 0; i < 100 && s1.model.open_count() != 0; ++i) std::this_thread::sleep_for(Ms(10));
-  expect(s1.server->draft_states() == 0, "draft states: none left after the conversations close");
 }
 
 }  // namespace
