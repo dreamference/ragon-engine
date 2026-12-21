@@ -190,7 +190,7 @@ Tls::Tls(const OwnKey& key, std::vector<Ed25519Key> pinned, bool server) : serve
     X509_set_version(cert, 2);
     ASN1_INTEGER_set(X509_get_serialNumber(cert), 1);
     X509_gmtime_adj(X509_getm_notBefore(cert), -86400);
-    X509_gmtime_adj(X509_getm_notAfter(cert), 100L * 365 * 86400);
+    X509_time_adj_ex(X509_getm_notAfter(cert), 100 * 365, 0, nullptr);
     X509_NAME* name = X509_get_subject_name(cert);
     X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char*>("ragon-stage"), -1, -1,
                                0);
