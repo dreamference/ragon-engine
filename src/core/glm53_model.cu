@@ -27,6 +27,15 @@ size_t dsa_cache_bytes(const Glm53Config& c, int ctx) {
           size_t(2) * c.index_kpool * c.index_head_dim) * 2;
 }
 
+// The DSA scratch is shared by every DSA layer and the draft layer (a DSA layer too): a stage needs it when one of its
+// target layers is DSA or it holds the draft layer, which a stage of KDA layers alone can (layer 44 of 45 is KDA).
+bool needs_dsa(const Glm53Config& c, const Glm53Stage& st) {
+  if (st.draft) return true;
+  for (int i = st.layer_begin; i < st.layer_end; ++i)
+    if (c.mixer[i] == Glm53Mixer::kDsa) return true;
+  return false;
+}
+
 k::ExpertSet expert_set(const Glm53ExpertSet& e) { return {e.blocks, e.scale2, e.a13, e.a2, e.width}; }
 
 }  // namespace
@@ -64,8 +73,7 @@ Glm53Model::Glm53Model(const Glm53Weights& w, int max_chunk, int max_context, in
   const size_t mb = k::moe_scratch_bytes(max_chunk);
   moe_scratch_ = alloc(mb);
   scratch_bytes_ += mb;
-  for (const Glm53Layer& L : w.layers()) {
-    if (L.mixer != Glm53Mixer::kDsa) continue;
+  if (needs_dsa(c, w.stage())) {
     const size_t H = c.heads, IH = c.index_heads, Id = c.index_head_dim;
     qa_ = bf(M * c.q_lora_rank);
     qr_ = bf(M * c.q_lora_rank);
@@ -80,7 +88,6 @@ Glm53Model::Glm53Model(const Glm53Weights& w, int max_chunk, int max_context, in
     select_scratch_ = alloc(sb);
     attend_scratch_ = alloc(ab);
     scratch_bytes_ += sel + sb + ab;
-    break;
   }
   if (w.draft()) {
     cat_ = bf(M * 2 * D);
@@ -98,13 +105,11 @@ size_t Glm53Model::scratch_plan(const Glm53Config& c, const Glm53Stage& st, int 
               M * std::max(kda_w, attn_w);
   size_t n = M * (kStreams + kStreams * kStreams + k::kHcParts) * 4 + k::moe_scratch_bytes(max_chunk);
   if (st.draft) bf += 4 * M * D;  // the draft layer's input [M][2D], residual and output
-  for (int i = st.layer_begin; i < st.layer_end; ++i) {
-    if (c.mixer[i] != Glm53Mixer::kDsa) continue;
+  if (needs_dsa(c, st)) {
     const size_t IH = c.index_heads, Id = c.index_head_dim;
     bf += M * (2 * size_t(c.q_lora_rank) + c.kv_lora_rank + 2 * Id + IH * Id + IH);
     n += M * k::kDsaMaxAttend * sizeof(int) + k::dsa_select_scratch_bytes(max_context, max_chunk) +
          k::dsa_scratch_bytes(max_chunk, c.heads);
-    break;
   }
   return n + bf * 2;
 }
