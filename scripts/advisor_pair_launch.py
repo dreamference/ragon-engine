@@ -9,10 +9,7 @@ import sys
 import tomllib
 
 
-def stage_args(config: Path, cuts: str, args: list[str]) -> list[str]:
-    """Resolve the opt-in before passing any stage topology to the native engine."""
-    if "--stage-cuts" in args:
-        raise ValueError("specify cuts with the launcher's --cuts")
+def shared_runtime_enabled(config: Path) -> bool:
     try:
         with config.open("rb") as stream:
             settings = json.load(stream) if config.suffix == ".json" else tomllib.load(stream)
@@ -21,7 +18,14 @@ def stage_args(config: Path, cuts: str, args: list[str]) -> list[str]:
         features = {}
     if not isinstance(features, dict):
         raise ValueError("[features] must be a table")
-    if features.get("advisor_windows_pair") is not True:
+    return features.get("advisor_windows_pair") is True
+
+
+def stage_args(config: Path, cuts: str, args: list[str]) -> list[str]:
+    """Resolve the opt-in before passing any stage topology to the native engine."""
+    if "--stage-cuts" in args:
+        raise ValueError("specify cuts with the launcher's --cuts")
+    if not shared_runtime_enabled(config):
         if cuts:
             raise ValueError("stage cuts require [features] advisor_windows_pair = true")
         return args
@@ -38,12 +42,17 @@ def main() -> int:
     )
     parser.add_argument("--config", type=Path, help="override the product settings file")
     parser.add_argument("--cuts", default="", help="ordered cut indices, e.g. 24 or 12,24,36")
+    parser.add_argument("--print-enabled", action="store_true",
+                        help="report the local switch for remote stage launchers")
     parser.add_argument("--engine", default="ragon-glm53-pair")
     options, native = parser.parse_known_args()
     config = options.config or os.environ.get("DREAMFERENCE_CONFIG_PATH")
     if not config:
         candidates = [Path("dreamference.toml"), Path("dreamference.json"), Path.home() / ".config/dreamference/config.toml"]
         config = next((path for path in candidates if path.is_file()), candidates[-1])
+    if options.print_enabled:
+        print("on" if shared_runtime_enabled(Path(config)) else "off")
+        return 0
     args = stage_args(Path(config), options.cuts, native)
     env = os.environ.copy()
     env.pop("RAGON_ADVISOR_WINDOWS_PAIR", None)

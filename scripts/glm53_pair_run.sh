@@ -30,6 +30,13 @@ done
 for v in box0 box1 addr1 dir ckpt out; do
   [ -n "${!v:-}" ] || { echo "--$v is required" >&2; exit 64; }
 done
+# Both remote stages take their topology from the orchestrator's settings.
+shared=$(python3 "$(dirname "${BASH_SOURCE[0]}")/advisor_pair_launch.py" --print-enabled)
+stage_command=./ragon-glm53-pair
+if [[ $shared == on ]]; then
+  [[ $cut =~ ^[1-9][0-9]*$ ]] || { echo "--cut must be a positive layer index" >&2; exit 64; }
+  stage_command="env RAGON_ADVISOR_WINDOWS_PAIR=1 ./ragon-glm53-pair --stage-cuts $cut"
+fi
 mkdir -p "$out"
 layers=$(ssh "$box0" "python3 -c 'import json,sys; c=json.load(open(sys.argv[1])); print(c.get(\"text_config\", c)[\"num_hidden_layers\"])' $ckpt/config.json")
 last=$((layers - 1))
@@ -39,7 +46,7 @@ echo "== renders against the reference's token ids"
 ssh "$box0" "cd $dir && ./ragon-glm53-pair --check-render --prompts prompts.jsonl --tokenizer tokenizer.json --efforts $efforts" | tail -n 1
 
 echo "== stage 1: layers $cut-$last on $box1"
-s1=$(ssh "$box1" "cd $dir || exit 1; setsid nohup ./ragon-glm53-pair --ckpt $ckpt --stage 1 --layers $cut-$last --listen $port \
+s1=$(ssh "$box1" "cd $dir || exit 1; setsid nohup $stage_command --ckpt $ckpt --stage 1 --layers $cut-$last --listen $port \
   --link-key k1 --link-peers peers1 > stage1.log 2>&1 < /dev/null & echo \$!")
 stop_stage1() { ssh "$box1" "kill $s1 2>/dev/null || true"; }
 trap stop_stage1 EXIT
@@ -49,7 +56,7 @@ ssh "$box1" "head -n 1 $dir/stage1.log"
 
 rc=0
 echo "== stage 0: layers 0-$((cut - 1)) on $box0, efforts $efforts"
-ssh "$box0" "cd $dir && ./ragon-glm53-pair --ckpt $ckpt --stage 0 --layers 0-$((cut - 1)) --peer $addr1:$port \
+ssh "$box0" "cd $dir && $stage_command --ckpt $ckpt --stage 0 --layers 0-$((cut - 1)) --peer $addr1:$port \
   --link-key k0 --link-peers peers0 --prompts prompts.jsonl --tokenizer tokenizer.json --efforts $efforts $only_arg \
   --max-seconds $max_seconds --out pair.jsonl 2>> stage0.log" || rc=$?
 ssh "$box0" "tail -n 3 $dir/stage0.log"
