@@ -8,6 +8,8 @@
 #include <limits>
 #include <new>
 #include <stdexcept>
+#include <string_view>
+#include <string>
 
 #include "advisor/reuse.hpp"
 
@@ -30,7 +32,7 @@ double ms_since(std::chrono::steady_clock::time_point t) {
 }
 
 // An ERROR frame's payload: the code u32, then the reason in words.
-std::vector<uint8_t> error_payload(Code code, const std::string& why) {
+std::vector<uint8_t> error_payload(Code code, std::string_view why) {
   std::vector<uint8_t> p(4 + why.size());
   const uint32_t c = uint32_t(code);
   std::memcpy(p.data(), &c, 4);
@@ -63,11 +65,89 @@ Pick pick_of(const float* l, size_t n) {
   return {uint32_t(best), l[best] - second, fnv1a(l, n * sizeof(float))};
 }
 
+uint32_t kept_drafts(const std::vector<Pick>& picks, const std::vector<uint32_t>& drafts) {
+  uint32_t n = 0;
+  while (n < drafts.size() && n + 1 < picks.size() && picks[n].token == drafts[n]) ++n;
+  return n;
+}
+
+const char* batch_fault(const DraftState& st, uint64_t step, uint32_t rows, bool final, bool drafted) {
+  if (drafted && st.k == 0) return "a drafted batch in a conversation without drafts";
+  if (drafted && (!final || st.drafts.size() + 1 != rows)) return "a drafted batch that is not FINAL with one row more than its drafts";
+  // A prompt chunk: row i's next token is the prompt's at step + i + 1; after the prompt's last, the pick.
+  if (!drafted && st.k > 0 && !(step + rows < st.prompt.size() || (final && step + rows == st.prompt.size()))) {
+    return "a prompt chunk past the tokens OPEN gave";
+  }
+  return nullptr;
+}
+
+std::vector<Pick> head_answer(StageModel& stage, uint32_t session, DraftState& st, uint64_t step, uint32_t rows,
+                              bool final, bool drafted, uint32_t* kept, std::vector<uint32_t>* drafts) {
+  if (const char* why = batch_fault(st, step, rows, final, drafted)) {
+    throw std::logic_error(std::string(why) + " (" + std::to_string(rows) + " rows at " + std::to_string(step) + ", " +
+                           std::to_string(st.drafts.size()) + " drafts, a prompt of " +
+                           std::to_string(st.prompt.size()) + ")");
+  }
+  *kept = 0;
+  drafts->clear();
+  std::vector<Pick> picks;
+  if (final) picks = stage.picks(drafted ? rows : 1);
+  if (st.k == 0) return picks;
+  std::vector<uint32_t> next;
+  uint32_t read = rows;
+  if (drafted) {
+    *kept = kept_drafts(picks, st.drafts);
+    read = *kept + 1;
+    next.assign(st.drafts.begin(), st.drafts.begin() + *kept);
+    next.push_back(picks[*kept].token);
+  } else {
+    // A prompt chunk (batch_fault held it inside the prompt): row i's next token is the prompt's at step + i + 1;
+    // after the prompt's last, the pick.
+    for (uint32_t i = 0; i < rows; ++i) {
+      const uint64_t at = step + i + 1;
+      next.push_back(at < st.prompt.size() ? st.prompt[at] : picks.back().token);
+    }
+  }
+  // The next batch starts at the committed position c and runs 1 + d rows on every stage: d <= limit - c - 1 with the
+  // smaller context of this stage and the driver's (the draft steps then stay inside it too). At its end d = 0 and the
+  // answer ends as without drafts.
+  const uint64_t committed = step + read, limit = std::min(stage.max_context(), st.context);
+  const uint64_t room = limit > committed ? limit - committed - 1 : 0;
+  drafts->resize(final ? uint32_t(std::min<uint64_t>(st.k, room)) : 0);
+  stage.draft(session, read, next.data(), uint32_t(drafts->size()), drafts->data());
+  st.drafts = *drafts;
+  return picks;
+}
+
+std::vector<uint8_t> open_payload(const std::vector<uint32_t>& prompt, uint32_t draft, uint64_t context) {
+  std::string json = "{\"prompt_tokens\":" + std::to_string(prompt.size());
+  if (draft == 0) json += "}";
+  else json += ",\"draft\":" + std::to_string(draft) + ",\"context\":" +
+               std::to_string(std::min<uint64_t>(context, 999999999)) + "}\n";
+  std::vector<uint8_t> p(json.begin(), json.end());
+  if (draft == 0) return p;
+  const size_t at = p.size();
+  p.resize(at + prompt.size() * 4);
+  std::memcpy(p.data() + at, prompt.data(), prompt.size() * 4);
+  return p;
+}
+
 Driver::Driver(StageModel& stage, link::Link* link, PrefixReuse* reuse) : stage_(stage), link_(link), reuse_(reuse) {
   if (!stage.has_embed()) throw std::invalid_argument("the driver's stage holds the embedding");
   if ((link == nullptr) != stage.has_head()) {
     throw std::invalid_argument(link ? "a stage with the head has no next stage" : "a stage without the head needs a link");
   }
+  if (link_) link_->attach(*this);
+}
+
+Driver::~Driver() {
+  if (link_) link_->detach(*this);
+}
+
+void Driver::release_epoch(uint32_t) {
+  // A blocked send or answer wakes on invalidation. The generating thread closes its session
+  // before releasing this lock, including on an exception. An idle driver acknowledges immediately.
+  std::lock_guard quiesce(model_mu_);
 }
 
 bool Driver::wait_answer(uint32_t session, uint32_t epoch, Ms deadline, Message* m, Answer* a) {
@@ -75,14 +155,9 @@ bool Driver::wait_answer(uint32_t session, uint32_t epoch, Ms deadline, Message*
   Event e;
   while (true) {
     const auto left = std::chrono::duration_cast<Ms>(end - std::chrono::steady_clock::now());
-    if (left.count() <= 0 || !link_->next(&e, left)) {
+    if (left.count() <= 0 || !link_->next(&e, left, epoch)) {
       a->code = Code::kPeerLost;
-      a->why = "no answer within " + std::to_string(deadline.count()) + " ms";
-      return false;
-    }
-    if (e.type == Event::Type::kDown && e.epoch == epoch) {
-      a->code = Code::kPeerLost;
-      a->why = "link lost: " + e.why;
+      a->why = link_->epoch() == epoch ? "no answer within " + std::to_string(deadline.count()) + " ms" : "link lost";
       return false;
     }
     // Answers of conversations that already ended, and connections before this one, are dropped.
@@ -102,8 +177,17 @@ bool Driver::wait_answer(uint32_t session, uint32_t epoch, Ms deadline, Message*
 
 Answer Driver::generate(const std::vector<uint32_t>& prompt, const GenerateConfig& g) {
   if (prompt.empty() || g.max_new == 0) throw std::invalid_argument("a prompt and at least one new token");
+  if (g.draft && !g.forced.empty()) throw std::invalid_argument("forced tokens run without drafts");
+  if (g.draft > 64) throw std::invalid_argument("at most 64 drafts a step");
+  // A resumed conversation's draft layer never read the reused prefix (the store holds the target layers' cache and
+  // state only), so its drafts would come from a cache that is not the prompt's: speculation and reuse are one or the
+  // other until the store keeps the draft layer too.
+  if (g.draft && reuse_) throw std::invalid_argument("drafts with context reuse: refused (no draft-layer cache stored)");
+  // An admission is confirmed by a RESUME OPEN, and speculation does not resume (admit_resume_open).
+  if (g.draft && g.confirm_admission) throw std::invalid_argument("drafts with a confirmed admission: refused");
+  std::lock_guard running(model_mu_);
   Answer a;
-  uint32_t session = next_session_++;
+  uint32_t session = link_ ? 0 : next_session_++;  // with a link: its OPEN's number, 0 until that is queued
   const uint32_t epoch = link_ ? link_->epoch() : 0;
   if (link_ && epoch == 0) {
     a.code = Code::kPeerLost;
@@ -120,73 +204,117 @@ Answer Driver::generate(const std::vector<uint32_t>& prompt, const GenerateConfi
     }
     return c == Code::kNone;
   };
+  // The link numbers the conversation as it queues the OPEN, so the OPENs of one connection arrive in number order.
+  auto open_peer = [&](Header h, std::vector<uint8_t> payload) {
+    h.kind = Kind::Open;
+    uint32_t id = 0;
+    const Code c = link_->open(epoch, h, std::move(payload), &id);
+    if (c != Code::kNone) {
+      a.code = c;
+      a.why = std::string("send: ") + link::code_name(c);
+      return false;
+    }
+    session = id;
+    return true;
+  };
   auto finish = [&](Answer::End end) {
     a.end = end;
+    if (session == 0) return a;  // no OPEN went out: nothing is open on either stage
     if (link_) {
       Header h;
       h.kind = end == Answer::End::kFailed ? Kind::Cancel : Kind::Close;
       h.session = session;
-      link_->send(epoch, h, {}, Ms(0));
+      const auto code = link_->send(epoch, h, {}, Ms(0));
+      if (code != Code::kNone) {
+        link_->abort_epoch(epoch);
+        if (end != Answer::End::kFailed) {
+          a.end = Answer::End::kFailed;
+          a.code = code;
+          a.why = "could not queue CLOSE";
+        }
+      }
     }
-    stage_.close(session);
     return a;
   };
-  // Runs n tokens at the conversation's position; with a link, sends the rows (FINAL: stage 1 answers a pick).
-  auto run = [&](const uint32_t* tokens, uint32_t n, bool final, Ms wait) {
+  // Without a link this stage is also the head: its speculation state, as stage 1's server keeps it.
+  DraftState local;
+  local.k = g.draft;
+  local.context = stage_.max_context();
+  if (!link_ && g.draft) local.prompt = prompt;
+  // Runs n tokens at the conversation's position; with a link, sends the rows (FINAL: stage 1 answers a pick; DRAFT:
+  // every row's pick); without one, the head answers here. `answer` needs the same run's arguments.
+  std::vector<Pick> local_picks;
+  std::vector<uint32_t> local_drafts;
+  auto run = [&](const uint32_t* tokens, uint32_t n, bool final, bool drafted, Ms wait) {
     const uint64_t pos = stage_.position(session);
     stage_.run_tokens(session, tokens, n);
-    if (!link_) return true;
+    if (!link_) {
+      uint32_t kept = 0;
+      local_picks = head_answer(stage_, session, local, pos, n, final, drafted, &kept, &local_drafts);
+      return true;
+    }
     rows.resize(size_t(n) * stage_.row_bytes());
     stage_.read_rows(rows.data());
     Header h;
     h.kind = Kind::Rows;
     h.step = pos;
     h.rows = n;
-    h.flags = final ? flag::kFinal : 0;
+    h.flags = (final ? flag::kFinal : 0) | (drafted ? flag::kDraft : 0);
     return send(h, std::move(rows), wait);
   };
-  // The pick of the last run's last row: from this stage's head, or from stage 1's TOKEN for position `pos`.
-  auto answer = [&](uint64_t pos, Ms wait, Pick* p) {
+  // The answer to the last run (n picks, then g.draft drafts when drafting): from this stage's head, or from stage
+  // 1's TOKEN for position `pos`.
+  auto answer = [&](uint64_t pos, uint32_t n, Ms wait, std::vector<Pick>* p, std::vector<uint32_t>* drafts) {
+    drafts->clear();
     if (!link_) {
-      *p = stage_.pick();
+      *p = local_picks;
+      *drafts = local_drafts;
       return true;
     }
     Message m;
     if (!wait_answer(session, epoch, wait, &m, &a)) return false;
     std::vector<Pick> picks;
+    const bool drafting = (m.h.flags & flag::kDraft) != 0;
     if (m.h.kind != Kind::Token || m.h.step != pos || !decode_picks(m.payload, m.h.rows, &picks) ||
-        picks.size() != 1) {
+        drafting != (g.draft > 0) || picks.size() < n || picks.size() > n + g.draft) {
       a.code = Code::kProtocol;
       a.why = std::string("stage 1 answered ") + link::kind_name(m.h.kind) + " at " + std::to_string(m.h.step) +
-              " where TOKEN at " + std::to_string(pos) + " was due";
+              " where TOKEN at " + std::to_string(pos) + " with " + std::to_string(n) + " to " +
+              std::to_string(n + g.draft) + " rows was due";
       return false;
     }
-    *p = picks[0];
+    for (uint32_t i = n; i < picks.size(); ++i) drafts->push_back(picks[i].token);
+    picks.resize(n);
+    *p = std::move(picks);
     return true;
   };
 
+  struct Session {
+    StageModel& stage;
+    const uint32_t& id;
+    ~Session() { if (id) stage.close(id); }
+  } local_session{stage_, session};
   try {
-    stage_.open(session);
     std::chrono::steady_clock::time_point t0;
     uint32_t from = 0;
     if (!reuse_) {
-      if (link_) {
-        Header open;
-        open.kind = Kind::Open;
-        // RESUME at zero requests an admission ACK at zero, even without a prefix store.
-        if (g.confirm_admission) open.flags = flag::kResume;
-        const std::string json = "{\"prompt_tokens\":" + std::to_string(prompt.size()) + "}";
-        if (!send(open, std::vector<uint8_t>(json.begin(), json.end()), g.chunk_deadline)) {
+      Header open;
+      std::vector<uint8_t> payload = open_payload(prompt, g.draft, stage_.max_context());
+      if (link_ && g.confirm_admission) {
+        // An offer that names no points asks for an admission ACK at zero, with or without a prefix store.
+        open.flags = flag::kResume;
+        const std::string json = PrefixReuse::offer(prompt, {}, PrefixReuse::kStride);
+        payload.assign(json.begin(), json.end());
+      }
+      if (link_ && !open_peer(open, std::move(payload))) return finish(Answer::End::kFailed);
+      stage_.open(session);
+      if (link_ && g.confirm_admission) {
+        Message admitted;
+        if (!wait_answer(session, epoch, g.chunk_deadline, &admitted, &a)) return finish(Answer::End::kFailed);
+        if (admitted.h.kind != Kind::Ack || admitted.h.step || admitted.h.rows || !admitted.payload.empty()) {
+          a.code = Code::kProtocol;
+          a.why = "expected an admission ACK at position zero";
           return finish(Answer::End::kFailed);
-        }
-        if (g.confirm_admission) {
-          Message admitted;
-          if (!wait_answer(session, epoch, g.chunk_deadline, &admitted, &a)) return finish(Answer::End::kFailed);
-          if (admitted.h.kind != Kind::Ack || admitted.h.step || admitted.h.rows || !admitted.payload.empty()) {
-            a.code = Code::kProtocol;
-            a.why = "expected an admission ACK at position zero";
-            return finish(Answer::End::kFailed);
-          }
         }
       }
       t0 = std::chrono::steady_clock::now();
@@ -199,13 +327,11 @@ Answer Driver::generate(const std::vector<uint32_t>& prompt, const GenerateConfi
       while (true) {
         if (link_) {
           Header open;
-          open.kind = Kind::Open;
           open.flags = flag::kResume;  // the first chunk starts where stage 1 answers, at most at have[0]
           open.step = have.empty() ? 0 : have[0];
           const std::string json = reuse_->offer(prompt, have);
-          if (!send(open, std::vector<uint8_t>(json.begin(), json.end()), g.chunk_deadline)) {
-            return finish(Answer::End::kFailed);
-          }
+          if (!open_peer(open, std::vector<uint8_t>(json.begin(), json.end()))) return finish(Answer::End::kFailed);
+          stage_.open(session);
           // Stage 1 answers by an empty ACK at the point it resumed from: one this stage named, or 0.
           Message m;
           if (!wait_answer(session, epoch, g.chunk_deadline, &m, &a)) return finish(Answer::End::kFailed);
@@ -219,6 +345,7 @@ Answer Driver::generate(const std::vector<uint32_t>& prompt, const GenerateConfi
           }
           from = uint32_t(m.h.step);
         } else {
+          stage_.open(session);
           from = have.empty() ? 0 : have[0];
         }
         if (from == 0 || reuse_->resume(session, prompt, {from}) == from) break;
@@ -229,8 +356,7 @@ Answer Driver::generate(const std::vector<uint32_t>& prompt, const GenerateConfi
         cancel.kind = Kind::Cancel;
         if (link_ && !send(cancel, {}, g.chunk_deadline)) return finish(Answer::End::kFailed);
         stage_.close(session);
-        session = next_session_++;
-        stage_.open(session);
+        session = link_ ? 0 : next_session_++;  // with a link: its new OPEN's number
       }
       a.reused = from;
     }
@@ -240,7 +366,9 @@ Answer Driver::generate(const std::vector<uint32_t>& prompt, const GenerateConfi
     for (uint64_t pos = from; pos < prompt.size(); pos += chunk) {
       const uint32_t n = uint32_t(std::min<uint64_t>(chunk, prompt.size() - pos));
       last_pos = pos;
-      if (!run(prompt.data() + pos, n, pos + n == prompt.size(), g.chunk_deadline)) return finish(Answer::End::kFailed);
+      if (!run(prompt.data() + pos, n, pos + n == prompt.size(), false, g.chunk_deadline)) {
+        return finish(Answer::End::kFailed);
+      }
       if (reuse_) reuse_->after_run(session, prompt, pos + n);
       ++chunks;
     }
@@ -254,268 +382,369 @@ Answer Driver::generate(const std::vector<uint32_t>& prompt, const GenerateConfi
         return finish(Answer::End::kFailed);
       }
     }
-    Pick p;
-    if (!answer(last_pos, g.chunk_deadline, &p)) return finish(Answer::End::kFailed);
+    std::vector<Pick> picks;    // the picks to emit, in order
+    std::vector<uint32_t> drafts;  // the head's drafts after the last of them
+    if (!answer(last_pos, 1, g.chunk_deadline, &picks, &drafts)) return finish(Answer::End::kFailed);
     a.prefill_ms = ms_since(t0);
     const auto t1 = std::chrono::steady_clock::now();
+    uint64_t pos = prompt.size();  // the committed position: the next run starts here
+    std::vector<uint32_t> batch;
     while (true) {
-      const bool forced = a.tokens.size() < g.forced.size();
-      const uint32_t next = forced ? g.forced[a.tokens.size()] : p.token;
-      a.tokens.push_back(next);
-      a.picks.push_back(p);
-      if (!forced && std::find(g.stop.begin(), g.stop.end(), next) != g.stop.end()) {
-        a.decode_ms = ms_since(t1);
-        return finish(Answer::End::kStop);
+      uint32_t next = 0;
+      for (const Pick& p : picks) {
+        const bool forced = a.tokens.size() < g.forced.size();
+        next = forced ? g.forced[a.tokens.size()] : p.token;
+        a.tokens.push_back(next);
+        a.picks.push_back(p);
+        if (!forced && std::find(g.stop.begin(), g.stop.end(), next) != g.stop.end()) {
+          a.decode_ms = ms_since(t1);
+          return finish(Answer::End::kStop);
+        }
+        if (a.tokens.size() >= g.max_new) {
+          a.decode_ms = ms_since(t1);
+          return finish(Answer::End::kMaxNew);
+        }
       }
-      if (a.tokens.size() >= g.max_new) {
-        a.decode_ms = ms_since(t1);
-        return finish(Answer::End::kMaxNew);
-      }
-      const uint64_t pos = stage_.position(session);
-      if (!run(&next, 1, true, g.decode_deadline) || !answer(pos, g.decode_deadline, &p)) {
-        return finish(Answer::End::kFailed);
-      }
+      // The rows past the committed position were rejected drafts: this stage drops them; the next stage drops its
+      // own when the batch below starts there.
+      if (stage_.position(session) > pos) stage_.rewind(session, pos);
+      batch.assign(1, next);
+      batch.insert(batch.end(), drafts.begin(), drafts.end());
+      const uint32_t n = uint32_t(batch.size());
+      // With drafts on, every decode batch is a drafted one, also with no drafts at the end of the context (1 row):
+      // the head verifies it and drafts again, where a plain chunk would be read as part of the prompt.
+      if (!run(batch.data(), n, true, g.draft > 0, g.decode_deadline)) return finish(Answer::End::kFailed);
+      const std::vector<uint32_t> fed(batch.begin() + 1, batch.end());
+      if (!answer(pos, n, g.decode_deadline, &picks, &drafts)) return finish(Answer::End::kFailed);
+      const uint32_t kept = kept_drafts(picks, fed);
+      ++a.steps;
+      a.drafted += n - 1;
+      a.accepted += kept;
+      picks.resize(kept + 1);
+      pos += kept + 1;
     }
+  } catch (const std::bad_alloc&) {
+    a.code = Code::kOom;
+    a.why = "out of memory";  // short enough for the string's own storage: nothing may throw before finish()
+    return finish(Answer::End::kFailed);
   } catch (const std::exception& e) {
     a.code = Code::kProtocol;
-    a.why = std::string("stage 0: ") + e.what();
+    try {
+      a.why = std::string("stage 0: ") + e.what();
+    } catch (const std::bad_alloc&) {
+      a.why.clear();
+    }
     return finish(Answer::End::kFailed);
   }
 }
 
 StageServer::StageServer(StageModel& stage, link::Link& link, size_t max_sessions, PrefixReuse* reuse,
                          link::Link* downstream)
-    : stage_(stage), link_(link), max_sessions_(max_sessions), reuse_(reuse),
-      downstream_(downstream) {
+    : stage_(stage), link_(link), max_sessions_(max_sessions), reuse_(reuse), downstream_(downstream) {
   if (stage.has_embed() || stage.has_head() != (downstream == nullptr))
     throw std::invalid_argument("only the final receiving stage holds the head");
+  if (downstream_ && reuse_) throw std::invalid_argument("an intermediate cannot restore a two-stage prefix");
+  if (downstream_ && stage.max_draft() > 0) throw std::invalid_argument("only the stage with the head drafts");
+  if (reuse && stage.max_draft() > 0) {
+    throw std::invalid_argument("a stage with context reuse loads no draft layer: the store holds no draft-layer cache");
+  }
+  // A drafted batch is the committed token and its drafts: one run must hold them all.
+  if (stage.max_draft() >= stage.max_rows()) {
+    throw std::invalid_argument("a stage that drafts " + std::to_string(stage.max_draft()) + " a step runs at least one row more, not " +
+                                std::to_string(stage.max_rows()));
+  }
   if (downstream_) {
-    if (reuse_) throw std::invalid_argument("an intermediate cannot restore a two-stage prefix");
     events_ = std::make_shared<link::EventSignal>();
     link_.notify_on_event(events_);
     downstream_->notify_on_event(events_);
+    downstream_->attach(downstream_owner_);
   }
+  link_.attach(*this);
+}
+
+StageServer::~StageServer() {
+  link_.detach(*this);
+  if (downstream_) downstream_->detach(downstream_owner_);
+  release_epoch(0);
+}
+
+void StageServer::release_epoch(uint32_t epoch) {
+  std::lock_guard quiesce(model_mu_);
+  if (epoch && epoch != epoch_) return;
+  while (!live_.empty()) forget(live_.begin()->first);
+  greatest_open_ = 0;
+  epoch_ = 0;
+}
+
+// The next stage's connection `epoch` ended: every conversation that crossed it ends here with ERROR.
+void StageServer::release_downstream(uint32_t epoch) {
+  std::lock_guard quiesce(model_mu_);
+  const std::string why = "lost stage " + std::to_string(link_.identity().stage + 1) + ": " + downstream_->stats().last_failure;
+  for (auto it = live_.begin(); it != live_.end();) {
+    const auto& [id, live] = *it++;
+    if (live.next_epoch == epoch) fail(id, epoch_, Code::kPeerLost, why);
+  }
+}
+
+size_t StageServer::draft_states() const {
+  return std::count_if(live_.begin(), live_.end(), [](const auto& entry) { return entry.second.draft.k != 0; });
 }
 
 void StageServer::stop() {
   stop_ = true;
+  if (downstream_) downstream_->stop();  // first: a run blocked in a send to it holds what link_'s stop waits for
+  link_.stop();
   if (events_) events_->notify();
 }
 
-void StageServer::fail(uint32_t session, uint32_t epoch, Code code, const std::string& why) {
+void StageServer::fail(uint32_t session, uint32_t epoch, Code code, std::string_view why) {
   Header h;
   h.kind = Kind::Error;
   h.session = session;
-  const auto& me = link_.identity();
-  const auto origin = me.stages > 2 ? "stage " + std::to_string(me.stage) + ": " : "";
-  link_.send(epoch, h, error_payload(code, origin + why), Ms(1000));
+  try {
+    const auto& me = link_.identity();
+    const std::string origin = me.stages > 2 ? "stage " + std::to_string(me.stage) + ": " : "";
+    if (link_.send(epoch, h, error_payload(code, origin + std::string(why)), Ms(1000)) != Code::kNone)
+      link_.abort_epoch(epoch);
+  } catch (const std::exception&) {
+    link_.abort_epoch(epoch);
+  }
   forget(session);
 }
 
 void StageServer::forget(uint32_t session, Kind end) {
-  const auto it = epoch_of_.find(session);
-  if (it != epoch_of_.end()) {
-    if (downstream_ && it->second.next_epoch) {
-      Header h;
-      h.kind = end;
-      h.session = it->second.next_id;
-      downstream_->send(it->second.next_epoch, h, {}, Ms(0));
-    }
-    epoch_of_.erase(it);
-  }
+  const auto it = live_.find(session);
+  if (it == live_.end()) return;
+  const uint32_t next_epoch = it->second.next_epoch, next_id = it->second.next_id;
+  live_.erase(it);
   stage_.close(session);
-  if (reuse_) prompt_of_.erase(session);
+  if (next_id == 0) return;
+  Header h;
+  h.kind = end;
+  h.session = next_id;
+  // As the driver's own CLOSE: an end that cannot be queued ends the connection, so the next stage never keeps it.
+  if (downstream_->send(next_epoch, h, {}, Ms(0)) != Code::kNone) downstream_->abort_epoch(next_epoch);
 }
 
-void StageServer::downstream_event(Event& e) {
-  if (e.type == Event::Type::kUp) return;
-  for (auto it = epoch_of_.begin(); it != epoch_of_.end();) {
-    const auto [id, hop] = *it++;
-    if (hop.next_epoch != e.epoch) continue;
-    if (e.type == Event::Type::kDown) {
-      fail(id, hop.epoch, Code::kPeerLost, "lost stage " + std::to_string(link_.identity().stage + 1) + ": " + e.why);
-      continue;
-    }
-    if (hop.next_id != e.msg.h.session) continue;
-    Header reply = e.msg.h;
-    reply.session = id;
-    if (reply.kind != Kind::Ack && reply.kind != Kind::Token && reply.kind != Kind::Error) {
-      fail(id, hop.epoch, Code::kProtocol, "unexpected downstream reply");
-      return;
-    }
-    if (link_.send(hop.epoch, reply, std::move(e.msg.payload), kReplyDeadline) != Code::kNone ||
-        reply.kind == Kind::Error) forget(id);
+// An answer from the next stage goes back up under the number the conversation has on this stage's connection. Only
+// ACK, TOKEN and ERROR get here: the link ends a connection that carries anything else upward.
+void StageServer::relay(Event& e) {
+  const auto it = std::find_if(live_.begin(), live_.end(), [&](const auto& entry) {
+    return entry.second.next_epoch == e.epoch && entry.second.next_id == e.msg.h.session;
+  });
+  if (it == live_.end()) return;  // a conversation that already ended
+  const uint32_t id = it->first;
+  Header reply = e.msg.h;
+  reply.session = id;
+  const bool ended = reply.kind == Kind::Error;
+  if (link_.send(epoch_, reply, std::move(e.msg.payload), kReplyDeadline) != Code::kNone) {
+    fail(id, epoch_, Code::kOom, "queueing a relayed reply");
+  } else if (ended) {
+    forget(id);
+  }
+}
+
+// One OPEN: refused by check_open(), or admitted (and, flagged, answered by ACK at the point it resumes from).
+void StageServer::admit(Event& e) {
+  const uint32_t id = e.msg.h.session;
+  OpenLimits lim;
+  lim.context = stage_.max_context();
+  lim.max_draft = stage_.max_draft();
+  lim.vocab = stage_.vocab();
+  lim.stride = reuse_ ? reuse_->stride() : 0;
+  lim.open = live_.size();
+  lim.max_open = max_sessions_;
+  const OpenVerdict v = check_open(e.msg.h, e.msg.payload, lim);
+  if (v.code != Code::kNone) {
+    fail(id, e.epoch, v.code, v.why);
     return;
   }
+  // Admitted. Every step from here may allocate or fail, and each failure ends this OPEN alone (fail() closes what
+  // was opened): out of memory anywhere, or the session's opening, is ERROR oom; a restore that fails otherwise is
+  // ERROR protocol.
+  bool opened = false;
+  try {
+    Live& live = live_.try_emplace(id).first->second;
+    DraftState& ds = live.draft;
+    ds.k = v.k;
+    ds.context = v.context;
+    copy_prompt(e.msg.payload, v, &ds.prompt);
+    std::vector<uint32_t> tokens, have;
+    if (reuse_) copy_offer(e.msg.payload, v, &tokens, &have);
+    stage_.open(id);
+    SessionState& st = live.state;
+    st.grid = v.resume && reuse_;
+    st.prompt = v.prompt;
+    st.context = v.k > 0 ? std::min(lim.context, v.context) : lim.context;
+    st.k = v.k;
+    opened = true;
+    if (downstream_) {  // the last stage's admission comes back through every hop
+      Header open = e.msg.h;
+      const uint32_t next_epoch = downstream_->epoch();
+      uint32_t next_id = 0;
+      const Code code = v.have ? Code::kUnsupported
+                               : downstream_->open(next_epoch, open, std::move(e.msg.payload), &next_id);
+      if (code != Code::kNone) {
+        fail(id, e.epoch, code, v.have ? "a chain opens at position zero"
+                                       : "OPEN to stage " + std::to_string(link_.identity().stage + 1) + " failed");
+        return;
+      }
+      live.next_epoch = next_epoch;
+      live.next_id = next_id;
+      return;
+    }
+    if (!v.resume) return;
+    // Stage 0 named the points it can resume from: resume from the largest this stage holds and answer it.
+    uint32_t at = 0;
+    if (reuse_) {
+      reuse_->begin();
+      at = reuse_->resume(id, tokens, have);
+      live.reuse_prompt = std::move(tokens);
+      st.position = at;
+    }
+    Header ack;
+    ack.kind = Kind::Ack;
+    ack.session = id;
+    ack.step = at;
+    const Code sent = link_.send(e.epoch, ack, {}, kReplyDeadline);
+    if (sent != Code::kNone) fail(id, e.epoch, Code::kOom, "queueing RESUME reply");
+  } catch (const std::bad_alloc&) {
+    fail(id, e.epoch, Code::kOom, "opening session");
+  } catch (const std::exception& x) {
+    fail(id, e.epoch, opened ? Code::kProtocol : Code::kOom, std::string(opened ? "open: restore: " : "open: ") + x.what());
+  }
+}
+
+// One message of a conversation: an OPEN (admit()), its end (CANCEL, CLOSE) or a run of rows.
+void StageServer::handle(Event& e) {
+  const Header& in = e.msg.h;
+  const uint32_t id = in.session;
+  epoch_ = e.epoch;
+  if (in.kind == Kind::Open) {
+    if (id <= greatest_open_) {
+      link_.abort_epoch(e.epoch, Code::kProtocol);
+      return;
+    }
+    greatest_open_ = id;
+    admit(e);
+    return;
+  }
+  auto it = live_.find(id);
+  if (in.kind == Kind::Cancel || in.kind == Kind::Close) {
+    const Verdict v = admit_terminal(in, e.msg.payload);
+    if (v.code == Code::kNone) forget(id, in.kind);
+    else if (it != live_.end()) fail(id, e.epoch, v.code, v.why);
+    else link_.abort_epoch(e.epoch, Code::kProtocol);
+    return;
+  }
+  if (it == live_.end()) {
+    if (id > greatest_open_) link_.abort_epoch(e.epoch, Code::kProtocol);
+    return;  // queued ROWS for an ended request have already returned their credit
+  }
+  Live& live = it->second;
+  SessionState& st = live.state;
+  RowsLimits lim;
+  lim.row_bytes = stage_.row_bytes();
+  lim.max_rows = stage_.max_rows();
+  const RowsVerdict v = admit_rows(in, e.msg.payload, st, lim);
+  if (v.code != Code::kNone) {
+    fail(id, e.epoch, v.code, v.why);
+    return;
+  }
+  DraftState& ds = live.draft;
+  // The rows past the committed position were rejected drafts of the last batch: dropped now that the next is admitted.
+  if (ds.k > 0 && in.step < stage_.position(id)) {
+    try {
+      stage_.rewind(id, in.step);
+    } catch (const std::bad_alloc& x) {
+      fail(id, e.epoch, Code::kOom, x.what());
+      return;
+    } catch (const std::exception& x) {
+      fail(id, e.epoch, Code::kProtocol, std::string("rewind: ") + x.what());
+      return;
+    }
+  }
+  Header out;
+  out.session = id;
+  out.step = in.step;
+  std::vector<uint8_t> payload;
+  try {
+    stage_.run_rows(id, e.msg.payload.data(), in.rows);
+    if (downstream_) {
+      std::vector<uint8_t> rows(e.msg.payload.size());
+      stage_.read_rows(rows.data());
+      Header forward = in;
+      forward.session = live.next_id;
+      const Code code = downstream_->send(live.next_epoch, forward, std::move(rows), kPrefillDeadline);
+      if (code != Code::kNone) {
+        fail(id, e.epoch, code, "ROWS to stage " + std::to_string(link_.identity().stage + 1) + " failed");
+        return;
+      }
+      st.position = in.step + in.rows;
+      st.decode = v.final;
+      rows_done_ += in.rows;
+      return;
+    }
+    uint32_t kept = 0;
+    std::vector<uint32_t> drafts;
+    std::vector<Pick> picks = head_answer(stage_, id, ds, in.step, in.rows, v.final, v.drafted, &kept, &drafts);
+    st.position = in.step + (v.drafted ? kept + 1 : in.rows);
+    st.decode = v.final;
+    st.drafts = uint32_t(drafts.size());
+    if (v.final) {
+      out.kind = Kind::Token;
+      for (uint32_t d : drafts) picks.push_back(Pick{d, 0.f, 0});
+      out.rows = uint32_t(picks.size());
+      out.flags = ds.k > 0 ? flag::kDraft : 0;
+      payload = encode_picks(picks);
+    } else {
+      out.kind = Kind::Ack;
+    }
+    if (st.grid) reuse_->after_run(id, live.reuse_prompt, stage_.position(id));
+  } catch (const std::length_error& x) {
+    fail(id, e.epoch, Code::kContextLimit, x.what());
+    return;
+  } catch (const std::bad_alloc& x) {
+    fail(id, e.epoch, Code::kOom, x.what());
+    return;
+  } catch (const std::exception& x) {
+    fail(id, e.epoch, Code::kProtocol, std::string("run: ") + x.what());
+    return;
+  }
+  rows_done_ += in.rows;
+  const Code sent = link_.send(e.epoch, out, std::move(payload), kReplyDeadline);
+  if (sent != Code::kNone) fail(id, e.epoch, Code::kOom, "queueing ROWS reply");
 }
 
 void StageServer::run() {
   Event e;
-  std::vector<uint8_t> rows;
   while (!stop_) {
     // Take one event per direction per turn so a busy prefill cannot starve errors.
     const bool returned = downstream_ && downstream_->next(&e, Ms(0));
-    if (returned) downstream_event(e);
+    if (returned && e.type == Event::Type::kMessage) {
+      std::lock_guard running(model_mu_);
+      relay(e);
+    }
     if (!link_.next(&e, downstream_ ? Ms(0) : Ms(100))) {
+      if (link_.stopped()) break;
       if (downstream_ && !returned) events_->wait(Ms(100));
       continue;
     }
-    if (e.type == Event::Type::kDown) {
-      for (auto it = epoch_of_.begin(); it != epoch_of_.end();) {
-        const auto [id, hop] = *it++;
-        if (hop.epoch == e.epoch) forget(id);
-      }
-      continue;
-    }
     if (e.type != Event::Type::kMessage) continue;
-    const Header& in = e.msg.h;
-    const uint32_t id = in.session;
-    if (in.kind == Kind::Open) {
-      forget(id);
-      // The RESUME flag alone asks for reuse: an unflagged OPEN is the exchange without reuse, its payload not read.
-      // A flagged one is checked before it is admitted; a stage without reuse answers it by ACK 0 unread.
-      const bool resume = (in.flags & flag::kResume) != 0;
-      std::vector<uint32_t> tokens, have;
-      if (resume && reuse_) {
-        const std::string why = reuse_->check_offer(e.msg.payload, in.step, &tokens, &have);
-        if (!why.empty()) {
-          fail(id, e.epoch, Code::kProtocol, "open: " + why);
-          continue;
-        }
-      }
-      const size_t open_here = size_t(std::count_if(epoch_of_.begin(), epoch_of_.end(),
-                                                     [&](const auto& kv) { return kv.second.epoch == e.epoch; }));
-      if (open_here >= max_sessions_) {
-        fail(id, e.epoch, Code::kOom,
-             "open: " + std::to_string(open_here) + " conversations are open on this connection, the most it holds");
-        continue;
-      }
-      try {
-        stage_.open(id);
-        epoch_of_[id] = {e.epoch, 0, 0};
-      } catch (const std::exception& x) {
-        fail(id, e.epoch, Code::kOom, std::string("open: ") + x.what());
-        continue;
-      }
-      if (downstream_) {
-        if (in.step != 0) {
-          fail(id, e.epoch, Code::kUnsupported, "a chain opens at position zero");
-          continue;
-        }
-        Hop& hop = epoch_of_.at(id);
-        hop.next_epoch = downstream_->epoch();
-        if (++next_id_ == 0) ++next_id_;
-        hop.next_id = next_id_;
-        Header open = in;
-        open.session = hop.next_id;
-        const Code code = downstream_->send(hop.next_epoch, open, std::move(e.msg.payload), kPrefillDeadline);
-        if (code != Code::kNone) fail(id, e.epoch, code, "OPEN to stage " + std::to_string(link_.identity().stage + 1) + " failed");
-        continue;  // the last stage returns admission through every hop
-      }
-      if (!resume) continue;
-      // Stage 0 named the points it can resume from: resume from the largest this stage holds and answer it.
-      uint32_t at = 0;
-      if (reuse_) {
-        try {
-          reuse_->begin();
-          at = reuse_->resume(id, tokens, have);
-        } catch (const std::exception& x) {
-          fail(id, e.epoch, Code::kProtocol, std::string("open: restore: ") + x.what());
-          continue;
-        }
-        prompt_of_[id] = std::move(tokens);
-      }
-      Header ack;
-      ack.kind = Kind::Ack;
-      ack.session = id;
-      ack.step = at;
-      if (link_.send(e.epoch, ack, {}, kReplyDeadline) != Code::kNone) {
-        forget(id);
-      }
-      continue;
-    }
-    auto it = epoch_of_.find(id);
-    if (it == epoch_of_.end() || it->second.epoch != e.epoch) continue;  // a conversation that already ended
-    if (in.kind == Kind::Cancel || in.kind == Kind::Close) {
-      forget(id, in.kind);
-      continue;
-    }
-    if (in.kind != Kind::Rows) continue;
-    if (in.step != stage_.position(id)) {
-      fail(id, e.epoch, Code::kProtocol,
-           "rows at " + std::to_string(in.step) + ", the conversation is at " + std::to_string(stage_.position(id)));
-      continue;
-    }
-    if (in.rows > stage_.max_rows()) {
-      fail(id, e.epoch, Code::kUnsupported, std::to_string(in.rows) + " rows, above the chunk of " +
-                                                std::to_string(stage_.max_rows()));
-      continue;
-    }
-    if (reuse_) {
-      // A stored point must have the chunk history of every run that resumes from it: a reused prompt's chunks start
-      // on this stage's chunk grid and are full, but for the one that ends the prompt. A stage 0 with another chunk
-      // (say a restart with another --max-chunk; the pair tool's manifest names the chunk too) is refused here.
-      const auto p = prompt_of_.find(id);
-      const uint32_t c = stage_.max_rows();
-      if (p != prompt_of_.end() && in.step < p->second.size() &&
-          (in.step % c != 0 || (in.rows != c && in.step + in.rows != p->second.size()))) {
-        fail(id, e.epoch, Code::kProtocol,
-             "rows [" + std::to_string(in.step) + ", " + std::to_string(in.step + in.rows) +
-                 ") off this stage's chunk grid of " + std::to_string(c) + ": reuse needs one chunk on both stages");
-        continue;
-      }
-      // A reused prompt's prefill ends at the offered length: rows past it are positions the checked offer never
-      // declared (after_run stores nothing past it, so they would run unchecked); the driver sends the exact remainder.
-      if (p != prompt_of_.end() && in.step < p->second.size() && in.step + in.rows > p->second.size()) {
-        fail(id, e.epoch, Code::kProtocol,
-             "rows [" + std::to_string(in.step) + ", " + std::to_string(in.step + in.rows) + ") past the offered " +
-                 std::to_string(p->second.size()) + " tokens");
-        continue;
-      }
-    }
-    Header out;
-    out.session = id;
-    out.step = in.step;
-    std::vector<uint8_t> payload;
+    std::lock_guard running(model_mu_);
+    if (e.epoch != link_.epoch()) continue;
+    // No exception leaves a message's handling: whatever handle() throws past its own handlers (a failed allocation
+    // in a refusal's message, an ACK's or an answer's queueing) ends that conversation with ERROR, and the server
+    // goes on with the others.
     try {
-      stage_.run_rows(id, e.msg.payload.data(), in.rows);
-      if (downstream_) {
-        rows.resize(e.msg.payload.size());
-        stage_.read_rows(rows.data());
-        Header forward = in;
-        forward.session = it->second.next_id;
-        const Code code = downstream_->send(it->second.next_epoch, forward, std::move(rows), kPrefillDeadline);
-        if (code != Code::kNone) fail(id, e.epoch, code, "ROWS to stage " + std::to_string(link_.identity().stage + 1) + " failed");
-        else rows_done_ += in.rows;
-        continue;
-      }
-      if (in.flags & flag::kFinal) {
-        out.kind = Kind::Token;
-        out.rows = 1;
-        payload = encode_picks({stage_.pick()});
-      } else {
-        out.kind = Kind::Ack;
-      }
-      if (reuse_) {
-        const auto p = prompt_of_.find(id);
-        if (p != prompt_of_.end()) reuse_->after_run(id, p->second, stage_.position(id));
-      }
-    } catch (const std::length_error& x) {
-      fail(id, e.epoch, Code::kContextLimit, x.what());
-      continue;
-    } catch (const std::bad_alloc& x) {
-      fail(id, e.epoch, Code::kOom, x.what());
-      continue;
-    } catch (const std::exception& x) {
-      fail(id, e.epoch, Code::kProtocol, std::string("run: ") + x.what());
-      continue;
-    }
-    rows_done_ += in.rows;
-    if (link_.send(e.epoch, out, std::move(payload), kReplyDeadline) != Code::kNone) {
-      forget(id);
+      handle(e);
+    } catch (const std::bad_alloc&) {
+      fail(e.msg.h.session, e.epoch, Code::kOom, "out of memory");
+    } catch (const std::exception&) {
+      fail(e.msg.h.session, e.epoch, Code::kProtocol, "failed");
     }
   }
-  while (!epoch_of_.empty()) forget(epoch_of_.begin()->first);
+  release_epoch(0);
 }
 
 }  // namespace ragon::advisor

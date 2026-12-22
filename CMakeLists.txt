@@ -435,6 +435,9 @@ foreach(k ${GLM53_KINDS})
   add_test(NAME glm53_${k} COMMAND ragon-glm53-${k}-tests ${CMAKE_CURRENT_BINARY_DIR}/glm53_fixtures)
   set_tests_properties(glm53_${k} PROPERTIES FIXTURES_REQUIRED glm53_fixtures)
 endforeach()
+# The draft layer's own operators (speculation; checked through the pair's token-exact runs, not a fixture).
+target_sources(ragon_core PRIVATE src/core/glm53/draft.cu)
+set_source_files_properties(src/core/glm53/draft.cu PROPERTIES COMPILE_OPTIONS -fmad=false)
 # The blocked BF16 projection for prompt chunks: its bits are the row kernel's, so it needs the same flag
 # (glm53_linear and
 # glm53_linear_launches_* test the choice between the two). The bench compares both kernels' bits; without --check,
@@ -473,6 +476,26 @@ if(TARGET ragon_pair)
   # Context reuse on the real kernels: resumed against uncached on the synthetic checkpoint (needs it; not a ctest).
   add_executable(ragon-glm53-reuse-check tests/glm53_reuse_check.cu src/advisor/glm53_stage.cu)
   target_link_libraries(ragon-glm53-reuse-check PRIVATE ragon_pair ragon_core)
+  # Greedy only: an option the tool does not read (a sampling one) is refused before anything loads.
+  add_test(NAME glm53_pair_options COMMAND ragon-glm53-pair --stage 0 --temperature 0.7)
+  set_tests_properties(glm53_pair_options PROPERTIES PASS_REGULAR_EXPRESSION "unknown option --temperature")
+  # ... and exits non-zero (a pass regular expression alone ignores the exit status).
+  add_test(NAME glm53_pair_options_exit COMMAND ragon-glm53-pair --stage 0 --temperature 0.7)
+  set_tests_properties(glm53_pair_options_exit PROPERTIES WILL_FAIL TRUE)
+  # Speculation and context reuse are refused together, before anything loads.
+  add_test(NAME glm53_pair_draft_reuse COMMAND ragon-glm53-pair --stage 1 --draft 3 --reuse-mb 64)
+  set_tests_properties(glm53_pair_draft_reuse PROPERTIES PASS_REGULAR_EXPRESSION "--draft with --reuse-mb is refused")
+  add_test(NAME glm53_pair_draft_reuse_exit COMMAND ragon-glm53-pair --stage 1 --draft 3 --reuse-mb 64)
+  set_tests_properties(glm53_pair_draft_reuse_exit PROPERTIES WILL_FAIL TRUE)
+  # Speculation against the plain greedy run on the synthetic checkpoint with its draft layer (synth_ckpt.py --mtp).
+  add_executable(ragon-glm53-draft-check tests/glm53_draft_check.cu src/advisor/glm53_stage.cu)
+  target_include_directories(ragon-glm53-draft-check PRIVATE src)
+  target_link_libraries(ragon-glm53-draft-check PRIVATE ragon_pair ragon_core)
+  # The stage's memory plan and admission, weight-free: scratch, an OPEN that fails midway, load slots, logits.
+  add_executable(ragon-glm53-admission-tests tests/glm53_admission_tests.cu src/advisor/glm53_stage.cu)
+  target_include_directories(ragon-glm53-admission-tests PRIVATE src)
+  target_link_libraries(ragon-glm53-admission-tests PRIVATE ragon_pair ragon_core)
+  add_test(NAME glm53_admission COMMAND ragon-glm53-admission-tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53)
 endif()
 add_executable(ragon-tree-tests tests/tree_tests.cu)
 target_link_libraries(ragon-tree-tests PRIVATE ragon_core)

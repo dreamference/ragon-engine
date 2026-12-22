@@ -50,12 +50,10 @@ class PrefixReuse {
 
   uint32_t stride() const { return stride_; }
   // Stage 0's OPEN payload: the prompt's length, the stride, the points `have` (largest first) and the token ids.
-  std::string offer(const std::vector<uint32_t>& prompt, const std::vector<uint32_t>& have) const;
-  // Stage 1's check of an OPEN flagged RESUME whose header step is `step`: the payload must be offer()'s, with this
-  // stride, as many ids as prompt_tokens, at most the stage's context, points on the grid below the prompt's length
-  // and largest first, and `step` the largest point (0 when none). Returns "" and fills `tokens` and `have`, or why not.
-  std::string check_offer(const std::vector<uint8_t>& payload, uint64_t step, std::vector<uint32_t>* tokens,
-                          std::vector<uint32_t>* have) const;
+  std::string offer(const std::vector<uint32_t>& prompt, const std::vector<uint32_t>& have) const {
+    return offer(prompt, have, stride_);
+  }
+  static std::string offer(const std::vector<uint32_t>& prompt, const std::vector<uint32_t>& have, uint32_t stride);
   // A new conversation: what it uses or stores from now on is spared by the evictions of later inserts until a newer
   // conversation begins.
   void begin();
@@ -63,9 +61,10 @@ class PrefixReuse {
   // token always runs: its row gives the first pick).
   std::vector<uint32_t> have(const std::vector<uint32_t>& prompt) const;
   // Puts the state after the largest of `points` (largest first) this stage holds into `session` (just opened, at
-  // position 0) and returns that point; 0 if it holds none. A restore that fails, for whatever reason, also returns 0
+  // position 0) and returns that point; 0 if it holds none. A restore that fails, but for host memory, also returns 0
   // and leaves the session newly opened: the cache only saves time, so its failure costs a full read (166 s for 21,928
-  // tokens on the pair), never the answer. Throws only if the session cannot be opened again.
+  // tokens on the pair), never the answer. Throws std::bad_alloc when memory is
+  // out, and if the session cannot be opened again.
   uint32_t resume(uint32_t session, const std::vector<uint32_t>& prompt, const std::vector<uint32_t>& points);
   // After a run of `session` that ended at position `end`: a grid point within the prompt is stored (its cache from
   // the last stored point on, and its state), evicting older prefixes when the budget is full.

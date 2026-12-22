@@ -308,6 +308,12 @@ class StageCli(unittest.TestCase):
             with self.subTest(switches=switches):
                 self.check_answers(self.start_chain(dirs, [1, 3], switches=switches))
 
+    def test_split_refuses_drafts(self):
+        launch = self.launcher(self.stores(2, "full"), [2])
+        for stage in range(2):
+            with self.subTest(stage=stage):
+                self.assertIn("--draft with --stage-cuts is refused", self.refused(launch, stage, "--draft", "1"))
+
     def test_chain_switch_leaves_one_cut_alone(self):
         dirs = self.stores(2, "full")
         launch = self.launcher(dirs, [2])
