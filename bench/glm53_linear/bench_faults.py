@@ -23,7 +23,7 @@ def replay_gate(shape):
     ratios = {}
     for row in rows:
         if row.strip():
-            name, _n, _k, _today, _blocked, gain = row.rsplit(None, 5)
+            name, *_numbers, gain = row.rsplit(None, 9)  # N, K, today and blocked with low and high, the gain
             ratios[name] = gain
     if len(ratios) != 15 or any(gain != ("0.75x" if name == slow else "3.00x") for name, gain in ratios.items()):
         raise AssertionError((shape, ratios))

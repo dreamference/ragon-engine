@@ -37,7 +37,7 @@ struct Glm53Taps {
 class Glm53Model {
  public:
   // `max_chunk`: the most tokens one forward() takes (prefill chunk); `max_context`: a session's token limit.
-  Glm53Model(const Glm53Weights& w, int max_chunk, int max_context);
+  Glm53Model(const Glm53Weights& w, int max_chunk, int max_context, bool blocked_linear = false);
   ~Glm53Model();
   Glm53Model(const Glm53Model&) = delete;
   Glm53Model& operator=(const Glm53Model&) = delete;
