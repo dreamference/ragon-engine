@@ -16,3 +16,14 @@
 /tools/glm53_pair_memory_windows.cpp @dreamference/engine
 /tools/ragon_glm53_pair.cpp @dreamference/engine
 /docs/stage-link.md @dreamference/engine
+/src/advisor/packed_half.cpp @dreamference/engine
+/src/advisor/packed_half.hpp @dreamference/engine
+/tests/glm53/packed_inventory.py @dreamference/engine
+/tests/packed_load_tests.cpp @dreamference/engine
+/tests/tools/packed_load.py @dreamference/engine
+/src/advisor/packed_device.cuh @dreamference/engine
+/src/advisor/packed_pressure.hpp @dreamference/engine
+/src/advisor/windows_memory.hpp @dreamference/engine
+/src/backend/hip/mem_info.cpp @dreamference/engine
+/src/backend/hip/runtime.hpp @dreamference/engine
+/src/advisor/packed_schema.hpp @dreamference/engine
