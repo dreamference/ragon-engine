@@ -23,7 +23,6 @@
 #include <cstdint>
 
 #include "backend/device.hpp"
-#include "core/glm53/linear_blocked.cuh"
 
 namespace ragon::kernels::glm53 {
 
@@ -95,7 +94,7 @@ void moe_combine(const gpu::bf16* y, const float* w, const gpu::bf16* shared, in
 
 // One MoE layer: x BF16 [M][4096] (the post-norm input) -> out BF16 [M][4096]. 1 <= M <= scratch's max_m.
 void moe_forward(const gpu::bf16* x, int M, const MoeWeights& w, const MoeScratch& scratch, gpu::bf16* out,
-                 gpu::Stream s, Projection most = Projection::kRow);
+                 gpu::Stream s);
 // The dense MLP of layers 0-2 (set.width == kDenseWidth, one block): out [M][4096].
 void dense_mlp_forward(const gpu::bf16* x, int M, const ExpertSet& set, const MoeScratch& scratch, gpu::bf16* out,
                        gpu::Stream s);

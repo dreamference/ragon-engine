@@ -110,9 +110,7 @@ bool throws_invalid(Fn&& f) {
   return false;
 }
 
-constexpr g::Projection kModes[] = {g::Projection::kBlocked, g::Projection::kRow, g::Projection::kBlocked};
-
-// Both outputs of one call: the blocked kernel by name, project() in both modes, and row by row, against the row kernel
+// Both outputs of one call: the blocked kernel by name, project(), and row by row, against the row kernel
 // by name. M rows of K inputs are exactly the buffers' sizes. Past kMaxCols columns the blocked kernel must refuse.
 bool check_project(int M, int N, int K, std::mt19937& rng) {
   auto *x = on_device(hard_bf16(M, K, false, rng)), *w = on_device(hard_bf16(N, K, true, rng));
@@ -122,10 +120,9 @@ bool check_project(int M, int N, int K, std::mt19937& rng) {
     const auto same = [&](auto&& call) { return output<Out>(M, N, kGotFill, call) == want; };
     bool good = N > 524280 ? throws_invalid([&] { F::blocked(x, M, w, N, K, static_cast<Out*>(nullptr), nullptr); })
                            : same([&](Out* y) { F::blocked(x, M, w, N, K, y, nullptr); });
-    for (const auto most : kModes) good &= same([&](Out* y) { F::project(most, x, M, w, N, K, y, nullptr); });
+    good &= same([&](Out* y) { F::project(x, M, w, N, K, y, nullptr); });
     return good & same([&](Out* y) {
-      for (int m = 0; m < M; ++m)
-        F::project(g::Projection::kBlocked, x + size_t(m) * K, 1, w, N, K, y + size_t(m) * N, nullptr);
+      for (int m = 0; m < M; ++m) F::project(x + size_t(m) * K, 1, w, N, K, y + size_t(m) * N, nullptr);
     });
   });
   need_ok(gpu::device_free(x), "free"), need_ok(gpu::device_free(w), "free");
@@ -137,10 +134,8 @@ bool refuses(int M, int N, int K) {
   gpu::bf16 none{};
   const bool ok = both_outputs([&]<typename Out>() {
     Out y{};
-    bool all = throws_invalid([&] { Kernels<Out>::blocked(&none, M, &none, N, K, &y, nullptr); });
-    for (const auto most : kModes)
-      all &= throws_invalid([&] { Kernels<Out>::project(most, &none, M, &none, N, K, &y, nullptr); });
-    return all;
+    return throws_invalid([&] { Kernels<Out>::blocked(&none, M, &none, N, K, &y, nullptr); }) &&
+           throws_invalid([&] { Kernels<Out>::project(&none, M, &none, N, K, &y, nullptr); });
   });
   if (!ok) std::printf("project M %d N %d K %d: not refused\n", M, N, K);
   return ok;
@@ -162,10 +157,8 @@ void linear_bf16_f32out(const gpu::bf16*, int, const Weights&, int, int, float*,
 
 bool check_row_only_weights() {
   const gpu::bf16* x = nullptr;
-  g::project(g::Projection::kBlocked, x, 512, row_only::Weights{}, 8192, 4096, static_cast<gpu::bf16*>(nullptr),
-             nullptr);
-  g::project_f32out(g::Projection::kBlocked, x, 512, row_only::Weights{}, 288, 4096, static_cast<float*>(nullptr),
-                    nullptr);
+  g::project(x, 512, row_only::Weights{}, 8192, 4096, static_cast<gpu::bf16*>(nullptr), nullptr);
+  g::project_f32out(x, 512, row_only::Weights{}, 288, 4096, static_cast<float*>(nullptr), nullptr);
   const bool ok = row_only::bf16_calls == 1 && row_only::f32_calls == 1;
   std::printf("project with row-kernel weights: %s\n", ok ? "ok" : "FAIL");
   return ok;
@@ -208,8 +201,8 @@ bool check_projections() {
 
 // Which kernel a call launches. The two give the same bits, so the run is started with one of them replaced by an
 // empty kernel (RAGON_PROBE_SKIP, core/launch.cuh): the output then keeps its fill exactly when that one was launched.
-// `skipped` says which one the environment names; both are called by name first to prove it.
-bool check_launches(g::Projection skipped) {
+// `blocked_skipped` says which one the environment names; both are called by name first to prove it.
+bool check_launches(bool blocked_skipped) {
   struct Call {
     int M, N, K;
     bool blocked;
@@ -229,16 +222,10 @@ bool check_launches(g::Projection skipped) {
         const auto h = output<Out>(c.M, c.N, kGotFill, call);
         return !std::all_of(h.begin(), h.end(), [](char b) { return b == char(kGotFill); });
       };
-      bool right = ran([&](Out* y) { F::row(x, c.M, w, c.N, c.K, y, nullptr); }) == (skipped != g::Projection::kRow);
+      bool right = ran([&](Out* y) { F::row(x, c.M, w, c.N, c.K, y, nullptr); }) == blocked_skipped;
       if (c.N <= 524280)
-        right &= ran([&](Out* y) { F::blocked(x, c.M, w, c.N, c.K, y, nullptr); }) ==
-                 (skipped != g::Projection::kBlocked);
-      // The modes alternate: one call's mode never reaches the next call.
-      for (const auto most : kModes) {
-        const auto want = c.blocked ? most : g::Projection::kRow;
-        right &= ran([&](Out* y) { F::project(most, x, c.M, w, c.N, c.K, y, nullptr); }) == (skipped != want);
-      }
-      return right;
+        right &= ran([&](Out* y) { F::blocked(x, c.M, w, c.N, c.K, y, nullptr); }) == !blocked_skipped;
+      return right & (ran([&](Out* y) { F::project(x, c.M, w, c.N, c.K, y, nullptr); }) == (c.blocked != blocked_skipped));
     });
     if (!good) std::printf("launch M %d N %d K %d: not the kernel it should be\n", c.M, c.N, c.K);
     ok &= good;
@@ -254,7 +241,7 @@ int main(int argc, char** argv) {
     const std::string kernel = argv[2];
     if (kernel == "blocked" || kernel == "row") {
       try {
-        const bool ok = check_launches(kernel == "blocked" ? g::Projection::kBlocked : g::Projection::kRow);
+        const bool ok = check_launches(kernel == "blocked");
         std::printf("%s\n", ok ? "ok" : "FAIL");
         return ok ? 0 : 1;
       } catch (const std::exception& e) { std::printf("%s\nFAIL\n", e.what()); return 1; }
