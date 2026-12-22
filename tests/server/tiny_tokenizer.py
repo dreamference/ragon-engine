@@ -27,6 +27,14 @@ def run(program: str, *args, lines) -> list:
     return [json.loads(line) for line in out.stdout.splitlines()]
 
 
+def chat_body(case) -> dict:
+    """The conversation as a client sends it to /v1/chat/completions."""
+    messages = json.loads(json.dumps(case["messages"]))
+    for call in (call for message in messages for call in message.get("tool_calls", [])):
+        call["function"]["arguments"] = json.dumps(call["function"]["arguments"])
+    return {"messages": messages, "tools": case["tools"], "chat_template_kwargs": case["kwargs"]}
+
+
 @pytest.mark.parametrize("flags, ids", [(["--production"], "ids"), ([], "own_pattern_ids")], ids=["served", "own"])
 def test_token_ids(flags, ids):
     got = run("RAGON_TOKENIZE_BIN", TEXT / "tokenizer.json", *flags, lines=[case["text"] for case in CASES["texts"]])
@@ -39,8 +47,14 @@ def test_rendered_prompts():
     assert got == [case["prompt"] for case in CASES["chats"]]
 
 
+def test_chat_ids():
+    """Every id of every conversation, from the server's own request parser and tokenizer without its engine."""
+    got = run("RAGON_TEMPLATE_BIN", "--vision-ids", TEXT / "tokenizer.json", lines=map(chat_body, CASES["chats"]))
+    assert got == [{"ids": case["ids"], "grids": []} for case in CASES["chats"]]
+
+
 def test_served_prompts(tmp_path):
-    """The server's own prompt ids: their number from the usage, and the ids themselves from the prefix cache.
+    """The live server's prompts: their number of ids from the usage, and the ids in steps of 32 from the prefix cache.
 
     The reference ids sent as a prompt resume from the chat's session: at its last multiple of 32 tokens if all the ids
     up to there are the same, and earlier or not at all if one is not.
@@ -50,11 +64,7 @@ def test_served_prompts(tmp_path):
     with serve(tmp_path, "--sessions", 1, "--batch", 1, "--max-context", 2048, "--prefix-kv-mb", 0) as client:
         body = {"model": client.model, "max_tokens": 1, "temperature": 0}
         for case in CASES["chats"]:
-            messages = json.loads(json.dumps(case["messages"]))
-            for call in (call for message in messages for call in message.get("tool_calls", [])):
-                call["function"]["arguments"] = json.dumps(call["function"]["arguments"])
-            chat = client.post("/v1/chat/completions", body | {"messages": messages, "tools": case["tools"],
-                                                               "chat_template_kwargs": case["kwargs"]})
+            chat = client.post("/v1/chat/completions", body | chat_body(case))
             assert chat["usage"]["prompt_tokens"] == len(case["ids"]), case["name"]
             reference = client.post("/v1/completions", body | {"prompt": case["ids"]})
             same = reference["usage"]["prompt_tokens_details"]["cached_tokens"]
