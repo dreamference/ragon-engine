@@ -58,8 +58,10 @@ class Tensors {
     if (it == tensors_.end()) throw std::runtime_error("no tensor " + name);
     return it->second;
   }
+  // A tensor's bytes, or `bytes` of them after the first `from`.
   std::vector<uint8_t> raw(const std::string& name, uint64_t from = 0, uint64_t bytes = 0) const {
     const Tensor& t = at(name);
+    if (from > t.bytes || bytes > t.bytes - from || (!bytes && from)) throw std::runtime_error("not within " + name);
     std::vector<uint8_t> v(size_t(bytes ? bytes : t.bytes));
     std::ifstream f(t.file, std::ios::binary);
     f.seekg(std::streamoff(t.offset + from));
@@ -67,9 +69,9 @@ class Tensors {
     return v;
   }
   std::vector<float> floats(const std::string& name) const {
-    const auto b = raw(name);
     const bool half = at(name).dtype == "BF16";
     if (!half && at(name).dtype != "F32") throw std::runtime_error(name + " is not BF16 or F32");
+    const auto b = raw(name);
     std::vector<float> v(b.size() / (half ? 2 : 4));
     for (size_t i = 0; i < v.size(); ++i) {
       uint32_t u = 0;
@@ -80,6 +82,7 @@ class Tensors {
     return v;
   }
   std::vector<int64_t> ints(const std::string& name) const {
+    if (at(name).dtype != "I64") throw std::runtime_error(name + " is not I64");
     const auto b = raw(name);
     std::vector<int64_t> v(b.size() / 8);
     std::memcpy(v.data(), b.data(), b.size());
@@ -87,17 +90,35 @@ class Tensors {
   }
 
  private:
+  // Adds a file's tensors. Each must have the bytes its type and shape need, all of them in the file, so the readers
+  // above can size their copies by either.
   void add(const std::string& file) {
+    static const std::map<std::string, uint64_t> widths{{"I64", 8}, {"F32", 4}, {"BF16", 2}, {"F8_E4M3", 1}, {"U8", 1}};
     std::ifstream f(file, std::ios::binary);
+    f.seekg(0, std::ios::end);
+    const uint64_t size = f ? uint64_t(f.tellg()) : 0;
+    f.seekg(0);
     uint64_t n = 0;
     if (!f.read(reinterpret_cast<char*>(&n), 8)) throw std::runtime_error("cannot read " + file);
+    if (n > size - 8) throw std::runtime_error(file + ": a header longer than the file");
     std::string text(size_t(n), '\0');
     f.read(text.data(), std::streamsize(n));
     const auto header = nlohmann::json::parse(text);
     for (const auto& [name, i] : header.items()) {
       if (name == "__metadata__") continue;
       const auto range = i.at("data_offsets").get<std::vector<uint64_t>>();
-      tensors_[name] = {i.at("dtype"), file, i.at("shape").get<std::vector<uint64_t>>(), 8 + n + range[0], range[1] - range[0]};
+      const auto shape = i.at("shape").get<std::vector<uint64_t>>();
+      const std::string dtype = i.at("dtype");
+      if (range.size() != 2 || range[0] > range[1] || range[1] > size - 8 - n) throw std::runtime_error(name + " is not within " + file);
+      const auto width = widths.find(dtype);
+      if (width == widths.end()) throw std::runtime_error(name + ": unknown type " + dtype);
+      uint64_t bytes = width->second;
+      for (const uint64_t d : shape) {
+        if (d && bytes > size / d) throw std::runtime_error(name + ": a shape larger than " + file);
+        bytes *= d;
+      }
+      if (bytes != range[1] - range[0]) throw std::runtime_error(name + ": bytes that are not its type and shape's");
+      tensors_[name] = {dtype, file, shape, 8 + n + range[0], bytes};
     }
   }
   std::map<std::string, Tensor> tensors_;
@@ -131,15 +152,24 @@ struct Matrix {
 
 inline Matrix matrix(const Tensors& t, const std::string& name) {
   const Tensor& i = t.at(name);
+  if (i.shape.size() != 2) throw std::runtime_error(name + " is not a matrix");
   Matrix m{size_t(i.shape[0]), size_t(i.shape[1]), {}, i.dtype == "F8_E4M3"};
   if (!m.rounds) {
     m.w = t.floats(name);
     return m;
   }
+  const Tensor& scale = t.at(name + "_scale");
+  if (scale.dtype != "U8" || i.shape[1] % 32 || scale.shape != std::vector<uint64_t>{i.shape[0], i.shape[1] / 32})
+    throw std::runtime_error(name + " does not have a scale byte for each 32 values");
   const auto b = t.raw(name), s = t.raw(name + "_scale");
   m.w.resize(b.size());
   for (size_t j = 0; j < b.size(); ++j) m.w[j] = float(std::ldexp(e4m3(b[j]), s[j / 32] - 127));
   return m;
+}
+
+// The same bits, so 0 and -0 differ.
+inline bool same_bits(const std::vector<float>& a, const std::vector<float>& b) {
+  return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * 4) == 0;
 }
 
 // A row's values at MXFP8 precision: 32 values share the smallest power of two that keeps them within E4M3's 448.
