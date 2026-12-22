@@ -90,6 +90,8 @@ add_test(NAME metal_projection COMMAND ragon-metal-projection-tests)
 add_executable(ragon-metal-gpu-support-tests tests/metal_gpu_support_tests.cpp)  # host only: which GPUs serve, with which defaults
 target_include_directories(ragon-metal-gpu-support-tests PRIVATE src)
 add_test(NAME metal_gpu_support COMMAND ragon-metal-gpu-support-tests)
+add_executable(ragon-metal-compare-tests tests/metal_compare_tests.cpp)  # host only: how the kernel tests judge an output
+add_test(NAME metal_compare COMMAND ragon-metal-compare-tests)
 # host only: drafting, acceptance and structured output's walks (core), as the CUDA build's spec test
 add_executable(ragon-spec-tests tests/spec_tests.cpp)
 target_link_libraries(ragon-spec-tests PRIVATE ragon_metal ragon_api_host)
