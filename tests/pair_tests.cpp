@@ -50,12 +50,28 @@ static thread_local uint64_t t_allocs = 0;
 static std::atomic<std::thread::id> g_fail_thread{};
 static std::atomic<int> g_fail_nth{0};
 static std::atomic<int> g_fail_fired{0};
+static std::atomic<bool> g_fail_on{false};  // once the n-th failed, every later one on that thread fails too
+
+// The same for every thread but the spared ones (the tests' own): the links' I/O, dialer and acceptor threads and stage
+// 1's server. g_any_nth counts over all of them together, g_any_all fails each. The threads that saw a fault are kept.
+static thread_local bool t_spared = false;
+static std::atomic<int> g_any_nth{0};
+static std::atomic<bool> g_any_all{false};
+static std::atomic<unsigned> g_any_fired{0};
+static std::atomic<std::thread::id> g_any_at[4096]{};
 
 void* operator new(std::size_t n) {
   ++t_allocs;
-  if (g_fail_nth.load(std::memory_order_relaxed) > 0 &&
-      g_fail_thread.load(std::memory_order_relaxed) == std::this_thread::get_id() && g_fail_nth.fetch_sub(1) == 1) {
-    ++g_fail_fired;
+  if (g_fail_thread.load(std::memory_order_relaxed) == std::this_thread::get_id()) {
+    if (g_fail_nth.load(std::memory_order_relaxed) > 0 && g_fail_nth.fetch_sub(1) == 1) {
+      ++g_fail_fired;
+      throw std::bad_alloc();
+    }
+    if (g_fail_on.load(std::memory_order_relaxed) && g_fail_fired.load() > 0) throw std::bad_alloc();
+  }
+  if (!t_spared && (g_any_all.load(std::memory_order_relaxed) ||
+                    (g_any_nth.load(std::memory_order_relaxed) > 0 && g_any_nth.fetch_sub(1) == 1))) {
+    g_any_at[g_any_fired.fetch_add(1) % 4096] = std::this_thread::get_id();
     throw std::bad_alloc();
   }
   if (void* p = std::malloc(n ? n : 1)) return p;
@@ -211,9 +227,9 @@ class Standin final : public StageModel {
     if (fail_rewind.exchange(false)) throw std::bad_alloc();
     std::vector<History>& h = hist_.at(s);
     const uint64_t end = h[0].end();
-    if (pos <= end - n_ || pos > end) throw std::logic_error("rewind outside the last run");
+    if (pos <= run_at_.at(s) || pos > end) throw std::logic_error("rewind outside the last run");
     for (History& hs : h) hs.rewind(pos);
-    n_ -= uint32_t(end - pos);
+    n_ = 0;  // as the real stage: the last run's rows are gone
     rewinds_++;
   }
   void draft(uint32_t s, uint32_t rows, const uint32_t* next, uint32_t k, uint32_t* out) override {
@@ -252,6 +268,7 @@ class Standin final : public StageModel {
       }
     }
     n_ = n;
+    run_at_[s] = pos;
     rows_run_ += n;
     if (per_run_.count()) std::this_thread::sleep_for(per_run_);
     if (on_run_) on_run_();
@@ -265,6 +282,7 @@ class Standin final : public StageModel {
   std::atomic<int> rewinds_{0};
   std::vector<float> rows_;
   uint32_t n_ = 0;
+  std::map<uint32_t, uint64_t> run_at_;  // where each conversation's own last run began; others may have run since
   std::map<uint32_t, std::vector<History>> hist_;
   std::atomic<int> open_{0};
   std::atomic<uint64_t> rows_run_{0};
@@ -2024,6 +2042,8 @@ void test_session_table() {
         }
         if (expected == Outcome::EpochError) {
           ok &= observed([&] { return r.s1->link->stats().releases && r.l0->epoch() != epoch; });
+          // The reason stage 1 gives is the table's (Code::kProtocol), not a lost connection's.
+          ok &= r.s1->link->stats().last_failure == "invalid session transition";
           ok &= open_count(r, 0) == 0;
         } else {
           const bool got = r.answer(2, expected == Outcome::Silent ? Ms(80) : Ms(2000), &m);
@@ -3037,6 +3057,652 @@ void test_open_order() {
   g_fragment = 0;
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Fault injection beside a live sibling (docs/stage-link.md section 7). Each case states what a failed allocation may
+// leave behind: one conversation's ERROR oom with the sibling and the connection untouched, or a connection that ended,
+// was released once at stage 1 and came back by itself. After either, every place of stage 1 can be filled again.
+
+std::atomic<std::thread::id> g_io0{}, g_io1{};  // the links' I/O threads, seen by their frame readers
+std::atomic<uint32_t> g_credit_of{0};
+std::atomic<uint64_t> g_credit{0};
+bool driver_reads(const uint8_t* bytes, Header* h) {
+  g_io0 = std::this_thread::get_id();
+  if (!decode(bytes, h)) return false;
+  if (h->kind == Kind::Credit && h->session == g_credit_of) g_credit += h->step;
+  return true;
+}
+bool stage_reads(const uint8_t* bytes, Header* h) {
+  g_io1 = std::this_thread::get_id();
+  return decode(bytes, h);
+}
+
+// This thread's allocations never fail while a Spared lives; on exit every fault is off.
+struct Spared {
+  Spared() { t_spared = true; }
+  ~Spared() {
+    calm();
+    t_spared = false;
+  }
+  static void calm() {
+    g_any_nth = 0;
+    g_any_all = false;
+    g_fail_nth = 0;
+    g_fail_on = false;
+    g_fail_thread = std::thread::id{};
+  }
+};
+
+unsigned faults_on(std::thread::id t) {
+  unsigned n = 0;
+  for (unsigned i = 0; i < std::min(g_any_fired.load(), 4096u); ++i) n += g_any_at[i].load() == t;
+  return n;
+}
+
+// observed() for the sweeps, which wait a few thousand times: a look every 0.2 ms.
+template <class Predicate>
+bool soon(Predicate ready, Ms timeout = Ms(3000)) {
+  const auto until = std::chrono::steady_clock::now() + timeout;
+  while (!ready()) {
+    if (std::chrono::steady_clock::now() >= until) return false;
+    std::this_thread::sleep_for(std::chrono::microseconds(200));
+  }
+  return true;
+}
+bool holds(RawStage0& r, int sessions) {
+  return soon([&] { return r.s1->model.open_count() == sessions; });
+}
+
+// Both ends on one connection, with nothing sent or ended by the test to get there.
+bool both_up(RawStage0& r, uint32_t not_epoch = 0) {
+  return soon([&] {
+    const uint32_t a = r.l0->epoch(), b = r.s1->link->epoch();
+    return a && a == b && a != not_epoch;
+  });
+}
+
+// A conversation of its own number behind every earlier one; 0: refused by the link.
+uint32_t open_next(RawStage0& r, const std::vector<uint8_t>& payload = {}, uint32_t flags = 0, uint64_t step = 0) {
+  Header h;
+  h.kind = Kind::Open;
+  h.flags = flags;
+  h.step = step;
+  uint32_t id = 0;
+  return r.l0->open(r.l0->epoch(), h, payload, &id) == Code::kNone ? id : 0;
+}
+
+// The sibling: a plain conversation that decodes one row a step, on the connection it was opened on and no other.
+struct Sibling {
+  uint32_t id = 0, epoch = 0;
+  uint64_t at = 0;
+  bool open(RawStage0& r) {
+    at = 0;
+    epoch = r.l0->epoch();
+    id = open_next(r);
+    return id && step(r);
+  }
+  bool step(RawStage0& r) {
+    Header h;
+    h.kind = Kind::Rows;
+    h.session = id;
+    h.step = at;
+    h.flags = flag::kFinal;
+    h.rows = 1;
+    if (r.l0->send(epoch, h, std::vector<uint8_t>(kModel.row_bytes), Ms(1000)) != Code::kNone) return false;
+    Message m;
+    const auto until = std::chrono::steady_clock::now() + Ms(3000);
+    while (!r.answer(id, Ms(2), &m)) {
+      if (r.l0->epoch() != epoch || std::chrono::steady_clock::now() >= until) return false;
+    }
+    return m.h.kind == Kind::Token && m.h.step == at++;
+  }
+};
+
+// Every place of stage 1 is free but `held`: that many more conversations open, one past them is refused, all close.
+bool refills(RawStage0& r, int held) {
+  std::vector<uint32_t> ids;
+  const int cap = int(StageServer::kMaxSessions);
+  for (int i = held; i < cap; ++i) ids.push_back(open_next(r));
+  bool ok = holds(r, cap);
+  const uint32_t extra = open_next(r);
+  Message m;
+  ok = ok && r.answer(extra, Ms(2000), &m) && Code(error_code(m)) == Code::kOom;
+  for (uint32_t id : ids) {
+    ok = ok && r.inbox[id].empty();
+    r.send(Kind::Close, id, 0, 0);
+  }
+  return ok && holds(r, held);
+}
+
+// The pair serves again by itself: a new conversation answers on a connection other than `not_epoch`.
+bool serves(RawStage0& r, uint32_t not_epoch) {
+  return soon([&] {
+    Sibling s;
+    if (!both_up(r, not_epoch) || !s.open(r)) return false;
+    r.send(Kind::Close, s.id, 0, 0);
+    return true;
+  });
+}
+
+// The n-th allocation on any link or server thread fails while one request crosses beside a sibling, for n = 1, 2, ...
+// until none is reached; then the same with every allocation of stage 1's server failing from its n-th on, so that the
+// ERROR cannot be made either.
+void test_fault_sweep() {
+  Spared spared;
+  const auto p = prompt_of(12, 91);
+  const uint32_t want = standin::reference(kModel, p, 1)[0];
+  for (const bool resume : {false, true}) {
+    for (const bool lasting : {false, true}) {
+      const std::string name = std::string("fault sweep, ") + (resume ? "RESUME at a stored point" : "drafted OPEN") +
+                               (lasting ? ", server out of memory from the n-th on: " : ", one fault on any thread: ");
+      RawStage0 r(resume ? size_t(1) << 20 : 0, resume ? Drafter{} : never(p), {}, stage_reads, driver_reads);
+      const auto server = r.s1->thread.get_id();
+      // One request; its ROWS follow the OPEN at once, as the driver's do.
+      const auto request = [&](uint64_t from, uint32_t e, uint64_t* bytes) {
+        const auto payload = resume ? bytes_of(offer(p.size(), from ? std::vector<uint32_t>{8} : std::vector<uint32_t>{}, p))
+                                    : open_payload(p, 3, 4096);
+        Header h;
+        h.kind = Kind::Open;
+        h.flags = resume ? flag::kResume : 0;
+        h.step = from;
+        uint32_t id = 0;
+        r.l0->open(e, h, payload, &id);
+        *bytes = payload.size();
+        if (!id) return id;
+        r.st0.open(id);
+        for (uint64_t pos = 0; pos < p.size(); pos += kReuseChunk) {
+          r.rows(id, p, pos, kReuseChunk, false);
+          if (pos < from) continue;
+          std::vector<uint8_t> out(kReuseChunk * kModel.row_bytes);
+          r.st0.read_rows(out.data());
+          *bytes += out.size();
+          h.kind = Kind::Rows;
+          h.session = id;
+          h.step = pos;
+          h.rows = kReuseChunk;
+          h.flags = pos + kReuseChunk == p.size() ? flag::kFinal : 0;
+          r.l0->send(e, h, std::move(out), Ms(1000));
+        }
+        r.st0.close(id);
+        return id;
+      };
+      const auto last = [&](uint32_t id, uint32_t e, Message* m) {  // its TOKEN or ERROR; false: the connection ended
+        const auto until = std::chrono::steady_clock::now() + Ms(3000);
+        while (r.l0->epoch() == e && std::chrono::steady_clock::now() < until) {
+          if (r.answer(id, Ms(2), m) && m->h.kind != Kind::Ack) return true;
+        }
+        return false;
+      };
+      Message m;
+      uint64_t bytes = 0;
+      if (resume) {  // stage 1 stores point 8
+        both_up(r);
+        const uint32_t id = request(0, r.l0->epoch(), &bytes);
+        last(id, r.l0->epoch(), &m);
+        r.send(Kind::Close, id, 0, 0);
+        holds(r, 0);
+      }
+      g_any_fired = 0;
+      int alone = 0, ended = 0, n = 1;
+      bool done = false;
+      std::string bad;
+      for (; n <= 600 && !done && bad.empty(); ++n) {
+        const auto check = [&](bool ok, const char* what) {
+          if (!ok && bad.empty()) bad = "n " + std::to_string(n) + ": " + what;
+        };
+        Sibling s;
+        check(both_up(r) && s.open(r), "the sibling did not start");
+        const uint32_t e = r.l0->epoch();
+        const uint64_t releases = r.s1->link->stats().releases;
+        const uint64_t ran = r.s1->model.rows_run();
+        const unsigned before = g_any_fired;
+        g_fail_fired = 0;
+        g_credit = 0;
+        g_credit_of = s.id + 1;
+        if (lasting) {
+          g_fail_on = true;
+          g_fail_nth = n;
+          g_fail_thread = server;
+        } else {
+          g_any_nth = n;
+        }
+        const uint32_t id = request(resume ? 8 : 0, e, &bytes);
+        const bool answered = last(id, e, &m);
+        Spared::calm();
+        const bool fired = lasting ? g_fail_fired > 0 : g_any_fired > before;
+        // A fault after the answer (a PING's or a credit's entry) still ends the connection: seen by a sibling that fails.
+        if (answered && s.step(r) && s.step(r)) {
+          const bool error = m.h.kind == Kind::Error;
+          std::vector<Pick> picks;
+          if (error) {
+            ++alone;
+            check(fired && Code(error_code(m)) == Code::kOom, "an ERROR that is not one fault's oom");
+          } else {
+            check(m.h.step == 8 && decode_picks(m.payload, m.h.rows, &picks) && picks[0].token == want, "a wrong TOKEN");
+            r.send(Kind::Close, id, 0, 0);
+          }
+          check(holds(r, 1), "the request left its session open");
+          check(soon([&] { return g_credit == bytes; }), "the request's bytes did not all come back as credit");
+          check(s.step(r) && r.inbox[id].empty(), "the sibling stopped, or a second answer came");
+          check(r.s1->model.rows_run() - ran <= p.size() + 3, "rows ran after the request had failed");
+          check(r.l0->epoch() == e && r.s1->link->stats().releases == releases, "the connection did not stay");
+          check(refills(r, 1), "a place was lost");
+          r.send(Kind::Close, s.id, 0, 0);
+          check(holds(r, 0), "the sibling did not close");
+          done = !fired && !error;
+        } else {
+          ++ended;
+          check(fired, "the connection ended without a fault");
+          check(both_up(r, e), "the pair did not reconnect by itself");
+          check(r.s1->link->stats().releases == releases + 1 && holds(r, 0), "the ended connection's sessions were not released once");
+          check(refills(r, 0), "a place was lost with the connection");
+        }
+      }
+      expect(done && bad.empty(), name + std::to_string(alone) + " ended alone, " + std::to_string(ended) +
+                                      " with their connection, then an untouched one" + (bad.empty() ? "" : " (" + bad + ")"));
+      if (lasting) {
+        expect(ended > 0, name + "an ERROR that cannot be made ends the connection");
+      } else {
+        expect(alone > 0 && faults_on(server) && faults_on(g_io0) && faults_on(g_io1),
+               name + "faults reached the server (" + std::to_string(faults_on(server)) + ") and both I/O threads (" +
+                   std::to_string(faults_on(g_io0)) + ", " + std::to_string(faults_on(g_io1)) + ")");
+      }
+    }
+  }
+}
+
+// The n-th allocation on any link thread fails while a lost connection is replaced (dialing, both handshakes, the
+// handoff, adoption): the pair comes back with nothing from outside, whatever thread it hit.
+void test_reconnect_sweep() {
+  Spared spared;
+  RawStage0 r(0, {}, {}, stage_reads, driver_reads);
+  g_any_fired = 0;
+  std::string bad;
+  bool done = false;
+  int faults = 0;
+  for (int n = 1; n <= 600 && !done && bad.empty(); ++n) {
+    Sibling s;
+    if (!both_up(r) || !s.open(r)) bad = "the sibling did not start";
+    const uint32_t e = r.l0->epoch();
+    const uint64_t releases = r.s1->link->stats().releases;
+    const unsigned before = g_any_fired;
+    g_any_nth = n;
+    r.l0->abort_epoch(e);
+    if (!both_up(r, e)) bad = "no new connection within 3 s of one failed allocation";
+    Spared::calm();
+    const bool fired = g_any_fired > before;
+    faults += fired;
+    done = !fired;
+    if (bad.empty() && !serves(r, e)) bad = "the new connection did not serve";
+    if (bad.empty() && (!holds(r, 0) || r.s1->link->stats().releases == releases)) bad = "the old session stayed";
+    if (bad.empty() && !refills(r, 0)) bad = "a place was lost";
+    if (!bad.empty()) bad = " (n " + std::to_string(n) + ": " + bad + ")";
+  }
+  std::vector<std::thread::id> helpers;  // neither I/O thread nor the server: the dialer and the acceptor
+  for (unsigned i = 0; i < std::min(g_any_fired.load(), 4096u); ++i) {
+    const auto t = g_any_at[i].load();
+    if (t != g_io0.load() && t != g_io1.load() && t != r.s1->thread.get_id() &&
+        std::find(helpers.begin(), helpers.end(), t) == helpers.end()) helpers.push_back(t);
+  }
+  expect(done && bad.empty(), "reconnect sweep: " + std::to_string(faults) + " allocations failed in turn, each time the pair came back" + bad);
+  expect(helpers.size() == 2 && faults_on(g_io0) && faults_on(g_io1),
+         "reconnect sweep: faults reached the dialer, the acceptor (" + std::to_string(helpers.size()) +
+             " threads) and both I/O threads (" + std::to_string(faults_on(g_io0)) + ", " + std::to_string(faults_on(g_io1)) + ")");
+}
+
+// Stage 1 is inside a model run when its connection is lost, and the dialer comes back twelve times before the run ends:
+// nothing is adopted, the old sessions stay until the run is over, and the one release that is due still happens, with
+// every link thread out of memory by then. Once memory is back the pair connects with nothing from outside.
+void test_sustained_oom() {
+  Spared spared;
+  std::promise<void> release;
+  auto gate = release.get_future().share();
+  std::atomic<bool> hold{false}, held{false};
+  auto r = std::make_unique<RawStage0>(0, Drafter{}, [&](const StageServer&) {
+    if (hold.exchange(false)) {
+      held = true;
+      gate.wait();
+    }
+  }, stage_reads, driver_reads);
+  Sibling s;
+  expect(both_up(*r) && s.open(*r) && open_next(*r) && open_count(*r, 2) == 2, "sustained oom: two sessions open");
+  const auto start = r->s1->link->stats();
+  hold = true;
+  r->send(Kind::Rows, s.id, s.at, flag::kFinal, std::vector<uint8_t>(kModel.row_bytes), 1);
+  expect(observed([&] { return held.load(); }), "sustained oom: stage 1 is inside a run");
+  int dials = 0;
+  uint32_t last = r->l0->epoch();
+  for (; dials < 12; ++dials) {
+    r->l0->abort_epoch(last);
+    if (!observed([&] { return r->l0->epoch() && r->l0->epoch() != last; })) break;
+    last = r->l0->epoch();
+  }
+  auto now = r->s1->link->stats();
+  expect(dials == 12 && now.connections == start.connections && now.releases == start.releases &&
+             r->s1->model.open_count() == 2,
+         "sustained oom: " + std::to_string(dials) + " new connections while the run holds the sessions, none adopted");
+  g_any_fired = 0;
+  g_any_all = true;
+  r->l0->abort_epoch(last);
+  const auto helper_faults = [&] {  // the server is held: what is not an I/O thread's is the dialer's or the acceptor's
+    return g_any_fired - faults_on(g_io0) - faults_on(g_io1);
+  };
+  expect(observed([&] { return helper_faults() >= 18; }, Ms(8000)),  // an attempt fails at most once at each end
+         "sustained oom: at least " + std::to_string(helper_faults() / 2) + " attempts to connect failed");
+  release.set_value();
+  expect(observed([&] { return r->s1->link->stats().releases == start.releases + 1; }) && open_count(*r, 0) == 0,
+         "sustained oom: the sessions are released once, without memory");
+  now = r->s1->link->stats();
+  expect(now.connections == start.connections && !r->s1->link->epoch(), "sustained oom: still nothing adopted");
+  Spared::calm();
+  expect(both_up(*r) && r->s1->link->stats().releases == start.releases + 1,
+         "sustained oom: memory is back and so is the pair");
+  Sibling t;
+  expect(refills(*r, 0) && t.open(*r) && t.step(*r), "sustained oom: every place serves again");
+  g_any_all = true;  // the end of both links and of a live session needs no memory either
+  r->l0.reset();
+  r->s1.reset();
+  g_any_all = false;
+  expect(true, "sustained oom: both ends stop without memory");
+}
+
+// Driver::generate beside a sibling, with its n-th allocation failing, and then with all from the n-th on: never a
+// finished answer after a fault, and stage 1 never keeps the conversation (its CANCEL arrived or the connection ended).
+void test_driver_sweep() {
+  const auto p = prompt_of(10, 92);
+  const auto want = standin::reference(kModel, p, 6);
+  std::vector<uint32_t> truth = p;
+  truth.insert(truth.end(), want.begin(), want.end());
+  for (const int run : {0, 1, 2, 3}) {
+    const bool lasting = run & 1, reuse = run & 2;
+    const std::string name = std::string("driver sweep, ") + (reuse ? "context reuse, " : "drafts, ") +
+                             (lasting ? "out of memory from the n-th on: " : "one fault: ");
+    RawStage0 r(reuse ? size_t(1) << 20 : 0, reuse ? Drafter{} : mixed(truth));
+    std::optional<PrefixReuse> store;
+    if (reuse) store.emplace(r.st0, size_t(1) << 20, kReuseStride);
+    Driver d(r.st0, r.l0.get(), reuse ? &*store : nullptr);
+    GenerateConfig g = gen(6);
+    g.draft = reuse ? 0 : 3;
+    int alone = 0, ended = 0, closes = 0;
+    bool done = false;
+    std::string bad;
+    for (int n = 1; n <= 3000 && !done && bad.empty(); ++n) {
+      const auto check = [&](bool ok, const char* what) {
+        if (!ok && bad.empty()) bad = "n " + std::to_string(n) + ": " + what;
+      };
+      Sibling s;
+      check(both_up(r) && s.open(r), "the sibling did not start");
+      const uint32_t e = r.l0->epoch();
+      const uint64_t releases = r.s1->link->stats().releases;
+      Answer a;
+      bool threw = false;
+      g_fail_fired = 0;
+      g_fail_on = lasting;
+      g_fail_nth = n;
+      g_fail_thread = std::this_thread::get_id();
+      try {
+        a = d.generate(p, g);
+      } catch (const std::bad_alloc&) {
+        threw = true;
+      }
+      Spared::calm();
+      const bool fired = g_fail_fired > 0;
+      if (!fired) {
+        done = true;
+        check(!threw && a.end == Answer::End::kMaxNew && a.tokens == want, "no fault and not the reference answer");
+      } else {
+        check(threw || (a.end == Answer::End::kFailed && a.code == Code::kOom), "a fault and no failed answer with oom");
+      }
+      closes += !threw && a.why == "could not queue CLOSE" && a.tokens == want;
+      check(r.st0.open_count() == 0, "stage 0 kept the session");
+      if (s.step(r)) {
+        alone += fired;
+        check(holds(r, 1), "stage 1 kept the session");
+        check(refills(r, 1), "a place was lost");
+        r.send(Kind::Close, s.id, 0, 0);
+        check(holds(r, 0), "the sibling did not close");
+      } else {
+        ++ended;
+        check(fired && both_up(r, e), "the pair did not reconnect by itself");
+        check(r.s1->link->stats().releases == releases + 1 && holds(r, 0), "the connection's sessions were not released once");
+        check(refills(r, 0), "a place was lost with the connection");
+      }
+    }
+    expect(done && bad.empty() && alone + ended > 0, name + std::to_string(alone) + " ended alone, " + std::to_string(ended) +
+                                      " with their connection, then the reference answer" + (bad.empty() ? "" : " (" + bad + ")"));
+    if (!lasting) expect(closes > 0, name + "a complete answer whose CLOSE was not queued fails (" + std::to_string(closes) + ")");
+  }
+}
+
+// Random messages against the state table, beside a sibling. The model below is written from docs/stage-link.md alone:
+// for every message it names the answer, its exact code, what runs and what is rewound, and who survives.
+void test_session_fuzz() {
+  g_context = 24;
+  g_fragment = 512;  // two rows: longer chunks and prompts cross in fragments
+  // One greedy text: every prefix of it continues along it, so a conversation fed real rows keeps the right drafts.
+  std::vector<uint32_t> truth = prompt_of(1, 93);
+  const auto text = standin::reference(kModel, truth, 63);
+  truth.insert(truth.end(), text.begin(), text.end());
+  RawStage0 r(0, mixed(truth), {}, stage_reads, driver_reads);
+  constexpr uint32_t kChunk = kReuseChunk, kDrafts = kReuseChunk - 1;
+  struct Conv {
+    uint64_t n = 0, ctx = 24, pos = 0;  // n = 0: the prompt's length was not named
+    uint32_t k = 0;
+    bool decode = false;
+    std::vector<uint32_t> offered;
+    uint64_t end = 0;  // where the last run stopped: past pos, rejected drafts
+    uint32_t token = 0;  // decoding: the token at pos
+  };
+  std::mt19937 rng(20261222);
+  const auto pick = [&](uint32_t n) { return uint32_t(rng() % n); };
+  std::map<uint32_t, Conv> live;
+  uint32_t greatest = 0, sibling = 0;
+  uint64_t sib_at = 0;
+  std::map<std::string, int> seen;
+  std::string bad;
+  const std::vector<uint8_t> none;
+  const auto sib_step = [&] {
+    Message m;
+    if (sibling && sib_at + 1 >= g_context) {  // its context is used up: a new one takes its place
+      r.send(Kind::Close, sibling, 0, 0);
+      live.erase(sibling);
+      sibling = 0;
+    }
+    if (!sibling) {
+      sibling = ++greatest;
+      sib_at = 0;
+      live[sibling] = {};
+      if (r.send(Kind::Open, sibling, 0, 0) != Code::kNone) return false;
+    }
+    return r.send(Kind::Rows, sibling, sib_at, flag::kFinal, std::vector<uint8_t>(kModel.row_bytes), 1) == Code::kNone &&
+           r.answer(sibling, Ms(3000), &m) && m.h.kind == Kind::Token && m.h.step == sib_at++;
+  };
+  int sent = 0;
+  for (; sent < 6000 && bad.empty(); ++sent) {
+    if (!sib_step()) {
+      bad = "the sibling stopped";
+      break;
+    }
+    const uint32_t e = r.l0->epoch();
+    // A target: mostly a live conversation, else an ended or an absent number.
+    uint32_t id = 0;
+    std::vector<uint32_t> others;
+    for (const auto& kv : live) if (kv.first != sibling) others.push_back(kv.first);
+    if (!others.empty() && pick(8)) id = others[pick(uint32_t(others.size()))];
+    else id = pick(12) ? 1 + pick(greatest) : greatest + 1 + pick(3);
+    if (id == sibling) continue;
+    const bool is_live = live.count(id) != 0;
+    std::string want;  // "silent", "ack", "token", "epoch" or an ERROR's code
+    const auto runs = r.s1->model.rows_run();
+    const int rewinds = r.s1->model.rewinds();
+    uint64_t ran = 0;
+    int rewound = 0;
+    Header h;
+    std::vector<uint8_t> payload;
+    Conv next;
+    const uint32_t what = pick(10);
+    if (what < 3 || (what < 5 && others.empty())) {
+      h.kind = Kind::Open;
+      id = greatest + 1 + pick(2);
+      const uint32_t kind = pick(9);
+      uint32_t n = 1 + pick(12), k = 0, c = 4096;
+      const bool full = live.size() >= StageServer::kMaxSessions;
+      Code code = Code::kNone;
+      if (kind == 1) k = 1 + pick(kDrafts);
+      if (kind == 2) k = 1 + pick(kDrafts), c = n + pick(4);
+      if (kind == 3) n = 25, code = Code::kContextLimit;
+      if (kind == 4) k = kDrafts + 1, code = Code::kUnsupported;
+      if (kind == 5) n = 25, k = kDrafts + 1, code = Code::kContextLimit;
+      if (kind == 6) k = 1, code = Code::kProtocol;
+      if (kind == 7) h.step = 1 + pick(5), n = 1 + pick(40), code = Code::kProtocol;
+      std::vector<uint32_t> ids(truth.begin(), truth.begin() + n);
+      if (kind == 6) ids[pick(n)] = kModel.vocab;  // at any position
+      if (kind == 1) ids[pick(n)] = kModel.vocab - 1;
+      if (kind != 8) payload = open_payload(ids, k, c);
+      if (kind == 0 && !pick(3)) payload = bytes_of("[]"), code = Code::kProtocol;
+      next.n = kind == 8 ? 0 : n;
+      next.k = k;
+      if (k) next.ctx = std::min<uint64_t>(24, c);
+      if (code == Code::kNone && full) code = Code::kOom;
+      want = code == Code::kNone ? "silent" : code_name(code);
+      greatest = id;
+      if (code == Code::kNone) live[id] = next;
+    } else if (what < 9) {
+      h.kind = Kind::Rows;
+      Conv c = is_live ? live[id] : Conv{};
+      // The message that is due, then perhaps one fault.
+      h.step = c.pos;
+      h.flags = flag::kFinal;
+      h.rows = 1;
+      if (is_live && c.decode && c.k) h.flags |= flag::kDraft, h.rows += uint32_t(c.offered.size());
+      if (is_live && !c.decode) {
+        h.rows = 1 + pick(kChunk);
+        if (c.n) h.rows = uint32_t(std::min<uint64_t>(h.rows, c.n - c.pos));
+        if (c.n ? c.pos + h.rows < c.n : pick(2) != 0) h.flags = 0;
+      }
+      switch (pick(14)) {
+        case 0: h.step += 1; break;
+        case 1: h.step -= h.step ? 1 : 0; break;
+        case 2: h.flags ^= flag::kFinal; break;
+        case 3: h.flags ^= flag::kDraft; break;
+        case 4: h.rows += 1; break;
+        case 5: h.rows = kChunk + 1; break;
+        case 6: h.step = c.end; break;
+        default: break;
+      }
+      payload.assign(size_t(h.rows) * kModel.row_bytes, 0);
+      const bool final = h.flags & flag::kFinal, draft = h.flags & flag::kDraft;
+      const uint64_t end = h.step + h.rows;
+      if (!is_live) want = id > greatest ? "epoch" : "silent";
+      else if (h.step != c.pos) want = code_name(Code::kProtocol);
+      else if (!c.decode && (draft || (c.n && (end > c.n || final != (end == c.n))))) want = code_name(Code::kProtocol);
+      else if (c.decode && (!final || draft != (c.k > 0) || h.rows != 1 + c.offered.size())) want = code_name(Code::kProtocol);
+      else if (end > c.ctx) want = code_name(Code::kContextLimit);
+      else if (h.rows > kChunk) want = code_name(Code::kUnsupported);
+      else {
+        want = final ? "token" : "ack";
+        ran = h.rows;
+        rewound = c.end > c.pos;
+      }
+    } else {
+      h.kind = pick(2) ? Kind::Close : Kind::Cancel;
+      const uint32_t fault = pick(6);
+      if (fault == 0) h.step = 1;
+      if (fault == 1) h.rows = 1;
+      if (fault == 2) payload.assign(4, 0);
+      want = fault > 2 ? "silent" : is_live ? code_name(Code::kProtocol) : "epoch";
+      if (is_live && fault > 2) live.erase(id);
+    }
+    if (ran && live[id].k) {  // a drafted conversation's rows are stage 0's own
+      const Conv& c = live[id];
+      std::vector<uint32_t> fed;
+      if (c.decode) {
+        fed = {c.token};
+        fed.insert(fed.end(), c.offered.begin(), c.offered.end());
+      } else {
+        fed.assign(truth.begin() + long(c.pos), truth.begin() + long(c.pos + h.rows));
+      }
+      if (!r.st0.knows(id)) r.st0.open(id);
+      if (r.st0.position(id) > c.pos) r.st0.rewind(id, c.pos);
+      r.st0.run_tokens(id, fed.data(), h.rows);
+      r.st0.read_rows(payload.data());
+    }
+    h.session = id;
+    if (r.l0->send(e, h, payload, Ms(1000)) != Code::kNone) {
+      bad = "not sent";
+      break;
+    }
+    ++seen[std::string(kind_name(h.kind)) + " " + want];
+    const std::string said = std::string(kind_name(h.kind)) + " on " + std::to_string(id) + " at " + std::to_string(h.step) + ", " +
+                             std::to_string(h.rows) + " rows, flags " + std::to_string(h.flags) + ": " + want + " due, got ";
+    if (want == "epoch") {
+      if (!both_up(r, e) || open_count(r, 0) != 0 || r.s1->link->stats().last_failure != "invalid session transition") {
+        bad = said + "a connection that stayed";
+      }
+      for (const auto& kv : live) if (r.st0.knows(kv.first)) r.st0.close(kv.first);
+      live.clear();
+      r.inbox.clear();
+      greatest = sibling = 0;
+      continue;
+    }
+    // An answer is queued before the sibling's, and the second of these steps goes out after the first came back: what
+    // stage 1 had to say about this message is here by then.
+    Message m;
+    const bool answers = want != "silent";
+    const bool got = answers && r.answer(id, Ms(3000), &m);
+    std::string is = !got ? "silent" : m.h.kind == Kind::Ack ? "ack" : m.h.kind == Kind::Token ? "token" : code_name(Code(error_code(m)));
+    if (!answers && (!sib_step() || !sib_step())) bad = said + "a sibling that stopped";
+    const uint64_t after = r.s1->model.rows_run();
+    if (!r.inbox[id].empty()) is = "one answer too many";
+    if (is != want) bad = said + is + (got && m.h.kind == Kind::Error ? " (" + error_text(m) + ")" : "");
+    else if (after - runs != ran + (answers ? 0 : 2)) bad = said + std::to_string(after - runs) + " rows run";  // 2: the sibling's
+    else if (r.s1->model.rewinds() - rewinds != rewound) bad = said + "another rewind count";
+    else if (r.l0->epoch() != e) bad = said + "another connection";
+    if (bad.empty() && want == "token") {
+      Conv& c = live[id];
+      std::vector<Pick> picks;
+      uint32_t kept = 0;
+      const size_t fed = c.decode ? c.offered.size() : 0;
+      if (!decode_picks(m.payload, m.h.rows, &picks) || picks.size() < fed + 1) {
+        bad = said + "an unreadable TOKEN";
+        break;
+      }
+      while (kept < fed && picks[kept].token == c.offered[kept]) ++kept;
+      c.end = h.step + h.rows;
+      c.token = picks[kept].token;
+      c.pos = c.decode ? c.pos + kept + 1 : c.end;
+      const uint64_t room = c.ctx > c.pos ? c.ctx - c.pos - 1 : 0;
+      c.offered.clear();
+      for (size_t i = fed + 1; i < picks.size(); ++i) c.offered.push_back(picks[i].token);
+      if (c.offered.size() != std::min<uint64_t>(c.k, room)) bad = said + std::to_string(c.offered.size()) + " drafts offered";
+      if (fed) ++seen[kept ? "a draft kept" : "no draft kept"];
+      if (c.k && c.offered.empty()) ++seen["no draft offered"];
+      c.decode = true;
+    } else if (want == "ack") {
+      live[id].pos = live[id].end = h.step + h.rows;
+    } else if (answers) {
+      live.erase(id);
+    }
+    if (!live.count(id) && r.st0.knows(id)) r.st0.close(id);
+    if (bad.empty() && open_count(r, int(live.size())) != int(live.size())) bad = said + "another number of sessions";
+  }
+  std::string kinds;
+  for (const auto& kv : seen) kinds += " " + kv.first + " " + std::to_string(kv.second) + ",";
+  expect(bad.empty() && sent == 6000, "session fuzz: " + std::to_string(sent) + " messages answered as the table says" +
+                                          (bad.empty() ? "" : " (" + bad + ")"));
+  bool all = true;
+  for (const char* k : {"OPEN silent", "OPEN protocol_error", "OPEN context_limit", "OPEN unsupported", "OPEN oom", "ROWS ack",
+                        "ROWS token", "ROWS silent", "ROWS epoch", "ROWS protocol_error", "ROWS context_limit", "ROWS unsupported",
+                        "CLOSE silent", "CLOSE protocol_error", "CLOSE epoch", "CANCEL silent", "a draft kept", "no draft kept", "no draft offered"}) {
+    if (!seen.count(k)) {
+      all = false;
+      kinds += std::string(" MISSING ") + k;
+    }
+  }
+  expect(all, "session fuzz: every cell came up:" + kinds);
+  g_fragment = 0;
+  g_context = 1 << 20;
+}
+
 int main(int argc, char** argv) {
   const std::string only = argc > 1 ? argv[1] : "";
   struct Case {
@@ -3068,6 +3734,9 @@ int main(int argc, char** argv) {
                {"admit-startup", test_admit_startup},
                {"rows-reply-oom", test_rows_reply_oom}, {"admit-oom-sweep", test_admit_oom_sweep},
 
+               {"fault-sweep", test_fault_sweep}, {"reconnect-sweep", test_reconnect_sweep},
+               {"sustained-oom", test_sustained_oom}, {"driver-sweep", test_driver_sweep},
+               {"session-fuzz", test_session_fuzz},
                {"session-table", test_session_table}, {"retired-credit", test_retired_credit},
                {"draft-position", test_draft_position}, {"open-order", test_open_order}};
   int ran = 0;

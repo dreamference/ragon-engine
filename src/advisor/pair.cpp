@@ -400,9 +400,17 @@ Answer Driver::generate(const std::vector<uint32_t>& prompt, const GenerateConfi
       picks.resize(kept + 1);
       pos += kept + 1;
     }
+  } catch (const std::bad_alloc&) {
+    a.code = Code::kOom;
+    a.why = "out of memory";  // short enough for the string's own storage: nothing may throw before finish()
+    return finish(Answer::End::kFailed);
   } catch (const std::exception& e) {
     a.code = Code::kProtocol;
-    a.why = std::string("stage 0: ") + e.what();
+    try {
+      a.why = std::string("stage 0: ") + e.what();
+    } catch (const std::bad_alloc&) {
+      a.why.clear();
+    }
     return finish(Answer::End::kFailed);
   }
 }
