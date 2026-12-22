@@ -22,8 +22,10 @@ namespace ragon::advisor {
 class Glm53StageModel final : public StageModel {
  public:
   // Loads layers [first, last] (inclusive, as the tool's --layers) of the checkpoint in `dir`: the embedding when
-  // first is 0, the head when last is the model's last layer.
-  Glm53StageModel(const std::string& dir, int first, int last, int max_chunk, int max_context);
+  // first is 0, the head when last is the model's last layer. blocked_linear: prompt chunks use the blocked projection
+  // (core/glm53/linear_blocked.cuh; the same bits); it holds for the whole process.
+  Glm53StageModel(const std::string& dir, int first, int last, int max_chunk, int max_context,
+                  bool blocked_linear = false);
   // The device bytes the same stage plans to hold with `sessions` conversations open, from the checkpoint's headers
   // before anything loads: the weights' blocks and the load's staging, the model's scratch, the sessions, the rows.
   // A context reuse store's region is added by the caller (advisor::plan_with_reuse).
