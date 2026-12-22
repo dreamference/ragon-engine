@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/mac_memory.hpp"
 #include "core/meminfo.hpp"
 
 namespace ragon::serve {
@@ -28,6 +29,17 @@ using ragon::mem_available_mb;  // core/meminfo.hpp: the one reader of MemAvaila
 inline long level_available_mb(long level_percent, uint64_t memsize) {
   if (level_percent < 0 || level_percent > 100 || !memsize) return -1;
   return long(memsize / 100 * uint64_t(level_percent) >> 20);
+}
+
+// The Metal server's startup line on its request guard. Counters that could not be read say so and name no held memory:
+// "0 MB held" would read as a Mac with no other program.
+inline std::string mac_ready_line(const MacMemory& ready, long level_mb) {
+  const std::string mb = std::to_string(mac_request_mb(ready, ready, level_mb));
+  if (!ready.page)
+    return "macOS's memory counters could not be read: ready with " + mb + " MB available for requests by the kernel's "
+           "percentage alone, which does not see other programs' ordinary memory";
+  return "ready with " + mb + " MB available for requests, " + std::to_string(mac_anonymous_bytes(ready) >> 20) +
+         " MB of it held by programs";
 }
 
 // The host's installed memory in MB (src/serve/host_memory.cpp); -1 when it cannot be read.

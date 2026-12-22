@@ -172,6 +172,58 @@ void test_request_guard() {
          "failed counters leave the kernel's figure");
 }
 
+// A program closes: what it gives back is available memory, and is not also credited as held. The kernel's figure is far
+// above or unreadable, so it does not hide the sum.
+void test_request_guard_turnover() {
+  using ragon::serve::refuse_request;
+  const long reserve = ragon::serve::metal_admit_reserve_mb(64 * gib);
+  const auto ready = mib(1217, 0, 14862, 4237, 27);
+  for (long level : {40000L, -1L}) {
+    const auto held = [&](uint64_t available, uint64_t anonymous) {
+      return ragon::mac_request_mb(mib(available - 27, 0, 0, anonymous + 27, 27), ready, level);
+    };
+    const std::string kernel = level < 0 ? ", kernel's figure unreadable" : ", kernel's figure at 40,000";
+    expect(held(16106, 4210) == 20316, "ready: 16,106 MiB and the 4,210 programs held" + kernel);
+    expect(held(18154, 2162) == 20316, "2,048 MiB given back move, and are not added" + kernel);
+    expect(held(13100, 3000) == 16100 && !refuse_request(held(13100, 3000), reserve).empty(),
+           "fewer programs, less memory: 16,100 MiB is refused" + kernel);
+  }
+}
+
+// The server's ready sample when the first `failed` reads of the counters fail, and how many reads it took.
+void test_ready_sample() {
+  using ragon::serve::refuse_request;
+  const long level = 20316, reserve = ragon::serve::metal_admit_reserve_mb(64 * gib);
+  const auto idle = mib(1217, 0, 14862, 4237, 27), low = mib(1217, 0, 14862 - 3933, 4237 + 3933, 27);
+  int reads = 0, paused_ms = 0;
+  const auto start = [&](int failed) {
+    reads = paused_ms = 0;
+    return ragon::mac_ready_memory([&] { return ++reads <= failed ? ragon::MacMemory{} : idle; },
+                                   [&](int ms) { paused_ms += ms; });
+  };
+  auto ready = start(0);
+  expect(ready.page && reads == 1 && paused_ms == 0, "a good first read is the sample, with no wait");
+  ready = start(1);
+  expect(reads == 2, "one failed read: read once more, and never after a good one");
+  expect(ragon::mac_request_mb(low, ready, level) == 16383 &&
+             !refuse_request(ragon::mac_request_mb(low, ready, level), reserve).empty(),
+         "and the guard still refuses at 16,383 MiB");
+  expect(ragon::serve::mac_ready_line(ready, level) ==
+             "ready with 20316 MB available for requests, 4210 MB of it held by programs",
+         "and the start names what programs hold");
+  ready = start(4);
+  expect(ready.page && reads == 5, "four failed reads: the fifth is the sample");
+  ready = start(1000);
+  expect(!ready.page && reads == 5 && paused_ms == 200, "every read failed: five reads in 0.2 s, then the start goes on");
+  expect(ragon::mac_request_mb(low, ready, level) == level, "and requests are judged by the kernel's figure");
+  const std::string failed = ragon::serve::mac_ready_line(ready, level);
+  expect(failed.find("could not be read") != std::string::npos && failed.find("20316 MB") != std::string::npos &&
+             failed.find("held") == std::string::npos, "and the start says so: " + failed);
+  const std::string none = ragon::serve::mac_ready_line(mib(20000, 0, 0, 0), level);
+  expect(none.find(" 0 MB of it held") != std::string::npos && none.find("could not") == std::string::npos,
+         "no anonymous memory reads differently: " + none);
+}
+
 // Admit at full capacity, then return exactly 16 GiB once while loading. The next
 // sample models a change while serving. Use the same watchdog and default exit as the stage.
 int darwin_stage_status(const MacSample& serving) {
@@ -283,6 +335,8 @@ int main() {
   test_mac_counters();
   test_other_programs_memory();
   test_request_guard();
+  test_request_guard_turnover();
+  test_ready_sample();
   test_darwin_watchdog();
   test_watchdog_reads();
   test_watchdog_skips_unreadable();
