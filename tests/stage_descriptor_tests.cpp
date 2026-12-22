@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace net = ragon::link::net;
@@ -51,18 +52,58 @@ void check_exec(const char* self, const std::set<int>& fds) {
           "stage descriptors survived exec or the child check failed");
 }
 
+void check_disconnected_write(int writer, int other) {
+#ifdef SO_NOSIGPIPE
+  int on = 0;
+  socklen_t len = sizeof(on);
+  require(getsockopt(writer, SOL_SOCKET, SO_NOSIGPIPE, &on, &len) == 0 && on != 0,
+          "stage socket missing SO_NOSIGPIPE");
+#endif
+  // Consume the peer's reset before the write so its error is deterministically EPIPE.
+  linger reset{1, 0};
+  require(setsockopt(other, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset)) == 0, "could not set linger");
+  net::close(other);
+  char byte{};
+  require(read(writer, &byte, 1) == -1 && errno == ECONNRESET, "expected peer reset");
+  std::thread([writer] {
+    net::block_sigpipe();
+    require(write(writer, "x", 1) == -1 && errno == EPIPE, "closed peer write must report EPIPE");
+  }).join();
+  net::close(writer);
+}
+
 void check_stage(const char* self) {
+  struct sigaction action{};
+  action.sa_handler = SIG_DFL;
+  sigemptyset(&action.sa_mask);
+  require(sigaction(SIGPIPE, &action, nullptr) == 0, "could not restore default SIGPIPE action");
+  sigset_t signals;
+  sigemptyset(&signals);
+  sigaddset(&signals, SIGPIPE);
+  require(pthread_sigmask(SIG_UNBLOCK, &signals, nullptr) == 0, "could not unblock main thread SIGPIPE");
+
   int listener = net::open(AF_INET, SOCK_STREAM, 0);
-  int client = net::open(AF_INET, SOCK_STREAM, 0);
-  require(listener >= 0 && client >= 0, "could not open stage sockets");
+  require(listener >= 0, "could not open listener");
+#ifdef SO_NOSIGPIPE
+  // An accepted socket must get its own protection even if the listener has none.
+  const int off = 0;
+  require(setsockopt(listener, SOL_SOCKET, SO_NOSIGPIPE, &off, sizeof(off)) == 0,
+          "could not clear listener SO_NOSIGPIPE");
+#endif
   sockaddr_in address{};
   address.sin_family = AF_INET;
   address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
   auto* addr = reinterpret_cast<sockaddr*>(&address);
   socklen_t len = sizeof(address);
   require(bind(listener, addr, len) == 0 && listen(listener, 1) == 0 &&
-              getsockname(listener, addr, &len) == 0 && connect(client, addr, len) == 0,
-          "could not connect stage sockets");
+              getsockname(listener, addr, &len) == 0,
+          "could not prepare listener");
+  auto dial = [&] {
+    int fd = net::open(AF_INET, SOCK_STREAM, 0);
+    require(fd >= 0 && connect(fd, addr, len) == 0, "could not connect stage socket");
+    return fd;
+  };
+  int client = dial();
   int peer = net::accept(listener);
   require(peer >= 0, "could not accept stage socket");
 
@@ -91,8 +132,11 @@ void check_stage(const char* self) {
     check_exec(self, ends);
   }
   require(open_fds() == before, "wake descriptors leaked after shutdown");
-  net::close(peer);
-  net::close(client);
+  check_disconnected_write(client, peer);
+  client = dial();
+  peer = net::accept(listener);
+  require(peer >= 0, "could not accept second stage socket");
+  check_disconnected_write(peer, client);
   net::close(listener);
 }
 

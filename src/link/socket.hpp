@@ -73,8 +73,17 @@ inline void block_sigpipe() {
   pthread_sigmask(SIG_BLOCK, &s, nullptr);
 }
 inline Socket private_fd(Socket fd) {
-  if (fd != invalid && fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
+  if (fd == invalid) return invalid;
+  int status = fcntl(fd, F_SETFD, FD_CLOEXEC);
+#ifdef SO_NOSIGPIPE
+  // Darwin can deliver SIGPIPE to another thread, even when the writer blocks it.
+  const int on = 1;
+  if (status == 0) status = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
+#endif
+  if (status < 0) {
+    const int saved_errno = errno;
     close(fd);
+    errno = saved_errno;
     return invalid;
   }
   return fd;
