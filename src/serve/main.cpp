@@ -784,7 +784,7 @@ class Scheduler {
   }
 
   // serve/cache_break.hpp: one line when the request read much of its conversation's previous prompt again. Called when
-  // its prefill is over, at its end or by a failure; the cursor stands behind the last chunk that finished.
+  // its prefill is over, at its end or by a failure; the cursor stands behind the last chunk that finished (Engine::chunk_end).
   void log_cache_break(Running& r) {
     const Job& j = r.job;
     const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();

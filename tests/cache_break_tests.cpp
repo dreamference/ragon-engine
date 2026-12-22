@@ -271,6 +271,49 @@ void a_failed_prefill_counts_what_it_read() {
   expect(!e.previous("k") && e.commit("k", late, 4097, 0).log, "its line does not need the conversation any more");
 }
 
+// The minute belongs to the conversation, not to its stored prompt: other conversations may push that out while the
+// prefill runs, between check() and commit().
+void the_minute_outlives_the_prompt() {
+  const std::vector<int> before(4097, 7), edited(4097, 8), again(4097, 9), small(32, 5);
+  for (const bool dropped : {false, true}) {
+    CacheBreaks b(kAlign, kEnd);
+    auto crowd = [&] {
+      for (int i = 0; i < 1024; ++i) b.read(std::to_string(i), "", small);
+    };
+    b.read("k", "", before);
+    const CacheBreak pending = b.check("k", "", edited, 0, true);
+    if (dropped) crowd();
+    expect(!b.previous("k") == dropped, "1,024 others drop it, none do not");
+    expect(b.commit("k", pending, 4097, 10).log, "the first edit has its line either way");
+    b.read("k", "", edited);
+    expect(!whole(b, "k", "", again, 0, true, 11).log, "an edit a second later is held back");
+    b.read("k", "", again);
+    if (dropped) crowd(), b.read("k", "", again);  // out and in again, after the warning too
+    expect(!whole(b, "k", "", edited, 0, true, 69).log, "and one at the minute's end");
+    const CacheBreak later = whole(b, "k", "", edited, 0, true, 70);
+    expect(later.log && later.unlogged == 2, "the next line counts both");
+  }
+}
+
+// The table of timers is fixed. Full of running minutes it holds a further conversation back, and never forgets one.
+void more_warnings_than_timers() {
+  constexpr int kTimers = 1024;
+  CacheBreaks b(kAlign, kEnd);
+  const std::vector<int> p(64, 7), q(64, 8);
+  auto edit = [&](int i, double now) {
+    const std::string key = std::to_string(i);
+    b.read(key, "", p);
+    return whole(b, key, "", q, 0, true, now);
+  };
+  int lines = 0;
+  for (int i = 0; i < kTimers; ++i) lines += edit(i, i < kTimers / 2 ? 0 : 30).log;
+  expect(lines == kTimers, "a line for each of 1,024 conversations");
+  expect(!edit(kTimers, 31).log, "none for one more in the same minute");
+  expect(!edit(0, 32).log, "and the first is still held back");
+  expect(edit(kTimers, 60).log, "a minute that is over makes room");
+  expect(!edit(kTimers, 61).log && !edit(kTimers - 1, 61).log, "running ones stay");
+}
+
 void memory_is_bounded() {
   constexpr size_t kEntry = CacheBreaks::kEntryBytes, kToken = sizeof(int);
   CacheBreaks b(kAlign, kEnd, 1000 * kToken + 3 * kEntry);
@@ -303,6 +346,15 @@ void storage_is_bounded() {
     }
     expect(b.previous("thread-0") && b.previous("thread-99"), "all hundred small prompts are kept");
   });
+  run("a warning for each of very many", [&](CacheBreaks& b, auto&& look) {
+    for (int i = 0; i < 20000; ++i) {
+      const std::string key = "thread-" + std::to_string(i);
+      b.read(key, "", shrunk);
+      whole(b, key, "", std::vector<int>(100, 2), 0, true, i);
+      b.read(key, "", i < 19900 ? shrunk : grown);
+      look();
+    }
+  });
   run("long thread names", [&](CacheBreaks& b, auto&& look) {
     for (int i = 0; i < 100; ++i) {
       b.read(std::string(1 << 20, 'k') + std::to_string(i), "", shrunk);
@@ -325,16 +377,17 @@ void storage_is_bounded() {
     look();
     expect(!b.previous("0") && b.previous("199999") && b.previous("199500"), "the newest are kept");
   });
-  // The table keeps the buckets of 1,024 conversations when long prompts take their place, up to the limit's last bytes.
+  // The table keeps the buckets of 1,024 conversations when long prompts take their place, up to the last bytes of the prompts' part.
   std::vector<std::string> keys;
   for (int i = 0; i < 1045; ++i) keys.push_back(std::to_string(i));
   const size_t entry = CacheBreaks::kEntryBytes + 2 * std::string().capacity();
-  const std::vector<int> last((kLimit - 21 * entry - 20 * grown.size() * sizeof(int)) / sizeof(int), 1);
+  const std::vector<int> last((CacheBreaks::kMaxBytes - 21 * entry - 20 * grown.size() * sizeof(int)) / sizeof(int), 1);
   run("long prompts after many short ones", [&](CacheBreaks& b, auto&& look) {
     for (int i = 0; i < 1024; ++i) b.read(keys[i], "", shrunk);
     for (int i = 1024; i < 1044; ++i) b.read(keys[i], "", grown);
     b.read(keys[1044], "", last);
     look();
+    std::printf("long prompts after many short ones: %zu of %zu bytes held\n", most, kLimit);
     expect(b.previous(keys[1044]) && b.previous(keys[1026]), "and it still holds nearly all of them");
   });
 }
@@ -369,6 +422,8 @@ int main() {
   one_warning_a_minute();
   a_short_prompt_reads_only_itself_again();
   a_failed_prefill_counts_what_it_read();
+  the_minute_outlives_the_prompt();
+  more_warnings_than_timers();
   memory_is_bounded();
   storage_is_bounded();
   what_the_client_says();

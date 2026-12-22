@@ -1,7 +1,8 @@
 // The log line for a request that reads much of its own conversation's previous prompt again: which of the two causes
 // it was, the prompt's text changed before the saved state, or the state was given to another conversation. Without
 // it a client that edits its prompt near the start only looks like a slow server, for the answers stay correct: every
-// one of 13 recorded turns with a moved developer message read more than 5 % of the prompt again unnoticed. Counts, a turn number and a fixed role word only, never text of the prompt.
+// one of 13 recorded turns with a moved developer message read more than 5 % of the prompt again unnoticed. Counts, a
+// turn number and a fixed role word only, never text of the prompt.
 //
 // No Engine and no tokenizer here, so tests/cache_break_tests.cpp checks it without a GPU; the scheduler (main.cpp)
 // owns one CacheBreaks and calls it on the engine thread.
@@ -9,6 +10,8 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <functional>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -102,16 +105,26 @@ class CacheBreaks {
   // and its next request is then taken for its first. The client chooses its identifiers and how many it uses, so
   // their storage counts too, and an entry costs kEntryBytes beside its strings and tokens (the map's node, the
   // allocator's headers). So do the map's buckets, which erasing never gives back: 8,872 bytes after 1,024
-  // conversations with libstdc++, one pointer each; kBucketBytes is two, as other standard libraries keep. The count bounds the search for the oldest, which runs on the engine thread.
-  static constexpr size_t kMaxBytes = size_t{16} << 20;
+  // conversations with libstdc++, one pointer each; kBucketBytes is two, as other standard libraries keep. The count
+  // bounds the search for the oldest, which runs on the engine thread. The warning timers have a fixed table of their
+  // own (24 KB) inside the 16 MiB: they must outlive the prompts, or a conversation dropped during its prefill would
+  // warn again a second later.
   static constexpr size_t kMaxConversations = 1024;
+  static constexpr size_t kMaxTimers = 1024;
   static constexpr size_t kEntryBytes = 256;
   static constexpr size_t kBucketBytes = 2 * sizeof(void*);
+  // A conversation's last warning, by the hash of its key: a key is as long as its client likes, this is not.
+  struct Timer {
+    size_t key = 0;
+    double warned_s = -std::numeric_limits<double>::infinity();  // a free one: over long ago
+    int unlogged = 0;  // held back since
+  };
+  static constexpr size_t kMaxBytes = (size_t{16} << 20) - kMaxTimers * sizeof(Timer);  // the prompts' part
 
   // `align`: a prompt's saved state sits at the last multiple of it, so the tokens past that are always read again.
   // `turn_end`: the token that ends a rendered turn.
   CacheBreaks(int align, int turn_end, size_t max_bytes = kMaxBytes)
-      : align_(align), turn_end_(turn_end), max_bytes_(max_bytes) {}
+      : align_(align), turn_end_(turn_end), max_bytes_(max_bytes), timers_(kMaxTimers) {}
 
   // The conversation's previous prompt, null for its first request.
   const std::vector<int>* previous(const std::string& key) const {
@@ -180,18 +193,22 @@ class CacheBreaks {
     b.read_again = std::clamp(read_to - b.reused, 0, b.read_again);
     if (!large(b.read_again, b.previous)) return {};
     b.log = true;
-    const auto it = seen_.find(key);  // gone when other conversations took its place meanwhile
-    if (b.loss == CacheLoss::kCompacted || it == seen_.end()) return b;
-    Seen& s = it->second;
-    if (s.warned && now_s - s.warned_s < kQuietSeconds) {
-      ++s.unlogged;
+    if (b.loss == CacheLoss::kCompacted) return b;
+    // Its own timer, else the one that warned longest ago. When even that one's minute runs, all of them do: the line
+    // is held back uncounted, for no conversation may warn twice in a minute and a log of 1,024 warnings has said it.
+    const size_t id = std::hash<std::string>{}(key);
+    auto t = std::find_if(timers_.begin(), timers_.end(), [&](const Timer& x) { return x.key == id; });
+    const bool own = t != timers_.end();
+    if (!own)
+      t = std::min_element(timers_.begin(), timers_.end(),
+                           [](const Timer& x, const Timer& y) { return x.warned_s < y.warned_s; });
+    if (now_s - t->warned_s < kQuietSeconds) {
+      t->unlogged += own;
       b.log = false;
       return b;
     }
-    b.unlogged = s.unlogged;
-    s.unlogged = 0;
-    s.warned = true;
-    s.warned_s = now_s;
+    b.unlogged = own ? t->unlogged : 0;
+    *t = {id, now_s, 0};
     return b;
   }
 
@@ -201,9 +218,6 @@ class CacheBreaks {
     std::string window;
     size_t bytes = 0;  // of storage, as held_ counts it
     long used = 0;
-    bool warned = false;
-    double warned_s = 0;
-    int unlogged = 0;
   };
   static bool large(int tokens, int of) { return tokens > kMinTokens || tokens > kMinShare * of; }
 
@@ -211,6 +225,7 @@ class CacheBreaks {
   size_t max_bytes_, held_ = 0;
   long clock_ = 0;
   std::unordered_map<std::string, Seen> seen_;
+  std::vector<Timer> timers_;  // commit() alone reads and writes it; no eviction of seen_ touches it
 };
 
 // The line itself. `role`: turn_role() of the turn that differs.
