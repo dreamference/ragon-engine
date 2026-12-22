@@ -276,6 +276,7 @@ add_test(NAME mac_stage COMMAND ragon-mac-stage-tests)
 # RAGON_SANITIZE: the stack-use-after-return check takes over 60 s on the 40 MB of headers this test parses, 19 s without.
 set_tests_properties(mac_stage PROPERTIES ENVIRONMENT ASAN_OPTIONS=detect_stack_use_after_return=0)
 add_executable(ragon-glm53-linear-order-tests bench/glm53_linear/order_test.cpp)  # host only: the blocked projection's order
+target_include_directories(ragon-glm53-linear-order-tests PRIVATE src)
 add_test(NAME glm53_linear_order COMMAND ragon-glm53-linear-order-tests)
 add_executable(glm53-linear-bench-fixture EXCLUDE_FROM_ALL bench/glm53_linear/bench_fixture.cpp)
 target_include_directories(glm53-linear-bench-fixture PRIVATE bench/glm53_linear/test_device src)
@@ -434,10 +435,11 @@ foreach(k ${GLM53_KINDS})
   add_test(NAME glm53_${k} COMMAND ragon-glm53-${k}-tests ${CMAKE_CURRENT_BINARY_DIR}/glm53_fixtures)
   set_tests_properties(glm53_${k} PROPERTIES FIXTURES_REQUIRED glm53_fixtures)
 endforeach()
-# The blocked BF16 projection for prompt chunks, a candidate under measurement (bench/glm53_linear/bench.cu has the
-# rule): the test compares its bits with the stage's kernel; run without --check for the times.
-add_executable(glm53-linear-bench bench/glm53_linear/bench.cu bench/glm53_linear/wide.cu)
-set_source_files_properties(bench/glm53_linear/wide.cu PROPERTIES COMPILE_OPTIONS -fmad=false)
+# The blocked BF16 projection for prompt chunks: its bits are the row kernel's, so it needs the same flag
+# (glm53_linear tests the choice between the two). The bench compares both kernels' bits; without --check, their times.
+target_sources(ragon_core PRIVATE src/core/glm53/linear_blocked.cu)
+set_source_files_properties(src/core/glm53/linear_blocked.cu PROPERTIES COMPILE_OPTIONS -fmad=false)
+add_executable(glm53-linear-bench bench/glm53_linear/bench.cu)
 target_link_libraries(glm53-linear-bench PRIVATE ragon_core)
 add_glm53_linear_check(glm53_linear_wide glm53-linear-bench)
 # Rung c: a stage of the real checkpoint against tests/glm53/ref_real.py's dumps (needs both; not a ctest).
