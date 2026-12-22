@@ -33,7 +33,8 @@ class Glm53StageModel final : public StageModel {
   static size_t plan_bytes(const std::string& dir, int first, int last, int max_chunk, int max_context, int sessions, int index = -1,
                            const std::vector<std::string>& local_shards = {});
 #ifdef _WIN32
-  static long dedicated_available_mb();
+  // The adapter's dedicated memory in MiB, free of every process's use and in total; -1 when it cannot be read.
+  static void dedicated_memory(long* free_mb, long* total_mb);
 #endif
   ~Glm53StageModel() override;
 

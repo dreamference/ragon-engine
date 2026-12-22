@@ -378,18 +378,49 @@ void test_chain_backpressure() {
   expect(chain.released(), "slow prefill releases all stages");
 }
 
+// Made-up readings of a Windows box. Each refusing case breaks one limit only, so its reason names that limit.
 void test_dedicated_admission() {
-  const size_t plan = size_t(84) << 30;
-  StageMemory budget{20000, 96*1024, 100*1024, true};
-  expect(budget.refusal(plan).empty(), "a plan leaving the device reserve fits");
-  --budget.dedicated_mb;
-  expect(!budget.refusal(plan).empty(), "one MiB below the dedicated reserve refuses despite free host RAM");
-  ++budget.dedicated_mb;
-  budget.commit_mb = 100;
-  expect(!budget.refusal(plan).empty() && budget.available_mb() == 100, "commit headroom limits load and watchdog");
-  budget.commit_mb = 100*1024;
-  budget.host_mb = -1;
-  expect(!budget.refusal(plan).empty() && budget.available_mb() == -1, "an unreadable host counter refuses admission");
+  // DXGI's 98,128 MiB of a 96 GiB carve-out with 100 MiB in use, and the largest plan it admits: 256 MiB of use charged.
+  const long total = 98128;
+  const size_t plan = size_t(total - 256 - 12288) << 20;
+  const StageMemory box{10240, total - 100, 98128 - 256 - 12288 + 10240, true, total};
+  expect(box.refusal(plan).empty(), "windows box: a plan at every limit loads");
+  const auto refused = [](StageMemory m, size_t planned, const std::string& reason, const std::string& what) {
+    const std::string why = m.refusal(planned);
+    expect(why.rfind(reason, 0) == 0, "windows box: " + what + " refuses: " + why);
+  };
+  const auto with = [&](long StageMemory::*field, long mb) {
+    StageMemory m = box;
+    m.*field = mb;
+    return m;
+  };
+
+  refused(with(&StageMemory::host_mb, 10239), plan, "host memory: 10239 MiB", "host memory one MiB under 10 GiB");
+  refused(with(&StageMemory::commit_mb, box.commit_mb - 1), plan, "system commit: ", "commit one MiB under 10 GiB");
+  refused(with(&StageMemory::dedicated_mb, total - 257), plan, "dedicated GPU memory: the stage plans",
+          "dedicated memory one MiB under the 12 GiB reserve");
+  StageMemory roomy = box;
+  roomy.commit_mb = 1 << 20;
+  refused(roomy, plan + 1, "dedicated GPU memory: the stage plans", "a plan one byte over the 256 MiB charged for other use");
+  expect(roomy.refusal(plan + 1).find("short by 1 MiB") != std::string::npos, "windows box: the refusal says the shortfall");
+
+  // A smaller carve-out refuses whatever the plan.
+  const size_t small = size_t(1) << 30;
+  expect(StageMemory{20480, 98048, 40960, true, 98048}.refusal(small).empty(), "windows box: 96 GiB less 256 MiB is the carve-out");
+  refused({20480, 98047, 40960, true, 98047}, small, "dedicated GPU memory: the adapter has 98047 MiB", "one MiB less than that");
+  refused({20480, 65360, 40960, true, 65360}, small, "dedicated GPU memory: the adapter has 65360 MiB", "a 64 GiB carve-out");
+
+  refused(with(&StageMemory::host_mb, -1), plan, "cannot read available host memory", "an unreadable host counter");
+  refused(with(&StageMemory::commit_mb, -1), plan, "cannot read available system commit", "an unreadable commit counter");
+  for (auto field : {&StageMemory::dedicated_mb, &StageMemory::dedicated_total_mb})
+    refused(with(field, -1), plan, "cannot read the GPU's dedicated memory", "an unreadable dedicated counter");
+  refused(roomy, ~size_t(0), "dedicated GPU memory: the stage plans", "a plan in size_t's last MiB");
+
+  expect(with(&StageMemory::commit_mb, 100).available_mb() == 100 && with(&StageMemory::host_mb, -1).available_mb() == -1,
+         "windows box: the watchdog reads the scarcest of the three");
+  expect(StageMemory{10240 + 64}.refusal(size_t(64) << 20).empty() &&
+             StageMemory{10240 + 63}.refusal(size_t(64) << 20) == refuse_load(10240 + 63, size_t(64) << 20),
+         "elsewhere host memory alone decides, with the same words");
 }
 
 // One process with both stages: the reference's tokens, whatever the chunking.

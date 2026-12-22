@@ -46,26 +46,69 @@ inline std::string refuse_load(long avail_mb, size_t planned, long reserve_mb = 
   return o.str();
 }
 
-// A dedicated Windows adapter has three independent limits. Device free is the
-// adapter-wide dedicated counter; shared system memory cannot stand in for it.
+// The Windows pair's limits. DXGI's DedicatedVideoMemory is a little less than the carve-out the firmware sets: 65,360 MiB
+// of a 64 GiB one, 95.8 GiB of a 96 GiB one. kCarveOutShortMb admits that shortfall and no smaller carve-out.
+inline constexpr long kCarveOutMb = 98304;
+inline constexpr long kCarveOutShortMb = 256;
+inline constexpr long kDedicatedReserveMb = 12288;
+// What other processes are taken to hold in the dedicated segment when the counter shows less.
+inline constexpr long kAdapterUseMb = 256;
+
+// What a stage's box has, in MiB, read before the weights load; -1 is unreadable. `dedicated` is a Windows box, whose
+// stage lives in the adapter's dedicated segment: the segment, host memory and system commit are three limits, none of
+// which stands in for another. An allocation past the segment spills into shared memory without an error, so the plan
+// must fit the segment beforehand. Elsewhere host memory alone decides.
 struct StageMemory {
   long host_mb;
-  long dedicated_mb = -1;
+  long dedicated_mb = -1;  // the segment less what every process holds in it
   long commit_mb = -1;
   bool dedicated = false;
+  long dedicated_total_mb = -1;
+
+  // Why a stage that plans `planned` bytes must not load on this box; empty when it may.
   std::string refusal(size_t planned) const {
     if (!dedicated) return refuse_load(host_mb, planned);
-    if (host_mb < kStartReserveMb) return "host physical memory is below the stage reserve";
-    if (dedicated_mb < 0) return "cannot read dedicated device memory";
-    if (commit_mb < 0) return "cannot read system commit headroom";
-    if (const auto why = refuse_load(dedicated_mb, planned, 12288); !why.empty())
-      return "dedicated device memory: " + why;
-    if (const auto why = refuse_load(commit_mb, planned); !why.empty())
-      return "system commit headroom: " + why;
+    if (dedicated_total_mb < 0 || dedicated_mb < 0)
+      return "cannot read the GPU's dedicated memory and its use; the stage does not load without them";
+    if (host_mb < 0) return "cannot read available host memory; the stage does not load without it";
+    if (commit_mb < 0) return "cannot read available system commit; the stage does not load without it";
+    std::ostringstream o;
+    if (dedicated_total_mb < kCarveOutMb - kCarveOutShortMb) {
+      o << "dedicated GPU memory: the adapter has " << dedicated_total_mb << " MiB and the stage needs a carve-out of "
+        << kCarveOutMb << " MiB. Set the GPU memory to 96 GB in the firmware or the driver's settings.";
+      return o.str();
+    }
+    const long free_mb = std::min(dedicated_mb, dedicated_total_mb - kAdapterUseMb);
+    if (const int64_t lack = short_by(free_mb, planned, kDedicatedReserveMb); lack > 0) {
+      o << "dedicated GPU memory: the stage plans " << whole_mb(planned) << " MiB and must leave " << kDedicatedReserveMb
+        << " MiB free, but only " << free_mb << " of " << dedicated_total_mb << " MiB is free: short by " << lack
+        << " MiB, which would spill into shared memory. Close what else uses the GPU, or move the cut.";
+      return o.str();
+    }
+    // The stage's weights are not host memory here, but Windows and the load's staging need this much of it.
+    if (host_mb < kStartReserveMb) {
+      o << "host memory: " << host_mb << " MiB is available and the stage needs " << kStartReserveMb << " MiB: short by "
+        << kStartReserveMb - host_mb << " MiB. Close other programs.";
+      return o.str();
+    }
+    // Windows charges dedicated allocations to the system commit as well.
+    if (const int64_t lack = short_by(commit_mb, planned, kStartReserveMb); lack > 0) {
+      o << "system commit: the stage plans " << whole_mb(planned) << " MiB and must leave " << kStartReserveMb
+        << " MiB, but only " << commit_mb << " MiB is available: short by " << lack
+        << " MiB. Enlarge the page file by at least that much.";
+      return o.str();
+    }
     return {};
   }
   long available_mb() const {
     return dedicated ? std::min({host_mb, dedicated_mb, commit_mb}) : host_mb;
+  }
+
+ private:
+  // Rounded up without adding to `bytes`, which would wrap in size_t's last MiB.
+  static int64_t whole_mb(size_t bytes) { return int64_t(bytes >> 20) + ((bytes & ((size_t(1) << 20) - 1)) != 0); }
+  static int64_t short_by(long avail_mb, size_t planned, long reserve_mb) {
+    return whole_mb(planned) + reserve_mb - avail_mb;
   }
 };
 
