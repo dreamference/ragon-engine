@@ -1,5 +1,7 @@
 #include "advisor/reuse.hpp"
 
+#include <cstdio>
+#include <exception>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -147,6 +149,22 @@ std::string PrefixReuse::check_offer(const std::vector<uint8_t>& payload, uint64
     return "OPEN step " + std::to_string(step) + " is not the largest point named";
   }
   return "";
+}
+
+uint32_t PrefixReuse::resume(uint32_t session, const std::vector<uint32_t>& prompt, const std::vector<uint32_t>& points) {
+  for (uint32_t at : points) {
+    try {
+      if (restore(session, prompt, at)) return at;
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "context reuse: restoring %u positions failed (%s): the prompt is read from its start\n", at,
+                   e.what());
+      // The session may hold a part of the copy at position 0: only a new one is empty.
+      stage_.close(session);
+      stage_.open(session);
+      return 0;
+    }
+  }
+  return 0;
 }
 
 bool PrefixReuse::restore(uint32_t session, const std::vector<uint32_t>& prompt, uint32_t at) {
