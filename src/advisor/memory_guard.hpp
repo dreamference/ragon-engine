@@ -24,6 +24,7 @@
 #include <sys/sysctl.h>
 #endif
 
+#include "core/mac_memory.hpp"
 #include "core/meminfo.hpp"
 
 namespace ragon::advisor {
@@ -129,18 +130,9 @@ inline constexpr long kMacHeadroomMb = 16 * 1024;
 inline constexpr uint64_t kMacWiredCeiling = uint64_t{48} << 30;
 
 // Pressure and available memory are independent on Darwin. Only a normal pressure level
-// (1) is admissible, even if the kernel still reports enough available bytes.
-template <typename Read>
-long mac_stage_available_mb(Read read) {
-  int pressure = 0;
-  if (!read("kern.memorystatus_vm_pressure_level", pressure) || pressure != 1) return -1;
-  int percent = -1;
-  uint64_t memsize = 0;
-  if (!read("kern.memorystatus_level", percent) || !read("hw.memsize", memsize)) return -1;
-  if (percent < 0 || percent > 100 || !memsize) return -1;
-  // Retain the remainder: dividing first would lose a MiB at exactly 16 GiB free.
-  const auto available = (memsize / 100) * percent + (memsize % 100) * percent / 100;
-  return static_cast<long>(available >> 20);
+// (1) is admissible, even if the counters still show enough memory.
+inline long mac_stage_available_mb(int pressure, const MacMemory& memory) {
+  return pressure == 1 ? mac_available_mb(memory) : -1;
 }
 
 // The admission and watchdog rule of a stage: the Mac chain's, or the limits of the box itself (StageMemory).
@@ -179,10 +171,10 @@ inline StageMemoryPolicy darwin_stage_memory(const char* advisor_mac_chain, Stag
 inline StageMemoryPolicy stage_memory_policy() {
 #ifdef __APPLE__
   auto policy = darwin_stage_memory(std::getenv("RAGON_ADVISOR_MAC_CHAIN"), [] {
-    return mac_stage_available_mb([](const char* name, auto& value) {
-      size_t size = sizeof value;
-      return sysctlbyname(name, &value, &size, nullptr, 0) == 0 && size == sizeof value;
-    });
+    int pressure = 0;
+    size_t size = sizeof pressure;
+    if (sysctlbyname("kern.memorystatus_vm_pressure_level", &pressure, &size, nullptr, 0) != 0) return -1L;
+    return mac_stage_available_mb(pressure, read_mac_memory());
   });
   if (policy.mac_chain) return policy;
 #endif

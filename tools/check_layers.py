@@ -48,6 +48,7 @@ LAYERS: dict[str, tuple[str, ...]] = {
         "src/core/speculate.cpp", "src/core/walk.hpp",
         "src/core/constraint.hpp", "src/core/draft_guard.hpp", "src/core/session_slots.hpp",
         "src/core/meminfo.hpp",  # Host memory input to both node and advisor admission.
+        "src/core/mac_memory.hpp",  # The same for a Mac.
         "src/core/kv_pool.hpp", "src/core/kv_pool.cpp", "src/core/prefix_kv.hpp", "src/core/prefix_kv.cpp",
         # The scheduler's policies live beside the server but decide scheduling and memory.
         "src/serve/admission.hpp", "src/serve/floor.hpp", "src/serve/kv_policy.hpp", "src/serve/pairing.hpp",
