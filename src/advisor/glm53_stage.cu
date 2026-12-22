@@ -26,7 +26,7 @@ T* device(size_t count, const char* what) {
 }  // namespace
 
 Glm53StageModel::Glm53StageModel(const std::string& dir, int first, int last, int max_chunk, int max_context, int index,
-                                 const std::vector<std::string>& local_shards)
+                                 const std::vector<std::string>& local_shards, bool blocked_linear)
     : max_context_(max_context) {
   const Glm53Config cfg = Glm53Config::from_file(dir + "/config.json");
   if (first < 0 || last < first || last >= cfg.layers) {
@@ -41,7 +41,7 @@ Glm53StageModel::Glm53StageModel(const std::string& dir, int first, int last, in
   head_ = last == cfg.layers - 1;
   const ragon::Glm53Stage st{index < 0 ? int(!embed_) : index, first, last + 1, embed_, head_};
   w_ = std::make_unique<Glm53Weights>(dir, cfg, st, local_shards);
-  m_ = std::make_unique<Glm53Model>(*w_, max_chunk, max_context);
+  m_ = std::make_unique<Glm53Model>(*w_, max_chunk, max_context, blocked_linear);
   row_bytes_ = uint32_t(cfg.hc_mult) * cfg.hidden * 2;
   max_rows_ = uint32_t(max_chunk);
   vocab_ = cfg.vocab;
