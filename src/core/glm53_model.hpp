@@ -9,6 +9,7 @@
 
 #include "backend/device.hpp"
 #include "core/glm53/dsa.cuh"
+#include "core/glm53/linear_blocked.cuh"
 #include "core/glm53_weights.hpp"
 
 namespace ragon {
@@ -36,8 +37,10 @@ struct Glm53Taps {
 
 class Glm53Model {
  public:
-  // `max_chunk`: the most tokens one forward() takes (prefill chunk); `max_context`: a session's token limit.
-  Glm53Model(const Glm53Weights& w, int max_chunk, int max_context, bool blocked_linear = false);
+  // `max_chunk`: the most tokens one forward() takes (prefill chunk); `max_context`: a session's token limit;
+  // `most`: the widest-reaching kernel this model's projections use.
+  Glm53Model(const Glm53Weights& w, int max_chunk, int max_context,
+             kernels::glm53::Projection most = kernels::glm53::Projection::kRow);
   ~Glm53Model();
   Glm53Model(const Glm53Model&) = delete;
   Glm53Model& operator=(const Glm53Model&) = delete;
@@ -80,6 +83,7 @@ class Glm53Model {
   int mixer_index(int i) const;  // layer i's slot among the stage's KDA or DSA layers
   const Glm53Weights& w_;
   int max_chunk_, max_context_;
+  const kernels::glm53::Projection most_;
   size_t scratch_bytes_ = 0;
   std::vector<void*> owned_;
   float *post_ = nullptr, *comb_ = nullptr, *hc_parts_ = nullptr;

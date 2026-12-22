@@ -95,8 +95,8 @@ bool check(int M, int N, int K, std::mt19937& rng) {
 // The launch limit and the calls the stage hands over: decode, draft checks, the head and wider calls stay behind.
 static_assert(g::grid(8, 524280).col_blocks == 65535 && g::grid(8, 524281).col_blocks == 65536);
 static_assert(g::kMaxCols == 524280);
-static_assert(g::takes(512, 8192, 4096) && g::takes(512, 4096, 16384) && g::takes(g::kMinRows, 16384, 1536));
-static_assert(!g::takes(1, 8192, 4096) && !g::takes(4, 8192, 4096) && !g::takes(g::kMinRows - 1, 8192, 4096));
+static_assert(g::takes(512, 8192, 4096) && g::takes(512, 4096, 16384) && g::takes(16, 16384, 1536));
+static_assert(!g::takes(1, 8192, 4096) && !g::takes(4, 8192, 4096) && !g::takes(15, 8192, 4096));
 static_assert(!g::takes(512, 154880, 4096) && !g::takes(512, 4096, 16392) && !g::takes(512, 524281, 8));
 static_assert(!g::valid(0, 8, 8) && !g::valid(8, 0, 8) && !g::valid(8, 8, 0) && !g::valid(8, 8, 12));
 static_assert(!g::valid(8, 8, INT_MAX - 7) && !g::valid(INT_MAX, 8, 8) && !g::valid(8, INT_MAX, 8));
