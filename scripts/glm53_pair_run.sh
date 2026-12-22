@@ -4,6 +4,7 @@
 #
 #   scripts/glm53_pair_run.sh --box0 SSH0 --box1 SSH1 --addr1 ADDR --dir DIR --ckpt CKPT --out LOCAL_DIR
 #       [--cut 24] [--efforts low,high] [--port 18210] [--max-seconds S] [--only ID,...]
+#       [--weights w8|bf16]
 #       [--compare REPO --refs REFS]
 #
 # SSH0, SSH1: how this machine reaches the two boxes (ssh names). ADDR: stage 1's address as stage 0 dials it.
@@ -13,16 +14,16 @@
 # the rest with the head on box 1. Answers go to DIR/pair.jsonl on box 0 and are copied to LOCAL_DIR; a run
 # resumes where the last stopped, but only with the same binary, checkpoint, cut and budgets: stage 0 refuses a
 # pair.jsonl of another run (exit 5, nothing copied or compared; move DIR/pair.jsonl away to start over). --max-seconds bounds one block (stage 0 starts no answer after it; exit 4 while
-# answers are left). --compare REPO --refs REFS runs REPO/tests/tools/glm53_ref/compare.py per effort (exit 1: a BUG).
+# answers are left). --weights goes to both stages: 8-bit matrices (the default) or the checkpoint's BF16. --compare REPO --refs REFS runs REPO/tests/tools/glm53_ref/compare.py per effort (exit 1: a BUG).
 # Each stage needs its whole weights in memory (about 95 GB): free the boxes first.
 set -euo pipefail
 
-cut=24 efforts=low,high port=18210 max_seconds=0 only="" compare="" refs=""
+cut=24 efforts=low,high port=18210 max_seconds=0 only="" compare="" refs="" weights=w8
 while [ $# -gt 0 ]; do
   case "$1" in
     --box0) box0=$2 ;; --box1) box1=$2 ;; --addr1) addr1=$2 ;; --dir) dir=$2 ;; --ckpt) ckpt=$2 ;;
     --out) out=$2 ;; --cut) cut=$2 ;; --efforts) efforts=$2 ;; --port) port=$2 ;; --max-seconds) max_seconds=$2 ;;
-    --only) only=$2 ;; --compare) compare=$2 ;; --refs) refs=$2 ;;
+    --only) only=$2 ;; --weights) weights=$2 ;; --compare) compare=$2 ;; --refs) refs=$2 ;;
     *) echo "unknown argument $1" >&2; exit 64 ;;
   esac
   shift 2
@@ -39,7 +40,7 @@ echo "== renders against the reference's token ids"
 ssh "$box0" "cd $dir && ./ragon-glm53-pair --check-render --prompts prompts.jsonl --tokenizer tokenizer.json --efforts $efforts" | tail -n 1
 
 echo "== stage 1: layers $cut-$last on $box1"
-s1=$(ssh "$box1" "cd $dir || exit 1; setsid nohup ./ragon-glm53-pair --ckpt $ckpt --stage 1 --layers $cut-$last --listen $port \
+s1=$(ssh "$box1" "cd $dir || exit 1; setsid nohup ./ragon-glm53-pair --ckpt $ckpt --stage 1 --layers $cut-$last --listen $port --weights $weights \
   --link-key k1 --link-peers peers1 > stage1.log 2>&1 < /dev/null & echo \$!")
 stop_stage1() { ssh "$box1" "kill $s1 2>/dev/null || true"; }
 trap stop_stage1 EXIT
@@ -49,7 +50,7 @@ ssh "$box1" "head -n 1 $dir/stage1.log"
 
 rc=0
 echo "== stage 0: layers 0-$((cut - 1)) on $box0, efforts $efforts"
-ssh "$box0" "cd $dir && ./ragon-glm53-pair --ckpt $ckpt --stage 0 --layers 0-$((cut - 1)) --peer $addr1:$port \
+ssh "$box0" "cd $dir && ./ragon-glm53-pair --ckpt $ckpt --stage 0 --layers 0-$((cut - 1)) --peer $addr1:$port --weights $weights \
   --link-key k0 --link-peers peers0 --prompts prompts.jsonl --tokenizer tokenizer.json --efforts $efforts $only_arg \
   --max-seconds $max_seconds --out pair.jsonl 2>> stage0.log" || rc=$?
 ssh "$box0" "tail -n 3 $dir/stage0.log"

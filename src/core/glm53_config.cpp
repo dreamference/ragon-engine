@@ -105,6 +105,13 @@ Glm53Config Glm53Config::from_file(const std::string& path) {
   return parse(ss.str());
 }
 
+Glm53WeightFormat glm53_weight_format(const std::string& name) {
+  for (const Glm53WeightFormat f : {Glm53WeightFormat::kW8, Glm53WeightFormat::kBf16}) {
+    if (name == glm53_weight_format_name(f)) return f;
+  }
+  throw std::invalid_argument("glm53 weights: w8 or bf16, not \"" + name + "\"");
+}
+
 std::vector<Glm53Stage> glm53_stages(const Glm53Config& c, int cut) {
   if (cut <= 0 || cut >= c.layers) throw std::runtime_error("glm53 stages: cut " + std::to_string(cut) + " outside 1.." +
                                                             std::to_string(c.layers - 1));

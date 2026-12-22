@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
+#include <variant>
 
 #include "backend/runtime.hpp"
 #include "core/glm53/kda.cuh"
@@ -27,6 +29,11 @@ size_t dsa_cache_bytes(const Glm53Config& c, int ctx) {
 }
 
 k::ExpertSet expert_set(const Glm53ExpertSet& e) { return {e.blocks, e.scale2, e.a13, e.a2, e.width}; }
+
+// A layer's projection by the form its matrix is held in.
+void project(const gpu::bf16* x, int M, const Glm53Matrix& w, int N, int K, gpu::bf16* y, gpu::Stream s) {
+  std::visit([&](const auto& m) { k::linear_bf16(x, M, m, N, K, y, s); }, w);
+}
 
 }  // namespace
 
@@ -152,8 +159,8 @@ size_t Glm53Model::session_plan(const Glm53Config& c, const Glm53Stage& st, int 
 }
 
 void Glm53Model::embed(const int* tokens, int M, gpu::bf16* streams, gpu::Stream s) const {
-  if (!w_.embed().q) throw std::logic_error("glm53 model: embed() on a stage without the embedding");
-  k::embed_streams(tokens, M, w_.embed(), w_.config().hidden, streams, s);
+  if (!w_.stage().embed) throw std::logic_error("glm53 model: embed() on a stage without the embedding");
+  std::visit([&](const auto& e) { k::embed_streams(tokens, M, e, w_.config().hidden, streams, s); }, w_.embed());
 }
 
 void Glm53Model::kda(const Glm53Layer& L, int kda_i, const gpu::bf16* x, int M, Glm53Session& ses, gpu::Stream s) {
@@ -162,17 +169,17 @@ void Glm53Model::kda(const Glm53Layer& L, int kda_i, const gpu::bf16* x, int M, 
   const Glm53Kda& W = L.kda;
   gpu::bf16 *q = proj_, *kk = q + size_t(M) * C, *v = kk + size_t(M) * C, *f = v + size_t(M) * C,
             *gate = f + size_t(M) * C, *fa = gate + size_t(M) * C, *ga = fa + size_t(M) * Kd, *b = ga + size_t(M) * Kd;
-  k::linear_bf16(x, M, W.q, C, D, q, s);
-  k::linear_bf16(x, M, W.k, C, D, kk, s);
-  k::linear_bf16(x, M, W.v, C, D, v, s);
-  k::linear_bf16(x, M, W.f_a, Kd, D, fa, s);
-  k::linear_bf16(fa, M, W.f_b, C, Kd, f, s);
-  k::linear_bf16(x, M, W.g_a, Kd, D, ga, s);
-  k::linear_bf16(ga, M, W.g_b, C, Kd, gate, s);
-  k::linear_bf16(x, M, W.b, H, D, b, s);
+  project(x, M, W.q, C, D, q, s);
+  project(x, M, W.k, C, D, kk, s);
+  project(x, M, W.v, C, D, v, s);
+  project(x, M, W.f_a, Kd, D, fa, s);
+  project(fa, M, W.f_b, C, Kd, f, s);
+  project(x, M, W.g_a, Kd, D, ga, s);
+  project(ga, M, W.g_b, C, Kd, gate, s);
+  project(x, M, W.b, H, D, b, s);
   k::kda_core(q, kk, v, f, b, gate, W.q_conv, W.k_conv, W.v_conv, W.dt_bias, W.A_log, W.o_norm,
               ses.kda_state[kda_i], ses.kda_conv[kda_i], M, H, o_, s, trace_);
-  k::linear_bf16(o_, M, W.o, D, C, y_, s);
+  project(o_, M, W.o, D, C, y_, s);
 }
 
 void Glm53Model::dsa(const Glm53Layer& L, int dsa_i, const gpu::bf16* x, int M, Glm53Session& ses, gpu::Stream s) {
@@ -181,25 +188,38 @@ void Glm53Model::dsa(const Glm53Layer& L, int dsa_i, const gpu::bf16* x, int M, 
   const Glm53Dsa& W = L.dsa;
   const int D = c.hidden, Rq = c.q_lora_rank, H = c.heads, IH = c.index_heads, Id = c.index_head_dim;
   const k::DsaCache& cache = ses.dsa[dsa_i];
-  k::linear_bf16(x, M, W.q_a, Rq, D, qa_, s);
+  project(x, M, W.q_a, Rq, D, qa_, s);
   k::rmsnorm(qa_, W.q_a_norm, M, Rq, c.eps, qr_, s);
-  k::linear_bf16(qr_, M, W.q_b, H * c.qk_nope_dim, Rq, proj_, s);
-  k::linear_bf16(x, M, W.kv_a, c.kv_lora_rank, D, kv_, s);
-  k::linear_bf16(x, M, W.wk, Id, D, ik_, s);
-  k::linear_bf16(x, M, W.compress_gate, Id, D, ig_, s);
-  k::dsa_append(cache, ses.pos, M, kv_, W.kv_a_norm, ik_, W.k_norm_w, W.k_norm_b, ig_, W.ape, s);
-  k::linear_bf16(qr_, M, W.wq_b, IH * Id, Rq, qi_, s);
-  k::linear_bf16(x, M, W.weights_proj, IH, D, wi_, s);
+  project(qr_, M, W.q_b, H * c.qk_nope_dim, Rq, proj_, s);
+  project(x, M, W.kv_a, c.kv_lora_rank, D, kv_, s);
+  project(x, M, W.wk, Id, D, ik_, s);
+  project(x, M, W.compress_gate, Id, D, ig_, s);
+  std::visit(
+      [&](const auto& ape) {
+        k::dsa_append(cache, ses.pos, M, kv_, W.kv_a_norm, ik_, W.k_norm_w, W.k_norm_b, ig_, ape, s);
+      },
+      W.ape);
+  project(qr_, M, W.wq_b, IH * Id, Rq, qi_, s);
+  project(x, M, W.weights_proj, IH, D, wi_, s);
   k::dsa_select(cache, ses.pos, M, qi_, wi_, IH, select_scratch_, sel_, s);
-  k::dsa_attend(proj_, cache, sel_, W.kv_b, M, H, attend_scratch_, o_, s, trace_);
-  k::linear_bf16(o_, M, W.o, D, H * c.v_head_dim, y_, s);
+  std::visit([&](const auto& kv_b) { k::dsa_attend(proj_, cache, sel_, kv_b, M, H, attend_scratch_, o_, s, trace_); },
+             W.kv_b);
+  project(o_, M, W.o, D, H * c.v_head_dim, y_, s);
 }
 
 void Glm53Model::mlp(const Glm53Layer& L, const gpu::bf16* x, int M, gpu::Stream s) {
   const k::MoeScratch t = k::moe_scratch(moe_scratch_, max_chunk_);
   if (L.mlp == Glm53Mlp::kMoe) {
     const Glm53Experts& e = L.moe;
-    k::moe_forward(x, M, {expert_set(e.routed), e.gate, e.bias, e.shared_gu, e.shared_down}, t, m_, s);
+    std::visit(
+        [&](const auto& gate) {  // the three matrices of a stage have one form
+          using WT = std::decay_t<decltype(gate)>;
+          k::moe_forward(x, M,
+                         k::MoeWeightsOf<WT>{expert_set(e.routed), gate, e.bias, std::get<WT>(e.shared_gu),
+                                             std::get<WT>(e.shared_down)},
+                         t, m_, s);
+        },
+        e.gate);
     moe_rows_ = M;
     return;
   }
@@ -238,13 +258,18 @@ void Glm53Model::layer(int i, gpu::bf16* streams, int M, Glm53Session& ses, gpu:
   const Glm53Config& c = w_.config();
   const int D = c.hidden;
   const Glm53Layer& L = w_.layers().at(i);
-  k::mhc_pre(streams, L.attn_hc.fn, L.attn_hc.base, L.attn_hc.scale, M, D, c.eps, hc_parts_, post_, comb_, col_,
-             s);
+  const auto pre = [&](const Glm53Hc& hc) {
+    std::visit(
+        [&](const auto& fn) {
+          k::mhc_pre(streams, fn, hc.base, hc.scale, M, D, c.eps, hc_parts_, post_, comb_, col_, s);
+        },
+        hc.fn);
+  };
+  pre(L.attn_hc);
   k::rmsnorm(col_, L.input_norm, M, D, c.eps, h_, s);
   mixer_from(i, h_, M, ses, s);
   k::mhc_post(y_, post_, comb_, streams, streams, M, D, s);
-  k::mhc_pre(streams, L.ffn_hc.fn, L.ffn_hc.base, L.ffn_hc.scale, M, D, c.eps, hc_parts_, post_, comb_, col_,
-             s);
+  pre(L.ffn_hc);
   k::rmsnorm(col_, L.post_norm, M, D, c.eps, h2_, s);
   mlp(L, h2_, M, s);
   k::mhc_post(m_, post_, comb_, streams, streams, M, D, s);
@@ -260,11 +285,11 @@ void Glm53Model::forward(gpu::bf16* streams, int M, Glm53Session& ses, gpu::Stre
 }
 
 void Glm53Model::head(const gpu::bf16* streams, int M, float* logits, gpu::Stream s) {
-  if (!w_.lm_head().q) throw std::logic_error("glm53 model: head() on a stage without the head");
+  if (!w_.stage().head) throw std::logic_error("glm53 model: head() on a stage without the head");
   const Glm53Config& c = w_.config();
   k::stream_mean(streams, M, c.hidden, col_, s);
   k::rmsnorm(col_, w_.norm(), M, c.hidden, c.eps, h_, s);
-  k::linear_bf16_f32out(h_, M, w_.lm_head(), c.vocab, c.hidden, logits, s);
+  std::visit([&](const auto& h) { k::linear_bf16_f32out(h_, M, h, c.vocab, c.hidden, logits, s); }, w_.lm_head());
 }
 
 }  // namespace ragon

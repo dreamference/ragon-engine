@@ -4,8 +4,8 @@
 //
 // The identity is what decides the tokens: the binary (sha256 of the executable: a rebuild after a fix changes it),
 // the checkpoint (its revision file and a digest of its configs, index and weight file sizes), the cut and layer
-// count, the stop set and the prefill chunk. Per answer: max_new and the sha256 of the prompt's token ids (the chat
-// template's render, build_prompts.py's ids_sha256). A rerun after a fix, a new cut, another checkpoint or another
+// count, how the BF16 matrices are held, the stop set and the prefill chunk. Per answer: max_new and the sha256 of the
+// prompt's token ids (the chat template's render, build_prompts.py's ids_sha256). A rerun after a fix, a new cut, another checkpoint or another
 // --max-new is refused instead of keeping the old answers, which rung f would otherwise judge.
 #pragma once
 
@@ -19,6 +19,8 @@
 #include <vector>
 
 #include <nlohmann/json.hpp>
+
+#include "core/glm53_config.hpp"
 
 namespace ragon::advisor {
 
@@ -56,6 +58,23 @@ std::vector<std::string> render_mismatches(const std::vector<PairJob>& jobs);
 // 64 over config.json, generation_config.json, model.safetensors.index.json and every *.safetensors file's name and
 // size}. Cheap (no weight is read) and equal on two boxes that hold the same download.
 nlohmann::ordered_json checkpoint_identity(const std::string& dir);
+
+// What both stages of a pair must agree on besides the binary, one value each from the same option on both boxes.
+struct PairSettings {
+  nlohmann::ordered_json ckpt;  // checkpoint_identity
+  int cut = 0, layers = 0;      // stage 1's first layer; the model's layer count
+  Glm53WeightFormat weights = Glm53WeightFormat::kW8;
+  uint32_t chunk = 0;           // the prefill chunk
+  size_t reuse_bytes = 0;       // context reuse's budget, 0 without it
+};
+
+// HELLO's manifest: the link refuses a peer whose manifest differs, so a pair with mixed settings never starts. The
+// weights are always named. With reuse (it changes the OPEN's exchange, pair.hpp) its stride is too, and the chunk: a
+// stored point is only right for runs with its chunk history. The budget may differ.
+std::string link_manifest(const PairSettings& s);
+
+// The run identity's settings: every key a resumed --out must match (the tool adds its stop set and force file).
+nlohmann::ordered_json run_identity(const PairSettings& s, const std::string& build_sha256);
 
 // A line of an earlier --out that the current run refuses to resume from.
 struct RunMismatch : std::runtime_error {

@@ -108,8 +108,10 @@ so two stages compute exactly what one process with every layer computes: the to
 process (`--layers 0-L`, no `--peer`) is the comparison, token for token and digest for digest. Stage 1 answers a
 chunk that does not start at the conversation's position with `ERROR` and drops that conversation; a lost link fails
 the answer on stage 0 with `advisor_peer_lost` and the next prompt goes out when the dialer is connected again.
-`HELLO`'s build names the binary's sha256 and its manifest the checkpoint (revision and digest) and the cut, so
-stages of different builds or splits never pair. Stage 1 holds at most four conversations per connection (each holds
+`HELLO`'s build names the binary's sha256 and its manifest the checkpoint (revision and digest), the cut and how the
+stage holds the checkpoint's BF16 matrices, so stages of different builds, splits or weights never pair. `--weights`
+sets the last, `w8` (the default: 8 bits a weight, the Windows pair's packing) or `bf16` (as the checkpoint stores
+them), the same on both stages: the two give different answers, so the run identity below names it too. Stage 1 holds at most four conversations per connection (each holds
 its cache); one more `OPEN` is answered by `ERROR` `oom`. A logit row with a non-finite value fails the answer
 instead of picking. Every answer line names its run (the binary, checkpoint, cut, stop set, chunk, max_new and the
 prompt ids' sha256); a run resumes only into an `--out` of the same run and a prompt whose render differs from the
