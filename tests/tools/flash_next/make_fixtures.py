@@ -143,6 +143,13 @@ def tiny(out):
     x[2, :32] = torch.arange(32) + 224.0  # steps of 16 between 128 and 256, 32 above: ties go to even
     x[3, :32] = torch.arange(32) * 2.0**-10  # just above 448: the shared exponent goes up, and the smallest step with it
     x[3, 0] = 480.0
+    # Small shared scales (down to 2^-134, itself no normal float) with values that are normal floats, and zeros' signs.
+    sign = torch.tensor([1.0, -1.0]).repeat(16)
+    small = [torch.full((32,), 2.0**-110), sign * torch.linspace(1, 1.99, 32) * 2.0**-109,
+             sign * 1.3 * torch.exp2(-109.0 - torch.arange(32) // 2), sign * torch.linspace(1, 1.99, 32) * 2.0**-117,
+             sign * 2.0**-126, sign * torch.linspace(1, 1.99, 32) * 2.0**-126,
+             sign * 0.0, torch.cat([torch.ones(1), sign[1:] * 2.0**-30])]
+    x = torch.cat([x, torch.cat(small).view(4, 64)])
     f |= {"round.x": x, "round.y": round_mxfp8(x)}
     tokens = torch.randint(0, 248320, (40,), generator=g)
     tokens[[9, 20, 21, 33]] = 248044  # end-of-text: no n-gram reaches back over it
