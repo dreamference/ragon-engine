@@ -278,28 +278,42 @@ struct ChainStage {
 
 struct Chain {
   std::vector<std::unique_ptr<ChainStage>> nodes;
-  Chain(uint32_t count, uint32_t refuse_at = 0, Ms final_delay = {}) : nodes(count) {
-    std::vector<OwnKey> keys(count);
+  std::vector<OwnKey> keys;
+  std::vector<uint16_t> ports;  // each stage's listening port, kept over a restart
+  uint32_t count, refuse_at;
+  Ms final_delay;
+  Chain(uint32_t count, uint32_t refuse_at = 0, Ms final_delay = {})
+      : nodes(count), keys(count), ports(count), count(count), refuse_at(refuse_at), final_delay(final_delay) {
     for (auto& k : keys) k = key();
-    for (uint32_t n = count; n-- > 0;) {
-      auto& node = nodes[n] = std::make_unique<ChainStage>(n, count, n + 1 == count ? final_delay : Ms(0));
-      if (n + 1 < count) {
-        auto cfg = config(n, false, keys[n], keys[n+1], nodes[n+1]->incoming->port());
-        cfg.me.stages = count;
-        if (final_delay.count()) cfg.max_message = cfg.window = 3 * kModel.row_bytes;
-        node->outgoing = std::make_unique<Link>(cfg);
-        if (!node->outgoing->wait_up(Ms(3000))) throw std::runtime_error("test stage did not connect");
-      }
-      if (n > 0) {
-        auto cfg = config(n, true, keys[n], keys[n-1], 0);
-        cfg.me.stages = count;
-        if (final_delay.count()) cfg.max_message = cfg.window = 3 * kModel.row_bytes;
-        node->incoming = std::make_unique<Link>(cfg);
-        node->server = std::make_unique<StageServer>(node->model, *node->incoming, n == refuse_at ? 0 : 1,
-                                                     nullptr, node->outgoing.get());
-        node->thread = std::thread([server = node->server.get()] { server->run(); });
-      }
+    for (uint32_t n = count; n-- > 0;) start(n);
+  }
+  // As the pair tool starts a stage: the next stage first, then the listener for the previous one.
+  void start(uint32_t n) {
+    auto& node = nodes[n] = std::make_unique<ChainStage>(n, count, n + 1 == count ? final_delay : Ms(0));
+    if (n + 1 < count) {
+      auto cfg = config(n, false, keys[n], keys[n+1], ports[n+1]);
+      cfg.me.stages = count;
+      if (final_delay.count()) cfg.max_message = cfg.window = 3 * kModel.row_bytes;
+      node->outgoing = std::make_unique<Link>(cfg);
+      if (!node->outgoing->wait_up(Ms(3000))) throw std::runtime_error("test stage did not connect");
     }
+    if (n > 0) {
+      auto cfg = config(n, true, keys[n], keys[n-1], ports[n]);
+      cfg.me.stages = count;
+      if (final_delay.count()) cfg.max_message = cfg.window = 3 * kModel.row_bytes;
+      node->incoming = std::make_unique<Link>(cfg);
+      ports[n] = node->incoming->port();
+      node->server = std::make_unique<StageServer>(node->model, *node->incoming, n == refuse_at ? 0 : 1,
+                                                   nullptr, node->outgoing.get());
+      node->thread = std::thread([server = node->server.get()] { server->run(); });
+    }
+  }
+
+  // Killed, not stopped: its links go first, so no CANCEL or ERROR of its own reaches a neighbour.
+  void kill(uint32_t n) {
+    if (nodes[n]->incoming) nodes[n]->incoming->stop();
+    if (nodes[n]->outgoing) nodes[n]->outgoing->stop();
+    nodes[n].reset();
   }
 
   Answer generate(const std::vector<uint32_t>& p, uint32_t tokens) {
@@ -364,6 +378,141 @@ void test_chain_loss() {
            std::chrono::steady_clock::now() - start < Ms(2500),
            std::to_string(count) + " stages: active receiver loss reaches the driver before its deadline");
     expect(chain.released(), "loss frees surviving stages");
+  }
+}
+
+// The middle stage of three between two bare links: stage 0 and stage 2 are this test, so every frame that crosses
+// the middle is seen on both sides. Nothing else joins the ends.
+void test_chain_relay() {
+  const OwnKey k0 = key(), k1 = key(), k2 = key();
+  auto cfg = [](uint32_t stage, bool listen, const OwnKey& own, const OwnKey& peer, uint16_t port) {
+    auto c = config(stage, listen, own, peer, port);
+    c.me.stages = 3;
+    return c;
+  };
+  Link last(cfg(2, true, k2, k1, 0));
+  ChainStage middle(1, 3, Ms(0));
+  middle.outgoing = std::make_unique<Link>(cfg(1, false, k1, k2, last.port()));
+  if (!middle.outgoing->wait_up(Ms(3000))) throw std::runtime_error("relay fixture: the middle did not connect");
+  middle.incoming = std::make_unique<Link>(cfg(1, true, k1, k0, 0));
+  middle.server = std::make_unique<StageServer>(middle.model, *middle.incoming, 4, nullptr, middle.outgoing.get());
+  middle.thread = std::thread([&] { middle.server->run(); });
+  Link first(cfg(0, false, k0, k1, middle.incoming->port()));
+  if (!first.wait_up(Ms(3000)) || !last.wait_up(Ms(3000))) throw std::runtime_error("relay fixture did not connect");
+
+  auto take = [](Link& l, Message* m, Ms wait = Ms(2000)) {
+    const auto end = std::chrono::steady_clock::now() + wait;
+    for (Event e; l.next(&e, std::max(Ms(0), std::chrono::duration_cast<Ms>(end - std::chrono::steady_clock::now())));)
+      if (e.type == Event::Type::kMessage) {
+        *m = std::move(e.msg);
+        return true;
+      }
+    return false;
+  };
+  auto header = [](Kind kind, uint32_t session, uint64_t step = 0, uint32_t rows = 0, uint32_t flags = 0) {
+    Header h;
+    h.kind = kind;
+    h.session = session;
+    h.step = step;
+    h.rows = rows;
+    h.flags = flags;
+    return h;
+  };
+  const auto put = [](Link& l, const Header& h, std::vector<uint8_t> payload = {}) {
+    return l.send(l.epoch(), h, std::move(payload), Ms(1000)) == Code::kNone;
+  };
+  // A reply sent by stage 2 arrives at stage 0 unchanged but for the session number of the hop.
+  auto relayed = [&](const Header& reply, const std::vector<uint8_t>& payload, uint32_t session) {
+    Message m;
+    return put(last, reply, payload) && take(first, &m) && m.h.kind == reply.kind && m.h.session == session &&
+           m.h.step == reply.step && m.h.rows == reply.rows && m.h.flags == reply.flags && m.payload == payload;
+  };
+  auto open = [&](uint32_t session, Message* m) {
+    const std::string json = "{\"prompt_tokens\":2}";
+    return put(first, header(Kind::Open, session, 0, 0, flag::kResume), {json.begin(), json.end()}) &&
+           take(last, m) && m->h.kind == Kind::Open && m->h.flags == flag::kResume &&
+           m->payload == std::vector<uint8_t>(json.begin(), json.end());
+  };
+
+  Message m;
+  const uint32_t up = 77;  // the hops number their sessions apart
+  const bool opened = open(up, &m) && m.h.session != up;
+  expect(opened, "relay: OPEN goes down under the hop's own session");
+  if (!opened) return;
+  const uint32_t down = m.h.session;
+  expect(relayed(header(Kind::Ack, down), {}, up), "relay: the admission ACK returns 2 to 1 to 0");
+  const std::vector<uint8_t> row(kModel.row_bytes);
+  expect(put(first, header(Kind::Rows, up, 0, 1), row) && take(last, &m) && m.h.kind == Kind::Rows &&
+         m.h.session == down && m.h.step == 0 && m.h.rows == 1 && m.h.flags == 0 && m.payload.size() == row.size(),
+         "relay: ROWS go down after the middle layers");
+  expect(relayed(header(Kind::Ack, down, 0), {}, up), "relay: a chunk's ACK returns 2 to 1 to 0");
+  expect(put(first, header(Kind::Rows, up, 1, 1, flag::kFinal), row) && take(last, &m) &&
+         m.h.session == down && m.h.step == 1 && m.h.flags == flag::kFinal, "relay: FINAL reaches the last stage");
+  expect(relayed(header(Kind::Token, down, 1, 1), encode_picks({{42, 0.5f, 0x1234567890abcdefull}}), up),
+         "relay: the terminal TOKEN and its pick return 2 to 1 to 0");
+  expect(put(first, header(Kind::Close, up)) && take(last, &m) && m.h.kind == Kind::Close && m.h.session == down,
+         "relay: CLOSE goes down");
+  expect(put(last, header(Kind::Token, down, 1, 1), encode_picks({{1, 0.f, 0}})) && !take(first, &m, Ms(200)),
+         "relay: a reply to a closed conversation stops at the middle");
+
+  std::vector<uint8_t> error(4);
+  const uint32_t code = uint32_t(Code::kContextLimit);
+  std::memcpy(error.data(), &code, 4);
+  for (char c : std::string("stage 2: full")) error.push_back(uint8_t(c));
+  expect(open(up + 1, &m) && relayed(header(Kind::Error, m.h.session), error, up + 1),
+         "relay: the last stage's ERROR returns with its code and reason");
+  expect(take(last, &m) && m.h.kind == Kind::Cancel, "relay: the failed conversation is cancelled below");
+  expect(open(up + 2, &m) && put(first, header(Kind::Cancel, up + 2)), "relay: a third conversation opens");
+  const uint32_t cancelled = m.h.session;
+  expect(take(last, &m) && m.h.kind == Kind::Cancel && m.h.session == cancelled, "relay: CANCEL goes down");
+  // CLOSE only goes down (ROWS from below already fail the link's own check and end the connection).
+  uint32_t refused = 0;
+  expect(open(up + 3, &m) && put(last, header(Kind::Close, m.h.session)) && take(first, &m) &&
+         m.h.kind == Kind::Error && m.h.session == up + 3 && m.payload.size() >= 4 &&
+         (std::memcpy(&refused, m.payload.data(), 4), Code(refused) == Code::kProtocol),
+         "relay: a frame from below that is no reply is refused, not relayed");
+  const auto end = std::chrono::steady_clock::now() + Ms(1500);
+  while (middle.model.open_count() && std::chrono::steady_clock::now() < end) std::this_thread::sleep_for(Ms(5));
+  expect(middle.model.open_count() == 0, "relay: the middle stage holds nothing afterwards");
+}
+
+// The middle of three stages is lost in the prompt and in the answer: both ends free the conversation, an answer
+// meanwhile fails at once, and the stage that comes back on its port serves the next one.
+void test_chain_restart() {
+  Chain chain(3);
+  const auto prompt = prompt_of(7, 5);
+  const auto expected = standin::reference({kModel.row_bytes, 3, kModel.vocab}, prompt, 12);
+  const auto answers = [&](const std::string& what) {
+    const auto a = chain.generate(prompt, 12);
+    expect(a.end == Answer::End::kMaxNew && a.tokens == expected, what + (a.why.empty() ? "" : " (" + a.why + ")"));
+  };
+  answers("restart: the chain answers before the loss");
+  const Link* const upper = chain.nodes[0]->outgoing.get();
+  for (const bool decoding : {false, true}) {
+    const std::string when = decoding ? "restart, decode: " : "restart, prefill: ";
+    const uint64_t at = chain.nodes[0]->model.rows_run() + (decoding ? prompt.size() + 2 : 3);
+    chain.nodes[0]->model.before_tokens = [&] {
+      if (chain.nodes[1] && chain.nodes[0]->model.rows_run() >= at) chain.kill(1);
+    };
+    const auto start = std::chrono::steady_clock::now();
+    const auto lost = chain.generate(prompt, 12);
+    expect(lost.end == Answer::End::kFailed && lost.code == Code::kPeerLost && !chain.nodes[1] &&
+           lost.tokens.size() == (decoding ? 3u : 0u) && std::chrono::steady_clock::now() - start < Ms(2500),
+           when + "the loss ends the answer before its deadline (" + std::to_string(lost.tokens.size()) + " tokens, " +
+               code_name(lost.code) + ")");
+    expect(chain.released(), when + "stages 0 and 2 free the conversation while the middle is away");
+    const auto down = std::chrono::steady_clock::now();
+    const auto away = chain.generate(prompt, 12);
+    expect(away.end == Answer::End::kFailed && away.code == Code::kPeerLost && away.tokens.empty() &&
+           std::chrono::steady_clock::now() - down < Ms(500), when + "an answer meanwhile fails at once");
+    chain.nodes[0]->model.before_tokens = {};
+    chain.start(1);
+    // The returned stage's own end first: stage 0 may have redialled the old listener as it went away.
+    expect(chain.nodes[1]->incoming->wait_up(Ms(3000)) && chain.nodes[0]->outgoing->wait_up(Ms(3000)) &&
+           chain.nodes[0]->outgoing.get() == upper,
+           when + "stage 0's link comes back by itself");
+    answers(when + "the next answer equals the reference");
+    expect(chain.released(), when + "every stage is free again");
   }
 }
 
@@ -638,7 +787,8 @@ void test_kill() {
   const Answer down = d.generate(prompt_of(6, 4), gen(5));
   expect(down.end == Answer::End::kFailed && down.code == Code::kPeerLost, "kill: while down, an answer fails at once");
   s1 = std::make_unique<Stage1>(k1, k0, port, 4);
-  expect(l0.wait_up(Ms(5000)), "kill: the link comes back by itself");
+  // The new stage's end first: stage 0 may have redialled the old listener as it went away.
+  expect(s1->link->wait_up(Ms(5000)) && l0.wait_up(Ms(5000)), "kill: the link comes back by itself");
   const auto p = prompt_of(6, 4);
   const Answer b = d.generate(p, gen(25));
   expect(b.end == Answer::End::kMaxNew && b.tokens == standin::reference(kModel, p, 25),
@@ -985,7 +1135,8 @@ void test_reuse_restart() {
   r.s1.reset();
   r.s1 = std::make_unique<Stage1>(r.k1, r.k0, r.port, kReuseChunk, false, std::chrono::microseconds{}, 1 << 20,
                                   kReuseStride);
-  expect(r.l0->wait_up(Ms(5000)), "reuse restart: the link comes back to the new stage 1");
+  expect(r.s1->link->wait_up(Ms(5000)) && r.l0->wait_up(Ms(5000)),
+         "reuse restart: the link comes back to the new stage 1");
   r.run(b, 0, "reuse restart: stage 1 restarted, stage 0 holds a: resumes from 0");
   r.run(spliced(b, 39, 44, 33), 32, "reuse restart: both hold b again");
   r.pair.reset();
@@ -1489,7 +1640,8 @@ int main(int argc, char** argv) {
     const char* name;
     void (*fn)();
   } cases[] = {{"chain-order", test_chain_order}, {"chain-refuse", test_chain_refuse},
-               {"chain-loss", test_chain_loss}, {"chain-backpressure", test_chain_backpressure}, {"dedicated-admission", test_dedicated_admission},
+               {"chain-loss", test_chain_loss}, {"chain-relay", test_chain_relay}, {"chain-restart", test_chain_restart},
+               {"chain-backpressure", test_chain_backpressure}, {"dedicated-admission", test_dedicated_admission},
                {"payload", test_picks_payload}, {"single", test_single},   {"pair", test_pair},
                {"wrong", test_wrong},           {"kill", test_kill},       {"pick", test_pick},
                {"run", test_run_record},        {"cap", test_session_cap}, {"release", test_release},

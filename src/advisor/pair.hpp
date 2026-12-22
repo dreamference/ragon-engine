@@ -3,9 +3,9 @@
 // (GLM-5.3-Flash: advisor/glm53_stage.hpp; tests/pair_tests.cpp: integer arithmetic), so the loop and the stage
 // server are tested without weights or a GPU.
 //
-// Two stages for now (design note section 4): stage 0 holds the embedding, its layers and the loop; stage 1 holds
-// the remaining layers and the head and answers each finished chunk with the pick of its last row. The wire format
-// is the link's (N stages); a middle stage that forwards rows is the step after the pair.
+// Stage 0 holds the embedding, its layers and the loop; the last stage holds the head and answers each finished chunk
+// with the pick of its last row. A middle stage runs its layers, forwards the rows and relays the answers back over
+// the same connections, so the last stage needs no link to stage 0.
 #pragma once
 
 #include <atomic>
