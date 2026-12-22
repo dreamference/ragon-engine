@@ -12,8 +12,8 @@ import unittest
 from contextlib import ExitStack
 from pathlib import Path
 
-BINARY, KEYGEN = sys.argv[1:3]
-del sys.argv[1:3]
+BINARY, KEYGEN, WINDOWS_BINARY = sys.argv[1:4]
+del sys.argv[1:4]
 
 
 class StageCli(unittest.TestCase):
@@ -180,6 +180,38 @@ class StageCli(unittest.TestCase):
         run = subprocess.run(common, env=env, capture_output=True, text=True, timeout=10)
         self.assertEqual(run.returncode, 2, run.stderr)
         self.assertIn("--preflight-only needs shared stage cuts", run.stderr)
+
+    def test_windows_memory_preflight(self):
+        dirs = self.stores(2, "pack")
+        # A 64-byte plan rounds up to one MiB. The fake system reports 8 KiB pages.
+        cases = [
+            ({}, 0, "plans"),
+            ({"FIXTURE_GPU_MIB": "98303"}, 75, "dedicated GPU memory: the adapter has 98303 MiB"),
+            ({"FIXTURE_GPU_MIB": "-1"}, 75, "cannot read the GPU's dedicated memory"),
+            ({"FIXTURE_HOST_ERROR": "1"}, 75, "cannot read available host memory"),
+            ({"FIXTURE_SYSTEM_ERROR": "1"}, 75, "cannot read available system commit"),
+            ({"FIXTURE_FREE_PAGES": str(10241 * 128 - 1)}, 75, "system commit:"),
+            ({"FIXTURE_PROCESS_MIB": "10240"}, 75, "process commit:"),
+        ]
+        for stage, options in enumerate((
+            ["--layers", "0-1", "--peer", "localhost:1", "--tokens", "1", "--max-new", "1"],
+            ["--layers", "2-3", "--listen", "localhost:0"],
+        )):
+            cmd = [WINDOWS_BINARY, "--ckpt", dirs[stage], "--stage", str(stage), "--stage-cuts", "2",
+                   "--link-key", self.keys[stage], "--link-peers", f"{self.keys[1-stage]}.pub", *options]
+            for readings, code, reason in cases:
+                env = {**os.environ, "RAGON_ADVISOR_WINDOWS_PAIR": "1", "FIXTURE_FORBID_LOAD": "1", **readings}
+                for flags in ([["--preflight-only"], []] if code else [["--preflight-only"]]):
+                    with self.subTest(stage=stage, readings=readings, flags=flags):
+                        run = subprocess.run(
+                            [*cmd, *flags], env=env,
+                            capture_output=True, text=True, timeout=10,
+                        )
+                        self.assertEqual(run.returncode, code, run.stderr)
+                        self.assertIn(reason, run.stderr)
+                        if reason in ("system commit:", "process commit:"):
+                            self.assertIn("short by 1 MiB", run.stderr)
+                            self.assertEqual("page file" in run.stderr, reason == "system commit:")
 
     def test_legacy_pair(self):
         result = self.start_chain(self.stores(2, "full"), [2], shared=False)

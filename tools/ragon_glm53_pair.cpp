@@ -45,7 +45,9 @@
 #include <chrono>
 #include <charconv>
 #include <cstdlib>
-#ifdef __APPLE__
+#ifdef _WIN32
+#include <windows.h>
+#elif defined(__APPLE__)
 #include <mach-o/dyld.h>
 #endif
 #include <cstdio>
@@ -67,7 +69,6 @@
 #include "advisor/reuse.hpp"
 #include "link/link.hpp"
 #include "link/secure.hpp"
-#include "serve/host_memory.hpp"
 #include "tokenizer/chat_template.hpp"
 #include "tokenizer/tokenizer.hpp"
 
@@ -170,19 +171,6 @@ std::unique_ptr<ragon::advisor::PrefixReuse> reuse_for(const std::map<std::strin
   std::fprintf(stderr, "context reuse: %zu MiB, a state every %u tokens (%.1f MB each, %zu bytes a position)\n",
                bytes >> 20, r->stride(), st.reuse_state_bytes() / 1e6, st.reuse_kv_bytes());
   return r;
-}
-
-ragon::advisor::StageMemory stage_memory() {
-#ifdef _WIN32
-  MEMORYSTATUSEX status{};
-  status.dwLength = sizeof(status);
-  if (!GlobalMemoryStatusEx(&status)) return {-1, -1, -1, true};
-  long free_mb = -1, total_mb = -1;
-  Glm53StageModel::dedicated_memory(&free_mb, &total_mb);
-  return {long(status.ullAvailPhys >> 20), free_mb, long(status.ullAvailPageFile >> 20), true, total_mb};
-#else
-  return {ragon::serve::host_available_mb()};
-#endif
 }
 
 // The driver records the running image and peers compare the same digest at HELLO.
@@ -515,7 +503,7 @@ int main(int argc, char** argv) {
     const int sessions = stage == 0 || a.count("--stage-cuts") ? 1 : int(StageServer::kMaxSessions);
     size_t planned = Glm53StageModel::plan_bytes(a.at("--ckpt"), first, last, max_chunk, max_context, sessions, stage, checkpoint.shards);
     if (const size_t reuse = reuse_bytes(a)) planned = ragon::advisor::plan_with_reuse(planned, reuse);
-    const std::string why = stage_memory().refusal(planned);
+    const std::string why = ragon::advisor::stage_memory().refusal(planned);
     if (!why.empty()) {
       std::fprintf(stderr, "ragon-glm53-pair: refused: %s\n", why.c_str());
       return ragon::advisor::kLowMemoryExit;
@@ -523,7 +511,7 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "stage %d: plans %.2f GiB (%d conversations)\n", stage, planned / double(1 << 30), sessions);
     if (a.count("--preflight-only")) return 0;
     const ragon::advisor::MemoryWatchdog guard([] {
-      const auto memory = stage_memory();
+      const auto memory = ragon::advisor::stage_memory();
       const long avail = memory.available_mb();
       // An unknown dedicated or commit counter cannot establish headroom during loading.
       return memory.dedicated && avail < 0 ? 0L : avail;

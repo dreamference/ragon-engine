@@ -45,9 +45,17 @@ only_arg=${only:+--only $only}
 echo "== renders against the reference's token ids"
 ssh "$box0" "cd $dir && ./ragon-glm53-pair --check-render --prompts prompts.jsonl --tokenizer tokenizer.json --efforts $efforts" | tail -n 1
 
+stage0="$stage_command --ckpt $ckpt --stage 0 --layers 0-$((cut - 1)) --peer $addr1:$port \
+--link-key k0 --link-peers peers0 --prompts prompts.jsonl --tokenizer tokenizer.json --efforts $efforts $only_arg \
+--max-seconds $max_seconds --out pair.jsonl"
+stage1="$stage_command --ckpt $ckpt --stage 1 --layers $cut-$last --listen $port --link-key k1 --link-peers peers1"
+if [[ $shared == on ]]; then
+  ssh "$box0" "cd $dir && $stage0 --preflight-only"
+  ssh "$box1" "cd $dir && $stage1 --preflight-only"
+fi
+
 echo "== stage 1: layers $cut-$last on $box1"
-s1=$(ssh "$box1" "cd $dir || exit 1; setsid nohup $stage_command --ckpt $ckpt --stage 1 --layers $cut-$last --listen $port \
-  --link-key k1 --link-peers peers1 > stage1.log 2>&1 < /dev/null & echo \$!")
+s1=$(ssh "$box1" "cd $dir || exit 1; setsid nohup $stage1 > stage1.log 2>&1 < /dev/null & echo \$!")
 stop_stage1() { ssh "$box1" "kill $s1 2>/dev/null || true"; }
 trap stop_stage1 EXIT
 ssh "$box1" "timeout 900 bash -c 'until grep -q listening $dir/stage1.log; do kill -0 $s1 || exit 1; sleep 2; done'" || {
@@ -56,9 +64,7 @@ ssh "$box1" "head -n 1 $dir/stage1.log"
 
 rc=0
 echo "== stage 0: layers 0-$((cut - 1)) on $box0, efforts $efforts"
-ssh "$box0" "cd $dir && $stage_command --ckpt $ckpt --stage 0 --layers 0-$((cut - 1)) --peer $addr1:$port \
-  --link-key k0 --link-peers peers0 --prompts prompts.jsonl --tokenizer tokenizer.json --efforts $efforts $only_arg \
-  --max-seconds $max_seconds --out pair.jsonl 2>> stage0.log" || rc=$?
+ssh "$box0" "cd $dir && $stage0 2>> stage0.log" || rc=$?
 ssh "$box0" "tail -n 3 $dir/stage0.log"
 if [ "$rc" = 5 ]; then
   echo "stage 0 refused the run (above): nothing copied or compared" >&2

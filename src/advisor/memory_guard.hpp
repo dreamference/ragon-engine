@@ -46,10 +46,8 @@ inline std::string refuse_load(long avail_mb, size_t planned, long reserve_mb = 
   return o.str();
 }
 
-// The Windows pair's limits. DXGI's DedicatedVideoMemory is a little less than the carve-out the firmware sets: 65,360 MiB
-// of a 64 GiB one, 95.8 GiB of a 96 GiB one. kCarveOutShortMb admits that shortfall and no smaller carve-out.
-inline constexpr long kCarveOutMb = 98304;
-inline constexpr long kCarveOutShortMb = 256;
+// Minimum dedicated capacity as reported by DXGI, in MiB.
+inline constexpr long kCarveOutMb = 96 * 1024;
 inline constexpr long kDedicatedReserveMb = 12288;
 // What other processes are taken to hold in the dedicated segment when the counter shows less.
 inline constexpr long kAdapterUseMb = 256;
@@ -64,6 +62,7 @@ struct StageMemory {
   long commit_mb = -1;
   bool dedicated = false;
   long dedicated_total_mb = -1;
+  long process_commit_mb = -1;
 
   // Why a stage that plans `planned` bytes must not load on this box; empty when it may.
   std::string refusal(size_t planned) const {
@@ -73,9 +72,9 @@ struct StageMemory {
     if (host_mb < 0) return "cannot read available host memory; the stage does not load without it";
     if (commit_mb < 0) return "cannot read available system commit; the stage does not load without it";
     std::ostringstream o;
-    if (dedicated_total_mb < kCarveOutMb - kCarveOutShortMb) {
-      o << "dedicated GPU memory: the adapter has " << dedicated_total_mb << " MiB and the stage needs a carve-out of "
-        << kCarveOutMb << " MiB. Set the GPU memory to 96 GB in the firmware or the driver's settings.";
+    if (dedicated_total_mb < kCarveOutMb) {
+      o << "dedicated GPU memory: the adapter has " << dedicated_total_mb << " MiB and the stage needs at least "
+        << kCarveOutMb << " MiB of dedicated memory reported by DXGI. Increase the dedicated GPU memory setting.";
       return o.str();
     }
     const long free_mb = std::min(dedicated_mb, dedicated_total_mb - kAdapterUseMb);
@@ -98,10 +97,17 @@ struct StageMemory {
         << " MiB. Enlarge the page file by at least that much.";
       return o.str();
     }
+    if (process_commit_mb < 0) return "cannot read available process commit; the stage does not load without it";
+    if (const int64_t lack = short_by(process_commit_mb, planned, kStartReserveMb); lack > 0) {
+      o << "process commit: the stage plans " << whole_mb(planned) << " MiB and must leave " << kStartReserveMb
+        << " MiB, but this process can commit only " << process_commit_mb << " MiB: short by " << lack
+        << " MiB. Check the process or job memory limit.";
+      return o.str();
+    }
     return {};
   }
   long available_mb() const {
-    return dedicated ? std::min({host_mb, dedicated_mb, commit_mb}) : host_mb;
+    return dedicated ? std::min({host_mb, dedicated_mb, commit_mb, process_commit_mb}) : host_mb;
   }
 
  private:
@@ -111,6 +117,9 @@ struct StageMemory {
     return whole_mb(planned) + reserve_mb - avail_mb;
   }
 };
+
+// Take a fresh sample for admission or the watchdog using the counters for this platform.
+StageMemory stage_memory();
 
 // Reads MemAvailable from `path` every `period` on a thread of its own, from construction to destruction, and calls
 // `on_low(avail_mb)` once when a reading is below `floor_mb`; then it stops reading. An unreadable reading is skipped
