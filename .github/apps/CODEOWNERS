@@ -82,3 +82,11 @@
 /src/backend/hip/process_shared.hpp @dreamference/engine
 /src/advisor/pair_run.cpp @dreamference/engine
 /src/advisor/pair_run.hpp @dreamference/engine
+/bench/glm53_linear/bench.cu @dreamference/engine
+/bench/glm53_linear/bench_faults.py @dreamference/engine
+/bench/glm53_linear/bench_fixture.cpp @dreamference/engine
+/bench/glm53_linear/order_test.cpp @dreamference/engine
+/bench/glm53_linear/test_device/backend/device.hpp @dreamference/engine
+/src/core/glm53/linear_blocked.cu @dreamference/engine
+/src/core/glm53/linear_blocked.cuh @dreamference/engine
+/src/core/glm53/linear_blocked.hpp @dreamference/engine
