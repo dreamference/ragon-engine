@@ -64,8 +64,14 @@ inline std::string declared_workload(const nlohmann::ordered_json& body) {
 enum class LastItem { kNone, kUser, kToolResult, kOther };
 
 inline LastItem last_item_of(const nlohmann::ordered_json& messages) {
-  if (!messages.is_array() || messages.empty()) return LastItem::kNone;
-  const auto& last = messages.back();
+  if (!messages.is_array()) return LastItem::kNone;
+  // A system message after the last item is a reminder beside it, not an item: the turn is still the tool result's or
+  // the user's, and a drafter switch would read the drafter's window (2,048 tokens) again.
+  size_t n = messages.size();
+  while (n > 0 && messages[n - 1].is_object() && messages[n - 1].contains("role") && messages[n - 1]["role"] == "system")
+    --n;
+  if (n == 0) return LastItem::kNone;
+  const auto& last = messages[n - 1];
   if (!last.is_object() || !last.contains("role") || !last["role"].is_string()) return LastItem::kOther;
   const std::string role = last["role"].get<std::string>();
   return role == "tool" ? LastItem::kToolResult : role == "user" ? LastItem::kUser : LastItem::kOther;
