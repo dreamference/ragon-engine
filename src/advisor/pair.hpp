@@ -137,7 +137,6 @@ struct DraftState {
   uint64_t context = 0;
   std::vector<uint32_t> prompt;
   std::vector<uint32_t> drafts;
-  uint64_t next = 0;  // stage 1: the committed position, where the next batch starts (past it: rejected drafts)
 };
 
 // The head stage's answer to a run of `rows` rows at `step` (decode_head): FINAL picks the last row, or every row of a
@@ -207,7 +206,7 @@ class StageServer : private link::EpochOwner {
   void stop();  // from another thread
   uint64_t rows_done() const { return rows_done_; }
   // Conversations holding speculation state. Not synchronized: read it on the server's thread (a model's run).
-  size_t draft_states() const { return draft_of_.size(); }
+  size_t draft_states() const;
 
  private:
   void release_epoch(uint32_t epoch) override;
@@ -221,10 +220,14 @@ class StageServer : private link::EpochOwner {
   link::Link& link_;
   size_t max_sessions_;
   PrefixReuse* reuse_;
-  std::map<uint32_t, std::vector<uint32_t>> prompt_of_;  // with reuse: the open conversations' prompts
-  std::map<uint32_t, uint32_t> epoch_of_;  // open conversations and the connection they came on
-  std::map<uint32_t, SessionState> state_of_;  // where each open conversation stands (forget() drops it)
-  std::map<uint32_t, DraftState> draft_of_;  // the speculation state of those with drafts; none for k = 0
+  struct Live {
+    SessionState state;
+    DraftState draft;
+    std::vector<uint32_t> reuse_prompt;
+  };
+  std::map<uint32_t, Live> live_;
+  uint32_t epoch_ = 0;
+  uint32_t greatest_open_ = 0;  // includes refusals; inactive IDs up to this one are retired
   std::atomic<bool> stop_{false};
   std::atomic<uint64_t> rows_done_{0};
 };

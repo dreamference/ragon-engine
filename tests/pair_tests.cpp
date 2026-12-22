@@ -26,6 +26,8 @@
 
 #include <unistd.h>
 
+#include <openssl/ssl.h>
+
 #include <nlohmann/json.hpp>
 
 #include "advisor/memory_guard.hpp"
@@ -307,8 +309,8 @@ struct Stage1 {
   std::thread thread;
   Stage1(const OwnKey& k1, const OwnKey& k0, uint16_t port, uint32_t chunk, bool skip_first = false,
          std::chrono::microseconds per_run = {}, size_t reuse_bytes = 0, uint32_t stride = 0, Drafter drafter = {},
-         std::function<void(const StageServer&)> on_run = {})
-      : link(std::make_unique<Link>(config(1, true, k1, k0, port))),
+         std::function<void(const StageServer&)> on_run = {}, Link::Decode decode_in = decode)
+      : link(std::make_unique<Link>(config(1, true, k1, k0, port), SSL_write, decode_in)),
         model(1, 1, chunk, skip_first, per_run, std::move(drafter)) {
     if (reuse_bytes) reuse = std::make_unique<PrefixReuse>(model, reuse_bytes, stride);
     server = std::make_unique<StageServer>(model, *link, StageServer::kMaxSessions, reuse.get());
@@ -1349,10 +1351,11 @@ struct RawStage0 {
   std::unique_ptr<Link> l0;
   Standin st0{0, 0, kReuseChunk};
   std::map<uint32_t, std::vector<Message>> inbox;  // answers read while waiting for another session's
-  explicit RawStage0(size_t budget1, Drafter drafter1 = {}, std::function<void(const StageServer&)> on_run = {}) {
+  explicit RawStage0(size_t budget1, Drafter drafter1 = {}, std::function<void(const StageServer&)> on_run = {},
+                     Link::Decode stage_decode = decode, Link::Decode driver_decode = decode) {
     s1 = std::make_unique<Stage1>(k1, k0, 0, kReuseChunk, false, std::chrono::microseconds{}, budget1, kReuseStride,
-                                  std::move(drafter1), std::move(on_run));
-    l0 = std::make_unique<Link>(config(0, false, k0, k1, s1->link->port()));
+                                  std::move(drafter1), std::move(on_run), stage_decode);
+    l0 = std::make_unique<Link>(config(0, false, k0, k1, s1->link->port()), SSL_write, driver_decode);
     l0->wait_up(Ms(3000));
   }
   Code send(Kind kind, uint32_t session, uint64_t step, uint32_t flags, std::vector<uint8_t> payload = {},
@@ -1915,6 +1918,126 @@ std::string error_text(const Message& m) {
 int open_count(RawStage0& r, int want) {
   for (int i = 0; i < 200 && r.s1->model.open_count() != want; ++i) std::this_thread::sleep_for(Ms(10));
   return r.s1->model.open_count();
+}
+
+// Count actual CREDIT frames after TLS delivery. A second full window must be usable and every byte
+// must be returned exactly once, including rows queued on a conversation that has already ended.
+std::atomic<uint64_t> returned_bytes{};
+bool count_returned(const uint8_t* bytes, Header* h) {
+  if (!decode(bytes, h)) return false;
+  if (h->kind == Kind::Credit && h->session == 2) returned_bytes += h->step;
+  return true;
+}
+
+bool sibling_step(RawStage0& r, uint64_t step) {
+  Message m;
+  return r.send(Kind::Rows, 1, step, flag::kFinal, std::vector<uint8_t>(kModel.row_bytes), 1) == Code::kNone &&
+         r.answer(1, Ms(2000), &m) && m.h.kind == Kind::Token && m.h.step == step;
+}
+
+void test_retired_credit() {
+  const size_t window = 4 * kModel.row_bytes;
+  for (const std::string mode : {"refuse", "rows", "close", "cancel"}) {
+    std::promise<void> release;
+    auto gate = release.get_future().share();
+    std::atomic<bool> in_sibling{false};
+    g_window = window;
+    RawStage0 r(0, {}, [&](const StageServer&) {
+      if (!in_sibling.exchange(true)) gate.wait();
+    }, decode, count_returned);
+    g_window = 0;
+    const auto epoch = r.l0->epoch();
+    returned_bytes = 0;
+    r.open(1, 0, 0, "{}");
+    r.send(Kind::Rows, 1, 0, flag::kFinal, std::vector<uint8_t>(kModel.row_bytes), 1);
+    expect(observed([&] { return in_sibling.load(); }), mode + ": sibling in its first run");
+    const std::string open = mode == "refuse" ? "[]" : "{}";
+    r.open(2, 0, 0, open);
+    uint64_t total = open.size();
+    if (mode == "rows") {
+      r.send(Kind::Rows, 2, 1, flag::kFinal, std::vector<uint8_t>(kModel.row_bytes), 1);
+      total += kModel.row_bytes;
+    } else if (mode != "refuse") {
+      r.send(mode == "close" ? Kind::Close : Kind::Cancel, 2, 0, 0);
+    }
+    for (int i = 0; i < 2; ++i) {
+      expect(r.send(Kind::Rows, 2, i, 0, std::vector<uint8_t>(kModel.row_bytes), 1) == Code::kNone,
+             mode + ": queued a row before retirement");
+      total += kModel.row_bytes;
+    }
+    release.set_value();
+    Message m;
+    expect(r.answer(1, Ms(2000), &m) && m.h.kind == Kind::Token, mode + ": sibling receives first token");
+    if (mode == "refuse" || mode == "rows")
+      expect(r.answer(2, Ms(2000), &m) && Code(error_code(m)) == Code::kProtocol, mode + ": one protocol error");
+    expect(observed([&] { return returned_bytes.load() == total; }), mode + ": queued bytes fully credited");
+    expect(r.send(Kind::Rows, 2, 0, 0, std::vector<uint8_t>(window), 4) == Code::kNone,
+           mode + ": the full window is available on the retired ID");
+    expect(observed([&] { return returned_bytes.load() == total + window; }), mode + ": exact second credit");
+    expect(sibling_step(r, 1) && !r.answer(2, Ms(80), &m) && r.s1->model.rows_run() == 2 &&
+               open_count(r, 1) == 1 && r.l0->epoch() == epoch, mode + ": silent discard and sibling completion");
+  }
+}
+
+// Model a repeated delivery inside the receiving fixture. The public sender always issues increasing OPEN IDs.
+bool repeat_open(const uint8_t* bytes, Header* h) {
+  if (!decode(bytes, h)) return false;
+  if (h->kind == Kind::Open && h->session == 4) h->session = 2;
+  return true;
+}
+
+void test_session_table() {
+  enum class Phase { Absent, Prefill, Decode, Ended };
+  enum class Outcome { Silent, Token, SessionError, EpochError };
+  for (auto phase : {Phase::Absent, Phase::Prefill, Phase::Decode, Phase::Ended}) {
+    for (auto kind : {Kind::Open, Kind::Rows, Kind::Close, Kind::Cancel}) {
+      for (bool malformed : {false, true}) {
+        if (malformed && kind != Kind::Close && kind != Kind::Cancel) continue;
+        RawStage0 r(0, {}, {}, repeat_open);
+        const auto epoch = r.l0->epoch();
+        r.open(1, 0, 0, "{}");
+        bool ok = sibling_step(r, 0);
+        const bool live = phase == Phase::Prefill || phase == Phase::Decode;
+        if (phase != Phase::Absent) {
+          r.open(2, 0, 0, "{}");
+          ok &= open_count(r, 2) == 2;
+        }
+        Message m;
+        if (phase == Phase::Decode) {
+          r.send(Kind::Rows, 2, 0, flag::kFinal, std::vector<uint8_t>(kModel.row_bytes), 1);
+          ok &= r.answer(2, Ms(2000), &m) && m.h.kind == Kind::Token;
+        }
+        if (phase == Phase::Ended) {
+          r.send(Kind::Close, 2, 0, 0);
+          ok &= open_count(r, 1) == 1;
+        }
+        Outcome expected = Outcome::Silent;
+        if (kind == Kind::Open) {
+          r.open(4, 0, 0, "{}");
+          if (phase != Phase::Absent) expected = Outcome::EpochError;
+        } else if (kind == Kind::Rows) {
+          r.send(kind, 2, phase == Phase::Decode ? 1 : 0, flag::kFinal, std::vector<uint8_t>(kModel.row_bytes), 1);
+          expected = phase == Phase::Absent ? Outcome::EpochError : live ? Outcome::Token : Outcome::Silent;
+        } else {
+          r.send(kind, 2, malformed ? 1 : 0, 0);
+          if (malformed) expected = live ? Outcome::SessionError : Outcome::EpochError;
+        }
+        if (expected == Outcome::EpochError) {
+          ok &= observed([&] { return r.s1->link->stats().releases && r.l0->epoch() != epoch; });
+          ok &= open_count(r, 0) == 0;
+        } else {
+          const bool got = r.answer(2, expected == Outcome::Silent ? Ms(80) : Ms(2000), &m);
+          if (expected == Outcome::Silent) ok &= !got;
+          if (expected == Outcome::Token) ok &= got && m.h.kind == Kind::Token;
+          if (expected == Outcome::SessionError) ok &= got && Code(error_code(m)) == Code::kProtocol;
+          const int count = kind == Kind::Open || expected == Outcome::Token ? 2 : 1;
+          ok &= open_count(r, count) == count && sibling_step(r, 1) && r.l0->epoch() == epoch;
+        }
+        expect(ok, "session table: state " + std::to_string(int(phase)) + ", " + kind_name(kind) +
+                       (malformed ? " malformed" : " valid"));
+      }
+    }
+  }
 }
 
 // The OPEN header's reader keeps JSON's nesting to 32 (a value 33 deep stops it). A RESUME OPEN whose scan stops there
@@ -2945,6 +3068,7 @@ int main(int argc, char** argv) {
                {"admit-startup", test_admit_startup},
                {"rows-reply-oom", test_rows_reply_oom}, {"admit-oom-sweep", test_admit_oom_sweep},
 
+               {"session-table", test_session_table}, {"retired-credit", test_retired_credit},
                {"draft-position", test_draft_position}, {"open-order", test_open_order}};
   int ran = 0;
   for (const Case& c : cases) {
