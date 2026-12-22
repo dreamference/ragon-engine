@@ -1,16 +1,39 @@
-"""A failed device operation or either output mismatch must make the executable fail."""
+"""Exercise the benchmark executable with deterministic host kernels."""
 import os
 import subprocess
 import sys
 
 
-def expect(args, code, message, fault=""):
+def expect(args, code, message, fault="", timeout=30):
     result = subprocess.run(
         [sys.argv[1], *args], env={**os.environ, "GLM53_TEST_FAULT": fault},
-        capture_output=True, text=True, timeout=30,
+        capture_output=True, text=True, timeout=timeout,
     )
     if result.returncode != code or message not in result.stderr + result.stdout:
         raise AssertionError((args, fault, result.returncode, result.stderr, result.stdout[-300:]))
+    return result.stdout
+
+
+def replay_gate(shape):
+    slow = "" if shape == "all_fast" else shape + " out"
+    output = expect(["--reps", "1", "--trace-ms", "10", "6", "8", "5"],
+                    3 if slow else 0, "stop: under 1.5x" if slow else "thresholds met", slow, timeout=90)
+    # Verify the inputs to the verdict across all 15 projections.
+    rows = output.split("row sweep", 1)[0].splitlines()[2:]
+    ratios = {}
+    for row in rows:
+        if row.strip():
+            name, _n, _k, _today, _blocked, gain = row.rsplit(None, 5)
+            ratios[name] = gain
+    if len(ratios) != 15 or any(gain != ("0.75x" if name == slow else "3.00x") for name, gain in ratios.items()):
+        raise AssertionError((shape, ratios))
+    if slow and slow not in ratios:
+        raise AssertionError((shape, ratios))
+
+
+if len(sys.argv) == 3:
+    replay_gate(sys.argv[2])
+    sys.exit(0)
 
 
 for operation in ("allocate", "upload", "fill reference", "fill candidate", "launch", "synchronize",

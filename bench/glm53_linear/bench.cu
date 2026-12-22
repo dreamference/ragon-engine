@@ -108,15 +108,20 @@ bool check(const gpu::bf16* x, int M, const gpu::bf16* w, int N, int K) {
   return ok;
 }
 
+// The host fixture advances this clock from its stand-in kernels during timing replays.
+#ifndef GLM53_BENCH_CLOCK
+#define GLM53_BENCH_CLOCK std::chrono::steady_clock
+#endif
+
 // Median ms of one call. A sample repeats the call until it lasts about 2 ms, so the clock and the launch do not count.
 template <typename F>
 double ms(int reps, F&& call) {
   const auto sample = [&](int calls) {
     finish_launches();
-    const auto t0 = std::chrono::steady_clock::now();
+    const auto t0 = GLM53_BENCH_CLOCK::now();
     for (int i = 0; i < calls; ++i) call();
     finish_launches();
-    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / calls;
+    return std::chrono::duration<double, std::milli>(GLM53_BENCH_CLOCK::now() - t0).count() / calls;
   };
   sample(1);
   const int calls = std::clamp(static_cast<int>(2.0 / sample(1)), 1, 200);
