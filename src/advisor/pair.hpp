@@ -16,6 +16,7 @@
 #include <string_view>
 #include <vector>
 
+#include "advisor/admission.hpp"
 #include "core/prefix_kv.hpp"
 #include "link/link.hpp"
 
@@ -57,6 +58,8 @@ class StageModel {
   // The stage with the head: the picks of the last run's last n rows, in order.
   virtual std::vector<Pick> picks(uint32_t n) = 0;
   Pick pick() { return picks(1)[0]; }  // the last run's last row
+
+  virtual uint32_t vocab() const = 0;  // the model's token ids are below it
 
   // Speculation (docs/stage-link.md sections 3 and 5). Drops the conversation's state past `pos`, the rejected drafts
   // of its last run: last run's start < pos <= the conversation's position.
@@ -149,57 +152,12 @@ uint32_t kept_drafts(const std::vector<Pick>& picks, const std::vector<uint32_t>
 // Whether a run of `rows` rows at `step` with these flags is one the head can answer for the conversation `st`: a
 // drafted batch only with drafts on (K > 0), FINAL, and one row more than the drafts it verifies; with drafts on, a
 // plain chunk only inside the prompt OPEN gave (its last row the prompt's last only with FINAL). nullptr when it is,
-// else why not. Stage 1 checks it before it runs the rows; head_answer() throws std::logic_error with it.
+// else why not. head_answer() throws std::logic_error with it; stage 1's admission (admit_rows) lets no
+// such run through.
 const char* batch_fault(const DraftState& st, uint64_t step, uint32_t rows, bool final, bool drafted);
 // OPEN's payload: {"prompt_tokens":N} and, with drafts, {"prompt_tokens":N,"draft":K,"context":C} then a newline and
 // the N prompt ids (u32 LE); C is the sender's max_context(), sent as at most 999,999,999.
 std::vector<uint8_t> open_payload(const std::vector<uint32_t>& prompt, uint32_t draft, uint64_t context);
-
-// Stage 1's admission of an OPEN: everything an OPEN may be checked against before anything of it is kept.
-struct OpenLimits {
-  uint64_t context = 0;    // the stage's max_context()
-  uint32_t max_draft = 0;  // the stage's max_draft()
-  uint32_t stride = 0;     // the reuse store's grid; 0: no store
-  size_t open = 0;         // conversations open on the OPEN's connection
-  size_t max_open = 0;     // the most a connection holds
-};
-// The verdict on one OPEN: refused (`code` and `why`), or admitted with where its parts sit in the payload.
-struct OpenVerdict {
-  link::Code code = link::Code::kNone;  // kNone: admitted
-  char why[192] = {};
-  bool resume = false;     // flagged RESUME: answered by ACK at the point it resumes from
-  uint32_t k = 0;          // drafts a step (unflagged only)
-  uint64_t context = 0;    // with k > 0: the driver's context
-  uint64_t prompt = 0;     // prompt_tokens (0 when the OPEN names none)
-  size_t ids_at = 0;       // with k > 0: the prompt's first id (u32 LE)
-  uint32_t stride = 0;     // RESUME: the offer's grid
-  size_t tokens_at = 0;    // RESUME: the offer's "tokens" array ('[')
-  size_t have_at = 0;      // RESUME: its "have" array ('[')
-  uint64_t have = 0;       // RESUME: the points it names
-};
-// The one check of an OPEN (docs/stage-link.md sections 2 and 7), its header `h` and payload read in place: it
-// allocates nothing, so a refused OPEN costs no memory and an admitted one allocates only after it is admitted, where
-// a failure ends that OPEN alone. In order:
-// - RESUME: the leading JSON object must not name "draft" at its top level and must read by JSON's grammar to its
-//   closing brace (nesting at most 32 below it); then it must be the reuse offer exactly: {"prompt_tokens": N,
-//   "reuse": {"stride": S, "have": [...], "tokens": [...]}}, each member once and no other, JSON whitespace only
-//   after it, every number an unsigned integer without fraction or exponent; 1 <= N <= the context (context_limit
-//   above it); S > 0 and, with a store, the store's grid; N ids of 32 bits; at most N / S points, each on the grid,
-//   below N, largest first; and the header's step the largest point (0 when none). A stage without a store answers
-//   such an OPEN by ACK 0.
-// - Unflagged: an empty payload (no drafts), or one JSON object whose top-level "prompt_tokens", "draft" and
-//   "context" are each present at most once and are integers of 1 to 9 digits (other members skipped, nesting at
-//   most 32 below it; every string valid UTF-8 whose escapes decode to Unicode). No "draft" or "draft":0: only JSON
-//   whitespace follows. K > 0 (at most 64): "prompt_tokens" and a "context" above 0 present, one newline and exactly
-//   N ids follow. Then the step must be 0 (a fresh conversation), K at most max_draft (unsupported above it: a
-//   stage without a draft layer, or with a store, drafts none), and a named N at least 1 and at most the context,
-//   with drafts the smaller of this stage's and the driver's (context_limit above it).
-// - Last, the connection's conversations below max_open (oom at it).
-OpenVerdict check_open(const link::Header& h, const std::vector<uint8_t>& payload, const OpenLimits& lim);
-// After admission, the only copies: the drafted prompt's ids, and the offer's tokens and points.
-void copy_prompt(const std::vector<uint8_t>& payload, const OpenVerdict& v, std::vector<uint32_t>* ids);
-void copy_offer(const std::vector<uint8_t>& payload, const OpenVerdict& v, std::vector<uint32_t>* tokens,
-                std::vector<uint32_t>* have);
 
 // Stage 0 and the greedy loop: prefill in max_rows() chunks sent back to back (stage 0 computes chunk k+1 while
 // stage 1 computes chunk k), then one token per step until a stop token or max_new. With `link` == nullptr the stage
@@ -228,17 +186,15 @@ class Driver : private link::EpochOwner {
 };
 
 // The last stage of a pair: takes OPEN, ROWS, CANCEL and CLOSE from the link it listens on, runs its layers, and
-// answers a chunk without FINAL by ACK and a FINAL chunk by TOKEN with the pick of its last row. A chunk that does
-// not start at the conversation's position, or a run that throws, ends that conversation with ERROR; a lost
-// connection drops every conversation that crossed it. The RESUME flag alone asks for reuse: an OPEN without it is
-// the plain exchange (no answer, nothing stored). Every OPEN is admitted or refused by check_open() alone, before
-// anything of it is copied or opened; a refused one is answered by ERROR with the verdict's code and opens nothing.
-// An admitted flagged OPEN resumes, with `reuse`, from the largest point named that this stage holds (0 without
-// `reuse`) and is answered by an empty ACK at it; its prefill chunks must then sit on this stage's chunk grid. After
-// admission every allocation (the ids' copies, the session, its restore, the ACK) that fails ends that OPEN with ERROR
-// oom; a run of rows is checked (batch_fault, the position, the chunk) before it runs; and any message whose handling
-// throws ends its conversation with ERROR, never the server. A stage with `reuse` loads no draft layer (the
-// constructor refuses one whose max_draft() is above 0): the store holds no draft-layer cache.
+// answers a chunk without FINAL by ACK and a FINAL chunk by TOKEN with the pick of its last row. Every request is
+// admitted or refused by its function of advisor/admission.hpp alone, before anything of it is copied, opened,
+// restored, rewound or run; a refused one ends its conversation with ERROR, the verdict's code. A lost connection
+// drops every conversation that crossed it. The RESUME flag alone asks for reuse: an OPEN without it is the plain
+// exchange (no answer, nothing stored). An admitted RESUME OPEN resumes, with `reuse`, from the largest point named
+// that this stage holds (0 without `reuse`) and is answered by an empty ACK at it. After admission every allocation
+// (the ids' copies, the session, its restore, the ACK) that fails ends that OPEN with ERROR oom, and any message whose
+// handling throws ends its conversation with ERROR, never the server. The constructor refuses a stage whose max_draft()
+// is above max_rows() - 1, and, with `reuse`, one that drafts at all: the store holds no draft-layer cache.
 class StageServer : private link::EpochOwner {
  public:
   // A connection holds at most this many open conversations: each holds its cache on the GPU, and an OPEN beyond
@@ -267,6 +223,7 @@ class StageServer : private link::EpochOwner {
   PrefixReuse* reuse_;
   std::map<uint32_t, std::vector<uint32_t>> prompt_of_;  // with reuse: the open conversations' prompts
   std::map<uint32_t, uint32_t> epoch_of_;  // open conversations and the connection they came on
+  std::map<uint32_t, SessionState> state_of_;  // where each open conversation stands (forget() drops it)
   std::map<uint32_t, DraftState> draft_of_;  // the speculation state of those with drafts; none for k = 0
   std::atomic<bool> stop_{false};
   std::atomic<uint64_t> rows_done_{0};
