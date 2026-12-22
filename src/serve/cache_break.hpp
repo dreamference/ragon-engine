@@ -102,10 +102,11 @@ class CacheBreaks {
   // and its next request is then taken for its first. The client chooses its identifiers and how many it uses, so
   // their storage counts too, and an entry costs kEntryBytes beside its strings and tokens (the map's node, the
   // allocator's headers). So do the map's buckets, which erasing never gives back: 8,872 bytes after 1,024
-  // conversations. The count bounds the search for the oldest, which runs on the engine thread.
+  // conversations with libstdc++, one pointer each; kBucketBytes is two, as other standard libraries keep. The count bounds the search for the oldest, which runs on the engine thread.
   static constexpr size_t kMaxBytes = size_t{16} << 20;
   static constexpr size_t kMaxConversations = 1024;
   static constexpr size_t kEntryBytes = 256;
+  static constexpr size_t kBucketBytes = 2 * sizeof(void*);
 
   // `align`: a prompt's saved state sits at the last multiple of it, so the tokens past that are always read again.
   // `turn_end`: the token that ends a rendered turn.
@@ -131,7 +132,7 @@ class CacheBreaks {
     held_ -= s.bytes;
     s.bytes = kEntryBytes + it->first.capacity() + s.window.capacity() + s.prompt.capacity() * sizeof(int);
     held_ += s.bytes;
-    while (!seen_.empty() && (held_ + seen_.bucket_count() * sizeof(void*) > max_bytes_ || seen_.size() > kMaxConversations)) {
+    while (!seen_.empty() && (held_ + seen_.bucket_count() * kBucketBytes > max_bytes_ || seen_.size() > kMaxConversations)) {
       const auto old = std::min_element(seen_.begin(), seen_.end(),
                                         [](const auto& a, const auto& b) { return a.second.used < b.second.used; });
       held_ -= old->second.bytes;
