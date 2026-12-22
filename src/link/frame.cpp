@@ -91,8 +91,19 @@ bool decode(const uint8_t in[kHeaderBytes], Header* h) {
   return true;
 }
 
-Checker::Checker(uint32_t epoch, uint32_t row_bytes, uint32_t fragment_bytes, uint64_t max_message_bytes)
-    : epoch_(epoch), row_bytes_(row_bytes), fragment_bytes_(fragment_bytes), max_message_bytes_(max_message_bytes) {}
+Inbound inbound(bool listen, uint32_t stage, uint32_t stages) {
+  if (stages == 2) return stage == 0 ? Inbound::kAnswers : Inbound::kRequests;  // one connection, both directions
+  if (!listen) return Inbound::kNothing;  // frames only flow forward, from the dialer
+  return stage == 0 ? Inbound::kAnswers : Inbound::kRequests;
+}
+
+Checker::Checker(uint32_t epoch, uint32_t row_bytes, uint32_t fragment_bytes, uint64_t max_message_bytes,
+                 Inbound inbound)
+    : epoch_(epoch),
+      row_bytes_(row_bytes),
+      fragment_bytes_(fragment_bytes),
+      max_message_bytes_(max_message_bytes),
+      inbound_(inbound) {}
 
 std::string Checker::check(const Header& h) {
   if (h.ver != kWireVersion) return "wire version " + std::to_string(h.ver);
@@ -111,65 +122,36 @@ std::string Checker::check(const Header& h) {
     return {};
   }
   if (h.session == 0) return std::string(kind_name(h.kind)) + " for session 0";
-  auto it = sessions_.find(h.session);
-  if (h.kind == Kind::Open) {
-    bool continuing = it != sessions_.end() && it->second.in_message && it->second.message_kind == Kind::Open;
-    if (it != sessions_.end() && !continuing) return "OPEN of a session already open";
-    if (!continuing) {
-      it = sessions_.emplace(h.session, Session{}).first;
-      it->second.end = h.step;
-      it->second.resume = (h.flags & flag::kResume) != 0;
-    }
-  } else if (h.kind == Kind::Rows && it == sessions_.end()) {
-    return "ROWS of session " + std::to_string(h.session) + " that was never opened";
+  const bool answer = h.kind == Kind::Ack || h.kind == Kind::Token || h.kind == Kind::Error;
+  if (inbound_ != (answer ? Inbound::kAnswers : Inbound::kRequests)) {
+    return std::string(kind_name(h.kind)) + " in the wrong direction";
   }
-  if (it == sessions_.end()) return {};  // TOKEN, ACK, ERROR, CANCEL, CLOSE answer sessions opened the other way
-  Session& s = it->second;
-  // A session's messages never interleave: fragments continue the open message with its kind and flags.
-  if (s.in_message) {
-    if (h.kind != s.message_kind) return "a fragment of another kind inside a message";
-    if ((h.flags & ~flag::kMore) != s.message_flags) return "flags changed inside a message";
-  }
-  s.message_bytes = s.in_message ? s.message_bytes + h.bytes : h.bytes;
-  if (s.message_bytes > max_message_bytes_) return "message above the largest allowed";
-  s.in_message = (h.flags & flag::kMore) != 0;
-  s.message_kind = h.kind;
-  s.message_flags = h.flags & ~flag::kMore;
-  if (h.kind == Kind::Rows) return check_rows(s, h);
-  if (!s.in_message && (h.kind == Kind::Cancel || h.kind == Kind::Close || h.kind == Kind::Error)) {
-    sessions_.erase(it);
-  }
-  return {};
-}
-
-std::string Checker::check_rows(Session& s, const Header& h) {
-  if (h.rows == 0 || uint64_t(h.rows) * row_bytes_ != h.bytes) {
+  const bool more = (h.flags & flag::kMore) != 0;
+  const uint32_t flags = h.flags & ~flag::kMore;
+  const bool rows = h.kind == Kind::Rows;
+  if (rows && (h.rows == 0 || uint64_t(h.rows) * row_bytes_ != h.bytes)) {
     return "ROWS of " + std::to_string(h.rows) + " rows in " + std::to_string(h.bytes) + " bytes";
   }
-  bool first_fragment = s.message_bytes == h.bytes;
-  if (!first_fragment) {
-    // The next fragment of the chunk continues exactly where the last one stopped.
-    if (h.step != s.end) return "ROWS fragment at " + std::to_string(h.step) + ", expected " + std::to_string(s.end);
-  } else if (s.last_draft) {
-    // After a drafted batch [from, end) the next chunk starts in (from, end]: at least its first row was kept.
-    if (h.step <= s.draft_from || h.step > s.end) {
-      return "ROWS at " + std::to_string(h.step) + " after a draft batch [" + std::to_string(s.draft_from) + ", " +
-             std::to_string(s.end) + ")";
+  // A session's messages never interleave: fragments continue the open message with its kind, flags and position.
+  auto it = messages_.find(h.session);
+  if (it != messages_.end()) {
+    const Partial& p = it->second;
+    if (h.kind != p.kind) return "a fragment of another kind inside a message";
+    if (flags != p.flags) return "flags changed inside a message";
+    if (h.step != p.step) {
+      return std::string(kind_name(h.kind)) + " fragment at " + std::to_string(h.step) + ", expected " +
+             std::to_string(p.step);
     }
-  } else if (s.resume) {
-    // After an OPEN with RESUME at p the first chunk starts anywhere in [0, p]: where both stages resumed from.
-    if (h.step > s.end) {
-      return "ROWS at " + std::to_string(h.step) + " after an OPEN that resumes at most at " + std::to_string(s.end);
-    }
-  } else if (h.step != s.end) {
-    return "ROWS at " + std::to_string(h.step) + ", expected " + std::to_string(s.end);
+    if (!rows && h.rows != p.rows) return "rows changed inside a message";
   }
-  if (first_fragment) {
-    s.draft_from = h.step;
-    s.last_draft = (h.flags & flag::kDraft) != 0;
-    s.resume = false;
+  const uint64_t bytes = (it == messages_.end() ? 0 : it->second.bytes) + h.bytes;
+  if (bytes > max_message_bytes_) return "message above the largest allowed";
+  if (rows && h.step > UINT64_MAX - h.rows) return "ROWS past the largest position";
+  if (!more) {
+    if (it != messages_.end()) messages_.erase(it);
+    return {};
   }
-  s.end = h.step + h.rows;
+  messages_[h.session] = Partial{h.kind, flags, rows ? h.step + h.rows : h.step, h.rows, bytes};
   return {};
 }
 

@@ -3,14 +3,17 @@
 // drafts, against one process computing alone; faults injected into the encrypted byte stream by a proxy (a flipped
 // byte, dropped bytes, swapped segments, a stall, a cut connection): a conversation ends with the right tokens or a
 // clean error, never a wrong token, and the pair reconnects by itself; two conversations filling each other's gaps;
+// OPENs written and delivered in the order of their numbers; what a bad frame costs the connection;
 // back-pressure per conversation; a decode row overtaking a prefill chunk on a slow link; the link check's verdict.
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <openssl/ssl.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -257,118 +260,126 @@ Header frame(Kind k, uint32_t seq, uint32_t session = 0, uint64_t step = 0, uint
 }
 
 void test_checker() {
-  auto fresh = [] { return Checker(5, 100, 1000, 100000); };
+  auto fresh = [](Inbound in = Inbound::kRequests) { return Checker(5, 100, 1000, 3000, in); };
+  // The frames in order, numbered from 1; every one but the last must pass. What the last one answers.
+  auto last = [&](std::vector<Header> frames, Inbound in = Inbound::kRequests) {
+    Checker c = fresh(in);
+    std::string bad;
+    for (size_t i = 0; i < frames.size(); ++i) {
+      frames[i].seq = uint32_t(i + 1);
+      bad = c.check(frames[i]);
+      if (i + 1 < frames.size()) expect(bad.empty(), "checker: a frame before the one tested was refused: " + bad);
+    }
+    return bad;
+  };
   {
     Checker c = fresh();
     expect(c.check(frame(Kind::Ping, 1)).empty(), "checker: frame 1 after HELLO");
     expect(!c.check(frame(Kind::Ping, 3)).empty(), "checker: a lost frame (2 missing) is caught");
-  }
-  {
-    Checker c = fresh();
-    c.check(frame(Kind::Ping, 1));
-    expect(!c.check(frame(Kind::Ping, 1)).empty(), "checker: a repeated frame is caught");
-  }
-  {
-    Checker c = fresh();
-    c.check(frame(Kind::Ping, 1));
-    expect(!c.check(frame(Kind::Ping, 3)).empty() , "checker: frames 3 before 2 (reordered) is caught");
-  }
-  {
-    Checker c = fresh();
+    Checker c2 = fresh();
+    c2.check(frame(Kind::Ping, 1));
+    expect(!c2.check(frame(Kind::Ping, 1)).empty(), "checker: a repeated frame is caught");
     Header h = frame(Kind::Ping, 1);
     h.epoch = 6;
-    expect(!c.check(h).empty(), "checker: a frame of another connection is caught");
+    expect(!last({h}).empty(), "checker: a frame of another connection is caught");
+    h = frame(Kind::Ping, 1);
+    h.ver = 2;
+    expect(!last({h}).empty(), "checker: another wire version is caught");
+    expect(!last({frame(Kind(23), 0, 9)}).empty(), "checker: an unknown kind is caught");
+    expect(!last({frame(Kind::Open, 0, 9, 0, 0, 1u << 6)}).empty(), "checker: an unknown flag is caught");
+    expect(!last({frame(Kind::Open, 0, 0)}).empty(), "checker: a session frame for session 0 is caught");
+    expect(!last({frame(Kind::Hello, 0)}).empty(), "checker: a second HELLO is caught");
+    expect(!last({frame(Kind::Ping, 0, 0, 0, 0, flag::kMore)}).empty(), "checker: a fragmented PING is caught");
   }
-  uint32_t s = 1;
-  {
-    Checker c = fresh();
-    expect(!c.check(frame(Kind::Rows, s++, 9, 0, 1, flag::kFinal)).empty(), "checker: ROWS of an unopened session");
+  const uint32_t more = flag::kMore;
+  // The shape of a ROWS chunk: rows, bytes and consecutive steps inside it, single-fragment chunks too.
+  expect(last({frame(Kind::Rows, 0, 9, 0, 8, more), frame(Kind::Rows, 0, 9, 8, 2)}).empty(),
+         "checker: a fragment that continues at 8 passes");
+  const Header sibling = frame(Kind::Open, 0, 7);
+  const Header edge = frame(Kind::Rows, 0, 9, UINT64_MAX - 1, 1);
+  const Header over = frame(Kind::Rows, 0, 9, UINT64_MAX, 1);
+  expect(last({sibling, edge}).empty(), "checker: the largest representable ROWS end is valid");
+  expect(last({sibling, over}) == "ROWS past the largest position", "checker: single ROWS end checked");
+  Header first = edge;
+  first.flags = more;
+  expect(last({sibling, first, over}) == "ROWS past the largest position", "checker: final ROWS end checked");
+  for (uint64_t at : {0ull, 7ull, 9ull}) {
+    expect(!last({frame(Kind::Rows, 0, 9, 0, 8, more), frame(Kind::Rows, 0, 9, at, 2)}).empty(),
+           "checker: a fragment at " + std::to_string(at) + " where 8 was due is caught");
   }
+  expect(!last({frame(Kind::Rows, 0, 9, UINT64_MAX - 3, 8, more)}).empty(),
+         "checker: a chunk whose next fragment is past the largest position is caught");
+  expect(!last({frame(Kind::Rows, 0, 9, 0, 0)}).empty(), "checker: ROWS without rows is caught");
+  expect(!last({frame(Kind::Rows, 0, 9, 0, 11)}).empty(), "checker: a frame above one fragment is caught");
   {
-    Checker c = fresh();
-    uint32_t q = 1;
-    expect(c.check(frame(Kind::Open, q++, 9, 0)).empty(), "checker: OPEN");
-    expect(c.check(frame(Kind::Rows, q++, 9, 0, 8, flag::kMore)).empty(), "checker: first fragment");
-    expect(c.check(frame(Kind::Rows, q++, 9, 8, 2)).empty(), "checker: last fragment continues at 8");
-    expect(c.check(frame(Kind::Rows, q++, 9, 10, 1, flag::kFinal)).empty(), "checker: decode row at 10");
-    expect(!c.check(frame(Kind::Rows, q++, 9, 12, 1, flag::kFinal)).empty(), "checker: a skipped position is caught");
-  }
-  {
-    Checker c = fresh();
-    uint32_t q = 1;
-    c.check(frame(Kind::Open, q++, 9, 0));
-    c.check(frame(Kind::Rows, q++, 9, 0, 4, flag::kMore));
-    expect(!c.check(frame(Kind::Rows, q++, 9, 5, 4)).empty(), "checker: a fragment with a gap is caught");
-  }
-  {
-    Checker c = fresh();
-    uint32_t q = 1;
-    c.check(frame(Kind::Open, q++, 9, 0));
-    c.check(frame(Kind::Rows, q++, 9, 0, 4, flag::kMore));
-    expect(!c.check(frame(Kind::Token, q++, 9, 0, 1)).empty(), "checker: another kind inside a message is caught");
-  }
-  {
-    // OPEN with RESUME at 8: the first chunk starts anywhere in [0, 8], the chunks after it continue as always.
-    for (uint64_t start : {0ull, 4ull, 8ull, 9ull}) {
-      Checker c = fresh();
-      uint32_t q = 1;
-      c.check(frame(Kind::Open, q++, 9, 8, 0, flag::kResume));
-      const bool ok = c.check(frame(Kind::Rows, q++, 9, start, 4)).empty();
-      expect(ok == (start <= 8), "checker: after an OPEN resuming at most at 8, a first chunk at " +
-                                     std::to_string(start) + (ok ? " passed" : " failed"));
-      if (ok) {
-        expect(!c.check(frame(Kind::Rows, q++, 9, start, 4)).empty(),
-               "checker: after the resumed first chunk the next must continue at its end");
-      }
-    }
-    Checker c = fresh();
-    uint32_t q = 1;
-    c.check(frame(Kind::Open, q++, 9, 8));
-    expect(!c.check(frame(Kind::Rows, q++, 9, 0, 4)).empty(), "checker: without RESUME the first chunk is at the OPEN's step");
-  }
-  {
-    // Draft batch [10, 14): the next step may start at 11..14, never at 10 or 15.
-    for (uint64_t start : {10ull, 11ull, 14ull, 15ull}) {
-      Checker c = fresh();
-      uint32_t q = 1;
-      c.check(frame(Kind::Open, q++, 9, 0));
-      c.check(frame(Kind::Rows, q++, 9, 0, 10));
-      c.check(frame(Kind::Rows, q++, 9, 10, 4, flag::kFinal | flag::kDraft));
-      bool ok = c.check(frame(Kind::Rows, q++, 9, start, 1, flag::kFinal)).empty();
-      expect(ok == (start >= 11 && start <= 14), "checker: after a draft batch [10,14) a step at " +
-                                                     std::to_string(start) + (ok ? " passed" : " failed"));
-    }
-  }
-  {
-    Checker c = fresh();
-    uint32_t q = 1;
-    c.check(frame(Kind::Open, q++, 9, 0));
-    c.check(frame(Kind::Rows, q++, 9, 0, 2, flag::kFinal));
-    expect(!c.check(frame(Kind::Rows, q++, 9, 1, 1, flag::kFinal)).empty(), "checker: no rewind without DRAFT");
-  }
-  {
-    Checker c = fresh();
-    expect(!c.check(frame(Kind::Rows, 1, 9, 0, 11)).empty(), "checker: a frame above one fragment is caught");
-    Checker c2 = fresh();
-    Header h = frame(Kind::Open, 1, 9, 0);
-    h.bytes = 50;
-    c2.check(h);
-    h = frame(Kind::Rows, 2, 9, 0, 3);
+    Header h = frame(Kind::Rows, 0, 9, 0, 3);
     h.bytes = 250;
-    expect(!c2.check(h).empty(), "checker: ROWS bytes not rows x row_bytes is caught");
+    expect(!last({h}).empty(), "checker: ROWS bytes not rows x row_bytes is caught");
+    h.rows = 0x80000000u;  // x 100 wraps to 0 in 32 bits
+    h.bytes = 0;
+    expect(!last({h}).empty(), "checker: ROWS rows whose bytes wrap in 32 bits is caught");
+  }
+  // One message's fragments agree; the rule holds for every kind, answers too.
+  auto part = [](Kind k, uint64_t step, uint32_t rows, uint32_t flags, uint32_t bytes) {
+    Header h = frame(k, 0, 9, step, rows, flags);
+    h.bytes = bytes;
+    return h;
+  };
+  const uint32_t res = flag::kResume;
+  expect(last({part(Kind::Open, 8, 0, res | more, 1000), part(Kind::Open, 8, 0, res, 5)}).empty(),
+         "checker: an OPEN of two fragments passes");
+  expect(!last({part(Kind::Open, 8, 0, res | more, 1000), part(Kind::Open, 8, 0, 0, 5)}).empty(),
+         "checker: flags changed inside a message is caught");
+  expect(!last({part(Kind::Open, 8, 0, res | more, 1000), part(Kind::Open, 16, 0, res, 5)}).empty(),
+         "checker: an OPEN's step changed inside the message is caught");
+  expect(!last({part(Kind::Open, 0, 3, more, 1000), part(Kind::Open, 0, 0, 0, 5)}).empty(),
+         "checker: an OPEN's rows changed inside the message is caught");
+  expect(!last({part(Kind::Open, 0, 0, more, 1000), frame(Kind::Rows, 0, 9, 0, 1)}).empty(),
+         "checker: another kind inside a message is caught");
+  expect(!last({part(Kind::Error, 0, 0, more, 1000), frame(Kind::Ack, 0, 9)}, Inbound::kAnswers).empty(),
+         "checker: another kind inside an answer is caught");
+  expect(last({part(Kind::Open, 0, 0, more, 1000), part(Kind::Open, 0, 0, more, 1000), part(Kind::Open, 0, 0, 0, 1000)})
+             .empty(),
+         "checker: a message of exactly the largest size passes");
+  for (Kind k : {Kind::Open, Kind::Error}) {
+    expect(!last({part(k, 0, 0, more, 1000), part(k, 0, 0, more, 1000), part(k, 0, 0, more, 1000), part(k, 0, 0, 0, 1)},
+                 k == Kind::Open ? Inbound::kRequests : Inbound::kAnswers)
+                .empty(),
+           std::string("checker: an ") + kind_name(k) + " above the largest message is caught");
   }
   {
     Checker c = fresh();
-    uint32_t q = 1;
-    c.check(frame(Kind::Open, q++, 9, 0));
-    expect(!c.check(frame(Kind::Open, q++, 9, 0)).empty(), "checker: a second OPEN of one session is caught");
-    Checker c2 = fresh();
-    q = 1;
-    c2.check(frame(Kind::Open, q++, 9, 0));
-    c2.check(frame(Kind::Close, q++, 9));
-    expect(!c2.knows(9), "checker: CLOSE forgets the session");
-    expect(!c2.check(frame(Kind::Rows, q++, 9, 0, 1, flag::kFinal)).empty(), "checker: ROWS after CLOSE is caught");
+    c.check(frame(Kind::Rows, 1, 9, 0, 8, more));
+    expect(c.check(frame(Kind::Rows, 2, 10, 5, 1)).empty() && c.check(frame(Kind::Rows, 3, 9, 8, 1)).empty() &&
+               c.open_messages() == 0,
+           "checker: another session's message between two fragments passes, and nothing is kept after the last");
   }
+  // Direction: requests reach stages 1..N-1, answers stage 0; with N > 2 a dialer receives neither.
+  const Kind requests[] = {Kind::Open, Kind::Rows, Kind::Cancel, Kind::Close};
+  const Kind answers[] = {Kind::Ack, Kind::Token, Kind::Error};
+  for (Inbound in : {Inbound::kRequests, Inbound::kAnswers, Inbound::kNothing}) {
+    for (Kind k : requests) {
+      expect(last({frame(k, 0, 9, 0, k == Kind::Rows ? 1 : 0)}, in).empty() == (in == Inbound::kRequests),
+             std::string("checker: direction of ") + kind_name(k));
+    }
+    for (Kind k : answers) {
+      expect(last({frame(k, 0, 9)}, in).empty() == (in == Inbound::kAnswers),
+             std::string("checker: direction of ") + kind_name(k));
+    }
+    expect(last({frame(Kind::Credit, 0, 9)}, in).empty(), "checker: CREDIT goes both ways");
+  }
+  expect(inbound(false, 0, 2) == Inbound::kAnswers && inbound(true, 1, 2) == Inbound::kRequests &&
+             inbound(true, 0, 3) == Inbound::kAnswers && inbound(true, 1, 3) == Inbound::kRequests &&
+             inbound(true, 2, 3) == Inbound::kRequests && inbound(false, 0, 3) == Inbound::kNothing &&
+             inbound(false, 1, 3) == Inbound::kNothing && inbound(false, 2, 3) == Inbound::kNothing,
+         "checker: each stage's side of its connections");
+  // What needs a session's state is the stage's to judge: the check passes it.
+  expect(last({frame(Kind::Rows, 0, 9, 4, 1, flag::kFinal)}).empty(), "checker: ROWS never opened passes to the stage");
+  expect(last({frame(Kind::Open, 0, 9), frame(Kind::Open, 0, 9)}).empty(), "checker: a repeated OPEN passes to the stage");
+  expect(last({frame(Kind::Open, 0, 9), frame(Kind::Rows, 0, 9, 0, 2), frame(Kind::Rows, 0, 9, 7, 1)}).empty(),
+         "checker: a gap between two chunks passes to the stage");
+  expect(last({frame(Kind::Open, 0, 9), frame(Kind::Close, 0, 9), frame(Kind::Rows, 0, 9, 0, 1)}).empty(),
+         "checker: ROWS after CLOSE passes to the stage");
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -538,12 +549,16 @@ void test_three_stages() {
   OwnKey k[3] = {random_key(), random_key(), random_key()};
   std::vector<Ed25519Key> pins = {k[0].pub, k[1].pub, k[2].pub};
   Link in1(config(m, 1, true, k[1], pins)), in2(config(m, 2, true, k[2], pins)), in0(config(m, 0, true, k[0], pins));
-  Link out0(config(m, 0, false, k[0], pins, in1.port())), out1(config(m, 1, false, k[1], pins, in2.port())),
+  Link out1(config(m, 1, false, k[1], pins, in2.port())),
       out2(config(m, 2, false, k[2], pins, in0.port()));
   StageNode s1(m, 1, in1, &out1, Us(0)), s2(m, 2, in2, &out2, Us(0));
+  expect(out1.wait_up(Ms(3000)) && out2.wait_up(Ms(3000)), "three stages: downstream links ready");
+  const auto middle_epoch = out1.epoch(), return_epoch = out2.epoch();
   for (uint32_t draft : {1u, 4u}) {
+    Link out0(config(m, 0, false, k[0], pins, in1.port()));
     FrontConfig fc;
     fc.chunk_rows = 8;
+    fc.chunk_deadline = Ms(3000);
     fc.draft = draft;
     Front front(m, out0, in0, fc);
     for (Link* l : {&in0, &in1, &in2, &out0, &out1, &out2}) l->wait_up(Ms(3000));
@@ -552,7 +567,20 @@ void test_three_stages() {
     Result r = front.generate(prompt, 50);
     expect(r.code == Code::kNone && r.tokens == ref, "three stages (ring 0->1->2->0, draft " + std::to_string(draft) +
                                                          "): tokens equal one process alone (" + r.why + ")");
+    expect(out1.epoch() == middle_epoch && out2.epoch() == return_epoch,
+           "three stages: first conversation on the new upstream dialer keeps both downstream epochs");
   }
+
+  out1.stop();
+  Link out0(config(m, 0, false, k[0], pins, in1.port()));
+  FrontConfig fc;
+  fc.chunk_deadline = Ms(3000);
+  Front front(m, out0, in0, fc);
+  expect(out0.wait_up(Ms(3000)) && in0.epoch() == return_epoch, "three stages: front connected before refusal");
+  auto failure = front.generate({7}, 1);
+  expect(failure.code == Code::kPeerLost && failure.why != "no answer within the deadline" &&
+             failure.why != "the pair is not connected",
+         "three stages: a failed downstream admission reaches the front");
 }
 
 // One conversation runs while the proxy breaks the encrypted stream; it must end with a prefix of the right
@@ -896,6 +924,83 @@ Header open_header(uint32_t session) {
   return h;
 }
 
+void test_rows_end_epoch() {
+  // A local decoder moves the fixture's origin to the arithmetic boundary. Both peers send ordinary small chunks.
+  auto near_end = [](const uint8_t* bytes, Header* h) {
+    if (!decode(bytes, h)) return false;
+    if (h->kind == Kind::Rows && h->session == 2) h->step += UINT64_MAX - 1;
+    return true;
+  };
+  Model m;
+  m.row_bytes = 4096;
+  OwnKey k0 = random_key(), k1 = random_key();
+  auto c1 = config(m, 1, true, k1, {k0.pub});
+  c1.fragment_bytes = m.row_bytes;
+  Link receiver(c1, SSL_write, near_end);
+  for (uint32_t count : {1u, 2u}) {
+    auto c0 = config(m, 0, false, k0, {k1.pub}, receiver.port());
+    c0.fragment_bytes = m.row_bytes;
+    Link sender(c0);
+    expect(sender.wait_up(Ms(3000)), "ROWS end: connected");
+    auto epoch = sender.epoch();
+    Event e;
+    for (uint32_t id : {1u, 2u}) {
+      expect(sender.send(epoch, open_header(id), {}, Ms(100)) == Code::kNone &&
+                 SmallPair::message(receiver, &e, Ms(2000)) && e.epoch == epoch && e.msg.h.session == id,
+             "ROWS end: both conversations admitted to the stage");
+    }
+    Header rows;
+    rows.kind = Kind::Rows;
+    rows.session = 2;
+    rows.step = 2 - count;
+    rows.rows = count;
+    expect(sender.send(epoch, rows, std::vector<uint8_t>(size_t(count) * m.row_bytes), Ms(100)) == Code::kNone,
+           "ROWS end: chunk queued");
+    bool down = receiver.next(&e, Ms(2000)) && e.type == Event::Type::kDown && e.epoch == epoch &&
+                e.code == Code::kProtocol && e.why.find("largest position") != std::string::npos;
+    expect(down, "ROWS end: first event is the epoch protocol error (" + std::to_string(count) + " fragments)");
+  }
+}
+
+void test_standin_positions() {
+  SmallPair pair;
+  StageNode stage(pair.m, 1, *pair.l1, nullptr, Us(0));
+  const uint32_t epoch = pair.l0->epoch();
+  for (uint32_t id : {1u, 2u, 3u}) {
+    expect(pair.l0->send(epoch, open_header(id), {}, Ms(100)) == Code::kNone, "positions: session opened");
+  }
+  auto rows = [&](uint32_t id, uint64_t step, uint32_t n, uint32_t flags, Kind answer) {
+    Header h;
+    h.kind = Kind::Rows;
+    h.session = id;
+    h.step = step;
+    h.rows = n;
+    h.flags = flags;
+    Event e;
+    const auto rc = pair.l0->send(epoch, h, std::vector<uint8_t>(size_t(n) * pair.m.row_bytes), Ms(500));
+    if (rc != Code::kNone || !SmallPair::message(*pair.l0, &e, Ms(2000))) return false;
+    if (e.msg.h.session != id || e.msg.h.kind != answer || e.epoch != epoch) return false;
+    if (answer != Kind::Error) return true;
+    uint32_t code = 0;
+    if (e.msg.payload.size() != sizeof(code)) return false;
+    std::memcpy(&code, e.msg.payload.data(), sizeof(code));
+    return code == uint32_t(Code::kProtocol);
+  };
+  expect(rows(1, 0, 1, 0, Kind::Ack) && rows(2, 0, 1, 0, Kind::Ack), "positions: both sessions processed one row");
+  expect(rows(1, 2, 1, 0, Kind::Error) && stage.rows_done() == 2, "positions: skipped row rejected before compute");
+  expect(rows(2, 1, 3, flag::kDraft, Kind::Ack) && rows(2, 2, 1, 0, Kind::Ack),
+         "positions: sibling rolls back two draft rows on the same connection");
+  expect(rows(3, 0, 3, flag::kDraft, Kind::Ack) && rows(3, 0, 1, 0, Kind::Error),
+         "positions: at least the first draft row must survive");
+  expect(rows(2, 3, 1, 0, Kind::Ack), "positions: sibling continues at its committed end");
+  Header resume = open_header(4);
+  resume.flags = flag::kResume;
+  resume.step = 6;
+  expect(pair.l0->send(epoch, resume, {}, Ms(100)) == Code::kNone &&
+             rows(4, 3, 1, 0, Kind::Ack) && rows(4, 4, 1, 0, Kind::Ack) && rows(4, 3, 1, 0, Kind::Error),
+         "positions: RESUME may shorten its prefix only on the first chunk");
+}
+
 // Taking a message allocates nothing: the credit it returns is kept in the session's entry, made when its first frame
 // arrived, so a stage whose heap is exhausted still takes its messages and the sender's window still opens.
 void test_next_no_alloc() {
@@ -946,11 +1051,17 @@ void test_send_oom() {
   t_fail_all = false;
   expect(!threw && c == Code::kOom, std::string("send oom: a send with every allocation failing answers kOom (") +
                                         (threw ? "threw bad_alloc" : code_name(c)) + ")");
-  expect(p.l0->send(e, open_header(9), std::vector<uint8_t>(16u << 10, 3), Ms(500)) == Code::kNone,
-         "send oom: the failed send charged nothing, a 16 KiB OPEN on the same session goes at once");
+  // The number is spent with the failed OPEN; the session's window is not: a 16 KiB message on it goes at once.
+  expect(p.l0->send(e, open_header(9), {}, Ms(100)) == Code::kProtocol, "send oom: the failed OPEN's number is spent");
+  Header rows;
+  rows.kind = Kind::Rows;
+  rows.session = 9;
+  rows.rows = 4;
+  expect(p.l0->send(e, rows, std::vector<uint8_t>(16u << 10, 3), Ms(500)) == Code::kNone,
+         "send oom: the failed send charged nothing, 16 KiB on the same session goes at once");
   Event ev;
   expect(SmallPair::message(*p.l1, &ev, Ms(3000)) && ev.msg.h.session == 9 && ev.msg.payload.size() == (16u << 10),
-         "send oom: stage 1 receives the 16 KiB OPEN and not the failed one");
+         "send oom: stage 1 receives the 16 KiB and not the failed OPEN");
 }
 
 // An allocation that fails on the I/O thread (here a message's assembly) ends the connection with kOom; the process
@@ -1027,6 +1138,372 @@ void test_io_oom_sustained() {
          "io oom sustained: the next message is delivered on the new connection");
 }
 
+// One end of a connection by hand, frame by frame: it reads the other end's frames when the test asks (so the test
+// can stop its writer) and sends any frame, also those a Link refuses to send.
+class RawPeer {
+ public:
+  ~RawPeer() {
+    if (ssl_) SSL_free(ssl_);
+    if (fd_ >= 0) close(fd_);
+    if (listen_ >= 0) close(listen_);
+  }
+  RawPeer(LinkConfig cfg, bool listening) : cfg_(cfg), tls_(cfg.key, cfg.pinned, listening) {
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (listening) {
+      bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof(a));
+      listen(fd, 1);
+      socklen_t len = sizeof(a);
+      getsockname(fd, reinterpret_cast<sockaddr*>(&a), &len);
+      port_ = ntohs(a.sin_port);
+      listen_ = fd;
+      return;
+    }
+    a.sin_port = htons(cfg.port);
+    fd_ = fd;
+    if (connect(fd, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0) return;
+    timeouts();
+    std::string why;
+    ssl_ = tls_.handshake(fd_, &why);
+    Header h;
+    h.kind = Kind::Hello;
+    h.epoch = epoch = 77;
+    std::vector<uint8_t> p;
+    up_ = ssl_ && put(h, hello()) && get(&h, &p) && h.kind == Kind::HelloAck;
+  }
+  // The listening end takes the connection.
+  bool take() {
+    pollfd p{listen_, POLLIN, 0};
+    if (poll(&p, 1, 3000) != 1) return false;
+    fd_ = accept4(listen_, nullptr, nullptr, SOCK_CLOEXEC);
+    timeouts();
+    std::string why;
+    ssl_ = tls_.handshake(fd_, &why);
+    Header h;
+    std::vector<uint8_t> pl;
+    if (!ssl_ || !get(&h, &pl) || h.kind != Kind::Hello) return false;
+    epoch = h.epoch;
+    h.kind = Kind::HelloAck;
+    return up_ = put(h, hello());
+  }
+  bool up() const { return up_; }
+  uint16_t port() const { return port_; }
+  bool put(Header h, const std::vector<uint8_t>& p) {
+    h.epoch = epoch;
+    h.seq = seq_++;
+    h.bytes = uint32_t(p.size());
+    std::vector<uint8_t> b(kHeaderBytes);
+    encode(h, b.data());
+    b.insert(b.end(), p.begin(), p.end());
+    return SSL_write(ssl_, b.data(), int(b.size())) == int(b.size());
+  }
+  bool get(Header* h, std::vector<uint8_t>* p) {
+    uint8_t head[kHeaderBytes];
+    if (!read(head, sizeof(head)) || !decode(head, h)) return false;
+    p->resize(h->bytes);
+    return read(p->data(), p->size());
+  }
+  bool read(uint8_t* p, size_t n) {
+    while (n) {
+      int got = SSL_read(ssl_, p, int(n));
+      if (got <= 0) return false;
+      p += got;
+      n -= size_t(got);
+    }
+    return true;
+  }
+  uint32_t epoch = 0;
+
+ private:
+  void timeouts() {
+    timeval tv{3, 0};
+    setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd_, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+  }
+  std::vector<uint8_t> hello() const {
+    std::string j = "{\"build\":\"" + cfg_.me.build + "\",\"manifest\":\"" + cfg_.me.manifest +
+                    "\",\"row_bytes\":" + std::to_string(cfg_.me.row_bytes) + ",\"stage\":" + std::to_string(cfg_.me.stage) +
+                    ",\"stages\":" + std::to_string(cfg_.me.stages) + ",\"fragment_bytes\":" +
+                    std::to_string(cfg_.fragment_bytes) + ",\"max_message\":" + std::to_string(cfg_.max_message) +
+                    ",\"window\":" + std::to_string(cfg_.window) + "}";
+    return std::vector<uint8_t>(j.begin(), j.end());
+  }
+  LinkConfig cfg_;
+  Tls tls_;
+  int listen_ = -1, fd_ = -1;
+  uint16_t port_ = 0;
+  SSL* ssl_ = nullptr;
+  uint32_t seq_ = 0;
+  bool up_ = false;
+};
+
+// OPENs cross in the order of their numbers although the writer prefers the message with the fewest bytes left: a
+// one-fragment OPEN queued behind one of ten fragments starts after the last byte of the long one, also while that
+// one's last fragment is partly written, and a decode row of an open conversation still passes between its fragments.
+void test_open_order() {
+  for (uint32_t flags : {0u, uint32_t(flag::kResume)}) {
+    const std::string name = flags ? "open order, RESUME: " : "open order, fresh: ";
+    Model m;
+    m.row_bytes = 4096;
+    OwnKey k0 = random_key(), k1 = random_key();
+    LinkConfig c1 = config(m, 1, true, k1, {k0.pub}), c0 = config(m, 0, false, k0, {k1.pub});
+    for (LinkConfig* c : {&c0, &c1}) {
+      c->fragment_bytes = 64u << 10;
+      c->window = c->max_message = 1u << 20;
+      c->ping_every = c->dead_after = Ms(20000);  // one PING, at the start
+    }
+    RawPeer p(c1, true);
+    c0.port = p.port();
+    std::mutex mu;
+    std::condition_variable cv;
+    unsigned paused = 0, released = 0;
+    auto pause = [&](unsigned point) {
+      std::unique_lock lock(mu);
+      paused = point;
+      cv.notify_all();
+      cv.wait(lock, [&] { return released >= point; });
+    };
+    auto reached = [&](unsigned point) {
+      std::unique_lock lock(mu);
+      return cv.wait_for(lock, Ms(3000), [&] { return paused == point; });
+    };
+    auto resume = [&](unsigned point) {
+      std::lock_guard lock(mu);
+      released = point;
+      cv.notify_all();
+    };
+    bool first = true;
+    Link l0(c0, [&](SSL* ssl, const void* bytes, int size) {
+      Header frame;
+      if (size >= int(kHeaderBytes) && decode(static_cast<const uint8_t*>(bytes), &frame) &&
+          frame.kind == Kind::Open && frame.session == 2) {
+        if (first) {
+          first = false;
+          pause(1);
+        }
+        if (!(frame.flags & flag::kMore)) {
+          // Deliver the header and exactly one payload byte. Hold the remainder until the peer reads that byte.
+          int n = SSL_write(ssl, bytes, int(kHeaderBytes + 1));
+          if (n > 0) pause(2);
+          return n;
+        }
+      }
+      return SSL_write(ssl, bytes, size);
+    });
+    if (!p.take() || !l0.wait_up(Ms(3000))) {
+      expect(false, name + "the connection comes up");
+      return;
+    }
+    const uint32_t e = l0.epoch();
+    Header h;
+    std::vector<uint8_t> pl;
+    l0.send(e, open_header(1), {}, Ms(100));  // the sibling
+    bool sibling = false, ping = false;
+    while (!(sibling && ping) && p.get(&h, &pl)) (h.kind == Kind::Open ? sibling : ping) = true;
+    Header big = open_header(2), small = open_header(3);
+    big.flags = small.flags = flags;
+    expect(l0.send(e, big, std::vector<uint8_t>(10u * (64u << 10), 2), Ms(100)) == Code::kNone &&
+               reached(1), name + "the first fragment is at the writer");
+    expect(l0.send(e, small, std::vector<uint8_t>(100, 3), Ms(100)) == Code::kNone,
+           name + "the later OPEN is queued");
+    Header row;
+    row.kind = Kind::Rows;
+    row.session = 1;
+    row.rows = 1;
+    row.flags = flag::kFinal;
+    l0.send(e, row, std::vector<uint8_t>(m.row_bytes), Ms(100));
+    resume(1);
+    unsigned fragments = 0;
+    bool row_seen = false, final_seen = false, small_seen = false, small_after_end = false;
+    for (unsigned i = 0; i < 12; ++i) {
+      uint8_t head[kHeaderBytes];
+      if (!p.read(head, sizeof(head)) || !decode(head, &h)) break;
+      if (h.bytes > c0.fragment_bytes) break;
+      pl.resize(h.bytes);
+      if (h.kind == Kind::Open && h.session == 2) {
+        ++fragments;
+        if (!(h.flags & flag::kMore)) {
+          bool prefix = !pl.empty() && p.read(pl.data(), 1) && pl.front() == 2;
+          expect(prefix && reached(2) && !small_seen && fragments == 10,
+                 name + "peer received the final header and one byte while the writer holds its suffix");
+          resume(2);
+          if (!prefix || !p.read(pl.data() + 1, pl.size() - 1)) break;
+          final_seen = std::all_of(pl.begin(), pl.end(), [](uint8_t v) { return v == 2; });
+          continue;
+        }
+      }
+      if (!p.read(pl.data(), pl.size())) break;
+      if (h.kind == Kind::Rows && h.session == 1) row_seen = fragments > 0 && !final_seen;
+      if (h.kind == Kind::Open && h.session == 3) {
+        small_seen = true;
+        small_after_end = final_seen && i == 11;
+      }
+    }
+    resume(2);
+    expect(final_seen && small_after_end, name + "the later OPEN follows the complete final payload");
+    expect(row_seen, name + "the sibling row crosses between OPEN fragments");
+    expect(l0.epoch() == e, name + "the connection stays");
+  }
+}
+
+// open() numbers and queues in one step: OPENs from several threads arrive in increasing order. A number is spent
+// once: not after an OPEN that could not be queued, nor below the last. Used up, the connection is drained and the next
+// one starts at 1.
+void test_open_numbers() {
+  SmallPair p;
+  const uint32_t e = p.l0->epoch();
+  std::vector<std::thread> threads;
+  std::atomic<int> sent{0};
+  for (int t = 0; t < 4; ++t) {
+    threads.emplace_back([&, t] {
+      for (int i = 0; i < 50; ++i) {
+        uint32_t id = 0;
+        Header h;
+        h.kind = Kind::Open;
+        sent += p.l0->open(e, h, std::vector<uint8_t>(size_t(t * 5000), 1), &id) == Code::kNone && id != 0;
+      }
+    });
+  }
+  for (auto& t : threads) t.join();
+  Event ev;
+  uint32_t last = 0;
+  int got = 0;
+  bool rising = true;
+  while (got < 200 && SmallPair::message(*p.l1, &ev, Ms(3000))) {
+    rising = rising && ev.msg.h.session > last;
+    last = ev.msg.h.session;
+    ++got;
+  }
+  expect(sent == 200 && got == 200 && rising && last == 200, "open numbers: 200 OPENs of four threads arrive in order");
+  uint32_t id = 0;
+  std::vector<uint8_t> payload(100, 1);
+  Header h;
+  h.kind = Kind::Open;
+  t_fail_all = true;
+  const Code oom = p.l0->open(e, h, std::move(payload), &id);
+  t_fail_all = false;
+  expect(oom == Code::kOom && id == 201, "open numbers: an OPEN that cannot be queued answers oom and spends its number");
+  expect(p.l0->send(e, open_header(201), {}, Ms(100)) == Code::kProtocol &&
+             p.l0->send(e, open_header(7), {}, Ms(100)) == Code::kProtocol,
+         "open numbers: a spent number and one below the last are refused");
+  expect(p.l0->open(e, h, {}, &id) == Code::kNone && id == 202 && SmallPair::message(*p.l1, &ev, Ms(3000)) &&
+             ev.msg.h.session == 202,
+         "open numbers: the next OPEN has the next number and nothing else was sent");
+  expect(p.l0->send(e, open_header(UINT32_MAX), {}, Ms(100)) == Code::kNone, "open numbers: the largest number is valid");
+  expect(p.l0->open(e, h, {}, &id) == Code::kPeerLost && id == 0, "open numbers: used up, open() gives none");
+  auto t = Clock::now();
+  while (since_ms(t) < 3000 && (p.l0->epoch() == e || p.l0->epoch() == 0)) std::this_thread::sleep_for(Ms(5));
+  const uint32_t e2 = p.l0->epoch();
+  expect(e2 != e && e2 != 0 && p.l0->open(e2, h, {}, &id) == Code::kNone && id == 1,
+         "open numbers: the next connection starts them again");
+}
+
+// What a bad frame costs, on a live connection with a sibling conversation: what the link can judge from the bytes
+// ends the connection; what needs a session's state reaches the stage and the connection stays.
+void test_violation_scope() {
+  Model m;
+  m.row_bytes = 4096;
+  OwnKey k0 = random_key(), k1 = random_key();
+  LinkConfig c1 = config(m, 1, true, k1, {k0.pub}), c0 = config(m, 0, false, k0, {k1.pub});
+  for (LinkConfig* c : {&c0, &c1}) {
+    c->fragment_bytes = 8192;
+    c->window = c->max_message = 16384;
+    c->ping_every = c->dead_after = Ms(20000);
+  }
+  Link l1(c1);
+  c0.port = l1.port();
+  struct Frame {
+    Kind kind;
+    uint32_t session;
+    uint64_t step;
+    uint32_t rows, flags, bytes;
+  };
+  const uint32_t more = flag::kMore;
+  struct Case {
+    const char* what;
+    std::vector<Frame> frames;
+    bool ends;
+  };
+  const std::vector<Case> cases = {
+      {"a gap between a chunk's fragments", {{Kind::Rows, 1, 0, 1, more, 4096}, {Kind::Rows, 1, 2, 1, 0, 4096}}, true},
+      {"ROWS without rows", {{Kind::Rows, 1, 0, 0, 0, 0}}, true},
+      {"ROWS bytes that are not its rows", {{Kind::Rows, 1, 0, 2, 0, 4096}}, true},
+      {"another kind inside a message", {{Kind::Open, 2, 0, 0, more, 10}, {Kind::Close, 2, 0, 0, 0, 0}}, true},
+      {"flags changed inside a message", {{Kind::Open, 2, 0, 0, more, 10}, {Kind::Open, 2, 0, 0, flag::kResume, 10}}, true},
+      {"a message above the largest", {{Kind::Open, 2, 0, 0, more, 8192}, {Kind::Open, 2, 0, 0, more, 8192},
+                                       {Kind::Open, 2, 0, 0, 0, 1}}, true},
+      {"a TOKEN to stage 1", {{Kind::Token, 1, 0, 0, 0, 0}}, true},
+      {"an ACK to stage 1", {{Kind::Ack, 1, 0, 0, 0, 0}}, true},
+      {"an ERROR to stage 1", {{Kind::Error, 1, 0, 0, 0, 4}}, true},
+      {"an OPEN of session 0", {{Kind::Open, 0, 0, 0, 0, 0}}, true},
+      {"an unknown flag", {{Kind::Open, 2, 0, 0, 1u << 9, 0}}, true},
+      {"a second HELLO", {{Kind::Hello, 0, 0, 0, 0, 0}}, true},
+      {"a gap between two chunks", {{Kind::Rows, 1, 0, 1, 0, 4096}, {Kind::Rows, 1, 5, 1, 0, 4096}}, false},
+      {"ROWS never opened", {{Kind::Rows, 9, 0, 1, 0, 4096}}, false},
+      {"a repeated OPEN", {{Kind::Open, 1, 0, 0, 0, 0}}, false},
+  };
+  for (const Case& c : cases) {
+    RawPeer p(c0, false);
+    expect(p.up(), std::string("violation, ") + c.what + ": connected");
+    if (!p.up()) continue;
+    Header h = open_header(1);
+    p.put(h, {});
+    for (const Frame& f : c.frames) {
+      h = Header{};
+      h.kind = f.kind;
+      h.session = f.session;
+      h.step = f.step;
+      h.rows = f.rows;
+      h.flags = f.flags;
+      p.put(h, std::vector<uint8_t>(f.bytes));
+    }
+    if (!c.ends) {
+      h = Header{};
+      h.kind = Kind::Close;
+      h.session = 1;  // the sibling's own next message still arrives
+      p.put(h, {});
+    }
+    // Events up to the connection's end, or the sibling's CLOSE.
+    Event ev;
+    bool closed = false, down = false;
+    int messages = 0;
+    std::string why;
+    auto t = Clock::now();
+    while (since_ms(t) < 3000 && !closed && !down) {
+      if (!l1.next(&ev, Ms(50))) continue;
+      if (ev.epoch != p.epoch) continue;
+      if (ev.type == Event::Type::kDown) {
+        down = ev.code == Code::kProtocol;
+        why = ev.why;
+        if (!down) break;
+      }
+      if (ev.type == Event::Type::kMessage) {
+        ++messages;
+        closed = ev.msg.h.kind == Kind::Close && ev.msg.h.session == 1;
+      }
+    }
+    if (c.ends) {
+      expect(down && !closed, std::string("violation, ") + c.what + ": ends the connection with a protocol error");
+    } else {
+      expect(closed && !down && messages == int(c.frames.size()) + 2 && l1.epoch() == p.epoch,
+             std::string("violation, ") + c.what + ": reaches the stage, the connection and the sibling stay (" +
+                 std::to_string(messages) + " messages " + why + ")");
+    }
+    // The next connection has the same number: this one's end must be seen first.
+    t = Clock::now();
+    if (!c.ends) {
+      h = Header{};
+      h.kind = Kind::Bye;
+      p.put(h, {});
+    }
+    while (since_ms(t) < 3000 && l1.epoch() != 0) std::this_thread::sleep_for(Ms(2));
+    while (l1.next(&ev, Ms(0))) {
+    }
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1042,6 +1519,8 @@ int main(int argc, char** argv) {
       {"two_stages", test_two_stages},
       {"drafts", test_drafts},
       {"three_stages", test_three_stages},
+      {"standin_positions", test_standin_positions},
+      {"rows_end_epoch", test_rows_end_epoch},
       {"not_connected", test_not_connected},
       {"faults", test_faults},
       {"ping_pong", test_ping_pong},
@@ -1051,6 +1530,9 @@ int main(int argc, char** argv) {
       {"verdict", test_verdict},
       {"next_no_alloc", test_next_no_alloc},
       {"send_oom", test_send_oom},
+      {"open_order", test_open_order},
+      {"open_numbers", test_open_numbers},
+      {"violations", test_violation_scope},
       {"io_oom", test_io_oom},
       {"io_oom_sustained", test_io_oom_sustained},
   };

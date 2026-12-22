@@ -134,6 +134,7 @@ struct DraftState {
   uint64_t context = 0;
   std::vector<uint32_t> prompt;
   std::vector<uint32_t> drafts;
+  uint64_t next = 0;  // stage 1: the committed position, where the next batch starts (past it: rejected drafts)
 };
 
 // The head stage's answer to a run of `rows` rows at `step` (decode_head): FINAL picks the last row, or every row of a
@@ -223,7 +224,7 @@ class Driver : private link::EpochOwner {
   StageModel& stage_;
   link::Link* link_;
   PrefixReuse* reuse_;
-  uint32_t next_session_ = 1;
+  uint32_t next_session_ = 1;  // without a link; with one the link numbers the conversations
 };
 
 // The last stage of a pair: takes OPEN, ROWS, CANCEL and CLOSE from the link it listens on, runs its layers, and
