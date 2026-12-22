@@ -287,6 +287,7 @@ add_test(NAME validate_selftest COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SO
 # GLM-5.3-Flash ladder rungs a and b without weights (docs/glm53-advisor-seq.md section 7).
 add_test(NAME glm53_manifest COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53/test_manifest.py)
 add_test(NAME glm53_ref_layers COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53/ref_layers.py)
+add_test(NAME glm53_w8_pack COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53/w8_pack.py)
 add_test(NAME glm53_nvfp4 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53/nvfp4.py)
 add_test(NAME glm53_ref_real COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53/test_ref_real.py)
 add_test(NAME glm53_audit_dsa COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53/test_audit_dsa.py)
@@ -419,6 +420,22 @@ foreach(k ${GLM53_KINDS})
   target_link_libraries(ragon-glm53-${k}-tests PRIVATE ragon_core)
   add_test(NAME glm53_${k} COMMAND ragon-glm53-${k}-tests ${CMAKE_CURRENT_BINARY_DIR}/glm53_fixtures)
   set_tests_properties(glm53_${k} PROPERTIES FIXTURES_REQUIRED glm53_fixtures)
+endforeach()
+# The 8-bit test must see each 8-bit kernel run: with one launch replaced by an empty kernel (RAGON_PROBE_SKIP), its
+# line is a FAIL. A test that shared the two arms' scratch passed with the mHC and MLA kernels missing.
+foreach(s "glm53_w8_pack=device pack == host rule .q." "glm53_linear_w8=lossless: linear == BF16 bits"
+          "glm53_linear_w8_f32=lossless: linear F32 out == BF16 bits" "glm53_embed_w8=lossless: embed == BF16 bits"
+          "glm53_mhc_project_w8=lossless: mhc_pre == BF16 bits"
+          "glm53_index_append_w8=lossless: dsa_append ape == BF16 bits"
+          "glm53_mla_absorb_w8=lossless: dsa_attend kv_b == BF16 bits"
+          "glm53_mla_expand_w8=lossless: dsa_attend kv_b == BF16 bits")
+  string(FIND "${s}" "=" eq)
+  string(SUBSTRING "${s}" 0 ${eq} launch)
+  math(EXPR eq "${eq} + 1")
+  string(SUBSTRING "${s}" ${eq} -1 line)
+  add_test(NAME glm53_w8_skip_${launch} COMMAND ragon-glm53-w8-tests ${CMAKE_CURRENT_BINARY_DIR}/glm53_fixtures)
+  set_tests_properties(glm53_w8_skip_${launch} PROPERTIES FIXTURES_REQUIRED glm53_fixtures
+                       ENVIRONMENT "RAGON_PROBE_SKIP=${launch}" PASS_REGULAR_EXPRESSION "w8 ${line} +FAIL")
 endforeach()
 # The GLM-5.3 stages' memory guard (host only): the load refusal and the watchdog on a fake /proc/meminfo (the
 # exit-code check forks: not on Windows, where the stages do not run).
