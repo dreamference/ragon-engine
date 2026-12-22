@@ -23,6 +23,7 @@ add_library(ragon_metal STATIC
   src/backend/metal/model.mm
   src/backend/metal/stage_ranges.cpp
   src/backend/metal/stage_buffers.mm
+  src/backend/metal/flash_next.mm
   src/backend/metal/ane_plan.cpp
   src/backend/metal/ane_ffn.mm
   src/core/accept.cpp
@@ -137,6 +138,17 @@ add_executable(ragon-mac-stage-command-tests tests/mac_stage_command_tests.cpp)
 target_link_libraries(ragon-mac-stage-command-tests PRIVATE ragon_mac_stage)
 add_test(NAME mac_stage_command COMMAND ragon-mac-stage-command-tests)
 add_test(NAME mac_stage_command_built COMMAND ragon-mac-stage-command-tests $<TARGET_FILE:ragon-mac-stage>)
+# The chain's DeltaNet block: the CPU reference against the published model code's values (host only), and the Metal
+# operators against the reference. A checkpoint's directory as a second argument adds layer 0's own weights to both.
+add_executable(ragon-flash-next-tests tests/flash_next_tests.cpp)
+target_include_directories(ragon-flash-next-tests PRIVATE src tests)
+target_link_libraries(ragon-flash-next-tests PRIVATE nlohmann_json::nlohmann_json Threads::Threads)
+add_test(NAME flash_next COMMAND ragon-flash-next-tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/flash_next)
+add_executable(ragon-metal-flash-next-tests tests/metal_flash_next_tests.mm)
+target_compile_options(ragon-metal-flash-next-tests PRIVATE -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+target_include_directories(ragon-metal-flash-next-tests PRIVATE tests)
+target_link_libraries(ragon-metal-flash-next-tests PRIVATE ragon_metal nlohmann_json::nlohmann_json Threads::Threads)
+add_test(NAME metal_flash_next COMMAND ragon-metal-flash-next-tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/flash_next)
 
 # The serving gate's quick check (bench/gate/gate_test.py: the pass rule, the ballast's arithmetic, macOS's memory
 # readings), the same test the CUDA build runs; no GPU, no weights.

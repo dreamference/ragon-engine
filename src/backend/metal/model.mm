@@ -757,14 +757,6 @@ void Model::gemv(const Lin& l, View x, View y, int T, int ldx, int ldy, bool add
   if (prof_ == 4) pm_sync(e, 2);
 }
 
-struct NormArgs {
-  uint32_t n, rpt, ldt, ldh, ldo_t, ldo_h;
-  float eps;
-  uint32_t mode;
-  float scale;
-  uint32_t half_out, tvalid;
-};
-
 void Model::norm(View x, View w, View z, View out, int rows, int n, int rpt, int ldt, int ldh, int ldo_t,
                  int ldo_h, int mode, float scale, const Lin* next, int T) {
   const bool ho = xh_fuse_ && next && T > 0 && mm_fused(*next, T) && int(next->K) == ldo_t && rows == T * rpt &&

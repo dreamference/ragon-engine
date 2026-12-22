@@ -69,6 +69,8 @@ LAYERS: dict[str, tuple[str, ...]] = {
         # One stage of the Mac advisor chain: its checkpoint ranges and the buffers over them.
         "src/backend/metal/stage_ranges.hpp", "src/backend/metal/stage_ranges.cpp",
         "src/backend/metal/stage_buffers.hpp", "src/backend/metal/stage_buffers.mm",
+        # Its DeltaNet block over those buffers, and the rows it looks up in the n-gram table.
+        "src/backend/metal/flash_next.hpp", "src/backend/metal/flash_next.mm", "src/backend/metal/ngram_rows.hpp",
         # Drafting on the host: the draft tree's shape, the context lookup, the acceptance rule that checks a draft
         # against the model's rows, and the Metal arguments built from them. The engine calls them; both backends' models use them.
         "src/core/tree.hpp", "src/core/tree.cpp", "src/core/lookup.hpp", "src/core/lookup.cpp", "src/core/accept.hpp",
