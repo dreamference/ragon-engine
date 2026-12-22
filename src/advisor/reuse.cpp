@@ -4,7 +4,6 @@
 #include <stdexcept>
 #include <string>
 
-#include <nlohmann/json.hpp>
 
 #include "advisor/pair.hpp"
 
@@ -89,9 +88,18 @@ std::vector<uint32_t> PrefixReuse::have(const std::vector<uint32_t>& prompt) con
 }
 
 std::string PrefixReuse::offer(const std::vector<uint32_t>& prompt, const std::vector<uint32_t>& have) const {
-  return nlohmann::json{{"prompt_tokens", prompt.size()},
-                        {"reuse", {{"stride", stride_}, {"have", have}, {"tokens", prompt}}}}
-      .dump();
+  // Written directly: a JSON object allocates in its noexcept destructor, which ends the process when memory is out.
+  std::string out = "{\"prompt_tokens\":" + std::to_string(prompt.size()) + ",\"reuse\":{\"have\":[";
+  const auto list = [&out](const std::vector<uint32_t>& ids) {
+    for (size_t i = 0; i < ids.size(); ++i) {
+      if (i) out += ',';
+      out += std::to_string(ids[i]);
+    }
+  };
+  list(have);
+  out += "],\"stride\":" + std::to_string(stride_) + ",\"tokens\":[";
+  list(prompt);
+  return out += "]}}";
 }
 
 bool PrefixReuse::restore(uint32_t session, const std::vector<uint32_t>& prompt, uint32_t at) {

@@ -18,7 +18,6 @@
 #include <openssl/ssl.h>
 
 #include <algorithm>
-#include <cassert>
 #include <cerrno>
 #include <cstring>
 #include <random>
@@ -87,6 +86,47 @@ bool read_all(SSL* ssl, uint8_t* p, size_t n) {
   }
   return true;
 }
+
+// The peer's HELLO, read event by event: a parsed JSON object allocates in its noexcept destructor, so one failed
+// allocation there would end the process instead of the handshake. Members it does not know are ignored.
+struct HelloReader : nlohmann::json_sax<nlohmann::json> {
+  Identity peer;
+  uint64_t row_bytes = 0, stage = 0, stages = 0, window = 0, fragment = 0, message = 0;
+  bool read(const std::string& text) {
+    return nlohmann::json::sax_parse(text, this) && seen_ == 0xff && row_bytes <= UINT32_MAX && stage <= UINT32_MAX &&
+           stages <= UINT32_MAX;
+  }
+
+  bool null() override { return true; }
+  bool boolean(bool) override { return true; }
+  bool number_integer(number_integer_t) override { return true; }
+  bool number_float(number_float_t, const string_t&) override { return true; }
+  bool binary(binary_t&) override { return true; }
+  bool number_unsigned(number_unsigned_t v) override {
+    uint64_t* const to[] = {&row_bytes, &stage, &stages, &window, &fragment, &message};
+    if (depth_ == 1 && member_ >= 2 && member_ < 8) *to[member_ - 2] = v, seen_ |= 1u << member_;
+    return true;
+  }
+  bool string(string_t& v) override {
+    if (depth_ == 1 && member_ < 2) (member_ ? peer.manifest : peer.build) = v, seen_ |= 1u << member_;
+    return true;
+  }
+  bool key(string_t& k) override {
+    static constexpr const char* names[] = {"build", "manifest", "row_bytes", "stage",
+                                            "stages", "window", "fragment_bytes", "max_message"};
+    if (depth_ == 1) for (member_ = 0; member_ < 8 && k != names[member_]; ++member_) {}
+    return true;
+  }
+  bool start_object(std::size_t) override { return ++depth_, true; }
+  bool end_object() override { return --depth_, true; }
+  bool start_array(std::size_t) override { return depth_ += 2, true; }  // a top-level array's items are no members
+  bool end_array() override { return depth_ -= 2, true; }
+  bool parse_error(std::size_t, const std::string&, const nlohmann::detail::exception&) override { return false; }
+
+ private:
+  int depth_ = 0;
+  unsigned member_ = 8, seen_ = 0;  // seen_: one bit a member of the right type
+};
 
 // HELLO payloads are small; anything larger is not a stage.
 constexpr uint32_t kMaxHelloBytes = 16u << 10;
@@ -430,10 +470,9 @@ bool Link::next(Event* e, Ms wait, uint32_t expected_epoch) {
     // brought them made the session's entry, so this moves bytes within it and allocates nothing: a message is
     // either still queued or delivered with its credit due, never half accounted.
     const uint64_t n = e->msg.payload.size();
-    if (n) {
-      auto it = received_.find(e->msg.h.session);
-      assert(it != received_.end() && it->second.held >= n);
-      it->second.held -= n;
+    auto it = received_.find(e->msg.h.session);
+    if (n > 0 && it != received_.end()) {
+      it->second.held -= std::min(it->second.held, n);
       it->second.due += n;
       wake();
     }
@@ -516,30 +555,28 @@ bool Link::validate(Conn& c, bool dialer, std::string* why) {
 
 bool Link::hello_exchange(Conn& c, bool dialer, std::string* why) {
   auto mine = [&]() {
-    nlohmann::json j = {{"build", cfg_.me.build},       {"manifest", cfg_.me.manifest},
-                        {"row_bytes", cfg_.me.row_bytes}, {"stage", cfg_.me.stage},
-                        {"stages", cfg_.me.stages},       {"fragment_bytes", cfg_.fragment_bytes},
-                        {"max_message", cfg_.max_message}, {"window", cfg_.window}};
-    return j.dump();
+    const auto text = [](const std::string& s) { return nlohmann::json(s).dump(); };
+    const auto field = [](const char* name, uint64_t v) { return std::string(",\"") + name + "\":" + std::to_string(v); };
+    return "{\"build\":" + text(cfg_.me.build) + ",\"manifest\":" + text(cfg_.me.manifest) +
+           field("row_bytes", cfg_.me.row_bytes) + field("stage", cfg_.me.stage) + field("stages", cfg_.me.stages) +
+           field("fragment_bytes", cfg_.fragment_bytes) + field("max_message", cfg_.max_message) +
+           field("window", cfg_.window) + "}";
   };
   auto parse = [&](const std::string& text, std::string* err) -> bool {
-    try {
-      auto j = nlohmann::json::parse(text);
-      c.peer.build = j.at("build").get<std::string>();
-      c.peer.manifest = j.at("manifest").get<std::string>();
-      c.peer.row_bytes = j.at("row_bytes").get<uint32_t>();
-      c.peer.stage = j.at("stage").get<uint32_t>();
-      c.peer.stages = j.at("stages").get<uint32_t>();
-      c.peer_window = j.at("window").get<uint64_t>();
-      if (j.at("fragment_bytes").get<uint32_t>() != cfg_.fragment_bytes ||
-          j.at("max_message").get<uint64_t>() != cfg_.max_message) {
-        *err = "fragment or message size differs";
-        return false;
-      }
-    } catch (const std::exception& e) {
-      *err = std::string("unreadable HELLO: ") + e.what();
+    HelloReader hello;
+    if (!hello.read(text)) {
+      *err = "unreadable HELLO";
       return false;
     }
+    if (hello.fragment != cfg_.fragment_bytes || hello.message != cfg_.max_message) {
+      *err = "fragment or message size differs";
+      return false;
+    }
+    c.peer = std::move(hello.peer);
+    c.peer.row_bytes = uint32_t(hello.row_bytes);
+    c.peer.stage = uint32_t(hello.stage);
+    c.peer.stages = uint32_t(hello.stages);
+    c.peer_window = hello.window;
     *err = identity_mismatch(c.peer, c.peer_window);
     return err->empty();
   };

@@ -151,6 +151,23 @@ same one:
    needs a chunk of at least K + 1 rows to start.
 4. `oom`: no place for one more conversation.
 
+Which function a message reaches follows from its session's state. Stage 1 keeps the open conversations and the greatest
+`OPEN` number it has seen on the connection, refused ones included; a number that is not open is *ended* at or below it
+and *absent* above it.
+
+| State | `OPEN` | `ROWS` | `CLOSE`, `CANCEL` |
+|---|---|---|---|
+| absent | admitted, or one `ERROR` | the connection ends (`protocol`) | ignored |
+| prompt | the connection ends (`protocol`) | `ACK`, or `TOKEN` at the prompt's end | released |
+| decode | the connection ends (`protocol`) | `TOKEN` | released |
+| ended | the connection ends (`protocol`) | dropped without an answer | ignored |
+
+A refused or failed request of an open conversation releases it and is answered by one `ERROR`; the others on the
+connection go on. A `CLOSE` or `CANCEL` with flags, a step, rows or bytes is such a failure in an open conversation and
+ends the connection otherwise. The bytes of every message stage 1 takes return as credit once, also those it drops. When
+an `ERROR`, `CLOSE` or `CANCEL` cannot be queued, its sender ends the connection, so the other end releases the
+conversation with it; an answer whose `CLOSE` was not queued fails, also when its last token had arrived.
+
 An allocation that fails after admission is that request's `ERROR` `oom`. Any message
 whose handling fails on stage 1 ends that conversation with `ERROR`, never the stage; on the link, handing a message
 to the stage allocates nothing (its credit is accounted in the entry its frames made), a send that cannot allocate
