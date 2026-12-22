@@ -220,6 +220,14 @@ find_package(Python3 REQUIRED COMPONENTS Interpreter)
 find_package(Threads REQUIRED)
 enable_testing()
 
+add_custom_target(check COMMAND ${CMAKE_CTEST_COMMAND} -L check --output-on-failure USES_TERMINAL)
+
+# A bench used as a CTest command also has to be built by a clean check target.
+function(add_glm53_linear_check test program)
+  add_dependencies(check ${program})
+  add_test(NAME ${test} COMMAND ${program} --check)
+endfunction()
+
 # Host-only tests: the scheduler's and the server's policies, no GPU.
 add_executable(ragon-draft-guard-tests tests/draft_guard_tests.cpp)  # host only: the guard's policy (BACKLOG 10)
 target_include_directories(ragon-draft-guard-tests PRIVATE src)
@@ -282,6 +290,11 @@ if(NOT WIN32)  # host only: the same stage's loader, with the device's buffers r
 endif()
 add_executable(ragon-glm53-linear-order-tests bench/glm53_linear/order_test.cpp)  # host only: the blocked projection's order
 add_test(NAME glm53_linear_order COMMAND ragon-glm53-linear-order-tests)
+add_executable(glm53-linear-bench-fixture EXCLUDE_FROM_ALL bench/glm53_linear/bench_fixture.cpp)
+target_include_directories(glm53-linear-bench-fixture PRIVATE bench/glm53_linear/test_device src)
+add_glm53_linear_check(glm53_linear_host_check glm53-linear-bench-fixture)
+add_test(NAME glm53_linear_bench_faults COMMAND ${Python3_EXECUTABLE}
+         ${CMAKE_CURRENT_SOURCE_DIR}/bench/glm53_linear/bench_faults.py $<TARGET_FILE:glm53-linear-bench-fixture>)
 
 add_executable(ragon-mini-http-tests tests/mini_http_tests.cpp src/serve/mini_http.cpp)
 target_include_directories(ragon-mini-http-tests PRIVATE src)
@@ -434,9 +447,8 @@ endforeach()
 # rule): the test compares its bits with the stage's kernel; run without --check for the times.
 add_executable(glm53-linear-bench bench/glm53_linear/bench.cu bench/glm53_linear/wide.cu)
 set_source_files_properties(bench/glm53_linear/wide.cu PROPERTIES COMPILE_OPTIONS -fmad=false)
-target_include_directories(glm53-linear-bench PRIVATE tests)
 target_link_libraries(glm53-linear-bench PRIVATE ragon_core)
-add_test(NAME glm53_linear_wide COMMAND glm53-linear-bench --check)
+add_glm53_linear_check(glm53_linear_wide glm53-linear-bench)
 # Rung c: a stage of the real checkpoint against tests/glm53/ref_real.py's dumps (needs both; not a ctest).
 add_executable(ragon-glm53-stage-check tests/glm53_stage_check.cu)
 target_include_directories(ragon-glm53-stage-check PRIVATE tests)
@@ -573,5 +585,4 @@ foreach(t IN LISTS _ragon_tests)
 endforeach()
 get_property(_ragon_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
 list(FILTER _ragon_targets INCLUDE REGEX "-tests$")
-add_custom_target(check COMMAND ${CMAKE_CTEST_COMMAND} -L check --output-on-failure USES_TERMINAL)
 add_dependencies(check ${_ragon_targets})
