@@ -213,10 +213,11 @@ void encode_recurrence(Queue& q, const Shape& s, View x, View a, View b, View S,
 }
 
 void encode_gated_norm(Queue& q, const Shape& s, View w, View y, View z, uint32_t T) {
-  id<MTLComputeCommandEncoder> e = start(q, "rmsnorm_rows", {y, w, z, y});
-  bind_args(e, 4, NormArgs{s.Dv, s.Hv, s.values(), s.Dv, s.values(), s.Dv, kEps, 4, 1, 0, 0});
+  id<MTLComputeCommandEncoder> e = start(q, "rmsnorm_rows", {y, w, y, y});
+  bind_args(e, 4, NormArgs{s.Dv, s.Hv, s.values(), s.Dv, s.values(), s.Dv, kEps, 3, 1, 0, 0});
   [e setBuffer:y.buf offset:y.off atIndex:5];
   groups(q, e, size_t(T) * s.Hv);
+  threads(q, start(q, "sigmoid_mul", {y, z}), MTLSizeMake(size_t(T) * s.values(), 1, 1));
 }
 
 void encode_stream_inject(Queue& q, const Shape& s, View gate, View y, View h, uint32_t T) {
