@@ -233,9 +233,19 @@ Result Front::generate(const std::vector<uint32_t>& prompt, uint32_t max_new) {
     r.why = "the pair is not connected";
     return r;  // Ragon never waits on a missing peer
   }
-  uint32_t id = next_session_++;
+  Header open;
+  open.kind = Kind::Open;
+  std::string json = "{\"prompt_tokens\":" + std::to_string(prompt.size()) + "}";
+  uint32_t id = 0;
   {
+    // Under the mailboxes' lock: the conversation has its box before an answer or the connection's end is dispatched.
     std::lock_guard lk(mu_);
+    Code c = out_.open(out_epoch, open, std::vector<uint8_t>(json.begin(), json.end()), &id);
+    if (c != Code::kNone) {
+      r.code = c;
+      r.why = std::string("send: ") + code_name(c);
+      return r;
+    }
     Mailbox& box = boxes_[id];
     box.out_epoch = out_epoch;
     box.in_epoch = in_epoch;
@@ -262,10 +272,6 @@ Result Front::generate(const std::vector<uint32_t>& prompt, uint32_t max_new) {
     }
     return c == Code::kNone;
   };
-  Header open;
-  open.kind = Kind::Open;
-  std::string json = "{\"prompt_tokens\":" + std::to_string(prompt.size()) + "}";
-  if (!send(open, std::vector<uint8_t>(json.begin(), json.end()), cfg_.chunk_deadline)) return finish(r.code, r.why);
 
   History hist;
   size_t f = m_.floats();

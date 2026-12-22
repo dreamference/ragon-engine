@@ -119,7 +119,6 @@ class Front {
   std::mutex mu_;
   std::condition_variable cv_;
   std::map<uint32_t, Mailbox> boxes_;
-  std::atomic<uint32_t> next_session_{1};
   std::atomic<uint64_t> drafted_{0}, accepted_{0};
   std::atomic<bool> stop_{false};
   std::thread in_thread_, out_thread_;

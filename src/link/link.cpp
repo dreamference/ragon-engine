@@ -253,7 +253,8 @@ Code Link::send(uint32_t epoch, Header h, std::vector<uint8_t> payload, Ms wait)
   auto deadline = Clock::now() + wait;
   for (;;) {
     if (stopping_) return Code::kStopped;
-    if (epoch_ == 0 || epoch != epoch_) return Code::kPeerLost;
+    if (epoch_ == 0 || epoch != epoch_ || drain_epoch_ == epoch_) return Code::kPeerLost;
+    if (h.kind == Kind::Open && open_epoch_ == epoch_ && h.session <= epoch_open_) return Code::kProtocol;
     auto it = out_.find(h.session);
     uint64_t outstanding = it == out_.end() ? 0 : it->second.outstanding;
     if (outstanding + payload.size() <= peer_window_) break;
@@ -261,9 +262,20 @@ Code Link::send(uint32_t epoch, Header h, std::vector<uint8_t> payload, Ms wait)
       return Code::kWindowFull;
     }
   }
-  // The bytes count against the window only once the message is queued: an allocation that fails (the session's
-  // entry, the queue's block) queues nothing, charges nothing and answers kOom, so no credit is held for bytes never
-  // sent.
+  if (h.kind == Kind::Open) {
+    epoch_open_ = h.session;  // spent even when it cannot be queued: a number names one OPEN
+    open_epoch_ = epoch_;
+    last_open_ = std::max(last_open_, h.session);
+  }
+  const Code c = enqueue_locked(h, std::move(payload));
+  lk.unlock();
+  if (c == Code::kNone) wake();
+  return c;
+}
+
+// The bytes count against the window only once the message is queued: an allocation that fails (the session's entry,
+// the queue's block) queues nothing, charges nothing and answers kOom, so no credit is held for bytes never sent.
+Code Link::enqueue_locked(Header h, std::vector<uint8_t> payload) {
   try {
     auto [it, fresh] = out_.try_emplace(h.session);
     try {
@@ -273,12 +285,36 @@ Code Link::send(uint32_t epoch, Header h, std::vector<uint8_t> payload, Ms wait)
       throw;
     }
     it->second.outstanding += h.bytes;
+    if (h.kind == Kind::Open) it->second.opening = true;
   } catch (const std::bad_alloc&) {
     return Code::kOom;
   }
-  lk.unlock();
-  wake();
   return Code::kNone;
+}
+
+Code Link::open(uint32_t epoch, Header h, std::vector<uint8_t> payload, uint32_t* session) {
+  *session = 0;
+  if (h.kind != Kind::Open) throw std::invalid_argument("open() carries an OPEN only");
+  if (payload.size() > cfg_.max_message) throw std::invalid_argument("message above the largest allowed");
+  if (h.flags & flag::kMore) throw std::invalid_argument("MORE is the link's own flag");
+  h.bytes = uint32_t(payload.size());
+  Code c = Code::kPeerLost;
+  {
+    std::lock_guard lk(mu_);
+    if (stopping_) return Code::kStopped;
+    if (epoch_ == 0 || epoch != epoch_ || drain_epoch_ == epoch_) return Code::kPeerLost;
+    if (last_open_ == UINT32_MAX) {
+      drain_epoch_ = epoch_;  // the I/O thread ends the connection and starts the numbers again
+    } else {
+      // Numbered and queued under one lock: no later number can be queued first.
+      h.session = *session = ++last_open_;
+      epoch_open_ = h.session;
+      open_epoch_ = epoch_;
+      c = enqueue_locked(h, std::move(payload));
+    }
+  }
+  wake();
+  return c;
 }
 
 bool Link::next(Event* e, Ms wait) {
@@ -588,7 +624,8 @@ void Link::adopt_locked(Conn c) {
   // closed and the link stays as it was (down), and the peer dials again.
   std::unique_ptr<Checker> checker;
   try {
-    checker = std::make_unique<Checker>(c.epoch, cfg_.me.row_bytes, cfg_.fragment_bytes, cfg_.max_message);
+    checker = std::make_unique<Checker>(c.epoch, cfg_.me.row_bytes, cfg_.fragment_bytes, cfg_.max_message,
+                                        inbound(cfg_.listen, cfg_.me.stage, cfg_.me.stages));
     Event e;
     e.type = Event::Type::kUp;
     e.epoch = c.epoch;
@@ -635,11 +672,18 @@ bool Link::fill_write_buffer() {
       if (due->second.held == 0) received_.erase(due);
     } else {
       // The session whose head message has the fewest bytes left goes first: a decode row overtakes a prefill chunk.
+      // Except that OPENs go in the order of their numbers, which is the order they were queued in: a later one starts
+      // only after the last byte of the one before it (this buffer is refilled only once written in full), so the peer
+      // completes them in that order and a number below the last one it saw is never a new conversation.
+      bool opening = false;  // an earlier OPEN is still to be written
       auto best = out_.end();
       size_t best_left = SIZE_MAX;
       for (auto it = out_.begin(); it != out_.end(); ++it) {
         if (it->second.q.empty()) continue;
         const OutMsg& m = it->second.q.front();
+        const bool held = opening && m.h.kind == Kind::Open;
+        opening = opening || it->second.opening;
+        if (held) continue;
         size_t left = m.payload.size() - m.off;
         if (left < best_left) {
           best_left = left;
@@ -667,7 +711,10 @@ bool Link::fill_write_buffer() {
       if (take) std::memcpy(wbuf_.data() + kHeaderBytes, m.payload.data() + m.off, take);
       src = wbuf_.data();
       m.off += take;
-      if (m.off == total) best->second.q.pop_front();
+      if (m.off == total) {
+        if (h.kind == Kind::Open) best->second.opening = false;
+        best->second.q.pop_front();
+      }
       if (best->second.q.empty() && best->second.outstanding == 0) out_.erase(best);
     }
     lk.unlock();
@@ -757,6 +804,13 @@ void Link::io_loop() {
       {
         std::unique_lock lk(mu_);
         if (stopping_) break;
+        if (drain_epoch_ != 0) {
+          if (conn_.fd >= 0 && epoch_ == drain_epoch_) {
+            drop_locked(Code::kPeerLost, "the session numbers are used up");
+          }
+          drain_epoch_ = 0;
+          last_open_ = epoch_ != 0 && open_epoch_ == epoch_ ? epoch_open_ : 0;
+        }
         if (incoming_) {
           // The listener's peer came back on a new connection: the old one is dead even if no error showed yet.
           if (conn_.fd >= 0) drop_locked(Code::kPeerLost, "replaced by a new connection from the peer");

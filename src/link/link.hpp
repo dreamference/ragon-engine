@@ -87,8 +87,14 @@ class Link {
   // Queues a session message for the connection `epoch`. Blocks while the session's window at the receiver is full
   // (back-pressure), at most `wait`: kWindowFull then. kPeerLost when the connection is down or not `epoch`.
   // kOom when queueing it cannot allocate (nothing queued or charged). The link fills in epoch, seq and bytes and
-  // splits the message into fragments.
+  // splits the message into fragments. An OPEN sent here keeps its number (a stage forwarding one): kProtocol, and
+  // nothing queued, unless the number is above every OPEN's before it on this connection.
   Code send(uint32_t epoch, Header h, std::vector<uint8_t> payload, Ms wait);
+  // Numbers a conversation and queues its OPEN in one step, so OPENs are queued, written and delivered in the order of
+  // their numbers: nonzero, increasing, never given twice (*session; also when the OPEN could not be queued, and then
+  // nothing was). Never blocks: a new conversation has its whole window. Once the numbers are used up the connection is
+  // drained (kPeerLost) and the next one starts them again.
+  Code open(uint32_t epoch, Header h, std::vector<uint8_t> payload, uint32_t* session);
   // The next event, waiting at most `wait`; false on timeout or when stopped.
   bool next(Event* e, Ms wait);
   uint32_t epoch() const;
@@ -114,6 +120,7 @@ class Link {
   struct OutSession {
     std::deque<OutMsg> q;
     uint64_t outstanding = 0;  // payload bytes queued or sent and not yet credited back
+    bool opening = false;      // its OPEN is queued and its last fragment not yet written
   };
 
   void connector_loop();
@@ -127,6 +134,7 @@ class Link {
   // Never throws: the reason in words is best effort, the DOWN event always reaches next() (lost_).
   void drop_locked(Code code, const std::string& why);
   void drop_oom();  // an allocation failed on the I/O thread: the connection ends
+  Code enqueue_locked(Header h, std::vector<uint8_t> payload);  // kOom: nothing queued or charged
   bool fill_write_buffer();
   void handle_frame(const Header& h, const uint8_t* payload);
   void wake();
@@ -146,6 +154,10 @@ class Link {
   int conn_fd_ = -1;              // the current connection's socket, for stats()
   uint64_t peer_window_ = 0;
   std::map<uint32_t, OutSession> out_;
+  uint32_t last_open_ = 0;     // the highest session number given to an OPEN; open() goes on from it
+  uint32_t open_epoch_ = 0;    // the connection epoch_open_ belongs to
+  uint32_t epoch_open_ = 0;    // the highest number of an OPEN on that connection
+  uint32_t drain_epoch_ = 0;   // a connection to end because the session numbers are used up; it takes no more messages
   struct Received {
     uint64_t held = 0;  // payload bytes received and not yet taken by the stage
     uint64_t due = 0;   // payload bytes the stage took, to return to the sender as CREDIT

@@ -640,7 +640,7 @@ Answer Driver::generate(const std::vector<uint32_t>& prompt, const GenerateConfi
   // other until the store keeps the draft layer too.
   if (g.draft && reuse_) throw std::invalid_argument("drafts with context reuse: refused (no draft-layer cache stored)");
   Answer a;
-  const uint32_t session = next_session_++;
+  uint32_t session = link_ ? 0 : next_session_++;  // with a link: its OPEN's number, 0 until that is queued
   const uint32_t epoch = link_ ? link_->epoch() : 0;
   if (link_ && epoch == 0) {
     a.code = Code::kPeerLost;
@@ -657,8 +657,22 @@ Answer Driver::generate(const std::vector<uint32_t>& prompt, const GenerateConfi
     }
     return c == Code::kNone;
   };
+  // The link numbers the conversation as it queues the OPEN, so the OPENs of one connection arrive in number order.
+  auto open_peer = [&](Header h, std::vector<uint8_t> payload) {
+    h.kind = Kind::Open;
+    uint32_t id = 0;
+    const Code c = link_->open(epoch, h, std::move(payload), &id);
+    if (c != Code::kNone) {
+      a.code = c;
+      a.why = std::string("send: ") + link::code_name(c);
+      return false;
+    }
+    session = id;
+    return true;
+  };
   auto finish = [&](Answer::End end) {
     a.end = end;
+    if (session == 0) return a;  // no OPEN went out: nothing is open on either stage
     if (link_) {
       Header h;
       h.kind = end == Answer::End::kFailed ? Kind::Cancel : Kind::Close;
@@ -722,17 +736,13 @@ Answer Driver::generate(const std::vector<uint32_t>& prompt, const GenerateConfi
   };
 
   try {
-    stage_.open(session);
     std::chrono::steady_clock::time_point t0;
     uint32_t from = 0;
     if (!reuse_) {
-      if (link_) {
-        Header open;
-        open.kind = Kind::Open;
-        if (!send(open, open_payload(prompt, g.draft, stage_.max_context()), g.chunk_deadline)) {
-          return finish(Answer::End::kFailed);
-        }
+      if (link_ && !open_peer({}, open_payload(prompt, g.draft, stage_.max_context()))) {
+        return finish(Answer::End::kFailed);
       }
+      stage_.open(session);
       t0 = std::chrono::steady_clock::now();
     } else {
       // With reuse the prefill's time starts before the points are found: the offer, the OPEN and stage 1's answer
@@ -742,13 +752,11 @@ Answer Driver::generate(const std::vector<uint32_t>& prompt, const GenerateConfi
       const std::vector<uint32_t> have = reuse_->have(prompt);  // largest first
       if (link_) {
         Header open;
-        open.kind = Kind::Open;
         open.flags = flag::kResume;  // the first chunk starts where stage 1 answers, at most at have[0]
         open.step = have.empty() ? 0 : have[0];
         const std::string json = reuse_->offer(prompt, have);
-        if (!send(open, std::vector<uint8_t>(json.begin(), json.end()), g.chunk_deadline)) {
-          return finish(Answer::End::kFailed);
-        }
+        if (!open_peer(open, std::vector<uint8_t>(json.begin(), json.end()))) return finish(Answer::End::kFailed);
+        stage_.open(session);
         // Stage 1 answers by an empty ACK at the point it resumed from: one this stage named, or 0.
         Message m;
         if (!wait_answer(session, epoch, g.chunk_deadline, &m, &a)) return finish(Answer::End::kFailed);
@@ -761,8 +769,9 @@ Answer Driver::generate(const std::vector<uint32_t>& prompt, const GenerateConfi
           return finish(Answer::End::kFailed);
         }
         from = uint32_t(m.h.step);
-      } else if (!have.empty()) {
-        from = have[0];
+      } else {
+        stage_.open(session);
+        if (!have.empty()) from = have[0];
       }
       if (from != 0 && !reuse_->restore(session, prompt, from)) {
         a.code = Code::kProtocol;
@@ -961,8 +970,13 @@ void StageServer::handle(const Event& e) {
     fail(id, e.epoch, Code::kProtocol, why);
     return;
   }
-  // After a drafted batch the next one may start inside it (the link's check holds it to the batch): the rows past
-  // that start were rejected drafts.
+  // After a drafted batch the next one starts at the committed position, inside it when drafts were rejected: the rows
+  // past that start are dropped. The link judges no position between chunks, so any other start is refused here.
+  if (ds.k > 0 && in.step != ds.next) {
+    fail(id, e.epoch, Code::kProtocol,
+         "rows at " + std::to_string(in.step) + ", the conversation continues at " + std::to_string(ds.next));
+    return;
+  }
   if (ds.k > 0 && in.step < stage_.position(id)) {
     try {
       stage_.rewind(id, in.step);
@@ -1012,6 +1026,7 @@ void StageServer::handle(const Event& e) {
     uint32_t kept = 0;
     std::vector<uint32_t> drafts;
     std::vector<Pick> picks = head_answer(stage_, id, ds, in.step, in.rows, final, drafted, &kept, &drafts);
+    ds.next = drafted ? in.step + kept + 1 : in.step + in.rows;
     if (final) {
       out.kind = Kind::Token;
       for (uint32_t d : drafts) picks.push_back(Pick{d, 0.f, 0});
