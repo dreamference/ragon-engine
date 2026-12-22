@@ -530,7 +530,7 @@ add_dependencies(validate ragon-run)
 if(TARGET ragon-serve)
   # Each file starts the built server on a generated checkpoint. None is gated on a build option: a server built
   # without RAGON_GRAMMAR fails tiny_structured. One at a time: they share the GPU.
-  foreach(t tiny_chat tiny_structured)
+  foreach(t tiny_chat tiny_structured tiny_context_limit)
     add_test(NAME ${t} COMMAND ${CMAKE_COMMAND} -E env RAGON_SERVE_BIN=$<TARGET_FILE:ragon-serve>
              ${Python3_EXECUTABLE} -m pytest -q ${CMAKE_CURRENT_SOURCE_DIR}/tests/server/${t}.py)
     set_tests_properties(${t} PROPERTIES LABELS validate TIMEOUT 120 RUN_SERIAL TRUE)
