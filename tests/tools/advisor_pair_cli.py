@@ -164,6 +164,23 @@ class StageCli(unittest.TestCase):
         answers = [json.loads(line)["ids"] for line in stdout.splitlines()]
         self.assertEqual(answers, [expected] * 3)
 
+    def test_preflight_only(self):
+        dirs = self.stores(2, "pack")
+        common = [BINARY, "--ckpt", dirs[1], "--stage", "1", "--layers", "2-3"]
+        common += ["--listen", "localhost:0", "--link-key", self.keys[1]]
+        common += ["--link-peers", f"{self.keys[0]}.pub", "--preflight-only"]
+        env = {**os.environ, "RAGON_ADVISOR_WINDOWS_PAIR": "1"}
+        # A stage that went on to load would listen until the timeout.
+        run = subprocess.run(
+            [*common, "--stage-cuts", "2"], env=env, capture_output=True, text=True, timeout=10
+        )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("stage 1: plans", run.stderr)
+        self.assertNotIn("loaded", run.stderr)
+        run = subprocess.run(common, env=env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(run.returncode, 2, run.stderr)
+        self.assertIn("--preflight-only needs shared stage cuts", run.stderr)
+
     def test_legacy_pair(self):
         result = self.start_chain(self.stores(2, "full"), [2], shared=False)
         self.check_answers(result)

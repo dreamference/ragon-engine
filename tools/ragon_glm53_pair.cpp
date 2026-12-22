@@ -23,6 +23,9 @@
 // checkpoint at the same cut: HELLO refuses anything else.
 // A stage refuses to load, and exits while running, with code 75 when its box's memory is short: what it plans to
 // hold must leave 10 GiB available, and it goes at once below 8 GiB (advisor/memory_guard.hpp).
+// On Windows the plan must fit the adapter's dedicated memory with 12 GiB left, and host memory and system commit each
+// keep 10 GiB. --preflight-only (with --stage-cuts) stops after that check, before any weight loads: exit code 0 when
+// the stage may load here, 75 with the reason when not. Run each stage's command with it on its box before the first loads.
 // --force FILE (with --prompts) is the forced-prefix probe of rung f's f5: each line {"prompt_id", "effort",
 // "prefix": [ids]} runs that job with the prefix fed as decode steps in place of the picks (advisor/pair.hpp's
 // GenerateConfig::forced) and one free step after it (an empty prefix: the one free step); --max-new is ignored. Its lines add "forced" (the prefix length)
@@ -85,6 +88,7 @@ namespace link = ragon::link;
                "         (--tokens IDS[;IDS...] --max-new N | --prompts FILE --tokenizer FILE [--efforts low,high]\n"
                "          [--only ID,...] [--max-new N]) [--out FILE] [--max-chunk N] [--max-context N] [--up-wait S]\n"
                "         [--max-seconds S] [--force FILE] [--reuse-mb N]   (stage 1 too: [--reuse-mb N])\n"
+               "         [--stage-cuts N[,N...] [--preflight-only]]\n"
                "       ragon-glm53-pair --check-render --prompts FILE --tokenizer FILE [--efforts low,high]\n");
   std::exit(64);
 }
@@ -173,8 +177,9 @@ ragon::advisor::StageMemory stage_memory() {
   MEMORYSTATUSEX status{};
   status.dwLength = sizeof(status);
   if (!GlobalMemoryStatusEx(&status)) return {-1, -1, -1, true};
-  return {long(status.ullAvailPhys >> 20), Glm53StageModel::dedicated_available_mb(),
-          long(status.ullAvailPageFile >> 20), true};
+  long free_mb = -1, total_mb = -1;
+  Glm53StageModel::dedicated_memory(&free_mb, &total_mb);
+  return {long(status.ullAvailPhys >> 20), free_mb, long(status.ullAvailPageFile >> 20), true, total_mb};
 #else
   return {ragon::serve::host_available_mb()};
 #endif
@@ -489,6 +494,8 @@ int main(int argc, char** argv) {
       throw std::invalid_argument("the Spark pair has stages zero and one");
     }
     const int max_chunk = a.count("--max-chunk") ? std::stoi(a.at("--max-chunk")) : 512;
+    if (a.count("--preflight-only") && !a.count("--stage-cuts"))
+      throw std::invalid_argument("--preflight-only needs shared stage cuts");
     if (a.count("--stage-manifest") && (!a.count("--stage-cuts") || a.at("--stage-manifest").empty()))
       throw std::invalid_argument("--stage-manifest needs a file and shared stage cuts");
     const auto checkpoint = ragon::advisor::stage_checkpoint(a.at("--ckpt"), a.count("--stage-cuts") ? stage : -1,
@@ -514,6 +521,7 @@ int main(int argc, char** argv) {
       return ragon::advisor::kLowMemoryExit;
     }
     std::fprintf(stderr, "stage %d: plans %.2f GiB (%d conversations)\n", stage, planned / double(1 << 30), sessions);
+    if (a.count("--preflight-only")) return 0;
     const ragon::advisor::MemoryWatchdog guard([] {
       const auto memory = stage_memory();
       const long avail = memory.available_mb();

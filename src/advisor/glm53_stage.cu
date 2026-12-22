@@ -70,10 +70,12 @@ size_t Glm53StageModel::plan_bytes(const std::string& dir, int first, int last, 
 }
 
 #ifdef _WIN32
-long Glm53StageModel::dedicated_available_mb() {
+void Glm53StageModel::dedicated_memory(long* free_mb, long* total_mb) {
   size_t free = 0, total = 0;
-  if (gpu::own_memory(&free, &total) != gpu::kSuccess || !total) return -1;
-  return static_cast<long>(free >> 20);
+  *free_mb = *total_mb = -1;
+  if (gpu::own_memory(&free, &total) != gpu::kSuccess || !total) return;
+  *free_mb = static_cast<long>(free >> 20);
+  *total_mb = static_cast<long>(total >> 20);
 }
 #endif
 
