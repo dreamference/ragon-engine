@@ -7,6 +7,7 @@
 
 #include "advisor/packed_half.hpp"
 #include "advisor/packed_preflight.hpp"
+#include "backend/hip/process_shared.hpp"
 
 using namespace ragon::advisor;
 namespace {
@@ -32,11 +33,108 @@ struct Destination final : PackedDestination {
     }
   }
 };
+void require(bool ok, const char* message) {
+  if (!ok) throw std::runtime_error(message);
+}
+
+template <class F>
+void must_refuse(const char* reason, F check) {
+  try {
+    check();
+  } catch (const std::runtime_error& e) {
+    if (std::string(e.what()) == reason) return;
+    throw;
+  }
+  throw std::runtime_error(std::string("expected refusal: ") + reason);
+}
+
+void check_shared_pressure(StageMemory memory, size_t planned) {
+  constexpr long long mib = 1LL << 20;
+  // Windows forced-spill trace, one PID: eng_sh_mb was 0, 5639, 21461, then 30389.
+  // Counter instances below reproduce the monitor's PID filter, including a different PID.
+  auto reading = [&](long long bytes, bool valid = true) {
+    return ragon::gpu::process_shared_usage(12104, [&](std::wstring_view path, auto visit) {
+      if (path != LR"(\GPU Process Memory(*)\Shared Usage)") return false;
+      visit(L"pid_121040_luid_0x00000000_0x00000001_phys_0", 30389 * mib, true);
+      visit(L"pid_12104_luid_0x00000000_0x00000001_phys_0", bytes, valid);
+      return true;
+    });
+  };
+  require(reading(0) == 0 && reading(5639 * mib) == 5639 * mib, "wrong process shared counter");
+  require(reading(21461 * mib, false) < 0 && reading(-1) < 0, "invalid shared counter accepted");
+  require(ragon::gpu::process_shared_usage(12104, [](auto, auto) { return true; }) < 0,
+          "missing shared counter treated as zero");
+
+  const auto multi = ragon::gpu::process_shared_usage(12104, [&](auto, auto visit) {
+    visit(L"pid_12104_luid_0x00000000_0x00000001_phys_0", 5639 * mib, true);
+    visit(L"pid_12104_luid_0x00000000_0x00000002_phys_0", 0, true);
+    return true;
+  });
+  require(multi == 5639 * mib, "process instances were not summed");
+  // No hardware pin delta has been measured. Exercise both limits of the four-window plan.
+  for (size_t pin_growth : {size_t(0), packed_window}) {
+    PackedPressure pressure;
+    pressure.admit(memory, planned, reading(0));
+    size_t pinned = 0;
+    for (int i = 0; i < 4; ++i) {
+      pinned += pin_growth;
+      pressure.after_pin(memory, pinned, packed_window);
+    }
+    pressure.sample(memory, pinned);
+    must_refuse("packed load spilled into shared memory", [&] { pressure.sample(memory, pinned + 1); });
+    for (long long observed : {5639, 21461, 30389})
+      must_refuse("packed load spilled into shared memory", [&] { pressure.sample(memory, reading(observed * mib)); });
+  }
+  PackedPressure pressure;
+  pressure.admit(memory, planned, reading(0));
+  must_refuse("shared usage rose beyond the pinned upload window",
+              [&] { pressure.after_pin(memory, packed_window + 1, packed_window); });
+}
+
+void check_peer_origin(StageMemory memory) {
+  const std::string front(64, 'a'), back(64, 'b');
+  for (int stage : {0, 1}) {
+    const auto& issuer = stage ? back : front;
+    const auto& other = stage ? front : back;
+    auto receipt = nlohmann::json::parse(packed_receipt(stage, "pinned", memory, 0, 10000, issuer).dump());
+    must_refuse("peer preflight came from this machine",
+                [&] { verify_packed_peer(receipt, stage, "pinned", 13540, issuer); });
+    verify_packed_peer(receipt, stage, "pinned", 10000, other);
+    verify_packed_peer(receipt, stage, "pinned", 13600, other);
+    auto bad_counter = receipt;
+    bad_counter["shared"] = -1;
+    must_refuse("missing or invalid peer shared usage",
+                [&] { verify_packed_peer(bad_counter, stage, "pinned", 10000, other); });
+    receipt.erase("machine");
+    must_refuse("missing or invalid preflight machine identity",
+                [&] { verify_packed_peer(receipt, stage, "pinned", 10000, other); });
+    receipt["machine"] = "unhashed";
+    must_refuse("missing or invalid preflight machine identity",
+                [&] { verify_packed_peer(receipt, stage, "pinned", 10000, other); });
+  }
+}
+
+void check_machine_key() {
+  const auto front = packed_machine_key("AAAAAAAA-0000-4000-8000-000000000001");
+  const auto back = packed_machine_key("bbbbbbbb-0000-4000-8000-000000000002");
+  require(front == packed_machine_key("aaaaaaaa-0000-4000-8000-000000000001") && front != back,
+          "inconsistent machine identity");
+  must_refuse("invalid Windows machine identity", [] { packed_machine_key(""); });
+}
 }  // namespace
 int main(int argc, char** argv) try {
   PackedPressure pressure;
   const auto planned = PackedHalf{0, {}, {}, 88671735808ULL}.peak();
   StageMemory memory{32768, 96 * 1024 - 269, 128 * 1024, true, 96 * 1024, 128 * 1024};
+  if (argc == 2 && std::string(argv[1]) == "pressure") {
+    check_shared_pressure(memory, planned);
+    return 0;
+  }
+  if (argc == 2 && std::string(argv[1]) == "peer") {
+    check_peer_origin(memory);
+    check_machine_key();
+    return 0;
+  }
   pressure.admit(memory, planned, 0);
   auto refuses = [&](auto check) {
     try {
@@ -46,15 +144,16 @@ int main(int argc, char** argv) try {
     }
     throw std::runtime_error("memory limit failed open");
   };
+  const std::string issuer(64, 'a'), local(64, 'b');
   for (int stage : {0, 1}) {
-    auto receipt = packed_receipt(stage, "pinned", memory, 0, 10000);
-    verify_packed_peer(receipt, stage, "pinned", 13600);
-    refuses([&] { verify_packed_peer(receipt, 1 - stage, "pinned", 10000); });
-    refuses([&] { verify_packed_peer(receipt, stage, "other", 10000); });
-    refuses([&] { verify_packed_peer(receipt, stage, "pinned", 9999); });
-    refuses([&] { verify_packed_peer(receipt, stage, "pinned", 13601); });
+    auto receipt = packed_receipt(stage, "pinned", memory, 0, 10000, issuer);
+    verify_packed_peer(receipt, stage, "pinned", 13600, local);
+    refuses([&] { verify_packed_peer(receipt, 1 - stage, "pinned", 10000, local); });
+    refuses([&] { verify_packed_peer(receipt, stage, "other", 10000, local); });
+    refuses([&] { verify_packed_peer(receipt, stage, "pinned", 9999, local); });
+    refuses([&] { verify_packed_peer(receipt, stage, "pinned", 13601, local); });
     receipt["total_mb"] = 65536;
-    refuses([&] { verify_packed_peer(receipt, stage, "pinned", 10000); });
+    refuses([&] { verify_packed_peer(receipt, stage, "pinned", 10000, local); });
   }
   --memory.dedicated_mb;
   refuses([&] { pressure.admit(memory, planned, 0); });

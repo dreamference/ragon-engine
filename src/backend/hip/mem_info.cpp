@@ -13,12 +13,14 @@
 #include <windows.h>
 #include <dxgi1_4.h>
 #include <pdh.h>
+#include <pdhmsg.h>
 
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
 #include <vector>
 
+#include "backend/hip/process_shared.hpp"
 #include "backend/hip/runtime.hpp"
 
 namespace ragon::gpu {
@@ -48,33 +50,46 @@ Error find_adapter(IDXGIAdapter3** adapter, LUID* luid_out) {
   return hipSuccess;
 }
 
-// What every process holds in the adapter's dedicated segment, the figure Task Manager shows: the sum of the
-// "GPU Adapter Memory" counter's "Dedicated Usage" over the adapter's instances (luid_0x<high>_0x<low>_phys_<n>).
-// The budget and hipMemGetInfo are per process, so they miss another process's 8 GiB; this counter does not.
-// -1 when unreadable.
-long long dedicated_usage(LUID luid) {
-  PDH_HQUERY query = nullptr;
-  if (PdhOpenQueryW(nullptr, 0, &query) != ERROR_SUCCESS) return -1;
-  long long used = -1;
+// The wildcard query must yield a counter array even when the measured byte count is zero.
+template <class Visit>
+bool read_counters(const wchar_t* path, Visit visit) {
+  struct Query {
+    PDH_HQUERY handle = nullptr;
+    ~Query() { if (handle) PdhCloseQuery(handle); }
+  } query;
   PDH_HCOUNTER counter = nullptr;
-  if (PdhAddEnglishCounterW(query, L"\\GPU Adapter Memory(*)\\Dedicated Usage", 0, &counter) == ERROR_SUCCESS &&
-      PdhCollectQueryData(query) == ERROR_SUCCESS) {
-    DWORD bytes = 0, count = 0;
-    PdhGetFormattedCounterArrayW(counter, PDH_FMT_LARGE, &bytes, &count, nullptr);
-    std::vector<char> buf(bytes);
-    auto* items = reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(buf.data());
-    if (bytes && PdhGetFormattedCounterArrayW(counter, PDH_FMT_LARGE, &bytes, &count, items) == ERROR_SUCCESS) {
-      wchar_t prefix[64];
-      std::swprintf(prefix, 64, L"luid_0x%08lX_0x%08lX_phys_", static_cast<unsigned long>(luid.HighPart),
-                    static_cast<unsigned long>(luid.LowPart));
-      const size_t n = std::wcslen(prefix);
-      for (DWORD i = 0; i < count; ++i)
-        if (_wcsnicmp(items[i].szName, prefix, n) == 0 && items[i].FmtValue.CStatus == ERROR_SUCCESS)
-          used = (used < 0 ? 0 : used) + items[i].FmtValue.largeValue;
-    }
+  if (PdhOpenQueryW(nullptr, 0, &query.handle) != ERROR_SUCCESS ||
+      PdhAddEnglishCounterW(query.handle, path, 0, &counter) != ERROR_SUCCESS ||
+      PdhCollectQueryData(query.handle) != ERROR_SUCCESS) return false;
+  DWORD bytes = 0, count = 0;
+  if (PdhGetFormattedCounterArrayW(counter, PDH_FMT_LARGE, &bytes, &count, nullptr) != PDH_MORE_DATA || !bytes)
+    return false;
+  using Item = PDH_FMT_COUNTERVALUE_ITEM_W;
+  std::vector<Item> items((size_t(bytes) + sizeof(Item) - 1) / sizeof(Item));
+  if (PdhGetFormattedCounterArrayW(counter, PDH_FMT_LARGE, &bytes, &count, items.data()) != ERROR_SUCCESS)
+    return false;
+  for (DWORD i = 0; i < count; ++i) {
+    const auto& item = items[i];
+    if (!item.szName) return false;
+    const auto status = item.FmtValue.CStatus;
+    const bool valid = status == PDH_CSTATUS_VALID_DATA || status == PDH_CSTATUS_NEW_DATA;
+    visit(item.szName, valid ? item.FmtValue.largeValue : 0, valid);
   }
-  PdhCloseQuery(query);
-  return used;
+  return true;
+}
+
+// The adapter-wide counter includes dedicated allocations held by other processes.
+long long dedicated_usage(LUID luid) {
+  wchar_t prefix[64];
+  std::swprintf(prefix, 64, L"luid_0x%08lX_0x%08lX_phys_", static_cast<unsigned long>(luid.HighPart),
+                static_cast<unsigned long>(luid.LowPart));
+  long long used = -1;
+  const bool ok = read_counters(L"\\GPU Adapter Memory(*)\\Dedicated Usage",
+      [&](const wchar_t* name, long long bytes, bool valid) {
+        if (_wcsnicmp(name, prefix, std::wcslen(prefix)) == 0 && valid)
+          used = (used < 0 ? 0 : used) + bytes;
+      });
+  return ok ? used : -1;
 }
 
 }  // namespace
@@ -95,16 +110,15 @@ Error mem_info(size_t* free_b, size_t* total_b) {
   return hipSuccess;
 }
 
-// A rise in this process's nonlocal usage during a packed upload signals WDDM spill.
 Error shared_usage(size_t* bytes) {
-  IDXGIAdapter3* adapter = nullptr;
-  LUID luid{};
-  if (Error e = find_adapter(&adapter, &luid); e != hipSuccess) return e;
-  DXGI_QUERY_VIDEO_MEMORY_INFO info{};
-  const auto status = adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &info);
-  adapter->Release();
-  if (FAILED(status)) return hipErrorUnknown;
-  *bytes = static_cast<size_t>(info.CurrentUsage);
+  const auto used = process_shared_usage(GetCurrentProcessId(), [](const wchar_t* path, auto visit) {
+    return read_counters(path, visit);
+  });
+  if (used < 0) {
+    std::fprintf(stderr, "memory info: missing or invalid PDH shared usage for the packed process\n");
+    return hipErrorUnknown;
+  }
+  *bytes = static_cast<size_t>(used);
   return hipSuccess;
 }
 
