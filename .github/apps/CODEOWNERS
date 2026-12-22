@@ -1,3 +1,5 @@
+/tests/server/tiny_chat.py       @dreamference/engine
+/tests/server/tiny_checkpoint.py @dreamference/engine
 /.github/apps/CODEOWNERS                @dreamference/engine
 /cmake/advisor.cmake                    @dreamference/engine
 /scripts/advisor_pair_launch.py         @dreamference/engine
@@ -5,5 +7,3 @@
 /tests/tools/test_advisor_pair_launch.py @dreamference/engine
 /tests/advisor_fixture/advisor/glm53_stage.hpp @dreamference/engine
 /tests/tools/advisor_pair_cli.py              @dreamference/engine
-/tests/server/tiny_chat.py       @dreamference/engine
-/tests/server/tiny_checkpoint.py @dreamference/engine
