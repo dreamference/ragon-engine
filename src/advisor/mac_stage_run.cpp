@@ -95,6 +95,9 @@ int run(const Options& o, const StageMemoryPolicy& memory, const std::function<s
 
   const std::string name = first_projection(o.stage);
   const metal::Nvfp4Matrix matrix = metal::nvfp4_matrix(weights, name);
+  if (uint64_t{matrix.in} + matrix.out > kProjectionValues)
+    throw std::runtime_error(name + " is " + std::to_string(matrix.out) + " x " + std::to_string(matrix.in) +
+                             ": this command projects at most " + std::to_string(kProjectionValues) + " values in and out");
   const std::vector<float> x = probe_input(matrix.in);
   std::vector<float> y(matrix.out);
   runner->project(weights, name, x, y);
@@ -113,7 +116,11 @@ int run(const Options& o, const StageMemoryPolicy& memory, const std::function<s
   const uint64_t plan = weights.plan().resident() + stage.load().table_windows + stage.load().scratch;
   const uint64_t peak = runner->peak_resident();
   const auto locked = runner->locked();
-  watched.sample();  // and once with everything still held
+  // Once more with everything still held, judged as the watchdog judges: its last look may be 100 ms old.
+  if (const long left = watched.available_mb(); left < kStageReserveMb)
+    throw StageRefused(left < 0 ? "Darwin memory pressure or unavailable memory reading with the stage loaded"
+                                : "only " + std::to_string(left) + " MiB is available with the stage loaded, below the " +
+                                      std::to_string(kStageReserveMb) + " MiB that must stay");
   const std::lock_guard<std::mutex> l(readings->m);
   out << nlohmann::json{{"stage", o.stage},
                         {"tensors", weights.plan().tensors.size()},

@@ -81,16 +81,19 @@ inline std::vector<Pages> pages_of(const std::string& dir, std::vector<ragon::me
   return out;
 }
 
-// The bytes a lookup of `rows` reads, as tensors for pages_of.
+// The bytes a lookup of `rows` reads, as tensors for pages_of. Throws for a table the loader would refuse, by its rule.
 inline std::vector<ragon::metal::StageTensor> row_ranges(const std::vector<ragon::metal::StageTensor>& table,
                                                          const std::vector<uint64_t>& rows) {
   std::vector<ragon::metal::StageTensor> out;
-  for (auto t : table) {
-    const size_t at = t.name.rfind("shard_");
-    if (at == std::string::npos) continue;
-    const uint64_t shard = std::stoull(t.name.substr(at + 6)), n = t.shape[0], width = t.bytes / n, from = t.offset;
-    for (const uint64_t row : rows)
-      if (row / n == shard) t.offset = from + row % n * width, t.bytes = width, out.push_back(t);
+  if (rows.empty()) return out;
+  const auto shards = ragon::metal::table_shards(table);
+  for (const uint64_t row : rows) {
+    if (row / shards.rows >= shards.weights.size()) throw std::out_of_range("row " + std::to_string(row) + " is past the table");
+    for (const auto* of : {&shards.weights, &shards.scales}) {
+      auto t = *(*of)[size_t(row / shards.rows)];
+      t.bytes /= shards.rows, t.offset += row % shards.rows * t.bytes;
+      out.push_back(t);
+    }
   }
   return out;
 }
