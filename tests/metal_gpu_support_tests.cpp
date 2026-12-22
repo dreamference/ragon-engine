@@ -14,22 +14,21 @@ int main() {
       ++fails;
     }
   };
-  check(!gpu_support(1, 8).refusal, "the pair layout on family 8 (M2) serves");
-  check(!gpu_support(1, 8).ane, "family 8 starts with the Neural Engine split off");
-  for (int family : {0, 7, 9, 10, 11}) {
-    const char* r = gpu_support(1, family).refusal;
-    check(r && std::string(r).find("is not supported by Ragon's Metal engine") != std::string::npos,
-          "the pair layout on family " + std::to_string(family) + " is refused in plain words");
-  }
-  for (int family : {0, 7, 8, 9, 10, 11}) {
-    const char* r = gpu_support(-1, family).refusal;
-    check(r && std::string(r).find("layout is unknown") != std::string::npos,
-          "an unknown layout on family " + std::to_string(family) + " is refused");
-  }
-  for (int family : {9, 10, 11}) {
-    check(!gpu_support(0, family).refusal, "layout 0 on family " + std::to_string(family) + " serves");
-    check(gpu_support(0, family).ane, "layout 0 on family " + std::to_string(family) + " keeps the Neural Engine split on");
-  }
+  // every layout probe_layouts returns with every family gpu_family can answer: these three serve, the rest is refused
+  for (int layout : {-1, 0, 1})
+    for (int family = 0; family <= 20; ++family) {
+      const GpuSupport g = gpu_support(layout, family);
+      const std::string who = "layout " + std::to_string(layout) + ", family " + std::to_string(family);
+      const bool m5 = layout == 0 && family == 10, m3 = layout == 0 && family == 9, m2 = layout == 1 && family == 8;
+      if (m5 || m3 || m2) {
+        check(!g.refusal, who + " serves");
+        check(g.ane == !m2, who + (m2 ? " starts with the Neural Engine split off" : " keeps the Neural Engine split on"));
+      } else {
+        check(g.refusal && std::string(g.refusal).find("not supported by Ragon's Metal engine") != std::string::npos,
+              who + " is refused in plain words");
+        check(!g.ane, who + " has no Neural Engine split");
+      }
+    }
   if (fails) return 1;
   std::printf("metal gpu support tests: all passed\n");
   return 0;
