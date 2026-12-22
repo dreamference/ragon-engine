@@ -204,6 +204,36 @@ class StageCli(unittest.TestCase):
         self.assertEqual(run.returncode, 2, run.stderr)
         self.assertIn("--preflight-only needs shared stage cuts", run.stderr)
 
+    def test_answer_file_is_read_before_the_load(self):
+        """An --out this run cannot read may hold another run's answers: refused, as those answers are."""
+        out = self.root / "answers.jsonl"
+        row = '{"prompt_id":"0","effort":"max","run":{"build":"another"}}\n'
+        launch = self.launcher(self.stores(2, "index"), (2,))
+
+        def run(text, mode):
+            if out.exists():
+                out.chmod(0o600)
+            out.write_text(text)
+            out.chmod(mode)
+            proc = launch(0, "--out", out, "--preflight-only")
+            _, stderr = proc.communicate(timeout=5)
+            out.chmod(0o600)
+            self.assertEqual(out.read_text(), text)
+            return proc.returncode, stderr
+
+        code, stderr = run("", 0o600)
+        self.assertEqual(code, 0, stderr)
+        self.assertIn("stage 0: plans", stderr)
+        code, stderr = run(row, 0o600)
+        self.assertEqual(code, 5, stderr)
+        self.assertIn("holds another run's answers", stderr)
+        self.assertNotEqual(os.geteuid(), 0, "root reads every file")
+        for text in (row, ""):
+            code, stderr = run(text, 0o200)
+            self.assertEqual(code, 2, stderr)
+            self.assertIn(f"cannot open {out} to read and append", stderr)
+            self.assertNotIn("stage 0: plans", stderr)
+
     def test_windows_memory_preflight(self):
         dirs = self.stores(2, "pack")
         # A 64-byte plan rounds up to one MiB. The fake system reports 8 KiB pages.
