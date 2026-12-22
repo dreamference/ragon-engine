@@ -541,7 +541,8 @@ int main(int argc, char** argv) {
     const ragon::advisor::MemoryWatchdog guard(memory);  // from before the first weight load to the end of the run
     const auto t0 = std::chrono::steady_clock::now();
     Glm53StageModel st(a.at("--ckpt"), first, last, max_chunk, max_context, stage, checkpoint.shards,
-                       blocked_linear(a));
+                       blocked_linear(a) ? ragon::kernels::glm53::Projection::kBlocked
+                                         : ragon::kernels::glm53::Projection::kRow);
     std::fprintf(stderr, "stage %d: layers %d-%d of %d%s%s loaded in %.1f s, %.2f GB per conversation\n", stage, first,
                  last, st.layers(), st.has_embed() ? ", embedding" : "", st.has_head() ? ", head" : "",
                  std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
