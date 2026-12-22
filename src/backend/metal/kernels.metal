@@ -360,8 +360,7 @@ struct NormArgs {
   uint ldt, ldh;   // token stride and head stride of x (and z)
   uint ldo_t, ldo_h;
   float eps;
-  uint mode;       // 0: x*rms*(1+w); 1: x*rms*w*silu(z); 2: x/|x| * scale (no weight); 3: x*rms*w;
-                   // 4: x*rms*w*sigmoid(z)
+  uint mode;       // 0: x*rms*(1+w); 1: x*rms*w*silu(z); 2: x/|x| * scale (no weight); 3: x*rms*w
   float scale;
   uint half_out;   // 1: also write half(out) to oh at the same offset (the next matmul's A, see x_half)
   uint tvalid;     // with half_out: rows of tokens >= tvalid (the pad to 64) only zero oh
@@ -404,7 +403,6 @@ kernel void rmsnorm_rows(device const float* x [[buffer(0)]], device const float
         const float zv = z[xo + i];
         v *= zv / (1.0f + exp(-zv));
       }
-      if (a.mode == 4) v *= 1.0f / (1.0f + exp(-z[xo + i]));
     }
     out[oo + i] = v;
     if (a.half_out) oh[oo + i] = half(clamp(v, -65504.0f, 65504.0f));
@@ -2607,6 +2605,12 @@ kernel void gemv_mxfp8(device const float* x [[buffer(0)]], device const uchar* 
     }
   }
   gemv_store(y, a, rows, n, acc, kFp8Unscale, lane);
+}
+
+// y *= sigmoid(z). Its own pass: as one more mode of rmsnorm_rows it made the other modes up to 5.5 % slower.
+kernel void sigmoid_mul(device float* y [[buffer(0)]], device const float* z [[buffer(1)]],
+                        uint i [[thread_position_in_grid]]) {
+  y[i] *= 1.0f / (1.0f + exp(-z[i]));
 }
 
 kernel void silu_rows(device float* x [[buffer(0)]], uint i [[thread_position_in_grid]]) {
