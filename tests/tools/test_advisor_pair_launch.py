@@ -1,11 +1,12 @@
 """Exercise the feature switch through its launcher, with a CPU-only stand-in executable."""
-from pathlib import Path
+
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 
 LAUNCH = Path(__file__).resolve().parents[2] / "scripts/advisor_pair_launch.py"
 
@@ -22,18 +23,37 @@ class PairLaunchTest(unittest.TestCase):
                 "print(os.getenv('RAGON_ADVISOR_WINDOWS_PAIR', 'off'), *sys.argv[1:])\n"
             )
             return subprocess.run(
-                [sys.executable, str(LAUNCH), "--config", str(path), "--engine", sys.executable,
-                 str(probe), "--stage", "0", *args],
+                [
+                    sys.executable,
+                    str(LAUNCH),
+                    "--config",
+                    str(path),
+                    "--engine",
+                    sys.executable,
+                    str(probe),
+                    "--stage",
+                    "0",
+                    *args,
+                ],
                 env={**os.environ, "RAGON_ADVISOR_WINDOWS_PAIR": "1"},
-                capture_output=True, text=True, timeout=5,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=5,
             )
 
     def test_default_and_off(self):
-        for config in (None, "[features]", "[features]\nadvisor_windows_pair = false",
-                       '[features]\nadvisor_windows_pair = "true"'):
+        for config in (
+            None,
+            "[features]",
+            "[features]\nadvisor_windows_pair = false",
+            '[features]\nadvisor_windows_pair = "true"',
+        ):
             with self.subTest(config=config):
                 run = self.launch(config)
-                self.assertEqual((run.returncode, run.stdout.strip()), (0, "off --stage 0"))
+                self.assertEqual(
+                    (run.returncode, run.stdout.strip()), (0, "off --stage 0")
+                )
 
     def test_off_refuses_topology(self):
         for option in ("--cuts", "--stage-cuts"):
@@ -41,13 +61,73 @@ class PairLaunchTest(unittest.TestCase):
             self.assertNotEqual(run.returncode, 0)
             self.assertEqual(run.stdout, "")
 
+    def test_packed_check_requires_enabled_fixed_cut(self):
+        for config, cuts in (
+            (None, ""),
+            ("[features]\nadvisor_windows_pair = false", "24"),
+            ("[features]\nadvisor_windows_pair = true", "12,24"),
+        ):
+            run = self.launch(config, "--packed-check", "inventory", "--cuts", cuts)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertEqual(run.stdout, "")
+        run = self.launch(
+            "[features]\nadvisor_windows_pair = true",
+            "--packed-check",
+            "load",
+            "--cuts",
+            "24",
+        )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("--stage-cuts 24 --mode load", run.stdout)
+
+    @unittest.skipUnless(os.name == "posix", "uses executable scripts on PATH")
+    def test_default_engine_selection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = root / "config.toml"
+            env = {**os.environ, "PATH": directory + os.pathsep + os.environ["PATH"]}
+            for enabled, name in (
+                (False, "ragon-glm53-pair"),
+                (True, "ragon-advisor-packed"),
+            ):
+                with self.subTest(enabled=enabled):
+                    program = root / name
+                    program.write_text('#!/bin/sh\nprintf "%s\\n" "${0##*/}"\n')
+                    program.chmod(0o700)
+                    config.write_text(
+                        f"[features]\nadvisor_windows_pair = {str(enabled).lower()}"
+                    )
+                    args = (
+                        ["--packed-check", "inventory", "--cuts", "24"]
+                        if enabled
+                        else []
+                    )
+                    run = subprocess.run(
+                        [sys.executable, LAUNCH, "--config", config, *args],
+                        env=env,
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                        timeout=5,
+                    )
+                    self.assertEqual(
+                        (run.returncode, run.stdout.strip()), (0, name), run.stderr
+                    )
+
     def test_on(self):
         for cuts in ("24", "12,24", "12,24,36"):
             with self.subTest(cuts=cuts):
-                run = self.launch("[features]\nadvisor_windows_pair = true", "--cuts", cuts)
-                self.assertEqual((run.returncode, run.stdout.strip()), (0, f"1 --stage 0 --stage-cuts {cuts}"))
+                run = self.launch(
+                    "[features]\nadvisor_windows_pair = true", "--cuts", cuts
+                )
+                self.assertEqual(
+                    (run.returncode, run.stdout.strip()),
+                    (0, f"1 --stage 0 --stage-cuts {cuts}"),
+                )
 
-    @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "Spark runner uses bash")
+    @unittest.skipUnless(
+        os.name == "posix" and shutil.which("bash"), "Spark runner uses bash"
+    )
     def test_spark_stage_commands(self):
         runner = LAUNCH.with_name("glm53_pair_run.sh")
         with tempfile.TemporaryDirectory() as directory:
@@ -63,43 +143,103 @@ class PairLaunchTest(unittest.TestCase):
             scp.write_text("#!/bin/sh\nexit 0\n")
             for stub in (ssh, scp):
                 stub.chmod(0o700)
-            env = dict(HOME=directory, PATH=directory + os.pathsep + os.environ["PATH"],
-                       CALLS=str(calls), DREAMFERENCE_CONFIG_PATH=str(config))
-            for switch, refuse in ((None, ""), (False, ""), (True, ""), (True, "driver"), (True, "receiver")):
+            env = {
+                "HOME": directory,
+                "PATH": directory + os.pathsep + os.environ["PATH"],
+                "CALLS": str(calls),
+                "DREAMFERENCE_CONFIG_PATH": str(config),
+            }
+            for switch, refuse in (
+                (None, ""),
+                (False, ""),
+                (True, ""),
+                (True, "driver"),
+                (True, "receiver"),
+            ):
                 with self.subTest(switch=switch, refuse=refuse):
                     calls.write_bytes(b"")
                     if switch is not None:
-                        config.write_text(f"[features]\nadvisor_windows_pair = {str(switch).lower()}\n")
+                        config.write_text(
+                            f"[features]\nadvisor_windows_pair = {str(switch).lower()}\n"
+                        )
                     result = subprocess.run(
-                        ["bash", str(runner), "--box0", "driver", "--box1", "receiver",
-                         "--addr1", "receiver", "--dir", "stage", "--ckpt", "weights",
-                         "--out", str(root / "out"), "--cut", "13"],
-                        cwd=root, env={**env, "REFUSE": refuse}, capture_output=True, text=True, timeout=10,
+                        [
+                            "bash",
+                            str(runner),
+                            "--box0",
+                            "driver",
+                            "--box1",
+                            "receiver",
+                            "--addr1",
+                            "receiver",
+                            "--dir",
+                            "stage",
+                            "--ckpt",
+                            "weights",
+                            "--out",
+                            str(root / "out"),
+                            "--cut",
+                            "13",
+                        ],
+                        cwd=root,
+                        env={**env, "REFUSE": refuse},
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
                     )
-                    self.assertEqual(result.returncode, 75 if refuse else 0, result.stderr)
+                    self.assertEqual(
+                        result.returncode, 75 if refuse else 0, result.stderr
+                    )
                     fields = calls.read_bytes().decode().split("\0")[:-1]
-                    launches = [(box, " ".join(cmd.split())) for box, cmd in zip(fields[::2], fields[1::2])
-                                if "./ragon-glm53-pair " in cmd]
-                    binary = ("env RAGON_ADVISOR_WINDOWS_PAIR=1 ./ragon-glm53-pair --stage-cuts 13"
-                              if switch else "./ragon-glm53-pair")
-                    render = ("driver", "cd stage && ./ragon-glm53-pair --check-render --prompts prompts.jsonl "
-                              "--tokenizer tokenizer.json --efforts low,high")
-                    driver = (f"{binary} --ckpt weights --stage 0 --layers 0-12 --peer receiver:18210 "
-                              "--link-key k0 --link-peers peers0 --prompts prompts.jsonl --tokenizer tokenizer.json "
-                              "--efforts low,high --max-seconds 0 --out pair.jsonl")
-                    receiver = (f"{binary} --ckpt weights --stage 1 --layers 13-39 --listen 18210 "
-                                "--link-key k1 --link-peers peers1")
+                    launches = [
+                        (box, " ".join(cmd.split()))
+                        for box, cmd in zip(fields[::2], fields[1::2])
+                        if "./ragon-glm53-pair " in cmd
+                    ]
+                    binary = (
+                        "env RAGON_ADVISOR_WINDOWS_PAIR=1 ./ragon-glm53-pair --stage-cuts 13"
+                        if switch
+                        else "./ragon-glm53-pair"
+                    )
+                    render = (
+                        "driver",
+                        (
+                            "cd stage && ./ragon-glm53-pair --check-render --prompts prompts.jsonl "
+                            "--tokenizer tokenizer.json --efforts low,high"
+                        ),
+                    )
+                    driver = (
+                        f"{binary} --ckpt weights --stage 0 --layers 0-12 --peer receiver:18210 "
+                        "--link-key k0 --link-peers peers0 --prompts prompts.jsonl --tokenizer tokenizer.json "
+                        "--efforts low,high --max-seconds 0 --out pair.jsonl"
+                    )
+                    receiver = (
+                        f"{binary} --ckpt weights --stage 1 --layers 13-39 --listen 18210 "
+                        "--link-key k1 --link-peers peers1"
+                    )
                     expected = [render]
                     if switch:
-                        expected.append(("driver", f"cd stage && {driver} --preflight-only"))
+                        expected.append(
+                            ("driver", f"cd stage && {driver} --preflight-only")
+                        )
                         if refuse != "driver":
-                            expected.append(("receiver", f"cd stage && {receiver} --preflight-only"))
+                            expected.append(
+                                ("receiver", f"cd stage && {receiver} --preflight-only")
+                            )
                     if not refuse:
-                        expected.extend([
-                            ("receiver", f"cd stage || exit 1; setsid nohup {receiver} "
-                             "> stage1.log 2>&1 < /dev/null & echo $!"),
-                            ("driver", f"cd stage && {driver} 2>> stage0.log"),
-                        ])
+                        expected.extend(
+                            [
+                                (
+                                    "receiver",
+                                    (
+                                        f"cd stage || exit 1; setsid nohup {receiver} "
+                                        "> stage1.log 2>&1 < /dev/null & echo $!"
+                                    ),
+                                ),
+                                ("driver", f"cd stage && {driver} 2>> stage0.log"),
+                            ]
+                        )
                     self.assertEqual(launches, expected)
 
 

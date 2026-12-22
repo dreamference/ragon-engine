@@ -51,6 +51,7 @@ inline Error get_device(int* d) { return hipGetDevice(d); }
 // The device's free and total memory from the DXGI budget (AMD §1.1, :400): hipMemGetInfo over-reports under WDDM.
 // free = the adapter's local budget less its current usage, total = the budget (backend/hip/mem_info.cpp).
 Error mem_info(size_t* free_b, size_t* total_b);
+Error shared_usage(size_t* bytes);
 // The device's own memory, which is not the host's: on an integrated GPU with a carve-out its dedicated segment, which
 // the device's allocations take first (total = DXGI's dedicated video memory, free = total less what every process
 // holds there, 65,360 MB on a 64 GiB carve-out); total 0 when it cannot be read. hipMemGetInfo and the budget above
