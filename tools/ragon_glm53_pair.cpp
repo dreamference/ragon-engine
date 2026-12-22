@@ -35,9 +35,6 @@
 // PrefixReuse::kStride tokens. The link manifest names it and the chunk, so a pair whose stages differ in either does
 // not connect. With it (only), each answer line adds "reused" (the prompt positions not computed) and the run identity
 // names the budget, so the answers of an arm with reuse never resume a file of an arm without it.
-// --linear reference|blocked (both stages; default reference): the kernel of a prompt chunk's BF16 projections
-// (core/glm53/linear_blocked.cuh). Both give the same bits; the switch is there to compare their speed. The link
-// manifest and the run identity name "blocked", so the stages never differ in it and no answer file mixes the two.
 //   ragon-glm53-pair --check-render --prompts FILE --tokenizer FILE [--efforts E]   checks the renders only (no model)
 #include <algorithm>
 #include <chrono>
@@ -46,6 +43,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -79,8 +77,7 @@ namespace link = ragon::link;
                "       ragon-glm53-pair --ckpt DIR --stage 0 --layers 0-K [--peer HOST:PORT --link-key F --link-peers F]\n"
                "         (--tokens IDS[;IDS...] --max-new N | --prompts FILE --tokenizer FILE [--efforts low,high]\n"
                "          [--only ID,...] [--max-new N]) [--out FILE] [--max-chunk N] [--max-context N] [--up-wait S]\n"
-               "         [--max-seconds S] [--force FILE] [--reuse-mb N] [--linear reference|blocked]\n"
-               "         (stage 1 too: [--reuse-mb N] [--linear reference|blocked])\n"
+               "         [--max-seconds S] [--force FILE] [--reuse-mb N]   (stage 1 too: [--reuse-mb N])\n"
                "       ragon-glm53-pair --check-render --prompts FILE --tokenizer FILE [--efforts low,high]\n");
   std::exit(64);
 }
@@ -153,13 +150,6 @@ size_t reuse_bytes(const std::map<std::string, std::string>& a) {
   return a.count("--reuse-mb") ? ragon::advisor::reuse_budget_bytes(a.at("--reuse-mb")) : 0;
 }
 
-// --linear: true for blocked, false for reference and without it (throws on anything else).
-bool blocked_linear(const std::map<std::string, std::string>& a) {
-  if (!a.count("--linear") || a.at("--linear") == "reference") return false;
-  if (a.at("--linear") == "blocked") return true;
-  throw std::invalid_argument("--linear reference|blocked");
-}
-
 // The stage's reuse store, or none without --reuse-mb.
 std::unique_ptr<ragon::advisor::PrefixReuse> reuse_for(const std::map<std::string, std::string>& a,
                                                        Glm53StageModel& st) {
@@ -187,7 +177,6 @@ link::LinkConfig link_config(const std::map<std::string, std::string>& a, const 
     c.me.manifest += " reuse " + std::to_string(ragon::advisor::PrefixReuse::kStride) + " chunk " +
                      std::to_string(st.max_rows());
   }
-  if (blocked_linear(a)) c.me.manifest += " linear blocked";
   c.me.row_bytes = st.row_bytes();
   c.me.stage = stage;
   c.me.stages = 2;
@@ -277,7 +266,6 @@ Plan plan_for(const std::map<std::string, std::string>& a, int last, int max_chu
   p.run["max_chunk"] = max_chunk;
   // A run with reuse is another arm of an A/B: its answers must not be taken for a run's without it.
   if (reuse_bytes(a) > 0) p.run["reuse_mb"] = reuse_bytes(a) >> 20;
-  if (blocked_linear(a)) p.run["linear"] = "blocked";
   if (a.count("--force")) p.run["force"] = ragon::advisor::file_sha256(a.at("--force"));
   if (a.count("--out")) {
     p.out = ragon::advisor::open_answers(a.at("--out"));
@@ -399,6 +387,18 @@ int main(int argc, char** argv) {
     const bool value = i + 1 < argc && std::string(argv[i + 1]).rfind("--", 0) != 0;
     a[k] = value ? argv[++i] : "";
   }
+  // Every option is one this tool reads: decoding is greedy only, so a sampling option (--temperature, --top-p) would
+  // be dropped and the answer silently greedy; it is refused like any other unknown option, before anything loads.
+  static const std::set<std::string> kOptions{
+      "--check-render", "--ckpt", "--efforts", "--force", "--layers", "--link-key", "--link-peers", "--listen",
+      "--max-chunk", "--max-context", "--max-new", "--max-seconds", "--only", "--out", "--peer", "--prompts",
+      "--reuse-mb", "--stage", "--tokenizer", "--tokens", "--up-wait"};
+  for (const auto& [k, v] : a) {
+    if (kOptions.count(k)) continue;
+    std::fprintf(stderr, "ragon-glm53-pair: unknown option %s (decoding is greedy only: no sampling options)\n",
+                 k.c_str());
+    return 64;
+  }
   try {
     if (a.count("--check-render")) return check_render(a);
     if (!a.count("--ckpt") || !a.count("--stage") || !a.count("--layers")) usage();
@@ -426,13 +426,10 @@ int main(int argc, char** argv) {
       std::fprintf(stderr, "ragon-glm53-pair: refused: %s\n", why.c_str());
       return ragon::advisor::kLowMemoryExit;
     }
-    std::fprintf(stderr, "stage %d: plans %.2f GiB (%d conversations), %s projections\n", stage,
-                 planned / double(1 << 30), sessions, blocked_linear(a) ? "blocked" : "reference");
+    std::fprintf(stderr, "stage %d: plans %.2f GiB (%d conversations)\n", stage, planned / double(1 << 30), sessions);
     const ragon::advisor::MemoryWatchdog guard;  // from before the first weight load to the end of the run
     const auto t0 = std::chrono::steady_clock::now();
-    Glm53StageModel st(a.at("--ckpt"), first, last, max_chunk, max_context,
-                       blocked_linear(a) ? ragon::kernels::glm53::Projection::kBlocked
-                                         : ragon::kernels::glm53::Projection::kRow);
+    Glm53StageModel st(a.at("--ckpt"), first, last, max_chunk, max_context);
     std::fprintf(stderr, "stage %d: layers %d-%d of %d%s%s loaded in %.1f s, %.2f GB per conversation\n", stage, first,
                  last, st.layers(), st.has_embed() ? ", embedding" : "", st.has_head() ? ", head" : "",
                  std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),

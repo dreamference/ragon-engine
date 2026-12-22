@@ -440,8 +440,18 @@ foreach(k ${GLM53_KINDS})
   add_test(NAME glm53_${k} COMMAND ragon-glm53-${k}-tests ${CMAKE_CURRENT_BINARY_DIR}/glm53_fixtures)
   set_tests_properties(glm53_${k} PROPERTIES FIXTURES_REQUIRED glm53_fixtures)
 endforeach()
+# The GLM-5.3 stages' memory guard (host only): the load refusal and the watchdog on a fake /proc/meminfo (the
+# exit-code check forks: not on Windows, where the stages do not run).
+if(NOT WIN32)
+  add_executable(ragon-memory-guard-tests tests/memory_guard_tests.cpp)
+  target_include_directories(ragon-memory-guard-tests PRIVATE src)
+  target_link_libraries(ragon-memory-guard-tests PRIVATE Threads::Threads)
+  add_test(NAME memory_guard COMMAND ragon-memory-guard-tests)
+endif()
 # The blocked BF16 projection for prompt chunks: its bits are the row kernel's, so it needs the same flag
-# (glm53_linear and glm53_linear_launches_* test the choice between the two). The bench compares both kernels' bits; without --check, their times.
+# (glm53_linear and
+# glm53_linear_launches_* test the choice between the two). The bench compares both kernels' bits; without --check,
+# their times.
 target_sources(ragon_core PRIVATE src/core/glm53/linear_blocked.cu)
 set_source_files_properties(src/core/glm53/linear_blocked.cu PROPERTIES COMPILE_OPTIONS -fmad=false)
 add_executable(glm53-linear-bench bench/glm53_linear/bench.cu)
@@ -453,14 +463,6 @@ foreach(kernel IN ITEMS blocked row)
 endforeach()
 set_tests_properties(glm53_linear_launches_blocked PROPERTIES ENVIRONMENT "RAGON_PROBE_SKIP=glm53_blocked_*")
 set_tests_properties(glm53_linear_launches_row PROPERTIES ENVIRONMENT "RAGON_PROBE_SKIP=glm53_linear_*")
-# The GLM-5.3 stages' memory guard (host only): the load refusal and the watchdog on a fake /proc/meminfo (the
-# exit-code check forks: not on Windows, where the stages do not run).
-if(NOT WIN32)
-  add_executable(ragon-memory-guard-tests tests/memory_guard_tests.cpp)
-  target_include_directories(ragon-memory-guard-tests PRIVATE src)
-  target_link_libraries(ragon-memory-guard-tests PRIVATE Threads::Threads)
-  add_test(NAME memory_guard COMMAND ragon-memory-guard-tests)
-endif()
 # Rung c: a stage of the real checkpoint against tests/glm53/ref_real.py's dumps (needs both; not a ctest).
 add_executable(ragon-glm53-stage-check tests/glm53_stage_check.cu)
 target_include_directories(ragon-glm53-stage-check PRIVATE tests)
@@ -472,6 +474,9 @@ target_link_libraries(ragon-glm53-two-stage-check PRIVATE ragon_core)
 if(TARGET ragon_pair)
   add_executable(ragon-glm53-pair tools/ragon_glm53_pair.cpp src/advisor/glm53_stage.cu)
   target_link_libraries(ragon-glm53-pair PRIVATE ragon_pair ragon_core ragon_tokenizer)
+  add_test(NAME glm53_pair_unknown_option COMMAND ragon-glm53-pair --linear reference)
+  set_tests_properties(glm53_pair_unknown_option PROPERTIES PASS_REGULAR_EXPRESSION "unknown option --linear")
+  add_dependencies(check ragon-glm53-pair)
   # Context reuse on the real kernels: resumed against uncached on the synthetic checkpoint (needs it; not a ctest).
   add_executable(ragon-glm53-reuse-check tests/glm53_reuse_check.cu src/advisor/glm53_stage.cu)
   target_link_libraries(ragon-glm53-reuse-check PRIVATE ragon_pair ragon_core)
