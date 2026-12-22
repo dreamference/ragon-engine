@@ -6,7 +6,8 @@ server-sent events parsed by hand, no client library. They never start a server.
 Which server: RAGON_SERVE_URL (for example http://127.0.0.1:8300). There is no default port on purpose:
 production SGLang answers the same endpoints on this machine, and these tests must not run against it.
 Every test skips unless RAGON_SERVE_URL is set, /health answers, and /v1/models says the model is owned
-by ragon-engine.
+by ragon-engine. test_cache_break.py also reads the server's log, from the file RAGON_SERVE_LOG names, and fails
+without it.
 """
 import json
 import os

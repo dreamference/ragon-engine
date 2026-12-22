@@ -1,0 +1,166 @@
+"""The log line of a lost prompt cache (API §4, src/serve/cache_break.hpp) on a running ragon-serve: which requests put
+one in the server's log, and what it says.
+
+These tests read the server's own log. RAGON_SERVE_LOG names the file its stderr goes to; without it they fail, not
+skip: the token counts alone look right with the line missing, or with a wrong one for every request.
+
+    ragon-serve ... 2> serve.log
+    RAGON_SERVE_URL=http://127.0.0.1:8300 RAGON_SERVE_LOG=serve.log python3 -m pytest tests/server/test_cache_break.py
+
+Every case has a thread of its own (a conversation gets one warning a minute) and ends with a request that must put a
+line there, so a case that expects silence before it also shows that the log is the server's.
+tests/server_log_selftest.py runs the cases against a stand-in with the right log and with wrong ones.
+"""
+import json
+import os
+import re
+import time
+import uuid
+
+import pytest
+
+from test_regressions import NO_THINK, code_text, evict
+
+# The whole line: names, counts and fixed words, so no text of a prompt fits in it.
+LINE = re.compile(
+    r"(?P<level>WARN|INFO) prompt cache: reason=(?P<reason>prompt_changed|evicted|not_resumed|compacted)"
+    r" conversation=(?P<thread>[\w:.-]+) surface=(?P<surface>[\w:.-]+|\?) previous=(?P<previous>\d+)"
+    r" read_again=(?P<read_again>\d+) share=(?P<share>[\d.]+)%"
+    r"(?: differs_at=(?P<differs_at>\d+) turn=(?P<turn>\d+) role=(?P<role>system|user|assistant|tool|developer|other))?"
+    r"(?: unlogged=(?P<unlogged>\d+))?")
+WAIT = 5  # seconds for the last line to reach the file
+
+
+@pytest.fixture
+def server_log(server):
+    path = os.environ.get("RAGON_SERVE_LOG")
+    if not path:
+        pytest.fail("RAGON_SERVE_LOG is not set: name the file the server's stderr goes to")
+    return path
+
+
+class Thread:
+    """One conversation: its requests' token counts, and its lines in the log."""
+
+    def __init__(self, server, log, case):
+        self.server, self.log = server, log
+        self.id = f"cache-break-{case}-{uuid.uuid4().hex[:12]}"
+
+    def send(self, path, body, window=0):
+        """Returns (prompt tokens, reused tokens, the answer's text)."""
+        meta = {"thread_id": self.id, "window_id": f"{self.id}:{window}", "request_kind": "turn"}
+        out = self.server.post(path, {**body, "temperature": 0, "client_metadata": {
+            "ragon_surface": "test", "x-codex-turn-metadata": json.dumps(meta)}})
+        usage = out["usage"]
+        if path == "/v1/responses":
+            text = "".join(c["text"] for o in out["output"] if o["type"] == "message" for c in o["content"])
+            return usage["input_tokens"], usage["input_tokens_details"]["cached_tokens"], text
+        choice = out["choices"][0]
+        text = choice["message"].get("content") or "" if "message" in choice else choice["text"]
+        return usage["prompt_tokens"], usage["prompt_tokens_details"]["cached_tokens"], text
+
+    def respond(self, items, **kw):
+        return self.send("/v1/responses", {"input": items, "reasoning": {"effort": "none"}, "max_output_tokens": 8}, **kw)
+
+    def chat(self, messages, **kw):
+        return self.send("/v1/chat/completions", {"messages": messages, "chat_template_kwargs": NO_THINK, "max_tokens": 8}, **kw)
+
+    def complete(self, prompt, **kw):
+        return self.send("/v1/completions", {"prompt": prompt, "max_tokens": 1}, **kw)
+
+    def lines(self, expected):
+        """This conversation's lines, once `expected` are there (or WAIT has passed), each of the one form."""
+        end = time.monotonic() + WAIT
+        while True:
+            with open(self.log, encoding="utf-8", errors="replace") as f:
+                found = [line.rstrip("\n") for line in f if "prompt cache:" in line and self.id in line]
+            if len(found) >= expected or time.monotonic() > end:
+                break
+            time.sleep(0.1)
+        parsed = [LINE.fullmatch(line) for line in found]
+        assert all(parsed), f"not the line's form: {found}"
+        assert len(found) == expected, f"{len(found)} lines, not {expected}: {found}"
+        return [m.groupdict() for m in parsed]
+
+
+def message(role, text):
+    return {"type": "message", "role": role, "content": [{"type": "output_text" if role == "assistant" else "input_text", "text": text}]}
+
+
+def check(line, level, reason, before, now, reused):
+    """The line's level, reason and counts, for a request of `now` tokens after one of `before`."""
+    assert (line["level"], line["reason"], line["surface"], line["unlogged"]) == (level, reason, "test", None), line
+    again = int(line["read_again"])
+    assert int(line["previous"]) == before, line
+    assert 0 < again <= now - reused, f"{line}: the request computed {now - reused} tokens"
+    assert abs(float(line["share"]) - 100 * again / before) < 0.1, line
+
+
+@pytest.mark.slow
+def test_an_added_notice_is_silent_and_a_moved_one_is_named(server, server_log):
+    """A developer message added after the first turn stays in its place (API §4), so the second turn resumes at the end
+    of the first prompt and nothing is logged. The same message moved to the front changes the first turn."""
+    t = Thread(server, server_log, "notice")
+    rules, notice = message("developer", f"{t.id}. Be brief."), message("developer", "The user's time zone is UTC.")
+    first = [rules, message("user", code_text(90) + "Which function returns the largest value for x = 3?")]
+    before, _, reply = t.respond(first)
+    turns = [message("assistant", reply), message("user", "And the next one?")]
+    second, reused, _ = t.respond(first + [turns[0], notice, turns[1]])
+    assert reused >= before - 32, f"the second turn reused {reused} of {before} tokens"
+    third, reused, _ = t.respond([rules, notice, first[1]] + turns)
+    line, = t.lines(1)
+    check(line, "WARN", "prompt_changed", second, third, reused)
+    assert (line["turn"], line["role"]) == ("0", "system"), line
+
+
+@pytest.mark.slow
+def test_an_evicted_conversation_is_named_on_the_chat_route(server, server_log):
+    """The text is the same and no session holds it any more. The long text is in the third message: the prefix store
+    may keep the first two."""
+    t = Thread(server, server_log, "evicted")
+    messages = [{"role": "system", "content": f"{t.id}. Be brief."}, {"role": "user", "content": "Ready?"},
+                {"role": "assistant", "content": "Yes."}, {"role": "user", "content": code_text(90) + "How many functions?"}]
+    before, _, reply = t.chat(messages)
+    messages += [{"role": "assistant", "content": reply}, {"role": "user", "content": "And the largest?"}]
+    second, reused, reply = t.chat(messages)
+    assert reused >= before - 32, f"the second turn reused {reused} of {before} tokens"
+    evict(server)
+    messages += [{"role": "assistant", "content": reply}, {"role": "user", "content": "And the smallest?"}]
+    third, reused, _ = t.chat(messages)
+    line, = t.lines(1)
+    check(line, "WARN", "evicted", second, third, reused)
+    assert line["differs_at"] is None, line
+
+
+@pytest.mark.slow
+def test_a_compaction_is_information_only_when_it_costs_something(server, server_log):
+    """A new context window is a new prompt by design: INFO for a long summary, nothing for one that is under 5 % of the
+    prompt before it, and nothing for the turn that follows."""
+    for case, summary, expected in (("compacted", code_text(40), 1), ("compacted-small", "Two files were read.", 0)):
+        t = Thread(server, server_log, case)
+        before, _, _ = t.respond([message("developer", f"{t.id}. Be brief."), message("user", code_text(90) + "How many functions?")])
+        items = [message("developer", f"{t.id}. Be brief."), message("user", "Summary: " + summary)]
+        now, reused, reply = t.respond(items, window=1)
+        if expected:
+            check(t.lines(1)[0], "INFO", "compacted", before, now, reused)
+        items += [message("assistant", reply), message("user", code_text(60))]
+        now, _, reply = t.respond(items, window=1)
+        # The line every case ends with: the first turn is another one.
+        changed = [message("developer", f"Changed. {t.id}."), *items[1:]]
+        third, reused, _ = t.respond(changed, window=1)
+        check(t.lines(expected + 1)[-1], "WARN", "prompt_changed", now, third, reused)
+
+
+@pytest.mark.slow
+def test_a_short_prompt_is_silent_on_the_completions_route(server, server_log):
+    """A request computes no more than its own tokens, so a short one after a long one loses nothing worth a line."""
+    t = Thread(server, server_log, "short")
+    text = code_text(90)
+    t.complete(f"# {t.id} one\n{text}")
+    short, _, _ = t.complete("One two three.")
+    assert short <= 32, f"the short prompt has {short} tokens"
+    before, _, _ = t.complete(f"# {t.id} two\n{text}")
+    now, reused, _ = t.complete(f"# Changed {t.id}\n{text}")
+    line, = t.lines(1)
+    check(line, "WARN", "prompt_changed", before, now, reused)
+    assert line["role"] == "other", line
