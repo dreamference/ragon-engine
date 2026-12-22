@@ -120,13 +120,14 @@ std::vector<T> flash_next() {
 }
 
 // One 2-byte tensor a layer and at each end, and a 6-byte table: a whole model small enough to spoil in every way.
-std::vector<T> tiny() {
+std::vector<T> tiny(
+    const std::string& table_key = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight") {
   const std::string lm = "model.language_model.";
   std::vector<T> out{{lm + "embed_tokens.weight", "BF16", {1}},
                      {"lm_head.weight", "BF16", {1}},
                      {lm + "hyper_connection_mixer.hc_norm.weight", "BF16", {1}},
                      {"mtp.fc_hidden.weight", "BF16", {1}},
-                     {lm + "layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight", "U8", {3, 2}}};
+                     {table_key, "U8", {3, 2}}};
   for (int l = 0; l < 48; ++l) out.push_back({lm + "layers." + std::to_string(l) + ".mlp.gate.weight", "BF16", {1}});
   return out;
 }
@@ -284,6 +285,45 @@ void bad_checkpoints() {
   EXPECT(has(sum_error(one.path, 0), "cannot open elsewhere.safetensors"));
 }
 
+void checkpoint_table_keys() {
+  const std::string layers = "model.language_model.layers.";
+  const std::string table = ".ple.ple_embedding.ngram_embedding.";
+  const std::string weight = "shard_0.weight";
+  const auto admission = [](const std::vector<T>& tensors) {
+    Dir d;
+    write(d.path, tensors, 1);
+    return refuse_stage(StageLoad::at_caps(0), d.path, mini());
+  };
+  EXPECT(admission(tiny()).empty());
+  EXPECT(has(admission(tiny(layers + "2" + table + weight)), "unexpected n-gram table tensor"));
+  EXPECT(has(admission(tiny(layers + "1" + table + "weight_scale_2")), "lacks the embeddings or the n-gram table"));
+
+  // A real table is present beside each lookalike, in both the index and the shard.
+  for (const std::string& name : {layers + "2" + table + weight, layers + "1.extra" + table + weight,
+                                  layers + "1" + table + "shard_00.weight", layers + "1" + table + "shard_128.weight",
+                                  layers + "1" + table + "shard_0.weight.extra"}) {
+    auto tensors = tiny();
+    tensors.push_back({name, "U8", {1}});
+    EXPECT(has(admission(tensors), "unexpected n-gram table tensor"));
+  }
+}
+
+#ifndef _WIN32  // the payload is a 30 GiB hole
+void checkpoint_weight_cap() {
+  auto tensors = tiny();
+  Dir d;
+  write(d.path, tensors, 1);
+  const uint64_t resident = read_stage_weights(d.path, 0).bytes;
+  tensors.push_back({"model.language_model.layers.1.ple.key_proj.weight", "U8", {kWeightCap - resident}});
+  const auto load = StageLoad::at_caps(0);
+  write(d.path, tensors, 1);
+  EXPECT(refuse_stage(load, d.path, mini()).empty());
+  ++tensors.back().shape[0];
+  write(d.path, tensors, 1);
+  EXPECT(has(refuse_stage(load, d.path, mini()), "of weights, over its cap of 30.00 GiB"));
+}
+#endif
+
 void limits() {
   const auto refused = [](const std::function<void(StageLoad&)>& set, int stage = 0) {
     auto l = StageLoad::at_caps(stage);
@@ -390,7 +430,9 @@ int main(int argc, char** argv) {
   caps();
   host_bounds();
   bad_checkpoints();
+  checkpoint_table_keys();
 #ifndef _WIN32  // 106 GB of files that are holes, which NTFS would allocate
+  checkpoint_weight_cap();
   pinned_sums();
 #endif
   std::printf(failures ? "%d failures\n" : "mac_stage: all checks passed\n", failures);
