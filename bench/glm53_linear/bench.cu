@@ -4,8 +4,8 @@
 //   glm53-linear-bench --check          bits only: BF16 and F32 outputs equal at rows around every block edge
 //   glm53-linear-bench [--reps N] [--trace-ms chunk0 linear0 chunk1 linear1]
 // Supply both stages of the same baseline 512-row chunk. Stop below half linear time on a slowest stage or below
-// 1.5x on any 4096-input shape. At 3x on every such shape the candidate qualifies for model tests if the trace
-// passes. Missing trace or intermediate gain needs a decision. Standalone call-count estimates are diagnostic only.
+// 1.5x on any 4096-input shape or either attention output projection. All must reach 3x to qualify for model tests
+// with a passing trace. Missing trace or intermediate gain needs a decision. Standalone estimates are diagnostic.
 #include <algorithm>
 #include <charconv>
 #include <chrono>
@@ -34,7 +34,7 @@ struct Shape {
   int N, K, box0, box1;
   bool f32;
 };
-const Shape kShapes[] = {
+constexpr Shape kShapes[] = {
     {"kda q/k/v", 8192, 4096, 54, 48, false},   {"kda out", 4096, 8192, 18, 16, false},
     {"kda f_a/g_a", 128, 4096, 36, 32, false},  {"kda f_b/g_b", 8192, 128, 36, 32, false},
     {"kda beta", 64, 4096, 18, 16, false},      {"dsa q_a", 1536, 4096, 6, 5, false},
@@ -44,6 +44,11 @@ const Shape kShapes[] = {
     {"router", 288, 4096, 21, 21, true},        {"shared gate/up", 4096, 4096, 21, 21, false},
     {"shared down", 4096, 2048, 21, 21, false},
 };
+constexpr double minimum_gated_gain(double worst, const Shape& s, double gain) {
+  if (s.K == 4096 || (s.N == 4096 && (s.K == 8192 || s.K == 16384))) return std::min(worst, gain);
+  return worst;
+}
+
 constexpr int kChunk = 512;
 
 void checked(gpu::Error status, const char* operation) {
@@ -189,7 +194,7 @@ int run_bench(int reps, const std::optional<PairTrace>& trace) {
       else wide::linear_bf16(x, kChunk, w, s.N, s.K, yb, nullptr);
     });
     std::printf("%-16s %6d %6d %10.3f %10.3f %6.2fx\n", s.name, s.N, s.K, a, b, a / b);
-    if (s.K == 4096) worst = std::min(worst, a / b);
+    worst = minimum_gated_gain(worst, s, a / b);
     sum_old[0] += s.box0 * a, sum_old[1] += s.box1 * a;
     sum_new[0] += s.box0 * b, sum_new[1] += s.box1 * b;
     checked(gpu::device_free(x), "free");
@@ -218,7 +223,7 @@ int run_bench(int reps, const std::optional<PairTrace>& trace) {
     }
   }
   const auto result = verdict(worst, trace);
-  std::printf("smallest gain at K 4096: %.2fx\n%s\n", worst, result.reason);
+  std::printf("smallest gain across 4096-input shapes and both attention output projections: %.2fx\n%s\n", worst, result.reason);
   return result.code;
 }
 
