@@ -29,6 +29,7 @@
 #include "link/frame.hpp"
 #include "link/link.hpp"
 #include "link/secure.hpp"
+#include "link/socket.hpp"
 #include "link/standin.hpp"
 
 using namespace ragon::link;
@@ -91,7 +92,7 @@ class Proxy {
  public:
   enum class Fault { kNone, kCorrupt, kDrop, kSwap };
   explicit Proxy(uint16_t target) : target_(target) {
-    fd_ = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    fd_ = net::open(AF_INET, SOCK_STREAM, 0);
     int one = 1, small = 64 << 10;
     setsockopt(fd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     setsockopt(fd_, SOL_SOCKET, SO_RCVBUF, &small, sizeof(small));  // little buffering, as on a congested link
@@ -126,9 +127,9 @@ class Proxy {
     while (!stop_) {
       pollfd p{fd_, POLLIN, 0};
       if (poll(&p, 1, 50) != 1) continue;
-      int a = accept4(fd_, nullptr, nullptr, SOCK_CLOEXEC);
+      int a = net::accept(fd_);
       if (a < 0) continue;
-      int b = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+      int b = net::open(AF_INET, SOCK_STREAM, 0);
       sockaddr_in t{};
       t.sin_family = AF_INET;
       t.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -149,6 +150,7 @@ class Proxy {
     }
   }
   void pump(int from, int to, bool forward) {
+    net::block_sigpipe();
     std::vector<uint8_t> buf(16 << 10), held;
     while (!stop_) {
       if (stalled_) {
@@ -174,13 +176,13 @@ class Proxy {
         }
         if (!held.empty()) {
           // The segment after the held one goes first: the two arrive reordered.
-          if (send(to, chunk.data(), chunk.size(), MSG_NOSIGNAL) < 0) break;
+          if (send(to, chunk.data(), chunk.size(), 0) < 0) break;
           chunk = std::move(held);
           held.clear();
         }
         if (double r = rate_; r > 0) std::this_thread::sleep_for(std::chrono::duration<double>(double(n) / r));
       }
-      if (send(to, chunk.data(), chunk.size(), MSG_NOSIGNAL) < 0) break;
+      if (send(to, chunk.data(), chunk.size(), 0) < 0) break;
     }
     shutdown(from, SHUT_RDWR);
     shutdown(to, SHUT_RDWR);
@@ -484,9 +486,11 @@ void test_two_stages() {
   Result r = p.front->generate(prompt, 60);
   expect(r.code == Code::kNone && r.tokens == ref, "two stages: tokens equal one process alone (" +
                                                        std::string(code_name(r.code)) + " " + r.why + ")");
+#ifdef __linux__  // Link::stats reads acknowledged TCP bytes from Linux TCP_INFO.
   LinkStats s = p.l0->stats();
   expect(s.tcp_bytes_sent >= 100ull * 32768, "two stages: the prompt's rows crossed the wire (" +
                                                   std::to_string(s.tcp_bytes_sent) + " bytes)");
+#endif
 }
 
 void test_drafts() {
@@ -775,8 +779,10 @@ void test_decode_overtakes_prefill() {
   std::printf("slow link: decode row after %.0f ms, the 8 MiB chunk queued before it after %.0f ms\n", row_ms,
               chunk_ms);
   expect(row_ms >= 0 && chunk_ms >= 0 && row_ms < chunk_ms, "slow link: the decode row overtakes the prefill chunk");
+#ifdef __linux__  // Link::adopt_locked sets TCP_NOTSENT_LOWAT on Linux.
   // About 130 ms measured (one fragment and the proxy's 64 KiB buffer at 4 MB/s); 790 ms without the kernel bound.
   expect(row_ms >= 0 && row_ms < 400, "slow link: the decode row waits under 0.4 s behind an 8 MiB chunk");
+#endif
 }
 
 
