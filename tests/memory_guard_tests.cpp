@@ -1,5 +1,5 @@
 // The GLM-5.3 stages' memory guard (src/advisor/memory_guard.hpp) on a fake /proc/meminfo: the load refusal, the
-// watchdog's reading and its exit code. Host only, no GPU.
+// watchdog's reading and its exit code. Darwin sysctl readings are synthetic too. Host only, no GPU.
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -7,6 +7,7 @@
 #include <fstream>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 
 #include <sys/wait.h>
@@ -54,6 +55,130 @@ void test_refuse_load() {
   expect(!refuse_load(-1, 0).empty(), "an unreadable MemAvailable refuses");
   expect(refuse_load(ragon::mem_available_mb("/nonexistent/meminfo"), 0).find("cannot read") == 0,
          "a missing meminfo reads as unreadable");
+}
+
+constexpr uint64_t gib = uint64_t{1} << 30;
+
+struct MacSample {
+  int percent = 100;
+  uint64_t bytes = 64 * gib;
+  int pressure = 1;
+  std::string missing{};
+
+  long available_mb() const {
+    return mac_stage_available_mb([&](std::string_view key, auto& value) {
+      if (key == missing) return false;
+      if (key == "kern.memorystatus_level") value = percent;
+      else if (key == "hw.memsize") value = bytes;
+      else if (key == "kern.memorystatus_vm_pressure_level") value = pressure;
+      else return false;
+      return true;
+    });
+  }
+};
+
+void test_darwin_switch() {
+  const auto path = temp_path("switch");
+  write_meminfo(path, 64 * 1024);
+  int reads = 0;
+  auto sample = [&] {
+    ++reads;
+    return 64L * 1024;
+  };
+  // A 52 GiB hold leaves 12 GiB on a 64 GiB host: allowed by the pair, refused by the Mac chain.
+  for (const char* value : {static_cast<const char*>(nullptr), "0", "true"}) {
+    const auto policy = darwin_stage_memory(value, sample, path);
+    expect(policy.refuse_stage_load(52 * gib).empty(), "switch off admits a valid pair plan above 48 GiB");
+  }
+  std::filesystem::remove(path);
+  expect(reads == 0, "switch off never queries Darwin");
+  auto policy = darwin_stage_memory("1", sample);
+  expect(policy.mac_chain && policy.refuse_stage_load(48 * gib).empty() && reads == 1,
+         "enabled chain judges its plan with the Darwin reader");
+}
+
+void test_darwin_load() {
+  MacSample sample;
+  auto policy = darwin_stage_memory("1", [&] { return sample.available_mb(); });
+  expect(policy.refuse_stage_load(48 * gib).empty(), "48 GiB wired with exactly 16 GiB left loads");
+  sample.bytes = 96 * gib;  // Isolate the ceiling from the reserve.
+  expect(!policy.refuse_stage_load(48 * gib + 1).empty(), "one byte over the wired ceiling defers");
+  sample.bytes = 64 * gib;
+  sample.percent = 75;
+  expect(policy.refuse_stage_load(32 * gib).empty(), "available percentage leaves exactly 16 GiB");
+  expect(!policy.refuse_stage_load(32 * gib + 1).empty(), "one byte into reserved headroom defers");
+  for (int pressure : {2, 4, 0, 3}) {
+    sample.pressure = pressure;
+    expect(!policy.refuse_stage_load(0).empty(), "non-normal pressure defers despite ample memory");
+  }
+  sample.pressure = 1;
+  for (auto key : {"hw.memsize", "kern.memorystatus_level", "kern.memorystatus_vm_pressure_level"}) {
+    sample.missing = key;
+    expect(!policy.refuse_stage_load(0).empty(), std::string("failed read defers: ") + key);
+  }
+  sample.missing.clear();
+  for (int percent : {-1, 0, 101}) {
+    sample.percent = percent;
+    expect(!policy.refuse_stage_load(0).empty(), "invalid or exhausted availability defers");
+  }
+  sample.percent = 100;
+  sample.bytes = 0;
+  expect(!policy.refuse_stage_load(0).empty(), "unknown installed capacity defers");
+}
+
+// A dedicated adapter's three counters through the same policy: its limits judge the load, and the watchdog reads an
+// unknown counter as no memory, where the shared-memory boxes skip a reading they cannot make.
+void test_dedicated_policy() {
+  StageMemory now{20000, 96 * 1024, 100 * 1024, true};
+  const StageMemoryPolicy policy{false, [&] { return now; }};
+  expect(policy.refuse_stage_load(84 * gib).empty() && policy.available_mb() == 20000, "a dedicated adapter's plan fits");
+  now.dedicated_mb = 96 * 1024 - 1;
+  expect(!policy.refuse_stage_load(84 * gib).empty(), "one MiB below the dedicated reserve refuses");
+  for (long StageMemory::* counter : {&StageMemory::host_mb, &StageMemory::dedicated_mb, &StageMemory::commit_mb}) {
+    now = {20000, 96 * 1024, 100 * 1024, true};
+    now.*counter = -1;
+    expect(!policy.refuse_stage_load(0).empty() && policy.available_mb() == 0, "an unknown counter is no headroom");
+  }
+  now = {-1};
+  expect(policy.available_mb() == -1, "a shared-memory box's unreadable sample stays unreadable");
+}
+
+// Admit at full capacity, then return exactly 16 GiB once while loading. The next
+// sample models a change while serving. Use the same watchdog and default exit as the stage.
+int darwin_stage_status(const MacSample& serving) {
+  const pid_t child = fork();
+  if (child < 0) return -1;
+  if (child == 0) {
+    std::mutex mutex;
+    std::condition_variable sampled;
+    int reads = 0;
+    auto policy = darwin_stage_memory("1", [&] {
+      std::lock_guard<std::mutex> lock(mutex);
+      ++reads;
+      sampled.notify_all();
+      if (reads == 1) return MacSample{}.available_mb();
+      if (reads == 2) return MacSample{25}.available_mb();
+      return serving.available_mb();
+    });
+    if (!policy.refuse_stage_load(48 * gib).empty()) std::_Exit(2);
+    MemoryWatchdog guard(policy, 1ms);
+    std::unique_lock<std::mutex> lock(mutex);
+    // A fourth sample proves the third was admitted. A deferral exits on the third.
+    std::_Exit(sampled.wait_for(lock, 2s, [&] { return reads >= 4; }) ? 0 : 3);
+  }
+  int status = 0;
+  if (waitpid(child, &status, 0) != child || !WIFEXITED(status)) return -1;
+  return WEXITSTATUS(status);
+}
+
+void test_darwin_watchdog() {
+  expect(darwin_stage_status(MacSample{25}) == 0, "serving continues at exactly 16 GiB");
+  expect(darwin_stage_status(MacSample{25, 64 * gib - 1}) == kLowMemoryExit,
+         "one byte below runtime headroom defers");
+  expect(darwin_stage_status(MacSample{100, 64 * gib, 2}) == kLowMemoryExit,
+         "new warning pressure during serving defers");
+  expect(darwin_stage_status(MacSample{100, 64 * gib, 1, "kern.memorystatus_level"}) == kLowMemoryExit,
+         "loss of the level after load defers");
 }
 
 void test_watchdog_reads() {
@@ -124,6 +249,10 @@ void test_watchdog_exits() {
 
 int main() {
   test_refuse_load();
+  test_darwin_switch();
+  test_darwin_load();
+  test_darwin_watchdog();
+  test_dedicated_policy();
   test_watchdog_reads();
   test_watchdog_skips_unreadable();
   test_watchdog_exits();

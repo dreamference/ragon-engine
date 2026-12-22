@@ -7,6 +7,17 @@ project(ragon_engine LANGUAGES CXX VERSION 0.1.0)
 # node, BACKEND §8) builds its own targets on the same interface.
 set(RAGON_BACKEND cuda CACHE STRING "Compute backend: cuda, hip or metal")
 set_property(CACHE RAGON_BACKEND PROPERTY STRINGS cuda hip metal)
+# Synthetic advisor memory readings and watchdog exit codes, including CPU-only and Metal builds.
+if(NOT WIN32)
+  enable_testing()
+  find_package(Threads REQUIRED)
+  add_executable(ragon-memory-guard-tests tests/memory_guard_tests.cpp)
+  target_compile_features(ragon-memory-guard-tests PRIVATE cxx_std_17)
+  target_include_directories(ragon-memory-guard-tests PRIVATE src)
+  target_link_libraries(ragon-memory-guard-tests PRIVATE Threads::Threads)
+  add_test(NAME memory_guard COMMAND ragon-memory-guard-tests)
+endif()
+
 if(RAGON_BACKEND STREQUAL "cuda")
   # Without a CUDA compiler only the host half is built (the check tests below).
   include(CheckLanguage)
@@ -404,14 +415,6 @@ foreach(k ${GLM53_KINDS})
   add_test(NAME glm53_${k} COMMAND ragon-glm53-${k}-tests ${CMAKE_CURRENT_BINARY_DIR}/glm53_fixtures)
   set_tests_properties(glm53_${k} PROPERTIES FIXTURES_REQUIRED glm53_fixtures)
 endforeach()
-# The GLM-5.3 stages' memory guard (host only): the load refusal and the watchdog on a fake /proc/meminfo (the
-# exit-code check forks: not on Windows, where the stages do not run).
-if(NOT WIN32)
-  add_executable(ragon-memory-guard-tests tests/memory_guard_tests.cpp)
-  target_include_directories(ragon-memory-guard-tests PRIVATE src)
-  target_link_libraries(ragon-memory-guard-tests PRIVATE Threads::Threads)
-  add_test(NAME memory_guard COMMAND ragon-memory-guard-tests)
-endif()
 # Rung c: a stage of the real checkpoint against tests/glm53/ref_real.py's dumps (needs both; not a ctest).
 add_executable(ragon-glm53-stage-check tests/glm53_stage_check.cu)
 target_include_directories(ragon-glm53-stage-check PRIVATE tests)

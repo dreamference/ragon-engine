@@ -168,15 +168,17 @@ std::unique_ptr<ragon::advisor::PrefixReuse> reuse_for(const std::map<std::strin
   return r;
 }
 
-ragon::advisor::StageMemory stage_memory() {
+ragon::advisor::StageMemoryPolicy stage_memory_policy() {
 #ifdef _WIN32
-  MEMORYSTATUSEX status{};
-  status.dwLength = sizeof(status);
-  if (!GlobalMemoryStatusEx(&status)) return {-1, -1, -1, true};
-  return {long(status.ullAvailPhys >> 20), Glm53StageModel::dedicated_available_mb(),
-          long(status.ullAvailPageFile >> 20), true};
+  return {false, [] {
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    if (!GlobalMemoryStatusEx(&status)) return ragon::advisor::StageMemory{-1, -1, -1, true};
+    return ragon::advisor::StageMemory{long(status.ullAvailPhys >> 20), Glm53StageModel::dedicated_available_mb(),
+                                       long(status.ullAvailPageFile >> 20), true};
+  }};
 #else
-  return {ragon::serve::host_available_mb()};
+  return ragon::advisor::stage_memory_policy();
 #endif
 }
 
@@ -508,18 +510,14 @@ int main(int argc, char** argv) {
     const int sessions = stage == 0 || a.count("--stage-cuts") ? 1 : int(StageServer::kMaxSessions);
     size_t planned = Glm53StageModel::plan_bytes(a.at("--ckpt"), first, last, max_chunk, max_context, sessions, stage, checkpoint.shards);
     if (const size_t reuse = reuse_bytes(a)) planned = ragon::advisor::plan_with_reuse(planned, reuse);
-    const std::string why = stage_memory().refusal(planned);
+    const auto memory = stage_memory_policy();
+    const std::string why = memory.refuse_stage_load(planned);
     if (!why.empty()) {
       std::fprintf(stderr, "ragon-glm53-pair: refused: %s\n", why.c_str());
       return ragon::advisor::kLowMemoryExit;
     }
     std::fprintf(stderr, "stage %d: plans %.2f GiB (%d conversations)\n", stage, planned / double(1 << 30), sessions);
-    const ragon::advisor::MemoryWatchdog guard([] {
-      const auto memory = stage_memory();
-      const long avail = memory.available_mb();
-      // An unknown dedicated or commit counter cannot establish headroom during loading.
-      return memory.dedicated && avail < 0 ? 0L : avail;
-    });  // from before the first weight load to the end of the run
+    const ragon::advisor::MemoryWatchdog guard(memory);  // from before the first weight load to the end of the run
     const auto t0 = std::chrono::steady_clock::now();
     Glm53StageModel st(a.at("--ckpt"), first, last, max_chunk, max_context, stage, checkpoint.shards);
     std::fprintf(stderr, "stage %d: layers %d-%d of %d%s%s loaded in %.1f s, %.2f GB per conversation\n", stage, first,
