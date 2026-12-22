@@ -76,3 +76,4 @@
 /tests/packed_ops_tests.cpp @dreamference/engine
 /tests/tools/packed_dense.py @dreamference/engine
 /tools/ragon_advisor_packed.cu @dreamference/engine
+/docs/advisor-packed-windows.md @dreamference/engine
