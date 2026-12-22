@@ -10,6 +10,14 @@ struct FixtureClock {
 };
 }  // namespace
 
+// A second weight type with row kernels of the same names, as a stored 8-bit matrix has: the bench must still compile.
+#include "core/glm53/linear.cuh"
+namespace ragon::kernels::glm53 {
+struct OtherWeights {};
+void linear_bf16(const gpu::bf16*, int, const OtherWeights&, int, int, gpu::bf16*, gpu::Stream);
+void linear_bf16_f32out(const gpu::bf16*, int, const OtherWeights&, int, int, float*, gpu::Stream);
+}  // namespace ragon::kernels::glm53
+
 #define GLM53_BENCH_CLOCK FixtureClock
 #include "bench.cu"
 
