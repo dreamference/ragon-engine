@@ -267,6 +267,13 @@ target_link_libraries(ragon-mac-stage-tests PRIVATE nlohmann_json::nlohmann_json
 add_test(NAME mac_stage COMMAND ragon-mac-stage-tests)
 # RAGON_SANITIZE: the stack-use-after-return check takes over 60 s on the 40 MB of headers this test parses, 19 s without.
 set_tests_properties(mac_stage PROPERTIES ENVIRONMENT ASAN_OPTIONS=detect_stack_use_after_return=0)
+if(NOT WIN32)  # host only: the same stage's loader, with the device's buffers replaced (POSIX mappings)
+  add_executable(ragon-mac-stage-load-tests tests/mac_stage_load_tests.cpp src/advisor/mac_stage.cpp
+                 src/advisor/mac_stage_load.cpp src/backend/metal/stage_ranges.cpp)
+  target_include_directories(ragon-mac-stage-load-tests PRIVATE src)
+  target_link_libraries(ragon-mac-stage-load-tests PRIVATE nlohmann_json::nlohmann_json Threads::Threads)
+  add_test(NAME mac_stage_load COMMAND ragon-mac-stage-load-tests)
+endif()
 
 add_executable(ragon-mini-http-tests tests/mini_http_tests.cpp src/serve/mini_http.cpp)
 target_include_directories(ragon-mini-http-tests PRIVATE src)
