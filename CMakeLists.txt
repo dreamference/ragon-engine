@@ -429,6 +429,12 @@ add_test(NAME validate_gb10 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE
 set_tests_properties(validate_gb10 PROPERTIES LABELS validate)
 add_custom_target(validate COMMAND ${CMAKE_CTEST_COMMAND} -L validate --output-on-failure USES_TERMINAL)
 add_dependencies(validate ragon-run)
+if(TARGET ragon-serve)
+  add_test(NAME tiny_chat COMMAND ${CMAKE_COMMAND} -E env RAGON_SERVE_BIN=$<TARGET_FILE:ragon-serve>
+           ${Python3_EXECUTABLE} -m pytest -q ${CMAKE_CURRENT_SOURCE_DIR}/tests/server/tiny_chat.py)
+  set_tests_properties(tiny_chat PROPERTIES LABELS validate TIMEOUT 90)
+  add_dependencies(validate ragon-serve)
+endif()
 else()
   # A warning, not a note: on a GPU box this means nvcc is not on PATH and no engine binary is built.
   message(WARNING "No CUDA compiler: only the host-only check tests are built (nvcc on PATH, or CMAKE_CUDA_COMPILER, builds the engine)")
