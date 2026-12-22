@@ -113,7 +113,7 @@ class Model {
   // why. RAGON_METAL_ANE set by hand is not limited (the serve passes -1 then).
   void set_ane_room_mb(long mb) { ane_room_mb_ = mb; }
   int ane_channels() const { return ane_ne_ > 0 ? ane_ne_ : 0; }  // the split's channels after load; 0: off
-  const std::string& ane_note() const { return ane_note_; }      // why the room turned it off; empty otherwise
+  const std::string& ane_note() const { return ane_note_; }      // why the room or the GPU's default turned it off; empty otherwise
   void load(Queue& q, const std::string& dir, int max_ctx, int chunk, bool full_logits = false);
   // The start-up check load() ends with: a short fixed prompt through each attention path (a 64-row tile chunk, the
   // verify rows at 9 and 4 tokens, one decode token, and a 10-token sequence from position 0), twice; stops the
@@ -398,7 +398,8 @@ class Model {
   View xh2_;               // half silu(gate)*up, the MLP down projection's A (mode 3)
   bool kv8_ = false;  // int8 KV cache option (RAGON_METAL_KV=int8)
   uint32_t flash_dbg_ = 0;  // flash timing probes (RAGON_METAL_FLASH_DBG, wrong results): skip 1 rescale, 2 PV, 4 softmax, 16 QK; 8 QK via registers
-  int flash_lay_ = 0;  // the attn_flash2 variant this GPU's tile layout needs (probe_layouts): 0 Apple 9/10, 1 M2
+  int tile_lay_ = 0;   // this GPU's tile layout (probe_layouts): 0 M5, 1 the M2 pair layout; picks the gemv_tc variant
+  int flash_lay_ = 0;  // the attn_flash2 variant: tile_lay_ unless RAGON_METAL_FLASH_LAY forces it
   bool flash_w_ = false;  // prefill rows through attn_flash2w (128 keys an iteration): layout 0 and probe_w128 (RAGON_METAL_FLASH_W=0: off)
   int attn_flash_ = 2;  // prefill attention (RAGON_METAL_ATTN_FLASH): 0 = S/P matmuls; 2 = flash2 (softmax in registers);
                         // 4, 8, 128, 192 = the first flash kernel
@@ -435,7 +436,7 @@ class Model {
   double gtp_[3] = {0, 0, 0};  // RAGON_METAL_PROF=3: the chunked kernels apart (measurement only)
   long gtn_ = 0;
   int gdn_min_ = 64;  // chunk sizes from which the chunked recurrence runs; 0 = never
-  // Neural Engine feed-forward slice (on by default; RAGON_METAL_ANE=0 turns it off, "fail" forces every compile to
+  // Neural Engine feed-forward slice (on by default except on M2, gpu_support.hpp; RAGON_METAL_ANE=0 turns it off, 1 on, "fail" forces every compile to
   // fail): the last ane_ne_ intermediate channels of layer-major prefill chunks run on the ANE while the GPU does the
   // rest. On by default because 39 SWE-bench tasks solved 28 with it against 25-27 without (M5 Max, 3584 channels).
   int ane_mode_ = 1;  // 0 off, 1 on, 2 on with the compile forced to fail

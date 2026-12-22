@@ -1,6 +1,7 @@
 #include "backend/metal/ane_plan.hpp"
 #include "backend/metal/model.hpp"
 #include "backend/metal/args.hpp"
+#include "backend/metal/gpu_support.hpp"
 #include "backend/metal/projection.hpp"
 
 #include <dispatch/dispatch.h>
@@ -396,13 +397,16 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk, bool 
   if (const char* v = std::getenv("RAGON_METAL_FLASH_DBG")) flash_dbg_ = uint32_t(std::atoi(v));
   {  // the kernels' register layouts on this GPU: choose the attention kernels that match, or stop
     bool g8ok = false;
-    flash_lay_ = probe_layouts(q, &g8ok);
-    // The verify GEMV (gemv_tc) is proven only on the Apple 9/10 tile layout: on the M1/M2 pair layout its numbers are
-    // wrong (metal_kernel_tests on an M2 Ultra: error 145 on outputs of 86, every answer random tokens), and an unknown
-    // layout is unproven, so any other GPU stops here instead of serving wrong text.
-    if (flash_lay_ != 0)
-      fail(flash_lay_ == 1 ? "this GPU (Apple M1 or M2 generation) is not supported by Ragon's Metal engine"
-                           : "this GPU's matrix tile layout is unknown: not supported by Ragon's Metal engine");
+    tile_lay_ = flash_lay_ = probe_layouts(q, &g8ok);
+    const int family = gpu_family(q);
+    const GpuSupport gpu = gpu_support(tile_lay_, family);
+    if (gpu.refusal) fail(gpu.refusal);
+    if (!gpu.ane && !std::getenv("RAGON_METAL_ANE")) {
+      ane_mode_ = 0;
+      ane_note_ = "Neural Engine split off by default on this GPU: its greedy text matches the reference only without it "
+                  "(RAGON_METAL_ANE=1 turns it on)";
+      std::fprintf(stderr, "metal model: %s\n", ane_note_.c_str());
+    }
     // RAGON_METAL_FLASH_LAY=0|1 forces a variant (to reproduce a mismatch; the start-up self-check then judges it)
     if (const char* v = std::getenv("RAGON_METAL_FLASH_LAY")) flash_lay_ = std::atoi(v) == 1 ? 1 : 0;
     flash_w_ = flash_lay_ == 0 && probe_w128(q);
@@ -414,8 +418,8 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk, bool 
       const char* pre = attn_flash_ == 2 ? (flash_lay_ == 1 ? "attn_flash2_6p" : flash_w_ ? "attn_flash2_6w" : "attn_flash2_6") : attn_flash_ == 8 ? "attn_flash6_8"
                         : attn_flash_ == 0 ? "S/P matmuls" : "attn_flash6 variant";
       const char* ver = mq_nch_ ? (flash_lay_ == 1 ? "attn_flash2_6sp" : "attn_flash2_6s") : "attn_gqa6 per row";
-      std::fprintf(stderr, "metal: %s: tile layout %s%s; prefill attention %s, verify attention %s, topk16 threads %u\n",
-                   [[q.dev name] UTF8String], flash_lay_ == 0 ? "apple9" : "apple8-pair", std::getenv("RAGON_METAL_FLASH_LAY") ? " (forced by RAGON_METAL_FLASH_LAY)" : "",
+      std::fprintf(stderr, "metal: %s: Apple GPU family %d, tile layout %s%s; prefill attention %s, verify attention %s, topk16 threads %u\n",
+                   [[q.dev name] UTF8String], family, flash_lay_ == 0 ? "M5" : "pair", std::getenv("RAGON_METAL_FLASH_LAY") ? " (forced by RAGON_METAL_FLASH_LAY)" : "",
                    pre, ver, q.threads("topk16_rows", 1024, true));
     }
   }
@@ -721,7 +725,8 @@ void Model::gemv(const Lin& l, View x, View y, int T, int ldx, int ldy, bool add
       xt_fmt_ = uint32_t(l.fmt);
     }
     GemvArgs a{l.N, l.K, uint32_t(ldx), uint32_t(ldy), uint32_t(T), l.scale, add ? 1u : 0u, eps_, 0};
-    [e setComputePipelineState:q_->pipe(l.fmt == Lin::kQ4 ? "gemv_tc_q4" : fp8_tc ? "gemv_tc_fp8" : "gemv_tc_nvfp4")];
+    const std::string kernel = l.fmt == Lin::kQ4 ? "gemv_tc_q4" : fp8_tc ? "gemv_tc_fp8" : "gemv_tc_nvfp4";
+    [e setComputePipelineState:q_->pipe(gemv_tc_name(kernel, tile_lay_).c_str())];
     bind(e, {xt_, l.w, fp8_tc ? l.w : l.sc, y});
     bind_args(e, 4, a);
     [q_->pre(e) dispatchThreadgroups:MTLSizeMake((l.N + 15) / 16, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -1880,7 +1885,8 @@ void Model::sh_head(int E) {
   [q_->pre(e) dispatchThreads:MTLSizeMake(dH_, 16, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
   xt_buf_ = nullptr;
   GemvArgs g{uint32_t(sh_cap_), head_.K, uint32_t(dH_), uint32_t(sh_cap_), uint32_t(E), head_.scale, 0u, eps_, 0};
-  [e setComputePipelineState:q_->pipe(head_.fmt == Lin::kQ4 ? "gemv_tcg_q4" : "gemv_tcg_nvfp4")];
+  const std::string kernel = head_.fmt == Lin::kQ4 ? "gemv_tcg_q4" : "gemv_tcg_nvfp4";
+  [e setComputePipelineState:q_->pipe(gemv_tc_name(kernel, tile_lay_).c_str())];
   bind(e, {xt_, head_.w, head_.sc, logits_});
   bind_args(e, 4, g);
   [e setBuffer:sh_rows_.buf offset:sh_rows_.off atIndex:5];

@@ -206,6 +206,13 @@ int probe_layouts(Queue& q, bool* g8) {
   return -1;
 }
 
+int gpu_family(Queue& q) {
+  // families are cumulative and MTLGPUFamilyApple<n> is 1000 + n: the highest one answered is the GPU's own
+  for (int f = 20; f > 0; --f)
+    if ([q.dev supportsFamily:MTLGPUFamily(1000 + f)]) return f;
+  return 0;
+}
+
 bool probe_w128(Queue& q) {
   constexpr uint32_t NT = 256, W = 33;
   View qg = q.alloc(128 * 256 * 2), out = q.alloc(NT * W * 4);
