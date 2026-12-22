@@ -528,9 +528,13 @@ set_tests_properties(validate_gb10 PROPERTIES LABELS validate)
 add_custom_target(validate COMMAND ${CMAKE_CTEST_COMMAND} -L validate --output-on-failure USES_TERMINAL)
 add_dependencies(validate ragon-run)
 if(TARGET ragon-serve)
-  add_test(NAME tiny_chat COMMAND ${CMAKE_COMMAND} -E env RAGON_SERVE_BIN=$<TARGET_FILE:ragon-serve>
-           ${Python3_EXECUTABLE} -m pytest -q ${CMAKE_CURRENT_SOURCE_DIR}/tests/server/tiny_chat.py)
-  set_tests_properties(tiny_chat PROPERTIES LABELS validate TIMEOUT 90)
+  # Each file starts the built server on a generated checkpoint. None is gated on a build option: a server built
+  # without RAGON_GRAMMAR fails tiny_structured. One at a time: they share the GPU.
+  foreach(t tiny_chat tiny_structured)
+    add_test(NAME ${t} COMMAND ${CMAKE_COMMAND} -E env RAGON_SERVE_BIN=$<TARGET_FILE:ragon-serve>
+             ${Python3_EXECUTABLE} -m pytest -q ${CMAKE_CURRENT_SOURCE_DIR}/tests/server/${t}.py)
+    set_tests_properties(${t} PROPERTIES LABELS validate TIMEOUT 120 RUN_SERIAL TRUE)
+  endforeach()
   add_dependencies(validate ragon-serve)
 endif()
 else()

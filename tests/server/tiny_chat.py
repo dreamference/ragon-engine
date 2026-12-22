@@ -1,18 +1,11 @@
 """Run explicitly with RAGON_SERVE_BIN pointing to the built CUDA server."""
 
 import json
-import os
-import socket
-import subprocess
-import time
-import urllib.error
-import urllib.request
-from pathlib import Path
 
 import pytest
 
-from conftest import Server
 from tiny_checkpoint import write_checkpoint
+from tiny_server import running_server
 
 
 @pytest.fixture(scope="module")
@@ -20,42 +13,9 @@ def tiny_server(tmp_path_factory, request):
     path = tmp_path_factory.mktemp("tiny-chat")
     tool_call = getattr(request, "param", None) == "tool-call"
     write_checkpoint(path, tool_call=tool_call)
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    url = f"http://127.0.0.1:{port}"
-    model = f"tiny-chat-{port}"
-    log = path / "server.log"
-    argv = [str(Path(os.environ["RAGON_SERVE_BIN"]).resolve(strict=True)),
-            "--model", str(path), "--served-model-name", model, "--host", "127.0.0.1", "--port", str(port),
-            "--vision", "off", "--sessions", "1", "--batch", "1", "--max-context", "2048" if tool_call else "256",
-            "--no-kv-pages", "--prefix-kv-mb", "0"]
-    with log.open("w") as output:
-        proc = subprocess.Popen(argv, stdout=output, stderr=subprocess.STDOUT)
-        try:
-            deadline = time.monotonic() + 45
-            while proc.poll() is None and time.monotonic() < deadline:
-                try:
-                    with urllib.request.urlopen(url + "/health", timeout=1) as response:
-                        if response.status == 200:
-                            break
-                except (OSError, urllib.error.URLError):
-                    time.sleep(0.1)
-            else:
-                pytest.fail(f"server failed to start (exit {proc.poll()})\n{log.read_text()[-4000:]}")
-            client = Server(url)
-            status, models = client.request("/v1/models")
-            assert status == 200
-            assert any(row["id"] == model and row["owned_by"] == "ragon-engine" for row in models["data"])
-            client.model = model
-            yield client
-        finally:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
+    with running_server(path, "--sessions", "1", "--batch", "1", "--max-context", "2048" if tool_call else "256",
+                        "--no-kv-pages", "--prefix-kv-mb", "0") as client:
+        yield client
 
 
 def test_greedy_chat(tiny_server):

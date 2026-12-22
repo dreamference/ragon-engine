@@ -6,7 +6,9 @@ import struct
 from pathlib import Path
 
 
-def write_checkpoint(directory: Path, *, tool_call: bool = False) -> None:
+def write_checkpoint(directory: Path, *, tool_call: bool = False, context: int | None = None) -> None:
+    """The greedy reply is "OK"; with `tool_call` one call of `lookup`. `context` is the model's context length (256, or
+    2048 with `tool_call`)."""
     # Fused prefill RMSNorm requires widths divisible by 1024.
     hidden, intermediate, vocab = 1024, 1024, 384
     # The attention kernel groups six query heads per key/value head.
@@ -19,7 +21,8 @@ def write_checkpoint(directory: Path, *, tool_call: bool = False) -> None:
         "vocab_size": vocab, "num_attention_heads": query_heads, "num_key_value_heads": kv_heads,
         "head_dim": head_dim, "linear_num_key_heads": 1, "linear_num_value_heads": 1,
         "linear_key_head_dim": 128, "linear_value_head_dim": 128, "linear_conv_kernel_dim": 4,
-        "layer_types": ["full_attention"], "eos_token_id": end, "max_position_embeddings": 2048 if tool_call else 256,
+        "layer_types": ["full_attention"], "eos_token_id": end,
+        "max_position_embeddings": context or (2048 if tool_call else 256),
     }
     (directory / "config.json").write_text(json.dumps(config))
     # GPT-2 byte alphabet; keep byte values as IDs so ASCII O and K have known rows.
