@@ -35,6 +35,11 @@ class StageRunner {
   virtual uint64_t peak_resident();
 };
 
+// The most values, in and out together, of the matrix the command projects. The checkpoint gives the dimensions, and the
+// vectors are made on the host and again for the GPU: 512 KiB at most, inside the scratch that was admitted. The
+// model's matrix has 3,200.
+inline constexpr uint64_t kProjectionValues = 65536;
+
 // The first projection of a stage: gate_proj of expert 0 in its first layer.
 std::string first_projection(int stage);
 // Its fixed input: x[k] = ((37 k) mod 101 - 50) / 64, exact in f32.
@@ -42,8 +47,9 @@ std::vector<float> probe_input(uint32_t n);
 
 // `args` without the program's name: --ckpt DIR --stage 0|1|2 [--rows ID,...]. `open` is called only when `memory`
 // has the chain's switch on. Returns the exit code: 0; 1 when the checkpoint cannot be used or the process held more
-// than was admitted; 64 for bad arguments; kLowMemoryExit (75) when the stage is refused. The reasons go to `err`.
-// `memory` is read at admission and then by the watchdog every 100 ms, and the lowest reading is reported; macOS
+// than was admitted; 64 for bad arguments; kLowMemoryExit (75) when the stage is refused, or when less than the reserve
+// is available, or the reading fails, while it is loaded. The reasons go to `err`, and a refusal prints no result.
+// `memory` is read at admission, by the watchdog every 100 ms and once at the end, and the lowest reading is reported; macOS
 // gives it in steps of 1 % of the memory.
 int stage_command(const std::vector<std::string>& args, const StageMemoryPolicy& memory,
                   const std::function<std::unique_ptr<StageRunner>()>& open, std::ostream& out, std::ostream& err);

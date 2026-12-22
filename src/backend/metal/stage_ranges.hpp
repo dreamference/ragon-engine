@@ -106,17 +106,28 @@ Nvfp4Matrix nvfp4_matrix(const StageWeights& w, const std::string& prefix);
 // y asks here first, whatever size the caller expected.
 void check_room(const Nvfp4Matrix& m, uint64_t rows, uint64_t x_bytes, uint64_t y_bytes);
 
+// The tensors of the n-gram table by shard, for whoever turns a row number into bytes of a file. Throws
+// std::runtime_error unless all kShards are there, alike, with their scales and the global one: only then is every
+// dimension there and not zero.
+struct TableShards {
+  static constexpr int kShards = 128;
+  std::vector<const StageTensor*> weights, scales;  // into the vector given to table_shards
+  const StageTensor* global = nullptr;
+  uint64_t rows = 0;  // in one shard
+};
+TableShards table_shards(const std::vector<StageTensor>& table);
+
 // Stage 0's n-gram table: 320,001,536 rows of 160 values in 128 shards, 26.8 GiB, which would not fit beside the
 // layers. It stays in its files; rows are read through at most kWindows windows, the least recently used one unmapped
 // first, so the pages it can hold are bounded whatever is looked up. Not thread-safe.
 class TableWindows {
  public:
-  static constexpr int kShards = 128;
+  static constexpr int kShards = TableShards::kShards;
   static constexpr uint64_t kWindow = uint64_t{1} << 20;
   static constexpr size_t kWindows = 1024;
   static constexpr uint64_t kBudget = kWindow * kWindows;
 
-  // Throws std::runtime_error unless all 128 shards are there, alike, with their scales.
+  // Throws std::runtime_error for a table table_shards refuses.
   TableWindows(const std::string& dir, const std::vector<StageTensor>& table, size_t windows = kWindows);
   ~TableWindows();
   TableWindows(const TableWindows&) = delete;
