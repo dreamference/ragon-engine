@@ -1,22 +1,40 @@
-// Compile the actual bench front end against host memory. Only the device operations and kernels are substituted.
+// Compile the actual bench front end against host memory. Kernel stand-ins advance the replay clock.
+#include <chrono>
 #include <string_view>
 
+namespace {
+struct FixtureClock {
+  using Clock = std::chrono::steady_clock;
+  static inline Clock::time_point time{};
+  static auto now() { return time; }
+};
+}  // namespace
+
+#define GLM53_BENCH_CLOCK FixtureClock
 #include "bench.cu"
 
 namespace ragon::kernels::glm53 {
 void linear_bf16(const gpu::bf16*, int m, const gpu::bf16*, int n, int, gpu::bf16* y, gpu::Stream) {
+  FixtureClock::time += std::chrono::milliseconds(3);
   std::fill_n(y, size_t(m) * n, 0);
 }
 void linear_bf16_f32out(const gpu::bf16*, int m, const gpu::bf16*, int n, int, float* y, gpu::Stream) {
+  FixtureClock::time += std::chrono::milliseconds(3);
   std::fill_n(y, size_t(m) * n, 0.0f);
 }
 }  // namespace ragon::kernels::glm53
 
 namespace ragon::bench::glm53_wide {
-void linear_bf16(const gpu::bf16*, int m, const gpu::bf16*, int n, int, gpu::bf16* y, gpu::Stream) {
+static void advance_clock(int n, int k) {
+  const bool slow = n == 4096 && ((k == 8192 && gpu::fault("kda out")) || (k == 16384 && gpu::fault("dsa out")));
+  FixtureClock::time += std::chrono::milliseconds(slow ? 4 : 1);
+}
+void linear_bf16(const gpu::bf16*, int m, const gpu::bf16*, int n, int k, gpu::bf16* y, gpu::Stream) {
+  advance_clock(n, k);
   std::fill_n(y, size_t(m) * n, gpu::fault("bf16 mismatch") ? 1 : 0);
 }
-void linear_bf16_f32out(const gpu::bf16*, int m, const gpu::bf16*, int n, int, float* y, gpu::Stream) {
+void linear_bf16_f32out(const gpu::bf16*, int m, const gpu::bf16*, int n, int k, float* y, gpu::Stream) {
+  advance_clock(n, k);
   std::fill_n(y, size_t(m) * n, gpu::fault("f32 mismatch") ? 1.0f : 0.0f);
 }
 }  // namespace ragon::bench::glm53_wide
