@@ -430,15 +430,14 @@ StageServer::~StageServer() {
 
 void StageServer::release_epoch(uint32_t epoch) {
   std::lock_guard quiesce(model_mu_);
-  for (auto it = epoch_of_.begin(); it != epoch_of_.end();) {
-    if (epoch && it->second != epoch) {
-      ++it;
-      continue;
-    }
-    forget(it->first);
-    draft_of_.erase(it->first);
-    it = epoch_of_.erase(it);
-  }
+  if (epoch && epoch != epoch_) return;
+  while (!live_.empty()) forget(live_.begin()->first);
+  greatest_open_ = 0;
+  epoch_ = 0;
+}
+
+size_t StageServer::draft_states() const {
+  return std::count_if(live_.begin(), live_.end(), [](const auto& entry) { return entry.second.draft.k != 0; });
 }
 
 void StageServer::stop() {
@@ -456,14 +455,10 @@ void StageServer::fail(uint32_t session, uint32_t epoch, Code code, std::string_
     link_.abort_epoch(epoch);
   }
   forget(session);
-  epoch_of_.erase(session);
-  draft_of_.erase(session);
 }
 
 void StageServer::forget(uint32_t session) {
-  stage_.close(session);
-  state_of_.erase(session);
-  if (reuse_) prompt_of_.erase(session);
+  if (live_.erase(session)) stage_.close(session);
 }
 
 // One OPEN: refused by check_open(), or admitted (and, flagged, answered by ACK at the point it resumes from).
@@ -474,36 +469,31 @@ void StageServer::admit(const Event& e) {
   lim.max_draft = stage_.max_draft();
   lim.vocab = stage_.vocab();
   lim.stride = reuse_ ? reuse_->stride() : 0;
-  lim.open = size_t(std::count_if(epoch_of_.begin(), epoch_of_.end(),
-                                  [&](const auto& kv) { return kv.first != id && kv.second == e.epoch; }));
+  lim.open = live_.size();
   lim.max_open = max_sessions_;
   const OpenVerdict v = check_open(e.msg.h, e.msg.payload, lim);
   if (v.code != Code::kNone) {
     fail(id, e.epoch, v.code, v.why);
     return;
   }
-  forget(id);  // a conversation of an earlier connection under the same number
-  epoch_of_.erase(id);
-  draft_of_.erase(id);
   // Admitted. Every step from here may allocate or fail, and each failure ends this OPEN alone (fail() closes what
   // was opened): out of memory anywhere, or the session's opening, is ERROR oom; a restore that fails otherwise is
   // ERROR protocol.
   bool opened = false;
   try {
-    DraftState ds;
+    Live& live = live_.try_emplace(id).first->second;
+    DraftState& ds = live.draft;
     ds.k = v.k;
     ds.context = v.context;
     copy_prompt(e.msg.payload, v, &ds.prompt);
     std::vector<uint32_t> tokens, have;
     if (reuse_) copy_offer(e.msg.payload, v, &tokens, &have);
     stage_.open(id);
-    epoch_of_[id] = e.epoch;
-    SessionState& st = state_of_[id];
+    SessionState& st = live.state;
     st.grid = v.resume && reuse_;
     st.prompt = v.prompt;
     st.context = v.k > 0 ? std::min(lim.context, v.context) : lim.context;
     st.k = v.k;
-    if (ds.k > 0) draft_of_[id] = std::move(ds);
     opened = true;
     if (!v.resume) return;
     // Stage 0 named the points it can resume from: resume from the largest this stage holds and answer it.
@@ -516,7 +506,7 @@ void StageServer::admit(const Event& e) {
           break;
         }
       }
-      prompt_of_[id] = std::move(tokens);
+      live.reuse_prompt = std::move(tokens);
       st.position = at;
     }
     Header ack;
@@ -524,13 +514,9 @@ void StageServer::admit(const Event& e) {
     ack.session = id;
     ack.step = at;
     const Code sent = link_.send(e.epoch, ack, {}, Ms(30000));
-    if (sent == Code::kOom) throw std::bad_alloc();
-    if (sent != Code::kNone) {  // the connection is gone: nobody to answer
-      forget(id);
-      epoch_of_.erase(id);
-    }
-  } catch (const std::bad_alloc& x) {
-    fail(id, e.epoch, Code::kOom, std::string("open: ") + x.what());
+    if (sent != Code::kNone) fail(id, e.epoch, Code::kOom, "queueing RESUME reply");
+  } catch (const std::bad_alloc&) {
+    fail(id, e.epoch, Code::kOom, "opening session");
   } catch (const std::exception& x) {
     fail(id, e.epoch, opened ? Code::kProtocol : Code::kOom, std::string(opened ? "open: restore: " : "open: ") + x.what());
   }
@@ -540,24 +526,30 @@ void StageServer::admit(const Event& e) {
 void StageServer::handle(const Event& e) {
   const Header& in = e.msg.h;
   const uint32_t id = in.session;
+  epoch_ = e.epoch;
   if (in.kind == Kind::Open) {
+    if (id <= greatest_open_) {
+      link_.abort_epoch(e.epoch, Code::kProtocol);
+      return;
+    }
+    greatest_open_ = id;
     admit(e);
     return;
   }
-  auto it = epoch_of_.find(id);
-  if (it == epoch_of_.end() || it->second != e.epoch) return;  // a conversation that already ended
+  auto it = live_.find(id);
   if (in.kind == Kind::Cancel || in.kind == Kind::Close) {
-    if (const Verdict v = admit_terminal(in, e.msg.payload); v.code != Code::kNone) {
-      fail(id, e.epoch, v.code, v.why);
-      return;
-    }
-    forget(id);
-    epoch_of_.erase(it);
-    draft_of_.erase(id);
+    const Verdict v = admit_terminal(in, e.msg.payload);
+    if (v.code == Code::kNone) forget(id);
+    else if (it != live_.end()) fail(id, e.epoch, v.code, v.why);
+    else link_.abort_epoch(e.epoch, Code::kProtocol);
     return;
   }
-  if (in.kind != Kind::Rows) return;
-  SessionState& st = state_of_.at(id);
+  if (it == live_.end()) {
+    if (id > greatest_open_) link_.abort_epoch(e.epoch, Code::kProtocol);
+    return;  // queued ROWS for an ended request have already returned their credit
+  }
+  Live& live = it->second;
+  SessionState& st = live.state;
   RowsLimits lim;
   lim.row_bytes = stage_.row_bytes();
   lim.max_rows = stage_.max_rows();
@@ -566,9 +558,7 @@ void StageServer::handle(const Event& e) {
     fail(id, e.epoch, v.code, v.why);
     return;
   }
-  auto dit = draft_of_.find(id);
-  DraftState plain;  // a conversation without drafts: k = 0, nothing allocated
-  DraftState& ds = dit == draft_of_.end() ? plain : dit->second;
+  DraftState& ds = live.draft;
   // The rows past the committed position were rejected drafts of the last batch: dropped now that the next is admitted.
   if (ds.k > 0 && in.step < stage_.position(id)) {
     try {
@@ -602,10 +592,7 @@ void StageServer::handle(const Event& e) {
     } else {
       out.kind = Kind::Ack;
     }
-    if (reuse_) {
-      const auto p = prompt_of_.find(id);
-      if (p != prompt_of_.end()) reuse_->after_run(id, p->second, stage_.position(id));
-    }
+    if (st.grid) reuse_->after_run(id, live.reuse_prompt, stage_.position(id));
   } catch (const std::length_error& x) {
     fail(id, e.epoch, Code::kContextLimit, x.what());
     return;
@@ -618,13 +605,7 @@ void StageServer::handle(const Event& e) {
   }
   rows_done_ += in.rows;
   const Code sent = link_.send(e.epoch, out, std::move(payload), Ms(30000));
-  if (sent == Code::kOom) {
-    fail(id, e.epoch, sent, "queueing ROWS reply");
-  } else if (sent != Code::kNone) {
-    forget(id);
-    epoch_of_.erase(id);
-    draft_of_.erase(id);
-  }
+  if (sent != Code::kNone) fail(id, e.epoch, Code::kOom, "queueing ROWS reply");
 }
 
 void StageServer::run() {

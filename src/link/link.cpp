@@ -18,6 +18,7 @@
 #include <openssl/ssl.h>
 
 #include <algorithm>
+#include <cassert>
 #include <cerrno>
 #include <cstring>
 #include <random>
@@ -260,9 +261,13 @@ void Link::detach(EpochOwner& owner) {
   --owner_count_;
 }
 
-void Link::abort_epoch(uint32_t epoch) {
+void Link::abort_epoch(uint32_t epoch, Code reason) {
   std::lock_guard lk(mu_);
-  if (epoch && epoch == epoch_) shutdown(conn_fd_, SHUT_RDWR);
+  if (!epoch || epoch != epoch_ || drain_epoch_) return;
+  drain_epoch_ = epoch;
+  drain_reason_ = reason;
+  cv_.notify_all();
+  wake();
 }
 
 void Link::lifecycle_loop() {
@@ -286,18 +291,13 @@ void Link::lifecycle_loop() {
 
 uint32_t Link::epoch() const {
   std::lock_guard lk(mu_);
-  return epoch_;
-}
-
-void Link::disconnect(uint32_t epoch) {
-  std::lock_guard lk(mu_);
-  if (epoch && epoch_ == epoch && conn_fd_ >= 0) shutdown(conn_fd_, SHUT_RDWR);
+  return drain_epoch_ ? 0 : epoch_;
 }
 
 bool Link::wait_up(Ms wait) {
   std::unique_lock lk(mu_);
-  cv_.wait_for(lk, wait, [&] { return stopping_ || epoch_ != 0; });
-  return epoch_ != 0;
+  cv_.wait_for(lk, wait, [&] { return stopping_ || (epoch_ && !drain_epoch_); });
+  return epoch_ && !drain_epoch_;
 }
 
 LinkStats Link::stats() const {
@@ -384,6 +384,8 @@ Code Link::number_locked(uint32_t epoch, uint32_t* session) {
   if (!epoch || epoch != epoch_ || drain_epoch_ == epoch_) return Code::kPeerLost;
   if (last_open_ == UINT32_MAX) {
     drain_epoch_ = epoch_;
+    drain_reason_ = Code::kPeerLost;
+    cv_.notify_all();
     wake();
     return Code::kPeerLost;
   }
@@ -418,7 +420,7 @@ Code Link::open(uint32_t epoch, Header h, std::vector<uint8_t> payload, uint32_t
 
 bool Link::next(Event* e, Ms wait, uint32_t expected_epoch) {
   std::unique_lock lk(mu_);
-  auto lost = [&] { return expected_epoch && expected_epoch != epoch_; };
+  auto lost = [&] { return expected_epoch && (expected_epoch != epoch_ || expected_epoch == drain_epoch_); };
   cv_.wait_for(lk, wait, [&] { return stopping_ || lost() || !events_.empty(); });
   if (lost() || events_.empty()) return false;
   *e = std::move(events_.front());
@@ -428,14 +430,12 @@ bool Link::next(Event* e, Ms wait, uint32_t expected_epoch) {
     // brought them made the session's entry, so this moves bytes within it and allocates nothing: a message is
     // either still queued or delivered with its credit due, never half accounted.
     const uint64_t n = e->msg.payload.size();
-    auto it = received_.find(e->msg.h.session);
-    if (it != received_.end()) {
-      it->second.held -= std::min(it->second.held, n);
+    if (n) {
+      auto it = received_.find(e->msg.h.session);
+      assert(it != received_.end() && it->second.held >= n);
+      it->second.held -= n;
       it->second.due += n;
-      if (it->second.held == 0 && it->second.due == 0) received_.erase(it);
-      if (n > 0) {
-        wake();
-      }
+      wake();
     }
   }
   return true;
@@ -729,7 +729,7 @@ void Link::drop_locked(Code code, const std::string& why) {
   draining_ = epoch_;
   e.type = Event::Type::kDown;
   e.epoch = epoch_;
-  e.code = code;
+  e.code = drain_epoch_ == epoch_ ? drain_reason_ : code;
   epoch_ = 0;
   conn_fd_ = -1;
   peer_window_ = 0;
@@ -909,11 +909,13 @@ void Link::handle_frame(const Header& h, const uint8_t* payload) {
       break;
   }
   std::lock_guard lk(mu_);
-  uint64_t& held = received_[h.session].held;
-  held += h.bytes;
-  if (held > cfg_.window) {
-    drop_locked(Code::kProtocol, "the peer overran session " + std::to_string(h.session) + "'s window");
-    return;
+  if (h.bytes) {
+    auto& held = received_[h.session].held;
+    if (h.bytes > cfg_.window - held) {
+      drop_locked(Code::kProtocol, "the peer overran its session window");
+      return;
+    }
+    held += h.bytes;
   }
   auto it = assembling_.find(h.session);
   if (it == assembling_.end()) {
@@ -951,10 +953,10 @@ void Link::io_loop() {
         if (stopping_) break;
         if (drain_epoch_ != 0) {
           if (conn_.fd >= 0 && epoch_ == drain_epoch_) {
-            drop_locked(Code::kPeerLost, "the session numbers are used up");
+            drop_locked(drain_reason_, drain_reason_ == Code::kProtocol ? "invalid session transition" : "epoch aborted");
           }
           drain_epoch_ = 0;
-          last_open_ = epoch_ != 0 && open_epoch_ == epoch_ ? epoch_open_ : 0;
+          if (last_open_ == UINT32_MAX) last_open_ = 0;
         }
         check_pending_locked();
       }
