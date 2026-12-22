@@ -7,7 +7,8 @@ among the k. This script counts that on the CPU for several k, on recorded or de
 
   draft_head_k.py rows CKPT OUT.npz DIR...   hidden rows from recorded reference runs (tests/glm53/ref_real.py): each DIR
                                              holds layer_44.g53, a prompt's streams after the last layer
-  draft_head_k.py count CKPT ROWS.npz        the table, one row set a line group, and one JSON line at the end
+  draft_head_k.py count CKPT ROWS            the table, a line for each row set, and one JSON line at the end; ROWS is that
+                                             file or NAME.bf16, captured draft rows end to end (4,096 BF16 values each)
   CKPT: the checkpoint directory (the shards of the head, the final norm, the embedding and layer 45 are enough).
 
 Row sets written by `rows`: main (the final hidden at every prompt position, what the verify pass gives the head),
@@ -223,6 +224,13 @@ def rows(ckpt, dirs, W=None, cfg=None):
     return {k: v.astype(np.float32) for k, v in sets.items()}, agree
 
 
+def load_rows(path, width=4096):
+    if path.endswith(".bf16"):
+        return {"draft": widen(np.fromfile(path, np.uint16).reshape(-1, width))}
+    with np.load(path) as z:
+        return {k: z[k] for k in z.files}
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -237,8 +245,7 @@ def main(argv=None) -> int:
         print(f"{ {k: len(v) for k, v in sets.items()} }; first draft = the main model's next pick: {agree:.3f}")
         return 0
     from ref_real import Weights
-    with np.load(a.rows) as z:
-        got = table({k: z[k] for k in z.files}, Weights(a.ckpt).raw("lm_head.weight")[0])
+    got = table(load_rows(a.rows), Weights(a.ckpt).raw("lm_head.weight")[0])
     print("| rows | n | " + " | ".join(f"k={k}" for k in KS) + " | worst place |\n|" + "---|" * (len(KS) + 3))
     for name, t in got.items():
         print(f"| {name} | {t['n']} | " + " | ".join(f"{100 * t['hits'][str(k)] / t['n']:.2f}" for k in KS) +
