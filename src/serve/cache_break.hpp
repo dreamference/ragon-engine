@@ -84,11 +84,12 @@ struct CacheBreak {
   CacheLoss loss = CacheLoss::kNone;
   int previous = 0;    // the previous prompt's tokens
   int read_again = 0;  // of those, the ones this request computes again though a saved state could have covered them
+  int reused = 0;      // where its prefill starts
   int differs_at = 0;  // the first token that differs; `previous` when none does
   int turn = 0;        // the rendered turn it is in (0: the first), and where that turn starts in the new prompt
   int turn_start = 0;
   int unlogged = 0;    // this conversation's warnings held back since its last line
-  bool log = false;    // false: held back
+  bool log = false;    // commit() alone sets it; false after it: nothing was read again, or held back
 };
 
 class CacheBreaks {
@@ -100,7 +101,8 @@ class CacheBreaks {
   // What is kept, in bytes of storage: 16 MiB, 20 conversations of 200K tokens. The one used longest ago goes first,
   // and its next request is then taken for its first. The client chooses its identifiers and how many it uses, so
   // their storage counts too, and an entry costs kEntryBytes beside its strings and tokens (the map's node, the
-  // allocator's headers). The count bounds the search for the oldest, which runs on the engine thread.
+  // allocator's headers). So do the map's buckets, which erasing never gives back: 8,872 bytes after 1,024
+  // conversations. The count bounds the search for the oldest, which runs on the engine thread.
   static constexpr size_t kMaxBytes = size_t{16} << 20;
   static constexpr size_t kMaxConversations = 1024;
   static constexpr size_t kEntryBytes = 256;
@@ -129,7 +131,7 @@ class CacheBreaks {
     held_ -= s.bytes;
     s.bytes = kEntryBytes + it->first.capacity() + s.window.capacity() + s.prompt.capacity() * sizeof(int);
     held_ += s.bytes;
-    while (held_ > max_bytes_ || seen_.size() > kMaxConversations) {
+    while (!seen_.empty() && (held_ + seen_.bucket_count() * sizeof(void*) > max_bytes_ || seen_.size() > kMaxConversations)) {
       const auto old = std::min_element(seen_.begin(), seen_.end(),
                                         [](const auto& a, const auto& b) { return a.second.used < b.second.used; });
       held_ -= old->second.bytes;
@@ -138,17 +140,19 @@ class CacheBreaks {
   }
 
   // A request of the conversation starts, `reused` of its tokens from a saved state. `resident`: before it was bound,
-  // a session still held the previous prompt up to saved().
+  // a session still held the previous prompt up to saved(). What it is about to lose: nothing is read yet, so there is
+  // no line and no minute starts before commit().
   CacheBreak check(const std::string& key, const std::string& window, const std::vector<int>& prompt, int reused,
-                   bool resident, double now_s) {
+                   bool resident) const {
     CacheBreak b;
     const auto it = seen_.find(key);
     if (it == seen_.end()) return b;
-    Seen& s = it->second;
+    const Seen& s = it->second;
     // As far as this request could have resumed: at the previous prompt's saved state, and before its own last token,
     // which is always computed. A prompt shorter than the previous one reads no more than its own tokens again.
     const int end = std::min(saved(s.prompt), (static_cast<int>(prompt.size()) - 1) / align_ * align_);
     b.previous = static_cast<int>(s.prompt.size());
+    b.reused = reused;
     b.read_again = std::max(0, end - reused);
     if (!large(b.read_again, b.previous)) return b;
     const int same = static_cast<int>(std::mismatch(s.prompt.begin(), s.prompt.end(), prompt.begin(), prompt.end()).first -
@@ -164,10 +168,23 @@ class CacheBreaks {
     if (window != s.window) b.loss = CacheLoss::kCompacted;
     else if (same < end && (resident || large(end - same, b.previous))) b.loss = CacheLoss::kPromptChanged;
     else b.loss = resident ? CacheLoss::kNotResumed : CacheLoss::kEvicted;
-    b.log = b.loss == CacheLoss::kCompacted || !s.warned || now_s - s.warned_s >= kQuietSeconds;
-    if (b.loss == CacheLoss::kCompacted) return b;
-    if (!b.log) {
+    return b;
+  }
+
+  // The prefill of the request check() looked at is over, its chunks finished up to token `read_to`: all of the prompt,
+  // or less when one failed. Only what they read counts, so a request that failed in its first chunk leaves no line and
+  // does not hold back the line of its retry.
+  CacheBreak commit(const std::string& key, CacheBreak b, int read_to, double now_s) {
+    if (b.loss == CacheLoss::kNone) return b;
+    b.read_again = std::clamp(read_to - b.reused, 0, b.read_again);
+    if (!large(b.read_again, b.previous)) return {};
+    b.log = true;
+    const auto it = seen_.find(key);  // gone when other conversations took its place meanwhile
+    if (b.loss == CacheLoss::kCompacted || it == seen_.end()) return b;
+    Seen& s = it->second;
+    if (s.warned && now_s - s.warned_s < kQuietSeconds) {
       ++s.unlogged;
+      b.log = false;
       return b;
     }
     b.unlogged = s.unlogged;

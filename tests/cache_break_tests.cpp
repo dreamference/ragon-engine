@@ -81,6 +81,12 @@ const std::string kUser = turn("user", "SECRET question " + std::string(3000, 'q
 const std::string kAnswer = turn("assistant", "<think>\nhm\n</think>\n\nanswer");
 const std::string kNext = turn("user", "next");
 
+// A request's whole course: compared at its admission, its prefill read to the end.
+CacheBreak whole(CacheBreaks& b, const std::string& key, const std::string& window, const std::vector<int>& prompt, int reused,
+                 bool resident, double now) {
+  return b.commit(key, b.check(key, window, prompt, reused, resident), int(prompt.size()), now);
+}
+
 struct Server {
   CacheBreaks breaks{kAlign, kEnd};
   std::vector<int> resident;  // the prompt the one session holds
@@ -94,7 +100,7 @@ struct Server {
       const bool holds = resident == *before;
       const int saved = breaks.saved(resident);
       const bool resumes = saved < int(p.size()) && int(resident.size()) >= saved && std::equal(resident.begin(), resident.begin() + saved, p.begin());
-      b = breaks.check(key, window, p, resumes ? saved : 0, holds, now);
+      b = whole(breaks, key, window, p, resumes ? saved : 0, holds, now);
     }
     breaks.read(key, window, p);
     resident = p;
@@ -115,7 +121,7 @@ void append_only_is_silent() {
   std::vector<int> p(255, 7);
   b.read("k", "", p);
   p.resize(300, 8);
-  expect(b.check("k", "", p, 224, true, 0).loss == CacheLoss::kNone, "a short prompt's unsaved tail is no loss");
+  expect(whole(b, "k", "", p, 224, true, 0).loss == CacheLoss::kNone, "a short prompt's unsaved tail is no loss");
 }
 
 void moved_notice_names_the_position() {
@@ -161,10 +167,10 @@ void eviction_has_its_own_reason() {
   c.read("k", "", std::vector<int>(10000, 7));
   std::vector<int> tail(10000, 7);
   tail[9990] = 8;
-  expect(c.check("k", "", tail, 0, false, 0).loss == CacheLoss::kEvicted, "evicted, though the last turn is rendered anew");
+  expect(whole(c, "k", "", tail, 0, false, 0).loss == CacheLoss::kEvicted, "evicted, though the last turn is rendered anew");
   tail[100] = 8;
-  expect(c.check("k", "", tail, 0, false, 100).loss == CacheLoss::kPromptChanged, "evicted and changed near the start: the change");
-  expect(c.check("k", "", std::vector<int>(10001, 7), 7000, true, 200).loss == CacheLoss::kNotResumed, "held, but of no use");
+  expect(whole(c, "k", "", tail, 0, false, 100).loss == CacheLoss::kPromptChanged, "evicted and changed near the start: the change");
+  expect(whole(c, "k", "", std::vector<int>(10001, 7), 7000, true, 200).loss == CacheLoss::kNotResumed, "held, but of no use");
 }
 
 void compaction_is_no_warning() {
@@ -182,12 +188,12 @@ void thresholds() {
   std::vector<int> q = p;
   q.push_back(8);
   b.read("k", "", p);
-  expect(b.check("k", "", q, 62000, true, 0).loss == CacheLoss::kNone, "2,000 tokens and 3 %");
-  expect(b.check("k", "", q, 61999, true, 0).loss != CacheLoss::kNone, "2,001 tokens");
+  expect(whole(b, "k", "", q, 62000, true, 0).loss == CacheLoss::kNone, "2,000 tokens and 3 %");
+  expect(whole(b, "k", "", q, 61999, true, 0).loss != CacheLoss::kNone, "2,001 tokens");
   CacheBreaks c(kAlign, kEnd);
   c.read("k", "", std::vector<int>(3200, 7));
-  expect(c.check("k", "", q, 3040, true, 0).loss == CacheLoss::kNone, "5 %");
-  expect(c.check("k", "", q, 3039, true, 0).loss != CacheLoss::kNone, "more than 5 %");
+  expect(whole(c, "k", "", q, 3040, true, 0).loss == CacheLoss::kNone, "5 %");
+  expect(whole(c, "k", "", q, 3039, true, 0).loss != CacheLoss::kNone, "more than 5 %");
 }
 
 void one_warning_a_minute() {
@@ -195,10 +201,10 @@ void one_warning_a_minute() {
   const std::vector<int> p(10000, 7), q(10000, 8);
   b.read("k", "", p);
   b.read("other", "", p);
-  expect(b.check("k", "", q, 0, true, 100).log, "the first");
-  expect(!b.check("k", "", q, 0, true, 130).log && !b.check("k", "", q, 0, true, 159).log, "held back");
-  expect(b.check("other", "", q, 0, true, 130).log, "another conversation has its own");
-  const CacheBreak later = b.check("k", "", q, 0, true, 160);
+  expect(whole(b, "k", "", q, 0, true, 100).log, "the first");
+  expect(!whole(b, "k", "", q, 0, true, 130).log && !whole(b, "k", "", q, 0, true, 159).log, "held back");
+  expect(whole(b, "other", "", q, 0, true, 130).log, "another conversation has its own");
+  const CacheBreak later = whole(b, "k", "", q, 0, true, 160);
   expect(later.log && later.unlogged == 2, "the next one counts them");
   expect(cache_break_line(later, {}, "user").find(" unlogged=2") != std::string::npos, "in its line");
 }
@@ -208,29 +214,61 @@ void a_short_prompt_reads_only_itself_again() {
   CacheBreaks b(kAlign, kEnd);
   b.read("k", "w:0", std::vector<int>(1024, 7));
   for (const bool resident : {true, false}) {
-    const CacheBreak c = b.check("k", "w:0", std::vector<int>(32, 8), 0, resident, 0);
+    const CacheBreak c = whole(b, "k", "w:0", std::vector<int>(32, 8), 0, resident, 0);
     expect(c.loss == CacheLoss::kNone && c.read_again == 0, "a replacement of 32 tokens");
   }
-  expect(b.check("k", "w:0", std::vector<int>(64, 7), 0, true, 0).loss == CacheLoss::kNone, "a retry cut to 64 tokens");
-  expect(b.check("k", "w:1", std::vector<int>(48, 8), 0, true, 0).loss == CacheLoss::kNone, "a small prompt after a compaction");
+  expect(whole(b, "k", "w:0", std::vector<int>(64, 7), 0, true, 0).loss == CacheLoss::kNone, "a retry cut to 64 tokens");
+  expect(whole(b, "k", "w:1", std::vector<int>(48, 8), 0, true, 0).loss == CacheLoss::kNone, "a small prompt after a compaction");
 
   // A larger one counts its own tokens up to the last state it could resume at: 500 of 10,000 is no line, 2,048 is.
   CacheBreaks c(kAlign, kEnd);
   c.read("k", "w:0", std::vector<int>(10000, 7));
-  expect(c.check("k", "w:1", std::vector<int>(500, 8), 0, true, 0).loss == CacheLoss::kNone, "500 tokens after a compaction, 5 %");
-  const CacheBreak compacted = c.check("k", "w:1", std::vector<int>(2060, 8), 0, true, 0);
+  expect(whole(c, "k", "w:1", std::vector<int>(500, 8), 0, true, 0).loss == CacheLoss::kNone, "500 tokens after a compaction, 5 %");
+  const CacheBreak compacted = whole(c, "k", "w:1", std::vector<int>(2060, 8), 0, true, 0);
   expect(compacted.loss == CacheLoss::kCompacted && compacted.read_again == 2048, "2,060 tokens after a compaction");
-  const CacheBreak changed = c.check("k", "w:0", std::vector<int>(2060, 8), 1024, true, 0);
+  const CacheBreak changed = whole(c, "k", "w:0", std::vector<int>(2060, 8), 1024, true, 0);
   expect(changed.loss == CacheLoss::kPromptChanged && changed.read_again == 1024, "what it resumed is not read again");
   // The same prompt again: its last token is computed, so it cannot resume at its own end.
   CacheBreaks d(kAlign, kEnd);
   d.read("k", "", std::vector<int>(64, 7));
-  expect(d.check("k", "", std::vector<int>(64, 7), 32, true, 0).loss == CacheLoss::kNone, "an exact retry");
+  expect(whole(d, "k", "", std::vector<int>(64, 7), 32, true, 0).loss == CacheLoss::kNone, "an exact retry");
 
   // Cut short with nothing different: no change of the prompt, and no position.
-  const CacheBreak gone = c.check("k", "w:0", std::vector<int>(5000, 7), 0, false, 100);
+  const CacheBreak gone = whole(c, "k", "w:0", std::vector<int>(5000, 7), 0, false, 100);
   expect(gone.loss == CacheLoss::kEvicted && gone.read_again == 4992, "a prompt cut short, evicted");
   expect(cache_break_line(gone, {}, "user").find("differs_at") == std::string::npos, "it differs nowhere");
+}
+
+// A line is for tokens that were read: the scheduler commits at the end of the prefill, or where a chunk failed.
+void a_failed_prefill_counts_what_it_read() {
+  const std::vector<int> before(4097, 7), edited(4097, 8);
+  CacheBreaks b(kAlign, kEnd);
+  b.read("k", "", before);
+  const CacheBreak planned = b.check("k", "", edited, 0, true);
+  expect(planned.loss == CacheLoss::kPromptChanged && planned.read_again == 4096 && !planned.log, "no line at admission");
+  expect(!b.commit("k", planned, 0, 0).log, "the first chunk failed: nothing was read");
+  expect(!b.commit("k", planned, 192, 0).log, "192 tokens were read, under 5 %");
+  const CacheBreak retry = whole(b, "k", "", edited, 0, true, 1);
+  expect(retry.log && retry.read_again == 4096 && retry.unlogged == 0, "the retry a second later has its line");
+  expect(!whole(b, "k", "", edited, 0, true, 2).log, "and starts the minute");
+
+  CacheBreaks c(kAlign, kEnd);
+  c.read("k", "", before);
+  const CacheBreak part = c.commit("k", c.check("k", "", edited, 1024, true), 3072, 0);
+  expect(part.log && part.read_again == 2048, "a later chunk failed: those before it, after what was resumed");
+  expect(!whole(c, "k", "", edited, 0, true, 1).log, "they start the minute");
+
+  // Two requests of one conversation at once, each compared before the other's line.
+  CacheBreaks d(kAlign, kEnd);
+  d.read("k", "", before);
+  const CacheBreak one = d.check("k", "", edited, 0, true), two = d.check("k", "", edited, 0, true);
+  expect(d.commit("k", one, 4097, 0).log && !d.commit("k", two, 4097, 1).log, "one line for both");
+  // The conversation was dropped while the prefill ran.
+  CacheBreaks e(kAlign, kEnd, 5000 * sizeof(int));
+  e.read("k", "", before);
+  const CacheBreak late = e.check("k", "", edited, 0, true);
+  e.read("other", "", before);
+  expect(!e.previous("k") && e.commit("k", late, 4097, 0).log, "its line does not need the conversation any more");
 }
 
 void memory_is_bounded() {
@@ -287,6 +325,18 @@ void storage_is_bounded() {
     look();
     expect(!b.previous("0") && b.previous("199999") && b.previous("199500"), "the newest are kept");
   });
+  // The table keeps the buckets of 1,024 conversations when long prompts take their place, up to the limit's last bytes.
+  std::vector<std::string> keys;
+  for (int i = 0; i < 1045; ++i) keys.push_back(std::to_string(i));
+  const size_t entry = CacheBreaks::kEntryBytes + 2 * std::string().capacity();
+  const std::vector<int> last((kLimit - 21 * entry - 20 * grown.size() * sizeof(int)) / sizeof(int), 1);
+  run("long prompts after many short ones", [&](CacheBreaks& b, auto&& look) {
+    for (int i = 0; i < 1024; ++i) b.read(keys[i], "", shrunk);
+    for (int i = 1024; i < 1044; ++i) b.read(keys[i], "", grown);
+    b.read(keys[1044], "", last);
+    look();
+    expect(b.previous(keys[1044]) && b.previous(keys[1026]), "and it still holds nearly all of them");
+  });
 }
 
 void what_the_client_says() {
@@ -318,6 +368,7 @@ int main() {
   thresholds();
   one_warning_a_minute();
   a_short_prompt_reads_only_itself_again();
+  a_failed_prefill_counts_what_it_read();
   memory_is_bounded();
   storage_is_bounded();
   what_the_client_says();

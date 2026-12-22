@@ -611,7 +611,7 @@ int main() {
       breaks.read("th", "", bytes(first));
       const std::vector<int> before = *breaks.previous("th"), after = bytes(next);
       const int same = static_cast<int>(std::mismatch(before.begin(), before.end(), after.begin(), after.end()).first - before.begin());
-      return breaks.check("th", "", after, same >= breaks.saved(before) ? breaks.saved(before) : 0, true, 0).loss;
+      return breaks.check("th", "", after, same >= breaks.saved(before) ? breaks.saved(before) : 0, true).loss;
     };
     EXPECT(loss(prompt({rules, go}) + generation, noticed + generation) == rs::CacheLoss::kNone);
     EXPECT(loss(prompt({rules, go}) + generation, prompt({rules, notice, go}) + generation) == rs::CacheLoss::kPromptChanged);
