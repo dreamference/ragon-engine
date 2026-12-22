@@ -1645,13 +1645,9 @@ int main(int argc, char** argv, char** envp) {
       std::perror("bind/listen");
       return 1;
     }
-    S.at_ready = ragon::read_mac_memory();
-    if (!S.at_ready.page)
-      std::fprintf(stderr, "metal serve: macOS's memory counters could not be read: requests are refused by the kernel's "
-                   "percentage alone, which does not see other programs' ordinary memory\n");
-    std::fprintf(stderr, "metal serve: ready with %ld MB available for requests, %ld MB of it held by programs\n",
-                 ragon::mac_request_mb(S.at_ready, S.at_ready, host_available_mb()),
-                 long(ragon::mac_anonymous_bytes(S.at_ready) >> 20));
+    S.at_ready = ragon::mac_ready_memory(ragon::read_mac_memory,
+                                         [](int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); });
+    std::fprintf(stderr, "metal serve: %s\n", mac_ready_line(S.at_ready, host_available_mb()).c_str());
     std::fprintf(stderr, "metal serve: listening on %s:%d\n", host.c_str(), port);
     std::fflush(stderr);
     for (;;) {

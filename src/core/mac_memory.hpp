@@ -35,14 +35,28 @@ inline long mac_available_mb(const MacMemory& m) { return m.page ? long(mac_avai
 
 // The MiB a running server's request reserve is judged by. The start accepts a Mac by the kernel's percentage
 // (`level_mb`), which counts anonymous memory as available, so what was there once the server was `ready` stays
-// counted, and only what programs take after that lowers the reading. Without it a 64 GB Mac's default start reads
-// 16,106 MiB with nothing else running, under its 16,384 MiB reserve, and refuses its own requests. Never above
-// level_mb, and level_mb itself when the counters could not be read.
+// counted, and only what programs together take beyond that lowers the reading (what one gives back another can take).
+// Without it a 64 GB Mac's default start reads 16,106 MiB with nothing else running, under its 16,384 MiB reserve, and
+// refuses its own requests. Never above level_mb, and level_mb itself when the counters could not be read.
 inline long mac_request_mb(const MacMemory& now, const MacMemory& ready, long level_mb) {
   if (!now.page || !ready.page) return level_mb;
   const uint64_t accepted = std::min(mac_anonymous_bytes(now), mac_anonymous_bytes(ready));
   const long mb = long((mac_available_bytes(now) + accepted) >> 20);
   return level_mb < 0 ? mb : std::min(level_mb, mb);
+}
+
+// The `ready` sample above. It is taken once, so one failed read would leave the server blind to other programs until
+// its restart: up to kMacReadyReads reads, kMacReadyPauseMs apart (0.2 s in all), before the first request is accepted.
+// Never later: memory other programs took meanwhile would count as there from the start.
+inline constexpr int kMacReadyReads = 5, kMacReadyPauseMs = 50;
+template <class Read, class Pause>
+MacMemory mac_ready_memory(Read read, Pause pause) {
+  MacMemory m = read();
+  for (int reads = 1; !m.page && reads < kMacReadyReads; ++reads) {
+    pause(kMacReadyPauseMs);
+    m = read();
+  }
+  return m;
 }
 
 #ifdef __APPLE__
