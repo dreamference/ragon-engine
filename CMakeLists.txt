@@ -211,6 +211,14 @@ find_package(Python3 REQUIRED COMPONENTS Interpreter)
 find_package(Threads REQUIRED)
 enable_testing()
 
+add_custom_target(check COMMAND ${CMAKE_CTEST_COMMAND} -L check --output-on-failure USES_TERMINAL)
+
+# A bench used as a CTest command also has to be built by a clean check target.
+function(add_glm53_linear_check test program)
+  add_dependencies(check ${program})
+  add_test(NAME ${test} COMMAND ${program} --check)
+endfunction()
+
 # Host-only tests: the scheduler's and the server's policies, no GPU.
 add_executable(ragon-draft-guard-tests tests/draft_guard_tests.cpp)  # host only: the guard's policy (BACKLOG 10)
 target_include_directories(ragon-draft-guard-tests PRIVATE src)
@@ -251,6 +259,18 @@ add_executable(ragon-glm53-config-tests tests/glm53_config_tests.cpp src/core/gl
 target_include_directories(ragon-glm53-config-tests PRIVATE src)
 target_link_libraries(ragon-glm53-config-tests PRIVATE nlohmann_json::nlohmann_json)
 add_test(NAME glm53_config COMMAND ragon-glm53-config-tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53)
+add_executable(ragon-glm53-linear-order-tests bench/glm53_linear/order_test.cpp)  # host only: the blocked projection's order
+target_include_directories(ragon-glm53-linear-order-tests PRIVATE src)
+add_test(NAME glm53_linear_order COMMAND ragon-glm53-linear-order-tests)
+add_executable(glm53-linear-bench-fixture EXCLUDE_FROM_ALL bench/glm53_linear/bench_fixture.cpp)
+target_include_directories(glm53-linear-bench-fixture PRIVATE bench/glm53_linear/test_device src)
+add_glm53_linear_check(glm53_linear_host_check glm53-linear-bench-fixture)
+add_test(NAME glm53_linear_bench_faults COMMAND ${Python3_EXECUTABLE}
+         ${CMAKE_CURRENT_SOURCE_DIR}/bench/glm53_linear/bench_faults.py $<TARGET_FILE:glm53-linear-bench-fixture>)
+foreach(projection IN ITEMS all_fast kda dsa)
+  add_test(NAME glm53_linear_bench_gate_${projection} COMMAND ${Python3_EXECUTABLE}
+           ${CMAKE_CURRENT_SOURCE_DIR}/bench/glm53_linear/bench_faults.py $<TARGET_FILE:glm53-linear-bench-fixture> ${projection})
+endforeach()
 
 # The advisor engine's stage link (docs/stage-link.md): host only, always encrypted, so built where OpenSSL 3 is found.
 find_package(OpenSSL 3)
@@ -428,6 +448,21 @@ if(NOT WIN32)
   target_link_libraries(ragon-memory-guard-tests PRIVATE Threads::Threads)
   add_test(NAME memory_guard COMMAND ragon-memory-guard-tests)
 endif()
+# The blocked BF16 projection for prompt chunks: its bits are the row kernel's, so it needs the same flag
+# (glm53_linear and
+# glm53_linear_launches_* test the choice between the two). The bench compares both kernels' bits; without --check,
+# their times.
+target_sources(ragon_core PRIVATE src/core/glm53/linear_blocked.cu)
+set_source_files_properties(src/core/glm53/linear_blocked.cu PROPERTIES COMPILE_OPTIONS -fmad=false)
+add_executable(glm53-linear-bench bench/glm53_linear/bench.cu)
+target_link_libraries(glm53-linear-bench PRIVATE ragon_core)
+add_glm53_linear_check(glm53_linear_wide glm53-linear-bench)
+# Which of the two kernels a projection launches: the bits are equal, so each run replaces one by an empty kernel.
+foreach(kernel IN ITEMS blocked row)
+  add_test(NAME glm53_linear_launches_${kernel} COMMAND ragon-glm53-linear-tests --skipped ${kernel})
+endforeach()
+set_tests_properties(glm53_linear_launches_blocked PROPERTIES ENVIRONMENT "RAGON_PROBE_SKIP=glm53_blocked_*")
+set_tests_properties(glm53_linear_launches_row PROPERTIES ENVIRONMENT "RAGON_PROBE_SKIP=glm53_linear_*")
 # Rung c: a stage of the real checkpoint against tests/glm53/ref_real.py's dumps (needs both; not a ctest).
 add_executable(ragon-glm53-stage-check tests/glm53_stage_check.cu)
 target_include_directories(ragon-glm53-stage-check PRIVATE tests)
@@ -439,6 +474,9 @@ target_link_libraries(ragon-glm53-two-stage-check PRIVATE ragon_core)
 if(TARGET ragon_pair)
   add_executable(ragon-glm53-pair tools/ragon_glm53_pair.cpp src/advisor/glm53_stage.cu)
   target_link_libraries(ragon-glm53-pair PRIVATE ragon_pair ragon_core ragon_tokenizer)
+  add_test(NAME glm53_pair_unknown_option COMMAND ragon-glm53-pair --linear reference)
+  set_tests_properties(glm53_pair_unknown_option PROPERTIES PASS_REGULAR_EXPRESSION "unknown option --linear")
+  add_dependencies(check ragon-glm53-pair)
   # Context reuse on the real kernels: resumed against uncached on the synthetic checkpoint (needs it; not a ctest).
   add_executable(ragon-glm53-reuse-check tests/glm53_reuse_check.cu src/advisor/glm53_stage.cu)
   target_link_libraries(ragon-glm53-reuse-check PRIVATE ragon_pair ragon_core)
@@ -536,5 +574,4 @@ foreach(t IN LISTS _ragon_tests)
 endforeach()
 get_property(_ragon_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
 list(FILTER _ragon_targets INCLUDE REGEX "-tests$")
-add_custom_target(check COMMAND ${CMAKE_CTEST_COMMAND} -L check --output-on-failure USES_TERMINAL)
 add_dependencies(check ${_ragon_targets})

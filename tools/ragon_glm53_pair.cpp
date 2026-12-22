@@ -43,6 +43,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -240,6 +241,7 @@ struct Plan {
   std::vector<PairJob> jobs;
   nlohmann::ordered_json run;
   ragon::advisor::AnsweredMap done;
+  std::shared_ptr<FILE> out;  // --out, locked for the whole run; none: stdout
 };
 
 Plan plan_for(const std::map<std::string, std::string>& a, int last, int max_chunk) {
@@ -266,6 +268,7 @@ Plan plan_for(const std::map<std::string, std::string>& a, int last, int max_chu
   if (reuse_bytes(a) > 0) p.run["reuse_mb"] = reuse_bytes(a) >> 20;
   if (a.count("--force")) p.run["force"] = ragon::advisor::file_sha256(a.at("--force"));
   if (a.count("--out")) {
+    p.out = ragon::advisor::open_answers(a.at("--out"));
     std::ifstream prev(a.at("--out"));
     if (prev) {
       try {
@@ -302,8 +305,7 @@ int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, int 
     l = std::make_unique<link::Link>(c);
   }
   const auto up_wait = std::chrono::seconds(a.count("--up-wait") ? std::stoi(a.at("--up-wait")) : 900);
-  FILE* out = a.count("--out") ? std::fopen(a.at("--out").c_str(), "a") : stdout;
-  if (!out) throw std::runtime_error("cannot write " + a.at("--out"));
+  FILE* out = plan.out ? plan.out.get() : stdout;
   const auto start = std::chrono::steady_clock::now();
   const double max_seconds = a.count("--max-seconds") ? std::stod(a.at("--max-seconds")) : 0;
   const auto reuse = reuse_for(a, st);
@@ -366,7 +368,6 @@ int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, int 
                  j.id.c_str(), j.effort.c_str(), j.tokens.size(), r.tokens.size(), o["end"].get<std::string>().c_str(),
                  r.prefill_ms, r.tokens.size() > 1 ? (r.tokens.size() - 1) * 1000.0 / r.decode_ms : 0.0);
   }
-  if (out != stdout) std::fclose(out);
   if (reuse) {
     std::fprintf(stderr, "context reuse: %llu resumes, %llu prompt positions not computed, store %.2f of %.2f GiB\n",
                  (unsigned long long)reuse->restores(), (unsigned long long)reuse->restored_tokens(),
@@ -385,6 +386,18 @@ int main(int argc, char** argv) {
     if (k.rfind("--", 0) != 0) usage();
     const bool value = i + 1 < argc && std::string(argv[i + 1]).rfind("--", 0) != 0;
     a[k] = value ? argv[++i] : "";
+  }
+  // Every option is one this tool reads: decoding is greedy only, so a sampling option (--temperature, --top-p) would
+  // be dropped and the answer silently greedy; it is refused like any other unknown option, before anything loads.
+  static const std::set<std::string> kOptions{
+      "--check-render", "--ckpt", "--efforts", "--force", "--layers", "--link-key", "--link-peers", "--listen",
+      "--max-chunk", "--max-context", "--max-new", "--max-seconds", "--only", "--out", "--peer", "--prompts",
+      "--reuse-mb", "--stage", "--tokenizer", "--tokens", "--up-wait"};
+  for (const auto& [k, v] : a) {
+    if (kOptions.count(k)) continue;
+    std::fprintf(stderr, "ragon-glm53-pair: unknown option %s (decoding is greedy only: no sampling options)\n",
+                 k.c_str());
+    return 64;
   }
   try {
     if (a.count("--check-render")) return check_render(a);

@@ -1,18 +1,256 @@
 // The BF16 projections and the embedding against tests/glm53/fix_linear.py's fixtures; also checks row
-// invariance (row 2 computed alone equals row 2 of the 5-row call, bit for bit). Usage: FIXTURE_DIR.
+// invariance (row 2 computed alone equals row 2 of the 5-row call, bit for bit). Then project(), which picks the
+// blocked kernel or the row kernel: equal bits on either side of every edge, and which of the two was launched.
+// Usage: FIXTURE_DIR, or --skipped blocked|row under RAGON_PROBE_SKIP="glm53_blocked_*" or "glm53_linear_*".
 #include "glm53/check.hpp"
 
 #include <algorithm>
+#include <array>
+#include <climits>
 #include <cstdio>
+#include <random>
+#include <stdexcept>
+#include <utility>
 
 #include "core/glm53/linear.cuh"
+#include "core/glm53/linear_blocked.cuh"
+#include "core/glm53/linear_blocked.hpp"
 
 using namespace ragon::test;
 namespace g = ragon::kernels::glm53;
 namespace gpu = ragon::gpu;
 
+namespace {
+
+constexpr size_t kTail = 64;  // guard elements behind an output
+// What an output holds before the call. The two sides of a comparison start different, and the host copy starts as
+// neither, so a value nobody wrote or read back never compares equal.
+constexpr int kWantFill = 0x11, kGotFill = 0x22, kHostFill = 0x33;
+
+void need_ok(gpu::Error e, const char* what) {
+  if (e != gpu::kSuccess) throw std::runtime_error(std::string(what) + ": " + gpu::error_string(e));
+}
+
+template <typename T>
+T* device(size_t count) {
+  T* p = nullptr;
+  need_ok(gpu::device_alloc(&p, count * sizeof(T)), "allocate");
+  return p;
+}
+
+gpu::bf16* on_device(const std::vector<uint16_t>& h) {
+  auto* p = device<gpu::bf16>(h.size());
+  need_ok(gpu::memcpy_sync(p, h.data(), h.size() * 2, gpu::kH2D), "upload");
+  return p;
+}
+
+// BF16 bits that show a changed order: exponents 2^-12..2^12 with both signs, and in every third row a value followed
+// by its negative (weights of such a pair are equal), zeros of both signs, and halves of a last place.
+std::vector<uint16_t> hard_bf16(size_t rows, size_t K, bool weights, std::mt19937& rng) {
+  std::vector<uint16_t> v(rows * K);
+  for (size_t r = 0; r < rows; ++r)
+    for (size_t k = 0; k < K; ++k) {
+      uint16_t b = static_cast<uint16_t>((rng() & 0x807f) | ((115 + rng() % 25) << 7));
+      if (weights ? k % 2 : (r % 3 == 1 && k % 2)) b = static_cast<uint16_t>(v[r * K + k - 1] ^ (weights ? 0 : 0x8000));
+      if (r % 3 == 2 && k % 5 == 0) b = static_cast<uint16_t>(rng() & 0x8000);
+      v[r * K + k] = b;
+    }
+  return v;
+}
+
+// The [M][N] output of call(y), y filled with `fill` before it. Throws when anything fails, the read back included, or
+// when the call wrote behind the output.
+template <typename Out, typename Fn, typename Read>
+std::vector<char> output(int M, int N, int fill, Fn&& call, Read&& read) {
+  const size_t n = size_t(M) * N * sizeof(Out), all = n + kTail * sizeof(Out);
+  auto* y = device<Out>(size_t(M) * N + kTail);
+  need_ok(gpu::memset_sync(y, fill, all), "fill");
+  call(y);
+  if (const char* e = sync_error()) throw std::runtime_error(e);
+  std::vector<char> h(all, char(kHostFill));
+  need_ok(read(h.data(), y, all, gpu::kD2H), "read back");
+  need_ok(gpu::device_free(y), "free");
+  if (!std::all_of(h.begin() + n, h.end(), [&](char c) { return c == char(fill); }))
+    throw std::runtime_error("wrote behind the output");
+  h.resize(n);
+  return h;
+}
+template <typename Out, typename Fn>
+std::vector<char> output(int M, int N, int fill, Fn&& call) {
+  return output<Out>(M, N, fill, call, gpu::memcpy_sync);
+}
+
+// The kernels by name and the choice between them, for one output type.
+template <typename Out>
+struct Kernels;
+template <>
+struct Kernels<gpu::bf16> {
+  static void row(auto... a) { g::linear_bf16(a...); }
+  static void blocked(auto... a) { g::blocked::linear_bf16(a...); }
+  static void project(auto... a) { g::project(a...); }
+};
+template <>
+struct Kernels<float> {
+  static void row(auto... a) { g::linear_bf16_f32out(a...); }
+  static void blocked(auto... a) { g::blocked::linear_bf16_f32out(a...); }
+  static void project(auto... a) { g::project_f32out(a...); }
+};
+
+template <typename Fn>
+bool both_outputs(Fn&& f) {
+  const bool bf16 = f.template operator()<gpu::bf16>(), f32 = f.template operator()<float>();
+  return bf16 && f32;
+}
+
+template <typename Fn>
+bool throws_invalid(Fn&& f) {
+  try {
+    f();
+  } catch (const std::invalid_argument&) { return true; }
+  return false;
+}
+
+// Both outputs of one call: the blocked kernel by name, project(), and row by row, against the row kernel
+// by name. M rows of K inputs are exactly the buffers' sizes. Past kMaxCols columns the blocked kernel must refuse.
+bool check_project(int M, int N, int K, std::mt19937& rng) {
+  auto *x = on_device(hard_bf16(M, K, false, rng)), *w = on_device(hard_bf16(N, K, true, rng));
+  const bool ok = both_outputs([&]<typename Out>() {
+    using F = Kernels<Out>;
+    const auto want = output<Out>(M, N, kWantFill, [&](Out* y) { F::row(x, M, w, N, K, y, nullptr); });
+    const auto same = [&](auto&& call) { return output<Out>(M, N, kGotFill, call) == want; };
+    bool good = N > 524280 ? throws_invalid([&] { F::blocked(x, M, w, N, K, static_cast<Out*>(nullptr), nullptr); })
+                           : same([&](Out* y) { F::blocked(x, M, w, N, K, y, nullptr); });
+    good &= same([&](Out* y) { F::project(x, M, w, N, K, y, nullptr); });
+    return good & same([&](Out* y) {
+      for (int m = 0; m < M; ++m) F::project(x + size_t(m) * K, 1, w, N, K, y + size_t(m) * N, nullptr);
+    });
+  });
+  need_ok(gpu::device_free(x), "free"), need_ok(gpu::device_free(w), "free");
+  if (!ok) std::printf("project M %d N %d K %d: FAIL\n", M, N, K);
+  return ok;
+}
+
+bool refuses(int M, int N, int K) {
+  gpu::bf16 none{};
+  const bool ok = both_outputs([&]<typename Out>() {
+    Out y{};
+    return throws_invalid([&] { Kernels<Out>::blocked(&none, M, &none, N, K, &y, nullptr); }) &&
+           throws_invalid([&] { Kernels<Out>::project(&none, M, &none, N, K, &y, nullptr); });
+  });
+  if (!ok) std::printf("project M %d N %d K %d: not refused\n", M, N, K);
+  return ok;
+}
+
+// Every projection of the model, N x K: the KDA and DSA mixers, the router (F32), the shared expert.
+constexpr std::pair<int, int> kModelShapes[] = {
+    {8192, 4096}, {4096, 8192}, {128, 4096},  {8192, 128},  {64, 4096},   {1536, 4096}, {16384, 1536},
+    {512, 4096},  {4096, 1536}, {32, 4096},   {4096, 16384}, {288, 4096}, {4096, 4096}, {4096, 2048}};
+
+// A weight type with a row kernel only, as a stored 8-bit matrix has: project() must hand it to that kernel, found
+// beside the type, at sizes the blocked kernel takes over for BF16.
+namespace row_only {
+struct Weights {};
+int bf16_calls = 0, f32_calls = 0;
+void linear_bf16(const gpu::bf16*, int, const Weights&, int, int, gpu::bf16*, gpu::Stream) { ++bf16_calls; }
+void linear_bf16_f32out(const gpu::bf16*, int, const Weights&, int, int, float*, gpu::Stream) { ++f32_calls; }
+}  // namespace row_only
+
+bool check_row_only_weights() {
+  const gpu::bf16* x = nullptr;
+  g::project(x, 512, row_only::Weights{}, 8192, 4096, static_cast<gpu::bf16*>(nullptr), nullptr);
+  g::project_f32out(x, 512, row_only::Weights{}, 288, 4096, static_cast<float*>(nullptr), nullptr);
+  const bool ok = row_only::bf16_calls == 1 && row_only::f32_calls == 1;
+  std::printf("project with row-kernel weights: %s\n", ok ? "ok" : "FAIL");
+  return ok;
+}
+
+// A device that refuses the read back must fail the comparison, not leave both sides as they were.
+bool check_refused_read() {
+  const auto refuse = [](void*, const void* y, size_t n, gpu::CopyKind k) {
+    return gpu::memcpy_sync(nullptr, y, n, k);
+  };
+  bool thrown = false;
+  try {
+    output<float>(16, 8, kGotFill, [](float*) {}, refuse);
+  } catch (const std::runtime_error& e) { thrown = std::string(e.what()).rfind("read back: ", 0) == 0; }
+  (void)last_error();
+  std::printf("a refused read back fails the test: %s\n", thrown ? "ok" : "FAIL");
+  return thrown;
+}
+
+bool check_projections() {
+  std::mt19937 rng(534);
+  bool ok = check_refused_read() & check_row_only_weights();
+  int cases = 0;
+  // Rows around the cutoff (16), a thread block (32 rows) and a prompt's last chunk (41,236 = 80 x 512 + 276).
+  for (int M : {1, 4, 15, 16, 17, 31, 32, 33, 276})
+    for (int N : {7, 8, 9})
+      for (int K : {8, 248, 256, 264}) ++cases, ok &= check_project(M, N, K, rng);
+  for (const auto [N, K] : kModelShapes) ++cases, ok &= check_project(16, N, K, rng);
+  for (const auto [N, K] : {std::pair{4096, 8192}, {4096, 16384}, {8192, 128}, {288, 4096}})
+    ++cases, ok &= check_project(33, N, K, rng);
+  // One past each width limit, and the launch grid's limit, at a row count the blocked kernel takes.
+  for (const auto [N, K] : {std::pair{16384, 8}, {16385, 8}, {8, 16384}, {8, 16392}, {524280, 8}, {524281, 8}})
+    ++cases, ok &= check_project(16, N, K, rng);
+  std::printf("project: %d cases %s\n", cases, ok ? "ok" : "FAIL");
+  for (const auto& d : {std::array{0, 8, 8}, {8, 0, 8}, {8, 8, 0}, {-8, 8, 8}, {8, 8, 12}, {8, 8, INT_MAX - 7},
+                        {INT_MAX, 8, 8}, {8, INT_MAX, 8}})
+    ok &= refuses(d[0], d[1], d[2]);
+  return ok;
+}
+
+// Which kernel a call launches. The two give the same bits, so the run is started with one of them replaced by an
+// empty kernel (RAGON_PROBE_SKIP, core/launch.cuh): the output then keeps its fill exactly when that one was launched.
+// `blocked_skipped` says which one the environment names; both are called by name first to prove it.
+bool check_launches(bool blocked_skipped) {
+  struct Call {
+    int M, N, K;
+    bool blocked;
+  };
+  std::vector<Call> calls = {{16, 16384, 8, true},   {16, 16385, 8, false},  {16, 8, 16384, true},  {16, 8, 16392, false},
+                             {16, 524280, 8, false}, {16, 524281, 8, false}, {276, 288, 4096, true}, {512, 32, 4096, true}};
+  for (const auto [N, K] : kModelShapes)
+    for (int M : {1, 4, 15, 16}) calls.push_back({M, N, K, M >= 16});
+  std::mt19937 rng(535);
+  const auto hx = hard_bf16(1, 512 * 4096, false, rng), hw = hard_bf16(1, size_t(4096) * 16384, true, rng);
+  auto *x = on_device(hx), *w = on_device(hw);
+  bool ok = true;
+  for (const Call& c : calls) {
+    const bool good = both_outputs([&]<typename Out>() {
+      using F = Kernels<Out>;
+      const auto ran = [&](auto&& call) {
+        const auto h = output<Out>(c.M, c.N, kGotFill, call);
+        return !std::all_of(h.begin(), h.end(), [](char b) { return b == char(kGotFill); });
+      };
+      bool right = ran([&](Out* y) { F::row(x, c.M, w, c.N, c.K, y, nullptr); }) == blocked_skipped;
+      if (c.N <= 524280)
+        right &= ran([&](Out* y) { F::blocked(x, c.M, w, c.N, c.K, y, nullptr); }) == !blocked_skipped;
+      return right & (ran([&](Out* y) { F::project(x, c.M, w, c.N, c.K, y, nullptr); }) == (c.blocked != blocked_skipped));
+    });
+    if (!good) std::printf("launch M %d N %d K %d: not the kernel it should be\n", c.M, c.N, c.K);
+    ok &= good;
+  }
+  std::printf("launches: %zu calls %s\n", calls.size(), ok ? "ok" : "FAIL");
+  return ok;
+}
+
+}  // namespace
+
 int main(int argc, char** argv) {
-  if (argc < 2) { std::fprintf(stderr, "usage: %s FIXTURE_DIR\n", argv[0]); return 2; }
+  if (argc == 3 && std::string(argv[1]) == "--skipped") {
+    const std::string kernel = argv[2];
+    if (kernel == "blocked" || kernel == "row") {
+      try {
+        const bool ok = check_launches(kernel == "blocked");
+        std::printf("%s\n", ok ? "ok" : "FAIL");
+        return ok ? 0 : 1;
+      } catch (const std::exception& e) { std::printf("%s\nFAIL\n", e.what()); return 1; }
+    }
+  }
+  if (argc != 2) {
+    std::fprintf(stderr, "usage: %s FIXTURE_DIR | --skipped blocked|row (with RAGON_PROBE_SKIP naming it)\n", argv[0]);
+    return 2;
+  }
   const std::string dir = argv[1];
   bool ok = true;
   auto u16 = [](const void* d, size_t n) {
@@ -48,6 +286,9 @@ int main(int argc, char** argv) {
   g::embed_streams(tok, M, emb, D, st, nullptr);
   if (const char* er = sync_error()) { std::printf("CUDA error: %s\nFAIL\n", er); return 1; }
   ok &= check_bf16("embed_streams", u16(st, size_t(M) * 4 * D), need(e, "streams").f32(), 1.0);
+  try {
+    ok &= check_projections();
+  } catch (const std::exception& err) { std::printf("%s\nFAIL\n", err.what()); return 1; }
   std::printf("%s\n", ok ? "ok" : "FAIL");
   return ok ? 0 : 1;
 }
