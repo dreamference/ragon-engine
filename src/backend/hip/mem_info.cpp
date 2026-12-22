@@ -95,6 +95,19 @@ Error mem_info(size_t* free_b, size_t* total_b) {
   return hipSuccess;
 }
 
+// A rise in this process's nonlocal usage during a packed upload signals WDDM spill.
+Error shared_usage(size_t* bytes) {
+  IDXGIAdapter3* adapter = nullptr;
+  LUID luid{};
+  if (Error e = find_adapter(&adapter, &luid); e != hipSuccess) return e;
+  DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+  const auto status = adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &info);
+  adapter->Release();
+  if (FAILED(status)) return hipErrorUnknown;
+  *bytes = static_cast<size_t>(info.CurrentUsage);
+  return hipSuccess;
+}
+
 // own_memory: the adapter's dedicated video memory (a carve-out's size, or the 512 MB to 2 GB an integrated GPU keeps
 // when it borrows host memory) less what every process holds in it now. Total 0 when the usage is unreadable, so the
 // plan judges by host memory as it does without a carve-out.
