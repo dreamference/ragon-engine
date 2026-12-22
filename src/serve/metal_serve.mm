@@ -1646,6 +1646,9 @@ int main(int argc, char** argv, char** envp) {
       return 1;
     }
     S.at_ready = ragon::read_mac_memory();
+    if (!S.at_ready.page)
+      std::fprintf(stderr, "metal serve: macOS's memory counters could not be read: requests are refused by the kernel's "
+                   "percentage alone, which does not see other programs' ordinary memory\n");
     std::fprintf(stderr, "metal serve: ready with %ld MB available for requests, %ld MB of it held by programs\n",
                  ragon::mac_request_mb(S.at_ready, S.at_ready, host_available_mb()),
                  long(ragon::mac_anonymous_bytes(S.at_ready) >> 20));
