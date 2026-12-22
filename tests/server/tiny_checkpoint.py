@@ -10,7 +10,7 @@ def write_checkpoint(directory: Path, *, tool_call: bool = False) -> None:
     # Fused prefill RMSNorm requires widths divisible by 1024.
     hidden, intermediate, vocab = 1024, 1024, 384
     head_dim = 256
-    special = ["<|im_start|>", "<|im_end|>", "<think>", "</think>", "<|image_pad|>"]
+    special = ["<|im_start|>", "<|im_end|>", "<think>", "</think>", "<|image_pad|>", "<|endoftext|>"]
     end = 257
     config = {
         "hidden_size": hidden, "intermediate_size": intermediate, "num_hidden_layers": 1,
