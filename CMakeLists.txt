@@ -251,6 +251,13 @@ add_executable(ragon-glm53-config-tests tests/glm53_config_tests.cpp src/core/gl
 target_include_directories(ragon-glm53-config-tests PRIVATE src)
 target_link_libraries(ragon-glm53-config-tests PRIVATE nlohmann_json::nlohmann_json)
 add_test(NAME glm53_config COMMAND ragon-glm53-config-tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53)
+# host only: whether a stage of the three-Mac advisor chain may load, from the shard headers
+add_executable(ragon-mac-stage-tests tests/mac_stage_tests.cpp src/advisor/mac_stage.cpp)
+target_include_directories(ragon-mac-stage-tests PRIVATE src)
+target_link_libraries(ragon-mac-stage-tests PRIVATE nlohmann_json::nlohmann_json)
+add_test(NAME mac_stage COMMAND ragon-mac-stage-tests)
+# RAGON_SANITIZE: the stack-use-after-return check takes over 60 s on the 40 MB of headers this test parses, 19 s without.
+set_tests_properties(mac_stage PROPERTIES ENVIRONMENT ASAN_OPTIONS=detect_stack_use_after_return=0)
 
 # The advisor engine's stage link (docs/stage-link.md): host only, always encrypted, so built where OpenSSL 3 is found.
 find_package(OpenSSL 3)
