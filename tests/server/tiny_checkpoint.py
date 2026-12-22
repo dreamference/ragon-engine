@@ -1,4 +1,4 @@
-"""Generate a one-layer text checkpoint whose greedy continuation is O, K, end."""
+"""Generate a one-layer checkpoint with a deterministic greedy continuation."""
 
 import json
 import math
@@ -6,7 +6,7 @@ import struct
 from pathlib import Path
 
 
-def write_checkpoint(directory: Path) -> None:
+def write_checkpoint(directory: Path, *, tool_call: bool = False) -> None:
     # Fused prefill RMSNorm requires widths divisible by 1024.
     hidden, intermediate, vocab = 1024, 1024, 384
     # The attention kernel groups six query heads per key/value head.
@@ -19,7 +19,7 @@ def write_checkpoint(directory: Path) -> None:
         "vocab_size": vocab, "num_attention_heads": query_heads, "num_key_value_heads": kv_heads,
         "head_dim": head_dim, "linear_num_key_heads": 1, "linear_num_value_heads": 1,
         "linear_key_head_dim": 128, "linear_value_head_dim": 128, "linear_conv_kernel_dim": 4,
-        "layer_types": ["full_attention"], "eos_token_id": end, "max_position_embeddings": 256,
+        "layer_types": ["full_attention"], "eos_token_id": end, "max_position_embeddings": 2048 if tool_call else 256,
     }
     (directory / "config.json").write_text(json.dumps(config))
     # GPT-2 byte alphabet; keep byte values as IDs so ASCII O and K have known rows.
@@ -32,6 +32,14 @@ def write_checkpoint(directory: Path) -> None:
                          for i, token in enumerate(special)],
         "pre_tokenizer": {"type": "Split", "pattern": {"Regex": "(?s).+"}},
     }
+    continuation = [ord("O"), ord("K")]
+    if tool_call:
+        pieces = ["<tool_call>\n", "<function=lookup>\n<parameter=key>\n",
+                  "sample\n</parameter>\n</function>\n</tool_call>"]
+        first = 256 + len(special)
+        continuation = list(range(first, first + len(pieces)))
+        tokenizer["added_tokens"].extend({"id": i, "content": piece, "special": False}
+                                         for i, piece in zip(continuation, pieces))
     (directory / "tokenizer.json").write_text(json.dumps(tokenizer))
 
     header, data = {}, bytearray()
@@ -48,13 +56,13 @@ def write_checkpoint(directory: Path) -> None:
         tensor(name, "BF16", shape, contents)
 
     # The zero attention and MLP projections preserve each embedding on the residual path.
-    # Three coordinates encode the starting state, O and K. The output head selects the next ID.
-    states = {ord("O"): 1, ord("K"): 2}
+    # Each generated token selects the next state through its residual embedding.
+    states = {token: i for i, token in enumerate(continuation, start=1)}
     bf16("model.embed_tokens.weight", [vocab, hidden],
          (row * hidden + states.get(row, 0) for row in range(vocab)))
     bf16("model.norm.weight", [hidden], range(hidden))
     bf16("lm_head.weight", [vocab, hidden],
-         [ord("O") * hidden, ord("K") * hidden + 1, end * hidden + 2])
+         [token * hidden + i for i, token in enumerate([*continuation, end])])
     layer = "model.layers.0."
     for name, width in (("input_layernorm", hidden), ("post_attention_layernorm", hidden),
                         ("self_attn.q_norm", head_dim), ("self_attn.k_norm", head_dim)):
