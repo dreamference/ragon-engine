@@ -67,15 +67,15 @@ which asks for no drafts),
   fails), and of the queued `OPEN`s only the oldest may be written; a later one starts after that one's last byte.
   Other sessions' messages and link frames still pass between its fragments, and no answer from the peer is awaited.
   So `OPEN`s complete at the receiver in increasing order: a number at or below the last one it saw is never a new
-  conversation. A stage that forwards an `OPEN` keeps its number; one that is not above the connection's last is not
-  sent. When the numbers are used up the sender ends the connection and starts again at 1 on the next.
+  conversation. Each forwarding stage allocates a number on its outgoing link. An explicitly numbered `OPEN` must
+  exceed the last number on that connection. When the numbers are used up the sender ends the connection and starts again at 1 on the next.
   The kernel takes a write only while less than one fragment waits unsent in it (`TCP_NOTSENT_LOWAT`): bytes already in
   the kernel are past this order, and its default buffer of up to 4 MiB would be 0.8 s on a 5 MB/s link.
 - The receiving link checks what the bytes alone show, before any stage sees them: version, epoch, frame counter, known
   kinds and flags, direction (`OPEN`, `ROWS`, `CANCEL`, `CLOSE` go down the stages; `ACK`, `TOKEN`, `ERROR` only
   reach stage 0), a nonzero session, one message's fragments (same kind, flags and, but for ROWS, `step` and `rows`),
   the frame, message and window sizes, and a ROWS chunk's shape (at least one row, `bytes` = `rows x row_bytes`, each
-  fragment starting where the last one stopped). A violation is a bug: it closes the connection and ends every
+  fragment starting where the last one stopped and ending at a representable position). A violation is a bug: it closes the connection and ends every
   session on it. The link does not know which sessions are open or where they stand; the stage judges that.
 - Positions are explicit. After a chunk without `DRAFT` ending at `e`, the next chunk starts at `e`. After a `DRAFT`
   batch `[p, p+M)`, the next chunk starts in `[p+1, p+M]`: the receiving stage first drops its state past that start
@@ -98,8 +98,12 @@ which asks for no drafts),
 ## 5. N stages and the waiting box
 
 Frames only flow forward round the ring `0 -> 1 -> ... -> N-1 -> 0`: OPEN, ROWS, CANCEL and CLOSE go down the chain
-(each stage forwards OPEN, CANCEL and CLOSE as is and ROWS after its layers); stage N-1 answers TOKEN or ACK to
-stage 0. Several conversations are in flight at once, each at one stage at a time: while stage 1 runs conversation A,
+(each stage translates the session number and forwards ROWS after its layers). In the stand-in ring, stage 0
+reserves a mailbox on the return connection. OPEN carries its number in `rows` and its epoch in the JSON
+`reply_epoch` field. Stage N-1 sends TOKEN, ACK or ERROR to that address. An empty CANCEL just releases state.
+A CANCEL carrying an error code releases state along the chain and the last stage returns ERROR. When a stage cannot
+open the next hop there is no return path for that conversation, so it ends the upstream connection.
+Several conversations are in flight at once, each at one stage at a time: while stage 1 runs conversation A,
 stage 0 runs B (ping-pong), so neither box waits. A drafted step is one ROWS message of `M` rows with `DRAFT`
 (`4 x 32 KiB` = 131 KB for M = 4); stage N-1 samples every row and answers one TOKEN frame with the M tokens; stage 0
 keeps token `j` while the draft fed at row `j+1` equals token `j` (sample, then compare: the same tokens as without
