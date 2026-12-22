@@ -12,6 +12,7 @@
 #include <sstream>
 
 #include "advisor/pair.hpp"
+#include "advisor/reuse.hpp"
 
 namespace ragon::advisor {
 namespace fs = std::filesystem;
@@ -101,6 +102,26 @@ std::shared_ptr<std::FILE> open_answers(const std::string& path) {
     throw std::runtime_error("cannot lock " + path + ": " + std::strerror(errno));
   }
   return f;
+}
+
+std::string link_manifest(const PairSettings& s) {
+  std::string m = "glm53 ckpt " + s.ckpt.dump() + " cut " + std::to_string(s.cut) + " of " + std::to_string(s.layers) +
+                  " weights " + glm53_weight_format_name(s.weights);
+  if (s.reuse_bytes > 0) m += " reuse " + std::to_string(PrefixReuse::kStride) + " chunk " + std::to_string(s.chunk);
+  return m;
+}
+
+nlohmann::ordered_json run_identity(const PairSettings& s, const std::string& build_sha256) {
+  nlohmann::ordered_json r;
+  r["build"] = build_sha256;
+  r["ckpt"] = s.ckpt;
+  r["cut"] = s.cut;
+  r["layers"] = s.layers;
+  r["weights"] = glm53_weight_format_name(s.weights);
+  r["max_chunk"] = s.chunk;
+  // A run with reuse is another arm of an A/B: its answers must not be taken for a run's without it.
+  if (s.reuse_bytes > 0) r["reuse_mb"] = s.reuse_bytes >> 20;
+  return r;
 }
 
 AnsweredMap read_answered(std::istream& in, const nlohmann::ordered_json& run) {

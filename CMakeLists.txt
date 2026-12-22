@@ -457,6 +457,19 @@ foreach(s "glm53_w8_pack=device pack == host rule .q." "glm53_linear_w8=lossless
   set_tests_properties(glm53_w8_skip_${launch} PROPERTIES FIXTURES_REQUIRED glm53_fixtures
                        ENVIRONMENT "RAGON_PROBE_SKIP=${launch}" PASS_REGULAR_EXPRESSION "w8 ${line} +FAIL")
 endforeach()
+# The stage loader on small checkpoints (tests/glm53/tiny_ckpt.py): both weight forms, and the refusals; the short
+# payloads once more with no GPU visible, since they are refused before the device is touched.
+add_executable(ragon-glm53-loader-tests tests/glm53_loader_tests.cu)
+target_include_directories(ragon-glm53-loader-tests PRIVATE tests)
+target_link_libraries(ragon-glm53-loader-tests PRIVATE ragon_core)
+add_test(NAME glm53_tiny_ckpt COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53/tiny_ckpt.py
+         ${CMAKE_CURRENT_BINARY_DIR}/glm53_tiny_ckpt)
+set_tests_properties(glm53_tiny_ckpt PROPERTIES FIXTURES_SETUP glm53_tiny_ckpt)
+add_test(NAME glm53_loader COMMAND ragon-glm53-loader-tests ${CMAKE_CURRENT_BINARY_DIR}/glm53_tiny_ckpt)
+add_test(NAME glm53_loader_short_no_gpu
+         COMMAND ragon-glm53-loader-tests ${CMAKE_CURRENT_BINARY_DIR}/glm53_tiny_ckpt short)
+set_tests_properties(glm53_loader glm53_loader_short_no_gpu PROPERTIES FIXTURES_REQUIRED glm53_tiny_ckpt)
+set_tests_properties(glm53_loader_short_no_gpu PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=;HIP_VISIBLE_DEVICES=")
 # The GLM-5.3 stages' memory guard (host only): the load refusal and the watchdog on a fake /proc/meminfo (the
 # exit-code check forks: not on Windows, where the stages do not run).
 if(NOT WIN32)

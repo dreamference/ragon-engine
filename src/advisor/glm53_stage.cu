@@ -25,7 +25,8 @@ T* device(size_t count, const char* what) {
 
 }  // namespace
 
-Glm53StageModel::Glm53StageModel(const std::string& dir, int first, int last, int max_chunk, int max_context)
+Glm53StageModel::Glm53StageModel(const std::string& dir, int first, int last, int max_chunk, int max_context,
+                                 Glm53WeightFormat format)
     : max_context_(max_context) {
   const Glm53Config cfg = Glm53Config::from_file(dir + "/config.json");
   if (first < 0 || last < first || last >= cfg.layers) {
@@ -39,7 +40,7 @@ Glm53StageModel::Glm53StageModel(const std::string& dir, int first, int last, in
   embed_ = first == 0;
   head_ = last == cfg.layers - 1;
   const ragon::Glm53Stage st{embed_ ? 0 : 1, first, last + 1, embed_, head_};
-  w_ = std::make_unique<Glm53Weights>(dir, cfg, st);
+  w_ = std::make_unique<Glm53Weights>(dir, cfg, st, format);
   m_ = std::make_unique<Glm53Model>(*w_, max_chunk, max_context);
   row_bytes_ = uint32_t(cfg.hc_mult) * cfg.hidden * 2;
   max_rows_ = uint32_t(max_chunk);
@@ -51,10 +52,10 @@ Glm53StageModel::Glm53StageModel(const std::string& dir, int first, int last, in
 }
 
 size_t Glm53StageModel::plan_bytes(const std::string& dir, int first, int last, int max_chunk, int max_context,
-                                   int sessions) {
+                                   int sessions, Glm53WeightFormat format) {
   const Glm53Config cfg = Glm53Config::from_file(dir + "/config.json");
   const ragon::Glm53Stage st{first == 0 ? 0 : 1, first, last + 1, first == 0, last == cfg.layers - 1};
-  const Glm53LoadPlan lp = Glm53Weights::plan(dir, cfg, st);
+  const Glm53LoadPlan lp = Glm53Weights::plan(dir, cfg, st, format);
   const size_t rows = size_t(max_chunk) * cfg.hc_mult * cfg.hidden * 2 + size_t(max_chunk) * sizeof(int);
   return lp.held + lp.transient + Glm53Model::scratch_plan(cfg, st, max_chunk, max_context) +
          size_t(sessions) * Glm53Model::session_plan(cfg, st, max_context) + rows +

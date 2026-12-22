@@ -75,6 +75,22 @@ int main(int argc, char** argv) {
     expect(throws(j.dump()), "a missing field is refused");
   }
 
+  // The weights setting: its two names and nothing else.
+  {
+    using ragon::Glm53WeightFormat;
+    for (Glm53WeightFormat f : {Glm53WeightFormat::kW8, Glm53WeightFormat::kBf16})
+      expect(ragon::glm53_weight_format(ragon::glm53_weight_format_name(f)) == f, "a weights setting's name is read back");
+    for (const char* bad : {"", "W8", "bf-16"}) {
+      bool refused = false;
+      try {
+        ragon::glm53_weight_format(bad);
+      } catch (const std::invalid_argument&) {
+        refused = true;
+      }
+      expect(refused, std::string("weights \"") + bad + "\" is refused");
+    }
+  }
+
   // The split at 24: every checkpoint tensor's bytes land on the stage the manifest's (independent) Python split
   // puts them, so the C++ loader and the shard planner agree on what each box reads.
   const auto stages = ragon::glm53_stages(c, 24);
