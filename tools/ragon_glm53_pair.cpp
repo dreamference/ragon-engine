@@ -304,6 +304,7 @@ struct Plan {
   std::vector<PairJob> jobs;
   nlohmann::ordered_json run;
   ragon::advisor::AnsweredMap done;
+  std::shared_ptr<FILE> out;  // --out, locked for the whole run; none: stdout
 };
 
 Plan plan_for(const std::map<std::string, std::string>& a, int last, int max_chunk, const nlohmann::ordered_json& checkpoint) {
@@ -332,6 +333,7 @@ Plan plan_for(const std::map<std::string, std::string>& a, int last, int max_chu
   if (blocked_linear(a)) p.run["linear"] = "blocked";
   if (a.count("--force")) p.run["force"] = ragon::advisor::file_sha256(a.at("--force"));
   if (a.count("--out")) {
+    p.out = ragon::advisor::open_answers(a.at("--out"));
     std::ifstream prev(a.at("--out"));
     if (prev) {
       try {
@@ -386,8 +388,7 @@ int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, int 
     l = std::make_unique<link::Link>(c);
   }
   const auto up_wait = startup_wait(a);
-  FILE* out = a.count("--out") ? std::fopen(a.at("--out").c_str(), "a") : stdout;
-  if (!out) throw std::runtime_error("cannot write " + a.at("--out"));
+  FILE* out = plan.out ? plan.out.get() : stdout;
   const auto start = std::chrono::steady_clock::now();
   const double max_seconds = a.count("--max-seconds") ? std::stod(a.at("--max-seconds")) : 0;
   const auto reuse = reuse_for(a, st);
@@ -451,7 +452,6 @@ int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, int 
                  j.id.c_str(), j.effort.c_str(), j.tokens.size(), r.tokens.size(), o["end"].get<std::string>().c_str(),
                  r.prefill_ms, r.tokens.size() > 1 ? (r.tokens.size() - 1) * 1000.0 / r.decode_ms : 0.0);
   }
-  if (out != stdout) std::fclose(out);
   if (reuse) {
     std::fprintf(stderr, "context reuse: %llu resumes, %llu prompt positions not computed, store %.2f of %.2f GiB\n",
                  (unsigned long long)reuse->restores(), (unsigned long long)reuse->restored_tokens(),

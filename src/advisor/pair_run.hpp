@@ -10,9 +10,11 @@
 #pragma once
 
 #include <cstdint>
+#include <cstdio>
 #include <istream>
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -71,6 +73,11 @@ StageCheckpoint stage_checkpoint(const std::string& dir, int stage, const std::f
 struct RunMismatch : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
+
+// The run's --out, open for appending and locked until the last copy of the pointer goes. Throws RunMismatch when
+// another run holds it: that run's answers would be appended after this run read the file, so the two would mix. Taken
+// before the file is read and before the model loads.
+std::shared_ptr<std::FILE> open_answers(const std::string& path);
 
 struct Answered {
   std::string prompt_sha256;
