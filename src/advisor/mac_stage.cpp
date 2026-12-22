@@ -19,7 +19,6 @@ namespace {
 using nlohmann::json;
 
 constexpr const char* kLayerPrefix = "model.language_model.layers.";
-constexpr const char* kTablePart = ".ple.ple_embedding.ngram_embedding.";
 // The format's own bound on a header; the 48-layer checkpoint's longest is 9.4 MB.
 constexpr uint64_t kMaxHeader = 100'000'000;
 
@@ -40,7 +39,22 @@ int layer_of(const std::string& name) {
   return n;
 }
 
-bool in_table(const std::string& name) { return name.find(kTablePart) != std::string::npos; }
+bool in_table(const std::string& name) {
+  if (name.find("ngram_embedding") == std::string::npos) return false;
+  // Only these tensors of the pinned 128-shard table are read through windows.
+  static const auto keys = [] {
+    const std::string prefix = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.";
+    std::set<std::string> names{prefix + "weight_scale_2"};
+    for (int i = 0; i < 128; ++i) {
+      const auto shard = prefix + "shard_" + std::to_string(i);
+      names.insert(shard + ".weight");
+      names.insert(shard + ".weight_scale");
+    }
+    return names;
+  }();
+  if (!keys.contains(name)) fail("unexpected n-gram table tensor " + name);
+  return true;
+}
 
 uint64_t dtype_bytes(const std::string& dtype) {
   if (dtype == "U8" || dtype == "I8" || dtype == "BOOL" || dtype == "F8_E4M3") return 1;
@@ -126,11 +140,12 @@ StageWeights read_stage_weights(const std::filesystem::path& dir, int stage) {
   bool ends[3] = {};  // embeddings, final mixer, head
   bool table = false;
   for (const auto& [name, shard] : index.at("weight_map").items()) {
+    const bool table_key = in_table(name);
     if (tensor_stage(name) != stage) continue;
     shards[shard.get<std::string>()].insert(name);
     if (const int layer = layer_of(name); layer >= 0) layers.insert(layer);
     else ends[name == "lm_head.weight" ? 2 : name.find("mixer") != std::string::npos ? 1 : 0] = true;
-    table |= in_table(name);
+    table |= table_key && name.ends_with(".weight");
   }
   if (layers.size() != size_t(kLayersPerStage))
     fail("the index has " + std::to_string(layers.size()) + " of the " + std::to_string(kLayersPerStage) +
