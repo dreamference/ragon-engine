@@ -74,6 +74,9 @@ int main() {
   check(last_item_of(json::parse(R"([{"role":"user"},{"role":"tool"}])")) == LastItem::kToolResult, "a tool result");
   check(last_item_of(json::parse(R"([{"role":"tool"},{"role":"user"}])")) == LastItem::kUser, "a user message");
   check(last_item_of(json::parse(R"([{"role":"assistant"}])")) == LastItem::kOther, "an assistant message");
+  check(last_item_of(json::parse(R"([{"role":"tool"},{"role":"system"},{"role":"system"}])")) == LastItem::kToolResult,
+        "reminders after a tool result");
+  check(last_item_of(json::parse(R"([{"role":"system"}])")) == LastItem::kNone, "system messages only");
   check(tools_include_shell(json::parse(R"([{"type":"function","function":{"name":"exec_command"}}])")), "exec_command");
   check(tools_include_shell(json::parse(R"([{"name":"view"},{"name":"apply_patch"}])")), "apply_patch, flat");
   check(!tools_include_shell(json::parse(R"([{"type":"function","function":{"name":"web_search"}}])")), "no shell");
