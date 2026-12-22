@@ -9,7 +9,7 @@
 #include <stdexcept>
 #include <string>
 
-#include "core/glm53/linear.cuh"
+#include "core/glm53/linear_blocked.cuh"
 #include "core/launch.cuh"
 
 namespace ragon::kernels::glm53 {
@@ -530,14 +530,14 @@ MoeScratch moe_scratch(void* base, int max_m) {
 void moe_forward(const gpu::bf16* x, int M, const MoeWeights& w, const MoeScratch& s, gpu::bf16* out, gpu::Stream st) {
   need(M > 0 && M <= kMoeMaxRows && w.experts.width == kExpertWidth, "moe_forward: 1 <= M <= 1024, width 2048");
   const int groups = std::min(kExperts, M * kTopK);
-  linear_bf16_f32out(x, M, w.router, kExperts, kMoeHidden, s.logits, st);
+  project_f32out(x, M, w.router, kExperts, kMoeHidden, s.logits, st);
   router_select(s.logits, w.bias, M, s.idx, s.w, s.plan, st);
   quant_rows_nvfp4(x, M, kMoeHidden, w.experts.a13, s.xq, s.xs, st);
   expert_gate_up(w.experts, s.plan, groups, kTopK, s.xq, s.xs, s.q2, s.sf2, st);
   expert_down(w.experts, s.plan, groups, s.q2, s.sf2, s.y, st);
-  linear_bf16(x, M, w.shared_gu, 2 * kExpertWidth, kMoeHidden, s.sh_gu, st);
+  project(x, M, w.shared_gu, 2 * kExpertWidth, kMoeHidden, s.sh_gu, st);
   swiglu_bf16(s.sh_gu, M, kExpertWidth, s.sh_h, st);
-  linear_bf16(s.sh_h, M, w.shared_down, kMoeHidden, kExpertWidth, s.sh, st);
+  project(s.sh_h, M, w.shared_down, kMoeHidden, kExpertWidth, s.sh, st);
   moe_combine(s.y, s.w, s.sh, M, out, st);
 }
 

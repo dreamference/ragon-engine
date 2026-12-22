@@ -1,15 +1,16 @@
-// Host only: wide.hpp gives every output of a call once, with the bits of core/glm53/linear.cu's order. `today` below
-// is that kernel's loop written out; the 32 lanes are added by the same butterfly on both sides, which the device
-// check (bench.cu --check) covers. Values span 2^-12..2^12 with both signs, so another order gives other bits.
+// Host only: linear_blocked.hpp gives every output of a call once, with the bits of core/glm53/linear.cu's order.
+// `today` below is that kernel's loop written out; the 32 lanes are added by the same butterfly on both sides, which
+// the device check (bench.cu --check) covers. Values span 2^-12..2^12 with both signs, so another order gives other
+// bits.
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <random>
 #include <vector>
 
-#include "wide.hpp"
+#include "core/glm53/linear_blocked.hpp"
 
-namespace g = ragon::bench::glm53_wide;
+namespace g = ragon::kernels::glm53::blocked;
 
 namespace {
 
@@ -91,12 +92,21 @@ bool check(int M, int N, int K, std::mt19937& rng) {
   return ok;
 }
 
+// The launch limit and the calls the stage hands over: decode, draft checks, the head and wider calls stay behind.
+static_assert(g::grid(8, 524280).col_blocks == 65535 && g::grid(8, 524281).col_blocks == 65536);
+static_assert(g::kMaxCols == 524280);
+static_assert(g::takes(512, 8192, 4096) && g::takes(512, 4096, 16384) && g::takes(g::kMinRows, 16384, 1536));
+static_assert(!g::takes(1, 8192, 4096) && !g::takes(4, 8192, 4096) && !g::takes(g::kMinRows - 1, 8192, 4096));
+static_assert(!g::takes(512, 154880, 4096) && !g::takes(512, 4096, 16392) && !g::takes(512, 524281, 8));
+static_assert(!g::valid(0, 8, 8) && !g::valid(8, 0, 8) && !g::valid(8, 8, 0) && !g::valid(8, 8, 12));
+static_assert(!g::valid(8, 8, INT_MAX - 7) && !g::valid(INT_MAX, 8, 8) && !g::valid(8, INT_MAX, 8));
+
 }  // namespace
 
 int main() {
   std::mt19937 rng(534);
   int cases = 0, bad = 0;
-  // Rows around the block (8) and the thread block (64); columns around the block; K at the model's widths and at
+  // Rows around the block (4) and two thread blocks (64); columns around the block; K at the model's widths and at
   // widths that leave lanes short (8, 264) or empty (128).
   for (int K : {8, 128, 264, 512, 1536, 4096})
     for (int M : {1, 4, 5, 8, 9, 63, 64, 65, 200, 512})
