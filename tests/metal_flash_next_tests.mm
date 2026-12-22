@@ -4,80 +4,16 @@
 // the published model code's. Weights: the small seeded block of tiny.safetensors, and with the checkpoint's directory
 // layer 0's own. Needs a Metal device.
 #include <cstdio>
-#include <memory>
 #include <random>
 #include <string>
 #include <vector>
 
-#include <unistd.h>
-
 #include "backend/metal/flash_next.hpp"
-#include "flash_next_ref.hpp"
+#include "metal_flash_next_common.hpp"
 
-namespace ref = flash_next;
-namespace fn = ragon::metal::flash_next;
-using namespace ragon::metal;
 using ref::Fault;
-using Floats = std::vector<float>;
-using Doubles = std::vector<double>;
 
 namespace {
-
-int fails = 0;
-void check(bool ok, const std::string& what) {
-  std::printf("%s %s\n", ok ? "ok  " : "FAIL", what.c_str());
-  std::fflush(stdout);
-  if (!ok) ++fails;
-}
-std::string sci(double v) {
-  char b[32];
-  std::snprintf(b, sizeof b, "%.2e", v);
-  return b;
-}
-// `error` within the bound, and the error against a reference with a fault outside it.
-void judge(const std::string& what, double bound, double error, const char* fault, double faulty) {
-  check(error <= bound, what + ": " + sci(error) + ", bound " + sci(bound));
-  check(faulty > bound, what + ", caught: " + fault + " (" + sci(faulty) + ")");
-}
-
-template <class E, class F>
-void refused(const std::string& what, const F& call) {
-  bool right = false;
-  try {
-    call();
-  } catch (const E&) {
-    right = true;
-  }
-  check(right, "refused: " + what);
-}
-
-Doubles up(const Floats& v) { return {v.begin(), v.end()}; }
-Floats down(const Doubles& v) { return {v.begin(), v.end()}; }
-View put(Queue& q, const Floats& v) {
-  const View b = q.alloc(v.size() * 4);
-  std::memcpy(b.host<float>(), v.data(), v.size() * 4);
-  return b;
-}
-Floats get(View v, size_t n) { return {v.host<float>(), v.host<float>() + n}; }
-
-// The tensors under `prefix`, where their files put them.
-struct Stage {
-  std::unique_ptr<StageWeights> weights;
-  const MetalStageBuffers* buffers = nullptr;
-  Stage(Queue& q, const ref::Tensors& t, const std::string& dir, const std::string& prefix) {
-    std::vector<StageTensor> tensors;
-    for (const auto& [name, i] : t.all())
-      if (name.starts_with(prefix)) tensors.push_back({name, i.file.substr(dir.size() + 1), i.dtype, i.shape, i.offset, i.bytes});
-    auto own = std::make_unique<MetalStageBuffers>(q);
-    buffers = own.get();
-    weights = std::make_unique<StageWeights>(dir, plan_stage(tensors, uint64_t(::getpagesize()), [q.dev maxBufferLength]), std::move(own));
-  }
-  fn::Matrix matrix(const std::string& name) const {
-    const auto& p = weights->at(name);
-    const bool mx = p.tensor.dtype == "F8_E4M3";
-    return {buffers->view(p), mx ? buffers->view(weights->at(name + "_scale")) : View{}, uint32_t(p.tensor.shape[0]), uint32_t(p.tensor.shape[1])};
-  }
-};
 
 fn::Shape shape(const ref::Shape& s) {
   return {uint32_t(s.D), uint32_t(s.S), uint32_t(s.L), uint32_t(s.Hk), uint32_t(s.Hv), uint32_t(s.Dk), uint32_t(s.Dv)};

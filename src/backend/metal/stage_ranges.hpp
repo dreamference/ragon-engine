@@ -76,6 +76,7 @@ class StageWeights {
 
   const StagePlan& plan() const { return plan_; }
   const StagePlan::Place& at(const std::string& name) const;  // throws for a tensor the stage does not hold
+  bool has(const std::string& name) const;
   const uint8_t* host(const StagePlan::Place& p) const { return bases_[p.buffer] + p.offset; }
   float scalar(const std::string& name) const;                // an F32 tensor's first value
   StageBuffers& buffers() { return *buffers_; }

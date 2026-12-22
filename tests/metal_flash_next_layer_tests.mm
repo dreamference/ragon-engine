@@ -1,0 +1,489 @@
+// ragon-metal-flash-next-layer-tests FIXTURES [CHECKPOINT RANGE]: the Metal operators of whole Qwen3.8-Flash-Next layers
+// (src/backend/metal/flash_next_{moe,table,sparse,stage}.mm), each against its CPU reference (flash_next_layer_ref.hpp)
+// on the same inputs and within its bound, and against a reference with one fault, which must leave it; then layers
+// against the published model code's streams, experts and key groups. Weights: the two small layers of
+// tiny_layers.safetensors, and with a checkpoint's directory (and its table_rows.safetensors) the layers of RANGE, a file
+// of make_layer_fixtures.py. Needs a Metal device.
+#include <algorithm>
+#include <cstdio>
+#include <map>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "backend/metal/flash_next_stage.hpp"
+#include "flash_next_layer_ref.hpp"
+#include "metal_flash_next_common.hpp"
+
+using ref::LayerFault;
+using Ids = std::vector<uint32_t>;
+
+namespace {
+
+const std::string kRoot = "model.language_model.", kLayers = kRoot + "layers.";
+std::mt19937 rng(11);
+Floats random(size_t n, float size = 1) {
+  std::normal_distribution<float> normal;
+  Floats v(n);
+  for (float& x : v) x = size * normal(rng);
+  return v;
+}
+Ids ids(View v, size_t n) { return {v.host<uint32_t>(), v.host<uint32_t>() + n}; }
+void fill(View to, const Floats& v) { std::memcpy(to.host<float>(), v.data(), v.size() * 4); }
+double largest(const Floats& got, const Doubles& want, size_t width) { return ref::worst(got, want, width, true); }
+std::string tokens(const std::string& where, size_t T) { return where + ", " + std::to_string(T) + (T == 1 ? " token, " : " tokens, "); }
+
+// The experts' kernels on rows x [T][D], each on the reference's own intermediate rows.
+void experts(Queue& q, const Stage& stage, const ref::Moe& m, const Floats& x, const std::string& where) {
+  const size_t D = m.D, M = m.M, T = x.size() / D, P = T * ref::kExpertsPerToken;
+  const uint32_t n = uint32_t(T);
+  const std::string at = tokens(where, T);
+  const fn::MoeBlock block(q, *stage.weights, *stage.buffers, m.prefix);
+  const fn::MoeScratch t(q, block.shape(), n);
+
+  const Doubles logits = ref::product(m.router, up(x));
+  const auto want = ref::route(logits, m.E);
+  block.encode_route(q, put(q, down(logits)), t.expert, t.weight, n);
+  q.sync();
+  check(ids(t.expert, P) == want.experts, at + "ten experts a token: the reference's");
+  judge(at + "their weights", ref::kOperator, largest(get(t.weight, P), want.weights, 10), "not scaled to 1",
+        largest(get(t.weight, P), ref::route(logits, m.E, LayerFault::kNotRenormalised).weights, 10));
+
+  block.encode_plan(q, t, n);
+  q.sync();
+  const Ids order = ids(t.order, P), batches = ids(t.batches, 3 * P), groups = ids(t.groups, 6);
+  Ids seen(P);
+  size_t next = 0, most = T == 1 ? 1 : 8, shared = 0;
+  bool right = groups[0] == (M + 7) / 8 && groups[3] == (D + 7) / 8 && groups[1] == groups[4] && groups[2] * groups[5] == 1 && groups[1] <= P;
+  for (size_t b = 0; right && b < groups[1]; ++b) {
+    const uint32_t expert = batches[3 * b], first = batches[3 * b + 1], rows = batches[3 * b + 2];
+    right = first == next && rows > 0 && rows <= most && next + rows <= P;
+    for (size_t i = 0; right && i < rows; ++i) right = order[first + i] < P && !seen[order[first + i]]++ && want.experts[order[first + i]] == expert;
+    next += rows, shared += rows > 1;
+  }
+  check(right && next == P, at + "the plan: every pair once, in batches of one expert");
+  if (T >= 19) check(shared > 0, at + "the plan: " + std::to_string(P) + " pairs in " + std::to_string(groups[1]) + " batches");
+
+  // The reference's products of each pair, an expert at a time.
+  Floats rounded(x.size()), z(P * M), other(P * M), zr(P * M), zw(P * M);
+  Doubles y(P * D);
+  for (size_t i = 0; i < T; ++i) ref::round_nvfp4(&x[i * D], D, block.input_scale(), &rounded[i * D]);
+  fn::encode_nvfp4_round(q, put(q, x), t.rounded, block.input_scale(), n, uint32_t(D));
+  q.sync();
+  check(get(t.rounded, x.size()) == rounded, at + "the experts' input rounded to NVFP4: the reference's bits");
+  check(rounded != x, at + "the experts' input, caught: not rounded");
+  float widest = 0;
+  for (size_t e = 0; e < m.E; ++e) widest = std::max(widest, m.in_scale[e * 3 + 2]);
+  std::map<uint32_t, std::vector<size_t>> pairs;
+  for (size_t p = 0; p < P; ++p) pairs[want.experts[p]].push_back(p);
+  std::vector<std::pair<uint32_t, std::vector<size_t>>> each(pairs.begin(), pairs.end());
+  ref::parallel(each.size(), [&](size_t i) {
+    const auto& [e, rows] = each[i];
+    const auto gate = ref::nvfp4(*m.t, m.name(e, "gate_proj")), upper = ref::nvfp4(*m.t, m.name(e, "up_proj")), lower = ref::nvfp4(*m.t, m.name(e, "down_proj"));
+    for (const size_t p : rows) {
+      const Doubles in(rounded.begin() + long(p / 10 * D), rounded.begin() + long((p / 10 + 1) * D));
+      const Doubles g = ref::Moe::serial(gate, in), u = ref::Moe::serial(upper, in);
+      for (size_t j = 0; j < M; ++j) z[p * M + j] = float(ref::silu(g[j]) * u[j]), other[p * M + j] = float(g[j] * ref::silu(u[j]));
+      ref::round_nvfp4(&z[p * M], M, m.in_scale[e * 3 + 2], &zr[p * M]);
+      ref::round_nvfp4(&z[p * M], M, widest, &zw[p * M]);
+      const Doubles out = ref::Moe::serial(lower, Doubles(zr.begin() + long(p * M), zr.begin() + long((p + 1) * M)));
+      std::copy(out.begin(), out.end(), y.begin() + long(p * D));
+    }
+  });
+  block.encode_gate_up(q, t, n);
+  q.sync();
+  judge(at + "the gate and up products", ref::kOperator, largest(get(t.z, P * M), up(z), M), "silu on the other product", largest(get(t.z, P * M), up(other), M));
+  fill(t.z, z);
+  block.encode_down_round(q, t, n);
+  q.sync();
+  check(get(t.z, P * M) == zr, at + "the down products' inputs rounded to NVFP4: the reference's bits");
+  check(zw != zr, at + "the down products' inputs, caught: one input scale for all experts");
+  fill(t.z, zr);
+  block.encode_down(q, t, n);
+  q.sync();
+  Doubles moved = y;
+  std::rotate(moved.begin(), moved.begin() + long(D), moved.end());
+  judge(at + "the down products", ref::kOperator, largest(get(t.y, P * D), y, D), "the next pair's", largest(get(t.y, P * D), moved, D));
+
+  const Floats part = random(T * D, 0.3f), open = random(T);
+  const auto summed = [&](bool gated, bool weighted) {
+    Doubles s(T * D);
+    for (size_t p = 0; p < P; ++p)
+      for (size_t d = 0; d < D; ++d) s[p / 10 * D + d] += (weighted ? double(float(want.weights[p])) : 0.1) * double(float(y[p * D + d]));
+    for (size_t i = 0; i < s.size(); ++i) s[i] += double(part[i]) * (gated ? ref::sigmoid(double(open[i / D])) : 1);
+    return s;
+  };
+  const View out = q.alloc(T * D * 4);
+  block.encode_sum(q, put(q, down(y)), put(q, down(want.weights)), put(q, part), put(q, open), out, n);
+  q.sync();
+  const Floats got = get(out, T * D);
+  judge(at + "the experts' sum", ref::kOperator, largest(got, summed(true, true), D), "the shared expert without its gate", largest(got, summed(false, true), D));
+  check(largest(got, summed(true, false), D) > ref::kOperator, at + "the experts' sum, caught: equal weights");
+}
+
+void routing(Queue& q, const fn::MoeBlock& block) {
+  const size_t E = block.shape().E;
+  Floats x(4 * E, 0.5f);  // all equal; then rising, falling, pairs of equals
+  for (size_t e = 0; e < E; ++e) x[E + e] = float(e), x[2 * E + e] = -float(e), x[3 * E + e] = float(e / 2 % 7);
+  const View expert = q.alloc(40 * 4), weight = q.alloc(40 * 4);
+  block.encode_route(q, put(q, x), expert, weight, 4);
+  q.sync();
+  check(ids(expert, 40) == ref::route(up(x), E).experts, "equal router values: the lower expert first");
+  Ids reversed = ids(expert, 40);
+  for (size_t i = 0; i < 10; ++i) reversed[i] = uint32_t(E - 1 - i);
+  check(reversed != ref::route(up(x), E).experts, "equal router values, caught: the higher expert first");
+}
+
+// The table injection's kernels on T random tokens.
+void injection(Queue& q, const Stage& stage, const ref::TableInjection& r, const std::string& prefix, size_t T, const std::string& where) {
+  const fn::TableInjection table(q, *stage.weights, *stage.buffers, prefix);
+  const size_t D = r.shape.D, S = r.shape.S, W = S * D;
+  const uint32_t n = uint32_t(T);
+  const std::string at = tokens(where, T);
+  const Floats key = random(T * W), h = random(T * W), value = random(T * D);
+  const View open = q.alloc(T * S * 4), gated = q.alloc(T * W * 4);
+  table.encode_open(q, put(q, key), put(q, h), open, n);
+  q.sync();
+  const Doubles g = r.open(up(key), up(h));
+  judge(at + "how far a stream opens", ref::kOperator, largest(get(open, T * S), g, S), "without the root", largest(get(open, T * S), r.open(up(key), up(h), LayerFault::kNoRoot), S));
+  const View zero = q.alloc(T * W * 4);
+  table.encode_open(q, zero, zero, open, n);
+  q.sync();
+  check(get(open, T * S) == Floats(T * S, 0.5f), at + "a stream that agrees in nothing opens half");
+  table.encode_gate(q, put(q, value), put(q, down(g)), gated, n);
+  q.sync();
+  Doubles want(T * W), one(T * W);
+  for (size_t i = 0; i < T * W; ++i) {
+    const double v = value[i / W * D + i % D];
+    want[i] = v * double(float(g[i / D])), one[i] = v * g[i / W * S];
+  }
+  judge(at + "the gated value", ref::kOperator, largest(get(gated, T * W), want, D), "one stream's gate for all", largest(get(gated, T * W), one, D));
+  const Floats normed = random(T * W), before = random(ref::TableInjection::kReach * W);
+  const View history = put(q, before), streams = put(q, h);
+  table.encode_taps(q, put(q, down(want)), put(q, normed), history, streams, n);
+  q.sync();
+  Doubles sum = up(down(want)), wrong = sum, kept = up(before), kept2 = kept;
+  r.taps(sum, up(normed), kept), r.taps(wrong, up(normed), kept2, LayerFault::kConvUndilated);
+  for (size_t i = 0; i < sum.size(); ++i) sum[i] += h[i], wrong[i] += h[i];
+  judge(at + "the short convolution", ref::kOperator, largest(get(streams, T * W), sum, D), "its taps one token apart", largest(get(streams, T * W), wrong, D));
+  check(get(history, before.size()) == down(kept), at + "the convolution's history: the last nine rows");
+}
+
+// The sparse attention's kernels for tokens pos .. pos + T - 1 of a session with random keys and values.
+void attention(Queue& q, const Stage& stage, const ref::Sparse& r, const std::string& prefix, size_t pos, size_t T, const std::string& where) {
+  const fn::SparseAttention a(q, *stage.weights, *stage.buffers, prefix, uint32_t(r.budget));
+  const size_t H = r.H, KV = r.KV, K = ref::kHeadDim, I = ref::kIndexDim, IH = a.shape().IH, L = (IH + 1) * I, G = ref::kGroup;
+  const uint32_t n = uint32_t(T), p = uint32_t(pos), cap = uint32_t(pos + T);
+  const std::string at = where + ", " + std::to_string(T) + " at " + std::to_string(pos) + ", ";
+  const fn::Rotation turn(q, cap);
+  const fn::SparseScratch t(q, a.shape(), n, cap);
+  const fn::SparseState s = a.state(q, cap);
+
+  // Norms and rotation.
+  const Floats qg = random(T * H * 2 * K), key = random(T * KV * K), iq = random(T * L);
+  const auto turned = [&](const Floats& x, const Floats& w, size_t heads, size_t width, size_t ldh, size_t ld, bool rotates) {
+    Doubles out = up(x);
+    for (size_t i = 0; i < T * heads; ++i) {
+      const size_t from = i / heads * ld + i % heads * ldh;
+      Doubles row(out.begin() + long(from), out.begin() + long(from + width));
+      ref::head_norm(w, row);
+      if (rotates) ref::rotate(row.data(), pos + i / heads);
+      std::copy(row.begin(), row.end(), out.begin() + long(from));
+    }
+    return out;
+  };
+  const View gq = put(q, qg), gk = put(q, key), gi = put(q, iq);
+  a.encode_heads(q, gq, gk, gi, turn, p, n);
+  q.sync();
+  const Doubles query = turned(qg, r.q_norm, H, K, 2 * K, H * 2 * K, true), keys = turned(key, r.k_norm, KV, K, K, KV * K, true), index_q = turned(iq, r.iq_norm, IH, I, I, L, true);
+  // A lone first token is turned by nothing: there the fault is the norm's weights left out.
+  const bool turns = pos + T > 1;
+  const Doubles wrong = turns ? turned(qg, r.q_norm, H, K, 2 * K, H * 2 * K, false) : turned(qg, Floats(K), H, K, 2 * K, H * 2 * K, true);
+  judge(at + "the queries", ref::kOperator, largest(get(gq, qg.size()), query, K), turns ? "not turned" : "no norm weights", largest(get(gq, qg.size()), wrong, K));
+  check(largest(get(gk, key.size()), keys, K) <= ref::kOperator, at + "the keys: " + sci(largest(get(gk, key.size()), keys, K)));
+  check(largest(get(gi, iq.size()), index_q, I) <= ref::kOperator, at + "the index queries: " + sci(largest(get(gi, iq.size()), index_q, I)));
+
+  // Index keys of the groups that fill up; the rest of the session's are random, or few and equal so that scores tie.
+  ref::SparseState<double> past;
+  past.k = up(random(pos * KV * K)), past.v = up(random((pos + T) * KV * K)), past.raw = up(random(pos * I));
+  past.k.insert(past.k.end(), keys.begin(), keys.end());
+  past.index = up(random(pos / G * I));
+  for (size_t i = pos / G * G; i < pos; ++i) fill(s.tail.at(i % G * I * 4), down({past.raw.begin() + long(i * I), past.raw.begin() + long((i + 1) * I)}));
+  for (size_t i = 0; i < T; ++i) past.raw.insert(past.raw.end(), iq.begin() + long(i * L + IH * I), iq.begin() + long((i + 1) * L));
+  ref::SparseState<double> late = past, early = past;
+  r.group_keys(past), r.group_keys(late, LayerFault::kGroupLastPosition), r.group_keys(early, LayerFault::kNormBeforeMean);
+  a.encode_groups(q, put(q, iq), s, turn, p, n);
+  q.sync();
+  const size_t old = pos / G * I, fresh = past.index.size() - old;
+  if (fresh) {
+    const Floats got = get(s.index.at(old * 4), fresh);
+    const auto part = [&](const Doubles& v) { return largest(got, {v.begin() + long(old), v.end()}, I); };
+    judge(at + "the index keys of " + std::to_string(fresh / I) + " groups", ref::kOperator, part(past.index), "at a group's last position", part(late.index));
+    check(part(early.index) > ref::kOperator, at + "the index keys, caught: the norm before the mean");
+  }
+  bool tail = true;
+  for (size_t i = (pos + T) / G * G; i < pos + T; ++i) tail = tail && get(s.tail.at(i % G * I * 4), I) == down({past.raw.begin() + long(i * I), past.raw.begin() + long((i + 1) * I)});
+  check(tail, at + "the unfinished group's raw keys");
+
+  // The groups each token reads.
+  fill(t.index_q, down(index_q));
+  std::vector<std::vector<uint32_t>> picks(T);
+  for (const bool ties : {true, false}) {
+    ref::SparseState<double> k = past;
+    if (ties)
+      for (size_t i = 7 * I; i < k.index.size(); ++i) k.index[i] = k.index[i % (7 * I)];
+    fill(s.index, down(k.index));
+    a.encode_choose(q, s, t, p, n);
+    q.sync();
+    size_t bad = 0, dense = 0, rectified = 0, over = 0;
+    for (size_t i = 0; i < T; ++i) {
+      const Floats row = down({index_q.begin() + long(i * L), index_q.begin() + long(i * L + IH * I)});
+      const Doubles row2 = up(row), index = up(down(k.index));
+      picks[i] = r.choose(row2.data(), index, pos + i + 1);
+      const Ids got = ids(t.chosen.at(i * r.budget * 4), picks[i].size());
+      bad += got != picks[i], dense += got != r.choose(row2.data(), index, pos + i + 1, LayerFault::kDense);
+      rectified += got != r.choose(row2.data(), index, pos + i + 1, LayerFault::kNoRelu), over += (pos + i + 1) / G > r.budget;
+    }
+    check(bad == 0, at + (ties ? "equal scores: " : "") + "the groups read, " + std::to_string(over) + " tokens past the budget: the reference's");
+    if (over) check(dense == over, at + (ties ? "equal scores" : "the groups read") + ", caught: every group");
+    // One group too many is often the same one with and without relu: this fault shows over many tokens.
+    if (over >= 19) check(rectified > 0, at + (ties ? "equal scores" : "the groups read") + ", caught: scores without relu");
+  }
+
+  // The attention over them.
+  fill(t.q, down(query)), fill(s.k, down(past.k)), fill(s.v, down(past.v));
+  a.encode_attend(q, s, t, p, n);
+  q.sync();
+  const auto attended = [&](LayerFault f) {
+    Doubles y(T * H * K);
+    ref::parallel(T, [&](size_t i) { r.attend(&query[i * H * 2 * K], past, picks[i], pos + i + 1, &y[i * H * K], f); });
+    return y;
+  };
+  const Floats got = get(t.y, T * H * K);
+  judge(at + "the attention", ref::kOperator, largest(got, attended(LayerFault::kNone), K), "no output gate", largest(got, attended(LayerFault::kAttentionUngated), K));
+  if (pos + T > G && (pos + T) % G) check(largest(got, attended(LayerFault::kNoTail), K) > ref::kOperator, at + "the attention, caught: the unfinished group not read");
+}
+
+struct Passed {
+  std::map<uint32_t, Floats> streams;  // after a layer
+  std::map<uint32_t, Ids> experts, groups;
+};
+// Tokens through a range in chunks, keeping what each layer leaves. `carry` false starts each chunk on an empty state.
+Passed run(Queue& q, const fn::LayerRange& range, const Floats& in, const Floats& rows, const std::vector<int64_t>& chunks, size_t W, size_t budget,
+           const std::function<bool(uint32_t)>& keeps, bool carry = true, bool layers = true) {
+  Passed all;
+  fn::RangeState state = range.state(q);
+  size_t at = 0;
+  const size_t R = range.table_width();
+  for (const int64_t n : chunks) {
+    if (!carry) state = range.state(q);
+    const size_t T = size_t(n);
+    const View h = put(q, Floats(in.begin() + long(at * W), in.begin() + long((at + T) * W)));
+    const View table = R ? put(q, Floats(rows.begin() + long(at * R), rows.begin() + long((at + T) * R))) : View{};
+    const auto after = [&](uint32_t i) {
+      q.sync();
+      const Ids e = ids(range.experts(), T * 10);
+      all.experts[i].insert(all.experts[i].end(), e.begin(), e.end());
+      if (!range.groups().empty()) {
+        const Ids g = ids(range.groups(), T * budget);
+        all.groups[i].insert(all.groups[i].end(), g.begin(), g.end());
+      }
+      if (!keeps(i)) return;
+      const Floats part = get(h, T * W);
+      all.streams[i].insert(all.streams[i].end(), part.begin(), part.end());
+    };
+    if (layers) {
+      range.encode(q, h, table, state, uint32_t(T), after);
+    } else {
+      range.encode(q, h, table, state, uint32_t(T));
+      q.sync();
+      const Floats part = get(h, T * W);
+      all.streams[0].insert(all.streams[0].end(), part.begin(), part.end());
+    }
+    at += T;
+  }
+  return all;
+}
+std::vector<int64_t> sorted(const Ids& experts) {
+  std::vector<int64_t> v(experts.begin(), experts.end());
+  for (size_t i = 0; i < v.size(); i += 10) std::sort(v.begin() + long(i), v.begin() + long(i) + 10);
+  return v;
+}
+
+void small(Queue& q, const std::string& dir) {
+  const ref::Tensors t(dir + "/tiny_layers.safetensors");
+  const Stage stage(q, t, dir, kLayers);
+  const uint32_t budget = uint32_t(t.ints("budget")[0]) / 4;
+  const ref::Layer a(t, kLayers + "0.", budget * 4), b(t, kLayers + "1.", budget * 4);
+  const size_t D = a.moe.D, W = 4 * D;
+  const Floats in = t.floats("in.streams"), table = t.floats("in.table");
+  const auto chunks = t.ints("chunks");
+
+  const Floats x = t.floats("round4.x"), y = t.floats("round4.y");
+  const View rounded = q.alloc(x.size() * 4);
+  fn::encode_nvfp4_round(q, put(q, x), rounded, t.floats("round4.scale")[0], uint32_t(x.size() / D), uint32_t(D));
+  q.sync();
+  check(get(rounded, y.size()) == y, "activations rounded to NVFP4: the values of the format's definition");
+  routing(q, fn::MoeBlock(q, *stage.weights, *stage.buffers, a.moe.prefix));
+  for (const size_t T : {1, 3, 19}) {
+    const Floats h(in.begin() + long(5 * W), in.begin() + long((5 + T) * W));
+    experts(q, stage, b.moe, down(b.before_experts.mixed(up(h))), "small experts");
+    injection(q, stage, *a.table, kLayers + "0.ple.", T, "small table injection");
+  }
+  // Below, at and above the budget of 8 groups; a pass that starts inside a group; more rows than one step takes.
+  const std::pair<size_t, size_t> passes[] = {{0, 1}, {0, 19}, {3, 1}, {30, 9}, {35, 1}, {61, 1}, {61, 19}, {130, 70}};
+  for (const auto& [pos, T] : passes) attention(q, stage, *b.sparse, kLayers + "1.self_attn.", pos, T, "small sparse attention");
+
+  const fn::LayerRange range(q, *stage.weights, *stage.buffers, kRoot, 0, 2, 37, 60, budget);
+  const auto all = [](uint32_t) { return true; };
+  const Passed got = run(q, range, in, table, chunks, W, budget, all), fresh = run(q, range, in, table, chunks, W, budget, all, false);
+  for (uint32_t i = 0; i < 2; ++i) {
+    const std::string n = std::to_string(i);
+    const Floats want = t.floats("out.streams." + n);
+    judge("small layer " + n + ", prefill and decode, against the published code", ref::kStreams, ref::worst(got.streams.at(i), want, D), "the state not carried",
+          ref::worst(fresh.streams.at(i), want, D));
+    check(sorted(got.experts.at(i)) == t.ints("out.experts." + n), "small layer " + n + ", the experts of 60 tokens");
+  }
+  const auto g = t.ints("out.groups.1");
+  size_t bad = 0;
+  for (size_t i = 0; i < 60 * budget; ++i) bad += g[i] >= 0 && int64_t(got.groups.at(1)[i]) != g[i];
+  check(bad == 0, "small layer 1, the key groups of 60 tokens");
+  const Passed whole = run(q, range, in, table, chunks, W, budget, all, true, false);
+  check(whole.streams.at(0) == got.streams.at(1), "small layers, handed to the GPU layer by layer: the same bits");
+  const Passed bare = run(q, range, in, Floats(table.size()), chunks, W, budget, all);
+  check(ref::worst(bare.streams.at(0), t.floats("out.streams.0"), D) > ref::kStreams, "small layer 0, caught: empty table rows");
+
+  fn::RangeState state = range.state(q);
+  const View h = q.alloc(38 * W * 4), rows = q.alloc(38 * D * 4);
+  refused<std::length_error>("more tokens than a pass takes", [&] { range.encode(q, h, rows, state, 38); });
+  refused<std::length_error>("streams of fewer tokens", [&] { range.encode(q, h.at(2 * W * 4), rows, state, 37); });
+  refused<std::length_error>("table rows of fewer tokens", [&] { range.encode(q, h, rows.at(2 * D * 4), state, 37); });
+  state.pos = 60;
+  refused<std::length_error>("a token past the session's end", [&] { range.encode(q, h, rows, state, 1); });
+}
+
+void real(Queue& q, const std::string& dir, const std::string& file) {
+  const ref::Tensors t(dir), f(file);
+  uint32_t first = 48, last = 0;
+  for (const auto& [name, _] : f.all())
+    if (name.starts_with("out.experts.")) first = std::min(first, uint32_t(std::stoul(name.substr(12)))), last = std::max(last, uint32_t(std::stoul(name.substr(12))) + 1);
+  const auto ours = [&](const std::string& name) {
+    if (name.find(".shard_") != std::string::npos || name.starts_with("mtp.")) return false;
+    if (name.starts_with(kLayers)) {
+      const uint32_t i = uint32_t(std::stoul(name.substr(kLayers.size())));
+      return i >= first && i < last;
+    }
+    return last == 48 && (name == "lm_head.weight" || name.starts_with(kRoot + "hyper_connection_mixer."));
+  };
+  const Stage stage(q, t, dir, ours);
+  const size_t D = 2560, W = 4 * D, budget = 512;
+  const auto ids64 = f.ints("tokens"), chunks = f.ints("chunks"), pinned = f.ints("rows");
+  Floats in, table;
+  if (first == 0) {
+    for (const int64_t id : ids64) {
+      const auto e = t.raw(kRoot + "embed_tokens.weight", uint64_t(id) * D * 2, D * 2);
+      for (size_t i = 0; i < W; ++i) {
+        const uint32_t u = uint32_t(e[2 * (i % D)] | e[2 * (i % D) + 1] << 8) << 16;
+        float v;
+        std::memcpy(&v, &u, 4);
+        in.push_back(v);
+      }
+    }
+    const ref::Tensors r(dir + "/table_rows.safetensors");
+    const auto codes = r.raw("codes"), scales = r.raw("scales");
+    const uint32_t rows = uint32_t(codes.size() / 80);
+    const View w = q.alloc(codes.size()), s = q.alloc(scales.size()), out = q.alloc(size_t(rows) * 160 * 4);
+    std::memcpy(w.host<uint8_t>(), codes.data(), codes.size()), std::memcpy(s.host<uint8_t>(), scales.data(), scales.size());
+    fn::encode_table_rows(q, w, s, r.floats("scale")[0], rows, 160, out);
+    q.sync();
+    table = get(out, size_t(rows) * 160);
+  } else {
+    in = ref::Tensors(dir + "/streams.safetensors").floats("streams");
+  }
+  const std::string at = "layers " + std::to_string(first) + " to " + std::to_string(last - 1);
+  // The kernels on real weights: a layer's experts, the table's injection, and sparse attention at the published budget
+  // of 512 groups, below it, across it and above it.
+  for (uint32_t i = first; i < std::min(last, first + 4); ++i) {
+    const ref::Layer l(t, kLayers + std::to_string(i) + ".");
+    const std::string where = "layer " + std::to_string(i);
+    for (const size_t T : {1, 19}) {
+      if (i == first || l.sparse) experts(q, stage, l.moe, down(l.before_experts.mixed(up(Floats(in.begin() + long(700 * W), in.begin() + long((700 + T) * W))))), where + "'s experts");
+      if (l.table) injection(q, stage, *l.table, kLayers + std::to_string(i) + ".ple.", T, where + "'s table injection");
+    }
+    const std::pair<size_t, size_t> passes[] = {{0, 19}, {2045, 9}, {2599, 1}, {2500, 19}};
+    if (l.sparse)
+      for (const auto& [pos, T] : passes) attention(q, stage, *l.sparse, kLayers + std::to_string(i) + ".self_attn.", pos, T, where + "'s sparse attention");
+  }
+
+  const fn::LayerRange range(q, *stage.weights, *stage.buffers, kRoot, first, last, 512, uint32_t(ids64.size()));
+  const auto keeps = [&](uint32_t i) { return f.all().contains("out.streams." + std::to_string(i)) || i == last - 1; };
+  const Passed got = run(q, range, in, table, chunks, W, budget, keeps);
+  const auto pin = [&](const Floats& v, size_t width) {
+    Floats r;
+    for (const int64_t p : pinned) r.insert(r.end(), v.begin() + long(size_t(p) * width), v.begin() + long(size_t(p + 1) * width));
+    return r;
+  };
+  const Floats bound = f.all().contains("bound") ? f.floats("bound") : Floats(last - first, float(ref::kStreams));
+  for (uint32_t i = first; i < last; ++i) {
+    const std::string n = std::to_string(i);
+    std::vector<int64_t> mine = sorted(got.experts.at(i)), e;
+    for (const int64_t p : pinned) e.insert(e.end(), mine.begin() + long(p * 10), mine.begin() + long((p + 1) * 10));
+    const auto want = f.ints("out.experts." + n);
+    size_t bad = 0, off = 0;
+    for (size_t p = 0; p < pinned.size(); ++p) bad += !std::equal(want.begin() + long(p * 10), want.begin() + long((p + 1) * 10), e.begin() + long(p * 10));
+    if (f.all().contains("out.groups." + n)) {
+      const auto g = f.ints("out.groups." + n);
+      for (size_t p = 0; p < pinned.size(); ++p) {
+        const auto* row = &g[p * budget];
+        const uint32_t* mine = &got.groups.at(i)[size_t(pinned[p]) * budget];
+        for (size_t j = 0; j < budget && row[j] >= 0; ++j) off += !std::binary_search(mine, mine + std::min<size_t>(budget, size_t(pinned[p] + 1) / 4), uint32_t(row[j]));
+      }
+    }
+    const std::string text = "layer " + n + " against the published code: " + std::to_string(bad) + " of " + std::to_string(pinned.size()) + " rows with another expert, " + std::to_string(off) + " key groups differ";
+    if (i < 2) check(bad == 0 && off == 0, text);
+    else std::printf("     %s\n", text.c_str());
+    if (f.all().contains("out.streams." + n)) {
+      const Floats mine2 = pin(got.streams.at(i), W), w = f.floats("out.streams." + n);
+      const double err = ref::worst(mine2, w, D);
+      check(err <= bound[i - first], "layer " + n + "'s four streams against the published code: " + sci(err) + ", bound " + sci(bound[i - first]));
+    }
+  }
+  if (last == 48) {
+    const fn::Head head(q, *stage.weights, *stage.buffers, kRoot + "hyper_connection_mixer.", "lm_head.weight", uint32_t(pinned.size()));
+    const View logits = q.alloc(pinned.size() * head.vocabulary() * 4);
+    head.encode(q, put(q, pin(got.streams.at(last - 1), W)), logits, uint32_t(pinned.size()));
+    q.sync();
+    const auto top = f.ints("out.logits.ids");
+    const Floats values = f.floats("out.logits.values");
+    const size_t k = top.size() / pinned.size();
+    double worst = 0;
+    size_t first_ones = 0;
+    for (size_t p = 0; p < pinned.size(); ++p) {
+      const float* row = logits.host<float>() + p * head.vocabulary();
+      first_ones += std::max_element(row, row + head.vocabulary()) - row == top[p * k];
+      for (size_t i = 0; i < k; ++i) worst = std::max(worst, std::fabs(double(row[top[p * k + i]]) - double(values[p * k + i])) / std::fabs(double(values[p * k])));
+    }
+    check(first_ones == pinned.size() && worst <= bound.back(), "the logits: the same first token in " + std::to_string(first_ones) + " rows, the 64 largest within " + sci(worst));
+  }
+  const Passed fresh = run(q, range, in, table, {chunks.begin(), chunks.begin() + 2}, W, budget, keeps, false);
+  const Floats a(fresh.streams.at(last - 1).begin() + long(512 * W), fresh.streams.at(last - 1).end()), b(got.streams.at(last - 1).begin() + long(512 * W), got.streams.at(last - 1).begin() + long(1024 * W));
+  check(ref::worst(a, b, D) > bound.back(), at + ", caught: the state not carried");
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  if (argc != 2 && argc != 4) return std::fprintf(stderr, "usage: %s FIXTURES [CHECKPOINT RANGE]\n", argv[0]), 2;
+  @autoreleasepool {
+    try {
+      Queue q;
+      q.open();
+      if (argc == 2) small(q, argv[1]);
+      else real(q, argv[2], argv[3]);
+    } catch (const std::exception& e) {
+      check(false, e.what());
+    }
+  }
+  std::printf("%s\n", fails ? "FAIL" : "all ok");
+  return fails ? 1 : 0;
+}

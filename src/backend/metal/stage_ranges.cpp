@@ -192,6 +192,8 @@ const StagePlan::Place& StageWeights::at(const std::string& name) const {
   return it->second;
 }
 
+bool StageWeights::has(const std::string& name) const { return plan_.tensors.contains(name); }
+
 float StageWeights::scalar(const std::string& name) const {
   const auto& p = at(name);
   if (p.tensor.dtype != "F32" || p.tensor.bytes < 4) fail(name + " is not an F32 value");
