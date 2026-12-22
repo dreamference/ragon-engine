@@ -273,6 +273,12 @@ if(NOT WIN32)  # host only: the same stage's loader, with the device's buffers r
   target_include_directories(ragon-mac-stage-load-tests PRIVATE src)
   target_link_libraries(ragon-mac-stage-load-tests PRIVATE nlohmann_json::nlohmann_json Threads::Threads)
   add_test(NAME mac_stage_load COMMAND ragon-mac-stage-load-tests)
+  # The command over it, `ragon-mac-stage`, with its switch on and off; the program itself is Metal's (metal.cmake).
+  add_executable(ragon-mac-stage-command-tests tests/mac_stage_command_tests.cpp src/advisor/mac_stage.cpp
+                 src/advisor/mac_stage_load.cpp src/advisor/mac_stage_run.cpp src/backend/metal/stage_ranges.cpp)
+  target_include_directories(ragon-mac-stage-command-tests PRIVATE src)
+  target_link_libraries(ragon-mac-stage-command-tests PRIVATE nlohmann_json::nlohmann_json Threads::Threads)
+  add_test(NAME mac_stage_command COMMAND ragon-mac-stage-command-tests)
 endif()
 
 add_executable(ragon-mini-http-tests tests/mini_http_tests.cpp src/serve/mini_http.cpp)
