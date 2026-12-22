@@ -24,7 +24,8 @@ class MetalStageBuffers : public StageBuffers {
 };
 
 // Encodes y = W x for `rows` rows of f32 (x [rows][K], y [rows][N]) with the NVFP4 matrix `prefix` of the stage, read
-// where the file put it. Weights only: a calibrated input scale is for the caller to apply to x.
+// where the file put it. Throws before it encodes when x or y is too small (check_room). Weights only: a calibrated
+// input scale is for the caller to apply to x.
 void encode_projection(Queue& q, const StageWeights& w, const MetalStageBuffers& buffers, const std::string& prefix,
                        View x, View y, uint32_t rows);
 

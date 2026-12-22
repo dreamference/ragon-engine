@@ -1,34 +1,31 @@
 // ragon-metal-stage-tests: a stage's weights through Metal (src/backend/metal/stage_buffers.mm). Without arguments, on
 // a small file: an NVFP4 matrix at every 4-byte position modulo 16, wrapped in place, gives the bits its aligned copy
 // gives through the node's kernel, and the values of a CPU reference; the same when the wrap is refused.
-// `ragon-metal-stage-tests DIR STAGE` loads a stage of Qwen3.8-Flash-Next-NVFP4 (revision
-// 6c01ac378d22f6652c9f392c87700496eca8e5dc) three times, the last after dropping its cached pages, through the
-// chain's admission and watchdog, and prints and judges what it held; on stage 0 also a pinned projection and
-// pinned rows of the n-gram table. Exit 0: all passed; 75: refused (memory, or RAGON_ADVISOR_MAC_CHAIN is not 1).
+// Then the command `ragon-mac-stage` through Metal, with its switch on and off, and a projection that does not fit its
+// destination. A Metal device, no model.
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <random>
-#include <set>
+#include <sstream>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
-#include <fcntl.h>
-#include <sys/mman.h>
 #include <unistd.h>
 
-#include "advisor/mac_stage_load.hpp"
+#include "advisor/mac_stage_run.hpp"
 #include "backend/metal/args.hpp"
 #include "backend/metal/stage_buffers.hpp"
-#include "serve/host_memory.hpp"
+#include "mac_stage_fixture.hpp"
 
 using namespace ragon::metal;
 using namespace ragon::advisor;
+namespace fixture = mac_stage_fixture;
 namespace fs = std::filesystem;
 
 namespace {
@@ -37,15 +34,6 @@ int fails = 0;
 void check(bool ok, const std::string& what) {
   std::printf("%s %s\n", ok ? "ok  " : "FAIL", what.c_str());
   if (!ok) ++fails;
-}
-
-double e2m1(uint8_t v) {
-  static const double m[] = {0, 0.5, 1, 1.5, 2, 3, 4, 6};
-  return (v & 8 ? -1 : 1) * m[v & 7];
-}
-double e4m3(uint8_t b) {
-  const int e = b >> 3 & 15, m = b & 7;
-  return e ? std::ldexp(1 + m / 8.0, e - 7) : std::ldexp(m / 8.0, -6);
 }
 
 struct RefusingBuffers : MetalStageBuffers {
@@ -79,12 +67,8 @@ void projection_in_place(Queue& q) {
     double worst = 0;
     for (uint32_t r = 0; r < rows; ++r)
       for (uint32_t n = 0; n < N; ++n) {
-        double y = 0, size = 0;
-        for (uint32_t k = 0; k < K; ++k) {
-          const uint8_t b = w[n * K / 2 + k / 2];
-          const double v = e2m1(k % 2 ? b >> 4 : b & 15) * e4m3(s[n * K / 16 + k / 16]) * global * x.host<float>()[r * K + k];
-          y += v, size += std::fabs(v);
-        }
+        double size = 0;
+        const double y = fixture::nvfp4_row(w.data(), s.data(), global, K, n, x.host<float>() + r * K, &size);
         worst = std::max(worst, std::fabs(want.host<float>()[r * N + n] - y) / size);
       }
     check(worst < 1e-6, std::to_string(rows) + " rows: the aligned copy agrees with the CPU (worst " + std::to_string(worst) + ")");
@@ -117,102 +101,69 @@ void projection_in_place(Queue& q) {
   fs::remove_all(dir);
 }
 
-// Discards the clean cached pages of the shards the stage reads, so that the next load comes from the drive.
-void drop_cache(const std::string& dir, const mac::StageFiles& files) {
-  std::set<std::string> shards;
-  for (const auto& t : files.tensors) shards.insert(t.shard);
-  for (const auto& s : shards) {
-    const int fd = ::open((dir + "/" + s).c_str(), O_RDONLY);
-    const size_t n = size_t(fs::file_size(dir + "/" + s));
-    void* p = ::mmap(nullptr, n, PROT_READ, MAP_SHARED, fd, 0);
-    if (p != MAP_FAILED) ::msync(p, n, MS_INVALIDATE), ::munmap(p, n);
-    ::close(fd);
+// x or y shorter than the matrix needs: refused before the GPU writes.
+void projection_room(Queue& q) {
+  const fixture::Dir d;
+  fixture::write(d.path, fixture::model());
+  auto own = std::make_unique<MetalStageBuffers>(q);
+  const MetalStageBuffers& b = *own;
+  const auto files = mac::read_stage_files(d.path, 0);
+  const StageWeights w(d.path.string(), plan_stage(files.tensors, uint64_t(::getpagesize()), [q.dev maxBufferLength]), std::move(own));
+  const View x = q.alloc(32 * 4), y = q.alloc(3 * 4);
+  std::fill_n(y.host<uint8_t>(), 12, uint8_t(0xAA));
+  for (const auto& [in, out] : {std::pair{x, y.at(8)}, std::pair{x.at(4), y}, std::pair{x, y.at(64)}}) {
+    bool refused = false;
+    try {
+      encode_projection(q, w, b, fixture::kExpert, in, out, 1);
+    } catch (const std::length_error&) {
+      refused = true;
+    }
+    q.sync();
+    check(refused && std::all_of(y.host<uint8_t>(), y.host<uint8_t>() + 12, [](uint8_t v) { return v == 0xAA; }),
+          "a projection that does not fit is refused, and nothing is written");
   }
 }
 
-// y = W x for layer 0, expert 0's gate_proj [640][2560] and x[k] = ((37 k) mod 101 - 50) / 64, computed in double
-// precision by NumPy from the published bytes; a row's sum of |W||x| is 12.0 at most.
-void pinned_projection(Queue& q, mac::MacStage& stage, const MetalStageBuffers& b) {
-  View x = q.alloc(2560 * 4), y = q.alloc(640 * 4);
-  for (int k = 0; k < 2560; ++k) x.host<float>()[k] = float(k * 37 % 101 - 50) / 64.0f;
-  encode_projection(q, stage.weights(), b, "model.language_model.layers.0.mlp.experts.0.gate_proj", x, y, 1);
-  q.sync();
-  const std::pair<int, double> want[] = {{0, -0.018441200256347656}, {1, -0.29947835206985474}, {2, 0.19873115420341492},
-                                         {7, -0.1475711613893509},   {8, -0.2806341052055359},  {319, 0.5489352941513062},
-                                         {638, -0.5880999565124512}, {639, -0.11233633011579514}};
-  double worst = 0, norm = 0;
-  for (const auto& [i, v] : want) worst = std::max(worst, std::fabs(y.host<float>()[i] - v));
-  for (int i = 0; i < 640; ++i) norm += double(y.host<float>()[i]) * y.host<float>()[i];
-  norm = std::sqrt(norm);
-  std::printf("projection: worst difference %.2e, norm %.9f\n", worst, norm);
-  check(worst < 2e-5 && std::fabs(norm - 7.424431457135857) < 2e-5, "the pinned projection");
-}
-
-// The first 8 packed bytes and the 10 scale bytes of rows at both ends of the first and last shards.
-void pinned_rows(TableWindows& t) {
-  const struct { uint64_t row; const char* bytes; } want[] = {
-      {0, "5c5d3b2a21e75a16717370737372756b7172"},
-      {2500011, "b7c1ea5cd6f40e316a6468666b6c686e6b69"},
-      {2500012, "34cfc9065dcaa54e6a6b6c6a6d6b656c6868"},
-      {317501524, "3eb4943a4457a9d76a6e6c6a6b686b666a6a"},
-      {320001535, "808000880808080001010101010101010101"},
-  };
-  bool same = true;
-  for (const auto& r : want) {
-    uint8_t w[80], s[10];
-    t.gather(&r.row, 1, w, s);
-    char hex[37];
-    for (int i = 0; i < 18; ++i) std::snprintf(hex + 2 * i, 3, "%02x", i < 8 ? w[i] : s[i - 8]);
-    if (std::strcmp(hex, r.bytes) != 0) same = false, std::printf("row %llu: %s\n", (unsigned long long)r.row, hex);
-  }
-  check(same && t.rows() == 320001536, "pinned rows of the n-gram table");
-}
-
-int real(Queue& q, const std::string& dir, int n) {
-  const auto memory = stage_memory_policy();
-  const mac::StageDevice device{uint64_t(ragon::serve::host_total_mb()) << 20, [q.dev recommendedMaxWorkingSetSize],
-                                [q.dev maxBufferLength], uint64_t(::getpagesize())};
-  for (const char* from : {"first", "warm", "cold"}) {  // admission comes before anything here opens a shard
-    if (std::string(from) == "cold") drop_cache(dir, mac::read_stage_files(dir, n));
-    const long before = memory.available_mb();
-    const size_t locked = Queue::wired_bytes;
-    const auto t0 = std::chrono::steady_clock::now();
-    const MetalStageBuffers* b = nullptr;
-    mac::MacStage stage(dir, n, memory, device, [&] {
-      auto own = std::make_unique<MetalStageBuffers>(q);
-      b = own.get();
-      return own;
-    });
-    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    if (n == 0) pinned_projection(q, stage, *b), pinned_rows(*stage.table());
-    const auto& plan = stage.weights().plan();
-    const long after = memory.available_mb();
-    const uint64_t held = Queue::wired_bytes - locked;
-    std::printf("%s: stage %d in %.1f s, %zu buffers, mapped %.3f GiB, copied %.3f GiB, locked %.3f GiB (refused %.3f), "
-                "GPU %.3f GiB; available %ld -> %ld MiB\n",
-                from, n, s, plan.buffers.size(), double(plan.mapped) / double(mac::kGiB), double(plan.copied) / double(mac::kGiB),
-                double(held) / double(mac::kGiB), double(Queue::wire_refused_bytes) / double(mac::kGiB),
-                double([q.dev currentAllocatedSize]) / double(mac::kGiB), before, after);
-    // The test's own vectors are locked too: under 1 MiB.
-    check(plan.copied == 0 && held >= plan.resident() && held < plan.resident() + (1 << 20), std::string(from) + ": locks its plan, once");
-    check(before - after <= long((plan.resident() + mac::kScratchCap) >> 20), std::string(from) + ": takes its weights and at most the scratch");
-    check(after >= mac::kStageReserveMb, std::string(from) + ": leaves the reserve");
-  }
-  return 0;
+// `ragon-mac-stage` with its Metal half, on a small checkpoint and a fixed memory reading: every stage with the switch
+// on, none with it off. The built program and the real checkpoint: ragon-mac-stage-command-tests.
+void command() {
+  const fixture::Dir d;
+  fixture::write(d.path, fixture::model());
+  for (const char* chain : {"1", "0"})
+    for (int stage = 0; stage < mac::kStages; ++stage) {
+      std::ostringstream out, err;
+      const int code = mac::stage_command({"--ckpt", d.path.string(), "--stage", std::to_string(stage)},
+                                          darwin_stage_memory(chain, [] { return 64000L; }), mac::metal_runner, out, err);
+      if (*chain == '0') {
+        check(code == kLowMemoryExit && out.str().empty(), "switch off: stage " + std::to_string(stage) + " is refused");
+        continue;
+      }
+      double worst = code ? 1 : 0;
+      if (!code) {
+        const auto y = nlohmann::json::parse(out.str()).at("projection").at("y").get<std::vector<double>>();
+        const std::string w = "0123456789abcdef0123456789ABCDEF", s = "\x5B\x7E\x01\x60";
+        const auto x = mac::probe_input(32);
+        for (uint32_t n = 0; n < 2; ++n) {
+          double size = 0;
+          const double want = fixture::nvfp4_row(reinterpret_cast<const uint8_t*>(w.data()), reinterpret_cast<const uint8_t*>(s.data()),
+                                                 6.6e-5f, 32, n, x.data(), &size);
+          worst = std::max(worst, y.size() == 2 ? std::fabs(y[n] - want) / size : 1);
+        }
+      }
+      check(code == 0 && worst < 1e-6, "switch on: stage " + std::to_string(stage) + "'s first projection " + err.str());
+    }
 }
 
 }  // namespace
 
-int main(int argc, char** argv) {
+int main() {
   @autoreleasepool {
     Queue q;
     q.open();
     try {
-      if (argc == 3) real(q, argv[1], std::atoi(argv[2]));
-      else projection_in_place(q);
-    } catch (const mac::StageRefused& e) {
-      std::printf("refused: %s\n", e.what());
-      return kLowMemoryExit;
+      projection_in_place(q);
+      projection_room(q);
+      command();
     } catch (const std::exception& e) {
       check(false, e.what());
     }

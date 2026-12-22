@@ -1,0 +1,55 @@
+// The command of one stage of the three-Mac advisor chain, `ragon-mac-stage` (tools/ragon_mac_stage.cpp): it admits
+// the stage, loads its own byte ranges, runs the stage's first expert projection on a fixed input, looks up n-gram rows
+// when asked, and prints one JSON line with what it computed and the most it held. It is how one Mac shows that its
+// third of the model loads and computes before the chain is joined. The GPU's half is StageRunner, so the command runs
+// in tests without one.
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <ostream>
+#include <span>
+#include <string>
+#include <vector>
+
+#include "advisor/mac_stage_load.hpp"
+
+namespace ragon::advisor::mac {
+
+class StageRunner {
+ public:
+  virtual ~StageRunner() = default;
+  virtual StageDevice device() = 0;
+  virtual std::unique_ptr<metal::StageBuffers> buffers() = 0;
+  // y = W x for one row, with the matrix `prefix` of a stage loaded into buffers() of this runner.
+  virtual void project(metal::StageWeights& w, const std::string& prefix, std::span<const float> x,
+                       std::span<float> y) = 0;
+  // Bytes locked in memory now, and bytes the system refused to lock since the start.
+  struct Locked {
+    uint64_t held = 0, refused = 0;
+  };
+  virtual Locked locked() { return {}; }
+  // The most memory this process has had resident, mapped file pages included: the kernel's own high-water mark, so
+  // memory taken and given back between two looks still counts.
+  virtual uint64_t peak_resident();
+};
+
+// The first projection of a stage: gate_proj of expert 0 in its first layer.
+std::string first_projection(int stage);
+// Its fixed input: x[k] = ((37 k) mod 101 - 50) / 64, exact in f32.
+std::vector<float> probe_input(uint32_t n);
+
+// `args` without the program's name: --ckpt DIR --stage 0|1|2 [--rows ID,...]. `open` is called only when `memory`
+// has the chain's switch on. Returns the exit code: 0; 1 when the checkpoint cannot be used or the process held more
+// than was admitted; 64 for bad arguments; kLowMemoryExit (75) when the stage is refused. The reasons go to `err`.
+// `memory` is read at admission and then by the watchdog every 100 ms, and the lowest reading is reported; macOS
+// gives it in steps of 1 % of the memory.
+int stage_command(const std::vector<std::string>& args, const StageMemoryPolicy& memory,
+                  const std::function<std::unique_ptr<StageRunner>()>& open, std::ostream& out, std::ostream& err);
+
+#ifdef __APPLE__
+std::unique_ptr<StageRunner> metal_runner();  // mac_stage_metal.mm
+#endif
+
+}  // namespace ragon::advisor::mac
