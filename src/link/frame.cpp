@@ -146,11 +146,11 @@ std::string Checker::check(const Header& h) {
   }
   const uint64_t bytes = (it == messages_.end() ? 0 : it->second.bytes) + h.bytes;
   if (bytes > max_message_bytes_) return "message above the largest allowed";
+  if (rows && h.step > UINT64_MAX - h.rows) return "ROWS past the largest position";
   if (!more) {
     if (it != messages_.end()) messages_.erase(it);
     return {};
   }
-  if (rows && h.step > UINT64_MAX - h.rows) return "ROWS past the largest position";
   messages_[h.session] = Partial{h.kind, flags, rows ? h.step + h.rows : h.step, h.rows, bytes};
   return {};
 }

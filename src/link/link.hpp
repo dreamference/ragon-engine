@@ -11,6 +11,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -80,6 +81,9 @@ struct LinkStats {
 class Link {
  public:
   explicit Link(LinkConfig cfg);  // starts the threads; throws when the listening port cannot be bound
+  using Write = std::function<int(SSL*, const void*, int)>;
+  using Decode = bool (*)(const uint8_t*, Header*);
+  Link(LinkConfig cfg, Write write, Decode decode_header = decode);
   ~Link();
   Link(const Link&) = delete;
   Link& operator=(const Link&) = delete;
@@ -87,7 +91,7 @@ class Link {
   // Queues a session message for the connection `epoch`. Blocks while the session's window at the receiver is full
   // (back-pressure), at most `wait`: kWindowFull then. kPeerLost when the connection is down or not `epoch`.
   // kOom when queueing it cannot allocate (nothing queued or charged). The link fills in epoch, seq and bytes and
-  // splits the message into fragments. An OPEN sent here keeps its number (a stage forwarding one): kProtocol, and
+  // splits the message into fragments. An OPEN sent here keeps its number (a caller supplying the number): kProtocol, and
   // nothing queued, unless the number is above every OPEN's before it on this connection.
   Code send(uint32_t epoch, Header h, std::vector<uint8_t> payload, Ms wait);
   // Numbers a conversation and queues its OPEN in one step, so OPENs are queued, written and delivered in the order of
@@ -95,10 +99,13 @@ class Link {
   // nothing was). Never blocks: a new conversation has its whole window. Once the numbers are used up the connection is
   // drained (kPeerLost) and the next one starts them again.
   Code open(uint32_t epoch, Header h, std::vector<uint8_t> payload, uint32_t* session);
+  // Reserve a return address on a separate answer link. It stays unique while that connection is alive.
+  Code reserve_mailbox(uint32_t epoch, uint32_t* session);
   // The next event, waiting at most `wait`; false on timeout or when stopped.
   bool next(Event* e, Ms wait);
   uint32_t epoch() const;
   bool wait_up(Ms wait);
+  void disconnect(uint32_t epoch);  // fail waiters on this epoch when the next hop cannot forward their requests
   LinkStats stats() const;
   void stop();
   uint16_t port() const { return port_; }  // the bound port when listening (useful with port 0)
@@ -134,6 +141,7 @@ class Link {
   // Never throws: the reason in words is best effort, the DOWN event always reaches next() (lost_).
   void drop_locked(Code code, const std::string& why);
   void drop_oom();  // an allocation failed on the I/O thread: the connection ends
+  Code number_locked(uint32_t epoch, uint32_t* session);
   Code enqueue_locked(Header h, std::vector<uint8_t> payload);  // kOom: nothing queued or charged
   bool fill_write_buffer();
   void handle_frame(const Header& h, const uint8_t* payload);
@@ -141,6 +149,8 @@ class Link {
   static void close_conn(Conn& c);
 
   LinkConfig cfg_;
+  Write write_;
+  Decode decode_header_;
   std::unique_ptr<Tls> tls_;
   int listen_fd_ = -1;
   uint16_t port_ = 0;
@@ -154,7 +164,7 @@ class Link {
   int conn_fd_ = -1;              // the current connection's socket, for stats()
   uint64_t peer_window_ = 0;
   std::map<uint32_t, OutSession> out_;
-  uint32_t last_open_ = 0;     // the highest session number given to an OPEN; open() goes on from it
+  uint32_t last_open_ = 0;     // last number issued for an OPEN or a return mailbox
   uint32_t open_epoch_ = 0;    // the connection epoch_open_ belongs to
   uint32_t epoch_open_ = 0;    // the highest number of an OPEN on that connection
   uint32_t drain_epoch_ = 0;   // a connection to end because the session numbers are used up; it takes no more messages

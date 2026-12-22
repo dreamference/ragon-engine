@@ -128,7 +128,10 @@ std::string error_text(Code code, const std::string& text) {
 
 }  // namespace
 
-Link::Link(LinkConfig cfg) : cfg_(std::move(cfg)) {
+Link::Link(LinkConfig cfg) : Link(std::move(cfg), SSL_write) {}
+
+Link::Link(LinkConfig cfg, Write write, Decode decode_header)
+    : cfg_(std::move(cfg)), write_(std::move(write)), decode_header_(decode_header) {
   if (cfg_.me.row_bytes == 0 || cfg_.fragment_bytes < cfg_.me.row_bytes) {
     throw std::invalid_argument("a fragment must hold at least one row");
   }
@@ -212,6 +215,11 @@ uint32_t Link::epoch() const {
   return epoch_;
 }
 
+void Link::disconnect(uint32_t epoch) {
+  std::lock_guard lk(mu_);
+  if (epoch && epoch_ == epoch && conn_fd_ >= 0) shutdown(conn_fd_, SHUT_RDWR);
+}
+
 bool Link::wait_up(Ms wait) {
   std::unique_lock lk(mu_);
   cv_.wait_for(lk, wait, [&] { return stopping_ || epoch_ != 0; });
@@ -292,6 +300,24 @@ Code Link::enqueue_locked(Header h, std::vector<uint8_t> payload) {
   return Code::kNone;
 }
 
+Code Link::number_locked(uint32_t epoch, uint32_t* session) {
+  *session = 0;
+  if (stopping_) return Code::kStopped;
+  if (!epoch || epoch != epoch_ || drain_epoch_ == epoch_) return Code::kPeerLost;
+  if (last_open_ == UINT32_MAX) {
+    drain_epoch_ = epoch_;
+    wake();
+    return Code::kPeerLost;
+  }
+  *session = ++last_open_;
+  return Code::kNone;
+}
+
+Code Link::reserve_mailbox(uint32_t epoch, uint32_t* session) {
+  std::lock_guard lk(mu_);
+  return number_locked(epoch, session);
+}
+
 Code Link::open(uint32_t epoch, Header h, std::vector<uint8_t> payload, uint32_t* session) {
   *session = 0;
   if (h.kind != Kind::Open) throw std::invalid_argument("open() carries an OPEN only");
@@ -301,17 +327,12 @@ Code Link::open(uint32_t epoch, Header h, std::vector<uint8_t> payload, uint32_t
   Code c = Code::kPeerLost;
   {
     std::lock_guard lk(mu_);
-    if (stopping_) return Code::kStopped;
-    if (epoch_ == 0 || epoch != epoch_ || drain_epoch_ == epoch_) return Code::kPeerLost;
-    if (last_open_ == UINT32_MAX) {
-      drain_epoch_ = epoch_;  // the I/O thread ends the connection and starts the numbers again
-    } else {
-      // Numbered and queued under one lock: no later number can be queued first.
-      h.session = *session = ++last_open_;
-      epoch_open_ = h.session;
-      open_epoch_ = epoch_;
-      c = enqueue_locked(h, std::move(payload));
-    }
+    c = number_locked(epoch, session);
+    if (c != Code::kNone) return c;
+    h.session = *session;
+    epoch_open_ = h.session;
+    open_epoch_ = epoch_;
+    c = enqueue_locked(h, std::move(payload));
   }
   wake();
   return c;
@@ -861,7 +882,7 @@ void Link::io_loop() {
         turn += size_t(n);
         while (conn_.fd >= 0 && rbuf_.size() - roff_ >= kHeaderBytes) {
           Header h;
-          if (!decode(rbuf_.data() + roff_, &h)) {
+          if (!decode_header_(rbuf_.data() + roff_, &h)) {
             drop(Code::kProtocol, "bad magic");
             break;
           }
@@ -891,7 +912,7 @@ void Link::io_loop() {
           woff_ = 0;
           if (!fill_write_buffer()) break;
         }
-        int n = SSL_write(conn_.ssl, wbuf_.data() + woff_, int(wbuf_.size() - woff_));
+        int n = write_(conn_.ssl, wbuf_.data() + woff_, int(wbuf_.size() - woff_));
         if (n > 0) {
           woff_ += size_t(n);
           turn += size_t(n);

@@ -13,6 +13,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -294,6 +295,14 @@ void test_checker() {
   // The shape of a ROWS chunk: rows, bytes and consecutive steps inside it, single-fragment chunks too.
   expect(last({frame(Kind::Rows, 0, 9, 0, 8, more), frame(Kind::Rows, 0, 9, 8, 2)}).empty(),
          "checker: a fragment that continues at 8 passes");
+  const Header sibling = frame(Kind::Open, 0, 7);
+  const Header edge = frame(Kind::Rows, 0, 9, UINT64_MAX - 1, 1);
+  const Header over = frame(Kind::Rows, 0, 9, UINT64_MAX, 1);
+  expect(last({sibling, edge}).empty(), "checker: the largest representable ROWS end is valid");
+  expect(last({sibling, over}) == "ROWS past the largest position", "checker: single ROWS end checked");
+  Header first = edge;
+  first.flags = more;
+  expect(last({sibling, first, over}) == "ROWS past the largest position", "checker: final ROWS end checked");
   for (uint64_t at : {0ull, 7ull, 9ull}) {
     expect(!last({frame(Kind::Rows, 0, 9, 0, 8, more), frame(Kind::Rows, 0, 9, at, 2)}).empty(),
            "checker: a fragment at " + std::to_string(at) + " where 8 was due is caught");
@@ -540,12 +549,16 @@ void test_three_stages() {
   OwnKey k[3] = {random_key(), random_key(), random_key()};
   std::vector<Ed25519Key> pins = {k[0].pub, k[1].pub, k[2].pub};
   Link in1(config(m, 1, true, k[1], pins)), in2(config(m, 2, true, k[2], pins)), in0(config(m, 0, true, k[0], pins));
-  Link out0(config(m, 0, false, k[0], pins, in1.port())), out1(config(m, 1, false, k[1], pins, in2.port())),
+  Link out1(config(m, 1, false, k[1], pins, in2.port())),
       out2(config(m, 2, false, k[2], pins, in0.port()));
   StageNode s1(m, 1, in1, &out1, Us(0)), s2(m, 2, in2, &out2, Us(0));
+  expect(out1.wait_up(Ms(3000)) && out2.wait_up(Ms(3000)), "three stages: downstream links ready");
+  const auto middle_epoch = out1.epoch(), return_epoch = out2.epoch();
   for (uint32_t draft : {1u, 4u}) {
+    Link out0(config(m, 0, false, k[0], pins, in1.port()));
     FrontConfig fc;
     fc.chunk_rows = 8;
+    fc.chunk_deadline = Ms(3000);
     fc.draft = draft;
     Front front(m, out0, in0, fc);
     for (Link* l : {&in0, &in1, &in2, &out0, &out1, &out2}) l->wait_up(Ms(3000));
@@ -554,7 +567,20 @@ void test_three_stages() {
     Result r = front.generate(prompt, 50);
     expect(r.code == Code::kNone && r.tokens == ref, "three stages (ring 0->1->2->0, draft " + std::to_string(draft) +
                                                          "): tokens equal one process alone (" + r.why + ")");
+    expect(out1.epoch() == middle_epoch && out2.epoch() == return_epoch,
+           "three stages: first conversation on the new upstream dialer keeps both downstream epochs");
   }
+
+  out1.stop();
+  Link out0(config(m, 0, false, k[0], pins, in1.port()));
+  FrontConfig fc;
+  fc.chunk_deadline = Ms(3000);
+  Front front(m, out0, in0, fc);
+  expect(out0.wait_up(Ms(3000)) && in0.epoch() == return_epoch, "three stages: front connected before refusal");
+  auto failure = front.generate({7}, 1);
+  expect(failure.code == Code::kPeerLost && failure.why != "no answer within the deadline" &&
+             failure.why != "the pair is not connected",
+         "three stages: a failed downstream admission reaches the front");
 }
 
 // One conversation runs while the proxy breaks the encrypted stream; it must end with a prefix of the right
@@ -898,6 +924,83 @@ Header open_header(uint32_t session) {
   return h;
 }
 
+void test_rows_end_epoch() {
+  // A local decoder moves the fixture's origin to the arithmetic boundary. Both peers send ordinary small chunks.
+  auto near_end = [](const uint8_t* bytes, Header* h) {
+    if (!decode(bytes, h)) return false;
+    if (h->kind == Kind::Rows && h->session == 2) h->step += UINT64_MAX - 1;
+    return true;
+  };
+  Model m;
+  m.row_bytes = 4096;
+  OwnKey k0 = random_key(), k1 = random_key();
+  auto c1 = config(m, 1, true, k1, {k0.pub});
+  c1.fragment_bytes = m.row_bytes;
+  Link receiver(c1, SSL_write, near_end);
+  for (uint32_t count : {1u, 2u}) {
+    auto c0 = config(m, 0, false, k0, {k1.pub}, receiver.port());
+    c0.fragment_bytes = m.row_bytes;
+    Link sender(c0);
+    expect(sender.wait_up(Ms(3000)), "ROWS end: connected");
+    auto epoch = sender.epoch();
+    Event e;
+    for (uint32_t id : {1u, 2u}) {
+      expect(sender.send(epoch, open_header(id), {}, Ms(100)) == Code::kNone &&
+                 SmallPair::message(receiver, &e, Ms(2000)) && e.epoch == epoch && e.msg.h.session == id,
+             "ROWS end: both conversations admitted to the stage");
+    }
+    Header rows;
+    rows.kind = Kind::Rows;
+    rows.session = 2;
+    rows.step = 2 - count;
+    rows.rows = count;
+    expect(sender.send(epoch, rows, std::vector<uint8_t>(size_t(count) * m.row_bytes), Ms(100)) == Code::kNone,
+           "ROWS end: chunk queued");
+    bool down = receiver.next(&e, Ms(2000)) && e.type == Event::Type::kDown && e.epoch == epoch &&
+                e.code == Code::kProtocol && e.why.find("largest position") != std::string::npos;
+    expect(down, "ROWS end: first event is the epoch protocol error (" + std::to_string(count) + " fragments)");
+  }
+}
+
+void test_standin_positions() {
+  SmallPair pair;
+  StageNode stage(pair.m, 1, *pair.l1, nullptr, Us(0));
+  const uint32_t epoch = pair.l0->epoch();
+  for (uint32_t id : {1u, 2u, 3u}) {
+    expect(pair.l0->send(epoch, open_header(id), {}, Ms(100)) == Code::kNone, "positions: session opened");
+  }
+  auto rows = [&](uint32_t id, uint64_t step, uint32_t n, uint32_t flags, Kind answer) {
+    Header h;
+    h.kind = Kind::Rows;
+    h.session = id;
+    h.step = step;
+    h.rows = n;
+    h.flags = flags;
+    Event e;
+    const auto rc = pair.l0->send(epoch, h, std::vector<uint8_t>(size_t(n) * pair.m.row_bytes), Ms(500));
+    if (rc != Code::kNone || !SmallPair::message(*pair.l0, &e, Ms(2000))) return false;
+    if (e.msg.h.session != id || e.msg.h.kind != answer || e.epoch != epoch) return false;
+    if (answer != Kind::Error) return true;
+    uint32_t code = 0;
+    if (e.msg.payload.size() != sizeof(code)) return false;
+    std::memcpy(&code, e.msg.payload.data(), sizeof(code));
+    return code == uint32_t(Code::kProtocol);
+  };
+  expect(rows(1, 0, 1, 0, Kind::Ack) && rows(2, 0, 1, 0, Kind::Ack), "positions: both sessions processed one row");
+  expect(rows(1, 2, 1, 0, Kind::Error) && stage.rows_done() == 2, "positions: skipped row rejected before compute");
+  expect(rows(2, 1, 3, flag::kDraft, Kind::Ack) && rows(2, 2, 1, 0, Kind::Ack),
+         "positions: sibling rolls back two draft rows on the same connection");
+  expect(rows(3, 0, 3, flag::kDraft, Kind::Ack) && rows(3, 0, 1, 0, Kind::Error),
+         "positions: at least the first draft row must survive");
+  expect(rows(2, 3, 1, 0, Kind::Ack), "positions: sibling continues at its committed end");
+  Header resume = open_header(4);
+  resume.flags = flag::kResume;
+  resume.step = 6;
+  expect(pair.l0->send(epoch, resume, {}, Ms(100)) == Code::kNone &&
+             rows(4, 3, 1, 0, Kind::Ack) && rows(4, 4, 1, 0, Kind::Ack) && rows(4, 3, 1, 0, Kind::Error),
+         "positions: RESUME may shorten its prefix only on the first chunk");
+}
+
 // Taking a message allocates nothing: the credit it returns is kept in the session's entry, made when its first frame
 // arrived, so a stage whose heap is exhausted still takes its messages and the sender's window still opens.
 void test_next_no_alloc() {
@@ -1050,8 +1153,6 @@ class RawPeer {
     a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (listening) {
-      int small = 8 << 10;  // the other end's writer stops soon after this end stops reading
-      setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &small, sizeof(small));
       bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof(a));
       listen(fd, 1);
       socklen_t len = sizeof(a);
@@ -1104,13 +1205,14 @@ class RawPeer {
     p->resize(h->bytes);
     return read(p->data(), p->size());
   }
-  // Takes at most n bytes off the connection and keeps them for get().
-  bool step(size_t n) {
-    const size_t have = held_.size();
-    held_.resize(have + n);
-    const int r = SSL_read(ssl_, held_.data() + have, int(n));
-    held_.resize(have + size_t(std::max(r, 0)));
-    return r > 0;
+  bool read(uint8_t* p, size_t n) {
+    while (n) {
+      int got = SSL_read(ssl_, p, int(n));
+      if (got <= 0) return false;
+      p += got;
+      n -= size_t(got);
+    }
+    return true;
   }
   uint32_t epoch = 0;
 
@@ -1119,14 +1221,6 @@ class RawPeer {
     timeval tv{3, 0};
     setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(fd_, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-  }
-  bool read(uint8_t* p, size_t n) {
-    while (held_.size() < n) {
-      if (!step(n - held_.size())) return false;
-    }
-    std::copy_n(held_.begin(), n, p);
-    held_.erase(held_.begin(), held_.begin() + long(n));
-    return true;
   }
   std::vector<uint8_t> hello() const {
     std::string j = "{\"build\":\"" + cfg_.me.build + "\",\"manifest\":\"" + cfg_.me.manifest +
@@ -1143,12 +1237,11 @@ class RawPeer {
   SSL* ssl_ = nullptr;
   uint32_t seq_ = 0;
   bool up_ = false;
-  std::vector<uint8_t> held_;  // read and not yet handed out
 };
 
 // OPENs cross in the order of their numbers although the writer prefers the message with the fewest bytes left: a
 // one-fragment OPEN queued behind one of ten fragments starts after the last byte of the long one, also while that
-// one's last fragment is half written, and a decode row of an open conversation still passes between its fragments.
+// one's last fragment is partly written, and a decode row of an open conversation still passes between its fragments.
 void test_open_order() {
   for (uint32_t flags : {0u, uint32_t(flag::kResume)}) {
     const std::string name = flags ? "open order, RESUME: " : "open order, fresh: ";
@@ -1163,7 +1256,42 @@ void test_open_order() {
     }
     RawPeer p(c1, true);
     c0.port = p.port();
-    Link l0(c0);
+    std::mutex mu;
+    std::condition_variable cv;
+    unsigned paused = 0, released = 0;
+    auto pause = [&](unsigned point) {
+      std::unique_lock lock(mu);
+      paused = point;
+      cv.notify_all();
+      cv.wait(lock, [&] { return released >= point; });
+    };
+    auto reached = [&](unsigned point) {
+      std::unique_lock lock(mu);
+      return cv.wait_for(lock, Ms(3000), [&] { return paused == point; });
+    };
+    auto resume = [&](unsigned point) {
+      std::lock_guard lock(mu);
+      released = point;
+      cv.notify_all();
+    };
+    bool first = true;
+    Link l0(c0, [&](SSL* ssl, const void* bytes, int size) {
+      Header frame;
+      if (size >= int(kHeaderBytes) && decode(static_cast<const uint8_t*>(bytes), &frame) &&
+          frame.kind == Kind::Open && frame.session == 2) {
+        if (first) {
+          first = false;
+          pause(1);
+        }
+        if (!(frame.flags & flag::kMore)) {
+          // Deliver the header and exactly one payload byte. Hold the remainder until the peer reads that byte.
+          int n = SSL_write(ssl, bytes, int(kHeaderBytes + 1));
+          if (n > 0) pause(2);
+          return n;
+        }
+      }
+      return SSL_write(ssl, bytes, size);
+    });
     if (!p.take() || !l0.wait_up(Ms(3000))) {
       expect(false, name + "the connection comes up");
       return;
@@ -1174,50 +1302,48 @@ void test_open_order() {
     l0.send(e, open_header(1), {}, Ms(100));  // the sibling
     bool sibling = false, ping = false;
     while (!(sibling && ping) && p.get(&h, &pl)) (h.kind == Kind::Open ? sibling : ping) = true;
-    const uint64_t base = l0.stats().frames_sent;
     Header big = open_header(2), small = open_header(3);
     big.flags = small.flags = flags;
     expect(l0.send(e, big, std::vector<uint8_t>(10u * (64u << 10), 2), Ms(100)) == Code::kNone &&
-               l0.send(e, small, std::vector<uint8_t>(100, 3), Ms(100)) == Code::kNone,
-           name + "two OPENs are queued");
-    struct Seen {
-      Kind kind;
-      uint32_t session;
-      bool more;
-    };
-    std::vector<Seen> wire;
-    auto take = [&] {
-      if (!p.get(&h, &pl)) return false;
-      wire.push_back({h.kind, h.session, (h.flags & flag::kMore) != 0});
-      return true;
-    };
-    take();
-    take();
+               reached(1), name + "the first fragment is at the writer");
+    expect(l0.send(e, small, std::vector<uint8_t>(100, 3), Ms(100)) == Code::kNone,
+           name + "the later OPEN is queued");
     Header row;
     row.kind = Kind::Rows;
     row.session = 1;
     row.rows = 1;
     row.flags = flag::kFinal;
     l0.send(e, row, std::vector<uint8_t>(m.row_bytes), Ms(100));
-    // Read in small steps until the writer has taken the long OPEN's last fragment (ten and the row), then stop: it
-    // stays half written, or the next frame, the short OPEN, would be taken at once.
-    while (l0.stats().frames_sent < base + 11 && p.step(4096)) std::this_thread::sleep_for(Ms(1));
-    std::this_thread::sleep_for(Ms(150));
-#ifdef __linux__  // elsewhere the kernel takes whole fragments past the writer
-    expect(l0.stats().frames_sent == base + 11, name + "the long OPEN's last fragment is written in parts");
-#endif
-    while (wire.size() < 12 && take()) {
+    resume(1);
+    unsigned fragments = 0;
+    bool row_seen = false, final_seen = false, small_seen = false, small_after_end = false;
+    for (unsigned i = 0; i < 12; ++i) {
+      uint8_t head[kHeaderBytes];
+      if (!p.read(head, sizeof(head)) || !decode(head, &h)) break;
+      if (h.bytes > c0.fragment_bytes) break;
+      pl.resize(h.bytes);
+      if (h.kind == Kind::Open && h.session == 2) {
+        ++fragments;
+        if (!(h.flags & flag::kMore)) {
+          bool prefix = !pl.empty() && p.read(pl.data(), 1) && pl.front() == 2;
+          expect(prefix && reached(2) && !small_seen && fragments == 10,
+                 name + "peer received the final header and one byte while the writer holds its suffix");
+          resume(2);
+          if (!prefix || !p.read(pl.data() + 1, pl.size() - 1)) break;
+          final_seen = std::all_of(pl.begin(), pl.end(), [](uint8_t v) { return v == 2; });
+          continue;
+        }
+      }
+      if (!p.read(pl.data(), pl.size())) break;
+      if (h.kind == Kind::Rows && h.session == 1) row_seen = fragments > 0 && !final_seen;
+      if (h.kind == Kind::Open && h.session == 3) {
+        small_seen = true;
+        small_after_end = final_seen && i == 11;
+      }
     }
-    size_t row_at = 99, small_at = 99, big_end = 99;
-    std::string order;
-    for (size_t i = 0; i < wire.size(); ++i) {
-      order += " " + std::string(kind_name(wire[i].kind)) + std::to_string(wire[i].session) + (wire[i].more ? "+" : "");
-      if (wire[i].kind == Kind::Rows) row_at = i;
-      if (wire[i].session == 3) small_at = i;
-      if (wire[i].session == 2 && !wire[i].more) big_end = i;
-    }
-    expect(big_end != 99 && small_at == big_end + 1, name + "OPEN 3 starts right after OPEN 2's last fragment:" + order);
-    expect(row_at < big_end, name + "the open conversation's row passes between OPEN 2's fragments:" + order);
+    resume(2);
+    expect(final_seen && small_after_end, name + "the later OPEN follows the complete final payload");
+    expect(row_seen, name + "the sibling row crosses between OPEN fragments");
     expect(l0.epoch() == e, name + "the connection stays");
   }
 }
@@ -1393,6 +1519,8 @@ int main(int argc, char** argv) {
       {"two_stages", test_two_stages},
       {"drafts", test_drafts},
       {"three_stages", test_three_stages},
+      {"standin_positions", test_standin_positions},
+      {"rows_end_epoch", test_rows_end_epoch},
       {"not_connected", test_not_connected},
       {"faults", test_faults},
       {"ping_pong", test_ping_pong},
