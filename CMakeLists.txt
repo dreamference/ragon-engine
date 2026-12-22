@@ -532,6 +532,9 @@ if(TARGET ragon-serve)
            ${Python3_EXECUTABLE} -m pytest -q ${CMAKE_CURRENT_SOURCE_DIR}/tests/server/tiny_chat.py)
   set_tests_properties(tiny_chat PROPERTIES LABELS validate TIMEOUT 90)
   add_dependencies(validate ragon-serve)
+  add_test(NAME tiny_kv_pool COMMAND ${CMAKE_COMMAND} -E env RAGON_SERVE_BIN=$<TARGET_FILE:ragon-serve>
+           ${Python3_EXECUTABLE} -m pytest -q ${CMAKE_CURRENT_SOURCE_DIR}/tests/server/tiny_kv_pool.py)
+  set_tests_properties(tiny_kv_pool PROPERTIES LABELS validate TIMEOUT 90)
 endif()
 else()
   # A warning, not a note: on a GPU box this means nvcc is not on PATH and no engine binary is built.

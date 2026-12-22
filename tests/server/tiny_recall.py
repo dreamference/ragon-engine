@@ -1,0 +1,184 @@
+"""Generate a small target whose greedy answer is known and is read from the cached prompt.
+
+A prompt holds records such as "<A:B>", one token each, scattered through filler. The answer walks them from A: the
+attention layer of the target looks up the record whose key is the last symbol and writes that record's value, so every
+answer token needs a key and a value from the page of the KV cache that holds its record.
+
+Of two records for one key the target takes the one that does not lead back to the symbol it came from. Only the state
+of a Gated DeltaNet layer knows that symbol, so one step missing from the recurrent state turns the walk around. `walk`
+gives the text in both cases.
+"""
+
+import json
+import math
+import random
+import struct
+from pathlib import Path
+
+SYMBOLS = "ABCDEFGHIJKLMNOP"
+END = "."  # a record's value that ends the answer
+SPECIAL = ["<|im_start|>", "<|im_end|>", "<think>", "</think>", "<|image_pad|>", "<|endoftext|>"]
+EOS = 257
+RECORDS = [f"<{key}:{value}>" for key in SYMBOLS for value in SYMBOLS + END]
+VOCAB = 640
+HIDDEN, INTERMEDIATE = 1024, 1024  # the RMSNorm kernels take widths divisible by 1024
+HEAD_DIM, QUERY_HEADS = 256, 6  # the attention kernel groups six query heads per key/value head
+LINEAR_HEADS, LINEAR_DIM = 48, 128  # the kernel of the DeltaNet gates takes 48 heads
+# Where the residual stream keeps the symbol to look up, a record's key and value, the answer, and the mark of a symbol.
+QUERY, KEY, VALUE, ANSWER, WRITTEN = 0, 16, 32, 64, 97
+MATCH = 128  # the head dimension the lookup compares; past the rotary ones, so position does not matter
+ONE, MINUS_ONE = 0x38, 0xB8  # in FP8 E4M3
+
+
+def prompt(records, length: int, seed: int, before: str = "") -> str:
+    """The records in a random order, spread evenly over `length` tokens of filler. `before`: see walk."""
+    rng = random.Random(seed)
+    records = list(records)
+    rng.shuffle(records)
+    text, step = [], length // len(records)
+    for key, value in records:
+        text.append(f"<{key}:{value}>" + "".join(rng.choices("abcdefgh ", k=step - 1)))
+    return "".join(text) + before + "\n"
+
+
+def walk(records, tokens: int, before: str = "") -> str:
+    """The answer: at most `tokens` symbols from A on, as if the walk had come to A from the symbol `before`."""
+    path = [before, SYMBOLS[0]]
+    while len(path) < tokens + 2:
+        choices = [value for key, value in records if key == path[-1]]
+        if len(choices) > 1:
+            choices.remove(path[-2])
+        choice, = choices
+        if choice == END:
+            break
+        path.append(choice)
+    return "".join(path[2:])
+
+
+def cycle(seed: int) -> list:
+    """Records that lead through all the symbols and back to A."""
+    order = list(SYMBOLS[1:])
+    random.Random(seed).shuffle(order)
+    order = [SYMBOLS[0], *order]
+    return list(zip(order, order[1:] + order[:1]))
+
+
+class Tensors:
+    def __init__(self):
+        self.header, self.data = {}, bytearray()
+
+    def add(self, name, dtype, shape, contents):
+        start = len(self.data)
+        self.data += contents
+        self.header[name] = {"dtype": dtype, "shape": shape, "data_offsets": [start, len(self.data)]}
+
+    def bf16(self, name, shape, values=None):
+        """Zeros, but for `values`: flat index to value."""
+        contents = bytearray(2 * math.prod(shape))
+        for index, value in (values or {}).items():
+            contents[2 * index:2 * index + 2] = struct.pack("<f", value)[2:]
+        self.add(name, "BF16", shape, contents)
+
+    def fp8(self, name, shape, scale, codes):
+        """An FP8 projection, its codes times `scale`: a dict of flat index to code (else zero), or all the bytes."""
+        if isinstance(codes, dict):
+            sparse, codes = codes, bytearray(math.prod(shape))
+            for index, code in sparse.items():
+                codes[index] = code
+        self.add(name + ".weight", "F8_E4M3", shape, codes)
+        self.add(name + ".weight_scale", "F32", [1], struct.pack("<f", scale))
+        self.add(name + ".input_scale", "F32", [1], struct.pack("<f", 1.0))
+
+    def write(self, directory: Path):
+        encoded = json.dumps(self.header).encode()
+        encoded += b" " * (-len(encoded) % 8)
+        with (directory / "model.safetensors").open("wb") as stream:
+            stream.write(struct.pack("<Q", len(encoded)))
+            stream.write(encoded)
+            stream.write(self.data)
+
+
+def write_tokenizer(directory: Path) -> None:
+    # GPT-2's byte alphabet without merges: a byte is its own token, so ord() is a symbol's id.
+    direct = set(range(33, 127)) | set(range(161, 173)) | set(range(174, 256))
+    remap = {byte: 256 + i for i, byte in enumerate(sorted(set(range(256)) - direct))}
+    added = [(token, True) for token in SPECIAL] + [(token, False) for token in RECORDS]
+    (directory / "tokenizer.json").write_text(json.dumps({
+        "model": {"type": "BPE", "vocab": {chr(remap.get(byte, byte)): byte for byte in range(256)}, "merges": []},
+        "added_tokens": [{"id": 256 + i, "content": token, "special": special}
+                         for i, (token, special) in enumerate(added)],
+        "pre_tokenizer": {"type": "Split", "pattern": {"Regex": "(?s).+"}},
+    }))
+
+
+def write_config(directory: Path, max_context: int, vocab: int, eos: int, layers: list) -> None:
+    (directory / "config.json").write_text(json.dumps({
+        "hidden_size": HIDDEN, "intermediate_size": INTERMEDIATE, "num_hidden_layers": len(layers), "vocab_size": vocab,
+        "num_attention_heads": QUERY_HEADS, "num_key_value_heads": 1, "head_dim": HEAD_DIM,
+        "rope_parameters": {"rope_theta": 10000.0, "partial_rotary_factor": 0.25},
+        "linear_num_key_heads": LINEAR_HEADS, "linear_num_value_heads": LINEAR_HEADS, "linear_key_head_dim": LINEAR_DIM,
+        "linear_value_head_dim": LINEAR_DIM, "linear_conv_kernel_dim": 4,
+        "layer_types": layers, "eos_token_id": eos,
+        "max_position_embeddings": max_context,
+    }))
+
+
+def add_block(t: Tensors, layer: str) -> None:
+    """A layer's norms, which only normalize, and an MLP that adds nothing."""
+    for name in ("input_layernorm", "post_attention_layernorm"):
+        t.bf16(layer + name + ".weight", [HIDDEN])
+    for name, rows, cols in (("gate_proj", INTERMEDIATE, HIDDEN), ("up_proj", INTERMEDIATE, HIDDEN),
+                             ("down_proj", HIDDEN, INTERMEDIATE)):
+        t.bf16(layer + "mlp." + name + ".weight", [rows, cols])
+
+
+def write_target(directory: Path, max_context: int) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    write_tokenizer(directory)
+    write_config(directory, max_context, VOCAB, EOS, ["linear_attention", "full_attention"])
+    t = Tensors()
+    answers = [ord(symbol) for symbol in SYMBOLS] + [EOS]
+
+    embedding = {}
+    for token, i in [*((token, i) for i, token in enumerate(answers[:-1])), (ord("\n"), 0)]:  # "\n" stands for A
+        embedding[token * HIDDEN + QUERY + i] = embedding[token * HIDDEN + WRITTEN] = 1.0
+    for i in range(len(RECORDS)):
+        key, value = divmod(i, len(answers))
+        row = (256 + len(SPECIAL) + i) * HIDDEN
+        embedding[row + KEY + key] = embedding[row + VALUE + value] = 1.0
+    t.bf16("model.embed_tokens.weight", [VOCAB, HIDDEN], embedding)
+    t.bf16("model.norm.weight", [HIDDEN])
+    t.bf16("lm_head.weight", [VOCAB, HIDDEN], {token * HIDDEN + ANSWER + i: 1.0 for i, token in enumerate(answers)})
+    for layer in ("model.layers.0.", "model.layers.1."):
+        add_block(t, layer)
+
+    # Where the walk came from, in the first DeltaNet head. Every symbol has the same key and query, so its value takes
+    # nine tenths of the state from the ones before it. The output gate is shut for the last symbol itself.
+    linear, width = "model.layers.0.linear_attn.", LINEAR_HEADS * LINEAR_DIM
+    query, key, value = 0, width, 2 * width
+    t.fp8(linear + "in_proj_qkv", [3 * width, HIDDEN], 1.0,
+          {query * HIDDEN + WRITTEN: ONE, key * HIDDEN + WRITTEN: ONE}
+          | {(value + i) * HIDDEN + QUERY + i: ONE for i in range(16)})
+    t.fp8(linear + "in_proj_z", [width, HIDDEN], 1.0,
+          {i * HIDDEN + WRITTEN: ONE for i in range(16)} | {i * HIDDEN + QUERY + i: MINUS_ONE for i in range(16)})
+    # About 0.4 off the answer that leads back, of the 0.5 that each of two records adds.
+    t.fp8(linear + "out_proj", [HIDDEN, width], 1 / 64, {(ANSWER + i) * width + i: MINUS_ONE for i in range(16)})
+    t.bf16(linear + "in_proj_a.weight", [LINEAR_HEADS, HIDDEN])
+    t.bf16(linear + "in_proj_b.weight", [LINEAR_HEADS, HIDDEN], {WRITTEN: 0.1})
+    t.bf16(linear + "conv1d.weight", [3 * width, 1, 4], {4 * row + 3: 1.0 for row in range(3 * width)})
+    t.bf16(linear + "A_log", [LINEAR_HEADS], dict.fromkeys(range(LINEAR_HEADS), -20.0))  # no decay
+    t.bf16(linear + "dt_bias", [LINEAR_HEADS])
+    t.bf16(linear + "norm.weight", [LINEAR_DIM], dict.fromkeys(range(LINEAR_DIM), 1.0))
+
+    # The lookup, the same in all six heads. A match scores 16 after the norms, anything else 0.
+    attention, width = "model.layers.1.self_attn.", QUERY_HEADS * HEAD_DIM
+    t.bf16(attention + "q_norm.weight", [HEAD_DIM])
+    t.bf16(attention + "k_norm.weight", [HEAD_DIM])
+    t.fp8(attention + "q_proj", [2 * width, HIDDEN], 1.0,  # each head's query, then its gate (zero: a half)
+          {(head * 2 * HEAD_DIM + MATCH + i) * HIDDEN + QUERY + i: ONE
+           for head in range(QUERY_HEADS) for i in range(16)})
+    t.fp8(attention + "k_proj", [HEAD_DIM, HIDDEN], 1.0, {(MATCH + i) * HIDDEN + KEY + i: ONE for i in range(16)})
+    t.fp8(attention + "v_proj", [HEAD_DIM, HIDDEN], 1.0, {i * HIDDEN + VALUE + i: ONE for i in range(17)})
+    t.fp8(attention + "o_proj", [HIDDEN, width], 1 / 64,
+          {(ANSWER + i) * width + head * HEAD_DIM + i: ONE for head in range(QUERY_HEADS) for i in range(17)})
+    t.write(directory)
