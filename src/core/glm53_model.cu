@@ -38,8 +38,8 @@ void* Glm53Model::alloc(size_t bytes) {
   return p;
 }
 
-Glm53Model::Glm53Model(const Glm53Weights& w, int max_chunk, int max_context, k::Projection most)
-    : w_(w), max_chunk_(max_chunk), max_context_(max_context), most_(most) {
+Glm53Model::Glm53Model(const Glm53Weights& w, int max_chunk, int max_context)
+    : w_(w), max_chunk_(max_chunk), max_context_(max_context) {
   const Glm53Config& c = w.config();
   const size_t M = max_chunk, D = c.hidden;
   const size_t kda_w = size_t(c.kda_heads) * c.kda_head_dim;  // 8192
@@ -163,17 +163,17 @@ void Glm53Model::kda(const Glm53Layer& L, int kda_i, const gpu::bf16* x, int M, 
   const Glm53Kda& W = L.kda;
   gpu::bf16 *q = proj_, *kk = q + size_t(M) * C, *v = kk + size_t(M) * C, *f = v + size_t(M) * C,
             *gate = f + size_t(M) * C, *fa = gate + size_t(M) * C, *ga = fa + size_t(M) * Kd, *b = ga + size_t(M) * Kd;
-  k::project(most_, x, M, W.q, C, D, q, s);
-  k::project(most_, x, M, W.k, C, D, kk, s);
-  k::project(most_, x, M, W.v, C, D, v, s);
-  k::project(most_, x, M, W.f_a, Kd, D, fa, s);
-  k::project(most_, fa, M, W.f_b, C, Kd, f, s);
-  k::project(most_, x, M, W.g_a, Kd, D, ga, s);
-  k::project(most_, ga, M, W.g_b, C, Kd, gate, s);
-  k::project(most_, x, M, W.b, H, D, b, s);
+  k::project(x, M, W.q, C, D, q, s);
+  k::project(x, M, W.k, C, D, kk, s);
+  k::project(x, M, W.v, C, D, v, s);
+  k::project(x, M, W.f_a, Kd, D, fa, s);
+  k::project(fa, M, W.f_b, C, Kd, f, s);
+  k::project(x, M, W.g_a, Kd, D, ga, s);
+  k::project(ga, M, W.g_b, C, Kd, gate, s);
+  k::project(x, M, W.b, H, D, b, s);
   k::kda_core(q, kk, v, f, b, gate, W.q_conv, W.k_conv, W.v_conv, W.dt_bias, W.A_log, W.o_norm,
               ses.kda_state[kda_i], ses.kda_conv[kda_i], M, H, o_, s, trace_);
-  k::project(most_, o_, M, W.o, D, C, y_, s);
+  k::project(o_, M, W.o, D, C, y_, s);
 }
 
 void Glm53Model::dsa(const Glm53Layer& L, int dsa_i, const gpu::bf16* x, int M, Glm53Session& ses, gpu::Stream s) {
@@ -182,25 +182,25 @@ void Glm53Model::dsa(const Glm53Layer& L, int dsa_i, const gpu::bf16* x, int M, 
   const Glm53Dsa& W = L.dsa;
   const int D = c.hidden, Rq = c.q_lora_rank, H = c.heads, IH = c.index_heads, Id = c.index_head_dim;
   const k::DsaCache& cache = ses.dsa[dsa_i];
-  k::project(most_, x, M, W.q_a, Rq, D, qa_, s);
+  k::project(x, M, W.q_a, Rq, D, qa_, s);
   k::rmsnorm(qa_, W.q_a_norm, M, Rq, c.eps, qr_, s);
-  k::project(most_, qr_, M, W.q_b, H * c.qk_nope_dim, Rq, proj_, s);
-  k::project(most_, x, M, W.kv_a, c.kv_lora_rank, D, kv_, s);
-  k::project(most_, x, M, W.wk, Id, D, ik_, s);
-  k::project(most_, x, M, W.compress_gate, Id, D, ig_, s);
+  k::project(qr_, M, W.q_b, H * c.qk_nope_dim, Rq, proj_, s);
+  k::project(x, M, W.kv_a, c.kv_lora_rank, D, kv_, s);
+  k::project(x, M, W.wk, Id, D, ik_, s);
+  k::project(x, M, W.compress_gate, Id, D, ig_, s);
   k::dsa_append(cache, ses.pos, M, kv_, W.kv_a_norm, ik_, W.k_norm_w, W.k_norm_b, ig_, W.ape, s);
-  k::project(most_, qr_, M, W.wq_b, IH * Id, Rq, qi_, s);
-  k::project(most_, x, M, W.weights_proj, IH, D, wi_, s);
+  k::project(qr_, M, W.wq_b, IH * Id, Rq, qi_, s);
+  k::project(x, M, W.weights_proj, IH, D, wi_, s);
   k::dsa_select(cache, ses.pos, M, qi_, wi_, IH, select_scratch_, sel_, s);
   k::dsa_attend(proj_, cache, sel_, W.kv_b, M, H, attend_scratch_, o_, s, trace_);
-  k::project(most_, o_, M, W.o, D, H * c.v_head_dim, y_, s);
+  k::project(o_, M, W.o, D, H * c.v_head_dim, y_, s);
 }
 
 void Glm53Model::mlp(const Glm53Layer& L, const gpu::bf16* x, int M, gpu::Stream s) {
   const k::MoeScratch t = k::moe_scratch(moe_scratch_, max_chunk_);
   if (L.mlp == Glm53Mlp::kMoe) {
     const Glm53Experts& e = L.moe;
-    k::moe_forward(x, M, {expert_set(e.routed), e.gate, e.bias, e.shared_gu, e.shared_down}, t, m_, s, most_);
+    k::moe_forward(x, M, {expert_set(e.routed), e.gate, e.bias, e.shared_gu, e.shared_down}, t, m_, s);
     moe_rows_ = M;
     return;
   }

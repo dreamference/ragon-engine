@@ -449,7 +449,9 @@ foreach(k ${GLM53_KINDS})
   set_tests_properties(glm53_${k} PROPERTIES FIXTURES_REQUIRED glm53_fixtures)
 endforeach()
 # The blocked BF16 projection for prompt chunks: its bits are the row kernel's, so it needs the same flag
-# (glm53_linear and glm53_linear_launches_* test the choice between the two). The bench compares both kernels' bits; without --check, their times.
+# (glm53_linear and
+# glm53_linear_launches_* test the choice between the two). The bench compares both kernels' bits; without --check,
+# their times.
 target_sources(ragon_core PRIVATE src/core/glm53/linear_blocked.cu)
 set_source_files_properties(src/core/glm53/linear_blocked.cu PROPERTIES COMPILE_OPTIONS -fmad=false)
 add_executable(glm53-linear-bench bench/glm53_linear/bench.cu)
@@ -478,6 +480,9 @@ if(TARGET ragon_pair)
     target_sources(ragon-glm53-pair PRIVATE tools/glm53_pair_memory_host.cpp src/serve/host_memory.cpp)
   endif()
   target_link_libraries(ragon-glm53-pair PRIVATE ragon_pair ragon_core ragon_tokenizer)
+  add_test(NAME glm53_pair_unknown_option COMMAND ragon-glm53-pair --linear reference)
+  set_tests_properties(glm53_pair_unknown_option PROPERTIES PASS_REGULAR_EXPRESSION "unknown option --linear")
+  add_dependencies(check ragon-glm53-pair)
   # Context reuse on the real kernels: resumed against uncached on the synthetic checkpoint (needs it; not a ctest).
   add_executable(ragon-glm53-reuse-check tests/glm53_reuse_check.cu src/advisor/glm53_stage.cu)
   target_link_libraries(ragon-glm53-reuse-check PRIVATE ragon_pair ragon_core)

@@ -20,14 +20,6 @@
 #define GLM53_BLOCKED_UNROLL
 #endif
 
-namespace ragon::kernels::glm53 {
-
-// The widest-reaching kernel a model lets its layers' projections use. Each model holds its own (Glm53Model) and hands
-// it to every call: two models in one process never change each other's kernel.
-enum class Projection { kRow, kBlocked };
-
-}  // namespace ragon::kernels::glm53
-
 namespace ragon::kernels::glm53::blocked {
 
 constexpr int kLanes = 32;

@@ -10,7 +10,6 @@
 #include <vector>
 
 #include "advisor/pair.hpp"
-#include "core/glm53/linear_blocked.hpp"
 
 namespace ragon {
 class Glm53Model;
@@ -23,11 +22,9 @@ namespace ragon::advisor {
 class Glm53StageModel : public StageModel {
  public:
   // Loads layers [first, last] (inclusive, as the tool's --layers) of the checkpoint in `dir`: the embedding when
-  // first is 0, the head when last is the model's last layer. most: whether this stage's prompt
-  // chunks use the blocked projection (core/glm53/linear_blocked.cuh; the same bits).
+  // first is 0, the head when last is the model's last layer.
   Glm53StageModel(const std::string& dir, int first, int last, int max_chunk, int max_context, int index = -1,
-                  const std::vector<std::string>& local_shards = {},
-                  kernels::glm53::Projection most = kernels::glm53::Projection::kRow);
+                  const std::vector<std::string>& local_shards = {});
   // Check that this process owns exactly its declared slice of the shared manifest.
   static void check_split(int layers, const std::vector<int>& cuts, int stage, int first, int last);
   // The device bytes the same stage plans to hold with `sessions` conversations open, from the checkpoint's headers
