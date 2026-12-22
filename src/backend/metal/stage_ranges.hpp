@@ -11,6 +11,7 @@
 #include <list>
 #include <map>
 #include <memory>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -92,6 +93,19 @@ class StageWeights {
   std::vector<const uint8_t*> bases_;
 };
 
+// The NVFP4 matrix `prefix` of the stage as a projection y = W x: x has `in` values a row and y has `out`. Throws
+// std::runtime_error for a matrix the kernel cannot read: another format, rows that are not whole 32-value steps, or a
+// dimension over 32 bits.
+struct Nvfp4Matrix {
+  const StagePlan::Place *weights = nullptr, *scales = nullptr;
+  float scale = 0;  // the global scale
+  uint32_t out = 0, in = 0;
+};
+Nvfp4Matrix nvfp4_matrix(const StageWeights& w, const std::string& prefix);
+// Throws std::length_error unless x and y hold `rows` f32 rows. The dimensions are the checkpoint's, so whoever writes
+// y asks here first, whatever size the caller expected.
+void check_room(const Nvfp4Matrix& m, uint64_t rows, uint64_t x_bytes, uint64_t y_bytes);
+
 // Stage 0's n-gram table: 320,001,536 rows of 160 values in 128 shards, 26.8 GiB, which would not fit beside the
 // layers. It stays in its files; rows are read through at most kWindows windows, the least recently used one unmapped
 // first, so the pages it can hold are bounded whatever is looked up. Not thread-safe.
@@ -112,8 +126,11 @@ class TableWindows {
   size_t row_weights() const { return width_; }       // bytes of packed values in a row
   size_t row_scales() const { return scale_width_; }  // E4M3 bytes in a row
   float scale() const { return scale_; }              // the table's global scale
-  // Copies the packed rows and their scales, in the order asked. Throws std::out_of_range before any copy.
-  void gather(const uint64_t* ids, size_t n, uint8_t* weights, uint8_t* scales);
+  // Copies the packed rows and their scales, in the order asked. Nothing is copied when it throws: std::out_of_range
+  // for a row past the table, std::length_error for a destination that is too small, std::runtime_error for a row with
+  // a scale no quantizer writes. The table's scales are judged here, row by row: reading all of them at the start
+  // would pull 3 GiB through the windows.
+  void gather(std::span<const uint64_t> ids, std::span<uint8_t> weights, std::span<uint8_t> scales);
   uint64_t mapped() const { return mapped_; }
   uint64_t peak() const { return peak_; }
 

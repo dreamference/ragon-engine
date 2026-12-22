@@ -17,16 +17,15 @@
 
 #include <unistd.h>
 
-#include <nlohmann/json.hpp>
-
 #include "advisor/mac_stage_load.hpp"
+#include "mac_stage_fixture.hpp"
 
 namespace fs = std::filesystem;
 using namespace ragon::metal;
 using namespace ragon::advisor;
 using mac::MacStage;
 using mac::StageRefused;
-using nlohmann::json;
+using namespace mac_stage_fixture;
 
 namespace {
 
@@ -108,84 +107,6 @@ void plan_charges_a_copy_once() {
   EXPECT(plan_stage({at("b", 502, 20), at("c", 902, 20)}, 100, 100).copied == 64);  // two may share one buffer
   EXPECT(plan_stage({at("b", 502, 60), at("c", 902, 60)}, 100, 100).buffers.size() == 2);
   EXPECT(has(error([&] { plan_stage({at("b", 502, 200)}, 100, 100); }), "larger than a Metal buffer"));
-}
-
-struct T {
-  std::string name, dtype;
-  std::vector<uint64_t> shape;
-  std::string data;
-};
-
-std::string f32(float f) { return std::string(reinterpret_cast<const char*>(&f), 4); }
-
-const std::string kLm = "model.language_model.";
-const std::string kExpert = kLm + "layers.0.mlp.experts.0.gate_proj";
-const std::string kFp8 = kLm + "layers.0.linear_attn.in_proj_a";
-const std::string kTable = kLm + "layers.1.ple.ple_embedding.ngram_embedding.";
-constexpr uint64_t kRows = 9;
-
-uint8_t table_byte(int shard, uint64_t row, size_t i, bool scale) {
-  return uint8_t((shard * 31 + int(row) * 7 + int(i) * 3 + (scale ? 5 : 0)) % 113);
-}
-
-// All 48 layers as one small tensor each, an NVFP4 and an MXFP8 matrix in layer 0, and a table of 128 x 9 rows.
-std::vector<T> model() {
-  std::vector<T> out{{kLm + "embed_tokens.weight", "BF16", {4}, "embedded"},
-                     {"lm_head.weight", "BF16", {2}, "head"},
-                     {kLm + "hyper_connection_mixer.hc_norm.weight", "F32", {1}, f32(1)}};
-  for (int l = 0; l < 48; ++l)
-    out.push_back({kLm + "layers." + std::to_string(l) + ".mlp.gate.weight", "BF16", {8}, std::string(16, char('A' + l))});
-  out.push_back({kExpert + ".weight", "U8", {2, 16}, "0123456789abcdef0123456789ABCDEF"});
-  out.push_back({kExpert + ".weight_scale", "F8_E4M3", {2, 2}, "\x5B\x7E\x01\x60"});
-  out.push_back({kExpert + ".weight_scale_2", "F32", {}, f32(6.6e-5f)});
-  out.push_back({kExpert + ".input_scale", "F32", {}, f32(3.5e-3f)});
-  out.push_back({kFp8 + ".weight", "F8_E4M3", {2, 32}, std::string(64, 'w')});
-  out.push_back({kFp8 + ".weight_scale", "U8", {2, 1}, "\x70\xFE"});
-  out.push_back({kTable + "weight_scale_2", "F32", {1}, f32(0.25f)});
-  for (int s = 0; s < TableWindows::kShards; ++s) {
-    std::string w, c;
-    for (uint64_t r = 0; r < kRows; ++r) {
-      for (size_t i = 0; i < 80; ++i) w += char(table_byte(s, r, i, false));
-      for (size_t i = 0; i < 10; ++i) c += char(table_byte(s, r, i, true));
-    }
-    out.push_back({kTable + "shard_" + std::to_string(s) + ".weight", "U8", {kRows, 80}, w});
-    out.push_back({kTable + "shard_" + std::to_string(s) + ".weight_scale", "F8_E4M3", {kRows, 10}, c});
-  }
-  return out;
-}
-
-struct Dir {
-  fs::path path;
-  Dir() {
-    std::random_device r;
-    path = fs::temp_directory_path() / ("ragon-stage-load-" + std::to_string(r()) + std::to_string(r()));
-    fs::create_directories(path);
-  }
-  ~Dir() {
-    std::error_code ec;
-    fs::remove_all(path, ec);
-  }
-};
-
-// Two shards in turn. The header is padded so that the data starts at `mod` past a 16-byte boundary.
-void write(const fs::path& dir, const std::vector<T>& tensors, size_t mod = 8) {
-  json index, headers[2];
-  std::string data[2];
-  for (size_t i = 0; i < tensors.size(); ++i) {
-    const T& t = tensors[i];
-    const size_t s = i % 2;
-    headers[s][t.name] = {{"dtype", t.dtype}, {"shape", t.shape}, {"data_offsets", {data[s].size(), data[s].size() + t.data.size()}}};
-    data[s] += t.data;
-    index["weight_map"][t.name] = std::to_string(s) + ".safetensors";
-  }
-  std::ofstream(dir / "model.safetensors.index.json") << index;
-  for (int s = 0; s < 2; ++s) {
-    std::string text = headers[s].dump();
-    while ((8 + text.size()) % 16 != mod) text += ' ';
-    const uint64_t n = text.size();
-    std::ofstream(dir / (std::to_string(s) + ".safetensors"), std::ios::binary)
-        << std::string(reinterpret_cast<const char*>(&n), 8) << text << data[s];
-  }
 }
 
 const uint64_t kPage = uint64_t(::sysconf(_SC_PAGESIZE));
@@ -353,7 +274,7 @@ void table() {
   EXPECT(t.rows() == 128 * kRows && t.row_weights() == 80 && t.row_scales() == 10 && t.scale() == 0.25f);
   const std::vector<uint64_t> ids{0, 128 * kRows - 1, 5 * kRows + 3, 5 * kRows + 3, 5 * kRows - 1};
   std::vector<uint8_t> w(ids.size() * 80), s(ids.size() * 10);
-  t.gather(ids.data(), ids.size(), w.data(), s.data());
+  t.gather(ids, w, s);
   for (size_t i = 0; i < ids.size(); ++i) {
     const int shard = int(ids[i] / kRows);
     bool same = true;
@@ -364,7 +285,14 @@ void table() {
   // A row past the end copies nothing, not even the good row before it.
   std::vector<uint8_t> clean(160, 0xAA), clean_s(20, 0xAA);
   const uint64_t bad[] = {0, t.rows()};
-  EXPECT(has(error([&] { t.gather(bad, 2, clean.data(), clean_s.data()); }), "past the table"));
+  EXPECT(has(error([&] { t.gather(bad, clean, clean_s); }), "past the table"));
+  EXPECT(clean == std::vector<uint8_t>(160, 0xAA) && clean_s == std::vector<uint8_t>(20, 0xAA));
+
+  // Nor does a destination that is too small, for weights or for scales, whatever row size its caller expected.
+  const uint64_t two[] = {0, 1};
+  const std::span<uint8_t> room(clean), room_s(clean_s);
+  EXPECT(has(error([&] { t.gather(two, room.first(159), room_s); }), "do not fit their destination"));
+  EXPECT(has(error([&] { t.gather(two, room, room_s.first(19)); }), "do not fit their destination"));
   EXPECT(clean == std::vector<uint8_t>(160, 0xAA) && clean_s == std::vector<uint8_t>(20, 0xAA));
 
   const std::string s77 = kTable + "shard_77.weight";
@@ -373,6 +301,53 @@ void table() {
   EXPECT(has(spoiled([&](auto& v) { named(v, s77).shape = {80, kRows}; }), "shard 77"));
   EXPECT(has(spoiled([&](auto& v) { drop(v, kTable + "weight_scale_2"); }), "no global scale"));
   EXPECT(has(spoiled([&](auto& v) { named(v, kTable + "weight_scale_2").data = f32(0); }), "is not a positive number"));
+}
+
+// A scale no quantizer writes refuses the lookup that asks for its row, before anything is copied, and no other.
+void table_scales() {
+  const std::string s5 = kTable + "shard_5.weight_scale";
+  for (const char c : {'\x7F', '\x80', '\xFF'})
+    for (const size_t i : {0u, 9u}) {
+      auto v = model();
+      named(v, s5).data[3 * 10 + i] = c;
+      Dir d;
+      write(d.path, v);
+      Loaded l(d.path, 0);
+      auto& t = *l.stage->table();
+      std::vector<uint8_t> w(160, 0xAA), s(20, 0xAA);
+      const uint64_t bad[] = {0, 5 * kRows + 3}, good[] = {5 * kRows + 2, 5 * kRows + 4};
+      EXPECT(has(error([&] { t.gather(bad, w, s); }), "row 48 holds a scale that is negative or not a number"));
+      EXPECT(w == std::vector<uint8_t>(160, 0xAA) && s == std::vector<uint8_t>(20, 0xAA));
+      EXPECT(error([&] { t.gather(good, w, s); }).empty() && s[0] == table_byte(5, 2, 0, true));
+    }
+}
+
+// The dimensions come from the checkpoint: a matrix the kernel cannot read is refused, and so are an x or a y smaller
+// than the matrix needs, before anything is written.
+void matrix_dimensions() {
+  Dir d;
+  const auto matrix = [&](uint64_t out, uint64_t bytes, uint64_t rows, uint64_t x, uint64_t y) {
+    auto v = model();
+    named(v, kExpert + ".weight").shape = {out, bytes}, named(v, kExpert + ".weight").data = std::string(out * bytes, 'w');
+    named(v, kExpert + ".weight_scale").shape = {out, bytes / 8};
+    named(v, kExpert + ".weight_scale").data = std::string(out * bytes / 8, '\x40');
+    write(d.path, v);
+    Loaded l(d.path, 0);
+    return error([&] {
+      const auto m = nvfp4_matrix(l.stage->weights(), kExpert);
+      EXPECT(m.out == out && m.in == 2 * bytes && m.scale == 6.6e-5f);
+      check_room(m, rows, x, y);
+    });
+  };
+  EXPECT(matrix(2, 16, 1, 128, 8).empty() && matrix(24, 48, 3, 3 * 384, 3 * 96).empty());
+  EXPECT(has(matrix(24, 48, 1, 128, 8), "24 x 96 projection of 1 rows does not fit an input of 128 bytes"));
+  EXPECT(has(matrix(24, 48, 1, 383, 96), "an input"));
+  EXPECT(has(matrix(24, 48, 1, 384, 95), "an output"));
+  EXPECT(has(matrix(24, 48, 3, 3 * 384, 2 * 96), "an output"));
+  EXPECT(has(matrix(24, 48, 0, 384, 96), "0 rows"));
+  EXPECT(has(matrix(2, 24, 1, 4096, 4096), "whole 32-value steps"));
+  Loaded l(d.path, 0);
+  EXPECT(has(error([&] { nvfp4_matrix(l.stage->weights(), kFp8); }), "is not an NVFP4 matrix"));
 }
 
 // Rows of 80 bytes over a 1 MiB window's edge, and more windows wanted than allowed.
@@ -396,7 +371,7 @@ void window_bounds() {
   for (const size_t windows : {1u, 2u, 64u}) {
     TableWindows t(d.path.string(), v, windows);
     std::vector<uint8_t> w(ids.size() * 80), s(ids.size() * 10);
-    t.gather(ids.data(), ids.size(), w.data(), s.data());
+    t.gather(ids, w, s);
     bool same = true;
     for (size_t i = 0; i < ids.size(); ++i) {
       const size_t at = size_t(ids[i] / rows * rows * 90), row = size_t(ids[i] % rows);
@@ -407,6 +382,29 @@ void window_bounds() {
     EXPECT(t.peak() <= windows * TableWindows::kWindow && t.mapped() <= t.peak());
     EXPECT(windows > 2 || t.peak() == windows * TableWindows::kWindow);
     EXPECT(windows < 64 || t.peak() > 6 * TableWindows::kWindow);
+  }
+}
+
+// A row whose scales lie across two windows is judged on both sides of the edge.
+void split_scales() {
+  Dir d;
+  constexpr uint64_t rows = 12000, scales_at = 4 + rows * 80, edge = TableWindows::kWindow;
+  constexpr uint64_t split[] = {(edge - scales_at) / 10};
+  static_assert(scales_at < edge && split[0] < rows && (edge - scales_at) % 10 != 0);
+  std::vector<StageTensor> v{{kTable + "weight_scale_2", "t", "F32", {1}, 0, 4}};
+  for (int s = 0; s < TableWindows::kShards; ++s) {
+    const std::string n = kTable + "shard_" + std::to_string(s);
+    v.push_back({n + ".weight", "t", "U8", {rows, 80}, 4, rows * 80});
+    v.push_back({n + ".weight_scale", "t", "F8_E4M3", {rows, 10}, scales_at, rows * 10});
+  }
+  for (const uint64_t at : {uint64_t{0}, edge - 1, edge}) {
+    std::string file = f32(0.5f) + std::string(rows * 90, '\x11');
+    if (at) file[size_t(at)] = '\x7F';
+    std::ofstream(d.path / "t", std::ios::binary) << file;
+    TableWindows t(d.path.string(), v, 1);
+    std::vector<uint8_t> w(80), s(10);
+    EXPECT(has(error([&] { t.gather(split, w, s); }), "not a number") == (at != 0));
+    EXPECT(s[0] == (at ? 0 : 0x11) && s[9] == s[0]);
   }
 }
 
@@ -433,7 +431,10 @@ int main(int argc, char** argv) {
   refusal_maps_nothing();
   scales();
   table();
+  table_scales();
+  matrix_dimensions();
   window_bounds();
+  split_scales();
   std::printf("%s\n", failures ? "FAIL" : "all ok");
   return failures ? 1 : 0;
 }

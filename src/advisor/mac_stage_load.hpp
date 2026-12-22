@@ -19,6 +19,9 @@ struct StageRefused : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 
+// Throws StageRefused unless `memory` was made with the chain's switch on.
+void require_chain(const StageMemoryPolicy& memory);
+
 struct StageDevice {
   uint64_t memsize = 0;      // physical memory (hw.memsize)
   uint64_t working_set = 0;  // recommendedMaxWorkingSetSize
@@ -36,10 +39,12 @@ class MacStage {
   MacStage(const std::filesystem::path& dir, int stage, const StageMemoryPolicy& memory, const StageDevice& device,
            const std::function<std::unique_ptr<metal::StageBuffers>()>& buffers);
 
+  const StageLoad& load() const { return load_; }  // what was admitted besides the weights
   metal::StageWeights& weights() { return *weights_; }
   metal::TableWindows* table() { return table_.get(); }  // stage 0 only
 
  private:
+  StageLoad load_;
   std::unique_ptr<MemoryWatchdog> guard_;  // from before the first mapping to the end of the stage
   std::unique_ptr<metal::StageWeights> weights_;
   std::unique_ptr<metal::TableWindows> table_;

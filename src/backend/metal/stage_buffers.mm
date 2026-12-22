@@ -1,7 +1,5 @@
 #include "backend/metal/stage_buffers.hpp"
 
-#include <stdexcept>
-
 #include "backend/metal/args.hpp"
 
 namespace ragon::metal {
@@ -31,16 +29,15 @@ void* MetalStageBuffers::add(size_t bytes) {
 
 void encode_projection(Queue& q, const StageWeights& w, const MetalStageBuffers& buffers, const std::string& prefix,
                        View x, View y, uint32_t rows) {
-  const auto& m = w.at(prefix + ".weight");
-  if (m.tensor.dtype != "U8") throw std::runtime_error(prefix + " is not an NVFP4 matrix");
-  const uint32_t N = uint32_t(m.tensor.shape[0]), K = uint32_t(m.tensor.shape[1] * 2);
-  if (K % 32) throw std::runtime_error(prefix + ": the kernel reads rows of whole 32-value steps");
-  const GemvArgs a{N, K, K, N, rows, w.scalar(prefix + ".weight_scale_2"), 0, 0, 0};
+  const Nvfp4Matrix m = nvfp4_matrix(w, prefix);
+  const auto room = [](const View& v) { return uint64_t(v.off < [v.buf length] ? [v.buf length] - v.off : 0); };
+  check_room(m, rows, room(x), room(y));
+  const GemvArgs a{m.out, m.in, m.in, m.out, rows, m.scale, 0, 0, 0};
   id<MTLComputeCommandEncoder> e = q.encoder();
   [e setComputePipelineState:q.pipe("gemv_nvfp4", rows == 1 ? 1 : 8, kPackedWeights)];
-  bind(e, {x, buffers.view(m), buffers.view(w.at(prefix + ".weight_scale")), y});
+  bind(e, {x, buffers.view(*m.weights), buffers.view(*m.scales), y});
   bind_args(e, 4, a);
-  [q.pre(e) dispatchThreadgroups:MTLSizeMake((N + 7) / 8, (rows + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  [q.pre(e) dispatchThreadgroups:MTLSizeMake((m.out + 7) / 8, (rows + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 
 }  // namespace ragon::metal

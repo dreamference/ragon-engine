@@ -116,16 +116,27 @@ target_include_directories(ragon-mac-stage-tests PRIVATE src)
 target_link_libraries(ragon-mac-stage-tests PRIVATE nlohmann_json::nlohmann_json)
 add_test(NAME mac_stage COMMAND ragon-mac-stage-tests)
 # Its loader: the planned ranges, the copies and the table's windows on small files (host only, no GPU), and the same
-# through Metal. `ragon-metal-stage-tests DIR STAGE` loads a stage of the real checkpoint instead.
-add_library(ragon_mac_stage STATIC src/advisor/mac_stage.cpp src/advisor/mac_stage_load.cpp)
+# through Metal.
+add_library(ragon_mac_stage STATIC src/advisor/mac_stage.cpp src/advisor/mac_stage_load.cpp
+            src/advisor/mac_stage_run.cpp src/advisor/mac_stage_metal.mm src/serve/host_memory.cpp)
+target_compile_options(ragon_mac_stage PRIVATE -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
 target_link_libraries(ragon_mac_stage PUBLIC ragon_metal nlohmann_json::nlohmann_json Threads::Threads)
 add_executable(ragon-mac-stage-load-tests tests/mac_stage_load_tests.cpp)
 target_link_libraries(ragon-mac-stage-load-tests PRIVATE ragon_mac_stage)
 add_test(NAME mac_stage_load COMMAND ragon-mac-stage-load-tests)
-add_executable(ragon-metal-stage-tests tests/metal_stage_tests.mm src/serve/host_memory.cpp)
+add_executable(ragon-metal-stage-tests tests/metal_stage_tests.mm)
 target_compile_options(ragon-metal-stage-tests PRIVATE -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
 target_link_libraries(ragon-metal-stage-tests PRIVATE ragon_mac_stage)
 add_test(NAME metal_stage COMMAND ragon-metal-stage-tests)
+# One stage on one Mac: load its ranges and run its first projection (off unless RAGON_ADVISOR_MAC_CHAIN=1). Its test
+# runs the command on the CPU, then the built program with the switch on and off; the second needs 25 GiB available.
+# `ragon-mac-stage-command-tests ./ragon-mac-stage DIR STAGE` proves a stage of the real checkpoint.
+add_executable(ragon-mac-stage tools/ragon_mac_stage.cpp)
+target_link_libraries(ragon-mac-stage PRIVATE ragon_mac_stage)
+add_executable(ragon-mac-stage-command-tests tests/mac_stage_command_tests.cpp)
+target_link_libraries(ragon-mac-stage-command-tests PRIVATE ragon_mac_stage)
+add_test(NAME mac_stage_command COMMAND ragon-mac-stage-command-tests)
+add_test(NAME mac_stage_command_built COMMAND ragon-mac-stage-command-tests $<TARGET_FILE:ragon-mac-stage>)
 
 # The serving gate's quick check (bench/gate/gate_test.py: the pass rule, the ballast's arithmetic, macOS's memory
 # readings), the same test the CUDA build runs; no GPU, no weights.

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <stdexcept>
 #include <string_view>
@@ -60,6 +61,13 @@ void* map_pages(int fd, uint64_t offset, size_t bytes, const std::string& what) 
   void* p = ::mmap(nullptr, bytes, PROT_READ, MAP_SHARED, fd, off_t(offset));
   if (p == MAP_FAILED) fail("cannot map " + what);
   return p;
+}
+
+// Whether each of the n E4M3 scales is one a quantizer writes: no sign bit, and not NaN (all seven others set).
+bool valid_e4m3(const uint8_t* s, uint64_t n) {
+  uint8_t most = 0;
+  for (uint64_t i = 0; i < n; ++i) most = std::max(most, s[i]);
+  return most < 0x7F;
 }
 
 bool positive(float f) { return std::isfinite(f) && f > 0; }
@@ -197,14 +205,34 @@ void StageWeights::check_scales() const {
     if (!stem(name, kGlobal).empty() || !stem(name, kInput).empty()) {
       if (!positive(scalar(name))) fail(name + " is not a positive number");
     } else if (!stem(name, kScale).empty()) {
-      // E4M3: the sign bit, or all seven others (NaN). A power-of-two byte: 255 is NaN.
-      const uint8_t bad = p.tensor.dtype == "F8_E4M3" ? 0x7F : 0xFF;
-      const uint8_t* s = host(p);
-      uint8_t most = 0;
-      for (uint64_t i = 0; i < p.tensor.bytes; ++i) most = std::max(most, s[i]);
-      if (most >= bad) fail(name + " holds a scale that is negative or not a number");
+      const uint8_t *s = host(p), *end = s + p.tensor.bytes;
+      // A power-of-two byte (MXFP8) is NaN at 255 only.
+      if (p.tensor.dtype == "F8_E4M3" ? !valid_e4m3(s, p.tensor.bytes) : std::find(s, end, uint8_t(0xFF)) != end)
+        fail(name + " holds a scale that is negative or not a number");
     }
   }
+}
+
+Nvfp4Matrix nvfp4_matrix(const StageWeights& w, const std::string& prefix) {
+  Nvfp4Matrix m;
+  m.weights = &w.at(prefix + ".weight"), m.scales = &w.at(prefix + ".weight_scale");
+  const StageTensor& t = m.weights->tensor;
+  if (t.dtype != "U8" || t.shape.size() != 2) fail(prefix + " is not an NVFP4 matrix");
+  const uint64_t out = t.shape[0], in = t.shape[1] * 2;
+  if (!out || !in || in % 32) fail(prefix + ": the kernel reads rows of whole 32-value steps");
+  if (out > UINT32_MAX || in > UINT32_MAX) fail(prefix + " has a dimension over 32 bits");
+  m.scale = w.scalar(prefix + ".weight_scale_2"), m.out = uint32_t(out), m.in = uint32_t(in);
+  return m;
+}
+
+void check_room(const Nvfp4Matrix& m, uint64_t rows, uint64_t x_bytes, uint64_t y_bytes) {
+  const auto need = [&](const char* what, uint64_t values, uint64_t have) {
+    if (!rows || rows > UINT32_MAX || have / 4 / values < rows)
+      throw std::length_error("a " + std::to_string(m.out) + " x " + std::to_string(m.in) + " projection of " +
+                              std::to_string(rows) + " rows does not fit " + what + " of " + std::to_string(have) + " bytes");
+  };
+  need("an input", m.in, x_bytes);
+  need("an output", m.out, y_bytes);
 }
 
 TableWindows::TableWindows(const std::string& dir, const std::vector<StageTensor>& table, size_t windows)
@@ -231,7 +259,7 @@ TableWindows::TableWindows(const std::string& dir, const std::vector<StageTensor
     const std::string who = "shard " + std::to_string(i) + " of the n-gram table";
     if (!a || !b) fail(who + " is missing");
     if (a->dtype != "U8" || b->dtype != "F8_E4M3" || a->shape.size() != 2 || a->shape != w[0]->shape ||
-        a->shape[1] % 8 || !a->shape[0] || b->shape != std::vector<uint64_t>{a->shape[0], a->shape[1] / 8})
+        a->shape[1] % 8 || !a->shape[0] || !a->shape[1] || b->shape != std::vector<uint64_t>{a->shape[0], a->shape[1] / 8})
       fail(who + " does not have the table's shape");
   }
   rows_ = w[0]->shape[0], width_ = size_t(w[0]->shape[1]), scale_width_ = width_ / 8;
@@ -293,14 +321,26 @@ void TableWindows::read(Span at, size_t n, uint8_t* dst) {
   }
 }
 
-void TableWindows::gather(const uint64_t* ids, size_t n, uint8_t* weights, uint8_t* scales) {
-  for (size_t i = 0; i < n; ++i)
-    if (ids[i] >= rows()) throw std::out_of_range("n-gram row " + std::to_string(ids[i]) + " is past the table");
+void TableWindows::gather(std::span<const uint64_t> ids, std::span<uint8_t> weights, std::span<uint8_t> scales) {
+  const size_t n = ids.size();
+  for (const uint64_t id : ids)
+    if (id >= rows()) throw std::out_of_range("n-gram row " + std::to_string(id) + " is past the table");
+  if (weights.size() / width_ < n || scales.size() / scale_width_ < n)
+    throw std::length_error(std::to_string(n) + " n-gram rows of " + std::to_string(width_) + " + " +
+                            std::to_string(scale_width_) + " bytes do not fit their destination");
+  const auto at = [&](const std::vector<Span>& of, uint64_t id, size_t width) {
+    const Span& s = of[size_t(id / rows_)];
+    return Span{s.file, s.offset + id % rows_ * width};
+  };
+  std::vector<uint8_t> row(scale_width_);
+  for (const uint64_t id : ids) {
+    read(at(scales_, id, scale_width_), scale_width_, row.data());
+    if (!valid_e4m3(row.data(), row.size()))
+      fail("n-gram row " + std::to_string(id) + " holds a scale that is negative or not a number");
+  }
   for (size_t i = 0; i < n; ++i) {
-    const size_t shard = size_t(ids[i] / rows_);
-    const uint64_t row = ids[i] % rows_;
-    read({weights_[shard].file, weights_[shard].offset + row * width_}, width_, weights + i * width_);
-    read({scales_[shard].file, scales_[shard].offset + row * scale_width_}, scale_width_, scales + i * scale_width_);
+    read(at(weights_, ids[i], width_), width_, &weights[i * width_]);
+    read(at(scales_, ids[i], scale_width_), scale_width_, &scales[i * scale_width_]);
   }
 }
 
