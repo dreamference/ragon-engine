@@ -1021,7 +1021,7 @@ template [[host_name("x_half_t_q4")]] kernel void x_half_t<1>(device const float
 // end: K split 8 ways keeps enough simdgroups in flight (MLP 47 ms at 8 rows vs 55 with 4 per threadgroup, 2K step).
 // G = 1 (the drafter's sparse head): output column j is weight row gr[j] for j < gnr[0], -inf past it.
 constant constexpr uint kTcCols = 16, kTcSg = 8;
-template <uint F, uint G>
+template <uint F, uint G, bool Pair>
 kernel void gemv_tc(device half* xh [[buffer(0)]], device const uchar* w [[buffer(1)]],
                     device const uchar* sc [[buffer(2)]], device float* y [[buffer(3)]],
                     constant GemvArgs& a [[buffer(4)]], device const uint* gr [[buffer(5)]],
@@ -1032,6 +1032,10 @@ kernel void gemv_tc(device half* xh [[buffer(0)]], device const uchar* w [[buffe
                                          matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<d, execution_simdgroup> op;
   threadgroup float red[kTcSg - 1][kTcCols / 2 * 32];
+  // Pair (the M2 layout): a lane's registers hold other columns and k than the ones it decodes, so the simdgroup
+  // exchanges the decoded tile through this array and every register takes its own coordinate. Without it the error is
+  // 145 on outputs of 86.
+  threadgroup half weights[Pair ? kTcSg : 1][Pair ? kTcCols : 1][Pair ? KS : 1];
   const uint n0 = tg * kTcCols, nr = G ? gnr[0] : a.N;
   if (G && n0 >= nr) {  // columns past the selection: -inf for the top 16
     if (sg == 0 && lane < kTcCols && n0 + lane < a.N)
@@ -1084,12 +1088,21 @@ kernel void gemv_tc(device half* xh [[buffer(0)]], device const uchar* w [[buffe
           }
       }
     }
+    if constexpr (Pair) {
+      for (uint ni = 0; ni < NI; ++ni)
+        for (uint psi = 0; psi < 16; ++psi)
+          weights[sg][nb + 8 * ni][4 * c + 16 * (psi >> 2) + (psi & 3u)] = v[ni][psi];
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
 #pragma unroll
     for (uint16_t i = 0; i < cR.get_capacity(); ++i) {
+      if (Pair && !cR.is_valid_element(i)) continue;
       const auto ix = cR.get_multidimensional_index(i);  // (k, column) inside the 64 x 16 slice
       const uint kk = uint(ix[0]);
-      cR[i] = v[uint(ix[1]) >> 3][4 * (kk >> 4) + (kk & 3u)];
+      if constexpr (Pair) cR[i] = weights[sg][uint(ix[1])][kk];
+      else cR[i] = v[uint(ix[1]) >> 3][4 * (kk >> 4) + (kk & 3u)];
     }
+    if constexpr (Pair) simdgroup_barrier(mem_flags::mem_threadgroup);
     auto mX = tX.slice(k0, 0);
     op.run(mX, cR, cT);
   }
@@ -1112,15 +1125,20 @@ kernel void gemv_tc(device half* xh [[buffer(0)]], device const uchar* w [[buffe
       else *p = a.add ? *p + acc * a.scale : acc * a.scale;
     }
 }
-#define GEMV_TC_INST(NAME, F, G)                                                                                     \
-  template [[host_name(NAME)]] kernel void gemv_tc<F, G>(device half*, device const uchar*, device const uchar*,     \
+#define GEMV_TC_INST(NAME, F, G, PAIR)                                                                               \
+  template [[host_name(NAME)]] kernel void gemv_tc<F, G, PAIR>(device half*, device const uchar*, device const uchar*,\
                                                          device float*, constant GemvArgs&, device const uint*,      \
                                                          device const uint*, uint, uint, uint);
-GEMV_TC_INST("gemv_tc_nvfp4", 0, 0)
-GEMV_TC_INST("gemv_tc_q4", 1, 0)
-GEMV_TC_INST("gemv_tcg_nvfp4", 0, 1)
-GEMV_TC_INST("gemv_tcg_q4", 1, 1)
-GEMV_TC_INST("gemv_tc_fp8", 2, 0)  // x in NVFP4's layout; only the verify switch in model.mm uses it
+GEMV_TC_INST("gemv_tc_nvfp4", 0, 0, false)
+GEMV_TC_INST("gemv_tc_nvfp4_pair", 0, 0, true)
+GEMV_TC_INST("gemv_tc_q4", 1, 0, false)
+GEMV_TC_INST("gemv_tc_q4_pair", 1, 0, true)
+GEMV_TC_INST("gemv_tcg_nvfp4", 0, 1, false)
+GEMV_TC_INST("gemv_tcg_nvfp4_pair", 0, 1, true)
+GEMV_TC_INST("gemv_tcg_q4", 1, 1, false)
+GEMV_TC_INST("gemv_tcg_q4_pair", 1, 1, true)
+GEMV_TC_INST("gemv_tc_fp8", 2, 0, false)  // x in NVFP4's layout; only the verify switch in model.mm uses it
+GEMV_TC_INST("gemv_tc_fp8_pair", 2, 0, true)
 
 // NVFP4 [N][K] -> half [N][K] (without the global scale): one thread per 32 values.
 kernel void dq_nvfp4(device const uchar* w [[buffer(0)]], device const uchar* sc [[buffer(1)]],

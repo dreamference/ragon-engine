@@ -17,6 +17,7 @@
 
 #include "backend/metal/args.hpp"
 #include "backend/metal/device.hpp"
+#include "backend/metal/gpu_support.hpp"
 #include "backend/metal/model.hpp"
 
 using namespace ragon::metal;
@@ -383,7 +384,7 @@ float half_bits(uint16_t h) {
 // gemv_tc (the verify GEMV on the matrix units) against a double-precision reference that decodes the weights as
 // the kernel does: within 1e-3 of the largest output. Also: a row's output does not depend on the other rows (the
 // tree and chain verify of a token agree), and the sparse head's gathered columns equal the full GEMV's bit for bit.
-void test_gemv_tc(Queue& q) {
+void test_gemv_tc(Queue& q, int layout) {
   for (const uint32_t K : {512u, 5120u})
     for (int fmt = 0; fmt < 3; ++fmt) {  // NVFP4, Q4, FP8
       const uint32_t N = 200;  // not a multiple of the 16-column tile
@@ -430,7 +431,7 @@ void test_gemv_tc(Queue& q) {
         [q.pre(e) dispatchThreads:MTLSizeMake(K, 16, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         const GemvArgs a{ncols, K, K, ncols, uint32_t(T), 1.0f, 0, 0, 0};
         const std::string f = fmt == 0 ? "nvfp4" : fmt == 1 ? "q4" : "fp8";
-        const std::string k = (gather ? "gemv_tcg_" : "gemv_tc_") + f;
+        const std::string k = gemv_tc_name((gather ? "gemv_tcg_" : "gemv_tc_") + f, layout);
         [e setComputePipelineState:q.pipe(k.c_str())];
         bind(e, {xt, wv, sv, y});
         bind_args(e, 4, a);
@@ -676,10 +677,7 @@ int run(Queue& q, int lay, int probed) {
   const DraftTree t = test_tree();
   const View tdv = q.alloc(sizeof(TreeDesc));
   expect(tree_desc(t, *tdv.host<TreeDesc>()), "the test tree fits the descriptor");
-  if (probed != 0)  // the M1/M2 pair layout or an unknown one: gemv_tc is wrong or unproven, the engine refuses the GPU (model.mm)
-    std::printf("skip gemv_tc: this GPU's tile layout is not Apple 9/10, which the engine refuses\n");
-  else
-    test_gemv_tc(q);
+  if (probed >= 0) test_gemv_tc(q, probed);  // the variant the model picks for this GPU; an unknown layout failed above
   test_rope(q, t, tdv);
   test_gdn(q, t, tdv);
   test_attention(q, t, tdv, lay);
@@ -705,7 +703,7 @@ int main(int argc, char** argv) {
   std::printf("device %s\n", [[q.dev name] UTF8String]);
   bool g8 = false;
   const int lay = probe_layouts(q, &g8);
-  check(lay >= 0, "probe_layouts: tensor-op tile layout " + std::to_string(lay) + " (0 Apple 9/10, 1 M2 pair, -1 unknown)");
+  check(lay >= 0, "probe_layouts: tensor-op tile layout " + std::to_string(lay) + " (0 M5, 1 pair, -1 unknown)");
   check(g8, "probe_layouts: simdgroup 8x8 map is the one gemv8 assumes");
   const int use = force_lay >= -1 ? force_lay : lay;
   if (use >= 0) test_flash2(q, use);
