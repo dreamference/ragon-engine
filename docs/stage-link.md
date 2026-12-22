@@ -17,8 +17,10 @@ the design note; where they differ, this note is the protocol.
   `ssh-ed25519 AAAA...` lines). The handshake fails, before one application byte is read, when the peer's key is not
   pinned. The engine takes both as arguments (`--link-key`, `--link-peers`); advisor setup writes them from the
   pairing, the engine never reads the node's records.
-- Stage `i` listens for stage `i-1` and dials stage `i+1`; stage N-1 dials stage 0 when N > 2. With N = 2 the one
-  connection carries both directions. The dialer reconnects by itself (50 ms, doubling to 2 s).
+- The advisor runtime is a chain: stage `i` listens for stage `i-1` and dials stage `i+1`, and the last stage dials
+  nobody. Every connection carries both directions, so no direct connection from the last stage to stage 0 (and no
+  host routing) is needed. The dialer reconnects by itself (50 ms, doubling to 2 s). The ring form (stage N-1 dials
+  stage 0) remains only in the stand-in used by the link tests (`src/link/standin.cpp`).
 
 ## 2. Frames
 
@@ -75,13 +77,27 @@ with `RESUME` the largest position the session may resume from),
 
 ## 5. N stages and the waiting box
 
-Frames only flow forward round the ring `0 -> 1 -> ... -> N-1 -> 0`: OPEN, ROWS, CANCEL and CLOSE go down the chain
-(each stage forwards OPEN, CANCEL and CLOSE as is and ROWS after its layers); stage N-1 answers TOKEN or ACK to
-stage 0. Several conversations are in flight at once, each at one stage at a time: while stage 1 runs conversation A,
+OPEN, ROWS, CANCEL and CLOSE go down the chain (a middle stage runs its layers on ROWS before it forwards them); ACK,
+TOKEN and ERROR go back up it hop by hop, N-1 -> ... -> 1 -> 0, on the same authenticated connections. A relayed reply
+keeps its kind, flags, step, rows and payload; only the session number and the link's own epoch and seq are the hop's.
+Any other session frame from below fails the conversation. CREDIT, PING, PONG and BYE belong to one connection and are
+never relayed.
+
+Several conversations are in flight at once, each at one stage at a time: while stage 1 runs conversation A,
 stage 0 runs B (ping-pong), so neither box waits. A drafted step is one ROWS message of `M` rows with `DRAFT`
 (`4 x 32 KiB` = 131 KB for M = 4); stage N-1 samples every row and answers one TOKEN frame with the M tokens; stage 0
 keeps token `j` while the draft fed at row `j+1` equals token `j` (sample, then compare: the same tokens as without
 drafts), and the next step's position tells every stage how many rows to keep.
+
+When a middle stage is lost, both neighbours drop the sessions that crossed it, and stage 0 answers those requests
+with `advisor_peer_lost`; nothing is replayed. Once the middle stage runs again it first connects downstream, then
+listens upstream, and stage 0's dialer reconnects, so the next conversation runs. The engine only
+reconnects: it does not start a lost stage's process again.
+
+Two switches, both off by default, open the split runs with `--stage-cuts`: `[features] advisor_windows_pair` one cut
+(two stages), `[features] advisor_mac_chain` more than one (three stages on the Mac minis). The launcher
+(`scripts/advisor_pair_launch.py`) and the pair tool each refuse cuts whose switch is off, and the pair tool refuses
+`--peer` on the last stage and `--listen` on stage 0.
 
 ## 6. The link check setup runs (`ragon-link-probe`)
 
