@@ -266,6 +266,10 @@ target_include_directories(glm53-linear-bench-fixture PRIVATE bench/glm53_linear
 add_glm53_linear_check(glm53_linear_host_check glm53-linear-bench-fixture)
 add_test(NAME glm53_linear_bench_faults COMMAND ${Python3_EXECUTABLE}
          ${CMAKE_CURRENT_SOURCE_DIR}/bench/glm53_linear/bench_faults.py $<TARGET_FILE:glm53-linear-bench-fixture>)
+foreach(projection IN ITEMS all_fast kda dsa)
+  add_test(NAME glm53_linear_bench_gate_${projection} COMMAND ${Python3_EXECUTABLE}
+           ${CMAKE_CURRENT_SOURCE_DIR}/bench/glm53_linear/bench_faults.py $<TARGET_FILE:glm53-linear-bench-fixture> ${projection})
+endforeach()
 
 # The advisor engine's stage link (docs/stage-link.md): host only, always encrypted, so built where OpenSSL 3 is found.
 find_package(OpenSSL 3)
