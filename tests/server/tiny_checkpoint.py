@@ -1,0 +1,74 @@
+"""Generate a one-layer text checkpoint whose greedy continuation is O, K, end."""
+
+import json
+import math
+import struct
+from pathlib import Path
+
+
+def write_checkpoint(directory: Path) -> None:
+    # Fused prefill RMSNorm requires widths divisible by 1024.
+    hidden, intermediate, vocab = 1024, 1024, 384
+    head_dim = 256
+    special = ["<|im_start|>", "<|im_end|>", "<think>", "</think>", "<|image_pad|>"]
+    end = 257
+    config = {
+        "hidden_size": hidden, "intermediate_size": intermediate, "num_hidden_layers": 1,
+        "vocab_size": vocab, "num_attention_heads": hidden // head_dim, "num_key_value_heads": hidden // head_dim,
+        "head_dim": head_dim, "linear_num_key_heads": 1, "linear_num_value_heads": 1,
+        "linear_key_head_dim": 128, "linear_value_head_dim": 128, "linear_conv_kernel_dim": 4,
+        "layer_types": ["full_attention"], "eos_token_id": end, "max_position_embeddings": 256,
+    }
+    (directory / "config.json").write_text(json.dumps(config))
+    # GPT-2 byte alphabet; keep byte values as IDs so ASCII O and K have known rows.
+    direct = set(range(33, 127)) | set(range(161, 173)) | set(range(174, 256))
+    remap = {byte: 256 + i for i, byte in enumerate(sorted(set(range(256)) - direct))}
+    tokens = {chr(remap.get(byte, byte)): byte for byte in range(256)}
+    tokenizer = {
+        "model": {"type": "BPE", "vocab": tokens, "merges": []},
+        "added_tokens": [{"id": 256 + i, "content": token, "special": True}
+                         for i, token in enumerate(special)],
+        "pre_tokenizer": {"type": "Split", "pattern": {"Regex": "(?s).+"}},
+    }
+    (directory / "tokenizer.json").write_text(json.dumps(tokenizer))
+
+    header, data = {}, bytearray()
+
+    def tensor(name, dtype, shape, contents):
+        start = len(data)
+        data.extend(contents)
+        header[name] = {"dtype": dtype, "shape": shape, "data_offsets": [start, len(data)]}
+
+    def bf16(name, shape, ones=()):
+        contents = bytearray(2 * math.prod(shape))
+        for index in ones:
+            struct.pack_into("<H", contents, index * 2, 0x3F80)
+        tensor(name, "BF16", shape, contents)
+
+    # The zero attention and MLP projections preserve each embedding on the residual path.
+    # Three coordinates encode the starting state, O and K. The output head selects the next ID.
+    states = {ord("O"): 1, ord("K"): 2}
+    bf16("model.embed_tokens.weight", [vocab, hidden],
+         (row * hidden + states.get(row, 0) for row in range(vocab)))
+    bf16("model.norm.weight", [hidden], range(hidden))
+    bf16("lm_head.weight", [vocab, hidden],
+         [ord("O") * hidden, ord("K") * hidden + 1, end * hidden + 2])
+    layer = "model.layers.0."
+    for name, width in (("input_layernorm", hidden), ("post_attention_layernorm", hidden),
+                        ("self_attn.q_norm", head_dim), ("self_attn.k_norm", head_dim)):
+        bf16(layer + name + ".weight", [width], range(width))
+    for name, rows, cols in (("gate_proj", intermediate, hidden), ("up_proj", intermediate, hidden),
+                             ("down_proj", hidden, intermediate)):
+        bf16(layer + "mlp." + name + ".weight", [rows, cols])
+    for name, rows in (("q_proj", 2 * hidden), ("k_proj", hidden),
+                       ("v_proj", hidden), ("o_proj", hidden)):
+        prefix = layer + "self_attn." + name
+        tensor(prefix + ".weight", "F8_E4M3", [rows, hidden], bytes(rows * hidden))
+        for suffix in (".weight_scale", ".input_scale"):
+            tensor(prefix + suffix, "F32", [1], struct.pack("<f", 1.0))
+    encoded = json.dumps(header).encode()
+    encoded += b" " * (-len(encoded) % 8)
+    with (directory / "model.safetensors").open("wb") as stream:
+        stream.write(struct.pack("<Q", len(encoded)))
+        stream.write(encoded)
+        stream.write(data)
