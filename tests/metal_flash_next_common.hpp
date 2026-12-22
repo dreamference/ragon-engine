@@ -5,6 +5,7 @@
 #include <unistd.h>
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -38,7 +39,7 @@ inline void judge(const std::string& what, double bound, double error, const cha
 }
 
 template <class E, class F>
-void refused(const std::string& what, const F& call) {
+bool refused(const std::string& what, const F& call) {
   bool right = false;
   try {
     call();
@@ -46,6 +47,7 @@ void refused(const std::string& what, const F& call) {
     right = true;
   }
   check(right, "refused: " + what);
+  return right;
 }
 
 inline Doubles up(const Floats& v) { return {v.begin(), v.end()}; }
@@ -56,6 +58,21 @@ inline View put(Queue& q, const Floats& v) {
   return b;
 }
 inline Floats get(View v, size_t n) { return {v.host<float>(), v.host<float>() + n}; }
+
+// `call` throws `E` before it encodes or writes anything: `views` keep their bytes. The test ends if it does not throw:
+// its work would run past the end of a buffer.
+template <class E, class F>
+void refused_untouched(Queue& q, const std::string& what, const std::vector<View>& views, const F& call) {
+  const auto bytes = [&] {
+    std::vector<uint8_t> all;
+    for (const View& v : views) all.insert(all.end(), v.host<uint8_t>(), v.host<uint8_t>() + ([v.buf length] - v.off));
+    return all;
+  };
+  const auto before = bytes();
+  if (!refused<E>(what, call)) std::exit(1);
+  check(!q.enc && !q.cb, "refused: " + what + ": nothing encoded");
+  check(bytes() == before, "refused: " + what + ": the buffers keep their bytes");
+}
 
 // The tensors under a prefix, or those a function takes, where their files put them.
 struct Stage {

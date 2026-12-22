@@ -19,6 +19,16 @@ SparseArgs args(const SparseShape& s, uint32_t pos, uint32_t T, uint32_t first =
 // The most tokens that a token before `n` reads.
 uint32_t most(const SparseShape& s, uint32_t n) { return std::min(n, s.budget * kGroup + kGroup - 1); }
 
+std::array<Width<SparseScratch>, 5> widths(const SparseShape& s) {
+  using t = SparseScratch;
+  return {{{&t::rounded, std::max(s.D, s.H * kHead)}, {&t::q, size_t(s.H) * 2 * kHead}, {&t::index_q, (s.IH + 1) * kIndex},
+           {&t::chosen, s.budget}, {&t::y, size_t(s.H) * kHead}}};
+}
+// Those of the kStep tokens at a time, when the session holds up to `tokens`.
+std::array<Width<SparseScratch>, 2> step_widths(const SparseShape& s, uint32_t tokens) {
+  return {{{&SparseScratch::score, tokens / kGroup + 1}, {&SparseScratch::match, size_t(s.H) * most(s, tokens)}}};
+}
+
 // Norm and rotation of `heads` rows of `width` values a token, `ld` values apart from token to token, in place.
 void encode_turned(Queue& q, View x, View w, uint32_t heads, uint32_t width, uint32_t ldh, uint32_t ld, const Rotation& turn, uint32_t pos, uint32_t T) {
   id<MTLComputeCommandEncoder> e = start(q, "rmsnorm_rows", {x, w, x, x});
@@ -43,12 +53,8 @@ Rotation::Rotation(Queue& q, uint32_t capacity) : cs(q.alloc(size_t(capacity) * 
   }
 }
 
-SparseScratch::SparseScratch(Queue& dev, const SparseShape& s, uint32_t n, uint32_t tokens) : rows(n), capacity(tokens) {
-  const auto words = [&](size_t count, size_t width) { return dev.alloc(count * width * 4); };
-  const uint32_t step = std::min(n, kStep);
-  rounded = words(n, std::max(s.D, s.H * kHead)), q = words(n, size_t(s.H) * 2 * kHead), index_q = words(n, (s.IH + 1) * kIndex);
-  score = words(step, tokens / kGroup + 1), chosen = words(n, s.budget), match = words(step, size_t(s.H) * most(s, tokens));
-  y = words(n, size_t(s.H) * kHead);
+SparseScratch::SparseScratch(Queue& dev, const SparseShape& s, uint32_t rows, uint32_t capacity) {
+  make(dev, *this, widths(s), rows), make(dev, *this, step_widths(s, capacity), std::min(rows, kStep));
 }
 
 SparseAttention::SparseAttention(Queue& q, const StageWeights& w, const MetalStageBuffers& buffers, const std::string& attn, uint32_t budget) {
@@ -73,9 +79,13 @@ SparseState SparseAttention::state(Queue& q, uint32_t capacity) const {
 
 void SparseAttention::encode(Queue& q, View x, View out, const SparseState& state, const Rotation& turn, const SparseScratch& t, uint32_t pos, uint32_t T) const {
   const SparseShape& s = shape_;
-  if (T > t.rows) throw std::length_error("more tokens than the sparse attention's scratch rows hold");
-  if (T > state.capacity || pos > state.capacity - T || state.capacity > t.capacity) throw std::length_error("the session is full: its keys are for " + std::to_string(state.capacity) + " tokens");
-  need(turn.cs, uint64_t(pos + T) * SparseShape::kPairs * 4, "the rotation's table");
+  if (T > state.capacity || pos > state.capacity - T) throw std::length_error("the session is full: its keys are for " + std::to_string(state.capacity) + " tokens");
+  fits(t, widths(s), T), fits(t, step_widths(s, pos + T), std::min(T, SparseScratch::kStep));
+  const uint64_t row = uint64_t(s.KV) * kHead * 4;
+  need(state.k, state.capacity * row, "the session's keys"), need(state.v, state.capacity * row, "the session's values");
+  need(state.index, uint64_t(state.capacity / kGroup) * kIndex * 4, "the session's index keys");
+  need(state.tail, uint64_t(kGroup) * kIndex * 4, "the unfinished group's keys");
+  for (const View& v : {turn.cs, turn.sn}) need(v, uint64_t(pos + T) * SparseShape::kPairs * 4, "the rotation's table");
   need(x, uint64_t(T) * s.D * 4, "the attention's input");
   need(out, uint64_t(T) * s.D * 4, "the attention's output");
   const size_t at = size_t(pos) * s.KV * kHead * 4;

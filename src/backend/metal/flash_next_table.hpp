@@ -22,7 +22,6 @@ class TableInjection {
   // The rows between the operators, for `rows` tokens a pass.
   struct Scratch {
     Scratch(Queue& q, const Shape& s, uint32_t rows);
-    uint32_t rows = 0;
     View key, normed, value, open, gated;
   };
   // Adds the injection of the tokens' unpacked rows [T][width()] to h [T][S][D] and moves the history on by T tokens.

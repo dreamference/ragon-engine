@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -29,6 +30,24 @@ inline void groups(Queue& q, id<MTLComputeCommandEncoder> e, NSUInteger x, NSUIn
 
 inline void need(const View& v, uint64_t bytes, const char* what) {
   if (v.empty() || v.off > [v.buf length] || [v.buf length] - v.off < bytes) throw std::length_error(std::string(what) + " is too small");
+}
+
+// A view of the scratch struct S and the 4-byte values it holds for each token.
+template <class S>
+struct Width {
+  View S::*view;
+  size_t values;
+};
+template <class S, size_t N>
+void make(Queue& q, S& scratch, const std::array<Width<S>, N>& widths, uint32_t rows) {
+  for (const auto& [view, values] : widths)
+    if (values) scratch.*view = q.alloc(rows * values * 4);
+}
+// Throws std::length_error unless every view holds T tokens of these widths: a scratch may be another block's.
+template <class S, size_t N>
+void fits(const S& scratch, const std::array<Width<S>, N>& widths, uint32_t T) {
+  for (const auto& [view, values] : widths)
+    if (values) need(scratch.*view, uint64_t(T) * values * 4, "a scratch buffer of this block");
 }
 
 using Dims = std::vector<uint64_t>;

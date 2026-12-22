@@ -4,10 +4,17 @@
 
 namespace ragon::metal::flash_next {
 
-TableInjection::Scratch::Scratch(Queue& q, const Shape& s, uint32_t n) : rows(n) {
-  const auto f32 = [&](size_t width) { return q.alloc(n * width * 4); };
-  key = f32(s.S * s.D), normed = f32(s.S * s.D), value = f32(s.D), open = f32(s.S), gated = f32(s.S * s.D);
+namespace {
+
+std::array<Width<TableInjection::Scratch>, 5> widths(const Shape& s) {
+  using t = TableInjection::Scratch;
+  const size_t token = size_t(s.S) * s.D;
+  return {{{&t::key, token}, {&t::normed, token}, {&t::value, s.D}, {&t::open, s.S}, {&t::gated, token}}};
 }
+
+}  // namespace
+
+TableInjection::Scratch::Scratch(Queue& q, const Shape& s, uint32_t rows) { make(q, *this, widths(s), rows); }
 
 TableInjection::TableInjection(Queue& q, const StageWeights& w, const MetalStageBuffers& buffers, const std::string& ple) {
   Shape& s = shape_;
@@ -23,7 +30,7 @@ TableInjection::TableInjection(Queue& q, const StageWeights& w, const MetalStage
 void TableInjection::encode(Queue& q, View h, View rows, View history, const Scratch& t, uint32_t T) const {
   const Shape& s = shape_;
   const uint64_t row = uint64_t(s.S) * s.D * 4;
-  if (T > t.rows) throw std::length_error("more tokens than the injection's scratch rows hold");
+  fits(t, widths(s), T);
   need(h, T * row, "the streams' buffer");
   need(rows, uint64_t(T) * width() * 4, "the table rows' buffer");
   need(history, kReach * row, "the injection's history");

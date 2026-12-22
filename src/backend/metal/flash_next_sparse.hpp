@@ -35,7 +35,6 @@ struct SparseState {
 struct SparseScratch {
   static constexpr uint32_t kStep = 64;
   SparseScratch(Queue& q, const SparseShape& s, uint32_t rows, uint32_t capacity);
-  uint32_t rows = 0, capacity = 0;
   View rounded, q, index_q, score, chosen, match, y;
 };
 

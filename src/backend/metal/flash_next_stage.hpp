@@ -25,6 +25,7 @@ struct RangeState {
   };
   std::vector<Layer> layers;
   uint32_t pos = 0;
+  const class LayerRange* range = nullptr;  // the one it was made for
 };
 
 class LayerRange {

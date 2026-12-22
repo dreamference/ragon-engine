@@ -18,7 +18,6 @@ struct MoeShape {
 // The rows between the operators, for `rows` tokens a pass; one serves every layer of a stage.
 struct MoeScratch {
   MoeScratch(Queue& q, const MoeShape& s, uint32_t rows);
-  uint32_t rows = 0;
   View router, expert, weight;         // [T][E], [T][kPicks] twice
   View order, batches, groups, start;  // moe_plan's
   View rounded, z, y;                  // [T][D], [T kPicks][M], [T kPicks][D]

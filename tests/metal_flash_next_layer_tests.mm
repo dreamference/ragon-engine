@@ -70,7 +70,7 @@ void experts(Queue& q, const Stage& stage, const ref::Moe& m, const Floats& x, c
   for (size_t i = 0; i < T; ++i) ref::round_nvfp4(&x[i * D], D, block.input_scale(), &rounded[i * D]);
   fn::encode_nvfp4_round(q, put(q, x), t.rounded, block.input_scale(), n, uint32_t(D));
   q.sync();
-  check(get(t.rounded, x.size()) == rounded, at + "the experts' input rounded to NVFP4: the reference's bits");
+  check(ref::same_bits(get(t.rounded, x.size()), rounded), at + "the experts' input rounded to NVFP4: the reference's bits");
   check(rounded != x, at + "the experts' input, caught: not rounded");
   float widest = 0;
   for (size_t e = 0; e < m.E; ++e) widest = std::max(widest, m.in_scale[e * 3 + 2]);
@@ -96,7 +96,7 @@ void experts(Queue& q, const Stage& stage, const ref::Moe& m, const Floats& x, c
   fill(t.z, z);
   block.encode_down_round(q, t, n);
   q.sync();
-  check(get(t.z, P * M) == zr, at + "the down products' inputs rounded to NVFP4: the reference's bits");
+  check(ref::same_bits(get(t.z, P * M), zr), at + "the down products' inputs rounded to NVFP4: the reference's bits");
   check(zw != zr, at + "the down products' inputs, caught: one input scale for all experts");
   fill(t.z, zr);
   block.encode_down(q, t, n);
@@ -166,7 +166,7 @@ void injection(Queue& q, const Stage& stage, const ref::TableInjection& r, const
   r.taps(sum, up(normed), kept), r.taps(wrong, up(normed), kept2, LayerFault::kConvUndilated);
   for (size_t i = 0; i < sum.size(); ++i) sum[i] += h[i], wrong[i] += h[i];
   judge(at + "the short convolution", ref::kOperator, largest(get(streams, T * W), sum, D), "its taps one token apart", largest(get(streams, T * W), wrong, D));
-  check(get(history, before.size()) == down(kept), at + "the convolution's history: the last nine rows");
+  check(ref::same_bits(get(history, before.size()), down(kept)), at + "the convolution's history: the last nine rows");
 }
 
 // The sparse attention's kernels for tokens pos .. pos + T - 1 of a session with random keys and values.
@@ -323,7 +323,7 @@ void small(Queue& q, const std::string& dir) {
   const View rounded = q.alloc(x.size() * 4);
   fn::encode_nvfp4_round(q, put(q, x), rounded, t.floats("round4.scale")[0], uint32_t(x.size() / D), uint32_t(D));
   q.sync();
-  check(get(rounded, y.size()) == y, "activations rounded to NVFP4: the values of the format's definition");
+  check(ref::same_bits(get(rounded, y.size()), y), "activations rounded to NVFP4: the values of the format's definition");
   routing(q, fn::MoeBlock(q, *stage.weights, *stage.buffers, a.moe.prefix));
   for (const size_t T : {1, 3, 19}) {
     const Floats h(in.begin() + long(5 * W), in.begin() + long((5 + T) * W));
@@ -349,17 +349,41 @@ void small(Queue& q, const std::string& dir) {
   for (size_t i = 0; i < 60 * budget; ++i) bad += g[i] >= 0 && int64_t(got.groups.at(1)[i]) != g[i];
   check(bad == 0, "small layer 1, the key groups of 60 tokens");
   const Passed whole = run(q, range, in, table, chunks, W, budget, all, true, false);
-  check(whole.streams.at(0) == got.streams.at(1), "small layers, handed to the GPU layer by layer: the same bits");
+  check(ref::same_bits(whole.streams.at(0), got.streams.at(1)), "small layers, handed to the GPU layer by layer: the same bits");
   const Passed bare = run(q, range, in, Floats(table.size()), chunks, W, budget, all);
   check(ref::worst(bare.streams.at(0), t.floats("out.streams.0"), D) > ref::kStreams, "small layer 0, caught: empty table rows");
 
   fn::RangeState state = range.state(q);
-  const View h = q.alloc(38 * W * 4), rows = q.alloc(38 * D * 4);
-  refused<std::length_error>("more tokens than a pass takes", [&] { range.encode(q, h, rows, state, 38); });
-  refused<std::length_error>("streams of fewer tokens", [&] { range.encode(q, h.at(2 * W * 4), rows, state, 37); });
-  refused<std::length_error>("table rows of fewer tokens", [&] { range.encode(q, h, rows.at(2 * D * 4), state, 37); });
+  const View h = q.alloc(38 * W * 4), rows = q.alloc(38 * D * 4), row = q.alloc(D * 4);
+  const auto refuse = [&](const std::string& what, const auto& call) { refused_untouched<std::length_error>(q, what, {h, rows, row, state.layers[1].sparse.k}, call); };
+  refuse("more tokens than a pass takes", [&] { range.encode(q, h, rows, state, 38); });
+  refuse("streams of fewer tokens", [&] { range.encode(q, h.at(2 * W * 4), rows, state, 37); });
+  refuse("table rows of fewer tokens", [&] { range.encode(q, h, rows.at(2 * D * 4), state, 37); });
   state.pos = 60;
-  refused<std::length_error>("a token past the session's end", [&] { range.encode(q, h, rows, state, 1); });
+  refuse("a token past the session's end", [&] { range.encode(q, h, rows, state, 1); });
+  const fn::LayerRange other(q, *stage.weights, *stage.buffers, kRoot, 0, 2, 1, 8, budget);
+  fn::RangeState theirs = other.state(q);
+  refuse("another range's state", [&] { range.encode(q, h, rows, theirs, 1); });
+  // Scratch rows and state made for a smaller shape, or a shorter session.
+  const fn::MoeBlock moe(q, *stage.weights, *stage.buffers, a.moe.prefix);
+  fn::MoeShape half = moe.shape();
+  half.M /= 2;
+  const fn::MoeScratch narrow(q, half, 1);
+  refuse("the experts' scratch of a narrower layer", [&] { moe.encode(q, rows, row, narrow, 1); });
+  const fn::TableInjection inject(q, *stage.weights, *stage.buffers, kLayers + "0.ple.");
+  fn::Shape two = inject.shape();
+  two.S = 2;
+  const fn::TableInjection::Scratch few(q, two, 1);
+  const View history = inject.history(q);
+  refuse("the injection's scratch of fewer streams", [&] { inject.encode(q, h, rows, history, few, 1); });
+  const fn::SparseAttention sparse(q, *stage.weights, *stage.buffers, kLayers + "1.self_attn.", budget);
+  const fn::Rotation turn(q, 40);
+  const fn::SparseScratch brief(q, sparse.shape(), 1, 8);
+  fn::SparseState past = sparse.state(q, 40);
+  refuse("the attention's scratch of a shorter session", [&] { sparse.encode(q, rows, row, past, turn, brief, 38, 1); });
+  const fn::SparseScratch enough(q, sparse.shape(), 1, 60);
+  past.capacity = 60;
+  refuse("a session's keys for fewer tokens than it says", [&] { sparse.encode(q, rows, row, past, turn, enough, 38, 1); });
 }
 
 void real(Queue& q, const std::string& dir, const std::string& file) {

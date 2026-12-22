@@ -44,6 +44,7 @@ LayerRange::LayerRange(Queue& q, const StageWeights& w, const MetalStageBuffers&
 
 RangeState LayerRange::state(Queue& q) const {
   RangeState s;
+  s.range = this;
   for (const Layer& l : layers_)
     s.layers.push_back({l.delta ? l.delta->state(q) : State{}, l.sparse ? l.sparse->state(q, capacity_) : SparseState{}, l.table ? l.table->history(q) : View{}});
   return s;
@@ -52,7 +53,7 @@ RangeState LayerRange::state(Queue& q) const {
 void LayerRange::encode(Queue& q, View h, View table, RangeState& state, uint32_t T, const std::function<void(uint32_t)>& after) const {
   if (!T || T > rows_) throw std::length_error("a pass is 1 to " + std::to_string(rows_) + " tokens");
   if (T > capacity_ || state.pos > capacity_ - T) throw std::length_error("the session is full: " + std::to_string(capacity_) + " tokens");
-  if (state.layers.size() != layers_.size()) throw std::length_error("the state is of another range");
+  if (state.range != this) throw std::length_error("the state is of another range");
   need(h, uint64_t(T) * shape_.S * shape_.D * 4, "the streams' buffer");
   if (table_width_) need(table, uint64_t(T) * table_width_ * 4, "the table rows' buffer");
   for (size_t i = 0; i < layers_.size(); ++i) {

@@ -19,14 +19,17 @@ struct MoeArgs {
 MoeArgs args(const MoeShape& s, uint32_t T) { return {s.D, s.M, s.E, T * kPicks, T == 1 ? 1u : 8u}; }
 uint64_t address(View v) { return [v.buf gpuAddress] + v.off; }
 
+std::array<Width<MoeScratch>, 12> widths(const MoeShape& s) {
+  using t = MoeScratch;
+  return {{{&t::router, s.E}, {&t::expert, kPicks}, {&t::weight, kPicks}, {&t::order, kPicks}, {&t::batches, 3 * kPicks},
+           {&t::rounded, s.D}, {&t::z, size_t(kPicks) * s.M}, {&t::y, size_t(kPicks) * s.D}, {&t::gate, s.M}, {&t::up, s.M},
+           {&t::down, s.D}, {&t::open, 1}}};
+}
+
 }  // namespace
 
-MoeScratch::MoeScratch(Queue& q, const MoeShape& s, uint32_t n) : rows(n) {
-  const auto words = [&](size_t width) { return q.alloc(n * width * 4); };
-  router = words(s.E), expert = words(kPicks), weight = words(kPicks), order = words(kPicks), batches = words(3 * kPicks);
-  groups = q.alloc(6 * 4), start = q.alloc((size_t(s.E) + 1) * 4);
-  rounded = words(s.D), z = words(size_t(kPicks) * s.M), y = words(size_t(kPicks) * s.D);
-  gate = words(s.M), up = words(s.M), down = words(s.D), open = words(1);
+MoeScratch::MoeScratch(Queue& q, const MoeShape& s, uint32_t rows) : groups(q.alloc(6 * 4)), start(q.alloc((size_t(s.E) + 1) * 4)) {
+  make(q, *this, widths(s), rows);
 }
 
 MoeBlock::MoeBlock(Queue& q, const StageWeights& w, const MetalStageBuffers& buffers, const std::string& mlp) : buffers_(buffers) {
@@ -61,7 +64,8 @@ MoeBlock::MoeBlock(Queue& q, const StageWeights& w, const MetalStageBuffers& buf
 
 void MoeBlock::encode(Queue& q, View x, View out, const MoeScratch& t, uint32_t T) const {
   const MoeShape& s = shape_;
-  if (T > t.rows) throw std::length_error("more tokens than the experts' scratch rows hold");
+  fits(t, widths(s), T);
+  need(t.start, (uint64_t(s.E) + 1) * 4, "the plan's counts");
   need(x, uint64_t(T) * s.D * 4, "the experts' input");
   need(out, uint64_t(T) * s.D * 4, "the experts' output");
   encode_bf16(q, router_, x, t.router, T, 1);

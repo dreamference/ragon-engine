@@ -1,6 +1,7 @@
 #include "backend/metal/flash_next.hpp"
 
 #include <algorithm>
+#include <array>
 #include <stdexcept>
 
 #include "backend/metal/args.hpp"
@@ -12,14 +13,17 @@ namespace {
 
 constexpr float kEps = 1e-6f;
 
+// The scratch views and the f32 values a token each holds; none of the DeltaNet's for a shape without one.
+std::array<Width<Scratch>, 12> widths(const Shape& s) {
+  using t = Scratch;
+  return {{{&t::normed, size_t(s.S) * s.D}, {&t::up, size_t(s.S) * s.D}, {&t::low, s.L}, {&t::inject, s.S},
+           {&t::mixed, s.D}, {&t::out, s.D}, {&t::x, s.conv()}, {&t::z, s.values()}, {&t::y, s.values()},
+           {&t::a, s.Hv}, {&t::b, s.Hv}, {&t::rounded, std::max(s.D, s.values())}}};
+}
+
 }  // namespace
 
-Scratch::Scratch(Queue& q, const Shape& s, uint32_t n) : rows(n) {
-  const auto f32 = [&](size_t width) { return width ? q.alloc(n * width * 4) : View{}; };  // none of a DeltaNet's for the head
-  normed = f32(s.S * s.D), up = f32(s.S * s.D), low = f32(s.L), inject = f32(s.S), mixed = f32(s.D), out = f32(s.D);
-  x = f32(s.conv()), z = f32(s.values()), y = f32(s.values()), a = f32(s.Hv), b = f32(s.Hv);
-  rounded = f32(std::max(s.D, s.values()));
-}
+Scratch::Scratch(Queue& q, const Shape& s, uint32_t rows) { make(q, *this, widths(s), rows); }
 
 GatedResidual::GatedResidual(const StageWeights& w, const MetalStageBuffers& buffers, const std::string& prefix, bool injects) {
   Shape& s = shape_;
@@ -34,7 +38,7 @@ GatedResidual::GatedResidual(const StageWeights& w, const MetalStageBuffers& buf
 
 void GatedResidual::mix(Queue& q, View h, const Scratch& t, uint32_t T) const {
   const Shape& s = shape_;
-  if (T > t.rows) throw std::length_error("more tokens than the scratch rows hold");
+  fits(t, widths(s), T);
   need(h, uint64_t(T) * s.S * s.D * 4, "the streams' buffer");
   const float per_stream = 1.0f / float(s.S);  // both gates read their products divided by the stream count
   encode_stream_norm(q, s, norm_, h, t.normed, T);
@@ -73,6 +77,7 @@ State DeltaNetBlock::state(Queue& q) const {
 
 void DeltaNetBlock::encode(Queue& q, View h, const State& state, const Scratch& t, uint32_t T) const {
   const Shape& s = shape_;
+  fits(t, widths(s), T);
   need(state.conv, uint64_t(3) * s.conv() * 4, "the taps' state");
   need(state.S, uint64_t(s.values()) * s.Dk * 4, "the recurrent state");
   residual_.mix(q, h, t, T);
@@ -94,6 +99,7 @@ void encode_embedding(Queue& q, const Shape& s, const Matrix& embedding, const u
   if (embedding.K != s.D) throw std::length_error("the embedding matrix is not as wide as a stream");
   for (uint32_t i = 0; i < T; ++i)
     if (tokens[i] >= embedding.N) throw std::out_of_range("token " + std::to_string(tokens[i]) + " is past the embedding matrix");
+  need(embedding.w, uint64_t(embedding.N) * embedding.K * 2, "the embedding matrix's buffer");
   need(ids, uint64_t(T) * s.S * 4, "the ids' buffer");
   need(h, uint64_t(T) * s.S * s.D * 4, "the streams' buffer");
   for (uint32_t i = 0; i < T * s.S; ++i) ids.host<uint32_t>()[i] = tokens[i / s.S];
@@ -169,10 +175,11 @@ void encode_recurrence(Queue& q, const Shape& s, View x, View a, View b, View S,
 }
 
 void encode_gated_norm(Queue& q, const Shape& s, View w, View y, View z, uint32_t T) {
-  id<MTLComputeCommandEncoder> e = start(q, "rmsnorm_rows", {y, w, z, y});
-  bind_args(e, 4, NormArgs{s.Dv, s.Hv, s.values(), s.Dv, s.values(), s.Dv, kEps, 4, 1, 0, 0});
+  id<MTLComputeCommandEncoder> e = start(q, "rmsnorm_rows", {y, w, y, y});
+  bind_args(e, 4, NormArgs{s.Dv, s.Hv, s.values(), s.Dv, s.values(), s.Dv, kEps, 3, 1, 0, 0});
   [e setBuffer:y.buf offset:y.off atIndex:5];
   groups(q, e, size_t(T) * s.Hv);
+  threads(q, start(q, "sigmoid_mul", {y, z}), MTLSizeMake(size_t(T) * s.values(), 1, 1));
 }
 
 void encode_stream_inject(Queue& q, const Shape& s, View gate, View y, View h, uint32_t T) {
