@@ -6,14 +6,15 @@
 #include <nlohmann/json.hpp>
 
 #include "advisor/packed_half.hpp"
-#include "advisor/packed_pressure.hpp"
+#include "advisor/packed_preflight.hpp"
 
 using namespace ragon::advisor;
 namespace {
 constexpr size_t window = 32;
 struct Destination final : PackedDestination {
   std::vector<uint8_t> block;
-  std::array<std::array<uint8_t, window>, 4> staging{};
+  // The largest ordinary fixture tensor is 96 bytes. An oversized read must reach the 32-byte copy assertion.
+  std::array<std::array<uint8_t, 3 * window>, 4> staging{};
   size_t max_copy = 0;
   explicit Destination(size_t size) : block(size, 0) {}
   uint8_t* host(size_t lane) override { return staging.at(lane).data(); }
@@ -45,6 +46,16 @@ int main(int argc, char** argv) try {
     }
     throw std::runtime_error("memory limit failed open");
   };
+  for (int stage : {0, 1}) {
+    auto receipt = packed_receipt(stage, "pinned", memory, 0, 10000);
+    verify_packed_peer(receipt, stage, "pinned", 13600);
+    refuses([&] { verify_packed_peer(receipt, 1 - stage, "pinned", 10000); });
+    refuses([&] { verify_packed_peer(receipt, stage, "other", 10000); });
+    refuses([&] { verify_packed_peer(receipt, stage, "pinned", 9999); });
+    refuses([&] { verify_packed_peer(receipt, stage, "pinned", 13601); });
+    receipt["total_mb"] = 65536;
+    refuses([&] { verify_packed_peer(receipt, stage, "pinned", 10000); });
+  }
   --memory.dedicated_mb;
   refuses([&] { pressure.admit(memory, planned, 0); });
   refuses([&] { pressure.sample(memory, 1); });

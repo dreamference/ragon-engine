@@ -61,7 +61,9 @@ def main() -> int:
     parser.add_argument("--cuts", default="", help="ordered cut indices, e.g. 24 or 12,24,36")
     parser.add_argument("--print-enabled", action="store_true",
                         help="report the local pair switch for the two-box Spark launcher")
-    parser.add_argument("--engine", default="ragon-glm53-pair")
+    parser.add_argument("--packed-check", choices=("inventory", "load", "projection", "prefill", "decode"),
+                        help="run a packed Windows stage check")
+    parser.add_argument("--engine", help="override the selected engine executable")
     options, native = parser.parse_known_args()
     config = options.config or os.environ.get("DREAMFERENCE_CONFIG_PATH")
     if not config:
@@ -75,10 +77,15 @@ def main() -> int:
     for name in ENV.values():
         env.pop(name, None)
     env.update(switch)
-    command = [options.engine, *args]
+    if options.packed_check and (options.cuts != "24" or "--stage-cuts" not in args):
+        raise ValueError("the packed stage requires the enabled feature and --cuts 24")
+    if options.packed_check:
+        args.extend(["--mode", options.packed_check])
+    engine = options.engine or ("ragon-advisor-packed" if options.packed_check else "ragon-glm53-pair")
+    command = [engine, *args]
     if os.name == "nt":
         return subprocess.call(command, env=env)
-    os.execvpe(options.engine, command, env)
+    os.execvpe(engine, command, env)
 
 
 if __name__ == "__main__":
