@@ -2547,22 +2547,28 @@ kernel void ane_add(device const half* y [[buffer(0)]], device float* h [[buffer
 
 // ---- Qwen3.8-Flash-Next's DeltaNet block (flash_next.mm): four residual streams a token ------------------------------
 
+// A float's magnitude bits as m * 2^(l - 149), m below 2^24; subnormals have l = 0 too.
+static inline uint4 f32_m(uint4 a) { return (a & 0x7FFFFFu) | (uint4(a > 0x7FFFFFu) << 23); }
+static inline uint4 f32_l(uint4 a) { return max(a >> 23, 1u) - 1u; }
+
 // Rounds activations to the format of an MXFP8 projection's weights: 32 values share the smallest power of two 2^k that
-// keeps them within E4M3's 448. A block whose step would be a subnormal float (all below 2^-109) becomes zero.
-kernel void mxfp8_round(device const float4* x [[buffer(0)]], device float4* y [[buffer(1)]],
+// keeps them within E4M3's 448; ties go to even. On the bits, because the GPU has no float for 2^k or a step below
+// 2^-126, while the values themselves are floats: 32 times 2^-110 have k = -118 and come back as they are.
+kernel void mxfp8_round(device const uint4* x [[buffer(0)]], device uint4* y [[buffer(1)]],
                         uint i [[thread_position_in_grid]]) {
-  float4 v[8];
-  float top = 0;
+  uint4 top = 0;
+  for (uint j = 0; j < 8; ++j) top = max(top, x[(ulong)i * 8 + j] & 0x7FFFFFFFu);
+  top = max(max(top.x, top.y), max(top.z, top.w));
+  // Exponents count from 2^-149, the smallest float. A mantissa above 1.75 carries: k = ceil(log2(top / 448)).
+  const uint m0 = f32_m(top).x, z0 = clz(m0);
+  const int k = int(f32_l(top).x + 31 - z0) - 8 + int(m0 << z0 > 0xE0000000u);
   for (uint j = 0; j < 8; ++j) {
-    v[j] = x[(ulong)i * 8 + j];
-    const float4 m = fabs(v[j]);
-    top = max(top, max(max(m.x, m.y), max(m.z, m.w)));
-  }
-  const int k = int((as_type<uint>(top) + 0x1FFFFFu) >> 23) - 135;  // a mantissa above 1.75 carries: ceil(log2(top / 448))
-  for (uint j = 0; j < 8; ++j) {
-    // Three mantissa bits below the value's own exponent, which stops at E4M3's smallest, k - 6.
-    const int4 e = max(int4(as_type<uint4>(v[j]) >> 23 & 0xFFu) - 127, k - 6) - 3;
-    y[(ulong)i * 8 + j] = k < -117 ? float4(0) : rint(v[j] * as_type<float4>((127 - e) << 23)) * as_type<float4>((127 + e) << 23);
+    const uint4 v = x[(ulong)i * 8 + j], a = v & 0x7FFFFFFFu, m = f32_m(a), l = f32_l(a);
+    // Three mantissa bits below the value's own exponent, which stops at E4M3's smallest, k - 6: d bits of m go.
+    const uint4 d = uint4(clamp(max(int4(l + 31 - clz(m)), k - 6) - 3 - int4(l), 0, 25));
+    const uint4 q = m >> d, rest = m - (q << d);
+    const uint4 r = (q + uint4(2 * rest + (q & 1) > (uint4(1) << d))) << d;  // 0, or 2^23 and more when l > 0
+    y[(ulong)i * 8 + j] = (v & 0x80000000u) | select((l << 23) + r, uint4(0), r == 0);
   }
 }
 
