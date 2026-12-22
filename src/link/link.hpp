@@ -117,10 +117,9 @@ class Link {
   bool next(Event* e, Ms wait, uint32_t expected_epoch = 0);
   void attach(EpochOwner& owner);
   void detach(EpochOwner& owner);
-  void abort_epoch(uint32_t epoch);
+  void abort_epoch(uint32_t epoch, Code reason = Code::kPeerLost);
   uint32_t epoch() const;
   bool wait_up(Ms wait);
-  void disconnect(uint32_t epoch);  // fail waiters on this epoch when the next hop cannot forward their requests
   LinkStats stats() const;
   bool stopped() const;
   void stop();
@@ -194,7 +193,8 @@ class Link {
   uint32_t last_open_ = 0;     // last number issued for an OPEN or a return mailbox
   uint32_t open_epoch_ = 0;    // the connection epoch_open_ belongs to
   uint32_t epoch_open_ = 0;    // the highest number of an OPEN on that connection
-  uint32_t drain_epoch_ = 0;   // a connection to end because the session numbers are used up; it takes no more messages
+  uint32_t drain_epoch_ = 0;   // awaiting the I/O thread; no more session messages are admitted
+  Code drain_reason_ = Code::kPeerLost;
   struct Received {
     uint64_t held = 0;  // payload bytes received and not yet taken by the stage
     uint64_t due = 0;   // payload bytes the stage took, to return to the sender as CREDIT

@@ -103,7 +103,7 @@ void StageNode::drain_out() {
     for (auto it = sessions_.begin(); it != sessions_.end();) {
       if (it->second.out_epoch == e.epoch) {
         // The last hop's front saw this DOWN directly. An interior hop carries it back to the waiting front.
-        if (!last_) in_.disconnect(it->second.in_epoch);
+        if (!last_) in_.abort_epoch(it->second.in_epoch);
         it = sessions_.erase(it);
       } else {
         ++it;
@@ -153,7 +153,7 @@ void StageNode::loop() {
         if (stage_ == 1 && !msg.h.rows) msg.h.rows = id;
         if (out_->open(s.out_epoch, msg.h, std::move(msg.payload), &s.out_id) != Code::kNone) {
           // No downstream conversation exists to carry a terminal answer back round the ring.
-          in_.disconnect(e.epoch);
+          in_.abort_epoch(e.epoch);
           continue;
         }
       } else if (out_) {
@@ -162,7 +162,7 @@ void StageNode::loop() {
         if (meta.contains("reply_epoch")) {
           const auto& epoch = meta["reply_epoch"];
           if (!epoch.is_number_unsigned() || epoch.get<uint64_t>() > UINT32_MAX) {
-            in_.disconnect(e.epoch);
+            in_.abort_epoch(e.epoch);
             continue;
           }
           // A front whose return epoch ended already failed this request. Leave newer mailboxes alone.
@@ -177,7 +177,7 @@ void StageNode::loop() {
     if (msg.h.kind == Kind::Cancel || msg.h.kind == Kind::Close) {
       if (!last_ || (msg.h.kind == Kind::Cancel && !msg.payload.empty())) {
         if (last_) msg.h.kind = Kind::Error;
-        if (forward(s, msg.h, std::move(msg.payload)) != Code::kNone) in_.disconnect(e.epoch);
+        if (forward(s, msg.h, std::move(msg.payload)) != Code::kNone) in_.abort_epoch(e.epoch);
       }
       sessions_.erase(it);
       continue;
@@ -190,7 +190,7 @@ void StageNode::loop() {
       uint32_t code = uint32_t(Code::kProtocol);
       std::vector<uint8_t> payload(sizeof(code));
       std::memcpy(payload.data(), &code, sizeof(code));
-      if (forward(s, terminal, std::move(payload)) != Code::kNone) in_.disconnect(e.epoch);
+      if (forward(s, terminal, std::move(payload)) != Code::kNone) in_.abort_epoch(e.epoch);
       sessions_.erase(it);
       continue;
     }
@@ -221,7 +221,7 @@ void StageNode::loop() {
       }
     }
     if (c != Code::kNone) {
-      in_.disconnect(e.epoch);
+      in_.abort_epoch(e.epoch);
       sessions_.erase(it);
     }
   }
