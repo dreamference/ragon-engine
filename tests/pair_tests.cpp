@@ -118,6 +118,7 @@ class Standin final : public StageModel {
   bool has_head() const override { return last_ + 1 == kModel.stages; }
   void open(uint32_t s) override {
     hist_[s] = std::vector<History>(last_ - first_ + 1);
+    opened.push_back(s);
     open_ = int(hist_.size());
   }
   void close(uint32_t s) override {
@@ -125,6 +126,7 @@ class Standin final : public StageModel {
     seen_.erase(s);
     open_ = int(hist_.size());
   }
+  std::vector<uint32_t> opened;  // the sessions in the order opened; read it once the stage has answered them
   int open_count() const { return open_; }  // readable from another thread
   // Called at the end of every run on the thread that runs it (stage 1: the server's); set before that thread starts.
   void set_on_run(std::function<void()> f) { on_run_ = std::move(f); }
@@ -1441,11 +1443,11 @@ void test_reuse_stage1_off() {
            std::string("reuse, stage 1 without: a RESUME OPEN naming drafts is refused by ERROR protocol, opening "
                        "nothing: ") + t.what + " (" + why + ")");
   }
-  r.open(302, flag::kResume, 0, offer(30, {}, p));
+  r.open(306, flag::kResume, 0, offer(30, {}, p));
   Message m;
-  const bool acked = r.answer(302, Ms(2000), &m) && m.h.kind == Kind::Ack && m.h.step == 0;
+  const bool acked = r.answer(306, Ms(2000), &m) && m.h.kind == Kind::Ack && m.h.step == 0;
   expect(acked && r.s1->model.open_count() == 1, "reuse, stage 1 without: the offer without drafts is answered by ACK 0");
-  r.send(Kind::Close, 302, 0, 0);
+  r.send(Kind::Close, 306, 0, 0);
 }
 
 // Stage 1 admits an OPEN only when its RESUME flag, payload and step agree: a flagged OPEN with missing or
@@ -1858,17 +1860,17 @@ void test_draft_reuse_refused() {
     RawStage0 r(1 << 20);
     nlohmann::json j = nlohmann::json::parse(offer(30, {}, p));
     j["draft"] = 3;
-    r.open(200, flag::kResume, 0, j.dump());
+    r.open(198, flag::kResume, 0, j.dump());
     Message m;
-    const bool got = r.answer(200, Ms(2000), &m);
+    const bool got = r.answer(198, Ms(2000), &m);
     const std::string why = got && m.payload.size() > 4 ? std::string(m.payload.begin() + 4, m.payload.end()) : "";
     expect(got && m.h.kind == Kind::Error && Code(error_code(m)) == Code::kProtocol &&
                why.find("with drafts") != std::string::npos && r.s1->model.open_count() == 0,
            "draft with reuse: stage 1 refuses a RESUME OPEN with drafts by ERROR protocol, opening nothing (" + why +
                ")");
     // So is one naming drafts behind a field the offer's check would refuse first: the reason is still the drafts.
-    r.open(204, flag::kResume, 0, R"({"prompt_tokens":30.0,"draft":3,"reuse":{"stride":8,"have":[],"tokens":[]}})");
-    const bool got4 = r.answer(204, Ms(2000), &m);
+    r.open(199, flag::kResume, 0, R"({"prompt_tokens":30.0,"draft":3,"reuse":{"stride":8,"have":[],"tokens":[]}})");
+    const bool got4 = r.answer(199, Ms(2000), &m);
     const std::string why4 = got4 && m.payload.size() > 4 ? std::string(m.payload.begin() + 4, m.payload.end()) : "";
     expect(got4 && m.h.kind == Kind::Error && Code(error_code(m)) == Code::kProtocol &&
                why4.find("with drafts") != std::string::npos && r.s1->model.open_count() == 0,
@@ -2703,8 +2705,8 @@ void test_admit_rows_checked() {
 // without a store, RESUME that restores a stored point), the n-th allocation on stage 1's server thread fails, for
 // n = 1, 2, ... until the OPEN is admitted untouched. The message's delivery (link next()) and every step that
 // follows are on that thread. Each failure is that OPEN's ERROR oom with nothing open, the server goes on, and the
-// session's window comes back: all the sweep's OPENs go on one session (CANCEL between them), 3,000 ids each,
-// far more than its 32 KiB window holds.
+// session's window comes back: a chunk of the whole 32 KiB window goes on the failed session, which stage 1 drops
+// without an answer.
 void test_admit_oom_sweep() {
   g_context = 4096;
   g_window = 32u << 10;
@@ -2738,11 +2740,12 @@ void test_admit_oom_sweep() {
       r.send(Kind::Close, 900, 0, 0);
       open_count(r, 0);
     }
-    const uint32_t s = 901;
+    uint32_t s = 900;
     int failed = 0;
     bool admitted = false, sends = true, each_oom = true;
     std::string bad;
     for (int n = 1; n <= 300 && !admitted; ++n) {
+      ++s;
       g_fail_fired = 0;
       g_fail_thread = r.s1->thread.get_id();
       g_fail_nth = n;
@@ -2762,6 +2765,7 @@ void test_admit_oom_sweep() {
         each_oom = false;
         bad = "n " + std::to_string(n) + ": " + got;
       }
+      sends = sends && r.send(Kind::Rows, s, 0, 0, std::vector<uint8_t>(32u << 10), 128) == Code::kNone;
       r.send(Kind::Cancel, s, 0, 0);
     }
     expect(admitted && each_oom && sends && failed >= 1,
@@ -2770,11 +2774,116 @@ void test_admit_oom_sweep() {
                "); every send within the window" + (bad.empty() ? "" : " (" + bad + ")"));
     if (c.admitted.rfind("ack", 0) == 0 || c.admitted == "open") r.send(Kind::Close, s, 0, 0);
     open_count(r, 0);
-    r.send(Kind::Open, 950, 0, 0, bytes_of("{\"prompt_tokens\":30}"));
-    expect(open_outcome(r, 950, 1) == "open", std::string("admit oom sweep, ") + c.what + ": the server goes on");
+    r.send(Kind::Open, 2000, 0, 0, bytes_of("{\"prompt_tokens\":30}"));
+    expect(open_outcome(r, 2000, 1) == "open", std::string("admit oom sweep, ") + c.what + ": the server goes on");
   }
   g_window = 0;
   g_context = 1 << 20;
+}
+
+// The link judges no position between chunks, so stage 1 does: after a drafted batch the next one starts at the
+// committed position (the first row and the drafts kept). Any other start, inside the batch or before it, ends that
+// conversation alone, before anything is rewound or run.
+void test_draft_position() {
+  g_context = 4096;
+  const auto p = prompt_of(3, 79);
+  RawStage0 r(0, never(p));
+  const std::vector<uint8_t> batch(4 * kModel.row_bytes);
+  uint32_t s = 800;
+  Message m;
+  r.send(Kind::Open, 799, 0, 0, open_payload(p, 0, 4096));  // the sibling
+  for (uint64_t at : {0ull, 3ull, 4ull, 5ull, 7ull, 8ull}) {
+    r.send(Kind::Open, ++s, 0, 0, open_payload(p, 3, 4096));
+    r.st0.open(s);
+    r.rows(s, p, 0, 3, true);
+    // The prompt's pick and three drafts, then the batch [3, 7): this draft model is never right, so 4 is committed.
+    const bool first = r.answer(s, Ms(2000), &m) && m.h.kind == Kind::Token && m.h.rows == 4;
+    r.send(Kind::Rows, s, 3, flag::kFinal | flag::kDraft, batch, 4);
+    const bool second = r.answer(s, Ms(2000), &m) && m.h.kind == Kind::Token && m.h.step == 3;
+    const uint64_t before = r.s1->model.rows_run();
+    r.send(Kind::Rows, s, at, flag::kFinal | flag::kDraft, batch, 4);
+    const bool got = r.answer(s, Ms(2000), &m);
+    const bool ran = r.s1->model.rows_run() != before;
+    if (at == 4) {
+      expect(first && second && got && m.h.kind == Kind::Token && m.h.step == 4 && ran,
+             "draft position: after [3, 7) with every draft rejected, a batch at 4 runs");
+    } else {
+      expect(first && second && got && Code(error_code(m)) == Code::kProtocol && !ran && open_count(r, 1) == 1,
+             "draft position: a batch at " + std::to_string(at) + " where 4 is due: ERROR protocol before it runs");
+    }
+    r.send(Kind::Close, s, 0, 0);
+  }
+  r.st0.open(799);
+  r.rows(799, p, 0, 3, true);
+  expect(r.answer(799, Ms(2000), &m) && m.h.kind == Kind::Token, "draft position: the sibling still answers");
+  g_context = 1 << 20;
+}
+
+// OPENs reach admission in the order of their numbers: with a conversation decoding, an OPEN of a thousand fragments
+// and then one of a single fragment are queued at once; stage 1 opens both in that order and all three complete on the
+// one connection. Fresh OPENs (a skipped member as padding) and RESUME ones (trailing space, the grammar's only slack),
+// with drafts and with a store.
+void test_open_order() {
+  g_fragment = 4096;
+  const auto p = prompt_of(kReuseChunk, 81), q = prompt_of(kReuseChunk, 82), d = prompt_of(kReuseChunk, 83);
+  struct Case {
+    const char* what;
+    size_t budget;
+    uint32_t k, flags;
+  };
+  for (const Case& c : {Case{"fresh", 0, 0, 0}, Case{"fresh, drafted", 0, 3, 0},
+                        Case{"RESUME, no store", 0, 0, flag::kResume}, Case{"RESUME, a store", size_t(1) << 20, 0, flag::kResume}}) {
+    RawStage0 r(c.budget, c.k ? never(p) : Drafter{});
+    const uint32_t e = r.l0->epoch();
+    const auto payload = [&](const std::vector<uint32_t>& t, size_t pad) {
+      if (c.flags) return bytes_of(offer(t.size(), {}, t) + std::string(pad, ' '));
+      std::vector<uint8_t> out = open_payload(t, c.k, 4096);
+      const std::string member = "\"x\":\"" + std::string(pad, 'a') + "\",";
+      if (pad) out.insert(out.begin() + 1, member.begin(), member.end());
+      return out;
+    };
+    std::vector<Pick> picks;  // the last TOKEN's: the pick, then the drafts
+    const auto token = [&](uint32_t s, uint64_t at, uint32_t want) {
+      Message m;
+      return r.answer(s, Ms(5000), &m) && m.h.kind == Kind::Token && m.h.step == at &&
+             decode_picks(m.payload, m.h.rows, &picks) && !picks.empty() && picks[0].token == want;
+    };
+    const auto acked = [&](uint32_t s) {
+      Message m;
+      return !c.flags || (r.answer(s, Ms(5000), &m) && m.h.kind == Kind::Ack);
+    };
+    const uint32_t n = kReuseChunk;
+    // The sibling decodes: its prompt's pick is in, its next row goes out behind the two OPENs.
+    r.send(Kind::Open, 1, 0, c.flags, payload(d, 0));
+    r.st0.open(1);
+    bool ok = acked(1);
+    r.rows(1, d, 0, n, true);
+    const auto want = standin::reference(kModel, d, 2);
+    ok = ok && token(1, 0, want[0]);
+    expect(ok, std::string("open order, ") + c.what + ": the sibling is decoding");
+    std::vector<uint8_t> big = payload(p, 4u << 20), small = payload(q, 0);
+    std::vector<uint32_t> batch{want[0]};
+    for (size_t i = 1; i < picks.size(); ++i) batch.push_back(picks[i].token);
+    r.st0.run_tokens(1, batch.data(), uint32_t(batch.size()));
+    std::vector<uint8_t> row(batch.size() * kModel.row_bytes);
+    r.st0.read_rows(row.data());
+    const bool sent = r.send(Kind::Open, 2, 0, c.flags, std::move(big)) == Code::kNone &&
+                      r.send(Kind::Open, 3, 0, c.flags, std::move(small)) == Code::kNone &&
+                      r.send(Kind::Rows, 1, n, flag::kFinal | (c.k ? flag::kDraft : 0), std::move(row),
+                             uint32_t(batch.size())) == Code::kNone;
+    for (uint32_t s : {2u, 3u}) {
+      r.st0.open(s);
+      ok = acked(s) && ok;
+      r.rows(s, s == 2 ? p : q, 0, n, true);
+    }
+    const bool t2 = token(2, 0, standin::reference(kModel, p, 1)[0]), t3 = token(3, 0, standin::reference(kModel, q, 1)[0]);
+    const bool t1 = token(1, n, want[1]);
+    expect(sent && ok && t1 && t2 && t3 && r.l0->epoch() == e && open_count(r, 3) == 3,
+           std::string("open order, ") + c.what + ": all three conversations answer on one connection, no ERROR");
+    expect(r.s1->model.opened == std::vector<uint32_t>{1, 2, 3},
+           std::string("open order, ") + c.what + ": stage 1 opened 2 (4 MiB) before 3");
+  }
+  g_fragment = 0;
 }
 
 int main(int argc, char** argv) {
@@ -2804,7 +2913,8 @@ int main(int argc, char** argv) {
                {"admit-mutations", test_admit_mutations}, {"admit-draft-cap", test_admit_draft_cap},
                {"admit-prompt-bounds", test_admit_prompt_bounds}, {"admit-offer-repeats", test_admit_offer_repeats},
                {"admit-fresh-step", test_admit_fresh_step}, {"admit-rows", test_admit_rows_checked},
-               {"admit-oom-sweep", test_admit_oom_sweep}};
+               {"admit-oom-sweep", test_admit_oom_sweep},
+               {"draft-position", test_draft_position}, {"open-order", test_open_order}};
   int ran = 0;
   for (const Case& c : cases) {
     if (only.empty() || only == c.name) {
