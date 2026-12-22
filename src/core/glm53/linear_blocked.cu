@@ -4,7 +4,6 @@
 
 #include <stdexcept>
 
-#include "core/glm53/linear.cuh"
 #include "core/glm53/linear_blocked.hpp"
 #include "core/launch.cuh"
 
@@ -76,31 +75,10 @@ void linear_bf16_f32out(const gpu::bf16* x, int M, const gpu::bf16* w, int N, in
   run("glm53_blocked_f32", x, M, w, N, K, y, s);
 }
 
+bool chosen(Projection most, int M, int N, int K) {
+  if (!valid(M, N, K)) throw std::invalid_argument("glm53 projection: M, N > 0 and K % 8 == 0");
+  return most == Projection::kBlocked && takes(M, N, K);
+}
+
 }  // namespace blocked
-
-namespace {
-
-bool g_allowed = false;
-
-template <typename OutT, typename Kernel>
-Projection launch(Kernel reference, Kernel candidate, const gpu::bf16* x, int M, const gpu::bf16* w, int N, int K,
-                  OutT* y, gpu::Stream s) {
-  if (!blocked::valid(M, N, K)) throw std::invalid_argument("glm53 projection: M, N > 0 and K % 8 == 0");
-  const bool use = g_allowed && blocked::takes(M, N, K);
-  (use ? candidate : reference)(x, M, w, N, K, y, s);
-  return use ? Projection::kBlocked : Projection::kReference;
-}
-
-}  // namespace
-
-void allow_blocked_projection(bool on) { g_allowed = on; }
-
-Projection project(const gpu::bf16* x, int M, const gpu::bf16* w, int N, int K, gpu::bf16* y, gpu::Stream s) {
-  return launch(&linear_bf16, &blocked::linear_bf16, x, M, w, N, K, y, s);
-}
-
-Projection project_f32out(const gpu::bf16* x, int M, const gpu::bf16* w, int N, int K, float* y, gpu::Stream s) {
-  return launch(&linear_bf16_f32out, &blocked::linear_bf16_f32out, x, M, w, N, K, y, s);
-}
-
 }  // namespace ragon::kernels::glm53
