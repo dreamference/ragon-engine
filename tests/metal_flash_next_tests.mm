@@ -246,6 +246,13 @@ void small(Queue& q, const std::string& dir) {
   for (size_t i = 0; i < 19 * W; ++i) h.push_back(in[i % in.size()] * float(1 + i / in.size()));
   for (const size_t T : {1, 3, 19}) operators(q, stage, b, layer, {h.begin(), h.begin() + long(T * W)}, "small block");
 
+  // Small values beside large ones, ties, a zero block, a block just above the format's largest value.
+  const Floats x = t.floats("round.x"), y = t.floats("round.y");
+  const View rounded = q.alloc(x.size() * 4);
+  fn::encode_round(q, put(q, x), rounded, uint32_t(x.size() / 64), 64);
+  q.sync();
+  check(get(rounded, y.size()) == y, "activations rounded to MXFP8: the published bits");
+
   const fn::DeltaNetBlock block(q, *stage.weights, *stage.buffers, layer);
   fn::State state = block.state(q);
   const double e = ref::worst(run(q, block, in, {7, 1, 3, 1}, state), want, b.shape.D);
