@@ -1,6 +1,7 @@
 #include "backend/metal/flash_next.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <stdexcept>
 #include <vector>
@@ -52,13 +53,22 @@ View vector(Queue& q, const StageWeights& w, const std::string& name, const Dims
   return v;
 }
 
+// The scratch views and the f32 values a token each holds.
+struct Width {
+  View Scratch::*view;
+  size_t values;
+};
+std::array<Width, 12> widths(const Shape& s) {
+  using t = Scratch;
+  return {{{&t::normed, size_t(s.S) * s.D}, {&t::up, size_t(s.S) * s.D}, {&t::low, s.L}, {&t::inject, s.S},
+           {&t::mixed, s.D}, {&t::out, s.D}, {&t::x, s.conv()}, {&t::z, s.values()}, {&t::y, s.values()},
+           {&t::a, s.Hv}, {&t::b, s.Hv}, {&t::rounded, std::max(s.D, s.values())}}};
+}
+
 }  // namespace
 
-Scratch::Scratch(Queue& q, const Shape& s, uint32_t n) : rows(n) {
-  const auto f32 = [&](size_t width) { return q.alloc(n * width * 4); };
-  normed = f32(s.S * s.D), up = f32(s.S * s.D), low = f32(s.L), inject = f32(s.S), mixed = f32(s.D), out = f32(s.D);
-  x = f32(s.conv()), z = f32(s.values()), y = f32(s.values()), a = f32(s.Hv), b = f32(s.Hv);
-  rounded = f32(std::max(s.D, s.values()));
+Scratch::Scratch(Queue& q, const Shape& s, uint32_t rows) {
+  for (const auto& [view, width] : widths(s)) this->*view = q.alloc(rows * width * 4);
 }
 
 DeltaNetBlock::DeltaNetBlock(Queue& q, const StageWeights& w, const MetalStageBuffers& buffers, const std::string& layer) {
@@ -98,7 +108,7 @@ State DeltaNetBlock::state(Queue& q) const {
 
 void DeltaNetBlock::encode(Queue& q, View h, const State& state, const Scratch& t, uint32_t T) const {
   const Shape& s = shape_;
-  if (T > t.rows) throw std::length_error("more tokens than the scratch rows hold");
+  for (const auto& [view, width] : widths(s)) need(t.*view, uint64_t(T) * width * 4, "a scratch buffer of this block");
   need(h, uint64_t(T) * s.S * s.D * 4, "the streams' buffer");
   need(state.conv, uint64_t(3) * s.conv() * 4, "the taps' state");
   need(state.S, uint64_t(s.values()) * s.Dk * 4, "the recurrent state");
@@ -127,6 +137,7 @@ void encode_embedding(Queue& q, const Shape& s, const Matrix& embedding, const u
   if (embedding.K != s.D) throw std::length_error("the embedding matrix is not as wide as a stream");
   for (uint32_t i = 0; i < T; ++i)
     if (tokens[i] >= embedding.N) throw std::out_of_range("token " + std::to_string(tokens[i]) + " is past the embedding matrix");
+  need(embedding.w, uint64_t(embedding.N) * embedding.K * 2, "the embedding matrix's buffer");
   need(ids, uint64_t(T) * s.S * 4, "the ids' buffer");
   need(h, uint64_t(T) * s.S * s.D * 4, "the streams' buffer");
   for (uint32_t i = 0; i < T * s.S; ++i) ids.host<uint32_t>()[i] = tokens[i / s.S];
