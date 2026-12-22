@@ -3090,7 +3090,6 @@ bool Engine::chunk_end(PrefillCursor& cur, const ChunkRun& run) {
   }
   s_->history.insert(s_->history.end(), prompt.begin() + i, prompt.begin() + end);
   s_->prefilled = static_cast<int>(s_->history.size());
-  cur.next = end;
   if (end == snap_at) {
     copy_state(s_->snap, true);
     s_->snap_pos = snap_at;
@@ -3099,14 +3098,19 @@ bool Engine::chunk_end(PrefillCursor& cur, const ChunkRun& run) {
   if (saves.captured > 0) save_checkpoint(saves.captured, cur.ckpt_epoch, &soft_slot_, true);  // captured in the pass
   if (saves.branch > 0) save_checkpoint(saves.branch, cur.ckpt_epoch, run.branch_state, true);
   if (saves.end > 0) save_checkpoint(saves.end, cur.ckpt_epoch, nullptr, saves.end_soft);
+  if (end == L) {
+    if (kv_tree_ && cur.kv_q > 0) kv_insert(cur);
+    check(gpu::stream_sync(stream_), "prefill");
+  }
+  // The only place a cursor advances, for a serial, a side and a joint chunk, behind the last step that can throw: a
+  // chunk that failed anywhere has read nothing for whoever counts by the cursor (serve/cache_break.hpp).
+  cur.next = end;
   cur.stats.chunks += 1;
   if (end < L) {
     cur.stats.compute_seconds +=
         std::chrono::duration<double>(std::chrono::steady_clock::now() - t_chunk).count();
     return false;
   }
-  if (kv_tree_ && cur.kv_q > 0) kv_insert(cur);
-  check(gpu::stream_sync(stream_), "prefill");
   s_->prompt_len = L;
   s_->turn_start = L;  // a raw prompt without message boundaries is bound only when extended whole
   for (int k = L - 1; k >= 0; --k)
