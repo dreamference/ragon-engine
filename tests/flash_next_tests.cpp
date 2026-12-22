@@ -2,7 +2,12 @@
 // the published model code's values, on a small block with four different streams (tiny.safetensors) and, with the
 // checkpoint's directory, on layer 0's own weights (layer0.safetensors); the activation rounding and the n-gram table's
 // row numbers exactly. Each fault of flash_next::Fault must leave the bound. Host only.
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -93,7 +98,76 @@ void small(const std::string& dir) {
   const auto x = t.floats("round.x"), y = t.floats("round.y");
   std::vector<float> got(x.size());
   for (size_t i = 0; i < x.size(); i += 64) round_mxfp8(&x[i], 64, &got[i]);
-  check(got == y, "activations rounded to MXFP8: the published bits");
+  check(same_bits(got, y), "activations rounded to MXFP8: the published bits");
+  const auto zero = std::find_if(got.begin(), got.end(), [](float v) { return v == 0 && std::signbit(v); });
+  check(zero != got.end(), "activations rounded to MXFP8: a zero that keeps its sign");
+  if (zero != got.end()) *zero = 0;
+  check(!same_bits(got, y), "activations rounded to MXFP8, caught: one zero without its sign");
+}
+
+// Files whose header does not say what they hold: refused, not read past their end.
+void reader() {
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::temp_directory_path() / ("ragon-flash-next-" + std::to_string(std::random_device{}()));
+  if (!fs::create_directory(dir)) return check(false, "no directory for the reader's files");
+  const std::string file = (dir / "t.safetensors").string();
+  const auto write = [&](const std::string& tensors, size_t bytes, uint64_t longer = 0) {
+    const std::string header = "{" + tensors + "}";
+    const uint64_t n = header.size() + longer;
+    std::ofstream f(file, std::ios::binary);
+    f.write(reinterpret_cast<const char*>(&n), 8);
+    f << header;
+    for (size_t i = 0; i < bytes; ++i) f.put(char(i));
+  };
+  const auto tensor = [](const std::string& name, const char* dtype, const char* shape, const char* range) {
+    return "\"" + name + "\":{\"dtype\":\"" + dtype + "\",\"shape\":" + shape + ",\"data_offsets\":" + range + "}";
+  };
+  const auto refused = [&](const std::string& what, const auto& read) {
+    bool right = false;
+    try {
+      read(Tensors(file));
+    } catch (const std::runtime_error&) {
+      right = true;
+    }
+    check(right, "the reader refuses " + what);
+  };
+  const auto ints = [](const Tensors& t) { t.ints("t"); };
+  write(tensor("t", "I64", "[2]", "[0,16]"), 16);
+  check(Tensors(file).ints("t") == std::vector<int64_t>{0x0706050403020100, 0x0F0E0D0C0B0A0908}, "the reader takes two integers");
+  refused("bytes past a tensor's end", [](const Tensors& t) { t.raw("t", 8, 16); });
+  refused("integers as floats", [](const Tensors& t) { t.floats("t"); });
+  refused("a list as a matrix", [](const Tensors& t) { matrix(t, "t"); });
+  for (const char* dtype : {"F32", "BF16", "U8"}) {
+    write(tensor("t", dtype, dtype[0] == 'F' ? "[4]" : dtype[0] == 'B' ? "[8]" : "[16]", "[0,16]"), 16);
+    refused(std::string(dtype) + " as integers", ints);
+  }
+  write(tensor("t", "F64", "[2]", "[0,16]"), 16);
+  refused("a type it does not know", ints);
+  write(tensor("t", "I64", "[2]", "[0,12]"), 16);
+  refused("half an integer", ints);
+  write(tensor("t", "I64", "[1]", "[0,16]"), 16);
+  refused("more bytes than the shape's", ints);
+  write(tensor("t", "I64", "[3]", "[0,16]"), 16);
+  refused("fewer bytes than the shape's", ints);
+  write(tensor("t", "I64", "[4294967296,4294967296,2]", "[0,0]"), 16);
+  refused("a shape whose size overflows", ints);
+  write(tensor("t", "I64", "[2]", "[16,0]"), 16);
+  refused("a range that ends before it starts", ints);
+  write(tensor("t", "I64", "[2]", "[8,24]"), 16);
+  refused("a range past the file's end", ints);
+  write(tensor("t", "I64", "[2]", "[0,16]"), 16, 1000);
+  refused("a header longer than the file", ints);
+  const auto scales = [&](const char* dtype, const char* shape) {
+    write(tensor("t", "F8_E4M3", "[2,64]", "[0,128]") + "," + tensor("t_scale", dtype, shape, "[128,132]"), 132);
+  };
+  scales("U8", "[2,2]");
+  check(matrix(Tensors(file), "t").w.size() == 128, "the reader takes an MXFP8 matrix");
+  scales("U8", "[4]");
+  refused("scales of another shape", [](const Tensors& t) { matrix(t, "t"); });
+  scales("BF16", "[2,1]");
+  refused("scales of another type", [](const Tensors& t) { matrix(t, "t"); });
+  fs::remove(file);
+  fs::remove(dir);
 }
 
 void table_rows(const std::string& dir) {
@@ -149,6 +223,7 @@ void real(const std::string& dir, const std::string& checkpoint) {
 int main(int argc, char** argv) {
   if (argc < 2) return std::fprintf(stderr, "usage: %s FIXTURES [CHECKPOINT]\n", argv[0]), 2;
   try {
+    reader();
     small(argv[1]);
     table_rows(argv[1]);
     if (argc > 2) real(argv[1], argv[2]);
