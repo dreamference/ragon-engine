@@ -131,7 +131,7 @@ add_test(NAME metal_stage COMMAND ragon-metal-stage-tests)
 # One stage on one Mac: load its ranges and run its first projection (off unless RAGON_ADVISOR_MAC_CHAIN=1). Its test
 # runs the command on the CPU, then the built program with the switch on and off; the second needs 25 GiB available.
 # `ragon-mac-stage-command-tests ./ragon-mac-stage DIR STAGE` proves a stage of the real checkpoint.
-add_executable(ragon-mac-stage tools/ragon_mac_stage.cpp)
+add_executable(ragon-mac-stage tools/ragon_mac_stage.cpp tools/glm53_pair_memory_host.cpp)
 target_link_libraries(ragon-mac-stage PRIVATE ragon_mac_stage)
 add_executable(ragon-mac-stage-command-tests tests/mac_stage_command_tests.cpp)
 target_link_libraries(ragon-mac-stage-command-tests PRIVATE ragon_mac_stage)
