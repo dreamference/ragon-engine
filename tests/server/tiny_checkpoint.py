@@ -7,13 +7,15 @@ from pathlib import Path
 
 
 def write_checkpoint(directory: Path) -> None:
-    hidden, intermediate, vocab = 256, 512, 384
+    # Fused prefill RMSNorm requires widths divisible by 1024.
+    hidden, intermediate, vocab = 1024, 1024, 384
+    head_dim = 256
     special = ["<|im_start|>", "<|im_end|>", "<think>", "</think>", "<|image_pad|>"]
     end = 257
     config = {
         "hidden_size": hidden, "intermediate_size": intermediate, "num_hidden_layers": 1,
-        "vocab_size": vocab, "num_attention_heads": 1, "num_key_value_heads": 1,
-        "head_dim": 256, "linear_num_key_heads": 1, "linear_num_value_heads": 1,
+        "vocab_size": vocab, "num_attention_heads": hidden // head_dim, "num_key_value_heads": hidden // head_dim,
+        "head_dim": head_dim, "linear_num_key_heads": 1, "linear_num_value_heads": 1,
         "linear_key_head_dim": 128, "linear_value_head_dim": 128, "linear_conv_kernel_dim": 4,
         "layer_types": ["full_attention"], "eos_token_id": end, "max_position_embeddings": 256,
     }
@@ -52,8 +54,9 @@ def write_checkpoint(directory: Path) -> None:
     bf16("lm_head.weight", [vocab, hidden],
          [ord("O") * hidden, ord("K") * hidden + 1, end * hidden + 2])
     layer = "model.layers.0."
-    for name in ("input_layernorm", "post_attention_layernorm", "self_attn.q_norm", "self_attn.k_norm"):
-        bf16(layer + name + ".weight", [hidden], range(hidden))
+    for name, width in (("input_layernorm", hidden), ("post_attention_layernorm", hidden),
+                        ("self_attn.q_norm", head_dim), ("self_attn.k_norm", head_dim)):
+        bf16(layer + name + ".weight", [width], range(width))
     for name, rows, cols in (("gate_proj", intermediate, hidden), ("up_proj", intermediate, hidden),
                              ("down_proj", hidden, intermediate)):
         bf16(layer + "mlp." + name + ".weight", [rows, cols])

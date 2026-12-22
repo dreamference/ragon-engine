@@ -1,4 +1,3 @@
 /.github/apps/CODEOWNERS         @dreamference/engine
-/.github/workflows/tiny-chat.yml @dreamference/engine
 /tests/server/tiny_chat.py       @dreamference/engine
 /tests/server/tiny_checkpoint.py @dreamference/engine
