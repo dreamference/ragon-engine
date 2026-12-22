@@ -9,6 +9,9 @@
 #include <cstdint>
 #include <filesystem>
 #include <string>
+#include <vector>
+
+#include "backend/metal/stage_ranges.hpp"
 
 namespace ragon::advisor::mac {
 
@@ -44,6 +47,12 @@ struct StageWeights {
 // embedding or a head missing from the index, a tensor missing from its shard or there but not in the index, a byte
 // range that does not match its shape, or a shard shorter than its header says.
 StageWeights read_stage_weights(const std::filesystem::path& dir, int stage);
+
+// The same tensors one by one, for the loader: read_stage_weights is their sum, so what is admitted is what is loaded.
+struct StageFiles {
+  std::vector<metal::StageTensor> tensors, table;
+};
+StageFiles read_stage_files(const std::filesystem::path& dir, int stage);
 
 // What the loader plans besides the weights. A loader without a measurement plans the caps (at_caps).
 struct StageLoad {

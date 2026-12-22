@@ -28,6 +28,9 @@ struct View {
   }
 };
 
+// Bits of Queue::pipe's `variant`. kPackedWeights: the weights sit at a 4-byte boundary, not a 16-byte one.
+constexpr uint32_t kFoldNormIn = 1, kFoldNormOut = 2, kPackedWeights = 4;
+
 struct Queue {
   id<MTLDevice> dev = nil;
   id<MTLCommandQueue> q = nil;
@@ -44,7 +47,7 @@ struct Queue {
   // Opens the default device and compiles the kernels with safe math (no fast-math: correctness first).
   void open();
   // The pipeline of a kernel; GEMV kernels are specialized by the function constant kRows.
-  id<MTLComputePipelineState> pipe(const char* name, uint32_t rows = 0, uint32_t fold = 0);  // fold bit 1: kFoldIn, bit 2: kFoldOut
+  id<MTLComputePipelineState> pipe(const char* name, uint32_t rows = 0, uint32_t variant = 0);
   // The threadgroup size a fixed-size dispatch of kernel name gets: want when the pipeline allows it; else, when
   // shrink, the pipeline's limit rounded down to whole simdgroups (the kernel must read threads_per_threadgroup);
   // else the engine stops: a dispatch above maxTotalThreadsPerThreadgroup is invalid and computes garbage

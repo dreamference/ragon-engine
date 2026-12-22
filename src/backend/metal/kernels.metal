@@ -19,6 +19,10 @@ constant bool kFoldIn [[function_constant(1)]];
 constant bool kFold = is_function_constant_defined(kFoldIn) && kFoldIn;
 constant bool kFoldOutIn [[function_constant(2)]];
 constant bool kFoldOut = is_function_constant_defined(kFoldOutIn) && kFoldOutIn;
+// The advisor's weights stay where the checkpoint's file puts them, at 8 mod 16: gemv_nvfp4 then loads them as packed
+// vectors, which need a 4-byte boundary only.
+constant bool kPackedIn [[function_constant(3)]];
+constant bool kPacked = is_function_constant_defined(kPackedIn) && kPackedIn;
 
 constant float kFp8Unscale = 256.0f;
 constant float kFp4Unscale = 16384.0f;
@@ -107,11 +111,12 @@ kernel void gemv_nvfp4(device const float* x [[buffer(0)]], device const uchar* 
   x += (ulong)tg.y * 8 * a.ldx;
   y += (ulong)tg.y * 8 * a.ldy;
   device const uint4* wr = (device const uint4*)(w + (ulong)n * (a.K / 2));
+  device const packed_uint4* wp = (device const packed_uint4*)(w + (ulong)n * (a.K / 2));
   device const ushort* sr = (device const ushort*)(sc + (ulong)n * (a.K / 16));
   float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
   const uint steps = a.K / 32;
   for (uint s = lane; s < steps; s += 32) {
-    const uint4 q = wr[s];
+    const uint4 q = kPacked ? uint4(wp[s]) : wr[s];
     const uint sv = sr[s];
     const float s0 = e4m3(sv & 0xFFu), s1 = e4m3(sv >> 8);
     float2 v[16];  // v[k] = values 2k, 2k+1 of the 32

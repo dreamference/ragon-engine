@@ -737,7 +737,7 @@ void Model::gemv(const Lin& l, View x, View y, int T, int ldx, int ldy, bool add
   if (fin && l.N % 8) fail("gemv: the norm fold needs N a multiple of 8 (RAGON_METAL_NORM_FOLD=0)");
   const bool fout = !fold_out_.empty() && T == 1 && add && y.buf == h_.buf && y.off == h_.off && l.N % 8 == 0;
   if (fin) x = fxw_;
-  [e setComputePipelineState:q_->pipe(k, T == 1 ? 1 : 8, (fin ? 1u : 0u) | (fout ? 2u : 0u))];
+  [e setComputePipelineState:q_->pipe(k, T == 1 ? 1 : 8, (fin ? kFoldNormIn : 0u) | (fout ? kFoldNormOut : 0u))];
   if (fin) [e setBuffer:fpart_.buf offset:fpart_.off atIndex:6];
   if (fout) {
     [e setBuffer:fold_out_.buf offset:fold_out_.off atIndex:7];

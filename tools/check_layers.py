@@ -66,6 +66,9 @@ LAYERS: dict[str, tuple[str, ...]] = {
         "src/core/vision.hpp", "src/core/vision.cu", "src/core/lora.hpp", "src/core/lora.cpp",
         "src/core/safetensors.hpp", "src/core/safetensors.cpp", "src/core/load_profile.hpp",
         "src/backend/metal/model.hpp", "src/backend/metal/model.mm", "src/backend/metal/projection.hpp",
+        # One stage of the Mac advisor chain: its checkpoint ranges and the buffers over them.
+        "src/backend/metal/stage_ranges.hpp", "src/backend/metal/stage_ranges.cpp",
+        "src/backend/metal/stage_buffers.hpp", "src/backend/metal/stage_buffers.mm",
         # Drafting on the host: the draft tree's shape, the context lookup, the acceptance rule that checks a draft
         # against the model's rows, and the Metal arguments built from them. The engine calls them; both backends' models use them.
         "src/core/tree.hpp", "src/core/tree.cpp", "src/core/lookup.hpp", "src/core/lookup.cpp", "src/core/accept.hpp",
