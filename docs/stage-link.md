@@ -136,11 +136,22 @@ chunk that does not start at the conversation's position with `ERROR` and drops 
 the answer on stage 0 with `advisor_peer_lost` and the next prompt goes out when the dialer is connected again.
 `HELLO`'s build names the binary's sha256 and its manifest the checkpoint (revision and digest) and the cut, so
 stages of different builds or splits never pair. Stage 1 holds at most four conversations per connection (each holds
-its cache); one more `OPEN` is answered by `ERROR` `oom`. Stage 1 admits or refuses every `OPEN` by one check that
-reads the payload in place and allocates nothing (`check_open`, `src/advisor/pair.hpp`; sections 2 and 7 are its
-rules, in that order, the session cap last); only an admitted `OPEN` is copied (a drafted one's ids, a flagged one's
-offer) and opened, and an allocation that fails after admission is that `OPEN`'s `ERROR` `oom`. A `ROWS` the head
-cannot answer (a drafted batch without drafts, a prompt chunk past the prompt) is refused before it runs. Any message
+its cache); one more `OPEN` is answered by `ERROR` `oom`. Stage 1 admits or refuses every `OPEN`, `ROWS`, `CLOSE` and
+`CANCEL` by one function per kind (`src/advisor/admission.hpp`) that reads the message in place against the loaded limits
+and the conversation's state, allocates nothing, and comes before anything is copied, opened, restored, rewound or run.
+The first of these passes that fails gives the `ERROR`'s code, so a request that is wrong in two ways always gets the
+same one:
+
+1. `protocol`: the form (the rules of section 2 and of the offer below, a drafted prompt's ids below the vocabulary) and
+   the place in the conversation. `ROWS` start at the committed position; the prompt's chunks carry no `DRAFT`, never
+   pass the named length and carry `FINAL` exactly at it; a decode step is `FINAL` with one row and the drafts the last
+   `TOKEN` offered, `DRAFT` exactly in a conversation with drafts. `CLOSE` and `CANCEL` have no flags, step, rows or bytes.
+2. `context_limit`: the prompt or the rows' end past the context (with drafts the smaller of the receiver's and C).
+3. `unsupported`: K above the drafts stage 1 was loaded for, or more rows than its chunk. A stage that drafts K a step
+   needs a chunk of at least K + 1 rows to start.
+4. `oom`: no place for one more conversation.
+
+An allocation that fails after admission is that request's `ERROR` `oom`. Any message
 whose handling fails on stage 1 ends that conversation with `ERROR`, never the stage; on the link, handing a message
 to the stage allocates nothing (its credit is accounted in the entry its frames made), a send that cannot allocate
 queues and charges nothing (`oom`), and an allocation that fails on the I/O thread ends the connection, not the
