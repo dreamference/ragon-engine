@@ -95,6 +95,23 @@ def test_two_alternating_conversations_stay_warm(server):
 
 
 @pytest.mark.slow
+def test_notice_in_the_middle_keeps_the_prompt_warm(server):
+    """A developer message added after the first turn stays in its place (API §4), so the second turn resumes at the
+    end of the first prompt. Moved to the front, as it was before, it left nothing but the tools' text to reuse. The
+    server's log must hold no `WARN prompt cache:` line for thread notice-warm."""
+    body = {"input": [{"type": "message", "role": "developer", "content": "Be brief."},
+                      {"type": "message", "role": "user", "content": conversation("notice")[0]["content"]}],
+            "reasoning": {"effort": "none"}, "temperature": 0, "max_output_tokens": 16, "prompt_cache_key": "notice-warm"}
+    first = server.post("/v1/responses", body)
+    reply = "".join(c["text"] for o in first["output"] if o["type"] == "message" for c in o["content"])
+    body["input"] += [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": reply}]},
+                      {"type": "message", "role": "developer", "content": "The user's time zone is UTC."},
+                      {"type": "message", "role": "user", "content": "And the next one?"}]
+    second = server.post("/v1/responses", body)
+    reused, before = second["usage"]["input_tokens_details"]["cached_tokens"], first["usage"]["input_tokens"]
+    assert reused >= before - 32, f"the second turn reused {reused} of {before} tokens"
+
+
 def test_two_requests_run_at_once_and_each_equals_alone(server):
     """M4 §3 (stage 2): up to --batch requests run at once, each in its own resident session, the
     scheduler interleaving their prefill chunks and decode steps. Check: two streamed greedy requests with

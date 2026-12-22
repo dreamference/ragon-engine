@@ -715,6 +715,10 @@ class Scheduler {
     r->job = std::move(job);
     Job& j = r->job;
     r->admitted = ++admitted_;
+    const std::string conversation = conversation_key(j);
+    const std::vector<int>* before = conversation.empty() ? nullptr : breaks_.previous(conversation);
+    // Asked before the session is bound: binding it may take the slot that holds the previous prompt.
+    const bool resident = before && eng.resident_prefix(*before, j.req.share_scope) >= breaks_.saved(*before);
     try {
       if (exceeds_context(j.prompt.size(), eng.max_context())) throw ContextOverflow(j.prompt.size(), eng.max_context());
       if (eng.kv_paged() && eng.kv_admit_pages(j.prompt.size()) > eng.kv_pages_total())
@@ -761,11 +765,33 @@ class Scheduler {
       eng.touch_session(j.session);
       return;
     }
+    if (before) log_cache_break(j, conversation, r->cur.stats.reused_tokens, resident);
     running_.push_back(std::move(r));
     std::lock_guard<std::mutex> m(ctx_.metrics.mu);
     ctx_.metrics.running = static_cast<int>(running_.size());
     ctx_.metrics.sessions_resident = eng.sessions_resident();
     ctx_.metrics.session_evictions = static_cast<double>(eng.session_evictions());
+  }
+
+  // The conversation a job is a turn of, within its share scope: the client's thread, else its session key. Empty for
+  // a request that names none, one beside the conversation (a compaction) and a fork of another choice's prompt.
+  static std::string conversation_key(const Job& j) {
+    const Conversation& c = j.req.conversation;
+    if (j.fork || !c.turn() || (c.id.empty() && j.req.session_key.empty())) return "";
+    return std::to_string(j.req.share_scope) + "/" + (c.id.empty() ? j.req.session_key : c.id);
+  }
+
+  // serve/cache_break.hpp: one line when the request reads much of its conversation's previous prompt again.
+  void log_cache_break(const Job& j, const std::string& key, int reused, bool resident) {
+    const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    const CacheBreak b = breaks_.check(key, j.req.conversation.window, j.prompt, reused, resident, now);
+    if (!b.log) return;
+    Conversation c = j.req.conversation;
+    if (c.id.empty()) c.id = session_key_name(j.req.session_key);
+    // Twelve tokens hold a turn's header and the tag it opens with; turn_role() makes one of six words of them.
+    const auto at = j.prompt.begin() + b.turn_start;
+    const std::vector<int> head(at, at + std::min<std::ptrdiff_t>(12, j.prompt.end() - at));
+    std::fprintf(stderr, "%s\n", cache_break_line(b, c, turn_role(ctx_.tok->decode(head))).c_str());
   }
 
   // TRUE_FORK, fork admission: the admitted job's session (active, fresh) becomes a fork of session j.fork_from, which
@@ -1684,6 +1710,7 @@ class Scheduler {
   void begin_decode(Running& r) {
     Engine& eng = *ctx_.engine;
     const Job& j = r.job;
+    if (const std::string key = conversation_key(j); !key.empty()) breaks_.read(key, j.req.conversation.window, j.prompt);
     const int ctx_left = eng.max_context() - static_cast<int>(j.prompt.size());
     r.limit = j.req.max_tokens > 0 ? std::min(j.req.max_tokens, ctx_left) : ctx_left;
     r.spec = eng.can_speculate(j.req.sampling);
@@ -1884,6 +1911,7 @@ class Scheduler {
   std::deque<Job> queue_;
   bool stop_ = false;
   bool dirty_ = false;  // the queue or the running set changed since pick() last looked
+  CacheBreaks breaks_{Engine::resume_align(), ctx_.im_end};  // each conversation's last prompt (the engine thread's)
   bool kv_wait_ = false;  // pick() left a job waiting for KV pages that eviction or retirement frees (P4b)
   bool last_chunk_oldest_ = false;  // the last prefill chunk read was the oldest waiting prefill's (prefill_next)
   long admitted_ = 0;     // requests admitted so far (Running::admitted)

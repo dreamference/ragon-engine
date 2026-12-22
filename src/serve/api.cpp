@@ -1003,6 +1003,7 @@ Request parse_responses_request(const json& sent, bool vision, bool namespaces, 
     }
   }
   Request r = parse_request(chat, true, vision);
+  r.conversation = conversation_of(body);
   r.workload = workload_of(body);  // both carriers sit on the Responses body, which `chat` does not copy
   r.custom_tools = std::move(custom);
   r.tool_namespaces = std::move(tool_namespaces);
