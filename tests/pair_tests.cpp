@@ -108,6 +108,7 @@ class Standin final : public StageModel {
         draft_cap_(g_draft_cap >= 0 ? uint32_t(g_draft_cap) : max_rows - 1) {}
   // Faults: the n-th next cache or state store throws (0: the next one); a restore flips the cache value of one
   // earlier position (a corrupted entry the tokens must show).
+  std::atomic<bool> fail_rewind{false};
   int fail_kv_in = -1, fail_state_in = -1, corrupt_restore_pos = -1;
   uint64_t max_context() const override { return context_; }
   uint32_t max_draft() const override { return drafter_ ? draft_cap_ : 0; }
@@ -202,6 +203,7 @@ class Standin final : public StageModel {
     if (corrupt_restore_pos >= 0 && corrupt_restore_pos + 1 < n) h[0].prefix[size_t(corrupt_restore_pos) + 1] ^= 1;
   }
   void rewind(uint32_t s, uint64_t pos) override {
+    if (fail_rewind.exchange(false)) throw std::bad_alloc();
     std::vector<History>& h = hist_.at(s);
     const uint64_t end = h[0].end();
     if (pos <= end - n_ || pos > end) throw std::logic_error("rewind outside the last run");
@@ -1162,9 +1164,9 @@ struct RawStage0 {
   std::unique_ptr<Link> l0;
   Standin st0{0, 0, kReuseChunk};
   std::map<uint32_t, std::vector<Message>> inbox;  // answers read while waiting for another session's
-  explicit RawStage0(size_t budget1, Drafter drafter1 = {}) {
+  explicit RawStage0(size_t budget1, Drafter drafter1 = {}, std::function<void(const StageServer&)> on_run = {}) {
     s1 = std::make_unique<Stage1>(k1, k0, 0, kReuseChunk, false, std::chrono::microseconds{}, budget1, kReuseStride,
-                                  std::move(drafter1));
+                                  std::move(drafter1), std::move(on_run));
     l0 = std::make_unique<Link>(config(0, false, k0, k1, s1->link->port()));
     l0->wait_up(Ms(3000));
   }
@@ -2440,7 +2442,7 @@ void test_admit_rows_state() {
   }
   // Every draft of the batch at 4 is wrong, so the committed position is 5: the link lets the next batch start
   // anywhere in [5, 8], stage 1 at 5 alone.
-  for (uint64_t at : {uint64_t(6), uint64_t(5)}) {
+  for (const auto& [at, rewind_oom] : {std::pair{6u, false}, std::pair{5u, false}, std::pair{5u, true}}) {
     r.send(Kind::Open, ++session, 0, 0, open_payload(p, 3, 4096));
     r.st0.open(session);
     r.rows(session, p, 0, 4, true);
@@ -2463,14 +2465,21 @@ void test_admit_rows_state() {
     const uint64_t run = r.s1->model.rows_run();
     const int rewinds = r.s1->model.rewinds();
     r.st0.rewind(session, 5);
+    r.s1->model.fail_rewind = rewind_oom;
     send_batch(at);
     const bool got = r.answer(session, Ms(2000), &m);
-    const bool ok = at == 5 ? m.h.kind == Kind::Token && r.s1->model.rewinds() == rewinds + 1
-                            : Code(error_code(m)) == Code::kProtocol && r.s1->model.rewinds() == rewinds &&
-                                  r.s1->model.rows_run() == run;
-    expect(got && ok && r.l0->epoch() == e,
-           "admit rows state: after a batch that kept no draft, the next at " + std::to_string(at) +
-               (at == 5 ? " runs" : ": ERROR protocol, no rewind and no run"));
+    if (rewind_oom) {
+      expect(got && Code(error_code(m)) == Code::kOom && open_count(r, 0) == 0 &&
+                 r.s1->model.rows_run() == run && r.s1->model.rewinds() == rewinds && r.l0->epoch() == e,
+             "admit rows state: rewind allocation failure returns ERROR oom, releases the session and runs no rows");
+    } else {
+      const bool ok = at == 5 ? m.h.kind == Kind::Token && r.s1->model.rewinds() == rewinds + 1
+                              : Code(error_code(m)) == Code::kProtocol && r.s1->model.rewinds() == rewinds &&
+                                    r.s1->model.rows_run() == run;
+      expect(got && ok && r.l0->epoch() == e,
+             "admit rows state: after a batch that kept no draft, the next at " + std::to_string(at) +
+                 (at == 5 ? " runs" : ": ERROR protocol, no rewind and no run"));
+    }
     r.send(Kind::Close, session, 0, 0);
     r.st0.close(session);
     open_count(r, 0);
@@ -2493,6 +2502,46 @@ void test_admit_startup() {
   const bool three = starts(3), four = starts(4);
   g_draft_cap = -1;
   expect(three && !four, "admit startup: chunks of 4 rows serve 3 drafts a step, not 4");
+}
+
+// Arm the allocator on the server thread after the model runs. rows_done advances just before send(),
+// so a fault with that counter advanced exercises the actual link enqueue for the reply.
+void test_rows_reply_oom() {
+  std::atomic<int> nth{0};
+  RawStage0 r(0, {}, [&](const StageServer&) {
+    g_fail_thread = std::this_thread::get_id();
+    g_fail_nth = nth.load();
+  });
+  const auto epoch = r.l0->epoch();
+  for (Kind reply : {Kind::Ack, Kind::Token}) {
+    const auto prompt = prompt_of(reply == Kind::Ack ? 2 : 1, 84);
+    int enqueue_faults = 0;
+    bool ok = true, delivered = false;
+    for (int n = 1; n <= 32 && !delivered; ++n) {
+      const uint32_t id = (reply == Kind::Ack ? 500 : 600) + n;
+      r.open(id, 0, 0, "{\"prompt_tokens\":" + std::to_string(prompt.size()) + "}");
+      r.st0.open(id);
+      const auto before = r.s1->server->rows_done();
+      g_fail_fired = 0;
+      nth = n;
+      r.rows(id, prompt, 0, 1, true);
+      Message m;
+      const bool got = r.answer(id, Ms(2000), &m);
+      g_fail_nth = 0;
+      if (g_fail_fired) {
+        if (r.s1->server->rows_done() == before + 1) ++enqueue_faults;
+        if (!got || Code(error_code(m)) != Code::kOom || open_count(r, 0) != 0) ok = false;
+      } else {
+        delivered = got && m.h.kind == reply;
+        r.send(Kind::Close, id, 0, 0);
+        if (!delivered || open_count(r, 0) != 0) ok = false;
+      }
+      r.st0.close(id);
+    }
+    expect(ok && delivered && enqueue_faults > 0 && r.l0->epoch() == epoch,
+           std::string(reply == Kind::Ack ? "ACK" : "TOKEN") + " enqueue: " + std::to_string(enqueue_faults) +
+               " allocation faults returned ERROR oom and released the session, then a healthy reply on the same epoch");
+  }
 }
 
 // Every allocation from a message's delivery to its answer: for one OPEN of each kind (plain, drafted, RESUME on a stage
@@ -2600,7 +2649,7 @@ int main(int argc, char** argv) {
                {"admit-fresh-step", test_admit_fresh_step}, {"admit-rows", test_admit_rows_checked},
                {"admit-order", test_admit_order}, {"admit-rows-state", test_admit_rows_state},
                {"admit-startup", test_admit_startup},
-               {"admit-oom-sweep", test_admit_oom_sweep}};
+               {"rows-reply-oom", test_rows_reply_oom}, {"admit-oom-sweep", test_admit_oom_sweep}};
   int ran = 0;
   for (const Case& c : cases) {
     if (only.empty() || only == c.name) {

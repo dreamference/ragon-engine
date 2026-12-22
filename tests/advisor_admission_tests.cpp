@@ -59,6 +59,8 @@ struct Node {
 
 struct Tree : nlohmann::json_sax<nlohmann::json> {
   Node root;
+  size_t overflow_end = 0;
+  std::string overflow_token;
   std::vector<Node*> at;
   std::string name;
   size_t around = 0;  // the most containers around any value
@@ -95,13 +97,28 @@ struct Tree : nlohmann::json_sax<nlohmann::json> {
   bool end_object() override { return leave(); }
   bool start_array(std::size_t) override { return enter(Node::kArray); }
   bool end_array() override { return leave(); }
-  bool parse_error(std::size_t, const std::string&, const nlohmann::detail::exception&) override { return false; }
+  bool parse_error(std::size_t end, const std::string& token, const nlohmann::detail::exception& e) override {
+    if (e.id == 406) {  // nlohmann recognized a JSON number but could not represent it
+      overflow_end = end;
+      overflow_token = token;
+    }
+    return false;
+  }
 };
 
 // One JSON object and nothing else. nlohmann takes a NUL for the text's end and skips a byte order mark: neither is JSON.
 bool parse_object(const std::string& text, Tree* t) {
-  return text.find('\0') == std::string::npos && text.rfind("\xef\xbb\xbf", 0) != 0 &&
-         nlohmann::json::sax_parse(text, t) && t->root.type == Node::kObject && t->around <= 32;
+  if (text.find('\0') != std::string::npos || text.rfind("\xef\xbb\xbf", 0) == 0) return false;
+  std::string input = text;
+  while (!nlohmann::json::sax_parse(input, t)) {
+    // All non-uint values become kOther in the oracle. Substitute only the exact numeric token the
+    // parser marked out of range, then let it check the rest of the document (including its syntax).
+    const auto end = t->overflow_end, len = t->overflow_token.size();
+    if (!len || end < len || end > input.size() || input.compare(end - len, len, t->overflow_token) != 0) return false;
+    input.replace(end - len, len, "null");
+    *t = Tree{};
+  }
+  return t->root.type == Node::kObject && t->around <= 32;
 }
 
 struct Expected {
@@ -307,6 +324,17 @@ void test_order() {
 void test_edges() {
   Tally t;
   const auto lim = limits(64, 3, 0);
+  const auto h = open_header(0, 0);
+  const Code omitted = compare(h, bytes_of(R"({"prompt_tokens":1})"), lim, &t);
+  expect(omitted == Code::kNone, "edges: fresh OPEN with one prompt token");
+  for (const char* json : {R"({"ignored":1e400,"prompt_tokens":1})",
+                           R"({"prompt_tokens":1,"ignored":[-1e400,{"n":1e9999}]})"}) {
+    expect(compare(h, bytes_of(json), lim, &t) == omitted, "edges: ignored out-of-range numbers leave OPEN unchanged");
+  }
+  for (const char* json : {R"({"prompt_tokens":1e400})", R"({"prompt_tokens":1000000000,"ignored":1e400})",
+                           R"({"ignored":1e400e2})", R"({"ignored":[1e400,]})"}) {
+    expect(compare(h, bytes_of(json), lim, &t) == Code::kProtocol, "edges: known width and JSON syntax stay strict");
+  }
   int refused = 0;
   for (size_t at : {size_t(0), size_t(1), size_t(23)}) {
     for (uint64_t id : {uint64_t(49), uint64_t(50), uint64_t(UINT32_MAX)}) {
@@ -386,7 +414,7 @@ void test_generated() {
       case 3: return "\"\\ud83d\"";
       case 4: return "\"\xc3\"";
       case 5: return "{\"draft\":3,\"draft\":4,\"prompt_tokens\":0}";
-      case 6: return "[-1.5e2,true,null,{}]";
+      case 6: return "[-1.5e2,true,null,{},1e400,-3.1e9999]";
       default: return "\"x\"";
     }
   };

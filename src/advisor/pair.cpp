@@ -523,6 +523,9 @@ void StageServer::handle(const Event& e) {
   if (ds.k > 0 && in.step < stage_.position(id)) {
     try {
       stage_.rewind(id, in.step);
+    } catch (const std::bad_alloc& x) {
+      fail(id, e.epoch, Code::kOom, x.what());
+      return;
     } catch (const std::exception& x) {
       fail(id, e.epoch, Code::kProtocol, std::string("rewind: ") + x.what());
       return;
@@ -564,7 +567,10 @@ void StageServer::handle(const Event& e) {
     return;
   }
   rows_done_ += in.rows;
-  if (link_.send(e.epoch, out, std::move(payload), Ms(30000)) != Code::kNone) {
+  const Code sent = link_.send(e.epoch, out, std::move(payload), Ms(30000));
+  if (sent == Code::kOom) {
+    fail(id, e.epoch, sent, "queueing ROWS reply");
+  } else if (sent != Code::kNone) {
     forget(id);
     epoch_of_.erase(id);
     draft_of_.erase(id);
