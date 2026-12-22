@@ -1,7 +1,12 @@
 #include "advisor/pair_run.hpp"
 
 #include <openssl/evp.h>
+#ifdef _WIN32
+#include <share.h>
+#include <stdlib.h>
+#else
 #include <sys/file.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -44,6 +49,23 @@ std::string read_all(const fs::path& path) {
   std::stringstream ss;
   ss << f.rdbuf();
   return ss.str();
+}
+
+// Open for reading and appending, and locked against a second writer; null with `*busy` set when another run holds it.
+std::FILE* open_locked(const std::string& path, bool* busy) {
+#ifdef _WIN32
+  std::FILE* f = _fsopen(path.c_str(), "a+b", _SH_DENYWR);  // the share mode is the lock
+  *busy = !f && _doserrno == 32;                            // ERROR_SHARING_VIOLATION
+  return f;
+#else
+  std::FILE* f = std::fopen(path.c_str(), "a+b");
+  if (!f || flock(fileno(f), LOCK_EX | LOCK_NB) == 0) return f;
+  const int why = errno;
+  std::fclose(f);
+  *busy = why == EWOULDBLOCK;
+  errno = why;
+  return nullptr;
+#endif
 }
 
 }  // namespace
@@ -155,16 +177,19 @@ nlohmann::ordered_json checkpoint_identity(const std::string& dir) {
   return stage_checkpoint(dir, -1).identity;
 }
 
-std::shared_ptr<std::FILE> open_answers(const std::string& path) {
-  const std::shared_ptr<std::FILE> f(std::fopen(path.c_str(), "a"), [](std::FILE* p) {
-    if (p) std::fclose(p);
-  });
-  if (!f) throw std::runtime_error("cannot write " + path);
-  if (flock(fileno(f.get()), LOCK_EX | LOCK_NB) != 0) {
-    if (errno == EWOULDBLOCK) throw RunMismatch(path + " is being written by another run");
-    throw std::runtime_error("cannot lock " + path + ": " + std::strerror(errno));
-  }
-  return f;
+AnswerFile open_answers(const std::string& path) {
+  bool busy = false;
+  std::FILE* f = open_locked(path, &busy);
+  if (busy) throw RunMismatch(path + " is being written by another run");
+  if (!f) throw std::runtime_error("cannot open " + path + " to read and append: " + std::strerror(errno));
+  AnswerFile a{{f, [](std::FILE* p) { std::fclose(p); }}, {}};
+  // "a+" starts to read at the end of the file on macOS, at its beginning elsewhere.
+  bool ok = std::fseek(f, 0, SEEK_SET) == 0;
+  char buf[1 << 16];
+  for (size_t n; ok && (n = std::fread(buf, 1, sizeof buf, f)) > 0;) a.text.append(buf, n);
+  ok = ok && !std::ferror(f) && std::fseek(f, 0, SEEK_END) == 0;
+  if (!ok) throw std::runtime_error("cannot read " + path + ": " + std::strerror(errno));
+  return a;
 }
 
 AnsweredMap read_answered(std::istream& in, const nlohmann::ordered_json& run) {
