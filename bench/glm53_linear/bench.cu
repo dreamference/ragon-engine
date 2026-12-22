@@ -103,8 +103,11 @@ bool same_bits(const gpu::bf16* x, int M, const gpu::bf16* w, int N, int K, Old 
 }
 
 bool check(const gpu::bf16* x, int M, const gpu::bf16* w, int N, int K) {
-  const bool ok = same_bits<gpu::bf16>(x, M, w, N, K, today::linear_bf16, wide::linear_bf16) &&
-                  same_bits<float>(x, M, w, N, K, today::linear_bf16_f32out, wide::linear_bf16_f32out);
+  // Called through lambdas: the row kernel has an overload per weight type, and a bare name would not say which.
+  const bool ok = same_bits<gpu::bf16>(x, M, w, N, K, [](auto... a) { today::linear_bf16(a...); },
+                                       [](auto... a) { wide::linear_bf16(a...); }) &&
+                  same_bits<float>(x, M, w, N, K, [](auto... a) { today::linear_bf16_f32out(a...); },
+                                   [](auto... a) { wide::linear_bf16_f32out(a...); });
   if (!ok) std::printf("M %d N %d K %d: bits differ\n", M, N, K);
   return ok;
 }
@@ -240,6 +243,13 @@ int run_bench(int reps, const std::optional<PairTrace>& trace) {
       std::printf("   %7.3f %7.3f %5.2fx", a.median, b.median, a.median / b.median);
     }
     std::printf("\n");
+  }
+  // The fewest rows the blocked kernel takes over, at every width the model has.
+  std::printf("\n16 rows, today / blocked ms and times\n");
+  for (const Shape& s : kShapes) {
+    const auto [a, b] = ms(reps, [&] { today::linear_bf16(x, 16, w, s.N, s.K, y, nullptr); },
+                           [&] { wide::linear_bf16(x, 16, w, s.N, s.K, y, nullptr); });
+    std::printf("%-16s %6d %6d %7.3f %7.3f %5.2fx\n", s.name, s.N, s.K, a.median, b.median, a.median / b.median);
   }
   checked(gpu::device_free(x), "free");
   checked(gpu::device_free(w), "free");

@@ -441,12 +441,18 @@ foreach(k ${GLM53_KINDS})
   set_tests_properties(glm53_${k} PROPERTIES FIXTURES_REQUIRED glm53_fixtures)
 endforeach()
 # The blocked BF16 projection for prompt chunks: its bits are the row kernel's, so it needs the same flag
-# (glm53_linear tests the choice between the two). The bench compares both kernels' bits; without --check, their times.
+# (glm53_linear and glm53_linear_launches_* test the choice between the two). The bench compares both kernels' bits; without --check, their times.
 target_sources(ragon_core PRIVATE src/core/glm53/linear_blocked.cu)
 set_source_files_properties(src/core/glm53/linear_blocked.cu PROPERTIES COMPILE_OPTIONS -fmad=false)
 add_executable(glm53-linear-bench bench/glm53_linear/bench.cu)
 target_link_libraries(glm53-linear-bench PRIVATE ragon_core)
 add_glm53_linear_check(glm53_linear_wide glm53-linear-bench)
+# Which of the two kernels a projection launches: the bits are equal, so each run replaces one by an empty kernel.
+foreach(kernel IN ITEMS blocked row)
+  add_test(NAME glm53_linear_launches_${kernel} COMMAND ragon-glm53-linear-tests --skipped ${kernel})
+endforeach()
+set_tests_properties(glm53_linear_launches_blocked PROPERTIES ENVIRONMENT "RAGON_PROBE_SKIP=glm53_blocked_*")
+set_tests_properties(glm53_linear_launches_row PROPERTIES ENVIRONMENT "RAGON_PROBE_SKIP=glm53_linear_*")
 # The GLM-5.3 stages' memory guard (host only): the load refusal and the watchdog on a fake /proc/meminfo (the
 # exit-code check forks: not on Windows, where the stages do not run).
 if(NOT WIN32)
