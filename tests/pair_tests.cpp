@@ -591,7 +591,8 @@ class PausedCleanup final : public EpochOwner {
 
 void test_pending_cleanup() {
   const OwnKey k0 = key(), k1 = key();
-  for (bool stop : {false, true}) {
+  enum class End { Expire, Disconnect, Stop };
+  for (auto end : {End::Expire, End::Disconnect, End::Stop}) {
     Link server(config(1, true, k1, k0, 0));
     PausedCleanup cleanup;
     auto entered = cleanup.entered.get_future();
@@ -602,6 +603,7 @@ void test_pending_cleanup() {
     Link original(connecting);
     expect(original.wait_up(Ms(3000)) && server.wait_up(Ms(3000)), "pending: initial epoch");
     const auto epoch = server.epoch();
+    const auto before_validation = std::chrono::steady_clock::now();
     Link first(connecting);
     expect(first.wait_up(Ms(3000)) && entered.wait_for(Ms(3000)) == std::future_status::ready &&
                entered.get() == epoch,
@@ -614,7 +616,7 @@ void test_pending_cleanup() {
                second.stats().connections == 0 && server.stats().pending == candidate,
            "pending: second candidate refused, first retained");
     second.stop();
-    if (stop) {
+    if (end == End::Stop) {
       auto stopped = std::async(std::launch::async, [&] { server.stop(); });
       expect(observed([&] { return first.epoch() != candidate; }) &&
                  stopped.wait_for(Ms(0)) == std::future_status::timeout,
@@ -623,10 +625,24 @@ void test_pending_cleanup() {
       stopped.get();
       expect(!server.stats().pending && !server.epoch() && server.stats().connections == 1,
              "pending: stop completes without adoption");
+    } else if (end == End::Disconnect) {
+      first.stop();
+      expect(observed([&] { return !server.stats().pending; }) && !server.epoch() && !server.stats().releases,
+             "pending: disconnected candidate removed while the cleanup gate stays closed");
+      Link next(connecting);
+      expect(next.wait_up(Ms(3000)) && observed([&] { return server.stats().pending == next.epoch(); }),
+             "pending: another live candidate can take the vacant slot");
+      cleanup.resume.set_value();
+      expect(server.wait_up(Ms(3000)) && server.epoch() == next.epoch(), "pending: live candidate adopted after release");
+      server.detach(cleanup);
+      expect(cleanup.calls == 1 && server.stats().releases == 1, "pending: disconnect leaves one acknowledgement");
+      continue;
     } else {
       expect(observed([&] { return server.stats().pending != candidate && first.epoch() != candidate; }, Ms(6500)) &&
                  !server.epoch() && server.stats().releases == 0,
              "pending: candidate expires without releasing the old cleanup gate");
+      expect(std::chrono::steady_clock::now() - before_validation >= std::chrono::seconds(5),
+             "pending: live candidate held for its full five seconds");
       cleanup.resume.set_value();
       expect(server.wait_up(Ms(3500)) && server.epoch() != epoch && server.epoch() != candidate,
              "pending: after cleanup only a fresh candidate is adopted");
