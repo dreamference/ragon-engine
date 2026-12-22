@@ -408,13 +408,14 @@ int main(int argc, char** argv) {
     const int sessions = stage == 0 ? 1 : int(StageServer::kMaxSessions);
     size_t planned = Glm53StageModel::plan_bytes(a.at("--ckpt"), first, last, max_chunk, max_context, sessions);
     if (const size_t reuse = reuse_bytes(a)) planned = ragon::advisor::plan_with_reuse(planned, reuse);
-    const std::string why = ragon::advisor::refuse_load(ragon::mem_available_mb(ragon::advisor::kMeminfo), planned);
+    const auto memory = ragon::advisor::stage_memory_policy();
+    const std::string why = memory.refuse_stage_load(planned);
     if (!why.empty()) {
       std::fprintf(stderr, "ragon-glm53-pair: refused: %s\n", why.c_str());
       return ragon::advisor::kLowMemoryExit;
     }
     std::fprintf(stderr, "stage %d: plans %.2f GiB (%d conversations)\n", stage, planned / double(1 << 30), sessions);
-    const ragon::advisor::MemoryWatchdog guard;  // from before the first weight load to the end of the run
+    const ragon::advisor::MemoryWatchdog guard(memory);  // from before the first weight load to the end of the run
     const auto t0 = std::chrono::steady_clock::now();
     Glm53StageModel st(a.at("--ckpt"), first, last, max_chunk, max_context);
     std::fprintf(stderr, "stage %d: layers %d-%d of %d%s%s loaded in %.1f s, %.2f GB per conversation\n", stage, first,
