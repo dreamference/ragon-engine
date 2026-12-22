@@ -71,9 +71,10 @@ class StageCli(unittest.TestCase):
                 )
         return dirs
 
-    def start_chain(
-        self, dirs, cuts, *, stagger=False, external=False, up_wait=8, shared=True
+    def launcher(
+        self, dirs, cuts, *, external=False, up_wait=8, shared=True, max_new=2
     ):
+        """Reserve the chain's ports and return a function that starts one stage."""
         # Hold distinct ephemeral ports until each real listener is about to start.
         ports = {}
         for i in range(1, len(dirs)):
@@ -82,7 +83,7 @@ class StageCli(unittest.TestCase):
             ports[i] = (sock, f"localhost:{sock.getsockname()[1]}")
         bounds = [0, *cuts, 4]
 
-        def launch(i):
+        def launch(i, *extra, switches=None):
             args = [
                 BINARY,
                 "--ckpt",
@@ -109,21 +110,28 @@ class StageCli(unittest.TestCase):
                 args.extend(["--listen", ports[i][1]])
             else:
                 args.extend(
-                    ["--tokens", "1,2,3,4,5;1,2,3,4,5;1,2,3,4,5", "--max-new", "2"]
+                    [
+                        "--tokens",
+                        "1,2,3,4,5;1,2,3,4,5;1,2,3,4,5",
+                        "--max-new",
+                        str(max_new),
+                    ]
                 )
             if i < len(dirs) - 1:
                 args.extend(["--peer", ports[i + 1][1]])
                 if i:
                     args.extend(["--next-link-peers", str(self.keys[i + 1]) + ".pub"])
+            if switches is None:
+                switches = {
+                    "RAGON_ADVISOR_WINDOWS_PAIR": str(int(shared and len(cuts) == 1)),
+                    "RAGON_ADVISOR_MAC_CHAIN": str(int(shared and len(cuts) > 1)),
+                }
             proc = subprocess.Popen(
-                args,
+                [*args, *extra],
                 text=True,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                env={
-                    **os.environ,
-                    "RAGON_ADVISOR_WINDOWS_PAIR": "1" if shared else "0",
-                },
+                env={**os.environ, **switches},
             )
 
             def cleanup():
@@ -134,6 +142,10 @@ class StageCli(unittest.TestCase):
             self.stack.callback(cleanup)
             return proc
 
+        return launch
+
+    def start_chain(self, dirs, cuts, *, stagger=False, **options):
+        launch = self.launcher(dirs, cuts, **options)
         if stagger:
             launch(1)
             driver = launch(0)
@@ -154,15 +166,19 @@ class StageCli(unittest.TestCase):
     def check_answers(self, result):
         rc, stdout, stderr = result
         self.assertEqual(rc, 0, stderr)
+        answers = [json.loads(line)["ids"] for line in stdout.splitlines()]
+        self.assertEqual(answers, [self.expected(2)] * 3)
+
+    @staticmethod
+    def expected(count):
         # Each synthetic layer maps x to (x * (layer + 2) + layer + 1) modulo 257.
-        expected = []
+        tokens = []
         x = 5
-        for _ in range(2):
+        for _ in range(count):
             for layer in range(4):
                 x = (x * (layer + 2) + layer + 1) % 257
-            expected.append(x)
-        answers = [json.loads(line)["ids"] for line in stdout.splitlines()]
-        self.assertEqual(answers, [expected] * 3)
+            tokens.append(x)
+        return tokens
 
     def test_preflight_only(self):
         dirs = self.stores(2, "pack")
@@ -237,6 +253,65 @@ class StageCli(unittest.TestCase):
         self.check_answers(
             self.start_chain(self.stores(4, "full"), [1, 2, 3], stagger=True)
         )
+
+    def test_middle_stage_restart(self):
+        # Long answers keep the second one running while the middle process is killed and started again.
+        count = 4000
+        launch = self.launcher(self.stores(3, "full"), [1, 3], max_new=count, up_wait=20)
+        last = launch(2)
+        middle = launch(1)
+        driver = launch(0)
+        first = json.loads(driver.stdout.readline())
+        middle.kill()
+        middle.communicate(timeout=5)
+        launch(1)
+        stdout, stderr = driver.communicate(timeout=45)
+        self.assertEqual(driver.returncode, 3, stderr)
+        failed = [
+            json.loads(line) for line in stderr.splitlines() if line.startswith("{")
+        ]
+        self.assertEqual(
+            [(f["prompt_id"], f["error"]) for f in failed],
+            [("t1", "advisor_peer_lost")],
+        )
+        self.assertLess(failed[0]["generated"], count)
+        answers = [first, *map(json.loads, stdout.splitlines())]
+        self.assertEqual([a["prompt_id"] for a in answers], ["t0", "t2"])
+        for answer in answers:
+            self.assertEqual(answer["ids"], self.expected(count))
+        self.assertIsNone(last.poll(), "the last stage keeps running")
+
+    def refused(self, launch, stage, *extra, **options):
+        proc = launch(stage, *extra, **options)
+        _, stderr = proc.communicate(timeout=10)
+        self.assertEqual(proc.returncode, 2, stderr)
+        return stderr
+
+    def test_chain_switch(self):
+        launch = self.launcher(self.stores(3, "full"), [1, 3])
+        for switches in (
+            {"RAGON_ADVISOR_WINDOWS_PAIR": "0", "RAGON_ADVISOR_MAC_CHAIN": "0"},
+            {"RAGON_ADVISOR_WINDOWS_PAIR": "1", "RAGON_ADVISOR_MAC_CHAIN": "0"},
+        ):
+            for stage in range(3):
+                with self.subTest(switches=switches, stage=stage):
+                    self.assertIn(
+                        "[features] advisor_mac_chain = true",
+                        self.refused(launch, stage, switches=switches),
+                    )
+
+    def test_no_direct_return_link(self):
+        launch = self.launcher(self.stores(3, "full"), [1, 3])
+        for stage, option in (
+            (2, ["--peer", "localhost:1"]),
+            (2, ["--next-link-peers", str(self.keys[0]) + ".pub"]),
+            (0, ["--listen", "localhost:0"]),
+        ):
+            with self.subTest(stage=stage, option=option[0]):
+                self.assertIn(
+                    "answers through its predecessor",
+                    self.refused(launch, stage, *option),
+                )
 
     def test_bad_local_shard(self):
         dirs = self.stores(2, "pack")
