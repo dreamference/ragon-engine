@@ -29,6 +29,7 @@ LINE = re.compile(
     r"(?: differs_at=(?P<differs_at>\d+) turn=(?P<turn>\d+) role=(?P<role>system|user|assistant|tool|developer|other))?"
     r"(?: unlogged=(?P<unlogged>\d+))?")
 WAIT = 5  # seconds for the last line to reach the file
+ALIGN = 32  # a prompt's saved state sits at the last multiple of it (Engine::resume_align)
 
 
 @pytest.fixture
@@ -68,6 +69,11 @@ class Thread:
     def complete(self, prompt, **kw):
         return self.send("/v1/completions", {"prompt": prompt, "max_tokens": 1}, **kw)
 
+    def count(self, text):
+        """The tokens of a prompt's first `text`, by the server's own count, outside the conversation. `text` ends where
+        no token can reach past it: before a word or a special token, or in a letter before a line break."""
+        return self.server.post("/v1/completions", {"prompt": text, "max_tokens": 1, "temperature": 0})["usage"]["prompt_tokens"]
+
     def lines(self, expected):
         """This conversation's lines, once `expected` are there (or WAIT has passed), each of the one form."""
         end = time.monotonic() + WAIT
@@ -87,13 +93,19 @@ def message(role, text):
     return {"type": "message", "role": role, "content": [{"type": "output_text" if role == "assistant" else "input_text", "text": text}]}
 
 
-def check(line, level, reason, before, now, reused):
-    """The line's level, reason and counts, for a request of `now` tokens after one of `before`."""
+def check(line, level, reason, before, now, reused, at=None):
+    """The line's level, reason and counts, for a request of `now` tokens after one of `before`, `reused` of them from a
+    saved state. `at`: the first token that differs, its turn and that turn's role; None when the text is the same."""
     assert (line["level"], line["reason"], line["surface"], line["unlogged"]) == (level, reason, "test", None), line
     again = int(line["read_again"])
     assert int(line["previous"]) == before, line
-    assert 0 < again <= now - reused, f"{line}: the request computed {now - reused} tokens"
+    # Up to the last state it could have resumed at: the previous prompt's, and before its own last token.
+    lost = min(before // ALIGN * ALIGN, (now - 1) // ALIGN * ALIGN) - reused
+    assert again == lost, f"read_again={again}, not {lost}: {now} tokens after {before}, {reused} reused"
+    assert again > 2000 or again > 0.05 * before, f"read_again={again} of {before} is under both thresholds"
     assert abs(float(line["share"]) - 100 * again / before) < 0.1, line
+    where = None if line["differs_at"] is None else (int(line["differs_at"]), int(line["turn"]), line["role"])
+    assert where == at, f"differs at {where}, not {at}"
 
 
 @pytest.mark.slow
@@ -101,7 +113,7 @@ def test_an_added_notice_is_silent_and_a_moved_one_is_named(server, server_log):
     """A developer message added after the first turn stays in its place (API §4), so the second turn resumes at the end
     of the first prompt and nothing is logged. The same message moved to the front changes the first turn."""
     t = Thread(server, server_log, "notice")
-    rules, notice = message("developer", f"{t.id}. Be brief."), message("developer", "The user's time zone is UTC.")
+    rules, notice = message("developer", f"{t.id}. Be brief"), message("developer", "The user's time zone is UTC.")
     first = [rules, message("user", code_text(90) + "Which function returns the largest value for x = 3?")]
     before, _, reply = t.respond(first)
     turns = [message("assistant", reply), message("user", "And the next one?")]
@@ -109,8 +121,8 @@ def test_an_added_notice_is_silent_and_a_moved_one_is_named(server, server_log):
     assert reused >= before - 32, f"the second turn reused {reused} of {before} tokens"
     third, reused, _ = t.respond([rules, notice, first[1]] + turns)
     line, = t.lines(1)
-    check(line, "WARN", "prompt_changed", second, third, reused)
-    assert (line["turn"], line["role"]) == ("0", "system"), line
+    # The first message goes on with the notice where it ended before.
+    check(line, "WARN", "prompt_changed", second, third, reused, (t.count(f"<|im_start|>system\n{t.id}. Be brief"), 0, "system"))
 
 
 @pytest.mark.slow
@@ -129,7 +141,6 @@ def test_an_evicted_conversation_is_named_on_the_chat_route(server, server_log):
     third, reused, _ = t.chat(messages)
     line, = t.lines(1)
     check(line, "WARN", "evicted", second, third, reused)
-    assert line["differs_at"] is None, line
 
 
 @pytest.mark.slow
@@ -138,17 +149,20 @@ def test_a_compaction_is_information_only_when_it_costs_something(server, server
     prompt before it, and nothing for the turn that follows."""
     for case, summary, expected in (("compacted", code_text(40), 1), ("compacted-small", "Two files were read.", 0)):
         t = Thread(server, server_log, case)
+        # Counted first: a request here could take the session the silent turn below resumes.
+        system = "<|im_start|>system\n"
+        first_word, second_turn = t.count(system), t.count(f"{system}{t.id}. Be brief.<|im_end|>\n<|im_start|>user\n")
         before, _, _ = t.respond([message("developer", f"{t.id}. Be brief."), message("user", code_text(90) + "How many functions?")])
         items = [message("developer", f"{t.id}. Be brief."), message("user", "Summary: " + summary)]
         now, reused, reply = t.respond(items, window=1)
         if expected:
-            check(t.lines(1)[0], "INFO", "compacted", before, now, reused)
+            check(t.lines(1)[0], "INFO", "compacted", before, now, reused, (second_turn, 1, "user"))
         items += [message("assistant", reply), message("user", code_text(60))]
         now, _, reply = t.respond(items, window=1)
         # The line every case ends with: the first turn is another one.
         changed = [message("developer", f"Changed. {t.id}."), *items[1:]]
         third, reused, _ = t.respond(changed, window=1)
-        check(t.lines(expected + 1)[-1], "WARN", "prompt_changed", now, third, reused)
+        check(t.lines(expected + 1)[-1], "WARN", "prompt_changed", now, third, reused, (first_word, 0, "system"))
 
 
 @pytest.mark.slow
@@ -156,11 +170,10 @@ def test_a_short_prompt_is_silent_on_the_completions_route(server, server_log):
     """A request computes no more than its own tokens, so a short one after a long one loses nothing worth a line."""
     t = Thread(server, server_log, "short")
     text = code_text(90)
-    t.complete(f"# {t.id} one\n{text}")
+    t.complete(f"#\n{t.id} one\n{text}")
     short, _, _ = t.complete("One two three.")
     assert short <= 32, f"the short prompt has {short} tokens"
-    before, _, _ = t.complete(f"# {t.id} two\n{text}")
-    now, reused, _ = t.complete(f"# Changed {t.id}\n{text}")
+    before, _, _ = t.complete(f"#\n{t.id} two\n{text}")
+    now, reused, _ = t.complete(f"#\nChanged {t.id}\n{text}")
     line, = t.lines(1)
-    check(line, "WARN", "prompt_changed", before, now, reused)
-    assert line["role"] == "other", line
+    check(line, "WARN", "prompt_changed", before, now, reused, (t.count("#\n"), 0, "other"))

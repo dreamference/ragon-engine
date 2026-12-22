@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """tests/server/test_cache_break.py against a stand-in for ragon-serve, without a GPU or a model: every case passes when
 the log is right, and the named cases fail when the server says nothing, says something for every request, counts what a
-short prompt cannot have read, does not know the conversation on the chat and completions routes, or logs prompt text."""
+short prompt cannot have read, reports a count or a position that is wrong (far off, or by one step), does not know the
+conversation on the chat and completions routes, or logs prompt text."""
 import json
 import os
 import re
@@ -78,13 +79,15 @@ class StandIn:
         same = next((i for i, (a, b) in enumerate(zip(before, prompt)) if a != b), min(len(before), len(prompt)))
         compacted = window != before_window
         reason = "compacted" if compacted else "prompt_changed" if same < end else "evicted"
+        again = {"count under the thresholds": 1, "count one state short": again - ALIGN}.get(self.fault, again)
         line = (f"{'INFO' if compacted else 'WARN'} prompt cache: reason={reason} conversation={thread} surface={flat['ragon_surface']}"
                 f" previous={len(before)} read_again={again} share={100 * again / len(before):.1f}%")
         if same < min(len(before), len(prompt)):
             starts = [0] + [i + 1 for i in range(same) if prompt[i] == "<|im_end|>"]
             head = "".join(prompt[starts[-1]:starts[-1] + 12]).lstrip("\n")
             role = next((r for r in ("system", "user", "assistant") if head.startswith(f"<|im_start|>{r}\n")), "other")
-            line += f" differs_at={same} turn={len(starts) - 1} role={role}"
+            shown = {"position past the prompt": 99999999, "position one off": same + 1}.get(self.fault, same)
+            line += f" differs_at={shown} turn={len(starts) - 1} role={role}"
         if self.fault == "text":
             line += " text=" + "".join(prompt[same:same + 3])
         with open(self.log, "a", encoding="utf-8") as f:
@@ -114,7 +117,10 @@ def main():
                                           "test_a_short_prompt_is_silent_on_the_completions_route")
     assert set(CASES) == {notice, evicted, compaction, short}, CASES
     for fault, expected in ((None, set()), ("silent", set(CASES)), ("every request", set(CASES)), ("text", set(CASES)),
-                            ("overcount", {notice, compaction, short}), ("responses only", {evicted, short})):
+                            ("overcount", {notice, compaction, short}), ("responses only", {evicted, short}),
+                            ("count under the thresholds", set(CASES)), ("count one state short", set(CASES)),
+                            ("position past the prompt", {notice, compaction, short}),
+                            ("position one off", {notice, compaction, short})):
         got = failing(fault)
         assert got == expected, f"{fault}: {sorted(got)} fail, not {sorted(expected)}"
     print("server log selftest: ok")
