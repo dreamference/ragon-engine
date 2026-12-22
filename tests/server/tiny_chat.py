@@ -66,3 +66,31 @@ def test_greedy_chat(tiny_server):
     assert choice["message"]["content"] == "OK"
     assert choice["finish_reason"] == "stop"
     assert result["usage"]["prompt_tokens"] > 0
+
+
+def test_chat_stream_matches_completion(tiny_server):
+    body = {"model": tiny_server.model, "messages": [{"role": "user", "content": "Reply."}],
+            "max_tokens": 8, "temperature": 0, "chat_template_kwargs": {"enable_thinking": False}}
+    path = "/v1/chat/completions"
+    full, = tiny_server.post(path, body)["choices"]
+    status, events = tiny_server.stream(path, dict(body, stream=True))
+    assert status == 200, events
+    assert events[-1] == {"event": None, "data": "[DONE]"}
+    text, finishes, ids, roles = [], [], set(), []
+    for event in events[:-1]:
+        chunk = event["data"]
+        assert event["event"] is None and chunk["object"] == "chat.completion.chunk"
+        assert chunk["model"] == tiny_server.model
+        ids.add(chunk["id"])
+        choice, = chunk["choices"]
+        assert choice["index"] == 0 and not finishes
+        delta = choice["delta"]
+        if "role" in delta:
+            roles.append(delta["role"])
+        if delta.get("content") is not None:
+            text.append(delta["content"])
+        if choice["finish_reason"] is not None:
+            finishes.append(choice["finish_reason"])
+    assert len(ids) == 1 and all(ids) and roles == ["assistant"]
+    assert "".join(text) == full["message"]["content"] == "OK"
+    assert finishes == [full["finish_reason"]] == ["stop"]
