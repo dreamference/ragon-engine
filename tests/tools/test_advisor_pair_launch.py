@@ -19,23 +19,21 @@ class PairLaunchTest(unittest.TestCase):
             probe = Path(directory) / "probe.py"
             probe.write_text(
                 "import os, sys\n"
-                "names = 'RAGON_ADVISOR_WINDOWS_PAIR', 'RAGON_ADVISOR_MAC_CHAIN'\n"
-                "print(*(os.getenv(name, 'off') for name in names), *sys.argv[1:])\n"
+                "print(os.getenv('RAGON_ADVISOR_WINDOWS_PAIR', 'off'), *sys.argv[1:])\n"
             )
             return subprocess.run(
                 [sys.executable, str(LAUNCH), "--config", str(path), "--engine", sys.executable,
                  str(probe), "--stage", "0", *args],
-                env={**os.environ, "RAGON_ADVISOR_WINDOWS_PAIR": "1", "RAGON_ADVISOR_MAC_CHAIN": "1"},
+                env={**os.environ, "RAGON_ADVISOR_WINDOWS_PAIR": "1"},
                 capture_output=True, text=True, timeout=5,
             )
 
     def test_default_and_off(self):
         for config in (None, "[features]", "[features]\nadvisor_windows_pair = false",
-                       '[features]\nadvisor_windows_pair = "true"', "[features]\nadvisor_mac_chain = false",
-                       "[features]\nadvisor_mac_chain = true"):
+                       '[features]\nadvisor_windows_pair = "true"'):
             with self.subTest(config=config):
                 run = self.launch(config)
-                self.assertEqual((run.returncode, run.stdout.strip()), (0, "off off --stage 0"))
+                self.assertEqual((run.returncode, run.stdout.strip()), (0, "off --stage 0"))
 
     def test_off_refuses_topology(self):
         for option in ("--cuts", "--stage-cuts"):
@@ -44,24 +42,10 @@ class PairLaunchTest(unittest.TestCase):
             self.assertEqual(run.stdout, "")
 
     def test_on(self):
-        for switch, cuts, seen in (("advisor_windows_pair", "24", "1 off"),
-                                   ("advisor_mac_chain", "16,32", "off 1"),
-                                   ("advisor_mac_chain", "12,24,36", "off 1")):
+        for cuts in ("24", "12,24", "12,24,36"):
             with self.subTest(cuts=cuts):
-                run = self.launch(f"[features]\n{switch} = true", "--cuts", cuts)
-                self.assertEqual((run.returncode, run.stdout.strip()), (0, f"{seen} --stage 0 --stage-cuts {cuts}"))
-
-    def test_each_switch_opens_only_its_topology(self):
-        for config, cuts, needed in (
-            ("advisor_windows_pair = true", "16,32", "advisor_mac_chain"),
-            ("advisor_windows_pair = true\nadvisor_mac_chain = false", "16,32", "advisor_mac_chain"),
-            ('advisor_windows_pair = true\nadvisor_mac_chain = "true"', "16,32", "advisor_mac_chain"),
-            ("advisor_mac_chain = true", "24", "advisor_windows_pair"),
-        ):
-            with self.subTest(config=config):
-                run = self.launch(f"[features]\n{config}", "--cuts", cuts)
-                self.assertEqual((run.returncode, run.stdout), (1, ""))
-                self.assertIn(f"[features] {needed} = true", run.stderr)
+                run = self.launch("[features]\nadvisor_windows_pair = true", "--cuts", cuts)
+                self.assertEqual((run.returncode, run.stdout.strip()), (0, f"1 --stage 0 --stage-cuts {cuts}"))
 
     @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "Spark runner uses bash")
     def test_spark_stage_commands(self):
@@ -117,6 +101,59 @@ class PairLaunchTest(unittest.TestCase):
                             ("driver", f"cd stage && {driver} 2>> stage0.log"),
                         ])
                     self.assertEqual(launches, expected)
+
+
+class MacChainLaunchTest(unittest.TestCase):
+    """The Mac chain preview has its own switch; the engine sees exactly one of the two."""
+
+    def launch(self, features, *args):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.toml"
+            path.write_text("[features]\n" + features)
+            probe = Path(directory) / "probe.py"
+            probe.write_text(
+                "import os, sys\n"
+                "names = 'RAGON_ADVISOR_WINDOWS_PAIR', 'RAGON_ADVISOR_MAC_CHAIN'\n"
+                "print(*(os.getenv(name, 'off') for name in names), *sys.argv[1:])\n"
+            )
+            return subprocess.run(
+                [sys.executable, str(LAUNCH), "--config", str(path), "--engine", sys.executable,
+                 str(probe), "--stage", "0", *args],
+                env={**os.environ, "RAGON_ADVISOR_WINDOWS_PAIR": "1", "RAGON_ADVISOR_MAC_CHAIN": "1"},
+                capture_output=True, text=True, timeout=5,
+            )
+
+    def test_opened_cuts(self):
+        pair, chain = "advisor_windows_pair = true\n", "advisor_mac_chain = true\n"
+        for features, cuts, seen in (
+            (pair, "24", "1 off"),
+            (pair, "16,32", "1 off"),
+            (pair + "advisor_mac_chain = false", "16,32", "1 off"),
+            (pair + 'advisor_mac_chain = "true"', "12,24,36", "1 off"),
+            (pair + chain, "24", "1 off"),
+            (pair + chain, "16,32", "off 1"),
+            (chain, "16,32", "off 1"),
+            (chain, "12,24,36", "off 1"),
+        ):
+            with self.subTest(features=features, cuts=cuts):
+                run = self.launch(features, "--cuts", cuts)
+                self.assertEqual((run.returncode, run.stdout.strip()), (0, f"{seen} --stage 0 --stage-cuts {cuts}"))
+
+    def test_refused_cuts(self):
+        for features, cuts in (
+            ("", "16,32"),
+            ("advisor_mac_chain = false", "16,32"),
+            ('advisor_mac_chain = "true"', "16,32"),
+            ("advisor_mac_chain = true", "24"),
+        ):
+            with self.subTest(features=features, cuts=cuts):
+                run = self.launch(features, "--cuts", cuts)
+                self.assertEqual((run.returncode, run.stdout), (1, ""))
+                self.assertIn("[features] advisor_windows_pair = true", run.stderr)
+
+    def test_no_cuts(self):
+        run = self.launch("advisor_mac_chain = true")
+        self.assertEqual((run.returncode, run.stdout.strip()), (0, "off off --stage 0"))
 
 
 if __name__ == "__main__":
