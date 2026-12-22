@@ -210,12 +210,15 @@ void copy_offer(const std::vector<uint8_t>& payload, const OpenVerdict& v, std::
 // points stage 0 can resume from and the token ids, stage 1 answers ACK at the point it resumed from (0: none), and
 // only the positions after it run. Stage 1 must then run with reuse too (the pair tool puts it in the link manifest,
 // so a pair that differs does not connect); without it the OPEN and everything after it are as before.
-class Driver {
+class Driver : private link::EpochOwner {
  public:
   Driver(StageModel& stage, link::Link* link, PrefixReuse* reuse = nullptr);
+  ~Driver();
   Answer generate(const std::vector<uint32_t>& prompt, const GenerateConfig& g);
 
  private:
+  void release_epoch(uint32_t epoch) override;
+  std::mutex model_mu_;
   bool wait_answer(uint32_t session, uint32_t epoch, link::Ms deadline, link::Message* m, Answer* a);
   StageModel& stage_;
   link::Link* link_;
@@ -235,13 +238,14 @@ class Driver {
 // oom; a run of rows is checked (batch_fault, the position, the chunk) before it runs; and any message whose handling
 // throws ends its conversation with ERROR, never the server. A stage with `reuse` loads no draft layer (the
 // constructor refuses one whose max_draft() is above 0): the store holds no draft-layer cache.
-class StageServer {
+class StageServer : private link::EpochOwner {
  public:
   // A connection holds at most this many open conversations: each holds its cache on the GPU, and an OPEN beyond
   // it is answered by ERROR oom and opens nothing. Four is the pair's first several-at-once target; the loop holds
   // one at a time.
   static constexpr size_t kMaxSessions = 4;
   StageServer(StageModel& stage, link::Link& link, size_t max_sessions = kMaxSessions, PrefixReuse* reuse = nullptr);
+  ~StageServer();
   void run();   // until stop()
   void stop();  // from another thread
   uint64_t rows_done() const { return rows_done_; }
@@ -249,9 +253,11 @@ class StageServer {
   size_t draft_states() const { return draft_of_.size(); }
 
  private:
+  void release_epoch(uint32_t epoch) override;
+  std::mutex model_mu_;
   void handle(const link::Event& e);  // one message; run() ends its conversation with ERROR if it throws
   void admit(const link::Event& e);   // one OPEN
-  // Answers ERROR (best effort, never throws for the answer) and ends the conversation.
+  // Ends the conversation, aborting its epoch if ERROR cannot be queued.
   void fail(uint32_t session, uint32_t epoch, link::Code code, std::string_view why);
   void forget(uint32_t session);  // closes it and drops its prompt
   StageModel& stage_;
