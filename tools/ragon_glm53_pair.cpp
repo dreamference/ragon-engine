@@ -18,7 +18,8 @@
 // with the prompt ids' sha256 and max_new; answers already in --out are skipped and new ones appended, so a run
 // resumes, but only into an --out of the same identity: any other (a rebuilt binary, another cut, checkpoint or
 // --max-new, a file from before the record) is refused before the model loads, exit code 5. So is a prompt whose
-// render differs from the reference's ids_sha256. --max-seconds S starts no answer after S seconds (exit code 4
+// render differs from the reference's ids_sha256. An --out that cannot be read is refused then too, exit code 2: its
+// answers may be another run's. --max-seconds S starts no answer after S seconds (exit code 4
 // while answers are left): runs in blocks that fit a GPU hold. Both stages must run the same binary on the same
 // checkpoint at the same cut: HELLO refuses anything else.
 // A stage refuses to load, and exits while running, with code 75 when its box's memory is short: what it plans to
@@ -321,16 +322,15 @@ Plan plan_for(const std::map<std::string, std::string>& a, int last, int max_chu
   if (reuse_bytes(a) > 0) p.run["reuse_mb"] = reuse_bytes(a) >> 20;
   if (a.count("--force")) p.run["force"] = ragon::advisor::file_sha256(a.at("--force"));
   if (a.count("--out")) {
-    p.out = ragon::advisor::open_answers(a.at("--out"));
-    std::ifstream prev(a.at("--out"));
-    if (prev) {
-      try {
-        p.done = ragon::advisor::read_answered(prev, p.run);
-        for (const PairJob& j : p.jobs) ragon::advisor::already_answered(p.done, j);
-      } catch (const ragon::advisor::RunMismatch& e) {
-        throw ragon::advisor::RunMismatch(a.at("--out") + " holds another run's answers: " + e.what() +
-                                          "; move it away or write to another --out");
-      }
+    const auto out = ragon::advisor::open_answers(a.at("--out"));
+    p.out = out.file;
+    try {
+      std::istringstream prev(out.text);
+      p.done = ragon::advisor::read_answered(prev, p.run);
+      for (const PairJob& j : p.jobs) ragon::advisor::already_answered(p.done, j);
+    } catch (const ragon::advisor::RunMismatch& e) {
+      throw ragon::advisor::RunMismatch(a.at("--out") + " holds another run's answers: " + e.what() +
+                                        "; move it away or write to another --out");
     }
   }
   return p;

@@ -936,13 +936,29 @@ void test_run_record() {
   const std::string out = (dir / "answers.jsonl").string();
   {
     const auto held = open_answers(out);
-    std::fputs("kept\n", held.get());
+    std::fputs("kept\n", held.file.get());
     expect(refused([&] { open_answers(out); }, "another run"), "run record: a second writer of --out is refused");
   }
-  std::fputs("more\n", open_answers(out).get());
+  {
+    const auto next = open_answers(out);
+    expect(next.text == "kept\n", "run record: --out is read from its beginning");
+    std::fputs("more\n", next.file.get());
+  }
   std::stringstream text;
   text << std::ifstream(out).rdbuf();
   expect(text.str() == "kept\nmore\n", "run record: the next run appends to --out");
+  const auto unreadable = [](const std::string& path, const std::string& says) {
+    try {
+      open_answers(path);
+    } catch (const std::exception& e) {
+      return std::string(e.what()).rfind(says, 0) == 0;
+    }
+    return false;
+  };
+  expect(unreadable(dir.string(), "cannot open"), "run record: a directory as --out is refused");
+#ifdef __linux__  // this file opens for reading and appending, and its first read fails
+  expect(unreadable("/proc/self/mem", "cannot read"), "run record: a failed read of --out is refused");
+#endif
   fs::remove_all(dir);
   fs::remove(dir.string() + ".revision");
 }

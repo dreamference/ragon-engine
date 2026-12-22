@@ -76,10 +76,17 @@ struct RunMismatch : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 
-// The run's --out, open for appending and locked until the last copy of the pointer goes. Throws RunMismatch when
-// another run holds it: that run's answers would be appended after this run read the file, so the two would mix. Taken
-// before the file is read and before the model loads.
-std::shared_ptr<std::FILE> open_answers(const std::string& path);
+// The run's --out: `file` appends to it and keeps it locked until the last copy of the pointer goes, `text` is all it
+// held when it was locked.
+struct AnswerFile {
+  std::shared_ptr<std::FILE> file;
+  std::string text;
+};
+
+// Taken before the model loads. Throws RunMismatch when another run holds the file: that run's answers would be appended
+// after this run read it, so the two would mix. Throws when the file cannot be read to its end, also if it could be
+// written: its answers may be another run's.
+AnswerFile open_answers(const std::string& path);
 
 struct Answered {
   std::string prompt_sha256;
