@@ -513,6 +513,10 @@ class Engine {
   // thread (a session bound with the request's non-empty key), which it continues instead.
   int fork_source(const std::vector<int>& prompt, const std::string& key, uint64_t scope, int drafter,
                   const std::vector<bool>& busy) const;
+  // How much of `prompt` a resident session of the scope still holds as a prefill wrote it (lendable_prefix), at most;
+  // and the multiple a kept state sits at. For the log line of a lost prompt cache (serve/cache_break.hpp).
+  int resident_prefix(const std::vector<int>& prompt, uint64_t scope) const;
+  static constexpr int resume_align() { return kResumeAlign; }
   // A slot for a new session: one never used, else the least recently used one that is neither in `pinned`
   // nor protected; -1 when there is none (the request waits). Protected: a session bound with a key (an
   // agent's thread) whose last request ran less than protect_seconds ago (M4 §7 question 6). The policy is

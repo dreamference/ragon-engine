@@ -12,6 +12,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "serve/cache_break.hpp"
 #include "serve/drafter_routes.hpp"
 
 // RAGON_API_HOST_ONLY (the Metal build): the API layer without the CUDA engine; the request only needs the
@@ -114,6 +115,8 @@ struct Request {
   // The workload hint (MULTI_DRAFTER §2.1; empty: none we know) and the last input item, which §2.2's rule reads.
   std::string workload;
   LastItem last_item = LastItem::kNone;
+  // The conversation the client names (serve/cache_break.hpp), for the log only: it never changes what is computed.
+  Conversation conversation;
   // The resident drafter the server chose for it (§2.3), its id (empty: no drafter loaded) and how it was chosen.
   int drafter = 0;
   std::string drafter_id;

@@ -906,6 +906,13 @@ int Engine::fork_source(const std::vector<int>& prompt, const std::string& key, 
   return best;
 }
 
+int Engine::resident_prefix(const std::vector<int>& prompt, uint64_t scope) const {
+  int best = 0;
+  for (const Session& s : sessions_)
+    if (s.scope == scope) best = std::max(best, lendable_prefix(s.history, s.prefilled, prompt));
+  return best;
+}
+
 int Engine::free_session(double protect_seconds, const std::vector<bool>& pinned) const {
   return lru_slot(slot_states(), protect_seconds, pinned);
 }

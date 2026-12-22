@@ -558,6 +558,17 @@ int main() {
     json tail = json::parse(R"({"input":[]})");
     for (const char* i : {go, call_a, out_a, notice}) tail["input"].push_back(json::parse(i));
     EXPECT(rs::parse_responses_request(tail).last_item == rs::LastItem::kToolResult);
+
+    // serve/cache_break.hpp reads the conversation from the request, and an appended notice is no lost cache.
+    tail["client_metadata"]["x-codex-turn-metadata"] = R"({"thread_id":"th","window_id":"th:0","request_kind":"turn"})";
+    const rs::Conversation c = rs::parse_responses_request(tail).conversation;
+    EXPECT(c.id == "th" && c.window == "th:0" && c.turn());
+    auto bytes = [](const std::string& t) { return std::vector<int>(t.begin(), t.end()); };
+    rs::CacheBreaks breaks(32, -1);
+    breaks.read("th", "", bytes(prompt({rules, go}) + generation));
+    const std::vector<int>& before = *breaks.previous("th");
+    const std::vector<int> after = bytes(noticed + generation);
+    EXPECT(breaks.check("th", "", after, breaks.saved(before), true, 0).loss == rs::CacheLoss::kNone);
   }
   {
     // M4 §1: prompt_cache_key (Codex's thread id) becomes the request's session key, the hint the session
