@@ -34,7 +34,6 @@ struct State {
 // The rows between the operators, for `rows` tokens a pass; one serves every block of a stage.
 struct Scratch {
   Scratch(Queue& q, const Shape& s, uint32_t rows);
-  uint32_t rows = 0;
   View normed, low, up, inject, mixed, rounded, x, z, a, b, y, out;
 };
 
@@ -46,7 +45,7 @@ class DeltaNetBlock {
   const Shape& shape() const { return shape_; }
   State state(Queue& q) const;
   // Encodes the block on h [T][S][D], in place, and moves the state on by T tokens. Throws std::length_error, with
-  // nothing encoded, when h, the state or the scratch rows are too small.
+  // nothing encoded, when h, the state or a view of the scratch (of another shape, or fewer rows) is too small.
   void encode(Queue& q, View h, const State& state, const Scratch& scratch, uint32_t T) const;
 
  private:
@@ -56,7 +55,8 @@ class DeltaNetBlock {
 };
 
 // h [T][S][D]: each token's row of the embedding matrix in all its streams. Writes S ids a token into `ids`, which no
-// pass in flight may read. Throws std::out_of_range for a token past the matrix, std::length_error for ids or h too small.
+// pass in flight may read. Throws std::out_of_range for a token past the matrix, std::length_error for ids, h or the
+// matrix's view too small; nothing is written or encoded then.
 void encode_embedding(Queue& q, const Shape& s, const Matrix& embedding, const uint32_t* tokens, uint32_t T, View ids, View h);
 // Rows gathered from the n-gram table (TableWindows) to f32 [rows][K]. Throws std::length_error for a view too small.
 void encode_table_rows(Queue& q, View packed, View scales, float scale, uint32_t rows, uint32_t K, View out);

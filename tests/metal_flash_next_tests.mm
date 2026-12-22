@@ -4,6 +4,7 @@
 // the published model code's. Weights: the small seeded block of tiny.safetensors, and with the checkpoint's directory
 // layer 0's own. Needs a Metal device.
 #include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <random>
 #include <string>
@@ -41,7 +42,7 @@ void judge(const std::string& what, double bound, double error, const char* faul
 }
 
 template <class E, class F>
-void refused(const std::string& what, const F& call) {
+bool refused(const std::string& what, const F& call) {
   bool right = false;
   try {
     call();
@@ -49,6 +50,7 @@ void refused(const std::string& what, const F& call) {
     right = true;
   }
   check(right, "refused: " + what);
+  return right;
 }
 
 Doubles up(const Floats& v) { return {v.begin(), v.end()}; }
@@ -59,6 +61,21 @@ View put(Queue& q, const Floats& v) {
   return b;
 }
 Floats get(View v, size_t n) { return {v.host<float>(), v.host<float>() + n}; }
+
+// `call` throws `E` before it encodes or writes anything: `views` keep their bytes. The test ends if it does not throw:
+// its work would run past the end of a buffer.
+template <class E, class F>
+void refused_untouched(Queue& q, const std::string& what, const std::vector<View>& views, const F& call) {
+  const auto bytes = [&] {
+    std::vector<uint8_t> all;
+    for (const View& v : views) all.insert(all.end(), v.host<uint8_t>(), v.host<uint8_t>() + ([v.buf length] - v.off));
+    return all;
+  };
+  const auto before = bytes();
+  if (!refused<E>(what, call)) std::exit(1);
+  check(!q.enc && !q.cb, "refused: " + what + ": nothing encoded");
+  check(bytes() == before, "refused: " + what + ": the buffers keep their bytes");
+}
 
 // The tensors under `prefix`, where their files put them.
 struct Stage {
@@ -164,8 +181,8 @@ void operators(Queue& q, const Stage& stage, const ref::Block& b, const std::str
   q.sync();
   Floats want(x.size());
   for (size_t t = 0; t < T; ++t) ref::round_mxfp8(&x[t * s.D], s.D, &want[t * s.D]);
-  check(get(rounded, x.size()) == want, at + "activations rounded to MXFP8: the reference's bits");
-  check(want != x, at + "activations rounded to MXFP8, caught: not rounded");
+  check(ref::same_bits(get(rounded, x.size()), want), at + "activations rounded to MXFP8: the reference's bits");
+  check(!ref::same_bits(want, x), at + "activations rounded to MXFP8, caught: not rounded");
   Doubles qkv = product(d + "in_proj_qkv.weight", b.qkv, x, 1), a = product(d + "in_proj_a.weight", b.a, x, 1), bv = product(d + "in_proj_b.weight", b.b, x, 1);
   const Doubles z = product(d + "in_proj_z.weight", b.z, x, 1);
   std::mt19937 rng(7);
@@ -180,7 +197,7 @@ void operators(Queue& q, const Stage& stage, const ref::Block& b, const std::str
     Doubles wrong = qkv, kept = up(taps), kept2 = kept;
     ref::conv(b.conv_w, qkv, kept), ref::conv(b.conv_w, wrong, kept2, Fault::kConvOrder);
     judge(at + "the taps", ref::kOperator, largest(get(row, qkv.size()), qkv, C), "the taps in reverse", largest(get(row, qkv.size()), wrong, C));
-    check(get(state, taps.size()) == down(kept), at + "the taps' state: the last three inputs");
+    check(ref::same_bits(get(state, taps.size()), down(kept)), at + "the taps' state: the last three inputs");
   }
   {
     const View av = put(q, down(a)), b1 = put(q, down(bv));
@@ -246,12 +263,12 @@ void small(Queue& q, const std::string& dir) {
   for (size_t i = 0; i < 19 * W; ++i) h.push_back(in[i % in.size()] * float(1 + i / in.size()));
   for (const size_t T : {1, 3, 19}) operators(q, stage, b, layer, {h.begin(), h.begin() + long(T * W)}, "small block");
 
-  // Small values beside large ones, ties, a zero block, a block just above the format's largest value.
+  // Small values beside large ones, ties, zeros of both signs, a block just above the format's largest value, small scales.
   const Floats x = t.floats("round.x"), y = t.floats("round.y");
   const View rounded = q.alloc(x.size() * 4);
   fn::encode_round(q, put(q, x), rounded, uint32_t(x.size() / 64), 64);
   q.sync();
-  check(get(rounded, y.size()) == y, "activations rounded to MXFP8: the published bits");
+  check(ref::same_bits(get(rounded, y.size()), y), "activations rounded to MXFP8: the published bits");
 
   const fn::DeltaNetBlock block(q, *stage.weights, *stage.buffers, layer);
   fn::State state = block.state(q);
@@ -263,9 +280,44 @@ void small(Queue& q, const std::string& dir) {
   check(fresh > ref::kStreams, "small block, caught: the state not carried (" + sci(fresh) + ")");
   const fn::Scratch four(q, block.shape(), 4);
   const View rows = q.alloc(4 * W * 4), many = q.alloc(5 * W * 4);
-  refused<std::length_error>("more tokens than the scratch rows hold", [&] { block.encode(q, many, state, four, 5); });
+  for (size_t i = 0; i < 5 * W; ++i) many.host<float>()[i] = in[i];
+  const std::vector<View> kept{many, state.S, state.conv};
+  refused_untouched<std::length_error>(q, "more tokens than the scratch rows hold", kept, [&] { block.encode(q, many, state, four, 5); });
+  fn::Shape half = block.shape();
+  half.D /= 2;
+  const fn::Scratch narrow(q, half, 4);
+  refused_untouched<std::length_error>(q, "the scratch of a narrower block", kept, [&] { block.encode(q, many, state, narrow, 4); });
+  using Rows = fn::Scratch;
+  const std::pair<const char*, View Rows::*> views[] = {
+      {"normed", &Rows::normed}, {"low", &Rows::low}, {"up", &Rows::up}, {"inject", &Rows::inject}, {"mixed", &Rows::mixed},
+      {"rounded", &Rows::rounded}, {"x", &Rows::x}, {"z", &Rows::z}, {"a", &Rows::a}, {"b", &Rows::b}, {"y", &Rows::y}, {"out", &Rows::out}};
+  for (const auto& [name, view] : views) {
+    fn::Scratch part = four;
+    part.*view = (part.*view).at(4);
+    refused_untouched<std::length_error>(q, std::string("a scratch one value short in ") + name, kept, [&] { block.encode(q, many, state, part, 4); });
+  }
   refused<std::length_error>("streams of fewer tokens", [&] { block.encode(q, rows.at(4), state, four, 4); });
   refused<std::length_error>("a state of another size", [&] { block.encode(q, rows, {state.S.at(state.S.buf.length - 64), state.S}, four, 4); });
+}
+
+// Blocks of 32 at every size a float has, the smallest included: the reference's bits.
+void rounding(Queue& q) {
+  std::mt19937 rng(5);
+  constexpr uint32_t kSizes = 254;  // the exponent field of a block's largest value; above 253 a value may round to infinity
+  std::vector<float> x(size_t(kSizes) * 16 * 32), want(x.size());
+  for (size_t i = 0; i < x.size(); ++i) {
+    const uint32_t size = uint32_t(i / 512), below = i % 512 < 256 ? rng() % 4 : rng() % 24;  // near the largest, or spread
+    const uint32_t bits = (rng() & 0x807FFFFF) | (size > below ? size - below : 0) << 23;
+    std::memcpy(&x[i], &bits, 4);
+  }
+  ref::round_mxfp8(x.data(), x.size(), want.data());
+  const View y = q.alloc(x.size() * 4);
+  fn::encode_round(q, put(q, x), y, kSizes * 16, 32);
+  q.sync();
+  const Floats got = get(y, x.size());
+  size_t wrong = 0;
+  for (size_t i = 0; i < x.size(); ++i) wrong += std::memcmp(&got[i], &want[i], 4) != 0;
+  check(wrong == 0, "activations of every size rounded to MXFP8: " + std::to_string(wrong) + " of " + std::to_string(x.size()) + " not the reference's bits");
 }
 
 void lookups(Queue& q) {
@@ -287,6 +339,11 @@ void lookups(Queue& q) {
   check(wrong == 0, "embeddings in four streams: the table's bits");
   check(next > 0, "embeddings, caught: the next token's row");
   const uint32_t past[] = {0, N};
+  const View last = e.at(size_t(N - 1) * D * 2);
+  refused_untouched<std::length_error>(q, "an embedding matrix shorter than its shape", {ids, h},
+                                       [&] { fn::encode_embedding(q, {D, S}, {e.at(2), {}, N, D}, tokens, 1, ids, h); });
+  refused_untouched<std::length_error>(q, "an embedding matrix of one row, as all of them", {ids, h},
+                                       [&] { fn::encode_embedding(q, {D, S}, {last, {}, N, D}, tokens + 1, 1, ids, h); });
   refused<std::out_of_range>("a token past the embedding matrix", [&] { fn::encode_embedding(q, {D, S}, table, past, 2, ids, h); });
   refused<std::length_error>("streams that do not fit", [&] { fn::encode_embedding(q, {D, S}, table, tokens, 5, ids, h.at(4)); });
 
@@ -304,8 +361,8 @@ void lookups(Queue& q) {
       const uint8_t byte = w.host<uint8_t>()[j / 2];
       return float(ref::e2m1(j % 2 ? byte >> 4 : byte & 15) * ref::e4m3(sc.host<uint8_t>()[j / 16])) * scale;
     };
-    wrong += out.host<float>()[i] != value(i);
-    next += out.host<float>()[i] != value(i ^ 1);
+    wrong += !ref::same_bits({out.host<float>()[i]}, {value(i)});
+    next += !ref::same_bits({out.host<float>()[i]}, {value(i ^ 1)});
   }
   check(wrong == 0, "n-gram table rows unpacked: the reference's bits");
   check(next > 0, "n-gram table rows, caught: the two codes of a byte swapped");
@@ -349,7 +406,7 @@ void real(Queue& q, const std::string& fixtures, const std::string& dir) {
   const View ids = q.alloc(size_t(T) * 16), h = q.alloc(size_t(T) * l.W * 4);
   fn::encode_embedding(q, shape(b.shape), stage.matrix(embed), tokens.data(), T, ids, h);
   q.sync();
-  check(get(h, l.in.size()) == l.in, "the checkpoint's embeddings of 600 tokens in four streams: its bits");
+  check(ref::same_bits(get(h, l.in.size()), l.in), "the checkpoint's embeddings of 600 tokens in four streams: its bits");
 }
 
 }  // namespace
@@ -361,6 +418,7 @@ int main(int argc, char** argv) {
       Queue q;
       q.open();
       lookups(q);
+      rounding(q);
       small(q, argv[1]);
       if (argc > 2) real(q, argv[1], argv[2]);
     } catch (const std::exception& e) {
