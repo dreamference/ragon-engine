@@ -19,7 +19,7 @@ struct Glm53Session;
 
 namespace ragon::advisor {
 
-class Glm53StageModel final : public StageModel {
+class Glm53StageModel : public StageModel {
  public:
   // Loads layers [first, last] (inclusive, as the tool's --layers) of the checkpoint in `dir`: the embedding when
   // first is 0, the head when last is the model's last layer.

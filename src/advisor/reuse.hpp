@@ -11,8 +11,8 @@
 //
 // Both stages of a pair hold one each, filled by the same rule from the same tokens; stage 0 names the grid points
 // it can resume a prompt from in its OPEN, stage 1 resumes from the largest one it also holds and answers it, and
-// stage 0 resumes from that one (or from 0): a box that evicted or restarted costs a recomputation, never a wrong
-// answer. The memory is one region of budget bytes taken when the stage loads (it never grows while serving);
+// stage 0 resumes from that one (or from 0): a box that evicted, restarted or failed to restore costs a recomputation,
+// never a wrong answer or a lost one. The memory is one region of budget bytes taken when the stage loads (it never grows while serving);
 // least recently used prefixes are evicted to make room.
 #pragma once
 
@@ -62,9 +62,11 @@ class PrefixReuse {
   // The grid points this stage can resume `prompt` from, largest first, each below prompt.size() (the prompt's last
   // token always runs: its row gives the first pick).
   std::vector<uint32_t> have(const std::vector<uint32_t>& prompt) const;
-  // Puts the state after prompt[0, at) into `session` (just opened, at position 0) and returns true; false, with the
-  // session untouched, if this stage does not hold it.
-  bool restore(uint32_t session, const std::vector<uint32_t>& prompt, uint32_t at);
+  // Puts the state after the largest of `points` (largest first) this stage holds into `session` (just opened, at
+  // position 0) and returns that point; 0 if it holds none. A restore that fails, for whatever reason, also returns 0
+  // and leaves the session newly opened: the cache only saves time, so its failure costs a full read (166 s for 21,928
+  // tokens on the pair), never the answer. Throws only if the session cannot be opened again.
+  uint32_t resume(uint32_t session, const std::vector<uint32_t>& prompt, const std::vector<uint32_t>& points);
   // After a run of `session` that ended at position `end`: a grid point within the prompt is stored (its cache from
   // the last stored point on, and its state), evicting older prefixes when the budget is full.
   void after_run(uint32_t session, const std::vector<uint32_t>& prompt, uint64_t end);
@@ -77,6 +79,8 @@ class PrefixReuse {
   uint64_t restored_tokens() const { return restored_tokens_; }
 
  private:
+  // Restores one point; false, with the session untouched, if this stage does not hold it.
+  bool restore(uint32_t session, const std::vector<uint32_t>& prompt, uint32_t at);
   StageModel& stage_;
   uint32_t stride_;
   uint8_t* region_ = nullptr;

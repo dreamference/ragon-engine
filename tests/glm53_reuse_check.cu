@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "advisor/glm53_stage.hpp"
@@ -48,6 +49,19 @@ std::vector<uint32_t> spliced(const std::vector<uint32_t>& head, size_t keep, si
   return p;
 }
 
+// The next restore gets no recurrent state: the runtime refuses the null copy after the cache copies ran, a real
+// failed call with a part of the prefix already in the session.
+class FaultStage final : public Glm53StageModel {
+ public:
+  using Glm53StageModel::Glm53StageModel;
+  bool fail_restore = false;
+  void reuse_restore(uint32_t session, const std::vector<ragon::PrefixKvTree::Segment>& segments, int n,
+                     const void* state) override {
+    const bool fail = std::exchange(fail_restore, false);
+    Glm53StageModel::reuse_restore(session, segments, n, fail ? nullptr : state);
+  }
+};
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -63,7 +77,7 @@ int main(int argc, char** argv) {
     const size_t with = ragon::advisor::plan_with_reuse(plain, budget);
     expect(with - plain == budget, "the memory plan counts the reuse store's budget (" +
                                        std::to_string(budget >> 20) + " MiB)");
-    Glm53StageModel st(dir, 0, last, kChunk, kContext);
+    FaultStage st(dir, 0, last, kChunk, kContext);
     expect(st.reuse_align() == 4 && kStride % st.reuse_align() == 0,
            "states sit on whole groups of the indexer (align " + std::to_string(st.reuse_align()) + ")");
     std::printf("state %.1f MB, %zu bytes a position\n", st.reuse_state_bytes() / 1e6, st.reuse_kv_bytes());
@@ -88,6 +102,10 @@ int main(int argc, char** argv) {
     const auto d = spliced(b, 2600, 2700, 3);
     run(d, 2560, "d shares 2,600 with b: its group at 2,304 comes from b");
     run(b, 2560, "b again");
+    st.fail_restore = true;
+    run(b, 0, "b, its restore fails: read from 0");
+    expect(!st.fail_restore, "the restore was tried");
+    run(b, 2560, "b after the failed restore");
     run(spliced(a, 300, 900, 4), 0, "shares 300, below the first state");
     run(tokens(1200, 5), 0, "nothing shared");
   } catch (const std::exception& e) {

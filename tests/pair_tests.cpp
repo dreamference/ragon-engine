@@ -76,6 +76,9 @@ class Standin final : public StageModel {
   // Faults: the n-th next cache or state store throws (0: the next one); a restore flips the cache value of one
   // earlier position (a corrupted entry the tokens must show).
   int fail_kv_in = -1, fail_state_in = -1, corrupt_restore_pos = -1;
+  // The next restores that throw. Each leaves what a real one can: wrong history at position 0, which position() does
+  // not show and only a newly opened conversation is free of.
+  std::atomic<int> fail_restores{0};
   uint64_t max_context() const override { return context_; }
   uint32_t row_bytes() const override { return kModel.row_bytes; }
   uint32_t max_rows() const override { return max_rows_; }
@@ -136,6 +139,11 @@ class Standin final : public StageModel {
                      const void* state) override {
     std::vector<History>& h = hist_.at(s);
     if (h[0].end() != 0) throw std::logic_error("restore into a used session");
+    if (fail_restores > 0) {
+      --fail_restores;
+      for (History& x : h) x.prefix[0] ^= 0x5a5a;
+      throw std::runtime_error("reuse restore: copy failed");
+    }
     for (size_t k = 0; k < h.size(); ++k) {
       if (kv_bytes_ == 0) {  // no cache: the positions before the state hold the state's value (never read)
         uint64_t v = 0;
@@ -1183,6 +1191,46 @@ void test_reuse_copy_fail() {
   g_kv_sensitive = false;
 }
 
+// A restore that fails, on either stage or on a single process, costs the consult its reuse and nothing else: the same
+// generate() reads the whole prompt and gives the uncached answer, and the next one resumes again.
+void test_reuse_restore_fail() {
+  g_kv_sensitive = true;
+  {
+    ReusePair r;
+    const auto a = prompt_of(30, 81);
+    r.run(a, 0, "reuse restore fail: a");
+    // Both hold 8, 16 and 24: a failure at 24 goes to 0, not to 16.
+    r.s1->model.fail_restores = 1;
+    r.run(spliced(a, 27, 40, 82), 0, "reuse restore fail: stage 1 fails");
+    r.run(spliced(a, 27, 40, 83), 24, "reuse restore fail: the consult after stage 1's failure");
+    r.st0.fail_restores = 1;
+    r.run(spliced(a, 27, 40, 84), 0, "reuse restore fail: stage 0 fails, stage 1 already resumed");
+    r.run(spliced(a, 27, 40, 85), 24, "reuse restore fail: the consult after stage 0's failure");
+    // More in a row than stage 1 holds conversations: an abandoned one left open there would refuse the rest.
+    for (uint32_t i = 0; i < StageServer::kMaxSessions + 2; ++i) {
+      r.st0.fail_restores = 1;
+      r.run(spliced(a, 27, 40, 90 + i), 0, "reuse restore fail: stage 0's failure " + std::to_string(i + 1) + " in a row");
+    }
+    r.run(a, 24, "reuse restore fail: a resumes after all of them");
+    for (int i = 0; i < 100 && (r.st0.open_count() || r.s1->model.open_count()); ++i) std::this_thread::sleep_for(Ms(5));
+    expect(r.st0.open_count() == 0 && r.s1->model.open_count() == 0 && r.r0->region_in_use() == r.r0->bytes() &&
+               r.s1->reuse->region_in_use() == r.s1->reuse->bytes(),
+           "reuse restore fail: no conversation and no store bytes are left behind on either stage");
+    Standin solo(0, 1, kReuseChunk);
+    PrefixReuse rs(solo, 1 << 20, kReuseStride);
+    Driver d(solo, nullptr, &rs);
+    d.generate(a, gen(12));
+    const auto b = spliced(a, 27, 40, 86);
+    solo.fail_restores = 1;
+    const Answer f = d.generate(b, gen(12)), again = d.generate(b, gen(12)), plain = r.one->generate(b, gen(12));
+    expect(f.end == Answer::End::kMaxNew && f.reused == 0 && same_digests(f, plain) && again.reused == 32 &&
+               same_digests(again, plain) && solo.open_count() == 0,
+           "reuse restore fail: a single process reads the prompt again (" + f.why + "), then resumes at " +
+               std::to_string(again.reused));
+  }
+  g_kv_sensitive = false;
+}
+
 // A stage 0 whose chunk differs from stage 1's (a restart with another --max-chunk) cannot fill or use stage 1's
 // store: its chunks are off stage 1's grid, so stage 1 refuses them; the stage 0 with the right chunk still resumes.
 void test_reuse_chunk_change() {
@@ -1317,7 +1365,8 @@ int main(int argc, char** argv) {
                {"reuse-restart", test_reuse_restart}, {"reuse-stage1-off", test_reuse_stage1_off},
                {"reuse-fragmented", test_reuse_fragmented_open}, {"reuse-kv-oracle", test_reuse_kv_oracle},
                {"reuse-open-checks", test_reuse_open_checks}, {"reuse-interleaved", test_reuse_interleaved},
-               {"reuse-copy-fail", test_reuse_copy_fail}, {"reuse-chunk", test_reuse_chunk_change},
+               {"reuse-copy-fail", test_reuse_copy_fail}, {"reuse-restore-fail", test_reuse_restore_fail},
+               {"reuse-chunk", test_reuse_chunk_change},
                {"reuse-state-only", test_reuse_state_only}, {"reuse-budget-input", test_reuse_budget_input},
                {"reuse-live-evict", test_reuse_live_evict},   {"reuse-rows-bound", test_reuse_rows_bound},
                {"reuse-state-only-copy-fail", test_reuse_state_only_copy_fail}};

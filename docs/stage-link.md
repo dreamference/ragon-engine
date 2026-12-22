@@ -120,7 +120,9 @@ prompt prefixes it computed, on a grid of 2,048 tokens, in N MiB taken at load. 
 `RESUME`, `step` = the largest grid point it holds for the prompt, and JSON `{"prompt_tokens", "reuse": {"stride",
 "have": [grid points, largest first], "tokens": [the prompt's ids]}}`; stage 1 resumes from the largest point in
 `have` it also holds and answers an empty `ACK` at it (0: none); both run from there. A box that evicted or
-restarted holds less and the pair resumes from what both hold, or from 0. The flag alone asks for reuse: an `OPEN`
+restarted holds less and the pair resumes from what both hold, or from 0. A restore that fails costs a full read, not
+the answer: stage 1 opens the conversation again and answers `ACK` 0; stage 0, whose peer already stands at the point,
+sends `CANCEL` and a new `OPEN` (a new session number) with `RESUME`, `step` 0 and an empty `have`. The flag alone asks for reuse: an `OPEN`
 without it is the plain exchange, its payload not read and not answered. Stage 1 checks a flagged `OPEN` before it
 admits it and answers `ERROR` protocol, opening nothing, unless the JSON has exactly these fields and no others,
 every number a JSON unsigned integer (no fraction, no sign; ids and points within 32 bits), its stride, `prompt_tokens` ids (at most its context), points on the grid below `prompt_tokens`, largest first, and `step` equal

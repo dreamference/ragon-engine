@@ -71,7 +71,8 @@ class StageModel {
   // Copies the session's state (at its position) into `dst` of reuse_state_bytes().
   virtual void reuse_store_state(uint32_t session, void* dst) { (void)session, (void)dst; }
   // A session just opened (position 0) takes the cache of [0, n) from `segments` and the state after it, and is
-  // then at position n, exactly as if it had run those n positions.
+  // then at position n, exactly as if it had run those n positions. If it throws, the session is only good to close,
+  // and the stage's next run does not see the error.
   virtual void reuse_restore(uint32_t session, const std::vector<PrefixKvTree::Segment>& segments, int n,
                              const void* state) {
     (void)session, (void)segments, (void)n, (void)state;
@@ -111,7 +112,8 @@ struct Answer {
 //
 // With `reuse`, a prompt resumes from the longest prefix both stages hold (advisor/reuse.hpp): the OPEN names the
 // points stage 0 can resume from and the token ids, stage 1 answers ACK at the point it resumed from (0: none), and
-// only the positions after it run. Stage 1 must then run with reuse too (the pair tool puts it in the link manifest,
+// only the positions after it run. If this stage then fails to restore that point, the prompt starts over from 0 on
+// both stages as a new conversation that names no points. Stage 1 must then run with reuse too (the pair tool puts it in the link manifest,
 // so a pair that differs does not connect); without it the OPEN and everything after it are as before.
 class Driver {
  public:
@@ -132,7 +134,7 @@ class Driver {
 // connection drops every conversation that crossed it. The RESUME flag alone asks for reuse: an OPEN without it is
 // handled as before (payload not read, no answer, nothing stored). With `reuse`, a flagged OPEN is checked first
 // (PrefixReuse::check_offer; ERROR protocol and nothing opened if it fails), resumes from the largest point named that
-// this stage holds and is answered by an empty ACK at it; its prefill chunks must then sit on this stage's chunk grid.
+// this stage holds (0 if restoring it fails) and is answered by an empty ACK at it; its prefill chunks must then sit on this stage's chunk grid.
 // Without `reuse` a flagged OPEN is answered by ACK 0, its payload not read.
 class StageServer {
  public:

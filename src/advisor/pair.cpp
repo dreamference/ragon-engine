@@ -103,7 +103,7 @@ bool Driver::wait_answer(uint32_t session, uint32_t epoch, Ms deadline, Message*
 Answer Driver::generate(const std::vector<uint32_t>& prompt, const GenerateConfig& g) {
   if (prompt.empty() || g.max_new == 0) throw std::invalid_argument("a prompt and at least one new token");
   Answer a;
-  const uint32_t session = next_session_++;
+  uint32_t session = next_session_++;
   const uint32_t epoch = link_ ? link_->epoch() : 0;
   if (link_ && epoch == 0) {
     a.code = Code::kPeerLost;
@@ -184,35 +184,42 @@ Answer Driver::generate(const std::vector<uint32_t>& prompt, const GenerateConfi
       // are part of what a resume costs.
       t0 = std::chrono::steady_clock::now();
       reuse_->begin();
-      const std::vector<uint32_t> have = reuse_->have(prompt);  // largest first
-      if (link_) {
-        Header open;
-        open.kind = Kind::Open;
-        open.flags = flag::kResume;  // the first chunk starts where stage 1 answers, at most at have[0]
-        open.step = have.empty() ? 0 : have[0];
-        const std::string json = reuse_->offer(prompt, have);
-        if (!send(open, std::vector<uint8_t>(json.begin(), json.end()), g.chunk_deadline)) {
-          return finish(Answer::End::kFailed);
+      std::vector<uint32_t> have = reuse_->have(prompt);  // largest first
+      while (true) {
+        if (link_) {
+          Header open;
+          open.kind = Kind::Open;
+          open.flags = flag::kResume;  // the first chunk starts where stage 1 answers, at most at have[0]
+          open.step = have.empty() ? 0 : have[0];
+          const std::string json = reuse_->offer(prompt, have);
+          if (!send(open, std::vector<uint8_t>(json.begin(), json.end()), g.chunk_deadline)) {
+            return finish(Answer::End::kFailed);
+          }
+          // Stage 1 answers by an empty ACK at the point it resumed from: one this stage named, or 0.
+          Message m;
+          if (!wait_answer(session, epoch, g.chunk_deadline, &m, &a)) return finish(Answer::End::kFailed);
+          if (m.h.kind != Kind::Ack || m.h.rows != 0 || !m.payload.empty() ||
+              (m.h.step != 0 && std::find(have.begin(), have.end(), m.h.step) == have.end())) {
+            a.code = Code::kProtocol;
+            a.why = std::string("stage 1 answered the OPEN by ") + link::kind_name(m.h.kind) + " at " +
+                    std::to_string(m.h.step) + " (" + std::to_string(m.payload.size()) +
+                    " payload bytes), not an empty ACK at a point stage 0 named";
+            return finish(Answer::End::kFailed);
+          }
+          from = uint32_t(m.h.step);
+        } else {
+          from = have.empty() ? 0 : have[0];
         }
-        // Stage 1 answers by an empty ACK at the point it resumed from: one this stage named, or 0.
-        Message m;
-        if (!wait_answer(session, epoch, g.chunk_deadline, &m, &a)) return finish(Answer::End::kFailed);
-        if (m.h.kind != Kind::Ack || m.h.rows != 0 || !m.payload.empty() ||
-            (m.h.step != 0 && std::find(have.begin(), have.end(), m.h.step) == have.end())) {
-          a.code = Code::kProtocol;
-          a.why = std::string("stage 1 answered the OPEN by ") + link::kind_name(m.h.kind) + " at " +
-                  std::to_string(m.h.step) + " (" + std::to_string(m.payload.size()) +
-                  " payload bytes), not an empty ACK at a point stage 0 named";
-          return finish(Answer::End::kFailed);
-        }
-        from = uint32_t(m.h.step);
-      } else if (!have.empty()) {
-        from = have[0];
-      }
-      if (from != 0 && !reuse_->restore(session, prompt, from)) {
-        a.code = Code::kProtocol;
-        a.why = "stage 0 no longer holds the prefix of " + std::to_string(from) + " it named";
-        return finish(Answer::End::kFailed);
+        if (from == 0 || reuse_->resume(session, prompt, {from}) == from) break;
+        // This stage could not restore the point and stage 1 already stands at it: the prompt starts over from 0 on
+        // both as a new conversation that names no points, so this happens at most once.
+        have.clear();
+        Header cancel;
+        cancel.kind = Kind::Cancel;
+        if (link_ && !send(cancel, {}, g.chunk_deadline)) return finish(Answer::End::kFailed);
+        stage_.close(session);
+        session = next_session_++;
+        stage_.open(session);
       }
       a.reused = from;
     }
@@ -341,12 +348,7 @@ void StageServer::run() {
       if (reuse_) {
         try {
           reuse_->begin();
-          for (uint32_t p : have) {
-            if (reuse_->restore(id, tokens, p)) {
-              at = p;
-              break;
-            }
-          }
+          at = reuse_->resume(id, tokens, have);
         } catch (const std::exception& x) {
           fail(id, e.epoch, Code::kProtocol, std::string("open: restore: ") + x.what());
           continue;

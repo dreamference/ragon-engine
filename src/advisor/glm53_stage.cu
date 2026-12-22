@@ -229,7 +229,7 @@ void Glm53StageModel::reuse_store_state(uint32_t id, void* dst) {
 }
 
 void Glm53StageModel::reuse_restore(uint32_t id, const std::vector<PrefixKvTree::Segment>& segments, int n,
-                                    const void* state) {
+                                    const void* state) try {
   const ReuseSizes z = reuse_sizes();
   Glm53Session& s = session(id);
   if (s.pos != 0 || n <= 0 || n % int(z.kpool) != 0 || n > max_context_) {
@@ -272,6 +272,12 @@ void Glm53StageModel::reuse_restore(uint32_t id, const std::vector<PrefixKvTree:
   }
   check(gpu::device_sync(), "reuse restore");
   s.pos = n;
+} catch (...) {
+  // The caller closes the session: no copy may still write to it. The runtime also keeps a failed call as the thread's
+  // last error, which the next run's forward check would take for its own. A lost device fails that run by itself.
+  (void)gpu::device_sync();
+  (void)gpu::last_error();
+  throw;
 }
 
 }  // namespace ragon::advisor
