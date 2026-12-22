@@ -41,6 +41,35 @@ class PairLaunchTest(unittest.TestCase):
             self.assertNotEqual(run.returncode, 0)
             self.assertEqual(run.stdout, "")
 
+    def test_packed_check_requires_enabled_fixed_cut(self):
+        for config, cuts in ((None, ""), ("[features]\nadvisor_windows_pair = false", "24"),
+                             ("[features]\nadvisor_windows_pair = true", "12,24")):
+            run = self.launch(config, "--packed-check", "inventory", "--cuts", cuts)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertEqual(run.stdout, "")
+        run = self.launch("[features]\nadvisor_windows_pair = true", "--packed-check", "load", "--cuts", "24")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("--stage-cuts 24 --mode load", run.stdout)
+
+    @unittest.skipUnless(os.name == "posix", "uses executable scripts on PATH")
+    def test_default_engine_selection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = root / "config.toml"
+            env = {**os.environ, "PATH": directory + os.pathsep + os.environ["PATH"]}
+            for enabled, name in ((False, "ragon-glm53-pair"), (True, "ragon-advisor-packed")):
+                with self.subTest(enabled=enabled):
+                    program = root / name
+                    program.write_text('#!/bin/sh\nprintf "%s\\n" "${0##*/}"\n')
+                    program.chmod(0o700)
+                    config.write_text(f"[features]\nadvisor_windows_pair = {str(enabled).lower()}")
+                    args = ["--packed-check", "inventory", "--cuts", "24"] if enabled else []
+                    run = subprocess.run(
+                        [sys.executable, LAUNCH, "--config", config, *args], env=env,
+                        capture_output=True, text=True, timeout=5,
+                    )
+                    self.assertEqual((run.returncode, run.stdout.strip()), (0, name), run.stderr)
+
     def test_on(self):
         for cuts in ("24", "12,24", "12,24,36"):
             with self.subTest(cuts=cuts):

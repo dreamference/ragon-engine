@@ -27,3 +27,16 @@
 /src/backend/hip/mem_info.cpp @dreamference/engine
 /src/backend/hip/runtime.hpp @dreamference/engine
 /src/advisor/packed_schema.hpp @dreamference/engine
+/src/advisor/packed_layers.hpp @dreamference/engine
+/src/advisor/packed_ops.hpp @dreamference/engine
+/src/advisor/packed_probe.hpp @dreamference/engine
+/src/advisor/packed_preflight.hpp @dreamference/engine
+/tests/glm53/packed_reference.py @dreamference/engine
+/tests/glm53/packed_dense_reference.json @dreamference/engine
+/tests/packed_dense_tests.cpp @dreamference/engine
+/tests/packed_dense_gpu_tests.cu @dreamference/engine
+/tests/packed_gpu_tests.cu @dreamference/engine
+/tests/packed_ops_cases.hpp @dreamference/engine
+/tests/packed_ops_tests.cpp @dreamference/engine
+/tests/tools/packed_dense.py @dreamference/engine
+/tools/ragon_advisor_packed.cu @dreamference/engine
