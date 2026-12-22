@@ -1,4 +1,4 @@
-"""Generate a small target whose greedy answer is known and is read from the cached prompt.
+"""Generate a small target whose greedy answer is known and is read from the cached prompt, and a drafter for it.
 
 A prompt holds records such as "<A:B>", one token each, scattered through filler. The answer walks them from A: the
 attention layer of the target looks up the record whose key is the last symbol and writes that record's value, so every
@@ -7,6 +7,9 @@ answer token needs a key and a value from the page of the KV cache that holds it
 Of two records for one key the target takes the one that does not lead back to the symbol it came from. Only the state
 of a Gated DeltaNet layer knows that symbol, so one step missing from the recurrent state turns the walk around. `walk`
 gives the text in both cases.
+
+The drafter proposes from a table of two guesses per symbol, whatever the prompt says, so a prompt decides how often it
+is right.
 """
 
 import json
@@ -17,15 +20,16 @@ from pathlib import Path
 
 SYMBOLS = "ABCDEFGHIJKLMNOP"
 END = "."  # a record's value that ends the answer
-SPECIAL = ["<|im_start|>", "<|im_end|>", "<think>", "</think>", "<|image_pad|>", "<|endoftext|>"]
-EOS = 257
+SPECIAL = ["<|im_start|>", "<|im_end|>", "<think>", "</think>", "<|image_pad|>", "<|endoftext|>", "<|draft|>"]
+EOS, DRAFT = 257, 262
 RECORDS = [f"<{key}:{value}>" for key in SYMBOLS for value in SYMBOLS + END]
 VOCAB = 640
 HIDDEN, INTERMEDIATE = 1024, 1024  # the RMSNorm kernels take widths divisible by 1024
 HEAD_DIM, QUERY_HEADS = 256, 6  # the attention kernel groups six query heads per key/value head
 LINEAR_HEADS, LINEAR_DIM = 48, 128  # the kernel of the DeltaNet gates takes 48 heads
-# Where the residual stream keeps the symbol to look up, a record's key and value, the answer, and the mark of a symbol.
-QUERY, KEY, VALUE, ANSWER, WRITTEN = 0, 16, 32, 64, 97
+# Where the residual stream keeps the symbol to look up, a record's key and value, the answer, the drafter's flag, and
+# the mark of a symbol.
+QUERY, KEY, VALUE, ANSWER, FLAG, WRITTEN = 0, 16, 32, 64, 96, 97
 MATCH = 128  # the head dimension the lookup compares; past the rotary ones, so position does not matter
 ONE, MINUS_ONE = 0x38, 0xB8  # in FP8 E4M3
 
@@ -63,6 +67,12 @@ def cycle(seed: int) -> list:
     return list(zip(order, order[1:] + order[:1]))
 
 
+def guesses(symbol: str) -> tuple:
+    """The drafter's first and second guess after `symbol`."""
+    at = SYMBOLS.index(symbol)
+    return SYMBOLS[(at + 1) % 16], SYMBOLS[(at - 1) % 16]
+
+
 class Tensors:
     def __init__(self):
         self.header, self.data = {}, bytearray()
@@ -88,6 +98,12 @@ class Tensors:
         self.add(name + ".weight", "F8_E4M3", shape, codes)
         self.add(name + ".weight_scale", "F32", [1], struct.pack("<f", scale))
         self.add(name + ".input_scale", "F32", [1], struct.pack("<f", 1.0))
+
+    def zero_nvfp4(self, name, rows, cols):
+        self.add(name + ".weight", "U8", [rows, cols // 2], bytes(rows * cols // 2))
+        self.add(name + ".weight_scale", "F8_E4M3", [rows, cols // 16], bytes([ONE]) * (rows * cols // 16))
+        for suffix in (".weight_scale_2", ".input_scale"):
+            self.add(name + suffix, "F32", [1], struct.pack("<f", 1.0))
 
     def write(self, directory: Path):
         encoded = json.dumps(self.header).encode()
@@ -146,6 +162,8 @@ def write_target(directory: Path, max_context: int) -> None:
         key, value = divmod(i, len(answers))
         row = (256 + len(SPECIAL) + i) * HIDDEN
         embedding[row + KEY + key] = embedding[row + VALUE + value] = 1.0
+    # The drafter sees only this row for each position it drafts: all sixteen symbols alike, and its flag.
+    embedding.update({DRAFT * HIDDEN + at: 1.0 for at in [*range(ANSWER, ANSWER + 16), FLAG]})
     t.bf16("model.embed_tokens.weight", [VOCAB, HIDDEN], embedding)
     t.bf16("model.norm.weight", [HIDDEN])
     t.bf16("lm_head.weight", [VOCAB, HIDDEN], {token * HIDDEN + ANSWER + i: 1.0 for i, token in enumerate(answers)})
@@ -181,4 +199,46 @@ def write_target(directory: Path, max_context: int) -> None:
     t.fp8(attention + "v_proj", [HEAD_DIM, HIDDEN], 1.0, {i * HIDDEN + VALUE + i: ONE for i in range(17)})
     t.fp8(attention + "o_proj", [HIDDEN, width], 1 / 64,
           {(ANSWER + i) * width + head * HEAD_DIM + i: ONE for head in range(QUERY_HEADS) for i in range(17)})
+    t.write(directory)
+
+
+def write_drafter(directory: Path) -> None:
+    """One layer of zeros: what it proposes is the two guesses in the selector's codebooks."""
+    directory.mkdir(parents=True, exist_ok=True)
+    head_dim, heads, rank, groups = 128, 4, 256, HIDDEN // 16
+    (directory / "config.json").write_text(json.dumps({
+        "hidden_size": HIDDEN, "intermediate_size": INTERMEDIATE, "num_hidden_layers": 1, "num_attention_heads": heads,
+        "num_key_value_heads": 1, "head_dim": head_dim, "sliding_window": 2048, "is_causal": False,
+        "layer_types": ["sliding_attention"],
+        "dflash_config": {"block_size": 8, "mask_token_id": DRAFT, "conv_kernel_size": 2, "conv_group_size": 16,
+                          "selector_rank": rank, "selector_top_k": 16, "target_layer_ids": [1]},
+    }))
+    t = Tensors()
+    ones = dict.fromkeys(range(HIDDEN), 1.0)
+    t.bf16("fc.weight", [HIDDEN, HIDDEN])
+    t.bf16("hidden_norm.weight", [HIDDEN], ones)
+    t.bf16("norm.weight", [HIDDEN], ones)
+    layer = "layers.0."
+    t.bf16(layer + "input_layernorm.weight", [HIDDEN], ones)
+    t.bf16(layer + "post_attention_layernorm.weight", [HIDDEN], ones)
+    t.bf16(layer + "self_attn.q_norm.weight", [head_dim])
+    t.bf16(layer + "self_attn.k_norm.weight", [head_dim])
+    for name, rows, cols in (("self_attn.q_proj", heads * head_dim, HIDDEN), ("self_attn.k_proj", head_dim, HIDDEN),
+                             ("self_attn.v_proj", head_dim, HIDDEN), ("self_attn.o_proj", HIDDEN, heads * head_dim),
+                             ("mlp.gate_proj", INTERMEDIATE, HIDDEN), ("mlp.up_proj", INTERMEDIATE, HIDDEN),
+                             ("mlp.down_proj", HIDDEN, INTERMEDIATE)):
+        t.zero_nvfp4(layer + name, rows, cols)
+    for name in ("attention_conv", "mlp_conv"):
+        t.bf16(layer + name + ".kernel_projection.weight", [4 * groups, HIDDEN])
+        t.bf16(layer + name + ".base_kernel", [2, 2, HIDDEN])
+    # A candidate's score after a symbol: its column for that symbol, times the flag (about 8 after the norm).
+    before, after = {ord("\n") * rank: 1.0}, {}
+    for i, symbol in enumerate(SYMBOLS):
+        before[ord(symbol) * rank + i] = 1.0
+        for guess, score in zip(guesses(symbol), (1.0, 0.9)):
+            after[ord(guess) * rank + i] = score
+    t.bf16("candidate_selector.hidden_projection.weight", [rank, HIDDEN],
+           {row * HIDDEN + FLAG: 1.0 for row in range(rank)})
+    t.bf16("candidate_selector.predecessor_codebook", [VOCAB, rank], before)
+    t.bf16("candidate_selector.successor_codebook", [VOCAB, rank], after)
     t.write(directory)
