@@ -2,28 +2,25 @@
 // model. Every shape a prompt chunk projects, today's kernel (core/glm53/linear.cu) against the blocked one.
 //
 //   glm53-linear-bench --check          bits only: BF16 and F32 outputs equal at rows around every block edge
-//   glm53-linear-bench [--reps N]       the check at 512 rows, then the times, the rule below, and a row sweep
-//
-// The rule, written before any run, on the shapes with 4,096-wide inputs at 512 rows:
-//   build  bits equal and every one at least 3x faster            exit 0
-//   stop   any bit differs (exit 1), or any one under 1.5x        exit 3
-//   else   between the two: a decision, not a pass                exit 4
-// The last lines sum each box's calls into one 512-row chunk. The measured chunk is 3.94 s (130 tokens a second): when
-// today's sum is under half of that, this kernel is not the prompt's limit and the rule says stop too (exit 3).
+//   glm53-linear-bench [--reps N] [--trace-ms chunk0 linear0 chunk1 linear1]
+// Supply both stages of the same baseline 512-row chunk. Stop below half linear time on a slowest stage or below
+// 1.5x on any 4096-input shape. At 3x on every such shape the candidate qualifies for model tests if the trace
+// passes. Missing trace or intermediate gain needs a decision. Standalone call-count estimates are diagnostic only.
 #include <algorithm>
+#include <charconv>
 #include <chrono>
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <random>
-#include <string>
+#include <optional>
 #include <vector>
 
 #include "core/glm53/linear.cuh"
-#include "gpu_test.hpp"
 #include "wide.cuh"
 
-using namespace ragon::test;
 namespace gpu = ragon::gpu;
 namespace today = ragon::kernels::glm53;
 namespace wide = ragon::bench::glm53_wide;
@@ -48,13 +45,24 @@ const Shape kShapes[] = {
     {"shared down", 4096, 2048, 21, 21, false},
 };
 constexpr int kChunk = 512;
-constexpr double kChunkMs = 3940;
 
-void die_on_error() {
-  if (const char* e = sync_error()) {
-    std::printf("CUDA error: %s\nFAIL\n", e);
+void checked(gpu::Error status, const char* operation) {
+  if (status != gpu::kSuccess) {
+    std::fprintf(stderr, "%s: %s\n", operation, gpu::error_string(status));
     std::exit(1);
   }
+}
+
+template <typename T>
+T* alloc(size_t count) {
+  T* ptr = nullptr;
+  checked(gpu::device_alloc(&ptr, count * sizeof(T)), "allocate");
+  return ptr;
+}
+
+void finish_launches() {
+  checked(gpu::last_error(), "launch");
+  checked(gpu::device_sync(), "synchronize");
 }
 
 // BF16 bit patterns of both signs over 2^-8..2^7: sums of such terms change with the order.
@@ -66,7 +74,7 @@ gpu::bf16* random_bf16(size_t n, unsigned seed) {
     b = static_cast<uint16_t>((r & 0x807f) | ((119 + (r >> 16) % 16) << 7));
   }
   auto* d = alloc<gpu::bf16>(n);
-  h2d(d, h.data(), n * 2);
+  checked(gpu::memcpy_sync(d, h.data(), n * sizeof(*d), gpu::kH2D), "upload");
   return d;
 }
 
@@ -75,16 +83,16 @@ bool same_bits(const gpu::bf16* x, int M, const gpu::bf16* w, int N, int K, Old 
   const size_t n = size_t(M) * N;
   Out *a = alloc<Out>(n), *b = alloc<Out>(n);
   // Different fills, so an output neither kernel stores differs.
-  fill(a, 0x11, n * sizeof(Out));
-  fill(b, 0x22, n * sizeof(Out));
+  checked(gpu::memset_sync(a, 0x11, n * sizeof(Out)), "fill reference");
+  checked(gpu::memset_sync(b, 0x22, n * sizeof(Out)), "fill candidate");
   old_kernel(x, M, w, N, K, a, nullptr);
   new_kernel(x, M, w, N, K, b, nullptr);
-  die_on_error();
+  finish_launches();
   std::vector<char> ha(n * sizeof(Out)), hb(n * sizeof(Out));
-  d2h(ha.data(), a, ha.size());
-  d2h(hb.data(), b, hb.size());
-  free_bytes(a);
-  free_bytes(b);
+  checked(gpu::memcpy_sync(ha.data(), a, ha.size(), gpu::kD2H), "read reference");
+  checked(gpu::memcpy_sync(hb.data(), b, hb.size(), gpu::kD2H), "read candidate");
+  checked(gpu::device_free(a), "free");
+  checked(gpu::device_free(b), "free");
   return ha == hb;
 }
 
@@ -99,10 +107,10 @@ bool check(const gpu::bf16* x, int M, const gpu::bf16* w, int N, int K) {
 template <typename F>
 double ms(int reps, F&& call) {
   const auto sample = [&](int calls) {
-    die_on_error();
+    finish_launches();
     const auto t0 = std::chrono::steady_clock::now();
     for (int i = 0; i < calls; ++i) call();
-    die_on_error();
+    finish_launches();
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / calls;
   };
   sample(1);
@@ -124,22 +132,52 @@ int run_check() {
         ++cases;
         ok &= check(x, M, w, N, K);
       }
-    free_bytes(x);
-    free_bytes(w);
+    checked(gpu::device_free(x), "free");
+    checked(gpu::device_free(w), "free");
   }
   std::printf("%d cases\n%s\n", cases, ok ? "ok" : "FAIL");
   return ok ? 0 : 1;
 }
 
-int run_bench(int reps) {
-  bool same = true;
+struct StageTrace {
+  double chunk, linear;
+};
+
+struct PairTrace {
+  StageTrace stage[2];
+
+  constexpr bool below_half() const {
+    const double longest = std::max(stage[0].chunk, stage[1].chunk);
+    for (const auto& s : stage)
+      if (s.chunk == longest && s.linear / s.chunk < 0.5) return true;
+    return false;
+  }
+};
+
+struct Verdict {
+  int code;
+  const char* reason;
+};
+
+constexpr Verdict verdict(double worst, const std::optional<PairTrace>& trace) {
+  if (trace && trace->below_half()) return {3, "stop: under half the measured chunk on a slowest stage"};
+  if (worst < 1.5) return {3, "stop: under 1.5x"};
+  if (worst < 3) return {4, "between 1.5x and 3x: needs a decision"};
+  if (!trace) return {4, "microbench threshold met: the two-stage trace is required"};
+  return {0, "bench and trace thresholds met: proceed to design review and model tests"};
+}
+
+int run_bench(int reps, const std::optional<PairTrace>& trace) {
   double worst = 1e30, sum_old[2] = {}, sum_new[2] = {};
   std::printf("%d rows, median of %d\n%-16s %6s %6s %10s %10s %7s\n", kChunk, reps, "shape", "N", "K", "today ms",
               "blocked ms", "times");
   for (const Shape& s : kShapes) {
     gpu::bf16 *x = random_bf16(size_t(kChunk) * s.K, 11), *w = random_bf16(size_t(s.N) * s.K, 12);
-    const bool ok = check(x, kChunk, w, s.N, s.K);
-    same &= ok;
+    if (!check(x, kChunk, w, s.N, s.K)) {
+      checked(gpu::device_free(x), "free");
+      checked(gpu::device_free(w), "free");
+      return 1;
+    }
     float* y = alloc<float>(size_t(kChunk) * s.N);
     auto* yb = reinterpret_cast<gpu::bf16*>(y);
     const double a = ms(reps, [&] {
@@ -150,16 +188,15 @@ int run_bench(int reps) {
       if (s.f32) wide::linear_bf16_f32out(x, kChunk, w, s.N, s.K, y, nullptr);
       else wide::linear_bf16(x, kChunk, w, s.N, s.K, yb, nullptr);
     });
-    std::printf("%-16s %6d %6d %10.3f %10.3f %6.2fx%s\n", s.name, s.N, s.K, a, b, a / b, ok ? "" : "  BITS DIFFER");
+    std::printf("%-16s %6d %6d %10.3f %10.3f %6.2fx\n", s.name, s.N, s.K, a, b, a / b);
     if (s.K == 4096) worst = std::min(worst, a / b);
     sum_old[0] += s.box0 * a, sum_old[1] += s.box1 * a;
     sum_new[0] += s.box0 * b, sum_new[1] += s.box1 * b;
-    free_bytes(x);
-    free_bytes(w);
-    free_bytes(y);
+    checked(gpu::device_free(x), "free");
+    checked(gpu::device_free(w), "free");
+    checked(gpu::device_free(y), "free");
   }
-  // Where the blocked kernel overtakes. What limits today's kernel shows in the table above: the 512 x 4,096 weights
-  // (4 MB) stay in cache and the 8,192 x 4,096 ones do not, so an equal time a product means that memory is not it.
+  // Find the row count at which the blocked kernel overtakes the reference at this shape.
   std::printf("\nrow sweep, N 8192 K 4096\n%6s %10s %10s %7s\n", "rows", "today ms", "blocked ms", "times");
   gpu::bf16 *x = random_bf16(size_t(kChunk) * 4096, 21), *w = random_bf16(size_t(8192) * 4096, 22);
   auto* y = alloc<gpu::bf16>(size_t(kChunk) * 8192);
@@ -168,30 +205,54 @@ int run_bench(int reps) {
     const double b = ms(reps, [&] { wide::linear_bf16(x, M, w, 8192, 4096, y, nullptr); });
     std::printf("%6d %10.3f %10.3f %6.2fx\n", M, a, b, a / b);
   }
-  std::printf("\n");
-  for (int box : {0, 1})
-    std::printf("box %d, one chunk's projections: today %.0f ms, blocked %.0f ms\n", box, sum_old[box], sum_new[box]);
-  // Both boxes work on a prompt at once, so the slower one sets the chunk's time.
-  const bool minor = std::max(sum_old[0], sum_old[1]) < kChunkMs / 2;
-  const char* verdict = !same ? "stop: bits differ"
-                        : minor ? "stop: today's kernel is under half of a chunk"
-                        : worst < 1.5 ? "stop: under 1.5x"
-                        : worst < 3 ? "between 1.5x and 3x: needs a decision"
-                                    : "build";
-  std::printf("smallest gain at K 4096: %.2fx\n%s\n", worst, verdict);
-  return !same ? 1 : minor || worst < 1.5 ? 3 : worst < 3 ? 4 : 0;
+  checked(gpu::device_free(x), "free");
+  checked(gpu::device_free(w), "free");
+  checked(gpu::device_free(y), "free");
+  for (int box : {0, 1}) {
+    std::printf("stage %d standalone call-count estimate: today %.0f ms, blocked %.0f ms\n",
+                box, sum_old[box], sum_new[box]);
+    if (trace) {
+      const auto& s = trace->stage[box];
+      std::printf("stage %d traced linear %.2f / chunk %.2f ms (%.1f%%)\n", box, s.linear, s.chunk,
+                  100 * (s.linear / s.chunk));
+    }
+  }
+  const auto result = verdict(worst, trace);
+  std::printf("smallest gain at K 4096: %.2fx\n%s\n", worst, result.reason);
+  return result.code;
+}
+
+template <typename T>
+bool number(const char* arg, T& value) {
+  const char* end = arg + std::strlen(arg);
+  const auto result = std::from_chars(arg, end, value);
+  return result.ec == std::errc{} && result.ptr == end && std::isfinite(value);
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
   if (argc == 2 && !std::strcmp(argv[1], "--check")) return run_check();
-  int reps = 7;
-  if (argc == 3 && !std::strcmp(argv[1], "--reps")) reps = std::atoi(argv[2]);
-  else if (argc != 1) reps = 0;
-  if (reps < 1) {
-    std::fprintf(stderr, "usage: %s [--check | --reps N]\n", argv[0]);
+  int reps = 7, i = 1;
+  if (i + 1 < argc && !std::strcmp(argv[i], "--reps")) {
+    if (!number(argv[i + 1], reps) || reps < 1) reps = 0;
+    i += 2;
+  }
+  std::optional<PairTrace> trace;
+  if (i + 5 == argc && !std::strcmp(argv[i], "--trace-ms")) {
+    ++i;
+    trace.emplace();
+    for (auto& s : trace->stage) {
+      if (!number(argv[i++], s.chunk) || !number(argv[i++], s.linear) ||
+          s.chunk <= 0 || s.linear < 0 || s.linear > s.chunk) {
+        std::fprintf(stderr, "expected finite stage times with 0 <= linear <= chunk and chunk > 0\n");
+        return 2;
+      }
+    }
+  }
+  if (i != argc || reps < 1) {
+    std::fprintf(stderr, "usage: %s --check | [--reps N] [--trace-ms chunk0 linear0 chunk1 linear1]\n", argv[0]);
     return 2;
   }
-  return run_bench(reps);
+  return run_bench(reps, trace);
 }
