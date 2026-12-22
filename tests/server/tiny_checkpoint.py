@@ -9,12 +9,14 @@ from pathlib import Path
 def write_checkpoint(directory: Path, *, tool_call: bool = False) -> None:
     # Fused prefill RMSNorm requires widths divisible by 1024.
     hidden, intermediate, vocab = 1024, 1024, 384
-    head_dim = 256
+    # The attention kernel groups six query heads per key/value head.
+    head_dim, query_heads, kv_heads = 256, 6, 1
+    query_width, kv_width = query_heads * head_dim, kv_heads * head_dim
     special = ["<|im_start|>", "<|im_end|>", "<think>", "</think>", "<|image_pad|>", "<|endoftext|>"]
     end = 257
     config = {
         "hidden_size": hidden, "intermediate_size": intermediate, "num_hidden_layers": 1,
-        "vocab_size": vocab, "num_attention_heads": hidden // head_dim, "num_key_value_heads": hidden // head_dim,
+        "vocab_size": vocab, "num_attention_heads": query_heads, "num_key_value_heads": kv_heads,
         "head_dim": head_dim, "linear_num_key_heads": 1, "linear_num_value_heads": 1,
         "linear_key_head_dim": 128, "linear_value_head_dim": 128, "linear_conv_kernel_dim": 4,
         "layer_types": ["full_attention"], "eos_token_id": end, "max_position_embeddings": 2048 if tool_call else 256,
@@ -68,10 +70,10 @@ def write_checkpoint(directory: Path, *, tool_call: bool = False) -> None:
     for name, rows, cols in (("gate_proj", intermediate, hidden), ("up_proj", intermediate, hidden),
                              ("down_proj", hidden, intermediate)):
         bf16(layer + "mlp." + name + ".weight", [rows, cols])
-    for name, rows in (("q_proj", 2 * hidden), ("k_proj", hidden),
-                       ("v_proj", hidden), ("o_proj", hidden)):
+    for name, rows, cols in (("q_proj", 2 * query_width, hidden), ("k_proj", kv_width, hidden),
+                             ("v_proj", kv_width, hidden), ("o_proj", hidden, query_width)):
         prefix = layer + "self_attn." + name
-        tensor(prefix + ".weight", "F8_E4M3", [rows, hidden], bytes(rows * hidden))
+        tensor(prefix + ".weight", "F8_E4M3", [rows, cols], bytes(rows * cols))
         for suffix in (".weight_scale", ".input_scale"):
             tensor(prefix + suffix, "F32", [1], struct.pack("<f", 1.0))
     encoded = json.dumps(header).encode()
