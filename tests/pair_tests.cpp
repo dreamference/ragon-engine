@@ -448,8 +448,8 @@ void test_chain_relay() {
   expect(relayed(header(Kind::Ack, down, 0), {}, up), "relay: a chunk's ACK returns 2 to 1 to 0");
   expect(put(first, header(Kind::Rows, up, 1, 1, flag::kFinal), row) && take(last, &m) &&
          m.h.session == down && m.h.step == 1 && m.h.flags == flag::kFinal, "relay: FINAL reaches the last stage");
-  expect(relayed(header(Kind::Token, down, 1, 1), encode_picks({{42, 0.5f, 0x1234567890abcdefull}}), up),
-         "relay: the terminal TOKEN and its pick return 2 to 1 to 0");
+  expect(relayed(header(Kind::Token, down, 1, 1, flag::kEos | flag::kStop), encode_picks({{42, 0.5f, 0x1234567890abcdefull}}), up),
+         "relay: the terminal TOKEN, its flags and its pick return 2 to 1 to 0");
   expect(put(first, header(Kind::Close, up)) && take(last, &m) && m.h.kind == Kind::Close && m.h.session == down,
          "relay: CLOSE goes down");
   expect(put(last, header(Kind::Token, down, 1, 1), encode_picks({{1, 0.f, 0}})) && !take(first, &m, Ms(200)),
@@ -459,7 +459,15 @@ void test_chain_relay() {
   const uint32_t code = uint32_t(Code::kContextLimit);
   std::memcpy(error.data(), &code, 4);
   for (char c : std::string("stage 2: full")) error.push_back(uint8_t(c));
-  expect(open(up + 1, &m) && relayed(header(Kind::Error, m.h.session), error, up + 1),
+  const bool reopened = open(up + 1, &m) && m.h.session != down;
+  expect(reopened, "relay: the next conversation opens under a new session");
+  if (!reopened) return;
+  const uint32_t second = m.h.session;
+  // Checked before the ACK is sent: the link keeps the order of one session's frames, not of two sessions'.
+  expect(put(last, header(Kind::Token, down, 1, 1), encode_picks({{1, 0.f, 0}})) && !take(first, &m, Ms(200)),
+         "relay: a late reply to the closed conversation never reaches the next one");
+  expect(relayed(header(Kind::Ack, second), {}, up + 1), "relay: the next conversation is admitted after it");
+  expect(relayed(header(Kind::Error, second), error, up + 1),
          "relay: the last stage's ERROR returns with its code and reason");
   expect(take(last, &m) && m.h.kind == Kind::Cancel, "relay: the failed conversation is cancelled below");
   expect(open(up + 2, &m) && put(first, header(Kind::Cancel, up + 2)), "relay: a third conversation opens");
