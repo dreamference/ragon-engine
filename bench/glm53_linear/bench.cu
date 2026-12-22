@@ -1,5 +1,5 @@
-// Is the blocked BF16 projection (wide.hpp) worth building into the GLM-5.3 stage? One GB10, random weights, no
-// model. Every shape a prompt chunk projects, today's kernel (core/glm53/linear.cu) against the blocked one.
+// The blocked BF16 projection (core/glm53/linear_blocked.hpp) against the row kernel: one GB10, random weights, no
+// model. Every shape a prompt chunk projects, the row kernel, "today" (core/glm53/linear.cu), against the blocked one.
 //
 //   glm53-linear-bench --check          bits only: BF16 and F32 outputs equal at rows around every block edge
 //   glm53-linear-bench [--reps N] [--trace-ms chunk0 linear0 chunk1 linear1]
@@ -14,16 +14,17 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <random>
 #include <optional>
+#include <random>
+#include <utility>
 #include <vector>
 
 #include "core/glm53/linear.cuh"
-#include "wide.cuh"
+#include "core/glm53/linear_blocked.cuh"
 
 namespace gpu = ragon::gpu;
 namespace today = ragon::kernels::glm53;
-namespace wide = ragon::bench::glm53_wide;
+namespace wide = ragon::kernels::glm53::blocked;
 
 namespace {
 
@@ -113,22 +114,38 @@ bool check(const gpu::bf16* x, int M, const gpu::bf16* w, int N, int K) {
 #define GLM53_BENCH_CLOCK std::chrono::steady_clock
 #endif
 
-// Median ms of one call. A sample repeats the call until it lasts about 2 ms, so the clock and the launch do not count.
-template <typename F>
-double ms(int reps, F&& call) {
-  const auto sample = [&](int calls) {
+struct Times {
+  double median, low, high;
+};
+
+Times times(std::vector<double> t) {
+  std::sort(t.begin(), t.end());
+  return {t[t.size() / 2], t.front(), t.back()};
+}
+
+// Ms of one call of each kernel. A sample repeats the call until it lasts about 2 ms, so the clock and the launch do
+// not count. The kernel timed first alternates, so a drifting clock rate does not favour either.
+template <typename Old, typename New>
+std::pair<Times, Times> ms(int reps, Old&& old_call, New&& new_call) {
+  const auto sample = [](auto& call, int calls) {
     finish_launches();
     const auto t0 = GLM53_BENCH_CLOCK::now();
     for (int i = 0; i < calls; ++i) call();
     finish_launches();
     return std::chrono::duration<double, std::milli>(GLM53_BENCH_CLOCK::now() - t0).count() / calls;
   };
-  sample(1);
-  const int calls = std::clamp(static_cast<int>(2.0 / sample(1)), 1, 200);
-  std::vector<double> t(reps);
-  for (double& v : t) v = sample(calls);
-  std::nth_element(t.begin(), t.begin() + reps / 2, t.end());
-  return t[reps / 2];
+  const auto warm = [&](auto& call) {
+    sample(call, 1);
+    return std::clamp(static_cast<int>(2.0 / sample(call, 1)), 1, 200);
+  };
+  const int old_calls = warm(old_call), new_calls = warm(new_call);
+  std::vector<double> a, b;
+  for (int i = 0; i < reps; ++i) {
+    if (i % 2) b.push_back(sample(new_call, new_calls));
+    a.push_back(sample(old_call, old_calls));
+    if (i % 2 == 0) b.push_back(sample(new_call, new_calls));
+  }
+  return {times(a), times(b)};
 }
 
 int run_check() {
@@ -179,8 +196,8 @@ constexpr Verdict verdict(double worst, const std::optional<PairTrace>& trace) {
 
 int run_bench(int reps, const std::optional<PairTrace>& trace) {
   double worst = 1e30, sum_old[2] = {}, sum_new[2] = {};
-  std::printf("%d rows, median of %d\n%-16s %6s %6s %10s %10s %7s\n", kChunk, reps, "shape", "N", "K", "today ms",
-              "blocked ms", "times");
+  std::printf("%d rows, median of %d\n%-16s %6s %6s %9s %8s %8s %9s %8s %8s %7s\n", kChunk, reps, "shape", "N", "K",
+              "today ms", "low", "high", "blocked", "low", "high", "times");
   for (const Shape& s : kShapes) {
     gpu::bf16 *x = random_bf16(size_t(kChunk) * s.K, 11), *w = random_bf16(size_t(s.N) * s.K, 12);
     if (!check(x, kChunk, w, s.N, s.K)) {
@@ -190,30 +207,39 @@ int run_bench(int reps, const std::optional<PairTrace>& trace) {
     }
     float* y = alloc<float>(size_t(kChunk) * s.N);
     auto* yb = reinterpret_cast<gpu::bf16*>(y);
-    const double a = ms(reps, [&] {
+    const auto [a, b] = ms(reps, [&] {
       if (s.f32) today::linear_bf16_f32out(x, kChunk, w, s.N, s.K, y, nullptr);
       else today::linear_bf16(x, kChunk, w, s.N, s.K, yb, nullptr);
-    });
-    const double b = ms(reps, [&] {
+    }, [&] {
       if (s.f32) wide::linear_bf16_f32out(x, kChunk, w, s.N, s.K, y, nullptr);
       else wide::linear_bf16(x, kChunk, w, s.N, s.K, yb, nullptr);
     });
-    std::printf("%-16s %6d %6d %10.3f %10.3f %6.2fx\n", s.name, s.N, s.K, a, b, a / b);
-    worst = minimum_gated_gain(worst, s, a / b);
-    sum_old[0] += s.box0 * a, sum_old[1] += s.box1 * a;
-    sum_new[0] += s.box0 * b, sum_new[1] += s.box1 * b;
+    const double gain = a.median / b.median;
+    std::printf("%-16s %6d %6d %9.3f %8.3f %8.3f %9.3f %8.3f %8.3f %6.2fx\n", s.name, s.N, s.K, a.median, a.low,
+                a.high, b.median, b.low, b.high, gain);
+    worst = minimum_gated_gain(worst, s, gain);
+    sum_old[0] += s.box0 * a.median, sum_old[1] += s.box1 * a.median;
+    sum_new[0] += s.box0 * b.median, sum_new[1] += s.box1 * b.median;
     checked(gpu::device_free(x), "free");
     checked(gpu::device_free(w), "free");
     checked(gpu::device_free(y), "free");
   }
-  // Find the row count at which the blocked kernel overtakes the reference at this shape.
-  std::printf("\nrow sweep, N 8192 K 4096\n%6s %10s %10s %7s\n", "rows", "today ms", "blocked ms", "times");
-  gpu::bf16 *x = random_bf16(size_t(kChunk) * 4096, 21), *w = random_bf16(size_t(8192) * 4096, 22);
+  // From how many rows the blocked kernel wins, on the four widest shapes: the reason for kMinRows
+  // (linear_blocked.hpp).
+  std::printf("\nrow sweep, today / blocked ms and times\n%6s", "rows");
+  const std::pair<int, int> widths[] = {{8192, 4096}, {4096, 4096}, {4096, 8192}, {4096, 16384}};
+  for (const auto& [N, K] : widths) std::printf("   %14d x %5d", N, K);
+  std::printf("\n");
+  gpu::bf16 *x = random_bf16(size_t(kChunk) * 16384, 21), *w = random_bf16(size_t(4096) * 16384, 22);
   auto* y = alloc<gpu::bf16>(size_t(kChunk) * 8192);
-  for (int M : {1, 4, 5, 8, 16, 32, 64, 128, 256, 512}) {
-    const double a = ms(reps, [&] { today::linear_bf16(x, M, w, 8192, 4096, y, nullptr); });
-    const double b = ms(reps, [&] { wide::linear_bf16(x, M, w, 8192, 4096, y, nullptr); });
-    std::printf("%6d %10.3f %10.3f %6.2fx\n", M, a, b, a / b);
+  for (int M : {1, 4, 5, 7, 8, 9, 12, 16, 24, 31, 32, 33, 48, 64, 128, 256, 512}) {
+    std::printf("%6d", M);
+    for (const auto& [N, K] : widths) {
+      const auto [a, b] = ms(reps, [&, N = N, K = K] { today::linear_bf16(x, M, w, N, K, y, nullptr); },
+                             [&, N = N, K = K] { wide::linear_bf16(x, M, w, N, K, y, nullptr); });
+      std::printf("   %7.3f %7.3f %5.2fx", a.median, b.median, a.median / b.median);
+    }
+    std::printf("\n");
   }
   checked(gpu::device_free(x), "free");
   checked(gpu::device_free(w), "free");

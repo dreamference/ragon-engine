@@ -24,7 +24,7 @@ void linear_bf16_f32out(const gpu::bf16*, int m, const gpu::bf16*, int n, int, f
 }
 }  // namespace ragon::kernels::glm53
 
-namespace ragon::bench::glm53_wide {
+namespace ragon::kernels::glm53::blocked {
 static void advance_clock(int n, int k) {
   const bool slow = n == 4096 && ((k == 8192 && gpu::fault("kda out")) || (k == 16384 && gpu::fault("dsa out")));
   FixtureClock::time += std::chrono::milliseconds(slow ? 4 : 1);
@@ -37,7 +37,7 @@ void linear_bf16_f32out(const gpu::bf16*, int m, const gpu::bf16*, int n, int k,
   advance_clock(n, k);
   std::fill_n(y, size_t(m) * n, gpu::fault("f32 mismatch") ? 1.0f : 0.0f);
 }
-}  // namespace ragon::bench::glm53_wide
+}  // namespace ragon::kernels::glm53::blocked
 
 // Different slower stages, exactly half, equal-duration stages, and the two microbench boundaries.
 constexpr PairTrace pass{{{10, 5}, {8, 0}}}, stop{{{8, 8}, {10, 4}}}, tie{{{10, 5}, {10, 4}}};
