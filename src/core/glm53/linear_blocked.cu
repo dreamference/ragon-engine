@@ -75,9 +75,9 @@ void linear_bf16_f32out(const gpu::bf16* x, int M, const gpu::bf16* w, int N, in
   run("glm53_blocked_f32", x, M, w, N, K, y, s);
 }
 
-bool chosen(Projection most, int M, int N, int K) {
+bool chosen(int M, int N, int K) {
   if (!valid(M, N, K)) throw std::invalid_argument("glm53 projection: M, N > 0 and K % 8 == 0");
-  return most == Projection::kBlocked && takes(M, N, K);
+  return takes(M, N, K);
 }
 
 }  // namespace blocked
