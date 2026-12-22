@@ -19,8 +19,8 @@ constant bool kFoldIn [[function_constant(1)]];
 constant bool kFold = is_function_constant_defined(kFoldIn) && kFoldIn;
 constant bool kFoldOutIn [[function_constant(2)]];
 constant bool kFoldOut = is_function_constant_defined(kFoldOutIn) && kFoldOutIn;
-// The advisor's weights stay where the checkpoint's file puts them, at 8 mod 16: gemv_nvfp4 then loads them as packed
-// vectors, which need a 4-byte boundary only.
+// The advisor's weights stay where the checkpoint's file puts them, at 8 mod 16: gemv_nvfp4 and gemv_bf16 then load them
+// as packed vectors, which need a 4-byte boundary only.
 constant bool kPackedIn [[function_constant(3)]];
 constant bool kPacked = is_function_constant_defined(kPackedIn) && kPackedIn;
 
@@ -327,10 +327,11 @@ kernel void gemv_bf16(device const float* x [[buffer(0)]], device const uchar* w
   x += (ulong)tg.y * 8 * a.ldx;
   y += (ulong)tg.y * 8 * a.ldy;
   device const uint4* wr = (device const uint4*)(w + (ulong)n * a.K * 2);
+  device const packed_uint4* wp = (device const packed_uint4*)(w + (ulong)n * a.K * 2);
   float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
   const uint steps = a.K / 8;
   for (uint s = lane; s < steps; s += 32) {
-    const uint4 q = wr[s];
+    const uint4 q = kPacked ? uint4(wp[s]) : wr[s];
     for (uint m = 0; m < kRows; ++m) {
       if (m >= rows) break;
       device const float4* xr = (device const float4*)(x + (ulong)m * a.ldx + s * 8);
@@ -359,7 +360,8 @@ struct NormArgs {
   uint ldt, ldh;   // token stride and head stride of x (and z)
   uint ldo_t, ldo_h;
   float eps;
-  uint mode;       // 0: x*rms*(1+w); 1: x*rms*w*silu(z); 2: x/|x| * scale (no weight); 3: x*rms*w
+  uint mode;       // 0: x*rms*(1+w); 1: x*rms*w*silu(z); 2: x/|x| * scale (no weight); 3: x*rms*w;
+                   // 4: x*rms*w*sigmoid(z)
   float scale;
   uint half_out;   // 1: also write half(out) to oh at the same offset (the next matmul's A, see x_half)
   uint tvalid;     // with half_out: rows of tokens >= tvalid (the pad to 64) only zero oh
@@ -402,6 +404,7 @@ kernel void rmsnorm_rows(device const float* x [[buffer(0)]], device const float
         const float zv = z[xo + i];
         v *= zv / (1.0f + exp(-zv));
       }
+      if (a.mode == 4) v *= 1.0f / (1.0f + exp(-z[xo + i]));
     }
     out[oo + i] = v;
     if (a.half_out) oh[oo + i] = half(clamp(v, -65504.0f, 65504.0f));
@@ -2558,4 +2561,108 @@ kernel void ane_add(device const half* y [[buffer(0)]], device float* h [[buffer
                     uint2 i [[thread_position_in_grid]]) {  // a = {H, T, S}; i = (t, c)
   if (i.x >= a.y || i.y >= a.x) return;
   h[(ulong)i.x * a.x + i.y] += float(y[(ulong)i.y * a.z + i.x]);
+}
+
+// ---- Qwen3.8-Flash-Next's DeltaNet block (flash_next.mm): four residual streams a token ------------------------------
+
+// Rounds activations to the format of an MXFP8 projection's weights: 32 values share the smallest power of two 2^k that
+// keeps them within E4M3's 448. A block whose step would be a subnormal float (all below 2^-109) becomes zero.
+kernel void mxfp8_round(device const float4* x [[buffer(0)]], device float4* y [[buffer(1)]],
+                        uint i [[thread_position_in_grid]]) {
+  float4 v[8];
+  float top = 0;
+  for (uint j = 0; j < 8; ++j) {
+    v[j] = x[(ulong)i * 8 + j];
+    const float4 m = fabs(v[j]);
+    top = max(top, max(max(m.x, m.y), max(m.z, m.w)));
+  }
+  const int k = int((as_type<uint>(top) + 0x1FFFFFu) >> 23) - 135;  // a mantissa above 1.75 carries: ceil(log2(top / 448))
+  for (uint j = 0; j < 8; ++j) {
+    // Three mantissa bits below the value's own exponent, which stops at E4M3's smallest, k - 6.
+    const int4 e = max(int4(as_type<uint4>(v[j]) >> 23 & 0xFFu) - 127, k - 6) - 3;
+    y[(ulong)i * 8 + j] = k < -117 ? float4(0) : rint(v[j] * as_type<float4>((127 - e) << 23)) * as_type<float4>((127 + e) << 23);
+  }
+}
+
+// MXFP8 [N][K] E4M3 bytes, 32 values of a row times 2^(their scale byte - 127); x is rounded already (mxfp8_round).
+// Weights and scales at a 4-byte boundary. One simdgroup a row, 32 values a lane and step.
+kernel void gemv_mxfp8(device const float* x [[buffer(0)]], device const uchar* w [[buffer(1)]],
+                       device const uchar* sc [[buffer(2)]], device float* y [[buffer(3)]],
+                       constant GemvArgs& a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+                       uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  const uint n = tg.x * 8 + sg;
+  if (n >= a.N) return;
+  const uint rows = min(kRows, a.rows - tg.y * 8);
+  x += (ulong)tg.y * 8 * a.ldx;
+  y += (ulong)tg.y * 8 * a.ldy;
+  device const packed_uint4* wp = (device const packed_uint4*)(w + (ulong)n * a.K);
+  device const uchar* sr = sc + (ulong)n * (a.K / 32);
+  float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  for (uint s = lane; s < a.K / 32; s += 32) {
+    const uint4 q[2] = {uint4(wp[2 * s]), uint4(wp[2 * s + 1])};
+    float2 v[16];
+    for (uint i = 0; i < 8; ++i) {
+      const uint word = q[i / 4][i % 4];
+      v[2 * i] = fp8x2(word);
+      v[2 * i + 1] = fp8x2(word >> 16);
+    }
+    const float scale = as_type<float>(uint(sr[s]) << 23);
+    for (uint m = 0; m < kRows; ++m) {
+      if (m >= rows) break;
+      device const float4* xr = (device const float4*)(x + (ulong)m * a.ldx + s * 32);
+      float b = 0;
+      for (uint i = 0; i < 8; ++i) {
+        const float4 xa = xr[i];
+        b += dot(v[2 * i], xa.xy) + dot(v[2 * i + 1], xa.zw);
+      }
+      acc[m] += scale * b;
+    }
+  }
+  gemv_store(y, a, rows, n, acc, kFp8Unscale, lane);
+}
+
+kernel void silu_rows(device float* x [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+  const float v = x[i];
+  x[i] = v / (1.0f + exp(-v));
+}
+
+// The block's input [T][D]: the mean over a token's streams of sigmoid(g) times the normed stream; both [T][S][D].
+kernel void stream_mean(device const float* g [[buffer(0)]], device const float* n [[buffer(1)]],
+                        device float* out [[buffer(2)]], constant uint2& a [[buffer(3)]],  // a = {D, S}
+                        uint2 i [[thread_position_in_grid]]) {
+  float sum = 0;
+  for (uint s = 0; s < a.y; ++s) {
+    const ulong at = ((ulong)i.y * a.y + s) * a.x + i.x;
+    sum += n[at] / (1.0f + exp(-g[at]));
+  }
+  out[(ulong)i.y * a.x + i.x] = sum / float(a.y);
+}
+
+// h [T][S][D] += the block's output y [T][D] times 2 sigmoid(g [T][S]).
+kernel void stream_inject(device const float* g [[buffer(0)]], device const float* y [[buffer(1)]],
+                          device float* h [[buffer(2)]], constant uint2& a [[buffer(3)]],
+                          uint3 i [[thread_position_in_grid]]) {
+  const uint row = i.z * a.y + i.y;
+  h[(ulong)row * a.x + i.x] += y[(ulong)i.z * a.x + i.x] * (2.0f / (1.0f + exp(-g[row])));
+}
+
+// gdn_gates for decays that reach exp(A_log) = 158: log(1 + e) alone would be off by up to 6e-8, times 158 at every token.
+kernel void gdn_gates_log1p(device float* av [[buffer(0)]], device float* bv [[buffer(1)]],
+                            device const float* A_log [[buffer(2)]], device const float* dt_bias [[buffer(3)]],
+                            constant uint& H [[buffer(4)]], uint i [[thread_position_in_grid]]) {
+  const float x = av[i] + dt_bias[i % H], e = exp(x), u = 1.0f + e;
+  const float sp = x > 20.0f ? x : u == 1.0f ? e : log(u) * (e / (u - 1.0f));
+  av[i] = exp(-exp(A_log[i % H]) * sp);
+  bv[i] = 1.0f / (1.0f + exp(-bv[i]));
+}
+
+// Packed NVFP4 rows (gathered from the n-gram table) to f32, the global scale included. One thread per 32 values.
+kernel void nvfp4_rows(device const uint4* w [[buffer(0)]], device const ushort* sc [[buffer(1)]],
+                       device float2* out [[buffer(2)]], constant float& scale [[buffer(3)]],
+                       uint i [[thread_position_in_grid]]) {
+  const uint4 q = w[i];
+  const uint sv = sc[i];
+  const float s0 = e4m3(sv & 0xFFu) * kFp4Unscale, s1 = e4m3(sv >> 8) * kFp4Unscale;
+  for (uint k = 0; k < 4; ++k)
+    for (uint j = 0; j < 4; ++j) out[(ulong)i * 16 + k * 4 + j] = fp4x2(q[k] >> (8 * j)) * (k < 2 ? s0 : s1) * scale;
 }
