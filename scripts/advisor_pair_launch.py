@@ -1,6 +1,7 @@
 """Launch one advisor stage under the product's [features] advisor switches.
 
-advisor_windows_pair opens the two-stage split (one cut), advisor_mac_chain a chain of three or more stages.
+advisor_windows_pair opens every split. advisor_mac_chain opens the Mac chain preview, three or more stages: with it on,
+more than one cut runs as that chain, whose ends take no direct link to each other.
 """
 
 import argparse
@@ -29,22 +30,24 @@ def enabled(config: Path, switch: str) -> bool:
     return features.get(switch) is True
 
 
-def switch_for(cuts: str) -> str:
-    return CHAIN if "," in cuts else PAIR
+def switch_for(config: Path, cuts: str) -> str:
+    """The one switch a launch runs under: the Mac chain's only when that is on and there is more than one cut."""
+    if "," in cuts and enabled(config, CHAIN):
+        return CHAIN
+    if enabled(config, PAIR):
+        return PAIR
+    raise ValueError(f"stage cuts require [features] {PAIR} = true (or {CHAIN} = true for more than two stages)")
 
 
-def stage_args(config: Path, cuts: str, args: list[str]) -> list[str]:
-    """Resolve the opt-in before passing any stage topology to the native engine."""
+def stage_launch(config: Path, cuts: str, args: list[str]) -> tuple[list[str], dict[str, str]]:
+    """Resolve the opt-in before passing any stage topology to the native engine: its arguments and its switch."""
     if "--stage-cuts" in args:
         raise ValueError("specify cuts with the launcher's --cuts")
     if not cuts:
         if enabled(config, PAIR):
             raise ValueError("supply --cuts with the first layer of each stage after stage zero")
-        return args
-    switch = switch_for(cuts)
-    if not enabled(config, switch):
-        raise ValueError(f"stage cuts {cuts} require [features] {switch} = true")
-    return [*args, "--stage-cuts", cuts]
+        return args, {}
+    return [*args, "--stage-cuts", cuts], {ENV[switch_for(config, cuts)]: "1"}
 
 
 def main() -> int:
@@ -52,10 +55,10 @@ def main() -> int:
         description=__doc__, allow_abbrev=False,
         epilog="Pass the native --stage and --layers range on each host. A middle stage listens with "
                "--listen and --link-peers for its predecessor, and dials --peer with --next-link-peers. "
-               "The last stage only listens: its replies return through its predecessor.",
+               "Replies return through the predecessor, so the last stage needs no --peer.",
     )
     parser.add_argument("--config", type=Path, help="override the product settings file")
-    parser.add_argument("--cuts", default="", help="ordered cut indices, e.g. 24 or 16,32")
+    parser.add_argument("--cuts", default="", help="ordered cut indices, e.g. 24 or 12,24,36")
     parser.add_argument("--print-enabled", action="store_true",
                         help="report the local pair switch for the two-box Spark launcher")
     parser.add_argument("--engine", default="ragon-glm53-pair")
@@ -67,12 +70,11 @@ def main() -> int:
     if options.print_enabled:
         print("on" if enabled(Path(config), PAIR) else "off")
         return 0
-    args = stage_args(Path(config), options.cuts, native)
+    args, switch = stage_launch(Path(config), options.cuts, native)
     env = os.environ.copy()
     for name in ENV.values():
         env.pop(name, None)
-    if options.cuts:
-        env[ENV[switch_for(options.cuts)]] = "1"
+    env.update(switch)
     command = [options.engine, *args]
     if os.name == "nt":
         return subprocess.call(command, env=env)

@@ -94,10 +94,12 @@ with `advisor_peer_lost`; nothing is replayed. Once the middle stage runs again 
 listens upstream, and stage 0's dialer reconnects, so the next conversation runs. The engine only
 reconnects: it does not start a lost stage's process again.
 
-Two switches, both off by default, open the split runs with `--stage-cuts`: `[features] advisor_windows_pair` one cut
-(two stages), `[features] advisor_mac_chain` more than one (three stages on the Mac minis). The launcher
-(`scripts/advisor_pair_launch.py`) and the pair tool each refuse cuts whose switch is off, and the pair tool refuses
-`--peer` on the last stage and `--listen` on stage 0.
+Two switches, both off by default, open the split runs with `--stage-cuts`. `[features] advisor_windows_pair` opens
+every split, one cut or more. `[features] advisor_mac_chain` opens the Mac chain preview (three stages on the Mac
+minis): it opens more than one cut without the other switch, and while it is on, more than one cut always runs as the
+Mac chain, where the pair tool refuses `--peer` and `--next-link-peers` on the last stage and `--listen` on stage 0.
+Every other split ignores those options. The launcher (`scripts/advisor_pair_launch.py`) and the pair tool each refuse
+cuts that no switch opens.
 
 ## 6. The link check setup runs (`ragon-link-probe`)
 

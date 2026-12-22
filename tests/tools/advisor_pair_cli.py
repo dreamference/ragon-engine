@@ -15,6 +15,9 @@ from pathlib import Path
 BINARY, KEYGEN = sys.argv[1:3]
 del sys.argv[1:3]
 
+PAIR, CHAIN = "RAGON_ADVISOR_WINDOWS_PAIR", "RAGON_ADVISOR_MAC_CHAIN"
+OFF, PAIR_ON, CHAIN_ON = {PAIR: "0"}, {PAIR: "1"}, {CHAIN: "1"}
+
 
 class StageCli(unittest.TestCase):
     def setUp(self):
@@ -122,16 +125,14 @@ class StageCli(unittest.TestCase):
                 if i:
                     args.extend(["--next-link-peers", str(self.keys[i + 1]) + ".pub"])
             if switches is None:
-                switches = {
-                    "RAGON_ADVISOR_WINDOWS_PAIR": str(int(shared and len(cuts) == 1)),
-                    "RAGON_ADVISOR_MAC_CHAIN": str(int(shared and len(cuts) > 1)),
-                }
+                switches = PAIR_ON if shared else OFF
+            env = {k: v for k, v in os.environ.items() if k not in (PAIR, CHAIN)}
             proc = subprocess.Popen(
                 [*args, *extra],
                 text=True,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                env={**os.environ, **switches},
+                env={**env, **switches},
             )
 
             def cleanup():
@@ -144,8 +145,14 @@ class StageCli(unittest.TestCase):
 
         return launch
 
-    def start_chain(self, dirs, cuts, *, stagger=False, **options):
-        launch = self.launcher(dirs, cuts, **options)
+    def start_chain(
+        self, dirs, cuts, *, stagger=False, switches=None, extra=None, **options
+    ):
+        start = self.launcher(dirs, cuts, **options)
+
+        def launch(i):
+            return start(i, *(extra or {}).get(i, []), switches=switches)
+
         if stagger:
             launch(1)
             driver = launch(0)
@@ -209,13 +216,13 @@ class StageCli(unittest.TestCase):
         # Long answers keep the second one running while the middle process is killed and started again.
         count = 4000
         launch = self.launcher(self.stores(3, "full"), [1, 3], max_new=count, up_wait=20)
-        last = launch(2)
-        middle = launch(1)
-        driver = launch(0)
+        last = launch(2, switches=CHAIN_ON)
+        middle = launch(1, switches=CHAIN_ON)
+        driver = launch(0, switches=CHAIN_ON)
         first = json.loads(driver.stdout.readline())
         middle.kill()
         middle.communicate(timeout=5)
-        launch(1)
+        launch(1, switches=CHAIN_ON)
         stdout, stderr = driver.communicate(timeout=45)
         self.assertEqual(driver.returncode, 3, stderr)
         failed = [
@@ -238,31 +245,64 @@ class StageCli(unittest.TestCase):
         self.assertEqual(proc.returncode, 2, stderr)
         return stderr
 
-    def test_chain_switch(self):
-        launch = self.launcher(self.stores(3, "full"), [1, 3])
-        for switches in (
-            {"RAGON_ADVISOR_WINDOWS_PAIR": "0", "RAGON_ADVISOR_MAC_CHAIN": "0"},
-            {"RAGON_ADVISOR_WINDOWS_PAIR": "1", "RAGON_ADVISOR_MAC_CHAIN": "0"},
-        ):
+    def test_switches(self):
+        dirs = self.stores(3, "full")
+        for switches in ({}, OFF, {**OFF, CHAIN: "0"}):
+            launch = self.launcher(dirs, [1, 3])
             for stage in range(3):
                 with self.subTest(switches=switches, stage=stage):
                     self.assertIn(
-                        "[features] advisor_mac_chain = true",
+                        "[features] advisor_windows_pair = true",
                         self.refused(launch, stage, switches=switches),
                     )
+        for switches in ({**PAIR_ON, CHAIN: "0"}, CHAIN_ON, {**PAIR_ON, **CHAIN_ON}):
+            with self.subTest(switches=switches):
+                self.check_answers(self.start_chain(dirs, [1, 3], switches=switches))
 
-    def test_no_direct_return_link(self):
-        launch = self.launcher(self.stores(3, "full"), [1, 3])
-        for stage, option in (
-            (2, ["--peer", "localhost:1"]),
-            (2, ["--next-link-peers", str(self.keys[0]) + ".pub"]),
-            (0, ["--listen", "localhost:0"]),
-        ):
-            with self.subTest(stage=stage, option=option[0]):
+    def test_chain_switch_leaves_one_cut_alone(self):
+        dirs = self.stores(2, "full")
+        launch = self.launcher(dirs, [2])
+        for stage in range(2):
+            with self.subTest(stage=stage):
                 self.assertIn(
-                    "answers through its predecessor",
-                    self.refused(launch, stage, *option),
+                    "[features] advisor_windows_pair = true",
+                    self.refused(launch, stage, switches=CHAIN_ON),
                 )
+
+    def direct_links(self, last):
+        """Each option that names a direct link between the ends, as {stage: options}."""
+        return (
+            {last: ["--peer", "localhost:1"]},
+            {last: ["--next-link-peers", str(self.keys[0]) + ".pub"]},
+            {0: ["--listen", "localhost:0"]},
+        )
+
+    def test_mac_chain_has_no_direct_return_link(self):
+        launch = self.launcher(self.stores(3, "full"), [1, 3])
+        for switches in (CHAIN_ON, {**PAIR_ON, **CHAIN_ON}):
+            for extra in self.direct_links(2):
+                for stage, option in extra.items():
+                    with self.subTest(switches=switches, stage=stage, option=option[0]):
+                        self.assertIn(
+                            "answers through its predecessor",
+                            self.refused(launch, stage, *option, switches=switches),
+                        )
+
+    def test_other_splits_ignore_unused_endpoints(self):
+        # One cut never is the Mac chain, whatever its switch says; more cuts are not while it is off.
+        dirs = self.stores(3, "full")
+        for cuts, switches in (
+            ([2], PAIR_ON),
+            ([2], {**PAIR_ON, **CHAIN_ON}),
+            ([1, 3], PAIR_ON),
+            ([1, 3], {**PAIR_ON, CHAIN: "0"}),
+        ):
+            stores = dirs[: len(cuts) + 1]
+            for extra in self.direct_links(len(cuts)):
+                with self.subTest(cuts=cuts, switches=switches, extra=extra):
+                    self.check_answers(
+                        self.start_chain(stores, cuts, switches=switches, extra=extra)
+                    )
 
     def test_bad_local_shard(self):
         dirs = self.stores(2, "pack")

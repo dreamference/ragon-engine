@@ -474,23 +474,28 @@ int main(int argc, char** argv) {
     if ((stage == 0) != (first == 0)) throw std::invalid_argument("stage 0 starts at layer 0, stage 1 after it");
     if (a.count("--stage-cuts")) {
       const auto cuts = stage_cuts(a.at("--stage-cuts"));
-      // One cut is the pair, more are a chain whose middle stages relay the replies: a switch each, both off by default.
-      const bool chain = cuts.size() > 1;
-      const char* enabled = std::getenv(chain ? "RAGON_ADVISOR_MAC_CHAIN" : "RAGON_ADVISOR_WINDOWS_PAIR");
-      if (!enabled || std::string(enabled) != "1")
-        throw std::invalid_argument(std::string("stage cuts ") + (chain ? "for more than two stages " : "") +
-                                    "require [features] " + (chain ? "advisor_mac_chain" : "advisor_windows_pair") +
-                                    " = true");
+      const auto enabled = [](const char* name) {
+        const char* value = std::getenv(name);
+        return value && std::string(value) == "1";
+      };
+      // The Mac chain is a preview of three or more stages with its own switch and its own endpoint rule below. With
+      // that switch off, or with one cut, a split runs under the shared switch alone.
+      const bool mac_chain = cuts.size() > 1 && enabled("RAGON_ADVISOR_MAC_CHAIN");
+      if (!mac_chain && !enabled("RAGON_ADVISOR_WINDOWS_PAIR"))
+        throw std::invalid_argument("stage cuts require [features] advisor_windows_pair = true (or advisor_mac_chain "
+                                    "= true for more than two stages)");
       Glm53StageModel::check_split(config_layers(a.at("--ckpt")), cuts, stage, first, last);
       const bool has_previous = stage != 0;
       const bool has_next = size_t(stage) < cuts.size();
       if (!a.count("--link-key") || !a.count("--link-peers") || (has_previous && !a.count("--listen")) ||
           (has_next && !a.count("--peer")) || (has_previous && has_next && !a.count("--next-link-peers")))
         throw std::invalid_argument("each stage needs an endpoint and pinned peer file for each neighbor");
-      // Replies return through the predecessor, so the ends of the chain have one neighbor and no direct link.
-      if ((!has_previous && a.count("--listen")) || (!has_next && (a.count("--peer") || a.count("--next-link-peers"))))
-        throw std::invalid_argument("the last stage answers through its predecessor: stage 0 takes no --listen and "
-                                    "the last stage no --peer");
+      // Replies return through the predecessor, so the ends of the Mac chain have one neighbor and no direct link.
+      // Every other split ignores an endpoint it does not use.
+      if (mac_chain && ((!has_previous && a.count("--listen")) ||
+                        (!has_next && (a.count("--peer") || a.count("--next-link-peers")))))
+        throw std::invalid_argument("the last stage of the Mac chain answers through its predecessor: "
+                                    "stage 0 takes no --listen and the last stage no --peer");
       if (cuts.size() > 1 && reuse_bytes(a) != 0)
         throw std::invalid_argument("prefix reuse requires a two-stage split");
     } else if (stage != 0 && stage != 1) {
