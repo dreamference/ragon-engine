@@ -5,14 +5,19 @@
 // on a LOSSLESS matrix (row n = 2^e_n * q, |q| <= 127, one |q| = 127, e_n different per row: the pack is exact) gives
 // the BF16 kernel's bits: linear (and F32 out), embed, mHC fn, the DSA indexer's ape, MLA absorb and expand on kv_b;
 // a wrong row, column or scale index moves them. The 8-bit linear on random rows is within F32 summation error of a
-// double reference on the stored values, and row-invariant. Usage: [FIXTURE_DIR] (ignored: the kinds share one
-// command line).
+// double reference on the stored values, and row-invariant. The pack and the embedding are also judged against an
+// independent packer's (fix_w8.py), and both packs refuse a NaN and an infinity. The two arms of a comparison never
+// share a buffer a kernel writes, and theirs start with different bytes: a kernel that does not run is a FAIL (the
+// glm53_w8_skip_* tests). Usage: FIXTURE_DIR.
 #include "glm53/check.hpp"
 
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <random>
+#include <stdexcept>
+#include <string>
+#include <utility>
 
 #include "core/glm53/dsa.cuh"
 #include "core/glm53/linear.cuh"
@@ -59,10 +64,18 @@ std::vector<uint16_t> randbf(size_t n, float spread, std::mt19937& rng) {
   return v;
 }
 const gpu::bf16* dev(const std::vector<uint16_t>& h) { return reinterpret_cast<const gpu::bf16*>(upload(h)); }
+// A buffer a kernel writes, its bytes set first: one value per arm.
+constexpr int kBf16Fill = 0x11, kW8Fill = 0x5a;
+template <typename T>
+T* filled(size_t n, int byte) {
+  T* p = alloc<T>(n);
+  fill(p, byte, n * sizeof(T));
+  return p;
+}
 // The matrix packed on the device.
 g::W8 pack(const std::vector<uint16_t>& h, int N, int K) {
-  auto* q = alloc<int8_t>(size_t(N) * K);
-  auto* s = alloc<float>(N);
+  auto* q = filled<int8_t>(size_t(N) * K, kW8Fill);
+  auto* s = filled<float>(N, kW8Fill);
   g::w8_pack(dev(h), N, K, q, s, nullptr);
   return g::W8{q, s};
 }
@@ -81,13 +94,13 @@ bool lossless_kernels() {
     const auto w = lossless(N, K, rng);
     const gpu::bf16* x = dev(randbf(size_t(M) * K, 1.f, rng));
     const g::W8 w8 = pack(w, N, K);
-    auto* a = alloc<gpu::bf16>(size_t(M) * N);
-    auto* b = alloc<gpu::bf16>(size_t(M) * N);
+    auto* a = filled<gpu::bf16>(size_t(M) * N, kBf16Fill);
+    auto* b = filled<gpu::bf16>(size_t(M) * N, kW8Fill);
     g::linear_bf16(x, M, dev(w), N, K, a, nullptr);
     g::linear_bf16(x, M, w8, N, K, b, nullptr);
     ok &= report("w8 lossless: linear == BF16 bits", same(a, b, size_t(M) * N));
-    auto* fa = alloc<float>(size_t(M) * N);
-    auto* fb32 = alloc<float>(size_t(M) * N);
+    auto* fa = filled<float>(size_t(M) * N, kBf16Fill);
+    auto* fb32 = filled<float>(size_t(M) * N, kW8Fill);
     g::linear_bf16_f32out(x, M, dev(w), N, K, fa, nullptr);
     g::linear_bf16_f32out(x, M, w8, N, K, fb32, nullptr);
     ok &= report("w8 lossless: linear F32 out == BF16 bits", same(fa, fb32, size_t(M) * N));
@@ -96,8 +109,8 @@ bool lossless_kernels() {
     constexpr int V = 11, D = 300, M = 4;
     const auto e = lossless(V, D, rng);
     const int* tok = upload(std::vector<int>{7, 0, 10, 7});
-    auto* a = alloc<gpu::bf16>(size_t(M) * 4 * D);
-    auto* b = alloc<gpu::bf16>(size_t(M) * 4 * D);
+    auto* a = filled<gpu::bf16>(size_t(M) * 4 * D, kBf16Fill);
+    auto* b = filled<gpu::bf16>(size_t(M) * 4 * D, kW8Fill);
     g::embed_streams(tok, M, dev(e), D, a, nullptr);
     g::embed_streams(tok, M, pack(e, V, D), D, b, nullptr);
     ok &= report("w8 lossless: embed == BF16 bits", same(a, b, size_t(M) * 4 * D));
@@ -109,13 +122,19 @@ bool lossless_kernels() {
     std::vector<float> base(g::kHcWeights), scale{0.05f, 0.04f, 0.03f};
     for (int j = 0; j < g::kHcWeights; ++j) base[j] = 0.01f * (j % 5);
     const float *db = upload(base), *dsc = upload(scale);
-    float* parts = alloc<float>(size_t(M) * g::kHcParts);
-    float *pa = alloc<float>(M * 4), *pb = alloc<float>(M * 4), *ca = alloc<float>(M * 16), *cb = alloc<float>(M * 16);
-    auto *xa = alloc<gpu::bf16>(size_t(M) * D), *xb = alloc<gpu::bf16>(size_t(M) * D);
-    g::mhc_pre(x, dev(fn), db, dsc, M, D, 1e-6f, parts, pa, ca, xa, nullptr);
-    g::mhc_pre(x, pack(fn, g::kHcWeights, W), db, dsc, M, D, 1e-6f, parts, pb, cb, xb, nullptr);
+    struct Arm {
+      float *parts, *post, *mix;
+      gpu::bf16* x;
+    };
+    auto arm = [&](int byte) {
+      return Arm{filled<float>(size_t(M) * g::kHcParts, byte), filled<float>(M * 4, byte), filled<float>(M * 16, byte),
+                 filled<gpu::bf16>(size_t(M) * D, byte)};
+    };
+    const Arm a = arm(kBf16Fill), b = arm(kW8Fill);
+    g::mhc_pre(x, dev(fn), db, dsc, M, D, 1e-6f, a.parts, a.post, a.mix, a.x, nullptr);
+    g::mhc_pre(x, pack(fn, g::kHcWeights, W), db, dsc, M, D, 1e-6f, b.parts, b.post, b.mix, b.x, nullptr);
     ok &= report("w8 lossless: mhc_pre == BF16 bits",
-                 same(pa, pb, M * 4) && same(ca, cb, M * 16) && same(xa, xb, size_t(M) * D));
+                 same(a.post, b.post, M * 4) && same(a.mix, b.mix, M * 16) && same(a.x, b.x, size_t(M) * D));
   }
   {  // DSA: the indexer's ape [4][128] (append, two complete groups), kv_b [H * 512][512] (absorb rows d with their
      // own scales inside the sum; expand rows h*512 + 256 + e)
@@ -125,16 +144,15 @@ bool lossless_kernels() {
     const gpu::bf16 *kv = dev(randbf(size_t(M) * L, 1.f, rng)), *nw = dev(randbf(L, 1.f, rng));
     const gpu::bf16 *ik = dev(randbf(size_t(M) * I, 1.f, rng)), *gate = dev(randbf(size_t(M) * I, 1.f, rng));
     const gpu::bf16 *knw = dev(randbf(I, 1.f, rng)), *knb = dev(randbf(I, 0.1f, rng));
-    auto cache = [&] {
+    auto cache = [&](int byte) {
       g::DsaCache c;
-      c.latent = alloc<gpu::bf16>(size_t(M) * L);
-      c.pooled = alloc<gpu::bf16>(size_t(M / g::kIndexPool + 1) * I);
+      c.latent = filled<gpu::bf16>(size_t(M) * L, byte);
+      c.pooled = filled<gpu::bf16>(size_t(M / g::kIndexPool + 1) * I, byte);  // the groups compared are all written
       c.tail = alloc<gpu::bf16>(size_t(2) * g::kIndexPool * I);
-      zero(c.pooled, size_t(M / g::kIndexPool + 1) * I * 2);
       zero(c.tail, size_t(2) * g::kIndexPool * I * 2);
       return c;
     };
-    const g::DsaCache ca = cache(), cb = cache();
+    const g::DsaCache ca = cache(kBf16Fill), cb = cache(kW8Fill);
     g::dsa_append(ca, 0, M - 1, kv, nw, ik, knw, knb, gate, dev(ape), nullptr);  // 7 tokens: one group open
     g::dsa_append(ca, M - 1, 1, kv + size_t(M - 1) * L, nw, ik + size_t(M - 1) * I, knw, knb,
                   gate + size_t(M - 1) * I, dev(ape), nullptr);
@@ -150,10 +168,12 @@ bool lossless_kernels() {
       for (int j = 0; j <= m; ++j) sel[size_t(m) * g::kDsaMaxAttend + j] = j;
     const int* dsel = upload(sel);
     const gpu::bf16* q = dev(randbf(size_t(M) * H * HD, 1.f, rng));
-    void* scratch = alloc_bytes(g::dsa_scratch_bytes(M, H));
-    auto *oa = alloc<gpu::bf16>(size_t(M) * H * HD), *ob = alloc<gpu::bf16>(size_t(M) * H * HD);
-    g::dsa_attend(q, ca, dsel, dev(kvb), M, H, scratch, oa, nullptr);
-    g::dsa_attend(q, ca, dsel, pack(kvb, H * 2 * HD, L), M, H, scratch, ob, nullptr);
+    void *sa = filled<uint8_t>(g::dsa_scratch_bytes(M, H), kBf16Fill);
+    void *sb = filled<uint8_t>(g::dsa_scratch_bytes(M, H), kW8Fill);
+    auto* oa = filled<gpu::bf16>(size_t(M) * H * HD, kBf16Fill);
+    auto* ob = filled<gpu::bf16>(size_t(M) * H * HD, kW8Fill);
+    g::dsa_attend(q, ca, dsel, dev(kvb), M, H, sa, oa, nullptr);
+    g::dsa_attend(q, ca, dsel, pack(kvb, H * 2 * HD, L), M, H, sb, ob, nullptr);
     ok &= report("w8 lossless: dsa_attend kv_b == BF16 bits", same(oa, ob, size_t(M) * H * HD));
   }
   return ok;
@@ -206,7 +226,7 @@ bool stacked() {
   cat.insert(cat.end(), wb.begin(), wb.end());
   std::vector<int8_t> hq(cat.size());
   std::vector<float> hs(A + B);
-  g::w8_pack_host(cat.data(), A + B, K, hq.data(), hs.data());
+  g::w8_pack_host(cat.data(), A + B, K, hq.data(), hs.data(), "stacked");
   auto* q = alloc<int8_t>(cat.size());
   auto* sc = alloc<float>(A + B);
   g::w8_pack(dev(wa), A, K, q, sc, nullptr);
@@ -219,9 +239,65 @@ bool stacked() {
                     std::memcmp(ds.data(), hs.data(), ds.size() * 4) == 0);
 }
 
+// Both packs and the embedding against tests/glm53/w8_pack.py's, bit for bit.
+bool reference(const std::string& dir) {
+  const G53 f = read_g53(dir + "/w8_embed.g53");
+  const G53Array &e = f.at("embed"), &q = f.at("q"), &s = f.at("scale"), &want = f.at("streams");
+  const int V = int(e.dims[0]), D = int(e.dims[1]), M = int(f.at("tokens").count());
+  std::vector<uint16_t> w(e.count());
+  std::memcpy(w.data(), e.raw.data(), e.raw.size());
+  std::vector<int8_t> hq(w.size());
+  std::vector<float> hs(V);
+  g::w8_pack_host(w.data(), V, D, hq.data(), hs.data(), "embed");
+  const g::W8 d = pack(w, V, D);
+  auto* out = filled<gpu::bf16>(want.count(), kW8Fill);
+  g::embed_streams(upload(f.at("tokens").i32()), M, d, D, out, nullptr);
+  if (const char* err = sync_error()) { std::printf("CUDA error: %s\n", err); return false; }
+  const auto dq = download(d.q, w.size());
+  const auto ds = download(d.s, V);
+  const auto got = download(out, want.count());
+  auto equal = [](const auto& a, const G53Array& b) {
+    return a.size() * sizeof(a[0]) == b.raw.size() && std::memcmp(a.data(), b.raw.data(), b.raw.size()) == 0;
+  };
+  return report("w8 reference: host pack", equal(hq, q) && equal(hs, s)) &
+         report("w8 reference: device pack", equal(dq, q) && equal(ds, s)) &
+         report("w8 reference: embed", equal(got, want));
+}
+
+// One bad element among finite ones, not its row's largest finite magnitude: both packs refuse the matrix and name it.
+bool nonfinite() {
+  std::mt19937 rng(56);
+  constexpr int N = 4, K = 600;
+  bool ok = true;
+  for (const auto& [what, bits] : {std::pair{"NaN", 0x7fc1}, {"-NaN", 0xffc0}, {"signalling NaN", 0x7f81},
+                                   {"+Inf", 0x7f80}, {"-Inf", 0xff80}}) {
+    auto w = randbf(size_t(N) * K, 1.f, rng);
+    w[size_t(2) * K + 1] = bf(1e30f);
+    w[size_t(2) * K + 577] = uint16_t(bits);
+    auto refused = [](auto&& pack_it) {
+      try {
+        pack_it();
+      } catch (const std::runtime_error& e) {
+        return std::string(e.what()).find("some.matrix row 2 ") != std::string::npos;
+      }
+      return false;
+    };
+    std::vector<int8_t> q(w.size());
+    std::vector<float> s(N);
+    ok &= report((std::string("w8 host pack refuses ") + what).c_str(),
+                 refused([&] { g::w8_pack_host(w.data(), N, K, q.data(), s.data(), "some.matrix"); }));
+    const g::W8 d = pack(w, N, K);
+    if (const char* e = sync_error()) { std::printf("CUDA error: %s\n", e); return false; }
+    ok &= report((std::string("w8 device pack refuses ") + what).c_str(),
+                 refused([&] { g::w8_refuse_nonfinite(download(d.s, N).data(), N, "some.matrix"); }));
+  }
+  return ok;
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  if (argc < 2) { std::fprintf(stderr, "usage: %s FIXTURE_DIR\n", argv[0]); return 2; }
   constexpr int N = 9, K = 1000;  // K not a multiple of 8 or of the block: the pack takes any K
   std::vector<uint16_t> w(size_t(N) * K);
   std::mt19937 rng(53);
@@ -238,7 +314,7 @@ int main() {
 
   std::vector<int8_t> hq(w.size());
   std::vector<float> hs(N);
-  g::w8_pack_host(w.data(), N, K, hq.data(), hs.data());
+  g::w8_pack_host(w.data(), N, K, hq.data(), hs.data(), "rows");
 
   auto* dw = upload(w);
   auto* dq = alloc<int8_t>(w.size());
@@ -276,6 +352,8 @@ int main() {
   ok &= report("w8 negative peak row: q = -127", q[size_t(5) * K] == -127 && s[5] == float(1.0 / 127.0));
   ok &= report("w8 tiny row keeps a nonzero scale", s[6] > 0.f && std::isfinite(s[6]));
   ok &= stacked();
+  ok &= reference(argv[1]);
+  ok &= nonfinite();
   ok &= lossless_kernels();
   ok &= linear_random();
   std::printf("%s\n", ok ? "ok" : "FAIL");
