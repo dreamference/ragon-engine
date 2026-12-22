@@ -83,7 +83,7 @@ enum class CacheLoss {
 struct CacheBreak {
   CacheLoss loss = CacheLoss::kNone;
   int previous = 0;    // the previous prompt's tokens
-  int read_again = 0;  // of those, the ones this request computes again
+  int read_again = 0;  // of those, the ones this request computes again though a saved state could have covered them
   int differs_at = 0;  // the first token that differs; `previous` when none does
   int turn = 0;        // the rendered turn it is in (0: the first), and where that turn starts in the new prompt
   int turn_start = 0;
@@ -97,14 +97,18 @@ class CacheBreaks {
   static constexpr int kMinTokens = 2000;
   static constexpr double kMinShare = 0.05;
   static constexpr double kQuietSeconds = 60;
-  // The prompts kept, in tokens of 4 bytes: 16 MB, 20 conversations of 200K. The one used longest ago goes first, and
-  // its next request is then taken for its first.
-  static constexpr size_t kMaxTokens = size_t{4} << 20;
+  // What is kept, in bytes of storage: 16 MiB, 20 conversations of 200K tokens. The one used longest ago goes first,
+  // and its next request is then taken for its first. The client chooses its identifiers and how many it uses, so
+  // their storage counts too, and an entry costs kEntryBytes beside its strings and tokens (the map's node, the
+  // allocator's headers). The count bounds the search for the oldest, which runs on the engine thread.
+  static constexpr size_t kMaxBytes = size_t{16} << 20;
+  static constexpr size_t kMaxConversations = 1024;
+  static constexpr size_t kEntryBytes = 256;
 
   // `align`: a prompt's saved state sits at the last multiple of it, so the tokens past that are always read again.
   // `turn_end`: the token that ends a rendered turn.
-  CacheBreaks(int align, int turn_end, size_t max_tokens = kMaxTokens)
-      : align_(align), turn_end_(turn_end), max_tokens_(max_tokens) {}
+  CacheBreaks(int align, int turn_end, size_t max_bytes = kMaxBytes)
+      : align_(align), turn_end_(turn_end), max_bytes_(max_bytes) {}
 
   // The conversation's previous prompt, null for its first request.
   const std::vector<int>* previous(const std::string& key) const {
@@ -117,16 +121,18 @@ class CacheBreaks {
   // A prompt was read to its end: what the conversation's next one is compared with. (Not at admission: a request
   // cancelled in its prefill leaves no state at its end to lose.)
   void read(const std::string& key, const std::string& window, const std::vector<int>& prompt) {
-    Seen& s = seen_[key];
-    held_ += prompt.size();
-    held_ -= s.prompt.size();
-    s.prompt = prompt;
+    const auto it = seen_.try_emplace(key).first;
+    Seen& s = it->second;
+    s.prompt = std::vector<int>(prompt);  // new storage: assigned into the old, a compacted prompt would keep the long one's
     s.window = window;
     s.used = ++clock_;
-    while (held_ > max_tokens_ && seen_.size() > 1) {
+    held_ -= s.bytes;
+    s.bytes = kEntryBytes + it->first.capacity() + s.window.capacity() + s.prompt.capacity() * sizeof(int);
+    held_ += s.bytes;
+    while (held_ > max_bytes_ || seen_.size() > kMaxConversations) {
       const auto old = std::min_element(seen_.begin(), seen_.end(),
                                         [](const auto& a, const auto& b) { return a.second.used < b.second.used; });
-      held_ -= old->second.prompt.size();
+      held_ -= old->second.bytes;
       seen_.erase(old);
     }
   }
@@ -139,13 +145,16 @@ class CacheBreaks {
     const auto it = seen_.find(key);
     if (it == seen_.end()) return b;
     Seen& s = it->second;
-    const int end = saved(s.prompt);
+    // As far as this request could have resumed: at the previous prompt's saved state, and before its own last token,
+    // which is always computed. A prompt shorter than the previous one reads no more than its own tokens again.
+    const int end = std::min(saved(s.prompt), (static_cast<int>(prompt.size()) - 1) / align_ * align_);
     b.previous = static_cast<int>(s.prompt.size());
     b.read_again = std::max(0, end - reused);
     if (!large(b.read_again, b.previous)) return b;
-    b.differs_at = static_cast<int>(std::mismatch(s.prompt.begin(), s.prompt.end(), prompt.begin(), prompt.end()).first -
-                                    s.prompt.begin());
-    for (int i = 0; i < b.differs_at; ++i)
+    const int same = static_cast<int>(std::mismatch(s.prompt.begin(), s.prompt.end(), prompt.begin(), prompt.end()).first -
+                                      s.prompt.begin());
+    b.differs_at = same == static_cast<int>(prompt.size()) ? b.previous : same;  // a prompt cut short differs nowhere
+    for (int i = 0; i < same; ++i)
       if (prompt[i] == turn_end_) {
         ++b.turn;
         b.turn_start = i + 1;
@@ -153,7 +162,7 @@ class CacheBreaks {
     // With the state gone, a change counts only when it alone would have cost a line: a last turn rendered again
     // differs in a token or two at the end.
     if (window != s.window) b.loss = CacheLoss::kCompacted;
-    else if (b.differs_at < end && (resident || large(end - b.differs_at, b.previous))) b.loss = CacheLoss::kPromptChanged;
+    else if (same < end && (resident || large(end - same, b.previous))) b.loss = CacheLoss::kPromptChanged;
     else b.loss = resident ? CacheLoss::kNotResumed : CacheLoss::kEvicted;
     b.log = b.loss == CacheLoss::kCompacted || !s.warned || now_s - s.warned_s >= kQuietSeconds;
     if (b.loss == CacheLoss::kCompacted) return b;
@@ -172,6 +181,7 @@ class CacheBreaks {
   struct Seen {
     std::vector<int> prompt;
     std::string window;
+    size_t bytes = 0;  // of storage, as held_ counts it
     long used = 0;
     bool warned = false;
     double warned_s = 0;
@@ -180,7 +190,7 @@ class CacheBreaks {
   static bool large(int tokens, int of) { return tokens > kMinTokens || tokens > kMinShare * of; }
 
   int align_, turn_end_;
-  size_t max_tokens_, held_ = 0;
+  size_t max_bytes_, held_ = 0;
   long clock_ = 0;
   std::unordered_map<std::string, Seen> seen_;
 };

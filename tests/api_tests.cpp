@@ -601,20 +601,37 @@ int main() {
                                  "<|im_start|>user\n<system-reminder>\nN\n</system-reminder><|im_end|>\n" + generation);
     EXPECT(rs::parse_request(json::parse(R"({"messages":[{"role":"user","content":"go"},{"role":"tool","content":"A"},
       {"role":"system","content":"N"}]})"), true).last_item == rs::LastItem::kOther);
-    json tail = json::parse(R"({"input":[]})");
-    for (const char* i : {go, call_a, out_a, notice}) tail["input"].push_back(json::parse(i));
-    EXPECT(rs::parse_responses_request(tail).last_item == rs::LastItem::kToolResult);
 
-    // serve/cache_break.hpp reads the conversation from the request, and an appended notice is no lost cache.
-    tail["client_metadata"]["x-codex-turn-metadata"] = R"({"thread_id":"th","window_id":"th:0","request_kind":"turn"})";
-    const rs::Conversation c = rs::parse_responses_request(tail).conversation;
-    EXPECT(c.id == "th" && c.window == "th:0" && c.turn());
+    // serve/cache_break.hpp: an appended notice leaves the saved state usable, one moved to the front does not. The
+    // tokens reused are what a server that holds the first prompt would resume, read from the two prompts. One token a
+    // byte makes the generation prompt 41 tokens, so states sit at multiples of 64 here to fall before it.
     auto bytes = [](const std::string& t) { return std::vector<int>(t.begin(), t.end()); };
-    rs::CacheBreaks breaks(32, -1);
-    breaks.read("th", "", bytes(prompt({rules, go}) + generation));
-    const std::vector<int>& before = *breaks.previous("th");
-    const std::vector<int> after = bytes(noticed + generation);
-    EXPECT(breaks.check("th", "", after, breaks.saved(before), true, 0).loss == rs::CacheLoss::kNone);
+    auto loss = [&](const std::string& first, const std::string& next) {
+      rs::CacheBreaks breaks(64, -1);
+      breaks.read("th", "", bytes(first));
+      const std::vector<int> before = *breaks.previous("th"), after = bytes(next);
+      const int same = static_cast<int>(std::mismatch(before.begin(), before.end(), after.begin(), after.end()).first - before.begin());
+      return breaks.check("th", "", after, same >= breaks.saved(before) ? breaks.saved(before) : 0, true, 0).loss;
+    };
+    EXPECT(loss(prompt({rules, go}) + generation, noticed + generation) == rs::CacheLoss::kNone);
+    EXPECT(loss(prompt({rules, go}) + generation, prompt({rules, notice, go}) + generation) == rs::CacheLoss::kPromptChanged);
+
+    // Every generation route reads the conversation from client_metadata; one without it names none.
+    for (const char* kind : {"turn", "compaction"}) {
+      const json meta = {{"ragon_surface", "web"}, {"x-codex-turn-metadata", json{{"thread_id", "th"}, {"window_id", "th:1"}, {"request_kind", kind}}.dump()}};
+      auto with = [&](const char* text) {
+        json body = json::parse(text);
+        body["client_metadata"] = meta;
+        return body;
+      };
+      const char* chat = R"({"messages":[{"role":"user","content":"hi"}],"prompt_cache_key":"k"})";
+      for (const rs::Request& r : {rs::parse_responses_request(with(R"({"input":"hi"})")), rs::parse_request(with(chat), true),
+                                   rs::parse_request(with(R"({"prompt":"hi"})"), false)}) {
+        const rs::Conversation& c = r.conversation;
+        EXPECT(c.id == "th" && c.window == "th:1" && c.kind == kind && c.surface == "web" && c.turn() == (std::string(kind) == "turn"));
+      }
+      EXPECT(rs::parse_request(json::parse(chat), true).conversation.id.empty());
+    }
   }
   {
     // M4 §1: prompt_cache_key (Codex's thread id) becomes the request's session key, the hint the session

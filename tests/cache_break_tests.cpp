@@ -1,10 +1,34 @@
 // The log line for a lost prompt cache (serve/cache_break.hpp): which requests get one, with which reason and position,
 // and that no text of a prompt reaches it; host only.
+#include <algorithm>
+#include <cstddef>
 #include <cstdio>
+#include <cstdlib>
+#include <new>
 #include <string>
 #include <vector>
 
 #include "serve/cache_break.hpp"
+
+namespace {
+size_t live_bytes = 0;  // allocated and not freed, in this process
+constexpr size_t kHeader = alignof(std::max_align_t);  // holds the block's size in front of it
+}  // namespace
+
+void* operator new(size_t n) {
+  void* p = std::malloc(n + kHeader);
+  if (!p) throw std::bad_alloc();
+  *static_cast<size_t*>(p) = n;
+  live_bytes += n;
+  return static_cast<char*>(p) + kHeader;
+}
+void operator delete(void* p) noexcept {
+  if (!p) return;
+  void* block = static_cast<char*>(p) - kHeader;
+  live_bytes -= *static_cast<size_t*>(block);
+  std::free(block);
+}
+void operator delete(void* p, size_t) noexcept { operator delete(p); }
 
 namespace {
 
@@ -179,15 +203,90 @@ void one_warning_a_minute() {
   expect(cache_break_line(later, {}, "user").find(" unlogged=2") != std::string::npos, "in its line");
 }
 
+void a_short_prompt_reads_only_itself_again() {
+  // 1,024 tokens before, 32 now: 32 are computed, whatever is lost of the 1,024.
+  CacheBreaks b(kAlign, kEnd);
+  b.read("k", "w:0", std::vector<int>(1024, 7));
+  for (const bool resident : {true, false}) {
+    const CacheBreak c = b.check("k", "w:0", std::vector<int>(32, 8), 0, resident, 0);
+    expect(c.loss == CacheLoss::kNone && c.read_again == 0, "a replacement of 32 tokens");
+  }
+  expect(b.check("k", "w:0", std::vector<int>(64, 7), 0, true, 0).loss == CacheLoss::kNone, "a retry cut to 64 tokens");
+  expect(b.check("k", "w:1", std::vector<int>(48, 8), 0, true, 0).loss == CacheLoss::kNone, "a small prompt after a compaction");
+
+  // A larger one counts its own tokens up to the last state it could resume at: 500 of 10,000 is no line, 2,048 is.
+  CacheBreaks c(kAlign, kEnd);
+  c.read("k", "w:0", std::vector<int>(10000, 7));
+  expect(c.check("k", "w:1", std::vector<int>(500, 8), 0, true, 0).loss == CacheLoss::kNone, "500 tokens after a compaction, 5 %");
+  const CacheBreak compacted = c.check("k", "w:1", std::vector<int>(2060, 8), 0, true, 0);
+  expect(compacted.loss == CacheLoss::kCompacted && compacted.read_again == 2048, "2,060 tokens after a compaction");
+  const CacheBreak changed = c.check("k", "w:0", std::vector<int>(2060, 8), 1024, true, 0);
+  expect(changed.loss == CacheLoss::kPromptChanged && changed.read_again == 1024, "what it resumed is not read again");
+  // The same prompt again: its last token is computed, so it cannot resume at its own end.
+  CacheBreaks d(kAlign, kEnd);
+  d.read("k", "", std::vector<int>(64, 7));
+  expect(d.check("k", "", std::vector<int>(64, 7), 32, true, 0).loss == CacheLoss::kNone, "an exact retry");
+
+  // Cut short with nothing different: no change of the prompt, and no position.
+  const CacheBreak gone = c.check("k", "w:0", std::vector<int>(5000, 7), 0, false, 100);
+  expect(gone.loss == CacheLoss::kEvicted && gone.read_again == 4992, "a prompt cut short, evicted");
+  expect(cache_break_line(gone, {}, "user").find("differs_at") == std::string::npos, "it differs nowhere");
+}
+
 void memory_is_bounded() {
-  CacheBreaks b(kAlign, kEnd, 1000);
+  constexpr size_t kEntry = CacheBreaks::kEntryBytes, kToken = sizeof(int);
+  CacheBreaks b(kAlign, kEnd, 1000 * kToken + 3 * kEntry);
   b.read("a", "", std::vector<int>(400, 1));
   b.read("b", "", std::vector<int>(400, 1));
   b.read("a", "", std::vector<int>(500, 1));
   b.read("c", "", std::vector<int>(400, 1));
   expect(b.previous("a") && !b.previous("b") && b.previous("c"), "the conversation used longest ago goes first");
-  b.read("d", "", std::vector<int>(5000, 1));
-  expect(!b.previous("a") && !b.previous("c") && b.previous("d"), "the one in use stays");
+}
+
+// The storage itself, counted by the allocator (operator new above), against the 16 MB of the default.
+void storage_is_bounded() {
+  constexpr size_t kLimit = size_t{16} << 20;
+  size_t most = 0;
+  auto run = [&](const char* what, auto&& fill) {
+    const size_t before = live_bytes;
+    CacheBreaks b(kAlign, kEnd);
+    most = 0;
+    fill(b, [&] { most = std::max(most, live_bytes - before); });
+    if (most > kLimit) std::printf("%s: %zu bytes held\n", what, most);
+    expect(most <= kLimit, what);
+  };
+  const std::vector<int> grown(200000, 1), shrunk(100, 1);
+  run("conversations that grew and were compacted", [&](CacheBreaks& b, auto&& look) {
+    for (int i = 0; i < 100; ++i) {
+      const std::string key = "thread-" + std::to_string(i);
+      b.read(key, "w:0", grown);
+      b.read(key, "w:1", shrunk);
+      look();
+    }
+    expect(b.previous("thread-0") && b.previous("thread-99"), "all hundred small prompts are kept");
+  });
+  run("long thread names", [&](CacheBreaks& b, auto&& look) {
+    for (int i = 0; i < 100; ++i) {
+      b.read(std::string(1 << 20, 'k') + std::to_string(i), "", shrunk);
+      look();
+    }
+  });
+  run("long window names", [&](CacheBreaks& b, auto&& look) {
+    for (int i = 0; i < 100; ++i) {
+      b.read(std::to_string(i), std::string(1 << 20, 'w'), shrunk);
+      b.read(std::to_string(i), "w", shrunk);
+      look();
+    }
+  });
+  run("one name past the whole limit", [&](CacheBreaks& b, auto&& look) {
+    b.read(std::string(kLimit + 1, 'k'), "", shrunk);
+    look();
+  });
+  run("very many conversations", [&](CacheBreaks& b, auto&& look) {
+    for (int i = 0; i < 200000; ++i) b.read(std::to_string(i), "", {1});
+    look();
+    expect(!b.previous("0") && b.previous("199999") && b.previous("199500"), "the newest are kept");
+  });
 }
 
 void what_the_client_says() {
@@ -218,7 +317,9 @@ int main() {
   compaction_is_no_warning();
   thresholds();
   one_warning_a_minute();
+  a_short_prompt_reads_only_itself_again();
   memory_is_bounded();
+  storage_is_bounded();
   what_the_client_says();
   if (failures) return 1;
   std::puts("cache break: ok");
