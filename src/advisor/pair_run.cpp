@@ -1,10 +1,13 @@
 #include "advisor/pair_run.hpp"
 
 #include <openssl/evp.h>
+#include <sys/file.h>
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -150,6 +153,18 @@ StageCheckpoint stage_checkpoint(const std::string& dir, int stage, const fs::pa
 
 nlohmann::ordered_json checkpoint_identity(const std::string& dir) {
   return stage_checkpoint(dir, -1).identity;
+}
+
+std::shared_ptr<std::FILE> open_answers(const std::string& path) {
+  const std::shared_ptr<std::FILE> f(std::fopen(path.c_str(), "a"), [](std::FILE* p) {
+    if (p) std::fclose(p);
+  });
+  if (!f) throw std::runtime_error("cannot write " + path);
+  if (flock(fileno(f.get()), LOCK_EX | LOCK_NB) != 0) {
+    if (errno == EWOULDBLOCK) throw RunMismatch(path + " is being written by another run");
+    throw std::runtime_error("cannot lock " + path + ": " + std::strerror(errno));
+  }
+  return f;
 }
 
 AnsweredMap read_answered(std::istream& in, const nlohmann::ordered_json& run) {
