@@ -66,3 +66,40 @@ def test_greedy_chat(tiny_server):
     assert choice["message"]["content"] == "OK"
     assert choice["finish_reason"] == "stop"
     assert result["usage"]["prompt_tokens"] > 0
+
+
+def test_responses_stream(tiny_server):
+    body = {
+        "model": tiny_server.model,
+        "instructions": "Reply briefly.",
+        "input": [{"type": "message", "role": "user",
+                   "content": [{"type": "input_text", "text": "Reply."}]}],
+        "tools": [], "tool_choice": "auto", "parallel_tool_calls": True,
+        "reasoning": {"effort": "none"}, "store": False, "stream": True,
+        "temperature": 0, "max_output_tokens": 8,
+    }
+    status, events = tiny_server.stream("/v1/responses", body)
+    assert status == 200, events
+    names = [e["event"] for e in events]
+    payloads = [e["data"] for e in events]
+    assert names == [p["type"] for p in payloads]
+    assert [p["sequence_number"] for p in payloads] == list(range(len(events)))
+    assert names[0] == "response.created" and names[-1] == "response.completed"
+    created = payloads[0]["response"]
+    completed = payloads[-1]["response"]
+    assert created["id"] and completed["id"] == created["id"]
+    assert completed["model"] == tiny_server.model and completed["status"] == "completed"
+
+    added = names.index("response.output_item.added")
+    assert all(name == "response.in_progress" for name in names[1:added])
+    assert names[-2] == "response.output_item.done"
+    deltas = payloads[added + 1:-2]
+    assert all(p["type"] == "response.output_text.delta" for p in deltas)
+    assert "".join(p["delta"] for p in deltas) == "OK"
+    item = payloads[added]["item"]
+    assert item["type"] == "message" and item["role"] == "assistant"
+    assert all(p["item_id"] == item["id"] and p["output_index"] == 0 for p in deltas)
+    done = payloads[-2]["item"]
+    assert completed["output"] == [done] and done["id"] == item["id"]
+    part, = done["content"]
+    assert part["type"] == "output_text" and part["text"] == "OK"
