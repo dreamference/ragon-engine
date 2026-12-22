@@ -4,6 +4,7 @@
 /tests/server/tiny_structured.py @dreamference/engine
 /tests/server/tiny_context_limit.py @dreamference/engine
 /tests/server/tiny_sessions.py @dreamference/engine
+/tests/server/tiny_memory_gate.py @dreamference/engine
 /.github/apps/CODEOWNERS                @dreamference/engine
 /cmake/advisor.cmake                    @dreamference/engine
 /scripts/advisor_pair_launch.py         @dreamference/engine
