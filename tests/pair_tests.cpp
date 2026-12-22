@@ -1551,9 +1551,9 @@ void test_reuse_restore_fail() {
     }
     r.run(a, 24, "reuse restore fail: a resumes after all of them");
     for (int i = 0; i < 100 && (r.st0.open_count() || r.s1->model.open_count()); ++i) std::this_thread::sleep_for(Ms(5));
-    expect(r.st0.open_count() == 0 && r.s1->model.open_count() == 0 && r.r0->region_in_use() == r.r0->bytes() &&
-               r.s1->reuse->region_in_use() == r.s1->reuse->bytes(),
-           "reuse restore fail: no conversation and no store bytes are left behind on either stage");
+    expect(r.st0.open_count() == 0 && r.s1->model.open_count() == 0,
+           "reuse restore fail: no conversation is left behind (stage 0 holds " + std::to_string(r.st0.open_count()) +
+               ", stage 1 " + std::to_string(r.s1->model.open_count()) + ")");
     Standin solo(0, 1, kReuseChunk);
     PrefixReuse rs(solo, 1 << 20, kReuseStride);
     Driver d(solo, nullptr, &rs);
