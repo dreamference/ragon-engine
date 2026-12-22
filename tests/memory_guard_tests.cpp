@@ -1,5 +1,6 @@
 // The GLM-5.3 stages' memory guard (src/advisor/memory_guard.hpp) on a fake /proc/meminfo: the load refusal, the
-// watchdog's reading and its exit code. Darwin sysctl readings are synthetic too. Host only, no GPU.
+// watchdog's reading and its exit code. The Mac's
+// counters are recorded or synthetic, and the Metal server's request guard is judged by the same ones. Host only, no GPU.
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -7,13 +8,13 @@
 #include <fstream>
 #include <mutex>
 #include <string>
-#include <string_view>
 #include <thread>
 
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include "advisor/memory_guard.hpp"
+#include "serve/host_memory.hpp"
 
 using namespace ragon::advisor;
 using namespace std::chrono_literals;
@@ -59,22 +60,17 @@ void test_refuse_load() {
 
 constexpr uint64_t gib = uint64_t{1} << 30;
 
+// A Mac with `available` bytes to hand out, half of them free and half file-backed, and the rest anonymous.
 struct MacSample {
-  int percent = 100;
-  uint64_t bytes = 64 * gib;
+  uint64_t available = 64 * gib;
   int pressure = 1;
-  std::string missing{};
+  uint64_t page = 16384;
 
-  long available_mb() const {
-    return mac_stage_available_mb([&](std::string_view key, auto& value) {
-      if (key == missing) return false;
-      if (key == "kern.memorystatus_level") value = percent;
-      else if (key == "hw.memsize") value = bytes;
-      else if (key == "kern.memorystatus_vm_pressure_level") value = pressure;
-      else return false;
-      return true;
-    });
+  ragon::MacMemory counters() const {
+    const uint64_t pages = available / 16384, file = pages / 2;
+    return {page, pages - file, 0, file, 0, (64 * gib - available) / 16384};
   }
+  long available_mb() const { return mac_stage_available_mb(pressure, counters()); }
 };
 
 void test_darwin_switch() {
@@ -101,29 +97,79 @@ void test_darwin_load() {
   MacSample sample;
   auto policy = darwin_stage_memory("1", [&] { return sample.available_mb(); });
   expect(policy.refuse_stage_load(48 * gib).empty(), "48 GiB wired with exactly 16 GiB left loads");
-  sample.bytes = 96 * gib;  // Isolate the ceiling from the reserve.
+  sample.available = 96 * gib;  // Isolate the ceiling from the reserve.
   expect(!policy.refuse_stage_load(48 * gib + 1).empty(), "one byte over the wired ceiling defers");
-  sample.bytes = 64 * gib;
-  sample.percent = 75;
-  expect(policy.refuse_stage_load(32 * gib).empty(), "available percentage leaves exactly 16 GiB");
+  sample.available = 48 * gib;
+  expect(policy.refuse_stage_load(32 * gib).empty(), "the counters leave exactly 16 GiB");
   expect(!policy.refuse_stage_load(32 * gib + 1).empty(), "one byte into reserved headroom defers");
   for (int pressure : {2, 4, 0, 3}) {
     sample.pressure = pressure;
     expect(!policy.refuse_stage_load(0).empty(), "non-normal pressure defers despite ample memory");
   }
   sample.pressure = 1;
-  for (auto key : {"hw.memsize", "kern.memorystatus_level", "kern.memorystatus_vm_pressure_level"}) {
-    sample.missing = key;
-    expect(!policy.refuse_stage_load(0).empty(), std::string("failed read defers: ") + key);
+  sample.page = 0;
+  expect(!policy.refuse_stage_load(0).empty(), "failed counters defer");
+  sample.page = 16384;
+  sample.available = 0;
+  expect(!policy.refuse_stage_load(0).empty(), "exhausted memory defers");
+}
+
+// Pages of 16 KiB from the MiB vm_stat's lines were recorded in; `spec` is counted in free and in external.
+ragon::MacMemory mib(uint64_t free, uint64_t spec, uint64_t external, uint64_t internal, uint64_t purgeable = 0) {
+  return {16384, (free + spec) * 64, spec * 64, external * 64, purgeable * 64, internal * 64};
+}
+
+void test_mac_counters() {
+  using ragon::mac_available_mb;
+  expect(mac_available_mb(mib(100, 0, 50, 900)) == 150, "free and file-backed pages are available, anonymous ones not");
+  expect(mac_available_mb(mib(100, 30, 50, 900)) == 150, "speculative pages, in both counters, count once");
+  expect(mac_available_mb(mib(100, 0, 50, 900, 20)) == 170, "purgeable pages are available");
+  expect(mac_available_mb({}) == -1, "a failed read is unreadable");
+}
+
+// Recorded on a 64 GB M5 Pro (MiB): free, speculative, active, inactive, and the kernel's percentage. The second row is
+// the same Mac with 20,500 MiB of ordinary memory taken by another program.
+struct Recorded { uint64_t free, spec, active, inactive; long level_mb; };
+constexpr Recorded kIdle{22679, 6, 18792, 18814, 60293}, kBallast{2164, 6, 34161, 23950, 59637};
+
+void test_other_programs_memory() {
+  // How much of active and inactive was file-backed was not recorded; the ballast's memory is not, so any split of the
+  // idle row holds for both.
+  const uint64_t queued = kIdle.active + kIdle.inactive;
+  for (uint64_t file : {uint64_t{6}, queued / 2, queued}) {
+    const auto counters = [&](const Recorded& r) { return mib(r.free, r.spec, file, r.active + r.inactive + r.spec - file); };
+    const auto idle = counters(kIdle), ballast = counters(kBallast);
+    const std::string split = " (" + std::to_string(file) + " MiB file-backed)";
+    expect(ragon::mac_available_mb(idle) - ragon::mac_available_mb(ballast) == 20515,
+           "20,500 MiB taken by another program lowers the stage's reading by as much" + split);
+    const long before = ragon::mac_request_mb(idle, idle, kIdle.level_mb);
+    const long after = ragon::mac_request_mb(ballast, idle, kBallast.level_mb);
+    expect(before >= 60280 && before <= kIdle.level_mb, "the server's idle reading stays the start's" + split);
+    expect(before - after >= 20490 && before - after <= 20530, "and falls by as much" + split);
   }
-  sample.missing.clear();
-  for (int percent : {-1, 0, 101}) {
-    sample.percent = percent;
-    expect(!policy.refuse_stage_load(0).empty(), "invalid or exhausted availability defers");
-  }
-  sample.percent = 100;
-  sample.bytes = 0;
-  expect(!policy.refuse_stage_load(0).empty(), "unknown installed capacity defers");
+  // Stage 0 plans 28,383 MiB: with its 16 GiB it fits the idle Mac and not the one that is already in use.
+  auto now = mib(kIdle.free, kIdle.spec, queued, kIdle.spec);
+  const auto policy = darwin_stage_memory("1", [&] { return mac_stage_available_mb(1, now); });
+  expect(policy.refuse_stage_load(uint64_t{28383} << 20).empty(), "stage 0 loads on the idle Mac");
+  now = mib(kBallast.free, kBallast.spec, queued, kBallast.active + kBallast.inactive + kBallast.spec - queued);
+  expect(!policy.refuse_stage_load(uint64_t{28383} << 20).empty(), "stage 0 defers beside the other program");
+}
+
+// Two 131,072-token sessions on a 64 GB Mac with nothing else running, the lowest sample recorded (MiB): 1,217 free,
+// 14,862 file-backed, 27 purgeable, the kernel's percentage at 20,316.
+void test_request_guard() {
+  using ragon::serve::refuse_request;
+  const long level = 20316, reserve = ragon::serve::metal_admit_reserve_mb(64 * gib);
+  const auto ready = mib(1217, 0, 14862, 4237, 27);
+  expect(ragon::mac_available_mb(ready) == 16106 && reserve == 16384, "its counters alone are under the reserve");
+  expect(refuse_request(ragon::mac_request_mb(ready, ready, level), reserve).empty(), "the server takes its own requests");
+  // Another program takes `n` MiB: out of file-backed memory, the level unmoved.
+  const auto taken = [&](uint64_t n) { return ragon::mac_request_mb(mib(1217, 0, 14862 - n, 4237 + n, 27), ready, level); };
+  expect(taken(3932) == 16384 && refuse_request(taken(3932), reserve).empty(), "exactly the reserve left: served");
+  expect(refuse_request(taken(3933), reserve).find("host memory low: 16383 MB") == 0, "one MiB more: refused");
+  expect(ragon::mac_request_mb(mib(9000, 0, 14862, 237, 27), ready, 23592) == 23592, "never above the kernel's figure");
+  expect(ragon::mac_request_mb({}, ready, level) == level && ragon::mac_request_mb(ready, {}, level) == level,
+         "failed counters leave the kernel's figure");
 }
 
 // Admit at full capacity, then return exactly 16 GiB once while loading. The next
@@ -140,7 +186,7 @@ int darwin_stage_status(const MacSample& serving) {
       ++reads;
       sampled.notify_all();
       if (reads == 1) return MacSample{}.available_mb();
-      if (reads == 2) return MacSample{25}.available_mb();
+      if (reads == 2) return MacSample{16 * gib}.available_mb();
       return serving.available_mb();
     });
     if (!policy.refuse_stage_load(48 * gib).empty()) std::_Exit(2);
@@ -155,13 +201,13 @@ int darwin_stage_status(const MacSample& serving) {
 }
 
 void test_darwin_watchdog() {
-  expect(darwin_stage_status(MacSample{25}) == 0, "serving continues at exactly 16 GiB");
-  expect(darwin_stage_status(MacSample{25, 64 * gib - 1}) == kLowMemoryExit,
-         "one byte below runtime headroom defers");
-  expect(darwin_stage_status(MacSample{100, 64 * gib, 2}) == kLowMemoryExit,
+  expect(darwin_stage_status(MacSample{16 * gib}) == 0, "serving continues at exactly 16 GiB");
+  expect(darwin_stage_status(MacSample{16 * gib - 16384}) == kLowMemoryExit,
+         "one page below runtime headroom defers");
+  expect(darwin_stage_status(MacSample{64 * gib, 2}) == kLowMemoryExit,
          "new warning pressure during serving defers");
-  expect(darwin_stage_status(MacSample{100, 64 * gib, 1, "kern.memorystatus_level"}) == kLowMemoryExit,
-         "loss of the level after load defers");
+  expect(darwin_stage_status(MacSample{64 * gib, 1, 0}) == kLowMemoryExit,
+         "loss of the counters after load defers");
 }
 
 void test_watchdog_reads() {
@@ -234,6 +280,9 @@ int main() {
   test_refuse_load();
   test_darwin_switch();
   test_darwin_load();
+  test_mac_counters();
+  test_other_programs_memory();
+  test_request_guard();
   test_darwin_watchdog();
   test_watchdog_reads();
   test_watchdog_skips_unreadable();
