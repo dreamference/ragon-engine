@@ -42,3 +42,11 @@
 /tests/metal_compare.hpp                      @dreamference/engine
 /tests/metal_compare_tests.cpp                @dreamference/engine
 /tests/metal_gpu_support_tests.cpp            @dreamference/engine
+/src/backend/metal/flash_next.hpp             @dreamference/engine
+/src/backend/metal/flash_next.mm              @dreamference/engine
+/src/backend/metal/ngram_rows.hpp             @dreamference/engine
+/tests/flash_next/                            @dreamference/engine
+/tests/flash_next_ref.hpp                     @dreamference/engine
+/tests/flash_next_tests.cpp                   @dreamference/engine
+/tests/metal_flash_next_tests.mm              @dreamference/engine
+/tests/tools/flash_next/                      @dreamference/engine
