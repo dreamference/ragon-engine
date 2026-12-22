@@ -235,26 +235,25 @@ void check_room(const Nvfp4Matrix& m, uint64_t rows, uint64_t x_bytes, uint64_t 
   need("an output", m.out, y_bytes);
 }
 
-TableWindows::TableWindows(const std::string& dir, const std::vector<StageTensor>& table, size_t windows)
-    : max_windows_(windows) {
-  if (windows < 1) fail("the n-gram table needs a window");
-  std::map<std::string, int> file_of;
-  const StageTensor* global = nullptr;
-  std::vector<const StageTensor*> w(kShards), s(kShards);
+TableShards table_shards(const std::vector<StageTensor>& table) {
+  constexpr int n = TableShards::kShards;
+  TableShards out;
+  auto &w = out.weights, &s = out.scales;
+  w.resize(n), s.resize(n);
   for (const auto& t : table) {
     if (t.name.ends_with(kGlobal)) {
-      global = &t;
+      out.global = &t;
       continue;
     }
     const bool scale = t.name.ends_with(kScale);
     const std::string of = stem(t.name, scale ? kScale : kWeight);
     const size_t at = of.rfind("shard_");
     const int i = at == std::string::npos ? -1 : std::stoi(of.substr(at + 6));
-    if (i < 0 || i >= kShards) fail("unexpected n-gram table tensor " + t.name);
+    if (i < 0 || i >= n) fail("unexpected n-gram table tensor " + t.name);
     (scale ? s : w)[size_t(i)] = &t;
   }
-  if (!global || global->dtype != "F32" || global->bytes != 4) fail("the n-gram table has no global scale");
-  for (int i = 0; i < kShards; ++i) {
+  if (!out.global || out.global->dtype != "F32" || out.global->bytes != 4) fail("the n-gram table has no global scale");
+  for (int i = 0; i < n; ++i) {
     const StageTensor *a = w[size_t(i)], *b = s[size_t(i)];
     const std::string who = "shard " + std::to_string(i) + " of the n-gram table";
     if (!a || !b) fail(who + " is missing");
@@ -262,7 +261,17 @@ TableWindows::TableWindows(const std::string& dir, const std::vector<StageTensor
         a->shape[1] % 8 || !a->shape[0] || !a->shape[1] || b->shape != std::vector<uint64_t>{a->shape[0], a->shape[1] / 8})
       fail(who + " does not have the table's shape");
   }
-  rows_ = w[0]->shape[0], width_ = size_t(w[0]->shape[1]), scale_width_ = width_ / 8;
+  out.rows = w[0]->shape[0];
+  return out;
+}
+
+TableWindows::TableWindows(const std::string& dir, const std::vector<StageTensor>& table, size_t windows)
+    : max_windows_(windows) {
+  if (windows < 1) fail("the n-gram table needs a window");
+  const TableShards shards = table_shards(table);
+  const auto &w = shards.weights, &s = shards.scales;
+  std::map<std::string, int> file_of;
+  rows_ = shards.rows, width_ = size_t(w[0]->shape[1]), scale_width_ = width_ / 8;
   // Everything is checked; from here only the system can refuse. Fds close on a throw as well.
   std::vector<std::unique_ptr<Fd>> opened;
   const auto span = [&](const StageTensor& t) {
@@ -271,9 +280,9 @@ TableWindows::TableWindows(const std::string& dir, const std::vector<StageTensor
     return Span{it->second, t.offset};
   };
   for (int i = 0; i < kShards; ++i) weights_.push_back(span(*w[size_t(i)])), scales_.push_back(span(*s[size_t(i)]));
-  const Span g = span(*global);
+  const Span g = span(*shards.global);
   opened[size_t(g.file)]->read(g.offset, 4, reinterpret_cast<uint8_t*>(&scale_));
-  if (!positive(scale_)) fail(global->name + " is not a positive number");
+  if (!positive(scale_)) fail(shards.global->name + " is not a positive number");
   for (auto& f : opened) {
     const uint64_t size = f->size();
     files_.push_back({f->release(), size});

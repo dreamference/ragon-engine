@@ -175,6 +175,40 @@ void refusals() {
   EXPECT(has(off_pins(p), "24 x 96 with 24 values, the pinned one is 640 x 2560"));
 }
 
+// The command's own last reading, with the stage still loaded, refuses as the watchdog does. The watchdog has its own
+// thread and sees enough memory throughout; the command's thread reads at admission and then at the end.
+void last_reading() {
+  Dir d;
+  write(d.path, model());
+  const auto self = std::this_thread::get_id();
+  for (const auto& [last, why] : std::vector<std::pair<long, const char*>>{
+           {16384, nullptr}, {16383, "only 16383 MiB"}, {0, "only 0 MiB"}, {-1, "unavailable memory reading"}}) {
+    int own = 0;
+    const auto r = command({"--ckpt", d.path.string(), "--stage", "0"},
+                           reading("1", [&, last = last] { return std::this_thread::get_id() == self && ++own == 2 ? last : 64000L; }));
+    EXPECT(own == 2);
+    if (why) EXPECT(r.code == kLowMemoryExit && r.out.empty() && has(r.err, why));
+    else EXPECT(r.code == 0 && json::parse(r.out).at("available_mb").at("lowest") == 16384);
+  }
+}
+
+// The projection's vectors are sized by the checkpoint: a matrix over the bound is refused before there is one.
+void wide_matrices() {
+  for (const uint64_t over : {0, 1}) {
+    Dir d;
+    const uint64_t out = mac::kProjectionValues - 32 + over;
+    auto v = model();
+    for (auto& t : v) {
+      if (t.name == kExpert + ".weight") t.shape = {out, 16}, t.data = std::string(out * 16, 'w');
+      if (t.name == kExpert + ".weight_scale") t.shape = {out, 2}, t.data = std::string(out * 2, '\x40');
+    }
+    write(d.path, v);
+    const auto r = command({"--ckpt", d.path.string(), "--stage", "0"});
+    if (over) EXPECT(r.code == 1 && r.out.empty() && has(r.err, "65505 x 32: this command projects at most 65536 values"));
+    else EXPECT(r.code == 0 && json::parse(r.out).at("projection").at("y").size() == out);
+  }
+}
+
 // Memory taken and given back while the stage loads is in the report: the lowest reading, not the last.
 std::atomic<int> reads{0};
 struct SlowRunner : HostRunner {
@@ -263,9 +297,10 @@ std::string joined(const std::vector<uint64_t>& rows) {
   return s;
 }
 
-// Runs `command` on a stage three times, judging before each start what is in memory. The table's rows are read
-// through their own windows, so they have their own share: 5 rows would not show beside 24 GiB.
-void prove(const std::string& command, const std::string& dir, int stage, const std::vector<uint64_t>& rows,
+// Runs `command` on a stage three times, judging before each start what is in memory; returns why it stopped, empty
+// after three runs. The table's rows are read through their own windows, so they have their own share: 5 rows would not
+// show beside 24 GiB. Both shares must be cold, or both warm.
+std::string prove(const std::string& command, const std::string& dir, int stage, const std::vector<uint64_t>& rows,
            const std::function<void(const json&)>& judge) {
   const auto files = mac::read_stage_files(dir, stage);
   const auto weights = pages_of(dir, files.tensors), looked_up = pages_of(dir, row_ranges(files.table, rows));
@@ -273,19 +308,20 @@ void prove(const std::string& command, const std::string& dir, int stage, const 
                            (rows.empty() ? "" : " --rows " + joined(rows));
   for (const std::string how : {"first", "warm", "cold"}) {
     if (how == "cold") evict(weights), evict(looked_up);
-    const double share = cached(weights), of_rows = looked_up.empty() ? 0 : cached(looked_up);
+    const double share = cached(weights), of_rows = looked_up.empty() ? share : cached(looked_up);
     std::printf("%s: %.2f %% of the weights and %.2f %% of the rows are in memory before the start\n", how.c_str(), share * 100, of_rows * 100);
-    const std::string why = how == "warm" ? not_warm(share) : how == "cold" ? not_cold(std::max(share, of_rows)) : "";
-    if (!why.empty()) return check(why, how);
+    const std::string why = how == "warm" ? not_warm(std::min(share, of_rows)) : how == "cold" ? not_cold(std::max(share, of_rows)) : "";
+    if (!why.empty()) return why;
     const auto start = std::chrono::steady_clock::now();
     const Run r = shell(line);
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    if (r.code != 0) return check("exit " + std::to_string(r.code), how);
+    if (r.code != 0) return how + " run: exit " + std::to_string(r.code);
     auto j = json::parse(r.out);
     judge(j);
     j["projection"].erase("y"), j.erase("rows");
     std::printf("%s: %.1f s in all; %s\n", how.c_str(), seconds, j.dump().c_str());
   }
+  return "";
 }
 
 std::string error(const std::function<void()>& f) {
@@ -303,9 +339,13 @@ void cold_and_warm(const std::string& self) {
   write(d.path, model());
   const std::string dir = d.path.string();
   EXPECT(shell("sync '" + dir + "'/*").code == 0);  // only clean pages can be dropped
+  const std::string command = "'" + self + "' --command";
   int runs = 0;
-  prove("'" + self + "' --command", dir, 0, {0, 1151}, [&](const json& j) { runs += is_small(j.at("projection")) && j.at("rows").size() == 2; });
+  EXPECT(prove(command, dir, 0, {0, 1151}, [&](const json& j) { runs += is_small(j.at("projection")) && j.at("rows").size() == 2; }).empty());
   EXPECT(runs == 3);
+  // A stage without a table is judged by its weights alone.
+  runs = 0;
+  EXPECT(prove(command, dir, 1, {}, [&](const json&) { ++runs; }).empty() && runs == 3);
   // Pages somebody holds are not dropped, and then the run is not called cold; nor is a dropped file called warm.
   const auto files = mac::read_stage_files(dir, 0);
   for (const auto& tensors : {files.tensors, row_ranges(files.table, {0, 1151})}) {
@@ -320,8 +360,48 @@ void cold_and_warm(const std::string& self) {
     evict(ranges);
     EXPECT(cached(ranges) == 0 && has(not_warm(cached(ranges)), "warm run unavailable"));
   }
+  // Warm needs both: with only the weights or only the looked-up row dropped after the first run, there is no second.
+  // The row is the table's last, behind 128 KiB in both files that no stage loads: its pages hold none of the weights.
+  auto apart = model();
+  for (const char* gap : {"model.visual.a.weight", "model.visual.b.weight"})
+    apart.insert(apart.end() - 2, {gap, "U8", {128 << 10}, std::string(128 << 10, 'v')});
+  write(d.path, apart);
+  EXPECT(shell("sync '" + dir + "'/*").code == 0);
+  const auto moved = mac::read_stage_files(dir, 0);
+  const auto weights = pages_of(dir, moved.tensors), last_row = pages_of(dir, row_ranges(moved.table, {1151}));
+  for (const bool drop_row : {true, false}) {
+    runs = 0;
+    const std::string why = prove(command, dir, 0, {1151}, [&](const json&) {
+      ++runs;
+      evict(drop_row ? last_row : weights);
+      EXPECT(cached(drop_row ? weights : last_row) == 1 && cached(drop_row ? last_row : weights) == 0);
+    });
+    EXPECT(runs == 1 && has(why, "warm run unavailable"));
+  }
   EXPECT(has(error([&] { evict({{dir + "/none", 0, 4096}}); }), "cannot open") && has(error([&] { cached({}); }), "no pages"));
   EXPECT(not_cold(0.01).empty() && !not_cold(0.011).empty() && not_warm(0.95).empty() && !not_warm(0.94).empty());
+}
+
+// The proof turns row numbers into file ranges before any stage loads, so it refuses a table without usable dimensions
+// itself, by name: run as the real proof is, in its own process, with a command that is never reached.
+void bad_tables(const std::string& self) {
+  // Every shard alike, its scales too: nothing but the missing or zero dimension is wrong.
+  for (const auto& [shape, bytes] : std::vector<std::pair<std::vector<uint64_t>, size_t>>{{{}, 1}, {{720}, 720}, {{0, 80}, 0}, {{9, 0}, 0}}) {
+    Dir d;
+    auto v = model();
+    for (auto& t : v)
+      if (t.name.starts_with(kTable + "shard_")) {
+        const bool scale = t.name.ends_with("_scale") && shape.size() == 2;
+        t.shape = scale ? std::vector<uint64_t>{shape[0], shape[1] / 8} : shape, t.data = std::string(bytes, 'w');
+      }
+    write(d.path, v);
+    const Run r = shell("'" + self + "' 'echo reached;' '" + d.path.string() + "' 0");
+    EXPECT(r.code == 1 && has(r.out, "FAIL no exception: shard 0 of the n-gram table does not have the table's shape"));
+  }
+  Dir d;
+  write(d.path, model());
+  const auto files = mac::read_stage_files(d.path, 0);
+  EXPECT(has(error([&] { row_ranges(files.table, {1152}); }), "row 1152 is past the table") && row_ranges(files.table, {1151}).size() == 2);
 }
 
 // The built command on the small checkpoint: the switch in the environment, the real device, the real memory reading.
@@ -354,21 +434,24 @@ int main(int argc, char** argv) {
       if (stage == 0)
         for (const auto& r : kPinnedRows) rows.push_back(r.row);
       int runs = 0;
-      prove(args[0], args[1], stage, rows, [&](const json& j) {
+      const std::string why = prove(args[0], args[1], stage, rows, [&](const json& j) {
         ++runs;
         if (stage == 0) check(off_pins(j.at("projection")), "all 640 values of the pinned projection"), check(off_rows(j.at("rows")), "the pinned rows");
         check(over_budget(j), "memory within what was admitted, at its peak");
       });
-      check(runs == 3 ? "" : "only " + std::to_string(runs), "three runs");
+      check(why.empty() && runs != 3 ? "only " + std::to_string(runs) : why, "three runs");
     } else if (args.size() == 1) {
       built(args[0]);
     } else {
       on_and_off();
       refusals();
+      last_reading();
+      wide_matrices();
       peak();
       budget_rules();
       pins();
       cold_and_warm(fs::absolute(argv[0]).string());
+      bad_tables(fs::absolute(argv[0]).string());
     }
   } catch (const std::exception& e) {
     check(e.what(), "no exception");
