@@ -945,7 +945,7 @@ struct Server {
   int sessions = 0, sessions_planned = 0;  // the start's session slots, and the count its Mac's tier plans
   std::string sessions_note;              // metal_sessions_note: why a default start has fewer; empty when it has all
   int ane_channels = 0;                   // the Neural Engine split's channels (0: off)
-  std::string ane_note;                   // why the start's memory turned the split off; empty otherwise
+  std::string ane_note;                   // why the start's memory or the GPU's default turned the split off; empty otherwise
 #ifdef RAGON_HAS_GRAMMAR
   // Structured output: the vocabulary as the grammar sees it and the compiler (its cache locked inside); null: off.
   const ragon::grammar::Vocab* grammar_vocab = nullptr;
@@ -1317,7 +1317,7 @@ void handle(Server& S, int fd) {
     gauge("ragon:sessions_planned", S.sessions_planned,
           "Session slots this Mac's tier plans (or --sessions); more than ragon:sessions when memory was short at start.");
     gauge("ragon:neural_engine_channels", S.ane_channels,
-          "Intermediate channels of the Neural Engine split; 0 when it is off (no room beside the sessions, or not set up).");
+          "Intermediate channels of the Neural Engine split; 0 when it is off (no room beside the sessions, off by default on this GPU, or not set up).");
     write_all(fd, head_of(200, "text/plain; version=0.0.4", long(out.size())) + out);
     return;
   }
