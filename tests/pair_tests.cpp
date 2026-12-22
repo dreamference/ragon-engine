@@ -887,6 +887,12 @@ void test_run_record() {
     expect(refused([&] { std::istringstream in(line(a, other)); read_answered(in, run); }, key),
            std::string("run record: another ") + key + " is refused");
   }
+  // A key only one of the two has (a file of a build that had another setting) is refused either way round.
+  nlohmann::ordered_json extra = run;
+  extra["linear"] = "blocked";
+  expect(refused([&] { std::istringstream in(line(a, extra)); read_answered(in, run); }, "keys this run does not") &&
+             refused([&] { std::istringstream in(line(a, run)); read_answered(in, extra); }, "linear missing"),
+         "run record: a key only the file or only the run has is refused");
   nlohmann::ordered_json rev = run;
   rev["ckpt"]["revision"] = "r2";
   expect(refused([&] { std::istringstream in(line(a, rev)); read_answered(in, run); }, "ckpt"),
@@ -926,6 +932,17 @@ void test_run_record() {
   expect(c1 == c1_slash && c1["revision"] == "" && c1 != c2 && c2["digest"] == c3["digest"] &&
              c3["revision"] == "1d00738646cbb0c6d0a9eb403dac5f366f1473a7" && c3["digest"] != c4["digest"],
          "run record: the checkpoint identity follows a weight file's size, the config and the revision file");
+  // One run writes an answer file at a time; the lock goes with the run, and what it wrote stays.
+  const std::string out = (dir / "answers.jsonl").string();
+  {
+    const auto held = open_answers(out);
+    std::fputs("kept\n", held.get());
+    expect(refused([&] { open_answers(out); }, "another run"), "run record: a second writer of --out is refused");
+  }
+  std::fputs("more\n", open_answers(out).get());
+  std::stringstream text;
+  text << std::ifstream(out).rdbuf();
+  expect(text.str() == "kept\nmore\n", "run record: the next run appends to --out");
   fs::remove_all(dir);
   fs::remove(dir.string() + ".revision");
 }
