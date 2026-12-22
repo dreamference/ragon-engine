@@ -1,0 +1,160 @@
+// ragon-flash-next-tests FIXTURES [DIR]: the CPU reference of the advisor's DeltaNet block (flash_next_ref.hpp) against
+// the published model code's values, on a small block with four different streams (tiny.safetensors) and, with the
+// checkpoint's directory, on layer 0's own weights (layer0.safetensors); the activation rounding and the n-gram table's
+// row numbers exactly. Each fault of flash_next::Fault must leave the bound. Host only.
+#include <cstdio>
+#include <string>
+#include <vector>
+
+#include "backend/metal/ngram_rows.hpp"
+#include "flash_next_ref.hpp"
+
+using namespace flash_next;
+
+namespace {
+
+int fails = 0;
+void check(bool ok, const std::string& what) {
+  std::printf("%s %s\n", ok ? "ok  " : "FAIL", what.c_str());
+  if (!ok) ++fails;
+}
+std::string sci(double v) {
+  char b[32];
+  std::snprintf(b, sizeof b, "%.2e", v);
+  return b;
+}
+
+template <class R>
+std::vector<R> as(const std::vector<float>& v) { return {v.begin(), v.end()}; }
+template <class R>
+std::vector<R> slice(const std::vector<R>& v, size_t from, size_t to) { return {v.begin() + long(from), v.begin() + long(to)}; }
+
+const std::string kLayer = "model.language_model.layers.0.";
+const std::pair<Fault, const char*> kFaults[] = {
+    {Fault::kSiluGate, "a silu output gate"},          {Fault::kSharedNormWeight, "one stream's norm weights for all"},
+    {Fault::kWholeRowNorm, "one norm over all streams"}, {Fault::kNoQuarter, "no division by the stream count"},
+    {Fault::kSumStreams, "the streams' sum, not mean"}, {Fault::kStreamOrder, "injection weights in reverse"},
+    {Fault::kHeadOrder, "key heads in turn"},           {Fault::kNoRounding, "activations not rounded"},
+    {Fault::kConvOrder, "the taps in reverse"},         {Fault::kInjectOnce, "an injection without its 2"}};
+
+// The streams after the block, run in the chunks given, the state carried; without `carry` each chunk starts afresh.
+template <class R>
+std::vector<R> run(const Block& b, std::vector<R> h, const std::vector<int64_t>& chunks, Fault f = Fault::kNone, State<R>* end = nullptr,
+                   typename Block::Result<R>* all = nullptr, bool carry = true) {
+  State<R> state(b.shape);
+  const size_t W = b.shape.D * b.shape.S;
+  size_t at = 0;
+  std::vector<R> out;
+  for (const int64_t n : chunks) {
+    if (!carry) state = State<R>(b.shape);
+    auto part = slice(h, at * W, (at + size_t(n)) * W);
+    const auto r = b(part, state, f);
+    out.insert(out.end(), part.begin(), part.end());
+    if (all) {
+      all->mixed.insert(all->mixed.end(), r.mixed.begin(), r.mixed.end());
+      all->inject.insert(all->inject.end(), r.inject.begin(), r.inject.end());
+      all->delta.insert(all->delta.end(), r.delta.begin(), r.delta.end());
+    }
+    at += size_t(n);
+  }
+  if (end) *end = state;
+  return out;
+}
+
+void small(const std::string& dir) {
+  const Tensors t(dir + "/tiny.safetensors");
+  const Block b(t, kLayer);
+  const Shape& s = b.shape;
+  const auto in = t.floats("in.streams"), want = t.floats("out.streams");
+  const std::vector<int64_t> chunks{7, 1, 3, 1};
+  State<double> state(s);
+  Block::Result<double> r;
+  const auto h = run(b, as<double>(in), chunks, Fault::kNone, &state, &r);
+  const auto near = [&](const char* what, const std::vector<double>& got, const char* name, size_t width) {
+    const double e = worst(got, t.floats(name), width);
+    check(e < 1e-5, std::string("small block, ") + what + ": " + sci(e) + " of a row's rms");
+  };
+  near("the mixed input", r.mixed, "out.mixed", s.D);
+  near("the injection weights", r.inject, "out.inject", s.S);
+  near("the DeltaNet's output", r.delta, "out.delta", s.D);
+  near("the four streams", h, "out.streams", s.D);
+  near("the recurrent state", state.S, "out.state", s.Dv * s.Dk);
+  const auto kept = t.floats("out.conv_state");  // the published cache keeps one input more than the taps need
+  check(worst(state.conv, slice(kept, s.conv(), kept.size()), s.conv()) < 1e-5, "small block, the taps' state");
+  const double f32 = worst(run(b, in, chunks), want, s.D);
+  check(f32 < kStreams, "small block in float32: " + sci(f32));
+  for (const auto& [fault, name] : kFaults) {
+    const double e = worst(run(b, as<double>(in), chunks, fault), want, s.D);
+    check(e > kStreams, std::string("caught: ") + name + " (" + sci(e) + ")");
+  }
+  const double fresh = worst(run(b, as<double>(in), chunks, Fault::kNone, static_cast<State<double>*>(nullptr), static_cast<Block::Result<double>*>(nullptr), false), want, s.D);
+  check(fresh > kStreams, "caught: the state not carried (" + sci(fresh) + ")");
+
+  const auto x = t.floats("round.x"), y = t.floats("round.y");
+  std::vector<float> got(x.size());
+  for (size_t i = 0; i < x.size(); i += 64) round_mxfp8(&x[i], 64, &got[i]);
+  check(got == y, "activations rounded to MXFP8: the published bits");
+}
+
+void table_rows(const std::string& dir) {
+  const Tensors t(dir + "/tiny.safetensors");
+  const auto tokens = t.ints("ngram.tokens"), want = t.ints("ngram.rows"), mult = t.ints("ngram.multipliers");
+  for (const std::vector<size_t>& chunks : {std::vector<size_t>{40}, {1, 1, 7, 1, 30}}) {
+    ragon::metal::NgramRows rows(mult.data(), 248044);
+    std::vector<uint64_t> got(tokens.size() * 16);
+    size_t at = 0;
+    for (const size_t n : chunks) rows.next(&tokens[at], n, &got[at * 16]), at += n;
+    check(std::equal(got.begin(), got.end(), want.begin(), want.end(), [](uint64_t a, int64_t b) { return a == uint64_t(b); }),
+          "n-gram rows in " + std::to_string(chunks.size()) + " call(s): the published numbers");
+  }
+}
+
+void real(const std::string& dir, const std::string& checkpoint) {
+  const Tensors t(checkpoint);
+  const Block b(t, kLayer);
+  const Shape& s = b.shape;
+  check(s.D == 2560 && s.S == 4 && s.L == 320 && s.Hk == 16 && s.Hv == 48 && s.Dv == 128, "layer 0's shape");
+  const Layer0 l(dir, t);
+  const auto &in = l.in;
+  const auto &chunks = l.chunks;
+  const size_t W = l.W;
+  const auto h = run(b, as<double>(in), chunks);
+  const std::pair<size_t, const char*> parts[] = {{512, "a chunk of 512"}, {597, "the next 85"}, {600, "three decode steps"}};
+  size_t from = 0;
+  for (const auto& [to, what] : parts) {
+    const double e = l.worst(slice(h, from * W, to * W), from, to);
+    check(e < kStreams, std::string("layer 0, ") + what + ": " + sci(e));
+    from = to;
+  }
+  const auto single = run(b, in, chunks);
+  check(l.worst(single, 0, 600) < kStreams, "layer 0 in float32: " + sci(l.worst(single, 0, 600)));
+  // An activation next to the middle between two MXFP8 values goes either way with float32's last bits, by a whole step,
+  // and the state keeps the difference for some tokens. How often, on the rows that are not pinned:
+  size_t apart = 0;
+  for (size_t t = 0; t < 600; ++t) apart += worst(slice(single, t * W, (t + 1) * W), slice(h, t * W, (t + 1) * W), s.D) >= kStreams;
+  std::printf("note layer 0 in float32: %zu of 600 rows further than the bound from the double run\n", apart);
+  for (const auto& [fault, name] : kFaults) {
+    if (fault == Fault::kWholeRowNorm) continue;  // layer 0's four streams are the same embedding: no difference
+    const double e = l.worst(run(b, as<double>(slice(in, 0, 4 * W)), {4}, fault), 0, 4);
+    check(e > kStreams, std::string("layer 0, caught: ") + name + " (" + sci(e) + ")");
+  }
+  const double fresh = l.worst(run(b, as<double>(slice(in, 512 * W, 600 * W)), {88}), 512, 600);
+  check(fresh > kStreams, "layer 0, caught: the state not carried (" + sci(fresh) + ")");
+  const auto mult = t.ints("model.language_model.layers.1.ple.ple_embedding.layer_multipliers");
+  check(mult == Tensors(dir + "/tiny.safetensors").ints("ngram.multipliers"), "the checkpoint's n-gram multipliers are the fixture's");
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  if (argc < 2) return std::fprintf(stderr, "usage: %s FIXTURES [CHECKPOINT]\n", argv[0]), 2;
+  try {
+    small(argv[1]);
+    table_rows(argv[1]);
+    if (argc > 2) real(argv[1], argv[2]);
+  } catch (const std::exception& e) {
+    check(false, e.what());
+  }
+  std::printf("%s\n", fails ? "FAIL" : "all ok");
+  return fails ? 1 : 0;
+}

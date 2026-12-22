@@ -1,0 +1,365 @@
+// ragon-metal-flash-next-tests FIXTURES [DIR]: the Metal operators of Qwen3.8-Flash-Next's DeltaNet block
+// (src/backend/metal/flash_next.mm), each against its CPU reference (flash_next_ref.hpp) on the same inputs and within
+// its bound, and against a reference with one fault, which must leave the bound; then the block's four streams against
+// the published model code's. Weights: the small seeded block of tiny.safetensors, and with the checkpoint's directory
+// layer 0's own. Needs a Metal device.
+#include <cstdio>
+#include <memory>
+#include <random>
+#include <string>
+#include <vector>
+
+#include <unistd.h>
+
+#include "backend/metal/flash_next.hpp"
+#include "flash_next_ref.hpp"
+
+namespace ref = flash_next;
+namespace fn = ragon::metal::flash_next;
+using namespace ragon::metal;
+using ref::Fault;
+using Floats = std::vector<float>;
+using Doubles = std::vector<double>;
+
+namespace {
+
+int fails = 0;
+void check(bool ok, const std::string& what) {
+  std::printf("%s %s\n", ok ? "ok  " : "FAIL", what.c_str());
+  std::fflush(stdout);
+  if (!ok) ++fails;
+}
+std::string sci(double v) {
+  char b[32];
+  std::snprintf(b, sizeof b, "%.2e", v);
+  return b;
+}
+// `error` within the bound, and the error against a reference with a fault outside it.
+void judge(const std::string& what, double bound, double error, const char* fault, double faulty) {
+  check(error <= bound, what + ": " + sci(error) + ", bound " + sci(bound));
+  check(faulty > bound, what + ", caught: " + fault + " (" + sci(faulty) + ")");
+}
+
+template <class E, class F>
+void refused(const std::string& what, const F& call) {
+  bool right = false;
+  try {
+    call();
+  } catch (const E&) {
+    right = true;
+  }
+  check(right, "refused: " + what);
+}
+
+Doubles up(const Floats& v) { return {v.begin(), v.end()}; }
+Floats down(const Doubles& v) { return {v.begin(), v.end()}; }
+View put(Queue& q, const Floats& v) {
+  const View b = q.alloc(v.size() * 4);
+  std::memcpy(b.host<float>(), v.data(), v.size() * 4);
+  return b;
+}
+Floats get(View v, size_t n) { return {v.host<float>(), v.host<float>() + n}; }
+
+// The tensors under `prefix`, where their files put them.
+struct Stage {
+  std::unique_ptr<StageWeights> weights;
+  const MetalStageBuffers* buffers = nullptr;
+  Stage(Queue& q, const ref::Tensors& t, const std::string& dir, const std::string& prefix) {
+    std::vector<StageTensor> tensors;
+    for (const auto& [name, i] : t.all())
+      if (name.starts_with(prefix)) tensors.push_back({name, i.file.substr(dir.size() + 1), i.dtype, i.shape, i.offset, i.bytes});
+    auto own = std::make_unique<MetalStageBuffers>(q);
+    buffers = own.get();
+    weights = std::make_unique<StageWeights>(dir, plan_stage(tensors, uint64_t(::getpagesize()), [q.dev maxBufferLength]), std::move(own));
+  }
+  fn::Matrix matrix(const std::string& name) const {
+    const auto& p = weights->at(name);
+    const bool mx = p.tensor.dtype == "F8_E4M3";
+    return {buffers->view(p), mx ? buffers->view(weights->at(name + "_scale")) : View{}, uint32_t(p.tensor.shape[0]), uint32_t(p.tensor.shape[1])};
+  }
+};
+
+fn::Shape shape(const ref::Shape& s) {
+  return {uint32_t(s.D), uint32_t(s.S), uint32_t(s.L), uint32_t(s.Hk), uint32_t(s.Hv), uint32_t(s.Dk), uint32_t(s.Dv)};
+}
+
+// Every operator of the block on T tokens' streams. Each gets the reference's own intermediate rows, so an error is the
+// operator's alone.
+void operators(Queue& q, const Stage& stage, const ref::Block& b, const std::string& layer, const Floats& h, const std::string& where) {
+  const ref::Shape& s = b.shape;
+  const fn::Shape m = shape(s);
+  const size_t W = s.D * s.S, C = s.conv(), V = s.values();
+  const uint32_t T = uint32_t(h.size() / W);
+  const std::string at = where + ", " + std::to_string(T) + (T == 1 ? " token, " : " tokens, ");
+  const std::string r = layer + "attn_hyper_connection.", d = layer + "linear_attn.";
+
+  // A product; the fault moves one weight scale, or for BF16 one weight, by a factor of two.
+  const auto product = [&](const std::string& name, const ref::Matrix& w, const Floats& x, float scale) {
+    const fn::Matrix g = stage.matrix(name);
+    const View in = put(q, x), rounded = q.alloc(x.size() * 4), y = q.alloc(size_t(T) * w.N * 4);
+    if (w.rounds) {
+      fn::encode_round(q, in, rounded, T, g.K);
+      fn::encode_mxfp8(q, g, rounded, y, T);
+    } else {
+      fn::encode_bf16(q, g, in, y, T, scale);
+    }
+    q.sync();
+    const Floats got = get(y, size_t(T) * w.N);
+    const auto error = [&](const ref::Matrix& by) {
+      Doubles size;
+      const Doubles want = ref::product(by, up(x), &size);
+      double e = 0;
+      for (size_t i = 0; i < want.size(); ++i) {
+        const double v = std::fabs(double(got[i]) / double(scale) - want[i]);
+        e = std::max(e, v == 0 ? 0 : std::isnan(v) ? INFINITY : v / size[i]);
+      }
+      return e;
+    };
+    ref::Matrix wrong = w;
+    size_t big = 0;  // the largest weight of the last row; with MXFP8, its block of 32
+    const size_t row = (w.N - 1) * w.K;
+    for (size_t k = 0; k < w.K; ++k)
+      if (std::fabs(w.w[row + k]) > std::fabs(w.w[row + big])) big = k;
+    if (w.rounds)
+      for (size_t k = big / 32 * 32; k < big / 32 * 32 + 32; ++k) wrong.w[row + k] *= 2;
+    else
+      wrong.w[row + big] *= 2;
+    judge(at + name.substr(layer.size()), ref::kProduct, error(w), w.rounds ? "a scale byte off by one" : "one weight doubled", error(wrong));
+    return ref::product(w, up(x));
+  };
+  const auto largest = [](const Floats& got, const Doubles& want, size_t width) { return ref::worst(got, want, width, true); };
+
+  // The four streams' norm.
+  const View normed = q.alloc(h.size() * 4);
+  fn::encode_stream_norm(q, m, put(q, b.norm), put(q, h), normed, T);
+  q.sync();
+  const Doubles n = ref::stream_norm(s, b.norm, up(h));
+  judge(at + "the streams' norm", ref::kOperator, largest(get(normed, h.size()), n, s.D), "one stream's weights for all",
+        largest(get(normed, h.size()), ref::stream_norm(s, b.norm, up(h), Fault::kSharedNormWeight), s.D));
+
+  // The mixing gate and the injection weights.
+  const float quarter = 1.0f / float(s.S);
+  Doubles low = product(r + "input_mix_weight_down.weight", b.down, down(n), quarter);
+  const Doubles raw = product(r + "block_inject_weight.weight", b.inj, down(n), quarter);
+  Floats scaled = down(low);
+  for (float& v : scaled) v *= quarter;
+  const View silu = put(q, scaled);
+  fn::encode_silu(q, silu, uint32_t(scaled.size()));
+  q.sync();
+  Doubles bare = low;
+  ref::low_rank_silu(s, low), ref::low_rank_silu(s, bare, Fault::kNoQuarter);
+  judge(at + "the gate's silu", ref::kOperator, largest(get(silu, low.size()), low, s.L), "no division by the stream count", largest(get(silu, low.size()), bare, s.L));
+  const Doubles gate = product(r + "input_mix_weight_up.weight", b.up, down(low), 1);
+  const View mean = q.alloc(size_t(T) * s.D * 4);
+  fn::encode_stream_mean(q, m, put(q, down(gate)), put(q, down(n)), mean, T);
+  q.sync();
+  const Doubles mixed = ref::mix(s, gate, n);
+  judge(at + "the gated mean", ref::kOperator, largest(get(mean, mixed.size()), mixed, s.D), "the sum",
+        largest(get(mean, mixed.size()), ref::mix(s, gate, n, Fault::kSumStreams), s.D));
+
+  // The DeltaNet.
+  const Floats x = down(mixed);
+  const View rounded = q.alloc(x.size() * 4);
+  fn::encode_round(q, put(q, x), rounded, T, m.D);
+  q.sync();
+  Floats want(x.size());
+  for (size_t t = 0; t < T; ++t) ref::round_mxfp8(&x[t * s.D], s.D, &want[t * s.D]);
+  check(get(rounded, x.size()) == want, at + "activations rounded to MXFP8: the reference's bits");
+  check(want != x, at + "activations rounded to MXFP8, caught: not rounded");
+  Doubles qkv = product(d + "in_proj_qkv.weight", b.qkv, x, 1), a = product(d + "in_proj_a.weight", b.a, x, 1), bv = product(d + "in_proj_b.weight", b.b, x, 1);
+  const Doubles z = product(d + "in_proj_z.weight", b.z, x, 1);
+  std::mt19937 rng(7);
+  std::normal_distribution<float> normal;
+  Floats taps(3 * C), S(V * s.Dk);
+  for (float& v : taps) v = normal(rng);
+  for (float& v : S) v = 0.1f * normal(rng);
+  {
+    const View row = put(q, down(qkv)), state = put(q, taps);
+    fn::encode_conv(q, m, put(q, b.conv_w), row, state, T);
+    q.sync();
+    Doubles wrong = qkv, kept = up(taps), kept2 = kept;
+    ref::conv(b.conv_w, qkv, kept), ref::conv(b.conv_w, wrong, kept2, Fault::kConvOrder);
+    judge(at + "the taps", ref::kOperator, largest(get(row, qkv.size()), qkv, C), "the taps in reverse", largest(get(row, qkv.size()), wrong, C));
+    check(get(state, taps.size()) == down(kept), at + "the taps' state: the last three inputs");
+  }
+  {
+    const View av = put(q, down(a)), b1 = put(q, down(bv));
+    fn::encode_gates(q, m, put(q, b.A_log), put(q, b.dt_bias), av, b1, T);
+    q.sync();
+    Doubles a2 = a, b2 = bv;
+    ref::gates(b.A_log, b.dt_bias, a, bv), ref::gates(b.A_log, Floats(s.Hv), a2, b2);
+    judge(at + "the decay", ref::kOperator, largest(get(av, a.size()), a, s.Hv), "no time-step bias", largest(get(av, a.size()), a2, s.Hv));
+    check(largest(get(b1, bv.size()), bv, s.Hv) <= ref::kOperator, at + "the write strength: " + sci(largest(get(b1, bv.size()), bv, s.Hv)));
+  }
+  const View y = q.alloc(size_t(T) * V * 4), state = put(q, S);
+  fn::encode_recurrence(q, m, put(q, down(qkv)), put(q, down(a)), put(q, down(bv)), state, y, T);
+  q.sync();
+  Doubles kept = up(S), kept2 = kept;
+  const Doubles read = ref::recurrence(s, qkv, a, bv, kept), read2 = ref::recurrence(s, qkv, a, bv, kept2, Fault::kHeadOrder);
+  judge(at + "the recurrence", ref::kOperator, largest(get(y, read.size()), read, s.Dv), "key heads in turn", largest(get(y, read.size()), read2, s.Dv));
+  judge(at + "the recurrent state", ref::kOperator, largest(get(state, S.size()), kept, s.Dv * s.Dk), "key heads in turn", largest(get(state, S.size()), kept2, s.Dv * s.Dk));
+  const View o = put(q, down(read));
+  fn::encode_gated_norm(q, m, put(q, b.out_norm), o, put(q, down(z)), T);
+  q.sync();
+  const Doubles gated = ref::gated_norm(b.out_norm, read, z);
+  judge(at + "the output norm and gate", ref::kOperator, largest(get(o, gated.size()), gated, s.Dv), "a silu gate",
+        largest(get(o, gated.size()), ref::gated_norm(b.out_norm, read, z, Fault::kSiluGate), s.Dv));
+  const Doubles out = product(d + "out_proj.weight", b.out, down(gated), 1);
+
+  // The streams' shares.
+  Floats share = down(raw);
+  for (float& v : share) v *= quarter;
+  const View hv = put(q, h);
+  fn::encode_stream_inject(q, m, put(q, share), put(q, down(out)), hv, T);
+  q.sync();
+  Doubles h1 = up(h), h2 = h1;
+  ref::inject(s, raw, out, h1), ref::inject(s, raw, out, h2, Fault::kStreamOrder);
+  judge(at + "the streams' shares", ref::kOperator, largest(get(hv, h.size()), h1, s.D), "the shares in reverse", largest(get(hv, h.size()), h2, s.D));
+}
+
+// The streams after the block, in chunks; `carry` false starts each chunk on an empty state.
+Floats run(Queue& q, const fn::DeltaNetBlock& block, const Floats& in, const std::vector<int64_t>& chunks, fn::State& state, bool carry = true) {
+  const size_t W = size_t(block.shape().D) * block.shape().S;
+  const fn::Scratch scratch(q, block.shape(), uint32_t(*std::max_element(chunks.begin(), chunks.end())));
+  Floats all;
+  size_t at = 0;
+  for (const int64_t n : chunks) {
+    if (!carry) state = block.state(q);
+    const View h = put(q, {in.begin() + long(at * W), in.begin() + long((at + size_t(n)) * W)});
+    block.encode(q, h, state, scratch, uint32_t(n));
+    q.sync();
+    const Floats part = get(h, size_t(n) * W);
+    all.insert(all.end(), part.begin(), part.end());
+    at += size_t(n);
+  }
+  return all;
+}
+
+void small(Queue& q, const std::string& dir) {
+  const std::string layer = "model.language_model.layers.0.";
+  const ref::Tensors t(dir + "/tiny.safetensors");
+  const Stage stage(q, t, dir, layer);
+  const ref::Block b(t, layer);
+  const size_t W = b.shape.D * b.shape.S;
+  const Floats in = t.floats("in.streams"), want = t.floats("out.streams");
+  Floats h;  // the fixture's rows, again at other sizes
+  for (size_t i = 0; i < 19 * W; ++i) h.push_back(in[i % in.size()] * float(1 + i / in.size()));
+  for (const size_t T : {1, 3, 19}) operators(q, stage, b, layer, {h.begin(), h.begin() + long(T * W)}, "small block");
+
+  const fn::DeltaNetBlock block(q, *stage.weights, *stage.buffers, layer);
+  fn::State state = block.state(q);
+  const double e = ref::worst(run(q, block, in, {7, 1, 3, 1}, state), want, b.shape.D);
+  check(e < ref::kStreams, "small block, four different streams, prefill and decode, against the published code: " + sci(e));
+  const auto S = t.floats("out.state");
+  check(ref::worst(get(state.S, S.size()), S, b.shape.Dv * b.shape.Dk) < ref::kStreams, "small block, the state it leaves");
+  const double fresh = ref::worst(run(q, block, in, {7, 1, 3, 1}, state, false), want, b.shape.D);
+  check(fresh > ref::kStreams, "small block, caught: the state not carried (" + sci(fresh) + ")");
+  const fn::Scratch four(q, block.shape(), 4);
+  const View rows = q.alloc(4 * W * 4), many = q.alloc(5 * W * 4);
+  refused<std::length_error>("more tokens than the scratch rows hold", [&] { block.encode(q, many, state, four, 5); });
+  refused<std::length_error>("streams of fewer tokens", [&] { block.encode(q, rows.at(4), state, four, 4); });
+  refused<std::length_error>("a state of another size", [&] { block.encode(q, rows, {state.S.at(state.S.buf.length - 64), state.S}, four, 4); });
+}
+
+void lookups(Queue& q) {
+  std::mt19937 rng(3);
+  // Embeddings at 8 mod 16, as the checkpoint has them.
+  constexpr uint32_t D = 96, S = 4, N = 50;
+  const View e = q.alloc(N * D * 2 + 8).at(8), ids = q.alloc(5 * S * 4), h = q.alloc(5 * S * D * 4);
+  for (uint32_t i = 0; i < N * D; ++i) e.host<uint16_t>()[i] = uint16_t(rng() % 0x7F80 | (rng() & 1) << 15);
+  const uint32_t tokens[] = {49, 0, 7, 7, 31};
+  const fn::Matrix table{e, {}, N, D};
+  fn::encode_embedding(q, {D, S}, table, tokens, 5, ids, h);
+  q.sync();
+  size_t wrong = 0, next = 0;
+  for (uint32_t i = 0; i < 5 * S * D; ++i) {
+    const uint32_t id = tokens[i / (S * D)], got = h.host<uint32_t>()[i];
+    wrong += got != uint32_t(e.host<uint16_t>()[id * D + i % D]) << 16;
+    next += got != uint32_t(e.host<uint16_t>()[(id + 1) % N * D + i % D]) << 16;
+  }
+  check(wrong == 0, "embeddings in four streams: the table's bits");
+  check(next > 0, "embeddings, caught: the next token's row");
+  const uint32_t past[] = {0, N};
+  refused<std::out_of_range>("a token past the embedding matrix", [&] { fn::encode_embedding(q, {D, S}, table, past, 2, ids, h); });
+  refused<std::length_error>("streams that do not fit", [&] { fn::encode_embedding(q, {D, S}, table, tokens, 5, ids, h.at(4)); });
+
+  // Table rows: every code under every finite scale.
+  constexpr uint32_t K = 160, rows = 320;
+  const float scale = 3.7e-4f;
+  const View w = q.alloc(rows * K / 2), sc = q.alloc(rows * K / 16), out = q.alloc(rows * K * 4);
+  for (uint32_t i = 0; i < rows * K / 2; ++i) w.host<uint8_t>()[i] = uint8_t(i % 8 * 2 | (i % 8 * 2 + 1) << 4);
+  for (uint32_t i = 0; i < rows * K / 16; ++i) sc.host<uint8_t>()[i] = uint8_t(i % 127);
+  fn::encode_table_rows(q, w, sc, scale, rows, K, out);
+  q.sync();
+  wrong = 0, next = 0;
+  for (uint32_t i = 0; i < rows * K; ++i) {
+    const auto value = [&](uint32_t j) {
+      const uint8_t byte = w.host<uint8_t>()[j / 2];
+      return float(ref::e2m1(j % 2 ? byte >> 4 : byte & 15) * ref::e4m3(sc.host<uint8_t>()[j / 16])) * scale;
+    };
+    wrong += out.host<float>()[i] != value(i);
+    next += out.host<float>()[i] != value(i ^ 1);
+  }
+  check(wrong == 0, "n-gram table rows unpacked: the reference's bits");
+  check(next > 0, "n-gram table rows, caught: the two codes of a byte swapped");
+  refused<std::length_error>("more table rows than fit", [&] { fn::encode_table_rows(q, w, sc, scale, rows + 1000, K, out); });
+}
+
+void real(Queue& q, const std::string& fixtures, const std::string& dir) {
+  const std::string layer = "model.language_model.layers.0.", embed = "model.language_model.embed_tokens.weight";
+  const ref::Tensors t(dir);
+  const ref::Layer0 l(fixtures, t);
+  const ref::Block b(t, layer);
+  {
+    const Stage stage(q, t, dir, layer);
+    for (const size_t T : {1, 19}) {
+      // Streams as layer 0 gets them, then four that differ: other tokens' rows.
+      operators(q, stage, b, layer, {l.in.begin(), l.in.begin() + long(T * l.W)}, "layer 0");
+      Floats mixed(T * l.W);
+      for (size_t i = 0; i < mixed.size(); ++i) mixed[i] = l.in[(i / l.W * 4 + i % l.W / l.D) * l.W + i % l.D];
+      operators(q, stage, b, layer, mixed, "layer 0, four different streams");
+    }
+    const fn::DeltaNetBlock block(q, *stage.weights, *stage.buffers, layer);
+    fn::State state = block.state(q);
+    const auto part = [&](const Floats& h, size_t from, size_t to) {
+      return l.worst(Floats(h.begin() + long(from * l.W), h.begin() + long(to * l.W)), from, to);
+    };
+    const Floats h = run(q, block, l.in, l.chunks, state);
+    const std::pair<size_t, const char*> parts[] = {{512, "a chunk of 512"}, {597, "the next 85"}, {600, "three decode steps"}};
+    size_t from = 0;
+    for (const auto& [to, what] : parts) {
+      const double e = part(h, from, to);
+      check(e < ref::kStreams, std::string("layer 0's four streams against the published code, ") + what + ": " + sci(e));
+      from = to;
+    }
+    const double fresh = part(run(q, block, l.in, l.chunks, state, false), 512, 600);
+    check(fresh > ref::kStreams, "layer 0, caught: the state not carried (" + sci(fresh) + ")");
+  }
+  // The embedding matrix in place.
+  const Stage stage(q, t, dir, embed);
+  std::vector<uint32_t> tokens(l.tokens.begin(), l.tokens.end());
+  const uint32_t T = uint32_t(tokens.size());
+  const View ids = q.alloc(size_t(T) * 16), h = q.alloc(size_t(T) * l.W * 4);
+  fn::encode_embedding(q, shape(b.shape), stage.matrix(embed), tokens.data(), T, ids, h);
+  q.sync();
+  check(get(h, l.in.size()) == l.in, "the checkpoint's embeddings of 600 tokens in four streams: its bits");
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  if (argc < 2) return std::fprintf(stderr, "usage: %s FIXTURES [CHECKPOINT]\n", argv[0]), 2;
+  @autoreleasepool {
+    try {
+      Queue q;
+      q.open();
+      lookups(q);
+      small(q, argv[1]);
+      if (argc > 2) real(q, argv[1], argv[2]);
+    } catch (const std::exception& e) {
+      check(false, e.what());
+    }
+  }
+  std::printf("%s\n", fails ? "FAIL" : "all ok");
+  return fails ? 1 : 0;
+}
