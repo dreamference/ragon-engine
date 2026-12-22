@@ -3,6 +3,7 @@
 #include "advisor/pair.hpp"
 #include "core/glm53_config.hpp"
 #include "core/safetensors.hpp"
+#include <cstdlib>
 #include <cstring>
 #include <map>
 
@@ -12,9 +13,14 @@ class Glm53StageModel final : public StageModel {
   Glm53StageModel(const std::string& dir, int first, int last, int chunk, int, int,
                   const std::vector<std::string>& shards)
       : first_(first), last_(last), chunk_(chunk) {
+    if (std::getenv("FIXTURE_FORBID_LOAD")) throw std::runtime_error("unexpected stage load");
     Checkpoint checkpoint(dir, shards);
     for (int layer = first; layer <= last; ++layer)
       checkpoint.get("model.language_model.layers." + std::to_string(layer) + ".fixture");
+  }
+  static void dedicated_memory(long* free_mb, long* total_mb) {
+    const char* total = std::getenv("FIXTURE_GPU_MIB");
+    *free_mb = *total_mb = total ? std::stol(total) : 98304;
   }
   static void check_split(int layers, const std::vector<int>& cuts, int stage, int first, int last) {
     const auto slice = glm53_stages(layers, cuts).at(stage);

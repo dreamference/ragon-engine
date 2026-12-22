@@ -115,6 +115,14 @@ instead of picking. Every answer line names its run (the binary, checkpoint, cut
 prompt ids' sha256); a run resumes only into an `--out` of the same run and a prompt whose render differs from the
 reference's hash is refused, both before the model loads (exit 5).
 
+With shared stage cuts, the launcher probes each box with its own full stage command plus
+`--preflight-only`. Both commands must exit 0 before either stage starts. A refusal exits 75
+and identifies the local memory limit. Each stage checks again at load time because the first
+readings do not reserve memory. The SSH pair runner implements this ordering. The Windows setup
+and service startup in tracker #208 and #547 must apply it on startup and restart, using the
+service's execution context for each probe so that process limits match. Their integration test
+must refuse each side in turn and observe zero loads on both boxes.
+
 Context reuse (`--reuse-mb N` on both stages, `src/advisor/reuse.hpp`): each stage keeps the cache and state of
 prompt prefixes it computed, on a grid of 2,048 tokens, in N MiB taken at load. Stage 0's `OPEN` then carries
 `RESUME`, `step` = the largest grid point it holds for the prompt, and JSON `{"prompt_tokens", "reuse": {"stride",

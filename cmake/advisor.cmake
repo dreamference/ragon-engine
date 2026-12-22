@@ -41,12 +41,19 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   endif()
   find_program(PAIR_KEYGEN ssh-keygen)
   if(Python3_FOUND AND TARGET PkgConfig::PAIR_TEXT AND PAIR_KEYGEN)
-    add_executable(ragon-pair-cli-tests tools/ragon_glm53_pair.cpp src/core/glm53_config.cpp src/core/safetensors.cpp
-                   src/serve/host_memory.cpp src/tokenizer/tokenizer.cpp src/tokenizer/chat_template.cpp)
-    target_include_directories(ragon-pair-cli-tests BEFORE PRIVATE tests/advisor_fixture)
-    target_link_libraries(ragon-pair-cli-tests PRIVATE ragon_pair PkgConfig::PAIR_TEXT)
+    add_library(ragon-pair-cli-fixture OBJECT tools/ragon_glm53_pair.cpp src/core/glm53_config.cpp
+                src/core/safetensors.cpp src/tokenizer/tokenizer.cpp src/tokenizer/chat_template.cpp)
+    target_include_directories(ragon-pair-cli-fixture BEFORE PUBLIC tests/advisor_fixture)
+    target_link_libraries(ragon-pair-cli-fixture PUBLIC ragon_pair PkgConfig::PAIR_TEXT)
+    add_executable(ragon-pair-cli-tests tools/glm53_pair_memory_host.cpp src/serve/host_memory.cpp)
+    target_link_libraries(ragon-pair-cli-tests PRIVATE ragon-pair-cli-fixture)
+    # Use the same CLI and Windows acquisition code, with only the OS and adapter calls replaced.
+    add_executable(ragon-pair-cli-windows-tests tools/glm53_pair_memory_windows.cpp)
+    target_include_directories(ragon-pair-cli-windows-tests PRIVATE tests/advisor_fixture/windows)
+    target_link_libraries(ragon-pair-cli-windows-tests PRIVATE ragon-pair-cli-fixture)
     add_test(NAME advisor_pair_cli COMMAND ${Python3_EXECUTABLE}
-             ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/advisor_pair_cli.py $<TARGET_FILE:ragon-pair-cli-tests> ${PAIR_KEYGEN})
+             ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/advisor_pair_cli.py $<TARGET_FILE:ragon-pair-cli-tests>
+             ${PAIR_KEYGEN} $<TARGET_FILE:ragon-pair-cli-windows-tests>)
     set_tests_properties(advisor_pair_cli PROPERTIES TIMEOUT 90)
   endif()
   # The traffic shaper uses accept4 and MSG_NOSIGNAL.

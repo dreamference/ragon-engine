@@ -57,7 +57,7 @@ class PairLaunchTest(unittest.TestCase):
             ssh = root / "ssh"
             ssh.write_text(
                 '#!/bin/sh\nprintf "%s\\0" "$1" "$2" >> "$CALLS"\n'
-                'case "$2" in *num_hidden_layers*) echo 40;; *"setsid nohup"*) echo 123;; esac\n'
+                'case "$2" in *--preflight-only*) [ "$1" != "$REFUSE" ] || exit 75;; *num_hidden_layers*) echo 40;; *"setsid nohup"*) echo 123;; esac\n'
             )
             scp = root / "scp"
             scp.write_text("#!/bin/sh\nexit 0\n")
@@ -65,8 +65,8 @@ class PairLaunchTest(unittest.TestCase):
                 stub.chmod(0o700)
             env = dict(HOME=directory, PATH=directory + os.pathsep + os.environ["PATH"],
                        CALLS=str(calls), DREAMFERENCE_CONFIG_PATH=str(config))
-            for switch in (None, False, True):
-                with self.subTest(switch=switch):
+            for switch, refuse in ((None, ""), (False, ""), (True, ""), (True, "driver"), (True, "receiver")):
+                with self.subTest(switch=switch, refuse=refuse):
                     calls.write_bytes(b"")
                     if switch is not None:
                         config.write_text(f"[features]\nadvisor_windows_pair = {str(switch).lower()}\n")
@@ -74,25 +74,33 @@ class PairLaunchTest(unittest.TestCase):
                         ["bash", str(runner), "--box0", "driver", "--box1", "receiver",
                          "--addr1", "receiver", "--dir", "stage", "--ckpt", "weights",
                          "--out", str(root / "out"), "--cut", "13"],
-                        cwd=root, env=env, capture_output=True, text=True, timeout=10,
+                        cwd=root, env={**env, "REFUSE": refuse}, capture_output=True, text=True, timeout=10,
                     )
-                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.returncode, 75 if refuse else 0, result.stderr)
                     fields = calls.read_bytes().decode().split("\0")[:-1]
                     launches = [(box, " ".join(cmd.split())) for box, cmd in zip(fields[::2], fields[1::2])
                                 if "./ragon-glm53-pair " in cmd]
                     binary = ("env RAGON_ADVISOR_WINDOWS_PAIR=1 ./ragon-glm53-pair --stage-cuts 13"
                               if switch else "./ragon-glm53-pair")
-                    self.assertEqual(launches, [
-                        ("driver", "cd stage && ./ragon-glm53-pair --check-render --prompts prompts.jsonl "
-                         "--tokenizer tokenizer.json --efforts low,high"),
-                        ("receiver", f"cd stage || exit 1; setsid nohup {binary} --ckpt weights --stage 1 "
-                         "--layers 13-39 --listen 18210 --link-key k1 --link-peers peers1 "
-                         "> stage1.log 2>&1 < /dev/null & echo $!"),
-                        ("driver", f"cd stage && {binary} --ckpt weights --stage 0 --layers 0-12 "
-                         "--peer receiver:18210 --link-key k0 --link-peers peers0 --prompts prompts.jsonl "
-                         "--tokenizer tokenizer.json --efforts low,high --max-seconds 0 --out pair.jsonl "
-                         "2>> stage0.log"),
-                    ])
+                    render = ("driver", "cd stage && ./ragon-glm53-pair --check-render --prompts prompts.jsonl "
+                              "--tokenizer tokenizer.json --efforts low,high")
+                    driver = (f"{binary} --ckpt weights --stage 0 --layers 0-12 --peer receiver:18210 "
+                              "--link-key k0 --link-peers peers0 --prompts prompts.jsonl --tokenizer tokenizer.json "
+                              "--efforts low,high --max-seconds 0 --out pair.jsonl")
+                    receiver = (f"{binary} --ckpt weights --stage 1 --layers 13-39 --listen 18210 "
+                                "--link-key k1 --link-peers peers1")
+                    expected = [render]
+                    if switch:
+                        expected.append(("driver", f"cd stage && {driver} --preflight-only"))
+                        if refuse != "driver":
+                            expected.append(("receiver", f"cd stage && {receiver} --preflight-only"))
+                    if not refuse:
+                        expected.extend([
+                            ("receiver", f"cd stage || exit 1; setsid nohup {receiver} "
+                             "> stage1.log 2>&1 < /dev/null & echo $!"),
+                            ("driver", f"cd stage && {driver} 2>> stage0.log"),
+                        ])
+                    self.assertEqual(launches, expected)
 
 
 if __name__ == "__main__":

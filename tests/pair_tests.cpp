@@ -380,10 +380,10 @@ void test_chain_backpressure() {
 
 // Made-up readings of a Windows box. Each refusing case breaks one limit only, so its reason names that limit.
 void test_dedicated_admission() {
-  // DXGI's 98,128 MiB of a 96 GiB carve-out with 100 MiB in use, and the largest plan it admits: 256 MiB of use charged.
-  const long total = 98128;
+  // At the DXGI floor, charge at least 256 MiB of other use even when the adapter reports only 100.
+  const long total = 98304;
   const size_t plan = size_t(total - 256 - 12288) << 20;
-  const StageMemory box{10240, total - 100, 98128 - 256 - 12288 + 10240, true, total};
+  const StageMemory box{10240, total - 100, total - 256 - 12288 + 10240, true, total, 1 << 20};
   expect(box.refusal(plan).empty(), "windows box: a plan at every limit loads");
   const auto refused = [](StageMemory m, size_t planned, const std::string& reason, const std::string& what) {
     const std::string why = m.refusal(planned);
@@ -406,9 +406,15 @@ void test_dedicated_admission() {
 
   // A smaller carve-out refuses whatever the plan.
   const size_t small = size_t(1) << 30;
-  expect(StageMemory{20480, 98048, 40960, true, 98048}.refusal(small).empty(), "windows box: 96 GiB less 256 MiB is the carve-out");
-  refused({20480, 98047, 40960, true, 98047}, small, "dedicated GPU memory: the adapter has 98047 MiB", "one MiB less than that");
-  refused({20480, 65360, 40960, true, 65360}, small, "dedicated GPU memory: the adapter has 65360 MiB", "a 64 GiB carve-out");
+  refused({20480, 98303, 40960, true, 98303, 40960}, small,
+          "dedicated GPU memory: the adapter has 98303 MiB", "one MiB below the DXGI floor");
+  refused({20480, 65360, 40960, true, 65360, 40960}, small,
+          "dedicated GPU memory: the adapter has 65360 MiB", "a 64 GiB carve-out");
+  StageMemory larger = roomy;
+  larger.dedicated_mb += 1024;
+  larger.dedicated_total_mb += 1024;
+  expect(larger.refusal(plan + (size_t(1024) << 20)).empty(), "use measured capacity above the floor");
+  refused(with(&StageMemory::process_commit_mb, box.commit_mb - 1), plan, "process commit: ", "a process cap");
 
   refused(with(&StageMemory::host_mb, -1), plan, "cannot read available host memory", "an unreadable host counter");
   refused(with(&StageMemory::commit_mb, -1), plan, "cannot read available system commit", "an unreadable commit counter");
