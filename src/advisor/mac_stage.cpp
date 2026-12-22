@@ -70,8 +70,8 @@ json parse_file(const std::filesystem::path& path) {
   return json::parse(f);
 }
 
-// A shard's header, and in `data_bytes` the bytes the file holds after it.
-json read_header(const std::filesystem::path& path, uint64_t& data_bytes) {
+// A shard's header; in `data_at` where its data starts, in `data_bytes` the bytes the file holds from there.
+json read_header(const std::filesystem::path& path, uint64_t& data_at, uint64_t& data_bytes) {
   const std::string file = path.filename().string();
   std::ifstream f(path, std::ios::binary);
   std::error_code ec;
@@ -84,7 +84,7 @@ json read_header(const std::filesystem::path& path, uint64_t& data_bytes) {
   if (n > kMaxHeader || n > size - 8) fail("bad header length in " + file);
   std::string text(size_t(n), '\0');
   if (!f.read(text.data(), std::streamsize(n))) fail("truncated shard " + file);
-  data_bytes = size - 8 - n;
+  data_at = 8 + n, data_bytes = size - data_at;
   return json::parse(text);
 }
 
@@ -132,7 +132,7 @@ int tensor_stage(const std::string& name) {
   fail("tensor " + name + " belongs to no stage of the " + std::to_string(kLayers) + "-layer advisor");
 }
 
-StageWeights read_stage_weights(const std::filesystem::path& dir, int stage) {
+StageFiles read_stage_files(const std::filesystem::path& dir, int stage) {
   if (stage < 0 || stage >= kStages) fail("no stage " + std::to_string(stage));
   const json index = parse_file(dir / "model.safetensors.index.json");
   std::map<std::string, std::set<std::string>> shards;  // the stage's tensors by the shard that holds them
@@ -153,21 +153,32 @@ StageWeights read_stage_weights(const std::filesystem::path& dir, int stage) {
   if (stage == 0 && !(ends[0] && table)) fail("the index lacks the embeddings or the n-gram table");
   if (stage == kStages - 1 && !(ends[1] && ends[2])) fail("the index lacks the final mixer or the output head");
 
-  StageWeights w;
+  StageFiles out;
   for (const auto& [shard, names] : shards) {
     if (std::filesystem::path(shard).filename() != shard) fail("the index names a shard outside the checkpoint");
-    uint64_t data_bytes = 0;
-    const json header = read_header(dir / shard, data_bytes);
+    uint64_t data_at = 0, data_bytes = 0;
+    const json header = read_header(dir / shard, data_at, data_bytes);
     size_t found = 0;
     for (const auto& [name, info] : header.items()) {
       if (name == "__metadata__" || tensor_stage(name) != stage) continue;
       if (!names.count(name)) fail(shard + " holds " + name + ", which the index does not place there");
       ++found;
-      (stage == 0 && in_table(name) ? w.table : w.bytes) += tensor_bytes(name, info, data_bytes);
+      const uint64_t bytes = tensor_bytes(name, info, data_bytes);
+      const uint64_t offset = data_at + info.at("data_offsets")[0].get<uint64_t>();
+      (stage == 0 && in_table(name) ? out.table : out.tensors)
+          .push_back({name, shard, info.at("dtype"), info.at("shape").get<std::vector<uint64_t>>(), offset, bytes});
     }
     if (found != names.size())
       fail(shard + " lacks " + std::to_string(names.size() - found) + " tensors the index places there");
   }
+  return out;
+}
+
+StageWeights read_stage_weights(const std::filesystem::path& dir, int stage) {
+  const StageFiles files = read_stage_files(dir, stage);
+  StageWeights w;
+  for (const auto& t : files.tensors) w.bytes += t.bytes;
+  for (const auto& t : files.table) w.table += t.bytes;
   return w;
 }
 

@@ -21,6 +21,8 @@ add_custom_command(
 add_library(ragon_metal STATIC
   src/backend/metal/device.mm
   src/backend/metal/model.mm
+  src/backend/metal/stage_ranges.cpp
+  src/backend/metal/stage_buffers.mm
   src/backend/metal/ane_plan.cpp
   src/backend/metal/ane_ffn.mm
   src/core/accept.cpp
@@ -113,6 +115,17 @@ target_compile_features(ragon-mac-stage-tests PRIVATE cxx_std_20)
 target_include_directories(ragon-mac-stage-tests PRIVATE src)
 target_link_libraries(ragon-mac-stage-tests PRIVATE nlohmann_json::nlohmann_json)
 add_test(NAME mac_stage COMMAND ragon-mac-stage-tests)
+# Its loader: the planned ranges, the copies and the table's windows on small files (host only, no GPU), and the same
+# through Metal. `ragon-metal-stage-tests DIR STAGE` loads a stage of the real checkpoint instead.
+add_library(ragon_mac_stage STATIC src/advisor/mac_stage.cpp src/advisor/mac_stage_load.cpp)
+target_link_libraries(ragon_mac_stage PUBLIC ragon_metal nlohmann_json::nlohmann_json Threads::Threads)
+add_executable(ragon-mac-stage-load-tests tests/mac_stage_load_tests.cpp)
+target_link_libraries(ragon-mac-stage-load-tests PRIVATE ragon_mac_stage)
+add_test(NAME mac_stage_load COMMAND ragon-mac-stage-load-tests)
+add_executable(ragon-metal-stage-tests tests/metal_stage_tests.mm src/serve/host_memory.cpp)
+target_compile_options(ragon-metal-stage-tests PRIVATE -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+target_link_libraries(ragon-metal-stage-tests PRIVATE ragon_mac_stage)
+add_test(NAME metal_stage COMMAND ragon-metal-stage-tests)
 
 # The serving gate's quick check (bench/gate/gate_test.py: the pass rule, the ballast's arithmetic, macOS's memory
 # readings), the same test the CUDA build runs; no GPU, no weights.

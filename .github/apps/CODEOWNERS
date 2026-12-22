@@ -18,3 +18,14 @@
 /tools/glm53_pair_memory_windows.cpp @dreamference/engine
 /tools/ragon_glm53_pair.cpp @dreamference/engine
 /docs/stage-link.md @dreamference/engine
+/src/advisor/mac_stage.hpp                    @dreamference/engine
+/src/advisor/mac_stage.cpp                    @dreamference/engine
+/src/advisor/mac_stage_load.hpp               @dreamference/engine
+/src/advisor/mac_stage_load.cpp               @dreamference/engine
+/src/backend/metal/stage_ranges.hpp           @dreamference/engine
+/src/backend/metal/stage_ranges.cpp           @dreamference/engine
+/src/backend/metal/stage_buffers.hpp          @dreamference/engine
+/src/backend/metal/stage_buffers.mm           @dreamference/engine
+/tests/mac_stage_tests.cpp                    @dreamference/engine
+/tests/mac_stage_load_tests.cpp               @dreamference/engine
+/tests/metal_stage_tests.mm                   @dreamference/engine
