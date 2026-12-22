@@ -38,3 +38,7 @@
 /tests/mac_stage_pins.hpp                     @dreamference/engine
 /tests/mac_stage_proof.hpp                    @dreamference/engine
 /tests/tools/mac_stage_pins.py                @dreamference/engine
+/src/backend/metal/gpu_support.hpp            @dreamference/engine
+/tests/metal_compare.hpp                      @dreamference/engine
+/tests/metal_compare_tests.cpp                @dreamference/engine
+/tests/metal_gpu_support_tests.cpp            @dreamference/engine
