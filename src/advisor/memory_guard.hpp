@@ -20,6 +20,10 @@
 #include <thread>
 #include <utility>
 
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
+
 #include "core/meminfo.hpp"
 
 namespace ragon::advisor {
@@ -30,7 +34,7 @@ inline constexpr int kLowMemoryExit = 75;  // EX_TEMPFAIL: run again once the bo
 inline constexpr const char* kMeminfo = "/proc/meminfo";
 
 // Why a stage that plans to hold `planned` bytes must not load with `avail_mb` available; empty when it may. An
-// unreadable MemAvailable (-1) refuses too: the stages run on Linux only, where it always reads.
+// unreadable sample (-1) refuses too.
 inline std::string refuse_load(long avail_mb, size_t planned, long reserve_mb = kStartReserveMb) {
   // Whole MiB rounded up without adding to `planned`: planned + 1 MiB - 1 wraps to 0 in size_t's last MiB.
   const int64_t need_mb = int64_t(planned >> 20) + ((planned & ((size_t(1) << 20) - 1)) != 0);
@@ -121,22 +125,85 @@ struct StageMemory {
 // Take a fresh sample for admission or the watchdog using the counters for this platform.
 StageMemory stage_memory();
 
-// Reads MemAvailable from `path` every `period` on a thread of its own, from construction to destruction, and calls
-// `on_low(avail_mb)` once when a reading is below `floor_mb`; then it stops reading. An unreadable reading is skipped
-// (refuse_load judged readability before the load). The default on_low exits the process: exit_low.
+inline constexpr long kMacHeadroomMb = 16 * 1024;
+inline constexpr uint64_t kMacWiredCeiling = uint64_t{48} << 30;
+
+// Pressure and available memory are independent on Darwin. Only a normal pressure level
+// (1) is admissible, even if the kernel still reports enough available bytes.
+template <typename Read>
+long mac_stage_available_mb(Read read) {
+  int pressure = 0;
+  if (!read("kern.memorystatus_vm_pressure_level", pressure) || pressure != 1) return -1;
+  int percent = -1;
+  uint64_t memsize = 0;
+  if (!read("kern.memorystatus_level", percent) || !read("hw.memsize", memsize)) return -1;
+  if (percent < 0 || percent > 100 || !memsize) return -1;
+  // Retain the remainder: dividing first would lose a MiB at exactly 16 GiB free.
+  const auto available = (memsize / 100) * percent + (memsize % 100) * percent / 100;
+  return static_cast<long>(available >> 20);
+}
+
+// The admission and watchdog rule of a stage: the Mac chain's, or the limits of the box itself (StageMemory).
+struct StageMemoryPolicy {
+  using Reader = std::function<long()>;
+  bool mac_chain;
+  std::function<StageMemory()> sample;
+
+  std::string refuse_stage_load(size_t planned) const {
+    if (mac_chain && planned > kMacWiredCeiling) return "stage exceeds the 48 GiB wired ceiling";
+    const StageMemory memory = sample();
+    if (!mac_chain) return memory.refusal(planned);
+    if (memory.host_mb < 0) return "Darwin memory pressure or unavailable memory reading";
+    return refuse_load(memory.host_mb, planned, kMacHeadroomMb);
+  }
+
+  // The watchdog's reading. An unknown dedicated or commit counter cannot establish headroom during loading.
+  long available_mb() const {
+    const StageMemory memory = sample();
+    const long available = memory.available_mb();
+    return memory.dedicated && available < 0 ? 0L : available;
+  }
+};
+
+inline StageMemoryPolicy linux_stage_memory(std::string path = kMeminfo) {
+  return {false, [path = std::move(path)] { return StageMemory{mem_available_mb(path)}; }};
+}
+
+inline StageMemoryPolicy darwin_stage_memory(const char* advisor_mac_chain, StageMemoryPolicy::Reader available,
+                                           std::string pair_meminfo = kMeminfo) {
+  if (advisor_mac_chain && std::string(advisor_mac_chain) == "1")
+    return {true, [available = std::move(available)] { return StageMemory{available()}; }};
+  return linux_stage_memory(std::move(pair_meminfo));
+}
+
+inline StageMemoryPolicy stage_memory_policy() {
+#ifdef __APPLE__
+  auto policy = darwin_stage_memory(std::getenv("RAGON_ADVISOR_MAC_CHAIN"), [] {
+    return mac_stage_available_mb([](const char* name, auto& value) {
+      size_t size = sizeof value;
+      return sysctlbyname(name, &value, &size, nullptr, 0) == 0 && size == sizeof value;
+    });
+  });
+  if (policy.mac_chain) return policy;
+#endif
+  return {false, stage_memory};
+}
+
+// From the first weight allocation through serving, sample every period. Linux skips an
+// unreadable runtime sample. The Mac chain defers on pressure, a failed read or low headroom.
 class MemoryWatchdog {
  public:
   using OnLow = std::function<void(long avail_mb)>;
 
   explicit MemoryWatchdog(std::string path = kMeminfo, long floor_mb = kFloorMb,
                           std::chrono::milliseconds period = std::chrono::milliseconds(100), OnLow on_low = exit_low)
-      : MemoryWatchdog([path = std::move(path)] { return mem_available_mb(path); }, floor_mb, period, std::move(on_low)) {}
+      : MemoryWatchdog(linux_stage_memory(std::move(path)), floor_mb, period, std::move(on_low)) {}
 
-  explicit MemoryWatchdog(std::function<long()> available, long floor_mb = kFloorMb,
-                          std::chrono::milliseconds period = std::chrono::milliseconds(100), OnLow on_low = exit_low)
-      : available_(std::move(available)), floor_mb_(floor_mb), period_(period), on_low_(std::move(on_low)) {
-    thread_ = std::thread([this] { run(); });
-  }
+  explicit MemoryWatchdog(const StageMemoryPolicy& policy,
+                          std::chrono::milliseconds period = std::chrono::milliseconds(100))
+      : MemoryWatchdog(policy, policy.mac_chain ? kMacHeadroomMb : kFloorMb, period,
+                       policy.mac_chain ? exit_mac_low : exit_low) {}
+
   ~MemoryWatchdog() {
     {
       std::lock_guard<std::mutex> l(m_);
@@ -160,11 +227,25 @@ class MemoryWatchdog {
   }
 
  private:
+  MemoryWatchdog(StageMemoryPolicy policy, long floor_mb, std::chrono::milliseconds period, OnLow on_low)
+      : policy_(std::move(policy)), floor_mb_(floor_mb), period_(period), on_low_(std::move(on_low)) {
+    thread_ = std::thread([this] { run(); });
+  }
+
+  static void exit_mac_low(long available) {
+    if (available < 0)
+      std::fprintf(stderr, "memory guard: Darwin memory pressure or unavailable memory reading; deferring stage\n");
+    else
+      std::fprintf(stderr, "memory guard: %ld MiB available, below 16 GiB; deferring stage\n", available);
+    std::fflush(stderr);
+    std::_Exit(kLowMemoryExit);
+  }
+
   void run() {
     std::unique_lock<std::mutex> l(m_);
     while (!stop_) {
-      const long avail = available_();
-      if (avail >= 0 && avail < floor_mb_) {
+      const long avail = policy_.available_mb();
+      if (avail < floor_mb_ && (policy_.mac_chain || avail >= 0)) {
         l.unlock();
         on_low_(avail);
         return;
@@ -173,7 +254,7 @@ class MemoryWatchdog {
     }
   }
 
-  std::function<long()> available_;
+  StageMemoryPolicy policy_;
   long floor_mb_;
   std::chrono::milliseconds period_;
   OnLow on_low_;
