@@ -141,6 +141,7 @@ add_test(NAME mac_stage_command_built COMMAND ragon-mac-stage-command-tests $<TA
 # The chain's DeltaNet block: the CPU reference against the published model code's values (host only), and the Metal
 # operators against the reference. A checkpoint's directory as a second argument adds layer 0's own weights to both.
 add_executable(ragon-flash-next-tests tests/flash_next_tests.cpp)
+target_compile_features(ragon-flash-next-tests PRIVATE cxx_std_20)
 target_include_directories(ragon-flash-next-tests PRIVATE src tests)
 target_link_libraries(ragon-flash-next-tests PRIVATE nlohmann_json::nlohmann_json Threads::Threads)
 add_test(NAME flash_next COMMAND ragon-flash-next-tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/flash_next)
