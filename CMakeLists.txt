@@ -251,6 +251,8 @@ add_executable(ragon-glm53-config-tests tests/glm53_config_tests.cpp src/core/gl
 target_include_directories(ragon-glm53-config-tests PRIVATE src)
 target_link_libraries(ragon-glm53-config-tests PRIVATE nlohmann_json::nlohmann_json)
 add_test(NAME glm53_config COMMAND ragon-glm53-config-tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53)
+add_executable(ragon-glm53-linear-order-tests bench/glm53_linear/order_test.cpp)  # host only: the blocked projection's order
+add_test(NAME glm53_linear_order COMMAND ragon-glm53-linear-order-tests)
 
 # The advisor engine's stage link (docs/stage-link.md): host only, always encrypted, so built where OpenSSL 3 is found.
 find_package(OpenSSL 3)
@@ -420,6 +422,13 @@ foreach(k ${GLM53_KINDS})
   add_test(NAME glm53_${k} COMMAND ragon-glm53-${k}-tests ${CMAKE_CURRENT_BINARY_DIR}/glm53_fixtures)
   set_tests_properties(glm53_${k} PROPERTIES FIXTURES_REQUIRED glm53_fixtures)
 endforeach()
+# The blocked BF16 projection for prompt chunks, a candidate under measurement (bench/glm53_linear/bench.cu has the
+# rule): the test compares its bits with the stage's kernel; run without --check for the times.
+add_executable(glm53-linear-bench bench/glm53_linear/bench.cu bench/glm53_linear/wide.cu)
+set_source_files_properties(bench/glm53_linear/wide.cu PROPERTIES COMPILE_OPTIONS -fmad=false)
+target_include_directories(glm53-linear-bench PRIVATE tests)
+target_link_libraries(glm53-linear-bench PRIVATE ragon_core)
+add_test(NAME glm53_linear_wide COMMAND glm53-linear-bench --check)
 # The GLM-5.3 stages' memory guard (host only): the load refusal and the watchdog on a fake /proc/meminfo (the
 # exit-code check forks: not on Windows, where the stages do not run).
 if(NOT WIN32)
