@@ -87,7 +87,8 @@ void linear(const gpu::bf16* x, int M, const WT& w, int N, int K, OutT* y, gpu::
 template <typename WT>
 void embed(const int* tokens, int M, const WT& embed, int D, gpu::bf16* streams, gpu::Stream s) {
   if (M <= 0) throw std::invalid_argument("glm53 embed_streams: M > 0");
-  launch_kernel("glm53_embed", embed_kernel<WT>, dim3((D + 255) / 256, M), dim3(256), 0, s, tokens, embed, D, streams);
+  launch_kernel(launch_name<WT>("glm53_embed", "glm53_embed_w8"), embed_kernel<WT>, dim3((D + 255) / 256, M), dim3(256),
+                0, s, tokens, embed, D, streams);
 }
 
 }  // namespace

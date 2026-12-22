@@ -2,11 +2,15 @@
 // the Windows pair needs it to fit 84 GiB). Rule: row n of a BF16 matrix [N][K] is stored as q[n][k], an int8 in
 // [-127, 127], and one F32 scale s[n] = float(peak / 127) with peak = max |w[n][k]| (a zero row: s = 1; a tiny row:
 // s >= 2^-149), q = round half to even of w / s in F64. This is the Windows packer's rule bit for bit, so
-// |w - s q| <= s / 2. A kernel reads the element as s[n] * float(q) in F32 and then does what it did with the BF16
-// value. The front stage's 8.87 GB of BF16 matrices take 4.44 GB.
+// |w - s q| <= s / 2. A row that holds a NaN or an infinity has no such scale: its s is NaN and w8_refuse_nonfinite
+// rejects the matrix, as the Windows packer does (a max over magnitudes would drop the NaN and store a finite row). A
+// kernel reads the element as s[n] * float(q) in F32 and then does what it did with the BF16 value. The front stage's
+// 8.87 GB of BF16 matrices take 4.44 GB.
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <string>
+#include <type_traits>
 
 #include "backend/device.hpp"
 
@@ -17,14 +21,24 @@ struct W8 {
   const float* s = nullptr;   // [N]
 };
 
-// Packs a device BF16 matrix [N][K] into q [N][K] and s [N] on the stream.
+// Packs a device BF16 matrix [N][K] into q [N][K] and s [N] on the stream. The caller owes w8_refuse_nonfinite on s
+// once the stream has run.
 void w8_pack(const gpu::bf16* w, int64_t N, int64_t K, int8_t* q, float* s, gpu::Stream st);
-// The same rule on the host, BF16 given as its 16 bits (the tests' reference and the other loaders').
-void w8_pack_host(const uint16_t* w, int64_t N, int64_t K, int8_t* q, float* s);
+// The same rule on the host, BF16 given as its 16 bits (the tests' reference and the other loaders'); refuses a
+// non-finite element of `name` itself.
+void w8_pack_host(const uint16_t* w, int64_t N, int64_t K, int8_t* q, float* s, const std::string& name);
+// Throws std::runtime_error naming `name` and its first bad row if a scale of s [N] (host memory) is not finite.
+void w8_refuse_nonfinite(const float* s, int64_t N, const std::string& name);
+
+// A launch's name by the weight type its kernel reads, so a trace, or a test that skips one, tells the two apart.
+template <typename WT>
+constexpr const char* launch_name(const char* bf16, const char* w8) {
+  return std::is_same_v<WT, W8> ? w8 : bf16;
+}
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
 // The element a kernel reads, w[row][col] of a matrix [N][K]: the BF16 value, or s[row] * float(q) in F32. Kernels
-// are written once over the weight type; the BF16 form stays for the fixture tests.
+// are written once over the weight type.
 __device__ __forceinline__ float w_at(const gpu::bf16* w, size_t row, size_t K, size_t col) {
   return __bfloat162float(w[row * K + col]);
 }

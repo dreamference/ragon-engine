@@ -380,8 +380,8 @@ void append(const DsaCache& c, int p, int M, const gpu::bf16* kv, const gpu::bf1
   need(p >= 0 && M > 0, "dsa_append: p >= 0, M > 0");
   rmsnorm(kv, kv_a_norm, M, kMlaLatent, 1e-5f, c.latent + static_cast<size_t>(p) * kMlaLatent, s);
   const int groups = (p + M - 1) / kIndexPool - p / kIndexPool + 1;
-  launch_kernel("glm53_index_append", index_append_kernel<WT>, dim3(groups), dim3(kIndexKeyDim), 0, s, p, M, ik,
-                k_norm_w, k_norm_b, gate, ape, c.pooled, c.tail);
+  launch_kernel(launch_name<WT>("glm53_index_append", "glm53_index_append_w8"), index_append_kernel<WT>, dim3(groups),
+                dim3(kIndexKeyDim), 0, s, p, M, ik, k_norm_w, k_norm_b, gate, ape, c.pooled, c.tail);
 }
 
 template <typename WT>
@@ -391,12 +391,12 @@ void attend(const gpu::bf16* q, const DsaCache& c, const int* sel, const WT& kv_
   auto* q_abs = static_cast<gpu::bf16*>(scratch);
   gpu::bf16* o_lat = q_abs + static_cast<size_t>(M) * heads * kMlaLatent;
   const int tiles = (M + kRows - 1) / kRows;
-  launch_kernel("glm53_mla_absorb", absorb_kernel<WT>, dim3(heads, tiles), dim3(kMlaLatent), 0, s, q, kv_b, M, heads,
-                q_abs);
+  launch_kernel(launch_name<WT>("glm53_mla_absorb", "glm53_mla_absorb_w8"), absorb_kernel<WT>, dim3(heads, tiles),
+                dim3(kMlaLatent), 0, s, q, kv_b, M, heads, q_abs);
   launch_kernel("glm53_dsa_attend", attend_kernel, dim3(heads, M), dim3(kAttThreads), 0, s, q_abs, c.latent, sel,
                 heads, o_lat, trace);
-  launch_kernel("glm53_mla_expand", expand_kernel<WT>, dim3(heads, kMlaHeadDim / 8, tiles), dim3(256), 0, s, o_lat,
-                kv_b, M, heads, out);
+  launch_kernel(launch_name<WT>("glm53_mla_expand", "glm53_mla_expand_w8"), expand_kernel<WT>,
+                dim3(heads, kMlaHeadDim / 8, tiles), dim3(256), 0, s, o_lat, kv_b, M, heads, out);
 }
 
 }  // namespace

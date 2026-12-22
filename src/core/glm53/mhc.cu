@@ -204,8 +204,8 @@ void pre(const gpu::bf16* x, const WT& fn, const float* base, const float* scale
   while (groups < kHcWeights && M * groups < 64) {
     do ++groups; while (kHcWeights % groups);
   }
-  launch_kernel("glm53_mhc_project", mhc_project_kernel<WT>, dim3(M, groups), dim3(kThreads), 0, s, x, fn, D, eps,
-                parts);
+  launch_kernel(launch_name<WT>("glm53_mhc_project", "glm53_mhc_project_w8"), mhc_project_kernel<WT>, dim3(M, groups),
+                dim3(kThreads), 0, s, x, fn, D, eps, parts);
   launch_kernel("glm53_mhc_mix", mhc_mix_kernel, dim3(M), dim3(kThreads), 0, s, x, static_cast<const float*>(parts),
                 base, scale, D, post, comb, collapsed);
 }
