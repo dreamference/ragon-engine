@@ -22,6 +22,7 @@
 #include <cstring>
 #include <random>
 #include <stdexcept>
+#include <utility>
 
 #include <nlohmann/json.hpp>
 
@@ -169,23 +170,43 @@ Link::Link(LinkConfig cfg) : cfg_(std::move(cfg)) {
   } else {
     port_ = cfg_.port;
   }
-  io_ = std::thread([this] { io_loop(); });
-  helper_ = std::thread([this] { cfg_.listen ? acceptor_loop() : connector_loop(); });
+  try {
+    lifecycle_ = std::thread([this] { lifecycle_loop(); });
+    io_ = std::thread([this] { io_loop(); });
+    helper_ = std::thread([this] { cfg_.listen ? acceptor_loop() : connector_loop(); });
+  } catch (...) {
+    stop();
+    throw;
+  }
 }
 
 Link::~Link() { stop(); }
 
+bool Link::stopped() const {
+  std::lock_guard lk(mu_);
+  return stopping_;
+}
+
 void Link::stop() {
+  std::lock_guard join(stop_mu_);
   {
     std::lock_guard lk(mu_);
     if (stopping_) return;
     stopping_ = true;
+    if (handshake_fd_ >= 0) shutdown(handshake_fd_, SHUT_RDWR);
+    incoming_.reset();
   }
   cv_.notify_all();
   wake();
   if (io_.joinable()) io_.join();
   if (helper_.joinable()) helper_.join();
-  if (incoming_) close_conn(*incoming_);
+  {
+    std::lock_guard lk(mu_);
+    io_finished_ = true;
+  }
+  cv_.notify_all();
+  if (lifecycle_.joinable()) lifecycle_.join();
+  std::lock_guard lk(mu_);
   if (listen_fd_ >= 0) close(listen_fd_);
   for (int fd : wake_) {
     if (fd >= 0) close(fd);
@@ -207,6 +228,59 @@ void Link::close_conn(Conn& c) {
   c.fd = -1;
 }
 
+Link::Conn::~Conn() { Link::close_conn(*this); }
+
+Link::Conn::Conn(Conn&& other) noexcept { *this = std::move(other); }
+
+Link::Conn& Link::Conn::operator=(Conn&& other) noexcept {
+  Link::close_conn(*this);
+  fd = std::exchange(other.fd, -1);
+  ssl = std::exchange(other.ssl, nullptr);
+  epoch = other.epoch;
+  peer = std::move(other.peer);
+  peer_key = other.peer_key;
+  peer_window = other.peer_window;
+  return *this;
+}
+
+void Link::attach(EpochOwner& owner) {
+  std::lock_guard registration(owners_mu_);
+  std::lock_guard lk(mu_);
+  owners_.push_back(&owner);
+  ++owner_count_;
+}
+
+void Link::detach(EpochOwner& owner) {
+  std::lock_guard registration(owners_mu_);
+  std::lock_guard lk(mu_);
+  owners_.erase(std::find(owners_.begin(), owners_.end(), &owner));
+  --owner_count_;
+}
+
+void Link::abort_epoch(uint32_t epoch) {
+  std::lock_guard lk(mu_);
+  if (epoch && epoch == epoch_) shutdown(conn_fd_, SHUT_RDWR);
+}
+
+void Link::lifecycle_loop() {
+  std::unique_lock lk(mu_);
+  for (;;) {
+    cv_.wait(lk, [&] { return draining_ || io_finished_; });
+    if (!draining_) return;
+    const auto epoch = draining_;
+    lk.unlock();
+    {
+      std::lock_guard registration(owners_mu_);
+      for (auto* owner : owners_) owner->release_epoch(epoch);
+    }
+    lk.lock();
+    draining_ = 0;
+    ++releases_;
+    cv_.notify_all();
+    wake();
+  }
+}
+
 uint32_t Link::epoch() const {
   std::lock_guard lk(mu_);
   return epoch_;
@@ -223,6 +297,9 @@ LinkStats Link::stats() const {
   LinkStats s;
   s.epoch = epoch_;
   s.connections = connections_;
+  s.releases = releases_;
+  s.blocked_sends = blocked_sends_;
+  s.pending = incoming_ ? incoming_->epoch : 0;
   s.last_failure = last_failure_;
   s.ping_rtt_ms.assign(rtt_ms_.begin(), rtt_ms_.end());
   s.frames_sent = frames_sent_;
@@ -257,9 +334,10 @@ Code Link::send(uint32_t epoch, Header h, std::vector<uint8_t> payload, Ms wait)
     auto it = out_.find(h.session);
     uint64_t outstanding = it == out_.end() ? 0 : it->second.outstanding;
     if (outstanding + payload.size() <= peer_window_) break;
-    if (cv_.wait_until(lk, deadline) == std::cv_status::timeout && Clock::now() >= deadline) {
-      return Code::kWindowFull;
-    }
+    if (Clock::now() >= deadline) return Code::kWindowFull;
+    ++blocked_sends_;
+    cv_.wait_until(lk, deadline);
+    --blocked_sends_;
   }
   // The bytes count against the window only once the message is queued: an allocation that fails (the session's
   // entry, the queue's block) queues nothing, charges nothing and answers kOom, so no credit is held for bytes never
@@ -276,28 +354,17 @@ Code Link::send(uint32_t epoch, Header h, std::vector<uint8_t> payload, Ms wait)
   } catch (const std::bad_alloc&) {
     return Code::kOom;
   }
-  lk.unlock();
   wake();
   return Code::kNone;
 }
 
-bool Link::next(Event* e, Ms wait) {
+bool Link::next(Event* e, Ms wait, uint32_t expected_epoch) {
   std::unique_lock lk(mu_);
-  cv_.wait_for(lk, wait, [&] { return stopping_ || !events_.empty() || lost_n_ > 0; });
-  if (lost_n_ > 0 && lost_[0].ahead == 0) {  // a DOWN that could not be queued, in its place
-    e->type = Event::Type::kDown;
-    e->epoch = lost_[0].epoch;
-    e->code = lost_[0].code;
-    e->why.clear();
-    e->msg = Message{};
-    std::move(lost_.begin() + 1, lost_.begin() + lost_n_, lost_.begin());
-    --lost_n_;
-    return true;
-  }
-  if (events_.empty()) return false;
+  auto lost = [&] { return expected_epoch && expected_epoch != epoch_; };
+  cv_.wait_for(lk, wait, [&] { return stopping_ || lost() || !events_.empty(); });
+  if (lost() || events_.empty()) return false;
   *e = std::move(events_.front());
   events_.pop_front();
-  for (size_t i = 0; i < lost_n_; ++i) --lost_[i].ahead;
   if (e->type == Event::Type::kMessage && e->epoch == epoch_ && epoch_ != 0) {
     // The stage took the message: its bytes leave the window and go back to the sender as credit. The frames that
     // brought them made the session's entry, so this moves bytes within it and allocates nothing: a message is
@@ -309,7 +376,6 @@ bool Link::next(Event* e, Ms wait) {
       it->second.due += n;
       if (it->second.held == 0 && it->second.due == 0) received_.erase(it);
       if (n > 0) {
-        lk.unlock();
         wake();
       }
     }
@@ -327,11 +393,13 @@ std::optional<Link::Conn> Link::dial(std::string* why) {
     *why = "resolve " + cfg_.host + ": " + gai_strerror(rc);
     return std::nullopt;
   }
+  std::unique_ptr<addrinfo, decltype(&freeaddrinfo)> addresses(res, freeaddrinfo);
   Conn c;
   *why = "no address";
   for (addrinfo* a = res; a && c.fd < 0; a = a->ai_next) {
     int fd = socket(a->ai_family, a->ai_socktype | SOCK_CLOEXEC, a->ai_protocol);
     if (fd < 0) continue;
+    c.fd = fd;
     set_nonblocking(fd, true);
     int r = connect(fd, a->ai_addr, a->ai_addrlen);
     if (r != 0 && errno == EINPROGRESS) {
@@ -348,20 +416,13 @@ std::optional<Link::Conn> Link::dial(std::string* why) {
     }
     if (r == 0) {
       set_nonblocking(fd, false);
-      c.fd = fd;
     } else {
       *why = "connect: " + std::string(strerror(errno));
-      close(fd);
+      close_conn(c);
     }
   }
-  freeaddrinfo(res);
   if (c.fd < 0) return std::nullopt;
-  tune(c.fd, cfg_.handshake_timeout);
-  c.ssl = tls_->handshake(c.fd, why);
-  if (!c.ssl || !hello_exchange(c, true, why)) {
-    close_conn(c);
-    return std::nullopt;
-  }
+  if (!validate(c, true, why)) return std::nullopt;
   return c;
 }
 
@@ -375,6 +436,24 @@ std::string Link::identity_mismatch(const Identity& peer, uint64_t peer_window) 
   if (peer.stage != want) return "stage " + std::to_string(peer.stage) + " where " + std::to_string(want) + " belongs";
   if (peer_window < cfg_.max_message) return "the peer's window is below the largest message";
   return {};
+}
+
+bool Link::validate(Conn& c, bool dialer, std::string* why) {
+  {
+    std::lock_guard lk(mu_);
+    if (stopping_ || incoming_) return false;
+    handshake_fd_ = c.fd;
+  }
+  struct Handshake {
+    Link& link;
+    ~Handshake() {
+      std::lock_guard lk(link.mu_);
+      link.handshake_fd_ = -1;
+    }
+  } handshake{*this};
+  tune(c.fd, cfg_.handshake_timeout);
+  c.ssl = tls_->handshake(c.fd, why);
+  return c.ssl && hello_exchange(c, dialer, why);
 }
 
 bool Link::hello_exchange(Conn& c, bool dialer, std::string* why) {
@@ -475,20 +554,24 @@ void Link::connector_loop() {
     if (stopping_) break;
     lk.unlock();
     std::string why;
-    std::optional<Conn> c = dial(&why);
+    std::optional<Conn> c;
+    try {
+      c = dial(&why);
+    } catch (const std::bad_alloc&) {
+      why.clear();
+    }
     lk.lock();
     if (c) {
-      if (stopping_) {
-        close_conn(*c);
-        break;
+      if (stopping_) break;
+      offer_locked(std::move(*c));
+      cv_.wait(lk, [&] { return stopping_ || !incoming_; });
+      if (epoch_) {
+        backoff = cfg_.reconnect_min;
+        continue;
       }
-      incoming_ = std::move(*c);
-      backoff = cfg_.reconnect_min;
-      wake();
-      cv_.wait(lk, [&] { return stopping_ || !incoming_; });  // adopted: epoch_ is set in the same step
-      continue;
+    } else {
+      last_failure_ = std::move(why);
     }
-    last_failure_ = why;
     cv_.wait_for(lk, backoff, [&] { return stopping_; });
     backoff = std::min(backoff * 2, cfg_.reconnect_max);
   }
@@ -505,22 +588,62 @@ void Link::acceptor_loop() {
     if (poll(&p, 1, 100) != 1) continue;
     int fd = accept4(listen_fd_, nullptr, nullptr, SOCK_CLOEXEC);
     if (fd < 0) continue;
-    tune(fd, cfg_.handshake_timeout);
     Conn c;
     c.fd = fd;
-    std::string why;
-    c.ssl = tls_->handshake(fd, &why);
-    if (!c.ssl || !hello_exchange(c, false, &why)) {
-      close_conn(c);
+    try {
+      std::string why;
+      if (!validate(c, false, &why)) {
+        if (why.empty()) continue;
+        std::lock_guard lk(mu_);
+        last_failure_ = "refused a connection: " + why;
+        continue;
+      }
       std::lock_guard lk(mu_);
-      last_failure_ = "refused a connection: " + why;
-      continue;
+      offer_locked(std::move(c));
+    } catch (const std::bad_alloc&) {
+      // Only this candidate owns the socket. The active epoch stays usable.
     }
-    std::lock_guard lk(mu_);
-    if (incoming_) close_conn(*incoming_);
-    incoming_ = std::move(c);
-    wake();
   }
+}
+
+void Link::offer_locked(Conn c) {
+  if (stopping_ || incoming_) return;
+  set_nonblocking(c.fd, true);
+  pending_deadline_ = Clock::now() + Ms(5000);
+  incoming_.emplace(std::move(c));
+  wake();
+}
+
+void Link::check_pending_locked() {
+  if (!incoming_) return;
+  if (epoch_) drop_locked(Code::kPeerLost, "replaced by a new connection from the peer");
+  auto& candidate = *incoming_;
+  pollfd p{candidate.fd, POLLIN, 0};
+#ifdef POLLRDHUP
+  p.events |= POLLRDHUP;
+#endif
+  poll(&p, 1, 0);
+  bool dead = p.revents & (POLLERR | POLLHUP | POLLNVAL);
+#ifdef POLLRDHUP
+  dead = dead || (p.revents & POLLRDHUP);
+#endif
+  if (!dead && (p.revents & POLLIN)) {
+    uint8_t byte;
+    const auto n = SSL_peek(candidate.ssl, &byte, 1);
+    if (n <= 0) {
+      const auto err = SSL_get_error(candidate.ssl, n);
+      dead = err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE;
+    }
+  }
+  if (dead || Clock::now() >= pending_deadline_) {
+    incoming_.reset();
+  } else if (!draining_) {
+    Conn c = std::move(candidate);
+    incoming_.reset();
+    cv_.notify_all();  // also when allocating the checker's state fails
+    adopt_locked(std::move(c));
+  }
+  cv_.notify_all();
 }
 
 void Link::drop_oom() {
@@ -544,27 +667,27 @@ void Link::drop_locked(Code code, const std::string& why) {
   roff_ = 0;
   assembling_.clear();
   ctrl_.clear();
-  Event e;
+  Event& e = reserved_down_.front();
+  draining_ = epoch_;
   e.type = Event::Type::kDown;
   e.epoch = epoch_;
   e.code = code;
   epoch_ = 0;
   conn_fd_ = -1;
   peer_window_ = 0;
-  out_.clear();  // queued messages of the dead connection's conversations are dropped with them
+  out_.clear();
   received_.clear();
-  // The connection is down from here (epoch 0: every send answers kPeerLost). Its reason in words is best effort; its
-  // DOWN event is not: a stage frees the connection's conversations on it, so one that cannot be queued is kept in a
-  // fixed slot and next() hands it out in its place.
   try {
     e.why = why;
     last_failure_ = why;
   } catch (const std::bad_alloc&) {
   }
-  try {
-    events_.push_back(std::move(e));
-  } catch (const std::bad_alloc&) {
-    if (lost_n_ < lost_.size()) lost_[lost_n_++] = LostDown{e.epoch, code, events_.size()};
+  if (owner_count_) {
+    // Model owners get DOWN on the lifecycle thread. Discard stale messages even with no request pumping next().
+    events_.clear();
+    reserved_down_.clear();
+  } else {
+    events_.splice(events_.end(), reserved_down_);
   }
   cv_.notify_all();
 }
@@ -575,7 +698,6 @@ void Link::drop(Code code, const std::string& why) {
 }
 
 void Link::adopt_locked(Conn c) {
-  set_nonblocking(c.fd, true);
   set_timeouts(c.fd, Ms(0));
 #ifdef __linux__
   // The kernel takes a write only while less than one fragment waits unsent: bytes in the kernel are past the
@@ -593,9 +715,10 @@ void Link::adopt_locked(Conn c) {
     e.type = Event::Type::kUp;
     e.epoch = c.epoch;
     e.why = fingerprint(c.peer_key);
+    reserved_down_.emplace_back();
     events_.push_back(std::move(e));
   } catch (const std::bad_alloc&) {
-    close_conn(c);
+    reserved_down_.clear();
     throw;
   }
   checker_ = std::move(checker);
@@ -757,14 +880,7 @@ void Link::io_loop() {
       {
         std::unique_lock lk(mu_);
         if (stopping_) break;
-        if (incoming_) {
-          // The listener's peer came back on a new connection: the old one is dead even if no error showed yet.
-          if (conn_.fd >= 0) drop_locked(Code::kPeerLost, "replaced by a new connection from the peer");
-          Conn c = std::move(*incoming_);
-          incoming_.reset();
-          adopt_locked(std::move(c));
-          continue;
-        }
+        check_pending_locked();
       }
       if (conn_.fd < 0) {
         pollfd p{wake_[0], POLLIN, 0};
