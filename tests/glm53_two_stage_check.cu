@@ -1,7 +1,8 @@
 // Rung d, in-process form: stage 0 and stage 1 of a checkpoint in one process, the streams handed over in memory,
 // against one stage holding every layer, embedding and head. Usage:
-//   ragon-glm53-two-stage-check CKPT_DIR CUT TOKENS STEPS
-// prefills TOKENS (comma-separated ids), then takes STEPS greedy decode steps. Pass: every logit of the prefill and of
+//   ragon-glm53-two-stage-check CKPT_DIR CUT TOKENS STEPS [w8|bf16]
+// prefills TOKENS (comma-separated ids), then takes STEPS greedy decode steps, the matrices held
+// in the given form (default w8, as the pair tool's). Pass: every logit of the prefill and of
 // every step bit-identical, and so every greedy token. A whole real checkpoint does not fit one box (204 GB), so this
 // form runs on tests/glm53/synth_ckpt.py's checkpoint; on real weights rung d is the two-box run against itself.
 #include "glm53/check.hpp"
@@ -34,9 +35,10 @@ struct Runner {
   std::vector<std::unique_ptr<Glm53Model>> m;
   std::vector<Glm53Session> ses;
 
-  Runner(const std::string& ckpt, const Glm53Config& cfg, const std::vector<Glm53Stage>& stages, int max_chunk) {
+  Runner(const std::string& ckpt, const Glm53Config& cfg, const std::vector<Glm53Stage>& stages, int max_chunk,
+         ragon::Glm53WeightFormat format) {
     for (const Glm53Stage& st : stages) {
-      w.push_back(std::make_unique<Glm53Weights>(ckpt, cfg, st));
+      w.push_back(std::make_unique<Glm53Weights>(ckpt, cfg, st, format));
       m.push_back(std::make_unique<Glm53Model>(*w.back(), max_chunk, 4096));
       ses.push_back(m.back()->open_session());
     }
@@ -68,8 +70,9 @@ int argmax_last(const std::vector<float>& logits, int M, int vocab) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc < 5) { std::fprintf(stderr, "usage: %s CKPT_DIR CUT TOKENS STEPS\n", argv[0]); return 2; }
+  if (argc < 5) { std::fprintf(stderr, "usage: %s CKPT_DIR CUT TOKENS STEPS [w8|bf16]\n", argv[0]); return 2; }
   const std::string ckpt = argv[1];
+  const ragon::Glm53WeightFormat format = ragon::glm53_weight_format(argc > 5 ? argv[5] : "w8");
   const int cut = std::stoi(argv[2]), steps = std::stoi(argv[4]);
   std::vector<int> tokens;
   {
@@ -78,8 +81,8 @@ int main(int argc, char** argv) {
   }
   const Glm53Config cfg = Glm53Config::from_file(ckpt + "/config.json");
   const int M = static_cast<int>(tokens.size()), V = cfg.vocab, D = cfg.hidden;
-  Runner one(ckpt, cfg, {Glm53Stage{0, 0, cfg.layers, true, true}}, M);
-  Runner two(ckpt, cfg, ragon::glm53_stages(cfg, cut), M);
+  Runner one(ckpt, cfg, {Glm53Stage{0, 0, cfg.layers, true, true}}, M, format);
+  Runner two(ckpt, cfg, ragon::glm53_stages(cfg, cut), M, format);
   std::printf("layers %d, cut at %d: one stage vs stages 0-%d and %d-%d\n", cfg.layers, cut, cut - 1, cut,
               cfg.layers - 1);
 

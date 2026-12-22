@@ -1,6 +1,6 @@
 // Context reuse on GLM-5.3's real kernels (advisor/reuse.hpp): a prompt resumed from a stored prefix against the
 // same prompt computed from position 0, on one stage holding every layer. Usage:
-//   ragon-glm53-reuse-check CKPT_DIR
+//   ragon-glm53-reuse-check CKPT_DIR [w8|bf16]     (the matrices' form, default w8 as the pair tool's)
 // on tests/glm53/synth_ckpt.py's checkpoint (KDA and DSA layers, 1,000 tokens of vocabulary). Pass: every pick's
 // token and logit-row digest bit-identical to the uncached run's, at the resume point the rule gives, and the
 // stage's memory plan grown by exactly the store's budget. The prompts pass 2,051 positions, where the DSA indexer
@@ -65,19 +65,20 @@ class FaultStage final : public Glm53StageModel {
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc != 2) {
-    std::fprintf(stderr, "usage: ragon-glm53-reuse-check CKPT_DIR\n");
+  if (argc != 2 && argc != 3) {
+    std::fprintf(stderr, "usage: ragon-glm53-reuse-check CKPT_DIR [w8|bf16]\n");
     return 64;
   }
   const std::string dir = argv[1];
   try {
+    const ragon::Glm53WeightFormat format = ragon::glm53_weight_format(argc > 2 ? argv[2] : "w8");
     const int last = ragon::Glm53Config::from_file(dir + "/config.json").layers - 1;
     const size_t budget = size_t(512) << 20;
-    const size_t plain = Glm53StageModel::plan_bytes(dir, 0, last, kChunk, kContext, 1);
+    const size_t plain = Glm53StageModel::plan_bytes(dir, 0, last, kChunk, kContext, 1, format);
     const size_t with = ragon::advisor::plan_with_reuse(plain, budget);
     expect(with - plain == budget, "the memory plan counts the reuse store's budget (" +
                                        std::to_string(budget >> 20) + " MiB)");
-    FaultStage st(dir, 0, last, kChunk, kContext);
+    FaultStage st(dir, 0, last, kChunk, kContext, format);
     expect(st.reuse_align() == 4 && kStride % st.reuse_align() == 0,
            "states sit on whole groups of the indexer (align " + std::to_string(st.reuse_align()) + ")");
     std::printf("state %.1f MB, %zu bytes a position\n", st.reuse_state_bytes() / 1e6, st.reuse_kv_bytes());

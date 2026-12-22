@@ -4,8 +4,8 @@
 //
 // The identity is what decides the tokens: the binary (sha256 of the executable: a rebuild after a fix changes it),
 // the checkpoint (its revision file and a digest of its configs, index and weight file sizes), the cut and layer
-// count, the stop set and the prefill chunk. Per answer: max_new and the sha256 of the prompt's token ids (the chat
-// template's render, build_prompts.py's ids_sha256). A rerun after a fix, a new cut, another checkpoint or another
+// count, how the BF16 matrices are held, the stop set and the prefill chunk. Per answer: max_new and the sha256 of the
+// prompt's token ids (the chat template's render, build_prompts.py's ids_sha256). A rerun after a fix, a new cut, another checkpoint or another
 // --max-new is refused instead of keeping the old answers, which rung f would otherwise judge.
 #pragma once
 
@@ -22,6 +22,8 @@
 #include <vector>
 
 #include <nlohmann/json.hpp>
+
+#include "core/glm53_config.hpp"
 
 namespace ragon::advisor {
 
@@ -68,6 +70,25 @@ struct StageCheckpoint {
 
 // A pack manifest may live outside the stage store. The whole-model metadata identifies the run.
 StageCheckpoint stage_checkpoint(const std::string& dir, int stage, const std::filesystem::path& manifest = {});
+
+// What both stages of a pair must agree on besides the binary, one value each from the same option on both boxes.
+struct PairSettings {
+  nlohmann::ordered_json ckpt;  // checkpoint_identity
+  int cut = 0, layers = 0;      // stage 1's first layer; the model's layer count
+  std::vector<int> stage_cuts;  // --stage-cuts: every stage's first layer from stage 1 on; empty for the Spark pair
+  Glm53WeightFormat weights = Glm53WeightFormat::kW8;
+  uint32_t chunk = 0;           // the prefill chunk
+  size_t reuse_bytes = 0;       // context reuse's budget, 0 without it
+};
+
+// HELLO's manifest: the link refuses a peer whose manifest differs, so a pair with mixed settings never starts. The
+// weights are always named. With reuse (it changes the OPEN's exchange, pair.hpp) its stride is too, and the chunk: a
+// stored point is only right for runs with its chunk history. The budget may differ. With --stage-cuts every cut is
+// named, and the chunk, which the stages must share before the driver pipelines the prefill.
+std::string link_manifest(const PairSettings& s);
+
+// The run identity's settings: every key a resumed --out must match (the tool adds its stop set and force file).
+nlohmann::ordered_json run_identity(const PairSettings& s, const std::string& build_sha256);
 
 // A line of an earlier --out that the current run refuses to resume from.
 struct RunMismatch : std::runtime_error {
