@@ -105,13 +105,19 @@ class Tensors:
         for suffix in (".weight_scale_2", ".input_scale"):
             self.add(name + suffix, "F32", [1], struct.pack("<f", 1.0))
 
-    def write(self, directory: Path):
+    def write(self, directory: Path, holes: dict = {}):
+        """`holes`: name to shape of BF16 tensors of zeros that take no space in memory or on disk."""
+        end = len(self.data)
+        for name, shape in holes.items():
+            self.header[name] = {"dtype": "BF16", "shape": shape, "data_offsets": [end, end + 2 * math.prod(shape)]}
+            end += 2 * math.prod(shape)
         encoded = json.dumps(self.header).encode()
         encoded += b" " * (-len(encoded) % 8)
         with (directory / "model.safetensors").open("wb") as stream:
             stream.write(struct.pack("<Q", len(encoded)))
             stream.write(encoded)
             stream.write(self.data)
+            stream.truncate(8 + len(encoded) + end)
 
 
 def write_tokenizer(directory: Path) -> None:
@@ -146,6 +152,21 @@ def add_block(t: Tensors, layer: str) -> None:
     for name, rows, cols in (("gate_proj", INTERMEDIATE, HIDDEN), ("up_proj", INTERMEDIATE, HIDDEN),
                              ("down_proj", HIDDEN, INTERMEDIATE)):
         t.bf16(layer + "mlp." + name + ".weight", [rows, cols])
+
+
+def write_blank(directory: Path, max_context: int, vocab: int, eos: int) -> None:
+    """A target of zeros with one full-attention layer, for tests that look only at the prompt; without a tokenizer."""
+    write_config(directory, max_context, vocab, eos, ["full_attention"])
+    t, width = Tensors(), QUERY_HEADS * HEAD_DIM
+    t.bf16("model.norm.weight", [HIDDEN])
+    layer = "model.layers.0."
+    add_block(t, layer)
+    for name in ("q_norm", "k_norm"):
+        t.bf16(layer + "self_attn." + name + ".weight", [HEAD_DIM])
+    for name, rows, cols in (("q_proj", 2 * width, HIDDEN), ("k_proj", HEAD_DIM, HIDDEN), ("v_proj", HEAD_DIM, HIDDEN),
+                             ("o_proj", HIDDEN, width)):
+        t.fp8(layer + "self_attn." + name, [rows, cols], 1.0, {})
+    t.write(directory, holes={"model.embed_tokens.weight": [vocab, HIDDEN], "lm_head.weight": [vocab, HIDDEN]})
 
 
 def write_target(directory: Path, max_context: int) -> None:
