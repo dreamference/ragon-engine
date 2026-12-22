@@ -5,7 +5,7 @@
 // Host only, no model: the stand-in stage (link/standin.hpp) and tests/link_tests.cpp drive it.
 #pragma once
 
-#include <array>
+#include <list>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -69,12 +69,24 @@ struct Event {
 struct LinkStats {
   uint32_t epoch = 0;               // 0 while down
   uint64_t connections = 0;         // connections adopted so far
+  uint64_t releases = 0;            // epochs acknowledged by the local lifecycle consumer
+  size_t blocked_sends = 0;         // callers waiting on window credit
+  uint32_t pending = 0;             // validated candidate awaiting adoption
   std::string last_failure;         // the last connection attempt's or connection's end, in words
   std::vector<double> ping_rtt_ms;  // recent PING round trips, oldest first (at most 4,096)
   uint64_t tcp_bytes_sent = 0;      // this connection's TCP payload bytes the peer acknowledged (TLS records included)
   uint64_t tcp_bytes_received = 0;
   uint64_t frames_sent = 0;
   uint64_t frames_received = 0;
+};
+
+// Registered owners outlive their registration. release_epoch runs outside the link lock and
+// returns after all model work for that epoch has quiesced and its sessions are closed.
+class EpochOwner {
+ public:
+  virtual void release_epoch(uint32_t epoch) = 0;
+ protected:
+  ~EpochOwner() = default;
 };
 
 class Link {
@@ -90,15 +102,23 @@ class Link {
   // splits the message into fragments.
   Code send(uint32_t epoch, Header h, std::vector<uint8_t> payload, Ms wait);
   // The next event, waiting at most `wait`; false on timeout or when stopped.
-  bool next(Event* e, Ms wait);
+  bool next(Event* e, Ms wait, uint32_t expected_epoch = 0);
+  void attach(EpochOwner& owner);
+  void detach(EpochOwner& owner);
+  void abort_epoch(uint32_t epoch);
   uint32_t epoch() const;
   bool wait_up(Ms wait);
   LinkStats stats() const;
+  bool stopped() const;
   void stop();
   uint16_t port() const { return port_; }  // the bound port when listening (useful with port 0)
 
  private:
   struct Conn {
+    Conn() = default;
+    ~Conn();
+    Conn(Conn&& other) noexcept;
+    Conn& operator=(Conn&& other) noexcept;
     int fd = -1;
     SSL* ssl = nullptr;
     uint32_t epoch = 0;
@@ -119,12 +139,16 @@ class Link {
   void connector_loop();
   void acceptor_loop();
   void io_loop();
+  void lifecycle_loop();
+  void offer_locked(Conn c);
+  void check_pending_locked();
   std::optional<Conn> dial(std::string* why);
+  bool validate(Conn& c, bool dialer, std::string* why);
   bool hello_exchange(Conn& c, bool dialer, std::string* why);
   std::string identity_mismatch(const Identity& peer, uint64_t peer_window) const;
   void adopt_locked(Conn c);
   void drop(Code code, const std::string& why);
-  // Never throws: the reason in words is best effort, the DOWN event always reaches next() (lost_).
+  // The DOWN record is reserved at adoption.
   void drop_locked(Code code, const std::string& why);
   void drop_oom();  // an allocation failed on the I/O thread: the connection ends
   bool fill_write_buffer();
@@ -138,9 +162,12 @@ class Link {
   uint16_t port_ = 0;
   int wake_[2] = {-1, -1};
 
+  std::mutex stop_mu_;
   mutable std::mutex mu_;
   std::condition_variable cv_;  // send() waiters, event waiters, the connector, wait_up()
   bool stopping_ = false;
+  int handshake_fd_ = -1;  // borrowed while the helper validates a candidate
+  std::chrono::steady_clock::time_point pending_deadline_;
   std::optional<Conn> incoming_;  // a ready connection handed to the I/O thread
   uint32_t epoch_ = 0;
   int conn_fd_ = -1;              // the current connection's socket, for stats()
@@ -153,17 +180,15 @@ class Link {
   // Per session: made by the I/O thread with the first frame that brings bytes, so next() hands a message over
   // without allocating; erased once nothing is held or due.
   std::map<uint32_t, Received> received_;
-  std::deque<Event> events_;
-  // DOWN events that could not be queued for want of memory, oldest first, each with the number of events queued
-  // ahead of it: next() hands each out in its place without allocating. Eight is eight connections lost in a row
-  // with no event taken between them; a ninth is not kept.
-  struct LostDown {
-    uint32_t epoch = 0;
-    Code code = Code::kNone;
-    size_t ahead = 0;
-  };
-  std::array<LostDown, 8> lost_{};
-  size_t lost_n_ = 0;
+  std::list<Event> events_, reserved_down_;
+  uint32_t draining_ = 0;
+  bool io_finished_ = false;
+  size_t owner_count_ = 0;
+  uint64_t releases_ = 0;
+  size_t blocked_sends_ = 0;
+  // Registration and callback lifetime are serialized separately: an owner may be blocked in send/next.
+  std::mutex owners_mu_;
+  std::vector<EpochOwner*> owners_;
   uint64_t connections_ = 0;
   std::string last_failure_;
   std::deque<double> rtt_ms_;
@@ -182,7 +207,7 @@ class Link {
   std::map<uint32_t, Message> assembling_;
   std::chrono::steady_clock::time_point last_rx_, next_ping_;
 
-  std::thread io_, helper_;
+  std::thread io_, helper_, lifecycle_;
 };
 
 }  // namespace ragon::link

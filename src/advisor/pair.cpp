@@ -599,6 +599,17 @@ Driver::Driver(StageModel& stage, link::Link* link, PrefixReuse* reuse) : stage_
   if ((link == nullptr) != stage.has_head()) {
     throw std::invalid_argument(link ? "a stage with the head has no next stage" : "a stage without the head needs a link");
   }
+  if (link_) link_->attach(*this);
+}
+
+Driver::~Driver() {
+  if (link_) link_->detach(*this);
+}
+
+void Driver::release_epoch(uint32_t) {
+  // A blocked send or answer wakes on invalidation. The generating thread closes its session
+  // before releasing this lock, including on an exception. An idle driver acknowledges immediately.
+  std::lock_guard quiesce(model_mu_);
 }
 
 bool Driver::wait_answer(uint32_t session, uint32_t epoch, Ms deadline, Message* m, Answer* a) {
@@ -606,14 +617,9 @@ bool Driver::wait_answer(uint32_t session, uint32_t epoch, Ms deadline, Message*
   Event e;
   while (true) {
     const auto left = std::chrono::duration_cast<Ms>(end - std::chrono::steady_clock::now());
-    if (left.count() <= 0 || !link_->next(&e, left)) {
+    if (left.count() <= 0 || !link_->next(&e, left, epoch)) {
       a->code = Code::kPeerLost;
-      a->why = "no answer within " + std::to_string(deadline.count()) + " ms";
-      return false;
-    }
-    if (e.type == Event::Type::kDown && e.epoch == epoch) {
-      a->code = Code::kPeerLost;
-      a->why = "link lost: " + e.why;
+      a->why = link_->epoch() == epoch ? "no answer within " + std::to_string(deadline.count()) + " ms" : "link lost";
       return false;
     }
     // Answers of conversations that already ended, and connections before this one, are dropped.
@@ -639,6 +645,7 @@ Answer Driver::generate(const std::vector<uint32_t>& prompt, const GenerateConfi
   // state only), so its drafts would come from a cache that is not the prompt's: speculation and reuse are one or the
   // other until the store keeps the draft layer too.
   if (g.draft && reuse_) throw std::invalid_argument("drafts with context reuse: refused (no draft-layer cache stored)");
+  std::lock_guard running(model_mu_);
   Answer a;
   const uint32_t session = next_session_++;
   const uint32_t epoch = link_ ? link_->epoch() : 0;
@@ -663,9 +670,16 @@ Answer Driver::generate(const std::vector<uint32_t>& prompt, const GenerateConfi
       Header h;
       h.kind = end == Answer::End::kFailed ? Kind::Cancel : Kind::Close;
       h.session = session;
-      link_->send(epoch, h, {}, Ms(0));
+      const auto code = link_->send(epoch, h, {}, Ms(0));
+      if (code != Code::kNone) {
+        link_->abort_epoch(epoch);
+        if (end != Answer::End::kFailed) {
+          a.end = Answer::End::kFailed;
+          a.code = code;
+          a.why = "could not queue CLOSE";
+        }
+      }
     }
-    stage_.close(session);
     return a;
   };
   // Without a link this stage is also the head: its speculation state, as stage 1's server keeps it.
@@ -721,6 +735,11 @@ Answer Driver::generate(const std::vector<uint32_t>& prompt, const GenerateConfi
     return true;
   };
 
+  struct Session {
+    StageModel& stage;
+    uint32_t id;
+    ~Session() { stage.close(id); }
+  } local_session{stage_, session};
   try {
     stage_.open(session);
     std::chrono::steady_clock::time_point t0;
@@ -849,18 +868,40 @@ StageServer::StageServer(StageModel& stage, link::Link& link, size_t max_session
   if (reuse && stage.max_draft() > 0) {
     throw std::invalid_argument("a stage with context reuse loads no draft layer: the store holds no draft-layer cache");
   }
+  link_.attach(*this);
 }
 
-void StageServer::stop() { stop_ = true; }
+StageServer::~StageServer() {
+  link_.detach(*this);
+  release_epoch(0);
+}
+
+void StageServer::release_epoch(uint32_t epoch) {
+  std::lock_guard quiesce(model_mu_);
+  for (auto it = epoch_of_.begin(); it != epoch_of_.end();) {
+    if (epoch && it->second != epoch) {
+      ++it;
+      continue;
+    }
+    forget(it->first);
+    draft_of_.erase(it->first);
+    it = epoch_of_.erase(it);
+  }
+}
+
+void StageServer::stop() {
+  stop_ = true;
+  link_.stop();
+}
 
 void StageServer::fail(uint32_t session, uint32_t epoch, Code code, std::string_view why) {
   Header h;
   h.kind = Kind::Error;
   h.session = session;
-  // The answer is best effort: if its few bytes cannot be allocated or queued, the conversation still ends here.
   try {
-    link_.send(epoch, h, error_payload(code, why), Ms(1000));
+    if (link_.send(epoch, h, error_payload(code, why), Ms(1000)) != Code::kNone) link_.abort_epoch(epoch);
   } catch (const std::exception&) {
+    link_.abort_epoch(epoch);
   }
   forget(session);
   epoch_of_.erase(session);
@@ -1046,20 +1087,13 @@ void StageServer::handle(const Event& e) {
 void StageServer::run() {
   Event e;
   while (!stop_) {
-    if (!link_.next(&e, Ms(100))) continue;
-    if (e.type == Event::Type::kDown) {
-      for (auto it = epoch_of_.begin(); it != epoch_of_.end();) {
-        if (it->second != e.epoch) {
-          ++it;
-          continue;
-        }
-        forget(it->first);
-        draft_of_.erase(it->first);
-        it = epoch_of_.erase(it);
-      }
+    if (!link_.next(&e, Ms(100))) {
+      if (link_.stopped()) break;
       continue;
     }
     if (e.type != Event::Type::kMessage) continue;
+    std::lock_guard running(model_mu_);
+    if (e.epoch != link_.epoch()) continue;
     // No exception leaves a message's handling: whatever handle() throws past its own handlers (a failed allocation
     // in a refusal's message, an ACK's or an answer's queueing) ends that conversation with ERROR, and the server
     // goes on with the others.
@@ -1071,6 +1105,7 @@ void StageServer::run() {
       fail(e.msg.h.session, e.epoch, Code::kProtocol, "failed");
     }
   }
+  release_epoch(0);
 }
 
 }  // namespace ragon::advisor

@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstring>
 #include <functional>
+#include <future>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -466,6 +467,172 @@ void test_forced_jobs() {
       refused = true;
     }
     expect(refused, std::string("forced jobs: refused: ") + bad);
+  }
+}
+
+// A bounded wait on a public observation. Model and cleanup barriers below hold until the test releases them.
+template <class Predicate>
+bool observed(Predicate ready, Ms timeout = Ms(3000)) {
+  const auto until = std::chrono::steady_clock::now() + timeout;
+  while (!ready()) {
+    if (std::chrono::steady_clock::now() >= until) return false;
+    std::this_thread::sleep_for(Ms(5));
+  }
+  return true;
+}
+
+// Uses only the original pair interface so the same case can run on a link without the cleanup gate.
+void test_quiescent_adoption() {
+  const OwnKey k0 = key(), k1 = key();
+  std::promise<void> entered, resume;
+  auto started = entered.get_future();
+  auto barrier = resume.get_future().share();
+  bool first_run = true;
+  Stage1 s1(k1, k0, 0, 4, false, {}, 0, 0, {}, [&](const StageServer&) {
+    if (first_run) {
+      first_run = false;
+      entered.set_value();
+      barrier.wait();
+    }
+  });
+  const auto config0 = config(0, false, k0, k1, s1.link->port());
+  Link old(config0);
+  Standin model(0, 0, 4);
+  Driver driver(model, &old);
+  expect(old.wait_up(Ms(3000)), "quiescence: original driver up");
+  const auto prompt = prompt_of(4, 17);
+  auto request = std::async(std::launch::async, [&] { return driver.generate(prompt, gen(3)); });
+  expect(started.wait_for(Ms(3000)) == std::future_status::ready, "quiescence: receiver inside a model run");
+  old.stop();
+  expect(request.get().end == Answer::End::kFailed && observed([&] { return !s1.link->epoch(); }),
+         "quiescence: old request failed while receiver still holds its model session");
+
+  Link replacement(config0);
+  expect(replacement.wait_up(Ms(3000)), "quiescence: replacement handshake succeeds");
+  expect(!s1.link->wait_up(Ms(200)) && s1.model.open_count() == 1,
+         "quiescence: replacement waits for the in-flight model run to release its session");
+  resume.set_value();
+  expect(s1.link->wait_up(Ms(3000)) && s1.model.open_count() == 0, "quiescence: old session gone before UP");
+  Driver fresh(model, &replacement);
+  const auto a = fresh.generate(prompt, gen(3));
+  expect(a.end == Answer::End::kMaxNew && a.tokens == standin::reference(kModel, prompt, 3),
+         "quiescence: reused session number completes on the replacement");
+}
+
+void test_epoch_release() {
+  const OwnKey k0 = key(), k1 = key();
+  std::promise<void> resume;
+  auto barrier = resume.get_future().share();
+  std::atomic<bool> pause{false}, in_model{false};
+  g_window = kModel.row_bytes * 4;
+  Stage1 s1(k1, k0, 0, 4, false, {}, 0, 0, {}, [&](const StageServer&) {
+    if (pause) {
+      in_model = true;
+      barrier.wait();
+    }
+  });
+  Link dial(config(0, false, k0, k1, s1.link->port()));
+  g_window = 0;
+  Standin model(0, 0, 4);
+  Driver driver(model, &dial);
+  expect(dial.wait_up(Ms(3000)) && s1.link->wait_up(Ms(3000)), "epoch release: both endpoints up");
+  const auto prompt = prompt_of(32, 7);
+  for (bool blocked : {false, true}) {
+    const auto old = dial.epoch();
+    const auto count = dial.stats().releases;
+    const auto remote_count = s1.link->stats().releases;
+    std::future<Answer> request;
+    if (blocked) {
+      pause = true;
+      request = std::async(std::launch::async, [&] { return driver.generate(prompt, gen(3)); });
+      expect(observed([&] { return in_model && dial.stats().blocked_sends && s1.model.open_count(); }),
+             "epoch release: driver is waiting for send credit with a live stage session");
+    } else {
+      Header open;
+      open.kind = Kind::Open;
+      open.session = 81;
+      expect(dial.send(old, open, {}, Ms(100)) == Code::kNone &&
+                 observed([&] { return s1.model.open_count() == 1; }),
+             "epoch release: live stage session, idle driver");
+    }
+    dial.abort_epoch(old);
+    if (blocked) {
+      expect(request.wait_for(Ms(2000)) == std::future_status::ready, "epoch release: loss interrupts blocked send");
+      pause = false;
+      resume.set_value();
+      const auto a = request.get();
+      expect(a.end == Answer::End::kFailed && a.code == Code::kPeerLost, "epoch release: interrupted request fails");
+    }
+    expect(observed([&] {
+      const auto a = dial.stats(), b = s1.link->stats();
+      return a.releases == count + 1 && b.releases == remote_count + 1 &&
+             a.epoch && a.epoch != old && a.epoch == b.epoch;
+    }), "epoch release: exactly one local acknowledgement per end and a new UP without an answer waiter");
+    expect(model.open_count() == 0 && s1.model.open_count() == 0, "epoch release: both models released");
+    dial.abort_epoch(old);
+    const auto a = driver.generate(prompt, gen(3));
+    expect(a.end == Answer::End::kMaxNew && a.tokens == standin::reference(kModel, prompt, 3),
+           "epoch release: next request returns reference tokens");
+  }
+}
+
+class PausedCleanup final : public EpochOwner {
+ public:
+  std::promise<uint32_t> entered;
+  std::promise<void> resume;
+  void release_epoch(uint32_t epoch) override {
+    if (calls++ == 0) {
+      entered.set_value(epoch);
+      resume.get_future().wait();
+    }
+  }
+  std::atomic<unsigned> calls{0};
+};
+
+void test_pending_cleanup() {
+  const OwnKey k0 = key(), k1 = key();
+  for (bool stop : {false, true}) {
+    Link server(config(1, true, k1, k0, 0));
+    PausedCleanup cleanup;
+    auto entered = cleanup.entered.get_future();
+    server.attach(cleanup);
+    auto connecting = config(0, false, k0, k1, server.port());
+    // A held candidate stays alive beyond its five-second local lifetime.
+    connecting.dead_after = Ms(20000);
+    Link original(connecting);
+    expect(original.wait_up(Ms(3000)) && server.wait_up(Ms(3000)), "pending: initial epoch");
+    const auto epoch = server.epoch();
+    Link first(connecting);
+    expect(first.wait_up(Ms(3000)) && entered.wait_for(Ms(3000)) == std::future_status::ready &&
+               entered.get() == epoch,
+           "pending: validated replacement starts local drain");
+    const auto candidate = first.epoch();
+    expect(server.epoch() == 0 && server.stats().pending == candidate, "pending: first candidate held");
+    original.stop();
+    Link second(connecting);
+    expect(observed([&] { return !second.stats().last_failure.empty(); }) &&
+               second.stats().connections == 0 && server.stats().pending == candidate,
+           "pending: second candidate refused, first retained");
+    second.stop();
+    if (stop) {
+      auto stopped = std::async(std::launch::async, [&] { server.stop(); });
+      expect(observed([&] { return first.epoch() != candidate; }) &&
+                 stopped.wait_for(Ms(0)) == std::future_status::timeout,
+             "pending: stop closes the candidate and waits for delayed cleanup");
+      cleanup.resume.set_value();
+      stopped.get();
+      expect(!server.stats().pending && !server.epoch() && server.stats().connections == 1,
+             "pending: stop completes without adoption");
+    } else {
+      expect(observed([&] { return server.stats().pending != candidate && first.epoch() != candidate; }, Ms(6500)) &&
+                 !server.epoch() && server.stats().releases == 0,
+             "pending: candidate expires without releasing the old cleanup gate");
+      cleanup.resume.set_value();
+      expect(server.wait_up(Ms(3500)) && server.epoch() != epoch && server.epoch() != candidate,
+             "pending: after cleanup only a fresh candidate is adopted");
+    }
+    expect(cleanup.calls == 1 && server.stats().releases == 1, "pending: old epoch released once");
+    server.detach(cleanup);
   }
 }
 
@@ -2600,6 +2767,8 @@ int main(int argc, char** argv) {
     const char* name;
     void (*fn)();
   } cases[] = {{"payload", test_picks_payload}, {"single", test_single},   {"pair", test_pair},
+               {"quiescent-adoption", test_quiescent_adoption},
+               {"epoch-release", test_epoch_release}, {"pending-cleanup", test_pending_cleanup},
                {"wrong", test_wrong},           {"kill", test_kill},       {"pick", test_pick},
                {"run", test_run_record},        {"cap", test_session_cap}, {"release", test_release},
                {"forced", test_forced},         {"forced-jobs", test_forced_jobs},
