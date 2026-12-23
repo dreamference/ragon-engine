@@ -100,7 +100,7 @@ nlohmann::json session(MacStageModel& model, uint32_t id, uint32_t positions, St
     n = std::min(model.max_rows(), positions - at);
     if (model.has_embed()) {
       tokens.resize(n);
-      for (uint32_t i = 0; i < n; ++i) tokens[i] = uint32_t(uint64_t(at + i) * 7919 % model.vocabulary());
+      for (uint32_t i = 0; i < n; ++i) tokens[i] = uint32_t(uint64_t(at + i) * 7919 % model.vocab());
       model.run_tokens(id, tokens.data(), n);
     } else {
       // The values of probe_input, which BF16 holds, running on from row to row.

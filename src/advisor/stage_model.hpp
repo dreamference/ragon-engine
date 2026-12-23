@@ -37,19 +37,34 @@ class StageModel {
   virtual void close(uint32_t session) = 0;  // frees its state; an unknown session is ignored
   virtual bool knows(uint32_t session) const = 0;
   virtual uint64_t position(uint32_t session) const = 0;
+  virtual uint64_t max_context() const = 0;  // the positions a conversation holds; a run past them throws length_error
   // The stage with the embedding: n tokens through the embedding and the stage's layers.
   virtual void run_tokens(uint32_t session, const uint32_t* tokens, uint32_t n) = 0;
   // Every other stage: n rows of the previous stage through the stage's layers.
   virtual void run_rows(uint32_t session, const uint8_t* rows, uint32_t n) = 0;
   virtual void read_rows(uint8_t* rows) = 0;  // the last run's rows [n][row_bytes()]
-  virtual Pick pick() = 0;                    // the stage with the head: the last run's last row
+  // The stage with the head: the picks of the last run's last n rows, in order.
+  virtual std::vector<Pick> picks(uint32_t n) = 0;
+  Pick pick() { return picks(1)[0]; }  // the last run's last row
+
+  virtual uint32_t vocab() const = 0;  // the model's token ids are below it
+
+  // Speculation (docs/stage-link.md sections 3 and 5). Drops the conversation's state past `pos`, the rejected drafts
+  // of its last run: last run's start < pos <= the conversation's position.
+  virtual void rewind(uint32_t session, uint64_t pos) = 0;
+  // The most drafts a step this stage verifies and drafts: 0 without a draft model (stage 1 admits an OPEN with K
+  // drafts only up to it).
+  virtual uint32_t max_draft() const { return 0; }
+  // The stage with the head and a draft model. The draft model reads the first `rows` rows of the last run, whose
+  // next tokens are next[0 .. rows) (the token at each row's position + 1), after dropping its own state past the
+  // run's start; then it drafts k tokens after next[rows - 1] into out[0 .. k). k = 0 only extends its state (a
+  // prompt chunk that is not the last). A stage without a draft model throws.
+  virtual void draft(uint32_t session, uint32_t rows, const uint32_t* next, uint32_t k, uint32_t* out) = 0;
 
   // Context reuse (advisor/reuse.hpp); a stage without it keeps the defaults and PrefixReuse refuses it. The cache of
   // one position and the state after a prefix, in bytes; positions a state may be taken at are multiples of
   // reuse_align().
   virtual size_t reuse_kv_bytes() const { return 0; }
-  // The most positions a conversation holds (no limit known: the largest value).
-  virtual uint64_t max_context() const { return UINT64_MAX; }
   virtual size_t reuse_state_bytes() const { return 0; }
   virtual uint32_t reuse_align() const { return 1; }
   // The store's memory, taken once (the stage frees it with itself).

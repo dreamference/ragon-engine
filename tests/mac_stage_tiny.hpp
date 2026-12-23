@@ -47,7 +47,7 @@ inline std::string bf16(size_t n, float sd, uint32_t seed) {
 }
 
 inline nlohmann::json config() {
-  return {{"text_config", {{"eos_token_id", kEos}, {"num_experts_per_tok", 10}, {"indexer_budget", 32}, {"indexer_compress_ratio", 4}}}};
+  return {{"text_config", {{"eos_token_id", kEos}, {"vocab_size", kVocabulary}, {"num_experts_per_tok", 10}, {"indexer_budget", 32}, {"indexer_compress_ratio", 4}}}};
 }
 
 // `fixtures`: tests/flash_next. The table's file is 5.8 GB of holes: a row is there once write_rows has written it, and
