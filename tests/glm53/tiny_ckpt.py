@@ -4,6 +4,7 @@ DSA + MoE, KDA + MoE) at sizes the loader takes and no kernel but the packers ru
 
 Usage: tiny_ckpt.py OUT_DIR writes
   OUT_DIR/good/        the checkpoint
+  OUT_DIR/drafts/      the same with synth_ckpt.py's draft layer
   OUT_DIR/w8.g53       every BF16 matrix of it as w8_pack.py packs it: "<tensor>.q" (the int8 bytes), "<tensor>.s"
   OUT_DIR/<case>/      the same checkpoint with one tensor damaged
   OUT_DIR/cases.txt    a line per case: <case> <kind> <the damaged tensor>; kind nonfinite, short (its payload), shape
@@ -98,7 +99,9 @@ def main() -> int:
     c["mlp_layer_types"] = ["dense"] * 3 + ["sparse"] * 2
     c["indexer_types"] = ["full"] * 5
     good = synth_ckpt.build(c, np.random.default_rng(2026122212))
-    synth_ckpt.write(os.path.join(out, "good"), good, config)
+    for name in ("good", "drafts"):
+        synth_ckpt.write(os.path.join(out, name), good, config)
+    synth_ckpt.write_mtp(os.path.join(out, "drafts"), c, np.random.default_rng(2026122300))
     packed = {}
     for name, bits in good.items():
         if bits.dtype == np.uint16 and bits.ndim == 2:
