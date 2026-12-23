@@ -51,26 +51,36 @@ struct StartMemory {
 // vm.min_free_kbytes 1048576 and vm.watermark_scale_factor 200. A load of 90 GB of files fills the cache. A zone's
 // "low" includes its "boost": pages the kernel adds when memory is fragmented, up to 8,964 MiB on the same box, and
 // takes back only when it next reclaims memory. An idle box can keep it for hours, so it counts in full.
-// The zones are another file, so a boost can come or go between the two reads: available - cold is then at most what it
-// was at one of the two moments.
-inline StartMemory start_memory(const std::string& meminfo, const std::string& zoneinfo, long page_bytes) {
-  long low = 0, boost = 0;
-  int zones = 0;
+// The zones are another file, and a boost can come or go between two reads: they are read before and after meminfo, and
+// the higher low watermark counts.
+struct LowWatermarks {
+  long pages = -1, boost = 0;  // the zones' "low" together, and the boost in it; -1 when it cannot be read
+};
+
+inline LowWatermarks read_low_watermarks(const std::string& zoneinfo) {
+  LowWatermarks w;
+  std::ifstream f(zoneinfo);
   std::string line, key;
-  for (std::ifstream f(zoneinfo); std::getline(f, line);) {
+  while (std::getline(f, line)) {
     std::istringstream l(line);
     long pages = 0;
     if (!(l >> key >> pages)) continue;
-    if (key == "boost") boost += pages;
-    if (key == "low") low += pages, ++zones;
+    if (key == "boost") w.boost += pages;
+    if (key == "low") w.pages = std::max(w.pages, 0L) + pages;
   }
+  return w;
+}
+
+inline StartMemory start_memory(const std::string& meminfo, const std::string& zoneinfo, long page_bytes) {
+  const LowWatermarks before = read_low_watermarks(zoneinfo);
   const Meminfo m = read_meminfo(meminfo);
+  const LowWatermarks after = read_low_watermarks(zoneinfo), w = after.pages > before.pages ? after : before;
   StartMemory s;
   s.available_mb = m.available_mb;
-  if (m.file_kb < 0 || zones == 0) return s;
-  const long page_kb = page_bytes / 1024, low_kb = low * page_kb;
+  if (m.file_kb < 0 || before.pages < 0 || after.pages < 0) return s;
+  const long page_kb = page_bytes / 1024, low_kb = w.pages * page_kb;
   s.cold_mb = (low_kb - std::min(m.file_kb / 2, low_kb) + 1023) / 1024;
-  s.boost_mb = (boost * page_kb + 1023) / 1024;
+  s.boost_mb = (w.boost * page_kb + 1023) / 1024;
   return s;
 }
 

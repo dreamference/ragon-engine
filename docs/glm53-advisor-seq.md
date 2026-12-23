@@ -180,7 +180,7 @@ much is missing. While it loads and serves it exits with the same code once MemA
 - `available` is MemAvailable.
 - `cold` is what filling the file cache still takes off MemAvailable: the zones' low watermarks (3,515 MiB on a DGX Spark
   with `vm.min_free_kbytes` 1048576 and `vm.watermark_scale_factor` 200) less half of the file cache, at least 0. Both
-  figures of `/proc/meminfo` come from one read.
+  figures of `/proc/meminfo` come from one read; the watermarks are read before and after it, and the higher counts.
 - `plan` is the weights, the load's staging, the scratch, the conversations, the reuse store and the GPU runtime's own
   memory. Each side is counted in whole MiB, the plan and `cold` rounded up.
 
