@@ -22,14 +22,17 @@ SYMBOLS = "ABCDEFGHIJKLMNOP"
 END = "."  # a record's value that ends the answer
 SPECIAL = ["<|im_start|>", "<|im_end|>", "<think>", "</think>", "<|image_pad|>", "<|endoftext|>", "<|draft|>"]
 EOS, THINK_END, DRAFT = 257, 259, 262
+STOP_LINE = ".\n"  # one token more in a model with a tag (write_target): what an answer's end writes there
 RECORDS = [f"<{key}:{value}>" for key in SYMBOLS for value in SYMBOLS + END]
 VOCAB = 640
+LINE = 256 + len(SPECIAL) + len(RECORDS)  # the id of STOP_LINE
 HIDDEN, INTERMEDIATE = 1024, 1024  # the RMSNorm kernels take widths divisible by 1024
 HEAD_DIM, QUERY_HEADS = 256, 6  # the attention kernel groups six query heads per key/value head
 LINEAR_HEADS, LINEAR_DIM = 48, 128  # the kernel of the DeltaNet gates takes 48 heads
 # Where the residual stream keeps the symbol to look up, a record's key and value, the answer, the drafter's flag, and
 # the mark of a symbol.
 QUERY, KEY, VALUE, ANSWER, FLAG, WRITTEN = 0, 16, 32, 64, 96, 97
+TAG = 113  # set by what "</think>" follows (write_target)
 TRAP = 112  # set by the trap symbol alone (write_target); the last norm makes it about 1e38, so four times it overflows
 MATCH = 128  # the head dimension the lookup compares; past the rotary ones, so position does not matter
 ONE, MINUS_ONE = 0x38, 0xB8  # in FP8 E4M3
@@ -121,11 +124,11 @@ class Tensors:
             stream.truncate(8 + len(encoded) + end)
 
 
-def write_tokenizer(directory: Path) -> None:
+def write_tokenizer(directory: Path, more: tuple = ()) -> None:
     # GPT-2's byte alphabet without merges: a byte is its own token, so ord() is a symbol's id.
     direct = set(range(33, 127)) | set(range(161, 173)) | set(range(174, 256))
     remap = {byte: 256 + i for i, byte in enumerate(sorted(set(range(256)) - direct))}
-    added = [(token, True) for token in SPECIAL] + [(token, False) for token in RECORDS]
+    added = [(token, True) for token in SPECIAL] + [(token, False) for token in (*RECORDS, *more)]
     (directory / "tokenizer.json").write_text(json.dumps({
         "model": {"type": "BPE", "vocab": {chr(remap.get(byte, byte)): byte for byte in range(256)}, "merges": []},
         "added_tokens": [{"id": 256 + i, "content": token, "special": special}
@@ -170,19 +173,20 @@ def write_blank(directory: Path, max_context: int, vocab: int, eos: int) -> None
     t.write(directory, holes={"model.embed_tokens.weight": [vocab, HIDDEN], "lm_head.weight": [vocab, HIDDEN]})
 
 
-def write_target(directory: Path, max_context: int, twins: str = "", trap: str = "", tag: bool = False) -> None:
+def write_target(directory: Path, max_context: int, twins: str = "", trap: str = "", tag: tuple = ()) -> None:
     """`twins`: for each symbol another character with the same weights, so the two always score the same. `trap`: the
-    symbol after which one token that is never written, "!", scores minus infinity. `tag`: "</think>" always scores twice
-    the answer."""
+    symbol after which one token that is never written, "!", scores minus infinity. `tag`: the
+    tokens that "</think>" follows. The walk then goes on as from A, and an answer's end is a token of its own that
+    ends the line, STOP_LINE, in place of the end of the turn."""
     directory.mkdir(parents=True, exist_ok=True)
-    write_tokenizer(directory)
+    write_tokenizer(directory, (STOP_LINE,) if tag else ())
     write_config(directory, max_context, VOCAB, EOS, ["linear_attention", "full_attention"])
     t = Tensors()
-    answers = [ord(symbol) for symbol in SYMBOLS] + [EOS]
+    answers = [ord(symbol) for symbol in SYMBOLS] + [LINE if tag else EOS]
 
     pairs = [(ord(twin), i) for i, twin in enumerate(twins)]
     embedding = {}
-    for token, i in [*((token, i) for i, token in enumerate(answers[:-1])), *pairs, (ord("\n"), 0)]:  # "\n" stands for A
+    for token, i in [*((token, i) for i, token in enumerate(answers[:-1])), *pairs, (ord("\n"), 0), *([(THINK_END, 0)] if tag else [])]:  # "\n" stands for A
         embedding[token * HIDDEN + QUERY + i] = embedding[token * HIDDEN + WRITTEN] = 1.0
     for i in range(len(RECORDS)):
         key, value = divmod(i, len(answers))
@@ -190,14 +194,15 @@ def write_target(directory: Path, max_context: int, twins: str = "", trap: str =
         embedding[row + KEY + key] = embedding[row + VALUE + value] = 1.0
     # The drafter sees only this row for each position it drafts: all sixteen symbols alike, and its flag.
     embedding.update({DRAFT * HIDDEN + at: 1.0 for at in [*range(ANSWER, ANSWER + 16), FLAG]})
+    embedding.update({token * HIDDEN + TAG: 1.0 for token in tag})
     if trap:
         embedding[ord(trap) * HIDDEN + TRAP] = 1.0
     t.bf16("model.embed_tokens.weight", [VOCAB, HIDDEN], embedding)
     t.bf16("model.norm.weight", [HIDDEN], {TRAP: 1e37} if trap else {})
     t.bf16("lm_head.weight", [VOCAB, HIDDEN], {token * HIDDEN + ANSWER + i: 1.0 for token, i in [*zip(answers, range(17)), *pairs]}
            | ({ord("!") * HIDDEN + TRAP: -4.0} if trap else {})
-           # The drafter shares this head and sees all sixteen symbols at once: its flag brings the tag back to their score.
-           | ({THINK_END * HIDDEN + ANSWER + i: 2.0 for i in range(17)} | {THINK_END * HIDDEN + FLAG: -31.0} if tag else {}))
+           # The drafter shares this head: its flag gives the tag and the line's end the score of a symbol.
+           | ({THINK_END * HIDDEN + TAG: 8.0, THINK_END * HIDDEN + FLAG: 1.0, LINE * HIDDEN + FLAG: 1.0} if tag else {}))
     for layer in ("model.layers.0.", "model.layers.1."):
         add_block(t, layer)
 
@@ -233,9 +238,9 @@ def write_target(directory: Path, max_context: int, twins: str = "", trap: str =
     t.write(directory)
 
 
-def write_drafter(directory: Path, twins: str = "", tag: bool = False) -> None:
+def write_drafter(directory: Path, twins: str = "", tag: str = "") -> None:
     """One layer of zeros: what it proposes is the two guesses in the selector's codebooks. `twins`: see write_target.
-    `tag`: it also proposes "</think>", before both guesses after every other symbol and between them after the rest."""
+    `tag`: a symbol after which it proposes the end of the line, then "</think>", then the walk from A again."""
     directory.mkdir(parents=True, exist_ok=True)
     head_dim, heads, rank, groups = 128, 4, 256, HIDDEN // 16
     (directory / "config.json").write_text(json.dumps({
@@ -269,8 +274,10 @@ def write_drafter(directory: Path, twins: str = "", tag: bool = False) -> None:
         before[ord(symbol) * rank + i] = 1.0
         for guess, score in zip(guesses(symbol), (1.0, 0.9)):
             after[ord(guess) * rank + i] = score
-        if tag:
-            after[THINK_END * rank + i] = 1.1 if i % 2 else 0.95
+    if tag:
+        after[LINE * rank + SYMBOLS.index(tag)] = 1.1
+        before[LINE * rank + 16] = after[THINK_END * rank + 16] = 2.0
+        before[THINK_END * rank] = 1.0
     before.update({ord(twin) * rank + i: 1.0 for i, twin in enumerate(twins)})
     t.bf16("candidate_selector.hidden_projection.weight", [rank, HIDDEN],
            {row * HIDDEN + FLAG: 1.0 for row in range(rank)})

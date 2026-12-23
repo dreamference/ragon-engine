@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from tiny_recall import END, SYMBOLS, cycle, prompt, walk, write_drafter, write_target
+from tiny_recall import END, LINE, STOP_LINE, SYMBOLS, THINK_END, cycle, prompt, walk, write_drafter, write_target
 from tiny_serve import complete, serve
 
 LENGTH, TOKENS = 512, 150
@@ -151,18 +151,26 @@ def test_thinking_budgets_ride_along(target):
             assert rides() > before + 10  # 48 to 82 by how the four fall together
 
 
+def write_tagged(path, *after):
+    write_target(path, 4096, tag=after)
+    write_drafter(path / "drafter", tag="K")
+    return path
+
+
 @pytest.fixture(scope="module")
 def tagged(tmp_path_factory):
-    path = tmp_path_factory.mktemp("tagged")
-    write_target(path, 4096, tag=True)
-    write_drafter(path / "drafter", tag=True)
-    return path
+    """Ends its answer with a line's end, writes "</think>" and answers again, without end."""
+    return write_tagged(tmp_path_factory.mktemp("tagged"), LINE)
 
 
 TOOLS = {"tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {}}}}]}
 # Each is chosen in another place: on the device, from its best few (the most it lists is 64), or from the whole row.
-CHOICES = [{"temperature": 0}, {"temperature": 1, "seed": 1}, {"temperature": 1, "seed": 1, "top_k": 64},
-           {"temperature": 1, "seed": 1, "top_k": 0}, {"temperature": 0, "presence_penalty": 0.1}]
+CHOICES = [{"temperature": 0}, {"temperature": 0.01, "seed": 1}, {"temperature": 0.01, "seed": 1, "top_k": 64},
+           {"temperature": 0.01, "seed": 1, "top_k": 0}, {"temperature": 0, "presence_penalty": 0.01}]
+OFF = {"chat_template_kwargs": {"enable_thinking": False}}
+ENDS = [(key, END if key == "K" else value) for key, value in blocks(2)]
+ONCE = walk(ENDS, 60) + STOP_LINE  # the answer
+AGAIN = f"{ONCE}</think>" * 400  # what the model writes when nothing stops it
 
 
 def ask_tagged(client, records, tokens, **fields):
@@ -170,47 +178,76 @@ def ask_tagged(client, records, tokens, **fields):
         "model": client.model, "messages": [{"role": "user", "content": prompt(records, LENGTH, 0)}],
         "max_tokens": tokens, "repetition_detection": False, **fields})
     choice, = result["choices"]
-    return choice["message"].get("reasoning_content") or "", choice["message"]["content"], choice["finish_reason"]
+    message = choice["message"]
+    return (message.get("reasoning_content") or "", message["content"], choice["finish_reason"],
+            result["usage"]["completion_tokens"])
 
 
-OFF = {"chat_template_kwargs": {"enable_thinking": False}}
+def cut(tokens: int) -> str:
+    """The first `tokens` tokens of AGAIN."""
+    return "".join(re.findall(r"</think>|\.\n|.", AGAIN)[:tokens])
 
 
 @pytest.mark.parametrize("flags", [None, [], ["--tree", 0], ["--lookup", 2]], ids=["plain", "tree", "chain", "lookup"])
-def test_no_reasoning_tag_with_thinking_off(tagged, flags):
-    """This model always likes "</think>" best and its drafter proposes it. With thinking off the answer is the walk the
-    model likes next best, to its own end; with thinking on the tag is chosen as before and ends the thinking."""
+def test_a_stray_think_end_ends_the_answer(tagged, flags):
+    """With thinking off the tag ends the answer as the end of the turn does, on every decode path. With thinking on, in
+    raw text and with ignore_eos every token is as the model wrote it, in the same slot between two such answers."""
     draft = [] if flags is None else ["--draft", tagged / "drafter", *DRAFT, *flags]
-    endless = blocks(0)
-    ends = [(key, END if key == "K" else value) for key, value in blocks(2)]
     with serve(tagged, *FLAGS[:4], "--max-context", 4096, "--prefix-kv-mb", 0, *draft) as client:
         for choice, tools in itertools.product(CHOICES, ({}, TOOLS)):
-            assert ask_tagged(client, endless, 60, **OFF, **choice, **tools) == ("", walk(endless, 60), "length"), choice
-            assert ask_tagged(client, ends, 60, **OFF, **choice, **tools) == ("", walk(ends, 60), "stop"), choice
+            for _ in range(2):  # the second one takes up the first one's session
+                assert ask_tagged(client, ENDS, 60, **OFF, **choice, **tools) == ("", ONCE, "stop", len(ONCE) - 1), choice
+        text = prompt(ENDS, LENGTH, 0)
+        for _ in range(2):
+            # Thinking on: the first tag ends the thinking, the later ones are text.
+            assert ask_tagged(client, ENDS, 60, temperature=0) == (ONCE, cut(60)[len(ONCE + "</think>"):], "length", 60)
+            assert complete(client, text, 60)[:2] == (cut(60), "length")
+            assert ask_tagged(client, ENDS, 60, temperature=0, ignore_eos=True, **OFF) == ("", cut(60), "length", 60)
+            assert ask_tagged(client, ENDS, 60, temperature=0, **OFF) == ("", ONCE, "stop", len(ONCE) - 1)
+        # The conversation goes on from the answer that the tag ended, as from the same answer never decoded here.
+        talk = {"model": client.model, "max_tokens": 60, "temperature": 0, "repetition_detection": False, **OFF, "messages": [
+            {"role": "user", "content": text}, {"role": "assistant", "content": ONCE}, {"role": "user", "content": "x\n"}]}
+        after = client.post("/v1/chat/completions", talk)
         if flags is not None:
             stats = client.request("/spec_stats")[1]
             assert stats["drafted"] > stats["accepted"] > 0, stats
-        thought, answer, _ = ask_tagged(client, endless, 60, temperature=0)
-        assert thought == "" and not set(answer) & set(SYMBOLS)
-        assert not set(complete(client, prompt(endless, LENGTH, 0), 20)[0]) & set(SYMBOLS)  # raw text is not a chat
+    with serve(tagged, *FLAGS[:4], "--max-context", 4096, "--prefix-kv-mb", 0, *draft) as client:
+        fresh = client.post("/v1/chat/completions", talk)
+    assert [r["choices"][0]["message"]["content"] for r in (after, fresh)] == [ONCE, ONCE]
+
+
+@pytest.mark.parametrize("draft", [False, True], ids=["plain", "tree"])
+def test_think_end_elsewhere(tmp_path, draft):
+    """In the middle of a line the tag is text. As the first token it is dropped, and a second one ends the answer."""
+    def answer(name, *after):
+        path = write_tagged(tmp_path / name, *after)
+        flags = ["--draft", path / "drafter", *DRAFT] if draft else []
+        with serve(path, *FLAGS[:4], "--max-context", 4096, "--prefix-kv-mb", 0, *flags) as client:
+            return ask_tagged(client, ENDS, 60, temperature=0, **OFF)
+
+    inline = "".join(["B", "</think>"] * 30)  # the tag stands for A, whose record names B
+    assert answer("inline", ord("B")) == ("", inline, "length", 60)
+    assert answer("first", ord("\n"), LINE) == ("", ONCE, "stop", len(ONCE))
+    assert answer("only", ord("\n"), THINK_END) == ("", "", "stop", 1)
 
 
 @pytest.mark.parametrize("below, tokens", [(0, 200), (20, 2000)], ids=["drafting", "riding"])
-def test_no_reasoning_tag_in_a_batch(tagged, below, tokens):
+def test_a_stray_think_end_in_a_batch(tagged, below, tokens):
     """Requests with thinking on and off decoded together: each answers as it does alone. Riding: the walks that the
     drafter never guesses step inside the draft batch of one that it does."""
     flags = ["--sessions", 4, "--batch", 4, "--max-context", 4096, "--prefix-kv-mb", 0, "--draft", tagged / "drafter",
              "--draft-head", "full", "--draft-off-below", below]
-    walks = [(blocks(0), OFF), (blocks(0), {}), (cycle(7), OFF), (cycle(8), {**OFF, **TOOLS})]
+    walks = [(ENDS, OFF), (ENDS, {}), (cycle(7), OFF), (cycle(8), {**OFF, **TOOLS})]
     with serve(tagged, *flags) as client:
         def ask(case):
             return ask_tagged(client, case[0], tokens, temperature=0, **case[1])
 
         alone = [ask(case) for case in walks]
-        for (records, fields), (thought, answer, _) in zip(walks, alone):
-            assert thought == "" and (answer == walk(records, tokens)) == bool(fields)
+        assert alone[0] == ("", ONCE, "stop", len(ONCE) - 1)
+        assert alone[1] == (ONCE, cut(tokens)[len(ONCE + "</think>"):], "length", tokens)
+        assert [a[1] for a in alone[2:]] == [walk(records, tokens) for records, _ in walks[2:]]
         with ThreadPoolExecutor(4) as pool:
-            assert list(pool.map(ask, walks)) == alone
+            assert list(pool.map(ask, walks + walks[:1] * 4)) == alone + alone[:1] * 4
         assert batched(client) > 0
         assert not below or client.request("/spec_stats")[1]["ride_steps"] > 0
 
