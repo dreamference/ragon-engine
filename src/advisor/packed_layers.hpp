@@ -75,7 +75,6 @@ struct Taps {
   int* tokens = nullptr;     // [M][limit], sparse mixer only
   int* counts = nullptr;     // [M]
   int* picks = nullptr;      // [M][chosen], routed layers only
-  float* scores = nullptr;   // [M][experts], the router's logits, routed layers only
 };
 
 // One layer on M rows of four streams. All layer kinds and both phases take this path.
@@ -133,7 +132,6 @@ struct Layer {
       taps.projection = scratch.take<Bf>(size_t(M) * channels());
     }
     taps.picks = scratch.take<int>(M * (routed ? geometry.chosen : 1));
-    if (routed) taps.scores = scratch.take<float>(size_t(M) * w.rows(p + "mlp.gate.weight"));
     begin("attn", "input_layernorm");
     if (sparse())
       attend(h, y, M, start, state.sparse, scratch, taps);
@@ -142,7 +140,7 @@ struct Layer {
     launch(cells, HcPost{streams, y, post, comb, width});
     begin("ffn", "post_attention_layernorm");
     if (routed)
-      moe(h, y, M, scratch, taps.picks, taps.scores);
+      moe(h, y, M, scratch, taps.picks);
     else
       dense(h, y, M, scratch, taps.picks);
     launch(cells, HcPost{streams, y, post, comb, width});
@@ -264,10 +262,10 @@ struct Layer {
     launch(M, Fill{picks, 0});
     experts(x, out, M, 1, picks, scratch);
   }
-  void moe(const Bf* x, Bf* out, int M, Workspace scratch, int* picks, float* logits) const {
+  void moe(const Bf* x, Bf* out, int M, Workspace scratch, int* picks) const {
     const auto prefix = p + "mlp.", shared = prefix + "shared_experts.";
     const int count = w.rows(prefix + "gate.weight"), chosen = geometry.chosen;
-    auto weights = scratch.take<float>(M * chosen);
+    auto logits = scratch.take<float>(size_t(M) * count), weights = scratch.take<float>(M * chosen);
     auto routed = scratch.take<Bf>(size_t(M) * chosen * width), common = scratch.take<Bf>(size_t(M) * width);
     launch(M * count, Linear{w.matrix(prefix + "gate.weight"), x, nullptr, logits, count});
     launch(M, Route{logits, w.at<float>(prefix + "gate.e_score_correction_bias"), count, chosen, picks, weights});
