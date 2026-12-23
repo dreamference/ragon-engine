@@ -168,7 +168,7 @@ void test_boost_wait() {
          "another program takes memory during the wait: refused at once");
 }
 
-// One start on a meminfo that changes between two opens: a FIFO gives `first` to the first reader that opens it and
+// One start on a file that changes between two opens: a FIFO gives `first` to the first reader that opens it and
 // `second` to every later one. Returns how often it was opened.
 int opens_of(const std::string& path, const std::string& first, const std::string& second, const std::function<void()>& start) {
   std::filesystem::remove(path);
@@ -196,6 +196,31 @@ int opens_of(const std::string& path, const std::string& first, const std::strin
   return opens;
 }
 
+std::string text_of(const std::string& path) {
+  std::ifstream f(path);
+  return std::string((std::istreambuf_iterator<char>(f)), {});
+}
+
+// The zones and meminfo are two files: the kernel raises a watermark by 3,072 MiB, or takes that back, while a start
+// reads them, and 1 MiB comes free. The box before refuses the plan by 1 MiB and the box with the boost by 3,072.
+void test_boost_between_reads() {
+  const std::string mem = temp_path("between"), zones = temp_path("between-zones"), text = temp_path("between-text");
+  const size_t plan = size_t(95069) << 20;
+  const auto low = [&](long boost) {
+    write_zoneinfo(text, 3515, boost);
+    return text_of(text);
+  };
+  const std::string plain = low(0), raised = low(3072);
+  write_meminfo(mem, 108824, 0);
+  std::string why;
+  opens_of(zones, plain, raised, [&] { why = linux_stage_memory(mem, zones).sample().refusal(plan); });
+  expect(why.find("short by 3072 MiB") != std::string::npos, "a boost comes between the reads: refused by it: " + why);
+  opens_of(zones, raised, plain, [&] { why = linux_stage_memory(mem, zones).sample().refusal(plan); });
+  expect(why.find("short by 3072 MiB") != std::string::npos, "a boost goes between the reads: this sample still counts it");
+  std::filesystem::remove(mem);
+  std::filesystem::remove(text);
+}
+
 // The review's rows: 2 MiB of files read between two samples of the same box, with 1 MiB more or less available. Each
 // sample alone decides one way; the availability of one with the cache of the other decides the other way.
 void test_one_sample() {
@@ -205,8 +230,7 @@ void test_one_sample() {
   struct Sample { long avail, file; };
   const auto of = [&](Sample s) {
     write_meminfo(text, s.avail, s.file);
-    std::ifstream f(text);
-    return std::string((std::istreambuf_iterator<char>(f)), {});
+    return text_of(text);
   };
   const struct { Sample before, after; bool starts; } rows[] = {{{105309, 7028}, {105308, 7030}, false},
                                                                 {{105309, 7030}, {105310, 7028}, true}};
@@ -507,6 +531,7 @@ int main() {
   test_boost();
   test_boost_wait();
   test_one_sample();
+  test_boost_between_reads();
   test_darwin_switch();
   test_darwin_load();
   test_mac_counters();
