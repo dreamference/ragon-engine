@@ -5,16 +5,18 @@ tokens.
     double_layers.py alone CHECKPOINT OUT.safetensors LAST
         layers 0 .. LAST - 1, each from given float32 streams: every token's streams, experts and key groups
     double_layers.py chain CHECKPOINT OUT.safetensors FIRST LAST STREAMS_IN STREAMS_OUT
-        layers FIRST .. LAST - 1 one after the other, without the rounding of activations: six tokens, and with LAST = 48
-        the final mixer and the logits. STREAMS_*: every token's streams, to hand on to the next range (its
-        CHECKPOINT/streams.safetensors for the test; not read for FIRST = 0), and STREAMS_*.both in both precisions.
+        layers FIRST .. LAST - 1 one after the other, without the rounding of activations: every token, and with LAST = 48
+        the final mixer and the logits of six. STREAMS_*: every token's streams in float32, to hand on to the next range (its
+        CHECKPOINT/streams.safetensors for the test; not read for FIRST = 0): both precisions and the test start from them.
         A stopped run goes on behind its last whole layer (OUT.part)
 
 Why float64: activations go into the packed matrices rounded to 4 and 8 bits, so the last bits of a float32 sum decide
-between two values half a step apart, and the published code in float32 is off its own float64 values by up to 0.17 of a
+between two values half a step apart, and the published code in float32 is off its own float64 values by up to 0.69 of a
 stream's rms after a single layer. `over.I` counts the tokens where it is off by more than 2^-9, and those where it
-chooses other experts. Without the rounding the two agree within 1e-5 after one layer; over a chain `bound` is how far
-they part on the six tokens, and at least 2^-9."""
+chooses other experts and other key groups; `half.I` is the median token's distance. Without the rounding the two agree
+within 4e-5 after one layer, but for a token whose tenth and eleventh expert tie and change places: it is off by up to 0.5,
+and moves the tokens after it. Over a chain `worst` is how far the worst token gets after each layer, and
+`out.logits.bound` is the distance of the 64 largest logits of six tokens, in shares of the largest, at least 2^-9."""
 import os
 import sys
 import types
@@ -104,6 +106,11 @@ def apart(a, b):
     return ((a - b).abs().amax(-1) / b.pow(2).mean(-1).sqrt()).amax(-1)
 
 
+def other_groups(a, b):
+    """[T] how many of b's key groups a token does not read in a; both [T, budget], -1 behind the last."""
+    return torch.stack([(~torch.isin(y[y >= 0], x[x >= 0])).sum() for x, y in zip(a, b)])
+
+
 def start(directory):
     get, ids = fixtures.Checkpoint(directory), fixtures.tokens()
     raw = load_file(directory + "/table_rows.safetensors")
@@ -118,14 +125,16 @@ def alone(directory, out, last):
     for i in range(int(last)):
         f[f"in.streams.{i}"] = streams
         y, experts, picked = layer(i, DOUBLE, config, get, table, streams)
-        single, others, _ = layer(i, SINGLE, config, get, table, streams)
+        single, others, picked32 = layer(i, SINGLE, config, get, table, streams)
         off = apart(single, y)
-        f[f"over.{i}"] = torch.stack(((off > 2**-9).sum(), (others != experts).any(-1).sum()))
+        if picked:
+            f[f"all.groups.{i}"] = fixtures.groups(picked, config.indexer_budget, len(ids))
+        elsewhere = other_groups(fixtures.groups(picked32, config.indexer_budget, len(ids)), f[f"all.groups.{i}"]) if picked else torch.zeros(1)
+        f[f"over.{i}"] = torch.stack(((off > 2**-9).sum(), (others != experts).any(-1).sum(), (elsewhere > 0).sum()))
+        f[f"half.{i}"] = off.median().float().view(1)
         print("layer", i, "float32 from float64: median", off.median().item(), "largest", off.max().item(), "over", f[f"over.{i}"].tolist(), flush=True)
         streams = y.float()
         f[f"all.streams.{i}"], f[f"all.experts.{i}"] = streams, experts
-        if picked:
-            f[f"all.groups.{i}"] = fixtures.groups(picked, config.indexer_budget, len(ids))
     packed.save({k: v.contiguous().clone() for k, v in f.items()}, out)
 
 
@@ -133,27 +142,26 @@ def chain(directory, out, first, last, source, sink):
     first, last, config = int(first), int(last), fixtures.text_config(directory)
     if first == 0:
         get, ids, table, single = start(directory)
-        double = single.double()
     else:
         get, ids, table = fixtures.Checkpoint(directory), fixtures.tokens(), None
-        given = load_file(source + ".both")
-        double, single = given["double"], given["single"]
+        single = load_file(source)["streams"]
+    double = single.double()
     f = {"tokens": ids, "chunks": torch.tensor(fixtures.CHUNKS), "rows": torch.tensor(ROWS), "unrounded": torch.ones(1)}
-    at, bounds, part = first, [], out + ".part"
+    at, worst, part = first, [], out + ".part"
     if os.path.exists(part):
-        at, bounds, double, single, f = torch.load(part)
+        at, worst, double, single, f = torch.load(part)
     for i in range(at, last):
         double, experts, picked = layer(i, (DOUBLE[0], *PLAIN, *DOUBLE[3:]), config, get, table, double)
         single, others, _ = layer(i, (SINGLE[0], *PLAIN, *SINGLE[3:]), config, get, table, single)
         off = apart(single, double)
-        bounds.append(max(2**-9, off[ROWS].max().item()))
-        f |= {f"out.streams.{i}": double[ROWS].float(), f"out.experts.{i}": experts[ROWS]}
+        worst.append(off.max().item())
+        f |= {f"all.streams.{i}": double.float(), f"all.experts.{i}": experts}
         if picked:
-            f[f"out.groups.{i}"] = fixtures.groups(picked, config.indexer_budget, len(ids))[ROWS]
+            f[f"all.groups.{i}"] = fixtures.groups(picked, config.indexer_budget, len(ids))
         print("layer", i, "float32 from float64: six tokens", off[ROWS].max().item(), "median", off.median().item(), "largest", off.max().item(), "tokens with other experts", (others != experts).any(-1).sum().item(), flush=True)
-        torch.save((i + 1, bounds, double, single, f), part + ".new")
+        torch.save((i + 1, worst, double, single, f), part + ".new")
         os.replace(part + ".new", part)
-    f["bound"] = torch.tensor(bounds)
+    f["worst"] = torch.tensor(worst)
     if last == config.num_hidden_layers:
         values = []
         for how, streams in ((DOUBLE, double), (SINGLE, single)):
@@ -164,9 +172,8 @@ def chain(directory, out, first, last, source, sink):
         top = values[0].topk(64)
         off = (values[1].double().gather(-1, top.indices) - top.values).abs().amax(-1) / top.values[:, 0].abs()
         print("logits, float32 from float64:", off.max().item(), "same first token in", (values[1].argmax(-1) == top.indices[:, 0]).sum().item(), flush=True)
-        f |= {"out.logits.ids": top.indices, "out.logits.values": top.values.float()}
+        f |= {"out.logits.ids": top.indices, "out.logits.values": top.values.float(), "out.logits.bound": off.max().clamp(min=2**-9).float().view(1)}
     packed.save({k: v.contiguous() for k, v in f.items()}, out)
-    packed.save({"double": double.contiguous(), "single": single.contiguous()}, sink + ".both")
     packed.save({"streams": double.float().contiguous()}, sink)
 
 
