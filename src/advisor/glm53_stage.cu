@@ -359,7 +359,7 @@ void Glm53StageModel::reuse_restore(uint32_t id, const std::vector<PrefixKvTree:
     }
   }
   check(gpu::device_sync(), "reuse restore");
-  check(gpu::last_error(), "reuse restore");  // a replay's failed launch is only in the thread's last error
+  check(gpu::last_error(), "reuse restore");  // a failure that no call above returned
   s.pos = n;
 } catch (...) {
   // The caller closes the session: no copy may still write to it. The runtime also keeps a failed call as the thread's
