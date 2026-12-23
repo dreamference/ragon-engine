@@ -14,11 +14,13 @@ namespace ragon::serve {
 
 class JsonStream {
  public:
-  // Appends to `out` what `text`, the value's next bytes, adds. False: the value is not JSON; nothing may follow but close().
+  // Appends to `out` what `text`, the value's next bytes, adds. False: the value is not JSON; nothing may follow but
+  // close(). True promises nothing yet: the parser of the whole value has the last word at its end.
   bool push(std::string_view text, std::string& out) {
     const std::string s = held_ + std::string(text);
     held_.clear();
     for (size_t i = 0; i < s.size();) {
+      if (state_ == State::Done) return true;  // what follows it decides only at the end: a NUL there ends the input
       if (in_string_) {
         const size_t end = string_end(s, i);
         if (!emit(s.substr(i, end - i), true, out)) return false;
@@ -48,7 +50,6 @@ class JsonStream {
         continue;
       }
       const bool in_object = !open_.empty() && open_.back() == '}';
-      if (state_ == State::Done) return false;
       if (state_ == State::Next || state_ == State::Colon) {
         if (c != (state_ == State::Next ? ',' : ':')) return false;
         out += c;
@@ -81,9 +82,6 @@ class JsonStream {
     }
     return true;
   }
-
-  // Whether the value has ended (blanks may still follow).
-  bool complete() const { return state_ == State::Done; }
 
   // What turns the text passed on so far into some whole JSON value.
   std::string close() const {
@@ -119,12 +117,14 @@ class JsonStream {
     return i;
   }
 
-  // Reads string text or one scalar and appends it as dump_json writes it.
+  // Reads string text or one scalar and appends it as dump_json writes it. Read inside an array, as it stands in the
+  // value: a text of its own may start with a byte-order mark and end at a NUL.
   static bool emit(const std::string& text, bool string, std::string& out) {
-    const auto value = nlohmann::ordered_json::parse(string ? '"' + text + '"' : text, nullptr, false);
+    const std::string open = string ? "[\"" : "[", close = string ? "\"]" : "]";
+    const auto value = nlohmann::ordered_json::parse(open + text + close, nullptr, false);
     if (value.is_discarded()) return false;
     const std::string written = value.dump(-1, ' ', false, nlohmann::ordered_json::error_handler_t::replace);
-    out += string ? written.substr(1, written.size() - 2) : written;
+    out.append(written, open.size(), written.size() - 2 * open.size());
     return true;
   }
 
