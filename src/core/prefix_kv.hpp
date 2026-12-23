@@ -123,8 +123,11 @@ class PrefixKvTree {
   // false when no leaf is left to evict.
   bool evict_lru_leaf(const std::vector<int>& keep = {});
 
-  // Everything released, every page dropped (a cold engine). Allocates nothing, and also empties a tree that an
-  // insert or add_state left half changed when it ran out of memory: after std::bad_alloc from one, call it first.
+  // Everything released, every page dropped (a cold engine). The tree itself allocates nothing here. In buffer mode
+  // (the advisor's store) it also empties a tree that an insert or add_state left half changed when it ran out of
+  // memory: after std::bad_alloc from one, call it first. Paged mode has no such promise: an insert takes its page
+  // references before the node that holds them exists, so one that throws can leave references the tree does not know,
+  // and Ops::drop may allocate in the pool.
   void clear();
   size_t bytes() const { return bytes_; }
   size_t budget() const { return budget_; }
