@@ -386,6 +386,9 @@ class Engine {
   // batch (can_batch) and never verifies a tree or a lookup chain. Call between steps, never during one.
   void set_constraint(int i, std::shared_ptr<TokenConstraint> c, int arm_token = -1);
   bool constrained(int i) const { return sessions_.at(i).constraint != nullptr; }
+  // Whether session i's next token is drawn under a mask: not before its constraint is armed, while it allows every
+  // token, or once it has ended. A session without a mask steps like one without a constraint, riders included.
+  bool masked_next(int i) const { return constraint_armed(sessions_.at(i)); }
 
   // Speculation. `anchor` is the next token, chosen but not yet processed (what step() would take).
   // One step drafts block - 1 tokens, verifies anchor + drafts in one pass, and keeps the anchor and the

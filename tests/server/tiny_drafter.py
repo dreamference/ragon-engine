@@ -116,3 +116,33 @@ def test_thinking_budgets_in_one_batch(target, flags):
         with ThreadPoolExecutor(4) as pool:
             assert list(pool.map(ask, budgets)) == alone
         assert sum(map(int, re.findall(r"passes \((\d+) batched\)", client.log()))) > 0
+
+
+def test_thinking_budgets_ride_along(target):
+    """With drafting switched off for poor drafts, a request whose next token is free steps inside another's draft batch,
+    budget or grammar or not, and answers as it does alone; its budget still counts every token."""
+    records = blocks(0)
+    flags = ["--sessions", 4, "--batch", 4, "--max-context", 1024, "--prefix-kv-mb", 0, "--draft", target / "drafter",
+             "--draft-head", "full", "--draft-off-below", 20]
+    schema = {"type": "json_schema", "json_schema": {"name": "one", "schema": {
+        "type": "object", "additionalProperties": False, "required": ["a"], "properties": {"a": {"const": 1}}}}}
+    with serve(target, *flags) as client:
+        def ask(fields):
+            result = client.post("/v1/chat/completions", {
+                "model": client.model, "messages": [{"role": "user", "content": prompt(records, LENGTH, 0)}],
+                "max_tokens": 300, "temperature": 0, "repetition_detection": False, **fields})
+            return result["choices"][0]["message"], result["usage"]["completion_tokens_details"]
+
+        def rides():
+            return client.request("/spec_stats")[1]["ride_steps"]
+
+        for arms in ([{"thinking_token_budget": n} for n in (90, 150, 210, 270)],
+                     [{"thinking_token_budget": 200, "response_format": schema}, {"response_format": schema},
+                      {"thinking_token_budget": 120}, {"thinking_token_budget": 250}]):
+            alone = [ask(fields) for fields in arms]
+            for fields, (message, _) in zip(arms, alone):
+                assert message["reasoning_content"] == walk(records, fields.get("thinking_token_budget", 300))
+            before = rides()
+            with ThreadPoolExecutor(4) as pool:
+                assert list(pool.map(ask, arms)) == alone
+            assert rides() > before + 10  # 48 to 82 by how the four fall together
