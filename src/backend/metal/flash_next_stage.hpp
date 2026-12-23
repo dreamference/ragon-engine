@@ -16,17 +16,18 @@
 
 namespace ragon::metal::flash_next {
 
-// One session on a range: `pos` tokens so far. Not copied: a copy would share the buffers and count its own tokens.
+// One session on a range: `pos` tokens so far. Not copied: a copy would share the buffers and count its own tokens. Its
+// buffers are locked while it lives.
 struct RangeState {
   RangeState() = default;
   RangeState(RangeState&&) = default;
   RangeState& operator=(RangeState&&) = default;
-  void unwire() const;  // unlocks its buffers, for a state that is dropped (Queue::unwire)
   struct Layer {
     State delta;
     SparseState sparse;
     View history;
   };
+  Lease lease;
   std::vector<Layer> layers;
   uint32_t pos = 0;
   const class LayerRange* range = nullptr;  // the one it was made for; none once a pass has failed

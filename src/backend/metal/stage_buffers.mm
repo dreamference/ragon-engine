@@ -7,24 +7,21 @@ namespace ragon::metal {
 // Read-only once loaded, so without hazard tracking, as the node's weights.
 static const MTLResourceOptions kStageOpts = MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
 
-MetalStageBuffers::~MetalStageBuffers() {
-  for (id<MTLBuffer> b : buffers_) Queue::unwire({b, 0});
-}
-
-bool MetalStageBuffers::wrap(const void* pages, size_t bytes) {
-  id<MTLBuffer> b = [q_.dev newBufferWithBytesNoCopy:const_cast<void*>(pages) length:bytes options:kStageOpts deallocator:nil];
+bool MetalStageBuffers::keep(id<MTLBuffer> b, const void* pages, size_t bytes) {
   if (!b) return false;
-  Queue::wire(pages, bytes);
+  if (Queue::wire(pages, bytes)) lease_.add(b);
   buffers_.push_back(b);
   return true;
 }
 
+bool MetalStageBuffers::wrap(const void* pages, size_t bytes) {
+  id<MTLBuffer> b = [q_.dev newBufferWithBytesNoCopy:const_cast<void*>(pages) length:bytes options:kStageOpts deallocator:nil];
+  return keep(b, pages, bytes);
+}
+
 void* MetalStageBuffers::add(size_t bytes) {
   id<MTLBuffer> b = [q_.dev newBufferWithLength:bytes options:kStageOpts];
-  if (!b) return nullptr;
-  Queue::wire([b contents], bytes);
-  buffers_.push_back(b);
-  return [b contents];
+  return keep(b, [b contents], bytes) ? [b contents] : nullptr;
 }
 
 void encode_projection(Queue& q, const StageWeights& w, const MetalStageBuffers& buffers, const std::string& prefix,

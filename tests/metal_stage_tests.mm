@@ -3,7 +3,8 @@
 // gives through the node's kernel, and the values of a CPU reference; the same when the wrap is refused.
 // Then the command `ragon-mac-stage` through Metal, with its switch on and off, and a projection that does not fit its
 // destination. Then a stage's 16 layers as a session (MacStageModel), on a small checkpoint that runs: the bits of the
-// layers called directly, the CPU reference's rows, and its state's memory given back. A Metal device, no model.
+// layers called directly, the CPU reference's rows, and every byte it locked given back, also by a stage or a session
+// that was only half made. A Metal device, no model.
 //   ragon-metal-stage-tests tests/flash_next
 #include <algorithm>
 #include <bit>
@@ -12,6 +13,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -178,13 +180,15 @@ void admitted_room(Queue& q) {
   q.room = SIZE_MAX;
 }
 
-struct MetalStage {
+struct Loaded {
   std::unique_ptr<mac::StageRunner> runner = mac::metal_runner();
   mac::MacStage stage;
+  Loaded(const fs::path& dir, int s)
+      : stage(dir, s, darwin_stage_memory("1", [] { return 64000L; }), runner->device(), [&] { return runner->buffers(); }) {}
+};
+struct MetalStage : Loaded {
   mac::MacStageModel model;
-  MetalStage(const fs::path& dir, int s)
-      : stage(dir, s, darwin_stage_memory("1", [] { return 64000L; }), runner->device(), [&] { return runner->buffers(); }),
-        model(stage, runner->layers(stage, mac::read_model_config(dir)), mac::read_model_config(dir)) {}
+  MetalStage(const fs::path& dir, int s) : Loaded(dir, s), model(stage, runner->layers(stage, mac::read_model_config(dir)), mac::read_model_config(dir)) {}
 };
 std::vector<uint8_t> rows_of(mac::MacStageModel& m, uint32_t n) {
   std::vector<uint8_t> b(size_t(n) * m.row_bytes());
@@ -211,6 +215,90 @@ double middle(const std::vector<float>& got, const std::vector<float>& want, siz
   }
   std::nth_element(each.begin(), each.begin() + long(each.size() / 2), each.end());
   return each[each.size() / 2];
+}
+
+// Buffers of which only the first `left` are made.
+struct FailingBuffers : MetalStageBuffers {
+  int left;
+  FailingBuffers(Queue& q, int n) : MetalStageBuffers(q), left(n) {}
+  bool wrap(const void* pages, size_t bytes) override { return left > 0 && (--left, MetalStageBuffers::wrap(pages, bytes)); }
+  void* add(size_t bytes) override { return left > 0 ? (--left, MetalStageBuffers::add(bytes)) : nullptr; }
+};
+
+// What is locked in memory comes back to the byte: after a stage and its session, and after either stopped at any of its
+// buffers, because the memory it was admitted with ends there.
+void locked_bytes_come_back(Queue& q, const std::string& fixtures) {
+  const fixture::Dir d;
+  tiny::write(d.path, fixtures);
+  constexpr int kSteps = 48;
+  for (int s = 0; s < mac::kStages; ++s) {
+    const std::string stage = "stage " + std::to_string(s);
+    const size_t before = Queue::wired_bytes;
+    size_t weights = 0, scratch = 0, open = 0;
+    int bad = 0, made = 0, refused = 0;
+    // `make` with a limit rising from nothing to `all` and 2 MiB, for alloc counts whole pages: it throws at one buffer
+    // after the other, then not at all.
+    const auto sweep = [&](size_t all, size_t base, const std::function<void(size_t)>& make) {
+      bad = made = refused = 0;
+      for (int i = 0; i <= kSteps; ++i) {
+        @autoreleasepool {
+          try {
+            make((all + (2 << 20)) * size_t(i) / kSteps);
+            ++made;
+          } catch (const std::length_error&) {
+            ++refused;
+          }
+        }
+        bad += Queue::wired_bytes != base;
+      }
+    };
+    const auto say = [&](const std::string& what) {
+      check(!bad && made && refused > 1, stage + ": " + what + " stopped at " + std::to_string(refused) + " limits and made at " + std::to_string(made) + ", locked bytes left behind at " + std::to_string(bad));
+    };
+    {
+      Loaded l(d.path, s);
+      weights = Queue::wired_bytes;
+      const auto config = mac::read_model_config(d.path);
+      {
+        mac::MacStageModel m(l.stage, l.runner->layers(l.stage, config), config);
+        scratch = Queue::wired_bytes - weights;
+        m.open(1);
+        open = Queue::wired_bytes - weights - scratch;
+        m.close(1);
+        check(Queue::wired_bytes == weights + scratch && open && scratch > 1 << 20, stage + ": closed, the session's " + std::to_string(open) + " bytes are not locked");
+      }
+      check(Queue::wired_bytes == weights && weights > before, stage + ": without its layers, their " + std::to_string(scratch) + " bytes are not locked");
+      auto& load = const_cast<mac::StageLoad&>(l.stage.load());
+      const auto whole = load;
+      sweep(scratch, weights, [&](size_t room) {
+        load.scratch = room;
+        l.runner->layers(l.stage, config);
+      });
+      say("its layers");
+      load = whole;
+      sweep(open, weights, [&](size_t room) {
+        load.state = room;
+        mac::MacStageModel m(l.stage, l.runner->layers(l.stage, config), config);
+        m.open(1);
+      });
+      say("its session");
+      load = whole;
+    }
+    check(Queue::wired_bytes == before, stage + ": gone, nothing of it is locked");
+    const auto files = mac::read_stage_files(d.path, s);
+    const auto plan = plan_stage(files.tensors, uint64_t(::getpagesize()), [q.dev maxBufferLength]);
+    int wrong = 0;
+    for (size_t n = 0; n < plan.buffers.size(); ++n) {
+      bool threw = false;
+      try {
+        const StageWeights w(d.path.string(), plan, std::make_unique<FailingBuffers>(q, int(n)));
+      } catch (const std::exception&) {
+        threw = true;
+      }
+      wrong += !threw || Queue::wired_bytes != before;
+    }
+    check(!wrong && !plan.buffers.empty(), stage + ": weights stopped at each of " + std::to_string(plan.buffers.size()) + " buffers, " + std::to_string(wrong) + " wrong");
+  }
 }
 
 void one_session(Queue& q, const std::string& fixtures) {
@@ -263,6 +351,7 @@ void one_session(Queue& q, const std::string& fixtures) {
     mac::MacStage direct(d.path, 1, darwin_stage_memory("1", [] { return 64000L; }), gpu.runner->device(), [&] { return std::make_unique<MetalStageBuffers>(q); });
     const fn::LayerRange range(q, direct.weights(), static_cast<MetalStageBuffers&>(direct.weights().buffers()), fixture::kLm, 16, 32, 512, 65536, 8);
     auto state = range.state(q);
+    check(!q.lease, "a session made, the queue's next buffers are not its own");
     const View h = q.alloc(512 * W * 4);
     bool same = true;
     gpu.model.open(1);
@@ -279,13 +368,14 @@ void one_session(Queue& q, const std::string& fixtures) {
       }
     }
     check(same, "stage 1's session gives the bits of its layers called directly");
-    state.unwire();
   }
 
-  // The command: two sessions with one digest, whose state is locked while they are open and given back after.
+  // The command: two sessions with one digest, whose state is locked while they are open and given back after, and the
+  // record's locked bytes are the weights alone.
   for (const char* chain : {"1", "0"})
     for (int s = 0; s < mac::kStages; ++s) {
       std::ostringstream out, err;
+      const size_t before = Queue::wired_bytes;  // this test's own buffers
       const int code = mac::stage_command({"--ckpt", d.path.string(), "--stage", std::to_string(s), "--run", "600"},
                                           darwin_stage_memory(chain, [] { return 64000L; }), mac::metal_runner, out, err);
       if (*chain == '0') {
@@ -294,10 +384,14 @@ void one_session(Queue& q, const std::string& fixtures) {
       }
       bool good = code == 0;
       if (good) {
-        const auto two = nlohmann::json::parse(out.str()).at("sessions");
+        const auto record = nlohmann::json::parse(out.str());
+        const auto& two = record.at("sessions");
         const auto n = [&](int i, const char* key) { return two[size_t(i)].at(key).get<uint64_t>(); };
         good = n(0, "digest") == n(1, "digest") && n(0, "locked_open") > n(0, "locked_closed") && n(0, "locked_open") == n(1, "locked_open") &&
                n(0, "locked_closed") == n(1, "locked_closed");
+        const auto bytes = [&](const char* key) { return record.at(key).get<uint64_t>(); };
+        const uint64_t locked = bytes("locked_bytes") - before, weights = bytes("mapped_bytes") + bytes("copied_bytes");
+        check(locked == weights, "stage " + std::to_string(s) + "'s record: " + std::to_string(locked) + " bytes locked, its weights " + std::to_string(weights));
       }
       check(good, "switch on: stage " + std::to_string(s) + " runs 600 positions twice, and its state's memory comes back " + err.str());
     }
@@ -316,6 +410,7 @@ int main(int argc, char** argv) {
       admitted_room(q);
       if (argc != 2) throw std::runtime_error("usage: ragon-metal-stage-tests tests/flash_next");
       one_session(q, argv[1]);
+      locked_bytes_come_back(q, argv[1]);  // last: the command's records judge this process's peak
     } catch (const std::exception& e) {
       check(false, e.what());
     }
