@@ -22,15 +22,21 @@ class PackedScriptsTest(unittest.TestCase):
         self.calls = self.root / "calls"
 
     def pwsh(self, script, *args, **programs):
+        """A program is the body of its stand-in, bytes that cannot start, or None when it is not installed."""
         bin_ = self.root / "bin"
-        bin_.mkdir(exist_ok=True)
+        shutil.rmtree(bin_, ignore_errors=True)
+        bin_.mkdir()
         for name, body in programs.items():
-            path = bin_ / name
-            path.write_text(f'#!/bin/sh\necho "{name} $*" >> "{self.calls}"\n{body}\n')
-            path.chmod(0o700)
+            if body is None:
+                continue
+            if isinstance(body, str):
+                call = f'echo "{name} $*" >> "{self.calls}"'
+                body = f"#!/bin/sh\n{call}\n{body}\n".encode()
+            (bin_ / name).write_bytes(body)
+            (bin_ / name).chmod(0o700)
         return subprocess.run(
             [shutil.which("pwsh"), "-NoProfile", "-File", SCRIPTS / script, *args],
-            env={**os.environ, "PATH": f"{bin_}:{os.environ['PATH']}"},
+            env={**os.environ, "PATH": str(bin_)},
             check=False,
             capture_output=True,
             text=True,
@@ -81,6 +87,23 @@ class PackedScriptsTest(unittest.TestCase):
         self.assertEqual(self.calls.read_text().count("--long"), 2)
         self.assertEqual(fixtures("exit 77"), 1, "a skipped long fixture passed")
         self.assertEqual(fixtures("exit 0", "exit 8"), 1)
+
+    def test_a_program_that_does_not_start_is_no_pass(self):
+        broken = b"\x7fELF"
+        for python, ctest in (
+            ("exit 0", None),
+            (None, "exit 0"),
+            ("exit 0", broken),
+            (broken, "exit 0"),
+        ):
+            script, build = "advisor_packed_fixtures.ps1", ("-Build", self.root)
+            run = self.pwsh(script, *build, python=python, ctest=ctest)
+            self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+            self.assertNotIn("every fixture passed", run.stdout)
+        for python in (None, broken):
+            for more in ((), ("-Inventory",)):
+                run = self.half(python, *more)
+                self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
 
 
 if __name__ == "__main__":

@@ -26,12 +26,22 @@ CASES = {
     "back": (1, lambda root: half(root, 1, 16), TOKENS),
     "silent": (1, lambda root: half(root, 1, 16, silent=True), TOKENS),
 }
-# A fault the CPU probe makes in the silent pack, where no stream shows it, and what its output must then say.
+# A fault the CPU probe makes in a pack and what its output must then say. No stream of the silent pack shows one.
 FAULTS = {
-    "none": "",
-    "score": "router_scores_wrong=1 ",
-    "expert": "decode_equals_prefill=1 decode_chooses_alike=0 FAIL",
-    "group": "decode_equals_prefill=1 decode_chooses_alike=0 FAIL",
+    "silent": {
+        "none": "",
+        "score": "router_scores_wrong=1 ",
+        "rows": "router_scores_wrong=34 router_picks_wrong=0 ",
+        "scale": "router_picks_wrong=0 picks_differ=0 ",
+        "bias": "router_scores_wrong=0 router_picks_wrong=",
+        "expert": "decode_equals_prefill=1 decode_chooses_alike=0 FAIL",
+        "group": "decode_equals_prefill=1 decode_chooses_alike=0 FAIL",
+    },
+    "back": {
+        "none": "",
+        "group key": "decode_equals_prefill=0 decode_chooses_alike=0 FAIL",
+        "latent": "decode_equals_prefill=0 ",
+    },
 }
 
 
@@ -42,7 +52,13 @@ def check(probe, pack, stage, pin, reference):
         args = [probe, pack, str(stage), pin, reference, digest, str(chunk)]
         if chunk == 5:
             args.append(pack / "work")
-        subprocess.run(args, check=True)
+        run = subprocess.run(args, check=False, stdout=subprocess.PIPE, text=True)
+        print(run.stdout, end="", flush=True)
+        # A small pack leaves no choice near a cutoff, so a right run differs from the reference nowhere.
+        layers = [x for x in run.stdout.splitlines() if " picks_differ=" in x]
+        exact = all(" picks_differ=0 groups_differ=0 " in x for x in layers)
+        if run.returncode or not layers or not exact:
+            sys.exit(f"chunk {chunk}: exit {run.returncode}, choices equal: {exact}")
 
 
 def faulty(probe, pack, stage, pin, reference, fault, said):
@@ -162,8 +178,8 @@ def run(probe, long):
             pack.mkdir()
             pin = make(pack)
             check(probe, pack, stage, pin, root / "reference" / name)
-            if name == "silent" and on_cpu(probe):
-                for fault, said in FAULTS.items():
+            if on_cpu(probe):
+                for fault, said in FAULTS.get(name, {}).items():
                     faulty(
                         probe, pack, stage, pin, root / "reference" / name, fault, said
                     )

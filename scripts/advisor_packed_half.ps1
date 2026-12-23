@@ -6,7 +6,8 @@
 #
 # -Inventory prints this box's memory receipt for the other box. Without it the script needs the other box's receipt
 # in <Work>\peer.json, not older than an hour. It exits 0 when every check passed and half.log holds all of it, 1 on a
-# miss, and 75 when -Minutes ran out between two layers: the same command with a fresh receipt continues there.
+# miss or when the check did not start, and 75 when -Minutes ran out between two layers: the same command with a fresh
+# receipt continues there and first repeats the results of the finished layers.
 param(
   [Parameter(Mandatory = $true)][ValidateSet(0, 1)][int]$Stage,
   [Parameter(Mandatory = $true)][string]$Build,
@@ -26,9 +27,13 @@ $Config = Join-Path $Work 'packed-check.toml'
 $env:PATH = "$Build;$env:VCPKG_ROOT\installed\x64-windows\bin;$env:HIP_PATH\bin;$env:PATH"
 $Launch = @((Join-Path $Root 'scripts/advisor_pair_launch.py'), '--config', $Config, '--cuts', '24',
   '--engine', (Join-Path $Build 'ragon-advisor-packed.exe'), '--stage', "$Stage", '--manifest-sha256', $Pin)
+# A missing program ends the script here. One that does not start leaves no exit code, and that is no pass.
+$Python = (Get-Command python -CommandType Application | Select-Object -First 1).Source
+$global:LASTEXITCODE = $null
 if ($Inventory) {
-  & python @Launch --packed-check inventory
-  exit $LASTEXITCODE
+  & $Python @Launch --packed-check inventory
+  if ($null -eq $global:LASTEXITCODE) { exit 1 }
+  exit $global:LASTEXITCODE
 }
 if ((Get-FileHash (Join-Path $Half 'manifest.json') -Algorithm SHA256).Hash.ToLowerInvariant() -ne $Pin) {
   throw 'unexpected pack'
@@ -44,10 +49,16 @@ function Keep([string]$Line) {
 Keep "start=$([DateTime]::UtcNow.ToString('s'))Z stage=$Stage"
 # Native stderr must not end the script: the exit code alone decides.
 $ErrorActionPreference = 'Continue'
-& python @Launch --ckpt $Half --peer-preflight (Join-Path $Work 'peer.json') --packed-check half `
-  --reference $Reference --reference-sha256 $ReferencePin --work $Work --minutes $Minutes 2>&1 |
-  ForEach-Object { Keep "$_" }
-$Code = $LASTEXITCODE
+try {
+  & $Python @Launch --ckpt $Half --peer-preflight (Join-Path $Work 'peer.json') --packed-check half `
+    --reference $Reference --reference-sha256 $ReferencePin --work $Work --minutes $Minutes 2>&1 |
+    ForEach-Object { Keep "$_" }
+} catch { Keep "$_" }
+$Code = $global:LASTEXITCODE
+if ($null -eq $Code) {
+  Keep 'the check did not start'
+  $Code = 1
+}
 Keep "exit=$Code"
 try { $Log.Dispose() } catch { $Lost = "$_" }
 if ($Lost) {

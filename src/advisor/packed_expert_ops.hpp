@@ -5,14 +5,17 @@
 #include "advisor/packed_ops.hpp"
 
 namespace ragon::advisor::packed {
-// One work item per token. A tie goes to the lower expert, as a stable descending sort gives.
+// One work item per token. A tie goes to the lower expert, as a stable descending sort gives. The scores are kept, so that
+// a check can repeat the choice from the numbers it was made of.
 struct Route {
   const float *logits, *bias;
   int experts, chosen;
   int* picks;      // [M][chosen], ascending
   float* weights;  // [M][chosen], score / sum of the chosen scores * 2.5
-  PACKED_HD float score(int m, int e) const { return sigmoid(logits[size_t(m) * experts + e]); }
+  float* scores;   // [M][experts], without the bias
   PACKED_HD void operator()(int m) const {
+    float* const score = scores + size_t(m) * experts;
+    for (int e = 0; e < experts; ++e) score[e] = sigmoid(logits[size_t(m) * experts + e]);
     int* out = picks + size_t(m) * chosen;
     for (int n = 0; n < chosen; ++n) {
       int best = -1;
@@ -20,7 +23,7 @@ struct Route {
       for (int e = 0; e < experts; ++e) {
         bool taken = false;
         for (int i = 0; i < n; ++i) taken = taken || out[i] == e;
-        const float v = score(m, e) + bias[e];
+        const float v = score[e] + bias[e];
         if (!taken && (best < 0 || v > top)) best = e, top = v;
       }
       int at = n;
@@ -28,8 +31,8 @@ struct Route {
       out[at] = best;
     }
     float sum = 0;
-    for (int i = 0; i < chosen; ++i) sum += score(m, out[i]);
-    for (int i = 0; i < chosen; ++i) weights[size_t(m) * chosen + i] = score(m, out[i]) / (sum + 1e-20f) * 2.5f;
+    for (int i = 0; i < chosen; ++i) sum += score[out[i]];
+    for (int i = 0; i < chosen; ++i) weights[size_t(m) * chosen + i] = score[out[i]] / (sum + 1e-20f) * 2.5f;
   }
 };
 
