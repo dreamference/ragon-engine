@@ -15,7 +15,8 @@ MacStage::MacStage(const std::filesystem::path& dir, int stage, const StageMemor
   const StageFiles files = read_stage_files(dir, stage);
   metal::check_scale_shapes(files.tensors);
   metal::StagePlan plan = metal::plan_stage(files.tensors, device.page, device.max_buffer);
-  // The session state and the scratch are charged at their caps until the layers that use them exist.
+  // The session state and the scratch are charged at their caps, before a buffer of either exists; what the layers then
+  // take is held to the same caps (StageLayers).
   load_ = StageLoad::at_caps(stage);
   if (stage == 0) {
     uint64_t row = 0;
