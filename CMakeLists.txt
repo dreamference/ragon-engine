@@ -605,6 +605,10 @@ if(TARGET ragon_pair)
   target_include_directories(ragon-glm53-picks-tests PRIVATE src)
   target_link_libraries(ragon-glm53-picks-tests PRIVATE ragon_pair ragon_core)
   add_test(NAME glm53_picks COMMAND ragon-glm53-picks-tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53)
+  # A draft must see a logit that is no number wherever it stands: without the search beside its top k the test fails.
+  add_test(NAME glm53_picks_skip_nonfinite COMMAND ragon-glm53-picks-tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53)
+  set_tests_properties(glm53_picks_skip_nonfinite PROPERTIES ENVIRONMENT "RAGON_PROBE_SKIP=glm53_first_nonfinite"
+                       PASS_REGULAR_EXPRESSION "FAIL: draft, the two best beside -inf")
 endif()
 add_executable(ragon-tree-tests tests/tree_tests.cu)
 target_link_libraries(ragon-tree-tests PRIVATE ragon_core)

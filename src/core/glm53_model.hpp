@@ -99,7 +99,8 @@ class Glm53Model {
   // The top 2 of each of `rows` rows [vocab] of logits on the device, on the host (null stream; synchronises). A NaN is
   // never among them; a row with fewer than two numbers leaves a token past the vocabulary.
   std::vector<Glm53Top2> top2(const float* logits, int rows);
-  // The last draft()'s token from the logits it wrote. Throws std::domain_error when their best is not finite.
+  // The last draft()'s token from the logits it wrote. Throws std::domain_error at the first of
+  // them that is not finite, in the words of the verified rows' picks.
   uint32_t draft_token(const float* logits);
   // Keeps the draft cache's tail at its current position: the drafts after it are steps the next draft() drops.
   void draft_mark(Glm53Session& session, gpu::Stream s);
