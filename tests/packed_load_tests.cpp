@@ -67,10 +67,10 @@ void check_shared_pressure(StageMemory memory, size_t planned) {
 
   const auto multi = ragon::gpu::process_shared_usage(12104, [&](auto, auto visit) {
     visit(L"pid_12104_luid_0x00000000_0x00000001_phys_0", 5639 * mib, true);
-    visit(L"pid_12104_luid_0x00000000_0x00000002_phys_0", 0, true);
+    visit(L"pid_12104_luid_0x00000000_0x00000002_phys_0", mib, true);
     return true;
   });
-  require(multi == 5639 * mib, "process instances were not summed");
+  require(multi == 5640 * mib, "process instances were not summed");
   // No hardware pin delta has been measured. Exercise both limits of the four-window plan.
   for (size_t pin_growth : {size_t(0), packed_window}) {
     PackedPressure pressure;
@@ -89,6 +89,41 @@ void check_shared_pressure(StageMemory memory, size_t planned) {
   pressure.admit(memory, planned, reading(0));
   must_refuse("shared usage rose beyond the pinned upload window",
               [&] { pressure.after_pin(memory, packed_window + 1, packed_window); });
+}
+
+// The adapter's own memory has one counter per part; the packed load is judged by their sum.
+void check_dedicated_usage(StageMemory memory, size_t planned) {
+  constexpr long long mib = 1LL << 20;
+  auto reading = [&](long long second, bool second_valid, bool other_valid = true, bool first = true) {
+    return ragon::gpu::adapter_dedicated_usage(0, 0xABC1, [&](std::wstring_view path, auto visit) {
+      if (path != LR"(\GPU Adapter Memory(*)\Dedicated Usage)") return false;
+      if (first) {
+        visit(L"luid_0x00000000_0x0000abc1_phys_0", 256 * mib, true);
+        visit(L"luid_0x00000000_0x0000ABC1_phys_1", second, second_valid);
+      }
+      visit(L"luid_0x00000000_0x0000ABC2_phys_0", 4096 * mib, other_valid);
+      return true;
+    });
+  };
+  // As gpu::own_memory reports it: an unreadable usage leaves a total of 0.
+  auto admit = [&](long long used) {
+    const long total = used < 0 ? 0 : 98304;
+    PackedPressure{}.admit({memory.host_mb, used < 0 ? 0 : total - long(used / mib), memory.commit_mb, true, total,
+                            memory.process_commit_mb}, planned, 0);
+  };
+  require(reading(13 * mib, true) == 269 * mib, "adapter parts were not summed");
+  admit(reading(13 * mib, true));
+  require(reading(13 * mib, true, false) == 269 * mib, "another adapter's counter decided");
+  require(reading(1024 * mib, true) == 1280 * mib, "adapter parts were not summed");
+  bool refused = false;
+  try {
+    admit(reading(1024 * mib, true));
+  } catch (const std::runtime_error&) {
+    refused = true;
+  }
+  require(refused, "a full adapter was admitted");
+  require(reading(0, false) < 0 && reading(0, true, true, false) < 0, "a partial dedicated usage was accepted");
+  must_refuse("missing or invalid dedicated adapter or process commit reading", [&] { admit(reading(0, false)); });
 }
 
 void check_peer_origin(StageMemory memory) {
@@ -128,6 +163,7 @@ int main(int argc, char** argv) try {
   StageMemory memory{32768, 96 * 1024 - 269, 128 * 1024, true, 96 * 1024, 128 * 1024};
   if (argc == 2 && std::string(argv[1]) == "pressure") {
     check_shared_pressure(memory, planned);
+    check_dedicated_usage(memory, planned);
     return 0;
   }
   if (argc == 2 && std::string(argv[1]) == "peer") {

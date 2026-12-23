@@ -17,7 +17,6 @@
 
 #include <cstdio>
 #include <cstring>
-#include <cwchar>
 #include <vector>
 
 #include "backend/hip/process_shared.hpp"
@@ -78,20 +77,6 @@ bool read_counters(const wchar_t* path, Visit visit) {
   return true;
 }
 
-// The adapter-wide counter includes dedicated allocations held by other processes.
-long long dedicated_usage(LUID luid) {
-  wchar_t prefix[64];
-  std::swprintf(prefix, 64, L"luid_0x%08lX_0x%08lX_phys_", static_cast<unsigned long>(luid.HighPart),
-                static_cast<unsigned long>(luid.LowPart));
-  long long used = -1;
-  const bool ok = read_counters(L"\\GPU Adapter Memory(*)\\Dedicated Usage",
-      [&](const wchar_t* name, long long bytes, bool valid) {
-        if (_wcsnicmp(name, prefix, std::wcslen(prefix)) == 0 && valid)
-          used = (used < 0 ? 0 : used) + bytes;
-      });
-  return ok ? used : -1;
-}
-
 }  // namespace
 
 Error mem_info(size_t* free_b, size_t* total_b) {
@@ -137,7 +122,8 @@ Error own_memory(size_t* free_b, size_t* total_b) {
     std::fprintf(stderr, "memory info: the DXGI adapter description failed\n");
     return hipErrorUnknown;
   }
-  const long long used = dedicated_usage(luid);
+  const long long used = adapter_dedicated_usage(static_cast<unsigned long>(luid.HighPart), luid.LowPart,
+      [](const wchar_t* path, auto visit) { return read_counters(path, visit); });
   if (used < 0) {
     std::fprintf(stderr, "memory info: the adapter's dedicated usage is unreadable; the plan judges by host memory\n");
     return hipSuccess;
