@@ -11,6 +11,7 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -34,8 +35,13 @@ struct Model {
 // One stage's per-position state of one conversation: prefix[p] sums the checksums of rows before position p.
 struct History {
   std::vector<uint64_t> prefix{0};
-  uint64_t end() const { return prefix.size() - 1; }
-  void rewind(uint64_t pos) { prefix.resize(pos + 1); }
+  uint64_t base = 0;  // positions before a resumed prefix have zero checksum
+  uint64_t end() const { return base + (prefix.size() - 1); }
+  void rewind(uint64_t pos) {
+    if (pos > end()) throw std::logic_error("rewind past history");
+    if (pos < base) base = pos;
+    prefix.resize(size_t(pos - base) + 1);
+  }
 };
 
 // Stage `stage` adds (stage + 1 + its history's sum mod 13) to every element of rows at [pos, pos + n). The stage's
@@ -59,10 +65,12 @@ class StageNode {
     History hist;
     uint32_t in_epoch = 0;
     uint32_t out_epoch = 0;
+    uint32_t out_id = 0;
+    uint64_t earliest = 0;  // inclusive lower bound for the next chunk
   };
   void loop();
   void drain_out();
-  Code reply(Session& s, Header h, std::vector<uint8_t> payload);
+  Code forward(const Session& s, Header h, std::vector<uint8_t> payload);
 
   Model m_;
   uint32_t stage_;
@@ -73,7 +81,7 @@ class StageNode {
   std::map<uint32_t, Session> sessions_;
   std::atomic<bool> stop_{false};
   std::atomic<uint64_t> rows_done_{0};
-  std::thread thread_, out_thread_;
+  std::thread thread_;
 };
 
 struct FrontConfig {
@@ -119,7 +127,6 @@ class Front {
   std::mutex mu_;
   std::condition_variable cv_;
   std::map<uint32_t, Mailbox> boxes_;
-  std::atomic<uint32_t> next_session_{1};
   std::atomic<uint64_t> drafted_{0}, accepted_{0};
   std::atomic<bool> stop_{false};
   std::thread in_thread_, out_thread_;

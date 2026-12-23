@@ -1,7 +1,9 @@
 // GLM-5.3-Flash as one stage of the advisor pair (advisor/pair.hpp): a stage's weights and model on this box's GPU,
 // one Glm53Session per conversation. A row is the stream tensor of one position, [4][4096] BF16 (32,768 bytes), sent
-// as is. The head runs on the last row of a run only: the logits of the other prefill rows decide nothing, and one
-// row of 154,880 F32 logits is 0.6 MB where a 1,024-row chunk's would be 634 MB.
+// as is. The head runs on the last row of a run only, or on every row of a drafted batch: the logits of the other
+// prefill rows decide nothing, and one row of 154,880 F32 logits is 0.6 MB where a 1,024-row chunk's would be 634 MB.
+// With `draft` > 0 (speculation) every stage keeps what dropping a drafted batch's rejected rows needs, and the last
+// stage also loads the draft layer and drafts `draft` tokens after each answer.
 #pragma once
 
 #include <map>
@@ -24,14 +26,14 @@ class Glm53StageModel : public StageModel {
   // Loads layers [first, last] (inclusive, as the tool's --layers) of the checkpoint in `dir`: the embedding when
   // first is 0, the head when last is the model's last layer.
   Glm53StageModel(const std::string& dir, int first, int last, int max_chunk, int max_context, int index = -1,
-                  const std::vector<std::string>& local_shards = {});
+                  const std::vector<std::string>& local_shards = {}, int draft = 0);
   // Check that this process owns exactly its declared slice of the shared manifest.
   static void check_split(int layers, const std::vector<int>& cuts, int stage, int first, int last);
   // The device bytes the same stage plans to hold with `sessions` conversations open, from the checkpoint's headers
   // before anything loads: the weights' blocks and the load's staging, the model's scratch, the sessions, the rows.
   // A context reuse store's region is added by the caller (advisor::plan_with_reuse).
   static size_t plan_bytes(const std::string& dir, int first, int last, int max_chunk, int max_context, int sessions, int index = -1,
-                           const std::vector<std::string>& local_shards = {});
+                           const std::vector<std::string>& local_shards = {}, int draft = 0);
 #ifdef _WIN32
   // The adapter's dedicated memory in MiB, free of every process's use and in total; -1 when it cannot be read.
   static void dedicated_memory(long* free_mb, long* total_mb);
@@ -42,6 +44,11 @@ class Glm53StageModel : public StageModel {
   uint32_t max_rows() const override { return max_rows_; }
   bool has_embed() const override { return embed_; }
   bool has_head() const override { return head_; }
+  // The drafts a step it was loaded for (--draft): the logits and rewind room are sized for draft + 1 rows, and only
+  // the last stage with draft > 0 loads the draft layer.
+  uint32_t max_draft() const override { return head_ && draft_ > 0 ? uint32_t(draft_) : 0; }
+  uint64_t max_context() const override { return uint64_t(max_context_); }
+  uint32_t vocab() const override { return uint32_t(vocab_); }
   void open(uint32_t session) override;
   void close(uint32_t session) override;
   bool knows(uint32_t session) const override { return sessions_.count(session) != 0; }
@@ -49,7 +56,9 @@ class Glm53StageModel : public StageModel {
   void run_tokens(uint32_t session, const uint32_t* tokens, uint32_t n) override;
   void run_rows(uint32_t session, const uint8_t* rows, uint32_t n) override;
   void read_rows(uint8_t* rows) override;
-  Pick pick() override;
+  std::vector<Pick> picks(uint32_t n) override;
+  void rewind(uint32_t session, uint64_t pos) override;
+  void draft(uint32_t session, uint32_t rows, const uint32_t* next, uint32_t k, uint32_t* out) override;
 
   // Context reuse (advisor/reuse.hpp). A position's cache: per DSA layer its latent [512] and, at the last position of
   // a group of index_kpool, the group's pooled indexer key [128] (a restore takes each group's key from the node that
@@ -61,7 +70,6 @@ class Glm53StageModel : public StageModel {
   size_t reuse_kv_bytes() const override;
   size_t reuse_state_bytes() const override;
   uint32_t reuse_align() const override;
-  uint64_t max_context() const override { return uint64_t(max_context_); }
   void* reuse_region(size_t bytes) override;
   void reuse_store_kv(uint32_t session, void* buf, int buf_start, int buf_len, int from, int to) override;
   void reuse_store_state(uint32_t session, void* dst) override;
@@ -82,7 +90,9 @@ class Glm53StageModel : public StageModel {
   bool embed_ = false, head_ = false;
   void* streams_ = nullptr;  // [max_rows][4][4096] BF16
   int* tokens_ = nullptr;    // [max_rows]
-  float* logits_ = nullptr;  // [vocab]
+  float* logits_ = nullptr;  // [draft + 1][vocab]
+  void* hidden_ = nullptr;   // [max_rows][4096] BF16: the final hidden the draft layer reads
+  int draft_ = 0;
   uint32_t last_n_ = 0;
   std::vector<float> host_logits_;
   // Context reuse: the layer counts and byte sizes of this stage's cache and state.
