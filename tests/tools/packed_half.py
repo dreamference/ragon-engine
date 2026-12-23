@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import zipfile
+from contextlib import contextmanager
 from pathlib import Path
 
 from packed_fixture import SILENT_SEED, Pack, config, dense, half, layers
@@ -54,7 +55,23 @@ MISSING = {
     for name in ("last group", "first group", "half group", "one token")
 } | {
     "none": "",
-    "free group": "groups_differ=0 groups_with_clear_margin=0 groups_wrong=1 ",
+    "free group": "groups_differ=1 groups_with_clear_margin=1 groups_wrong=1 ",
+    "free every group": "groups_differ=1 groups_with_clear_margin=1 groups_wrong=1 picks_against_reference=0 group_scores_invalid=0 ",
+    "free invalid score": "groups_differ=0 groups_with_clear_margin=0 groups_wrong=0 picks_against_reference=0 group_scores_invalid=1 ",
+    "free invalid score, no group": "groups_differ=1 groups_with_clear_margin=1 groups_wrong=1 picks_against_reference=0 group_scores_invalid=1 ",
+}
+# Other rows for the router of layer 24 in the free run alone, where the reference has no placebo. Every value 1/128 larger
+# is within the bounds and turns every pick at the cutoff, which is counted. One value of 32 larger by 3/32 is outside.
+FREE = {
+    "free drift": (
+        0,
+        (
+            "layer=24 free router_scores_wrong=0 router_picks_wrong=0 picks_differ=34 groups_differ=0 "
+            "groups_with_clear_margin=0 groups_wrong=0 picks_against_reference=0 group_scores_invalid=0 "
+            "router_input_l2=0.0078125 "
+        ),
+    ),
+    "free jump": (1, "routed row layer=24 has no placebo"),
 }
 # Experts 2 and 3 stand at the cutoff: the one with a logit, the logit, the bias of the other, and the one the reference
 # picks. These are the cases of router_check() in packed_half_tests.cpp, with 5 taken from the expert numbers.
@@ -99,11 +116,19 @@ def check(probe, pack, stage, pin, reference):
             args.append(pack / "work")
         run = subprocess.run(args, check=False, stdout=subprocess.PIPE, text=True)
         print(run.stdout, end="", flush=True)
-        # A small pack leaves no choice near a cutoff, so a right run differs from the reference nowhere.
+        # A small pack leaves no choice near a cutoff, so a right run differs from the reference nowhere. In the free run
+        # of 2,080 tokens some rows drift across one, which the check counts.
         layers = [x for x in run.stdout.splitlines() if " picks_differ=" in x]
-        exact = all(" picks_differ=0 groups_differ=0 " in x for x in layers)
+        exact = all(
+            " picks_differ=0 groups_differ=0 " in x for x in layers if own_rows(x)
+        )
         if run.returncode or not layers or not exact:
             sys.exit(f"chunk {chunk}: exit {run.returncode}, choices equal: {exact}")
+
+
+def own_rows(line):
+    """Whether the layer's router received the reference's own rows: always in the forced run, or nearly."""
+    return " forced " in line or " router_input_l2=0 " in line
 
 
 def faulty(probe, pack, stage, pin, reference, fault, said, wanted=None):
@@ -117,7 +142,7 @@ def faulty(probe, pack, stage, pin, reference, fault, said, wanted=None):
     )
     if wanted is None:
         wanted = int(fault != "none")
-    if run.returncode != wanted or said not in run.stdout:
+    if run.returncode != wanted or said not in run.stdout + run.stderr:
         sys.exit(f"fault {fault}: exit {run.returncode}\n{run.stdout}{run.stderr}")
     print(f"fault {fault}: exit {run.returncode}")
 
@@ -171,7 +196,8 @@ def write_committed():
 
 def nudge(root):
     """The placebo starts from the input the first run recorded and is measured against that run's last layer."""
-    from packed_reference import write
+    import numpy as np
+    from packed_reference import moved_by, write
 
     pack, out = root / "small", root / "small-reference"
     pack.mkdir()
@@ -189,7 +215,7 @@ def nudge(root):
         sys.exit(f"the nudge was not refused: {why}")
 
     refused("takes no other", captured)
-    for name in ("input.bf16", "layer_27.bf16"):
+    for name in ("input.bf16", "routed_24.bf16", "layer_27.bf16"):
         own = (out / name).read_bytes()
         (out / name).write_bytes(bytes([own[0], own[1] ^ 0x80]) + own[2:])
         refused(f"changed since the run the nudge repeats: {name}")
@@ -201,6 +227,13 @@ def nudge(root):
         assert "needs a new directory" in str(error)
     else:
         sys.exit("a reference was written over")
+    for moved in (np.ones((1, 4)), np.zeros((1, 4))):
+        try:
+            moved_by(moved, np.zeros((1, 4)))
+        except ValueError as error:
+            assert "has no placebo" in str(error)
+        else:
+            sys.exit("a row of zeros has a placebo")
     print("placebo: pass")
 
 
@@ -254,14 +287,80 @@ def cutoffs(probe, root):
         # Rounding e^-x turns the first case. All 26 tokens and 8 replays stand at the cutoff.
         if on_cpu(probe) and not i:
             faulty(probe, pack, 1, pin, out, "rounded score", ROUNDED)
+            for fault, (wanted, said) in FREE.items():
+                faulty(probe, pack, 1, pin, out, fault, said, wanted)
             contradicted(probe, pack, pin, out)
+
+
+@contextmanager
+def changed(reference, name, change):
+    """The reference with other bytes, or none, for one array, under a record that names them."""
+    path, record = reference / name, reference / "reference.json"
+    own, signed = path.read_bytes(), record.read_bytes()
+    raw, metadata = change(own), json.loads(signed)
+    assert raw != own
+    if raw is None:
+        del metadata["arrays"][name]
+    else:
+        path.write_bytes(raw)
+        metadata["arrays"][name] = hashlib.sha256(raw).hexdigest()
+    record.write_bytes(json.dumps(metadata).encode())
+    yield
+    path.write_bytes(own)
+    record.write_bytes(signed)
+
+
+def louder(own, step=0x80):
+    """BF16 rows with the first eight values doubled, or moved by another step of their bits."""
+    values = struct.unpack("<8H", own[:16])
+    return struct.pack("<8H", *(v + step for v in values)) + own[16:]
+
+
+def placebos(probe, front, front_pin, silent, silent_pin, references):
+    """A free row outside the bounds passes only within twice its own placebo. The front pack has such rows."""
+    row, inf = "placebo_routed_4.f32", struct.pack("<f", float("inf"))
+    said = "routed row layer=4 against twice the placebo: over=0 excused="
+    out = references / "front"
+    faulty(probe, front, 0, front_pin, out, "none", said)
+    for name, change, said in (
+        (row, lambda own: None, "routed row layer=4 has no placebo"),
+        (
+            row,
+            lambda own: bytes(len(own)),
+            "routed row layer=4 against twice the placebo: over=",
+        ),
+        (row, lambda own: own[:-4] + inf, "a placebo that is not finite: " + row),
+        (
+            "placebo.f32",
+            lambda own: own[:-4] + inf,
+            "a placebo that is not finite: placebo.f32",
+        ),
+    ):
+        with changed(out, name, change):
+            faulty(probe, front, 0, front_pin, out, "none", said, wanted=1)
+    # The first token's row of the query projection is another one in the reference.
+    with changed(out, "q_0.bf16", louder):
+        said = "q row layer=0 against twice the placebo: over=1 excused=0"
+        faulty(probe, front, 0, front_pin, out, "none", said, wanted=1)
+    # A placebo that excuses such a row in the free run excuses nothing in the forced run.
+    out = references / "silent"
+    ones = struct.pack("<f", 1) * len(TOKENS)
+    with (
+        changed(out, "placebo_routed_24.f32", lambda own: ones),
+        changed(out, "routed_24.bf16", lambda own: louder(own, 16)),
+    ):
+        # Values 6 to 12 % larger (L2 0.030) turn no pick, so nothing but the row can fail.
+        said = "picks_against_reference=0 group_scores_invalid=0 router_input_l2=0.0"
+        faulty(probe, silent, 1, silent_pin, out, "none", said, wanted=1)
+    said = "routed row layer=24 against twice the placebo: over=26 excused=0"
+    faulty(probe, silent, 1, silent_pin, out, "free double", said)
 
 
 def contradicted(probe, pack, pin, reference):
     """The reference has the last word: over the picks on its own row, and over the row the router received."""
     steps = "router_scores_wrong=0 router_picks_wrong=0 "
     zeros = "groups_differ=0 groups_with_clear_margin=0 groups_wrong=0 "
-    for name, first, changed, said in (
+    for name, first, other, said in (
         # Token 0 has another third expert.
         (
             "picks_24.u16",
@@ -277,17 +376,11 @@ def contradicted(probe, pack, pin, reference):
             f"{steps}picks_differ=0 {zeros}picks_against_reference=0 ",
         ),
     ):
-        path, record = reference / name, reference / "reference.json"
-        own, signed = path.read_bytes(), record.read_bytes()
-        raw = own[:first] + changed + own[first + len(changed) :]
-        assert raw != own
-        path.write_bytes(raw)
-        metadata = json.loads(signed)
-        metadata["arrays"][name] = hashlib.sha256(raw).hexdigest()
-        record.write_bytes(json.dumps(metadata).encode())
-        faulty(probe, pack, 1, pin, reference, "none", said, wanted=1)
-        path.write_bytes(own)
-        record.write_bytes(signed)
+        end = first + len(other)
+        with changed(
+            reference, name, lambda own, a=first, b=end, x=other: own[:a] + x + own[b:]
+        ):
+            faulty(probe, pack, 1, pin, reference, "none", said, wanted=1)
 
 
 def missing(probe, root):
@@ -328,16 +421,26 @@ def run(probe, long):
             collision(root)
             return
         zipfile.ZipFile(COMMITTED).extractall(root / "reference")
+        pins = {}
         for name, (stage, make, _) in CASES.items():
             pack = root / name
             pack.mkdir()
-            pin = make(pack)
+            pin = pins[name] = make(pack)
             check(probe, pack, stage, pin, root / "reference" / name)
             if on_cpu(probe):
                 for fault, said in FAULTS.get(name, {}).items():
                     faulty(
                         probe, pack, stage, pin, root / "reference" / name, fault, said
                     )
+        if on_cpu(probe):
+            placebos(
+                probe,
+                root / "front",
+                pins["front"],
+                root / "silent",
+                pins["silent"],
+                root / "reference",
+            )
 
 
 if __name__ == "__main__":

@@ -3,7 +3,8 @@
     packed_reference.py HALF OUT --stage 0 --manifest-sha256 PIN --tokens TOKENS
     packed_reference.py HALF OUT --stage 1 --manifest-sha256 PIN --tokens TOKENS --input FRONT_OUT/layer_23.bf16
     ... --nudge   after a plain run, without --input: repeat that run from its own input moved by one BF16 step per
-                  value and record how far its last layer moves per token, the model's own conditioning (placebo.f32)
+                  value and record how far its last layer moves per token (placebo.f32), and so each layer's router input
+                  or query projection (placebo_routed_N.f32, placebo_q_N.f32): the model's own conditioning
 
 TOKENS is a comma-separated list of ids or a file that holds one. Every layer is computed from the previous one's
 rows. A sparse layer first leaves tokens out at position 2,051, so a prompt of 2,100 tokens reaches every path.
@@ -90,6 +91,16 @@ def verify(pack, stage, pin):
 
 def widen(bits):
     return (bits.astype(np.uint32) << 16).view(np.float32).astype(np.float64)
+
+
+def moved_by(moved, plain):
+    """How far each token's row moved, relative to the recorded one."""
+    plain = plain.reshape(len(moved), -1)
+    size = np.linalg.norm(plain, axis=1)
+    error = np.linalg.norm(moved.reshape(plain.shape) - plain, axis=1)
+    if not (size > 0).all() or not np.isfinite(error).all():
+        raise ValueError("a row of zeros or without a finite error has no placebo")
+    return (error / size).astype(np.float32)
 
 
 def attend(x, w, l, c, emit):
@@ -229,7 +240,13 @@ def write(pack, output, stage, tokens, pin, captured=None, nudge=False):
         x = bf16(w.raw(n)[0][tokens].astype(np.float64) * scale)
         x = np.repeat(x[:, None, :], 4, axis=1)
     if nudge:
-        plain = widen(recorded(f"layer_{layers[-1]}.bf16")).reshape(len(tokens), -1)
+        placebos = {}
+
+        def moves(name, values):
+            if name.startswith(("routed_", "q_")):
+                key = f"placebo_{name.removesuffix('.bf16')}.f32"
+                placebos[key] = moved_by(widen(values), widen(recorded(name)))
+
         bits = g53bin.bf16_bits(x)
         step = np.random.default_rng(206).choice([-1, 1], bits.shape)
         moved, _ = half(
@@ -237,11 +254,13 @@ def write(pack, output, stage, tokens, pin, captured=None, nudge=False):
             w,
             layers,
             c,
-            lambda name, values: None,
+            moves,
         )
-        error = np.linalg.norm(moved.reshape(plain.shape) - plain, axis=1)
-        error /= np.linalg.norm(plain, axis=1)
-        emit("placebo.f32", error.astype(np.float32))
+        last = recorded(f"layer_{layers[-1]}.bf16")
+        placebos["placebo.f32"] = moved_by(moved, widen(last))
+        # Written together, so that a run that was stopped leaves none.
+        for name, error in placebos.items():
+            emit(name, error)
         least = None
     else:
         if stage:
