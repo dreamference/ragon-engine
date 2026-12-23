@@ -177,6 +177,10 @@ std::string HTTPHeaders::getSingleOrEmpty(const std::string& name) const {
   return "";
 }
 
+size_t HTTPHeaders::getNumberOfValues(const std::string& name) const {
+  return static_cast<size_t>(std::count_if(h_.begin(), h_.end(), [&](const auto& h) { return iequals(h.first, name); }));
+}
+
 // One accepted socket, driven by its own thread.
 class Connection {
  public:

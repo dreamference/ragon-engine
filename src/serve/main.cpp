@@ -4,7 +4,7 @@
 //
 //   ragon-serve --model DIR [--host 0.0.0.0] [--port 8000] [--served-model-name NAME] [--max-context N]
 //              [--draft DIR [--drafter ID=DIR ...] [--drafter-routes FILE] [--draft-block N] [--lookup 0|1|2] [--lookup-min N] [--draft-off-below X] [--draft-off-wide 0|1] [--sparse-head-batch N]] [--graphs] [--pdl]
-//              [--attn-bulk] [--attn-prefetch N] [--keepalive-seconds N] [--prefill-bf16] [--kv-fp8 --kv-fp8-scales F]
+//              [--attn-bulk] [--attn-prefetch N] [--keepalive-seconds N] [--telemetry ENDPOINT] [--prefill-bf16] [--kv-fp8 --kv-fp8-scales F]
 //              [--sessions N] [--session-protect-seconds S] [--batch N] [--prefill-chunk-contended N]
 //              [--side-prefill N] [--side-share N] [--fair-pairing 1|0] [--decode-floor F|on|off] [--prefill-max-hold S] [--floor-side-chunk N] [--host-reserve-mb N] [--admit-reserve-mb N]
 //              [--auto-size 1|0] [--draft-bf16] [--repetition-detection P,p,R,K|off] [--repetition-report incomplete|completed]
@@ -78,6 +78,8 @@
 // tiles with bulk copies (M3); --attn-prefetch N sets how many KV tiles ahead its attention prefetches into L2
 // (default 2, 0 off; M3). --keepalive-seconds N (default 15, 0 off; RAGON_KEEPALIVE_SECONDS overrides it) is
 // how often a streamed request that has produced no token yet is sent a keep-alive (API §3, §4).
+// --telemetry ENDPOINT (off without it) sends one record per generation request, its span, to the local telemetry
+// writer that listens on ENDPOINT (serve/request_span.hpp; API §6).
 // --prefill-bf16 keeps the prefill's DeltaNet intermediates in BF16 as production does (B34; not exact, off
 // by default: MILESTONES §14). --kv-fp8 reads the full-attention KV below a row's 32-position unit as FP8 E4M3 with
 // the per-layer scales of --kv-fp8-scales F (LOWBIT §8, B41; not exact, off by default).
@@ -172,6 +174,7 @@
 #include "serve/fanout.hpp"
 #include "serve/floor.hpp"
 #include "serve/pairing.hpp"
+#include "serve/request_span.hpp"
 #include "serve/step_trace.hpp"
 #include "serve/stop_ban.hpp"
 #include "serve/thinking_budget.hpp"
@@ -389,6 +392,7 @@ struct ServerContext {
   std::mutex lora_mu;
   LoraSlots* lora_slots = nullptr;
   std::string api_key;
+  SpanRecords spans;  // --telemetry: where each generation request's span goes; empty: no span is opened
 };
 
 // What a job reports back, called on the engine thread.
@@ -1937,6 +1941,7 @@ struct Exchange {
   std::shared_ptr<std::atomic<bool>> cancelled = std::make_shared<std::atomic<bool>>(false);
   bool keepalive = false;  // a keep-alive timer is armed (arm_keepalive); cleared by stop_keepalive
   int seq = 0;             // the Responses route's sequence numbers, stamped in write order (emit_event)
+  std::optional<RequestSpan> span;  // --telemetry, a generation request's (Handler::open_span)
 };
 
 void post(const std::shared_ptr<Exchange>& ex, std::function<void(proxygen::ResponseHandler*)> fn) {
@@ -2019,6 +2024,8 @@ class Handler : public proxygen::RequestHandler {
     thread_key_ = fork_admission_on() ? thread_session_key(headers->getHeaders().getSingleOrEmpty("thread-id"))
                                       : std::string();
     authorization_ = headers->getHeaders().getSingleOrEmpty("Authorization");
+    if (ctx_.spans && headers->getHeaders().getNumberOfValues("traceparent") == 1)
+      traceparent_ = headers->getHeaders().getSingleOrEmpty("traceparent");
     ex_->downstream = downstream_;
     ex_->evb = folly::EventBaseManager::get()->getEventBase();
   }
@@ -2030,15 +2037,18 @@ class Handler : public proxygen::RequestHandler {
     try {
       route();
     } catch (const std::exception& e) {
+      if (ex_->span) ex_->span->failed("server_error");
       send_json(downstream_, 500, error_body(e.what(), "server_error"));
     }
   }
   void onUpgrade(proxygen::UpgradeProtocol) noexcept override {}
-  void requestComplete() noexcept override { finish(); }
-  void onError(proxygen::ProxygenError) noexcept override { finish(); }
+  void requestComplete() noexcept override { finish(true); }
+  void onError(proxygen::ProxygenError) noexcept override { finish(false); }
 
  private:
-  void finish() {
+  // The response is over, `delivered` or left by the client. The transport calls exactly one of the two above, once.
+  void finish(bool delivered) {
+    if (ex_->span) ex_->span->close(delivered);
     ex_->downstream = nullptr;
     ex_->cancelled->store(true);
     delete this;
@@ -2055,6 +2065,7 @@ class Handler : public proxygen::RequestHandler {
       ctx_.metrics.memory_refusals += 1;
     }
     std::fprintf(stderr, "request refused: %s\n", why.c_str());
+    if (ex_->span) ex_->span->failed("host_memory_low");
     ResponseBuilder(downstream_)
         .status(503, "Service Unavailable")
         .header("Content-Type", "application/json")
@@ -2064,7 +2075,21 @@ class Handler : public proxygen::RequestHandler {
     return true;
   }
 
+  bool generation_route() const {
+    return method_ == "POST" &&
+           (path_ == "/v1/responses" || path_ == "/v1/chat/completions" || path_ == "/v1/completions");
+  }
+
+  // --telemetry: the request's span, from here to finish(). It continues the caller's trace only when the request
+  // carries the server's key: anyone else could attach it to a trace that is not theirs. A trace its caller does not
+  // record is not recorded here.
+  void open_span() {
+    const std::optional<TraceParent> parent = holds_key() ? parse_traceparent(traceparent_) : std::nullopt;
+    if (!parent || parent->sampled) ex_->span.emplace(ctx_.spans, parent);
+  }
+
   void route() {
+    if (ctx_.spans && generation_route()) open_span();
     if (method_ == "GET" && (path_ == "/health" || path_ == "/healthz")) {
       ResponseBuilder(downstream_).status(200, "OK").body("ok").sendWithEOM();
     } else if (method_ == "GET" && path_ == "/v1/models") {
@@ -2099,9 +2124,7 @@ class Handler : public proxygen::RequestHandler {
     } else if (method_ == "POST" && (path_ == "/load_lora_adapter" || path_ == "/v1/load_lora_adapter" ||
                                      path_ == "/unload_lora_adapter" || path_ == "/v1/unload_lora_adapter")) {
       lora_route(path_.find("unload") == std::string::npos);
-    } else if (method_ == "POST" && (path_ == "/v1/responses" || path_ == "/v1/chat/completions" ||
-                                     path_ == "/v1/completions") &&
-               refuse_for_memory()) {
+    } else if (generation_route() && refuse_for_memory()) {
       return;
     } else if (method_ == "POST" && path_ == "/v1/responses") {
       generate_responses();
@@ -2114,20 +2137,24 @@ class Handler : public proxygen::RequestHandler {
     }
   }
 
-  // Whether the request carries the server's key (--api-key) as a Bearer token; answers 403 (no key: the routes are
-  // off) or 401 when it does not.
-  bool authorized() {
-    if (ctx_.api_key.empty()) {
-      send_json(downstream_, 403, error_body("the adapter routes are off: the server was started without --api-key",
-                                             "invalid_request_error", "forbidden"));
-      return false;
-    }
+  // Whether the request carries the server's key (--api-key) as a Bearer token; never without one.
+  bool holds_key() const {
+    if (ctx_.api_key.empty()) return false;
     const std::string want = "Bearer " + ctx_.api_key;
     size_t diff = want.size() ^ authorization_.size();  // compared in full, whatever differs
     for (size_t i = 0; i < want.size(); ++i)
       diff |= size_t(static_cast<unsigned char>(want[i]) ^ (i < authorization_.size() ? static_cast<unsigned char>(authorization_[i]) : 0u));
-    if (diff == 0) return true;
-    send_json(downstream_, 401, error_body("a wrong or missing API key", "invalid_request_error", "invalid_api_key"));
+    return diff == 0;
+  }
+
+  // holds_key(), answering 403 (no key: the routes are off) or 401 when it does not.
+  bool authorized() {
+    if (holds_key()) return true;
+    if (ctx_.api_key.empty())
+      send_json(downstream_, 403, error_body("the adapter routes are off: the server was started without --api-key",
+                                             "invalid_request_error", "forbidden"));
+    else
+      send_json(downstream_, 401, error_body("a wrong or missing API key", "invalid_request_error", "invalid_api_key"));
     return false;
   }
 
@@ -2465,10 +2492,16 @@ class Handler : public proxygen::RequestHandler {
         const json error = error_body(msg, error_type(code), code);
         if (req.stream) {  // the headers are out: end the stream properly after the error
           const std::string tail = stream_error_tail(error, chunk_of(json::object(), kStreamErrorFinish));
-          post(ex, [tail](proxygen::ResponseHandler* d) { ResponseBuilder(d).body(tail).sendWithEOM(); });
+          post(ex, [ex, code, tail](proxygen::ResponseHandler* d) {
+            if (ex->span) ex->span->failed(code);
+            ResponseBuilder(d).body(tail).sendWithEOM();
+          });
         } else {
           const int status = code == kContextLengthExceeded ? 400 : 500;
-          post(ex, [error, status](proxygen::ResponseHandler* d) { send_json(d, status, error); });
+          post(ex, [ex, code, error, status](proxygen::ResponseHandler* d) {
+            if (ex->span) ex->span->failed(code);
+            send_json(d, status, error);
+          });
         }
         fan->closed = true;
         if (req.n > 1) ex->cancelled->store(true);  // the other choices stop: the response is over
@@ -2501,7 +2534,10 @@ class Handler : public proxygen::RequestHandler {
                       {"model", model}, {"choices", json::array()}, {"usage", usage}};
             sse(u);
           }
-          post(ex, [](proxygen::ResponseHandler* d) { ResponseBuilder(d).body("data: [DONE]\n\n").sendWithEOM(); });
+          post(ex, [ex, tokens = fan->completion](proxygen::ResponseHandler* d) {
+            if (ex->span) ex->span->output_tokens(tokens);
+            ResponseBuilder(d).body("data: [DONE]\n\n").sendWithEOM();
+          });
           return;
         }
         json choice = {{"index", index}, {"finish_reason", finish}};
@@ -2525,7 +2561,10 @@ class Handler : public proxygen::RequestHandler {
         if (!last) return;
         json body = {{"id", id}, {"object", chat ? "chat.completion" : "text_completion"}, {"created", created},
                      {"model", model}, {"choices", fan->choices}, {"usage", usage}};
-        post(ex, [body, drafter = req.drafter_id](proxygen::ResponseHandler* d) { send_json(d, 200, body, drafter); });
+        post(ex, [ex, tokens = fan->completion, body, drafter = req.drafter_id](proxygen::ResponseHandler* d) {
+          if (ex->span) ex->span->output_tokens(tokens);
+          send_json(d, 200, body, drafter);
+        });
       };
       return sink;
     };
@@ -2554,6 +2593,7 @@ class Handler : public proxygen::RequestHandler {
         ResponseBuilder(d).body(std::string(": keep-alive\n\n")).send();
       });
     }
+    if (ex->span) ex->span->admitted();
     scheduler_.submit(std::move(job));
   }
 
@@ -2674,11 +2714,17 @@ class Handler : public proxygen::RequestHandler {
         json failed = response_obj("failed");
         failed["error"] = {{"code", code}, {"message", msg}};
         event("response.failed", {{"response", failed}});
-        post(ex, [](proxygen::ResponseHandler* d) { ResponseBuilder(d).sendWithEOM(); });
+        post(ex, [ex, code](proxygen::ResponseHandler* d) {
+          if (ex->span) ex->span->failed(code);
+          ResponseBuilder(d).sendWithEOM();
+        });
       } else {
         const json error = error_body(msg, error_type(code), code);
         const int status = code == kContextLengthExceeded ? 400 : 500;
-        post(ex, [error, status](proxygen::ResponseHandler* d) { send_json(d, status, error); });
+        post(ex, [ex, code, error, status](proxygen::ResponseHandler* d) {
+          if (ex->span) ex->span->failed(code);
+          send_json(d, status, error);
+        });
       }
     };
     if (exceeds_context(job.prompt.size(), ctx_.engine->max_context())) {
@@ -2713,9 +2759,15 @@ class Handler : public proxygen::RequestHandler {
         // A response cut at max_output_tokens still ends with response.completed: the agent treats
         // response.incomplete as a failed turn and discards what was written.
         event(rep_incomplete ? "response.incomplete" : "response.completed", {{"response", resp}});
-        post(ex, [](proxygen::ResponseHandler* d) { ResponseBuilder(d).sendWithEOM(); });
+        post(ex, [ex, completion_tokens](proxygen::ResponseHandler* d) {
+          if (ex->span) ex->span->output_tokens(completion_tokens);
+          ResponseBuilder(d).sendWithEOM();
+        });
       } else {
-        post(ex, [resp, drafter = req.drafter_id](proxygen::ResponseHandler* d) { send_json(d, 200, resp, drafter); });
+        post(ex, [ex, completion_tokens, resp, drafter = req.drafter_id](proxygen::ResponseHandler* d) {
+          if (ex->span) ex->span->output_tokens(completion_tokens);
+          send_json(d, 200, resp, drafter);
+        });
       }
     };
     if (req.stream && ctx_.keepalive_ms > 0) {
@@ -2727,6 +2779,7 @@ class Handler : public proxygen::RequestHandler {
         emit_event(*ex, "response.in_progress", in_progress);
       });
     }
+    if (ex->span) ex->span->admitted();
     scheduler_.submit(std::move(job));
   }
 
@@ -2751,7 +2804,8 @@ class Handler : public proxygen::RequestHandler {
 
   uint64_t share_scope_ = 0;  // X-Ragon-Share-Scope (P4c, share_scope_of)
   std::string thread_key_;    // the thread-id header (TRUE_FORK): the session key when the body names none
-  std::string authorization_;  // the Authorization header (the adapter routes' key)
+  std::string authorization_;  // the Authorization header (holds_key)
+  std::string traceparent_;    // the traceparent header, when --telemetry is on and the request has exactly one
   folly::IOBufQueue body_{folly::IOBufQueue::cacheChainLength()};
   bool too_large_ = false;
   std::shared_ptr<Exchange> ex_ = std::make_shared<Exchange>();
@@ -2814,6 +2868,8 @@ int main(int argc, char** argv) try {
   // LoRA adapters (LORA §4): the library, the adapters loaded at start (name=dir, each dir one name in the library),
   // the adapters in one batch (the base counts as one, as in SGLang: max-1 GPU slots), those held in host memory.
   std::string lora_library, lora_paths, api_key, api_key_file;
+  std::optional<std::string> telemetry;  // --telemetry: the local telemetry writer's endpoint
+  std::shared_ptr<ragon::serve::SpanSender> spans;
   int max_loras_per_batch = 4, max_loaded_loras = 8;
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
@@ -2851,6 +2907,7 @@ int main(int argc, char** argv) try {
     else if (a == "--attn-bulk") attn_bulk = true;
     else if (a == "--attn-prefetch") attn_prefetch = std::stoi(next());
     else if (a == "--keepalive-seconds") keepalive_seconds = std::stoi(next());
+    else if (a == "--telemetry") telemetry = next();
     else if (a == "--prefill-bf16") prefill_bf16 = true;
     else if (a == "--kv-fp8") kv_fp8 = true;
     else if (a == "--kv-fp8-scales") kv_fp8_scales = next();
@@ -2904,7 +2961,7 @@ int main(int argc, char** argv) try {
     }
   }
   if (model_dir.empty()) {
-    std::cerr << "usage: ragon-serve --model DIR [--host H] [--port P] [--served-model-name N] [--max-context N] [--draft DIR [--drafter ID=DIR ...] [--drafter-routes FILE] [--draft-block N] [--tree N] [--draft-off-below X] [--draft-off-wide 0|1] [--draft-head sparse|full [--sparse-head-dir DIR] [--sparse-head-dynamic N] [--sparse-head-batch N]]] [--pretokenizer production|checkpoint] [--prefix-checkpoints N] [--checkpoint-limit N] [--branch-checkpoint-min N] [--prefix-kv-mb N] [--keepalive-seconds N] [--sessions N] [--session-protect-seconds S] [--batch N] [--prefill-chunk-contended N] [--side-prefill N] [--side-share N] [--fair-pairing 1|0] [--decode-floor F|on] [--prefill-max-hold S] [--floor-side-chunk N] [--host-reserve-mb N] [--admit-reserve-mb N] [--auto-size 1|0] [--plan-only] [--draft-bf16] [--repetition-detection P,p,R,K|off] [--repetition-report incomplete|completed] [--kv-pool-mb N | --kv-flat] [--fanout-plain-above N] [--fanout-gang-above N] [--fanout-default on|off] [--fanout-draft-block N] [--vision on|off] [--vision-max-pixels N] [--vision-cache-mb N] [--jpeg-decoder gpu|cpu] [--lora-library DIR [--lora-paths NAME=DIR,...] [--max-loras-per-batch N] [--max-loaded-loras N]] [--api-key KEY | --api-key-file F]\n";
+    std::cerr << "usage: ragon-serve --model DIR [--host H] [--port P] [--served-model-name N] [--max-context N] [--draft DIR [--drafter ID=DIR ...] [--drafter-routes FILE] [--draft-block N] [--tree N] [--draft-off-below X] [--draft-off-wide 0|1] [--draft-head sparse|full [--sparse-head-dir DIR] [--sparse-head-dynamic N] [--sparse-head-batch N]]] [--pretokenizer production|checkpoint] [--prefix-checkpoints N] [--checkpoint-limit N] [--branch-checkpoint-min N] [--prefix-kv-mb N] [--keepalive-seconds N] [--telemetry ENDPOINT] [--sessions N] [--session-protect-seconds S] [--batch N] [--prefill-chunk-contended N] [--side-prefill N] [--side-share N] [--fair-pairing 1|0] [--decode-floor F|on] [--prefill-max-hold S] [--floor-side-chunk N] [--host-reserve-mb N] [--admit-reserve-mb N] [--auto-size 1|0] [--plan-only] [--draft-bf16] [--repetition-detection P,p,R,K|off] [--repetition-report incomplete|completed] [--kv-pool-mb N | --kv-flat] [--fanout-plain-above N] [--fanout-gang-above N] [--fanout-default on|off] [--fanout-draft-block N] [--vision on|off] [--vision-max-pixels N] [--vision-cache-mb N] [--jpeg-decoder gpu|cpu] [--lora-library DIR [--lora-paths NAME=DIR,...] [--max-loras-per-batch N] [--max-loaded-loras N]] [--api-key KEY | --api-key-file F]\n";
     return 2;
   }
   for (auto [flag, v] : {std::pair<const char*, std::optional<int>>{"--sessions", sessions_arg},
@@ -2984,6 +3041,8 @@ int main(int argc, char** argv) try {
         if (!loaded) throw std::invalid_argument("the drafter routes name the drafter " + id + ", which is not loaded");
       }
     }
+    // An endpoint nothing can listen on is refused before the load; one nobody listens on yet is not an error.
+    if (telemetry) spans = std::make_shared<ragon::serve::SpanSender>(*telemetry);
   } catch (const std::invalid_argument& e) {
     std::cerr << "ragon-serve: " << e.what() << "\n";
     return 2;
@@ -3198,6 +3257,7 @@ int main(int argc, char** argv) try {
   std::cerr << "loaded " << engine.model().device_bytes() / 1e9 << " GB of weights\n";
 
   ragon::serve::ServerContext ctx;
+  if (spans) ctx.spans = [spans](const std::string& record) { spans->send(record); };
   ctx.engine = &engine;
   ctx.drafter_routes = drafter_routes;
   for (int i = 0; i < engine.drafters(); ++i) ctx.metrics.by_drafter[engine.drafter_id(i)];

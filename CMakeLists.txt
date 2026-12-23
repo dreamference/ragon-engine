@@ -147,7 +147,7 @@ if(RAGON_BACKEND STREQUAL "hip")
     add_library(ragon_tokenizer STATIC src/tokenizer/tokenizer.cpp src/tokenizer/chat_template.cpp)
     target_include_directories(ragon_tokenizer PUBLIC src)
     target_link_libraries(ragon_tokenizer PUBLIC PCRE2::8BIT ICU::uc nlohmann_json::nlohmann_json)
-    add_library(ragon_api STATIC src/serve/api.cpp src/serve/image_input.cpp src/serve/host_memory.cpp)
+    add_library(ragon_api STATIC src/serve/api.cpp src/serve/image_input.cpp src/serve/host_memory.cpp src/serve/request_span.cpp)
     target_link_libraries(ragon_api PUBLIC ragon_core ragon_tokenizer JPEG::JPEG PNG::PNG WebP::webpdecoder)
     add_executable(ragon-run tools/ragon_run.cpp)
     target_link_libraries(ragon-run PRIVATE ragon_api)
@@ -199,6 +199,14 @@ if(RAGON_BACKEND STREQUAL "hip")
       target_link_libraries(ragon-mini-http-tests PRIVATE ws2_32)
     endif()
     add_test(NAME mini_http COMMAND ragon-mini-http-tests)
+    # The request span (--telemetry) with a fake model.
+    add_executable(ragon-request-span-tests tests/request_span_tests.cpp src/serve/request_span.cpp src/serve/mini_http.cpp)
+    target_include_directories(ragon-request-span-tests PRIVATE src)
+    target_link_libraries(ragon-request-span-tests PRIVATE nlohmann_json::nlohmann_json Threads::Threads)
+    if(WIN32)
+      target_link_libraries(ragon-request-span-tests PRIVATE ws2_32)
+    endif()
+    add_test(NAME request_span COMMAND ragon-request-span-tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/telemetry/telemetry-v1.json)
     # The attention tests of the CUDA build, ported (BACKEND §7, W1), and the rows path's invariance and probe.
     set_source_files_properties(tests/tree_tests.cu tests/paged_tests.cu tests/kvq8_tests.cu
                                 tests/attention_rows_tests.cu PROPERTIES LANGUAGE HIP)
@@ -317,6 +325,11 @@ add_executable(ragon-mini-http-tests tests/mini_http_tests.cpp src/serve/mini_ht
 target_include_directories(ragon-mini-http-tests PRIVATE src)
 target_link_libraries(ragon-mini-http-tests PRIVATE Threads::Threads)
 add_test(NAME mini_http COMMAND ragon-mini-http-tests)
+# host only: the request span (--telemetry) with a fake model over the built-in HTTP front
+add_executable(ragon-request-span-tests tests/request_span_tests.cpp src/serve/request_span.cpp src/serve/mini_http.cpp)
+target_include_directories(ragon-request-span-tests PRIVATE src)
+target_link_libraries(ragon-request-span-tests PRIVATE nlohmann_json::nlohmann_json Threads::Threads)
+add_test(NAME request_span COMMAND ragon-request-span-tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/telemetry/telemetry-v1.json)
 # host only: the --fair-pairing merge gate (bench/agentlong/fair_gate.py)
 add_test(NAME fair_gate COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/bench/agentlong/fair_gate_test.py)
 add_test(NAME fork_bench COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/bench/fork/fork_bench_test.py)
@@ -403,7 +416,7 @@ set_tests_properties(glm53_tokenizer PROPERTIES SKIP_RETURN_CODE 77)
 # The API layer without the HTTP library, so it is testable on its own.
 # Image decoding (VISION §20.3 (c)): libpng, libwebp, libjpeg-turbo from the distribution; nvJPEG opened at run time.
 pkg_check_modules(IMAGE_LIBS REQUIRED IMPORTED_TARGET libpng libwebp libjpeg)
-add_library(ragon_api STATIC src/serve/api.cpp src/serve/image_input.cpp src/serve/host_memory.cpp)
+add_library(ragon_api STATIC src/serve/api.cpp src/serve/image_input.cpp src/serve/host_memory.cpp src/serve/request_span.cpp)
 target_link_libraries(ragon_api PUBLIC ragon_core ragon_tokenizer PkgConfig::IMAGE_LIBS ${CMAKE_DL_LIBS})
 
 # ragon-run: token ids or text in, tokens out; the correctness and speed harness.
@@ -583,7 +596,7 @@ if(TARGET ragon-serve)
   # Each file starts the built server on a generated checkpoint. None is gated on a build option: a server built
   # without RAGON_GRAMMAR fails tiny_structured. One at a time: they share the GPU, and tiny_memory_gate moves the
   # host's available memory.
-  foreach(t tiny_chat tiny_chat_fields tiny_structured tiny_context_limit tiny_sessions tiny_memory_gate)
+  foreach(t tiny_chat tiny_chat_fields tiny_structured tiny_context_limit tiny_sessions tiny_memory_gate tiny_request_span)
     add_test(NAME ${t} COMMAND ${CMAKE_COMMAND} -E env RAGON_SERVE_BIN=$<TARGET_FILE:ragon-serve>
              ${Python3_EXECUTABLE} -m pytest -q ${CMAKE_CURRENT_SOURCE_DIR}/tests/server/${t}.py)
     set_tests_properties(${t} PROPERTIES LABELS validate TIMEOUT 120 RUN_SERIAL TRUE)
