@@ -36,7 +36,7 @@ foreach ($Exe in @('ragon-advisor-packed','ragon-packed-gpu-tests','ragon-packed
 if ($LASTEXITCODE) { throw 'Missing or failing fixture' }
 if ((Get-FileHash (Join-Path $Half 'manifest.json') -Algorithm SHA256).Hash.ToLowerInvariant() -ne $Pin) { throw 'Unexpected pack' }
 & ./scripts/advisor_packed_half.ps1 -Stage $Stage -Build $Build -Pin $Pin -Work $Evidence -Inventory |
-    Out-File -NoClobber (Join-Path $Evidence "inventory-$Stage-$((Get-Date).ToString('yyyyMMdd-HHmmss')).json")
+    Out-File -NoClobber -Encoding ascii (Join-Path $Evidence "inventory-$Stage-$((Get-Date).ToString('yyyyMMdd-HHmmss')).json")
 if ($LASTEXITCODE) { throw "Stage $Stage inventory refused" }
 ```
 

@@ -32,7 +32,7 @@ FAULTS = {
         "none": "",
         "score": "router_scores_wrong=1 ",
         "rows": "router_scores_wrong=34 router_picks_wrong=23 ",
-        "scale": "router_picks_wrong=0 ",
+        "scale": "router_scores_wrong=20 router_picks_wrong=0 ",
         "sigmoid": "router_scores_wrong=34 router_picks_wrong=22 ",
         "pick": " DIFFERS FAIL",
         "bias": "router_scores_wrong=0 router_picks_wrong=",
