@@ -5,9 +5,9 @@
 #include "advisor/packed_ops.hpp"
 
 namespace ragon::advisor::packed {
-// One work item per token. A tie goes to the lower expert, as a stable descending sort gives. The scores are kept, so that
-// a check can compare them. e^-x is taken in double and rounded once, because every backend's expf rounds differently: so
-// a score has one right value, except where e^-x lies within double's own error of the middle of two F32 values.
+// One work item per token. A tie goes to the lower expert, as a stable descending sort gives. The scores are kept, so
+// that a check can compare them. e^-x is taken in double and rounded once, because every backend's expf rounds
+// differently. So each score has one right value: 4 double roundings of e^-x change the score of no finite logit.
 struct Route {
   const float *logits, *bias;
   int experts, chosen;

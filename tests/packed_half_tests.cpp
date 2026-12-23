@@ -94,7 +94,7 @@ struct TestLaunch {
     }
     op.logits = fault->values.data();
     ++fault->made;
-    CpuLaunch{}(count, op);
+    return CpuLaunch{}(count, op);
   }
   // "pick": the head exchanges its two best logits.
   void other_pick(float* logits, int count) const {
