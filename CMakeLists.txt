@@ -202,9 +202,12 @@ if(RAGON_BACKEND STREQUAL "hip")
     # The request span (--telemetry) with a fake model.
     add_executable(ragon-request-span-tests tests/request_span_tests.cpp src/serve/request_span.cpp src/serve/mini_http.cpp)
     target_include_directories(ragon-request-span-tests PRIVATE src)
+    target_compile_definitions(ragon-request-span-tests PRIVATE RAGON_MINI_HTTP=1)
     target_link_libraries(ragon-request-span-tests PRIVATE nlohmann_json::nlohmann_json Threads::Threads)
     if(WIN32)
       target_link_libraries(ragon-request-span-tests PRIVATE ws2_32)
+    else()  # the test holds the sender's lock
+      target_link_options(ragon-request-span-tests PRIVATE -Wl,--wrap=pthread_mutex_trylock,--wrap=pthread_mutex_lock,--wrap=pthread_mutex_unlock)
     endif()
     add_test(NAME request_span COMMAND ragon-request-span-tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/telemetry/telemetry-v1.json)
     # The attention tests of the CUDA build, ported (BACKEND §7, W1), and the rows path's invariance and probe.
@@ -328,7 +331,9 @@ add_test(NAME mini_http COMMAND ragon-mini-http-tests)
 # host only: the request span (--telemetry) with a fake model over the built-in HTTP front
 add_executable(ragon-request-span-tests tests/request_span_tests.cpp src/serve/request_span.cpp src/serve/mini_http.cpp)
 target_include_directories(ragon-request-span-tests PRIVATE src)
+target_compile_definitions(ragon-request-span-tests PRIVATE RAGON_MINI_HTTP=1)
 target_link_libraries(ragon-request-span-tests PRIVATE nlohmann_json::nlohmann_json Threads::Threads)
+target_link_options(ragon-request-span-tests PRIVATE -Wl,--wrap=pthread_mutex_trylock,--wrap=pthread_mutex_lock,--wrap=pthread_mutex_unlock)  # the test holds the sender's lock
 add_test(NAME request_span COMMAND ragon-request-span-tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/telemetry/telemetry-v1.json)
 # host only: the --fair-pairing merge gate (bench/agentlong/fair_gate.py)
 add_test(NAME fair_gate COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/bench/agentlong/fair_gate_test.py)

@@ -118,18 +118,18 @@ The error shape is OpenAI's: `{"error":{"message":…,"type":…,"code":…}}`, 
 
 ### 6.1 The request span
 
-With `--telemetry ENDPOINT` each `POST` to `/v1/responses`, `/v1/chat/completions` and `/v1/completions` is one span: opened when the request is admitted over HTTP, closed once when its response is over. It goes to the node's telemetry writer as a 4-byte big-endian length and a JSON object of telemetry schema version 1: `schema_version`, `ts` (its start, Unix nanoseconds), `component` `engine`, `operation` `engine.request`, `trace_id`, `span_id`, `parent_span_id` when it continues a caller's trace, `outcome`, `error_kind`, `duration_ns`, and `count`, the answer's tokens as `usage` gives them (complete answers only). No text, token, header or name is in it. The counters, the completion ids and the log are the same with and without it.
+With `--telemetry ENDPOINT` each `POST` to `/v1/responses`, `/v1/chat/completions` and `/v1/completions` is one span: opened when the request is admitted over HTTP, closed once when its response is over. It goes to the node's telemetry writer as a 4-byte big-endian length and a JSON object of telemetry schema version 1: `schema_version`, `ts` (its start, Unix nanoseconds), `component` `engine`, `operation` `engine.request`, `trace_id`, `span_id`, `parent_span_id` when it continues a caller's trace, `outcome`, `error_kind`, `duration_ns`, and `count`, the answer's tokens as `usage` gives them (only when the whole answer was sent). No text, token, header or name is in it. The counters, the completion ids and the log are the same with and without it.
 
 | How the request ends | `outcome` | `error_kind` |
 |---|---|---|
 | The last byte of the answer was sent | `ok` | |
-| The client left first | `cancelled` | |
+| The client left first, or the server was stopped | `cancelled` | |
 | Answered `400`, `404` or `413`, or a prompt longer than the context | `refused` | `invalid_request` |
 | Answered `503` for low host memory | `refused` | `resource_exhausted` |
 | Stopped because the KV page pool was full | `error` | `resource_exhausted` |
 | Any other error | `error` | `internal` |
 
-A request's `traceparent` header (version 00) is continued only when the request carries the server's `--api-key`; otherwise the span starts a new trace. A trace marked as not sampled gets no record. When records are dropped, the next one that goes out is preceded by `{"dropped":{"queue_full":N,"unavailable":N}}`.
+A request's `traceparent` header (version 00) is continued only when the request carries the server's `--api-key`; otherwise the span starts a new trace. A trace marked as not sampled gets no record. A request never waits for the writer or for another request's record, and no failure here changes an answer: a record that finds the queue full or in use, or no writer, is dropped. The writer is told in `{"dropped":{"queue_full":N,"unavailable":N}}`, before the next record that goes out or when the server stops. On an orderly stop (`SIGTERM`, `SIGINT`) every open request is ended first and closes its span; the queued records then get up to a second to go out.
 
 ## 7. What a client should not expect yet
 

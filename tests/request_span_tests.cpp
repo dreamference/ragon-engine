@@ -3,7 +3,10 @@
 // Everywhere: the traceparent vectors, and the outcome each way a request ends gives. Where the writer's endpoint is a
 // Unix socket also: a handler over the built-in HTTP front that ends its response as ragon-serve does (stream, error
 // in the stream, refusal, client gone), a writer that reads what arrives, and the sender without a writer and with a
-// writer that does not read. tests/server/tiny_request_span.py runs the same cases on ragon-serve itself.
+// writer that does not read. Also what a request without a span allocates, a failing allocation in every place a span
+// has one, a stop with clients still connected, and a send while the sender's lock is held.
+// tests/server/tiny_request_span.py runs the same cases on ragon-serve itself.
+#include "serve/exchange.hpp"
 #include "serve/request_span.hpp"
 
 #include <nlohmann/json.hpp>
@@ -11,7 +14,9 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
+#include <new>
 #include <set>
 #include <string>
 #include <thread>
@@ -21,17 +26,61 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <pthread.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
-
-#include "serve/mini_http.hpp"
 #endif
 
 using nlohmann::json;
+using ragon::serve::Exchange;
 using ragon::serve::RequestSpan;
 using ragon::serve::SpanRecords;
 using ragon::serve::SpanSender;
+
+#ifndef _WIN32
+// The sender's lock, held by its thread for 400 ms when g_hold asks for it (linked with --wrap: every lock of this
+// program comes here). The lock of the last send() on the main thread is the sender's.
+static std::atomic<pthread_mutex_t*> g_lock{nullptr};
+static std::atomic<bool> g_hold{false}, g_held{false};
+static thread_local bool t_main = false;
+extern "C" {
+int __real_pthread_mutex_lock(pthread_mutex_t*);
+int __real_pthread_mutex_trylock(pthread_mutex_t*);
+int __real_pthread_mutex_unlock(pthread_mutex_t*);
+int __wrap_pthread_mutex_lock(pthread_mutex_t* m) {
+  if (t_main) g_lock = m;
+  return __real_pthread_mutex_lock(m);
+}
+int __wrap_pthread_mutex_trylock(pthread_mutex_t* m) {
+  if (t_main) g_lock = m;
+  return __real_pthread_mutex_trylock(m);
+}
+int __wrap_pthread_mutex_unlock(pthread_mutex_t* m) {
+  if (!t_main && m == g_lock && g_hold.exchange(false)) {
+    g_held = true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+  }
+  return __real_pthread_mutex_unlock(m);
+}
+}
+#endif
+
+// This thread's allocations: how many there were, and which one fails (counting down; negative: none).
+static thread_local long t_allocations = 0, t_fails = -1;
+#ifdef __GNUC__
+#define KEEP_CALL __attribute__((noinline))  // inlined, GCC takes free() for the wrong half of a pair
+#else
+#define KEEP_CALL
+#endif
+KEEP_CALL void* operator new(size_t n) {
+  ++t_allocations;
+  if (t_fails >= 0 && t_fails-- == 0) throw std::bad_alloc();
+  if (void* p = std::malloc(n ? n : 1)) return p;
+  throw std::bad_alloc();
+}
+KEEP_CALL void operator delete(void* p) noexcept { std::free(p); }
+KEEP_CALL void operator delete(void* p, size_t) noexcept { std::free(p); }
 
 namespace {
 
@@ -73,7 +122,7 @@ bool in_schema(const json& r) {
 template <typename F>
 std::string ended(F&& how) {
   std::vector<std::string> out;
-  RequestSpan span([&](const std::string& r) { out.push_back(r); }, std::nullopt);
+  RequestSpan span([&](std::string_view r) { out.emplace_back(r); }, std::nullopt);
   how(span);
   if (out.size() != 1) return std::to_string(out.size()) + " records";
   const json r = json::parse(out[0]);
@@ -114,10 +163,11 @@ void test_outcomes() {
 
 void test_context() {
   std::vector<json> out;
-  const SpanRecords keep = [&](const std::string& r) { out.push_back(json::parse(r)); };
+  const SpanRecords keep = [&](std::string_view r) { out.push_back(json::parse(r)); };
   const auto parent = ragon::serve::parse_traceparent("00-1234567890abcdef1234567890abcdef-1234567890abcdef-01");
   for (int i = 0; i < 2; ++i) {
     RequestSpan span(keep, i ? parent : std::nullopt);
+    span.admitted();
     span.output_tokens(7);
     span.close(true);
   }
@@ -126,6 +176,123 @@ void test_context() {
   check(out[1]["trace_id"] == parent->trace_id && out[1]["parent_span_id"] == parent->span_id &&
             out[1]["span_id"] != parent->span_id && out[1]["count"] == 7,
         "a child span continues the caller's trace");
+}
+
+void test_count() {
+  auto counted = [](bool delivered, const char* error) {
+    bool has = false;
+    RequestSpan span([&](std::string_view r) { has = json::parse(r).contains("count"); }, std::nullopt);
+    span.admitted();
+    span.output_tokens(11);
+    if (error) span.failed(error);
+    span.close(delivered);
+    return has;
+  };
+  check(counted(true, nullptr), "a delivered answer has its token count");
+  check(!counted(false, nullptr), "an answer whose last write failed has no token count");
+  check(!counted(true, "server_error"), "an error after the count has no token count");
+}
+
+void test_endpoint() {
+  const std::string pipe = R"(\\.\pipe\)";
+  for (const std::string& name : {pipe + "ragon-telemetry-0a1B-engine", pipe + "a", pipe + "a.b_c", pipe + std::string(247, 'a')})
+    check(ragon::serve::local_pipe_name(name), "a pipe of this machine: " + name.substr(0, 40));
+  const std::vector<std::string> bad = {
+      "", "record.txt", R"(C:\record.txt)", "C:/record.txt", R"(\\server\pipe\a)", R"(\\server\share\a)", R"(\\.\C:\record.txt)",
+      R"(\\.\PhysicalDrive0)", R"(\\.\pipe)", pipe, "//./pipe/a", R"(\\?\pipe\a)", pipe + R"(..\C:\record.txt)",
+      pipe + "../C:/record.txt", pipe + "..", pipe + ".", pipe + R"(a\b)", pipe + "a/b", pipe + "a b", pipe + "a:b", pipe + "a\n",
+      pipe + std::string("a\0b", 3), " " + pipe + "a", pipe + std::string(248, 'a')};
+  for (const std::string& name : bad)
+    check(!ragon::serve::local_pipe_name(name), "no pipe of this machine: " + json(name).dump().substr(0, 40));
+#ifdef _WIN32
+  for (const std::string& name : bad) {
+    bool refused = false;
+    try {
+      SpanSender sender(name);
+    } catch (const std::invalid_argument&) {
+      refused = true;
+    }
+    check(refused, "refused before it is opened: " + json(name).dump().substr(0, 40));
+  }
+#endif
+}
+
+// What a request without --telemetry has. Its own call: inlined, GCC warns of the span a plain exchange never reaches.
+KEEP_CALL std::shared_ptr<Exchange> plain_exchange() { return std::make_shared<Exchange>(); }
+
+// Without --telemetry: the exchange is as large as its own fields, and ending a response costs what the bare closures do.
+void test_off_costs_nothing() {
+  struct Bare {
+    proxygen::ResponseHandler* downstream;
+    folly::EventBase* evb;
+    std::shared_ptr<std::atomic<bool>> cancelled;
+    bool keepalive;
+    int seq;
+  };
+  check(sizeof(Exchange) == sizeof(Bare), "an exchange is " + std::to_string(sizeof(Exchange)) + " bytes");
+  const auto ex = plain_exchange();
+  folly::EventBase evb;
+  ex->evb = &evb;
+  const SpanRecords off;
+  auto allocations = [&](auto&& end) {
+    for (int i = 0; i < 64; ++i) end();
+    evb.clear();  // the event base's own queue has grown by now
+    const long before = t_allocations;
+    for (int i = 0; i < 64; ++i) end();
+    const long n = t_allocations - before;
+    evb.clear();
+    return n;
+  };
+  const long bare = allocations([&] {
+    std::function<void(proxygen::ResponseHandler*)> fn = [](proxygen::ResponseHandler* d) {
+      proxygen::ResponseBuilder(d).sendWithEOM();
+    };
+    evb.runInEventBaseThread([ex, fn = std::move(fn)] {
+      if (ex->downstream) fn(ex->downstream);
+    });
+  });
+  for (const char* last : {static_cast<const char*>(nullptr), "data: [DONE]\n\n"}) {
+    const long n = allocations([&] {
+      ragon::serve::open_span(*ex, off, [] { return true; });
+      if (RequestSpan* span = ragon::serve::span_of(*ex)) span->output_tokens(1);
+      ragon::serve::end_stream(ex, last);
+    });
+    check(n == bare, "off: 64 completions allocate " + std::to_string(n) + " times, " + std::to_string(bare) + " without spans");
+  }
+}
+
+// Fails each allocation in turn, from the header to the record, until nothing fails: no failure gets out, there is at
+// most one record, and a caller's trace is continued or there is no span, never a new trace in its place.
+void test_failed_allocations() {
+  proxygen::HTTPHeaders headers;
+  headers.add("traceparent", "00-1234567890abcdef1234567890abcdef-1234567890abcdef-01");
+  long failed = 0;
+  for (long at = 0;; ++at) {
+    int records = 0, others = 0;
+    const SpanRecords keep = [&](std::string_view r) {
+      const std::string copy(r);  // as the sender does; it may fail here too
+      ++records;
+      others += copy.find("1234567890abcdef1234567890abcdef") == copy.npos;
+    };
+    auto ex = std::make_shared<Exchange>();
+    t_fails = at;
+    ragon::serve::make_traced(ex, headers);
+    ragon::serve::open_span(*ex, keep, [] { return std::string(40, 'k').size() == 40; });
+    if (RequestSpan* span = ragon::serve::span_of(*ex)) {
+      span->admitted();
+      span->failed("server_error");
+      span->output_tokens(1);
+      span->close(true);
+    }
+    const bool all = t_fails >= 0;  // the one to fail was never reached
+    t_fails = -1;
+    if (records > 1 || others) check(false, "allocation " + std::to_string(at) + " failed: a wrong record");
+    if (all) {
+      check(records == 1 && failed >= 4, "a span survives each of its " + std::to_string(failed) + " allocations failing");
+      return;
+    }
+    ++failed;
+  }
 }
 
 #ifndef _WIN32
@@ -227,90 +394,136 @@ class Writer {
   std::thread thread_;
 };
 
-// A handler with a fake model behind it: it says the request's body back in two events from another thread, as the
-// engine's thread does, and ends as the path asks.
+// What the handlers of one server are given.
+struct Setup {
+  SpanRecords spans;
+  bool no_memory = false;  // every allocation of the span's code fails
+  std::atomic<int> open{0};  // handlers that wait for their response to end
+};
+
+// A handler with a fake model behind it, on the exchange and the span calls of ragon-serve: it says the request's body
+// back in two events from another thread, as the engine's thread does, and ends as the path asks.
 class Fake : public proxygen::RequestHandler {
  public:
-  explicit Fake(const SpanRecords& spans) : spans_(spans) {}
+  explicit Fake(Setup& setup) : setup_(setup) {}
   void onRequest(std::unique_ptr<proxygen::HTTPMessage> m) noexcept override {
     path_ = m->getPath();
+    if (setup_.spans) telemetry([&] { ragon::serve::make_traced(ex_, m->getHeaders()); });
     ex_->downstream = downstream_;
     ex_->evb = folly::EventBaseManager::get()->getEventBase();
   }
   void onBody(std::unique_ptr<folly::IOBuf> b) noexcept override { body_ += b->data(); }
   void onEOM() noexcept override {
     using proxygen::ResponseBuilder;
-    if (spans_) ex_->span.emplace(spans_, std::nullopt);
+    telemetry([&] { ragon::serve::open_span(*ex_, setup_.spans, [] { return false; }); });
     if (path_ == "/refuse") {
       ResponseBuilder(downstream_).status(400, "Bad Request").body(body_).sendWithEOM();
       return;
     }
+    if (path_ == "/queued") {  // nothing written yet
+      if (RequestSpan* span = ragon::serve::span_of(*ex_)) span->admitted();
+      setup_.open++;
+      return;
+    }
     ResponseBuilder(downstream_).status(200, "OK").send();
-    if (ex_->span) ex_->span->admitted();
-    std::thread([ex = ex_, path = path_, body = body_] {
-      auto post = [&](std::function<void(proxygen::ResponseHandler*)> fn) {
-        ex->evb->runInEventBaseThread([ex, fn] {
-          if (ex->downstream) fn(ex->downstream);
-        });
-      };
+    if (RequestSpan* span = ragon::serve::span_of(*ex_)) span->admitted();
+    std::thread([ex = ex_, path = path_, body = body_, &setup = setup_] {
+      using ragon::serve::post;
+      using ragon::serve::span_of;
+      if (path == "/flood") {  // more than the sockets hold: the write waits for a client that does not read
+        setup.open++;
+        post(ex, [](proxygen::ResponseHandler* d) { ResponseBuilder(d).body(std::string(64 << 20, 'x')).send(); });
+        return;
+      }
       for (int i = 0; i < 2; ++i)
-        post([body](proxygen::ResponseHandler* d) { ResponseBuilder(d).body("data: " + body + "\n\n").send(); });
-      if (path == "/error")
-        post([ex, body](proxygen::ResponseHandler* d) {
-          if (ex->span) ex->span->failed("server_error");
-          ResponseBuilder(d).body("data: error " + body + "\n\n").sendWithEOM();
-        });
-      if (path == "/stream")
-        post([ex](proxygen::ResponseHandler* d) {
-          if (ex->span) ex->span->output_tokens(2);
-          ResponseBuilder(d).body("data: [DONE]\n\n").sendWithEOM();
-        });
-    }).detach();  // "/hold": never ends its response
+        post(ex, [body](proxygen::ResponseHandler* d) { ResponseBuilder(d).body("data: " + body + "\n\n").send(); });
+      if (path == "/error") {
+        if (RequestSpan* span = span_of(*ex)) span->failed("server_error");
+        post(ex, [body](proxygen::ResponseHandler* d) { ResponseBuilder(d).body("data: error " + body + "\n\n").sendWithEOM(); });
+      }
+      if (path == "/stream" || path == "/late") {
+        if (RequestSpan* span = span_of(*ex)) span->output_tokens(2);
+        ragon::serve::end_stream(ex, "data: [DONE]\n\n");
+      }
+      if (path == "/hold") setup.open++;  // never ends its response
+    }).detach();
   }
   void onUpgrade(proxygen::UpgradeProtocol) noexcept override {}
   void requestComplete() noexcept override { finish(true); }
   void onError(proxygen::ProxygenError) noexcept override { finish(false); }
 
  private:
-  struct Exchange {
-    proxygen::ResponseHandler* downstream = nullptr;
-    folly::EventBase* evb = nullptr;
-    std::optional<RequestSpan> span;
-  };
+  // no_memory: "/late" has memory for its span and none for its record, the others have none from the start.
+  template <typename F>
+  void telemetry(F&& call, bool last = false) {
+    if (setup_.no_memory && (last || path_ != "/late")) t_fails = 0;
+    call();
+    t_fails = -1;
+  }
   void finish(bool delivered) {
-    if (ex_->span) ex_->span->close(delivered);
+    if (RequestSpan* span = ragon::serve::span_of(*ex_)) telemetry([&] { span->close(delivered); }, true);
     ex_->downstream = nullptr;
     delete this;
   }
-  const SpanRecords& spans_;
+  Setup& setup_;
   std::string path_, body_;
   std::shared_ptr<Exchange> ex_ = std::make_shared<Exchange>();
 };
 
 class FakeFactory : public proxygen::RequestHandlerFactory {
  public:
-  explicit FakeFactory(const SpanRecords& spans) : spans_(spans) {}
+  explicit FakeFactory(Setup& setup) : setup_(setup) {}
   void onServerStart(folly::EventBase*) noexcept override {}
   void onServerStop() noexcept override {}
   proxygen::RequestHandler* onRequest(proxygen::RequestHandler*, proxygen::HTTPMessage*) noexcept override {
-    return new Fake(spans_);
+    return new Fake(setup_);
   }
 
  private:
-  const SpanRecords& spans_;
+  Setup& setup_;
 };
 
-// The response's bytes until the server closes, or until `until` was read and the client goes away.
-std::string ask(uint16_t port, const std::string& path, const std::string& body, const std::string& until = "") {
+// The built-in HTTP front with the fake model behind it.
+class FakeServer {
+ public:
+  explicit FakeServer(Setup& setup) : server_(options(setup)) {
+    server_.bind({{folly::SocketAddress("127.0.0.1", 0), proxygen::HTTPServer::Protocol::HTTP}});
+    thread_ = std::thread([this] { server_.start(); });
+  }
+  ~FakeServer() { stop(); }
+  void stop() {
+    server_.stop();
+    if (thread_.joinable()) thread_.join();
+  }
+  uint16_t port() const { return server_.port(); }
+
+ private:
+  static proxygen::HTTPServerOptions options(Setup& setup) {
+    proxygen::HTTPServerOptions o;
+    o.handlerFactories = proxygen::RequestHandlerChain().addThen<FakeFactory>(setup).build();
+    return o;
+  }
+  proxygen::HTTPServer server_;
+  std::thread thread_;
+};
+
+// A client that has sent its request.
+int asked(uint16_t port, const std::string& path, const std::string& body) {
   const int s = ::socket(AF_INET, SOCK_STREAM, 0);
   sockaddr_in a{};
   a.sin_family = AF_INET;
   a.sin_port = htons(port);
   inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
-  if (::connect(s, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0) return "";
+  if (::connect(s, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0) return s;
   const std::string r = "POST " + path + " HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: " +
                         std::to_string(body.size()) + "\r\n\r\n" + body;
   ::send(s, r.data(), r.size(), 0);
+  return s;
+}
+
+// The response's bytes until the server closes, or until `until` was read and the client goes away.
+std::string ask(uint16_t port, const std::string& path, const std::string& body, const std::string& until = "") {
+  const int s = asked(port, path, body);
   std::string in;
   char buf[4096];
   for (ssize_t n; (until.empty() || in.find(until) == std::string::npos) && (n = ::recv(s, buf, sizeof buf, 0)) > 0;)
@@ -325,13 +538,9 @@ void test_requests(const std::string& path, const json& vectors) {
   std::vector<std::string> answers[2];
   for (const bool on : {true, false}) {
     Writer writer(path);
-    SpanRecords spans;
-    if (on) spans = [to = std::make_shared<SpanSender>(path)](const std::string& r) { to->send(r); };
-    proxygen::HTTPServerOptions options;
-    options.handlerFactories = proxygen::RequestHandlerChain().addThen<FakeFactory>(spans).build();
-    proxygen::HTTPServer server(std::move(options));
-    server.bind({{folly::SocketAddress("127.0.0.1", 0), proxygen::HTTPServer::Protocol::HTTP}});
-    std::thread t([&] { server.start(); });
+    Setup setup;
+    if (on) setup.spans = [to = std::make_shared<SpanSender>(path)](std::string_view r) { to->send(r); };
+    FakeServer server(setup);
 
     const std::vector<std::pair<std::string, std::string>> cases = {
         {"/stream", "ok/-"}, {"/error", "error/internal"}, {"/hold", "cancelled/-"}, {"/refuse", "refused/invalid_request"}};
@@ -356,15 +565,77 @@ void test_requests(const std::string& path, const json& vectors) {
                 raw.find(text.substr(0, 14)) == std::string::npos,
             "no " + c["name"].get<std::string>() + " text in the records");
     }
-    server.stop();
-    t.join();
   }
   check(answers[0] == answers[1] && answers[0][0].find("[DONE]") != std::string::npos,
         "the responses are the same bytes with the span on and off");
 }
 
+// The span's code gets no memory, at the start of a request or for its record: the answer is the same, without a record.
+void test_answers_without_memory() {
+  std::string answers[2];
+  for (const bool broken : {false, true}) {
+    std::atomic<int> records{0};
+    Setup setup;
+    setup.spans = [&](std::string_view r) {
+      const std::string copy(r);
+      ++records;
+    };
+    setup.no_memory = broken;
+    FakeServer server(setup);
+    for (const char* path : {"/stream", "/late"}) answers[broken] += ask(server.port(), path, "hello");
+    server.stop();
+    check(records == (broken ? 0 : 2), std::string(broken ? "no memory for a span: " : "with memory: ") +
+                                           std::to_string(records) + " records of 2 requests");
+  }
+  check(answers[0] == answers[1] && answers[0].find("[DONE]") != std::string::npos,
+        "a healthy answer is the same when its span gets no memory");
+}
+
 double seconds(std::chrono::steady_clock::time_point t0) {
   return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+}
+
+// A stop while clients are connected: one whose answer is running, one that waits in the queue, one that does not read
+// and blocks its write, and one between two requests. The first three are closed once each before the server returns.
+void test_stop(const std::string& path) {
+  Writer writer(path);
+  SpanSender sender(path);
+  std::atomic<int> closed{0};
+  Setup setup;
+  setup.spans = [&](std::string_view r) {
+    ++closed;
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));  // apart, so that none finds the sender's lock taken
+    sender.send(r);
+  };
+  std::vector<int> clients;
+  double took = 0;
+  int at_return = 0;
+  {
+    FakeServer server(setup);
+    for (const char* route : {"/hold", "/queued", "/flood"}) clients.push_back(asked(server.port(), route, "hello"));
+    for (int i = 0; i < 500 && setup.open < 3; ++i) std::this_thread::sleep_for(kTick);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));  // the flood fills the sockets
+    check(setup.open == 3 && closed == 0, "three requests are open before the stop");
+    const auto t0 = std::chrono::steady_clock::now();
+    server.stop();
+    took = seconds(t0);
+    at_return = closed;
+    sender.finish();
+  }
+  check(at_return == 3, "a stop with the clients connected closes " + std::to_string(at_return) + " of 3 spans before it returns");
+  check(took < 0.8, "the stop took " + std::to_string(took) + " s");
+  auto got = writer.frames(3, 1000);
+  long cancelled = 0, dropped = 0;
+  for (const json& f : got) {
+    if (f.contains("dropped")) dropped += f["dropped"].value("queue_full", 0L);
+    else cancelled += in_schema(f) && f["outcome"] == "cancelled";
+  }
+  check(cancelled + dropped == 3 && cancelled > 0, "the writer has " + std::to_string(cancelled) + " cancelled spans and " +
+                                                       std::to_string(dropped) + " told as dropped");
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  for (const int s : clients) ::close(s);
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  check(closed == 3, "none is closed again when its client leaves");
 }
 
 long count(const std::vector<json>& frames, const char* reason) {
@@ -384,7 +655,7 @@ void test_sender(const std::string& path) {
     Writer writer(path);
     sender.send("{\"n\":1}");
     auto got = writer.frames(2);
-    check(got.size() == 2 && count(got, "unavailable") == 3 && got.back()["n"] == 1,
+    check(got.size() == 2 && count(got, "unavailable") + count(got, "queue_full") == 3 && got.back()["n"] == 1,
           "the writer is told of 3 records dropped before it ran");
   }
   {  // the writer is replaced: the next record goes to the new one
@@ -420,6 +691,45 @@ void test_sender(const std::string& path) {
           std::to_string(records) + " sent + " + std::to_string(full) + " over the queue + " + std::to_string(gone) +
               " without a writer = " + std::to_string(total + 1));
   }
+  {  // the sender's thread is stopped while it holds the lock: a request does not wait for it, and its record is counted
+    Writer writer(path);
+    SpanSender sender(path);
+    writer.frames(1, 50);  // the sender's thread waits for a record by then
+    t_main = true;
+    g_hold = true;
+    sender.send("{\"n\":5}");
+    t_main = false;
+    while (!g_held) std::this_thread::yield();
+    const auto t0 = std::chrono::steady_clock::now();
+    sender.send("{\"n\":6}");
+    const double waited = seconds(t0);
+    check(waited < 0.1, "a send while the lock is held took " + std::to_string(waited) + " s");
+    sender.finish();
+    const auto got = writer.frames(2);
+    check(got.size() == 2 && count(got, "queue_full") == 1, "the record it could not queue is counted when the sender ends");
+    sender.send("{\"n\":7}");
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    check(writer.frames(0).size() == 2, "a record after the end is not sent");
+  }
+  {  // no memory for the record
+    Writer writer(path);
+    SpanSender sender(path);
+    t_fails = 0;
+    sender.send("{\"n\":\"a record longer than a string holds in itself\"}");
+    t_fails = -1;
+    sender.send("{\"n\":8}");
+    const auto got = writer.frames(2);
+    check(got.size() == 2 && count(got, "queue_full") == 1 && got.back()["n"] == 8, "a record there is no memory for is counted");
+  }
+  {  // a drop with no record after it
+    Writer writer(path);
+    SpanSender sender(path);
+    t_fails = 0;
+    sender.send("{\"n\":\"a record longer than a string holds in itself\"}");
+    t_fails = -1;
+    sender.finish();
+    check(count(writer.frames(1, 1000), "queue_full") == 1, "the last drops are told when the sender ends");
+  }
   for (const std::string& bad : {std::string(), std::string(300, 'a')}) {
     bool refused = false;
     try {
@@ -442,11 +752,17 @@ int main(int argc, char** argv) {
   test_traceparent(vectors);
   test_outcomes();
   test_context();
+  test_count();
+  test_endpoint();
+  test_off_costs_nothing();
+  test_failed_allocations();
 #ifndef _WIN32
   char dir[] = "/tmp/ragon-span-XXXXXX";
   if (!::mkdtemp(dir)) return 2;
   const std::string path = std::string(dir) + "/engine.sock";
   test_requests(path, vectors);
+  test_answers_without_memory();
+  test_stop(path);
   test_sender(path);
   ::rmdir(dir);
 #endif

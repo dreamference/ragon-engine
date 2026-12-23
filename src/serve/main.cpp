@@ -174,6 +174,7 @@
 #include "serve/fanout.hpp"
 #include "serve/floor.hpp"
 #include "serve/pairing.hpp"
+#include "serve/exchange.hpp"
 #include "serve/request_span.hpp"
 #include "serve/step_trace.hpp"
 #include "serve/stop_ban.hpp"
@@ -1934,22 +1935,6 @@ class Scheduler {
   std::thread thread_;
 };
 
-// Lives as long as either the HTTP handler or the job needs it; touched only on the handler's thread.
-struct Exchange {
-  proxygen::ResponseHandler* downstream = nullptr;  // null once the client is gone
-  folly::EventBase* evb = nullptr;
-  std::shared_ptr<std::atomic<bool>> cancelled = std::make_shared<std::atomic<bool>>(false);
-  bool keepalive = false;  // a keep-alive timer is armed (arm_keepalive); cleared by stop_keepalive
-  int seq = 0;             // the Responses route's sequence numbers, stamped in write order (emit_event)
-  std::optional<RequestSpan> span;  // --telemetry, a generation request's (Handler::open_span)
-};
-
-void post(const std::shared_ptr<Exchange>& ex, std::function<void(proxygen::ResponseHandler*)> fn) {
-  ex->evb->runInEventBaseThread([ex, fn = std::move(fn)] {
-    if (ex->downstream) fn(ex->downstream);
-  });
-}
-
 // Keep-alives (API §3, §4). While a streamed request has produced nothing (waiting in the worker's queue,
 // or in prefill) the request's event base writes one every `interval_ms`, so a client with an idle
 // timeout (Codex ends a stream after 300 s without an event) keeps the stream through a long prefill or
@@ -2024,8 +2009,7 @@ class Handler : public proxygen::RequestHandler {
     thread_key_ = fork_admission_on() ? thread_session_key(headers->getHeaders().getSingleOrEmpty("thread-id"))
                                       : std::string();
     authorization_ = headers->getHeaders().getSingleOrEmpty("Authorization");
-    if (ctx_.spans && headers->getHeaders().getNumberOfValues("traceparent") == 1)
-      traceparent_ = headers->getHeaders().getSingleOrEmpty("traceparent");
+    if (ctx_.spans && generation_route()) make_traced(ex_, headers->getHeaders());
     ex_->downstream = downstream_;
     ex_->evb = folly::EventBaseManager::get()->getEventBase();
   }
@@ -2037,7 +2021,7 @@ class Handler : public proxygen::RequestHandler {
     try {
       route();
     } catch (const std::exception& e) {
-      if (ex_->span) ex_->span->failed("server_error");
+      if (RequestSpan* span = span_of(*ex_)) span->failed("server_error");
       send_json(downstream_, 500, error_body(e.what(), "server_error"));
     }
   }
@@ -2048,7 +2032,7 @@ class Handler : public proxygen::RequestHandler {
  private:
   // The response is over, `delivered` or left by the client. The transport calls exactly one of the two above, once.
   void finish(bool delivered) {
-    if (ex_->span) ex_->span->close(delivered);
+    if (RequestSpan* span = span_of(*ex_)) span->close(delivered);
     ex_->downstream = nullptr;
     ex_->cancelled->store(true);
     delete this;
@@ -2065,7 +2049,7 @@ class Handler : public proxygen::RequestHandler {
       ctx_.metrics.memory_refusals += 1;
     }
     std::fprintf(stderr, "request refused: %s\n", why.c_str());
-    if (ex_->span) ex_->span->failed("host_memory_low");
+    if (RequestSpan* span = span_of(*ex_)) span->failed("host_memory_low");
     ResponseBuilder(downstream_)
         .status(503, "Service Unavailable")
         .header("Content-Type", "application/json")
@@ -2080,16 +2064,8 @@ class Handler : public proxygen::RequestHandler {
            (path_ == "/v1/responses" || path_ == "/v1/chat/completions" || path_ == "/v1/completions");
   }
 
-  // --telemetry: the request's span, from here to finish(). It continues the caller's trace only when the request
-  // carries the server's key: anyone else could attach it to a trace that is not theirs. A trace its caller does not
-  // record is not recorded here.
-  void open_span() {
-    const std::optional<TraceParent> parent = holds_key() ? parse_traceparent(traceparent_) : std::nullopt;
-    if (!parent || parent->sampled) ex_->span.emplace(ctx_.spans, parent);
-  }
-
   void route() {
-    if (ctx_.spans && generation_route()) open_span();
+    open_span(*ex_, ctx_.spans, [this] { return holds_key(); });  // --telemetry: from here to finish()
     if (method_ == "GET" && (path_ == "/health" || path_ == "/healthz")) {
       ResponseBuilder(downstream_).status(200, "OK").body("ok").sendWithEOM();
     } else if (method_ == "GET" && path_ == "/v1/models") {
@@ -2489,19 +2465,14 @@ class Handler : public proxygen::RequestHandler {
       sink.error = [=](const std::string& msg, const std::string& code) {
         stop_ticks();
         if (fan->closed) return;
+        if (RequestSpan* span = span_of(*ex)) span->failed(code);
         const json error = error_body(msg, error_type(code), code);
         if (req.stream) {  // the headers are out: end the stream properly after the error
           const std::string tail = stream_error_tail(error, chunk_of(json::object(), kStreamErrorFinish));
-          post(ex, [ex, code, tail](proxygen::ResponseHandler* d) {
-            if (ex->span) ex->span->failed(code);
-            ResponseBuilder(d).body(tail).sendWithEOM();
-          });
+          post(ex, [tail](proxygen::ResponseHandler* d) { ResponseBuilder(d).body(tail).sendWithEOM(); });
         } else {
           const int status = code == kContextLengthExceeded ? 400 : 500;
-          post(ex, [ex, code, error, status](proxygen::ResponseHandler* d) {
-            if (ex->span) ex->span->failed(code);
-            send_json(d, status, error);
-          });
+          post(ex, [error, status](proxygen::ResponseHandler* d) { send_json(d, status, error); });
         }
         fan->closed = true;
         if (req.n > 1) ex->cancelled->store(true);  // the other choices stop: the response is over
@@ -2518,6 +2489,8 @@ class Handler : public proxygen::RequestHandler {
         fan->reasoning += reasoning_tokens;
         if (index == 0) fan->cached = cached;
         const bool last = --fan->left == 0;
+        if (last)
+          if (RequestSpan* span = span_of(*ex)) span->output_tokens(fan->completion);
         json usage = {{"prompt_tokens", prompt_tokens},
                       {"completion_tokens", fan->completion},
                       {"total_tokens", prompt_tokens + fan->completion},
@@ -2534,10 +2507,7 @@ class Handler : public proxygen::RequestHandler {
                       {"model", model}, {"choices", json::array()}, {"usage", usage}};
             sse(u);
           }
-          post(ex, [ex, tokens = fan->completion](proxygen::ResponseHandler* d) {
-            if (ex->span) ex->span->output_tokens(tokens);
-            ResponseBuilder(d).body("data: [DONE]\n\n").sendWithEOM();
-          });
+          end_stream(ex, "data: [DONE]\n\n");
           return;
         }
         json choice = {{"index", index}, {"finish_reason", finish}};
@@ -2561,10 +2531,7 @@ class Handler : public proxygen::RequestHandler {
         if (!last) return;
         json body = {{"id", id}, {"object", chat ? "chat.completion" : "text_completion"}, {"created", created},
                      {"model", model}, {"choices", fan->choices}, {"usage", usage}};
-        post(ex, [ex, tokens = fan->completion, body, drafter = req.drafter_id](proxygen::ResponseHandler* d) {
-          if (ex->span) ex->span->output_tokens(tokens);
-          send_json(d, 200, body, drafter);
-        });
+        post(ex, [body, drafter = req.drafter_id](proxygen::ResponseHandler* d) { send_json(d, 200, body, drafter); });
       };
       return sink;
     };
@@ -2593,7 +2560,7 @@ class Handler : public proxygen::RequestHandler {
         ResponseBuilder(d).body(std::string(": keep-alive\n\n")).send();
       });
     }
-    if (ex->span) ex->span->admitted();
+    if (RequestSpan* span = span_of(*ex)) span->admitted();
     scheduler_.submit(std::move(job));
   }
 
@@ -2710,21 +2677,16 @@ class Handler : public proxygen::RequestHandler {
     // Codex compact; server_error is retried); not streamed, an HTTP error with the same code.
     auto fail = [=](const std::string& msg, const std::string& code) {
       stop_ticks();
+      if (RequestSpan* span = span_of(*ex)) span->failed(code);
       if (req.stream) {
         json failed = response_obj("failed");
         failed["error"] = {{"code", code}, {"message", msg}};
         event("response.failed", {{"response", failed}});
-        post(ex, [ex, code](proxygen::ResponseHandler* d) {
-          if (ex->span) ex->span->failed(code);
-          ResponseBuilder(d).sendWithEOM();
-        });
+        end_stream(ex);
       } else {
         const json error = error_body(msg, error_type(code), code);
         const int status = code == kContextLengthExceeded ? 400 : 500;
-        post(ex, [ex, code, error, status](proxygen::ResponseHandler* d) {
-          if (ex->span) ex->span->failed(code);
-          send_json(d, status, error);
-        });
+        post(ex, [error, status](proxygen::ResponseHandler* d) { send_json(d, status, error); });
       }
     };
     if (exceeds_context(job.prompt.size(), ctx_.engine->max_context())) {
@@ -2740,6 +2702,7 @@ class Handler : public proxygen::RequestHandler {
     job.sink.done = [=](const std::string& finish, int prompt_tokens, int completion_tokens, int cached,
                         int reasoning_tokens, const std::string&) {
       stop_ticks();
+      if (RequestSpan* span = span_of(*ex)) span->output_tokens(completion_tokens);
       deliver(st->parser.finish());
       st->items.close();
       // A repetition stop (API §9) is response.incomplete with reason "repetition" (the ragon launcher's loop guard
@@ -2759,15 +2722,9 @@ class Handler : public proxygen::RequestHandler {
         // A response cut at max_output_tokens still ends with response.completed: the agent treats
         // response.incomplete as a failed turn and discards what was written.
         event(rep_incomplete ? "response.incomplete" : "response.completed", {{"response", resp}});
-        post(ex, [ex, completion_tokens](proxygen::ResponseHandler* d) {
-          if (ex->span) ex->span->output_tokens(completion_tokens);
-          ResponseBuilder(d).sendWithEOM();
-        });
+        end_stream(ex);
       } else {
-        post(ex, [ex, completion_tokens, resp, drafter = req.drafter_id](proxygen::ResponseHandler* d) {
-          if (ex->span) ex->span->output_tokens(completion_tokens);
-          send_json(d, 200, resp, drafter);
-        });
+        post(ex, [resp, drafter = req.drafter_id](proxygen::ResponseHandler* d) { send_json(d, 200, resp, drafter); });
       }
     };
     if (req.stream && ctx_.keepalive_ms > 0) {
@@ -2779,7 +2736,7 @@ class Handler : public proxygen::RequestHandler {
         emit_event(*ex, "response.in_progress", in_progress);
       });
     }
-    if (ex->span) ex->span->admitted();
+    if (RequestSpan* span = span_of(*ex)) span->admitted();
     scheduler_.submit(std::move(job));
   }
 
@@ -2805,7 +2762,6 @@ class Handler : public proxygen::RequestHandler {
   uint64_t share_scope_ = 0;  // X-Ragon-Share-Scope (P4c, share_scope_of)
   std::string thread_key_;    // the thread-id header (TRUE_FORK): the session key when the body names none
   std::string authorization_;  // the Authorization header (holds_key)
-  std::string traceparent_;    // the traceparent header, when --telemetry is on and the request has exactly one
   folly::IOBufQueue body_{folly::IOBufQueue::cacheChainLength()};
   bool too_large_ = false;
   std::shared_ptr<Exchange> ex_ = std::make_shared<Exchange>();
@@ -3257,7 +3213,7 @@ int main(int argc, char** argv) try {
   std::cerr << "loaded " << engine.model().device_bytes() / 1e9 << " GB of weights\n";
 
   ragon::serve::ServerContext ctx;
-  if (spans) ctx.spans = [spans](const std::string& record) { spans->send(record); };
+  if (spans) ctx.spans = [spans](std::string_view record) { spans->send(record); };
   ctx.engine = &engine;
   ctx.drafter_routes = drafter_routes;
   for (int i = 0; i < engine.drafters(); ++i) ctx.metrics.by_drafter[engine.drafter_id(i)];
@@ -3396,6 +3352,7 @@ int main(int argc, char** argv) try {
   std::cerr << "ragon-serve: serving " << name << " on " << host << ":" << port << "\n";
   std::thread t([&] { server.start(); });
   t.join();
+  if (spans) spans->finish();  // every span is closed by now: the last records go out before the engine is taken down
   return 0;
 } catch (const std::exception& e) {  // a start that cannot go on (a drafter of another shape, say) is a refusal, not a core dump
   std::cerr << "ragon-serve: " << e.what() << "\n";
