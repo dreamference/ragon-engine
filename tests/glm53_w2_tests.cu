@@ -256,9 +256,11 @@ bool not_numbers() {
   auto w = randbf(size_t(N) * K, 1.f, rng);
   auto x = randbf(K, 1.f, rng);
   const OnDevice low = pack(w, N, K);
-  x[9] = 0x7fc0;
   bool ok = true;
-  ok &= !std::isfinite(step(dev(x), low.w, dev(w), N, K).pick.score);
+  for (uint16_t bad : {0x7fc0, 0xffc0, 0x7f80, 0xff80}) {
+    x[9] = bad;
+    ok &= !std::isfinite(step(dev(x), low.w, dev(w), N, K).pick.score);
+  }
   if (const char* e = sync_error()) { std::printf("device error: %s\n", e); ok = false; }
   for (uint16_t bad : {0x7fc0, 0xffc0, 0x7f80, 0xff80}) {
     auto b = w;

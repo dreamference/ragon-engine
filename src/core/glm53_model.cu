@@ -427,17 +427,30 @@ std::vector<Glm53Top2> Glm53Model::top2(const float* logits, int rows) {
 }
 
 uint32_t Glm53Model::draft_token(const float* logits) {
-  k::DraftPick p;
   if (w_.low_head()) {
+    k::DraftPick p;
     check(gpu::memcpy_sync(&p, &low_step_->pick, sizeof p, gpu::kD2H), "draft choice");
-  } else {
-    const Glm53Top2 t = top2(logits, 1)[0];
-    p = {t.token[0], t.value[0]};
+    if (!std::isfinite(p.score) || p.token < 0 || p.token >= w_.config().vocab)
+      throw std::domain_error("the draft's best logit is " + std::to_string(p.score) + " at " +
+                              std::to_string(p.token) + ": no greedy pick");
+    return uint32_t(p.token);
   }
-  if (!std::isfinite(p.score) || p.token < 0 || p.token >= w_.config().vocab)
-    throw std::domain_error("the draft's best logit is " + std::to_string(p.score) + " at " + std::to_string(p.token) +
-                            ": no greedy pick");
-  return uint32_t(p.token);
+  if (!top2_) throw std::logic_error("glm53 model: draft_token() on a stage without the head");
+  // The top k passes over a NaN and a negative infinity, so the row is searched for them beside it. Token and index
+  // come back in one copy: the index takes the place after the token, where the k = 1 lists begin and are read by then.
+  const int V = w_.config().vocab;
+  int* found = reinterpret_cast<int*>(top2_ + 1);
+  kernels::topk_rows(logits, 1, V, 1, top2_ + 2, top2_, found, nullptr);
+  k::first_nonfinite(logits, V, found + 1, nullptr);
+  check(gpu::last_error(), "draft pick");
+  int host[2];  // the token, the first logit that is no number
+  check(gpu::memcpy_sync(host, found, sizeof host, gpu::kD2H), "draft pick");
+  if (host[1] < V) {
+    float bad;
+    check(gpu::memcpy_sync(&bad, logits + host[1], sizeof bad, gpu::kD2H), "draft pick");
+    throw std::domain_error("logit " + std::to_string(host[1]) + " is " + std::to_string(bad) + ": no greedy pick");
+  }
+  return uint32_t(host[0]);
 }
 
 void Glm53Model::draft_mark(Glm53Session& ses, gpu::Stream s) {

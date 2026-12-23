@@ -75,6 +75,7 @@ host glm53_pair_unknown_option
 host glm53_pair_weights_default
 host glm53_pair_weights_w8
 gpu glm53_picks
+gpu glm53_picks_skip_nonfinite
 host glm53_ref_compare
 host glm53_ref_draft
 host glm53_ref_f5
