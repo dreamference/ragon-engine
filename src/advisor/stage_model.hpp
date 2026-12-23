@@ -1,0 +1,73 @@
+// One stage's model as the advisor's runtime (pair.hpp) sees it, and the pick of a logit row. Apart from the runtime
+// because its link needs OpenSSL and a stage's model does not: a Mac without it builds and runs its stage.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <stdexcept>
+#include <vector>
+
+#include "core/prefix_kv.hpp"
+#include "link/frame.hpp"
+
+namespace ragon::advisor {
+
+// What the head answers for one position (the TOKEN frame's payload, link/frame.hpp): the greedy token (the first of
+// equal maxima), its top-2 logit gap and the digest of the whole logit row.
+using link::Pick;
+
+// FNV-1a 64 over bytes: the logit row's digest.
+uint64_t fnv1a(const void* data, size_t bytes);
+
+// The greedy pick of a logit row of n: the first of equal maxima, its gap to the runner-up and the row's digest.
+// Any non-finite logit throws std::domain_error naming it: with a NaN in the row the maximum means nothing, so the
+// answer fails instead of going on with an arbitrary token.
+Pick pick_of(const float* logits, size_t n);
+
+// One stage's model, per conversation. A run takes up to max_rows() positions at the conversation's position and
+// advances it; its output rows stay in the stage until read_rows() or pick().
+class StageModel {
+ public:
+  virtual ~StageModel() = default;
+  virtual uint32_t row_bytes() const = 0;
+  virtual uint32_t max_rows() const = 0;
+  virtual bool has_embed() const = 0;
+  virtual bool has_head() const = 0;
+  virtual void open(uint32_t session) = 0;   // a new conversation at position 0
+  virtual void close(uint32_t session) = 0;  // frees its state; an unknown session is ignored
+  virtual bool knows(uint32_t session) const = 0;
+  virtual uint64_t position(uint32_t session) const = 0;
+  // The stage with the embedding: n tokens through the embedding and the stage's layers.
+  virtual void run_tokens(uint32_t session, const uint32_t* tokens, uint32_t n) = 0;
+  // Every other stage: n rows of the previous stage through the stage's layers.
+  virtual void run_rows(uint32_t session, const uint8_t* rows, uint32_t n) = 0;
+  virtual void read_rows(uint8_t* rows) = 0;  // the last run's rows [n][row_bytes()]
+  virtual Pick pick() = 0;                    // the stage with the head: the last run's last row
+
+  // Context reuse (advisor/reuse.hpp); a stage without it keeps the defaults and PrefixReuse refuses it. The cache of
+  // one position and the state after a prefix, in bytes; positions a state may be taken at are multiples of
+  // reuse_align().
+  virtual size_t reuse_kv_bytes() const { return 0; }
+  // The most positions a conversation holds (no limit known: the largest value).
+  virtual uint64_t max_context() const { return UINT64_MAX; }
+  virtual size_t reuse_state_bytes() const { return 0; }
+  virtual uint32_t reuse_align() const { return 1; }
+  // The store's memory, taken once (the stage frees it with itself).
+  virtual void* reuse_region(size_t bytes) { (void)bytes; throw std::logic_error("this stage has no context reuse"); }
+  // Copies the session's cache of positions [from, to) into `buf`, which holds buf_len positions from buf_start.
+  virtual void reuse_store_kv(uint32_t session, void* buf, int buf_start, int buf_len, int from, int to) {
+    (void)session, (void)buf, (void)buf_start, (void)buf_len, (void)from, (void)to;
+  }
+  // Copies the session's state (at its position) into `dst` of reuse_state_bytes().
+  virtual void reuse_store_state(uint32_t session, void* dst) { (void)session, (void)dst; }
+  // A session just opened (position 0) takes the cache of [0, n) from `segments` and the state after it, and is
+  // then at position n, exactly as if it had run those n positions. If it throws, the session is only good to close,
+  // and the stage's next run does not see the error.
+  virtual void reuse_restore(uint32_t session, const std::vector<PrefixKvTree::Segment>& segments, int n,
+                             const void* state) {
+    (void)session, (void)segments, (void)n, (void)state;
+    throw std::logic_error("this stage has no context reuse");
+  }
+};
+
+}  // namespace ragon::advisor

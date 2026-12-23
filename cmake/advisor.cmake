@@ -2,6 +2,9 @@
 add_library(ragon_prefix_kv STATIC src/core/prefix_kv.cpp)
 target_include_directories(ragon_prefix_kv PUBLIC src)
 target_compile_features(ragon_prefix_kv PUBLIC cxx_std_20)
+# So does a Mac's stage of the chain need the interface of a stage's model.
+add_library(ragon_stage_model STATIC src/advisor/stage_model.cpp)
+target_link_libraries(ragon_stage_model PUBLIC ragon_prefix_kv)
 
 find_package(OpenSSL 3 QUIET)
 if(NOT OpenSSL_FOUND)
@@ -25,7 +28,7 @@ if(WIN32)
   target_link_libraries(ragon_link PUBLIC ws2_32)
 endif()
 add_library(ragon_pair STATIC src/advisor/pair.cpp src/advisor/pair_run.cpp src/advisor/reuse.cpp)
-target_link_libraries(ragon_pair PUBLIC ragon_link ragon_prefix_kv)
+target_link_libraries(ragon_pair PUBLIC ragon_link ragon_stage_model)
 add_library(ragon_packed_half STATIC src/advisor/packed_half.cpp)
 target_link_libraries(ragon_packed_half PUBLIC ragon_pair)
 add_executable(ragon-packed-load-tests tests/packed_load_tests.cpp)
