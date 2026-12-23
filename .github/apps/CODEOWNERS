@@ -161,3 +161,4 @@
 /tests/ctest_classes.txt @dreamference/engine
 /tests/ctest_classes_backends.cmake @dreamference/engine
 /tests/ctest_classes_backends.py @dreamference/engine
+/tests/file_cache.hpp @dreamference/engine
