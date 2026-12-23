@@ -1,15 +1,20 @@
 // The GLM-5.3 stages' memory guard (src/advisor/memory_guard.hpp) on a fake /proc/meminfo: the load refusal, the
 // watchdog's reading and its exit code. The Mac's
 // counters are recorded or synthetic, and the Metal server's request guard is judged by the same ones. Host only, no GPU.
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <iterator>
 #include <mutex>
 #include <string>
 #include <thread>
 
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -41,13 +46,14 @@ void write_meminfo(const std::string& path, long mb, long file_mb = 16384) {
   std::filesystem::rename(tmp, path);
 }
 
-// The zones of a DGX Spark whose low watermarks are `mb` MiB together, in 4 KiB pages: one large and one small zone,
-// each with the lines around "low" that a reader must not take for it.
+// The zones of a DGX Spark whose low watermarks are `mb` MiB together, in this system's pages as the kernel writes them:
+// one large and one small zone, each with the lines around "low" that a reader must not take for it.
 void write_zoneinfo(const std::string& path, long mb, long boost_mb = 0) {
+  const long per_mb = (1L << 20) / ragon::page_bytes(), boost = boost_mb * per_mb / 2;
   std::ofstream f(path);
-  for (long pages : {4L, mb * 256 - 4})
-    f << "Node 0, zone   Normal\n  pages free     9999999\n        boost    " << boost_mb * 128
-      << "\n        min      260608\n        low      " << pages + boost_mb * 128 << "\n        high     1529600\n        promo    2164096\n      nr_free_pages 9999999\n";
+  for (long pages : {4L, mb * per_mb - 4})
+    f << "Node 0, zone   Normal\n  pages free     9999999\n        boost    " << boost
+      << "\n        min      260608\n        low      " << pages + boost << "\n        high     1529600\n        promo    2164096\n      nr_free_pages 9999999\n";
 }
 
 std::string temp_path(const char* name) {
@@ -88,8 +94,6 @@ void test_cold_cache() {
   expect(refusal(108769 + 3515, 0).empty(), "an empty cache and 3,515 MiB more: starts");
   expect(refusal(108769 + 2515, 2000).empty() && !refusal(108769 + 2514, 2000).empty(),
          "2,000 MiB in the cache: half of them are taken off already");
-  write_zoneinfo(zones, 3515, 7000);
-  expect(refusal(108769 + 3515, 0).empty(), "a watermark raised for a moment is not counted");
   // The watchdog's reading is MemAvailable itself.
   write_meminfo(mem, 9000, 0);
   expect(linux_stage_memory(mem, zones).available_mb() == 9000, "the watchdog reads MemAvailable as it is");
@@ -97,8 +101,95 @@ void test_cold_cache() {
   expect(refusal(200000, 0).find("cannot read the file cache") != std::string::npos, "no zoneinfo: refused");
   std::filesystem::remove(mem);
 #ifdef __linux__
-  expect(ragon::cold_cache_mb() >= 0, "this box's own file cache and watermarks are readable");
+  expect(linux_stage_memory().sample().cold_mb >= 0, "this box's own file cache and watermarks are readable");
 #endif
+}
+
+// The kernel raises a zone's low watermark when memory is fragmented and takes the boost off MemAvailable as it does the
+// rest of the watermark. The review's box 0: a plan of 95,069 MiB, 3,515 MiB of low watermarks and 1,024 of boost. It
+// started with 108,824 available and an empty cache; with 9,078 MiB cached that leaves 9,216.
+void test_boost() {
+  const std::string mem = temp_path("boost"), zones = temp_path("boost-zones");
+  const size_t plan = size_t(95069) << 20;
+  const auto refusal = [&](long avail, long file, long boost) {
+    write_meminfo(mem, avail, file);
+    write_zoneinfo(zones, 3515, boost);
+    return linux_stage_memory(mem, zones).sample().refusal(plan);
+  };
+  expect(refusal(108824, 0, 0).empty(), "no boost, an empty cache: starts at its threshold");
+  expect(refusal(108824, 0, 1024).find("short by 1024 MiB") != std::string::npos, "1,024 MiB of boost: refused by 1,024");
+  expect(refusal(108824 + 1024, 0, 1024).empty() && !refusal(108824 + 1023, 0, 1024).empty(),
+         "and starts with 1,024 MiB more, not with 1 less");
+  // The same box with its cache filled: MemAvailable has lost half of what is cached.
+  expect(refusal(108824 + 1024 - 4539, 9078, 1024).empty() && !refusal(108824 + 1023 - 4539, 9078, 1024).empty(),
+         "a cache of twice the raised watermark is full: the same threshold");
+  // The most a DGX Spark's kernel adds: 8,964 MiB, one and a half times its high watermark.
+  const std::string why = refusal(108824, 0, 8964);
+  expect(why.find("short by 8964 MiB") != std::string::npos && why.find("holds 8964 MiB of the box back") != std::string::npos,
+         "8,964 MiB of boost: refused, and the refusal names it: " + why);
+  std::filesystem::remove(mem);
+  std::filesystem::remove(zones);
+}
+
+// One start on a meminfo that changes between two opens: a FIFO gives `first` to the first reader that opens it and
+// `second` to every later one. Returns how often it was opened.
+int opens_of(const std::string& path, const std::string& first, const std::string& second, const std::function<void()>& start) {
+  std::filesystem::remove(path);
+  if (mkfifo(path.c_str(), 0600) != 0) return -1;
+  std::atomic<bool> done{false};
+  std::atomic<int> opens{0};
+  std::thread writer([&] {
+    while (!done) {
+      const int fd = ::open(path.c_str(), O_WRONLY | O_NONBLOCK);  // fails while nobody has it open for reading
+      if (fd < 0) {
+        std::this_thread::sleep_for(1ms);
+        continue;
+      }
+      const std::string& text = opens++ == 0 ? first : second;
+      if (::write(fd, text.data(), text.size()) != ssize_t(text.size())) opens = -100;
+      ::close(fd);
+      // The next open is a new reader's only once this one has closed.
+      std::this_thread::sleep_for(200ms);
+    }
+  });
+  start();
+  done = true;
+  writer.join();
+  std::filesystem::remove(path);
+  return opens;
+}
+
+// The review's rows: 2 MiB of files read between two samples of the same box, with 1 MiB more or less available. Each
+// sample alone decides one way; the availability of one with the cache of the other decides the other way.
+void test_one_sample() {
+  const std::string mem = temp_path("sample"), zones = temp_path("sample-zones"), text = temp_path("sample-text");
+  write_zoneinfo(zones, 3515);
+  const size_t plan = size_t(95069) << 20;
+  struct Sample { long avail, file; };
+  const auto of = [&](Sample s) {
+    write_meminfo(text, s.avail, s.file);
+    std::ifstream f(text);
+    return std::string((std::istreambuf_iterator<char>(f)), {});
+  };
+  const struct { Sample before, after; bool starts; } rows[] = {{{105309, 7028}, {105308, 7030}, false},
+                                                                {{105309, 7030}, {105310, 7028}, true}};
+  for (const auto& r : rows) {
+    const auto as_said = [&](const std::string& why) {
+      return r.starts ? why.empty() : why.find("short by 1 MiB") != std::string::npos;
+    };
+    const std::string want = r.starts ? "starts" : "refused by 1 MiB";
+    for (const Sample s : {r.before, r.after}) {
+      write_meminfo(mem, s.avail, s.file);
+      const std::string why = linux_stage_memory(mem, zones).sample().refusal(plan);
+      expect(as_said(why), std::to_string(s.avail) + " available, " + std::to_string(s.file) + " cached: " + want);
+    }
+    std::string why;
+    const int opens = opens_of(mem, of(r.before), of(r.after), [&] { why = linux_stage_memory(mem, zones).sample().refusal(plan); });
+    expect(opens == 1 && as_said(why), "the counters change after the first read: still " + want + ", from " +
+                                           std::to_string(opens) + " read: " + why);
+  }
+  std::filesystem::remove(zones);
+  std::filesystem::remove(text);
 }
 
 constexpr uint64_t gib = uint64_t{1} << 30;
@@ -376,6 +467,8 @@ void test_watchdog_exits() {
 int main() {
   test_refuse_load();
   test_cold_cache();
+  test_boost();
+  test_one_sample();
   test_darwin_switch();
   test_darwin_load();
   test_mac_counters();

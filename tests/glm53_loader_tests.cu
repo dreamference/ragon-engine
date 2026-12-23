@@ -25,11 +25,13 @@ using namespace ragon::test;
 namespace {
 std::map<void*, size_t> live;
 size_t live_bytes = 0, peak_bytes = 0;
+std::function<void(size_t)> before_alloc;  // called with each allocation's size before it is made
 }  // namespace
 extern "C" {
 cudaError_t __real_cudaMalloc(void** p, size_t n);
 cudaError_t __real_cudaFree(void* p);
 cudaError_t __wrap_cudaMalloc(void** p, size_t n) {
+  if (before_alloc) before_alloc(n);
   const cudaError_t e = __real_cudaMalloc(p, n);
   if (e == cudaSuccess) live[*p] = n, live_bytes += n, peak_bytes = std::max(peak_bytes, live_bytes);
   return e;
@@ -220,7 +222,7 @@ void scratch_grows_alone() {
 
 #ifdef __linux__
 // What a load read is not left in the file cache, where the run buffers taken next would have to reclaim it. The pages
-// around each mapped header stay.
+// around each mapped header stay. The weight block finds it released already.
 void leaves_no_cache(const std::string& dir, const Glm53Config& cfg, const Glm53Stage& all) {
   const std::string shards[] = {dir + "/model-00001-of-00002.safetensors", dir + "/model-00002-of-00002.safetensors"};
   size_t before = 0, after = 0;
@@ -229,8 +231,25 @@ void leaves_no_cache(const std::string& dir, const Glm53Config& cfg, const Glm53
     const std::string read((std::istreambuf_iterator<char>(f)), {});
     before += cached_bytes(s);
   }
+  const auto cached = [&] {
+    size_t n = 0;
+    for (const std::string& s : shards) n += cached_bytes(s);
+    return n;
+  };
+#ifdef RAGON_COUNT_DEVICE_MEMORY
+  const size_t block = Glm53Weights::plan(dir, cfg, all, Glm53WeightFormat::kBf16).held;
+  size_t blocks = 0, then = 0;
+  before_alloc = [&](size_t n) {
+    if (n == block) ++blocks, then = cached();
+  };
+#endif
   { const Glm53Weights w(dir, cfg, all, Glm53WeightFormat::kBf16); }
-  for (const std::string& s : shards) after += cached_bytes(s);
+#ifdef RAGON_COUNT_DEVICE_MEMORY
+  before_alloc = nullptr;
+  expect(blocks == 1 && then <= before / 2, "the weight block (" + std::to_string(block >> 10) + " KiB) finds " +
+                                            std::to_string(then >> 10) + " KiB of the checkpoint in the file cache");
+#endif
+  after = cached();
   expect(before && after <= before / 2, "a load leaves " + std::to_string(after >> 10) + " KiB of the checkpoint's " +
                                             std::to_string(before >> 10) + " KiB in the file cache");
 }
