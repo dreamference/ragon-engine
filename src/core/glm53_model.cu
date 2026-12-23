@@ -75,7 +75,7 @@ Glm53Model::Glm53Model(const Glm53Weights& w, int max_chunk, int max_context, in
   moe_scratch_ = alloc(mb);
   scratch_bytes_ += mb;
   if (needs_dsa(c, w.stage())) {
-    const size_t H = c.heads, IH = c.index_heads, Id = c.index_head_dim;
+    const size_t IH = c.index_heads, Id = c.index_head_dim;
     qa_ = bf(M * c.q_lora_rank);
     qr_ = bf(M * c.q_lora_rank);
     kv_ = bf(M * c.kv_lora_rank);
