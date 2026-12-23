@@ -127,8 +127,45 @@ void test_boost() {
   const std::string why = refusal(108824, 0, 8964);
   expect(why.find("short by 8964 MiB") != std::string::npos && why.find("holds 8964 MiB of the box back") != std::string::npos,
          "8,964 MiB of boost: refused, and the refusal names it: " + why);
+  // The counters of a DGX Spark, 2026-12-23, in 4 KiB pages: 8,963.9 MiB of boost in 12,478.9 of low watermarks. Without
+  // the boost it is 3,515 MiB exactly, so a start that lacks only the boost is one that fits then.
+  std::ofstream(zones) << "        boost    0\n        low      4470\n        boost    2294752\n        low      3190090\n"
+                          "        boost    0\n        low      32\n";
+  write_meminfo(mem, 108824, 0);
+  const auto counted = ragon::start_memory(mem, zones, 4096);
+  StageMemory box{counted.available_mb};
+  box.cold_mb = counted.cold_mb, box.boost_mb = counted.boost_mb;
+  expect(box.cold_mb == 12479 && box.boost_mb == 8964 && box.only_boost_refuses(plan) && !box.only_boost_refuses(plan + 1),
+         "a recorded box: 12,479 MiB of low watermarks, 8,964 of them boost, to the MiB");
   std::filesystem::remove(mem);
   std::filesystem::remove(zones);
+}
+
+// Only a raised watermark keeps the plan from loading: the start waits for it, up to kBoostWaitS seconds. `at` is what
+// the box shows after each second.
+void test_boost_wait() {
+  const size_t plan = size_t(20000) << 20;
+  const auto box = [](long avail, long boost) {
+    StageMemory m{avail};
+    m.cold_mb = 3515 + boost, m.boost_mb = boost;
+    return m;
+  };
+  int pauses = 0;
+  const auto start = [&](const std::function<StageMemory(int second)>& at) {
+    pauses = 0;
+    return StageMemoryPolicy{false, [&] { return at(pauses); }}.refuse_stage_load(plan, [&] { ++pauses; });
+  };
+  const long enough = 20000 + 10240 + 3515;
+  expect(start([&](int s) { return box(enough, s < 3 ? 8964 : 0); }).empty() && pauses == 3,
+         "the boost ends after 3 s: the start waits 3 s and loads");
+  const std::string why = start([&](int) { return box(enough, 8964); });
+  expect(pauses == 30 && why.find("short by 8964 MiB") != std::string::npos && why.find("waited 30 s") != std::string::npos,
+         "it does not end: refused after 30 s, and the refusal says so: " + why);
+  expect(!start([&](int) { return box(enough - 1, 8964); }).empty() && pauses == 0,
+         "1 MiB short without the boost too: refused at once");
+  expect(start([&](int) { return box(enough + 8964, 8964); }).empty() && pauses == 0, "enough beside the boost: no wait");
+  expect(!start([&](int s) { return box(s < 2 ? enough : enough - 500, 8964); }).empty() && pauses == 2,
+         "another program takes memory during the wait: refused at once");
 }
 
 // One start on a meminfo that changes between two opens: a FIFO gives `first` to the first reader that opens it and
@@ -468,6 +505,7 @@ int main() {
   test_refuse_load();
   test_cold_cache();
   test_boost();
+  test_boost_wait();
   test_one_sample();
   test_darwin_switch();
   test_darwin_load();

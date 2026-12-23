@@ -14,45 +14,64 @@
 
 namespace ragon {
 
-// MemAvailable in MB (MiB: the file's kB / 1024) from a /proc/meminfo-shaped file; -1 when it cannot be read.
-inline long mem_available_mb(const std::string& path) {
+// The counters of one /proc/meminfo-shaped file, taken in one read: figures of two reads belong to two moments.
+struct Meminfo {
+  long available_mb = -1;  // MemAvailable in MiB (the file's kB / 1024); -1 when it cannot be read
+  long file_kb = -1;       // the file cache, Active(file) + Inactive(file); -1 without both
+};
+
+inline Meminfo read_meminfo(const std::string& path) {
+  Meminfo m;
+  long active = -1, inactive = -1;
   std::ifstream f(path);
-  std::string key;
-  long kb = 0;
-  std::string unit;
-  while (f >> key >> kb) {
-    std::getline(f, unit);
-    if (key == "MemAvailable:") return kb / 1024;
+  std::string line, key;
+  while (std::getline(f, line)) {
+    std::istringstream l(line);
+    long kb = 0;
+    if (!(l >> key >> kb)) continue;
+    if (key == "MemAvailable:") m.available_mb = kb / 1024;
+    if (key == "Active(file):") active = kb;
+    if (key == "Inactive(file):") inactive = kb;
   }
-  return -1;
+  if (active >= 0 && inactive >= 0) m.file_kb = active + inactive;
+  return m;
 }
 
-// What MemAvailable, in MiB, will still lose while files are read, with no memory taken; -1 when it cannot be read.
+inline long mem_available_mb(const std::string& path) { return read_meminfo(path).available_mb; }
+
+// What a start may count on, in MiB.
+struct StartMemory {
+  long available_mb = -1;  // MemAvailable
+  long cold_mb = -1;       // what it still loses while files are read, with no memory taken; -1 when unreadable
+  long boost_mb = 0;       // the part of the low watermarks the kernel has added for now; it is in the two above
+};
+
 // The kernel counts the file cache as available except min(half of it, the zones' low watermarks). So a box whose cache
 // is empty reads higher than the same box with a full one, by up to the low watermarks: 3,515 MiB on a DGX Spark with
 // vm.min_free_kbytes 1048576 and vm.watermark_scale_factor 200. A load of 90 GB of files fills the cache. A zone's
-// "low" includes its "boost", which the kernel adds while it reclaims, for a second or for hours. That part is not
-// counted: with a boost of 8,964 MiB the kernel also keeps about 13 GiB free, so the cache beside a stage that leaves
-// 13.3 GiB stays at 6.4 GiB, and half of that is less than the low watermarks.
-inline long cold_cache_mb(const std::string& meminfo, const std::string& zoneinfo, long page_bytes) {
-  long file_kb = 0, low_pages = 0;
-  int counters = 0, zones = 0;
+// "low" includes its "boost": pages the kernel adds when memory is fragmented, up to 8,964 MiB on the same box, and
+// takes back only when it next reclaims memory. An idle box can keep it for hours, so it counts in full.
+// The zones are another file, so a boost can come or go between the two reads: available - cold is then at most what it
+// was at one of the two moments.
+inline StartMemory start_memory(const std::string& meminfo, const std::string& zoneinfo, long page_bytes) {
+  long low = 0, boost = 0;
+  int zones = 0;
   std::string line, key;
-  for (std::ifstream f(meminfo); std::getline(f, line);) {
-    std::istringstream l(line);
-    long kb = 0;
-    if (l >> key >> kb && (key == "Active(file):" || key == "Inactive(file):")) file_kb += kb, ++counters;
-  }
   for (std::ifstream f(zoneinfo); std::getline(f, line);) {
     std::istringstream l(line);
     long pages = 0;
     if (!(l >> key >> pages)) continue;
-    if (key == "boost") low_pages -= pages;
-    if (key == "low") low_pages += pages, ++zones;
+    if (key == "boost") boost += pages;
+    if (key == "low") low += pages, ++zones;
   }
-  if (counters != 2 || zones == 0) return -1;
-  const long low_kb = low_pages * (page_bytes / 1024);
-  return (low_kb - std::min(file_kb / 2, low_kb) + 1023) / 1024;
+  const Meminfo m = read_meminfo(meminfo);
+  StartMemory s;
+  s.available_mb = m.available_mb;
+  if (m.file_kb < 0 || zones == 0) return s;
+  const long page_kb = page_bytes / 1024, low_kb = low * page_kb;
+  s.cold_mb = (low_kb - std::min(m.file_kb / 2, low_kb) + 1023) / 1024;
+  s.boost_mb = (boost * page_kb + 1023) / 1024;
+  return s;
 }
 
 inline long page_bytes() {
@@ -60,15 +79,6 @@ inline long page_bytes() {
   return sysconf(_SC_PAGESIZE);
 #else
   return 4096;
-#endif
-}
-
-// The same on this box; 0 where the host is not Linux.
-inline long cold_cache_mb() {
-#ifdef __linux__
-  return cold_cache_mb("/proc/meminfo", "/proc/zoneinfo", page_bytes());
-#else
-  return 0;
 #endif
 }
 

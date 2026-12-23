@@ -31,7 +31,7 @@ struct StageStart {
     const size_t device = plan_with_reuse(Glm53StageModel::plan_bytes(dir, first, last, max_chunk, max_context, sessions(),
                                                                       weights, stage, shards, draft, reuse_bytes > 0),
                                           reuse_bytes);
-    return device + Glm53StageModel::runtime_bytes(device);
+    return plan_with_reuse(device, Glm53StageModel::runtime_bytes(device));  // the same checked addition
   }
 };
 

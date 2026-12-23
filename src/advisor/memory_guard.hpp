@@ -1,7 +1,7 @@
 // A GLM-5.3 stage process keeps clear of its box's OOM killer. The run boxes' earlyoom sends SIGTERM at MemAvailable
 // <= 5 % (6.1 GiB) with swap ignored and picks the largest OTHER process first: a stage that runs the box down takes the
 // desktop and the node's services with it before itself. Rule: a stage refuses to load unless MemAvailable minus the
-// bytes it plans to hold and what the file cache its load fills takes off MemAvailable (cold_cache_mb) is at least
+// bytes it plans to hold and what the file cache its load fills takes off MemAvailable (start_memory) is at least
 // kStartReserveMb, and once loading starts it exits with kLowMemoryExit as soon as MemAvailable falls below kFloorMb
 // (8 GiB: 1.9 GiB above earlyoom's line, read every 100 ms), so the stage is the process that goes. Host-only.
 #pragma once
@@ -32,6 +32,9 @@ namespace ragon::advisor {
 inline constexpr long kStartReserveMb = 10240;
 inline constexpr long kFloorMb = 8192;
 inline constexpr int kLowMemoryExit = 75;  // EX_TEMPFAIL: run again once the box has the memory
+// How long a start waits, in seconds, when only a raised low watermark keeps it from loading. A kernel that is reclaiming
+// memory takes the raise back in one to two seconds; an idle one does not, and the start is then refused.
+inline constexpr int kBoostWaitS = 30;
 inline constexpr const char* kMeminfo = "/proc/meminfo";
 inline constexpr const char* kZoneinfo = "/proc/zoneinfo";
 
@@ -73,11 +76,18 @@ struct StageMemory {
   bool dedicated = false;
   long dedicated_total_mb = -1;
   long process_commit_mb = -1;
-  long cold_mb = 0;  // the part of host_mb that filling the file cache takes (cold_cache_mb), read at a start
+  long cold_mb = 0;  // the part of host_mb that filling the file cache takes (start_memory), read at a start
+  long boost_mb = 0;  // what the kernel's raised low watermark takes off, in the two above (start_memory)
 
   // Why a stage that plans `planned` bytes must not load on this box; empty when it may.
   std::string refusal(size_t planned) const {
-    if (!dedicated) return refuse_load(host_mb, planned, kStartReserveMb, cold_mb);
+    if (!dedicated) {
+      const std::string why = refuse_load(host_mb, planned, kStartReserveMb, cold_mb);
+      if (why.empty() || boost_mb <= 0) return why;
+      return why + " The kernel holds " + std::to_string(boost_mb) +
+             " MiB of the box back for now (a raised low watermark), until it next reclaims memory. To end that at once, "
+             "as root: `sysctl -w vm.watermark_scale_factor=$(sysctl -n vm.watermark_scale_factor)`.";
+    }
     if (dedicated_total_mb < 0 || dedicated_mb < 0)
       return "cannot read the GPU's dedicated memory and its use; the stage does not load without them";
     if (host_mb < 0) return "cannot read available host memory; the stage does not load without it";
@@ -117,6 +127,11 @@ struct StageMemory {
     }
     return {};
   }
+  // The stage does not fit now and will once the kernel takes the raised watermark back.
+  bool only_boost_refuses(size_t planned) const {
+    return !dedicated && boost_mb > 0 && !refusal(planned).empty() &&
+           refuse_load(host_mb + boost_mb, planned, kStartReserveMb, cold_mb).empty();
+  }
   long available_mb() const {
     return dedicated ? std::min({host_mb, dedicated_mb, commit_mb, process_commit_mb}) : host_mb;
   }
@@ -147,10 +162,21 @@ struct StageMemoryPolicy {
   bool mac_chain;
   std::function<StageMemory()> sample;
 
-  std::string refuse_stage_load(size_t planned) const {
+  std::string refuse_stage_load(size_t planned, const std::function<void()>& pause = one_second) const {
     if (mac_chain && planned > kMacWiredCeiling) return "stage exceeds the 48 GiB wired ceiling";
-    const StageMemory memory = sample();
-    if (!mac_chain) return memory.refusal(planned);
+    StageMemory memory = sample();
+    if (!mac_chain) {
+      int waited = 0;
+      for (; waited < kBoostWaitS && memory.only_boost_refuses(planned); ++waited) {
+        if (waited == 0)
+          std::fprintf(stderr, "memory guard: the kernel holds %ld MiB back for now (a raised low watermark); the start "
+                               "waits up to %d s for it\n", memory.boost_mb, kBoostWaitS);
+        pause();
+        memory = sample();
+      }
+      const std::string why = memory.refusal(planned);
+      return why.empty() || waited == 0 ? why : why + " The start waited " + std::to_string(waited) + " s for that.";
+    }
     if (memory.host_mb < 0) return "Darwin memory pressure or unavailable memory reading";
     return refuse_load(memory.host_mb, planned, kMacHeadroomMb);
   }
@@ -161,12 +187,16 @@ struct StageMemoryPolicy {
     const long available = memory.available_mb();
     return memory.dedicated && available < 0 ? 0L : available;
   }
+
+  static void one_second() { std::this_thread::sleep_for(std::chrono::seconds(1)); }
 };
 
 inline StageMemoryPolicy linux_stage_memory(std::string path = kMeminfo, std::string zoneinfo = kZoneinfo) {
   return {false, [path = std::move(path), zoneinfo = std::move(zoneinfo)] {
-            StageMemory m{mem_available_mb(path)};
-            m.cold_mb = cold_cache_mb(path, zoneinfo, page_bytes());
+            const StartMemory s = start_memory(path, zoneinfo, page_bytes());
+            StageMemory m{s.available_mb};
+            m.cold_mb = s.cold_mb;
+            m.boost_mb = s.boost_mb;
             return m;
           }};
 }
