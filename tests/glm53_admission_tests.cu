@@ -365,7 +365,8 @@ void write_real_headers(const std::string& config_dir, const std::string& dir, i
 
 // A box of the pair starts with its plan, its reuse store and the reserve available, and not with 1 MiB less. The plan is
 // the tool's own (StageStart, which the tool fills from its options and starts from) on the pinned model's tensors: 0-23
-// and 24-44, chunks of 512, three drafts a step. The expected numbers were read from the tool's refusals.
+// and 24-44, chunks of 512, three drafts a step. The expected MiB were read from the tool's refusals; the bytes stand
+// beside them because a start counts whole MiB, and a term smaller than the last one's rest does not move it.
 void starts(const std::string& config_dir) {
   const OwnDir zero, one;
   write_real_headers(config_dir, zero.path, 0, 23);
@@ -378,12 +379,13 @@ void starts(const std::string& config_dir) {
     int context;
     size_t store_mb;
     long starts_mb;
-  } rows[] = {{"box 0, bf16, a store", 0, kBf16, 65536, 2048, 105309},
-              {"box 0, w8, a store", 0, kW8, 65536, 2048, 102203},
-              {"box 1, bf16, a store", 1, kBf16, 65536, 1712, 110131},
-              {"box 1, w8, a store", 1, kW8, 65536, 1712, 107267},
-              // Drafts alone: four conversations and no replay rows, which would take this start past its last MiB.
-              {"box 1, bf16, drafts alone", 1, kBf16, 65568, 0, 109780}};
+    size_t plan;
+  } rows[] = {{"box 0, bf16, a store", 0, kBf16, 65536, 2048, 105309, 99686215996},
+              {"box 0, w8, a store", 0, kW8, 65536, 2048, 102203, 96429748804},
+              {"box 1, bf16, a store", 1, kBf16, 65536, 1712, 110131, 104742527174},
+              {"box 1, w8, a store", 1, kW8, 65536, 1712, 107267, 101739402390},
+              // Drafts alone: four conversations and no replay rows, which are 128 KiB more.
+              {"box 1, bf16, drafts alone", 1, kBf16, 65568, 0, 109780, 104374926732}};
   for (const auto& r : rows) {
     advisor::StageStart s;
     s.dir = r.stage ? one.path : zero.path;
@@ -398,6 +400,7 @@ void starts(const std::string& config_dir) {
     check(advisor::refuse_load(r.starts_mb, plan).empty() && less.find("short by 1 MiB") != std::string::npos,
           std::string(r.what) + " starts with " + std::to_string(r.starts_mb) + " MiB available and not with 1 less; it plans " +
               std::to_string(plan) + " bytes for " + std::to_string(s.sessions()) + " conversations: " + less);
+    check(plan == r.plan, std::string(r.what) + " plans " + std::to_string(r.plan) + " bytes, not " + std::to_string(plan));
     std::printf("%s: %zu bytes, %d conversations\n", r.what, plan, s.sessions());
   }
 }
