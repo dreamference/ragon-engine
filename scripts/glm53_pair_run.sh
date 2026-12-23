@@ -31,6 +31,8 @@ done
 for v in box0 box1 addr1 dir ckpt out; do
   [ -n "${!v:-}" ] || { echo "--$v is required" >&2; exit 64; }
 done
+# The value becomes part of both remote commands.
+case "$weights" in w8 | bf16) ;; *) echo "--weights must be w8 or bf16" >&2; exit 64 ;; esac
 # Both remote stages take their topology from the orchestrator's settings.
 shared=$(python3 "$(dirname "${BASH_SOURCE[0]}")/advisor_pair_launch.py" --print-enabled)
 stage_command=./ragon-glm53-pair
