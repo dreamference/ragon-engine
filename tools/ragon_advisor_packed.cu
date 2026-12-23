@@ -175,29 +175,28 @@ int main(int argc, char** argv) try {
     return result;
   };
   // The peak covers the load and the run.
-  auto memory = [&] {
+  auto memory = [&](auto say) {
     const long planned_mb = static_cast<long>((half.peak() + (1 << 20) - 1) >> 20);
-    std::cout << Json{{"weights", half.weights},
-                      {"cache", half.cache()},
-                      {"scratch", 244320768},
-                      {"rows", half.rows()},
-                      {"upload", 6 * packed_window},
-                      {"planned", half.peak()},
-                      {"initial_adapter_mib", initial},
-                      {"peak_adapter_mib", pressure.peak_dedicated_mb},
-                      {"min_host_mib", pressure.min_host_mb},
-                      {"min_commit_mib", pressure.min_commit_mb},
-                      {"min_process_commit_mib", pressure.min_process_mb},
-                      {"initial_shared_bytes", before_pin},
-                      {"pinned_shared_bytes", pressure.baseline_shared}}
-                     .dump()
-              << "\n";
+    say(Json{{"weights", half.weights},
+             {"cache", half.cache()},
+             {"scratch", 244320768},
+             {"rows", half.rows()},
+             {"upload", 6 * packed_window},
+             {"planned", half.peak()},
+             {"initial_adapter_mib", initial},
+             {"peak_adapter_mib", pressure.peak_dedicated_mb},
+             {"min_host_mib", pressure.min_host_mb},
+             {"min_commit_mib", pressure.min_commit_mb},
+             {"min_process_commit_mib", pressure.min_process_mb},
+             {"initial_shared_bytes", before_pin},
+             {"pinned_shared_bytes", pressure.baseline_shared}}
+            .dump());
     check(pressure.peak_dedicated_mb - initial <= planned_mb + 256, "the peak is more than 256 MiB above the plan");
   };
   if (mode != "half") {
     admit(0);
     const int result = loaded([](const PackedDevice&, Workspace) { return 0; });
-    memory();
+    memory([](const std::string& line) { std::cout << line << "\n"; });
     return result;
   }
   const int limit = std::stoi(args.at("--minutes"));
@@ -213,13 +212,13 @@ int main(int argc, char** argv) try {
       half, request, admit,
       [&](const HalfPlan& plan, const Reference& ref, Journal& journal) {
         return loaded([&](const PackedDevice& dst, Workspace space) {
-          if (!journal.started()) projection_check(half, dst, space, DeviceLaunch{}, read, write);
-          HalfProbe probe(half, dst, plan, space, Device{DeviceLaunch{}, read, write, packed_zero}, ref);
+          if (!journal.started()) projection_check(half, dst, space, DeviceLaunch{}, read, write, journal);
+          HalfProbe probe(half, dst, plan, space, Device{DeviceLaunch{}, read, write, packed_zero}, ref, journal);
           return check_half(probe, journal,
                             [&] { return std::chrono::steady_clock::now() - began > std::chrono::minutes(limit); });
         });
       },
-      memory);
+      [&](Journal& journal) { memory([&](const std::string& line) { journal.note(line); }); });
   std::cout << (result == 75 ? "stopped at the time limit; the same command continues\n"
                              : result ? "half FAIL\n" : "half pass\n");
   return result;

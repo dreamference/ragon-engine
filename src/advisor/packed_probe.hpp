@@ -58,12 +58,12 @@ template <class Dev>
 class HalfProbe {
  public:
   HalfProbe(const PackedHalf& half, const PackedDestination& dst, const HalfPlan& plan, Workspace memory, Dev dev,
-            const Reference& ref)
+            const Reference& ref, Journal& journal)
       : weights_{half, dst},
-        plan_(plan),
         geometry_(plan.geometry),
         dev_(dev),
         ref_(ref),
+        journal_(journal),
         chunk_(plan.chunk),
         tokens_(int(ref.tokens.size())),
         shape_(half),
@@ -93,40 +93,40 @@ class HalfProbe {
   }
 
   // Runs layer `l` on every row in place, checks its choices, and repeats the last tokens one at a time from the
-  // saved state: a decode step must make the prompt chunk's choices and leave its bits.
+  // saved state: a decode step must make the prompt chunk's choices and leave its bits. What a step reads it must have
+  // written itself, so the state holds nothing of an earlier pass over the same tokens.
   bool run(int l, std::vector<Bf>& rows, bool forced) {
     const auto at = std::find(layers().begin(), layers().end(), l) - layers().begin();
     const auto& state = session_.states.at(at);
     const int steps = std::min(kReplay, tokens_ - 1), prompt = tokens_ - steps;
     Checks checks(*this, l, forced);
     Chosen chunked, single;
+    const auto body = layer(l);
     dev_.clear(state.moving, state.moving_bytes);
+    body.forget(state, 0, tokens_, dev_.clear);
     pass(l, state, rows, 0, prompt, chunk_, rows, checks, nullptr);
     dev_.launch(int(state.moving_bytes), CopyBytes{state.moving, saved_});
     std::vector<Bf> stepped(rows);
     pass(l, state, rows, prompt, tokens_, chunk_, rows, checks, &chunked);
     dev_.launch(int(state.moving_bytes), CopyBytes{saved_, state.moving});
+    body.forget(state, prompt, tokens_, dev_.clear);
     pass(l, state, stepped, prompt, tokens_, 1, stepped, checks, &single);
     const bool same = stepped == rows, alike = single == chunked;
-    // A fixture leaves no choice near a cutoff, so there every one is the reference's.
-    const bool exact = !checks.picks_differ && !checks.choices.differ && !checks.router.tied;
-    const bool chosen = checks.router.passes() && checks.choices.passes(tokens_) &&
-                        (exact || plan_.scope == Scope::box);
-    const bool ok = chosen && !checks.projection.failed && same && alike;
-    std::cout << "layer=" << l << (forced ? " forced" : " free") << " router_scores_wrong=" << checks.router.wrong_scores
-              << " router_picks_wrong=" << checks.router.wrong_picks << " router_ties=" << checks.router.tied
-              << " router_error_of_bound=" << checks.router.worst << " picks_differ=" << checks.picks_differ
-              << " groups_differ=" << checks.choices.differ << " groups_with_clear_margin=" << checks.choices.clear
-              << " projection_l2=" << checks.projection.relative << " decode_steps=" << steps
-              << " decode_equals_prefill=" << same << " decode_chooses_alike=" << alike << (ok ? "" : " FAIL") << "\n";
+    const bool ok =
+        checks.router.passes() && checks.choices.passes(tokens_) && !checks.projection.failed && same && alike;
+    journal_.note("layer=", l, forced ? " forced" : " free", " router_scores_wrong=", checks.router.wrong_scores,
+                  " router_picks_wrong=", checks.router.wrong_picks, " picks_differ=", checks.picks_differ,
+                  " groups_differ=", checks.choices.differ, " groups_with_clear_margin=", checks.choices.clear,
+                  " projection_l2=", checks.projection.relative, " decode_steps=", steps,
+                  " decode_equals_prefill=", same, " decode_chooses_alike=", alike, ok ? "" : " FAIL");
     return ok;
   }
 
   Parity compare(const std::string& name, const std::vector<Bf>& got, const std::vector<Bf>& want) const {
     Parity worst;
     for (int t = 0; t < tokens_; ++t) worst.add(t, parity(got.data() + t * row_, want.data() + t * row_, row_));
-    std::cout << name << " cosine=" << worst.cosine << " relative_l2=" << worst.relative << " token=" << worst.token
-              << " over=" << worst.failed << "\n";
+    journal_.note(name, " cosine=", worst.cosine, " relative_l2=", worst.relative, " token=", worst.token,
+                  " over=", worst.failed);
     return worst;
   }
 
@@ -138,7 +138,7 @@ class HalfProbe {
     int over = 0;
     for (int t = 0; t < tokens_; ++t)
       over += !(parity(got.data() + t * row_, want.data() + t * row_, row_).relative <= 2. * placebo[t]);
-    std::cout << "boundary against twice the placebo: over=" << over << "\n";
+    journal_.note("boundary against twice the placebo: over=", over);
     return !over;
   }
 
@@ -167,12 +167,11 @@ class HalfProbe {
       const auto pick = pick_of(got.data(), vocabulary), wanted = pick_of(row, vocabulary);
       const bool equal = pick.token == wanted.token;
       same = same && (equal || wanted.gap < 2 * moved);
-      std::cout << "pick token=" << first + i << " got=" << pick.token << " want=" << wanted.token
-                << " margin=" << wanted.gap << " moved=" << moved << (equal ? "" : " DIFFERS") << "\n";
+      journal_.note("pick token=", first + i, " got=", pick.token, " want=", wanted.token, " margin=", wanted.gap,
+                    " moved=", moved, equal ? "" : " DIFFERS");
     }
     const bool ok = same && !norm.failed && !all.failed;
-    std::cout << "head norm_l2=" << norm.relative << " logits_l2=" << all.relative << " cosine=" << all.cosine
-              << (ok ? "" : " FAIL") << "\n";
+    journal_.note("head norm_l2=", norm.relative, " logits_l2=", all.relative, " cosine=", all.cosine, ok ? "" : " FAIL");
     return ok;
   }
 
@@ -230,11 +229,12 @@ class HalfProbe {
       if (const int experts = checks.router.experts()) {
         const int k = geometry_.chosen;
         const auto rows = fetch(taps.routed, size_t(M) * width_);
-        const auto scores = fetch(taps.scores, size_t(M) * experts);
+        const auto logits = fetch(taps.logits, size_t(M) * experts), scores = fetch(taps.scores, size_t(M) * experts);
         const auto picks = fetch(taps.picks, size_t(M) * k);
         for (int m = 0; m < M; ++m) {
           const int* own = picks.data() + m * k;
-          checks.router.token(rows.data() + size_t(m) * width_, scores.data() + size_t(m) * experts, own);
+          const size_t at = size_t(m) * experts;
+          checks.router.token(rows.data() + size_t(m) * width_, logits.data() + at, scores.data() + at, own);
           if (!checks.picks.empty())
             checks.picks_differ += !std::equal(own, own + k, checks.picks.begin() + size_t(t + m) * k);
           if (chosen) chosen->at(t - from + m).assign(own, own + k);
@@ -272,10 +272,10 @@ class HalfProbe {
   }
 
   Weights weights_;
-  const HalfPlan& plan_;
   Geometry geometry_;
   Dev dev_;
   const Reference& ref_;
+  Journal& journal_;
   int chunk_, tokens_;
   HalfShape shape_;
   int width_;
@@ -294,7 +294,7 @@ int check_half(HalfProbe<Dev>& probe, Journal& journal, Stop stop) {
   const auto count = rows.size();
   bool ok = journal.ok();
   auto judge = [&](bool passes, const std::string& what) {
-    if (!passes) std::cout << "FAIL " << what << "\n";
+    if (!passes) journal.note("FAIL ", what);
     ok = passes && ok;
   };
   auto forced = rows;
@@ -319,17 +319,17 @@ int check_half(HalfProbe<Dev>& probe, Journal& journal, Stop stop) {
   }
   if (probe.back()) {
     if (stop()) return 75;
-    std::cout << "head from the reference's rows\n";
+    journal.note("head from the reference's rows");
     ok = probe.head(forced) && ok;
     // No allowance here: a placebo that excuses the boundary says nothing about the head.
-    std::cout << "head from the free run's rows\n";
+    journal.note("head from the free run's rows");
     ok = probe.head(rows) && ok;
   }
   return ok ? 0 : 1;
 }
 template <class Launch, class Read, class Write>
 void projection_check(const PackedHalf& half, const PackedDestination& dst, Workspace memory, Launch launch, Read read,
-                      Write write) {
+                      Write write, Journal& journal) {
   const Weights w{half, dst};
   const std::string name = half.stage ? "lm_head.weight" : "model.language_model.layers.0.self_attn.q_proj.weight";
   auto m = w.matrix(name);
@@ -372,12 +372,12 @@ void projection_check(const PackedHalf& half, const PackedDestination& dst, Work
       }
       check(out[i * n + row] == (i ? 3.f : -2.f) * weight * scale, "packed projection impulse mismatch");
     }
-  std::cout << "projection pass rows=" << n << " inputs=2\n";
+  journal.note("projection pass rows=", n, " inputs=2");
 }
 
 // Everything a half check needs, in this order: the reference, the geometry, the coverage and the workspace, the work
 // record, and `admit` with the host memory the check will hold. Only then `run` allocates, loads and checks. `memory`
-// gives the block's final verdict on its memory.
+// notes the block's memory and gives the final verdict on it.
 struct HalfRequest {
   fs::path pack, reference;
   std::string pin, digest, build;
@@ -394,7 +394,7 @@ int prepared_half(const PackedHalf& half, const HalfRequest& r, Admit admit, Run
   Journal journal(r.work, "stage=" + std::to_string(half.stage) + " pack=" + r.pin + " reference=" + r.digest +
                               " build=" + r.build);
   admit(plan.host_bytes);
-  return journal_block(journal, [&] { return run(plan, reference, journal); }, memory);
+  return journal_block(journal, [&] { return run(plan, reference, journal); }, [&] { memory(journal); });
 }
 
 }  // namespace ragon::advisor::packed

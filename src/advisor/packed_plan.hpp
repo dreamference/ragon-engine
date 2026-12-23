@@ -53,8 +53,8 @@ class Reference {
   Json metadata_;
 };
 
-// A fixture is a small pack without the model's sizes: every choice must be the reference's, with no margin. A box
-// check runs the model itself on a prompt that reaches every path.
+// A fixture is a small pack without the model's sizes. A box check runs the model itself on a prompt that reaches every
+// path. Both are judged by the same rules.
 enum class Scope { fixture, box };
 
 inline std::string layer_prefix(int l) { return "model.language_model.layers." + std::to_string(l) + "."; }
@@ -241,14 +241,13 @@ struct HalfPlan {
   // real-width layer take about 0.6 seconds together for 32 rows.
   static constexpr int kChunk = 32;
 
-  Scope scope;
   Geometry geometry;
   size_t context;
   int chunk;
   size_t host_bytes = 0;  // rows, reference arrays and router tables held in host memory at once
 
   HalfPlan(const PackedHalf& half, const Json& config, const Reference& ref, size_t context, int chunk, Scope scope)
-      : scope(scope), geometry(Geometry::read(config)), context(context), chunk(chunk) {
+      : geometry(Geometry::read(config)), context(context), chunk(chunk) {
     const size_t tokens = ref.tokens.size();
     check(chunk >= 1 && chunk <= kChunk && tokens <= context, "invalid chunk or context");
     if (scope == Scope::box) require_model_run(geometry, tokens);

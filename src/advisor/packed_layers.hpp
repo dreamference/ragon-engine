@@ -49,9 +49,10 @@ struct Geometry {
   int heads, budget, chosen;
   static Geometry read(const nlohmann::json& document) {
     const auto& c = document.contains("text_config") ? document.at("text_config") : document;
-    const Geometry g{c.at("num_attention_heads").get<int>(), c.at("index_topk").get<int>() / kPool,
+    const int topk = c.at("index_topk").get<int>();  // in tokens; the indexer chooses whole groups
+    const Geometry g{c.at("num_attention_heads").get<int>(), topk / kPool,
                      c.at("num_experts_per_tok").get<int>()};
-    if (g.heads < 1 || g.budget < 1 || g.chosen < 1 || c.at("index_kpool").get<int>() != kPool ||
+    if (g.heads < 1 || g.budget < 1 || topk % kPool || g.chosen < 1 || c.at("index_kpool").get<int>() != kPool ||
         c.at("routed_scaling_factor").get<double>() != 2.5 || c.at("swiglu_limit").get<double>() != 10)
       throw std::runtime_error("packed advisor: config.json describes another model");
     return g;
@@ -64,7 +65,7 @@ struct LayerState {
   float* matrix = nullptr;
   float* history = nullptr;
   SparseState sparse{};
-  // The part a token changes in place. Latents and pooled keys are only appended, and appended again identically.
+  // The part a token changes in place. Latents and pooled keys are only appended.
   uint8_t* moving = nullptr;
   size_t moving_bytes = 0;
 };
@@ -75,7 +76,8 @@ struct Taps {
   int* tokens = nullptr;     // [M][limit], sparse mixer only
   int* counts = nullptr;     // [M]
   int* picks = nullptr;      // [M][chosen], routed layers only
-  float* scores = nullptr;   // [M][experts], the router's logits, routed layers only
+  float* logits = nullptr;   // [M][experts], the router's, routed layers only
+  float* scores = nullptr;   // [M][experts], the scores it chose by, before the bias, routed layers only
   Bf* routed = nullptr;      // [M][width], the rows the router received
 };
 
@@ -90,6 +92,17 @@ struct Layer {
 
   bool sparse() const { return !w.has(p + "self_attn.A_log"); }
   int channels() const { return w.rows(p + "self_attn.A_log") * w.rows(p + "self_attn.o_norm.weight"); }
+
+  // Clears what the tokens from position `start` to `end` append, so that a repeated token reads only what it wrote.
+  template <class Clear>
+  void forget(const LayerState& state, int start, int end, Clear clear) const {
+    if (!sparse()) return;
+    const auto a = p + "self_attn.";
+    const size_t latent = w.rows(a + "kv_a_layernorm.weight"), index = w.rows(a + "indexer.k_norm.weight");
+    clear(state.sparse.latent + start * latent, (end - start) * latent * sizeof(Bf));
+    const int first = start / kPool, groups = end / kPool - first;
+    if (groups) clear(state.sparse.pooled + first * index, groups * index * sizeof(Bf));
+  }
 
   // The caller clears the moving part before the first token.
   LayerState state(Workspace& memory, size_t context) const {
@@ -134,7 +147,10 @@ struct Layer {
       taps.projection = scratch.take<Bf>(size_t(M) * channels());
     }
     taps.picks = scratch.take<int>(M * (routed ? geometry.chosen : 1));
-    if (routed) taps.scores = scratch.take<float>(size_t(M) * w.rows(p + "mlp.gate.weight")), taps.routed = h;
+    if (routed) {
+      const size_t scores = size_t(M) * w.rows(p + "mlp.gate.weight");
+      taps.logits = scratch.take<float>(scores), taps.scores = scratch.take<float>(scores), taps.routed = h;
+    }
     begin("attn", "input_layernorm");
     if (sparse())
       attend(h, y, M, start, state.sparse, scratch, taps);
@@ -143,7 +159,7 @@ struct Layer {
     launch(cells, HcPost{streams, y, post, comb, width});
     begin("ffn", "post_attention_layernorm");
     if (routed)
-      moe(h, y, M, scratch, taps.picks, taps.scores);
+      moe(h, y, M, scratch, taps);
     else
       dense(h, y, M, scratch, taps.picks);
     launch(cells, HcPost{streams, y, post, comb, width});
@@ -265,14 +281,15 @@ struct Layer {
     launch(M, Fill{picks, 0});
     experts(x, out, M, 1, picks, scratch);
   }
-  void moe(const Bf* x, Bf* out, int M, Workspace scratch, int* picks, float* logits) const {
+  void moe(const Bf* x, Bf* out, int M, Workspace scratch, const Taps& taps) const {
     const auto prefix = p + "mlp.", shared = prefix + "shared_experts.";
     const int count = w.rows(prefix + "gate.weight"), chosen = geometry.chosen;
     auto weights = scratch.take<float>(M * chosen);
     auto routed = scratch.take<Bf>(size_t(M) * chosen * width), common = scratch.take<Bf>(size_t(M) * width);
-    launch(M * count, Linear{w.matrix(prefix + "gate.weight"), x, nullptr, logits, count});
-    launch(M, Route{logits, w.at<float>(prefix + "gate.e_score_correction_bias"), count, chosen, picks, weights});
-    experts(x, routed, M, chosen, picks, scratch);
+    launch(M * count, Linear{w.matrix(prefix + "gate.weight"), x, nullptr, taps.logits, count});
+    launch(M, Route{taps.logits, w.at<float>(prefix + "gate.e_score_correction_bias"), count, chosen, taps.picks, weights,
+                    taps.scores});
+    experts(x, routed, M, chosen, taps.picks, scratch);
     auto gate = project(shared + "gate_proj.weight", x, M, scratch), up = project(shared + "up_proj.weight", x, M, scratch);
     launch(M * w.rows(shared + "gate_proj.weight"), SwiGlu{gate, up});
     project(shared + "down_proj.weight", gate, M, scratch, common);
