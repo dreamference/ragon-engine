@@ -52,20 +52,20 @@ class Writer:
             raw = raw[4 + size:]
         return out
 
-    def spans(self, count):
-        """The spans of exactly `count` requests, each in the schema: waits for them, then for one too many. A request
-        whose record was dropped has none here and is counted in a drop-count frame instead."""
+    def spans(self, count, or_dropped=False):
+        """The spans of exactly `count` requests, each in the schema: waits for them, then for one too many. A drop-count
+        frame fails, but with `or_dropped`: then a request it counts is one of the `count`, and has no span here."""
         def requests():
-            return sum(sum(frame["dropped"].values()) if "dropped" in frame else 1 for frame in self.frames())
+            return sum(sum(frame["dropped"].values()) if or_dropped and "dropped" in frame else 1 for frame in self.frames())
 
         deadline = time.monotonic() + 10
         while requests() < count and time.monotonic() < deadline:
             time.sleep(0.02)
         time.sleep(0.3)
         assert requests() == count, self.frames()
-        spans = [frame for frame in self.frames() if "dropped" not in frame]
+        spans = [frame for frame in self.frames() if not (or_dropped and "dropped" in frame)]
         for span in spans:
-            assert all(type(value) is FIELDS[name] for name, value in span.items()), span
+            assert "dropped" not in span and all(type(value) is FIELDS[name] for name, value in span.items()), span
             assert (span["schema_version"], span["component"], span["operation"]) == (1, "engine", "engine.request")
             assert re.fullmatch("[0-9a-f]{32}", span["trace_id"]) and re.fullmatch("[0-9a-f]{16}", span["span_id"])
             assert abs(time.time_ns() - span["ts"]) < 300e9 and 0 < span["duration_ns"] < 300e9
@@ -229,7 +229,8 @@ def test_a_stop_ends_every_open_request_once(tmp_path, writer):
                 assert not writer.frames()
                 server.proc.terminate()
                 assert server.proc.wait(timeout=5) == 0
-                spans = writer.spans(2)  # both end at once: one may find the queue in use, and is counted as dropped
+                # Both end at once: one may find the queue in use, and is counted as dropped.
+                spans = writer.spans(2, or_dropped=True)
                 assert spans and ends(spans) == [("cancelled", None)] * len(spans)
 
 

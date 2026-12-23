@@ -75,6 +75,32 @@ endif()
 # The prefix KV store and the host-only advisor runtime are shared by all backends.
 include(cmake/advisor.cmake)
 
+# The request span (--telemetry) with a fake model over the built-in HTTP front, and ragon-serve's Responses route on it:
+# the route's text is copied out of src/serve/main.cpp, which compiles only with the engine (tests/route_text.py).
+function(add_request_span_test)
+  add_executable(ragon-request-span-tests tests/request_span_tests.cpp src/serve/request_span.cpp src/serve/mini_http.cpp)
+  target_include_directories(ragon-request-span-tests PRIVATE src)
+  target_compile_definitions(ragon-request-span-tests PRIVATE RAGON_MINI_HTTP=1 RAGON_API_HOST_ONLY)
+  target_link_libraries(ragon-request-span-tests PRIVATE nlohmann_json::nlohmann_json Threads::Threads)
+  if(WIN32)  # its endpoint is no Unix socket: the parts without a server only
+    target_link_libraries(ragon-request-span-tests PRIVATE ws2_32)
+  else()
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    set(src ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    set(route ${CMAKE_CURRENT_BINARY_DIR}/route_text)
+    set(script ${CMAKE_CURRENT_SOURCE_DIR}/tests/route_text.py)
+    add_custom_command(OUTPUT ${route}/route_parts.hpp ${route}/generate_responses.hpp
+                       COMMAND ${Python3_EXECUTABLE} ${script} ${src} ${route}
+                       DEPENDS ${script} ${src}/serve/main.cpp ${src}/serve/image_input.hpp VERBATIM)
+    target_sources(ragon-request-span-tests PRIVATE ${route}/route_parts.hpp ${route}/generate_responses.hpp
+                   src/serve/api.cpp src/tokenizer/chat_template.cpp)
+    target_include_directories(ragon-request-span-tests PRIVATE ${route})
+    # The test holds the sender's lock.
+    target_link_options(ragon-request-span-tests PRIVATE -Wl,--wrap=pthread_mutex_trylock,--wrap=pthread_mutex_lock,--wrap=pthread_mutex_unlock)
+  endif()
+  add_test(NAME request_span COMMAND ragon-request-span-tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/telemetry/telemetry-v1.json)
+endfunction()
+
 # The HIP build (BACKEND §7): the kernels ported so far, compiled as HIP from the CUDA sources, and their tests. The
 # rest of the engine (and its host dependencies) joins as its kernels do.
 if(RAGON_BACKEND STREQUAL "hip")
@@ -199,17 +225,7 @@ if(RAGON_BACKEND STREQUAL "hip")
       target_link_libraries(ragon-mini-http-tests PRIVATE ws2_32)
     endif()
     add_test(NAME mini_http COMMAND ragon-mini-http-tests)
-    # The request span (--telemetry) with a fake model.
-    add_executable(ragon-request-span-tests tests/request_span_tests.cpp src/serve/request_span.cpp src/serve/mini_http.cpp)
-    target_include_directories(ragon-request-span-tests PRIVATE src)
-    target_compile_definitions(ragon-request-span-tests PRIVATE RAGON_MINI_HTTP=1 RAGON_API_HOST_ONLY)
-    target_link_libraries(ragon-request-span-tests PRIVATE nlohmann_json::nlohmann_json Threads::Threads)
-    if(WIN32)
-      target_link_libraries(ragon-request-span-tests PRIVATE ws2_32)
-    else()  # the test holds the sender's lock
-      target_link_options(ragon-request-span-tests PRIVATE -Wl,--wrap=pthread_mutex_trylock,--wrap=pthread_mutex_lock,--wrap=pthread_mutex_unlock)
-    endif()
-    add_test(NAME request_span COMMAND ragon-request-span-tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/telemetry/telemetry-v1.json)
+    add_request_span_test()
     # The attention tests of the CUDA build, ported (BACKEND §7, W1), and the rows path's invariance and probe.
     set_source_files_properties(tests/tree_tests.cu tests/paged_tests.cu tests/kvq8_tests.cu
                                 tests/attention_rows_tests.cu PROPERTIES LANGUAGE HIP)
@@ -328,13 +344,7 @@ add_executable(ragon-mini-http-tests tests/mini_http_tests.cpp src/serve/mini_ht
 target_include_directories(ragon-mini-http-tests PRIVATE src)
 target_link_libraries(ragon-mini-http-tests PRIVATE Threads::Threads)
 add_test(NAME mini_http COMMAND ragon-mini-http-tests)
-# host only: the request span (--telemetry) with a fake model over the built-in HTTP front
-add_executable(ragon-request-span-tests tests/request_span_tests.cpp src/serve/request_span.cpp src/serve/mini_http.cpp)
-target_include_directories(ragon-request-span-tests PRIVATE src)
-target_compile_definitions(ragon-request-span-tests PRIVATE RAGON_MINI_HTTP=1 RAGON_API_HOST_ONLY)
-target_link_libraries(ragon-request-span-tests PRIVATE nlohmann_json::nlohmann_json Threads::Threads)
-target_link_options(ragon-request-span-tests PRIVATE -Wl,--wrap=pthread_mutex_trylock,--wrap=pthread_mutex_lock,--wrap=pthread_mutex_unlock)  # the test holds the sender's lock
-add_test(NAME request_span COMMAND ragon-request-span-tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/telemetry/telemetry-v1.json)
+add_request_span_test()
 # host only: the --fair-pairing merge gate (bench/agentlong/fair_gate.py)
 add_test(NAME fair_gate COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/bench/agentlong/fair_gate_test.py)
 add_test(NAME fork_bench COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/bench/fork/fork_bench_test.py)

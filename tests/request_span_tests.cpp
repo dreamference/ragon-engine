@@ -5,7 +5,8 @@
 // in the stream, refusal, client gone), a writer that reads what arrives, and the sender without a writer and with a
 // writer that does not read. Also what a request without a span allocates, a failing allocation in every place a span
 // has one, a stop with clients still connected and with handlers still at work, a send while the sender's lock is held,
-// and the error of an admitted Responses request, written by ragon-serve's own fail_response().
+// and the error of an admitted Responses request, on ragon-serve's own route: the text of generate_responses() in
+// serve/main.cpp, which tests/route_text.py copies into this build.
 // tests/server/tiny_request_span.py runs the same cases on ragon-serve itself.
 #include "serve/exchange.hpp"
 #include "serve/replies.hpp"
@@ -17,7 +18,11 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <fstream>
+#include <functional>
+#include <memory>
+#include <mutex>
 #include <new>
 #include <set>
 #include <string>
@@ -399,6 +404,63 @@ class Writer {
   std::thread thread_;
 };
 
+}  // namespace
+
+namespace ragon::serve {
+using proxygen::ResponseBuilder;
+#include "route_parts.hpp"
+
+// What generate_responses() uses of ragon-serve's handler, with a model that reads two tokens and a scheduler that finds
+// its page pool full for every job it is given, and says so from another thread as the engine's does.
+class ResponsesRoute {
+ public:
+  ResponsesRoute(std::shared_ptr<Exchange> ex, const std::string& body) : ex_(std::move(ex)), downstream_(ex_->downstream) {
+    body_.append(folly::IOBuf::copyBuffer(body));
+  }
+#include "generate_responses.hpp"
+
+ private:
+  struct Job {
+    Request req;
+    std::vector<int> prompt;
+    JobSink sink;
+    std::shared_ptr<std::atomic<bool>> cancelled;
+    int lora = 0;
+  };
+  struct Model {
+    int max_context() const { return 64; }
+    std::vector<int> encode(const std::string&) const { return {1, 2}; }
+  };
+  struct Scheduler {
+    void submit(Job job) {
+      std::thread([sink = std::move(job.sink)] { sink.error("the pool is full", "kv_pool_exhausted"); }).detach();
+    }
+  };
+  int resolve_adapter(Request&) { return 0; }
+  void choose_drafter(Job&) {}
+  void attach_images(Job&) {}
+  std::string model_of(const Job&) { return "fake"; }
+
+  Model model_;
+  struct {
+    const Model *tok, *engine;
+    bool vision = false, repetition_completed = false;
+    const char* unsupported_image_backend = nullptr;
+    int keepalive_ms = 15000;
+    RepetitionDetection repetition = kRepetitionDefault;
+  } ctx_{&model_, &model_};
+  Scheduler scheduler_;
+  std::shared_ptr<Exchange> ex_;
+  proxygen::ResponseHandler* downstream_;
+  folly::IOBufQueue body_{folly::IOBufQueue::cacheChainLength()};
+  bool too_large_ = false;
+  uint64_t share_scope_ = 0;
+  std::string thread_key_;
+};
+}  // namespace ragon::serve
+
+namespace {
+
 // What the handlers of one server are given.
 struct Setup {
   SpanRecords spans;
@@ -438,13 +500,7 @@ class Fake : public proxygen::RequestHandler {
       return;
     }
     if (path_ == "/v1/responses") {  // admitted, then the page pool is full
-      const bool stream = body_ == "stream";
-      if (stream) ResponseBuilder(downstream_).status(200, "OK").header("Content-Type", "text/event-stream").send();
-      if (RequestSpan* span = ragon::serve::span_of(*ex_)) span->admitted();
-      std::thread([ex = ex_, stream] {
-        ragon::serve::fail_response(ex, stream ? ragon::serve::json{{"id", "resp_1"}, {"status", "failed"}} : ragon::serve::json(),
-                                    "the pool is full", "kv_pool_exhausted");
-      }).detach();
+      ragon::serve::ResponsesRoute(ex_, body_).generate_responses();
       return;
     }
     ResponseBuilder(downstream_).status(200, "OK").send();
@@ -623,10 +679,12 @@ void test_stop(const std::string& path) {
   Writer writer(path);
   SpanSender sender(path);
   std::atomic<int> closed{0};
+  std::mutex one;
   Setup setup;
   setup.spans = [&](std::string_view r) {
     ++closed;
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));  // apart, so that none finds the sender's lock taken
+    std::lock_guard<std::mutex> l(one);  // 20 ms apart, so that none finds the sender's lock taken
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
     sender.send(r);
   };
   std::vector<int> clients;
@@ -647,13 +705,10 @@ void test_stop(const std::string& path) {
   check(at_return == 3, "a stop with the clients connected closes " + std::to_string(at_return) + " of 3 spans before it returns");
   check(took < 0.8, "the stop took " + std::to_string(took) + " s");
   auto got = writer.frames(3, 1000);
-  long cancelled = 0, dropped = 0;
-  for (const json& f : got) {
-    if (f.contains("dropped")) dropped += f["dropped"].value("queue_full", 0L);
-    else cancelled += in_schema(f) && f["outcome"] == "cancelled";
-  }
-  check(cancelled + dropped == 3 && cancelled > 0, "the writer has " + std::to_string(cancelled) + " cancelled spans and " +
-                                                       std::to_string(dropped) + " told as dropped");
+  long cancelled = 0;
+  for (const json& f : got) cancelled += in_schema(f) && f["outcome"] == "cancelled";
+  check(got.size() == 3 && cancelled == 3, "the writer has " + std::to_string(cancelled) + " cancelled spans in " +
+                                               std::to_string(got.size()) + " frames");
   std::this_thread::sleep_for(std::chrono::milliseconds(300));
   for (const int s : clients) ::close(s);
   std::this_thread::sleep_for(std::chrono::milliseconds(300));
@@ -698,9 +753,13 @@ void test_responses_error(const std::string& path) {
   Setup setup;
   setup.spans = [to = std::make_shared<SpanSender>(path)](std::string_view r) { to->send(r); };
   FakeServer server(setup);
-  const std::string streamed = ask(server.port(), "/v1/responses", "stream"), whole = ask(server.port(), "/v1/responses", "whole");
-  check(streamed.find("event: response.failed\n") != streamed.npos && streamed.find("\"sequence_number\":0") != streamed.npos &&
-            streamed.find(R"("status":"failed","error":{"code":"kv_pool_exhausted","message":"the pool is full"})") != streamed.npos,
+  const std::string streamed = ask(server.port(), "/v1/responses", R"({"input":"hello","stream":true})"),
+                    whole = ask(server.port(), "/v1/responses", R"({"input":"hello"})");
+  const size_t created = streamed.find("event: response.created\n"), failed = streamed.find("event: response.failed\n");
+  check(created != streamed.npos && failed != streamed.npos && created < failed &&
+            streamed.find(R"("status":"failed")", failed) != streamed.npos &&
+            streamed.find(R"("error":{"code":"kv_pool_exhausted","message":"the pool is full"})", failed) != streamed.npos &&
+            streamed.find(R"("sequence_number":1)", failed) != streamed.npos,
         "a streamed response ends in response.failed");
   check(whole.rfind("HTTP/1.1 500 ", 0) == 0 && whole.find(R"("code":"kv_pool_exhausted")") != whole.npos,
         "one that is not streamed is an HTTP error");
@@ -742,6 +801,9 @@ long count(const std::vector<json>& frames, const char* reason) {
   return n;
 }
 
+// Until the sender's new thread waits for a record: before that it may hold the lock, and a record sent then is dropped.
+void started() { std::this_thread::sleep_for(std::chrono::milliseconds(50)); }
+
 void test_sender(const std::string& path) {
   {  // no writer, then one
     SpanSender sender(path);
@@ -757,6 +819,7 @@ void test_sender(const std::string& path) {
   }
   {  // the writer is replaced: the next record goes to the new one
     SpanSender sender(path);
+    started();
     {
       Writer writer(path);
       sender.send("{\"n\":2}");
@@ -791,7 +854,7 @@ void test_sender(const std::string& path) {
   {  // the sender's thread is stopped while it holds the lock: a request does not wait for it, and its record is counted
     Writer writer(path);
     SpanSender sender(path);
-    writer.frames(1, 50);  // the sender's thread waits for a record by then
+    started();
     t_main = true;
     g_hold = true;
     sender.send("{\"n\":5}");
@@ -812,6 +875,7 @@ void test_sender(const std::string& path) {
   {  // no memory for the record
     Writer writer(path);
     SpanSender sender(path);
+    started();
     t_fails = 0;
     sender.send("{\"n\":\"a record longer than a string holds in itself\"}");
     t_fails = -1;
