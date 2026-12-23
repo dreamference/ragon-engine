@@ -174,6 +174,7 @@
 #include "serve/pairing.hpp"
 #include "serve/step_trace.hpp"
 #include "serve/stop_ban.hpp"
+#include "serve/thinking_budget.hpp"
 #ifdef RAGON_HAS_GRAMMAR
 #include "serve/structured.hpp"
 #endif
@@ -397,8 +398,9 @@ struct JobSink {
   // are produced (up to and including `</think>` and the blank line after it; every token when the answer
   // was cut inside the span; 0 with thinking off), so an accepted draft block that crosses `</think>` is
   // split exactly and the count never exceeds completion_tokens (vllm#49711, sglang#39826).
+  // matched_stop: the request's stop string that ended the output, empty when none did.
   std::function<void(const std::string& finish, int prompt_tokens, int completion_tokens, int cached_tokens,
-                     int reasoning_tokens)>
+                     int reasoning_tokens, const std::string& matched_stop)>
       done;
   // The message, and the code the client sees (server_error, or context_length_exceeded).
   std::function<void(const std::string& message, const std::string& code)> error;
@@ -747,8 +749,7 @@ class Scheduler {
     } catch (const KvPoolExhausted& e) {
       // P4c: the pool is short after all (pages shared at admission's count were let go of meanwhile): while a
       // request runs, the job goes back to the front of the queue and is admitted again once one ends.
-      const int session = j.session;
-      release_lora(j);  // taken again when it is admitted again
+      free_slot(j);  // its adapter is taken again when it is admitted again
       if (running_.empty()) {
         fail(*r, e);
       } else {
@@ -758,12 +759,10 @@ class Scheduler {
         std::lock_guard<std::mutex> m(ctx_.metrics.mu);
         ctx_.metrics.queued += 1;
       }
-      eng.touch_session(session);
       return;
     } catch (const std::exception& e) {
       fail(*r, e);
-      release_lora(j);
-      eng.touch_session(j.session);
+      free_slot(j);
       return;
     }
     if (before)
@@ -877,17 +876,15 @@ class Scheduler {
       eng.fork_session(from);
     } catch (const KvPoolExhausted& e) {  // nothing changed: the count above was short, it waits
       std::fprintf(stderr, "KV pool: a fork of %zu tokens waits (%s)\n", j.prompt.size(), e.what());
-      release_lora(j);
+      free_slot(j);
       j.session = -1;
       j.fresh = false;
-      eng.touch_session(s);
       return false;
     } catch (const std::exception& e) {
       auto failed = std::make_unique<Running>();
       failed->job = std::move(j);
       fail(*failed, e);
-      release_lora(failed->job);
-      eng.touch_session(s);
+      free_slot(failed->job);
       return true;
     }
     auto r = std::make_unique<Running>();
@@ -905,12 +902,20 @@ class Scheduler {
       done = true;
     }
     if (done) {
-      release_lora(r->job);
-      eng.touch_session(s);
+      free_slot(r->job);
       return true;
     }
     running_.push_back(std::move(r));
     return true;
+  }
+
+  // Every way a job leaves its session (it ended, at once or after many steps, failed, or went back to the queue): the
+  // session's clock restarts, and its constraint (matcher, stop ban, thinking budget) goes, which the next request on
+  // the session would otherwise follow.
+  void free_slot(Job& j) {
+    ctx_.engine->touch_session(j.session);
+    if (ctx_.engine->constrained(j.session)) ctx_.engine->set_constraint(j.session, nullptr);
+    release_lora(j);
   }
 
   // Gives back the job's GPU slot (it ended, failed or went back to the queue); a slot whose upload did not finish
@@ -995,10 +1000,7 @@ class Scheduler {
       if (ended.empty()) continue;
       for (Running* e : ended) {
         if (e->side_flight) ctx_.engine->side_abandon();  // its chunk's pass finishes before the session is reused
-        ctx_.engine->touch_session(e->job.session);  // the session's clock restarts however the request ended
-        // The matcher or the stop ban ends with it (a reused session must not keep it).
-        if (ctx_.structured || ctx_.engine->constrained(e->job.session)) ctx_.engine->set_constraint(e->job.session, nullptr);
-        release_lora(e->job);
+        free_slot(e->job);
         running_.erase(std::find_if(running_.begin(), running_.end(), [&](const auto& p) { return p.get() == e; }));
       }
       if (running_.empty()) trace_.flush();
@@ -1187,9 +1189,9 @@ class Scheduler {
   // Whether r's next decode step can join the batch of the kind it would take alone.
   bool batchable_now(const Running& r) const {
     if (r.prefilling) return false;
-    // A constrained speculative turn joins as a drafting sequence (its rows carry their masks); as a rider it steps
-    // alone (riders sample unmasked on the device).
-    if (rider(r) && ctx_.engine->constrained(r.job.session)) return false;
+    // A constrained speculative turn joins as a drafting sequence (its rows carry their masks); as a rider only while
+    // its next token takes no mask (a rider's row in the verify has none).
+    if (rider(r) && ctx_.engine->masked_next(r.job.session)) return false;
     return spec_step(r) ? batchable(r) : ctx_.engine->can_step_batch(r.job.session);
   }
   // The requests that step with r (r first, then the others in running order) while their rows fit one pass;
@@ -1733,10 +1735,10 @@ class Scheduler {
     r.in_think = j.req.reasoning;  // the prompt ends inside <think>
     r.logits = eng.logits();
     // Structured output: the request's matcher from here to its end, armed after `</think>` when it thinks.
-    // The stop ban (ignore_eos) holds from the first token, thinking included.
+    // The stop ban (ignore_eos) and the thinking budget hold from the first token, thinking included.
     if (ctx_.structured || j.constraint)
       eng.set_constraint(j.session, j.constraint ? j.constraint() : nullptr,
-                         j.req.reasoning && !j.req.ignore_eos ? ctx_.think_end : -1);
+                         j.req.reasoning && !j.req.ignore_eos && j.req.thinking_budget < 0 ? ctx_.think_end : -1);
     // `pending` holds chosen tokens not yet emitted: the first from the prefill's logits, then a
     // speculative step's accepted drafts and its next token, or a plain step's sample.
     r.pending = {eng.sample(r.logits, j.req.sampling, eng.history())};
@@ -1884,7 +1886,7 @@ class Scheduler {
                                      : "",
                  periods, split);
     job.sink.done(r.finish == "cancelled" ? "stop" : r.finish, static_cast<int>(job.prompt.size()), r.produced,
-                  stats.reused_tokens, r.reasoning);
+                  stats.reused_tokens, r.reasoning, r.stops->matched());
     return true;
   }
 
@@ -2105,6 +2107,8 @@ class Handler : public proxygen::RequestHandler {
       generate_responses();
     } else if (method_ == "POST" && (path_ == "/v1/chat/completions" || path_ == "/v1/completions")) {
       generate(path_ == "/v1/chat/completions");
+    } else if (method_ == "POST" && path_ == "/tokenize") {
+      tokenize();
     } else {
       send_json(downstream_, 404, error_body("no route for " + method_ + " " + path_, "not_found"));
     }
@@ -2198,14 +2202,56 @@ class Handler : public proxygen::RequestHandler {
 
   // Images (VISION §20.3 (c), §20.6): each URL decoded and preprocessed here, on the HTTP thread; each <|image_pad|>
   // of the tokenized prompt becomes the image's tokens, all its id (§20.7). Throws ImageError or invalid_argument.
-  void attach_images(Job& job) {
+  // With `pixels` off, for a count: the same ids and lengths, no patches.
+  void attach_images(Job& job, bool pixels = true) {
     // Without the tower an image part rendered as `[image]` and no URL was collected: nothing to do (a literal
     // <|image_pad|> in the text stays a token, as before).
     if (!ctx_.vision) return;
     int pads = 0;
     for (int t : job.prompt) pads += t == ctx_.image_pad;
     if (job.req.image_urls.empty() && pads == 0) return;
-    serve::attach_images(job.prompt, ctx_.image_pad, job.req.image_urls, *ctx_.images, ctx_.processor, job.images);
+    serve::attach_images(job.prompt, ctx_.image_pad, job.req.image_urls, *ctx_.images, ctx_.processor, job.images,
+                         pixels);
+  }
+
+  // The prompt's token ids as the model reads them: the rendered text or the given ids, each image's tokens in place.
+  void encode_prompt(Job& job, bool pixels = true) {
+    job.prompt = job.req.prompt_ids.empty() ? ctx_.tok->encode(job.req.prompt_text) : job.req.prompt_ids;
+    if (!job.req.prompt_ids.empty())
+      for (int t : job.prompt)
+        if (t < 0 || t >= ctx_.engine->config().vocab)
+          throw std::invalid_argument("prompt token " + std::to_string(t) + " is outside the vocabulary");
+    attach_images(job, pixels);
+  }
+
+  // POST /tokenize (API §2): the prompt a chat completions body (`messages`) or a completions body (`prompt`) makes,
+  // counted and not run, by the code that serves the request. A prompt over the context is counted too, and low host
+  // memory does not refuse it: it takes no session, and its images are decoded one at a time and not kept.
+  void tokenize() {
+    if (too_large_) {
+      send_json(downstream_, 413, error_body("request body too large", "invalid_request_error"));
+      return;
+    }
+    Job job;
+    try {
+      std::string text;
+      if (auto buf = body_.move()) text = buf->moveToFbString().toStdString();
+      const json body = json::parse(text);
+      job.req = parse_request(body, body.contains("messages"), ctx_.vision, ctx_.unsupported_image_backend);
+      job.lora = resolve_adapter(job.req);
+      encode_prompt(job, false);
+    } catch (const ImageError& e) {
+      send_json(downstream_, 400, error_body(e.what(), "invalid_request_error", e.code));
+      return;
+    } catch (const ModelNotFound& e) {
+      send_json(downstream_, 404, error_body(e.what(), "invalid_request_error", "model_not_found"));
+      return;
+    } catch (const std::exception& e) {
+      send_json(downstream_, 400, error_body(e.what(), "invalid_request_error"));
+      return;
+    }
+    send_json(downstream_, 200, json{{"tokens", job.prompt}, {"count", job.prompt.size()},
+                                     {"max_model_len", ctx_.engine->max_context()}});
   }
 
   void generate(bool chat) {
@@ -2224,16 +2270,12 @@ class Handler : public proxygen::RequestHandler {
       job.lora = resolve_adapter(job.req);
       choose_drafter(job);
       job.req.repetition = resolve_repetition(job.req, ctx_.repetition);
-      job.prompt = job.req.prompt_ids.empty() ? ctx_.tok->encode(job.req.prompt_text) : job.req.prompt_ids;
-      if (!job.req.prompt_ids.empty())
-        for (int t : job.prompt)
-          if (t < 0 || t >= ctx_.engine->config().vocab)
-            throw std::invalid_argument("prompt token " + std::to_string(t) + " is outside the vocabulary");
-      attach_images(job);
+      encode_prompt(job);
 #ifdef RAGON_HAS_GRAMMAR
       constrain(job);
 #endif
       ban_stops(job);
+      limit_thinking(job);
 #ifdef RAGON_HAS_GRAMMAR
     } catch (const grammar::Error& e) {  // the schema or the tools outside the subset: stage 1's code and text
       send_json(downstream_, 400, error_body(e.what(), "invalid_request_error", e.code));
@@ -2277,7 +2319,8 @@ class Handler : public proxygen::RequestHandler {
       // `tokens`, `token_logprobs`, `top_logprobs` and `text_offset`. Streamed, what the next chunk takes.
       json logprobs;
       int text_chars = 0;  // characters of output text so far (completions text_offset)
-      State(bool r, const json& t) : parser(r, t) {}
+      bool called = false;  // a complete call went out in pieces (tool_stream)
+      State(bool r, const json& t, bool pieces) : parser(r, t, pieces) {}
     };
     // What a request's choices (`n`, BATCHING P4d) share: one response (engine thread only).
     struct Fan {
@@ -2293,7 +2336,7 @@ class Handler : public proxygen::RequestHandler {
     // One choice's callbacks: its index in the response, its own parser and logprobs.
     auto sink_for = [&](const int index) {
       JobSink sink;
-      auto st = std::make_shared<State>(chat && req.reasoning, req.tools);
+      auto st = std::make_shared<State>(chat && req.reasoning, req.tools, req.stream && req.tool_stream);
       auto fresh_logprobs = [chat]() {
         return chat ? json(json::array())
                     : json{{"tokens", json::array()}, {"token_logprobs", json::array()}, {"top_logprobs", json::array()},
@@ -2361,6 +2404,21 @@ class Handler : public proxygen::RequestHandler {
           }
           delta["tool_calls"] = calls;
         }
+        if (!d.call_pieces.empty()) {  // the id, type and name on a call's first piece only
+          json calls = json::array();
+          for (const auto& p : d.call_pieces) {
+            json call = {{"index", p.index}};
+            if (!p.name.empty()) {
+              call["id"] = new_id("call_");
+              call["type"] = "function";
+              call["function"]["name"] = p.name;
+            }
+            call["function"]["arguments"] = p.arguments;
+            calls.push_back(std::move(call));
+            st->called = st->called || p.last;
+          }
+          delta["tool_calls"] = calls;
+        }
         if (delta.size() > 0) sse(chunk_of(delta, nullptr, chunk_logprobs()));
       };
 
@@ -2416,11 +2474,12 @@ class Handler : public proxygen::RequestHandler {
         if (req.n > 1) ex->cancelled->store(true);  // the other choices stop: the response is over
       };
       sink.done = [=](const std::string& finish_in, int prompt_tokens, int completion_tokens, int cached,
-                          int reasoning_tokens) {
+                          int reasoning_tokens, const std::string& matched_stop) {
         stop_ticks();
         if (fan->closed) return;
         if (chat) deliver(st->parser.finish());
-        const std::string finish = !st->calls.empty() && finish_in == "stop" ? "tool_calls" : finish_in;
+        const bool called = !st->calls.empty() || st->called;
+        const std::string finish = called && finish_in == "stop" ? "tool_calls" : finish_in;
         // The response's usage counts the prompt once, as its first choice saw it, and every choice's output.
         fan->completion += completion_tokens;
         fan->reasoning += reasoning_tokens;
@@ -2433,7 +2492,9 @@ class Handler : public proxygen::RequestHandler {
         if (chat) usage["completion_tokens_details"] = {{"reasoning_tokens", fan->reasoning}};
         if (req.stream) {
           // Entries still pending (their text held back to the end) ride on the finish chunk.
-          sse(chunk_of(json::object(), finish, req.logprobs && pending_logprobs() ? take_logprobs() : json()));
+          json end = chunk_of(json::object(), finish, req.logprobs && pending_logprobs() ? take_logprobs() : json());
+          if (req.return_matched_stop && !matched_stop.empty()) end["choices"][0]["matched_stop"] = matched_stop;
+          sse(end);
           if (!last) return;
           if (req.include_usage) {
             json u = {{"id", id}, {"object", chat ? "chat.completion.chunk" : "text_completion"}, {"created", created},
@@ -2444,6 +2505,7 @@ class Handler : public proxygen::RequestHandler {
           return;
         }
         json choice = {{"index", index}, {"finish_reason", finish}};
+        if (req.return_matched_stop && !matched_stop.empty()) choice["matched_stop"] = matched_stop;
         if (chat) {
           json msg = {{"role", "assistant"}, {"content", st->content.empty() && !st->calls.empty() ? json() : json(st->content)}};
           if (!st->reasoning.empty()) msg["reasoning_content"] = st->reasoning;
@@ -2503,6 +2565,16 @@ class Handler : public proxygen::RequestHandler {
     const int words = (ctx_.engine->config().vocab + 31) / 32;  // the grammar's width too (grammar::mask_words)
     const std::vector<int> banned{ctx_.engine->config().eos_token, ctx_.im_end};
     job.constraint = [words, banned] { return std::make_shared<StopBan>(words, banned); };
+  }
+
+  // `thinking_token_budget` (serve/thinking_budget.hpp): the job's constraint, if any, follows the budget's `</think>`.
+  void limit_thinking(Job& job) {
+    if (job.req.thinking_budget < 0 || !job.req.reasoning) return;
+    if (ctx_.think_end < 0) throw std::invalid_argument("thinking_token_budget: this model has no </think> token");
+    const int words = (ctx_.engine->config().vocab + 31) / 32;  // the grammar's width too (grammar::mask_words)
+    job.constraint = [words, budget = job.req.thinking_budget, end = ctx_.think_end, answer = job.constraint] {
+      return std::make_shared<ThinkingBudget>(words, budget, end, answer ? answer() : nullptr);
+    };
   }
 
 #ifdef RAGON_HAS_GRAMMAR
@@ -2620,7 +2692,7 @@ class Handler : public proxygen::RequestHandler {
     };
     job.sink.error = fail;
     job.sink.done = [=](const std::string& finish, int prompt_tokens, int completion_tokens, int cached,
-                        int reasoning_tokens) {
+                        int reasoning_tokens, const std::string&) {
       stop_ticks();
       deliver(st->parser.finish());
       st->items.close();
