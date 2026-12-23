@@ -1,7 +1,8 @@
 """Run the product's half check on small packs: every layer kind, both halves, whole prompts and single tokens.
 
 packed_half.py PROBE          against the committed references
-packed_half.py PROBE --long   one sparse layer past 2,051 positions, its reference computed here (needs numpy)
+packed_half.py PROBE --long   one sparse layer past 2,051 positions, its reference computed here, and the placebo's
+                              refusals. Needs numpy; without it nothing runs and the exit code is 77, not a pass.
 packed_half.py --write        rewrite the committed references (needs numpy)
 """
 
@@ -23,6 +24,14 @@ CASES = {
     "dense": (0, dense, [1, 5, 2]),
     "front": (0, lambda root: half(root, 0, 16), TOKENS),
     "back": (1, lambda root: half(root, 1, 16), TOKENS),
+    "silent": (1, lambda root: half(root, 1, 16, silent=True), TOKENS),
+}
+# A fault the CPU probe makes in the silent pack, where no stream shows it, and what its output must then say.
+FAULTS = {
+    "none": "",
+    "score": "router_scores_wrong=1 ",
+    "expert": "decode_equals_prefill=1 decode_chooses_alike=0 FAIL",
+    "group": "decode_equals_prefill=1 decode_chooses_alike=0 FAIL",
 }
 
 
@@ -34,6 +43,25 @@ def check(probe, pack, stage, pin, reference):
         if chunk == 5:
             args.append(pack / "work")
         subprocess.run(args, check=True)
+
+
+def faulty(probe, pack, stage, pin, reference, fault, said):
+    """The check must fail on the fault, for the reason named, and pass without one."""
+    digest = hashlib.sha256((reference / "reference.json").read_bytes()).hexdigest()
+    run = subprocess.run(
+        [probe, pack, str(stage), pin, reference, digest, "32", "--fault=" + fault],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    wanted = int(fault != "none")
+    if run.returncode != wanted or said not in run.stdout:
+        sys.exit(f"fault {fault}: exit {run.returncode}\n{run.stdout}{run.stderr}")
+    print(f"fault {fault}: exit {run.returncode}")
+
+
+def on_cpu(probe):
+    return "gpu" not in Path(probe).name
 
 
 def rows(count, seed):
@@ -55,7 +83,7 @@ def reference(pack, out, stage, pin, tokens, placebo=False):
         captured.write_bytes(rows(len(tokens) * 4 * 32, 24))
     least = write(pack, out, stage, tokens, pin, captured)
     if placebo:
-        write(pack, out, stage, tokens, pin, captured, nudge=True)
+        write(pack, out, stage, tokens, pin, nudge=True)
     return least
 
 
@@ -74,6 +102,35 @@ def write_committed():
                     entry = zipfile.ZipInfo(f"{name}/{file.name}")
                     entry.compress_type = zipfile.ZIP_DEFLATED
                     archive.writestr(entry, file.read_bytes())
+
+
+def nudge(root):
+    """The placebo starts from the input the first run recorded and is measured against that run's last layer."""
+    from packed_reference import write
+
+    pack, out = root / "small", root / "small-reference"
+    pack.mkdir()
+    pin = half(pack, 1, 16)
+    reference(pack, out, 1, pin, TOKENS)
+    captured = pack / "captured.bf16"
+
+    def refused(why, *captured):
+        try:
+            write(pack, out, 1, TOKENS, pin, *captured, nudge=True)
+        except ValueError as error:
+            if why in str(error):
+                return
+            raise
+        sys.exit(f"the nudge was not refused: {why}")
+
+    refused("takes no other", captured)
+    for name in ("input.bf16", "layer_27.bf16"):
+        own = (out / name).read_bytes()
+        (out / name).write_bytes(bytes([own[0], own[1] ^ 0x80]) + own[2:])
+        refused(f"changed since the run the nudge repeats: {name}")
+        (out / name).write_bytes(own)
+    write(pack, out, 1, TOKENS, pin, nudge=True)
+    print("placebo: pass")
 
 
 def run(probe, long):
@@ -95,12 +152,21 @@ def run(probe, long):
             pin = half(pack, 1, 2048, share=0.01)
             reference(pack, out, 1, pin, tokens)
             check(probe, pack, 1, pin, out)
+            if on_cpu(probe):
+                faulty(probe, pack, 1, pin, out, "swap", "router_scores_wrong=1 ")
+            nudge(root)
             return
         zipfile.ZipFile(COMMITTED).extractall(root / "reference")
         for name, (stage, make, _) in CASES.items():
             pack = root / name
             pack.mkdir()
-            check(probe, pack, stage, make(pack), root / "reference" / name)
+            pin = make(pack)
+            check(probe, pack, stage, pin, root / "reference" / name)
+            if name == "silent" and on_cpu(probe):
+                for fault, said in FAULTS.items():
+                    faulty(
+                        probe, pack, stage, pin, root / "reference" / name, fault, said
+                    )
 
 
 if __name__ == "__main__":

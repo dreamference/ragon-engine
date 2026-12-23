@@ -29,7 +29,8 @@ struct PackedPressure {
         m.process_commit_mb < kStartReserveMb)
       throw std::runtime_error("packed load crossed a memory reserve");
   }
-  void admit(StageMemory m, size_t planned, size_t shared) {
+  // `host` is what the caller will hold in ordinary host memory beside the plan. It is no part of the adapter's share.
+  void admit(StageMemory m, size_t planned, size_t shared, size_t host = 0) {
     baseline_shared = shared;
     sample(m, shared);
     auto why = m.refusal(planned);
@@ -37,8 +38,11 @@ struct PackedPressure {
     const int64_t free = std::min(m.dedicated_mb, m.dedicated_total_mb - kAdapterUseMb);
     if ((free - kDedicatedReserveMb) * int64_t(1 << 20) - static_cast<int64_t>(planned) < (64LL << 20))
       throw std::runtime_error("packed load leaves less than the 64 MiB driver margin");
-    if (m.host_mb - kStartReserveMb < 256)
-      throw std::runtime_error("insufficient headroom for four pinned upload windows");
+    const int64_t rows_mb = static_cast<int64_t>((host + (1 << 20) - 1) >> 20);
+    if (m.host_mb - kStartReserveMb < 256 + rows_mb)
+      throw std::runtime_error("insufficient host memory for four pinned upload windows and the check's rows");
+    if (!refuse_load(std::min(m.commit_mb, m.process_commit_mb), planned + host).empty())
+      throw std::runtime_error("insufficient commit for the plan and the check's rows");
   }
 };
 }  // namespace ragon::advisor

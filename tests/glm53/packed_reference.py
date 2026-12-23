@@ -2,8 +2,8 @@
 
     packed_reference.py HALF OUT --stage 0 --manifest-sha256 PIN --tokens TOKENS
     packed_reference.py HALF OUT --stage 1 --manifest-sha256 PIN --tokens TOKENS --input FRONT_OUT/layer_23.bf16
-    ... --nudge   after a plain run: repeat it from an input moved by one BF16 step per value and record how far the
-                  last layer moves per token, the model's own conditioning (placebo.f32)
+    ... --nudge   after a plain run, without --input: repeat that run from its own input moved by one BF16 step per
+                  value and record how far its last layer moves per token, the model's own conditioning (placebo.f32)
 
 TOKENS is a comma-separated list of ids or a file that holds one. Every layer is computed from the previous one's
 rows. A sparse layer first leaves tokens out at position 2,051, so a prompt of 2,100 tokens reaches every path.
@@ -132,7 +132,6 @@ def experts(x, w, l, c, emit):
     choice = np.sort(sigmoid(f32(x) @ f32(gate).T) + bias, -1)
     margin = choice[:, -count] - choice[:, -count - 1]
     emit(f"picks_{l}.u16", picks.astype(np.uint16))
-    emit(f"picks_margin_{l}.f32", margin.astype(np.float32))
     rows = np.zeros((*picks.shape, x.shape[1]))
     for e in np.unique(picks):
         t, slot = np.nonzero(picks == e)
@@ -178,25 +177,38 @@ def half(x, w, layers, c, emit):
 def write(pack, output, stage, tokens, pin, captured=None, nudge=False):
     """Write the reference (or add the placebo to it); return the smallest margin of any choice."""
     verify(pack, stage, pin)
-    if not 1 <= len(tokens) <= 4096 or min(tokens) < 0:
-        raise ValueError("expected 1-4096 nonnegative token IDs")
+    if not 2 <= len(tokens) <= 4096 or min(tokens) < 0:
+        raise ValueError("expected 2-4096 nonnegative token IDs")
+    if nudge and captured:
+        raise ValueError("the nudge repeats the recorded input and takes no other")
     c = json.loads((pack / "config.json").read_bytes())
     c = c.get("text_config", c)
     output.mkdir(parents=True, exist_ok=True)
     record = output / "reference.json"
     metadata = {"tokens": tokens, "pack": pin, "arrays": {}}
+    if nudge:
+        metadata = json.loads(record.read_bytes())
+        if metadata["pack"] != pin or metadata["tokens"] != tokens:
+            raise ValueError("the nudge repeats another run")
 
     def emit(name, values):
         raw = values.astype(values.dtype.newbyteorder("<")).tobytes()
         (output / name).write_bytes(raw)
         metadata["arrays"][name] = hashlib.sha256(raw).hexdigest()
 
+    def recorded(name):
+        raw = (output / name).read_bytes()
+        if hashlib.sha256(raw).hexdigest() != metadata["arrays"][name]:
+            raise ValueError(f"changed since the run the nudge repeats: {name}")
+        return np.frombuffer(raw, "<u2")
+
     w = PackedWeights(pack)
     layers = sorted(
         int(n.split(".")[3]) for n in w.where if n.endswith(".input_layernorm.weight")
     )
     if stage:
-        bits = np.fromfile(captured, "<u2").reshape(len(tokens), 4, -1)
+        bits = recorded("input.bf16") if nudge else np.fromfile(captured, "<u2")
+        bits = bits.reshape(len(tokens), 4, -1)
         x = widen(bits)
     else:
         n = P + "embed_tokens.weight"
@@ -204,9 +216,7 @@ def write(pack, output, stage, tokens, pin, captured=None, nudge=False):
         x = bf16(w.raw(n)[0][tokens].astype(np.float64) * scale)
         x = np.repeat(x[:, None, :], 4, axis=1)
     if nudge:
-        metadata = json.loads(record.read_bytes())
-        if metadata["pack"] != pin or metadata["tokens"] != tokens:
-            raise ValueError("the nudge repeats another run")
+        plain = widen(recorded(f"layer_{layers[-1]}.bf16")).reshape(len(tokens), -1)
         bits = g53bin.bf16_bits(x)
         step = np.random.default_rng(206).choice([-1, 1], bits.shape)
         moved, _ = half(
@@ -216,8 +226,6 @@ def write(pack, output, stage, tokens, pin, captured=None, nudge=False):
             c,
             lambda name, values: None,
         )
-        plain = np.fromfile(output / f"layer_{layers[-1]}.bf16", "<u2")
-        plain = widen(plain).reshape(len(tokens), -1)
         error = np.linalg.norm(moved.reshape(plain.shape) - plain, axis=1)
         error /= np.linalg.norm(plain, axis=1)
         emit("placebo.f32", error.astype(np.float32))
@@ -249,8 +257,8 @@ if __name__ == "__main__":
     p.add_argument("--input", type=Path)
     p.add_argument("--nudge", action="store_true")
     args = p.parse_args()
-    if (args.input is None) == bool(args.stage):
-        p.error("--input goes with --stage 1")
+    if (args.input is not None) != (args.stage == 1 and not args.nudge):
+        p.error("--input goes with --stage 1, except with --nudge")
     text = args.tokens
     if not text[0].isdigit():
         text = Path(text).read_text()
