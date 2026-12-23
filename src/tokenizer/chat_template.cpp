@@ -212,6 +212,11 @@ std::string render_chat(const json& messages, const json& tools, const ChatOptio
     } else if (role == "assistant") {
       std::string rc;
       if (m.contains("reasoning_content") && m["reasoning_content"].is_string()) rc = trim(m["reasoning_content"]);
+      if (opts.continue_final_message && i + 1 == messages.size()) {
+        out += "<|im_start|>assistant\n<think>\n" + rc + "\n</think>\n\n" +
+               render_content(m.contains("content") ? m["content"] : json(), false, nullptr, vision);
+        return out;
+      }
       const bool keep = !opts.preserve_thinking.has_value() || *opts.preserve_thinking ||
                         static_cast<long>(i) > last_query;
       if (keep) out += "<|im_start|>assistant\n<think>\n" + rc + "\n</think>\n\n" + content;

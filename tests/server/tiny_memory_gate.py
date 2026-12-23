@@ -82,6 +82,8 @@ def test_requests_refused_then_served(checkpoint):
                 assert error["code"] == "host_memory_low" and f"below the {reserve} MB" in error["message"], error
                 assert refusals(server) == refused
             assert server.request("/health")[0] == 200
+            assert server.post("/tokenize", CHAT)["count"] > 0  # counting takes no session
+            assert refusals(server) == len(ROUTES)
 
             ballast.close()
             deadline = time.monotonic() + 20
