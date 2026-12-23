@@ -9,6 +9,9 @@ tokens.
         the final mixer and the logits of six. STREAMS_*: every token's streams in float32, to hand on to the next range (its
         CHECKPOINT/streams.safetensors for the test; not read for FIRST = 0): both precisions and the test start from them.
         A stopped run goes on behind its last whole layer (OUT.part)
+    double_layers.py margin CHECKPOINT RANGE.safetensors LAYER:TOKEN ...
+        for a token whose experts the tests report as another choice: float64's tenth and eleventh expert and the gap between
+        them in shares of the token's largest router value. RANGE is chain's OUT and holds the layer before LAYER too
 
 Why float64: activations go into the packed matrices rounded to 4 and 8 bits, so the last bits of a float32 sum decide
 between two values half a step apart, and the published code in float32 is off its own float64 values by up to 0.69 of a
@@ -177,5 +180,27 @@ def chain(directory, out, first, last, source, sink):
     packed.save({"streams": double.float().contiguous()}, sink)
 
 
+def margin(directory, file, *asked):
+    f, config, get, ids = load_file(file), fixtures.text_config(directory), fixtures.Checkpoint(directory), fixtures.tokens()
+    build = fixtures.build
+    for i, token in (map(int, a.split(":")) for a in asked):
+        seen = []
+
+        def watched(*a, i=i):
+            model = build(*a)
+            model.layers[i].mlp.register_forward_pre_hook(lambda m, x: seen.append(x[0][0]))
+            return model
+
+        fixtures.build = watched
+        _, experts, _ = layer(i, (DOUBLE[0], *PLAIN, *DOUBLE[3:]), config, get, None, f[f"all.streams.{i - 1}"])
+        fixtures.build = build
+        assert torch.equal(experts, f[f"all.experts.{i}"]), "not the file's experts"
+        router = torch.cat(seen)[token] @ get(f"{fixtures.ROOT}layers.{i}.mlp.gate.weight").double().T
+        top = router.topk(11)
+        assert torch.equal(top.indices[:10].sort().values, experts[token]), "not the layer's router"
+        gap = (top.values[9] - top.values[10]) / router.abs().max()
+        print(f"layer {i} token {token}: expert {top.indices[9]} before {top.indices[10]}, gap {gap:.1e}, streams within 2^-9 = {2**-9:.1e}", flush=True)
+
+
 if __name__ == "__main__":
-    {"alone": alone, "chain": chain}[sys.argv[1]](*sys.argv[2:])
+    {"alone": alone, "chain": chain, "margin": margin}[sys.argv[1]](*sys.argv[2:])
