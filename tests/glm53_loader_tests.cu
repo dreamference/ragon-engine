@@ -2,12 +2,14 @@
 // matrix equals w8_pack.py's bytes and scales at 8 bits, or the checkpoint's own bytes in BF16. Damaged: a NaN or an
 // infinity anywhere in a matrix is refused at 8 bits and named (BF16 stores what the file holds); a payload shorter
 // than its shape and an expert's scalar of another shape or another value than its set's are refused in both forms, by
-// the plan and by the load. A good load after a refusal still works.
+// the plan and by the load. A good load after a refusal still works. The first, middle and last stage of three load
+// the same way, each taking what its plan says and no more.
 // Usage: CHECKPOINTS_DIR [plan]; `plan` runs what the plan decides only and needs no GPU.
 #include "glm53/check.hpp"
 
 #include <fstream>
 #include <functional>
+#include <map>
 
 #include "core/glm53_config.hpp"
 #include "core/glm53_weights.hpp"
@@ -16,6 +18,26 @@
 
 using namespace ragon;
 using namespace ragon::test;
+
+#ifdef RAGON_COUNT_DEVICE_MEMORY  // the linker sends every cudaMalloc and cudaFree of this program here
+namespace {
+std::map<void*, size_t> live;
+size_t live_bytes = 0, peak_bytes = 0;
+}  // namespace
+extern "C" {
+cudaError_t __real_cudaMalloc(void** p, size_t n);
+cudaError_t __real_cudaFree(void* p);
+cudaError_t __wrap_cudaMalloc(void** p, size_t n) {
+  const cudaError_t e = __real_cudaMalloc(p, n);
+  if (e == cudaSuccess) live[*p] = n, live_bytes += n, peak_bytes = std::max(peak_bytes, live_bytes);
+  return e;
+}
+cudaError_t __wrap_cudaFree(void* p) {
+  if (const auto it = live.find(p); it != live.end()) live_bytes -= it->second, live.erase(it);
+  return __real_cudaFree(p);
+}
+}
+#endif
 
 namespace {
 
@@ -42,7 +64,9 @@ struct Named {
   const Glm53Matrix* m;
 };
 std::vector<Named> matrices(const Glm53Weights& w) {
-  std::vector<Named> v{{{kModel + "embed_tokens.weight"}, &w.embed()}, {{"lm_head.weight"}, &w.lm_head()}};
+  std::vector<Named> v;
+  if (w.stage().embed) v.push_back({{kModel + "embed_tokens.weight"}, &w.embed()});
+  if (w.stage().head) v.push_back({{"lm_head.weight"}, &w.lm_head()});
   for (const Glm53Layer& l : w.layers()) {
     const std::string p = kModel + "layers." + std::to_string(l.index) + ".", a = p + "self_attn.", x = a + "indexer.";
     auto add = [&](const std::string& name, const Glm53Matrix& m) { v.push_back({{name}, &m}); };
@@ -70,9 +94,25 @@ std::vector<Named> matrices(const Glm53Weights& w) {
   return v;
 }
 
+// The reference's matrices that belong to the stage, by the checkpoint's names.
+std::vector<std::string> names_of(const G53& packed, const Glm53Stage& st) {
+  std::vector<std::string> v;
+  for (const auto& [key, a] : packed) {
+    if (key.size() < 2 || key.substr(key.size() - 2) != ".q") continue;
+    const std::string name = key.substr(0, key.size() - 2), layer = kModel + "layers.";
+    const bool in = name == "lm_head.weight" ? st.head
+                    : name.rfind(layer, 0) != 0 ? st.embed
+                                                : std::stoi(name.substr(layer.size())) >= st.layer_begin &&
+                                                      std::stoi(name.substr(layer.size())) < st.layer_end;
+    if (in) v.push_back(name);
+  }
+  return v;
+}
+
 // The stage's matrices, each held in `form`, against the reference's (kW8) or the file's (kBf16); names the first that
-// is not.
-std::string differs(const std::vector<Named>& all, Glm53WeightFormat form, const Checkpoint& ck, const G53& packed) {
+// is not. `want`: how many the stage has.
+std::string differs(const std::vector<Named>& all, Glm53WeightFormat form, const Checkpoint& ck, const G53& packed,
+                    size_t want) {
   size_t seen = 0;
   for (const Named& n : all) {
     if (std::holds_alternative<W8>(*n.m) != (form == Glm53WeightFormat::kW8))
@@ -95,8 +135,77 @@ std::string differs(const std::vector<Named>& all, Glm53WeightFormat form, const
       ++seen;
     }
   }
-  return seen * 2 == packed.size() ? "" : "only " + std::to_string(seen) + " of the matrices were compared";
+  return seen == want ? "" : std::to_string(seen) + " of " + std::to_string(want) + " matrices were compared";
 }
+
+// Three stages of one checkpoint, each in both forms. The plan: the forms differ by exactly the stage's own matrices,
+// the three stages hold what one stage of all layers holds, and the scratch is the two slots every layer's experts use
+// (these matrices fit in slot 0's 64 MiB). The load: the stage's own matrices and no others, right to the byte, and
+// at no moment more device memory than the plan's.
+void three_stages(const std::string& dir, const Glm53Config& cfg, const G53& packed, bool plan_only) {
+  const Checkpoint ck(dir);
+  const auto stages = glm53_stages(cfg.layers, {2, 4});
+  Glm53Stage whole;
+  whole.layer_end = cfg.layers;
+  whole.embed = whole.head = true;
+  std::map<Glm53WeightFormat, size_t> sum;
+  for (const Glm53Stage& st : stages) {
+    const std::string label = "stage " + std::to_string(st.index) + " of 3";
+    const std::vector<std::string> names = names_of(packed, st);
+    int64_t saved = 0;  // below 0 where the scales' own slices outweigh these small matrices
+    for (const std::string& name : names) {
+      size_t q = packed.at(name + ".q").raw.size(), s = packed.at(name + ".s").raw.size();
+      if (name.find("shared_experts.up_proj") != std::string::npos) continue;  // one slice with the gate's
+      if (name.find("shared_experts.gate_proj") != std::string::npos) q *= 2, s *= 2;
+      saved += int64_t(Uploader::slice(2 * q)) - int64_t(Uploader::slice(q) + Uploader::slice(s));
+    }
+    std::map<Glm53WeightFormat, Glm53LoadPlan> plans;
+    for (Glm53WeightFormat f : {Glm53WeightFormat::kBf16, Glm53WeightFormat::kW8}) {
+      const Glm53LoadPlan lp = plans[f] = Glm53Weights::plan(dir, cfg, st, f);
+      const std::string form = label + ", " + glm53_weight_format_name(f);
+      sum[f] += lp.held;
+      expect(lp.transient == Uploader::staging_bytes() + 2 * (size_t(64) << 20), form + ": the plan's scratch");
+      if (plan_only) continue;
+      std::string bad;
+#ifdef RAGON_COUNT_DEVICE_MEMORY
+      const size_t before = peak_bytes = live_bytes;
+#endif
+      const std::string e = error_of([&] {
+        const Glm53Weights w(dir, cfg, st, f);
+#ifdef RAGON_COUNT_DEVICE_MEMORY
+        const size_t most = lp.held + lp.transient - Uploader::staging_bytes();  // the ring is host memory
+        const size_t peak = peak_bytes - before;
+        expect(peak == most, form + ": the load's peak is the plan's (" + std::to_string(peak) + " v " +
+                                 std::to_string(most) + ")");
+        expect(live_bytes - before == lp.held, form + ": the loaded stage holds the plan's weights only");
+#endif
+        bad = differs(matrices(w), f, ck, packed, names.size());
+      });
+      expect(e.empty() && bad.empty() && !names.empty(), form + ": its " + std::to_string(names.size()) +
+                                                             " matrices' bytes " + e + bad);
+    }
+    const int64_t less = int64_t(plans[Glm53WeightFormat::kBf16].held) - int64_t(plans[Glm53WeightFormat::kW8].held);
+    expect(less == saved && saved, label + ": the plan counts the form's own bytes (w8 " + std::to_string(less) +
+                                       " fewer, its matrices' " + std::to_string(saved) + ")");
+  }
+  for (const auto& [f, held] : sum)
+    expect(held == Glm53Weights::plan(dir, cfg, whole, f).held,
+           std::string("three stages, ") + glm53_weight_format_name(f) + ": hold what one stage of all layers holds");
+}
+
+#ifdef RAGON_COUNT_DEVICE_MEMORY
+// A scratch slot that must grow gives its old buffer back first: 65 MiB at the peak, not 64 + 65.
+void scratch_grows_alone() {
+  std::vector<void*> owned;
+  Uploader up(owned);
+  const size_t before = live_bytes, large = size_t(65) << 20;
+  up.scratch(0, 1);
+  peak_bytes = live_bytes;
+  up.scratch(0, large);
+  expect(peak_bytes - before == large, "a scratch slot's old buffer is freed before the larger one is taken (" +
+                                           std::to_string(peak_bytes - before) + " bytes)");
+}
+#endif
 
 }  // namespace
 
@@ -116,7 +225,7 @@ int main(int argc, char** argv) {
       std::string bad;
       const std::string e = error_of([&] {
         const Glm53Weights w(root + "good", cfg, all, f);
-        bad = differs(matrices(w), f, ck, packed);
+        bad = differs(matrices(w), f, ck, packed, packed.size() / 2);
       });
       expect(e.empty() && bad.empty(), when + ", " + glm53_weight_format_name(f) + ": every matrix's bytes " + e + bad);
     }
@@ -132,7 +241,7 @@ int main(int argc, char** argv) {
       for (size_t i = 0; i < held[f].size(); ++i) {
         std::vector<Named> mixed = held[f];
         mixed[i] = held[1 - f][i];
-        named += differs(mixed, kForms[f], ck, packed) ==
+        named += differs(mixed, kForms[f], ck, packed, packed.size() / 2) ==
                  mixed[i].names[0] + " is not held as " + glm53_weight_format_name(kForms[f]);
       }
       expect(named == held[f].size() && named, std::string(glm53_weight_format_name(kForms[f])) +
@@ -140,6 +249,10 @@ int main(int argc, char** argv) {
              std::to_string(held[f].size()));
     }
   }
+  three_stages(root + "good", cfg, packed, plan_only);
+#ifdef RAGON_COUNT_DEVICE_MEMORY
+  if (!plan_only) scratch_grows_alone();
+#endif
   std::ifstream cases(root + "cases.txt");
   int ran = 0;
   for (std::string name, kind, tensor; cases >> name >> kind >> tensor;) {
