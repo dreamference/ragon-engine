@@ -114,7 +114,7 @@ int main(int argc, char** argv) try {
     std::cout << record.dump() << "\n";
     return 0;
   }
-  check(mode == "load" || mode == "projection" || mode == "half", "invalid packed probe mode");
+  check(mode == "load" || mode == "half", "invalid packed probe mode");
   const auto began = std::chrono::steady_clock::now();
   const auto peer_path = fs::path(args.at("--peer-preflight"));
   check(fs::file_size(peer_path) <= 65536, "invalid preflight record");
@@ -196,10 +196,7 @@ int main(int argc, char** argv) try {
   };
   if (mode != "half") {
     admit(0);
-    const int result = loaded([&](const PackedDevice& dst, Workspace space) {
-      if (mode == "projection") projection_check(half, dst, space, DeviceLaunch{}, read, write);
-      return 0;
-    });
+    const int result = loaded([](const PackedDevice&, Workspace) { return 0; });
     memory();
     return result;
   }
