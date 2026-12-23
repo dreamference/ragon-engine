@@ -215,12 +215,12 @@ void lacking() {
 
 // The rules for layers of the checkpoint without the rounding of activations, on made-up results.
 void rules() {
-  const std::vector<double> value{0.1, 5.0, 4.999, 3.0, 8.0};
-  const auto tie = other(7, "expert", {1, 4}, {2, 4}, value), wide = other(7, "expert", {1, 4}, {3, 4}, value);
+  const std::vector<double> value{0.1, 5.0, 4.9998, 4.99, 8.0};
+  const auto tie = other(7, "expert", {1, 4}, {2, 4}, value), wide = other(7, "expert", {1, 4}, {3, 4}, value);  // both within 2^-9
   check(!other(7, "expert", {1, 4}, {1, 4}, value) && tie && tie->took == std::vector<int64_t>{1} && tie->left == std::vector<int64_t>{2} &&
-            std::fabs(tie->gap - 0.001 / 8) < 1e-9 && wide && std::fabs(wide->gap - 0.25) < 1e-9,
+            std::fabs(tie->gap - 0.0002 / 8) < 1e-9 && wide && std::fabs(wide->gap - 0.01 / 8) < 1e-9 && wide->gap < kStreams,
         "another choice: what it took and left, and the gap of their values");
-  check(tie && tie->text() == "token 7, expert 1 for 2, gap 1.3e-04", "it is named: " + (tie ? tie->text() : ""));
+  check(tie && tie->text() == "token 7, expert 1 for 2, gap 2.5e-05", "it is named: " + (tie ? tie->text() : ""));
   check(other(7, "group", {1}, {1, 4}, value)->gap == INFINITY && other(7, "group", {1}, {9}, value)->gap == INFINITY &&
             other(7, "group", {1}, {2}, {0, 1, 1, NAN})->gap == INFINITY,
         "no tie: a choice of another size, an id without a value, a value that is not a number");

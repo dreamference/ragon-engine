@@ -18,10 +18,11 @@
 
 namespace flash_next {
 
-// The widest gap that is a tie, in shares of the token's largest value: what the streams may be off by, 2^-9, the values
-// made from them may be off by too.
-constexpr double kTie = kStreams;
-// Tokens of a layer that may choose otherwise: about one choice in 40,000 ties, and a layer has 2,600.
+// The widest gap that is a tie, in shares of the token's largest value, 6e-5. The published float32 router is at most 5e-6
+// from float64 in a layer alone, and the streams' own error grows by half along a chain; both values move, and four times
+// that is for sums in another order. Under the streams' 2^-9 a third of all tokens would count as tied.
+constexpr double kTie = 1.0 / 16384;
+// Tokens of a layer that may choose otherwise: one in 15,000 does in the published float32.
 constexpr size_t kTies = 2;
 
 // A token that chose otherwise than the reference: the ids it took and left, and how far apart their values are.
