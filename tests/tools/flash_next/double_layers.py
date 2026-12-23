@@ -10,9 +10,10 @@ tokens.
         CHECKPOINT/streams.safetensors for the test; not read for FIRST = 0): both precisions and the test start from them.
         A stopped run goes on behind its last whole layer (OUT.part)
     double_layers.py routers CHECKPOINT RANGE.safetensors OUT.safetensors
-        chain's OUT with `all.router.I` [tokens][experts]: float64's router values of each layer alone, from the streams RANGE
-        has before it, less the token's tenth largest and in shares of its largest. By these the tests judge a kernel's other
-        choice. Reads no expert; CHECKPOINT/streams.safetensors as the tests do
+        chain's OUT with float64's values of each layer alone, from the streams RANGE has before it: `all.router.I`
+        [tokens][experts], and `all.scores.I` [tokens][key groups] with NaN for groups a token cannot read. Both less the
+        lowest one the token chose, in shares of its largest. By these the tests judge a kernel's other choice. Reads no
+        expert; CHECKPOINT/streams.safetensors as the tests do
     double_layers.py margin CHECKPOINT RANGE.safetensors LAYER:TOKEN ...
         for a token whose experts the tests report as another choice: float64's tenth and eleventh expert and the gap between
         them in shares of the token's largest router value. RANGE is chain's OUT and holds the layer before LAYER too
@@ -195,24 +196,45 @@ class NoExperts(nn.Module):
         return torch.zeros_like(x)
 
 
-def router(i, config, get, table, streams, want):
-    """[T, experts] float64's router values of layer i alone from `streams`, without rounding; they must choose `want`."""
-    seen, build, experts = [], fixtures.build, fixtures.Experts
+def chosen_by(i, config, get, table, streams, want):
+    """float64's router values [T, experts] of layer i alone from `streams`, without rounding, which must choose `want`; and
+    its key groups' scores, a tensor [tokens, groups so far] a chunk."""
+    seen, scores, build, experts = [], [], fixtures.build, fixtures.Experts
+    select = DOUBLE[0].select_compression_indices
 
     def watched(*a):
         model = build(*a)
         model.layers[i].mlp.register_forward_pre_hook(lambda m, x: seen.append(x[0][0]))
         return model
 
-    fixtures.build, fixtures.Experts = watched, NoExperts
+    def noted(values, *a, **kw):
+        scores.append(values[0])
+        return select(values, *a, **kw)
+
+    fixtures.build, fixtures.Experts, DOUBLE[0].select_compression_indices = watched, NoExperts, noted
     try:
         _, chosen, _ = layer(i, (DOUBLE[0], *PLAIN, *DOUBLE[3:]), config, get, table, streams)
     finally:
-        fixtures.build, fixtures.Experts = build, experts
+        fixtures.build, fixtures.Experts, DOUBLE[0].select_compression_indices = build, experts, select
     values = torch.cat(seen) @ get(f"{fixtures.ROOT}layers.{i}.mlp.gate.weight").double().T
     assert torch.equal(chosen, want), f"layer {i}: not the file's experts"
     assert torch.equal(values.topk(10).indices.sort(-1).values, want), f"layer {i}: not the layer's router"
-    return values
+    return values, scores
+
+
+def group_shares(scores, want):
+    """[T, groups]: one row a token, over the groups it can read; `want` [T, budget] are the ones it must choose."""
+    out, t = torch.full((len(want), len(want) // 4), torch.nan), 0
+    for part in scores:
+        for row in part.double():
+            row, mine = row[: (t + 1) // 4], want[t][want[t] >= 0]
+            if len(row):
+                share = (row - row[mine].min()) / row.max().clamp(min=1e-300)
+                assert len(mine) == min(len(row), want.shape[1]) and (share > 0).sum() <= len(mine), f"token {t}: not the file's groups"
+                out[t, : len(row)] = share.float()
+            t += 1
+    assert t == len(want)
+    return out
 
 
 def routers(directory, file, out):
@@ -223,10 +245,12 @@ def routers(directory, file, out):
     else:
         get, table, first = fixtures.Checkpoint(directory), None, load_file(directory + "/streams.safetensors")["streams"]
     for i in layers:
-        values = router(i, config, get, table, first if i == layers[0] else f[f"all.streams.{i - 1}"], f[f"all.experts.{i}"])
+        values, scores = chosen_by(i, config, get, table, first if i == layers[0] else f[f"all.streams.{i - 1}"], f[f"all.experts.{i}"])
         top = values.topk(11).values
         share = (values - top[:, 9:10]) / values.abs().amax(-1, keepdim=True)
         f[f"all.router.{i}"] = share.float()
+        if scores:
+            f[f"all.scores.{i}"] = group_shares(scores, f[f"all.groups.{i}"])
         gap, token = ((top[:, 9] - top[:, 10]) / values.abs().amax(-1)).min(0)
         print(f"layer {i}: the narrowest gap between the tenth and the eleventh expert {gap:.1e}, token {token}", flush=True)
     packed.save({k: v.contiguous() for k, v in f.items()}, out)
@@ -235,9 +259,9 @@ def routers(directory, file, out):
 def margin(directory, file, *asked):
     f, config, get = load_file(file), fixtures.text_config(directory), fixtures.Checkpoint(directory)
     for i, token in (map(int, a.split(":")) for a in asked):
-        router_ = router(i, config, get, None, f[f"all.streams.{i - 1}"], f[f"all.experts.{i}"])[token]
-        top = router_.topk(11)
-        gap = (top.values[9] - top.values[10]) / router_.abs().max()
+        values = chosen_by(i, config, get, None, f[f"all.streams.{i - 1}"], f[f"all.experts.{i}"])[0][token]
+        top = values.topk(11)
+        gap = (top.values[9] - top.values[10]) / values.abs().max()
         print(f"layer {i} token {token}: expert {top.indices[9]} before {top.indices[10]}, gap {gap:.1e}, a tie is at most {2**-14:.1e}", flush=True)
 
 

@@ -227,7 +227,7 @@ void rules() {
             other(7, "expert", {0}, {1}, {NAN, 0})->gap == INFINITY && other(7, "expert", {2}, {1}, share)->gap == INFINITY,
         "no tie: a choice of another size, an id without a value, a value that is not a number, values of another choice");
   const auto group = other(7, "group", {1}, {2}, {});
-  check(group && group->gap == INFINITY, "other key groups, for which the reference has no values: " + (group ? group->text() : ""));
+  check(group && group->gap == INFINITY, "no tie: the reference has no values: " + (group ? group->text() : ""));
   // The reference's tenth and eleventh are 0.4 apart. A kernel that puts them 1e-5 apart takes the wrong one, and says so.
   const auto wrong = other(7, "expert", {1}, {0}, {0, -0.4f});
   check(wrong && std::fabs(wrong->gap - 0.4) < 1e-6, "a kernel's own values do not make a tie: " + (wrong ? wrong->text() : ""));
@@ -241,7 +241,7 @@ void rules() {
   auto r = tied;
   r.off[41] = 0.3, alone("the token beside it, which chose as the reference", r, false);
   r = tied, r.others[0] = at(40, wide), alone("a choice that is no tie", r, false);
-  r = tied, r.others[0] = at(40, group), alone("other key groups", r, false);
+  r = tied, r.others[0] = at(40, group), alone("a choice the reference has no values for", r, false);
   r = tied, r.strange = 1, alone("a value that is not finite in the tied token", r, false);
   r = tied, r.off[40] = NAN, alone("the tied token's distance is not a number", r, false);
   r = fine, r.off[3] = NAN, alone("another token's is not", r, false);

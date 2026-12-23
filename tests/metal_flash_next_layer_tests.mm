@@ -418,7 +418,10 @@ class Compared {
   Compared(const fn::LayerRange& range, const ref::Tensors& f, uint32_t first, uint32_t last, size_t budget)
       : layers(last - first), range_(range), f_(f), first_(first), budget_(budget) {
     if (f.all().contains("unrounded"))
-      for (uint32_t i = first; i < last; ++i) f.at("all.router." + std::to_string(i));  // throws: ties need the reference's values
+      for (uint32_t i = first; i < last; ++i) {  // at() throws: ties need the reference's values
+        f.at("all.router." + std::to_string(i));
+        if (f.all().contains("all.groups." + std::to_string(i))) f.at("all.scores." + std::to_string(i));
+      }
   }
   void operator()(uint32_t i, size_t at, size_t T, View h) {
     const std::string n = std::to_string(i);
@@ -428,24 +431,29 @@ class Compared {
     r.strange += size_t(std::count_if(got.begin(), got.end(), [](float v) { return !std::isfinite(v); }));
     const auto ten = part<int64_t>("all.experts." + n, at * 10, T * 10);
     const Ids chosen = ids(range_.experts(), T * 10);
-    const std::string router = "all.router." + n;
-    const size_t E = f_.all().contains(router) ? size_t(f_.at(router).shape[1]) : 0;
-    const auto share = E ? part<float>(router, at * E, T * E) : Floats();
+    const auto shares = [&](const std::string& name) {  // of each of the T tokens; none in a file with the rounding
+      std::vector<Floats> v(T);
+      const size_t N = f_.all().contains(name) ? size_t(f_.at(name).shape[1]) : 0;
+      for (size_t k = 0; N && k < T; ++k) v[k] = part<float>(name, (at + k) * N, N);
+      return v;
+    };
+    const auto router = shares("all.router." + n);
     for (size_t k = 0; k < T; ++k) {
       r.off.push_back(ref::worst(Floats(got.begin() + long(k * W), got.begin() + long((k + 1) * W)), Floats(want.begin() + long(k * W), want.begin() + long((k + 1) * W)), D));
       std::vector<int64_t> mine(chosen.begin() + long(k * 10), chosen.begin() + long(k * 10 + 10));
       std::sort(mine.begin(), mine.end());
-      if (const auto o = ref::other(at + k, "expert", mine, {ten.begin() + long(k * 10), ten.begin() + long(k * 10 + 10)}, {share.begin() + long(k * E), share.begin() + long((k + 1) * E)})) r.others.push_back(*o);
+      if (const auto o = ref::other(at + k, "expert", mine, {ten.begin() + long(k * 10), ten.begin() + long(k * 10 + 10)}, router[k])) r.others.push_back(*o);
     }
     if (!f_.all().contains("all.groups." + n)) return;
     const auto g = part<int64_t>("all.groups." + n, at * budget_, T * budget_);
+    const auto scores = shares("all.scores." + n);
     const Ids read = ids(range_.groups(), T * budget_);
     for (size_t k = 0; k < T; ++k) {
       const size_t whole = (at + k + 1) / 4, n_mine = std::min(budget_, whole);
       std::vector<int64_t> want_g(g.begin() + long(k * budget_), g.begin() + long((k + 1) * budget_)), mine(read.begin() + long(k * budget_), read.begin() + long(k * budget_ + n_mine));
       std::erase(want_g, -1);
       std::sort(mine.begin(), mine.end());
-      if (const auto o = ref::other(at + k, "group", mine, want_g, {})) r.others.push_back(*o);
+      if (const auto o = ref::other(at + k, "group", mine, want_g, scores[k])) r.others.push_back(*o);
     }
     std::stable_sort(r.others.begin(), r.others.end(), [](const auto& a, const auto& b) { return a.token < b.token; });
   }
