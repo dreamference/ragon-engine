@@ -67,6 +67,7 @@ if(Python3_FOUND)
       add_test(NAME ${target} COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/packed_half.py
                $<TARGET_FILE:${target}>)
       # The long fixture's reference is computed on the spot, so it needs numpy and is skipped without it.
+      # A box check runs it through scripts/advisor_packed_fixtures.ps1, where a skip fails.
       add_test(NAME ${target}-long COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/packed_half.py
                $<TARGET_FILE:${target}> --long)
       set_tests_properties(${target}-long PROPERTIES SKIP_RETURN_CODE 77)
@@ -75,6 +76,7 @@ if(Python3_FOUND)
   add_test(NAME advisor_packed_load COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/packed_load.py
            $<TARGET_FILE:ragon-packed-load-tests>)
   add_test(NAME advisor_pair_switch COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/test_advisor_pair_launch.py)
+  add_test(NAME advisor_packed_scripts COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/test_advisor_packed_scripts.py)
 endif()
 if(CMAKE_SYSTEM_NAME MATCHES "^(Linux|Darwin)$")
   # Exercise the actual CLI with a four-layer CPU model when its tokenizer dependencies are available.
