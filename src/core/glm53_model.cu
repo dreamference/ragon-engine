@@ -60,9 +60,9 @@ void* Glm53Model::alloc(size_t bytes) {
   return p;
 }
 
-Glm53Model::Glm53Model(const Glm53Weights& w, int max_chunk, int max_context, int draft_rows, bool /*reuse*/)
+Glm53Model::Glm53Model(const Glm53Weights& w, int max_chunk, int max_context, int draft_rows, bool reuse)
     : w_(w), max_chunk_(max_chunk), max_context_(max_context), draft_rows_(draft_rows),
-      keeps_hidden_(w.stage().draft) {
+      keeps_hidden_(w.stage().draft && reuse) {
   if (draft_rows < 0 || draft_rows > max_chunk) throw std::invalid_argument("glm53 model: 0 <= draft_rows <= max_chunk");
   const Glm53Config& c = w.config();
   const size_t M = max_chunk, D = c.hidden;
@@ -215,7 +215,7 @@ size_t Glm53Model::session_bytes() const {
 }
 
 size_t Glm53Model::session_plan(const Glm53Config& c, const Glm53Stage& st, int max_context, int draft_rows,
-                                bool /*reuse*/) {
+                                bool reuse) {
   size_t n = 0;
   for (int i = st.layer_begin; i < st.layer_end; ++i) {
     n += c.mixer[i] == Glm53Mixer::kKda
@@ -226,7 +226,7 @@ size_t Glm53Model::session_plan(const Glm53Config& c, const Glm53Stage& st, int 
       n += c.mixer[i] == Glm53Mixer::kKda ? size_t(draft_rows - 1) * k::kda_step_floats(c.kda_heads) * 4
                                           : k::kDsaTailBytes + size_t(draft_rows) * k::kDsaKeyRowBytes;
   }
-  if (st.draft) n += dsa_cache_bytes(c, max_context) + k::kDsaTailBytes + draft_hidden_bytes(c);
+  if (st.draft) n += dsa_cache_bytes(c, max_context) + k::kDsaTailBytes + (reuse ? draft_hidden_bytes(c) : 0);
   return n;
 }
 

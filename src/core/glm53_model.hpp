@@ -30,9 +30,10 @@ struct Glm53Session {
   // draft_mark, where the next draft() starts again.
   int draft_pos = 0, draft_mark_pos = -1;
   gpu::bf16* draft_mark_tail = nullptr;
-  // What a restored draft layer replays (keep_hidden): the target's final hidden of the last index_kpool committed
-  // rows (a stage with a reuse store; null without one), row p in slot p % index_kpool, and the committed position, which the draft steps never move. The rows are the
-  // conversation's own: a chunk of 2 rows holds half of them, and another conversation may run before the next chunk.
+  // What a restored draft layer replays (keep_hidden; null in a stage without a reuse store): the target's final hidden
+  // of the last index_kpool committed rows, row p in slot p % index_kpool, and the committed position, which the draft
+  // steps never move. The rows are the conversation's own: a chunk of 2 rows holds half of them, and another
+  // conversation may run before the next chunk.
   gpu::bf16* draft_hidden = nullptr;  // [index_kpool][4096]
   int draft_done = 0;
 };
