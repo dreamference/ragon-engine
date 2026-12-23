@@ -147,7 +147,7 @@ namespace ragon::gpu {
 // own_memory: the amdgpu driver's VRAM of the HIP device's PCI function (mem_info_vram_total, mem_info_vram_used in
 // sysfs, which the container sees read-only): the dedicated segment, used by every process, as DXGI reports it on
 // Windows. Total 0 when the counters cannot be read, so the plan judges by host memory.
-Error own_memory(size_t* free_b, size_t* total_b) {
+Error own_memory(size_t* free_b, size_t* total_b, bool /*every_part*/) {
   *free_b = *total_b = 0;
   int dev = 0;
   char bus[64] = {};

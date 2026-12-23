@@ -62,8 +62,8 @@ Error own_memory(size_t* free_b, size_t* total_b, bool every_part = false);
 inline Error mem_info(size_t* free_b, size_t* total_b) { return hipMemGetInfo(free_b, total_b); }
 // The device's own memory: the amdgpu driver's VRAM of the device's PCI function, on an integrated GPU the carve-out
 // the firmware reserves (64 GiB on a 128 GB Strix Halo, which MemTotal leaves out), total less what every process
-// holds there (backend/hip/mem_info.cpp); total 0 when it cannot be read.
-Error own_memory(size_t* free_b, size_t* total_b);
+// holds there (backend/hip/mem_info.cpp), one counter, so every_part changes nothing; total 0 when it cannot be read.
+Error own_memory(size_t* free_b, size_t* total_b, bool every_part = false);
 #endif
 template <typename T>
 inline Error device_alloc(T** p, size_t bytes) { return hipMalloc(reinterpret_cast<void**>(p), bytes); }

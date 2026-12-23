@@ -48,7 +48,7 @@ inline constexpr Error (&get_device)(int*) = cudaGetDevice;
 inline constexpr Error (&mem_info)(size_t*, size_t*) = cudaMemGetInfo;
 // The device's own memory beside the host's: none on GB10, whose allocations are host memory (total 0), so the plan
 // judges by host memory (serve/admission.hpp, memory_budget).
-inline Error own_memory(size_t* free_b, size_t* total_b) {
+inline Error own_memory(size_t* free_b, size_t* total_b, bool /*every_part*/ = false) {
   *free_b = *total_b = 0;
   return cudaSuccess;
 }
