@@ -523,6 +523,38 @@ void loaded_mxfp8(Queue& q) {
   });
 }
 
+// The longest MXFP8 rows, the checkpoint's and a stage's limit: one lane's blocks hold 2^-7 and then only 2^-31, half a
+// step of it, which each addition rounds away. The second row has the large value last.
+void long_mxfp8_rows(Queue& q) {
+  for (const size_t K : {6144, 8192}) {
+    const size_t terms = K / 1024, blocks = K / 32;
+    std::vector<uint8_t> codes(2 * K), bytes(2 * blocks, 96);
+    for (size_t j = 0; j < terms; ++j) codes[j * 1024] = codes[K + j * 1024] = 0x38;  // 1, in every 32nd block
+    bytes[0] = bytes[blocks + (terms - 1) * 32] = 120;
+    const Written w({{"m.weight", "F8_E4M3", {2, K}, {codes.begin(), codes.end()}}, {"m.weight_scale", "U8", {2, blocks}, {bytes.begin(), bytes.end()}}});
+    const Stage s(q, w.tensors, w.path(), "m.");
+    const fn::Matrix m = s.matrix("m.weight");
+    const double want = 0x1p-7 + double(terms - 1) * 0x1p-31;
+    for (const bool each : {true, false}) {
+      constexpr uint32_t T = 5;
+      const View in = put(q, Floats(T * K, 1)), rounded = q.alloc(T * K * 4), y = q.alloc(T * 2 * 4);
+      fn::encode_round(q, in, rounded, T, m.K);
+      for (uint32_t t = 0; t < (each ? T : 1); ++t) fn::encode_mxfp8(q, m, rounded.at(t * K * 4), y.at(t * 2 * 4), each ? 1 : T);
+      q.sync();
+      const Floats got = get(y, T * 2);
+      for (const size_t n : {0, 1}) {
+        double worst = 0;
+        for (size_t t = 0; t < T; ++t) {
+          const double e = std::fabs(double(got[t * 2 + n]) - want) / want;
+          worst = std::max(worst, std::isnan(e) ? INFINITY : e);
+        }
+        check(worst <= ref::kProduct, "an MXFP8 row of " + std::to_string(K) + (n ? ", large term last" : ", large term first") +
+                                          (each ? ", a row a pass: " : ", five rows a pass: ") + sci(worst) + ", bound " + sci(ref::kProduct));
+      }
+    }
+  }
+}
+
 // The n-gram table's rows as a stage loads them: every code under every row scale at both ends of the global scales it
 // takes; one float further is refused, and so is the subnormal 2^-127.
 void loaded_table(Queue& q) {
@@ -670,6 +702,7 @@ int main(int argc, char** argv) {
       rounding(q);
       scales(q);
       loaded_mxfp8(q);
+      long_mxfp8_rows(q);
       loaded_table(q);
       small(q, argv[1]);
       if (argc > 2) real(q, argv[1], argv[2]);

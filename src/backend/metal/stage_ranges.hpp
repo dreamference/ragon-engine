@@ -54,12 +54,15 @@ inline constexpr uint64_t kStageAlign = 4;
 // checkpoint has 3.3e-5.
 inline constexpr float kTableScaleMin = 0x1p-100f, kTableScaleMax = 0x1p100f;
 // MXFP8's scale bytes, 2^(byte - 127): 2^-80 to 2^40; the checkpoint has 59 to 120. It holds for activations whose
-// blocks of 32 have a largest value of 0 or 2^-20 to 2^64 (layer 0: 2^-10 to 2^4), in rows of up to 2^15. Weights are
-// multiples of 2^-9 and the activations of such a block of 2^-37, so every sum, a lane's or a row's, is 0 or at least
-// 2^(-9 - 80 - 37) = 2^-126, and at most 2^15 * 448 * 2^40 * 2^64 < 2^128. In a block of smaller activations each
+// blocks of 32 have a largest value of 0 or 2^-20 to 2^64 (layer 0: 2^-10 to 2^4), in rows of up to kMxfp8Width.
+// Weights are multiples of 2^-9 and the activations of such a block of 2^-37, so every sum, a lane's or a row's, is 0 or
+// at least 2^(-9 - 80 - 37) = 2^-126, and at most 2^13 * 448 * 2^40 * 2^64 < 2^128. In a block of smaller activations each
 // addition can lose what is below 2^-126, no more.
 inline constexpr uint8_t kMxfp8ScaleMin = 47, kMxfp8ScaleMax = 167;
-inline constexpr uint64_t kMxfp8Width = uint64_t{1} << 15;
+// MXFP8's longest row; the checkpoint has 6144. Each of 32 lanes adds up one block in 32, and an addition can be off by
+// 2^-24 of the sum so far: 8 of them by 4.8e-7 of the sum of |w x|, inside the 1e-6 a product may be off. Rows of 32768
+// make it 32 additions, and 1.8e-6 was seen.
+inline constexpr uint64_t kMxfp8Width = 8192;
 
 // Groups `tensors` into buffers of at most `max_buffer` bytes (the device's maxBufferLength; 38.88 GiB on a 64 GB
 // Mac). A tensor off the 4-byte boundary is copied, and then no run is made for it: it is charged once. Throws
