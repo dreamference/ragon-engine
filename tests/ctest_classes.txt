@@ -27,6 +27,7 @@ host drafter_routes
 host fair_gate
 host fanout
 host flash_next
+host flash_next_layers
 host floor
 host fork_bench
 gpu glm53_admission
@@ -89,14 +90,17 @@ host link
 host lora
 gpu lora_kernels
 host mac_stage
+host mac_stage_chain
 host mac_stage_command
 gpu mac_stage_command_built metal
 host mac_stage_load
+host mac_stage_model
 gpu megakernel
 host memory_guard
 gpu memset_order
 host metal_compare metal
 gpu metal_flash_next metal
+gpu metal_flash_next_layers metal
 host metal_gpu_support metal
 gpu metal_kernels metal
 host metal_plan metal
