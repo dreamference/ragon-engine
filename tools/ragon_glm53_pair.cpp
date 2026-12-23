@@ -74,6 +74,7 @@
 #include "advisor/pair.hpp"
 #include "advisor/pair_run.hpp"
 #include "advisor/reuse.hpp"
+#include "advisor/stage_start.hpp"
 #include "link/link.hpp"
 #include "link/secure.hpp"
 #include "tokenizer/chat_template.hpp"
@@ -556,17 +557,13 @@ int main(int argc, char** argv) {
         return 5;
       }
     }
-    const int max_context = a.count("--max-context") ? std::stoi(a.at("--max-context")) : 65536;
-    // The shared split budgets one full-context conversation on every box. The original
-    // pair plans its receiving stage for sessions_for() of them. Admission uses this same count.
-    const int draft = a.count("--draft") ? std::stoi(a.at("--draft")) : 0;
-    const int sessions = stage == 0 || a.count("--stage-cuts")
-                             ? 1
-                             : int(StageServer::sessions_for(draft > 0, reuse_bytes(a) > 0));
-    const ragon::Glm53WeightFormat weights = weight_format(a);
-    size_t planned = Glm53StageModel::plan_bytes(a.at("--ckpt"), first, last, max_chunk, max_context, sessions, weights,
-                                                 stage, checkpoint.shards, draft);
-    if (const size_t reuse = reuse_bytes(a)) planned = ragon::advisor::plan_with_reuse(planned, reuse);
+    ragon::advisor::StageStart start{.dir = a.at("--ckpt"), .stage = stage, .first = first, .last = last,
+                                     .max_chunk = max_chunk, .weights = weight_format(a), .shards = checkpoint.shards,
+                                     .draft = a.count("--draft") ? std::stoi(a.at("--draft")) : 0,
+                                     .reuse_bytes = reuse_bytes(a), .split = a.count("--stage-cuts") != 0};
+    if (a.count("--max-context")) start.max_context = std::stoi(a.at("--max-context"));
+    const int sessions = start.sessions();
+    const size_t planned = start.plan();
     const auto memory = ragon::advisor::stage_memory_policy();
     const std::string why = memory.refuse_stage_load(planned);
     if (!why.empty()) {
@@ -574,11 +571,12 @@ int main(int argc, char** argv) {
       return ragon::advisor::kLowMemoryExit;
     }
     std::fprintf(stderr, "stage %d: plans %.2f GiB (%d conversations, %s weights)\n", stage,
-                 planned / double(1 << 30), sessions, ragon::glm53_weight_format_name(weights));
+                 planned / double(1 << 30), sessions, ragon::glm53_weight_format_name(start.weights));
     if (a.count("--preflight-only")) return 0;
     const ragon::advisor::MemoryWatchdog guard(memory);  // from before the first weight load to the end of the run
     const auto t0 = std::chrono::steady_clock::now();
-    Glm53StageModel st(a.at("--ckpt"), first, last, max_chunk, max_context, weights, stage, checkpoint.shards, draft);
+    Glm53StageModel st(start.dir, first, last, max_chunk, start.max_context, start.weights, stage, start.shards,
+                       start.draft, start.reuse_bytes > 0);
     std::fprintf(stderr, "stage %d: layers %d-%d of %d%s%s loaded in %.1f s, %.2f GB per conversation\n", stage, first,
                  last, st.layers(), st.has_embed() ? ", embedding" : "", st.has_head() ? ", head" : "",
                  std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
