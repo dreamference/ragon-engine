@@ -1409,6 +1409,200 @@ int main() {
     EXPECT(h.reasoning && h.prompt_text.find("Reasoning effort is set to xhigh") != std::string::npos);
   }
   {
+    // Which requests have a stray `</think>`: a chat with thinking off, whichever field switched it off.
+    const auto off = [](const char* fields, bool chat = true) {
+      const char* input = chat ? R"({"messages":[{"role":"user","content":"hi"}])" : R"({"prompt":"hi")";
+      return ragon::serve::parse_request(json::parse(std::string(input) + fields + "}"), chat).thinking_off;
+    };
+    EXPECT(off(R"(,"chat_template_kwargs":{"enable_thinking":false})"));
+    EXPECT(off(R"(,"enable_thinking":false)"));
+    EXPECT(off(R"(,"reasoning_effort":"none")"));
+    EXPECT(ragon::serve::parse_responses_request(json::parse(R"({"input":"hi","reasoning":{"effort":"none"}})")).thinking_off);
+    EXPECT(!off(""));
+    EXPECT(!off(R"(,"enable_thinking":true)"));
+    EXPECT(!off("", false));  // raw text: the caller's own format
+    EXPECT(!ragon::serve::parse_request(json::parse(R"({"messages":[{"role":"user","content":"hi"},
+        {"role":"assistant","content":"so"}],"continue_final_message":true,"enable_thinking":false})"), true).thinking_off);
+
+    // What a response delivers of an answer given as its tokens' texts, with the guard and, as a server without it does,
+    // without. "@" is the tag's own token; "</think>" is the tag spelled by other tokens.
+    using ragon::serve::StrayThinkEnd;
+    const json bash = json::parse(R"([{"type":"function","function":{"name":"bash","parameters":{"type":"object",
+        "properties":{"command":{"type":"string"}}}}}])");
+    const auto delivered = [&](const std::vector<std::string>& tokens, bool guard, bool stream_calls, int room = 1 << 20) {
+      StrayThinkEnd stray(guard ? 1 : -1);
+      OutputParser parser(false, bash, stream_calls);
+      json out = {{"content", ""}, {"calls", json::array()}, {"ended", false}};
+      const auto add = [&](const OutputParser::Delta& d) {
+        out["content"] = out["content"].get<std::string>() + d.content;
+        for (const auto& c : d.tool_calls) out["calls"].push_back({c.name, c.arguments});
+        for (const auto& c : d.call_pieces) {
+          if (size_t(c.index) == out["calls"].size()) out["calls"].push_back({c.name, ""});
+          json& arguments = out["calls"][c.index][1];
+          arguments = arguments.get<std::string>() + c.arguments;
+        }
+      };
+      std::string bytes;
+      for (const std::string& token : tokens) {
+        // As StreamDecoder does: a token that ends inside a character adds the whole ones, the next one the rest.
+        bytes += token;
+        size_t whole = bytes.size();
+        while (whole > 0 && (bytes[whole - 1] & 0xC0) == 0x80) --whole;
+        const unsigned char lead = whole > 0 ? bytes[whole - 1] : 0;
+        const size_t need = lead < 0xC0 ? 0 : lead < 0xE0 ? 2 : lead < 0xF0 ? 3 : 4;
+        whole = bytes.size() - whole + 1 < need ? whole - 1 : bytes.size();
+        const std::string t = bytes.substr(0, whole);
+        bytes.erase(0, whole);
+        for (const auto& next : stray.push({t == "@" ? 1 : 0, t == "@" ? "</think>" : t, {}}, room)) {
+          add(parser.push(next.text));
+          --room;
+        }
+        if (stray.ended()) break;
+      }
+      out["ended"] = stray.held() > 0;  // at the end of the turn too
+      add(parser.finish());
+      return out;
+    };
+    // The ways a text can fall into tokens: a character each, one cut anywhere, and the calls' markers as tokens.
+    const auto ways = [](const std::string& text) {
+      const auto split = [](const std::vector<std::string>& in, const std::string& mark) {
+        std::vector<std::string> out;
+        for (const std::string& s : in) {
+          size_t from = 0;
+          for (size_t at; (at = s.find(mark, from)) != std::string::npos; from = at + mark.size()) {
+            if (at > from) out.push_back(s.substr(from, at - from));
+            out.push_back(mark);
+          }
+          if (from < s.size()) out.push_back(s.substr(from));
+        }
+        return out;
+      };
+      std::vector<std::vector<std::string>> out{split(split(split({text}, "@"), "<tool_call>"), "</tool_call>"), {}};
+      for (const char c : text) out[1].push_back(std::string(1, c));
+      for (size_t at = 1; at < text.size(); ++at) out.push_back(split({text.substr(0, at), text.substr(at)}, "@"));
+      return out;
+    };
+    // A plain answer: `want` is its content, "|END" after it where the tag ended it.
+    const auto plain = [&](const std::string& text, const std::string& want) {
+      for (const auto& way : ways(text))
+        for (const bool stream_calls : {false, true}) {
+          const json got = delivered(way, true, stream_calls);
+          if (got["content"].get<std::string>() + (got["ended"] ? "|END" : "") == want && got["calls"].empty()) continue;
+          std::printf("  delivers %s\n", got.dump().c_str());
+          return false;
+        }
+      return true;
+    };
+    // An answer with a tool marker: content, arguments and calls are those of a server without the guard.
+    const auto untouched = [&](const std::string& text) {
+      for (const auto& way : ways(text))
+        for (const bool stream_calls : {false, true}) {
+          const json got = delivered(way, true, stream_calls), want = delivered(way, false, stream_calls);
+          if (got == want) continue;
+          std::printf("  delivers %s\n  not      %s\n", got.dump().c_str(), want.dump().c_str());
+          return false;
+        }
+      return true;
+    };
+    EXPECT(plain("4558\n@\n\n4558", "4558\n|END"));
+    EXPECT(plain("a@b\n@", "a</think>b\n|END"));  // in the middle of a line
+    for (const std::string blank : {" ", "   ", "\r", "\f"})  // an indented tag, or one after any other character
+      EXPECT(plain("4558\n" + blank + "@\n@", "4558\n" + blank + "</think>\n|END"));
+    EXPECT(delivered({"4558\n", "</think>", "\n"}, true, false)["content"] == "4558\n</think>\n");  // spelled out
+    EXPECT(delivered({"4558\n", "", "@", "\n", "@"}, true, false)["content"] == "4558\n</think>\n");  // "": half a character
+    // Before any visible text a tag is text; the next one at a line's start after some ends the answer.
+    EXPECT(plain("@\n\n4558\n@", "</think>\n\n4558\n|END"));
+    EXPECT(plain("@4558\n@", "</think>4558\n|END"));
+    EXPECT(plain("\n  @\n@\n2436\n@", "\n  </think>\n</think>\n2436\n|END"));
+    EXPECT(plain("\r\f\v\n@\n@", "\r\f\v\n</think>\n</think>"));
+    // Prose that is close to code: the rule still holds.
+    for (const std::string line : {"   three spaces", "a\tb", "a    b", "~~ about ~~", "~ ~ ~", "~~\n~", "a\n  \n ", "<tool", "<function", "\"a\" 'b' \\ * # > -"})
+      EXPECT(plain(line + "\n@\nb", line + "\n|END"));
+    // From the first sign of code on every tag is text: fences, spans, indented code, closed or not.
+    for (const std::string code : {"`", "a `b` c", "\\`", "```\nx\n```\nDone.", "~~~", "a ~~~ b", "~~~~\nx\n~~~~", "    x", "  \n    x", "\tx", "   \tx", "\t", "    "}) {
+      EXPECT(plain(code + "\n@\n\nb\n@", code + "\n</think>\n\nb\n</think>"));
+      EXPECT(plain("@\nSo:\n" + code + "\n@", "</think>\nSo:\n" + code + "\n</think>"));
+    }
+    // Code that Markdown shows and a reader of single lines does not see: a fence in a list, a code span after a link
+    // title with a backtick, code by four spaces, code by a tab, a tab in a fence.
+    const std::string item = " item\n  ```\n  ";
+    EXPECT(plain("- First" + item + "example\n- Second" + item + "@\n  ```\nDone.", "- First" + item + "example\n- Second" + item + "</think>\n  ```\nDone."));
+    EXPECT(plain("[manual](doc \"type a ` here\") then `prefix\n@\nsuffix` stays.", "[manual](doc \"type a ` here\") then `prefix\n</think>\nsuffix` stays."));
+    EXPECT(plain("Example:\n\n    @\n    more\n\nDone.\n@", "Example:\n\n    </think>\n    more\n\nDone.\n</think>"));
+    EXPECT(plain("Example:\n\n\t@\n\tmore\n\nDone.\n@", "Example:\n\n\t</think>\n\tmore\n\nDone.\n</think>"));
+    EXPECT(plain(" ```text\n\t```\n@\n ```\nDone.", " ```text\n\t```\n</think>\n ```\nDone."));
+
+    // From the first tool marker on the guard does nothing, whatever the marker turns out to be.
+    const std::string open = "<tool_call>\n<function=bash>\n<parameter=command>\n";
+    const std::string close = "\n</parameter>\n</function>\n</tool_call>";
+    const std::string quoted = open + "echo '</tool_call>\n@'" + close;
+    const std::string placeholder = "<tool_call>\n<function=function_name>\n</function>\n</tool_call>\n2436\n@\n2436";
+    for (const std::string& text : std::vector<std::string>{
+             open + "grep '\n@' ```\n" + close + "\n@\nb\n@", quoted, quoted + "\n@\n2436", placeholder, "Write " + placeholder,
+             "<function=function_name>\n2436\n@\n2436", "It writes <tool_call> first.\n4558\n@", "<tool_call>\n@\n@",
+             "<tool_call>\n<parameter=bash>\n@", open + "x\n@", open + "echo '</function>\n</tool_call>\n@",
+             "@```\n" + open + "x" + close, "@\n```\n" + open + "x" + close, "@\n\n" + open + "x" + close + "\n@",
+             "Now:\n" + open + "a" + close + "\n@\n" + open + "b" + close, "```\n" + open + "x\n```\nSo.\n@"})
+      EXPECT(untouched(text));
+    const auto whole = [&](const std::string& text, bool stream_calls) { return delivered(ways(text)[0], true, stream_calls); };
+    EXPECT(whole(quoted, true)["calls"] == json::parse(R"([["bash","{\"command\":\"echo '</tool_call>\\n</think>'\"}"]])"));
+    EXPECT(whole(quoted, true)["content"] == "");
+    for (const bool stream_calls : {false, true}) {
+      const json got = whole(placeholder, stream_calls);
+      EXPECT(got["calls"].empty() && got["content"] == placeholder.substr(0, placeholder.find('@')) + "</think>\n2436");
+    }
+    // A tag right before a fence: the fence does not open its line, so the block after it is a call.
+    const std::string f = "<tool_call>\n<function=f>\n</function>\n</tool_call>";
+    for (const auto& way : ways("@```\n" + f))
+      for (const bool stream_calls : {false, true}) {
+        const json got = delivered(way, true, stream_calls);
+        EXPECT(got["calls"] == json::parse(R"([["f","{}"]])") && got == delivered(way, false, stream_calls));
+      }
+    // A tag that would end the answer waits for what follows its whitespace. A call: all of it is delivered, and the
+    // guard is off from there on. Anything else, or nothing more: the answer ends at the tag.
+    const std::string call = open + "x" + close;
+    for (const std::string& text : std::vector<std::string>{
+             "2436\n@\n\n" + call, "2436\n@" + call + "\n@\n2436\n@", "2436\n@ \r\f\v\t\n    " + call + "@",
+             "2436\n@\n" + f, "2436\n@\n<function=f>\n@", "2436\n@<tool_call> is text.\n@"})
+      EXPECT(untouched(text));
+    EXPECT(whole("2436\n@\n\n" + call, true)["calls"] == json::parse(R"([["bash","{\"command\":\"x\"}"]])"));
+    for (const std::string& after : std::vector<std::string>{
+             "", "\n\n", " ", "\n<", "\n<tool_cal", "<function", "\n<b>", "\n@", "\n@\n" + call, "`" + call,
+             "\n2436\n" + call, "\u00e9" + call})
+      EXPECT(plain("2436\n@" + after, "2436\n|END"));
+    // Whitespace is Unicode's, before the tag and after it. The wait ends with the 16th token held that shows nothing.
+    for (const std::string blank : {" ", "\f", "\u0085", "\u00a0", "\u1680", "\u2000", "\u200a", "\u2028", "\u2029", "\u202f",
+                                    "\u205f", "\u3000"}) {
+      EXPECT(untouched("2436\n@\n" + blank + call) && untouched(blank + "\n@\n2436"));
+      EXPECT(plain("2436\n@" + blank + "2436\n" + call, "2436\n|END"));
+    }
+    for (const std::string mark : {"\u200b", "\ufeff", "\u2010"})  // these are no whitespace
+      EXPECT(plain("2436\n@" + mark + call, "2436\n|END") && plain(mark + "\n@\n2436", mark + "\n|END"));
+    for (const int blanks : {14, 15, 16}) {
+      std::vector<std::string> way{"2436\n", "@"};
+      way.insert(way.end(), blanks, "\n");
+      way.insert(way.end(), {"<tool", "_call>"});
+      EXPECT(delivered(way, true, false)["ended"] == (blanks > 14));
+    }
+    // Half a character after the tag is no call; `room` counts the tokens that may still be sent, the tag included.
+    EXPECT(delivered({"2436\n", "@", "", "\u00e9", call}, true, false) == delivered({"2436\n", "@", "2"}, true, false));
+    for (const int limit : {2, 3, 4})
+      EXPECT(delivered({"2436\n", "@", "\n", "<tool", "_call>"}, true, false, limit)["ended"]);
+    EXPECT(!delivered({"2436\n", "@", "\n", "<tool", "_call>"}, true, false, 5)["ended"]);
+    {
+      StrayThinkEnd stray(1);
+      stray.push({0, "2436\n", {}}, 9);
+      EXPECT(stray.push({1, "</think>", {{7, -0.5f}}}, 8).empty() && stray.held() == 1 && !stray.ended());
+      const auto sent = stray.push({3, "<tool_call>", {{8, -1.5f}}}, 8);
+      EXPECT(sent.size() == 2 && sent[0].id == 1 && sent[0].top.at(0).token == 7 && sent[1].id == 3 && sent[1].top.at(0).token == 8);
+      EXPECT(stray.held() == 0 && !stray.ended());
+    }
+    // A tokenizer without the tag has nothing to end the answer with.
+    StrayThinkEnd none(-1);
+    none.push({0, "4558\n", {}}, 9);
+    EXPECT(none.push({-1, "x", {}}, 8).size() == 1);
+  }
+  {
     // reports/api-compat-checklist.md gap 2: an image part is rendered as the placeholder `[image]` (no
     // vision encoder yet) instead of a 400, which ends the turn in Codex; the text parts stay as they are.
     // On chat completions (Cline's `image_url` part) ...

@@ -476,8 +476,10 @@ struct Running {
   std::vector<float> logits;  // the prefill's logits (the first token), then a plain step's
   std::vector<float> rows;    // the verify's rows, when the request asked for logprobs
   std::vector<int> pending;   // chosen tokens not yet emitted
-  std::optional<StreamDecoder> dec;
+  std::optional<StreamDecoder> dec;    // of the tokens sent
   std::optional<StopScanner> stops;
+  std::optional<StrayThinkEnd> stray;  // with thinking off
+  std::optional<StreamDecoder> ahead;  // for `stray`: of the tokens it holds too
   std::optional<RepetitionDetector> repeat;  // the request's repetition stop rule, when on (API §9)
   std::string finish = "length";
   int produced = 0, passes = 0, reasoning = 0;
@@ -1396,7 +1398,8 @@ class Scheduler {
       const Job& j = o->job;
       const int prompt = static_cast<int>(j.prompt.size()), ctx_left = eng.max_context() - prompt;
       const int limit = !o->prefilling ? o->limit : j.req.max_tokens > 0 ? std::min(j.req.max_tokens, ctx_left) : ctx_left;
-      const int end = prompt + o->produced + kv_reserve_tokens(limit, o->produced, eng.draft_block());
+      const int decoded = o->produced + (o->stray ? o->stray->held() : 0);
+      const int end = prompt + decoded + kv_reserve_tokens(limit, decoded, eng.draft_block());
       pages += eng.kv_grow_need(j.session, std::min(end, eng.max_context()));
     }
     return pages;
@@ -1739,6 +1742,10 @@ class Scheduler {
     r.stops.emplace(j.req.stop);
     if (j.req.repetition.on()) r.repeat.emplace(j.req.repetition);
     r.in_think = j.req.reasoning;  // the prompt ends inside <think>
+    if (j.req.thinking_off && !j.req.ignore_eos) {
+      r.stray.emplace(ctx_.think_end);
+      r.ahead.emplace(*ctx_.tok);
+    }
     r.logits = eng.logits();
     // Structured output: the request's matcher from here to its end, armed after `</think>` when it thinks.
     // The stop ban (ignore_eos) and the thinking budget hold from the first token, thinking included.
@@ -1766,50 +1773,68 @@ class Scheduler {
         r.finish = "cancelled";
         return true;
       }
-      if (t == eos || t == ctx_.im_end) {
+      bool stop = t == eos || t == ctx_.im_end;
+      if (!stop) {
+        AnswerToken token{t, r.stray ? r.ahead->push(t) : "", {}};
+        if (job.req.logprobs) {
+          const float* row = r.rows.empty() ? r.logits.data() : r.rows.data() + j * vocab;
+          token.top = top_logprobs(std::span<const float>(row, vocab), t, job.req.top_logprobs);
+        }
+        if (!r.stray) {
+          if (send(r, token)) return true;
+          continue;
+        }
+        for (const AnswerToken& next : r.stray->push(std::move(token), r.limit - r.produced))
+          if (send(r, next)) return true;
+        stop = r.stray->ended();
+      }
+      if (stop) {
         r.finish = "stop";
         r.ended_by_eos = true;
         return true;
       }
-      ++r.produced;
-      if (job.req.logprobs) {
-        const float* row = r.rows.empty() ? r.logits.data() : r.rows.data() + j * vocab;
-        job.sink.logprobs(top_logprobs(std::span<const float>(row, vocab), t, job.req.top_logprobs));
-      }
-      if (r.in_think) {
-        ++r.reasoning;
-        if (t == ctx_.think_end) {
-          r.in_think = false;
-          r.newlines_after_think = 2;
-        }
-      } else if (r.newlines_after_think > 0) {
-        if (t == ctx_.blank_line && r.newlines_after_think == 2) {
-          ++r.reasoning;
-          r.newlines_after_think = 0;
-        } else if (t == ctx_.newline) {
-          ++r.reasoning;
-          --r.newlines_after_think;
-        } else {
-          r.newlines_after_think = 0;
-        }
-      }
-      const std::string ready = r.stops->push(r.dec->push(t));
-      if (!ready.empty()) job.sink.text(ready);
-      if (r.stops->stopped()) {
-        r.finish = "stop";
-        return true;
-      }
-      // The repetition stop rule (API §9): on the produced tokens, reasoning included; the token that completes the
-      // loop has been sent, nothing after it is.
-      if (r.repeat && r.repeat->push(t)) {
-        r.finish = "repetition";
-        std::lock_guard<std::mutex> m(ctx_.metrics.mu);
-        ctx_.metrics.repetition_stops += 1;
-        return true;
-      }
-      if (r.produced >= r.limit) return true;
     }
     return false;
+  }
+
+  // One token of the answer to the client. Returns true when it is the last one.
+  bool send(Running& r, const AnswerToken& token) {
+    Job& job = r.job;
+    const int t = token.id;
+    ++r.produced;
+    if (job.req.logprobs) job.sink.logprobs(token.top);
+    if (r.in_think) {
+      ++r.reasoning;
+      if (t == ctx_.think_end) {
+        r.in_think = false;
+        r.newlines_after_think = 2;
+      }
+    } else if (r.newlines_after_think > 0) {
+      if (t == ctx_.blank_line && r.newlines_after_think == 2) {
+        ++r.reasoning;
+        r.newlines_after_think = 0;
+      } else if (t == ctx_.newline) {
+        ++r.reasoning;
+        --r.newlines_after_think;
+      } else {
+        r.newlines_after_think = 0;
+      }
+    }
+    const std::string ready = r.stops->push(r.dec->push(t));
+    if (!ready.empty()) job.sink.text(ready);
+    if (r.stops->stopped()) {
+      r.finish = "stop";
+      return true;
+    }
+    // The repetition stop rule (API §9): on the produced tokens, reasoning included; the token that completes the
+    // loop has been sent, nothing after it is.
+    if (r.repeat && r.repeat->push(t)) {
+      r.finish = "repetition";
+      std::lock_guard<std::mutex> m(ctx_.metrics.mu);
+      ctx_.metrics.repetition_stops += 1;
+      return true;
+    }
+    return r.produced >= r.limit;
   }
 
   // The request's end: what the decoder and the stop scanner still hold, the counters, the log line, done.
