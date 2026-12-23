@@ -91,6 +91,7 @@ bool same(const char* what, const Answer& a, const Answer& ref) {
          std::memcmp(&a.picks[i].gap, &ref.picks[i].gap, 4) == 0;
   std::printf("%s: %zu tokens, %u steps, %u drafted, %u kept: %s\n", what, a.tokens.size(), a.steps, a.drafted,
               a.accepted, ok ? "ok" : "DIFFERS");
+  if (a.end == Answer::End::kFailed) std::printf("    failed: %s\n", a.why.c_str());
   return ok;
 }
 

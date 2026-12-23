@@ -5,10 +5,12 @@ kernels are built for this model's shapes: hidden 4096, 288 experts of width 204
 (ref_real.py's references, ragon-glm53-stage-check on a GPU) and the two-stage tools run before the real weights
 are on a box.
 
-Usage: synth_ckpt.py TEMPLATE_CONFIG OUT_DIR [--mtp]
+Usage: synth_ckpt.py TEMPLATE_CONFIG OUT_DIR [--mtp] [--small]
   TEMPLATE_CONFIG: the published config.json (its text_config is kept and the sizes below replace its own).
   --mtp: also the draft layer (layer 5, as layer 45 is the real one's: DSA + MoE with BF16 experts, eh_proj, the
   norms), in a third shard written tensor by tensor (its experts are 14.5 GB of BF16), for --draft.
+  --small: one layer (KDA + MoE), and every expert of a layer the first one's bytes: 0.8 GB on disk with --mtp, what a
+  CTest can write for itself. The draft layer needs that MoE before it: it takes its experts' input scales.
 """
 from __future__ import annotations
 
@@ -32,7 +34,7 @@ FP4_RMS = 2.9  # root mean square of the 16 E2M1 values, which uniform random by
 TYPES = ["linear_attention"] * 3 + ["deepseek_sparse_attention", "linear_attention"]
 
 
-def build(c, rng):
+def build(c, rng, one_expert=False):
     D, H, KD = c["hidden_size"], c["linear_num_heads"], c["linear_head_dim"]
     AH, dn, Rq, R = c["num_attention_heads"], c["qk_nope_head_dim"], c["q_lora_rank"], c["kv_lora_rank"]
     IH, ID, KP = c["index_n_heads"], c["index_head_dim"], c["index_kpool"]
@@ -94,10 +96,13 @@ def build(c, rng):
             nv(m + "down_proj", D, Id)
         else:
             t[m + "gate.weight"], t[m + "gate.e_score_correction_bias"] = bf(r(E, D)), r(E, sc=0.01)
-            for e in range(E):
+            for e in range(1 if one_expert else E):
                 for n in ("gate", "up"):
                     nv(m + f"experts.{e}.{n}_proj", I, D)
                 nv(m + f"experts.{e}.down_proj", D, I)
+            if one_expert:
+                first = {k: v for k, v in t.items() if k.startswith(m + "experts.0.")}
+                t.update({k.replace("experts.0.", f"experts.{e}."): v for e in range(1, E) for k, v in first.items()})
             for n, s in (("gate", (I, D)), ("up", (I, D)), ("down", (D, I))):
                 t[m + f"shared_experts.{n}_proj.weight"] = bf(r(*s))
     return t
@@ -112,24 +117,29 @@ def write(d, tensors, config):
         shards[i % 2][k] = v
     for s, ts in enumerate(shards):
         name = f"model-{s + 1:05d}-of-00002.safetensors"
-        hdr, off = {}, 0
+        hdr, off, at = {}, 0, {}
         for k, v in ts.items():
+            where[k] = name
+            if id(v) in at:  # one array under many names: its bytes once
+                hdr[k] = hdr[at[id(v)]]
+                continue
+            at[id(v)] = k
             dt = "F8_E4M3" if k.endswith(".weight_scale") else code[v.dtype]
             hdr[k] = dict(dtype=dt, shape=list(v.shape), data_offsets=[off, off + v.nbytes])
             off += v.nbytes
-            where[k] = name
         h = json.dumps(hdr).encode()
         with open(os.path.join(d, name), "wb") as f:  # tensor by tensor: no second copy of 9 GB in memory
             f.write(struct.pack("<Q", len(h)) + h)
-            for v in ts.values():
+            for v in {id(v): v for v in ts.values()}.values():
                 np.ascontiguousarray(v).tofile(f)
     json.dump(dict(metadata={}, weight_map=where), open(os.path.join(d, "model.safetensors.index.json"), "w"))
     json.dump(config, open(os.path.join(d, "config.json"), "w"), indent=1)
 
 
-def write_mtp(d, c, rng):
+def write_mtp(d, c, rng, one_expert=False):
     """Layer N, the draft layer, as a third shard listed in the index. Its experts are drawn and written one tensor
-    at a time: holding 864 BF16 projections of 2048 x 4096 would need 14.5 GB more memory."""
+    at a time: holding 864 BF16 projections of 2048 x 4096 would need 14.5 GB more memory. With `one_expert` every
+    expert's entries name the first one's bytes."""
     D, E, I = c["hidden_size"], c["n_routed_experts"], c["moe_intermediate_size"]
     N = c["num_hidden_layers"]
     p, bf = f"{P}layers.{N}.", g53bin.bf16_bits
@@ -151,15 +161,18 @@ def write_mtp(d, c, rng):
         hdr[k] = dict(dtype="BF16" if v.dtype == np.uint16 else "F32", shape=list(v.shape),
                       data_offsets=[off, off + v.nbytes])
         off += v.nbytes
-    for k, s in big:
+    drawn = big[:3] if one_expert else big
+    for k, s in drawn:
         hdr[k] = dict(dtype="BF16", shape=list(s), data_offsets=[off, off + 2 * s[0] * s[1]])
         off += 2 * s[0] * s[1]
+    for i, (k, _) in enumerate(big[len(drawn):]):
+        hdr[k] = hdr[big[i % 3][0]]
     h = json.dumps(hdr).encode()
     with open(os.path.join(d, name), "wb") as f:
         f.write(struct.pack("<Q", len(h)) + h)
         for v in small.values():
             np.ascontiguousarray(v).tofile(f)
-        for _, s in big:
+        for _, s in drawn:
             bf(rng.standard_normal(s, dtype=np.float32) / np.float32(np.sqrt(s[1]))).tofile(f)
     ix = os.path.join(d, "model.safetensors.index.json")
     index = json.load(open(ix))
@@ -168,20 +181,22 @@ def write_mtp(d, c, rng):
 
 
 def main() -> int:
-    mtp = "--mtp" in sys.argv[3:]
-    if len(sys.argv) != 3 + mtp:
+    mtp, small = "--mtp" in sys.argv[3:], "--small" in sys.argv[3:]
+    if len(sys.argv) != 3 + mtp + small:
         print(__doc__)
         return 2
     config = json.load(open(sys.argv[1]))
     c = config["text_config"]
     c.update(SIZES)
+    if small:
+        c.update(num_hidden_layers=1, first_k_dense_replace=0)
     n = c["num_hidden_layers"]
     c["layer_types"] = TYPES[:n]
     c["mlp_layer_types"] = ["dense" if L < c["first_k_dense_replace"] else "sparse" for L in range(n)]
     c["indexer_types"] = ["full"] * n
-    write(sys.argv[2], build(c, np.random.default_rng(2026121808)), config)
+    write(sys.argv[2], build(c, np.random.default_rng(2026121808), one_expert=small), config)
     if mtp:
-        write_mtp(sys.argv[2], c, np.random.default_rng(2026122045))
+        write_mtp(sys.argv[2], c, np.random.default_rng(2026122045), one_expert=small)
     return 0
 
 

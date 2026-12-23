@@ -658,6 +658,18 @@ if(TARGET ragon_pair)
   add_executable(ragon-glm53-draft-check tests/glm53_draft_check.cu src/advisor/glm53_stage.cu)
   target_include_directories(ragon-glm53-draft-check PRIVATE src)
   target_link_libraries(ragon-glm53-draft-check PRIVATE ragon_pair ragon_core)
+  # Its CTests write one layer and the draft layer in the real shapes (0.8 GB). `path` fails a stage that is told to use
+  # the 2-bit head and runs the whole one, which no answer shows.
+  set(glm53_drafts ${CMAKE_CURRENT_BINARY_DIR}/glm53_draft_ckpt)
+  add_test(NAME glm53_draft_ckpt COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53/synth_ckpt.py
+           ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53/config.json ${glm53_drafts} --mtp --small)
+  set_tests_properties(glm53_draft_ckpt PROPERTIES FIXTURES_SETUP glm53_draft_ckpt)
+  foreach(form bf16 w8)
+    set(check ragon-glm53-draft-check ${glm53_drafts} 0 5,17,200,311,42,7,999,3,64,128 24 ${form})
+    add_test(NAME glm53_draft_check_${form} COMMAND ${check})
+    add_test(NAME glm53_draft_path_${form} COMMAND ${check} path)
+    set_tests_properties(glm53_draft_check_${form} glm53_draft_path_${form} PROPERTIES FIXTURES_REQUIRED glm53_draft_ckpt)
+  endforeach()
   # The stage's memory plan and admission, weight-free: scratch, an OPEN that fails midway, load slots, logits.
   add_executable(ragon-glm53-admission-tests tests/glm53_admission_tests.cu src/advisor/glm53_stage.cu)
   target_include_directories(ragon-glm53-admission-tests PRIVATE src)
