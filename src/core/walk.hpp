@@ -55,7 +55,7 @@ inline void walk_chain(ChainWalk& w, std::mt19937_64& rng) {
   std::vector<char>& filled = w.filled;
   filled.assign(con ? E + 1 : 0, 0);
   auto fill_row = [&](int e) -> const int32_t* {  // row e's mask, or nullptr when the row is not constrained
-    if (!live || !armed || con->terminated()) return nullptr;
+    if (!live || !armed || con->terminated() || con->allows_all()) return nullptr;
     int32_t* m = w.masks + size_t(e) * w.words;
     con->fill(m);
     filled[e] = 1;
@@ -155,7 +155,7 @@ inline void walk_fixed(FixedWalk& w) {
   int advanced = 0;
   for (int e = 0; e <= E; ++e) {
     const int32_t* m = nullptr;
-    if (armed && !con->terminated()) {
+    if (armed && !con->terminated() && !con->allows_all()) {
       int32_t* row = w.masks + size_t(e) * w.words;
       con->fill(row);
       filled[e] = 1;
@@ -168,8 +168,8 @@ inline void walk_fixed(FixedWalk& w) {
       armed = t == w.arm_token;
       continue;
     }
-    if (!m) continue;  // the grammar ended before the step: as the chain walk, nothing to mask
-    if (!mask_allows(m, t)) {
+    if (con->terminated()) continue;  // the grammar ended before the step: as the chain walk, nothing to mask
+    if (m && !mask_allows(m, t)) {
       w.cut = e;
       break;
     }
@@ -209,7 +209,7 @@ namespace detail {
 inline void tree_visit(TreeMaskWalk& w, std::vector<char>& filled, int u, bool armed) {
   TokenConstraint* con = w.con;
   const int32_t* m = nullptr;
-  if (armed && !con->terminated()) {
+  if (armed && !con->terminated() && !con->allows_all()) {
     int32_t* row = w.masks + size_t(u) * w.words;
     const bool reuse = u <= w.E && w.chain_filled && size_t(u) < w.chain_filled->size() && (*w.chain_filled)[u];
     if (!reuse) con->fill(row);
@@ -223,7 +223,7 @@ inline void tree_visit(TreeMaskWalk& w, std::vector<char>& filled, int u, bool a
       tree_visit(w, filled, c, t == w.arm_token);
       continue;
     }
-    if (!m || !mask_allows(m, t)) {  // after the grammar's end, or a token the grammar refuses here
+    if (con->terminated() || (m && !mask_allows(m, t))) {  // after the grammar's end, or a token refused here
       w.dead[c] = 1;
       continue;
     }

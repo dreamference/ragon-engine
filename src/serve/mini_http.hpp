@@ -14,6 +14,10 @@
 // - Headers are written with the first send; a response whose first write carries its EOM gets a Content-Length, any
 //   other is chunked (HTTP/1.1) or close-delimited (HTTP/1.0). Keep-alive connections are reused; idle ones close after
 //   HTTPServerOptions::idleTimeout.
+// - A stop (stop() or a signal of shutdownOn) ends every open response as if its client had gone: onError() on its own
+//   thread. The thread that accepts connections sees a stop within 250 ms and then shuts their sockets, which an open
+//   response checks every 100 ms: about 350 ms at most, and longer only while its onEOM() still works on the request.
+//   start() returns once every handler is done, so the caller may destroy what they use. No handler is made after a stop.
 // - An event base outlives its connection (they are pooled and reused), so a closure the engine thread posts after the
 //   client left runs on a later connection's thread or is dropped; main.cpp's closures do nothing once their exchange's
 //   downstream is null, which it is by then.
@@ -123,6 +127,7 @@ class HTTPHeaders {
   void add(const std::string& name, const std::string& value);
   // The first value of a header, case-insensitively; empty when absent.
   std::string getSingleOrEmpty(const std::string& name) const;
+  size_t getNumberOfValues(const std::string& name) const;  // how many headers have this name, in any case
   const std::vector<std::pair<std::string, std::string>>& all() const { return h_; }
 
  private:
@@ -264,7 +269,8 @@ class HTTPServer {
   // Binds and listens (throws std::runtime_error on failure); port 0 picks a free port (port()).
   void bind(std::vector<IPConfig>& addresses);
   void bind(std::vector<IPConfig>&& addresses) { bind(addresses); }
-  // Accepts until stop() or a signal of options.shutdownOn; each connection on its own thread.
+  // Accepts until stop() or a signal of options.shutdownOn; each connection on its own thread. Then ends the open
+  // responses (above).
   void start();
   void stop();
   uint16_t port() const { return port_; }

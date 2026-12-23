@@ -30,6 +30,7 @@ LINEAR_HEADS, LINEAR_DIM = 48, 128  # the kernel of the DeltaNet gates takes 48 
 # Where the residual stream keeps the symbol to look up, a record's key and value, the answer, the drafter's flag, and
 # the mark of a symbol.
 QUERY, KEY, VALUE, ANSWER, FLAG, WRITTEN = 0, 16, 32, 64, 96, 97
+TRAP = 112  # set by the trap symbol alone (write_target); the last norm makes it about 1e38, so four times it overflows
 MATCH = 128  # the head dimension the lookup compares; past the rotary ones, so position does not matter
 ONE, MINUS_ONE = 0x38, 0xB8  # in FP8 E4M3
 
@@ -169,15 +170,18 @@ def write_blank(directory: Path, max_context: int, vocab: int, eos: int) -> None
     t.write(directory, holes={"model.embed_tokens.weight": [vocab, HIDDEN], "lm_head.weight": [vocab, HIDDEN]})
 
 
-def write_target(directory: Path, max_context: int) -> None:
+def write_target(directory: Path, max_context: int, twins: str = "", trap: str = "") -> None:
+    """`twins`: for each symbol another character with the same weights, so the two always score the same. `trap`: the
+    symbol after which one token that is never written, "!", scores minus infinity."""
     directory.mkdir(parents=True, exist_ok=True)
     write_tokenizer(directory)
     write_config(directory, max_context, VOCAB, EOS, ["linear_attention", "full_attention"])
     t = Tensors()
     answers = [ord(symbol) for symbol in SYMBOLS] + [EOS]
 
+    pairs = [(ord(twin), i) for i, twin in enumerate(twins)]
     embedding = {}
-    for token, i in [*((token, i) for i, token in enumerate(answers[:-1])), (ord("\n"), 0)]:  # "\n" stands for A
+    for token, i in [*((token, i) for i, token in enumerate(answers[:-1])), *pairs, (ord("\n"), 0)]:  # "\n" stands for A
         embedding[token * HIDDEN + QUERY + i] = embedding[token * HIDDEN + WRITTEN] = 1.0
     for i in range(len(RECORDS)):
         key, value = divmod(i, len(answers))
@@ -185,9 +189,12 @@ def write_target(directory: Path, max_context: int) -> None:
         embedding[row + KEY + key] = embedding[row + VALUE + value] = 1.0
     # The drafter sees only this row for each position it drafts: all sixteen symbols alike, and its flag.
     embedding.update({DRAFT * HIDDEN + at: 1.0 for at in [*range(ANSWER, ANSWER + 16), FLAG]})
+    if trap:
+        embedding[ord(trap) * HIDDEN + TRAP] = 1.0
     t.bf16("model.embed_tokens.weight", [VOCAB, HIDDEN], embedding)
-    t.bf16("model.norm.weight", [HIDDEN])
-    t.bf16("lm_head.weight", [VOCAB, HIDDEN], {token * HIDDEN + ANSWER + i: 1.0 for i, token in enumerate(answers)})
+    t.bf16("model.norm.weight", [HIDDEN], {TRAP: 1e37} if trap else {})
+    t.bf16("lm_head.weight", [VOCAB, HIDDEN], {token * HIDDEN + ANSWER + i: 1.0 for token, i in [*zip(answers, range(17)), *pairs]}
+           | ({ord("!") * HIDDEN + TRAP: -4.0} if trap else {}))
     for layer in ("model.layers.0.", "model.layers.1."):
         add_block(t, layer)
 
@@ -223,8 +230,8 @@ def write_target(directory: Path, max_context: int) -> None:
     t.write(directory)
 
 
-def write_drafter(directory: Path) -> None:
-    """One layer of zeros: what it proposes is the two guesses in the selector's codebooks."""
+def write_drafter(directory: Path, twins: str = "") -> None:
+    """One layer of zeros: what it proposes is the two guesses in the selector's codebooks. `twins`: see write_target."""
     directory.mkdir(parents=True, exist_ok=True)
     head_dim, heads, rank, groups = 128, 4, 256, HIDDEN // 16
     (directory / "config.json").write_text(json.dumps({
@@ -258,6 +265,7 @@ def write_drafter(directory: Path) -> None:
         before[ord(symbol) * rank + i] = 1.0
         for guess, score in zip(guesses(symbol), (1.0, 0.9)):
             after[ord(guess) * rank + i] = score
+    before.update({ord(twin) * rank + i: 1.0 for i, twin in enumerate(twins)})
     t.bf16("candidate_selector.hidden_projection.weight", [rank, HIDDEN],
            {row * HIDDEN + FLAG: 1.0 for row in range(rank)})
     t.bf16("candidate_selector.predecessor_codebook", [VOCAB, rank], before)
