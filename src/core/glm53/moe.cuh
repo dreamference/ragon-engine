@@ -23,6 +23,7 @@
 #include <cstdint>
 
 #include "backend/device.hpp"
+#include "core/glm53/w8.cuh"
 
 namespace ragon::kernels::glm53 {
 
@@ -42,13 +43,17 @@ struct ExpertSet {
   int width;                     // intermediate size: kExpertWidth or kDenseWidth
 };
 
-struct MoeWeights {
-  ExpertSet experts;              // kExperts routed experts, width kExpertWidth
-  const gpu::bf16* router;        // [288][4096] mlp.gate.weight
-  const float* bias;              // [288] e_score_correction_bias
-  const gpu::bf16* shared_gu;     // [4096][4096]: shared_experts.gate_proj rows, then up_proj rows
-  const gpu::bf16* shared_down;   // [4096][2048]
+// The BF16 matrices as stored: WT is const gpu::bf16* (as the checkpoint has them) or W8 (8 bits, w8.cuh).
+template <typename WT>
+struct MoeWeightsOf {
+  ExpertSet experts;  // kExperts routed experts, width kExpertWidth
+  WT router;          // [288][4096] mlp.gate.weight
+  const float* bias;  // [288] e_score_correction_bias
+  WT shared_gu;       // [4096][4096]: shared_experts.gate_proj rows, then up_proj rows
+  WT shared_down;     // [4096][2048]
 };
+using MoeWeights = MoeWeightsOf<const gpu::bf16*>;
+using MoeWeightsW8 = MoeWeightsOf<W8>;
 
 // The plan of one call (ints): [0] active experts n; [1 + r] the r-th active expert (ascending index);
 // [kPlanOffset + r] its first row in [kPlanRows ...), r = 0..n (the last is the total); [kPlanRows + i] a pair
@@ -94,6 +99,8 @@ void moe_combine(const gpu::bf16* y, const float* w, const gpu::bf16* shared, in
 
 // One MoE layer: x BF16 [M][4096] (the post-norm input) -> out BF16 [M][4096]. 1 <= M <= scratch's max_m.
 void moe_forward(const gpu::bf16* x, int M, const MoeWeights& w, const MoeScratch& scratch, gpu::bf16* out,
+                 gpu::Stream s);
+void moe_forward(const gpu::bf16* x, int M, const MoeWeightsW8& w, const MoeScratch& scratch, gpu::bf16* out,
                  gpu::Stream s);
 // The dense MLP of layers 0-2 (set.width == kDenseWidth, one block): out [M][4096].
 void dense_mlp_forward(const gpu::bf16* x, int M, const ExpertSet& set, const MoeScratch& scratch, gpu::bf16* out,
