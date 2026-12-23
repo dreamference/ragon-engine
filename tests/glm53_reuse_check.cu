@@ -28,8 +28,8 @@ using namespace ragon::advisor;
 
 // Rule of the injected failures: while g_calls >= 0 each wrapped runtime call takes one off, and the one that finds 0
 // reports that the device has no memory. As the runtime's own, a failed call stays the last error until it is read; a
-// failure of cudaGetLastError itself is a launch that failed before it.
-int g_calls = -1, g_failed = 0, g_failed_launches = 0;
+// failure of cudaGetLastError itself is one that no call returned.
+int g_calls = -1, g_failed = 0, g_failed_launches = 0, g_failed_checks = 0;
 bool g_pending = false;
 #ifdef RAGON_FAIL_DEVICE_CALLS
 static bool fails() {
@@ -48,6 +48,7 @@ cudaError_t __real_cudaMemcpyAsync(void*, const void*, size_t, cudaMemcpyKind, c
 cudaError_t __real_cudaMemcpy2DAsync(void*, size_t, const void*, size_t, size_t, size_t, cudaMemcpyKind, cudaStream_t);
 cudaError_t __real_cudaDeviceSynchronize();
 cudaError_t __real_cudaGetLastError();
+cudaError_t __real_cudaLaunchKernelExC(const cudaLaunchConfig_t*, const void*, void**);
 cudaError_t __wrap_cudaMemcpy(void* d, const void* s, size_t n, cudaMemcpyKind k) {
   return fails_and_stays() ? cudaErrorMemoryAllocation : __real_cudaMemcpy(d, s, n, k);
 }
@@ -65,6 +66,11 @@ cudaError_t __wrap_cudaGetLastError() {
   const cudaError_t e = __real_cudaGetLastError();
   if (std::exchange(g_pending, false)) return cudaErrorMemoryAllocation;
   if (!fails()) return e;
+  ++g_failed_checks;
+  return cudaErrorMemoryAllocation;
+}
+cudaError_t __wrap_cudaLaunchKernelExC(const cudaLaunchConfig_t* c, const void* f, void** a) {
+  if (!fails_and_stays()) return __real_cudaLaunchKernelExC(c, f, a);
   ++g_failed_launches;
   return cudaErrorMemoryAllocation;
 }
@@ -237,7 +243,7 @@ void drafted(const std::string& dir, int last, ragon::Glm53WeightFormat format, 
       const auto s = tokens(1024, 31);
       std::string wrong;
       int n = 0;
-      const int launches = g_failed_launches;
+      const int launches = g_failed_launches, checks = g_failed_checks;
       for (;; ++n) {
         const int before = g_failed;
         (store ? st.oom_store : st.oom_restore) = n;
@@ -251,8 +257,9 @@ void drafted(const std::string& dir, int last, ragon::Glm53WeightFormat format, 
         if (next.end == Answer::End::kFailed || next.reused != (store ? 0u : 2560u))
           wrong += " after call " + std::to_string(n) + ": resumed at " + std::to_string(next.reused) + " " + next.why;
       }
-      // A restore's replay launches kernels, whose failures only its last check sees: that one has to be among them.
-      if (!store && g_failed_launches == launches) wrong += " no check of the replay's launches";
+      // A restore's replay launches kernels, and its last check takes what no call returned: both have to fail once.
+      if (!store && g_failed_launches == launches) wrong += " none of the replay's launches";
+      if (!store && g_failed_checks == checks) wrong += " no last check";
       expect(n > 8 && wrong.empty(), std::string(store ? "a store" : "a restore") + " without device memory at each of its " +
                                          std::to_string(n) + " device calls: oom" + (wrong.empty() ? "" : "; WRONG:" + wrong));
     }
