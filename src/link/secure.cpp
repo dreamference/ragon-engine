@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <sstream>
 #include <stdexcept>
 
@@ -229,20 +230,19 @@ bool Tls::pinned(const uint8_t* pub, size_t n) const {
 
 SSL* Tls::handshake(int fd, std::string* why) {
   ERR_clear_error();
-  SSL* ssl = SSL_new(ctx_);
+  std::unique_ptr<SSL, decltype(&SSL_free)> owner(SSL_new(ctx_), SSL_free);
+  SSL* ssl = owner.get();
   if (!ssl || SSL_set_fd(ssl, fd) != 1) {
     *why = "SSL_new: " + tls_error();
-    SSL_free(ssl);
     return nullptr;
   }
   int rc = server_ ? SSL_accept(ssl) : SSL_connect(ssl);
   if (rc != 1) {
     long verify = SSL_get_verify_result(ssl);
     *why = verify == X509_V_ERR_CERT_REJECTED ? "the peer's key is not pinned" : "TLS handshake: " + tls_error();
-    SSL_free(ssl);
     return nullptr;
   }
-  return ssl;
+  return owner.release();
 }
 
 Ed25519Key peer_key(SSL* ssl) {

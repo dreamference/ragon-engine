@@ -69,6 +69,9 @@ struct HostRunner : mac::StageRunner {
     for (uint32_t n = 0; n < m.out; ++n)
       y[n] = float(nvfp4_row(w.host(*m.weights), w.host(*m.scales), m.scale, m.in, n, x.data()));
   }
+  std::unique_ptr<mac::StageLayers> layers(mac::MacStage&, const mac::ModelConfig&) override {
+    throw std::logic_error("this checkpoint does not run");  // mac_stage_model_tests.cpp has one that does
+  }
   Locked locked() override { return {held, 0}; }
 };
 
@@ -151,7 +154,8 @@ void refusals() {
   for (const std::vector<std::string>& args : std::vector<std::vector<std::string>>{
            {}, {"--ckpt", dir}, {"--stage", "0"}, {"--ckpt", dir, "--stage", "3"}, {"--ckpt", dir, "--stage", "-1"},
            {"--ckpt", dir, "--stage", "0x"}, {"--ckpt", dir, "--stage"}, {"--ckpt", dir, "--stage", "0", "--draft", "1"},
-           {"--ckpt", dir, "--stage", "0", "--rows", "1,"}, {"--ckpt", dir, "--stage", "1", "--rows", "1"}}) {
+           {"--ckpt", dir, "--stage", "0", "--rows", "1,"}, {"--ckpt", dir, "--stage", "1", "--rows", "1"},
+           {"--ckpt", dir, "--stage", "1", "--run", "0"}, {"--ckpt", dir, "--stage", "1", "--run", "65537"}}) {
     const auto r = command(args);
     EXPECT(r.code == 64 && r.opened == 0 && has(r.err, "usage:"));
   }
@@ -159,6 +163,8 @@ void refusals() {
   EXPECT(r.code == kLowMemoryExit && r.out.empty() && has(r.err, "short by"));
   r = command({"--ckpt", dir, "--stage", "0", "--rows", "1152"});
   EXPECT(r.code == 1 && r.out.empty() && has(r.err, "past the table"));
+  r = command({"--ckpt", dir, "--stage", "0", "--run", "65536"});
+  EXPECT(r.code == 1 && r.out.empty() && has(r.err, "cannot open config.json"));
   r = command({"--ckpt", dir + "/none", "--stage", "0"});
   EXPECT(r.code == 1 && r.out.empty() && has(r.err, "cannot open"));
   // A checkpoint of other dimensions is computed in its own, and is not taken for the pinned one.
