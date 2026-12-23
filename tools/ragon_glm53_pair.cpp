@@ -92,6 +92,8 @@ namespace link = ragon::link;
                "          [--only ID,...] [--max-new N]) [--out FILE] [--max-chunk N] [--max-context N] [--up-wait S]\n"
                "         [--max-seconds S] [--force FILE] [--reuse-mb N]   (stage 1 too: [--reuse-mb N])\n"
                "         [--stage-cuts N[,N...] [--preflight-only]]\n"
+               "       both stages: [--draft K] (speculation: K drafted tokens a step from the draft layer; 0 = off;\n"
+               "         not with --reuse-mb or --stage-cuts)\n"
                "       ragon-glm53-pair --check-render --prompts FILE --tokenizer FILE [--efforts low,high]\n");
   std::exit(64);
 }
@@ -321,6 +323,7 @@ Plan plan_for(const std::map<std::string, std::string>& a, int last, int max_chu
   // A run with reuse is another arm of an A/B: its answers must not be taken for a run's without it.
   if (reuse_bytes(a) > 0) p.run["reuse_mb"] = reuse_bytes(a) >> 20;
   if (a.count("--force")) p.run["force"] = ragon::advisor::file_sha256(a.at("--force"));
+  if (a.count("--draft") && std::stoi(a.at("--draft")) > 0) p.run["draft"] = std::stoi(a.at("--draft"));
   if (a.count("--out")) {
     const auto out = ragon::advisor::open_answers(a.at("--out"));
     p.out = out.file;
@@ -403,6 +406,7 @@ int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, int 
                    l->stats().last_failure.c_str());
     }
     g.max_new = j.max_new;
+    g.draft = a.count("--draft") ? uint32_t(std::stoul(a.at("--draft"))) : 0;
     g.forced = j.forced.value_or(std::vector<uint32_t>{});
     const Answer r = d.generate(j.tokens, g);
     nlohmann::ordered_json o;
@@ -434,6 +438,11 @@ int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, int 
     o["prefill_ms"] = r.prefill_ms;
     o["decode_ms"] = r.decode_ms;
     if (reuse) o["reused"] = r.reused;
+    if (g.draft) {
+      o["steps"] = r.steps;
+      o["drafted"] = r.drafted;
+      o["accepted"] = r.accepted;
+    }
     std::fprintf(out, "%s\n", o.dump().c_str());
     std::fflush(out);
     std::fprintf(stderr, "%s %s: %zu prompt tokens, %zu generated (%s), prefill %.0f ms, decode %.1f tok/s\n",
@@ -462,8 +471,8 @@ int main(int argc, char** argv) {
   // Every option is one this tool reads: decoding is greedy only, so a sampling option (--temperature, --top-p) would
   // be dropped and the answer silently greedy; it is refused like any other unknown option, before anything loads.
   static const std::set<std::string> kOptions{
-      "--check-render", "--ckpt", "--efforts", "--force", "--layers", "--link-key", "--link-peers", "--listen",
-      "--max-chunk", "--max-context", "--max-new", "--max-seconds", "--next-link-peers", "--only", "--out", "--peer",
+      "--check-render", "--ckpt", "--draft", "--efforts", "--force", "--layers", "--link-key", "--link-peers",
+      "--listen", "--max-chunk", "--max-context", "--max-new", "--max-seconds", "--next-link-peers", "--only", "--out", "--peer",
       "--preflight-only", "--prompts", "--reuse-mb", "--stage", "--stage-cuts", "--stage-manifest", "--tokenizer",
       "--tokens", "--up-wait"};
   for (const auto& [k, v] : a) {
@@ -473,6 +482,13 @@ int main(int argc, char** argv) {
     return 64;
   }
   try {
+    // Speculation does not resume a reused prefix (the store keeps no draft-layer cache): either option, not both,
+    // refused on either stage before anything loads.
+    if (a.count("--draft") && std::stoi(a.at("--draft")) > 0 && reuse_bytes(a) > 0) {
+      std::fprintf(stderr, "ragon-glm53-pair: --draft with --reuse-mb is refused: speculation does not resume a "
+                           "reused prefix\n");
+      return 64;
+    }
     if (a.count("--check-render")) return check_render(a);
     if (!a.count("--ckpt") || !a.count("--stage") || !a.count("--layers")) usage();
     int first = 0, last = 0;
@@ -481,6 +497,9 @@ int main(int argc, char** argv) {
     if ((stage == 0) != (first == 0)) throw std::invalid_argument("stage 0 starts at layer 0, stage 1 after it");
     if (a.count("--stage-cuts")) {
       const auto cuts = stage_cuts(a.at("--stage-cuts"));
+      // A split's admission is confirmed by a RESUME OPEN, which speculation cannot use.
+      if (a.count("--draft") && std::stoi(a.at("--draft")) > 0)
+        throw std::invalid_argument("--draft with --stage-cuts is refused: a split does not speculate");
       const auto enabled = [](const char* name) {
         const char* value = std::getenv(name);
         return value && std::string(value) == "1";
@@ -528,7 +547,9 @@ int main(int argc, char** argv) {
     // The shared split budgets one full-context conversation on every box. The original
     // pair keeps its receiving stage's four-slot plan. Admission uses this same count.
     const int sessions = stage == 0 || a.count("--stage-cuts") ? 1 : int(StageServer::kMaxSessions);
-    size_t planned = Glm53StageModel::plan_bytes(a.at("--ckpt"), first, last, max_chunk, max_context, sessions, stage, checkpoint.shards);
+    const int draft = a.count("--draft") ? std::stoi(a.at("--draft")) : 0;
+    size_t planned = Glm53StageModel::plan_bytes(a.at("--ckpt"), first, last, max_chunk, max_context, sessions, stage,
+                                                 checkpoint.shards, draft);
     if (const size_t reuse = reuse_bytes(a)) planned = ragon::advisor::plan_with_reuse(planned, reuse);
     const auto memory = ragon::advisor::stage_memory_policy();
     const std::string why = memory.refuse_stage_load(planned);
@@ -540,7 +561,7 @@ int main(int argc, char** argv) {
     if (a.count("--preflight-only")) return 0;
     const ragon::advisor::MemoryWatchdog guard(memory);  // from before the first weight load to the end of the run
     const auto t0 = std::chrono::steady_clock::now();
-    Glm53StageModel st(a.at("--ckpt"), first, last, max_chunk, max_context, stage, checkpoint.shards);
+    Glm53StageModel st(a.at("--ckpt"), first, last, max_chunk, max_context, stage, checkpoint.shards, draft);
     std::fprintf(stderr, "stage %d: layers %d-%d of %d%s%s loaded in %.1f s, %.2f GB per conversation\n", stage, first,
                  last, st.layers(), st.has_embed() ? ", embedding" : "", st.has_head() ? ", head" : "",
                  std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),

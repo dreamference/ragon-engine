@@ -43,8 +43,16 @@ Every frame is a 40-byte little-endian header and `bytes` of payload (the design
 Link frames (never fragmented, no credit): `HELLO`, `HELLO_ACK` (identity: wire version, build, manifest sha256, row
 bytes, stage index and count, session window, largest message; any mismatch closes the link with
 `pair_version_mismatch`), `PING`, `PONG`, `CREDIT` (session, `step` = bytes returned), `BYE`.
-Session frames: `OPEN` (JSON: sampling state, the prompt's token ids for penalties; `step` = the starting position, or
-with `RESUME` the largest position the session may resume from),
+Session frames: `OPEN` (one JSON object, `step` = the starting position, 0 without `RESUME`: the pair sends `{"prompt_tokens":N}`, with
+drafts `{"prompt_tokens":N,"draft":K,"context":C}`, a newline and the N prompt ids `u32` LE, where C is the driver's
+context, so the head drafts only what fits in the smaller of its own and C; the top-level members `prompt_tokens`,
+`draft` and `context` appear at most once, as integers of 1 to 9 digits; other members are skipped; every string is
+valid UTF-8 and its `\u` escapes decode to Unicode (a surrogate only as a pair); no `draft` means no drafts, nor does
+an empty payload, and then only JSON whitespace follows the object; anything else is refused with `ERROR`; a named N
+is 1 to the context (with drafts the smaller of the receiver's and C; `ERROR` `context_limit` above it) and K at most
+what the receiver was loaded to draft (`ERROR` `unsupported` above it; a receiver without a draft layer drafts none); with
+`RESUME`, `step` is the largest position the session may resume from and the JSON is the reuse offer of section 7,
+which asks for no drafts),
 `ROWS` (`rows x row_bytes`), `ACK` (a non-final chunk is done), `TOKEN` (`rows` picks of 16 bytes: the token id `u32`, its logit's lead over the runner-up `f32` and an FNV-1a digest `u64` of the row's F32 logits; `link/frame.hpp` `Pick`), `CANCEL`,
 `CLOSE`, `ERROR` (`u32` code + text).
 
@@ -56,12 +64,26 @@ with `RESUME` the largest position the session may resume from),
 - Fragments of different sessions interleave; a session's messages never do. The sender sends link frames first, then
   the session whose head message has the fewest bytes left: a 33 KB decode row of one conversation waits for at most
   one 256 KiB fragment of another's prefill (52 ms on a 5 MB/s link, 0.25 ms on 1 GB/s), never for the whole chunk.
+  `OPEN`s are the exception: they go in the order of their session numbers. The sending link numbers a conversation
+  and queues its `OPEN` in one step (`Link::open`: nonzero, increasing, each number given once, also when queueing
+  fails), and of the queued `OPEN`s only the oldest may be written; a later one starts after that one's last byte.
+  Other sessions' messages and link frames still pass between its fragments, and no answer from the peer is awaited.
+  So `OPEN`s complete at the receiver in increasing order: a number at or below the last one it saw is never a new
+  conversation. Each forwarding stage allocates a number on its outgoing link. An explicitly numbered `OPEN` must
+  exceed the last number on that connection. When the numbers are used up the sender ends the connection and starts again at 1 on the next.
   The kernel takes a write only while less than one fragment waits unsent in it (`TCP_NOTSENT_LOWAT`): bytes already in
   the kernel are past this order, and its default buffer of up to 4 MiB would be 0.8 s on a 5 MB/s link.
+- The receiving link checks what the bytes alone show, before any stage sees them: version, epoch, frame counter, known
+  kinds and flags, direction (`OPEN`, `ROWS`, `CANCEL`, `CLOSE` go down the stages; `ACK`, `TOKEN`, `ERROR` only
+  reach stage 0), a nonzero session, one message's fragments (same kind, flags and, but for ROWS, `step` and `rows`),
+  the frame, message and window sizes, and a ROWS chunk's shape (at least one row, `bytes` = `rows x row_bytes`, each
+  fragment starting where the last one stopped and ending at a representable position). A violation is a bug: it closes the connection and ends every
+  session on it. The link does not know which sessions are open or where they stand; the stage judges that.
 - Positions are explicit. After a chunk without `DRAFT` ending at `e`, the next chunk starts at `e`. After a `DRAFT`
   batch `[p, p+M)`, the next chunk starts in `[p+1, p+M]`: the receiving stage first drops its state past that start
-  (the rejected drafts), so every stage rolls back without a frame of its own. Anything else is a bug and closes the
-  link.
+  (the rejected drafts), so every stage rolls back without a frame of its own. Stage 1 of the pair holds a chunk to
+  this, and after a `DRAFT` batch to the one start that follows from its own picks (`p + 1` + the drafts kept); any
+  other start is answered by `ERROR` `protocol` and ends that session alone.
 
 ## 4. Flow control and liveness
 
@@ -80,9 +102,19 @@ with `RESUME` the largest position the session may resume from),
 OPEN, ROWS, CANCEL and CLOSE go down the chain (a middle stage runs its layers on ROWS before it forwards them); ACK,
 TOKEN and ERROR go back up it hop by hop, N-1 -> ... -> 1 -> 0, on the same authenticated connections. A relayed reply
 keeps its kind, flags, step, rows and payload; only the session number and the link's own epoch and seq are the hop's.
-Any other session frame from below fails the conversation. CREDIT, PING, PONG and BYE belong to one connection and are
+Any other session frame from below ends the connection. CREDIT, PING, PONG and BYE belong to one connection and are
 never relayed.
 
+An N-stage chain opens a conversation with the offer of section 7 naming no points: the last stage's empty `ACK` 0
+comes back through every hop, so stage 0 computes nothing before all stages admitted it. A side that dialed takes only
+replies and a side that listened takes only requests, except in the stand-in ring, whose return connection runs from
+stage N-1 to a listening stage 0.
+
+In the stand-in ring (`ragon-link-probe`) frames only flow forward, `0 -> 1 -> ... -> N-1 -> 0`: stage 0
+reserves a mailbox on the return connection. OPEN carries its number in `rows` and its epoch in the JSON
+`reply_epoch` field. Stage N-1 sends TOKEN, ACK or ERROR to that address. An empty CANCEL just releases state.
+A CANCEL carrying an error code releases state along the chain and the last stage returns ERROR. When a stage cannot
+open the next hop there is no return path for that conversation, so it ends the upstream connection.
 Several conversations are in flight at once, each at one stage at a time: while stage 1 runs conversation A,
 stage 0 runs B (ping-pong), so neither box waits. A drafted step is one ROWS message of `M` rows with `DRAFT`
 (`4 x 32 KiB` = 131 KB for M = 4); stage N-1 samples every row and answers one TOKEN frame with the M tokens; stage 0
@@ -128,7 +160,46 @@ chunk that does not start at the conversation's position with `ERROR` and drops 
 the answer on stage 0 with `advisor_peer_lost` and the next prompt goes out when the dialer is connected again.
 `HELLO`'s build names the binary's sha256 and its manifest the checkpoint (revision and digest) and the cut, so
 stages of different builds or splits never pair. Stage 1 holds at most four conversations per connection (each holds
-its cache); one more `OPEN` is answered by `ERROR` `oom`. A logit row with a non-finite value fails the answer
+its cache); one more `OPEN` is answered by `ERROR` `oom`. Stage 1 admits or refuses every `OPEN`, `ROWS`, `CLOSE` and
+`CANCEL` by one function per kind (`src/advisor/admission.hpp`) that reads the message in place against the loaded limits
+and the conversation's state, allocates nothing, and comes before anything is copied, opened, restored, rewound or run.
+The first of these passes that fails gives the `ERROR`'s code, so a request that is wrong in two ways always gets the
+same one:
+
+1. `protocol`: the form (the rules of section 2 and of the offer below, a drafted prompt's ids below the vocabulary) and
+   the place in the conversation. `ROWS` start at the committed position; the prompt's chunks carry no `DRAFT`, never
+   pass the named length and carry `FINAL` exactly at it; a decode step is `FINAL` with one row and the drafts the last
+   `TOKEN` offered, `DRAFT` exactly in a conversation with drafts. `CLOSE` and `CANCEL` have no flags, step, rows or bytes.
+2. `context_limit`: the prompt or the rows' end past the context (with drafts the smaller of the receiver's and C).
+3. `unsupported`: K above the drafts stage 1 was loaded for, or more rows than its chunk. A stage that drafts K a step
+   needs a chunk of at least K + 1 rows to start.
+4. `oom`: no place for one more conversation.
+
+Which function a message reaches follows from its session's state. Stage 1 keeps the open conversations and the greatest
+`OPEN` number it has seen on the connection, refused ones included; a number that is not open is *ended* at or below it
+and *absent* above it.
+
+| State | `OPEN` | `ROWS` | `CLOSE`, `CANCEL` |
+|---|---|---|---|
+| absent | admitted, or one `ERROR` | the connection ends (`protocol`) | ignored |
+| prompt | the connection ends (`protocol`) | `ACK`, or `TOKEN` at the prompt's end | released |
+| decode | the connection ends (`protocol`) | `TOKEN` | released |
+| ended | the connection ends (`protocol`) | dropped without an answer | ignored |
+
+A refused or failed request of an open conversation releases it and is answered by one `ERROR`; the others on the
+connection go on. A `CLOSE` or `CANCEL` with flags, a step, rows or bytes is such a failure in an open conversation and
+ends the connection otherwise. The bytes of every message stage 1 takes return as credit once, also those it drops. When
+an `ERROR`, `CLOSE` or `CANCEL` cannot be queued, its sender ends the connection, so the other end releases the
+conversation with it; an answer whose `CLOSE` was not queued fails, also when its last token had arrived.
+
+An allocation that fails after admission is that request's `ERROR` `oom`; on stage 0 any allocation that fails while an
+answer is made fails that answer with `oom`, the tokens it had included. A stage that runs out of memory while it stores a
+prefix empties its reuse store. Ending a link, a session or a filled store allocates nothing. Any message
+whose handling fails on stage 1 ends that conversation with `ERROR`, never the stage; on the link, handing a message
+to the stage allocates nothing (its credit is accounted in the entry its frames made), a send that cannot allocate
+queues and charges nothing (`oom`), and an allocation that fails on the I/O thread ends the connection, not the
+process: its DOWN (`oom`) reaches the stage even when it cannot be queued, so the connection's conversations are
+freed. A logit row with a non-finite value fails the answer
 instead of picking. Every answer line names its run (the binary, checkpoint, cut, stop set, chunk, max_new and the
 prompt ids' sha256); a run resumes only into an `--out` of the same run and a prompt whose render differs from the
 reference's hash is refused, both before the model loads (exit 5).
@@ -149,9 +220,15 @@ prompt prefixes it computed, on a grid of 2,048 tokens, in N MiB taken at load. 
 restarted holds less and the pair resumes from what both hold, or from 0. A restore that fails costs a full read, not
 the answer: stage 1 opens the conversation again and answers `ACK` 0; stage 0, whose peer already stands at the point,
 sends `CANCEL` and a new `OPEN` (a new session number) with `RESUME`, `step` 0 and an empty `have`. The flag alone asks for reuse: an `OPEN`
-without it is the plain exchange, its payload not read and not answered. Stage 1 checks a flagged `OPEN` before it
-admits it and answers `ERROR` protocol, opening nothing, unless the JSON has exactly these fields and no others,
-every number a JSON unsigned integer (no fraction, no sign; ids and points within 32 bits), its stride, `prompt_tokens` ids (at most its context), points on the grid below `prompt_tokens`, largest first, and `step` equal
-to the first point (0 when none). A reused prompt's chunks must start on stage 1's chunk grid and be full, but for the
+without it is the plain exchange, its payload read only for drafts (section 2) and not answered. Speculation does not resume: a flagged
+`OPEN` whose leading JSON object names `draft` at its top level (whatever the values hold), or does not read by JSON's grammar to its closing brace (text that is not JSON, nesting past 32: the key could follow), is refused (`ERROR` protocol, opening nothing) by every stage 1, with a
+store or without one; a stage 1 with a store loads no draft layer (it drafts none, so an unflagged `OPEN` with drafts
+is `ERROR` `unsupported` there); and the pair tool refuses `--draft` with `--reuse-mb`, because the store holds no
+cache of the draft layer. Every stage 1, with a store or without one, then answers a flagged `OPEN` by `ERROR`,
+opening nothing, unless its JSON is exactly the offer: these members, each once and no others at either level, only
+JSON whitespace after it, every number a JSON unsigned integer (no fraction, no sign; ids and points within 32 bits),
+`prompt_tokens` 1 to the receiver's context (`context_limit` above it), a stride above 0 (with a store, its own),
+`prompt_tokens` ids, at most `prompt_tokens / stride` points on the grid below `prompt_tokens`, largest first, and
+`step` equal to the first point (0 when none). A stage without a store answers such an `OPEN` by `ACK` 0. A reused prompt's chunks must start on stage 1's chunk grid and be full, but for the
 one that ends the prompt, and none runs past `prompt_tokens` (`ERROR` protocol otherwise): a stored point is only right for runs of its chunk history.
 The manifest names reuse and the chunk (`reuse 2048 chunk 512`), so stages that differ in either do not pair.

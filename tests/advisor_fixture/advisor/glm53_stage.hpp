@@ -10,9 +10,9 @@
 namespace ragon::advisor {
 class Glm53StageModel final : public StageModel {
  public:
-  Glm53StageModel(const std::string& dir, int first, int last, int chunk, int, int,
-                  const std::vector<std::string>& shards)
-      : first_(first), last_(last), chunk_(chunk) {
+  Glm53StageModel(const std::string& dir, int first, int last, int chunk, int context, int,
+                  const std::vector<std::string>& shards, int)
+      : first_(first), last_(last), chunk_(chunk), context_(context) {
     if (std::getenv("FIXTURE_FORBID_LOAD")) throw std::runtime_error("unexpected stage load");
     Checkpoint checkpoint(dir, shards);
     for (int layer = first; layer <= last; ++layer)
@@ -26,7 +26,9 @@ class Glm53StageModel final : public StageModel {
     const auto slice = glm53_stages(layers, cuts).at(stage);
     if (slice.layer_begin != first || slice.layer_end != last + 1) throw std::invalid_argument("fixture split");
   }
-  static size_t plan_bytes(const std::string&, int, int, int, int, int, int, const std::vector<std::string>&) { return 64; }
+  static size_t plan_bytes(const std::string&, int, int, int, int, int, int, const std::vector<std::string>&, int) {
+    return 64;
+  }
   int layers() const { return 4; }
   size_t session_bytes() const { return 16; }
   uint32_t row_bytes() const override { return 4; }
@@ -39,6 +41,12 @@ class Glm53StageModel final : public StageModel {
   void close(uint32_t s) override { pos_.erase(s); }
   bool knows(uint32_t s) const override { return pos_.count(s); }
   uint64_t position(uint32_t s) const override { return pos_.at(s); }
+  uint64_t max_context() const override { return context_; }
+  uint32_t vocab() const override { return 154880; }
+  void rewind(uint32_t, uint64_t) override { throw std::logic_error("the fixture does not draft"); }
+  void draft(uint32_t, uint32_t, const uint32_t*, uint32_t, uint32_t*) override {
+    throw std::logic_error("the fixture does not draft");
+  }
   void run_tokens(uint32_t s, const uint32_t* tokens, uint32_t n) override {
     rows_.assign(tokens, tokens+n); apply(s,n);
   }
@@ -46,13 +54,17 @@ class Glm53StageModel final : public StageModel {
     rows_.resize(n); std::memcpy(rows_.data(), src, n*4); apply(s,n);
   }
   void read_rows(uint8_t* p) override { std::memcpy(p, rows_.data(), rows_.size()*4); }
-  Pick pick() override { return {rows_.back(), 0, rows_.back()}; }
+  std::vector<Pick> picks(uint32_t n) override {
+    std::vector<Pick> out;
+    for (size_t i = rows_.size() - n; i < rows_.size(); ++i) out.push_back({rows_[i], 0, rows_[i]});
+    return out;
+  }
  private:
   void apply(uint32_t s, uint32_t n) {
     for (auto& v : rows_) for (int l=first_; l<=last_; ++l) v = (v*(l+2) + l+1) % 257;
     pos_.at(s) += n;
   }
-  int first_, last_, chunk_;
+  int first_, last_, chunk_, context_;
   std::map<uint32_t,uint64_t> pos_;
   std::vector<uint32_t> rows_;
 };

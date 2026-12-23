@@ -2,6 +2,8 @@
 
 #include <cstring>
 #include <stdexcept>
+
+#include <nlohmann/json.hpp>
 #include <unordered_map>
 
 namespace ragon::link::standin {
@@ -85,7 +87,6 @@ StageNode::StageNode(const Model& m, uint32_t stage, Link& in, Link* out, Us com
   if (stage == 0 || stage >= m.stages) throw std::invalid_argument("StageNode runs stages 1..N-1");
   if ((m.stages > 2) != (out != nullptr)) throw std::invalid_argument("N > 2 needs an outgoing link, N = 2 none");
   thread_ = std::thread([this] { loop(); });
-  if (out_) out_thread_ = std::thread([this] { drain_out(); });
 }
 
 StageNode::~StageNode() { stop(); }
@@ -93,27 +94,46 @@ StageNode::~StageNode() { stop(); }
 void StageNode::stop() {
   stop_ = true;
   if (thread_.joinable()) thread_.join();
-  if (out_thread_.joinable()) out_thread_.join();
 }
 
 void StageNode::drain_out() {
-  // Nothing comes back on the outgoing link; its Down events show as failed sends, which drop the session.
   Event e;
-  while (!stop_) out_->next(&e, Ms(100));
+  while (out_ && out_->next(&e, Ms(0))) {
+    if (e.type != Event::Type::kDown) continue;
+    for (auto it = sessions_.begin(); it != sessions_.end();) {
+      if (it->second.out_epoch == e.epoch) {
+        // The last hop's front saw this DOWN directly. An interior hop carries it back to the waiting front.
+        if (!last_) in_.abort_epoch(it->second.in_epoch);
+        it = sessions_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
 }
 
-Code StageNode::reply(Session& s, Header h, std::vector<uint8_t> payload) {
-  if (m_.stages == 2) return in_.send(s.in_epoch, h, std::move(payload), Ms(30000));
-  return out_->send(s.out_epoch, h, std::move(payload), Ms(30000));
+Code StageNode::forward(const Session& s, Header h, std::vector<uint8_t> payload) {
+  h.session = s.out_id;
+  return (out_ ? *out_ : in_).send(s.out_epoch, h, std::move(payload), Ms(30000));
 }
 
 void StageNode::loop() {
   Event e;
   while (!stop_) {
+    drain_out();
     if (!in_.next(&e, Ms(100))) continue;
     if (e.type == Event::Type::kDown) {
       for (auto it = sessions_.begin(); it != sessions_.end();) {
-        it = it->second.in_epoch == e.epoch ? sessions_.erase(it) : std::next(it);
+        if (it->second.in_epoch != e.epoch) {
+          ++it;
+          continue;
+        }
+        if (!last_) {
+          Header cancel;
+          cancel.kind = Kind::Cancel;
+          forward(it->second, cancel, {});
+        }
+        it = sessions_.erase(it);
       }
       continue;
     }
@@ -125,37 +145,70 @@ void StageNode::loop() {
       Session s;
       s.in_epoch = e.epoch;
       s.out_epoch = out_ ? out_->epoch() : e.epoch;
-      s.hist.prefix.assign(msg.h.step + 1, 0);
-      it = sessions_.insert_or_assign(id, std::move(s)).first;
-      if (!last_ && out_->send(it->second.out_epoch, msg.h, std::move(msg.payload), Ms(30000)) != Code::kNone) {
-        sessions_.erase(it);
+      s.hist.base = msg.h.step;
+      s.earliest = msg.h.flags & flag::kResume ? 0 : msg.h.step;
+      s.out_id = id;
+      if (!last_) {
+        // The next link numbers its own OPENs. Carry the return mailbox unchanged around the ring.
+        if (stage_ == 1 && !msg.h.rows) msg.h.rows = id;
+        if (out_->open(s.out_epoch, msg.h, std::move(msg.payload), &s.out_id) != Code::kNone) {
+          // No downstream conversation exists to carry a terminal answer back round the ring.
+          in_.abort_epoch(e.epoch);
+          continue;
+        }
+      } else if (out_) {
+        if (msg.h.rows) s.out_id = msg.h.rows;
+        auto meta = nlohmann::json::parse(msg.payload.begin(), msg.payload.end(), nullptr, false);
+        if (meta.contains("reply_epoch")) {
+          const auto& epoch = meta["reply_epoch"];
+          if (!epoch.is_number_unsigned() || epoch.get<uint64_t>() > UINT32_MAX) {
+            in_.abort_epoch(e.epoch);
+            continue;
+          }
+          // A front whose return epoch ended already failed this request. Leave newer mailboxes alone.
+          if (epoch.get<uint32_t>() != s.out_epoch) continue;
+        }
       }
+      sessions_.insert_or_assign(id, std::move(s));
       continue;
     }
     if (it == sessions_.end() || it->second.in_epoch != e.epoch) continue;  // a conversation that already failed
     Session& s = it->second;
     if (msg.h.kind == Kind::Cancel || msg.h.kind == Kind::Close) {
-      if (!last_) out_->send(s.out_epoch, msg.h, std::move(msg.payload), Ms(30000));
+      if (!last_ || (msg.h.kind == Kind::Cancel && !msg.payload.empty())) {
+        if (last_) msg.h.kind = Kind::Error;
+        if (forward(s, msg.h, std::move(msg.payload)) != Code::kNone) in_.abort_epoch(e.epoch);
+      }
       sessions_.erase(it);
       continue;
     }
     if (msg.h.kind != Kind::Rows) continue;
-    // Drop the state past the chunk's start: the drafts the last step rejected (docs/stage-link.md section 3).
+    if (msg.h.step < s.earliest || msg.h.step > s.hist.end()) {
+      // A middle stage carries the failure forward on CANCEL; only the last hop sends ERROR to the front.
+      Header terminal;
+      terminal.kind = last_ ? Kind::Error : Kind::Cancel;
+      uint32_t code = uint32_t(Code::kProtocol);
+      std::vector<uint8_t> payload(sizeof(code));
+      std::memcpy(payload.data(), &code, sizeof(code));
+      if (forward(s, terminal, std::move(payload)) != Code::kNone) in_.abort_epoch(e.epoch);
+      sessions_.erase(it);
+      continue;
+    }
     s.hist.rewind(msg.h.step);
+    s.earliest = msg.h.step + ((msg.h.flags & flag::kDraft) ? 1 : msg.h.rows);
     float* rows = reinterpret_cast<float*>(msg.payload.data());
     apply_stage(m_, stage_, s.hist, msg.h.step, rows, msg.h.rows);
     busy(compute_ * msg.h.rows);
     rows_done_ += msg.h.rows;
     Code c;
     if (!last_) {
-      c = out_->send(s.out_epoch, msg.h, std::move(msg.payload), Ms(30000));
+      c = forward(s, msg.h, std::move(msg.payload));
     } else {
       Header h;
-      h.session = id;
       h.step = msg.h.step;
       if (!(msg.h.flags & flag::kFinal)) {
         h.kind = Kind::Ack;
-        c = reply(s, h, {});
+        c = forward(s, h, {});
       } else {
         // A drafted step samples every row (stage 0 keeps the drafts that match); otherwise only the last row.
         std::vector<uint32_t> tokens;
@@ -164,10 +217,13 @@ void StageNode::loop() {
         for (uint32_t r = first; r < msg.h.rows; ++r) tokens.push_back(m_.sample(rows + size_t(r) * f));
         h.kind = Kind::Token;
         h.rows = uint32_t(tokens.size());
-        c = reply(s, h, tokens_payload(tokens));
+        c = forward(s, h, tokens_payload(tokens));
       }
     }
-    if (c != Code::kNone) sessions_.erase(id);
+    if (c != Code::kNone) {
+      in_.abort_epoch(e.epoch);
+      sessions_.erase(it);
+    }
   }
 }
 
@@ -217,6 +273,13 @@ bool Front::wait_message(uint32_t session, Ms deadline, Message* m, Result* r) {
   if (!box.inbox.empty()) {
     *m = std::move(box.inbox.front());
     box.inbox.pop_front();
+    if (m->h.kind == Kind::Error) {
+      uint32_t code = uint32_t(Code::kProtocol);
+      if (m->payload.size() >= sizeof(code)) std::memcpy(&code, m->payload.data(), sizeof(code));
+      r->code = code && code <= uint32_t(Code::kWindowFull) ? Code(code) : Code::kProtocol;
+      r->why = code_name(r->code);
+      return false;
+    }
     return true;
   }
   r->code = box.lost != Code::kNone ? box.lost : Code::kPeerLost;
@@ -233,10 +296,33 @@ Result Front::generate(const std::vector<uint32_t>& prompt, uint32_t max_new) {
     r.why = "the pair is not connected";
     return r;  // Ragon never waits on a missing peer
   }
-  uint32_t id = next_session_++;
+  Header open;
+  open.kind = Kind::Open;
+  std::string json = "{\"prompt_tokens\":" + std::to_string(prompt.size());
+  uint32_t mailbox = 0;
+  if (&in_ != &out_) {
+    // The return link can survive a restart of the request link. Its mailboxes must not alias late answers.
+    r.code = in_.reserve_mailbox(in_epoch, &mailbox);
+    if (r.code != Code::kNone) {
+      r.why = code_name(r.code);
+      return r;
+    }
+    open.rows = mailbox;
+    json += ",\"reply_epoch\":" + std::to_string(in_epoch);
+  }
+  json += "}";
+  uint32_t id = 0;
   {
+    // Under the mailboxes' lock: the conversation has its box before an answer or the connection's end is dispatched.
     std::lock_guard lk(mu_);
-    Mailbox& box = boxes_[id];
+    Code c = out_.open(out_epoch, open, std::vector<uint8_t>(json.begin(), json.end()), &id);
+    if (c != Code::kNone) {
+      r.code = c;
+      r.why = std::string("send: ") + code_name(c);
+      return r;
+    }
+    if (!mailbox) mailbox = id;
+    Mailbox& box = boxes_[mailbox];
     box.out_epoch = out_epoch;
     box.in_epoch = in_epoch;
   }
@@ -250,7 +336,7 @@ Result Front::generate(const std::vector<uint32_t>& prompt, uint32_t max_new) {
     h.kind = r.code == Code::kNone ? Kind::Close : Kind::Cancel;
     out_.send(out_epoch, h, {}, Ms(0));
     std::lock_guard lk(mu_);
-    boxes_.erase(id);
+    boxes_.erase(mailbox);
     return r;
   };
   auto send = [&](Header h, std::vector<uint8_t> p, Ms wait) {
@@ -262,10 +348,6 @@ Result Front::generate(const std::vector<uint32_t>& prompt, uint32_t max_new) {
     }
     return c == Code::kNone;
   };
-  Header open;
-  open.kind = Kind::Open;
-  std::string json = "{\"prompt_tokens\":" + std::to_string(prompt.size()) + "}";
-  if (!send(open, std::vector<uint8_t>(json.begin(), json.end()), cfg_.chunk_deadline)) return finish(r.code, r.why);
 
   History hist;
   size_t f = m_.floats();
@@ -296,7 +378,7 @@ Result Front::generate(const std::vector<uint32_t>& prompt, uint32_t max_new) {
   Message m;
   uint32_t next = 0;
   for (uint32_t got = 0; got < chunks; ++got) {
-    if (!wait_message(id, cfg_.chunk_deadline, &m, &r)) return finish(r.code, r.why);
+    if (!wait_message(mailbox, cfg_.chunk_deadline, &m, &r)) return finish(r.code, r.why);
     if (m.h.kind == Kind::Token) {
       std::vector<uint32_t> t = payload_tokens(m);
       if (t.size() != 1 || got + 1 != chunks) return finish(Code::kProtocol, "unexpected TOKEN in prefill");
@@ -335,7 +417,7 @@ Result Front::generate(const std::vector<uint32_t>& prompt, uint32_t max_new) {
     h.rows = n;
     h.flags = flag::kFinal | (n > 1 ? flag::kDraft : 0);
     if (!send(h, std::move(payload), cfg_.decode_deadline)) return finish(r.code, r.why);
-    if (!wait_message(id, cfg_.decode_deadline, &m, &r)) return finish(r.code, r.why);
+    if (!wait_message(mailbox, cfg_.decode_deadline, &m, &r)) return finish(r.code, r.why);
     std::vector<uint32_t> t = payload_tokens(m);
     if (m.h.kind != Kind::Token || m.h.step != pos || t.size() != n) {
       return finish(Code::kProtocol, "TOKEN does not answer the step");
