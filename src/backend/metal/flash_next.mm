@@ -2,11 +2,10 @@
 
 #include <algorithm>
 #include <array>
-#include <cstring>
 #include <stdexcept>
-#include <vector>
 
 #include "backend/metal/args.hpp"
+#include "backend/metal/flash_next_encode.hpp"
 
 namespace ragon::metal::flash_next {
 
@@ -14,51 +13,8 @@ namespace {
 
 constexpr float kEps = 1e-6f;
 
-id<MTLComputeCommandEncoder> start(Queue& q, const char* kernel, std::initializer_list<View> views, uint32_t rows = 0,
-                                   uint32_t variant = 0) {
-  id<MTLComputeCommandEncoder> e = q.encoder();
-  [e setComputePipelineState:q.pipe(kernel, rows, variant)];
-  bind(e, views);
-  return e;
-}
-void threads(Queue& q, id<MTLComputeCommandEncoder> e, MTLSize grid) {
-  [q.pre(e) dispatchThreads:grid threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(grid.width, 256), 1, 1)];
-}
-void groups(Queue& q, id<MTLComputeCommandEncoder> e, NSUInteger x, NSUInteger y = 1) {
-  [q.pre(e) dispatchThreadgroups:MTLSizeMake(x, y, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-}
-
-void need(const View& v, uint64_t bytes, const char* what) {
-  if (v.empty() || v.off > [v.buf length] || [v.buf length] - v.off < bytes) throw std::length_error(std::string(what) + " is too small");
-}
-
-using Dims = std::vector<uint64_t>;
-const StagePlan::Place& tensor(const StageWeights& w, const std::string& name, const char* dtype, const Dims& shape) {
-  const auto& p = w.at(name);
-  if (p.tensor.dtype != dtype || p.tensor.shape != shape) throw std::runtime_error(name + " is not of the expected type and shape");
-  return p;
-}
-
-// A short BF16 vector, in f32.
-View vector(Queue& q, const StageWeights& w, const std::string& name, const Dims& shape) {
-  const auto& p = tensor(w, name, "BF16", shape);
-  const size_t n = size_t(p.tensor.bytes / 2);
-  const View v = q.alloc(n * 4);
-  for (size_t i = 0; i < n; ++i) {
-    uint16_t half;
-    std::memcpy(&half, w.host(p) + 2 * i, 2);
-    const uint32_t bits = uint32_t(half) << 16;
-    std::memcpy(v.host<uint32_t>() + i, &bits, 4);
-  }
-  return v;
-}
-
-// The scratch views and the f32 values a token each holds.
-struct Width {
-  View Scratch::*view;
-  size_t values;
-};
-std::array<Width, 12> widths(const Shape& s) {
+// The scratch views and the f32 values a token each holds; none of the DeltaNet's for a shape without one.
+std::array<Width<Scratch>, 12> widths(const Shape& s) {
   using t = Scratch;
   return {{{&t::normed, size_t(s.S) * s.D}, {&t::up, size_t(s.S) * s.D}, {&t::low, s.L}, {&t::inject, s.S},
            {&t::mixed, s.D}, {&t::out, s.D}, {&t::x, s.conv()}, {&t::z, s.values()}, {&t::y, s.values()},
@@ -67,38 +23,51 @@ std::array<Width, 12> widths(const Shape& s) {
 
 }  // namespace
 
-Scratch::Scratch(Queue& q, const Shape& s, uint32_t rows) {
-  for (const auto& [view, width] : widths(s)) this->*view = q.alloc(rows * width * 4);
+Scratch::Scratch(Queue& q, const Shape& s, uint32_t rows) { make(q, *this, widths(s), rows); }
+
+GatedResidual::GatedResidual(const StageWeights& w, const MetalStageBuffers& buffers, const std::string& prefix, bool injects) {
+  Shape& s = shape_;
+  const uint32_t token = dimension(w, prefix + "hc_norm.weight", 0);
+  s.S = kStreams, s.D = token / s.S, s.L = dimension(w, prefix + "input_mix_weight_down.weight", 0);
+  if (token % s.S || s.L % 8 || s.D % 32) throw std::runtime_error(prefix + ": not a shape the mixing kernels read");
+  norm_ = buffers.view(tensor(w, prefix + "hc_norm.weight", "F32", {token}));
+  down_ = bf16(w, buffers, prefix + "input_mix_weight_down.weight", s.L, token);
+  up_ = bf16(w, buffers, prefix + "input_mix_weight_up.weight", token, s.L);
+  if (injects) inject_ = bf16(w, buffers, prefix + "block_inject_weight.weight", s.S, token);
 }
 
-DeltaNetBlock::DeltaNetBlock(Queue& q, const StageWeights& w, const MetalStageBuffers& buffers, const std::string& layer) {
-  const std::string r = layer + "attn_hyper_connection.", d = layer + "linear_attn.";
-  const auto dim = [&](const std::string& name, size_t i) {
-    const auto& shape = w.at(name).tensor.shape;
-    if (i >= shape.size()) throw std::runtime_error(name + " has too few dimensions");
-    return uint32_t(shape[i]);
-  };
+void GatedResidual::mix(Queue& q, View h, const Scratch& t, uint32_t T) const {
+  const Shape& s = shape_;
+  fits(t, widths(s), T);
+  need(h, uint64_t(T) * s.S * s.D * 4, "the streams' buffer");
+  const float per_stream = 1.0f / float(s.S);  // both gates read their products divided by the stream count
+  encode_stream_norm(q, s, norm_, h, t.normed, T);
+  if (inject_.N) encode_bf16(q, inject_, t.normed, t.inject, T, per_stream);
+  encode_bf16(q, down_, t.normed, t.low, T, per_stream);
+  encode_silu(q, t.low, T * s.L);
+  encode_bf16(q, up_, t.low, t.up, T, 1);
+  encode_stream_mean(q, s, t.up, t.normed, t.mixed, T);
+}
+
+void GatedResidual::inject(Queue& q, View out, View h, const Scratch& t, uint32_t T) const {
+  encode_stream_inject(q, shape_, t.inject, out, h, T);
+}
+
+DeltaNetBlock::DeltaNetBlock(Queue& q, const StageWeights& w, const MetalStageBuffers& buffers, const std::string& layer)
+    : residual_(w, buffers, layer + "attn_hyper_connection.") {
+  const std::string d = layer + "linear_attn.";
   Shape& s = shape_;
-  s.D = dim(d + "out_proj.weight", 0), s.S = dim(r + "block_inject_weight.weight", 0);
-  s.L = dim(r + "input_mix_weight_down.weight", 0), s.Hv = dim(d + "A_log", 0), s.Dv = dim(d + "norm.weight", 0);
-  const uint32_t C = dim(d + "in_proj_qkv.weight", 0);
+  s = residual_.shape(), s.Hv = dimension(w, d + "A_log", 0), s.Dv = dimension(w, d + "norm.weight", 0);
+  const uint32_t C = dimension(w, d + "in_proj_qkv.weight", 0);
   s.Hk = (C - std::min(C, s.values())) / (2 * s.Dk);
-  if (!s.S || !s.Hk || s.conv() != C || s.Hv % s.Hk || s.L % 8 || s.D % 32 || s.values() % 32 || s.Dv % 4 ||
-      s.D > kMxfp8Width || s.values() > kMxfp8Width)
+  if (!s.Hk || s.conv() != C || s.Hv % s.Hk || s.values() % 32 || s.Dv % 4 || s.D > kMxfp8Width ||
+      s.values() > kMxfp8Width)
     throw std::runtime_error(layer + ": not a shape the DeltaNet kernels read");
-  const auto bf16 = [&](const std::string& name, uint32_t N, uint32_t K) {
-    return Matrix{buffers.view(tensor(w, name, "BF16", {N, K})), {}, N, K};
-  };
-  const auto mxfp8 = [&](const std::string& name, uint32_t N, uint32_t K) {
-    return Matrix{buffers.view(tensor(w, name, "F8_E4M3", {N, K})), buffers.view(tensor(w, name + "_scale", "U8", {N, K / 32})), N, K, name};
-  };
-  down_ = bf16(r + "input_mix_weight_down.weight", s.L, s.S * s.D);
-  up_ = bf16(r + "input_mix_weight_up.weight", s.S * s.D, s.L);
-  inject_ = bf16(r + "block_inject_weight.weight", s.S, s.S * s.D);
-  qkv_ = mxfp8(d + "in_proj_qkv.weight", C, s.D), z_ = mxfp8(d + "in_proj_z.weight", s.values(), s.D);
-  a_ = mxfp8(d + "in_proj_a.weight", s.Hv, s.D), b_ = mxfp8(d + "in_proj_b.weight", s.Hv, s.D);
-  out_ = mxfp8(d + "out_proj.weight", s.D, s.values());
-  norm_ = buffers.view(tensor(w, r + "hc_norm.weight", "F32", {s.S * s.D})), conv_w_ = vector(q, w, d + "conv1d.weight", {C, 1, 4});
+  const auto mx = [&](const char* name, uint32_t N, uint32_t K) { return mxfp8(w, buffers, d + name, N, K); };
+  qkv_ = mx("in_proj_qkv.weight", C, s.D), z_ = mx("in_proj_z.weight", s.values(), s.D);
+  a_ = mx("in_proj_a.weight", s.Hv, s.D), b_ = mx("in_proj_b.weight", s.Hv, s.D);
+  out_ = mx("out_proj.weight", s.D, s.values());
+  conv_w_ = vector(q, w, d + "conv1d.weight", {C, 1, 4});
   A_log_ = vector(q, w, d + "A_log", {s.Hv}), dt_bias_ = vector(q, w, d + "dt_bias", {s.Hv});
   out_norm_ = vector(q, w, d + "norm.weight", {s.Dv});
 }
@@ -107,19 +76,16 @@ State DeltaNetBlock::state(Queue& q) const {
   return {q.alloc(size_t(3) * shape_.conv() * 4), q.alloc(size_t(shape_.values()) * shape_.Dk * 4)};
 }
 
+void DeltaNetBlock::check(const State& state) const {
+  need(state.conv, uint64_t(3) * shape_.conv() * 4, "the taps' state");
+  need(state.S, uint64_t(shape_.values()) * shape_.Dk * 4, "the recurrent state");
+}
+
 void DeltaNetBlock::encode(Queue& q, View h, const State& state, const Scratch& t, uint32_t T) const {
   const Shape& s = shape_;
-  for (const auto& [view, width] : widths(s)) need(t.*view, uint64_t(T) * width * 4, "a scratch buffer of this block");
-  need(h, uint64_t(T) * s.S * s.D * 4, "the streams' buffer");
-  need(state.conv, uint64_t(3) * s.conv() * 4, "the taps' state");
-  need(state.S, uint64_t(s.values()) * s.Dk * 4, "the recurrent state");
-  const float per_stream = 1.0f / float(s.S);  // both gates read their products divided by the stream count
-  encode_stream_norm(q, s, norm_, h, t.normed, T);
-  encode_bf16(q, inject_, t.normed, t.inject, T, per_stream);
-  encode_bf16(q, down_, t.normed, t.low, T, per_stream);
-  encode_silu(q, t.low, T * s.L);
-  encode_bf16(q, up_, t.low, t.up, T, 1);
-  encode_stream_mean(q, s, t.up, t.normed, t.mixed, T);
+  fits(t, widths(s), T);
+  check(state);
+  residual_.mix(q, h, t, T);
   encode_round(q, t.mixed, t.rounded, T, s.D);
   encode_mxfp8(q, qkv_, t.rounded, t.x, T);
   encode_mxfp8(q, z_, t.rounded, t.z, T);
@@ -131,7 +97,7 @@ void DeltaNetBlock::encode(Queue& q, View h, const State& state, const Scratch& 
   encode_gated_norm(q, s, out_norm_, t.y, t.z, T);
   encode_round(q, t.y, t.rounded, T, s.values());
   encode_mxfp8(q, out_, t.rounded, t.out, T);
-  encode_stream_inject(q, s, t.inject, t.out, h, T);
+  residual_.inject(q, t.out, h, t, T);
 }
 
 void encode_embedding(Queue& q, const Shape& s, const Matrix& embedding, const uint32_t* tokens, uint32_t T, View ids, View h) {

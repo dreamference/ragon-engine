@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "backend/metal/types.hpp"
@@ -30,6 +31,24 @@ struct View {
 
 // Bits of Queue::pipe's `variant`. kPackedWeights: the weights sit at a 4-byte boundary, not a 16-byte one.
 constexpr uint32_t kFoldNormIn = 1, kFoldNormOut = 2, kPackedWeights = 4;
+
+// The buffers it names stay locked in memory until it goes, whatever else still holds them. An owner's first member, so that
+// one half made gives back what it had locked.
+class Lease {
+ public:
+  Lease() = default;
+  Lease(Lease&& o) noexcept : buffers_(std::exchange(o.buffers_, {})) {}
+  Lease& operator=(Lease&& o) noexcept {
+    std::swap(buffers_, o.buffers_);
+    return *this;
+  }
+  ~Lease();
+  // Locks n bytes at p, `b`'s own, for as long as this lives; false when the system refuses. Throws with nothing locked.
+  bool lock(id<MTLBuffer> b, const void* p, size_t n);
+
+ private:
+  std::vector<id<MTLBuffer>> buffers_;
+};
 
 struct Queue {
   id<MTLDevice> dev = nil;
@@ -54,11 +73,16 @@ struct Queue {
   // (the M2 Ultra caps topk16_rows at 832 threads where the M5 allows 1024).
   uint32_t threads(const char* name, uint32_t want, bool shrink = false);
   View alloc(size_t bytes);  // shared storage, zeroed and locked (wire)
+  // What alloc may still take, in whole 16 KiB pages; a buffer over it throws std::length_error and is not made. A Mac
+  // stage of the advisor chain sets it to the memory it was admitted with; by default there is no limit.
+  size_t room = SIZE_MAX;
+  // Who unlocks the buffers alloc makes; by default nobody does, and they stay locked while the process lives.
+  Lease* lease = nullptr;
   // Locks [p, p+n) in memory (mlock): every buffer and every in-place weight page. Unlocked, macOS hands the pages a
   // slot has not touched yet to other processes and a GPU pass takes them back at once (on the M2 Ultra under a
   // ballast: ~13 GB in one pass, while the ballast had pushed available memory to 12 GB), so the start's plan would
   // not be held; locked, the 4 x 262,144 server holds its ~95 GB from the start at the same speed.
-  static void wire(const void* p, size_t n);
+  static bool wire(const void* p, size_t n);  // false: the system refused
   // Unlocks a buffer the model drops while loading (Model::to_q4: the FP8 source of a Q4 projection, wrapped in place,
   // whose file pages would otherwise stay locked beside the Q4 copy: about half the projections' bytes again).
   static void unwire(const View& v);
@@ -84,6 +108,19 @@ struct Queue {
   // Encodes a GPU copy of bytes from src to dst into the current command buffer (a blit pass between the compute
   // encoders, ordered with them; multiples of 4 bytes). Nothing runs before the next flush() or sync().
   void copy(View src, View dst, size_t bytes);
+};
+
+// While it lives, `lease` owns what the queue's alloc locks.
+class Leased {
+ public:
+  Leased(Queue& q, Lease& lease) : q_(q), before_(std::exchange(q.lease, &lease)) {}
+  ~Leased() { q_.lease = before_; }
+  Leased(const Leased&) = delete;
+  Leased& operator=(const Leased&) = delete;
+
+ private:
+  Queue& q_;
+  Lease* before_;
 };
 
 // Measures on this GPU the per-thread element layouts kernels.metal hard-codes (kernel layout_probe): returns the
