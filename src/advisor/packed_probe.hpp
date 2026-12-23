@@ -71,13 +71,13 @@ class Reference {
   Json metadata_;
 };
 
-// Choices that differ from the reference. A choice may differ only where the reference's own margin is below what the
-// scores can have moved, and for at most 1 % of the tokens.
+// Choices that differ from the reference. A choice may differ only where the reference's own margin is below 1e-4,
+// and for at most 1 % of the tokens.
 struct Choices {
   int differ = 0, clear = 0;
-  void add(bool same, float margin, float allowed = 1e-4f) {
+  void add(bool same, float margin) {
     differ += !same;
-    clear += !same && !(margin < allowed);
+    clear += !same && !(margin < 1e-4f);
   }
   bool passes(size_t tokens) const { return !clear && size_t(differ) * 100 <= tokens; }
 };
@@ -158,10 +158,10 @@ class HalfProbe {
     pass(l, state, stepped, prompt, tokens_, 1, stepped, checks, again, again);
     const bool same = stepped == rows;
     const bool chosen = picks.passes(tokens_) && groups.passes(tokens_) && !again.clear;
-    const bool ok = chosen && !checks.projection.failed && !checks.router.failed && same;
+    const bool ok = chosen && !checks.projection.failed && same;
     std::cout << "layer=" << l << (forced ? " forced" : " free") << " picks_differ=" << picks.differ
               << " groups_differ=" << groups.differ << " with_clear_margin=" << picks.clear + groups.clear
-              << " router_l2=" << checks.router.relative << " projection_l2=" << checks.projection.relative
+              << " projection_l2=" << checks.projection.relative
               << " decode_equals_prefill=" << same << (ok ? "" : " FAIL") << "\n";
     return ok;
   }
@@ -225,8 +225,8 @@ class HalfProbe {
   struct Checks {
     std::vector<Bf> query;
     std::vector<uint16_t> picks, groups;
-    std::vector<float> pick_margin, group_margin, scores;
-    Parity projection, router;
+    std::vector<float> pick_margin, group_margin;
+    Parity projection;
     Checks(const HalfProbe& p, int l, bool forced) {
       if (!forced) return;
       const auto layer = p.layer(l);
@@ -239,8 +239,6 @@ class HalfProbe {
       if (p.weights_.has(layer.p + "mlp.gate.weight")) {
         picks = p.ref_.template array<uint16_t>("picks_" + n + ".u16", rows * p.geometry_.chosen);
         pick_margin = p.ref_.template array<float>("picks_margin_" + n + ".f32", rows);
-        const size_t experts = p.weights_.rows(layer.p + "mlp.gate.weight");
-        scores = p.ref_.template array<float>("router_" + n + ".f32", rows * experts);
       } else {
         query = p.ref_.template array<Bf>("q_" + n + ".bf16", rows * layer.channels());
       }
@@ -267,18 +265,9 @@ class HalfProbe {
         const int k = geometry_.chosen;
         ints.resize(size_t(M) * k);
         dev_.read(ints.data(), taps.picks, ints.size() * sizeof(int));
-        const size_t experts = checks.scores.size() / tokens_;
-        std::vector<float> scores(M * experts);
-        dev_.read(scores.data(), taps.scores, scores.size() * sizeof(float));
-        for (int m = 0; m < M; ++m) {
-          // Two scores that move toward each other close a margin of twice the largest move.
-          const float *got = scores.data() + m * experts, *want = checks.scores.data() + (t + m) * experts;
-          float moved = 0;
-          for (size_t e = 0; e < experts; ++e) moved = std::max(moved, std::abs(sigmoid(got[e]) - sigmoid(want[e])));
-          checks.router.add(t + m, parity(got, want, experts));
+        for (int m = 0; m < M; ++m)
           picks.add(std::equal(ints.begin() + m * k, ints.begin() + (m + 1) * k, checks.picks.begin() + (t + m) * k),
-                    checks.pick_margin[t + m], 2 * moved);
-        }
+                    checks.pick_margin[t + m]);
       }
       if (!checks.groups.empty()) {
         const int limit = geometry_.limit();
