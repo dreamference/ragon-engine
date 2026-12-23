@@ -1,0 +1,107 @@
+// The three stages of the Mac chain under the advisor's own runtime (pair.hpp): the greedy loop on stage 0 and a stage
+// server on each of the others, over encrypted links on loopback, with the layers on the CPU. The answer must be the one
+// the stages give when they are called in turn. Host only. `ragon-mac-stage-chain-tests tests/flash_next`.
+#include <chrono>
+#include <cstdio>
+#include <thread>
+
+#include "advisor/pair.hpp"
+#include "link/link.hpp"
+#include "link/secure.hpp"
+#include "mac_stage_tiny.hpp"
+
+using namespace mac_stage_tiny;
+using namespace ragon::advisor;
+using namespace ragon::link;
+
+namespace {
+
+int failures = 0;
+void check(bool ok, const std::string& what) {
+  std::printf("%s %s\n", ok ? "ok  " : "FAIL", what.c_str());
+  if (!ok) ++failures;
+}
+
+OwnKey key(uint8_t n) {
+  Ed25519Key seed;
+  for (size_t i = 0; i < seed.size(); ++i) seed[i] = uint8_t(n * 41 + i * 7);
+  return key_from_seed(seed);
+}
+LinkConfig config(uint32_t stage, bool listen, const OwnKey& own, const OwnKey& peer, uint16_t port, uint32_t row_bytes) {
+  LinkConfig c;
+  c.listen = listen, c.host = "127.0.0.1", c.port = port, c.key = own, c.pinned = {peer.pub};
+  c.me.build = "mac-chain-test", c.me.manifest = "tiny", c.me.row_bytes = row_bytes, c.me.stage = stage, c.me.stages = 3;
+  return c;
+}
+
+// Each server on its own thread, stopped before its links go.
+struct Served {
+  StageServer server;
+  std::thread thread;
+  Served(StageModel& m, Link& up, Link* down) : server(m, up, 1, nullptr, down), thread([this] { server.run(); }) {}
+  ~Served() { server.stop(), thread.join(); }
+};
+
+std::vector<uint32_t> in_turn(CpuStage& a, CpuStage& b, CpuStage& c, const std::vector<uint32_t>& prompt, size_t n, std::vector<Pick>* picks) {
+  std::vector<uint32_t> out;
+  std::vector<uint8_t> rows;
+  a.model.open(9), b.model.open(9), c.model.open(9);
+  for (auto step = prompt; out.size() < n; step = {out.back()}) {
+    const uint32_t T = uint32_t(step.size());
+    rows.resize(size_t(T) * a.model.row_bytes());
+    a.model.run_tokens(9, step.data(), T), a.model.read_rows(rows.data());
+    b.model.run_rows(9, rows.data(), T), b.model.read_rows(rows.data());
+    c.model.run_rows(9, rows.data(), T);
+    picks->push_back(c.model.pick()), out.push_back(picks->back().token);
+  }
+  a.model.close(9), b.model.close(9), c.model.close(9);
+  return out;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  try {
+    if (argc != 2) throw std::runtime_error("usage: ragon-mac-stage-chain-tests tests/flash_next");
+    const fixture::Dir d;
+    write(d.path, argv[1]);
+    const auto prompt = text();
+    write_rows(d.path, prompt);
+    CpuStage a(d.path, 0), b(d.path, 1), c(d.path, 2);
+    std::vector<Pick> want;
+    const auto tokens = in_turn(a, b, c, prompt, 6, &want);
+
+    const OwnKey k0 = key(1), k1 = key(2), k2 = key(3);
+    const uint32_t row = a.model.row_bytes();
+    Link c_up(config(2, true, k2, k1, 0, row));
+    const Served last(c.model, c_up, nullptr);
+    Link b_down(config(1, false, k1, k2, c_up.port(), row));
+    Link b_up(config(1, true, k1, k0, 0, row));
+    const Served middle(b.model, b_up, &b_down);
+    Link a_down(config(0, false, k0, k1, b_up.port(), row));
+    if (!b_down.wait_up(Ms(5000)) || !a_down.wait_up(Ms(5000))) throw std::runtime_error("the links did not come up");
+    Driver driver(a.model, &a_down);
+    GenerateConfig g;
+    g.max_new = 6;
+    for (const char* what : {"the runtime's answer is that of the stages called in turn", "and again in its next conversation"}) {
+      const Answer got = driver.generate(prompt, g);
+      bool same = got.end == Answer::End::kMaxNew && got.tokens == tokens && got.picks.size() == want.size();
+      for (size_t i = 0; same && i < want.size(); ++i) same = got.picks[i].digest == want[i].digest;
+      check(same, what + (got.why.empty() ? "" : ": " + got.why));
+    }
+    // A stage that fails ends the conversation with its reason, and holds nothing afterwards; the next one runs.
+    b.counts.fail_in = 1;
+    const Answer broken = driver.generate(prompt, g);
+    check(broken.end == Answer::End::kFailed && broken.why.find("the GPU stopped") != std::string::npos, "a stage that fails is named: " + broken.why);
+    check(driver.generate(prompt, g).tokens == tokens, "and the conversation after it is whole");
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while ((b.counts.drops < b.counts.starts || c.counts.drops < c.counts.starts) && std::chrono::steady_clock::now() < end)
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    check(a.counts.starts == 5 && a.counts.drops == 5 && b.counts.starts == b.counts.drops && c.counts.starts == c.counts.drops,
+          "every stage has dropped every conversation's state");
+  } catch (const std::exception& e) {
+    check(false, e.what());
+  }
+  std::printf("%s\n", failures ? "FAIL" : "all ok");
+  return failures ? 1 : 0;
+}

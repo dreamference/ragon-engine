@@ -53,6 +53,11 @@ RangeState LayerRange::state(Queue& q) const {
   return s;
 }
 
+void RangeState::unwire() const {
+  for (const Layer& l : layers)
+    for (const View& v : {l.delta.conv, l.delta.S, l.sparse.k, l.sparse.v, l.sparse.index, l.sparse.tail, l.history}) Queue::unwire(v);
+}
+
 void LayerRange::encode(Queue& q, View h, View table, RangeState& state, uint32_t T, const std::function<void(uint32_t)>& after) const {
   if (!T || T > rows_) throw std::length_error("a pass is 1 to " + std::to_string(rows_) + " tokens");
   if (T > capacity_ || state.pos > capacity_ - T) throw std::length_error("the session is full: " + std::to_string(capacity_) + " tokens");

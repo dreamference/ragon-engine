@@ -45,8 +45,13 @@
 /src/advisor/mac_stage_run.hpp                @dreamference/engine
 /src/advisor/mac_stage_run.cpp                @dreamference/engine
 /src/advisor/mac_stage_metal.mm               @dreamference/engine
+/src/advisor/mac_stage_model.hpp              @dreamference/engine
+/src/advisor/mac_stage_model.cpp              @dreamference/engine
 /src/advisor/stage_model.hpp                  @dreamference/engine
 /src/advisor/stage_model.cpp                  @dreamference/engine
+/tests/mac_stage_model_tests.cpp              @dreamference/engine
+/tests/mac_stage_chain_tests.cpp              @dreamference/engine
+/tests/mac_stage_tiny.hpp                     @dreamference/engine
 /tools/ragon_mac_stage.cpp                    @dreamference/engine
 /tests/mac_stage_command_tests.cpp            @dreamference/engine
 /tests/mac_stage_fixture.hpp                  @dreamference/engine

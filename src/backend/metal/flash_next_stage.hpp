@@ -18,6 +18,10 @@ namespace ragon::metal::flash_next {
 
 // One session on a range: `pos` tokens so far. Not copied: a copy would share the buffers and count its own tokens.
 struct RangeState {
+  RangeState() = default;
+  RangeState(RangeState&&) = default;
+  RangeState& operator=(RangeState&&) = default;
+  void unwire() const;  // unlocks its buffers, for a state that is dropped (Queue::unwire)
   struct Layer {
     State delta;
     SparseState sparse;
@@ -39,6 +43,7 @@ class LayerRange {
   // What the layer encoded last has chosen, while `after` runs and the caller has waited for the GPU.
   View experts() const { return moe_scratch_->expert; }
   View groups() const { return sparse_scratch_ ? sparse_scratch_->chosen : View{}; }
+  const Shape& shape() const { return shape_; }  // the streams' S and D
   uint32_t table_width() const { return table_width_; }  // of a token's rows of the n-gram table; 0: no layer reads it
   // Encodes the layers on h [T][S][D], in place, and moves the state on by T tokens. `table` [T][table_width()]: the
   // tokens' unpacked table rows. Throws std::length_error, with nothing encoded, for more tokens than the pass or the

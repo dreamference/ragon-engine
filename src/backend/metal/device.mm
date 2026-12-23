@@ -7,6 +7,7 @@
 #include <cstring>
 #include <sys/mman.h>
 #include <map>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -72,6 +73,12 @@ uint32_t Queue::threads(const char* name, uint32_t want, bool shrink) {
 }
 
 View Queue::alloc(size_t bytes) {
+  if (room != SIZE_MAX) {
+    constexpr size_t kPage = 16384;
+    if (bytes > room || (bytes + kPage - 1) / kPage * kPage > room)
+      throw std::length_error("metal: a buffer of " + std::to_string(bytes) + " bytes is over the " + std::to_string(room) + " left of what was admitted");
+    room -= (bytes + kPage - 1) / kPage * kPage;
+  }
   id<MTLBuffer> b = [dev newBufferWithLength:(bytes ? bytes : 16) options:MTLResourceStorageModeShared];
   if (!b) die("buffer allocation", nil);
   std::memset([b contents], 0, [b length]);
