@@ -10,6 +10,7 @@
 #include <map>
 #include <random>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "backend/metal/flash_next_stage.hpp"
@@ -389,13 +390,16 @@ void small(Queue& q, const std::string& dir) {
 
 // Single layers of the checkpoint from given streams, every token, against the published code in float64. A float32 sum
 // can round an activation the other way, a whole coarse step, so some tokens leave the bound; more of them than the
-// published code's own float32 run has (`over`) is an error.
-void alone(Queue& q, const Stage& stage, const ref::Tensors& f, uint32_t first, uint32_t last, const Floats& table, const std::vector<int64_t>& chunks) {
+// published code's own float32 run has (`over`) is an error. Without that rounding a token leaves the bound only where two
+// experts or key groups tie and float32 takes the other one: about one choice in 40,000 tokens, so two of 2,600 may.
+void alone(Queue& q, const Stage& stage, const ref::Tensors& f, uint32_t first, uint32_t last, const Floats& start, const Floats& table, const std::vector<int64_t>& chunks) {
   const size_t D = 2560, W = 4 * D, budget = 512;
   for (uint32_t i = first; i < last; ++i) {
     const std::string n = std::to_string(i);
-    const Floats in = f.floats("in.streams." + n), want = f.floats("all.streams." + n);
-    const auto ten = f.ints("all.experts." + n), over = f.ints("over." + n);
+    const bool rounded = f.all().contains("over." + n);
+    const Floats in = rounded ? f.floats("in.streams." + n) : i == first ? start : f.floats("all.streams." + std::to_string(i - 1));
+    const Floats want = f.floats("all.streams." + n);
+    const auto ten = f.ints("all.experts." + n), over = rounded ? f.ints("over." + n) : std::vector<int64_t>{2, 2, 2};
     const size_t T = in.size() / W;
     const fn::LayerRange layer(q, *stage.weights, *stage.buffers, kRoot, i, i + 1, budget, uint32_t(T));
     const auto count = [&](const Passed& got) {
@@ -410,14 +414,14 @@ void alone(Queue& q, const Stage& stage, const ref::Tensors& f, uint32_t first, 
       }
       std::sort(off.begin(), off.end());
       std::printf("     layer %u alone: a tenth of the tokens within %.1e, half %.1e, nine tenths %.1e, all %.1e\n", i, off[T / 10], off[T / 2], off[T * 9 / 10], off[T - 1]);
-      return std::pair(outside, others);
+      return std::tuple(outside, others, off[T / 2]);
     };
     const auto keeps = [](uint32_t) { return true; };
     const Passed got = run(q, layer, in, table, chunks, W, budget, keeps);
-    const auto [outside, others] = count(got);
+    const auto [outside, others, half] = count(got);
     check(outside <= size_t(over[0]) && others <= size_t(over[1]),
           "layer " + n + " alone, of " + std::to_string(T) + " tokens " + std::to_string(outside) + " outside the bound and " + std::to_string(others) +
-              " with another expert; the published code in float32 " + std::to_string(over[0]) + " and " + std::to_string(over[1]));
+              " with another expert; allowed " + std::to_string(over[0]) + " and " + std::to_string(over[1]));
     if (f.all().contains("all.groups." + n)) {
       const auto g = f.ints("all.groups." + n);
       size_t off = 0, rows = 0;
@@ -427,10 +431,12 @@ void alone(Queue& q, const Stage& stage, const ref::Tensors& f, uint32_t first, 
         for (size_t j = 0; j < budget && g[t * budget + j] >= 0; ++j) bad += !std::binary_search(mine, mine + std::min<size_t>(budget, (t + 1) / 4), uint32_t(g[t * budget + j]));
         off += bad, rows += bad > 0;
       }
-      std::printf("     layer %u alone: %zu key groups differ, in %zu tokens\n", i, off, rows);
+      check(rows <= size_t(over[2]), "layer " + n + " alone, " + std::to_string(off) + " key groups differ, in " + std::to_string(rows) +
+                                         " tokens; allowed " + std::to_string(over[2]));
     }
-    const auto [lost, _] = count(run(q, layer, in, table, chunks, W, budget, keeps, false));
-    check(lost > size_t(over[0]), "layer " + n + " alone, caught: the state not carried (" + std::to_string(lost) + " tokens)");
+    const double far = std::get<2>(count(run(q, layer, in, table, chunks, W, budget, keeps, false)));
+    // Not by its count: rounding alone puts nine tenths of layer 1's tokens outside the bound.
+    judge("layer " + n + " alone, the median token", rounded ? 2 * f.floats("half." + n)[0] : ref::kStreams, half, "the state not carried", far);
   }
 }
 
@@ -447,6 +453,7 @@ void real(Queue& q, const std::string& dir, const std::string& file) {
     }
     return last == 48 && (name == "lm_head.weight" || name.starts_with(kRoot + "hyper_connection_mixer."));
   };
+  if (first >= last) throw std::runtime_error(file + " has no layer to compare");
   const Stage stage(q, t, dir, ours);
   const size_t D = 2560, W = 4 * D, budget = 512;
   const auto ids64 = f.ints("tokens"), chunks = f.ints("chunks");
@@ -472,9 +479,6 @@ void real(Queue& q, const std::string& dir, const std::string& file) {
   } else {
     in = ref::Tensors(dir + "/streams.safetensors").floats("streams");
   }
-  if (f.all().contains("over." + std::to_string(first))) return alone(q, stage, f, first, last, table, chunks);
-  const auto pinned = f.ints("rows");
-  const std::string at = "layers " + std::to_string(first) + " to " + std::to_string(last - 1);
   // The kernels on real weights: a layer's experts, the table's injection, and sparse attention at the published budget
   // of 512 groups, below it, across it and above it.
   const bool unrounded = f.all().contains("unrounded");  // kernels built without their rounding: only the streams count
@@ -490,39 +494,24 @@ void real(Queue& q, const std::string& dir, const std::string& file) {
       for (const auto& [pos, T] : passes) attention(q, stage, *l.sparse, kLayers + std::to_string(i) + ".self_attn.", pos, T, where + "'s sparse attention");
   }
 
+  alone(q, stage, f, first, last, in, table, chunks);
+  if (!unrounded) return;
+  // The same layers one after the other. A tie decided the other way moves every later token, so what holds each layer to
+  // 2^-9 above says nothing here: the bound is how far the published code's float32 run gets from its float64 run.
+  const auto pinned = f.ints("rows");
+  const std::string at = "layers " + std::to_string(first) + " to " + std::to_string(last - 1);
   const fn::LayerRange range(q, *stage.weights, *stage.buffers, kRoot, first, last, 512, uint32_t(ids64.size()));
-  const auto keeps = [&](uint32_t i) { return f.all().contains("out.streams." + std::to_string(i)) || i == last - 1; };
+  const auto keeps = [&](uint32_t i) { return i == last - 1; };
   const Passed got = run(q, range, in, table, chunks, W, budget, keeps);
   const auto pin = [&](const Floats& v, size_t width) {
     Floats r;
     for (const int64_t p : pinned) r.insert(r.end(), v.begin() + long(size_t(p) * width), v.begin() + long(size_t(p + 1) * width));
     return r;
   };
-  const Floats bound = f.all().contains("bound") ? f.floats("bound") : Floats(last - first, float(ref::kStreams));
-  for (uint32_t i = first; i < last; ++i) {
-    const std::string n = std::to_string(i);
-    std::vector<int64_t> mine = sorted(got.experts.at(i)), e;
-    for (const int64_t p : pinned) e.insert(e.end(), mine.begin() + long(p * 10), mine.begin() + long((p + 1) * 10));
-    const auto want = f.ints("out.experts." + n);
-    size_t bad = 0, off = 0;
-    for (size_t p = 0; p < pinned.size(); ++p) bad += !std::equal(want.begin() + long(p * 10), want.begin() + long((p + 1) * 10), e.begin() + long(p * 10));
-    if (f.all().contains("out.groups." + n)) {
-      const auto g = f.ints("out.groups." + n);
-      for (size_t p = 0; p < pinned.size(); ++p) {
-        const auto* row = &g[p * budget];
-        const uint32_t* mine = &got.groups.at(i)[size_t(pinned[p]) * budget];
-        for (size_t j = 0; j < budget && row[j] >= 0; ++j) off += !std::binary_search(mine, mine + std::min<size_t>(budget, size_t(pinned[p] + 1) / 4), uint32_t(row[j]));
-      }
-    }
-    const std::string text = "layer " + n + " against the published code: " + std::to_string(bad) + " of " + std::to_string(pinned.size()) + " rows with another expert, " + std::to_string(off) + " key groups differ";
-    if (i < 2) check(bad == 0 && off == 0, text);
-    else std::printf("     %s\n", text.c_str());
-    if (f.all().contains("out.streams." + n)) {
-      const Floats mine2 = pin(got.streams.at(i), W), w = f.floats("out.streams." + n);
-      const double err = ref::worst(mine2, w, D);
-      check(err <= bound[i - first], "layer " + n + "'s four streams against the published code: " + sci(err) + ", bound " + sci(bound[i - first]));
-    }
-  }
+  const Floats worst = f.floats("worst"), end = pin(f.floats("all.streams." + std::to_string(last - 1)), W);
+  const double bound = std::max<double>(ref::kStreams, *std::max_element(worst.begin(), worst.end()));
+  const double err = ref::worst(pin(got.streams.at(last - 1), W), end, D);
+  check(err <= bound, at + " in a chain, six tokens' streams: " + sci(err) + ", bound " + sci(bound));
   if (last == 48) {
     const fn::Head head(q, *stage.weights, *stage.buffers, kRoot + "hyper_connection_mixer.", "lm_head.weight", uint32_t(pinned.size()));
     const View logits = q.alloc(pinned.size() * head.vocabulary() * 4);
@@ -540,9 +529,6 @@ void real(Queue& q, const std::string& dir, const std::string& file) {
     }
     check(first_ones == pinned.size() && worst <= bound.back(), "the logits: the same first token in " + std::to_string(first_ones) + " rows, the 64 largest within " + sci(worst));
   }
-  const Passed fresh = run(q, range, in, table, {chunks.begin(), chunks.begin() + 2}, W, budget, keeps, false);
-  const Floats a(fresh.streams.at(last - 1).begin() + long(512 * W), fresh.streams.at(last - 1).end()), b(got.streams.at(last - 1).begin() + long(512 * W), got.streams.at(last - 1).begin() + long(1024 * W));
-  check(ref::worst(a, b, D) > bound.back(), at + ", caught: the state not carried");
 }
 
 }  // namespace
