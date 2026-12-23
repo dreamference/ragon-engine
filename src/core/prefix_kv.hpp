@@ -38,9 +38,10 @@ class ArenaAlloc {
  public:
   ArenaAlloc(size_t size, size_t align);
   // false: no free range is large enough, or bytes is 0 (a zero-length range would share its offset with the next
-  // allocation, and releasing one would free the other's bytes).
+  // allocation, and releasing one would free the other's bytes). One that throws std::bad_alloc has changed nothing.
   bool alloc(size_t bytes, size_t* offset);
-  void release(size_t offset);
+  // Allocates nothing (the range's own map entry moves back to the free ones), so a store can be emptied without memory.
+  void release(size_t offset) noexcept;
   size_t size() const { return size_; }
   size_t in_use() const { return in_use_; }
 
@@ -122,7 +123,12 @@ class PrefixKvTree {
   // false when no leaf is left to evict.
   bool evict_lru_leaf(const std::vector<int>& keep = {});
 
-  void clear();  // everything released, every page dropped (a cold engine)
+  // Everything released, every page dropped (a cold engine). The tree itself allocates nothing here. In buffer mode
+  // (the advisor's store) it also empties a tree that an insert or add_state left half changed when it ran out of
+  // memory: after std::bad_alloc from one, call it first. Paged mode has no such promise: an insert takes its page
+  // references before the node that holds them exists, so one that throws can leave references the tree does not know,
+  // and Ops::drop may allocate in the pool.
+  void clear();
   size_t bytes() const { return bytes_; }
   size_t budget() const { return budget_; }
   int nodes() const;     // live nodes, the root excluded
