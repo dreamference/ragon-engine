@@ -2592,7 +2592,9 @@ kernel void mxfp8_round(device const uint4* x [[buffer(0)]], device uint4* y [[b
 // Weights and scales at a 4-byte boundary. One simdgroup a row, 32 values a lane and step.
 // The scale goes on the weights, in two factors: the GPU reads a float below 2^-126 as zero, and 2^(byte - 127) is one
 // at byte 0, the smallest weights below byte 10. So blocks under byte 64 are summed 2^16 larger, those from 192 on 2^16
-// smaller. Every byte gives its value where the products w x and their sums are normal floats; 255 is not a number.
+// smaller. Exact where the products w x and every sum of them, a lane's too, are 0 or normal floats: for the scales a stage
+// may hold and the activations named there (stage_ranges.hpp). The scale 255 and the codes 0x7F and 0xFF are not numbers,
+// and neither is a row's product with one: a look at the codes at load would page in 0.98 GB a stage.
 kernel void gemv_mxfp8(device const float* x [[buffer(0)]], device const uchar* w [[buffer(1)]],
                        device const uchar* sc [[buffer(2)]], device float* y [[buffer(3)]],
                        constant GemvArgs& a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
@@ -2609,7 +2611,9 @@ kernel void gemv_mxfp8(device const float* x [[buffer(0)]], device const uchar* 
     const uint4 q[2] = {uint4(wp[2 * s]), uint4(wp[2 * s + 1])};
     const int byte = sr[s], more = byte < 64 ? 16 : byte < 192 ? 0 : -16;
     const float up = as_type<float>(uint(byte + 8 + more) << 23);  // fp8x2's 2^8 with it
-    const float back = byte == 255 ? NAN : as_type<float>(uint(127 - more) << 23);
+    // Seven set bits and one more carry into the eighth.
+    const uint4 nan = (((q[0] & 0x7F7F7F7Fu) + 0x01010101u) | ((q[1] & 0x7F7F7F7Fu) + 0x01010101u)) & 0x80808080u;
+    const float back = byte == 255 || any(nan != 0) ? NAN : as_type<float>(uint(127 - more) << 23);
     float2 v[16];
     for (uint i = 0; i < 8; ++i) {
       const uint word = q[i / 4][i % 4];

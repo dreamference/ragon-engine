@@ -5,6 +5,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -125,8 +126,21 @@ class Tensors {
 };
 
 inline double e4m3(uint8_t b) {
+  if ((b & 127) == 127) return NAN;
   const int e = b >> 3 & 15, m = b & 7;
   return (b & 128 ? -1 : 1) * (e ? std::ldexp(1 + m / 8.0, e - 7) : std::ldexp(m / 8.0, -6));
+}
+// The value of every E4M3 code by counting, without the decoder above: from 0 each code is one step more, of 2^-9 up to
+// the code 16 and twice as large after every eighth from there; 127, after 448, is not a number. The top bit is the sign.
+inline std::array<double, 256> e4m3_codes() {
+  std::array<double, 256> t{};
+  double v = 0, step = 1.0 / 512;
+  for (size_t c = 0; c < 127; ++c, v += step) {
+    if (c >= 16 && c % 8 == 0) step *= 2;
+    t[c] = v, t[c + 128] = -v;
+  }
+  t[127] = t[255] = NAN;
+  return t;
 }
 inline double e2m1(uint8_t v) {
   static const double m[] = {0, 0.5, 1, 1.5, 2, 3, 4, 6};
@@ -150,7 +164,7 @@ struct Matrix {
   bool rounds = false;   // MXFP8: the input is rounded to the same format first
 };
 
-// E4M3 codes, 32 of them times 2^(their scale byte - 127); the byte 255 is not a number.
+// E4M3 codes, 32 of them times 2^(their scale byte - 127); the byte 255 is not a number, nor are the codes 0x7F and 0xFF.
 inline std::vector<double> mxfp8(const std::vector<uint8_t>& codes, const std::vector<uint8_t>& scales) {
   std::vector<double> w(codes.size());
   for (size_t j = 0; j < w.size(); ++j) w[j] = scales[j / 32] == 255 ? NAN : std::ldexp(e4m3(codes[j]), scales[j / 32] - 127);
