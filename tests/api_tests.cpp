@@ -1493,6 +1493,8 @@ int main() {
     // parameter quotes; its end is the end of a line and of a code span.
     EXPECT(sends(open + "grep '\n@' ```\n" + close + "@", open + "grep '\n</think>' ```\n" + close + "|END", bash));
     EXPECT(sends(open + "echo '</tool_call>\n@'\n@" + close + "\n@", open + "echo '</tool_call>\n</think>'\n</think>" + close + "\n|END", bash));
+    // As for the parser, a quoted "</tool_call>" does end the call right after a "</function>".
+    EXPECT(sends(open + "echo '</function>\n</tool_call>\n@", open + "echo '</function>\n</tool_call>\n|END", bash));
     EXPECT(sends("a ` b\n" + open + "x" + close + "@", "a ` b\n" + open + "x" + close + "|END", bash));
     EXPECT(sends("<tool_call>\n<parameter=bash>\n@", "<tool_call>\n<parameter=bash>\n</think>", bash));
     // A marker that opens or ends no call is text like any other.
@@ -1503,6 +1505,7 @@ int main() {
     EXPECT(sends("{\"end\": \"</tool_call>@\"}\n@", "{\"end\": \"</tool_call></think>\"}\n|END", bash));
     EXPECT(sends("```\n" + open + "x\n```\nSo.\n@", "```\n" + open + "x\n```\nSo.\n|END", bash));
     EXPECT(sends(open + "x\n@", open + "x\n|END", json::array()));  // without tools there are no calls
+    EXPECT(sends("a@b `\n@` c\n@", "a</think>b `\n</think>` c\n|END", json::array()));
     // A code span ends at a run of as many backticks as opened it. A backslash takes the backtick after it out of the
     // count, but not inside a span, and not one that a backslash escapes.
     EXPECT(sends("``a ` b\n@\nc`` d\n@", "``a ` b\n</think>\nc`` d\n|END", bash));
