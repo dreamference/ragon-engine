@@ -105,7 +105,7 @@ void small(const std::string& dir) {
   check(!same_bits(got, y), "activations rounded to MXFP8, caught: one zero without its sign");
 }
 
-// Files whose header does not say what they hold: refused, not read past their end.
+// Files whose header does not say what they hold: refused, not read past their end. And the weights of every scale byte.
 void reader() {
   namespace fs = std::filesystem;
   const fs::path dir = fs::temp_directory_path() / ("ragon-flash-next-" + std::to_string(std::random_device{}()));
@@ -166,6 +166,33 @@ void reader() {
   refused("scales of another shape", [](const Tensors& t) { matrix(t, "t"); });
   scales("BF16", "[2,1]");
   refused("scales of another type", [](const Tensors& t) { matrix(t, "t"); });
+
+  // Row n has the scale byte n in all its blocks: every code there, and 32 weights of 256 against inputs of 1.
+  const auto rows = [&](size_t K, const auto& code) {
+    const std::string k = std::to_string(K), end = std::to_string(256 * K), all = std::to_string(256 * K + 8 * K);
+    write(tensor("t", "F8_E4M3", ("[256," + k + "]").c_str(), ("[0," + end + "]").c_str()) + "," +
+              tensor("t_scale", "U8", ("[256," + std::to_string(K / 32) + "]").c_str(), ("[" + end + "," + all + "]").c_str()), 0);
+    std::ofstream f(file, std::ios::binary | std::ios::app);
+    for (size_t i = 0; i < 256 * K; ++i) f.put(char(code(i % K)));
+    for (size_t i = 0; i < 8 * K; ++i) f.put(char(i / (K / 32)));
+    f.close();
+    return matrix(Tensors(file), "t");
+  };
+  const Matrix codes = rows(256, [](size_t k) { return k; }), ones = rows(32, [](size_t) { return 0x78; });
+  const auto sums = product(ones, std::vector<double>(32, 1));
+  size_t wrong = 0, off = 0;
+  double scale = 1;
+  for (int i = 0; i < 127; ++i) scale /= 2;
+  for (size_t n = 0; n < 256; ++n, scale *= 2) {
+    for (size_t k = 0; k < 256; ++k) {
+      const double w = codes.w[n * 256 + k];
+      wrong += n == 255 ? !std::isnan(w) : w != scale * e4m3(uint8_t(k));
+    }
+    off += n == 255 ? !std::isnan(sums[n]) : sums[n] != scale * 8192;
+  }
+  check(wrong == 0, "MXFP8 weights, every code under every scale byte: " + std::to_string(wrong) + " of 65536 wrong");
+  check(off == 0, "MXFP8 products of 32 weights of 256, every scale byte: " + std::to_string(off) + " of 256 wrong");
+  check(sums[0] == 0x1p-114 && sums[1] == 0x1p-113, "MXFP8 products, scale bytes 0 and 1: 2^-114 and 2^-113");
   fs::remove(file);
   fs::remove(dir);
 }

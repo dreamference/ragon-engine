@@ -146,24 +146,30 @@ void parallel(size_t n, const F& f) {
 
 struct Matrix {
   size_t N = 0, K = 0;
-  std::vector<float> w;  // exact: E4M3 times a power of two, or BF16
+  std::vector<double> w;  // exact: BF16, or E4M3 times a power of two, which reaches 2^136, past a float
   bool rounds = false;   // MXFP8: the input is rounded to the same format first
 };
+
+// E4M3 codes, 32 of them times 2^(their scale byte - 127); the byte 255 is not a number.
+inline std::vector<double> mxfp8(const std::vector<uint8_t>& codes, const std::vector<uint8_t>& scales) {
+  std::vector<double> w(codes.size());
+  for (size_t j = 0; j < w.size(); ++j) w[j] = scales[j / 32] == 255 ? NAN : std::ldexp(e4m3(codes[j]), scales[j / 32] - 127);
+  return w;
+}
 
 inline Matrix matrix(const Tensors& t, const std::string& name) {
   const Tensor& i = t.at(name);
   if (i.shape.size() != 2) throw std::runtime_error(name + " is not a matrix");
   Matrix m{size_t(i.shape[0]), size_t(i.shape[1]), {}, i.dtype == "F8_E4M3"};
   if (!m.rounds) {
-    m.w = t.floats(name);
+    const auto w = t.floats(name);
+    m.w.assign(w.begin(), w.end());
     return m;
   }
   const Tensor& scale = t.at(name + "_scale");
   if (scale.dtype != "U8" || i.shape[1] % 32 || scale.shape != std::vector<uint64_t>{i.shape[0], i.shape[1] / 32})
     throw std::runtime_error(name + " does not have a scale byte for each 32 values");
-  const auto b = t.raw(name), s = t.raw(name + "_scale");
-  m.w.resize(b.size());
-  for (size_t j = 0; j < b.size(); ++j) m.w[j] = float(std::ldexp(e4m3(b[j]), s[j / 32] - 127));
+  m.w = mxfp8(t.raw(name), t.raw(name + "_scale"));
   return m;
 }
 
@@ -207,12 +213,12 @@ std::vector<R> product(const Matrix& m, const std::vector<R>& x, std::vector<dou
   if (m.rounds)
     for (size_t t = 0; t < T; ++t) round_mxfp8(&x[t * m.K], m.K, &in[t * m.K]);
   parallel(m.N, [&](size_t n) {
-    const float* w = &m.w[n * m.K];
+    const double* w = &m.w[n * m.K];
     for (size_t t = 0; t < T; ++t) {
       const R* v = &in[t * m.K];
       y[t * m.N + n] = sum<R>(m.K, [&](size_t k) { return R(w[k]) * v[k]; });
       if (size)
-        for (size_t k = 0; k < m.K; ++k) (*size)[t * m.N + n] += std::fabs(double(w[k]) * double(v[k]));
+        for (size_t k = 0; k < m.K; ++k) (*size)[t * m.N + n] += std::fabs(w[k] * double(v[k]));
     }
   });
   return y;
