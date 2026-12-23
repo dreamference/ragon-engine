@@ -563,6 +563,14 @@ void journal_deaths(const fs::path& root) {
     check(read_text(dir / "progress.txt") == torn && read_text(dir / "rows-0.bf16") == bytes(0),
           "a file of a killed run was changed");
   }
+  // A record that does not open cannot be rewound, and is not called damaged. An account that no file mode stops, such
+  // as root, opens it all the same.
+  const auto locked = root / "whole/progress.txt";
+  fs::permissions(locked, fs::perms::owner_read);
+  if (!std::fstream(locked, std::ios::in | std::ios::app))
+    refuses("cannot read work record", refusal([&] { finish(root / "whole"); }));
+  fs::permissions(locked, fs::perms::owner_read | fs::perms::owner_write);
+  check(read_text(locked) == record, "a record that does not open was changed");
   // Three states each of the last closed rows after eight lines, and of a file not known to be ours after three.
   check(refusals == 33, "damaged or doubtful rows were not all refused");
 }

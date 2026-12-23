@@ -203,7 +203,8 @@ class Journal {
     check(bool(record_.flush()), "cannot record progress");
   }
   void replay(const std::string& owner) {
-    record_.seekg(0);  // a file opened to append is read from its end on macOS and from its start on Linux
+    // A file opened to append is read from its end on macOS and from its start on Linux.
+    check(bool(record_.seekg(0, std::ios::beg)), "cannot read work record");
     const std::string text{std::istreambuf_iterator<char>(record_), {}};
     check(text.ends_with('\n'), "damaged work record");
     record_.clear();
