@@ -81,37 +81,41 @@ std::vector<uint8_t> encode_picks(const std::vector<Pick>& picks);
 // False unless the payload holds exactly `rows` picks.
 bool decode_picks(const std::vector<uint8_t>& payload, uint32_t rows, std::vector<Pick>* picks);
 
-// The receive check (docs/stage-link.md sections 2-3) for one direction of one connection. It owns the rules that
-// make a lost, repeated or reordered frame visible: the frame counter, the fragment chain of a session's message and
-// the positions of its rows. A returned error is final: the connection closes.
+// The session messages one direction of a connection carries. Requests go down the stages (OPEN, ROWS, CANCEL, CLOSE),
+// answers (ACK, TOKEN, ERROR) come back up the same connections, or, in the stand-in ring, straight to stage 0.
+enum class Inbound { kRequests, kAnswers, kNothing };
+Inbound inbound(bool listen, uint32_t stage, uint32_t stages);
+
+// The receive check (docs/stage-link.md sections 2-3) for one direction of one connection. It owns what can be judged
+// from the bytes alone: the wire version, the epoch, the frame counter, known kinds and flags, the direction, nonzero
+// session numbers, the fragment chain and size of a message, and the shape of a ROWS chunk. It does not know which
+// sessions are open or where they stand: a complete message goes to the stage, whose admission judges its session and
+// its position. A returned error is final: the connection closes, and every session on it ends.
 class Checker {
  public:
-  Checker(uint32_t epoch, uint32_t row_bytes, uint32_t fragment_bytes, uint64_t max_message_bytes);
+  Checker(uint32_t epoch, uint32_t row_bytes, uint32_t fragment_bytes, uint64_t max_message_bytes, Inbound inbound);
 
   // Empty when the frame is acceptable; otherwise what was wrong.
   std::string check(const Header& h);
-  // Whether the session is open in this direction (OPEN seen, no CANCEL, CLOSE or ERROR since).
-  bool knows(uint32_t session) const { return sessions_.count(session) != 0; }
+  // Messages whose last fragment has not arrived: all the check keeps per session.
+  size_t open_messages() const { return messages_.size(); }
 
  private:
-  struct Session {
-    uint64_t end = 0;            // the position after the last row received
-    uint64_t draft_from = 0;     // with a DRAFT batch last: its first position; the next chunk may start in (from, end]
-    bool last_draft = false;
-    bool resume = false;         // opened with RESUME and no ROWS yet: the first chunk starts in [0, end]
-    bool in_message = false;     // fragments with MORE are open
-    Kind message_kind = Kind::Rows;
-    uint64_t message_bytes = 0;
-    uint32_t message_flags = 0;
+  struct Partial {
+    Kind kind = Kind::Rows;
+    uint32_t flags = 0;   // without MORE
+    uint64_t step = 0;    // ROWS: where the next fragment starts; other kinds: the message's step
+    uint32_t rows = 0;    // other kinds than ROWS: the message's rows
+    uint64_t bytes = 0;
   };
-  std::string check_rows(Session& s, const Header& h);
 
   uint32_t epoch_;
   uint32_t row_bytes_;
   uint32_t fragment_bytes_;
   uint64_t max_message_bytes_;
+  Inbound inbound_;
   uint32_t next_seq_ = 1;  // HELLO and HELLO_ACK were frame 0 of each direction
-  std::unordered_map<uint32_t, Session> sessions_;
+  std::unordered_map<uint32_t, Partial> messages_;
 };
 
 }  // namespace ragon::link

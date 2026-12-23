@@ -5,11 +5,13 @@
 // Host only, no model: the stand-in stage (link/standin.hpp) and tests/link_tests.cpp drive it.
 #pragma once
 
-#include <chrono>
+#include <list>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -81,6 +83,9 @@ struct Event {
 struct LinkStats {
   uint32_t epoch = 0;               // 0 while down
   uint64_t connections = 0;         // connections adopted so far
+  uint64_t releases = 0;            // epochs acknowledged by the local lifecycle consumer
+  size_t blocked_sends = 0;         // callers waiting on window credit
+  uint32_t pending = 0;             // validated candidate awaiting adoption
   std::string last_failure;         // the last connection attempt's or connection's end, in words
   std::vector<double> ping_rtt_ms;  // recent PING round trips, oldest first (at most 4,096)
   uint64_t tcp_bytes_sent = 0;      // this connection's TCP payload bytes the peer acknowledged (TLS records included)
@@ -89,30 +94,59 @@ struct LinkStats {
   uint64_t frames_received = 0;
 };
 
+// Registered owners outlive their registration. release_epoch runs outside the link lock and
+// returns after all model work for that epoch has quiesced and its sessions are closed.
+class EpochOwner {
+ public:
+  virtual void release_epoch(uint32_t epoch) = 0;
+ protected:
+  ~EpochOwner() = default;
+};
+
 class Link {
  public:
   explicit Link(LinkConfig cfg);  // starts the threads; throws when the listening port cannot be bound
+  using Write = std::function<int(SSL*, const void*, int)>;
+  using Decode = bool (*)(const uint8_t*, Header*);
+  Link(LinkConfig cfg, Write write, Decode decode_header = decode);
   ~Link();
   Link(const Link&) = delete;
   Link& operator=(const Link&) = delete;
 
   // Queues a session message for the connection `epoch`. Blocks while the session's window at the receiver is full
   // (back-pressure), at most `wait`: kWindowFull then. kPeerLost when the connection is down or not `epoch`.
-  // The link fills in epoch, seq and bytes and splits the message into fragments.
+  // kOom when queueing it cannot allocate (nothing queued or charged). The link fills in epoch, seq and bytes and
+  // splits the message into fragments. An OPEN sent here keeps its number (a caller supplying the number): kProtocol, and
+  // nothing queued, unless the number is above every OPEN's before it on this connection.
   Code send(uint32_t epoch, Header h, std::vector<uint8_t> payload, Ms wait);
+  // Numbers a conversation and queues its OPEN in one step, so OPENs are queued, written and delivered in the order of
+  // their numbers: nonzero, increasing, never given twice (*session; also when the OPEN could not be queued, and then
+  // nothing was). Never blocks: a new conversation has its whole window. Once the numbers are used up the connection is
+  // drained (kPeerLost) and the next one starts them again.
+  Code open(uint32_t epoch, Header h, std::vector<uint8_t> payload, uint32_t* session);
+  // Reserve a return address on a separate answer link. It stays unique while that connection is alive.
+  Code reserve_mailbox(uint32_t epoch, uint32_t* session);
   // The next event, waiting at most `wait`; false on timeout or when stopped.
-  bool next(Event* e, Ms wait);
+  bool next(Event* e, Ms wait, uint32_t expected_epoch = 0);
   // Notify the stage's shared waiter whenever an event becomes available on this link.
   void notify_on_event(std::shared_ptr<EventSignal> signal);
   const Identity& identity() const { return cfg_.me; }
+  void attach(EpochOwner& owner);
+  void detach(EpochOwner& owner);
+  void abort_epoch(uint32_t epoch, Code reason = Code::kPeerLost);
   uint32_t epoch() const;
   bool wait_up(Ms wait);
   LinkStats stats() const;
+  bool stopped() const;
   void stop();
   uint16_t port() const { return port_; }  // the bound port when listening (useful with port 0)
 
  private:
   struct Conn {
+    Conn() = default;
+    ~Conn();
+    Conn(Conn&& other) noexcept;
+    Conn& operator=(Conn&& other) noexcept;
     net::Socket fd = net::invalid;
     SSL* ssl = nullptr;
     uint32_t epoch = 0;
@@ -128,41 +162,73 @@ class Link {
   struct OutSession {
     std::deque<OutMsg> q;
     uint64_t outstanding = 0;  // payload bytes queued or sent and not yet credited back
+    bool opening = false;      // its OPEN is queued and its last fragment not yet written
   };
 
   void connector_loop();
   void acceptor_loop();
   void io_loop();
+  void lifecycle_loop();
+  void offer_locked(Conn c);
+  void check_pending_locked();
   SSL* handshake(net::Socket fd, std::string* why);
   std::optional<Conn> dial(std::string* why);
+  bool validate(Conn& c, bool dialer, std::string* why);
   bool hello_exchange(Conn& c, bool dialer, std::string* why);
   std::string identity_mismatch(const Identity& peer, uint64_t peer_window) const;
   void adopt_locked(Conn c);
   void drop(Code code, const std::string& why);
+  // The DOWN record is reserved at adoption.
   void drop_locked(Code code, const std::string& why);
+  void drop_oom();  // an allocation failed on the I/O thread: the connection ends
+  Code number_locked(uint32_t epoch, uint32_t* session);
+  Code enqueue_locked(Header h, std::vector<uint8_t> payload);  // kOom: nothing queued or charged
   bool fill_write_buffer();
   void handle_frame(const Header& h, const uint8_t* payload);
   void wake();
   static void close_conn(Conn& c);
 
   LinkConfig cfg_;
+  Write write_;
+  Decode decode_header_;
   std::unique_ptr<Tls> tls_;
   net::Socket listen_fd_ = net::invalid;
   uint16_t port_ = 0;
   net::Wake wake_;
 
+  std::mutex stop_mu_;
   mutable std::mutex mu_;
   std::condition_variable cv_;  // send() waiters, event waiters, the connector, wait_up()
   bool stopping_ = false;
+  net::Socket handshake_fd_ = net::invalid;  // borrowed while the helper validates a candidate
+  std::chrono::steady_clock::time_point pending_deadline_;
   std::optional<Conn> incoming_;  // a ready connection handed to the I/O thread
   uint32_t epoch_ = 0;
-  net::Socket conn_fd_ = net::invalid;              // the current connection's socket, for stats()
+  net::Socket conn_fd_ = net::invalid;  // the current connection's socket, for stats()
   uint64_t peer_window_ = 0;
   std::map<uint32_t, OutSession> out_;
-  std::map<uint32_t, uint64_t> credit_due_;  // payload bytes the stage took, to return to the sender
-  std::map<uint32_t, uint64_t> held_;        // payload bytes received and not yet taken, per session
-  std::deque<Event> events_;
+  uint32_t last_open_ = 0;     // last number issued for an OPEN or a return mailbox
+  uint32_t open_epoch_ = 0;    // the connection epoch_open_ belongs to
+  uint32_t epoch_open_ = 0;    // the highest number of an OPEN on that connection
+  uint32_t drain_epoch_ = 0;   // awaiting the I/O thread; no more session messages are admitted
+  Code drain_reason_ = Code::kPeerLost;
+  struct Received {
+    uint64_t held = 0;  // payload bytes received and not yet taken by the stage
+    uint64_t due = 0;   // payload bytes the stage took, to return to the sender as CREDIT
+  };
+  // Per session: made by the I/O thread with the first frame that brings bytes, so next() hands a message over
+  // without allocating; erased once nothing is held or due.
+  std::map<uint32_t, Received> received_;
+  std::list<Event> events_, reserved_down_;
   std::shared_ptr<EventSignal> event_signal_;
+  uint32_t draining_ = 0;
+  bool io_finished_ = false;
+  size_t owner_count_ = 0;
+  uint64_t releases_ = 0;
+  size_t blocked_sends_ = 0;
+  // Registration and callback lifetime are serialized separately: an owner may be blocked in send/next.
+  std::mutex owners_mu_;
+  std::vector<EpochOwner*> owners_;
   uint64_t connections_ = 0;
   std::string last_failure_;
   std::deque<double> rtt_ms_;
@@ -181,7 +247,7 @@ class Link {
   std::map<uint32_t, Message> assembling_;
   std::chrono::steady_clock::time_point last_rx_, next_ping_;
 
-  std::thread io_, helper_;
+  std::thread io_, helper_, lifecycle_;
 };
 
 }  // namespace ragon::link
