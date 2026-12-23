@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import ExitStack
+from functools import partial
 from pathlib import Path
 
 BINARY, KEYGEN, WINDOWS_BINARY = sys.argv[1:4]
@@ -20,12 +21,20 @@ PAIR, CHAIN = "RAGON_ADVISOR_WINDOWS_PAIR", "RAGON_ADVISOR_MAC_CHAIN"
 OFF, PAIR_ON, CHAIN_ON = {PAIR: "0"}, {PAIR: "1"}, {CHAIN: "1"}
 
 
-def obey_file_modes():
-    """In a child of root: drop the two rights that let root read a file of any mode."""
-    libc = ctypes.CDLL(None, use_errno=True)
-    for right in (1, 2):  # CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH
-        if libc.prctl(24, right, 0, 0, 0):  # PR_CAPBSET_DROP; it takes effect at exec
-            raise OSError(ctypes.get_errno(), "cannot drop a capability")
+def obey_file_modes(root):
+    """In a child of root, before exec: give up reading files of any mode, on every system."""
+    prctl = getattr(ctypes.CDLL(None), "prctl", None)
+    # Linux: PR_CAPBSET_DROP of CAP_DAC_OVERRIDE and CAP_DAC_READ_SEARCH.
+    if prctl and not any(prctl(24, right, 0, 0, 0) for right in (1, 2)):
+        return
+    try:
+        for path in (root, *root.rglob("*")):
+            os.chown(path, 65534, 65534)
+        os.setgroups([])
+        os.setgid(65534)
+        os.setuid(65534)
+    except PermissionError:
+        pass  # This root has no such rights either; the test's own checks tell.
 
 
 class StageCli(unittest.TestCase):
@@ -225,8 +234,8 @@ class StageCli(unittest.TestCase):
                 out.chmod(0o600)
             out.write_text(text)
             out.chmod(mode)
-            as_user = obey_file_modes if os.geteuid() == 0 else None
-            proc = launch(0, "--out", out, "--preflight-only", preexec_fn=as_user)
+            setup = partial(obey_file_modes, self.root) if os.geteuid() == 0 else None
+            proc = launch(0, "--out", out, "--preflight-only", preexec_fn=setup)
             _, stderr = proc.communicate(timeout=5)
             out.chmod(0o600)
             self.assertEqual(out.read_text(), text)
