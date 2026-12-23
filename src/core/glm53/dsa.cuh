@@ -13,6 +13,7 @@
 #include <cstddef>
 
 #include "backend/device.hpp"
+#include "core/glm53/w8.cuh"
 
 namespace ragon::kernels::glm53 {
 
@@ -41,6 +42,10 @@ struct DsaCache {
 void dsa_append(const DsaCache& c, int p, int M, const gpu::bf16* kv, const gpu::bf16* kv_a_norm, const gpu::bf16* ik,
                 const gpu::bf16* k_norm_w, const gpu::bf16* k_norm_b, const gpu::bf16* gate, const gpu::bf16* ape,
                 gpu::Stream s);
+// The same with ape stored at 8 bits (w8.cuh): each element read as s[slot] * q in F32.
+void dsa_append(const DsaCache& c, int p, int M, const gpu::bf16* kv, const gpu::bf16* kv_a_norm, const gpu::bf16* ik,
+                const gpu::bf16* k_norm_w, const gpu::bf16* k_norm_b, const gpu::bf16* gate, const W8& ape,
+                gpu::Stream s);
 
 // The indexer's selection: the tokens each query attends, sel [M][kDsaMaxAttend], ascending token ids, -1 after the
 // last. For the query at position p + m: the top 512 complete groups by sum_h (wi_h / sqrt(heads)) relu((qi_h . K_g)
@@ -61,6 +66,9 @@ size_t dsa_scratch_bytes(int M, int heads);
 // same bits). trace (diagnosis only, nullptr in serving): [M][heads][kDsaMaxAttend] BF16, the rounded softmax weights
 // p_j the value sum uses, at the row's selection index j < its count (later entries untouched).
 void dsa_attend(const gpu::bf16* q, const DsaCache& c, const int* sel, const gpu::bf16* kv_b, int M, int heads,
+                void* scratch, gpu::bf16* out, gpu::Stream s, gpu::bf16* trace = nullptr);
+// The same with kv_b stored at 8 bits (w8.cuh): element [row][r] read as s[row] * q in F32 inside both sums.
+void dsa_attend(const gpu::bf16* q, const DsaCache& c, const int* sel, const W8& kv_b, int M, int heads,
                 void* scratch, gpu::bf16* out, gpu::Stream s, gpu::bf16* trace = nullptr);
 
 }  // namespace ragon::kernels::glm53

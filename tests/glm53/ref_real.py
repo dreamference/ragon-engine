@@ -34,6 +34,7 @@ sys.path.insert(0, HERE)
 
 import g53bin  # noqa: E402
 import nvfp4  # noqa: E402
+import w8_pack  # noqa: E402
 from ref_layers import bf16, clamped_swiglu, combine, f32, kda_layer, mhc_post, mhc_pre, mla_layer, rmsnorm, router, sigmoid, silu  # noqa: E402
 
 P = "model.language_model."
@@ -167,6 +168,10 @@ def main() -> int:
         x = np.repeat((np.asarray(emb[toks]).astype(np.uint32) << 16).view(np.float32)[:, None, :], 4, 1)
         x = x.astype(np.float64)
         g53bin.write(os.path.join(a.out, "embed.g53"), dict(tokens=toks, streams=g53bin.Bf16(x)))
+        # The same rows held at 8 bits, the reference of ragon-glm53-stage-check's w8 mode.
+        rows8 = w8_pack.stored_bf16((np.asarray(emb[toks]).astype(np.uint32) << 16).view(np.float32))
+        g53bin.write(os.path.join(a.out, "embed_w8.g53"),
+                     dict(tokens=toks, streams=g53bin.Bf16(np.repeat(rows8[:, None, :], 4, 1))))
     types = cfg["layer_types"]
     for L in range(first, last + 1):
         t0 = time.time()
