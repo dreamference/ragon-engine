@@ -162,7 +162,8 @@ std::vector<uint8_t> open_payload(const std::vector<uint32_t>& prompt, uint32_t 
 // stage 1 computes chunk k), then one token per step until a stop token or max_new. With `link` == nullptr the stage
 // holds every layer and the head: the single-process run the pair must equal bit for bit. One conversation at a
 // time per Driver; a lost link fails the answer at once (no retry: Ragon never waits on the pair), and the next
-// generate() runs once the link is back.
+// generate() runs once the link is back. An allocation that fails anywhere in it is an answer too: kFailed with kOom,
+// never an exception.
 //
 // With `reuse`, a prompt resumes from the longest prefix both stages hold (advisor/reuse.hpp): the OPEN names the
 // points stage 0 can resume from and the token ids, stage 1 answers ACK at the point it resumed from (0: none), and
@@ -177,6 +178,7 @@ class Driver : private link::EpochOwner {
  private:
   void release_epoch(uint32_t epoch) override;
   std::mutex model_mu_;
+  void converse(const std::vector<uint32_t>& prompt, const GenerateConfig& g, Answer& a);  // generate() into `a`
   bool wait_answer(uint32_t session, uint32_t epoch, link::Ms deadline, link::Message* m, Answer* a);
   StageModel& stage_;
   link::Link* link_;
