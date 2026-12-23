@@ -163,6 +163,8 @@ def full_plans(exe, root):
 
 
 if __name__ == "__main__":
+    for case in ("pressure", "peer"):
+        subprocess.run([sys.argv[1], case], check=True)
     with tempfile.TemporaryDirectory() as d:
         full_plans(sys.argv[1], Path(d))
         for i in range(2):

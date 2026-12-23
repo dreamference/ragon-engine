@@ -28,13 +28,6 @@ std::string hex(const unsigned char* b, unsigned n) {
   return out;
 }
 
-std::string sha256_hex(const std::string& s) {
-  unsigned char md[EVP_MAX_MD_SIZE];
-  unsigned int n = 0;
-  EVP_Digest(s.data(), s.size(), md, &n, EVP_sha256(), nullptr);
-  return hex(md, n);
-}
-
 std::string read_all(const fs::path& path) {
   std::ifstream f(path, std::ios::binary);
   if (!f) throw std::runtime_error("cannot read " + path.string());
@@ -44,6 +37,14 @@ std::string read_all(const fs::path& path) {
 }
 
 }  // namespace
+
+std::string sha256_hex(const std::string& s) {
+  unsigned char md[EVP_MAX_MD_SIZE];
+  unsigned int n = 0;
+  if (EVP_Digest(s.data(), s.size(), md, &n, EVP_sha256(), nullptr) != 1 || n != 32)
+    throw std::runtime_error("cannot compute SHA-256");
+  return hex(md, n);
+}
 
 std::string ids_sha256(const std::vector<uint32_t>& ids) {
   std::string dumped = "[";

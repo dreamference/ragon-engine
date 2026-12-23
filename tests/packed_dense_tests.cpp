@@ -37,7 +37,7 @@ int main(int argc, char** argv) try {
   Reference reference(argv[1], argv[3], argv[2]);
   constexpr size_t workspace = 1 << 20;
 #ifdef PACKED_GPU
-  PackedDevice dst(half.weights, 256, [] {});
+  PackedDevice dst(half.weights, 256, [] {}, [] {});
   PackedBuffer buf;
   buf.allocate(workspace);
   Workspace mem{buf.data, workspace};

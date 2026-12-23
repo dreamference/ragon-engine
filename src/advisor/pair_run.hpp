@@ -44,6 +44,8 @@ std::vector<PairJob> forced_jobs(const std::vector<PairJob>& jobs, std::istream&
 // last is the engine's choice after the prefix), whatever the prefix length; a free run's line gets neither.
 void add_probe_fields(nlohmann::ordered_json& line, const PairJob& job, const std::vector<uint32_t>& picks);
 
+std::string sha256_hex(const std::string& bytes);
+
 // sha256 (hex) of the ids as Python's json.dumps writes them ("[1, 2, 3]"), build_prompts.py's ids_sha256.
 std::string ids_sha256(const std::vector<uint32_t>& ids);
 
