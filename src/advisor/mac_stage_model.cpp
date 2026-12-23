@@ -37,14 +37,19 @@ ModelConfig read_model_config(const std::filesystem::path& dir) {
       throw std::runtime_error("config.json: " + std::to_string(experts) + " experts a token and " + std::to_string(budget) +
                                " tokens in groups of " + std::to_string(group) + "; the kernels take " +
                                std::to_string(kExpertsPerToken) + " experts and whole groups of " + std::to_string(kGroup));
-    return {text.at("eos_token_id").get<int64_t>(), budget / kGroup};
+    const auto vocabulary = text.at("vocab_size").get<uint32_t>();
+    if (!vocabulary) throw std::runtime_error("config.json: a vocabulary of 0 tokens");
+    return {text.at("eos_token_id").get<int64_t>(), vocabulary, budget / kGroup};
   } catch (const nlohmann::json::exception& e) {
     throw std::runtime_error(std::string("config.json: ") + e.what());
   }
 }
 
 MacStageModel::MacStageModel(MacStage& stage, std::unique_ptr<StageLayers> layers, const ModelConfig& config)
-    : stage_(stage), layers_(std::move(layers)) {
+    : stage_(stage), layers_(std::move(layers)), vocabulary_(config.vocabulary) {
+  if ((has_embed() || has_head()) && layers_->vocabulary() != vocabulary_)
+    throw std::runtime_error("config.json names a vocabulary of " + std::to_string(vocabulary_) + ", and the stage's matrix has " +
+                             std::to_string(layers_->vocabulary()) + " rows");
   if (!has_embed()) return;
   const auto& p = stage.weights().at(kMultipliers);
   std::array<int64_t, metal::NgramRows::kGram> m;
@@ -86,8 +91,8 @@ void MacStageModel::run_tokens(uint32_t session, const uint32_t* tokens, uint32_
   if (!has_embed()) throw std::logic_error("only stage 0 takes tokens");
   Session& s = admit(session, n);
   for (uint32_t i = 0; i < n; ++i)
-    if (tokens[i] >= vocabulary())
-      throw std::out_of_range("token " + std::to_string(tokens[i]) + " is past the vocabulary of " + std::to_string(vocabulary()));
+    if (tokens[i] >= vocab())
+      throw std::out_of_range("token " + std::to_string(tokens[i]) + " is past the vocabulary of " + std::to_string(vocab()));
   s.failed = true, s.last = 0;
   const std::vector<int64_t> ids(tokens, tokens + n);
   std::vector<uint64_t> rows(size_t(n) * metal::NgramRows::kHeads);
@@ -123,10 +128,24 @@ void MacStageModel::read_rows(uint8_t* rows) {
   }
 }
 
-Pick MacStageModel::pick() {
+std::vector<Pick> MacStageModel::picks(uint32_t n) {
   if (!has_head()) throw std::logic_error("only the last stage has the head");
-  const auto logits = layers_->logits(ran().last - 1);
-  return pick_of(logits.data(), logits.size());
+  const uint32_t last = ran().last;
+  if (!n || n > last) throw std::logic_error("picks of " + std::to_string(n) + " rows, and the last run left " + std::to_string(last));
+  std::vector<Pick> out;
+  for (uint32_t row = last - n; row < last; ++row) {
+    const auto logits = layers_->logits(row);
+    out.push_back(pick_of(logits.data(), logits.size()));
+  }
+  return out;
+}
+
+void MacStageModel::rewind(uint32_t, uint64_t) {
+  throw std::logic_error("a Mac stage keeps no state to go back to: it verifies no drafts");
+}
+
+void MacStageModel::draft(uint32_t, uint32_t, const uint32_t*, uint32_t, uint32_t*) {
+  throw std::logic_error("a Mac stage has no draft model");
 }
 
 }  // namespace ragon::advisor::mac

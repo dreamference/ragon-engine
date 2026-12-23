@@ -28,13 +28,18 @@ bool await(Link& link, uint32_t session, Kind want, Ms deadline, std::string* wh
 
 uint64_t wire_total(const LinkStats& s) { return s.tcp_bytes_sent + s.tcp_bytes_received; }
 
-void steps(Link& link, uint32_t row_bytes, uint32_t session, uint32_t rows, const CheckConfig& cfg,
+void steps(Link& link, uint32_t row_bytes, uint32_t rows, const CheckConfig& cfg,
            std::vector<double>* ms, uint64_t* wire, CheckResult* r) {
   uint32_t epoch = link.epoch();
   Header h;
   h.kind = Kind::Open;
+  uint32_t session = 0;
+  if (Code c = link.open(epoch, h, {}, &session); c != Code::kNone) {
+    r->lost = true;
+    r->lost_why = code_name(c);
+    return;
+  }
   h.session = session;
-  link.send(epoch, h, {}, cfg.step_deadline);
   LinkStats before = link.stats();
   uint64_t pos = 0;
   for (int i = 0; i < cfg.steps && !r->lost; ++i) {
@@ -97,8 +102,8 @@ Judgement judge(const CheckResult& r) {
 
 CheckResult measure(Link& link, uint32_t row_bytes, const CheckConfig& cfg) {
   CheckResult r;
-  steps(link, row_bytes, 1, 1, cfg, &r.step1_ms, &r.wire1, &r);
-  if (!r.lost) steps(link, row_bytes, 2, 4, cfg, &r.step4_ms, &r.wire4, &r);
+  steps(link, row_bytes, 1, cfg, &r.step1_ms, &r.wire1, &r);
+  if (!r.lost) steps(link, row_bytes, 4, cfg, &r.step4_ms, &r.wire4, &r);
   // PINGs answered while the steps ran: the idle link's round trip (in the goodput phase they queue behind rows).
   r.ping_ms = link.stats().ping_rtt_ms;
   if (r.lost) return r;
@@ -106,8 +111,13 @@ CheckResult measure(Link& link, uint32_t row_bytes, const CheckConfig& cfg) {
   uint32_t epoch = link.epoch();
   Header h;
   h.kind = Kind::Open;
-  h.session = 3;
-  link.send(epoch, h, {}, cfg.step_deadline);
+  uint32_t session = 0;
+  if (Code c = link.open(epoch, h, {}, &session); c != Code::kNone) {
+    r.lost = true;
+    r.lost_why = code_name(c);
+    return r;
+  }
+  h.session = session;
   uint64_t chunk_bytes = uint64_t(cfg.chunk_rows) * row_bytes, pos = 0, sent = 0, acked = 0;
   Ms chunk_deadline = std::max(cfg.step_deadline, Ms(30000));
   auto t0 = Clock::now();
@@ -124,7 +134,7 @@ CheckResult measure(Link& link, uint32_t row_bytes, const CheckConfig& cfg) {
       }
       ++sent;
       pos += cfg.chunk_rows;
-    } else if (await(link, 3, Kind::Ack, chunk_deadline, &r.lost_why)) {
+    } else if (await(link, session, Kind::Ack, chunk_deadline, &r.lost_why)) {
       ++acked;
     } else {
       r.lost = true;

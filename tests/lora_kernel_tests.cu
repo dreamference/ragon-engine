@@ -58,7 +58,6 @@ float bf16_value(uint16_t u) {
 
 constexpr int K = 512;
 const int kN[3] = {96, 32, 32};  // the site's three outputs (q_proj's, k_proj's and v_proj's, scaled down)
-constexpr int kMaxN = 96;
 
 // One slot's site on the host: its A, B (BF16 bits) and segments, and its device copy.
 struct HostSite {
