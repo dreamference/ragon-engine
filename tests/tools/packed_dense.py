@@ -72,14 +72,14 @@ def generate(root):
             ones(prefix + n + ".weight", 16)
         p = prefix + "self_attn."
         for proj in ("q", "k", "v", "o", "f_a", "f_b", "g_a", "g_b", "b"):
-            four(p + proj + "_proj.weight", 1 if proj == "b" else 16, 16)
+            four(p + proj + "_proj.weight", 2 if proj == "b" else 16, 16)
         for k in ("q", "k", "v"):
             floats(
                 p + k + "_conv1d.weight", [16, 1, 4], [0.03125, 0.125, 0.25, 1.0] * 16
             )
         floats(p + "dt_bias", [16], [0.125] * 16)
-        floats(p + "A_log", [1], [-0.25])
-        ones(p + "o_norm.weight", 16)
+        floats(p + "A_log", [2], [-0.25, 0.5])
+        ones(p + "o_norm.weight", 8)
         for k in ("gate", "up", "down"):
             four(prefix + "mlp." + k + "_proj.weight", 16, 16, True)
     h = json.dumps(header).encode()

@@ -72,14 +72,15 @@ struct Retile {
 };
 class PackedDevice final : public PackedDestination {
  public:
-  PackedDevice(size_t bytes, size_t window, const std::function<void()>& guard) {
-    weights.allocate(bytes);
-    guard();
+  PackedDevice(size_t bytes, size_t window, const std::function<void()>& guard,
+               const std::function<void()>& after_pin) {
     for (auto& h : staging) {
       h.allocate(window, true);
       std::memset(h.data, 0, window);
-      guard();
+      after_pin();
     }
+    weights.allocate(bytes);
+    guard();
     for (auto& d : temporary) {
       d.allocate(window);
       packed_zero(d.data, window);

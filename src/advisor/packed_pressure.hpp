@@ -8,7 +8,14 @@
 namespace ragon::advisor {
 struct PackedPressure {
   long peak_dedicated_mb = 0, min_host_mb = LONG_MAX, min_commit_mb = LONG_MAX, min_process_mb = LONG_MAX;
-  size_t initial_shared = 0;
+  size_t baseline_shared = 0;
+  // Only a freshly pinned host window may increase the baseline. Device allocations use sample().
+  void after_pin(StageMemory m, size_t shared, size_t window) {
+    if (shared > baseline_shared && shared - baseline_shared > window)
+      throw std::runtime_error("shared usage rose beyond the pinned upload window");
+    baseline_shared = shared;
+    sample(m, shared);
+  }
   void sample(StageMemory m, size_t shared) {
     if (!m.dedicated || m.dedicated_mb < 0 || m.dedicated_total_mb < kCarveOutMb ||
         m.dedicated_mb > m.dedicated_total_mb || m.process_commit_mb < 0)
@@ -17,13 +24,13 @@ struct PackedPressure {
     min_host_mb = std::min(min_host_mb, m.host_mb);
     min_commit_mb = std::min(min_commit_mb, m.commit_mb);
     min_process_mb = std::min(min_process_mb, m.process_commit_mb);
-    if (shared > initial_shared) throw std::runtime_error("packed load spilled into shared memory");
+    if (shared > baseline_shared) throw std::runtime_error("packed load spilled into shared memory");
     if (m.dedicated_mb < kDedicatedReserveMb || m.host_mb < kStartReserveMb || m.commit_mb < kStartReserveMb ||
         m.process_commit_mb < kStartReserveMb)
       throw std::runtime_error("packed load crossed a memory reserve");
   }
   void admit(StageMemory m, size_t planned, size_t shared) {
-    initial_shared = shared;
+    baseline_shared = shared;
     sample(m, shared);
     auto why = m.refusal(planned);
     if (!why.empty()) throw std::runtime_error(why);

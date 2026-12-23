@@ -42,7 +42,7 @@ if ($LASTEXITCODE) { throw "Stage $Stage inventory refused" }
 [IO.File]::WriteAllText((Join-Path $Evidence "inventory-$Stage.json"), ($Receipt -join "`n"))
 ```
 
-Read both receipts before loading either half. Each must report at least 98,304 MiB dedicated. The engine charges the larger of measured adapter occupancy and 256 MiB, preserves 12 GiB dedicated, a further 64 MiB driver margin, and 10 GiB each of available host memory and commit. Record the OS-visible RAM and page-file configuration alongside the receipts. Required available system and process commit is the reported planned peak rounded up to MiB plus 10,240 MiB. The host must also accommodate the four pinned windows. Record the page file on **each** box.
+Read both receipts before loading either half. Each must report at least 98,304 MiB dedicated. Compare the two different `machine` digests. The inventory hashes the Windows installation identity locally and refuses an unreadable identity. Inventory records memory and the supplied manifest digest; keep the separate file hash check above. The engine charges the larger of measured adapter occupancy and 256 MiB, preserves 12 GiB dedicated, a further 64 MiB driver margin, and 10 GiB each of available host memory and commit. Record the OS-visible RAM and page-file configuration alongside the receipts. Required available system and process commit is the reported planned peak rounded up to MiB plus 10,240 MiB. The host must also accommodate the four pinned windows. Record the page file on **each** box.
 
 ```powershell
 Get-CimInstance Win32_OperatingSystem | Select-Object TotalVisibleMemorySize,FreePhysicalMemory |
@@ -53,7 +53,7 @@ Get-CimInstance Win32_PageFileUsage | Select-Object AllocatedBaseSize,CurrentUsa
 
 ## Single-box load, projection and residual
 
-Copy the other stage's receipt into the evidence directory before proceeding. Run within one hour of the receipts, with the other box idle. Repeat the inventory if either reading expires. Each command rechecks local admission and releases its allocations on exit. Save exit codes and complete logs.
+Copy the other stage's receipt into the evidence directory before proceeding. Run within one hour of the receipts, with the other box idle. A receipt from this installation is refused even when its stage is correct. The same receipt may be reused on the designated pair through 3,600 seconds after inventory. Repeat the inventory if either reading expires. Each command rechecks local admission and releases its allocations on exit. Save exit codes and complete logs.
 
 ```powershell
 $Peer = Join-Path $Evidence "inventory-$(1-$Stage).json"
@@ -74,4 +74,8 @@ if ($Stage -eq 0) {
 }
 ```
 
-The load record gives the planned terms, maximum sampled adapter-wide dedicated usage and minimum sampled host, system and process commit headroom. A rise in this process's nonlocal DXGI usage refuses the load. The projection check exercises two packed impulse inputs. On the front box the reference run checks the query projection and all four residual streams after layers 0, 1 and 2, once in prompt order and once with a persistent state per layer across one-token calls. Each token must have cosine similarity at least 0.9999 and relative L2 error at most 0.015 against the same-pack reference.
+The load record gives the planned terms, maximum sampled adapter-wide dedicated usage and minimum sampled host, system and process commit headroom. The forced-spill trace on a 65,360 MiB dedicated carve-out recorded 21,461 to 30,389 MiB in the engine process's PDH shared counter. The DXGI LOCAL budget there was 113,383 MiB. The expectation that DXGI NON_LOCAL stays zero on this adapter is an inference. No NON_LOCAL measurement or packed-window pinning measurement is available.
+
+On the first authorized Windows run, retain the `shared_bytes_before_pin` reading and the four `shared_bytes_after_pin` readings. The loader sums valid `GPU Process Memory(*)\Shared Usage` instances belonging to its PID. Missing or invalid process readings refuse admission. Each isolated 64 MiB pin may raise the reading by at most its own size. After the last pin, any rise above the measured baseline refuses the load, starting with the first device allocation. A missing reading is a reason to stop the run and record the refusal.
+
+The projection check exercises two packed impulse inputs. On the front box the reference run checks the query projection and all four residual streams after layers 0, 1 and 2, once in prompt order and once with a persistent state per layer across one-token calls. Each token must have cosine similarity at least 0.9999 and relative L2 error at most 0.015 against the same-pack reference.
