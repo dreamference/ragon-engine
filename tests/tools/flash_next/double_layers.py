@@ -199,7 +199,7 @@ def margin(directory, file, *asked):
         top = router.topk(11)
         assert torch.equal(top.indices[:10].sort().values, experts[token]), "not the layer's router"
         gap = (top.values[9] - top.values[10]) / router.abs().max()
-        print(f"layer {i} token {token}: expert {top.indices[9]} before {top.indices[10]}, gap {gap:.1e}, streams within 2^-9 = {2**-9:.1e}", flush=True)
+        print(f"layer {i} token {token}: expert {top.indices[9]} before {top.indices[10]}, gap {gap:.1e}, a tie is at most {2**-14:.1e}", flush=True)
 
 
 if __name__ == "__main__":
