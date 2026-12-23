@@ -39,9 +39,15 @@ T get_or(const json& body, const char* key, T dflt) {
   return body[key].get<T>();
 }
 
+// A final assistant message with string content is sent as a user message (SGLang's handling when
+// continue_final_message is off).
+void final_assistant_as_user(json& m) {
+  if (m.is_object() && m.value("role", "") == "assistant" && m.contains("content") && m["content"].is_string())
+    m = json{{"role", "user"}, {"content", m["content"]}};
+}
+
 // The messages as production's chat endpoint hands them to the template: a tool message whose content is
-// a list of text parts becomes their text joined by spaces, and a final assistant message with string
-// content is sent as a user message (SGLang's handling when continue_final_message is off).
+// a list of text parts becomes their text joined by spaces, and final_assistant_as_user.
 json production_messages(const json& messages) {
   if (!messages.is_array()) return messages;
   json out = messages;
@@ -58,9 +64,7 @@ json production_messages(const json& messages) {
     }
     m["content"] = joined;
   }
-  if (!out.empty() && out.back().is_object() && out.back().value("role", "") == "assistant" &&
-      out.back().contains("content") && out.back()["content"].is_string())
-    out.back() = json{{"role", "user"}, {"content", out.back()["content"]}};
+  if (!out.empty()) final_assistant_as_user(out.back());
   return out;
 }
 
@@ -885,28 +889,47 @@ Request parse_responses_request(const json& sent, bool vision, bool namespaces, 
     }
     merged.push_back(std::move(m));
   }
-  // Every system chunk goes into one leading system message, joined by blank lines: a string content is
-  // one chunk (even an empty one), a list contributes each part's text as a chunk of its own.
-  std::vector<std::string> chunks;
-  json others = json::array();
-  for (json& m : merged) {
-    if (m["role"] == "system") {
-      const json c = m.contains("content") ? m["content"] : json();
-      if (c.is_string()) chunks.push_back(c.get<std::string>());
-      else if (c.is_array())
-        for (const json& p : c)
-          if (p.is_object() && p.contains("text") && p["text"].is_string()) chunks.push_back(p["text"].get<std::string>());
-    } else {
-      others.push_back(std::move(m));
-    }
-  }
+  // A system message's text: a string content is one chunk (even an empty one), a list contributes each part's text
+  // as a chunk of its own, and chunks are joined by blank lines; nothing when it has no text.
+  const auto system_text = [](const json& m) -> std::optional<std::string> {
+    const json c = m.contains("content") ? m["content"] : json();
+    if (c.is_string()) return c.get<std::string>();
+    std::optional<std::string> text;
+    if (c.is_array())
+      for (const json& p : c)
+        if (p.is_object() && p.contains("text") && p["text"].is_string())
+          text = (text ? *text + "\n\n" : std::string()) + p["text"].get<std::string>();
+    return text;
+  };
+  // The system messages before the first other message are one leading system message. A later one stays where it is,
+  // a message of its own, and the template renders it as a <system-reminder>: moved to the front, or joined to the
+  // one before it, it would change text the last request already sent, and everything after that is read again (100 %
+  // of the user turns with such a message re-read more than 5 % of the prompt before them, 2 % of those without).
   json final_messages = json::array();
-  if (!chunks.empty()) {
-    std::string system;
-    for (size_t i = 0; i < chunks.size(); ++i) system += (i ? "\n\n" : "") + chunks[i];
-    final_messages.push_back({{"role", "system"}, {"content", system}});
+  bool leading = true;
+  for (json& m : merged) {
+    if (m["role"] != "system") {
+      leading = false;
+      final_messages.push_back(std::move(m));
+      continue;
+    }
+    const std::optional<std::string> text = system_text(m);
+    if (!text) continue;
+    if (leading && !final_messages.empty())
+      final_messages[0]["content"] = final_messages[0]["content"].get<std::string>() + "\n\n" + *text;
+    else
+      final_messages.push_back({{"role", "system"}, {"content", *text}});
   }
-  for (json& m : others) final_messages.push_back(std::move(m));
+  // The request's last item is the last one that is no such reminder: the drafter's rule reads it, and it is rendered
+  // the same with a reminder after it as without one, or the reminder would change the turn before it.
+  LastItem last_item = LastItem::kNone;
+  for (size_t i = final_messages.size(); i-- > 0;) {
+    json& m = final_messages[i];
+    if (m["role"] == "system") continue;
+    last_item = last_item_of(json::array({m}));
+    final_assistant_as_user(m);
+    break;
+  }
 
   json chat = json::object();
   chat["messages"] = final_messages;
@@ -994,6 +1017,7 @@ Request parse_responses_request(const json& sent, bool vision, bool namespaces, 
     }
   }
   Request r = parse_request(chat, true, vision);
+  r.last_item = last_item;
   r.workload = workload_of(body);  // both carriers sit on the Responses body, which `chat` does not copy
   r.custom_tools = std::move(custom);
   r.tool_namespaces = std::move(tool_namespaces);

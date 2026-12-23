@@ -495,6 +495,114 @@ int main() {
     EXPECT(t.size() >= tail.size() && t.compare(t.size() - tail.size(), tail.size(), tail) == 0);
   }
   {
+    // API §4: a developer message added in the middle of a session stays in its place, so the prompt before it is a
+    // strict prefix of the new one. The earlier prompt is compared without its generation prompt, which the next
+    // request always replaces with the turn the model wrote.
+    namespace rs = ragon::serve;
+    const std::string generation = "<|im_start|>assistant\n<think>\n\n</think>\n\n";
+    auto prompt = [&](std::initializer_list<const char*> items) {
+      json body = json::parse(R"({"instructions":"Base.","reasoning":{"effort":"none"},"input":[]})");
+      for (const char* i : items) body["input"].push_back(json::parse(i));
+      const std::string t = rs::parse_responses_request(body).prompt_text;
+      EXPECT(t.size() > generation.size() && t.compare(t.size() - generation.size(), generation.size(), generation) == 0);
+      return t.substr(0, t.size() - generation.size());
+    };
+    auto extends = [](const std::string& later, const std::string& earlier) {
+      return later.size() > earlier.size() && later.compare(0, earlier.size(), earlier) == 0;
+    };
+    const char* rules = R"({"type":"message","role":"developer","content":[{"type":"input_text","text":"Rules."}]})";
+    const char* go = R"({"type":"message","role":"user","content":[{"type":"input_text","text":"go"}]})";
+    const char* call_a = R"({"type":"function_call","call_id":"a","name":"f","arguments":"{}"})";
+    const char* call_b = R"({"type":"function_call","call_id":"b","name":"f","arguments":"{}"})";
+    const char* out_a = R"({"type":"function_call_output","call_id":"a","output":"A"})";
+    const char* out_b = R"({"type":"function_call_output","call_id":"b","output":"B"})";
+    const char* notice = R"({"type":"message","role":"developer","content":[{"type":"input_text","text":"N1"},{"type":"input_text","text":"N2"}]})";
+    const char* second = R"({"type":"message","role":"developer","content":"M"})";
+    const std::string reminder = "<|im_start|>user\n<system-reminder>\nN1\n\nN2\n</system-reminder><|im_end|>\n";
+    const std::string calls =
+        "<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n<function=f>\n</function>\n</tool_call>\n<tool_call>\n"
+        "<function=f>\n</function>\n</tool_call><|im_end|>\n";
+
+    // Without one, the bytes are what they were: leading messages joined, tool results of one turn grouped.
+    const std::string head = "<|im_start|>system\nBase.\n\nRules.<|im_end|>\n<|im_start|>user\ngo<|im_end|>\n";
+    EXPECT(prompt({rules, go}) == head);
+    EXPECT(prompt({rules, go, call_a, call_b, out_a, out_b}) ==
+           head + calls + "<|im_start|>user\n<tool_response>\nA\n</tool_response>\n<tool_response>\nB\n</tool_response><|im_end|>\n");
+
+    // At the tail; then a second one beside it, which must not be joined to the first.
+    const std::string noticed = prompt({rules, go, notice});
+    EXPECT(noticed == head + reminder);
+    EXPECT(extends(noticed, prompt({rules, go})));
+    EXPECT(extends(prompt({rules, go, notice, second}), noticed));
+
+    // Between two tool results: each result keeps its place and its own user turn.
+    const std::string between = prompt({rules, go, call_a, call_b, out_a, notice, out_b});
+    EXPECT(between == head + calls + "<|im_start|>user\n<tool_response>\nA\n</tool_response><|im_end|>\n" + reminder +
+                          "<|im_start|>user\n<tool_response>\nB\n</tool_response><|im_end|>\n");
+    EXPECT(extends(between, prompt({rules, go, call_a, call_b, out_a})));
+
+    // Without a leading message the notice is still not moved to the front; `system` is the same role.
+    json bare = json::parse(R"({"input":[{"role":"user","content":"go"},{"role":"system","content":"N"}]})");
+    for (json& m : bare["input"]) m["type"] = "message";
+    EXPECT(rs::parse_responses_request(bare).prompt_text.rfind(
+               "<|im_start|>user\ngo<|im_end|>\n<|im_start|>user\n<system-reminder>\nN\n</system-reminder><|im_end|>\n", 0) == 0);
+
+    // An image in one has never reached the model, and still does not: text only, no refusal, no image to fetch.
+    json image = json::parse(R"({"input":[{"type":"message","role":"user","content":"go"},{"type":"message","role":"developer",
+      "content":[{"type":"input_image","image_url":"data:,x"},{"type":"input_text","text":"N"}]}]})");
+    const rs::Request with_image = rs::parse_responses_request(image, true);
+    EXPECT(with_image.image_urls.empty() && with_image.prompt_text.find("<|image_pad|>") == std::string::npos);
+    EXPECT(with_image.prompt_text.find("<system-reminder>\nN\n") != std::string::npos);
+
+    // A last assistant message is one rendering with a notice after it and without: content sent as a string is a user
+    // turn (SGLang's rule for a final assistant message), content sent as parts an assistant turn.
+    const char* reply = R"({"type":"message","role":"assistant","content":"reply"})";
+    const char* reply_parts = R"({"type":"message","role":"assistant","content":[{"type":"output_text","text":"reply"}]})";
+    const char* thought = R"({"type":"reasoning","summary":[{"type":"summary_text","text":"hm"}]})";
+    EXPECT(prompt({rules, go, reply}) == head + "<|im_start|>user\nreply<|im_end|>\n");
+    EXPECT(prompt({rules, go, reply_parts}) == head + "<|im_start|>assistant\n<think>\n\n</think>\n\nreply<|im_end|>\n");
+    for (const char* last : {reply, reply_parts}) {
+      EXPECT(prompt({rules, go, last, notice}) == prompt({rules, go, last}) + reminder);
+      EXPECT(extends(prompt({rules, go, last, notice, second}), prompt({rules, go, last, notice})));
+      EXPECT(prompt({rules, go, thought, last, notice}) == prompt({rules, go, thought, last}) + reminder);
+      EXPECT(prompt({rules, go, call_a, out_a, last, notice}) == prompt({rules, go, call_a, out_a, last}) + reminder);
+    }
+    // One that is not the last item stays an assistant turn.
+    EXPECT(prompt({rules, go, reply, notice, go}).rfind(head + "<|im_start|>assistant\n<think>\n\n</think>\n\nreply<|im_end|>\n", 0) == 0);
+    // Without a user message such a request is served, a notice before, after or on both sides of the reply.
+    const std::string alone = "<|im_start|>system\nBase.<|im_end|>\n<|im_start|>user\nreply<|im_end|>\n";
+    auto served = [&](std::initializer_list<const char*> items) -> std::string {
+      try {
+        return prompt(items);
+      } catch (const std::invalid_argument& e) {
+        return std::string("400 ") + e.what();
+      }
+    };
+    EXPECT(served({reply}) == alone);
+    EXPECT(served({reply, notice}) == alone + reminder);
+    EXPECT(served({reply, notice, second}) == alone + reminder + "<|im_start|>user\n<system-reminder>\nM\n</system-reminder><|im_end|>\n");
+    EXPECT(served({rules, reply, second}).rfind("<|im_start|>system\nBase.\n\nRules.<|im_end|>\n<|im_start|>user\nreply", 0) == 0);
+
+    // The drafter's rule reads the item before the notice (MULTI_DRAFTER §2.2).
+    auto last_item = [](std::initializer_list<const char*> items) {
+      json body = json::parse(R"({"input":[]})");
+      for (const char* i : items) body["input"].push_back(json::parse(i));
+      return rs::parse_responses_request(body).last_item;
+    };
+    EXPECT(last_item({go, call_a, out_a}) == rs::LastItem::kToolResult && last_item({go, call_a, out_a, notice, second}) == rs::LastItem::kToolResult);
+    EXPECT(last_item({go}) == rs::LastItem::kUser && last_item({go, notice}) == rs::LastItem::kUser);
+    EXPECT(last_item({go, reply}) == rs::LastItem::kOther && last_item({go, reply, notice}) == rs::LastItem::kOther);
+
+    // Direct chat keeps its own reading: the last message is the last item, whatever its role.
+    const rs::Request direct = rs::parse_request(json::parse(R"({"enable_thinking":false,"messages":[{"role":"user","content":"go"},
+      {"role":"assistant","content":"reply"},{"role":"system","content":"N"}]})"), true);
+    EXPECT(direct.last_item == rs::LastItem::kOther);
+    EXPECT(direct.prompt_text == "<|im_start|>user\ngo<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nreply<|im_end|>\n"
+                                 "<|im_start|>user\n<system-reminder>\nN\n</system-reminder><|im_end|>\n" + generation);
+    EXPECT(rs::parse_request(json::parse(R"({"messages":[{"role":"user","content":"go"},{"role":"tool","content":"A"},
+      {"role":"system","content":"N"}]})"), true).last_item == rs::LastItem::kOther);
+  }
+  {
     // M4 §1: prompt_cache_key (Codex's thread id) becomes the request's session key, the hint the session
     // pool looks at first; a request without one has an empty key.
     json body = json::parse(R"({"input":"hi","prompt_cache_key":"thread-1"})");
