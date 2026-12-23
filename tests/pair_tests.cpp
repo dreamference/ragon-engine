@@ -1181,14 +1181,17 @@ void test_server_attach_oom() {
 }
 
 // A middle stage sleeps until either of its links has an event. What that takes, piece by piece and without a clock:
-// both links and the server hold one signal; a link leaves a notification for each of its three events by the time the event
-// can be read; a notification left before the wait ends it, and one that comes during the wait does too. A missed one
-// leaves this test waiting for good.
+// both links and the server hold one signal, and the idle server waits on it; a link leaves a notification for each of
+// its three events by the time the event can be read; a notification left before the wait ends it, and one that comes
+// during the wait does too. A missed one leaves this test waiting for good.
 void test_chain_wake() {
-  const auto notified = [](EventSignal& s) {  // whether a notification was left, taking it
+  const auto pending = [](EventSignal& s, bool take) {
     std::lock_guard lock(s.*Private<std::mutex EventSignal::*>::get());
-    return std::exchange(s.*Private<bool EventSignal::*>::get(), false);
+    bool& left = s.*Private<bool EventSignal::*>::get();
+    return take ? std::exchange(left, false) : left;
   };
+  // Whether a notification was left, taking it.
+  const auto notified = [&](EventSignal& s) { return pending(s, true); };
   const auto link_signal = Private<std::shared_ptr<EventSignal> Link::*>::get();
   {
     const OwnKey own = key(), peer = key();
@@ -1198,6 +1201,13 @@ void test_chain_wake() {
     const auto& waits_on = server.*Private<std::shared_ptr<EventSignal> StageServer::*>::get();
     expect(waits_on && incoming.*link_signal == waits_on, "wake: the link above notifies the middle stage's signal");
     expect(waits_on && outgoing.*link_signal == waits_on, "wake: the link below notifies the middle stage's signal");
+    if (!waits_on) return;
+    waits_on->notify();
+    std::thread relay([&] { server.run(); });
+    // Only a wait on the signal takes the notification.
+    expect(observed([&] { return !pending(*waits_on, false); }), "wake: the idle middle stage waits on its signal");
+    server.stop();
+    relay.join();
   }
   const OwnKey k0 = key(), k1 = key();
   const auto signal = std::make_shared<EventSignal>();
