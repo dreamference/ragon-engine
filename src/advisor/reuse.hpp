@@ -61,7 +61,8 @@ class PrefixReuse {
   // session untouched, if this stage does not hold it.
   bool restore(uint32_t session, const std::vector<uint32_t>& prompt, uint32_t at);
   // After a run of `session` that ended at position `end`: a grid point within the prompt is stored (its cache from
-  // the last stored point on, and its state), evicting older prefixes when the budget is full.
+  // the last stored point on, and its state), evicting older prefixes when the budget is full. Out of memory it
+  // empties the store and throws: a prefix lost costs a recomputation, a half-made entry would be read later.
   void after_run(uint32_t session, const std::vector<uint32_t>& prompt, uint64_t end);
 
   size_t budget() const { return tree_->budget(); }

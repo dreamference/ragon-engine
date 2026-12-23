@@ -1,9 +1,9 @@
 #include "advisor/reuse.hpp"
 
 #include <limits>
+#include <new>
 #include <stdexcept>
 #include <string>
-
 
 #include "advisor/pair.hpp"
 
@@ -119,11 +119,16 @@ void PrefixReuse::after_run(uint32_t session, const std::vector<uint32_t>& promp
   if (end == 0 || end % stride_ != 0 || end > prompt.size()) return;
   session_ = session;
   const int e = int(end);
-  for (const auto& [node, at] : tree_->insert(ids_of(prompt, end), e, {e}, epoch_)) {
-    if (at != e) continue;
-    // The node holds the state only once its copy succeeded: a failed copy is never offered, and on a stage with no
-    // per-position bytes the tree also removes the new run it would have closed (an empty leaf no eviction reaches).
-    tree_->add_state(node, epoch_, [&](void* p) { stage_.reuse_store_state(session, p); });
+  try {
+    for (const auto& [node, at] : tree_->insert(ids_of(prompt, end), e, {e}, epoch_)) {
+      if (at != e) continue;
+      // The node holds the state only once its copy succeeded: a failed copy is never offered, and on a stage with no
+      // per-position bytes the tree also removes the new run it would have closed (an empty leaf no eviction reaches).
+      tree_->add_state(node, epoch_, [&](void* p) { stage_.reuse_store_state(session, p); });
+    }
+  } catch (const std::bad_alloc&) {
+    tree_->clear();
+    throw;
   }
 }
 
