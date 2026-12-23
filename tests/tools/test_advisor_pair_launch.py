@@ -70,15 +70,16 @@ class PairLaunchTest(unittest.TestCase):
             run = self.launch(config, "--packed-check", "inventory", "--cuts", cuts)
             self.assertNotEqual(run.returncode, 0)
             self.assertEqual(run.stdout, "")
-        run = self.launch(
-            "[features]\nadvisor_windows_pair = true",
-            "--packed-check",
-            "load",
-            "--cuts",
-            "24",
-        )
-        self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertIn("--stage-cuts 24 --mode load", run.stdout)
+        for mode in ("load", "half"):
+            run = self.launch(
+                "[features]\nadvisor_windows_pair = true",
+                "--packed-check",
+                mode,
+                "--cuts",
+                "24",
+            )
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn(f"--stage-cuts 24 --mode {mode}", run.stdout)
 
     @unittest.skipUnless(os.name == "posix", "uses executable scripts on PATH")
     def test_default_engine_selection(self):

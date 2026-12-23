@@ -32,9 +32,9 @@ class PackedBuffer {
   ~PackedBuffer() {
     if (data) {
       if (pinned)
-        gpu::host_free(data);
+        (void)gpu::host_free(data);
       else
-        gpu::device_free(data);
+        (void)gpu::device_free(data);
     }
   }
   void allocate(size_t size, bool host = false) {
@@ -102,7 +102,7 @@ class PackedDevice final : public PackedDestination {
 
  private:
   PackedBuffer weights;
-  std::array<PackedBuffer, 4> staging;
+  std::array<PackedBuffer, packed_lanes> staging;
   std::array<PackedBuffer, 2> temporary;
 };
 }  // namespace ragon::advisor

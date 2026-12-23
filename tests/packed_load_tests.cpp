@@ -6,6 +6,7 @@
 #include <nlohmann/json.hpp>
 
 #include "advisor/packed_half.hpp"
+#include "advisor/packed_plan.hpp"
 #include "advisor/packed_preflight.hpp"
 #include "backend/hip/process_shared.hpp"
 
@@ -126,6 +127,58 @@ void check_dedicated_usage(StageMemory memory, size_t planned) {
   must_refuse("missing or invalid dedicated adapter or process commit reading", [&] { admit(reading(0, false)); });
 }
 
+// The four rows arrays of a 4,096-token check are 512 MiB of ordinary host memory beside the pinned windows.
+void check_host_rows(StageMemory memory, size_t planned) {
+  constexpr size_t rows = size_t(4) * 4096 * 4 * 4096 * 2;
+  const long windows = 256, held = long(rows >> 20);
+  memory.host_mb = kStartReserveMb + windows + held;
+  PackedPressure{}.admit(memory, planned, 0, rows);
+  --memory.host_mb;
+  must_refuse("insufficient host memory for four pinned upload windows and the check's rows",
+              [&] { PackedPressure{}.admit(memory, planned, 0, rows); });
+  PackedPressure{}.admit(memory, planned, 0);
+  ++memory.host_mb;
+  for (auto field : {&StageMemory::commit_mb, &StageMemory::process_commit_mb}) {
+    auto low = memory;
+    low.*field = kStartReserveMb + long((planned + rows + (1 << 20) - 1) >> 20);
+    PackedPressure{}.admit(low, planned, 0, rows);
+    --(low.*field);
+    must_refuse("insufficient commit for the plan and the check's rows",
+                [&] { PackedPressure{}.admit(low, planned, 0, rows); });
+  }
+}
+
+// The model's own shapes and settings pass every check that comes before an allocation, and settings that do not fit
+// them are refused.
+void check_model_plan(const PackedHalf& half) {
+  using namespace packed;
+  const Geometry model{64, 512, 8};
+  const ShapeCheck fits(half, model);
+  check_extents(half, model, 65536, HalfPlan::kChunk);
+  require_model_run(model, 4096);
+  require_model_run(model, 2060);
+  must_refuse("the reference has 2059 tokens; a box check needs 2060 to leave a group out and replay it",
+              [&] { require_model_run(model, 2059); });
+  must_refuse("config.json is not the model's", [&] { require_model_run({32, 512, 8}, 4096); });
+  const std::string layer = layer_prefix(HalfShape(half).layers.back());
+  auto unfit = [&](Geometry g) {
+    try {
+      const ShapeCheck shapes(half, g);
+    } catch (const std::runtime_error&) {
+      return;
+    }
+    throw std::runtime_error("a geometry that does not fit the shapes was accepted");
+  };
+  unfit({64, 512, 289});
+  unfit({63, 512, 8});
+  must_refuse("packed layer exceeds its workspace", [&] { check_extents(half, {64, 16384, 8}, 65536, HalfPlan::kChunk); });
+  // One wrong tensor is enough.
+  auto other = half;
+  other.tensors.at(layer + "mlp.gate.e_score_correction_bias").bytes -= 4;
+  must_refuse(("the geometry does not fit " + layer + "mlp.gate.e_score_correction_bias").c_str(),
+              [&] { const ShapeCheck shapes(other, model); });
+}
+
 void check_peer_origin(StageMemory memory) {
   const std::string front(64, 'a'), back(64, 'b');
   for (int stage : {0, 1}) {
@@ -164,6 +217,7 @@ int main(int argc, char** argv) try {
   if (argc == 2 && std::string(argv[1]) == "pressure") {
     check_shared_pressure(memory, planned);
     check_dedicated_usage(memory, planned);
+    check_host_rows(memory, planned);
     return 0;
   }
   if (argc == 2 && std::string(argv[1]) == "peer") {
@@ -204,6 +258,7 @@ int main(int argc, char** argv) try {
     std::ifstream index(argv[3]);
     auto plan = PackedHalf::plan(nlohmann::json::parse(index), std::stoi(argv[2]));
     plan.verify_inventory();
+    check_model_plan(plan);
     std::cout << plan.weights << " " << plan.peak() << "\n";
     return 0;
   }
