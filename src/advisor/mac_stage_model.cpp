@@ -2,6 +2,7 @@
 
 #include <array>
 #include <bit>
+#include <cstdint>
 #include <cstring>
 #include <fstream>
 #include <stdexcept>
@@ -24,6 +25,15 @@ uint16_t to_bf16(float f) {
   return uint16_t(rounded >> 16);
 }
 
+// One of the config's numbers. It is checked before it is converted: converted first, 4294967392 (2^32 + 96) and 96.5
+// both read as 96.
+uint32_t whole_number(const nlohmann::json& text, const char* key) {
+  const auto& v = text.at(key);
+  if (!v.is_number_unsigned() || v.get<uint64_t>() > UINT32_MAX)
+    throw std::runtime_error("config.json: " + std::string(key) + " is " + v.dump() + ", not a whole number from 0 to " + std::to_string(UINT32_MAX));
+  return v.get<uint32_t>();
+}
+
 }  // namespace
 
 ModelConfig read_model_config(const std::filesystem::path& dir) {
@@ -31,15 +41,15 @@ ModelConfig read_model_config(const std::filesystem::path& dir) {
   if (!f) throw std::runtime_error("cannot open config.json");
   try {
     const auto text = nlohmann::json::parse(f).at("text_config");
-    const auto experts = text.at("num_experts_per_tok").get<uint32_t>(), group = text.at("indexer_compress_ratio").get<uint32_t>();
-    const auto budget = text.at("indexer_budget").get<uint32_t>();
+    const uint32_t experts = whole_number(text, "num_experts_per_tok"), group = whole_number(text, "indexer_compress_ratio");
+    const uint32_t budget = whole_number(text, "indexer_budget");
     if (experts != kExpertsPerToken || group != kGroup || !budget || budget % kGroup)
       throw std::runtime_error("config.json: " + std::to_string(experts) + " experts a token and " + std::to_string(budget) +
                                " tokens in groups of " + std::to_string(group) + "; the kernels take " +
                                std::to_string(kExpertsPerToken) + " experts and whole groups of " + std::to_string(kGroup));
-    const auto vocabulary = text.at("vocab_size").get<uint32_t>();
+    const uint32_t vocabulary = whole_number(text, "vocab_size");
     if (!vocabulary) throw std::runtime_error("config.json: a vocabulary of 0 tokens");
-    return {text.at("eos_token_id").get<int64_t>(), vocabulary, budget / kGroup};
+    return {whole_number(text, "eos_token_id"), vocabulary, budget / kGroup};
   } catch (const nlohmann::json::exception& e) {
     throw std::runtime_error(std::string("config.json: ") + e.what());
   }
