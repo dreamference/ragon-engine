@@ -26,11 +26,12 @@ struct StageStart {
   int sessions() const {
     return stage == 0 || split ? 1 : int(StageServer::sessions_for(draft > 0, reuse_bytes > 0));
   }
-  // The bytes the stage takes, its store included, before anything loads.
+  // The bytes the stage takes, its store and the GPU runtime's own included, before anything loads.
   size_t plan() const {
-    return plan_with_reuse(Glm53StageModel::plan_bytes(dir, first, last, max_chunk, max_context, sessions(), weights,
-                                                       stage, shards, draft, reuse_bytes > 0),
-                           reuse_bytes);
+    const size_t device = plan_with_reuse(Glm53StageModel::plan_bytes(dir, first, last, max_chunk, max_context, sessions(),
+                                                                      weights, stage, shards, draft, reuse_bytes > 0),
+                                          reuse_bytes);
+    return device + Glm53StageModel::runtime_bytes(device);
   }
 };
 

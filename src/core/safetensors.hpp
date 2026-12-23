@@ -43,6 +43,8 @@ class MappedFile {
   // of its own: reads through one synchronous handle are serialised, so four threads on one handle read no faster
   // than one.
   void read(size_t offset, size_t n, void* dst, int lane) const;
+  // Drops the file's pages from the system's file cache (Linux; elsewhere nothing). The file stays readable.
+  void release_cache() const;
 
   static constexpr int kLanes = 8;
 
@@ -73,6 +75,7 @@ class Checkpoint {
   const std::string& dir() const { return dir_; }
   size_t count() const { return tensors_.size(); }
   const std::map<std::string, TensorView>& tensors() const { return tensors_; }
+  void release_cache() const;  // MappedFile::release_cache of every shard
 
  private:
   void add_shard(const std::string& shard);

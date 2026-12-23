@@ -77,6 +77,8 @@ size_t Glm53StageModel::plan_bytes(const std::string& dir, int first, int last, 
          (st.draft ? size_t(max_chunk) * cfg.hidden * 2 : 0);
 }
 
+size_t Glm53StageModel::runtime_bytes(size_t device) { return gpu::runtime_bytes(device); }
+
 #ifdef _WIN32
 void Glm53StageModel::dedicated_memory(long* free_mb, long* total_mb) {
   size_t free = 0, total = 0;
