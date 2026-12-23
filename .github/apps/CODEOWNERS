@@ -106,6 +106,15 @@
 /tests/chunk_end_tests.cpp @dreamference/engine
 /tests/server/test_cache_break.py @dreamference/engine
 /tests/server_log_selftest.py @dreamference/engine
+/src/core/glm53/w8.cu @dreamference/engine
+/src/core/glm53/w8.cuh @dreamference/engine
+/tests/glm53/fix_w8.py @dreamference/engine
+/tests/glm53/judge.hpp @dreamference/engine
+/tests/glm53/tiny_ckpt.py @dreamference/engine
+/tests/glm53/w8_pack.py @dreamference/engine
+/tests/glm53_judge_tests.cpp @dreamference/engine
+/tests/glm53_loader_tests.cu @dreamference/engine
+/tests/glm53_w8_tests.cu @dreamference/engine
 /src/serve/json_stream.hpp @dreamference/engine
 /src/serve/thinking_budget.hpp @dreamference/engine
 /src/serve/exchange.hpp @dreamference/engine

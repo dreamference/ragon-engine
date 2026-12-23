@@ -169,8 +169,20 @@ mismatch is a bug and closes the link.
 | DSA cache, 32K tokens, 1 session | 0.21 GB | 0.18 GB |
 | Prefill scratch (1,024-token chunk: streams 32 MiB, MoE gather, MLA expanded K/V of one chunk) | <= 2.5 GB | <= 2.5 GB |
 | Upload overheads (4 KiB slice padding of ~70,000 tensors) | ~0.3 GB | ~0.3 GB |
-| Total | ~97.8 GB | ~96.7 GB |
+| Total, `--weights bf16` | ~97.8 GB | ~96.7 GB |
 | Safe limit (MemAvailable - 16 GiB, spec 6.4) | 113.4 GB on an idle box | 113.4 GB |
+
+**How the BF16 matrices are held** (`--weights`, one setting for both stages; `docs/stage-link.md` section 7 refuses
+a mixed pair). `bf16`, the default, stores the checkpoint's bytes. `w8`, chosen with `--weights w8` on both boxes,
+stores every rank-2 BF16 tensor at 8 bits with one F32 scale a row (`src/core/glm53/w8.cuh`, the Windows pair's
+packing): box 0's 8.87 GB of them take 4.44 GB. `w8` pays off for long answers after short prompts (it writes 13 tokens
+a second against 9) and where a box is short of memory (its plan is 2.6 to 3 GiB smaller a box), but it reads long
+prompts slower: 41,236 tokens in 211 s against 120 s.
+
+The loader refuses, naming the tensor: in both forms, before it takes device memory, a payload whose length is not its
+shape times its element size, an expert's `.input_scale` or `.weight_scale_2` that is not one F32 value of shape `[]`
+or `[1]`, and an `.input_scale` that differs from its set's; at 8 bits, a matrix with a NaN or an infinity, which has
+no scale. `bf16` keeps such an element as the file holds it, and a logit row it reaches fails the answer.
 
 Layer 45 in its raw BF16 form (14.87 GB) would leave box 1 with under 1 GB before the upload overheads, so it
 waits for the MTP step and its NVFP4 compile (4.45 GB). M1 uploads NVFP4 weights without the 6-bit scale codes
@@ -192,6 +204,10 @@ boxes must be free of other model servers (each showed ~90 GB in use by other wo
 
 Rung c's CPU reference reuses the rung b numpy functions on real weights (dequantised NVFP4), one layer at a time
 (`tests/glm53/ref_real.py`), and `ragon-glm53-stage-check CKPT REF FIRST LAST` compares one stage against it.
+
+The references and the pass rule below are of the BF16 matrices, the checker's default. `ragon-glm53-stage-check ...
+w8` holds the stage at 8 bits: the embedding must equal its own reference, `embed_w8.g53`, bit for bit, and the taps
+computed from BF16 matrices are reported only (on the real embedding 14 % of the elements keep their BF16 bits).
 
 **Rung c pass rule** (`ragon-glm53-stage-check`; written before any run on real weights, each change recorded here
 with its reason before that run):
