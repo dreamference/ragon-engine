@@ -103,6 +103,7 @@ int main(int argc, char** argv) {
       argc > 5 ? ragon::glm53_weight_format(argv[5]) : ragon::kGlm53DefaultWeights;
   std::printf("weights %s\n", ragon::glm53_weight_format_name(format));
   bool ok = true;
+  std::vector<uint32_t> whole_prompt;  // the whole head's drafts of the first chunk size
   for (int chunk : {64, 4}) {
     // The reference comes from a stage built without drafts (no draft layer, no step buffers, no kept keys), freed
     // before the speculative stage loads: a fault shared by the drafting kernels cannot hide in both answers.
@@ -146,6 +147,11 @@ int main(int argc, char** argv) {
       for (uint32_t n : sub.kept) ok &= n > 0;
       if (!low) {
         full_own = sub.own;
+        if (whole_prompt.empty()) whole_prompt = full_own;
+        // A draft comes from the last row it was given: the prompt's last row, however many rows came with it.
+        const bool alike = full_own == whole_prompt;
+        std::printf("  own drafts, as with the first chunk size: %s\n", alike ? "ok" : "DIFFER");
+        ok &= alike;
         continue;
       }
       size_t agree = 0;
