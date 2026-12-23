@@ -168,7 +168,9 @@ ends the connection otherwise. The bytes of every message stage 1 takes return a
 an `ERROR`, `CLOSE` or `CANCEL` cannot be queued, its sender ends the connection, so the other end releases the
 conversation with it; an answer whose `CLOSE` was not queued fails, also when its last token had arrived.
 
-An allocation that fails after admission is that request's `ERROR` `oom`. Any message
+An allocation that fails after admission is that request's `ERROR` `oom`; on stage 0 any allocation that fails while an
+answer is made fails that answer with `oom`, the tokens it had included. A stage that runs out of memory while it stores a
+prefix empties its reuse store. Ending a link, a session or a filled store allocates nothing. Any message
 whose handling fails on stage 1 ends that conversation with `ERROR`, never the stage; on the link, handing a message
 to the stage allocates nothing (its credit is accounted in the entry its frames made), a send that cannot allocate
 queues and charges nothing (`oom`), and an allocation that fails on the I/O thread ends the connection, not the
