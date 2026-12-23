@@ -143,16 +143,16 @@ void drafted(const std::string& dir, int last, ragon::Glm53WeightFormat format, 
                (a.why.empty() ? "" : " (" + a.why + ")"));
   };
   // Past 2,051 positions the draft layer's indexer chooses among pooled keys too. The cold run beside each prompt takes
-  // the longest: chunks of 2 get the prompts that tell its two replay calls apart.
+  // the longest: chunks of 2 get every way to part from a stored prompt, not the shorter prompts and the failures.
   const auto a = tokens(2600, 11);
   run(a, 0, "a, 2,600 tokens (stores 512 .. 2,560)");
   run(spliced(a, 2560, 2700, 12), 2560, "parts from a at the point: the last row reads another token");
   const auto b = spliced(a, 2048, 2570, 13);
   run(b, 2048, "b parts from a at the point 512 before");
   run(spliced(b, 2565, 2600, 14), 2560, "a longer prompt after b, parting inside the group after the point");
+  run(spliced(a, 2552, 2700, 15), 2048, "parts two groups before the point");
+  run(spliced(a, 2557, 2700, 16), 2048, "parts inside the group before the point");
   if (chunk != 2) {
-    run(spliced(a, 2552, 2700, 15), 2048, "parts two groups before the point");
-    run(spliced(a, 2557, 2700, 16), 2048, "parts inside the group before the point");
     const auto c = tokens(1024, 17);
     run(c, 0, "c, 1,024 tokens: ends at a point");
     run(c, 512, "c again: its last position always runs");
