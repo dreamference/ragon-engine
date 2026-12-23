@@ -1,4 +1,5 @@
 /tests/server/tiny_chat.py       @dreamference/engine
+/tests/server/tiny_chat_fields.py @dreamference/engine
 /tests/server/tiny_checkpoint.py @dreamference/engine
 /tests/server/tiny_server.py @dreamference/engine
 /tests/server/tiny_structured.py @dreamference/engine
@@ -90,3 +91,4 @@
 /src/core/glm53/linear_blocked.cu @dreamference/engine
 /src/core/glm53/linear_blocked.cuh @dreamference/engine
 /src/core/glm53/linear_blocked.hpp @dreamference/engine
+/src/serve/thinking_budget.hpp @dreamference/engine

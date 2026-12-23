@@ -73,3 +73,23 @@ def test_drafter_does_not_change_greedy_output(target, plain, flags, used):
     assert stats["accepted"] > 0 and stats["accept_histogram"][0] > 0, stats
     assert (stats["tree_steps"] > 0) == (flags != ["--tree", 0]), stats
     assert used is None or stats[used] > 0, stats
+
+
+@pytest.mark.parametrize("flags", [None, [], ["--tree", 0], ["--lookup", 2]], ids=["plain", "tree", "chain", "lookup"])
+def test_thinking_budget_holds_on_every_decode_path(target, flags):
+    """The answer's walk is this model's thinking, so where the span ends shows whether a draft went past the budget."""
+    records = blocks(0)
+    ask = {"messages": [{"role": "user", "content": prompt(records, LENGTH, 0)}], "max_tokens": 60, "temperature": 0,
+           "repetition_detection": False}
+    draft = [] if flags is None else ["--draft", target / "drafter", *DRAFT, *flags]
+    with serve(target, *FLAGS, *draft) as client:
+        for budget in (None, 0, 1, 20, 21, 27):
+            body = {**ask, "model": client.model, "thinking_token_budget": budget}
+            result = client.post("/v1/chat/completions", body)
+            message = result["choices"][0]["message"]
+            thought = message.get("reasoning_content", "")
+            assert thought == walk(records, 60 if budget is None else budget), budget
+            used = result["usage"]["completion_tokens_details"]["reasoning_tokens"]
+            assert used == 60 if budget is None else budget < used <= budget + 3, used
+        if flags is not None:
+            assert client.request("/spec_stats")[1]["accepted"] > 0
