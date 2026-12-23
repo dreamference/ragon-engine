@@ -387,7 +387,7 @@ class Engine {
   void set_constraint(int i, std::shared_ptr<TokenConstraint> c, int arm_token = -1);
   bool constrained(int i) const { return sessions_.at(i).constraint != nullptr; }
   // Whether session i's next token is drawn under a mask: not before its constraint is armed, while it allows every
-  // token, or once it has ended. A session without a mask steps like one without a constraint, riders included.
+  // token, or once it has ended. Without a mask the session can ride in another's draft batch (own_draw).
   bool masked_next(int i) const { return constraint_armed(sessions_.at(i)); }
 
   // Speculation. `anchor` is the next token, chosen but not yet processed (what step() would take).
@@ -882,6 +882,10 @@ class Engine {
   // the commit of a chosen token (arms the constraint at the arm token, else accepts into it; ConstraintError when
   // the grammar refuses it).
   bool constraint_armed(const Session& s) const;
+  // Whether q's plain step, taken inside a batch, is drawn as alone: by sample_logits from its whole row, not from the
+  // device's top K, which orders equal logits by id and does not see a bad value outside it. So with a constraint;
+  // a row is about 1 MB, so the other riders stay on the top K.
+  bool own_draw(const SeqStep& q) const { return q.drafter_off && constrained(q.session); }
   int sample_constrained(Session& s, std::span<const float> logits, const SamplingParams& p, std::span<const int> output);
   void constraint_advance(Session& s, int token);
   void commit_launch(int row0, int n);  // the anchor and n - 1 accepted drafts into the recurrent state and drafter KV
