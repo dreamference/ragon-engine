@@ -8,6 +8,7 @@
 #include <type_traits>
 #include <variant>
 
+#include "backend/error.hpp"
 #include "backend/runtime.hpp"
 #include "core/glm53/draft.cuh"
 #include "core/glm53/kda.cuh"
@@ -24,7 +25,7 @@ namespace {
 constexpr int kStreams = 4;
 
 void check(gpu::Error e, const std::string& what) {
-  if (e != gpu::kSuccess) throw std::runtime_error("glm53 model: " + what + ": " + gpu::error_string(e));
+  if (e != gpu::kSuccess) gpu::throw_error(e, "glm53 model: " + what);
 }
 
 // One DSA layer's cache for one session: latents [ctx][512], pooled keys [ctx/4 + 1][128], tail [2][4][128] (BF16).
@@ -34,6 +35,8 @@ size_t dsa_cache_bytes(const Glm53Config& c, int ctx) {
 }
 
 size_t top2_bytes(int rows) { return (size_t(rows) * 4 + kernels::topk_scratch_floats(rows, 2)) * sizeof(float); }
+// The kept hidden rows of a session with the draft layer: one group of the indexer, 32 KiB.
+size_t draft_hidden_bytes(const Glm53Config& c) { return size_t(c.index_kpool) * c.hidden * 2; }
 
 // The DSA scratch is shared by every DSA layer and the draft layer (a DSA layer too): a stage needs it when one of its
 // target layers is DSA or it holds the draft layer, which a stage of KDA layers alone can (layer 44 of 45 is KDA).
@@ -64,8 +67,9 @@ void* Glm53Model::alloc(size_t bytes) {
   return p;
 }
 
-Glm53Model::Glm53Model(const Glm53Weights& w, int max_chunk, int max_context, int draft_rows)
-    : w_(w), max_chunk_(max_chunk), max_context_(max_context), draft_rows_(draft_rows) {
+Glm53Model::Glm53Model(const Glm53Weights& w, int max_chunk, int max_context, int draft_rows, bool reuse)
+    : w_(w), max_chunk_(max_chunk), max_context_(max_context), draft_rows_(draft_rows),
+      keeps_hidden_(w.stage().draft && reuse) {
   if (draft_rows < 0 || draft_rows > max_chunk) throw std::invalid_argument("glm53 model: 0 <= draft_rows <= max_chunk");
   const Glm53Config& c = w.config();
   const size_t M = max_chunk, D = c.hidden;
@@ -194,6 +198,8 @@ Glm53Session Glm53Model::open_session() {
     if (w_.draft()) {  // the draft layer's cache after the target layers'
       dsa_cache("session draft cache");
       s.draft_mark_tail = static_cast<gpu::bf16*>(session_alloc(k::kDsaTailBytes, "session draft mark"));
+      if (keeps_hidden_)
+        s.draft_hidden = static_cast<gpu::bf16*>(session_alloc(draft_hidden_bytes(c), "session draft hidden"));
     }
   } catch (...) {
     close_session(s);
@@ -212,15 +218,17 @@ void Glm53Model::close_session(Glm53Session& s) {
   for (const k::DsaCache& d : s.dsa) release(d.latent);
   for (float* p : s.kda_steps) release(p);
   for (gpu::bf16* p : s.dsa_keep) release(p);
-  if (s.draft_mark_tail) release(s.draft_mark_tail);
+  release(s.draft_mark_tail);
+  release(s.draft_hidden);
   s = Glm53Session{};
 }
 
 size_t Glm53Model::session_bytes() const {
-  return session_plan(w_.config(), w_.stage(), max_context_, draft_rows_);
+  return session_plan(w_.config(), w_.stage(), max_context_, draft_rows_, keeps_hidden_);
 }
 
-size_t Glm53Model::session_plan(const Glm53Config& c, const Glm53Stage& st, int max_context, int draft_rows) {
+size_t Glm53Model::session_plan(const Glm53Config& c, const Glm53Stage& st, int max_context, int draft_rows,
+                                bool reuse) {
   size_t n = 0;
   for (int i = st.layer_begin; i < st.layer_end; ++i) {
     n += c.mixer[i] == Glm53Mixer::kKda
@@ -231,7 +239,7 @@ size_t Glm53Model::session_plan(const Glm53Config& c, const Glm53Stage& st, int 
       n += c.mixer[i] == Glm53Mixer::kKda ? size_t(draft_rows - 1) * k::kda_step_floats(c.kda_heads) * 4
                                           : k::kDsaTailBytes + size_t(draft_rows) * k::kDsaKeyRowBytes;
   }
-  if (st.draft) n += dsa_cache_bytes(c, max_context) + k::kDsaTailBytes;
+  if (st.draft) n += dsa_cache_bytes(c, max_context) + k::kDsaTailBytes + (reuse ? draft_hidden_bytes(c) : 0);
   return n;
 }
 
@@ -457,6 +465,16 @@ void Glm53Model::draft_mark(Glm53Session& ses, gpu::Stream s) {
   if (!w_.draft()) throw std::logic_error("glm53 model: draft_mark() without the draft layer");
   check(gpu::memcpy_async(ses.draft_mark_tail, ses.dsa.back().tail, k::kDsaTailBytes, gpu::kD2D, s), "draft mark");
   ses.draft_mark_pos = ses.draft_pos;
+}
+
+void Glm53Model::keep_hidden(const gpu::bf16* hidden, int n, Glm53Session& ses, gpu::Stream s) {
+  if (!keeps_hidden_) return;
+  const int K = w_.config().index_kpool, D = w_.config().hidden, start = ses.draft_pos - n;
+  for (int i = std::max(0, n - K); i < n; ++i) {
+    check(gpu::memcpy_async(ses.draft_hidden + size_t((start + i) % K) * D, hidden + size_t(i) * D, size_t(D) * 2,
+                            gpu::kD2D, s), "draft hidden");
+  }
+  ses.draft_done = ses.draft_pos;
 }
 
 void Glm53Model::draft(const gpu::bf16* hidden, const uint32_t* next, int n, int pos, Glm53Session& ses,

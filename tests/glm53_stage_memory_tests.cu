@@ -6,8 +6,8 @@
 #include <cuda_runtime.h>
 
 #include <cstdio>
+#include <new>
 #include <set>
-#include <stdexcept>
 #include <string>
 
 #include "advisor/glm53_stage.hpp"
@@ -42,8 +42,8 @@ int main(int argc, char** argv) {
       count = 0, room = allowed;
       bool threw = false;
       try {
-        const Glm53StageModel st(std::string(argv[1]) + "/drafts", 3, 4, 8, 256, form, 1, {}, 3, true);
-      } catch (const std::runtime_error& e) {
+        const Glm53StageModel st(std::string(argv[1]) + "/drafts", 3, 4, 8, 256, form, 1, {}, 3, false, true);
+      } catch (const std::bad_alloc& e) {
         threw = true;
         if (allowed < 0) std::printf("%s: %s\n", name, e.what());
       }

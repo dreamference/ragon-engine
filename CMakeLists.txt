@@ -631,17 +631,18 @@ if(TARGET ragon_pair)
   # Context reuse on the real kernels: resumed against uncached on the synthetic checkpoint (needs it; not a ctest).
   add_executable(ragon-glm53-reuse-check tests/glm53_reuse_check.cu src/advisor/glm53_stage.cu)
   target_link_libraries(ragon-glm53-reuse-check PRIVATE ragon_pair ragon_core)
+  if(NOT WIN32 AND NOT RAGON_BACKEND STREQUAL "hip")  # each device call of a restore or a store fails once (GNU ld only)
+    target_compile_definitions(ragon-glm53-reuse-check PRIVATE RAGON_FAIL_DEVICE_CALLS)
+    target_link_options(ragon-glm53-reuse-check PRIVATE -Wl,--wrap=cudaMemcpy,--wrap=cudaMemcpyAsync
+                        -Wl,--wrap=cudaMemcpy2DAsync,--wrap=cudaDeviceSynchronize,--wrap=cudaGetLastError
+                        -Wl,--wrap=cudaLaunchKernelExC)
+  endif()
   # Greedy only: an option the tool does not read (a sampling one) is refused before anything loads.
   add_test(NAME glm53_pair_options COMMAND ragon-glm53-pair --stage 0 --temperature 0.7)
   set_tests_properties(glm53_pair_options PROPERTIES PASS_REGULAR_EXPRESSION "unknown option --temperature")
   # ... and exits non-zero (a pass regular expression alone ignores the exit status).
   add_test(NAME glm53_pair_options_exit COMMAND ragon-glm53-pair --stage 0 --temperature 0.7)
   set_tests_properties(glm53_pair_options_exit PROPERTIES WILL_FAIL TRUE)
-  # Speculation and context reuse are refused together, before anything loads.
-  add_test(NAME glm53_pair_draft_reuse COMMAND ragon-glm53-pair --stage 1 --draft 3 --reuse-mb 64)
-  set_tests_properties(glm53_pair_draft_reuse PROPERTIES PASS_REGULAR_EXPRESSION "--draft with --reuse-mb is refused")
-  add_test(NAME glm53_pair_draft_reuse_exit COMMAND ragon-glm53-pair --stage 1 --draft 3 --reuse-mb 64)
-  set_tests_properties(glm53_pair_draft_reuse_exit PROPERTIES WILL_FAIL TRUE)
   # The draft head's option: another value, or one with nothing to draft, is refused before anything loads.
   add_test(NAME glm53_pair_draft_head COMMAND ragon-glm53-pair --stage 1 --draft 3 --draft-head 3bit)
   set_tests_properties(glm53_pair_draft_head PROPERTIES PASS_REGULAR_EXPRESSION "--draft-head takes full or 2bit, not 3bit")
@@ -679,6 +680,8 @@ if(TARGET ragon_pair)
   target_include_directories(ragon-glm53-admission-tests PRIVATE src)
   target_link_libraries(ragon-glm53-admission-tests PRIVATE ragon_pair ragon_core)
   add_test(NAME glm53_admission COMMAND ragon-glm53-admission-tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53)
+  add_test(NAME glm53_pair_starts COMMAND ragon-glm53-admission-tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53 plan)
+  set_tests_properties(glm53_pair_starts PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=;HIP_VISIBLE_DEVICES=")
   if(NOT WIN32)  # A stage whose constructor fails frees what it took; it counts by --wrap, which the MSVC linker has not.
     add_executable(ragon-glm53-stage-memory-tests tests/glm53_stage_memory_tests.cu src/advisor/glm53_stage.cu)
     target_include_directories(ragon-glm53-stage-memory-tests PRIVATE src)

@@ -12,7 +12,7 @@ namespace ragon::advisor {
 class Glm53StageModel final : public StageModel {
  public:
   Glm53StageModel(const std::string& dir, int first, int last, int chunk, int context, Glm53WeightFormat, int,
-                  const std::vector<std::string>& shards, int draft, bool)
+                  const std::vector<std::string>& shards, int draft, bool, bool)
       : first_(first), last_(last), chunk_(chunk), context_(context), draft_(draft) {
     if (std::getenv("FIXTURE_FORBID_LOAD")) throw std::runtime_error("unexpected stage load");
     Checkpoint checkpoint(dir, shards);
@@ -28,9 +28,10 @@ class Glm53StageModel final : public StageModel {
     if (slice.layer_begin != first || slice.layer_end != last + 1) throw std::invalid_argument("fixture split");
   }
   static size_t plan_bytes(const std::string&, int, int, int, int, int, Glm53WeightFormat, int,
-                           const std::vector<std::string>&, int, bool) {
+                           const std::vector<std::string>&, int, bool, bool) {
     return 64;
   }
+  static size_t runtime_bytes(size_t) { return 0; }
   int layers() const { return 4; }
   size_t session_bytes() const { return 16; }
   uint32_t row_bytes() const override { return 4; }

@@ -191,11 +191,7 @@ void Driver::converse(const std::vector<uint32_t>& prompt, const GenerateConfig&
   if (prompt.empty() || g.max_new == 0) throw std::invalid_argument("a prompt and at least one new token");
   if (g.draft && !g.forced.empty()) throw std::invalid_argument("forced tokens run without drafts");
   if (g.draft > 64) throw std::invalid_argument("at most 64 drafts a step");
-  // A resumed conversation's draft layer never read the reused prefix (the store holds the target layers' cache and
-  // state only), so its drafts would come from a cache that is not the prompt's: speculation and reuse are one or the
-  // other until the store keeps the draft layer too.
-  if (g.draft && reuse_) throw std::invalid_argument("drafts with context reuse: refused (no draft-layer cache stored)");
-  // An admission is confirmed by a RESUME OPEN, and speculation does not resume (admit_resume_open).
+  // Only a split confirms its admission, and a split does not speculate (the pair tool refuses the two options).
   if (g.draft && g.confirm_admission) throw std::invalid_argument("drafts with a confirmed admission: refused");
   std::lock_guard running(model_mu_);
   uint32_t session = link_ ? 0 : next_session_++;  // with a link: its OPEN's number, 0 until that is queued
@@ -349,7 +345,8 @@ void Driver::converse(const std::vector<uint32_t>& prompt, const GenerateConfig&
           Header open;
           open.flags = flag::kResume;  // the first chunk starts where stage 1 answers, at most at have[0]
           open.step = have.empty() ? 0 : have[0];
-          const std::string json = reuse_->offer(prompt, have);
+          const std::string json =
+              PrefixReuse::offer(prompt, have, reuse_->stride(), g.draft, stage_.max_context());
           if (!open_peer(open, std::vector<uint8_t>(json.begin(), json.end()))) return finish(Answer::End::kFailed);
           open_session(stage_, session);
           // Stage 1 answers by an empty ACK at the point it resumed from: one this stage named, or 0.
@@ -405,6 +402,7 @@ void Driver::converse(const std::vector<uint32_t>& prompt, const GenerateConfig&
     std::vector<Pick> picks;    // the picks to emit, in order
     std::vector<uint32_t> drafts;  // the head's drafts after the last of them
     if (!answer(last_pos, 1, g.chunk_deadline, &picks, &drafts)) return finish(Answer::End::kFailed);
+    if (g.draft) a.proposed.push_back(drafts);
     a.prefill_ms = ms_since(t0);
     const auto t1 = std::chrono::steady_clock::now();
     uint64_t pos = prompt.size();  // the committed position: the next run starts here
@@ -436,6 +434,7 @@ void Driver::converse(const std::vector<uint32_t>& prompt, const GenerateConfig&
       if (!run(batch.data(), n, true, g.draft > 0, g.decode_deadline)) return finish(Answer::End::kFailed);
       const std::vector<uint32_t> fed(batch.begin() + 1, batch.end());
       if (!answer(pos, n, g.decode_deadline, &picks, &drafts)) return finish(Answer::End::kFailed);
+      if (g.draft) a.proposed.push_back(drafts);
       const uint32_t kept = kept_drafts(picks, fed);
       ++a.steps;
       a.drafted += n - 1;
@@ -464,9 +463,6 @@ StageServer::StageServer(StageModel& stage, link::Link& link, size_t max_session
     throw std::invalid_argument("only the final receiving stage holds the head");
   if (downstream_ && reuse_) throw std::invalid_argument("an intermediate cannot restore a two-stage prefix");
   if (downstream_ && stage.max_draft() > 0) throw std::invalid_argument("only the stage with the head drafts");
-  if (reuse && stage.max_draft() > 0) {
-    throw std::invalid_argument("a stage with context reuse loads no draft layer: the store holds no draft-layer cache");
-  }
   // A drafted batch is the committed token and its drafts: one run must hold them all.
   if (stage.max_draft() >= stage.max_rows()) {
     throw std::invalid_argument("a stage that drafts " + std::to_string(stage.max_draft()) + " a step runs at least one row more, not " +
@@ -608,9 +604,9 @@ void StageServer::admit(Event& e) {
     DraftState& ds = live.draft;
     ds.k = v.k;
     ds.context = v.context;
-    copy_prompt(e.msg.payload, v, &ds.prompt);
-    std::vector<uint32_t> tokens, have;
-    if (reuse_) copy_offer(e.msg.payload, v, &tokens, &have);
+    std::vector<uint32_t> have;
+    if (v.k > 0 || reuse_) copy_prompt(e.msg.payload, v, &ds.prompt);
+    if (reuse_) copy_points(e.msg.payload, v, &have);
     open_session(stage_, id);
     SessionState& st = live.state;
     st.grid = v.resume && reuse_;
@@ -634,8 +630,7 @@ void StageServer::admit(Event& e) {
     uint32_t at = 0;
     if (reuse_) {
       reuse_->begin();
-      at = reuse_->resume(id, tokens, have);
-      live.reuse_prompt = std::move(tokens);
+      at = reuse_->resume(id, ds.prompt, have);
       st.position = at;
     }
     Header ack;
@@ -738,7 +733,7 @@ void StageServer::handle(Event& e) {
     } else {
       out.kind = Kind::Ack;
     }
-    if (st.grid) reuse_->after_run(id, live.reuse_prompt, stage_.position(id));
+    if (st.grid) reuse_->after_run(id, ds.prompt, stage_.position(id));
   } catch (const std::length_error& x) {
     fail(id, e.epoch, Code::kContextLimit, x.what());
     return;

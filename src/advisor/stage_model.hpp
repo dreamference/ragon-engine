@@ -83,14 +83,19 @@ class StageModel {
   virtual void reuse_store_kv(uint32_t session, void* buf, int buf_start, int buf_len, int from, int to) {
     (void)session, (void)buf, (void)buf_start, (void)buf_len, (void)from, (void)to;
   }
+  // Whether everything a restore gives back stands at the session's position. Not so on a stage with a draft model
+  // whose conversation runs without drafts: its draft model read nothing, so a point stored there would hold no draft
+  // state for a later conversation with drafts.
+  virtual bool reuse_complete(uint32_t session) const { (void)session; return true; }
   // Copies the session's state (at its position) into `dst` of reuse_state_bytes().
   virtual void reuse_store_state(uint32_t session, void* dst) { (void)session, (void)dst; }
   // A session just opened (position 0) takes the cache of [0, n) from `segments` and the state after it, and is
-  // then at position n, exactly as if it had run those n positions. If it throws, the session is only good to close,
-  // and the stage's next run does not see the error.
+  // then at position n, exactly as if it had run those n positions of `prompt` (longer than n: a draft model reads each
+  // position's next token). If it throws, the session is only good to close, and the stage's next run does not see
+  // the error.
   virtual void reuse_restore(uint32_t session, const std::vector<PrefixKvTree::Segment>& segments, int n,
-                             const void* state) {
-    (void)session, (void)segments, (void)n, (void)state;
+                             const void* state, const std::vector<uint32_t>& prompt) {
+    (void)session, (void)segments, (void)n, (void)state, (void)prompt;
     throw std::logic_error("this stage has no context reuse");
   }
 };

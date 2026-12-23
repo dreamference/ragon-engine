@@ -135,7 +135,7 @@ int main(int argc, char** argv) {
     std::vector<uint32_t> full_own;
     for (const bool low : {false, true}) {
       std::printf("  drafts by the %s\n", low ? "2-bit head and the best 32" : "whole head");
-      Glm53StageModel st(argv[1], 0, std::stoi(argv[2]), chunk, 4096, format, -1, {}, 3, low);
+      Glm53StageModel st(argv[1], 0, std::stoi(argv[2]), chunk, 4096, format, -1, {}, 3, false, low);
       if (st.max_draft() != (st.has_head() ? 3u : 0u)) {
         std::printf("FAILED: a stage loaded for 3 drafts admits %u a step\n", st.max_draft());
         ok = false;
