@@ -3,7 +3,8 @@
 // on the same inputs and within its bound, and against a reference with one fault, which must leave it; then layers
 // against the published model code's streams, experts and key groups. Weights: the two small layers of
 // tiny_layers.safetensors, and with a checkpoint's directory (and its table_rows.safetensors) the layers of RANGE, a file
-// of make_layer_fixtures.py. Needs a Metal device.
+// of double_layers.py; a range without the rounding of activations is for kernels built without theirs. Needs a Metal
+// device.
 #include <algorithm>
 #include <cstdio>
 #include <map>
@@ -386,13 +387,60 @@ void small(Queue& q, const std::string& dir) {
   refuse("a session's keys for fewer tokens than it says", [&] { sparse.encode(q, rows, row, past, turn, enough, 38, 1); });
 }
 
+// Single layers of the checkpoint from given streams, every token, against the published code in float64. A float32 sum
+// can round an activation the other way, a whole coarse step, so some tokens leave the bound; more of them than the
+// published code's own float32 run has (`over`) is an error.
+void alone(Queue& q, const Stage& stage, const ref::Tensors& f, uint32_t first, uint32_t last, const Floats& table, const std::vector<int64_t>& chunks) {
+  const size_t D = 2560, W = 4 * D, budget = 512;
+  for (uint32_t i = first; i < last; ++i) {
+    const std::string n = std::to_string(i);
+    const Floats in = f.floats("in.streams." + n), want = f.floats("all.streams." + n);
+    const auto ten = f.ints("all.experts." + n), over = f.ints("over." + n);
+    const size_t T = in.size() / W;
+    const fn::LayerRange layer(q, *stage.weights, *stage.buffers, kRoot, i, i + 1, budget, uint32_t(T));
+    const auto count = [&](const Passed& got) {
+      const std::vector<int64_t> mine = sorted(got.experts.at(i));
+      std::vector<double> off(T);
+      size_t outside = 0, others = 0;
+      for (size_t t = 0; t < T; ++t) {
+        const auto row = [&](const Floats& v) { return Floats(v.begin() + long(t * W), v.begin() + long((t + 1) * W)); };
+        off[t] = ref::worst(row(got.streams.at(i)), row(want), D);
+        outside += !(off[t] <= ref::kStreams);
+        others += !std::equal(mine.begin() + long(t * 10), mine.begin() + long(t * 10 + 10), ten.begin() + long(t * 10));
+      }
+      std::sort(off.begin(), off.end());
+      std::printf("     layer %u alone: a tenth of the tokens within %.1e, half %.1e, nine tenths %.1e, all %.1e\n", i, off[T / 10], off[T / 2], off[T * 9 / 10], off[T - 1]);
+      return std::pair(outside, others);
+    };
+    const auto keeps = [](uint32_t) { return true; };
+    const Passed got = run(q, layer, in, table, chunks, W, budget, keeps);
+    const auto [outside, others] = count(got);
+    check(outside <= size_t(over[0]) && others <= size_t(over[1]),
+          "layer " + n + " alone, of " + std::to_string(T) + " tokens " + std::to_string(outside) + " outside the bound and " + std::to_string(others) +
+              " with another expert; the published code in float32 " + std::to_string(over[0]) + " and " + std::to_string(over[1]));
+    if (f.all().contains("all.groups." + n)) {
+      const auto g = f.ints("all.groups." + n);
+      size_t off = 0, rows = 0;
+      for (size_t t = 0; t < T; ++t) {
+        const uint32_t* mine = &got.groups.at(i)[t * budget];
+        size_t bad = 0;
+        for (size_t j = 0; j < budget && g[t * budget + j] >= 0; ++j) bad += !std::binary_search(mine, mine + std::min<size_t>(budget, (t + 1) / 4), uint32_t(g[t * budget + j]));
+        off += bad, rows += bad > 0;
+      }
+      std::printf("     layer %u alone: %zu key groups differ, in %zu tokens\n", i, off, rows);
+    }
+    const auto [lost, _] = count(run(q, layer, in, table, chunks, W, budget, keeps, false));
+    check(lost > size_t(over[0]), "layer " + n + " alone, caught: the state not carried (" + std::to_string(lost) + " tokens)");
+  }
+}
+
 void real(Queue& q, const std::string& dir, const std::string& file) {
   const ref::Tensors t(dir), f(file);
   uint32_t first = 48, last = 0;
   for (const auto& [name, _] : f.all())
-    if (name.starts_with("out.experts.")) first = std::min(first, uint32_t(std::stoul(name.substr(12)))), last = std::max(last, uint32_t(std::stoul(name.substr(12))) + 1);
+    if (name.starts_with("out.experts.") || name.starts_with("all.experts.")) first = std::min(first, uint32_t(std::stoul(name.substr(12)))), last = std::max(last, uint32_t(std::stoul(name.substr(12))) + 1);
   const auto ours = [&](const std::string& name) {
-    if (name.find(".shard_") != std::string::npos || name.starts_with("mtp.")) return false;
+    if (name.find(".ngram_embedding.") != std::string::npos || name.starts_with("mtp.")) return false;  // table_rows.safetensors has its rows
     if (name.starts_with(kLayers)) {
       const uint32_t i = uint32_t(std::stoul(name.substr(kLayers.size())));
       return i >= first && i < last;
@@ -401,7 +449,7 @@ void real(Queue& q, const std::string& dir, const std::string& file) {
   };
   const Stage stage(q, t, dir, ours);
   const size_t D = 2560, W = 4 * D, budget = 512;
-  const auto ids64 = f.ints("tokens"), chunks = f.ints("chunks"), pinned = f.ints("rows");
+  const auto ids64 = f.ints("tokens"), chunks = f.ints("chunks");
   Floats in, table;
   if (first == 0) {
     for (const int64_t id : ids64) {
@@ -424,10 +472,13 @@ void real(Queue& q, const std::string& dir, const std::string& file) {
   } else {
     in = ref::Tensors(dir + "/streams.safetensors").floats("streams");
   }
+  if (f.all().contains("over." + std::to_string(first))) return alone(q, stage, f, first, last, table, chunks);
+  const auto pinned = f.ints("rows");
   const std::string at = "layers " + std::to_string(first) + " to " + std::to_string(last - 1);
   // The kernels on real weights: a layer's experts, the table's injection, and sparse attention at the published budget
   // of 512 groups, below it, across it and above it.
-  for (uint32_t i = first; i < std::min(last, first + 4); ++i) {
+  const bool unrounded = f.all().contains("unrounded");  // kernels built without their rounding: only the streams count
+  for (uint32_t i = first; !unrounded && i < std::min(last, first + 4); ++i) {
     const ref::Layer l(t, kLayers + std::to_string(i) + ".");
     const std::string where = "layer " + std::to_string(i);
     for (const size_t T : {1, 19}) {

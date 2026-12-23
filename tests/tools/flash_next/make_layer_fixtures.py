@@ -3,12 +3,9 @@
 experts) that tests/flash_next_layer_tests.cpp and tests/metal_flash_next_layer_tests.mm compare with, computed by the
 published model code (transformers 5.27.1, float32).
 
-    make_layer_fixtures.py tiny OUT.safetensors
+    make_layer_fixtures.py OUT.safetensors
         two small seeded layers: a DeltaNet layer with the table injection, a sparse-attention layer with a budget of 32
         tokens; weights, the four streams after each layer, the experts and key groups chosen
-    make_layer_fixtures.py range CHECKPOINT OUT.safetensors FIRST LAST [STREAMS_IN STREAMS_OUT]
-        layers FIRST .. LAST - 1 of the checkpoint on 2,600 tokens (gather_table_rows.py first): the streams of six rows after some layers. With
-        LAST = 48 also the final mixer's rows and the logits. STREAMS_*: every row's streams, to hand on to the next range
 
 The packed projections are this directory's: MXFP8 as make_fixtures.py has it; the experts' NVFP4 matrices with their
 inputs rounded to NVFP4 under the checkpoint's own input scale, which is what the format's servers compute. Everything
@@ -28,12 +25,12 @@ from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextCo
 
 ROOT = "model.language_model."
 E2M1 = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6])
+PAIRS = torch.stack((E2M1.repeat(16), E2M1.repeat_interleave(16)), -1)  # the two values of each byte, low half first
 CHUNKS = [512] * 5 + [37, 1, 1, 1]
-ROWS = [0, 511, 1300, 2049, 2596, 2599]
 
 
 def unpack_nvfp4(codes, scales, scale):
-    v = torch.stack((E2M1[(codes & 15).long()], E2M1[(codes >> 4).long()]), -1).flatten(-2)
+    v = PAIRS.index_select(0, codes.flatten().int()).view(*codes.shape[:-1], -1)
     s = scales.view(torch.float8_e4m3fn).float() * scale
     return (v.unflatten(-1, (-1, 16)) * s.unsqueeze(-1)).flatten(-2)
 
@@ -142,7 +139,6 @@ def run(model, config, streams, chunks, first, last):
             x = model.layers[i](x, position_embeddings=rotary, attention_mask=counts, cache=cache, ple_input_ids=torch.zeros(1, n, dtype=torch.long))
         final.append(model.hyper_connection_mixer(x)[0])
         at += n
-        print(f"{at} tokens", flush=True)
     return {i: torch.cat(v) for i, v in after.items()}, {i: torch.cat(v) for i, v in experts.items()}, picked, torch.cat(final)
 
 
@@ -223,6 +219,8 @@ def tiny(out):
     streams = (normal(1.0, 60, 4, D) * torch.tensor([1.0, 3.0, 0.4, 7.0])[None, :, None]).flatten(-2)
     table = normal(1.0, 60, D)
     after, experts, picked, _ = run(build(config, get, 0, 2, table), config, streams, chunks, 0, 2)
+    alone = run(build(config, get, 1, 2, table), config, after[0], chunks, 1, 2)[0][1]
+    assert torch.equal(alone, after[1])  # a range runs one layer at a time
     f = dict(t)
     f |= {"in.streams": streams, "in.table": table, "chunks": torch.tensor(chunks), "budget": torch.tensor([32]),
           "out.streams.0": after[0], "out.streams.1": after[1], "out.experts.0": experts[0].sort(-1).values,
@@ -255,39 +253,16 @@ class Checkpoint:
         return torch.frombuffer(bytearray(data[a:b]), dtype=self.TYPES[header[name]["dtype"]]).view(header[name]["shape"])
 
 
-def layers(directory, out, first, last, source=None, sink=None):
-    get = Checkpoint(directory)
-    config = Qwen4ExpTextConfig(**{k: v for k, v in json.load(open(directory + "/config.json"))["text_config"].items() if k not in ("dtype", "mtp")})
+def text_config(directory):
+    text = json.load(open(directory + "/config.json"))["text_config"]
+    config = Qwen4ExpTextConfig(**{k: v for k, v in text.items() if k not in ("dtype", "mtp")})
     config._attn_implementation = "eager"
-    tokens = torch.tensor([(i * 7919 + 13) % 248000 for i in range(sum(CHUNKS))])
-    table = None
-    if first == 0:
-        e = get(ROOT + "embed_tokens.weight")[tokens].float()
-        streams = e.repeat(1, 4)
-        raw = load_file(directory + "/table_rows.safetensors")  # by gather_table_rows.py
-        table = unpack_nvfp4(raw["codes"], raw["scales"], float(raw["scale"])).view(len(tokens), -1)
-    else:
-        streams = torch.load(source)
-    after, experts, picked, final = run(build(config, get, first, last, table), config, streams, CHUNKS, first, last)
-    keep = [i for i in (0, 1, 3, 15, 16, 31, 32, 47) if first <= i < last]
-    f = {"tokens": tokens, "chunks": torch.tensor(CHUNKS), "rows": torch.tensor(ROWS)}
-    for i in keep:
-        f[f"out.streams.{i}"] = after[i][ROWS]
-    for i in range(first, last):
-        f[f"out.experts.{i}"] = experts[i][ROWS].sort(-1).values
-        if picked[i]:
-            f[f"out.groups.{i}"] = groups(picked[i], config.indexer_budget, len(tokens))[ROWS]
-    if last == config.num_hidden_layers:
-        logits = final[ROWS] @ get("lm_head.weight").float().T
-        top = logits.topk(64)
-        f |= {"out.mixed": final[ROWS], "out.logits.ids": top.indices, "out.logits.values": top.values}
-    save({k: v.contiguous() for k, v in f.items()}, out)
-    if sink:
-        torch.save(after[last - 1], sink)
+    return config
+
+
+def tokens():
+    return torch.tensor([(i * 7919 + 13) % 248000 for i in range(sum(CHUNKS))])
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "tiny":
-        tiny(sys.argv[2])
-    else:
-        layers(sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5]), *sys.argv[6:])
+    tiny(sys.argv[1])
