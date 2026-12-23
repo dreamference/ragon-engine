@@ -1,6 +1,8 @@
-# What each CTest of the CUDA build needs, one per line: CLASS NAME. A test missing here fails `ctest_classes`.
-#   host   the CPU alone. The product's hosted runner builds and runs every one of these.
-#   gpu    a CUDA device, and only files the build or the test writes itself.
+# What each CTest needs, one per line: CLASS NAME, or CLASS NAME BACKEND for a test the CUDA build does not have
+# (BACKEND: hip or metal). A test missing here fails `ctest_classes`.
+#   host   the CPU alone, and the pinned tokenizer.json that the product's hosted runner fetches (RAGON_TOKENIZER_JSON,
+#          for grammar and structured). That runner builds and runs every one of the CUDA build's.
+#   gpu    a device of the build's backend, and only files the build or the test writes itself.
 #   model  files of a published checkpoint: its weights or its tokenizer.json.
 # No test needs two boxes: the advisor pair's tests run both stages on one machine, over loopback.
 host admission
@@ -15,8 +17,10 @@ host arrival
 gpu attention_rows
 host cache_break
 host checkpoint_plan
+host choices metal
 host chunk_end
 host ctest_classes
+host ctest_classes_backends
 host draft_guard
 host drafter_routes
 host fair_gate
@@ -80,15 +84,24 @@ host lora
 gpu lora_kernels
 host mac_stage
 host mac_stage_command
+gpu mac_stage_command_built metal
 host mac_stage_load
 gpu megakernel
 host memory_guard
 gpu memset_order
+host metal_compare metal
+gpu metal_flash_next metal
+host metal_gpu_support metal
+gpu metal_kernels metal
+host metal_plan metal
+host metal_projection metal
+gpu metal_stage metal
 host mini_http
 gpu paged
 gpu paged_head_major
 host pairing
 gpu prefill
+gpu prefill_hip hip
 gpu ragon-packed-dense-gpu-tests
 host ragon-packed-dense-tests
 host request_span
@@ -102,6 +115,7 @@ host session_store
 host spec
 host stage_descriptors
 gpu stream
+gpu stream_gemm_hip hip
 host structured
 gpu tiny_chat
 gpu tiny_chat_fields

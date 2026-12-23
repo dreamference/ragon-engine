@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Every CTest of a build has its class in tests/ctest_classes.txt, so no test can be left out of a run unnoticed.
 
-    python3 tests/check_ctest_classes.py BUILD      (ctest: ctest_classes)
+    python3 tests/check_ctest_classes.py BUILD BACKEND      (ctest: ctest_classes)
 """
 import json
 import subprocess
@@ -11,16 +11,19 @@ from pathlib import Path
 CLASSES = Path(__file__).with_name("ctest_classes.txt")
 
 
-def read_classes(text: str) -> dict[str, str]:
-    """{test name: class}; a malformed line, an unknown class or a name given twice is an error."""
+def read_classes(text: str, backend: str) -> dict[str, str]:
+    """{test name: class} for one backend's build; a malformed line or a name given twice is an error."""
     classes: dict[str, str] = {}
+    names = set()
     for line in text.splitlines():
         if not line or line.startswith("#"):
             continue
-        kind, name = line.split(" ")
-        if kind not in ("host", "gpu", "model") or name in classes:
+        kind, name, *only = line.split(" ")
+        if kind not in ("host", "gpu", "model") or only not in ([], ["hip"], ["metal"]) or name in names:
             raise ValueError(f"bad line: {line!r}")
-        classes[name] = kind
+        names.add(name)
+        if only in ([], [backend]):
+            classes[name] = kind
     return classes
 
 
@@ -28,7 +31,7 @@ def main() -> int:
     inventory = json.loads(subprocess.check_output(
         ["ctest", "--test-dir", sys.argv[1], "--show-only=json-v1"], text=True))
     registered = {test["name"] for test in inventory["tests"]}
-    unknown = sorted(registered - read_classes(CLASSES.read_text()).keys())
+    unknown = sorted(registered - read_classes(CLASSES.read_text(), sys.argv[2]).keys())
     if unknown:
         print("Unclassified CTests (add them to tests/ctest_classes.txt): " + ", ".join(unknown))
         return 1
