@@ -138,7 +138,9 @@ void Engine::alloc_scratch() {
   h_ = alloc<float>(M * c.hidden);
   xn_ = alloc<float>(M * c.hidden);
   t1_ = alloc<float>(M * c.intermediate);
-  t2_ = alloc<float>(M * c.intermediate);
+  // The FFN's up projection, and in a prefill the DeltaNet's in_qkv output before its convolution: the wider of the two
+  // (27B: 17,408 and 10,240).
+  t2_ = alloc<float>(M * std::max(c.intermediate, C));
   mixed_ = alloc<float>(M * C);
   z_ = alloc<float>(M * Vs);
   a_ = alloc<float>(M * c.lin_v_heads);
@@ -903,6 +905,13 @@ int Engine::fork_source(const std::vector<int>& prompt, const std::string& key, 
       best_lcp = static_cast<int>(lcp);
     }
   }
+  return best;
+}
+
+int Engine::resident_prefix(const std::vector<int>& prompt, uint64_t scope) const {
+  int best = 0;
+  for (const Session& s : sessions_)
+    if (s.scope == scope) best = std::max(best, lendable_prefix(s.history, s.prefilled, prompt));
   return best;
 }
 
@@ -3083,7 +3092,6 @@ bool Engine::chunk_end(PrefillCursor& cur, const ChunkRun& run) {
   }
   s_->history.insert(s_->history.end(), prompt.begin() + i, prompt.begin() + end);
   s_->prefilled = static_cast<int>(s_->history.size());
-  cur.next = end;
   if (end == snap_at) {
     copy_state(s_->snap, true);
     s_->snap_pos = snap_at;
@@ -3092,14 +3100,19 @@ bool Engine::chunk_end(PrefillCursor& cur, const ChunkRun& run) {
   if (saves.captured > 0) save_checkpoint(saves.captured, cur.ckpt_epoch, &soft_slot_, true);  // captured in the pass
   if (saves.branch > 0) save_checkpoint(saves.branch, cur.ckpt_epoch, run.branch_state, true);
   if (saves.end > 0) save_checkpoint(saves.end, cur.ckpt_epoch, nullptr, saves.end_soft);
+  if (end == L) {
+    if (kv_tree_ && cur.kv_q > 0) kv_insert(cur);
+    check(gpu::stream_sync(stream_), "prefill");
+  }
+  // The only place a cursor advances, for a serial, a side and a joint chunk, behind the last step that can throw: a
+  // chunk that failed anywhere has read nothing for whoever counts by the cursor (serve/cache_break.hpp).
+  cur.next = end;
   cur.stats.chunks += 1;
   if (end < L) {
     cur.stats.compute_seconds +=
         std::chrono::duration<double>(std::chrono::steady_clock::now() - t_chunk).count();
     return false;
   }
-  if (kv_tree_ && cur.kv_q > 0) kv_insert(cur);
-  check(gpu::stream_sync(stream_), "prefill");
   s_->prompt_len = L;
   s_->turn_start = L;  // a raw prompt without message boundaries is bound only when extended whole
   for (int k = L - 1; k >= 0; --k)
@@ -3233,7 +3246,7 @@ void Engine::set_constraint(int i, std::shared_ptr<TokenConstraint> c, int arm_t
 }
 
 bool Engine::constraint_armed(const Session& s) const {
-  return s.constraint && s.armed && !s.constraint->terminated();
+  return s.constraint && s.armed && !s.constraint->terminated() && !s.constraint->allows_all();
 }
 
 int Engine::sample_constrained(Session& s, std::span<const float> logits, const SamplingParams& p,

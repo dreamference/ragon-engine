@@ -17,6 +17,7 @@ using ragon::lru_slot;
 using ragon::new_session_slot;
 using ragon::plan_slots;
 using ragon::protect_lift_due;
+using ragon::session_key_name;
 using ragon::SlotPick;
 using ragon::SlotState;
 using ragon::thread_session_key;
@@ -101,6 +102,7 @@ void thread_keys() {
   // A thread-id key binds a session to its thread but protects nothing; a prompt_cache_key protects.
   expect(thread_session_key("").empty(), "no header: no key");
   expect(thread_session_key("t1") != "t1", "a thread key never equals a body key of the same text");
+  expect(session_key_name(thread_session_key("t1")) == "t1" && session_key_name("k") == "k", "the client's own name of a key");
   expect(!key_protects(thread_session_key("t1")), "a thread key does not protect");
   expect(key_protects("t1"), "a prompt_cache_key protects");
   expect(!key_protects(""), "no key does not protect");
