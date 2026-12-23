@@ -264,7 +264,7 @@ void scales() {
   for (const char c : {'\x7F', '\x80', '\xDB'})
     EXPECT(has(spoiled([&](auto& v) { named(v, kExpert + ".weight_scale").data[3] = c; }, false), "negative or not a number"));
   EXPECT(has(spoiled([](auto& v) { named(v, kFp8 + ".weight_scale").data[1] = '\xFF'; }, false), "not a number"));
-  // MXFP8 rows of 2^15 values are taken, longer ones are not.
+  // MXFP8 rows of 8192 values are taken, longer ones are not.
   const auto wide = [](uint64_t width) {
     return [=](std::vector<T>& v) {
       auto &w = named(v, kFp8 + ".weight"), &s = named(v, kFp8 + ".weight_scale");
@@ -272,8 +272,8 @@ void scales() {
       s.shape = {1, width / 32}, s.data = std::string(size_t(width / 32), '\x70');
     };
   };
-  EXPECT(spoiled(wide(32768), false).empty());
-  EXPECT(has(spoiled(wide(32800)), "in_proj_a.weight has rows of 32800 values"));
+  EXPECT(spoiled(wide(8192), false).empty());
+  EXPECT(has(spoiled(wide(8224)), "in_proj_a.weight has rows of 8224 values"));
   // MXFP8 scale bytes outside 47 to 167 (the fixture has both ends), in either block, by name and value.
   for (const int byte : {0, 1, 46, 168, 254})
     for (const size_t at : {0u, 1u}) {
