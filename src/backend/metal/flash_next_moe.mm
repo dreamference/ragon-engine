@@ -55,7 +55,7 @@ MoeBlock::MoeBlock(Queue& q, const StageWeights& w, const MetalStageBuffers& buf
       if (x.w[i] % 4 || x.sc[i] % 2) throw std::runtime_error(name + " is not where the kernels can read it");
       x.scale[i] = w.scalar(name + ".weight_scale_2");
       const float in = w.scalar(name + ".input_scale");
-      if (!(in > 0)) throw std::runtime_error(name + ".input_scale is not positive");
+      check_nvfp4_scale(name + ".weight_scale_2", x.scale[i]), check_nvfp4_scale(name + ".input_scale", in);
       if (i == 2) x.down_in = in;
       else if (e == 0 && i == 0) in_ = in;
       else if (in != in_) throw std::runtime_error(name + ".input_scale is not its layer's: the experts read one rounded row");
