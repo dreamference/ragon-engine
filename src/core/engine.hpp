@@ -875,7 +875,7 @@ class Engine {
   void draft_launch(int B, bool sparse = false);  // pin_->draft_ids -> pin_->cand, pin_->scores
   void verify_launch(int V, int K, bool tree = false, bool masked = false);  // pin_->rows -> each row's top K in
                                                     // pin_->topk_vals / topk_ids (masked: under mask_pin_'s rows)
-  // Structured output: whether session s's next sampled token is constrained, the masked draw from a full row, and
+  // Structured output: whether session s's next sampled token takes a mask, the masked draw from a full row, and
   // the commit of a chosen token (arms the constraint at the arm token, else accepts into it; ConstraintError when
   // the grammar refuses it).
   bool constraint_armed(const Session& s) const;

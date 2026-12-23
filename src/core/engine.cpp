@@ -3233,7 +3233,7 @@ void Engine::set_constraint(int i, std::shared_ptr<TokenConstraint> c, int arm_t
 }
 
 bool Engine::constraint_armed(const Session& s) const {
-  return s.constraint && s.armed && !s.constraint->terminated();
+  return s.constraint && s.armed && !s.constraint->terminated() && !s.constraint->allows_all();
 }
 
 int Engine::sample_constrained(Session& s, std::span<const float> logits, const SamplingParams& p,
