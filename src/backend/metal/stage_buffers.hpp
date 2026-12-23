@@ -17,6 +17,10 @@ class MetalStageBuffers : public StageBuffers {
   bool wrap(const void* pages, size_t bytes) override;
   void* add(size_t bytes) override;
   View view(const StagePlan::Place& p) const { return {buffers_[p.buffer], size_t(p.offset)}; }
+  // For a kernel that reads tensors by their addresses, which Metal does not see among the encoder's bindings.
+  void use(id<MTLComputeCommandEncoder> e) const {
+    for (id<MTLBuffer> b : buffers_) [e useResource:b usage:MTLResourceUsageRead];
+  }
 
  private:
   Queue& q_;

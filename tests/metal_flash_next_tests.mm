@@ -4,101 +4,20 @@
 // the published model code's. Weights: the small seeded block of tiny.safetensors, and with the checkpoint's directory
 // layer 0's own. Needs a Metal device.
 #include <cstdio>
-#include <cstdlib>
-#include <memory>
 #include <random>
 #include <string>
 #include <vector>
 
-#include <unistd.h>
-
 #include "backend/metal/flash_next.hpp"
-#include "flash_next_ref.hpp"
+#include "backend/metal/flash_next_moe.hpp"
+#include "backend/metal/flash_next_sparse.hpp"
 #include "mac_stage_fixture.hpp"
+#include "metal_flash_next_common.hpp"
 
-namespace ref = flash_next;
-namespace fn = ragon::metal::flash_next;
 namespace fixture = mac_stage_fixture;
-using namespace ragon::metal;
 using ref::Fault;
-using Floats = std::vector<float>;
-using Doubles = std::vector<double>;
 
 namespace {
-
-int fails = 0;
-void check(bool ok, const std::string& what) {
-  std::printf("%s %s\n", ok ? "ok  " : "FAIL", what.c_str());
-  std::fflush(stdout);
-  if (!ok) ++fails;
-}
-std::string sci(double v) {
-  char b[32];
-  std::snprintf(b, sizeof b, "%.2e", v);
-  return b;
-}
-// `error` within the bound, and the error against a reference with a fault outside it.
-void judge(const std::string& what, double bound, double error, const char* fault, double faulty) {
-  check(error <= bound, what + ": " + sci(error) + ", bound " + sci(bound));
-  check(faulty > bound, what + ", caught: " + fault + " (" + sci(faulty) + ")");
-}
-
-template <class E, class F>
-bool refused(const std::string& what, const F& call) {
-  bool right = false;
-  try {
-    call();
-  } catch (const E&) {
-    right = true;
-  }
-  check(right, "refused: " + what);
-  return right;
-}
-
-Doubles up(const Floats& v) { return {v.begin(), v.end()}; }
-Floats down(const Doubles& v) { return {v.begin(), v.end()}; }
-View put(Queue& q, const Floats& v) {
-  const View b = q.alloc(v.size() * 4);
-  std::memcpy(b.host<float>(), v.data(), v.size() * 4);
-  return b;
-}
-Floats get(View v, size_t n) { return {v.host<float>(), v.host<float>() + n}; }
-
-// `call` throws `E` before it encodes or writes anything: `views` keep their bytes. The test ends if it does not throw:
-// its work would run past the end of a buffer.
-template <class E, class F>
-void refused_untouched(Queue& q, const std::string& what, const std::vector<View>& views, const F& call) {
-  const auto bytes = [&] {
-    std::vector<uint8_t> all;
-    for (const View& v : views) all.insert(all.end(), v.host<uint8_t>(), v.host<uint8_t>() + ([v.buf length] - v.off));
-    return all;
-  };
-  const auto before = bytes();
-  if (!refused<E>(what, call)) std::exit(1);
-  check(!q.enc && !q.cb, "refused: " + what + ": nothing encoded");
-  check(bytes() == before, "refused: " + what + ": the buffers keep their bytes");
-}
-
-// The tensors under `prefix`, where their files put them.
-struct Stage {
-  std::unique_ptr<StageWeights> weights;
-  const MetalStageBuffers* buffers = nullptr;
-  // Checked as the loader does it, before there is a buffer; `preflight` false is for what a later check refuses.
-  Stage(Queue& q, const ref::Tensors& t, const std::string& dir, const std::string& prefix, bool preflight = true) {
-    std::vector<StageTensor> tensors;
-    for (const auto& [name, i] : t.all())
-      if (name.starts_with(prefix)) tensors.push_back({name, i.file.substr(dir.size() + 1), i.dtype, i.shape, i.offset, i.bytes});
-    if (preflight) check_scale_shapes(tensors);
-    auto own = std::make_unique<MetalStageBuffers>(q);
-    buffers = own.get();
-    weights = std::make_unique<StageWeights>(dir, plan_stage(tensors, uint64_t(::getpagesize()), [q.dev maxBufferLength]), std::move(own));
-  }
-  fn::Matrix matrix(const std::string& name) const {
-    const auto& p = weights->at(name);
-    const bool mx = p.tensor.dtype == "F8_E4M3";
-    return {buffers->view(p), mx ? buffers->view(weights->at(name + "_scale")) : View{}, uint32_t(p.tensor.shape[0]), uint32_t(p.tensor.shape[1]), name};
-  }
-};
 
 fn::Shape shape(const ref::Shape& s) {
   return {uint32_t(s.D), uint32_t(s.S), uint32_t(s.L), uint32_t(s.Hk), uint32_t(s.Hv), uint32_t(s.Dk), uint32_t(s.Dv)};
@@ -590,20 +509,34 @@ void direct_limits(Queue& q) {
   refused_naming("a stage's MXFP8 row of 8224 values", {"m.weight", "rows of 8224 values"}, [&] { Stage(q, wide.tensors, wide.path(), "m."); });
 
   // A block of such rows by its constructor: encode would be halfway through when the product refuses. Streams of 8224
-  // values, then 257 heads of 32.
+  // values, then 257 heads of 32; the experts' input and their middle; the attention's input and 33 heads of 256.
+  const auto t = [](const std::string& name, const std::string& type, const std::vector<uint64_t>& shape, size_t bytes) {
+    return fixture::T{"l." + name, type, shape, std::string(bytes, '\0')};
+  };
   const std::pair<size_t, size_t> widths[] = {{K, 1}, {32, 257}};
   for (const auto& [D, Hv] : widths) {
-    const size_t V = Hv * 32, C = 256 + V;
-    const auto t = [](const std::string& name, const std::string& type, const std::vector<uint64_t>& shape, size_t bytes) {
-      return fixture::T{"l." + name, type, shape, std::string(bytes, '\0')};
-    };
+    const size_t V = Hv * 32, C = 256 + V, token = 4 * D;
     const std::string r = "attn_hyper_connection.", d = "linear_attn.";
-    const Written w({t(r + "block_inject_weight.weight", "BF16", {1, D}, D * 2), t(r + "input_mix_weight_down.weight", "BF16", {8, D}, D * 16),
+    const Written w({t(r + "hc_norm.weight", "F32", {token}, token * 4), t(r + "block_inject_weight.weight", "BF16", {4, token}, token * 8),
+                     t(r + "input_mix_weight_down.weight", "BF16", {8, token}, token * 16), t(r + "input_mix_weight_up.weight", "BF16", {token, 8}, token * 16),
                      t(d + "A_log", "BF16", {Hv}, Hv * 2), t(d + "norm.weight", "BF16", {32}, 64),
                      t(d + "in_proj_qkv.weight", "F8_E4M3", {C, D}, C * D), t(d + "out_proj.weight", "F8_E4M3", {D, V}, D * V)});
     const Stage s(q, w.tensors, w.path(), "l.", false);
     refused_naming("a block with rows of 8224 values, " + std::to_string(D) + " a stream", {"l.: not a shape the DeltaNet kernels read"},
                    [&] { fn::DeltaNetBlock(q, *s.weights, *s.buffers, "l."); });
+  }
+  for (const auto& [D, M] : {std::pair<size_t, size_t>{K, 32}, {32, K}}) {
+    const Written w({t("gate.weight", "BF16", {10, D}, D * 20), t("shared_expert.gate_proj.weight", "F8_E4M3", {M, D}, M * D)});
+    const Stage s(q, w.tensors, w.path(), "l.", false);
+    refused_naming("experts of " + std::to_string(D) + " by " + std::to_string(M) + " values", {"l.: not a shape the experts' kernels read"},
+                   [&] { fn::MoeBlock(q, *s.weights, *s.buffers, "l."); });
+  }
+  for (const auto& [D, H] : {std::pair<size_t, size_t>{K, 1}, {32, 129}}) {
+    const Written w({t("o_proj.weight", "F8_E4M3", {D, H * 256}, D * H * 256), t("k_proj.weight", "F8_E4M3", {H * 256, D}, H * 256 * D),
+                     t("indexer.index_qk_proj.weight", "F8_E4M3", {256, D}, 256 * D)});
+    const Stage s(q, w.tensors, w.path(), "l.", false);
+    refused_naming("attention on " + std::to_string(D) + " values with " + std::to_string(H) + " heads", {"l.: not a shape the sparse attention's kernels read"},
+                   [&] { fn::SparseAttention(q, *s.weights, *s.buffers, "l.", 512); });
   }
 }
 
