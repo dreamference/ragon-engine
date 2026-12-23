@@ -479,7 +479,7 @@ add_test(NAME kernels COMMAND ragon-kernel-tests)
 
 # GLM-5.3-Flash layer kernels, one file per kind (src/core/glm53/<kind>.cu with tests/glm53_<kind>_tests.cu), each
 # checked against the fixtures tests/glm53/fixtures.py writes into the build directory (docs/glm53-advisor-seq.md).
-set(GLM53_KINDS mhc linear kda moe dsa w8)
+set(GLM53_KINDS mhc linear kda moe dsa w8 w2)
 add_test(NAME glm53_fixtures COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53/fixtures.py
          ${CMAKE_CURRENT_BINARY_DIR}/glm53_fixtures)
 set_tests_properties(glm53_fixtures PROPERTIES FIXTURES_SETUP glm53_fixtures)
@@ -498,6 +498,27 @@ endforeach()
 # The draft layer's own operators (speculation; checked through the pair's token-exact runs, not a fixture).
 target_sources(ragon_core PRIVATE src/core/glm53/draft.cu)
 set_source_files_properties(src/core/glm53/draft.cu PROPERTIES COMPILE_OPTIONS -fmad=false)
+# The 2-bit head's rule on the host against draft_head_k.py's numbers; no GPU. Contraction off as in the kernels.
+add_executable(ragon-glm53-w2-rule-tests tests/glm53_w2_rule_tests.cpp)
+target_include_directories(ragon-glm53-w2-rule-tests PRIVATE src tests)
+if(NOT MSVC)  # which contracts nothing by default
+  set_source_files_properties(tests/glm53_w2_rule_tests.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+  set_source_files_properties(tests/glm53_w2_tests.cu PROPERTIES COMPILE_OPTIONS -Xcompiler=-ffp-contract=off)
+endif()
+add_test(NAME glm53_w2_rule COMMAND ragon-glm53-w2-rule-tests ${CMAKE_CURRENT_BINARY_DIR}/glm53_fixtures)
+set_tests_properties(glm53_w2_rule PROPERTIES FIXTURES_REQUIRED glm53_fixtures)
+# The 2-bit test must see each kernel of the draft step run, as the 8-bit test below.
+foreach(s "glm53_w2_top=pack == host" "glm53_w2_pack=pack == host" "glm53_w2_scores=scores == host"
+          "topk_rows=step: kept == host order" "glm53_linear_rows=rows == full pass .bf16."
+          "glm53_linear_rows_w8=rows == full pass .w8.")
+  string(FIND "${s}" "=" eq)
+  string(SUBSTRING "${s}" 0 ${eq} launch)
+  math(EXPR eq "${eq} + 1")
+  string(SUBSTRING "${s}" ${eq} -1 line)
+  add_test(NAME glm53_w2_skip_${launch} COMMAND ragon-glm53-w2-tests ${CMAKE_CURRENT_BINARY_DIR}/glm53_fixtures)
+  set_tests_properties(glm53_w2_skip_${launch} PROPERTIES FIXTURES_REQUIRED glm53_fixtures
+                       ENVIRONMENT "RAGON_PROBE_SKIP=${launch}" PASS_REGULAR_EXPRESSION "w2 ${line} +FAIL")
+endforeach()
 # The 8-bit test must see each 8-bit kernel run: with one launch replaced by an empty kernel (RAGON_PROBE_SKIP), its
 # line is a FAIL. A test that shared the two arms' scratch passed with the mHC and MLA kernels missing.
 foreach(s "glm53_w8_pack=device pack == host rule .q." "glm53_linear_w8=lossless: linear == BF16 bits"
@@ -537,6 +558,11 @@ set_tests_properties(glm53_loader_plan_no_gpu PROPERTIES ENVIRONMENT "CUDA_VISIB
 # their times.
 target_sources(ragon_core PRIVATE src/core/glm53/linear_blocked.cu)
 set_source_files_properties(src/core/glm53/linear_blocked.cu PROPERTIES COMPILE_OPTIONS -fmad=false)
+# The head step of a draft, old and new, on a real head and recorded draft rows (needs both; not a ctest).
+if(TARGET ragon_pair)
+  add_executable(glm53-draft-head-bench bench/glm53/draft_head.cu)
+  target_link_libraries(glm53-draft-head-bench PRIVATE ragon_pair ragon_core)
+endif()
 add_executable(glm53-linear-bench bench/glm53_linear/bench.cu)
 target_link_libraries(glm53-linear-bench PRIVATE ragon_core)
 add_glm53_linear_check(glm53_linear_wide glm53-linear-bench)
