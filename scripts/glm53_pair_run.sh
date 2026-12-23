@@ -4,7 +4,7 @@
 #
 #   scripts/glm53_pair_run.sh --box0 SSH0 --box1 SSH1 --addr1 ADDR --dir DIR --ckpt CKPT --out LOCAL_DIR
 #       [--cut 24] [--efforts low,high] [--port 18210] [--max-seconds S] [--only ID,...]
-#       [--weights w8|bf16]
+#       [--weights bf16|w8]
 #       [--compare REPO --refs REFS]
 #
 # SSH0, SSH1: how this machine reaches the two boxes (ssh names). ADDR: stage 1's address as stage 0 dials it.
@@ -14,13 +14,16 @@
 # the rest with the head on box 1. Answers go to DIR/pair.jsonl on box 0 and are copied to LOCAL_DIR; a run
 # resumes where the last stopped, but only with the same binary, checkpoint, cut and budgets: stage 0 refuses a
 # pair.jsonl of another run (exit 5, nothing copied or compared; move DIR/pair.jsonl away to start over). --max-seconds bounds one block (stage 0 starts no answer after it; exit 4 while
-# answers are left). --weights goes to both stages: 8-bit matrices (the default) or the checkpoint's BF16. --compare REPO --refs REFS runs REPO/tests/tools/glm53_ref/compare.py per effort (exit 1: a BUG).
+# answers are left). --weights goes to both stages: bf16 (the default), the checkpoint's BF16 matrices as stored, or
+# w8, at 8 bits a weight: for long answers after short prompts, or 2.6 to 3 GiB less memory a box; long prompts are read
+# slower (docs/glm53-advisor-seq.md section 6). --compare REPO --refs REFS runs REPO/tests/tools/glm53_ref/compare.py per effort (exit 1: a BUG).
 # Each stage needs its whole weights in memory (about 95 GB): free the boxes first.
 set -euo pipefail
 
-cut=24 efforts=low,high port=18210 max_seconds=0 only="" compare="" refs="" weights=w8
+cut=24 efforts=low,high port=18210 max_seconds=0 only="" compare="" refs="" weights=bf16
 while [ $# -gt 0 ]; do
   case "$1" in
+    --help) sed -n '2,/^set /s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"; exit 0 ;;
     --box0) box0=$2 ;; --box1) box1=$2 ;; --addr1) addr1=$2 ;; --dir) dir=$2 ;; --ckpt) ckpt=$2 ;;
     --out) out=$2 ;; --cut) cut=$2 ;; --efforts) efforts=$2 ;; --port) port=$2 ;; --max-seconds) max_seconds=$2 ;;
     --only) only=$2 ;; --weights) weights=$2 ;; --compare) compare=$2 ;; --refs) refs=$2 ;;
@@ -32,7 +35,7 @@ for v in box0 box1 addr1 dir ckpt out; do
   [ -n "${!v:-}" ] || { echo "--$v is required" >&2; exit 64; }
 done
 # The value becomes part of both remote commands.
-case "$weights" in w8 | bf16) ;; *) echo "--weights must be w8 or bf16" >&2; exit 64 ;; esac
+case "$weights" in bf16 | w8) ;; *) echo "--weights must be bf16 or w8" >&2; exit 64 ;; esac
 # Both remote stages take their topology from the orchestrator's settings.
 shared=$(python3 "$(dirname "${BASH_SOURCE[0]}")/advisor_pair_launch.py" --print-enabled)
 stage_command=./ragon-glm53-pair

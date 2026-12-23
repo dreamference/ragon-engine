@@ -529,6 +529,18 @@ if(TARGET ragon_pair)
   target_link_libraries(ragon-glm53-pair PRIVATE ragon_pair ragon_core ragon_tokenizer)
   add_test(NAME glm53_pair_unknown_option COMMAND ragon-glm53-pair --linear reference)
   set_tests_properties(glm53_pair_unknown_option PROPERTIES PASS_REGULAR_EXPRESSION "unknown option --linear")
+  # The matrices' form without --weights is bf16, in the help and in what a stage plans; w8 is had by name. No GPU: the
+  # preflight stops before the device (it needs 10 GiB of free host memory, as any stage does).
+  add_test(NAME glm53_pair_help COMMAND ragon-glm53-pair --help)
+  set_tests_properties(glm53_pair_help PROPERTIES PASS_REGULAR_EXPRESSION "default bf16")
+  set(preflight ragon-glm53-pair --ckpt ${CMAKE_CURRENT_BINARY_DIR}/glm53_tiny_ckpt/good --stage 1 --layers 3-4
+      --stage-cuts 3 --listen 127.0.0.1:1 --link-key none --link-peers none --preflight-only)
+  add_test(NAME glm53_pair_weights_default COMMAND ${preflight})
+  add_test(NAME glm53_pair_weights_w8 COMMAND ${preflight} --weights w8)
+  set_tests_properties(glm53_pair_weights_default PROPERTIES PASS_REGULAR_EXPRESSION "plans .* bf16 weights")
+  set_tests_properties(glm53_pair_weights_w8 PROPERTIES PASS_REGULAR_EXPRESSION "plans .* w8 weights")
+  set_tests_properties(glm53_pair_weights_default glm53_pair_weights_w8 PROPERTIES FIXTURES_REQUIRED glm53_tiny_ckpt
+                       ENVIRONMENT "RAGON_ADVISOR_WINDOWS_PAIR=1;CUDA_VISIBLE_DEVICES=;HIP_VISIBLE_DEVICES=")
   add_dependencies(check ragon-glm53-pair)
   # Context reuse on the real kernels: resumed against uncached on the synthetic checkpoint (needs it; not a ctest).
   add_executable(ragon-glm53-reuse-check tests/glm53_reuse_check.cu src/advisor/glm53_stage.cu)

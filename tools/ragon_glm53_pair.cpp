@@ -41,9 +41,11 @@
 // PrefixReuse::kStride tokens. The link manifest names it and the chunk, so a pair whose stages differ in either does
 // not connect. With it (only), each answer line adds "reused" (the prompt positions not computed) and the run identity
 // names the budget, so the answers of an arm with reuse never resume a file of an arm without it.
-// --weights w8|bf16 (both stages; default w8): how a stage holds the checkpoint's BF16 matrices, at 8 bits a weight
-// (core/glm53/w8.cuh) or as stored. The answers differ, so the link manifest and the run identity name it: a pair whose
-// stages differ does not connect, and neither arm resumes the other's --out.
+// --weights bf16|w8 (both stages; default bf16): how a stage holds the checkpoint's BF16 matrices, as stored or at 8
+// bits a weight (core/glm53/w8.cuh). w8 pays off for long answers after short prompts and takes 2.6 to 3 GiB less
+// memory a box, but reads long prompts slower (docs/glm53-advisor-seq.md section 6). The answers differ, so the link
+// manifest and the run identity name it: a pair whose stages differ does not connect, and neither arm resumes the
+// other's --out.
 //   ragon-glm53-pair --check-render --prompts FILE --tokenizer FILE [--efforts E]   checks the renders only (no model)
 #include <algorithm>
 #include <chrono>
@@ -87,16 +89,24 @@ using ragon::advisor::PairJob;
 using ragon::advisor::StageServer;
 namespace link = ragon::link;
 
-[[noreturn]] void usage() {
-  std::fprintf(stderr,
+void print_usage(std::FILE* to) {
+  std::fprintf(to,
                "usage: ragon-glm53-pair --ckpt DIR --stage 1 --layers A-B --listen [ADDR:]PORT --link-key F --link-peers F\n"
                "       ragon-glm53-pair --ckpt DIR --stage 0 --layers 0-K [--peer HOST:PORT --link-key F --link-peers F]\n"
                "         (--tokens IDS[;IDS...] --max-new N | --prompts FILE --tokenizer FILE [--efforts low,high]\n"
                "          [--only ID,...] [--max-new N]) [--out FILE] [--max-chunk N] [--max-context N] [--up-wait S]\n"
-               "         [--max-seconds S] [--force FILE] [--reuse-mb N] [--weights w8|bf16]\n"
-               "         (stage 1 too: [--reuse-mb N] [--weights w8|bf16], the same on both)\n"
+               "         [--max-seconds S] [--force FILE] [--reuse-mb N] [--weights bf16|w8]\n"
+               "         (stage 1 too: [--reuse-mb N] [--weights bf16|w8], the same on both)\n"
                "         [--stage-cuts N[,N...] [--preflight-only]]\n"
-               "       ragon-glm53-pair --check-render --prompts FILE --tokenizer FILE [--efforts low,high]\n");
+               "       ragon-glm53-pair --check-render --prompts FILE --tokenizer FILE [--efforts low,high]\n"
+               "--weights: how both stages hold the checkpoint's BF16 matrices, bf16 as stored or w8 at 8 bits a weight;\n"
+               "  default %s. w8 pays off for long answers after short prompts and takes 2.6 to 3 GiB less memory a box,\n"
+               "  but reads long prompts slower.\n",
+               ragon::glm53_weight_format_name(ragon::kGlm53DefaultWeights));
+}
+
+[[noreturn]] void usage() {
+  print_usage(stderr);
   std::exit(64);
 }
 
@@ -168,9 +178,9 @@ size_t reuse_bytes(const std::map<std::string, std::string>& a) {
   return a.count("--reuse-mb") ? ragon::advisor::reuse_budget_bytes(a.at("--reuse-mb")) : 0;
 }
 
-// --weights, 8 bits without it. The one place it is read, on either stage.
+// --weights, or the default without it. The one place it is read, on either stage.
 ragon::Glm53WeightFormat weight_format(const std::map<std::string, std::string>& a) {
-  return a.count("--weights") ? ragon::glm53_weight_format(a.at("--weights")) : ragon::Glm53WeightFormat::kW8;
+  return a.count("--weights") ? ragon::glm53_weight_format(a.at("--weights")) : ragon::kGlm53DefaultWeights;
 }
 
 // The stage's reuse store, or none without --reuse-mb.
@@ -463,6 +473,10 @@ int main(int argc, char** argv) {
     if (k.rfind("--", 0) != 0) usage();
     const bool value = i + 1 < argc && std::string(argv[i + 1]).rfind("--", 0) != 0;
     a[k] = value ? argv[++i] : "";
+  }
+  if (a.count("--help")) {
+    print_usage(stdout);
+    return 0;
   }
   // Every option is one this tool reads: decoding is greedy only, so a sampling option (--temperature, --top-p) would
   // be dropped and the answer silently greedy; it is refused like any other unknown option, before anything loads.

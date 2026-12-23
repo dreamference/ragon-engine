@@ -78,7 +78,7 @@ struct PairSettings {
   nlohmann::ordered_json ckpt;  // checkpoint_identity
   int cut = 0, layers = 0;      // stage 1's first layer; the model's layer count
   std::vector<int> stage_cuts;  // --stage-cuts: every stage's first layer from stage 1 on; empty for the Spark pair
-  Glm53WeightFormat weights = Glm53WeightFormat::kW8;
+  Glm53WeightFormat weights = kGlm53DefaultWeights;
   uint32_t chunk = 0;           // the prefill chunk
   size_t reuse_bytes = 0;       // context reuse's budget, 0 without it
 };

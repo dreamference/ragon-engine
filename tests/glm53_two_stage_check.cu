@@ -1,8 +1,8 @@
 // Rung d, in-process form: stage 0 and stage 1 of a checkpoint in one process, the streams handed over in memory,
 // against one stage holding every layer, embedding and head. Usage:
-//   ragon-glm53-two-stage-check CKPT_DIR CUT TOKENS STEPS [w8|bf16]
+//   ragon-glm53-two-stage-check CKPT_DIR CUT TOKENS STEPS [bf16|w8]
 // prefills TOKENS (comma-separated ids), then takes STEPS greedy decode steps, the matrices held
-// in the given form (default w8, as the pair tool's). Pass: every logit of the prefill and of
+// in the given form (default the pair tool's). Pass: every logit of the prefill and of
 // every step bit-identical, and so every greedy token. A whole real checkpoint does not fit one box (204 GB), so this
 // form runs on tests/glm53/synth_ckpt.py's checkpoint; on real weights rung d is the two-box run against itself.
 #include "glm53/check.hpp"
@@ -70,9 +70,9 @@ int argmax_last(const std::vector<float>& logits, int M, int vocab) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc < 5) { std::fprintf(stderr, "usage: %s CKPT_DIR CUT TOKENS STEPS [w8|bf16]\n", argv[0]); return 2; }
+  if (argc < 5) { std::fprintf(stderr, "usage: %s CKPT_DIR CUT TOKENS STEPS [bf16|w8]\n", argv[0]); return 2; }
   const std::string ckpt = argv[1];
-  const ragon::Glm53WeightFormat format = ragon::glm53_weight_format(argc > 5 ? argv[5] : "w8");
+  const ragon::Glm53WeightFormat format = argc > 5 ? ragon::glm53_weight_format(argv[5]) : ragon::kGlm53DefaultWeights;
   const int cut = std::stoi(argv[2]), steps = std::stoi(argv[4]);
   std::vector<int> tokens;
   {

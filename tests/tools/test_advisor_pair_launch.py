@@ -185,7 +185,20 @@ class PairLaunchTest(unittest.TestCase):
                         self.assertEqual(sent.count(f" --weights {weights} "), 2)
                     else:
                         self.assertEqual((result.returncode, sent), (64, ""))
-                        self.assertIn("--weights must be w8 or bf16", result.stderr)
+                        self.assertIn("--weights must be bf16 or w8", result.stderr)
+            calls.write_bytes(b"")
+            shown = subprocess.run(
+                ["bash", str(runner), "--help"],
+                cwd=root,
+                env=env,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual((shown.returncode, calls.read_bytes()), (0, b""))
+            self.assertIn("--weights goes to both stages: bf16 (the default)", shown.stdout)
+            # Without --weights both stages get bf16.
             for switch, refuse in (
                 (None, ""),
                 (False, ""),
@@ -232,10 +245,10 @@ class PairLaunchTest(unittest.TestCase):
                     driver = (
                         f"{binary} --ckpt weights --stage 0 --layers 0-12 --peer receiver:18210 "
                         "--link-key k0 --link-peers peers0 --prompts prompts.jsonl --tokenizer tokenizer.json "
-                        "--efforts low,high --weights w8 --max-seconds 0 --out pair.jsonl"
+                        "--efforts low,high --weights bf16 --max-seconds 0 --out pair.jsonl"
                     )
                     receiver = (
-                        f"{binary} --ckpt weights --stage 1 --layers 13-39 --listen 18210 --weights w8 "
+                        f"{binary} --ckpt weights --stage 1 --layers 13-39 --listen 18210 --weights bf16 "
                         "--link-key k1 --link-peers peers1"
                     )
                     expected = [render]

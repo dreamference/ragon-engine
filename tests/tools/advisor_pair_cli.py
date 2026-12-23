@@ -254,28 +254,28 @@ class StageCli(unittest.TestCase):
             self.assertNotIn("stage 0: plans", stderr)
 
     def test_weight_form(self):
-        """w8 (the default) and bf16 give different answers: neither resumes the other's file, a mixed pair never pairs."""
+        """bf16 (the default) and w8 answer differently: neither resumes the other's file, a mixed pair never pairs."""
         dirs = self.stores(2, "full")
         out = self.root / "answers.jsonl"
         result = self.start_chain(dirs, [2], shared=False, extra={0: ["--out", out]})
         self.assertEqual(result[0], 0, result[2])
         text = out.read_text()
-        self.assertEqual([json.loads(line)["run"]["weights"] for line in text.splitlines()], ["w8"] * 3)
+        self.assertEqual([json.loads(line)["run"]["weights"] for line in text.splitlines()], ["bf16"] * 3)
         launch = self.launcher(dirs, [2], shared=False, up_wait=1)
         forbid = {**OFF, "FIXTURE_FORBID_LOAD": "1"}
         # The same form passes the file and goes on to the load; the other one stops before the memory plan.
-        for form, code, message in (("w8", 2, "unexpected stage load"), ("bf16", 5, "holds another run's answers")):
+        for form, code, message in (("bf16", 2, "unexpected stage load"), ("w8", 5, "holds another run's answers")):
             with self.subTest(form=form):
                 proc = launch(0, "--out", out, "--weights", form, switches=forbid)
                 _, stderr = proc.communicate(timeout=5)
                 self.assertEqual(proc.returncode, code, stderr)
                 self.assertIn(message, stderr)
-                self.assertEqual("stage 0: plans" in stderr, form == "w8", stderr)
+                self.assertEqual("stage 0: plans" in stderr, form == "bf16", stderr)
                 self.assertEqual(out.read_text(), text)
         for shared in (False, True):
-            for forms in (("w8", "bf16"), ("bf16", "w8"), ("bf16", "bf16")):
+            for forms in (("w8", None), (None, "w8"), ("w8", "w8")):  # None: started without --weights
                 with self.subTest(shared=shared, forms=forms):
-                    extra = {i: ["--weights", form] for i, form in enumerate(forms)}
+                    extra = {i: ["--weights", form] for i, form in enumerate(forms) if form}
                     result = self.start_chain(dirs, [2], shared=shared, extra=extra, up_wait=1)
                     if forms[0] == forms[1]:
                         self.check_answers(result)

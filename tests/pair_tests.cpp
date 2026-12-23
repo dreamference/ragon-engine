@@ -854,14 +854,14 @@ bool refused(const std::function<void()>& f, const std::string& word) {
 // Both stages take their settings from the same options (link_manifest). Equal ones connect; a pair that holds its
 // weights differently is refused at HELLO, whichever side dials, and so is a resume of the other form's answers.
 void test_weights_setting() {
-  PairSettings w8;
-  w8.ckpt = {{"revision", "r1"}, {"digest", "0011"}};
-  w8.cut = 24;
-  w8.layers = 45;
-  w8.chunk = 512;
-  PairSettings bf16 = w8;
+  PairSettings bf16;
+  bf16.ckpt = {{"revision", "r1"}, {"digest", "0011"}};
+  bf16.cut = 24;
+  bf16.layers = 45;
+  bf16.chunk = 512;
+  expect(bf16.weights == ragon::Glm53WeightFormat::kBf16, "weights: a pair that names no form holds bf16");
+  PairSettings w8 = bf16;
   w8.weights = ragon::Glm53WeightFormat::kW8;
-  bf16.weights = ragon::Glm53WeightFormat::kBf16;
   auto connects = [](const PairSettings& s0, const PairSettings& s1, std::string* why) {
     const OwnKey k0 = key(), k1 = key();
     LinkConfig c1 = config(1, true, k1, k0, 0);
