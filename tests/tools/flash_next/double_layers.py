@@ -6,9 +6,9 @@ tokens.
         layers 0 .. LAST - 1, each from given float32 streams: every token's streams, experts and key groups
     double_layers.py chain CHECKPOINT OUT.safetensors FIRST LAST STREAMS_IN STREAMS_OUT
         layers FIRST .. LAST - 1 one after the other, without the rounding of activations: six tokens, and with LAST = 48
-        the final mixer and the logits. STREAMS_*: every token's streams in both precisions, to hand on to the next range
-        (CHECKPOINT/streams.safetensors for the test; not read for FIRST = 0). A stopped run goes on behind its last
-        whole layer (OUT.part)
+        the final mixer and the logits. STREAMS_*: every token's streams, to hand on to the next range (its
+        CHECKPOINT/streams.safetensors for the test; not read for FIRST = 0), and STREAMS_*.both in both precisions.
+        A stopped run goes on behind its last whole layer (OUT.part)
 
 Why float64: activations go into the packed matrices rounded to 4 and 8 bits, so the last bits of a float32 sum decide
 between two values half a step apart, and the published code in float32 is off its own float64 values by up to 0.17 of a
@@ -130,7 +130,7 @@ def chain(directory, out, first, last, source, sink):
         double = single.double()
     else:
         get, ids, table = fixtures.Checkpoint(directory), fixtures.tokens(), None
-        given = load_file(source)
+        given = load_file(source + ".both")
         double, single = given["double"], given["single"]
     f = {"tokens": ids, "chunks": torch.tensor(fixtures.CHUNKS), "rows": torch.tensor(ROWS), "unrounded": torch.ones(1)}
     at, bounds, part = first, [], out + ".part"
@@ -160,7 +160,8 @@ def chain(directory, out, first, last, source, sink):
         print("logits, float32 from float64:", off.max().item(), "same first token in", (values[1].argmax(-1) == top.indices[:, 0]).sum().item(), flush=True)
         f |= {"out.logits.ids": top.indices, "out.logits.values": top.values.float()}
     packed.save({k: v.contiguous() for k, v in f.items()}, out)
-    packed.save({"double": double.contiguous(), "single": single.contiguous(), "streams": double.float().contiguous()}, sink)
+    packed.save({"double": double.contiguous(), "single": single.contiguous()}, sink + ".both")
+    packed.save({"streams": double.float().contiguous()}, sink)
 
 
 if __name__ == "__main__":
