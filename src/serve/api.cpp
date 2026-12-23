@@ -7,6 +7,7 @@
 #include <optional>
 #include <random>
 #include <stdexcept>
+#include <utility>
 
 #include "core/lora.hpp"
 #include "tokenizer/chat_template.hpp"
@@ -18,6 +19,8 @@ const std::string kThinkEnd = "</think>";
 const std::string kCallOpen = "<tool_call>";
 const std::string kCallClose = "</tool_call>";
 const std::string kFunctionOpen = "<function=";
+const std::string kCallMark = "<tool_call";  // kCallOpen before its end
+constexpr const char* kBlank = " \t\r\n\f\v";
 const std::string kParameterOpen = "<parameter=";
 const std::string kParameterClose = "</parameter>";
 const std::string kFunctionClose = "</function>";
@@ -33,24 +36,6 @@ std::string strip(const std::string& s) {
   size_t a = s.find_first_not_of(" \t\r\n");
   if (a == std::string::npos) return {};
   return s.substr(a, s.find_last_not_of(" \t\r\n") - a + 1);
-}
-
-bool blank(std::string_view s) {
-  return std::all_of(s.begin(), s.end(), [](unsigned char c) { return std::isspace(c); });
-}
-
-// Whether every code span that starts on this line ends on it. False when that is unclear: at a backslash before a
-// backtick, and at three tildes, which may be a fence inside a list or a quote.
-bool spans_closed(std::string_view line) {
-  if (line.find("\\`") != std::string_view::npos || line.find("~~~") != std::string_view::npos) return false;
-  size_t open = 0;  // the length of the run that opened the span
-  for (size_t i = line.find('`'); i != std::string_view::npos; i = line.find('`', i)) {
-    const size_t run = std::min(line.find_first_not_of('`', i), line.size()) - i;
-    if (open == 0) open = run;
-    else if (open == run) open = 0;
-    i += run;
-  }
-  return open == 0;
 }
 
 template <typename T>
@@ -548,47 +533,31 @@ std::vector<TokenLogprob> top_logprobs(std::span<const float> logits, int chosen
   return out;
 }
 
-StrayThinkEnd::Is StrayThinkEnd::token(int id) {
-  if (id < 0 || id != think_end_ || off_ || !fence_.empty() || !blank(line_)) return Is::Text;
-  if (visible_ || dropped_) return Is::End;
-  dropped_ = true;
-  return Is::Dropped;
+std::vector<AnswerToken> StrayThinkEnd::push(AnswerToken token, int room) {
+  const bool tag = token.id >= 0 && token.id == think_end_ && visible_ && line_.empty();
+  if (held_.empty() && !tag) {
+    read(token.text);
+    return {std::move(token)};
+  }
+  if (!held_.empty()) after_ += token.text;
+  held_.push_back(std::move(token));
+  after_.erase(0, after_.find_first_not_of(kBlank));
+  const std::string_view after = after_;
+  // after_ keeps the call, so every later tag comes back at once too.
+  if (after.starts_with(kCallMark) || after.starts_with(kFunctionOpen)) return std::exchange(held_, {});
+  ended_ = held() >= room || !(kCallMark.starts_with(after) || kFunctionOpen.starts_with(after));
+  return {};
 }
 
-std::string StrayThinkEnd::text(std::string text) {
-  if (off_) return text;
-  if (text.empty()) line_ += '?';  // the decoder holds the first bytes of a character: the line is not blank
-  if (!visible_) {
-    if (dropped_) text.erase(0, text.find_first_not_of('\n'));
-    visible_ = !blank(text);
-  }
+void StrayThinkEnd::read(const std::string& text) {
+  if (text.empty()) line_ += '?';  // the decoder holds the first bytes of a character: the line has begun
+  if (text != kThinkEnd && text.find_first_not_of(kBlank) != std::string::npos) visible_ = true;
   for (const char c : text) {
-    if (c == '\n') {
-      end_line();
-      line_.clear();
-    } else {
-      line_ += c;
-      off_ = line_.ends_with("<tool_call") || line_.ends_with(kFunctionOpen);
-    }
-    if (off_) break;
-  }
-  return text;
-}
-
-void StrayThinkEnd::end_line() {
-  const size_t at = std::min(line_.find_first_not_of(" \t"), line_.size());
-  const char c = at < line_.size() ? line_[at] : ' ';
-  const size_t end = std::min(line_.find_first_not_of(c, at), line_.size());
-  const std::string_view rest = std::string_view(line_).substr(end);
-  if (!fence_.empty()) {
-    const size_t indent = fence_.find(fence_.back());
-    if (c != fence_.back() || end - at < fence_.size() - indent) return;  // code
-    if (at == indent && blank(rest)) fence_.clear();
-    else off_ = true;  // the end of the fence, or a line of it
-  } else if ((c == '`' || c == '~') && end - at >= 3 && rest.find('`') == std::string_view::npos) {
-    fence_ = line_.substr(0, end);
-  } else {
-    off_ = !spans_closed(line_);
+    line_ += c;
+    if (c == '\n') line_.clear();
+    if (c == '`' || line_.ends_with("~~~") || line_.ends_with(kCallMark) || line_.ends_with(kFunctionOpen) ||
+        ((c == '\t' || line_.size() == 4) && line_.find_first_not_of(" \t") == std::string::npos))
+      think_end_ = -1;
   }
 }
 
