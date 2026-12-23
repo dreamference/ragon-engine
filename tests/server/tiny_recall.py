@@ -129,11 +129,13 @@ def write_tokenizer(directory: Path, more: tuple = ()) -> None:
     # GPT-2's byte alphabet without merges: a byte is its own token, so ord() is a symbol's id.
     direct = set(range(33, 127)) | set(range(161, 173)) | set(range(174, 256))
     remap = {byte: 256 + i for i, byte in enumerate(sorted(set(range(256)) - direct))}
+    # Text in `more` is an added token; bytes, which may end inside a character, are one of the model's own.
     added = [(token, True) for token in SPECIAL] + [(token, False) for token in (*RECORDS, *more)]
+    vocab = {bytes([byte]): byte for byte in range(256)} | {token: 256 + i for i, (token, _) in enumerate(added) if isinstance(token, bytes)}
     (directory / "tokenizer.json").write_text(json.dumps({
-        "model": {"type": "BPE", "vocab": {chr(remap.get(byte, byte)): byte for byte in range(256)}, "merges": []},
+        "model": {"type": "BPE", "vocab": {"".join(chr(remap.get(byte, byte)) for byte in token): i for token, i in vocab.items()}, "merges": []},
         "added_tokens": [{"id": 256 + i, "content": token, "special": special}
-                         for i, (token, special) in enumerate(added)],
+                         for i, (token, special) in enumerate(added) if isinstance(token, str)],
         "pre_tokenizer": {"type": "Split", "pattern": {"Regex": "(?s).+"}},
     }))
 

@@ -306,7 +306,7 @@ class OutputParser {
   FenceTracker fence_;
 };
 
-// A token of the answer: its id, the text it adds, and its logprobs when the request asked for them.
+// A token of the answer: its id, the text it adds (for StrayThinkEnd), and its logprobs when the request asked for them.
 struct AnswerToken {
   int id;
   std::string text;
@@ -319,13 +319,15 @@ struct AnswerToken {
 // visible came before it. Any other one is text, and so are letters that spell the tag: they are other tokens.
 //
 // After 1 of 24 tool results the model wrote text, the tag and then a call. So the tag waits, with the whitespace after
-// it, for what follows: `<tool_call` or `<function=` sends all of it on, and anything else ends the answer at the tag.
+// it, for what follows: `<tool_call` or `<function=` sends all of it on. Anything else ends the answer at the tag, and so
+// do kMaxHeld tokens without a visible character: a client that has left is only noticed when something is sent.
 //
 // The rule holds only while the answer is plain prose, for a lost part is worse than a tag shown. The first sign of
 // code or of a tool call makes every later tag text: a backtick, three tildes, a line indented by a tab or four spaces,
 // `<tool_call` or `<function=`. That leaves 5 of the 40 as they were.
 class StrayThinkEnd {
  public:
+  static constexpr int kMaxHeld = 16;  // the tag included
   explicit StrayThinkEnd(int think_end) : think_end_(think_end) {}  // the id of `</think>`, -1 without one
   // The next token, one of at most `room` that the answer may still send: the tokens to send now, none while the tag
   // waits.

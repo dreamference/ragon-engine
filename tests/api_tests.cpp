@@ -1442,7 +1442,17 @@ int main() {
           arguments = arguments.get<std::string>() + c.arguments;
         }
       };
-      for (const std::string& t : tokens) {
+      std::string bytes;
+      for (const std::string& token : tokens) {
+        // As StreamDecoder does: a token that ends inside a character adds the whole ones, the next one the rest.
+        bytes += token;
+        size_t whole = bytes.size();
+        while (whole > 0 && (bytes[whole - 1] & 0xC0) == 0x80) --whole;
+        const unsigned char lead = whole > 0 ? bytes[whole - 1] : 0;
+        const size_t need = lead < 0xC0 ? 0 : lead < 0xE0 ? 2 : lead < 0xF0 ? 3 : 4;
+        whole = bytes.size() - whole + 1 < need ? whole - 1 : bytes.size();
+        const std::string t = bytes.substr(0, whole);
+        bytes.erase(0, whole);
         for (const auto& next : stray.push({t == "@" ? 1 : 0, t == "@" ? "</think>" : t, {}}, room)) {
           add(parser.push(next.text));
           --room;
@@ -1560,6 +1570,20 @@ int main() {
              "", "\n\n", " ", "\n<", "\n<tool_cal", "<function", "\n<b>", "\n@", "\n@\n" + call, "`" + call,
              "\n2436\n" + call, "\u00e9" + call})
       EXPECT(plain("2436\n@" + after, "2436\n|END"));
+    // Whitespace is Unicode's, before the tag and after it. The wait ends with the 16th token held that shows nothing.
+    for (const std::string blank : {" ", "\f", "\u0085", "\u00a0", "\u1680", "\u2000", "\u200a", "\u2028", "\u2029", "\u202f",
+                                    "\u205f", "\u3000"}) {
+      EXPECT(untouched("2436\n@\n" + blank + call) && untouched(blank + "\n@\n2436"));
+      EXPECT(plain("2436\n@" + blank + "2436\n" + call, "2436\n|END"));
+    }
+    for (const std::string mark : {"\u200b", "\ufeff", "\u2010"})  // these are no whitespace
+      EXPECT(plain("2436\n@" + mark + call, "2436\n|END") && plain(mark + "\n@\n2436", mark + "\n|END"));
+    for (const int blanks : {14, 15, 16}) {
+      std::vector<std::string> way{"2436\n", "@"};
+      way.insert(way.end(), blanks, "\n");
+      way.insert(way.end(), {"<tool", "_call>"});
+      EXPECT(delivered(way, true, false)["ended"] == (blanks > 14));
+    }
     // Half a character after the tag is no call; `room` counts the tokens that may still be sent, the tag included.
     EXPECT(delivered({"2436\n", "@", "", "\u00e9", call}, true, false) == delivered({"2436\n", "@", "2"}, true, false));
     for (const int limit : {2, 3, 4})
