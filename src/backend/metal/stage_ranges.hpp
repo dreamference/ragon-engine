@@ -53,6 +53,12 @@ inline constexpr uint64_t kStageAlign = 4;
 // The n-gram table's global scale: a code times its row's scale is 0 or 2^-10 to 2688, so 2^-116 would do; the
 // checkpoint has 3.3e-5.
 inline constexpr float kTableScaleMin = 0x1p-100f, kTableScaleMax = 0x1p100f;
+// NVFP4's global and input scales (the experts' matrices); the checkpoint has 2.1e-5 to 1.31. A weight by its row's scale
+// and an activation over the input scale are both 0 or 2^-10 to 2688, so every sum of their products is 0 or at least
+// 2^(-20 - 40 - 40) = 2^-100, and for a row of up to 2^20 values below 2^(20 + 23 + 10 + 10) = 2^63. The experts multiply two
+// such sums, below 2^126; what that product loses under 2^-126 is zero after the rounding that follows, whose smallest
+// step is 2^-50.
+inline constexpr float kNvfp4ScaleMin = 0x1p-40f, kNvfp4ScaleMax = 0x1p10f;
 // MXFP8's scale bytes, 2^(byte - 127): 2^-80 to 2^40; the checkpoint has 59 to 120. It holds for activations whose
 // blocks of 32 have a largest value of 0 or 2^-20 to 2^64 (layer 0: 2^-10 to 2^4), in rows of up to kMxfp8Width.
 // Weights are multiples of 2^-9 and the activations of such a block of 2^-37, so every sum, a lane's or a row's, is 0 or
@@ -63,10 +69,11 @@ inline constexpr uint8_t kMxfp8ScaleMin = 47, kMxfp8ScaleMax = 167;
 // 2^-24 of the sum so far: 8 of them by 4.8e-7 of the sum of |w x|, inside the 1e-6 a product may be off. Rows of 32768
 // make it 32 additions, and 1.8e-6 was seen.
 inline constexpr uint64_t kMxfp8Width = 8192;
-// The two rules above for the loader and for whoever encodes a kernel. Each throws std::runtime_error with `name` and
-// the value: for a row that is not whole blocks of 32 or is longer than kMxfp8Width, and for a scale outside the range.
+// The rules above for the loader and for whoever encodes a kernel. Each throws std::runtime_error with `name` and the
+// value: for a row that is not whole blocks of 32 or is longer than kMxfp8Width, and for a scale outside its range.
 void check_mxfp8_row(const std::string& name, uint64_t width);
 void check_table_scale(const std::string& name, float scale);
+void check_nvfp4_scale(const std::string& name, float scale);
 
 // Groups `tensors` into buffers of at most `max_buffer` bytes (the device's maxBufferLength; 38.88 GiB on a 64 GB
 // Mac). A tensor off the 4-byte boundary is copied, and then no run is made for it: it is charged once. Throws
@@ -89,8 +96,8 @@ class StageBuffers {
 
 // The planned ranges mapped and wrapped, for the life of the object. A range the device refuses to wrap is unmapped
 // and read into a buffer of its own: still charged once. The constructor also reads every scale and throws
-// std::runtime_error on one no quantizer writes (NaN, negative, or a global or input scale that is not positive), or an
-// MXFP8 one outside the kernels' range. Weights are not read: an MXFP8 code that is not a number gives such a product.
+// std::runtime_error on one no quantizer writes (NaN, negative, or a global or input scale that is not positive), or one
+// outside the kernels' range. Weights are not read: an MXFP8 code that is not a number gives such a product.
 class StageWeights {
  public:
   StageWeights(const std::string& dir, StagePlan plan, std::unique_ptr<StageBuffers> buffers);
