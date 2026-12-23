@@ -5,6 +5,7 @@
 #include "core/safetensors.hpp"
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <map>
 
 namespace ragon::advisor {
@@ -37,6 +38,7 @@ class Glm53StageModel final : public StageModel {
   bool has_embed() const override { return first_ == 0; }
   bool has_head() const override { return last_ == 3; }
   void open(uint32_t s) override {
+    if (const char* log = std::getenv("FIXTURE_OPENS")) std::ofstream(log, std::ios::app) << "stage opens\n";
     pos_[s] = 0;
   }
   void close(uint32_t s) override { pos_.erase(s); }

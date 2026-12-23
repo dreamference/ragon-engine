@@ -108,7 +108,8 @@ void failed_open(const Glm53Config& c) {
 
 // A checkpoint of headers only (a sparse file: the plan reads shapes and dtypes, never the bytes) holding what stage
 // {44..44, head, draft} loads: layer 44 (KDA + MoE, NVFP4 experts), the head, the embedding and the draft layer
-// (DSA + MoE, BF16 experts), at the real config's sizes; into `dir`, which exists and is empty.
+// (DSA + MoE, BF16 experts), and layer 42 (as 44) for a middle stage, at the sizes of `c`; into `dir`, which exists and
+// is empty. `c` is config_dir's, but for the KDA heads.
 std::string write_headers(const Glm53Config& c, const std::string& config_dir, const std::string& dir) {
   namespace fs = std::filesystem;
   nlohmann::json hdr, index;
@@ -193,6 +194,7 @@ std::string write_headers(const Glm53Config& c, const std::string& config_dir, c
     add(m + "shared_experts.up_proj.weight", "BF16", {SI, D});
     add(m + "shared_experts.down_proj.weight", "BF16", {D, SI});
   };
+  layer(c.layers - 3, false);
   layer(c.layers - 1, false);
   const std::string d = P + "layers." + std::to_string(c.layers) + ".";
   add(d + "eh_proj.weight", "BF16", {D, 2 * D});
@@ -209,7 +211,9 @@ std::string write_headers(const Glm53Config& c, const std::string& config_dir, c
   }
   fs::resize_file(dir + "/shard.safetensors", 8 + h.size() + off);
   std::ofstream(dir + "/model.safetensors.index.json") << index.dump();
-  fs::copy_file(config_dir + "/config.json", dir + "/config.json");
+  nlohmann::json config = nlohmann::json::parse(std::ifstream(config_dir + "/config.json"));
+  config["text_config"]["linear_num_heads"] = c.kda_heads;
+  std::ofstream(dir + "/config.json") << config.dump();
   return dir;
 }
 
@@ -240,21 +244,53 @@ void admission_plan(const Glm53Config& c, const std::string& config_dir) {
     used = own.path;
     const std::string dir = write_headers(c, config_dir, own.path);
     const Glm53Stage st = stage(44, 45, true);
-    const Glm53LoadPlan lp = Glm53Weights::plan(dir, c, st, Glm53WeightFormat::kBf16);
-    // Slots 0 and 1 hold the largest projection (16 MiB) up to their 64 MiB floor; slot 2 is the amax's 4,096 bytes.
-    check(lp.transient == Uploader::staging_bytes() + 2 * (size_t(64) << 20) + 4096,
-          "the load plan's transient bytes = staging + slots 0, 1 and 2 (" + std::to_string(lp.transient) + ")");
-    const int K = 3, sessions = 0;
-    const size_t held = advisor::Glm53StageModel::plan_bytes(dir, 44, 44, kChunk, kContext, sessions,
-                                                               Glm53WeightFormat::kBf16, -1, {}, K);
-    const size_t rest = lp.held + lp.transient + Glm53Model::scratch_plan(c, st, kChunk, kContext) +
-                        size_t(kChunk) * (c.hc_mult * c.hidden * 2 + 4) +
-                        size_t(kChunk) * c.hidden * 2;  // rows, hidden
-    const size_t logits = size_t(K + 1) * c.vocab * 4;
-    check(held == rest + 2 * logits, "plan_bytes counts the logits twice, device and host: " +
-                                         std::to_string(held - rest) + " v " + std::to_string(2 * logits));
+    for (Glm53WeightFormat f : {Glm53WeightFormat::kBf16, Glm53WeightFormat::kW8}) {
+      const std::string form = glm53_weight_format_name(f);
+      const Glm53LoadPlan lp = Glm53Weights::plan(dir, c, st, f);
+      // Slots 0 and 1 hold the largest projection (16 MiB) up to their 64 MiB floor, in w8 slot 0 the head's BF16
+      // bytes; slot 2 is the amax's 4,096 bytes.
+      const size_t slot0 = f == Glm53WeightFormat::kW8 ? size_t(c.vocab) * c.hidden * 2 : size_t(64) << 20;
+      check(lp.transient == Uploader::staging_bytes() + slot0 + (size_t(64) << 20) + 4096,
+            form + ": the load plan's transient bytes = staging + slots 0, 1 and 2 (" + std::to_string(lp.transient) +
+                ")");
+      const int K = 3, sessions = 0;
+      const size_t held = advisor::Glm53StageModel::plan_bytes(dir, 44, 44, kChunk, kContext, sessions, f, -1, {}, K);
+      const size_t rest = lp.held + lp.transient + Glm53Model::scratch_plan(c, st, kChunk, kContext) +
+                          size_t(kChunk) * (c.hc_mult * c.hidden * 2 + 4) +
+                          size_t(kChunk) * c.hidden * 2;  // rows, hidden
+      const size_t logits = size_t(K + 1) * c.vocab * 4;
+      check(held == rest + 2 * logits, form + ": plan_bytes counts the logits twice, device and host: " +
+                                           std::to_string(held - rest) + " v " + std::to_string(2 * logits));
+    }
   }
   check(!fs::exists(used), "the test's own checkpoint directory is gone after the test (" + used + ")");
+}
+
+// A middle stage's plan, in both forms: its weights in that form, its load's scratch, its sessions and no logits. The
+// KDA heads are doubled, so its largest matrix (128 MiB) is past slot 0's 64 MiB: only w8 passes it through the slot.
+void middle_plan(Glm53Config c, const std::string& config_dir) {
+  c.kda_heads *= 2;
+  const OwnDir own;
+  const std::string dir = write_headers(c, config_dir, own.path);
+  const int L = c.layers - 3, sessions = 2;
+  const Glm53Stage st{1, L, L + 1, false, false, false};
+  size_t planned[2] = {};
+  for (Glm53WeightFormat f : {Glm53WeightFormat::kBf16, Glm53WeightFormat::kW8}) {
+    const bool w8 = f == Glm53WeightFormat::kW8;
+    const std::string form = std::string("a middle stage, ") + glm53_weight_format_name(f);
+    const Glm53LoadPlan lp = Glm53Weights::plan(dir, c, st, f);
+    const size_t matrix = size_t(c.kda_heads) * c.kda_head_dim * c.hidden * 2, slot = size_t(64) << 20;
+    check(matrix == 2 * slot && lp.transient == Uploader::staging_bytes() + (w8 ? matrix : slot) + slot,
+          form + ": the scratch of its load (" + std::to_string(lp.transient) + ")");
+    planned[w8] = advisor::Glm53StageModel::plan_bytes(dir, L, L, kChunk, kContext, sessions, f, 1);
+    const size_t want = lp.held + lp.transient + Glm53Model::scratch_plan(c, st, kChunk, kContext) +
+                        sessions * Glm53Model::session_plan(c, st, kContext, 0) +
+                        size_t(kChunk) * (c.hc_mult * c.hidden * 2 + 4);
+    check(planned[w8] == want, form + ": plan_bytes is this form's (" + std::to_string(planned[w8]) + " v " +
+                                   std::to_string(want) + ")");
+  }
+  // Four matrices of 128 MiB alone are 256 MiB smaller in w8; the slot they pass through takes 64 MiB of that.
+  check(planned[0] > planned[1] + (size_t(192) << 20), "a middle stage plans less in w8");
 }
 
 // admission_plan touches nothing of the directory it runs in: run from a working directory of this run's own that
@@ -288,6 +324,7 @@ int main(int argc, char** argv) {
     draft_only_scratch(c);
     failed_open(c);
     leaves_working_directory(c, config_dir);
+    middle_plan(c, config_dir);
   } catch (const std::exception& e) {
     std::printf("FAILED: %s\n", e.what());
     return 1;

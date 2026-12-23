@@ -284,6 +284,48 @@ class StageCli(unittest.TestCase):
                     self.assertFalse(result[1].strip())
                     self.assertIn("model manifest", result[2])
 
+    def test_weight_form_chain(self):
+        """Every stage of a chain holds one form: an odd one, wherever it stands, ends the run with no session open."""
+        for cuts in ([1, 3], [1, 2, 3]):
+            count = len(cuts) + 1
+            self.root = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
+            dirs = self.stores(count, "full")
+            opens, out = self.root / "opens", self.root / "answers.jsonl"
+            on = {**CHAIN_ON, "FIXTURE_OPENS": str(opens)}
+            w8 = {i: ["--weights", "w8"] for i in range(count)}
+            with self.subTest(cuts=cuts, forms="all w8"):
+                extra = {**w8, 0: [*w8[0], "--out", out]}
+                result = self.start_chain(dirs, cuts, switches=on, extra=extra)
+                self.assertEqual(result[0], 0, result[2])
+                answers = [json.loads(line) for line in out.read_text().splitlines()]
+                self.assertEqual([a["ids"] for a in answers], [self.expected(2)] * 3)
+                self.assertEqual({(a["run"]["weights"], tuple(a["run"]["stage_cuts"])) for a in answers},
+                                 {("w8", tuple(cuts))})
+                self.assertEqual(len(opens.read_text().splitlines()), 3 * count)
+            with self.subTest(cuts=cuts, resume="bf16"):
+                proc = self.launcher(dirs, cuts, up_wait=1)(0, "--out", out, switches=on)
+                _, stderr = proc.communicate(timeout=5)
+                self.assertEqual(proc.returncode, 5, stderr)
+                self.assertIn("holds another run's answers", stderr)
+            opens.unlink(missing_ok=True)
+            for odd in range(count):
+                for others, form in (("bf16", "w8"), ("w8", "bf16")):
+                    with self.subTest(cuts=cuts, odd=odd, form=form):
+                        launch = self.launcher(dirs, cuts, up_wait=1)
+                        stages = [
+                            launch(i, "--weights", form if i == odd else others, switches=on)
+                            for i in reversed(range(count))
+                        ]
+                        stdout, driver = stages[-1].communicate(timeout=15)
+                        self.assertNotEqual(stages[-1].returncode, 0, driver)
+                        self.assertFalse(stdout.strip())
+                        for proc in stages[:-1]:
+                            if proc.poll() is None:
+                                proc.kill()
+                        said = driver + "".join(proc.communicate(timeout=5)[1] for proc in stages[:-1])
+                        self.assertIn("model manifest", said)
+                        self.assertFalse(opens.exists(), "a session was opened")
+
     def test_windows_memory_preflight(self):
         dirs = self.stores(2, "pack")
         # A 64-byte plan rounds up to one MiB. The fake system reports 8 KiB pages.

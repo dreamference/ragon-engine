@@ -518,6 +518,10 @@ endforeach()
 add_executable(ragon-glm53-loader-tests tests/glm53_loader_tests.cu)
 target_include_directories(ragon-glm53-loader-tests PRIVATE tests)
 target_link_libraries(ragon-glm53-loader-tests PRIVATE ragon_core)
+if(NOT WIN32)  # the test counts the device memory a load holds; the MSVC linker has no --wrap
+  target_compile_definitions(ragon-glm53-loader-tests PRIVATE RAGON_COUNT_DEVICE_MEMORY)
+  target_link_options(ragon-glm53-loader-tests PRIVATE -Wl,--wrap=cudaMalloc,--wrap=cudaFree)
+endif()
 add_test(NAME glm53_tiny_ckpt COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53/tiny_ckpt.py
          ${CMAKE_CURRENT_BINARY_DIR}/glm53_tiny_ckpt)
 set_tests_properties(glm53_tiny_ckpt PROPERTIES FIXTURES_SETUP glm53_tiny_ckpt)
