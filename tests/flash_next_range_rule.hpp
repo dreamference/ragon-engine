@@ -2,8 +2,7 @@
 // activations. float32 then stays within 2^-9 of a stream's rms, but for one event: two experts, or two key groups, whose
 // values at the cutoff are so close that float32 takes the other one. Such a token is excused only when that is what
 // happened: its values are finite, its own choice differs, and the two choices are a tie by the reference's own values. The
-// kernel's do not count: a wrong one would vouch for the choice it caused. The reference keeps its router's values and not
-// its key groups', so other key groups have no excuse.
+// kernel's do not count: a wrong one would vouch for the choice it caused.
 // Host only, so the rules are tested without a GPU (flash_next_layer_tests.cpp).
 #pragma once
 
