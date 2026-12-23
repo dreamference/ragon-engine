@@ -520,14 +520,22 @@ void real(Queue& q, const std::string& dir, const std::string& file) {
     const auto top = f.ints("out.logits.ids");
     const Floats values = f.floats("out.logits.values");
     const size_t k = top.size() / pinned.size();
-    double worst = 0;
-    size_t first_ones = 0;
+    const double allowed = f.floats("out.logits.bound")[0];
+    size_t first_ones = 0, strange = 0;
     for (size_t p = 0; p < pinned.size(); ++p) {
       const float* row = logits.host<float>() + p * head.vocabulary();
       first_ones += std::max_element(row, row + head.vocabulary()) - row == top[p * k];
-      for (size_t i = 0; i < k; ++i) worst = std::max(worst, std::fabs(double(row[top[p * k + i]]) - double(values[p * k + i])) / std::fabs(double(values[p * k])));
+      strange += size_t(std::count_if(row, row + head.vocabulary(), [](float v) { return !std::isfinite(v); }));
     }
-    check(first_ones == pinned.size() && worst <= bound.back(), "the logits: the same first token in " + std::to_string(first_ones) + " rows, the 64 largest within " + sci(worst));
+    const auto off = [&](double times) {
+      double worst = 0;
+      for (size_t p = 0; p < pinned.size(); ++p)
+        for (size_t i = 0; i < k; ++i)
+          worst = std::max(worst, std::fabs(times * double(logits.host<float>()[p * head.vocabulary() + size_t(top[p * k + i])]) - double(values[p * k + i])) / std::fabs(double(values[p * k])));
+      return worst;
+    };
+    check(first_ones == pinned.size() && strange == 0, "the logits: the same first token in " + std::to_string(first_ones) + " rows, " + std::to_string(strange) + " values not finite");
+    judge("the 64 largest logits", allowed, strange ? INFINITY : off(1), "half of each", off(0.5));
   }
 }
 
