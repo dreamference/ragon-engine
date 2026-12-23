@@ -15,9 +15,14 @@ constexpr int kKdaConv = 4;  // conv width; the window keeps kKdaConv - 1 inputs
 // Tokens run in order inside the launch, so a prompt in one call and the same tokens one by one give the same bits.
 // trace (diagnosis only, nullptr in serving): [M][4][C] BF16, the conv + SiLU outputs q, k, v and the recurrence
 // output o before the gated norm, so tests/glm53/audit_kda.py can judge each step from the kernel's own input.
+// steps (a drafted batch, nullptr otherwise): after each of the first `nsteps` tokens the state and the window as they
+// stand then, kda_step_floats(heads) floats a token (state, then window, the layouts above), so dropping the rows
+// after token t is a copy of step t back (the recurrence cannot be undone). nsteps < M: the last token's is `state`.
+size_t kda_step_floats(int heads);
 void kda_core(const gpu::bf16* q, const gpu::bf16* k, const gpu::bf16* v, const gpu::bf16* f, const gpu::bf16* b,
               const gpu::bf16* gate, const float* q_conv, const float* k_conv, const float* v_conv,
               const float* dt_bias, const float* A_log, const gpu::bf16* o_norm, float* state, float* window,
-              int M, int heads, gpu::bf16* out, gpu::Stream s, gpu::bf16* trace = nullptr);
+              int M, int heads, gpu::bf16* out, gpu::Stream s, gpu::bf16* trace = nullptr, float* steps = nullptr,
+              int nsteps = 0);
 
 }  // namespace ragon::kernels::glm53
