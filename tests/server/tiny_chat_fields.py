@@ -3,6 +3,7 @@ continued last turn, a thinking budget, tool-call arguments while they are writt
 explicitly with RAGON_SERVE_BIN."""
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -140,6 +141,19 @@ def test_thinking_budget(server, budget, thought, answer):
     assert result["usage"]["completion_tokens_details"]["reasoning_tokens"] == len(thought) + bool(answer)
     content, reasoning, *_ = stream_chat_parts(server.stream(CHAT, {**body, "stream": True})[1])
     assert (reasoning, content) == (thought, answer)
+
+
+def test_a_budget_ends_with_its_request(tmp_path):
+    # A second choice that ends on its first token leaves its session at once; the requests that take the sessions next
+    # have no budget. Without structured output nothing else replaces a constraint left on a session.
+    write_checkpoint(tmp_path, context=2048)
+    flags = ["--sessions", "4", "--batch", "4", "--max-context", "2048", "--no-kv-pages", "--prefix-kv-mb", "0"]
+    with running_server(tmp_path, *flags, env={"RAGON_STRUCTURED": "0"}) as client, ThreadPoolExecutor(4) as pool:
+        for _ in range(3):
+            short = client.post(CHAT, ask(client, n=2, max_tokens=1, thinking_token_budget=1))
+            assert [c["message"]["reasoning_content"] for c in short["choices"]] == ["O", "O"]
+            after = list(pool.map(lambda _: client.post(CHAT, ask(client)), range(4)))
+            assert [a["choices"][0]["message"].get("reasoning_content") for a in after] == ["OK"] * 4
 
 
 def test_thinking_budget_then_a_grammar(server):

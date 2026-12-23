@@ -744,8 +744,7 @@ class Scheduler {
     } catch (const KvPoolExhausted& e) {
       // P4c: the pool is short after all (pages shared at admission's count were let go of meanwhile): while a
       // request runs, the job goes back to the front of the queue and is admitted again once one ends.
-      const int session = j.session;
-      release_lora(j);  // taken again when it is admitted again
+      free_slot(j);  // its adapter is taken again when it is admitted again
       if (running_.empty()) {
         fail(*r, e);
       } else {
@@ -755,12 +754,10 @@ class Scheduler {
         std::lock_guard<std::mutex> m(ctx_.metrics.mu);
         ctx_.metrics.queued += 1;
       }
-      eng.touch_session(session);
       return;
     } catch (const std::exception& e) {
       fail(*r, e);
-      release_lora(j);
-      eng.touch_session(j.session);
+      free_slot(j);
       return;
     }
     running_.push_back(std::move(r));
@@ -849,17 +846,15 @@ class Scheduler {
       eng.fork_session(from);
     } catch (const KvPoolExhausted& e) {  // nothing changed: the count above was short, it waits
       std::fprintf(stderr, "KV pool: a fork of %zu tokens waits (%s)\n", j.prompt.size(), e.what());
-      release_lora(j);
+      free_slot(j);
       j.session = -1;
       j.fresh = false;
-      eng.touch_session(s);
       return false;
     } catch (const std::exception& e) {
       auto failed = std::make_unique<Running>();
       failed->job = std::move(j);
       fail(*failed, e);
-      release_lora(failed->job);
-      eng.touch_session(s);
+      free_slot(failed->job);
       return true;
     }
     auto r = std::make_unique<Running>();
@@ -877,12 +872,20 @@ class Scheduler {
       done = true;
     }
     if (done) {
-      release_lora(r->job);
-      eng.touch_session(s);
+      free_slot(r->job);
       return true;
     }
     running_.push_back(std::move(r));
     return true;
+  }
+
+  // Every way a job leaves its session (it ended, at once or after many steps, failed, or went back to the queue): the
+  // session's clock restarts, and its constraint (matcher, stop ban, thinking budget) goes, which the next request on
+  // the session would otherwise follow.
+  void free_slot(Job& j) {
+    ctx_.engine->touch_session(j.session);
+    if (ctx_.engine->constrained(j.session)) ctx_.engine->set_constraint(j.session, nullptr);
+    release_lora(j);
   }
 
   // Gives back the job's GPU slot (it ended, failed or went back to the queue); a slot whose upload did not finish
@@ -966,10 +969,7 @@ class Scheduler {
       if (ended.empty()) continue;
       for (Running* e : ended) {
         if (e->side_flight) ctx_.engine->side_abandon();  // its chunk's pass finishes before the session is reused
-        ctx_.engine->touch_session(e->job.session);  // the session's clock restarts however the request ended
-        // The matcher or the stop ban ends with it (a reused session must not keep it).
-        if (ctx_.structured || ctx_.engine->constrained(e->job.session)) ctx_.engine->set_constraint(e->job.session, nullptr);
-        release_lora(e->job);
+        free_slot(e->job);
         running_.erase(std::find_if(running_.begin(), running_.end(), [&](const auto& p) { return p.get() == e; }));
       }
       if (running_.empty()) trace_.flush();
