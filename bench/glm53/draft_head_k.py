@@ -174,7 +174,7 @@ def table(sets, head, chosen=None, kind="bf16"):
     _, place, lead = ranks(head, np.concatenate([sets[k] for k in names]).astype(np.float32), chosen=chosen, kind=kind)
     cut = np.cumsum([len(sets[k]) for k in names])[:-1]
     got = dict(zip(names, zip(np.split(place, cut), np.split(lead, cut))))
-    drafts = [k for k in names if k.startswith("draft")]
+    drafts = [k for k in STEPS if k in names]
     if drafts:
         got["draft"] = tuple(np.concatenate([got[k][i] for k in drafts]) for i in (0, 1))
     return {k: dict(n=len(p), hits={str(q): int((p < q).sum()) for q in KS}, worst=int(p.max()),
