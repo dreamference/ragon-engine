@@ -1,8 +1,9 @@
 // The stage loader (Glm53Weights) on tiny_ckpt.py's checkpoints, both ways of holding the BF16 matrices. Good: every
 // matrix equals w8_pack.py's bytes and scales at 8 bits, or the checkpoint's own bytes in BF16. Damaged: a NaN or an
 // infinity anywhere in a matrix is refused at 8 bits and named (BF16 stores what the file holds); a payload shorter
-// than its shape is refused in both forms, by the plan and by the load. A good load after a refusal still works.
-// Usage: CHECKPOINTS_DIR [short]; `short` runs the short payloads only and needs no GPU.
+// than its shape and an expert's scalar of another shape or another value than its set's are refused in both forms, by
+// the plan and by the load. A good load after a refusal still works.
+// Usage: CHECKPOINTS_DIR [plan]; `plan` runs what the plan decides only and needs no GPU.
 #include "glm53/check.hpp"
 
 #include <fstream>
@@ -69,10 +70,13 @@ std::vector<Named> matrices(const Glm53Weights& w) {
   return v;
 }
 
-// The stage's matrices against the reference's (kW8) or the file's (kBf16); names the first that differs.
-std::string differs(const Glm53Weights& w, const Checkpoint& ck, const G53& packed) {
+// The stage's matrices, each held in `form`, against the reference's (kW8) or the file's (kBf16); names the first that
+// is not.
+std::string differs(const std::vector<Named>& all, Glm53WeightFormat form, const Checkpoint& ck, const G53& packed) {
   size_t seen = 0;
-  for (const Named& n : matrices(w)) {
+  for (const Named& n : all) {
+    if (std::holds_alternative<W8>(*n.m) != (form == Glm53WeightFormat::kW8))
+      return n.names[0] + " is not held as " + glm53_weight_format_name(form);
     int64_t row = 0;
     for (const std::string& name : n.names) {
       const TensorView& t = ck.get(name);
@@ -97,9 +101,9 @@ std::string differs(const Glm53Weights& w, const Checkpoint& ck, const G53& pack
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc < 2) { std::fprintf(stderr, "usage: %s CHECKPOINTS_DIR [short]\n", argv[0]); return 2; }
+  if (argc < 2) { std::fprintf(stderr, "usage: %s CHECKPOINTS_DIR [plan]\n", argv[0]); return 2; }
   const std::string root = std::string(argv[1]) + "/";
-  const bool short_only = argc > 2 && std::string(argv[2]) == "short";
+  const bool plan_only = argc > 2 && std::string(argv[2]) == "plan";
   const Glm53Config cfg = Glm53Config::from_file(root + "good/config.json");
   Glm53Stage all;
   all.layer_end = cfg.layers;
@@ -110,25 +114,51 @@ int main(int argc, char** argv) {
     const Checkpoint ck(root + "good");
     for (Glm53WeightFormat f : kForms) {
       std::string bad;
-      const std::string e = error_of([&] { bad = differs(Glm53Weights(root + "good", cfg, all, f), ck, packed); });
+      const std::string e = error_of([&] {
+        const Glm53Weights w(root + "good", cfg, all, f);
+        bad = differs(matrices(w), f, ck, packed);
+      });
       expect(e.empty() && bad.empty(), when + ", " + glm53_weight_format_name(f) + ": every matrix's bytes " + e + bad);
     }
   };
-  if (!short_only) good("good");
+  if (!plan_only) {
+    good("good");
+    // One matrix in the other form, its own bytes right: each one is named.
+    const Checkpoint ck(root + "good");
+    const Glm53Weights w8(root + "good", cfg, all, kForms[0]), bf16(root + "good", cfg, all, kForms[1]);
+    const std::vector<Named> held[] = {matrices(w8), matrices(bf16)};
+    for (int f : {0, 1}) {
+      size_t named = 0;
+      for (size_t i = 0; i < held[f].size(); ++i) {
+        std::vector<Named> mixed = held[f];
+        mixed[i] = held[1 - f][i];
+        named += differs(mixed, kForms[f], ck, packed) ==
+                 mixed[i].names[0] + " is not held as " + glm53_weight_format_name(kForms[f]);
+      }
+      expect(named == held[f].size() && named, std::string(glm53_weight_format_name(kForms[f])) +
+             ": one matrix in the other form is named, " + std::to_string(named) + " of " +
+             std::to_string(held[f].size()));
+    }
+  }
   std::ifstream cases(root + "cases.txt");
   int ran = 0;
   for (std::string name, kind, tensor; cases >> name >> kind >> tensor;) {
-    if (short_only && kind != "short") continue;
+    const std::string want = kind == "short"     ? " holds "
+                             : kind == "shape"   ? " is F32 ["
+                             : kind == "differs" ? " differs from the set's"
+                                                 : "";
+    if (plan_only && kind == "nonfinite") continue;
     ++ran;
     for (Glm53WeightFormat f : kForms) {
       const std::string dir = root + name, label = name + ", " + glm53_weight_format_name(f) + ": ";
+      const std::string plan = error_of([&] { Glm53Weights::plan(dir, cfg, all, f); });
+      if (kind == "fine") expect(plan.empty(), label + "the plan takes it " + plan);
+      if (plan_only && kind == "fine") continue;  // its load needs the device
       const std::string load = error_of([&] { Glm53Weights w(dir, cfg, all, f); });
-      if (kind == "short") {
-        const std::string plan = error_of([&] { Glm53Weights::plan(dir, cfg, all, f); });
-        const std::string want = tensor + " holds ";
-        expect(plan.find(want) != std::string::npos, label + "the plan refuses it (" + plan + ")");
+      if (!want.empty()) {
+        expect(plan.find(tensor + want) != std::string::npos, label + "the plan refuses it (" + plan + ")");
         expect(load == plan, label + "so does the load " + (load == plan ? "" : "(" + load + ")"));
-      } else if (f == Glm53WeightFormat::kW8) {
+      } else if (kind == "nonfinite" && f == Glm53WeightFormat::kW8) {
         expect(load.find(tensor + " row ") != std::string::npos, label + "refused (" + load + ")");
       } else {
         expect(load.empty(), label + "stored as the file holds it " + load);
@@ -136,7 +166,7 @@ int main(int argc, char** argv) {
     }
   }
   expect(ran > 0, std::to_string(ran) + " damaged checkpoints");
-  if (!short_only) good("good after the refusals");
+  if (!plan_only) good("good after the refusals");
   std::printf("%s\n", failures ? "FAIL" : "ok");
   return failures ? 1 : 0;
 }

@@ -6,7 +6,8 @@ Usage: tiny_ckpt.py OUT_DIR writes
   OUT_DIR/good/        the checkpoint
   OUT_DIR/w8.g53       every BF16 matrix of it as w8_pack.py packs it: "<tensor>.q" (the int8 bytes), "<tensor>.s"
   OUT_DIR/<case>/      the same checkpoint with one tensor damaged
-  OUT_DIR/cases.txt    a line per case: <case> <nonfinite|short> <the damaged tensor>
+  OUT_DIR/cases.txt    a line per case: <case> <kind> <the damaged tensor>; kind nonfinite, short (its payload), shape
+                       (a scalar's), differs (a scalar from its set's) or fine (another spelling of a good one)
 """
 from __future__ import annotations
 
@@ -45,21 +46,42 @@ SHORT = [  # tensors of each dtype the loader checks
     ("short-f32", P + "layers.0.self_attn.dt_bias"),
     ("short-expert", P + "layers.4.mlp.experts.2.down_proj.weight"),
     ("short-expert-scale", P + "layers.4.mlp.experts.2.down_proj.weight_scale"),
+    ("short-input-scale", P + "layers.4.mlp.experts.1.up_proj.input_scale"),
+    ("short-scale-2", P + "layers.0.mlp.down_proj.weight_scale_2"),
+]
+SCALARS = [  # (case, kind, an expert's scalar, the shape its header gets)
+    ("pair-input-scale", "shape", P + "layers.4.mlp.experts.1.up_proj.input_scale", [2]),
+    ("pair-scale-2", "shape", P + "layers.3.mlp.experts.0.gate_proj.weight_scale_2", [2]),
+    ("matrix-scale-2", "shape", P + "layers.4.mlp.experts.2.down_proj.weight_scale_2", [1, 1]),
+    ("one-input-scale", "fine", P + "layers.4.mlp.experts.1.up_proj.input_scale", [1]),
+    ("one-scale-2", "fine", P + "layers.4.mlp.experts.1.up_proj.weight_scale_2", [1]),
+]
+DIFFERS = [  # the up projection against its own gate, a gate against the first expert's, a down against its set's
+    ("other-up-scale", P + "layers.0.mlp.up_proj.input_scale"),
+    ("other-gate-scale", P + "layers.3.mlp.experts.1.gate_proj.input_scale"),
+    ("other-down-scale", P + "layers.4.mlp.experts.2.down_proj.input_scale"),
 ]
 
 
-def shorten(d, tensor):
-    """Ends `tensor`'s payload one element early in its shard's header; the file and every other tensor stay."""
+def edit_header(d, tensor, change):
+    """Applies `change` to the entry of `tensor` in its shard's header; the payloads stay where they were."""
     shard = os.path.join(d, json.load(open(os.path.join(d, "model.safetensors.index.json")))["weight_map"][tensor])
     raw = open(shard, "rb").read()
     (n,) = struct.unpack("<Q", raw[:8])
     header = json.loads(raw[8:8 + n])
-    begin, end = header[tensor]["data_offsets"]
-    header[tensor]["data_offsets"] = [begin, end - (end - begin) // int(np.prod(header[tensor]["shape"]))]
-    text = json.dumps(header).encode()
-    assert len(text) <= n  # the shorter number: spaces keep the payload where it was
+    change(header[tensor])
+    text = json.dumps(header).encode().ljust(n)
     with open(shard, "wb") as f:
-        f.write(raw[:8] + text.ljust(n) + raw[8 + n:])
+        f.write(struct.pack("<Q", len(text)) + text + raw[8 + n:])
+
+
+def shorten(d, tensor):
+    """Ends `tensor`'s payload one element early; the file and every other tensor stay."""
+    def change(entry):
+        begin, end = entry["data_offsets"]
+        entry["data_offsets"] = [begin, end - (end - begin) // int(np.prod(entry["shape"]))]
+
+    edit_header(d, tensor, change)
 
 
 def main() -> int:
@@ -91,6 +113,13 @@ def main() -> int:
         synth_ckpt.write(os.path.join(out, case), good, config)
         shorten(os.path.join(out, case), tensor)
         lines.append(f"{case} short {tensor}")
+    for case, kind, tensor, shape in SCALARS:
+        synth_ckpt.write(os.path.join(out, case), good, config)
+        edit_header(os.path.join(out, case), tensor, lambda entry, shape=shape: entry.update(shape=shape))
+        lines.append(f"{case} {kind} {tensor}")
+    for case, tensor in DIFFERS:
+        synth_ckpt.write(os.path.join(out, case), {**good, tensor: np.float32(good[tensor] * 2)}, config)
+        lines.append(f"{case} differs {tensor}")
     with open(os.path.join(out, "cases.txt"), "w") as f:
         f.write("\n".join(lines) + "\n")
     print(f"{len(good)} tensors, {len(packed) // 2} matrices, {len(lines)} damaged copies")

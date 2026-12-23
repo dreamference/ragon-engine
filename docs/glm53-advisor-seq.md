@@ -176,8 +176,10 @@ mismatch is a bug and closes the link.
 a mixed pair). `w8`, the default, stores every rank-2 BF16 tensor at 8 bits with one F32 scale a row
 (`src/core/glm53/w8.cuh`, the Windows pair's packing): box 0's 8.87 GB of them take 4.44 GB. `bf16` stores the
 checkpoint's bytes. The loader refuses, naming the tensor: in both forms, before it takes device memory, a payload
-whose length is not its shape times its element size; at 8 bits, a matrix with a NaN or an infinity, which has no
-scale. `bf16` keeps such an element as the file holds it, and a logit row it reaches fails the answer.
+whose length is not its shape times its element size, an expert's `.input_scale` or `.weight_scale_2` that is not one
+F32 value of shape `[]` or `[1]`, and an `.input_scale` that differs from its set's; at 8 bits, a matrix with a NaN or
+an infinity, which has no scale. `bf16` keeps such an element as the file holds it, and a logit row it reaches fails
+the answer.
 
 Layer 45 in its raw BF16 form (14.87 GB) would leave box 1 with under 1 GB before the upload overheads, so it
 waits for the MTP step and its NVFP4 compile (4.45 GB). M1 uploads NVFP4 weights without the 6-bit scale codes

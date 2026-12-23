@@ -151,6 +151,7 @@ class Glm53Weights {
   }
   const TensorView& checked(const Checkpoint& ck, const std::string& name, const char* dtype,
                            std::initializer_list<int64_t> shape) const;
+  float scalar(const Checkpoint& ck, const std::string& name) const;
   // The MLPs at `prefixes` (each holding gate_proj, up_proj, down_proj) into one set of width `width`.
   Glm53ExpertSet expert_set(const Checkpoint& ck, const std::vector<std::string>& prefixes, int width);
 };

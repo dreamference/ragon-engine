@@ -181,6 +181,14 @@ const TensorView& Glm53Weights::checked(const Checkpoint& ck, const std::string&
   return t;
 }
 
+// One F32 value; checkpoints write its shape as [] or as [1].
+float Glm53Weights::scalar(const Checkpoint& ck, const std::string& name) const {
+  const TensorView& t = ck.get(name).shape.empty() ? checked(ck, name, "F32", {}) : checked(ck, name, "F32", {1});
+  float v = 0.f;
+  t.read(0, sizeof v, &v);
+  return v;
+}
+
 const void* Glm53Weights::put(const Checkpoint& ck, const std::string& name, const char* dtype,
                               std::initializer_list<int64_t> shape) {
   const TensorView& t = checked(ck, name, dtype, shape);
@@ -241,7 +249,8 @@ Glm53Matrix Glm53Weights::matrix(const Checkpoint& ck, std::initializer_list<std
 
 // Rule: the kernels take ONE activation scale per set for the gate/up products and one for the down product (x is
 // quantized once per token for all its experts); the checkpoint was calibrated that way (one gate_up and one down
-// input quantizer per MoE layer), and the load refuses a checkpoint that is not, instead of using a wrong scale.
+// input quantizer per MoE layer), and the plan refuses a checkpoint that is not, instead of using a wrong scale. Both
+// scalars of a projection are read by the plan too (4 bytes each), so no such checkpoint reaches the device.
 Glm53ExpertSet Glm53Weights::expert_set(const Checkpoint& ck, const std::vector<std::string>& prefixes, int width) {
   namespace k = kernels::glm53;
   const int D = cfg_.hidden, n = static_cast<int>(prefixes.size());
@@ -259,6 +268,11 @@ Glm53ExpertSet Glm53Weights::expert_set(const Checkpoint& ck, const std::vector<
       const std::string x = prefixes[e] + proj[j];
       const TensorView& v = checked(ck, x + ".weight", "U8", {N, K / 2});
       const TensorView& sc = checked(ck, x + ".weight_scale", "F8_E4M3", {N, K / 16});
+      const float in = scalar(ck, x + ".input_scale");
+      scale2[size_t(e) * 3 + j] = scalar(ck, x + ".weight_scale_2");
+      if (e == 0 && j != 1) input[j] = in;
+      if (in != input[j == 1 ? 0 : j])
+        throw std::runtime_error("glm53: " + x + ".input_scale differs from the set's (one per set expected)");
       uint8_t* const out = block + off;
       off += k::expert_tiled_bytes(N, K);
       if (planning_) {  // the two scratch slots grow to the largest values and scales (Uploader::scratch)
@@ -272,16 +286,6 @@ Glm53ExpertSet Glm53Weights::expert_set(const Checkpoint& ck, const std::vector<
       up_->put(ds, sc);
       k::retile_expert_nvfp4(dv, ds, out, N, K, up_->stream());
       check(gpu::last_error(), "retile " + x);
-      float s2 = 0.f, in = 0.f;
-      for (auto [dst, name] : {std::pair{&s2, ".weight_scale_2"}, std::pair{&in, ".input_scale"}}) {
-        const TensorView& t = ck.get(x + name);
-        if (t.dtype != "F32" || t.bytes != 4) throw std::runtime_error("glm53: " + x + name + " is not an F32 scalar");
-        t.read(0, 4, dst);
-      }
-      scale2[size_t(e) * 3 + j] = s2;
-      if (e == 0 && j != 1) input[j] = in;
-      if (in != input[j == 1 ? 0 : j])
-        throw std::runtime_error("glm53: " + x + ".input_scale differs from the set's (one per set expected)");
     }
     bytes_ += off;
   }
