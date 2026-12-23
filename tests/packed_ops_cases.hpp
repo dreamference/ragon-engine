@@ -80,14 +80,14 @@ struct OperatorCase {
       ok = ok && real(gate) == 20.f;
     } else if (kind == 4) {
       // Four experts, two chosen. The bias decides, equal scores go to the lower expert, and the weights leave the
-      // bias out.
+      // bias out. The score of 1 has one right value on every backend.
       const float logits[8]{0, 0, 0, 0, 0, 1, 0, 1}, bias[4]{0, 0, .1f, 0};
       int picks[4]{};
       float weights[4]{}, scores[8]{};
       Route route{logits, bias, 4, 2, picks, weights, scores};
       route(0), route(1);
       ok = picks[0] == 0 && picks[1] == 2 && picks[2] == 1 && picks[3] == 3 && weights[0] == 1.25f &&
-           weights[1] == 1.25f && scores[2] == .5f && scores[5] == sigmoid(1);
+           weights[1] == 1.25f && scores[2] == .5f && scores[5] == 0x1.764d5p-1f;
       int order[4]{};
       for (int p = 0; p < 4; ++p) GroupPairs{picks, 4, order}(p);
       ok = ok && order[0] == 0 && order[1] == 2 && order[2] == 1 && order[3] == 3;
