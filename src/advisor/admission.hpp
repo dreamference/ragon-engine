@@ -31,6 +31,7 @@ struct OpenLimits {
   uint32_t max_draft = 0;  // the stage's max_draft()
   uint32_t vocab = 0;      // the stage's vocab(): a drafted prompt's ids are below it
   uint32_t stride = 0;     // the reuse store's grid; 0: no store
+  bool relays = false;     // an intermediate stage: it runs every conversation from position 0
   size_t open = 0;         // conversations open on the OPEN's connection
   size_t max_open = 0;     // the most a connection holds
 };
@@ -59,7 +60,8 @@ OpenVerdict admit_fresh_open(const link::Header& h, const std::vector<uint8_t>& 
 // {"prompt_tokens": N, "reuse": {"stride": S, "have": [...], "tokens": [...]}}, each member once and no other, JSON
 // whitespace only after it, every number an unsigned integer without fraction or exponent; N >= 1 (64 bits); S of 32
 // bits, above 0 and, with a store, the store's grid; N ids of 32 bits; at most N / S points, each on the grid, below N,
-// largest first; the header's step the largest point (0 when none). Pass 2: N at most this stage's context.
+// largest first; the header's step the largest point (0 when none). Pass 2: N at most this stage's context. Pass 3: no
+// points on an intermediate stage (`relays`).
 OpenVerdict admit_resume_open(const link::Header& h, const std::vector<uint8_t>& payload, const OpenLimits& lim);
 // The one of the two an OPEN's RESUME flag names.
 OpenVerdict check_open(const link::Header& h, const std::vector<uint8_t>& payload, const OpenLimits& lim);

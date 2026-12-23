@@ -637,7 +637,7 @@ void Link::connector_loop() {
     try {
       c = dial(&why);
     } catch (const std::bad_alloc&) {
-      why.clear();
+      why = "out of memory";  // fits a string's own storage
     }
     lk.lock();
     if (c) {

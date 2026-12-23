@@ -265,6 +265,9 @@ class Standin final : public StageModel {
   // The next restores that throw. Each leaves what a real one can: wrong history at position 0, which position() does
   // not show and only a newly opened conversation is free of.
   std::atomic<int> fail_restores{0};
+  // The next openings that find no device memory, counted from now or, with fail_reopen, from the next failed restore.
+  std::atomic<int> fail_opens{0};
+  std::atomic<bool> fail_reopen{false};
   uint64_t max_context() const override { return context_; }
   uint32_t max_draft() const override { return drafter_ ? draft_cap_ : 0; }
   uint32_t vocab() const override { return kModel.vocab; }
@@ -273,6 +276,10 @@ class Standin final : public StageModel {
   bool has_embed() const override { return first_ == 0; }
   bool has_head() const override { return last_ + 1 == stages_; }
   void open(uint32_t s) override {
+    if (fail_opens > 0) {
+      --fail_opens;
+      throw std::runtime_error("session state: out of device memory");
+    }
     hist_[s] = std::vector<History>(last_ - first_ + 1);
     opened.push_back(s);
     open_ = int(hist_.size());
@@ -344,6 +351,7 @@ class Standin final : public StageModel {
     if (h[0].end() != 0) throw std::logic_error("restore into a used session");
     if (fail_restores > 0) {
       --fail_restores;
+      if (fail_reopen.exchange(false)) fail_opens = 1;
       for (History& x : h) x.prefix[0] ^= 0x5a5a;
       throw std::runtime_error("reuse restore: copy failed");
     }
@@ -1049,6 +1057,124 @@ void test_chain_loss_oom() {
   const auto again = chain.generate(prompt, 6);
   expect(again.end == Answer::End::kMaxNew && again.tokens == expected,
          "loss without memory: the next answer equals the reference" + (again.why.empty() ? "" : " (" + again.why + ")"));
+}
+
+// A middle stage resumes nothing: an offer that names points is refused as unsupported before its slot check and before
+// its model opens anything, with a place free and with none.
+void test_chain_points() {
+  for (const bool occupied : {false, true}) {
+    Chain chain(3);
+    Link& link = *chain.nodes[0]->outgoing;
+    ChainStage& middle = *chain.nodes[1];
+    const auto offer = [&](const std::vector<uint32_t>& points, Message* m) {
+      const std::string json = PrefixReuse::offer(prompt_of(6, 7), points, 2);
+      Header h;
+      h.kind = Kind::Open;
+      h.flags = flag::kResume;
+      h.step = points.empty() ? 0 : points[0];
+      uint32_t id = 0;
+      if (link.open(link.epoch(), h, {json.begin(), json.end()}, &id) != Code::kNone) return false;
+      for (Event e; link.next(&e, Ms(2000));) {
+        if (e.type != Event::Type::kMessage || e.msg.h.session != id) continue;
+        *m = std::move(e.msg);
+        return true;
+      }
+      return false;
+    };
+    Message sibling, refused;
+    const bool held = !occupied || (offer({}, &sibling) && sibling.h.kind == Kind::Ack);
+    const bool got = offer({4, 2}, &refused) && refused.h.kind == Kind::Error;
+    uint32_t code = 0;
+    if (got && refused.payload.size() >= 4) std::memcpy(&code, refused.payload.data(), 4);
+    if (occupied) {
+      Header close;
+      close.kind = Kind::Close;
+      close.session = sibling.h.session;
+      link.send(link.epoch(), close, {}, Ms(1000));
+    }
+    const bool freed = chain.released();
+    middle.server->stop();
+    middle.thread.join();
+    expect(held && got && Code(code) == Code::kUnsupported && freed && middle.model.opened.size() == size_t(occupied),
+           std::string("points on a middle stage, its place ") + (occupied ? "taken" : "free") + ": " +
+               ragon::link::code_name(Code(code)) + ", " +
+               std::to_string(middle.model.opened.size() - size_t(occupied)) + " sessions opened for it");
+  }
+}
+
+// An OPEN that finds the next stage gone ends with peer_lost, and the middle stage opens nothing for it.
+void test_chain_disconnected() {
+  Chain chain(3);
+  ChainStage& middle = *chain.nodes[1];
+  chain.kill(2);
+  expect(observed([&] { return !middle.outgoing->epoch(); }), "no next stage: the middle stage sees the loss");
+  const Answer a = chain.generate(prompt_of(5, 1), 2);
+  const bool freed = chain.released();
+  middle.server->stop();
+  middle.thread.join();
+  expect(a.end == Answer::End::kFailed && a.code == Code::kPeerLost && freed && middle.model.opened.empty(),
+         "no next stage: peer_lost with " + std::to_string(middle.model.opened.size()) + " sessions opened (" + a.why + ")");
+}
+
+// A middle stage whose constructor runs out of memory at any place leaves neither link with a registration. A link
+// without an owner hands its DOWN to next(); one with an owner calls that and queues nothing, so next() tells whether a
+// dead server is still registered. The server's bytes stay valid throughout: a stale call would read them, not free ones.
+void test_server_attach_oom() {
+  const OwnKey k0 = key(), k1 = key(), k2 = key();
+  auto cfg = [](uint32_t stage, bool listen, const OwnKey& own, const OwnKey& peer, uint16_t port) {
+    auto c = config(stage, listen, own, peer, port);
+    c.me.stages = 3;
+    return c;
+  };
+  const auto down = [](Link& l) {
+    for (Event e; l.next(&e, Ms(1000));)
+      if (e.type == Event::Type::kDown) return true;
+    return false;
+  };
+  int threw = 0;
+  bool built = false;
+  for (int n = 1; !built && n < 20; ++n) {
+    alignas(StageServer) static unsigned char place[sizeof(StageServer)];
+    Link last(cfg(2, true, k2, k1, 0)), incoming(cfg(1, true, k1, k0, 0));
+    Link first(cfg(0, false, k0, k1, incoming.port())), outgoing(cfg(1, false, k1, k2, last.port()));
+    const bool up = first.wait_up(Ms(3000)) && incoming.wait_up(Ms(3000)) && last.wait_up(Ms(3000)) && outgoing.wait_up(Ms(3000));
+    Standin model(1, 1, 3, false, {}, {}, 3);
+    StageServer* server = nullptr;
+    g_fail_fired = 0;
+    g_fail_nth = n;
+    g_fail_thread = std::this_thread::get_id();
+    try {
+      server = new (place) StageServer(model, incoming, 1, nullptr, &outgoing);
+    } catch (const std::bad_alloc&) {
+    }
+    Spared::calm();
+    built = server != nullptr;
+    threw += !built;
+    if (server) server->~StageServer();
+    first.stop();
+    last.stop();
+    const bool above = down(incoming), below = down(outgoing);
+    expect(up && above && below, "a middle stage " + std::string(built ? "that ended" : "that failed at allocation " + std::to_string(n)) +
+                                     ": registered above " + (above ? "no" : "yes") + ", below " + (below ? "no" : "yes"));
+  }
+  expect(built && threw >= 3, "a middle stage's constructor: " + std::to_string(threw) + " allocations, each failed once");
+}
+
+// A dialer without memory for its failure's text still names the failure.
+void test_dial_oom() {
+  Spared spared;
+  const OwnKey k0 = key(), k1 = key();
+  uint16_t port = 0;
+  {
+    Link gone(config(1, true, k1, k0, 0));
+    port = gone.port();
+  }
+  Link dialer(config(0, false, k0, k1, port));
+  expect(observed([&] { return !dialer.stats().last_failure.empty(); }), "dial: a refused connection is named");
+  g_any_all = true;
+  const bool named = observed([&] { return dialer.stats().last_failure == "out of memory"; }, Ms(2000));
+  Spared::calm();
+  expect(named, "dial, no memory: the reason is \"" + dialer.stats().last_failure + "\"");
 }
 
 // Uses only the original pair interface so the same case can run on a link without the cleanup gate.
@@ -2362,6 +2488,37 @@ void test_reuse_restore_fail() {
                std::to_string(again.reused));
   }
   g_kv_sensitive = false;
+}
+
+// A stage without device memory for a session answers oom on either stage, at the conversation's start as after a failed
+// restore, with the device's text; the next request resumes from the same store.
+void test_open_oom() {
+  ReusePair r;
+  const auto p = prompt_of(24, 5);
+  r.run(p, 0, "open oom: the first answer");
+  Standin solo(0, 1, kReuseChunk);
+  PrefixReuse store(solo, 1 << 20, kReuseStride);
+  Driver alone(solo, nullptr, &store);
+  alone.generate(p, gen(12));
+  struct {
+    const char* name;
+    Standin& model;
+    Driver& driver;
+  } stages[] = {{"stage 1", r.s1->model, *r.pair}, {"stage 0", r.st0, *r.pair}, {"one process", solo, alone}};
+  for (auto& s : stages) {
+    for (const bool again : {false, true}) {
+      if (again) s.model.fail_reopen = true, s.model.fail_restores = 1;
+      else s.model.fail_opens = 1;
+      const Answer a = s.driver.generate(p, gen(12));
+      const bool freed = observed([&] { return !r.st0.open_count() && !r.s1->model.open_count() && !solo.open_count(); });
+      const Answer next = s.driver.generate(p, gen(12));
+      expect(a.end == Answer::End::kFailed && a.code == Code::kOom && a.tokens.empty() &&
+                 a.why.find("open: session state: out of device memory") != std::string::npos && freed &&
+                 next.end == Answer::End::kMaxNew && next.reused == 16 && next.tokens == standin::reference(kModel, p, 12),
+             std::string("open oom: ") + s.name + (again ? ", after a failed restore: " : ", at the start: ") +
+                 ragon::link::code_name(a.code) + " (" + a.why + "), the next answer resumes at " + std::to_string(next.reused));
+    }
+  }
 }
 
 // A stage 0 whose chunk differs from stage 1's (a restart with another --max-chunk) cannot fill or use stage 1's
@@ -4623,7 +4780,9 @@ int main(int argc, char** argv) {
     void (*fn)();
   } cases[] = {{"chain-order", test_chain_order}, {"chain-refuse", test_chain_refuse},
                {"chain-loss", test_chain_loss}, {"chain-relay", test_chain_relay}, {"chain-restart", test_chain_restart},
-               {"chain-loss-oom", test_chain_loss_oom},
+               {"chain-loss-oom", test_chain_loss_oom}, {"chain-points", test_chain_points},
+               {"chain-disconnected", test_chain_disconnected}, {"server-attach-oom", test_server_attach_oom},
+               {"dial-oom", test_dial_oom}, {"open-oom", test_open_oom},
                {"chain-backpressure", test_chain_backpressure}, {"dedicated-admission", test_dedicated_admission},
                {"payload", test_picks_payload}, {"single", test_single},   {"pair", test_pair},
                {"quiescent-adoption", test_quiescent_adoption},
