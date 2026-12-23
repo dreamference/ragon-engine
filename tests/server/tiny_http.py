@@ -5,6 +5,7 @@ import http.client
 import importlib.util
 import json
 import re
+import select
 import subprocess
 import time
 from pathlib import Path
@@ -104,13 +105,14 @@ def receive(stream, raw, deadline, size=1 << 20) -> bytes:
 
 
 def drain(stream, sock, raw, deadline) -> bytes:
-    """`raw` and all that has arrived since, without waiting for more. A read returns one chunk of the body at most, so
-    the bytes behind it are looked at too; a line end alone only closes the chunk before it."""
+    """`raw` and all that has arrived since, without waiting for more. It can be in the socket and in the reader's
+    buffer, where a line end alone only closes the chunk before it."""
     while True:
+        arrived = select.select([sock], [], [], 0)[0]
         sock.settimeout(0)
         unread = stream.fp.peek()
         sock.settimeout(30)
-        if unread in (b"", b"\r\n") or not (data := receive(stream, raw, deadline)):
+        if not arrived and unread in (b"", b"\r\n") or not (data := receive(stream, raw, deadline)):
             return raw
         raw += data
 
