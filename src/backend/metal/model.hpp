@@ -174,8 +174,8 @@ class Model {
   // masks (structured output, RowMasks): the matcher, already past the anchor. Each verify row then decides among
   // the ids it allows after the tokens before it on its path (greedy: the allowed id with the highest logit;
   // sampling: the top-k among the allowed ids), as the host loop's masked pick does; a tree's dead nodes are never
-  // accepted (the CUDA engine's rule). The matcher ends where it was, so the caller feeds it the kept tokens. No
-  // banned ids with masks.
+  // accepted (the CUDA engine's rule). The matcher ends where it was, so the caller feeds it the kept tokens. A
+  // banned id is never chosen, whatever its mask says.
   int speculate(uint32_t anchor, int pos, int B, const std::vector<int>& banned, uint32_t* out,
                 const SpecSampling* sampling = nullptr, bool defer = false,
                 const std::vector<uint32_t>* fixed = nullptr, RowMasks* masks = nullptr);

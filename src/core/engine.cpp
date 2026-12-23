@@ -3214,9 +3214,11 @@ const std::vector<float>& Engine::step(int token) {
 int Engine::sample(const std::vector<float>& logits, const SamplingParams& p, const std::vector<int>& history) {
   if (p.seed != 0 && p.temperature > 0.f) s_->rng.seed(p.seed + history.size());
   const size_t output = std::min(history.size(), s_->prompt_len);  // where the request's output starts
-  if (!s_->constraint) return sample_logits(logits, p, std::span<const int>(history).subspan(output), s_->rng);
+  if (!s_->constraint)
+    return sample_logits(logits, p, std::span<const int>(history).subspan(output), s_->rng, s_->banned);
   const std::span<const int> out = std::span<const int>(history).subspan(output);
-  const int t = constraint_armed(*s_) ? sample_constrained(*s_, logits, p, out) : sample_logits(logits, p, out, s_->rng);
+  const int t = constraint_armed(*s_) ? sample_constrained(*s_, logits, p, out)
+                                      : sample_logits(logits, p, out, s_->rng, s_->banned);
   constraint_advance(*s_, t);
   return t;
 }
@@ -3245,6 +3247,14 @@ void Engine::set_constraint(int i, std::shared_ptr<TokenConstraint> c, int arm_t
   s.armed = s.constraint && arm_token < 0;
 }
 
+void Engine::set_banned(int i, std::vector<int> ids) {
+  static_assert(64 + kMaxBanned <= kernels::kMaxTopK);  // the largest top_k that speculates (can_speculate)
+  if (ids.size() > kMaxBanned) throw std::runtime_error("set_banned: too many ids");
+  for (int id : ids)
+    if (id < 0 || id >= model_->config().vocab) throw std::runtime_error("set_banned: an id outside the vocabulary");
+  sessions_.at(i).banned = std::move(ids);
+}
+
 bool Engine::constraint_armed(const Session& s) const {
   return s.constraint && s.armed && !s.constraint->terminated() && !s.constraint->allows_all();
 }
@@ -3253,7 +3263,7 @@ int Engine::sample_constrained(Session& s, std::span<const float> logits, const 
                                std::span<const int> output) {
   mask_host_.resize(mask_words_);
   s.constraint->fill(mask_host_.data());
-  return sample_logits_masked(logits, p, output, s.rng, mask_host_.data());
+  return sample_logits_masked(logits, p, output, s.rng, mask_host_.data(), s.banned);
 }
 
 void Engine::constraint_advance(Session& s, int token) {

@@ -864,7 +864,7 @@ bool test_topk() {
   for (auto& v : x) v = std::round(normal(rng) * 64.f) / 64.f;  // coarse values: many ties
   float* dx = upload(x);
   bool ok = true;
-  for (int K : {1, 16, 20, 64}) {
+  for (int K : {1, 16, 20, 64, 66}) {
     float *scratch, *vals;
     int* ids;
     cudaMalloc(&scratch, ragon::kernels::topk_scratch_floats(rows, K) * sizeof(float));
@@ -918,7 +918,7 @@ bool test_topk_masked() {
   cudaMalloc(&dm, mask.size() * sizeof(int32_t));
   cudaMemcpy(dm, mask.data(), mask.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
   bool ok = true;
-  for (int K : {1, 16, 20, 64}) {
+  for (int K : {1, 16, 20, 64, 66}) {
     float *scratch, *vals;
     int* ids;
     cudaMalloc(&scratch, ragon::kernels::topk_scratch_floats(rows, K) * sizeof(float));

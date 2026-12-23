@@ -363,6 +363,7 @@ struct ServerContext {
   // The token ids that end the thinking span: `</think>`, then the blank line the template puts after it
   // ("\n\n" as one token, or "\n" twice). -1 when the tokenizer has no such single token.
   int think_end = -1, newline = -1, blank_line = -1;
+  int think = -1;  // `<think>`, which with thinking off is never chosen, as `</think>` is not (banned_tokens)
   // Structured output (stages 2-4; on in a build with RAGON_GRAMMAR unless RAGON_STRUCTURED=0): every route constrains
   // what the request asks for with a grammar (serve/structured.hpp). Off: those fields are not enforced and no path
   // changes.
@@ -1740,6 +1741,7 @@ class Scheduler {
     if (j.req.repetition.on()) r.repeat.emplace(j.req.repetition);
     r.in_think = j.req.reasoning;  // the prompt ends inside <think>
     r.logits = eng.logits();
+    eng.set_banned(j.session, banned_tokens(j.req, ctx_.think, ctx_.think_end));
     // Structured output: the request's matcher from here to its end, armed after `</think>` when it thinks.
     // The stop ban (ignore_eos) and the thinking budget hold from the first token, thinking included.
     if (ctx_.structured || j.constraint)
@@ -3202,6 +3204,7 @@ int main(int argc, char** argv) try {
   if (ctx.repetition.on())
     std::cerr << "repetition stop: blocks of " << ctx.repetition.min_pattern_size << "-" << ctx.repetition.max_pattern_size
               << " tokens repeated " << ctx.repetition.min_count << " times, runs of " << ctx.repetition.max_run << "\n";
+  ctx.think = tok.token_id("<think>");
   ctx.think_end = tok.token_id("</think>");
   // Structured output is on by default in a build with RAGON_GRAMMAR (stage 4); RAGON_STRUCTURED=0 turns it off.
   if (const char* e = std::getenv("RAGON_STRUCTURED"); !(e && std::string(e) == "0")) {

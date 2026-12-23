@@ -1,4 +1,4 @@
-// Top-K over long rows (the 248k-token vocabulary), K <= 64, for every row of a verify or a draft.
+// Top-K over long rows (the 248k-token vocabulary), K <= kMaxTopK, for every row of a verify or a draft.
 //
 // Order: larger value first, and among equal values the lower index first, so the first entry is
 // exactly what std::max_element returns on the host. Stage one gives each warp a segment of a row and
@@ -82,8 +82,8 @@ __device__ void warp_topk(Get get, int n, int K, WarpList L, int& count_out) {
 
 __global__ void topk_stage1(const float* __restrict__ x, int V, int K, float* __restrict__ pv, int* __restrict__ pi) {
   pdl_begin();  // first statement: see launch.cuh
-  __shared__ float lv[64];
-  __shared__ int li[64];
+  __shared__ float lv[kMaxTopK];
+  __shared__ int li[kMaxTopK];
   const int row = blockIdx.y, seg = blockIdx.x;
   const int per = (V + kSegments - 1) / kSegments;
   const int start = seg * per, n = max(0, min(V, start + per) - start);
@@ -107,8 +107,8 @@ __global__ void topk_stage1(const float* __restrict__ x, int V, int K, float* __
 __global__ void topk_stage1_masked(const float* __restrict__ x, int V, int K, float* __restrict__ pv,
                                    int* __restrict__ pi, const int32_t* __restrict__ mask, int words) {
   pdl_begin();  // first statement: see launch.cuh
-  __shared__ float lv[64];
-  __shared__ int li[64];
+  __shared__ float lv[kMaxTopK];
+  __shared__ int li[kMaxTopK];
   const int row = blockIdx.y, seg = blockIdx.x;
   const int per = (V + kSegments - 1) / kSegments;
   const int start = seg * per, n = max(0, min(V, start + per) - start);
@@ -133,8 +133,8 @@ __global__ void topk_stage1_masked(const float* __restrict__ x, int V, int K, fl
 __global__ void topk_stage2(const float* __restrict__ pv, const int* __restrict__ pi, int K, float* __restrict__ vals,
                             int* __restrict__ ids) {
   pdl_begin();  // first statement: see launch.cuh
-  __shared__ float lv[64];
-  __shared__ int li[64];
+  __shared__ float lv[kMaxTopK];
+  __shared__ int li[kMaxTopK];
   const int row = blockIdx.x;
   const float* rv = pv + static_cast<size_t>(row) * kSegments * K;
   const int* ri = pi + static_cast<size_t>(row) * kSegments * K;
@@ -152,7 +152,7 @@ __global__ void topk_stage2(const float* __restrict__ pv, const int* __restrict_
 size_t topk_scratch_floats(int rows, int K) { return static_cast<size_t>(rows) * kSegments * K * 2; }
 
 void topk_rows(const float* x, int rows, int V, int K, float* scratch, float* vals, int* ids, gpu::Stream s) {
-  if (K < 1 || K > 64) throw std::runtime_error("topk_rows: K must be in [1, 64]");
+  if (K < 1 || K > kMaxTopK) throw std::runtime_error("topk_rows: K must be in [1, " + std::to_string(kMaxTopK) + "]");
   float* pv = scratch;
   int* pi = reinterpret_cast<int*>(scratch + static_cast<size_t>(rows) * kSegments * K);
   launch_kernel("topk_rows", topk_stage1, dim3(kSegments, rows), dim3(32), 0, s, x, V, K, pv, pi);
@@ -161,7 +161,8 @@ void topk_rows(const float* x, int rows, int V, int K, float* scratch, float* va
 
 void topk_rows_masked(const float* x, int rows, int V, int K, const int32_t* mask, int words, float* scratch,
                       float* vals, int* ids, gpu::Stream s) {
-  if (K < 1 || K > 64) throw std::runtime_error("topk_rows_masked: K must be in [1, 64]");
+  if (K < 1 || K > kMaxTopK)
+    throw std::runtime_error("topk_rows_masked: K must be in [1, " + std::to_string(kMaxTopK) + "]");
   if (words * 32 < V) throw std::runtime_error("topk_rows_masked: the mask is shorter than the row");
   float* pv = scratch;
   int* pi = reinterpret_cast<int*>(scratch + static_cast<size_t>(rows) * kSegments * K);

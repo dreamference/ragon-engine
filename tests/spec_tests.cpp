@@ -10,7 +10,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <map>
+#include <numeric>
 #include <random>
 #include <vector>
 
@@ -909,6 +911,56 @@ bool check_masked_tree_greedy() {
   return ok;
 }
 
+// The tokens a request must never be given (Session::banned), over a toy vocabulary whose best and third-best are banned.
+// The device lists two more entries than a step wants, drop_banned takes the banned ones out, and what is left is the list
+// of a model that has no such tokens: so greedy, a draw and the rules for accepting a draft all follow that model.
+bool check_banned() {
+  bool ok = true;
+  constexpr int kA = 61, kB = 62, K = 5, kFetch = K + ragon::kMaxBanned;
+  const std::vector<int> banned = {kA, kB};
+  std::mt19937_64 rng(43);
+  std::normal_distribution<float> normal(0.f, 2.f);
+  const auto top = [](const std::vector<float>& row, int k, float* vals, int* ids) {
+    std::vector<int> order(row.size());
+    std::iota(order.begin(), order.end(), 0);
+    std::sort(order.begin(), order.end(), [&](int a, int b) { return row[a] != row[b] ? row[a] > row[b] : a < b; });
+    for (int i = 0; i < k; ++i) vals[i] = row[ids[i] = order[i]];
+  };
+  constexpr int kRows = 3;
+  for (int trial = 0; trial < 500; ++trial) {
+    std::vector<float> vals(kRows * kFetch), want_v(kRows * K);
+    std::vector<int> ids(kRows * kFetch), want_i(kRows * K);
+    for (int r = 0; r < kRows; ++r) {
+      std::vector<float> row(kToyV);
+      for (float& x : row) x = std::round(normal(rng) * 8.f) / 8.f;  // coarse: many ties
+      if (r != 1) row[kA] = 20.f;                                    // row 1 may list neither, one or both
+      if (r == 2) row[kB] = 19.f;
+      top(row, kFetch, &vals[r * kFetch], &ids[r * kFetch]);
+      row[kA] = row[kB] = -std::numeric_limits<float>::infinity();
+      top(row, K, &want_v[r * K], &want_i[r * K]);
+    }
+    ragon::drop_banned(vals.data(), ids.data(), kRows, kFetch, K, banned);
+    ok &= std::equal(want_v.begin(), want_v.end(), vals.begin()) && std::equal(want_i.begin(), want_i.end(), ids.begin());
+  }
+  // Choices from a whole row, with a grammar's mask and without: never a banned token, and unbanned rows as they were.
+  std::vector<float> row(kToyV, 0.f);
+  row[kA] = 9.f, row[kB] = 8.f, row[7] = 7.f;
+  const std::vector<int32_t> all(kToyWords, -1);
+  ragon::SamplingParams greedy, drawn, penalized;
+  greedy.temperature = penalized.temperature = 0.f;
+  penalized.presence_penalty = 0.5f;
+  ok &= ragon::sample_logits(row, greedy, {}, rng) == kA && ragon::sample_logits(row, greedy, {}, rng, banned) == 7;
+  ok &= ragon::sample_logits(row, penalized, {}, rng, banned) == 7;
+  ok &= ragon::sample_logits_masked(row, greedy, {}, rng, all.data()) == kA;
+  ok &= ragon::sample_logits_masked(row, greedy, {}, rng, all.data(), banned) == 7;
+  for (int i = 0; i < 2000; ++i)
+    for (int t : {ragon::sample_logits(row, drawn, {}, rng, banned),
+                  ragon::sample_logits_masked(row, drawn, {}, rng, all.data(), banned)})
+      ok &= t != kA && t != kB;
+  std::printf("banned tokens are never chosen, the rest as without them %s\n", ok ? "ok" : "FAIL");
+  return ok;
+}
+
 // ignore_eos (serve/stop_ban.hpp) over the toy vocabulary, 61 and 62 standing in for the end-of-sequence token and
 // <|im_end|>: the mask allows every id but those; the sampler and the drafter's chain walk never choose one; a walk
 // whose rows hold neither is the plain walk, so a request whose output would not have stopped is unchanged.
@@ -1109,6 +1161,7 @@ int main() {
   ok &= check_walk_fixed();
   ok &= check_dead_accept();
   ok &= check_masked_tree_greedy();
+  ok &= check_banned();
   ok &= check_stop_ban();
   ok &= check_thinking_budget();
   std::printf(ok ? "all spec tests passed\n" : "SPEC TESTS FAILED\n");

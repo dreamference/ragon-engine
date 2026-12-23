@@ -214,6 +214,7 @@ struct Engine::StepPlan {
   int anchor = 0;
   bool greedy = true, use_lookup = false;
   int E = 0, V = 0, K = 1, row0 = 0;
+  int fetch = 1;  // the entries per row the GPU's top K returns: K and one per banned id, which drop_banned takes out
   LookupProposal lp;
   std::vector<int> rows;                // the anchor, then the drafted (or looked-up) tokens
   std::vector<std::vector<double>> q;   // the draft's distribution over its candidates, per drafted position
@@ -1165,6 +1166,7 @@ void Engine::plan_begin(StepPlan& sp, int B) {
   }
   sp.V = sp.E + 1;
   sp.K = sp.greedy ? 1 : p.top_k;
+  sp.fetch = sp.K + static_cast<int>(s.banned.size());
 }
 
 void Engine::plan_draft(StepPlan& sp, int B, bool graph) {
@@ -1481,7 +1483,7 @@ std::vector<int> Engine::speculate(int anchor, const SamplingParams& p, std::vec
   ss.mark(7, "draft: after sync (dumps)");
   plan_tree(sp, B, tree_nodes_for(1, B), pin_->scores, row_logits != nullptr, pin_->tree[0]);
   ss.mark(8, "draft: plan_tree");
-  const int V = sp.V, K = sp.K;  // rows verified, top K per row
+  const int V = sp.V, K = sp.K, fetch = sp.fetch;  // rows verified, top K per row, and as the GPU returns it
   kv_ensure(*s_, s_->pos, s_->pos + V, stream_);  // P4b: mapped above (kv_step_rows bounds V); a no-op check
   ss.mark(9, "draft: kv_ensure");
   auto t1 = std::chrono::steady_clock::now();
@@ -1493,13 +1495,14 @@ std::vector<int> Engine::speculate(int anchor, const SamplingParams& p, std::vec
   std::copy(sp.rows.begin(), sp.rows.end(), pin_->rows);
   join_commit();  // the previous step's DeltaNet replay, beside this step's draft until here
   if (graph) {
-    gpu::GraphExec& g = sp.masked ? s_->masked_verify_graphs[2 * K + (sp.tree ? 1 : 0)]
-                                   : (sp.tree ? s_->tree_verify_graphs : s_->verify_graphs)[K];
-    run_graph(g, "verify", [&] { verify_launch(V, K, sp.tree, sp.masked); });
+    gpu::GraphExec& g = sp.masked ? s_->masked_verify_graphs[2 * fetch + (sp.tree ? 1 : 0)]
+                                   : (sp.tree ? s_->tree_verify_graphs : s_->verify_graphs)[fetch];
+    run_graph(g, "verify", [&] { verify_launch(V, fetch, sp.tree, sp.masked); });
   } else {
-    verify_launch(V, K, sp.tree, sp.masked);
+    verify_launch(V, fetch, sp.tree, sp.masked);
   }
   check(gpu::stream_sync(stream_), "verify");
+  drop_banned(pin_->topk_vals, pin_->topk_ids, V, fetch, K, s_->banned);
   plan_accept(sp, pin_->topk_vals, pin_->topk_ids);  // 3. accept
   if (sp.tree) plan_gather(sp);
   if (std::FILE* f = dump_file(); f && !sp.use_lookup && !sp.tree) {
@@ -1601,12 +1604,12 @@ void Engine::verify_batch_launch(std::span<StepPlan> plans, int V) {
     if (sp.topk_run == 0) continue;
     const StepPlan& last = plans[i + sp.topk_run - 1];
     const int rows = last.row0 + last.V - sp.row0;
-    const size_t at = sp.topk_at, n = size_t(rows) * sp.K;
+    const size_t at = sp.topk_at, n = size_t(rows) * sp.fetch;
     if (sp.masked) {  // its masks read in place from the page-locked rows (verify_launch says why)
-      kernels::topk_rows_masked(logits_dev_ + size_t(sp.row0) * c.vocab, sp.V, c.vocab, sp.K, sp.mask, mask_words_,
+      kernels::topk_rows_masked(logits_dev_ + size_t(sp.row0) * c.vocab, sp.V, c.vocab, sp.fetch, sp.mask, mask_words_,
                                 topk_scratch_, vals_dev_ + at, ids_out_dev_ + at, stream_);
     } else {
-      kernels::topk_rows(logits_dev_ + size_t(sp.row0) * c.vocab, rows, c.vocab, sp.K, topk_scratch_, vals_dev_ + at,
+      kernels::topk_rows(logits_dev_ + size_t(sp.row0) * c.vocab, rows, c.vocab, sp.fetch, topk_scratch_, vals_dev_ + at,
                          ids_out_dev_ + at, stream_);
     }
     check(gpu::memcpy_async(pin_->topk_vals + at, vals_dev_ + at, n * sizeof(float), gpu::kD2H, stream_),
@@ -1690,6 +1693,7 @@ void Engine::speculate_batch(std::span<SeqStep> seqs) {
       sp.E = 0;
       sp.V = 1;
       sp.K = sp.greedy ? 1 : sp.p->top_k;
+      sp.fetch = sp.K + static_cast<int>(sp.s->banned.size());
       continue;
     }
     plan_begin(sp, B);
@@ -1804,16 +1808,18 @@ void Engine::speculate_batch(std::span<SeqStep> seqs) {
     seqs[i].rows = plans[i].V;
   }
   if (V > kernels::kMaxStreamRows) throw std::runtime_error("speculate_batch: more rows than kMaxStreamRows");
-  // Each sequence's top K at 64 values per row from its first row on; with RAGON_TOPK_BATCH a run of neighbours with
-  // the same K shares one launch, its sequences' values back to back from the run's first row on (the regions still
-  // never overlap: a run of r rows takes r x K <= r x 64). Set here, outside the launch, so a graph replay reads them.
+  // Each sequence's top K at kMaxTopK values per row from its first row on; with RAGON_TOPK_BATCH a run of neighbours
+  // that fetch the same number shares one launch, its sequences' values back to back from the run's first row on (the
+  // regions still never overlap: a run of r rows takes r x fetch <= r x kMaxTopK). Set here, outside the launch, so a
+  // graph replay reads them.
   for (int i = 0; i < n;) {
     int j = i + 1;
     if (topk_batch_)
-      while (j < n && plans[j].K == plans[i].K && !plans[i].masked && !plans[j].masked) ++j;  // a masked one alone
+      while (j < n && plans[j].fetch == plans[i].fetch && !plans[i].masked && !plans[j].masked) ++j;  // a masked one alone
     plans[i].topk_run = j - i;
     for (int k = i; k < j; ++k) {
-      plans[k].topk_at = size_t(plans[i].row0) * 64 + size_t(plans[k].row0 - plans[i].row0) * plans[i].K;
+      plans[k].topk_at = size_t(plans[i].row0) * kernels::kMaxTopK +
+                         size_t(plans[k].row0 - plans[i].row0) * plans[i].fetch;
       if (k > i) plans[k].topk_run = 0;
     }
     if (j - i > 1) ++topk_batch_launches_, topk_batch_seqs_ += j - i;
@@ -1858,7 +1864,7 @@ void Engine::speculate_batch(std::span<SeqStep> seqs) {
   std::unique_ptr<bool, void (*)(bool*)> fused_off(&verify_fused_, [](bool* f) { *f = false; });
   if (graph && !(cascade && !any_tree && !graph_verify)) {
     std::vector<int> ks(n);  // each sequence's top K, and whether it is a tree (a full one: its rows are fixed)
-    for (int i = 0; i < n; ++i) ks[i] = 2 * plans[i].K + (plans[i].tree ? 1 : 0) + (plans[i].masked ? 256 : 0);
+    for (int i = 0; i < n; ++i) ks[i] = 2 * plans[i].fetch + (plans[i].tree ? 1 : 0) + (plans[i].masked ? 256 : 0);
     run_graph(bg->verify[ks], "verify", [&] { verify_batch_launch(plans, V); });
   } else {
     verify_batch_launch(plans, V);
@@ -1876,6 +1882,7 @@ void Engine::speculate_batch(std::span<SeqStep> seqs) {
   for (size_t i = 0; i < plans.size(); ++i) {
     StepPlan& sp = plans[i];
     const size_t at = sp.topk_at;
+    drop_banned(pin_->topk_vals + at, pin_->topk_ids + at, sp.V, sp.fetch, sp.K, sp.s->banned);
     try {
       if (sp.ride) {  // the token step_batch draws for this row (its anchor counted in the history the seed sees)
         const SamplingParams& p = *sp.p;
@@ -1884,7 +1891,7 @@ void Engine::speculate_batch(std::span<SeqStep> seqs) {
         if (p.seed != 0 && p.temperature > 0.f) sp.s->rng.seed(p.seed + sp.s->history.size() + 1);
         sp.accepted = 0;
         if (!own[i].empty()) {  // no penalties here (can_speculate), so the output so far does not matter
-          sp.next = sample_logits(own[i], p, {}, sp.s->rng);
+          sp.next = sample_logits(own[i], p, {}, sp.s->rng, sp.s->banned);
           continue;
         }
         require_finite_topk({vals, size_t(sp.K)}, {ids, size_t(sp.K)}, static_cast<int>(vocab));

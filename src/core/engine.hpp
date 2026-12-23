@@ -385,6 +385,9 @@ class Engine {
   // is accepted into `c`; logprobs still come from the raw logits. A constrained session never joins a speculative
   // batch (can_batch) and never verifies a tree or a lookup chain. Call between steps, never during one.
   void set_constraint(int i, std::shared_ptr<TokenConstraint> c, int arm_token = -1);
+  // Session i's output never holds one of `ids` (at most kMaxBanned; core/sampling.hpp) from now on: every way a token is
+  // chosen skips them, with a constraint or without. Empty lifts the ban. Call between steps, never during one.
+  void set_banned(int i, std::vector<int> ids);
   bool constrained(int i) const { return sessions_.at(i).constraint != nullptr; }
   // Whether session i's next token is drawn under a mask: not before its constraint is armed, while it allows every
   // token, or once it has ended. Without a mask the session can ride in another's draft batch (own_draw).
@@ -961,8 +964,8 @@ class Engine {
     int rows[kernels::kMaxStreamRows];       // the verified rows: the anchor, then the drafted tokens
     int cand[kernels::kMaxStreamRows * 16];
     float scores[kernels::kMaxStreamRows * 16 * 16];
-    float topk_vals[kernels::kMaxStreamRows * 64];
-    int topk_ids[kernels::kMaxStreamRows * 64];
+    float topk_vals[kernels::kMaxStreamRows * kernels::kMaxTopK];
+    int topk_ids[kernels::kMaxStreamRows * kernels::kMaxTopK];
     kernels::TreeDesc tree[kernels::kMaxSeqs];  // a tree verify's description per sequence (BACKLOG 26)
     int gather_rows[kernels::kMaxStreamRows];  // its accepted path's rows
     int lora_slot[kernels::kMaxSeqs];          // the step's sequences' adapter slots (-1: the base), for lora_seq_dev_
@@ -1249,7 +1252,7 @@ class Engine {
     long sh_last_steps = -1, sh_last_acc = 0;
     bool sh_last_sparse = false;
     double sh_acc_ema = -1;
-    std::map<int, gpu::GraphExec> verify_graphs;  // by top-K (1 when greedy)
+    std::map<int, gpu::GraphExec> verify_graphs;  // by the top-K fetched (1 when greedy, more under a ban)
     std::map<int, gpu::GraphExec> tree_verify_graphs;  // a tree verify's, by top-K
     // Structured output: a verify under token masks, by 2 x top-K + 1 for a tree.
     std::map<int, gpu::GraphExec> masked_verify_graphs;
@@ -1258,6 +1261,7 @@ class Engine {
     std::shared_ptr<TokenConstraint> constraint;
     int arm_token = -1;
     bool armed = false;
+    std::vector<int> banned;  // set_banned
     kernels::GatherBuf* gather = nullptr;  // the buffers a tree's accepted path is gathered in (device)
     int ngather = 0;
     std::vector<gpu::GraphExec> commit_graphs;    // by accepted count + 1

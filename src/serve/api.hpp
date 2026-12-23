@@ -82,6 +82,7 @@ struct Request {
   SamplingParams sampling;
   std::vector<std::string> stop;
   bool reasoning = true;            // the prompt ends inside <think> (chat with thinking on)
+  bool thinking_off = false;        // the client turned thinking off (chat): banned_tokens()
   json tools = json::array();
   std::vector<std::string> custom_tools;  // Responses `type: custom` tools, offered as one-parameter functions
   // Responses `type: namespace` function tools (parse_responses_request with `namespaces`): name -> namespace.
@@ -199,6 +200,14 @@ Request parse_request(const json& body, bool chat, bool vision = false, const ch
 // (`web_search`) are not offered: the server has nothing to run them with.
 Request parse_responses_request(const json& body, bool vision = false, bool namespaces = false,
                                 const char* unsupported_backend = nullptr);
+
+// The ids `r`'s output never holds (core/sampling.hpp). With thinking off the prompt ends after an empty think block, yet
+// the model sometimes writes `</think>` after its answer and answers again (18 of 105 short turns), and OutputParser
+// takes a tag outside reasoning for text, so the client would see it. Skipped as tokens, the answer ends or goes on as
+// if the tag were not there; the model can still write about `</think>` with the letters' own tokens. Empty with
+// thinking on, for a completion and for a message continued with thinking on. `think`, `think_end`: the two tags' ids,
+// -1 when the tokenizer has none.
+std::vector<int> banned_tokens(const Request& r, int think, int think_end);
 
 struct ToolCall {
   std::string name;

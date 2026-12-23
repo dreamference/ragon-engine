@@ -290,7 +290,7 @@ struct Job {
 };
 
 struct Specials {
-  int think_end = -1, im_start = -1, im_end = -1, newline = -1, blank_line = -1;
+  int think = -1, think_end = -1, im_start = -1, im_end = -1, newline = -1, blank_line = -1;
 };
 
 class Engine {
@@ -362,27 +362,25 @@ class Engine {
     }
   }
 
-  // mask: structured output's allowed ids (no stop ban then: such requests are refused with one).
-  int pick(const std::vector<int>& out, const SamplingParams& sp, std::mt19937_64& rng, const int32_t* mask = nullptr) {
+  // banned: the ids never chosen. mask: structured output's allowed ids.
+  int pick(const std::vector<int>& out, const SamplingParams& sp, std::mt19937_64& rng, const std::vector<int>& banned,
+           const int32_t* mask = nullptr) {
     const float* lg = m_.logits();
     const int V = m_.vocab();
-    if (mask) return ragon::sample_logits_masked(std::span<const float>(lg, size_t(V)), sp, out, rng, mask);
+    if (mask) return ragon::sample_logits_masked(std::span<const float>(lg, size_t(V)), sp, out, rng, mask, banned);
     if (sp.temperature <= 0.f && sp.presence_penalty == 0.f && sp.repetition_penalty == 1.f) {
       int best = -1;
       float v = -INFINITY;
       for (int i = 0; i < V; ++i) {
         if (!(lg[i] > v)) continue;
-        if (!banned_.empty() && std::find(banned_.begin(), banned_.end(), i) != banned_.end()) continue;
+        if (!banned.empty() && std::find(banned.begin(), banned.end(), i) != banned.end()) continue;
         v = lg[i];
         best = i;
       }
       if (best < 0 || !std::isfinite(v)) throw ragon::NonFiniteLogits();
       return best;
     }
-    if (banned_.empty()) return ragon::sample_logits(std::span<const float>(lg, size_t(V)), sp, out, rng);
-    row_.assign(lg, lg + V);
-    for (int b : banned_) row_[size_t(b)] = -1e30f;  // finite: the sampler refuses non-finite logits
-    return ragon::sample_logits(row_, sp, out, rng);
+    return ragon::sample_logits(std::span<const float>(lg, size_t(V)), sp, out, rng, banned);
   }
 
   void run(Job& j, int& run_slot) {
@@ -526,10 +524,13 @@ class Engine {
     const int arm_token = req.reasoning ? sp_.think_end : -1;
     bool armed = con && arm_token < 0;
     std::vector<int32_t> mask(con ? size_t(con->words()) : 0);
+    // The ids no step of this request may choose: its own (banned_tokens) and RAGON_METAL_IGNORE_EOS's stops.
+    std::vector<int> banned = banned_tokens(req, sp_.think, sp_.think_end);
+    banned.insert(banned.end(), banned_.begin(), banned_.end());
     auto choose = [&] {
-      if (!armed || con->terminated()) return pick(out, req.sampling, rng);
+      if (!armed || con->terminated()) return pick(out, req.sampling, rng, banned);
       con->fill(mask.data());
-      return pick(out, req.sampling, rng, mask.data());
+      return pick(out, req.sampling, rng, banned, mask.data());
     };
     // accept(t, row): one produced token through the matcher, the stop ids, the logprobs (row: the raw logits it was
     // chosen from, read only when the request asks for them), the think accounting, the stop strings and the
@@ -588,13 +589,13 @@ class Engine {
     const SamplingParams& spm = req.sampling;
     bool host_loop = false;
     const bool gpu_greedy = spm.temperature <= 0.f && spm.presence_penalty == 0.f && spm.repetition_penalty == 1.f &&
-                            banned_.size() <= 8 && !con && !req.logprobs && !std::getenv("RAGON_METAL_SERVE_HOST_LOOP");
+                            banned.size() <= 8 && !con && !req.logprobs && !std::getenv("RAGON_METAL_SERVE_HOST_LOOP");
     int t = choose();
     long spec_steps = 0, spec_tokens = 0;  // this request's (the model's counters run over every slot)
     // Speculation as core's can_speculate allows it: no penalties (they need the whole vocabulary), and greedy or
     // a top-k of at most 64 (the accept step builds the target's distribution from each row's top-k logits).
     const bool spec = spec_block_ > 0 && spm.presence_penalty == 0.f && spm.repetition_penalty == 1.f &&
-                      banned_.size() <= 8 && (spm.temperature <= 0.f || (spm.top_k > 0 && spm.top_k <= 64));
+                      banned.size() <= 8 && (spm.temperature <= 0.f || (spm.top_k > 0 && spm.top_k <= 64));
     Model::SpecSampling smp;
     smp.temperature = spm.temperature;
     smp.top_p = spm.top_p;
@@ -627,7 +628,7 @@ class Engine {
         // structured output: the verify rows pick under the matcher's masks (Model::speculate)
         std::vector<uint32_t> lk = Model::lookup(fed_, uint32_t(t));
         if (pos + int(lk.size()) + 1 > max_ctx_) lk.resize(size_t(std::max(0, max_ctx_ - pos - 1)));
-        const int n = m_.speculate(uint32_t(t), pos, spec_block_, banned_, buf, sampled, true, &lk,
+        const int n = m_.speculate(uint32_t(t), pos, spec_block_, banned, buf, sampled, true, &lk,
                                    armed && !con->terminated() ? &con_masks : nullptr);
         if (n < 0) {
           fed_.clear();
@@ -660,7 +661,7 @@ class Engine {
       if (accept(t, m_.logits())) {
         const int base = int(fed_.size());
         const int nsteps = limit - produced;  // step k produces token produced+k+1
-        m_.greedy_begin(uint32_t(t), banned_, nsteps);
+        m_.greedy_begin(uint32_t(t), banned, nsteps);
         int enq = 0;
         auto enqueue = [&] {
           m_.greedy_step(base + enq);
@@ -923,7 +924,6 @@ class Engine {
     std::snprintf(b, sizeof b, " (state copy %.1f ms)", s * 1e3);
     return b;
   }
-  std::vector<float> row_;
   std::mutex mu_;
   std::condition_variable cv_;
   std::deque<std::shared_ptr<Job>> q_;
@@ -1524,6 +1524,7 @@ int main(int argc, char** argv, char** envp) {
     Tokenizer tok(model_dir + "/tokenizer.json", pretokenizer == "production" ? ragon::kProductionPretokenizer : "");
     S.tok = &tok;
     Specials sp;
+    sp.think = tok.token_id("<think>");
     sp.think_end = tok.token_id("</think>");
     sp.im_start = tok.token_id("<|im_start|>");
     sp.im_end = tok.token_id("<|im_end|>");

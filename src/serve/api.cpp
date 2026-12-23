@@ -385,6 +385,7 @@ Request parse_request(const json& sent, bool chat, bool vision, const char* unsu
       throw std::invalid_argument("continue_final_message cannot be combined with response_format");
     r.prompt_text = render_chat(production_messages(body["messages"], opts.continue_final_message), r.tools, opts);
     r.reasoning = !opts.continue_final_message && (!opts.enable_thinking.has_value() || *opts.enable_thinking);
+    r.thinking_off = opts.enable_thinking.has_value() && !*opts.enable_thinking;
   } else {
     if (!body.contains("prompt")) throw std::invalid_argument("prompt is required");
     const json& p = body["prompt"];
@@ -577,6 +578,14 @@ void OutputParser::FenceTracker::end_line() {
   run_char_ = 0;
   run_len_ = 0;
   in_run_ = tail_ = false;
+}
+
+std::vector<int> banned_tokens(const Request& r, int think, int think_end) {
+  std::vector<int> ids;
+  if (r.thinking_off)
+    for (int id : {think, think_end})
+      if (id >= 0) ids.push_back(id);
+  return ids;
 }
 
 void OutputParser::emit_content(Delta& d, const std::string& text) {

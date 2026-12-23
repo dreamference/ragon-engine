@@ -2148,13 +2148,15 @@ int row_topk(const float* lg, int V, int k, const std::vector<int>& banned, cons
   return n;
 }
 
-// The allowed id with the highest logit, ties to the lower id (sample_logits_masked at temperature zero); -1 when
-// the grammar allows none or a logit is not finite.
-int row_masked_argmax(const float* lg, int V, const int32_t* mask) {
+// The allowed id with the highest logit, banned ids left out, ties to the lower id (sample_logits_masked at temperature
+// zero); -1 when the grammar allows none or a logit is not finite.
+int row_masked_argmax(const float* lg, int V, const std::vector<int>& banned, const int32_t* mask) {
   int best = -1;
   for (int i = 0; i < V; ++i) {
     if (!std::isfinite(lg[i])) return -1;
-    if (mask_allows(mask, i) && (best < 0 || lg[i] > lg[best])) best = i;
+    if (mask_allows(mask, i) && (best < 0 || lg[i] > lg[best]) &&
+        std::find(banned.begin(), banned.end(), i) == banned.end())
+      best = i;
   }
   return best;
 }
@@ -2173,7 +2175,6 @@ int Model::speculate(uint32_t anchor, int pos, int B, const std::vector<int>& ba
                      RowMasks* con) {
   if (!has_draft()) fail("speculate: no drafter loaded");
   if (pend_n_) fail("speculate: the last deferred step is not committed");
-  if (con && !banned.empty()) fail("speculate: banned ids with masks");
   using clk = std::chrono::steady_clock;
   const auto t0 = clk::now();
   const bool cost = row_cost_ && !smp;
@@ -2317,9 +2318,10 @@ int Model::speculate(uint32_t anchor, int pos, int B, const std::vector<int>& ba
     if (con) {  // a masked row's pick: the allowed id with the highest logit (-1: none allowed, or a NaN in the row)
       const int V = V_;
       int* pp = argmax;
+      const std::vector<int>* bp = &banned;
       const int32_t* const* mp = mrow;
       dispatch_apply(size_t(T), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t r) {
-        if (mp[r]) pp[r] = row_masked_argmax(lg + r * size_t(V), V, mp[r]);
+        if (mp[r]) pp[r] = row_masked_argmax(lg + r * size_t(V), V, *bp, mp[r]);
       });
     }
     const std::vector<int> path = accept_tree_greedy(tree, argmax, nx);
@@ -2334,9 +2336,10 @@ int Model::speculate(uint32_t anchor, int pos, int B, const std::vector<int>& ba
     int pick[16];
     const int V = V_;
     int* pp = pick;
+    const std::vector<int>* bp = &banned;
     const int32_t* const* mp = mrow;
     dispatch_apply(size_t(B), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t r) {
-      pp[r] = mp[r] ? row_masked_argmax(lg + r * size_t(V), V, mp[r]) : int(vo[r * 3]);
+      pp[r] = mp[r] ? row_masked_argmax(lg + r * size_t(V), V, *bp, mp[r]) : int(vo[r * 3]);
     });
     while (a < E && pick[a] >= 0 && rows[a + 1] == uint32_t(pick[a])) ++a;
     if (pick[a] < 0) return -1;

@@ -43,17 +43,29 @@ class ConstraintError : public std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 
+// Banned ids: tokens a request's output never holds (with thinking off, the two reasoning tags). Every choice skips
+// them, so the best allowed token takes their place and the answer goes on. Only the ids are banned: the model can
+// still spell the same letters from other tokens. Logprobs come from the raw row and never see the ban.
+constexpr size_t kMaxBanned = 2;
+// Takes the banned ids out of a top-K result on the host: each of the `rows` rows holds `fetched` entries (descending),
+// and its first K allowed ones move to row r's place at r * K, in the same arrays. With `fetched` at least K plus the
+// number of banned ids that is the top K of the row without them, so the GPU's kernel and the draw stay the same with
+// and without a ban. A row that runs short (a grammar allowed fewer ids) ends in topk_rows_masked's empty entries. A
+// banned id with a non-finite logit stays, for the finiteness checks to find.
+void drop_banned(float* vals, int* ids, int rows, int fetched, int K, std::span<const int> banned);
+
 // Picks the next token from one row of logits. Presence and repetition penalties apply once to each
 // distinct token of `output`, the tokens the request has generated so far: like production, they never
 // count the prompt (sglang#41124). Then greedy (temperature <= 0, ties to the lower id), or temperature,
 // top-k, top-p and min-p and a draw from `rng`. Throws NonFiniteLogits if any logit is NaN or inf.
+// Never one of the `banned` ids.
 int sample_logits(std::span<const float> logits, const SamplingParams& p, std::span<const int> output,
-                  std::mt19937_64& rng);
+                  std::mt19937_64& rng, std::span<const int> banned = {});
 // The same under a token mask (structured output): bit id%32 of mask[id/32] set means the grammar allows id. The
 // others are skipped while the top k is selected, after the penalties, so the draw is sample_logits' draw over the
 // allowed ids only. Throws ConstraintError when the mask allows no id. Logprobs never see the mask.
 int sample_logits_masked(std::span<const float> logits, const SamplingParams& p, std::span<const int> output,
-                         std::mt19937_64& rng, const int32_t* mask);
+                         std::mt19937_64& rng, const int32_t* mask, std::span<const int> banned = {});
 inline bool mask_allows(const int32_t* mask, int id) { return (uint32_t(mask[id >> 5]) >> (id & 31)) & 1u; }
 
 // sample_logits' draw, from a row's top k values (descending) and their ids, for a temperature above zero and no

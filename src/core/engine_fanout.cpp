@@ -35,9 +35,9 @@ void Engine::alloc_verify_rows() {
   if (topk_scratch_) return;
   const ModelConfig& c = model_->config();
   const int B = kernels::kMaxStreamRows, C = c.lin_conv_channels();
-  topk_scratch_ = alloc<float>(kernels::topk_scratch_floats(B, 64));
-  vals_dev_ = alloc<float>(size_t(B) * 64);
-  ids_out_dev_ = alloc<int>(size_t(B) * 64);
+  topk_scratch_ = alloc<float>(kernels::topk_scratch_floats(B, kernels::kMaxTopK));
+  vals_dev_ = alloc<float>(size_t(B) * kernels::kMaxTopK);
+  ids_out_dev_ = alloc<int>(size_t(B) * kernels::kMaxTopK);
   for (size_t i = 0; i < s_->gdn.size(); ++i) {
     v_pre_.push_back(alloc<float>(size_t(B) * C));
     v_post_.push_back(alloc<float>(size_t(B) * C));
@@ -192,13 +192,13 @@ void Engine::step_batch(std::span<SeqStep> seqs) {
   const size_t vocab = model_->config().vocab;
   std::vector<Seg> segs;
   std::vector<int> ks(n);
-  int kmax = 1;
+  int kmax = 1;  // of the entries the GPU returns per row: a row's K and one per banned id (drop_banned)
   for (int i = 0; i < n; ++i) {
     pin_->rows[i] = seqs[i].anchor;
     segs.push_back({&sessions_[seqs[i].session], i, 1, nullptr});
     // A constrained row (structured output) is drawn on the host from all its logits under its mask.
     ks[i] = constraint_armed(sessions_[seqs[i].session]) || own_draw(seqs[i]) ? 0 : row_top_k(*seqs[i].params);
-    kmax = std::max(kmax, ks[i]);
+    if (ks[i] != 0) kmax = std::max(kmax, ks[i] + static_cast<int>(sessions_[seqs[i].session].banned.size()));
   }
   // Every row of two or more is kept, whatever its sampling does (a row that fails resets its session below), so the
   // pass writes the DeltaNet state itself; one row takes the single-sequence path and its commit.
@@ -238,8 +238,8 @@ void Engine::step_batch(std::span<SeqStep> seqs) {
   for (int i = 0; i < n; ++i) {
     Session& s = sessions_[seqs[i].session];
     const SamplingParams& p = *seqs[i].params;
-    const float* vals = pin_->topk_vals + size_t(i) * kmax;
-    const int* ids = pin_->topk_ids + size_t(i) * kmax;
+    float* vals = pin_->topk_vals + size_t(i) * kmax;
+    int* ids = pin_->topk_ids + size_t(i) * kmax;
     try {
       s.history.push_back(seqs[i].anchor);
       int next;
@@ -248,8 +248,9 @@ void Engine::step_batch(std::span<SeqStep> seqs) {
         const std::vector<float>& l = seqs[i].row_logits ? *seqs[i].row_logits : full[i];
         const size_t output = std::min(s.history.size(), s.prompt_len);
         const std::span<const int> out = std::span<const int>(s.history).subspan(output);
-        next = constraint_armed(s) ? sample_constrained(s, l, p, out) : sample_logits(l, p, out, s.rng);
+        next = constraint_armed(s) ? sample_constrained(s, l, p, out) : sample_logits(l, p, out, s.rng, s.banned);
       } else {
+        drop_banned(vals, ids, 1, kmax, ks[i], s.banned);
         require_finite_topk({vals, size_t(ks[i])}, {ids, size_t(ks[i])}, static_cast<int>(vocab));
         next = ks[i] == 1 && p.temperature <= 0.f ? ids[0]
                                                   : sample_topk({vals, size_t(ks[i])}, {ids, size_t(ks[i])}, p, s.rng);

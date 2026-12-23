@@ -1409,6 +1409,27 @@ int main() {
     EXPECT(h.reasoning && h.prompt_text.find("Reasoning effort is set to xhigh") != std::string::npos);
   }
   {
+    // With thinking switched off the two reasoning tags cannot be chosen, whichever field switched it off.
+    const std::vector<int> both = {7, 8}, none;
+    const auto banned = [](const char* fields, bool chat = true) {
+      const char* input = chat ? R"({"messages":[{"role":"user","content":"hi"}])" : R"({"prompt":"hi")";
+      return banned_tokens(ragon::serve::parse_request(json::parse(std::string(input) + fields + "}"), chat), 7, 8);
+    };
+    EXPECT(banned(R"(,"chat_template_kwargs":{"enable_thinking":false})") == both);
+    EXPECT(banned(R"(,"enable_thinking":false)") == both);
+    EXPECT(banned(R"(,"reasoning_effort":"none")") == both);
+    EXPECT(banned_tokens(ragon::serve::parse_responses_request(
+                             json::parse(R"({"input":"hi","reasoning":{"effort":"none"}})")), 7, 8) == both);
+    EXPECT(banned("") == none);
+    EXPECT(banned(R"(,"enable_thinking":true)") == none);
+    EXPECT(banned(R"(,"reasoning_effort":"high")") == none);
+    EXPECT(banned("", false) == none);  // raw text: the caller's own format
+    // A vocabulary without the tags has nothing to ban.
+    EXPECT(banned_tokens(ragon::serve::parse_request(
+                             json::parse(R"({"messages":[{"role":"user","content":"hi"}],"enable_thinking":false})"), true),
+                         -1, -1) == none);
+  }
+  {
     // reports/api-compat-checklist.md gap 2: an image part is rendered as the placeholder `[image]` (no
     // vision encoder yet) instead of a 400, which ends the turn in Codex; the text parts stay as they are.
     // On chat completions (Cline's `image_url` part) ...

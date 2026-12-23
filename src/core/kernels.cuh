@@ -487,7 +487,10 @@ constexpr int kMkTimesPerBlock = 10;  // RAGON_MK_TIMES: globaltimer stamps per 
 // beside its first bytes. Writes nothing; the GEMM computes the same bits.
 void l2_prefetch_weights(const uint8_t* w, bool fp4, bool coded, int N, int K, size_t bytes, gpu::Stream s);
 
-// Top-K (K <= 64) of each row of x [rows][V]: values descending, ties to the lower index (so entry 0 is
+// The most entries a top-K returns per row: a request's top_k of at most 64 and one more per banned id (kMaxBanned,
+// core/sampling.hpp), so the 64 best allowed ids are among them.
+constexpr int kMaxTopK = 66;
+// Top-K (K <= kMaxTopK) of each row of x [rows][V]: values descending, ties to the lower index (so entry 0 is
 // what std::max_element returns). `scratch` needs topk_scratch_floats(rows, K) floats.
 size_t topk_scratch_floats(int rows, int K);
 void topk_rows(const float* x, int rows, int V, int K, float* scratch, float* vals, int* ids, gpu::Stream s);
