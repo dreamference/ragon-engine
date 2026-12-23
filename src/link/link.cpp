@@ -88,7 +88,8 @@ bool read_all(SSL* ssl, uint8_t* p, size_t n) {
 }
 
 // The peer's HELLO, read event by event: a parsed JSON object allocates in its noexcept destructor, so one failed
-// allocation there would end the process instead of the handshake. Members it does not know are ignored.
+// allocation there would end the process instead of the handshake. Members it does not know are ignored; of a member
+// that comes twice the last value counts, so one of the wrong type is refused also after a right one.
 struct HelloReader : nlohmann::json_sax<nlohmann::json> {
   Identity peer;
   uint64_t row_bytes = 0, stage = 0, stages = 0, window = 0, fragment = 0, message = 0;
@@ -114,7 +115,9 @@ struct HelloReader : nlohmann::json_sax<nlohmann::json> {
   bool key(string_t& k) override {
     static constexpr const char* names[] = {"build", "manifest", "row_bytes", "stage",
                                             "stages", "window", "fragment_bytes", "max_message"};
-    if (depth_ == 1) for (member_ = 0; member_ < 8 && k != names[member_]; ++member_) {}
+    if (depth_ != 1) return true;
+    for (member_ = 0; member_ < 8 && k != names[member_]; ++member_) {}
+    seen_ &= ~(1u << member_);  // until its value turns out to be of the right type
     return true;
   }
   bool start_object(std::size_t) override { return ++depth_, true; }
@@ -557,9 +560,10 @@ bool Link::hello_exchange(Conn& c, bool dialer, std::string* why) {
   auto mine = [&]() {
     const auto text = [](const std::string& s) { return nlohmann::json(s).dump(); };
     const auto field = [](const char* name, uint64_t v) { return std::string(",\"") + name + "\":" + std::to_string(v); };
-    return "{\"build\":" + text(cfg_.me.build) + ",\"manifest\":" + text(cfg_.me.manifest) +
+    // The members in name order, as every released stage writes them.
+    return "{\"build\":" + text(cfg_.me.build) + field("fragment_bytes", cfg_.fragment_bytes) +
+           ",\"manifest\":" + text(cfg_.me.manifest) + field("max_message", cfg_.max_message) +
            field("row_bytes", cfg_.me.row_bytes) + field("stage", cfg_.me.stage) + field("stages", cfg_.me.stages) +
-           field("fragment_bytes", cfg_.fragment_bytes) + field("max_message", cfg_.max_message) +
            field("window", cfg_.window) + "}";
   };
   auto parse = [&](const std::string& text, std::string* err) -> bool {
