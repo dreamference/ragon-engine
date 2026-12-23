@@ -1429,7 +1429,7 @@ int main() {
     using ragon::serve::StrayThinkEnd;
     const json bash = json::parse(R"([{"type":"function","function":{"name":"bash","parameters":{"type":"object",
         "properties":{"command":{"type":"string"}}}}}])");
-    const auto delivered = [&](const std::vector<std::string>& tokens, bool guard, bool stream_calls) {
+    const auto delivered = [&](const std::vector<std::string>& tokens, bool guard, bool stream_calls, int room = 1 << 20) {
       StrayThinkEnd stray(guard ? 1 : -1);
       OutputParser parser(false, bash, stream_calls);
       json out = {{"content", ""}, {"calls", json::array()}, {"ended", false}};
@@ -1443,11 +1443,13 @@ int main() {
         }
       };
       for (const std::string& t : tokens) {
-        const auto is = stray.token(t == "@" ? 1 : 0);
-        if (is == StrayThinkEnd::Is::End) out["ended"] = true;
-        if (is == StrayThinkEnd::Is::End) break;
-        if (is == StrayThinkEnd::Is::Text) add(parser.push(stray.text(t == "@" ? "</think>" : t)));
+        for (const auto& next : stray.push({t == "@" ? 1 : 0, t == "@" ? "</think>" : t, {}}, room)) {
+          add(parser.push(next.text));
+          --room;
+        }
+        if (stray.ended()) break;
       }
+      out["ended"] = stray.held() > 0;  // at the end of the turn too
       add(parser.finish());
       return out;
     };
@@ -1493,21 +1495,32 @@ int main() {
       return true;
     };
     EXPECT(plain("4558\n@\n\n4558", "4558\n|END"));
-    EXPECT(plain("4558\n \t\f\r@", "4558\n \t\f\r|END"));
     EXPECT(plain("a@b\n@", "a</think>b\n|END"));  // in the middle of a line
+    for (const std::string blank : {" ", "   ", "\r", "\f"})  // an indented tag, or one after any other character
+      EXPECT(plain("4558\n" + blank + "@\n@", "4558\n" + blank + "</think>\n|END"));
     EXPECT(delivered({"4558\n", "</think>", "\n"}, true, false)["content"] == "4558\n</think>\n");  // spelled out
     EXPECT(delivered({"4558\n", "", "@", "\n", "@"}, true, false)["content"] == "4558\n</think>\n");  // "": half a character
-    // Before any visible text: the first is dropped with the newlines after it, a second ends the answer.
-    EXPECT(plain("@\n\n4558\n@", "4558\n|END"));
-    EXPECT(plain("\n@\n@", "\n|END"));
-    EXPECT(plain("\f\n@\n2436\n@", "\f\n2436\n|END"));
-    // Code: in a fence the tag is text, after it the rule holds again.
-    EXPECT(plain("Use `a` or ``b ` c``.\n```d```\n@", "Use `a` or ``b ` c``.\n```d```\n|END"));
-    EXPECT(plain("```py\nx = '`'\n@\n``\n```\nDone.\n@", "```py\nx = '`'\n</think>\n``\n```\nDone.\n|END"));
-    EXPECT(plain("  ~~~ py\n```\n@\n  ~~~~ \n@", "  ~~~ py\n```\n</think>\n  ~~~~ \n|END"));
-    // A line that leaves open what is code: every later tag is text.
-    for (const std::string line : {"a ` b", "``a ` b", "`a `` b", "\\` `a", "- ```", "> ~~~", "~~~ `", "```a```\n```", "````\n ````", "```\n```py", "```\n```py\n```", "```\n```\n``"})
-      EXPECT(plain(line + "\n@\n\nb\n@", line + "\n</think>\n\nb\n</think>"));
+    // Before any visible text a tag is text; the next one at a line's start after some ends the answer.
+    EXPECT(plain("@\n\n4558\n@", "</think>\n\n4558\n|END"));
+    EXPECT(plain("@4558\n@", "</think>4558\n|END"));
+    EXPECT(plain("\n  @\n@\n2436\n@", "\n  </think>\n</think>\n2436\n|END"));
+    EXPECT(plain("\r\f\v\n@\n@", "\r\f\v\n</think>\n</think>"));
+    // Prose that is close to code: the rule still holds.
+    for (const std::string line : {"   three spaces", "a\tb", "a    b", "~~ about ~~", "~ ~ ~", "~~\n~", "a\n  \n ", "<tool", "<function", "\"a\" 'b' \\ * # > -"})
+      EXPECT(plain(line + "\n@\nb", line + "\n|END"));
+    // From the first sign of code on every tag is text: fences, spans, indented code, closed or not.
+    for (const std::string code : {"`", "a `b` c", "\\`", "```\nx\n```\nDone.", "~~~", "a ~~~ b", "~~~~\nx\n~~~~", "    x", "  \n    x", "\tx", "   \tx", "\t", "    "}) {
+      EXPECT(plain(code + "\n@\n\nb\n@", code + "\n</think>\n\nb\n</think>"));
+      EXPECT(plain("@\nSo:\n" + code + "\n@", "</think>\nSo:\n" + code + "\n</think>"));
+    }
+    // Code that Markdown shows and a reader of single lines does not see: a fence in a list, a code span after a link
+    // title with a backtick, code by four spaces, code by a tab, a tab in a fence.
+    const std::string item = " item\n  ```\n  ";
+    EXPECT(plain("- First" + item + "example\n- Second" + item + "@\n  ```\nDone.", "- First" + item + "example\n- Second" + item + "</think>\n  ```\nDone."));
+    EXPECT(plain("[manual](doc \"type a ` here\") then `prefix\n@\nsuffix` stays.", "[manual](doc \"type a ` here\") then `prefix\n</think>\nsuffix` stays."));
+    EXPECT(plain("Example:\n\n    @\n    more\n\nDone.\n@", "Example:\n\n    </think>\n    more\n\nDone.\n</think>"));
+    EXPECT(plain("Example:\n\n\t@\n\tmore\n\nDone.\n@", "Example:\n\n\t</think>\n\tmore\n\nDone.\n</think>"));
+    EXPECT(plain(" ```text\n\t```\n@\n ```\nDone.", " ```text\n\t```\n</think>\n ```\nDone."));
 
     // From the first tool marker on the guard does nothing, whatever the marker turns out to be.
     const std::string open = "<tool_call>\n<function=bash>\n<parameter=command>\n";
@@ -1518,6 +1531,7 @@ int main() {
              open + "grep '\n@' ```\n" + close + "\n@\nb\n@", quoted, quoted + "\n@\n2436", placeholder, "Write " + placeholder,
              "<function=function_name>\n2436\n@\n2436", "It writes <tool_call> first.\n4558\n@", "<tool_call>\n@\n@",
              "<tool_call>\n<parameter=bash>\n@", open + "x\n@", open + "echo '</function>\n</tool_call>\n@",
+             "@```\n" + open + "x" + close, "@\n```\n" + open + "x" + close, "@\n\n" + open + "x" + close + "\n@",
              "Now:\n" + open + "a" + close + "\n@\n" + open + "b" + close, "```\n" + open + "x\n```\nSo.\n@"})
       EXPECT(untouched(text));
     const auto whole = [&](const std::string& text, bool stream_calls) { return delivered(ways(text)[0], true, stream_calls); };
@@ -1526,12 +1540,43 @@ int main() {
     for (const bool stream_calls : {false, true}) {
       const json got = whole(placeholder, stream_calls);
       EXPECT(got["calls"].empty() && got["content"] == placeholder.substr(0, placeholder.find('@')) + "</think>\n2436");
-      // A tag dropped before the call is gone already.
-      const json after = whole("@\n\n" + open + "x" + close, stream_calls);
-      EXPECT(after["calls"].size() == 1 && after["content"] == "");
+    }
+    // A tag right before a fence: the fence does not open its line, so the block after it is a call.
+    const std::string f = "<tool_call>\n<function=f>\n</function>\n</tool_call>";
+    for (const auto& way : ways("@```\n" + f))
+      for (const bool stream_calls : {false, true}) {
+        const json got = delivered(way, true, stream_calls);
+        EXPECT(got["calls"] == json::parse(R"([["f","{}"]])") && got == delivered(way, false, stream_calls));
+      }
+    // A tag that would end the answer waits for what follows its whitespace. A call: all of it is delivered, and the
+    // guard is off from there on. Anything else, or nothing more: the answer ends at the tag.
+    const std::string call = open + "x" + close;
+    for (const std::string& text : std::vector<std::string>{
+             "2436\n@\n\n" + call, "2436\n@" + call + "\n@\n2436\n@", "2436\n@ \r\f\v\t\n    " + call + "@",
+             "2436\n@\n" + f, "2436\n@\n<function=f>\n@", "2436\n@<tool_call> is text.\n@"})
+      EXPECT(untouched(text));
+    EXPECT(whole("2436\n@\n\n" + call, true)["calls"] == json::parse(R"([["bash","{\"command\":\"x\"}"]])"));
+    for (const std::string& after : std::vector<std::string>{
+             "", "\n\n", " ", "\n<", "\n<tool_cal", "<function", "\n<b>", "\n@", "\n@\n" + call, "`" + call,
+             "\n2436\n" + call, "\u00e9" + call})
+      EXPECT(plain("2436\n@" + after, "2436\n|END"));
+    // Half a character after the tag is no call; `room` counts the tokens that may still be sent, the tag included.
+    EXPECT(delivered({"2436\n", "@", "", "\u00e9", call}, true, false) == delivered({"2436\n", "@", "2"}, true, false));
+    for (const int limit : {2, 3, 4})
+      EXPECT(delivered({"2436\n", "@", "\n", "<tool", "_call>"}, true, false, limit)["ended"]);
+    EXPECT(!delivered({"2436\n", "@", "\n", "<tool", "_call>"}, true, false, 5)["ended"]);
+    {
+      StrayThinkEnd stray(1);
+      stray.push({0, "2436\n", {}}, 9);
+      EXPECT(stray.push({1, "</think>", {{7, -0.5f}}}, 8).empty() && stray.held() == 1 && !stray.ended());
+      const auto sent = stray.push({3, "<tool_call>", {{8, -1.5f}}}, 8);
+      EXPECT(sent.size() == 2 && sent[0].id == 1 && sent[0].top.at(0).token == 7 && sent[1].id == 3 && sent[1].top.at(0).token == 8);
+      EXPECT(stray.held() == 0 && !stray.ended());
     }
     // A tokenizer without the tag has nothing to end the answer with.
-    EXPECT(StrayThinkEnd(-1).token(-1) == StrayThinkEnd::Is::Text);
+    StrayThinkEnd none(-1);
+    none.push({0, "4558\n", {}}, 9);
+    EXPECT(none.push({-1, "x", {}}, 8).size() == 1);
   }
   {
     // reports/api-compat-checklist.md gap 2: an image part is rendered as the placeholder `[image]` (no

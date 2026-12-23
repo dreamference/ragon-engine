@@ -12,6 +12,7 @@ The drafter proposes from a table of two guesses per symbol, whatever the prompt
 is right.
 """
 
+import itertools
 import json
 import math
 import random
@@ -173,20 +174,29 @@ def write_blank(directory: Path, max_context: int, vocab: int, eos: int) -> None
     t.write(directory, holes={"model.embed_tokens.weight": [vocab, HIDDEN], "lm_head.weight": [vocab, HIDDEN]})
 
 
-def write_target(directory: Path, max_context: int, twins: str = "", trap: str = "", tag: tuple = ()) -> None:
+def word_ids(words: dict) -> dict:
+    """The ids of write_target's `words`, by symbol: they follow STOP_LINE's."""
+    ids = itertools.count(LINE + 1)
+    return {symbol: EOS if text is None else next(ids) for symbol, text in words.items()}
+
+
+def write_target(directory: Path, max_context: int, twins: str = "", trap: str = "", tag: tuple = (), then: str = "A",
+                 words: dict | None = None) -> None:
     """`twins`: for each symbol another character with the same weights, so the two always score the same. `trap`: the
     symbol after which one token that is never written, "!", scores minus infinity. `tag`: the
-    tokens that "</think>" follows. The walk then goes on as from A, and an answer's end is a token of its own that
-    ends the line, STOP_LINE, in place of the end of the turn."""
+    tokens that "</think>" follows. The walk then goes on as from `then`, and an answer's end is a token of its own that
+    ends the line, STOP_LINE, in place of the end of the turn. `words`: for a symbol the text of the token that is
+    written for it, or None for the end of the turn."""
+    ids = word_ids(words or {})
     directory.mkdir(parents=True, exist_ok=True)
-    write_tokenizer(directory, (STOP_LINE,) if tag else ())
+    write_tokenizer(directory, (STOP_LINE, *filter(None, (words or {}).values())) if tag else ())
     write_config(directory, max_context, VOCAB, EOS, ["linear_attention", "full_attention"])
     t = Tensors()
-    answers = [ord(symbol) for symbol in SYMBOLS] + [LINE if tag else EOS]
+    answers = [ids.get(symbol, ord(symbol)) for symbol in SYMBOLS] + [LINE if tag else EOS]
 
     pairs = [(ord(twin), i) for i, twin in enumerate(twins)]
     embedding = {}
-    for token, i in [*((token, i) for i, token in enumerate(answers[:-1])), *pairs, (ord("\n"), 0), *([(THINK_END, 0)] if tag else [])]:  # "\n" stands for A
+    for token, i in [*((token, i) for i, token in enumerate(answers[:-1])), *pairs, (ord("\n"), 0), *([(THINK_END, SYMBOLS.index(then))] if tag else [])]:  # "\n" stands for A
         embedding[token * HIDDEN + QUERY + i] = embedding[token * HIDDEN + WRITTEN] = 1.0
     for i in range(len(RECORDS)):
         key, value = divmod(i, len(answers))
@@ -238,9 +248,12 @@ def write_target(directory: Path, max_context: int, twins: str = "", trap: str =
     t.write(directory)
 
 
-def write_drafter(directory: Path, twins: str = "", tag: str = "") -> None:
+def write_drafter(directory: Path, twins: str = "", tag: str = "", then: str = "A",
+                  words: dict | None = None) -> None:
     """One layer of zeros: what it proposes is the two guesses in the selector's codebooks. `twins`: see write_target.
-    `tag`: a symbol after which it proposes the end of the line, then "</think>", then the walk from A again."""
+    `tag`: a symbol after which it proposes the end of the line, then "</think>", then the walk from `then`.
+    `words`: see write_target."""
+    ids = {symbol: ord(symbol) for symbol in SYMBOLS} | word_ids(words or {})
     directory.mkdir(parents=True, exist_ok=True)
     head_dim, heads, rank, groups = 128, 4, 256, HIDDEN // 16
     (directory / "config.json").write_text(json.dumps({
@@ -271,13 +284,13 @@ def write_drafter(directory: Path, twins: str = "", tag: str = "") -> None:
     # A candidate's score after a symbol: its column for that symbol, times the flag (about 8 after the norm).
     before, after = {ord("\n") * rank: 1.0}, {}
     for i, symbol in enumerate(SYMBOLS):
-        before[ord(symbol) * rank + i] = 1.0
+        before[ids[symbol] * rank + i] = 1.0
         for guess, score in zip(guesses(symbol), (1.0, 0.9)):
-            after[ord(guess) * rank + i] = score
+            after[ids[guess] * rank + i] = score
     if tag:
         after[LINE * rank + SYMBOLS.index(tag)] = 1.1
         before[LINE * rank + 16] = after[THINK_END * rank + 16] = 2.0
-        before[THINK_END * rank] = 1.0
+        before[THINK_END * rank + SYMBOLS.index(then)] = 1.0
     before.update({ord(twin) * rank + i: 1.0 for i, twin in enumerate(twins)})
     t.bf16("candidate_selector.hidden_projection.weight", [rank, HIDDEN],
            {row * HIDDEN + FLAG: 1.0 for row in range(rank)})

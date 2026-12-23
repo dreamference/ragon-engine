@@ -1397,7 +1397,8 @@ class Scheduler {
       const Job& j = o->job;
       const int prompt = static_cast<int>(j.prompt.size()), ctx_left = eng.max_context() - prompt;
       const int limit = !o->prefilling ? o->limit : j.req.max_tokens > 0 ? std::min(j.req.max_tokens, ctx_left) : ctx_left;
-      const int end = prompt + o->produced + kv_reserve_tokens(limit, o->produced, eng.draft_block());
+      const int decoded = o->produced + (o->stray ? o->stray->held() : 0);
+      const int end = prompt + decoded + kv_reserve_tokens(limit, decoded, eng.draft_block());
       pages += eng.kv_grow_need(j.session, std::min(end, eng.max_context()));
     }
     return pages;
@@ -1768,57 +1769,68 @@ class Scheduler {
         r.finish = "cancelled";
         return true;
       }
-      const StrayThinkEnd::Is tag = r.stray ? r.stray->token(t) : StrayThinkEnd::Is::Text;
-      if (t == eos || t == ctx_.im_end || tag == StrayThinkEnd::Is::End) {
+      bool stop = t == eos || t == ctx_.im_end;
+      if (!stop) {
+        AnswerToken token{t, r.dec->push(t), {}};
+        if (job.req.logprobs) {
+          const float* row = r.rows.empty() ? r.logits.data() : r.rows.data() + j * vocab;
+          token.top = top_logprobs(std::span<const float>(row, vocab), t, job.req.top_logprobs);
+        }
+        if (!r.stray) {
+          if (send(r, token)) return true;
+          continue;
+        }
+        for (const AnswerToken& next : r.stray->push(std::move(token), r.limit - r.produced))
+          if (send(r, next)) return true;
+        stop = r.stray->ended();
+      }
+      if (stop) {
         r.finish = "stop";
         r.ended_by_eos = true;
         return true;
       }
-      ++r.produced;
-      if (job.req.logprobs) {
-        const float* row = r.rows.empty() ? r.logits.data() : r.rows.data() + j * vocab;
-        job.sink.logprobs(top_logprobs(std::span<const float>(row, vocab), t, job.req.top_logprobs));
-      }
-      if (tag == StrayThinkEnd::Is::Dropped) {
-        if (r.produced >= r.limit) return true;
-        continue;
-      }
-      if (r.in_think) {
-        ++r.reasoning;
-        if (t == ctx_.think_end) {
-          r.in_think = false;
-          r.newlines_after_think = 2;
-        }
-      } else if (r.newlines_after_think > 0) {
-        if (t == ctx_.blank_line && r.newlines_after_think == 2) {
-          ++r.reasoning;
-          r.newlines_after_think = 0;
-        } else if (t == ctx_.newline) {
-          ++r.reasoning;
-          --r.newlines_after_think;
-        } else {
-          r.newlines_after_think = 0;
-        }
-      }
-      std::string text = r.dec->push(t);
-      if (r.stray) text = r.stray->text(std::move(text));
-      const std::string ready = r.stops->push(text);
-      if (!ready.empty()) job.sink.text(ready);
-      if (r.stops->stopped()) {
-        r.finish = "stop";
-        return true;
-      }
-      // The repetition stop rule (API §9): on the produced tokens, reasoning included; the token that completes the
-      // loop has been sent, nothing after it is.
-      if (r.repeat && r.repeat->push(t)) {
-        r.finish = "repetition";
-        std::lock_guard<std::mutex> m(ctx_.metrics.mu);
-        ctx_.metrics.repetition_stops += 1;
-        return true;
-      }
-      if (r.produced >= r.limit) return true;
     }
     return false;
+  }
+
+  // One token of the answer to the client. Returns true when it is the last one.
+  bool send(Running& r, const AnswerToken& token) {
+    Job& job = r.job;
+    const int t = token.id;
+    ++r.produced;
+    if (job.req.logprobs) job.sink.logprobs(token.top);
+    if (r.in_think) {
+      ++r.reasoning;
+      if (t == ctx_.think_end) {
+        r.in_think = false;
+        r.newlines_after_think = 2;
+      }
+    } else if (r.newlines_after_think > 0) {
+      if (t == ctx_.blank_line && r.newlines_after_think == 2) {
+        ++r.reasoning;
+        r.newlines_after_think = 0;
+      } else if (t == ctx_.newline) {
+        ++r.reasoning;
+        --r.newlines_after_think;
+      } else {
+        r.newlines_after_think = 0;
+      }
+    }
+    const std::string ready = r.stops->push(token.text);
+    if (!ready.empty()) job.sink.text(ready);
+    if (r.stops->stopped()) {
+      r.finish = "stop";
+      return true;
+    }
+    // The repetition stop rule (API §9): on the produced tokens, reasoning included; the token that completes the
+    // loop has been sent, nothing after it is.
+    if (r.repeat && r.repeat->push(t)) {
+      r.finish = "repetition";
+      std::lock_guard<std::mutex> m(ctx_.metrics.mu);
+      ctx_.metrics.repetition_stops += 1;
+      return true;
+    }
+    return r.produced >= r.limit;
   }
 
   // The request's end: what the decoder and the stop scanner still hold, the counters, the log line, done.
@@ -1826,7 +1838,8 @@ class Scheduler {
     Engine& eng = *ctx_.engine;
     Job& job = r.job;
     if (!r.stops->stopped()) {
-      std::string rest = r.stops->push(r.dec->flush());
+      const std::string tail = r.dec->flush();  // a held token's, when the answer ended at a stray tag
+      std::string rest = r.stops->push(r.stray && r.stray->held() ? "" : tail);
       if (!r.stops->stopped()) rest += r.stops->finish();
       if (!rest.empty()) job.sink.text(rest);
     }

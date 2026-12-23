@@ -3,7 +3,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
 #define PACKED_HD __host__ __device__
@@ -13,15 +12,16 @@
 
 namespace ragon::advisor::packed {
 using Bf = uint16_t;
+// The builtin, because HIP has no memcpy for device code.
 PACKED_HD inline float real(Bf b) {
   uint32_t bits = uint32_t(b) << 16;
   float f;
-  memcpy(&f, &bits, sizeof f);
+  __builtin_memcpy(&f, &bits, sizeof f);
   return f;
 }
 PACKED_HD inline Bf bf(float f) {
   uint32_t bits;
-  memcpy(&bits, &f, sizeof bits);
+  __builtin_memcpy(&bits, &f, sizeof bits);
   return Bf((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
 }
 PACKED_HD inline float rounded(float x) { return real(bf(x)); }
@@ -97,6 +97,16 @@ struct CopyRow {
   Bf* dst;
   PACKED_HD void operator()(int i) const { dst[i] = src[i]; }
 };
+struct CopyBytes {
+  const uint8_t* src;
+  uint8_t* dst;
+  PACKED_HD void operator()(int i) const { dst[i] = src[i]; }
+};
+struct Fill {
+  int* out;
+  int value;
+  PACKED_HD void operator()(int i) const { out[i] = value; }
+};
 struct Lookup {
   Matrix w;
   int row;
@@ -108,37 +118,46 @@ struct Lookup {
   }
 };
 
+// One work item per row. The row's arithmetic is the same in a prompt chunk and in a decode step.
+// The sum is F64: 16,384 squares added one by one in F32 end up to 6e-6 off, enough to move BF16 roundings.
 struct Norm {
   const Bf* input;
   const Bf* weight;
   Bf* out;
   int size;
   float* inverse;
-  PACKED_HD void operator()(int) const {
-    float sum = 0;
-    for (int d = 0; d < size; ++d) sum += real(input[d]) * real(input[d]);
-    *inverse = 1.f / sqrtf(sum / size + 1e-5f);
+  PACKED_HD void operator()(int m) const {
+    const Bf* row = input + size_t(m) * size;
+    double sum = 0;
+    for (int d = 0; d < size; ++d) sum += real(row[d]) * real(row[d]);
+    const float inv = 1.f / sqrtf(float(sum / size) + 1e-5f);
+    if (inverse) inverse[m] = inv;
     if (out)
-      for (int d = 0; d < size; ++d) out[d] = bf(rounded(real(input[d]) * (*inverse)) * real(weight[d]));
+      for (int d = 0; d < size; ++d) out[size_t(m) * size + d] = bf(rounded(real(row[d]) * inv) * real(weight[d]));
   }
 };
 
+// F64 for the same reason as Norm: these 24 sums set the weights of whole streams.
 struct HcProject {
   Matrix fn;
   const Bf* x;
   const float* inverse;
   float* f;
-  PACKED_HD void operator()(int j) const {
-    float sum = 0;
-    for (int i = 0; i < fn.columns; ++i) sum += (real(x[i]) * (*inverse)) * fn.unit(j, i);
-    f[j] = sum * fn.scale_at(j);
+  PACKED_HD void operator()(int index) const {
+    const int m = index / 24, j = index % 24;
+    const Bf* row = x + size_t(m) * fn.columns;
+    double sum = 0;
+    for (int i = 0; i < fn.columns; ++i) sum += (real(row[i]) * inverse[m]) * fn.unit(j, i);
+    f[index] = float(sum) * fn.scale_at(j);
   }
 };
 struct HcMix {
-  const float *f, *scale, *base;
-  float *pre, *post, *comb;
-  PACKED_HD void operator()(int) const {
+  const float *gates, *scale, *base;
+  float *pres, *posts, *combs;
+  PACKED_HD void operator()(int m) const {
     constexpr float eps = 1e-6f;
+    const float* f = gates + 24 * m;
+    float *pre = pres + 4 * m, *post = posts + 4 * m, *comb = combs + 16 * m;
     for (int i = 0; i < 4; ++i) {
       pre[i] = sigmoid(f[i] * scale[0] + base[i]) + eps;
       post[i] = 2 * sigmoid(f[4 + i] * scale[1] + base[4 + i]);
@@ -164,10 +183,12 @@ struct Collapse {
   const float* pre;
   Bf* out;
   int width;
-  PACKED_HD void operator()(int d) const {
+  PACKED_HD void operator()(int index) const {
+    const int m = index / width, d = index % width;
+    const Bf* row = x + size_t(m) * 4 * width;
     float v = 0;
-    for (int i = 0; i < 4; ++i) v += pre[i] * real(x[i * width + d]);
-    out[d] = bf(v);
+    for (int i = 0; i < 4; ++i) v += pre[4 * m + i] * real(row[i * width + d]);
+    out[index] = bf(v);
   }
 };
 struct HcPost {
@@ -175,13 +196,15 @@ struct HcPost {
   const Bf* y;
   const float *post, *comb;
   int width;
-  PACKED_HD void operator()(int d) const {
+  PACKED_HD void operator()(int index) const {
+    const int m = index / width, d = index % width;
+    Bf* row = x + size_t(m) * 4 * width;
     float r[4];
-    for (int i = 0; i < 4; ++i) r[i] = real(x[i * width + d]);
+    for (int i = 0; i < 4; ++i) r[i] = real(row[i * width + d]);
     for (int j = 0; j < 4; ++j) {
       float v = 0;
-      for (int i = 0; i < 4; ++i) v += r[i] * rounded(comb[4 * i + j]);
-      x[j * width + d] = bf(rounded(rounded(post[j]) * real(y[d])) + rounded(v));
+      for (int i = 0; i < 4; ++i) v += r[i] * rounded(comb[16 * m + 4 * i + j]);
+      row[j * width + d] = bf(rounded(rounded(post[4 * m + j]) * real(y[index])) + rounded(v));
     }
   }
 };
@@ -190,15 +213,18 @@ struct Conv {
   Bf* x;
   float* history;
   const float* weights;
-  int channels;
+  int channels, rows;
   PACKED_HD void operator()(int c) const {
-    const float v = real(x[c]);
-    float sum = 0;
-    for (int i = 0; i < 3; ++i) sum += history[i * channels + c] * weights[c * 4 + i];
-    sum += v * weights[c * 4 + 3];
-    for (int i = 0; i < 2; ++i) history[i * channels + c] = history[(i + 1) * channels + c];
-    history[2 * channels + c] = v;
-    x[c] = bf(sum * sigmoid(sum));
+    for (int t = 0; t < rows; ++t) {
+      Bf& at = x[size_t(t) * channels + c];
+      const float v = real(at);
+      float sum = 0;
+      for (int i = 0; i < 3; ++i) sum += history[i * channels + c] * weights[c * 4 + i];
+      sum += v * weights[c * 4 + 3];
+      for (int i = 0; i < 2; ++i) history[i * channels + c] = history[(i + 1) * channels + c];
+      history[2 * channels + c] = v;
+      at = bf(sum * sigmoid(sum));
+    }
   }
 };
 struct KdaNorm {
@@ -215,13 +241,23 @@ struct KdaNorm {
     kn[h] = 1.f / sqrtf(b + 1e-6f);
   }
 };
+// One work item per state column. It walks the chunk's tokens in order, so the state is always one token behind.
 struct KdaUpdate {
   const Bf *q, *k, *v, *f, *b;
   const float *dt, *alog, *qn, *kn;
   float* state;
   Bf* output;
-  int dim;
+  int dim, heads, rows;
   PACKED_HD void operator()(int c) const {
+    const size_t channels = size_t(heads) * dim;
+    for (int t = 0; t < rows; ++t) {
+      const size_t at = t * channels;
+      KdaUpdate{q + at, k + at, v + at, f + at, b + size_t(t) * heads, dt, alog, qn + size_t(t) * heads,
+                kn + size_t(t) * heads, state, output + at, dim, heads, 1}
+          .step(c);
+    }
+  }
+  PACKED_HD void step(int c) const {
     int h = c / dim;
     float kv = 0;
     float* column = state + size_t(h) * dim * dim + c % dim;
@@ -242,7 +278,7 @@ struct KdaUpdate {
 };
 struct KdaGate {
   Bf* x;
-  const Bf *gate, *weight;
+  const Bf *gate, *weight;  // the norm weight is shared by every head and row
   int dim;
   PACKED_HD void operator()(int h) const {
     float sum = 0;
@@ -256,33 +292,22 @@ struct KdaGate {
 };
 
 // W4A4 uses the checkpoint's activation scale. Converted attention weights take BF16 activations.
+// The value scale is 1 / (block * (1 / (1 / input))), the checkpoint's own order: for an input scale that is not a
+// power of two, 1 / (block * input) picks another code for some values near a rounding boundary.
 struct Quantize {
   const Bf* x;
   float input;
   uint8_t* tiles;
   PACKED_HD void operator()(int block) const {
-    const Bf* row = x + 16 * block;
+    const Bf* row = x + size_t(16) * block;
     float peak = 0;
     for (int i = 0; i < 16; ++i) peak = fmaxf(peak, fabsf(real(row[i])));
-    auto* out = tiles + 9 * block;
-    out[8] = encode8((peak * (1.f / 6.f)) * (1.f / input));
-    float scale = fp8(out[8]) * input;
-    float inv = scale ? 1.f / scale : 0;
+    auto* out = tiles + size_t(9) * block;
+    const float gain = 1.f / input;
+    out[8] = encode8((peak * (1.f / 6.f)) * gain);
+    const float scale = fp8(out[8]) * (1.f / gain);
+    const float inv = scale ? 1.f / scale : 0;
     for (int i = 0; i < 8; ++i) out[i] = encode4(real(row[i * 2]) * inv) | (encode4(real(row[i * 2 + 1]) * inv) << 4);
-  }
-};
-struct DenseProject {
-  Matrix w;
-  const uint8_t* x;
-  float input;
-  Bf* y;
-  PACKED_HD void operator()(int r) const {
-    float sum = 0;
-    for (int k = 0; k < w.columns; ++k) {
-      const auto* tile = x + (k / 16) * 9;
-      sum += w.unit(r, k) * (fp4(tile[(k % 16) / 2] >> (4 * (k & 1))) * fp8(tile[8]));
-    }
-    y[r] = bf(sum * (input * w.scale_at(r)));
   }
 };
 struct SwiGlu {
@@ -295,4 +320,3 @@ struct SwiGlu {
   }
 };
 }  // namespace ragon::advisor::packed
-#undef PACKED_HD

@@ -533,33 +533,12 @@ class Engine {
       con->fill(mask.data());
       return pick(out, req.sampling, rng, mask.data());
     };
-    // accept(t, row): one produced token through the matcher, the stop ids, the logprobs (row: the raw logits it was
-    // chosen from, read only when the request asks for them), the think accounting, the stop strings and the
+    // send(token): one token of the answer through the logprobs, the think accounting, the stop strings and the
     // repetition detector; false ends the request (finish says why).
-    const int V = m_.vocab();
-    auto accept = [&](int t, const float* row) -> bool {
-      if (j.cancelled->load()) {
-        finish = "cancelled";
-        return false;
-      }
-      if (con) {
-        if (!armed) armed = t == arm_token;  // the thinking span ends: the grammar starts with the next token
-        else if (!con->terminated() && !con->accept(t))
-          throw ragon::ConstraintError("structured output: the grammar refuses token " + std::to_string(t));
-      }
-      const StrayThinkEnd::Is tag = stray ? stray->token(t) : StrayThinkEnd::Is::Text;
-      if (std::find(stop_ids_.begin(), stop_ids_.end(), t) != stop_ids_.end() || tag == StrayThinkEnd::Is::End) {
-        finish = "stop";
-        return false;
-      }
+    auto send = [&](const AnswerToken& token) -> bool {
+      const int t = token.id;
       ++produced;
-      out.push_back(t);
-      if (req.logprobs) {  // the whole row is checked: a NaN never reaches the client
-        const std::span<const float> r(row, size_t(V));
-        ragon::require_finite(r);
-        j.sink.logprobs(top_logprobs(r, t, req.top_logprobs));
-      }
-      if (tag == StrayThinkEnd::Is::Dropped) return produced < limit;
+      if (req.logprobs) j.sink.logprobs(token.top);
       if (in_think) {
         ++reasoning;
         if (t == sp_.think_end) {
@@ -577,9 +556,7 @@ class Engine {
           newlines_after_think = 0;
         }
       }
-      std::string text = dec.push(t);
-      if (stray) text = stray->text(std::move(text));
-      const std::string ready = stops.push(text);
+      const std::string ready = stops.push(token.text);
       if (!ready.empty()) j.sink.text(ready);
       if (stops.stopped()) {
         finish = "stop";
@@ -590,6 +567,36 @@ class Engine {
         return false;
       }
       return produced < limit;
+    };
+    // accept(t, row): one produced token through the matcher, the stop ids and the stray `</think>` rule, then sent
+    // (row: the raw logits it was chosen from, read only when the request asks for logprobs); false as send's.
+    const int V = m_.vocab();
+    auto accept = [&](int t, const float* row) -> bool {
+      if (j.cancelled->load()) {
+        finish = "cancelled";
+        return false;
+      }
+      if (con) {
+        if (!armed) armed = t == arm_token;  // the thinking span ends: the grammar starts with the next token
+        else if (!con->terminated() && !con->accept(t))
+          throw ragon::ConstraintError("structured output: the grammar refuses token " + std::to_string(t));
+      }
+      if (std::find(stop_ids_.begin(), stop_ids_.end(), t) != stop_ids_.end()) {
+        finish = "stop";
+        return false;
+      }
+      out.push_back(t);
+      AnswerToken token{t, dec.push(t), {}};
+      if (req.logprobs) {  // the whole row is checked: a NaN never reaches the client
+        const std::span<const float> r(row, size_t(V));
+        ragon::require_finite(r);
+        token.top = top_logprobs(r, t, req.top_logprobs);
+      }
+      if (!stray) return send(token);
+      for (const AnswerToken& next : stray->push(std::move(token), limit - produced))
+        if (!send(next)) return false;
+      if (stray->ended()) finish = "stop";
+      return !stray->ended();
     };
     const SamplingParams& spm = req.sampling;
     bool host_loop = false;
@@ -733,7 +740,8 @@ class Engine {
       return;
     }
     if (!stops.stopped()) {
-      std::string rest = stops.push(dec.flush());
+      const std::string tail = dec.flush();  // a held token's, when the answer ended at a stray tag
+      std::string rest = stops.push(stray && stray->held() ? "" : tail);
       if (!stops.stopped()) rest += stops.finish();
       if (!rest.empty()) j.sink.text(rest);
     }
