@@ -237,8 +237,21 @@ int main() {
     check(wait_for(g_errors, before_err + 1, 2000), "disconnect before the first event calls onError");
   }
   std::this_thread::sleep_for(std::chrono::milliseconds(2500));  // the hold threads' late posts land on pooled bases
-  server.stop();
-  t.join();
+  {  // a stop with clients connected: an open response ends with onError before start() returns, an idle connection is let go
+    const int before_err = g_errors.load(), before_done = g_completed.load();
+    sock_t open = dial(port), idle = dial(port);
+    put(open, "GET /silent HTTP/1.1\r\nHost: a\r\n\r\n");
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    const auto t0 = std::chrono::steady_clock::now();
+    server.stop();
+    t.join();
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    check(g_errors.load() == before_err + 1 && g_completed.load() == before_done, "a stop ends the open response once");
+    std::printf("     stopped after %lld ms\n", static_cast<long long>(ms));
+    check(ms < 800, "a stop does not wait for the clients");
+    close_sock(open);
+    close_sock(idle);
+  }
   std::printf("%s (%d failures)\n", failures ? "FAILED" : "ALL OK", failures);
   return failures ? 1 : 0;
 }

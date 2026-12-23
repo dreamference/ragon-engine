@@ -117,3 +117,11 @@
 /tests/glm53_w8_tests.cu @dreamference/engine
 /src/serve/json_stream.hpp @dreamference/engine
 /src/serve/thinking_budget.hpp @dreamference/engine
+/src/serve/exchange.hpp @dreamference/engine
+/src/serve/replies.hpp @dreamference/engine
+/src/serve/request_span.hpp @dreamference/engine
+/src/serve/request_span.cpp @dreamference/engine
+/tests/request_span_tests.cpp @dreamference/engine
+/tests/route_text.py @dreamference/engine
+/tests/telemetry/telemetry-v1.json @dreamference/engine
+/tests/server/tiny_request_span.py @dreamference/engine
