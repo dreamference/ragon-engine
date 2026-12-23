@@ -19,6 +19,7 @@
 #include <mutex>
 #include <memory>
 #include <new>
+#include <optional>
 #include <random>
 #include <set>
 #include <stdexcept>
@@ -212,6 +213,16 @@ void* operator new(std::size_t n) {
 }
 void operator delete(void* p) noexcept { std::free(p); }
 void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+
+// A link's registrations, read where they are kept: a test that asked a link to call its owners instead would call an
+// expired one exactly when the rule it checks is broken. An explicit instantiation may name a private member.
+using LinkOwners = std::vector<EpochOwner*> Link::*;
+LinkOwners link_owners();
+template <LinkOwners member>
+struct RevealOwners {
+  friend LinkOwners link_owners() { return member; }
+};
+template struct RevealOwners<&Link::owners_>;
 
 namespace {
 
@@ -1116,48 +1127,58 @@ void test_chain_disconnected() {
          "no next stage: peer_lost with " + std::to_string(middle.model.opened.size()) + " sessions opened (" + a.why + ")");
 }
 
-// A middle stage whose constructor runs out of memory at any place leaves neither link with a registration. A link
-// without an owner hands its DOWN to next(); one with an owner calls that and queues nothing, so next() tells whether a
-// dead server is still registered. The server's bytes stay valid throughout: a stale call would read them, not free ones.
+// A middle stage whose constructor runs out of memory at any place leaves both links with the registrations they had.
+// Neither link ever has a peer, so no connection ends and nothing calls an owner: a registration left behind is seen in
+// the list, never through a call into the dead server.
 void test_server_attach_oom() {
-  const OwnKey k0 = key(), k1 = key(), k2 = key();
-  auto cfg = [](uint32_t stage, bool listen, const OwnKey& own, const OwnKey& peer, uint16_t port) {
-    auto c = config(stage, listen, own, peer, port);
-    c.me.stages = 3;
-    return c;
-  };
-  const auto down = [](Link& l) {
-    for (Event e; l.next(&e, Ms(1000));)
-      if (e.type == Event::Type::kDown) return true;
-    return false;
-  };
+  struct Earlier final : EpochOwner {
+    void release_epoch(uint32_t) override {}
+  } above, below;
+  const OwnKey own = key(), peer = key();
   int threw = 0;
   bool built = false;
   for (int n = 1; !built && n < 20; ++n) {
-    alignas(StageServer) static unsigned char place[sizeof(StageServer)];
-    Link last(cfg(2, true, k2, k1, 0)), incoming(cfg(1, true, k1, k0, 0));
-    Link first(cfg(0, false, k0, k1, incoming.port())), outgoing(cfg(1, false, k1, k2, last.port()));
-    const bool up = first.wait_up(Ms(3000)) && incoming.wait_up(Ms(3000)) && last.wait_up(Ms(3000)) && outgoing.wait_up(Ms(3000));
+    Link incoming(config(1, true, own, peer, 0)), outgoing(config(1, true, own, peer, 0));
+    incoming.attach(above);
+    outgoing.attach(below);
+    const auto &up = incoming.*link_owners(), &down = outgoing.*link_owners();
+    const std::vector<EpochOwner*> up0 = up, down0 = down;
     Standin model(1, 1, 3, false, {}, {}, 3);
-    StageServer* server = nullptr;
+    std::optional<StageServer> server;
     g_fail_fired = 0;
     g_fail_nth = n;
     g_fail_thread = std::this_thread::get_id();
     try {
-      server = new (place) StageServer(model, incoming, 1, nullptr, &outgoing);
+      server.emplace(model, incoming, 1, nullptr, &outgoing);
     } catch (const std::bad_alloc&) {
     }
     Spared::calm();
-    built = server != nullptr;
+    built = server.has_value();
     threw += !built;
-    if (server) server->~StageServer();
-    first.stop();
-    last.stop();
-    const bool above = down(incoming), below = down(outgoing);
-    expect(up && above && below, "a middle stage " + std::string(built ? "that ended" : "that failed at allocation " + std::to_string(n)) +
-                                     ": registered above " + (above ? "no" : "yes") + ", below " + (below ? "no" : "yes"));
+    const bool both = !built || (up.size() == 2 && down.size() == 2);
+    server.reset();
+    expect(both && up == up0 && down == down0,
+           "a middle stage " + std::string(built ? "that ended" : "that failed at allocation " + std::to_string(n)) +
+               ": registrations left above " + std::to_string(up.size() - 1) + ", below " + std::to_string(down.size() - 1));
   }
   expect(built && threw >= 3, "a middle stage's constructor: " + std::to_string(threw) + " allocations, each failed once");
+}
+
+// A middle stage sleeps until either of its links has an event, not until its 100 ms turn ends: every step crosses it
+// twice. Both ends take 10 ms a run, so its events find it asleep also on a busy machine, whose few slow steps the median
+// leaves out.
+void test_chain_wake() {
+  Chain chain(3, 0, Ms(10));
+  chain.nodes[0]->model.before_tokens = [] { std::this_thread::sleep_for(Ms(10)); };
+  std::vector<std::chrono::steady_clock::time_point> ran;
+  chain.nodes[0]->model.set_on_run([&] { ran.push_back(std::chrono::steady_clock::now()); });
+  const Answer a = chain.generate(prompt_of(3, 5), 24);
+  std::vector<double> ms;
+  for (size_t i = 1; i < ran.size(); ++i) ms.push_back(std::chrono::duration<double, std::milli>(ran[i] - ran[i - 1]).count());
+  std::sort(ms.begin(), ms.end());
+  const double median = ms.empty() ? -1 : ms[ms.size() / 2];
+  expect(a.end == Answer::End::kMaxNew && ms.size() >= 20 && median < 70,
+         "three stages: a middle stage wakes for either link, median step " + std::to_string(median) + " ms (under 70)");
 }
 
 // A dialer without memory for its failure's text still names the failure.
@@ -2491,7 +2512,8 @@ void test_reuse_restore_fail() {
 }
 
 // A stage without device memory for a session answers oom on either stage, at the conversation's start as after a failed
-// restore, with the device's text; the next request resumes from the same store.
+// restore, with the device's text; the next request resumes from the same store. Without a store (the default) too: the
+// next request reads its whole prompt.
 void test_open_oom() {
   ReusePair r;
   const auto p = prompt_of(24, 5);
@@ -2500,21 +2522,35 @@ void test_open_oom() {
   PrefixReuse store(solo, 1 << 20, kReuseStride);
   Driver alone(solo, nullptr, &store);
   alone.generate(p, gen(12));
+  const OwnKey k0 = key(), k1 = key();
+  Stage1 s1(k1, k0, 0, kReuseChunk);
+  Link link(config(0, false, k0, k1, s1.link->port()));
+  expect(link.wait_up(Ms(3000)), "open oom: the pair without a store is up");
+  Standin first(0, 0, kReuseChunk);
+  Driver plain(first, &link), plain_alone(r.whole, nullptr);
   struct {
     const char* name;
     Standin& model;
     Driver& driver;
-  } stages[] = {{"stage 1", r.s1->model, *r.pair}, {"stage 0", r.st0, *r.pair}, {"one process", solo, alone}};
+    bool stored;
+  } stages[] = {{"stage 1", r.s1->model, *r.pair, true},
+                {"stage 0", r.st0, *r.pair, true},
+                {"one process", solo, alone, true},
+                {"stage 1 without a store", s1.model, plain, false},
+                {"stage 0 without a store", first, plain, false},
+                {"one process without a store", r.whole, plain_alone, false}};
   for (auto& s : stages) {
     for (const bool again : {false, true}) {
+      if (again && !s.stored) continue;  // nothing to restore
       if (again) s.model.fail_reopen = true, s.model.fail_restores = 1;
       else s.model.fail_opens = 1;
       const Answer a = s.driver.generate(p, gen(12));
-      const bool freed = observed([&] { return !r.st0.open_count() && !r.s1->model.open_count() && !solo.open_count(); });
+      const bool freed = observed([&] { return !r.st0.open_count() && !r.s1->model.open_count() && !solo.open_count() &&
+                                              !s1.model.open_count() && !first.open_count() && !r.whole.open_count(); });
       const Answer next = s.driver.generate(p, gen(12));
       expect(a.end == Answer::End::kFailed && a.code == Code::kOom && a.tokens.empty() &&
                  a.why.find("open: session state: out of device memory") != std::string::npos && freed &&
-                 next.end == Answer::End::kMaxNew && next.reused == 16 && next.tokens == standin::reference(kModel, p, 12),
+                 next.end == Answer::End::kMaxNew && next.reused == (s.stored ? 16 : 0) && next.tokens == standin::reference(kModel, p, 12),
              std::string("open oom: ") + s.name + (again ? ", after a failed restore: " : ", at the start: ") +
                  ragon::link::code_name(a.code) + " (" + a.why + "), the next answer resumes at " + std::to_string(next.reused));
     }
@@ -4782,7 +4818,7 @@ int main(int argc, char** argv) {
                {"chain-loss", test_chain_loss}, {"chain-relay", test_chain_relay}, {"chain-restart", test_chain_restart},
                {"chain-loss-oom", test_chain_loss_oom}, {"chain-points", test_chain_points},
                {"chain-disconnected", test_chain_disconnected}, {"server-attach-oom", test_server_attach_oom},
-               {"dial-oom", test_dial_oom}, {"open-oom", test_open_oom},
+               {"dial-oom", test_dial_oom}, {"open-oom", test_open_oom}, {"chain-wake", test_chain_wake},
                {"chain-backpressure", test_chain_backpressure}, {"dedicated-admission", test_dedicated_admission},
                {"payload", test_picks_payload}, {"single", test_single},   {"pair", test_pair},
                {"quiescent-adoption", test_quiescent_adoption},
