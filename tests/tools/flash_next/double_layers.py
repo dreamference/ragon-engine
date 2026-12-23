@@ -9,6 +9,10 @@ tokens.
         the final mixer and the logits of six. STREAMS_*: every token's streams in float32, to hand on to the next range (its
         CHECKPOINT/streams.safetensors for the test; not read for FIRST = 0): both precisions and the test start from them.
         A stopped run goes on behind its last whole layer (OUT.part)
+    double_layers.py routers CHECKPOINT RANGE.safetensors OUT.safetensors
+        chain's OUT with `all.router.I` [tokens][experts]: float64's router values of each layer alone, from the streams RANGE
+        has before it, less the token's tenth largest and in shares of its largest. By these the tests judge a kernel's other
+        choice. Reads no expert; CHECKPOINT/streams.safetensors as the tests do
     double_layers.py margin CHECKPOINT RANGE.safetensors LAYER:TOKEN ...
         for a token whose experts the tests report as another choice: float64's tenth and eleventh expert and the gap between
         them in shares of the token's largest router value. RANGE is chain's OUT and holds the layer before LAYER too
@@ -180,27 +184,62 @@ def chain(directory, out, first, last, source, sink):
     packed.save({"streams": double.float().contiguous()}, sink)
 
 
+class NoExperts(nn.Module):
+    """Notes the chosen experts and leaves out their sum, which no router value of the same layer depends on."""
+
+    def __init__(self, get, count):
+        super().__init__()
+
+    def forward(self, x, index, weights):
+        self.chosen = index
+        return torch.zeros_like(x)
+
+
+def router(i, config, get, table, streams, want):
+    """[T, experts] float64's router values of layer i alone from `streams`, without rounding; they must choose `want`."""
+    seen, build, experts = [], fixtures.build, fixtures.Experts
+
+    def watched(*a):
+        model = build(*a)
+        model.layers[i].mlp.register_forward_pre_hook(lambda m, x: seen.append(x[0][0]))
+        return model
+
+    fixtures.build, fixtures.Experts = watched, NoExperts
+    try:
+        _, chosen, _ = layer(i, (DOUBLE[0], *PLAIN, *DOUBLE[3:]), config, get, table, streams)
+    finally:
+        fixtures.build, fixtures.Experts = build, experts
+    values = torch.cat(seen) @ get(f"{fixtures.ROOT}layers.{i}.mlp.gate.weight").double().T
+    assert torch.equal(chosen, want), f"layer {i}: not the file's experts"
+    assert torch.equal(values.topk(10).indices.sort(-1).values, want), f"layer {i}: not the layer's router"
+    return values
+
+
+def routers(directory, file, out):
+    f, config = load_file(file), fixtures.text_config(directory)
+    layers = sorted(int(k.split(".")[2]) for k in f if k.startswith("all.experts."))
+    if layers[0] == 0:
+        get, _, table, first = start(directory)
+    else:
+        get, table, first = fixtures.Checkpoint(directory), None, load_file(directory + "/streams.safetensors")["streams"]
+    for i in layers:
+        values = router(i, config, get, table, first if i == layers[0] else f[f"all.streams.{i - 1}"], f[f"all.experts.{i}"])
+        top = values.topk(11).values
+        share = (values - top[:, 9:10]) / values.abs().amax(-1, keepdim=True)
+        f[f"all.router.{i}"] = share.float()
+        gap, token = ((top[:, 9] - top[:, 10]) / values.abs().amax(-1)).min(0)
+        print(f"layer {i}: the narrowest gap between the tenth and the eleventh expert {gap:.1e}, token {token}", flush=True)
+    packed.save({k: v.contiguous() for k, v in f.items()}, out)
+
+
 def margin(directory, file, *asked):
-    f, config, get, ids = load_file(file), fixtures.text_config(directory), fixtures.Checkpoint(directory), fixtures.tokens()
-    build = fixtures.build
+    f, config, get = load_file(file), fixtures.text_config(directory), fixtures.Checkpoint(directory)
     for i, token in (map(int, a.split(":")) for a in asked):
-        seen = []
-
-        def watched(*a, i=i):
-            model = build(*a)
-            model.layers[i].mlp.register_forward_pre_hook(lambda m, x: seen.append(x[0][0]))
-            return model
-
-        fixtures.build = watched
-        _, experts, _ = layer(i, (DOUBLE[0], *PLAIN, *DOUBLE[3:]), config, get, None, f[f"all.streams.{i - 1}"])
-        fixtures.build = build
-        assert torch.equal(experts, f[f"all.experts.{i}"]), "not the file's experts"
-        router = torch.cat(seen)[token] @ get(f"{fixtures.ROOT}layers.{i}.mlp.gate.weight").double().T
-        top = router.topk(11)
-        assert torch.equal(top.indices[:10].sort().values, experts[token]), "not the layer's router"
-        gap = (top.values[9] - top.values[10]) / router.abs().max()
+        router_ = router(i, config, get, None, f[f"all.streams.{i - 1}"], f[f"all.experts.{i}"])[token]
+        top = router_.topk(11)
+        gap = (top.values[9] - top.values[10]) / router_.abs().max()
         print(f"layer {i} token {token}: expert {top.indices[9]} before {top.indices[10]}, gap {gap:.1e}, a tie is at most {2**-14:.1e}", flush=True)
 
 
 if __name__ == "__main__":
-    {"alone": alone, "chain": chain, "margin": margin}[sys.argv[1]](*sys.argv[2:])
+    {"alone": alone, "chain": chain, "routers": routers, "margin": margin}[sys.argv[1]](*sys.argv[2:])
