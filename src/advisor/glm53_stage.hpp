@@ -76,14 +76,16 @@ class Glm53StageModel : public StageModel {
   void* reuse_region(size_t bytes) override;
   void reuse_store_kv(uint32_t session, void* buf, int buf_start, int buf_len, int from, int to) override;
   void reuse_store_state(uint32_t session, void* dst) override;
-  void reuse_restore(uint32_t session, const std::vector<PrefixKvTree::Segment>& segments, int n,
-                     const void* state) override;
+  void reuse_restore(uint32_t session, const std::vector<PrefixKvTree::Segment>& segments, int n, const void* state,
+                     const std::vector<uint32_t>& prompt) override;
 
   int layers() const;  // the model's layer count
   size_t session_bytes() const;
 
- private:
+ protected:
   Glm53Session& session(uint32_t id);
+
+ private:
   void check_room(const Glm53Session& s, uint32_t n) const;
   std::unique_ptr<Glm53Weights> w_;
   std::unique_ptr<Glm53Model> m_;
