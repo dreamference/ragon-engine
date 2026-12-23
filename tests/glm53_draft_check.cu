@@ -1,6 +1,7 @@
 // Speculation on the GPU against the plain greedy run, on tests/glm53/synth_ckpt.py's checkpoint made with --mtp:
 // one stage holding every layer, the embedding, the head and the draft layer. Usage:
-//   ragon-glm53-draft-check CKPT_DIR LAST_LAYER TOKENS MAX_NEW [bf16|w8]     (the matrices' form, default the pair tool's)
+//   ragon-glm53-draft-check CKPT_DIR LAST_LAYER TOKENS MAX_NEW [bf16|w8]
+// (the matrices' form, default the pair tool's)
 // The synthetic draft layer is random and its drafts are all rejected, so beside the stage's own drafts (K = 1, 3)
 // the check runs K = 3 with the drafts replaced by the reference answer's tokens, wrong at generated indexes
 // g % 7 == 0 or g % 5 == 2: rounds that keep 0, 1, 2 and 3 drafts, each rolled back as on the real model. The stage's draft layer still runs
@@ -95,7 +96,8 @@ int main(int argc, char** argv) {
   const std::vector<uint32_t> prompt = ids(argv[3]);
   GenerateConfig g;
   g.max_new = uint32_t(std::stoul(argv[4]));
-  const ragon::Glm53WeightFormat format = argc > 5 ? ragon::glm53_weight_format(argv[5]) : ragon::kGlm53DefaultWeights;
+  const ragon::Glm53WeightFormat format =
+      argc > 5 ? ragon::glm53_weight_format(argv[5]) : ragon::kGlm53DefaultWeights;
   std::printf("weights %s\n", ragon::glm53_weight_format_name(format));
   bool ok = true;
   for (int chunk : {64, 4}) {
