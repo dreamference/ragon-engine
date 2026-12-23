@@ -82,8 +82,16 @@ View Queue::alloc(size_t bytes) {
   id<MTLBuffer> b = [dev newBufferWithLength:(bytes ? bytes : 16) options:MTLResourceStorageModeShared];
   if (!b) die("buffer allocation", nil);
   std::memset([b contents], 0, [b length]);
-  if (wire([b contents], [b length]) && lease) lease->add(b);
+  if (lease) lease->lock(b, [b contents], [b length]);
+  else wire([b contents], [b length]);
   return {b, 0};
+}
+
+bool Lease::lock(id<MTLBuffer> b, const void* p, size_t n) {
+  buffers_.push_back(b);  // first: a lock whose entry cannot be made would never be given back
+  if (Queue::wire(p, n)) return true;
+  buffers_.pop_back();
+  return false;
 }
 
 Lease::~Lease() {
