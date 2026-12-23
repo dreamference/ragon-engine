@@ -141,8 +141,6 @@ std::string new_id(const std::string& prefix) {
   return id;
 }
 
-std::string dump_json(const json& j) { return j.dump(-1, ' ', false, json::error_handler_t::replace); }
-
 bool exceeds_context(size_t prompt_tokens, int max_context) {
   return prompt_tokens >= static_cast<size_t>(std::max(max_context, 0));
 }

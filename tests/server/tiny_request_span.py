@@ -53,19 +53,23 @@ class Writer:
         return out
 
     def spans(self, count):
-        """Exactly `count` records, each in the schema: waits for them, then for one too many."""
+        """The spans of exactly `count` requests, each in the schema: waits for them, then for one too many. A request
+        whose record was dropped has none here and is counted in a drop-count frame instead."""
+        def requests():
+            return sum(sum(frame["dropped"].values()) if "dropped" in frame else 1 for frame in self.frames())
+
         deadline = time.monotonic() + 10
-        while len(self.frames()) < count and time.monotonic() < deadline:
+        while requests() < count and time.monotonic() < deadline:
             time.sleep(0.02)
         time.sleep(0.3)
-        spans = self.frames()
-        assert len(spans) == count, spans
+        assert requests() == count, self.frames()
+        spans = [frame for frame in self.frames() if "dropped" not in frame]
         for span in spans:
             assert all(type(value) is FIELDS[name] for name, value in span.items()), span
             assert (span["schema_version"], span["component"], span["operation"]) == (1, "engine", "engine.request")
             assert re.fullmatch("[0-9a-f]{32}", span["trace_id"]) and re.fullmatch("[0-9a-f]{16}", span["span_id"])
             assert abs(time.time_ns() - span["ts"]) < 300e9 and 0 < span["duration_ns"] < 300e9
-        assert len({span["span_id"] for span in spans}) == count
+        assert len({span["span_id"] for span in spans}) == len(spans)
         return spans
 
 
@@ -225,7 +229,8 @@ def test_a_stop_ends_every_open_request_once(tmp_path, writer):
                 assert not writer.frames()
                 server.proc.terminate()
                 assert server.proc.wait(timeout=5) == 0
-                assert ends(writer.spans(2)) == [("cancelled", None)] * 2
+                spans = writer.spans(2)  # both end at once: one may find the queue in use, and is counted as dropped
+                assert spans and ends(spans) == [("cancelled", None)] * len(spans)
 
 
 def test_an_error_in_the_stream(tmp_path, writer):

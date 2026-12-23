@@ -175,6 +175,7 @@
 #include "serve/floor.hpp"
 #include "serve/pairing.hpp"
 #include "serve/exchange.hpp"
+#include "serve/replies.hpp"
 #include "serve/request_span.hpp"
 #include "serve/step_trace.hpp"
 #include "serve/stop_ban.hpp"
@@ -1929,38 +1930,6 @@ void stop_keepalive(const std::shared_ptr<Exchange>& ex) {
   ex->evb->runInEventBaseThread([ex] { ex->keepalive = false; });
 }
 
-// Writes one Responses event, numbered in write order. The event base's thread only, with a client.
-void emit_event(Exchange& ex, const std::string& type, json payload) {
-  payload["type"] = type;
-  payload["sequence_number"] = ex.seq++;
-  ResponseBuilder(ex.downstream).body("event: " + type + "\ndata: " + dump_json(payload) + "\n\n").send();
-}
-
-void send_json(proxygen::ResponseHandler* d, int status, const json& body, const std::string& drafter = "") {
-  ResponseBuilder out(d);
-  out.status(status, status == 200   ? "OK"
-                     : status == 400 ? "Bad Request"
-                     : status == 401 ? "Unauthorized"
-                     : status == 403 ? "Forbidden"
-                     : status == 404 ? "Not Found"
-                     : status == 413 ? "Payload Too Large"
-                                     : "Error")
-      .header("Content-Type", "application/json");
-  if (!drafter.empty()) out.header("x-ragon-drafter", drafter);  // MULTI_DRAFTER §2.5: outside the body
-  out.body(dump_json(body)).sendWithEOM();
-}
-
-json error_body(const std::string& msg, const std::string& type, const std::string& code = "") {
-  json e = {{"message", msg}, {"type", type}};
-  if (!code.empty()) e["code"] = code;
-  return json{{"error", e}};
-}
-
-// The type that goes with an error code.
-std::string error_type(const std::string& code) {
-  return code == kContextLengthExceeded ? "invalid_request_error" : "server_error";
-}
-
 class Handler : public proxygen::RequestHandler {
  public:
   Handler(ServerContext& ctx, Scheduler& scheduler) : ctx_(ctx), scheduler_(scheduler) {}
@@ -2567,21 +2536,9 @@ class Handler : public proxygen::RequestHandler {
     }
     event("response.created", {{"response", response_obj("in_progress")}});
 
-    // Streamed, an error is response.failed carrying its code (context_length_exceeded is what makes
-    // Codex compact; server_error is retried); not streamed, an HTTP error with the same code.
     auto fail = [=](const std::string& msg, const std::string& code) {
       stop_ticks();
-      if (RequestSpan* span = span_of(*ex)) span->failed(code);
-      if (req.stream) {
-        json failed = response_obj("failed");
-        failed["error"] = {{"code", code}, {"message", msg}};
-        event("response.failed", {{"response", failed}});
-        end_stream(ex);
-      } else {
-        const json error = error_body(msg, error_type(code), code);
-        const int status = code == kContextLengthExceeded ? 400 : 500;
-        post(ex, [error, status](proxygen::ResponseHandler* d) { send_json(d, status, error); });
-      }
+      fail_response(ex, req.stream ? response_obj("failed") : json(), msg, code);
     };
     if (exceeds_context(job.prompt.size(), ctx_.engine->max_context())) {
       fail(context_overflow_message(job.prompt.size(), ctx_.engine->max_context()), kContextLengthExceeded);
@@ -3246,7 +3203,7 @@ int main(int argc, char** argv) try {
   std::cerr << "ragon-serve: serving " << name << " on " << host << ":" << port << "\n";
   std::thread t([&] { server.start(); });
   t.join();
-  if (spans) spans->finish();  // every span is closed by now: the last records go out before the engine is taken down
+  if (spans) spans->finish();  // every handler has returned: the last records go out before the engine is taken down
   return 0;
 } catch (const std::exception& e) {  // a start that cannot go on (a drafter of another shape, say) is a refusal, not a core dump
   std::cerr << "ragon-serve: " << e.what() << "\n";

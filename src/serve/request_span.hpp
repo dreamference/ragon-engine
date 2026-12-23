@@ -80,7 +80,8 @@ class SpanSender {
   SpanSender(const SpanSender&) = delete;
   SpanSender& operator=(const SpanSender&) = delete;
   void send(std::string_view record) noexcept;  // returns at once
-  // Takes no more records and waits up to a second for the queued ones and the last drop counts to go out.
+  // Takes no more records and waits up to a second for the queued ones and the last drop counts to go out: one
+  // second from the first call, however often it is called (the destructor calls it again).
   void finish() noexcept;
 
   struct State;

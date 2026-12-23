@@ -201,7 +201,7 @@ if(RAGON_BACKEND STREQUAL "hip")
     # The request span (--telemetry) with a fake model.
     add_executable(ragon-request-span-tests tests/request_span_tests.cpp src/serve/request_span.cpp src/serve/mini_http.cpp)
     target_include_directories(ragon-request-span-tests PRIVATE src)
-    target_compile_definitions(ragon-request-span-tests PRIVATE RAGON_MINI_HTTP=1)
+    target_compile_definitions(ragon-request-span-tests PRIVATE RAGON_MINI_HTTP=1 RAGON_API_HOST_ONLY)
     target_link_libraries(ragon-request-span-tests PRIVATE nlohmann_json::nlohmann_json Threads::Threads)
     if(WIN32)
       target_link_libraries(ragon-request-span-tests PRIVATE ws2_32)
@@ -319,7 +319,7 @@ add_test(NAME mini_http COMMAND ragon-mini-http-tests)
 # host only: the request span (--telemetry) with a fake model over the built-in HTTP front
 add_executable(ragon-request-span-tests tests/request_span_tests.cpp src/serve/request_span.cpp src/serve/mini_http.cpp)
 target_include_directories(ragon-request-span-tests PRIVATE src)
-target_compile_definitions(ragon-request-span-tests PRIVATE RAGON_MINI_HTTP=1)
+target_compile_definitions(ragon-request-span-tests PRIVATE RAGON_MINI_HTTP=1 RAGON_API_HOST_ONLY)
 target_link_libraries(ragon-request-span-tests PRIVATE nlohmann_json::nlohmann_json Threads::Threads)
 target_link_options(ragon-request-span-tests PRIVATE -Wl,--wrap=pthread_mutex_trylock,--wrap=pthread_mutex_lock,--wrap=pthread_mutex_unlock)  # the test holds the sender's lock
 add_test(NAME request_span COMMAND ragon-request-span-tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/telemetry/telemetry-v1.json)
