@@ -244,15 +244,20 @@ void limits(const std::filesystem::path& dir) {
   }
 }
 
+// The small checkpoint's config with one of its numbers replaced, or without it (null).
+void write_config(const std::filesystem::path& dir, const std::string& key, const nlohmann::json& v) {
+  auto j = config();
+  if (v.is_null()) j["text_config"].erase(key);
+  else j["text_config"][key] = v;
+  std::ofstream(dir / "config.json") << j;
+}
+
 void configs(const std::filesystem::path& dir) {
   const auto c = mac::read_model_config(dir);
   check(c.eos == kEos && c.vocabulary == kVocabulary && c.indexer_groups == 8, "the config's end of text, vocabulary and groups");
   const fixture::Dir d;
   const auto with = [&](const char* key, const nlohmann::json& v) {
-    auto j = config();
-    if (v.is_null()) j["text_config"].erase(key);
-    else j["text_config"][key] = v;
-    std::ofstream(d.path / "config.json") << j;
+    write_config(d.path, key, v);
     return [&] { mac::read_model_config(d.path); };
   };
   check(refused<std::runtime_error>([&] { mac::read_model_config(d.path); }, "cannot open config.json"), "no config");
@@ -323,6 +328,27 @@ void command(const std::filesystem::path& dir) {
               j.at("sessions")[0].contains("token") == (s == 2) && j.at("plan_bytes") == j.at("admitted_bytes"),
           "switch on: stage " + std::to_string(s) + " runs 513 positions in two chunks, twice, to one digest " + err);
   }
+  // The middle stage has no matrix to compare the vocabulary with, so the reader itself must refuse.
+  const int starts = counts.starts;
+  const auto numbers = config().at("text_config");
+  for (const auto& [key, number] : numbers.items()) {
+    const auto n = number.get<int64_t>();
+    for (const nlohmann::json& bad : {nlohmann::json(n + (int64_t{1} << 32)), nlohmann::json(double(n) + 0.5), nlohmann::json(-1),
+                                      nlohmann::json(std::to_string(n)), nlohmann::json(true), nlohmann::json()}) {
+      write_config(dir, key, bad);
+      for (const int s : {1, 2}) {
+        const int code = run("1", s, "20", cpu);
+        check(code == 1 && counts.starts == starts && out.empty() && err.find("config.json: ") != std::string::npos && err.find(key) != std::string::npos,
+              "stage " + std::to_string(s) + ", " + key + (bad.is_null() ? " missing" : " " + bad.dump()) + ": exit " + std::to_string(code) + ", " +
+                  std::to_string(counts.starts - starts) + " sessions started " + err);
+        counts.starts = starts;
+      }
+    }
+  }
+  write_config(dir, "vocab_size", kVocabulary - 1);
+  check(run("1", 2, "20", cpu) == 1 && counts.starts == starts && err.find("has 96 rows") != std::string::npos, "a vocabulary of 95 for 96 rows: no session");
+  write_config(dir, "vocab_size", kVocabulary);
+  check(run("1", 2, "20", cpu) == 0 && counts.starts == starts + 2, "a vocabulary of 96: two sessions " + err);
   KeepingRunner* const keeping = nullptr;
   check(run("1", 1, "20", keeping) == 1 && err.find("state was left over") != std::string::npos, "a stage that keeps a closed session's state is found out");
 }
