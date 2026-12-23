@@ -3497,6 +3497,31 @@ void test_driver_early_oom() {
          "driver, early oom: a failed answer with oom, no exception");
 }
 
+// A filled store ends without one allocation: its destructor could not report a failure.
+void test_reuse_teardown() {
+  Standin whole(0, 1, kReuseChunk);
+  for (const bool failing : {false, true}) {
+    auto store = std::make_unique<PrefixReuse>(whole, size_t(1) << 20, kReuseStride);
+    {
+      Driver d(whole, nullptr, store.get());
+      const auto a = prompt_of(30, 98);
+      d.generate(a, gen(2));
+      d.generate(spliced(a, 12, 30, 99), gen(2));  // splits a stored run
+      d.generate(prompt_of(20, 100), gen(2));
+    }
+    const int runs = store->nodes();
+    const bool filled = runs > 3 && store->region_in_use() == store->bytes() && store->bytes() > 0;
+    const uint64_t before = t_allocs;
+    g_any_all = failing;
+    store.reset();
+    g_any_all = false;
+    const uint64_t made = t_allocs - before;
+    expect(filled && made == 0, std::string("reuse teardown") + (failing ? ", every allocation failing: " : ": ") +
+                                    std::to_string(runs) + " stored runs end with " + std::to_string(made) + " allocations");
+    std::fflush(stdout);
+  }
+}
+
 // Random messages against the state table, beside a sibling. The model below is written from docs/stage-link.md alone:
 // for every message it names the answer, its exact code, what runs and what is rewound, and who survives.
 void test_session_fuzz() {
@@ -3759,7 +3784,7 @@ int main(int argc, char** argv) {
                {"rows-reply-oom", test_rows_reply_oom}, {"admit-oom-sweep", test_admit_oom_sweep},
 
                {"fault-sweep", test_fault_sweep}, {"reconnect-sweep", test_reconnect_sweep},
-               {"sustained-oom", test_sustained_oom}, {"driver-sweep", test_driver_sweep}, {"driver-early-oom", test_driver_early_oom},
+               {"sustained-oom", test_sustained_oom}, {"driver-sweep", test_driver_sweep}, {"driver-early-oom", test_driver_early_oom}, {"reuse-teardown", test_reuse_teardown},
                {"session-fuzz", test_session_fuzz},
                {"session-table", test_session_table}, {"retired-credit", test_retired_credit},
                {"draft-position", test_draft_position}, {"open-order", test_open_order}};
