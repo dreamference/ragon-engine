@@ -1864,6 +1864,14 @@ void Engine::speculate_batch(std::span<SeqStep> seqs) {
     verify_batch_launch(plans, V);
   }
   fused_off.reset();
+  std::vector<std::vector<float>> own(n);  // the whole row of each rider that keeps its own draw
+  for (int i = nd; i < n; ++i) {
+    if (!own_draw(seqs[i])) continue;
+    own[i].resize(vocab);
+    check(gpu::memcpy_async(own[i].data(), logits_dev_ + size_t(plans[i].row0) * vocab, vocab * sizeof(float), gpu::kD2H,
+                          stream_),
+          "rider row");
+  }
   check(gpu::stream_sync(stream_), "verify");
   for (size_t i = 0; i < plans.size(); ++i) {
     StepPlan& sp = plans[i];
@@ -1874,8 +1882,12 @@ void Engine::speculate_batch(std::span<SeqStep> seqs) {
         const float* vals = pin_->topk_vals + at;
         const int* ids = pin_->topk_ids + at;
         if (p.seed != 0 && p.temperature > 0.f) sp.s->rng.seed(p.seed + sp.s->history.size() + 1);
-        require_finite_topk({vals, size_t(sp.K)}, {ids, size_t(sp.K)}, static_cast<int>(vocab));
         sp.accepted = 0;
+        if (!own[i].empty()) {  // no penalties here (can_speculate), so the output so far does not matter
+          sp.next = sample_logits(own[i], p, {}, sp.s->rng);
+          continue;
+        }
+        require_finite_topk({vals, size_t(sp.K)}, {ids, size_t(sp.K)}, static_cast<int>(vocab));
         sp.next = sp.K == 1 && sp.greedy ? ids[0] : sample_topk({vals, size_t(sp.K)}, {ids, size_t(sp.K)}, p, sp.s->rng);
         continue;
       }

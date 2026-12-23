@@ -1,5 +1,6 @@
 """Greedy answers with the block drafter and without it. Run with RAGON_SERVE_BIN naming the CUDA server."""
 
+import itertools
 import random
 import re
 from concurrent.futures import ThreadPoolExecutor
@@ -146,3 +147,76 @@ def test_thinking_budgets_ride_along(target):
             with ThreadPoolExecutor(4) as pool:
                 assert list(pool.map(ask, arms)) == alone
             assert rides() > before + 10  # 48 to 82 by how the four fall together
+
+
+TWINS = "qrstuvwxyz{|}~[]"  # each after its symbol in the vocabulary, none in a prompt's filler
+# The peer's walk is the drafter's first guess but for one step in 15, so it always drafts. The riders' walk never is a
+# guess, so after 16 steps of one token each they take plain steps, a probe between every 16.
+PEER = list(zip(SYMBOLS[:15], SYMBOLS[1:15] + "A"))
+RIDER = [(SYMBOLS[i], SYMBOLS[(i + 4) % 15]) for i in range(15)]
+TRAPPED = [(SYMBOLS[i], SYMBOLS[(i + 5) % 16]) for i in range(16)]  # comes by P, which PEER and RIDER leave out
+
+
+@pytest.fixture(scope="module")
+def own_draw(tmp_path_factory):
+    """ask(client, records, tokens, fields): status and answer. The server's sampled requests stop drafting as greedy ones.
+    Every prompt starts with another of its records: none resumes a session, so each counts its probes from its start."""
+    turns = itertools.count()
+    path = tmp_path_factory.mktemp("twins")
+    write_target(path, 4096, TWINS, "P")
+    write_drafter(path / "drafter", TWINS)
+
+    def ask(client, records, tokens, **fields):
+        first = next(turns) % len(records)
+        text = prompt(records[first:] + records[:first], 128, 0)
+        status, body = client.request("/v1/chat/completions", {
+            "model": client.model, "messages": [{"role": "user", "content": text}], "temperature": 0,
+            "max_tokens": tokens, "repetition_detection": False, **fields})
+        return status, body["choices"][0]["message"]["reasoning_content"] if status == 200 else body["error"]["message"]
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("RAGON_DRAFT_OFF_SAMPLED", "1")
+        patch.setenv("RAGON_SIDE_PREFILL", "0")  # a prompt read beside a decoder can end the server on this model
+        with serve(path, "--sessions", 4, "--batch", 4, "--max-context", 4096, "--prefix-kv-mb", 0, "--draft",
+                   path / "drafter", "--draft-head", "full", "--tree", 0) as client:
+            yield client, ask
+
+
+BUDGET = {"thinking_token_budget": 3000}
+DRAWN = {**BUDGET, "temperature": 1, "top_k": 2, "top_p": 0.45, "seed": 3}  # top-p keeps one of two equal scores
+
+
+def batched(client) -> int:
+    return sum(map(int, re.findall(r"passes \((\d+) batched\)", client.log())))
+
+
+@pytest.mark.parametrize("peer", ["drafting", "plain"])
+def test_a_budgeted_draw_is_the_same_in_a_batch(own_draw, peer):
+    """Which of two equal scores top-p keeps is the plain step's choice, in a draft batch and in a batch of plain rows."""
+    client, ask = own_draw
+    status, alone = ask(client, RIDER, 100, **DRAWN)
+    assert status == 200 and alone.translate(str.maketrans(TWINS, SYMBOLS)) == walk(RIDER, 100)
+    assert set(alone) & set(TWINS) and set(alone) & set(SYMBOLS)  # the plain draw keeps the twin, the device's the symbol
+    rides, before = client.request("/spec_stats")[1]["ride_steps"], batched(client)
+    with ThreadPoolExecutor(2) as pool:
+        other = pool.submit(ask, client, PEER, 3000) if peer == "drafting" else pool.submit(ask, client, RIDER, 100, **DRAWN)
+        assert ask(client, RIDER, 100, **DRAWN) == (200, alone)
+        assert other.result() == (200, walk(PEER, 3000) if peer == "drafting" else alone)
+    if peer == "drafting":
+        assert client.request("/spec_stats")[1]["ride_steps"] > rides + 40
+    assert batched(client) > before + 60
+
+
+@pytest.mark.parametrize("peer", ["drafting", "plain"])
+def test_a_bad_score_ends_a_budgeted_request_in_a_batch(own_draw, peer):
+    """A plain step refuses a row with a score that is not finite anywhere, not only among the best; its peer goes on."""
+    client, ask = own_draw
+    alone = ask(client, TRAPPED, 100, **BUDGET)
+    assert alone[0] == 500 and "non-finite" in alone[1], alone
+    peers = {"drafting": (PEER, 3000), "plain": (RIDER, 100)}[peer]
+    with ThreadPoolExecutor(2) as pool:
+        other = pool.submit(ask, client, *peers, **BUDGET)
+        for _ in range(3):  # its session serves the next request
+            assert ask(client, TRAPPED, 100, **BUDGET) == alone
+        assert other.result() == (200, walk(*peers))
+    assert ask(client, RIDER, 100, **BUDGET) == (200, walk(RIDER, 100))

@@ -1159,7 +1159,7 @@ class Scheduler {
   bool batchable_now(const Running& r) const {
     if (r.prefilling) return false;
     // A constrained speculative turn joins as a drafting sequence (its rows carry their masks); as a rider only while
-    // its next token takes no mask (riders sample unmasked on the device).
+    // its next token takes no mask (a rider's row in the verify has none).
     if (rider(r) && ctx_.engine->masked_next(r.job.session)) return false;
     return spec_step(r) ? batchable(r) : ctx_.engine->can_step_batch(r.job.session);
   }
