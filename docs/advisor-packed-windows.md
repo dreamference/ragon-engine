@@ -4,12 +4,16 @@ Run after the Windows GPU window opens for this release. Use the same reviewed e
 
 ## Prepare the references on a CPU build host
 
-Use Python 3.11+ with NumPy and the fetched front half. Supply the manifest file SHA-256 from the approved pack record. This differs from the ModelStore download identity. The reference generator verifies the manifest and assigned file hashes, then reads the three dense layers using the independent CPU model. Keep the printed reference SHA-256 with the evidence. Transfer the resulting reference directory to the front box.
+Use Python 3.11+ with NumPy and the fetched front half. Supply the manifest file SHA-256 from the approved pack record. This differs from the ModelStore download identity. The reference generator verifies the manifest and assigned file hashes, then runs every layer of the half through the independent CPU model. Keep the printed reference SHA-256 with the evidence. Each output directory must be new or empty. Transfer the resulting reference directory to the front box.
 
 ```sh
-python3 tests/glm53/packed_reference.py "$FRONT_HALF" "$REFERENCE" \
-  --manifest-sha256 "$MANIFEST_SHA256" --tokens 1,42,1024,73
+python3 tests/glm53/packed_reference.py "$FRONT_HALF" "$REFERENCE/front" --stage 0 \
+  --manifest-sha256 "$MANIFEST_SHA256" --tokens tokens.txt
+python3 tests/glm53/packed_reference.py "$BACK_HALF" "$REFERENCE/back" --stage 1 \
+  --manifest-sha256 "$MANIFEST_SHA256" --tokens tokens.txt --input "$REFERENCE/front/layer_23.bf16"
 ```
+
+`tokens.txt` holds one comma-separated list of 2,060 to 4,096 token IDs. The indexer first leaves a group out at token 2,052. The last eight tokens are also replayed one at a time, and these replays must leave groups out too. The box check refuses a shorter prompt before it loads the half.
 
 ## Inventory on both boxes
 
@@ -25,57 +29,59 @@ New-Item -ItemType Directory -Force $Evidence | Out-Null
 & ./scripts/build_windows_hip.ps1 -Source $PWD -Build $Build
 if ($LASTEXITCODE) { throw 'HIP build failed' }
 $env:PATH = "$Build;$env:VCPKG_ROOT\installed\x64-windows\bin;$env:HIP_PATH\bin;$env:PATH"
-foreach ($Exe in @('ragon-advisor-packed','ragon-packed-gpu-tests','ragon-packed-dense-gpu-tests')) {
+foreach ($Exe in @('ragon-advisor-packed','ragon-packed-gpu-tests','ragon-packed-half-gpu-tests')) {
     if (-not (Test-Path (Join-Path $Build "$Exe.exe"))) { throw "Missing HIP target $Exe" }
 }
-foreach ($Test in @('advisor_packed_ops','advisor_packed_gpu','advisor_packed_load','ragon-packed-dense-tests','ragon-packed-dense-gpu-tests','advisor_pair_switch')) {
-    & ctest --test-dir $Build --no-tests=error --output-on-failure -R "^$Test$"
-    if ($LASTEXITCODE) { throw "Missing or failing fixture $Test" }
-}
+& ./scripts/advisor_packed_fixtures.ps1 -Build $Build
+if ($LASTEXITCODE) { throw 'Missing or failing fixture' }
 if ((Get-FileHash (Join-Path $Half 'manifest.json') -Algorithm SHA256).Hash.ToLowerInvariant() -ne $Pin) { throw 'Unexpected pack' }
-$Config = Join-Path $Evidence 'packed-check.toml'
-[IO.File]::WriteAllText($Config, "[features]`nadvisor_windows_pair = true`n")
-$Launch = @('scripts/advisor_pair_launch.py','--config',$Config,'--cuts','24','--engine',(Join-Path $Build 'ragon-advisor-packed.exe'))
-$StageArgs = @('--stage',"$Stage",'--manifest-sha256',$Pin)
-$Receipt = & python @Launch --packed-check inventory @StageArgs
+& ./scripts/advisor_packed_half.ps1 -Stage $Stage -Build $Build -Pin $Pin -Work $Evidence -Inventory |
+    Out-File -NoClobber -Encoding ascii (Join-Path $Evidence "inventory-$Stage-$((Get-Date).ToString('yyyyMMdd-HHmmss')).json")
 if ($LASTEXITCODE) { throw "Stage $Stage inventory refused" }
-[IO.File]::WriteAllText((Join-Path $Evidence "inventory-$Stage.json"), ($Receipt -join "`n"))
 ```
 
-Read both receipts before loading either half. Each must report at least 98,304 MiB dedicated. Compare the two different `machine` digests. The inventory hashes the Windows installation identity locally and refuses an unreadable identity. Inventory records memory and the supplied manifest digest; keep the separate file hash check above. The engine charges the larger of measured adapter occupancy and 256 MiB, preserves 12 GiB dedicated, a further 64 MiB driver margin, and 10 GiB each of available host memory and commit. Record the OS-visible RAM and page-file configuration alongside the receipts. Required available system and process commit is the reported planned peak rounded up to MiB plus 10,240 MiB. The host must also accommodate the four pinned windows. Record the page file on **each** box.
+The fixture script needs Python 3.11+ with NumPy. It also runs the two long fixtures, the only ones that leave groups out and replay that. Plain `ctest` reports a long fixture without NumPy as skipped, and a skip is not a pass here.
+
+Read both receipts before loading either half. Each must report at least 98,304 MiB dedicated. Compare the two different `machine` digests. The inventory hashes the Windows installation identity locally and refuses an unreadable identity. Inventory records memory and the supplied manifest digest; keep the separate file hash check above. The engine charges the larger of measured adapter occupancy and 256 MiB, preserves 12 GiB dedicated, a further 64 MiB driver margin, and 10 GiB each of available host memory and commit. Record the OS-visible RAM and page-file configuration alongside the receipts. Required available system and process commit is the reported planned peak rounded up to MiB plus 10,240 MiB. The host must also hold the four pinned windows and the check's own rows, about 0.6 GiB for a front half and 2,100 tokens. The check counts those rows before it allocates anything. Record the page file on **each** box.
 
 ```powershell
+$Now = (Get-Date).ToString('yyyyMMdd-HHmmss')
 Get-CimInstance Win32_OperatingSystem | Select-Object TotalVisibleMemorySize,FreePhysicalMemory |
-    Out-File (Join-Path $Evidence "ram-$Stage.txt")
+    Out-File -NoClobber (Join-Path $Evidence "ram-$Stage-$Now.txt")
 Get-CimInstance Win32_PageFileUsage | Select-Object AllocatedBaseSize,CurrentUsage,PeakUsage |
-    Out-File (Join-Path $Evidence "pagefile-$Stage.txt")
+    Out-File -NoClobber (Join-Path $Evidence "pagefile-$Stage-$Now.txt")
 ```
 
-## Single-box load, projection and residual
+## One half alone
 
-Copy the other stage's receipt into the evidence directory before proceeding. Run within one hour of the receipts, with the other box idle. A receipt from this installation is refused even when its stage is correct. The same receipt may be reused on the designated pair through 3,600 seconds after inventory. Repeat the inventory if either reading expires. Each command rechecks local admission and releases its allocations on exit. Save exit codes and complete logs.
+Copy the other stage's newest receipt to `$Evidence\peer.json`. A later run may replace that copy, because each block records the receipt it used in the journal. Run within one hour of the receipts, with the other box idle. A receipt from this installation is refused even when its stage is correct. The same receipt may be reused on the designated pair through 3,600 seconds after inventory. Repeat the inventory if either reading expires.
 
 ```powershell
-$Peer = Join-Path $Evidence "inventory-$(1-$Stage).json"
-$LoadArgs = @('--ckpt',$Half,'--peer-preflight',$Peer)
-foreach ($Mode in @('load','projection')) {
-    & python @Launch --packed-check $Mode @StageArgs @LoadArgs 2>&1 |
-        Tee-Object (Join-Path $Evidence "$Mode-$Stage.log")
-    if ($LASTEXITCODE) { throw "$Mode refused or failed" }
-}
-if ($Stage -eq 0) {
-    $Reference = Read-Host 'Pinned reference directory'
-    $ReferencePin = Read-Host 'Reference SHA-256 from the CPU run'
-    foreach ($Mode in @('prefill','decode')) {
-        & python @Launch --packed-check $Mode @StageArgs @LoadArgs --reference $Reference --reference-sha256 $ReferencePin 2>&1 |
-            Tee-Object (Join-Path $Evidence "$Mode-0.log")
-        if ($LASTEXITCODE) { throw "$Mode parity failed" }
-    }
-}
+$Reference = Read-Host 'Reference directory of this half'
+$ReferencePin = Read-Host 'Reference SHA-256 from the CPU run'
+& ./scripts/advisor_packed_half.ps1 -Stage $Stage -Build $Build -Pin $Pin -Work $Evidence -Half $Half `
+    -Reference $Reference -ReferencePin $ReferencePin -Minutes 45
 ```
+
+Exit code 0 means every check passed and 1 means a miss. 75 means the time limit ended the run between two layers. The same command with a fresh receipt then continues at the next layer. `half.log` keeps every line of all runs. A run that could not write all of it exits 1, and so does one that did not start. `-Minutes` takes 1 to 45, so that a load, the layers and one layer of overrun fit in a 60-minute hold of the box.
+
+`$Evidence\journal` records the finished layers of one check with every line they printed: this executable, stage, pack and reference. A layer counts only after its block passed the memory check, and a block is recorded only together with its memory reading: the receipt, the adapter's use at the start and its peak, the least memory left, the shared usage before the first pinned window and after each of the four. Each later run first repeats the recorded lines, so the part of `half.log` from the last `start=` to `exit=0` is the whole evidence, even when an earlier log was lost. A record that misses a line, a part of a line or a part of a reading is refused. A layer that runs again after a killed block must leave the same rows, and a miss printed by the killed block still fails the check. Another build, pack or reference needs a new evidence directory. So does a run that failed its memory check. The check creates each rows file under a name of its own, refuses a name that is taken or whose creation its record does not show, and never removes or overwrites a file, because its content does not prove who wrote it. So the rows of every layer stay, about 69 MB per layer for 2,100 tokens. The script likewise only adds to `half.log`, and refuses a `packed-check.toml` with other text.
 
 The load record gives the planned terms, maximum sampled adapter-wide dedicated usage and minimum sampled host, system and process commit headroom. The forced-spill trace on a 65,360 MiB dedicated carve-out recorded 21,461 to 30,389 MiB in the engine process's PDH shared counter. The DXGI LOCAL budget there was 113,383 MiB. The expectation that DXGI NON_LOCAL stays zero on this adapter is an inference. No NON_LOCAL measurement or packed-window pinning measurement is available.
 
-On the first authorized Windows run, retain the `shared_bytes_before_pin` reading and the four `shared_bytes_after_pin` readings. The loader sums valid `GPU Process Memory(*)\Shared Usage` instances belonging to its PID. Missing or invalid process readings refuse admission. Each isolated 64 MiB pin may raise the reading by at most its own size. After the last pin, any rise above the measured baseline refuses the load, starting with the first device allocation. A missing reading is a reason to stop the run and record the refusal.
+The `memory` line of each block holds the `shared_bytes_before_pin` reading and the four `shared_bytes_after_pin` readings. Later runs repeat it. The loader sums valid `GPU Process Memory(*)\Shared Usage` instances belonging to its PID. Missing or invalid process readings refuse admission. Each isolated 64 MiB pin may raise the reading by at most its own size. After the last pin, any rise above the measured baseline refuses the load, starting with the first device allocation. A missing reading is a reason to stop the run and record the refusal.
 
-The projection check exercises two packed impulse inputs. On the front box the reference run checks the query projection and all four residual streams after layers 0, 1 and 2, once in prompt order and once with a persistent state per layer across one-token calls. Each token must have cosine similarity at least 0.9999 and relative L2 error at most 0.015 against the same-pack reference.
+The first run also checks two packed impulse inputs through one projection. Then each layer runs twice, in chunks of 32 tokens, with one full 65,536-token session resident:
+
+- `forced`: on the reference's own input rows.
+- `free`: on the rows the previous layer left. At the last layer this is the half's boundary.
+
+Both runs check the router by itself. The check repeats it on the host from the pack file and the exact BF16 rows the router received. Router and check follow the model's reference: the gate cast to F32, then the logits, the sigmoid and the bias in F64. A logit may be off by the bound of an F64 sum and a score by 2^-50 of itself, which is what two F64 calculations can differ by. All eight experts must be the best eight of the derived scores plus the pack's bias, with a tie to the lower expert. No tie is excused, however close. `router_scores_wrong` and `router_picks_wrong` must be 0. `router_least_margin` is the closest cutoff of the layer. Only two sums that agree to about 15 digits could fall differently on two machines, and that would be a miss with a margin near 1e-16. The ordinary router (`src/core/glm53/moe.cu`) does each step in F32, so its choice can differ where the cutoff is within an F32 rounding.
+
+Both runs are also held against the reference's own choices. `picks_differ` counts the tokens with other experts. The reference keeps the row its router received. On the same row the router must pick the same experts, and from every other row of the reference the check must derive the reference's picks. `picks_against_reference` counts the tokens that fail this and must be 0. So a different expert can only come from a different row, by rounding before the router or, in the free run, by what the layers before it left. It is counted, and each row must meet the token bounds below (`router_input_l2`). The rows of a dense layer's query projection must meet them too (`projection_l2`).
+
+In both runs each query must attend exactly the best groups of the indexer's own scores and the tokens of the unfinished group. `groups_wrong` counts the queries with another number of tokens or other groups and must be 0. `group_scores_invalid` counts the queries with a score that is not finite and must be 0 as well; the number of tokens is judged also then. Both runs count the queries that differ from the reference (`groups_differ`). In the forced run, on the reference's own rows, the number of tokens must be the same. A sparse group may differ for at most 1 % of the tokens, and only where the reference scored the exchanged groups alike, within 1e-4 of the last chosen one. `groups_with_clear_margin` counts the others and must be 0.
+
+In both runs the last eight tokens are repeated one at a time from the saved state, after everything the prompt chunk appended for them was cleared. They must leave the same bits as the prompt chunk and choose the same experts and groups. Each token of a forced layer, of the boundary, and of a router's or query projection's row in either run must have cosine similarity at least 0.9999 and relative L2 error at most 0.015. The back half then checks the stream mean with its norm, the logits and the pick of the last eight tokens, from the reference's rows and from its own. Both must meet the same bounds. One pick of the eight may differ, and only where the reference puts the two tokens closer than twice the allowed logit error. `near_ties` counts it.
+
+If only the boundary or a row of the free run misses while every forced layer passes, the model may be amplifying a difference no kernel made. Repeat the reference command with `--nudge` and without `--input`: it starts from the input the first run recorded and refuses any file changed since. It records how far the reference itself moves when each input value moves by one BF16 step: its boundary, and each layer's router input or query projection. Each token of the boundary is then judged on its own. A token inside both bounds passes, and its placebo is not asked. A token outside them passes only when it is off by at most twice its own placebo, and `excused` counts it. `over` counts every other token and fails the run. The same rule holds for each token of a router's or projection's row in the free run, against the placebo of that same row. Without a placebo a token outside the bounds fails. A placebo that is not finite is refused before anything loads, also when no token needs it. This excuses the boundary and these rows, not the head.

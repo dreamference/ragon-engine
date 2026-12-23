@@ -1,8 +1,10 @@
 #include "advisor/mac_stage_run.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <charconv>
 #include <chrono>
+#include <cstring>
 #include <exception>
 #include <mutex>
 #include <stdexcept>
@@ -18,7 +20,7 @@ namespace {
 
 constexpr int kUsageExit = 64;
 constexpr const char* kUsage =
-    "usage: RAGON_ADVISOR_MAC_CHAIN=1 ragon-mac-stage --ckpt DIR --stage 0|1|2 [--rows ID[,ID...]]   (rows: stage 0)";
+    "usage: RAGON_ADVISOR_MAC_CHAIN=1 ragon-mac-stage --ckpt DIR --stage 0|1|2 [--rows ID[,ID...]] [--run N]   (rows: stage 0)";
 
 struct Usage : std::runtime_error {
   using std::runtime_error::runtime_error;
@@ -28,6 +30,7 @@ struct Options {
   std::string dir;
   int stage = -1;
   std::vector<uint64_t> rows;
+  uint32_t positions = 0;  // of --run
 };
 
 template <class N>
@@ -42,11 +45,16 @@ Options parse(const std::vector<std::string>& args) {
   Options o;
   for (size_t i = 0; i < args.size(); i += 2) {
     const std::string& flag = args[i];
-    if (flag != "--ckpt" && flag != "--stage" && flag != "--rows") throw Usage("unknown argument " + flag);
+    if (flag != "--ckpt" && flag != "--stage" && flag != "--rows" && flag != "--run") throw Usage("unknown argument " + flag);
     if (i + 1 == args.size()) throw Usage(flag + " needs a value");
     const std::string& value = args[i + 1];
     if (flag == "--ckpt") o.dir = value;
     else if (flag == "--stage") o.stage = number<int>(value, flag);
+    else if (flag == "--run") {
+      o.positions = number<uint32_t>(value, flag);
+      if (!o.positions || o.positions > uint32_t(kMaxStageContext))
+        throw Usage("--run takes 1 to " + std::to_string(kMaxStageContext) + " positions, what is admitted");
+    }
     else
       for (size_t at = 0; at <= value.size();) {
         const size_t end = std::min(value.find(',', at), value.size());
@@ -76,6 +84,52 @@ std::string hex(std::span<const uint8_t> bytes) {
   std::string s;
   for (const uint8_t b : bytes) s += "0123456789abcdef"[b >> 4], s += "0123456789abcdef"[b & 15];
   return s;
+}
+
+// `positions` of a fixed input as one session of the stage; the digest of what it computed and what it held meanwhile.
+nlohmann::json session(MacStageModel& model, uint32_t id, uint32_t positions, StageRunner& runner) {
+  const auto start = std::chrono::steady_clock::now();
+  model.open(id);
+  const uint64_t locked = runner.locked().held;
+  uint64_t digest = 0;
+  nlohmann::json out;
+  std::vector<uint32_t> tokens;
+  std::vector<uint8_t> rows;
+  std::vector<uint64_t> digests;
+  for (uint32_t at = 0, n; at < positions; at += n) {
+    n = std::min(model.max_rows(), positions - at);
+    if (model.has_embed()) {
+      tokens.resize(n);
+      for (uint32_t i = 0; i < n; ++i) tokens[i] = uint32_t(uint64_t(at + i) * 7919 % model.vocab());
+      model.run_tokens(id, tokens.data(), n);
+    } else {
+      // The values of probe_input, which BF16 holds, running on from row to row.
+      const size_t width = model.row_bytes() / 2;
+      rows.resize(n * width * 2);
+      for (size_t i = 0; i < n * width; ++i) {
+        const float f = float(int((at * uint64_t(width) + i) * 37 % 101) - 50) / 64.0f;
+        const uint16_t v = uint16_t(std::bit_cast<uint32_t>(f) >> 16);
+        std::memcpy(&rows[2 * i], &v, 2);
+      }
+      model.run_rows(id, rows.data(), n);
+    }
+    if (model.has_head()) continue;
+    rows.resize(size_t(n) * model.row_bytes());
+    model.read_rows(rows.data());
+    digests.push_back(fnv1a(rows.data(), rows.size()));
+  }
+  if (model.has_head()) {
+    const Pick p = model.pick();
+    digest = p.digest;
+    out["token"] = p.token, out["gap"] = p.gap;
+  } else {
+    digest = fnv1a(digests.data(), digests.size() * 8);
+  }
+  model.close(id);
+  out["digest"] = digest;
+  out["seconds"] = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+  out["locked_open"] = locked, out["locked_closed"] = runner.locked().held;
+  return out;
 }
 
 int run(const Options& o, const StageMemoryPolicy& memory, const std::function<std::unique_ptr<StageRunner>()>& open,
@@ -112,8 +166,16 @@ int run(const Options& o, const StageMemoryPolicy& memory, const std::function<s
       rows.push_back({{"row", o.rows[i]}, {"weights", hex({&packed[i * w], w})}, {"scales", hex({&scales[i * s], s})}});
   }
 
-  // Nothing of the session exists yet, so its state is not part of what this process may hold.
-  const uint64_t plan = weights.plan().resident() + stage.load().table_windows + stage.load().scratch;
+  auto sessions = nlohmann::json::array();
+  if (o.positions) {
+    const ModelConfig config = read_model_config(o.dir);
+    MacStageModel model(stage, runner->layers(stage, config), config);
+    for (uint32_t id = 1; id <= 2; ++id) sessions.push_back(session(model, id, o.positions, *runner));
+  }
+
+  // Without --run there is no session, so its state is not part of what this process may hold.
+  const uint64_t admitted = weights.plan().resident() + stage.load().table_windows + stage.load().scratch + stage.load().state;
+  const uint64_t plan = o.positions ? admitted : admitted - stage.load().state;
   const uint64_t peak = runner->peak_resident();
   const auto locked = runner->locked();
   // Once more with everything still held, judged as the watchdog judges: its last look may be 100 ms old.
@@ -128,18 +190,23 @@ int run(const Options& o, const StageMemoryPolicy& memory, const std::function<s
                         {"mapped_bytes", weights.plan().mapped},
                         {"copied_bytes", weights.plan().copied},
                         {"plan_bytes", plan},
-                        {"admitted_bytes", plan + stage.load().state},
+                        {"admitted_bytes", admitted},
                         {"peak_resident_bytes", peak},
                         {"locked_bytes", locked.held},
                         {"lock_refused_bytes", locked.refused},
                         {"load_seconds", seconds},
                         {"available_mb", {{"before", readings->before}, {"lowest", readings->lowest}, {"readings", readings->count}}},
                         {"projection", {{"matrix", name}, {"out", matrix.out}, {"in", matrix.in}, {"y", y}}},
-                        {"rows", rows}}
+                        {"rows", rows},
+                        {"sessions", sessions}}
              .dump()
       << std::endl;
   if (peak > plan) {
     err << "ragon-mac-stage: the stage held " << peak << " bytes at its peak, over the " << plan << " it planned" << std::endl;
+    return 1;
+  }
+  if (o.positions && sessions[0].at("digest") != sessions[1].at("digest")) {
+    err << "ragon-mac-stage: a second session did not give the first one's values: state was left over" << std::endl;
     return 1;
   }
   return 0;
