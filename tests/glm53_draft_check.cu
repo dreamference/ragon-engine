@@ -1,6 +1,6 @@
 // Speculation on the GPU against the plain greedy run, on tests/glm53/synth_ckpt.py's checkpoint made with --mtp:
 // one stage holding every layer, the embedding, the head and the draft layer. Usage:
-//   ragon-glm53-draft-check CKPT_DIR LAST_LAYER TOKENS MAX_NEW
+//   ragon-glm53-draft-check CKPT_DIR LAST_LAYER TOKENS MAX_NEW [bf16|w8]     (the matrices' form, default the pair tool's)
 // The synthetic draft layer is random and its drafts are all rejected, so beside the stage's own drafts (K = 1, 3)
 // the check runs K = 3 with the drafts replaced by the reference answer's tokens, wrong at generated indexes
 // g % 7 == 0 or g % 5 == 2: rounds that keep 0, 1, 2 and 3 drafts, each rolled back as on the real model. The stage's draft layer still runs
@@ -88,20 +88,22 @@ bool same(const char* what, const Answer& a, const Answer& ref) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc != 5) {
-    std::fprintf(stderr, "usage: ragon-glm53-draft-check CKPT_DIR LAST_LAYER TOKENS MAX_NEW\n");
+  if (argc != 5 && argc != 6) {
+    std::fprintf(stderr, "usage: ragon-glm53-draft-check CKPT_DIR LAST_LAYER TOKENS MAX_NEW [bf16|w8]\n");
     return 2;
   }
   const std::vector<uint32_t> prompt = ids(argv[3]);
   GenerateConfig g;
   g.max_new = uint32_t(std::stoul(argv[4]));
+  const ragon::Glm53WeightFormat format = argc > 5 ? ragon::glm53_weight_format(argv[5]) : ragon::kGlm53DefaultWeights;
+  std::printf("weights %s\n", ragon::glm53_weight_format_name(format));
   bool ok = true;
   for (int chunk : {64, 4}) {
     // The reference comes from a stage built without drafts (no draft layer, no step buffers, no kept keys), freed
     // before the speculative stage loads: a fault shared by the drafting kernels cannot hide in both answers.
     Answer ref;
     {
-      Glm53StageModel off(argv[1], 0, std::stoi(argv[2]), chunk, 4096, -1, {}, 0);
+      Glm53StageModel off(argv[1], 0, std::stoi(argv[2]), chunk, 4096, format, -1, {}, 0);
       // The drafts a stage 1 admits (an OPEN's K) are the ones it was loaded for: none here.
       if (off.max_draft() != 0) {
         std::printf("FAILED: a stage loaded without drafts admits %u a step\n", off.max_draft());
@@ -115,7 +117,7 @@ int main(int argc, char** argv) {
       return 1;
     }
     std::printf("chunk %d: reference %zu tokens (stage without drafts)\n", chunk, ref.tokens.size());
-    Glm53StageModel st(argv[1], 0, std::stoi(argv[2]), chunk, 4096, -1, {}, 3);
+    Glm53StageModel st(argv[1], 0, std::stoi(argv[2]), chunk, 4096, format, -1, {}, 3);
     if (st.max_draft() != (st.has_head() ? 3u : 0u)) {
       std::printf("FAILED: a stage loaded for 3 drafts admits %u a step\n", st.max_draft());
       ok = false;

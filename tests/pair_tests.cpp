@@ -1488,6 +1488,56 @@ bool refused(const std::function<void()>& f, const std::string& word) {
   return false;
 }
 
+// Both stages take their settings from the same options (link_manifest). Equal ones connect; a pair that holds its
+// weights differently is refused at HELLO, whichever side dials, and so is a resume of the other form's answers.
+void test_weights_setting() {
+  PairSettings bf16;
+  bf16.ckpt = {{"revision", "r1"}, {"digest", "0011"}};
+  bf16.cut = 24;
+  bf16.layers = 45;
+  bf16.chunk = 512;
+  expect(bf16.weights == ragon::Glm53WeightFormat::kBf16, "weights: a pair that names no form holds bf16");
+  PairSettings w8 = bf16;
+  w8.weights = ragon::Glm53WeightFormat::kW8;
+  auto connects = [](const PairSettings& s0, const PairSettings& s1, std::string* why) {
+    const OwnKey k0 = key(), k1 = key();
+    LinkConfig c1 = config(1, true, k1, k0, 0);
+    c1.me.manifest = link_manifest(s1);
+    Link l1(c1);
+    LinkConfig c0 = config(0, false, k0, k1, l1.port());
+    c0.me.manifest = link_manifest(s0);
+    Link l0(c0);
+    const bool up = l0.wait_up(Ms(1000));
+    *why = l0.stats().last_failure + " / " + l1.stats().last_failure;
+    return up;
+  };
+  std::string why;
+  expect(connects(w8, w8, &why) && connects(bf16, bf16, &why), "weights: a pair with one setting connects");
+  expect(!connects(w8, bf16, &why) && why.find("manifest") != std::string::npos,
+         "weights: stage 0 w8 against stage 1 bf16 is refused (" + why + ")");
+  expect(!connects(bf16, w8, &why) && why.find("manifest") != std::string::npos,
+         "weights: stage 0 bf16 against stage 1 w8 is refused");
+  const PairJob a{"p1", "low", {1, 2}, 16, ""};
+  nlohmann::ordered_json line;
+  line["prompt_id"] = a.id;
+  line["effort"] = a.effort;
+  line["run"] = run_identity(w8, "aa");
+  line["prompt_sha256"] = ids_sha256(a.tokens);
+  line["max_new"] = a.max_new;
+  line["ids"] = {3};
+  std::istringstream same(line.dump());
+  expect(read_answered(same, run_identity(w8, "aa")).size() == 1, "weights: a resume with the same setting is kept");
+  expect(refused([&] { std::istringstream in(line.dump()); read_answered(in, run_identity(bf16, "aa")); }, "weights"),
+         "weights: a resume with the other setting is refused");
+  // A shared split names every cut and the chunk beside the weights; the Spark pair's record has no such key.
+  PairSettings cuts = bf16;
+  cuts.stage_cuts = {8, 24};
+  expect(link_manifest(cuts).find(" stage cuts [8,24] of 45 weights bf16 chunk 512") != std::string::npos,
+         "weights: a shared split's manifest (" + link_manifest(cuts) + ")");
+  expect(run_identity(cuts, "aa").at("stage_cuts") == cuts.stage_cuts && !run_identity(w8, "aa").contains("stage_cuts"),
+         "weights: only a shared split's run names its cuts");
+}
+
 // The pair tool's run record: renders judged against the reference hash; resume only into the same run identity.
 void test_run_record() {
   expect(ids_sha256({1, 2, 154820}) == "710d038521d72e31297720d0ff460970bc2da3f39fe8fe4a3da2a19ecc98173e",
@@ -4824,7 +4874,8 @@ int main(int argc, char** argv) {
                {"quiescent-adoption", test_quiescent_adoption},
                {"epoch-release", test_epoch_release}, {"pending-cleanup", test_pending_cleanup},
                {"wrong", test_wrong},           {"kill", test_kill},       {"pick", test_pick},
-               {"run", test_run_record},        {"cap", test_session_cap}, {"release", test_release},
+               {"run", test_run_record},        {"weights", test_weights_setting},
+               {"cap", test_session_cap}, {"release", test_release},
                {"forced", test_forced},         {"forced-jobs", test_forced_jobs},
                {"reuse", test_reuse_hit_miss_partial}, {"reuse-bound", test_reuse_bound},
                {"reuse-restart", test_reuse_restart}, {"reuse-stage1-off", test_reuse_stage1_off},

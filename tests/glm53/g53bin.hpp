@@ -10,6 +10,13 @@
 
 namespace ragon::test {
 
+inline float bf16_to_f(uint16_t b) {
+  uint32_t u = static_cast<uint32_t>(b) << 16;
+  float f;
+  std::memcpy(&f, &u, 4);
+  return f;
+}
+
 struct G53Array {
   int dtype = 0;  // 0 f32, 1 i32, 2 u8, 3 bf16
   std::vector<uint32_t> dims;

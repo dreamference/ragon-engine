@@ -58,6 +58,18 @@ struct Glm53Config {
   static Glm53Config from_file(const std::string& path);
 };
 
+// How a stage holds the checkpoint's BF16 matrices: at 8 bits a weight (core/glm53/w8.cuh), or as stored. The two give
+// different answers, so one launch setting picks it for both stages of a pair.
+enum class Glm53WeightFormat { kW8, kBf16 };
+constexpr const char* glm53_weight_format_name(Glm53WeightFormat f) {
+  return f == Glm53WeightFormat::kW8 ? "w8" : "bf16";
+}
+// What a pair holds without --weights. bf16 has the blocked prompt kernel (core/glm53/linear_blocked.hpp), w8 has not:
+// 41,236 prompt tokens take 120 s against 211 s.
+inline constexpr Glm53WeightFormat kGlm53DefaultWeights = Glm53WeightFormat::kBf16;
+// "w8" or "bf16"; throws std::invalid_argument on anything else.
+Glm53WeightFormat glm53_weight_format(const std::string& name);
+
 // One stage of the sequential pair: target layers [layer_begin, layer_end), plus the embedding (stage 0) or the
 // final norm, the head and the MTP layer (last stage).
 struct Glm53Stage {

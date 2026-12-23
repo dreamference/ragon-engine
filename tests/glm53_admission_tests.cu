@@ -240,12 +240,13 @@ void admission_plan(const Glm53Config& c, const std::string& config_dir) {
     used = own.path;
     const std::string dir = write_headers(c, config_dir, own.path);
     const Glm53Stage st = stage(44, 45, true);
-    const Glm53LoadPlan lp = Glm53Weights::plan(dir, c, st);
+    const Glm53LoadPlan lp = Glm53Weights::plan(dir, c, st, Glm53WeightFormat::kBf16);
     // Slots 0 and 1 hold the largest projection (16 MiB) up to their 64 MiB floor; slot 2 is the amax's 4,096 bytes.
     check(lp.transient == Uploader::staging_bytes() + 2 * (size_t(64) << 20) + 4096,
           "the load plan's transient bytes = staging + slots 0, 1 and 2 (" + std::to_string(lp.transient) + ")");
     const int K = 3, sessions = 0;
-    const size_t held = advisor::Glm53StageModel::plan_bytes(dir, 44, 44, kChunk, kContext, sessions, -1, {}, K);
+    const size_t held = advisor::Glm53StageModel::plan_bytes(dir, 44, 44, kChunk, kContext, sessions,
+                                                               Glm53WeightFormat::kBf16, -1, {}, K);
     const size_t rest = lp.held + lp.transient + Glm53Model::scratch_plan(c, st, kChunk, kContext) +
                         size_t(kChunk) * (c.hc_mult * c.hidden * 2 + 4) +
                         size_t(kChunk) * c.hidden * 2;  // rows, hidden
