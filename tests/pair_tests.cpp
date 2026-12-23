@@ -77,7 +77,8 @@ static void note_fault() { g_any_at[g_any_fired.fetch_add(1) % 4096] = std::this
 // thread's role (which end's I/O thread, stage 1's server, another). While g_sites_on is set, an allocation of an
 // unspared thread (or of g_sites_thread alone) whose place never failed fails there and then: whatever the timing, no
 // place is met and left out. As a trial's first failure each of a place's first kRuns runs counts as one of its own. The
-// table is fixed: recording allocates nothing.
+// table is fixed: recording allocates nothing. `met` and `ever` outlive a sweep: together the fault and the reconnect
+// sweep fail every place that either of them met, also behind a failure that ends the connection (unfailed()).
 constexpr int kSites = 4096, kFaults = 64;  // kFaults: at most, in one trial
 constexpr unsigned kRuns = 8, kBehind = 1u << kRuns;
 enum Role { kIo0 = 1, kIo1, kServer, kOther };
@@ -87,6 +88,7 @@ struct AllocSite {
   std::atomic<unsigned> runs{0};    // in this trial
   std::atomic<unsigned> done{0};    // one bit a run that failed first in a trial; kBehind: one behind another failure
   std::atomic<bool> counts{false};  // met where it should fail
+  std::atomic<bool> met{false}, ever{false};  // met at all, and failed, since forget_sites()
   std::atomic<void*> pc[24]{};
 };
 struct SiteRun {
@@ -159,17 +161,19 @@ static bool site_fails() {
     if (old == key) break;
   }
   AllocSite& s = g_sites[at];
+  s.met = true;
   const unsigned run = ++s.runs, bit = run <= kRuns ? 1u << (run - 1) : 0;
   int faults = g_faults;
   do {
-    if (faults > 0 && (g_lasting || (g_behind_role && (role != g_behind_role || g_failed[0].site < 0 ||
-                                                       g_sites[g_failed[0].site].role != role)))) return false;
+    if (faults > 0 && s.ever && (g_lasting || (g_behind_role && (role != g_behind_role || g_failed[0].site < 0 ||
+                                                                 g_sites[g_failed[0].site].role != role)))) return false;
     s.counts = true;
     const bool again = faults == 0 && g_again.site == at && g_again.run == run;
     if (faults >= kFaults || !(again || (faults == 0 ? bit && !(s.done & bit) : !s.done))) return false;
   } while (!g_faults.compare_exchange_weak(faults, faults + 1));
   g_failed[faults].set(at, run);
   s.done |= faults == 0 ? bit : kBehind;
+  s.ever = true;
   return true;
 }
 
@@ -190,10 +194,9 @@ void* operator new(std::size_t n) {
     ++g_sites_in;
     const auto only = g_sites_thread.load();
     const bool fails = g_sites_on && (only == std::thread::id{} || only == std::this_thread::get_id()) && site_fails();
-    if (fails && g_lasting) {
+    if (fails && g_lasting && ++g_fail_fired == 1) {  // the first failure's thread has no memory from here on
       g_fail_thread = std::this_thread::get_id();
       g_fail_on = true;
-      ++g_fail_fired;
     }
     --g_sites_in;
     if (fails) throw std::bad_alloc();
@@ -3806,6 +3809,26 @@ std::string site_name(const AllocSite& s) {
 
 bool faulted() { return g_faults > 0; }
 
+// Forgets every place. A sweep that does not call it adds its places to those of the sweeps before it.
+void forget_sites() {
+  for (AllocSite& s : g_sites) {
+    s.key = 0;
+    s.met = s.ever = false;
+  }
+}
+
+// The places met since forget_sites() that no trial ever failed, whether or not a sweep counted them.
+std::string unfailed(int* met) {
+  std::string out;
+  *met = 0;
+  for (const AllocSite& s : g_sites) {
+    if (!s.key || !s.met) continue;
+    ++*met;
+    if (!s.ever) out += "\n  never failed in any sweep: role " + std::to_string(s.role) + site_name(s);
+  }
+  return out;
+}
+
 // A trial's allocations count, and fail, from here to Spared::calm().
 void arm() {
   for (AllocSite& s : g_sites) s.runs = 0;
@@ -3820,11 +3843,10 @@ void arm() {
 // meets it, and the failure before it is then repeated until it was the only one. The sweep ends when kQuiet trials in a
 // row met no new place; a place that was met and never failed is a failure of the sweep. `lasting`: from the fault on,
 // that thread has no memory at all, so nothing counts behind it. `only`: that thread's allocations alone. `behind`: the
-// role that g_behind_role names.
+// role that g_behind_role names. A place that no sweep has failed yet fails behind another failure in every mode.
 Swept sweep(bool lasting, const std::function<std::string()>& trial, std::thread::id only = {}, int behind = 0) {
   constexpr int kQuiet = 8, kTries = 40;
   for (AllocSite& s : g_sites) {
-    s.key = 0;
     s.done = 0;
     s.counts = false;
   }
@@ -3889,8 +3911,10 @@ bool released_once(RawStage0& r) {
 // reuse of a prompt stage 1 does not hold (it stores a point and evicts another), and one that resumes at a stored point.
 // Then the same with the thread out of memory from there on, so that the ERROR cannot be made either. Behind a failure
 // only the server's work counts here: one on an I/O thread ends the connection, and the reconnect sweep fails what follows.
+// A place that neither has failed yet fails here all the same: the two sweeps see different ends of a connection.
 void test_fault_sweep() {
   Spared spared;
+  forget_sites();
   g_ping = Ms(5);  // a PING, its PONG and its time fall into every trial
   struct Mode {
     const char* name;
@@ -4019,6 +4043,9 @@ void test_fault_sweep() {
       }
     }
   }
+  int met = 0;
+  const std::string never = unfailed(&met);
+  expect(met > 0 && never.empty(), "fault sweep: each of the " + std::to_string(met) + " places met failed" + because(never));
   g_ping = Ms(100);
 }
 
@@ -4053,6 +4080,10 @@ void test_reconnect_sweep() {
          "reconnect sweep: faults reached the dialer and the acceptor (" + std::to_string(w.others.size()) + " threads, " +
              std::to_string(w.on[kOther]) + ") and both I/O threads (" + std::to_string(w.on[kIo0]) + ", " +
              std::to_string(w.on[kIo1]) + ")");
+  int met = 0;  // with the fault sweep's places, when it ran before
+  const std::string never = unfailed(&met);
+  expect(met >= w.sites && never.empty(), "reconnect sweep: each of the " + std::to_string(met) +
+                                              " places this and the fault sweep met failed" + because(never));
   g_ping = Ms(100);
 }
 
@@ -4135,6 +4166,7 @@ void test_sustained_oom() {
 // others) or holds the prompt. Whatever the fault left of the store, it then serves the prompt again and ends without
 // memory.
 void test_driver_sweep() {
+  forget_sites();
   const auto p = prompt_of(10, 92);
   const auto want = standin::reference(kModel, p, 6);
   std::vector<uint32_t> truth = p;
@@ -4197,6 +4229,7 @@ void test_driver_sweep() {
           check(a.end == Answer::End::kFailed && a.code == Code::kOom, "a fault and no failed answer with oom");
           check(a.tokens.size() <= want.size() && std::equal(a.tokens.begin(), a.tokens.end(), want.begin()),
                 "a failed answer with tokens the reference does not have");
+          check(!a.why.empty() && a.picks.size() == a.tokens.size(), "a failed answer without a reason or a token's pick");
           partial += !a.tokens.empty() && a.tokens.size() < want.size();
         }
         closes += a.why == "could not queue CLOSE" && a.tokens == want;
@@ -4260,6 +4293,33 @@ void test_driver_early_oom() {
   Spared::calm();
   expect(g_fail_fired > 0 && !threw && a.end == Answer::End::kFailed && a.code == Code::kOom && a.tokens.empty(),
          "driver, early oom: a failed answer with oom, no exception");
+}
+
+// A model's error is reported with its text; without memory for that text the answer fails with oom, never without a
+// reason.
+void test_model_error_oom() {
+  const auto p = prompt_of(10, 92);
+  for (const bool failing : {false, true}) {
+    Standin whole(0, 1, kReuseChunk);
+    const std::runtime_error error("a model error with a text that no string holds in place");
+    g_fail_fired = 0;
+    whole.set_on_run([&] {
+      if (failing) {
+        g_fail_thread = std::this_thread::get_id();
+        g_fail_nth = 1;
+      }
+      throw error;
+    });
+    Driver d(whole, nullptr);
+    const Answer a = d.generate(p, gen(4));
+    const bool fired = g_fail_fired > 0;
+    Spared::calm();
+    expect(a.end == Answer::End::kFailed && fired == failing && a.code == (failing ? Code::kOom : Code::kProtocol) &&
+               (failing ? a.why == "out of memory" : a.why.find("a model error with a text") != std::string::npos) &&
+               whole.open_count() == 0,
+           std::string("model error") + (failing ? ", no memory for its text: oom and a reason" : ": protocol and its text") +
+               " (" + ragon::link::code_name(a.code) + ", \"" + a.why + "\")");
+  }
 }
 
 // A filled store ends without one allocation: its destructor could not report a failure.
@@ -4589,7 +4649,7 @@ int main(int argc, char** argv) {
 
                {"fault-sweep", test_fault_sweep}, {"reconnect-sweep", test_reconnect_sweep},
                {"sustained-oom", test_sustained_oom}, {"driver-sweep", test_driver_sweep}, {"arena-oom", test_arena_oom},
-               {"driver-early-oom", test_driver_early_oom}, {"reuse-teardown", test_reuse_teardown},
+               {"driver-early-oom", test_driver_early_oom}, {"model-error-oom", test_model_error_oom}, {"reuse-teardown", test_reuse_teardown},
                {"session-fuzz", test_session_fuzz},
                {"session-table", test_session_table}, {"retired-credit", test_retired_credit},
                {"draft-position", test_draft_position}, {"open-order", test_open_order}};
