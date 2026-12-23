@@ -129,7 +129,9 @@ def experts(x, w, l, c, emit):
     order = np.argsort(picks, axis=-1, kind="stable")
     picks = np.take_along_axis(picks, order, -1)
     share = np.take_along_axis(share, order, -1)
-    choice = np.sort(sigmoid(f32(x) @ f32(gate).T) + bias, -1)
+    logits = f32(x) @ f32(gate).T
+    emit(f"router_{l}.f32", logits.astype(np.float32))
+    choice = np.sort(sigmoid(logits) + bias, -1)
     margin = choice[:, -count] - choice[:, -count - 1]
     emit(f"picks_{l}.u16", picks.astype(np.uint16))
     emit(f"picks_margin_{l}.f32", margin.astype(np.float32))

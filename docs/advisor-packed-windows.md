@@ -70,7 +70,7 @@ On the first authorized Windows run, retain the `shared_bytes_before_pin` readin
 
 The first run also checks two packed impulse inputs through one projection. Then each layer runs twice, in chunks of 32 tokens, with one full 65,536-token session resident:
 
-- `forced`: on the reference's own input rows. The chosen experts and sparse groups must be the reference's. A choice may differ only where the reference's own margin is below 1e-4, and for at most 1 % of the tokens. `with_clear_margin` counts the differing choices that this margin does not excuse.
+- `forced`: on the reference's own input rows. The chosen experts and sparse groups must be the reference's. At most 1 % of the tokens may differ. A differing group is excused only where the reference's own margin is below 1e-4, a differing expert only where that margin is below twice what the token's expert scores moved. The router's logits must meet the stream bounds below. `with_clear_margin` counts the differing choices that this margin does not excuse.
 - `free`: on the rows the previous layer left. At the last layer this is the half's boundary.
 
 In both runs the last eight tokens are repeated one at a time from the saved state and must leave the same bits as the prompt chunk. Each token of a forced layer and of the boundary must have cosine similarity at least 0.9999 and relative L2 error at most 0.015. The back half then checks the stream mean with its norm, the logits and the pick of the last eight tokens, from the reference's rows and from its own.
