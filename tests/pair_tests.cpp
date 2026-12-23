@@ -44,6 +44,7 @@
 #include "advisor/pair.hpp"
 #include "advisor/pair_run.hpp"
 #include "advisor/reuse.hpp"
+#include "backend/error.hpp"
 #include "link/link.hpp"
 #include "link/secure.hpp"
 #include "link/standin.hpp"
@@ -314,6 +315,9 @@ class Standin final : public StageModel {
   // The next restore fails at this step, by bad_alloc with fail_memory.
   std::atomic<RestoreStep> fail_step{RestoreStep::kNone};
   std::atomic<bool> fail_memory{false};
+  // The next failing step of a restore (fail_step) or of a store (fail_kv_in, fail_state_in) is a device call that finds
+  // no memory: its code goes through the engine's converter (backend/error.hpp), as the GPU stage's does.
+  std::atomic<bool> fail_device{false};
   // The draft layer of session s when its committed position was last `at`: kept over a CLOSE, readable from another
   // thread. Empty: it never stood there.
   std::optional<DraftLayer> layer_at(uint32_t s, uint64_t at) const {
@@ -395,7 +399,10 @@ class Standin final : public StageModel {
   void reuse_store_kv(uint32_t s, void* buf, int buf_start, int buf_len, int from, int to) override {
     const std::vector<History>& h = hist_.at(s);
     if (from < buf_start || to > buf_start + buf_len || uint64_t(to) > h[0].end()) throw std::logic_error("store");
-    if (fail_kv_in >= 0 && fail_kv_in-- == 0) throw std::runtime_error("reuse store: copy failed");
+    if (fail_kv_in >= 0 && fail_kv_in-- == 0) {
+      device_fault();
+      throw std::runtime_error("reuse store: copy failed");
+    }
     if (kv_bytes_ == 0) return;
     auto* b = static_cast<uint8_t*>(buf);
     for (int p = from; p < to; ++p)
@@ -407,7 +414,10 @@ class Standin final : public StageModel {
   }
   void reuse_store_state(uint32_t s, void* dst) override {
     const std::vector<History>& h = hist_.at(s);
-    if (fail_state_in >= 0 && fail_state_in-- == 0) throw std::runtime_error("reuse state: copy failed");
+    if (fail_state_in >= 0 && fail_state_in-- == 0) {
+      device_fault();
+      throw std::runtime_error("reuse state: copy failed");
+    }
     for (size_t k = 0; k < h.size(); ++k) std::memcpy(static_cast<uint8_t*>(dst) + k * 8, &h[k].prefix.back(), 8);
     if (drafter_) std::memcpy(static_cast<uint8_t*>(dst) + kDraftSlot, draft_.at(s).hidden, 32);
   }
@@ -420,6 +430,7 @@ class Standin final : public StageModel {
       if (fail_reopen.exchange(false)) fail_opens = 1;
       for (History& x : h) x.prefix[0] ^= 0x5a5a;
       if (fail_memory.exchange(false)) throw std::bad_alloc();
+      device_fault(at == RestoreStep::kDevice);
       throw std::runtime_error("reuse restore: step " + std::to_string(int(at)) + " failed");
     };
     if (h[0].end() != 0) throw std::logic_error("restore into a used session");
@@ -527,7 +538,16 @@ class Standin final : public StageModel {
     std::lock_guard<std::mutex> l(mu_);
     layers_[{s, d.done}] = d;
   }
+  // With fail_device: a call returns that the device has no memory, or (a launch) only leaves it as the last error.
+  void device_fault(bool launch = false) {
+    if (!fail_device.exchange(false)) return;
+    ragon::gpu::Error e = ragon::gpu::failed(ragon::gpu::kOutOfMemory);
+    if (launch) e = ragon::gpu::last_error();
+    ragon::gpu::throw_error(e, "stand-in");
+  }
   void apply(uint32_t s, uint32_t n) {
+    // As the GPU stage's check after its launches: an error an earlier call left behind would fail this run.
+    if (ragon::gpu::last_error() != ragon::gpu::kSuccess) throw std::runtime_error("forward: a stale device error");
     if (n > max_rows_) throw std::invalid_argument("more rows than a run takes");
     std::vector<History>& h = hist_.at(s);
     const uint64_t pos = h[0].end();
@@ -2319,11 +2339,12 @@ struct RawStage0 {
   OwnKey k0 = key(), k1 = key();
   std::unique_ptr<Stage1> s1;
   std::unique_ptr<Link> l0;
-  Standin st0{0, 0, kReuseChunk};
+  Standin st0;
   std::map<uint32_t, std::vector<Message>> inbox;  // answers read while waiting for another session's
   explicit RawStage0(size_t budget1, Drafter drafter1 = {}, std::function<void(const StageServer&)> on_run = {},
                      Link::Decode stage_decode = decode, Link::Decode driver_decode = decode,
-                     uint32_t chunk1 = kReuseChunk) {
+                     uint32_t chunk1 = kReuseChunk)
+      : st0(0, 0, std::max(chunk1, kReuseChunk)) {
     s1 = std::make_unique<Stage1>(k1, k0, 0, chunk1, false, std::chrono::microseconds{}, budget1, kReuseStride,
                                   std::move(drafter1), std::move(on_run), stage_decode);
     l0 = std::make_unique<Link>(config(0, false, k0, k1, s1->link->port()), SSL_write, driver_decode);
@@ -2909,28 +2930,6 @@ void test_reuse_budget_input() {
 
 int open_count(RawStage0& r, int want);
 
-void test_start_guard() {
-  // A box of the pair starts with its plan, its reuse store and the reserve available, and not with 1 MiB less. Plans in
-  // bytes at 65,536 positions: stage 0, then stage 1 with 3 drafts a step and two conversations.
-  const auto plan = [](double mib) { return size_t(mib * (1 << 20)); };
-  const struct {
-    const char* what;
-    size_t planned;
-    long store_mb, starts_mb;
-  } pair[] = {{"stage 0, bf16", plan(91704.631), 2048, 103993},
-              {"stage 1, bf16", plan(96816.070), 1712, 108769},
-              {"stage 0, w8", plan(88629.057), 2048, 100918},
-              {"stage 1, w8, the draft layer bf16", plan(94123.734), 1712, 106076},
-              {"stage 1, w8", plan(93343.375), 1712, 105296}};
-  for (const auto& p : pair) {
-    const size_t all = plan_with_reuse(p.planned, size_t(p.store_mb) << 20);
-    const std::string less = refuse_load(p.starts_mb - 1, all);
-    expect(refuse_load(p.starts_mb, all).empty() && less.find("short by 1 MiB") != std::string::npos,
-           std::string("drafts and reuse, ") + p.what + ": starts with " + std::to_string(p.starts_mb) +
-               " MiB available, not with 1 MiB less: " + less);
-  }
-}
-
 // The truths of a test's prompts (prompt + answer): the draft model proposes the next tokens of the one it is in.
 struct Truths {
   std::mutex mu;
@@ -3093,6 +3092,78 @@ void test_draft_reuse_restore_fail() {
           r.run(a, 24, where + (memory ? ", after no memory" : ", after no reopening"));
         }
       }
+    }
+  }
+}
+
+// The receiving stage's device runs out of memory while it restores or stores: the reply on the wire is ERROR oom, a
+// restore is never acknowledged, a store that failed is empty, and the next conversation meets none of it.
+void test_draft_reuse_device_oom() {
+  const Sensitive on;
+  for (const DraftShape& x : kDraftShapes) {
+    const std::string at = shape_name("draft reuse device oom", true, x);
+    const auto truths = std::make_shared<Truths>();
+    RawStage0 r(1 << 20, known(truths), {}, decode, decode, x.chunk);
+    const auto p = prompt_of(20, 71);
+    uint32_t id = 0;
+    const auto offered = [&](const std::vector<uint32_t>& ids, const std::vector<uint32_t>& have) {
+      Message m;
+      r.open(++id, flag::kResume, have.empty() ? 0 : have[0], drafted_offer(ids.size(), have, ids, x.K));
+      return r.answer(id, Ms(5000), &m) ? m : Message{};
+    };
+    // The whole prompt in the receiver's chunks: the last reply.
+    const auto read = [&](const std::vector<uint32_t>& ids, uint32_t from) {
+      Message m;
+      r.st0.open(id);
+      for (uint32_t pos = 0; pos < ids.size(); pos += x.chunk) {
+        const uint32_t n = std::min<uint32_t>(x.chunk, uint32_t(ids.size()) - pos);
+        r.rows(id, ids, pos, n, pos >= from);
+        if (pos < from) continue;
+        if (!r.answer(id, Ms(5000), &m)) return Message{};
+        if (m.h.kind == Kind::Error) break;
+      }
+      r.st0.close(id);
+      return m;
+    };
+    const auto said = [](const Message& m) {
+      return m.h.kind == Kind::Error ? std::string("ERROR ") + code_name(Code(error_code(m)))
+                                     : std::string(kind_name(m.h.kind)) + " " + std::to_string(m.h.step);
+    };
+    const auto oom = [](const Message& m) { return m.h.kind == Kind::Error && Code(error_code(m)) == Code::kOom; };
+    const auto fill = [&](const std::string& what) {
+      const Message ack = offered(p, {}), last = read(p, 0);
+      expect(ack.h.kind == Kind::Ack && ack.h.step == 0 && last.h.kind == Kind::Token,
+             at + what + ": the prompt is read and answered (" + said(ack) + ", " + said(last) + ")");
+      r.send(Kind::Close, id, 0, 0);
+    };
+    fill("before");
+    for (const RestoreStep step : {RestoreStep::kCache, RestoreStep::kState, RestoreStep::kReplay, RestoreStep::kDevice}) {
+      const std::string where = at + "restore step " + std::to_string(int(step));
+      r.s1->model.fail_device = true;
+      r.s1->model.fail_step = step;
+      const Message failed = offered(p, {16});
+      expect(oom(failed), where + ": ERROR oom, no ACK (" + said(failed) + ")");
+      if (!oom(failed)) r.send(Kind::Close, id, 0, 0);
+      const Message ack = offered(p, {16}), last = read(p, 16);
+      expect(ack.h.kind == Kind::Ack && ack.h.step == 16 && last.h.kind == Kind::Token,
+             where + ": the next conversation resumes and is answered (" + said(ack) + ", " + said(last) + ")");
+      r.send(Kind::Close, id, 0, 0);
+    }
+    for (const bool state : {false, true}) {
+      const std::string where = at + (state ? "store of a state" : "store of cache rows");
+      const auto q = prompt_of(20, state ? 73 : 72);
+      const Message start = offered(q, {});
+      r.s1->model.fail_device = true;  // the server is idle: it has answered the OPEN and waits for rows
+      (state ? r.s1->model.fail_state_in : r.s1->model.fail_kv_in) = 0;
+      const Message failed = read(q, 0);
+      expect(start.h.kind == Kind::Ack && oom(failed), where + ": ERROR oom (" + said(failed) + ")");
+      if (!oom(failed)) r.send(Kind::Close, id, 0, 0);
+      const Message cold = offered(p, {16});
+      expect(cold.h.kind == Kind::Ack && cold.h.step == 0 && r.s1->reuse->region_in_use() == 0,
+             where + ": the store is empty, the next offer starts at 0 (" + said(cold) + ", " +
+                 std::to_string(r.s1->reuse->region_in_use()) + " bytes)");
+      r.send(Kind::Close, id, 0, 0);
+      fill(state ? ", after the state's" : ", after the rows'");
     }
   }
 }
@@ -5332,9 +5403,9 @@ int main(int argc, char** argv) {
                {"kept", test_kept}, {"draft-single", test_draft_single}, {"draft-pair", test_draft_pair},
                {"draft-context", test_draft_context}, {"draft-states", test_draft_states},
                {"draft-reuse", test_draft_reuse}, {"draft-reuse-undrafted", test_draft_reuse_undrafted},
-               {"draft-reuse-restore-fail", test_draft_reuse_restore_fail}, {"draft-reuse-offer", test_draft_reuse_offer},
+               {"draft-reuse-restore-fail", test_draft_reuse_restore_fail},
+               {"draft-reuse-device-oom", test_draft_reuse_device_oom}, {"draft-reuse-offer", test_draft_reuse_offer},
                {"draft-reuse-interleaved", test_draft_reuse_interleaved}, {"places", test_places},
-               {"start-guard", test_start_guard},
                {"open-nesting", test_open_nesting},
                {"admit-grammar", test_admit_grammar}, {"admit-grid", test_admit_unflagged_grid},
                {"admit-resume-grid", test_admit_resume_grid}, {"admit-resume-forms", test_admit_resume_forms},

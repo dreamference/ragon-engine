@@ -9,7 +9,7 @@
 // With CHUNK (2, 4 or 512; a checkpoint made with synth_ckpt.py --mtp) the same with drafts instead, K = 3 or, at chunk
 // 2, 1: the draft layer of a resumed conversation is byte for byte the one that read the whole prompt (its rows, its
 // groups' keys, its kept hidden rows and its cursor) at the resume point and at every later one, and each step's
-// proposals are the same.
+// proposals are the same. There every device call of a restore and of a store also fails once as out of memory.
 #include <cstdio>
 #include <cstdlib>
 #include <map>
@@ -25,6 +25,51 @@
 #include "core/glm53_model.hpp"
 
 using namespace ragon::advisor;
+
+// Rule of the injected failures: while g_calls >= 0 each wrapped runtime call takes one off, and the one that finds 0
+// reports that the device has no memory. As the runtime's own, a failed call stays the last error until it is read; a
+// failure of cudaGetLastError itself is a launch that failed before it.
+int g_calls = -1, g_failed = 0, g_failed_launches = 0;
+bool g_pending = false;
+#ifdef RAGON_FAIL_DEVICE_CALLS
+static bool fails() {
+  if (g_calls < 0 || g_calls-- > 0) return false;
+  ++g_failed;
+  return true;
+}
+static bool fails_and_stays() {
+  if (!fails()) return false;
+  g_pending = true;
+  return true;
+}
+extern "C" {
+cudaError_t __real_cudaMemcpy(void*, const void*, size_t, cudaMemcpyKind);
+cudaError_t __real_cudaMemcpyAsync(void*, const void*, size_t, cudaMemcpyKind, cudaStream_t);
+cudaError_t __real_cudaMemcpy2DAsync(void*, size_t, const void*, size_t, size_t, size_t, cudaMemcpyKind, cudaStream_t);
+cudaError_t __real_cudaDeviceSynchronize();
+cudaError_t __real_cudaGetLastError();
+cudaError_t __wrap_cudaMemcpy(void* d, const void* s, size_t n, cudaMemcpyKind k) {
+  return fails_and_stays() ? cudaErrorMemoryAllocation : __real_cudaMemcpy(d, s, n, k);
+}
+cudaError_t __wrap_cudaMemcpyAsync(void* d, const void* s, size_t n, cudaMemcpyKind k, cudaStream_t q) {
+  return fails_and_stays() ? cudaErrorMemoryAllocation : __real_cudaMemcpyAsync(d, s, n, k, q);
+}
+cudaError_t __wrap_cudaMemcpy2DAsync(void* d, size_t dp, const void* s, size_t sp, size_t w, size_t h, cudaMemcpyKind k,
+                                     cudaStream_t q) {
+  return fails_and_stays() ? cudaErrorMemoryAllocation : __real_cudaMemcpy2DAsync(d, dp, s, sp, w, h, k, q);
+}
+cudaError_t __wrap_cudaDeviceSynchronize() {
+  return fails_and_stays() ? cudaErrorMemoryAllocation : __real_cudaDeviceSynchronize();
+}
+cudaError_t __wrap_cudaGetLastError() {
+  const cudaError_t e = __real_cudaGetLastError();
+  if (std::exchange(g_pending, false)) return cudaErrorMemoryAllocation;
+  if (!fails()) return e;
+  ++g_failed_launches;
+  return cudaErrorMemoryAllocation;
+}
+}
+#endif
 
 namespace {
 
@@ -62,16 +107,35 @@ struct DraftBytes {
   bool operator==(const DraftBytes&) const = default;
 };
 
+// Device calls count against `calls` while this lives; what is left goes back to it.
+struct Failing {
+  int& calls;
+  explicit Failing(int& c) : calls(c) { g_calls = c; }
+  ~Failing() { calls = std::exchange(g_calls, -1); }
+};
+
 // The next restore gets no recurrent state: the runtime refuses the null copy after the cache copies ran, a real
 // failed call with a part of the prefix already in the session. Or it fails after the whole of it (fail_late).
 class FaultStage final : public Glm53StageModel {
  public:
   using Glm53StageModel::Glm53StageModel;
   bool fail_restore = false, fail_late = false;
+  int oom_restore = -1, oom_store = -1;  // the device call of the next restores or stores, from 0, that finds no memory
+  void reuse_store_kv(uint32_t session, void* buf, int buf_start, int buf_len, int from, int to) override {
+    const Failing f(oom_store);
+    Glm53StageModel::reuse_store_kv(session, buf, buf_start, buf_len, from, to);
+  }
+  void reuse_store_state(uint32_t session, void* dst) override {
+    const Failing f(oom_store);
+    Glm53StageModel::reuse_store_state(session, dst);
+  }
   void reuse_restore(uint32_t session, const std::vector<ragon::PrefixKvTree::Segment>& segments, int n,
                      const void* state, const std::vector<uint32_t>& prompt) override {
     const bool fail = std::exchange(fail_restore, false);
-    Glm53StageModel::reuse_restore(session, segments, n, fail ? nullptr : state, prompt);
+    {
+      const Failing f(oom_restore);
+      Glm53StageModel::reuse_restore(session, segments, n, fail ? nullptr : state, prompt);
+    }
     if (std::exchange(fail_late, false)) throw std::runtime_error("the restore's last check");
     if (max_draft()) keep(session, true);
   }
@@ -102,7 +166,7 @@ class FaultStage final : public Glm53StageModel {
 // Drafts and reuse on one stage holding every layer and the draft layer, against the same stage without a store.
 void drafted(const std::string& dir, int last, ragon::Glm53WeightFormat format, int chunk) {
   const int K = chunk == 2 ? 1 : 3;
-  FaultStage st(dir, 0, last, chunk, kContext, format, -1, {}, K);
+  FaultStage st(dir, 0, last, chunk, kContext, format, -1, {}, K, true);
   std::printf("drafts, chunk %d, K %d: state %.1f MB, %zu bytes a position\n", chunk, K, st.reuse_state_bytes() / 1e6,
               st.reuse_kv_bytes());
   PrefixReuse reuse(st, size_t(512) << 20, kStride);
@@ -164,6 +228,38 @@ void drafted(const std::string& dir, int last, ragon::Glm53WeightFormat format, 
       run(a, 2560, "a after the failed restore");
     }
   }
+#ifdef RAGON_FAIL_DEVICE_CALLS
+  if (chunk != 2) {
+    // Memory runs out at each device call of a restore, then of a store, until none is left to fail: oom each time, no
+    // resume from a half restored prefix, a store that failed is empty, and the next conversation meets no stale error.
+    run(a, 2560, "a before the device runs out of memory");
+    for (const bool store : {false, true}) {
+      const auto s = tokens(1024, 31);
+      std::string wrong;
+      int n = 0;
+      const int launches = g_failed_launches;
+      for (;; ++n) {
+        const int before = g_failed;
+        (store ? st.oom_store : st.oom_restore) = n;
+        const Answer f = cached.generate(store ? s : a, g);
+        st.oom_store = st.oom_restore = -1;
+        if (g_failed == before) break;
+        if (f.end != Answer::End::kFailed || f.code != ragon::link::Code::kOom || !f.tokens.empty())
+          wrong += " call " + std::to_string(n) + ": " + ragon::link::code_name(f.code) + " (" + f.why + ")";
+        if (store && reuse.region_in_use()) wrong += " call " + std::to_string(n) + ": the store is not empty";
+        const Answer next = cached.generate(store ? tokens(40, 32) : a, g);
+        if (next.end == Answer::End::kFailed || next.reused != (store ? 0u : 2560u))
+          wrong += " after call " + std::to_string(n) + ": resumed at " + std::to_string(next.reused) + " " + next.why;
+      }
+      // A restore's replay launches kernels, whose failures only its last check sees: that one has to be among them.
+      if (!store && g_failed_launches == launches) wrong += " no check of the replay's launches";
+      expect(n > 8 && wrong.empty(), std::string(store ? "a store" : "a restore") + " without device memory at each of its " +
+                                         std::to_string(n) + " device calls: oom" + (wrong.empty() ? "" : "; WRONG:" + wrong));
+    }
+    run(a, 0, "a after the stores failed");
+    run(a, 2560, "a again");
+  }
+#endif
   // Two conversations, their chunks interleaved: each point holds its own conversation's last hidden rows.
   const std::vector<uint32_t> two[2] = {tokens(1024, 21), tokens(1024, 22)};
   DraftState ds[2];

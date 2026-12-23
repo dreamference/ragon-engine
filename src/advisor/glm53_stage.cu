@@ -4,6 +4,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "backend/error.hpp"
 #include "backend/runtime.hpp"
 #include "core/glm53_config.hpp"
 #include "core/glm53_model.hpp"
@@ -13,7 +14,7 @@ namespace ragon::advisor {
 namespace {
 
 void check(gpu::Error e, const std::string& what) {
-  if (e != gpu::kSuccess) throw std::runtime_error("glm53 stage: " + what + ": " + gpu::error_string(e));
+  if (e != gpu::kSuccess) gpu::throw_error(e, "glm53 stage: " + what);
 }
 
 template <typename T>
@@ -27,7 +28,7 @@ T* device(size_t count, const char* what) {
 
 Glm53StageModel::Glm53StageModel(const std::string& dir, int first, int last, int max_chunk, int max_context,
                                  Glm53WeightFormat format, int index, const std::vector<std::string>& local_shards,
-                                 int draft)
+                                 int draft, bool reuse)
     : max_context_(max_context), draft_(draft) {
   const Glm53Config cfg = Glm53Config::from_file(dir + "/config.json");
   if (first < 0 || last < first || last >= cfg.layers) {
@@ -43,7 +44,7 @@ Glm53StageModel::Glm53StageModel(const std::string& dir, int first, int last, in
   head_ = last == cfg.layers - 1;
   const ragon::Glm53Stage st{index < 0 ? int(!embed_) : index, first, last + 1, embed_, head_, head_ && draft > 0};
   w_ = std::make_unique<Glm53Weights>(dir, cfg, st, format, local_shards);
-  m_ = std::make_unique<Glm53Model>(*w_, max_chunk, max_context, draft > 0 ? draft + 1 : 0);
+  m_ = std::make_unique<Glm53Model>(*w_, max_chunk, max_context, draft > 0 ? draft + 1 : 0, reuse);
   row_bytes_ = uint32_t(cfg.hc_mult) * cfg.hidden * 2;
   max_rows_ = uint32_t(max_chunk);
   vocab_ = cfg.vocab;
@@ -63,14 +64,14 @@ void Glm53StageModel::check_split(int layers, const std::vector<int>& cuts, int 
 
 size_t Glm53StageModel::plan_bytes(const std::string& dir, int first, int last, int max_chunk, int max_context,
                                    int sessions, Glm53WeightFormat format, int index,
-                                   const std::vector<std::string>& local_shards, int draft) {
+                                   const std::vector<std::string>& local_shards, int draft, bool reuse) {
   const Glm53Config cfg = Glm53Config::from_file(dir + "/config.json");
   const bool head = last == cfg.layers - 1;
   const ragon::Glm53Stage st{index < 0 ? int(first != 0) : index, first, last + 1, first == 0, head, head && draft > 0};
   const Glm53LoadPlan lp = Glm53Weights::plan(dir, cfg, st, format, local_shards);
   const size_t rows = size_t(max_chunk) * cfg.hc_mult * cfg.hidden * 2 + size_t(max_chunk) * sizeof(int);
   return lp.held + lp.transient + Glm53Model::scratch_plan(cfg, st, max_chunk, max_context) +
-         size_t(sessions) * Glm53Model::session_plan(cfg, st, max_context, draft > 0 ? draft + 1 : 0) + rows +
+         size_t(sessions) * Glm53Model::session_plan(cfg, st, max_context, draft > 0 ? draft + 1 : 0, reuse) + rows +
          // The head's logits twice: logits_ on the device and host_logits_ (unified memory counts against the same pool).
          (st.head ? 2 * size_t(draft + 1) * cfg.vocab * 4 : 0) +
          (st.draft ? size_t(max_chunk) * cfg.hidden * 2 : 0);
@@ -244,6 +245,7 @@ uint32_t Glm53StageModel::reuse_align() const { return reuse_sizes().kpool; }
 
 void* Glm53StageModel::reuse_region(size_t bytes) {
   if (reuse_region_) throw std::logic_error("glm53 stage: the reuse region is taken once");
+  if (w_->draft() && !m_->keeps_hidden()) throw std::logic_error("glm53 stage: a drafting stage loaded without reuse");
   reuse_region_ = device<uint8_t>(bytes, "reuse region");
   return reuse_region_;
 }
