@@ -2,11 +2,11 @@
 
 import hashlib
 import json
-from pathlib import Path
 import struct
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
 FMT = "ragon-advisor-nvfp4-i8-v2"
 PROJ = ("gate_proj", "up_proj", "down_proj")
@@ -83,15 +83,15 @@ def generate(root, stage):
         )
         return sha(manifest)
 
-    return key, tensors, groups, shard, idx, sign
+    return key, tensors, groups, shard, sign
 
 
 def inspect(exe, root, stage):
-    key, ts, groups, shard, idx, sign = generate(root, stage)
+    key, ts, groups, shard, sign = generate(root, stage)
 
     def run(digest, success, which=stage):
         r = subprocess.run(
-            [exe, root, str(which), digest], capture_output=True, text=True
+            [exe, root, str(which), digest], check=False, capture_output=True, text=True
         )
         assert (r.returncode == 0) == success, (r.returncode, r.stderr)
         return r.stdout.splitlines()
@@ -156,7 +156,9 @@ def full_plans(exe, root):
         assert list(map(int, got)) == [weights, weights + runtime + (384 << 20)]
         del tensors[next(iter(tensors))]
         document(idx, data)
-        bad = subprocess.run([exe, "plan", str(stage), idx], capture_output=True)
+        bad = subprocess.run(
+            [exe, "plan", str(stage), idx], check=False, capture_output=True
+        )
         assert bad.returncode != 0
 
 
