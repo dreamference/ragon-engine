@@ -730,6 +730,29 @@ void test_sender(const std::string& path) {
     sender.finish();
     check(count(writer.frames(1, 1000), "queue_full") == 1, "the last drops are told when the sender ends");
   }
+  {  // the end waits for the records still queued: the server's process ends soon after it
+    Writer writer(path, false);
+    SpanSender sender(path);
+    const std::string record = "{\"n\":\"" + std::string(4000, 'x') + "\"}";
+    for (int i = 0; i < 100; ++i) {  // more than the socket and the queue hold: the rest is counted
+      sender.send(record);
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    std::thread late([&] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(200));
+      writer.read_now();
+    });
+    const auto t0 = std::chrono::steady_clock::now();
+    sender.finish();
+    const double waited = seconds(t0);
+    late.join();
+    check(waited > 0.1 && waited < 0.9, "the end waited " + std::to_string(waited) + " s for a writer that reads after 0.2 s");
+    long records = 0;
+    const auto got = writer.frames(100, 1000);
+    for (const json& f : got) records += f.contains("n");
+    check(records + count(got, "queue_full") + count(got, "unavailable") == 100 && records > 0,
+          std::to_string(records) + " of 100 records arrive and the others are counted");
+  }
   for (const std::string& bad : {std::string(), std::string(300, 'a')}) {
     bool refused = false;
     try {
