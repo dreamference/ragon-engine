@@ -541,18 +541,20 @@ Verdict admit_terminal(const Header& h, const std::vector<uint8_t>& p) {
 }
 
 void copy_prompt(const std::vector<uint8_t>& payload, const OpenVerdict& v, std::vector<uint32_t>* ids) {
-  ids->resize(v.k > 0 ? v.prompt : 0);
-  if (!ids->empty()) std::memcpy(ids->data(), payload.data() + v.ids_at, ids->size() * 4);
+  ids->clear();
+  if (v.resume) {
+    ids->reserve(v.prompt);
+    each_id(payload, v.tokens_at, [&](uint32_t id) { ids->push_back(id); });
+  } else if (v.k > 0) {
+    ids->resize(v.prompt);
+    std::memcpy(ids->data(), payload.data() + v.ids_at, ids->size() * 4);
+  }
 }
 
-void copy_offer(const std::vector<uint8_t>& payload, const OpenVerdict& v, std::vector<uint32_t>* tokens,
-                std::vector<uint32_t>* have) {
-  tokens->clear();
+void copy_points(const std::vector<uint8_t>& payload, const OpenVerdict& v, std::vector<uint32_t>* have) {
   have->clear();
   if (!v.resume) return;
-  tokens->reserve(v.prompt);
   have->reserve(v.have);
-  each_id(payload, v.tokens_at, [&](uint32_t id) { tokens->push_back(id); });
   each_id(payload, v.have_at, [&](uint32_t at) { have->push_back(at); });
 }
 

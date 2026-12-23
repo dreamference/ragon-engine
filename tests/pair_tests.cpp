@@ -270,6 +270,25 @@ bool g_kv_sensitive = false;
 size_t g_kv_bytes = 64;
 uint64_t g_context = 1 << 20;
 int g_draft_cap = -1;
+// g_draft_sensitive: what a stand-in drafts also depends on every row of its draft layer's cache (one draft in three is
+// made wrong by them), so a wrong row changes the proposals.
+bool g_draft_sensitive = false;
+
+// A stand-in's draft layer as a conversation leaves it: row p is made of the target's row p and the token at p + 1, as
+// the real layer's cache; `done` rows are committed, those after them are a step's own drafts. `hidden` keeps the
+// target's last four rows, row p in slot p % 4.
+struct DraftLayer {
+  std::vector<uint64_t> rows;
+  uint64_t done = 0;
+  uint64_t hidden[4] = {};
+  std::vector<uint32_t> read;  // the tokens the committed rows read: the conversation's at 1, 2, ...
+  bool operator==(const DraftLayer& o) const {
+    return done == o.done && std::equal(hidden, hidden + 4, o.hidden) && read == o.read && rows.size() >= done &&
+           o.rows.size() >= done && std::equal(rows.begin(), rows.begin() + long(done), o.rows.begin());
+  }
+};
+// The steps of a restore that can fail.
+enum class RestoreStep : int { kNone, kCache, kState, kReplay, kDevice };
 
 // Stages [first, last] of the stand-in model as one StageModel; `skip_first` drops the first stage's arithmetic
 // (a stage that skipped a layer must change the tokens).
@@ -292,6 +311,17 @@ class Standin final : public StageModel {
   // The next restores that throw. Each leaves what a real one can: wrong history at position 0, which position() does
   // not show and only a newly opened conversation is free of.
   std::atomic<int> fail_restores{0};
+  // The next restore fails at this step, by bad_alloc with fail_memory.
+  std::atomic<RestoreStep> fail_step{RestoreStep::kNone};
+  std::atomic<bool> fail_memory{false};
+  // The draft layer of session s when its committed position was last `at`: kept over a CLOSE, readable from another
+  // thread. Empty: it never stood there.
+  std::optional<DraftLayer> layer_at(uint32_t s, uint64_t at) const {
+    std::lock_guard<std::mutex> l(mu_);
+    const auto it = layers_.find({s, at});
+    return it == layers_.end() ? std::nullopt : std::optional<DraftLayer>(it->second);
+  }
+  std::atomic<uint32_t> last_opened{0};
   // The next openings that find no device memory, counted from now or, with fail_reopen, from the next failed restore.
   std::atomic<int> fail_opens{0};
   std::atomic<bool> fail_reopen{false};
@@ -309,11 +339,12 @@ class Standin final : public StageModel {
     }
     hist_[s] = std::vector<History>(last_ - first_ + 1);
     opened.push_back(s);
+    last_opened = s;
     open_ = int(hist_.size());
   }
   void close(uint32_t s) override {
     hist_.erase(s);
-    seen_.erase(s);
+    draft_.erase(s);
     open_ = int(hist_.size());
   }
   std::vector<uint32_t> opened;  // the sessions in the order opened; read it once the stage has answered them
@@ -352,7 +383,11 @@ class Standin final : public StageModel {
   // sizes are padded so the store's budget, not the arena's 256-byte rounding, decides what fits.
   size_t reuse_kv_bytes() const override { return kv_bytes_; }
   size_t reuse_state_bytes() const override { return 256; }
-  uint32_t reuse_align() const override { return 2; }
+  uint32_t reuse_align() const override { return drafter_ ? 4 : 2; }
+  bool reuse_complete(uint32_t s) const override {
+    const auto it = draft_.find(s);
+    return !drafter_ || (it != draft_.end() && it->second.done == position(s));
+  }
   void* reuse_region(size_t bytes) override {
     region_.assign(bytes, 0);
     return region_.data();
@@ -366,15 +401,27 @@ class Standin final : public StageModel {
     for (int p = from; p < to; ++p)
       for (size_t k = 0; k < h.size(); ++k)
         std::memcpy(b + size_t(p - buf_start) * 64 + k * 8, &h[k].prefix[size_t(p) + 1], 8);
+    // Row p - 4 of the draft layer under position p: it read the token at p - 3, which this position's key covers.
+    for (int p = std::max(from, 4); drafter_ && p < to; ++p)
+      std::memcpy(b + size_t(p - buf_start) * 64 + kDraftSlot, &draft_.at(s).rows.at(size_t(p) - 4), 8);
   }
   void reuse_store_state(uint32_t s, void* dst) override {
     const std::vector<History>& h = hist_.at(s);
     if (fail_state_in >= 0 && fail_state_in-- == 0) throw std::runtime_error("reuse state: copy failed");
     for (size_t k = 0; k < h.size(); ++k) std::memcpy(static_cast<uint8_t*>(dst) + k * 8, &h[k].prefix.back(), 8);
+    if (drafter_) std::memcpy(static_cast<uint8_t*>(dst) + kDraftSlot, draft_.at(s).hidden, 32);
   }
   void reuse_restore(uint32_t s, const std::vector<ragon::PrefixKvTree::Segment>& segs, int n,
-                     const void* state) override {
+                     const void* state, const std::vector<uint32_t>& prompt) override {
     std::vector<History>& h = hist_.at(s);
+    const RestoreStep fault = fail_step.exchange(RestoreStep::kNone);
+    const auto step = [&](RestoreStep at) {
+      if (fault != at) return;
+      if (fail_reopen.exchange(false)) fail_opens = 1;
+      for (History& x : h) x.prefix[0] ^= 0x5a5a;
+      if (fail_memory.exchange(false)) throw std::bad_alloc();
+      throw std::runtime_error("reuse restore: step " + std::to_string(int(at)) + " failed");
+    };
     if (h[0].end() != 0) throw std::logic_error("restore into a used session");
     if (fail_restores > 0) {
       --fail_restores;
@@ -400,6 +447,34 @@ class Standin final : public StageModel {
       if (h[k].end() != uint64_t(n)) throw std::logic_error("restore: segments do not cover the prefix");
     }
     if (corrupt_restore_pos >= 0 && corrupt_restore_pos + 1 < n) h[0].prefix[size_t(corrupt_restore_pos) + 1] ^= 1;
+    if (drafter_) {
+      DraftLayer& d = draft_[s] = {};
+      for (const auto& g : segs)
+        for (int p = std::max(g.from, 4); p < g.to; ++p) {
+          uint64_t v = 0;
+          std::memcpy(&v, static_cast<const uint8_t*>(g.buf) + size_t(p - g.buf_start) * 64 + kDraftSlot, 8);
+          d.rows.push_back(v);
+        }
+      if (d.rows.size() != size_t(n) - 4) throw std::logic_error("restore: segments do not cover the draft layer");
+      step(RestoreStep::kCache);
+      std::memcpy(d.hidden, static_cast<const uint8_t*>(state) + kDraftSlot, 32);
+      step(RestoreStep::kState);
+      d.done = uint64_t(n) - 4;
+      d.read.assign(prompt.begin() + 1, prompt.begin() + n - 3);
+      const uint32_t calls = std::min<uint32_t>(4, max_rows_);
+      for (uint32_t i = 0; i < 4; i += calls) {
+        if (i + calls >= 4) step(RestoreStep::kReplay);  // the last call: what earlier ones wrote is there
+        for (uint32_t j = i; j < std::min(4u, i + calls); ++j) {
+          const uint64_t p = uint64_t(n) - 4 + j;
+          read_row(d, d.hidden[p % 4], prompt.at(p + 1));
+        }
+      }
+      record(s, d);
+    } else {
+      step(RestoreStep::kCache);
+      step(RestoreStep::kState);
+    }
+    step(RestoreStep::kDevice);
   }
   void rewind(uint32_t s, uint64_t pos) override {
     if (fail_rewind.exchange(false)) throw std::bad_alloc();
@@ -413,15 +488,45 @@ class Standin final : public StageModel {
   void draft(uint32_t s, uint32_t rows, const uint32_t* next, uint32_t k, uint32_t* out) override {
     if (!drafter_) throw std::logic_error("no draft model");
     if (rows == 0 || rows > n_) throw std::logic_error("draft over rows the last run did not have");
-    std::vector<uint32_t>& seen = seen_[s];
-    seen.resize(hist_.at(s)[0].end() - n_);  // the draft model's own state drops what follows the run's start
-    seen.insert(seen.end(), next, next + rows);
-    if (k > 1 && seen.size() + k - 1 > context_) throw std::length_error("a draft step past the context");
-    if (k) drafter_(seen, k, out);
+    DraftLayer& d = draft_[s];
+    const uint64_t start = hist_.at(s)[0].end() - n_;  // what follows the run's start is dropped
+    d.rows.resize(start);
+    d.read.resize(start);
+    d.done = start;
+    for (uint32_t i = 0; i < rows; ++i) {
+      const uint64_t h = fnv1a(rows_.data() + size_t(i) * kModel.floats(), kModel.row_bytes);
+      d.hidden[(start + i) % 4] = h;
+      read_row(d, h, next[i]);
+    }
+    record(s, d);
+    if (k > 1 && d.read.size() + k - 1 > context_) throw std::length_error("a draft step past the context");
+    if (k == 0) return;
+    drafter_(d.read, k, out);
+    for (uint32_t i = 0; i < k; ++i) {
+      uint64_t sum = 0;
+      for (uint64_t v : d.rows) sum = sum * 31 + v;
+      if (g_draft_sensitive && (sum ^ (sum >> 32)) % 3 == 0) out[i] = (out[i] + 1) % kModel.vocab;
+      if (i + 1 < k) d.rows.push_back(mix(d.rows.back(), out[i]));  // a step's own drafts, not committed
+    }
   }
   int rewinds() const { return rewinds_; }
 
  private:
+  static constexpr size_t kDraftSlot = 48;  // of a position's 64 bytes and of the state: after both stages' histories
+  static uint64_t mix(uint64_t h, uint32_t token) {
+    const uint64_t v[2] = {h, token};
+    return fnv1a(v, sizeof v);
+  }
+  static void read_row(DraftLayer& d, uint64_t hidden, uint32_t token) {
+    d.rows.push_back(mix(hidden, token));
+    d.read.push_back(token);
+    ++d.done;
+  }
+  void record(uint32_t s, const DraftLayer& d) {
+    if (!g_draft_sensitive) return;
+    std::lock_guard<std::mutex> l(mu_);
+    layers_[{s, d.done}] = d;
+  }
   void apply(uint32_t s, uint32_t n) {
     if (n > max_rows_) throw std::invalid_argument("more rows than a run takes");
     std::vector<History>& h = hist_.at(s);
@@ -456,7 +561,9 @@ class Standin final : public StageModel {
   std::chrono::microseconds per_run_;
   Drafter drafter_;
   std::function<void()> on_run_;
-  std::map<uint32_t, std::vector<uint32_t>> seen_;
+  std::map<uint32_t, DraftLayer> draft_;
+  mutable std::mutex mu_;
+  std::map<std::pair<uint32_t, uint64_t>, DraftLayer> layers_;
   std::atomic<int> rewinds_{0};
   std::vector<float> rows_;
   uint32_t n_ = 0;
@@ -510,10 +617,11 @@ struct Stage1 {
       : link(std::make_unique<Link>(config(1, true, k1, k0, port), SSL_write, decode_in)),
         model(1, 1, chunk, skip_first, per_run, std::move(drafter)) {
     if (reuse_bytes) reuse = std::make_unique<PrefixReuse>(model, reuse_bytes, stride);
-    server = std::make_unique<StageServer>(model, *link, StageServer::kMaxSessions, reuse.get());
+    server = std::make_unique<StageServer>(model, *link, places(), reuse.get());
     if (on_run) model.set_on_run([this, on_run] { on_run(*server); });
     thread = std::thread([this] { server->run(); });
   }
+  size_t places() const { return StageServer::sessions_for(model.max_draft() > 0, reuse != nullptr); }
   // The acceptor looks for the end every 100 ms while nobody connects. A connection that says nothing has it in a
   // handshake, which stop() cuts at once: the sweeps end a few hundred pairs.
   ~Stage1() {
@@ -2214,8 +2322,9 @@ struct RawStage0 {
   Standin st0{0, 0, kReuseChunk};
   std::map<uint32_t, std::vector<Message>> inbox;  // answers read while waiting for another session's
   explicit RawStage0(size_t budget1, Drafter drafter1 = {}, std::function<void(const StageServer&)> on_run = {},
-                     Link::Decode stage_decode = decode, Link::Decode driver_decode = decode) {
-    s1 = std::make_unique<Stage1>(k1, k0, 0, kReuseChunk, false, std::chrono::microseconds{}, budget1, kReuseStride,
+                     Link::Decode stage_decode = decode, Link::Decode driver_decode = decode,
+                     uint32_t chunk1 = kReuseChunk) {
+    s1 = std::make_unique<Stage1>(k1, k0, 0, chunk1, false, std::chrono::microseconds{}, budget1, kReuseStride,
                                   std::move(drafter1), std::move(on_run), stage_decode);
     l0 = std::make_unique<Link>(config(0, false, k0, k1, s1->link->port()), SSL_write, driver_decode);
     l0->wait_up(Ms(3000));
@@ -2265,6 +2374,15 @@ std::string offer(size_t prompt_tokens, const std::vector<uint32_t>& have, const
       .dump();
 }
 
+// The same with drafts: `draft` a step, the driver's context.
+std::string drafted_offer(size_t prompt_tokens, const std::vector<uint32_t>& have, const std::vector<uint32_t>& tokens,
+                          uint32_t draft, uint64_t context = 4096) {
+  nlohmann::json j = nlohmann::json::parse(offer(prompt_tokens, have, tokens));
+  j["draft"] = draft;
+  j["context"] = context;
+  return j.dump();
+}
+
 uint32_t error_code(const Message& m) {
   uint32_t c = 0;
   if (m.h.kind == Kind::Error && m.payload.size() >= 4) std::memcpy(&c, m.payload.data(), 4);
@@ -2272,8 +2390,8 @@ uint32_t error_code(const Message& m) {
 }
 
 // A stage 1 without reuse still answers an OPEN that carries the reuse fields (resume from 0) instead of leaving
-// stage 0 waiting; the pair tool's manifest keeps such a pair from connecting at all. A RESUME OPEN that names drafts
-// is refused there too (ERROR protocol, opening nothing), as by a stage with a store: speculation does not resume.
+// stage 0 waiting; the pair tool's manifest keeps such a pair from connecting at all. A RESUME OPEN whose drafts are
+// not exactly the offer's two members is refused there too (ERROR protocol, opening nothing), as by a stage with a store.
 void test_reuse_stage1_off() {
   {
     ReusePair r(1 << 20, 0, false);
@@ -2293,10 +2411,9 @@ void test_reuse_stage1_off() {
     std::string what;
   };
   const auto bytes = [](const std::string& x) { return std::vector<uint8_t>(x.begin(), x.end()); };
-  // "draft" behind a field the offer grammar refuses (a fraction, a string, a repeat) is named all the same.
   const std::string reuse_tail = R"("reuse":{"stride":8,"have":[],"tokens":[]}})";
   const Try tries[] = {
-      {300, bytes(with_draft), "the offer with \"draft\":3"},
+      {300, bytes(with_draft), "the offer with \"draft\":3 and no \"context\""},
       {301, drafted, "a drafted OPEN's payload (K = 3, the ids after the JSON)"},
       {303, bytes(R"({"prompt_tokens":30.0,"draft":3,)" + reuse_tail), "\"draft\" after \"prompt_tokens\":30.0"},
       {304, bytes(R"({"context":"x","draft":3})"), "\"draft\" after \"context\":\"x\""},
@@ -2307,8 +2424,8 @@ void test_reuse_stage1_off() {
     const bool got = r.answer(t.session, Ms(2000), &m);
     const std::string why = got && m.payload.size() > 4 ? std::string(m.payload.begin() + 4, m.payload.end()) : "";
     expect(got && m.h.kind == Kind::Error && Code(error_code(m)) == Code::kProtocol &&
-               why.find("with drafts") != std::string::npos && r.s1->model.open_count() == 0,
-           std::string("reuse, stage 1 without: a RESUME OPEN naming drafts is refused by ERROR protocol, opening "
+               why.find("not exactly") != std::string::npos && r.s1->model.open_count() == 0,
+           std::string("reuse, stage 1 without: a RESUME OPEN with drafts in another form is refused by ERROR protocol, opening "
                        "nothing: ") + t.what + " (" + why + ")");
   }
   r.open(306, flag::kResume, 0, offer(30, {}, p));
@@ -2790,69 +2907,294 @@ void test_reuse_budget_input() {
          "reuse budget: the guard rounds a partial MiB up (5 GiB + 1 byte needs 5,121 MiB)");
 }
 
-// Speculation and context reuse are refused together: the store holds no cache of the draft layer, so a resumed
-// conversation's draft layer would not have read the prefix. The driver refuses before it opens anything; stage 1
-// answers a RESUME OPEN that names drafts by ERROR protocol, opening nothing; each feature alone still runs there.
-void test_draft_reuse_refused() {
-  const auto p = prompt_of(30, 91);
-  const auto ref = standin::reference(kModel, p, 10);
-  {
-    Standin whole(0, 1, kReuseChunk, false, {}, never(p));
-    PrefixReuse r(whole, 1 << 20, kReuseStride);
-    Driver d(whole, nullptr, &r);
-    bool refused = false;
-    try {
-      d.generate(p, drafted(10, 3));
-    } catch (const std::invalid_argument&) {
-      refused = true;
-    }
-    expect(refused && whole.open_count() == 0, "draft with reuse: the driver refuses K = 3 before it opens anything");
-    const Answer a = d.generate(p, gen(10));
-    expect(a.end == Answer::End::kMaxNew && a.tokens == ref, "draft with reuse: the same driver runs K = 0");
+int open_count(RawStage0& r, int want);
+
+void test_start_guard() {
+  // A box of the pair starts with its plan, its reuse store and the reserve available, and not with 1 MiB less. Plans in
+  // bytes at 65,536 positions: stage 0, then stage 1 with 3 drafts a step and two conversations.
+  const auto plan = [](double mib) { return size_t(mib * (1 << 20)); };
+  const struct {
+    const char* what;
+    size_t planned;
+    long store_mb, starts_mb;
+  } pair[] = {{"stage 0, bf16", plan(91704.631), 2048, 103993},
+              {"stage 1, bf16", plan(96816.070), 1712, 108769},
+              {"stage 0, w8", plan(88629.057), 2048, 100918},
+              {"stage 1, w8, the draft layer bf16", plan(94123.734), 1712, 106076},
+              {"stage 1, w8", plan(93343.375), 1712, 105296}};
+  for (const auto& p : pair) {
+    const size_t all = plan_with_reuse(p.planned, size_t(p.store_mb) << 20);
+    const std::string less = refuse_load(p.starts_mb - 1, all);
+    expect(refuse_load(p.starts_mb, all).empty() && less.find("short by 1 MiB") != std::string::npos,
+           std::string("drafts and reuse, ") + p.what + ": starts with " + std::to_string(p.starts_mb) +
+               " MiB available, not with 1 MiB less: " + less);
   }
-  {
-    RawStage0 r(1 << 20);
-    nlohmann::json j = nlohmann::json::parse(offer(30, {}, p));
-    j["draft"] = 3;
-    r.open(198, flag::kResume, 0, j.dump());
-    Message m;
-    const bool got = r.answer(198, Ms(2000), &m);
-    const std::string why = got && m.payload.size() > 4 ? std::string(m.payload.begin() + 4, m.payload.end()) : "";
-    expect(got && m.h.kind == Kind::Error && Code(error_code(m)) == Code::kProtocol &&
-               why.find("with drafts") != std::string::npos && r.s1->model.open_count() == 0,
-           "draft with reuse: stage 1 refuses a RESUME OPEN with drafts by ERROR protocol, opening nothing (" + why +
-               ")");
-    // So is one naming drafts behind a field the offer's check would refuse first: the reason is still the drafts.
-    r.open(199, flag::kResume, 0, R"({"prompt_tokens":30.0,"draft":3,"reuse":{"stride":8,"have":[],"tokens":[]}})");
-    const bool got4 = r.answer(199, Ms(2000), &m);
-    const std::string why4 = got4 && m.payload.size() > 4 ? std::string(m.payload.begin() + 4, m.payload.end()) : "";
-    expect(got4 && m.h.kind == Kind::Error && Code(error_code(m)) == Code::kProtocol &&
-               why4.find("with drafts") != std::string::npos && r.s1->model.open_count() == 0,
-           "draft with reuse: stage 1 refuses \"draft\" after \"prompt_tokens\":30.0 for its drafts (" + why4 + ")");
-    // The same OPEN without drafts is admitted: ACK at 0.
-    r.open(201, flag::kResume, 0, offer(30, {}, p));
-    const bool acked = r.answer(201, Ms(2000), &m) && m.h.kind == Kind::Ack && m.h.step == 0;
-    expect(acked, "draft with reuse: the RESUME OPEN without drafts is answered by ACK 0");
-    r.send(Kind::Close, 201, 0, 0);
-    for (int i = 0; i < 100 && r.s1->model.open_count() != 0; ++i) std::this_thread::sleep_for(Ms(10));
-    // An unflagged OPEN with drafts (valid: K = 3, its ids after the JSON) asks for no reuse, but this stage keeps a
-    // store and so no draft layer: refused before it opens anything. Unflagged OPENs are not answered when admitted.
-    r.send(Kind::Open, 202, 0, 0, open_payload(p, 3, 4096));
-    const bool got2 = r.answer(202, Ms(2000), &m);
-    const std::string why2 = got2 && m.payload.size() > 4 ? std::string(m.payload.begin() + 4, m.payload.end()) : "";
-    expect(got2 && m.h.kind == Kind::Error && Code(error_code(m)) == Code::kUnsupported &&
-               why2.find("context reuse") != std::string::npos && r.s1->model.open_count() == 0,
-           "draft with reuse: stage 1 with a store (no draft layer) refuses an unflagged OPEN with drafts by ERROR "
-           "unsupported, opening nothing (" + why2 + ")");
-    // The unflagged OPEN without drafts is still admitted there (no answer; the conversation is open).
-    r.send(Kind::Open, 203, 0, 0, open_payload(p, 0, 4096));
-    bool opened = false;
-    for (int i = 0; i < 200 && !opened; ++i) {
-      opened = r.s1->model.open_count() == 1;
-      if (!opened) std::this_thread::sleep_for(Ms(10));
+}
+
+// The truths of a test's prompts (prompt + answer): the draft model proposes the next tokens of the one it is in.
+struct Truths {
+  std::mutex mu;
+  std::vector<std::vector<uint32_t>> all;
+  void add(std::vector<uint32_t> t) {
+    std::lock_guard<std::mutex> l(mu);
+    all.push_back(std::move(t));
+  }
+};
+Drafter known(std::shared_ptr<Truths> truths) {
+  return [truths](const std::vector<uint32_t>& seen, uint32_t k, uint32_t* out) {
+    std::fill(out, out + k, 0u);
+    std::lock_guard<std::mutex> l(truths->mu);
+    for (const auto& t : truths->all) {
+      if (t.size() <= seen.size() || !std::equal(seen.begin(), seen.end(), t.begin() + 1)) continue;
+      for (uint32_t i = 0; i < k && seen.size() + 1 + i < t.size(); ++i) out[i] = t[seen.size() + 1 + i];
+      return;
     }
-    expect(opened && !r.answer(203, Ms(200), &m), "draft with reuse: an unflagged OPEN without drafts is admitted");
-    r.send(Kind::Close, 203, 0, 0);
+  };
+}
+
+// Drafts and reuse together, on a pair or in one process, against a cold drafted run and an undrafted one.
+struct DraftReuse {
+  std::shared_ptr<Truths> truths = std::make_shared<Truths>();
+  uint32_t chunk, K;
+  Standin plain, cold, st0;
+  std::unique_ptr<Stage1> s1;
+  std::unique_ptr<Link> l0;
+  std::unique_ptr<PrefixReuse> r0;
+  std::unique_ptr<Driver> d, d_plain, d_cold;
+  DraftReuse(bool pair, uint32_t chunk, uint32_t K, bool reuse1 = true)
+      : chunk(chunk), K(K), plain(0, 1, chunk), cold(0, 1, chunk, false, {}, known(truths)),
+        st0(0, pair ? 0 : 1, chunk, false, {}, pair ? Drafter{} : known(truths)) {
+    if (pair) {
+      const OwnKey k0 = key(), k1 = key();
+      s1 = std::make_unique<Stage1>(k1, k0, 0, chunk, false, std::chrono::microseconds{}, reuse1 ? 1 << 20 : 0, kReuseStride,
+                                    known(truths));
+      l0 = std::make_unique<Link>(config(0, false, k0, k1, s1->link->port()));
+      l0->wait_up(Ms(3000));
+    }
+    r0 = std::make_unique<PrefixReuse>(st0, 1 << 20, kReuseStride);
+    d = std::make_unique<Driver>(st0, l0.get(), r0.get());
+    d_plain = std::make_unique<Driver>(plain, nullptr);
+    d_cold = std::make_unique<Driver>(cold, nullptr);
+  }
+  Standin& head() { return s1 ? s1->model : st0; }
+  // The answer to `p` with k drafts equals the undrafted one, its proposals the cold run's, and the head's draft layer
+  // the cold run's at every point from the resumed one on.
+  void run(const std::vector<uint32_t>& p, uint32_t want_reused, const std::string& what, uint32_t k) {
+    const Answer u = d_plain->generate(p, gen(12));
+    std::vector<uint32_t> t = p;
+    t.insert(t.end(), u.tokens.begin(), u.tokens.end());
+    truths->add(t);
+    const Answer a = d->generate(p, drafted(12, k)), c = d_cold->generate(p, drafted(12, k));
+    const uint32_t sa = head().last_opened, sc = cold.last_opened;
+    std::string wrong;
+    for (uint64_t n = std::max(want_reused, kReuseStride); k && n <= p.size(); n += kReuseStride) {
+      const auto x = head().layer_at(sa, n), y = cold.layer_at(sc, n);
+      if (!x || !y || !(*x == *y)) wrong += " " + std::to_string(n);
+    }
+    expect(a.end == Answer::End::kMaxNew && a.tokens == u.tokens && same_digests(a, u),
+           what + ": the undrafted run's tokens and digests" + (a.why.empty() ? "" : " (" + a.why + ")"));
+    expect(a.reused == want_reused, what + ": resumed at " + std::to_string(a.reused) + " (want " +
+                                        std::to_string(want_reused) + ")");
+    expect(a.proposed == c.proposed && a.proposed.size() == (k ? size_t(a.steps) + 1 : 0) && wrong.empty(),
+           what + ": the cold run's proposals and draft layer" + (wrong.empty() ? "" : " (another layer at" + wrong + ")"));
+  }
+  void run(const std::vector<uint32_t>& p, uint32_t want_reused, const std::string& what) { run(p, want_reused, what, K); }
+};
+
+struct Sensitive {
+  Sensitive() { g_kv_sensitive = g_draft_sensitive = true; }
+  ~Sensitive() { g_kv_sensitive = g_draft_sensitive = false; }
+};
+
+struct DraftShape {
+  uint32_t chunk, K;
+};
+constexpr DraftShape kDraftShapes[] = {{2, 1}, {4, 3}, {8, 3}};
+
+std::string shape_name(const char* test, bool pair, const DraftShape& x) {
+  return std::string(test) + (pair ? ", pair" : ", one process") + ", chunk " + std::to_string(x.chunk) + ", K " +
+         std::to_string(x.K) + ": ";
+}
+
+// A drafted prompt resumes, and its draft layer is then the one that read the whole prompt, wherever the prompt parts
+// from the stored one.
+void test_draft_reuse() {
+  const Sensitive on;
+  for (const bool pair : {true, false}) {
+    for (const DraftShape& x : kDraftShapes) {
+      const std::string at = shape_name("draft reuse", pair, x);
+      DraftReuse r(pair, x.chunk, x.K);
+      const auto a = prompt_of(30, 7);
+      r.run(a, 0, at + "a new prompt");
+      r.run(a, 24, at + "the same again");
+      r.run(spliced(a, 27, 40, 11), 24, at + "parts inside the group after the point");
+      r.run(spliced(a, 28, 40, 12), 24, at + "parts a group after the point");
+      r.run(spliced(a, 24, 33, 13), 24, at + "parts at the point: the last row reads another token");
+      r.run(spliced(a, 20, 33, 14), 16, at + "parts a group before the point");
+      r.run(spliced(a, 23, 33, 15), 16, at + "parts inside the group before the point");
+      // Its rows 0 to 14 come from a, row 15 reads another token: the longer prompt after it must not get a's row 15.
+      const auto b = spliced(a, 16, 30, 16);
+      r.run(b, 16, at + "parts at the point 8 before");
+      r.run(spliced(b, 28, 40, 17), 24, at + "a longer prompt after that one");
+      // The drafts of a step stand past the prompt when its last point is stored: they do not count.
+      const auto c = prompt_of(24, 50);
+      r.run(c, 0, at + "a new prompt that ends at a point");
+      r.run(c, 16, at + "the same again: its last position always runs");
+      r.run(spliced(c, 24, 40, 51), 24, at + "a longer one resumes at the end of the shorter");
+      r.run(a, 24, at + "one draft a step", 1);
+      r.run(a, 24, at + "without drafts", 0);
+      expect(observed([&] { return r.st0.open_count() == 0 && r.head().open_count() == 0; }),
+             at + "no conversation is left behind");
+    }
+  }
+}
+
+// A point is stored on the head's stage only with a draft layer that read the prompt up to it.
+void test_draft_reuse_undrafted() {
+  const Sensitive on;
+  for (const bool pair : {true, false}) {
+    for (const DraftShape& x : kDraftShapes) {
+      const std::string at = shape_name("draft reuse after undrafted", pair, x);
+      DraftReuse r(pair, x.chunk, x.K);
+      const auto a = prompt_of(30, 21), b = prompt_of(30, 22);
+      r.run(a, 0, at + "a without drafts", 0);
+      r.run(a, 0, at + "the first with drafts reads all of a");
+      r.run(a, 24, at + "the next one resumes");
+      r.run(std::vector<uint32_t>(b.begin(), b.begin() + 12), 0, at + "b's first 12 with drafts");
+      r.run(b, 8, at + "b without drafts resumes there", 0);
+      r.run(b, 8, at + "b with drafts gets the drafted point, not a later one");
+      r.run(b, 24, at + "then its last point");
+    }
+  }
+}
+
+// A restore that fails at any of its steps answers 0 and the prompt is read from its start; one that finds no memory, or
+// whose conversation does not reopen, is oom. The store serves the next conversation either way.
+void test_draft_reuse_restore_fail() {
+  const Sensitive on;
+  for (const bool pair : {true, false}) {
+    for (const DraftShape& x : kDraftShapes) {
+      DraftReuse r(pair, x.chunk, x.K);
+      const auto a = prompt_of(30, 31);
+      const std::string at = shape_name("draft reuse restore fail", pair, x);
+      r.run(a, 0, at + "a new prompt");
+      for (const RestoreStep step : {RestoreStep::kCache, RestoreStep::kState, RestoreStep::kReplay, RestoreStep::kDevice}) {
+        const std::string where = at + "step " + std::to_string(int(step));
+        r.head().fail_step = step;
+        r.run(a, 0, where);
+        r.run(a, 24, where + ", the next conversation");
+        for (const bool memory : {true, false}) {
+          (memory ? r.head().fail_memory : r.head().fail_reopen) = true;
+          r.head().fail_step = step;
+          const Answer f = r.d->generate(a, drafted(12, x.K));
+          expect(f.end == Answer::End::kFailed && f.code == Code::kOom && f.tokens.empty(),
+                 where + (memory ? ", no memory" : ", no reopening") + ": oom (" + code_name(f.code) + ", " + f.why + ")");
+          r.head().fail_reopen = r.head().fail_memory = false;
+          r.run(a, 24, where + (memory ? ", after no memory" : ", after no reopening"));
+        }
+      }
+    }
+  }
+}
+
+// The offer carries K and the prompt whether stage 1 resumes, holds nothing or has no store at all.
+void test_draft_reuse_offer() {
+  const Sensitive on;
+  {
+    DraftReuse r(true, kReuseChunk, 3, false);
+    const auto a = prompt_of(30, 41);
+    r.run(a, 0, "draft reuse offer, stage 1 without a store: a");
+    r.run(a, 0, "draft reuse offer, stage 1 without a store: a again");
+    r.run(a, 0, "draft reuse offer, stage 1 without a store: one draft a step", 1);
+  }
+  DraftReuse r(true, kReuseChunk, 3);
+  const auto a = prompt_of(30, 42);
+  r.run(a, 0, "draft reuse offer: one draft a step on a stage that drafts 3", 1);
+  const Answer one = r.d->generate(a, drafted(12, 1));
+  bool each = one.reused == 24 && !one.proposed.empty();
+  for (const auto& p : one.proposed) each = each && p.size() == 1;
+  expect(each, "draft reuse offer: K = 1 gets one proposal a step after a resume at " + std::to_string(one.reused));
+  const Answer four = r.d->generate(a, drafted(12, 4));
+  expect(four.end == Answer::End::kFailed && four.code == Code::kUnsupported,
+         std::string("draft reuse offer: K = 4 on a stage that drafts 3: unsupported (") + code_name(four.code) + ")");
+  r.run(a, 24, "draft reuse offer: the next conversation after the refusal");
+  // An id the draft layer cannot read ends the OPEN, on a stage that holds the prompt as on one that does not.
+  auto outside = a;
+  outside[29] = kModel.vocab;
+  const Answer id = r.d->generate(outside, drafted(1, 3));
+  expect(id.end == Answer::End::kFailed && id.code == Code::kProtocol,
+         std::string("draft reuse offer: an id outside the vocabulary: protocol_error (") + code_name(id.code) + ")");
+}
+
+// Two drafted conversations on stage 1 with their chunks interleaved: each stores its own draft layer and last rows.
+// Chunks of 2, so the four rows kept for a point come from two chunks.
+void test_draft_reuse_interleaved() {
+  const Sensitive on;
+  const auto truths = std::make_shared<Truths>();
+  RawStage0 r(1 << 20, known(truths), {}, decode, decode, 2);
+  Standin whole(0, 1, 2, false, {}, known(truths));
+  Driver cold(whole, nullptr);
+  const std::vector<uint32_t> ids[2] = {prompt_of(24, 61), prompt_of(24, 62)};
+  Message m;
+  bool ok = true;
+  for (uint32_t s : {1u, 2u}) {
+    r.open(s, flag::kResume, 0, drafted_offer(24, {}, ids[s - 1], 1));
+    r.st0.open(s);
+    ok = ok && r.answer(s, Ms(2000), &m) && m.h.kind == Kind::Ack && m.h.step == 0;
+  }
+  for (uint64_t pos = 0; pos < 24; pos += 2) {
+    for (uint32_t s : {1u, 2u}) {
+      r.rows(s, ids[s - 1], pos, 2, true);
+      ok = ok && r.answer(s, Ms(2000), &m) && m.h.kind == (pos + 2 == 24 ? Kind::Token : Kind::Ack);
+    }
+  }
+  for (uint32_t s : {1u, 2u}) r.send(Kind::Close, s, 0, 0);
+  open_count(r, 0);
+  for (uint32_t s : {1u, 2u}) {
+    const auto longer = spliced(ids[s - 1], 24, 32, 63 + s);
+    r.open(s + 2, flag::kResume, 24, drafted_offer(32, {24}, longer, 1));
+    const bool acked = r.answer(s + 2, Ms(2000), &m) && m.h.kind == Kind::Ack && m.h.step == 24;
+    cold.generate(longer, drafted(1, 1));
+    const auto x = r.s1->model.layer_at(s + 2, 24), y = whole.layer_at(whole.last_opened, 24);
+    expect(ok && acked && x && y && *x == *y,
+           "draft reuse interleaved: conversation " + std::to_string(s) + "'s point gives its own draft layer");
+    r.send(Kind::Close, s + 2, 0, 0);
+  }
+}
+
+// One number of places for the plan and the admission: two where stage 1 both drafts and keeps a store, whatever the
+// conversations ask for, four in every other mode. The one past them is refused at once and admitted after a CLOSE.
+void test_places() {
+  const auto p = prompt_of(30, 71);
+  for (const bool drafts : {false, true}) {
+    for (const bool reuse : {false, true}) {
+      const uint32_t want = drafts && reuse ? 2 : 4;
+      const std::string at = std::string("places, ") + (drafts ? "drafts" : "no drafts") + (reuse ? " and reuse: " : ", no reuse: ");
+      RawStage0 r(reuse ? 1 << 20 : 0, drafts ? never(p) : Drafter{});
+      expect(r.s1->places() == want && StageServer::sessions_for(drafts, reuse) == want,
+             at + std::to_string(r.s1->places()) + " planned (want " + std::to_string(want) + ")");
+      // The first and every later odd one drafts where it can, the others ask for nothing.
+      const auto open = [&](uint32_t s) {
+        const bool k = drafts && s % 2;
+        if (reuse) r.open(s, flag::kResume, 0, k ? drafted_offer(30, {}, p, 3) : offer(30, {}, p));
+        else r.send(Kind::Open, s, 0, 0, open_payload(p, k ? 3 : 0, 4096));
+      };
+      for (uint32_t s = 1; s <= want; ++s) open(s);
+      Message m;
+      bool admitted = open_count(r, int(want)) == int(want);
+      for (uint32_t s = 1; reuse && s <= want; ++s) admitted = admitted && r.answer(s, Ms(2000), &m) && m.h.kind == Kind::Ack;
+      open(want + 1);
+      const bool refused = r.answer(want + 1, Ms(2000), &m) && Code(error_code(m)) == Code::kOom;
+      expect(admitted && refused && r.s1->model.open_count() == int(want),
+             at + std::to_string(want) + " live conversations, the next one is refused with oom");
+      r.send(Kind::Close, 1, 0, 0);
+      open(want + 2);
+      const bool retried = open_count(r, int(want)) == int(want) && (!reuse || (r.answer(want + 2, Ms(2000), &m) && m.h.kind == Kind::Ack));
+      r.st0.open(2);
+      r.rows(2, p, 0, kReuseChunk, true);
+      expect(retried && r.answer(2, Ms(2000), &m) && m.h.kind == Kind::Ack && m.h.step == 0,
+             at + "after a CLOSE the retry is admitted and another conversation still answers");
+    }
   }
 }
 
@@ -3006,16 +3348,15 @@ void test_open_nesting() {
   const std::string reuse_tail = R"("reuse":{"stride":8,"have":[],"tokens":[]}})";
   struct Try {
     std::string what, json;
-    bool named;  // refused for naming drafts (else: does not read to its end)
   };
   const std::vector<Try> refused = {
-      {"\"draft\" after an array 32 deep", "{\"x\":" + deep(32, false) + ",\"draft\":3," + reuse_tail, true},
-      {"\"draft\" after an array 33 deep", "{\"x\":" + deep(33, false) + ",\"draft\":3," + reuse_tail, false},
-      {"\"draft\" after an object 33 deep", "{\"x\":" + deep(33, true) + ",\"draft\":3," + reuse_tail, false},
-      {"an array 33 deep, no \"draft\"", "{\"prompt_tokens\":30,\"x\":" + deep(33, false) + "," + reuse_tail, false},
-      {"text that is not JSON before the end", "{\"prompt_tokens\":30,\"x\":tru,\"draft\":3}", false},
-      {"an object that does not close", "{\"prompt_tokens\":30", false},
-      {"no JSON object at all (an empty payload)", "", false}};
+      {"\"draft\" after an array 32 deep", "{\"x\":" + deep(32, false) + ",\"draft\":3," + reuse_tail},
+      {"\"draft\" after an array 33 deep", "{\"x\":" + deep(33, false) + ",\"draft\":3," + reuse_tail},
+      {"\"draft\" after an object 33 deep", "{\"x\":" + deep(33, true) + ",\"draft\":3," + reuse_tail},
+      {"an array 33 deep, no \"draft\"", "{\"prompt_tokens\":30,\"x\":" + deep(33, false) + "," + reuse_tail},
+      {"text that is not JSON before the end", "{\"prompt_tokens\":30,\"x\":tru,\"draft\":3}"},
+      {"an object that does not close", "{\"prompt_tokens\":30"},
+      {"no JSON object at all (an empty payload)", ""}};
   for (const size_t budget : {size_t(0), size_t(1) << 20}) {
     const std::string stage = budget ? "stage 1 with a store: " : "stage 1 without a store: ";
     RawStage0 r(budget);
@@ -3025,7 +3366,7 @@ void test_open_nesting() {
       Message m;
       const bool got = r.answer(session, Ms(2000), &m);
       const std::string why = got ? error_text(m) : "";
-      const bool reason = budget || why.find(t.named ? "with drafts" : "ruled out") != std::string::npos;
+      const bool reason = why.find("not exactly") != std::string::npos;
       expect(got && m.h.kind == Kind::Error && Code(error_code(m)) == Code::kProtocol && reason &&
                  open_count(r, 0) == 0,
              "open nesting, " + stage + "a RESUME OPEN with " + t.what + ": ERROR protocol, nothing opened (" +
@@ -3033,7 +3374,7 @@ void test_open_nesting() {
       if (got && m.h.kind != Kind::Error) r.send(Kind::Close, session, 0, 0);
     }
     // "draft" only inside a value (an object in 30 arrays, its 3 at depth 32) is not the OPEN's: every stage 1 then
-    // refuses the extra field as any offer not exactly {prompt_tokens, reuse}.
+    // refuses the extra field as in any offer with a member more.
     nlohmann::json j = nlohmann::json::parse(offer(30, {}, p));
     std::string nested = "{\"draft\":3}";
     for (int i = 0; i < 30; ++i) nested = "[" + nested + "]";
@@ -3249,8 +3590,6 @@ void test_admit_unflagged_grid() {
                     ok = !v.resume && v.k == K && v.prompt == N && v.context == (K > 0 ? C : 0) &&
                          got == (K > 0 ? ids : std::vector<uint32_t>{});
                   }
-                  ok = ok && (want != Code::kUnsupported || !store ||
-                              std::string(v.why).find("context reuse") != std::string::npos);
                   ++cases;
                   if (!ok && wrong++ == 0) {
                     first_wrong = "store " + std::to_string(store) + " cap " + std::to_string(cap) + " S " +
@@ -3332,7 +3671,8 @@ void test_admit_resume_grid() {
                   bool ok = v.code == want;
                   if (ok && want == Code::kNone) {
                     std::vector<uint32_t> got_tokens, got_have;
-                    copy_offer(p, v, &got_tokens, &got_have);
+                    copy_prompt(p, v, &got_tokens);
+                    copy_points(p, v, &got_have);
                     ok = v.resume && v.k == 0 && v.prompt == N && v.stride == stride &&
                          std::vector<uint64_t>(got_tokens.begin(), got_tokens.end()) == tokens &&
                          std::vector<uint64_t>(got_have.begin(), got_have.end()) == have;
@@ -3358,7 +3698,7 @@ void test_admit_resume_grid() {
                                   " calls");
 }
 
-// The RESUME offer's form: drafts named, nesting, each member given twice, another member, member order, whitespace,
+// The RESUME offer's form: with drafts and without, nesting, each member given twice, another member, member order, whitespace,
 // number forms; on a stage with a store and on one without.
 void test_admit_resume_forms() {
   const std::string ids = list_text({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24});
@@ -3383,13 +3723,27 @@ void test_admit_resume_forms() {
        " {\n\"prompt_tokens\" :24 ,\t\"reuse\":{ \"stride\": 8 ,\"have\" :[ 16 , 8 ] ,\"tokens\":" + ids + " } }\r\n", true,
        ""},
       {"an escaped member name", "{\"prompt_tok\\u0065ns\":24,\"reuse\":" + reuse + "}", true, ""},
-      {"\"draft\" named", "{\"prompt_tokens\":24,\"draft\":3,\"reuse\":" + reuse + "}", false, "with drafts"},
+      {"\"draft\" and \"context\"", "{\"prompt_tokens\":24,\"draft\":3,\"context\":64,\"reuse\":" + reuse + "}", true, ""},
+      {"\"context\" first, \"draft\" last", "{\"context\":64,\"reuse\":" + reuse + ",\"prompt_tokens\":24,\"draft\":3}", true, ""},
+      {"\"draft\" alone", "{\"prompt_tokens\":24,\"draft\":3,\"reuse\":" + reuse + "}", false, "not exactly"},
+      {"\"context\" alone", "{\"prompt_tokens\":24,\"context\":64,\"reuse\":" + reuse + "}", false, "not exactly"},
+      {"\"draft\" twice", "{\"prompt_tokens\":24,\"draft\":3,\"draft\":3,\"context\":64,\"reuse\":" + reuse + "}", false,
+       "not exactly"},
+      {"\"context\" twice", "{\"prompt_tokens\":24,\"draft\":3,\"context\":64,\"context\":64,\"reuse\":" + reuse + "}", false,
+       "not exactly"},
+      {"\"draft\" 3.0", "{\"prompt_tokens\":24,\"draft\":3.0,\"context\":64,\"reuse\":" + reuse + "}", false, "not exactly"},
+      {"\"draft\" 0", "{\"prompt_tokens\":24,\"draft\":0,\"context\":64,\"reuse\":" + reuse + "}", false, "0 drafts"},
+      {"\"draft\" 65", "{\"prompt_tokens\":24,\"draft\":65,\"context\":64,\"reuse\":" + reuse + "}", false, "65 drafts"},
+      {"\"context\" 0", "{\"prompt_tokens\":24,\"draft\":3,\"context\":0,\"reuse\":" + reuse + "}", false, "context of 0"},
+      {"\"draft\" inside \"reuse\"",
+       "{\"prompt_tokens\":24,\"reuse\":{\"draft\":3,\"context\":64,\"stride\":8,\"have\":[16,8],\"tokens\":" + ids + "}}", false,
+       "not exactly"},
       {"\"draft\" after a value 32 deep", "{\"x\":" + deep(32) + ",\"draft\":3,\"prompt_tokens\":24,\"reuse\":" + reuse + "}",
-       false, "with drafts"},
+       false, "not exactly"},
       {"\"draft\" after a value 33 deep", "{\"x\":" + deep(33) + ",\"draft\":3,\"prompt_tokens\":24,\"reuse\":" + reuse + "}",
-       false, "ruled out"},
+       false, "not exactly"},
       {"a value 33 deep, no \"draft\"", "{\"x\":" + deep(33) + ",\"prompt_tokens\":24,\"reuse\":" + reuse + "}", false,
-       "ruled out"},
+       "not exactly"},
       {"a value 32 deep, no \"draft\" (not the offer)", "{\"x\":" + deep(32) + ",\"prompt_tokens\":24,\"reuse\":" + reuse + "}",
        false, "not exactly"},
       {"\"prompt_tokens\" twice (5, then 24)", "{\"prompt_tokens\":5,\"prompt_tokens\":24,\"reuse\":" + reuse + "}", false,
@@ -3409,13 +3763,13 @@ void test_admit_resume_forms() {
        false, "not exactly"},
       {"no \"reuse\"", "{\"prompt_tokens\":24}", false, "not exactly"},
       {"an empty object", "{}", false, "not exactly"},
-      {"an empty payload", "", false, "ruled out"},
+      {"an empty payload", "", false, "not exactly"},
       {"text after the object", good + "x", false, "not exactly"},
       {"a second object after it", good + "{}", false, "not exactly"},
       {"prompt_tokens 24.0", "{\"prompt_tokens\":24.0,\"reuse\":" + reuse + "}", false, "not exactly"},
       {"prompt_tokens 2.4e1", "{\"prompt_tokens\":2.4e1,\"reuse\":" + reuse + "}", false, "not exactly"},
       {"prompt_tokens -24", "{\"prompt_tokens\":-24,\"reuse\":" + reuse + "}", false, "not exactly"},
-      {"prompt_tokens 024", "{\"prompt_tokens\":024,\"reuse\":" + reuse + "}", false, "ruled out"},  // not JSON
+      {"prompt_tokens 024", "{\"prompt_tokens\":024,\"reuse\":" + reuse + "}", false, "not exactly"},  // not JSON
       {"prompt_tokens \"24\"", "{\"prompt_tokens\":\"24\",\"reuse\":" + reuse + "}", false, "not exactly"},
       {"tokens an object", "{\"prompt_tokens\":24,\"reuse\":{\"stride\":8,\"have\":[16,8],\"tokens\":{}}}", false,
        "not exactly"},
@@ -3427,7 +3781,7 @@ void test_admit_resume_forms() {
     int wrong = 0;
     std::string first;
     for (const Form& f : forms) {
-      const OpenVerdict v = checked(open_header(flag::kResume, 16), bytes_of(f.json), limits(64, 0, store));
+      const OpenVerdict v = checked(open_header(flag::kResume, 16), bytes_of(f.json), limits(64, 3, store));
       const bool ok = f.admitted ? v.code == Code::kNone && v.resume && v.prompt == 24
                                  : v.code == Code::kProtocol && std::string(v.why).find(f.reason) != std::string::npos;
       if (!ok && wrong++ == 0) first = std::string(f.what) + ": " + code_text(v.code) + " (" + v.why + ")";
@@ -3634,6 +3988,23 @@ void test_admit_order() {
            "admit order: 65 tokens against a context of 64 with a wrong stride, point or step: ERROR protocol (" +
                code_text(stride) + ", " + code_text(point) + ", " + code_text(step) + "); alone: " + code_text(only));
   }
+  {
+    RawStage0 r(1 << 20, never(p));  // two places
+    auto far = long_p;
+    far[64] = kModel.vocab;
+    const Code id = code_of(r, 1, 0, flag::kResume, bytes_of(drafted_offer(65, {}, far, 3)));
+    const Code length = code_of(r, 2, 0, flag::kResume, bytes_of(drafted_offer(65, {}, long_p, 3)));
+    const Code driver = code_of(r, 3, 0, flag::kResume, bytes_of(drafted_offer(30, {}, p, 2, 29)));
+    for (uint32_t s : {4u, 5u}) r.send(Kind::Open, s, 0, 0, open_payload(p, 0, 4096));
+    const bool full = open_count(r, 2) == 2;
+    const Code depth = code_of(r, 6, 0, flag::kResume, bytes_of(drafted_offer(30, {}, p, 3)));
+    const Code room = code_of(r, 7, 0, flag::kResume, bytes_of(drafted_offer(30, {}, p, 2)));
+    expect(id == Code::kProtocol && length == Code::kContextLimit && driver == Code::kContextLimit && full &&
+               depth == Code::kUnsupported && room == Code::kOom && r.s1->model.open_count() == 2,
+           "admit order, drafted offers: an id outside the vocabulary " + code_text(id) + ", 65 tokens " + code_text(length) +
+               ", 30 against the driver's 29 " + code_text(driver) + ", 3 drafts of 2 and no place " + code_text(depth) +
+               ", no place " + code_text(room));
+  }
   RawStage0 r(0, never(p));
   const Code both = code_of(r, 1, 0, 0, open_payload(long_p, 3, 4096));
   expect(both == Code::kContextLimit && r.s1->model.open_count() == 0,
@@ -3826,11 +4197,13 @@ void test_admit_oom_sweep() {
       {"drafted OPEN (K = 3, 3,000 ids)", 0, true, 0, 0, open_payload(p, 3, 4096), "open"},
       {"RESUME OPEN, stage without a store", 0, false, flag::kResume, 0, bytes_of(offer(3000, {}, p)), "ack 0"},
       {"RESUME OPEN restoring point 8", size_t(1) << 20, false, flag::kResume, 8, bytes_of(offer(3000, {8}, p)), "ack 8"},
+      {"drafted RESUME OPEN restoring point 8", size_t(1) << 20, true, flag::kResume, 8, bytes_of(drafted_offer(3000, {8}, p, 3)),
+       "ack 8"},
   };
   for (const Case& c : cases) {
     RawStage0 r(c.budget, c.drafter ? never(p) : Drafter{});
     if (c.budget) {  // stage 1 stores point 8 of p: a resumed conversation runs [0, 8) in two chunks
-      r.open(900, flag::kResume, 0, offer(3000, {}, p));
+      r.open(900, flag::kResume, 0, c.drafter ? drafted_offer(3000, {}, p, 3) : offer(3000, {}, p));
       Message m;
       r.answer(900, Ms(2000), &m);
       r.st0.open(900);
@@ -4073,7 +4446,7 @@ struct Sibling {
 // Every place of stage 1 is free but `held`: that many more conversations open, one past them is refused, all close.
 bool refills(RawStage0& r, int held) {
   std::vector<uint32_t> ids;
-  const int cap = int(StageServer::kMaxSessions);
+  const int cap = int(r.s1->places());
   for (int i = held; i < cap; ++i) ids.push_back(open_next(r));
   bool ok = holds(r, cap);
   const uint32_t extra = open_next(r);
@@ -4230,10 +4603,13 @@ void test_fault_sweep() {
     const char* name;
     size_t budget;
     bool stored;
+    bool drafts = false;  // with the store
   };
   constexpr size_t kPoint = 8 * 64 + 256;  // the stand-in's cache of 8 positions and a state
   for (const Mode& mode : {Mode{"drafted OPEN", 0, false}, Mode{"RESUME of a new prompt", 3 * kPoint, false},
-                           Mode{"RESUME at a stored point", size_t(1) << 20, true}}) {
+                           Mode{"RESUME at a stored point", size_t(1) << 20, true},
+                           Mode{"drafted RESUME of a new prompt", 3 * kPoint, false, true},
+                           Mode{"drafted RESUME at a stored point", size_t(1) << 20, true, true}}) {
     for (const bool lasting : {false, true}) {
       const std::string name = std::string("fault sweep, ") + mode.name +
                                (lasting ? ", out of memory from there on: " : ", one fault: ");
@@ -4242,8 +4618,9 @@ void test_fault_sweep() {
       const uint32_t want = standin::reference(kModel, prompt, 1)[0];
       // One request; its ROWS follow the OPEN at once, as the driver's do.
       const auto request = [&](RawStage0& r, const std::vector<uint32_t>& p, uint64_t from, uint32_t e, uint64_t* bytes) {
-        const auto payload = resume ? bytes_of(offer(p.size(), from ? std::vector<uint32_t>{8} : std::vector<uint32_t>{}, p))
-                                    : open_payload(p, 3, 4096);
+        const std::vector<uint32_t> have(from ? 1 : 0, 8);
+        const auto payload = !resume ? open_payload(p, 3, 4096)
+                                     : bytes_of(mode.drafts ? drafted_offer(p.size(), have, p, 3) : offer(p.size(), have, p));
         Header h;
         h.kind = Kind::Open;
         h.flags = resume ? flag::kResume : 0;
@@ -4280,7 +4657,7 @@ void test_fault_sweep() {
       const Swept w = sweep(lasting, [&]() -> std::string {
         // A pair of its own for each trial: buffers that grew in an earlier one would not allocate again.
         // Each run waits 2 ms: the answer before it has left the queue, so the next one allocates its entry every time.
-        RawStage0 r(mode.budget, resume ? Drafter{} : never(prompt), [](const StageServer&) { std::this_thread::sleep_for(Ms(2)); },
+        RawStage0 r(mode.budget, resume && !mode.drafts ? Drafter{} : never(prompt), [](const StageServer&) { std::this_thread::sleep_for(Ms(2)); },
                     stage_reads, driver_reads);
         g_server = r.s1->thread.get_id();
         std::string bad;
@@ -4487,22 +4864,26 @@ void test_driver_sweep() {
     size_t budget;  // stage 0's store; 0: drafts
     bool stored;
     uint32_t others = 3;  // else this many other prompts are
+    bool drafts = false;  // with the store
   };
   constexpr size_t kPoint = 8 * 64 + 256;
   for (const Mode& mode : {Mode{"drafts", true, 0, false}, Mode{"reuse, a full store", true, 3 * kPoint, false},
                            Mode{"reuse, a stored prompt", true, size_t(1) << 20, true}, Mode{"one process, drafts", false, 0, false},
                            Mode{"one process, a full store", false, 3 * kPoint, false},
-                           Mode{"one process, an empty store", false, size_t(1) << 20, false, 0}}) {
+                           Mode{"one process, an empty store", false, size_t(1) << 20, false, 0},
+                           Mode{"drafts and reuse, a stored prompt", true, size_t(1) << 20, true, 3, true},
+                           Mode{"one process, drafts and a full store", false, 3 * kPoint, false, 3, true}}) {
     for (const bool lasting : {false, true}) {
       const std::string name = std::string("driver sweep, ") + mode.name + (lasting ? ", out of memory from there on: " : ", one fault: ");
-      const Drafter drafter = mode.budget ? Drafter{} : mixed(truth);
+      const bool drafts = mode.drafts || !mode.budget;
+      const Drafter drafter = drafts ? mixed(truth) : Drafter{};
       std::optional<RawStage0> r;
       std::optional<Standin> whole;
       if (mode.pair) r.emplace(mode.budget ? size_t(1) << 20 : 0, drafter);
       else whole.emplace(0, 1, kReuseChunk, false, std::chrono::microseconds{}, drafter);
       Standin& stage = mode.pair ? r->st0 : *whole;
       GenerateConfig g = gen(6);
-      g.draft = mode.budget ? 0 : 3;
+      g.draft = drafts ? 3 : 0;
       int alone = 0, ended = 0, closes = 0, partial = 0;
       const Swept w = sweep(lasting, [&]() -> std::string {
         std::string bad;
@@ -4950,7 +5331,11 @@ int main(int argc, char** argv) {
                {"reuse-state-only-copy-fail", test_reuse_state_only_copy_fail},
                {"kept", test_kept}, {"draft-single", test_draft_single}, {"draft-pair", test_draft_pair},
                {"draft-context", test_draft_context}, {"draft-states", test_draft_states},
-               {"draft-reuse-refused", test_draft_reuse_refused}, {"open-nesting", test_open_nesting},
+               {"draft-reuse", test_draft_reuse}, {"draft-reuse-undrafted", test_draft_reuse_undrafted},
+               {"draft-reuse-restore-fail", test_draft_reuse_restore_fail}, {"draft-reuse-offer", test_draft_reuse_offer},
+               {"draft-reuse-interleaved", test_draft_reuse_interleaved}, {"places", test_places},
+               {"start-guard", test_start_guard},
+               {"open-nesting", test_open_nesting},
                {"admit-grammar", test_admit_grammar}, {"admit-grid", test_admit_unflagged_grid},
                {"admit-resume-grid", test_admit_resume_grid}, {"admit-resume-forms", test_admit_resume_forms},
                {"admit-draft-cap", test_admit_draft_cap},

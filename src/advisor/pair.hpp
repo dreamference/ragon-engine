@@ -85,14 +85,19 @@ class StageModel {
   virtual void reuse_store_kv(uint32_t session, void* buf, int buf_start, int buf_len, int from, int to) {
     (void)session, (void)buf, (void)buf_start, (void)buf_len, (void)from, (void)to;
   }
+  // Whether everything a restore gives back stands at the session's position. Not so on a stage with a draft model
+  // whose conversation runs without drafts: its draft model read nothing, so a point stored there would hold no draft
+  // state for a later conversation with drafts.
+  virtual bool reuse_complete(uint32_t session) const { (void)session; return true; }
   // Copies the session's state (at its position) into `dst` of reuse_state_bytes().
   virtual void reuse_store_state(uint32_t session, void* dst) { (void)session, (void)dst; }
   // A session just opened (position 0) takes the cache of [0, n) from `segments` and the state after it, and is
-  // then at position n, exactly as if it had run those n positions. If it throws, the session is only good to close,
-  // and the stage's next run does not see the error.
+  // then at position n, exactly as if it had run those n positions of `prompt` (longer than n: a draft model reads each
+  // position's next token). If it throws, the session is only good to close, and the stage's next run does not see
+  // the error.
   virtual void reuse_restore(uint32_t session, const std::vector<PrefixKvTree::Segment>& segments, int n,
-                             const void* state) {
-    (void)session, (void)segments, (void)n, (void)state;
+                             const void* state, const std::vector<uint32_t>& prompt) {
+    (void)session, (void)segments, (void)n, (void)state, (void)prompt;
     throw std::logic_error("this stage has no context reuse");
   }
 };
@@ -146,11 +151,12 @@ struct Answer {
   uint32_t steps = 0;     // decode steps (round trips after the prompt's)
   uint32_t drafted = 0;   // drafts sent for verification
   uint32_t accepted = 0;  // of them kept
+  std::vector<std::vector<uint32_t>> proposed;  // with drafts: what the head drafted with each answer, the prompt's first
 };
 
 // The head stage's speculation state of one conversation with drafts (k > 0): the prompt (the draft model's next
 // tokens over the prompt), the driver's context (a batch runs on both stages, so drafts stop at the smaller one) and
-// the last answer's drafts.
+// the last answer's drafts. On a stage with a reuse store the prompt is there without drafts too: it keys the store.
 struct DraftState {
   uint32_t k = 0;
   uint64_t context = 0;
@@ -217,14 +223,16 @@ class Driver : private link::EpochOwner {
 // fails for anything but memory) and is answered by an empty ACK at it; an intermediate refuses one that names points. After admission every allocation (the ids' copies, the session, its
 // restore, the ACK) that fails ends that OPEN with ERROR oom, and any message whose handling throws ends its
 // conversation with ERROR, never the server. The constructor refuses a stage whose max_draft() is above max_rows() - 1,
-// and one that drafts at all with `reuse` (the store holds no draft-layer cache) or with `downstream`. When it throws,
-// neither link holds a registration.
+// and one that drafts at all with `downstream`. When it throws, neither link holds a registration.
 class StageServer : private link::EpochOwner {
  public:
   // A connection holds at most this many open conversations: each holds its cache on the GPU, and an OPEN beyond
   // it is answered by ERROR oom and opens nothing. Four is the pair's first several-at-once target; the loop holds
   // one at a time.
   static constexpr size_t kMaxSessions = 4;
+  // The conversations stage 1 of a pair plans its memory for and admits, whoever opens them: two where it both drafts
+  // and keeps a reuse store. The draft layer and the store then take the memory of the other two (1.3 GiB).
+  static constexpr size_t sessions_for(bool drafts, bool reuse) { (void)drafts, (void)reuse; return kMaxSessions; }
   StageServer(StageModel& stage, link::Link& link, size_t max_sessions = kMaxSessions, PrefixReuse* reuse = nullptr,
               link::Link* downstream = nullptr);
   ~StageServer();
@@ -260,7 +268,6 @@ class StageServer : private link::EpochOwner {
   struct Live {
     SessionState state;
     DraftState draft;
-    std::vector<uint32_t> reuse_prompt;
     uint32_t next_epoch = 0;  // the next stage's connection, pinned at OPEN: never a replacement's
     uint32_t next_id = 0;     // its number there; 0: not forwarded
   };

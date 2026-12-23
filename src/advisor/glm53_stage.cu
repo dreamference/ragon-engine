@@ -297,7 +297,7 @@ void Glm53StageModel::reuse_store_state(uint32_t id, void* dst) {
 }
 
 void Glm53StageModel::reuse_restore(uint32_t id, const std::vector<PrefixKvTree::Segment>& segments, int n,
-                                    const void* state) try {
+                                    const void* state, const std::vector<uint32_t>&) try {
   const ReuseSizes z = reuse_sizes();
   Glm53Session& s = session(id);
   if (s.pos != 0 || n <= 0 || n % int(z.kpool) != 0 || n > max_context_) {
