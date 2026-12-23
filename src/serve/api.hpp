@@ -175,9 +175,11 @@ std::string custom_tool_input(const std::string& arguments);
 Request parse_request(const json& body, bool chat, bool vision = false, const char* unsupported_backend = nullptr);
 
 // The Responses API (what Ragon's agent calls), converted to a chat request the way SGLang does:
-// instructions and developer messages become one leading system message, function calls and their
-// outputs become assistant tool calls and tool messages, reasoning items become reasoning_content, and
-// only `function` tools reach the template.
+// instructions and the developer messages before the first other item become one leading system message, a
+// later developer message stays in its place as a <system-reminder> (so a message added in the middle of a
+// session leaves the prompt before it as it was), function calls and their outputs become assistant tool
+// calls and tool messages, reasoning items become reasoning_content, and only `function` tools reach the
+// template.
 // With `vision`, images in function_call_output lists render too (VISION §20.6).
 // With `namespaces` (the Metal serve; the CUDA serve keeps production's prompt), the `function` tools inside a
 // `type: namespace` tool (Codex's multi_agent_v1) are offered as plain functions and Request::tool_namespaces maps
