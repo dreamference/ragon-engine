@@ -264,6 +264,22 @@ void scales() {
   for (const char c : {'\x7F', '\x80', '\xDB'})
     EXPECT(has(spoiled([&](auto& v) { named(v, kExpert + ".weight_scale").data[3] = c; }, false), "negative or not a number"));
   EXPECT(has(spoiled([](auto& v) { named(v, kFp8 + ".weight_scale").data[1] = '\xFF'; }, false), "not a number"));
+  // MXFP8 rows of 2^15 values are taken, longer ones are not.
+  const auto wide = [](uint64_t width) {
+    return [=](std::vector<T>& v) {
+      auto &w = named(v, kFp8 + ".weight"), &s = named(v, kFp8 + ".weight_scale");
+      w.shape = {1, width}, w.data = std::string(size_t(width), 'w');
+      s.shape = {1, width / 32}, s.data = std::string(size_t(width / 32), '\x70');
+    };
+  };
+  EXPECT(spoiled(wide(32768), false).empty());
+  EXPECT(has(spoiled(wide(32800)), "in_proj_a.weight has rows of 32800 values"));
+  // MXFP8 scale bytes outside 47 to 167 (the fixture has both ends), in either block, by name and value.
+  for (const int byte : {0, 1, 46, 168, 254})
+    for (const size_t at : {0u, 1u}) {
+      const auto why = spoiled([&](auto& v) { named(v, kFp8 + ".weight_scale").data[at] = char(byte); }, false);
+      EXPECT(has(why, (kFp8 + ".weight_scale holds the scale byte " + std::to_string(byte) + ";").c_str()));
+    }
 }
 
 void table() {
@@ -301,6 +317,19 @@ void table() {
   EXPECT(has(spoiled([&](auto& v) { named(v, s77).shape = {80, kRows}; }), "shard 77"));
   EXPECT(has(spoiled([&](auto& v) { drop(v, kTable + "weight_scale_2"); }), "no global scale"));
   EXPECT(has(spoiled([&](auto& v) { named(v, kTable + "weight_scale_2").data = f32(0); }), "is not a positive number"));
+  // The table's global scale: 2^-100 to 2^100, both ends taken; 2^-127 is no normal float.
+  const auto global = [](float f) { return [f](auto& v) { named(v, kTable + "weight_scale_2").data = f32(f); }; };
+  for (const float f : {0x1p-100f, 0x1p100f}) {
+    auto v = model();
+    global(f)(v);
+    Dir d2;
+    write(d2.path, v);
+    EXPECT(error([&] { EXPECT(Loaded(d2.path, 0).stage->table()->scale() == f); }).empty());
+  }
+  const std::string named_value = kTable + "weight_scale_2 holds the scale ";
+  EXPECT(has(spoiled(global(0x1p-127f)), (named_value + "5.87747175e-39;").c_str()));
+  EXPECT(has(spoiled(global(std::nextafter(0x1p-100f, 0.0f))), (named_value + "7.8886").c_str()));
+  EXPECT(has(spoiled(global(std::nextafter(0x1p100f, INFINITY))), (named_value + "1.2676").c_str()));
 }
 
 // A scale no quantizer writes refuses the lookup that asks for its row, before anything is copied, and no other.

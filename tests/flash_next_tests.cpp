@@ -180,13 +180,15 @@ void reader() {
   };
   const Matrix codes = rows(256, [](size_t k) { return k; }), ones = rows(32, [](size_t) { return 0x78; });
   const auto sums = product(ones, std::vector<double>(32, 1));
+  const auto values = e4m3_codes();
+  check(values[0x01] == 1.0 / 512 && values[0x38] == 1 && values[0x7E] == 448 && values[0xFE] == -448, "E4M3 by counting: 2^-9, 1 and 448");
   size_t wrong = 0, off = 0;
   double scale = 1;
   for (int i = 0; i < 127; ++i) scale /= 2;
   for (size_t n = 0; n < 256; ++n, scale *= 2) {
     for (size_t k = 0; k < 256; ++k) {
       const double w = codes.w[n * 256 + k];
-      wrong += n == 255 ? !std::isnan(w) : w != scale * e4m3(uint8_t(k));
+      wrong += n == 255 || k % 128 == 127 ? !std::isnan(w) : w != scale * values[k];
     }
     off += n == 255 ? !std::isnan(sums[n]) : sums[n] != scale * 8192;
   }

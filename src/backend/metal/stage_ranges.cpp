@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <stdexcept>
 #include <string_view>
@@ -71,6 +72,11 @@ bool valid_e4m3(const uint8_t* s, uint64_t n) {
 }
 
 bool positive(float f) { return std::isfinite(f) && f > 0; }
+
+[[noreturn]] void out_of_range(const std::string& name, const std::string& value, const std::string& from,
+                               const std::string& to) {
+  fail(name + " holds the scale " + value + "; the Mac kernels are exact from " + from + " to " + to);
+}
 
 }  // namespace
 
@@ -141,6 +147,9 @@ void check_scale_shapes(const std::vector<StageTensor>& tensors) {
     const auto* input = find(of + std::string(kInput));
     if (!four) {
       if (global || input) fail(t.name + " is MXFP8 and takes no global or input scale");
+      if (t.shape[1] > kMxfp8Width)
+        fail(t.name + " has rows of " + std::to_string(t.shape[1]) + " values; the Mac kernels sum at most " +
+             std::to_string(kMxfp8Width));
       continue;
     }
     if (!global) fail(t.name + " has no weight_scale_2");
@@ -209,6 +218,11 @@ void StageWeights::check_scales() const {
       // A power-of-two byte (MXFP8) is NaN at 255 only.
       if (p.tensor.dtype == "F8_E4M3" ? !valid_e4m3(s, p.tensor.bytes) : std::find(s, end, uint8_t(0xFF)) != end)
         fail(name + " holds a scale that is negative or not a number");
+      if (p.tensor.dtype == "F8_E4M3") continue;
+      for (; s != end; ++s)
+        if (*s < kMxfp8ScaleMin || *s > kMxfp8ScaleMax)
+          out_of_range(name, "byte " + std::to_string(*s), std::to_string(kMxfp8ScaleMin),
+                       std::to_string(kMxfp8ScaleMax));
     }
   }
 }
@@ -283,6 +297,11 @@ TableWindows::TableWindows(const std::string& dir, const std::vector<StageTensor
   const Span g = span(*shards.global);
   opened[size_t(g.file)]->read(g.offset, 4, reinterpret_cast<uint8_t*>(&scale_));
   if (!positive(scale_)) fail(shards.global->name + " is not a positive number");
+  if (scale_ < kTableScaleMin || scale_ > kTableScaleMax) {
+    char value[32];
+    std::snprintf(value, sizeof value, "%.9g", double(scale_));
+    out_of_range(shards.global->name, value, "2^-100", "2^100");
+  }
   for (auto& f : opened) {
     const uint64_t size = f->size();
     files_.push_back({f->release(), size});

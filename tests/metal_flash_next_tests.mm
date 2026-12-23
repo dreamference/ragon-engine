@@ -14,9 +14,11 @@
 
 #include "backend/metal/flash_next.hpp"
 #include "flash_next_ref.hpp"
+#include "mac_stage_fixture.hpp"
 
 namespace ref = flash_next;
 namespace fn = ragon::metal::flash_next;
+namespace fixture = mac_stage_fixture;
 using namespace ragon::metal;
 using ref::Fault;
 using Floats = std::vector<float>;
@@ -407,6 +409,166 @@ void scales(Queue& q) {
   }
 }
 
+// A checkpoint of `tensors`, for what a stage does with it.
+struct Written {
+  fixture::Dir dir;
+  ref::Tensors tensors;
+  static std::string make(const fixture::Dir& d, const std::vector<fixture::T>& t) { return fixture::write(d.path, t), d.path.string(); }
+  explicit Written(const std::vector<fixture::T>& t) : tensors(make(dir, t)) {}
+  std::string path() const { return dir.path.string(); }
+};
+// `call` refuses with a message that has each of `parts`.
+template <class F>
+void refused_naming(const std::string& what, const std::vector<std::string>& parts, const F& call) {
+  std::string why;
+  try {
+    call();
+  } catch (const std::runtime_error& e) {
+    why = e.what();
+  }
+  bool all = !why.empty();
+  for (const auto& p : parts) all &= why.find(p) != std::string::npos;
+  check(all, "refused at load: " + what + (why.empty() ? ": it was accepted" : ": " + why));
+}
+
+// MXFP8 matrices as a stage loads them: at both ends of the scales it takes, with the activations stage_ranges.hpp names,
+// a product is right even where a lane's part of it is the smallest normal float; a step further is refused. A weight that
+// is not a number gives a product that is not one.
+void loaded_mxfp8(Queue& q) {
+  constexpr size_t K = 2560, N = 8, kExact = 7;
+  const auto values = ref::e4m3_codes();
+  const auto stage = [&](const std::vector<uint8_t>& codes, const std::vector<uint8_t>& bytes, const auto& use) {
+    const size_t n = codes.size() / K;
+    const Written w({{"m.weight", "F8_E4M3", {n, K}, {codes.begin(), codes.end()}}, {"m.weight_scale", "U8", {n, K / 32}, {bytes.begin(), bytes.end()}}});
+    use(Stage(q, w.tensors, w.path(), "m."));
+  };
+  const auto product = [&](const Stage& s, const Floats& x, bool each) {
+    const fn::Matrix m = s.matrix("m.weight");
+    const uint32_t T = uint32_t(x.size() / K);
+    const View in = put(q, x), rounded = q.alloc(x.size() * 4), y = q.alloc(size_t(T) * m.N * 4);
+    fn::encode_round(q, in, rounded, T, m.K);
+    for (uint32_t t = 0; t < (each ? T : 1); ++t) fn::encode_mxfp8(q, m, rounded.at(size_t(t) * K * 4), y.at(size_t(t) * m.N * 4), each ? 1 : T);
+    q.sync();
+    return get(y, size_t(T) * m.N);
+  };
+
+  std::mt19937 rng(13);
+  const auto code = [&] { return uint8_t(rng() % 127 | (rng() & 1) << 7); };
+  // Value 0 of a block is its largest activation, 1 and 2 its smallest (below). All but the last row have one float as
+  // their exact product.
+  std::vector<uint8_t> codes(N * K);
+  for (size_t b = 0; b < K; b += 32) {
+    if (b < 32) codes[b + 1] = 0x01;                                                  // 2^-9 in one block
+    if (b < 64) codes[K + b + 1] = 0x01;                                              // in two: two lanes
+    if (b < 64) codes[2 * K + b + 1] = 0x03, codes[2 * K + b + 2] = 0x82;             // 3 - 2 steps, in two
+    if (b < 64) codes[3 * K + b + 1] = 0x44, codes[3 * K + b + 2] = 0xC0;             // the weights 3 and -2, in two
+    codes[4 * K + b + 1] = 0x01;                                                      // in every block
+    for (size_t k = 0; k < 32; ++k) codes[5 * K + b + k] = 0x7E, codes[6 * K + b + k] = k % 2 ? 0xFE : 0x7E;  // 448, and +-448
+    for (size_t k = 0; k < 32; ++k) codes[7 * K + b + k] = code();
+  }
+  Floats x;
+  for (size_t k = 0; k < K; ++k) x.push_back(k % 32 ? 0x1p-37f : 0x1p-20f);  // 2^-37: the step of a block of 2^-20
+  for (size_t k = 0; k < K; ++k) x.push_back(0x1p64f);
+  for (size_t k = 0; k < K; ++k) x.push_back(1);
+  for (const int e : {-28, 55})  // blocks up to 448 * 2^e
+    for (size_t k = 0; k < K; ++k) x.push_back(k % 32 ? float(std::ldexp(values[code()], e)) : std::ldexp(448.0f, e));
+  const size_t T = x.size() / K;
+  Floats rounded(x.size());
+  for (size_t t = 0; t < T; ++t) ref::round_mxfp8(&x[t * K], K, &rounded[t * K]);
+
+  for (const int byte : {47, 59, 120, 167})  // the ends of what a stage takes and of what the checkpoint has
+    stage(codes, std::vector<uint8_t>(N * K / 32, uint8_t(byte)), [&](const Stage& s) {
+      for (const bool each : {true, false}) {
+        const Floats got = product(s, x, each);
+        double worst = 0;
+        size_t inexact = 0;
+        for (size_t t = 0; t < T; ++t)
+          for (size_t n = 0; n < N; ++n) {
+            double want = 0, size = 0;
+            for (size_t k = 0; k < K; ++k) {
+              const double p = std::ldexp(values[codes[n * K + k]], byte - 127) * double(rounded[t * K + k]);
+              want += p, size += std::fabs(p);
+            }
+            const float y = got[t * N + n];
+            const double e = std::fabs(double(y) - want);
+            worst = std::max(worst, std::isnan(e) ? INFINITY : e == 0 ? 0 : e / size);
+            if (t < 3 && n < kExact) inexact += double(y) != want;
+          }
+        const std::string how = "a loaded MXFP8 matrix, scale byte " + std::to_string(byte) + (each ? ", a row a pass" : ", five rows a pass");
+        check(inexact == 0, how + ": " + std::to_string(inexact) + " of 21 exact products wrong");
+        check(worst <= ref::kProduct, how + ": " + sci(worst) + ", bound " + sci(ref::kProduct));
+      }
+    });
+  for (const int byte : {0, 46, 168, 254}) {
+    std::vector<uint8_t> bytes(N * K / 32, 119);
+    bytes.back() = uint8_t(byte);
+    refused_naming("the MXFP8 scale byte " + std::to_string(byte), {"m.weight_scale", "byte " + std::to_string(byte) + ";"},
+                   [&] { stage(codes, bytes, [](const Stage&) {}); });
+  }
+
+  // Each of the two codes at each place of a block, all other weights 0; the row after it has 448 or -448 there.
+  std::vector<uint8_t> nan(128 * K);
+  for (size_t n = 0; n < 128; ++n) nan[n * K + n * 7 % 80 * 32 + n / 4] = uint8_t((n % 2 ? 0x7E : 0x7F) | (n % 4 / 2) << 7);
+  stage(nan, std::vector<uint8_t>(128 * K / 32, 119), [&](const Stage& s) {
+    Floats in(5 * K, 1);
+    std::fill_n(in.begin() + K, K, 0.0f);  // 0 times such a weight is not a number either
+    for (const bool each : {true, false}) {
+      const Floats got = product(s, in, each);
+      size_t wrong = 0;
+      for (size_t i = 0; i < got.size(); ++i)
+        wrong += i % 2 ? double(got[i]) != (i / 128 == 1 ? 0 : i % 4 / 2 ? -1.75 : 1.75) : !std::isnan(got[i]);
+      check(wrong == 0, std::string("MXFP8 weights 0x7F and 0xFF") + (each ? ", a row a pass" : ", five rows a pass") +
+                            ": products that are not a number, and 448 beside them: " + std::to_string(wrong) + " of 640 wrong");
+    }
+  });
+}
+
+// The n-gram table's rows as a stage loads them: every code under every row scale at both ends of the global scales it
+// takes; one float further is refused, and so is the subnormal 2^-127.
+void loaded_table(Queue& q) {
+  const auto values = ref::e4m3_codes();
+  const auto table = [&](float global, const auto& use) {
+    auto tensors = fixture::model();
+    std::erase_if(tensors, [](const fixture::T& t) { return !t.name.starts_with(fixture::kTable); });
+    size_t block = 0;
+    for (auto& t : tensors) {
+      if (t.name.ends_with("_2")) t.data = fixture::f32(global);
+      else if (t.name.ends_with("_scale"))
+        for (char& c : t.data) c = char(block++ % 127);
+      else
+        for (size_t i = 0; i < t.data.size(); ++i) t.data[i] = char(i % 8 * 2 | (i % 8 * 2 + 1) << 4);
+    }
+    const Written w(tensors);
+    std::vector<StageTensor> all;
+    for (const auto& [name, i] : w.tensors.all()) all.push_back({name, i.file.substr(w.path().size() + 1), i.dtype, i.shape, i.offset, i.bytes});
+    TableWindows t(w.path(), all);
+    use(t);
+  };
+  constexpr uint32_t K = 160, kAll = 26;  // rows: 260 blocks, every row scale twice
+  std::vector<uint64_t> ids;
+  for (uint32_t i = 0; i < kAll; ++i) ids.push_back(i);
+  for (const float global : {0x1p-100f, std::nextafter(0x1p-100f, 1.0f), 3.32423624e-5f, std::nextafter(0x1p100f, 1.0f), 0x1p100f})
+    table(global, [&](TableWindows& t) {
+      const View w = q.alloc(kAll * K / 2), sc = q.alloc(kAll * K / 16);
+      t.gather(ids, {w.host<uint8_t>(), kAll * K / 2}, {sc.host<uint8_t>(), kAll * K / 16});
+      for (const bool each : {true, false}) {
+        const View out = q.alloc(kAll * K * 4);
+        for (uint32_t r = 0; r < (each ? kAll : 1); ++r)
+          fn::encode_table_rows(q, w.at(r * K / 2), sc.at(r * K / 16), t.scale(), each ? 1 : kAll, K, out.at(size_t(r) * K * 4));
+        q.sync();
+        size_t wrong = 0;
+        for (uint32_t i = 0; i < kAll * K; ++i) {
+          const uint8_t two = w.host<uint8_t>()[i / 2];
+          const float want = float(ref::e2m1(i % 2 ? two >> 4 : two & 15) * values[sc.host<uint8_t>()[i / 16]] * double(global));
+          wrong += !ref::same_bits({out.host<float>()[i]}, {want});
+        }
+        check(wrong == 0, "loaded table rows, global scale " + sci(global) + (each ? ", a row a pass: " : ", all in one: ") + std::to_string(wrong) + " of 4160 wrong");
+      }
+    });
+  for (const float global : {0x1p-127f, std::nextafter(0x1p-100f, 0.0f), std::nextafter(0x1p100f, INFINITY)})
+    refused_naming("the table's global scale " + sci(global), {fixture::kTable + "weight_scale_2 holds the scale "}, [&] { table(global, [](TableWindows&) {}); });
+}
+
 void lookups(Queue& q) {
   std::mt19937 rng(3);
   // Embeddings at 8 mod 16, as the checkpoint has them.
@@ -507,6 +669,8 @@ int main(int argc, char** argv) {
       lookups(q);
       rounding(q);
       scales(q);
+      loaded_mxfp8(q);
+      loaded_table(q);
       small(q, argv[1]);
       if (argc > 2) real(q, argv[1], argv[2]);
     } catch (const std::exception& e) {
