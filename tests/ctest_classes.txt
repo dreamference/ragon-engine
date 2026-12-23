@@ -1,0 +1,145 @@
+# What each CTest needs, one per line: CLASS NAME, or CLASS NAME BACKEND for a test the CUDA build does not have
+# (BACKEND: hip or metal). A test missing here fails `ctest_classes`.
+#   host   the CPU alone, and the pinned tokenizer.json that the product's hosted runner fetches (RAGON_TOKENIZER_JSON,
+#          for grammar and structured). That runner builds and runs every one of the CUDA build's.
+#   gpu    a device of the build's backend, and only files the build or the test writes itself.
+#   model  files of a published checkpoint: its weights or its tokenizer.json.
+# No test needs two boxes: the advisor pair's tests run both stages on one machine, over loopback.
+host admission
+host advisor_admission
+gpu advisor_packed_gpu
+host advisor_packed_load
+host advisor_packed_ops
+host advisor_pair
+host advisor_pair_cli
+host advisor_pair_switch
+host api
+host arrival
+gpu attention_rows
+host cache_break
+host checkpoint_plan
+host choices metal
+host chunk_end
+host ctest_classes
+host ctest_classes_backends
+host draft_guard
+host drafter_routes
+host fair_gate
+host fanout
+host flash_next
+host flash_next_layers
+host floor
+host fork_bench
+gpu glm53_admission
+host glm53_audit_dsa
+host glm53_chat_template
+host glm53_config
+gpu glm53_dsa
+host glm53_fixtures
+host glm53_judge
+gpu glm53_kda
+gpu glm53_linear
+host glm53_linear_bench_faults
+host glm53_linear_bench_gate_all_fast
+host glm53_linear_bench_gate_dsa
+host glm53_linear_bench_gate_kda
+host glm53_linear_host_check
+gpu glm53_linear_launches_blocked
+gpu glm53_linear_launches_row
+host glm53_linear_order
+gpu glm53_linear_wide
+gpu glm53_loader
+host glm53_loader_plan_no_gpu
+host glm53_manifest
+gpu glm53_mhc
+gpu glm53_moe
+host glm53_nvfp4
+host glm53_pair_help
+host glm53_pair_options
+host glm53_pair_options_exit
+host glm53_pair_starts
+host glm53_pair_unknown_option
+host glm53_pair_weights_default
+host glm53_pair_weights_w8
+host glm53_ref_compare
+host glm53_ref_draft
+host glm53_ref_f5
+host glm53_ref_layers
+host glm53_ref_real
+host glm53_tiny_ckpt
+model glm53_tokenizer
+gpu glm53_w8
+host glm53_w8_pack
+gpu glm53_w8_skip_glm53_embed_w8
+gpu glm53_w8_skip_glm53_index_append_w8
+gpu glm53_w8_skip_glm53_linear_w8
+gpu glm53_w8_skip_glm53_linear_w8_f32
+gpu glm53_w8_skip_glm53_mhc_project_w8
+gpu glm53_w8_skip_glm53_mla_absorb_w8
+gpu glm53_w8_skip_glm53_mla_expand_w8
+gpu glm53_w8_skip_glm53_w8_pack
+host grammar
+host joint_cut
+gpu kernels
+host kv_pool
+gpu kvq8
+host layers
+host layers_selftest
+host link
+host lora
+gpu lora_kernels
+host mac_stage
+host mac_stage_chain
+host mac_stage_command
+gpu mac_stage_command_built metal
+host mac_stage_load
+host mac_stage_model
+gpu megakernel
+host memory_guard
+gpu memset_order
+host metal_compare metal
+gpu metal_flash_next metal
+gpu metal_flash_next_layers metal
+host metal_gpu_support metal
+gpu metal_kernels metal
+host metal_plan metal
+host metal_projection metal
+gpu metal_stage metal
+host mini_http
+gpu paged
+gpu paged_head_major
+host pairing
+gpu prefill
+gpu prefill_hip hip
+gpu ragon-packed-dense-gpu-tests
+host ragon-packed-dense-tests
+host request_span
+host safetensors
+host sampling
+host server_log_selftest
+host serving_gate
+host session_slots
+host session_start
+host session_store
+host spec
+host stage_descriptors
+gpu stream
+gpu stream_gemm_hip hip
+host structured
+gpu tiny_chat
+gpu tiny_chat_fields
+gpu tiny_context_limit
+gpu tiny_drafter
+gpu tiny_kv_pool
+gpu tiny_memory_gate
+gpu tiny_request_span
+gpu tiny_sessions
+gpu tiny_structured
+gpu tiny_tokenizer
+gpu topk
+gpu tree
+model validate_gb10
+host validate_selftest
+gpu vision
+host vision_input
+gpu w0

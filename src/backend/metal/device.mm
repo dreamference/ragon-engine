@@ -7,6 +7,7 @@
 #include <cstring>
 #include <sys/mman.h>
 #include <map>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -72,25 +73,44 @@ uint32_t Queue::threads(const char* name, uint32_t want, bool shrink) {
 }
 
 View Queue::alloc(size_t bytes) {
+  if (room != SIZE_MAX) {
+    constexpr size_t kPage = 16384;
+    if (bytes > room || (bytes + kPage - 1) / kPage * kPage > room)
+      throw std::length_error("metal: a buffer of " + std::to_string(bytes) + " bytes is over the " + std::to_string(room) + " left of what was admitted");
+    room -= (bytes + kPage - 1) / kPage * kPage;
+  }
   id<MTLBuffer> b = [dev newBufferWithLength:(bytes ? bytes : 16) options:MTLResourceStorageModeShared];
   if (!b) die("buffer allocation", nil);
   std::memset([b contents], 0, [b length]);
-  wire([b contents], [b length]);
+  if (lease) lease->lock(b, [b contents], [b length]);
+  else wire([b contents], [b length]);
   return {b, 0};
+}
+
+bool Lease::lock(id<MTLBuffer> b, const void* p, size_t n) {
+  buffers_.push_back(b);  // first: a lock whose entry cannot be made would never be given back
+  if (Queue::wire(p, n)) return true;
+  buffers_.pop_back();
+  return false;
+}
+
+Lease::~Lease() {
+  for (id<MTLBuffer> b : buffers_) Queue::unwire({b, 0});
 }
 
 size_t Queue::wired_bytes = 0, Queue::wire_refused_bytes = 0;
 
-void Queue::wire(const void* p, size_t n) {
-  if (!n) return;
+bool Queue::wire(const void* p, size_t n) {
+  if (!n) return false;
   if (mlock(p, n) == 0) {
     wired_bytes += n;
-    return;
+    return true;
   }
   if (!wire_refused_bytes)
     std::fprintf(stderr, "metal: memory not locked (mlock: %s; vm.user_wire_limit reached?): macOS may hand it to other "
                          "processes\n", std::strerror(errno));
   wire_refused_bytes += n;
+  return false;
 }
 
 void Queue::unwire(const View& v) {

@@ -261,6 +261,13 @@ void scales() {
   for (const char* s : {".weight_scale_2", ".input_scale"})
     for (const float f : {0.0f, -1.0f, INFINITY, NAN})
       EXPECT(has(spoiled([&](auto& v) { named(v, kExpert + s).data = f32(f); }, false), "is not a positive number"));
+  // The kernels' range, 2^-40 to 2^10: both ends are taken, and the next float past either is refused by name and value.
+  for (const char* s : {".weight_scale_2", ".input_scale"}) {
+    const auto with = [&](float f) { return spoiled([&](auto& v) { named(v, kExpert + s).data = f32(f); }, false); };
+    EXPECT(with(0x1p-40f).empty() && with(0x1p10f).empty());
+    EXPECT(has(with(std::nextafter(0x1p-40f, 0.0f)), (kExpert + s + " holds the scale 9.0949").c_str()));
+    EXPECT(has(with(std::nextafter(0x1p10f, INFINITY)), (kExpert + s + " holds the scale 1024.0001").c_str()));
+  }
   for (const char c : {'\x7F', '\x80', '\xDB'})
     EXPECT(has(spoiled([&](auto& v) { named(v, kExpert + ".weight_scale").data[3] = c; }, false), "negative or not a number"));
   EXPECT(has(spoiled([](auto& v) { named(v, kFp8 + ".weight_scale").data[1] = '\xFF'; }, false), "not a number"));
