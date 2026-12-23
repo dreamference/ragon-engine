@@ -271,8 +271,8 @@ struct Passed {
   std::map<uint32_t, Floats> streams;  // after a layer
   std::map<uint32_t, Ids> experts, groups;
 };
-// Called behind each layer of a pass, the GPU at rest: the layer, the pass's first token and their number, the streams, the state.
-using Look = std::function<void(uint32_t, size_t, size_t, View, const fn::RangeState&)>;
+// Called behind each layer of a pass, the GPU at rest: the layer, the pass's first token and their number, the streams.
+using Look = std::function<void(uint32_t, size_t, size_t, View)>;
 // Tokens through a range in chunks, keeping what each layer leaves. `carry` false starts each chunk on an empty state.
 Passed run(Queue& q, const fn::LayerRange& range, const Floats& in, const Floats& rows, const std::vector<int64_t>& chunks, size_t W, size_t budget,
            const std::function<bool(uint32_t)>& keeps, bool carry = true, bool layers = true, const Look& look = {}) {
@@ -293,7 +293,7 @@ Passed run(Queue& q, const fn::LayerRange& range, const Floats& in, const Floats
         const Ids g = ids(range.groups(), T * budget);
         all.groups[i].insert(all.groups[i].end(), g.begin(), g.end());
       }
-      if (look) look(i, at, T, h, state);
+      if (look) look(i, at, T, h);
       if (!keeps(i)) return;
       const Floats part = get(h, T * W);
       all.streams[i].insert(all.streams[i].end(), part.begin(), part.end());
@@ -415,14 +415,12 @@ void small(Queue& q, const std::string& dir) {
 // What a range's layers did with every token of a file of double_layers.py, measured pass by pass (a Look).
 class Compared {
  public:
-  Compared(const fn::LayerRange& range, const ref::Tensors& t, const ref::Tensors& f, uint32_t first, uint32_t last, size_t budget)
+  Compared(const fn::LayerRange& range, const ref::Tensors& f, uint32_t first, uint32_t last, size_t budget)
       : layers(last - first), range_(range), f_(f), first_(first), budget_(budget) {
-    for (uint32_t i = first; i < last; ++i) {
-      const std::string index = kLayers + std::to_string(i) + ".self_attn.indexer.index_qk_proj.weight";
-      heads_.push_back(t.all().contains(index) ? size_t(t.at(index).shape[0] / I) - 1 : 0);
-    }
+    if (f.all().contains("unrounded"))
+      for (uint32_t i = first; i < last; ++i) f.at("all.router." + std::to_string(i));  // throws: ties need the reference's values
   }
-  void operator()(uint32_t i, size_t at, size_t T, View h, const fn::RangeState& state) {
+  void operator()(uint32_t i, size_t at, size_t T, View h) {
     const std::string n = std::to_string(i);
     ref::LayerResult& r = layers.at(i - first_);
     if (r.off.size() != at) throw std::runtime_error("layer " + n + ": its tokens are not measured in order");
@@ -430,13 +428,14 @@ class Compared {
     r.strange += size_t(std::count_if(got.begin(), got.end(), [](float v) { return !std::isfinite(v); }));
     const auto ten = part<int64_t>("all.experts." + n, at * 10, T * 10);
     const Ids chosen = ids(range_.experts(), T * 10);
-    const View router = range_.router();
-    const size_t E = [router.buf length] / 4 / range_.rows();
+    const std::string router = "all.router." + n;
+    const size_t E = f_.all().contains(router) ? size_t(f_.at(router).shape[1]) : 0;
+    const auto share = E ? part<float>(router, at * E, T * E) : Floats();
     for (size_t k = 0; k < T; ++k) {
       r.off.push_back(ref::worst(Floats(got.begin() + long(k * W), got.begin() + long((k + 1) * W)), Floats(want.begin() + long(k * W), want.begin() + long((k + 1) * W)), D));
       std::vector<int64_t> mine(chosen.begin() + long(k * 10), chosen.begin() + long(k * 10 + 10));
       std::sort(mine.begin(), mine.end());
-      if (const auto o = ref::other(at + k, "expert", mine, {ten.begin() + long(k * 10), ten.begin() + long(k * 10 + 10)}, up(get(router.at(k * E * 4), E)))) r.others.push_back(*o);
+      if (const auto o = ref::other(at + k, "expert", mine, {ten.begin() + long(k * 10), ten.begin() + long(k * 10 + 10)}, {share.begin() + long(k * E), share.begin() + long((k + 1) * E)})) r.others.push_back(*o);
     }
     if (!f_.all().contains("all.groups." + n)) return;
     const auto g = part<int64_t>("all.groups." + n, at * budget_, T * budget_);
@@ -445,14 +444,15 @@ class Compared {
       const size_t whole = (at + k + 1) / 4, n_mine = std::min(budget_, whole);
       std::vector<int64_t> want_g(g.begin() + long(k * budget_), g.begin() + long((k + 1) * budget_)), mine(read.begin() + long(k * budget_), read.begin() + long(k * budget_ + n_mine));
       std::erase(want_g, -1);
-      if (mine != want_g) r.others.push_back(*ref::other(at + k, "group", mine, want_g, scores(state.layers.at(i - first_).sparse.index, k, whole, heads_[i - first_])));
+      std::sort(mine.begin(), mine.end());
+      if (const auto o = ref::other(at + k, "group", mine, want_g, {})) r.others.push_back(*o);
     }
     std::stable_sort(r.others.begin(), r.others.end(), [](const auto& a, const auto& b) { return a.token < b.token; });
   }
   std::vector<ref::LayerResult> layers;
 
  private:
-  static constexpr size_t D = 2560, W = 4 * D, I = 128;
+  static constexpr size_t D = 2560, W = 4 * D;
   template <class V>
   std::vector<V> part(const std::string& name, size_t from, size_t n) const {
     const auto b = f_.raw(name, from * sizeof(V), n * sizeof(V));
@@ -460,23 +460,10 @@ class Compared {
     std::memcpy(v.data(), b.data(), b.size());
     return v;
   }
-  // sparse_score's values for one token, from the kernels' own queries and index keys.
-  Doubles scores(View index, size_t row, size_t groups, size_t heads) const {
-    const Floats q = get(range_.index_queries().at(row * (heads + 1) * I * 4), heads * I), k = get(index, groups * I);
-    Doubles v(groups);
-    for (size_t j = 0; j < groups; ++j)
-      for (size_t h = 0; h < heads; ++h) {
-        double d = 0;
-        for (size_t x = 0; x < I; ++x) d += double(q[h * I + x]) * double(k[j * I + x]);
-        v[j] += std::max(d, 0.0);
-      }
-    return v;
-  }
   const fn::LayerRange& range_;
   const ref::Tensors& f_;
   uint32_t first_;
   size_t budget_;
-  std::vector<size_t> heads_;
 };
 std::string join(const std::vector<std::string>& why) {
   std::string s;
@@ -496,7 +483,7 @@ void alone(Queue& q, const Stage& stage, const ref::Tensors& t, const ref::Tenso
     const size_t T = in.size() / W;
     const fn::LayerRange layer(q, *stage.weights, *stage.buffers, kRoot, i, i + 1, budget, uint32_t(T));
     const auto measure = [&](bool carry) {
-      Compared c(layer, t, f, i, i + 1, budget);
+      Compared c(layer, f, i, i + 1, budget);
       run(q, layer, in, table, chunks, W, budget, [](uint32_t) { return false; }, carry, true, std::ref(c));
       if (c.layers[0].off.size() != T) throw std::runtime_error("layer " + n + ": " + std::to_string(c.layers[0].off.size()) + " of " + std::to_string(T) + " tokens compared");
       return c.layers[0];
@@ -524,49 +511,55 @@ void alone(Queue& q, const Stage& stage, const ref::Tensors& t, const ref::Tenso
   }
 }
 
-// The layers one after the other, from the first one's streams, every token behind every layer (judge_chain). Returns the
-// last layer's streams. Each fault leaves the single layers as they are.
-Floats chain(Queue& q, const Stage& stage, const ref::Tensors& t, const ref::Tensors& f, uint32_t first, uint32_t last, const Floats& in, const Floats& table, const std::vector<int64_t>& chunks) {
+// The layers one after the other, from the first one's streams, every token behind every layer (judge_chain); then the rows
+// that a pass without a stop behind each layer returns, held to the same rule in the place of the last layer's. Returns
+// those rows. Each fault leaves the single layers as they are.
+Floats chain(Queue& q, const Stage& stage, const ref::Tensors& f, uint32_t first, uint32_t last, const Floats& in, const Floats& table, const std::vector<int64_t>& chunks) {
   const size_t D = 2560, W = 4 * D, budget = 512;
   const uint32_t T = uint32_t(in.size() / W);
   const std::string at = "layers " + std::to_string(first) + " to " + std::to_string(last - 1) + " in a chain, ";
   const fn::LayerRange range(q, *stage.weights, *stage.buffers, kRoot, first, last, 512, T);
-  const auto measure = [&](bool carry, const Look& fault, Floats* end) {
-    Compared c(range, t, f, first, last, budget);
-    const Passed got = run(q, range, in, table, chunks, W, budget, [&](uint32_t i) { return end && i == last - 1; }, carry, true, [&](uint32_t i, size_t from, size_t n, View h, const fn::RangeState& s) {
-      c(i, from, n, h, s);
-      if (fault) fault(i, from, n, h, s);
+  const auto none = [](uint32_t) { return false; };
+  const auto measure = [&](bool carry, uint32_t grown) {
+    Compared c(range, f, first, last, budget);
+    run(q, range, in, table, chunks, W, budget, none, carry, true, [&](uint32_t i, size_t from, size_t n, View h) {
+      c(i, from, n, h);
+      for (size_t k = 0; i == grown && k < n * W; ++k) h.host<float>()[k] *= 1.01f;
     });
-    if (end) *end = got.streams.at(last - 1);
     return c.layers;
   };
-  const auto grow = [&](View h, size_t n) {
-    for (size_t k = 0; k < n * W; ++k) h.host<float>()[k] *= 1.01f;
+  const auto layers = measure(true, last);
+  const auto right = [&](const ref::ChainResult& r) { return r.why.empty() && layers[0].off.size() == T; };
+  const auto say = [&](const ref::ChainResult& r) {
+    return std::to_string(r.before) + " of " + std::to_string(T) + " tokens before the first other choice, after the last layer within " + sci(r.worst) + ", bound " + sci(ref::kStreams) + join(r.why);
   };
-  Floats end;
-  const auto layers = measure(true, {}, &end);
   const ref::ChainResult r = ref::judge_chain(layers, first);
-  check(r.why.empty() && layers[0].off.size() == T, at + std::to_string(r.before) + " of " + std::to_string(T) + " tokens before the first other choice, after the last layer within " + sci(r.worst) +
-                                                        ", bound " + sci(ref::kStreams) + join(r.why));
-  for (size_t i = 0; i < layers.size(); ++i) {
-    const auto& l = layers[i];
-    std::printf("     layer %zu in the chain: %zu tokens outside the bound, %zu chose otherwise%s\n", first + i, l.outside(), l.others.size(), l.others.empty() ? "" : ("; first: " + l.others[0].text()).c_str());
-  }
-  const auto caught = [&](const char* fault, const std::vector<ref::LayerResult>& bad) {
-    const ref::ChainResult b = ref::judge_chain(bad, first);
-    check(!b.why.empty(), at + "caught: " + fault + (b.why.empty() ? "" : " (" + b.why[0] + ")"));
-  };
-  auto returned = layers;
+  check(right(r), at + say(r));
+  for (const auto& [i, o] : r.ends) std::printf("     layer %zu in the chain, another choice ends those tokens: %s, bound %.1e\n", i, o.text().c_str(), ref::kTie);
+  for (size_t i = 0; i < layers.size(); ++i) std::printf("     layer %zu in the chain: %zu tokens outside the bound, %zu other choices\n", first + i, layers[i].outside(), layers[i].others.size());
+
   const Floats want = f.floats("all.streams." + std::to_string(last - 1));
-  for (size_t k = 0; k < T; ++k) {
-    Floats row(end.begin() + long(k * W), end.begin() + long((k + 1) * W));
-    for (float& v : row) v *= 1.01f;
-    returned.back().off[k] = ref::worst(row, Floats(want.begin() + long(k * W), want.begin() + long((k + 1) * W)), D);
-  }
-  caught("1 % too much in every row it returns", returned);
-  caught("1 % too much between two layers", measure(true, [&](uint32_t i, size_t, size_t n, View h, const fn::RangeState&) { if (i == (first + last) / 2) grow(h, n); }, nullptr));
-  caught("the state not carried", measure(false, {}, nullptr));
-  return end;
+  const auto delivered = [&](const Floats& rows) {
+    if (rows.size() != T * W) throw std::runtime_error(at + "it returns " + std::to_string(rows.size() / W) + " of " + std::to_string(T) + " rows");
+    auto seen = layers;
+    seen.back().strange = size_t(std::count_if(rows.begin(), rows.end(), [](float v) { return !std::isfinite(v); }));
+    for (size_t k = 0; k < T; ++k) {
+      const long a = long(k * W), b = long((k + 1) * W);
+      seen.back().off[k] = ref::worst(Floats(rows.begin() + a, rows.begin() + b), Floats(want.begin() + a, want.begin() + b), D);
+    }
+    return ref::judge_chain(seen, first);
+  };
+  const Floats rows = run(q, range, in, table, chunks, W, budget, none, true, false).streams.at(0);
+  const ref::ChainResult d = delivered(rows);
+  check(right(d), at + "the rows it returns: " + say(d));
+
+  const auto caught = [&](const char* fault, const ref::ChainResult& b) { check(!right(b), at + "caught: " + fault + (b.why.empty() ? "" : " (" + b.why[0] + ")")); };
+  Floats grown = rows;
+  for (float& v : grown) v *= 1.01f;
+  caught("1 % too much in every row it returns", delivered(grown));
+  caught("1 % too much between two layers", ref::judge_chain(measure(true, (first + last) / 2), first));
+  caught("the state not carried", ref::judge_chain(measure(false, last), first));
+  return rows;
 }
 
 void real(Queue& q, const std::string& dir, const std::string& file) {
@@ -625,7 +618,7 @@ void real(Queue& q, const std::string& dir, const std::string& file) {
 
   alone(q, stage, t, f, first, last, in, table, chunks);
   if (!unrounded) return;
-  const Floats streams = chain(q, stage, t, f, first, last, in, table, chunks);
+  const Floats streams = chain(q, stage, f, first, last, in, table, chunks);
   // The tokens behind a tie have no bound of their own: six of them may be as far off as the published code's float32 run gets.
   const auto pinned = f.ints("rows");
   const std::string at = "layers " + std::to_string(first) + " to " + std::to_string(last - 1);

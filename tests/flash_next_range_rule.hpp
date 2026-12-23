@@ -1,7 +1,9 @@
 // How whole layers of the checkpoint are judged against the published code in float64, all of it built without the rounding of
 // activations. float32 then stays within 2^-9 of a stream's rms, but for one event: two experts, or two key groups, whose
 // values at the cutoff are so close that float32 takes the other one. Such a token is excused only when that is what
-// happened: its values are finite, its own choice differs, and the two choices are a tie by the values the kernel chose by.
+// happened: its values are finite, its own choice differs, and the two choices are a tie by the reference's own values. The
+// kernel's do not count: a wrong one would vouch for the choice it caused. The reference keeps its router's values and not
+// its key groups', so other key groups have no excuse.
 // Host only, so the rules are tested without a GPU (flash_next_layer_tests.cpp).
 #pragma once
 
@@ -12,6 +14,7 @@
 #include <iterator>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "flash_next_ref.hpp"
@@ -43,26 +46,25 @@ struct Other {
   }
 };
 
-// `mine` and `want` in ascending order; value[id] for every id the kernel chose among. A choice of another size, or among
-// values that are not finite, is no tie.
+// `mine` and `want` in ascending order. share[id]: the reference's value less the lowest one it chose, in shares of the token's
+// largest; empty when the reference has none. No tie: a choice of another size, an id without a finite value, and values
+// that do not put `want` before the rest.
 inline std::optional<Other> other(size_t token, const std::string& kind, const std::vector<int64_t>& mine, const std::vector<int64_t>& want,
-                                  const std::vector<double>& value) {
+                                  const std::vector<float>& share) {
   Other o{token, kind, {}, {}, INFINITY};
   std::set_difference(mine.begin(), mine.end(), want.begin(), want.end(), std::back_inserter(o.took));
   std::set_difference(want.begin(), want.end(), mine.begin(), mine.end(), std::back_inserter(o.left));
   if (o.took.empty() && o.left.empty()) return {};
-  double top = 0, low = INFINITY, high = -INFINITY;
-  for (const double v : value) {
-    if (!std::isfinite(v)) return o;
-    top = std::max(top, std::fabs(v));
-  }
-  if (o.took.size() != o.left.size() || !(top > 0)) return o;
+  if (o.took.size() != o.left.size()) return o;
+  double low = 0, high = 0;
   for (const auto* ids : {&o.took, &o.left})
     for (const int64_t i : *ids) {
-      if (i < 0 || size_t(i) >= value.size()) return o;
-      low = std::min(low, value[size_t(i)]), high = std::max(high, value[size_t(i)]);
+      if (i < 0 || size_t(i) >= share.size()) return o;
+      const double v = double(share[size_t(i)]);
+      if (!std::isfinite(v) || (ids == &o.took ? v > 0 : v < 0)) return o;
+      low = std::min(low, v), high = std::max(high, v);
     }
-  o.gap = (high - low) / top;
+  o.gap = high - low;
   return o;
 }
 
@@ -101,6 +103,7 @@ struct ChainResult {
   std::vector<std::string> why;  // empty: right
   size_t before = 0;             // tokens before the first other choice, to the last layer
   double worst = 0;              // of them, after the last layer
+  std::vector<std::pair<size_t, Other>> ends;  // each layer and choice that made them fewer
 };
 inline ChainResult judge_chain(const std::vector<LayerResult>& layers, uint32_t first = 0) {
   ChainResult c;
@@ -115,6 +118,7 @@ inline ChainResult judge_chain(const std::vector<LayerResult>& layers, uint32_t 
     for (const Other& o : r.others) {
       if (o.token >= c.before) continue;  // behind an earlier one
       if (!(o.gap <= kTie)) c.why.push_back(at + "not a tie: " + o.text());
+      c.ends.emplace_back(first + i, o);
       next = std::min(next, o.token);
     }
     c.before = next, c.worst = 0;

@@ -215,15 +215,22 @@ void lacking() {
 
 // The rules for layers of the checkpoint without the rounding of activations, on made-up results.
 void rules() {
-  const std::vector<double> value{0.1, 5.0, 4.9998, 4.99, 8.0};
-  const auto tie = other(7, "expert", {1, 4}, {2, 4}, value), wide = other(7, "expert", {1, 4}, {3, 4}, value);  // both within 2^-9
-  check(!other(7, "expert", {1, 4}, {1, 4}, value) && tie && tie->took == std::vector<int64_t>{1} && tie->left == std::vector<int64_t>{2} &&
-            std::fabs(tie->gap - 0.0002 / 8) < 1e-9 && wide && std::fabs(wide->gap - 0.01 / 8) < 1e-9 && wide->gap < kStreams,
+  // The reference chose 2 and 4. Its values less the lower one's, in shares of the largest: 1 is a tie with it, 0 is not,
+  // and both are within 2^-9.
+  const std::vector<float> share{-1.25e-3f, -2.5e-5f, 0, -0.5f, 0.4f};
+  const auto tie = other(7, "expert", {1, 4}, {2, 4}, share), wide = other(7, "expert", {0, 4}, {2, 4}, share);
+  check(!other(7, "expert", {2, 4}, {2, 4}, share) && tie && tie->took == std::vector<int64_t>{1} && tie->left == std::vector<int64_t>{2} &&
+            std::fabs(tie->gap - 2.5e-5) < 1e-9 && wide && std::fabs(wide->gap - 1.25e-3) < 1e-9 && wide->gap < kStreams,
         "another choice: what it took and left, and the gap of their values");
   check(tie && tie->text() == "token 7, expert 1 for 2, gap 2.5e-05", "it is named: " + (tie ? tie->text() : ""));
-  check(other(7, "group", {1}, {1, 4}, value)->gap == INFINITY && other(7, "group", {1}, {9}, value)->gap == INFINITY &&
-            other(7, "group", {1}, {2}, {0, 1, 1, NAN})->gap == INFINITY,
-        "no tie: a choice of another size, an id without a value, a value that is not a number");
+  check(other(7, "expert", {1}, {2, 4}, share)->gap == INFINITY && other(7, "expert", {9, 4}, {2, 4}, share)->gap == INFINITY &&
+            other(7, "expert", {0}, {1}, {NAN, 0})->gap == INFINITY && other(7, "expert", {2}, {1}, share)->gap == INFINITY,
+        "no tie: a choice of another size, an id without a value, a value that is not a number, values of another choice");
+  const auto group = other(7, "group", {1}, {2}, {});
+  check(group && group->gap == INFINITY, "other key groups, for which the reference has no values: " + (group ? group->text() : ""));
+  // The reference's tenth and eleventh are 0.4 apart. A kernel that puts them 1e-5 apart takes the wrong one, and says so.
+  const auto wrong = other(7, "expert", {1}, {0}, {0, -0.4f});
+  check(wrong && std::fabs(wrong->gap - 0.4) < 1e-6, "a kernel's own values do not make a tie: " + (wrong ? wrong->text() : ""));
 
   const auto at = [&](size_t token, std::optional<Other> o) { return o->token = token, *o; };
   const LayerResult fine{std::vector<double>(100, 1e-5), {}, 0};
@@ -234,6 +241,7 @@ void rules() {
   auto r = tied;
   r.off[41] = 0.3, alone("the token beside it, which chose as the reference", r, false);
   r = tied, r.others[0] = at(40, wide), alone("a choice that is no tie", r, false);
+  r = tied, r.others[0] = at(40, group), alone("other key groups", r, false);
   r = tied, r.strange = 1, alone("a value that is not finite in the tied token", r, false);
   r = tied, r.off[40] = NAN, alone("the tied token's distance is not a number", r, false);
   r = fine, r.off[3] = NAN, alone("another token's is not", r, false);
@@ -247,6 +255,8 @@ void rules() {
   const auto one = [&](const std::string& what, const std::vector<LayerResult>& c, bool right) { check(judge_chain(c).why.empty() == right, "a chain, " + std::string(right ? "right: " : "caught: ") + what); };
   one("tokens after a tie are off by 0.02", chain, true);
   check(judge_chain(chain).before == 40 && judge_chain(chain).worst == 1e-5, "it holds the 40 tokens before the tie to the bound");
+  const auto ends = judge_chain(chain, 16).ends;
+  check(ends.size() == 1 && ends[0].first == 17 && ends[0].second.text() == "token 40, expert 1 for 2, gap 2.5e-05", "it names the layer and the tie that end them");
   auto c = chain;
   for (double& v : c[2].off) v = std::max(v, 0.01);
   one("1 % too much in every returned row", c, false);
