@@ -686,6 +686,11 @@ static void test_tool_stream_json() {
     EXPECT(next(p, "': 2}]") == "': 2}]");
     EXPECT(next(p, tail) == "\"}");
   }
+  {  // a scalar is read where it stands: the byte-order mark that may start a document refuses the value at once
+    OutputParser p(false, tools, true);
+    EXPECT(next(p, head + "[1,\xEF\xBB\xBF" "2,") == "{\"v\":[1,null],\"v\":\"[1,\xEF\xBB\xBF" "2,");
+    EXPECT(next(p, "3]" + tail) == "3]\"}");
+  }
   unsigned seed = 11;
   auto rnd = [&](unsigned n) { return seed = seed * 1103515245u + 12345u, (seed >> 16) % n; };
   const std::vector<std::string> blanks = {"", "", " ", "\n", "\t "},
@@ -736,12 +741,69 @@ static void test_tool_stream_json() {
   EXPECT(differ == 0 && valid > 9000 && broken > 4000);
 }
 
+// Any bytes, cut anywhere: a streamed value is the whole call's, in type and content. Every text comes whole and in two
+// parts cut at every byte, through the scanner that keeps characters whole, as the server passes text on.
+static void test_tool_stream_bytes() {
+  const json tools = json::parse(
+      R"([{"type":"function","function":{"name":"f","parameters":{"properties":{"v":{"type":"array"},"s":{"type":"string"},"any":{}}}}}])");
+  const std::string tail = "\n</parameter></function></tool_call>";
+  int differ = 0, arrays = 0, strings = 0;
+  auto same = [&](const std::string& name, const std::string& value) {
+    const std::string head = "<tool_call><function=f><parameter=" + name + ">\n", all = head + value + tail;
+    OutputParser p(false, tools);
+    const json want = json::parse(feed(p, all).tool_calls.at(0).arguments);
+    (want.at(name).is_string() ? strings : arrays) += 1;
+    for (size_t cut = head.size(); cut <= head.size() + value.size() + 1; ++cut) {
+      ragon::serve::StopScanner characters({});
+      OutputParser pieces(false, tools, true);
+      std::string got;
+      auto take = [&](const std::string& text) {
+        for (const auto& c : pieces.push(text).call_pieces) got += c.arguments;
+      };
+      take(characters.push(all.substr(0, cut)));
+      take(characters.push(all.substr(cut)));
+      const bool ok = json::accept(got) && json::parse(got) == want;
+      if (!ok && differ++ < 8)
+        std::printf("tool_stream bytes differ at %zu: %s\n  %s\n  %s\n", cut - head.size(), json(value).dump(-1, ' ', true, json::error_handler_t::replace).c_str(),
+                    json(got).dump(-1, ' ', true, json::error_handler_t::replace).c_str(), want.dump(-1, ' ', true).c_str());
+    }
+    return want.at(name);
+  };
+  const std::string bom = "\xEF\xBB\xBF", nul(1, '\0');
+  const std::vector<std::string> refused = {"[1," + bom + "2]", "[" + bom + "1]", "{\"a\":" + bom + "true}", "[42" + nul + "oops]", "[42" + nul,
+                                            "[1," + nul + "2]", "[\"a" + nul + "b\"]", "[\"\xE9\x95\"]", "[1] 2", "[1]]"};
+  for (const std::string& text : refused) EXPECT(same("v", text).is_string());
+  // The parser of the whole value reads these: a mark before it, a NUL after it.
+  for (const std::string& read : {bom + "[1,2]", "[1,2]" + nul, "[1,2] " + nul + "oops"}) EXPECT(same("v", read) == json({1, 2}));
+  unsigned seed = 23;
+  auto rnd = [&](unsigned n) { return seed = seed * 1103515245u + 12345u, (seed >> 16) % n; };
+  const std::vector<std::string> bases = {"[1,2]", "{\"a\": true, \"b\": [null, -1.5e3]}", "[\"\\ud83d\\ude00 \xE9\x95\xB7\", {}]", " [[], \"x\"] "},
+      odd = {" ", bom, nul, "\xEF", "\xBF", "\xF0\x9F\x98\x80", "\v", "\f", "\x7F", "<", "\"", "\\", "]", ",", "0"};
+  for (const std::string name : {"v", "s", "any"})
+    for (const std::string& base : bases)
+      for (size_t at = 0; at <= base.size(); ++at) {
+        same(name, base.substr(0, at));
+        for (const std::string& o : odd) same(name, base.substr(0, at) + o + base.substr(at));
+        for (int i = 0; i < 4; ++i) {  // random bytes put in, and one put over what is there
+          std::string text = base;
+          for (unsigned n = 1 + rnd(3); n > 0; --n) text.insert(at, 1, static_cast<char>(rnd(256)));
+          same(name, text);
+          text = base;
+          if (at < text.size()) text[at] = static_cast<char>(rnd(256));
+          same(name, text);
+        }
+      }
+  std::printf("tool_stream bytes: %d arrays, %d strings\n", arrays, strings);
+  EXPECT(differ == 0 && arrays > 300 && strings > 3000);
+}
+
 int main() {
   test_matched_stop();
   test_continue_final();
   test_thinking_budget_field();
   test_tool_stream();
   test_tool_stream_json();
+  test_tool_stream_bytes();
   test_repetition();
   test_response_items();
   test_structured_fields();

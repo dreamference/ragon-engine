@@ -806,8 +806,10 @@ void OutputParser::stream_call(Delta& d, std::string_view block, bool complete) 
     if (!rest.empty() && rest.back() == '\n') rest.remove_suffix(1);
     if (call_.sent == OpenCall::Whole) out += dump_json(value_of(call_.name, call_.param, std::string(rest)));
     else if (call_.sent == OpenCall::Text) out += escaped(rest);
-    else if (!call_.json.push(rest, out) || !call_.json.complete())
-      as_text(block.substr(call_.value_at, call_.at + rest.size() - call_.value_at));
+    else {
+      const std::string_view raw = block.substr(call_.value_at, call_.at + rest.size() - call_.value_at);
+      if (!call_.json.push(rest, out) || value_of(call_.name, call_.param, std::string(raw)).is_string()) as_text(raw);
+    }
     if (call_.sent == OpenCall::Text) out += "\"";
     call_.in_value = false;
     call_.at = end == close ? close + kParameterClose.size() : end;
@@ -858,7 +860,7 @@ std::optional<ToolCall> OutputParser::parse_call(const std::string& block) const
     args[name] = value_of(call.name, name, value);
     pos = vend == close ? close + pclose.size() : vend;
   }
-  call.arguments = args.dump();
+  call.arguments = dump_json(args);  // a value may hold bytes that are no character
   return call;
 }
 
