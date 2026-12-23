@@ -213,6 +213,7 @@ struct SpanSender::State {
   std::deque<std::string> queue;  // frames
   size_t bytes = 0;               // of the queue and the frame being sent
   bool closed = false, done = false;
+  std::chrono::steady_clock::time_point end;  // of the wait for the thread, once closed
 
   // Tells the writer what was dropped since it was last told, if anything was. Like everything on the sending thread
   // it allocates nothing: a failure there would end the server.
@@ -290,9 +291,10 @@ SpanSender::SpanSender(const std::string& endpoint) : state_(std::make_shared<St
 
 void SpanSender::finish() noexcept {
   std::unique_lock<std::mutex> l(state_->mu);
+  if (!state_->closed) state_->end = std::chrono::steady_clock::now() + kFinish;
   state_->closed = true;
   state_->changed.notify_all();
-  state_->changed.wait_for(l, kFinish, [&] { return state_->done; });
+  state_->changed.wait_until(l, state_->end, [&] { return state_->done; });
 }
 
 void SpanSender::send(std::string_view record) noexcept {

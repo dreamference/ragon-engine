@@ -15,8 +15,8 @@
 //   other is chunked (HTTP/1.1) or close-delimited (HTTP/1.0). Keep-alive connections are reused; idle ones close after
 //   HTTPServerOptions::idleTimeout.
 // - A stop (stop() or a signal of shutdownOn) ends every open response as if its client had gone: onError() on its own
-//   thread. start() returns once they have run, or after kStopLimit with one that did not get to it (its onEOM() still
-//   works on the request). No handler is made after a stop.
+//   thread, within 100 ms unless its onEOM() still works on the request. start() returns once every handler is done, so
+//   the caller may destroy what they use. No handler is made after a stop.
 // - An event base outlives its connection (they are pooled and reused), so a closure the engine thread posts after the
 //   client left runs on a later connection's thread or is dropped; main.cpp's closures do nothing once their exchange's
 //   downstream is null, which it is by then.
@@ -280,8 +280,5 @@ class HTTPServer {
   uint16_t port_ = 0;
   std::atomic<bool> stop_{false};
 };
-
-// What a stop adds at most to the time a server takes to end. An open response is ended within 100 ms.
-constexpr std::chrono::milliseconds kStopLimit{1000};
 
 }  // namespace proxygen
