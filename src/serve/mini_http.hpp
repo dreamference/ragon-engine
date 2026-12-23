@@ -15,8 +15,9 @@
 //   other is chunked (HTTP/1.1) or close-delimited (HTTP/1.0). Keep-alive connections are reused; idle ones close after
 //   HTTPServerOptions::idleTimeout.
 // - A stop (stop() or a signal of shutdownOn) ends every open response as if its client had gone: onError() on its own
-//   thread, within 100 ms unless its onEOM() still works on the request. start() returns once every handler is done, so
-//   the caller may destroy what they use. No handler is made after a stop.
+//   thread. The thread that accepts connections sees a stop within 250 ms and then shuts their sockets, which an open
+//   response checks every 100 ms: about 350 ms at most, and longer only while its onEOM() still works on the request.
+//   start() returns once every handler is done, so the caller may destroy what they use. No handler is made after a stop.
 // - An event base outlives its connection (they are pooled and reused), so a closure the engine thread posts after the
 //   client left runs on a later connection's thread or is dropped; main.cpp's closures do nothing once their exchange's
 //   downstream is null, which it is by then.
