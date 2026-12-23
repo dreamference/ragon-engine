@@ -1,6 +1,8 @@
 #include "core/glm53_model.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -14,6 +16,7 @@
 #include "core/glm53/linear_blocked.cuh"
 #include "core/glm53/mhc.cuh"
 #include "core/glm53/moe.cuh"
+#include "core/kernels.cuh"
 
 namespace ragon {
 namespace k = kernels::glm53;
@@ -33,6 +36,7 @@ size_t dsa_cache_bytes(const Glm53Config& c, int ctx) {
 
 // The kept hidden rows of a session with the draft layer: one group of the indexer, 32 KiB.
 size_t draft_hidden_bytes(const Glm53Config& c) { return size_t(c.index_kpool) * c.hidden * 2; }
+size_t top2_bytes(int rows) { return (size_t(rows) * 4 + kernels::topk_scratch_floats(rows, 2)) * sizeof(float); }
 
 // The DSA scratch is shared by every DSA layer and the draft layer (a DSA layer too): a stage needs it when one of its
 // target layers is DSA or it holds the draft layer, which a stage of KDA layers alone can (layer 44 of 45 is KDA).
@@ -108,6 +112,10 @@ Glm53Model::Glm53Model(const Glm53Weights& w, int max_chunk, int max_context, in
     dx_ = bf(M * D);
     dout_ = bf(M * D);
   }
+  if (w.stage().head) {
+    top2_ = static_cast<float*>(alloc(top2_bytes(max_chunk)));
+    scratch_bytes_ += top2_bytes(max_chunk);
+  }
   if (scratch_bytes_ != scratch_plan(c, w.stage(), max_chunk, max_context))
     throw std::logic_error("glm53 model: the scratch differs from scratch_plan()");
 }
@@ -119,6 +127,7 @@ size_t Glm53Model::scratch_plan(const Glm53Config& c, const Glm53Stage& st, int 
               M * std::max(kda_w, attn_w);
   size_t n = M * (kStreams + kStreams * kStreams + k::kHcParts) * 4 + k::moe_scratch_bytes(max_chunk);
   if (st.draft) bf += 4 * M * D;  // the draft layer's input [M][2D], residual and output
+  if (st.head) n += top2_bytes(max_chunk);
   if (needs_dsa(c, st)) {
     const size_t IH = c.index_heads, Id = c.index_head_dim;
     bf += M * (2 * size_t(c.q_lora_rank) + c.kv_lora_rank + 2 * Id + IH * Id + IH);
@@ -402,6 +411,42 @@ void Glm53Model::head(const gpu::bf16* streams, int M, float* logits, gpu::Strea
   final_hidden(streams, M, h_, s);
   // One row of 154,880 columns: the row kernel, called by name so project()'s limits never decide it.
   std::visit([&](const auto& h) { k::linear_bf16_f32out(h_, M, h, c.vocab, c.hidden, logits, s); }, w_.lm_head());
+}
+
+std::vector<Glm53Top2> Glm53Model::top2(const float* logits, int rows) {
+  if (!top2_) throw std::logic_error("glm53 model: top2() on a stage without the head");
+  if (rows < 1 || rows > max_chunk_) throw std::invalid_argument("glm53 model: top2 of 1 to max_chunk rows");
+  const size_t n = size_t(rows) * 2;
+  kernels::topk_rows(logits, rows, w_.config().vocab, 2, top2_ + 2 * n, top2_, reinterpret_cast<int*>(top2_ + n),
+                     nullptr);
+  check(gpu::last_error(), "top 2");
+  std::vector<uint32_t> host(2 * n);
+  check(gpu::memcpy_sync(host.data(), top2_, host.size() * 4, gpu::kD2H), "top 2");
+  std::vector<Glm53Top2> out(rows);
+  for (size_t r = 0; r < out.size(); ++r) {
+    std::memcpy(out[r].value, &host[2 * r], 8);
+    std::memcpy(out[r].token, &host[n + 2 * r], 8);
+  }
+  return out;
+}
+
+uint32_t Glm53Model::draft_token(const float* logits) {
+  if (!top2_) throw std::logic_error("glm53 model: draft_token() on a stage without the head");
+  // The top k passes over a NaN and a negative infinity, so the row is searched for them beside it. Token and index
+  // come back in one copy: the index takes the place after the token, where the k = 1 lists begin and are read by then.
+  const int V = w_.config().vocab;
+  int* found = reinterpret_cast<int*>(top2_ + 1);
+  kernels::topk_rows(logits, 1, V, 1, top2_ + 2, top2_, found, nullptr);
+  k::first_nonfinite(logits, V, found + 1, nullptr);
+  check(gpu::last_error(), "draft pick");
+  int host[2];  // the token, the first logit that is no number
+  check(gpu::memcpy_sync(host, found, sizeof host, gpu::kD2H), "draft pick");
+  if (host[1] < V) {
+    float bad;
+    check(gpu::memcpy_sync(&bad, logits + host[1], sizeof bad, gpu::kD2H), "draft pick");
+    throw std::domain_error("logit " + std::to_string(host[1]) + " is " + std::to_string(bad) + ": no greedy pick");
+  }
+  return uint32_t(host[0]);
 }
 
 void Glm53Model::draft_mark(Glm53Session& ses, gpu::Stream s) {

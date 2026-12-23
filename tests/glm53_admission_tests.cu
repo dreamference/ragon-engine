@@ -45,8 +45,9 @@ Glm53Stage stage(int a, int b, bool draft) { return {1, a, b, false, b == 45, dr
 // A stage whose target layers are all KDA but which holds the draft layer plans and allocates the DSA scratch.
 void draft_only_scratch(const Glm53Config& c) {
   const Glm53Stage kda_draft = stage(44, 45, true), kda = stage(44, 45, false), dsa = stage(3, 4, false);
+  const Glm53Stage kda_headless = {1, 44, 45, false, false, false};  // `dsa` has no head either
   const size_t dsa_part = Glm53Model::scratch_plan(c, dsa, kChunk, kContext) -
-                          Glm53Model::scratch_plan(c, kda, kChunk, kContext);
+                          Glm53Model::scratch_plan(c, kda_headless, kChunk, kContext);
   const size_t draft_rows = 4 * size_t(kChunk) * c.hidden * 2;  // the draft layer's input [M][2D], residual, output
   check(Glm53Model::scratch_plan(c, kda_draft, kChunk, kContext) ==
             Glm53Model::scratch_plan(c, kda, kChunk, kContext) + dsa_part + draft_rows,
@@ -384,17 +385,17 @@ void starts(const std::string& config_dir) {
   } rows[] = {{"box 0, bf16, no drafts", 0, kBf16, 65536, 0, 0, 103007, 97272950988},
               {"box 0, bf16, drafts", 0, kBf16, 65536, 3, 0, 103241, 97517760828},
               {"box 0, bf16, drafts and a store", 0, kBf16, 65536, 3, 2048, 105309, 99686215996},
-              {"box 1, bf16, no drafts", 1, kBf16, 65536, 0, 0, 103147, 97419536510},
-              {"box 1, bf16, drafts", 1, kBf16, 65536, 3, 0, 109779, 104374066444},
-              {"box 1, bf16, drafts and a store", 1, kBf16, 65536, 3, 1712, 110131, 104742527174},
+              {"box 1, bf16, no drafts", 1, kBf16, 65536, 0, 0, 103147, 97419809486},
+              {"box 1, bf16, drafts", 1, kBf16, 65536, 3, 0, 109780, 104374339420},
+              {"box 1, bf16, drafts and a store", 1, kBf16, 65536, 3, 1712, 110131, 104742800150},
               {"box 0, w8, no drafts", 0, kW8, 65536, 0, 0, 99902, 94016483796},
               {"box 0, w8, drafts", 0, kW8, 65536, 3, 0, 100135, 94261293636},
               {"box 0, w8, drafts and a store", 0, kW8, 65536, 3, 2048, 102203, 96429748804},
-              {"box 1, w8, no drafts", 1, kW8, 65536, 0, 0, 100428, 94568848142},
-              {"box 1, w8, drafts", 1, kW8, 65536, 3, 0, 106915, 101370941660},
-              {"box 1, w8, drafts and a store", 1, kW8, 65536, 3, 1712, 107267, 101739402390},
+              {"box 1, w8, no drafts", 1, kW8, 65536, 0, 0, 100429, 94569121118},
+              {"box 1, w8, drafts", 1, kW8, 65536, 3, 0, 106916, 101371214636},
+              {"box 1, w8, drafts and a store", 1, kW8, 65536, 3, 1712, 107267, 101739675366},
               // Drafts alone: four conversations and no replay rows, which are 128 KiB more. Here that is 1 MiB of start.
-              {"box 1, bf16, drafts, 65,576 tokens", 1, kBf16, 65576, 3, 0, 109780, 104375141804}};
+              {"box 1, bf16, drafts, 65,576 tokens", 1, kBf16, 65576, 3, 0, 109781, 104375414780}};
   for (const auto& r : rows) {
     advisor::StageStart s;
     s.dir = r.stage ? one.path : zero.path;
