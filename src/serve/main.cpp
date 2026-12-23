@@ -2168,29 +2168,31 @@ class Handler : public proxygen::RequestHandler {
 
   // Images (VISION §20.3 (c), §20.6): each URL decoded and preprocessed here, on the HTTP thread; each <|image_pad|>
   // of the tokenized prompt becomes the image's tokens, all its id (§20.7). Throws ImageError or invalid_argument.
-  void attach_images(Job& job) {
+  // With `pixels` off, for a count: the same ids and lengths, no patches.
+  void attach_images(Job& job, bool pixels = true) {
     // Without the tower an image part rendered as `[image]` and no URL was collected: nothing to do (a literal
     // <|image_pad|> in the text stays a token, as before).
     if (!ctx_.vision) return;
     int pads = 0;
     for (int t : job.prompt) pads += t == ctx_.image_pad;
     if (job.req.image_urls.empty() && pads == 0) return;
-    serve::attach_images(job.prompt, ctx_.image_pad, job.req.image_urls, *ctx_.images, ctx_.processor, job.images);
+    serve::attach_images(job.prompt, ctx_.image_pad, job.req.image_urls, *ctx_.images, ctx_.processor, job.images,
+                         pixels);
   }
 
   // The prompt's token ids as the model reads them: the rendered text or the given ids, each image's tokens in place.
-  void encode_prompt(Job& job) {
+  void encode_prompt(Job& job, bool pixels = true) {
     job.prompt = job.req.prompt_ids.empty() ? ctx_.tok->encode(job.req.prompt_text) : job.req.prompt_ids;
     if (!job.req.prompt_ids.empty())
       for (int t : job.prompt)
         if (t < 0 || t >= ctx_.engine->config().vocab)
           throw std::invalid_argument("prompt token " + std::to_string(t) + " is outside the vocabulary");
-    attach_images(job);
+    attach_images(job, pixels);
   }
 
   // POST /tokenize (API §2): the prompt a chat completions body (`messages`) or a completions body (`prompt`) makes,
   // counted and not run, by the code that serves the request. A prompt over the context is counted too, and low host
-  // memory does not refuse it: it takes no session.
+  // memory does not refuse it: it takes no session, and its images are decoded one at a time and not kept.
   void tokenize() {
     if (too_large_) {
       send_json(downstream_, 413, error_body("request body too large", "invalid_request_error"));
@@ -2203,7 +2205,7 @@ class Handler : public proxygen::RequestHandler {
       const json body = json::parse(text);
       job.req = parse_request(body, body.contains("messages"), ctx_.vision, ctx_.unsupported_image_backend);
       job.lora = resolve_adapter(job.req);
-      encode_prompt(job);
+      encode_prompt(job, false);
     } catch (const ImageError& e) {
       send_json(downstream_, 400, error_body(e.what(), "invalid_request_error", e.code));
       return;
