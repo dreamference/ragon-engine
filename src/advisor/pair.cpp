@@ -69,6 +69,20 @@ Pick pick_of(const float* l, size_t n) {
   return {uint32_t(best), l[best] - second, fnv1a(l, n * sizeof(float))};
 }
 
+SessionOpenError::SessionOpenError(const char* what) noexcept {
+  std::snprintf(what_, sizeof what_, "open: %s", what);
+}
+
+void open_session(StageModel& stage, uint32_t session) {
+  try {
+    stage.open(session);
+  } catch (const std::bad_alloc&) {
+    throw;
+  } catch (const std::exception& e) {
+    throw SessionOpenError(e.what());
+  }
+}
+
 uint32_t kept_drafts(const std::vector<Pick>& picks, const std::vector<uint32_t>& drafts) {
   uint32_t n = 0;
   while (n < drafts.size() && n + 1 < picks.size() && picks[n].token == drafts[n]) ++n;
@@ -306,6 +320,16 @@ void Driver::converse(const std::vector<uint32_t>& prompt, const GenerateConfig&
     return true;
   };
 
+  auto failed = [&](Code code, const char* what) {
+    a.code = code;
+    try {
+      a.why = std::string("stage 0: ") + what;
+    } catch (const std::bad_alloc&) {  // no memory for the text: that is the failure to report
+      a.code = Code::kOom;
+      a.why = kOutOfMemory;
+    }
+  };
+
   struct Session {
     StageModel& stage;
     const uint32_t& id;
@@ -324,7 +348,7 @@ void Driver::converse(const std::vector<uint32_t>& prompt, const GenerateConfig&
         payload.assign(json.begin(), json.end());
       }
       if (link_ && !open_peer(open, std::move(payload))) return finish(Answer::End::kFailed);
-      stage_.open(session);
+      open_session(stage_, session);
       if (link_ && g.confirm_admission) {
         Message admitted;
         if (!wait_answer(session, epoch, g.chunk_deadline, &admitted, &a)) return finish(Answer::End::kFailed);
@@ -348,7 +372,7 @@ void Driver::converse(const std::vector<uint32_t>& prompt, const GenerateConfig&
           open.step = have.empty() ? 0 : have[0];
           const std::string json = reuse_->offer(prompt, have);
           if (!open_peer(open, std::vector<uint8_t>(json.begin(), json.end()))) return finish(Answer::End::kFailed);
-          stage_.open(session);
+          open_session(stage_, session);
           // Stage 1 answers by an empty ACK at the point it resumed from: one this stage named, or 0.
           Message m;
           if (!wait_answer(session, epoch, g.chunk_deadline, &m, &a)) return finish(Answer::End::kFailed);
@@ -362,7 +386,7 @@ void Driver::converse(const std::vector<uint32_t>& prompt, const GenerateConfig&
           }
           from = uint32_t(m.h.step);
         } else {
-          stage_.open(session);
+          open_session(stage_, session);
           from = have.empty() ? 0 : have[0];
         }
         if (from == 0 || reuse_->resume(session, prompt, {from}) == from) break;
@@ -440,19 +464,16 @@ void Driver::converse(const std::vector<uint32_t>& prompt, const GenerateConfig&
       picks.resize(kept + 1);
       pos += kept + 1;
     }
+  } catch (const SessionOpenError& e) {
+    failed(Code::kOom, e.what());
+    return finish(Answer::End::kFailed);
   } catch (const std::bad_alloc&) {
     a.code = Code::kOom;
     a.why = kOutOfMemory;
     a.tokens.resize(std::min(a.tokens.size(), a.picks.size()));  // a last token whose pick found no memory
     return finish(Answer::End::kFailed);
   } catch (const std::exception& e) {
-    a.code = Code::kProtocol;
-    try {
-      a.why = std::string("stage 0: ") + e.what();
-    } catch (const std::bad_alloc&) {  // no memory for the text: that is the failure to report
-      a.code = Code::kOom;
-      a.why = kOutOfMemory;
-    }
+    failed(Code::kProtocol, e.what());
     return finish(Answer::End::kFailed);
   }
 }
@@ -472,13 +493,22 @@ StageServer::StageServer(StageModel& stage, link::Link& link, size_t max_session
     throw std::invalid_argument("a stage that drafts " + std::to_string(stage.max_draft()) + " a step runs at least one row more, not " +
                                 std::to_string(stage.max_rows()));
   }
-  if (downstream_) {
-    events_ = std::make_shared<link::EventSignal>();
-    link_.notify_on_event(events_);
-    downstream_->notify_on_event(events_);
-    downstream_->attach(downstream_owner_);
+  if (!downstream_) {
+    link_.attach(*this);
+    return;
   }
-  link_.attach(*this);
+  // Registered with both links or with neither: a constructor that throws gets no destructor call, and a link that
+  // kept the registration would call the dead object at its next lost connection.
+  events_ = std::make_shared<link::EventSignal>();
+  downstream_->attach(downstream_owner_);
+  try {
+    link_.attach(*this);
+  } catch (...) {
+    downstream_->detach(downstream_owner_);
+    throw;
+  }
+  link_.notify_on_event(events_);
+  downstream_->notify_on_event(events_);
 }
 
 StageServer::~StageServer() {
@@ -578,6 +608,7 @@ void StageServer::admit(Event& e) {
   lim.max_draft = stage_.max_draft();
   lim.vocab = stage_.vocab();
   lim.stride = reuse_ ? reuse_->stride() : 0;
+  lim.relays = downstream_ != nullptr;
   lim.open = live_.size();
   lim.max_open = max_sessions_;
   const OpenVerdict v = check_open(e.msg.h, e.msg.payload, lim);
@@ -585,10 +616,14 @@ void StageServer::admit(Event& e) {
     fail(id, e.epoch, v.code, v.why);
     return;
   }
+  const uint32_t next_epoch = downstream_ ? downstream_->epoch() : 0;
+  if (downstream_ && next_epoch == 0) {  // nothing can run without the next stage: no session is opened for it
+    fail(id, e.epoch, Code::kPeerLost, "the next stage is not connected");
+    return;
+  }
   // Admitted. Every step from here may allocate or fail, and each failure ends this OPEN alone (fail() closes what
-  // was opened): out of memory anywhere, or the session's opening, is ERROR oom; a restore that fails otherwise is
-  // ERROR protocol.
-  bool opened = false;
+  // was opened): out of memory anywhere, or a session that does not open (the first or the one after a failed
+  // restore), is ERROR oom; anything else is ERROR protocol.
   try {
     Live& live = live_.try_emplace(id).first->second;
     DraftState& ds = live.draft;
@@ -597,22 +632,18 @@ void StageServer::admit(Event& e) {
     copy_prompt(e.msg.payload, v, &ds.prompt);
     std::vector<uint32_t> tokens, have;
     if (reuse_) copy_offer(e.msg.payload, v, &tokens, &have);
-    stage_.open(id);
+    open_session(stage_, id);
     SessionState& st = live.state;
     st.grid = v.resume && reuse_;
     st.prompt = v.prompt;
     st.context = v.k > 0 ? std::min(lim.context, v.context) : lim.context;
     st.k = v.k;
-    opened = true;
     if (downstream_) {  // the last stage's admission comes back through every hop
       Header open = e.msg.h;
-      const uint32_t next_epoch = downstream_->epoch();
       uint32_t next_id = 0;
-      const Code code = v.have ? Code::kUnsupported
-                               : downstream_->open(next_epoch, open, std::move(e.msg.payload), &next_id);
+      const Code code = downstream_->open(next_epoch, open, std::move(e.msg.payload), &next_id);
       if (code != Code::kNone) {
-        fail(id, e.epoch, code, v.have ? "a chain opens at position zero"
-                                       : "OPEN to stage " + std::to_string(link_.identity().stage + 1) + " failed");
+        fail(id, e.epoch, code, "OPEN to stage " + std::to_string(link_.identity().stage + 1) + " failed");
         return;
       }
       live.next_epoch = next_epoch;
@@ -634,10 +665,12 @@ void StageServer::admit(Event& e) {
     ack.step = at;
     const Code sent = link_.send(e.epoch, ack, {}, kReplyDeadline);
     if (sent != Code::kNone) fail(id, e.epoch, Code::kOom, "queueing RESUME reply");
+  } catch (const SessionOpenError& x) {
+    fail(id, e.epoch, Code::kOom, x.what());
   } catch (const std::bad_alloc&) {
     fail(id, e.epoch, Code::kOom, "opening session");
   } catch (const std::exception& x) {
-    fail(id, e.epoch, opened ? Code::kProtocol : Code::kOom, std::string(opened ? "open: restore: " : "open: ") + x.what());
+    fail(id, e.epoch, Code::kProtocol, std::string("open: ") + x.what());
   }
 }
 

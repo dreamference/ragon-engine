@@ -97,6 +97,20 @@ class StageModel {
   }
 };
 
+// A session the stage did not open. Opening only takes memory, the device's or the host's, so whatever the model throws
+// for it is memory that ran out, at a conversation's start as after a failed restore: the answer is oom. The text sits in
+// the exception itself; nothing allocates.
+class SessionOpenError : public std::bad_alloc {
+ public:
+  explicit SessionOpenError(const char* what) noexcept;
+  const char* what() const noexcept override { return what_; }
+
+ private:
+  char what_[192];
+};
+// Opens `session`. Every caller opens by it; it throws std::bad_alloc or SessionOpenError and nothing else.
+void open_session(StageModel& stage, uint32_t session);
+
 inline constexpr link::Ms kPrefillDeadline{60000};
 inline constexpr link::Ms kReplyDeadline{30000};
 
@@ -200,10 +214,11 @@ class Driver : private link::EpochOwner {
 // with ERROR, the verdict's code. A lost connection drops every conversation that crossed it. The RESUME flag alone
 // asks for reuse: an OPEN without it is the plain exchange (no answer, nothing stored). An admitted RESUME OPEN
 // resumes, with `reuse`, from the largest point named that this stage holds (0 without `reuse`, or if restoring it
-// fails for anything but memory) and is answered by an empty ACK at it. After admission every allocation (the ids' copies, the session, its
+// fails for anything but memory) and is answered by an empty ACK at it; an intermediate refuses one that names points. After admission every allocation (the ids' copies, the session, its
 // restore, the ACK) that fails ends that OPEN with ERROR oom, and any message whose handling throws ends its
 // conversation with ERROR, never the server. The constructor refuses a stage whose max_draft() is above max_rows() - 1,
-// and one that drafts at all with `reuse` (the store holds no draft-layer cache) or with `downstream`.
+// and one that drafts at all with `reuse` (the store holds no draft-layer cache) or with `downstream`. When it throws,
+// neither link holds a registration.
 class StageServer : private link::EpochOwner {
  public:
   // A connection holds at most this many open conversations: each holds its cache on the GPU, and an OPEN beyond

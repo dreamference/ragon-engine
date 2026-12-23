@@ -465,10 +465,15 @@ OpenVerdict admit_resume_open(const Header& h, const std::vector<uint8_t>& p, co
   if (h.step != largest) {
     return no(Code::kProtocol, "open: OPEN step %llu is not the largest point named (%llu)", ull(h.step), ull(largest));
   }
-  // Pass 2: context_limit. Pass 3 has nothing to refuse: an offer asks for no drafts.
+  // Pass 2: context_limit.
   if (o.n > lim.context) {
     return no(Code::kContextLimit, "open: a prompt of %llu tokens, above the context of %llu", ull(o.n),
               ull(lim.context));
+  }
+  // Pass 3: unsupported. An offer asks for no drafts.
+  if (lim.relays && o.have > 0) {
+    return no(Code::kUnsupported, "open: %llu reuse points on an intermediate stage: a chain opens at position zero",
+              ull(o.have));
   }
   OpenVerdict v;
   v.resume = true;

@@ -201,6 +201,7 @@ Expected oracle_resume(const Header& h, const Bytes& p, const OpenLimits& lim) {
   }
   if (h.step != (x.have.empty() ? 0 : x.have[0])) return x;
   if (x.prompt > lim.context) x.code = Code::kContextLimit;
+  else if (lim.relays && !x.have.empty()) x.code = Code::kUnsupported;
   else x.code = lim.open < lim.max_open ? Code::kNone : Code::kOom;
   return x;
 }
@@ -317,6 +318,15 @@ void test_order() {
   is(Code::kProtocol, fresh, fresh_text("24", "65", "64", ids24), limits(64, 3, 0), "K = 65");
   is(Code::kOom, fresh, fresh_text("24", "3", "64", ids24), limits(64, 3, 0, 4), "a drafted OPEN and no place");
   is(Code::kOom, resume(8), offer_text("24", "8", {8}, ids24), limits(64, 0, 8, 4), "an offer and no place");
+  auto middle = limits(64, 0, 0, 4);
+  middle.relays = true;
+  is(Code::kProtocol, resume(8), offer_text("24", "8", {6}, ids24), middle, "a wrong point on a middle stage");
+  is(Code::kContextLimit, resume(8), offer_text("65", "8", {8}, ids65), middle, "points on a middle stage and N above the context");
+  is(Code::kUnsupported, resume(8), offer_text("24", "8", {8}, ids24), middle, "points on a middle stage and no place");
+  is(Code::kOom, resume(0), offer_text("24", "8", {}, ids24), middle, "no points on a middle stage and no place");
+  middle.open = 0;
+  is(Code::kUnsupported, resume(8), offer_text("24", "8", {8}, ids24), middle, "points on a middle stage with a place");
+  is(Code::kNone, resume(0), offer_text("24", "8", {}, ids24), middle, "no points on a middle stage with a place");
   t.report("order", {Code::kNone, Code::kProtocol, Code::kContextLimit, Code::kUnsupported, Code::kOom});
 }
 
@@ -429,7 +439,8 @@ void test_generated() {
   Tally t;
   for (int run = 0; run < 150000; ++run) {
     const uint32_t store = one_in(2) ? 8 : 0;
-    const OpenLimits lim = limits(one_in(2) ? 24 : 40, store ? 0 : uint32_t(pick(3) * 2), store, 2 + pick(3));
+    OpenLimits lim = limits(one_in(2) ? 24 : 40, store ? 0 : uint32_t(pick(3) * 2), store, 2 + pick(3));
+    lim.relays = !store && lim.max_draft == 0 && one_in(2);  // a middle stage has neither a store nor drafts
     const uint64_t counts[] = {24, 24, 24, 23, 25, 1, 40, 41, 0};
     const uint64_t n = counts[pick(std::size(counts))];
     Ids ids(one_in(12) ? n + 1 : n);
