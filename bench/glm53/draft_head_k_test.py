@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
-"""bench/glm53/draft_head_k.py on synthetic data: the 2-bit format, the count and its ties, the rule, the draft rows."""
+"""bench/glm53/draft_head_k.py on synthetic data: the 2-bit format, the count and its ties, the rule, the draft
+rows, and the command on good and damaged files."""
 from __future__ import annotations
 
+import json
 import os
+import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -47,10 +51,26 @@ class Format(unittest.TestCase):
         q, s = d.quantize(w, factor)
         self.assertEqual(set(np.unique(np.abs(q))), {1, 3})
         self.assertEqual(s.shape, (6, 3))
-        self.assertTrue(np.isin((s / np.float32(factor)).astype(np.float32).round(6), d.E4M3.round(6)).all())
         self.assertTrue((np.sign(q)[w != 0] == np.sign(w)[w != 0]).all())
         r = np.abs(w).reshape(6, 3, 32) / s[..., None]
         self.assertTrue(((np.abs(q).reshape(6, 3, 32) == 3) == (r > 2)).all())
+
+
+    def test_scales_round_to_the_nearest_e4m3_value_with_zero(self):
+        # Half the group at v and half at 3 v has the least-squares scale v exactly. E4M3 has 1, 1.125, 1.25 and, at the
+        # bottom, 0 and 2^-9; a half goes to the even code. Expected values written out, not taken from the quantizer.
+        for v, want in ((1.0, 1.0), (1.046875, 1.0), (1.0625, 1.0), (1.078125, 1.125), (1.171875, 1.125), (1.1875, 1.25),
+                        (2.0 ** -9, 2.0 ** -9), (1.5 * 2.0 ** -10, 2.0 ** -9), (2.0 ** -10, 0.0), (0.75 * 2.0 ** -10, 0.0)):
+            q, s = d.quantize(np.array([[v, -3 * v] * 16], np.float32), 1.0)
+            self.assertEqual((q * s).tolist(), [[want, -3 * want] * 16], v)
+        q, s = d.quantize(np.zeros((2, 64), np.float32), 1.0)
+        self.assertEqual(np.abs(q * np.repeat(s, 32, -1)).max(), 0.0)
+
+    def test_the_8_bit_head(self):
+        w = np.array([[127, -63.5, 2.5, 1.5], [0, 0, 0, 0], [-254, 254, 2, 1]], np.float32)
+        want = [[127, -64, 2, 2], [0, 0, 0, 0], [-254, 254, 2, 0]]  # row scales 1, 1, 2; halves to even
+        self.assertEqual(d.full_rows(bits(w), slice(0, 3), "w8").tolist(), want)
+        self.assertEqual(d.full_rows(bits(w), slice(0, 3), "bf16").tolist(), w.tolist())
 
 
 class Count(unittest.TestCase):
@@ -87,22 +107,138 @@ class Count(unittest.TestCase):
         self.assertEqual((t["draft"]["hits"]["16"], t["draft"]["hits"]["32"]), (0, 3))
         self.assertEqual((t["draft"]["worst"], len(t["draft"]["miss16_leads"])), (16, 3))
 
-    def test_captured_rows_are_read_as_they_were_written(self):
-        h = heavy(np.random.default_rng(7), 5, 64)
-        with tempfile.TemporaryDirectory() as tmp:
-            raw, npz = os.path.join(tmp, "x.bf16"), os.path.join(tmp, "x.npz")
-            bits(h).tofile(raw)
-            np.savez(npz, draft1=h)
-            self.assertTrue(np.array_equal(d.load_rows(raw, 64)["draft"], h))
-            self.assertTrue(np.array_equal(d.load_rows(npz)["draft1"], h))
+    def test_the_running_heads_token_is_ranked(self):
+        # Exact scores 0.5 and 1. NumPy may lose the 1 between +-2^24; the kernel's lanes keep it, so its token is 1.
+        head = np.zeros((2, 4096), np.float32)
+        head[0, 0] = 0.5
+        head[1, [838, 1995, 3545]] = 2.0 ** 24, 1, -(2.0 ** 24)
+        h = np.ones((1, 4096), np.float32)
+        best, place, _ = d.ranks(bits(head), h, chosen=(np.array([1]), np.array([1.0], np.float32)))
+        q, s = d.quantize(head, d.head_factor(bits(head)))
+        low = (q * np.repeat(s, 32, -1)).astype(np.float64).sum(-1)
+        self.assertEqual((best[0], place[0]), (1, int(low[0] >= low[1])))
+
+    def test_a_token_its_row_cannot_give_is_refused(self):
+        rng = np.random.default_rng(8)
+        head, h = heavy(rng, 90, 64), heavy(rng, 6, 64)
+        full = h.astype(np.float64) @ head.T
+        best = full.argmax(-1)
+        logit = full.max(-1).astype(np.float32)
+        self.assertTrue(np.array_equal(d.ranks(bits(head), h, chosen=(best, logit))[0], best))
+        other = full.argsort(-1)[:, -2]
+        second = full[np.arange(6), other].astype(np.float32)
+        # one record off, a wrong logit, the second best token
+        for token, value in ((np.roll(best, 1), np.roll(logit, 1)), (best, logit * np.float32(1.001)), (other, second)):
             with self.assertRaises(ValueError):
-                d.load_rows(raw, 63)  # a torn capture is refused, not cut
+                d.ranks(bits(head), h, chosen=(token, value))
 
     def test_rule(self):
-        self.assertEqual([d.verdict(v) for v in (0.995, 0.9949, 0.98, 0.9799)],
+        def says(h16, h32, captured):
+            return d.verdict(h16, h32, 10000, captured)
+        self.assertEqual([says(h, 10000, False) for h in (9950, 9949, 9800, 9799)],
                          ["build", "capture decides", "capture decides", "stop"])
+        self.assertEqual([says(*h, True) for h in ((9950, 9950), (9949, 9950), (9949, 9949), (9800, 9950), (9799, 10000))],
+                         ["build", "build", "stop", "build", "stop"])
         lo, hi = d.interval(1800, 1812)
         self.assertTrue(lo < 1800 / 1812 < hi)
+
+
+class Command(unittest.TestCase):
+    """`count` as it is called, on a checkpoint of one small head. All values are exact in F32, so sums have no order."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+        self.a, self.b = np.zeros((2, 64), np.float32)
+        self.a[:32] = self.b[32:] = np.array([1, -3] * 16) / 16
+
+    def head(self, winner):
+        """Tokens 0-39 are one row, `winner` a hair larger, so its 2-bit place is `winner`; token 40 is another row."""
+        w = np.concatenate([np.repeat(self.a[None], 40, 0), self.b[None]])
+        w[winner] = bf16(w[winner] * np.float32(1.0078125))
+        data = bits(w).tobytes()
+        top = json.dumps({"lm_head.weight": dict(dtype="BF16", shape=list(w.shape), data_offsets=[0, len(data)])}).encode()
+        with open(os.path.join(self.dir, "x.safetensors"), "wb") as f:
+            f.write(struct.pack("<Q", len(top)) + top + data)
+        with open(os.path.join(self.dir, "model.safetensors.index.json"), "w") as f:
+            json.dump({"weight_map": {"lm_head.weight": "x.safetensors"}}, f)
+        return w
+
+    def capture(self, w, misses, rounds=200):
+        """A file of 3 x rounds records; the first `misses` choose the winner among tokens 0-39, the others token 40."""
+        rec = np.zeros(3 * rounds, d.record(64))
+        rec["round"], rec["step"] = np.repeat(np.arange(rounds), 3), np.tile([1, 2, 3], rounds)
+        h = np.where(np.arange(3 * rounds)[:, None] < misses, self.a, self.b)
+        full = h @ w.T
+        rec["token"], rec["logit"], rec["row"] = full.argmax(-1), full.max(-1), bits(h)
+        return np.array([(b"G53DRAFT", 1, 64, 41, 16, 3, 0)], d.CAPTURE).tobytes(), rec
+
+    def count(self, name, data, *more):
+        path = os.path.join(self.dir, name)
+        if data is not None:
+            with open(path, "wb") as f:
+                f.write(data)
+        r = subprocess.run([sys.executable, d.__file__, "count", self.dir, path, *more], capture_output=True, text=True)
+        return r.returncode, r.stdout, r.stderr
+
+    def refused(self, name, data, why, *more):
+        rc, out, err = self.count(name, data, *more)
+        self.assertEqual((rc, out), (1, ""), why)
+        self.assertIn(why, err)
+
+    def test_a_capture_decides_at_both_k(self):
+        for winner, misses, share, says in ((16, 0, "100.00", "build"), (16, 6, "99.00", "build"), (36, 6, "99.00", "stop"),
+                                            (16, 13, "97.83", "stop")):
+            top, rec = self.capture(self.head(winner), misses)
+            rc, out, err = self.count("c.g53r", top + rec.tobytes())
+            line = out.splitlines()[-2] if out else err
+            self.assertEqual(rc, 0, err)
+            self.assertTrue(line.startswith(f"captured rows, bf16 head; k = 16: {share} %") and line.endswith(": " + says), line)
+            self.assertEqual(json.loads(out.splitlines()[-1])["draft"]["n"], 600)
+
+    def test_a_damaged_capture_is_refused(self):
+        w = self.head(16)
+        top, rec = self.capture(w, 6)
+        data = top + rec.tobytes()
+        one = rec.dtype.itemsize
+        for cut in (data[:-1], data + b"\0", data[:-one], data[:-2]):
+            self.refused("c.g53r", cut, "whole rounds")
+        self.refused("c.g53r", top, "whole rounds")
+        self.refused("c.g53r", b"", "no header")
+        self.refused("c.g53r", b"X" + data[1:], "not a capture")
+        self.refused("c.g53r", data, "captured with the bf16 head", "--head", "w8")
+
+        def changed(field, at, value):
+            r = rec.copy()
+            r[field][at] = value
+            return top + r.tobytes()
+        self.refused("c.g53r", changed("row", 9, 0x7FC0), "finite rows")  # all NaN
+        self.refused("c.g53r", changed("row", (9, 5), 0x7F80), "finite rows")  # one infinity
+        self.refused("c.g53r", changed("logit", 9, np.nan), "do not give their token")
+        self.refused("c.g53r", changed("token", 9, 3), "do not give their token")
+        self.refused("c.g53r", changed("token", 9, 41), "past the vocabulary")
+        self.refused("c.g53r", changed("step", 9, 2), "out of order")
+        self.refused("c.g53r", changed("round", 9, 2), "out of order")
+
+    def test_derived_rows(self):
+        self.head(16)
+        h = np.repeat(self.b[None], 100, 0)
+        miss = h.copy()
+        miss[:3] = self.a
+
+        def file(**sets):
+            np.savez(os.path.join(self.dir, "r.npz"), **sets)
+            return "r.npz", None
+        for kind in ("bf16", "w8"):
+            rc, out, _ = self.count(*file(main=h, draft1=miss, draft2=h, draft3=h), "--head", kind)
+            self.assertEqual(rc, 0)
+            self.assertTrue(out.splitlines()[-2].startswith(f"derived rows, {kind} head; k = 16: 99.00 %"), out)
+            self.assertTrue(out.splitlines()[-2].endswith("capture decides"), out)
+        self.refused(*file(main=h), "the same number of rows")
+        self.refused(*file(draft1=h, draft2=h, draft3=h[1:]), "the same number of rows")
+        self.refused(*file(draft1=h[:0], draft2=h[:0], draft3=h[:0]), "finite rows")
+        self.refused(*file(draft1=h, draft2=h * np.nan, draft3=h), "finite rows")
 
 
 class DraftRows(unittest.TestCase):
