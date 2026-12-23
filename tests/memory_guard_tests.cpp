@@ -12,6 +12,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -33,18 +34,20 @@ void expect(bool ok, const std::string& what) {
   if (!ok) ++failures;
 }
 
-// A meminfo-shaped file with MemAvailable `mb` MiB and `file_mb` MiB of file cache, a quarter of it active, replaced in
+// A meminfo-shaped file with `kb` kB of MemAvailable and `file_mb` MiB of file cache, a quarter of it active, replaced in
 // one rename so a reader never sees half of it.
-void write_meminfo(const std::string& path, long mb, long file_mb = 16384) {
+void write_meminfo_kb(const std::string& path, long kb, long file_mb) {
   const std::string tmp = path + ".tmp";
   {
     std::ofstream f(tmp);
-    f << "MemTotal:       127535484 kB\nMemFree:          1234567 kB\nMemAvailable:   " << mb * 1024
+    f << "MemTotal:       127535484 kB\nMemFree:          1234567 kB\nMemAvailable:   " << kb
       << " kB\nBuffers:            4096 kB\nActive(anon):     999999 kB\nActive(file):   " << file_mb / 4 * 1024
       << " kB\nInactive(file): " << (file_mb - file_mb / 4) * 1024 << " kB\n";
   }
   std::filesystem::rename(tmp, path);
 }
+
+void write_meminfo(const std::string& path, long mb, long file_mb = 16384) { write_meminfo_kb(path, mb * 1024, file_mb); }
 
 // The zones of a DGX Spark whose low watermarks are `mb` MiB together, in this system's pages as the kernel writes them:
 // one large and one small zone, each with the lines around "low" that a reader must not take for it.
@@ -128,20 +131,27 @@ void test_boost() {
   expect(why.find("short by 8964 MiB") != std::string::npos && why.find("holds 8964 MiB of the box back") != std::string::npos,
          "8,964 MiB of boost: refused, and the refusal names it: " + why);
   // The counters of a DGX Spark, 2026-12-23, in 4 KiB pages: 8,963.9 MiB of boost in 12,478.9 of low watermarks. Without
-  // the boost it is 3,515 MiB exactly, so a start that lacks only the boost is one that fits then.
+  // the boost it is 3,515 MiB exactly.
   std::ofstream(zones) << "        boost    0\n        low      4470\n        boost    2294752\n        low      3190090\n"
                           "        boost    0\n        low      32\n";
   write_meminfo(mem, 108824, 0);
   const auto counted = ragon::start_memory(mem, zones, 4096);
   StageMemory box{counted.available_mb};
   box.cold_mb = counted.cold_mb, box.boost_mb = counted.boost_mb;
-  expect(box.cold_mb == 12479 && box.boost_mb == 8964 && box.only_boost_refuses(plan) && !box.only_boost_refuses(plan + 1),
+  const auto waits = [&](size_t planned) {
+    int pauses = 0;
+    StageMemoryPolicy{false, [&] { return box; }}.refuse_stage_load(planned, [&] { ++pauses; });
+    return pauses;
+  };
+  const size_t most = plan + (size_t(8964 + 1) << 20);  // short by twice the boost and the MiB of rounding
+  expect(box.cold_mb == 12479 && box.boost_mb == 8964 && waits(plan) == kBoostWaitS && waits(plan + 1) == kBoostWaitS &&
+             waits(most) == kBoostWaitS && waits(most + 1) == 0,
          "a recorded box: 12,479 MiB of low watermarks, 8,964 of them boost, to the MiB");
   std::filesystem::remove(mem);
   std::filesystem::remove(zones);
 }
 
-// Only a raised watermark keeps the plan from loading: the start waits for it, up to kBoostWaitS seconds. `at` is what
+// A raised watermark may be all that keeps the plan from loading: the start waits for it, up to kBoostWaitS seconds. `at` is what
 // the box shows after each second.
 void test_boost_wait() {
   const size_t plan = size_t(20000) << 20;
@@ -159,13 +169,62 @@ void test_boost_wait() {
   expect(start([&](int s) { return box(enough, s < 3 ? 8964 : 0); }).empty() && pauses == 3,
          "the boost ends after 3 s: the start waits 3 s and loads");
   const std::string why = start([&](int) { return box(enough, 8964); });
-  expect(pauses == 30 && why.find("short by 8964 MiB") != std::string::npos && why.find("waited 30 s") != std::string::npos,
-         "it does not end: refused after 30 s, and the refusal says so: " + why);
-  expect(!start([&](int) { return box(enough - 1, 8964); }).empty() && pauses == 0,
-         "1 MiB short without the boost too: refused at once");
+  expect(pauses == 30 && why.find("short by 8964 MiB") != std::string::npos && why.find("waited 30 s") != std::string::npos &&
+             why.find("as root: `sysctl -w vm.watermark_scale_factor=$(sysctl -n vm.watermark_scale_factor)`.") !=
+                 std::string::npos,
+         "it does not end: refused after 30 s, and the refusal says so and how to end it: " + why);
+  // Reclaimable kernel memory may give the boost back a second time: whether it does is not known before it falls.
+  expect(!start([&](int) { return box(enough - 1, 8964); }).empty() && pauses == 30, "short by the boost and 1 MiB: waits");
+  expect(!start([&](int s) { return box(enough - 1, s < 3 ? 8964 : 0); }).empty() && pauses == 3,
+         "the boost ends and the start is still 1 MiB short: refused then, not after 30 s");
+  expect(!start([&](int) { return box(enough - 8964 - 2, 8964); }).empty() && pauses == 0,
+         "short by more than twice the boost: refused at once");
   expect(start([&](int) { return box(enough + 8964, 8964); }).empty() && pauses == 0, "enough beside the boost: no wait");
-  expect(!start([&](int s) { return box(s < 2 ? enough : enough - 500, 8964); }).empty() && pauses == 2,
-         "another program takes memory during the wait: refused at once");
+  expect(!start([&](int s) { return box(s < 2 ? enough : enough - 500, 8964); }).empty() && pauses == 30,
+         "another program takes 500 MiB during the wait: the start waits on");
+  expect(!start([&](int s) { return box(s < 2 ? enough : enough - 9000, 8964); }).empty() && pauses == 2,
+         "it takes more than the boost: refused at once");
+}
+
+// Linux takes the low watermarks off MemAvailable twice, for the file cache and for reclaimable kernel memory, each time
+// at most half of what there is. Free pages and both caches stay as they are and only the boost ends: `lacks` is what the
+// start is short of before that, in MiB, for a plan that fits exactly afterwards.
+void test_boost_counts_twice() {
+  const std::string mem = temp_path("twice"), zones = temp_path("twice-zones");
+  const long low = 3515, plan = 95069, need = (plan + kStartReserveMb) * 1024;
+  const struct { long file, reclaimable, boost, lacks; const char* what; } rows[] = {
+      {9078, 7032, 1024, 1025, "the review's box, 1 MiB through reclaimable memory"},
+      {0, 0, 1024, 1024, "no cache of either kind"},
+      {9078, 9078, 1024, 2048, "both kinds of cache full"},
+      {0, 24958, 8964, 17928, "the largest boost, no file cache"},
+      {8001, 9078, 1024, 2049, "a file cache that is half a MiB past full: MemAvailable and the cache each round against it"}};
+  for (const auto& r : rows) {
+    const auto taken = [&](long cache, long raised) { return std::min(cache * 1024 / 2, (low + raised) * 1024); };
+    const long clear = need + low * 1024 - taken(r.file, 0);
+    int pauses = 0;
+    const auto start = [&](long less_mb) {
+      const auto show = [&](long raised) {
+        write_zoneinfo(zones, low, raised);
+        write_meminfo_kb(mem, clear - less_mb * 1024 + taken(r.file, 0) - taken(r.file, raised) + taken(r.reclaimable, 0) -
+                                  taken(r.reclaimable, raised), r.file);
+      };
+      show(r.boost);
+      pauses = 0;
+      const auto policy = linux_stage_memory(mem, zones);
+      const std::string first = policy.sample().refusal(size_t(plan) << 20);
+      const std::string last = policy.refuse_stage_load(size_t(plan) << 20, [&] { ++pauses, show(0); });
+      return std::pair(first, last);
+    };
+    const auto [first, last] = start(0);
+    expect(first.find("short by " + std::to_string(r.lacks) + " MiB") != std::string::npos && pauses == 1 && last.empty(),
+           std::string(r.what) + ": short by " + std::to_string(r.lacks) + ", waits and starts, after " +
+               std::to_string(pauses) + " s: " + last);
+    const auto less = start(1).second;
+    expect(less.find("short by 1 MiB") != std::string::npos || (pauses == 0 && r.lacks > 2 * r.boost && !less.empty()),
+           std::string(r.what) + ", with 1 MiB less: refused: " + less);
+  }
+  std::filesystem::remove(mem);
+  std::filesystem::remove(zones);
 }
 
 // One start on a file that changes between two opens: a FIFO gives `first` to the first reader that opens it and
@@ -530,6 +589,7 @@ int main() {
   test_cold_cache();
   test_boost();
   test_boost_wait();
+  test_boost_counts_twice();
   test_one_sample();
   test_boost_between_reads();
   test_darwin_switch();
