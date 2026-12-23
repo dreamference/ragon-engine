@@ -126,4 +126,7 @@
 /tests/telemetry/telemetry-v1.json @dreamference/engine
 /tests/server/tiny_request_span.py @dreamference/engine
 /tests/check_ctest_classes.py @dreamference/engine
+/cmake/ctest_classes.cmake @dreamference/engine
 /tests/ctest_classes.txt @dreamference/engine
+/tests/ctest_classes_backends.cmake @dreamference/engine
+/tests/ctest_classes_backends.py @dreamference/engine
