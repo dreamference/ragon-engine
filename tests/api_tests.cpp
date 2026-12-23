@@ -1424,32 +1424,96 @@ int main() {
     EXPECT(!ragon::serve::parse_request(json::parse(R"({"messages":[{"role":"user","content":"hi"},
         {"role":"assistant","content":"so"}],"continue_final_message":true,"enable_thinking":false})"), true).thinking_off);
 
-    // What is sent of an answer given as its tokens' texts, "|END" where the tag ended it. "T" is the tag's own token,
-    // "<" and ">" open and close a call; "</think>" is the tag spelled by other tokens.
-    const auto sent = [](std::vector<std::string> tokens) {
+    // What is sent of an answer given as its tokens' texts, "|END" where the tag ended it. "@" is the tag's own token;
+    // "</think>" is the tag spelled by other tokens.
+    const json bash = json::parse(R"([{"type":"function","function":{"name":"bash","parameters":{"type":"object",
+        "properties":{"command":{"type":"string"}}}}}])");
+    const auto sent = [&](const std::vector<std::string>& tokens, const json& tools) {
       ragon::serve::StrayThinkEnd stray(1, 2, 3);
       std::string out;
       for (const std::string& t : tokens) {
-        const int id = t == "T" ? 1 : t == "<" ? 2 : t == ">" ? 3 : 0;
-        const auto is = stray.token(id);
+        const auto is = stray.token(t == "@" ? 1 : t == "<tool_call>" ? 2 : t == "</tool_call>" ? 3 : 0);
         if (is == ragon::serve::StrayThinkEnd::Is::End) return out + "|END";
-        if (is == ragon::serve::StrayThinkEnd::Is::Text)
-          out += stray.text(id == 1 ? "</think>" : id == 2 ? "<tool_call>" : id == 3 ? "</tool_call>" : t);
+        if (is == ragon::serve::StrayThinkEnd::Is::Text) out += stray.text(t == "@" ? "</think>" : t);
       }
       return out;
     };
-    EXPECT(sent({"4558", "\n", "T", "\n\n", "4558"}) == "4558\n|END");
-    EXPECT(sent({"```py\nx = '`'\n```\n", "Done.\n", " ", "T"}) == "```py\nx = '`'\n```\nDone.\n |END");
-    EXPECT(sent({"a", "T", "b"}) == "a</think>b");                    // in the middle of a line
-    EXPECT(sent({"4558\n", "</think>", "\n"}) == "4558\n</think>\n");  // spelled out
-    EXPECT(sent({"```\n", "T", "\n```\n", "T"}) == "```\n</think>\n```\n|END");
-    EXPECT(sent({"closed by `\n", "T", "\n\n", "` it", "\n", "T"}) == "closed by `\n</think>\n\n` it\n</think>");
-    EXPECT(sent({"5` pipe\n\n", "T"}) == "5` pipe\n\n|END");       // no code span goes past a blank line
-    EXPECT(sent({"<", "grep '\n", "T", "' ```\n", ">", "T"}) == "<tool_call>grep '\n</think>' ```\n</tool_call>|END");
+    // The same for a whole text, however its tokens fall: a character each, one cut anywhere, and the call's markers as
+    // tokens of their own. Every way sends the same.
+    const auto each_way = [&](const std::string& text, const json& tools) {
+      const auto split = [](const std::string& s, const std::string& mark) {
+        std::vector<std::string> out;
+        size_t from = 0;
+        for (size_t at; (at = s.find(mark, from)) != std::string::npos; from = at + mark.size()) {
+          if (at > from) out.push_back(s.substr(from, at - from));
+          out.push_back(mark);
+        }
+        if (from < s.size()) out.push_back(s.substr(from));
+        return out;
+      };
+      const auto each = [](const std::vector<std::string>& in, auto&& f) {
+        std::vector<std::string> out;
+        for (const std::string& s : in)
+          for (std::string& t : f(s)) out.push_back(std::move(t));
+        return out;
+      };
+      std::vector<std::vector<std::string>> ways;
+      ways.push_back(each(each(split(text, "@"), [&](const std::string& s) { return split(s, "<tool_call>"); }),
+                          [&](const std::string& s) { return split(s, "</tool_call>"); }));
+      ways.emplace_back();
+      for (const char c : text) ways.back().push_back(std::string(1, c));
+      for (size_t at = 1; at < text.size(); ++at) {
+        ways.push_back(split(text.substr(0, at), "@"));
+        for (std::string& t : split(text.substr(at), "@")) ways.back().push_back(std::move(t));
+      }
+      const std::string first = sent(ways[0], tools);
+      for (const auto& way : ways)
+        if (const std::string other = sent(way, tools); other != first) return "[" + first + "] or [" + other + "]";
+      return first;
+    };
+    const auto sends = [&](const std::string& text, const std::string& want, const json& tools) {
+      const std::string got = each_way(text, tools);
+      if (got != want) std::printf("  sends %s\n", json(got).dump().c_str());
+      return got == want;
+    };
+    const std::string open = "<tool_call>\n<function=bash>\n<parameter=command>\n";
+    const std::string close = "\n</parameter>\n</function>\n</tool_call>";
+    EXPECT(sends("4558\n@\n\n4558", "4558\n|END", bash));
+    EXPECT(sends("```py\nx = '`'\n```\nDone.\n @", "```py\nx = '`'\n```\nDone.\n |END", bash));
+    EXPECT(sends("a@b", "a</think>b", bash));  // in the middle of a line
+    EXPECT(sent({"4558\n", "</think>", "\n"}, bash) == "4558\n</think>\n");  // spelled out
+    EXPECT(sends("```\n@\n```\n@", "```\n</think>\n```\n|END", bash));
+    EXPECT(sends("closed by `\n@\n\n` it\n@", "closed by `\n</think>\n\n` it\n</think>", bash));
+    EXPECT(sends("5` pipe\n\n@", "5` pipe\n\n|END", bash));  // no code span goes past a blank line
     // Before any visible text: the first is dropped with the newlines after it, a second ends the answer.
-    EXPECT(sent({"T", "\n\n", "4558", "\n", "T"}) == "4558\n|END");
-    EXPECT(sent({"\n", "T", "\n", "T"}) == "\n|END");
-    EXPECT(sent({"T", "<", "x", ">"}) == "<tool_call>x</tool_call>");
+    EXPECT(sends("@\n\n4558\n@", "4558\n|END", bash));
+    EXPECT(sends("\n@\n@", "\n|END", bash));
+    EXPECT(sends("@" + open + "x" + close, open + "x" + close, bash));
+    // A call is what OutputParser reads as one. Inside it the tag is text, also after a "</tool_call>" that its open
+    // parameter quotes; its end is the end of a line and of a code span.
+    EXPECT(sends(open + "grep '\n@' ```\n" + close + "@", open + "grep '\n</think>' ```\n" + close + "|END", bash));
+    EXPECT(sends(open + "echo '</tool_call>\n@'\n@" + close + "\n@", open + "echo '</tool_call>\n</think>'\n</think>" + close + "\n|END", bash));
+    EXPECT(sends("a ` b\n" + open + "x" + close + "@", "a ` b\n" + open + "x" + close + "|END", bash));
+    EXPECT(sends("<tool_call>\n<parameter=bash>\n@", "<tool_call>\n<parameter=bash>\n</think>", bash));
+    // A marker that opens or ends no call is text like any other.
+    EXPECT(sends("It writes <tool_call> first.\n4558\n@", "It writes <tool_call> first.\n4558\n|END", bash));
+    EXPECT(sends("<tool_call>\n@", "<tool_call>\n|END", bash));
+    EXPECT(sends("<tool_call>@\n<tool_@", "<tool_call></think>\n<tool_</think>", bash));
+    EXPECT(sends("It ends with </tool_call>@.", "It ends with </tool_call></think>.", bash));
+    EXPECT(sends("{\"end\": \"</tool_call>@\"}\n@", "{\"end\": \"</tool_call></think>\"}\n|END", bash));
+    EXPECT(sends("```\n" + open + "x\n```\nSo.\n@", "```\n" + open + "x\n```\nSo.\n|END", bash));
+    EXPECT(sends(open + "x\n@", open + "x\n|END", json::array()));  // without tools there are no calls
+    // A code span ends at a run of as many backticks as opened it. A backslash takes the backtick after it out of the
+    // count, but not inside a span, and not one that a backslash escapes.
+    EXPECT(sends("``a ` b\n@\nc`` d\n@", "``a ` b\n</think>\nc`` d\n|END", bash));
+    EXPECT(sends("a ```b `` c\n@``` d\n@", "a ```b `` c\n</think>``` d\n|END", bash));
+    EXPECT(sends("`a `` b\n@` c\n@", "`a `` b\n</think>` c\n|END", bash));
+    EXPECT(sends("One \\` is a backtick.\n@", "One \\` is a backtick.\n|END", bash));
+    EXPECT(sends("\\``a\n@` b\n@", "\\``a\n</think>` b\n|END", bash));
+    EXPECT(sends("\\\\`a\n@` b\n@", "\\\\`a\n</think>` b\n|END", bash));
+    EXPECT(sends("`a\\` b\n@", "`a\\` b\n|END", bash));
+    EXPECT(sends("``a `\n \n@", "``a `\n \n|END", bash));
+    EXPECT(sends("~~~ a`b\n`` c\n~~~\n@", "~~~ a`b\n`` c\n~~~\n|END", bash));
     // A tokenizer without the tag has nothing to end the answer with.
     EXPECT(ragon::serve::StrayThinkEnd(-1, -1, -1).token(-1) == ragon::serve::StrayThinkEnd::Is::Text);
   }
