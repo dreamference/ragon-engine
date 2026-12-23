@@ -75,10 +75,12 @@ def running_server(directory: Path, *flags: str, env: dict[str, str] | None = No
                 yield client
                 return
         finally:
-            client.proc.terminate()
             try:
+                client.proc.terminate()
                 client.proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
+                pass
+            finally:  # a test's own deadline can end the wait too; for a stopped server this does nothing
                 client.proc.kill()
                 client.proc.wait()
     pytest.fail("the server's port was taken at each of five starts")
