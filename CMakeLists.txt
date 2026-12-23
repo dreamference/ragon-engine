@@ -7,6 +7,8 @@ project(ragon_engine LANGUAGES CXX VERSION 0.1.0)
 # node, BACKEND §8) builds its own targets on the same interface.
 set(RAGON_BACKEND cuda CACHE STRING "Compute backend: cuda, hip or metal")
 set_property(CACHE RAGON_BACKEND PROPERTY STRINGS cuda hip metal)
+# Deferred to the end of this file, which the HIP and Metal builds leave early with return().
+cmake_language(DEFER CALL include ${CMAKE_CURRENT_SOURCE_DIR}/cmake/ctest_classes.cmake)
 # Synthetic advisor memory readings and watchdog exit codes, including CPU-only and Metal builds.
 if(NOT WIN32)
   enable_testing()
@@ -726,7 +728,6 @@ else()
   # A warning, not a note: on a GPU box this means nvcc is not on PATH and no engine binary is built.
   message(WARNING "No CUDA compiler: only the host-only check tests are built (nvcc on PATH, or CMAKE_CUDA_COMPILER, builds the engine)")
 endif()  # CMAKE_CUDA_COMPILER
-
 # Every test that is not a validate test is a check test; `check` builds every test program first.
 get_property(_ragon_tests DIRECTORY PROPERTY TESTS)
 foreach(t IN LISTS _ragon_tests)
