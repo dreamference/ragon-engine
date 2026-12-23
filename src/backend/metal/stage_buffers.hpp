@@ -13,7 +13,6 @@ namespace ragon::metal {
 class MetalStageBuffers : public StageBuffers {
  public:
   explicit MetalStageBuffers(Queue& q) : q_(q) {}
-  ~MetalStageBuffers() override;
   bool wrap(const void* pages, size_t bytes) override;
   void* add(size_t bytes) override;
   View view(const StagePlan::Place& p) const { return {buffers_[p.buffer], size_t(p.offset)}; }
@@ -23,7 +22,9 @@ class MetalStageBuffers : public StageBuffers {
   }
 
  private:
+  bool keep(id<MTLBuffer> b, const void* pages, size_t bytes);
   Queue& q_;
+  Lease lease_;
   std::vector<id<MTLBuffer>> buffers_;
 };
 

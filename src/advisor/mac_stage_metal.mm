@@ -29,6 +29,7 @@ class MetalLayers : public StageLayers {
   MetalLayers(metal::Queue& q, MacStage& stage, const ModelConfig& config) : q_(q), state_bytes_(stage.load().state) {
     @autoreleasepool {
       const Room room(q, stage.load().scratch);
+      const metal::Leased held(q, lease_);
       const auto& w = stage.weights();
       const auto& b = static_cast<const metal::MetalStageBuffers&>(stage.weights().buffers());
       const std::string root = "model.language_model.";
@@ -63,7 +64,6 @@ class MetalLayers : public StageLayers {
   }
   void drop() override {
     @autoreleasepool {
-      if (state_) state_->unwire();
       state_.reset();
     }
   }
@@ -98,6 +98,7 @@ class MetalLayers : public StageLayers {
     return {v.host<V>(), size_t([v.buf length] - v.off) / sizeof(V)};
   }
   metal::Queue& q_;
+  metal::Lease lease_;  // of all but the session's state, which has its own
   uint64_t state_bytes_;
   std::optional<fn::LayerRange> range_;
   std::optional<fn::RangeState> state_;
@@ -123,12 +124,13 @@ class MetalRunner : public StageRunner {
   std::unique_ptr<metal::StageBuffers> buffers() override { return std::make_unique<metal::MetalStageBuffers>(q_); }
   void project(metal::StageWeights& w, const std::string& prefix, std::span<const float> x, std::span<float> y) override {
     @autoreleasepool {
+      metal::Lease lease;
+      const metal::Leased held(q_, lease);
       const metal::View in = q_.alloc(x.size_bytes()), out = q_.alloc(y.size_bytes());
       std::copy(x.begin(), x.end(), in.host<float>());
       metal::encode_projection(q_, w, static_cast<metal::MetalStageBuffers&>(w.buffers()), prefix, in, out, 1);
       q_.sync();
       std::copy_n(out.host<float>(), y.size(), y.begin());
-      metal::Queue::unwire(in), metal::Queue::unwire(out);
     }
   }
   std::unique_ptr<StageLayers> layers(MacStage& stage, const ModelConfig& config) override {

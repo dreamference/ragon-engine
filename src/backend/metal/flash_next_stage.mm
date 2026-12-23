@@ -48,14 +48,10 @@ LayerRange::LayerRange(Queue& q, const StageWeights& w, const MetalStageBuffers&
 RangeState LayerRange::state(Queue& q) const {
   RangeState s;
   s.range = this;
+  const Leased held(q, s.lease);
   for (const Layer& l : layers_)
     s.layers.push_back({l.delta ? l.delta->state(q) : State{}, l.sparse ? l.sparse->state(q, capacity_) : SparseState{}, l.table ? l.table->history(q) : View{}});
   return s;
-}
-
-void RangeState::unwire() const {
-  for (const Layer& l : layers)
-    for (const View& v : {l.delta.conv, l.delta.S, l.sparse.k, l.sparse.v, l.sparse.index, l.sparse.tail, l.history}) Queue::unwire(v);
 }
 
 void LayerRange::encode(Queue& q, View h, View table, RangeState& state, uint32_t T, const std::function<void(uint32_t)>& after) const {
