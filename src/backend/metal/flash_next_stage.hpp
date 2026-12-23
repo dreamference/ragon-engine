@@ -44,6 +44,11 @@ class LayerRange {
   // What the layer encoded last has chosen, while `after` runs and the caller has waited for the GPU.
   View experts() const { return moe_scratch_->expert; }
   View groups() const { return sparse_scratch_ ? sparse_scratch_->chosen : View{}; }
+  // What it chose by: the router's values [T][experts], and the turned index queries [T][index heads + 1][128], which the
+  // groups' scores are made of with the state's index keys.
+  View router() const { return moe_scratch_->router; }
+  View index_queries() const { return sparse_scratch_ ? sparse_scratch_->index_q : View{}; }
+  uint32_t rows() const { return rows_; }  // of a pass, at most
   const Shape& shape() const { return shape_; }  // the streams' S and D
   uint32_t table_width() const { return table_width_; }  // of a token's rows of the n-gram table; 0: no layer reads it
   // Encodes the layers on h [T][S][D], in place, and moves the state on by T tokens. `table` [T][table_width()]: the
