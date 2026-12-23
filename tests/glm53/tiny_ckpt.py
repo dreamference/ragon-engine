@@ -7,7 +7,7 @@ Usage: tiny_ckpt.py OUT_DIR writes
   OUT_DIR/w8.g53       every BF16 matrix of it as w8_pack.py packs it: "<tensor>.q" (the int8 bytes), "<tensor>.s"
   OUT_DIR/<case>/      the same checkpoint with one tensor damaged
   OUT_DIR/cases.txt    a line per case: <case> <kind> <the damaged tensor>; kind nonfinite, short (its payload), shape
-                       (a scalar's), differs (a scalar from its set's) or fine (another spelling of a good one)
+                       or dtype (a scalar's), differs (a scalar from its set's) or fine (another spelling of a good one)
 """
 from __future__ import annotations
 
@@ -49,10 +49,12 @@ SHORT = [  # tensors of each dtype the loader checks
     ("short-input-scale", P + "layers.4.mlp.experts.1.up_proj.input_scale"),
     ("short-scale-2", P + "layers.0.mlp.down_proj.weight_scale_2"),
 ]
-SCALARS = [  # (case, kind, an expert's scalar, the shape its header gets)
+SCALARS = [  # (case, kind, an expert's scalar, the shape or the dtype its header gets)
     ("pair-input-scale", "shape", P + "layers.4.mlp.experts.1.up_proj.input_scale", [2]),
     ("pair-scale-2", "shape", P + "layers.3.mlp.experts.0.gate_proj.weight_scale_2", [2]),
     ("matrix-scale-2", "shape", P + "layers.4.mlp.experts.2.down_proj.weight_scale_2", [1, 1]),
+    ("int-input-scale", "dtype", P + "layers.4.mlp.experts.1.up_proj.input_scale", "I32"),
+    ("int-scale-2", "dtype", P + "layers.4.mlp.experts.1.up_proj.weight_scale_2", "I32"),
     ("one-input-scale", "fine", P + "layers.4.mlp.experts.1.up_proj.input_scale", [1]),
     ("one-scale-2", "fine", P + "layers.4.mlp.experts.1.up_proj.weight_scale_2", [1]),
 ]
@@ -113,9 +115,10 @@ def main() -> int:
         synth_ckpt.write(os.path.join(out, case), good, config)
         shorten(os.path.join(out, case), tensor)
         lines.append(f"{case} short {tensor}")
-    for case, kind, tensor, shape in SCALARS:
+    for case, kind, tensor, value in SCALARS:
+        field = {"dtype" if kind == "dtype" else "shape": value}
         synth_ckpt.write(os.path.join(out, case), good, config)
-        edit_header(os.path.join(out, case), tensor, lambda entry, shape=shape: entry.update(shape=shape))
+        edit_header(os.path.join(out, case), tensor, lambda entry, field=field: entry.update(field))
         lines.append(f"{case} {kind} {tensor}")
     for case, tensor in DIFFERS:
         synth_ckpt.write(os.path.join(out, case), {**good, tensor: np.float32(good[tensor] * 2)}, config)

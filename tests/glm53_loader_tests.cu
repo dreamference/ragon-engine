@@ -145,6 +145,7 @@ int main(int argc, char** argv) {
   for (std::string name, kind, tensor; cases >> name >> kind >> tensor;) {
     const std::string want = kind == "short"     ? " holds "
                              : kind == "shape"   ? " is F32 ["
+                             : kind == "dtype"   ? " is I32 ["
                              : kind == "differs" ? " differs from the set's"
                                                  : "";
     if (plan_only && kind == "nonfinite") continue;
