@@ -127,6 +127,7 @@ int main(int argc, char** argv) try {
   verify_packed_peer(receipt, 1 - stage, pin, now(), machine);
   PackedPressure pressure;
   size_t before_pin = 0;
+  std::vector<size_t> after_pins;
   long initial = 0;
   auto admit = [&](size_t host) {
     before_pin = shared_usage();
@@ -147,6 +148,7 @@ int main(int argc, char** argv) try {
   auto after_pin = [&] {
     const auto bytes = shared_usage();
     std::cerr << "shared_bytes_after_pin=" << bytes << "\n";
+    after_pins.push_back(bytes);
     pressure.after_pin(sample(), bytes, packed_window);
   };
   auto read = [&](void* out, const void* from, size_t n) {
@@ -177,7 +179,8 @@ int main(int argc, char** argv) try {
   // The peak covers the load and the run.
   auto memory = [&](auto say) {
     const long planned_mb = static_cast<long>((half.peak() + (1 << 20) - 1) >> 20);
-    say(Json{{"weights", half.weights},
+    say(Json{{"peer", receipt},
+             {"weights", half.weights},
              {"cache", half.cache()},
              {"scratch", 244320768},
              {"rows", half.rows()},
@@ -188,15 +191,14 @@ int main(int argc, char** argv) try {
              {"min_host_mib", pressure.min_host_mb},
              {"min_commit_mib", pressure.min_commit_mb},
              {"min_process_commit_mib", pressure.min_process_mb},
-             {"initial_shared_bytes", before_pin},
-             {"pinned_shared_bytes", pressure.baseline_shared}}
-            .dump());
+             {"shared_bytes_before_pin", before_pin},
+             {"shared_bytes_after_pin", after_pins}});
     check(pressure.peak_dedicated_mb - initial <= planned_mb + 256, "the peak is more than 256 MiB above the plan");
   };
   if (mode != "half") {
     admit(0);
     const int result = loaded([](const PackedDevice&, Workspace) { return 0; });
-    memory([](const std::string& line) { std::cout << line << "\n"; });
+    memory([](const Json& reading) { std::cout << reading.dump() << "\n"; });
     return result;
   }
   const int limit = std::stoi(args.at("--minutes"));
@@ -218,7 +220,7 @@ int main(int argc, char** argv) try {
                             [&] { return std::chrono::steady_clock::now() - began > std::chrono::minutes(limit); });
         });
       },
-      [&](Journal& journal) { memory([&](const std::string& line) { journal.note(line); }); });
+      [&](Journal& journal) { memory([&](const Json& reading) { journal.measured(reading); }); });
   std::cout << (result == 75 ? "stopped at the time limit; the same command continues\n"
                              : result ? "half FAIL\n" : "half pass\n");
   return result;

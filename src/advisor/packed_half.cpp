@@ -307,8 +307,8 @@ void upload_half(PackedHalf& p, PackedDestination& dst, size_t window, const std
         for (size_t b = 0; b < s.bytes;) {
           guard();
           const auto count = std::min(window / 8, s.bytes - b);
-          auto* a = dst.host(lane++ % 4);
-          auto* z = dst.host(lane++ % 4);
+          auto* a = dst.host(lane++ % packed_lanes);
+          auto* z = dst.host(lane++ % packed_lanes);
           values.next(a, count * 8);
           scales.next(z, count);
           validate(n + "_scale", s, z, count);
@@ -324,7 +324,7 @@ void upload_half(PackedHalf& p, PackedDestination& dst, size_t window, const std
     for (size_t pos = 0; pos < t.bytes;) {
       guard();
       const auto n = std::min(window, t.bytes - pos);
-      auto* buf = dst.host(lane++ % 4);
+      auto* buf = dst.host(lane++ % packed_lanes);
       input.next(buf, n);
       validate(name, t, buf, n);
       dst.copy(t.offset + pos, buf, n);

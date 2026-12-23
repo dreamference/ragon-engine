@@ -2,7 +2,6 @@
 // bias. It shares no code with the step it checks, and a difference upstream of the router cannot reach it.
 #pragma once
 #include <algorithm>
-#include <cfloat>
 #include <cmath>
 #include <fstream>
 #include <numeric>
@@ -25,18 +24,19 @@ std::vector<T> pack_values(const PackedHalf& half, const std::string& name) {
   return values;
 }
 
-// Every step but one has a single right result, so it is repeated, not bounded:
+// Every step has a single right result, so it is repeated from the pack file and the row, not bounded:
 // - The logit is a sum over the columns in ascending order, then one product with the row's scale. F32 addition and
 //   multiplication round correctly everywhere, also near the underflow, and a BF16 value times an I8 weight has 16
 //   significant bits, so a fused step gives the same number.
-// - The choice adds the bias to the router's own scores in F32 and takes the best, a tie to the lower expert. So no two
-//   experts are ever too close to call.
-// Only expf in the score differs between backends. The largest documented error is 3 ulp (2 for CUDA, 1 for glibc). A
-// fused addition may skip its last rounding, so it gets 4.
+// - The score takes e^-x in double and rounds it to F32. The rest is correctly rounded F32. e^-x above F32 is infinity
+//   and gives 0, below F32 it is 0 and gives 1. Double exp is documented at 1 ulp on every backend, so two of them
+//   differ by at most 2. For each of the 4,278,190,080 finite logits, 4 ulp either way leave the score as it is.
+// - The choice adds the bias in F32 and takes the best, a tie to the lower expert.
+// So no score and no choice is excused, however close the cutoff.
 class RouterCheck {
  public:
-  int wrong_scores = 0;  // tokens with a logit other than this one, or a score that expf's error cannot give
-  int wrong_picks = 0;   // tokens with other experts than the router's scores and the pack's bias give
+  int wrong_scores = 0;  // tokens with a logit or a score that this one's inputs do not give
+  int wrong_picks = 0;   // tokens with other experts than the derived scores and the pack's bias give
 
   RouterCheck() = default;
   RouterCheck(const PackedHalf& half, const std::string& mlp, int chosen) : chosen_(chosen) {
@@ -63,31 +63,31 @@ class RouterCheck {
       for (int e = 0; e < experts_; ++e) sum_[e] += v * column[e];
     }
     bool right = true;
+    derived_.resize(experts_);
     for (int e = 0; e < experts_; ++e) {
-      const float logit = sum_[e] * scale_[e];
-      // e^0 is exact. The rest of the score falls with e^-x, so the two ends of its error give the two ends of the score.
-      const double power = std::exp(-double(logit)), error = logit == 0 ? 0 : 4 * (FLT_EPSILON * power + FLT_TRUE_MIN);
-      const float low = 1.f / (1.f + float(power + error)), high = 1.f / (1.f + float(std::max(0., power - error)));
-      right = right && logits[e] == logit && scores[e] >= low && scores[e] <= high;  // a NaN fails
+      const float logit = sum_[e] * scale_[e], score = 1.f / (1.f + float(std::exp(-double(logit))));
+      right = right && std::isfinite(logit) && logits[e] == logit && scores[e] == score;
+      derived_[e] = score + bias_[e];
     }
     wrong_scores += !right;
-
-    order_.resize(experts_);
-    std::iota(order_.begin(), order_.end(), 0);
-    for (int e = 0; e < experts_; ++e) sum_[e] = scores[e] + bias_[e];
-    if (std::any_of(sum_.begin(), sum_.end(), [](float v) { return std::isnan(v); })) {
-      ++wrong_picks;
-      return;
-    }
-    std::partial_sort(order_.begin(), order_.begin() + chosen_, order_.end(),
-                      [&](int a, int b) { return sum_[a] != sum_[b] ? sum_[a] > sum_[b] : a < b; });
-    std::sort(order_.begin(), order_.begin() + chosen_);
-    wrong_picks += !std::equal(picks, picks + chosen_, order_.begin());
+    const auto want = best(derived_);
+    wrong_picks += want.empty() || !std::equal(want.begin(), want.end(), picks);
   }
 
  private:
+  // The experts of the highest sums in ascending order, or none when a sum is not a number.
+  std::vector<int> best(const std::vector<float>& sums) const {
+    if (std::any_of(sums.begin(), sums.end(), [](float v) { return std::isnan(v); })) return {};
+    std::vector<int> order(experts_);
+    std::iota(order.begin(), order.end(), 0);
+    std::partial_sort(order.begin(), order.begin() + chosen_, order.end(),
+                      [&](int a, int b) { return sums[a] != sums[b] ? sums[a] > sums[b] : a < b; });
+    order.resize(chosen_);
+    std::sort(order.begin(), order.end());
+    return order;
+  }
+
   int experts_ = 0, width_ = 0, chosen_ = 0;
-  std::vector<float> gate_, scale_, bias_, sum_;
-  std::vector<int> order_;
+  std::vector<float> gate_, scale_, bias_, sum_, derived_;
 };
 }  // namespace ragon::advisor::packed

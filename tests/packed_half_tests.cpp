@@ -55,8 +55,12 @@ struct TestLaunch {
   void operator()(int count, Op op) const {
     if constexpr (std::is_same_v<Op, Route>) before(count, op);
     if constexpr (std::is_same_v<Op, Linear>) gate(op);
+    if constexpr (std::is_same_v<Op, Route>)
+      if (named("sigmoid")) return exchanged(count, op);
     if (skipped(count, op)) return void(++fault->made);
     CpuLaunch{}(count, op);
+    if constexpr (std::is_same_v<Op, Linear>)
+      if (named("pick") && op.floats && !op.rows_per_input) other_pick(op.floats, count);
     if constexpr (std::is_same_v<Op, Route>)
       if (named("expert") && count == 1 && free_replay()) other_expert(op);
     if constexpr (std::is_same_v<Op, SelectTokens>)
@@ -72,6 +76,34 @@ struct TestLaunch {
     Route{op.logits + size_t(m) * op.experts, op.bias, op.experts, op.chosen, picks.data(), weights.data(),
           scores.data()}(0);
     return picks;
+  }
+  // "sigmoid": the last chosen expert and the best one left out read each other's logit. The logits stay as they were.
+  void exchanged(int count, Route op) const {
+    fault->values.assign(op.logits, op.logits + size_t(count) * op.experts);
+    for (int m = 0; m < count; ++m) {
+      const float* logits = op.logits + size_t(m) * op.experts;
+      auto picks = best(op, m);
+      std::vector<int> rest;
+      for (int e = 0; e < op.experts; ++e)
+        if (std::find(picks.begin(), picks.end(), e) == picks.end()) rest.push_back(e);
+      const auto sum = [&](int e) { return sigmoid(logits[e]) + op.bias[e]; };
+      const auto lower = [&](int a, int b) { return sum(a) < sum(b); };
+      const int in = *std::min_element(picks.begin(), picks.end(), lower);
+      const int out = *std::max_element(rest.begin(), rest.end(), lower);
+      std::swap(fault->values[size_t(m) * op.experts + in], fault->values[size_t(m) * op.experts + out]);
+    }
+    op.logits = fault->values.data();
+    ++fault->made;
+    CpuLaunch{}(count, op);
+  }
+  // "pick": the head exchanges its two best logits.
+  void other_pick(float* logits, int count) const {
+    const auto top = std::max_element(logits, logits + count);
+    const float high = *top;
+    *top = -INFINITY;
+    const auto second = std::max_element(logits, logits + count);
+    *top = std::exchange(*second, high);
+    ++fault->made;
   }
   // "rows": the router reads two of its experts' weights exchanged. "scale": the last bit of one expert's scale is wrong.
   void gate(Linear& op) const {
@@ -187,7 +219,7 @@ std::array<int, 2> judged(const fs::path& file, const Router& router, const std:
   add("gate.weight.ragon_row_scale", "F32", {size_t(experts)}, router.scale);
   add("gate.e_score_correction_bias", "F32", {size_t(experts)}, router.bias);
   out.close();
-  RouterCheck check(half, "", router.chosen);
+  RouterCheck judge(half, "", router.chosen);
   Router used = router;
   broken(used);
   std::vector<float> logits(experts), scores(experts), weights(router.chosen);
@@ -196,13 +228,13 @@ std::array<int, 2> judged(const fs::path& file, const Router& router, const std:
   for (int e = 0; e < experts; ++e) Linear{gate, row.data(), nullptr, logits.data(), experts}(e);
   Route{logits.data(), used.bias.data(), experts, router.chosen, picks.data(), weights.data(), scores.data()}(0);
   change(logits, scores, picks);
-  check.token(row.data(), logits.data(), scores.data(), picks.data());
-  return {check.wrong_scores, check.wrong_picks};
+  judge.token(row.data(), logits.data(), scores.data(), picks.data());
+  return {judge.wrong_scores, judge.wrong_picks};
 }
 void router_check(const fs::path& file) {
   using Counts = std::array<int, 2>;
   using Floats = std::vector<float>;
-  constexpr Counts right{0, 0}, score{1, 0}, pick{0, 1};
+  constexpr Counts right{}, score{1, 0}, pick{0, 1}, both{1, 1};
   auto as_is = [](Router&) {};
   auto kept = [](Floats&, Floats&, std::vector<int>&) {};
 
@@ -223,8 +255,7 @@ void router_check(const fs::path& file) {
     });
   };
   check(moved(1, 1) == score, "a logit one rounding off passes");
-  check(moved(0, 1) == right, "a score within the error of expf is refused");
-  check(moved(0, 16) == score, "a score 16 roundings off passes");
+  check(moved(0, 1) == score, "a score one rounding off passes");
 
   // The model's sizes. Eight of 288 experts are chosen, and experts 7 and 8 differ in one weight or by their bias.
   constexpr int width = 4096, experts = 288;
@@ -236,7 +267,7 @@ void router_check(const fs::path& file) {
   check(judged(file, wide, row, as_is, kept) == right, "a right wide router is refused");
   check(judged(file, wide, row, [](Router& r) {
           std::swap_ranges(&r.gate[7 * width], &r.gate[7 * width] + width, &r.gate[8 * width]);
-        }, kept) == score, "two exchanged gate rows pass");
+        }, kept) == both, "two exchanged gate rows pass");
   check(judged(file, wide, row, [](Router& r) { r.scale[7] = std::nextafter(r.scale[7], 1.f); }, kept) == score,
         "a wrong scale bit passes");
   // Now the bias alone decides, by eight roundings of the score.
@@ -246,9 +277,117 @@ void router_check(const fs::path& file) {
   check(judged(file, wide, row, as_is, kept) == right, "a right bias is refused");
   check(judged(file, wide, row, [](Router& r) { r.bias[8] = 0; }, kept) == pick, "a missing bias passes");
 
+  // Experts 7 and 8 stand at the cutoff, and the device exchanged their scores: four roundings apart, and at the end of
+  // the exponential's range. A score of the wrong expert is wrong however close it is.
+  auto cutoff = [&](float seventh, float eighth, auto change) {
+    Router r{std::vector<int8_t>(size_t(width) * experts), Floats(experts, 1), Floats(experts, -2), 8};
+    std::fill_n(r.bias.begin(), 7, 2.f);
+    r.bias[7] = r.bias[8] = 0;
+    r.gate[7 * width] = r.gate[8 * width] = -1;
+    r.scale[7] = seventh, r.scale[8] = eighth;
+    return judged(file, r, std::vector<Bf>(width, bf(1)), as_is, change);
+  };
+  auto exchange = [](Floats&, Floats& scores, std::vector<int>& picks) {
+    std::swap(scores[7], scores[8]);
+    picks.back() = 7;
+  };
+  check(cutoff(0.2509765625f, 0.2509761453f, kept) == right, "a right close cutoff is refused");
+  check(cutoff(0.2509765625f, 0.2509761453f, exchange) == both, "two exchanged close scores pass");
+  check(cutoff(1024, 0, kept) == right, "a right far logit is refused");
+  check(cutoff(1024, 0, [](Floats&, Floats& scores, std::vector<int>& picks) { scores[7] = 1, picks.back() = 7; }) == both,
+        "a score of 1 passes for a logit of -1,024");
+  check(cutoff(0, -1024, kept) == right, "a right far logit on the other side is refused");
+  check(cutoff(INFINITY, 0, kept) != right, "a logit that is not finite passes");
   // Half of the smallest F32 rounds to zero, and the smallest F32 stays.
   for (float scale : {0x1p-49f, 0x1p-50f})
     check(judged(file, {{1}, {scale}, {0}, 1}, {bf(0x1p-100f)}, as_is, kept) == right, "an underflow is refused");
+}
+// A group may take another's place only where the reference scored the two alike, and a pick only at a near tie.
+void choice_check() {
+  const float scores[]{1, .5f, .50001f, .2f};
+  auto clear = [&](std::vector<int> own) {
+    Choices c;
+    c.add(own, {0, 2}, 17, scores);
+    check(c.differ == int(own != std::vector<int>{0, 1, 2, 3, 8, 9, 10, 11, 16}), "a difference is not counted");
+    return c.clear;
+  };
+  check(!clear({0, 1, 2, 3, 8, 9, 10, 11, 16}), "the reference's groups are refused");
+  check(!clear({0, 1, 2, 3, 4, 5, 6, 7, 16}), "a group within the tie is refused");
+  check(clear({0, 1, 2, 3, 12, 13, 14, 15, 16}), "a group far below the cutoff passes at a near tie");
+  check(clear({4, 5, 6, 7, 8, 9, 10, 11, 16}), "the best group may be left out at a near tie");
+  check(clear({0, 1, 2, 3, 4, 5, 6, 16}), "a short group passes");
+  check(clear({0, 1, 2, 3, 0, 1, 2, 3, 16}), "a group chosen twice passes");
+  check(clear({0, 1, 2, 3, 16, 17, 18, 19, 16}), "an unfinished group passes as a chosen one");
+
+  std::vector<float> logits(100000, 1);
+  logits[0] = 1.02f, logits[1] = .995f, logits[2] = .985f;
+  check(near_tie(logits.data(), logits.size(), 1) && !near_tie(logits.data(), logits.size(), 2),
+        "the near tie of two logits is not twice their allowed error");
+}
+
+const std::vector<uint64_t> kPins{2, 3, 4, 5};
+Json reading(uint64_t before, const std::vector<uint64_t>& after = kPins) {
+  return {{"shared_bytes_before_pin", before}, {"shared_bytes_after_pin", after}};
+}
+
+// A check of three blocks is killed after every line of its record, and between that line and the file that follows it.
+// Whatever then lies under a name the record knows, the next run keeps it, and either refuses or ends with right rows.
+void journal_deaths(const fs::path& root) {
+  auto rows = [](int l) { return std::vector<Bf>{Bf(l + 1), Bf(l + 2)}; };
+  auto finish = [&](const fs::path& dir) {
+    for (;;) {
+      Journal journal(dir, "deaths");
+      if (journal.last() == 2) {
+        check(journal.ok() && journal.rows(2) == rows(2), "a repeated check ends with other rows");
+        return;
+      }
+      const int l = journal.last() + 1;
+      if (l) check(journal.rows(2) == rows(l - 1), "a repeated check starts from other rows");
+      journal.note("layer=", l);
+      journal.finish(l, true, rows(l));
+      journal.measured(reading(l));
+      journal.close(true);
+    }
+  };
+  const auto bytes = [&](int l) {
+    const auto v = rows(l);
+    return std::string(reinterpret_cast<const char*>(v.data()), 4);
+  };
+  fs::create_directory(root);
+  finish(root / "whole");
+  const std::string record = read_text(root / "whole/progress.txt");
+  int runs = 0, refusals = 0;
+  for (size_t end = record.find('\n') + 1; end; end = record.find('\n', end) + 1) {
+    const std::string part = record.substr(0, end);
+    int begun = 0, closed = 0;
+    for (size_t at = 0; (at = part.find("\nbegin ", at)) != part.npos; ++at) ++begun;
+    for (size_t at = 0; (at = part.find("\nclosed ", at)) != part.npos; ++at) ++closed;
+    // The newest file is absent, foreign, foreign with our first bytes, foreign with our bytes, or our own.
+    for (const std::string state : {"absent", "other", "start", "same"}) {
+      const auto dir = root / std::to_string(runs++);
+      fs::create_directory(dir);
+      write_text(dir / "progress.txt", part);
+      std::map<fs::path, std::string> found;
+      for (int l = 0; l < begun; ++l) {
+        const bool newest = l == begun - 1;
+        if (newest && state == "absent") continue;
+        found[dir / ("rows-" + std::to_string(l) + ".bf16")] =
+            !newest || state == "same" ? bytes(l) : state == "other" ? "sentinel" : bytes(l).substr(0, 1);
+      }
+      for (const auto& [path, text] : found) write_text(path, text);
+      const auto why = refusal([&] { finish(dir); });
+      // Only the rows of the last closed block are needed, and only with their own bytes.
+      // A file whose creation is not recorded may be anybody's.
+      const bool unsure = part.ends_with("\nbegin " + std::to_string(begun - 1) + "\n") && state != "absent";
+      const bool damaged = unsure || (closed && closed == begun && state != "same");
+      check(why.empty() != damaged,
+            "killed after \"" + part.substr(part.rfind('\n', end - 2) + 1) + state + "\": " + why);
+      refusals += damaged;
+      for (const auto& [path, text] : found) check(read_text(path) == text, "a file of a killed run was changed");
+    }
+  }
+  // Three states each of the last closed rows after eight lines, and of a file not known to be ours after three.
+  check(refusals == 33, "damaged or doubtful rows were not all refused");
 }
 }  // namespace
 
@@ -307,7 +446,8 @@ int main(int argc, char** argv) try {
     return prepared_half(half, r, [](size_t) {}, run, memory);
   };
   auto never = [] { return false; };
-  auto fits = [](Journal&) {};
+  uint64_t measured = 100;  // so that every block reads another value
+  auto fits = [&](Journal& journal) { journal.measured(reading(++measured)); };
 
   if (extra.empty()) return half_check(request, never, fits);
 #ifndef PACKED_GPU
@@ -322,6 +462,8 @@ int main(int argc, char** argv) try {
   const fs::path root = extra;
   fs::create_directory(root);
   router_check(root / "gate");
+  choice_check();
+  journal_deaths(root / "deaths");
   const Reference reference(request.reference, request.digest, request.pin);
   const auto layers = HalfShape(half).layers;
   request.work = root / "work";
@@ -353,10 +495,16 @@ int main(int argc, char** argv) try {
       for (const std::string pass : {" forced router_scores", " free router_scores"})
         check(printed.str().find("layer=" + std::to_string(l) + pass) != std::string::npos, "a layer's results are lost");
     check(printed.str().find("projection pass") != std::string::npos, "the projection's result is lost");
+    for (int n = 1; n <= blocks; ++n)
+      check(printed.str().find(reading(100 + n).dump()) != std::string::npos, "a block's pin readings are lost");
     const auto record = request.work / "progress.txt";
     const auto whole = read_text(record);
     const auto at = whole.find("note layer=");
     write_text(record, whole.substr(0, at) + whole.substr(whole.find('\n', at) + 1));
+    refuses("lost evidence", again(request));
+    auto unread = whole;
+    unread.replace(unread.find("[2,3,4,5]"), 9, "[2,3,4]");
+    write_text(record, unread);
     refuses("lost evidence", again(request));
     write_text(record, whole);
   }
@@ -390,72 +538,45 @@ int main(int argc, char** argv) try {
     check(read_text(late) == "sentinel", "a foreign file was overwritten");
   }
 
-  // A block whose memory check fails leaves no passed layer, and the record stays failed.
-  other.work = root / "memory";
-  check(one_layer(other, fits) == 75, "the first block did not stop");
-  refuses("over the plan", refusal([&] { one_layer(other, [](Journal&) { throw std::runtime_error("over the plan"); }); }));
-  refuses("this check failed", again(other));
-
-  // A killed block's layers do not count, those of the block before it do.
+  // A block whose memory check fails leaves no passed layer, and the record stays failed. So does one without a reading.
+  for (const bool read : {true, false}) {
+    other.work = root / ("memory" + std::to_string(read));
+    check(one_layer(other, fits) == 75, "the first block did not stop");
+    const std::string why = read ? "over the plan" : "no memory reading";
+    refuses(why, refusal([&] {
+              one_layer(other, [&](Journal&) { check(!read, why); });
+            }));
+    refuses("this check failed", again(other));
+  }
   {
-    const std::string owner = "killed";
-    const std::vector<Bf> kept{1, 2}, lost{3, 4};
-    { Journal(root / "killed", owner).finish(0, true, lost); }
-    Journal first(root / "killed", owner);
-    check(first.last() == -1 && !first.started() && !fs::exists(root / "killed/rows-0.bf16"), "a killed layer counts");
-    first.finish(0, false, kept);
-    first.close(true);
-    { Journal(root / "killed", owner).finish(1, true, lost); }
-    const Journal second(root / "killed", owner);
-    check(second.last() == 0 && !second.ok() && second.started() && second.rows(2) == kept,
-          "a killed block changed the one before it");
+    Journal journal(root / "pins", "pins");
+    refuses("lacks a pinned window", refusal([&] { journal.measured(reading(1, {2, 3, 4})); }));
+    refuses("no memory reading", refusal([&] { journal.close(true); }));
   }
 
-  // A rows file is the check's own only until it is removed, and only with the bytes that were recorded.
+  // A killed block's layers do not count, those of the block before it do. What the killed block showed stays true.
   {
-    const fs::path work = root / "reused", file = work / "rows-24.bf16", next = work / "rows-25.bf16";
+    const std::string owner = "killed";
     const std::vector<Bf> first{1, 2}, second{3, 4};
-    auto open = [&] { return refusal([&] { const Journal journal(work, "reused"); }); };
+    { Journal(root / "killed", owner).finish(0, true, first); }
     {
-      Journal journal(work, "reused");
-      journal.finish(24, true, first);
-      const auto own = read_text(file);
-      journal.finish(25, true, second);
+      Journal journal(root / "killed", owner);
+      check(journal.last() == -1 && !journal.started(), "a killed layer counts");
+      refuses("a repeated layer gives other rows", refusal([&] { journal.finish(0, true, second); }));
+    }
+    {
+      Journal journal(root / "killed", owner);
+      journal.finish(0, true, first);
+      journal.measured(reading(1));
       journal.close(true);
-      check(!fs::exists(file), "the rows of a passed layer stay");
-      write_text(file, own);  // not ours any more, even with the same bytes
+      check(journal.ok(), "a right block is a miss");
     }
-    refuses("not a file of this check", open());
-    check(fs::remove(file) && open().empty(), "a foreign file was removed");
-
-    // A file that replaced one of a killed block, and one that replaces the last closed block's while the next runs.
-    { Journal(work, "reused").finish(26, true, first); }
-    const auto lost = work / "rows-26.bf16";
-    write_text(lost, "sentinel");
-    refuses("not a file of this check", open());
-    check(read_text(lost) == "sentinel", "a replaced file was removed");
-    fs::remove(lost);
     {
-      Journal journal(work, "reused");
-      journal.finish(26, true, first);
-      write_text(next, "sentinel");
-      refuses("not a file of this check", refusal([&] { journal.close(true); }));
+      Journal journal(root / "killed", owner);
+      check(journal.ok() && journal.last() == 0 && journal.rows(2) == first, "a closed block is lost");
+      journal.note("a miss FAIL");
     }
-    refuses("not a file of this check", open());
-    check(read_text(next) == "sentinel", "a replaced file was removed");
-    fs::remove(next);
-
-    // A killed write leaves the start of the rows. The repeated layer replaces that, and nothing else.
-    std::ofstream(work / "progress.txt", std::ios::app | std::ios::binary) << "begin 27\n";
-    const auto part = work / "rows-27.bf16";
-    write_text(part, "sentinel");
-    refuses("not a file of this check", refusal([&] { Journal(work, "reused").finish(27, true, second); }));
-    check(read_text(part) == "sentinel", "a foreign file was taken for a killed write");
-    write_text(part, "\x03");
-    Journal journal(work, "reused");
-    journal.finish(27, true, second);
-    journal.close(true);
-    check(journal.rows(2) == second && !fs::exists(lost), "a killed write was not repeated");
+    check(!Journal(root / "killed", owner).ok(), "a killed block's miss is forgotten");
   }
 
   // Everything is refused before a load, and so before any allocation.
@@ -501,6 +622,7 @@ int main(int argc, char** argv) try {
     for (auto& v : wrong) v ^= 0x8000;
     Journal journal(other.work, "stage=1 pack=" + request.pin + " reference=" + request.digest + " build=test");
     journal.finish(layers.back(), true, wrong);
+    journal.measured(reading(1));
     journal.close(true);
     check(half_check(other, never, fits) == 1, "a wrong head after the free run passed");
   }

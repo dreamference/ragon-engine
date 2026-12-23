@@ -107,18 +107,26 @@ def attend(x, w, l, c, emit):
     heads, readers = c["num_attention_heads"], len(indexer["weights_proj"])
     dim = weights["kv_b"].shape[0] // (2 * heads)
     residual = bf16(block_norm(bf16(x @ weights["q_a"].T), weights["q_a_norm"]))
-    margins = []
+    scores = []
     chosen = indexer_select(
-        x, residual, indexer, readers, c["index_topk"], margins=margins
+        x, residual, indexer, readers, c["index_topk"], scores=scores
     )
     budget = c["index_topk"] // 4
+    # Every complete group's score, and how far the last chosen one is above the best one left out, relative to it.
+    table = np.zeros((len(x), len(x) // 4), np.float32)
+    least = np.inf
+    for t, score in enumerate(scores):
+        table[t, : len(score)] = score
+        if len(score) > budget:
+            rest, last = np.sort(score)[-budget - 1 :][:2]
+            least = min(least, (last - rest) / (abs(last) + 1e-30))
     groups = np.zeros((len(x), budget), np.uint16)
     for t, tokens in enumerate(chosen):
         count = min(budget, (t + 1) // 4)
         groups[t, :count] = np.asarray(tokens[: 4 * count : 4], np.int64) // 4
     emit(f"groups_{l}.u16", groups)
-    emit(f"groups_margin_{l}.f32", np.asarray(margins, np.float32))
-    return mla_layer(x, weights, heads, dim, dim, chosen)[0], min(margins)
+    emit(f"groups_scores_{l}.f32", table)
+    return mla_layer(x, weights, heads, dim, dim, chosen)[0], least
 
 
 def experts(x, w, l, c, emit):
@@ -184,7 +192,9 @@ def write(pack, output, stage, tokens, pin, captured=None, nudge=False):
     c = json.loads((pack / "config.json").read_bytes())
     c = c.get("text_config", c)
     output.mkdir(parents=True, exist_ok=True)
-    record = output / "reference.json"
+    record, plain_record = output / "reference.json", output / "reference-plain.json"
+    if not nudge and any(output.iterdir()):
+        raise ValueError(f"the reference needs a new directory: {output}")
     metadata = {"tokens": tokens, "pack": pin, "arrays": {}}
     if nudge:
         metadata = json.loads(record.read_bytes())
@@ -193,7 +203,8 @@ def write(pack, output, stage, tokens, pin, captured=None, nudge=False):
 
     def emit(name, values):
         raw = values.astype(values.dtype.newbyteorder("<")).tobytes()
-        (output / name).write_bytes(raw)
+        with (output / name).open("xb") as file:
+            file.write(raw)
         metadata["arrays"][name] = hashlib.sha256(raw).hexdigest()
 
     def recorded(name):
@@ -240,6 +251,10 @@ def write(pack, output, stage, tokens, pin, captured=None, nudge=False):
             emit("normed.bf16", g53bin.bf16_bits(h))
             emit("logits.f32", (h @ w.f("lm_head.weight").T).astype(np.float32))
     data = json.dumps(metadata, sort_keys=True).encode()
+    if nudge:
+        # The record of the plain run stays, because results name its digest.
+        with plain_record.open("xb") as file:
+            file.write(record.read_bytes())
     record.write_bytes(data)
     print("reference", hashlib.sha256(data).hexdigest())
     return least

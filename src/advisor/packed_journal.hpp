@@ -5,157 +5,186 @@
 //   <owner>             the build, pack, reference and stage it belongs to
 //   open                a block started
 //   note <text>         one line of the check's results, as it was printed
-//   begin <layer>       this layer's rows file is about to be written
+//   begin <layer>       this layer's next rows file is about to be created
+//   made <layer>        it did not exist and was created, still empty
 //   layer <layer> <ok> <sha256 of its rows>
 //   closed <ok> <notes> the block ended with its memory within the limits; only now do its layers count
-//   gone <layer>        this layer's rows file was removed
 //   failed <why>        the block failed; the record is never continued
-// <notes> is the number of notes of all closed blocks and this one: a result without its evidence is refused.
-// A block that was killed is never closed, and its layers run again.
+// <notes> is the number of notes of all closed blocks and this one: a result without its evidence is refused. A block
+// that was killed is never closed, and its layers run again. They must give the same rows, and a miss it noted stays.
 //
-// A rows file is this check's from its `begin` to its `gone`, and only while its bytes are the recorded ones. Any other
-// file in the directory is refused and stays as it is.
+// Nothing in the directory is ever removed or written over, because no content proves who made a file. Each attempt at
+// a layer creates a file under a name of its own, and a name that is taken is refused. So is a file under a name that
+// was only begun: the process may have died before or after it created it. What a killed write left behind is known and
+// not read.
 #pragma once
+#include <cstdio>
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <memory>
+#include <set>
 #include <sstream>
 
 #include "advisor/packed_plan.hpp"
 
 namespace ragon::advisor::packed {
+// Creates a file that did not exist, or says that it could not, and fills it through the same handle.
+class NewFile {
+ public:
+  explicit NewFile(const fs::path& path) : name_(path.filename().string()) {
+#ifdef _WIN32
+    file_.reset(_wfopen(path.c_str(), L"wbx"));
+#else
+    file_.reset(std::fopen(path.c_str(), "wbx"));
+#endif
+    check(bool(file_), "not a file of this check, or the directory cannot be written: " + name_);
+  }
+  void fill(const void* bytes, size_t size) {
+    const bool whole = std::fwrite(bytes, 1, size, file_.get()) == size;
+    check(std::fclose(file_.release()) == 0 && whole, "cannot write " + name_);
+  }
+
+ private:
+  struct Close {
+    void operator()(std::FILE* file) const { std::fclose(file); }
+  };
+  std::string name_;
+  std::unique_ptr<std::FILE, Close> file_;
+};
+
 class Journal {
  public:
   // An empty directory name keeps no record.
   Journal(const fs::path& dir, const std::string& owner) : dir_(dir) {
     if (dir.empty()) return;
     fs::create_directories(dir);
-    if (fs::is_empty(dir)) {
-      append(owner);
-    } else {
-      check(fs::is_regular_file(record()), "the work directory holds files this check did not write");
-      replay(owner);
-      // Everything is judged before anything is removed.
-      for (const auto& entry : fs::directory_iterator(dir)) {
-        const auto& path = entry.path();
-        const auto own = std::find_if(held_.begin(), held_.end(), [&](const auto& h) { return path == file(h.first); });
-        check(path == record() || own != held_.end(), foreign(path));
-        // A killed write left an unknown part of the rows. finish() judges it, when it has the same rows again.
-        if (path != record() && !own->second.empty())
-          check(intact(own->first), own->first == kept_.layer ? "damaged work rows" : foreign(path));
-      }
-      check(kept_.layer < 0 || fs::exists(file(kept_.layer)), "damaged work rows");
-      for (const auto& [layer, digest] : std::map(held_))
-        if (layer != kept_.layer && !digest.empty()) retire(layer);
-    }
+    const auto record = dir / "progress.txt";
+    if (fs::is_empty(dir)) NewFile(record).fill((owner + "\n").data(), owner.size() + 1);
+    check(fs::is_regular_file(fs::symlink_status(record)), "the work directory holds files this check did not write");
+    record_.open(record, std::ios::in | std::ios::app | std::ios::binary);
+    replay(owner);
+    for (const auto& entry : fs::directory_iterator(dir))
+      check(entry.path() == record || made_.contains(entry.path()),
+            "not a file of this check: " + entry.path().filename().string());
+    check(kept_.layer < 0 || intact(kept_), "damaged work rows");
     append("open");
-    now_ = kept_;
+    open();
   }
   int last() const { return now_.layer; }
-  bool ok() const { return now_.ok; }
+  bool ok() const { return now_.ok && !missed_; }
   // The first block also checks the projection. A closed block passed it.
   bool started() const { return closed_; }
 
-  // Prints one line of the check's results and keeps it.
+  // Prints one line of the check's results and keeps it. A line with FAIL is a miss, and no later block takes it back.
   template <class... Parts>
   void note(const Parts&... parts) {
     std::ostringstream text;
     (text << ... << parts);
     std::cout << text.str() << std::endl;
-    if (dir_.empty()) return;
     append("note " + text.str());
-    now_.notes.push_back(text.str());
+    add(text.str());
+  }
+  // The block's memory reading. Without the shared usage before the first pinned window and after each one it is none.
+  void measured(const Json& reading) {
+    check(whole(reading), "the memory reading lacks a pinned window");
+    note(kMemory, reading.dump());
   }
   // Prints what the closed blocks found, so that the output of a check's last block is the evidence of all of them.
   void repeat() const {
     if (!closed_) return;
-    std::cout << "from the record, " << now_.notes.size() << " lines of the blocks before:\n";
+    std::cout << "from the record, " << now_.notes.size() << " lines of the blocks before (" << killed_
+              << " more blocks were killed):\n";
     for (const auto& line : now_.notes) std::cout << line << "\n";
     std::cout << "this block:" << std::endl;
   }
 
   std::vector<Bf> rows(size_t count) const {
-    check(fs::file_size(file(now_.layer)) == count * sizeof(Bf) && intact(now_.layer), "damaged work rows");
     std::vector<Bf> v(count);
-    std::ifstream in(file(now_.layer), std::ios::binary);
-    check(bool(in.read(reinterpret_cast<char*>(v.data()), std::streamsize(count * sizeof(Bf)))), "short work rows");
+    std::ifstream in(now_.rows, std::ios::binary);
+    check(fs::file_size(now_.rows) == count * sizeof(Bf) &&
+              in.read(reinterpret_cast<char*>(v.data()), std::streamsize(count * sizeof(Bf))) &&
+              digest(v) == now_.digest,
+          "damaged work rows");
     return v;
   }
   void finish(int layer, bool ok, const std::vector<Bf>& rows) {
-    const int before = now_.layer;
     now_.layer = layer, now_.ok = ok;
     if (dir_.empty()) return;
-    const auto path = file(layer);
-    if (exists(path)) {
-      const auto own = held_.find(layer);
-      check(own != held_.end() && own->second.empty() && begins(rows, path), foreign(path));
-    }
+    now_.digest = digest(rows);
+    const auto before = digests_.find(layer);
+    check(before == digests_.end() || before->second == now_.digest, "a repeated layer gives other rows");
     append("begin " + std::to_string(layer));
-    held_[layer].clear();
-    std::ofstream out(path, std::ios::binary);
-    out.write(reinterpret_cast<const char*>(rows.data()), std::streamsize(rows.size() * sizeof(Bf)));
-    out.close();
-    check(bool(out), "cannot write the work rows");
-    const auto digest = file_sha256(path);
-    append("layer " + std::to_string(layer) + (ok ? " 1 " : " 0 ") + digest);
-    held_[layer] = digest;
-    // The rows of the last closed block stay until this block closes.
-    if (before >= 0 && before != kept_.layer) retire(before);
+    now_.rows = file(layer, ++tries_[layer]);
+    NewFile file(now_.rows);
+    append("made " + std::to_string(layer));
+    file.fill(rows.data(), rows.size() * sizeof(Bf));
+    append("layer " + std::to_string(layer) + (ok ? " 1 " : " 0 ") + now_.digest);
+    digests_[layer] = now_.digest;
   }
   void close(bool ok) {
+    check(now_.measured, "the block has no memory reading");
     now_.ok = now_.ok && ok;
-    const int before = kept_.layer;
-    if (!dir_.empty()) append((now_.ok ? "closed 1 " : "closed 0 ") + std::to_string(now_.notes.size()));
-    kept_ = now_;
-    closed_ = true;
-    if (!dir_.empty() && before >= 0 && before != kept_.layer) retire(before);
+    append((now_.ok ? "closed 1 " : "closed 0 ") + std::to_string(now_.notes.size()));
+    closed();
   }
   void fail(std::string why) {
     std::replace(why.begin(), why.end(), '\n', ' ');
-    if (!dir_.empty()) append("failed " + why);
+    append("failed " + why);
   }
 
  private:
+  static constexpr const char* kMemory = "memory ";
   struct Done {
     int layer = -1;
-    bool ok = true;
+    bool ok = true, measured = false;
+    std::string digest;
+    fs::path rows;
     std::vector<std::string> notes;
   };
-  fs::path record() const { return dir_ / "progress.txt"; }
-  fs::path file(int layer) const { return dir_ / ("rows-" + std::to_string(layer) + ".bf16"); }
-  static std::string foreign(const fs::path& path) { return "not a file of this check: " + path.filename().string(); }
-  static bool exists(const fs::path& path) { return fs::exists(fs::symlink_status(path)); }
-  bool intact(int layer) const {
-    const auto path = file(layer);
-    return fs::is_regular_file(fs::symlink_status(path)) && file_sha256(path) == held_.at(layer);
+  static bool whole(const Json& reading) {
+    const auto before = reading.find("shared_bytes_before_pin"), after = reading.find("shared_bytes_after_pin");
+    return before != reading.end() && before->is_number_unsigned() && after != reading.end() && after->is_array() &&
+           after->size() == packed_lanes &&
+           std::all_of(after->begin(), after->end(), [](const Json& v) { return v.is_number_unsigned(); });
   }
-  static bool begins(const std::vector<Bf>& rows, const fs::path& path) {
-    if (!fs::is_regular_file(fs::symlink_status(path)) || fs::file_size(path) > rows.size() * sizeof(Bf)) return false;
-    std::ifstream in(path, std::ios::binary);
-    const std::string part{std::istreambuf_iterator<char>(in), {}};
-    return std::equal(part.begin(), part.end(), reinterpret_cast<const char*>(rows.data()));
+  static std::string digest(const std::vector<Bf>& rows) {
+    return sha256_hex(std::string(reinterpret_cast<const char*>(rows.data()), rows.size() * sizeof(Bf)));
   }
-  void retire(int layer) {
-    if (exists(file(layer))) {
-      check(intact(layer), foreign(file(layer)));
-      fs::remove(file(layer));
-    }
-    append("gone " + std::to_string(layer));
-    held_.erase(layer);
+  static bool intact(const Done& done) {
+    return fs::is_regular_file(fs::symlink_status(done.rows)) && file_sha256(done.rows) == done.digest;
   }
-  void append(const std::string& line) const {
-    std::ofstream log(record(), std::ios::app | std::ios::binary);
-    log << line << "\n";
-    check(bool(log.flush()), "cannot record progress");
+  fs::path file(int layer, int attempt) const {
+    return dir_ / ("rows-" + std::to_string(layer) + (attempt > 1 ? "." + std::to_string(attempt) : "") + ".bf16");
+  }
+  void add(const std::string& line) {
+    now_.notes.push_back(line);
+    missed_ = missed_ || line.find("FAIL") != line.npos;
+    if (line.starts_with(kMemory)) now_.measured = whole(Json::parse(line.substr(std::string(kMemory).size())));
+  }
+  void open() {
+    now_ = kept_;
+    now_.measured = false;
+  }
+  void closed() {
+    kept_ = now_;
+    closed_ = true;
+  }
+  void append(const std::string& line) {
+    if (dir_.empty()) return;
+    record_ << line << "\n";
+    check(bool(record_.flush()), "cannot record progress");
   }
   void replay(const std::string& owner) {
-    std::ifstream in(record(), std::ios::binary);
-    const std::string text{std::istreambuf_iterator<char>(in), {}};
+    const std::string text{std::istreambuf_iterator<char>(record_), {}};
     check(text.ends_with('\n'), "damaged work record");
+    record_.clear();
+    record_.seekp(0, std::ios::end);
     std::istringstream lines(text);
     std::string line;
     check(std::getline(lines, line) && line == owner,
           "the work directory belongs to another build, pack, reference or stage");
+    bool running = false;
     while (std::getline(lines, line)) {
       std::istringstream words(line);
       std::string kind, digest;
@@ -165,31 +194,39 @@ class Journal {
       if (kind == "failed")
         throw std::runtime_error("this check failed and cannot continue, use a new work directory: " + line);
       if (kind == "open") {
-        now_ = kept_;
+        killed_ += running;
+        running = true;
+        open();
       } else if (line.starts_with("note ")) {
-        now_.notes.push_back(line.substr(5));
+        add(line.substr(5));
       } else if (kind == "begin" && words >> layer) {
-        held_[layer].clear();
-      } else if (kind == "gone" && words >> layer) {
-        held_.erase(layer);
-      } else if (kind == "layer" && words >> layer >> ok >> digest) {
-        now_.layer = layer, now_.ok = ok != 0;
-        held_[layer] = digest;
+        ++tries_[layer];
+      } else if (kind == "made" && words >> layer) {
+        made_.insert(file(layer, tries_[layer]));
+      } else if (kind == "layer" && words >> layer >> ok >> digest && made_.contains(file(layer, tries_[layer]))) {
+        now_.layer = layer, now_.ok = ok != 0, now_.digest = digest, now_.rows = file(layer, tries_[layer]);
+        missed_ = missed_ || !ok;
+        digests_[layer] = digest;
       } else if (kind == "closed" && words >> ok >> notes) {
-        check(notes == now_.notes.size(), "the work record lost evidence, use a new work directory");
+        check(notes == now_.notes.size() && now_.measured, "the work record lost evidence, use a new work directory");
         now_.ok = ok != 0;
-        kept_ = now_;
-        closed_ = true;
+        running = false;
+        closed();
       } else {
         throw std::runtime_error("damaged work record");
       }
     }
+    killed_ += running;
   }
 
   Done now_, kept_;  // the newest layer, and the newest of a closed block
-  bool closed_ = false;
-  std::map<int, std::string> held_;  // the rows files on disk, with their digest once they are whole
+  bool closed_ = false, missed_ = false;
+  int killed_ = 0;
+  std::map<int, int> tries_;            // how many rows files of a layer were begun
+  std::set<fs::path> made_;             // the rows files known to be created here
+  std::map<int, std::string> digests_;  // of every layer that ever finished
   fs::path dir_;
+  std::fstream record_;
 };
 
 // Runs one block. Its layers count only after `memory`, which notes its reading and throws when a limit was crossed.
@@ -200,11 +237,11 @@ int journal_block(Journal& journal, Run run, Memory memory) {
   try {
     result = run();
     memory();
+    journal.close(result != 1);
   } catch (const std::exception& e) {
     journal.fail(e.what());
     throw;
   }
-  journal.close(result != 1);
   check(bool(std::cout), "the results could not be printed; the same command prints them again");
   return result;
 }

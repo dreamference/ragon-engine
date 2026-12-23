@@ -71,6 +71,15 @@ class PackedScriptsTest(unittest.TestCase):
         run = self.half("echo checked; exit 0")
         self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
 
+    def test_a_foreign_file_is_not_written_over(self):
+        self.assertEqual(self.half("exit 0").returncode, 0)
+        config = self.root / "work/packed-check.toml"
+        self.assertIn("advisor_windows_pair = true", config.read_text())
+        config.write_text("another")
+        self.assertEqual(self.half("exit 0").returncode, 1)
+        self.assertEqual(config.read_text(), "another")
+        self.assertEqual(len(self.calls.read_text().splitlines()), 1)
+
     def test_minutes_fit_the_box_hold(self):
         run = self.half("exit 0", "-Minutes", "46")
         self.assertEqual(run.returncode, 1)
