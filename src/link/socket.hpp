@@ -180,7 +180,7 @@ class Wake {
 #ifdef _WIN32
     send(fds_[1], &byte, 1, 0);
 #else
-    (void)write(fds_[1], &byte, 1);
+    (void)!write(fds_[1], &byte, 1);  // a full pipe has already woken the reader
 #endif
   }
   void drain() {

@@ -496,7 +496,14 @@ void StageServer::release_epoch(uint32_t epoch) {
 // The next stage's connection `epoch` ended: every conversation that crossed it ends here with ERROR.
 void StageServer::release_downstream(uint32_t epoch) {
   std::lock_guard quiesce(model_mu_);
-  const std::string why = "lost stage " + std::to_string(link_.identity().stage + 1) + ": " + downstream_->stats().last_failure;
+  // Nothing above this call takes an exception: without memory for the reason, the conversations end by a shorter one.
+  std::string text;
+  std::string_view why = "lost the next stage";
+  try {
+    text = "lost stage " + std::to_string(link_.identity().stage + 1) + ": " + downstream_->stats().last_failure;
+    why = text;
+  } catch (const std::bad_alloc&) {
+  }
   for (auto it = live_.begin(); it != live_.end();) {
     const auto& [id, live] = *it++;
     if (live.next_epoch == epoch) fail(id, epoch_, Code::kPeerLost, why);
