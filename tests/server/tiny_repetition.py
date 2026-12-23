@@ -2,14 +2,13 @@
 switch it off. Run with RAGON_SERVE_BIN naming the CUDA server."""
 
 import contextlib
-import re
 import subprocess
 
 import pytest
 
 from tiny_recall import SYMBOLS, prompt, walk, write_drafter, write_target
 from tiny_serve import serve
-from tiny_server import CLEAN_ENV, server_argv
+from tiny_server import CLEAN_ENV, samples, server_argv
 
 TOKENS = 250
 # The walk over all the symbols is the drafter's first guess each time, so its steps end past the token that is cut at.
@@ -36,8 +35,8 @@ def servers(model):
 
 
 def stops(client) -> float:
-    value, = re.findall(r"^ragon:repetition_stops_total\S* (\S+)$", client.request("/metrics")[1], re.MULTILINE)
-    return float(value)
+    value, = [value for name, _, value in samples(client) if name == "ragon:repetition_stops_total"]
+    return value
 
 
 CASES = [  # the server, the request's own rule, the loop's length, the tokens after which it is cut (None: it is not)
@@ -78,12 +77,12 @@ def test_an_answer_one_token_short_of_the_rule_is_whole(servers, size, cut):
 
 def test_nothing_is_streamed_past_the_cut(servers):
     client = servers["default"]
-    accepted = client.request("/spec_stats")[1]["accepted"]
+    accepted = client.get("/spec_stats")["accepted"]
     status, events = client.stream("/v1/completions", {**body(client, None, 16), "stream": True})
     choices = [choice for event in events if event["data"] != "[DONE]" for choice in event["data"]["choices"]]
     assert status == 200 and "".join(choice["text"] for choice in choices) == walk(LOOPS[16], 192)
     assert [choice["finish_reason"] for choice in choices if choice["finish_reason"]] == ["repetition"]
-    assert client.request("/spec_stats")[1]["accepted"] > accepted + 100  # several tokens a step
+    assert client.get("/spec_stats")["accepted"] > accepted + 100  # several tokens a step
 
 
 @pytest.mark.parametrize("name, cut, status, details", [("default", 36, "incomplete", {"reason": "repetition"}),
@@ -91,10 +90,12 @@ def test_nothing_is_streamed_past_the_cut(servers):
 def test_how_a_response_reports_the_cut(servers, name, cut, status, details):
     client = servers[name]
     ask = {"model": client.model, "input": prompt(LOOPS[3], 128, 3), "max_output_tokens": TOKENS, "temperature": 0}
-    whole = client.post("/v1/responses", ask)
-    assert client.stream("/v1/responses", {**ask, "stream": True})[1][-1]["event"] == f"response.{status}"
-    assert (whole["status"], whole.get("incomplete_details")) == (status, details)
-    assert (whole["stop_reason"], whole["usage"]["output_tokens"]) == ("repetition", cut)
+    code, events = client.stream("/v1/responses", {**ask, "stream": True})
+    end = events[-1]
+    assert (code, end["event"], end["data"]["type"]) == (200, f"response.{status}", f"response.{status}")
+    for response in (client.post("/v1/responses", ask), end["data"]["response"]):
+        assert (response["status"], response.get("incomplete_details")) == (status, details)
+        assert (response["stop_reason"], response["usage"]["output_tokens"]) == ("repetition", cut)
 
 
 @pytest.mark.parametrize("flags", [["--repetition-detection", "8,2,5"], ["--repetition-detection", "8,2,1,20"],
