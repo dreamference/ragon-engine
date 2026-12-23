@@ -191,6 +191,10 @@ propose, so the answers are the same tokens; a pair whose stages name different 
 packs the copy at load from the checkpoint's bytes and holds 170 MiB more; a NaN or an infinity in the head then refuses
 the load in both weight forms.
 
+With `bf16` weights and drafts the box with the last stage has 11 GiB free at its lowest during a run, with either head.
+That is below the 13 GiB the design asked for and above the engine's own limits: 10 GiB at the start, 8 GiB for the
+watchdog.
+
 Layer 45 in its raw BF16 form (14.87 GB) would leave box 1 with under 1 GB before the upload overheads, so it
 waits for the MTP step and its NVFP4 compile (4.45 GB). M1 uploads NVFP4 weights without the 6-bit scale codes
 (`allow_codes = false`): a coded blob keeps the raw E4M3 scales beside it for the prefill GEMM, and those are 1/8
