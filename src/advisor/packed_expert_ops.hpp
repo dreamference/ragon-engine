@@ -6,7 +6,8 @@
 
 namespace ragon::advisor::packed {
 // One work item per token. A tie goes to the lower expert, as a stable descending sort gives. The scores are kept, so that
-// a check can repeat the choice from the numbers it was made of.
+// a check can compare them. e^-x is taken in double and rounded once, because every backend's expf rounds differently: so
+// a score has one right value, except where e^-x lies within double's own error of the middle of two F32 values.
 struct Route {
   const float *logits, *bias;
   int experts, chosen;
@@ -15,7 +16,7 @@ struct Route {
   float* scores;   // [M][experts], without the bias
   PACKED_HD void operator()(int m) const {
     float* const score = scores + size_t(m) * experts;
-    for (int e = 0; e < experts; ++e) score[e] = sigmoid(logits[size_t(m) * experts + e]);
+    for (int e = 0; e < experts; ++e) score[e] = 1.f / (1.f + float(exp(-double(logits[size_t(m) * experts + e]))));
     int* out = picks + size_t(m) * chosen;
     for (int n = 0; n < chosen; ++n) {
       int best = -1;

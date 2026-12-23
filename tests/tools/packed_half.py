@@ -31,8 +31,10 @@ FAULTS = {
     "silent": {
         "none": "",
         "score": "router_scores_wrong=1 ",
-        "rows": "router_scores_wrong=34 router_picks_wrong=0 ",
-        "scale": "router_picks_wrong=0 picks_differ=0 ",
+        "rows": "router_scores_wrong=34 router_picks_wrong=23 ",
+        "scale": "router_picks_wrong=0 ",
+        "sigmoid": "router_scores_wrong=34 router_picks_wrong=22 ",
+        "pick": " DIFFERS FAIL",
         "bias": "router_scores_wrong=0 router_picks_wrong=",
         "expert": "decode_equals_prefill=1 decode_chooses_alike=0 FAIL",
         "group": "decode_equals_prefill=1 decode_chooses_alike=0 FAIL",
@@ -115,6 +117,8 @@ def write_committed():
                 # A choice this clear cannot fall differently on another machine.
                 assert least > 1e-3, f"{name}: a choice is only {least} clear"
                 for file in sorted(out.iterdir()):
+                    if file.name == "reference-plain.json":
+                        continue
                     entry = zipfile.ZipInfo(f"{name}/{file.name}")
                     entry.compress_type = zipfile.ZIP_DEFLATED
                     archive.writestr(entry, file.read_bytes())
@@ -146,6 +150,12 @@ def nudge(root):
         refused(f"changed since the run the nudge repeats: {name}")
         (out / name).write_bytes(own)
     write(pack, out, 1, TOKENS, pin, nudge=True)
+    try:
+        reference(pack, out, 1, pin, TOKENS)
+    except ValueError as error:
+        assert "needs a new directory" in str(error)
+    else:
+        sys.exit("a reference was written over")
     print("placebo: pass")
 
 

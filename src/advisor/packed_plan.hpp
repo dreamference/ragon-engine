@@ -274,7 +274,7 @@ struct HalfPlan {
       };
       if (!half.tensors.contains(p + "self_attn.A_log")) {
         need("groups_" + n + ".u16", tokens * geometry.budget * 2);
-        need("groups_margin_" + n + ".f32", tokens * 4);
+        need("groups_scores_" + n + ".f32", tokens * (tokens / kPool) * sizeof(float));
       }
       if (half.tensors.contains(p + "mlp.gate.weight")) {
         need("picks_" + n + ".u16", tokens * geometry.chosen * 2);

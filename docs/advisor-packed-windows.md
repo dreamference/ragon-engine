@@ -4,7 +4,7 @@ Run after the Windows GPU window opens for this release. Use the same reviewed e
 
 ## Prepare the references on a CPU build host
 
-Use Python 3.11+ with NumPy and the fetched front half. Supply the manifest file SHA-256 from the approved pack record. This differs from the ModelStore download identity. The reference generator verifies the manifest and assigned file hashes, then runs every layer of the half through the independent CPU model. Keep the printed reference SHA-256 with the evidence. Transfer the resulting reference directory to the front box.
+Use Python 3.11+ with NumPy and the fetched front half. Supply the manifest file SHA-256 from the approved pack record. This differs from the ModelStore download identity. The reference generator verifies the manifest and assigned file hashes, then runs every layer of the half through the independent CPU model. Keep the printed reference SHA-256 with the evidence. Each output directory must be new or empty. Transfer the resulting reference directory to the front box.
 
 ```sh
 python3 tests/glm53/packed_reference.py "$FRONT_HALF" "$REFERENCE/front" --stage 0 \
@@ -36,7 +36,7 @@ foreach ($Exe in @('ragon-advisor-packed','ragon-packed-gpu-tests','ragon-packed
 if ($LASTEXITCODE) { throw 'Missing or failing fixture' }
 if ((Get-FileHash (Join-Path $Half 'manifest.json') -Algorithm SHA256).Hash.ToLowerInvariant() -ne $Pin) { throw 'Unexpected pack' }
 & ./scripts/advisor_packed_half.ps1 -Stage $Stage -Build $Build -Pin $Pin -Work $Evidence -Inventory |
-    Set-Content (Join-Path $Evidence "inventory-$Stage.json")
+    Out-File -NoClobber (Join-Path $Evidence "inventory-$Stage-$((Get-Date).ToString('yyyyMMdd-HHmmss')).json")
 if ($LASTEXITCODE) { throw "Stage $Stage inventory refused" }
 ```
 
@@ -45,15 +45,16 @@ The fixture script needs Python 3.11+ with NumPy. It also runs the two long fixt
 Read both receipts before loading either half. Each must report at least 98,304 MiB dedicated. Compare the two different `machine` digests. The inventory hashes the Windows installation identity locally and refuses an unreadable identity. Inventory records memory and the supplied manifest digest; keep the separate file hash check above. The engine charges the larger of measured adapter occupancy and 256 MiB, preserves 12 GiB dedicated, a further 64 MiB driver margin, and 10 GiB each of available host memory and commit. Record the OS-visible RAM and page-file configuration alongside the receipts. Required available system and process commit is the reported planned peak rounded up to MiB plus 10,240 MiB. The host must also hold the four pinned windows and the check's own rows, about 0.6 GiB for a front half and 2,100 tokens. The check counts those rows before it allocates anything. Record the page file on **each** box.
 
 ```powershell
+$Now = (Get-Date).ToString('yyyyMMdd-HHmmss')
 Get-CimInstance Win32_OperatingSystem | Select-Object TotalVisibleMemorySize,FreePhysicalMemory |
-    Out-File (Join-Path $Evidence "ram-$Stage.txt")
+    Out-File -NoClobber (Join-Path $Evidence "ram-$Stage-$Now.txt")
 Get-CimInstance Win32_PageFileUsage | Select-Object AllocatedBaseSize,CurrentUsage,PeakUsage |
-    Out-File (Join-Path $Evidence "pagefile-$Stage.txt")
+    Out-File -NoClobber (Join-Path $Evidence "pagefile-$Stage-$Now.txt")
 ```
 
 ## One half alone
 
-Copy the other stage's receipt to `$Evidence\peer.json`. Run within one hour of the receipts, with the other box idle. A receipt from this installation is refused even when its stage is correct. The same receipt may be reused on the designated pair through 3,600 seconds after inventory. Repeat the inventory if either reading expires.
+Copy the other stage's newest receipt to `$Evidence\peer.json`. A later run may replace that copy, because each block records the receipt it used in the journal. Run within one hour of the receipts, with the other box idle. A receipt from this installation is refused even when its stage is correct. The same receipt may be reused on the designated pair through 3,600 seconds after inventory. Repeat the inventory if either reading expires.
 
 ```powershell
 $Reference = Read-Host 'Reference directory of this half'
@@ -64,21 +65,21 @@ $ReferencePin = Read-Host 'Reference SHA-256 from the CPU run'
 
 Exit code 0 means every check passed and 1 means a miss. 75 means the time limit ended the run between two layers. The same command with a fresh receipt then continues at the next layer. `half.log` keeps every line of all runs. A run that could not write all of it exits 1, and so does one that did not start. `-Minutes` takes 1 to 45, so that a load, the layers and one layer of overrun fit in a 60-minute hold of the box.
 
-`$Evidence\journal` records the finished layers of one check with every line they printed: this executable, stage, pack and reference. A layer counts only after its block passed the memory check. Each later run first repeats the recorded lines, so the part of `half.log` from the last `start=` to `exit=0` is the whole evidence, even when an earlier log was lost. A record that misses a line is refused. Another build, pack or reference needs a new evidence directory. So does a run that failed its memory check. The check refuses a file it did not write, also one that replaced a file of its own, and never removes one.
+`$Evidence\journal` records the finished layers of one check with every line they printed: this executable, stage, pack and reference. A layer counts only after its block passed the memory check, and a block is recorded only together with its memory reading: the receipt, the peaks, the shared usage before the first pinned window and after each of the four. Each later run first repeats the recorded lines, so the part of `half.log` from the last `start=` to `exit=0` is the whole evidence, even when an earlier log was lost. A record that misses a line or a reading is refused. A layer that runs again after a killed block must leave the same rows, and a miss printed by the killed block still fails the check. Another build, pack or reference needs a new evidence directory. So does a run that failed its memory check. The check creates each rows file under a name of its own, refuses a name that is taken or whose creation its record does not show, and never removes or overwrites a file, because its content does not prove who wrote it. So the rows of every layer stay, about 69 MB per layer for 2,100 tokens. The script likewise only adds to `half.log`, and refuses a `packed-check.toml` with other text.
 
 The load record gives the planned terms, maximum sampled adapter-wide dedicated usage and minimum sampled host, system and process commit headroom. The forced-spill trace on a 65,360 MiB dedicated carve-out recorded 21,461 to 30,389 MiB in the engine process's PDH shared counter. The DXGI LOCAL budget there was 113,383 MiB. The expectation that DXGI NON_LOCAL stays zero on this adapter is an inference. No NON_LOCAL measurement or packed-window pinning measurement is available.
 
-On the first authorized Windows run, retain the `shared_bytes_before_pin` reading and the four `shared_bytes_after_pin` readings. The loader sums valid `GPU Process Memory(*)\Shared Usage` instances belonging to its PID. Missing or invalid process readings refuse admission. Each isolated 64 MiB pin may raise the reading by at most its own size. After the last pin, any rise above the measured baseline refuses the load, starting with the first device allocation. A missing reading is a reason to stop the run and record the refusal.
+The `memory` line of each block holds the `shared_bytes_before_pin` reading and the four `shared_bytes_after_pin` readings. Later runs repeat it. The loader sums valid `GPU Process Memory(*)\Shared Usage` instances belonging to its PID. Missing or invalid process readings refuse admission. Each isolated 64 MiB pin may raise the reading by at most its own size. After the last pin, any rise above the measured baseline refuses the load, starting with the first device allocation. A missing reading is a reason to stop the run and record the refusal.
 
 The first run also checks two packed impulse inputs through one projection. Then each layer runs twice, in chunks of 32 tokens, with one full 65,536-token session resident:
 
 - `forced`: on the reference's own input rows.
 - `free`: on the rows the previous layer left. At the last layer this is the half's boundary.
 
-Both runs check the router by itself. The check repeats it on the host from the pack file and the exact BF16 rows the router received. The matrix product must give the same F32 numbers, because every step of it has one right result. A score may differ by the error of `expf` alone, at most 4 roundings. The check then adds the pack's bias to the router's own scores, and all eight experts must be the best eight, with a tie to the lower expert. That is exact too, so there is no tie to excuse. `router_scores_wrong` and `router_picks_wrong` must be 0.
+Both runs check the router by itself. The check repeats it on the host from the pack file and the exact BF16 rows the router received. The matrix product must give the same F32 numbers, because every step of it has one right result. So must the scores. The router takes the exponential in double precision and rounds it to F32, and an error of 4 double roundings changes the score of no finite logit. Double `exp` is documented at 1 rounding. A logit of -1,024 overflows the exponential and scores 0. All eight experts must be the best eight of the derived scores plus the pack's bias, with a tie to the lower expert. No tie is excused, however close. `router_scores_wrong` and `router_picks_wrong` must be 0.
 
-`picks_differ` and `groups_differ` compare the forced layer's choices with the reference's. Rounding in the mixer before the router can turn a near tie, so a different expert alone is no miss in a real run. Its effect is judged by the token bounds below. A sparse group may differ for at most 1 % of the tokens, and only where the reference's own margin is below 1e-4. `groups_with_clear_margin` counts the others and must be 0.
+`picks_differ` and `groups_differ` compare the forced layer's choices with the reference's. Rounding in the mixer before the router can turn a near tie, so a different expert alone is no miss in a real run. Its effect is judged by the token bounds below. A sparse group may differ for at most 1 % of the tokens, and only where the reference scored the exchanged groups alike, within 1e-4 of the last chosen one. `groups_with_clear_margin` counts the others and must be 0.
 
-In both runs the last eight tokens are repeated one at a time from the saved state, after everything the prompt chunk appended for them was cleared. They must leave the same bits as the prompt chunk and choose the same experts and groups. Each token of a forced layer and of the boundary must have cosine similarity at least 0.9999 and relative L2 error at most 0.015. The back half then checks the stream mean with its norm, the logits and the pick of the last eight tokens, from the reference's rows and from its own. Both must meet the same bounds.
+In both runs the last eight tokens are repeated one at a time from the saved state, after everything the prompt chunk appended for them was cleared. They must leave the same bits as the prompt chunk and choose the same experts and groups. Each token of a forced layer and of the boundary must have cosine similarity at least 0.9999 and relative L2 error at most 0.015. The back half then checks the stream mean with its norm, the logits and the pick of the last eight tokens, from the reference's rows and from its own. Both must meet the same bounds. One pick of the eight may differ, and only where the reference puts the two tokens closer than twice the allowed logit error. `near_ties` counts it.
 
 If only the boundary misses while every forced layer passes, the model may be amplifying a difference no kernel made. Repeat the reference command with `--nudge` and without `--input`: it starts from the input the first run recorded and refuses any file changed since. It records how far the reference itself moves when each input value moves by one BF16 step. The boundary then passes only when no token is off by more than twice that. This excuses the boundary, not the head.

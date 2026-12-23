@@ -12,6 +12,7 @@
 namespace ragon::advisor {
 
 constexpr size_t packed_window = 64ULL << 20;
+constexpr size_t packed_lanes = 4;  // pinned windows of an upload
 struct PackedTensor {
   std::filesystem::path shard;
   std::string type;

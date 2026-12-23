@@ -102,7 +102,7 @@ class PackedDevice final : public PackedDestination {
 
  private:
   PackedBuffer weights;
-  std::array<PackedBuffer, 4> staging;
+  std::array<PackedBuffer, packed_lanes> staging;
   std::array<PackedBuffer, 2> temporary;
 };
 }  // namespace ragon::advisor

@@ -9,6 +9,7 @@
 namespace ragon::advisor::packed {
 // One check's worst token. A short failing decode cannot disappear in a long prompt, because every token is judged.
 struct Parity {
+  static constexpr double kRelative = .015;
   double cosine = 1, relative = 0;
   int token = -1, failed = 0;
   void add(int at, const Parity& row) {
@@ -16,7 +17,7 @@ struct Parity {
     cosine = std::min(cosine, row.cosine);
     failed += !row.passes();
   }
-  bool passes() const { return cosine >= .9999 && relative <= .015; }
+  bool passes() const { return cosine >= .9999 && relative <= kRelative; }
 };
 inline float real(float f) { return f; }
 template <class T>
@@ -33,16 +34,47 @@ Parity parity(const T* got, const T* want, size_t n) {
   return {aa && bb ? ab / std::sqrt(aa * bb) : double(aa == bb), bb ? std::sqrt(dd / bb) : (dd ? INFINITY : 0)};
 }
 
-// Sparse groups that differ from the reference's. One may differ only where the reference's own margin is below 1e-4, and
-// for at most 1 % of the tokens. A differing expert has no such allowance: RouterCheck judges the step itself.
+// Sparse groups that differ from the reference's. A group may take another's place only where the reference scored the two
+// within 1e-4 of each other, relative to its cutoff, and for at most 1 % of the tokens. A differing expert has no such
+// allowance: RouterCheck judges the step itself.
 struct Choices {
   int differ = 0, clear = 0;
-  void add(bool same, float margin) {
-    differ += !same;
-    clear += !same && !(margin < 1e-4f);
+  // `own` holds the attended tokens of one query that saw `seen` tokens. `scores` are the reference's, one per group.
+  void add(const std::vector<int>& own, const std::vector<int>& want, int seen, const float* scores) {
+    const auto wide = [&](std::vector<int>& tokens, const std::vector<int>& groups) {
+      for (int g : groups)
+        for (int s = 0; s < kPool; ++s) tokens.push_back(g * kPool + s);
+      for (int s = seen / kPool * kPool; s < seen; ++s) tokens.push_back(s);
+    };
+    std::vector<int> groups, tokens;
+    wide(tokens, want);
+    if (own == tokens) return;
+    ++differ;
+    for (size_t i = 0; i < want.size() && i * kPool < own.size(); ++i) groups.push_back(own[i * kPool] / kPool);
+    tokens.clear();
+    wide(tokens, groups);
+    const bool sound = !groups.empty() && own == tokens &&
+                       std::is_sorted(groups.begin(), groups.end(), std::less_equal<>()) && groups.front() >= 0 && groups.back() < seen / kPool;
+    float dropped = -INFINITY, taken = INFINITY, cutoff = INFINITY;
+    for (int g : want) {
+      cutoff = std::min(cutoff, scores[g]);
+      if (!std::binary_search(groups.begin(), groups.end(), g)) dropped = std::max(dropped, scores[g]);
+    }
+    if (sound)
+      for (int g : groups)
+        if (!std::binary_search(want.begin(), want.end(), g)) taken = std::min(taken, scores[g]);
+    clear += !sound || !(dropped - taken < 1e-4f * std::fabs(cutoff));
   }
   bool passes(size_t tokens) const { return !clear && size_t(differ) * 100 <= tokens; }
 };
+
+// Whether rounding explains that `pick` came out as the most likely token: the reference has it closer to its best logit
+// than twice the mean error the logits are allowed. The measured error cannot say so, because it contains the fault.
+inline bool near_tie(const float* want, size_t n, int pick) {
+  double square = 0;
+  for (size_t i = 0; i < n; ++i) square += double(want[i]) * want[i];
+  return *std::max_element(want, want + n) - want[pick] < 2 * Parity::kRelative * std::sqrt(square / double(n));
+}
 
 template <class Launch, class Read, class Write, class Clear>
 struct Device {
@@ -153,7 +185,7 @@ class HalfProbe {
     std::vector<Bf> got_norm(width_);
     std::vector<float> got(vocabulary);
     Parity norm, all;
-    bool same = true;
+    int excused = 0, wrong = 0;
     for (int i = 0; i < count; ++i) {
       dev_.write(streams_, rows.data() + (first + i) * row_, row_ * sizeof(Bf));
       read_head(weights_, dev_.launch, streams_, normed, logits);
@@ -166,12 +198,15 @@ class HalfProbe {
       for (int v = 0; v < vocabulary; ++v) moved = std::max(moved, std::fabs(got[v] - row[v]));
       const auto pick = pick_of(got.data(), vocabulary), wanted = pick_of(row, vocabulary);
       const bool equal = pick.token == wanted.token;
-      same = same && (equal || wanted.gap < 2 * moved);
+      const bool tie = !equal && near_tie(row, vocabulary, pick.token);
+      excused += tie, wrong += !equal && !tie;
       journal_.note("pick token=", first + i, " got=", pick.token, " want=", wanted.token, " margin=", wanted.gap,
-                    " moved=", moved, equal ? "" : " DIFFERS");
+                    " moved=", moved, equal ? "" : tie ? " near tie" : " DIFFERS FAIL");
     }
-    const bool ok = same && !norm.failed && !all.failed;
-    journal_.note("head norm_l2=", norm.relative, " logits_l2=", all.relative, " cosine=", all.cosine, ok ? "" : " FAIL");
+    // Of the last eight tokens one may stand at a near tie.
+    const bool ok = !wrong && excused <= 1 && !norm.failed && !all.failed;
+    journal_.note("head norm_l2=", norm.relative, " logits_l2=", all.relative, " cosine=", all.cosine,
+                  " near_ties=", excused, ok ? "" : " FAIL");
     return ok;
   }
 
@@ -183,7 +218,7 @@ class HalfProbe {
   struct Checks {
     std::vector<Bf> query;
     std::vector<uint16_t> picks, groups;
-    std::vector<float> group_margin;
+    std::vector<float> group_scores;
     RouterCheck router;
     Parity projection;
     Choices choices;
@@ -197,7 +232,7 @@ class HalfProbe {
       if (!forced) return;
       if (layer.sparse()) {
         groups = p.ref_.template array<uint16_t>("groups_" + n + ".u16", rows * p.geometry_.budget);
-        group_margin = p.ref_.template array<float>("groups_margin_" + n + ".f32", rows);
+        group_scores = p.ref_.template array<float>("groups_scores_" + n + ".f32", rows * (rows / kPool));
       }
       if (routed)
         picks = p.ref_.template array<uint16_t>("picks_" + n + ".u16", rows * p.geometry_.chosen);
@@ -248,13 +283,10 @@ class HalfProbe {
           check(counts[m] >= 0 && counts[m] <= limit, "a query attends more tokens than its budget");
           const std::vector<int> own(tokens.begin() + size_t(m) * limit, tokens.begin() + size_t(m) * limit + counts[m]);
           if (!checks.groups.empty()) {
-            std::vector<int> want;
             const int seen = t + m + 1;
-            for (int g = 0; g < std::min(geometry_.budget, seen / kPool); ++g)
-              for (int s = 0; s < kPool; ++s)
-                want.push_back(checks.groups[size_t(t + m) * geometry_.budget + g] * kPool + s);
-            for (int s = seen / kPool * kPool; s < seen; ++s) want.push_back(s);
-            checks.choices.add(own == want, checks.group_margin[t + m]);
+            const auto first = checks.groups.begin() + size_t(t + m) * geometry_.budget;
+            checks.choices.add(own, {first, first + std::min(geometry_.budget, seen / kPool)}, seen,
+                               checks.group_scores.data() + size_t(t + m) * (tokens_ / kPool));
           }
           if (!chosen) continue;
           auto& all = chosen->at(t - from + m);
@@ -377,7 +409,7 @@ void projection_check(const PackedHalf& half, const PackedDestination& dst, Work
 
 // Everything a half check needs, in this order: the reference, the geometry, the coverage and the workspace, the work
 // record, and `admit` with the host memory the check will hold. Only then `run` allocates, loads and checks. `memory`
-// notes the block's memory and gives the final verdict on it.
+// records the block's memory reading (Journal::measured) and gives the final verdict on it.
 struct HalfRequest {
   fs::path pack, reference;
   std::string pin, digest, build;

@@ -23,7 +23,13 @@ $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
 $Work = (New-Item -ItemType Directory -Force $Work).FullName
 $Config = Join-Path $Work 'packed-check.toml'
-[IO.File]::WriteAllText($Config, "[features]`nadvisor_windows_pair = true`n")
+$Switch = "[features]`nadvisor_windows_pair = true`n"
+# A file of that name with other text is somebody else's: it is left as it is, and nothing starts.
+if (-not (Test-Path -LiteralPath $Config)) {
+  $File = [IO.File]::Open($Config, 'CreateNew')
+  try { $File.Write([Text.Encoding]::ASCII.GetBytes($Switch), 0, $Switch.Length) } finally { $File.Dispose() }
+}
+if ([IO.File]::ReadAllText($Config) -cne $Switch) { throw "$Config is not a file of this check" }
 $env:PATH = "$Build;$env:VCPKG_ROOT\installed\x64-windows\bin;$env:HIP_PATH\bin;$env:PATH"
 $Launch = @((Join-Path $Root 'scripts/advisor_pair_launch.py'), '--config', $Config, '--cuts', '24',
   '--engine', (Join-Path $Build 'ragon-advisor-packed.exe'), '--stage', "$Stage", '--manifest-sha256', $Pin)
@@ -38,7 +44,7 @@ if ($Inventory) {
 if ((Get-FileHash (Join-Path $Half 'manifest.json') -Algorithm SHA256).Hash.ToLowerInvariant() -ne $Pin) {
   throw 'unexpected pack'
 }
-# A run whose log is not complete is no evidence, whatever its checks say. An unwritable log stops it before the load.
+# The log is only ever added to. A run whose log is not complete is no evidence, whatever its checks say. An unwritable log stops it before the load.
 $Log = [IO.StreamWriter]::new((Join-Path $Work 'half.log'), $true)
 $Log.AutoFlush = $true
 $Lost = ''
