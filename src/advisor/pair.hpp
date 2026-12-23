@@ -232,7 +232,7 @@ class StageServer : private link::EpochOwner {
   static constexpr size_t kMaxSessions = 4;
   // The conversations stage 1 of a pair plans its memory for and admits, whoever opens them: two where it both drafts
   // and keeps a reuse store. The draft layer and the store then take the memory of the other two (1.3 GiB).
-  static constexpr size_t sessions_for(bool drafts, bool reuse) { (void)drafts, (void)reuse; return kMaxSessions; }
+  static constexpr size_t sessions_for(bool drafts, bool reuse) { return drafts && reuse ? 2 : kMaxSessions; }
   StageServer(StageModel& stage, link::Link& link, size_t max_sessions = kMaxSessions, PrefixReuse* reuse = nullptr,
               link::Link* downstream = nullptr);
   ~StageServer();

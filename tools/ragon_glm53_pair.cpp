@@ -99,7 +99,7 @@ void print_usage(std::FILE* to) {
                "         (stage 1 too: [--reuse-mb N] [--weights bf16|w8], the same on both)\n"
                "         [--stage-cuts N[,N...] [--preflight-only]]\n"
                "       both stages: [--draft K] (speculation: K drafted tokens a step from the draft layer; 0 = off;\n"
-               "         not with --reuse-mb or --stage-cuts)\n"
+               "         not with --stage-cuts). With --reuse-mb too, stage 1 holds two conversations at a time instead of four\n"
                "       ragon-glm53-pair --check-render --prompts FILE --tokenizer FILE [--efforts low,high]\n"
                "--weights: how both stages hold the checkpoint's BF16 matrices, bf16 as stored or w8 at 8 bits a weight;\n"
                "  default %s. w8 pays off for long answers after short prompts and takes 2.6 to 3 GiB less memory a box,\n"
@@ -457,6 +457,7 @@ int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, int 
       o["steps"] = r.steps;
       o["drafted"] = r.drafted;
       o["accepted"] = r.accepted;
+      o["proposed"] = r.proposed;
     }
     std::fprintf(out, "%s\n", o.dump().c_str());
     std::fflush(out);
@@ -501,13 +502,6 @@ int main(int argc, char** argv) {
     return 64;
   }
   try {
-    // Speculation does not resume a reused prefix (the store keeps no draft-layer cache): either option, not both,
-    // refused on either stage before anything loads.
-    if (a.count("--draft") && std::stoi(a.at("--draft")) > 0 && reuse_bytes(a) > 0) {
-      std::fprintf(stderr, "ragon-glm53-pair: --draft with --reuse-mb is refused: speculation does not resume a "
-                           "reused prefix\n");
-      return 64;
-    }
     if (a.count("--check-render")) return check_render(a);
     if (!a.count("--ckpt") || !a.count("--stage") || !a.count("--layers")) usage();
     int first = 0, last = 0;
@@ -516,7 +510,7 @@ int main(int argc, char** argv) {
     if ((stage == 0) != (first == 0)) throw std::invalid_argument("stage 0 starts at layer 0, stage 1 after it");
     if (a.count("--stage-cuts")) {
       const auto cuts = stage_cuts(a.at("--stage-cuts"));
-      // A split's admission is confirmed by a RESUME OPEN, which speculation cannot use.
+      // A split confirms its admission before it computes, and the driver confirms none with drafts.
       if (a.count("--draft") && std::stoi(a.at("--draft")) > 0)
         throw std::invalid_argument("--draft with --stage-cuts is refused: a split does not speculate");
       const auto enabled = [](const char* name) {
@@ -564,9 +558,11 @@ int main(int argc, char** argv) {
     }
     const int max_context = a.count("--max-context") ? std::stoi(a.at("--max-context")) : 65536;
     // The shared split budgets one full-context conversation on every box. The original
-    // pair keeps its receiving stage's four-slot plan. Admission uses this same count.
-    const int sessions = stage == 0 || a.count("--stage-cuts") ? 1 : int(StageServer::kMaxSessions);
+    // pair plans its receiving stage for sessions_for() of them. Admission uses this same count.
     const int draft = a.count("--draft") ? std::stoi(a.at("--draft")) : 0;
+    const int sessions = stage == 0 || a.count("--stage-cuts")
+                             ? 1
+                             : int(StageServer::sessions_for(draft > 0, reuse_bytes(a) > 0));
     const ragon::Glm53WeightFormat weights = weight_format(a);
     size_t planned = Glm53StageModel::plan_bytes(a.at("--ckpt"), first, last, max_chunk, max_context, sessions, weights,
                                                  stage, checkpoint.shards, draft);
