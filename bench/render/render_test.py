@@ -12,7 +12,9 @@ Bodies with a Responses `custom` tool (Code Mode's `exec`) differ by that tool, 
 custom tools and SGLang drops them. Dump the bodies with `replay.py --custom-tools drop` (what SGLang
 prefilled) or `--custom-tools function` (what `ragon` sends SGLang since 2026-11-02) for the reference; on
 M0's main set all three forms are token-identical, 144/144 (2026-11-02), the custom form against the
-function form's reference included. Recorded
+function form's reference included. Bodies
+with a developer message after the first user message differ too, by design: SGLang moves it into the leading
+system message, ragon-serve leaves it in its place as a <system-reminder>. Recorded
 sessions are private: B and R stay on the machine that holds them, so the test skips (exit 0) when
 they are absent.
 """

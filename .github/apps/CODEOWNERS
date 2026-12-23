@@ -1,4 +1,5 @@
 /tests/server/tiny_chat.py       @dreamference/engine
+/tests/server/tiny_chat_fields.py @dreamference/engine
 /tests/server/tiny_checkpoint.py @dreamference/engine
 /tests/server/tiny_server.py @dreamference/engine
 /tests/server/tiny_structured.py @dreamference/engine
@@ -97,3 +98,20 @@
 /tests/advisor_admission_tests.cpp @dreamference/engine
 /tests/glm53_admission_tests.cu @dreamference/engine
 /tests/glm53_draft_check.cu @dreamference/engine
+/src/backend/metal/flash_next.hpp             @dreamference/engine
+/src/backend/metal/flash_next.mm              @dreamference/engine
+/src/backend/metal/ngram_rows.hpp             @dreamference/engine
+/tests/flash_next/                            @dreamference/engine
+/tests/flash_next_ref.hpp                     @dreamference/engine
+/tests/flash_next_tests.cpp                   @dreamference/engine
+/tests/metal_flash_next_tests.mm              @dreamference/engine
+/tests/tools/flash_next/                      @dreamference/engine
+/cmake/chunk_end_tests.cmake @dreamference/engine
+/cmake/cut_prefill.cmake @dreamference/engine
+/src/serve/cache_break.hpp @dreamference/engine
+/tests/cache_break_tests.cpp @dreamference/engine
+/tests/chunk_end_tests.cpp @dreamference/engine
+/tests/server/test_cache_break.py @dreamference/engine
+/tests/server_log_selftest.py @dreamference/engine
+/src/serve/json_stream.hpp @dreamference/engine
+/src/serve/thinking_budget.hpp @dreamference/engine

@@ -171,13 +171,14 @@ if(RAGON_BACKEND STREQUAL "hip")
     endforeach()
     add_executable(ragon-prefix-kv-tests tests/prefix_kv_tests.cpp)
     target_link_libraries(ragon-prefix-kv-tests PRIVATE ragon_core)
-    foreach(t draft_guard pairing session_slots floor drafter_routes checkpoint_plan)
+    foreach(t draft_guard pairing session_slots floor drafter_routes checkpoint_plan cache_break)
       string(REPLACE "_" "-" exe "ragon-${t}-tests")
       add_executable(${exe} tests/${t}_tests.cpp)
       target_include_directories(${exe} PRIVATE src)
       target_link_libraries(${exe} PRIVATE nlohmann_json::nlohmann_json)
       add_test(NAME ${t} COMMAND ${exe})
     endforeach()
+    include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/chunk_end_tests.cmake)
     foreach(t api vision_input admission)
       string(REPLACE "_" "-" exe "ragon-${t}-tests")
       add_executable(${exe} tests/${t}_tests.cpp)
@@ -264,6 +265,11 @@ add_executable(ragon-drafter-routes-tests tests/drafter_routes_tests.cpp)  # hos
 target_include_directories(ragon-drafter-routes-tests PRIVATE src)
 target_link_libraries(ragon-drafter-routes-tests PRIVATE nlohmann_json::nlohmann_json)
 add_test(NAME drafter_routes COMMAND ragon-drafter-routes-tests)
+add_executable(ragon-cache-break-tests tests/cache_break_tests.cpp)  # host only: the log line of a lost prompt cache
+target_include_directories(ragon-cache-break-tests PRIVATE src)
+target_link_libraries(ragon-cache-break-tests PRIVATE nlohmann_json::nlohmann_json)
+add_test(NAME cache_break COMMAND ragon-cache-break-tests)
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/chunk_end_tests.cmake)
 add_executable(ragon-glm53-config-tests tests/glm53_config_tests.cpp src/core/glm53_config.cpp)  # host only: GLM-5.3-Flash shape and stage split
 target_include_directories(ragon-glm53-config-tests PRIVATE src)
 target_link_libraries(ragon-glm53-config-tests PRIVATE nlohmann_json::nlohmann_json)
@@ -275,6 +281,12 @@ target_link_libraries(ragon-mac-stage-tests PRIVATE nlohmann_json::nlohmann_json
 add_test(NAME mac_stage COMMAND ragon-mac-stage-tests)
 # RAGON_SANITIZE: the stack-use-after-return check takes over 60 s on the 40 MB of headers this test parses, 19 s without.
 set_tests_properties(mac_stage PROPERTIES ENVIRONMENT ASAN_OPTIONS=detect_stack_use_after_return=0)
+# host only: the CPU reference of the chain's DeltaNet block and its lookups against the published model code's values;
+# with the checkpoint's directory as a second argument also on layer 0's own weights
+add_executable(ragon-flash-next-tests tests/flash_next_tests.cpp)
+target_include_directories(ragon-flash-next-tests PRIVATE src tests)
+target_link_libraries(ragon-flash-next-tests PRIVATE nlohmann_json::nlohmann_json Threads::Threads)
+add_test(NAME flash_next COMMAND ragon-flash-next-tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/flash_next)
 if(NOT WIN32)  # host only: the same stage's loader, with the device's buffers replaced (POSIX mappings)
   add_executable(ragon-mac-stage-load-tests tests/mac_stage_load_tests.cpp src/advisor/mac_stage.cpp
                  src/advisor/mac_stage_load.cpp src/backend/metal/stage_ranges.cpp)
@@ -322,6 +334,8 @@ add_test(NAME glm53_audit_dsa COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOUR
 add_test(NAME glm53_ref_compare COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/glm53_ref/compare_test.py)
 add_test(NAME glm53_ref_f5 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/glm53_ref/f5_test.py)
 add_test(NAME glm53_ref_draft COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53/ref_draft.py)
+# host only: tests/server/test_cache_break.py against a stand-in server with a right log and with wrong ones (needs pytest)
+add_test(NAME server_log_selftest COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/server_log_selftest.py)
 # host only: the serving gate's pass rule and ballast sizing (bench/gate, docs/serving-gate.md)
 add_test(NAME serving_gate COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/bench/gate/gate_test.py)
 
@@ -592,7 +606,7 @@ if(TARGET ragon-serve)
   # Each file starts the built server on a generated checkpoint. None is gated on a build option: a server built
   # without RAGON_GRAMMAR fails tiny_structured. One at a time: they share the GPU, and tiny_memory_gate moves the
   # host's available memory.
-  foreach(t tiny_chat tiny_structured tiny_context_limit tiny_sessions tiny_memory_gate)
+  foreach(t tiny_chat tiny_chat_fields tiny_structured tiny_context_limit tiny_sessions tiny_memory_gate)
     add_test(NAME ${t} COMMAND ${CMAKE_COMMAND} -E env RAGON_SERVE_BIN=$<TARGET_FILE:ragon-serve>
              ${Python3_EXECUTABLE} -m pytest -q ${CMAKE_CURRENT_SOURCE_DIR}/tests/server/${t}.py)
     set_tests_properties(${t} PROPERTIES LABELS validate TIMEOUT 120 RUN_SERIAL TRUE)
