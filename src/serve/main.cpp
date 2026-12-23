@@ -363,7 +363,6 @@ struct ServerContext {
   // The token ids that end the thinking span: `</think>`, then the blank line the template puts after it
   // ("\n\n" as one token, or "\n" twice). -1 when the tokenizer has no such single token.
   int think_end = -1, newline = -1, blank_line = -1;
-  int call_open = -1, call_close = -1;  // `<tool_call>` and `</tool_call>` (StrayThinkEnd)
   // Structured output (stages 2-4; on in a build with RAGON_GRAMMAR unless RAGON_STRUCTURED=0): every route constrains
   // what the request asks for with a grammar (serve/structured.hpp). Off: those fields are not enforced and no path
   // changes.
@@ -1741,7 +1740,7 @@ class Scheduler {
     r.stops.emplace(j.req.stop);
     if (j.req.repetition.on()) r.repeat.emplace(j.req.repetition);
     r.in_think = j.req.reasoning;  // the prompt ends inside <think>
-    if (j.req.thinking_off && !j.req.ignore_eos) r.stray.emplace(ctx_.think_end, ctx_.call_open, ctx_.call_close);
+    if (j.req.thinking_off && !j.req.ignore_eos) r.stray.emplace(ctx_.think_end, j.req.tools);
     r.logits = eng.logits();
     // Structured output: the request's matcher from here to its end, armed after `</think>` when it thinks.
     // The stop ban (ignore_eos) and the thinking budget hold from the first token, thinking included.
@@ -1776,13 +1775,13 @@ class Scheduler {
         return true;
       }
       ++r.produced;
-      if (tag == StrayThinkEnd::Is::Dropped) {
-        if (r.produced >= r.limit) return true;
-        continue;
-      }
       if (job.req.logprobs) {
         const float* row = r.rows.empty() ? r.logits.data() : r.rows.data() + j * vocab;
         job.sink.logprobs(top_logprobs(std::span<const float>(row, vocab), t, job.req.top_logprobs));
+      }
+      if (tag == StrayThinkEnd::Is::Dropped) {
+        if (r.produced >= r.limit) return true;
+        continue;
       }
       if (r.in_think) {
         ++r.reasoning;
@@ -3213,8 +3212,6 @@ int main(int argc, char** argv) try {
     std::cerr << "repetition stop: blocks of " << ctx.repetition.min_pattern_size << "-" << ctx.repetition.max_pattern_size
               << " tokens repeated " << ctx.repetition.min_count << " times, runs of " << ctx.repetition.max_run << "\n";
   ctx.think_end = tok.token_id("</think>");
-  ctx.call_open = tok.token_id("<tool_call>");
-  ctx.call_close = tok.token_id("</tool_call>");
   // Structured output is on by default in a build with RAGON_GRAMMAR (stage 4); RAGON_STRUCTURED=0 turns it off.
   if (const char* e = std::getenv("RAGON_STRUCTURED"); !(e && std::string(e) == "0")) {
 #ifdef RAGON_HAS_GRAMMAR

@@ -537,12 +537,19 @@ OutputParser::Delta OutputParser::push(const std::string& text) {
 
 OutputParser::Delta OutputParser::finish() { return drain(true); }
 
-void FenceTracker::feed(const std::string& text) {
+void Markdown::feed(const std::string& text) {
   for (char c : text) {
     if (c == '\n') {
       end_line();
       continue;
     }
+    if (c == '`' && !escaped_) {
+      ++ticks_;
+    } else {
+      end_ticks();
+      escaped_ = c == '\\' && !escaped_ && span_ == 0;
+    }
+    if (!std::isspace(static_cast<unsigned char>(c))) blank_ = false;
     if (indent_ && (c == ' ' || c == '\t')) continue;
     if (indent_) {
       indent_ = false;
@@ -564,7 +571,15 @@ void FenceTracker::feed(const std::string& text) {
   }
 }
 
-void FenceTracker::end_line() {
+void Markdown::end_ticks() {
+  if (ticks_ > 0 && span_ == 0) span_ = ticks_;
+  else if (ticks_ == span_) span_ = 0;
+  ticks_ = 0;
+}
+
+void Markdown::end_line() {
+  end_ticks();
+  const bool fenced = open_;
   if (run_len_ >= 3) {
     if (!open_) {  // an opening fence may carry an info string ("```xml")
       open_ = true;
@@ -578,43 +593,43 @@ void FenceTracker::end_line() {
   run_char_ = 0;
   run_len_ = 0;
   in_run_ = tail_ = false;
+  if (blank_ || fenced || open_) span_ = 0;
+  blank_ = true;
+  escaped_ = false;
+}
+
+void Markdown::call() {
+  blank_ = true;
+  span_ = ticks_ = 0;
+  escaped_ = false;
 }
 
 StrayThinkEnd::Is StrayThinkEnd::token(int id) {
-  if (id < 0) return Is::Text;
-  after_call_ = id == call_close_;
-  if (id == call_open_) in_call_ = true;
-  if (after_call_) in_call_ = false;
-  if (id != think_end_ || in_call_ || code_ || fence_.open() || !line_empty_) return Is::Text;
+  if (id < 0 || id != think_end_ || !parser_.opens_line()) return Is::Text;
   if (visible_ || dropped_) return Is::End;
   dropped_ = true;
   return Is::Dropped;
 }
 
 std::string StrayThinkEnd::text(std::string text) {
-  if (dropped_ && !visible_) text.erase(0, text.find_first_not_of('\n'));
-  if (in_call_ || after_call_) {  // a call's own text is no markdown, and its end is the end of a line
-    visible_ = line_empty_ = true;
-    return text;
+  if (!visible_) {
+    if (dropped_) text.erase(0, text.find_first_not_of('\n'));
+    visible_ = !strip(text).empty();
   }
-  for (const char c : text) {
-    const bool fenced = fence_.open();
-    fence_.feed(std::string(1, c));
-    if (c == '\n') {
-      if (line_empty_ || fenced || fence_.open()) code_ = false;
-      line_empty_ = true;
-    } else {
-      if (c == '`' && last_ != '`') code_ = !code_;
-      if (!std::isspace(static_cast<unsigned char>(c))) line_empty_ = false, visible_ = true;
-    }
-    last_ = c;
-  }
+  parser_.push(text);
   return text;
+}
+
+bool OutputParser::opens_line() const {
+  if (in_call_) return false;
+  Markdown next = markdown_;
+  next.feed(buf_);  // held back: the start of a marker, or one that no call follows yet
+  return next.opens_line();
 }
 
 void OutputParser::emit_content(Delta& d, const std::string& text) {
   d.content += text;
-  fence_.feed(text);
+  markdown_.feed(text);
 }
 
 // Which parsed blocks go out as calls. A call to a function the request offered, and, as SGLang's qwen3_coder
@@ -643,6 +658,7 @@ bool OutputParser::offered(const std::string& function) const {
 
 OutputParser::Delta OutputParser::drain(bool final) {
   Delta d;
+  in_call_ = false;
   while (!buf_.empty()) {
     if (in_reasoning_) {
       size_t end = buf_.find(kThinkEnd);
@@ -687,7 +703,7 @@ OutputParser::Delta OutputParser::drain(bool final) {
       };
       const bool call_follows = opens(kFunctionOpen) || opens(kParameterOpen);
       const bool may_follow = !call_follows && (may_open(kFunctionOpen) || may_open(kParameterOpen));
-      if (fence_.open() || (!call_follows && !(may_follow && !final))) {
+      if (markdown_.in_fence() || (!call_follows && !(may_follow && !final))) {
         emit_content(d, kCallOpen);
         buf_.erase(0, kCallOpen.size());
         continue;
@@ -701,6 +717,7 @@ OutputParser::Delta OutputParser::drain(bool final) {
         close = buf_.find(kCallClose, close + 1);
       }
       if (close == std::string::npos) {
+        in_call_ = !final;
         if (stream_calls_ && !final) stream_call(d, std::string_view(buf_).substr(kCallOpen.size()), false);
         if (final) {
           // The answer ended inside the call. One whose `</function>` came before the end is a call the model
@@ -724,7 +741,7 @@ OutputParser::Delta OutputParser::drain(bool final) {
       else emit_content(d, kCallOpen + block + kCallClose);  // the template's placeholder, or no call at all
       continue;
     }
-    d.content += buf_;
+    emit_content(d, buf_);
     buf_.clear();
   }
   if (!d.tool_calls.empty() || !d.call_pieces.empty()) {
@@ -736,6 +753,7 @@ OutputParser::Delta OutputParser::drain(bool final) {
 
 // A whole call, sent as one or, streamed, as what its pieces have not said yet.
 void OutputParser::finish_call(Delta& d, const std::string& block, const ToolCall& call) {
+  markdown_.call();
   if (!stream_calls_) {
     d.tool_calls.push_back(call);
     return;
