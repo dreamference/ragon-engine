@@ -20,7 +20,8 @@ class Checkpoint;
 class Uploader;
 struct TensorView;
 using W8 = kernels::glm53::W8;
-// A BF16 matrix of the checkpoint as the stage holds it; every matrix of a stage has the same alternative.
+// A BF16 matrix of the checkpoint as the stage holds it; every matrix of a stage's layers, its embedding and its head
+// have the same alternative.
 using Glm53Matrix = std::variant<const gpu::bf16*, W8>;
 
 // NVFP4 SwiGLU MLPs of one width in the expert store's order (kernels/glm53/moe.cuh, retile_expert_nvfp4: the
@@ -81,8 +82,19 @@ struct Glm53Layer {
   Glm53Experts moe;      // mlp == kMoe
 };
 
+// The draft layer (checkpoint layer 45, tests/glm53/ref_draft.py): x = eh_proj([enorm(embed(next token)),
+// hnorm(hidden)]), plain residuals around a DSA attention and a MoE (`layer`: no hyper-connections), then
+// shared_head.norm; the logits are the target's lm_head. The checkpoint keeps it BF16; its 288 experts are quantized
+// to NVFP4 at load (14.5 GB -> 4.08 GB, so the last stage fits one box) with layer 44's input scales: drafts are only
+// proposals the target checks, so their rounding moves the acceptance rate, never the output. `layer`'s matrices are held
+// in the stage's form like every layer's; `embed` (its rows are copied) and `eh_proj` stay BF16 in both forms.
+struct Glm53Draft {
+  Glm53Layer layer;
+  const gpu::bf16 *embed = nullptr, *eh_proj = nullptr, *enorm = nullptr, *hnorm = nullptr, *head_norm = nullptr;
+};
+
 // What loading a stage takes on the device, before it loads: `held`, the slices of its weights, exact (the load
-// takes them as one block); `transient`, the uploader's pinned staging ring and the expert repack's two scratch
+// takes them as one block); `transient`, the uploader's pinned staging ring and the expert repack's three scratch
 // slots, held during the load only.
 struct Glm53LoadPlan {
   size_t held = 0, transient = 0;
@@ -96,6 +108,9 @@ class Glm53Weights {
   Glm53Weights(const std::string& dir, const Glm53Config& cfg, const Glm53Stage& stage, Glm53WeightFormat format,
                const std::vector<std::string>& local_shards = {});
   ~Glm53Weights();
+  // Only the layers' kinds, no tensor and no device memory: what the model's scratch and session sizing read
+  // (tests without a checkpoint).
+  static Glm53Weights shape_only(const Glm53Config& cfg, const Glm53Stage& stage);
   // The plan of the same load from the checkpoint's headers (no device memory is touched).
   static Glm53LoadPlan plan(const std::string& dir, const Glm53Config& cfg, const Glm53Stage& stage,
                             Glm53WeightFormat format, const std::vector<std::string>& local_shards = {});
@@ -108,6 +123,7 @@ class Glm53Weights {
   const Glm53Matrix& embed() const { return embed_; }      // [vocab][4096] (stage 0)
   const gpu::bf16* norm() const { return norm_; }          // [4096] (last stage)
   const Glm53Matrix& lm_head() const { return lm_head_; }  // [vocab][4096] (last stage)
+  const Glm53Draft* draft() const { return stage_.draft ? &draft_ : nullptr; }  // stage.draft
   size_t device_bytes() const { return bytes_; }           // the bytes stored (8-bit matrices at their packed size)
   size_t held_bytes() const { return held_; }              // the device blocks that hold them
 
@@ -116,6 +132,7 @@ class Glm53Weights {
   Glm53Stage stage_;
   Glm53WeightFormat format_;
   std::vector<Glm53Layer> layers_;
+  Glm53Draft draft_;
   Glm53Matrix embed_, lm_head_;
   const gpu::bf16* norm_ = nullptr;
   size_t bytes_ = 0, held_ = 0;
@@ -129,12 +146,13 @@ class Glm53Weights {
   std::unique_ptr<Uploader> up_;
   bool planning_ = false;  // walk() counts plan_ only: no uploader, no device memory
   Glm53LoadPlan plan_;     // while loading, plan_.held counts the slices taken (checked against the plan)
-  size_t scratch_[2] = {0, 0};
+  size_t scratch_[3] = {0, 0, 0};  // the repack's scratch slots (Uploader::scratch)
 
   // The empty object the other two fill: once it exists a throw of theirs runs the destructor, which frees the blocks.
   Glm53Weights(const Glm53Config& cfg, const Glm53Stage& stage, Glm53WeightFormat format);
   Glm53Weights(const Checkpoint& ck, const Glm53Config& cfg, const Glm53Stage& stage,
                Glm53WeightFormat format);  // planning
+  Glm53Weights(const Glm53Config& cfg, const Glm53Stage& stage);  // shape_only
   void walk(const Checkpoint& ck);
   void* take(size_t bytes);  // a slice for the load (nullptr while planning)
 
@@ -154,6 +172,11 @@ class Glm53Weights {
   float scalar(const Checkpoint& ck, const std::string& name) const;
   // The MLPs at `prefixes` (each holding gate_proj, up_proj, down_proj) into one set of width `width`.
   Glm53ExpertSet expert_set(const Checkpoint& ck, const std::vector<std::string>& prefixes, int width);
+  // The same from BF16 projections, quantized here (weight_scale_2 = amax / (6 * 448) per projection) with the given
+  // activation scales.
+  Glm53ExpertSet expert_set_bf16(const Checkpoint& ck, const std::vector<std::string>& prefixes, int width, float a13,
+                                 float a2);
+  Glm53Layer layer(const Checkpoint& ck, int i);  // target layer i, or the draft layer (i == cfg.layers)
 };
 
 }  // namespace ragon
