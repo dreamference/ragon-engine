@@ -20,6 +20,7 @@ static int poll_one(sock_t s, int timeout_ms) {
   return WSAPoll(&p, 1, timeout_ms);
 }
 static const int kSendFlags = 0;
+static const int kShutBoth = SD_BOTH;
 #else
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -29,6 +30,7 @@ static const int kSendFlags = 0;
 #include <sys/socket.h>
 #include <unistd.h>
 using sock_t = int;
+static const int kShutBoth = SHUT_RDWR;
 static const sock_t kNoSocket = -1;
 static void close_socket(sock_t s) { ::close(s); }
 static int poll_one(sock_t s, int timeout_ms) {
@@ -49,6 +51,7 @@ static const int kSendFlags = 0;  // SIGPIPE is ignored (HTTPServer's constructo
 #include <csignal>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <thread>
 
@@ -212,16 +215,62 @@ class Connection {
   // Whether the peer has closed (or the socket failed): readable with nothing to read. Bytes already sent (a next
   // request) are left in place.
   bool peer_closed() {
+    if (shut_) return true;
     if (poll_one(s_, 0) <= 0) return false;
     char c;
     const auto n = ::recv(s_, &c, 1, MSG_PEEK);
     return n <= 0;
   }
 
+  // Closes both directions, from another thread: a send or read that waits for the client ends too.
+  void shut() {
+    shut_ = true;
+    ::shutdown(s_, kShutBoth);
+  }
+
   std::string in_;  // bytes read and not yet consumed
 
  private:
   sock_t s_;
+  std::atomic<bool> shut_{false};
+};
+
+// A server's connections and how many responses are open on them. Its connection threads hold it too: one that waits
+// for its client's next request may outlive the server.
+class Connections {
+ public:
+  void add(Connection* c) {
+    std::lock_guard<std::mutex> l(mu_);
+    all_.push_back(c);
+    if (stopped_) c->shut();
+  }
+  void remove(Connection* c) {
+    std::lock_guard<std::mutex> l(mu_);
+    all_.erase(std::find(all_.begin(), all_.end(), c));
+  }
+  // Around a request's handler. False once the server stops: what a handler uses may be gone.
+  bool open_response() {
+    std::lock_guard<std::mutex> l(mu_);
+    if (!stopped_) ++open_;
+    return !stopped_;
+  }
+  void close_response() {
+    std::lock_guard<std::mutex> l(mu_);
+    if (--open_ == 0) none_open_.notify_all();
+  }
+  void stop() {
+    std::unique_lock<std::mutex> l(mu_);
+    stopped_ = true;
+    for (Connection* c : all_) c->shut();
+    none_open_.wait_for(l, kStopLimit, [&] { return open_ == 0; });
+  }
+
+ private:
+  std::mutex mu_;
+  std::condition_variable none_open_;
+  std::vector<Connection*> all_;
+  int open_ = 0;
+  bool stopped_ = false;
 };
 
 bool ResponseHandler::send_raw(const std::string& bytes) {
@@ -367,8 +416,9 @@ ReadResult read_request(Connection& c, HTTPMessage& msg, std::string& body, bool
   }
 }
 
-void serve_connection(sock_t s, RequestHandlerFactory* factory, int idle_ms) {
+void serve_connection(sock_t s, std::shared_ptr<Connections> connections, RequestHandlerFactory* factory, int idle_ms) {
   Connection c(s);
+  connections->add(&c);
   folly::EventBase* evb = folly::acquire_evb();
   folly::t_evb = evb;
   for (;;) {
@@ -384,8 +434,12 @@ void serve_connection(sock_t s, RequestHandlerFactory* factory, int idle_ms) {
     if (rr != ReadResult::kRequest) break;
     ResponseHandler resp(&c, msg.http10_);
     if (!keep_alive) resp.set_close(true);
+    if (!connections->open_response()) break;
     RequestHandler* h = factory->onRequest(nullptr, &msg);
-    if (!h) break;
+    if (!h) {
+      connections->close_response();
+      break;
+    }
     h->setResponseHandler(&resp);
     h->onRequest(std::make_unique<HTTPMessage>(msg));
     if (!body.empty()) h->onBody(std::make_unique<folly::IOBuf>(std::move(body)));
@@ -407,8 +461,10 @@ void serve_connection(sock_t s, RequestHandlerFactory* factory, int idle_ms) {
       }
       evb->run_one(std::chrono::milliseconds(kDisconnectCheckMs));
     }
+    connections->close_response();
     if (!ok || resp.wants_close()) break;
   }
+  connections->remove(&c);
   folly::t_evb = nullptr;
   folly::release_evb(evb);
 }
@@ -471,6 +527,7 @@ void HTTPServer::start() {
   if (!factory) throw std::runtime_error("no handler factory");
   for (auto& f : options_.handlerFactories) f->onServerStart(nullptr);
   const int idle_ms = static_cast<int>(std::max<long long>(1000, options_.idleTimeout.count()));
+  const auto connections = std::make_shared<Connections>();
   while (!stop_.load() && !g_signalled.load()) {
     for (intptr_t l : listeners_) {
       const sock_t ls = static_cast<sock_t>(l);
@@ -479,9 +536,10 @@ void HTTPServer::start() {
       if (s == kNoSocket) continue;
       int one = 1;
       setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof one);
-      std::thread(serve_connection, s, factory, idle_ms).detach();
+      std::thread(serve_connection, s, connections, factory, idle_ms).detach();
     }
   }
+  connections->stop();
   for (auto& f : options_.handlerFactories) f->onServerStop();
 }
 

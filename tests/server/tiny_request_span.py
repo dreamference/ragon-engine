@@ -212,6 +212,22 @@ def test_a_client_that_leaves_cancels(tmp_path, writer):
         assert ends(writer.spans(3))[2] == ("ok", None)
 
 
+def test_a_stop_ends_every_open_request_once(tmp_path, writer):
+    write_target(tmp_path, 32768)
+    body = {"prompt": prompt(cycle(1), 640, 1), "max_tokens": 30000, "temperature": 0, "stream": True,
+            "repetition_detection": False}
+    with running_server(tmp_path, "--sessions", "1", "--batch", "1", "--max-context", "32768", "--prefix-kv-mb", "0",
+                        "--telemetry", writer.path) as server:
+        with server.open_stream("/v1/completions", body) as running:
+            assert running.readline().startswith(b"data: ")
+            with server.open_stream("/v1/completions", body):  # in the queue; both clients stay connected
+                time.sleep(0.3)
+                assert not writer.frames()
+                server.proc.terminate()
+                assert server.proc.wait(timeout=5) == 0
+                assert ends(writer.spans(2)) == [("cancelled", None)] * 2
+
+
 def test_an_error_in_the_stream(tmp_path, writer):
     # Two requests that each grow to 31 pages in a pool of 32: both wait, and the one admitted last is stopped.
     write_target(tmp_path, 2048)

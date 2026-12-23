@@ -5,17 +5,20 @@
 //   header and no name can be in one (tests/request_span_tests.cpp sends sentinels through and looks for them).
 // - The engine has no exporter: ENDPOINT is a Unix socket (a named pipe on Windows) of this machine. What becomes of
 //   the records is the writer's business.
-// - Nothing here waits for the writer on a request's thread: a record that finds the queue full, or no writer, is
-//   dropped, and the writer is told how many were.
+// - Nothing here waits on a request's thread, for the writer or for a lock: a record that finds the queue full or in
+//   use, or no writer, is dropped, and the writer is told how many were.
+// - No failure leaves this code: a request whose span cannot be opened or recorded is answered all the same.
 // - Without --telemetry no span is opened and no thread or socket exists.
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 
 namespace ragon::serve {
 
@@ -30,44 +33,55 @@ struct TraceParent {
 std::optional<TraceParent> parse_traceparent(const std::string& header);
 
 // Takes one record: a JSON object of telemetry schema version 1.
-using SpanRecords = std::function<void(const std::string& record)>;
+using SpanRecords = std::function<void(std::string_view record)>;
 
-// One request's span. Not locked: one thread's only (the HTTP handler's).
+// Whether `endpoint` names a pipe of this machine: \\.\pipe\ and one name of letters, digits, '.', '-' and '_' that
+// starts with a letter or digit. Windows opens files, devices and other machines' pipes through the same call and
+// resolves '/', '\' and ".." in such a path, so everything else is refused. The same on every system.
+bool local_pipe_name(std::string_view endpoint);
+
+// One request's span. The handler's thread opens, admits and closes it; failed() and output_tokens() may come from the
+// engine's thread, before it hands over the last write of the response.
 class RequestSpan {
  public:
-  // `parent`: the caller's trace to continue; without one the span is the root of a new trace.
+  // `parent`: the caller's trace to continue; without one the span is the root of a new trace. Throws when it can draw
+  // no random ID; nothing after it throws or allocates.
   RequestSpan(SpanRecords records, const std::optional<TraceParent>& parent);
 
   // The request went to the scheduler. One that is over without it was refused.
-  void admitted() { admitted_ = true; }
+  void admitted() noexcept { admitted_ = true; }
   // The request failed with this error code of the API; the first failure is the span's.
-  void failed(const std::string& code);
-  // The answer's length, from the usage the client is sent.
-  void output_tokens(int n) { tokens_ = n; }
-  // The response is over: `delivered` once its last byte was handed to the connection, false when the client left
-  // first. Writes the record; every later call does nothing.
-  void close(bool delivered);
+  void failed(std::string_view code) noexcept;
+  // The answer's length, from the usage the client is sent; recorded only if the whole answer is delivered.
+  void output_tokens(int n) noexcept { tokens_ = n; }
+  // The response is over: `delivered` once its last byte was handed to the connection, false when the client left or
+  // the server stopped first. Writes the record; every later call does nothing.
+  void close(bool delivered) noexcept;
+
+  struct Failure;
 
  private:
   SpanRecords records_;
-  std::string trace_id_, span_id_, parent_id_;
+  char trace_id_[33] = {}, span_id_[17] = {}, parent_id_[17] = {};  // hex digits; no parent: empty
   std::chrono::system_clock::time_point started_ = std::chrono::system_clock::now();
   std::chrono::steady_clock::time_point clock_ = std::chrono::steady_clock::now();
-  const char* outcome_ = nullptr;  // of the first failure
-  const char* error_kind_ = nullptr;
-  std::optional<int> tokens_;
+  std::atomic<const Failure*> failure_{nullptr};  // the first
+  std::atomic<int> tokens_{-1};                   // -1: not known
   bool admitted_ = false, closed_ = false;
 };
 
 // Sends records to the writer's endpoint from its own thread, each as a 4-byte big-endian length and the JSON. The
-// queue holds 256 records or 64 KiB. Destroying it waits up to a second for what is queued.
+// queue holds 256 records or 64 KiB.
 class SpanSender {
  public:
-  explicit SpanSender(const std::string& endpoint);  // throws std::invalid_argument on a path no socket can have
-  ~SpanSender();
+  // Throws std::invalid_argument on a path no socket can have; on Windows, on anything but a local_pipe_name().
+  explicit SpanSender(const std::string& endpoint);
+  ~SpanSender() { finish(); }
   SpanSender(const SpanSender&) = delete;
   SpanSender& operator=(const SpanSender&) = delete;
-  void send(const std::string& record);  // returns at once
+  void send(std::string_view record) noexcept;  // returns at once
+  // Takes no more records and waits up to a second for the queued ones and the last drop counts to go out.
+  void finish() noexcept;
 
   struct State;
 
