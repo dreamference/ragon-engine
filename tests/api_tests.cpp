@@ -1409,6 +1409,51 @@ int main() {
     EXPECT(h.reasoning && h.prompt_text.find("Reasoning effort is set to xhigh") != std::string::npos);
   }
   {
+    // Which requests have a stray `</think>`: a chat with thinking off, whichever field switched it off.
+    const auto off = [](const char* fields, bool chat = true) {
+      const char* input = chat ? R"({"messages":[{"role":"user","content":"hi"}])" : R"({"prompt":"hi")";
+      return ragon::serve::parse_request(json::parse(std::string(input) + fields + "}"), chat).thinking_off;
+    };
+    EXPECT(off(R"(,"chat_template_kwargs":{"enable_thinking":false})"));
+    EXPECT(off(R"(,"enable_thinking":false)"));
+    EXPECT(off(R"(,"reasoning_effort":"none")"));
+    EXPECT(ragon::serve::parse_responses_request(json::parse(R"({"input":"hi","reasoning":{"effort":"none"}})")).thinking_off);
+    EXPECT(!off(""));
+    EXPECT(!off(R"(,"enable_thinking":true)"));
+    EXPECT(!off("", false));  // raw text: the caller's own format
+    EXPECT(!ragon::serve::parse_request(json::parse(R"({"messages":[{"role":"user","content":"hi"},
+        {"role":"assistant","content":"so"}],"continue_final_message":true,"enable_thinking":false})"), true).thinking_off);
+
+    // What is sent of an answer given as its tokens' texts, "|END" where the tag ended it. "T" is the tag's own token,
+    // "<" and ">" open and close a call; "</think>" is the tag spelled by other tokens.
+    const auto sent = [](std::vector<std::string> tokens) {
+      ragon::serve::StrayThinkEnd stray(1, 2, 3);
+      std::string out;
+      for (const std::string& t : tokens) {
+        const int id = t == "T" ? 1 : t == "<" ? 2 : t == ">" ? 3 : 0;
+        const auto is = stray.token(id);
+        if (is == ragon::serve::StrayThinkEnd::Is::End) return out + "|END";
+        if (is == ragon::serve::StrayThinkEnd::Is::Text)
+          out += stray.text(id == 1 ? "</think>" : id == 2 ? "<tool_call>" : id == 3 ? "</tool_call>" : t);
+      }
+      return out;
+    };
+    EXPECT(sent({"4558", "\n", "T", "\n\n", "4558"}) == "4558\n|END");
+    EXPECT(sent({"```py\nx = '`'\n```\n", "Done.\n", " ", "T"}) == "```py\nx = '`'\n```\nDone.\n |END");
+    EXPECT(sent({"a", "T", "b"}) == "a</think>b");                    // in the middle of a line
+    EXPECT(sent({"4558\n", "</think>", "\n"}) == "4558\n</think>\n");  // spelled out
+    EXPECT(sent({"```\n", "T", "\n```\n", "T"}) == "```\n</think>\n```\n|END");
+    EXPECT(sent({"closed by `\n", "T", "\n\n", "` it", "\n", "T"}) == "closed by `\n</think>\n\n` it\n</think>");
+    EXPECT(sent({"5` pipe\n\n", "T"}) == "5` pipe\n\n|END");       // no code span goes past a blank line
+    EXPECT(sent({"<", "grep '\n", "T", "' ```\n", ">", "T"}) == "<tool_call>grep '\n</think>' ```\n</tool_call>|END");
+    // Before any visible text: the first is dropped with the newlines after it, a second ends the answer.
+    EXPECT(sent({"T", "\n\n", "4558", "\n", "T"}) == "4558\n|END");
+    EXPECT(sent({"\n", "T", "\n", "T"}) == "\n|END");
+    EXPECT(sent({"T", "<", "x", ">"}) == "<tool_call>x</tool_call>");
+    // A tokenizer without the tag has nothing to end the answer with.
+    EXPECT(ragon::serve::StrayThinkEnd(-1, -1, -1).token(-1) == ragon::serve::StrayThinkEnd::Is::Text);
+  }
+  {
     // reports/api-compat-checklist.md gap 2: an image part is rendered as the placeholder `[image]` (no
     // vision encoder yet) instead of a 400, which ends the turn in Codex; the text parts stay as they are.
     // On chat completions (Cline's `image_url` part) ...

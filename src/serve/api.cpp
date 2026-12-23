@@ -385,6 +385,7 @@ Request parse_request(const json& sent, bool chat, bool vision, const char* unsu
       throw std::invalid_argument("continue_final_message cannot be combined with response_format");
     r.prompt_text = render_chat(production_messages(body["messages"], opts.continue_final_message), r.tools, opts);
     r.reasoning = !opts.continue_final_message && (!opts.enable_thinking.has_value() || *opts.enable_thinking);
+    r.thinking_off = !opts.continue_final_message && !r.reasoning;
   } else {
     if (!body.contains("prompt")) throw std::invalid_argument("prompt is required");
     const json& p = body["prompt"];
@@ -536,7 +537,7 @@ OutputParser::Delta OutputParser::push(const std::string& text) {
 
 OutputParser::Delta OutputParser::finish() { return drain(true); }
 
-void OutputParser::FenceTracker::feed(const std::string& text) {
+void FenceTracker::feed(const std::string& text) {
   for (char c : text) {
     if (c == '\n') {
       end_line();
@@ -563,7 +564,7 @@ void OutputParser::FenceTracker::feed(const std::string& text) {
   }
 }
 
-void OutputParser::FenceTracker::end_line() {
+void FenceTracker::end_line() {
   if (run_len_ >= 3) {
     if (!open_) {  // an opening fence may carry an info string ("```xml")
       open_ = true;
@@ -577,6 +578,38 @@ void OutputParser::FenceTracker::end_line() {
   run_char_ = 0;
   run_len_ = 0;
   in_run_ = tail_ = false;
+}
+
+StrayThinkEnd::Is StrayThinkEnd::token(int id) {
+  if (id < 0) return Is::Text;
+  after_call_ = id == call_close_;
+  if (id == call_open_) in_call_ = true;
+  if (after_call_) in_call_ = false;
+  if (id != think_end_ || in_call_ || code_ || fence_.open() || !line_empty_) return Is::Text;
+  if (visible_ || dropped_) return Is::End;
+  dropped_ = true;
+  return Is::Dropped;
+}
+
+std::string StrayThinkEnd::text(std::string text) {
+  if (dropped_ && !visible_) text.erase(0, text.find_first_not_of('\n'));
+  if (in_call_ || after_call_) {  // a call's own text is no markdown, and its end is the end of a line
+    visible_ = line_empty_ = true;
+    return text;
+  }
+  for (const char c : text) {
+    const bool fenced = fence_.open();
+    fence_.feed(std::string(1, c));
+    if (c == '\n') {
+      if (line_empty_ || fenced || fence_.open()) code_ = false;
+      line_empty_ = true;
+    } else {
+      if (c == '`' && last_ != '`') code_ = !code_;
+      if (!std::isspace(static_cast<unsigned char>(c))) line_empty_ = false, visible_ = true;
+    }
+    last_ = c;
+  }
+  return text;
 }
 
 void OutputParser::emit_content(Delta& d, const std::string& text) {
