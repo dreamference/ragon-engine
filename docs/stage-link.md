@@ -171,7 +171,8 @@ same one:
    pass the named length and carry `FINAL` exactly at it; a decode step is `FINAL` with one row and the drafts the last
    `TOKEN` offered, `DRAFT` exactly in a conversation with drafts. `CLOSE` and `CANCEL` have no flags, step, rows or bytes.
 2. `context_limit`: the prompt or the rows' end past the context (with drafts the smaller of the receiver's and C).
-3. `unsupported`: K above the drafts stage 1 was loaded for, or more rows than its chunk. A stage that drafts K a step
+3. `unsupported`: K above the drafts stage 1 was loaded for, more rows than its chunk, or an offer that names points to
+   an intermediate stage of a chain (it runs every conversation from position 0). A stage that drafts K a step
    needs a chunk of at least K + 1 rows to start.
 4. `oom`: no place for one more conversation.
 
@@ -218,7 +219,8 @@ prompt prefixes it computed, on a grid of 2,048 tokens, in N MiB taken at load. 
 "have": [grid points, largest first], "tokens": [the prompt's ids]}}`; stage 1 resumes from the largest point in
 `have` it also holds and answers an empty `ACK` at it (0: none); both run from there. A box that evicted or
 restarted holds less and the pair resumes from what both hold, or from 0. A restore that fails costs a full read, not
-the answer: stage 1 opens the conversation again and answers `ACK` 0; stage 0, whose peer already stands at the point,
+the answer: stage 1 opens the conversation again and answers `ACK` 0 (`ERROR` `oom` if no memory is left for it, as at
+the first opening); stage 0, whose peer already stands at the point,
 sends `CANCEL` and a new `OPEN` (a new session number) with `RESUME`, `step` 0 and an empty `have`. The flag alone asks for reuse: an `OPEN`
 without it is the plain exchange, its payload read only for drafts (section 2) and not answered. Speculation does not resume: a flagged
 `OPEN` whose leading JSON object names `draft` at its top level (whatever the values hold), or does not read by JSON's grammar to its closing brace (text that is not JSON, nesting past 32: the key could follow), is refused (`ERROR` protocol, opening nothing) by every stage 1, with a

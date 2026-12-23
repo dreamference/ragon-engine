@@ -64,7 +64,7 @@ class PrefixReuse {
   // position 0) and returns that point; 0 if it holds none. A restore that fails, but for host memory, also returns 0
   // and leaves the session newly opened: the cache only saves time, so its failure costs a full read (166 s for 21,928
   // tokens on the pair), never the answer. Throws std::bad_alloc when memory is
-  // out, and if the session cannot be opened again.
+  // out, and SessionOpenError (one too) if the session cannot be opened again.
   uint32_t resume(uint32_t session, const std::vector<uint32_t>& prompt, const std::vector<uint32_t>& points);
   // After a run of `session` that ended at position `end`: a grid point within the prompt is stored (its cache from
   // the last stored point on, and its state), evicting older prefixes when the budget is full. Out of memory it

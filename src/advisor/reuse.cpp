@@ -115,7 +115,7 @@ uint32_t PrefixReuse::resume(uint32_t session, const std::vector<uint32_t>& prom
                    e.what());
       // The session may hold a part of the copy at position 0: only a new one is empty.
       stage_.close(session);
-      stage_.open(session);
+      open_session(stage_, session);
       return 0;
     }
   }
