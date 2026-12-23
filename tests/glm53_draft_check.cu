@@ -1,6 +1,6 @@
 // Speculation on the GPU against the plain greedy run, on tests/glm53/synth_ckpt.py's checkpoint made with --mtp:
 // one stage holding every layer, the embedding, the head and the draft layer. Usage:
-//   ragon-glm53-draft-check CKPT_DIR LAST_LAYER TOKENS MAX_NEW [bf16|w8]
+//   ragon-glm53-draft-check CKPT_DIR LAST_LAYER TOKENS MAX_NEW [bf16|w8] [path]
 // (the matrices' form, default the pair tool's)
 // The synthetic draft layer is random and its drafts are all rejected, so beside the stage's own drafts (K = 1, 3)
 // the check runs K = 3 with the drafts replaced by the reference answer's tokens, wrong at generated indexes
@@ -9,7 +9,11 @@
 // picks (token, gap and logit digest) equal the run without drafts, and the substituted run has rounds that keep
 // each of 0, 1, 2 and 3 drafts. All of it with the drafts picked by the whole head and by its 2-bit copy (w2.cuh);
 // the substituted runs step alike, so the two stages' own drafts are compared one by one: at least 9 of 10 agree.
+// With `path` the kernel that scores the 2-bit copy does not run (RAGON_PROBE_SKIP): every answer is still the
+// reference, and the two stages' drafts now differ on most steps. A stage told to use the copy that runs the whole head
+// instead drafts alike in both modes, so it fails here.
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <sstream>
 #include <string>
@@ -93,10 +97,12 @@ bool same(const char* what, const Answer& a, const Answer& ref) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc != 5 && argc != 6) {
-    std::fprintf(stderr, "usage: ragon-glm53-draft-check CKPT_DIR LAST_LAYER TOKENS MAX_NEW [bf16|w8]\n");
+  const bool path = argc == 7 && !std::strcmp(argv[6], "path");
+  if (argc != 5 && argc != 6 && !path) {
+    std::fprintf(stderr, "usage: ragon-glm53-draft-check CKPT_DIR LAST_LAYER TOKENS MAX_NEW [bf16|w8] [path]\n");
     return 2;
   }
+  if (path) setenv("RAGON_PROBE_SKIP", "glm53_w2_scores", 1);  // read at the first launch
   const std::vector<uint32_t> prompt = ids(argv[3]);
   GenerateConfig g;
   g.max_new = uint32_t(std::stoul(argv[4]));
@@ -106,6 +112,7 @@ int main(int argc, char** argv) {
   bool ok = true;
   std::vector<uint32_t> whole_prompt;  // the whole head's drafts of the first chunk size
   for (int chunk : {64, 4}) {
+    if (path && chunk != 64) break;
     // The reference comes from a stage built without drafts (no draft layer, no step buffers, no kept keys), freed
     // before the speculative stage loads: a fault shared by the drafting kernels cannot hide in both answers.
     Answer ref;
@@ -126,7 +133,7 @@ int main(int argc, char** argv) {
     std::printf("chunk %d: reference %zu tokens (stage without drafts)\n", chunk, ref.tokens.size());
     std::vector<uint32_t> full_own;
     for (const bool low : {false, true}) {
-      std::printf("  drafts by the %s\n", low ? "2-bit head and the best 16" : "whole head");
+      std::printf("  drafts by the %s\n", low ? "2-bit head and the best 32" : "whole head");
       Glm53StageModel st(argv[1], 0, std::stoi(argv[2]), chunk, 4096, format, -1, {}, 3, low);
       if (st.max_draft() != (st.has_head() ? 3u : 0u)) {
         std::printf("FAILED: a stage loaded for 3 drafts admits %u a step\n", st.max_draft());
@@ -158,7 +165,8 @@ int main(int argc, char** argv) {
       size_t agree = 0;
       for (size_t i = 0; i < sub.own.size() && i < full_own.size(); ++i) agree += sub.own[i] == full_own[i];
       std::printf("  own drafts, the 2-bit head's as the whole head's: %zu of %zu\n", agree, full_own.size());
-      ok &= sub.own.size() == full_own.size() && !full_own.empty() && agree * 10 >= full_own.size() * 9;
+      ok &= sub.own.size() == full_own.size() && !full_own.empty() &&
+            (path ? agree * 2 < full_own.size() : agree * 10 >= full_own.size() * 9);
     }
   }
   std::printf("%s\n", ok ? "ok" : "FAILED");

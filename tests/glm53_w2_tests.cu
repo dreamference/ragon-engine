@@ -1,8 +1,9 @@
 // The draft step over the 2-bit head (glm53/w2.cuh) on the device, no checkpoint. The pack and the scores equal the
 // host rule bit for bit (glm53_w2_rule holds that rule to draft_head_k.py) and the script's own fixture; rows of the
 // full head scored through a list have the full pass's bits in both weight forms, whatever the list; the step keeps the
-// first 16 of the 2-bit order and its draft is the best of the full pass over them, so the full head's own token
-// whenever it is among them; ties, a hidden row that is no number and a head that is none. A kernel that does not run is
+// first 32 of the 2-bit order and its draft is the best of the full pass over them, so the full head's own token
+// whenever it is among them; ties, a hidden row that is no number and a head that is none. The width is the test's own
+// (kWidth): a row whose best token is the copy's 32nd is drafted right, the 33rd is not. A kernel that does not run is
 // a FAIL (the glm53_w2_skip_* tests). Usage: FIXTURE_DIR.
 #include "glm53/check.hpp"
 #include "glm53/w2_check.hpp"
@@ -20,6 +21,8 @@ namespace g = ragon::kernels::glm53;
 namespace gpu = ragon::gpu;
 
 namespace {
+
+constexpr int kWidth = 32;  // the rule's number of kept tokens, not read from the product
 
 uint16_t bf(float v) {  // round to nearest even BF16
   uint32_t u;
@@ -128,25 +131,26 @@ bool rows_of(const WT& w, const gpu::bf16* x, int N, int K, const char* what) {
 }
 
 template <typename WT>
-g::DraftKept step(const gpu::bf16* x, const g::W2& low, const WT& w, int N, int K) {
+g::DraftStep step(const gpu::bf16* x, const g::W2& low, const WT& w, int N, int K) {
   auto *scores = filled<float>(N), *work = filled<float>(g::draft_work_floats());
   return download(g::draft_step(x, low, w, N, K, scores, work, nullptr), 1)[0];
 }
 
-// The first 16 of the host's 2-bit order (larger, then lower token), their full scores, and the best of those.
-bool one_step(const g::DraftKept& k, const std::vector<float>& low, const std::vector<float>& full, bool* kept,
+// The first 32 of the host's 2-bit order (larger, then lower token), their full scores, and the best of those.
+bool one_step(const g::DraftStep& st, const std::vector<float>& low, const std::vector<float>& full, bool* kept,
               bool* token, int* hits) {
+  const g::DraftKept& k = st.kept;
   std::vector<int> order(low.size());
   std::iota(order.begin(), order.end(), 0);
   std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return low[a] > low[b]; });
-  *kept &= std::equal(k.id, k.id + g::kDraftKeep, order.begin());
+  *kept &= std::size(k.id) == kWidth && std::equal(std::begin(k.id), std::end(k.id), order.begin());
   int want = order[0];
-  for (int i = 0; i < g::kDraftKeep; ++i) {
+  for (int i = 0; i < kWidth; ++i) {
     const int n = order[i];
-    *kept &= std::memcmp(&k.score[i], &full[n], 4) == 0;
+    *kept &= i < int(std::size(k.score)) && std::memcmp(&k.score[i], &full[n], 4) == 0;
     if (full[n] > full[want] || (full[n] == full[want] && n < want)) want = n;
   }
-  *token &= g::draft_choice(k) == uint32_t(want);
+  *token &= st.pick.token == want && std::memcmp(&st.pick.score, &full[want], 4) == 0;
   const bool hit = want == int(std::max_element(full.begin(), full.end()) - full.begin());
   *hits += hit;
   return hit;
@@ -162,7 +166,7 @@ bool steps() {
   bool kept = true, token = true;
   int hits = 0;
   for (int r = 0; r < kRuns; ++r) {
-    // Eight live columns: too few for the copy's errors to average out, so some best tokens lie past place 16.
+    // Eight live columns: too few for the copy's errors to average out, so some best tokens lie past place 32.
     std::vector<uint16_t> x(K, 0);
     for (uint16_t v : randbf(8, 1.f, rng)) x[rng() % K] = v;
     const gpu::bf16* dx = dev(x);
@@ -170,10 +174,8 @@ bool steps() {
     for (int form = 0; form < 2; ++form) {
       auto* full = filled<float>(N);
       form ? g::linear_bf16_f32out(dx, 1, w8, N, K, full, nullptr) : g::linear_bf16_f32out(dx, 1, dw, N, K, full, nullptr);
-      try {
-        one_step(form ? step(dx, low.w, w8, N, K) : step(dx, low.w, dw, N, K), approx, download(full, N), &kept, &token,
-                 &hits);
-      } catch (const std::domain_error&) { token = false; }  // a skipped kernel leaves no scores
+      one_step(form ? step(dx, low.w, w8, N, K) : step(dx, low.w, dw, N, K), approx, download(full, N), &kept, &token,
+               &hits);
     }
   }
   std::printf("w2 steps: %d of %d drafts are the full head's\n", hits, 2 * kRuns);
@@ -192,12 +194,60 @@ bool ties() {
   const OnDevice low = pack(w, N, K);
   const auto approx = scores_host(low.host, x.data(), N, K);
   const gpu::bf16 *dw = dev(w), *dx = dev(x);
-  const g::DraftKept k = step(dx, low.w, dw, N, K);
-  bool ok = approx[90] > approx[40] && k.id[0] == 90 && k.id[1] == 40 && k.score[0] == k.score[1];
-  try {
-    ok &= g::draft_choice(k) == 40;
-  } catch (const std::domain_error&) { ok = false; }
-  return report("tie: the lower token, though second in the copy", ok);
+  const g::DraftStep st = step(dx, low.w, dw, N, K);
+  const g::DraftKept& k = st.kept;
+  return report("tie: the lower token, though second in the copy",
+                approx[90] > approx[40] && k.id[0] == 90 && k.id[1] == 40 && k.score[0] == k.score[1] &&
+                    st.pick.token == 40);
+}
+
+// 64 rows the copy cannot tell apart (all 1, one weight 1.125 in the winner's), so it orders them by token: the winner
+// stands at place `at` + 1 of its order. The step finds it at the 32nd place and not at the 33rd.
+bool cutoff() {
+  constexpr int N = 64, K = 32;
+  bool ok = true;
+  for (const int at : {0, 15, 16, kWidth - 1, kWidth}) {
+    std::vector<uint16_t> w(size_t(N) * K, bf(1.f)), x(K, 0);
+    w[size_t(at) * K] = bf(1.125f), x[0] = bf(1.f);
+    const OnDevice low = pack(w, N, K);
+    const auto approx = scores_host(low.host, x.data(), N, K);
+    const g::DraftPick p = step(dev(x), low.w, dev(w), N, K).pick;
+    ok &= approx == std::vector<float>(N, approx[0]) && p.token == (at < kWidth ? at : 0) &&
+          p.score == (at < kWidth ? 1.125f : 1.f);
+  }
+  return report("cutoff: the copy's 32nd token is drafted, its 33rd is not", ok);
+}
+
+// The choice on lists of its own: each place the best, ties of two places in either token order, both zeros, and a
+// score that is no number, which is the pick wherever it stands.
+bool choices() {
+  std::mt19937 rng(32);
+  bool best = true, tie = true, bad = true;
+  auto choose = [](const g::DraftKept& k) {
+    auto* pick = filled<g::DraftPick>(1);
+    g::draft_choice(upload(std::vector<g::DraftKept>{k}), pick, nullptr);
+    return download(pick, 1)[0];
+  };
+  for (int i = 0; i < kWidth; ++i) {
+    g::DraftKept k{};
+    for (int j = 0; j < kWidth; ++j) k.id[j] = 1000 + int(rng() % 64) * 64 + j, k.score[j] = -1.f - float(rng() % 1000);
+    k.score[i] = -0.5f;
+    g::DraftPick p = choose(k);
+    best &= p.token == k.id[i] && p.score == -0.5f;
+    const int o = (i + 1 + int(rng() % (kWidth - 1))) % kWidth;
+    for (const auto& [a, b] : {std::pair{-0.5f, -0.5f}, {0.f, -0.f}, {-0.f, 0.f}}) {
+      k.score[i] = a, k.score[o] = b;
+      tie &= choose(k).token == std::min(k.id[i], k.id[o]);
+    }
+    k.score[o] = 7.f;
+    for (const uint32_t u : {0x7fc00000u, 0xffc00000u, 0x7f800000u, 0xff800000u}) {
+      std::memcpy(&k.score[i], &u, 4);
+      p = choose(k);
+      bad &= p.token == k.id[i] && !std::isfinite(p.score);
+    }
+  }
+  return report("choice: the largest of 32, wherever it stands", best) &
+         report("choice: the lower token on a tie", tie) & report("choice: a score that is no number is the pick", bad);
 }
 
 bool not_numbers() {
@@ -208,11 +258,7 @@ bool not_numbers() {
   const OnDevice low = pack(w, N, K);
   x[9] = 0x7fc0;
   bool ok = true;
-  const g::DraftKept k = step(dev(x), low.w, dev(w), N, K);
-  try {
-    g::draft_choice(k);
-    ok = false;
-  } catch (const std::domain_error&) {}
+  ok &= !std::isfinite(step(dev(x), low.w, dev(w), N, K).pick.score);
   if (const char* e = sync_error()) { std::printf("device error: %s\n", e); ok = false; }
   for (uint16_t bad : {0x7fc0, 0xffc0, 0x7f80, 0xff80}) {
     auto b = w;
@@ -223,7 +269,7 @@ bool not_numbers() {
     } catch (const std::runtime_error&) {}
   }
   try {
-    step(dev(x), low.w, dev(w), g::kDraftKeep - 1, K);
+    step(dev(x), low.w, dev(w), kWidth - 1, K);
     ok = false;
   } catch (const std::invalid_argument&) {}
   return report("what is no number is refused, no row is misread", ok);
@@ -245,6 +291,8 @@ int main(int argc, char** argv) {
   }
   ok &= steps();
   ok &= ties();
+  ok &= cutoff();
+  ok &= choices();
   ok &= not_numbers();
   if (const char* e = sync_error()) { std::printf("device error: %s\n", e); ok = false; }
   return ok ? 0 : 1;

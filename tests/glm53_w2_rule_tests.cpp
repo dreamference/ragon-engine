@@ -1,10 +1,8 @@
 // The 2-bit head's rule on the host (glm53/w2.hpp), no GPU: the pack equals draft_head_k.py's bit for bit (factor,
 // scales, levels) on random groups and on the groups that decide a rounding, the scores are the script's within F32
-// summation error, a head with a NaN or an infinity is refused, and the draft is the largest score, the lower token on
-// a tie, with a score that is no number refused. Usage: FIXTURE_DIR.
+// summation error, and a head with a NaN or an infinity is refused. Usage: FIXTURE_DIR.
 #include "glm53/w2_check.hpp"
 
-#include <limits>
 #include <stdexcept>
 
 using namespace ragon::test;
@@ -46,28 +44,6 @@ bool refusals() {
   return line("a non-finite head is refused, an empty one is not", ok && zero.factor == 1.f && zero.s[0] == 0);
 }
 
-bool choice() {
-  w2::DraftKept k;
-  for (int i = 0; i < w2::kDraftKeep; ++i) k.id[i] = 100 - i, k.score[i] = -float(i);
-  bool ok = w2::draft_choice(k) == 100;
-  k.score[15] = 1.f;
-  ok &= w2::draft_choice(k) == 85;  // the last place
-  k.score[4] = 1.f;
-  ok &= w2::draft_choice(k) == 85;  // 96 ties with 85: the lower token, though it comes later
-  k.id[4] = 7;
-  ok &= w2::draft_choice(k) == 7;
-  k.score[4] = 0.f, k.score[15] = -1.f, k.score[0] = -0.f, k.score[9] = 0.f;
-  ok &= w2::draft_choice(k) == 7;  // minus zero equals zero
-  for (float bad : {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(),
-                    -std::numeric_limits<float>::infinity()})
-    for (int at : {0, 15}) {
-      w2::DraftKept b = k;
-      b.score[at] = bad;
-      ok &= throws<std::domain_error>([&] { w2::draft_choice(b); });
-    }
-  return line("the draft: largest, lower token on a tie, numbers only", ok);
-}
-
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -75,6 +51,5 @@ int main(int argc, char** argv) {
   bool ok = against_script(argv[1], "w2_random");
   ok &= against_script(argv[1], "w2_rule");
   ok &= refusals();
-  ok &= choice();
   return ok ? 0 : 1;
 }

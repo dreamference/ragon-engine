@@ -4,7 +4,7 @@
 // included) against one F32 factor that puts the head's largest scale at 448; the levels are chosen again for the
 // rounded scale. 154,880 x 4,096 weights take 178.4 MB, the BF16 head 1,268.8 MB.
 // The arithmetic is F32 in the order NumPy takes in bench/glm53/draft_head_k.py, the script that counted how often the
-// copy's first 16 hold the head's best token (5,697 of 5,697 recorded draft rows), so its count speaks for this copy:
+// copy's first 32 hold the head's best token (5,697 of 5,697 recorded draft rows), so its count speaks for this copy:
 // the tests hold the two bit for bit. Host and device run the same functions. Compile without a*b+c contraction.
 #pragma once
 #include <algorithm>
@@ -25,7 +25,7 @@
 namespace ragon::kernels::glm53 {
 
 constexpr int kW2Group = 32;
-constexpr int kDraftKeep = 16;  // the places of the 2-bit order whose rows the full head scores (the worst seen: 10)
+constexpr int kDraftKeep = 32;  // the places of the 2-bit order whose rows the full head scores (the worst seen: 10)
 
 struct W2Word {  // 32 levels: bit i is column i, magnitude 3 (else 1) and minus sign
   uint32_t big, neg;
@@ -142,23 +142,19 @@ inline float w2_score_host(const uint16_t* x, const W2Word* q, const uint8_t* s,
   return lane[0];
 }
 
-// What a draft step brings to the host: the kept tokens, in the 2-bit copy's order, and the full head's score of each.
+// What a draft step leaves on the device: the kept tokens in the 2-bit copy's order (past the vocabulary where fewer
+// than 32 scores were numbers), the full head's score of each (a NaN there), and the draft.
 struct DraftKept {
   int id[kDraftKeep];
   float score[kDraftKeep];
 };
-
-// The draft: the largest score, the lower token on a tie (the rule of the target's own pick). A score that is not
-// finite is refused as the target's pick refuses it; an empty place (fewer than 16 scores were numbers) carries a NaN.
-inline uint32_t draft_choice(const DraftKept& k) {
-  int best = 0;
-  for (int i = 0; i < kDraftKeep; ++i) {
-    if (!std::isfinite(k.score[i]))
-      throw std::domain_error("draft logit " + std::to_string(k.id[i]) + " is " + std::to_string(k.score[i]) +
-                              ": no greedy pick");
-    if (k.score[i] > k.score[best] || (k.score[i] == k.score[best] && k.id[i] < k.id[best])) best = i;
-  }
-  return uint32_t(k.id[best]);
-}
+struct DraftPick {
+  int token;
+  float score;
+};
+struct DraftStep {
+  DraftKept kept;
+  DraftPick pick;
+};
 
 }  // namespace ragon::kernels::glm53

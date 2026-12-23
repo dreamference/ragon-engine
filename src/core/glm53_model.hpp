@@ -128,8 +128,8 @@ class Glm53Model {
   int max_chunk_, max_context_, draft_rows_ = 0;
   bool keep_ = false;  // the current forward() keeps what rewind() needs
   gpu::bf16 *cat_ = nullptr, *dx_ = nullptr, *dout_ = nullptr;  // the draft layer's input [M][8192], residual, out
-  float* low_work_ = nullptr;  // the 2-bit head's step: the kept tokens and the top-k lists
-  const kernels::glm53::DraftKept* low_kept_ = nullptr;  // where in it the last draft() left them
+  float* low_work_ = nullptr;  // the 2-bit head's step: its result and the top-k lists
+  const kernels::glm53::DraftStep* low_step_ = nullptr;  // where in it the last draft() left its result
   float* top2_ = nullptr;  // the last stage's top2(): values [max_chunk][2], tokens [max_chunk][2], the lists
   size_t scratch_bytes_ = 0;
   std::vector<void*> owned_;

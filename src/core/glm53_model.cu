@@ -428,16 +428,17 @@ std::vector<Glm53Top2> Glm53Model::top2(const float* logits, int rows) {
 }
 
 uint32_t Glm53Model::draft_token(const float* logits) {
+  k::DraftPick p;
   if (w_.low_head()) {
-    k::DraftKept kept;
-    check(gpu::memcpy_sync(&kept, low_kept_, sizeof kept, gpu::kD2H), "draft choice");
-    return k::draft_choice(kept);
+    check(gpu::memcpy_sync(&p, &low_step_->pick, sizeof p, gpu::kD2H), "draft choice");
+  } else {
+    const Glm53Top2 t = top2(logits, 1)[0];
+    p = {t.token[0], t.value[0]};
   }
-  const Glm53Top2 t = top2(logits, 1)[0];
-  if (!std::isfinite(t.value[0]) || t.token[0] < 0 || t.token[0] >= w_.config().vocab)
-    throw std::domain_error("the draft's best logit is " + std::to_string(t.value[0]) + " at " +
-                            std::to_string(t.token[0]) + ": no greedy pick");
-  return uint32_t(t.token[0]);
+  if (!std::isfinite(p.score) || p.token < 0 || p.token >= w_.config().vocab)
+    throw std::domain_error("the draft's best logit is " + std::to_string(p.score) + " at " + std::to_string(p.token) +
+                            ": no greedy pick");
+  return uint32_t(p.token);
 }
 
 void Glm53Model::draft_mark(Glm53Session& ses, gpu::Stream s) {
@@ -484,7 +485,7 @@ void Glm53Model::draft(const gpu::bf16* hidden, const uint32_t* next, int n, int
   std::visit(
       [&](const auto& h) {
         if (const k::W2* low = w_.low_head())
-          low_kept_ = k::draft_step(out, *low, h, c.vocab, D, logits, low_work_, s);
+          low_step_ = k::draft_step(out, *low, h, c.vocab, D, logits, low_work_, s);
         else
           k::linear_bf16_f32out(out, 1, h, c.vocab, D, logits, s);
       },
