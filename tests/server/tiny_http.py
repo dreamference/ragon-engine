@@ -1,11 +1,14 @@
 """What the HTTP routes of a real ragon-serve answer. Run with RAGON_SERVE_BIN naming the CUDA server."""
 
+import contextlib
+import http.client
 import importlib.util
 import json
 import re
 import subprocess
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -92,40 +95,80 @@ def test_completion_refuses_an_id_outside_the_vocabulary(plain):
     assert status == 400 and str(VOCAB) in answer["error"]["message"], answer
 
 
-def read_events(stream, raw=b"", seconds=30, size=1 << 20) -> list:
-    """Each server-sent event of `raw` and the rest of the stream, as a list of (field, value); a comment's field is
-    empty. A stream that goes on for longer than `seconds`, or past `size` bytes, fails."""
-    deadline = time.monotonic() + seconds
-    while data := stream.read1(65536):
+def receive(stream, raw, deadline, size=1 << 20) -> bytes:
+    """The next bytes of a stream that has sent `raw`; none at its end. A stream that is still going at `deadline`, or
+    past `size` bytes, fails."""
+    data = stream.read1(65536)
+    assert len(raw + data) < size and time.monotonic() < deadline, f"the stream does not end: {(raw + data)[-200:]}"
+    return data
+
+
+def drain(stream, sock, raw, deadline) -> bytes:
+    """`raw` and all that has arrived since, without waiting for more. A read returns one chunk of the body at most, so
+    the bytes behind it are looked at too; a line end alone only closes the chunk before it."""
+    while True:
+        sock.settimeout(0)
+        unread = stream.fp.peek()
+        sock.settimeout(30)
+        if unread in (b"", b"\r\n") or not (data := receive(stream, raw, deadline)):
+            return raw
         raw += data
-        assert len(raw) < size and time.monotonic() < deadline, f"the stream does not end: {raw[-200:]}"
+
+
+def read_events(stream, raw, deadline) -> list:
+    """Each server-sent event of `raw` and the rest of the stream, as a list of (field, value); a comment's field is
+    empty."""
+    while data := receive(stream, raw, deadline):
+        raw += data
     *events, rest = raw.decode().split("\n\n")
     assert events and rest == "", f"the last event has no blank line after it: {rest!r}"
     fields = [[line.partition(":") for line in event.split("\n")] for event in events]
     return [[(field, value.removeprefix(" ")) for field, _, value in event] for event in fields]
 
 
+def wait_for_side_chunk(client, deadline) -> None:
+    """Waits until the server reads one more chunk of a prompt beside a decoding request."""
+    def count():
+        return metrics(client)["ragon:prefill_chunks_interleaved_total"]
+
+    before = count()
+    while count() == before:
+        assert time.monotonic() < deadline, f"no prompt is read beside a decoding request after {before:.0f} chunks"
+        time.sleep(0.05)
+
+
 def test_a_slow_prefill_sends_keep_alives_and_then_the_answer(tmp_path):
     """The client ends the slow part, so its own speed does not matter. While a first request decodes, under a floor
     that no decoder reaches, the second one's prompt is read 32 tokens each half second: minutes for all of it. The
-    client stops the first request only once it has the keep-alives of the second."""
+    server's count of those chunks says when that has begun, and that it still goes on after the keep-alives. The
+    client stops the first request only then."""
     write_target(tmp_path, 32768)
     records = cycle(1)
     body = {"temperature": 0, "stream": True, "repetition_detection": False}
     with running_server(tmp_path, "--sessions", "2", "--batch", "2", "--max-context", "32768", "--prefix-kv-mb", "0",
                         "--decode-floor", "1000000", "--prefill-max-hold", "0.5", "--floor-side-chunk", "32",
-                        "--keepalive-seconds", "1") as client:
+                        "--keepalive-seconds", "1") as client, \
+            contextlib.closing(http.client.HTTPConnection(urlsplit(client.url).netloc, timeout=30)) as conn:
         with client.open_stream("/v1/completions", {**body, "prompt": prompt(records, LENGTH, 1),
                                                     "max_tokens": 32000}) as decoding:
             first_data(decoding)
-            slow = client.open_stream("/v1/completions", {**body, "prompt": prompt(records, 16384, 2),
-                                                          "max_tokens": TOKENS}, timeout=30)
-            raw = b""
-            while raw.count(b"\n\n") < 2 and (data := slow.read1(65536)):
+            deadline = time.monotonic() + 30
+            conn.request("POST", "/v1/completions", json.dumps({**body, "prompt": prompt(records, 16384, 2),
+                                                                "max_tokens": TOKENS}),
+                         {"Content-Type": "application/json"})
+            sock, slow = conn.sock, conn.getresponse()
+            assert slow.status == 200
+            wait_for_side_chunk(client, deadline)
+            # What has arrived by now may date from the queue. So may the end of one more event, on its way or cut in
+            # two: the second one after it was sent during the prefill.
+            raw = drain(slow, sock, b"", deadline)
+            queued = raw.count(b"\n\n")
+            while raw.count(b"\n\n") < queued + 2:
+                data = receive(slow, raw, deadline)
                 raw += data
-            assert raw and raw.replace(b": keep-alive\n\n", b"") == b"", raw[:300]
-        with slow:
-            events = read_events(slow, raw)
+                assert data and b"data:" not in raw, f"no two keep-alives during the prefill: {raw[:300]}"
+            wait_for_side_chunk(client, deadline)
+        events = read_events(slow, raw, deadline)
         first, second = re.findall("^request: .*", client.log(), re.M)
     # The first request was still decoding when its client left, and parts of the second one's prompt had been read.
     assert ", cancelled;" in first, first
