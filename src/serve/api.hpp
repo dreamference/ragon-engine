@@ -349,7 +349,7 @@ uint64_t share_scope_of(const std::string& value);
 
 // JSON for the wire. Bytes that are not valid UTF-8 (a model can emit part of a character) become
 // U+FFFD instead of making the dump throw: a dump error must never end a stream.
-std::string dump_json(const json& j);
+inline std::string dump_json(const json& j) { return j.dump(-1, ' ', false, json::error_handler_t::replace); }
 
 // A prompt that leaves no room for a single output token, in the shape each client recognises as a
 // context overflow (reports/api-compat-checklist.md §5): code context_length_exceeded, and a message
