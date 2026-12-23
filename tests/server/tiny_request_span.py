@@ -16,7 +16,7 @@ import pytest
 
 from tiny_checkpoint import write_checkpoint
 from tiny_recall import cycle, prompt, write_target
-from tiny_server import running_server
+from tiny_server import first_data, running_server
 
 SENTINELS = [case["input"] for case in json.loads(
     (Path(__file__).parents[1] / "telemetry" / "telemetry-v1.json").read_text())["content"]]
@@ -210,7 +210,7 @@ def test_a_client_that_leaves_cancels(tmp_path, writer):
     with running_server(tmp_path, "--sessions", "1", "--batch", "1", "--max-context", "32768", "--prefix-kv-mb", "0",
                         "--telemetry", writer.path) as server:
         with server.open_stream("/v1/completions", body) as running:
-            assert running.readline().startswith(b"data: ")
+            first_data(running)
             with server.open_stream("/v1/completions", body):  # still in the queue when its client leaves
                 time.sleep(0.2)
             assert ends(writer.spans(1)) == [("cancelled", None)]
@@ -231,7 +231,7 @@ def test_a_stop_ends_every_open_request_once(tmp_path, writer):
     with running_server(tmp_path, "--sessions", "1", "--batch", "1", "--max-context", "32768", "--prefix-kv-mb", "0",
                         "--telemetry", writer.path) as server:
         with server.open_stream("/v1/completions", body) as running:
-            assert running.readline().startswith(b"data: ")
+            first_data(running)
             with server.open_stream("/v1/completions", body):  # in the queue; both clients stay connected
                 time.sleep(0.3)
                 assert not writer.frames()
