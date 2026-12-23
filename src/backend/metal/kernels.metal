@@ -2590,6 +2590,9 @@ kernel void mxfp8_round(device const uint4* x [[buffer(0)]], device uint4* y [[b
 
 // MXFP8 [N][K] E4M3 bytes, 32 values of a row times 2^(their scale byte - 127); x is rounded already (mxfp8_round).
 // Weights and scales at a 4-byte boundary. One simdgroup a row, 32 values a lane and step.
+// The scale goes on the weights, in two factors: the GPU reads a float below 2^-126 as zero, and 2^(byte - 127) is one
+// at byte 0, the smallest weights below byte 10. So blocks under byte 64 are summed 2^16 larger, those from 192 on 2^16
+// smaller. Every byte gives its value where the products w x and their sums are normal floats; 255 is not a number.
 kernel void gemv_mxfp8(device const float* x [[buffer(0)]], device const uchar* w [[buffer(1)]],
                        device const uchar* sc [[buffer(2)]], device float* y [[buffer(3)]],
                        constant GemvArgs& a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
@@ -2604,13 +2607,15 @@ kernel void gemv_mxfp8(device const float* x [[buffer(0)]], device const uchar* 
   float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
   for (uint s = lane; s < a.K / 32; s += 32) {
     const uint4 q[2] = {uint4(wp[2 * s]), uint4(wp[2 * s + 1])};
+    const int byte = sr[s], more = byte < 64 ? 16 : byte < 192 ? 0 : -16;
+    const float up = as_type<float>(uint(byte + 8 + more) << 23);  // fp8x2's 2^8 with it
+    const float back = byte == 255 ? NAN : as_type<float>(uint(127 - more) << 23);
     float2 v[16];
     for (uint i = 0; i < 8; ++i) {
       const uint word = q[i / 4][i % 4];
-      v[2 * i] = fp8x2(word);
-      v[2 * i + 1] = fp8x2(word >> 16);
+      v[2 * i] = fp8x2(word) * up;
+      v[2 * i + 1] = fp8x2(word >> 16) * up;
     }
-    const float scale = as_type<float>(uint(sr[s]) << 23);
     for (uint m = 0; m < kRows; ++m) {
       if (m >= rows) break;
       device const float4* xr = (device const float4*)(x + (ulong)m * a.ldx + s * 32);
@@ -2619,10 +2624,10 @@ kernel void gemv_mxfp8(device const float* x [[buffer(0)]], device const uchar* 
         const float4 xa = xr[i];
         b += dot(v[2 * i], xa.xy) + dot(v[2 * i + 1], xa.zw);
       }
-      acc[m] += scale * b;
+      acc[m] += back * b;
     }
   }
-  gemv_store(y, a, rows, n, acc, kFp8Unscale, lane);
+  gemv_store(y, a, rows, n, acc, 1.0f, lane);
 }
 
 // y *= sigmoid(z). Its own pass: as one more mode of rmsnorm_rows it made the other modes up to 5.5 % slower.

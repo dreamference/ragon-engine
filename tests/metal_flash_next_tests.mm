@@ -320,6 +320,93 @@ void rounding(Queue& q) {
   check(wrong == 0, "activations of every size rounded to MXFP8: " + std::to_string(wrong) + " of " + std::to_string(x.size()) + " not the reference's bits");
 }
 
+// MXFP8 products under every scale byte, on buffers of the test's own: a stage refuses the byte 255.
+void scales(Queue& q) {
+  // The product of x [T][K], which is at MXFP8 precision, one row a pass or all of them.
+  const auto product = [&](const std::vector<uint8_t>& codes, const std::vector<uint8_t>& bytes, uint32_t K, const Floats& x, bool each) {
+    const uint32_t N = uint32_t(codes.size() / K), T = uint32_t(x.size() / K);
+    const View w = q.alloc(codes.size()), sc = q.alloc(bytes.size()), in = put(q, x), y = q.alloc(size_t(T) * N * 4);
+    std::memcpy(w.host<uint8_t>(), codes.data(), codes.size());
+    std::memcpy(sc.host<uint8_t>(), bytes.data(), bytes.size());
+    const fn::Matrix m{w, sc, N, K};
+    for (uint32_t t = 0; t < (each ? T : 1); ++t) fn::encode_mxfp8(q, m, in.at(size_t(t) * K * 4), y.at(size_t(t) * N * 4), each ? 1 : T);
+    q.sync();
+    return get(y, size_t(T) * N);
+  };
+
+  // A block of 32 a row: 32 weights of 256, or one of 1, 448 or 2^-9, the smallest. Inputs are one power of two, so a
+  // result is one float exactly.
+  const std::pair<uint8_t, size_t> kinds[] = {{0x78, 32}, {0x38, 1}, {0x7E, 1}, {0x01, 1}};
+  const int inputs[] = {0, 100, 40, -60, -110};
+  std::vector<uint8_t> codes, bytes;
+  for (const auto& [code, count] : kinds)
+    for (size_t n = 0; n < 256; ++n) {
+      for (size_t k = 0; k < 32; ++k) codes.push_back(k < count ? code : 0);
+      bytes.push_back(uint8_t(n));
+    }
+  Floats x;
+  for (const int e : inputs) x.insert(x.end(), 32, std::ldexp(1.0f, e));
+  const Doubles w = ref::mxfp8(codes, bytes);
+  for (const bool each : {true, false}) {
+    const Floats got = product(codes, bytes, 32, x, each);
+    const std::string how = each ? ", a row a pass" : ", five rows a pass";
+    for (size_t kind = 0; kind < 4; ++kind) {
+      size_t wrong = 0, seen = 0;
+      std::string first;
+      for (size_t n = 0; n < 256; ++n) {
+        bool any = false;
+        for (size_t t = 0; t < std::size(inputs); ++t) {
+          const size_t row = kind * 256 + n;
+          const double one = w[row * 32] * double(x[t * 32]), sum = one * double(kinds[kind].second);
+          if (one < 0x1p-126 || sum >= 0x1p128) continue;  // not a normal float
+          any = true;
+          const float y = got[t * 1024 + row];
+          const bool right = n == 255 ? std::isnan(y) : ref::same_bits({y}, {float(sum)});
+          if (!right && !wrong++) first = ", first at byte " + std::to_string(n) + " and inputs of 2^" + std::to_string(inputs[t]);
+        }
+        seen += any;
+      }
+      const auto& [code, count] = kinds[kind];
+      check(wrong == 0 && seen == 256, "MXFP8 products, " + std::to_string(count) + " weight(s) of " + sci(ref::e4m3(code)) + ", " + std::to_string(seen) +
+                                           " scale bytes" + how + ": " + std::to_string(wrong) + " wrong" + first);
+    }
+    check(ref::same_bits({got[0], got[1]}, {0x1p-114f, 0x1p-113f}), "MXFP8 products, scale bytes 0 and 1" + how + ": 2^-114 and 2^-113");
+  }
+
+  // Random codes, 34 blocks a row with scale bytes within 8 of the row's number, inputs of five sizes.
+  constexpr uint32_t K = 34 * 32, N = 255;
+  std::mt19937 rng(11);
+  const auto code = [&] { return uint8_t(rng() % 127 | (rng() & 1) << 7); };
+  codes.clear(), bytes.clear(), x.clear();
+  for (uint32_t i = 0; i < N * K; ++i) codes.push_back(code());
+  for (uint32_t i = 0; i < N * K / 32; ++i) bytes.push_back(uint8_t(std::clamp(int(i / 34) + int(rng() % 17) - 8, 0, 254)));
+  const int sizes[] = {110, 60, 0, -60, -100};
+  for (const int e : sizes)
+    for (uint32_t k = 0; k < K; ++k) x.push_back(float(std::ldexp(ref::e4m3(code()), e)));
+  const ref::Matrix m{N, K, ref::mxfp8(codes, bytes), true};
+  Doubles size;
+  const Doubles want = ref::product(m, up(x), &size);
+  for (const bool each : {true, false}) {
+    const Floats got = product(codes, bytes, K, x, each);
+    double worst = 0;
+    size_t seen = 0;
+    for (int n = 0; n < int(N); ++n) {
+      bool any = false;
+      for (size_t t = 0; t < std::size(sizes); ++t) {
+        // The smallest product is 2^-18 times both scales; below 2^-100 what the GPU drops could pass the bound.
+        const size_t i = t * N + size_t(n);
+        if (n - 8 - 127 + sizes[t] - 18 < -100 || size[i] >= 0x1p127) continue;
+        any = true;
+        const double e = std::fabs(double(got[i]) - want[i]) / size[i];
+        worst = std::max(worst, std::isnan(e) ? INFINITY : e);
+      }
+      seen += any;
+    }
+    check(worst <= ref::kProduct && seen == N, "MXFP8 products, mixed scale bytes, " + std::to_string(seen) + " rows" + (each ? ", a row a pass: " : ", five rows a pass: ") +
+                                                   sci(worst) + ", bound " + sci(ref::kProduct));
+  }
+}
+
 void lookups(Queue& q) {
   std::mt19937 rng(3);
   // Embeddings at 8 mod 16, as the checkpoint has them.
@@ -419,6 +506,7 @@ int main(int argc, char** argv) {
       q.open();
       lookups(q);
       rounding(q);
+      scales(q);
       small(q, argv[1]);
       if (argc > 2) real(q, argv[1], argv[2]);
     } catch (const std::exception& e) {
