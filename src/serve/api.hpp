@@ -8,6 +8,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -124,6 +125,11 @@ struct Request {
   // `ignore_eos` (chat, completions; API §3, the vLLM-shaped extension): the output runs to its token cap, the
   // end-of-sequence token and <|im_end|> never chosen (serve/stop_ban.hpp). Needs a cap; refused with structured output.
   bool ignore_eos = false;
+  // `thinking_token_budget` (chat; API §3): the most tokens before `</think>` (serve/thinking_budget.hpp), -1 for no
+  // limit. Nothing with thinking off or a continued answer, whose thinking is over. Not with ignore_eos.
+  int thinking_budget = -1;
+  // `tool_stream` (chat, streamed; API §3): a tool call goes out while the model writes it, not whole at its end.
+  bool tool_stream = false;
 };
 
 // A model the server does not serve: a 404 with code model_not_found (LORA §5), where std::invalid_argument is a 400.
@@ -199,14 +205,29 @@ struct ToolCall {
 // template's own placeholder name, or a marker quoted in prose stays text (vllm#57541, vllm#58147, vllm#56658).
 // A well-formed call to a function the request did not offer goes out as a call, as SGLang sends it, so the
 // client can answer it and the turn goes on (callable()).
+//
+// With `stream_calls` every call goes out in pieces instead (Delta::call_pieces, tool_calls stays empty): its name as
+// soon as it is written, a string argument's text as it comes, an argument of another type at its end (its JSON is
+// known only then). The pieces of a call join to the arguments the whole call would have had (a parameter written
+// twice stays twice in them; JSON readers keep the last). A call the output leaves open, without `</function>`, stays
+// unfinished: closing its JSON would let the client run half a command.
 class OutputParser {
  public:
-  OutputParser(bool reasoning, const json& tools) : in_reasoning_(reasoning), tools_(tools) {}
+  OutputParser(bool reasoning, const json& tools, bool stream_calls = false)
+      : in_reasoning_(reasoning), stream_calls_(stream_calls), tools_(tools) {}
+
+  struct CallPiece {
+    int index = 0;          // the call's place among the answer's calls
+    std::string name;       // on its first piece only
+    std::string arguments;  // the next part of its JSON text
+    bool last = false;      // the call is complete
+  };
 
   struct Delta {
     std::string reasoning;
     std::string content;
     std::vector<ToolCall> tool_calls;
+    std::vector<CallPiece> call_pieces;
   };
   Delta push(const std::string& text);
   Delta finish();
@@ -233,7 +254,21 @@ class OutputParser {
     bool in_run_ = false, tail_ = false;
   };
 
-  std::string convert_value(const std::string& function, const std::string& param, const std::string& raw) const;
+  // The call being streamed: what of its block has been sent.
+  struct OpenCall {
+    bool open = false;      // its name went out
+    bool any = false;       // a parameter went out
+    bool in_value = false;  // inside a parameter's value
+    bool text = false;      // the value is a string, sent as it comes
+    bool started = false;   // the newline after the parameter's tag has been read
+    size_t at = 0;          // the first byte of the block not sent or passed yet
+    std::string name, param;
+  };
+
+  std::string param_type(const std::string& function, const std::string& param) const;
+  json value_of(const std::string& function, const std::string& param, const std::string& raw) const;
+  void finish_call(Delta& d, const std::string& block, const ToolCall& call);
+  void stream_call(Delta& d, std::string_view block, bool complete);
   std::optional<ToolCall> parse_call(const std::string& block) const;
   bool offered(const std::string& function) const;
   bool callable(const ToolCall& call) const;
@@ -241,6 +276,9 @@ class OutputParser {
   Delta drain(bool final);
 
   bool in_reasoning_;
+  bool stream_calls_;
+  int calls_ = 0;  // the calls finished so far (stream_calls)
+  OpenCall call_;
   int skip_newlines_ = 0;
   json tools_;
   std::string buf_;
@@ -332,12 +370,16 @@ class StopScanner {
   // The text still held back, at the end of generation (empty once stopped).
   std::string finish();
   bool stopped() const { return stopped_; }
+  // The stop string that ended the text (empty until one did). Of several complete when it stopped, the one that starts
+  // first, then the first in the request's list.
+  const std::string& matched() const { return matched_; }
 
  private:
   std::vector<std::string> stops_;
   size_t hold_ = 0;      // the longest stop string's length - 1: the bytes that may still start one
   std::string pending_;  // generated, not yet emitted; it starts on a character boundary
   bool stopped_ = false;
+  std::string matched_;
 };
 
 }  // namespace ragon::serve

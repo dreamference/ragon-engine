@@ -19,9 +19,11 @@ const std::string kCallOpen = "<tool_call>";
 const std::string kCallClose = "</tool_call>";
 const std::string kFunctionOpen = "<function=";
 const std::string kParameterOpen = "<parameter=";
+const std::string kParameterClose = "</parameter>";
+const std::string kFunctionClose = "</function>";
 
 // Longest suffix of `s` that is a proper prefix of `tag` (text that might still become the tag).
-size_t partial_tag(const std::string& s, const std::string& tag) {
+size_t partial_tag(std::string_view s, std::string_view tag) {
   for (size_t n = std::min(s.size(), tag.size() - 1); n > 0; --n)
     if (s.compare(s.size() - n, n, tag, 0, n) == 0) return n;
   return 0;
@@ -42,7 +44,7 @@ T get_or(const json& body, const char* key, T dflt) {
 // The messages as production's chat endpoint hands them to the template: a tool message whose content is
 // a list of text parts becomes their text joined by spaces, and a final assistant message with string
 // content is sent as a user message (SGLang's handling when continue_final_message is off).
-json production_messages(const json& messages) {
+json production_messages(const json& messages, bool continue_final) {
   if (!messages.is_array()) return messages;
   json out = messages;
   for (json& m : out) {
@@ -58,7 +60,7 @@ json production_messages(const json& messages) {
     }
     m["content"] = joined;
   }
-  if (!out.empty() && out.back().is_object() && out.back().value("role", "") == "assistant" &&
+  if (!continue_final && !out.empty() && out.back().is_object() && out.back().value("role", "") == "assistant" &&
       out.back().contains("content") && out.back()["content"].is_string())
     out.back() = json{{"role", "user"}, {"content", out.back()["content"]}};
   return out;
@@ -79,6 +81,22 @@ std::string named_tool(const json& tool_choice) {
     return tool_choice["function"]["name"].get<std::string>();
   if (tool_choice.contains("name") && tool_choice["name"].is_string()) return tool_choice["name"].get<std::string>();
   return {};
+}
+
+// `continue_final_message`: whether the last message, an assistant turn, is continued rather than answered. A request it
+// cannot hold for is refused, never answered as if the field were absent.
+bool continues_final(const json& body) {
+  if (!body.contains("continue_final_message") || body["continue_final_message"].is_null()) return false;
+  if (!body["continue_final_message"].is_boolean()) throw std::invalid_argument("continue_final_message must be a boolean");
+  if (!body["continue_final_message"].get<bool>()) return false;
+  const json& messages = body["messages"];
+  if (!messages.is_array() || messages.empty() || !messages.back().is_object() ||
+      messages.back().value("role", "") != "assistant")
+    throw std::invalid_argument("continue_final_message needs an assistant message as the last one");
+  const json& last = messages.back();
+  if (last.contains("tool_calls") && !last["tool_calls"].empty())
+    throw std::invalid_argument("continue_final_message cannot continue a message with tool_calls");
+  return true;
 }
 
 json canonical_tools(const json& tools, const json& tool_choice) {
@@ -192,7 +210,12 @@ std::string StopScanner::push(const std::string& text) {
   // A stop string never starts in text already emitted: it would have to end in the held-back bytes,
   // and they are fewer than its length. So the search covers pending_ alone.
   size_t stop_at = std::string::npos;
-  for (const std::string& s : stops_) stop_at = std::min(stop_at, pending_.find(s));
+  for (const std::string& s : stops_) {
+    const size_t at = pending_.find(s);
+    if (at >= stop_at) continue;
+    stop_at = at;
+    matched_ = s;
+  }
   if (stop_at != std::string::npos) {
     stopped_ = true;
     std::string out = pending_.substr(0, stop_at);
@@ -353,8 +376,12 @@ Request parse_request(const json& sent, bool chat, bool vision, const char* unsu
     if (body.contains("parallel_tool_calls") && body["parallel_tool_calls"].is_boolean())
       r.parallel_tool_calls = body["parallel_tool_calls"].get<bool>();
     if (vision) opts.images = &r.image_urls;
-    r.prompt_text = render_chat(production_messages(body["messages"]), r.tools, opts);
-    r.reasoning = !opts.enable_thinking.has_value() || *opts.enable_thinking;
+    opts.continue_final_message = continues_final(body);
+    // A grammar starts with the answer, so it would ask for the whole JSON again after the part already written.
+    if (opts.continue_final_message && !r.response_format.is_null())
+      throw std::invalid_argument("continue_final_message cannot be combined with response_format");
+    r.prompt_text = render_chat(production_messages(body["messages"], opts.continue_final_message), r.tools, opts);
+    r.reasoning = !opts.continue_final_message && (!opts.enable_thinking.has_value() || *opts.enable_thinking);
   } else {
     if (!body.contains("prompt")) throw std::invalid_argument("prompt is required");
     const json& p = body["prompt"];
@@ -387,11 +414,22 @@ Request parse_request(const json& sent, bool chat, bool vision, const char* unsu
       throw std::invalid_argument("repetition_detection must be an object or a boolean");
     }
   }
+  if (chat && body.contains("thinking_token_budget") && !body["thinking_token_budget"].is_null()) {
+    const json& budget = body["thinking_token_budget"];
+    if (!budget.is_number_integer() || budget.get<long long>() < 0)
+      throw std::invalid_argument("thinking_token_budget must be an integer of at least 0");
+    r.thinking_budget = static_cast<int>(std::min<long long>(budget.get<long long>(), std::numeric_limits<int>::max()));
+  }
+  if (chat && body.contains("tool_stream") && !body["tool_stream"].is_null()) {
+    if (!body["tool_stream"].is_boolean()) throw std::invalid_argument("tool_stream must be a boolean");
+    r.tool_stream = body["tool_stream"].get<bool>();
+  }
   if (body.contains("ignore_eos") && !body["ignore_eos"].is_null()) {
     if (!body["ignore_eos"].is_boolean()) throw std::invalid_argument("ignore_eos must be a boolean");
     r.ignore_eos = body["ignore_eos"].get<bool>();
   }
   if (r.ignore_eos) {
+    if (r.thinking_budget >= 0) throw std::invalid_argument("ignore_eos cannot be combined with thinking_token_budget");
     // Without a cap the output would run to the end of the context (65,536 tokens at --max-context's default).
     if (r.max_tokens <= 0)
       throw std::invalid_argument("ignore_eos needs max_tokens or max_completion_tokens above 0");
@@ -617,14 +655,15 @@ OutputParser::Delta OutputParser::drain(bool final) {
       if (!call_follows) break;  // too little text yet to tell
       const size_t close = buf_.find(kCallClose);
       if (close == std::string::npos) {
+        if (stream_calls_ && !final) stream_call(d, std::string_view(buf_).substr(kCallOpen.size()), false);
         if (final) {
           // The answer ended inside the call. One whose `</function>` came before the end is a call the model
           // stopped short of closing (SWE-bench, sympy-13757: `</function>` and then the end of the turn), as
           // SGLang reads it; anything shorter is handed back as text.
           const std::string block = buf_.substr(kCallOpen.size());
           auto call = block.find("</function>") != std::string::npos ? parse_call(block) : std::nullopt;
-          if (call && callable(*call)) d.tool_calls.push_back(*call);
-          else emit_content(d, buf_);
+          if (call && callable(*call)) finish_call(d, block, *call);
+          else if (!call_.open) emit_content(d, buf_);
           buf_.clear();
         }
         break;
@@ -632,18 +671,102 @@ OutputParser::Delta OutputParser::drain(bool final) {
       const std::string block = buf_.substr(kCallOpen.size(), close - kCallOpen.size());
       buf_.erase(0, close + kCallClose.size());
       auto call = parse_call(block);
-      if (call && callable(*call)) d.tool_calls.push_back(*call);
+      if (call && callable(*call)) finish_call(d, block, *call);
       else emit_content(d, kCallOpen + block + kCallClose);  // the template's placeholder, or no call at all
       continue;
     }
     d.content += buf_;
     buf_.clear();
   }
-  if (!d.tool_calls.empty()) {
+  if (!d.tool_calls.empty() || !d.call_pieces.empty()) {
     // Text between or after calls is whitespace in practice; drop it rather than send stray newlines.
     if (strip(d.content).empty()) d.content.clear();
   }
   return d;
+}
+
+// A whole call, sent as one or, streamed, as what its pieces have not said yet.
+void OutputParser::finish_call(Delta& d, const std::string& block, const ToolCall& call) {
+  if (!stream_calls_) {
+    d.tool_calls.push_back(call);
+    return;
+  }
+  if (call.loose) d.call_pieces.push_back({calls_, call.name, call.arguments, true});  // known as a call only now
+  else stream_call(d, block, true);
+  call_ = {};
+  ++calls_;
+}
+
+// The next piece of the call whose block (the text after `<tool_call>`) has come this far, read as parse_call reads the
+// whole block. Text goes out once nothing that follows can change it: held back are the start of a tag that may end the
+// value, the value's last newline (the template's, not the value's) and, from a `</function>` on, everything, since it
+// ends a value the model left open unless a `</parameter>` still comes.
+void OutputParser::stream_call(Delta& d, std::string_view block, bool complete) {
+  constexpr size_t npos = std::string_view::npos;
+  CallPiece piece;
+  piece.index = calls_;
+  if (!call_.open) {
+    const size_t f = block.find_first_not_of(" \t\r\n");
+    if (f == npos || block.compare(f, kFunctionOpen.size(), kFunctionOpen) != 0) return;
+    const size_t end = block.find('>', f);
+    if (end == npos) return;
+    ToolCall call;
+    call.name = strip(std::string(block.substr(f + kFunctionOpen.size(), end - f - kFunctionOpen.size())));
+    if (!callable(call)) return;
+    call_.open = true;
+    call_.at = end + 1;
+    call_.name = piece.name = call.name;
+  }
+  // JSON string text without its quotes; escaping is per character, so pieces join to the whole's.
+  auto escaped = [](std::string_view s) {
+    const std::string q = dump_json(json(std::string(s)));
+    return q.substr(1, q.size() - 2);
+  };
+  const std::string next_open = "\n" + kParameterOpen;
+  std::string& out = piece.arguments;
+  while (true) {
+    if (!call_.in_value) {
+      const size_t p = block.find(kParameterOpen, call_.at);
+      const size_t end = p == npos ? npos : block.find('>', p);
+      if (end == npos) break;
+      call_.param = strip(std::string(block.substr(p + kParameterOpen.size(), end - p - kParameterOpen.size())));
+      call_.text = param_type(call_.name, call_.param) == "string";
+      out += (call_.any ? "," : "{") + dump_json(json(call_.param)) + (call_.text ? ":\"" : ":");
+      call_.any = call_.in_value = true;
+      call_.started = false;
+      call_.at = end + 1;
+    }
+    const size_t close = block.find(kParameterClose, call_.at);
+    size_t end = std::min(close, block.find(next_open, call_.at));
+    const size_t function_end = end == npos ? block.find(kFunctionClose, call_.at) : npos;
+    if (end == npos && complete) end = std::min(function_end, block.size());
+    if (end == npos) {
+      if (!call_.text) break;
+      std::string_view ready = block.substr(call_.at, std::min(function_end, block.size()) - call_.at);
+      if (function_end == npos)
+        ready.remove_suffix(std::max({partial_tag(ready, kParameterClose), partial_tag(ready, next_open),
+                                      partial_tag(ready, kFunctionClose), partial_tag(ready, kCallClose)}));
+      if (ready.empty()) break;
+      if (!call_.started && ready.front() == '\n') {
+        ready.remove_prefix(1);
+        ++call_.at;
+      }
+      call_.started = true;
+      if (!ready.empty() && ready.back() == '\n') ready.remove_suffix(1);
+      out += escaped(ready);
+      call_.at += ready.size();
+      break;
+    }
+    std::string_view rest = block.substr(call_.at, end - call_.at);
+    if (!call_.started && !rest.empty() && rest.front() == '\n') rest.remove_prefix(1);
+    if (!rest.empty() && rest.back() == '\n') rest.remove_suffix(1);
+    out += call_.text ? escaped(rest) + "\"" : dump_json(value_of(call_.name, call_.param, std::string(rest)));
+    call_.in_value = false;
+    call_.at = end == close ? close + kParameterClose.size() : end;
+  }
+  if (complete) out += call_.any ? "}" : "{}";
+  piece.last = complete;
+  if (!piece.name.empty() || !out.empty()) d.call_pieces.push_back(std::move(piece));
 }
 
 std::optional<ToolCall> OutputParser::parse_call(const std::string& block) const {
@@ -684,17 +807,15 @@ std::optional<ToolCall> OutputParser::parse_call(const std::string& block) const
     std::string value = block.substr(pend + 1, vend - pend - 1);
     if (!value.empty() && value.front() == '\n') value.erase(0, 1);
     if (!value.empty() && value.back() == '\n') value.pop_back();
-    const std::string converted = convert_value(call.name, name, value);
-    json parsed = json::parse(converted, nullptr, false);
-    args[name] = parsed.is_discarded() ? json(value) : parsed;
+    args[name] = value_of(call.name, name, value);
     pos = vend == close ? close + pclose.size() : vend;
   }
   call.arguments = args.dump();
   return call;
 }
 
-std::string OutputParser::convert_value(const std::string& function, const std::string& param,
-                                        const std::string& raw) const {
+// The type the tool's schema declares for a parameter; "string" for one it does not declare.
+std::string OutputParser::param_type(const std::string& function, const std::string& param) const {
   std::string type = "string";
   for (const json& t : tools_) {
     const json& fn = t.contains("function") ? t["function"] : t;
@@ -707,10 +828,14 @@ std::string OutputParser::convert_value(const std::string& function, const std::
       else type = "object";
     }
   }
-  if (type == "string") return json(raw).dump();
+  return type;
+}
+
+// A parameter's text as its JSON value: a string as it is, another type parsed, or its text when that fails.
+json OutputParser::value_of(const std::string& function, const std::string& param, const std::string& raw) const {
+  if (param_type(function, param) == "string") return json(raw);
   json parsed = json::parse(strip(raw), nullptr, false);
-  if (!parsed.is_discarded()) return parsed.dump();
-  return json(raw).dump();
+  return parsed.is_discarded() ? json(raw) : parsed;
 }
 
 }  // namespace ragon::serve
