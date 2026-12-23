@@ -183,6 +183,22 @@ def ask_tagged(client, records, tokens, **fields):
             result["usage"]["completion_tokens"])
 
 
+def logged(client, **fields):
+    """The chat answer to ENDS with logprobs, whole and streamed: its text, the tokens of its entries, its usage."""
+    body = {"model": client.model, "messages": [{"role": "user", "content": prompt(ENDS, LENGTH, 0)}], "max_tokens": 60,
+            "temperature": 0, "repetition_detection": False, "logprobs": True, "top_logprobs": 1, **fields}
+    whole = client.post("/v1/chat/completions", body)
+    choice, = whole["choices"]
+    _, events = client.stream("/v1/chat/completions", {**body, "stream": True, "stream_options": {"include_usage": True}})
+    chunks = [event["data"] for event in events if event["data"] != "[DONE]"]
+    parts = [choice for chunk in chunks for choice in chunk["choices"]]
+    text = "".join(part["delta"].get("content") or "" for part in parts)
+    entries = [entry for part in parts for entry in (part.get("logprobs") or {}).get("content") or []]
+    usage = [chunk["usage"] for chunk in chunks if chunk.get("usage")][-1]
+    return [(content, [entry["token"] for entry in log], used["completion_tokens"]) for content, log, used in (
+        (choice["message"]["content"], choice["logprobs"]["content"], whole["usage"]), (text, entries, usage))]
+
+
 def cut(tokens: int) -> str:
     """The first `tokens` tokens of AGAIN."""
     return "".join(re.findall(r"</think>|\.\n|.", AGAIN)[:tokens])
@@ -223,9 +239,14 @@ def test_think_end_elsewhere(tmp_path, draft):
         path = write_tagged(tmp_path / name, *after)
         flags = ["--draft", path / "drafter", *DRAFT] if draft else []
         with serve(path, *FLAGS[:4], "--max-context", 4096, "--prefix-kv-mb", 0, *flags) as client:
+            text, tokens = written[name]
+            assert logged(client, **OFF) == [(text, tokens, len(tokens))] * 2  # an entry for the dropped tag too
             return ask_tagged(client, ENDS, 60, temperature=0, **OFF)
 
+    letters = re.findall(r"\.\n|.", ONCE)
     inline = "".join(["B", "</think>"] * 30)  # the tag stands for A, whose record names B
+    written = {"inline": (inline, ["B", "</think>"] * 30),
+               "first": (ONCE, ["</think>", *letters]), "only": ("", ["</think>"])}
     assert answer("inline", ord("B")) == ("", inline, "length", 60)
     assert answer("first", ord("\n"), LINE) == ("", ONCE, "stop", len(ONCE))
     assert answer("only", ord("\n"), THINK_END) == ("", "", "stop", 1)
