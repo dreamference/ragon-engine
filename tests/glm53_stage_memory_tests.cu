@@ -6,7 +6,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdio>
-#include <new>
+#include <exception>
 #include <set>
 #include <string>
 
@@ -43,7 +43,7 @@ int main(int argc, char** argv) {
       bool threw = false;
       try {
         const Glm53StageModel st(std::string(argv[1]) + "/drafts", 3, 4, 8, 256, form, 1, {}, 3, false, true);
-      } catch (const std::bad_alloc& e) {
+      } catch (const std::exception& e) {
         threw = true;
         if (allowed < 0) std::printf("%s: %s\n", name, e.what());
       }

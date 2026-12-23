@@ -292,8 +292,8 @@ void drafted(const std::string& dir, int last, ragon::Glm53WeightFormat format, 
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc < 2 || argc > 4) {
-    std::fprintf(stderr, "usage: ragon-glm53-reuse-check CKPT_DIR [bf16|w8 [CHUNK]]\n");
+  if (argc < 2 || argc > 5) {
+    std::fprintf(stderr, "usage: ragon-glm53-reuse-check CKPT_DIR [bf16|w8 [CHUNK [2bit]]]\n");
     return 64;
   }
   const std::string dir = argv[1];
