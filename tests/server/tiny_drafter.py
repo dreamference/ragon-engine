@@ -315,8 +315,8 @@ def test_the_wait_is_short(tmp_path):
     records = [(key, "N" if key == "O" else value) for key, value in HELD]
     with serve(path, *FLAGS[:4], "--max-context", 32768, "--prefix-kv-mb", 0) as client:
         assert ask_tagged(client, records, 30000, temperature=0, **OFF) == ("", ONCE, "stop", len(ONCE) - 1)
-        passes, = re.findall(r"; (\d+) passes", client.log())
-        assert int(passes) < len(ONCE) + 16
+        passes = re.search(r"(?:; |\) steps )(\d+)(?= passes| in )", client.log())  # the CUDA server's line, or Metal's
+        assert int(passes[1]) < len(ONCE) + 16
 
 
 def test_a_stop_among_the_released_tokens(tmp_path):
