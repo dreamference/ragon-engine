@@ -163,7 +163,7 @@ int main(int argc, char** argv) try {
       std::ifstream config(fs::path(args.at("--ckpt")) / "config.json");
       // One 65,536-token session, as the plan's cache() holds.
       HalfProbe probe(half, dst, Geometry::read(Json::parse(config)), {runtime.data, half.runtime()},
-                      Device{DeviceLaunch{}, read, write, packed_zero}, ref, 65536, 64);
+                      Device{DeviceLaunch{}, read, write, packed_zero}, ref, 65536, 32);
       Journal journal(args.at("--work"), pin + " " + digest);
       const std::chrono::minutes limit(std::stoi(args.at("--minutes")));
       result = check_half(probe, journal, [&] { return std::chrono::steady_clock::now() - began > limit; });

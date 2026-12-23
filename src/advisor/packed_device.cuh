@@ -32,9 +32,9 @@ class PackedBuffer {
   ~PackedBuffer() {
     if (data) {
       if (pinned)
-        gpu::host_free(data);
+        (void)gpu::host_free(data);
       else
-        gpu::device_free(data);
+        (void)gpu::device_free(data);
     }
   }
   void allocate(size_t size, bool host = false) {

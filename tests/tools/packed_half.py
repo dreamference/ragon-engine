@@ -29,7 +29,7 @@ CASES = {
 def check(probe, pack, stage, pin, reference):
     digest = hashlib.sha256((reference / "reference.json").read_bytes()).hexdigest()
     # A chunk of five never lines up with the groups of four.
-    for chunk in (64, 5, 1):
+    for chunk in (32, 5, 1):
         args = [probe, pack, str(stage), pin, reference, digest, str(chunk)]
         if chunk == 5:
             args.append(pack / "work")

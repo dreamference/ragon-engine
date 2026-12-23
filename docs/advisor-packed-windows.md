@@ -68,9 +68,9 @@ The load record gives the planned terms, maximum sampled adapter-wide dedicated 
 
 On the first authorized Windows run, retain the `shared_bytes_before_pin` reading and the four `shared_bytes_after_pin` readings. The loader sums valid `GPU Process Memory(*)\Shared Usage` instances belonging to its PID. Missing or invalid process readings refuse admission. Each isolated 64 MiB pin may raise the reading by at most its own size. After the last pin, any rise above the measured baseline refuses the load, starting with the first device allocation. A missing reading is a reason to stop the run and record the refusal.
 
-The first run also checks two packed impulse inputs through one projection. Then each layer runs twice, in chunks of 64 tokens, with one full 65,536-token session resident:
+The first run also checks two packed impulse inputs through one projection. Then each layer runs twice, in chunks of 32 tokens, with one full 65,536-token session resident:
 
-- `forced`: on the reference's own input rows. The chosen experts and sparse groups must be the reference's. A choice may differ only where the reference's own margin is below 1e-4, and for at most 1 % of the tokens.
+- `forced`: on the reference's own input rows. The chosen experts and sparse groups must be the reference's. A choice may differ only where the reference's own margin is below 1e-4, and for at most 1 % of the tokens. `with_clear_margin` counts the differing choices that this margin does not excuse.
 - `free`: on the rows the previous layer left. At the last layer this is the half's boundary.
 
 In both runs the last eight tokens are repeated one at a time from the saved state and must leave the same bits as the prompt chunk. Each token of a forced layer and of the boundary must have cosine similarity at least 0.9999 and relative L2 error at most 0.015. The back half then checks the stream mean with its norm, the logits and the pick of the last eight tokens, from the reference's rows and from its own.

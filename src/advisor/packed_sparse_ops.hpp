@@ -96,7 +96,7 @@ struct SelectTokens {
   int* counts;  // [M]
   PACKED_HD static uint32_t order(float f) {
     uint32_t u;
-    memcpy(&u, &f, sizeof u);
+    __builtin_memcpy(&u, &f, sizeof u);
     return u & 0x80000000u ? ~u : u | 0x80000000u;
   }
   PACKED_HD void operator()(int m) const {

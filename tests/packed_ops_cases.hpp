@@ -10,7 +10,7 @@ namespace ragon::advisor::packed {
 #endif
 
 constexpr const char* kCases[]{"linear", "mHC", "KDA", "activation rounding", "routing",
-                                "experts", "sparse selection", "pooled keys"};
+                                "experts", "sparse selection", "pooled keys", "wide sums"};
 struct OperatorCase {
   int* errors;
   CASE_HD void operator()(int kind) const {
@@ -118,7 +118,7 @@ struct OperatorCase {
       SelectTokens{scores, 6, 7, 3, tokens, &count}(0);
       ok = ok && count == 7;
       for (int i = 0; i < 7; ++i) ok = ok && tokens[i] == i;
-    } else {
+    } else if (kind == 7) {
       // A group split over two chunks: positions 0-1 come from the tail, 2-3 from the chunk, whose last token opens
       // the next group.
       Bf tail[8]{}, pooled[2]{};
@@ -137,6 +137,21 @@ struct OperatorCase {
       float score[2]{-1, -1};
       for (int g = 0; g < 2; ++g) GroupScore{&query, &weight, pooled, score, 3, 2, 1, 1}(g);
       ok = ok && score[0] == 6.f && score[1] == -1.f;
+    } else {
+      // Beside a term of 2^24, F32 drops each following 1. The norm and the gate sums must keep all of them.
+      Bf x[80]{};
+      for (int i = 1; i < 79; ++i) x[i] = bf(1);
+      x[0] = bf(4096);
+      float inverse = 0;
+      Norm{x, nullptr, nullptr, 80, &inverse}(0);
+      ok = inverse == 1.f / sqrtf(16777294.f / 80 + 1e-5f) && inverse != 1.f / sqrtf(16777216.f / 80 + 1e-5f);
+      x[0] = bf(16777216.f), x[79] = bf(-16777216.f);
+      uint8_t ones[80]{};
+      for (auto& w : ones) w = 1;
+      const float unit = 1;
+      float gate = 0;
+      HcProject{{ones, nullptr, &unit, 80, false}, x, &unit, &gate}(0);
+      ok = ok && gate == 78.f;
     }
     errors[kind] = !ok;
   }

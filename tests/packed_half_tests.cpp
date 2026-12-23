@@ -1,4 +1,5 @@
 #include <array>
+#include <cstring>
 #include <memory>
 #include <utility>
 
@@ -19,8 +20,8 @@ struct CpuLaunch {
 };
 struct CpuDestination : PackedDestination {
   std::vector<uint8_t> weights;
-  std::array<std::array<uint8_t, 256>, 4> windows;
-  explicit CpuDestination(size_t bytes) : weights(bytes) {}
+  std::array<std::vector<uint8_t>, 4> windows;
+  CpuDestination(size_t bytes, size_t window) : weights(bytes) { windows.fill(std::vector<uint8_t>(window)); }
   uint8_t* host(size_t lane) override { return windows.at(lane).data(); }
   uintptr_t address(size_t off) const override { return reinterpret_cast<uintptr_t>(weights.data() + off); }
   void copy(size_t off, const void* src, size_t n) override { std::memcpy(&weights.at(off), src, n); }
@@ -63,7 +64,7 @@ int main(int argc, char** argv) try {
 #endif
   };
 #else
-  CpuDestination dst(half.weights);
+  CpuDestination dst(half.weights, window);
   const auto buf = std::make_unique_for_overwrite<uint8_t[]>(workspace);
   Workspace mem{buf.get(), workspace};
   CpuLaunch launch;

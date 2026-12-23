@@ -3,7 +3,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
 #define PACKED_HD __host__ __device__
@@ -13,15 +12,16 @@
 
 namespace ragon::advisor::packed {
 using Bf = uint16_t;
+// The builtin, because HIP has no memcpy for device code.
 PACKED_HD inline float real(Bf b) {
   uint32_t bits = uint32_t(b) << 16;
   float f;
-  memcpy(&f, &bits, sizeof f);
+  __builtin_memcpy(&f, &bits, sizeof f);
   return f;
 }
 PACKED_HD inline Bf bf(float f) {
   uint32_t bits;
-  memcpy(&bits, &f, sizeof bits);
+  __builtin_memcpy(&bits, &f, sizeof bits);
   return Bf((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
 }
 PACKED_HD inline float rounded(float x) { return real(bf(x)); }
@@ -119,6 +119,7 @@ struct Lookup {
 };
 
 // One work item per row. The row's arithmetic is the same in a prompt chunk and in a decode step.
+// The sum is F64: 16,384 squares added one by one in F32 end up to 6e-6 off, enough to move BF16 roundings.
 struct Norm {
   const Bf* input;
   const Bf* weight;
@@ -127,15 +128,16 @@ struct Norm {
   float* inverse;
   PACKED_HD void operator()(int m) const {
     const Bf* row = input + size_t(m) * size;
-    float sum = 0;
+    double sum = 0;
     for (int d = 0; d < size; ++d) sum += real(row[d]) * real(row[d]);
-    const float inv = 1.f / sqrtf(sum / size + 1e-5f);
+    const float inv = 1.f / sqrtf(float(sum / size) + 1e-5f);
     if (inverse) inverse[m] = inv;
     if (out)
       for (int d = 0; d < size; ++d) out[size_t(m) * size + d] = bf(rounded(real(row[d]) * inv) * real(weight[d]));
   }
 };
 
+// F64 for the same reason as Norm: these 24 sums set the weights of whole streams.
 struct HcProject {
   Matrix fn;
   const Bf* x;
@@ -144,9 +146,9 @@ struct HcProject {
   PACKED_HD void operator()(int index) const {
     const int m = index / 24, j = index % 24;
     const Bf* row = x + size_t(m) * fn.columns;
-    float sum = 0;
+    double sum = 0;
     for (int i = 0; i < fn.columns; ++i) sum += (real(row[i]) * inverse[m]) * fn.unit(j, i);
-    f[index] = sum * fn.scale_at(j);
+    f[index] = float(sum) * fn.scale_at(j);
   }
 };
 struct HcMix {

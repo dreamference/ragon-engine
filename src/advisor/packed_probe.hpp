@@ -95,8 +95,9 @@ struct Device {
 template <class Dev>
 class HalfProbe {
  public:
-  // The longest prompt chunk. Windows resets a GPU whose kernel runs for 2 seconds; 64 rows stay far below that.
-  static constexpr int kChunk = 64;
+  // The longest prompt chunk. Windows resets a GPU whose kernel runs for 2 seconds. On a DGX Spark all kernels of one
+  // real-width layer take about 0.6 seconds together for 32 rows.
+  static constexpr int kChunk = 32;
 
   HalfProbe(const PackedHalf& half, const PackedDestination& dst, const Geometry& geometry, Workspace memory, Dev dev,
             const Reference& ref, size_t context, int chunk)
@@ -155,10 +156,12 @@ class HalfProbe {
     dev_.launch(int(state.moving_bytes), CopyBytes{saved_, state.moving});
     Choices again;
     pass(l, state, stepped, prompt, tokens_, 1, stepped, checks, again, again);
-    const bool same = stepped == rows && !again.clear;
-    const bool ok = picks.passes(tokens_) && groups.passes(tokens_) && !checks.projection.failed && same;
+    const bool same = stepped == rows;
+    const bool chosen = picks.passes(tokens_) && groups.passes(tokens_) && !again.clear;
+    const bool ok = chosen && !checks.projection.failed && same;
     std::cout << "layer=" << l << (forced ? " forced" : " free") << " picks_differ=" << picks.differ
-              << " groups_differ=" << groups.differ << " projection_l2=" << checks.projection.relative
+              << " groups_differ=" << groups.differ << " with_clear_margin=" << picks.clear + groups.clear
+              << " projection_l2=" << checks.projection.relative
               << " decode_equals_prefill=" << same << (ok ? "" : " FAIL") << "\n";
     return ok;
   }
