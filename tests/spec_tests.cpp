@@ -20,6 +20,7 @@
 #include "core/walk.hpp"
 #include "core/sampling.hpp"
 #include "serve/stop_ban.hpp"
+#include "serve/thinking_budget.hpp"
 
 namespace {
 
@@ -969,6 +970,125 @@ bool check_stop_ban() {
   return ok;
 }
 
+// thinking_token_budget (serve/thinking_budget.hpp) over the toy vocabulary, 60 standing in for </think> and the toy
+// grammar for the answer. Along random outputs: before </think> every id is allowed while the budget lasts and then
+// only </think>; after it the grammar's own mask holds, or without a grammar the constraint has ended. A rollback of
+// any length, over </think> too, gives the state of the shorter output. The chain, fixed and tree walks leave the
+// state as it was and take no draft past the budget.
+bool check_thinking_budget() {
+  bool ok = true;
+  constexpr int kEnd = 60;
+  using ragon::serve::ThinkingBudget;
+  std::mt19937_64 rng(43);
+  int crossed = 0, forced = 0;
+  for (int trial = 0; trial < 3000; ++trial) {
+    const int budget = trial % 7;
+    const bool grammar = trial % 2 == 0;
+    auto fresh = [&](const std::vector<int>& ids) {
+      auto c = std::make_unique<ThinkingBudget>(kToyWords, budget, kEnd, grammar ? std::make_shared<ToyConstraint>() : nullptr);
+      for (int id : ids) ok &= c->accept(id);
+      return c;
+    };
+    auto mask = [&](ThinkingBudget& c) {
+      std::vector<int32_t> m(kToyWords, 0);
+      c.fill(m.data());
+      return m;
+    };
+    auto same = [&](ThinkingBudget& a, ThinkingBudget& b) { return a.terminated() == b.terminated() && mask(a) == mask(b); };
+    auto c = fresh({});
+    std::vector<int> ids;
+    for (int step = 0; step < 14 && !c->terminated(); ++step) {
+      const auto at = std::find(ids.begin(), ids.end(), kEnd);
+      const auto m = mask(*c);
+      ToyConstraint answer;
+      if (at != ids.end())
+        for (auto i = at + 1; i != ids.end(); ++i) answer.accept(*i);
+      std::vector<int> allowed;
+      for (int id = 0; id < kToyV; ++id) {
+        const bool want = at != ids.end() ? !grammar || answer.allows(id) : int(ids.size()) < budget || id == kEnd;
+        ok &= ragon::mask_allows(m.data(), id) == want;
+        if (want) allowed.push_back(id);
+      }
+      forced += at == ids.end() && allowed.size() == 1;
+      if (at == ids.end() && int(ids.size()) >= budget) ok &= !c->accept(0);
+      const int id = allowed[rng() % allowed.size()];
+      ok &= c->accept(id);
+      ids.push_back(id);
+      if (rng() % 3 == 0) {
+        const size_t n = rng() % (ids.size() + 1);
+        crossed += std::find(ids.end() - n, ids.end(), kEnd) != ids.end() && ids[ids.size() - n] != kEnd;
+        c->rollback(int(n));
+        ids.resize(ids.size() - n);
+        ok &= same(*c, *fresh(ids));
+      }
+    }
+    // The walks from a state inside the span.
+    std::vector<int> before(rng() % (budget + 1), 1);
+    auto state = fresh(before), untouched = fresh(before);
+    const int left = budget - int(before.size());
+    const int E = 1 + trial % 11;
+    Lattice l = random_lattice(rng, E, 4, kEnd - 1);  // no candidate is </think>
+    std::vector<int32_t> masks(size_t(E + 1) * kToyWords, 0);
+    ragon::ChainWalk w;
+    w.E = E;
+    w.K = l.K;
+    w.cand = l.cand.data();
+    w.scores = l.scores.data();
+    w.con = state.get();
+    w.armed = true;
+    w.masks = masks.data();
+    w.words = kToyWords;
+    ragon::walk_chain(w, rng);
+    ok &= w.cut == std::min(E, left) && same(*state, *untouched);
+    // Only a row at the budget has a mask: a step that ends before it runs as without a constraint.
+    ok &= w.masked == (left <= E);
+    for (int e = 0; e <= E; ++e) ok &= bool(w.filled[e]) == (e == left);
+    std::vector<int> lookup(E, 2);
+    ragon::FixedWalk f;
+    f.tokens = lookup.data();
+    f.E = E;
+    f.con = state.get();
+    f.armed = true;
+    f.masks = masks.data();
+    f.words = kToyWords;
+    ragon::walk_fixed(f);
+    ok &= f.cut == std::min(E, left) && f.masked == (left <= E) && same(*state, *untouched);
+    // A path tree of E drafts, </think> after each of its nodes as a second child: the drafts past the budget are dead,
+    // </think> never is while its parent lives.
+    std::vector<int> token(1 + 2 * E, 3);
+    std::vector<std::vector<int>> children(1 + 2 * E);
+    for (int e = 0; e < E; ++e) {
+      children[e] = {e + 1, E + 1 + e};
+      token[E + 1 + e] = kEnd;
+    }
+    std::vector<int32_t> tree_masks(token.size() * kToyWords, 0);
+    ragon::TreeMaskWalk t;
+    t.token = &token;
+    t.children = &children;
+    t.con = state.get();
+    t.armed = true;
+    t.masks = tree_masks.data();
+    t.words = kToyWords;
+    ragon::walk_tree(t);
+    for (int e = 0; e < E && e <= left; ++e) ok &= bool(t.dead[e + 1]) == (e >= left) && !t.dead[E + 1 + e];
+    ok &= same(*state, *untouched);
+    if (grammar) continue;
+    // After </think> without a grammar the answer is drafted and accepted as without a constraint: no cut, no mask, no
+    // dead node, whatever the drafts are.
+    ok &= state->accept(kEnd);
+    w.con = f.con = t.con = state.get();
+    ragon::walk_chain(w, rng);
+    ragon::walk_fixed(f);
+    ragon::walk_tree(t);
+    ok &= w.cut == E && !w.masked && f.cut == E && !f.masked && !t.masked;
+    ok &= std::count(t.dead.begin(), t.dead.end(), 1) == 0;
+  }
+  ok &= crossed > 100 && forced > 1000;
+  std::printf("thinking budget: the span ends in time, then the answer's grammar (%d rollbacks over its end) %s\n",
+              crossed, ok ? "ok" : "FAIL");
+  return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -990,6 +1110,7 @@ int main() {
   ok &= check_dead_accept();
   ok &= check_masked_tree_greedy();
   ok &= check_stop_ban();
+  ok &= check_thinking_budget();
   std::printf(ok ? "all spec tests passed\n" : "SPEC TESTS FAILED\n");
   return ok ? 0 : 1;
 }

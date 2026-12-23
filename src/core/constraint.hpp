@@ -18,6 +18,8 @@ class TokenConstraint {
   virtual int words() const = 0;
   // Writes the allowed ids after the tokens accepted so far into mask[0, words()).
   virtual void fill(int32_t* mask) = 0;
+  // Every id is allowed next: the engine then chooses that token as for a request without a constraint, no mask filled.
+  virtual bool allows_all() const { return false; }
   // Advances by one token; false (state unchanged) when the grammar refuses it.
   virtual bool accept(int id) = 0;
   // Undoes the last n accepted tokens.

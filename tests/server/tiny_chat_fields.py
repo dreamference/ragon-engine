@@ -1,0 +1,234 @@
+"""The chat fields a client adapter needs, on a real server: the prompt's token count, the stop string that matched, a
+continued last turn, a thinking budget, tool-call arguments while they are written, and the cached prompt tokens. Run
+explicitly with RAGON_SERVE_BIN."""
+
+import json
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+
+from conftest import stream_chat_parts
+from tiny_checkpoint import write_checkpoint
+from tiny_server import running_server
+
+CHAT, TOKENIZE = "/v1/chat/completions", "/tokenize"
+FLAGS = ["--sessions", "1", "--batch", "1", "--max-context", "2048", "--no-kv-pages", "--prefix-kv-mb", "0"]
+USER = {"role": "user", "content": "Reply."}
+NO_THINKING = {"enable_thinking": False}
+FUNCTION = {"name": "lookup", "description": "Finds a key.",
+            "parameters": {"type": "object", "properties": {"key": {"type": "string"}}, "required": ["key"]}}
+OTHER = {"name": "other", "parameters": {"type": "object", "properties": {}}}
+TOOLS = [{"type": "function", "function": function} for function in (FUNCTION, OTHER)]
+CALL = ["<tool_call>\n", "<function=lookup>\n", "<parameter=key>\n", "first ", "\"second\"\n", "third",
+        "\n</parameter>\n", "</function>\n</tool_call>"]
+
+
+@pytest.fixture(scope="module")
+def server(tmp_path_factory):
+    """Its greedy reply is "OK"; it never ends its thinking by itself, so with thinking on that is its thinking."""
+    path = tmp_path_factory.mktemp("tiny-fields")
+    write_checkpoint(path, context=2048)
+    with running_server(path, *FLAGS) as client:
+        yield client
+
+
+@pytest.fixture(scope="module")
+def caller(tmp_path_factory):
+    """Its greedy reply is one call of `lookup`, CALL's tokens."""
+    path = tmp_path_factory.mktemp("tiny-caller")
+    write_checkpoint(path, tool_call=True, pieces=CALL)
+    with running_server(path, *FLAGS) as client:
+        yield client
+
+
+def ask(client, **fields):
+    return {"model": client.model, "messages": [USER], "max_tokens": 32, "temperature": 0, **fields}
+
+
+def finish_chunk(events):
+    chunk, = (e["data"]["choices"][0] for e in events
+              if e["data"] != "[DONE]" and e["data"]["choices"] and e["data"]["choices"][0]["finish_reason"])
+    return chunk
+
+
+HISTORY = [{"role": "system", "content": "Be brief."}, USER,
+           {"role": "assistant", "content": "", "tool_calls": [
+               {"id": "c1", "type": "function", "function": {"name": "lookup", "arguments": '{"key": "é"}'}}]},
+           {"role": "tool", "tool_call_id": "c1", "content": "found"}]
+
+
+@pytest.mark.parametrize("fields", [
+    {}, NO_THINKING, {"reasoning_effort": "high"}, {"tools": TOOLS}, {"tools": TOOLS, "tool_choice": "none"},
+    {"tools": TOOLS, "tool_choice": {"type": "function", "function": {"name": "other"}}},
+    {"messages": HISTORY, "tools": TOOLS},
+    {"messages": [USER, {"role": "assistant", "content": "Well, "}], "continue_final_message": True},
+], ids=["plain", "no-thinking", "effort", "tools", "tools-none", "tools-named", "history", "continued"])
+def test_tokenize_counts_the_prompt_the_model_reads(server, fields):
+    body = ask(server, **fields)
+    counted = server.post(TOKENIZE, body)
+    assert set(counted) == {"tokens", "count", "max_model_len"} and counted["max_model_len"] == 2048
+    assert counted["count"] == len(counted["tokens"]) > 0
+    assert server.post(CHAT, {**body, "max_tokens": 1})["usage"]["prompt_tokens"] == counted["count"]
+
+
+def test_tokenize_sees_the_tools(server):
+    without, with_tools = (server.post(TOKENIZE, ask(server, **more))["count"] for more in ({}, {"tools": TOOLS}))
+    assert with_tools > without + len(json.dumps(FUNCTION))
+
+
+def test_tokenize_answers_without_running(server):
+    # A prompt over the context is counted; max_tokens is not needed; a raw prompt is a completions body's.
+    long = {"messages": [{"role": "user", "content": "x" * 5000}]}
+    assert server.post(TOKENIZE, long)["count"] > 5000
+    assert server.request(CHAT, {**long, "max_tokens": 1})[0] == 400
+    assert server.post(TOKENIZE, {"prompt": "OK"}) == {"tokens": [79, 75], "count": 2, "max_model_len": 2048}
+    for body, status in (({}, 400), ({"messages": []}, 400), ({"messages": [USER], "model": "other+x"}, 404)):
+        assert server.request(TOKENIZE, body)[0] == status
+
+
+@pytest.mark.parametrize("stop, text, matched", [("K", "O", "K"), (["never", "K"], "O", "K"), (["OK", "O"], "", "O"),
+                                                 (["never"], "OK", None), (None, "OK", None)])
+def test_matched_stop(server, stop, text, matched):
+    body = ask(server, stop=stop, return_matched_stop=True, **NO_THINKING)
+    choice, = server.post(CHAT, body)["choices"]
+    assert (choice["message"]["content"], choice["finish_reason"]) == (text, "stop")
+    assert choice.get("matched_stop") == matched and ("matched_stop" in choice) == (matched is not None)
+    status, events = server.stream(CHAT, {**body, "stream": True})
+    assert status == 200 and stream_chat_parts(events)[0] == text
+    end = finish_chunk(events)
+    assert end["finish_reason"] == "stop" and end.get("matched_stop") == matched
+    assert ("matched_stop" in end) == (matched is not None)
+    assert server.request(CHAT, {**body, "return_matched_stop": "yes"})[0] == 400
+
+
+@pytest.mark.parametrize("asked", [None, False, True])
+def test_matched_stop_is_named_only_when_asked(server, asked):
+    chat = ask(server, stop="K", return_matched_stop=asked, **NO_THINKING)
+    raw = ask(server, prompt=server.post(TOKENIZE, chat)["tokens"], stop="K", return_matched_stop=asked)
+    del raw["messages"]
+    if asked is None:
+        del chat["return_matched_stop"], raw["return_matched_stop"]
+    for path, body in ((CHAT, chat), ("/v1/completions", raw)):
+        choice, = server.post(path, body)["choices"]
+        end = finish_chunk(server.stream(path, {**body, "stream": True})[1])
+        assert choice["finish_reason"] == end["finish_reason"] == "stop"
+        assert (choice.get("text") or choice["message"]["content"]) == "O"
+        assert [c.get("matched_stop") for c in (choice, end)] == ["K" if asked else None] * 2
+        assert ("matched_stop" in choice, "matched_stop" in end) == (bool(asked),) * 2
+
+
+def test_last_turn_is_continued(server):
+    turn = [USER, {"role": "assistant", "content": "I say O"}]
+    body = ask(server, messages=turn, continue_final_message=True)
+    message = server.post(CHAT, body)["choices"][0]["message"]
+    assert message["content"] == "K" and "reasoning_content" not in message  # thinking is on, and is over
+    content, reasoning, *_ = stream_chat_parts(server.stream(CHAT, {**body, "stream": True})[1])
+    assert (content, reasoning) == ("K", "")
+    # Without the field the turn is a user message, answered from the start.
+    answered = server.post(CHAT, ask(server, messages=turn, **NO_THINKING))["choices"][0]["message"]
+    assert answered["content"] == "OK"
+    assert server.request(CHAT, ask(server, continue_final_message=True))[0] == 400
+
+
+@pytest.mark.parametrize("budget, thought, answer", [(None, "OK", ""), (0, "", "OK"), (1, "O", "OK"), (2, "OK", "OK"),
+                                                     (3, "OK", "")])
+def test_thinking_budget(server, budget, thought, answer):
+    # Budget 3: this model ends its turn after two tokens, inside its thinking, which a budget does not change.
+    body = ask(server, thinking_token_budget=budget)
+    result = server.post(CHAT, body)
+    message = result["choices"][0]["message"]
+    assert (message.get("reasoning_content", ""), message["content"]) == (thought, answer)
+    assert result["usage"]["completion_tokens_details"]["reasoning_tokens"] == len(thought) + bool(answer)
+    content, reasoning, *_ = stream_chat_parts(server.stream(CHAT, {**body, "stream": True})[1])
+    assert (reasoning, content) == (thought, answer)
+
+
+def test_a_budget_ends_with_its_request(tmp_path):
+    # A second choice that ends on its first token leaves its session at once; the requests that take the sessions next
+    # have no budget. Without structured output nothing else replaces a constraint left on a session.
+    write_checkpoint(tmp_path, context=2048)
+    flags = ["--sessions", "4", "--batch", "4", "--max-context", "2048", "--no-kv-pages", "--prefix-kv-mb", "0"]
+    with running_server(tmp_path, *flags, env={"RAGON_STRUCTURED": "0"}) as client, ThreadPoolExecutor(4) as pool:
+        for _ in range(3):
+            short = client.post(CHAT, ask(client, n=2, max_tokens=1, thinking_token_budget=1))
+            assert [c["message"]["reasoning_content"] for c in short["choices"]] == ["O", "O"]
+            after = list(pool.map(lambda _: client.post(CHAT, ask(client)), range(4)))
+            assert [a["choices"][0]["message"].get("reasoning_content") for a in after] == ["OK"] * 4
+
+
+def test_thinking_budget_then_a_grammar(server):
+    body = ask(server, thinking_token_budget=1, response_format={"type": "json_schema", "json_schema": {
+        "name": "sample", "schema": {"type": "object", "additionalProperties": False, "required": ["a"],
+                                     "properties": {"a": {"const": 1}}}}}, max_tokens=1000)
+    message = server.post(CHAT, body)["choices"][0]["message"]
+    assert message["reasoning_content"] == "O" and json.loads(message["content"]) == {"a": 1}
+
+
+def test_thinking_budget_without_thinking(server):
+    choice, = server.post(CHAT, ask(server, thinking_token_budget=1, **NO_THINKING))["choices"]
+    assert choice["message"]["content"] == "OK"
+    assert server.request(CHAT, ask(server, thinking_token_budget=-1))[0] == 400
+    assert server.request(CHAT, ask(server, thinking_token_budget=1, ignore_eos=True))[0] == 400
+
+
+def test_tool_arguments_are_streamed(caller):
+    body = ask(caller, tools=TOOLS, **NO_THINKING)
+    whole, = caller.post(CHAT, {**body, "tool_stream": True})["choices"][0]["message"]["tool_calls"]
+    arguments = whole["function"]["arguments"]
+    assert json.loads(arguments) == {"key": 'first "second"\nthird'}
+
+    status, events = caller.stream(CHAT, {**body, "stream": True, "tool_stream": True})
+    assert status == 200, events
+    content, _, calls, finishes, _, done = stream_chat_parts(events)
+    assert not content and finishes == ["tool_calls"] and done
+    first, *rest = calls
+    assert first["id"] and first["type"] == "function" and first["function"]["name"] == "lookup"
+    assert all(set(call) == {"index", "function"} and set(call["function"]) == {"arguments"} for call in rest)
+    pieces = [call["function"]["arguments"] for call in calls]
+    assert "".join(pieces) == arguments and {call["index"] for call in calls} == {0}
+    assert pieces == ["{", '"key":"', "first ", '\\"second\\"', "\\nthird", '"', "}"]
+
+    # Without the field the call comes at once, at its end.
+    call, = stream_chat_parts(caller.stream(CHAT, {**body, "stream": True})[1])[2]
+    assert call["id"] and call["function"] == {"name": "lookup", "arguments": arguments}
+
+
+@pytest.mark.parametrize("tokens, written", [(2, "{"), (3, '{"key":"'), (5, '{"key":"first \\"second\\"')])
+def test_a_cut_call_is_left_unfinished(caller, tokens, written):
+    body = ask(caller, tools=TOOLS, stream=True, tool_stream=True, max_tokens=tokens, **NO_THINKING)
+    content, _, calls, finishes, _, _ = stream_chat_parts(caller.stream(CHAT, body)[1])
+    assert not content and finishes == ["length"]
+    assert calls[0]["function"]["name"] == "lookup"
+    assert "".join(call["function"]["arguments"] for call in calls) == written
+    with pytest.raises(json.JSONDecodeError):
+        json.loads("".join(call["function"]["arguments"] for call in calls))
+
+
+@pytest.mark.parametrize("pieces, written", [
+    (CALL[:2], "{"), ([*CALL[:3], "cat </function>", " and more"], '{"key":"cat </function> and more'),
+    ([*CALL[:3], "echo '", "</tool_call>", "' > f"], '{"key":"echo \'</tool_call>\' > f'),
+    ([*CALL[:2], CALL[-1]], "{}")], ids=["name", "function-quoted", "call-quoted", "no-arguments"])
+def test_only_a_finished_call_is_a_call(tmp_path, pieces, written):
+    """The model ends its turn by itself after `pieces`; the grammar, which forbids that inside a call, is off."""
+    write_checkpoint(tmp_path, tool_call=True, pieces=pieces)
+    with running_server(tmp_path, *FLAGS, env={"RAGON_STRUCTURED": "0"}) as client:
+        body = ask(client, tools=TOOLS, stream=True, tool_stream=True, **NO_THINKING)
+        _, _, calls, finishes, _, _ = stream_chat_parts(client.stream(CHAT, body)[1])
+    arguments = "".join(call["function"]["arguments"] for call in calls)
+    assert calls[0]["function"]["name"] == "lookup"
+    if written == "{}":
+        assert (arguments, finishes) == (written, ["tool_calls"])
+        return
+    assert finishes == ["stop"] and arguments and written.startswith(arguments)
+    with pytest.raises(json.JSONDecodeError):
+        json.loads(arguments)
+
+
+def test_cached_tokens(server):
+    body = ask(server, messages=[{"role": "user", "content": "Cache this. " * 20}], **NO_THINKING)
+    first = server.post(CHAT, body)["usage"]
+    events = server.stream(CHAT, {**body, "stream": True, "stream_options": {"include_usage": True}})[1]
+    usage, = stream_chat_parts(events)[4]
+    assert first["prompt_tokens"] == usage["prompt_tokens"]
+    cached = [u["prompt_tokens_details"]["cached_tokens"] for u in (first, usage)]
+    assert cached[0] < cached[1] <= usage["prompt_tokens"] and cached[1] > usage["prompt_tokens"] // 2, cached

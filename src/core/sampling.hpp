@@ -58,7 +58,8 @@ inline bool mask_allows(const int32_t* mask, int id) { return (uint32_t(mask[id 
 
 // sample_logits' draw, from a row's top k values (descending) and their ids, for a temperature above zero and no
 // penalties: the same token from the same generator, so a row sampled from its top k on the GPU is one sampled from
-// all its logits (Engine::step_batch). Equal values may sit in another order; the distribution does not change.
+// all its logits (Engine::step_batch), unless values are equal: the two orders of equal values differ, and with them
+// which ids top-k and top-p keep.
 int sample_topk(std::span<const float> vals, std::span<const int> ids, const SamplingParams& p, std::mt19937_64& rng);
 
 }  // namespace ragon
