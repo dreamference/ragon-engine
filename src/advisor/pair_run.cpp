@@ -199,6 +199,7 @@ std::string link_manifest(const PairSettings& s) {
   std::string m = "glm53 ckpt " + s.ckpt.dump() +
                   (shared ? " stage cuts " + nlohmann::json(s.stage_cuts).dump() : " cut " + std::to_string(s.cut)) +
                   " of " + std::to_string(s.layers) + " weights " + glm53_weight_format_name(s.weights);
+  if (s.low_head) m += " draft head 2bit";
   if (s.reuse_bytes > 0) m += " reuse " + std::to_string(PrefixReuse::kStride);
   if (shared || s.reuse_bytes > 0) m += " chunk " + std::to_string(s.chunk);
   return m;
@@ -215,6 +216,7 @@ nlohmann::ordered_json run_identity(const PairSettings& s, const std::string& bu
   r["max_chunk"] = s.chunk;
   // A run with reuse is another arm of an A/B: its answers must not be taken for a run's without it.
   if (s.reuse_bytes > 0) r["reuse_mb"] = s.reuse_bytes >> 20;
+  if (s.low_head) r["draft_head"] = "2bit";  // the same tokens, other timings
   return r;
 }
 

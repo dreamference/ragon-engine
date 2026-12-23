@@ -1591,6 +1591,19 @@ void test_weights_setting() {
   expect(read_answered(same, run_identity(w8, "aa")).size() == 1, "weights: a resume with the same setting is kept");
   expect(refused([&] { std::istringstream in(line.dump()); read_answered(in, run_identity(bf16, "aa")); }, "weights"),
          "weights: a resume with the other setting is refused");
+  // The draft head: 2bit is named, so a pair that differs in it is refused either way round and neither arm resumes the
+  // other's answers; a pair without the option has the manifest and the record it had before there was one.
+  PairSettings low = bf16;
+  low.low_head = true;
+  expect(connects(low, low, &why), "draft head: a pair with 2bit on both stages connects (" + why + ")");
+  expect(!connects(low, bf16, &why) && why.find("manifest") != std::string::npos,
+         "draft head: stage 0 2bit against stage 1 full is refused (" + why + ")");
+  expect(!connects(bf16, low, &why) && why.find("manifest") != std::string::npos,
+         "draft head: stage 0 full against stage 1 2bit is refused (" + why + ")");
+  expect(link_manifest(bf16).find("draft") == std::string::npos && !run_identity(bf16, "aa").contains("draft_head"),
+         "draft head: full is not named");
+  expect(run_identity(low, "aa").at("draft_head") == "2bit" && run_identity(low, "aa") != run_identity(bf16, "aa"),
+         "draft head: the run record names 2bit");
   // A shared split names every cut and the chunk beside the weights; the Spark pair's record has no such key.
   PairSettings cuts = bf16;
   cuts.stage_cuts = {8, 24};
