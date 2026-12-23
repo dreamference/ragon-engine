@@ -1040,6 +1040,9 @@ bool check_thinking_budget() {
     w.words = kToyWords;
     ragon::walk_chain(w, rng);
     ok &= w.cut == std::min(E, left) && same(*state, *untouched);
+    // Only a row at the budget has a mask: a step that ends before it runs as without a constraint.
+    ok &= w.masked == (left <= E);
+    for (int e = 0; e <= E; ++e) ok &= bool(w.filled[e]) == (e == left);
     std::vector<int> lookup(E, 2);
     ragon::FixedWalk f;
     f.tokens = lookup.data();
@@ -1049,7 +1052,7 @@ bool check_thinking_budget() {
     f.masks = masks.data();
     f.words = kToyWords;
     ragon::walk_fixed(f);
-    ok &= f.cut == std::min(E, left) && same(*state, *untouched);
+    ok &= f.cut == std::min(E, left) && f.masked == (left <= E) && same(*state, *untouched);
     // A path tree of E drafts, </think> after each of its nodes as a second child: the drafts past the budget are dead,
     // </think> never is while its parent lives.
     std::vector<int> token(1 + 2 * E, 3);
@@ -1069,6 +1072,16 @@ bool check_thinking_budget() {
     ragon::walk_tree(t);
     for (int e = 0; e < E && e <= left; ++e) ok &= bool(t.dead[e + 1]) == (e >= left) && !t.dead[E + 1 + e];
     ok &= same(*state, *untouched);
+    if (grammar) continue;
+    // After </think> without a grammar the answer is drafted and accepted as without a constraint: no cut, no mask, no
+    // dead node, whatever the drafts are.
+    ok &= state->accept(kEnd);
+    w.con = f.con = t.con = state.get();
+    ragon::walk_chain(w, rng);
+    ragon::walk_fixed(f);
+    ragon::walk_tree(t);
+    ok &= w.cut == E && !w.masked && f.cut == E && !f.masked && !t.masked;
+    ok &= std::count(t.dead.begin(), t.dead.end(), 1) == 0;
   }
   ok &= crossed > 100 && forced > 1000;
   std::printf("thinking budget: the span ends in time, then the answer's grammar (%d rollbacks over its end) %s\n",

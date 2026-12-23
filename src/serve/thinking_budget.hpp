@@ -1,9 +1,11 @@
 // `thinking_token_budget` (API §3): a request's thinking span holds at most that many tokens before `</think>`, which
 // is then the only token allowed. It is a token constraint like structured output's (core/constraint.hpp), so every
 // path that chooses a token follows it: the first one, a plain step, a batch's host draw, a speculative chain, lookup
-// or tree and its verify. Up to the budget every row is all ones, so the model may end its thinking earlier by itself.
-// After `</think>` the request's own constraint (structured output) holds, and without one this constraint has ended:
-// the engine then chooses as for a request without any. Header only, so tests/spec_tests.cpp runs it without a GPU.
+// or tree and its verify. Up to the budget every token is allowed (allows_all): the model may end its thinking earlier
+// by itself, and those steps run as without a constraint. After `</think>` the request's own constraint (structured
+// output) holds, and without one every token is allowed again. That is not terminated(): nothing but the stop token may
+// follow a terminated constraint, so the engine would draft for the whole answer and accept none of it.
+// Header only, so tests/spec_tests.cpp runs it without a GPU.
 #pragma once
 
 #include <algorithm>
@@ -30,6 +32,7 @@ class ThinkingBudget final : public TokenConstraint {
     std::fill_n(mask, words_, thought_ < budget_ ? int32_t(-1) : int32_t(0));
     mask[think_end_ >> 5] |= int32_t(1u << (think_end_ & 31));
   }
+  bool allows_all() const override { return ended_ ? !answer_ : thought_ < budget_; }
   bool accept(int id) override {
     if (ended_) {
       if (answer_ && !answer_->accept(id)) return false;
@@ -52,7 +55,7 @@ class ThinkingBudget final : public TokenConstraint {
     }
     thought_ -= n;
   }
-  bool terminated() const override { return ended_ && (!answer_ || answer_->terminated()); }
+  bool terminated() const override { return ended_ && answer_ && answer_->terminated(); }
 
  private:
   int words_, budget_, think_end_;
