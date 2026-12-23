@@ -123,6 +123,7 @@ class HTTPHeaders {
   void add(const std::string& name, const std::string& value);
   // The first value of a header, case-insensitively; empty when absent.
   std::string getSingleOrEmpty(const std::string& name) const;
+  size_t getNumberOfValues(const std::string& name) const;  // how many headers have this name, in any case
   const std::vector<std::pair<std::string, std::string>>& all() const { return h_; }
 
  private:

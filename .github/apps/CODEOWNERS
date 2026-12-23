@@ -90,3 +90,8 @@
 /src/core/glm53/linear_blocked.cu @dreamference/engine
 /src/core/glm53/linear_blocked.cuh @dreamference/engine
 /src/core/glm53/linear_blocked.hpp @dreamference/engine
+/src/serve/request_span.hpp @dreamference/engine
+/src/serve/request_span.cpp @dreamference/engine
+/tests/request_span_tests.cpp @dreamference/engine
+/tests/telemetry/telemetry-v1.json @dreamference/engine
+/tests/server/tiny_request_span.py @dreamference/engine
