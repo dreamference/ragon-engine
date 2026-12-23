@@ -115,7 +115,9 @@ void EventBase::clear() {
 namespace {
 thread_local EventBase* t_evb = nullptr;
 std::mutex g_pool_mu;
-std::vector<EventBase*> g_pool;  // free event bases; never freed (posts may still arrive for them)
+// Free event bases; never freed (posts may still arrive for them). Nor is the list: the thread of an idle connection may
+// put its own back while the process ends.
+std::vector<EventBase*>& g_pool = *new std::vector<EventBase*>;
 
 EventBase* acquire_evb() {
   EventBase* e = nullptr;
@@ -242,35 +244,38 @@ class Connections {
   void add(Connection* c) {
     std::lock_guard<std::mutex> l(mu_);
     all_.push_back(c);
-    if (stopped_) c->shut();
+    if (open_ & kStopped) c->shut();
   }
   void remove(Connection* c) {
     std::lock_guard<std::mutex> l(mu_);
     all_.erase(std::find(all_.begin(), all_.end(), c));
   }
-  // Around a request's handler. False once the server stops: what a handler uses may be gone.
+  // Around a request's handler, without a lock: every request comes here. False once the server stops: what a handler
+  // uses may be gone.
   bool open_response() {
-    std::lock_guard<std::mutex> l(mu_);
-    if (!stopped_) ++open_;
-    return !stopped_;
+    if (!(open_.fetch_add(kOne) & kStopped)) return true;
+    close_response();
+    return false;
   }
   void close_response() {
-    std::lock_guard<std::mutex> l(mu_);
-    if (--open_ == 0) none_open_.notify_all();
+    if (open_.fetch_sub(kOne) == (kOne | kStopped)) open_.notify_all();
   }
+  // Returns when no response is open. No time limit: a handler still at work uses what the caller of start() destroys
+  // next, and with its connection shut it has only its own work left.
   void stop() {
-    std::unique_lock<std::mutex> l(mu_);
-    stopped_ = true;
-    for (Connection* c : all_) c->shut();
-    none_open_.wait_for(l, kStopLimit, [&] { return open_ == 0; });
+    {
+      std::lock_guard<std::mutex> l(mu_);
+      open_ |= kStopped;
+      for (Connection* c : all_) c->shut();
+    }
+    for (int n; (n = open_) != kStopped;) open_.wait(n);
   }
 
  private:
+  static constexpr int kStopped = 1, kOne = 2;
   std::mutex mu_;
-  std::condition_variable none_open_;
   std::vector<Connection*> all_;
-  int open_ = 0;
-  bool stopped_ = false;
+  std::atomic<int> open_{0};  // kOne for each open response, and kStopped
 };
 
 bool ResponseHandler::send_raw(const std::string& bytes) {

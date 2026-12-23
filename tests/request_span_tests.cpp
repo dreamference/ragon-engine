@@ -4,9 +4,11 @@
 // Unix socket also: a handler over the built-in HTTP front that ends its response as ragon-serve does (stream, error
 // in the stream, refusal, client gone), a writer that reads what arrives, and the sender without a writer and with a
 // writer that does not read. Also what a request without a span allocates, a failing allocation in every place a span
-// has one, a stop with clients still connected, and a send while the sender's lock is held.
+// has one, a stop with clients still connected and with handlers still at work, a send while the sender's lock is held,
+// and the error of an admitted Responses request, written by ragon-serve's own fail_response().
 // tests/server/tiny_request_span.py runs the same cases on ragon-serve itself.
 #include "serve/exchange.hpp"
+#include "serve/replies.hpp"
 #include "serve/request_span.hpp"
 
 #include <nlohmann/json.hpp>
@@ -43,6 +45,7 @@ using ragon::serve::SpanSender;
 // program comes here). The lock of the last send() on the main thread is the sender's.
 static std::atomic<pthread_mutex_t*> g_lock{nullptr};
 static std::atomic<bool> g_hold{false}, g_held{false};
+static std::atomic<long> g_locks{0};  // locks taken by any thread
 static thread_local bool t_main = false;
 extern "C" {
 int __real_pthread_mutex_lock(pthread_mutex_t*);
@@ -50,10 +53,12 @@ int __real_pthread_mutex_trylock(pthread_mutex_t*);
 int __real_pthread_mutex_unlock(pthread_mutex_t*);
 int __wrap_pthread_mutex_lock(pthread_mutex_t* m) {
   if (t_main) g_lock = m;
+  ++g_locks;
   return __real_pthread_mutex_lock(m);
 }
 int __wrap_pthread_mutex_trylock(pthread_mutex_t* m) {
   if (t_main) g_lock = m;
+  ++g_locks;
   return __real_pthread_mutex_trylock(m);
 }
 int __wrap_pthread_mutex_unlock(pthread_mutex_t* m) {
@@ -425,6 +430,23 @@ class Fake : public proxygen::RequestHandler {
       setup_.open++;
       return;
     }
+    if (path_ == "/slow" || path_ == "/slow-answered") {  // onEOM() is still at work long after the stop
+      if (RequestSpan* span = ragon::serve::span_of(*ex_)) span->admitted();
+      if (path_ == "/slow-answered") ResponseBuilder(downstream_).status(200, "OK").body(body_).sendWithEOM();
+      setup_.open++;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+      return;
+    }
+    if (path_ == "/v1/responses") {  // admitted, then the page pool is full
+      const bool stream = body_ == "stream";
+      if (stream) ResponseBuilder(downstream_).status(200, "OK").header("Content-Type", "text/event-stream").send();
+      if (RequestSpan* span = ragon::serve::span_of(*ex_)) span->admitted();
+      std::thread([ex = ex_, stream] {
+        ragon::serve::fail_response(ex, stream ? ragon::serve::json{{"id", "resp_1"}, {"status", "failed"}} : ragon::serve::json(),
+                                    "the pool is full", "kv_pool_exhausted");
+      }).detach();
+      return;
+    }
     ResponseBuilder(downstream_).status(200, "OK").send();
     if (RequestSpan* span = ragon::serve::span_of(*ex_)) span->admitted();
     std::thread([ex = ex_, path = path_, body = body_, &setup = setup_] {
@@ -508,14 +530,14 @@ class FakeServer {
 };
 
 // A client that has sent its request.
-int asked(uint16_t port, const std::string& path, const std::string& body) {
+int asked(uint16_t port, const std::string& path, const std::string& body, const char* connection = "close") {
   const int s = ::socket(AF_INET, SOCK_STREAM, 0);
   sockaddr_in a{};
   a.sin_family = AF_INET;
   a.sin_port = htons(port);
   inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
   if (::connect(s, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0) return s;
-  const std::string r = "POST " + path + " HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: " +
+  const std::string r = "POST " + path + " HTTP/1.1\r\nHost: a\r\nConnection: " + connection + "\r\nContent-Length: " +
                         std::to_string(body.size()) + "\r\n\r\n" + body;
   ::send(s, r.data(), r.size(), 0);
   return s;
@@ -638,6 +660,81 @@ void test_stop(const std::string& path) {
   check(closed == 3, "none is closed again when its client leaves");
 }
 
+// A stop while two handlers are inside onEOM(), one with nothing answered and one whose client has the whole answer: the
+// server returns once both are done, so neither uses what its caller destroys next, and both records arrive.
+void test_stop_waits_for_handlers(const std::string& path) {
+  Writer writer(path);
+  SpanSender sender(path);
+  std::atomic<int> closed{0};
+  Setup setup;
+  setup.spans = [&](std::string_view r) {
+    if (closed++) std::this_thread::sleep_for(std::chrono::milliseconds(20));  // apart: neither finds the lock taken
+    sender.send(r);
+  };
+  int at_return = 0;
+  std::string answer;
+  {
+    FakeServer server(setup);
+    const int waits = asked(server.port(), "/slow", "hello");
+    answer = ask(server.port(), "/slow-answered", "hello", "\r\n\r\nhello");
+    for (int i = 0; i < 100 && setup.open < 2; ++i) std::this_thread::sleep_for(kTick);
+    server.stop();
+    at_return = closed;
+    sender.finish();
+    ::close(waits);
+    for (int i = 0; i < 300 && closed < 2; ++i) std::this_thread::sleep_for(kTick);  // they use `setup`
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  check(setup.open == 2 && answer.find("hello") != answer.npos, "two handlers are at work, one with its answer read");
+  check(at_return == 2, "the server returned after " + std::to_string(at_return) + " of 2 handlers at work were done");
+  std::multiset<std::string> outcomes;
+  for (const json& f : writer.frames(2, 1000)) outcomes.insert(f.value("outcome", f.dump()));
+  check(outcomes == std::multiset<std::string>{"cancelled", "ok"}, "both records arrive: " + json(outcomes).dump());
+}
+
+// An error after the request went to the scheduler, on the Responses route.
+void test_responses_error(const std::string& path) {
+  Writer writer(path);
+  Setup setup;
+  setup.spans = [to = std::make_shared<SpanSender>(path)](std::string_view r) { to->send(r); };
+  FakeServer server(setup);
+  const std::string streamed = ask(server.port(), "/v1/responses", "stream"), whole = ask(server.port(), "/v1/responses", "whole");
+  check(streamed.find("event: response.failed\n") != streamed.npos && streamed.find("\"sequence_number\":0") != streamed.npos &&
+            streamed.find(R"("status":"failed","error":{"code":"kv_pool_exhausted","message":"the pool is full"})") != streamed.npos,
+        "a streamed response ends in response.failed");
+  check(whole.rfind("HTTP/1.1 500 ", 0) == 0 && whole.find(R"("code":"kv_pool_exhausted")") != whole.npos,
+        "one that is not streamed is an HTTP error");
+  const auto got = writer.frames(2, 1000);
+  check(got.size() == 2, "two records of two failed responses");
+  for (const json& r : got)
+    check(in_schema(r) && r["outcome"] == "error" && r.value("error_kind", "") == "resource_exhausted" && !r.contains("count"),
+          "a response that failed after its admission: " + r.dump());
+}
+
+// Without --telemetry, a request on an open connection takes no lock in the HTTP front: a lock there is one for all.
+void test_off_takes_no_lock() {
+  Setup setup;
+  FakeServer server(setup);
+  const int s = asked(server.port(), "/refuse", "hello", "keep-alive");
+  auto answered = [&] {
+    std::string in;
+    char buf[4096];
+    while (in.find("\r\n\r\nhello") == in.npos) {
+      const ssize_t n = ::recv(s, buf, sizeof buf, 0);
+      if (n <= 0) return false;
+      in.append(buf, size_t(n));
+    }
+    return true;
+  };
+  bool all = answered();
+  const std::string again = "POST /refuse HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhello";
+  const long before = g_locks;
+  for (int i = 0; i < 100 && all; ++i) all = ::send(s, again.data(), again.size(), 0) > 0 && answered();
+  const long locks = g_locks - before;
+  ::close(s);
+  check(all && locks == 0, "off: 100 requests on one connection take " + std::to_string(locks) + " locks");
+}
+
 long count(const std::vector<json>& frames, const char* reason) {
   long n = 0;
   for (const json& f : frames)
@@ -699,7 +796,8 @@ void test_sender(const std::string& path) {
     g_hold = true;
     sender.send("{\"n\":5}");
     t_main = false;
-    while (!g_held) std::this_thread::yield();
+    for (int i = 0; i < 500 && !g_held; ++i) std::this_thread::sleep_for(kTick);
+    check(g_held, "the sender's thread holds its lock");
     const auto t0 = std::chrono::steady_clock::now();
     sender.send("{\"n\":6}");
     const double waited = seconds(t0);
@@ -753,6 +851,29 @@ void test_sender(const std::string& path) {
     check(records + count(got, "queue_full") + count(got, "unavailable") == 100 && records > 0,
           std::to_string(records) + " of 100 records arrive and the others are counted");
   }
+  {  // a writer that takes no connection: each record waits a second for it, and the whole end has one second
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0), first = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    sockaddr_un a{};
+    a.sun_family = AF_UNIX;
+    std::snprintf(a.sun_path, sizeof a.sun_path, "%s", path.c_str());
+    const bool full = ::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) == 0 && ::listen(fd, 0) == 0 &&
+                      ::connect(first, reinterpret_cast<sockaddr*>(&a), sizeof a) == 0;  // the one place in its queue
+    auto sender = std::make_unique<SpanSender>(path);
+    for (int i = 0; i < 6; ++i) {
+      sender->send("{\"n\":9}");
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    sender->finish();
+    const double once = seconds(t0);
+    sender.reset();
+    const double both = seconds(t0);
+    check(full && once > 0.9 && both < 1.3, "with a stalled writer finish() took " + std::to_string(once) +
+                                                " s, with the destructor " + std::to_string(both) + " s");
+    ::close(first);
+    ::close(fd);
+    ::unlink(path.c_str());
+  }
   for (const std::string& bad : {std::string(), std::string(300, 'a')}) {
     bool refused = false;
     try {
@@ -785,7 +906,10 @@ int main(int argc, char** argv) {
   const std::string path = std::string(dir) + "/engine.sock";
   test_requests(path, vectors);
   test_answers_without_memory();
+  test_off_takes_no_lock();
+  test_responses_error(path);
   test_stop(path);
+  test_stop_waits_for_handlers(path);
   test_sender(path);
   ::rmdir(dir);
 #endif
