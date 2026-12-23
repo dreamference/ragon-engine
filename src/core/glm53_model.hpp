@@ -97,6 +97,9 @@ class Glm53Model {
              gpu::Stream s);
   // Keeps the draft cache's tail at its current position: the drafts after it are steps the next draft() drops.
   void draft_mark(Glm53Session& session, gpu::Stream s);
+  // After draft() over the n committed rows that end at the session's draft_pos: keeps their last hidden rows (`hidden`
+  // [n][4096], as draft() took it) and the committed position.
+  void keep_hidden(const gpu::bf16* hidden, int n, Glm53Session& session, gpu::Stream s);
   const gpu::bf16* draft_out() const { return dout_; }
   // Checker hooks: layer i's mixer on x = its normed input [M][D] (session state advances as in layer(); pos not
   // advanced), or its MLP / MoE on x = its normed input. The result is taps().attn / taps().mlp.

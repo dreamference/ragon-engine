@@ -90,9 +90,11 @@ std::vector<uint32_t> PrefixReuse::have(const std::vector<uint32_t>& prompt) con
 }
 
 std::string PrefixReuse::offer(const std::vector<uint32_t>& prompt, const std::vector<uint32_t>& have, uint32_t stride,
-                               uint32_t, uint64_t) {
+                               uint32_t draft, uint64_t context) {
   // Written directly: a JSON object allocates in its noexcept destructor, which ends the process when memory is out.
-  std::string out = "{\"prompt_tokens\":" + std::to_string(prompt.size()) + ",\"reuse\":{\"have\":[";
+  std::string out = "{\"prompt_tokens\":" + std::to_string(prompt.size());
+  if (draft) out += ",\"draft\":" + std::to_string(draft) + ",\"context\":" + std::to_string(context);
+  out += ",\"reuse\":{\"have\":[";
   const auto list = [&out](const std::vector<uint32_t>& ids) {
     for (size_t i = 0; i < ids.size(); ++i) {
       if (i) out += ',';
@@ -137,7 +139,7 @@ bool PrefixReuse::restore(uint32_t session, const std::vector<uint32_t>& prompt,
 }
 
 void PrefixReuse::after_run(uint32_t session, const std::vector<uint32_t>& prompt, uint64_t end) {
-  if (end == 0 || end % stride_ != 0 || end > prompt.size()) return;
+  if (end == 0 || end % stride_ != 0 || end > prompt.size() || !stage_.reuse_complete(session)) return;
   session_ = session;
   const int e = int(end);
   try {
