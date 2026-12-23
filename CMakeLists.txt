@@ -7,6 +7,8 @@ project(ragon_engine LANGUAGES CXX VERSION 0.1.0)
 # node, BACKEND §8) builds its own targets on the same interface.
 set(RAGON_BACKEND cuda CACHE STRING "Compute backend: cuda, hip or metal")
 set_property(CACHE RAGON_BACKEND PROPERTY STRINGS cuda hip metal)
+# Deferred to the end of this file, which the HIP and Metal builds leave early with return().
+cmake_language(DEFER CALL include ${CMAKE_CURRENT_SOURCE_DIR}/cmake/ctest_classes.cmake)
 # Synthetic advisor memory readings and watchdog exit codes, including CPU-only and Metal builds.
 if(NOT WIN32)
   enable_testing()
@@ -317,6 +319,12 @@ add_executable(ragon-flash-next-tests tests/flash_next_tests.cpp)
 target_include_directories(ragon-flash-next-tests PRIVATE src tests)
 target_link_libraries(ragon-flash-next-tests PRIVATE nlohmann_json::nlohmann_json Threads::Threads)
 add_test(NAME flash_next COMMAND ragon-flash-next-tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/flash_next)
+# host only: the same for whole layers (experts, sparse attention, the n-gram table's injection)
+add_executable(ragon-flash-next-layer-tests tests/flash_next_layer_tests.cpp)
+target_compile_features(ragon-flash-next-layer-tests PRIVATE cxx_std_20)
+target_include_directories(ragon-flash-next-layer-tests PRIVATE src tests)
+target_link_libraries(ragon-flash-next-layer-tests PRIVATE nlohmann_json::nlohmann_json Threads::Threads)
+add_test(NAME flash_next_layers COMMAND ragon-flash-next-layer-tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/flash_next)
 if(NOT WIN32)  # host only: the same stage's loader, with the device's buffers replaced (POSIX mappings)
   add_executable(ragon-mac-stage-load-tests tests/mac_stage_load_tests.cpp src/advisor/mac_stage.cpp
                  src/advisor/mac_stage_load.cpp src/backend/metal/stage_ranges.cpp)
@@ -325,10 +333,25 @@ if(NOT WIN32)  # host only: the same stage's loader, with the device's buffers r
   add_test(NAME mac_stage_load COMMAND ragon-mac-stage-load-tests)
   # The command over it, `ragon-mac-stage`, with its switch on and off; the program itself is Metal's (metal.cmake).
   add_executable(ragon-mac-stage-command-tests tests/mac_stage_command_tests.cpp src/advisor/mac_stage.cpp
-                 src/advisor/mac_stage_load.cpp src/advisor/mac_stage_run.cpp src/backend/metal/stage_ranges.cpp)
+                 src/advisor/mac_stage_load.cpp src/advisor/mac_stage_run.cpp src/advisor/mac_stage_model.cpp
+                 src/backend/metal/stage_ranges.cpp)
   target_include_directories(ragon-mac-stage-command-tests PRIVATE src)
-  target_link_libraries(ragon-mac-stage-command-tests PRIVATE nlohmann_json::nlohmann_json Threads::Threads)
+  target_link_libraries(ragon-mac-stage-command-tests PRIVATE ragon_stage_model nlohmann_json::nlohmann_json Threads::Threads)
   add_test(NAME mac_stage_command COMMAND ragon-mac-stage-command-tests)
+  # The stage's session on a runnable small checkpoint, its layers on the CPU; and three of them under the pair's runtime.
+  add_executable(ragon-mac-stage-model-tests tests/mac_stage_model_tests.cpp src/advisor/mac_stage.cpp
+                 src/advisor/mac_stage_load.cpp src/advisor/mac_stage_run.cpp src/advisor/mac_stage_model.cpp
+                 src/backend/metal/stage_ranges.cpp)
+  target_include_directories(ragon-mac-stage-model-tests PRIVATE src tests)
+  target_link_libraries(ragon-mac-stage-model-tests PRIVATE ragon_stage_model nlohmann_json::nlohmann_json Threads::Threads)
+  add_test(NAME mac_stage_model COMMAND ragon-mac-stage-model-tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/flash_next)
+  if(TARGET ragon_pair)
+    add_executable(ragon-mac-stage-chain-tests tests/mac_stage_chain_tests.cpp src/advisor/mac_stage.cpp
+                   src/advisor/mac_stage_load.cpp src/advisor/mac_stage_model.cpp src/backend/metal/stage_ranges.cpp)
+    target_include_directories(ragon-mac-stage-chain-tests PRIVATE src tests)
+    target_link_libraries(ragon-mac-stage-chain-tests PRIVATE ragon_pair)
+    add_test(NAME mac_stage_chain COMMAND ragon-mac-stage-chain-tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/flash_next)
+  endif()
 endif()
 add_executable(ragon-glm53-linear-order-tests bench/glm53_linear/order_test.cpp)  # host only: the blocked projection's order
 target_include_directories(ragon-glm53-linear-order-tests PRIVATE src)
@@ -494,6 +517,9 @@ foreach(k ${GLM53_KINDS})
   add_test(NAME glm53_${k} COMMAND ragon-glm53-${k}-tests ${CMAKE_CURRENT_BINARY_DIR}/glm53_fixtures)
   set_tests_properties(glm53_${k} PROPERTIES FIXTURES_REQUIRED glm53_fixtures)
 endforeach()
+# The draft layer's own operators (speculation; checked through the pair's token-exact runs, not a fixture).
+target_sources(ragon_core PRIVATE src/core/glm53/draft.cu)
+set_source_files_properties(src/core/glm53/draft.cu PROPERTIES COMPILE_OPTIONS -fmad=false)
 # The 8-bit test must see each 8-bit kernel run: with one launch replaced by an empty kernel (RAGON_PROBE_SKIP), its
 # line is a FAIL. A test that shared the two arms' scratch passed with the mHC and MLA kernels missing.
 foreach(s "glm53_w8_pack=device pack == host rule .q." "glm53_linear_w8=lossless: linear == BF16 bits"
@@ -515,6 +541,10 @@ endforeach()
 add_executable(ragon-glm53-loader-tests tests/glm53_loader_tests.cu)
 target_include_directories(ragon-glm53-loader-tests PRIVATE tests)
 target_link_libraries(ragon-glm53-loader-tests PRIVATE ragon_core)
+if(NOT WIN32)  # the test counts the device memory a load holds; the MSVC linker has no --wrap
+  target_compile_definitions(ragon-glm53-loader-tests PRIVATE RAGON_COUNT_DEVICE_MEMORY)
+  target_link_options(ragon-glm53-loader-tests PRIVATE -Wl,--wrap=cudaMalloc,--wrap=cudaFree)
+endif()
 add_test(NAME glm53_tiny_ckpt COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53/tiny_ckpt.py
          ${CMAKE_CURRENT_BINARY_DIR}/glm53_tiny_ckpt)
 set_tests_properties(glm53_tiny_ckpt PROPERTIES FIXTURES_SETUP glm53_tiny_ckpt)
@@ -573,6 +603,26 @@ if(TARGET ragon_pair)
   # Context reuse on the real kernels: resumed against uncached on the synthetic checkpoint (needs it; not a ctest).
   add_executable(ragon-glm53-reuse-check tests/glm53_reuse_check.cu src/advisor/glm53_stage.cu)
   target_link_libraries(ragon-glm53-reuse-check PRIVATE ragon_pair ragon_core)
+  # Greedy only: an option the tool does not read (a sampling one) is refused before anything loads.
+  add_test(NAME glm53_pair_options COMMAND ragon-glm53-pair --stage 0 --temperature 0.7)
+  set_tests_properties(glm53_pair_options PROPERTIES PASS_REGULAR_EXPRESSION "unknown option --temperature")
+  # ... and exits non-zero (a pass regular expression alone ignores the exit status).
+  add_test(NAME glm53_pair_options_exit COMMAND ragon-glm53-pair --stage 0 --temperature 0.7)
+  set_tests_properties(glm53_pair_options_exit PROPERTIES WILL_FAIL TRUE)
+  # Speculation and context reuse are refused together, before anything loads.
+  add_test(NAME glm53_pair_draft_reuse COMMAND ragon-glm53-pair --stage 1 --draft 3 --reuse-mb 64)
+  set_tests_properties(glm53_pair_draft_reuse PROPERTIES PASS_REGULAR_EXPRESSION "--draft with --reuse-mb is refused")
+  add_test(NAME glm53_pair_draft_reuse_exit COMMAND ragon-glm53-pair --stage 1 --draft 3 --reuse-mb 64)
+  set_tests_properties(glm53_pair_draft_reuse_exit PROPERTIES WILL_FAIL TRUE)
+  # Speculation against the plain greedy run on the synthetic checkpoint with its draft layer (synth_ckpt.py --mtp).
+  add_executable(ragon-glm53-draft-check tests/glm53_draft_check.cu src/advisor/glm53_stage.cu)
+  target_include_directories(ragon-glm53-draft-check PRIVATE src)
+  target_link_libraries(ragon-glm53-draft-check PRIVATE ragon_pair ragon_core)
+  # The stage's memory plan and admission, weight-free: scratch, an OPEN that fails midway, load slots, logits.
+  add_executable(ragon-glm53-admission-tests tests/glm53_admission_tests.cu src/advisor/glm53_stage.cu)
+  target_include_directories(ragon-glm53-admission-tests PRIVATE src)
+  target_link_libraries(ragon-glm53-admission-tests PRIVATE ragon_pair ragon_core)
+  add_test(NAME glm53_admission COMMAND ragon-glm53-admission-tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53)
 endif()
 add_executable(ragon-tree-tests tests/tree_tests.cu)
 target_link_libraries(ragon-tree-tests PRIVATE ragon_core)
@@ -685,7 +735,6 @@ else()
   # A warning, not a note: on a GPU box this means nvcc is not on PATH and no engine binary is built.
   message(WARNING "No CUDA compiler: only the host-only check tests are built (nvcc on PATH, or CMAKE_CUDA_COMPILER, builds the engine)")
 endif()  # CMAKE_CUDA_COMPILER
-
 # Every test that is not a validate test is a check test; `check` builds every test program first.
 get_property(_ragon_tests DIRECTORY PROPERTY TESTS)
 foreach(t IN LISTS _ragon_tests)
