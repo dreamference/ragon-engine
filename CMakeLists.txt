@@ -274,6 +274,9 @@ add_executable(ragon-glm53-config-tests tests/glm53_config_tests.cpp src/core/gl
 target_include_directories(ragon-glm53-config-tests PRIVATE src)
 target_link_libraries(ragon-glm53-config-tests PRIVATE nlohmann_json::nlohmann_json)
 add_test(NAME glm53_config COMMAND ragon-glm53-config-tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53)
+add_executable(ragon-glm53-judge-tests tests/glm53_judge_tests.cpp)  # host only: the rules of ragon-glm53-stage-check
+target_include_directories(ragon-glm53-judge-tests PRIVATE tests)
+add_test(NAME glm53_judge COMMAND ragon-glm53-judge-tests)
 # host only: whether a stage of the three-Mac advisor chain may load, from the shard headers
 add_executable(ragon-mac-stage-tests tests/mac_stage_tests.cpp src/advisor/mac_stage.cpp)
 target_include_directories(ragon-mac-stage-tests PRIVATE src)

@@ -20,10 +20,11 @@
 //     cosine similarity at least 0.9999 against the reference.
 // The rules above judge the BF16 matrices the references were computed from (the default here). With w8 the stage holds
 // them at 8 bits, whose values are others (at least 95 % bit-exact would fail on the embedding alone: 14 % are): then
-// the embedding is judged against its own reference, REF_DIR/embed_w8.g53 (ref_real.py, packed by w8_pack.py), every
-// element bit-exact, and the taps computed from BF16 matrices are reported, not judged.
+// the embedding is judged against its own reference, REF_DIR/embed_w8.g53 (ref_real.py, packed by w8_pack.py), of its
+// shape and equal in every BF16 byte, and the taps computed from BF16 matrices are reported, not judged.
 // Reported, not judged: the other chained taps (attn, mlp_in, mlp) and the free-running run.
 #include "glm53/check.hpp"
+#include "glm53/judge.hpp"
 #include "advisor/memory_guard.hpp"
 
 #include <chrono>
@@ -55,47 +56,6 @@ std::vector<uint16_t> u16(const void* d, size_t n) {
   return h;
 }
 
-// kAudited: a DSA mixer (docs/glm53-advisor-seq.md section 7, change 3): relative L2 and cosine judged here; below
-// 99 % within 1 ulp the layer goes to audit_dsa.py, which must explain every such element for rung c to pass.
-// kExact: every element's bits.
-enum class Rule { kExact, kTight, kBlock, kCosine, kAudited, kReport };
-
-// One tap against the reference. The ulp is the reference element's, floored at 1e-3 of the tap's RMS so values
-// that cancel to near zero do not print 1e30 ulp. Prints one line (and the worst element); returns pass.
-bool judge(const std::string& what, const std::vector<uint16_t>& got, const std::vector<float>& want, Rule rule,
-           double* within_one = nullptr) {
-  double w2 = 0;
-  for (float w : want) w2 += double(w) * w;
-  const double n = double(want.size()), floor = 1e-3 * std::sqrt(w2 / std::max(n, 1.0));
-  size_t exact = 0, one = 0, worst = 0;
-  double maxu = 0, e2 = 0, gw = 0, g2 = 0;
-  for (size_t i = 0; i < want.size(); ++i) {
-    const float g = bf16_to_f(got[i]), w = want[i];
-    const double ulp = std::ldexp(1.0, std::ilogb(std::fmax(std::fabs(w), std::fmax(floor, 1e-30))) - 7);
-    const double u = std::fabs(double(g) - w) / ulp;
-    exact += g == w;
-    one += u <= 1.0;
-    if (u > maxu) maxu = u, worst = i;
-    e2 += (double(g) - w) * (double(g) - w);
-    gw += double(g) * w;
-    g2 += double(g) * g;
-  }
-  const double cosine = gw / std::sqrt(std::max(g2 * w2, 1e-300));
-  const double rel = std::sqrt(e2 / std::max(w2, 1e-300));
-  const bool ok = rule == Rule::kExact   ? exact == want.size()
-                  : rule == Rule::kTight  ? maxu <= 2.0 && exact >= 0.95 * n
-                  : rule == Rule::kBlock  ? rel <= 5e-3 && one >= 0.99 * n
-                  : rule == Rule::kCosine ? cosine >= 0.9999
-                  : rule == Rule::kAudited ? rel <= 5e-3 && cosine >= 0.9999
-                                         : true;
-  std::printf("  %-22s exact %.4f  <=1ulp %.4f  max %.1f ulp  relL2 %.2e  cos %.7f  %s", what.c_str(), exact / n,
-              one / n, maxu, rel, cosine, rule == Rule::kReport ? "(reported)" : ok ? "ok" : "FAIL");
-  if (maxu > 1.0) std::printf("  worst [%zu] %.6g vs %.6g", worst, bf16_to_f(got[worst]), want[worst]);
-  std::printf("\n");
-  if (within_one) *within_one = one / n;
-  return ok;
-}
-
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -117,6 +77,7 @@ int main(int argc, char** argv) {
   const std::vector<int32_t> tokens = need(r0, "tokens").i32();
   const int M = static_cast<int>(tokens.size()), D = cfg.hidden;
   const size_t SN = size_t(M) * 4 * D;
+  const std::vector<uint32_t> streams_shape{uint32_t(M), 4, uint32_t(D)}, row_shape{uint32_t(M), uint32_t(D)};
 
   // The plan the memory guard judges: the weights' blocks and the load's staging, the model's scratch, three
   // sessions, and the streams below (the mixer trace of RAGON_GLM53_DUMP runs is not counted).
@@ -161,7 +122,8 @@ int main(int argc, char** argv) {
     model.embed(tok, M, fr, nullptr);
     if (const char* e = sync_error()) { std::printf("CUDA error: %s\nFAIL\n", e); return 1; }
     const G53 e = read_g53(ref + (as_stored ? "/embed.g53" : "/embed_w8.g53"));
-    ok &= judge("embed streams", u16(fr, SN), need(e, "streams").f32(), as_stored ? Rule::kTight : Rule::kExact);
+    ok &= judge("embed streams", u16(fr, SN), need(e, "streams"), streams_shape,
+                as_stored ? Rule::kTight : Rule::kExact);
   } else {
     const G53 p = read_g53(ref + "/layer_" + std::to_string(first - 1) + ".g53");
     h2d(fr, need(p, "streams").raw.data(), SN * 2);
@@ -182,11 +144,11 @@ int main(int argc, char** argv) {
     const size_t n = size_t(M) * D;
     {
       const Glm53Taps t = model.taps();
-      ok &= judge("attn_in", u16(t.attn_in, n), need(r, "attn_in").f32(), rule(Rule::kTight));
-      judge("attn (chained)", u16(t.attn, n), need(r, "attn").f32(), Rule::kReport);
-      judge("mlp_in (chained)", u16(t.mlp_in, n), need(r, "mlp_in").f32(), Rule::kReport);
-      judge("mlp (chained)", u16(t.mlp, n), need(r, "mlp").f32(), Rule::kReport);
-      ok &= judge("streams (chained)", u16(tf, SN), need(r, "streams").f32(), rule(Rule::kCosine));
+      ok &= judge("attn_in", u16(t.attn_in, n), need(r, "attn_in"), row_shape, rule(Rule::kTight));
+      ok &= judge("attn (chained)", u16(t.attn, n), need(r, "attn"), row_shape, Rule::kReport);
+      ok &= judge("mlp_in (chained)", u16(t.mlp_in, n), need(r, "mlp_in"), row_shape, Rule::kReport);
+      ok &= judge("mlp (chained)", u16(t.mlp, n), need(r, "mlp"), row_shape, Rule::kReport);
+      ok &= judge("streams (chained)", u16(tf, SN), need(r, "streams"), streams_shape, rule(Rule::kCosine));
     }
     // Each block on the reference's own input.
     h2d(blk, need(r, "attn_in").raw.data(), n * 2);
@@ -198,16 +160,15 @@ int main(int argc, char** argv) {
     if (const char* e = sync_error()) { std::printf("CUDA error at layer %d: %s\nFAIL\n", L, e); return 1; }
     if (w.layers()[i].mixer == ragon::Glm53Mixer::kDsa) {
       const auto got = u16(model.taps().attn, n);
-      const auto want = need(r, "attn").f32();
       double one = 0;
-      ok &= judge("attn", got, want, rule(Rule::kAudited), &one);
+      ok &= judge("attn", got, need(r, "attn"), row_shape, rule(Rule::kAudited), &one);
       if (as_stored && one < 0.99) {
         audit.push_back(L);
         std::printf("    below 99 %% within 1 ulp: audit_dsa.py must explain it\n");
       }
     } else {
       double one = 0;
-      ok &= judge("attn", u16(model.taps().attn, n), need(r, "attn").f32(), rule(Rule::kBlock), &one);
+      ok &= judge("attn", u16(model.taps().attn, n), need(r, "attn"), row_shape, rule(Rule::kBlock), &one);
       if (as_stored && one < 1.0) {  // section 7: every KDA element beyond 1 ulp is traced to a seed
         audit_kda.push_back(L);
         std::printf("    elements beyond 1 ulp: audit_kda.py must explain them\n");
@@ -245,7 +206,7 @@ int main(int argc, char** argv) {
     h2d(blk, need(r, "mlp_in").raw.data(), n * 2);
     model.mlp_from(i, blk, M, nullptr);
     if (const char* e = sync_error()) { std::printf("CUDA error at layer %d: %s\nFAIL\n", L, e); return 1; }
-    ok &= judge("mlp", u16(model.taps().mlp, n), need(r, "mlp").f32(), rule(Rule::kBlock));
+    ok &= judge("mlp", u16(model.taps().mlp, n), need(r, "mlp"), row_shape, rule(Rule::kBlock));
     if (r.count("experts")) {
       const auto want = need(r, "experts").i32();
       std::vector<int> got;
@@ -272,7 +233,7 @@ int main(int argc, char** argv) {
     }
     model.layer(i, fr, M, free_run, nullptr);
     if (const char* e = sync_error()) { std::printf("CUDA error at layer %d: %s\nFAIL\n", L, e); return 1; }
-    judge("streams free-running", u16(fr, SN), need(r, "streams").f32(), Rule::kReport);
+    ok &= judge("streams free-running", u16(fr, SN), need(r, "streams"), streams_shape, Rule::kReport);
   }
   if (st.head) {
     const G53 hd = read_g53(ref + "/head.g53");
