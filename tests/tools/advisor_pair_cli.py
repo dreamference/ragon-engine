@@ -1,5 +1,6 @@
 """Run the native CLI with CPU layers, real links and separate stage stores."""
 
+import ctypes
 import hashlib
 import json
 import os
@@ -17,6 +18,14 @@ del sys.argv[1:4]
 
 PAIR, CHAIN = "RAGON_ADVISOR_WINDOWS_PAIR", "RAGON_ADVISOR_MAC_CHAIN"
 OFF, PAIR_ON, CHAIN_ON = {PAIR: "0"}, {PAIR: "1"}, {CHAIN: "1"}
+
+
+def obey_file_modes():
+    """In a child of root: drop the two rights that let root read a file of any mode."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    for right in (1, 2):  # CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH
+        if libc.prctl(24, right, 0, 0, 0):  # PR_CAPBSET_DROP; it takes effect at exec
+            raise OSError(ctypes.get_errno(), "cannot drop a capability")
 
 
 class StageCli(unittest.TestCase):
@@ -86,7 +95,7 @@ class StageCli(unittest.TestCase):
             ports[i] = (sock, f"localhost:{sock.getsockname()[1]}")
         bounds = [0, *cuts, 4]
 
-        def launch(i, *extra, switches=None):
+        def launch(i, *extra, switches=None, preexec_fn=None):
             args = [
                 BINARY,
                 "--ckpt",
@@ -133,6 +142,7 @@ class StageCli(unittest.TestCase):
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 env={**env, **switches},
+                preexec_fn=preexec_fn,
             )
 
             def cleanup():
@@ -215,7 +225,8 @@ class StageCli(unittest.TestCase):
                 out.chmod(0o600)
             out.write_text(text)
             out.chmod(mode)
-            proc = launch(0, "--out", out, "--preflight-only")
+            as_user = obey_file_modes if os.geteuid() == 0 else None
+            proc = launch(0, "--out", out, "--preflight-only", preexec_fn=as_user)
             _, stderr = proc.communicate(timeout=5)
             out.chmod(0o600)
             self.assertEqual(out.read_text(), text)
@@ -227,7 +238,6 @@ class StageCli(unittest.TestCase):
         code, stderr = run(row, 0o600)
         self.assertEqual(code, 5, stderr)
         self.assertIn("holds another run's answers", stderr)
-        self.assertNotEqual(os.geteuid(), 0, "root reads every file")
         for text in (row, ""):
             code, stderr = run(text, 0o200)
             self.assertEqual(code, 2, stderr)
