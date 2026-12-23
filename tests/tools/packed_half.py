@@ -80,6 +80,15 @@ CUTOFFS = (
     (3, float.fromhex("0x1p-3"), float.fromhex("0x1.ff558p-6"), 3),
     (3, 0.0, 0.0, 2),
 )
+# Tokens 3 and 15 of the silent pack's first router row in the free run, larger by so many thousandths. Twice their own
+# placebos are 0.030 and 0.008: token 3 needs its allowance, and token 15 is inside the bounds and past twice its own.
+TOKEN_ROWS = {
+    "free tokens 0 12": (0, None),
+    "free tokens 20 0": (0, "over=0 excused=1"),
+    "free tokens 20 12": (0, "over=0 excused=1"),
+    "free tokens 20 100": (1, "over=1 excused=1"),
+    "free tokens 0 100": (1, "over=1 excused=0"),
+}
 ROUNDED = "router_scores_wrong=0 router_picks_wrong=34 picks_differ=34 "
 
 
@@ -131,20 +140,25 @@ def own_rows(line):
     return " forced " in line or " router_input_l2=0 " in line
 
 
-def faulty(probe, pack, stage, pin, reference, fault, said, wanted=None):
-    """The check must fail on the fault, for the reason named, and pass without one."""
+def half_run(probe, pack, stage, pin, reference, fault="none"):
     digest = hashlib.sha256((reference / "reference.json").read_bytes()).hexdigest()
-    run = subprocess.run(
+    return subprocess.run(
         [probe, pack, str(stage), pin, reference, digest, "32", "--fault=" + fault],
         check=False,
         capture_output=True,
         text=True,
     )
+
+
+def faulty(probe, pack, stage, pin, reference, fault, said, wanted=None):
+    """The check must fail on the fault, for the reason named, and pass without one."""
+    run = half_run(probe, pack, stage, pin, reference, fault)
     if wanted is None:
         wanted = int(fault != "none")
     if run.returncode != wanted or said not in run.stdout + run.stderr:
         sys.exit(f"fault {fault}: exit {run.returncode}\n{run.stdout}{run.stderr}")
     print(f"fault {fault}: exit {run.returncode}")
+    return run.stdout
 
 
 def on_cpu(probe):
@@ -338,6 +352,25 @@ def placebos(probe, front, front_pin, silent, silent_pin, references):
     ):
         with changed(out, name, change):
             faulty(probe, front, 0, front_pin, out, "none", said, wanted=1)
+    # Without its allowance a token fails the run exactly when it is one of the counted ones, here and at the boundary.
+    for name, label in ((row, "routed row layer=4"), ("placebo.f32", "boundary")):
+        label += " against twice the placebo: over="
+        shown = faulty(probe, front, 0, front_pin, out, "none", label + "0 excused=")
+        count = int(shown.split(label + "0 excused=")[1].split()[0])
+        failed = 0
+        for t in range(len(TOKENS)):
+            with changed(
+                out, name, lambda own, a=4 * t: own[:a] + bytes(4) + own[a + 4 :]
+            ):
+                run = half_run(probe, front, 0, front_pin, out)
+            failed += (
+                run.returncode == 1 and f"{label}1 excused={count - 1}\n" in run.stdout
+            )
+            if run.returncode not in (0, 1):
+                sys.exit(f"{name} token {t}: exit {run.returncode}\n{run.stderr}")
+        print(f"{name}: {count} tokens need their allowance, {failed} fail without it")
+        if failed != count or not 0 < count < len(TOKENS):
+            sys.exit(f"{name}: a token was judged by another one's row")
     # The first token's row of the query projection is another one in the reference.
     with changed(out, "q_0.bf16", louder):
         said = "q row layer=0 against twice the placebo: over=1 excused=0"
@@ -354,6 +387,21 @@ def placebos(probe, front, front_pin, silent, silent_pin, references):
         faulty(probe, silent, 1, silent_pin, out, "none", said, wanted=1)
     said = "routed row layer=24 against twice the placebo: over=26 excused=0"
     faulty(probe, silent, 1, silent_pin, out, "free double", said)
+    asked = "routed row layer=24 against twice the placebo: "
+    for fault, (wanted, counts) in TOKEN_ROWS.items():
+        said = asked + counts + "\n" if counts else "router_input_l2=0.01"
+        shown = faulty(probe, silent, 1, silent_pin, out, fault, said, wanted)
+        if not counts and asked in shown:
+            sys.exit(
+                f"fault {fault}: a token inside the bounds was held to its placebo"
+            )
+    # Nothing leaves the bounds here, and the file is refused all the same.
+    for name in ("placebo_routed_24.f32", "placebo.f32"):
+        for value in ("inf", "nan"):
+            last = struct.pack("<f", float(value))
+            with changed(out, name, lambda own, x=last: own[:-4] + x):
+                said = "a placebo that is not finite: " + name
+                faulty(probe, silent, 1, silent_pin, out, "none", said, wanted=1)
 
 
 def contradicted(probe, pack, pin, reference):
