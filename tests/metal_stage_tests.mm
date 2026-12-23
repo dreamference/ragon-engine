@@ -10,10 +10,12 @@
 #include <bit>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <new>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -37,6 +39,20 @@ namespace fixture = mac_stage_fixture;
 namespace tiny = mac_stage_tiny;
 namespace fn = ragon::metal::flash_next;
 namespace fs = std::filesystem;
+
+// Out of memory on demand: on this thread, the allocation of `g_fail_bytes` bytes behind `g_fail_after` others of that size.
+thread_local size_t g_fail_bytes = 0;
+thread_local int g_fail_after = 0;
+void* operator new(size_t n) {
+  if (g_fail_bytes && n == g_fail_bytes && g_fail_after-- == 0) {
+    g_fail_bytes = 0;
+    throw std::bad_alloc();
+  }
+  if (void* p = std::malloc(n ? n : 1)) return p;
+  throw std::bad_alloc();
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, size_t) noexcept { std::free(p); }
 
 namespace {
 
@@ -301,6 +317,42 @@ void locked_bytes_come_back(Queue& q, const std::string& fixtures) {
   }
 }
 
+// Out of memory while a buffer joins the list of what is locked: nothing of it may stay locked.
+void out_of_memory(Queue& q) {
+  constexpr size_t kFull = 64, kNext = 2 * kFull * sizeof(id<MTLBuffer>);  // a vector of so many grows to twice as many
+  const size_t before = Queue::wired_bytes, page = size_t(::getpagesize());
+  const auto fails_at = [&](const std::string& what, int after, const std::function<void()>& make) {
+    const size_t held = Queue::wired_bytes;
+    bool threw = false;
+    g_fail_after = after, g_fail_bytes = kNext;
+    try {
+      make();
+    } catch (const std::bad_alloc&) {
+      threw = true;
+    }
+    g_fail_bytes = 0;
+    check(threw && Queue::wired_bytes == held, what + ": out of memory" + (threw ? "" : " never came") + ", " + std::to_string(Queue::wired_bytes - held) + " bytes more are locked");
+  };
+  {
+    Lease lease;
+    const Leased held(q, lease);
+    for (size_t i = 0; i < kFull; ++i) q.alloc(page);
+    check(Queue::wired_bytes == before + kFull * page, "64 buffers of a page are locked");
+    fails_at("a queue's buffer", 0, [&] { q.alloc(page); });
+    q.alloc(page);
+    check(Queue::wired_bytes == before + (kFull + 1) * page, "the next one is locked");
+  }
+  check(Queue::wired_bytes == before, "their owner gone, nothing is locked");
+  for (const int after : {0, 1}) {
+    {
+      MetalStageBuffers b(q);
+      for (size_t i = 0; i < kFull; ++i) b.add(page);
+      fails_at("a stage's weights, list " + std::to_string(after + 1) + " of 2", after, [&] { b.add(page); });
+    }
+    check(Queue::wired_bytes == before, "the weights gone, nothing is locked");
+  }
+}
+
 void one_session(Queue& q, const std::string& fixtures) {
   const fixture::Dir d, bare;
   tiny::write(d.path, fixtures), tiny::write(bare.path, fixtures);
@@ -410,6 +462,7 @@ int main(int argc, char** argv) {
       admitted_room(q);
       if (argc != 2) throw std::runtime_error("usage: ragon-metal-stage-tests tests/flash_next");
       one_session(q, argv[1]);
+      out_of_memory(q);
       locked_bytes_come_back(q, argv[1]);  // last: the command's records judge this process's peak
     } catch (const std::exception& e) {
       check(false, e.what());

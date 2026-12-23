@@ -43,7 +43,8 @@ class Lease {
     return *this;
   }
   ~Lease();
-  void add(id<MTLBuffer> locked) { buffers_.push_back(locked); }
+  // Locks n bytes at p, `b`'s own, for as long as this lives; false when the system refuses. Throws with nothing locked.
+  bool lock(id<MTLBuffer> b, const void* p, size_t n);
 
  private:
   std::vector<id<MTLBuffer>> buffers_;
