@@ -31,7 +31,7 @@ the MXFP8 projections' weights as the checkpoint packs them and their inputs rou
     `mxfp8_round`, `nvfp4_round` and `moe_round` copying their input. Float64, float32 and the kernels all start from the
     same float32 streams. Each layer is also run alone, from the float64 streams before it: every value finite and every
     token within 2^-9, but for at most two of 2,600 that took another expert or key group. The test names each with its
-    ids and the gap between them, which must be a tie: at most 2^-9 of the token's largest value (`flash_next_range_rule.hpp`).
+    ids and the gap between them, which must be a tie: at most 2^-14 of the token's largest value (`flash_next_range_rule.hpp`).
     Over the whole range such a tie moves all later tokens, in the published float32 as in the kernels, and no earlier one:
     so the tokens before the first are held to 2^-9 after every layer. For six tokens, wherever they lie, `worst` is the
     bound: how far the published float32's worst token gets from float64 after each layer. `out.logits.bound` is the same
