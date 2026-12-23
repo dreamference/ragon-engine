@@ -1160,7 +1160,7 @@ class RawPeer {
     sockaddr_in a{};
     a.sin_family = AF_INET;
     a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    int fd = net::open(AF_INET, SOCK_STREAM, 0);
     if (listening) {
       bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof(a));
       listen(fd, 1);
@@ -1187,7 +1187,7 @@ class RawPeer {
   bool take() {
     pollfd p{listen_, POLLIN, 0};
     if (poll(&p, 1, 3000) != 1) return false;
-    fd_ = accept4(listen_, nullptr, nullptr, SOCK_CLOEXEC);
+    fd_ = net::accept(listen_);
     timeouts();
     std::string why;
     ssl_ = tls_.handshake(fd_, &why);
