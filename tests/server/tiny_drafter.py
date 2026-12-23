@@ -9,7 +9,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from tiny_recall import END, SYMBOLS, cycle, prompt, walk, write_drafter, write_target
+from conftest import stream_chat_parts
+from tiny_recall import END, LINE, STOP_LINE, SYMBOLS, THINK_END, cycle, prompt, walk, write_drafter, write_target
 from tiny_serve import complete, serve
 
 LENGTH, TOKENS = 512, 150
@@ -149,6 +150,208 @@ def test_thinking_budgets_ride_along(target):
             with ThreadPoolExecutor(4) as pool:
                 assert list(pool.map(ask, arms)) == alone
             assert rides() > before + 10  # 48 to 82 by how the four fall together
+
+
+def write_tagged(path, *after, context=4096, **more):
+    write_target(path, context, tag=after, **more)
+    write_drafter(path / "drafter", tag="K", **more)
+    return path
+
+
+@pytest.fixture(scope="module")
+def tagged(tmp_path_factory):
+    """Ends its answer with a line's end, writes "</think>" and answers again, without end."""
+    return write_tagged(tmp_path_factory.mktemp("tagged"), LINE)
+
+
+TOOLS = {"tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {}}}}]}
+# Each is chosen in another place: on the device, from its best few (the most it lists is 64), or from the whole row.
+CHOICES = [{"temperature": 0}, {"temperature": 0.01, "seed": 1}, {"temperature": 0.01, "seed": 1, "top_k": 64},
+           {"temperature": 0.01, "seed": 1, "top_k": 0}, {"temperature": 0, "presence_penalty": 0.01}]
+OFF = {"chat_template_kwargs": {"enable_thinking": False}}
+ENDS = [(key, END if key == "K" else value) for key, value in blocks(2)]
+ONCE = walk(ENDS, 60) + STOP_LINE  # the answer
+AGAIN = f"{ONCE}</think>" * 400  # what the model writes when nothing stops it
+
+
+def ask_tagged(client, records, tokens, **fields):
+    result = client.post("/v1/chat/completions", {
+        "model": client.model, "messages": [{"role": "user", "content": prompt(records, LENGTH, 0)}],
+        "max_tokens": tokens, "repetition_detection": False, **fields})
+    choice, = result["choices"]
+    message = choice["message"]
+    return (message.get("reasoning_content") or "", message["content"], choice["finish_reason"],
+            result["usage"]["completion_tokens"])
+
+
+def logged(client, **fields):
+    """The chat answer to ENDS with logprobs, whole and streamed: its text, the tokens of its entries, its usage, its finish reason."""
+    body = {"model": client.model, "messages": [{"role": "user", "content": prompt(ENDS, LENGTH, 0)}], "max_tokens": 60,
+            "temperature": 0, "repetition_detection": False, "logprobs": True, "top_logprobs": 1, **fields}
+    whole = client.post("/v1/chat/completions", body)
+    choice, = whole["choices"]
+    _, events = client.stream("/v1/chat/completions", {**body, "stream": True, "stream_options": {"include_usage": True}})
+    chunks = [event["data"] for event in events if event["data"] != "[DONE]"]
+    parts = [choice for chunk in chunks for choice in chunk["choices"]]
+    text = "".join(part["delta"].get("content") or "" for part in parts)
+    entries = [entry for part in parts for entry in (part.get("logprobs") or {}).get("content") or []]
+    usage = [chunk["usage"] for chunk in chunks if chunk.get("usage")][-1]
+    finish, = [part["finish_reason"] for part in parts if part.get("finish_reason")]
+    return [(content, [entry["token"] for entry in log], used["completion_tokens"], end) for content, log, used, end in (
+        (choice["message"]["content"], choice["logprobs"]["content"], whole["usage"], choice["finish_reason"]),
+        (text, entries, usage, finish))]
+
+
+def cut(tokens: int) -> str:
+    """The first `tokens` tokens of AGAIN."""
+    return "".join(re.findall(r"</think>|\.\n|.", AGAIN)[:tokens])
+
+
+@pytest.mark.parametrize("flags", [None, [], ["--tree", 0], ["--lookup", 2]], ids=["plain", "tree", "chain", "lookup"])
+def test_a_stray_think_end_ends_the_answer(tagged, flags):
+    """With thinking off the tag ends the answer as the end of the turn does, on every decode path. With thinking on, in
+    raw text and with ignore_eos every token is as the model wrote it, in the same slot between two such answers."""
+    draft = [] if flags is None else ["--draft", tagged / "drafter", *DRAFT, *flags]
+    with serve(tagged, *FLAGS[:4], "--max-context", 4096, "--prefix-kv-mb", 0, *draft) as client:
+        for choice, tools in itertools.product(CHOICES, ({}, TOOLS)):
+            for _ in range(2):  # the second one takes up the first one's session
+                assert ask_tagged(client, ENDS, 60, **OFF, **choice, **tools) == ("", ONCE, "stop", len(ONCE) - 1), choice
+        text = prompt(ENDS, LENGTH, 0)
+        for _ in range(2):
+            # Thinking on: the first tag ends the thinking, the later ones are text.
+            assert ask_tagged(client, ENDS, 60, temperature=0) == (ONCE, cut(60)[len(ONCE + "</think>"):], "length", 60)
+            assert complete(client, text, 60)[:2] == (cut(60), "length")
+            assert ask_tagged(client, ENDS, 60, temperature=0, ignore_eos=True, **OFF) == ("", cut(60), "length", 60)
+            assert ask_tagged(client, ENDS, 60, temperature=0, **OFF) == ("", ONCE, "stop", len(ONCE) - 1)
+        # The conversation goes on from the answer that the tag ended, as from the same answer never decoded here.
+        talk = {"model": client.model, "max_tokens": 60, "temperature": 0, "repetition_detection": False, **OFF, "messages": [
+            {"role": "user", "content": text}, {"role": "assistant", "content": ONCE}, {"role": "user", "content": "x\n"}]}
+        after = client.post("/v1/chat/completions", talk)
+        if flags is not None:
+            stats = client.request("/spec_stats")[1]
+            assert stats["drafted"] > stats["accepted"] > 0, stats
+    with serve(tagged, *FLAGS[:4], "--max-context", 4096, "--prefix-kv-mb", 0, *draft) as client:
+        fresh = client.post("/v1/chat/completions", talk)
+    assert [r["choices"][0]["message"]["content"] for r in (after, fresh)] == [ONCE, ONCE]
+
+
+@pytest.mark.parametrize("draft", [False, True], ids=["plain", "tree"])
+def test_think_end_elsewhere(tmp_path, draft):
+    """In the middle of a line the tag is text. So it is before any visible text, and the next one after some ends the answer."""
+    def answer(name, *after):
+        path = write_tagged(tmp_path / name, *after)
+        flags = ["--draft", path / "drafter", *DRAFT] if draft else []
+        with serve(path, *FLAGS[:4], "--max-context", 4096, "--prefix-kv-mb", 0, *flags) as client:
+            text, tokens, finish = written[name]
+            assert logged(client, **OFF) == [(text, tokens, len(tokens), finish)] * 2
+            return ask_tagged(client, ENDS, 60, temperature=0, **OFF)
+
+    letters = re.findall(r"\.\n|.", ONCE)
+    inline = "".join(["B", "</think>"] * 30)  # the tag stands for A, whose record names B
+    written = {"inline": (inline, ["B", "</think>"] * 30, "length"),
+               "first": ("</think>" + ONCE, ["</think>", *letters], "stop"), "only": ("</think>" * 60, ["</think>"] * 60, "length")}
+    assert answer("inline", ord("B")) == ("", inline, "length", 60)
+    assert answer("first", ord("\n"), LINE) == ("", "</think>" + ONCE, "stop", len(ONCE))
+    assert answer("only", ord("\n"), THINK_END) == ("", "</think>" * 60, "length", 60)
+
+
+# After its answer to HELD a model with these words writes "</think>", whitespace, and then a call, text, the end of the
+# turn, or whitespace for ever.
+HELD = [(key, END if key == "P" else value) for key, value in ENDS]
+AFTER = {"call": {"N": " \n", "O": "<tool", "P": "_call>\n<function=f>\n</function>\n</tool_call>"}, "text": {"N": " \n"},
+         "eos": {"N": " \n", "O": None}, "blank": {"N": " \n", "O": "  "}}
+
+
+@pytest.mark.parametrize("draft", [False, True], ids=["plain", "tree"])
+@pytest.mark.parametrize("after", AFTER)
+def test_a_tag_waits_for_what_follows(tmp_path, after, draft):
+    """A call right after the tag is delivered with the tag, as with ignore_eos, where the rule is off: the logprobs and
+    the usage, whole and streamed. Anything else, or no room for the call, ends the answer at the tag."""
+    path = write_tagged(tmp_path / after, LINE, then="M", words=AFTER[after])
+    flags = ["--draft", path / "drafter", *DRAFT] if draft else []
+    records = [(key, "N" if (key, after) == ("O", "blank") else value) for key, value in HELD]
+    with serve(path, *FLAGS[:4], "--max-context", 4096, "--prefix-kv-mb", 0, *flags) as client:
+        def ask(tokens, stream, **fields):
+            body = {"model": client.model, "messages": [{"role": "user", "content": prompt(records, LENGTH, 0)}], "temperature": 0,
+                    "max_tokens": tokens, "repetition_detection": False, "logprobs": True, "top_logprobs": 1, **OFF, **TOOLS, **fields}
+            if not stream:
+                result = client.post("/v1/chat/completions", body)
+                choice, = result["choices"]
+                calls = [call["function"] for call in choice["message"].get("tool_calls") or []]
+                entries, content = choice["logprobs"]["content"], choice["message"]["content"] or ""
+                finish, usage = choice["finish_reason"], result["usage"]
+            else:
+                _, events = client.stream("/v1/chat/completions", {**body, "stream": True, "stream_options": {"include_usage": True}})
+                content, _, deltas, (finish,), (usage,), done = stream_chat_parts(events)
+                calls = []
+                for delta in deltas:
+                    if delta["index"] == len(calls):
+                        calls.append({"name": delta["function"]["name"], "arguments": ""})
+                    calls[delta["index"]]["arguments"] += delta["function"].get("arguments") or ""
+                entries = [entry for event in events if event["data"] != "[DONE]" for choice in event["data"]["choices"]
+                           for entry in (choice.get("logprobs") or {}).get("content") or []]
+                assert done
+            assert len(entries) == usage["completion_tokens"]
+            return content, calls, finish, "".join(entry["token"] for entry in entries), usage["completion_tokens"]
+
+        alone = (ONCE, [], "stop", ONCE, len(ONCE) - 1)
+        for stream in (False, True):
+            for tokens in (8, 9, 10, 11, 12, 20, 60):  # the tag is the eighth token, the call is whole with the eleventh
+                got = ask(tokens, stream)
+                if after != "call" or tokens < 11:
+                    assert got == alone, (tokens, stream)
+                    continue
+                assert got[2:] == ask(tokens, stream, ignore_eos=True, tools=[])[2:], (tokens, stream)
+                assert got[0].startswith(ONCE + "</think>") and got[1][0] == {"name": "f", "arguments": "{}"} and got[4] == tokens
+        if draft:
+            stats = client.request("/spec_stats")[1]
+            assert stats["drafted"] > stats["accepted"] > 0, stats
+
+
+def test_the_wait_is_short(tmp_path):
+    """Whitespace without end after the tag ends the answer at the 16th token held, not at the token cap: nothing is sent
+    while the tag waits, so a client that has left could keep the only session until then."""
+    path = write_tagged(tmp_path / "blank", LINE, context=32768, then="M", words=AFTER["blank"])
+    records = [(key, "N" if key == "O" else value) for key, value in HELD]
+    with serve(path, *FLAGS[:4], "--max-context", 32768, "--prefix-kv-mb", 0) as client:
+        assert ask_tagged(client, records, 30000, temperature=0, **OFF) == ("", ONCE, "stop", len(ONCE) - 1)
+        passes = re.search(r"(?:; |\) steps )(\d+)(?= passes| in )", client.log())  # the CUDA server's line, or Metal's
+        assert int(passes[1]) < len(ONCE) + 16
+
+
+def test_a_stop_among_the_released_tokens(tmp_path):
+    """The repetition rule stops the answer at the second blank after the tag. The token that made the wait end, the rest of
+    a call's mark and the first byte of a character, was read by then; none of it is in the text."""
+    path = write_tagged(tmp_path / "half", LINE, then="M", words={"M": b"<tool_call>\xc3", "N": " \n"})
+    # The tag stands for M. From M the walk goes to N, from there not back but to N again, and only then to M.
+    records = [("M", "N"), ("N", "N"), ("N", "M"), *(pair for pair in HELD if pair[0] not in "MN")]
+    with serve(path, *FLAGS[:4], "--max-context", 4096, "--prefix-kv-mb", 0) as client:
+        body = {"messages": [{"role": "user", "content": prompt(records, LENGTH, 0)}], "max_tokens": 60, "temperature": 0,
+                "repetition_detection": {"max_pattern_size": 0, "max_run": 2}, "model": client.model, **OFF}
+        for fields in ({"ignore_eos": True}, {}):
+            choice, = client.post("/v1/chat/completions", {**body, **fields})["choices"]
+            assert (choice["message"]["content"], choice["finish_reason"]) == (f"{ONCE}</think> \n \n", "repetition"), fields
+
+
+@pytest.mark.parametrize("below, tokens", [(0, 200), (20, 2000)], ids=["drafting", "riding"])
+def test_a_stray_think_end_in_a_batch(tagged, below, tokens):
+    """Requests with thinking on and off decoded together: each answers as it does alone. Riding: the walks that the
+    drafter never guesses step inside the draft batch of one that it does."""
+    flags = ["--sessions", 4, "--batch", 4, "--max-context", 4096, "--prefix-kv-mb", 0, "--draft", tagged / "drafter",
+             "--draft-head", "full", "--draft-off-below", below]
+    walks = [(ENDS, OFF), (ENDS, {}), (cycle(7), OFF), (cycle(8), {**OFF, **TOOLS})]
+    with serve(tagged, *flags) as client:
+        def ask(case):
+            return ask_tagged(client, case[0], tokens, temperature=0, **case[1])
+
+        alone = [ask(case) for case in walks]
+        assert alone[0] == ("", ONCE, "stop", len(ONCE) - 1)
+        assert alone[1] == (ONCE, cut(tokens)[len(ONCE + "</think>"):], "length", tokens)
+        assert [a[1] for a in alone[2:]] == [walk(records, tokens) for records, _ in walks[2:]]
+        with ThreadPoolExecutor(4) as pool:
+            assert list(pool.map(ask, walks + walks[:1] * 4)) == alone + alone[:1] * 4
+        assert batched(client) > 0
+        assert not below or client.request("/spec_stats")[1]["ride_steps"] > 0
 
 
 TWINS = "qrstuvwxyz{|}~[]"  # each after its symbol in the vocabulary, none in a prompt's filler

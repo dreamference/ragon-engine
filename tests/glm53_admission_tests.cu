@@ -1,12 +1,15 @@
 // What the GLM-5.3 stage reserves and what it holds, without a checkpoint's tensors (the real config.json, a stage's
 // kinds, headers-only checkpoints): the DSA scratch of a stage whose target layers are all KDA but which loads the
-// draft layer, an OPEN that fails midway, the load plan's scratch slots and the head's logits.
-// Usage: ragon-glm53-admission-tests CONFIG_DIR (tests/glm53)
+// draft layer, an OPEN that fails midway, the load plan's scratch slots, the head's logits, and what each box of the
+// pair needs to start.
+// Usage: ragon-glm53-admission-tests CONFIG_DIR [plan] (tests/glm53; plan: only the starts, no GPU needed)
+#include <limits>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <cstdlib>
 #include <map>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -14,6 +17,8 @@
 #include <nlohmann/json.hpp>
 
 #include "advisor/glm53_stage.hpp"
+#include "advisor/memory_guard.hpp"
+#include "advisor/stage_start.hpp"
 #include "backend/runtime.hpp"
 #include "core/glm53_config.hpp"
 #include "core/glm53_model.hpp"
@@ -63,7 +68,7 @@ struct CountingMemory final : Glm53SessionMemory {
     return n;
   }
   gpu::Error alloc(void** p, size_t n) override {
-    if (count++ == fail_at) return gpu::Error(2);
+    if (count++ == fail_at) return gpu::kOutOfMemory;
     const gpu::Error e = gpu::device_alloc(p, n);
     if (e == gpu::kSuccess) live[*p] = n;
     return e;
@@ -73,16 +78,22 @@ struct CountingMemory final : Glm53SessionMemory {
   }
 };
 
-// An OPEN that fails at any one of its allocations leaves the device as it was, and the session open before it works.
-void failed_open(const Glm53Config& c) {
+// An OPEN that fails at any one of its allocations says that memory ran out and leaves the device as it was, and the
+// session open before it works. With the draft layer it holds the replay's rows only on a stage with a reuse store.
+void failed_open(const Glm53Config& c, bool reuse) {
   const Glm53Stage st = stage(3, 5, true);  // a DSA layer, a KDA layer, the draft layer: every kind of allocation
   const Glm53Weights w = Glm53Weights::shape_only(c, st);
-  Glm53Model m(w, kChunk, kContext, 3);
+  Glm53Model m(w, kChunk, kContext, 3, reuse);
   CountingMemory mem;
   m.set_session_memory(&mem);
   Glm53Session probe = m.open_session();
   const int n = mem.count;
   check(mem.bytes() == m.session_bytes(), "an OPEN holds session_bytes()");
+  check((probe.draft_hidden != nullptr) == reuse && m.keeps_hidden() == reuse,
+        std::string("the replay's rows are ") + (reuse ? "kept with" : "not there without") + " a reuse store");
+  check(Glm53Model::session_plan(c, st, kContext, 3, reuse) ==
+            Glm53Model::session_plan(c, st, kContext, 3) + (reuse ? size_t(c.index_kpool) * c.hidden * 2 : 0),
+        "a reuse store adds exactly the replay's rows to a session");
   m.close_session(probe);
   check(mem.bytes() == 0, "close_session frees everything");
   Glm53Session first = m.open_session();
@@ -92,11 +103,11 @@ void failed_open(const Glm53Config& c) {
     bool threw = false;
     try {
       m.open_session();
-    } catch (const std::runtime_error&) {
+    } catch (const std::bad_alloc&) {
       threw = true;
     }
     mem.fail_at = -1;
-    check(threw, "the OPEN fails when its allocation " + std::to_string(i) + " fails");
+    check(threw, "the OPEN fails when its allocation " + std::to_string(i) + " fails, as memory that ran out");
     check(mem.bytes() == base,
           "device bytes outstanding after a failure at allocation " + std::to_string(i) + " of " + std::to_string(n) +
               " == before it (" + std::to_string(mem.bytes()) + " v " + std::to_string(base) + ")");
@@ -313,18 +324,156 @@ void leaves_working_directory(const Glm53Config& c, const std::string& config_di
   check(fs::exists(other / "keep"), "a glm53_admission_ckpt directory in the working directory is left as it was");
 }
 
+// A headers-only checkpoint of the real model's layers [first, last] (45 is the draft layer) and what is no layer's, from
+// the pinned manifest's names, types and shapes.
+void write_real_headers(const std::string& config_dir, const std::string& dir, int first, int last) {
+  namespace fs = std::filesystem;
+  const nlohmann::json manifest = nlohmann::json::parse(std::ifstream(config_dir + "/manifest.json"));
+  std::string h = "{";
+  size_t off = 0;
+  const auto put = [](std::string s, const std::string& what, const std::string& with) {
+    const size_t at = s.find(what);
+    return at == std::string::npos ? s : s.replace(at, what.size(), with);
+  };
+  for (const auto& row : manifest.at("patterns")) {
+    const std::string pattern = row.at("pattern");
+    if (pattern.rfind("model.visual.", 0) == 0) continue;
+    const size_t count = row.at("count"), bytes = row.at("bytes").get<size_t>() / count;
+    std::vector<int> layers = row.at("layers").get<std::vector<int>>();
+    const size_t each = pattern.find(".E.") == std::string::npos ? 1 : count / layers.size();
+    if (pattern.find(".L.") == std::string::npos) layers = {-1};
+    for (const int layer : layers) {
+      if (layer >= 0 && (layer < first || layer > last)) continue;
+      const std::string name = put(pattern, ".L.", "." + std::to_string(layer) + ".");
+      for (size_t e = 0; e < each; ++e) {
+        h += (off ? ",\"" : "\"") + put(name, ".E.", "." + std::to_string(e) + ".") + "\":{\"dtype\":" +
+             row.at("dtype").dump() + ",\"shape\":" + row.at("shape").dump() + ",\"data_offsets\":[" +
+             std::to_string(off) + "," + std::to_string(off + bytes) + "]}";
+        off += bytes;
+      }
+    }
+  }
+  h += "}";
+  {
+    std::ofstream f(dir + "/model.safetensors", std::ios::binary);
+    const uint64_t n = h.size();
+    f.write(reinterpret_cast<const char*>(&n), 8);
+    f.write(h.data(), std::streamsize(h.size()));
+  }
+  fs::resize_file(dir + "/model.safetensors", 8 + h.size() + off);
+  fs::copy_file(config_dir + "/config.json", dir + "/config.json");
+}
+
+// A box of the pair starts with its plan, its reuse store and the reserve available, and not with 1 MiB less. The plan is
+// the tool's own (StageStart, which the tool fills from its options and starts from) on the pinned model's tensors: 0-23
+// and 24-44, chunks of 512, plain or three drafts a step; the table of docs/glm53-advisor-seq.md section 6. The bytes stand
+// beside them because a start counts whole MiB, and a term smaller than the last one's rest does not move it.
+void starts(const std::string& config_dir) {
+  const OwnDir zero, one;
+  write_real_headers(config_dir, zero.path, 0, 23);
+  write_real_headers(config_dir, one.path, 24, 45);
+  constexpr auto kBf16 = Glm53WeightFormat::kBf16, kW8 = Glm53WeightFormat::kW8;
+  const struct {
+    const char* what;
+    int stage;
+    Glm53WeightFormat form;
+    int context, draft;
+    size_t store_mb;
+    long starts_mb;
+    size_t plan;
+  } rows[] = {{"box 0, bf16, no drafts", 0, kBf16, 65536, 0, 0, 103007, 97272950988},
+              {"box 0, bf16, drafts", 0, kBf16, 65536, 3, 0, 103241, 97517760828},
+              {"box 0, bf16, drafts and a store", 0, kBf16, 65536, 3, 2048, 105309, 99686215996},
+              {"box 1, bf16, no drafts", 1, kBf16, 65536, 0, 0, 103147, 97419536510},
+              {"box 1, bf16, drafts", 1, kBf16, 65536, 3, 0, 109779, 104374066444},
+              {"box 1, bf16, drafts and a store", 1, kBf16, 65536, 3, 1712, 110131, 104742527174},
+              {"box 0, w8, no drafts", 0, kW8, 65536, 0, 0, 99902, 94016483796},
+              {"box 0, w8, drafts", 0, kW8, 65536, 3, 0, 100135, 94261293636},
+              {"box 0, w8, drafts and a store", 0, kW8, 65536, 3, 2048, 102203, 96429748804},
+              {"box 1, w8, no drafts", 1, kW8, 65536, 0, 0, 100428, 94568848142},
+              {"box 1, w8, drafts", 1, kW8, 65536, 3, 0, 106915, 101370941660},
+              {"box 1, w8, drafts and a store", 1, kW8, 65536, 3, 1712, 107267, 101739402390},
+              // Drafts alone: four conversations and no replay rows, which are 128 KiB more. Here that is 1 MiB of start.
+              {"box 1, bf16, drafts, 65,576 tokens", 1, kBf16, 65576, 3, 0, 109780, 104375141804}};
+  for (const auto& r : rows) {
+    advisor::StageStart s;
+    s.dir = r.stage ? one.path : zero.path;
+    s.stage = r.stage;
+    s.first = r.stage ? 24 : 0, s.last = r.stage ? 44 : 23;
+    s.max_context = r.context;
+    s.weights = r.form;
+    s.draft = r.draft;
+    s.reuse_bytes = r.store_mb << 20;
+    const size_t plan = s.plan();
+    const std::string less = advisor::refuse_load(r.starts_mb - 1, plan);
+    check(advisor::refuse_load(r.starts_mb, plan).empty() && less.find("short by 1 MiB") != std::string::npos,
+          std::string(r.what) + " starts with " + std::to_string(r.starts_mb) + " MiB available and not with 1 less; it plans " +
+              std::to_string(plan) + " bytes for " + std::to_string(s.sessions()) + " conversations: " + less);
+    // The largest whole MiB of store that fits beside the plan without the runtime's part: adding that part wraps.
+    advisor::StageStart most = s;
+    most.reuse_bytes = 0;
+    most.reuse_bytes = (std::numeric_limits<size_t>::max() - most.plan() - (size_t(1) << 20)) >> 20 << 20;
+    bool over = false;
+    try {
+      std::printf("%s, %zu MiB of store: %zu bytes\n", r.what, most.reuse_bytes >> 20, most.plan());
+    } catch (const std::overflow_error&) {
+      over = true;
+    }
+    check(over, std::string(r.what) + ": a store that leaves no room for the runtime's memory in a size_t is refused");
+    check(plan == r.plan, std::string(r.what) + " plans " + std::to_string(r.plan) + " bytes, not " + std::to_string(plan));
+    std::printf("%s: %zu bytes, %d conversations, starts with %zu MiB\n", r.what, plan, s.sessions(),
+                ((plan - 1) >> 20) + 1 + size_t(advisor::kStartReserveMb));
+  }
+}
+
+long meminfo_kb(const std::string& name) {
+  std::ifstream f("/proc/meminfo");
+  std::string key, rest;
+  for (long kb; f >> key >> kb; std::getline(f, rest))
+    if (key == name + ":") return kb;
+  return -1;
+}
+
+// What the driver keeps of its own for a block is what a start plans for it, on a GPU whose memory is the host's:
+// VmallocUsed before and after 4 GiB. The least of three, because other processes share the counter.
+void runtime_term() {
+  size_t free = 0, total = 0;
+  if (gpu::own_memory(&free, &total) == gpu::kSuccess && total) return;
+  const size_t block = size_t(4) << 30, none = advisor::Glm53StageModel::runtime_bytes(0);
+  const long planned = long((advisor::Glm53StageModel::runtime_bytes(block) - none) >> 20);
+  void* first = nullptr;  // the context's own allocations come with it
+  check(gpu::device_alloc(&first, 4096) == gpu::kSuccess, "a first allocation");
+  long least = 1 << 20;
+  for (int i = 0; i < 3; ++i) {
+    const long before = meminfo_kb("VmallocUsed");
+    void* p = nullptr;
+    check(gpu::device_alloc(&p, block) == gpu::kSuccess, "a block of 4 GiB");
+    least = std::min(least, (meminfo_kb("VmallocUsed") - before) / 1024);
+    gpu::device_free(p);
+  }
+  gpu::device_free(first);
+  check(least <= planned && least >= planned / 4, "the driver keeps " + std::to_string(least) +
+                                                      " MiB for a block of 4 GiB, planned " + std::to_string(planned));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc != 2) return std::printf("usage: %s CONFIG_DIR\n", argv[0]), 2;
+  const bool plan_only = argc == 3 && std::string(argv[2]) == "plan";
+  if (argc != 2 && !plan_only) return std::printf("usage: %s CONFIG_DIR [plan]\n", argv[0]), 2;
   // A throw is caught here, so the directories the test made are removed on the way out (no unwinding past main).
   try {
     const std::string config_dir = std::filesystem::absolute(argv[1]).string();
     const Glm53Config c = Glm53Config::from_file(config_dir + "/config.json");
-    draft_only_scratch(c);
-    failed_open(c);
-    leaves_working_directory(c, config_dir);
-    middle_plan(c, config_dir);
+    if (plan_only) {
+      starts(config_dir);
+    } else {
+      runtime_term();
+      draft_only_scratch(c);
+      for (const bool reuse : {false, true}) failed_open(c, reuse);
+      leaves_working_directory(c, config_dir);
+      middle_plan(c, config_dir);
+    }
   } catch (const std::exception& e) {
     std::printf("FAILED: %s\n", e.what());
     return 1;

@@ -14,9 +14,6 @@ namespace flag = link::flag;
 
 namespace {
 
-// Whether a RESUME OPEN's leading object names "draft" at its top level (OpenHeader::draft_key).
-enum class DraftKey { kAbsent, kNamed, kUnread };
-
 // OPEN's JSON object, read in place by JSON's grammar: the three draft fields at the top level, every other value
 // skipped; or the reuse offer, exactly. Nesting deeper than 32 is refused: an OPEN header never nests, and the
 // recursion stays bounded. Nothing is allocated (keys are compared in a fixed buffer), so a request is read before
@@ -47,27 +44,6 @@ class OpenHeader {
     *end = i_;
     return true;
   }
-  // Whether the object names "draft" at its top level: every value is skipped by JSON's grammar alone and keys may
-  // repeat, so a field that read() refuses does not hide the key behind it. Absent only when the object was read to
-  // its closing brace; a scan that stops before it (text that is not JSON, nesting past 32) cannot rule the key out.
-  DraftKey draft_key() {
-    ws();
-    if (!eat('{')) return DraftKey::kUnread;
-    ws();
-    if (eat('}')) return DraftKey::kAbsent;
-    do {
-      ws();
-      Key k;
-      if (!string(&k)) return DraftKey::kUnread;
-      if (k.is("draft")) return DraftKey::kNamed;
-      ws();
-      if (!eat(':')) return DraftKey::kUnread;
-      ws();
-      if (!value(1)) return DraftKey::kUnread;
-      ws();
-    } while (eat(','));
-    return eat('}') ? DraftKey::kAbsent : DraftKey::kUnread;
-  }
   // After read(): only JSON whitespace up to the payload's end (an OPEN without drafts is the object and nothing else).
   bool only_whitespace_left() {
     ws();
@@ -77,17 +53,19 @@ class OpenHeader {
     bool present = false;
     uint64_t v = 0;
   } n, k, c;
-  // The reuse offer: the object and its "reuse" member each with exactly their members, once each, then only JSON
-  // whitespace. The numbers are read as unsigned integers (their ranges are admit_resume_open's); the arrays are counted
-  // and their ids checked to fit 32 bits as they are read, so nothing of an array is kept.
+  // The reuse offer: the object and its "reuse" member each with exactly their members, once each ("draft" and
+  // "context" both or neither), then only JSON whitespace. The numbers are read as unsigned integers (their ranges are
+  // admit_resume_open's); the arrays are counted and their ids checked to fit 32 bits as they are read, so nothing of
+  // an array is kept.
   struct Offer {
-    uint64_t n = 0, stride = 0, tokens = 0, have = 0;
+    uint64_t n = 0, draft = 0, context = 0, stride = 0, tokens = 0, have = 0;
+    bool drafts = false;                // the offer names "draft" and "context"
     size_t tokens_at = 0, have_at = 0;  // each array's '['
   };
   bool offer(Offer* o) {
     ws();
     if (!eat('{')) return false;
-    bool n_seen = false, reuse_seen = false;
+    bool n_seen = false, k_seen = false, c_seen = false, reuse_seen = false;
     do {
       ws();
       Key key;
@@ -98,6 +76,12 @@ class OpenHeader {
       if (key.is("prompt_tokens") && !n_seen) {
         if (!uint(&o->n)) return false;
         n_seen = true;
+      } else if (key.is("draft") && !k_seen) {
+        if (!uint(&o->draft)) return false;
+        k_seen = true;
+      } else if (key.is("context") && !c_seen) {
+        if (!uint(&o->context)) return false;
+        c_seen = true;
       } else if (key.is("reuse") && !reuse_seen) {
         if (!reuse(o)) return false;
         reuse_seen = true;
@@ -106,7 +90,8 @@ class OpenHeader {
       }
       ws();
     } while (eat(','));
-    if (!eat('}') || !n_seen || !reuse_seen) return false;
+    if (!eat('}') || !n_seen || !reuse_seen || k_seen != c_seen) return false;
+    o->drafts = k_seen;
     ws();
     return !more();
   }
@@ -403,11 +388,7 @@ OpenVerdict admit_fresh_open(const Header& h, const std::vector<uint8_t>& p, con
   }
   // Pass 3: unsupported.
   if (k > lim.max_draft) {
-    return lim.stride != 0
-               ? no(Code::kUnsupported,
-                    "open: %llu drafts a step on a stage with context reuse: refused (no draft layer)", ull(k))
-               : no(Code::kUnsupported, "open: %llu drafts a step, above the %u this stage drafts", ull(k),
-                    lim.max_draft);
+    return no(Code::kUnsupported, "open: %llu drafts a step, above the %u this stage drafts", ull(k), lim.max_draft);
   }
   OpenVerdict v;
   v.k = uint32_t(k);
@@ -424,22 +405,17 @@ OpenVerdict admit_resume_open(const Header& h, const std::vector<uint8_t>& p, co
     return no(Code::kProtocol, "open: a RESUME OPEN with flags %u and %u rows: RESUME alone belongs to it", h.flags,
               h.rows);
   }
-  switch (OpenHeader(p).draft_key()) {
-    case DraftKey::kNamed:
-      return no(Code::kProtocol, "open: a RESUME OPEN with drafts: speculation does not resume a prefix");
-    case DraftKey::kUnread:
-      return no(Code::kProtocol,
-                "open: a RESUME OPEN whose JSON object does not read to its end: drafts cannot be ruled out");
-    case DraftKey::kAbsent:
-      break;
-  }
   OpenHeader::Offer o;
   if (!OpenHeader(p).offer(&o)) {
     return no(Code::kProtocol,
-              "open: a RESUME OPEN that is not exactly {prompt_tokens, reuse: {stride, have, tokens}}, each once, "
-              "unsigned integers");
+              "open: a RESUME OPEN that is not exactly {prompt_tokens, reuse: {stride, have, tokens}}, with drafts "
+              "also draft and context, each once, unsigned integers");
   }
   if (o.n == 0) return no(Code::kProtocol, "open: a RESUME OPEN of 0 prompt tokens");
+  if (o.drafts && (o.draft == 0 || o.draft > 64 || o.context == 0)) {
+    return no(Code::kProtocol, "open: a RESUME OPEN with %llu drafts a step in a context of %llu: 1 to 64, in at least 1",
+              ull(o.draft), ull(o.context));
+  }
   if (o.stride == 0 || o.stride > std::numeric_limits<uint32_t>::max() || (lim.stride != 0 && o.stride != lim.stride)) {
     return no(Code::kProtocol, "open: reuse stride %llu against this stage's %u", ull(o.stride), lim.stride);
   }
@@ -465,18 +441,37 @@ OpenVerdict admit_resume_open(const Header& h, const std::vector<uint8_t>& p, co
   if (h.step != largest) {
     return no(Code::kProtocol, "open: OPEN step %llu is not the largest point named (%llu)", ull(h.step), ull(largest));
   }
-  // Pass 2: context_limit.
-  if (o.n > lim.context) {
-    return no(Code::kContextLimit, "open: a prompt of %llu tokens, above the context of %llu", ull(o.n),
-              ull(lim.context));
+  if (o.drafts) {  // the draft layer embeds the prompt's ids
+    uint64_t i = 0, at = 0;
+    uint32_t id = 0;
+    each_id(p, o.tokens_at, [&](uint32_t t) {
+      if (t >= lim.vocab && id < lim.vocab) id = t, at = i;
+      ++i;
+    });
+    if (id >= lim.vocab) {
+      return no(Code::kProtocol, "open: prompt id %u at %llu, outside the vocabulary of %u", id, ull(at), lim.vocab);
+    }
   }
-  // Pass 3: unsupported. An offer asks for no drafts.
+  // Pass 2: context_limit.
+  const uint64_t context = o.drafts ? std::min(lim.context, o.context) : lim.context;
+  if (o.n > context) {
+    return no(Code::kContextLimit,
+              "open: a prompt of %llu tokens, above the context of %llu (this stage's %llu, the driver's %llu)",
+              ull(o.n), ull(context), ull(lim.context), ull(o.drafts ? o.context : lim.context));
+  }
+  // Pass 3: unsupported.
+  if (o.draft > lim.max_draft) {
+    return no(Code::kUnsupported, "open: %llu drafts a step, above the %u this stage drafts", ull(o.draft),
+              lim.max_draft);
+  }
   if (lim.relays && o.have > 0) {
     return no(Code::kUnsupported, "open: %llu reuse points on an intermediate stage: a chain opens at position zero",
               ull(o.have));
   }
   OpenVerdict v;
   v.resume = true;
+  v.k = uint32_t(o.draft);
+  v.context = o.context;
   v.prompt = o.n;
   v.stride = uint32_t(o.stride);
   v.tokens_at = o.tokens_at;
@@ -541,18 +536,20 @@ Verdict admit_terminal(const Header& h, const std::vector<uint8_t>& p) {
 }
 
 void copy_prompt(const std::vector<uint8_t>& payload, const OpenVerdict& v, std::vector<uint32_t>* ids) {
-  ids->resize(v.k > 0 ? v.prompt : 0);
-  if (!ids->empty()) std::memcpy(ids->data(), payload.data() + v.ids_at, ids->size() * 4);
+  ids->clear();
+  if (v.resume) {
+    ids->reserve(v.prompt);
+    each_id(payload, v.tokens_at, [&](uint32_t id) { ids->push_back(id); });
+  } else if (v.k > 0) {
+    ids->resize(v.prompt);
+    std::memcpy(ids->data(), payload.data() + v.ids_at, ids->size() * 4);
+  }
 }
 
-void copy_offer(const std::vector<uint8_t>& payload, const OpenVerdict& v, std::vector<uint32_t>* tokens,
-                std::vector<uint32_t>* have) {
-  tokens->clear();
+void copy_points(const std::vector<uint8_t>& payload, const OpenVerdict& v, std::vector<uint32_t>* have) {
   have->clear();
   if (!v.resume) return;
-  tokens->reserve(v.prompt);
   have->reserve(v.have);
-  each_id(payload, v.tokens_at, [&](uint32_t id) { tokens->push_back(id); });
   each_id(payload, v.have_at, [&](uint32_t at) { have->push_back(at); });
 }
 
