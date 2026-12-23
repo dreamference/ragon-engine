@@ -93,6 +93,13 @@
 /src/core/glm53/linear_blocked.cu @dreamference/engine
 /src/core/glm53/linear_blocked.cuh @dreamference/engine
 /src/core/glm53/linear_blocked.hpp @dreamference/engine
+/src/advisor/admission.cpp @dreamference/engine
+/src/advisor/admission.hpp @dreamference/engine
+/src/core/glm53/draft.cu @dreamference/engine
+/src/core/glm53/draft.cuh @dreamference/engine
+/tests/advisor_admission_tests.cpp @dreamference/engine
+/tests/glm53_admission_tests.cu @dreamference/engine
+/tests/glm53_draft_check.cu @dreamference/engine
 /src/backend/metal/flash_next.hpp             @dreamference/engine
 /src/backend/metal/flash_next.mm              @dreamference/engine
 /src/backend/metal/ngram_rows.hpp             @dreamference/engine

@@ -428,7 +428,8 @@ int main() {
       (void)ragon::test::sync_error();
       for (int pf : {0, 2}) {
         k::set_attention_prefetch(pf);
-        bool ok = cuda_ok(), same = true;
+        bool ok = cuda_ok();
+        [[maybe_unused]] bool same = true;  // read by the HIP build alone
         for (int ctx : {1, 33, 64, 65, 100, 129, 4095, 4096, 4097, 4127, 8192})
           for (int M : {1, 5, 16, 40}) {
             if (ctx < M) continue;
