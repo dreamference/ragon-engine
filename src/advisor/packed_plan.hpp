@@ -57,6 +57,10 @@ class Reference {
 // path. Both are judged by the same rules.
 enum class Scope { fixture, box };
 
+// How far the reference's own router input ("routed") or query projection ("q") of layer `l` moves per token.
+inline std::string placebo_name(const std::string& row, int l) {
+  return "placebo_" + row + "_" + std::to_string(l) + ".f32";
+}
 inline std::string layer_prefix(int l) { return "model.language_model.layers." + std::to_string(l) + "."; }
 
 struct HalfShape {
@@ -283,6 +287,8 @@ struct HalfPlan {
       } else {
         need("q_" + n + ".bf16", tokens * half.tensors.at(p + "self_attn.dt_bias").shape.at(0) * sizeof(Bf));
       }
+      for (const std::string row : {"routed", "q"})
+        if (const auto placebo = placebo_name(row, l); ref.has(placebo)) need(placebo, tokens * sizeof(float));
       ref.verify("layer_" + n + ".bf16", rows);
       largest = std::max(largest, held);
     }

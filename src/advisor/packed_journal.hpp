@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <set>
@@ -145,13 +146,20 @@ class Journal {
     fs::path rows;
     std::vector<std::string> notes;
   };
+  // -1 stands for a counter that could not be read and the largest `long` for a minimum that was never taken. Neither is
+  // a reading.
   static bool whole(const Json& reading) {
+    const auto named = [](const Json& of, const char* name) {
+      return of.contains(name) && of.at(name).is_string() && !of.at(name).get_ref<const std::string&>().empty();
+    };
     const auto numbers = [](const Json& of, std::initializer_list<const char*> names) {
-      return std::all_of(names.begin(), names.end(),
-                         [&](const char* name) { return of.contains(name) && of.at(name).is_number_integer(); });
+      return std::all_of(names.begin(), names.end(), [&](const char* name) {
+        return of.contains(name) && of.at(name).is_number_integer() && of.at(name) >= 0 &&
+               of.at(name) != std::numeric_limits<long>::max();
+      });
     };
     const auto peer = reading.find("peer");
-    if (peer == reading.end() || !peer->is_object() || !peer->contains("machine") || !peer->contains("manifest") ||
+    if (peer == reading.end() || !peer->is_object() || !named(*peer, "machine") || !named(*peer, "manifest") ||
         !numbers(*peer, {"stage", "time", "planned", "host_mb", "dedicated_mb", "total_mb", "commit_mb", "process_mb",
                          "shared"}) ||
         !numbers(reading, {"planned", "initial_adapter_mib", "peak_adapter_mib", "min_host_mib", "min_commit_mib",
@@ -248,7 +256,8 @@ class Journal {
   std::fstream record_;
 };
 
-// Runs one block. Its layers count only after `memory`, which notes its reading and throws when a limit was crossed.
+// Runs one block: 0 is a pass, 75 a stop between layers, and every other result a miss. Its layers count only after
+// `memory`, which notes its reading and throws when a limit was crossed.
 template <class Run, class Memory>
 int journal_block(Journal& journal, Run run, Memory memory) {
   journal.repeat();
@@ -256,7 +265,7 @@ int journal_block(Journal& journal, Run run, Memory memory) {
   try {
     result = run();
     memory();
-    journal.close(result != 1);
+    journal.close(result == 0 || result == 75);
   } catch (const std::exception& e) {
     journal.fail(e.what());
     throw;

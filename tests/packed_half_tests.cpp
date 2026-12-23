@@ -42,7 +42,7 @@ struct CpuDestination : PackedDestination {
 };
 struct Fault {
   std::string name;
-  int single = 0, made = 0;
+  int single = 0, made = 0, routers = 0;
   std::vector<uint8_t> gate;
   std::vector<float> values;
   std::vector<double> logits;
@@ -55,7 +55,7 @@ struct TestLaunch {
   template <class Op>
   void operator()(int count, Op op) const {
     if constexpr (std::is_same_v<Op, Route>) before(count, op);
-    if constexpr (std::is_same_v<Op, RouterLogits>) gate(op);
+    if constexpr (std::is_same_v<Op, RouterLogits>) gate(op), other_rows(count, op);
     if constexpr (std::is_same_v<Op, Route>)
       if (named("sigmoid")) return exchanged(count, op);
     if (skipped(count, op)) return void(++fault->made);
@@ -108,18 +108,28 @@ struct TestLaunch {
       std::vector<float> sums(op.experts);
       for (int e = 0; e < op.experts; ++e)
         sums[e] = 1.f / (1.f + float(std::exp(-op.logits[size_t(m) * op.experts + e]))) + op.bias[e];
-      const auto picks = best_of(sums.data(), op.experts, op.chosen);
-      std::copy(picks.begin(), picks.end(), op.picks + size_t(m) * op.chosen);
+      std::vector<int> picks(op.experts);
+      std::iota(picks.begin(), picks.end(), 0);
+      std::stable_sort(picks.begin(), picks.end(), [&](int a, int b) { return sums[a] > sums[b]; });
+      std::sort(picks.begin(), picks.begin() + op.chosen);
+      std::copy_n(picks.begin(), op.chosen, op.picks + size_t(m) * op.chosen);
     }
     ++fault->made;
   }
   // The query at position 15 has four complete groups, all within the budget, and loses some of their tokens: the last
-  // group whole, the first one whole, half of the last, one token. "free group": the last one, in the free run alone.
+  // group whole, the first one whole, half of the last, one token. In the free run alone: the last group, every group, and
+  // a score that is no number, without and with the loss of every group.
   void omit(const SelectTokens& op, int m) const {
     int* const tokens = op.tokens + size_t(m) * (op.budget * kPool + kPool - 1);
     int lost = named("last group") || named("first group") ? 4 : named("half group") ? 2 : named("one token") ? 1 : 0;
-    if (named("free group") && ++fault->single == 2) lost = 4;
-    if (!lost) return;
+    const bool invalid = named("free invalid score") || named("free invalid score, no group");
+    const bool every = named("free every group") || named("free invalid score, no group");
+    if (named("free group") || every || invalid) {
+      if (++fault->single != 2) return;
+      lost = every ? 16 : named("free group") ? 4 : 0;
+      if (invalid) const_cast<float*>(op.scores)[size_t(m) * op.stride] = NAN;
+    }
+    if (!lost && !invalid) return;
     if (named("first group")) std::copy(tokens + 4, tokens + 16, tokens);
     op.counts[m] -= lost;
     ++fault->made;
@@ -146,6 +156,21 @@ struct TestLaunch {
       fault->values[0] = std::nextafter(fault->values[0], INFINITY);
     }
     op.gate.values = fault->gate.data(), op.gate.scale = fault->values.data();
+    ++fault->made;
+  }
+  // The first layer's router receives other rows in the free run alone, as after a fault before it: every value 1/128
+  // larger, the first value 3/32 larger, or every value doubled. A run launches it for the prompt, the chunk of the last
+  // tokens and each of them.
+  void other_rows(int count, const RouterLogits& op) const {
+    const float all = named("free drift") ? 1.0078125f : named("free double") ? 2 : 1;
+    if (all == 1 && !named("free jump")) return;
+    constexpr int launches = 2 + kReplay;
+    if (const int run = fault->routers++ / launches; run != 1) return;
+    for (int m = 0; m < count / op.experts; ++m) {
+      Bf* const row = const_cast<Bf*>(op.x) + size_t(m) * op.gate.columns;
+      if (all == 1) row[0] = bf(real(row[0]) * 1.09375f);
+      else for (int k = 0; k < op.gate.columns; ++k) row[k] = bf(real(row[k]) * all);
+    }
     ++fault->made;
   }
   bool cached(const Bf* row) const {
@@ -392,6 +417,24 @@ void choice_check() {
   check(wrong({0, 1, 2, 3, 4, 5, 6, 7, 16}, 17, 2) && wrong({0, 1, 2, 3, 16}, 17, 2) &&
             wrong({0, 1, 2, 3, 8, 9, 10, 16}, 17, 2) && wrong({0, 1, 2, 3, 8, 9, 10, 11}, 17, 2),
         "another selection than the scores ask for passes");
+  // A score that is no number is a miss of its own, and the number of tokens is judged beside it: 16 and 17 tokens seen.
+  for (const float broken : {NAN, INFINITY, -INFINITY})
+    for (const int seen : {16, 17}) {
+      float own_scores[]{1, .5f, broken, .2f};
+      const std::vector<int> open = attended({}, seen), all = attended({0, 1, 2, 3}, seen);
+      auto passes = [&](const std::vector<int>& own) {
+        Choices c;
+        c.selected(own, own_scores, seen, 4);
+        return c.passes(128);
+      };
+      check(!passes(all), "a score that is not finite passes");
+      check(!passes(open), "a score that is not finite hides that every group is missing");
+      own_scores[2] = .3f;
+      check(!passes(open) && passes(all), "the groups of finite scores are misjudged");
+      own_scores[2] = broken;
+      refuses("group score that is not finite", refusal([&] { Choices().add({}, {0, 1, 2, 3}, seen, own_scores); }));
+    }
+  check(!Parity().every(), "a comparison of nothing passes");
 
   std::vector<float> logits(100000, 1);
   logits[0] = 1.02f, logits[1] = .995f, logits[2] = .985f;
@@ -418,6 +461,17 @@ std::vector<Json> partial_readings() {
   for (const auto& [name, value] : complete.at("peer").items()) {
     all.push_back(complete);
     all.back()["peer"].erase(name);
+  }
+  // A part that is there and says that nothing was read.
+  for (const char* name : {"machine", "manifest"}) {
+    all.push_back(complete);
+    all.back()["peer"][name] = "";
+  }
+  for (const Json& unread : {Json(-1), Json(std::numeric_limits<long>::max())}) {
+    all.push_back(complete);
+    all.back()["min_host_mib"] = unread;
+    all.push_back(complete);
+    all.back()["peer"]["host_mb"] = unread;
   }
   return all;
 }
@@ -655,6 +709,15 @@ int main(int argc, char** argv) try {
     for (const auto& partial : partial_readings())
       refuses("lacks a part", refusal([&] { journal.measured(partial); }));
     refuses("no memory reading", refusal([&] { journal.close(true); }));
+  }
+  // Only a pass and a stop between layers close a block as right.
+  for (const int result : {0, 75, 1, 2}) {
+    const auto dir = root / ("result" + std::to_string(result));
+    {
+      Journal journal(dir, "one");
+      journal_block(journal, [&] { return result; }, [&] { journal.measured(reading(1)); });
+    }
+    check(Journal(dir, "one").ok() == (result == 0 || result == 75), "a block's result is misread");
   }
   // A record whose closed block holds such a reading is refused, although its digest is right.
   int written = 0;

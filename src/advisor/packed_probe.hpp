@@ -18,6 +18,18 @@ struct Parity {
     failed += !row.passes();
   }
   bool passes() const { return cosine >= .9999 && relative <= kRelative; }
+  // Every token was within the bounds, and there was one: a comparison that saw nothing shows nothing.
+  bool every() const { return token >= 0 && !failed; }
+};
+// One row per token: the worst one, and how far each token is off at most.
+struct Rows {
+  Parity worst;
+  std::vector<double> off;
+  explicit Rows(size_t tokens) : off(tokens) {}
+  void add(int at, const Parity& row) {
+    worst.add(at, row);
+    off[at] = std::max(off[at], row.relative);
+  }
 };
 inline float real(float f) { return f; }
 template <class T>
@@ -44,15 +56,18 @@ inline std::vector<int> attended(const std::vector<int>& groups, int seen) {
 }
 
 // The sparse mixer's choices, judged twice. A query must attend exactly the best groups of the indexer's own scores and
-// the unfinished group: `wrong` counts every other list, one with a group missing too. Its groups may differ from the
-// reference's only where the reference scored the exchanged ones within 1e-4 of each other, relative to its cutoff, and
-// for at most 1 % of the tokens: `differ` and `clear`. The picks of experts have no such allowance (RouterCheck).
+// the unfinished group: `wrong` counts every other list, and one of another length also when no ranking can judge it.
+// `invalid` counts the queries with a score that is not finite. On the reference's own rows its groups may differ from
+// the reference's only where the reference scored the exchanged ones within 1e-4 of each other, relative to its cutoff,
+// and for at most 1 % of the tokens: `differ` and `clear`. The picks of experts have no such allowance (RouterCheck).
 struct Choices {
-  int wrong = 0, differ = 0, clear = 0;
+  int wrong = 0, invalid = 0, differ = 0, clear = 0;
   // `own` holds the attended tokens of one query that saw `seen` tokens. `scores` are the indexer's, one per group.
   void selected(const std::vector<int>& own, const float* scores, int seen, int budget) {
-    const int groups = seen / kPool;
-    wrong += own != attended(best_of(scores, groups, std::min(budget, groups)), seen);
+    const int groups = seen / kPool, count = std::min(budget, groups);
+    const auto best = best_of(scores, groups, count);
+    invalid += !best;
+    wrong += own.size() != size_t(count) * kPool + seen % kPool || (best && own != attended(*best, seen));
   }
   // `want` and `scores` are the reference's.
   void add(const std::vector<int>& own, const std::vector<int>& want, int seen, const float* scores) {
@@ -61,6 +76,8 @@ struct Choices {
              (groups.empty() || (groups.front() >= 0 && groups.back() < seen / kPool));
     };
     check(complete(want), "the reference attends groups that are not complete or not in order");
+    check(std::all_of(scores, scores + seen / kPool, [](float s) { return std::isfinite(s); }),
+          "the reference holds a group score that is not finite");
     const auto tokens = attended(want, seen);
     if (own == tokens) return;
     ++differ;
@@ -78,7 +95,8 @@ struct Choices {
       if (!std::binary_search(want.begin(), want.end(), g)) taken = std::min(taken, scores[g]);
     clear += !(dropped - taken < 1e-4f * std::fabs(cutoff));
   }
-  bool passes(size_t tokens) const { return !wrong && !clear && size_t(differ) * 100 <= tokens; }
+  bool selects() const { return !wrong && !invalid; }
+  bool passes(size_t tokens) const { return selects() && !clear && size_t(differ) * 100 <= tokens; }
 };
 
 // Whether rounding explains that `pick` came out as the most likely token: the reference has it closer to its best logit
@@ -144,7 +162,7 @@ class HalfProbe {
     const auto at = std::find(layers().begin(), layers().end(), l) - layers().begin();
     const auto& state = session_.states.at(at);
     const int steps = std::min(kReplay, tokens_ - 1), prompt = tokens_ - steps;
-    Checks checks(*this, l, forced);
+    Checks checks(*this, l);
     Chosen chunked, single;
     const auto body = layer(l);
     dev_.clear(state.moving, state.moving_bytes);
@@ -157,38 +175,48 @@ class HalfProbe {
     body.forget(state, prompt, tokens_, dev_.clear);
     pass(l, state, stepped, prompt, tokens_, 1, stepped, checks, &single);
     const bool same = stepped == rows, alike = single == chunked;
-    const bool ok =
-        checks.router.passes() && !checks.picks_against_reference && !checks.routed_input.failed &&
-        checks.choices.passes(tokens_) && !checks.projection.failed && same && alike;
+    // The reference's group scores belong to its own rows, so they judge the forced run only. The free run's groups are
+    // counted against them, and judged by the indexer's own scores.
+    const bool selected = forced ? checks.choices.passes(tokens_) : checks.choices.selects();
+    const bool ok = checks.router.passes() && !checks.picks_against_reference && selected && same && alike;
+    const bool near = checks.routed ? row_passes("routed", l, checks.routed_input, forced)
+                                    : row_passes("q", l, checks.projection, forced);
     journal_.note("layer=", l, forced ? " forced" : " free", " router_scores_wrong=", checks.router.wrong_scores,
                   " router_picks_wrong=", checks.router.wrong_picks, " picks_differ=", checks.picks_differ,
                   " groups_differ=", checks.choices.differ, " groups_with_clear_margin=", checks.choices.clear,
                   " groups_wrong=", checks.choices.wrong,
                   " picks_against_reference=", checks.picks_against_reference,
-                  " router_input_l2=", checks.routed_input.relative,
+                  " group_scores_invalid=", checks.choices.invalid,
+                  " router_input_l2=", checks.routed_input.worst.relative,
                   " router_least_margin=", checks.router.least_margin,
-                  " projection_l2=", checks.projection.relative, " decode_steps=", steps,
-                  " decode_equals_prefill=", same, " decode_chooses_alike=", alike, ok ? "" : " FAIL");
-    return ok;
+                  " projection_l2=", checks.projection.worst.relative, " decode_steps=", steps,
+                  " decode_equals_prefill=", same, " decode_chooses_alike=", alike, ok && near ? "" : " FAIL");
+    return ok && near;
   }
 
-  Parity compare(const std::string& name, const std::vector<Bf>& got, const std::vector<Bf>& want) const {
-    Parity worst;
-    for (int t = 0; t < tokens_; ++t) worst.add(t, parity(got.data() + t * row_, want.data() + t * row_, row_));
+  Rows compare(const std::string& name, const std::vector<Bf>& got, const std::vector<Bf>& want) const {
+    Rows rows(tokens_);
+    for (int t = 0; t < tokens_; ++t) rows.add(t, parity(got.data() + t * row_, want.data() + t * row_, row_));
+    const auto& worst = rows.worst;
     journal_.note(name, " cosine=", worst.cosine, " relative_l2=", worst.relative, " token=", worst.token,
                   " over=", worst.failed);
-    return worst;
+    return rows;
   }
 
   // A free run may leave the bounds only where the model itself does: the reference moves that far when its input
-  // moves by one BF16 step. Its placebo, present only after a repeat for this question, bounds every token.
-  bool conditioned(const std::vector<Bf>& got, const std::vector<Bf>& want) const {
-    if (!ref_.has("placebo.f32")) return false;
-    const auto placebo = ref_.template array<float>("placebo.f32", tokens_);
+  // moves by one BF16 step. Its placebo for the same row, present only after a repeat for this question, bounds every
+  // token.
+  bool conditioned(const std::string& name, const std::string& file, const Rows& rows) const {
+    if (!ref_.has(file)) {
+      journal_.note(name, " has no placebo");
+      return false;
+    }
+    const auto placebo = ref_.template array<float>(file, tokens_);
+    check(std::all_of(placebo.begin(), placebo.end(), [](float v) { return std::isfinite(v); }),
+          "the reference holds a placebo that is not finite: " + file);
     int over = 0;
-    for (int t = 0; t < tokens_; ++t)
-      over += !(parity(got.data() + t * row_, want.data() + t * row_, row_).relative <= 2. * placebo[t]);
-    journal_.note("boundary against twice the placebo: over=", over);
+    for (int t = 0; t < tokens_; ++t) over += !(rows.off[t] <= 2. * placebo[t]);
+    journal_.note(name, " against twice the placebo: over=", over, " excused=", over ? 0 : rows.worst.failed);
     return !over;
   }
 
@@ -222,7 +250,7 @@ class HalfProbe {
                     " moved=", moved, equal ? "" : tie ? " near tie" : " DIFFERS FAIL");
     }
     // Of the last eight tokens one may stand at a near tie.
-    const bool ok = !wrong && excused <= 1 && !norm.failed && !all.failed;
+    const bool ok = !wrong && excused <= 1 && norm.every() && all.every();
     journal_.note("head norm_l2=", norm.relative, " logits_l2=", all.relative, " cosine=", all.cosine,
                   " near_ties=", excused, ok ? "" : " FAIL");
     return ok;
@@ -232,25 +260,31 @@ class HalfProbe {
   // Per token: the chosen experts, then the attended tokens of a sparse mixer.
   using Chosen = std::vector<std::vector<int>>;
 
+  // A row inside a layer that the reference holds too: the router's input or the query projection.
+  bool row_passes(const std::string& row, int l, const Rows& rows, bool forced) const {
+    return rows.worst.every() ||
+           (!forced && conditioned(row + " row layer=" + std::to_string(l), placebo_name(row, l), rows));
+  }
+
   // What one layer's checks read, and what they found.
   struct Checks {
     std::vector<Bf> query, given;  // `given`: the rows the reference's router received
     std::vector<uint16_t> picks, groups;
     std::vector<float> group_scores;
+    bool routed;
     RouterCheck router;
-    Parity projection, routed_input;
+    Rows projection, routed_input;
     Choices choices;
     int picks_differ = 0;  // against the reference, also where the router received another row than the reference's
     // Tokens where the reference contradicts the picks on its own row: the router's when it received the same row, and
     // otherwise those RouterCheck derives from the reference's.
     int picks_against_reference = 0;
-    Checks(const HalfProbe& p, int l, bool forced) {
+    Checks(const HalfProbe& p, int l)
+        : routed(p.weights_.has(layer_prefix(l) + "mlp.gate.weight")), projection(p.tokens_), routed_input(p.tokens_) {
       const auto layer = p.layer(l);
       const auto n = std::to_string(l);
       const size_t rows = p.tokens_;
-      const bool routed = p.weights_.has(layer.p + "mlp.gate.weight");
       if (routed) router = RouterCheck(p.weights_.half, layer.p + "mlp.", p.geometry_.chosen);
-      if (!forced) return;
       if (layer.sparse()) {
         groups = p.ref_.template array<uint16_t>("groups_" + n + ".u16", rows * p.geometry_.budget);
         group_scores = p.ref_.template array<float>("groups_scores_" + n + ".f32", rows * (rows / kPool));
@@ -284,8 +318,8 @@ class HalfProbe {
       const auto taps = body.run(streams_, M, t, state, scratch_);
       dev_.read(out.data() + t * row_, streams_, M * row_ * sizeof(Bf));
       if (chosen) chosen->resize(t - from + M);
-      if (const int experts = checks.router.experts()) {
-        const int k = geometry_.chosen;
+      if (checks.routed) {
+        const int k = geometry_.chosen, experts = checks.router.experts();
         const auto rows = fetch(taps.routed, size_t(M) * width_);
         const auto logits = fetch(taps.logits, size_t(M) * experts), scores = fetch(taps.scores, size_t(M) * experts);
         const auto picks = fetch(taps.picks, size_t(M) * k);
@@ -294,15 +328,13 @@ class HalfProbe {
           const size_t at = size_t(m) * experts;
           const Bf* row = rows.data() + size_t(m) * width_;
           checks.router.token(row, logits.data() + at, scores.data() + at, own);
-          if (!checks.picks.empty()) {
-            const uint16_t* want = checks.picks.data() + size_t(t + m) * k;
-            const Bf* given = checks.given.data() + size_t(t + m) * width_;
-            const bool equal = std::equal(own, own + k, want);
-            checks.picks_differ += !equal;
-            checks.picks_against_reference +=
-                std::equal(row, row + width_, given) ? !equal : !checks.router.gives(given, want);
-            checks.routed_input.add(t + m, parity(row, given, width_));
-          }
+          const uint16_t* want = checks.picks.data() + size_t(t + m) * k;
+          const Bf* given = checks.given.data() + size_t(t + m) * width_;
+          const bool equal = std::equal(own, own + k, want);
+          checks.picks_differ += !equal;
+          checks.picks_against_reference +=
+              std::equal(row, row + width_, given) ? !equal : !checks.router.gives(given, want);
+          checks.routed_input.add(t + m, parity(row, given, width_));
           if (chosen) chosen->at(t - from + m).assign(own, own + k);
         }
       }
@@ -317,17 +349,15 @@ class HalfProbe {
           const std::vector<int> own(tokens.begin() + size_t(m) * limit, tokens.begin() + size_t(m) * limit + counts[m]);
           const int seen = t + m + 1;
           checks.choices.selected(own, group_scores.data() + m * stride, seen, geometry_.budget);
-          if (!checks.groups.empty()) {
-            const auto first = checks.groups.begin() + size_t(t + m) * geometry_.budget;
-            checks.choices.add(own, {first, first + std::min(geometry_.budget, seen / kPool)}, seen,
-                               checks.group_scores.data() + size_t(t + m) * (tokens_ / kPool));
-          }
+          const auto first = checks.groups.begin() + size_t(t + m) * geometry_.budget;
+          checks.choices.add(own, {first, first + std::min(geometry_.budget, seen / kPool)}, seen,
+                             checks.group_scores.data() + size_t(t + m) * (tokens_ / kPool));
           if (!chosen) continue;
           auto& all = chosen->at(t - from + m);
           all.insert(all.end(), own.begin(), own.end());
         }
       }
-      if (!checks.query.empty()) {
+      if (!checks.routed) {
         const size_t channels = body.channels();
         const auto query = fetch(taps.projection, M * channels);
         for (int m = 0; m < M; ++m)
@@ -374,12 +404,13 @@ int check_half(HalfProbe<Dev>& probe, Journal& journal, Stop stop) {
     const auto want = probe.expected(l);
     const auto label = " layer=" + std::to_string(l);
     ok = probe.run(l, forced, true) && ok;
-    judge(!probe.compare("forced" + label, forced, want).failed, "forced" + label);
+    judge(probe.compare("forced" + label, forced, want).worst.every(), "forced" + label);
     ok = probe.run(l, rows, false) && ok;
-    // The free run is judged at the boundary only; before it, it also measures the model's own conditioning.
+    // The rows a free layer leaves are judged at the boundary only; before it, they measure the model's own
+    // conditioning. A fault that stays inside the layers shows in the rows and choices that run() judged.
     const bool last = l == probe.layers().back();
     const auto drift = probe.compare((last ? "boundary" : "free") + label, rows, want);
-    if (last) judge(!drift.failed || probe.conditioned(rows, want), "boundary" + label);
+    if (last) judge(drift.worst.every() || probe.conditioned("boundary", "placebo.f32", drift), "boundary" + label);
     forced = want;
     journal.finish(l, ok, rows);
   }

@@ -6,6 +6,7 @@
 #include <fstream>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
 #include <vector>
 
@@ -25,11 +26,11 @@ std::vector<T> pack_values(const PackedHalf& half, const std::string& name) {
   return values;
 }
 
-// The `count` highest of `n` values: their indices in ascending order, a tie to the lower index. None when a value is not
-// a number. `margin` receives how far the last chosen one is above the best one left out.
+// The `count` highest of `n` values: their indices in ascending order, a tie to the lower index. No answer when a value
+// is not finite, which is not the empty list that no values give. `margin` receives how far the last chosen one is above the best one left out.
 template <class T>
-std::vector<int> best_of(const T* values, int n, int count, double* margin = nullptr) {
-  if (std::any_of(values, values + n, [](T v) { return std::isnan(v); })) return {};
+std::optional<std::vector<int>> best_of(const T* values, int n, int count, double* margin = nullptr) {
+  if (!std::all_of(values, values + n, [](T v) { return std::isfinite(v); })) return std::nullopt;
   std::vector<int> order(n);
   std::iota(order.begin(), order.end(), 0);
   std::partial_sort(order.begin(), order.begin() + std::min(count + 1, n), order.end(),
@@ -86,18 +87,18 @@ class RouterCheck {
               std::fabs(scores[e] - score) <= 0x1p-50 * score + std::numeric_limits<double>::min();
     }
     wrong_scores += !right;
-    wrong_picks += want.empty() || !std::equal(want.begin(), want.end(), picks);
-    least_margin = std::min(least_margin, margin_);
+    wrong_picks += !want || !std::equal(want->begin(), want->end(), picks);
+    if (want) least_margin = std::min(least_margin, margin_);
   }
   // Whether this derivation gives the reference's picks from the reference's row.
   bool gives(const Bf* x, const uint16_t* picks) {
     const auto want = derive(x);
-    return !want.empty() && std::equal(want.begin(), want.end(), picks);
+    return want && std::equal(want->begin(), want->end(), picks);
   }
 
  private:
   static double sigmoid(double x) { return 1. / (1. + std::exp(-x)); }
-  std::vector<int> derive(const Bf* x) {
+  std::optional<std::vector<int>> derive(const Bf* x) {
     sums_.assign(experts_, 0);
     double size = 0;
     for (int k = 0; k < width_; ++k) {
