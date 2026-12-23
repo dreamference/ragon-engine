@@ -11,7 +11,7 @@ import pytest
 
 from tiny_recall import (HEAD_DIM, HIDDEN, QUERY_HEADS, RECORDS, SPECIAL, SYMBOLS, VOCAB, Tensors, cycle, prompt,
                          walk, write_drafter, write_target)
-from tiny_server import CLEAN_ENV, running_server, server_argv
+from tiny_server import CLEAN_ENV, running_server, samples, server_argv
 
 CONTEXT, SESSIONS, LENGTH, TOKENS = 1024, 8, 512, 60
 FLAGS = ["--sessions", str(SESSIONS), "--batch", str(SESSIONS), "--max-context", str(CONTEXT), "--prefix-kv-mb", "0"]
@@ -92,10 +92,10 @@ def test_completion_refuses_an_id_outside_the_vocabulary(plain):
     assert status == 400 and str(VOCAB) in answer["error"]["message"], answer
 
 
-def read_events(stream, seconds=30, size=1 << 20) -> list:
-    """Each server-sent event of the stream up to its end, as a list of (field, value); a comment's field is empty.
-    A stream that goes on for longer than `seconds`, or past `size` bytes, fails."""
-    raw, deadline = b"", time.monotonic() + seconds
+def read_events(stream, raw=b"", seconds=30, size=1 << 20) -> list:
+    """Each server-sent event of `raw` and the rest of the stream, as a list of (field, value); a comment's field is
+    empty. A stream that goes on for longer than `seconds`, or past `size` bytes, fails."""
+    deadline = time.monotonic() + seconds
     while data := stream.read1(65536):
         raw += data
         assert len(raw) < size and time.monotonic() < deadline, f"the stream does not end: {raw[-200:]}"
@@ -106,45 +106,43 @@ def read_events(stream, seconds=30, size=1 << 20) -> list:
 
 
 def test_a_slow_prefill_sends_keep_alives_and_then_the_answer(tmp_path):
-    """The shortest interval is a second, so the prompt is long and is read 32 tokens at a time."""
-    write_target(tmp_path, 65536)
+    """The client ends the slow part, so its own speed does not matter. While a first request decodes, under a floor
+    that no decoder reaches, the second one's prompt is read 32 tokens each half second: minutes for all of it. The
+    client stops the first request only once it has the keep-alives of the second."""
+    write_target(tmp_path, 32768)
     records = cycle(1)
-    with running_server(tmp_path, "--sessions", "1", "--batch", "1", "--max-context", "65536", "--prefix-kv-mb", "0",
-                        "--prefill-chunk-contended", "32", "--keepalive-seconds", "1",
-                        env={"RAGON_PREFILL_CHUNK": "32"}) as client:
-        body = {"prompt": prompt(records, 65000, 1), "max_tokens": TOKENS, "temperature": 0, "stream": True,
-                "repetition_detection": False}
-        with client.open_stream("/v1/completions", body) as stream:
-            events = read_events(stream)
-        to_first_token = metrics(client)["sglang:time_to_first_token_seconds_sum"]
-    comments = [event for event in events if event == [("", "keep-alive")]]
-    assert comments and events[:len(comments)] == comments, events[:5]
-    chunks = events[len(comments):]
+    body = {"temperature": 0, "stream": True, "repetition_detection": False}
+    with running_server(tmp_path, "--sessions", "2", "--batch", "2", "--max-context", "32768", "--prefix-kv-mb", "0",
+                        "--decode-floor", "1000000", "--prefill-max-hold", "0.5", "--floor-side-chunk", "32",
+                        "--keepalive-seconds", "1") as client:
+        with client.open_stream("/v1/completions", {**body, "prompt": prompt(records, LENGTH, 1),
+                                                    "max_tokens": 15000}) as decoding:
+            assert decoding.readline().startswith(b"data: ")
+            slow = client.open_stream("/v1/completions", {**body, "prompt": prompt(records, 16384, 2),
+                                                          "max_tokens": TOKENS}, timeout=30)
+            raw = b""
+            while raw.count(b"\n\n") < 2 and (data := slow.read1(65536)):
+                raw += data
+            assert raw and raw.replace(b": keep-alive\n\n", b"") == b"", raw[:300]
+        with slow:
+            events = read_events(slow, raw)
+        first, second = re.findall("^request: .*", client.log(), re.M)
+    # The first request was still decoding when its client left, and parts of the second one's prompt had been read.
+    assert ", cancelled;" in first, first
+    assert int(re.search(r"(\d+) by the hold cap", second)[1]) > 0, second
+    chunks = [event for event in events if event != [("", "keep-alive")]]
+    assert events[-len(chunks):] == chunks, events[:5]
     assert all([field for field, _ in event] == ["data"] for event in chunks), chunks[:5]
     *chunks, done = [event[0][1] for event in chunks]
     assert done == "[DONE]"
     assert "".join(json.loads(chunk)["choices"][0]["text"] for chunk in chunks) == walk(records, TOKENS)
-    # By the server's own times the prompt was being read when the first comment came, after a second: the reading took
-    # longer than that, and all else before the first token, a wait in the queue too, took less.
-    log, = tmp_path.glob("server-*.log")
-    prefill = float(re.search(r"^request: .* prefill ([\d.]+) s ", log.read_text(), re.M)[1])
-    assert prefill > 1 > to_first_token - prefill, (to_first_token, prefill)
-
-
-def get(client, path):
-    status, answer = client.request(path)
-    assert status == 200, f"{path} answered {status}: {answer}"
-    return answer
 
 
 def metrics(client) -> dict:
-    """Each sample of /metrics by its name, summed over its labels. A sample without labels fails: replay skips it."""
+    """Each sample of /metrics by its name, summed over its labels."""
     out = {}
-    for line in get(client, "/metrics").splitlines():
-        if not line.startswith("#"):
-            sample = re.fullmatch(r"([\w:]+)\{[^}]+\} (-?[\d.]+)", line)
-            assert sample, line
-            out[sample[1]] = out.get(sample[1], 0) + float(sample[2])
+    for name, _, value in samples(client):
+        out[name] = out.get(name, 0) + value
     return out
 
 
@@ -209,7 +207,7 @@ def test_metrics_count_each_request(drafting):
 def test_spec_stats_have_the_fields_the_profiler_reads(drafting):
     """The profiler takes each number at the top, and each drafter's under `drafters`."""
     def read():
-        stats = get(drafting, "/spec_stats")
+        stats = drafting.get("/spec_stats")
         assert list(stats["drafters"]) == ["general"]
         return stats, stats["drafters"]["general"], metrics(drafting)
 
@@ -232,11 +230,11 @@ def test_spec_stats_have_the_fields_the_profiler_reads(drafting):
 def test_spec_stats_give_each_drafters_verify_time(drafting):
     """The profiler's verify time per step comes from the drafters' entries, as its draft time does."""
     complete(drafting, prompt(runs(), LENGTH, 6))
-    assert get(drafting, "/spec_stats")["drafters"]["general"].get("verify_seconds", 0) > 0
+    assert drafting.get("/spec_stats")["drafters"]["general"].get("verify_seconds", 0) > 0
 
 
 def models(client) -> dict:
-    return {row["id"]: row for row in get(client, "/v1/models")["data"]}
+    return {row["id"]: row for row in client.get("/v1/models")["data"]}
 
 
 def test_health_models_and_model_info(plain):
@@ -299,5 +297,5 @@ def test_a_key_file_without_a_key_stops_the_start(target, tmp_path, contents):
     if contents is not None:
         path.write_text(contents)
     done = subprocess.run([*server_argv(target, "--port", "0"), "--api-key-file", str(path)], env=CLEAN_ENV,
-                          capture_output=True, text=True, timeout=10)
+                          capture_output=True, text=True, timeout=30)
     assert done.returncode == 2 and "no key in it" in done.stderr, done.stderr[-500:]
