@@ -78,14 +78,18 @@ SparseState SparseAttention::state(Queue& q, uint32_t capacity) const {
   return {capacity, q.alloc(capacity * row), q.alloc(capacity * row), q.alloc(size_t(capacity / kGroup + 1) * kIndex * 4), q.alloc(size_t(kGroup) * kIndex * 4)};
 }
 
-void SparseAttention::encode(Queue& q, View x, View out, const SparseState& state, const Rotation& turn, const SparseScratch& t, uint32_t pos, uint32_t T) const {
-  const SparseShape& s = shape_;
+void SparseAttention::check(const SparseState& state, uint32_t pos, uint32_t T) const {
   if (T > state.capacity || pos > state.capacity - T) throw std::length_error("the session is full: its keys are for " + std::to_string(state.capacity) + " tokens");
-  fits(t, widths(s), T), fits(t, step_widths(s, pos + T), std::min(T, SparseScratch::kStep));
-  const uint64_t row = uint64_t(s.KV) * kHead * 4;
+  const uint64_t row = uint64_t(shape_.KV) * kHead * 4;
   need(state.k, state.capacity * row, "the session's keys"), need(state.v, state.capacity * row, "the session's values");
   need(state.index, uint64_t(state.capacity / kGroup) * kIndex * 4, "the session's index keys");
   need(state.tail, uint64_t(kGroup) * kIndex * 4, "the unfinished group's keys");
+}
+
+void SparseAttention::encode(Queue& q, View x, View out, const SparseState& state, const Rotation& turn, const SparseScratch& t, uint32_t pos, uint32_t T) const {
+  const SparseShape& s = shape_;
+  check(state, pos, T);
+  fits(t, widths(s), T), fits(t, step_widths(s, pos + T), std::min(T, SparseScratch::kStep));
   for (const View& v : {turn.cs, turn.sn}) need(v, uint64_t(pos + T) * SparseShape::kPairs * 4, "the rotation's table");
   need(x, uint64_t(T) * s.D * 4, "the attention's input");
   need(out, uint64_t(T) * s.D * 4, "the attention's output");

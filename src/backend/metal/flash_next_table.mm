@@ -27,13 +27,15 @@ TableInjection::TableInjection(Queue& q, const StageWeights& w, const MetalStage
   conv_w_ = vector(q, w, ple + "conv1d.weight", {token, 1, 4});
 }
 
+void TableInjection::check(View history) const { need(history, uint64_t(kReach) * shape_.S * shape_.D * 4, "the injection's history"); }
+
 void TableInjection::encode(Queue& q, View h, View rows, View history, const Scratch& t, uint32_t T) const {
   const Shape& s = shape_;
   const uint64_t row = uint64_t(s.S) * s.D * 4;
   fits(t, widths(s), T);
   need(h, T * row, "the streams' buffer");
   need(rows, uint64_t(T) * width() * 4, "the table rows' buffer");
-  need(history, kReach * row, "the injection's history");
+  check(history);
   encode_bf16(q, key_, rows, t.key, T, 1);
   encode_bf16(q, value_, rows, t.value, T, 1);
   encode_stream_norm(q, s, key_norm_, t.key, t.key, T);

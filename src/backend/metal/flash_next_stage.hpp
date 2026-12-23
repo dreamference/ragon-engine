@@ -16,7 +16,7 @@
 
 namespace ragon::metal::flash_next {
 
-// One session on a range: `pos` tokens so far.
+// One session on a range: `pos` tokens so far. Not copied: a copy would share the buffers and count its own tokens.
 struct RangeState {
   struct Layer {
     State delta;
@@ -25,7 +25,7 @@ struct RangeState {
   };
   std::vector<Layer> layers;
   uint32_t pos = 0;
-  const class LayerRange* range = nullptr;  // the one it was made for
+  const class LayerRange* range = nullptr;  // the one it was made for; none once a pass has failed
 };
 
 class LayerRange {
@@ -42,8 +42,9 @@ class LayerRange {
   uint32_t table_width() const { return table_width_; }  // of a token's rows of the n-gram table; 0: no layer reads it
   // Encodes the layers on h [T][S][D], in place, and moves the state on by T tokens. `table` [T][table_width()]: the
   // tokens' unpacked table rows. Throws std::length_error, with nothing encoded, for more tokens than the pass or the
-  // session holds and for views too small. `after` is called behind each layer with its number;
-  // without it a pass of several tokens is handed to the GPU layer by layer.
+  // session holds and for views too small. A pass that throws later has moved some layers on and not others: no pass
+  // takes that state again. `after` is called behind each layer with its number; without it a pass of several tokens is
+  // handed to the GPU layer by layer.
   void encode(Queue& q, View h, View table, RangeState& state, uint32_t T, const std::function<void(uint32_t)>& after = {}) const;
 
  private:
