@@ -54,6 +54,9 @@ struct Queue {
   // (the M2 Ultra caps topk16_rows at 832 threads where the M5 allows 1024).
   uint32_t threads(const char* name, uint32_t want, bool shrink = false);
   View alloc(size_t bytes);  // shared storage, zeroed and locked (wire)
+  // What alloc may still take, in whole 16 KiB pages; a buffer over it throws std::length_error and is not made. A Mac
+  // stage of the advisor chain sets it to the memory it was admitted with; by default there is no limit.
+  size_t room = SIZE_MAX;
   // Locks [p, p+n) in memory (mlock): every buffer and every in-place weight page. Unlocked, macOS hands the pages a
   // slot has not touched yet to other processes and a GPU pass takes them back at once (on the M2 Ultra under a
   // ballast: ~13 GB in one pass, while the ballast had pushed available memory to 12 GB), so the start's plan would

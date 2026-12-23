@@ -2,8 +2,11 @@
 // a small file: an NVFP4 matrix at every 4-byte position modulo 16, wrapped in place, gives the bits its aligned copy
 // gives through the node's kernel, and the values of a CPU reference; the same when the wrap is refused.
 // Then the command `ragon-mac-stage` through Metal, with its switch on and off, and a projection that does not fit its
-// destination. A Metal device, no model.
+// destination. Then a stage's 16 layers as a session (MacStageModel), on a small checkpoint that runs: the bits of the
+// layers called directly, the CPU reference's rows, and its state's memory given back. A Metal device, no model.
+//   ragon-metal-stage-tests tests/flash_next
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -19,13 +22,18 @@
 #include <unistd.h>
 
 #include "advisor/mac_stage_run.hpp"
+#include "advisor/mac_stage_model.hpp"
 #include "backend/metal/args.hpp"
+#include "backend/metal/flash_next_stage.hpp"
 #include "backend/metal/stage_buffers.hpp"
 #include "mac_stage_fixture.hpp"
+#include "mac_stage_tiny.hpp"
 
 using namespace ragon::metal;
 using namespace ragon::advisor;
 namespace fixture = mac_stage_fixture;
+namespace tiny = mac_stage_tiny;
+namespace fn = ragon::metal::flash_next;
 namespace fs = std::filesystem;
 
 namespace {
@@ -154,9 +162,150 @@ void command() {
     }
 }
 
+// The memory a stage was admitted with is a limit for its buffers, not a number beside them.
+void admitted_room(Queue& q) {
+  const auto refused = [&](size_t bytes) {
+    try {
+      q.alloc(bytes);
+    } catch (const std::length_error&) {
+      return true;
+    }
+    return false;
+  };
+  q.room = 3 * 16384;
+  const bool whole = refused(3 * 16384 + 1), first = refused(16385), rest = refused(16384), none = refused(1);
+  check(whole && !first && !rest && none && q.room == 0, "buffers are made up to what was admitted, in whole pages, and not past it");
+  q.room = SIZE_MAX;
+}
+
+struct MetalStage {
+  std::unique_ptr<mac::StageRunner> runner = mac::metal_runner();
+  mac::MacStage stage;
+  mac::MacStageModel model;
+  MetalStage(const fs::path& dir, int s)
+      : stage(dir, s, darwin_stage_memory("1", [] { return 64000L; }), runner->device(), [&] { return runner->buffers(); }),
+        model(stage, runner->layers(stage, mac::read_model_config(dir)), mac::read_model_config(dir)) {}
+};
+std::vector<uint8_t> rows_of(mac::MacStageModel& m, uint32_t n) {
+  std::vector<uint8_t> b(size_t(n) * m.row_bytes());
+  m.read_rows(b.data());
+  return b;
+}
+std::vector<float> floats(const std::vector<uint8_t>& rows) {
+  std::vector<float> f(rows.size() / 2);
+  for (size_t i = 0; i < f.size(); ++i) {
+    uint16_t v;
+    std::memcpy(&v, &rows[2 * i], 2);
+    f[i] = std::bit_cast<float>(uint32_t(v) << 16);
+  }
+  return f;
+}
+// The middle token's largest difference over the rms of what it should be: single tokens part where a rounding or a
+// choice of experts falls the other way.
+double middle(const std::vector<float>& got, const std::vector<float>& want, size_t width) {
+  std::vector<double> each;
+  for (size_t at = 0; at < want.size(); at += width) {
+    double worst = 0, sum = 0;
+    for (size_t i = at; i < at + width; ++i) worst = std::max(worst, double(std::fabs(got[i] - want[i]))), sum += double(want[i]) * want[i];
+    each.push_back(worst / std::sqrt(sum / double(width)));
+  }
+  std::nth_element(each.begin(), each.begin() + long(each.size() / 2), each.end());
+  return each[each.size() / 2];
+}
+
+void one_session(Queue& q, const std::string& fixtures) {
+  const fixture::Dir d, bare;
+  tiny::write(d.path, fixtures), tiny::write(bare.path, fixtures);
+  const auto tokens = tiny::text();
+  tiny::write_rows(d.path, tokens);  // `bare` keeps a table of zeros
+  const std::vector<uint32_t> chunks{17, 9, 14, 1, 1, 1, 1, 1};
+  const size_t W = tiny::kS * tiny::kD;
+
+  // Each stage on the reference's input. 5 % is far over the difference of the two and far under that of a lost table.
+  std::vector<std::vector<uint8_t>> in;
+  for (int s = 0; s < mac::kStages; ++s) {
+    MetalStage gpu(d.path, s);
+    tiny::CpuStage cpu(d.path, s), other(bare.path, s);
+    std::vector<float> got, want, without;
+    std::vector<std::vector<uint8_t>> out;
+    bool picks = true;
+    gpu.model.open(1), cpu.model.open(1), other.model.open(1);
+    size_t at = 0;
+    for (size_t c = 0; c < chunks.size(); at += chunks[c++])
+      for (auto [m, to] : {std::pair{&gpu.model, &got}, std::pair{&cpu.model, &want}, std::pair{&other.model, &without}}) {
+        if (s == 0) m->run_tokens(1, &tokens[at], chunks[c]);
+        else m->run_rows(1, in[c].data(), chunks[c]);
+        const auto rows = rows_of(*m, chunks[c]);
+        const auto f = floats(rows);
+        to->insert(to->end(), f.begin(), f.end());
+        if (m == &cpu.model) out.push_back(rows);
+        if (s == 2 && m == &gpu.model) picks = picks && m->pick().token < tiny::kVocabulary;
+      }
+    const double off = middle(got, want, W), lost = middle(without, want, W);
+    check(off < 0.05 && picks, "stage " + std::to_string(s) + " gives the reference's rows, the middle token within " + std::to_string(off));
+    if (s == 0) check(lost > 0.2, "which a table of zeros does not: " + std::to_string(lost));
+    if (s == 2) {
+      // The pick is the last token's: the same after 17 tokens at once as after 16 and one.
+      const size_t row = gpu.model.row_bytes();
+      gpu.model.close(1), gpu.model.open(2);
+      gpu.model.run_rows(2, in[0].data(), 17);
+      const uint32_t at_once = gpu.model.pick().token;
+      gpu.model.close(2), gpu.model.open(3);
+      gpu.model.run_rows(3, in[0].data(), 16), gpu.model.run_rows(3, &in[0][16 * row], 1);
+      check(gpu.model.pick().token == at_once, "the pick after 17 tokens, and after 16 and one: " + std::to_string(at_once));
+    }
+    in = std::move(out);
+  }
+
+  // Stage 1 called directly, on the same rows: the session adds no arithmetic of its own.
+  {
+    MetalStage gpu(d.path, 1);
+    mac::MacStage direct(d.path, 1, darwin_stage_memory("1", [] { return 64000L; }), gpu.runner->device(), [&] { return std::make_unique<MetalStageBuffers>(q); });
+    const fn::LayerRange range(q, direct.weights(), static_cast<MetalStageBuffers&>(direct.weights().buffers()), fixture::kLm, 16, 32, 512, 65536, 8);
+    auto state = range.state(q);
+    const View h = q.alloc(512 * W * 4);
+    bool same = true;
+    gpu.model.open(1);
+    for (size_t c = 0; c < chunks.size(); ++c) {
+      const auto f = floats(in[c]);
+      std::copy(f.begin(), f.end(), h.host<float>());
+      range.encode(q, h, {}, state, chunks[c]);
+      q.sync();
+      gpu.model.run_rows(1, in[c].data(), chunks[c]);
+      const auto got = floats(rows_of(gpu.model, chunks[c]));
+      for (size_t i = 0; i < got.size(); ++i) {
+        const uint32_t u = std::bit_cast<uint32_t>(h.host<float>()[i]);
+        same = same && std::bit_cast<uint32_t>(got[i]) == ((u + 0x7FFF + (u >> 16 & 1)) & 0xFFFF0000);
+      }
+    }
+    check(same, "stage 1's session gives the bits of its layers called directly");
+    state.unwire();
+  }
+
+  // The command: two sessions with one digest, whose state is locked while they are open and given back after.
+  for (const char* chain : {"1", "0"})
+    for (int s = 0; s < mac::kStages; ++s) {
+      std::ostringstream out, err;
+      const int code = mac::stage_command({"--ckpt", d.path.string(), "--stage", std::to_string(s), "--run", "600"},
+                                          darwin_stage_memory(chain, [] { return 64000L; }), mac::metal_runner, out, err);
+      if (*chain == '0') {
+        check(code == kLowMemoryExit && out.str().empty(), "switch off: no session of stage " + std::to_string(s));
+        continue;
+      }
+      bool good = code == 0;
+      if (good) {
+        const auto two = nlohmann::json::parse(out.str()).at("sessions");
+        const auto n = [&](int i, const char* key) { return two[size_t(i)].at(key).get<uint64_t>(); };
+        good = n(0, "digest") == n(1, "digest") && n(0, "locked_open") > n(0, "locked_closed") && n(0, "locked_open") == n(1, "locked_open") &&
+               n(0, "locked_closed") == n(1, "locked_closed");
+      }
+      check(good, "switch on: stage " + std::to_string(s) + " runs 600 positions twice, and its state's memory comes back " + err.str());
+    }
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   @autoreleasepool {
     Queue q;
     q.open();
@@ -164,6 +313,9 @@ int main() {
       projection_in_place(q);
       projection_room(q);
       command();
+      admitted_room(q);
+      if (argc != 2) throw std::runtime_error("usage: ragon-metal-stage-tests tests/flash_next");
+      one_session(q, argv[1]);
     } catch (const std::exception& e) {
       check(false, e.what());
     }

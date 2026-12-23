@@ -128,16 +128,18 @@ add_test(NAME mac_stage COMMAND ragon-mac-stage-tests)
 # Its loader: the planned ranges, the copies and the table's windows on small files (host only, no GPU), and the same
 # through Metal.
 add_library(ragon_mac_stage STATIC src/advisor/mac_stage.cpp src/advisor/mac_stage_load.cpp
-            src/advisor/mac_stage_run.cpp src/advisor/mac_stage_metal.mm src/serve/host_memory.cpp)
+            src/advisor/mac_stage_run.cpp src/advisor/mac_stage_model.cpp src/advisor/mac_stage_metal.mm
+            src/serve/host_memory.cpp)
 target_compile_options(ragon_mac_stage PRIVATE -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
-target_link_libraries(ragon_mac_stage PUBLIC ragon_metal nlohmann_json::nlohmann_json Threads::Threads)
+target_link_libraries(ragon_mac_stage PUBLIC ragon_metal ragon_stage_model nlohmann_json::nlohmann_json Threads::Threads)
 add_executable(ragon-mac-stage-load-tests tests/mac_stage_load_tests.cpp)
 target_link_libraries(ragon-mac-stage-load-tests PRIVATE ragon_mac_stage)
 add_test(NAME mac_stage_load COMMAND ragon-mac-stage-load-tests)
 add_executable(ragon-metal-stage-tests tests/metal_stage_tests.mm)
 target_compile_options(ragon-metal-stage-tests PRIVATE -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+target_include_directories(ragon-metal-stage-tests PRIVATE tests)
 target_link_libraries(ragon-metal-stage-tests PRIVATE ragon_mac_stage)
-add_test(NAME metal_stage COMMAND ragon-metal-stage-tests)
+add_test(NAME metal_stage COMMAND ragon-metal-stage-tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/flash_next)
 # One stage on one Mac: load its ranges and run its first projection (off unless RAGON_ADVISOR_MAC_CHAIN=1). Its test
 # runs the command on the CPU, then the built program with the switch on and off; the second needs 25 GiB available.
 # `ragon-mac-stage-command-tests ./ragon-mac-stage DIR STAGE` proves a stage of the real checkpoint.
@@ -146,6 +148,10 @@ target_link_libraries(ragon-mac-stage PRIVATE ragon_mac_stage)
 add_executable(ragon-mac-stage-command-tests tests/mac_stage_command_tests.cpp)
 target_link_libraries(ragon-mac-stage-command-tests PRIVATE ragon_mac_stage)
 add_test(NAME mac_stage_command COMMAND ragon-mac-stage-command-tests)
+add_executable(ragon-mac-stage-model-tests tests/mac_stage_model_tests.cpp)
+target_include_directories(ragon-mac-stage-model-tests PRIVATE tests)
+target_link_libraries(ragon-mac-stage-model-tests PRIVATE ragon_mac_stage)
+add_test(NAME mac_stage_model COMMAND ragon-mac-stage-model-tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/flash_next)
 add_test(NAME mac_stage_command_built COMMAND ragon-mac-stage-command-tests $<TARGET_FILE:ragon-mac-stage>)
 # The chain's DeltaNet block: the CPU reference against the published model code's values (host only), and the Metal
 # operators against the reference. A checkpoint's directory as a second argument adds layer 0's own weights to both.
