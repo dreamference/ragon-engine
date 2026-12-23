@@ -11,7 +11,10 @@ LayerRange::LayerRange(Queue& q, const StageWeights& w, const MetalStageBuffers&
   for (uint32_t i = first; i < last; ++i) {
     const std::string at = root + "layers." + std::to_string(i) + ".";
     Layer l{{}, {}, {}, {}, GatedResidual(w, buffers, at + "mlp_hyper_connection."), MoeBlock(q, w, buffers, at + "mlp.")};
-    if (w.has(at + "ple.key_proj.weight")) l.table.emplace(q, w, buffers, at + "ple.");
+    // Any part of the injection stands for all of it: with one left out the layer is refused, not run without the table.
+    const char* const parts[] = {"key_proj", "value_proj", "norm_key", "norm_query", "norm_conv", "conv1d"};
+    if (std::any_of(std::begin(parts), std::end(parts), [&](const char* p) { return w.has(at + "ple." + p + ".weight"); }))
+      l.table.emplace(q, w, buffers, at + "ple.");
     if (w.has(at + "linear_attn.A_log")) l.delta.emplace(q, w, buffers, at);
     else l.residual.emplace(w, buffers, at + "attn_hyper_connection."), l.sparse.emplace(q, w, buffers, at + "self_attn.", budget);
     layers_.push_back(std::move(l));
