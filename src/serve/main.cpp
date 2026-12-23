@@ -1740,7 +1740,7 @@ class Scheduler {
     r.stops.emplace(j.req.stop);
     if (j.req.repetition.on()) r.repeat.emplace(j.req.repetition);
     r.in_think = j.req.reasoning;  // the prompt ends inside <think>
-    if (j.req.thinking_off && !j.req.ignore_eos) r.stray.emplace(ctx_.think_end, j.req.tools);
+    if (j.req.thinking_off && !j.req.ignore_eos) r.stray.emplace(ctx_.think_end);
     r.logits = eng.logits();
     // Structured output: the request's matcher from here to its end, armed after `</think>` when it thinks.
     // The stop ban (ignore_eos) and the thinking budget hold from the first token, thinking included.
