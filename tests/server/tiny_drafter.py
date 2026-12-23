@@ -1,6 +1,8 @@
 """Greedy answers with the block drafter and without it. Run with RAGON_SERVE_BIN naming the CUDA server."""
 
 import random
+import re
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -93,3 +95,24 @@ def test_thinking_budget_holds_on_every_decode_path(target, flags):
             assert used == 60 if budget is None else budget < used <= budget + 3, used
         if flags is not None:
             assert client.request("/spec_stats")[1]["accepted"] > 0
+
+
+@pytest.mark.parametrize("flags", [None, [], ["--tree", 0], ["--lookup", 2]], ids=["plain", "tree", "chain", "lookup"])
+def test_thinking_budgets_in_one_batch(target, flags):
+    """Requests decoded together, each with its own budget or none, answer as each does alone."""
+    records = blocks(0)
+    draft = [] if flags is None else ["--draft", target / "drafter", *DRAFT, *flags]
+    with serve(target, "--sessions", 4, "--batch", 4, "--max-context", 1024, "--prefix-kv-mb", 0, *draft) as client:
+        def ask(budget):
+            result = client.post("/v1/chat/completions", {
+                "model": client.model, "messages": [{"role": "user", "content": prompt(records, LENGTH, 0)}],
+                "max_tokens": 300, "temperature": 0, "repetition_detection": False, "thinking_token_budget": budget})
+            return result["choices"][0]["message"], result["usage"]["completion_tokens_details"]
+
+        budgets = [None, 21, 90, 150]
+        alone = [ask(budget) for budget in budgets]
+        for budget, (message, _) in zip(budgets, alone):
+            assert message["reasoning_content"] == walk(records, budget or 300)
+        with ThreadPoolExecutor(4) as pool:
+            assert list(pool.map(ask, budgets)) == alone
+        assert sum(map(int, re.findall(r"passes \((\d+) batched\)", client.log()))) > 0
