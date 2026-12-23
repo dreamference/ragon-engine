@@ -49,7 +49,7 @@ __global__ void __launch_bounds__(D) kda_core_kernel(
     const float* __restrict__ q_conv, const float* __restrict__ k_conv, const float* __restrict__ v_conv,
     const float* __restrict__ dt_bias, const float* __restrict__ A_log, const gpu::bf16* __restrict__ o_norm,
     float* __restrict__ state, float* __restrict__ window, int M, int heads, gpu::bf16* __restrict__ out,
-    gpu::bf16* __restrict__ trace) {
+    gpu::bf16* __restrict__ trace, float* __restrict__ steps, int nsteps) {
   pdl_begin();
   __shared__ float red[kWarps];
   __shared__ float qs[D], ks[D], decay[D];
@@ -107,6 +107,17 @@ __global__ void __launch_bounds__(D) kda_core_kernel(
     const float r = rsqrtf(head_sum(o * o, red) / static_cast<float>(D) + 1e-5f);
     const float gt = ld(gate + row);
     out[row] = __float2bfloat16(nw * (o * r) * (1.f / (1.f + expf(-gt))));
+    if (t < nsteps) {  // the state after this token, for dropping the rows after it (same values as `state` gets)
+      float* sp = steps + static_cast<size_t>(t) * (static_cast<size_t>(heads) * D * D + 3 * (kKdaConv - 1) * C);
+      float* sc = sp + static_cast<size_t>(h) * D * D + j;
+#pragma unroll
+      for (int kk = 0; kk < D; ++kk) sc[kk * D] = S[kk];
+      float* wp = sp + static_cast<size_t>(heads) * D * D;
+#pragma unroll
+      for (int s = 0; s < 3; ++s)
+#pragma unroll
+        for (int i = 0; i < kKdaConv - 1; ++i) wp[(s * (kKdaConv - 1) + i) * C + c] = win[s][i];
+    }
     __syncthreads();  // qs, ks, decay are rewritten by the next token
   }
 #pragma unroll
@@ -119,13 +130,16 @@ __global__ void __launch_bounds__(D) kda_core_kernel(
 
 }  // namespace
 
+size_t kda_step_floats(int heads) { return size_t(heads) * D * D + size_t(3) * (kKdaConv - 1) * heads * D; }
+
 void kda_core(const gpu::bf16* q, const gpu::bf16* k, const gpu::bf16* v, const gpu::bf16* f, const gpu::bf16* b,
               const gpu::bf16* gate, const float* q_conv, const float* k_conv, const float* v_conv,
               const float* dt_bias, const float* A_log, const gpu::bf16* o_norm, float* state, float* window,
-              int M, int heads, gpu::bf16* out, gpu::Stream s, gpu::bf16* trace) {
+              int M, int heads, gpu::bf16* out, gpu::Stream s, gpu::bf16* trace, float* steps, int nsteps) {
   if (M <= 0 || heads <= 0) throw std::invalid_argument("glm53 kda_core: M > 0, heads > 0");
+  if (nsteps < 0 || nsteps >= M || (nsteps > 0 && !steps)) throw std::invalid_argument("glm53 kda_core: 0 <= nsteps < M");
   launch_kernel("glm53_kda_core", kda_core_kernel, dim3(heads), dim3(D), 0, s, q, k, v, f, b, gate, q_conv, k_conv,
-                v_conv, dt_bias, A_log, o_norm, state, window, M, heads, out, trace);
+                v_conv, dt_bias, A_log, o_norm, state, window, M, heads, out, trace, steps, nsteps);
 }
 
 }  // namespace ragon::kernels::glm53
