@@ -78,6 +78,13 @@ bool positive(float f) { return std::isfinite(f) && f > 0; }
   fail(name + " holds the scale " + value + "; the Mac kernels are exact from " + from + " to " + to);
 }
 
+void check_range(const std::string& name, float scale, float least, float most, const std::string& from, const std::string& to) {
+  if (scale >= least && scale <= most) return;
+  char value[32];
+  std::snprintf(value, sizeof value, "%.9g", double(scale));
+  out_of_range(name, value, from, to);
+}
+
 }  // namespace
 
 StagePlan plan_stage(const std::vector<StageTensor>& tensors, uint64_t page, uint64_t max_buffer) {
@@ -126,10 +133,11 @@ void check_mxfp8_row(const std::string& name, uint64_t width) {
 }
 
 void check_table_scale(const std::string& name, float scale) {
-  if (scale >= kTableScaleMin && scale <= kTableScaleMax) return;
-  char value[32];
-  std::snprintf(value, sizeof value, "%.9g", double(scale));
-  out_of_range(name, value, "2^-100", "2^100");
+  check_range(name, scale, kTableScaleMin, kTableScaleMax, "2^-100", "2^100");
+}
+
+void check_nvfp4_scale(const std::string& name, float scale) {
+  check_range(name, scale, kNvfp4ScaleMin, kNvfp4ScaleMax, "2^-40", "2^10");
 }
 
 void check_scale_shapes(const std::vector<StageTensor>& tensors) {
@@ -212,6 +220,8 @@ const StagePlan::Place& StageWeights::at(const std::string& name) const {
   return it->second;
 }
 
+bool StageWeights::has(const std::string& name) const { return plan_.tensors.contains(name); }
+
 float StageWeights::scalar(const std::string& name) const {
   const auto& p = at(name);
   if (p.tensor.dtype != "F32" || p.tensor.bytes < 4) fail(name + " is not an F32 value");
@@ -224,6 +234,7 @@ void StageWeights::check_scales() const {
   for (const auto& [name, p] : plan_.tensors) {
     if (!stem(name, kGlobal).empty() || !stem(name, kInput).empty()) {
       if (!positive(scalar(name))) fail(name + " is not a positive number");
+      check_nvfp4_scale(name, scalar(name));
     } else if (!stem(name, kScale).empty()) {
       const uint8_t *s = host(p), *end = s + p.tensor.bytes;
       // A power-of-two byte (MXFP8) is NaN at 255 only.
