@@ -34,38 +34,51 @@ Parity parity(const T* got, const T* want, size_t n) {
   return {aa && bb ? ab / std::sqrt(aa * bb) : double(aa == bb), bb ? std::sqrt(dd / bb) : (dd ? INFINITY : 0)};
 }
 
-// Sparse groups that differ from the reference's. A group may take another's place only where the reference scored the two
-// within 1e-4 of each other, relative to its cutoff, and for at most 1 % of the tokens. A differing expert has no such
-// allowance: RouterCheck judges the step itself.
+// The tokens a query attends: every token of the chosen groups, then the unfinished group's.
+inline std::vector<int> attended(const std::vector<int>& groups, int seen) {
+  std::vector<int> tokens;
+  for (int g : groups)
+    for (int s = 0; s < kPool; ++s) tokens.push_back(g * kPool + s);
+  for (int s = seen / kPool * kPool; s < seen; ++s) tokens.push_back(s);
+  return tokens;
+}
+
+// The sparse mixer's choices, judged twice. A query must attend exactly the best groups of the indexer's own scores and
+// the unfinished group: `wrong` counts every other list, one with a group missing too. Its groups may differ from the
+// reference's only where the reference scored the exchanged ones within 1e-4 of each other, relative to its cutoff, and
+// for at most 1 % of the tokens: `differ` and `clear`. The picks of experts have no such allowance (RouterCheck).
 struct Choices {
-  int differ = 0, clear = 0;
-  // `own` holds the attended tokens of one query that saw `seen` tokens. `scores` are the reference's, one per group.
+  int wrong = 0, differ = 0, clear = 0;
+  // `own` holds the attended tokens of one query that saw `seen` tokens. `scores` are the indexer's, one per group.
+  void selected(const std::vector<int>& own, const float* scores, int seen, int budget) {
+    const int groups = seen / kPool;
+    wrong += own != attended(best_of(scores, groups, std::min(budget, groups)), seen);
+  }
+  // `want` and `scores` are the reference's.
   void add(const std::vector<int>& own, const std::vector<int>& want, int seen, const float* scores) {
-    const auto wide = [&](std::vector<int>& tokens, const std::vector<int>& groups) {
-      for (int g : groups)
-        for (int s = 0; s < kPool; ++s) tokens.push_back(g * kPool + s);
-      for (int s = seen / kPool * kPool; s < seen; ++s) tokens.push_back(s);
+    const auto complete = [&](const std::vector<int>& groups) {
+      return std::is_sorted(groups.begin(), groups.end(), std::less_equal<>()) &&
+             (groups.empty() || (groups.front() >= 0 && groups.back() < seen / kPool));
     };
-    std::vector<int> groups, tokens;
-    wide(tokens, want);
+    check(complete(want), "the reference attends groups that are not complete or not in order");
+    const auto tokens = attended(want, seen);
     if (own == tokens) return;
     ++differ;
-    for (size_t i = 0; i < want.size() && i * kPool < own.size(); ++i) groups.push_back(own[i * kPool] / kPool);
-    tokens.clear();
-    wide(tokens, groups);
-    const bool sound = !groups.empty() && own == tokens &&
-                       std::is_sorted(groups.begin(), groups.end(), std::less_equal<>()) && groups.front() >= 0 && groups.back() < seen / kPool;
+    // The same number of whole groups comes first. Only then can a score excuse which ones they are.
+    std::vector<int> groups;
+    if (own.size() == tokens.size())
+      for (size_t i = 0; i < want.size(); ++i) groups.push_back(own[i * kPool] / kPool);
+    if (groups.empty() || !complete(groups) || own != attended(groups, seen)) return void(++clear);
     float dropped = -INFINITY, taken = INFINITY, cutoff = INFINITY;
     for (int g : want) {
       cutoff = std::min(cutoff, scores[g]);
       if (!std::binary_search(groups.begin(), groups.end(), g)) dropped = std::max(dropped, scores[g]);
     }
-    if (sound)
-      for (int g : groups)
-        if (!std::binary_search(want.begin(), want.end(), g)) taken = std::min(taken, scores[g]);
-    clear += !sound || !(dropped - taken < 1e-4f * std::fabs(cutoff));
+    for (int g : groups)
+      if (!std::binary_search(want.begin(), want.end(), g)) taken = std::min(taken, scores[g]);
+    clear += !(dropped - taken < 1e-4f * std::fabs(cutoff));
   }
-  bool passes(size_t tokens) const { return !clear && size_t(differ) * 100 <= tokens; }
+  bool passes(size_t tokens) const { return !wrong && !clear && size_t(differ) * 100 <= tokens; }
 };
 
 // Whether rounding explains that `pick` came out as the most likely token: the reference has it closer to its best logit
@@ -145,10 +158,15 @@ class HalfProbe {
     pass(l, state, stepped, prompt, tokens_, 1, stepped, checks, &single);
     const bool same = stepped == rows, alike = single == chunked;
     const bool ok =
-        checks.router.passes() && checks.choices.passes(tokens_) && !checks.projection.failed && same && alike;
+        checks.router.passes() && !checks.picks_against_reference && !checks.routed_input.failed &&
+        checks.choices.passes(tokens_) && !checks.projection.failed && same && alike;
     journal_.note("layer=", l, forced ? " forced" : " free", " router_scores_wrong=", checks.router.wrong_scores,
                   " router_picks_wrong=", checks.router.wrong_picks, " picks_differ=", checks.picks_differ,
                   " groups_differ=", checks.choices.differ, " groups_with_clear_margin=", checks.choices.clear,
+                  " groups_wrong=", checks.choices.wrong,
+                  " picks_against_reference=", checks.picks_against_reference,
+                  " router_input_l2=", checks.routed_input.relative,
+                  " router_least_margin=", checks.router.least_margin,
                   " projection_l2=", checks.projection.relative, " decode_steps=", steps,
                   " decode_equals_prefill=", same, " decode_chooses_alike=", alike, ok ? "" : " FAIL");
     return ok;
@@ -216,13 +234,16 @@ class HalfProbe {
 
   // What one layer's checks read, and what they found.
   struct Checks {
-    std::vector<Bf> query;
+    std::vector<Bf> query, given;  // `given`: the rows the reference's router received
     std::vector<uint16_t> picks, groups;
     std::vector<float> group_scores;
     RouterCheck router;
-    Parity projection;
+    Parity projection, routed_input;
     Choices choices;
-    int picks_differ = 0;  // against the reference; a difference comes from upstream when the router's step is right
+    int picks_differ = 0;  // against the reference, also where the router received another row than the reference's
+    // Tokens where the reference contradicts the picks on its own row: the router's when it received the same row, and
+    // otherwise those RouterCheck derives from the reference's.
+    int picks_against_reference = 0;
     Checks(const HalfProbe& p, int l, bool forced) {
       const auto layer = p.layer(l);
       const auto n = std::to_string(l);
@@ -234,10 +255,12 @@ class HalfProbe {
         groups = p.ref_.template array<uint16_t>("groups_" + n + ".u16", rows * p.geometry_.budget);
         group_scores = p.ref_.template array<float>("groups_scores_" + n + ".f32", rows * (rows / kPool));
       }
-      if (routed)
+      if (routed) {
         picks = p.ref_.template array<uint16_t>("picks_" + n + ".u16", rows * p.geometry_.chosen);
-      else
+        given = p.ref_.template array<Bf>("routed_" + n + ".bf16", rows * p.width_);
+      } else {
         query = p.ref_.template array<Bf>("q_" + n + ".bf16", rows * layer.channels());
+      }
     }
   };
 
@@ -269,9 +292,17 @@ class HalfProbe {
         for (int m = 0; m < M; ++m) {
           const int* own = picks.data() + m * k;
           const size_t at = size_t(m) * experts;
-          checks.router.token(rows.data() + size_t(m) * width_, logits.data() + at, scores.data() + at, own);
-          if (!checks.picks.empty())
-            checks.picks_differ += !std::equal(own, own + k, checks.picks.begin() + size_t(t + m) * k);
+          const Bf* row = rows.data() + size_t(m) * width_;
+          checks.router.token(row, logits.data() + at, scores.data() + at, own);
+          if (!checks.picks.empty()) {
+            const uint16_t* want = checks.picks.data() + size_t(t + m) * k;
+            const Bf* given = checks.given.data() + size_t(t + m) * width_;
+            const bool equal = std::equal(own, own + k, want);
+            checks.picks_differ += !equal;
+            checks.picks_against_reference +=
+                std::equal(row, row + width_, given) ? !equal : !checks.router.gives(given, want);
+            checks.routed_input.add(t + m, parity(row, given, width_));
+          }
           if (chosen) chosen->at(t - from + m).assign(own, own + k);
         }
       }
@@ -279,11 +310,14 @@ class HalfProbe {
         const int limit = geometry_.limit();
         const auto tokens = fetch(taps.tokens, size_t(M) * limit);
         const auto counts = fetch(taps.counts, size_t(M));
+        const size_t stride = (t + M) / kPool + 1;
+        const auto group_scores = fetch(taps.group_scores, M * stride);
         for (int m = 0; m < M; ++m) {
           check(counts[m] >= 0 && counts[m] <= limit, "a query attends more tokens than its budget");
           const std::vector<int> own(tokens.begin() + size_t(m) * limit, tokens.begin() + size_t(m) * limit + counts[m]);
+          const int seen = t + m + 1;
+          checks.choices.selected(own, group_scores.data() + m * stride, seen, geometry_.budget);
           if (!checks.groups.empty()) {
-            const int seen = t + m + 1;
             const auto first = checks.groups.begin() + size_t(t + m) * geometry_.budget;
             checks.choices.add(own, {first, first + std::min(geometry_.budget, seen / kPool)}, seen,
                                checks.group_scores.data() + size_t(t + m) * (tokens_ / kPool));

@@ -45,6 +45,7 @@ struct Fault {
   int single = 0, made = 0;
   std::vector<uint8_t> gate;
   std::vector<float> values;
+  std::vector<double> logits;
   const Bf* latent = nullptr;  // the sparse mixer's cache of 26 tokens, known once it was read
   int width = 0;
 };
@@ -54,7 +55,7 @@ struct TestLaunch {
   template <class Op>
   void operator()(int count, Op op) const {
     if constexpr (std::is_same_v<Op, Route>) before(count, op);
-    if constexpr (std::is_same_v<Op, Linear>) gate(op);
+    if constexpr (std::is_same_v<Op, RouterLogits>) gate(op);
     if constexpr (std::is_same_v<Op, Route>)
       if (named("sigmoid")) return exchanged(count, op);
     if (skipped(count, op)) return void(++fault->made);
@@ -63,8 +64,12 @@ struct TestLaunch {
       if (named("pick") && op.floats && !op.rows_per_input) other_pick(op.floats, count);
     if constexpr (std::is_same_v<Op, Route>)
       if (named("expert") && count == 1 && free_replay()) other_expert(op);
-    if constexpr (std::is_same_v<Op, SelectTokens>)
+    if constexpr (std::is_same_v<Op, Route>)
+      if (named("rounded score")) rounded_scores(count, op);
+    if constexpr (std::is_same_v<Op, SelectTokens>) {
       if (named("group") && count == 1 && free_replay()) other_group(op);
+      if (op.start < 16 && op.start + count >= 16) omit(op, 15 - op.start);
+    }
   }
 
  private:
@@ -72,29 +77,52 @@ struct TestLaunch {
   bool free_replay() const { return ++fault->single > kReplay && fault->single <= 2 * kReplay; }
   static std::vector<int> best(const Route& op, int m) {
     std::vector<int> picks(op.chosen);
-    std::vector<float> weights(op.chosen), scores(op.experts);
+    std::vector<float> weights(op.chosen);
+    std::vector<double> scores(op.experts);
     Route{op.logits + size_t(m) * op.experts, op.bias, op.experts, op.chosen, picks.data(), weights.data(),
           scores.data()}(0);
     return picks;
   }
   // "sigmoid": the last chosen expert and the best one left out read each other's logit. The logits stay as they were.
   void exchanged(int count, Route op) const {
-    fault->values.assign(op.logits, op.logits + size_t(count) * op.experts);
+    fault->logits.assign(op.logits, op.logits + size_t(count) * op.experts);
     for (int m = 0; m < count; ++m) {
-      const float* logits = op.logits + size_t(m) * op.experts;
+      const double* logits = op.logits + size_t(m) * op.experts;
       auto picks = best(op, m);
       std::vector<int> rest;
       for (int e = 0; e < op.experts; ++e)
         if (std::find(picks.begin(), picks.end(), e) == picks.end()) rest.push_back(e);
-      const auto sum = [&](int e) { return sigmoid(logits[e]) + op.bias[e]; };
+      const auto sum = [&](int e) { return 1 / (1 + std::exp(-logits[e])) + op.bias[e]; };
       const auto lower = [&](int a, int b) { return sum(a) < sum(b); };
       const int in = *std::min_element(picks.begin(), picks.end(), lower);
       const int out = *std::max_element(rest.begin(), rest.end(), lower);
-      std::swap(fault->values[size_t(m) * op.experts + in], fault->values[size_t(m) * op.experts + out]);
+      std::swap(fault->logits[size_t(m) * op.experts + in], fault->logits[size_t(m) * op.experts + out]);
     }
-    op.logits = fault->values.data();
+    op.logits = fault->logits.data();
     ++fault->made;
     return CpuLaunch{}(count, op);
+  }
+  // "rounded score": the router chooses by scores rounded to F32, as F32 kernels do. The scores it reports are right.
+  void rounded_scores(int count, const Route& op) const {
+    for (int m = 0; m < count; ++m) {
+      std::vector<float> sums(op.experts);
+      for (int e = 0; e < op.experts; ++e)
+        sums[e] = 1.f / (1.f + float(std::exp(-op.logits[size_t(m) * op.experts + e]))) + op.bias[e];
+      const auto picks = best_of(sums.data(), op.experts, op.chosen);
+      std::copy(picks.begin(), picks.end(), op.picks + size_t(m) * op.chosen);
+    }
+    ++fault->made;
+  }
+  // The query at position 15 has four complete groups, all within the budget, and loses some of their tokens: the last
+  // group whole, the first one whole, half of the last, one token. "free group": the last one, in the free run alone.
+  void omit(const SelectTokens& op, int m) const {
+    int* const tokens = op.tokens + size_t(m) * (op.budget * kPool + kPool - 1);
+    int lost = named("last group") || named("first group") ? 4 : named("half group") ? 2 : named("one token") ? 1 : 0;
+    if (named("free group") && ++fault->single == 2) lost = 4;
+    if (!lost) return;
+    if (named("first group")) std::copy(tokens + 4, tokens + 16, tokens);
+    op.counts[m] -= lost;
+    ++fault->made;
   }
   // "pick": the head exchanges its two best logits.
   void other_pick(float* logits, int count) const {
@@ -106,19 +134,18 @@ struct TestLaunch {
     ++fault->made;
   }
   // "rows": the router reads two of its experts' weights exchanged. "scale": the last bit of one expert's scale is wrong.
-  void gate(Linear& op) const {
-    constexpr int experts = 6;  // of the small packs; no other matrix has as many rows
-    if (!(named("rows") || named("scale")) || op.rows_per_input != experts) return;
-    const size_t width = op.w.columns;
-    fault->gate.assign(op.w.values, op.w.values + experts * width);
-    fault->values.assign(op.w.scale, op.w.scale + experts);
+  void gate(RouterLogits& op) const {
+    if (!(named("rows") || named("scale"))) return;
+    const size_t width = op.gate.columns, experts = op.experts;
+    fault->gate.assign(op.gate.values, op.gate.values + experts * width);
+    fault->values.assign(op.gate.scale, op.gate.scale + experts);
     if (named("rows")) {
       std::swap_ranges(fault->gate.begin(), fault->gate.begin() + width, fault->gate.begin() + width);
       std::swap(fault->values[0], fault->values[1]);
     } else {
       fault->values[0] = std::nextafter(fault->values[0], INFINITY);
     }
-    op.w.values = fault->gate.data(), op.w.scale = fault->values.data();
+    op.gate.values = fault->gate.data(), op.gate.scale = fault->values.data();
     ++fault->made;
   }
   bool cached(const Bf* row) const {
@@ -146,9 +173,9 @@ struct TestLaunch {
     if (!(named("score") || named("swap")) || fault->made) return;
     for (int m = 0; m < count; ++m)
       for (int e = 0; e < op.experts; ++e)
-        for (float by : {1.01f, .99f}) {
-          float& logit = const_cast<float&>(op.logits[size_t(m) * op.experts + e]);
-          const float own = logit;
+        for (double by : {1.01, .99}) {
+          double& logit = const_cast<double&>(op.logits[size_t(m) * op.experts + e]);
+          const double own = logit;
           const auto picks = best(op, m);
           logit = own * by;
           if (named("score") ? own != 0 : best(op, m) != picks) {
@@ -222,40 +249,51 @@ std::array<int, 2> judged(const fs::path& file, const Router& router, const std:
   RouterCheck judge(half, "", router.chosen);
   Router used = router;
   broken(used);
-  std::vector<float> logits(experts), scores(experts), weights(router.chosen);
+  std::vector<double> logits(experts), scores(experts);
+  std::vector<float> weights(router.chosen);
   std::vector<int> picks(router.chosen);
   const Matrix gate{reinterpret_cast<const uint8_t*>(used.gate.data()), nullptr, used.scale.data(), width, false};
-  for (int e = 0; e < experts; ++e) Linear{gate, row.data(), nullptr, logits.data(), experts}(e);
+  for (int e = 0; e < experts; ++e) RouterLogits{gate, row.data(), logits.data(), experts}(e);
   Route{logits.data(), used.bias.data(), experts, router.chosen, picks.data(), weights.data(), scores.data()}(0);
   change(logits, scores, picks);
   judge.token(row.data(), logits.data(), scores.data(), picks.data());
   return {judge.wrong_scores, judge.wrong_picks};
 }
+struct Cutoff {
+  int special;
+  float logit, bias;
+  int last;
+};
+constexpr Cutoff kCutoffs[]{
+    {7, 0x1.001cbep-3f, 0x1.ff8fp-6f, 8}, {8, 0x1p-3f, 0x1.ff558p-6f, 8}, {8, 0, 0, 7}};
 void router_check(const fs::path& file) {
   using Counts = std::array<int, 2>;
   using Floats = std::vector<float>;
+  using Doubles = std::vector<double>;
   constexpr Counts right{}, score{1, 0}, pick{0, 1}, both{1, 1};
   auto as_is = [](Router&) {};
-  auto kept = [](Floats&, Floats&, std::vector<int>&) {};
+  auto kept = [](Doubles&, Doubles&, std::vector<int>&) {};
 
   // Two of four experts are chosen. Experts 1 and 2 stand at the cutoff, `apart` / 128 between their logits.
   const Router small{{100, 0, 10, 0, 10, 1, -50, 0}, Floats(4, 1 / 128.f), Floats(4), 2};
   auto picked = [&](float apart, std::vector<int> picks) {
-    return judged(file, small, {bf(1), bf(apart)}, as_is, [&](Floats&, Floats&, auto& own) { own = picks; });
+    return judged(file, small, {bf(1), bf(apart)}, as_is, [&](Doubles&, Doubles&, auto& own) { own = picks; });
   };
   check(picked(0x1p-6, {0, 2}) == right, "the right experts are refused");
   check(picked(0x1p-6, {0, 1}) == pick, "a wrong expert is excused");
   check(picked(0, {0, 1}) == right, "a tie does not go to the lower expert");
   check(picked(0, {0, 2}) == pick, "a tie goes to the higher expert");
   check(picked(0x1p-6, {0, 0}) == pick, "an expert chosen twice is excused");
-  auto moved = [&](int logit, int by) {
-    return judged(file, small, {bf(1), bf(1)}, as_is, [&](Floats& logits, Floats& scores, auto&) {
-      float& v = logit ? logits[3] : scores[3];
-      for (int i = 0; i < by; ++i) v = std::nextafter(v, INFINITY);
+  auto moved = [&](bool logit, double by) {
+    return judged(file, small, {bf(1), bf(1)}, as_is, [&](Doubles& logits, Doubles& scores, auto&) {
+      (logit ? logits[2] : scores[2]) *= 1 + by;
     });
   };
-  check(moved(1, 1) == score, "a logit one rounding off passes");
-  check(moved(0, 1) == score, "a score one rounding off passes");
+  // One F32 rounding is far outside what two F64 calculations may differ by, and one F64 rounding is inside.
+  for (const bool logit : {true, false}) {
+    check(moved(logit, 0x1p-24) == score && moved(logit, 0x1p-46) == score, "a logit or a score off by a rounding passes");
+    check(moved(logit, 0x1p-52) == right, "the last bit of an F64 logit or score is refused");
+  }
 
   // The model's sizes. Eight of 288 experts are chosen, and experts 7 and 8 differ in one weight or by their bias.
   constexpr int width = 4096, experts = 288;
@@ -287,17 +325,35 @@ void router_check(const fs::path& file) {
     r.scale[7] = seventh, r.scale[8] = eighth;
     return judged(file, r, std::vector<Bf>(width, bf(1)), as_is, change);
   };
-  auto exchange = [](Floats&, Floats& scores, std::vector<int>& picks) {
+  auto exchange = [](Doubles&, Doubles& scores, std::vector<int>& picks) {
     std::swap(scores[7], scores[8]);
     picks.back() = 7;
   };
   check(cutoff(0.2509765625f, 0.2509761453f, kept) == right, "a right close cutoff is refused");
   check(cutoff(0.2509765625f, 0.2509761453f, exchange) == both, "two exchanged close scores pass");
   check(cutoff(1024, 0, kept) == right, "a right far logit is refused");
-  check(cutoff(1024, 0, [](Floats&, Floats& scores, std::vector<int>& picks) { scores[7] = 1, picks.back() = 7; }) == both,
+  check(cutoff(1024, 0, [](Doubles&, Doubles& scores, std::vector<int>& picks) { scores[7] = 1, picks.back() = 7; }) == both,
         "a score of 1 passes for a logit of -1,024");
   check(cutoff(0, -1024, kept) == right, "a right far logit on the other side is refused");
   check(cutoff(INFINITY, 0, kept) != right, "a logit that is not finite passes");
+
+  // Close cutoffs with the picks of ref_layers.router (tests/tools/packed_half.py --long repeats them against it): the
+  // logit of one expert stands against a bias of the other. The first two are lost when a score is rounded to F32 before
+  // the choice, one for each way the rounding can go. The third is a tie of the exact sums.
+  for (const auto& [special, logit, bias, last] : kCutoffs) {
+    Router r{std::vector<int8_t>(size_t(width) * experts), Floats(experts, 1), Floats(experts, -2), 8};
+    std::fill_n(r.bias.begin(), 7, 2.f);
+    r.gate[size_t(special) * width] = 1;
+    r.scale[special] = logit;
+    r.bias[special] = 0, r.bias[15 - special] = bias;
+    std::vector<Bf> one(width);
+    one[0] = bf(1);
+    int chosen = 0;
+    const auto found = judged(file, r, one, as_is, [&](Doubles&, Doubles&, auto& picks) { chosen = picks.back(); });
+    check(found == right && chosen == last, "a close cutoff falls differently from the reference");
+    const auto wrong = judged(file, r, one, as_is, [&](Doubles&, Doubles&, auto& picks) { picks.back() = 15 - last; });
+    check(wrong == pick, "the other expert of a close cutoff passes");
+  }
   // Half of the smallest F32 rounds to zero, and the smallest F32 stays.
   for (float scale : {0x1p-49f, 0x1p-50f})
     check(judged(file, {{1}, {scale}, {0}, 1}, {bf(0x1p-100f)}, as_is, kept) == right, "an underflow is refused");
@@ -316,8 +372,26 @@ void choice_check() {
   check(clear({0, 1, 2, 3, 12, 13, 14, 15, 16}), "a group far below the cutoff passes at a near tie");
   check(clear({4, 5, 6, 7, 8, 9, 10, 11, 16}), "the best group may be left out at a near tie");
   check(clear({0, 1, 2, 3, 4, 5, 6, 16}), "a short group passes");
+  check(clear({0, 1, 2, 3, 16}) && clear({8, 9, 10, 11, 16}), "a missing group passes");
+  check(clear({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 16}), "a group too many passes");
+  check(clear({0, 1, 2, 3, 8, 9, 10, 11}) && clear({}), "a missing open group passes");
   check(clear({0, 1, 2, 3, 0, 1, 2, 3, 16}), "a group chosen twice passes");
   check(clear({0, 1, 2, 3, 16, 17, 18, 19, 16}), "an unfinished group passes as a chosen one");
+
+  // A reference with groups that are not there, out of order or twice is refused before their scores are read.
+  for (const std::vector<int>& want : {std::vector<int>{0, 4}, {0, 65535}, {2, 0}, {2, 2}})
+    refuses("not complete or not in order", refusal([&] { Choices().add({}, want, 17, scores); }));
+  // The indexer's own scores, two groups wanted of four: 0 and 2.
+  auto wrong = [&](std::vector<int> own, int seen, int budget) {
+    Choices c;
+    c.selected(own, scores, seen, budget);
+    return c.wrong;
+  };
+  check(!wrong({0, 1, 2, 3, 8, 9, 10, 11, 16}, 17, 2) && !wrong({0, 1, 2, 3, 4}, 5, 2) && !wrong({0, 1}, 2, 2),
+        "the selection asked for is refused");
+  check(wrong({0, 1, 2, 3, 4, 5, 6, 7, 16}, 17, 2) && wrong({0, 1, 2, 3, 16}, 17, 2) &&
+            wrong({0, 1, 2, 3, 8, 9, 10, 16}, 17, 2) && wrong({0, 1, 2, 3, 8, 9, 10, 11}, 17, 2),
+        "another selection than the scores ask for passes");
 
   std::vector<float> logits(100000, 1);
   logits[0] = 1.02f, logits[1] = .995f, logits[2] = .985f;
@@ -327,7 +401,25 @@ void choice_check() {
 
 const std::vector<uint64_t> kPins{2, 3, 4, 5};
 Json reading(uint64_t before, const std::vector<uint64_t>& after = kPins) {
-  return {{"shared_bytes_before_pin", before}, {"shared_bytes_after_pin", after}};
+  const Json peer{{"machine", "m"}, {"stage", 1},          {"manifest", "p"}, {"time", 1},      {"planned", 1}, {"host_mb", 1},
+                  {"shared", 0},    {"dedicated_mb", 1}, {"total_mb", 1},   {"commit_mb", 1}, {"process_mb", 1}};
+  return {{"peer", peer}, {"planned", 1}, {"initial_adapter_mib", 1}, {"peak_adapter_mib", 2}, {"min_host_mib", 1},
+          {"min_commit_mib", 1}, {"min_process_commit_mib", 1}, {"shared_bytes_before_pin", before},
+          {"shared_bytes_after_pin", after}};
+}
+// A reading without one of its parts, each in turn.
+std::vector<Json> partial_readings() {
+  std::vector<Json> all{reading(1, {2, 3, 4})};
+  const Json complete = reading(1);
+  for (const auto& [name, value] : complete.items()) {
+    all.push_back(complete);
+    all.back().erase(name);
+  }
+  for (const auto& [name, value] : complete.at("peer").items()) {
+    all.push_back(complete);
+    all.back()["peer"].erase(name);
+  }
+  return all;
 }
 
 // A check of three blocks is killed after every line of its record, and between that line and the file that follows it.
@@ -560,9 +652,23 @@ int main(int argc, char** argv) try {
   }
   {
     Journal journal(root / "pins", "pins");
-    refuses("lacks a pinned window", refusal([&] { journal.measured(reading(1, {2, 3, 4})); }));
+    for (const auto& partial : partial_readings())
+      refuses("lacks a part", refusal([&] { journal.measured(partial); }));
     refuses("no memory reading", refusal([&] { journal.close(true); }));
   }
+  // A record whose closed block holds such a reading is refused, although its digest is right.
+  int written = 0;
+  auto reopened = [&](const std::string& note, const std::string& evidence) {
+    const auto dir = root / ("reading" + std::to_string(written++));
+    fs::create_directory(dir);
+    write_text(dir / "progress.txt", "one\nopen\nnote " + note + "\nclosed 1 " + sha256_hex(evidence + "\n") + "\n");
+    return refusal([&] { Journal(dir, "one"); });
+  };
+  const std::string complete = "memory " + reading(1).dump();
+  check(reopened(complete, complete).empty(), "a complete reading is refused");
+  for (const auto& partial : partial_readings())
+    refuses("lost evidence", reopened("memory " + partial.dump(), "memory " + partial.dump()));
+  refuses("lost evidence", reopened("memory " + reading(2).dump(), complete));
 
   // A killed block's layers do not count, those of the block before it do. What the killed block showed stays true.
   {
@@ -614,8 +720,9 @@ int main(int argc, char** argv) try {
   refuses("invalid chunk or context", again(other));
   other.context = request.context;
   other.scope = Scope::box;
-  // The short prompts never leave a group out. The long one does, but in a small pack.
-  refuses(reference.tokens.size() < 2060 ? "tokens; a box check needs" : "config.json is not the model's", again(other));
+  // The shortest prompts never leave a group out. The others do, but in a small pack.
+  const size_t least = config.at("text_config").at("index_topk").get<size_t>() + kPool + kReplay;
+  refuses(reference.tokens.size() < least ? "tokens; a box check needs" : "config.json is not the model's", again(other));
   other.scope = Scope::fixture;
   other.reference = root / "reference";
   fs::copy(request.reference, other.reference);

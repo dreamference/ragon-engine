@@ -5,26 +5,45 @@
 #include "advisor/packed_ops.hpp"
 
 namespace ragon::advisor::packed {
-// One work item per token. A tie goes to the lower expert, as a stable descending sort gives. The scores are kept, so
-// that a check can compare them. e^-x is taken in double and rounded once, because every backend's expf rounds
-// differently. So each score has one right value: 4 double roundings of e^-x change the score of no finite logit.
+// The router follows the model's reference (tests/glm53/ref_layers.py): logits = x . gate, scores = sigmoid(logits), the
+// best of scores + bias, a tie to the lower expert. The gate is cast to F32 and everything after that is F64.
+// Rounding a score to F32 first can turn a close choice, whatever way it is rounded.
+struct RouterLogits {
+  Matrix gate;
+  const Bf* x;
+  double* out;  // [M][experts]
+  int experts;
+  PACKED_HD void operator()(int index) const {
+    const int e = index % experts;
+    const Bf* row = x + size_t(index / experts) * gate.columns;
+    const float scale = gate.scale_at(e);
+    double sum = 0;
+    for (int k = 0; k < gate.columns; ++k) {
+      const float weight = gate.unit(e, k) * scale;
+      sum += double(real(row[k])) * weight;
+    }
+    out[index] = sum;
+  }
+};
+// One work item per token. The scores are kept, so that a check can compare them.
 struct Route {
-  const float *logits, *bias;
+  const double* logits;
+  const float* bias;
   int experts, chosen;
   int* picks;      // [M][chosen], ascending
-  float* weights;  // [M][chosen], score / sum of the chosen scores * 2.5
-  float* scores;   // [M][experts], without the bias
+  float* weights;  // [M][chosen], score / sum of the chosen scores * 2.5, in F32
+  double* scores;  // [M][experts], without the bias
   PACKED_HD void operator()(int m) const {
-    float* const score = scores + size_t(m) * experts;
-    for (int e = 0; e < experts; ++e) score[e] = 1.f / (1.f + float(exp(-double(logits[size_t(m) * experts + e]))));
+    double* const score = scores + size_t(m) * experts;
+    for (int e = 0; e < experts; ++e) score[e] = 1. / (1. + exp(-logits[size_t(m) * experts + e]));
     int* out = picks + size_t(m) * chosen;
     for (int n = 0; n < chosen; ++n) {
       int best = -1;
-      float top = 0;
+      double top = 0;
       for (int e = 0; e < experts; ++e) {
         bool taken = false;
         for (int i = 0; i < n; ++i) taken = taken || out[i] == e;
-        const float v = score[e] + bias[e];
+        const double v = score[e] + bias[e];
         if (!taken && (best < 0 || v > top)) best = e, top = v;
       }
       int at = n;
@@ -32,8 +51,8 @@ struct Route {
       out[at] = best;
     }
     float sum = 0;
-    for (int i = 0; i < chosen; ++i) sum += score[out[i]];
-    for (int i = 0; i < chosen; ++i) weights[size_t(m) * chosen + i] = score[out[i]] / (sum + 1e-20f) * 2.5f;
+    for (int i = 0; i < chosen; ++i) sum += float(score[out[i]]);
+    for (int i = 0; i < chosen; ++i) weights[size_t(m) * chosen + i] = float(score[out[i]]) / (sum + 1e-20f) * 2.5f;
   }
 };
 

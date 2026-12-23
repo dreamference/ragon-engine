@@ -8,10 +8,12 @@
 //   begin <layer>       this layer's next rows file is about to be created
 //   made <layer>        it did not exist and was created, still empty
 //   layer <layer> <ok> <sha256 of its rows>
-//   closed <ok> <notes> the block ended with its memory within the limits; only now do its layers count
+//   closed <ok> <sha256 of all notes so far>
+//                       the block ended with its memory within the limits; only now do its layers count
 //   failed <why>        the block failed; the record is never continued
-// <notes> is the number of notes of all closed blocks and this one: a result without its evidence is refused. A block
-// that was killed is never closed, and its layers run again. They must give the same rows, and a miss it noted stays.
+// The digest covers the notes of all closed blocks and this one: a result whose evidence lost a line or a part of one is
+// refused, and so is a memory reading that lacks one of its parts. A block that was killed is never closed, and its
+// layers run again. They must give the same rows, and a miss it noted stays.
 //
 // Nothing in the directory is ever removed or written over, because no content proves who made a file. Each attempt at
 // a layer creates a file under a name of its own, and a name that is taken is refused. So is a file under a name that
@@ -85,9 +87,10 @@ class Journal {
     append("note " + text.str());
     add(text.str());
   }
-  // The block's memory reading. Without the shared usage before the first pinned window and after each one it is none.
+  // The block's memory reading: the other box's receipt, the adapter's use at the start and its peak, the least memory
+  // left, and the shared usage before the first pinned window and after each one. Without one of them it is none.
   void measured(const Json& reading) {
-    check(whole(reading), "the memory reading lacks a pinned window");
+    check(whole(reading), "the memory reading lacks a part");
     note(kMemory, reading.dump());
   }
   // Prints what the closed blocks found, so that the output of a check's last block is the evidence of all of them.
@@ -125,7 +128,7 @@ class Journal {
   void close(bool ok) {
     check(now_.measured, "the block has no memory reading");
     now_.ok = now_.ok && ok;
-    append((now_.ok ? "closed 1 " : "closed 0 ") + std::to_string(now_.notes.size()));
+    append((now_.ok ? "closed 1 " : "closed 0 ") + evidence());
     closed();
   }
   void fail(std::string why) {
@@ -143,6 +146,17 @@ class Journal {
     std::vector<std::string> notes;
   };
   static bool whole(const Json& reading) {
+    const auto numbers = [](const Json& of, std::initializer_list<const char*> names) {
+      return std::all_of(names.begin(), names.end(),
+                         [&](const char* name) { return of.contains(name) && of.at(name).is_number_integer(); });
+    };
+    const auto peer = reading.find("peer");
+    if (peer == reading.end() || !peer->is_object() || !peer->contains("machine") || !peer->contains("manifest") ||
+        !numbers(*peer, {"stage", "time", "planned", "host_mb", "dedicated_mb", "total_mb", "commit_mb", "process_mb",
+                         "shared"}) ||
+        !numbers(reading, {"planned", "initial_adapter_mib", "peak_adapter_mib", "min_host_mib", "min_commit_mib",
+                           "min_process_commit_mib"}))
+      return false;
     const auto before = reading.find("shared_bytes_before_pin"), after = reading.find("shared_bytes_after_pin");
     return before != reading.end() && before->is_number_unsigned() && after != reading.end() && after->is_array() &&
            after->size() == packed_lanes &&
@@ -150,6 +164,11 @@ class Journal {
   }
   static std::string digest(const std::vector<Bf>& rows) {
     return sha256_hex(std::string(reinterpret_cast<const char*>(rows.data()), rows.size() * sizeof(Bf)));
+  }
+  std::string evidence() const {
+    std::string all;
+    for (const auto& line : now_.notes) all += line + "\n";
+    return sha256_hex(all);
   }
   static bool intact(const Done& done) {
     return fs::is_regular_file(fs::symlink_status(done.rows)) && file_sha256(done.rows) == done.digest;
@@ -189,7 +208,6 @@ class Journal {
       std::istringstream words(line);
       std::string kind, digest;
       int layer = 0, ok = 0;
-      size_t notes = 0;
       words >> kind;
       if (kind == "failed")
         throw std::runtime_error("this check failed and cannot continue, use a new work directory: " + line);
@@ -207,8 +225,9 @@ class Journal {
         now_.layer = layer, now_.ok = ok != 0, now_.digest = digest, now_.rows = file(layer, tries_[layer]);
         missed_ = missed_ || !ok;
         digests_[layer] = digest;
-      } else if (kind == "closed" && words >> ok >> notes) {
-        check(notes == now_.notes.size() && now_.measured, "the work record lost evidence, use a new work directory");
+      } else if (kind == "closed" && words >> ok >> digest) {
+        check(digest == evidence() && now_.measured,
+              "the work record lost evidence, use a new work directory");
         now_.ok = ok != 0;
         running = false;
         closed();

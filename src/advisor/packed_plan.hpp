@@ -278,6 +278,7 @@ struct HalfPlan {
       }
       if (half.tensors.contains(p + "mlp.gate.weight")) {
         need("picks_" + n + ".u16", tokens * geometry.chosen * 2);
+        need("routed_" + n + ".bf16", tokens * shape.width * sizeof(Bf));
         held += RouterCheck::host_bytes(half.tensors.at(p + "mlp.gate.weight").shape.at(0), shape.width);
       } else {
         need("q_" + n + ".bf16", tokens * half.tensors.at(p + "self_attn.dt_bias").shape.at(0) * sizeof(Bf));

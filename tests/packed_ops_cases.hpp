@@ -80,14 +80,24 @@ struct OperatorCase {
       ok = ok && real(gate) == 20.f;
     } else if (kind == 4) {
       // Four experts, two chosen. The bias decides, equal scores go to the lower expert, and the weights leave the
-      // bias out. The score of 1 has one right value on every backend.
-      const float logits[8]{0, 0, 0, 0, 0, 1, 0, 1}, bias[4]{0, 0, .1f, 0};
+      // bias out. The score of 1 is right to the last bits of F64.
+      const double logits[8]{0, 0, 0, 0, 0, 1, 0, 1};
+      const float bias[4]{0, 0, .1f, 0};
       int picks[4]{};
-      float weights[4]{}, scores[8]{};
+      float weights[4]{};
+      double scores[8]{};
       Route route{logits, bias, 4, 2, picks, weights, scores};
       route(0), route(1);
       ok = picks[0] == 0 && picks[1] == 2 && picks[2] == 1 && picks[3] == 3 && weights[0] == 1.25f &&
-           weights[1] == 1.25f && scores[2] == .5f && scores[5] == 0x1.764d5p-1f;
+           weights[1] == 1.25f && scores[2] == .5 && fabs(scores[5] - 0x1.764d4f5d5a2bdp-1) < 0x1p-50;
+      // The gate is rounded to F32, the sum is not: beside 2^24, F32 would drop the 1.
+      const Bf x[3]{bf(16777216.f), bf(1), bf(-16777216.f)};
+      const uint8_t gate[6]{0, 3, 0, 1, 1, 1};
+      const float scale[2]{0x1.555556p-2f, 1};
+      double sums[2]{};
+      RouterLogits router{{gate, nullptr, scale, 3, false}, x, sums, 2};
+      router(0), router(1);
+      ok = ok && sums[0] == 1 && sums[1] == 1;
       int order[4]{};
       for (int p = 0; p < 4; ++p) GroupPairs{picks, 4, order}(p);
       ok = ok && order[0] == 0 && order[1] == 2 && order[2] == 1 && order[3] == 3;
