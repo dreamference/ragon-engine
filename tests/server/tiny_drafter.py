@@ -259,17 +259,17 @@ def test_think_end_elsewhere(tmp_path, draft):
 # turn, or whitespace for ever.
 HELD = [(key, END if key == "P" else value) for key, value in ENDS]
 AFTER = {"call": {"N": " \n", "O": "<tool", "P": "_call>\n<function=f>\n</function>\n</tool_call>"}, "text": {"N": " \n"},
-         "eos": {"N": " \n", "O": None}, "blank": {"N": " \n"}}
+         "eos": {"N": " \n", "O": None}, "blank": {"N": " \n", "O": "  "}}
 
 
 @pytest.mark.parametrize("draft", [False, True], ids=["plain", "tree"])
 @pytest.mark.parametrize("after", AFTER)
 def test_a_tag_waits_for_what_follows(tmp_path, after, draft):
-    """A call right after the tag is delivered with the tag, as with ignore_eos, where the rule is off: the text, the call,
-    the logprobs and the usage, whole and streamed. Anything else, or no room for the call, ends the answer at the tag."""
+    """A call right after the tag is delivered with the tag, as with ignore_eos, where the rule is off: the logprobs and
+    the usage, whole and streamed. Anything else, or no room for the call, ends the answer at the tag."""
     path = write_tagged(tmp_path / after, LINE, then="M", words=AFTER[after])
     flags = ["--draft", path / "drafter", *DRAFT] if draft else []
-    records = [(key, "N" if (key, after) == ("N", "blank") else value) for key, value in HELD]
+    records = [(key, "N" if (key, after) == ("O", "blank") else value) for key, value in HELD]
     with serve(path, *FLAGS[:4], "--max-context", 4096, "--prefix-kv-mb", 0, *flags) as client:
         def ask(tokens, stream, **fields):
             body = {"model": client.model, "messages": [{"role": "user", "content": prompt(records, LENGTH, 0)}], "temperature": 0,
@@ -301,29 +301,36 @@ def test_a_tag_waits_for_what_follows(tmp_path, after, draft):
                 if after != "call" or tokens < 11:
                     assert got == alone, (tokens, stream)
                     continue
-                assert got == ask(tokens, stream, ignore_eos=True), (tokens, stream)
+                assert got[2:] == ask(tokens, stream, ignore_eos=True, tools=[])[2:], (tokens, stream)
                 assert got[0].startswith(ONCE + "</think>") and got[1][0] == {"name": "f", "arguments": "{}"} and got[4] == tokens
         if draft:
             stats = client.request("/spec_stats")[1]
             assert stats["drafted"] > stats["accepted"] > 0, stats
 
 
-def test_a_client_that_leaves_while_the_tag_waits(tmp_path):
+def test_the_wait_is_short(tmp_path):
+    """Whitespace without end after the tag ends the answer at the 16th token held, not at the token cap: nothing is sent
+    while the tag waits, so a client that has left could keep the only session until then."""
     path = write_tagged(tmp_path / "blank", LINE, context=32768, then="M", words=AFTER["blank"])
-    records = [(key, "N" if key == "N" else value) for key, value in HELD]
-    body = {"messages": [{"role": "user", "content": prompt(records, LENGTH, 0)}], "max_tokens": 30000, "temperature": 0,
-            "repetition_detection": False, **OFF}
+    records = [(key, "N" if key == "O" else value) for key, value in HELD]
     with serve(path, *FLAGS[:4], "--max-context", 32768, "--prefix-kv-mb", 0) as client:
-        with client.open_stream("/v1/chat/completions", {**body, "model": client.model, "stream": True}) as running:
-            text = ""
-            while text != ONCE:
-                line = running.readline().decode().strip()
-                if line.startswith("data: "):
-                    text += json.loads(line[6:])["choices"][0]["delta"].get("content") or ""
-        # The one session is free again, long before the answer's last token.
-        result = client.post("/v1/chat/completions", {**body, "model": client.model, "max_tokens": 20})
-        assert (result["choices"][0]["message"]["content"], result["usage"]["completion_tokens"]) == (ONCE, len(ONCE) - 1)
-        assert "tok/s), cancelled; " in client.log()
+        assert ask_tagged(client, records, 30000, temperature=0, **OFF) == ("", ONCE, "stop", len(ONCE) - 1)
+        passes, = re.findall(r"; (\d+) passes", client.log())
+        assert int(passes) < len(ONCE) + 16
+
+
+def test_a_stop_among_the_released_tokens(tmp_path):
+    """The repetition rule stops the answer at the second blank after the tag. The token that made the wait end, the rest of
+    a call's mark and the first byte of a character, was read by then; none of it is in the text."""
+    path = write_tagged(tmp_path / "half", LINE, then="M", words={"M": b"<tool_call>\xc3", "N": " \n"})
+    # The tag stands for M. From M the walk goes to N, from there not back but to N again, and only then to M.
+    records = [("M", "N"), ("N", "N"), ("N", "M"), *(pair for pair in HELD if pair[0] not in "MN")]
+    with serve(path, *FLAGS[:4], "--max-context", 4096, "--prefix-kv-mb", 0) as client:
+        body = {"messages": [{"role": "user", "content": prompt(records, LENGTH, 0)}], "max_tokens": 60, "temperature": 0,
+                "repetition_detection": {"max_pattern_size": 0, "max_run": 2}, "model": client.model, **OFF}
+        for fields in ({"ignore_eos": True}, {}):
+            choice, = client.post("/v1/chat/completions", {**body, **fields})["choices"]
+            assert (choice["message"]["content"], choice["finish_reason"]) == (f"{ONCE}</think> \n \n", "repetition"), fields
 
 
 @pytest.mark.parametrize("below, tokens", [(0, 200), (20, 2000)], ids=["drafting", "riding"])

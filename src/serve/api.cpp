@@ -20,7 +20,19 @@ const std::string kCallOpen = "<tool_call>";
 const std::string kCallClose = "</tool_call>";
 const std::string kFunctionOpen = "<function=";
 const std::string kCallMark = "<tool_call";  // kCallOpen before its end
-constexpr const char* kBlank = " \t\r\n\f\v";
+// Where `text` goes on after the whitespace it starts with: Unicode's White_Space, in UTF-8.
+size_t blank_end(std::string_view text) {
+  static constexpr std::string_view kBlanks[] = {
+    " ", "\t", "\n", "\v", "\f", "\r", "\xc2\x85", "\xc2\xa0", "\xe1\x9a\x80", "\xe2\x80\x80", "\xe2\x80\x81",
+    "\xe2\x80\x82", "\xe2\x80\x83", "\xe2\x80\x84", "\xe2\x80\x85", "\xe2\x80\x86", "\xe2\x80\x87", "\xe2\x80\x88",
+    "\xe2\x80\x89", "\xe2\x80\x8a", "\xe2\x80\xa8", "\xe2\x80\xa9", "\xe2\x80\xaf", "\xe2\x81\x9f", "\xe3\x80\x80",
+  };
+  for (size_t at = 0;;) {
+    const auto* blank = std::ranges::find_if(kBlanks, [&](std::string_view b) { return text.substr(at).starts_with(b); });
+    if (blank == std::end(kBlanks)) return at;
+    at += blank->size();
+  }
+}
 const std::string kParameterOpen = "<parameter=";
 const std::string kParameterClose = "</parameter>";
 const std::string kFunctionClose = "</function>";
@@ -541,17 +553,18 @@ std::vector<AnswerToken> StrayThinkEnd::push(AnswerToken token, int room) {
   }
   if (!held_.empty()) after_ += token.text;
   held_.push_back(std::move(token));
-  after_.erase(0, after_.find_first_not_of(kBlank));
+  after_.erase(0, blank_end(after_));
   const std::string_view after = after_;
   // after_ keeps the call, so every later tag comes back at once too.
   if (after.starts_with(kCallMark) || after.starts_with(kFunctionOpen)) return std::exchange(held_, {});
-  ended_ = held() >= room || !(kCallMark.starts_with(after) || kFunctionOpen.starts_with(after));
+  ended_ = held() >= room || (after.empty() && held() >= kMaxHeld) ||
+           !(kCallMark.starts_with(after) || kFunctionOpen.starts_with(after));
   return {};
 }
 
 void StrayThinkEnd::read(const std::string& text) {
   if (text.empty()) line_ += '?';  // the decoder holds the first bytes of a character: the line has begun
-  if (text != kThinkEnd && text.find_first_not_of(kBlank) != std::string::npos) visible_ = true;
+  if (!visible_) visible_ = text != kThinkEnd && blank_end(text) < text.size();
   for (const char c : text) {
     line_ += c;
     if (c == '\n') line_.clear();

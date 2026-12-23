@@ -476,9 +476,10 @@ struct Running {
   std::vector<float> logits;  // the prefill's logits (the first token), then a plain step's
   std::vector<float> rows;    // the verify's rows, when the request asked for logprobs
   std::vector<int> pending;   // chosen tokens not yet emitted
-  std::optional<StreamDecoder> dec;
+  std::optional<StreamDecoder> dec;    // of the tokens sent
   std::optional<StopScanner> stops;
   std::optional<StrayThinkEnd> stray;  // with thinking off
+  std::optional<StreamDecoder> ahead;  // for `stray`: of the tokens it holds too
   std::optional<RepetitionDetector> repeat;  // the request's repetition stop rule, when on (API §9)
   std::string finish = "length";
   int produced = 0, passes = 0, reasoning = 0;
@@ -1741,7 +1742,10 @@ class Scheduler {
     r.stops.emplace(j.req.stop);
     if (j.req.repetition.on()) r.repeat.emplace(j.req.repetition);
     r.in_think = j.req.reasoning;  // the prompt ends inside <think>
-    if (j.req.thinking_off && !j.req.ignore_eos) r.stray.emplace(ctx_.think_end);
+    if (j.req.thinking_off && !j.req.ignore_eos) {
+      r.stray.emplace(ctx_.think_end);
+      r.ahead.emplace(*ctx_.tok);
+    }
     r.logits = eng.logits();
     // Structured output: the request's matcher from here to its end, armed after `</think>` when it thinks.
     // The stop ban (ignore_eos) and the thinking budget hold from the first token, thinking included.
@@ -1771,7 +1775,7 @@ class Scheduler {
       }
       bool stop = t == eos || t == ctx_.im_end;
       if (!stop) {
-        AnswerToken token{t, r.dec->push(t), {}};
+        AnswerToken token{t, r.stray ? r.ahead->push(t) : "", {}};
         if (job.req.logprobs) {
           const float* row = r.rows.empty() ? r.logits.data() : r.rows.data() + j * vocab;
           token.top = top_logprobs(std::span<const float>(row, vocab), t, job.req.top_logprobs);
@@ -1816,7 +1820,7 @@ class Scheduler {
         r.newlines_after_think = 0;
       }
     }
-    const std::string ready = r.stops->push(token.text);
+    const std::string ready = r.stops->push(r.dec->push(t));
     if (!ready.empty()) job.sink.text(ready);
     if (r.stops->stopped()) {
       r.finish = "stop";
@@ -1838,8 +1842,7 @@ class Scheduler {
     Engine& eng = *ctx_.engine;
     Job& job = r.job;
     if (!r.stops->stopped()) {
-      const std::string tail = r.dec->flush();  // a held token's, when the answer ended at a stray tag
-      std::string rest = r.stops->push(r.stray && r.stray->held() ? "" : tail);
+      std::string rest = r.stops->push(r.dec->flush());
       if (!r.stops->stopped()) rest += r.stops->finish();
       if (!rest.empty()) job.sink.text(rest);
     }

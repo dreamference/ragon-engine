@@ -508,7 +508,7 @@ class Engine {
 
     const int ctx_left = max_ctx_ - P;
     const int limit = req.max_tokens > 0 ? std::min(req.max_tokens, ctx_left) : ctx_left;
-    ragon::StreamDecoder dec(tok_);
+    ragon::StreamDecoder dec(tok_), ahead(tok_);  // of the tokens sent; for `stray`, of those it holds too
     StopScanner stops(req.stop);
     std::optional<StrayThinkEnd> stray;  // with thinking off
     if (req.thinking_off && !req.ignore_eos && !bans_stops()) stray.emplace(sp_.think_end);
@@ -556,7 +556,7 @@ class Engine {
           newlines_after_think = 0;
         }
       }
-      const std::string ready = stops.push(token.text);
+      const std::string ready = stops.push(dec.push(t));
       if (!ready.empty()) j.sink.text(ready);
       if (stops.stopped()) {
         finish = "stop";
@@ -586,7 +586,7 @@ class Engine {
         return false;
       }
       out.push_back(t);
-      AnswerToken token{t, dec.push(t), {}};
+      AnswerToken token{t, stray ? ahead.push(t) : "", {}};
       if (req.logprobs) {  // the whole row is checked: a NaN never reaches the client
         const std::span<const float> r(row, size_t(V));
         ragon::require_finite(r);
@@ -740,8 +740,7 @@ class Engine {
       return;
     }
     if (!stops.stopped()) {
-      const std::string tail = dec.flush();  // a held token's, when the answer ended at a stray tag
-      std::string rest = stops.push(stray && stray->held() ? "" : tail);
+      std::string rest = stops.push(dec.flush());
       if (!stops.stopped()) rest += stops.finish();
       if (!rest.empty()) j.sink.text(rest);
     }
