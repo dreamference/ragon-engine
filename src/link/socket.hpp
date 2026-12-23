@@ -42,6 +42,7 @@ inline void start() {
   static Runtime runtime;
 }
 inline void close(Socket fd) { closesocket(fd); }
+inline void interrupt(Socket fd) { shutdown(fd, SD_BOTH); }
 inline int error() { return WSAGetLastError(); }
 inline std::string address_error(int code) { return gai_strerrorA(code); }
 inline bool connecting() { return error() == WSAEWOULDBLOCK; }
@@ -62,6 +63,7 @@ using Poll = pollfd;
 constexpr Socket invalid = -1;
 inline void start() {}
 inline void close(Socket fd) { ::close(fd); }
+inline void interrupt(Socket fd) { shutdown(fd, SHUT_RDWR); }  // ends a blocked read or write on it
 inline int error() { return errno; }
 inline std::string address_error(int code) { return gai_strerror(code); }
 inline bool connecting() { return errno == EINPROGRESS; }
@@ -178,7 +180,7 @@ class Wake {
 #ifdef _WIN32
     send(fds_[1], &byte, 1, 0);
 #else
-    (void)write(fds_[1], &byte, 1);
+    (void)!write(fds_[1], &byte, 1);  // a full pipe has already woken the reader
 #endif
   }
   void drain() {

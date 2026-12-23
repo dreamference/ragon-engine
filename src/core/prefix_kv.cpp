@@ -17,9 +17,15 @@ bool ArenaAlloc::alloc(size_t bytes, size_t* offset) {
   for (auto it = free_.begin(); it != free_.end(); ++it)
     if (it->second >= bytes) {
       const size_t at = it->first, len = it->second;
-      free_.erase(it);
-      if (len > bytes) free_[at + bytes] = len - bytes;
-      used_[at] = bytes;
+      if (len > bytes) {
+        used_[at] = bytes;  // the only allocation, before anything changes
+        auto rest = free_.extract(it);
+        rest.key() = at + bytes;
+        rest.mapped() = len - bytes;
+        free_.insert(std::move(rest));
+      } else {
+        used_.insert(free_.extract(it));
+      }
       in_use_ += bytes;
       *offset = at;
       return true;
@@ -27,11 +33,11 @@ bool ArenaAlloc::alloc(size_t bytes, size_t* offset) {
   return false;
 }
 
-void ArenaAlloc::release(size_t offset) {
-  auto u = used_.find(offset);
-  if (u == used_.end()) return;
-  size_t at = u->first, len = u->second;
-  used_.erase(u);
+void ArenaAlloc::release(size_t offset) noexcept {
+  auto range = used_.extract(offset);
+  if (range.empty()) return;
+  const size_t at = range.key();
+  size_t len = range.mapped();
   in_use_ -= len;
   auto next = free_.lower_bound(at);
   if (next != free_.end() && at + len == next->first) {
@@ -45,7 +51,8 @@ void ArenaAlloc::release(size_t offset) {
       return;
     }
   }
-  free_[at] = len;
+  range.mapped() = len;
+  free_.insert(std::move(range));
 }
 
 PrefixKvTree::PrefixKvTree(size_t budget_bytes, size_t bytes_per_token, size_t state_bytes, Ops ops)
@@ -64,8 +71,9 @@ void PrefixKvTree::clear() {
       for (int pg : n.pages) ops_.drop(pg);
   }
   for (Buffer& b : bufs_)
-    if (b.refs > 0 && b.ptr) ops_.release(b.ptr);
-  nodes_.assign(1, Node{});
+    if (b.ptr) ops_.release(b.ptr);
+  nodes_.resize(1);
+  nodes_[0] = Node{};
   nodes_[0].live = true;
   bufs_.clear();
   free_nodes_.clear();
@@ -293,12 +301,12 @@ std::vector<std::pair<int, int>> PrefixKvTree::insert(const std::vector<int>& pr
       if (p) {
         try {
           ops_.store(p, m.len, q - m.len, m.len, q);
+          if (free_bufs_.empty()) bufs_.emplace_back();
         } catch (...) {
           ops_.release(p);
           throw;
         }
         if (free_bufs_.empty()) {
-          bufs_.emplace_back();
           buf = static_cast<int>(bufs_.size()) - 1;
         } else {
           buf = free_bufs_.back();
