@@ -9,6 +9,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <signal.h>
 #include <openssl/ssl.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -1147,7 +1148,9 @@ class RawPeer {
     if (fd_ >= 0) close(fd_);
     if (listen_ >= 0) close(listen_);
   }
-  RawPeer(LinkConfig cfg, bool listening) : cfg_(cfg), tls_(cfg.key, cfg.pinned, listening) {
+  // `mine`: the HELLO's payload, empty: the one its config names.
+  RawPeer(LinkConfig cfg, bool listening, std::string mine = {})
+      : cfg_(cfg), tls_(cfg.key, cfg.pinned, listening), hello_(std::move(mine)) {
     sockaddr_in a{};
     a.sin_family = AF_INET;
     a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -1172,6 +1175,7 @@ class RawPeer {
     h.epoch = epoch = 77;
     std::vector<uint8_t> p;
     up_ = ssl_ && put(h, hello()) && get(&h, &p) && h.kind == Kind::HelloAck;
+    theirs.assign(p.begin(), p.end());
   }
   // The listening end takes the connection.
   bool take() {
@@ -1184,6 +1188,7 @@ class RawPeer {
     Header h;
     std::vector<uint8_t> pl;
     if (!ssl_ || !get(&h, &pl) || h.kind != Kind::Hello) return false;
+    theirs.assign(pl.begin(), pl.end());
     epoch = h.epoch;
     h.kind = Kind::HelloAck;
     return up_ = put(h, hello());
@@ -1197,6 +1202,7 @@ class RawPeer {
     std::vector<uint8_t> b(kHeaderBytes);
     encode(h, b.data());
     b.insert(b.end(), p.begin(), p.end());
+    const NoPipe quiet;
     return SSL_write(ssl_, b.data(), int(b.size())) == int(b.size());
   }
   bool get(Header* h, std::vector<uint8_t>* p) {
@@ -1206,6 +1212,7 @@ class RawPeer {
     return read(p->data(), p->size());
   }
   bool read(uint8_t* p, size_t n) {
+    const NoPipe quiet;  // a read answers the other end's key update
     while (n) {
       int got = SSL_read(ssl_, p, int(n));
       if (got <= 0) return false;
@@ -1215,14 +1222,32 @@ class RawPeer {
     return true;
   }
   uint32_t epoch = 0;
+  std::string theirs;  // the payload of the other end's HELLO, HELLO_ACK or refusal
 
  private:
+  // Once the link closed the socket a write to it raises SIGPIPE. It is taken back on this thread alone: a link's own
+  // thread that does not block it still ends the test.
+  struct NoPipe {
+    NoPipe() {
+      sigemptyset(&pipe_);
+      sigaddset(&pipe_, SIGPIPE);
+      pthread_sigmask(SIG_BLOCK, &pipe_, &was_);
+    }
+    ~NoPipe() {
+      sigset_t due;
+      int took = 0;
+      if (sigpending(&due) == 0 && sigismember(&due, SIGPIPE)) sigwait(&pipe_, &took);
+      pthread_sigmask(SIG_SETMASK, &was_, nullptr);
+    }
+    sigset_t pipe_, was_;
+  };
   void timeouts() {
     timeval tv{3, 0};
     setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(fd_, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
   }
   std::vector<uint8_t> hello() const {
+    if (!hello_.empty()) return std::vector<uint8_t>(hello_.begin(), hello_.end());
     std::string j = "{\"build\":\"" + cfg_.me.build + "\",\"manifest\":\"" + cfg_.me.manifest +
                     "\",\"row_bytes\":" + std::to_string(cfg_.me.row_bytes) + ",\"stage\":" + std::to_string(cfg_.me.stage) +
                     ",\"stages\":" + std::to_string(cfg_.me.stages) + ",\"fragment_bytes\":" +
@@ -1232,6 +1257,7 @@ class RawPeer {
   }
   LinkConfig cfg_;
   Tls tls_;
+  std::string hello_;
   int listen_ = -1, fd_ = -1;
   uint16_t port_ = 0;
   SSL* ssl_ = nullptr;
@@ -1504,6 +1530,107 @@ void test_violation_scope() {
   }
 }
 
+// The HELLO on the wire, byte for byte, and what a reader takes for one: a stage of an earlier build is at the other end.
+void test_hello() {
+  Model m;
+  m.row_bytes = 4096;
+  OwnKey k0 = random_key(), k1 = random_key();
+  LinkConfig c1 = config(m, 1, true, k1, {k0.pub}), c0 = config(m, 0, false, k0, {k1.pub});
+  for (LinkConfig* c : {&c0, &c1}) {
+    c->me.build = "quoted\"build";
+    c->me.manifest = "m\n\xc3\xa9";
+    c->me.stages = 2;
+    c->fragment_bytes = 8192;
+    c->max_message = 16384;
+    c->window = 32768;
+    c->ping_every = c->dead_after = Ms(20000);
+  }
+  const std::string head = "{\"build\":\"quoted\\\"build\",\"fragment_bytes\":8192,\"manifest\":\"m\\n\xc3\xa9\","
+                           "\"max_message\":16384,\"row_bytes\":4096,\"stage\":";
+  const std::string of0 = head + "0,\"stages\":2,\"window\":32768}", of1 = head + "1,\"stages\":2,\"window\":32768}";
+  {
+    RawPeer p(c1, true, of1);
+    LinkConfig c = c0;
+    c.port = p.port();
+    Link l0(c);
+    const bool taken = p.take();
+    expect(taken && p.theirs == of0, "hello: the dialer's bytes: " + p.theirs);
+    expect(l0.wait_up(Ms(3000)), "hello: the dialer takes the same form");
+  }
+  Link l1(c1);
+  c0.port = l1.port();
+  const std::string open = of0.substr(0, of0.size() - 1);
+  int refused = 0;
+  std::string taken;
+  for (const char* name : {"build", "fragment_bytes", "manifest", "max_message", "row_bytes", "stage", "stages", "window"}) {
+    const std::string other = name == std::string("build") || name == std::string("manifest") ? "7" : "\"7\"";
+    for (const std::string& value : {std::string("null"), std::string("true"), std::string("-1"), other, std::string("[1]"), std::string("{\"a\":1}")}) {
+      const RawPeer p(c0, false, open + ",\"" + name + "\":" + value + "}");
+      ++refused;
+      if (p.up() || p.theirs.find("unreadable HELLO") == std::string::npos) taken += std::string(" ") + name + ":" + value;
+    }
+  }
+  expect(taken.empty(), "hello: " + std::to_string(refused) + " HELLOs whose member comes again with a wrong type, refused; taken:" + taken);
+  // Taken, each by a link of its own: the last value counts, and members no reader knows do not.
+  for (const std::string& text : {of0, "{\"window\":null,\"build\":[1]," + of0.substr(1), "{\"window\":5," + of0.substr(1),
+                                  open + ",\"more\":{\"window\":null,\"build\":7},\"list\":[{\"stage\":\"x\"}]}"}) {
+    Link l(c1);
+    LinkConfig c = c0;
+    c.port = l.port();
+    const RawPeer p(c, false, text);
+    expect(p.up() && p.theirs == of1 && l.wait_up(Ms(3000)), "hello: taken, answered by the same bytes: " + text);
+  }
+}
+
+// A session may have exactly its window on the way to the stage; one byte range more ends the connection.
+void test_window_overrun() {
+  Model m;
+  m.row_bytes = 4096;
+  OwnKey k0 = random_key(), k1 = random_key();
+  LinkConfig c1 = config(m, 1, true, k1, {k0.pub}), c0 = config(m, 0, false, k0, {k1.pub});
+  for (LinkConfig* c : {&c0, &c1}) {
+    c->fragment_bytes = 8192;
+    c->window = c->max_message = 16384;
+    c->ping_every = c->dead_after = Ms(20000);
+  }
+  Link l1(c1);
+  c0.port = l1.port();
+  RawPeer p(c0, false);
+  expect(p.up() && l1.wait_up(Ms(3000)), "window overrun: connected");
+  if (!p.up()) return;
+  // The PONG comes back once the link has taken every frame before the PING. Nothing reads the link's messages here.
+  const auto taken = [&] {
+    Header h;
+    h.kind = Kind::Ping;
+    std::vector<uint8_t> b;
+    if (!p.put(h, {})) return false;
+    do {
+      if (!p.get(&h, &b)) return false;
+    } while (h.kind != Kind::Pong);
+    return true;
+  };
+  p.put(open_header(1), {});
+  p.put(open_header(2), {});
+  Header h;
+  h.kind = Kind::Rows;
+  h.session = 1;
+  h.rows = 2;
+  p.put(h, std::vector<uint8_t>(8192));
+  h.step = 2;
+  p.put(h, std::vector<uint8_t>(8192));
+  h.session = 2;  // another session has a window of its own
+  h.step = 0;
+  p.put(h, std::vector<uint8_t>(8192));
+  expect(taken() && l1.epoch() == p.epoch, "window overrun: a full window and another session's bytes are taken");
+  h.session = 1;
+  h.step = 4;
+  h.rows = 1;
+  p.put(h, std::vector<uint8_t>(4096));
+  const bool still = taken();
+  expect(!still && l1.epoch() == 0 && l1.stats().last_failure == "the peer overran its session window",
+         "window overrun: one row more ends the connection (" + l1.stats().last_failure + ")");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1533,6 +1660,8 @@ int main(int argc, char** argv) {
       {"open_order", test_open_order},
       {"open_numbers", test_open_numbers},
       {"violations", test_violation_scope},
+      {"hello", test_hello},
+      {"window_overrun", test_window_overrun},
       {"io_oom", test_io_oom},
       {"io_oom_sustained", test_io_oom_sustained},
   };
