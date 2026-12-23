@@ -60,19 +60,22 @@ def generate(root):
         if native:
             floats(scales[2], [], [0.03125])
 
-    int8(P + "embed_tokens.weight", 8, 16)
+    hidden = 32  # Two 16-value blocks exercise per-block scales and activation offsets.
+    int8(P + "embed_tokens.weight", 8, hidden)
     for l in range(3):
         prefix = P + f"layers.{l}."
         for which in ("attn", "ffn"):
             p = prefix + "hc_" + which + "_"
-            int8(p + "fn", 24, 64)
+            int8(p + "fn", 24, 4 * hidden)
             floats(p + "base", [24], [rng.uniform(-0.3, 0.3) for _ in range(24)])
             floats(p + "scale", [3], [0.75, 1, 1.25])
         for n in ("input_layernorm", "post_attention_layernorm"):
-            ones(prefix + n + ".weight", 16)
+            ones(prefix + n + ".weight", hidden)
         p = prefix + "self_attn."
         for proj in ("q", "k", "v", "o", "f_a", "f_b", "g_a", "g_b", "b"):
-            four(p + proj + "_proj.weight", 2 if proj == "b" else 16, 16)
+            rows = {"b": 2, "o": hidden}.get(proj, 16)
+            cols = 16 if proj in ("o", "f_b", "g_b") else hidden
+            four(p + proj + "_proj.weight", rows, cols)
         for k in ("q", "k", "v"):
             floats(
                 p + k + "_conv1d.weight", [16, 1, 4], [0.03125, 0.125, 0.25, 1.0] * 16
@@ -81,7 +84,7 @@ def generate(root):
         floats(p + "A_log", [2], [-0.25, 0.5])
         ones(p + "o_norm.weight", 8)
         for k in ("gate", "up", "down"):
-            four(prefix + "mlp." + k + "_proj.weight", 16, 16, True)
+            four(prefix + "mlp." + k + "_proj.weight", hidden, hidden, True)
     h = json.dumps(header).encode()
     h += b" " * (-len(h) % 8)
     shard.write_bytes(struct.pack("<Q", len(h)) + h + payload)
