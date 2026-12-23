@@ -151,6 +151,70 @@ def test_thinking_budgets_ride_along(target):
             assert rides() > before + 10  # 48 to 82 by how the four fall together
 
 
+@pytest.fixture(scope="module")
+def tagged(tmp_path_factory):
+    path = tmp_path_factory.mktemp("tagged")
+    write_target(path, 4096, tag=True)
+    write_drafter(path / "drafter", tag=True)
+    return path
+
+
+TOOLS = {"tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {}}}}]}
+# Each is chosen in another place: on the device, from its best few (the most it lists is 64), or from the whole row.
+CHOICES = [{"temperature": 0}, {"temperature": 1, "seed": 1}, {"temperature": 1, "seed": 1, "top_k": 64},
+           {"temperature": 1, "seed": 1, "top_k": 0}, {"temperature": 0, "presence_penalty": 0.1}]
+
+
+def ask_tagged(client, records, tokens, **fields):
+    result = client.post("/v1/chat/completions", {
+        "model": client.model, "messages": [{"role": "user", "content": prompt(records, LENGTH, 0)}],
+        "max_tokens": tokens, "repetition_detection": False, **fields})
+    choice, = result["choices"]
+    return choice["message"].get("reasoning_content") or "", choice["message"]["content"], choice["finish_reason"]
+
+
+OFF = {"chat_template_kwargs": {"enable_thinking": False}}
+
+
+@pytest.mark.parametrize("flags", [None, [], ["--tree", 0], ["--lookup", 2]], ids=["plain", "tree", "chain", "lookup"])
+def test_no_reasoning_tag_with_thinking_off(tagged, flags):
+    """This model always likes "</think>" best and its drafter proposes it. With thinking off the answer is the walk the
+    model likes next best, to its own end; with thinking on the tag is chosen as before and ends the thinking."""
+    draft = [] if flags is None else ["--draft", tagged / "drafter", *DRAFT, *flags]
+    endless = blocks(0)
+    ends = [(key, END if key == "K" else value) for key, value in blocks(2)]
+    with serve(tagged, *FLAGS[:4], "--max-context", 4096, "--prefix-kv-mb", 0, *draft) as client:
+        for choice, tools in itertools.product(CHOICES, ({}, TOOLS)):
+            assert ask_tagged(client, endless, 60, **OFF, **choice, **tools) == ("", walk(endless, 60), "length"), choice
+            assert ask_tagged(client, ends, 60, **OFF, **choice, **tools) == ("", walk(ends, 60), "stop"), choice
+        if flags is not None:
+            stats = client.request("/spec_stats")[1]
+            assert stats["drafted"] > stats["accepted"] > 0, stats
+        thought, answer, _ = ask_tagged(client, endless, 60, temperature=0)
+        assert thought == "" and not set(answer) & set(SYMBOLS)
+        assert not set(complete(client, prompt(endless, LENGTH, 0), 20)[0]) & set(SYMBOLS)  # raw text is not a chat
+
+
+@pytest.mark.parametrize("below, tokens", [(0, 200), (20, 2000)], ids=["drafting", "riding"])
+def test_no_reasoning_tag_in_a_batch(tagged, below, tokens):
+    """Requests with thinking on and off decoded together: each answers as it does alone. Riding: the walks that the
+    drafter never guesses step inside the draft batch of one that it does."""
+    flags = ["--sessions", 4, "--batch", 4, "--max-context", 4096, "--prefix-kv-mb", 0, "--draft", tagged / "drafter",
+             "--draft-head", "full", "--draft-off-below", below]
+    walks = [(blocks(0), OFF), (blocks(0), {}), (cycle(7), OFF), (cycle(8), {**OFF, **TOOLS})]
+    with serve(tagged, *flags) as client:
+        def ask(case):
+            return ask_tagged(client, case[0], tokens, temperature=0, **case[1])
+
+        alone = [ask(case) for case in walks]
+        for (records, fields), (thought, answer, _) in zip(walks, alone):
+            assert thought == "" and (answer == walk(records, tokens)) == bool(fields)
+        with ThreadPoolExecutor(4) as pool:
+            assert list(pool.map(ask, walks)) == alone
+        assert batched(client) > 0
+        assert not below or client.request("/spec_stats")[1]["ride_steps"] > 0
+
+
 TWINS = "qrstuvwxyz{|}~[]"  # each after its symbol in the vocabulary, none in a prompt's filler
 # The peer's walk is the drafter's first guess but for one step in 15, so it always drafts. The riders' walk never is a
 # guess, so after 16 steps of one token each they take plain steps, a probe between every 16.
