@@ -116,6 +116,8 @@ void chain(const std::filesystem::path& dir) {
   check(s.a.model.row_bytes() == kS * kD * 2 && s.a.model.has_embed() && !s.a.model.has_head() && !s.b.model.has_embed() &&
             !s.b.model.has_head() && s.c.model.has_head() && s.a.model.max_rows() == 512 && s.a.model.max_context() == 65536,
         "what each stage says it is");
+  check(s.a.model.vocab() == kVocabulary && s.b.model.vocab() == kVocabulary && s.c.model.vocab() == kVocabulary,
+        "every stage knows the model's vocabulary, the middle one too");
   s.open(7);
   check(same(s.run(7, tokens, chunks), want), "three stages give the picks and logits of the 48 layers in one piece");
   check(s.a.model.position(7) == 45 && s.c.model.position(7) == 45, "the position after 45 tokens");
@@ -124,6 +126,16 @@ void chain(const std::filesystem::path& dir) {
   s.open(8);
   check(same(s.run(8, tokens, chunks), want), "the next session starts from nothing: the same picks");
   s.close(8);
+  // Each row of one run has its pick, in order.
+  s.open(11);
+  s.run(11, tokens, {17, 9});
+  const auto rows = s.c.model.picks(9);
+  s.close(11), s.open(12);
+  const auto single = s.run(12, tokens, {17, 1, 1, 1, 1, 1, 1, 1, 1, 1});
+  s.close(12);
+  bool each = rows.size() == 9;
+  for (size_t i = 0; each && i < 9; ++i) each = rows[i].token == single[i + 1].token;
+  check(each && rows[0].digest != rows[8].digest && rows[8].digest == want[1].digest, "nine rows of one run have the picks of nine runs of one");
   // What the state and the last two tokens are worth: without them the later chunks differ.
   s.open(9);
   s.run(9, tokens, {17});
@@ -150,6 +162,10 @@ void refusals(const std::filesystem::path& dir) {
   check(refused<std::logic_error>([&] { m.run_rows(1, five.data(), 1); }, "takes tokens"), "rows at stage 0");
   check(refused<std::logic_error>([&] { m.pick(); }, "the head"), "a pick without the head");
   check(refused<std::runtime_error>([&] { m.open(2); }, "session 1 is open"), "a second session");
+  uint32_t drafted = 0;
+  check(m.max_draft() == 0 && s.b.model.max_draft() == 0 && s.c.model.max_draft() == 0, "no stage drafts");
+  check(refused<std::logic_error>([&] { m.rewind(1, 3); }, "verifies no drafts"), "a step back");
+  check(refused<std::logic_error>([&] { s.c.model.draft(1, 1, tokens.data(), 1, &drafted); }, "no draft model"), "a draft");
   m.close(2);
   check(m.knows(1) && m.position(1) == 5 && s.a.counts.runs == runs && s.a.counts.starts == 1 && rows_of(m, 5) == five,
         "and none of them moved the session or ran a layer");
@@ -158,6 +174,10 @@ void refusals(const std::filesystem::path& dir) {
   m.close(1), m.open(3);
   m.run_tokens(3, tokens.data(), 5), m.run_tokens(3, tokens.data() + 5, 4);
   check(rows_of(m, 4) == after, "the run after the refusals is that of a session without them");
+  auto& last = s.c.model;
+  last.open(1), last.run_rows(1, five.data(), 5);
+  check(refused<std::logic_error>([&] { last.picks(6); }, "the last run left 5") && refused<std::logic_error>([&] { last.picks(0); }, "picks of 0"),
+        "picks of more rows than ran, and of none");
   check(refused<std::logic_error>([&] { s.b.model.run_tokens(1, tokens.data(), 1); }, "only stage 0"), "tokens at stage 1");
 
   // A run that breaks off leaves half of the layers behind: the session only closes, and the next one is whole.
@@ -226,7 +246,7 @@ void limits(const std::filesystem::path& dir) {
 
 void configs(const std::filesystem::path& dir) {
   const auto c = mac::read_model_config(dir);
-  check(c.eos == kEos && c.indexer_groups == 8, "the config's end of text and groups");
+  check(c.eos == kEos && c.vocabulary == kVocabulary && c.indexer_groups == 8, "the config's end of text, vocabulary and groups");
   const fixture::Dir d;
   const auto with = [&](const char* key, const nlohmann::json& v) {
     auto j = config();
@@ -240,6 +260,15 @@ void configs(const std::filesystem::path& dir) {
   check(refused<std::runtime_error>(with("indexer_compress_ratio", 8), "groups of 8"), "another group size");
   check(refused<std::runtime_error>(with("indexer_budget", 30), "30 tokens"), "a budget that is no whole groups");
   check(refused<std::runtime_error>(with("eos_token_id", nullptr), "eos_token_id"), "no end of text");
+  check(refused<std::runtime_error>(with("vocab_size", nullptr), "vocab_size"), "no vocabulary");
+  check(refused<std::runtime_error>(with("vocab_size", 0), "a vocabulary of 0"), "an empty vocabulary");
+  auto other = c;
+  other.vocabulary = kVocabulary + 1;
+  for (const int s : {0, 2}) {
+    CpuStage stage(dir, s);
+    check(refused<std::runtime_error>([&] { mac::MacStageModel(stage.stage, std::make_unique<CpuLayers>(dir, stage.stage, c), other); }, "has 96 rows"),
+          "a vocabulary that is not that of stage " + std::to_string(s) + "'s matrix");
+  }
 }
 
 // `ragon-mac-stage --run`: two sessions of a stage through its command, with the chain's switch on and off.

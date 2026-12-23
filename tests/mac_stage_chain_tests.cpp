@@ -89,6 +89,21 @@ int main(int argc, char** argv) {
       for (size_t i = 0; same && i < want.size(); ++i) same = got.picks[i].digest == want[i].digest;
       check(same, what + (got.why.empty() ? "" : ": " + got.why));
     }
+    // The chain runs without drafts. An OPEN that asks for them is refused by the middle stage, with the code for it and
+    // not as a broken prompt: neither receiving stage starts a session, and the next conversation is whole.
+    GenerateConfig drafts = g;
+    drafts.draft = 3;
+    const Answer none = driver.generate(prompt, drafts);
+    check(none.end == Answer::End::kFailed && none.code == Code::kUnsupported && none.tokens.empty() &&
+              none.why.find("stage 1: open: 3 drafts a step, above the 0") != std::string::npos,
+          std::string("drafts are refused: ") + code_name(none.code) + ", " + none.why);
+    check(b.counts.starts == 3 && c.counts.starts == 3, "and neither receiving stage started a session for them");
+    check(driver.generate(prompt, g).tokens == tokens, "the conversation after them is whole");
+    // Asked to, stage 0 waits for the last stage's admission before it computes a row.
+    GenerateConfig waits = g;
+    waits.confirm_admission = true;
+    const Answer admitted = driver.generate(prompt, waits);
+    check(admitted.end == Answer::End::kMaxNew && admitted.tokens == tokens, "an admission confirmed by all three stages gives the same answer " + admitted.why);
     // A stage that fails ends the conversation with its reason, and holds nothing afterwards; the next one runs.
     b.counts.fail_in = 1;
     const Answer broken = driver.generate(prompt, g);
@@ -97,7 +112,7 @@ int main(int argc, char** argv) {
     const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while ((b.counts.drops < b.counts.starts || c.counts.drops < c.counts.starts) && std::chrono::steady_clock::now() < end)
       std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    check(a.counts.starts == 5 && a.counts.drops == 5 && b.counts.starts == b.counts.drops && c.counts.starts == c.counts.drops,
+    check(a.counts.starts == 8 && a.counts.drops == 8 && b.counts.starts == 7 && b.counts.starts == b.counts.drops && c.counts.starts == c.counts.drops,
           "every stage has dropped every conversation's state");
   } catch (const std::exception& e) {
     check(false, e.what());

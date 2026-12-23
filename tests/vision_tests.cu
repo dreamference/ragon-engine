@@ -140,7 +140,7 @@ bool test_attention(int n, int heads, std::mt19937& rng) {
               "worst |e| %.3e, RMS(o) %.3f\n", n, rel_worst, std::abs(rel_at), rel_big, rel_small, abs_worst, rms);
   cudaFree(dq);
   cudaFree(dout);
-  char what[64];
+  char what[96];
   std::snprintf(what, sizeof what, "attention n=%d heads=%d (|e| / RMS, exact softmax)", n, heads);
   report(what, worst, 3e-2);  // reported; BF16 P and output put the exact-softmax error at 1-2% of the RMS
   std::snprintf(what, sizeof what, "attention n=%d heads=%d (the kernel's algorithm, error / allowed)", n, heads);

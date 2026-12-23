@@ -11,6 +11,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <vector>
 
 #include "advisor/mac_stage_load.hpp"
 #include "advisor/stage_model.hpp"
@@ -21,6 +22,7 @@ namespace ragon::advisor::mac {
 // What config.json says and no tensor does.
 struct ModelConfig {
   int64_t eos = 0;             // the end-of-text token, which cuts the n-grams
+  uint32_t vocabulary = 0;      // token ids are below it; the middle stage has neither the embedding nor the head to ask
   uint32_t indexer_groups = 0;  // groups of four tokens the sparse attention takes
 };
 // Throws std::runtime_error for a config without them, or of a model whose experts per token or group size the kernels do
@@ -47,6 +49,8 @@ class StageLayers {
 // `stage` must outlive it. One session at a time: open() throws std::runtime_error for a second. A run that asks for more
 // positions than a chunk or the session has throws std::length_error before anything is read or changed. A run that
 // throws later leaves layers that have moved on beside layers that have not, so the session then only closes.
+// It drafts none and cannot verify drafts: its layers keep one state, at the session's position. So max_draft() stays 0, by
+// which an OPEN that asks for drafts is refused before a session opens, and rewind() and draft() throw std::logic_error.
 class MacStageModel : public StageModel {
  public:
   MacStageModel(MacStage& stage, std::unique_ptr<StageLayers> layers, const ModelConfig& config);
@@ -57,7 +61,7 @@ class MacStageModel : public StageModel {
   uint32_t row_bytes() const override { return layers_->row_values() * 2; }
   uint32_t max_rows() const override { return uint32_t(stage_.load().chunk); }
   uint64_t max_context() const override { return uint64_t(stage_.load().context); }
-  uint32_t vocabulary() const { return layers_->vocabulary(); }
+  uint32_t vocab() const override { return vocabulary_; }
   bool has_embed() const override { return stage_.load().stage == 0; }
   bool has_head() const override { return stage_.load().stage == kStages - 1; }
   void open(uint32_t session) override;
@@ -68,7 +72,9 @@ class MacStageModel : public StageModel {
   void run_rows(uint32_t session, const uint8_t* rows, uint32_t n) override;
   // Throws std::domain_error for a value that is not finite in BF16: the next stage could not tell what went wrong.
   void read_rows(uint8_t* rows) override;
-  Pick pick() override;
+  std::vector<Pick> picks(uint32_t n) override;
+  void rewind(uint32_t session, uint64_t pos) override;
+  void draft(uint32_t session, uint32_t rows, const uint32_t* next, uint32_t k, uint32_t* out) override;
 
  private:
   struct Session {
@@ -84,6 +90,7 @@ class MacStageModel : public StageModel {
 
   MacStage& stage_;
   std::unique_ptr<StageLayers> layers_;
+  const uint32_t vocabulary_;
   std::optional<metal::NgramRows> ngrams_;  // of a session that has read nothing
   std::optional<Session> session_;
 };

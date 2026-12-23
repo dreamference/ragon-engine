@@ -5,8 +5,10 @@ kernels are built for this model's shapes: hidden 4096, 288 experts of width 204
 (ref_real.py's references, ragon-glm53-stage-check on a GPU) and the two-stage tools run before the real weights
 are on a box.
 
-Usage: synth_ckpt.py TEMPLATE_CONFIG OUT_DIR
+Usage: synth_ckpt.py TEMPLATE_CONFIG OUT_DIR [--mtp]
   TEMPLATE_CONFIG: the published config.json (its text_config is kept and the sizes below replace its own).
+  --mtp: also the draft layer (layer 5, as layer 45 is the real one's: DSA + MoE with BF16 experts, eh_proj, the
+  norms), in a third shard written tensor by tensor (its experts are 14.5 GB of BF16), for --draft.
 """
 from __future__ import annotations
 
@@ -125,8 +127,49 @@ def write(d, tensors, config):
     json.dump(config, open(os.path.join(d, "config.json"), "w"), indent=1)
 
 
+def write_mtp(d, c, rng):
+    """Layer N, the draft layer, as a third shard listed in the index. Its experts are drawn and written one tensor
+    at a time: holding 864 BF16 projections of 2048 x 4096 would need 14.5 GB more memory."""
+    D, E, I = c["hidden_size"], c["n_routed_experts"], c["moe_intermediate_size"]
+    N = c["num_hidden_layers"]
+    p, bf = f"{P}layers.{N}.", g53bin.bf16_bits
+    # The small tensors are layer 3's (DSA + MoE) under the draft layer's name, minus its hyper-connections and
+    # its NVFP4 experts: build() over the first 4 layers with no routed experts draws them.
+    keep = f"{P}layers.3."
+    small = {p + k[len(keep):]: v for k, v in build(dict(c, num_hidden_layers=4, n_routed_experts=0), rng).items()
+             if k.startswith(keep) and ".hc_" not in "." + k[len(keep):]}
+    small[p + "mlp.gate.weight"] = bf((rng.standard_normal((E, D)) / np.sqrt(D)).astype(np.float32))
+    small[p + "mlp.gate.e_score_correction_bias"] = (rng.standard_normal(E) * 0.01).astype(np.float32)
+    for n in ("enorm", "hnorm", "shared_head.norm"):
+        small[p + n + ".weight"] = bf(1 + (rng.standard_normal(D) * 0.1).astype(np.float32))
+    small[p + "eh_proj.weight"] = bf((rng.standard_normal((D, 2 * D)) / np.sqrt(2 * D)).astype(np.float32))
+    big = [(f"{p}mlp.experts.{e}.{n}_proj.weight", (D, I) if n == "down" else (I, D))
+           for e in range(E) for n in ("gate", "up", "down")]
+    name = "model-mtp.safetensors"
+    hdr, off = {}, 0
+    for k, v in small.items():
+        hdr[k] = dict(dtype="BF16" if v.dtype == np.uint16 else "F32", shape=list(v.shape),
+                      data_offsets=[off, off + v.nbytes])
+        off += v.nbytes
+    for k, s in big:
+        hdr[k] = dict(dtype="BF16", shape=list(s), data_offsets=[off, off + 2 * s[0] * s[1]])
+        off += 2 * s[0] * s[1]
+    h = json.dumps(hdr).encode()
+    with open(os.path.join(d, name), "wb") as f:
+        f.write(struct.pack("<Q", len(h)) + h)
+        for v in small.values():
+            np.ascontiguousarray(v).tofile(f)
+        for _, s in big:
+            bf(rng.standard_normal(s, dtype=np.float32) / np.float32(np.sqrt(s[1]))).tofile(f)
+    ix = os.path.join(d, "model.safetensors.index.json")
+    index = json.load(open(ix))
+    index["weight_map"].update({k: name for k in hdr})
+    json.dump(index, open(ix, "w"))
+
+
 def main() -> int:
-    if len(sys.argv) != 3:
+    mtp = "--mtp" in sys.argv[3:]
+    if len(sys.argv) != 3 + mtp:
         print(__doc__)
         return 2
     config = json.load(open(sys.argv[1]))
@@ -137,6 +180,8 @@ def main() -> int:
     c["mlp_layer_types"] = ["dense" if L < c["first_k_dense_replace"] else "sparse" for L in range(n)]
     c["indexer_types"] = ["full"] * n
     write(sys.argv[2], build(c, np.random.default_rng(2026121808)), config)
+    if mtp:
+        write_mtp(sys.argv[2], c, np.random.default_rng(2026122045))
     return 0
 
 
