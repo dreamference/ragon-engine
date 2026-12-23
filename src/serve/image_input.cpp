@@ -434,14 +434,16 @@ uint64_t hash_pixels(const DecodedImage& img) {
   return h;
 }
 
-PreparedImage prepare_image(const DecodedImage& img, const ProcessorConfig& cfg) {
+PreparedImage prepare_image(const DecodedImage& img, const ProcessorConfig& cfg, bool pixels) {
   PreparedImage out;
   int nh = 0, nw = 0;
   smart_resize(img.height, img.width, cfg.factor(), cfg.min_pixels, cfg.max_pixels, nh, nw);
-  const std::vector<uint8_t> chw = resize_bicubic_aa(img.rgb.data(), img.height, img.width, nh, nw);
   const int P = cfg.patch, M = cfg.merge, T = cfg.temporal;
   out.grid_h = nh / P;
   out.grid_w = nw / P;
+  out.hash = hash_pixels(img);
+  if (!pixels) return out;
+  const std::vector<uint8_t> chw = resize_bicubic_aa(img.rgb.data(), img.height, img.width, nh, nw);
   const int dim = 3 * T * P * P;
   out.patches.resize(size_t(out.grid_h) * out.grid_w * dim);
   // The normalised value of each uint8 level, once: (x - 127.5) / 127.5 in FP32, then BF16.
@@ -462,12 +464,11 @@ PreparedImage prepare_image(const DecodedImage& img, const ProcessorConfig& cfg)
                   dst[((c * T + t) * P + py) * P + px] = lut[chw[(size_t(c) * nh + y0 + py) * nw + x0 + px]];
         }
   });
-  out.hash = hash_pixels(img);
   return out;
 }
 
 void attach_images(std::vector<int>& prompt, int image_pad, const std::vector<std::string>& urls, ImageRegistry& registry,
-                   const ProcessorConfig& cfg, std::vector<PromptImage>& images) {
+                   const ProcessorConfig& cfg, std::vector<PromptImage>& images, bool pixels) {
   int pads = 0;
   for (int t : prompt) pads += t == image_pad;
   if (pads != static_cast<int>(urls.size()))
@@ -478,7 +479,7 @@ void attach_images(std::vector<int>& prompt, int image_pad, const std::vector<st
   std::vector<int> ids;
   for (const std::string& url : urls) {
     const DecodedImage img = decode_image(image_bytes_from_url(url));
-    PreparedImage prep = prepare_image(img, cfg);
+    PreparedImage prep = prepare_image(img, cfg, pixels);
     const int id = registry.id_for(prep.hash);
     ids.push_back(id);
     bool known = false;
@@ -488,7 +489,7 @@ void attach_images(std::vector<int>& prompt, int image_pad, const std::vector<st
       pi.token = id;
       pi.grid_h = prep.grid_h;
       pi.grid_w = prep.grid_w;
-      pi.patches = std::make_shared<const std::vector<uint16_t>>(std::move(prep.patches));
+      if (pixels) pi.patches = std::make_shared<const std::vector<uint16_t>>(std::move(prep.patches));
       images.push_back(std::move(pi));
     }
   }

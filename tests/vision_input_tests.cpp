@@ -368,6 +368,9 @@ void test_patches() {
     for (int x = 0; x < 320; ++x)
       for (int c = 0; c < 3; ++c) img.rgb[(size_t(y) * 320 + x) * 3 + c] = uint8_t((y * 3 + x * 5 + c * 11) & 0xff);
   PreparedImage p = prepare_image(img);
+  const PreparedImage bare = prepare_image(img, {}, false);  // for a count: the grid and hash alone, no patch tensor built
+  expect(bare.patches.empty() && !p.patches.empty() && bare.grid_h == p.grid_h && bare.grid_w == p.grid_w && bare.hash == p.hash,
+         "an image prepared for a count has no patches");
   expect(p.grid_h == 16 && p.grid_w == 20 && p.tokens() == 80, "grid of a 256 x 320 image");
   auto norm = [](int v) { return (float(v) - 127.5f) / 127.5f; };
   // Patch k: window (k / 4) in the 8 x 10 merged grid, then (mh, mw) inside it.
@@ -450,6 +453,17 @@ void test_template_and_expansion() {
   expect(prompt.size() == 4 + 128 && prompt[2] == ragon::kImageTokenBase && prompt[66] == 3 &&
              prompt[67] == ragon::kImageTokenBase,
          "each placeholder expanded into the image's tokens");
+  // To count a prompt: the same ids, whichever comes first, and no pixels kept.
+  std::vector<int> counted = {1, 2, PAD, 3, PAD, 4}, fresh = counted, again = {PAD};
+  std::vector<ragon::PromptImage> bare, bare_fresh, after;
+  ImageRegistry other;
+  attach_images(counted, PAD, {png, png}, reg, ProcessorConfig{}, bare, false);
+  attach_images(fresh, PAD, {png, png}, other, ProcessorConfig{}, bare_fresh, false);
+  attach_images(again, PAD, {png}, other, ProcessorConfig{}, after);
+  expect(counted == prompt && fresh == prompt, "a counted prompt has the ids of a generated one");
+  expect(bare.size() == 1 && bare[0].tokens() == 64 && !bare[0].patches, "a counted image keeps no patches");
+  expect(after.size() == 1 && again[0] == prompt[2] && after[0].patches && *after[0].patches == *images[0].patches,
+         "an image counted first is prepared in full for generation");
   std::string code;
   try {
     std::vector<int> p2 = {PAD};

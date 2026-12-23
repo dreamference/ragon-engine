@@ -15,6 +15,14 @@ struct GemvArgs {
   uint32_t npart;
 };
 
+struct NormArgs {
+  uint32_t n, rpt, ldt, ldh, ldo_t, ldo_h;
+  float eps;
+  uint32_t mode;
+  float scale;
+  uint32_t half_out, tvalid;
+};
+
 struct GdnArgs {
   uint32_t T, Hk, Hv, Dk, Dv, ldc, keep;
 };

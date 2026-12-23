@@ -51,7 +51,7 @@ inline std::vector<T> model() {
     out.push_back({e + ".input_scale", "F32", {}, f32(3.5e-3f)});
   }
   out.push_back({kFp8 + ".weight", "F8_E4M3", {2, 32}, std::string(64, 'w')});
-  out.push_back({kFp8 + ".weight_scale", "U8", {2, 1}, "\x70\xFE"});
+  out.push_back({kFp8 + ".weight_scale", "U8", {2, 1}, "\x2F\xA7"});
   out.push_back({kTable + "weight_scale_2", "F32", {1}, f32(0.25f)});
   for (int s = 0; s < ragon::metal::TableWindows::kShards; ++s) {
     std::string w, c;
