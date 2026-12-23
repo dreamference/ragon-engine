@@ -28,15 +28,26 @@ void expect(bool ok, const std::string& what) {
   if (!ok) ++failures;
 }
 
-// A meminfo-shaped file with MemAvailable `mb` MiB, replaced in one rename so a reader never sees half of it.
-void write_meminfo(const std::string& path, long mb) {
+// A meminfo-shaped file with MemAvailable `mb` MiB and `file_mb` MiB of file cache, a quarter of it active, replaced in
+// one rename so a reader never sees half of it.
+void write_meminfo(const std::string& path, long mb, long file_mb = 16384) {
   const std::string tmp = path + ".tmp";
   {
     std::ofstream f(tmp);
     f << "MemTotal:       127535484 kB\nMemFree:          1234567 kB\nMemAvailable:   " << mb * 1024
-      << " kB\nBuffers:            4096 kB\n";
+      << " kB\nBuffers:            4096 kB\nActive(anon):     999999 kB\nActive(file):   " << file_mb / 4 * 1024
+      << " kB\nInactive(file): " << (file_mb - file_mb / 4) * 1024 << " kB\n";
   }
   std::filesystem::rename(tmp, path);
+}
+
+// The zones of a DGX Spark whose low watermarks are `mb` MiB together, in 4 KiB pages: one large and one small zone,
+// each with the lines around "low" that a reader must not take for it.
+void write_zoneinfo(const std::string& path, long mb, long boost_mb = 0) {
+  std::ofstream f(path);
+  for (long pages : {4L, mb * 256 - 4})
+    f << "Node 0, zone   Normal\n  pages free     9999999\n        boost    " << boost_mb * 128
+      << "\n        min      260608\n        low      " << pages + boost_mb * 128 << "\n        high     1529600\n        promo    2164096\n      nr_free_pages 9999999\n";
 }
 
 std::string temp_path(const char* name) {
@@ -58,6 +69,38 @@ void test_refuse_load() {
          "a missing meminfo reads as unreadable");
 }
 
+// A stage of the pair on box 1: it plans 98,529 MiB, so it needs 108,769 available once the file cache is full. With
+// the cache empty MemAvailable shows up to 3,515 MiB more (the low watermarks), and the load's own reading takes that.
+void test_cold_cache() {
+  const std::string mem = temp_path("cold"), zones = temp_path("zones");
+  write_zoneinfo(zones, 3515);
+  const size_t plan = size_t(98529) << 20;
+  const auto refusal = [&](long avail, long file) {
+    write_meminfo(mem, avail, file);
+    return linux_stage_memory(mem, zones).refuse_stage_load(plan);
+  };
+  expect(refusal(108769, 16384).empty(), "a full cache: the plan and the reserve are enough");
+  expect(refusal(108769, 7032).empty(), "a cache of twice the low watermarks is full");
+  expect(refusal(108768, 16384).find("short by 1 MiB") != std::string::npos, "a full cache, 1 MiB less: refused");
+  const std::string why = refusal(108769 + 3514, 0);
+  expect(why.find("short by 1 MiB") != std::string::npos && why.find("3515 MiB of it only until") != std::string::npos,
+         "an empty cache: refused where filling it would leave less than the reserve: " + why);
+  expect(refusal(108769 + 3515, 0).empty(), "an empty cache and 3,515 MiB more: starts");
+  expect(refusal(108769 + 2515, 2000).empty() && !refusal(108769 + 2514, 2000).empty(),
+         "2,000 MiB in the cache: half of them are taken off already");
+  write_zoneinfo(zones, 3515, 7000);
+  expect(refusal(108769 + 3515, 0).empty(), "a watermark raised for a moment is not counted");
+  // The watchdog's reading is MemAvailable itself.
+  write_meminfo(mem, 9000, 0);
+  expect(linux_stage_memory(mem, zones).available_mb() == 9000, "the watchdog reads MemAvailable as it is");
+  std::filesystem::remove(zones);
+  expect(refusal(200000, 0).find("cannot read the file cache") != std::string::npos, "no zoneinfo: refused");
+  std::filesystem::remove(mem);
+#ifdef __linux__
+  expect(ragon::cold_cache_mb() >= 0, "this box's own file cache and watermarks are readable");
+#endif
+}
+
 constexpr uint64_t gib = uint64_t{1} << 30;
 
 // A Mac with `available` bytes to hand out, half of them free and half file-backed, and the rest anonymous.
@@ -74,8 +117,9 @@ struct MacSample {
 };
 
 void test_darwin_switch() {
-  const auto path = temp_path("switch");
+  const auto path = temp_path("switch"), zones = temp_path("switch-zones");
   write_meminfo(path, 64 * 1024);
+  write_zoneinfo(zones, 3515);
   int reads = 0;
   auto sample = [&] {
     ++reads;
@@ -83,10 +127,11 @@ void test_darwin_switch() {
   };
   // A 52 GiB hold leaves 12 GiB on a 64 GiB host: allowed by the pair, refused by the Mac chain.
   for (const char* value : {static_cast<const char*>(nullptr), "0", "true"}) {
-    const auto policy = darwin_stage_memory(value, sample, path);
+    const auto policy = darwin_stage_memory(value, sample, path, zones);
     expect(policy.refuse_stage_load(52 * gib).empty(), "switch off admits a valid pair plan above 48 GiB");
   }
   std::filesystem::remove(path);
+  std::filesystem::remove(zones);
   expect(reads == 0, "switch off never queries Darwin");
   auto policy = darwin_stage_memory("1", sample);
   expect(policy.mac_chain && policy.refuse_stage_load(48 * gib).empty() && reads == 1,
@@ -330,6 +375,7 @@ void test_watchdog_exits() {
 
 int main() {
   test_refuse_load();
+  test_cold_cache();
   test_darwin_switch();
   test_darwin_load();
   test_mac_counters();

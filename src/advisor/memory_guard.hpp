@@ -1,9 +1,9 @@
 // A GLM-5.3 stage process keeps clear of its box's OOM killer. The run boxes' earlyoom sends SIGTERM at MemAvailable
 // <= 5 % (6.1 GiB) with swap ignored and picks the largest OTHER process first: a stage that runs the box down takes the
 // desktop and the node's services with it before itself. Rule: a stage refuses to load unless MemAvailable minus the
-// bytes it plans to hold is at least kStartReserveMb, and once loading starts it exits with kLowMemoryExit as soon as
-// MemAvailable falls below kFloorMb (8 GiB: 1.9 GiB above earlyoom's line, read every 100 ms), so the stage is the
-// process that goes. Host-only.
+// bytes it plans to hold and what the file cache its load fills takes off MemAvailable (cold_cache_mb) is at least
+// kStartReserveMb, and once loading starts it exits with kLowMemoryExit as soon as MemAvailable falls below kFloorMb
+// (8 GiB: 1.9 GiB above earlyoom's line, read every 100 ms), so the stage is the process that goes. Host-only.
 #pragma once
 
 #include <algorithm>
@@ -33,19 +33,24 @@ inline constexpr long kStartReserveMb = 10240;
 inline constexpr long kFloorMb = 8192;
 inline constexpr int kLowMemoryExit = 75;  // EX_TEMPFAIL: run again once the box has the memory
 inline constexpr const char* kMeminfo = "/proc/meminfo";
+inline constexpr const char* kZoneinfo = "/proc/zoneinfo";
 
-// Why a stage that plans to hold `planned` bytes must not load with `avail_mb` available; empty when it may. An
-// unreadable sample (-1) refuses too.
-inline std::string refuse_load(long avail_mb, size_t planned, long reserve_mb = kStartReserveMb) {
+// Why a stage that plans to hold `planned` bytes must not load with `avail_mb` available, of which filling the file
+// cache takes `cold_mb`; empty when it may. An unreadable sample (-1) refuses too.
+inline std::string refuse_load(long avail_mb, size_t planned, long reserve_mb = kStartReserveMb, long cold_mb = 0) {
   // Whole MiB rounded up without adding to `planned`: planned + 1 MiB - 1 wraps to 0 in size_t's last MiB.
   const int64_t need_mb = int64_t(planned >> 20) + ((planned & ((size_t(1) << 20) - 1)) != 0);
-  if (avail_mb >= 0 && int64_t(avail_mb) - need_mb >= reserve_mb) return "";
+  if (avail_mb >= 0 && cold_mb >= 0 && int64_t(avail_mb) - cold_mb - need_mb >= reserve_mb) return "";
   std::ostringstream o;
   if (avail_mb < 0) {
     o << "cannot read MemAvailable; the stage does not load without it";
+  } else if (cold_mb < 0) {
+    o << "cannot read the file cache and the kernel's low watermark; the stage does not load without them";
   } else {
     o << "the stage plans " << need_mb << " MiB and must leave " << reserve_mb << " MiB available, but only "
-      << avail_mb << " MiB is available: short by " << (need_mb + reserve_mb - avail_mb)
+      << avail_mb << " MiB is available";
+    if (cold_mb > 0) o << ", " << cold_mb << " MiB of it only until the load has filled the file cache";
+    o << ": short by " << (need_mb + reserve_mb + cold_mb - avail_mb)
       << " MiB. Stop the model server or what else holds the memory, or move the cut.";
   }
   return o.str();
@@ -68,10 +73,11 @@ struct StageMemory {
   bool dedicated = false;
   long dedicated_total_mb = -1;
   long process_commit_mb = -1;
+  long cold_mb = 0;  // the part of host_mb that filling the file cache takes (cold_cache_mb), read at a start
 
   // Why a stage that plans `planned` bytes must not load on this box; empty when it may.
   std::string refusal(size_t planned) const {
-    if (!dedicated) return refuse_load(host_mb, planned);
+    if (!dedicated) return refuse_load(host_mb, planned, kStartReserveMb, cold_mb);
     if (dedicated_total_mb < 0 || dedicated_mb < 0)
       return "cannot read the GPU's dedicated memory and its use; the stage does not load without them";
     if (host_mb < 0) return "cannot read available host memory; the stage does not load without it";
@@ -157,15 +163,20 @@ struct StageMemoryPolicy {
   }
 };
 
-inline StageMemoryPolicy linux_stage_memory(std::string path = kMeminfo) {
-  return {false, [path = std::move(path)] { return StageMemory{mem_available_mb(path)}; }};
+inline StageMemoryPolicy linux_stage_memory(std::string path = kMeminfo, std::string zoneinfo = kZoneinfo) {
+  return {false, [path = std::move(path), zoneinfo = std::move(zoneinfo)] {
+            StageMemory m{mem_available_mb(path)};
+            m.cold_mb = cold_cache_mb(path, zoneinfo, page_bytes());
+            return m;
+          }};
 }
 
 inline StageMemoryPolicy darwin_stage_memory(const char* advisor_mac_chain, StageMemoryPolicy::Reader available,
-                                           std::string pair_meminfo = kMeminfo) {
+                                           std::string pair_meminfo = kMeminfo,
+                                           std::string pair_zoneinfo = kZoneinfo) {
   if (advisor_mac_chain && std::string(advisor_mac_chain) == "1")
     return {true, [available = std::move(available)] { return StageMemory{available()}; }};
-  return linux_stage_memory(std::move(pair_meminfo));
+  return linux_stage_memory(std::move(pair_meminfo), std::move(pair_zoneinfo));
 }
 
 inline StageMemoryPolicy stage_memory_policy() {

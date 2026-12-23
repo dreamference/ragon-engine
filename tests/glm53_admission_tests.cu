@@ -402,6 +402,36 @@ void starts(const std::string& config_dir) {
   }
 }
 
+long meminfo_kb(const std::string& name) {
+  std::ifstream f("/proc/meminfo");
+  std::string key, rest;
+  for (long kb; f >> key >> kb; std::getline(f, rest))
+    if (key == name + ":") return kb;
+  return -1;
+}
+
+// What the driver keeps of its own for a block is what a start plans for it, on a GPU whose memory is the host's:
+// VmallocUsed before and after 4 GiB. The least of three, because other processes share the counter.
+void runtime_term() {
+  size_t free = 0, total = 0;
+  if (gpu::own_memory(&free, &total) == gpu::kSuccess && total) return;
+  const size_t block = size_t(4) << 30, none = advisor::Glm53StageModel::runtime_bytes(0);
+  const long planned = long((advisor::Glm53StageModel::runtime_bytes(block) - none) >> 20);
+  void* first = nullptr;  // the context's own allocations come with it
+  check(gpu::device_alloc(&first, 4096) == gpu::kSuccess, "a first allocation");
+  long least = 1 << 20;
+  for (int i = 0; i < 3; ++i) {
+    const long before = meminfo_kb("VmallocUsed");
+    void* p = nullptr;
+    check(gpu::device_alloc(&p, block) == gpu::kSuccess, "a block of 4 GiB");
+    least = std::min(least, (meminfo_kb("VmallocUsed") - before) / 1024);
+    gpu::device_free(p);
+  }
+  gpu::device_free(first);
+  check(least <= planned && least >= planned / 4, "the driver keeps " + std::to_string(least) +
+                                                      " MiB for a block of 4 GiB, planned " + std::to_string(planned));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -414,6 +444,7 @@ int main(int argc, char** argv) {
     if (plan_only) {
       starts(config_dir);
     } else {
+      runtime_term();
       draft_only_scratch(c);
       for (const bool reuse : {false, true}) failed_open(c, reuse);
       leaves_working_directory(c, config_dir);
