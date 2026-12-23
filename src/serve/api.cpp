@@ -7,6 +7,7 @@
 #include <optional>
 #include <random>
 #include <stdexcept>
+#include <utility>
 
 #include "core/lora.hpp"
 #include "tokenizer/chat_template.hpp"
@@ -18,6 +19,20 @@ const std::string kThinkEnd = "</think>";
 const std::string kCallOpen = "<tool_call>";
 const std::string kCallClose = "</tool_call>";
 const std::string kFunctionOpen = "<function=";
+const std::string kCallMark = "<tool_call";  // kCallOpen before its end
+// Where `text` goes on after the whitespace it starts with: Unicode's White_Space, in UTF-8.
+size_t blank_end(std::string_view text) {
+  static constexpr std::string_view kBlanks[] = {
+    " ", "\t", "\n", "\v", "\f", "\r", "\xc2\x85", "\xc2\xa0", "\xe1\x9a\x80", "\xe2\x80\x80", "\xe2\x80\x81",
+    "\xe2\x80\x82", "\xe2\x80\x83", "\xe2\x80\x84", "\xe2\x80\x85", "\xe2\x80\x86", "\xe2\x80\x87", "\xe2\x80\x88",
+    "\xe2\x80\x89", "\xe2\x80\x8a", "\xe2\x80\xa8", "\xe2\x80\xa9", "\xe2\x80\xaf", "\xe2\x81\x9f", "\xe3\x80\x80",
+  };
+  for (size_t at = 0;;) {
+    const auto* blank = std::ranges::find_if(kBlanks, [&](std::string_view b) { return text.substr(at).starts_with(b); });
+    if (blank == std::end(kBlanks)) return at;
+    at += blank->size();
+  }
+}
 const std::string kParameterOpen = "<parameter=";
 const std::string kParameterClose = "</parameter>";
 const std::string kFunctionClose = "</function>";
@@ -385,6 +400,7 @@ Request parse_request(const json& sent, bool chat, bool vision, const char* unsu
       throw std::invalid_argument("continue_final_message cannot be combined with response_format");
     r.prompt_text = render_chat(production_messages(body["messages"], opts.continue_final_message), r.tools, opts);
     r.reasoning = !opts.continue_final_message && (!opts.enable_thinking.has_value() || *opts.enable_thinking);
+    r.thinking_off = !opts.continue_final_message && !r.reasoning;
   } else {
     if (!body.contains("prompt")) throw std::invalid_argument("prompt is required");
     const json& p = body["prompt"];
@@ -527,6 +543,35 @@ std::vector<TokenLogprob> top_logprobs(std::span<const float> logits, int chosen
   for (const int i : top)
     if (i != chosen) out.push_back({i, lp(i)});
   return out;
+}
+
+std::vector<AnswerToken> StrayThinkEnd::push(AnswerToken token, int room) {
+  const bool tag = token.id >= 0 && token.id == think_end_ && visible_ && line_.empty();
+  if (held_.empty() && !tag) {
+    read(token.text);
+    return {std::move(token)};
+  }
+  if (!held_.empty()) after_ += token.text;
+  held_.push_back(std::move(token));
+  after_.erase(0, blank_end(after_));
+  const std::string_view after = after_;
+  // after_ keeps the call, so every later tag comes back at once too.
+  if (after.starts_with(kCallMark) || after.starts_with(kFunctionOpen)) return std::exchange(held_, {});
+  ended_ = held() >= room || (after.empty() && held() >= kMaxHeld) ||
+           !(kCallMark.starts_with(after) || kFunctionOpen.starts_with(after));
+  return {};
+}
+
+void StrayThinkEnd::read(const std::string& text) {
+  if (text.empty()) line_ += '?';  // the decoder holds the first bytes of a character: the line has begun
+  if (!visible_) visible_ = text != kThinkEnd && blank_end(text) < text.size();
+  for (const char c : text) {
+    line_ += c;
+    if (c == '\n') line_.clear();
+    if (c == '`' || line_.ends_with("~~~") || line_.ends_with(kCallMark) || line_.ends_with(kFunctionOpen) ||
+        ((c == '\t' || line_.size() == 4) && line_.find_first_not_of(" \t") == std::string::npos))
+      think_end_ = -1;
+  }
 }
 
 OutputParser::Delta OutputParser::push(const std::string& text) {
