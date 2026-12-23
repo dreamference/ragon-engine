@@ -13,7 +13,7 @@ python3 tests/glm53/packed_reference.py "$BACK_HALF" "$REFERENCE/back" --stage 1
   --manifest-sha256 "$MANIFEST_SHA256" --tokens tokens.txt --input "$REFERENCE/front/layer_23.bf16"
 ```
 
-`tokens.txt` holds one comma-separated list of 2,052 to 4,096 token IDs. The indexer first leaves tokens out at position 2,051, so a shorter prompt checks dense attention only.
+`tokens.txt` holds one comma-separated list of 2,060 to 4,096 token IDs. The indexer first leaves a group out at token 2,052. The last eight tokens are also replayed one at a time, and these replays must leave groups out too. The box check refuses a shorter prompt before it loads the half.
 
 ## Inventory on both boxes
 
@@ -32,17 +32,17 @@ $env:PATH = "$Build;$env:VCPKG_ROOT\installed\x64-windows\bin;$env:HIP_PATH\bin;
 foreach ($Exe in @('ragon-advisor-packed','ragon-packed-gpu-tests','ragon-packed-half-gpu-tests')) {
     if (-not (Test-Path (Join-Path $Build "$Exe.exe"))) { throw "Missing HIP target $Exe" }
 }
-foreach ($Test in @('advisor_packed_ops','advisor_packed_gpu','advisor_packed_load','ragon-packed-half-tests','ragon-packed-half-gpu-tests','advisor_pair_switch')) {
-    & ctest --test-dir $Build --no-tests=error --output-on-failure -R "^$Test$"
-    if ($LASTEXITCODE) { throw "Missing or failing fixture $Test" }
-}
+& ./scripts/advisor_packed_fixtures.ps1 -Build $Build
+if ($LASTEXITCODE) { throw 'Missing or failing fixture' }
 if ((Get-FileHash (Join-Path $Half 'manifest.json') -Algorithm SHA256).Hash.ToLowerInvariant() -ne $Pin) { throw 'Unexpected pack' }
 & ./scripts/advisor_packed_half.ps1 -Stage $Stage -Build $Build -Pin $Pin -Work $Evidence -Inventory |
     Set-Content (Join-Path $Evidence "inventory-$Stage.json")
 if ($LASTEXITCODE) { throw "Stage $Stage inventory refused" }
 ```
 
-Read both receipts before loading either half. Each must report at least 98,304 MiB dedicated. Compare the two different `machine` digests. The inventory hashes the Windows installation identity locally and refuses an unreadable identity. Inventory records memory and the supplied manifest digest; keep the separate file hash check above. The engine charges the larger of measured adapter occupancy and 256 MiB, preserves 12 GiB dedicated, a further 64 MiB driver margin, and 10 GiB each of available host memory and commit. Record the OS-visible RAM and page-file configuration alongside the receipts. Required available system and process commit is the reported planned peak rounded up to MiB plus 10,240 MiB. The host must also accommodate the four pinned windows. Record the page file on **each** box.
+The fixture script needs Python 3.11+ with NumPy. It also runs the two long fixtures, the only ones that leave groups out and replay that. Plain `ctest` reports a long fixture without NumPy as skipped, and a skip is not a pass here.
+
+Read both receipts before loading either half. Each must report at least 98,304 MiB dedicated. Compare the two different `machine` digests. The inventory hashes the Windows installation identity locally and refuses an unreadable identity. Inventory records memory and the supplied manifest digest; keep the separate file hash check above. The engine charges the larger of measured adapter occupancy and 256 MiB, preserves 12 GiB dedicated, a further 64 MiB driver margin, and 10 GiB each of available host memory and commit. Record the OS-visible RAM and page-file configuration alongside the receipts. Required available system and process commit is the reported planned peak rounded up to MiB plus 10,240 MiB. The host must also hold the four pinned windows and the check's own rows, about 0.6 GiB for a front half and 2,100 tokens. The check counts those rows before it allocates anything. Record the page file on **each** box.
 
 ```powershell
 Get-CimInstance Win32_OperatingSystem | Select-Object TotalVisibleMemorySize,FreePhysicalMemory |
@@ -62,7 +62,9 @@ $ReferencePin = Read-Host 'Reference SHA-256 from the CPU run'
     -Reference $Reference -ReferencePin $ReferencePin -Minutes 45
 ```
 
-Exit code 0 means every check passed and 1 means a miss. 75 means the time limit ended the run between two layers. The same command with a fresh receipt then continues at the next layer. `half.log` keeps every line of all runs.
+Exit code 0 means every check passed and 1 means a miss. 75 means the time limit ended the run between two layers. The same command with a fresh receipt then continues at the next layer. `half.log` keeps every line of all runs. A run that could not write all of it exits 1. `-Minutes` takes 1 to 45, so that a load, the layers and one layer of overrun fit in a 60-minute hold of the box.
+
+`$Evidence\journal` records the finished layers of one check: this executable, stage, pack and reference. A layer counts only after its block passed the memory check. Another build, pack or reference needs a new evidence directory. So does a run that failed its memory check. The check refuses a file it did not write and never removes one.
 
 The load record gives the planned terms, maximum sampled adapter-wide dedicated usage and minimum sampled host, system and process commit headroom. The forced-spill trace on a 65,360 MiB dedicated carve-out recorded 21,461 to 30,389 MiB in the engine process's PDH shared counter. The DXGI LOCAL budget there was 113,383 MiB. The expectation that DXGI NON_LOCAL stays zero on this adapter is an inference. No NON_LOCAL measurement or packed-window pinning measurement is available.
 
@@ -70,9 +72,13 @@ On the first authorized Windows run, retain the `shared_bytes_before_pin` readin
 
 The first run also checks two packed impulse inputs through one projection. Then each layer runs twice, in chunks of 32 tokens, with one full 65,536-token session resident:
 
-- `forced`: on the reference's own input rows. The chosen experts and sparse groups must be the reference's. A choice may differ only where the reference's own margin is below 1e-4, and for at most 1 % of the tokens. `with_clear_margin` counts the differing choices that this margin does not excuse.
+- `forced`: on the reference's own input rows.
 - `free`: on the rows the previous layer left. At the last layer this is the half's boundary.
 
-In both runs the last eight tokens are repeated one at a time from the saved state and must leave the same bits as the prompt chunk. Each token of a forced layer and of the boundary must have cosine similarity at least 0.9999 and relative L2 error at most 0.015. The back half then checks the stream mean with its norm, the logits and the pick of the last eight tokens, from the reference's rows and from its own.
+Both runs check the router by itself. The check repeats the router's matrix product and the expert choice in F64 on the exact BF16 rows the router received. Every score must lie within that product's own rounding bound, and all eight experts must be equal. The only excuse is a tie at the cutoff: two scores closer together than their two bounds. `router_scores_wrong` and `router_picks_wrong` must be 0. `router_ties` counts the excused tokens.
 
-If only the boundary misses while every forced layer passes, the model may be amplifying a difference no kernel made. Repeat the reference command with `--nudge`. It records how far the reference itself moves when each input value moves by one BF16 step, and the boundary then passes only when no token is off by more than twice that.
+`picks_differ` and `groups_differ` compare the forced layer's choices with the reference's. Rounding in the mixer before the router can turn a near tie, so a different expert alone is no miss in a real run. Its effect is judged by the token bounds below. A sparse group may differ for at most 1 % of the tokens, and only where the reference's own margin is below 1e-4. `groups_with_clear_margin` counts the others and must be 0.
+
+In both runs the last eight tokens are repeated one at a time from the saved state. They must leave the same bits as the prompt chunk and choose the same experts and groups. Each token of a forced layer and of the boundary must have cosine similarity at least 0.9999 and relative L2 error at most 0.015. The back half then checks the stream mean with its norm, the logits and the pick of the last eight tokens, from the reference's rows and from its own. Both must meet the same bounds.
+
+If only the boundary misses while every forced layer passes, the model may be amplifying a difference no kernel made. Repeat the reference command with `--nudge` and without `--input`: it starts from the input the first run recorded and refuses any file changed since. It records how far the reference itself moves when each input value moves by one BF16 step. The boundary then passes only when no token is off by more than twice that. This excuses the boundary, not the head.

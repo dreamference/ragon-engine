@@ -5,8 +5,8 @@
 #     -ReferencePin <sha256> [-Minutes 45]
 #
 # -Inventory prints this box's memory receipt for the other box. Without it the script needs the other box's receipt
-# in <Work>\peer.json, not older than an hour. It exits 0 when every check passed, 1 on a miss, and 75 when -Minutes
-# ran out between two layers: the same command with a fresh receipt continues there.
+# in <Work>\peer.json, not older than an hour. It exits 0 when every check passed and half.log holds all of it, 1 on a
+# miss, and 75 when -Minutes ran out between two layers: the same command with a fresh receipt continues there.
 param(
   [Parameter(Mandatory = $true)][ValidateSet(0, 1)][int]$Stage,
   [Parameter(Mandatory = $true)][string]$Build,
@@ -16,11 +16,11 @@ param(
   [string]$Half,
   [string]$Reference,
   [string]$ReferencePin,
-  [int]$Minutes = 45
+  [ValidateRange(1, 45)][int]$Minutes = 45
 )
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
-New-Item -ItemType Directory -Force $Work | Out-Null
+$Work = (New-Item -ItemType Directory -Force $Work).FullName
 $Config = Join-Path $Work 'packed-check.toml'
 [IO.File]::WriteAllText($Config, "[features]`nadvisor_windows_pair = true`n")
 $env:PATH = "$Build;$env:VCPKG_ROOT\installed\x64-windows\bin;$env:HIP_PATH\bin;$env:PATH"
@@ -33,14 +33,25 @@ if ($Inventory) {
 if ((Get-FileHash (Join-Path $Half 'manifest.json') -Algorithm SHA256).Hash.ToLowerInvariant() -ne $Pin) {
   throw 'unexpected pack'
 }
-$Load = @('--ckpt', $Half, '--peer-preflight', (Join-Path $Work 'peer.json'))
-$Log = Join-Path $Work 'half.log'
+# A run whose log is not complete is no evidence, whatever its checks say. An unwritable log stops it before the load.
+$Log = [IO.StreamWriter]::new((Join-Path $Work 'half.log'), $true)
+$Log.AutoFlush = $true
+$Lost = ''
+function Keep([string]$Line) {
+  $Line
+  try { $Log.WriteLine($Line) } catch { $script:Lost = "$_" }
+}
+Keep "start=$([DateTime]::UtcNow.ToString('s'))Z stage=$Stage"
 # Native stderr must not end the script: the exit code alone decides.
 $ErrorActionPreference = 'Continue'
-if (-not (Test-Path (Join-Path $Work 'progress.txt'))) {
-  & python @Launch @Load --packed-check projection 2>&1 | ForEach-Object { "$_" } | Tee-Object $Log -Append
-  if ($LASTEXITCODE) { exit 1 }
+& python @Launch --ckpt $Half --peer-preflight (Join-Path $Work 'peer.json') --packed-check half `
+  --reference $Reference --reference-sha256 $ReferencePin --work $Work --minutes $Minutes 2>&1 |
+  ForEach-Object { Keep "$_" }
+$Code = $LASTEXITCODE
+Keep "exit=$Code"
+try { $Log.Dispose() } catch { $Lost = "$_" }
+if ($Lost) {
+  "half.log is not complete: $Lost"
+  exit 1
 }
-& python @Launch @Load --packed-check half --reference $Reference --reference-sha256 $ReferencePin --work $Work `
-  --minutes $Minutes 2>&1 | ForEach-Object { "$_" } | Tee-Object $Log -Append
-exit $LASTEXITCODE
+exit $Code

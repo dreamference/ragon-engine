@@ -43,7 +43,7 @@ struct Fault {
   std::string name;
   int single = 0, made = 0;
 };
-// Each run of a layer replays kReplay single tokens, the forced run first. A decode fault touches the free run only.
+// Each run of a layer replays kReplay single tokens, the forced run first. A decode fault touches only the first free run.
 struct TestLaunch {
   Fault* fault = nullptr;
   template <class Op>
@@ -51,13 +51,14 @@ struct TestLaunch {
     if constexpr (std::is_same_v<Op, Route>) before(count, op);
     CpuLaunch{}(count, op);
     if constexpr (std::is_same_v<Op, Route>)
-      if (named("expert") && count == 1 && ++fault->single > kReplay) other_expert(op);
+      if (named("expert") && count == 1 && free_replay()) other_expert(op);
     if constexpr (std::is_same_v<Op, SelectTokens>)
-      if (named("group") && count == 1 && ++fault->single > kReplay) other_group(op);
+      if (named("group") && count == 1 && free_replay()) other_group(op);
   }
 
  private:
   bool named(const char* name) const { return fault && fault->name == name; }
+  bool free_replay() const { return ++fault->single > kReplay && fault->single <= 2 * kReplay; }
   static std::vector<int> best(const Route& op, int m) {
     std::vector<int> picks(op.chosen);
     std::vector<float> weights(op.chosen);
