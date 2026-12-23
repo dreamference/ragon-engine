@@ -93,7 +93,9 @@ memory back within 1,024 MB of the floor, and frees everything when signalled or
 128 GB recipe the Mac node starts (`--max-context 262144 --sessions 4 --chunk 2048`: four sessions, fewer, said in the log and
 on `/model_info`, when macOS reports less than they need with the 24,576 MB request reserve kept free; the drafter and its sparse
 head; the Neural Engine split only in the memory the sessions leave, `neural_engine_channels` on `/model_info`), the model directories under `--models` by their `local` names (the Mac boxes keep no Hugging Face cache).
-Unified memory has no MemAvailable and no PSI; `bench/gate/hostmem.py` and ragon-serve's reader use one definition:
+Unified memory has no MemAvailable and no PSI; `bench/gate/hostmem.py` and ragon-serve's start use one
+definition; the server's request guard also subtracts the ordinary memory programs together took beyond what they held
+when it was ready:
 
 - available memory: the kernel's own figure, `kern.memorystatus_level` (the percent jetsam counts as available) of
   `hw.memsize`: 127,139 MB (97 %) on an idle 128 GiB M2 Ultra. vm_stat's free + file-backed + purgeable pages, the

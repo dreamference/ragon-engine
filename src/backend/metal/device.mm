@@ -31,8 +31,8 @@ void Queue::open() {
   if (!lib) die("kernel compile", err);
 }
 
-id<MTLComputePipelineState> Queue::pipe(const char* name, uint32_t rows, uint32_t fold) {
-  std::string key = std::string(name) + "/" + std::to_string(rows) + (fold ? "/f" + std::to_string(fold) : "");
+id<MTLComputePipelineState> Queue::pipe(const char* name, uint32_t rows, uint32_t variant) {
+  std::string key = std::string(name) + "/" + std::to_string(rows) + (variant ? "/f" + std::to_string(variant) : "");
   auto it = pipes.find(key);
   if (it != pipes.end()) return it->second;
   NSError* err = nil;
@@ -41,9 +41,10 @@ id<MTLComputePipelineState> Queue::pipe(const char* name, uint32_t rows, uint32_
   if (rows) {
     MTLFunctionConstantValues* cv = [MTLFunctionConstantValues new];
     [cv setConstantValue:&rows type:MTLDataTypeUInt atIndex:0];
-    const bool fin = fold & 1, fout = fold & 2;
+    const bool fin = variant & kFoldNormIn, fout = variant & kFoldNormOut, packed = variant & kPackedWeights;
     if (fin) [cv setConstantValue:&fin type:MTLDataTypeBool atIndex:1];
     if (fout) [cv setConstantValue:&fout type:MTLDataTypeBool atIndex:2];
+    if (packed) [cv setConstantValue:&packed type:MTLDataTypeBool atIndex:3];
     fn = [lib newFunctionWithName:n constantValues:cv error:&err];
   } else {
     fn = [lib newFunctionWithName:n];
@@ -203,6 +204,13 @@ int probe_layouts(Queue& q, bool* g8) {
     if (ok) return lay;
   }
   return -1;
+}
+
+int gpu_family(Queue& q) {
+  // families are cumulative and MTLGPUFamilyApple<n> is 1000 + n: the highest one answered is the GPU's own
+  for (int f = 20; f > 0; --f)
+    if ([q.dev supportsFamily:MTLGPUFamily(1000 + f)]) return f;
+  return 0;
 }
 
 bool probe_w128(Queue& q) {

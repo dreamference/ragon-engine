@@ -4,8 +4,10 @@ the ballast and the tests.
 Available memory is what the kernel can hand out without compressing or swapping anything:
   - Linux: MemAvailable (/proc/meminfo); pressure is /proc/pressure/memory's `full avg10`.
   - macOS: the kernel's own figure, kern.memorystatus_level (the percent of memory jetsam counts as available) of
-    hw.memsize; ragon-serve's reader (serve/host_memory.hpp) is the same. vm_stat's free + file-backed + purgeable
-    pages is sampled beside it (vm_available_mb) but not used: while memory is being taken its free pages saw-tooth by
+    hw.memsize; ragon-serve judges a start by the same (serve/host_memory.hpp). It counts other programs' ordinary
+    memory as available, so the server's request guard also subtracts what programs together
+    took since it was ready (core/mac_memory.hpp); the gate's ballast is locked, which both see. vm_stat's free +
+    file-backed + purgeable pages is sampled beside it (vm_available_mb) but not used: while memory is being taken its free pages saw-tooth by
     ~12 GB about once a second (median 18.5 GB, minimum 5.4 GB under the ballast while the level held 18-19 % =
     24 GB on a 128 GiB M2 Ultra; idle both read ~127 GB). Pressure is the kernel's pressure level
     (kern.memorystatus_vm_pressure_level: 1 normal, 2 warning, 4 critical; at 4 jetsam kills); the compressor's

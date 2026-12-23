@@ -28,6 +28,9 @@ struct View {
   }
 };
 
+// Bits of Queue::pipe's `variant`. kPackedWeights: the weights sit at a 4-byte boundary, not a 16-byte one.
+constexpr uint32_t kFoldNormIn = 1, kFoldNormOut = 2, kPackedWeights = 4;
+
 struct Queue {
   id<MTLDevice> dev = nil;
   id<MTLCommandQueue> q = nil;
@@ -44,7 +47,7 @@ struct Queue {
   // Opens the default device and compiles the kernels with safe math (no fast-math: correctness first).
   void open();
   // The pipeline of a kernel; GEMV kernels are specialized by the function constant kRows.
-  id<MTLComputePipelineState> pipe(const char* name, uint32_t rows = 0, uint32_t fold = 0);  // fold bit 1: kFoldIn, bit 2: kFoldOut
+  id<MTLComputePipelineState> pipe(const char* name, uint32_t rows = 0, uint32_t variant = 0);
   // The threadgroup size a fixed-size dispatch of kernel name gets: want when the pipeline allows it; else, when
   // shrink, the pipeline's limit rounded down to whole simdgroups (the kernel must read threads_per_threadgroup);
   // else the engine stops: a dispatch above maxTotalThreadsPerThreadgroup is invalid and computes garbage
@@ -84,12 +87,14 @@ struct Queue {
 };
 
 // Measures on this GPU the per-thread element layouts kernels.metal hard-codes (kernel layout_probe): returns the
-// attn_flash2 variant whose layout matches (0: the Apple 9/10 layout, 1: the M2 pair layout, -1: neither) and sets
+// attn_flash2 variant whose layout matches (0: the M5 layout, 1: the pair layout of M2 and M4, -1: neither) and sets
 // *g8 to whether the simdgroup 8x8 thread_elements map is the one gemv8 assumes. Layouts are implementation-defined
 // and differ between GPU generations, so the engine checks them instead of trusting the chip name.
 int probe_layouts(Queue& q, bool* g8);
 // attn_flash2w's 64x128 QK^T element map holds on this GPU (layout_probe_w)
 bool probe_w128(Queue& q);
+// This GPU's Apple family (8: M2, 9: M3 and M4, 10: M5), 0 when it reports none.
+int gpu_family(Queue& q);
 
 // Sets buffers 0..n-1 from views and the trailing argument struct (if any) with setBytes.
 inline void bind(id<MTLComputeCommandEncoder> e, std::initializer_list<View> vs) {

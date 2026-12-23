@@ -17,7 +17,9 @@
 
 #include "backend/metal/args.hpp"
 #include "backend/metal/device.hpp"
+#include "backend/metal/gpu_support.hpp"
 #include "backend/metal/model.hpp"
+#include "metal_compare.hpp"
 
 using namespace ragon::metal;
 
@@ -100,12 +102,8 @@ View upload(Queue& q, const std::vector<uint16_t>& h) {
 
 // max |x - ref| over the max |ref|; the kernel rounds P to bfloat, so about 1e-2 is the expected error
 double rel_err(const std::vector<float>& x, const std::vector<float>& r) {
-  double e = 0.0, m = 0.0;
-  for (size_t i = 0; i < r.size(); ++i) {
-    e = std::max(e, std::isfinite(x[i]) ? std::fabs(double(x[i]) - r[i]) : 1e30);
-    m = std::max(m, std::fabs(double(r[i])));
-  }
-  return e / m;
+  const Deviation v = deviation(r.data(), x.data(), r.size());
+  return v.most / v.largest;
 }
 
 std::vector<float> run_prefill(Queue& q, const Case& c, const char* fn) {
@@ -346,9 +344,7 @@ View upload(Queue& q, const std::vector<T>& v, size_t cap = 0) {
 bool same(const float* a, const float* b, size_t n) { return std::memcmp(a, b, n * 4) == 0; }
 
 float maxdiff(const float* a, const float* b, size_t n) {
-  float m = 0;
-  for (size_t i = 0; i < n; ++i) m = std::max(m, std::fabs(a[i] - b[i]));
-  return m;
+  return deviation(b, a, n).most;
 }
 
 // The test tree: the chain 0..7 (the anchor and 7 drafts) and 7 side nodes, 15 rows in two attention groups.
@@ -381,9 +377,10 @@ float half_bits(uint16_t h) {
 }
 
 // gemv_tc (the verify GEMV on the matrix units) against a double-precision reference that decodes the weights as
-// the kernel does: within 1e-3 of the largest output. Also: a row's output does not depend on the other rows (the
-// tree and chain verify of a token agree), and the sparse head's gathered columns equal the full GEMV's bit for bit.
-void test_gemv_tc(Queue& q) {
+// the kernel does: finite, and within 1e-3 of the largest output. Also: a row's output does not depend on the other
+// rows (the tree and chain verify of a token agree), and the sparse head's gathered columns equal the full GEMV's bit
+// for bit.
+void test_gemv_tc(Queue& q, int layout) {
   for (const uint32_t K : {512u, 5120u})
     for (int fmt = 0; fmt < 3; ++fmt) {  // NVFP4, Q4, FP8
       const uint32_t N = 200;  // not a multiple of the 16-column tile
@@ -430,7 +427,7 @@ void test_gemv_tc(Queue& q) {
         [q.pre(e) dispatchThreads:MTLSizeMake(K, 16, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         const GemvArgs a{ncols, K, K, ncols, uint32_t(T), 1.0f, 0, 0, 0};
         const std::string f = fmt == 0 ? "nvfp4" : fmt == 1 ? "q4" : "fp8";
-        const std::string k = (gather ? "gemv_tcg_" : "gemv_tc_") + f;
+        const std::string k = gemv_tc_name((gather ? "gemv_tcg_" : "gemv_tc_") + f, layout);
         [e setComputePipelineState:q.pipe(k.c_str())];
         bind(e, {xt, wv, sv, y});
         bind_args(e, 4, a);
@@ -447,16 +444,13 @@ void test_gemv_tc(Queue& q) {
       std::vector<float> y16;
       for (int T : {2, 9, 16}) {
         const std::vector<float> x(x16.begin(), x16.begin() + size_t(T) * K), y = run(x, T, N, nullptr);
-        double d = 0, mx = 0;
+        std::vector<double> ref(size_t(T) * N, 0.0);
         for (int r = 0; r < T; ++r)
-          for (uint32_t n = 0; n < N; ++n) {
-            double ref = 0;
-            for (uint32_t k = 0; k < K; ++k) ref += weight(n, k) * double(__fp16(x[size_t(r) * K + k]));
-            d = std::max(d, std::fabs(ref - double(y[size_t(r) * N + n])));
-            mx = std::max(mx, std::fabs(ref));
-          }
-        std::printf("     gemv_tc %s T=%d: largest difference %.3g of %.3g\n", tag.c_str(), T, d, mx);
-        expect(d <= 1e-3 * mx, "gemv_tc == reference within 1e-3 of the largest output, " + tag + " T=" + std::to_string(T));
+          for (uint32_t n = 0; n < N; ++n)
+            for (uint32_t k = 0; k < K; ++k) ref[size_t(r) * N + n] += weight(n, k) * double(__fp16(x[size_t(r) * K + k]));
+        const Deviation v = deviation(ref.data(), y.data(), ref.size());
+        std::printf("     gemv_tc %s T=%d: largest difference %.3g of %.3g\n", tag.c_str(), T, v.most, v.largest);
+        expect(v.within(1e-3), "gemv_tc finite and == reference within 1e-3 of the largest output, " + tag + " T=" + std::to_string(T));
         if (T == 16) y16 = y;
       }
       std::vector<float> x2(x16.begin() + size_t(13) * K, x16.begin() + size_t(14) * K);  // rows 13, 0 of the 16
@@ -676,10 +670,7 @@ int run(Queue& q, int lay, int probed) {
   const DraftTree t = test_tree();
   const View tdv = q.alloc(sizeof(TreeDesc));
   expect(tree_desc(t, *tdv.host<TreeDesc>()), "the test tree fits the descriptor");
-  if (probed != 0)  // the M1/M2 pair layout or an unknown one: gemv_tc is wrong or unproven, the engine refuses the GPU (model.mm)
-    std::printf("skip gemv_tc: this GPU's tile layout is not Apple 9/10, which the engine refuses\n");
-  else
-    test_gemv_tc(q);
+  if (probed >= 0) test_gemv_tc(q, probed);  // the variant the model picks for this GPU; an unknown layout failed above
   test_rope(q, t, tdv);
   test_gdn(q, t, tdv);
   test_attention(q, t, tdv, lay);
@@ -705,7 +696,7 @@ int main(int argc, char** argv) {
   std::printf("device %s\n", [[q.dev name] UTF8String]);
   bool g8 = false;
   const int lay = probe_layouts(q, &g8);
-  check(lay >= 0, "probe_layouts: tensor-op tile layout " + std::to_string(lay) + " (0 Apple 9/10, 1 M2 pair, -1 unknown)");
+  check(lay >= 0, "probe_layouts: tensor-op tile layout " + std::to_string(lay) + " (0 M5, 1 pair, -1 unknown)");
   check(g8, "probe_layouts: simdgroup 8x8 map is the one gemv8 assumes");
   const int use = force_lay >= -1 ? force_lay : lay;
   if (use >= 0) test_flash2(q, use);

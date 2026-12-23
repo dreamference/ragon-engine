@@ -18,7 +18,8 @@
 // with the prompt ids' sha256 and max_new; answers already in --out are skipped and new ones appended, so a run
 // resumes, but only into an --out of the same identity: any other (a rebuilt binary, another cut, checkpoint or
 // --max-new, a file from before the record) is refused before the model loads, exit code 5. So is a prompt whose
-// render differs from the reference's ids_sha256. --max-seconds S starts no answer after S seconds (exit code 4
+// render differs from the reference's ids_sha256. An --out that cannot be read is refused then too, exit code 2: its
+// answers may be another run's. --max-seconds S starts no answer after S seconds (exit code 4
 // while answers are left): runs in blocks that fit a GPU hold. Both stages must run the same binary on the same
 // checkpoint at the same cut: HELLO refuses anything else.
 // A stage refuses to load, and exits while running, with code 75 when its box's memory is short: what it plans to
@@ -40,6 +41,11 @@
 // PrefixReuse::kStride tokens. The link manifest names it and the chunk, so a pair whose stages differ in either does
 // not connect. With it (only), each answer line adds "reused" (the prompt positions not computed) and the run identity
 // names the budget, so the answers of an arm with reuse never resume a file of an arm without it.
+// --weights bf16|w8 (both stages; default bf16): how a stage holds the checkpoint's BF16 matrices, as stored or at 8
+// bits a weight (core/glm53/w8.cuh). w8 pays off for long answers after short prompts and takes 2.6 to 3 GiB less
+// memory a box, but reads long prompts slower (docs/glm53-advisor-seq.md section 6). The answers differ, so the link
+// manifest and the run identity name it: a pair whose stages differ does not connect, and neither arm resumes the
+// other's --out.
 //   ragon-glm53-pair --check-render --prompts FILE --tokenizer FILE [--efforts E]   checks the renders only (no model)
 #include <algorithm>
 #include <chrono>
@@ -55,6 +61,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -82,15 +89,24 @@ using ragon::advisor::PairJob;
 using ragon::advisor::StageServer;
 namespace link = ragon::link;
 
-[[noreturn]] void usage() {
-  std::fprintf(stderr,
+void print_usage(std::FILE* to) {
+  std::fprintf(to,
                "usage: ragon-glm53-pair --ckpt DIR --stage 1 --layers A-B --listen [ADDR:]PORT --link-key F --link-peers F\n"
                "       ragon-glm53-pair --ckpt DIR --stage 0 --layers 0-K [--peer HOST:PORT --link-key F --link-peers F]\n"
                "         (--tokens IDS[;IDS...] --max-new N | --prompts FILE --tokenizer FILE [--efforts low,high]\n"
                "          [--only ID,...] [--max-new N]) [--out FILE] [--max-chunk N] [--max-context N] [--up-wait S]\n"
-               "         [--max-seconds S] [--force FILE] [--reuse-mb N]   (stage 1 too: [--reuse-mb N])\n"
+               "         [--max-seconds S] [--force FILE] [--reuse-mb N] [--weights bf16|w8]\n"
+               "         (stage 1 too: [--reuse-mb N] [--weights bf16|w8], the same on both)\n"
                "         [--stage-cuts N[,N...] [--preflight-only]]\n"
-               "       ragon-glm53-pair --check-render --prompts FILE --tokenizer FILE [--efforts low,high]\n");
+               "       ragon-glm53-pair --check-render --prompts FILE --tokenizer FILE [--efforts low,high]\n"
+               "--weights: how both stages hold the checkpoint's BF16 matrices, bf16 as stored or w8 at 8 bits a weight;\n"
+               "  default %s. w8 pays off for long answers after short prompts and takes 2.6 to 3 GiB less memory a box,\n"
+               "  but reads long prompts slower.\n",
+               ragon::glm53_weight_format_name(ragon::kGlm53DefaultWeights));
+}
+
+[[noreturn]] void usage() {
+  print_usage(stderr);
   std::exit(64);
 }
 
@@ -162,6 +178,11 @@ size_t reuse_bytes(const std::map<std::string, std::string>& a) {
   return a.count("--reuse-mb") ? ragon::advisor::reuse_budget_bytes(a.at("--reuse-mb")) : 0;
 }
 
+// --weights, or the default without it. The one place it is read, on either stage.
+ragon::Glm53WeightFormat weight_format(const std::map<std::string, std::string>& a) {
+  return a.count("--weights") ? ragon::glm53_weight_format(a.at("--weights")) : ragon::kGlm53DefaultWeights;
+}
+
 // The stage's reuse store, or none without --reuse-mb.
 std::unique_ptr<ragon::advisor::PrefixReuse> reuse_for(const std::map<std::string, std::string>& a,
                                                        Glm53StageModel& st) {
@@ -206,29 +227,31 @@ std::vector<int> stage_cuts(const std::string& value) {
   }
 }
 
+// The settings both stages must share; `cut` is stage 1's first layer.
+ragon::advisor::PairSettings pair_settings(const std::map<std::string, std::string>& a, int cut, int max_chunk,
+                                           const nlohmann::ordered_json& checkpoint) {
+  ragon::advisor::PairSettings s;
+  s.ckpt = checkpoint;
+  s.cut = cut;
+  s.layers = config_layers(a.at("--ckpt"));
+  if (a.count("--stage-cuts")) s.stage_cuts = stage_cuts(a.at("--stage-cuts"));
+  s.weights = weight_format(a);
+  s.chunk = uint32_t(max_chunk);
+  s.reuse_bytes = reuse_bytes(a);
+  return s;
+}
+
 link::LinkConfig link_config(const std::map<std::string, std::string>& a, const Glm53StageModel& st, int cut,
                              uint32_t stage, const nlohmann::ordered_json& checkpoint, bool next_peer = false) {
   if (!a.count("--link-key") || !a.count("--link-peers")) usage();
   link::LinkConfig c;
   c.key = link::load_own_key(a.at("--link-key"));
   c.pinned = link::load_pinned_keys(a.at(next_peer ? "--next-link-peers" : "--link-peers"));
-  // Both stages must run the same binary on the same checkpoint split at the same layer: HELLO refuses anything else.
+  // Both stages must run the same binary with the same settings: HELLO refuses anything else.
   c.me.build = "ragon-glm53-pair " + ragon::advisor::file_sha256(image_path()).substr(0, 16);
-  const bool shared = a.count("--stage-cuts") != 0;
-  std::string split = " cut " + std::to_string(cut);
-  if (shared) {
-    const auto cuts = stage_cuts(a.at("--stage-cuts"));
-    split = " stage cuts " + nlohmann::json(cuts).dump();
-    c.me.stages = uint32_t(cuts.size() + 1);
-  }
-  c.me.manifest = "glm53 ckpt " + checkpoint.dump() +
-                  split + " of " + std::to_string(st.layers());
-  // Shared stages must agree on chunk size before the driver pipelines prefill.
-  if (shared) c.me.manifest += " chunk " + std::to_string(st.max_rows());
-  if (reuse_bytes(a) > 0) {
-    c.me.manifest += " reuse " + std::to_string(ragon::advisor::PrefixReuse::kStride) + " chunk " +
-                     std::to_string(st.max_rows());
-  }
+  const auto settings = pair_settings(a, cut, int(st.max_rows()), checkpoint);
+  c.me.manifest = ragon::advisor::link_manifest(settings);
+  if (!settings.stage_cuts.empty()) c.me.stages = uint32_t(settings.stage_cuts.size() + 1);
   c.me.row_bytes = st.row_bytes();
   c.me.stage = stage;
   return c;
@@ -292,6 +315,7 @@ struct Plan {
   std::vector<PairJob> jobs;
   nlohmann::ordered_json run;
   ragon::advisor::AnsweredMap done;
+  std::shared_ptr<FILE> out;  // --out, locked for the whole run; none: stdout
 };
 
 Plan plan_for(const std::map<std::string, std::string>& a, int last, int max_chunk, const nlohmann::ordered_json& checkpoint) {
@@ -308,26 +332,20 @@ Plan plan_for(const std::map<std::string, std::string>& a, int last, int max_chu
     if (!force) throw std::runtime_error("cannot read " + a.at("--force"));
     p.jobs = ragon::advisor::forced_jobs(p.jobs, force);
   }
-  p.run["build"] = ragon::advisor::file_sha256(image_path());
-  p.run["ckpt"] = checkpoint;
-  p.run["cut"] = last + 1;
-  if (a.count("--stage-cuts")) p.run["stage_cuts"] = stage_cuts(a.at("--stage-cuts"));
-  p.run["layers"] = config_layers(a.at("--ckpt"));
+  p.run = ragon::advisor::run_identity(pair_settings(a, last + 1, max_chunk, checkpoint),
+                                       ragon::advisor::file_sha256(image_path()));
   p.run["stop"] = stop_set(a.at("--ckpt"));
-  p.run["max_chunk"] = max_chunk;
-  // A run with reuse is another arm of an A/B: its answers must not be taken for a run's without it.
-  if (reuse_bytes(a) > 0) p.run["reuse_mb"] = reuse_bytes(a) >> 20;
   if (a.count("--force")) p.run["force"] = ragon::advisor::file_sha256(a.at("--force"));
   if (a.count("--out")) {
-    std::ifstream prev(a.at("--out"));
-    if (prev) {
-      try {
-        p.done = ragon::advisor::read_answered(prev, p.run);
-        for (const PairJob& j : p.jobs) ragon::advisor::already_answered(p.done, j);
-      } catch (const ragon::advisor::RunMismatch& e) {
-        throw ragon::advisor::RunMismatch(a.at("--out") + " holds another run's answers: " + e.what() +
-                                          "; move it away or write to another --out");
-      }
+    const auto out = ragon::advisor::open_answers(a.at("--out"));
+    p.out = out.file;
+    try {
+      std::istringstream prev(out.text);
+      p.done = ragon::advisor::read_answered(prev, p.run);
+      for (const PairJob& j : p.jobs) ragon::advisor::already_answered(p.done, j);
+    } catch (const ragon::advisor::RunMismatch& e) {
+      throw ragon::advisor::RunMismatch(a.at("--out") + " holds another run's answers: " + e.what() +
+                                        "; move it away or write to another --out");
     }
   }
   return p;
@@ -373,8 +391,7 @@ int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, int 
     l = std::make_unique<link::Link>(c);
   }
   const auto up_wait = startup_wait(a);
-  FILE* out = a.count("--out") ? std::fopen(a.at("--out").c_str(), "a") : stdout;
-  if (!out) throw std::runtime_error("cannot write " + a.at("--out"));
+  FILE* out = plan.out ? plan.out.get() : stdout;
   const auto start = std::chrono::steady_clock::now();
   const double max_seconds = a.count("--max-seconds") ? std::stod(a.at("--max-seconds")) : 0;
   const auto reuse = reuse_for(a, st);
@@ -438,7 +455,6 @@ int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, int 
                  j.id.c_str(), j.effort.c_str(), j.tokens.size(), r.tokens.size(), o["end"].get<std::string>().c_str(),
                  r.prefill_ms, r.tokens.size() > 1 ? (r.tokens.size() - 1) * 1000.0 / r.decode_ms : 0.0);
   }
-  if (out != stdout) std::fclose(out);
   if (reuse) {
     std::fprintf(stderr, "context reuse: %llu resumes, %llu prompt positions not computed, store %.2f of %.2f GiB\n",
                  (unsigned long long)reuse->restores(), (unsigned long long)reuse->restored_tokens(),
@@ -457,6 +473,23 @@ int main(int argc, char** argv) {
     if (k.rfind("--", 0) != 0) usage();
     const bool value = i + 1 < argc && std::string(argv[i + 1]).rfind("--", 0) != 0;
     a[k] = value ? argv[++i] : "";
+  }
+  if (a.count("--help")) {
+    print_usage(stdout);
+    return 0;
+  }
+  // Every option is one this tool reads: decoding is greedy only, so a sampling option (--temperature, --top-p) would
+  // be dropped and the answer silently greedy; it is refused like any other unknown option, before anything loads.
+  static const std::set<std::string> kOptions{
+      "--check-render", "--ckpt", "--efforts", "--force", "--layers", "--link-key", "--link-peers", "--listen",
+      "--max-chunk", "--max-context", "--max-new", "--max-seconds", "--next-link-peers", "--only", "--out", "--peer",
+      "--preflight-only", "--prompts", "--reuse-mb", "--stage", "--stage-cuts", "--stage-manifest", "--tokenizer",
+      "--tokens", "--up-wait", "--weights"};
+  for (const auto& [k, v] : a) {
+    if (kOptions.count(k)) continue;
+    std::fprintf(stderr, "ragon-glm53-pair: unknown option %s (decoding is greedy only: no sampling options)\n",
+                 k.c_str());
+    return 64;
   }
   try {
     if (a.count("--check-render")) return check_render(a);
@@ -514,7 +547,9 @@ int main(int argc, char** argv) {
     // The shared split budgets one full-context conversation on every box. The original
     // pair keeps its receiving stage's four-slot plan. Admission uses this same count.
     const int sessions = stage == 0 || a.count("--stage-cuts") ? 1 : int(StageServer::kMaxSessions);
-    size_t planned = Glm53StageModel::plan_bytes(a.at("--ckpt"), first, last, max_chunk, max_context, sessions, stage, checkpoint.shards);
+    const ragon::Glm53WeightFormat weights = weight_format(a);
+    size_t planned = Glm53StageModel::plan_bytes(a.at("--ckpt"), first, last, max_chunk, max_context, sessions, weights,
+                                                 stage, checkpoint.shards);
     if (const size_t reuse = reuse_bytes(a)) planned = ragon::advisor::plan_with_reuse(planned, reuse);
     const auto memory = ragon::advisor::stage_memory_policy();
     const std::string why = memory.refuse_stage_load(planned);
@@ -522,11 +557,12 @@ int main(int argc, char** argv) {
       std::fprintf(stderr, "ragon-glm53-pair: refused: %s\n", why.c_str());
       return ragon::advisor::kLowMemoryExit;
     }
-    std::fprintf(stderr, "stage %d: plans %.2f GiB (%d conversations)\n", stage, planned / double(1 << 30), sessions);
+    std::fprintf(stderr, "stage %d: plans %.2f GiB (%d conversations, %s weights)\n", stage,
+                 planned / double(1 << 30), sessions, ragon::glm53_weight_format_name(weights));
     if (a.count("--preflight-only")) return 0;
     const ragon::advisor::MemoryWatchdog guard(memory);  // from before the first weight load to the end of the run
     const auto t0 = std::chrono::steady_clock::now();
-    Glm53StageModel st(a.at("--ckpt"), first, last, max_chunk, max_context, stage, checkpoint.shards);
+    Glm53StageModel st(a.at("--ckpt"), first, last, max_chunk, max_context, weights, stage, checkpoint.shards);
     std::fprintf(stderr, "stage %d: layers %d-%d of %d%s%s loaded in %.1f s, %.2f GB per conversation\n", stage, first,
                  last, st.layers(), st.has_embed() ? ", embedding" : "", st.has_head() ? ", head" : "",
                  std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),

@@ -1,0 +1,108 @@
+#pragma once
+#include <array>
+#include <cstring>
+#include <memory>
+#include <stdexcept>
+
+#include "advisor/packed_half.hpp"
+#ifdef RAGON_BACKEND_HIP
+#include <hip/hip_runtime.h>
+#else
+#include <cuda_runtime.h>
+#endif
+#include "backend/runtime.hpp"
+
+namespace ragon::advisor {
+inline void packed_check(gpu::Error err) {
+  if (err != gpu::kSuccess) throw std::runtime_error(gpu::error_string(err));
+}
+
+inline void packed_zero(void* dst, size_t n) {
+#ifdef RAGON_BACKEND_HIP
+  packed_check(hipMemset(dst, 0, n));
+#else
+  packed_check(cudaMemset(dst, 0, n));
+#endif
+}
+class PackedBuffer {
+ public:
+  PackedBuffer() = default;
+  PackedBuffer(const PackedBuffer&) = delete;
+  PackedBuffer& operator=(const PackedBuffer&) = delete;
+  ~PackedBuffer() {
+    if (data) {
+      if (pinned)
+        gpu::host_free(data);
+      else
+        gpu::device_free(data);
+    }
+  }
+  void allocate(size_t size, bool host = false) {
+    pinned = host;
+    if (host)
+      packed_check(gpu::host_alloc(reinterpret_cast<void**>(&data), size, gpu::kHostAllocDefault));
+    else
+      packed_check(gpu::device_alloc(&data, size));
+  }
+  uint8_t* data = nullptr;
+
+ private:
+  bool pinned = false;
+};
+
+template <class Op>
+__global__ void packed_kernel(int count, Op op) {
+  const int i = blockDim.x * blockIdx.x + threadIdx.x;
+  if (i < count) op(i);
+}
+struct DeviceLaunch {
+  template <class Op>
+  void operator()(int count, Op op) const {
+    packed_kernel<<<(count + 127) / 128, 128>>>(count, op);
+    packed_check(gpu::last_error());
+  }
+};
+struct Retile {
+  uint8_t* dest;
+  const uint8_t *values, *scales;
+  __device__ void operator()(int b) const {
+    for (int i = 0; i < 8; ++i) dest[b * 9 + i] = values[b * 8 + i];
+    dest[b * 9 + 8] = scales[b];
+  }
+};
+class PackedDevice final : public PackedDestination {
+ public:
+  PackedDevice(size_t bytes, size_t window, const std::function<void()>& guard,
+               const std::function<void()>& after_pin) {
+    for (auto& h : staging) {
+      h.allocate(window, true);
+      std::memset(h.data, 0, window);
+      after_pin();
+    }
+    weights.allocate(bytes);
+    guard();
+    for (auto& d : temporary) {
+      d.allocate(window);
+      packed_zero(d.data, window);
+      packed_check(gpu::device_sync());
+      guard();
+    }
+  }
+  uint8_t* host(size_t lane) override { return staging.at(lane).data; }
+  uintptr_t address(size_t off) const override { return reinterpret_cast<uintptr_t>(weights.data + off); }
+  void copy(size_t off, const void* src, size_t n) override {
+    packed_check(gpu::memcpy_sync(weights.data + off, src, n, gpu::kH2D));
+  }
+  void tiles(size_t off, const void* v, const void* s, size_t count) override {
+    packed_check(gpu::memcpy_sync(temporary[0].data, v, count * 8, gpu::kH2D));
+    packed_check(gpu::memcpy_sync(temporary[1].data, s, count, gpu::kH2D));
+    DeviceLaunch{}(int(count), Retile{weights.data + off, temporary[0].data, temporary[1].data});
+    packed_check(gpu::device_sync());
+  }
+
+ private:
+  PackedBuffer weights;
+  std::array<PackedBuffer, 4> staging;
+  std::array<PackedBuffer, 2> temporary;
+};
+}  // namespace ragon::advisor

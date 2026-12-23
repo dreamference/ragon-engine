@@ -1,0 +1,132 @@
+{
+  "traceparent": [
+    {
+      "name": "sampled",
+      "input": "00-1234567890abcdef1234567890abcdef-1234567890abcdef-01",
+      "expected": [
+        "1234567890abcdef1234567890abcdef",
+        "1234567890abcdef",
+        1
+      ]
+    },
+    {
+      "name": "unsampled",
+      "input": "00-1234567890abcdef1234567890abcdef-1234567890abcdef-00",
+      "expected": [
+        "1234567890abcdef1234567890abcdef",
+        "1234567890abcdef",
+        0
+      ]
+    },
+    {
+      "name": "reserved flag bits",
+      "input": "00-1234567890abcdef1234567890abcdef-1234567890abcdef-81",
+      "expected": [
+        "1234567890abcdef1234567890abcdef",
+        "1234567890abcdef",
+        129
+      ]
+    },
+    {
+      "name": "leading zeros in nonzero IDs",
+      "input": "00-00000000000000000000000000000001-0000000000000001-01",
+      "expected": [
+        "00000000000000000000000000000001",
+        "0000000000000001",
+        1
+      ]
+    },
+    {
+      "name": "zero trace ID",
+      "input": "00-00000000000000000000000000000000-1234567890abcdef-01",
+      "expected": null
+    },
+    {
+      "name": "zero parent ID",
+      "input": "00-1234567890abcdef1234567890abcdef-0000000000000000-01",
+      "expected": null
+    },
+    {
+      "name": "unsupported version",
+      "input": "01-1234567890abcdef1234567890abcdef-1234567890abcdef-01",
+      "expected": null
+    },
+    {
+      "name": "forbidden version",
+      "input": "ff-1234567890abcdef1234567890abcdef-1234567890abcdef-01",
+      "expected": null
+    },
+    {
+      "name": "uppercase hex",
+      "input": "00-1234567890ABCDEF1234567890ABCDEF-1234567890abcdef-01",
+      "expected": null
+    },
+    {
+      "name": "nonhex flags",
+      "input": "00-1234567890abcdef1234567890abcdef-1234567890abcdef-0g",
+      "expected": null
+    },
+    {
+      "name": "short trace ID",
+      "input": "00-1234567890abcdef1234567890abcde-1234567890abcdef-01",
+      "expected": null
+    },
+    {
+      "name": "short flags",
+      "input": "00-1234567890abcdef1234567890abcdef-1234567890abcdef-0",
+      "expected": null
+    },
+    {
+      "name": "bad separator",
+      "input": "00_1234567890abcdef1234567890abcdef-1234567890abcdef-01",
+      "expected": null
+    },
+    {
+      "name": "version 00 extension",
+      "input": "00-1234567890abcdef1234567890abcdef-1234567890abcdef-01-extra",
+      "expected": null
+    },
+    {
+      "name": "appended baggage",
+      "input": "00-1234567890abcdef1234567890abcdef-1234567890abcdef-01,baggage=sample",
+      "expected": null
+    },
+    {
+      "name": "duplicate values",
+      "input": "00-1234567890abcdef1234567890abcdef-1234567890abcdef-01,00-1234567890abcdef1234567890abcdef-1234567890abcdef-01",
+      "expected": null
+    },
+    {
+      "name": "trailing newline",
+      "input": "00-1234567890abcdef1234567890abcdef-1234567890abcdef-01\n",
+      "expected": null
+    },
+    {
+      "name": "leading whitespace",
+      "input": " 00-1234567890abcdef1234567890abcdef-1234567890abcdef-01",
+      "expected": null
+    },
+    {
+      "name": "empty",
+      "input": "",
+      "expected": null
+    }
+  ],
+  "content": [
+    {
+      "name": "prompt",
+      "input": "O-A1 synthetic prompt \"marigold\"\nnext line",
+      "expected_bytes": 42
+    },
+    {
+      "name": "code",
+      "input": "print(\"O-A1 synthetic code maple\")",
+      "expected_bytes": 34
+    },
+    {
+      "name": "file",
+      "input": "O-A1 synthetic file sequoia\nπ",
+      "expected_bytes": 30
+    }
+  ]
+}

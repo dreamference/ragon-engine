@@ -1,0 +1,236 @@
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <nlohmann/json.hpp>
+
+#include "advisor/packed_half.hpp"
+#include "advisor/packed_preflight.hpp"
+#include "backend/hip/process_shared.hpp"
+
+using namespace ragon::advisor;
+namespace {
+constexpr size_t window = 32;
+struct Destination final : PackedDestination {
+  std::vector<uint8_t> block;
+  // The largest ordinary fixture tensor is 96 bytes. An oversized read must reach the 32-byte copy assertion.
+  std::array<std::array<uint8_t, 3 * window>, 4> staging{};
+  size_t max_copy = 0;
+  explicit Destination(size_t size) : block(size, 0) {}
+  uint8_t* host(size_t lane) override { return staging.at(lane).data(); }
+  uintptr_t address(size_t off) const override { return reinterpret_cast<uintptr_t>(block.data() + off); }
+  void copy(size_t off, const void* src, size_t n) override {
+    if (n > window || off + n > block.size()) throw std::runtime_error("upload exceeded bound");
+    max_copy = std::max(max_copy, n);
+    std::memcpy(&block.at(off), src, n);
+  }
+  void tiles(size_t off, const void* v, const void* s, size_t count) override {
+    if (8 * count > window) throw std::runtime_error("retile exceeded bound");
+    for (size_t i = 0; i < count; ++i) {
+      copy(off + 9 * i, static_cast<const uint8_t*>(v) + 8 * i, 8);
+      copy(off + 9 * i + 8, static_cast<const uint8_t*>(s) + i, 1);
+    }
+  }
+};
+void require(bool ok, const char* message) {
+  if (!ok) throw std::runtime_error(message);
+}
+
+template <class F>
+void must_refuse(const char* reason, F check) {
+  try {
+    check();
+  } catch (const std::runtime_error& e) {
+    if (std::string(e.what()) == reason) return;
+    throw;
+  }
+  throw std::runtime_error(std::string("expected refusal: ") + reason);
+}
+
+void check_shared_pressure(StageMemory memory, size_t planned) {
+  constexpr long long mib = 1LL << 20;
+  // Windows forced-spill trace, one PID: eng_sh_mb was 0, 5639, 21461, then 30389.
+  // Counter instances below reproduce the monitor's PID filter, including a different PID.
+  auto reading = [&](long long bytes, bool valid = true) {
+    return ragon::gpu::process_shared_usage(12104, [&](std::wstring_view path, auto visit) {
+      if (path != LR"(\GPU Process Memory(*)\Shared Usage)") return false;
+      visit(L"pid_121040_luid_0x00000000_0x00000001_phys_0", 30389 * mib, true);
+      visit(L"pid_12104_luid_0x00000000_0x00000001_phys_0", bytes, valid);
+      return true;
+    });
+  };
+  require(reading(0) == 0 && reading(5639 * mib) == 5639 * mib, "wrong process shared counter");
+  require(reading(21461 * mib, false) < 0 && reading(-1) < 0, "invalid shared counter accepted");
+  require(ragon::gpu::process_shared_usage(12104, [](auto, auto) { return true; }) < 0,
+          "missing shared counter treated as zero");
+
+  const auto multi = ragon::gpu::process_shared_usage(12104, [&](auto, auto visit) {
+    visit(L"pid_12104_luid_0x00000000_0x00000001_phys_0", 5639 * mib, true);
+    visit(L"pid_12104_luid_0x00000000_0x00000002_phys_0", mib, true);
+    return true;
+  });
+  require(multi == 5640 * mib, "process instances were not summed");
+  // No hardware pin delta has been measured. Exercise both limits of the four-window plan.
+  for (size_t pin_growth : {size_t(0), packed_window}) {
+    PackedPressure pressure;
+    pressure.admit(memory, planned, reading(0));
+    size_t pinned = 0;
+    for (int i = 0; i < 4; ++i) {
+      pinned += pin_growth;
+      pressure.after_pin(memory, pinned, packed_window);
+    }
+    pressure.sample(memory, pinned);
+    must_refuse("packed load spilled into shared memory", [&] { pressure.sample(memory, pinned + 1); });
+    for (long long observed : {5639, 21461, 30389})
+      must_refuse("packed load spilled into shared memory", [&] { pressure.sample(memory, reading(observed * mib)); });
+  }
+  PackedPressure pressure;
+  pressure.admit(memory, planned, reading(0));
+  must_refuse("shared usage rose beyond the pinned upload window",
+              [&] { pressure.after_pin(memory, packed_window + 1, packed_window); });
+}
+
+// The adapter's own memory has one counter per part; the packed load is judged by their sum.
+void check_dedicated_usage(StageMemory memory, size_t planned) {
+  constexpr long long mib = 1LL << 20;
+  auto reading = [&](long long second, bool second_valid, bool other_valid = true, bool first = true) {
+    return ragon::gpu::adapter_dedicated_usage(0, 0xABC1, true, [&](std::wstring_view path, auto visit) {
+      if (path != LR"(\GPU Adapter Memory(*)\Dedicated Usage)") return false;
+      if (first) {
+        visit(L"luid_0x00000000_0x0000abc1_phys_0", 256 * mib, true);
+        visit(L"luid_0x00000000_0x0000ABC1_phys_1", second, second_valid);
+      }
+      visit(L"luid_0x00000000_0x0000ABC2_phys_0", 4096 * mib, other_valid);
+      return true;
+    });
+  };
+  // As gpu::own_memory reports it: an unreadable usage leaves a total of 0.
+  auto admit = [&](long long used) {
+    const long total = used < 0 ? 0 : 98304;
+    PackedPressure{}.admit({memory.host_mb, used < 0 ? 0 : total - long(used / mib), memory.commit_mb, true, total,
+                            memory.process_commit_mb}, planned, 0);
+  };
+  require(reading(13 * mib, true) == 269 * mib, "adapter parts were not summed");
+  admit(reading(13 * mib, true));
+  require(reading(13 * mib, true, false) == 269 * mib, "another adapter's counter decided");
+  require(reading(1024 * mib, true) == 1280 * mib, "adapter parts were not summed");
+  bool refused = false;
+  try {
+    admit(reading(1024 * mib, true));
+  } catch (const std::runtime_error&) {
+    refused = true;
+  }
+  require(refused, "a full adapter was admitted");
+  require(reading(0, false) < 0 && reading(0, true, true, false) < 0, "a partial dedicated usage was accepted");
+  must_refuse("missing or invalid dedicated adapter or process commit reading", [&] { admit(reading(0, false)); });
+}
+
+void check_peer_origin(StageMemory memory) {
+  const std::string front(64, 'a'), back(64, 'b');
+  for (int stage : {0, 1}) {
+    const auto& issuer = stage ? back : front;
+    const auto& other = stage ? front : back;
+    auto receipt = nlohmann::json::parse(packed_receipt(stage, "pinned", memory, 0, 10000, issuer).dump());
+    must_refuse("peer preflight came from this machine",
+                [&] { verify_packed_peer(receipt, stage, "pinned", 13540, issuer); });
+    verify_packed_peer(receipt, stage, "pinned", 10000, other);
+    verify_packed_peer(receipt, stage, "pinned", 13600, other);
+    auto bad_counter = receipt;
+    bad_counter["shared"] = -1;
+    must_refuse("missing or invalid peer shared usage",
+                [&] { verify_packed_peer(bad_counter, stage, "pinned", 10000, other); });
+    receipt.erase("machine");
+    must_refuse("missing or invalid preflight machine identity",
+                [&] { verify_packed_peer(receipt, stage, "pinned", 10000, other); });
+    receipt["machine"] = "unhashed";
+    must_refuse("missing or invalid preflight machine identity",
+                [&] { verify_packed_peer(receipt, stage, "pinned", 10000, other); });
+  }
+}
+
+void check_machine_key() {
+  const auto front = packed_machine_key("AAAAAAAA-0000-4000-8000-000000000001");
+  const auto back = packed_machine_key("bbbbbbbb-0000-4000-8000-000000000002");
+  require(front == packed_machine_key("aaaaaaaa-0000-4000-8000-000000000001") && front != back,
+          "inconsistent machine identity");
+  must_refuse("invalid Windows machine identity", [] { packed_machine_key(""); });
+}
+}  // namespace
+int main(int argc, char** argv) try {
+  PackedPressure pressure;
+  const auto planned = PackedHalf{0, {}, {}, 88671735808ULL}.peak();
+  StageMemory memory{32768, 96 * 1024 - 269, 128 * 1024, true, 96 * 1024, 128 * 1024};
+  if (argc == 2 && std::string(argv[1]) == "pressure") {
+    check_shared_pressure(memory, planned);
+    check_dedicated_usage(memory, planned);
+    return 0;
+  }
+  if (argc == 2 && std::string(argv[1]) == "peer") {
+    check_peer_origin(memory);
+    check_machine_key();
+    return 0;
+  }
+  pressure.admit(memory, planned, 0);
+  auto refuses = [&](auto check) {
+    try {
+      check();
+    } catch (const std::runtime_error&) {
+      return;
+    }
+    throw std::runtime_error("memory limit failed open");
+  };
+  const std::string issuer(64, 'a'), local(64, 'b');
+  for (int stage : {0, 1}) {
+    auto receipt = packed_receipt(stage, "pinned", memory, 0, 10000, issuer);
+    verify_packed_peer(receipt, stage, "pinned", 13600, local);
+    refuses([&] { verify_packed_peer(receipt, 1 - stage, "pinned", 10000, local); });
+    refuses([&] { verify_packed_peer(receipt, stage, "other", 10000, local); });
+    refuses([&] { verify_packed_peer(receipt, stage, "pinned", 9999, local); });
+    refuses([&] { verify_packed_peer(receipt, stage, "pinned", 13601, local); });
+    receipt["total_mb"] = 65536;
+    refuses([&] { verify_packed_peer(receipt, stage, "pinned", 10000, local); });
+  }
+  --memory.dedicated_mb;
+  refuses([&] { pressure.admit(memory, planned, 0); });
+  refuses([&] { pressure.sample(memory, 1); });
+  for (auto field : {&StageMemory::host_mb, &StageMemory::commit_mb, &StageMemory::process_commit_mb}) {
+    auto low = memory;
+    low.*field = 10239;
+    refuses([&] { pressure.sample(low, 0); });
+  }
+  if (argc != 4) return 2;
+  if (std::string(argv[1]) == "plan") {
+    std::ifstream index(argv[3]);
+    auto plan = PackedHalf::plan(nlohmann::json::parse(index), std::stoi(argv[2]));
+    plan.verify_inventory();
+    std::cout << plan.weights << " " << plan.peak() << "\n";
+    return 0;
+  }
+  auto p = PackedHalf::open(argv[1], std::stoi(argv[2]), argv[3]);
+  Destination dst(p.weights);
+  upload_half(p, dst, window, [] {});
+  // The caller supplies the expected tensor bytes and offsets independently of the loader.
+  std::cout << p.weights << " " << p.peak() << " " << dst.max_copy << "\n";
+  for (const auto& [name, t] : p.tensors) {
+    if (name.ends_with("input_scale") || t.block_scale) continue;
+    std::cout << name << " " << t.offset << " ";
+    const bool tiles = p.tensors.contains(name + "_scale") && p.tensors.at(name + "_scale").block_scale;
+    for (size_t i = 0; i < (tiles ? t.bytes + t.bytes / 8 : t.bytes); ++i) {
+      constexpr char hex[] = "0123456789abcdef";
+      auto v = dst.block.at(t.offset + i);
+      std::cout << hex[v >> 4] << hex[v & 15];
+    }
+    std::cout << "\n";
+  }
+  for (const auto& g : p.groups)
+    for (size_t i = 0; i < g.prefixes.size(); ++i) {
+      uint64_t ptr;
+      std::memcpy(&ptr, &dst.block.at(g.pointers + i * 8), 8);
+      if (ptr != dst.address(p.tensors.at(g.prefixes[i] + "gate_proj.weight").offset)) return 3;
+    }
+  return 0;
+} catch (const std::exception& e) {
+  std::cerr << e.what() << "\n";
+  return 1;
+}

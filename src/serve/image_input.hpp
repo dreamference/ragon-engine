@@ -67,7 +67,8 @@ struct PreparedImage {
 };
 
 // The whole path for one decoded image: resize, normalise ((x - 127.5) / 127.5 in FP32), patchify, BF16.
-PreparedImage prepare_image(const DecodedImage& img, const ProcessorConfig& cfg = {});
+// `pixels` off: only the grid and the hash, all that a prompt's ids need; nothing is resized.
+PreparedImage prepare_image(const DecodedImage& img, const ProcessorConfig& cfg = {}, bool pixels = true);
 uint64_t hash_pixels(const DecodedImage& img);
 
 // Each distinct image's id in the prompt, 1,000,000 + k: one id per hash for the process's lifetime, never two
@@ -86,8 +87,9 @@ class ImageRegistry {
 
 // The server's image path for one tokenized prompt (§20.3 (c)): each URL decoded and prepared, each distinct image given
 // its id and appended to `images` (once per id), each `image_pad` token of `prompt` expanded into its image's tokens.
-// The number of image_pad tokens must equal the number of URLs. Throws ImageError.
+// The number of image_pad tokens must equal the number of URLs. Throws ImageError. `pixels` off, to count
+// the prompt: the same ids, and images without patches.
 void attach_images(std::vector<int>& prompt, int image_pad, const std::vector<std::string>& urls, ImageRegistry& registry,
-                   const ProcessorConfig& cfg, std::vector<PromptImage>& images);
+                   const ProcessorConfig& cfg, std::vector<PromptImage>& images, bool pixels = true);
 
 }  // namespace ragon::serve

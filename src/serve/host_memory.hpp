@@ -16,25 +16,36 @@
 #include <utility>
 #include <vector>
 
+#include "core/mac_memory.hpp"
 #include "core/meminfo.hpp"
 
 namespace ragon::serve {
 
 using ragon::mem_available_mb;  // core/meminfo.hpp: the one reader of MemAvailable
 
-// macOS has no MemAvailable. Available there is the kernel's own figure, kern.memorystatus_level (the percent of
-// memory jetsam counts as available) of hw.memsize. vm_stat's free + file-backed + purgeable pages is not usable while
-// memory is being taken: free pages saw-tooth by ~12 GB about once a second (an M2 Ultra under the gate's ballast read
-// a median 18.5 GB, a minimum 5.4 GB, while the level held 18-19 % = 24 GB); idle both read ~127 GB of 128 GiB.
+// macOS has no MemAvailable. A start there is judged by the kernel's own figure, kern.memorystatus_level (the percent of
+// memory jetsam counts as available) of hw.memsize. It counts other programs' ordinary memory as available, so the
+// running server's request guard reads mac_request_mb (core/mac_memory.hpp) instead.
 inline long level_available_mb(long level_percent, uint64_t memsize) {
   if (level_percent < 0 || level_percent > 100 || !memsize) return -1;
   return long(memsize / 100 * uint64_t(level_percent) >> 20);
 }
 
+// The Metal server's startup line on its request guard. Counters that could not be read say so and name no held memory:
+// "0 MB held" would read as a Mac with no other program.
+inline std::string mac_ready_line(const MacMemory& ready, long level_mb) {
+  const std::string mb = std::to_string(mac_request_mb(ready, ready, level_mb));
+  if (!ready.page)
+    return "macOS's memory counters could not be read: ready with " + mb + " MB available for requests by the kernel's "
+           "percentage alone, which does not see other programs' ordinary memory";
+  return "ready with " + mb + " MB available for requests, " + std::to_string(mac_anonymous_bytes(ready) >> 20) +
+         " MB of it held by programs";
+}
+
 // The host's installed memory in MB (src/serve/host_memory.cpp); -1 when it cannot be read.
 long host_total_mb();
-// The host's available memory in MB, the figure the request reserve judges by, and the start check, auto-size and the
-// KV page pool too unless the GPU has its own memory (memory_budget): MemAvailable on Linux; on Windows the available
+// The host's available memory in MB, the figure the request reserve judges by (the Metal server's: mac_request_mb), and
+// the start check, auto-size and the KV page pool too unless the GPU has its own memory (memory_budget): MemAvailable on Linux; on Windows the available
 // physical memory (free, zeroed and standby pages, the "Available MBytes" counter), which a GPU allocation on a
 // unified-memory box takes as well; on macOS level_available_mb of the kernel's level. -1 when it cannot be read
 // (src/serve/host_memory.cpp), and then nothing is judged.

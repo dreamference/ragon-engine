@@ -75,6 +75,32 @@ endif()
 # The prefix KV store and the host-only advisor runtime are shared by all backends.
 include(cmake/advisor.cmake)
 
+# The request span (--telemetry) with a fake model over the built-in HTTP front, and ragon-serve's Responses route on it:
+# the route's text is copied out of src/serve/main.cpp, which compiles only with the engine (tests/route_text.py).
+function(add_request_span_test)
+  add_executable(ragon-request-span-tests tests/request_span_tests.cpp src/serve/request_span.cpp src/serve/mini_http.cpp)
+  target_include_directories(ragon-request-span-tests PRIVATE src)
+  target_compile_definitions(ragon-request-span-tests PRIVATE RAGON_MINI_HTTP=1 RAGON_API_HOST_ONLY)
+  target_link_libraries(ragon-request-span-tests PRIVATE nlohmann_json::nlohmann_json Threads::Threads)
+  if(WIN32)  # its endpoint is no Unix socket: the parts without a server only
+    target_link_libraries(ragon-request-span-tests PRIVATE ws2_32)
+  else()
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    set(src ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    set(route ${CMAKE_CURRENT_BINARY_DIR}/route_text)
+    set(script ${CMAKE_CURRENT_SOURCE_DIR}/tests/route_text.py)
+    add_custom_command(OUTPUT ${route}/route_parts.hpp ${route}/generate_responses.hpp
+                       COMMAND ${Python3_EXECUTABLE} ${script} ${src} ${route}
+                       DEPENDS ${script} ${src}/serve/main.cpp ${src}/serve/image_input.hpp VERBATIM)
+    target_sources(ragon-request-span-tests PRIVATE ${route}/route_parts.hpp ${route}/generate_responses.hpp
+                   src/serve/api.cpp src/tokenizer/chat_template.cpp)
+    target_include_directories(ragon-request-span-tests PRIVATE ${route})
+    # The test holds the sender's lock.
+    target_link_options(ragon-request-span-tests PRIVATE -Wl,--wrap=pthread_mutex_trylock,--wrap=pthread_mutex_lock,--wrap=pthread_mutex_unlock)
+  endif()
+  add_test(NAME request_span COMMAND ragon-request-span-tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/telemetry/telemetry-v1.json)
+endfunction()
+
 # The HIP build (BACKEND §7): the kernels ported so far, compiled as HIP from the CUDA sources, and their tests. The
 # rest of the engine (and its host dependencies) joins as its kernels do.
 if(RAGON_BACKEND STREQUAL "hip")
@@ -147,7 +173,7 @@ if(RAGON_BACKEND STREQUAL "hip")
     add_library(ragon_tokenizer STATIC src/tokenizer/tokenizer.cpp src/tokenizer/chat_template.cpp)
     target_include_directories(ragon_tokenizer PUBLIC src)
     target_link_libraries(ragon_tokenizer PUBLIC PCRE2::8BIT ICU::uc nlohmann_json::nlohmann_json)
-    add_library(ragon_api STATIC src/serve/api.cpp src/serve/image_input.cpp src/serve/host_memory.cpp)
+    add_library(ragon_api STATIC src/serve/api.cpp src/serve/image_input.cpp src/serve/host_memory.cpp src/serve/request_span.cpp)
     target_link_libraries(ragon_api PUBLIC ragon_core ragon_tokenizer JPEG::JPEG PNG::PNG WebP::webpdecoder)
     add_executable(ragon-run tools/ragon_run.cpp)
     target_link_libraries(ragon-run PRIVATE ragon_api)
@@ -171,13 +197,14 @@ if(RAGON_BACKEND STREQUAL "hip")
     endforeach()
     add_executable(ragon-prefix-kv-tests tests/prefix_kv_tests.cpp)
     target_link_libraries(ragon-prefix-kv-tests PRIVATE ragon_core)
-    foreach(t draft_guard pairing session_slots floor drafter_routes checkpoint_plan)
+    foreach(t draft_guard pairing session_slots floor drafter_routes checkpoint_plan cache_break)
       string(REPLACE "_" "-" exe "ragon-${t}-tests")
       add_executable(${exe} tests/${t}_tests.cpp)
       target_include_directories(${exe} PRIVATE src)
       target_link_libraries(${exe} PRIVATE nlohmann_json::nlohmann_json)
       add_test(NAME ${t} COMMAND ${exe})
     endforeach()
+    include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/chunk_end_tests.cmake)
     foreach(t api vision_input admission)
       string(REPLACE "_" "-" exe "ragon-${t}-tests")
       add_executable(${exe} tests/${t}_tests.cpp)
@@ -198,6 +225,7 @@ if(RAGON_BACKEND STREQUAL "hip")
       target_link_libraries(ragon-mini-http-tests PRIVATE ws2_32)
     endif()
     add_test(NAME mini_http COMMAND ragon-mini-http-tests)
+    add_request_span_test()
     # The attention tests of the CUDA build, ported (BACKEND §7, W1), and the rows path's invariance and probe.
     set_source_files_properties(tests/tree_tests.cu tests/paged_tests.cu tests/kvq8_tests.cu
                                 tests/attention_rows_tests.cu PROPERTIES LANGUAGE HIP)
@@ -219,6 +247,14 @@ find_package(nlohmann_json 3 REQUIRED)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 find_package(Threads REQUIRED)
 enable_testing()
+
+add_custom_target(check COMMAND ${CMAKE_CTEST_COMMAND} -L check --output-on-failure USES_TERMINAL)
+
+# A bench used as a CTest command also has to be built by a clean check target.
+function(add_glm53_linear_check test program)
+  add_dependencies(check ${program})
+  add_test(NAME ${test} COMMAND ${program} --check)
+endfunction()
 
 # Host-only tests: the scheduler's and the server's policies, no GPU.
 add_executable(ragon-draft-guard-tests tests/draft_guard_tests.cpp)  # host only: the guard's policy (BACKLOG 10)
@@ -256,10 +292,18 @@ add_executable(ragon-drafter-routes-tests tests/drafter_routes_tests.cpp)  # hos
 target_include_directories(ragon-drafter-routes-tests PRIVATE src)
 target_link_libraries(ragon-drafter-routes-tests PRIVATE nlohmann_json::nlohmann_json)
 add_test(NAME drafter_routes COMMAND ragon-drafter-routes-tests)
+add_executable(ragon-cache-break-tests tests/cache_break_tests.cpp)  # host only: the log line of a lost prompt cache
+target_include_directories(ragon-cache-break-tests PRIVATE src)
+target_link_libraries(ragon-cache-break-tests PRIVATE nlohmann_json::nlohmann_json)
+add_test(NAME cache_break COMMAND ragon-cache-break-tests)
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/chunk_end_tests.cmake)
 add_executable(ragon-glm53-config-tests tests/glm53_config_tests.cpp src/core/glm53_config.cpp)  # host only: GLM-5.3-Flash shape and stage split
 target_include_directories(ragon-glm53-config-tests PRIVATE src)
 target_link_libraries(ragon-glm53-config-tests PRIVATE nlohmann_json::nlohmann_json)
 add_test(NAME glm53_config COMMAND ragon-glm53-config-tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53)
+add_executable(ragon-glm53-judge-tests tests/glm53_judge_tests.cpp)  # host only: the rules of ragon-glm53-stage-check
+target_include_directories(ragon-glm53-judge-tests PRIVATE tests)
+add_test(NAME glm53_judge COMMAND ragon-glm53-judge-tests)
 # host only: whether a stage of the three-Mac advisor chain may load, from the shard headers
 add_executable(ragon-mac-stage-tests tests/mac_stage_tests.cpp src/advisor/mac_stage.cpp)
 target_include_directories(ragon-mac-stage-tests PRIVATE src)
@@ -267,11 +311,43 @@ target_link_libraries(ragon-mac-stage-tests PRIVATE nlohmann_json::nlohmann_json
 add_test(NAME mac_stage COMMAND ragon-mac-stage-tests)
 # RAGON_SANITIZE: the stack-use-after-return check takes over 60 s on the 40 MB of headers this test parses, 19 s without.
 set_tests_properties(mac_stage PROPERTIES ENVIRONMENT ASAN_OPTIONS=detect_stack_use_after_return=0)
+# host only: the CPU reference of the chain's DeltaNet block and its lookups against the published model code's values;
+# with the checkpoint's directory as a second argument also on layer 0's own weights
+add_executable(ragon-flash-next-tests tests/flash_next_tests.cpp)
+target_include_directories(ragon-flash-next-tests PRIVATE src tests)
+target_link_libraries(ragon-flash-next-tests PRIVATE nlohmann_json::nlohmann_json Threads::Threads)
+add_test(NAME flash_next COMMAND ragon-flash-next-tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/flash_next)
+if(NOT WIN32)  # host only: the same stage's loader, with the device's buffers replaced (POSIX mappings)
+  add_executable(ragon-mac-stage-load-tests tests/mac_stage_load_tests.cpp src/advisor/mac_stage.cpp
+                 src/advisor/mac_stage_load.cpp src/backend/metal/stage_ranges.cpp)
+  target_include_directories(ragon-mac-stage-load-tests PRIVATE src)
+  target_link_libraries(ragon-mac-stage-load-tests PRIVATE nlohmann_json::nlohmann_json Threads::Threads)
+  add_test(NAME mac_stage_load COMMAND ragon-mac-stage-load-tests)
+  # The command over it, `ragon-mac-stage`, with its switch on and off; the program itself is Metal's (metal.cmake).
+  add_executable(ragon-mac-stage-command-tests tests/mac_stage_command_tests.cpp src/advisor/mac_stage.cpp
+                 src/advisor/mac_stage_load.cpp src/advisor/mac_stage_run.cpp src/backend/metal/stage_ranges.cpp)
+  target_include_directories(ragon-mac-stage-command-tests PRIVATE src)
+  target_link_libraries(ragon-mac-stage-command-tests PRIVATE nlohmann_json::nlohmann_json Threads::Threads)
+  add_test(NAME mac_stage_command COMMAND ragon-mac-stage-command-tests)
+endif()
+add_executable(ragon-glm53-linear-order-tests bench/glm53_linear/order_test.cpp)  # host only: the blocked projection's order
+target_include_directories(ragon-glm53-linear-order-tests PRIVATE src)
+add_test(NAME glm53_linear_order COMMAND ragon-glm53-linear-order-tests)
+add_executable(glm53-linear-bench-fixture EXCLUDE_FROM_ALL bench/glm53_linear/bench_fixture.cpp)
+target_include_directories(glm53-linear-bench-fixture PRIVATE bench/glm53_linear/test_device src)
+add_glm53_linear_check(glm53_linear_host_check glm53-linear-bench-fixture)
+add_test(NAME glm53_linear_bench_faults COMMAND ${Python3_EXECUTABLE}
+         ${CMAKE_CURRENT_SOURCE_DIR}/bench/glm53_linear/bench_faults.py $<TARGET_FILE:glm53-linear-bench-fixture>)
+foreach(projection IN ITEMS all_fast kda dsa)
+  add_test(NAME glm53_linear_bench_gate_${projection} COMMAND ${Python3_EXECUTABLE}
+           ${CMAKE_CURRENT_SOURCE_DIR}/bench/glm53_linear/bench_faults.py $<TARGET_FILE:glm53-linear-bench-fixture> ${projection})
+endforeach()
 
 add_executable(ragon-mini-http-tests tests/mini_http_tests.cpp src/serve/mini_http.cpp)
 target_include_directories(ragon-mini-http-tests PRIVATE src)
 target_link_libraries(ragon-mini-http-tests PRIVATE Threads::Threads)
 add_test(NAME mini_http COMMAND ragon-mini-http-tests)
+add_request_span_test()
 # host only: the --fair-pairing merge gate (bench/agentlong/fair_gate.py)
 add_test(NAME fair_gate COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/bench/agentlong/fair_gate_test.py)
 add_test(NAME fork_bench COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/bench/fork/fork_bench_test.py)
@@ -282,6 +358,7 @@ add_test(NAME validate_selftest COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SO
 # GLM-5.3-Flash ladder rungs a and b without weights (docs/glm53-advisor-seq.md section 7).
 add_test(NAME glm53_manifest COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53/test_manifest.py)
 add_test(NAME glm53_ref_layers COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53/ref_layers.py)
+add_test(NAME glm53_w8_pack COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53/w8_pack.py)
 add_test(NAME glm53_nvfp4 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53/nvfp4.py)
 add_test(NAME glm53_ref_real COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53/test_ref_real.py)
 add_test(NAME glm53_audit_dsa COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53/test_audit_dsa.py)
@@ -290,6 +367,8 @@ add_test(NAME glm53_ref_compare COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SO
 add_test(NAME glm53_ref_f5 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/glm53_ref/f5_test.py)
 add_test(NAME glm53_ref_draft COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53/ref_draft.py)
 add_test(NAME glm53_draft_head_k COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/bench/glm53/draft_head_k_test.py)
+# host only: tests/server/test_cache_break.py against a stand-in server with a right log and with wrong ones (needs pytest)
+add_test(NAME server_log_selftest COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/server_log_selftest.py)
 # host only: the serving gate's pass rule and ballast sizing (bench/gate, docs/serving-gate.md)
 add_test(NAME serving_gate COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/bench/gate/gate_test.py)
 
@@ -357,7 +436,7 @@ set_tests_properties(glm53_tokenizer PROPERTIES SKIP_RETURN_CODE 77)
 # The API layer without the HTTP library, so it is testable on its own.
 # Image decoding (VISION §20.3 (c)): libpng, libwebp, libjpeg-turbo from the distribution; nvJPEG opened at run time.
 pkg_check_modules(IMAGE_LIBS REQUIRED IMPORTED_TARGET libpng libwebp libjpeg)
-add_library(ragon_api STATIC src/serve/api.cpp src/serve/image_input.cpp src/serve/host_memory.cpp)
+add_library(ragon_api STATIC src/serve/api.cpp src/serve/image_input.cpp src/serve/host_memory.cpp src/serve/request_span.cpp)
 target_link_libraries(ragon_api PUBLIC ragon_core ragon_tokenizer PkgConfig::IMAGE_LIBS ${CMAKE_DL_LIBS})
 
 # ragon-run: token ids or text in, tokens out; the correctness and speed harness.
@@ -400,7 +479,7 @@ add_test(NAME kernels COMMAND ragon-kernel-tests)
 
 # GLM-5.3-Flash layer kernels, one file per kind (src/core/glm53/<kind>.cu with tests/glm53_<kind>_tests.cu), each
 # checked against the fixtures tests/glm53/fixtures.py writes into the build directory (docs/glm53-advisor-seq.md).
-set(GLM53_KINDS mhc linear kda moe dsa)
+set(GLM53_KINDS mhc linear kda moe dsa w8)
 add_test(NAME glm53_fixtures COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53/fixtures.py
          ${CMAKE_CURRENT_BINARY_DIR}/glm53_fixtures)
 set_tests_properties(glm53_fixtures PROPERTIES FIXTURES_SETUP glm53_fixtures)
@@ -416,6 +495,50 @@ foreach(k ${GLM53_KINDS})
   add_test(NAME glm53_${k} COMMAND ragon-glm53-${k}-tests ${CMAKE_CURRENT_BINARY_DIR}/glm53_fixtures)
   set_tests_properties(glm53_${k} PROPERTIES FIXTURES_REQUIRED glm53_fixtures)
 endforeach()
+# The 8-bit test must see each 8-bit kernel run: with one launch replaced by an empty kernel (RAGON_PROBE_SKIP), its
+# line is a FAIL. A test that shared the two arms' scratch passed with the mHC and MLA kernels missing.
+foreach(s "glm53_w8_pack=device pack == host rule .q." "glm53_linear_w8=lossless: linear == BF16 bits"
+          "glm53_linear_w8_f32=lossless: linear F32 out == BF16 bits" "glm53_embed_w8=lossless: embed == BF16 bits"
+          "glm53_mhc_project_w8=lossless: mhc_pre == BF16 bits"
+          "glm53_index_append_w8=lossless: dsa_append ape == BF16 bits"
+          "glm53_mla_absorb_w8=lossless: dsa_attend kv_b == BF16 bits"
+          "glm53_mla_expand_w8=lossless: dsa_attend kv_b == BF16 bits")
+  string(FIND "${s}" "=" eq)
+  string(SUBSTRING "${s}" 0 ${eq} launch)
+  math(EXPR eq "${eq} + 1")
+  string(SUBSTRING "${s}" ${eq} -1 line)
+  add_test(NAME glm53_w8_skip_${launch} COMMAND ragon-glm53-w8-tests ${CMAKE_CURRENT_BINARY_DIR}/glm53_fixtures)
+  set_tests_properties(glm53_w8_skip_${launch} PROPERTIES FIXTURES_REQUIRED glm53_fixtures
+                       ENVIRONMENT "RAGON_PROBE_SKIP=${launch}" PASS_REGULAR_EXPRESSION "w8 ${line} +FAIL")
+endforeach()
+# The stage loader on small checkpoints (tests/glm53/tiny_ckpt.py): both weight forms, and the refusals; what the
+# plan refuses once more with no GPU visible, since it is refused before the device is touched.
+add_executable(ragon-glm53-loader-tests tests/glm53_loader_tests.cu)
+target_include_directories(ragon-glm53-loader-tests PRIVATE tests)
+target_link_libraries(ragon-glm53-loader-tests PRIVATE ragon_core)
+add_test(NAME glm53_tiny_ckpt COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53/tiny_ckpt.py
+         ${CMAKE_CURRENT_BINARY_DIR}/glm53_tiny_ckpt)
+set_tests_properties(glm53_tiny_ckpt PROPERTIES FIXTURES_SETUP glm53_tiny_ckpt)
+add_test(NAME glm53_loader COMMAND ragon-glm53-loader-tests ${CMAKE_CURRENT_BINARY_DIR}/glm53_tiny_ckpt)
+add_test(NAME glm53_loader_plan_no_gpu
+         COMMAND ragon-glm53-loader-tests ${CMAKE_CURRENT_BINARY_DIR}/glm53_tiny_ckpt plan)
+set_tests_properties(glm53_loader glm53_loader_plan_no_gpu PROPERTIES FIXTURES_REQUIRED glm53_tiny_ckpt)
+set_tests_properties(glm53_loader_plan_no_gpu PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=;HIP_VISIBLE_DEVICES=")
+# The blocked BF16 projection for prompt chunks: its bits are the row kernel's, so it needs the same flag
+# (glm53_linear and
+# glm53_linear_launches_* test the choice between the two). The bench compares both kernels' bits; without --check,
+# their times.
+target_sources(ragon_core PRIVATE src/core/glm53/linear_blocked.cu)
+set_source_files_properties(src/core/glm53/linear_blocked.cu PROPERTIES COMPILE_OPTIONS -fmad=false)
+add_executable(glm53-linear-bench bench/glm53_linear/bench.cu)
+target_link_libraries(glm53-linear-bench PRIVATE ragon_core)
+add_glm53_linear_check(glm53_linear_wide glm53-linear-bench)
+# Which of the two kernels a projection launches: the bits are equal, so each run replaces one by an empty kernel.
+foreach(kernel IN ITEMS blocked row)
+  add_test(NAME glm53_linear_launches_${kernel} COMMAND ragon-glm53-linear-tests --skipped ${kernel})
+endforeach()
+set_tests_properties(glm53_linear_launches_blocked PROPERTIES ENVIRONMENT "RAGON_PROBE_SKIP=glm53_blocked_*")
+set_tests_properties(glm53_linear_launches_row PROPERTIES ENVIRONMENT "RAGON_PROBE_SKIP=glm53_linear_*")
 # Rung c: a stage of the real checkpoint against tests/glm53/ref_real.py's dumps (needs both; not a ctest).
 add_executable(ragon-glm53-stage-check tests/glm53_stage_check.cu)
 target_include_directories(ragon-glm53-stage-check PRIVATE tests)
@@ -433,6 +556,21 @@ if(TARGET ragon_pair)
     target_sources(ragon-glm53-pair PRIVATE tools/glm53_pair_memory_host.cpp src/serve/host_memory.cpp)
   endif()
   target_link_libraries(ragon-glm53-pair PRIVATE ragon_pair ragon_core ragon_tokenizer)
+  add_test(NAME glm53_pair_unknown_option COMMAND ragon-glm53-pair --linear reference)
+  set_tests_properties(glm53_pair_unknown_option PROPERTIES PASS_REGULAR_EXPRESSION "unknown option --linear")
+  # The matrices' form without --weights is bf16, in the help and in what a stage plans; w8 is had by name. No GPU: the
+  # preflight stops before the device (it needs 10 GiB of free host memory, as any stage does).
+  add_test(NAME glm53_pair_help COMMAND ragon-glm53-pair --help)
+  set_tests_properties(glm53_pair_help PROPERTIES PASS_REGULAR_EXPRESSION "default bf16")
+  set(preflight ragon-glm53-pair --ckpt ${CMAKE_CURRENT_BINARY_DIR}/glm53_tiny_ckpt/good --stage 1 --layers 3-4
+      --stage-cuts 3 --listen 127.0.0.1:1 --link-key none --link-peers none --preflight-only)
+  add_test(NAME glm53_pair_weights_default COMMAND ${preflight})
+  add_test(NAME glm53_pair_weights_w8 COMMAND ${preflight} --weights w8)
+  set_tests_properties(glm53_pair_weights_default PROPERTIES PASS_REGULAR_EXPRESSION "plans .* bf16 weights")
+  set_tests_properties(glm53_pair_weights_w8 PROPERTIES PASS_REGULAR_EXPRESSION "plans .* w8 weights")
+  set_tests_properties(glm53_pair_weights_default glm53_pair_weights_w8 PROPERTIES FIXTURES_REQUIRED glm53_tiny_ckpt
+                       ENVIRONMENT "RAGON_ADVISOR_WINDOWS_PAIR=1;CUDA_VISIBLE_DEVICES=;HIP_VISIBLE_DEVICES=")
+  add_dependencies(check ragon-glm53-pair)
   # Context reuse on the real kernels: resumed against uncached on the synthetic checkpoint (needs it; not a ctest).
   add_executable(ragon-glm53-reuse-check tests/glm53_reuse_check.cu src/advisor/glm53_stage.cu)
   target_link_libraries(ragon-glm53-reuse-check PRIVATE ragon_pair ragon_core)
@@ -516,10 +654,26 @@ set_tests_properties(validate_gb10 PROPERTIES LABELS validate)
 add_custom_target(validate COMMAND ${CMAKE_CTEST_COMMAND} -L validate --output-on-failure USES_TERMINAL)
 add_dependencies(validate ragon-run)
 if(TARGET ragon-serve)
-  add_test(NAME tiny_chat COMMAND ${CMAKE_COMMAND} -E env RAGON_SERVE_BIN=$<TARGET_FILE:ragon-serve>
-           ${Python3_EXECUTABLE} -m pytest -q ${CMAKE_CURRENT_SOURCE_DIR}/tests/server/tiny_chat.py)
-  set_tests_properties(tiny_chat PROPERTIES LABELS validate TIMEOUT 90)
+  # Each file starts the built server on a generated checkpoint. None is gated on a build option: a server built
+  # without RAGON_GRAMMAR fails tiny_structured. One at a time: they share the GPU, and tiny_memory_gate moves the
+  # host's available memory.
+  foreach(t tiny_chat tiny_chat_fields tiny_structured tiny_context_limit tiny_sessions tiny_memory_gate tiny_request_span)
+    add_test(NAME ${t} COMMAND ${CMAKE_COMMAND} -E env RAGON_SERVE_BIN=$<TARGET_FILE:ragon-serve>
+             ${Python3_EXECUTABLE} -m pytest -q ${CMAKE_CURRENT_SOURCE_DIR}/tests/server/${t}.py)
+    set_tests_properties(${t} PROPERTIES LABELS validate TIMEOUT 120 RUN_SERIAL TRUE)
+  endforeach()
   add_dependencies(validate ragon-serve)
+  add_test(NAME tiny_kv_pool COMMAND ${CMAKE_COMMAND} -E env RAGON_SERVE_BIN=$<TARGET_FILE:ragon-serve>
+           ${Python3_EXECUTABLE} -m pytest -q ${CMAKE_CURRENT_SOURCE_DIR}/tests/server/tiny_kv_pool.py)
+  set_tests_properties(tiny_kv_pool PROPERTIES LABELS validate TIMEOUT 90)
+  add_test(NAME tiny_drafter COMMAND ${CMAKE_COMMAND} -E env RAGON_SERVE_BIN=$<TARGET_FILE:ragon-serve>
+           ${Python3_EXECUTABLE} -m pytest -q ${CMAKE_CURRENT_SOURCE_DIR}/tests/server/tiny_drafter.py)
+  set_tests_properties(tiny_drafter PROPERTIES LABELS validate TIMEOUT 240)
+  add_test(NAME tiny_tokenizer COMMAND ${CMAKE_COMMAND} -E env RAGON_SERVE_BIN=$<TARGET_FILE:ragon-serve>
+           RAGON_TOKENIZE_BIN=$<TARGET_FILE:ragon-tokenize> RAGON_TEMPLATE_BIN=$<TARGET_FILE:ragon-template>
+           ${Python3_EXECUTABLE} -m pytest -q ${CMAKE_CURRENT_SOURCE_DIR}/tests/server/tiny_tokenizer.py)
+  set_tests_properties(tiny_tokenizer PROPERTIES LABELS validate TIMEOUT 120)
+  add_dependencies(validate ragon-tokenize ragon-template)
 endif()
 else()
   # A warning, not a note: on a GPU box this means nvcc is not on PATH and no engine binary is built.
@@ -536,5 +690,4 @@ foreach(t IN LISTS _ragon_tests)
 endforeach()
 get_property(_ragon_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
 list(FILTER _ragon_targets INCLUDE REGEX "-tests$")
-add_custom_target(check COMMAND ${CMAKE_CTEST_COMMAND} -L check --output-on-failure USES_TERMINAL)
 add_dependencies(check ${_ragon_targets})

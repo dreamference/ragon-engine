@@ -76,6 +76,7 @@
 
 #include "backend/metal/model.hpp"
 #include "core/constraint.hpp"
+#include "core/mac_memory.hpp"
 #include "core/sampling.hpp"
 #include "core/session_start.hpp"
 #include "core/walk.hpp"
@@ -941,11 +942,12 @@ struct Server {
   int keepalive_ms = 15000;
   long started = std::time(nullptr);
   long admit_reserve_mb = 0;              // --admit-reserve-mb: 503 host_memory_low below it (0: off)
+  ragon::MacMemory at_ready;              // the Mac's memory once the server was loaded (mac_request_mb)
   std::atomic<long> memory_refusals{0};
   int sessions = 0, sessions_planned = 0;  // the start's session slots, and the count its Mac's tier plans
   std::string sessions_note;              // metal_sessions_note: why a default start has fewer; empty when it has all
   int ane_channels = 0;                   // the Neural Engine split's channels (0: off)
-  std::string ane_note;                   // why the start's memory turned the split off; empty otherwise
+  std::string ane_note;                   // why the start's memory or the GPU's default turned the split off; empty otherwise
 #ifdef RAGON_HAS_GRAMMAR
   // Structured output: the vocabulary as the grammar sees it and the compiler (its cache locked inside); null: off.
   const ragon::grammar::Vocab* grammar_vocab = nullptr;
@@ -981,7 +983,8 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
   // --admit-reserve-mb a generation request is answered 503 host_memory_low with Retry-After before anything is
   // parsed or queued; a request already running is not touched.
   if (S.admit_reserve_mb > 0) {
-    const std::string why = refuse_request(host_available_mb(), S.admit_reserve_mb);
+    const long available_mb = ragon::mac_request_mb(ragon::read_mac_memory(), S.at_ready, host_available_mb());
+    const std::string why = refuse_request(available_mb, S.admit_reserve_mb);
     if (!why.empty()) {
       S.memory_refusals.fetch_add(1);
       std::fprintf(stderr, "request refused: %s\n", why.c_str());
@@ -1317,7 +1320,7 @@ void handle(Server& S, int fd) {
     gauge("ragon:sessions_planned", S.sessions_planned,
           "Session slots this Mac's tier plans (or --sessions); more than ragon:sessions when memory was short at start.");
     gauge("ragon:neural_engine_channels", S.ane_channels,
-          "Intermediate channels of the Neural Engine split; 0 when it is off (no room beside the sessions, or not set up).");
+          "Intermediate channels of the Neural Engine split; 0 when it is off (no room beside the sessions, off by default on this GPU, or not set up).");
     write_all(fd, head_of(200, "text/plain; version=0.0.4", long(out.size())) + out);
     return;
   }
@@ -1642,6 +1645,9 @@ int main(int argc, char** argv, char** envp) {
       std::perror("bind/listen");
       return 1;
     }
+    S.at_ready = ragon::mac_ready_memory(ragon::read_mac_memory,
+                                         [](int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); });
+    std::fprintf(stderr, "metal serve: %s\n", mac_ready_line(S.at_ready, host_available_mb()).c_str());
     std::fprintf(stderr, "metal serve: listening on %s:%d\n", host.c_str(), port);
     std::fflush(stderr);
     for (;;) {

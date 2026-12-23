@@ -1632,7 +1632,7 @@ void Engine::speculate_batch(std::span<SeqStep> seqs) {
   int nd = 0;
   for (const SeqStep& q : seqs) {
     if (q.session < 0 || q.session >= sessions() || !q.params) throw std::runtime_error("speculate_batch: bad entry");
-    if (q.drafter_off ? !(can_step_batch(q.session) && drafter_off(q.session, *q.params) && !constrained(q.session))
+    if (q.drafter_off ? !(can_step_batch(q.session) && drafter_off(q.session, *q.params) && !masked_next(q.session))
                       : !can_batch(q.session, *q.params))
       throw std::runtime_error("speculate_batch: a sequence cannot join the batch");
     if (!q.drafter_off && &q != &seqs[nd]) throw std::runtime_error("speculate_batch: a drafting sequence after a rider");
@@ -1864,6 +1864,14 @@ void Engine::speculate_batch(std::span<SeqStep> seqs) {
     verify_batch_launch(plans, V);
   }
   fused_off.reset();
+  std::vector<std::vector<float>> own(n);  // the whole row of each rider that keeps its own draw
+  for (int i = nd; i < n; ++i) {
+    if (!own_draw(seqs[i])) continue;
+    own[i].resize(vocab);
+    check(gpu::memcpy_async(own[i].data(), logits_dev_ + size_t(plans[i].row0) * vocab, vocab * sizeof(float), gpu::kD2H,
+                          stream_),
+          "rider row");
+  }
   check(gpu::stream_sync(stream_), "verify");
   for (size_t i = 0; i < plans.size(); ++i) {
     StepPlan& sp = plans[i];
@@ -1874,8 +1882,12 @@ void Engine::speculate_batch(std::span<SeqStep> seqs) {
         const float* vals = pin_->topk_vals + at;
         const int* ids = pin_->topk_ids + at;
         if (p.seed != 0 && p.temperature > 0.f) sp.s->rng.seed(p.seed + sp.s->history.size() + 1);
-        require_finite_topk({vals, size_t(sp.K)}, {ids, size_t(sp.K)}, static_cast<int>(vocab));
         sp.accepted = 0;
+        if (!own[i].empty()) {  // no penalties here (can_speculate), so the output so far does not matter
+          sp.next = sample_logits(own[i], p, {}, sp.s->rng);
+          continue;
+        }
+        require_finite_topk({vals, size_t(sp.K)}, {ids, size_t(sp.K)}, static_cast<int>(vocab));
         sp.next = sp.K == 1 && sp.greedy ? ids[0] : sample_topk({vals, size_t(sp.K)}, {ids, size_t(sp.K)}, p, sp.s->rng);
         continue;
       }
@@ -1981,17 +1993,17 @@ void Engine::speculate_batch(std::span<SeqStep> seqs) {
     }
     if (sp.ride) {
       seqs[i].out = {sp.next};
-      continue;
+    } else {
+      // The batch's wall times, charged to each sequence in it (its step period).
+      sp.s->spec.draft_seconds += draft_s;
+      sp.s->spec.verify_seconds += verify_s;
+      sp.s->spec.commit_seconds += commit_s;
+      sp.s->spec.batched_steps += 1;
+      plan_count(sp);
+      seqs[i].out.assign(sp.rows.begin() + 1, sp.rows.begin() + sp.accepted + 1);
+      seqs[i].out.push_back(sp.next);
     }
-    // The batch's wall times, charged to each sequence in it (its step period).
-    sp.s->spec.draft_seconds += draft_s;
-    sp.s->spec.verify_seconds += verify_s;
-    sp.s->spec.commit_seconds += commit_s;
-    sp.s->spec.batched_steps += 1;
-    plan_count(sp);
-    seqs[i].out.assign(sp.rows.begin() + 1, sp.rows.begin() + sp.accepted + 1);
-    seqs[i].out.push_back(sp.next);
-    if (sp.s->constraint) {  // structured output: the real constraint follows its committed tokens, as speculate()'s
+    if (sp.s->constraint) {  // the real constraint follows its committed tokens, a rider's too, as speculate()'s
       try {
         for (int t : seqs[i].out) constraint_advance(*sp.s, t);
       } catch (const ConstraintError&) {

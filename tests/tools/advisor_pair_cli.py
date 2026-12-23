@@ -1,5 +1,6 @@
 """Run the native CLI with CPU layers, real links and separate stage stores."""
 
+import ctypes
 import hashlib
 import json
 import os
@@ -10,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import ExitStack
+from functools import partial
 from pathlib import Path
 
 BINARY, KEYGEN, WINDOWS_BINARY = sys.argv[1:4]
@@ -17,6 +19,22 @@ del sys.argv[1:4]
 
 PAIR, CHAIN = "RAGON_ADVISOR_WINDOWS_PAIR", "RAGON_ADVISOR_MAC_CHAIN"
 OFF, PAIR_ON, CHAIN_ON = {PAIR: "0"}, {PAIR: "1"}, {CHAIN: "1"}
+
+
+def obey_file_modes(root):
+    """In a child of root, before exec: give up reading files of any mode, on every system."""
+    prctl = getattr(ctypes.CDLL(None), "prctl", None)
+    # Linux: PR_CAPBSET_DROP of CAP_DAC_OVERRIDE and CAP_DAC_READ_SEARCH.
+    if prctl and not any(prctl(24, right, 0, 0, 0) for right in (1, 2)):
+        return
+    try:
+        for path in (root, *root.rglob("*")):
+            os.chown(path, 65534, 65534)
+        os.setgroups([])
+        os.setgid(65534)
+        os.setuid(65534)
+    except PermissionError:
+        pass  # This root has no such rights either; the test's own checks tell.
 
 
 class StageCli(unittest.TestCase):
@@ -86,7 +104,7 @@ class StageCli(unittest.TestCase):
             ports[i] = (sock, f"localhost:{sock.getsockname()[1]}")
         bounds = [0, *cuts, 4]
 
-        def launch(i, *extra, switches=None):
+        def launch(i, *extra, switches=None, preexec_fn=None):
             args = [
                 BINARY,
                 "--ckpt",
@@ -133,6 +151,7 @@ class StageCli(unittest.TestCase):
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 env={**env, **switches},
+                preexec_fn=preexec_fn,
             )
 
             def cleanup():
@@ -203,6 +222,67 @@ class StageCli(unittest.TestCase):
         run = subprocess.run(common, env=env, capture_output=True, text=True, timeout=10)
         self.assertEqual(run.returncode, 2, run.stderr)
         self.assertIn("--preflight-only needs shared stage cuts", run.stderr)
+
+    def test_answer_file_is_read_before_the_load(self):
+        """An --out this run cannot read may hold another run's answers: refused, as those answers are."""
+        out = self.root / "answers.jsonl"
+        row = '{"prompt_id":"0","effort":"max","run":{"build":"another"}}\n'
+        launch = self.launcher(self.stores(2, "index"), (2,))
+
+        def run(text, mode):
+            if out.exists():
+                out.chmod(0o600)
+            out.write_text(text)
+            out.chmod(mode)
+            setup = partial(obey_file_modes, self.root) if os.geteuid() == 0 else None
+            proc = launch(0, "--out", out, "--preflight-only", preexec_fn=setup)
+            _, stderr = proc.communicate(timeout=5)
+            out.chmod(0o600)
+            self.assertEqual(out.read_text(), text)
+            return proc.returncode, stderr
+
+        code, stderr = run("", 0o600)
+        self.assertEqual(code, 0, stderr)
+        self.assertIn("stage 0: plans", stderr)
+        code, stderr = run(row, 0o600)
+        self.assertEqual(code, 5, stderr)
+        self.assertIn("holds another run's answers", stderr)
+        for text in (row, ""):
+            code, stderr = run(text, 0o200)
+            self.assertEqual(code, 2, stderr)
+            self.assertIn(f"cannot open {out} to read and append", stderr)
+            self.assertNotIn("stage 0: plans", stderr)
+
+    def test_weight_form(self):
+        """bf16 (the default) and w8 answer differently: neither resumes the other's file, a mixed pair never pairs."""
+        dirs = self.stores(2, "full")
+        out = self.root / "answers.jsonl"
+        result = self.start_chain(dirs, [2], shared=False, extra={0: ["--out", out]})
+        self.assertEqual(result[0], 0, result[2])
+        text = out.read_text()
+        self.assertEqual([json.loads(line)["run"]["weights"] for line in text.splitlines()], ["bf16"] * 3)
+        launch = self.launcher(dirs, [2], shared=False, up_wait=1)
+        forbid = {**OFF, "FIXTURE_FORBID_LOAD": "1"}
+        # The same form passes the file and goes on to the load; the other one stops before the memory plan.
+        for form, code, message in (("bf16", 2, "unexpected stage load"), ("w8", 5, "holds another run's answers")):
+            with self.subTest(form=form):
+                proc = launch(0, "--out", out, "--weights", form, switches=forbid)
+                _, stderr = proc.communicate(timeout=5)
+                self.assertEqual(proc.returncode, code, stderr)
+                self.assertIn(message, stderr)
+                self.assertEqual("stage 0: plans" in stderr, form == "bf16", stderr)
+                self.assertEqual(out.read_text(), text)
+        for shared in (False, True):
+            for forms in (("w8", None), (None, "w8"), ("w8", "w8")):  # None: started without --weights
+                with self.subTest(shared=shared, forms=forms):
+                    extra = {i: ["--weights", form] for i, form in enumerate(forms) if form}
+                    result = self.start_chain(dirs, [2], shared=shared, extra=extra, up_wait=1)
+                    if forms[0] == forms[1]:
+                        self.check_answers(result)
+                        continue
+                    self.assertEqual(result[0], 3, result[2])
+                    self.assertFalse(result[1].strip())
+                    self.assertIn("model manifest", result[2])
 
     def test_windows_memory_preflight(self):
         dirs = self.stores(2, "pack")

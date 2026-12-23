@@ -1,10 +1,18 @@
 #include "advisor/pair_run.hpp"
 
 #include <openssl/evp.h>
+#ifdef _WIN32
+#include <share.h>
+#include <stdlib.h>
+#else
+#include <sys/file.h>
+#endif
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -12,6 +20,7 @@
 #include <sstream>
 
 #include "advisor/pair.hpp"
+#include "advisor/reuse.hpp"
 
 namespace ragon::advisor {
 namespace fs = std::filesystem;
@@ -28,13 +37,6 @@ std::string hex(const unsigned char* b, unsigned n) {
   return out;
 }
 
-std::string sha256_hex(const std::string& s) {
-  unsigned char md[EVP_MAX_MD_SIZE];
-  unsigned int n = 0;
-  EVP_Digest(s.data(), s.size(), md, &n, EVP_sha256(), nullptr);
-  return hex(md, n);
-}
-
 std::string read_all(const fs::path& path) {
   std::ifstream f(path, std::ios::binary);
   if (!f) throw std::runtime_error("cannot read " + path.string());
@@ -43,7 +45,32 @@ std::string read_all(const fs::path& path) {
   return ss.str();
 }
 
+// Open for reading and appending, and locked against a second writer; null with `*busy` set when another run holds it.
+std::FILE* open_locked(const std::string& path, bool* busy) {
+#ifdef _WIN32
+  std::FILE* f = _fsopen(path.c_str(), "a+b", _SH_DENYWR);  // the share mode is the lock
+  *busy = !f && _doserrno == 32;                            // ERROR_SHARING_VIOLATION
+  return f;
+#else
+  std::FILE* f = std::fopen(path.c_str(), "a+b");
+  if (!f || flock(fileno(f), LOCK_EX | LOCK_NB) == 0) return f;
+  const int why = errno;
+  std::fclose(f);
+  *busy = why == EWOULDBLOCK;
+  errno = why;
+  return nullptr;
+#endif
+}
+
 }  // namespace
+
+std::string sha256_hex(const std::string& s) {
+  unsigned char md[EVP_MAX_MD_SIZE];
+  unsigned int n = 0;
+  if (EVP_Digest(s.data(), s.size(), md, &n, EVP_sha256(), nullptr) != 1 || n != 32)
+    throw std::runtime_error("cannot compute SHA-256");
+  return hex(md, n);
+}
 
 std::string ids_sha256(const std::vector<uint32_t>& ids) {
   std::string dumped = "[";
@@ -150,6 +177,45 @@ StageCheckpoint stage_checkpoint(const std::string& dir, int stage, const fs::pa
 
 nlohmann::ordered_json checkpoint_identity(const std::string& dir) {
   return stage_checkpoint(dir, -1).identity;
+}
+
+AnswerFile open_answers(const std::string& path) {
+  bool busy = false;
+  std::FILE* f = open_locked(path, &busy);
+  if (busy) throw RunMismatch(path + " is being written by another run");
+  if (!f) throw std::runtime_error("cannot open " + path + " to read and append: " + std::strerror(errno));
+  AnswerFile a{{f, [](std::FILE* p) { std::fclose(p); }}, {}};
+  // "a+" starts to read at the end of the file on macOS, at its beginning elsewhere.
+  bool ok = std::fseek(f, 0, SEEK_SET) == 0;
+  char buf[1 << 16];
+  for (size_t n; ok && (n = std::fread(buf, 1, sizeof buf, f)) > 0;) a.text.append(buf, n);
+  ok = ok && !std::ferror(f) && std::fseek(f, 0, SEEK_END) == 0;
+  if (!ok) throw std::runtime_error("cannot read " + path + ": " + std::strerror(errno));
+  return a;
+}
+
+std::string link_manifest(const PairSettings& s) {
+  const bool shared = !s.stage_cuts.empty();
+  std::string m = "glm53 ckpt " + s.ckpt.dump() +
+                  (shared ? " stage cuts " + nlohmann::json(s.stage_cuts).dump() : " cut " + std::to_string(s.cut)) +
+                  " of " + std::to_string(s.layers) + " weights " + glm53_weight_format_name(s.weights);
+  if (s.reuse_bytes > 0) m += " reuse " + std::to_string(PrefixReuse::kStride);
+  if (shared || s.reuse_bytes > 0) m += " chunk " + std::to_string(s.chunk);
+  return m;
+}
+
+nlohmann::ordered_json run_identity(const PairSettings& s, const std::string& build_sha256) {
+  nlohmann::ordered_json r;
+  r["build"] = build_sha256;
+  r["ckpt"] = s.ckpt;
+  r["cut"] = s.cut;
+  if (!s.stage_cuts.empty()) r["stage_cuts"] = s.stage_cuts;
+  r["layers"] = s.layers;
+  r["weights"] = glm53_weight_format_name(s.weights);
+  r["max_chunk"] = s.chunk;
+  // A run with reuse is another arm of an A/B: its answers must not be taken for a run's without it.
+  if (s.reuse_bytes > 0) r["reuse_mb"] = s.reuse_bytes >> 20;
+  return r;
 }
 
 AnsweredMap read_answered(std::istream& in, const nlohmann::ordered_json& run) {
