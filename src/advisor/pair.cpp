@@ -443,13 +443,15 @@ void Driver::converse(const std::vector<uint32_t>& prompt, const GenerateConfig&
   } catch (const std::bad_alloc&) {
     a.code = Code::kOom;
     a.why = kOutOfMemory;
+    a.tokens.resize(std::min(a.tokens.size(), a.picks.size()));  // a last token whose pick found no memory
     return finish(Answer::End::kFailed);
   } catch (const std::exception& e) {
     a.code = Code::kProtocol;
     try {
       a.why = std::string("stage 0: ") + e.what();
-    } catch (const std::bad_alloc&) {
-      a.why.clear();
+    } catch (const std::bad_alloc&) {  // no memory for the text: that is the failure to report
+      a.code = Code::kOom;
+      a.why = kOutOfMemory;
     }
     return finish(Answer::End::kFailed);
   }
