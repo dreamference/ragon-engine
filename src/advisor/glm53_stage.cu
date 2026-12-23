@@ -69,11 +69,15 @@ size_t Glm53StageModel::plan_bytes(const std::string& dir, int first, int last, 
   const ragon::Glm53Stage st{index < 0 ? int(first != 0) : index, first, last + 1, first == 0, head, head && draft > 0};
   const Glm53LoadPlan lp = Glm53Weights::plan(dir, cfg, st, format, local_shards);
   const size_t rows = size_t(max_chunk) * cfg.hc_mult * cfg.hidden * 2 + size_t(max_chunk) * sizeof(int);
-  return lp.held + lp.transient + Glm53Model::scratch_plan(cfg, st, max_chunk, max_context) +
-         size_t(sessions) * Glm53Model::session_plan(cfg, st, max_context, draft > 0 ? draft + 1 : 0) + rows +
-         // The head's logits twice: logits_ on the device and host_logits_ (unified memory counts against the same pool).
-         (st.head ? 2 * size_t(draft + 1) * cfg.vocab * 4 : 0) +
-         (st.draft ? size_t(max_chunk) * cfg.hidden * 2 : 0);
+  const size_t run = Glm53Model::scratch_plan(cfg, st, max_chunk, max_context) +
+                     size_t(sessions) * Glm53Model::session_plan(cfg, st, max_context, draft > 0 ? draft + 1 : 0) + rows +
+                     // The head's logits twice: logits_ on the device and host_logits_ (unified memory counts against
+                     // the same pool).
+                     (st.head ? 2 * size_t(draft + 1) * cfg.vocab * 4 : 0) +
+                     (st.draft ? size_t(max_chunk) * cfg.hidden * 2 : 0);
+  // Rule: the load's buffers and the run's never stand together (Glm53Weights frees its own before the constructor
+  // takes any of these), so the stage needs the larger. The sum asked for up to 384 MiB that are never in use.
+  return lp.held + std::max(lp.transient, run);
 }
 
 #ifdef _WIN32
