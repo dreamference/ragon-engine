@@ -366,6 +366,18 @@ void small(Queue& q, const std::string& dir) {
   const fn::LayerRange other(q, *stage.weights, *stage.buffers, kRoot, 0, 2, 1, 8, budget);
   fn::RangeState theirs = other.state(q);
   refuse("another range's state", [&] { range.encode(q, h, rows, theirs, 1); });
+  // A later layer's state is judged before the first layer moves on.
+  state.pos = 0;
+  View& index = state.layers[1].sparse.index;
+  const View right = index;
+  index = q.alloc(16);
+  refuse("a later layer's state that is too small", [&] { range.encode(q, h, rows, state, 1); });
+  index = right;
+  // A pass that breaks off has moved some layers on: its state is refused from then on.
+  fn::RangeState broken = range.state(q);
+  refused<std::runtime_error>("a pass that breaks off", [&] { range.encode(q, h, rows, broken, 1, [](uint32_t) { throw std::runtime_error("stop"); }); });
+  q.sync();
+  refuse("the state it leaves", [&] { range.encode(q, h, rows, broken, 1); });
   // The table's injection with one tensor left out is no layer without an injection.
   const auto without = [&](const std::string& part) {
     const Stage less(q, t, dir, [&](const std::string& name) { return name.starts_with(kLayers) && name.find(part) == std::string::npos; });

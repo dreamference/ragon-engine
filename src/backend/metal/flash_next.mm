@@ -76,11 +76,15 @@ State DeltaNetBlock::state(Queue& q) const {
   return {q.alloc(size_t(3) * shape_.conv() * 4), q.alloc(size_t(shape_.values()) * shape_.Dk * 4)};
 }
 
+void DeltaNetBlock::check(const State& state) const {
+  need(state.conv, uint64_t(3) * shape_.conv() * 4, "the taps' state");
+  need(state.S, uint64_t(shape_.values()) * shape_.Dk * 4, "the recurrent state");
+}
+
 void DeltaNetBlock::encode(Queue& q, View h, const State& state, const Scratch& t, uint32_t T) const {
   const Shape& s = shape_;
   fits(t, widths(s), T);
-  need(state.conv, uint64_t(3) * s.conv() * 4, "the taps' state");
-  need(state.S, uint64_t(s.values()) * s.Dk * 4, "the recurrent state");
+  check(state);
   residual_.mix(q, h, t, T);
   encode_round(q, t.mixed, t.rounded, T, s.D);
   encode_mxfp8(q, qkv_, t.rounded, t.x, T);

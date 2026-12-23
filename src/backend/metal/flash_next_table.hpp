@@ -27,6 +27,7 @@ class TableInjection {
   // Adds the injection of the tokens' unpacked rows [T][width()] to h [T][S][D] and moves the history on by T tokens.
   // Throws std::length_error, with nothing encoded, when a view or the scratch is too small.
   void encode(Queue& q, View h, View rows, View history, const Scratch& scratch, uint32_t T) const;
+  void check(View history) const;  // throws std::length_error for a history too short, as encode() does
   // The steps of encode(), on views the caller has sized.
   void encode_open(Queue& q, View key, View normed, View open, uint32_t T) const;
   void encode_gate(Queue& q, View value, View open, View gated, uint32_t T) const;

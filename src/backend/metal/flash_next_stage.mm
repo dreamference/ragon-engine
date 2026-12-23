@@ -56,9 +56,18 @@ RangeState LayerRange::state(Queue& q) const {
 void LayerRange::encode(Queue& q, View h, View table, RangeState& state, uint32_t T, const std::function<void(uint32_t)>& after) const {
   if (!T || T > rows_) throw std::length_error("a pass is 1 to " + std::to_string(rows_) + " tokens");
   if (T > capacity_ || state.pos > capacity_ - T) throw std::length_error("the session is full: " + std::to_string(capacity_) + " tokens");
-  if (state.range != this) throw std::length_error("the state is of another range");
+  if (state.range != this) throw std::length_error("the state is of another range, or a pass over it failed");
   need(h, uint64_t(T) * shape_.S * shape_.D * 4, "the streams' buffer");
   if (table_width_) need(table, uint64_t(T) * table_width_ * 4, "the table rows' buffer");
+  // Every layer's state before any of them moves on.
+  if (state.layers.size() != layers_.size()) throw std::length_error("the state is not of this range's layers");
+  for (size_t i = 0; i < layers_.size(); ++i) {
+    const Layer& l = layers_[i];
+    if (l.table) l.table->check(state.layers[i].history);
+    if (l.delta) l.delta->check(state.layers[i].delta);
+    else l.sparse->check(state.layers[i].sparse, state.pos, T);
+  }
+  state.range = nullptr;
   for (size_t i = 0; i < layers_.size(); ++i) {
     const Layer& l = layers_[i];
     const RangeState::Layer& s = state.layers[i];
@@ -76,7 +85,7 @@ void LayerRange::encode(Queue& q, View h, View table, RangeState& state, uint32_
     if (after) after(first_ + uint32_t(i));
     else if (T > 1) q.flush();  // a prompt's pass over 16 layers takes seconds, and macOS stops a buffer that runs too long
   }
-  state.pos += T;
+  state.pos += T, state.range = this;
 }
 
 Head::Head(Queue& q, const StageWeights& w, const MetalStageBuffers& buffers, const std::string& mixer, const std::string& head, uint32_t rows)

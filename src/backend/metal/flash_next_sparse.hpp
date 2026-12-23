@@ -47,6 +47,8 @@ class SparseAttention {
   // x [T][D] to out [T][D], for the tokens at pos .. pos + T - 1 of a session whose state holds the ones before. Throws
   // std::length_error, with nothing encoded, when a view, the scratch or the state's capacity is too small.
   void encode(Queue& q, View x, View out, const SparseState& state, const Rotation& turn, const SparseScratch& scratch, uint32_t pos, uint32_t T) const;
+  // Throws std::length_error, as encode() does, for a state that is too small for these tokens.
+  void check(const SparseState& state, uint32_t pos, uint32_t T) const;
   // The steps of encode(), on views the caller has sized: the norm and rotation of the queries, keys and index queries;
   // the index keys of the groups the pass completes; the groups each token reads, ascending; the attention itself.
   void encode_heads(Queue& q, View qg, View k, View index_q, const Rotation& turn, uint32_t pos, uint32_t T) const;

@@ -69,6 +69,7 @@ class DeltaNetBlock {
   // Encodes the block on h [T][S][D], in place, and moves the state on by T tokens. Throws std::length_error, with
   // nothing encoded, when h, the state or a view of the scratch (of another shape, or fewer rows) is too small.
   void encode(Queue& q, View h, const State& state, const Scratch& scratch, uint32_t T) const;
+  void check(const State& state) const;  // throws std::length_error for a state too small, as encode() does
 
  private:
   GatedResidual residual_;
