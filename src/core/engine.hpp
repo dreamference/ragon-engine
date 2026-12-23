@@ -386,6 +386,9 @@ class Engine {
   // batch (can_batch) and never verifies a tree or a lookup chain. Call between steps, never during one.
   void set_constraint(int i, std::shared_ptr<TokenConstraint> c, int arm_token = -1);
   bool constrained(int i) const { return sessions_.at(i).constraint != nullptr; }
+  // Whether session i's next token is drawn under a mask: not before its constraint is armed, while it allows every
+  // token, or once it has ended. Without a mask the session can ride in another's draft batch (own_draw).
+  bool masked_next(int i) const { return constraint_armed(sessions_.at(i)); }
 
   // Speculation. `anchor` is the next token, chosen but not yet processed (what step() would take).
   // One step drafts block - 1 tokens, verifies anchor + drafts in one pass, and keeps the anchor and the
@@ -513,6 +516,10 @@ class Engine {
   // thread (a session bound with the request's non-empty key), which it continues instead.
   int fork_source(const std::vector<int>& prompt, const std::string& key, uint64_t scope, int drafter,
                   const std::vector<bool>& busy) const;
+  // How much of `prompt` a resident session of the scope still holds as a prefill wrote it (lendable_prefix), at most;
+  // and the multiple a kept state sits at. For the log line of a lost prompt cache (serve/cache_break.hpp).
+  int resident_prefix(const std::vector<int>& prompt, uint64_t scope) const;
+  static constexpr int resume_align() { return kResumeAlign; }
   // A slot for a new session: one never used, else the least recently used one that is neither in `pinned`
   // nor protected; -1 when there is none (the request waits). Protected: a session bound with a key (an
   // agent's thread) whose last request ran less than protect_seconds ago (M4 §7 question 6). The policy is
@@ -875,10 +882,14 @@ class Engine {
   void draft_launch(int B, bool sparse = false);  // pin_->draft_ids -> pin_->cand, pin_->scores
   void verify_launch(int V, int K, bool tree = false, bool masked = false);  // pin_->rows -> each row's top K in
                                                     // pin_->topk_vals / topk_ids (masked: under mask_pin_'s rows)
-  // Structured output: whether session s's next sampled token is constrained, the masked draw from a full row, and
+  // Structured output: whether session s's next sampled token takes a mask, the masked draw from a full row, and
   // the commit of a chosen token (arms the constraint at the arm token, else accepts into it; ConstraintError when
   // the grammar refuses it).
   bool constraint_armed(const Session& s) const;
+  // Whether q's plain step, taken inside a batch, is drawn as alone: by sample_logits from its whole row, not from the
+  // device's top K, which orders equal logits by id and does not see a bad value outside it. So with a constraint;
+  // a row is about 1 MB, so the other riders stay on the top K.
+  bool own_draw(const SeqStep& q) const { return q.drafter_off && constrained(q.session); }
   int sample_constrained(Session& s, std::span<const float> logits, const SamplingParams& p, std::span<const int> output);
   void constraint_advance(Session& s, int token);
   void commit_launch(int row0, int n);  // the anchor and n - 1 accepted drafts into the recurrent state and drafter KV

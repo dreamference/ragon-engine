@@ -48,6 +48,26 @@ struct StagePlan {
 // file is used in place. The node's 16-byte rule would copy the whole stage: the checkpoint's matrices sit at 8 mod 16.
 inline constexpr uint64_t kStageAlign = 4;
 
+// The scales a stage may hold. The GPU reads a float below 2^-126 as zero, so a scale is accepted only where every value
+// on the way to a result is a normal float or exactly zero, whatever the weights.
+// The n-gram table's global scale: a code times its row's scale is 0 or 2^-10 to 2688, so 2^-116 would do; the
+// checkpoint has 3.3e-5.
+inline constexpr float kTableScaleMin = 0x1p-100f, kTableScaleMax = 0x1p100f;
+// MXFP8's scale bytes, 2^(byte - 127): 2^-80 to 2^40; the checkpoint has 59 to 120. It holds for activations whose
+// blocks of 32 have a largest value of 0 or 2^-20 to 2^64 (layer 0: 2^-10 to 2^4), in rows of up to kMxfp8Width.
+// Weights are multiples of 2^-9 and the activations of such a block of 2^-37, so every sum, a lane's or a row's, is 0 or
+// at least 2^(-9 - 80 - 37) = 2^-126, and at most 2^13 * 448 * 2^40 * 2^64 < 2^128. In a block of smaller activations each
+// addition can lose what is below 2^-126, no more.
+inline constexpr uint8_t kMxfp8ScaleMin = 47, kMxfp8ScaleMax = 167;
+// MXFP8's longest row; the checkpoint has 6144. Each of 32 lanes adds up one block in 32, and an addition can be off by
+// 2^-24 of the sum so far: 8 of them by 4.8e-7 of the sum of |w x|, inside the 1e-6 a product may be off. Rows of 32768
+// make it 32 additions, and 1.8e-6 was seen.
+inline constexpr uint64_t kMxfp8Width = 8192;
+// The two rules above for the loader and for whoever encodes a kernel. Each throws std::runtime_error with `name` and
+// the value: for a row that is not whole blocks of 32 or is longer than kMxfp8Width, and for a scale outside the range.
+void check_mxfp8_row(const std::string& name, uint64_t width);
+void check_table_scale(const std::string& name, float scale);
+
 // Groups `tensors` into buffers of at most `max_buffer` bytes (the device's maxBufferLength; 38.88 GiB on a 64 GB
 // Mac). A tensor off the 4-byte boundary is copied, and then no run is made for it: it is charged once. Throws
 // std::runtime_error for a tensor no buffer can hold, or a name given twice.
@@ -55,8 +75,8 @@ StagePlan plan_stage(const std::vector<StageTensor>& tensors, uint64_t page, uin
 
 // Throws std::runtime_error unless every packed matrix has the scales its format needs, in the format's type and
 // shape: NVFP4 (U8, two values a byte) one E4M3 byte per 16 values, an F32 global scale, and a calibrated input scale
-// on all of the matrices or on none; MXFP8 (F8_E4M3) one power-of-two byte per 32 values. A scale without its matrix
-// throws too.
+// on all of the matrices or on none; MXFP8 (F8_E4M3) one power-of-two byte per 32 values, in rows of at most
+// kMxfp8Width. A scale without its matrix throws too.
 void check_scale_shapes(const std::vector<StageTensor>& tensors);
 
 // The buffers a stage's weights live in. Each successful call adds one buffer, in the plan's order.
@@ -69,7 +89,8 @@ class StageBuffers {
 
 // The planned ranges mapped and wrapped, for the life of the object. A range the device refuses to wrap is unmapped
 // and read into a buffer of its own: still charged once. The constructor also reads every scale and throws
-// std::runtime_error on one no quantizer writes (NaN, negative, or a global or input scale that is not positive).
+// std::runtime_error on one no quantizer writes (NaN, negative, or a global or input scale that is not positive), or an
+// MXFP8 one outside the kernels' range. Weights are not read: an MXFP8 code that is not a number gives such a product.
 class StageWeights {
  public:
   StageWeights(const std::string& dir, StagePlan plan, std::unique_ptr<StageBuffers> buffers);
@@ -127,7 +148,7 @@ class TableWindows {
   static constexpr size_t kWindows = 1024;
   static constexpr uint64_t kBudget = kWindow * kWindows;
 
-  // Throws std::runtime_error for a table table_shards refuses.
+  // Throws std::runtime_error for a table table_shards refuses, or a global scale outside the kernel's range.
   TableWindows(const std::string& dir, const std::vector<StageTensor>& table, size_t windows = kWindows);
   ~TableWindows();
   TableWindows(const TableWindows&) = delete;

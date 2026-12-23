@@ -30,6 +30,11 @@ inline std::string thread_session_key(std::string_view id) {
   return id.empty() ? std::string() : std::string(kThreadKeyPrefix) + std::string(id);
 }
 
+// The client's own name in a session key: the thread id of a thread-id key, else the key itself.
+inline std::string session_key_name(const std::string& key) {
+  return key.rfind(kThreadKeyPrefix, 0) == 0 ? key.substr(kThreadKeyPrefix.size()) : key;
+}
+
 // True for a session key that protects its slot: a prompt_cache_key, not a thread-id key.
 inline bool key_protects(const std::string& key) { return !key.empty() && key.rfind(kThreadKeyPrefix, 0) != 0; }
 

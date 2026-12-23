@@ -13,6 +13,10 @@ namespace ragon {
 
 struct ChatOptions {
   bool add_generation_prompt = true;
+  // The last message, an assistant turn, is left open for the model to write on (render_chat): its thinking span closed,
+  // its content as given (the template trims it, which would lose the space a continuation starts after), no end-of-turn
+  // marker and no generation prompt.
+  bool continue_final_message = false;
   std::optional<bool> enable_thinking;          // undefined = thinking on
   std::optional<std::string> reasoning_effort;  // max/xhigh/high, medium (default), low/minimal
   std::optional<bool> preserve_thinking;        // undefined = keep reasoning of earlier turns

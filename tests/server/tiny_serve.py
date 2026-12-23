@@ -11,11 +11,13 @@ from pathlib import Path
 import pytest
 
 from conftest import Server
+from tiny_server import CLEAN_ENV
 
 
 @contextlib.contextmanager
-def serve(checkpoint: Path, *flags):
-    """A client of a server on `checkpoint`, which is stopped at the end; `client.log()` is its output so far."""
+def serve(checkpoint: Path, *flags, env: dict[str, str] | None = None):
+    """A client of a server on `checkpoint`, which is stopped at the end; `client.log()` is its output so far.
+    The server sees the RAGON_ variables in `env` and none of the caller's."""
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -26,7 +28,8 @@ def serve(checkpoint: Path, *flags):
     argv = [Path(os.environ["RAGON_SERVE_BIN"]).resolve(strict=True), "--model", checkpoint, "--served-model-name",
             client.model, "--host", "127.0.0.1", "--port", port, "--vision", "off", *flags]
     with log.open("w") as output:
-        proc = subprocess.Popen([str(arg) for arg in argv], stdout=output, stderr=subprocess.STDOUT)
+        proc = subprocess.Popen([str(arg) for arg in argv], stdout=output, stderr=subprocess.STDOUT,
+                                env={**CLEAN_ENV, **(env or {})})
     try:
         deadline = time.monotonic() + 45
         while True:

@@ -1,6 +1,11 @@
 """Greedy answers with the block drafter and without it. Run with RAGON_SERVE_BIN naming the CUDA server."""
 
+import itertools
+import json
 import random
+import re
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -73,3 +78,202 @@ def test_drafter_does_not_change_greedy_output(target, plain, flags, used):
     assert stats["accepted"] > 0 and stats["accept_histogram"][0] > 0, stats
     assert (stats["tree_steps"] > 0) == (flags != ["--tree", 0]), stats
     assert used is None or stats[used] > 0, stats
+
+
+@pytest.mark.parametrize("flags", [None, [], ["--tree", 0], ["--lookup", 2]], ids=["plain", "tree", "chain", "lookup"])
+def test_thinking_budget_holds_on_every_decode_path(target, flags):
+    """The answer's walk is this model's thinking, so where the span ends shows whether a draft went past the budget."""
+    records = blocks(0)
+    ask = {"messages": [{"role": "user", "content": prompt(records, LENGTH, 0)}], "max_tokens": 60, "temperature": 0,
+           "repetition_detection": False}
+    draft = [] if flags is None else ["--draft", target / "drafter", *DRAFT, *flags]
+    with serve(target, *FLAGS, *draft) as client:
+        for budget in (None, 0, 1, 20, 21, 27):
+            body = {**ask, "model": client.model, "thinking_token_budget": budget}
+            result = client.post("/v1/chat/completions", body)
+            message = result["choices"][0]["message"]
+            thought = message.get("reasoning_content", "")
+            assert thought == walk(records, 60 if budget is None else budget), budget
+            used = result["usage"]["completion_tokens_details"]["reasoning_tokens"]
+            assert used == 60 if budget is None else budget < used <= budget + 3, used
+        if flags is not None:
+            assert client.request("/spec_stats")[1]["accepted"] > 0
+
+
+@pytest.mark.parametrize("flags", [None, [], ["--tree", 0], ["--lookup", 2]], ids=["plain", "tree", "chain", "lookup"])
+def test_thinking_budgets_in_one_batch(target, flags):
+    """Requests decoded together, each with its own budget or none, answer as each does alone."""
+    records = blocks(0)
+    draft = [] if flags is None else ["--draft", target / "drafter", *DRAFT, *flags]
+    with serve(target, "--sessions", 4, "--batch", 4, "--max-context", 1024, "--prefix-kv-mb", 0, *draft) as client:
+        def ask(budget):
+            result = client.post("/v1/chat/completions", {
+                "model": client.model, "messages": [{"role": "user", "content": prompt(records, LENGTH, 0)}],
+                "max_tokens": 300, "temperature": 0, "repetition_detection": False, "thinking_token_budget": budget})
+            return result["choices"][0]["message"], result["usage"]["completion_tokens_details"]
+
+        budgets = [None, 21, 90, 150]
+        alone = [ask(budget) for budget in budgets]
+        for budget, (message, _) in zip(budgets, alone):
+            assert message["reasoning_content"] == walk(records, budget or 300)
+        with ThreadPoolExecutor(4) as pool:
+            assert list(pool.map(ask, budgets)) == alone
+        assert sum(map(int, re.findall(r"passes \((\d+) batched\)", client.log()))) > 0
+
+
+def test_thinking_budgets_ride_along(target):
+    """With drafting switched off for poor drafts, a request whose next token is free steps inside another's draft batch,
+    budget or grammar or not, and answers as it does alone; its budget still counts every token."""
+    records = blocks(0)
+    flags = ["--sessions", 4, "--batch", 4, "--max-context", 1024, "--prefix-kv-mb", 0, "--draft", target / "drafter",
+             "--draft-head", "full", "--draft-off-below", 20]
+    schema = {"type": "json_schema", "json_schema": {"name": "one", "schema": {
+        "type": "object", "additionalProperties": False, "required": ["a"], "properties": {"a": {"const": 1}}}}}
+    with serve(target, *flags) as client:
+        def ask(fields):
+            result = client.post("/v1/chat/completions", {
+                "model": client.model, "messages": [{"role": "user", "content": prompt(records, LENGTH, 0)}],
+                "max_tokens": 300, "temperature": 0, "repetition_detection": False, **fields})
+            return result["choices"][0]["message"], result["usage"]["completion_tokens_details"]
+
+        def rides():
+            return client.request("/spec_stats")[1]["ride_steps"]
+
+        for arms in ([{"thinking_token_budget": n} for n in (90, 150, 210, 270)],
+                     [{"thinking_token_budget": 200, "response_format": schema}, {"response_format": schema},
+                      {"thinking_token_budget": 120}, {"thinking_token_budget": 250}]):
+            alone = [ask(fields) for fields in arms]
+            for fields, (message, _) in zip(arms, alone):
+                assert message["reasoning_content"] == walk(records, fields.get("thinking_token_budget", 300))
+            before = rides()
+            with ThreadPoolExecutor(4) as pool:
+                assert list(pool.map(ask, arms)) == alone
+            assert rides() > before + 10  # 48 to 82 by how the four fall together
+
+
+TWINS = "qrstuvwxyz{|}~[]"  # each after its symbol in the vocabulary, none in a prompt's filler
+# The peer's walk is the drafter's first guess but for one step in 15, so it always drafts. The riders' walk never is a
+# guess, so after 16 steps of one token each they take plain steps, a probe between every 16.
+PEER = list(zip(SYMBOLS[:15], SYMBOLS[1:15] + "A"))
+RIDER = [(SYMBOLS[i], SYMBOLS[(i + 4) % 15]) for i in range(15)]
+TRAPPED = [(SYMBOLS[i], SYMBOLS[(i + 5) % 16]) for i in range(16)]  # comes by P, which PEER and RIDER leave out
+
+
+@pytest.fixture(scope="module")
+def own_draw(tmp_path_factory):
+    """ask(client, records, tokens, fields): status and answer. The server's sampled requests stop drafting as greedy ones.
+    Every prompt starts with another of its records: none resumes a session, so each counts its probes from its start."""
+    turns = itertools.count()
+    path = tmp_path_factory.mktemp("twins")
+    write_target(path, 4096, TWINS, "P")
+    write_drafter(path / "drafter", TWINS)
+
+    def ask(client, records, tokens, **fields):
+        first = next(turns) % len(records)
+        text = prompt(records[first:] + records[:first], 128, 0)
+        status, body = client.request("/v1/chat/completions", {
+            "model": client.model, "messages": [{"role": "user", "content": text}], "temperature": 0,
+            "max_tokens": tokens, "repetition_detection": False, **fields})
+        return status, body["choices"][0]["message"]["reasoning_content"] if status == 200 else body["error"]["message"]
+
+    with serve(path, "--sessions", 4, "--batch", 4, "--max-context", 4096, "--prefix-kv-mb", 0, "--draft",
+               path / "drafter", "--draft-head", "full", "--tree", 0, env={"RAGON_DRAFT_OFF_SAMPLED": "1"}) as client:
+        yield client, ask
+
+
+BUDGET = {"thinking_token_budget": 3000}
+DRAWN = {**BUDGET, "temperature": 1, "top_k": 2, "top_p": 0.45, "seed": 3}  # top-p keeps one of two equal scores
+
+
+def batched(client) -> int:
+    return sum(map(int, re.findall(r"passes \((\d+) batched\)", client.log())))
+
+
+@pytest.mark.parametrize("peer", ["drafting", "plain"])
+def test_a_budgeted_draw_is_the_same_in_a_batch(own_draw, peer):
+    """Which of two equal scores top-p keeps is the plain step's choice, in a draft batch and in a batch of plain rows."""
+    client, ask = own_draw
+    status, alone = ask(client, RIDER, 100, **DRAWN)
+    assert status == 200 and alone.translate(str.maketrans(TWINS, SYMBOLS)) == walk(RIDER, 100)
+    assert set(alone) & set(TWINS) and set(alone) & set(SYMBOLS)  # the plain draw keeps the twin, the device's the symbol
+    rides, before = client.request("/spec_stats")[1]["ride_steps"], batched(client)
+    with ThreadPoolExecutor(2) as pool:
+        other = pool.submit(ask, client, PEER, 3000) if peer == "drafting" else pool.submit(ask, client, RIDER, 100, **DRAWN)
+        assert ask(client, RIDER, 100, **DRAWN) == (200, alone)
+        assert other.result() == (200, walk(PEER, 3000) if peer == "drafting" else alone)
+    if peer == "drafting":
+        assert client.request("/spec_stats")[1]["ride_steps"] > rides + 40
+    assert batched(client) > before + 60
+
+
+@pytest.mark.parametrize("peer", ["drafting", "plain"])
+def test_a_bad_score_ends_a_budgeted_request_in_a_batch(own_draw, peer):
+    """A plain step refuses a row with a score that is not finite anywhere, not only among the best; its peer goes on."""
+    client, ask = own_draw
+    alone = ask(client, TRAPPED, 100, **BUDGET)
+    assert alone[0] == 500 and "non-finite" in alone[1], alone
+    peers = {"drafting": (PEER, 3000), "plain": (RIDER, 100)}[peer]
+    with ThreadPoolExecutor(2) as pool:
+        other = pool.submit(ask, client, *peers, **BUDGET)
+        for _ in range(3):  # its session serves the next request
+            assert ask(client, TRAPPED, 100, **BUDGET) == alone
+        assert other.result() == (200, walk(*peers))
+    assert ask(client, RIDER, 100, **BUDGET) == (200, walk(RIDER, 100))
+
+
+# The longest prompt of the generated model whose DeltaNet rows (18,432 values each) fit 2,048 rows of its FFN's 1,024.
+FITS = 2048 * 1024 // 18432
+# The server's defaults, named here because the cases need them: a side stream on 40 SMs, and chunks of 2,048 rows.
+SIDE = {"RAGON_SIDE_PREFILL": "40", "RAGON_PREFILL_CHUNK": "2048"}
+
+
+@pytest.fixture(scope="module")
+def long_target(tmp_path_factory):
+    path = tmp_path_factory.mktemp("long")
+    write_target(path, 8192)
+    write_drafter(path / "drafter")
+    return path
+
+
+@pytest.mark.parametrize("flags", [[], ["--tree", 0]], ids=["tree", "chain"])
+def test_cold_prompts_beside_a_decoding_request(long_target, flags):
+    lengths = [FITS - 1, FITS, FITS + 1, 148, 256, 1000, 2048]
+
+    def cold(length: int):
+        """A prompt of exactly `length` tokens, unlike the others from its first token on, and its answer."""
+        records = cycle(length)
+        text = prompt(records, length - 17, length)
+        size = (length - 17) // 16 * 16 + 1  # a record is one token, as is each character of the filler
+        return "abcdefgh"[lengths.index(length) % 8] * (length - size) + text, walk(records, 20)
+
+    def side_chunks() -> float:
+        rows = [row for row in client.request("/metrics")[1].splitlines()
+                if row.startswith("ragon:prefill_chunks_interleaved_total")]
+        return float(rows[0].split()[-1])
+
+    def decode() -> str:
+        """The answer of the request the prompts run beside; `started` is set at its first token."""
+        body = {"model": client.model, "prompt": prompt(cycle(1), 100, 1), "max_tokens": 7000, "temperature": 0,
+                "repetition_detection": False, "stream": True}
+        text = ""
+        with client.open_stream("/v1/completions", body) as lines:
+            for line in lines:
+                if line.startswith(b"data: {"):
+                    text += "".join(choice["text"] for choice in json.loads(line[6:])["choices"])
+                    started.set()
+        return text
+
+    started = threading.Event()
+    with serve(long_target, "--sessions", 2, "--batch", 2, "--max-context", 8192, "--prefix-kv-mb", 0,
+               "--draft", long_target / "drafter", *DRAFT, *flags, env=SIDE) as client, ThreadPoolExecutor(1) as pool:
+        assert "prefill beside a decode" in client.log()
+        prompts = {length: cold(length) for length in lengths}
+        other = pool.submit(decode)
+        assert started.wait(20)
+        for length, (text, answer) in prompts.items():
+            before = side_chunks()
+            result = client.post("/v1/completions", {"model": client.model, "prompt": text, "max_tokens": 20,
+                                                     "temperature": 0, "repetition_detection": False})
+            assert (result["usage"]["prompt_tokens"], result["choices"][0]["text"]) == (length, answer)
+            assert side_chunks() > before and not other.done(), length  # it ran beside the decoding request
+        assert other.result() == walk(cycle(1), 7000)

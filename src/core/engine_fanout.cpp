@@ -197,7 +197,7 @@ void Engine::step_batch(std::span<SeqStep> seqs) {
     pin_->rows[i] = seqs[i].anchor;
     segs.push_back({&sessions_[seqs[i].session], i, 1, nullptr});
     // A constrained row (structured output) is drawn on the host from all its logits under its mask.
-    ks[i] = constraint_armed(sessions_[seqs[i].session]) ? 0 : row_top_k(*seqs[i].params);
+    ks[i] = constraint_armed(sessions_[seqs[i].session]) || own_draw(seqs[i]) ? 0 : row_top_k(*seqs[i].params);
     kmax = std::max(kmax, ks[i]);
   }
   // Every row of two or more is kept, whatever its sampling does (a row that fails resets its session below), so the
