@@ -116,7 +116,7 @@ def test_a_slow_prefill_sends_keep_alives_and_then_the_answer(tmp_path):
                         "--decode-floor", "1000000", "--prefill-max-hold", "0.5", "--floor-side-chunk", "32",
                         "--keepalive-seconds", "1") as client:
         with client.open_stream("/v1/completions", {**body, "prompt": prompt(records, LENGTH, 1),
-                                                    "max_tokens": 15000}) as decoding:
+                                                    "max_tokens": 32000}) as decoding:
             first_data(decoding)
             slow = client.open_stream("/v1/completions", {**body, "prompt": prompt(records, 16384, 2),
                                                           "max_tokens": TOKENS}, timeout=30)
