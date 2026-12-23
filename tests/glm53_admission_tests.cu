@@ -378,12 +378,12 @@ void starts(const std::string& config_dir) {
     int context;
     size_t store_mb;
     long starts_mb;
-  } rows[] = {{"box 0, bf16, a store", 0, kBf16, 65536, 2048, 103993},
-              {"box 0, w8, a store", 0, kW8, 65536, 2048, 100918},
-              {"box 1, bf16, a store", 1, kBf16, 65536, 1712, 108769},
-              {"box 1, w8, a store", 1, kW8, 65536, 1712, 105932},
+  } rows[] = {{"box 0, bf16, a store", 0, kBf16, 65536, 2048, 105309},
+              {"box 0, w8, a store", 0, kW8, 65536, 2048, 102203},
+              {"box 1, bf16, a store", 1, kBf16, 65536, 1712, 110131},
+              {"box 1, w8, a store", 1, kW8, 65536, 1712, 107267},
               // Drafts alone: four conversations and no replay rows, which would take this start past its last MiB.
-              {"box 1, bf16, drafts alone", 1, kBf16, 65568, 0, 108421}};
+              {"box 1, bf16, drafts alone", 1, kBf16, 65568, 0, 109780}};
   for (const auto& r : rows) {
     advisor::StageStart s;
     s.dir = r.stage ? one.path : zero.path;
