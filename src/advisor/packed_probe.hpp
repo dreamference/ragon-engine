@@ -167,7 +167,7 @@ class HalfProbe {
     Parity worst;
     for (int t = 0; t < tokens_; ++t) worst.add(t, parity(got.data() + t * row_, want.data() + t * row_, row_));
     std::cout << name << " cosine=" << worst.cosine << " relative_l2=" << worst.relative << " token=" << worst.token
-              << " failed=" << worst.failed << (worst.failed ? " FAIL" : "") << "\n";
+              << " over=" << worst.failed << "\n";
     return worst;
   }
 
@@ -179,7 +179,7 @@ class HalfProbe {
     int over = 0;
     for (int t = 0; t < tokens_; ++t)
       over += !(parity(got.data() + t * row_, want.data() + t * row_, row_).relative <= 2. * placebo[t]);
-    std::cout << "boundary against twice the placebo: tokens_over=" << over << (over ? " FAIL" : "") << "\n";
+    std::cout << "boundary against twice the placebo: over=" << over << "\n";
     return !over;
   }
 
@@ -368,6 +368,10 @@ int check_half(HalfProbe<Dev>& probe, Journal& journal, Stop stop) {
   auto rows = probe.input();
   const auto count = rows.size();
   bool ok = journal.ok();
+  auto judge = [&](bool passes, const std::string& what) {
+    if (!passes) std::cout << "FAIL " << what << "\n";
+    ok = passes && ok;
+  };
   auto forced = rows;
   if (journal.last() >= 0) {
     rows = journal.rows(count);
@@ -379,12 +383,12 @@ int check_half(HalfProbe<Dev>& probe, Journal& journal, Stop stop) {
     const auto want = probe.expected(l);
     const auto label = " layer=" + std::to_string(l);
     ok = probe.run(l, forced, true) && ok;
-    ok = !probe.compare("forced" + label, forced, want).failed && ok;
+    judge(!probe.compare("forced" + label, forced, want).failed, "forced" + label);
     ok = probe.run(l, rows, false) && ok;
     // The free run is judged at the boundary only; before it, it also measures the model's own conditioning.
     const bool last = l == probe.layers().back();
     const auto drift = probe.compare((last ? "boundary" : "free") + label, rows, want);
-    if (last) ok = (!drift.failed || probe.conditioned(rows, want)) && ok;
+    if (last) judge(!drift.failed || probe.conditioned(rows, want), "boundary" + label);
     forced = want;
     journal.finish(l, ok, rows);
   }

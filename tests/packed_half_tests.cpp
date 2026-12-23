@@ -1,5 +1,6 @@
 #include <array>
 #include <memory>
+#include <utility>
 
 #include "advisor/packed_probe.hpp"
 #ifdef PACKED_GPU
@@ -33,7 +34,7 @@ struct CpuDestination : PackedDestination {
 #endif
 }  // namespace
 int main(int argc, char** argv) try {
-  if (argc != 7) return 2;
+  if (argc != 7 && argc != 8) return 2;
   const std::string pack = argv[1], pin = argv[3];
   auto half = PackedHalf::open(pack, std::stoi(argv[2]), pin);
   Reference reference(argv[4], argv[5], pin);
@@ -74,8 +75,33 @@ int main(int argc, char** argv) try {
   projection_check(half, dst, mem, launch, read, write);
   HalfProbe probe(half, dst, geometry, mem, Device{launch, read, write, clear}, reference, 65536,
                   std::stoi(argv[6]));
-  Journal journal({}, "");
-  return check_half(probe, journal, [] { return false; });
+  if (argc == 7) {
+    Journal journal({}, "");
+    return check_half(probe, journal, [] { return false; });
+  }
+  // With a work directory every block ends after one layer, and a new record continues it.
+  const fs::path work = argv[7];
+  int result, blocks = 0;
+  do {
+    bool started = false;
+    Journal journal(work, pin);
+    result = check_half(probe, journal, [&] { return std::exchange(started, true); });
+    ++blocks;
+  } while (result == 75);
+  check(blocks == int(probe.layers().size()) + probe.back(), "the blocks do not match the layers");
+  auto refused = [&](const std::string& owner) {
+    try {
+      Journal(work, owner).rows(reference.tokens.size() * 4 * 32);
+    } catch (const std::exception&) {
+      return true;
+    }
+    return false;
+  };
+  check(!refused(pin) && refused("another pack"), "the record's owner is not checked");
+  const auto rows = work / ("rows-" + std::to_string(probe.layers().back()) + ".bf16");
+  std::fstream(rows, std::ios::in | std::ios::out | std::ios::binary).put('\x55').put('\x55');
+  check(refused(pin), "damaged rows are not refused");
+  return result;
 } catch (const std::exception& e) {
   std::cerr << e.what() << "\n";
   return 1;

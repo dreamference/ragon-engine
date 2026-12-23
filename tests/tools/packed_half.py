@@ -31,6 +31,8 @@ def check(probe, pack, stage, pin, reference):
     # A chunk of five never lines up with the groups of four.
     for chunk in (64, 5, 1):
         args = [probe, pack, str(stage), pin, reference, digest, str(chunk)]
+        if chunk == 5:
+            args.append(pack / "work")
         subprocess.run(args, check=True)
 
 

@@ -122,13 +122,16 @@ struct OperatorCase {
       // A group split over two chunks: positions 0-1 come from the tail, 2-3 from the chunk, whose last token opens
       // the next group.
       Bf tail[8]{}, pooled[2]{};
-      const Bf old_keys[2]{bf(1), bf(2)}, old_gates[2]{0, 0}, keys[3]{bf(3), bf(6), bf(7)}, gates[3]{0, 0, bf(5)};
+      const Bf old_keys[2]{bf(1), bf(2)}, old_gates[2]{0, 0}, keys[3]{bf(4), bf(5), bf(7)}, gates[3]{0, 0, bf(5)};
       for (int i = 0; i < 2; ++i) KeepTail{old_keys, old_gates, tail, 0, 2, 1}(i);
       const uint8_t zero[4]{};
       const float unit[4]{1, 1, 1, 1};
       PoolKeys{keys, gates, {zero, nullptr, unit, 1, false}, {nullptr, pooled, tail}, 2, 1}(0);
+      // A position term far above the others leaves that position's key alone.
+      const uint8_t third[4]{0, 0, 100, 0};
+      PoolKeys{keys, gates, {third, nullptr, unit, 1, false}, {nullptr, pooled + 1, tail}, 2, 1}(0);
       KeepTail{keys, gates, tail, 2, 3, 1}(0);
-      ok = real(pooled[0]) == 3.f && real(tail[0]) == 7.f && real(tail[4]) == 5.f && real(tail[1]) == 2.f;
+      ok = real(pooled[0]) == 3.f && real(pooled[1]) == 4.f && real(tail[0]) == 7.f && real(tail[4]) == 5.f && real(tail[1]) == 2.f;
       // Group 0 is complete for the query at position 3; group 1 is not.
       const Bf query = bf(2), weight = bf(1);
       float score[2]{-1, -1};
