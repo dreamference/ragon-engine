@@ -118,6 +118,38 @@ std::string read_text(const fs::path& path) {
   std::ifstream in(path, std::ios::binary);
   return {std::istreambuf_iterator<char>(in), {}};
 }
+
+// Two of four experts are chosen. Experts 1 and 2 stand at the cutoff, and `apart` is what separates their scores.
+void router_check(const fs::path& file) {
+  const int8_t gate[] = {100, 0, 10, 0, 10, 1, -50, 0};
+  const float scale[] = {1 / 128.f, 1 / 128.f, 1 / 128.f, 1 / 128.f}, bias[4]{};
+  std::ofstream out(file, std::ios::binary);
+  out.write(reinterpret_cast<const char*>(gate), sizeof gate);
+  out.write(reinterpret_cast<const char*>(scale), sizeof scale);
+  out.write(reinterpret_cast<const char*>(bias), sizeof bias);
+  out.close();
+  PackedHalf half{};
+  half.tensors["gate.weight"] = {file, "I8", {4, 2}, 0, sizeof gate};
+  half.tensors["gate.weight.ragon_row_scale"] = {file, "F32", {4}, sizeof gate, sizeof scale};
+  half.tensors["gate.e_score_correction_bias"] = {file, "F32", {4}, sizeof gate + sizeof scale, sizeof bias};
+  // The scores of experts 1 and 2 differ by about apart / 512. Their two bounds add up to about 1.4e-6.
+  auto counts = [&](float apart, std::array<int, 2> picks, float logit_off) {
+    RouterCheck router(half, "", 2);
+    const Bf row[] = {bf(1), bf(apart)};
+    float logits[4];
+    for (int e = 0; e < 4; ++e) logits[e] = (gate[2 * e] + gate[2 * e + 1] * apart) / 128 * (e ? 1 : logit_off);
+    router.token(row, logits, picks.data());
+    return std::array{router.wrong_scores, router.wrong_picks, router.tied};
+  };
+  using Counts = std::array<int, 3>;
+  constexpr float tie = 0x1p-20, clear = 0x1p-6;
+  check(counts(clear, {0, 2}, 1) == Counts{0, 0, 0}, "the right experts are refused");
+  check(counts(clear, {0, 1}, 1) == Counts{0, 1, 0}, "a clear wrong expert is excused");
+  check(counts(tie, {0, 1}, 1) == Counts{0, 0, 1}, "a tie at the cutoff is not excused");
+  check(counts(tie, {0, 3}, 1) == Counts{0, 1, 0}, "an expert outside the tie is excused");
+  check(counts(tie, {0, 0}, 1) == Counts{0, 1, 0}, "an expert chosen twice is excused");
+  check(counts(clear, {0, 2}, 1 + 0x1p-20) == Counts{1, 0, 0}, "a score 16 roundings off passes");
+}
 }  // namespace
 
 int main(int argc, char** argv) try {
@@ -189,6 +221,7 @@ int main(int argc, char** argv) try {
   // With a work directory every block ends after one layer, and a new record continues it.
   const fs::path root = extra;
   fs::create_directory(root);
+  router_check(root / "gate");
   const Reference reference(request.reference, request.digest, request.pin);
   const auto layers = HalfShape(half).layers;
   request.work = root / "work";
