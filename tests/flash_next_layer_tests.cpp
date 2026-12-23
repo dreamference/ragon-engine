@@ -119,9 +119,9 @@ void real(const std::string& dir, const std::string& file, int stop) {
   const Tensors rows(dir + "/table_rows.safetensors");
   const auto codes = rows.raw("codes"), scales = rows.raw("scales");
   const float scale = rows.floats("scale")[0];
-  std::vector<float> table;
-  for (size_t i = 0; i < codes.size() * 2; ++i) table.push_back(float(e2m1(i % 2 ? codes[i / 2] >> 4 : codes[i / 2] & 15) * e4m3(scales[i / 16])) * scale);
-  const std::vector<double> table2(table.begin(), table.end());
+  std::vector<double> table2;  // exact, as the packed weights
+  for (size_t i = 0; i < codes.size() * 2; ++i) table2.push_back(e2m1(i % 2 ? codes[i / 2] >> 4 : codes[i / 2] & 15) * e4m3(scales[i / 16]) * scale);
+  const std::vector<float> table(table2.begin(), table2.end());
   for (int i = 0; i < stop && f.all().contains("in.streams." + std::to_string(i)); ++i) {
     const std::string n = std::to_string(i);
     const Layer l(t, kLayers + n + ".");

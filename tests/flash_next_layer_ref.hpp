@@ -49,13 +49,15 @@ void round_nvfp4(const R* x, size_t n, R scale, R* y) {
   }
 }
 
+// The weights are exact: a code, a scale byte and the global scale have 31 significant bits together. Rounded to a float
+// they would depend on the order of the two products, and the last bit of a weight can move an activation to its other neighbour.
 inline Matrix nvfp4(const Tensors& t, const std::string& prefix) {
   const Tensor& i = t.at(prefix + ".weight");
   Matrix m{size_t(i.shape[0]), size_t(i.shape[1]) * 2, {}, false};
   const auto b = t.raw(prefix + ".weight"), s = t.raw(prefix + ".weight_scale");
   const double scale = t.floats(prefix + ".weight_scale_2")[0];
   m.w.resize(b.size() * 2);
-  for (size_t j = 0; j < m.w.size(); ++j) m.w[j] = float(e2m1(j % 2 ? b[j / 2] >> 4 : b[j / 2] & 15) * e4m3(s[j / 16]) * scale);
+  for (size_t j = 0; j < m.w.size(); ++j) m.w[j] = e2m1(j % 2 ? b[j / 2] >> 4 : b[j / 2] & 15) * e4m3(s[j / 16]) * scale;
   return m;
 }
 
