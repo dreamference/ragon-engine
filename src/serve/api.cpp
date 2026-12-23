@@ -657,15 +657,24 @@ OutputParser::Delta OutputParser::drain(bool final) {
         continue;
       }
       if (!call_follows) break;  // too little text yet to tell
-      const size_t close = buf_.find(kCallClose);
+      size_t close = buf_.find(kCallClose);
+      while (stream_calls_ && close != std::string::npos) {  // not one a value quotes
+        const std::string_view block = std::string_view(buf_).substr(kCallOpen.size(), close - kCallOpen.size());
+        const std::string_view text = block.substr(0, block.find_last_not_of(" \t\r\n") + 1);
+        if (!block_end(block).in_value || text.ends_with(kFunctionClose)) break;
+        close = buf_.find(kCallClose, close + 1);
+      }
       if (close == std::string::npos) {
         if (stream_calls_ && !final) stream_call(d, std::string_view(buf_).substr(kCallOpen.size()), false);
         if (final) {
           // The answer ended inside the call. One whose `</function>` came before the end is a call the model
           // stopped short of closing (SWE-bench, sympy-13757: `</function>` and then the end of the turn), as
-          // SGLang reads it; anything shorter is handed back as text.
+          // SGLang reads it; anything shorter is handed back as text. In pieces, a `</function>` a value quotes does
+          // not count: the rest of the command may be missing.
           const std::string block = buf_.substr(kCallOpen.size());
-          auto call = block.find("</function>") != std::string::npos ? parse_call(block) : std::nullopt;
+          const BlockEnd end = stream_calls_ ? block_end(block) : BlockEnd{false, 0};
+          const bool ended = !end.in_value && block.find(kFunctionClose, end.at) != std::string::npos;
+          auto call = ended ? parse_call(block) : std::nullopt;
           if (call && callable(*call)) finish_call(d, block, *call);
           else if (!call_.open) emit_content(d, buf_);
           buf_.clear();
@@ -701,8 +710,26 @@ void OutputParser::finish_call(Delta& d, const std::string& block, const ToolCal
   ++calls_;
 }
 
+OutputParser::BlockEnd OutputParser::block_end(std::string_view block) {
+  constexpr size_t npos = std::string_view::npos;
+  const std::string next_open = "\n" + kParameterOpen;
+  size_t at = block.find('>');  // past the function's own tag
+  if (at == npos) return {true, 0};
+  while (true) {
+    const size_t p = block.find(kParameterOpen, at);
+    if (p == npos) return {false, at};
+    const size_t tag = block.find('>', p);
+    if (tag == npos) return {true, 0};
+    const size_t close = block.find(kParameterClose, tag);
+    const size_t end = std::min(close, block.find(next_open, tag));
+    if (end == npos) return {true, 0};
+    at = end == close ? close + kParameterClose.size() : end;
+  }
+}
+
 // The next piece of the call whose block (the text after `<tool_call>`) has come this far, read as parse_call reads the
-// whole block. Text goes out once nothing that follows can change it: held back are the start of a tag that may end the
+// whole block. The first piece opens the arguments' object, so a call cut right after its name is no call without
+// arguments. Text goes out once nothing that follows can change it: held back are the start of a tag that may end the
 // value, the value's last newline (the template's, not the value's) and, from a `</function>` on, everything, since it
 // ends a value the model left open unless a `</parameter>` still comes.
 void OutputParser::stream_call(Delta& d, std::string_view block, bool complete) {
@@ -720,6 +747,7 @@ void OutputParser::stream_call(Delta& d, std::string_view block, bool complete) 
     call_.open = true;
     call_.at = end + 1;
     call_.name = piece.name = call.name;
+    piece.arguments = "{";
   }
   // JSON string text without its quotes; escaping is per character, so pieces join to the whole's.
   auto escaped = [](std::string_view s) {
@@ -728,14 +756,19 @@ void OutputParser::stream_call(Delta& d, std::string_view block, bool complete) 
   };
   const std::string next_open = "\n" + kParameterOpen;
   std::string& out = piece.arguments;
+  // The value as the string the whole call has for a text that is not JSON, after what already went out of it.
+  auto as_text = [&](std::string_view raw) {
+    out += call_.json.close() + "," + dump_json(json(call_.param)) + ":\"" + escaped(raw);
+    call_.sent = OpenCall::Text;
+  };
   while (true) {
     if (!call_.in_value) {
       const size_t p = block.find(kParameterOpen, call_.at);
       const size_t end = p == npos ? npos : block.find('>', p);
       if (end == npos) break;
       call_.param = strip(std::string(block.substr(p + kParameterOpen.size(), end - p - kParameterOpen.size())));
-      call_.text = param_type(call_.name, call_.param) == "string";
-      out += (call_.any ? "," : "{") + dump_json(json(call_.param)) + (call_.text ? ":\"" : ":");
+      call_.sent = param_type(call_.name, call_.param) == "string" ? OpenCall::Text : OpenCall::Whole;
+      out += (call_.any ? "," : "") + dump_json(json(call_.param)) + (call_.sent == OpenCall::Text ? ":\"" : ":");
       call_.any = call_.in_value = true;
       call_.started = false;
       call_.at = end + 1;
@@ -745,7 +778,6 @@ void OutputParser::stream_call(Delta& d, std::string_view block, bool complete) 
     const size_t function_end = end == npos ? block.find(kFunctionClose, call_.at) : npos;
     if (end == npos && complete) end = std::min(function_end, block.size());
     if (end == npos) {
-      if (!call_.text) break;
       std::string_view ready = block.substr(call_.at, std::min(function_end, block.size()) - call_.at);
       if (function_end == npos)
         ready.remove_suffix(std::max({partial_tag(ready, kParameterClose), partial_tag(ready, next_open),
@@ -755,20 +787,32 @@ void OutputParser::stream_call(Delta& d, std::string_view block, bool complete) 
         ready.remove_prefix(1);
         ++call_.at;
       }
+      if (!call_.started) call_.value_at = call_.at;
       call_.started = true;
       if (!ready.empty() && ready.back() == '\n') ready.remove_suffix(1);
-      out += escaped(ready);
+      if (call_.sent == OpenCall::Whole) {
+        const size_t first = ready.find_first_not_of(" \t\r\n");
+        if (first == npos || (ready[first] != '[' && ready[first] != '{')) break;
+        call_.sent = OpenCall::Json;
+        call_.json = {};
+      }
       call_.at += ready.size();
+      if (call_.sent == OpenCall::Text) out += escaped(ready);
+      else if (!call_.json.push(ready, out)) as_text(block.substr(call_.value_at, call_.at - call_.value_at));
       break;
     }
     std::string_view rest = block.substr(call_.at, end - call_.at);
     if (!call_.started && !rest.empty() && rest.front() == '\n') rest.remove_prefix(1);
     if (!rest.empty() && rest.back() == '\n') rest.remove_suffix(1);
-    out += call_.text ? escaped(rest) + "\"" : dump_json(value_of(call_.name, call_.param, std::string(rest)));
+    if (call_.sent == OpenCall::Whole) out += dump_json(value_of(call_.name, call_.param, std::string(rest)));
+    else if (call_.sent == OpenCall::Text) out += escaped(rest);
+    else if (!call_.json.push(rest, out) || !call_.json.complete())
+      as_text(block.substr(call_.value_at, call_.at + rest.size() - call_.value_at));
+    if (call_.sent == OpenCall::Text) out += "\"";
     call_.in_value = false;
     call_.at = end == close ? close + kParameterClose.size() : end;
   }
-  if (complete) out += call_.any ? "}" : "{}";
+  if (complete) out += "}";
   piece.last = complete;
   if (!piece.name.empty() || !out.empty()) d.call_pieces.push_back(std::move(piece));
 }

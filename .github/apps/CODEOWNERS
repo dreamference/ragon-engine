@@ -91,4 +91,5 @@
 /src/core/glm53/linear_blocked.cu @dreamference/engine
 /src/core/glm53/linear_blocked.cuh @dreamference/engine
 /src/core/glm53/linear_blocked.hpp @dreamference/engine
+/src/serve/json_stream.hpp @dreamference/engine
 /src/serve/thinking_budget.hpp @dreamference/engine
