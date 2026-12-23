@@ -83,13 +83,14 @@ DeltaNetBlock::DeltaNetBlock(Queue& q, const StageWeights& w, const MetalStageBu
   s.L = dim(r + "input_mix_weight_down.weight", 0), s.Hv = dim(d + "A_log", 0), s.Dv = dim(d + "norm.weight", 0);
   const uint32_t C = dim(d + "in_proj_qkv.weight", 0);
   s.Hk = (C - std::min(C, s.values())) / (2 * s.Dk);
-  if (!s.S || !s.Hk || s.conv() != C || s.Hv % s.Hk || s.L % 8 || s.D % 32 || s.values() % 32 || s.Dv % 4)
+  if (!s.S || !s.Hk || s.conv() != C || s.Hv % s.Hk || s.L % 8 || s.D % 32 || s.values() % 32 || s.Dv % 4 ||
+      s.D > kMxfp8Width || s.values() > kMxfp8Width)
     throw std::runtime_error(layer + ": not a shape the DeltaNet kernels read");
   const auto bf16 = [&](const std::string& name, uint32_t N, uint32_t K) {
     return Matrix{buffers.view(tensor(w, name, "BF16", {N, K})), {}, N, K};
   };
   const auto mxfp8 = [&](const std::string& name, uint32_t N, uint32_t K) {
-    return Matrix{buffers.view(tensor(w, name, "F8_E4M3", {N, K})), buffers.view(tensor(w, name + "_scale", "U8", {N, K / 32})), N, K};
+    return Matrix{buffers.view(tensor(w, name, "F8_E4M3", {N, K})), buffers.view(tensor(w, name + "_scale", "U8", {N, K / 32})), N, K, name};
   };
   down_ = bf16(r + "input_mix_weight_down.weight", s.L, s.S * s.D);
   up_ = bf16(r + "input_mix_weight_up.weight", s.S * s.D, s.L);
@@ -148,6 +149,7 @@ void encode_embedding(Queue& q, const Shape& s, const Matrix& embedding, const u
 
 void encode_table_rows(Queue& q, View packed, View scales, float scale, uint32_t rows, uint32_t K, View out) {
   if (K % 32) throw std::runtime_error("the kernel reads table rows of whole 32-value steps");
+  check_table_scale("the n-gram table", scale);
   need(packed, uint64_t(rows) * (K / 2), "the packed rows' buffer");
   need(scales, uint64_t(rows) * (K / 16), "the rows' scales' buffer");
   need(out, uint64_t(rows) * K * 4, "the unpacked rows' buffer");
@@ -178,6 +180,7 @@ void encode_round(Queue& q, View x, View y, uint32_t rows, uint32_t K) {
 }
 
 void encode_mxfp8(Queue& q, const Matrix& m, View rounded, View y, uint32_t rows) {
+  check_mxfp8_row(m.name, m.K);
   id<MTLComputeCommandEncoder> e = start(q, "gemv_mxfp8", {rounded, m.w, m.scales, y}, rows == 1 ? 1 : 8);
   bind_args(e, 4, GemvArgs{m.N, m.K, m.K, m.N, rows, 1, 0, 0, 0});
   groups(q, e, (m.N + 7) / 8, (rows + 7) / 8);

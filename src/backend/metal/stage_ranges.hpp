@@ -63,6 +63,10 @@ inline constexpr uint8_t kMxfp8ScaleMin = 47, kMxfp8ScaleMax = 167;
 // 2^-24 of the sum so far: 8 of them by 4.8e-7 of the sum of |w x|, inside the 1e-6 a product may be off. Rows of 32768
 // make it 32 additions, and 1.8e-6 was seen.
 inline constexpr uint64_t kMxfp8Width = 8192;
+// The two rules above for the loader and for whoever encodes a kernel. Each throws std::runtime_error with `name` and
+// the value: for a row that is not whole blocks of 32 or is longer than kMxfp8Width, and for a scale outside the range.
+void check_mxfp8_row(const std::string& name, uint64_t width);
+void check_table_scale(const std::string& name, float scale);
 
 // Groups `tensors` into buffers of at most `max_buffer` bytes (the device's maxBufferLength; 38.88 GiB on a 64 GB
 // Mac). A tensor off the 4-byte boundary is copied, and then no run is made for it: it is charged once. Throws

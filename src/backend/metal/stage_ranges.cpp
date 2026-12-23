@@ -119,6 +119,19 @@ StagePlan plan_stage(const std::vector<StageTensor>& tensors, uint64_t page, uin
   return plan;
 }
 
+void check_mxfp8_row(const std::string& name, uint64_t width) {
+  if (width % 32 || width > kMxfp8Width)
+    fail(name + " has rows of " + std::to_string(width) + " values; the Mac kernels sum whole blocks of 32, at most " +
+         std::to_string(kMxfp8Width));
+}
+
+void check_table_scale(const std::string& name, float scale) {
+  if (scale >= kTableScaleMin && scale <= kTableScaleMax) return;
+  char value[32];
+  std::snprintf(value, sizeof value, "%.9g", double(scale));
+  out_of_range(name, value, "2^-100", "2^100");
+}
+
 void check_scale_shapes(const std::vector<StageTensor>& tensors) {
   std::map<std::string, const StageTensor*> by_name;
   for (const auto& t : tensors) by_name[t.name] = &t;
@@ -147,9 +160,7 @@ void check_scale_shapes(const std::vector<StageTensor>& tensors) {
     const auto* input = find(of + std::string(kInput));
     if (!four) {
       if (global || input) fail(t.name + " is MXFP8 and takes no global or input scale");
-      if (t.shape[1] > kMxfp8Width)
-        fail(t.name + " has rows of " + std::to_string(t.shape[1]) + " values; the Mac kernels sum at most " +
-             std::to_string(kMxfp8Width));
+      check_mxfp8_row(t.name, t.shape[1]);
       continue;
     }
     if (!global) fail(t.name + " has no weight_scale_2");
@@ -297,11 +308,7 @@ TableWindows::TableWindows(const std::string& dir, const std::vector<StageTensor
   const Span g = span(*shards.global);
   opened[size_t(g.file)]->read(g.offset, 4, reinterpret_cast<uint8_t*>(&scale_));
   if (!positive(scale_)) fail(shards.global->name + " is not a positive number");
-  if (scale_ < kTableScaleMin || scale_ > kTableScaleMax) {
-    char value[32];
-    std::snprintf(value, sizeof value, "%.9g", double(scale_));
-    out_of_range(shards.global->name, value, "2^-100", "2^100");
-  }
+  check_table_scale(shards.global->name, scale_);
   for (auto& f : opened) {
     const uint64_t size = f->size();
     files_.push_back({f->release(), size});
