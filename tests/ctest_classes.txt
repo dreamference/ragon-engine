@@ -10,6 +10,7 @@ host advisor_admission
 gpu advisor_packed_gpu
 host advisor_packed_load
 host advisor_packed_ops
+host advisor_packed_scripts
 host advisor_pair
 host advisor_pair_cli
 host advisor_pair_switch
@@ -112,8 +113,10 @@ gpu paged_head_major
 host pairing
 gpu prefill
 gpu prefill_hip hip
-gpu ragon-packed-dense-gpu-tests
-host ragon-packed-dense-tests
+gpu ragon-packed-half-gpu-tests
+gpu ragon-packed-half-gpu-tests-long
+host ragon-packed-half-tests
+host ragon-packed-half-tests-long
 host request_span
 host safetensors
 host sampling
