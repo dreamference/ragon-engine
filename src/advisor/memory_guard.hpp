@@ -32,8 +32,8 @@ namespace ragon::advisor {
 inline constexpr long kStartReserveMb = 10240;
 inline constexpr long kFloorMb = 8192;
 inline constexpr int kLowMemoryExit = 75;  // EX_TEMPFAIL: run again once the box has the memory
-// How long a start waits, in seconds, when only a raised low watermark keeps it from loading. A kernel that is reclaiming
-// memory takes the raise back in one to two seconds; an idle one does not, and the start is then refused.
+// How long a start waits, in seconds, when a raised low watermark may be all that keeps it from loading. A kernel that is
+// reclaiming memory takes the raise back in one to two seconds; an idle one does not, and the start is then refused.
 inline constexpr int kBoostWaitS = 30;
 inline constexpr const char* kMeminfo = "/proc/meminfo";
 inline constexpr const char* kZoneinfo = "/proc/zoneinfo";
@@ -77,7 +77,7 @@ struct StageMemory {
   long dedicated_total_mb = -1;
   long process_commit_mb = -1;
   long cold_mb = 0;  // the part of host_mb that filling the file cache takes (start_memory), read at a start
-  long boost_mb = 0;  // what the kernel's raised low watermark takes off, in the two above (start_memory)
+  long boost_mb = 0;  // the kernel's raise of the low watermarks, which lowers host_mb or adds to cold_mb (start_memory)
 
   // Why a stage that plans `planned` bytes must not load on this box; empty when it may.
   std::string refusal(size_t planned) const {
@@ -127,10 +127,13 @@ struct StageMemory {
     }
     return {};
   }
-  // The stage does not fit now and will once the kernel takes the raised watermark back.
-  bool only_boost_refuses(size_t planned) const {
+  // The stage does not fit now and may once the kernel takes the raised watermark back.
+  bool boost_may_refuse(size_t planned) const {
+    // At most this comes back: the boost once from the file cache and cold_mb together, once from reclaimable kernel
+    // memory, and 1 MiB because host_mb and cold_mb are each rounded to a whole MiB.
+    const long back_mb = 2 * boost_mb + 1;
     return !dedicated && boost_mb > 0 && !refusal(planned).empty() &&
-           refuse_load(host_mb + boost_mb, planned, kStartReserveMb, cold_mb).empty();
+           refuse_load(host_mb + back_mb, planned, kStartReserveMb, cold_mb).empty();
   }
   long available_mb() const {
     return dedicated ? std::min({host_mb, dedicated_mb, commit_mb, process_commit_mb}) : host_mb;
@@ -167,7 +170,7 @@ struct StageMemoryPolicy {
     StageMemory memory = sample();
     if (!mac_chain) {
       int waited = 0;
-      for (; waited < kBoostWaitS && memory.only_boost_refuses(planned); ++waited) {
+      for (; waited < kBoostWaitS && memory.boost_may_refuse(planned); ++waited) {
         if (waited == 0)
           std::fprintf(stderr, "memory guard: the kernel holds %ld MiB back for now (a raised low watermark); the start "
                                "waits up to %d s for it\n", memory.boost_mb, kBoostWaitS);

@@ -206,8 +206,10 @@ first column). "Full" is a file cache of at least twice the low watermarks, "emp
 `/proc/zoneinfo`, in pages), up to 8,964 MiB on a DGX Spark, and takes it off MemAvailable like the rest of the watermark.
 It counts in full: "Empty" rises by the boost, and "full" then means twice the raised watermark. The kernel takes the boost
 back when it next reclaims memory. A box that does not run short of memory does not reclaim, and one kept 8,964 MiB for
-over an hour while programs of 24 GiB came and went. When the boost alone stands in the way, the start says so and waits up
-to 30 s for it to fall. If it does not, the refusal names it and the command that ends it: as root, `sysctl -w` writes
+over an hour while programs of 24 GiB came and went. Linux takes the watermark off twice, for the file cache and for
+reclaimable kernel memory, so up to twice the boost comes back when it ends. A start that lacks no more than that (and 1 MiB
+for rounding) says so and waits up to 30 s for the boost to fall; it loads only once a new reading fits in full, and one that
+lacks more is refused at once. The refusal names the boost and the command that ends it: as root, `sysctl -w` writes
 `vm.watermark_scale_factor` its own value again, and the kernel then sets its watermarks anew without a boost.
 
 **How the BF16 matrices are held** (`--weights`, one setting for both stages; `docs/stage-link.md` section 7 refuses
