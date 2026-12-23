@@ -420,6 +420,10 @@ Request parse_request(const json& sent, bool chat, bool vision, const char* unsu
       throw std::invalid_argument("thinking_token_budget must be an integer of at least 0");
     r.thinking_budget = static_cast<int>(std::min<long long>(budget.get<long long>(), std::numeric_limits<int>::max()));
   }
+  if (body.contains("return_matched_stop") && !body["return_matched_stop"].is_null()) {
+    if (!body["return_matched_stop"].is_boolean()) throw std::invalid_argument("return_matched_stop must be a boolean");
+    r.return_matched_stop = body["return_matched_stop"].get<bool>();
+  }
   if (chat && body.contains("tool_stream") && !body["tool_stream"].is_null()) {
     if (!body["tool_stream"].is_boolean()) throw std::invalid_argument("tool_stream must be a boolean");
     r.tool_stream = body["tool_stream"].get<bool>();
