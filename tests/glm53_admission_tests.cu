@@ -3,6 +3,7 @@
 // draft layer, an OPEN that fails midway, the load plan's scratch slots, the head's logits, and what each box of the
 // pair needs to start.
 // Usage: ragon-glm53-admission-tests CONFIG_DIR [plan] (tests/glm53; plan: only the starts, no GPU needed)
+#include <limits>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -365,7 +366,7 @@ void write_real_headers(const std::string& config_dir, const std::string& dir, i
 
 // A box of the pair starts with its plan, its reuse store and the reserve available, and not with 1 MiB less. The plan is
 // the tool's own (StageStart, which the tool fills from its options and starts from) on the pinned model's tensors: 0-23
-// and 24-44, chunks of 512, three drafts a step. The expected MiB were read from the tool's refusals; the bytes stand
+// and 24-44, chunks of 512, plain or three drafts a step; the table of docs/glm53-advisor-seq.md section 6. The bytes stand
 // beside them because a start counts whole MiB, and a term smaller than the last one's rest does not move it.
 void starts(const std::string& config_dir) {
   const OwnDir zero, one;
@@ -376,16 +377,24 @@ void starts(const std::string& config_dir) {
     const char* what;
     int stage;
     Glm53WeightFormat form;
-    int context;
+    int context, draft;
     size_t store_mb;
     long starts_mb;
     size_t plan;
-  } rows[] = {{"box 0, bf16, a store", 0, kBf16, 65536, 2048, 105309, 99686215996},
-              {"box 0, w8, a store", 0, kW8, 65536, 2048, 102203, 96429748804},
-              {"box 1, bf16, a store", 1, kBf16, 65536, 1712, 110131, 104742527174},
-              {"box 1, w8, a store", 1, kW8, 65536, 1712, 107267, 101739402390},
-              // Drafts alone: four conversations and no replay rows, which are 128 KiB more.
-              {"box 1, bf16, drafts alone", 1, kBf16, 65568, 0, 109780, 104374926732}};
+  } rows[] = {{"box 0, bf16, no drafts", 0, kBf16, 65536, 0, 0, 103007, 97272950988},
+              {"box 0, bf16, drafts", 0, kBf16, 65536, 3, 0, 103241, 97517760828},
+              {"box 0, bf16, drafts and a store", 0, kBf16, 65536, 3, 2048, 105309, 99686215996},
+              {"box 1, bf16, no drafts", 1, kBf16, 65536, 0, 0, 103147, 97419536510},
+              {"box 1, bf16, drafts", 1, kBf16, 65536, 3, 0, 109779, 104374066444},
+              {"box 1, bf16, drafts and a store", 1, kBf16, 65536, 3, 1712, 110131, 104742527174},
+              {"box 0, w8, no drafts", 0, kW8, 65536, 0, 0, 99902, 94016483796},
+              {"box 0, w8, drafts", 0, kW8, 65536, 3, 0, 100135, 94261293636},
+              {"box 0, w8, drafts and a store", 0, kW8, 65536, 3, 2048, 102203, 96429748804},
+              {"box 1, w8, no drafts", 1, kW8, 65536, 0, 0, 100428, 94568848142},
+              {"box 1, w8, drafts", 1, kW8, 65536, 3, 0, 106915, 101370941660},
+              {"box 1, w8, drafts and a store", 1, kW8, 65536, 3, 1712, 107267, 101739402390},
+              // Drafts alone: four conversations and no replay rows, which are 128 KiB more. Here that is 1 MiB of start.
+              {"box 1, bf16, drafts, 65,576 tokens", 1, kBf16, 65576, 3, 0, 109780, 104375141804}};
   for (const auto& r : rows) {
     advisor::StageStart s;
     s.dir = r.stage ? one.path : zero.path;
@@ -393,15 +402,27 @@ void starts(const std::string& config_dir) {
     s.first = r.stage ? 24 : 0, s.last = r.stage ? 44 : 23;
     s.max_context = r.context;
     s.weights = r.form;
-    s.draft = 3;
+    s.draft = r.draft;
     s.reuse_bytes = r.store_mb << 20;
     const size_t plan = s.plan();
     const std::string less = advisor::refuse_load(r.starts_mb - 1, plan);
     check(advisor::refuse_load(r.starts_mb, plan).empty() && less.find("short by 1 MiB") != std::string::npos,
           std::string(r.what) + " starts with " + std::to_string(r.starts_mb) + " MiB available and not with 1 less; it plans " +
               std::to_string(plan) + " bytes for " + std::to_string(s.sessions()) + " conversations: " + less);
+    // The largest whole MiB of store that fits beside the plan without the runtime's part: adding that part wraps.
+    advisor::StageStart most = s;
+    most.reuse_bytes = 0;
+    most.reuse_bytes = (std::numeric_limits<size_t>::max() - most.plan() - (size_t(1) << 20)) >> 20 << 20;
+    bool over = false;
+    try {
+      std::printf("%s, %zu MiB of store: %zu bytes\n", r.what, most.reuse_bytes >> 20, most.plan());
+    } catch (const std::overflow_error&) {
+      over = true;
+    }
+    check(over, std::string(r.what) + ": a store that leaves no room for the runtime's memory in a size_t is refused");
     check(plan == r.plan, std::string(r.what) + " plans " + std::to_string(r.plan) + " bytes, not " + std::to_string(plan));
-    std::printf("%s: %zu bytes, %d conversations\n", r.what, plan, s.sessions());
+    std::printf("%s: %zu bytes, %d conversations, starts with %zu MiB\n", r.what, plan, s.sessions(),
+                ((plan - 1) >> 20) + 1 + size_t(advisor::kStartReserveMb));
   }
 }
 
