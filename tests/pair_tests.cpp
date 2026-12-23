@@ -25,6 +25,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -223,6 +224,21 @@ struct RevealOwners {
   friend LinkOwners link_owners() { return member; }
 };
 template struct RevealOwners<&Link::owners_>;
+
+// The same for members told apart by their type alone.
+template <typename Member>
+struct Private {
+  static inline Member at = nullptr;
+  static Member get() { return at; }
+};
+template <auto member>
+struct Reveal {
+  static inline const bool set = (Private<decltype(member)>::at = member, true);
+};
+template struct Reveal<&EventSignal::mu_>;
+template struct Reveal<&EventSignal::pending_>;
+template struct Reveal<&Link::event_signal_>;
+template struct Reveal<&StageServer::events_>;
 
 namespace {
 
@@ -1164,21 +1180,57 @@ void test_server_attach_oom() {
   expect(built && threw >= 3, "a middle stage's constructor: " + std::to_string(threw) + " allocations, each failed once");
 }
 
-// A middle stage sleeps until either of its links has an event, not until its 100 ms turn ends: every step crosses it
-// twice. Both ends take 10 ms a run, so its events find it asleep also on a busy machine, whose few slow steps the median
-// leaves out.
+// A middle stage sleeps until either of its links has an event. What that takes, piece by piece and without a clock:
+// both links and the server hold one signal; a link leaves a notification for each of its three events by the time the event
+// can be read; a notification left before the wait ends it, and one that comes during the wait does too. A missed one
+// leaves this test waiting for good.
 void test_chain_wake() {
-  Chain chain(3, 0, Ms(10));
-  chain.nodes[0]->model.before_tokens = [] { std::this_thread::sleep_for(Ms(10)); };
-  std::vector<std::chrono::steady_clock::time_point> ran;
-  chain.nodes[0]->model.set_on_run([&] { ran.push_back(std::chrono::steady_clock::now()); });
-  const Answer a = chain.generate(prompt_of(3, 5), 24);
-  std::vector<double> ms;
-  for (size_t i = 1; i < ran.size(); ++i) ms.push_back(std::chrono::duration<double, std::milli>(ran[i] - ran[i - 1]).count());
-  std::sort(ms.begin(), ms.end());
-  const double median = ms.empty() ? -1 : ms[ms.size() / 2];
-  expect(a.end == Answer::End::kMaxNew && ms.size() >= 20 && median < 70,
-         "three stages: a middle stage wakes for either link, median step " + std::to_string(median) + " ms (under 70)");
+  const auto notified = [](EventSignal& s) {  // whether a notification was left, taking it
+    std::lock_guard lock(s.*Private<std::mutex EventSignal::*>::get());
+    return std::exchange(s.*Private<bool EventSignal::*>::get(), false);
+  };
+  const auto link_signal = Private<std::shared_ptr<EventSignal> Link::*>::get();
+  {
+    const OwnKey own = key(), peer = key();
+    Link incoming(config(1, true, own, peer, 0)), outgoing(config(1, true, own, peer, 0));
+    Standin model(1, 1, 3, false, {}, {}, 3);
+    StageServer server(model, incoming, 4, nullptr, &outgoing);
+    const auto& waits_on = server.*Private<std::shared_ptr<EventSignal> StageServer::*>::get();
+    expect(waits_on && incoming.*link_signal == waits_on, "wake: the link above notifies the middle stage's signal");
+    expect(waits_on && outgoing.*link_signal == waits_on, "wake: the link below notifies the middle stage's signal");
+  }
+  const OwnKey k0 = key(), k1 = key();
+  const auto signal = std::make_shared<EventSignal>();
+  Link l1(config(1, true, k1, k0, 0));
+  l1.notify_on_event(signal);
+  Event e;
+  const auto next_is = [&](Event::Type type) { return l1.next(&e, Ms(3000)) && e.type == type; };
+  {
+    Link l0(config(0, false, k0, k1, l1.port()));
+    expect(next_is(Event::Type::kUp) && notified(*signal), "wake: a connection notifies");
+    Header open;
+    open.kind = Kind::Open;
+    open.session = 1;
+    expect(l0.wait_up(Ms(3000)) && l0.send(l0.epoch(), open, {}, Ms(1000)) == Code::kNone &&
+               next_is(Event::Type::kMessage) && notified(*signal), "wake: a message notifies");
+  }
+  expect(next_is(Event::Type::kDown) && notified(*signal), "wake: a lost connection notifies");
+
+  EventSignal s;
+  s.notify();
+  s.wait(std::chrono::hours(1));
+  expect(!notified(s), "wake: a notification left before the wait ends it, once");
+  for (int i = 0; i < 200; ++i) {  // the waiter is asleep in most rounds; each must end
+    std::promise<void> entered;
+    std::thread waiter([&] {
+      entered.set_value();
+      s.wait(std::chrono::hours(1));
+    });
+    entered.get_future().wait();
+    s.notify();
+    waiter.join();
+  }
+  expect(!notified(s), "wake: a notification during the wait ends it");
 }
 
 // A dialer without memory for its failure's text still names the failure.
