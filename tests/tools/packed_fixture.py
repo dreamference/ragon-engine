@@ -11,7 +11,8 @@ HIDDEN = 32  # Two 16-value blocks exercise per-block scales and activation offs
 
 
 class Pack:
-    def __init__(self, root, stage, seed):
+    def __init__(self, root, stage, seed, silent=False):
+        self.silent = silent
         self.root, self.stage, self.rng = root, stage, random.Random(seed)
         self.entries, self.payload = {}, bytearray()
         self.header = {"__metadata__": {"format": FMT}}
@@ -50,7 +51,14 @@ class Pack:
         rng, scales = self.rng, [n + "_scale", n + "_scale_2"]
         if input_scale:
             scales.append(n.removesuffix("weight") + "input_scale")
-        self.put(n, "U8", [rows, cols // 2], rng.randbytes(rows * cols // 2), scales)
+        raw = rng.randbytes(rows * cols // 2)
+        if self.silent and (
+            n.endswith("down_proj.weight")
+            and ".experts." in n
+            or n.endswith(".self_attn.o_proj.weight")
+        ):
+            raw = bytes(len(raw))
+        self.put(n, "U8", [rows, cols // 2], raw, scales)
         blocks = bytes(rng.randrange(45, 58) for _ in range(rows * cols // 16))
         self.put(scales[0], "F8_E4M3", [rows, cols // 16], blocks)
         self.floats(scales[1], [], [scale])
@@ -183,11 +191,13 @@ def dense(root):
 
 # Of seeds 206-275, the ones whose references leave every choice of the committed prompt the widest margin.
 SEEDS = (218, 232)
+SILENT_SEED = 250
 
 
-def half(root, stage, topk, share=1.0):
-    """A recurrent and a sparse layer, both routed, and the half's end of the model. `share` scales the experts' part."""
-    pack = Pack(root, stage, SEEDS[stage])
+def half(root, stage, topk, share=1.0, silent=False):
+    """A recurrent and a sparse layer, both routed, and the half's end of the model. `share` scales the experts' part.
+    In a `silent` pack the experts and the mixers put out zeros, so that a wrong choice changes no stream."""
+    pack = Pack(root, stage, SILENT_SEED if silent else SEEDS[stage], silent)
     if not stage:
         pack.int8(P + "embed_tokens.weight", 64, HIDDEN)
     layers(pack, (24, 27) if stage else (0, 3, 4), share)

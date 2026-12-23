@@ -77,6 +77,18 @@ size_t shared_usage() {
   throw std::runtime_error("packed stage admission requires a shared-segment reading");
 #endif
 }
+// The build a work record belongs to is this file.
+fs::path own_executable() {
+#if defined(_WIN32) && defined(RAGON_BACKEND_HIP)
+  std::wstring path(32768, L'\0');
+  const DWORD size = GetModuleFileNameW(nullptr, path.data(), DWORD(path.size()));
+  if (!size || size >= path.size()) throw std::runtime_error("cannot find the running executable");
+  path.resize(size);
+  return path;
+#else
+  return fs::read_symlink("/proc/self/exe");
+#endif
+}
 }  // namespace
 int main(int argc, char** argv) try {
   const char* feature = std::getenv("RAGON_ADVISOR_WINDOWS_PAIR");
@@ -114,10 +126,14 @@ int main(int argc, char** argv) try {
   StageLease lease;
   verify_packed_peer(receipt, 1 - stage, pin, now(), machine);
   PackedPressure pressure;
-  const auto before_pin = shared_usage();
-  pressure.admit(sample(), half.peak(), before_pin);
-  const long initial = pressure.peak_dedicated_mb;
-  std::cerr << "shared_bytes_before_pin=" << before_pin << "\n";
+  size_t before_pin = 0;
+  long initial = 0;
+  auto admit = [&](size_t host) {
+    before_pin = shared_usage();
+    pressure.admit(sample(), half.peak(), before_pin, host);
+    initial = pressure.peak_dedicated_mb;
+    std::cerr << "shared_bytes_before_pin=" << before_pin << " host_bytes=" << host << "\n";
+  };
   // Sample the OS after every allocation, at upload boundaries at least every 100 ms, and after the last copy.
   auto sample_now = [&] { pressure.sample(sample(), shared_usage()); };
   auto last = std::chrono::steady_clock::now();
@@ -133,63 +149,82 @@ int main(int argc, char** argv) try {
     std::cerr << "shared_bytes_after_pin=" << bytes << "\n";
     pressure.after_pin(sample(), bytes, packed_window);
   };
-  PackedDevice dst(half.weights, packed_window, sample_now, after_pin);
-  PackedBuffer runtime;
-  runtime.allocate(half.runtime());
-  sample_now();
-  for (size_t pos = 0; pos < half.runtime(); pos += packed_window) {
-    packed_zero(runtime.data + pos, std::min(packed_window, half.runtime() - pos));
-    packed_check(gpu::device_sync());
+  auto read = [&](void* out, const void* from, size_t n) {
+    packed_check(gpu::memcpy_sync(out, from, n, gpu::kD2H));
+    guard();
+  };
+  auto write = [&](void* to, const void* from, size_t n) {
+    packed_check(gpu::memcpy_sync(to, from, n, gpu::kH2D));
+    guard();
+  };
+  // Allocates and loads the half, then hands it to `use`. Every allocation of the command is made in here.
+  auto loaded = [&](auto use) {
+    PackedDevice dst(half.weights, packed_window, sample_now, after_pin);
+    PackedBuffer runtime;
+    runtime.allocate(half.runtime());
     sample_now();
-  }
-  upload_half(half, dst, packed_window, guard);
-  sample_now();
-  int result = 0;
-  if (mode != "load") {
-    auto read = [&](void* out, const void* from, size_t n) {
-      packed_check(gpu::memcpy_sync(out, from, n, gpu::kD2H));
-      guard();
-    };
-    if (mode == "projection") {
-      auto write = [](void* to, const void* from, size_t n) { packed_check(gpu::memcpy_sync(to, from, n, gpu::kH2D)); };
-      projection_check(half, dst, {runtime.data, half.runtime()}, DeviceLaunch{}, read, write);
-    } else {
-      auto write = [&](void* to, const void* from, size_t n) {
-        packed_check(gpu::memcpy_sync(to, from, n, gpu::kH2D));
-        guard();
-      };
-      const auto digest = args.at("--reference-sha256");
-      const Reference ref(args.at("--reference"), digest, pin);
-      std::ifstream config(fs::path(args.at("--ckpt")) / "config.json");
-      // One 65,536-token session, as the plan's cache() holds.
-      HalfProbe probe(half, dst, Geometry::read(Json::parse(config)), {runtime.data, half.runtime()},
-                      Device{DeviceLaunch{}, read, write, packed_zero}, ref, 65536, 32);
-      Journal journal(args.at("--work"), pin + " " + digest);
-      const std::chrono::minutes limit(std::stoi(args.at("--minutes")));
-      result = check_half(probe, journal, [&] { return std::chrono::steady_clock::now() - began > limit; });
-      std::cout << (result == 75 ? "stopped at the time limit; the same command continues\n"
-                                 : result ? "half FAIL\n" : "half pass\n");
+    for (size_t pos = 0; pos < half.runtime(); pos += packed_window) {
+      packed_zero(runtime.data + pos, std::min(packed_window, half.runtime() - pos));
+      packed_check(gpu::device_sync());
+      sample_now();
     }
+    upload_half(half, dst, packed_window, guard);
     sample_now();
-  }
+    const int result = use(dst, Workspace{runtime.data, half.runtime()});
+    sample_now();
+    return result;
+  };
   // The peak covers the load and the run.
-  const long planned_mb = static_cast<long>((half.peak() + (1 << 20) - 1) >> 20), rise = pressure.peak_dedicated_mb - initial;
-  std::cout << Json{{"weights", half.weights},
-                    {"cache", half.cache()},
-                    {"scratch", 244320768},
-                    {"rows", half.rows()},
-                    {"upload", 6 * packed_window},
-                    {"planned", half.peak()},
-                    {"initial_adapter_mib", initial},
-                    {"peak_adapter_mib", pressure.peak_dedicated_mb},
-                    {"min_host_mib", pressure.min_host_mb},
-                    {"min_commit_mib", pressure.min_commit_mb},
-                    {"min_process_commit_mib", pressure.min_process_mb},
-                    {"initial_shared_bytes", before_pin},
-                    {"pinned_shared_bytes", pressure.baseline_shared}}
-                   .dump()
-            << "\n";
-  check(rise <= planned_mb + 256, "the peak is more than 256 MiB above the plan");
+  auto memory = [&] {
+    const long planned_mb = static_cast<long>((half.peak() + (1 << 20) - 1) >> 20);
+    std::cout << Json{{"weights", half.weights},
+                      {"cache", half.cache()},
+                      {"scratch", 244320768},
+                      {"rows", half.rows()},
+                      {"upload", 6 * packed_window},
+                      {"planned", half.peak()},
+                      {"initial_adapter_mib", initial},
+                      {"peak_adapter_mib", pressure.peak_dedicated_mb},
+                      {"min_host_mib", pressure.min_host_mb},
+                      {"min_commit_mib", pressure.min_commit_mb},
+                      {"min_process_commit_mib", pressure.min_process_mb},
+                      {"initial_shared_bytes", before_pin},
+                      {"pinned_shared_bytes", pressure.baseline_shared}}
+                     .dump()
+              << "\n";
+    check(pressure.peak_dedicated_mb - initial <= planned_mb + 256, "the peak is more than 256 MiB above the plan");
+  };
+  if (mode != "half") {
+    admit(0);
+    const int result = loaded([&](const PackedDevice& dst, Workspace space) {
+      if (mode == "projection") projection_check(half, dst, space, DeviceLaunch{}, read, write);
+      return 0;
+    });
+    memory();
+    return result;
+  }
+  const int limit = std::stoi(args.at("--minutes"));
+  check(limit >= 1 && limit <= 45, "--minutes must be 1 to 45, so that a block ends inside its 60-minute box hold");
+  // One 65,536-token session, as the plan's cache() holds.
+  const HalfRequest request{.pack = args.at("--ckpt"),
+                            .reference = args.at("--reference"),
+                            .pin = pin,
+                            .digest = args.at("--reference-sha256"),
+                            .build = file_sha256(own_executable()),
+                            .work = fs::path(args.at("--work")) / "journal"};
+  const int result = prepared_half(
+      half, request, admit,
+      [&](const HalfPlan& plan, const Reference& ref, Journal& journal) {
+        return loaded([&](const PackedDevice& dst, Workspace space) {
+          if (!journal.started()) projection_check(half, dst, space, DeviceLaunch{}, read, write);
+          HalfProbe probe(half, dst, plan, space, Device{DeviceLaunch{}, read, write, packed_zero}, ref);
+          return check_half(probe, journal,
+                            [&] { return std::chrono::steady_clock::now() - began > std::chrono::minutes(limit); });
+        });
+      },
+      memory);
+  std::cout << (result == 75 ? "stopped at the time limit; the same command continues\n"
+                             : result ? "half FAIL\n" : "half pass\n");
   return result;
 } catch (const std::exception& e) {
   std::cerr << "packed advisor: " << e.what() << "\n";
