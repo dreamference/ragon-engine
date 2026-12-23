@@ -273,6 +273,7 @@ Request parse_request(const json& sent, bool chat, bool vision, const char* unsu
   r.chat = chat;
   r.stream = get_or(body, "stream", false);
   r.workload = workload_of(body);
+  r.conversation = conversation_of(body);
   if (body.contains("messages")) r.last_item = last_item_of(body["messages"]);
   if (body.contains("model") && !body["model"].is_null()) {
     if (!body["model"].is_string()) throw std::invalid_argument("model must be a string");
@@ -1018,7 +1019,8 @@ Request parse_responses_request(const json& sent, bool vision, bool namespaces, 
   }
   Request r = parse_request(chat, true, vision);
   r.last_item = last_item;
-  r.workload = workload_of(body);  // both carriers sit on the Responses body, which `chat` does not copy
+  r.conversation = conversation_of(body);  // this and the workload sit on the Responses body, which `chat` does not copy
+  r.workload = workload_of(body);
   r.custom_tools = std::move(custom);
   r.tool_namespaces = std::move(tool_namespaces);
   if (!r.tools.empty()) r.custom_formats = std::move(formats);
