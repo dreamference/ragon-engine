@@ -30,12 +30,13 @@ SINGLE = fixtures.published, packed.MxLinear.forward, fixtures.round_nvfp4, fixt
 
 
 def in_double():
-    """The published module with its casts to float32 made casts to float64; positions' angles stay float32."""
+    """The published module with its casts to float32 made casts to float64; positions' angles stay float32,
+    but not their cosines and sines."""
     lines = open(SINGLE[0].__file__).read().split("\n")
     for i, line in enumerate(lines):
         if "inv_freq" not in line and "position_ids" not in line:
             for a, b in ((".float()", ".double()"), ("torch.float32", "torch.float64"), ("dtype=torch.float,", "dtype=torch.float64,"),
-                         ("dtype=torch.float)", "dtype=torch.float64)")):
+                         ("dtype=torch.float)", "dtype=torch.float64)"), ("freqs.cos()", "freqs.double().cos()"), ("freqs.sin()", "freqs.double().sin()")):
                 line = line.replace(a, b)
             lines[i] = line
     m = types.ModuleType(SINGLE[0].__name__ + "_double")
@@ -75,7 +76,12 @@ def fill(module, name, get):
                 setattr(m, k, nn.Parameter(p.double(), requires_grad=False))
 
 
-DOUBLE = in_double(), mxfp8, nvfp4, lambda *a: SINGLE[3](*a).double(), fill
+def unpack(codes, scales, scale):
+    """The exact values: a code, its scale byte and the global scale have 31 significant bits together."""
+    return SINGLE[3](codes, scales, 1.0).double() * scale
+
+
+DOUBLE = in_double(), mxfp8, nvfp4, unpack, fill
 PLAIN = lambda self, x: nn.functional.linear(x, self.weight.to(x.dtype)), lambda x, scale: x  # no rounding
 
 
@@ -101,7 +107,7 @@ def apart(a, b):
 def start(directory):
     get, ids = fixtures.Checkpoint(directory), fixtures.tokens()
     raw = load_file(directory + "/table_rows.safetensors")
-    table = SINGLE[3](raw["codes"], raw["scales"], float(raw["scale"])).view(len(ids), -1)
+    table = unpack(raw["codes"], raw["scales"], float(raw["scale"])).view(len(ids), -1)
     return get, ids, table, get(fixtures.ROOT + "embed_tokens.weight")[ids].float().repeat(1, 4)
 
 
