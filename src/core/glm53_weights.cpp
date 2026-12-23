@@ -11,6 +11,7 @@
 #include "core/safetensors.hpp"
 #include "core/glm53/draft.cuh"
 #include "core/glm53/moe.cuh"
+#include "core/glm53/w8.cuh"
 
 namespace ragon {
 namespace {
@@ -23,6 +24,13 @@ std::string shape_text(const std::vector<int64_t>& s) {
   return t + "]";
 }
 
+size_t element_bytes(const std::string& dtype) {
+  if (dtype == "F32") return 4;
+  if (dtype == "BF16") return 2;
+  if (dtype == "U8" || dtype == "F8_E4M3") return 1;
+  throw std::logic_error("glm53: no element size for " + dtype);
+}
+
 void check(gpu::Error e, const std::string& what) {
   if (e != gpu::kSuccess) throw std::runtime_error("glm53: " + what + ": " + gpu::error_string(e));
 }
@@ -32,27 +40,39 @@ void check(gpu::Error e, const std::string& what) {
 // Rule: the uploader is told the exact bytes the load will take (one walk below, run twice: plan, then load), so the
 // stage is one device block. Without it every slice went into 64 MiB blocks; 13.5 MiB experts fill four of them per
 // block, and layers 0-23 (88.2 GiB) held 106.8 GiB, past what a 128 GB box has with the model server stopped.
+Glm53Weights::Glm53Weights(const Glm53Config& cfg, const Glm53Stage& stage, Glm53WeightFormat format)
+    : cfg_(cfg), stage_(stage), format_(format) {}
+
 Glm53Weights::Glm53Weights(const std::string& dir, const Glm53Config& cfg, const Glm53Stage& stage,
-                           const std::vector<std::string>& local_shards)
-    : cfg_(cfg), stage_(stage) {
+                           Glm53WeightFormat format, const std::vector<std::string>& local_shards)
+    : Glm53Weights(cfg, stage, format) {
   const Checkpoint ck(dir, local_shards);
-  const Glm53LoadPlan plan = Glm53Weights(ck, cfg, stage, nullptr).plan_;
+  const Glm53LoadPlan plan = Glm53Weights(ck, cfg, stage, format).plan_;
   up_ = std::make_unique<Uploader>(allocations_);
   up_->expect(plan.held);
   walk(ck);
   up_->done();
+  for (const Packed& p : packed_) {
+    std::vector<float> s(p.rows);
+    check(gpu::memcpy_sync(s.data(), p.scales, s.size() * sizeof(float), gpu::kD2H), "scales of " + p.name);
+    kernels::glm53::w8_refuse_nonfinite(s.data(), p.rows, p.name);
+  }
+  packed_.clear();
   held_ = up_->held();
   up_.reset();
   if (plan_.held != plan.held) throw std::logic_error("glm53: the load took other slices than its plan");
 }
 
-Glm53Weights::Glm53Weights(const Checkpoint& ck, const Glm53Config& cfg, const Glm53Stage& stage, std::nullptr_t)
-    : cfg_(cfg), stage_(stage), planning_(true) {
+Glm53Weights::Glm53Weights(const Checkpoint& ck, const Glm53Config& cfg, const Glm53Stage& stage,
+                           Glm53WeightFormat format)
+    : Glm53Weights(cfg, stage, format) {
+  planning_ = true;
   walk(ck);
   plan_.transient = Uploader::staging_bytes() + scratch_[0] + scratch_[1] + scratch_[2];
 }
 
-Glm53Weights::Glm53Weights(const Glm53Config& cfg, const Glm53Stage& stage) : cfg_(cfg), stage_(stage) {
+Glm53Weights::Glm53Weights(const Glm53Config& cfg, const Glm53Stage& stage)
+    : Glm53Weights(cfg, stage, kGlm53DefaultWeights) {
   for (int i = stage.layer_begin; i < stage.layer_end; ++i) {
     Glm53Layer L;
     L.index = i;
@@ -67,8 +87,8 @@ Glm53Weights Glm53Weights::shape_only(const Glm53Config& cfg, const Glm53Stage& 
 }
 
 Glm53LoadPlan Glm53Weights::plan(const std::string& dir, const Glm53Config& cfg, const Glm53Stage& stage,
-                                 const std::vector<std::string>& local_shards) {
-  return Glm53Weights(Checkpoint(dir, local_shards), cfg, stage, nullptr).plan_;
+                                 Glm53WeightFormat format, const std::vector<std::string>& local_shards) {
+  return Glm53Weights(Checkpoint(dir, local_shards), cfg, stage, format).plan_;
 }
 
 // Every tensor of the stage in load order; while planning only the slices and the scratch sizes are counted.
@@ -76,10 +96,10 @@ void Glm53Weights::walk(const Checkpoint& ck) {
   const Glm53Config& cfg = cfg_;
   const Glm53Stage& stage = stage_;
   const int D = cfg.hidden, V = cfg.vocab;
-  if (stage.embed) embed_ = bf16(ck, kPrefix + "embed_tokens.weight", {V, D});
+  if (stage.embed) embed_ = matrix(ck, kPrefix + "embed_tokens.weight", {V, D});
   if (stage.head) {
     norm_ = bf16(ck, kPrefix + "norm.weight", {D});
-    lm_head_ = bf16(ck, "lm_head.weight", {V, D});
+    lm_head_ = matrix(ck, "lm_head.weight", {V, D});
   }
   for (int i = stage.layer_begin; i < stage.layer_end; ++i) layers_.push_back(layer(ck, i));
   if (stage.draft) {
@@ -109,7 +129,7 @@ Glm53Layer Glm53Weights::layer(const Checkpoint& ck, int i) {
     L.mlp = draft ? Glm53Mlp::kMoe : cfg.mlp[i];
     for (auto [hc, w] : {std::pair{&L.attn_hc, "attn"}, std::pair{&L.ffn_hc, "ffn"}}) {
       if (draft) break;
-      hc->fn = bf16(ck, p + "hc_" + w + "_fn", {NW, Hc * D});
+      hc->fn = matrix(ck, p + "hc_" + w + "_fn", {NW, Hc * D});
       hc->base = f32(ck, p + "hc_" + w + "_base", {NW});
       hc->scale = f32(ck, p + "hc_" + w + "_scale", {3});
     }
@@ -119,39 +139,39 @@ Glm53Layer Glm53Weights::layer(const Checkpoint& ck, int i) {
     if (L.mixer == Glm53Mixer::kKda) {
       Glm53Kda& k = L.kda;
       const int R = cfg.kda_head_dim;  // the gates' bottleneck rank (128)
-      k.q = bf16(ck, a + "q_proj.weight", {KD, D});
-      k.k = bf16(ck, a + "k_proj.weight", {KD, D});
-      k.v = bf16(ck, a + "v_proj.weight", {KD, D});
+      k.q = matrix(ck, a + "q_proj.weight", {KD, D});
+      k.k = matrix(ck, a + "k_proj.weight", {KD, D});
+      k.v = matrix(ck, a + "v_proj.weight", {KD, D});
       k.q_conv = f32(ck, a + "q_conv1d.weight", {KD, 1, cfg.conv_kernel});
       k.k_conv = f32(ck, a + "k_conv1d.weight", {KD, 1, cfg.conv_kernel});
       k.v_conv = f32(ck, a + "v_conv1d.weight", {KD, 1, cfg.conv_kernel});
-      k.f_a = bf16(ck, a + "f_a_proj.weight", {R, D});
-      k.f_b = bf16(ck, a + "f_b_proj.weight", {KD, R});
-      k.g_a = bf16(ck, a + "g_a_proj.weight", {R, D});
-      k.g_b = bf16(ck, a + "g_b_proj.weight", {KD, R});
-      k.b = bf16(ck, a + "b_proj.weight", {cfg.kda_heads, D});
+      k.f_a = matrix(ck, a + "f_a_proj.weight", {R, D});
+      k.f_b = matrix(ck, a + "f_b_proj.weight", {KD, R});
+      k.g_a = matrix(ck, a + "g_a_proj.weight", {R, D});
+      k.g_b = matrix(ck, a + "g_b_proj.weight", {KD, R});
+      k.b = matrix(ck, a + "b_proj.weight", {cfg.kda_heads, D});
       k.dt_bias = f32(ck, a + "dt_bias", {KD});
       k.A_log = f32(ck, a + "A_log", {cfg.kda_heads});
       k.o_norm = bf16(ck, a + "o_norm.weight", {cfg.kda_head_dim});
-      k.o = bf16(ck, a + "o_proj.weight", {D, KD});
+      k.o = matrix(ck, a + "o_proj.weight", {D, KD});
     } else {
       Glm53Dsa& s = L.dsa;
       const int QR = cfg.q_lora_rank, KR = cfg.kv_lora_rank, IH = cfg.index_heads * cfg.index_head_dim;
-      s.q_a = bf16(ck, a + "q_a_proj.weight", {QR, D});
+      s.q_a = matrix(ck, a + "q_a_proj.weight", {QR, D});
       s.q_a_norm = bf16(ck, a + "q_a_layernorm.weight", {QR});
-      s.q_b = bf16(ck, a + "q_b_proj.weight", {QH, QR});
-      s.kv_a = bf16(ck, a + "kv_a_proj_with_mqa.weight", {KR, D});
+      s.q_b = matrix(ck, a + "q_b_proj.weight", {QH, QR});
+      s.kv_a = matrix(ck, a + "kv_a_proj_with_mqa.weight", {KR, D});
       s.kv_a_norm = bf16(ck, a + "kv_a_layernorm.weight", {KR});
-      s.kv_b = bf16(ck, a + "kv_b_proj.weight", {QH + OH, KR});
-      s.o = bf16(ck, a + "o_proj.weight", {D, OH});
+      s.kv_b = matrix(ck, a + "kv_b_proj.weight", {QH + OH, KR});
+      s.o = matrix(ck, a + "o_proj.weight", {D, OH});
       const std::string x = a + "indexer.";
-      s.wq_b = bf16(ck, x + "wq_b.weight", {IH, QR});
-      s.wk = bf16(ck, x + "wk.weight", {cfg.index_head_dim, D});
+      s.wq_b = matrix(ck, x + "wq_b.weight", {IH, QR});
+      s.wk = matrix(ck, x + "wk.weight", {cfg.index_head_dim, D});
       s.k_norm_w = bf16(ck, x + "k_norm.weight", {cfg.index_head_dim});
       s.k_norm_b = bf16(ck, x + "k_norm.bias", {cfg.index_head_dim});
-      s.compress_gate = bf16(ck, x + "index_kpool_compress_gate", {cfg.index_head_dim, D});
-      s.ape = bf16(ck, x + "index_kpool_compress_ape", {cfg.index_kpool, cfg.index_head_dim});
-      s.weights_proj = bf16(ck, x + "weights_proj.weight", {cfg.index_heads, D});
+      s.compress_gate = matrix(ck, x + "index_kpool_compress_gate", {cfg.index_head_dim, D});
+      s.ape = matrix(ck, x + "index_kpool_compress_ape", {cfg.index_kpool, cfg.index_head_dim});
+      s.weights_proj = matrix(ck, x + "weights_proj.weight", {cfg.index_heads, D});
     }
     const std::string m = p + "mlp.";
     if (L.mlp == Glm53Mlp::kDense) {
@@ -159,7 +179,7 @@ Glm53Layer Glm53Weights::layer(const Checkpoint& ck, int i) {
     } else {
       Glm53Experts& e = L.moe;
       const int I = cfg.moe_intermediate, SI = I * cfg.shared_experts;
-      e.gate = bf16(ck, m + "gate.weight", {cfg.experts, D});
+      e.gate = matrix(ck, m + "gate.weight", {cfg.experts, D});
       e.bias = f32(ck, m + "gate.e_score_correction_bias", {cfg.experts});
       std::vector<std::string> experts;
       for (int j = 0; j < cfg.experts; ++j) experts.push_back(m + "experts." + std::to_string(j) + ".");
@@ -170,16 +190,8 @@ Glm53Layer Glm53Weights::layer(const Checkpoint& ck, int i) {
         e.routed = expert_set(ck, experts, I);
       }
       const std::string sh = m + "shared_experts.";
-      const TensorView& sg = checked(ck, sh + "gate_proj.weight", "BF16", {SI, D});
-      const TensorView& su = checked(ck, sh + "up_proj.weight", "BF16", {SI, D});
-      auto* gu = static_cast<uint8_t*>(take(sg.bytes + su.bytes));
-      if (!planning_) {
-        up_->put(gu, sg);
-        up_->put(gu + sg.bytes, su);
-      }
-      bytes_ += sg.bytes + su.bytes;
-      e.shared_gu = reinterpret_cast<const gpu::bf16*>(gu);
-      e.shared_down = bf16(ck, sh + "down_proj.weight", {D, SI});
+      e.shared_gu = matrix(ck, {sh + "gate_proj.weight", sh + "up_proj.weight"}, {SI, D});
+      e.shared_down = matrix(ck, sh + "down_proj.weight", {D, SI});
     }
     return L;
   }
@@ -191,6 +203,7 @@ void* Glm53Weights::take(size_t bytes) {
 }
 
 Glm53Weights::~Glm53Weights() {
+  up_.reset();  // a load that threw: its copies into the blocks end first
   for (void* p : allocations_) gpu::device_free(p);
 }
 
@@ -200,7 +213,20 @@ const TensorView& Glm53Weights::checked(const Checkpoint& ck, const std::string&
   if (t.dtype != dtype || t.shape != std::vector<int64_t>(shape))
     throw std::runtime_error("glm53: " + name + " is " + t.dtype + " " + shape_text(t.shape) + ", expected " + dtype +
                              " " + shape_text(std::vector<int64_t>(shape)));
+  // The kernels read numel elements whatever the payload holds: a short one would hand them the next tensor's bytes.
+  const size_t want = size_t(t.numel()) * element_bytes(t.dtype);
+  if (t.bytes != want)
+    throw std::runtime_error("glm53: " + name + " holds " + std::to_string(t.bytes) + " bytes, its shape " +
+                             shape_text(t.shape) + " " + t.dtype + " needs " + std::to_string(want));
   return t;
+}
+
+// One F32 value; checkpoints write its shape as [] or as [1].
+float Glm53Weights::scalar(const Checkpoint& ck, const std::string& name) const {
+  const TensorView& t = ck.get(name).shape.empty() ? checked(ck, name, "F32", {}) : checked(ck, name, "F32", {1});
+  float v = 0.f;
+  t.read(0, sizeof v, &v);
+  return v;
 }
 
 const void* Glm53Weights::put(const Checkpoint& ck, const std::string& name, const char* dtype,
@@ -221,9 +247,50 @@ const float* Glm53Weights::f32(const Checkpoint& ck, const std::string& name, st
   return static_cast<const float*>(put(ck, name, "F32", shape));
 }
 
+// Rule: kBf16 keeps the checkpoint's bytes. kW8 holds one byte a weight plus one F32 scale a row (glm53/w8.cuh: the
+// Windows pair's packing, so a verdict on the DGX Spark holds there); the stage's 8.87 GB of front matrices take
+// 4.44 GB. The BF16 bytes pass through scratch slot 0 (the largest: the embedding or the head) and are packed on the
+// stream; the constructor refuses a non-finite matrix once the stream has run.
+Glm53Matrix Glm53Weights::matrix(const Checkpoint& ck, std::initializer_list<std::string> names,
+                                 std::initializer_list<int64_t> shape) {
+  if (shape.size() != 2) throw std::logic_error("glm53: " + *names.begin() + ": a matrix is rank 2");
+  const int64_t rows = shape.begin()[0], K = shape.begin()[1];
+  const size_t n = names.size() * size_t(rows) * K;  // elements in all
+  if (format_ == Glm53WeightFormat::kBf16) {
+    auto* d = static_cast<gpu::bf16*>(take(n * 2));
+    bytes_ += n * 2;
+    int64_t row = 0;
+    for (const std::string& name : names) {
+      const TensorView& t = checked(ck, name, "BF16", shape);
+      if (!planning_) up_->put(d + row * K, t);
+      row += rows;
+    }
+    return d;
+  }
+  auto* q = static_cast<int8_t*>(take(n));
+  auto* s = static_cast<float*>(take(names.size() * rows * sizeof(float)));
+  bytes_ += n + names.size() * rows * sizeof(float);
+  int64_t row = 0;
+  for (const std::string& name : names) {
+    const TensorView& t = checked(ck, name, "BF16", shape);
+    if (planning_) {
+      scratch_[0] = std::max(scratch_[0], Uploader::scratch_slot_bytes(0, t.bytes));
+      continue;
+    }
+    uint8_t* d = up_->scratch(0, t.bytes);
+    up_->put(d, t);
+    kernels::glm53::w8_pack(reinterpret_cast<const gpu::bf16*>(d), rows, K, q + row * K, s + row, up_->stream());
+    check(gpu::last_error(), "pack " + name);
+    packed_.push_back({name, s + row, rows});
+    row += rows;
+  }
+  return W8{q, s};
+}
+
 // Rule: the kernels take ONE activation scale per set for the gate/up products and one for the down product (x is
 // quantized once per token for all its experts); the checkpoint was calibrated that way (one gate_up and one down
-// input quantizer per MoE layer), and the load refuses a checkpoint that is not, instead of using a wrong scale.
+// input quantizer per MoE layer), and the plan refuses a checkpoint that is not, instead of using a wrong scale. Both
+// scalars of a projection are read by the plan too (4 bytes each), so no such checkpoint reaches the device.
 Glm53ExpertSet Glm53Weights::expert_set(const Checkpoint& ck, const std::vector<std::string>& prefixes, int width) {
   namespace k = kernels::glm53;
   const int D = cfg_.hidden, n = static_cast<int>(prefixes.size());
@@ -241,6 +308,11 @@ Glm53ExpertSet Glm53Weights::expert_set(const Checkpoint& ck, const std::vector<
       const std::string x = prefixes[e] + proj[j];
       const TensorView& v = checked(ck, x + ".weight", "U8", {N, K / 2});
       const TensorView& sc = checked(ck, x + ".weight_scale", "F8_E4M3", {N, K / 16});
+      const float in = scalar(ck, x + ".input_scale");
+      scale2[size_t(e) * 3 + j] = scalar(ck, x + ".weight_scale_2");
+      if (e == 0 && j != 1) input[j] = in;
+      if (in != input[j == 1 ? 0 : j])
+        throw std::runtime_error("glm53: " + x + ".input_scale differs from the set's (one per set expected)");
       uint8_t* const out = block + off;
       off += k::expert_tiled_bytes(N, K);
       if (planning_) {  // slots 0 and 1 grow to the largest values and scales (Uploader::scratch)
@@ -254,16 +326,6 @@ Glm53ExpertSet Glm53Weights::expert_set(const Checkpoint& ck, const std::vector<
       up_->put(ds, sc);
       k::retile_expert_nvfp4(dv, ds, out, N, K, up_->stream());
       check(gpu::last_error(), "retile " + x);
-      float s2 = 0.f, in = 0.f;
-      for (auto [dst, name] : {std::pair{&s2, ".weight_scale_2"}, std::pair{&in, ".input_scale"}}) {
-        const TensorView& t = ck.get(x + name);
-        if (t.dtype != "F32" || t.bytes != 4) throw std::runtime_error("glm53: " + x + name + " is not an F32 scalar");
-        t.read(0, 4, dst);
-      }
-      scale2[size_t(e) * 3 + j] = s2;
-      if (e == 0 && j != 1) input[j] = in;
-      if (in != input[j == 1 ? 0 : j])
-        throw std::runtime_error("glm53: " + x + ".input_scale differs from the set's (one per set expected)");
     }
     bytes_ += off;
   }

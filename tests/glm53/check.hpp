@@ -22,13 +22,6 @@ inline void* upload_raw(const G53Array& a) {
   return d;
 }
 
-inline float bf16_to_f(uint16_t b) {
-  uint32_t u = static_cast<uint32_t>(b) << 16;
-  float f;
-  std::memcpy(&f, &u, 4);
-  return f;
-}
-
 inline bool check_f32(const char* what, const std::vector<float>& got, const std::vector<float>& want, double tol) {
   double worst = 0;
   for (size_t i = 0; i < want.size(); ++i) worst = std::fmax(worst, std::fabs(double(got[i]) - want[i]));
