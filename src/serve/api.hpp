@@ -131,6 +131,8 @@ struct Request {
   // `tool_stream` (chat, streamed; API §3): a tool call goes out while the model writes it, not whole at its end.
   bool tool_stream = false;
 };
+  // `return_matched_stop` (chat, completions; API §3): the answer names the stop string that ended it.
+  bool return_matched_stop = false;
 
 // A model the server does not serve: a 404 with code model_not_found (LORA §5), where std::invalid_argument is a 400.
 struct ModelNotFound : std::runtime_error {

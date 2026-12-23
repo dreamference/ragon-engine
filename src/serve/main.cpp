@@ -2457,7 +2457,7 @@ class Handler : public proxygen::RequestHandler {
         if (req.stream) {
           // Entries still pending (their text held back to the end) ride on the finish chunk.
           json end = chunk_of(json::object(), finish, req.logprobs && pending_logprobs() ? take_logprobs() : json());
-          if (!matched_stop.empty()) end["choices"][0]["matched_stop"] = matched_stop;
+          if (req.return_matched_stop && !matched_stop.empty()) end["choices"][0]["matched_stop"] = matched_stop;
           sse(end);
           if (!last) return;
           if (req.include_usage) {
@@ -2469,7 +2469,7 @@ class Handler : public proxygen::RequestHandler {
           return;
         }
         json choice = {{"index", index}, {"finish_reason", finish}};
-        if (!matched_stop.empty()) choice["matched_stop"] = matched_stop;
+        if (req.return_matched_stop && !matched_stop.empty()) choice["matched_stop"] = matched_stop;
         if (chat) {
           json msg = {{"role", "assistant"}, {"content", st->content.empty() && !st->calls.empty() ? json() : json(st->content)}};
           if (!st->reasoning.empty()) msg["reasoning_content"] = st->reasoning;

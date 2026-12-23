@@ -88,7 +88,7 @@ def test_tokenize_answers_without_running(server):
 @pytest.mark.parametrize("stop, text, matched", [("K", "O", "K"), (["never", "K"], "O", "K"), (["OK", "O"], "", "O"),
                                                  (["never"], "OK", None), (None, "OK", None)])
 def test_matched_stop(server, stop, text, matched):
-    body = ask(server, stop=stop, **NO_THINKING)
+    body = ask(server, stop=stop, return_matched_stop=True, **NO_THINKING)
     choice, = server.post(CHAT, body)["choices"]
     assert (choice["message"]["content"], choice["finish_reason"]) == (text, "stop")
     assert choice.get("matched_stop") == matched and ("matched_stop" in choice) == (matched is not None)
@@ -98,6 +98,23 @@ def test_matched_stop(server, stop, text, matched):
     assert end["finish_reason"] == "stop" and end.get("matched_stop") == matched
     assert ("matched_stop" in end) == (matched is not None)
 
+    assert server.request(CHAT, {**body, "return_matched_stop": "yes"})[0] == 400
+
+
+@pytest.mark.parametrize("asked", [None, False, True])
+def test_matched_stop_is_named_only_when_asked(server, asked):
+    chat = ask(server, stop="K", return_matched_stop=asked, **NO_THINKING)
+    raw = ask(server, prompt=server.post(TOKENIZE, chat)["tokens"], stop="K", return_matched_stop=asked)
+    del raw["messages"]
+    if asked is None:
+        del chat["return_matched_stop"], raw["return_matched_stop"]
+    for path, body in ((CHAT, chat), ("/v1/completions", raw)):
+        choice, = server.post(path, body)["choices"]
+        end = finish_chunk(server.stream(path, {**body, "stream": True})[1])
+        assert choice["finish_reason"] == end["finish_reason"] == "stop"
+        assert (choice.get("text") or choice["message"]["content"]) == "O"
+        assert [c.get("matched_stop") for c in (choice, end)] == ["K" if asked else None] * 2
+        assert ("matched_stop" in choice, "matched_stop" in end) == (bool(asked),) * 2
 
 def test_last_turn_is_continued(server):
     turn = [USER, {"role": "assistant", "content": "I say O"}]
