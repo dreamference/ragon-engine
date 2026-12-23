@@ -29,6 +29,7 @@
 #include <random>
 #include <vector>
 
+#include "backend/runtime.hpp"
 #include "core/glm53/dsa.cuh"
 
 using namespace ragon::test;
@@ -48,8 +49,11 @@ struct Run {
   std::vector<int> sel;
 };
 
-// The fixture's tokens through append, select and attend in the given chunks, on a fresh cache.
-Run run(const G53& f, const std::vector<int>& chunks) {
+// The fixture's tokens through append, select and attend in the given chunks, on a fresh cache. With `drafted`: after
+// the first chunk, batches of `drafted` rows whose rows after the first `keep` are other positions' inputs (rejected
+// drafts); then the batch's later rows are dropped (dsa_rewind_tail; `rebuild` false: the position alone) and the next
+// batch starts at the first dropped position. keep cycles 1 .. drafted.
+Run run(const G53& f, const std::vector<int>& chunks, int drafted = 0, bool rebuild = true) {
   const int T = need(f, "q").dims[0], H = need(f, "q").dims[1], IH = need(f, "qi").dims[1];
   const int R = g::kMlaLatent, D = g::kMlaHeadDim, K = g::kIndexKeyDim, G = T / g::kIndexPool, S = g::kDsaMaxAttend;
   auto in = [&](const char* n) { return static_cast<const gpu::bf16*>(upload_raw(need(f, n))); };
@@ -66,6 +70,52 @@ Run run(const G53& f, const std::vector<int>& chunks) {
   Run r;
   r.q_abs.resize(size_t(T) * H * R), r.o_lat.resize(size_t(T) * H * R);
   int p = 0;
+  auto* before = alloc<gpu::bf16>(size_t(2) * g::kIndexPool * K);
+  auto* keys = alloc<gpu::bf16>(size_t(std::max(drafted, 1)) * 2 * K);
+  // The inputs of one batch: rows [p, p + keep) as they are, the rest from positions (x + 37) % T.
+  auto* bkv = alloc<gpu::bf16>(size_t(std::max(drafted, 1)) * R);
+  auto* bik = alloc<gpu::bf16>(size_t(std::max(drafted, 1)) * K);
+  auto* bgate = alloc<gpu::bf16>(size_t(std::max(drafted, 1)) * K);
+  if (drafted) {
+    const int P = chunks.at(0);
+    std::vector<int> plan{P};
+    for (int at = P, i = 0; at < T; ++i) plan.push_back(std::min(drafted, T - at)), at += std::min(1 + i % drafted, T - at);
+    int keep_i = 0;
+    for (size_t n = 0; n < plan.size(); ++n) {
+      const int M = plan[n];
+      const int keep = n == 0 ? M : std::min(1 + keep_i++ % drafted, M);
+      const bool batch = n > 0;
+      if (batch) {
+        for (int i = 0; i < M; ++i) {
+          const int src = i < keep ? p + i : (p + i + 37) % T;
+          gpu::memcpy_sync(bkv + size_t(i) * R, kv + size_t(src) * R, size_t(R) * 2, gpu::kD2D);
+          gpu::memcpy_sync(bik + size_t(i) * K, ik + size_t(src) * K, size_t(K) * 2, gpu::kD2D);
+          gpu::memcpy_sync(bgate + size_t(i) * K, gate + size_t(src) * K, size_t(K) * 2, gpu::kD2D);
+        }
+        gpu::memcpy_sync(before, c.tail, g::kDsaTailBytes, gpu::kD2D);
+      }
+      g::dsa_append(c, p, M, batch ? bkv : kv + size_t(p) * R, kv_a_norm, batch ? bik : ik + size_t(p) * K, knw, knb,
+                    batch ? bgate : gate + size_t(p) * K, ape, nullptr, batch ? keys : nullptr);
+      g::dsa_select(c, p, M, qi + size_t(p) * IH * K, wi + size_t(p) * IH, IH, sel_scratch, sel + size_t(p) * S,
+                    nullptr);
+      g::dsa_attend(q + size_t(p) * H * D, c, sel + size_t(p) * S, kv_b, M, H, scratch, out + size_t(p) * H * D,
+                    nullptr);
+      if (batch && keep < M && rebuild) g::dsa_rewind_tail(c, before, keys, p, p + keep, nullptr);
+      p += keep;
+    }
+    r.latent = u16(c.latent, size_t(T) * R);
+    r.pooled = u16(c.pooled, size_t(G) * K);
+    const auto tail = u16(c.tail, size_t(8) * K);
+    for (int pos = G * g::kIndexPool; pos < T; ++pos)
+      for (int half = 0; half < 2; ++half) {
+        const auto* t = tail.data() + (half * g::kIndexPool + pos % g::kIndexPool) * K;
+        r.tail.insert(r.tail.end(), t, t + K);
+      }
+    r.out = u16(out, size_t(T) * H * D);
+    r.sel.resize(size_t(T) * S);
+    d2h(r.sel.data(), sel, r.sel.size() * 4);
+    return r;
+  }
   for (const int M : chunks) {
     g::dsa_append(c, p, M, kv + size_t(p) * R, kv_a_norm, ik + size_t(p) * K, knw, knb, gate + size_t(p) * K, ape,
                   nullptr);
@@ -192,6 +242,20 @@ int main(int argc, char** argv) {
     const int K = g::kIndexKeyDim, G = T / g::kIndexPool, S = g::kDsaMaxAttend;
     const Run a = run(f, {P, 1, 1, 1}), b = run(f, {T}), c3 = run(f, {5, 65, 3});
     if (const char* e = sync_error()) { std::printf("CUDA error: %s\nFAIL\n", e); return 1; }
+    {
+      // Drafted batches of 4 with rejected rows from other positions, cut after 1, 2, 3 and 4 rows: the cache, the
+      // selections and the outputs equal the straight run bit for bit; dropping by position alone does not (the
+      // batches cross group boundaries, so the kept unfinished group's tail slots were overwritten).
+      const Run d = run(f, {P}, 4), wrong = run(f, {P}, 4, false);
+      if (const char* e = sync_error()) { std::printf("CUDA error: %s\nFAIL\n", e); return 1; }
+      const bool same = d.latent == b.latent && d.pooled == b.pooled && d.tail == b.tail && d.sel == b.sel &&
+                        d.out == b.out;
+      const bool differs = !(wrong.latent == b.latent && wrong.pooled == b.pooled && wrong.tail == b.tail &&
+                             wrong.sel == b.sel && wrong.out == b.out);
+      std::printf("%-28s %s\n", "dsa drafted batches, rewound == one call", same ? "ok" : "FAIL");
+      std::printf("%-28s %s\n", "dsa drafted batches, position only != one call", differs ? "ok" : "FAIL");
+      ok &= same && differs;
+    }
     ok &= check_bf16("dsa latent", a.latent, need(f, "latent").f32());
     ok &= check_bf16("dsa pooled keys", a.pooled, need(f, "pooled").f32());
     {

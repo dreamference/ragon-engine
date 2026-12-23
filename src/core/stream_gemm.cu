@@ -1213,9 +1213,6 @@ __device__ __forceinline__ void mk_prefetch_tiles(const uint8_t* w, bool fp4, bo
   }
 }
 
-struct NoWaitMk {
-  __device__ __forceinline__ void operator()() const {}
-};
 struct FirstPdl {  // the block's first tile waits for the predecessor (PDL) after its first weight loads
   bool first;
   __device__ __forceinline__ void operator()() const {

@@ -1,0 +1,334 @@
+// What the GLM-5.3 stage reserves and what it holds, without a checkpoint's tensors (the real config.json, a stage's
+// kinds, headers-only checkpoints): the DSA scratch of a stage whose target layers are all KDA but which loads the
+// draft layer, an OPEN that fails midway, the load plan's scratch slots and the head's logits.
+// Usage: ragon-glm53-admission-tests CONFIG_DIR (tests/glm53)
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <cstdlib>
+#include <map>
+#include <stdexcept>
+#include <string>
+#include <system_error>
+
+#include <nlohmann/json.hpp>
+
+#include "advisor/glm53_stage.hpp"
+#include "backend/runtime.hpp"
+#include "core/glm53_config.hpp"
+#include "core/glm53_model.hpp"
+#include "core/glm53_weights.hpp"
+#include "core/model.hpp"
+
+using namespace ragon;
+
+namespace {
+
+int failures = 0;
+void check(bool ok, const std::string& what) {
+  if (!ok) {
+    ++failures;
+    std::printf("FAIL: %s\n", what.c_str());
+  }
+}
+
+constexpr int kChunk = 8, kContext = 4096;
+
+// Layer 44 (KDA, the last target layer) with the draft layer, and DSA layer 3 / KDA layer 44 alone, as stages.
+Glm53Stage stage(int a, int b, bool draft) { return {1, a, b, false, b == 45, draft}; }
+
+// A stage whose target layers are all KDA but which holds the draft layer plans and allocates the DSA scratch.
+void draft_only_scratch(const Glm53Config& c) {
+  const Glm53Stage kda_draft = stage(44, 45, true), kda = stage(44, 45, false), dsa = stage(3, 4, false);
+  const size_t dsa_part = Glm53Model::scratch_plan(c, dsa, kChunk, kContext) -
+                          Glm53Model::scratch_plan(c, kda, kChunk, kContext);
+  const size_t draft_rows = 4 * size_t(kChunk) * c.hidden * 2;  // the draft layer's input [M][2D], residual, output
+  check(Glm53Model::scratch_plan(c, kda_draft, kChunk, kContext) ==
+            Glm53Model::scratch_plan(c, kda, kChunk, kContext) + dsa_part + draft_rows,
+        "scratch_plan of a KDA stage with the draft layer = the KDA stage + the DSA scratch + the draft rows");
+  const Glm53Weights w = Glm53Weights::shape_only(c, kda_draft);
+  Glm53Model m(w, kChunk, kContext);
+  const Glm53Taps t = m.taps();
+  check(t.lat != nullptr && t.q_resid != nullptr, "the model of a KDA stage with the draft layer has the DSA scratch");
+  check(m.scratch_bytes() == Glm53Model::scratch_plan(c, kda_draft, kChunk, kContext), "scratch == scratch_plan");
+}
+
+// The device with a count: the allocation number `fail_at` (0-based) fails as an out-of-memory error.
+struct CountingMemory final : Glm53SessionMemory {
+  std::map<void*, size_t> live;
+  int count = 0, fail_at = -1;
+  size_t bytes() const {
+    size_t n = 0;
+    for (const auto& [p, b] : live) n += b;
+    return n;
+  }
+  gpu::Error alloc(void** p, size_t n) override {
+    if (count++ == fail_at) return gpu::Error(2);
+    const gpu::Error e = gpu::device_alloc(p, n);
+    if (e == gpu::kSuccess) live[*p] = n;
+    return e;
+  }
+  void free(void* p) override {
+    if (live.erase(p)) gpu::device_free(p);
+  }
+};
+
+// An OPEN that fails at any one of its allocations leaves the device as it was, and the session open before it works.
+void failed_open(const Glm53Config& c) {
+  const Glm53Stage st = stage(3, 5, true);  // a DSA layer, a KDA layer, the draft layer: every kind of allocation
+  const Glm53Weights w = Glm53Weights::shape_only(c, st);
+  Glm53Model m(w, kChunk, kContext, 3);
+  CountingMemory mem;
+  m.set_session_memory(&mem);
+  Glm53Session probe = m.open_session();
+  const int n = mem.count;
+  check(mem.bytes() == m.session_bytes(), "an OPEN holds session_bytes()");
+  m.close_session(probe);
+  check(mem.bytes() == 0, "close_session frees everything");
+  Glm53Session first = m.open_session();
+  const size_t base = mem.bytes();
+  for (int i = 0; i < n; ++i) {
+    mem.count = 0, mem.fail_at = i;
+    bool threw = false;
+    try {
+      m.open_session();
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    mem.fail_at = -1;
+    check(threw, "the OPEN fails when its allocation " + std::to_string(i) + " fails");
+    check(mem.bytes() == base,
+          "device bytes outstanding after a failure at allocation " + std::to_string(i) + " of " + std::to_string(n) +
+              " == before it (" + std::to_string(mem.bytes()) + " v " + std::to_string(base) + ")");
+  }
+  check(gpu::memset_sync(first.dsa[0].latent, 0, 16) == gpu::kSuccess, "the first session still works");
+  m.close_session(first);
+  check(mem.bytes() == 0, "closing the first session leaves nothing");
+}
+
+// A checkpoint of headers only (a sparse file: the plan reads shapes and dtypes, never the bytes) holding what stage
+// {44..44, head, draft} loads: layer 44 (KDA + MoE, NVFP4 experts), the head, the embedding and the draft layer
+// (DSA + MoE, BF16 experts), and layer 42 (as 44) for a middle stage, at the sizes of `c`; into `dir`, which exists and
+// is empty. `c` is config_dir's, but for the KDA heads.
+std::string write_headers(const Glm53Config& c, const std::string& config_dir, const std::string& dir) {
+  namespace fs = std::filesystem;
+  nlohmann::json hdr, index;
+  size_t off = 0;
+  auto add = [&](const std::string& name, const char* dt, std::vector<int64_t> shape) {
+    size_t n = std::string(dt) == "BF16" ? 2 : std::string(dt) == "F32" ? 4 : 1;
+    for (int64_t d : shape) n *= size_t(d);
+    hdr[name] = {{"dtype", dt}, {"shape", shape}, {"data_offsets", {off, off + n}}};
+    index["weight_map"][name] = "shard.safetensors";
+    off += n;
+  };
+  const std::string P = "model.language_model.";
+  const int64_t D = c.hidden, V = c.vocab, E = c.experts, I = c.moe_intermediate, KD = c.kda_heads * c.kda_head_dim,
+                R = c.kda_head_dim, QH = c.heads * c.qk_nope_dim, OH = c.heads * c.v_head_dim, QR = c.q_lora_rank,
+                KR = c.kv_lora_rank, IX = c.index_heads * c.index_head_dim, ID = c.index_head_dim;
+  add(P + "embed_tokens.weight", "BF16", {V, D});
+  add(P + "norm.weight", "BF16", {D});
+  add("lm_head.weight", "BF16", {V, D});
+  auto layer = [&](int i, bool draft) {
+    const std::string p = P + "layers." + std::to_string(i) + ".";
+    if (!draft) {
+      for (const char* w : {"attn", "ffn"}) {
+        add(p + "hc_" + w + "_fn", "BF16", {24, 4 * D});
+        add(p + "hc_" + w + "_base", "F32", {24});
+        add(p + "hc_" + w + "_scale", "F32", {3});
+      }
+    }
+    add(p + "input_layernorm.weight", "BF16", {D});
+    add(p + "post_attention_layernorm.weight", "BF16", {D});
+    const std::string a = p + "self_attn.";
+    if (!draft) {
+      for (const char* n : {"q", "k", "v"}) {
+        add(a + n + "_proj.weight", "BF16", {KD, D});
+        add(a + n + "_conv1d.weight", "F32", {KD, 1, c.conv_kernel});
+      }
+      for (const char* n : {"f", "g"}) {
+        add(a + n + "_a_proj.weight", "BF16", {R, D});
+        add(a + n + "_b_proj.weight", "BF16", {KD, R});
+      }
+      add(a + "b_proj.weight", "BF16", {c.kda_heads, D});
+      add(a + "dt_bias", "F32", {KD});
+      add(a + "A_log", "F32", {c.kda_heads});
+      add(a + "o_norm.weight", "BF16", {R});
+      add(a + "o_proj.weight", "BF16", {D, KD});
+    } else {
+      add(a + "q_a_proj.weight", "BF16", {QR, D});
+      add(a + "q_a_layernorm.weight", "BF16", {QR});
+      add(a + "q_b_proj.weight", "BF16", {QH, QR});
+      add(a + "kv_a_proj_with_mqa.weight", "BF16", {KR, D});
+      add(a + "kv_a_layernorm.weight", "BF16", {KR});
+      add(a + "kv_b_proj.weight", "BF16", {QH + OH, KR});
+      add(a + "o_proj.weight", "BF16", {D, OH});
+      const std::string x = a + "indexer.";
+      add(x + "wq_b.weight", "BF16", {IX, QR});
+      add(x + "wk.weight", "BF16", {ID, D});
+      add(x + "k_norm.weight", "BF16", {ID});
+      add(x + "k_norm.bias", "BF16", {ID});
+      add(x + "index_kpool_compress_gate", "BF16", {ID, D});
+      add(x + "index_kpool_compress_ape", "BF16", {c.index_kpool, ID});
+      add(x + "weights_proj.weight", "BF16", {c.index_heads, D});
+    }
+    const std::string m = p + "mlp.";
+    add(m + "gate.weight", "BF16", {E, D});
+    add(m + "gate.e_score_correction_bias", "F32", {E});
+    for (int e = 0; e < E; ++e) {
+      for (const char* n : {"gate_proj", "up_proj", "down_proj"}) {
+        const std::string x = m + "experts." + std::to_string(e) + "." + n;
+        const bool down = std::string(n) == "down_proj";
+        const int64_t N = down ? D : I, K = down ? I : D;
+        if (draft) {
+          add(x + ".weight", "BF16", {N, K});
+        } else {
+          add(x + ".weight", "U8", {N, K / 2});
+          add(x + ".weight_scale", "F8_E4M3", {N, K / 16});
+          add(x + ".weight_scale_2", "F32", {});
+          add(x + ".input_scale", "F32", {});
+        }
+      }
+    }
+    const int64_t SI = I * c.shared_experts;
+    add(m + "shared_experts.gate_proj.weight", "BF16", {SI, D});
+    add(m + "shared_experts.up_proj.weight", "BF16", {SI, D});
+    add(m + "shared_experts.down_proj.weight", "BF16", {D, SI});
+  };
+  layer(c.layers - 3, false);
+  layer(c.layers - 1, false);
+  const std::string d = P + "layers." + std::to_string(c.layers) + ".";
+  add(d + "eh_proj.weight", "BF16", {D, 2 * D});
+  add(d + "enorm.weight", "BF16", {D});
+  add(d + "hnorm.weight", "BF16", {D});
+  add(d + "shared_head.norm.weight", "BF16", {D});
+  layer(c.layers, true);
+  const std::string h = hdr.dump();
+  {
+    std::ofstream f(dir + "/shard.safetensors", std::ios::binary);
+    const uint64_t n = h.size();
+    f.write(reinterpret_cast<const char*>(&n), 8);
+    f.write(h.data(), std::streamsize(h.size()));
+  }
+  fs::resize_file(dir + "/shard.safetensors", 8 + h.size() + off);
+  std::ofstream(dir + "/model.safetensors.index.json") << index.dump();
+  nlohmann::json config = nlohmann::json::parse(std::ifstream(config_dir + "/config.json"));
+  config["text_config"]["linear_num_heads"] = c.kda_heads;
+  std::ofstream(dir + "/config.json") << config.dump();
+  return dir;
+}
+
+// A directory of this run's own under the temporary directory (mkdtemp: created exclusively, so two runs never share
+// one), removed with everything in it when this goes out of scope, also by an exception; nothing else is touched.
+struct OwnDir {
+  std::string path;
+  OwnDir() {
+    std::string t = (std::filesystem::temp_directory_path() / "glm53_admission_XXXXXX").string();
+    if (!mkdtemp(t.data())) throw std::runtime_error("mkdtemp " + t + " failed");
+    path = t;
+  }
+  ~OwnDir() {
+    std::error_code ec;
+    std::filesystem::remove_all(path, ec);
+  }
+  OwnDir(const OwnDir&) = delete;
+  OwnDir& operator=(const OwnDir&) = delete;
+};
+
+// The load plan counts the three scratch slots the BF16 expert conversion uses, and the stage's plan counts the head's
+// logits on the device and on the host.
+void admission_plan(const Glm53Config& c, const std::string& config_dir) {
+  namespace fs = std::filesystem;
+  std::string used;
+  {
+    const OwnDir own;
+    used = own.path;
+    const std::string dir = write_headers(c, config_dir, own.path);
+    const Glm53Stage st = stage(44, 45, true);
+    for (Glm53WeightFormat f : {Glm53WeightFormat::kBf16, Glm53WeightFormat::kW8}) {
+      const std::string form = glm53_weight_format_name(f);
+      const Glm53LoadPlan lp = Glm53Weights::plan(dir, c, st, f);
+      // Slots 0 and 1 hold the largest projection (16 MiB) up to their 64 MiB floor, in w8 slot 0 the head's BF16
+      // bytes; slot 2 is the amax's 4,096 bytes.
+      const size_t slot0 = f == Glm53WeightFormat::kW8 ? size_t(c.vocab) * c.hidden * 2 : size_t(64) << 20;
+      check(lp.transient == Uploader::staging_bytes() + slot0 + (size_t(64) << 20) + 4096,
+            form + ": the load plan's transient bytes = staging + slots 0, 1 and 2 (" + std::to_string(lp.transient) +
+                ")");
+      const int K = 3, sessions = 0;
+      const size_t held = advisor::Glm53StageModel::plan_bytes(dir, 44, 44, kChunk, kContext, sessions, f, -1, {}, K);
+      const size_t rest = lp.held + lp.transient + Glm53Model::scratch_plan(c, st, kChunk, kContext) +
+                          size_t(kChunk) * (c.hc_mult * c.hidden * 2 + 4) +
+                          size_t(kChunk) * c.hidden * 2;  // rows, hidden
+      const size_t logits = size_t(K + 1) * c.vocab * 4;
+      check(held == rest + 2 * logits, form + ": plan_bytes counts the logits twice, device and host: " +
+                                           std::to_string(held - rest) + " v " + std::to_string(2 * logits));
+    }
+  }
+  check(!fs::exists(used), "the test's own checkpoint directory is gone after the test (" + used + ")");
+}
+
+// A middle stage's plan, in both forms: its weights in that form, its load's scratch, its sessions and no logits. The
+// KDA heads are doubled, so its largest matrix (128 MiB) is past slot 0's 64 MiB: only w8 passes it through the slot.
+void middle_plan(Glm53Config c, const std::string& config_dir) {
+  c.kda_heads *= 2;
+  const OwnDir own;
+  const std::string dir = write_headers(c, config_dir, own.path);
+  const int L = c.layers - 3, sessions = 2;
+  const Glm53Stage st{1, L, L + 1, false, false, false};
+  size_t planned[2] = {};
+  for (Glm53WeightFormat f : {Glm53WeightFormat::kBf16, Glm53WeightFormat::kW8}) {
+    const bool w8 = f == Glm53WeightFormat::kW8;
+    const std::string form = std::string("a middle stage, ") + glm53_weight_format_name(f);
+    const Glm53LoadPlan lp = Glm53Weights::plan(dir, c, st, f);
+    const size_t matrix = size_t(c.kda_heads) * c.kda_head_dim * c.hidden * 2, slot = size_t(64) << 20;
+    check(matrix == 2 * slot && lp.transient == Uploader::staging_bytes() + (w8 ? matrix : slot) + slot,
+          form + ": the scratch of its load (" + std::to_string(lp.transient) + ")");
+    planned[w8] = advisor::Glm53StageModel::plan_bytes(dir, L, L, kChunk, kContext, sessions, f, 1);
+    const size_t want = lp.held + lp.transient + Glm53Model::scratch_plan(c, st, kChunk, kContext) +
+                        sessions * Glm53Model::session_plan(c, st, kContext, 0) +
+                        size_t(kChunk) * (c.hc_mult * c.hidden * 2 + 4);
+    check(planned[w8] == want, form + ": plan_bytes is this form's (" + std::to_string(planned[w8]) + " v " +
+                                   std::to_string(want) + ")");
+  }
+  // Four matrices of 128 MiB alone are 256 MiB smaller in w8; the slot they pass through takes 64 MiB of that.
+  check(planned[0] > planned[1] + (size_t(192) << 20), "a middle stage plans less in w8");
+}
+
+// admission_plan touches nothing of the directory it runs in: run from a working directory of this run's own that
+// holds a glm53_admission_ckpt directory (the name the test once wrote to), that directory is left as it was.
+void leaves_working_directory(const Glm53Config& c, const std::string& config_dir) {
+  namespace fs = std::filesystem;
+  const fs::path back = fs::current_path();
+  const OwnDir work;
+  const fs::path other = fs::path(work.path) / "glm53_admission_ckpt";
+  fs::create_directories(other);
+  std::ofstream(other / "keep") << "not the test's";
+  fs::current_path(work.path);
+  try {
+    admission_plan(c, config_dir);
+  } catch (...) {
+    fs::current_path(back);
+    throw;
+  }
+  fs::current_path(back);
+  check(fs::exists(other / "keep"), "a glm53_admission_ckpt directory in the working directory is left as it was");
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  if (argc != 2) return std::printf("usage: %s CONFIG_DIR\n", argv[0]), 2;
+  // A throw is caught here, so the directories the test made are removed on the way out (no unwinding past main).
+  try {
+    const std::string config_dir = std::filesystem::absolute(argv[1]).string();
+    const Glm53Config c = Glm53Config::from_file(config_dir + "/config.json");
+    draft_only_scratch(c);
+    failed_open(c);
+    leaves_working_directory(c, config_dir);
+    middle_plan(c, config_dir);
+  } catch (const std::exception& e) {
+    std::printf("FAILED: %s\n", e.what());
+    return 1;
+  }
+  std::printf(failures ? "%d FAILED\n" : "all passed\n", failures);
+  return failures != 0;
+}
