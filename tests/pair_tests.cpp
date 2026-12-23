@@ -501,6 +501,23 @@ GenerateConfig gen(uint32_t max_new, std::vector<uint32_t> stop = {}) {
   return g;
 }
 
+// This thread's allocations never fail while a Spared lives; on exit every fault is off.
+struct Spared {
+  Spared() { t_spared = true; }
+  ~Spared() {
+    calm();
+    t_spared = false;
+  }
+  static void calm() {
+    g_sites_on = false;
+    while (g_sites_in) std::this_thread::yield();
+    g_any_all = false;
+    g_fail_nth = 0;
+    g_fail_on = false;
+    g_fail_thread = std::thread::id{};
+  }
+};
+
 // A chain of real StageServers and pinned loopback links around deterministic CPU stage models.
 struct ChainStage {
   Standin model;
@@ -991,6 +1008,38 @@ bool observed(Predicate ready, Ms timeout = Ms(3000)) {
     std::this_thread::sleep_for(Ms(5));
   }
   return true;
+}
+
+// The middle stage loses the last one in an answer while no thread but this one can allocate: it ends the conversation
+// as with memory, and the chain serves again once memory is back.
+void test_chain_loss_oom() {
+  Spared spared;
+  Chain chain(3);
+  auto& middle = *chain.nodes[1];
+  const auto prompt = prompt_of(4, 5);
+  const auto expected = standin::reference({kModel.row_bytes, 3, kModel.vocab}, prompt, 6);
+  const uint64_t releases = middle.outgoing->stats().releases;
+  bool ended = false;
+  chain.nodes[0]->model.before_tokens = [&] {
+    if (g_any_all || chain.nodes[0]->model.rows_run() < prompt.size() + 1) return;
+    g_any_fired = 0;
+    g_any_all = true;
+    middle.outgoing->abort_epoch(middle.outgoing->epoch());
+    ended = observed([&] { return middle.outgoing->stats().releases == releases + 1 && !middle.model.open_count(); });
+  };
+  const auto lost = chain.generate(prompt, 6);
+  expect(ended && g_any_fired > 0, "loss without memory: the middle stage frees the conversation (" +
+                                       std::to_string(g_any_fired) + " allocations failed)");
+  expect(lost.end == Answer::End::kFailed && !lost.tokens.empty() && lost.tokens.size() < 6,
+         "loss without memory: the answer fails and keeps its tokens");
+  chain.nodes[0]->model.before_tokens = {};
+  Spared::calm();
+  expect(chain.released(), "loss without memory: every stage is free");
+  expect(observed([&] { return middle.outgoing->epoch() && chain.nodes[0]->outgoing->epoch(); }),
+         "loss without memory: both links come back");
+  const auto again = chain.generate(prompt, 6);
+  expect(again.end == Answer::End::kMaxNew && again.tokens == expected,
+         "loss without memory: the next answer equals the reference" + (again.why.empty() ? "" : " (" + again.why + ")"));
 }
 
 // Uses only the original pair interface so the same case can run on a link without the cleanup gate.
@@ -3642,23 +3691,6 @@ bool stage_reads(const uint8_t* bytes, Header* h) {
   return decode(bytes, h);
 }
 
-// This thread's allocations never fail while a Spared lives; on exit every fault is off.
-struct Spared {
-  Spared() { t_spared = true; }
-  ~Spared() {
-    calm();
-    t_spared = false;
-  }
-  static void calm() {
-    g_sites_on = false;
-    while (g_sites_in) std::this_thread::yield();
-    g_any_all = false;
-    g_fail_nth = 0;
-    g_fail_on = false;
-    g_fail_thread = std::thread::id{};
-  }
-};
-
 unsigned faults_on(std::thread::id t) {
   unsigned n = 0;
   for (unsigned i = 0; i < std::min(g_any_fired.load(), 4096u); ++i) n += g_any_at[i].load() == t;
@@ -4526,6 +4558,7 @@ int main(int argc, char** argv) {
     void (*fn)();
   } cases[] = {{"chain-order", test_chain_order}, {"chain-refuse", test_chain_refuse},
                {"chain-loss", test_chain_loss}, {"chain-relay", test_chain_relay}, {"chain-restart", test_chain_restart},
+               {"chain-loss-oom", test_chain_loss_oom},
                {"chain-backpressure", test_chain_backpressure}, {"dedicated-admission", test_dedicated_admission},
                {"payload", test_picks_payload}, {"single", test_single},   {"pair", test_pair},
                {"quiescent-adoption", test_quiescent_adoption},
