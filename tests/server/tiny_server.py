@@ -52,6 +52,7 @@ def running_server(directory: Path, *flags: str, env: dict[str, str] | None = No
             assert status == 200
             assert any(row["id"] == model and row["owned_by"] == "ragon-engine" for row in models["data"])
             client.model = model
+            client.proc = proc
             yield client
         finally:
             proc.terminate()

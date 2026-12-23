@@ -6,9 +6,13 @@ import struct
 from pathlib import Path
 
 
+TOOL_CALL = ["<tool_call>\n", "<function=lookup>\n<parameter=key>\n",
+             "sample\n</parameter>\n</function>\n</tool_call>"]
+
+
 def write_checkpoint(directory: Path, *, tool_call: bool = False, recall: bool = False,
-                     context: int | None = None) -> None:
-    """The greedy reply is "OK"; with `tool_call` one call of `lookup`; with `recall` the letter, A or B, that the
+                     context: int | None = None, pieces: list[str] = TOOL_CALL) -> None:
+    """The greedy reply is "OK"; with `tool_call` one call of `lookup`, a token for each of `pieces`; with `recall` the letter, A or B, that the
     whole prompt holds more of, so a reply read from the wrong or a shortened history differs. `context` is the
     model's context length (256, or 2048 with `tool_call`)."""
     # Fused prefill RMSNorm requires widths divisible by 1024.
@@ -39,8 +43,6 @@ def write_checkpoint(directory: Path, *, tool_call: bool = False, recall: bool =
     }
     continuation = [ord("O"), ord("K")]
     if tool_call:
-        pieces = ["<tool_call>\n", "<function=lookup>\n<parameter=key>\n",
-                  "sample\n</parameter>\n</function>\n</tool_call>"]
         first = 256 + len(special)
         continuation = list(range(first, first + len(pieces)))
         tokenizer["added_tokens"].extend({"id": i, "content": piece, "special": False}
