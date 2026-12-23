@@ -551,8 +551,10 @@ void journal_deaths(const fs::path& root) {
       for (const auto& [path, text] : found) check(read_text(path) == text, "a file of a killed run was changed");
     }
   }
-  // The process may also die inside a line, or before the first one. No layer is taken from such a record.
-  for (const auto& torn : {std::string(), record.substr(0, 3), record.substr(0, record.find("\nlayer ") + 5)}) {
+  // The process may also die inside a line, or before the first one. No layer is taken from such a record, nor from one
+  // with a whole line of no known kind.
+  for (const auto& torn : {std::string(), record.substr(0, 3), record.substr(0, record.find("\nlayer ") + 5),
+                           record.substr(0, record.find("\nlayer ") + 1) + "lager 0 1\n"}) {
     const auto dir = root / std::to_string(runs++);
     fs::create_directory(dir);
     write_text(dir / "progress.txt", torn);
