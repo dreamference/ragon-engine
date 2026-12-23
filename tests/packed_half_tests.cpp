@@ -160,8 +160,19 @@ struct TestLaunch {
   }
   // The first layer's router receives other rows in the free run alone, as after a fault before it: every value 1/128
   // larger, the first value 3/32 larger, or every value doubled. A run launches it for the prompt, the chunk of the last
-  // tokens and each of them.
+  // tokens and each of them. "free tokens A B" moves two tokens of the prompt alone: 3 by A and 15 by B thousandths.
   void other_rows(int count, const RouterLogits& op) const {
+    int third = 0, fifteenth = 0;
+    if (fault && std::sscanf(fault->name.c_str(), "free tokens %d %d", &third, &fifteenth) == 2) {
+      if (fault->routers++ != 2 + kReplay) return;
+      for (const auto& [t, by] : {std::pair{3, third}, {15, fifteenth}})
+        for (int k = 0; k < op.gate.columns; ++k) {
+          Bf& x = const_cast<Bf*>(op.x)[size_t(t) * op.gate.columns + k];
+          x = bf(real(x) * (1 + by / 1000.f));
+        }
+      ++fault->made;
+      return;
+    }
     const float all = named("free drift") ? 1.0078125f : named("free double") ? 2 : 1;
     if (all == 1 && !named("free jump")) return;
     constexpr int launches = 2 + kReplay;
@@ -435,6 +446,14 @@ void choice_check() {
       refuses("group score that is not finite", refusal([&] { Choices().add({}, {0, 1, 2, 3}, seen, own_scores); }));
     }
   check(!Parity().every(), "a comparison of nothing passes");
+  // Token 0 is inside the bounds and past twice its placebo. Token 1 is excused and token 2 over, by the worse of their
+  // two rows. Token 3 leaves only the bound of the cosine.
+  Rows free_rows(4);
+  for (const auto& [t, row] : {std::pair{0, Parity{1, .012}}, {1, Parity{1, .03}}, {1, Parity{1, .01}},
+                               {2, Parity{1, .02}}, {2, Parity{1, .016}}, {3, Parity{.9998, .01}}})
+    free_rows.add(t, row);
+  const auto allowed = free_rows.against({0, .016f, .009f, .006f});
+  check(allowed.over == 1 && allowed.excused == 2, "a token's allowance is not its own");
 
   std::vector<float> logits(100000, 1);
   logits[0] = 1.02f, logits[1] = .995f, logits[2] = .985f;

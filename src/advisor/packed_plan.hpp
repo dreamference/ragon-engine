@@ -46,6 +46,14 @@ class Reference {
     check(bool(in.read(reinterpret_cast<char*>(values.data()), count * sizeof(T))), "short reference " + name);
     return values;
   }
+  // How far the reference itself moves, per token. One value that is not finite refuses the file, whether or not a row
+  // needs its allowance.
+  std::vector<float> placebo(const std::string& name) const {
+    auto values = array<float>(name, tokens.size());
+    check(std::all_of(values.begin(), values.end(), [](float v) { return std::isfinite(v); }),
+          "the reference holds a placebo that is not finite: " + name);
+    return values;
+  }
   std::vector<int> tokens;  // the token ids; a back half reads its rows from input.bf16 and only counts them
 
  private:
@@ -288,7 +296,8 @@ struct HalfPlan {
         need("q_" + n + ".bf16", tokens * half.tensors.at(p + "self_attn.dt_bias").shape.at(0) * sizeof(Bf));
       }
       for (const std::string row : {"routed", "q"})
-        if (const auto placebo = placebo_name(row, l); ref.has(placebo)) need(placebo, tokens * sizeof(float));
+        if (const auto placebo = placebo_name(row, l); ref.has(placebo))
+          held += ref.placebo(placebo).size() * sizeof(float);
       ref.verify("layer_" + n + ".bf16", rows);
       largest = std::max(largest, held);
     }
@@ -299,7 +308,7 @@ struct HalfPlan {
       ref.verify("logits.f32", count * vocabulary * sizeof(float));
       largest = std::max(largest, (count + 1) * vocabulary * sizeof(float));
     }
-    if (ref.has("placebo.f32")) ref.verify("placebo.f32", tokens * sizeof(float));
+    if (ref.has("placebo.f32")) ref.placebo("placebo.f32");
     // The free run's rows, the forced run's, the replayed copy and the reference's, plus 16 MiB for one chunk's reads.
     host_bytes = 4 * rows + largest + (16 << 20);
   }

@@ -21,14 +21,28 @@ struct Parity {
   // Every token was within the bounds, and there was one: a comparison that saw nothing shows nothing.
   bool every() const { return token >= 0 && !failed; }
 };
-// One row per token: the worst one, and how far each token is off at most.
+// One row per token: the worst one, how far each token is off at most, and which tokens left the bounds. A token of the
+// replay is compared twice and counts once.
 struct Rows {
   Parity worst;
   std::vector<double> off;
-  explicit Rows(size_t tokens) : off(tokens) {}
+  std::vector<bool> past;
+  explicit Rows(size_t tokens) : off(tokens), past(tokens) {}
   void add(int at, const Parity& row) {
     worst.add(at, row);
     off[at] = std::max(off[at], row.relative);
+    if (!row.passes()) past[at] = true;
+  }
+  // The tokens past the bounds: `excused` within twice their own placebo, `over` beyond it. A token inside the bounds
+  // needs no allowance, so its placebo is not asked, whatever another token does.
+  struct Allowed {
+    int over = 0, excused = 0;
+  };
+  Allowed against(const std::vector<float>& placebo) const {
+    Allowed n;
+    for (size_t t = 0; t < off.size(); ++t)
+      if (past[t]) ++(off[t] <= 2. * placebo[t] ? n.excused : n.over);
+    return n;
   }
 };
 inline float real(float f) { return f; }
@@ -204,20 +218,16 @@ class HalfProbe {
   }
 
   // A free run may leave the bounds only where the model itself does: the reference moves that far when its input
-  // moves by one BF16 step. Its placebo for the same row, present only after a repeat for this question, bounds every
-  // token.
+  // moves by one BF16 step. Its placebo for the same row, present only after a repeat for this question, bounds each
+  // token that left them.
   bool conditioned(const std::string& name, const std::string& file, const Rows& rows) const {
     if (!ref_.has(file)) {
       journal_.note(name, " has no placebo");
       return false;
     }
-    const auto placebo = ref_.template array<float>(file, tokens_);
-    check(std::all_of(placebo.begin(), placebo.end(), [](float v) { return std::isfinite(v); }),
-          "the reference holds a placebo that is not finite: " + file);
-    int over = 0;
-    for (int t = 0; t < tokens_; ++t) over += !(rows.off[t] <= 2. * placebo[t]);
-    journal_.note(name, " against twice the placebo: over=", over, " excused=", over ? 0 : rows.worst.failed);
-    return !over;
+    const auto [over, excused] = rows.against(ref_.placebo(file));
+    journal_.note(name, " against twice the placebo: over=", over, " excused=", excused);
+    return excused && !over;
   }
 
   // Mean, norm, head, logits and pick of the last tokens, on the back half's final rows.
