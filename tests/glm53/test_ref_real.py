@@ -155,6 +155,12 @@ def main() -> int:
         idx, _ = router(moe["mlp_in"].astype(np.float64), gw, tensors[p + "gate.e_score_correction_bias"].astype(np.float64), TOPK)
         if not np.array_equal(idx, moe["experts"]):
             fails.append("layer 3: experts differ from ref_layers.router")
+        # The 8-bit embedding: every element within half its row's scale of the stored one, rounded once more to BF16.
+        e8 = g53bin.read(os.path.join(d, "one", "embed_w8.g53"))["streams"].astype(np.float64)
+        e = g53bin.read(os.path.join(d, "one", "embed.g53"))["streams"].astype(np.float64)
+        peak = np.abs(e).max(axis=2, keepdims=True)
+        if not (np.abs(e8 - e) <= peak / 254 * (1 + 1e-6) + np.abs(e8) / 256).all() or np.array_equal(e8, e):
+            fails.append("embed_w8: not the embedding at 8 bits")
         head = g53bin.read(os.path.join(d, "one", "head.g53"))
         if head["logits"].shape != (7, 50) or not np.isfinite(head["logits"]).all():
             fails.append("head: logits shape or values wrong")
