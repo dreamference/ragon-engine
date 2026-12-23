@@ -209,7 +209,7 @@ def test_metrics_count_each_request(drafting):
 def test_spec_stats_have_the_fields_the_profiler_reads(drafting):
     """The profiler takes each number at the top, and each drafter's under `drafters`."""
     def read():
-        stats = drafting.request("/spec_stats")[1]
+        stats = get(drafting, "/spec_stats")
         assert list(stats["drafters"]) == ["general"]
         return stats, stats["drafters"]["general"], metrics(drafting)
 
@@ -232,7 +232,7 @@ def test_spec_stats_have_the_fields_the_profiler_reads(drafting):
 def test_spec_stats_give_each_drafters_verify_time(drafting):
     """The profiler's verify time per step comes from the drafters' entries, as its draft time does."""
     complete(drafting, prompt(runs(), LENGTH, 6))
-    assert drafting.request("/spec_stats")[1]["drafters"]["general"].get("verify_seconds", 0) > 0
+    assert get(drafting, "/spec_stats")["drafters"]["general"].get("verify_seconds", 0) > 0
 
 
 def models(client) -> dict:
