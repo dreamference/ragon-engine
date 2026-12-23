@@ -3,28 +3,40 @@
 // must give the tokens standin::reference() computes in one process position by position.
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cmath>
 #include <cstring>
 #include <functional>
+#include <future>
 #include <filesystem>
 #include <fstream>
 #include <limits>
 #include <sstream>
 #include <map>
+#include <mutex>
 #include <memory>
+#include <new>
+#include <optional>
 #include <random>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
 #include <process.h>
 #else
+#include <dlfcn.h>
+#include <execinfo.h>
 #include <unistd.h>
 #endif
+
+#include <openssl/ssl.h>
 
 #include <nlohmann/json.hpp>
 
@@ -39,6 +51,194 @@
 using namespace ragon::link;
 using namespace ragon::advisor;
 using standin::History;
+
+// Controlled allocation failures. t_allocs counts this thread's allocations (a reader that must allocate nothing shows
+// no change). Armed with a thread and n (fail_nth), the n-th allocation on that thread from then on throws
+// std::bad_alloc once and counts in g_fail_fired: stage 1's server runs on its own thread, so a sweep over n reaches
+// every allocation one request makes there, in order. Every other allocation is malloc's.
+static thread_local uint64_t t_allocs = 0;
+static std::atomic<std::thread::id> g_fail_thread{};
+static std::atomic<int> g_fail_nth{0};
+static std::atomic<int> g_fail_fired{0};
+static std::atomic<bool> g_fail_on{false};  // once the n-th failed, every later one on that thread fails too
+
+// Every thread but the spared ones (the tests' own) fails each allocation while g_any_all is set: the links' I/O, dialer
+// and acceptor threads and stage 1's server. The threads that saw a fault are kept.
+static thread_local bool t_spared = false;
+static std::atomic<bool> g_any_all{false};
+static std::atomic<unsigned> g_any_fired{0};
+static std::atomic<std::thread::id> g_any_at[4096]{};
+static std::atomic<std::thread::id> g_io0{}, g_io1{};  // the links' I/O threads, seen by their frame readers
+static std::atomic<std::thread::id> g_server{};
+
+static void note_fault() { g_any_at[g_any_fired.fetch_add(1) % 4096] = std::this_thread::get_id(); }
+
+// Allocation places. A count of allocations does not name one: on the I/O threads it depends on when a PING falls due and
+// how the bytes arrive. A place does: the chain of return addresses from operator new to the thread's entry, with the
+// thread's role (which end's I/O thread, stage 1's server, another). While g_sites_on is set, an allocation of an
+// unspared thread (or of g_sites_thread alone) whose place never failed fails there and then: whatever the timing, no
+// place is met and left out. As a trial's first failure each of a place's first kRuns runs counts as one of its own. The
+// table is fixed: recording allocates nothing. `met` and `ever` outlive a sweep: together the fault and the reconnect
+// sweep fail every place that either of them met, also behind a failure that ends the connection (unfailed()).
+constexpr int kSites = 4096, kFaults = 64;  // kFaults: at most, in one trial
+constexpr unsigned kRuns = 8, kBehind = 1u << kRuns;
+enum Role { kIo0 = 1, kIo1, kServer, kOther };
+struct AllocSite {
+  std::atomic<uint64_t> key{0};
+  std::atomic<int> role{0};
+  std::atomic<unsigned> runs{0};    // in this trial
+  std::atomic<unsigned> done{0};    // one bit a run that failed first in a trial; kBehind: one behind another failure
+  std::atomic<bool> counts{false};  // met where it should fail
+  std::atomic<bool> met{false}, ever{false};  // met at all, and failed, since forget_sites()
+  std::atomic<void*> pc[24]{};
+};
+struct SiteRun {
+  std::atomic<int> site{-1};
+  std::atomic<unsigned> run{0};
+  void set(int s, unsigned r) { run = r; site = s; }
+};
+static AllocSite g_sites[kSites];
+static SiteRun g_failed[kFaults], g_again;  // g_again: fails in this trial although it did before
+static std::atomic<int> g_faults{0};        // failed in this trial
+static std::atomic<bool> g_sites_on{false}, g_lasting{false};
+static std::atomic<int> g_behind_role{0};  // not 0: only this role's allocations count behind a failure, of its own
+static std::atomic<std::thread::id> g_sites_thread{};
+static std::atomic<int> g_sites_in{0};  // allocations being entered now
+
+// The return addresses above this call, innermost first; allocates nothing but on its first call (main() makes it).
+static int call_stack(void** pc, int n) {
+#ifdef _WIN32
+  return CaptureStackBackTrace(0, DWORD(n), pc, nullptr);
+#else
+  return backtrace(pc, n);
+#endif
+}
+
+// The start of the binary that holds `pc`; null when none does.
+static const char* binary_of(const void* pc) {
+#ifdef _WIN32
+  HMODULE m = nullptr;
+  if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                          static_cast<const char*>(pc), &m)) return nullptr;
+  return reinterpret_cast<const char*>(m);
+#else
+  Dl_info in{};
+  return pc && dladdr(pc, &in) ? static_cast<const char*>(in.dli_fbase) : nullptr;
+#endif
+}
+// Whether `pc` lies in this program itself, not in a system library.
+static bool own_code(const void* pc) {
+  static const char* const self = binary_of(&g_sites);
+  return binary_of(pc) == self;
+}
+
+// Places that one thread met belong to one kind of thread: g_kind joins them (a union-find over the table, kOther's only),
+// so the dialer and the acceptor are two whatever functions the compiler merged or inlined.
+static int g_kind[kSites];
+static std::atomic_flag g_kind_lock = ATOMIC_FLAG_INIT;
+static thread_local int t_last_site = -1;
+static int kind_of(int s) {
+  while (g_kind[s] != s) s = g_kind[s];
+  return s;
+}
+static void join_kind(int at) {
+  while (g_kind_lock.test_and_set(std::memory_order_acquire)) std::this_thread::yield();
+  if (t_last_site >= 0) g_kind[kind_of(at)] = kind_of(t_last_site);
+  t_last_site = at;
+  g_kind_lock.clear(std::memory_order_release);
+}
+
+static bool site_fails() {
+  void* pc[64];
+  const int n = call_stack(pc, 64);
+  const auto me = std::this_thread::get_id();
+  const int role = me == g_io0.load() ? kIo0 : me == g_io1.load() ? kIo1 : me == g_server.load() ? kServer : kOther;
+  uint64_t key = role;
+  for (int i = 0; i < n; ++i) key = (key ^ uint64_t(uintptr_t(pc[i]))) * 1099511628211ull;
+  key |= 1;
+  int at = int(key >> 40) % kSites;
+  for (int looked = 0;; at = (at + 1) % kSites) {
+    if (++looked > kSites) std::abort();  // full: a place left out would go unseen
+    uint64_t old = g_sites[at].key;
+    if (old == 0 && g_sites[at].key.compare_exchange_strong(old, key)) {
+      for (int i = 0; i < 24; ++i) g_sites[at].pc[i] = i + 2 < n ? pc[i + 2] : nullptr;
+      g_sites[at].role = role;
+      break;
+    }
+    if (old == key) break;
+  }
+  AllocSite& s = g_sites[at];
+  s.met = true;
+  if (role == kOther) join_kind(at);
+  const unsigned run = ++s.runs, bit = run <= kRuns ? 1u << (run - 1) : 0;
+  int faults = g_faults;
+  do {
+    if (faults > 0 && s.ever && (g_lasting || (g_behind_role && (role != g_behind_role || g_failed[0].site < 0 ||
+                                                                 g_sites[g_failed[0].site].role != role)))) return false;
+    s.counts = true;
+    const bool again = faults == 0 && g_again.site == at && g_again.run == run;
+    if (faults >= kFaults || !(again || (faults == 0 ? bit && !(s.done & bit) : !s.done))) return false;
+  } while (!g_faults.compare_exchange_weak(faults, faults + 1));
+  g_failed[faults].set(at, run);
+  s.done |= faults == 0 ? bit : kBehind;
+  s.ever = true;
+  return true;
+}
+
+void* operator new(std::size_t n) {
+  ++t_allocs;
+  if (g_fail_thread.load(std::memory_order_relaxed) == std::this_thread::get_id()) {
+    if (g_fail_nth.load(std::memory_order_relaxed) > 0 && g_fail_nth.fetch_sub(1) == 1) {
+      ++g_fail_fired;
+      throw std::bad_alloc();
+    }
+    if (g_fail_on.load(std::memory_order_relaxed) && g_fail_fired.load() > 0) throw std::bad_alloc();
+  }
+  if (!t_spared && g_any_all.load(std::memory_order_relaxed)) {
+    note_fault();
+    throw std::bad_alloc();
+  }
+  if (!t_spared && g_sites_on.load(std::memory_order_relaxed)) {
+    ++g_sites_in;
+    const auto only = g_sites_thread.load();
+    const bool fails = g_sites_on && (only == std::thread::id{} || only == std::this_thread::get_id()) && site_fails();
+    if (fails && g_lasting && ++g_fail_fired == 1) {  // the first failure's thread has no memory from here on
+      g_fail_thread = std::this_thread::get_id();
+      g_fail_on = true;
+    }
+    --g_sites_in;
+    if (fails) throw std::bad_alloc();
+  }
+  if (void* p = std::malloc(n ? n : 1)) return p;
+  throw std::bad_alloc();
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+
+// A link's registrations, read where they are kept: a test that asked a link to call its owners instead would call an
+// expired one exactly when the rule it checks is broken. An explicit instantiation may name a private member.
+using LinkOwners = std::vector<EpochOwner*> Link::*;
+LinkOwners link_owners();
+template <LinkOwners member>
+struct RevealOwners {
+  friend LinkOwners link_owners() { return member; }
+};
+template struct RevealOwners<&Link::owners_>;
+
+// The same for members told apart by their type alone.
+template <typename Member>
+struct Private {
+  static inline Member at = nullptr;
+  static Member get() { return at; }
+};
+template <auto member>
+struct Reveal {
+  static inline const bool set = (Private<decltype(member)>::at = member, true);
+};
+template struct Reveal<&EventSignal::mu_>;
+template struct Reveal<&EventSignal::pending_>;
+template struct Reveal<&Link::event_signal_>;
+template struct Reveal<&StageServer::events_>;
 
 namespace {
 
@@ -65,42 +265,67 @@ const standin::Model kModel{256, 2, 50};  // 64 floats a row, two stages, a voca
 // g_kv_bytes: the reuse cache per position; 0 is a stage of recurrent layers only (GLM-5.3's KDA): the state alone
 // carries the history, no per-position cache is kept.
 // g_context: the most positions a conversation holds.
+// g_draft_cap: the drafts a step a stage with a draft model verifies (max_draft()); -1: one row less than its chunk.
 bool g_kv_sensitive = false;
 size_t g_kv_bytes = 64;
 uint64_t g_context = 1 << 20;
+int g_draft_cap = -1;
 
 // Stages [first, last] of the stand-in model as one StageModel; `skip_first` drops the first stage's arithmetic
 // (a stage that skipped a layer must change the tokens).
+// A draft model for the stand-in: from `seen` (seen[j] is the token at position j + 1 of the conversation) drafts k
+// tokens after seen.back() into out.
+using Drafter = std::function<void(const std::vector<uint32_t>& seen, uint32_t k, uint32_t* out)>;
+
 class Standin final : public StageModel {
  public:
   Standin(uint32_t first, uint32_t last, uint32_t max_rows, bool skip_first = false, std::chrono::microseconds per_run = {},
-          uint32_t stages = 2)
+          Drafter drafter = {}, uint32_t stages = 2)
       : stages_(stages), first_(first), last_(last), max_rows_(max_rows), skip_first_(skip_first), per_run_(per_run),
-        rows_(size_t(max_rows) * kModel.floats()), kv_sensitive_(g_kv_sensitive), kv_bytes_(g_kv_bytes),
-        context_(g_context) {}
+        drafter_(std::move(drafter)), rows_(size_t(max_rows) * kModel.floats()), kv_sensitive_(g_kv_sensitive),
+        kv_bytes_(g_kv_bytes), context_(g_context),
+        draft_cap_(g_draft_cap >= 0 ? uint32_t(g_draft_cap) : max_rows - 1) {}
   // Faults: the n-th next cache or state store throws (0: the next one); a restore flips the cache value of one
   // earlier position (a corrupted entry the tokens must show).
+  std::atomic<bool> fail_rewind{false};
   int fail_kv_in = -1, fail_state_in = -1, corrupt_restore_pos = -1;
   // The next restores that throw. Each leaves what a real one can: wrong history at position 0, which position() does
   // not show and only a newly opened conversation is free of.
   std::atomic<int> fail_restores{0};
+  // The next openings that find no device memory, counted from now or, with fail_reopen, from the next failed restore.
+  std::atomic<int> fail_opens{0};
+  std::atomic<bool> fail_reopen{false};
   uint64_t max_context() const override { return context_; }
+  uint32_t max_draft() const override { return drafter_ ? draft_cap_ : 0; }
+  uint32_t vocab() const override { return kModel.vocab; }
   uint32_t row_bytes() const override { return kModel.row_bytes; }
   uint32_t max_rows() const override { return max_rows_; }
   bool has_embed() const override { return first_ == 0; }
   bool has_head() const override { return last_ + 1 == stages_; }
   void open(uint32_t s) override {
+    if (fail_opens > 0) {
+      --fail_opens;
+      throw std::runtime_error("session state: out of device memory");
+    }
     hist_[s] = std::vector<History>(last_ - first_ + 1);
+    opened.push_back(s);
     open_ = int(hist_.size());
   }
   void close(uint32_t s) override {
     hist_.erase(s);
+    seen_.erase(s);
     open_ = int(hist_.size());
   }
+  std::vector<uint32_t> opened;  // the sessions in the order opened; read it once the stage has answered them
   int open_count() const { return open_; }  // readable from another thread
+  // Called at the end of every run on the thread that runs it (stage 1: the server's); set before that thread starts.
+  void set_on_run(std::function<void()> f) { on_run_ = std::move(f); }
   bool knows(uint32_t s) const override { return hist_.count(s) != 0; }
   uint64_t position(uint32_t s) const override { return hist_.at(s)[0].end(); }
   std::function<void()> before_tokens;
+  // As the GPU stage: a run past the context throws length_error, and so does a draft step past it (the draft
+  // model's steps after the rows sit at the positions that follow them).
+  void set_max_context(uint64_t n) { context_ = n; }  // before the conversations start
   void run_tokens(uint32_t s, const uint32_t* tokens, uint32_t n) override {
     if (before_tokens) before_tokens();
     for (uint32_t i = 0; i < n; ++i) kModel.embed(tokens[i], rows_.data() + size_t(i) * kModel.floats());
@@ -111,9 +336,14 @@ class Standin final : public StageModel {
     apply(s, n);
   }
   void read_rows(uint8_t* rows) override { std::memcpy(rows, rows_.data(), size_t(n_) * kModel.row_bytes); }
-  Pick pick() override {
-    const float* row = rows_.data() + size_t(n_ - 1) * kModel.floats();
-    return {kModel.sample(row), 0.f, fnv1a(row, kModel.row_bytes)};
+  std::vector<Pick> picks(uint32_t n) override {
+    if (n == 0 || n > n_) throw std::logic_error("picks of rows the last run did not have");
+    std::vector<Pick> p;
+    for (uint32_t r = n_ - n; r < n_; ++r) {
+      const float* row = rows_.data() + size_t(r) * kModel.floats();
+      p.push_back({kModel.sample(row), 0.f, fnv1a(row, kModel.row_bytes)});
+    }
+    return p;
   }
   uint64_t rows_run() const { return rows_run_; }  // positions computed, readable from another thread
 
@@ -148,6 +378,7 @@ class Standin final : public StageModel {
     if (h[0].end() != 0) throw std::logic_error("restore into a used session");
     if (fail_restores > 0) {
       --fail_restores;
+      if (fail_reopen.exchange(false)) fail_opens = 1;
       for (History& x : h) x.prefix[0] ^= 0x5a5a;
       throw std::runtime_error("reuse restore: copy failed");
     }
@@ -170,12 +401,32 @@ class Standin final : public StageModel {
     }
     if (corrupt_restore_pos >= 0 && corrupt_restore_pos + 1 < n) h[0].prefix[size_t(corrupt_restore_pos) + 1] ^= 1;
   }
+  void rewind(uint32_t s, uint64_t pos) override {
+    if (fail_rewind.exchange(false)) throw std::bad_alloc();
+    std::vector<History>& h = hist_.at(s);
+    const uint64_t end = h[0].end();
+    if (pos <= run_at_.at(s) || pos > end) throw std::logic_error("rewind outside the last run");
+    for (History& hs : h) hs.rewind(pos);
+    n_ = 0;  // as the real stage: the last run's rows are gone
+    rewinds_++;
+  }
+  void draft(uint32_t s, uint32_t rows, const uint32_t* next, uint32_t k, uint32_t* out) override {
+    if (!drafter_) throw std::logic_error("no draft model");
+    if (rows == 0 || rows > n_) throw std::logic_error("draft over rows the last run did not have");
+    std::vector<uint32_t>& seen = seen_[s];
+    seen.resize(hist_.at(s)[0].end() - n_);  // the draft model's own state drops what follows the run's start
+    seen.insert(seen.end(), next, next + rows);
+    if (k > 1 && seen.size() + k - 1 > context_) throw std::length_error("a draft step past the context");
+    if (k) drafter_(seen, k, out);
+  }
+  int rewinds() const { return rewinds_; }
 
  private:
   void apply(uint32_t s, uint32_t n) {
     if (n > max_rows_) throw std::invalid_argument("more rows than a run takes");
     std::vector<History>& h = hist_.at(s);
     const uint64_t pos = h[0].end();
+    if (pos + n > context_) throw std::length_error("context of " + std::to_string(context_) + " exceeded");
     for (uint32_t st = first_; st <= last_; ++st) {
       History& hs = h[st - first_];
       if (st == first_ && skip_first_) {
@@ -195,14 +446,21 @@ class Standin final : public StageModel {
       }
     }
     n_ = n;
+    run_at_[s] = pos;
     rows_run_ += n;
     if (per_run_.count()) std::this_thread::sleep_for(per_run_);
+    if (on_run_) on_run_();
   }
   uint32_t stages_, first_, last_, max_rows_;
   bool skip_first_;
   std::chrono::microseconds per_run_;
+  Drafter drafter_;
+  std::function<void()> on_run_;
+  std::map<uint32_t, std::vector<uint32_t>> seen_;
+  std::atomic<int> rewinds_{0};
   std::vector<float> rows_;
   uint32_t n_ = 0;
+  std::map<uint32_t, uint64_t> run_at_;  // where each conversation's own last run began; others may have run since
   std::map<uint32_t, std::vector<History>> hist_;
   std::atomic<int> open_{0};
   std::atomic<uint64_t> rows_run_{0};
@@ -210,13 +468,17 @@ class Standin final : public StageModel {
   bool kv_sensitive_;
   size_t kv_bytes_;
   uint64_t context_;
+  uint32_t draft_cap_;
 };
 
 uint32_t g_fragment = 0;  // a test's smaller fragment (both stages), 0: the link's default
+uint64_t g_window = 0;    // a test's smaller session window (both stages), 0: the link's default
+Ms g_ping{100};           // the links' PING interval
 
 LinkConfig config(uint32_t stage, bool listen, const OwnKey& own, const OwnKey& peer, uint16_t port) {
   LinkConfig c;
   if (g_fragment) c.fragment_bytes = g_fragment;
+  if (g_window) c.window = c.max_message = g_window;
   c.listen = listen;
   c.host = "127.0.0.1";
   c.port = port;
@@ -227,14 +489,15 @@ LinkConfig config(uint32_t stage, bool listen, const OwnKey& own, const OwnKey& 
   c.me.row_bytes = kModel.row_bytes;
   c.me.stage = stage;
   c.me.stages = 2;
-  c.ping_every = Ms(100);
+  c.ping_every = g_ping;
   c.dead_after = Ms(600);
   c.reconnect_min = Ms(20);
   c.reconnect_max = Ms(200);
   return c;
 }
 
-// Stage 1 on its own thread behind a listening link; destroyed = killed.
+// Stage 1 on its own thread behind a listening link; destroyed = killed. `on_run` runs on the server's thread after
+// each of the model's runs (installed before the thread starts).
 struct Stage1 {
   std::unique_ptr<Link> link;
   Standin model;
@@ -242,14 +505,26 @@ struct Stage1 {
   std::unique_ptr<StageServer> server;
   std::thread thread;
   Stage1(const OwnKey& k1, const OwnKey& k0, uint16_t port, uint32_t chunk, bool skip_first = false,
-         std::chrono::microseconds per_run = {}, size_t reuse_bytes = 0, uint32_t stride = 0)
-      : link(std::make_unique<Link>(config(1, true, k1, k0, port))), model(1, 1, chunk, skip_first, per_run) {
+         std::chrono::microseconds per_run = {}, size_t reuse_bytes = 0, uint32_t stride = 0, Drafter drafter = {},
+         std::function<void(const StageServer&)> on_run = {}, Link::Decode decode_in = decode)
+      : link(std::make_unique<Link>(config(1, true, k1, k0, port), SSL_write, decode_in)),
+        model(1, 1, chunk, skip_first, per_run, std::move(drafter)) {
     if (reuse_bytes) reuse = std::make_unique<PrefixReuse>(model, reuse_bytes, stride);
     server = std::make_unique<StageServer>(model, *link, StageServer::kMaxSessions, reuse.get());
+    if (on_run) model.set_on_run([this, on_run] { on_run(*server); });
     thread = std::thread([this] { server->run(); });
   }
+  // The acceptor looks for the end every 100 ms while nobody connects. A connection that says nothing has it in a
+  // handshake, which stop() cuts at once: the sweeps end a few hundred pairs.
   ~Stage1() {
+    const auto fd = net::open(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in to{};
+    to.sin_family = AF_INET;
+    to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    to.sin_port = htons(link->port());
+    (void)!connect(fd, reinterpret_cast<const sockaddr*>(&to), sizeof(to));
     server->stop();
+    net::close(fd);
     thread.join();
     link->stop();
   }
@@ -270,6 +545,23 @@ GenerateConfig gen(uint32_t max_new, std::vector<uint32_t> stop = {}) {
   return g;
 }
 
+// This thread's allocations never fail while a Spared lives; on exit every fault is off.
+struct Spared {
+  Spared() { t_spared = true; }
+  ~Spared() {
+    calm();
+    t_spared = false;
+  }
+  static void calm() {
+    g_sites_on = false;
+    while (g_sites_in) std::this_thread::yield();
+    g_any_all = false;
+    g_fail_nth = 0;
+    g_fail_on = false;
+    g_fail_thread = std::thread::id{};
+  }
+};
+
 // A chain of real StageServers and pinned loopback links around deterministic CPU stage models.
 struct ChainStage {
   Standin model;
@@ -277,7 +569,7 @@ struct ChainStage {
   std::unique_ptr<StageServer> server;
   std::thread thread;
   ChainStage(uint32_t index, uint32_t count, Ms delay)
-      : model(index, index, 3, false, delay, count) {}
+      : model(index, index, 3, false, delay, {}, count) {}
   ~ChainStage() {
     if (server) server->stop();
     if (thread.joinable()) thread.join();
@@ -345,7 +637,7 @@ void test_chain_order() {
   const auto p = prompt_of(11, 2);
   for (uint32_t count : {2u, 3u, 4u}) {
     Chain chain(count);
-    Standin whole(0, count-1, 3, false, {}, count);
+    Standin whole(0, count-1, 3, false, {}, {}, count);
     Driver oracle(whole, nullptr);
     const auto a = chain.generate(p, 14), b = oracle.generate(p, gen(14));
     const auto expected = standin::reference({kModel.row_bytes, count, kModel.vocab}, p, 14);
@@ -369,6 +661,25 @@ void test_chain_refuse() {
       expect(chain.released(), "admission refusal rolls back previously opened stages");
     }
   }
+  // Speculation stays off a chain: its admission is a RESUME OPEN, and only the stage with the head drafts.
+  Chain chain(3);
+  GenerateConfig g = gen(2);
+  g.confirm_admission = true;
+  g.draft = 1;
+  const auto refuses = [](auto&& make) {
+    try {
+      make();
+    } catch (const std::invalid_argument&) {
+      return true;
+    }
+    return false;
+  };
+  expect(refuses([&] { Driver(chain.nodes[0]->model, chain.nodes[0]->outgoing.get()).generate(prompt_of(5, 1), g); }) &&
+             chain.released(), "drafts with a confirmed admission are refused, nothing opened");
+  Standin drafting(1, 1, 3, false, {}, [](const auto&...) {}, 3);
+  expect(refuses([&] {
+           StageServer(drafting, *chain.nodes[1]->incoming, 4, nullptr, chain.nodes[1]->outgoing.get());
+         }), "a middle stage that drafts is refused");
 }
 
 void test_chain_loss() {
@@ -436,7 +747,7 @@ void test_chain_relay() {
            m.h.step == reply.step && m.h.rows == reply.rows && m.h.flags == reply.flags && m.payload == payload;
   };
   auto open = [&](uint32_t session, Message* m) {
-    const std::string json = "{\"prompt_tokens\":2}";
+    const std::string json = PrefixReuse::offer({1, 2}, {}, PrefixReuse::kStride);
     return put(first, header(Kind::Open, session, 0, 0, flag::kResume), {json.begin(), json.end()}) &&
            take(last, m) && m->h.kind == Kind::Open && m->h.flags == flag::kResume &&
            m->payload == std::vector<uint8_t>(json.begin(), json.end());
@@ -481,12 +792,12 @@ void test_chain_relay() {
   expect(open(up + 2, &m) && put(first, header(Kind::Cancel, up + 2)), "relay: a third conversation opens");
   const uint32_t cancelled = m.h.session;
   expect(take(last, &m) && m.h.kind == Kind::Cancel && m.h.session == cancelled, "relay: CANCEL goes down");
-  // CLOSE only goes down (ROWS from below already fail the link's own check and end the connection).
+  // CLOSE only goes down: from below it fails the link's own check, as ROWS do, and ends the connection.
   uint32_t refused = 0;
   expect(open(up + 3, &m) && put(last, header(Kind::Close, m.h.session)) && take(first, &m) &&
          m.h.kind == Kind::Error && m.h.session == up + 3 && m.payload.size() >= 4 &&
-         (std::memcpy(&refused, m.payload.data(), 4), Code(refused) == Code::kProtocol),
-         "relay: a frame from below that is no reply is refused, not relayed");
+         (std::memcpy(&refused, m.payload.data(), 4), Code(refused) == Code::kPeerLost),
+         "relay: a frame from below that is no reply ends the connection, not relayed");
   const auto end = std::chrono::steady_clock::now() + Ms(1500);
   while (middle.model.open_count() && std::chrono::steady_clock::now() < end) std::this_thread::sleep_for(Ms(5));
   expect(middle.model.open_count() == 0, "relay: the middle stage holds nothing afterwards");
@@ -729,6 +1040,394 @@ void test_forced_jobs() {
       refused = true;
     }
     expect(refused, std::string("forced jobs: refused: ") + bad);
+  }
+}
+
+// A bounded wait on a public observation. Model and cleanup barriers below hold until the test releases them.
+template <class Predicate>
+bool observed(Predicate ready, Ms timeout = Ms(3000)) {
+  const auto until = std::chrono::steady_clock::now() + timeout;
+  while (!ready()) {
+    if (std::chrono::steady_clock::now() >= until) return false;
+    std::this_thread::sleep_for(Ms(5));
+  }
+  return true;
+}
+
+// The middle stage loses the last one in an answer while no thread but this one can allocate: it ends the conversation
+// as with memory, and the chain serves again once memory is back.
+void test_chain_loss_oom() {
+  Spared spared;
+  Chain chain(3);
+  auto& middle = *chain.nodes[1];
+  const auto prompt = prompt_of(4, 5);
+  const auto expected = standin::reference({kModel.row_bytes, 3, kModel.vocab}, prompt, 6);
+  const uint64_t releases = middle.outgoing->stats().releases;
+  bool ended = false;
+  chain.nodes[0]->model.before_tokens = [&] {
+    if (g_any_all || chain.nodes[0]->model.rows_run() < prompt.size() + 1) return;
+    g_any_fired = 0;
+    g_any_all = true;
+    middle.outgoing->abort_epoch(middle.outgoing->epoch());
+    ended = observed([&] { return middle.outgoing->stats().releases == releases + 1 && !middle.model.open_count(); });
+  };
+  const auto lost = chain.generate(prompt, 6);
+  expect(ended && g_any_fired > 0, "loss without memory: the middle stage frees the conversation (" +
+                                       std::to_string(g_any_fired) + " allocations failed)");
+  expect(lost.end == Answer::End::kFailed && !lost.tokens.empty() && lost.tokens.size() < 6,
+         "loss without memory: the answer fails and keeps its tokens");
+  chain.nodes[0]->model.before_tokens = {};
+  Spared::calm();
+  expect(chain.released(), "loss without memory: every stage is free");
+  expect(observed([&] { return middle.outgoing->epoch() && chain.nodes[0]->outgoing->epoch(); }),
+         "loss without memory: both links come back");
+  const auto again = chain.generate(prompt, 6);
+  expect(again.end == Answer::End::kMaxNew && again.tokens == expected,
+         "loss without memory: the next answer equals the reference" + (again.why.empty() ? "" : " (" + again.why + ")"));
+}
+
+// A middle stage resumes nothing: an offer that names points is refused as unsupported before its slot check and before
+// its model opens anything, with a place free and with none.
+void test_chain_points() {
+  for (const bool occupied : {false, true}) {
+    Chain chain(3);
+    Link& link = *chain.nodes[0]->outgoing;
+    ChainStage& middle = *chain.nodes[1];
+    const auto offer = [&](const std::vector<uint32_t>& points, Message* m) {
+      const std::string json = PrefixReuse::offer(prompt_of(6, 7), points, 2);
+      Header h;
+      h.kind = Kind::Open;
+      h.flags = flag::kResume;
+      h.step = points.empty() ? 0 : points[0];
+      uint32_t id = 0;
+      if (link.open(link.epoch(), h, {json.begin(), json.end()}, &id) != Code::kNone) return false;
+      for (Event e; link.next(&e, Ms(2000));) {
+        if (e.type != Event::Type::kMessage || e.msg.h.session != id) continue;
+        *m = std::move(e.msg);
+        return true;
+      }
+      return false;
+    };
+    Message sibling, refused;
+    const bool held = !occupied || (offer({}, &sibling) && sibling.h.kind == Kind::Ack);
+    const bool got = offer({4, 2}, &refused) && refused.h.kind == Kind::Error;
+    uint32_t code = 0;
+    if (got && refused.payload.size() >= 4) std::memcpy(&code, refused.payload.data(), 4);
+    if (occupied) {
+      Header close;
+      close.kind = Kind::Close;
+      close.session = sibling.h.session;
+      link.send(link.epoch(), close, {}, Ms(1000));
+    }
+    const bool freed = chain.released();
+    middle.server->stop();
+    middle.thread.join();
+    expect(held && got && Code(code) == Code::kUnsupported && freed && middle.model.opened.size() == size_t(occupied),
+           std::string("points on a middle stage, its place ") + (occupied ? "taken" : "free") + ": " +
+               ragon::link::code_name(Code(code)) + ", " +
+               std::to_string(middle.model.opened.size() - size_t(occupied)) + " sessions opened for it");
+  }
+}
+
+// An OPEN that finds the next stage gone ends with peer_lost, and the middle stage opens nothing for it.
+void test_chain_disconnected() {
+  Chain chain(3);
+  ChainStage& middle = *chain.nodes[1];
+  chain.kill(2);
+  expect(observed([&] { return !middle.outgoing->epoch(); }), "no next stage: the middle stage sees the loss");
+  const Answer a = chain.generate(prompt_of(5, 1), 2);
+  const bool freed = chain.released();
+  middle.server->stop();
+  middle.thread.join();
+  expect(a.end == Answer::End::kFailed && a.code == Code::kPeerLost && freed && middle.model.opened.empty(),
+         "no next stage: peer_lost with " + std::to_string(middle.model.opened.size()) + " sessions opened (" + a.why + ")");
+}
+
+// A middle stage whose constructor runs out of memory at any place leaves both links with the registrations they had.
+// Neither link ever has a peer, so no connection ends and nothing calls an owner: a registration left behind is seen in
+// the list, never through a call into the dead server.
+void test_server_attach_oom() {
+  struct Earlier final : EpochOwner {
+    void release_epoch(uint32_t) override {}
+  } above, below;
+  const OwnKey own = key(), peer = key();
+  int threw = 0;
+  bool built = false;
+  for (int n = 1; !built && n < 20; ++n) {
+    Link incoming(config(1, true, own, peer, 0)), outgoing(config(1, true, own, peer, 0));
+    incoming.attach(above);
+    outgoing.attach(below);
+    const auto &up = incoming.*link_owners(), &down = outgoing.*link_owners();
+    const std::vector<EpochOwner*> up0 = up, down0 = down;
+    Standin model(1, 1, 3, false, {}, {}, 3);
+    std::optional<StageServer> server;
+    g_fail_fired = 0;
+    g_fail_nth = n;
+    g_fail_thread = std::this_thread::get_id();
+    try {
+      server.emplace(model, incoming, 1, nullptr, &outgoing);
+    } catch (const std::bad_alloc&) {
+    }
+    Spared::calm();
+    built = server.has_value();
+    threw += !built;
+    const bool both = !built || (up.size() == 2 && down.size() == 2);
+    server.reset();
+    expect(both && up == up0 && down == down0,
+           "a middle stage " + std::string(built ? "that ended" : "that failed at allocation " + std::to_string(n)) +
+               ": registrations left above " + std::to_string(up.size() - 1) + ", below " + std::to_string(down.size() - 1));
+  }
+  expect(built && threw >= 3, "a middle stage's constructor: " + std::to_string(threw) + " allocations, each failed once");
+}
+
+// A middle stage sleeps until either of its links has an event. What that takes, piece by piece and without a clock:
+// both links and the server hold one signal, and the idle server waits on it; a link leaves a notification for each of
+// its three events by the time the event can be read; a notification left before the wait ends it, and one that comes
+// during the wait does too. A missed one leaves this test waiting for good.
+void test_chain_wake() {
+  const auto pending = [](EventSignal& s, bool take) {
+    std::lock_guard lock(s.*Private<std::mutex EventSignal::*>::get());
+    bool& left = s.*Private<bool EventSignal::*>::get();
+    return take ? std::exchange(left, false) : left;
+  };
+  // Whether a notification was left, taking it.
+  const auto notified = [&](EventSignal& s) { return pending(s, true); };
+  const auto link_signal = Private<std::shared_ptr<EventSignal> Link::*>::get();
+  {
+    const OwnKey own = key(), peer = key();
+    Link incoming(config(1, true, own, peer, 0)), outgoing(config(1, true, own, peer, 0));
+    Standin model(1, 1, 3, false, {}, {}, 3);
+    StageServer server(model, incoming, 4, nullptr, &outgoing);
+    const auto& waits_on = server.*Private<std::shared_ptr<EventSignal> StageServer::*>::get();
+    expect(waits_on && incoming.*link_signal == waits_on, "wake: the link above notifies the middle stage's signal");
+    expect(waits_on && outgoing.*link_signal == waits_on, "wake: the link below notifies the middle stage's signal");
+    if (!waits_on) return;
+    waits_on->notify();
+    std::thread relay([&] { server.run(); });
+    // Only a wait on the signal takes the notification.
+    expect(observed([&] { return !pending(*waits_on, false); }), "wake: the idle middle stage waits on its signal");
+    server.stop();
+    relay.join();
+  }
+  const OwnKey k0 = key(), k1 = key();
+  const auto signal = std::make_shared<EventSignal>();
+  Link l1(config(1, true, k1, k0, 0));
+  l1.notify_on_event(signal);
+  Event e;
+  const auto next_is = [&](Event::Type type) { return l1.next(&e, Ms(3000)) && e.type == type; };
+  {
+    Link l0(config(0, false, k0, k1, l1.port()));
+    expect(next_is(Event::Type::kUp) && notified(*signal), "wake: a connection notifies");
+    Header open;
+    open.kind = Kind::Open;
+    open.session = 1;
+    expect(l0.wait_up(Ms(3000)) && l0.send(l0.epoch(), open, {}, Ms(1000)) == Code::kNone &&
+               next_is(Event::Type::kMessage) && notified(*signal), "wake: a message notifies");
+  }
+  expect(next_is(Event::Type::kDown) && notified(*signal), "wake: a lost connection notifies");
+
+  EventSignal s;
+  s.notify();
+  s.wait(std::chrono::hours(1));
+  expect(!notified(s), "wake: a notification left before the wait ends it, once");
+  for (int i = 0; i < 200; ++i) {  // the waiter is asleep in most rounds; each must end
+    std::promise<void> entered;
+    std::thread waiter([&] {
+      entered.set_value();
+      s.wait(std::chrono::hours(1));
+    });
+    entered.get_future().wait();
+    s.notify();
+    waiter.join();
+  }
+  expect(!notified(s), "wake: a notification during the wait ends it");
+}
+
+// A dialer without memory for its failure's text still names the failure.
+void test_dial_oom() {
+  Spared spared;
+  const OwnKey k0 = key(), k1 = key();
+  uint16_t port = 0;
+  {
+    Link gone(config(1, true, k1, k0, 0));
+    port = gone.port();
+  }
+  Link dialer(config(0, false, k0, k1, port));
+  expect(observed([&] { return !dialer.stats().last_failure.empty(); }), "dial: a refused connection is named");
+  g_any_all = true;
+  const bool named = observed([&] { return dialer.stats().last_failure == "out of memory"; }, Ms(2000));
+  Spared::calm();
+  expect(named, "dial, no memory: the reason is \"" + dialer.stats().last_failure + "\"");
+}
+
+// Uses only the original pair interface so the same case can run on a link without the cleanup gate.
+void test_quiescent_adoption() {
+  const OwnKey k0 = key(), k1 = key();
+  std::promise<void> entered, resume;
+  auto started = entered.get_future();
+  auto barrier = resume.get_future().share();
+  bool first_run = true;
+  Stage1 s1(k1, k0, 0, 4, false, {}, 0, 0, {}, [&](const StageServer&) {
+    if (first_run) {
+      first_run = false;
+      entered.set_value();
+      barrier.wait();
+    }
+  });
+  const auto config0 = config(0, false, k0, k1, s1.link->port());
+  Link old(config0);
+  Standin model(0, 0, 4);
+  Driver driver(model, &old);
+  expect(old.wait_up(Ms(3000)), "quiescence: original driver up");
+  const auto prompt = prompt_of(4, 17);
+  auto request = std::async(std::launch::async, [&] { return driver.generate(prompt, gen(3)); });
+  expect(started.wait_for(Ms(3000)) == std::future_status::ready, "quiescence: receiver inside a model run");
+  old.stop();
+  expect(request.get().end == Answer::End::kFailed && observed([&] { return !s1.link->epoch(); }),
+         "quiescence: old request failed while receiver still holds its model session");
+
+  Link replacement(config0);
+  expect(replacement.wait_up(Ms(3000)), "quiescence: replacement handshake succeeds");
+  expect(!s1.link->wait_up(Ms(200)) && s1.model.open_count() == 1,
+         "quiescence: replacement waits for the in-flight model run to release its session");
+  resume.set_value();
+  expect(s1.link->wait_up(Ms(3000)) && s1.model.open_count() == 0, "quiescence: old session gone before UP");
+  Driver fresh(model, &replacement);
+  const auto a = fresh.generate(prompt, gen(3));
+  expect(a.end == Answer::End::kMaxNew && a.tokens == standin::reference(kModel, prompt, 3),
+         "quiescence: reused session number completes on the replacement");
+}
+
+void test_epoch_release() {
+  const OwnKey k0 = key(), k1 = key();
+  std::promise<void> resume;
+  auto barrier = resume.get_future().share();
+  std::atomic<bool> pause{false}, in_model{false};
+  g_window = kModel.row_bytes * 4;
+  Stage1 s1(k1, k0, 0, 4, false, {}, 0, 0, {}, [&](const StageServer&) {
+    if (pause) {
+      in_model = true;
+      barrier.wait();
+    }
+  });
+  Link dial(config(0, false, k0, k1, s1.link->port()));
+  g_window = 0;
+  Standin model(0, 0, 4);
+  Driver driver(model, &dial);
+  expect(dial.wait_up(Ms(3000)) && s1.link->wait_up(Ms(3000)), "epoch release: both endpoints up");
+  const auto prompt = prompt_of(32, 7);
+  for (bool blocked : {false, true}) {
+    const auto old = dial.epoch();
+    const auto count = dial.stats().releases;
+    const auto remote_count = s1.link->stats().releases;
+    std::future<Answer> request;
+    if (blocked) {
+      pause = true;
+      request = std::async(std::launch::async, [&] { return driver.generate(prompt, gen(3)); });
+      expect(observed([&] { return in_model && dial.stats().blocked_sends && s1.model.open_count(); }),
+             "epoch release: driver is waiting for send credit with a live stage session");
+    } else {
+      Header open;
+      open.kind = Kind::Open;
+      open.session = 81;
+      expect(dial.send(old, open, {}, Ms(100)) == Code::kNone &&
+                 observed([&] { return s1.model.open_count() == 1; }),
+             "epoch release: live stage session, idle driver");
+    }
+    dial.abort_epoch(old);
+    if (blocked) {
+      expect(request.wait_for(Ms(2000)) == std::future_status::ready, "epoch release: loss interrupts blocked send");
+      pause = false;
+      resume.set_value();
+      const auto a = request.get();
+      expect(a.end == Answer::End::kFailed && a.code == Code::kPeerLost, "epoch release: interrupted request fails");
+    }
+    expect(observed([&] {
+      const auto a = dial.stats(), b = s1.link->stats();
+      return a.releases == count + 1 && b.releases == remote_count + 1 &&
+             a.epoch && a.epoch != old && a.epoch == b.epoch;
+    }), "epoch release: exactly one local acknowledgement per end and a new UP without an answer waiter");
+    expect(model.open_count() == 0 && s1.model.open_count() == 0, "epoch release: both models released");
+    dial.abort_epoch(old);
+    const auto a = driver.generate(prompt, gen(3));
+    expect(a.end == Answer::End::kMaxNew && a.tokens == standin::reference(kModel, prompt, 3),
+           "epoch release: next request returns reference tokens");
+  }
+}
+
+class PausedCleanup final : public EpochOwner {
+ public:
+  std::promise<uint32_t> entered;
+  std::promise<void> resume;
+  void release_epoch(uint32_t epoch) override {
+    if (calls++ == 0) {
+      entered.set_value(epoch);
+      resume.get_future().wait();
+    }
+  }
+  std::atomic<unsigned> calls{0};
+};
+
+void test_pending_cleanup() {
+  const OwnKey k0 = key(), k1 = key();
+  enum class End { Expire, Disconnect, Stop };
+  for (auto end : {End::Expire, End::Disconnect, End::Stop}) {
+    Link server(config(1, true, k1, k0, 0));
+    PausedCleanup cleanup;
+    auto entered = cleanup.entered.get_future();
+    server.attach(cleanup);
+    auto connecting = config(0, false, k0, k1, server.port());
+    // A held candidate stays alive beyond its five-second local lifetime.
+    connecting.dead_after = Ms(20000);
+    Link original(connecting);
+    expect(original.wait_up(Ms(3000)) && server.wait_up(Ms(3000)), "pending: initial epoch");
+    const auto epoch = server.epoch();
+    const auto before_validation = std::chrono::steady_clock::now();
+    Link first(connecting);
+    expect(first.wait_up(Ms(3000)) && entered.wait_for(Ms(3000)) == std::future_status::ready &&
+               entered.get() == epoch,
+           "pending: validated replacement starts local drain");
+    const auto candidate = first.epoch();
+    expect(server.epoch() == 0 && server.stats().pending == candidate, "pending: first candidate held");
+    original.stop();
+    Link second(connecting);
+    expect(observed([&] { return !second.stats().last_failure.empty(); }) &&
+               second.stats().connections == 0 && server.stats().pending == candidate,
+           "pending: second candidate refused, first retained");
+    second.stop();
+    if (end == End::Stop) {
+      auto stopped = std::async(std::launch::async, [&] { server.stop(); });
+      expect(observed([&] { return first.epoch() != candidate; }) &&
+                 stopped.wait_for(Ms(0)) == std::future_status::timeout,
+             "pending: stop closes the candidate and waits for delayed cleanup");
+      cleanup.resume.set_value();
+      stopped.get();
+      expect(!server.stats().pending && !server.epoch() && server.stats().connections == 1,
+             "pending: stop completes without adoption");
+    } else if (end == End::Disconnect) {
+      first.stop();
+      expect(observed([&] { return !server.stats().pending; }) && !server.epoch() && !server.stats().releases,
+             "pending: disconnected candidate removed while the cleanup gate stays closed");
+      Link next(connecting);
+      expect(next.wait_up(Ms(3000)) && observed([&] { return server.stats().pending == next.epoch(); }),
+             "pending: another live candidate can take the vacant slot");
+      cleanup.resume.set_value();
+      expect(server.wait_up(Ms(3000)) && server.epoch() == next.epoch(), "pending: live candidate adopted after release");
+      server.detach(cleanup);
+      expect(cleanup.calls == 1 && server.stats().releases == 1, "pending: disconnect leaves one acknowledgement");
+      continue;
+    } else {
+      expect(observed([&] { return server.stats().pending != candidate && first.epoch() != candidate; }, Ms(6500)) &&
+                 !server.epoch() && server.stats().releases == 0,
+             "pending: candidate expires without releasing the old cleanup gate");
+      expect(std::chrono::steady_clock::now() - before_validation >= std::chrono::seconds(5),
+             "pending: live candidate held for its full five seconds");
+      cleanup.resume.set_value();
+      expect(server.wait_up(Ms(3500)) && server.epoch() != epoch && server.epoch() != candidate,
+             "pending: after cleanup only a fresh candidate is adopted");
+    }
+    expect(cleanup.calls == 1 && server.stats().releases == 1, "pending: old epoch released once");
+    server.detach(cleanup);
   }
 }
 
@@ -1082,6 +1781,241 @@ void test_release() {
          "release: " + std::to_string(failed) + " timed-out answers free stage 1's conversations; the next runs");
 }
 
+
+// Draft models for the speculation tests. `truth` is prompt + the reference's answer: seen[j] is truth[j + 1].
+Drafter oracle(std::vector<uint32_t> truth) {
+  return [truth](const std::vector<uint32_t>& seen, uint32_t k, uint32_t* out) {
+    for (uint32_t i = 0; i < k; ++i) {
+      const size_t at = seen.size() + 1 + i;
+      out[i] = at < truth.size() ? truth[at] : 0;
+    }
+  };
+}
+Drafter never(std::vector<uint32_t> truth) {
+  const Drafter right = oracle(std::move(truth));
+  return [right](const std::vector<uint32_t>& seen, uint32_t k, uint32_t* out) {
+    right(seen, k, out);
+    for (uint32_t i = 0; i < k; ++i) out[i] = (out[i] + 1) % kModel.vocab;
+  };
+}
+// Right except at positions divisible by 3: batches end at every kind of cut.
+Drafter mixed(std::vector<uint32_t> truth) {
+  const Drafter right = oracle(std::move(truth));
+  return [right](const std::vector<uint32_t>& seen, uint32_t k, uint32_t* out) {
+    right(seen, k, out);
+    for (uint32_t i = 0; i < k; ++i) {
+      if ((seen.size() + 1 + i) % 3 == 0) out[i] = (out[i] + 1) % kModel.vocab;
+    }
+  };
+}
+
+bool same_digests(const Answer& a, const Answer& b) {
+  if (a.picks.size() != b.picks.size()) return false;
+  for (size_t i = 0; i < a.picks.size(); ++i) {
+    if (a.picks[i].digest != b.picks[i].digest || a.picks[i].token != b.picks[i].token) return false;
+  }
+  return true;
+}
+
+GenerateConfig drafted(uint32_t max_new, uint32_t k, std::vector<uint32_t> stop = {}) {
+  GenerateConfig g = gen(max_new, std::move(stop));
+  g.draft = k;
+  return g;
+}
+
+// The acceptance rule: draft i is kept while it equals pick i; the last pick is never compared.
+void test_kept() {
+  auto picks = [](std::vector<uint32_t> t) {
+    std::vector<Pick> p;
+    for (uint32_t x : t) p.push_back({x, 0.f, 0});
+    return p;
+  };
+  expect(kept_drafts(picks({5, 6, 7, 8}), {5, 6, 7}) == 3, "kept: every draft equal to the pick before it is kept");
+  expect(kept_drafts(picks({5, 6, 7, 8}), {5, 9, 7}) == 1, "kept: the first mismatch ends the batch (a later match does not count)");
+  expect(kept_drafts(picks({5, 6, 7, 8}), {4, 6, 7}) == 0, "kept: a wrong first draft keeps none");
+  expect(kept_drafts(picks({5}), {}) == 0, "kept: no drafts, nothing kept");
+}
+
+// One process: drafted runs give the tokens and the picks (digests) of the run without drafts, whatever the drafts,
+// the batch size, the chunking and the cut; right drafts take fewer steps, wrong ones none fewer.
+void test_draft_single() {
+  for (uint32_t chunk : {1u, 4u, 64u}) {
+    for (size_t n : {1, 6, 11}) {
+      const auto p = prompt_of(n, uint32_t(n) * 3 + chunk);
+      const auto ref = standin::reference(kModel, p, 40);
+      std::vector<uint32_t> truth = p;
+      truth.insert(truth.end(), ref.begin(), ref.end());
+      Standin plain(0, 1, chunk);
+      Driver d0(plain, nullptr);
+      const Answer base = d0.generate(p, gen(40));
+      struct Kind {
+        const char* name;
+        Drafter dr;
+      } kinds[] = {{"right", oracle(truth)}, {"wrong", never(truth)}, {"mixed", mixed(truth)}};
+      for (const Kind& kd : kinds) {
+        for (uint32_t k : {1u, 3u, 4u}) {
+          Standin whole(0, 1, std::max(chunk, k + 1), false, {}, kd.dr);
+          Driver d(whole, nullptr);
+          const Answer a = d.generate(p, drafted(40, k));
+          const std::string what = std::string("draft single, ") + kd.name + ", k " + std::to_string(k) + ", chunk " +
+                                   std::to_string(chunk) + ", prompt " + std::to_string(n);
+          expect(a.end == Answer::End::kMaxNew && a.tokens == ref && same_digests(a, base),
+                 what + ": the tokens and digests of the run without drafts");
+          if (kd.name[0] == 'r') {
+            expect(a.accepted == a.drafted && a.steps <= (39 + k) / (k + 1) + 1,
+                   what + ": every draft kept (" + std::to_string(a.steps) + " steps for 39 tokens)");
+          } else if (kd.name[0] == 'w') {
+            expect(a.accepted == 0 && a.steps == 39 && whole.rewinds() == 38,
+                   what + ": none kept, one step a token, every step rewound");
+          } else {
+            expect(a.accepted > 0 && a.accepted < a.drafted, what + ": some kept (" + std::to_string(a.accepted) +
+                                                                 " of " + std::to_string(a.drafted) + ")");
+          }
+          expect(whole.open_count() == 0, what + ": state freed");
+        }
+      }
+    }
+  }
+}
+
+// Two stages over the link: drafted batches with rejected suffixes roll both stages back; the answer equals the
+// single process without drafts token for token and digest for digest; a stop token inside a kept batch ends it.
+void test_draft_pair() {
+  const OwnKey k0 = key(), k1 = key();
+  const auto p = prompt_of(10, 77);
+  const auto ref = standin::reference(kModel, p, 60);
+  std::vector<uint32_t> truth = p;
+  truth.insert(truth.end(), ref.begin(), ref.end());
+  for (int kind = 0; kind < 3; ++kind) {
+    const Drafter dr = kind == 0 ? oracle(truth) : kind == 1 ? mixed(truth) : never(truth);
+    Stage1 s1(k1, k0, 0, 4, false, {}, 0, 0, dr);
+    Link l0(config(0, false, k0, k1, s1.link->port()));
+    expect(l0.wait_up(Ms(3000)), "draft pair: the link comes up");
+    Standin st0(0, 0, 4), whole(0, 1, 4);
+    Driver pair(st0, &l0), one(whole, nullptr);
+    const Answer base = one.generate(p, gen(60));
+    const Answer a = pair.generate(p, drafted(60, 3));
+    const std::string what = std::string("draft pair, ") + (kind == 0 ? "right" : kind == 1 ? "mixed" : "wrong");
+    expect(a.end == Answer::End::kMaxNew && a.tokens == ref && same_digests(a, base),
+           what + ": the reference's tokens and the single process's digests (" + std::to_string(a.steps) +
+               " steps, " + std::to_string(a.accepted) + " of " + std::to_string(a.drafted) + " kept)");
+    expect(kind != 0 || a.steps < 20, what + ": right drafts take a quarter of the round trips");
+    expect(kind == 0 || (st0.rewinds() > 0 && s1.model.rewinds() > 0), what + ": both stages rolled back");
+    // A stop token in the middle of a batch: the answer ends there, as without drafts.
+    const uint32_t stop = ref[22];
+    const size_t first = size_t(std::find(ref.begin(), ref.end(), stop) - ref.begin());
+    const Answer b = pair.generate(p, drafted(60, 3, {stop}));
+    expect(b.end == Answer::End::kStop && b.tokens == std::vector<uint32_t>(ref.begin(), ref.begin() + first + 1),
+           what + ": a stop token inside a batch ends the answer there (" + std::to_string(b.tokens.size()) + ")");
+    // max_new inside a batch: exactly max_new tokens.
+    const Answer c = pair.generate(p, drafted(9, 3));
+    expect(c.end == Answer::End::kMaxNew && c.tokens == std::vector<uint32_t>(ref.begin(), ref.begin() + 9),
+           what + ": max_new inside a batch gives exactly max_new tokens");
+    for (int i = 0; i < 100 && s1.model.open_count() != 0; ++i) std::this_thread::sleep_for(Ms(10));
+    expect(st0.open_count() == 0 && s1.model.open_count() == 0, what + ": both stages free the conversations");
+  }
+}
+
+// The end of the context: with r = 0 .. K positions left after the prompt, an answer with K = 3 ends, stops and fails
+// where the one without drafts does, with its tokens, digests and code, in one process and over the link, also when
+// the two stages hold different contexts (the smaller one ends the answer).
+void test_draft_context() {
+  const OwnKey k0 = key(), k1 = key();
+  const uint32_t K = 3;
+  const auto p = prompt_of(9, 41);
+  const auto ref = standin::reference(kModel, p, 20);
+  std::vector<uint32_t> truth = p;
+  truth.insert(truth.end(), ref.begin(), ref.end());
+  for (uint32_t r = 0; r <= K; ++r) {
+    const uint64_t limit = p.size() + r;
+    // max_new at the last position that fits; a stop token there; no end before the context runs out.
+    const GenerateConfig cases[] = {gen(r + 1), gen(20, {ref[r]}), gen(20)};
+    for (int dk = 0; dk < 2; ++dk) {
+      const Drafter dr = dk == 0 ? oracle(truth) : mixed(truth);
+      for (size_t c = 0; c < 3; ++c) {
+        GenerateConfig g = cases[c];
+        const std::string what = "draft context, room " + std::to_string(r) + (dk ? ", mixed" : ", right") +
+                                 (c == 0 ? ", max_new at the end" : c == 1 ? ", stop at the end" : ", runs out");
+        Standin plain(0, 1, 4), whole(0, 1, 4, false, {}, dr);
+        plain.set_max_context(limit);
+        whole.set_max_context(limit);
+        Driver d0(plain, nullptr), d(whole, nullptr);
+        g.draft = 0;
+        const Answer base = d0.generate(p, g);
+        g.draft = K;
+        const Answer a = d.generate(p, g);
+        expect(base.tokens.size() == r + 1 || c == 1, what + ": without drafts, " + std::to_string(r + 1) + " tokens");
+        expect(a.end == base.end && a.code == base.code && a.tokens == base.tokens && same_digests(a, base),
+               what + ", one process: the end, code, tokens and digests of the run without drafts (" +
+                   std::to_string(a.tokens.size()) + " v " + std::to_string(base.tokens.size()) + " tokens: " +
+                   a.why + ")");
+        // Over the link, the stages' contexts equal or either one larger: the answer runs out at the smaller.
+        const uint64_t sizes[][2] = {{limit, limit}, {limit, limit + K}, {limit + K, limit}, {limit, limit + 1},
+                                     {limit + 1, limit}};
+        for (const auto& sz : sizes) {
+          const std::string at = what + ", pair, contexts " + std::to_string(sz[0]) + " (driver) and " +
+                                 std::to_string(sz[1]) + " (head)";
+          Stage1 s1(k1, k0, 0, 4, false, {}, 0, 0, dr), s1p(k1, k0, 0, 4);
+          s1.model.set_max_context(sz[1]);
+          s1p.model.set_max_context(sz[1]);
+          Link l0(config(0, false, k0, k1, s1.link->port())), l0p(config(0, false, k0, k1, s1p.link->port()));
+          expect(l0.wait_up(Ms(3000)) && l0p.wait_up(Ms(3000)), at + ": the links come up");
+          Standin st0(0, 0, 4), st0p(0, 0, 4);
+          st0.set_max_context(sz[0]);
+          st0p.set_max_context(sz[0]);
+          Driver pair(st0, &l0), pair0(st0p, &l0p);
+          g.draft = 0;
+          const Answer pbase = pair0.generate(p, g);
+          g.draft = K;
+          const Answer pa = pair.generate(p, g);
+          expect(pa.end == pbase.end && pa.code == pbase.code && pa.tokens == pbase.tokens &&
+                     same_digests(pa, pbase) && pa.tokens == base.tokens,
+                 at + ": the end, code, tokens and digests of the pair without drafts (" +
+                     std::to_string(pa.tokens.size()) + " v " + std::to_string(pbase.tokens.size()) + " tokens: " +
+                     pa.why + ")");
+        }
+      }
+    }
+  }
+}
+
+// The stage server keeps speculation state only for conversations with drafts: a plain pair holds none, and a closed
+// one leaves none. Read on the server's thread in each of stage 1's runs: the conversation's OPEN, and the CLOSE of
+// the one before it (a connection's frames arrive in order), are done by then.
+void test_draft_states() {
+  const OwnKey k0 = key(), k1 = key();
+  const auto p = prompt_of(6, 5);
+  const auto ref = standin::reference(kModel, p, 30);
+  std::vector<uint32_t> truth = p;
+  truth.insert(truth.end(), ref.begin(), ref.end());
+  std::mutex mu;
+  std::vector<size_t> held;  // one entry a run of stage 1
+  Stage1 s1(k1, k0, 0, 4, false, {}, 0, 0, oracle(truth), [&](const StageServer& server) {
+    const size_t n = server.draft_states();
+    std::lock_guard<std::mutex> l(mu);
+    held.push_back(n);
+  });
+  Link l0(config(0, false, k0, k1, s1.link->port()));
+  expect(l0.wait_up(Ms(3000)), "draft states: the link comes up");
+  Standin st0(0, 0, 4);
+  Driver pair(st0, &l0);
+  // k 0, then k 3, then k 0 again: the last one's runs see the k 3 conversation closed.
+  for (uint32_t k : {0u, 3u, 0u}) {
+    {
+      std::lock_guard<std::mutex> l(mu);
+      held.clear();
+    }
+    const Answer a = pair.generate(p, drafted(30, k));
+    std::lock_guard<std::mutex> l(mu);  // the answer came after the runs: their entries are in
+    const size_t due = k ? 1 : 0;
+    const bool all = !held.empty() && std::all_of(held.begin(), held.end(), [&](size_t n) { return n == due; });
+    std::string seen;
+    for (size_t n : held) seen += std::to_string(n);
+    expect(a.end == Answer::End::kMaxNew && all, "draft states, k " + std::to_string(k) + ": " + std::to_string(due) +
+                                                     " held in each of stage 1's runs (" + seen + ")");
+  }
+}
+
 }  // namespace
 
 // Context reuse (advisor/reuse.hpp). Chunk 4, a state every 8 positions: a prompt resumes from the largest multiple
@@ -1094,13 +2028,6 @@ std::vector<uint32_t> spliced(const std::vector<uint32_t>& head, size_t keep, si
   for (uint32_t t : prompt_of(n - keep, seed)) p.push_back(t);
   if (keep < head.size() && keep < n && p[keep] == head[keep]) p[keep] = (head[keep] + 1) % 50;  // diverge AT keep
   return p;
-}
-
-bool same_digests(const Answer& a, const Answer& b) {
-  if (a.picks.size() != b.picks.size()) return false;
-  for (size_t i = 0; i < a.picks.size(); ++i)
-    if (a.picks[i].digest != b.picks[i].digest || a.picks[i].token != b.picks[i].token) return false;
-  return true;
 }
 
 // A pair with reuse on both stages, and an uncached single process to compare against.
@@ -1259,15 +2186,6 @@ void test_reuse_fragmented_open() {
   g_fragment = 0;
 }
 
-// A stage 1 without reuse still answers an OPEN that carries the reuse fields (resume from 0) instead of leaving
-// stage 0 waiting; the pair tool's manifest keeps such a pair from connecting at all.
-void test_reuse_stage1_off() {
-  ReusePair r(1 << 20, 0, false);
-  const auto a = prompt_of(30, 41);
-  r.run(a, 0, "reuse, stage 1 without: a");
-  r.run(spliced(a, 27, 40, 42), 0, "reuse, stage 1 without: resumes from 0, right");
-}
-
 // The cache-sensitive oracle: with every earlier cache value feeding the rows, a resumed answer still equals the
 // uncached one, and a restore that corrupts a single earlier position's value (3 of 24) is seen in the digests.
 void test_reuse_kv_oracle() {
@@ -1295,12 +2213,14 @@ struct RawStage0 {
   std::unique_ptr<Link> l0;
   Standin st0{0, 0, kReuseChunk};
   std::map<uint32_t, std::vector<Message>> inbox;  // answers read while waiting for another session's
-  explicit RawStage0(size_t budget1) {
-    s1 = std::make_unique<Stage1>(k1, k0, 0, kReuseChunk, false, std::chrono::microseconds{}, budget1, kReuseStride);
-    l0 = std::make_unique<Link>(config(0, false, k0, k1, s1->link->port()));
+  explicit RawStage0(size_t budget1, Drafter drafter1 = {}, std::function<void(const StageServer&)> on_run = {},
+                     Link::Decode stage_decode = decode, Link::Decode driver_decode = decode) {
+    s1 = std::make_unique<Stage1>(k1, k0, 0, kReuseChunk, false, std::chrono::microseconds{}, budget1, kReuseStride,
+                                  std::move(drafter1), std::move(on_run), stage_decode);
+    l0 = std::make_unique<Link>(config(0, false, k0, k1, s1->link->port()), SSL_write, driver_decode);
     l0->wait_up(Ms(3000));
   }
-  void send(Kind kind, uint32_t session, uint64_t step, uint32_t flags, std::vector<uint8_t> payload = {},
+  Code send(Kind kind, uint32_t session, uint64_t step, uint32_t flags, std::vector<uint8_t> payload = {},
             uint32_t rows = 0) {
     Header h;
     h.kind = kind;
@@ -1308,7 +2228,7 @@ struct RawStage0 {
     h.step = step;
     h.flags = flags;
     h.rows = rows;
-    l0->send(l0->epoch(), h, std::move(payload), Ms(1000));
+    return l0->send(l0->epoch(), h, std::move(payload), Ms(1000));
   }
   void open(uint32_t session, uint32_t flags, uint64_t step, const std::string& json) {
     send(Kind::Open, session, step, flags, std::vector<uint8_t>(json.begin(), json.end()));
@@ -1351,6 +2271,53 @@ uint32_t error_code(const Message& m) {
   return c;
 }
 
+// A stage 1 without reuse still answers an OPEN that carries the reuse fields (resume from 0) instead of leaving
+// stage 0 waiting; the pair tool's manifest keeps such a pair from connecting at all. A RESUME OPEN that names drafts
+// is refused there too (ERROR protocol, opening nothing), as by a stage with a store: speculation does not resume.
+void test_reuse_stage1_off() {
+  {
+    ReusePair r(1 << 20, 0, false);
+    const auto a = prompt_of(30, 41);
+    r.run(a, 0, "reuse, stage 1 without: a");
+    r.run(spliced(a, 27, 40, 42), 0, "reuse, stage 1 without: resumes from 0, right");
+  }
+  RawStage0 r(0);
+  const auto p = prompt_of(30, 43);
+  nlohmann::json j = nlohmann::json::parse(offer(30, {}, p));
+  j["draft"] = 3;
+  const std::string with_draft = j.dump();
+  const std::vector<uint8_t> drafted = open_payload(p, 3, 4096);  // the drafted OPEN's payload, ids after the JSON
+  struct Try {
+    uint32_t session;
+    std::vector<uint8_t> payload;
+    std::string what;
+  };
+  const auto bytes = [](const std::string& x) { return std::vector<uint8_t>(x.begin(), x.end()); };
+  // "draft" behind a field the offer grammar refuses (a fraction, a string, a repeat) is named all the same.
+  const std::string reuse_tail = R"("reuse":{"stride":8,"have":[],"tokens":[]}})";
+  const Try tries[] = {
+      {300, bytes(with_draft), "the offer with \"draft\":3"},
+      {301, drafted, "a drafted OPEN's payload (K = 3, the ids after the JSON)"},
+      {303, bytes(R"({"prompt_tokens":30.0,"draft":3,)" + reuse_tail), "\"draft\" after \"prompt_tokens\":30.0"},
+      {304, bytes(R"({"context":"x","draft":3})"), "\"draft\" after \"context\":\"x\""},
+      {305, bytes(R"({"prompt_tokens":1,"prompt_tokens":1,"draft":3})"), "\"draft\" after a repeated key"}};
+  for (const Try& t : tries) {
+    r.send(Kind::Open, t.session, 0, flag::kResume, t.payload);
+    Message m;
+    const bool got = r.answer(t.session, Ms(2000), &m);
+    const std::string why = got && m.payload.size() > 4 ? std::string(m.payload.begin() + 4, m.payload.end()) : "";
+    expect(got && m.h.kind == Kind::Error && Code(error_code(m)) == Code::kProtocol &&
+               why.find("with drafts") != std::string::npos && r.s1->model.open_count() == 0,
+           std::string("reuse, stage 1 without: a RESUME OPEN naming drafts is refused by ERROR protocol, opening "
+                       "nothing: ") + t.what + " (" + why + ")");
+  }
+  r.open(306, flag::kResume, 0, offer(30, {}, p));
+  Message m;
+  const bool acked = r.answer(306, Ms(2000), &m) && m.h.kind == Kind::Ack && m.h.step == 0;
+  expect(acked && r.s1->model.open_count() == 1, "reuse, stage 1 without: the offer without drafts is answered by ACK 0");
+  r.send(Kind::Close, 306, 0, 0);
+}
+
 // Stage 1 admits an OPEN only when its RESUME flag, payload and step agree: a flagged OPEN with missing or
 // inconsistent reuse fields gets ERROR at once and holds nothing; an unflagged OPEN is the old exchange whatever its
 // payload holds (no answer, no restore).
@@ -1374,7 +2341,6 @@ void test_reuse_open_checks() {
         {"points not largest first", 8, offer(30, {8, 16}, p)},
         {"a point not below the prompt (32)", 32, offer(30, {32}, p)},
         {"step 16 against the largest point 8", 16, offer(30, {8}, p)},
-        {"5,000 tokens against a context of 4,096", 0, offer(5000, {}, long_ids)},
         {"another stride (16)", 0, offer(30, {}, p, 16)},
     };
     // Wire values by JSON type and range, checked before conversion: a fraction or a number past 32 bits would
@@ -1419,6 +2385,11 @@ void test_reuse_open_checks() {
                  (got ? kind_name(m.h.kind) : "nothing") + ")");
       if (got && m.h.kind != Kind::Error) r.send(Kind::Close, session, 0, 0);  // each case starts with nothing open
     }
+    // A prompt longer than stage 1's context: ERROR context_limit, nothing opened.
+    r.open(++session, flag::kResume, 0, offer(5000, {}, long_ids));
+    Message over;
+    expect(r.answer(session, Ms(2000), &over) && Code(error_code(over)) == Code::kContextLimit,
+           "reuse OPEN checks: 5,000 tokens against a context of 4,096: ERROR context_limit");
     // Unflagged, with reuse fields naming 8: the old exchange, no answer to the OPEN; its first chunk runs at 0.
     r.open(++session, 0, 0, offer(30, {8}, p));
     Message m;
@@ -1652,6 +2623,52 @@ void test_reuse_restore_fail() {
   g_kv_sensitive = false;
 }
 
+// A stage without device memory for a session answers oom on either stage, at the conversation's start as after a failed
+// restore, with the device's text; the next request resumes from the same store. Without a store (the default) too: the
+// next request reads its whole prompt.
+void test_open_oom() {
+  ReusePair r;
+  const auto p = prompt_of(24, 5);
+  r.run(p, 0, "open oom: the first answer");
+  Standin solo(0, 1, kReuseChunk);
+  PrefixReuse store(solo, 1 << 20, kReuseStride);
+  Driver alone(solo, nullptr, &store);
+  alone.generate(p, gen(12));
+  const OwnKey k0 = key(), k1 = key();
+  Stage1 s1(k1, k0, 0, kReuseChunk);
+  Link link(config(0, false, k0, k1, s1.link->port()));
+  expect(link.wait_up(Ms(3000)), "open oom: the pair without a store is up");
+  Standin first(0, 0, kReuseChunk);
+  Driver plain(first, &link), plain_alone(r.whole, nullptr);
+  struct {
+    const char* name;
+    Standin& model;
+    Driver& driver;
+    bool stored;
+  } stages[] = {{"stage 1", r.s1->model, *r.pair, true},
+                {"stage 0", r.st0, *r.pair, true},
+                {"one process", solo, alone, true},
+                {"stage 1 without a store", s1.model, plain, false},
+                {"stage 0 without a store", first, plain, false},
+                {"one process without a store", r.whole, plain_alone, false}};
+  for (auto& s : stages) {
+    for (const bool again : {false, true}) {
+      if (again && !s.stored) continue;  // nothing to restore
+      if (again) s.model.fail_reopen = true, s.model.fail_restores = 1;
+      else s.model.fail_opens = 1;
+      const Answer a = s.driver.generate(p, gen(12));
+      const bool freed = observed([&] { return !r.st0.open_count() && !r.s1->model.open_count() && !solo.open_count() &&
+                                              !s1.model.open_count() && !first.open_count() && !r.whole.open_count(); });
+      const Answer next = s.driver.generate(p, gen(12));
+      expect(a.end == Answer::End::kFailed && a.code == Code::kOom && a.tokens.empty() &&
+                 a.why.find("open: session state: out of device memory") != std::string::npos && freed &&
+                 next.end == Answer::End::kMaxNew && next.reused == (s.stored ? 16 : 0) && next.tokens == standin::reference(kModel, p, 12),
+             std::string("open oom: ") + s.name + (again ? ", after a failed restore: " : ", at the start: ") +
+                 ragon::link::code_name(a.code) + " (" + a.why + "), the next answer resumes at " + std::to_string(next.reused));
+    }
+  }
+}
+
 // A stage 0 whose chunk differs from stage 1's (a restart with another --max-chunk) cannot fill or use stage 1's
 // store: its chunks are off stage 1's grid, so stage 1 refuses them; the stage 0 with the right chunk still resumes.
 void test_reuse_chunk_change() {
@@ -1773,15 +2790,2151 @@ void test_reuse_budget_input() {
          "reuse budget: the guard rounds a partial MiB up (5 GiB + 1 byte needs 5,121 MiB)");
 }
 
+// Speculation and context reuse are refused together: the store holds no cache of the draft layer, so a resumed
+// conversation's draft layer would not have read the prefix. The driver refuses before it opens anything; stage 1
+// answers a RESUME OPEN that names drafts by ERROR protocol, opening nothing; each feature alone still runs there.
+void test_draft_reuse_refused() {
+  const auto p = prompt_of(30, 91);
+  const auto ref = standin::reference(kModel, p, 10);
+  {
+    Standin whole(0, 1, kReuseChunk, false, {}, never(p));
+    PrefixReuse r(whole, 1 << 20, kReuseStride);
+    Driver d(whole, nullptr, &r);
+    bool refused = false;
+    try {
+      d.generate(p, drafted(10, 3));
+    } catch (const std::invalid_argument&) {
+      refused = true;
+    }
+    expect(refused && whole.open_count() == 0, "draft with reuse: the driver refuses K = 3 before it opens anything");
+    const Answer a = d.generate(p, gen(10));
+    expect(a.end == Answer::End::kMaxNew && a.tokens == ref, "draft with reuse: the same driver runs K = 0");
+  }
+  {
+    RawStage0 r(1 << 20);
+    nlohmann::json j = nlohmann::json::parse(offer(30, {}, p));
+    j["draft"] = 3;
+    r.open(198, flag::kResume, 0, j.dump());
+    Message m;
+    const bool got = r.answer(198, Ms(2000), &m);
+    const std::string why = got && m.payload.size() > 4 ? std::string(m.payload.begin() + 4, m.payload.end()) : "";
+    expect(got && m.h.kind == Kind::Error && Code(error_code(m)) == Code::kProtocol &&
+               why.find("with drafts") != std::string::npos && r.s1->model.open_count() == 0,
+           "draft with reuse: stage 1 refuses a RESUME OPEN with drafts by ERROR protocol, opening nothing (" + why +
+               ")");
+    // So is one naming drafts behind a field the offer's check would refuse first: the reason is still the drafts.
+    r.open(199, flag::kResume, 0, R"({"prompt_tokens":30.0,"draft":3,"reuse":{"stride":8,"have":[],"tokens":[]}})");
+    const bool got4 = r.answer(199, Ms(2000), &m);
+    const std::string why4 = got4 && m.payload.size() > 4 ? std::string(m.payload.begin() + 4, m.payload.end()) : "";
+    expect(got4 && m.h.kind == Kind::Error && Code(error_code(m)) == Code::kProtocol &&
+               why4.find("with drafts") != std::string::npos && r.s1->model.open_count() == 0,
+           "draft with reuse: stage 1 refuses \"draft\" after \"prompt_tokens\":30.0 for its drafts (" + why4 + ")");
+    // The same OPEN without drafts is admitted: ACK at 0.
+    r.open(201, flag::kResume, 0, offer(30, {}, p));
+    const bool acked = r.answer(201, Ms(2000), &m) && m.h.kind == Kind::Ack && m.h.step == 0;
+    expect(acked, "draft with reuse: the RESUME OPEN without drafts is answered by ACK 0");
+    r.send(Kind::Close, 201, 0, 0);
+    for (int i = 0; i < 100 && r.s1->model.open_count() != 0; ++i) std::this_thread::sleep_for(Ms(10));
+    // An unflagged OPEN with drafts (valid: K = 3, its ids after the JSON) asks for no reuse, but this stage keeps a
+    // store and so no draft layer: refused before it opens anything. Unflagged OPENs are not answered when admitted.
+    r.send(Kind::Open, 202, 0, 0, open_payload(p, 3, 4096));
+    const bool got2 = r.answer(202, Ms(2000), &m);
+    const std::string why2 = got2 && m.payload.size() > 4 ? std::string(m.payload.begin() + 4, m.payload.end()) : "";
+    expect(got2 && m.h.kind == Kind::Error && Code(error_code(m)) == Code::kUnsupported &&
+               why2.find("context reuse") != std::string::npos && r.s1->model.open_count() == 0,
+           "draft with reuse: stage 1 with a store (no draft layer) refuses an unflagged OPEN with drafts by ERROR "
+           "unsupported, opening nothing (" + why2 + ")");
+    // The unflagged OPEN without drafts is still admitted there (no answer; the conversation is open).
+    r.send(Kind::Open, 203, 0, 0, open_payload(p, 0, 4096));
+    bool opened = false;
+    for (int i = 0; i < 200 && !opened; ++i) {
+      opened = r.s1->model.open_count() == 1;
+      if (!opened) std::this_thread::sleep_for(Ms(10));
+    }
+    expect(opened && !r.answer(203, Ms(200), &m), "draft with reuse: an unflagged OPEN without drafts is admitted");
+    r.send(Kind::Close, 203, 0, 0);
+  }
+}
+
+std::vector<uint8_t> bytes_of(const std::string& s) { return std::vector<uint8_t>(s.begin(), s.end()); }
+
+std::string error_text(const Message& m) {
+  return m.payload.size() > 4 ? std::string(m.payload.begin() + 4, m.payload.end()) : std::string();
+}
+
+// Waits up to 2 s for stage 1 to hold `want` open conversations; returns what it holds.
+int open_count(RawStage0& r, int want) {
+  for (int i = 0; i < 200 && r.s1->model.open_count() != want; ++i) std::this_thread::sleep_for(Ms(10));
+  return r.s1->model.open_count();
+}
+
+// Count actual CREDIT frames after TLS delivery. A second full window must be usable and every byte
+// must be returned exactly once, including rows queued on a conversation that has already ended.
+std::atomic<uint64_t> returned_bytes{};
+bool count_returned(const uint8_t* bytes, Header* h) {
+  if (!decode(bytes, h)) return false;
+  if (h->kind == Kind::Credit && h->session == 2) returned_bytes += h->step;
+  return true;
+}
+
+bool sibling_step(RawStage0& r, uint64_t step) {
+  Message m;
+  return r.send(Kind::Rows, 1, step, flag::kFinal, std::vector<uint8_t>(kModel.row_bytes), 1) == Code::kNone &&
+         r.answer(1, Ms(2000), &m) && m.h.kind == Kind::Token && m.h.step == step;
+}
+
+void test_retired_credit() {
+  const size_t window = 4 * kModel.row_bytes;
+  for (const std::string mode : {"refuse", "rows", "close", "cancel"}) {
+    std::promise<void> release;
+    auto gate = release.get_future().share();
+    std::atomic<bool> in_sibling{false};
+    g_window = window;
+    RawStage0 r(0, {}, [&](const StageServer&) {
+      if (!in_sibling.exchange(true)) gate.wait();
+    }, decode, count_returned);
+    g_window = 0;
+    const auto epoch = r.l0->epoch();
+    returned_bytes = 0;
+    r.open(1, 0, 0, "{}");
+    r.send(Kind::Rows, 1, 0, flag::kFinal, std::vector<uint8_t>(kModel.row_bytes), 1);
+    expect(observed([&] { return in_sibling.load(); }), mode + ": sibling in its first run");
+    const std::string open = mode == "refuse" ? "[]" : "{}";
+    r.open(2, 0, 0, open);
+    uint64_t total = open.size();
+    if (mode == "rows") {
+      r.send(Kind::Rows, 2, 1, flag::kFinal, std::vector<uint8_t>(kModel.row_bytes), 1);
+      total += kModel.row_bytes;
+    } else if (mode != "refuse") {
+      r.send(mode == "close" ? Kind::Close : Kind::Cancel, 2, 0, 0);
+    }
+    for (int i = 0; i < 2; ++i) {
+      expect(r.send(Kind::Rows, 2, i, 0, std::vector<uint8_t>(kModel.row_bytes), 1) == Code::kNone,
+             mode + ": queued a row before retirement");
+      total += kModel.row_bytes;
+    }
+    release.set_value();
+    Message m;
+    expect(r.answer(1, Ms(2000), &m) && m.h.kind == Kind::Token, mode + ": sibling receives first token");
+    if (mode == "refuse" || mode == "rows")
+      expect(r.answer(2, Ms(2000), &m) && Code(error_code(m)) == Code::kProtocol, mode + ": one protocol error");
+    expect(observed([&] { return returned_bytes.load() == total; }), mode + ": queued bytes fully credited");
+    expect(r.send(Kind::Rows, 2, 0, 0, std::vector<uint8_t>(window), 4) == Code::kNone,
+           mode + ": the full window is available on the retired ID");
+    expect(observed([&] { return returned_bytes.load() == total + window; }), mode + ": exact second credit");
+    expect(sibling_step(r, 1) && !r.answer(2, Ms(80), &m) && r.s1->model.rows_run() == 2 &&
+               open_count(r, 1) == 1 && r.l0->epoch() == epoch, mode + ": silent discard and sibling completion");
+  }
+}
+
+// Model a repeated delivery inside the receiving fixture. The public sender always issues increasing OPEN IDs.
+bool repeat_open(const uint8_t* bytes, Header* h) {
+  if (!decode(bytes, h)) return false;
+  if (h->kind == Kind::Open && h->session == 4) h->session = 2;
+  return true;
+}
+
+void test_session_table() {
+  enum class Phase { Absent, Prefill, Decode, Ended };
+  enum class Outcome { Silent, Token, SessionError, EpochError };
+  for (auto phase : {Phase::Absent, Phase::Prefill, Phase::Decode, Phase::Ended}) {
+    for (auto kind : {Kind::Open, Kind::Rows, Kind::Close, Kind::Cancel}) {
+      for (bool malformed : {false, true}) {
+        if (malformed && kind != Kind::Close && kind != Kind::Cancel) continue;
+        RawStage0 r(0, {}, {}, repeat_open);
+        const auto epoch = r.l0->epoch();
+        r.open(1, 0, 0, "{}");
+        bool ok = sibling_step(r, 0);
+        const bool live = phase == Phase::Prefill || phase == Phase::Decode;
+        if (phase != Phase::Absent) {
+          r.open(2, 0, 0, "{}");
+          ok &= open_count(r, 2) == 2;
+        }
+        Message m;
+        if (phase == Phase::Decode) {
+          r.send(Kind::Rows, 2, 0, flag::kFinal, std::vector<uint8_t>(kModel.row_bytes), 1);
+          ok &= r.answer(2, Ms(2000), &m) && m.h.kind == Kind::Token;
+        }
+        if (phase == Phase::Ended) {
+          r.send(Kind::Close, 2, 0, 0);
+          ok &= open_count(r, 1) == 1;
+        }
+        Outcome expected = Outcome::Silent;
+        if (kind == Kind::Open) {
+          r.open(4, 0, 0, "{}");
+          if (phase != Phase::Absent) expected = Outcome::EpochError;
+        } else if (kind == Kind::Rows) {
+          r.send(kind, 2, phase == Phase::Decode ? 1 : 0, flag::kFinal, std::vector<uint8_t>(kModel.row_bytes), 1);
+          expected = phase == Phase::Absent ? Outcome::EpochError : live ? Outcome::Token : Outcome::Silent;
+        } else {
+          r.send(kind, 2, malformed ? 1 : 0, 0);
+          if (malformed) expected = live ? Outcome::SessionError : Outcome::EpochError;
+        }
+        if (expected == Outcome::EpochError) {
+          ok &= observed([&] { return r.s1->link->stats().releases && r.l0->epoch() != epoch; });
+          // The reason stage 1 gives is the table's (Code::kProtocol), not a lost connection's.
+          ok &= r.s1->link->stats().last_failure == "invalid session transition";
+          ok &= open_count(r, 0) == 0;
+        } else {
+          const bool got = r.answer(2, expected == Outcome::Silent ? Ms(80) : Ms(2000), &m);
+          if (expected == Outcome::Silent) ok &= !got;
+          if (expected == Outcome::Token) ok &= got && m.h.kind == Kind::Token;
+          if (expected == Outcome::SessionError) ok &= got && Code(error_code(m)) == Code::kProtocol;
+          const int count = kind == Kind::Open || expected == Outcome::Token ? 2 : 1;
+          ok &= open_count(r, count) == count && sibling_step(r, 1) && r.l0->epoch() == epoch;
+        }
+        expect(ok, "session table: state " + std::to_string(int(phase)) + ", " + kind_name(kind) +
+                       (malformed ? " malformed" : " valid"));
+      }
+    }
+  }
+}
+
+// The OPEN header's reader keeps JSON's nesting to 32 (a value 33 deep stops it). A RESUME OPEN whose scan stops there
+// cannot have "draft" ruled out, so every stage 1 refuses it (ERROR protocol, opening nothing), as it refuses one that
+// is not JSON; a stage without a store answers by ACK 0 only an exact offer read to its end. An unflagged
+// OPEN at the limit is unreadable (ERROR protocol); one at 32 is admitted.
+void test_open_nesting() {
+  g_context = 4096;
+  const auto p = prompt_of(30, 47);
+  // A value n deep: n arrays (or objects) inside each other, the innermost empty.
+  const auto deep = [](int n, bool object) {
+    std::string v = object ? "{}" : "[]";
+    for (int i = 1; i < n; ++i) v = object ? "{\"a\":" + v + "}" : "[" + v + "]";
+    return v;
+  };
+  const std::string reuse_tail = R"("reuse":{"stride":8,"have":[],"tokens":[]}})";
+  struct Try {
+    std::string what, json;
+    bool named;  // refused for naming drafts (else: does not read to its end)
+  };
+  const std::vector<Try> refused = {
+      {"\"draft\" after an array 32 deep", "{\"x\":" + deep(32, false) + ",\"draft\":3," + reuse_tail, true},
+      {"\"draft\" after an array 33 deep", "{\"x\":" + deep(33, false) + ",\"draft\":3," + reuse_tail, false},
+      {"\"draft\" after an object 33 deep", "{\"x\":" + deep(33, true) + ",\"draft\":3," + reuse_tail, false},
+      {"an array 33 deep, no \"draft\"", "{\"prompt_tokens\":30,\"x\":" + deep(33, false) + "," + reuse_tail, false},
+      {"text that is not JSON before the end", "{\"prompt_tokens\":30,\"x\":tru,\"draft\":3}", false},
+      {"an object that does not close", "{\"prompt_tokens\":30", false},
+      {"no JSON object at all (an empty payload)", "", false}};
+  for (const size_t budget : {size_t(0), size_t(1) << 20}) {
+    const std::string stage = budget ? "stage 1 with a store: " : "stage 1 without a store: ";
+    RawStage0 r(budget);
+    uint32_t session = 500;
+    for (const Try& t : refused) {
+      r.open(++session, flag::kResume, 0, t.json);
+      Message m;
+      const bool got = r.answer(session, Ms(2000), &m);
+      const std::string why = got ? error_text(m) : "";
+      const bool reason = budget || why.find(t.named ? "with drafts" : "ruled out") != std::string::npos;
+      expect(got && m.h.kind == Kind::Error && Code(error_code(m)) == Code::kProtocol && reason &&
+                 open_count(r, 0) == 0,
+             "open nesting, " + stage + "a RESUME OPEN with " + t.what + ": ERROR protocol, nothing opened (" +
+                 (got ? kind_name(m.h.kind) : "nothing") + ": " + why + ")");
+      if (got && m.h.kind != Kind::Error) r.send(Kind::Close, session, 0, 0);
+    }
+    // "draft" only inside a value (an object in 30 arrays, its 3 at depth 32) is not the OPEN's: every stage 1 then
+    // refuses the extra field as any offer not exactly {prompt_tokens, reuse}.
+    nlohmann::json j = nlohmann::json::parse(offer(30, {}, p));
+    std::string nested = "{\"draft\":3}";
+    for (int i = 0; i < 30; ++i) nested = "[" + nested + "]";
+    const std::string inner = "{\"x\":" + nested + "," + j.dump().substr(1);
+    r.open(++session, flag::kResume, 0, inner);
+    Message m;
+    bool got = r.answer(session, Ms(2000), &m);
+    expect(got && Code(error_code(m)) == Code::kProtocol && error_text(m).find("not exactly") != std::string::npos,
+           "open nesting, " + stage + "\"draft\" inside a nested value is not the OPEN's, the extra member is (" +
+               (got ? kind_name(m.h.kind) : "nothing") + ")");
+    if (got && m.h.kind == Kind::Ack) r.send(Kind::Close, session, 0, 0);
+    open_count(r, 0);
+    // The ordinary offer is still answered by ACK 0.
+    r.open(++session, flag::kResume, 0, offer(30, {}, p));
+    got = r.answer(session, Ms(2000), &m);
+    expect(got && m.h.kind == Kind::Ack && m.h.step == 0 && open_count(r, 1) == 1,
+           "open nesting, " + stage + "the ordinary offer after them is answered by ACK 0");
+    r.send(Kind::Close, session, 0, 0);
+    open_count(r, 0);
+    // Unflagged: a value 33 deep is unreadable; 32 deep is admitted without drafts (no answer).
+    r.send(Kind::Open, ++session, 0, 0, bytes_of("{\"prompt_tokens\":30,\"x\":" + deep(33, false) + "}"));
+    got = r.answer(session, Ms(2000), &m);
+    expect(got && Code(error_code(m)) == Code::kProtocol && open_count(r, 0) == 0,
+           "open nesting, " + stage + "an unflagged OPEN with a value 33 deep: ERROR protocol, nothing opened");
+    r.send(Kind::Open, ++session, 0, 0, bytes_of("{\"prompt_tokens\":30,\"x\":" + deep(32, true) + "}"));
+    expect(open_count(r, 1) == 1 && !r.answer(session, Ms(200), &m),
+           "open nesting, " + stage + "an unflagged OPEN with a value 32 deep is admitted");
+    r.send(Kind::Close, session, 0, 0);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// check_open(), the one admission check, called directly (no link): each OPEN's verdict against the one its fields
+// call for, in the order admission.hpp gives. No call may allocate: g_check_allocs counts those that did.
+
+int g_check_allocs = 0;
+
+OpenVerdict checked(const Header& h, const std::vector<uint8_t>& p, const OpenLimits& lim) {
+  const uint64_t before = t_allocs;
+  const OpenVerdict v = check_open(h, p, lim);
+  if (t_allocs != before) ++g_check_allocs;
+  return v;
+}
+
+Header open_header(uint32_t flags, uint64_t step) {
+  Header h;
+  h.kind = Kind::Open;
+  h.session = 1;
+  h.flags = flags;
+  h.step = step;
+  return h;
+}
+
+OpenLimits limits(uint64_t context, uint32_t max_draft, uint32_t stride, size_t open = 0) {
+  OpenLimits l;
+  l.context = context;
+  l.max_draft = max_draft;
+  l.vocab = UINT32_MAX;  // the ids' bound has its own cases (tests/advisor_admission_tests.cpp)
+  l.stride = stride;
+  l.open = open;
+  l.max_open = StageServer::kMaxSessions;
+  return l;
+}
+
+std::vector<uint8_t> with_ids(const std::string& json, const std::vector<uint32_t>& ids) {
+  std::vector<uint8_t> p(json.begin(), json.end());
+  const size_t at = p.size();
+  p.resize(at + ids.size() * 4);
+  if (!ids.empty()) std::memcpy(p.data() + at, ids.data(), ids.size() * 4);
+  return p;
+}
+
+std::string code_text(Code c) { return code_name(c); }
+
+// The unflagged header's grammar (strings, numbers, whitespace, nesting, the tail after the object), on a stage
+// whose limits admit every well-formed OPEN: what is not refused is admitted with the fields it names.
+void test_admit_grammar() {
+  const OpenLimits lim = limits(4096, 64, 0);
+  OpenVerdict v;
+  std::vector<uint32_t> ids;
+  const auto read = [&](const std::vector<uint8_t>& p) {
+    v = checked(open_header(0, 0), p, lim);
+    if (v.code == Code::kNone) copy_prompt(p, v, &ids);
+    return v.code == Code::kNone;
+  };
+  const auto with_n = [](const std::string& json, size_t n) {
+    std::vector<uint8_t> p(json.begin(), json.end());
+    for (size_t i = 0; i < n; ++i) p.insert(p.end(), {uint8_t(i), 0, 0, 0});
+    return p;
+  };
+  const auto opened = [&](const std::string& json, size_t n) { return read(with_n(json, n)); };
+  const auto refused = [&](const std::string& json, size_t n) {
+    return !read(with_n(json, n)) && v.code == Code::kProtocol;
+  };
+  const std::vector<uint32_t> prompt{3, 1, 4, 1, 5};
+  expect(read(open_payload(prompt, 0, 4096)) && v.k == 0 && v.prompt == 5 && ids.empty() &&
+             open_payload(prompt, 0, 4096) == bytes_of("{\"prompt_tokens\":5}"),
+         "admit grammar: without drafts the payload is {\"prompt_tokens\":N} and nothing is copied");
+  expect(read(open_payload(prompt, 3, 4096)) && v.k == 3 && ids == prompt && v.context == 4096 && v.prompt == 5,
+         "admit grammar: with drafts the head stage gets K, the driver's context and the prompt's ids");
+  expect(read(open_payload(prompt, 3, uint64_t(1) << 40)) && v.context == 999999999,
+         "admit grammar: a context past 9 digits is sent as 999,999,999");
+  auto short_list = open_payload(prompt, 3, 4096);
+  short_list.pop_back();
+  expect(!read(short_list) && v.code == Code::kProtocol, "admit grammar: a short id list is refused");
+  expect(refused("{\"prompt_tokens\":5,\"draft\":x}", 0), "admit grammar: a draft field that is not a number");
+  expect(refused("{\"prompt_tokens\":5,\"draft\":3x}\n", 5), "admit grammar: a numeric prefix");
+  expect(refused("{\"prompt_tokens\":5x,\"draft\":3}\n", 5), "admit grammar: a prompt count with a suffix");
+  expect(refused("{\"prompt_tokens\":4611686018427387909,\"draft\":3}\n", 5),
+         "admit grammar: a count past 9 digits (and past the bytes received)");
+  expect(refused("{\"draft\":3}\n", 0), "admit grammar: drafts without a prompt count");
+  expect(opened("{\"prompt_tokens\":5,\"draft\":0}", 0) && v.k == 0,
+         "admit grammar: \"draft\":0 is no drafts (an OPEN of a build before drafts)");
+  expect(opened("{ \"prompt_tokens\" : 5 ,\t\"draft\" :3, \"context\"\r\n: 100 }\n", 5) && v.k == 3 &&
+             v.context == 100 && ids.size() == 5 && ids[4] == 4,
+         "admit grammar: whitespace where JSON allows it");
+  expect(refused("{\"prompt_tokens\":5,\"draft\":0,\"draft\":3,\"context\":100}\n", 5) &&
+             refused("{\"prompt_tokens\":5,\"draft\":3,\"draft\":0,\"context\":100}\n", 5) &&
+             refused("{\"prompt_tokens\":5,\"prompt_tokens\":5,\"draft\":3,\"context\":100}\n", 5) &&
+             refused("{\"prompt_tokens\":5,\"draft\":3,\"context\":100,\"context\":100}\n", 5),
+         "admit grammar: a field given twice is refused");
+  expect(opened("{\"prompt_tokens\":5,\"sampling\":{\"draft\":3,\"context\":100}}", 0) && v.k == 0 &&
+             opened("{\"note\":\"\\\"draft\\\":3,\",\"prompt_tokens\":5}", 0) && v.k == 0 &&
+             opened("{\"prompt_tokens\":5,\"sampling\":{\"draft\":0},\"draft\":3,\"context\":100}\n", 5) && v.k == 3,
+         "admit grammar: only the top-level draft field counts (not one nested or inside a string)");
+  expect(opened("{\"dr\\u0061ft\":3,\"prompt_tokens\":5,\"context\":100}\n", 5) && v.k == 3,
+         "admit grammar: an escaped key is the key it spells");
+  expect(refused("{\"prompt_tokens\":5,\"draft\":\"3\",\"context\":100}\n", 5) &&
+             refused("{\"prompt_tokens\":5,\"draft\":3.0,\"context\":100}\n", 5) &&
+             refused("{\"prompt_tokens\":5,\"draft\":-1,\"context\":100}\n", 5) &&
+             refused("{\"prompt_tokens\":5,\"draft\":03,\"context\":100}\n", 5) &&
+             refused("{\"prompt_tokens\":5,\"draft\":3e0,\"context\":100}\n", 5),
+         "admit grammar: a draft field that is not a plain integer is refused, not read as no drafts");
+  expect(opened("", 0) && v.k == 0 && v.prompt == 0, "admit grammar: an empty payload is the plain OPEN");
+  expect(refused("{\"prompt_tokens\":5", 0) && refused("{\"prompt_tokens\":5,}", 0) && refused(" ", 0) &&
+             refused("{\"prompt_tokens\":5,\"x\":[1,}", 0),
+         "admit grammar: a header that is not a JSON object is refused");
+  expect(refused("{\"prompt_tokens\":5,\"draft\":3,\"context\":100} \n", 5) &&
+             refused("{\"prompt_tokens\":5,\"draft\":3,\"context\":100}\r\n", 5),
+         "admit grammar: with drafts the newline follows the object directly");
+  expect(refused("{\"prompt_tokens\":5,\"draft\":3}\n", 5) &&
+             refused("{\"prompt_tokens\":5,\"draft\":3,\"context\":0}\n", 5),
+         "admit grammar: drafts without the driver's context are refused");
+  expect(opened("{}", 0) && opened("{\"prompt_tokens\":5} \r\n\t", 0) && opened("{\"prompt_tokens\":5,\"draft\":0}\n", 0),
+         "admit grammar: without drafts JSON whitespace may follow the object");
+  expect(refused("{}{\"prompt_tokens\":5,\"draft\":3,\"context\":100}\n", 5) &&
+             refused("{\"prompt_tokens\":5}{\"draft\":3}", 0) && refused("{\"prompt_tokens\":5}x", 0) &&
+             refused("{\"prompt_tokens\":5}\n", 5),
+         "admit grammar: without drafts nothing but whitespace follows the object");
+  expect(opened("{\"note\":\"caf\xc3\xa9 \xe2\x82\xac \xf0\x9f\x98\x80 \xf4\x8f\xbf\xbf\",\"n\xc3\xb6te\":[\"\xed\x9f\xbf\"],"
+                "\"e\":\"\\ud83d\\ude00\\u00e9\",\"prompt_tokens\":5,\"draft\":3,\"context\":100}\n",
+                5) &&
+             v.k == 3,
+         "admit grammar: valid non-ASCII strings (2, 3, 4 bytes, U+10FFFF, a key, an escaped surrogate pair)");
+  bool all_refused = true;
+  for (const char* bad : {"\xff", "\x80", "\xc3", "\xc0\xaf", "\xe0\x80\xaf", "\xed\xa0\x80", "\xf4\x90\x80\x80",
+                          "\xf5\x80\x80\x80", "\\ud800", "\\udc00", "\\ud800\\u0041"}) {
+    const std::string x = bad;
+    all_refused = all_refused && refused("{\"note\":\"a" + x + "b\",\"prompt_tokens\":5}", 0) &&
+                  refused("{\"prompt_tokens\":5,\"x\":{\"y\":[\"" + x + "\"]},\"draft\":3,\"context\":100}\n", 5) &&
+                  refused("{\"" + x + "\":1,\"prompt_tokens\":5}", 0);
+  }
+  expect(all_refused, "admit grammar: a string that is not valid UTF-8 or escapes a lone surrogate is refused");
+  // Nesting: a value 32 deep below the object is read, 33 deep is not.
+  const auto deep = [](int n) {
+    std::string x = "[]";
+    for (int i = 1; i < n; ++i) x = "[" + x + "]";
+    return x;
+  };
+  expect(opened("{\"prompt_tokens\":5,\"x\":" + deep(32) + "}", 0) && refused("{\"prompt_tokens\":5,\"x\":" + deep(33) + "}", 0) &&
+             opened("{\"prompt_tokens\":5,\"x\":" + deep(32) + ",\"draft\":3,\"context\":100}\n", 5) &&
+             refused("{\"prompt_tokens\":5,\"x\":" + deep(33) + ",\"draft\":3,\"context\":100}\n", 5),
+         "admit grammar: nesting 32 below the object is read, 33 is refused, with and without drafts");
+  expect(g_check_allocs == 0, "admit grammar: check_open allocated in " + std::to_string(g_check_allocs) + " calls");
+}
+
+// Unflagged OPENs at and around every limit: K (0 .. 65 against a stage loaded for 0, 3 or 64, with or without a
+// store), N (0, 1 and the smaller context -1, at, +1, with stage 1 or the driver the smaller), the ids received
+// (one fewer, exact, one more), the step (0, 1) and the session cap (one below, at).
+void test_admit_unflagged_grid() {
+  int cases = 0, wrong = 0;
+  std::string first_wrong;
+  const std::vector<std::pair<uint64_t, uint64_t>> contexts = {{64, 40}, {40, 64}, {48, 48}};  // stage 1, driver
+  for (uint32_t store : {0u, 8u}) {
+    for (uint32_t cap : {0u, 3u, 64u}) {  // 64: the wire's largest K, admitted where the stage drafts that many
+      if (store && cap) continue;  // a stage with a store loads no draft layer (the server refuses one)
+      for (const auto& [S, C] : contexts) {
+        const uint64_t ctx = std::min(S, C);
+        for (uint32_t K : {0u, 1u, 2u, 3u, 4u, 64u, 65u}) {
+          for (uint64_t N : {uint64_t(0), uint64_t(1), ctx - 1, ctx, ctx + 1, S + 1}) {
+            for (int delta : {-1, 0, 1}) {
+              if ((K == 0 && delta != 0) || int64_t(N) + delta < 0) continue;
+              std::vector<uint32_t> ids(size_t(int64_t(N) + delta));
+              for (size_t i = 0; i < ids.size(); ++i) ids[i] = uint32_t(i * 2654435761u);
+              const std::string json = K == 0 ? "{\"prompt_tokens\":" + std::to_string(N) + "}"
+                                              : "{\"prompt_tokens\":" + std::to_string(N) + ",\"draft\":" +
+                                                    std::to_string(K) + ",\"context\":" + std::to_string(C) + "}\n";
+              const std::vector<uint8_t> p = K == 0 ? bytes_of(json) : with_ids(json, ids);
+              for (uint64_t step : {uint64_t(0), uint64_t(1)}) {
+                for (size_t open : {size_t(3), size_t(4)}) {
+                  Code want = Code::kNone;
+                  if (K > 64 || (K > 0 && delta != 0)) want = Code::kProtocol;
+                  else if (step != 0) want = Code::kProtocol;
+                  else if (N == 0) want = Code::kProtocol;
+                  else if (N > (K > 0 ? ctx : S)) want = Code::kContextLimit;
+                  else if (K > cap) want = Code::kUnsupported;
+                  else if (open >= StageServer::kMaxSessions) want = Code::kOom;
+                  const OpenVerdict v = checked(open_header(0, step), p, limits(S, cap, store, open));
+                  bool ok = v.code == want;
+                  if (ok && want == Code::kNone) {
+                    std::vector<uint32_t> got;
+                    copy_prompt(p, v, &got);
+                    ok = !v.resume && v.k == K && v.prompt == N && v.context == (K > 0 ? C : 0) &&
+                         got == (K > 0 ? ids : std::vector<uint32_t>{});
+                  }
+                  ok = ok && (want != Code::kUnsupported || !store ||
+                              std::string(v.why).find("context reuse") != std::string::npos);
+                  ++cases;
+                  if (!ok && wrong++ == 0) {
+                    first_wrong = "store " + std::to_string(store) + " cap " + std::to_string(cap) + " S " +
+                                  std::to_string(S) + " C " + std::to_string(C) + " K " + std::to_string(K) +
+                                  " N " + std::to_string(N) + " ids " + std::to_string(ids.size()) + " step " +
+                                  std::to_string(step) + " open " + std::to_string(open) + ": want " +
+                                  code_text(want) + ", got " + code_text(v.code) + " (" + v.why + ")";
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  expect(wrong == 0 && cases == 5184, "admit grid, unflagged: " + std::to_string(cases) + " OPENs, " +
+                                          std::to_string(wrong) + " wrong" +
+                                          (wrong ? " (first: " + first_wrong + ")" : std::string()));
+  expect(g_check_allocs == 0, "admit grid, unflagged: check_open allocated in " + std::to_string(g_check_allocs) +
+                                  " calls");
+}
+
+// The reuse offer as text, its members in the order given (so a test can repeat, reorder or add one).
+std::string list_text(const std::vector<uint64_t>& v) {
+  std::string t = "[";
+  for (size_t i = 0; i < v.size(); ++i) t += (i ? "," : "") + std::to_string(v[i]);
+  return t + "]";
+}
+
+// RESUME OPENs at and around every limit, on a stage with a store (stride 8) and without one: N (0, 1, 24, the
+// context 64 -1, at, +1), the stride (0, 8, 16), the ids (one fewer, exact, one more; the largest 32-bit id, one
+// past it), the points (none, on and off the grid, out of order, repeated, at N, more than N / stride, past 32
+// bits), the step (the largest point, 8 past it) and the session cap.
+void test_admit_resume_grid() {
+  int cases = 0, wrong = 0;
+  std::string first_wrong;
+  const uint64_t S = 64, past32 = uint64_t(1) << 32;
+  const std::vector<std::vector<uint64_t>> haves = {
+      {}, {8}, {16, 8}, {8, 16}, {8, 8}, {24}, {7}, {0}, {56, 48, 40, 32, 24, 16, 8}, {past32 + 8}};
+  for (uint32_t store : {0u, 8u}) {
+    for (uint64_t N : {uint64_t(0), uint64_t(1), uint64_t(24), S - 1, S, S + 1}) {
+      for (uint64_t stride : {uint64_t(0), uint64_t(8), uint64_t(16)}) {
+        for (int delta : {-1, 0, 1}) {
+          if (int64_t(N) + delta < 0) continue;
+          for (int idv : {0, 1, 2}) {  // ids as made, the last one 2^32 - 1, the last one 2^32
+            if (idv && (N == 0 || delta != 0)) continue;
+            std::vector<uint64_t> tokens(size_t(int64_t(N) + delta));
+            for (size_t i = 0; i < tokens.size(); ++i) tokens[i] = (i * 7919) % 50;
+            if (idv == 1) tokens.back() = past32 - 1;
+            if (idv == 2) tokens.back() = past32;
+            for (const auto& have : haves) {
+              const std::string json = "{\"prompt_tokens\":" + std::to_string(N) + ",\"reuse\":{\"stride\":" +
+                                       std::to_string(stride) + ",\"have\":" + list_text(have) +
+                                       ",\"tokens\":" + list_text(tokens) + "}}";
+              const std::vector<uint8_t> p = bytes_of(json);
+              const uint64_t largest = have.empty() ? 0 : have[0];
+              for (uint64_t step : {largest, largest + 8}) {
+                for (size_t open : {size_t(3), size_t(4)}) {
+                  bool points_ok = true;
+                  for (size_t i = 0; i < have.size(); ++i) {
+                    const uint64_t at = have[i];
+                    points_ok = points_ok && at != 0 && stride != 0 && at % stride == 0 && at < N &&
+                                (i == 0 || at < have[i - 1]);
+                  }
+                  bool over32 = idv == 2;
+                  for (uint64_t at : have) over32 = over32 || at >= past32;
+                  Code want = Code::kNone;
+                  if (over32) want = Code::kProtocol;
+                  else if (N == 0) want = Code::kProtocol;
+                  else if (stride == 0 || (store && stride != store)) want = Code::kProtocol;
+                  else if (tokens.size() != N) want = Code::kProtocol;
+                  else if (have.size() > N / stride) want = Code::kProtocol;
+                  else if (!points_ok) want = Code::kProtocol;
+                  else if (step != largest) want = Code::kProtocol;
+                  else if (N > S) want = Code::kContextLimit;
+                  else if (open >= StageServer::kMaxSessions) want = Code::kOom;
+                  const OpenVerdict v = checked(open_header(flag::kResume, step), p, limits(S, 0, store, open));
+                  bool ok = v.code == want;
+                  if (ok && want == Code::kNone) {
+                    std::vector<uint32_t> got_tokens, got_have;
+                    copy_offer(p, v, &got_tokens, &got_have);
+                    ok = v.resume && v.k == 0 && v.prompt == N && v.stride == stride &&
+                         std::vector<uint64_t>(got_tokens.begin(), got_tokens.end()) == tokens &&
+                         std::vector<uint64_t>(got_have.begin(), got_have.end()) == have;
+                  }
+                  ++cases;
+                  if (!ok && wrong++ == 0) {
+                    first_wrong = "store " + std::to_string(store) + " " + json.substr(0, 120) + " step " +
+                                  std::to_string(step) + " open " + std::to_string(open) + ": want " +
+                                  code_text(want) + ", got " + code_text(v.code) + " (" + v.why + ")";
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  expect(wrong == 0 && cases > 3000, "admit grid, RESUME: " + std::to_string(cases) + " OPENs, " +
+                                          std::to_string(wrong) + " wrong" +
+                                          (wrong ? " (first: " + first_wrong + ")" : std::string()));
+  expect(g_check_allocs == 0, "admit grid, RESUME: check_open allocated in " + std::to_string(g_check_allocs) +
+                                  " calls");
+}
+
+// The RESUME offer's form: drafts named, nesting, each member given twice, another member, member order, whitespace,
+// number forms; on a stage with a store and on one without.
+void test_admit_resume_forms() {
+  const std::string ids = list_text({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24});
+  const std::string reuse = "{\"stride\":8,\"have\":[16,8],\"tokens\":" + ids + "}";
+  const std::string good = "{\"prompt_tokens\":24,\"reuse\":" + reuse + "}";
+  const auto deep = [](int n) {
+    std::string x = "{}";
+    for (int i = 1; i < n; ++i) x = "{\"a\":" + x + "}";
+    return x;
+  };
+  struct Form {
+    const char* what;
+    std::string json;
+    bool admitted;
+    const char* reason;  // in a refusal's text
+  };
+  const std::vector<Form> forms = {
+      {"the offer", good, true, ""},
+      {"\"reuse\" first, \"tokens\" before \"have\"",
+       "{\"reuse\":{\"tokens\":" + ids + ",\"stride\":8,\"have\":[16,8]},\"prompt_tokens\":24}", true, ""},
+      {"whitespace everywhere JSON allows it",
+       " {\n\"prompt_tokens\" :24 ,\t\"reuse\":{ \"stride\": 8 ,\"have\" :[ 16 , 8 ] ,\"tokens\":" + ids + " } }\r\n", true,
+       ""},
+      {"an escaped member name", "{\"prompt_tok\\u0065ns\":24,\"reuse\":" + reuse + "}", true, ""},
+      {"\"draft\" named", "{\"prompt_tokens\":24,\"draft\":3,\"reuse\":" + reuse + "}", false, "with drafts"},
+      {"\"draft\" after a value 32 deep", "{\"x\":" + deep(32) + ",\"draft\":3,\"prompt_tokens\":24,\"reuse\":" + reuse + "}",
+       false, "with drafts"},
+      {"\"draft\" after a value 33 deep", "{\"x\":" + deep(33) + ",\"draft\":3,\"prompt_tokens\":24,\"reuse\":" + reuse + "}",
+       false, "ruled out"},
+      {"a value 33 deep, no \"draft\"", "{\"x\":" + deep(33) + ",\"prompt_tokens\":24,\"reuse\":" + reuse + "}", false,
+       "ruled out"},
+      {"a value 32 deep, no \"draft\" (not the offer)", "{\"x\":" + deep(32) + ",\"prompt_tokens\":24,\"reuse\":" + reuse + "}",
+       false, "not exactly"},
+      {"\"prompt_tokens\" twice (5, then 24)", "{\"prompt_tokens\":5,\"prompt_tokens\":24,\"reuse\":" + reuse + "}", false,
+       "not exactly"},
+      {"\"reuse\" twice", "{\"prompt_tokens\":24,\"reuse\":{\"stride\":8,\"have\":[],\"tokens\":[1]},\"reuse\":" + reuse + "}",
+       false, "not exactly"},
+      {"\"stride\" twice (16, then 8)",
+       "{\"prompt_tokens\":24,\"reuse\":{\"stride\":16,\"stride\":8,\"have\":[16,8],\"tokens\":" + ids + "}}", false,
+       "not exactly"},
+      {"\"have\" twice", "{\"prompt_tokens\":24,\"reuse\":{\"stride\":8,\"have\":[8],\"have\":[16,8],\"tokens\":" + ids + "}}",
+       false, "not exactly"},
+      {"\"tokens\" twice ([1], then 24 ids)",
+       "{\"prompt_tokens\":24,\"reuse\":{\"stride\":8,\"have\":[16,8],\"tokens\":[1],\"tokens\":" + ids + "}}", false,
+       "not exactly"},
+      {"another top-level member", "{\"prompt_tokens\":24,\"model\":\"x\",\"reuse\":" + reuse + "}", false, "not exactly"},
+      {"another reuse member", "{\"prompt_tokens\":24,\"reuse\":{\"chunk\":4,\"stride\":8,\"have\":[16,8],\"tokens\":" + ids + "}}",
+       false, "not exactly"},
+      {"no \"reuse\"", "{\"prompt_tokens\":24}", false, "not exactly"},
+      {"an empty object", "{}", false, "not exactly"},
+      {"an empty payload", "", false, "ruled out"},
+      {"text after the object", good + "x", false, "not exactly"},
+      {"a second object after it", good + "{}", false, "not exactly"},
+      {"prompt_tokens 24.0", "{\"prompt_tokens\":24.0,\"reuse\":" + reuse + "}", false, "not exactly"},
+      {"prompt_tokens 2.4e1", "{\"prompt_tokens\":2.4e1,\"reuse\":" + reuse + "}", false, "not exactly"},
+      {"prompt_tokens -24", "{\"prompt_tokens\":-24,\"reuse\":" + reuse + "}", false, "not exactly"},
+      {"prompt_tokens 024", "{\"prompt_tokens\":024,\"reuse\":" + reuse + "}", false, "ruled out"},  // not JSON
+      {"prompt_tokens \"24\"", "{\"prompt_tokens\":\"24\",\"reuse\":" + reuse + "}", false, "not exactly"},
+      {"tokens an object", "{\"prompt_tokens\":24,\"reuse\":{\"stride\":8,\"have\":[16,8],\"tokens\":{}}}", false,
+       "not exactly"},
+      {"an id of 20 digits",
+       "{\"prompt_tokens\":1,\"reuse\":{\"stride\":8,\"have\":[],\"tokens\":[12345678901234567890]}}", false,
+       "not exactly"},
+  };
+  for (uint32_t store : {0u, 8u}) {
+    int wrong = 0;
+    std::string first;
+    for (const Form& f : forms) {
+      const OpenVerdict v = checked(open_header(flag::kResume, 16), bytes_of(f.json), limits(64, 0, store));
+      const bool ok = f.admitted ? v.code == Code::kNone && v.resume && v.prompt == 24
+                                 : v.code == Code::kProtocol && std::string(v.why).find(f.reason) != std::string::npos;
+      if (!ok && wrong++ == 0) first = std::string(f.what) + ": " + code_text(v.code) + " (" + v.why + ")";
+    }
+    expect(wrong == 0, std::string("admit forms, RESUME on a stage ") + (store ? "with" : "without") + " a store: " +
+                           std::to_string(forms.size()) + " forms, " + std::to_string(wrong) + " wrong" +
+                           (wrong ? " (first: " + first + ")" : std::string()));
+  }
+  expect(g_check_allocs == 0, "admit forms: check_open allocated in " + std::to_string(g_check_allocs) + " calls");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Admission over the link, as stage 0 sends each OPEN: these need nothing but the wire, so they hold for any stage
+// server, whatever its admission is made of.
+
+// An OPEN's outcome on stage 1: its ERROR's code, an ACK ("ack <step>"), or, unflagged and not answered within
+// 300 ms, "open" when stage 1 then holds `opens` conversations.
+std::string open_outcome(RawStage0& r, uint32_t session, int opens) {
+  Message m;
+  if (r.answer(session, Ms(300), &m)) {
+    if (m.h.kind == Kind::Error) return std::string("error ") + code_text(Code(error_code(m)));
+    if (m.h.kind == Kind::Ack) return "ack " + std::to_string(m.h.step);
+    return kind_name(m.h.kind);
+  }
+  return open_count(r, opens) == opens ? "open" : "nothing";
+}
+
+// K above the drafts stage 1 was loaded for, or any K on a stage without a draft model, is refused before
+// anything opens; up to it, admitted.
+void test_admit_draft_cap() {
+  g_context = 4096;
+  const auto p = prompt_of(30, 71);
+  g_draft_cap = 3;
+  {
+    RawStage0 r(0, never(p));
+    uint32_t session = 600;
+    for (uint32_t k : {1u, 2u, 3u, 4u, 63u}) {
+      r.send(Kind::Open, ++session, 0, 0, open_payload(p, k, 4096));
+      const std::string got = open_outcome(r, session, k <= 3 ? 1 : 0);
+      const std::string want = k <= 3 ? "open" : "error unsupported";
+      expect(got == want && open_count(r, k <= 3 ? 1 : 0) == (k <= 3 ? 1 : 0),
+             "admit draft cap: K = " + std::to_string(k) + " on a stage loaded for 3: " + want + " (got " + got + ")");
+      if (got == "open") r.send(Kind::Close, session, 0, 0);
+      open_count(r, 0);
+    }
+  }
+  g_draft_cap = -1;
+  {
+    RawStage0 r(0);  // no draft model
+    r.send(Kind::Open, 700, 0, 0, open_payload(p, 1, 4096));
+    const std::string got = open_outcome(r, 700, 0);
+    expect(got == "error unsupported" && open_count(r, 0) == 0,
+           "admit draft cap: K = 1 on a stage without a draft model: ERROR unsupported, nothing opened (got " + got + ")");
+    r.send(Kind::Open, 701, 0, 0, open_payload(p, 0, 4096));
+    expect(open_outcome(r, 701, 1) == "open", "admit draft cap: K = 0 there is admitted");
+  }
+  g_context = 1 << 20;
+}
+
+// A prompt of 0 tokens, or longer than the smaller context (stage 1's or, with drafts, the driver's), is
+// refused before its ids are copied; exactly the smaller context is admitted.
+void test_admit_prompt_bounds() {
+  g_context = 64;
+  const auto big = prompt_of(65, 72);
+  const auto ids = [&](size_t n) { return std::vector<uint32_t>(big.begin(), big.begin() + long(n)); };
+  RawStage0 r(0, never(big));
+  struct Try {
+    const char* what;
+    std::vector<uint8_t> payload;
+    std::string want;
+  };
+  const std::vector<Try> tries = {
+      {"K = 3, a prompt of 0", open_payload({}, 3, 4096), "error protocol_error"},
+      {"K = 3, 64 ids, stage 1's context of 64 the smaller", open_payload(ids(64), 3, 4096), "open"},
+      {"K = 3, 65 ids, one past stage 1's 64", open_payload(ids(65), 3, 4096), "error context_limit"},
+      {"K = 3, 40 ids, the driver's context of 40 the smaller", open_payload(ids(40), 3, 40), "open"},
+      {"K = 3, 41 ids, one past the driver's 40", open_payload(ids(41), 3, 40), "error context_limit"},
+      {"no drafts, prompt_tokens 64", open_payload(ids(64), 0, 4096), "open"},
+      {"no drafts, prompt_tokens 65", open_payload(ids(65), 0, 4096), "error context_limit"},
+      {"no drafts, prompt_tokens 0", bytes_of("{\"prompt_tokens\":0}"), "error protocol_error"},
+      {"the plain OPEN's empty payload", {}, "open"},
+  };
+  uint32_t session = 620;
+  for (const Try& t : tries) {
+    r.send(Kind::Open, ++session, 0, 0, t.payload);
+    const int opens = t.want == "open" ? 1 : 0;
+    const std::string got = open_outcome(r, session, opens);
+    expect(got == t.want && open_count(r, opens) == opens,
+           std::string("admit prompt bounds: ") + t.what + ": " + t.want + " (got " + got + ")");
+    if (got == "open") r.send(Kind::Close, session, 0, 0);
+    open_count(r, 0);
+  }
+  g_context = 1 << 20;
+}
+
+// A RESUME offer that gives a member twice is refused (a parser keeping the last of each would read a
+// valid offer), on a stage with a store and on one without; the plain offer is then still admitted.
+void test_admit_offer_repeats() {
+  g_context = 4096;
+  const auto p = prompt_of(30, 73);
+  const std::string ids = nlohmann::json(p).dump();
+  const std::string reuse = "{\"stride\":8,\"have\":[],\"tokens\":" + ids + "}";
+  const std::vector<std::pair<const char*, std::string>> repeats = {
+      {"prompt_tokens twice (5, then 30)", "{\"prompt_tokens\":5,\"prompt_tokens\":30,\"reuse\":" + reuse + "}"},
+      {"reuse twice", "{\"prompt_tokens\":30,\"reuse\":{\"stride\":8,\"have\":[],\"tokens\":[1]},\"reuse\":" + reuse + "}"},
+      {"stride twice (16, then 8)", "{\"prompt_tokens\":30,\"reuse\":{\"stride\":16,\"stride\":8,\"have\":[],\"tokens\":" + ids + "}}"},
+      {"have twice ([8], then [])", "{\"prompt_tokens\":30,\"reuse\":{\"stride\":8,\"have\":[8],\"have\":[],\"tokens\":" + ids + "}}"},
+      {"tokens twice ([1], then 30 ids)", "{\"prompt_tokens\":30,\"reuse\":{\"stride\":8,\"have\":[],\"tokens\":[1],\"tokens\":" + ids + "}}"},
+  };
+  for (const size_t budget : {size_t(0), size_t(1) << 20}) {
+    const std::string stage = budget ? "with a store" : "without a store";
+    RawStage0 r(budget);
+    uint32_t session = 640;
+    for (const auto& [what, json] : repeats) {
+      r.open(++session, flag::kResume, 0, json);
+      const std::string got = open_outcome(r, session, 0);
+      expect(got == "error protocol_error" && open_count(r, 0) == 0,
+             "admit offer repeats, " + stage + ": " + what + ": ERROR protocol, nothing opened (got " + got + ")");
+      if (got.rfind("ack", 0) == 0) r.send(Kind::Close, session, 0, 0);
+      open_count(r, 0);
+    }
+    r.open(++session, flag::kResume, 0, offer(30, {}, p));
+    expect(open_outcome(r, session, 1) == "ack 0", "admit offer repeats, " + stage + ": the offer is answered by ACK 0");
+  }
+}
+
+// An OPEN without RESUME starts a conversation at 0; one at another step is refused before it opens (the
+// link would hold its first ROWS to that step, the stage to 0).
+void test_admit_fresh_step() {
+  g_context = 4096;
+  const auto p = prompt_of(30, 76);
+  RawStage0 r(0, never(p));
+  uint32_t session = 660;
+  for (const auto& [step, payload] : std::vector<std::pair<uint64_t, std::vector<uint8_t>>>{
+           {1, open_payload(p, 0, 4096)}, {5, open_payload(p, 0, 4096)}, {4, open_payload(p, 3, 4096)}, {7, {}}}) {
+    r.send(Kind::Open, ++session, step, 0, payload);
+    const std::string got = open_outcome(r, session, 0);
+    expect(got == "error protocol_error" && open_count(r, 0) == 0,
+           "admit fresh step: an OPEN without RESUME at step " + std::to_string(step) +
+               ": ERROR protocol, nothing opened (got " + got + ")");
+    if (got == "open") r.send(Kind::Close, session, 0, 0);
+    open_count(r, 0);
+  }
+  r.send(Kind::Open, ++session, 0, 0, open_payload(p, 0, 4096));
+  r.st0.open(session);
+  r.rows(session, p, 0, kReuseChunk, true);
+  Message m;
+  expect(r.answer(session, Ms(2000), &m) && m.h.kind == Kind::Ack,
+         "admit fresh step: at step 0 it is admitted and its first chunk runs");
+}
+
+// A run of rows the head cannot answer is refused before it runs: a drafted batch in a conversation without drafts,
+// a prompt chunk past the prompt OPEN gave. The stage's rows-run count does not move.
+void test_admit_rows_checked() {
+  g_context = 4096;
+  const auto p = prompt_of(30, 77);
+  RawStage0 r(0, never(p));
+  const auto send_rows = [&](uint32_t session, const std::vector<uint32_t>& tokens, uint32_t flags) {
+    r.st0.open(session);
+    r.st0.run_tokens(session, tokens.data(), uint32_t(tokens.size()));
+    std::vector<uint8_t> out(tokens.size() * kModel.row_bytes);
+    r.st0.read_rows(out.data());
+    r.send(Kind::Rows, session, 0, flags, std::move(out), uint32_t(tokens.size()));
+  };
+  r.send(Kind::Open, 680, 0, 0, open_payload(p, 0, 4096));
+  open_count(r, 1);
+  uint64_t before = r.s1->model.rows_run();
+  send_rows(680, {p[0]}, flag::kFinal | flag::kDraft);
+  Message m;
+  bool got = r.answer(680, Ms(2000), &m);
+  expect(got && Code(error_code(m)) == Code::kProtocol && r.s1->model.rows_run() == before && open_count(r, 0) == 0,
+         "admit rows: a drafted batch in a conversation without drafts: ERROR protocol before it runs (rows run " +
+             std::to_string(r.s1->model.rows_run() - before) + ")");
+  const std::vector<uint32_t> three(p.begin(), p.begin() + 3);
+  r.send(Kind::Open, 681, 0, 0, open_payload(three, 3, 4096));
+  open_count(r, 1);
+  before = r.s1->model.rows_run();
+  send_rows(681, std::vector<uint32_t>(p.begin(), p.begin() + 4), 0);
+  got = r.answer(681, Ms(2000), &m);
+  expect(got && Code(error_code(m)) == Code::kProtocol && r.s1->model.rows_run() == before && open_count(r, 0) == 0,
+         "admit rows: a chunk of 4 past a prompt of 3 (K = 3): ERROR protocol before it runs (rows run " +
+             std::to_string(r.s1->model.rows_run() - before) + ")");
+}
+
+// Which refusal wins, over the link: an OPEN wrong in two ways gets the code of the earlier pass.
+void test_admit_order() {
+  g_context = 64;
+  g_draft_cap = 2;
+  const auto long_p = prompt_of(65, 80), p = prompt_of(30, 81);
+  const auto code_of = [](RawStage0& r, uint32_t session, uint64_t step, uint32_t flags, std::vector<uint8_t> payload) {
+    r.send(Kind::Open, session, step, flags, std::move(payload));
+    Message m;
+    return r.answer(session, Ms(2000), &m) ? Code(error_code(m)) : Code::kNone;
+  };
+  {
+    RawStage0 r(1 << 20);
+    const uint32_t e = r.l0->epoch();
+    const Code stride = code_of(r, 1, 0, flag::kResume, bytes_of(offer(65, {}, long_p, 16)));
+    const Code point = code_of(r, 2, 6, flag::kResume, bytes_of(offer(65, {6}, long_p)));
+    const Code step = code_of(r, 3, 16, flag::kResume, bytes_of(offer(65, {8}, long_p)));
+    const Code only = code_of(r, 4, 8, flag::kResume, bytes_of(offer(65, {8}, long_p)));
+    expect(stride == Code::kProtocol && point == Code::kProtocol && step == Code::kProtocol && only == Code::kContextLimit &&
+               r.s1->model.open_count() == 0 && r.l0->epoch() == e,
+           "admit order: 65 tokens against a context of 64 with a wrong stride, point or step: ERROR protocol (" +
+               code_text(stride) + ", " + code_text(point) + ", " + code_text(step) + "); alone: " + code_text(only));
+  }
+  RawStage0 r(0, never(p));
+  const Code both = code_of(r, 1, 0, 0, open_payload(long_p, 3, 4096));
+  expect(both == Code::kContextLimit && r.s1->model.open_count() == 0,
+         "admit order: 65 tokens against 64 and 3 drafts on a stage loaded for 2: ERROR context_limit (" + code_text(both) + ")");
+  std::vector<uint32_t> outside = p;
+  outside[29] = kModel.vocab;
+  const Code id = code_of(r, 2, 0, 0, open_payload(outside, 2, 4096));
+  expect(id == Code::kProtocol && r.s1->model.open_count() == 0,
+         "admit order: a drafted prompt whose last id is the vocabulary's size: ERROR protocol (" + code_text(id) + ")");
+  for (uint32_t s = 10; s < 10 + StageServer::kMaxSessions; ++s) r.send(Kind::Open, s, 0, 0, open_payload(p, 0, 4096));
+  const int full = open_count(r, int(StageServer::kMaxSessions));
+  const Code cap = code_of(r, 20, 0, 0, open_payload(p, 3, 4096)), room = code_of(r, 21, 0, 0, open_payload(p, 2, 4096));
+  expect(full == int(StageServer::kMaxSessions) && cap == Code::kUnsupported && room == Code::kOom,
+         "admit order: 3 drafts on a stage loaded for 2 with every place taken: ERROR unsupported (" + code_text(cap) +
+             "); 2 drafts: " + code_text(room));
+  g_draft_cap = -1;
+  g_context = 1 << 20;
+}
+
+// ROWS and terminals against the conversation's state: each refused one is ERROR protocol with nothing run or rewound,
+// and the connection stays.
+void test_admit_rows_state() {
+  g_context = 4096;
+  const auto p = prompt_of(4, 82);
+  RawStage0 r(0, never(p));
+  const uint32_t e = r.l0->epoch();
+  struct Try {
+    const char* what;
+    uint32_t k;         // drafts a step
+    bool prompt_first;  // the prompt runs before it
+    Kind kind;
+    uint64_t step;
+    uint32_t rows, flags;
+  };
+  const Try tries[] = {
+      {"FINAL before the prompt's end", 0, false, Kind::Rows, 0, 2, flag::kFinal},
+      {"the prompt's last chunk without FINAL", 0, false, Kind::Rows, 0, 4, 0},
+      {"a chunk past the prompt", 0, false, Kind::Rows, 0, 5, flag::kFinal},
+      {"two rows in a decode step without drafts", 0, true, Kind::Rows, 4, 2, flag::kFinal},
+      {"a decode step without FINAL", 0, true, Kind::Rows, 4, 1, 0},
+      {"a drafted batch one row short of the offer", 3, true, Kind::Rows, 4, 3, flag::kFinal | flag::kDraft},
+      {"a decode step without DRAFT in a conversation with drafts", 3, true, Kind::Rows, 4, 1, flag::kFinal},
+      {"a CLOSE at step 1", 0, true, Kind::Close, 1, 0, 0},
+      {"a CANCEL with FINAL", 0, true, Kind::Cancel, 0, 0, flag::kFinal},
+  };
+  uint32_t session = 700;
+  Message m;
+  for (const Try& t : tries) {
+    r.send(Kind::Open, ++session, 0, 0, open_payload(p, t.k, 4096));
+    bool ready = true;
+    if (t.prompt_first) {
+      r.st0.open(session);
+      r.rows(session, p, 0, 4, true);
+      ready = r.answer(session, Ms(2000), &m) && m.h.kind == Kind::Token;
+      r.st0.close(session);
+    }
+    open_count(r, 1);
+    const uint64_t run = r.s1->model.rows_run();
+    r.send(t.kind, session, t.step, t.flags, std::vector<uint8_t>(size_t(t.rows) * kModel.row_bytes), t.rows);
+    const bool got = r.answer(session, Ms(2000), &m);
+    expect(ready && got && Code(error_code(m)) == Code::kProtocol && r.s1->model.rows_run() == run &&
+               open_count(r, 0) == 0 && r.l0->epoch() == e,
+           std::string("admit rows state: ") + t.what + ": ERROR protocol, nothing run");
+  }
+  // Every draft of the batch at 4 is wrong, so the committed position is 5: the link lets the next batch start
+  // anywhere in [5, 8], stage 1 at 5 alone.
+  for (const auto& [at, rewind_oom] : {std::pair{6u, false}, std::pair{5u, false}, std::pair{5u, true}}) {
+    r.send(Kind::Open, ++session, 0, 0, open_payload(p, 3, 4096));
+    r.st0.open(session);
+    r.rows(session, p, 0, 4, true);
+    std::vector<Pick> picks;
+    bool ready = r.answer(session, Ms(2000), &m) && decode_picks(m.payload, m.h.rows, &picks) && picks.size() == 4;
+    std::vector<uint32_t> batch;
+    for (const Pick& pick : picks) batch.push_back(pick.token);
+    const auto send_batch = [&](uint64_t step) {
+      r.st0.run_tokens(session, batch.data(), uint32_t(batch.size()));
+      std::vector<uint8_t> rows(batch.size() * kModel.row_bytes);
+      r.st0.read_rows(rows.data());
+      r.send(Kind::Rows, session, step, flag::kFinal | flag::kDraft, std::move(rows), uint32_t(batch.size()));
+    };
+    if (ready) send_batch(4);
+    ready = ready && r.answer(session, Ms(2000), &m) && m.h.kind == Kind::Token && m.h.rows == 7;
+    if (!ready) {
+      expect(false, "admit rows state: a drafted batch at 4 is answered by its 4 picks and 3 drafts");
+      return;
+    }
+    const uint64_t run = r.s1->model.rows_run();
+    const int rewinds = r.s1->model.rewinds();
+    r.st0.rewind(session, 5);
+    r.s1->model.fail_rewind = rewind_oom;
+    send_batch(at);
+    const bool got = r.answer(session, Ms(2000), &m);
+    if (rewind_oom) {
+      expect(got && Code(error_code(m)) == Code::kOom && open_count(r, 0) == 0 &&
+                 r.s1->model.rows_run() == run && r.s1->model.rewinds() == rewinds && r.l0->epoch() == e,
+             "admit rows state: rewind allocation failure returns ERROR oom, releases the session and runs no rows");
+    } else {
+      const bool ok = at == 5 ? m.h.kind == Kind::Token && r.s1->model.rewinds() == rewinds + 1
+                              : Code(error_code(m)) == Code::kProtocol && r.s1->model.rewinds() == rewinds &&
+                                    r.s1->model.rows_run() == run;
+      expect(got && ok && r.l0->epoch() == e,
+             "admit rows state: after a batch that kept no draft, the next at " + std::to_string(at) +
+                 (at == 5 ? " runs" : ": ERROR protocol, no rewind and no run"));
+    }
+    r.send(Kind::Close, session, 0, 0);
+    r.st0.close(session);
+    open_count(r, 0);
+  }
+  g_context = 1 << 20;
+}
+
+// A stage that drafts K a step runs K + 1 rows: the server refuses one whose chunk is smaller.
+void test_admit_startup() {
+  const OwnKey k0 = key(), k1 = key();
+  const auto starts = [&](int cap) {
+    g_draft_cap = cap;
+    try {
+      Stage1 s1(k1, k0, 0, 4, false, {}, 0, 0, never(prompt_of(4, 83)));
+      return true;
+    } catch (const std::invalid_argument&) {
+      return false;
+    }
+  };
+  const bool three = starts(3), four = starts(4);
+  g_draft_cap = -1;
+  expect(three && !four, "admit startup: chunks of 4 rows serve 3 drafts a step, not 4");
+}
+
+// Arm the allocator on the server thread after the model runs. rows_done advances just before send(),
+// so a fault with that counter advanced exercises the actual link enqueue for the reply.
+void test_rows_reply_oom() {
+  std::atomic<int> nth{0};
+  RawStage0 r(0, {}, [&](const StageServer&) {
+    g_fail_thread = std::this_thread::get_id();
+    g_fail_nth = nth.load();
+  });
+  const auto epoch = r.l0->epoch();
+  for (Kind reply : {Kind::Ack, Kind::Token}) {
+    const auto prompt = prompt_of(reply == Kind::Ack ? 2 : 1, 84);
+    int enqueue_faults = 0;
+    bool ok = true, delivered = false;
+    for (int n = 1; n <= 32 && !delivered; ++n) {
+      const uint32_t id = (reply == Kind::Ack ? 500 : 600) + n;
+      r.open(id, 0, 0, "{\"prompt_tokens\":" + std::to_string(prompt.size()) + "}");
+      r.st0.open(id);
+      const auto before = r.s1->server->rows_done();
+      g_fail_fired = 0;
+      nth = n;
+      r.rows(id, prompt, 0, 1, true);
+      Message m;
+      const bool got = r.answer(id, Ms(2000), &m);
+      g_fail_nth = 0;
+      if (g_fail_fired) {
+        if (r.s1->server->rows_done() == before + 1) ++enqueue_faults;
+        if (!got || Code(error_code(m)) != Code::kOom || open_count(r, 0) != 0) ok = false;
+      } else {
+        delivered = got && m.h.kind == reply;
+        r.send(Kind::Close, id, 0, 0);
+        if (!delivered || open_count(r, 0) != 0) ok = false;
+      }
+      r.st0.close(id);
+    }
+    expect(ok && delivered && enqueue_faults > 0 && r.l0->epoch() == epoch,
+           std::string(reply == Kind::Ack ? "ACK" : "TOKEN") + " enqueue: " + std::to_string(enqueue_faults) +
+               " allocation faults returned ERROR oom and released the session, then a healthy reply on the same epoch");
+  }
+}
+
+// Every allocation from a message's delivery to its answer: for one OPEN of each kind (plain, drafted, RESUME on a stage
+// without a store, RESUME that restores a stored point), the n-th allocation on stage 1's server thread fails, for
+// n = 1, 2, ... until the OPEN is admitted untouched. The message's delivery (link next()) and every step that
+// follows are on that thread. Each failure is that OPEN's ERROR oom with nothing open, the server goes on, and the
+// session's window comes back: a chunk of the whole 32 KiB window goes on the failed session, which stage 1 drops
+// without an answer.
+void test_admit_oom_sweep() {
+  g_context = 4096;
+  g_window = 32u << 10;
+  const auto p = prompt_of(3000, 78);
+  struct Case {
+    const char* what;
+    size_t budget;
+    bool drafter;
+    uint32_t flags;
+    uint64_t step;
+    std::vector<uint8_t> payload;
+    std::string admitted;  // open_outcome once admitted
+  };
+  const std::vector<Case> cases = {
+      {"plain OPEN", 0, false, 0, 0, bytes_of("{\"prompt_tokens\":3000}"), "open"},
+      {"drafted OPEN (K = 3, 3,000 ids)", 0, true, 0, 0, open_payload(p, 3, 4096), "open"},
+      {"RESUME OPEN, stage without a store", 0, false, flag::kResume, 0, bytes_of(offer(3000, {}, p)), "ack 0"},
+      {"RESUME OPEN restoring point 8", size_t(1) << 20, false, flag::kResume, 8, bytes_of(offer(3000, {8}, p)), "ack 8"},
+  };
+  for (const Case& c : cases) {
+    RawStage0 r(c.budget, c.drafter ? never(p) : Drafter{});
+    if (c.budget) {  // stage 1 stores point 8 of p: a resumed conversation runs [0, 8) in two chunks
+      r.open(900, flag::kResume, 0, offer(3000, {}, p));
+      Message m;
+      r.answer(900, Ms(2000), &m);
+      r.st0.open(900);
+      r.rows(900, p, 0, kReuseChunk, true);
+      r.rows(900, p, kReuseChunk, kReuseChunk, true);
+      r.answer(900, Ms(2000), &m);
+      r.answer(900, Ms(2000), &m);
+      r.send(Kind::Close, 900, 0, 0);
+      open_count(r, 0);
+    }
+    uint32_t s = 900;
+    int failed = 0;
+    bool admitted = false, sends = true, each_oom = true;
+    std::string bad;
+    for (int n = 1; n <= 300 && !admitted; ++n) {
+      ++s;
+      g_fail_fired = 0;
+      g_fail_thread = r.s1->thread.get_id();
+      g_fail_nth = n;
+      sends = sends && r.send(Kind::Open, s, c.step, c.flags, c.payload) == Code::kNone;
+      std::string got = open_outcome(r, s, c.admitted == "open" ? 1 : 0);
+      if (got == "open") std::this_thread::sleep_for(Ms(200));  // admission done; a fault after the open would show
+      const bool fired = g_fail_fired > 0;
+      g_fail_nth = 0;
+      if (fired && got == "open") got = open_outcome(r, s, 0);
+      if (!fired) {
+        admitted = got == c.admitted;
+        if (!admitted && bad.empty()) bad = "n " + std::to_string(n) + ": no fault and " + got;
+        continue;
+      }
+      ++failed;
+      if ((got != "error oom" || open_count(r, 0) != 0) && each_oom) {
+        each_oom = false;
+        bad = "n " + std::to_string(n) + ": " + got;
+      }
+      sends = sends && r.send(Kind::Rows, s, 0, 0, std::vector<uint8_t>(32u << 10), 128) == Code::kNone;
+      r.send(Kind::Cancel, s, 0, 0);
+    }
+    expect(admitted && each_oom && sends && failed >= 1,
+           std::string("admit oom sweep, ") + c.what + ": " + std::to_string(failed) +
+               " allocations failed in turn, each ERROR oom with nothing open, then admitted (" + c.admitted +
+               "); every send within the window" + (bad.empty() ? "" : " (" + bad + ")"));
+    if (c.admitted.rfind("ack", 0) == 0 || c.admitted == "open") r.send(Kind::Close, s, 0, 0);
+    open_count(r, 0);
+    r.send(Kind::Open, 2000, 0, 0, bytes_of("{\"prompt_tokens\":30}"));
+    expect(open_outcome(r, 2000, 1) == "open", std::string("admit oom sweep, ") + c.what + ": the server goes on");
+  }
+  g_window = 0;
+  g_context = 1 << 20;
+}
+
+// The link judges no position between chunks, so stage 1 does: after a drafted batch the next one starts at the
+// committed position (the first row and the drafts kept). Any other start, inside the batch or before it, ends that
+// conversation alone, before anything is rewound or run.
+void test_draft_position() {
+  g_context = 4096;
+  const auto p = prompt_of(3, 79);
+  RawStage0 r(0, never(p));
+  const std::vector<uint8_t> batch(4 * kModel.row_bytes);
+  uint32_t s = 800;
+  Message m;
+  r.send(Kind::Open, 799, 0, 0, open_payload(p, 0, 4096));  // the sibling
+  for (uint64_t at : {0ull, 3ull, 4ull, 5ull, 7ull, 8ull}) {
+    r.send(Kind::Open, ++s, 0, 0, open_payload(p, 3, 4096));
+    r.st0.open(s);
+    r.rows(s, p, 0, 3, true);
+    // The prompt's pick and three drafts, then the batch [3, 7): this draft model is never right, so 4 is committed.
+    const bool first = r.answer(s, Ms(2000), &m) && m.h.kind == Kind::Token && m.h.rows == 4;
+    r.send(Kind::Rows, s, 3, flag::kFinal | flag::kDraft, batch, 4);
+    const bool second = r.answer(s, Ms(2000), &m) && m.h.kind == Kind::Token && m.h.step == 3;
+    const uint64_t before = r.s1->model.rows_run();
+    r.send(Kind::Rows, s, at, flag::kFinal | flag::kDraft, batch, 4);
+    const bool got = r.answer(s, Ms(2000), &m);
+    const bool ran = r.s1->model.rows_run() != before;
+    if (at == 4) {
+      expect(first && second && got && m.h.kind == Kind::Token && m.h.step == 4 && ran,
+             "draft position: after [3, 7) with every draft rejected, a batch at 4 runs");
+    } else {
+      expect(first && second && got && Code(error_code(m)) == Code::kProtocol && !ran && open_count(r, 1) == 1,
+             "draft position: a batch at " + std::to_string(at) + " where 4 is due: ERROR protocol before it runs");
+    }
+    r.send(Kind::Close, s, 0, 0);
+  }
+  r.st0.open(799);
+  r.rows(799, p, 0, 3, true);
+  expect(r.answer(799, Ms(2000), &m) && m.h.kind == Kind::Token, "draft position: the sibling still answers");
+  g_context = 1 << 20;
+}
+
+// OPENs reach admission in the order of their numbers: with a conversation decoding, an OPEN of a thousand fragments
+// and then one of a single fragment are queued at once; stage 1 opens both in that order and all three complete on the
+// one connection. Fresh OPENs (a skipped member as padding) and RESUME ones (trailing space, the grammar's only slack),
+// with drafts and with a store.
+void test_open_order() {
+  g_fragment = 4096;
+  const auto p = prompt_of(kReuseChunk, 81), q = prompt_of(kReuseChunk, 82), d = prompt_of(kReuseChunk, 83);
+  struct Case {
+    const char* what;
+    size_t budget;
+    uint32_t k, flags;
+  };
+  for (const Case& c : {Case{"fresh", 0, 0, 0}, Case{"fresh, drafted", 0, 3, 0},
+                        Case{"RESUME, no store", 0, 0, flag::kResume}, Case{"RESUME, a store", size_t(1) << 20, 0, flag::kResume}}) {
+    RawStage0 r(c.budget, c.k ? never(p) : Drafter{});
+    const uint32_t e = r.l0->epoch();
+    const auto payload = [&](const std::vector<uint32_t>& t, size_t pad) {
+      if (c.flags) return bytes_of(offer(t.size(), {}, t) + std::string(pad, ' '));
+      std::vector<uint8_t> out = open_payload(t, c.k, 4096);
+      const std::string member = "\"x\":\"" + std::string(pad, 'a') + "\",";
+      if (pad) out.insert(out.begin() + 1, member.begin(), member.end());
+      return out;
+    };
+    std::vector<Pick> picks;  // the last TOKEN's: the pick, then the drafts
+    const auto token = [&](uint32_t s, uint64_t at, uint32_t want) {
+      Message m;
+      return r.answer(s, Ms(5000), &m) && m.h.kind == Kind::Token && m.h.step == at &&
+             decode_picks(m.payload, m.h.rows, &picks) && !picks.empty() && picks[0].token == want;
+    };
+    const auto acked = [&](uint32_t s) {
+      Message m;
+      return !c.flags || (r.answer(s, Ms(5000), &m) && m.h.kind == Kind::Ack);
+    };
+    const uint32_t n = kReuseChunk;
+    // The sibling decodes: its prompt's pick is in, its next row goes out behind the two OPENs.
+    r.send(Kind::Open, 1, 0, c.flags, payload(d, 0));
+    r.st0.open(1);
+    bool ok = acked(1);
+    r.rows(1, d, 0, n, true);
+    const auto want = standin::reference(kModel, d, 2);
+    ok = ok && token(1, 0, want[0]);
+    expect(ok, std::string("open order, ") + c.what + ": the sibling is decoding");
+    std::vector<uint8_t> big = payload(p, 4u << 20), small = payload(q, 0);
+    std::vector<uint32_t> batch{want[0]};
+    for (size_t i = 1; i < picks.size(); ++i) batch.push_back(picks[i].token);
+    r.st0.run_tokens(1, batch.data(), uint32_t(batch.size()));
+    std::vector<uint8_t> row(batch.size() * kModel.row_bytes);
+    r.st0.read_rows(row.data());
+    const bool sent = r.send(Kind::Open, 2, 0, c.flags, std::move(big)) == Code::kNone &&
+                      r.send(Kind::Open, 3, 0, c.flags, std::move(small)) == Code::kNone &&
+                      r.send(Kind::Rows, 1, n, flag::kFinal | (c.k ? flag::kDraft : 0), std::move(row),
+                             uint32_t(batch.size())) == Code::kNone;
+    for (uint32_t s : {2u, 3u}) {
+      r.st0.open(s);
+      ok = acked(s) && ok;
+      r.rows(s, s == 2 ? p : q, 0, n, true);
+    }
+    const bool t2 = token(2, 0, standin::reference(kModel, p, 1)[0]), t3 = token(3, 0, standin::reference(kModel, q, 1)[0]);
+    const bool t1 = token(1, n, want[1]);
+    expect(sent && ok && t1 && t2 && t3 && r.l0->epoch() == e && open_count(r, 3) == 3,
+           std::string("open order, ") + c.what + ": all three conversations answer on one connection, no ERROR");
+    expect(r.s1->model.opened == std::vector<uint32_t>{1, 2, 3},
+           std::string("open order, ") + c.what + ": stage 1 opened 2 (4 MiB) before 3");
+  }
+  g_fragment = 0;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Fault injection beside a live sibling (docs/stage-link.md section 7). Each case states what a failed allocation may
+// leave behind: one conversation's ERROR oom with the sibling and the connection untouched, or a connection that ended,
+// was released once at stage 1 and came back by itself. After either, every place of stage 1 can be filled again.
+
+std::atomic<uint32_t> g_credit_of{0};
+std::atomic<uint64_t> g_credit{0};
+bool driver_reads(const uint8_t* bytes, Header* h) {
+  g_io0 = std::this_thread::get_id();
+  if (!decode(bytes, h)) return false;
+  if (h->kind == Kind::Credit && h->session == g_credit_of) g_credit += h->step;
+  return true;
+}
+bool stage_reads(const uint8_t* bytes, Header* h) {
+  g_io1 = std::this_thread::get_id();
+  return decode(bytes, h);
+}
+
+unsigned faults_on(std::thread::id t) {
+  unsigned n = 0;
+  for (unsigned i = 0; i < std::min(g_any_fired.load(), 4096u); ++i) n += g_any_at[i].load() == t;
+  return n;
+}
+
+// observed() for the sweeps, which wait a few thousand times: a look every 0.2 ms.
+template <class Predicate>
+bool soon(Predicate ready, Ms timeout = Ms(3000)) {
+  const auto until = std::chrono::steady_clock::now() + timeout;
+  while (!ready()) {
+    if (std::chrono::steady_clock::now() >= until) return false;
+    std::this_thread::sleep_for(std::chrono::microseconds(200));
+  }
+  return true;
+}
+bool holds(RawStage0& r, int sessions) {
+  return soon([&] { return r.s1->model.open_count() == sessions; });
+}
+
+// Both ends on one connection, with nothing sent or ended by the test to get there.
+bool both_up(RawStage0& r, uint32_t not_epoch = 0) {
+  return soon([&] {
+    const uint32_t a = r.l0->epoch(), b = r.s1->link->epoch();
+    return a && a == b && a != not_epoch;
+  });
+}
+
+// A conversation of its own number behind every earlier one; 0: refused by the link.
+uint32_t open_next(RawStage0& r, const std::vector<uint8_t>& payload = {}, uint32_t flags = 0, uint64_t step = 0) {
+  Header h;
+  h.kind = Kind::Open;
+  h.flags = flags;
+  h.step = step;
+  uint32_t id = 0;
+  return r.l0->open(r.l0->epoch(), h, payload, &id) == Code::kNone ? id : 0;
+}
+
+// The sibling: a plain conversation that decodes one row a step, on the connection it was opened on and no other.
+struct Sibling {
+  uint32_t id = 0, epoch = 0;
+  uint64_t at = 0;
+  bool open(RawStage0& r) {
+    at = 0;
+    epoch = r.l0->epoch();
+    id = open_next(r);
+    return id && step(r);
+  }
+  bool step(RawStage0& r) {
+    Header h;
+    h.kind = Kind::Rows;
+    h.session = id;
+    h.step = at;
+    h.flags = flag::kFinal;
+    h.rows = 1;
+    if (r.l0->send(epoch, h, std::vector<uint8_t>(kModel.row_bytes), Ms(1000)) != Code::kNone) return false;
+    Message m;
+    const auto until = std::chrono::steady_clock::now() + Ms(3000);
+    while (!r.answer(id, Ms(2), &m)) {
+      if (r.l0->epoch() != epoch || std::chrono::steady_clock::now() >= until) return false;
+    }
+    return m.h.kind == Kind::Token && m.h.step == at++;
+  }
+};
+
+// Every place of stage 1 is free but `held`: that many more conversations open, one past them is refused, all close.
+bool refills(RawStage0& r, int held) {
+  std::vector<uint32_t> ids;
+  const int cap = int(StageServer::kMaxSessions);
+  for (int i = held; i < cap; ++i) ids.push_back(open_next(r));
+  bool ok = holds(r, cap);
+  const uint32_t extra = open_next(r);
+  Message m;
+  ok = ok && r.answer(extra, Ms(2000), &m) && Code(error_code(m)) == Code::kOom;
+  for (uint32_t id : ids) {
+    ok = ok && r.inbox[id].empty();
+    r.send(Kind::Close, id, 0, 0);
+  }
+  return ok && holds(r, held);
+}
+
+// The pair serves again by itself: a new conversation answers on a connection other than `not_epoch`.
+bool serves(RawStage0& r, uint32_t not_epoch) {
+  return soon([&] {
+    Sibling s;
+    if (!both_up(r, not_epoch) || !s.open(r)) return false;
+    r.send(Kind::Close, s.id, 0, 0);
+    return true;
+  });
+}
+
+// What one sweep did: `points` runs of `sites` places failed, `trials` in all; `on`: those of each role's threads.
+struct Swept {
+  int sites = 0, points = 0, trials = 0;
+  int together = 0;  // failures that kTries trials could not repeat without what follows them
+  int on[kOther + 1] = {};
+  int others = 0;  // the kinds of other threads that a failure reached (g_kind)
+  std::string bad;  // the first trial that went wrong, or the places that were met and never failed
+};
+
+// A place as offsets into its binaries, for addr2line.
+std::string site_name(const AllocSite& s) {
+  std::string out;
+  for (const auto& pc : s.pc) {
+    const char* const base = pc ? binary_of(pc) : nullptr;
+    if (!base) break;
+    char b[64];
+    std::snprintf(b, sizeof(b), " %s+%zx", own_code(pc) ? "" : "lib", size_t(static_cast<char*>(pc.load()) - base));
+    out += b;
+  }
+  return out;
+}
+
+bool faulted() { return g_faults > 0; }
+
+// Forgets every place. A sweep that does not call it adds its places to those of the sweeps before it.
+void forget_sites() {
+  for (AllocSite& s : g_sites) {
+    s.key = 0;
+    s.met = s.ever = false;
+  }
+}
+
+// The places met since forget_sites() that no trial ever failed, whether or not a sweep counted them.
+std::string unfailed(int* met) {
+  std::string out;
+  *met = 0;
+  for (const AllocSite& s : g_sites) {
+    if (!s.key || !s.met) continue;
+    ++*met;
+    if (!s.ever) out += "\n  never failed in any sweep: role " + std::to_string(s.role) + site_name(s);
+  }
+  return out;
+}
+
+// A trial's allocations count, and fail, from here to Spared::calm().
+void arm() {
+  for (AllocSite& s : g_sites) s.runs = 0;
+  for (SiteRun& f : g_failed) f.set(-1, 0);
+  g_faults = 0;
+  g_fail_fired = 0;
+  g_sites_on = true;
+}
+
+// Fails every allocation `trial` makes between arm() and Spared::calm(). `trial` starts from the same state each time and
+// returns what went wrong. What only a failure reaches (making an ERROR, dialing again) fails in the trial that first
+// meets it, and the failure before it is then repeated until it was the only one. The sweep ends when kQuiet trials in a
+// row met no new place; a place that was met and never failed is a failure of the sweep. `lasting`: from the fault on,
+// that thread has no memory at all, so nothing counts behind it. `only`: that thread's allocations alone. `behind`: the
+// role that g_behind_role names. A place that no sweep has failed yet fails behind another failure in every mode.
+Swept sweep(bool lasting, const std::function<std::string()>& trial, std::thread::id only = {}, int behind = 0) {
+  constexpr int kQuiet = 8, kTries = 40;
+  for (AllocSite& s : g_sites) {
+    s.done = 0;
+    s.counts = false;
+  }
+  for (int i = 0; i < kSites; ++i) g_kind[i] = i;
+  g_sites_thread = only;
+  g_lasting = lasting;
+  g_behind_role = behind;
+  Swept out;
+  std::map<std::pair<int, unsigned>, int> again;  // failures to see alone, and how often each was tried
+  for (int quiet = 0; out.bad.empty() && (quiet < kQuiet || int(again.size()) > out.together);) {
+    auto it = std::find_if(again.begin(), again.end(), [](const auto& a) { return a.second < kTries; });
+    if (it == again.end()) g_again.set(-1, 0);
+    else g_again.set(it->first.first, it->first.second);
+    ++out.trials;
+    out.bad = trial();  // the one call: a place's name holds every return address
+    const std::pair<int, unsigned> first{g_failed[0].site, g_failed[0].run};
+    if (it != again.end()) ++it->second;
+    if (g_faults > 1) again.try_emplace(first, 0);
+    else again.erase(first);
+    out.together = int(std::count_if(again.begin(), again.end(), [](const auto& a) { return a.second >= kTries; }));
+    quiet = faulted() ? 0 : quiet + 1;
+    if (out.bad.empty()) continue;
+    std::string at = faulted() ? "" : "no fault";
+    for (const SiteRun& f : g_failed) {
+      if (f.site >= 0) at += (at.empty() ? "failing" : ", then") + site_name(g_sites[f.site]) + " (run " + std::to_string(f.run) + ")";
+    }
+    out.bad = at + ": " + out.bad;
+  }
+  g_again.set(-1, 0);
+  std::string missed;
+  std::set<int> kinds;
+  for (const AllocSite& s : g_sites) {
+    if (!s.counts) continue;
+    ++out.sites;
+    const int n = std::max(std::popcount(s.done & (kBehind - 1)), int(s.done != 0));
+    out.points += n;
+    out.on[s.role] += n;
+    if (s.role == kOther && n) {
+      kinds.insert(kind_of(int(&s - g_sites)));
+    }
+    if (!n) missed += "\n  never failed:" + site_name(s);
+  }
+  if (out.bad.empty()) out.bad = missed;
+  out.others = int(kinds.size());
+  return out;
+}
+
+std::string counted(const Swept& w) {
+  return std::to_string(w.points) + " runs of " + std::to_string(w.sites) + " allocation places failed in " +
+         std::to_string(w.trials) + " trials (" + std::to_string(w.together) + " never alone), ";
+}
+std::string because(const std::string& bad) { return bad.empty() ? "" : " (" + bad + ")"; }
+
+// Every connection stage 1 adopted but the one it has now was released, once.
+bool released_once(RawStage0& r) {
+  const auto s = r.s1->link->stats();
+  return s.connections == s.releases + 1;
+}
+
+// Every allocation on any link or server thread while one request crosses beside a sibling: a drafted OPEN, an OPEN with
+// reuse of a prompt stage 1 does not hold (it stores a point and evicts another), and one that resumes at a stored point.
+// Then the same with the thread out of memory from there on, so that the ERROR cannot be made either. Behind a failure
+// only the server's work counts here: one on an I/O thread ends the connection, and the reconnect sweep fails what follows.
+// A place that neither has failed yet fails here all the same: the two sweeps see different ends of a connection.
+void test_fault_sweep() {
+  Spared spared;
+  forget_sites();
+  g_ping = Ms(5);  // a PING, its PONG and its time fall into every trial
+  struct Mode {
+    const char* name;
+    size_t budget;
+    bool stored;
+  };
+  constexpr size_t kPoint = 8 * 64 + 256;  // the stand-in's cache of 8 positions and a state
+  for (const Mode& mode : {Mode{"drafted OPEN", 0, false}, Mode{"RESUME of a new prompt", 3 * kPoint, false},
+                           Mode{"RESUME at a stored point", size_t(1) << 20, true}}) {
+    for (const bool lasting : {false, true}) {
+      const std::string name = std::string("fault sweep, ") + mode.name +
+                               (lasting ? ", out of memory from there on: " : ", one fault: ");
+      const bool resume = mode.budget != 0;
+      const auto prompt = prompt_of(12, 91);
+      const uint32_t want = standin::reference(kModel, prompt, 1)[0];
+      // One request; its ROWS follow the OPEN at once, as the driver's do.
+      const auto request = [&](RawStage0& r, const std::vector<uint32_t>& p, uint64_t from, uint32_t e, uint64_t* bytes) {
+        const auto payload = resume ? bytes_of(offer(p.size(), from ? std::vector<uint32_t>{8} : std::vector<uint32_t>{}, p))
+                                    : open_payload(p, 3, 4096);
+        Header h;
+        h.kind = Kind::Open;
+        h.flags = resume ? flag::kResume : 0;
+        h.step = from;
+        uint32_t id = 0;
+        r.l0->open(e, h, payload, &id);
+        *bytes = payload.size();
+        if (!id) return id;
+        r.st0.open(id);
+        for (uint64_t pos = 0; pos < p.size(); pos += kReuseChunk) {
+          r.rows(id, p, pos, kReuseChunk, false);
+          if (pos < from) continue;
+          std::vector<uint8_t> out(kReuseChunk * kModel.row_bytes);
+          r.st0.read_rows(out.data());
+          *bytes += out.size();
+          h.kind = Kind::Rows;
+          h.session = id;
+          h.step = pos;
+          h.rows = kReuseChunk;
+          h.flags = pos + kReuseChunk == p.size() ? flag::kFinal : 0;
+          r.l0->send(e, h, std::move(out), Ms(1000));
+        }
+        r.st0.close(id);
+        return id;
+      };
+      const auto last = [](RawStage0& r, uint32_t id, uint32_t e, Message* m) {  // its TOKEN or ERROR; false: the connection ended
+        const auto until = std::chrono::steady_clock::now() + Ms(3000);
+        while (r.l0->epoch() == e && std::chrono::steady_clock::now() < until) {
+          if (r.answer(id, Ms(2), m) && m->h.kind != Kind::Ack) return true;
+        }
+        return false;
+      };
+      int alone = 0, ended = 0;
+      const Swept w = sweep(lasting, [&]() -> std::string {
+        // A pair of its own for each trial: buffers that grew in an earlier one would not allocate again.
+        // Each run waits 2 ms: the answer before it has left the queue, so the next one allocates its entry every time.
+        RawStage0 r(mode.budget, resume ? Drafter{} : never(prompt), [](const StageServer&) { std::this_thread::sleep_for(Ms(2)); },
+                    stage_reads, driver_reads);
+        g_server = r.s1->thread.get_id();
+        std::string bad;
+        const auto check = [&](bool ok, const char* what) {
+          if (!ok && bad.empty()) bad = what;
+        };
+        Message m;
+        uint64_t bytes = 0;
+        // The starting state: the store holds the prompt's point 8, or is full with three other prompts' points.
+        check(both_up(r), "the pair is down");
+        for (int i = 0; resume && i < (mode.stored ? 1 : 3); ++i) {
+          const uint32_t id = request(r, mode.stored ? prompt : prompt_of(12, 201 + i), 0, r.l0->epoch(), &bytes);
+          check(last(r, id, r.l0->epoch(), &m) && m.h.kind == Kind::Token, "no answer before the fault");
+          r.send(Kind::Close, id, 0, 0);
+          check(holds(r, 0), "a session stayed before the fault");
+        }
+        Sibling s;
+        check(s.open(r), "the sibling did not start");
+        const uint32_t e = r.l0->epoch();
+        const uint64_t releases = r.s1->link->stats().releases;
+        const uint64_t ran = r.s1->model.rows_run() - s.at;
+        g_credit = 0;
+        g_credit_of = s.id + 1;
+        arm();
+        const uint32_t id = request(r, prompt, mode.stored ? 8 : 0, e, &bytes);
+        const bool answered = last(r, id, e, &m);
+        soon([] { return faulted(); }, Ms(12));  // two PINGs
+        Spared::calm();
+        const bool fired = faulted();
+        // A fault after the answer (a PING's or a credit's entry) still ends the connection: seen by a sibling that fails.
+        if (answered && s.step(r) && s.step(r)) {
+          const bool error = m.h.kind == Kind::Error;
+          std::vector<Pick> picks;
+          if (error) {
+            ++alone;
+            check(fired && Code(error_code(m)) == Code::kOom, "an ERROR that is not one fault's oom");
+          } else {
+            check(m.h.step == 8 && decode_picks(m.payload, m.h.rows, &picks) && picks[0].token == want, "a wrong TOKEN");
+            r.send(Kind::Close, id, 0, 0);
+          }
+          check(holds(r, 1), "the request left its session open");
+          check(soon([&] { return g_credit == bytes; }), "the request's bytes did not all come back as credit");
+          check(s.step(r) && r.inbox[id].empty(), "the sibling stopped, or a second answer came");
+          check(r.s1->model.rows_run() - s.at - ran <= prompt.size(), "rows ran after the request had failed");
+          check(r.l0->epoch() == e && r.s1->link->stats().releases == releases, "the connection did not stay");
+          check(refills(r, 1), "a place was lost");
+          r.send(Kind::Close, s.id, 0, 0);
+          check(holds(r, 0), "the sibling did not close");
+        } else {
+          ++ended;
+          check(fired, "the connection ended without a fault");
+          check(both_up(r, e), "the pair did not reconnect by itself");
+          check(r.s1->link->stats().releases > releases && released_once(r) && holds(r, 0),
+                "the ended connection's sessions were not released once");
+          check(refills(r, 0), "a place was lost with the connection");
+        }
+        if (r.s1->reuse) {  // read while stage 1 has nothing to do
+          check(r.s1->reuse->region_in_use() == r.s1->reuse->bytes(), "the store lost a part of its memory");
+        }
+        return bad;
+      }, {}, kServer);
+      expect(w.bad.empty(), name + counted(w) + std::to_string(alone) + " trials ended the request alone, " +
+                                std::to_string(ended) + " with its connection" + because(w.bad));
+      if (lasting) {
+        expect(ended > 0, name + "an ERROR that cannot be made ends the connection");
+      } else {
+        expect(alone > 0 && w.on[kServer] && w.on[kIo0] && w.on[kIo1],
+               name + "faults reached the server (" + std::to_string(w.on[kServer]) + ") and both I/O threads (" +
+                   std::to_string(w.on[kIo0]) + ", " + std::to_string(w.on[kIo1]) + ")");
+      }
+    }
+  }
+  int met = 0;
+  const std::string never = unfailed(&met);
+  expect(met > 0 && never.empty(), "fault sweep: each of the " + std::to_string(met) + " places met failed" + because(never));
+  g_ping = Ms(100);
+}
+
+// Every allocation on any link thread while a lost connection is replaced (dialing, both handshakes, the handoff,
+// adoption, the first PINGs): the pair comes back with nothing from outside, whatever thread it hit.
+void test_reconnect_sweep() {
+  Spared spared;
+  g_ping = Ms(5);
+  const Swept w = sweep(false, [&]() -> std::string {
+    RawStage0 r(0, {}, {}, stage_reads, driver_reads);
+    g_server = r.s1->thread.get_id();
+    Sibling s;
+    if (!both_up(r) || !s.open(r)) return "the sibling did not start";
+    const uint32_t e = r.l0->epoch();
+    const uint64_t releases = r.s1->link->stats().releases;
+    arm();
+    r.l0->abort_epoch(e);
+    bool up = false;
+    for (int failed = -1; !up && failed != g_faults;) {
+      failed = g_faults;
+      up = both_up(r, e);
+    }
+    soon([] { return faulted(); }, Ms(12));  // two PINGs
+    Spared::calm();
+    if (!up) return "no new connection within 3 s of the last failed allocation";
+    if (!serves(r, e)) return "the new connection did not serve";
+    if (!holds(r, 0) || r.s1->link->stats().releases == releases || !released_once(r)) return "the old session stayed";
+    return refills(r, 0) ? "" : "a place was lost";
+  });
+  expect(w.bad.empty(), "reconnect sweep: " + counted(w) + "each time the pair came back" + because(w.bad));
+  expect(w.others == 2 && w.on[kIo0] && w.on[kIo1],
+         "reconnect sweep: faults reached the dialer and the acceptor (" + std::to_string(w.others) + " threads, " +
+             std::to_string(w.on[kOther]) + ") and both I/O threads (" + std::to_string(w.on[kIo0]) + ", " +
+             std::to_string(w.on[kIo1]) + ")");
+  int met = 0;  // with the fault sweep's places, when it ran before
+  const std::string never = unfailed(&met);
+  expect(met >= w.sites && never.empty(), "reconnect sweep: each of the " + std::to_string(met) +
+                                              " places this and the fault sweep met failed" + because(never));
+  g_ping = Ms(100);
+}
+
+// Stage 1 is inside a model run when its connection is lost, and the dialer comes back twelve times before the run ends:
+// nothing is adopted, the old sessions stay until the run is over, and the one release that is due still happens, with
+// every link thread out of memory by then. Once memory is back the pair connects with nothing from outside.
+void test_sustained_oom() {
+  Spared spared;
+  std::promise<void> release;
+  auto gate = release.get_future().share();
+  std::atomic<bool> hold{false}, held{false};
+  constexpr size_t kStore = size_t(1) << 20;
+  auto r = std::make_unique<RawStage0>(kStore, Drafter{}, [&](const StageServer&) {
+    if (hold.exchange(false)) {
+      held = true;
+      gate.wait();
+    }
+  }, stage_reads, driver_reads);
+  Sibling s;
+  expect(both_up(*r) && s.open(*r) && open_next(*r) && open_count(*r, 2) == 2, "sustained oom: two sessions open");
+  const auto start = r->s1->link->stats();
+  hold = true;
+  r->send(Kind::Rows, s.id, s.at, flag::kFinal, std::vector<uint8_t>(kModel.row_bytes), 1);
+  expect(observed([&] { return held.load(); }), "sustained oom: stage 1 is inside a run");
+  int dials = 0;
+  uint32_t last = r->l0->epoch();
+  for (; dials < 12; ++dials) {
+    r->l0->abort_epoch(last);
+    if (!observed([&] { return r->l0->epoch() && r->l0->epoch() != last; })) break;
+    last = r->l0->epoch();
+  }
+  auto now = r->s1->link->stats();
+  expect(dials == 12 && now.connections == start.connections && now.releases == start.releases &&
+             r->s1->model.open_count() == 2,
+         "sustained oom: " + std::to_string(dials) + " new connections while the run holds the sessions, none adopted");
+  g_any_fired = 0;
+  g_any_all = true;
+  r->l0->abort_epoch(last);
+  const auto helper_faults = [&] {  // the server is held: what is not an I/O thread's is the dialer's or the acceptor's
+    return g_any_fired - faults_on(g_io0) - faults_on(g_io1);
+  };
+  expect(observed([&] { return helper_faults() >= 18; }, Ms(8000)),  // an attempt fails at most once at each end
+         "sustained oom: at least " + std::to_string(helper_faults() / 2) + " attempts to connect failed");
+  release.set_value();
+  expect(observed([&] { return r->s1->link->stats().releases == start.releases + 1; }) && open_count(*r, 0) == 0,
+         "sustained oom: the sessions are released once, without memory");
+  now = r->s1->link->stats();
+  expect(now.connections == start.connections && !r->s1->link->epoch(), "sustained oom: still nothing adopted");
+  Spared::calm();
+  expect(both_up(*r) && r->s1->link->stats().releases == start.releases + 1,
+         "sustained oom: memory is back and so is the pair");
+  Sibling t;
+  expect(refills(*r, 0) && t.open(*r) && t.step(*r), "sustained oom: every place serves again");
+  // The end of both links, of a live session and of both stages' filled stores needs no memory either, on whatever
+  // thread they end: this one is not spared now.
+  auto store = std::make_unique<PrefixReuse>(r->st0, kStore, kReuseStride);
+  auto driver = std::make_unique<Driver>(r->st0, r->l0.get(), store.get());
+  bool filled = true;
+  for (uint32_t seed : {94u, 95u, 96u}) filled &= driver->generate(prompt_of(20, seed), gen(2)).end == Answer::End::kMaxNew;
+  filled &= driver->generate(spliced(prompt_of(20, 94), 12, 20, 97), gen(2)).reused == 8;
+  // Stage 1's store belongs to its server's thread, which is idle once this answered.
+  filled &= t.step(*r) && store->region_in_use() > 0 && r->s1->reuse->region_in_use() > 0;
+  expect(filled, "sustained oom: a session is open and both stores are filled");
+  t_spared = false;
+  const uint64_t before = t_allocs;
+  g_any_all = true;
+  driver.reset();
+  store.reset();
+  r->l0.reset();
+  r->s1.reset();
+  g_any_all = false;
+  t_spared = true;
+  const bool none = t_allocs == before;
+  expect(none, "sustained oom: both ends and their filled stores stop without memory");
+}
+
+// Every allocation of Driver::generate, alone and then with all after it: never an exception, never a finished answer
+// after a fault, and neither stage keeps the conversation (its CANCEL arrived or the connection ended). On a pair beside
+// a sibling and in one process; with drafts, and with a store that is full (the prompt splits a stored run and evicts
+// others) or holds the prompt. Whatever the fault left of the store, it then serves the prompt again and ends without
+// memory.
+void test_driver_sweep() {
+  forget_sites();
+  const auto p = prompt_of(10, 92);
+  const auto want = standin::reference(kModel, p, 6);
+  std::vector<uint32_t> truth = p;
+  truth.insert(truth.end(), want.begin(), want.end());
+  struct Mode {
+    const char* name;
+    bool pair;
+    size_t budget;  // stage 0's store; 0: drafts
+    bool stored;
+    uint32_t others = 3;  // else this many other prompts are
+  };
+  constexpr size_t kPoint = 8 * 64 + 256;
+  for (const Mode& mode : {Mode{"drafts", true, 0, false}, Mode{"reuse, a full store", true, 3 * kPoint, false},
+                           Mode{"reuse, a stored prompt", true, size_t(1) << 20, true}, Mode{"one process, drafts", false, 0, false},
+                           Mode{"one process, a full store", false, 3 * kPoint, false},
+                           Mode{"one process, an empty store", false, size_t(1) << 20, false, 0}}) {
+    for (const bool lasting : {false, true}) {
+      const std::string name = std::string("driver sweep, ") + mode.name + (lasting ? ", out of memory from there on: " : ", one fault: ");
+      const Drafter drafter = mode.budget ? Drafter{} : mixed(truth);
+      std::optional<RawStage0> r;
+      std::optional<Standin> whole;
+      if (mode.pair) r.emplace(mode.budget ? size_t(1) << 20 : 0, drafter);
+      else whole.emplace(0, 1, kReuseChunk, false, std::chrono::microseconds{}, drafter);
+      Standin& stage = mode.pair ? r->st0 : *whole;
+      GenerateConfig g = gen(6);
+      g.draft = mode.budget ? 0 : 3;
+      int alone = 0, ended = 0, closes = 0, partial = 0;
+      const Swept w = sweep(lasting, [&]() -> std::string {
+        std::string bad;
+        const auto check = [&](bool ok, const char* what) {
+          if (!ok && bad.empty()) bad = what;
+        };
+        Sibling s;
+        if (r) check(both_up(*r), "the pair is down");
+        std::unique_ptr<PrefixReuse> store;
+        if (mode.budget) store = std::make_unique<PrefixReuse>(stage, mode.budget, kReuseStride);
+        auto d = std::make_unique<Driver>(stage, r ? r->l0.get() : nullptr, store.get());
+        if (mode.stored) check(d->generate(p, g).tokens == want, "no answer before the fault");
+        for (uint32_t i = 0; store && !mode.stored && i < mode.others; ++i) {
+          const auto other = i < 2 ? prompt_of(10, 93 + i) : spliced(p, 4, 10, 95);
+          check(d->generate(other, g).end == Answer::End::kMaxNew, "no answer before the fault");
+        }
+        if (r) check(s.open(*r), "the sibling did not start");
+        const uint32_t e = r ? r->l0->epoch() : 0;
+        const uint64_t releases = r ? r->s1->link->stats().releases : 0;
+        Answer a;
+        bool threw = false;
+        arm();
+        try {
+          a = d->generate(p, g);
+        } catch (const std::bad_alloc&) {
+          threw = true;
+        }
+        Spared::calm();
+        const bool fired = faulted();
+        check(!threw, "a failed allocation left generate() as an exception");
+        if (!fired) {
+          check(a.end == Answer::End::kMaxNew && a.tokens == want, "no fault and not the reference answer");
+        } else {
+          check(a.end == Answer::End::kFailed && a.code == Code::kOom, "a fault and no failed answer with oom");
+          check(a.tokens.size() <= want.size() && std::equal(a.tokens.begin(), a.tokens.end(), want.begin()),
+                "a failed answer with tokens the reference does not have");
+          check(!a.why.empty() && a.picks.size() == a.tokens.size(), "a failed answer without a reason or a token's pick");
+          partial += !a.tokens.empty() && a.tokens.size() < want.size();
+        }
+        closes += a.why == "could not queue CLOSE" && a.tokens == want;
+        check(stage.open_count() == 0, "stage 0 kept the session");
+        if (!r) {
+          alone += fired;
+        } else if (s.step(*r)) {
+          alone += fired;
+          check(holds(*r, 1), "stage 1 kept the session");
+          check(refills(*r, 1), "a place was lost");
+          r->send(Kind::Close, s.id, 0, 0);
+          check(holds(*r, 0), "the sibling did not close");
+        } else {
+          ++ended;
+          check(fired && both_up(*r, e), "the pair did not reconnect by itself");
+          check(r->s1->link->stats().releases == releases + 1 && holds(*r, 0), "the connection's sessions were not released once");
+          check(refills(*r, 0), "a place was lost with the connection");
+        }
+        if (store) {
+          check(store->region_in_use() == store->bytes(), "the store lost a part of its memory");
+          for (uint32_t i = 0; i < 3; ++i) check(d->generate(prompt_of(10, 96 + i), g).end == Answer::End::kMaxNew, "no answer after the fault");
+          check(d->generate(p, g).tokens == want, "another answer after the fault");
+          check(store->region_in_use() == store->bytes() && store->bytes() > 0, "the store no longer fills");
+        }
+        // This thread has no memory now: a destructor that allocates ends the process here.
+        g_fail_fired = 1;
+        g_fail_on = true;
+        g_fail_thread = std::this_thread::get_id();
+        d.reset();
+        store.reset();
+        Spared::calm();
+        return bad;
+      }, std::this_thread::get_id());
+      expect(w.bad.empty() && alone + ended > 0, name + counted(w) + std::to_string(alone) + " trials failed the answer alone, " +
+                                                    std::to_string(ended) + " with the connection" + because(w.bad));
+      expect(partial > 0, name + "answers failed with oom after their first tokens (" + std::to_string(partial) + ")");
+      if (!lasting && mode.pair) expect(closes > 0, name + "a complete answer whose CLOSE was not queued fails (" + std::to_string(closes) + ")");
+    }
+  }
+}
+
+// Without a connection there is no conversation yet, and still no exception.
+void test_driver_early_oom() {
+  RawStage0 r(0);
+  r.s1.reset();
+  expect(observed([&] { return !r.l0->epoch(); }), "driver, early oom: the pair is down");
+  Driver d(r.st0, r.l0.get());
+  const auto p = prompt_of(10, 92);
+  const GenerateConfig g = gen(6);
+  bool threw = false;
+  Answer a;
+  g_fail_fired = 0;
+  g_fail_on = true;
+  g_fail_nth = 1;
+  g_fail_thread = std::this_thread::get_id();
+  try {
+    a = d.generate(p, g);
+  } catch (const std::bad_alloc&) {
+    threw = true;
+  }
+  Spared::calm();
+  expect(g_fail_fired > 0 && !threw && a.end == Answer::End::kFailed && a.code == Code::kOom && a.tokens.empty(),
+         "driver, early oom: a failed answer with oom, no exception");
+}
+
+// A model's error is reported with its text; without memory for that text the answer fails with oom, never without a
+// reason.
+void test_model_error_oom() {
+  const auto p = prompt_of(10, 92);
+  for (const bool failing : {false, true}) {
+    Standin whole(0, 1, kReuseChunk);
+    const std::runtime_error error("a model error with a text that no string holds in place");
+    g_fail_fired = 0;
+    whole.set_on_run([&] {
+      if (failing) {
+        g_fail_thread = std::this_thread::get_id();
+        g_fail_nth = 1;
+      }
+      throw error;
+    });
+    Driver d(whole, nullptr);
+    const Answer a = d.generate(p, gen(4));
+    const bool fired = g_fail_fired > 0;
+    Spared::calm();
+    expect(a.end == Answer::End::kFailed && fired == failing && a.code == (failing ? Code::kOom : Code::kProtocol) &&
+               (failing ? a.why == "out of memory" : a.why.find("a model error with a text") != std::string::npos) &&
+               whole.open_count() == 0,
+           std::string("model error") + (failing ? ", no memory for its text: oom and a reason" : ": protocol and its text") +
+               " (" + ragon::link::code_name(a.code) + ", \"" + a.why + "\")");
+  }
+}
+
+// A filled store ends without one allocation: its destructor could not report a failure.
+void test_reuse_teardown() {
+  Standin whole(0, 1, kReuseChunk);
+  for (const bool failing : {false, true}) {
+    auto store = std::make_unique<PrefixReuse>(whole, size_t(1) << 20, kReuseStride);
+    {
+      Driver d(whole, nullptr, store.get());
+      const auto a = prompt_of(30, 98);
+      d.generate(a, gen(2));
+      d.generate(spliced(a, 12, 30, 99), gen(2));  // splits a stored run
+      d.generate(prompt_of(20, 100), gen(2));
+    }
+    const int runs = store->nodes();
+    const bool filled = runs > 3 && store->region_in_use() == store->bytes() && store->bytes() > 0;
+    const uint64_t before = t_allocs;
+    g_any_all = failing;
+    store.reset();
+    g_any_all = false;
+    const uint64_t made = t_allocs - before;
+    expect(filled && made == 0, std::string("reuse teardown") + (failing ? ", every allocation failing: " : ": ") +
+                                    std::to_string(runs) + " stored runs end with " + std::to_string(made) + " allocations");
+    std::fflush(stdout);
+  }
+}
+
+// An arena that ran out of memory at any point of an allocation is as it was: once empty it is one free block again.
+void test_arena_oom() {
+  Spared spared;
+  int points = 0;
+  std::string bad;
+  for (int nth = 1;; ++nth, ++points) {
+    ragon::ArenaAlloc arena(4096, 64);
+    size_t a = 0, b = 0, c = 0;
+    arena.alloc(1024, &a);
+    arena.alloc(1024, &b);
+    arena.release(a);  // a hole before a block in use, and the rest behind it
+    g_fail_fired = 0;
+    g_fail_nth = nth;
+    g_fail_thread = std::this_thread::get_id();
+    bool threw = false, first = false;
+    try {
+      first = arena.alloc(256, &c);  // splits the hole
+      arena.alloc(256, &a);          // and again
+    } catch (const std::bad_alloc&) {
+      threw = true;
+    }
+    Spared::calm();
+    if (!threw) break;
+    if (arena.in_use() != 1024 + (first ? 256 : 0)) bad = "a failed allocation counts as used";
+    if (first) arena.release(c);
+    arena.release(b);
+    if (!arena.alloc(4096, &a)) bad = "a block was lost at allocation " + std::to_string(nth);
+  }
+  expect(points == 2 && bad.empty(), "arena oom: " + std::to_string(points) + " allocations failed in turn" + because(bad));
+}
+
+// Random messages against the state table, beside a sibling. The model below is written from docs/stage-link.md alone:
+// for every message it names the answer, its exact code, what runs and what is rewound, and who survives.
+void test_session_fuzz() {
+  g_context = 24;
+  g_fragment = 512;  // two rows: longer chunks and prompts cross in fragments
+  // One greedy text: every prefix of it continues along it, so a conversation fed real rows keeps the right drafts.
+  std::vector<uint32_t> truth = prompt_of(1, 93);
+  const auto text = standin::reference(kModel, truth, 63);
+  truth.insert(truth.end(), text.begin(), text.end());
+  RawStage0 r(0, mixed(truth), {}, stage_reads, driver_reads);
+  constexpr uint32_t kChunk = kReuseChunk, kDrafts = kReuseChunk - 1;
+  struct Conv {
+    uint64_t n = 0, ctx = 24, pos = 0;  // n = 0: the prompt's length was not named
+    uint32_t k = 0;
+    bool decode = false;
+    std::vector<uint32_t> offered;
+    uint64_t end = 0;  // where the last run stopped: past pos, rejected drafts
+    uint32_t token = 0;  // decoding: the token at pos
+  };
+  std::mt19937 rng(20261222);
+  const auto pick = [&](uint32_t n) { return uint32_t(rng() % n); };
+  std::map<uint32_t, Conv> live;
+  uint32_t greatest = 0, sibling = 0;
+  uint64_t sib_at = 0;
+  std::map<std::string, int> seen;
+  std::string bad;
+  const std::vector<uint8_t> none;
+  const auto sib_step = [&] {
+    Message m;
+    if (sibling && sib_at + 1 >= g_context) {  // its context is used up: a new one takes its place
+      r.send(Kind::Close, sibling, 0, 0);
+      live.erase(sibling);
+      sibling = 0;
+    }
+    if (!sibling) {
+      sibling = ++greatest;
+      sib_at = 0;
+      live[sibling] = {};
+      if (r.send(Kind::Open, sibling, 0, 0) != Code::kNone) return false;
+    }
+    return r.send(Kind::Rows, sibling, sib_at, flag::kFinal, std::vector<uint8_t>(kModel.row_bytes), 1) == Code::kNone &&
+           r.answer(sibling, Ms(3000), &m) && m.h.kind == Kind::Token && m.h.step == sib_at++;
+  };
+  int sent = 0;
+  while (sent < 6000 && bad.empty()) {
+    if (!sib_step()) {
+      bad = "the sibling stopped";
+      break;
+    }
+    const uint32_t e = r.l0->epoch();
+    // A target: mostly a live conversation, else an ended or an absent number.
+    uint32_t id = 0;
+    std::vector<uint32_t> others;
+    for (const auto& kv : live) if (kv.first != sibling) others.push_back(kv.first);
+    if (!others.empty() && pick(8)) id = others[pick(uint32_t(others.size()))];
+    else id = pick(12) ? 1 + pick(greatest) : greatest + 1 + pick(3);
+    if (id == sibling) continue;
+    const bool is_live = live.count(id) != 0;
+    std::string want;  // "silent", "ack", "token", "epoch" or an ERROR's code
+    const auto runs = r.s1->model.rows_run();
+    const int rewinds = r.s1->model.rewinds();
+    uint64_t ran = 0;
+    int rewound = 0;
+    Header h;
+    std::vector<uint8_t> payload;
+    Conv next;
+    const uint32_t what = pick(10);
+    if (what < 3 || (what < 5 && others.empty())) {
+      h.kind = Kind::Open;
+      id = greatest + 1 + pick(2);
+      const uint32_t kind = pick(9);
+      uint32_t n = 1 + pick(12), k = 0, c = 4096;
+      const bool full = live.size() >= StageServer::kMaxSessions;
+      Code code = Code::kNone;
+      if (kind == 1) k = 1 + pick(kDrafts);
+      if (kind == 2) k = 1 + pick(kDrafts), c = n + pick(4);
+      if (kind == 3) n = 25, code = Code::kContextLimit;
+      if (kind == 4) k = kDrafts + 1, code = Code::kUnsupported;
+      if (kind == 5) n = 25, k = kDrafts + 1, code = Code::kContextLimit;
+      if (kind == 6) k = 1, code = Code::kProtocol;
+      if (kind == 7) h.step = 1 + pick(5), n = 1 + pick(40), code = Code::kProtocol;
+      std::vector<uint32_t> ids(truth.begin(), truth.begin() + n);
+      if (kind == 6) ids[pick(n)] = kModel.vocab;  // at any position
+      if (kind == 1) ids[pick(n)] = kModel.vocab - 1;
+      if (kind != 8) payload = open_payload(ids, k, c);
+      if (kind == 0 && !pick(3)) payload = bytes_of("[]"), code = Code::kProtocol;
+      next.n = kind == 8 ? 0 : n;
+      next.k = k;
+      if (k) next.ctx = std::min<uint64_t>(24, c);
+      if (code == Code::kNone && full) code = Code::kOom;
+      want = code == Code::kNone ? "silent" : code_name(code);
+      greatest = id;
+      if (code == Code::kNone) live[id] = next;
+    } else if (what < 9) {
+      h.kind = Kind::Rows;
+      Conv c = is_live ? live[id] : Conv{};
+      // The message that is due, then perhaps one fault.
+      h.step = c.pos;
+      h.flags = flag::kFinal;
+      h.rows = 1;
+      if (is_live && c.decode && c.k) h.flags |= flag::kDraft, h.rows += uint32_t(c.offered.size());
+      if (is_live && !c.decode) {
+        h.rows = 1 + pick(kChunk);
+        if (c.n) h.rows = uint32_t(std::min<uint64_t>(h.rows, c.n - c.pos));
+        if (c.n ? c.pos + h.rows < c.n : pick(2) != 0) h.flags = 0;
+      }
+      switch (pick(14)) {
+        case 0: h.step += 1; break;
+        case 1: h.step -= h.step ? 1 : 0; break;
+        case 2: h.flags ^= flag::kFinal; break;
+        case 3: h.flags ^= flag::kDraft; break;
+        case 4: h.rows += 1; break;
+        case 5: h.rows = kChunk + 1; break;
+        case 6: h.step = c.end; break;
+        default: break;
+      }
+      payload.assign(size_t(h.rows) * kModel.row_bytes, 0);
+      const bool final = h.flags & flag::kFinal, draft = h.flags & flag::kDraft;
+      const uint64_t end = h.step + h.rows;
+      if (!is_live) want = id > greatest ? "epoch" : "silent";
+      else if (h.step != c.pos) want = code_name(Code::kProtocol);
+      else if (!c.decode && (draft || (c.n && (end > c.n || final != (end == c.n))))) want = code_name(Code::kProtocol);
+      else if (c.decode && (!final || draft != (c.k > 0) || h.rows != 1 + c.offered.size())) want = code_name(Code::kProtocol);
+      else if (end > c.ctx) want = code_name(Code::kContextLimit);
+      else if (h.rows > kChunk) want = code_name(Code::kUnsupported);
+      else {
+        want = final ? "token" : "ack";
+        ran = h.rows;
+        rewound = c.end > c.pos;
+      }
+    } else {
+      h.kind = pick(2) ? Kind::Close : Kind::Cancel;
+      const uint32_t fault = pick(6);
+      if (fault == 0) h.step = 1;
+      if (fault == 1) h.rows = 1;
+      if (fault == 2) payload.assign(4, 0);
+      want = fault > 2 ? "silent" : is_live ? code_name(Code::kProtocol) : "epoch";
+      if (is_live && fault > 2) live.erase(id);
+    }
+    if (ran && live[id].k) {  // a drafted conversation's rows are stage 0's own
+      const Conv& c = live[id];
+      std::vector<uint32_t> fed;
+      if (c.decode) {
+        fed = {c.token};
+        fed.insert(fed.end(), c.offered.begin(), c.offered.end());
+      } else {
+        fed.assign(truth.begin() + long(c.pos), truth.begin() + long(c.pos + h.rows));
+      }
+      if (!r.st0.knows(id)) r.st0.open(id);
+      if (r.st0.position(id) > c.pos) r.st0.rewind(id, c.pos);
+      r.st0.run_tokens(id, fed.data(), h.rows);
+      r.st0.read_rows(payload.data());
+    }
+    h.session = id;
+    if (r.l0->send(e, h, payload, Ms(1000)) != Code::kNone) {
+      bad = "not sent";
+      break;
+    }
+    ++sent;
+    ++seen[std::string(kind_name(h.kind)) + " " + want];
+    const std::string said = std::string(kind_name(h.kind)) + " on " + std::to_string(id) + " at " + std::to_string(h.step) + ", " +
+                             std::to_string(h.rows) + " rows, flags " + std::to_string(h.flags) + ": " + want + " due, got ";
+    if (want == "epoch") {
+      if (!both_up(r, e) || open_count(r, 0) != 0 || r.s1->link->stats().last_failure != "invalid session transition") {
+        bad = said + "a connection that stayed";
+      }
+      for (const auto& kv : live) if (r.st0.knows(kv.first)) r.st0.close(kv.first);
+      live.clear();
+      r.inbox.clear();
+      greatest = sibling = 0;
+      continue;
+    }
+    // An answer is queued before the sibling's, and the second of these steps goes out after the first came back: what
+    // stage 1 had to say about this message is here by then.
+    Message m;
+    const bool answers = want != "silent";
+    const bool got = answers && r.answer(id, Ms(3000), &m);
+    std::string is = !got ? "silent" : m.h.kind == Kind::Ack ? "ack" : m.h.kind == Kind::Token ? "token" : code_name(Code(error_code(m)));
+    if (!answers && (!sib_step() || !sib_step())) bad = said + "a sibling that stopped";
+    const uint64_t after = r.s1->model.rows_run();
+    if (!r.inbox[id].empty()) is = "one answer too many";
+    if (is != want) bad = said + is + (got && m.h.kind == Kind::Error ? " (" + error_text(m) + ")" : "");
+    else if (after - runs != ran + (answers ? 0 : 2)) bad = said + std::to_string(after - runs) + " rows run";  // 2: the sibling's
+    else if (r.s1->model.rewinds() - rewinds != rewound) bad = said + "another rewind count";
+    else if (r.l0->epoch() != e) bad = said + "another connection";
+    if (bad.empty() && want == "token") {
+      Conv& c = live[id];
+      std::vector<Pick> picks;
+      uint32_t kept = 0;
+      const size_t fed = c.decode ? c.offered.size() : 0;
+      if (!decode_picks(m.payload, m.h.rows, &picks) || picks.size() < fed + 1) {
+        bad = said + "an unreadable TOKEN";
+        break;
+      }
+      while (kept < fed && picks[kept].token == c.offered[kept]) ++kept;
+      c.end = h.step + h.rows;
+      c.token = picks[kept].token;
+      c.pos = c.decode ? c.pos + kept + 1 : c.end;
+      const uint64_t room = c.ctx > c.pos ? c.ctx - c.pos - 1 : 0;
+      c.offered.clear();
+      for (size_t i = fed + 1; i < picks.size(); ++i) c.offered.push_back(picks[i].token);
+      if (c.offered.size() != std::min<uint64_t>(c.k, room)) bad = said + std::to_string(c.offered.size()) + " drafts offered";
+      if (fed) ++seen[kept ? "a draft kept" : "no draft kept"];
+      if (c.k && c.offered.empty()) ++seen["no draft offered"];
+      c.decode = true;
+    } else if (want == "ack") {
+      live[id].pos = live[id].end = h.step + h.rows;
+    } else if (answers) {
+      live.erase(id);
+    }
+    if (!live.count(id) && r.st0.knows(id)) r.st0.close(id);
+    if (bad.empty() && open_count(r, int(live.size())) != int(live.size())) bad = said + "another number of sessions";
+  }
+  std::string kinds;
+  for (const auto& kv : seen) kinds += " " + kv.first + " " + std::to_string(kv.second) + ",";
+  expect(bad.empty() && sent == 6000, "session fuzz: " + std::to_string(sent) + " messages answered as the table says" +
+                                          (bad.empty() ? "" : " (" + bad + ")"));
+  bool all = true;
+  for (const char* k : {"OPEN silent", "OPEN protocol_error", "OPEN context_limit", "OPEN unsupported", "OPEN oom", "ROWS ack",
+                        "ROWS token", "ROWS silent", "ROWS epoch", "ROWS protocol_error", "ROWS context_limit", "ROWS unsupported",
+                        "CLOSE silent", "CLOSE protocol_error", "CLOSE epoch", "CANCEL silent", "a draft kept", "no draft kept", "no draft offered"}) {
+    if (!seen.count(k)) {
+      all = false;
+      kinds += std::string(" MISSING ") + k;
+    }
+  }
+  expect(all, "session fuzz: every cell came up:" + kinds);
+  g_fragment = 0;
+  g_context = 1 << 20;
+}
+
 int main(int argc, char** argv) {
+  void* pc[1];
+  call_stack(pc, 1);  // loads its library now, not inside an allocation
   const std::string only = argc > 1 ? argv[1] : "";
   struct Case {
     const char* name;
     void (*fn)();
   } cases[] = {{"chain-order", test_chain_order}, {"chain-refuse", test_chain_refuse},
                {"chain-loss", test_chain_loss}, {"chain-relay", test_chain_relay}, {"chain-restart", test_chain_restart},
+               {"chain-loss-oom", test_chain_loss_oom}, {"chain-points", test_chain_points},
+               {"chain-disconnected", test_chain_disconnected}, {"server-attach-oom", test_server_attach_oom},
+               {"dial-oom", test_dial_oom}, {"open-oom", test_open_oom}, {"chain-wake", test_chain_wake},
                {"chain-backpressure", test_chain_backpressure}, {"dedicated-admission", test_dedicated_admission},
                {"payload", test_picks_payload}, {"single", test_single},   {"pair", test_pair},
+               {"quiescent-adoption", test_quiescent_adoption},
+               {"epoch-release", test_epoch_release}, {"pending-cleanup", test_pending_cleanup},
                {"wrong", test_wrong},           {"kill", test_kill},       {"pick", test_pick},
                {"run", test_run_record},        {"weights", test_weights_setting},
                {"cap", test_session_cap}, {"release", test_release},
@@ -1794,7 +4947,25 @@ int main(int argc, char** argv) {
                {"reuse-chunk", test_reuse_chunk_change},
                {"reuse-state-only", test_reuse_state_only}, {"reuse-budget-input", test_reuse_budget_input},
                {"reuse-live-evict", test_reuse_live_evict},   {"reuse-rows-bound", test_reuse_rows_bound},
-               {"reuse-state-only-copy-fail", test_reuse_state_only_copy_fail}};
+               {"reuse-state-only-copy-fail", test_reuse_state_only_copy_fail},
+               {"kept", test_kept}, {"draft-single", test_draft_single}, {"draft-pair", test_draft_pair},
+               {"draft-context", test_draft_context}, {"draft-states", test_draft_states},
+               {"draft-reuse-refused", test_draft_reuse_refused}, {"open-nesting", test_open_nesting},
+               {"admit-grammar", test_admit_grammar}, {"admit-grid", test_admit_unflagged_grid},
+               {"admit-resume-grid", test_admit_resume_grid}, {"admit-resume-forms", test_admit_resume_forms},
+               {"admit-draft-cap", test_admit_draft_cap},
+               {"admit-prompt-bounds", test_admit_prompt_bounds}, {"admit-offer-repeats", test_admit_offer_repeats},
+               {"admit-fresh-step", test_admit_fresh_step}, {"admit-rows", test_admit_rows_checked},
+               {"admit-order", test_admit_order}, {"admit-rows-state", test_admit_rows_state},
+               {"admit-startup", test_admit_startup},
+               {"rows-reply-oom", test_rows_reply_oom}, {"admit-oom-sweep", test_admit_oom_sweep},
+
+               {"fault-sweep", test_fault_sweep}, {"reconnect-sweep", test_reconnect_sweep},
+               {"sustained-oom", test_sustained_oom}, {"driver-sweep", test_driver_sweep}, {"arena-oom", test_arena_oom},
+               {"driver-early-oom", test_driver_early_oom}, {"model-error-oom", test_model_error_oom}, {"reuse-teardown", test_reuse_teardown},
+               {"session-fuzz", test_session_fuzz},
+               {"session-table", test_session_table}, {"retired-credit", test_retired_credit},
+               {"draft-position", test_draft_position}, {"open-order", test_open_order}};
   int ran = 0;
   for (const Case& c : cases) {
     if (only.empty() || only == c.name) {
