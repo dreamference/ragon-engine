@@ -79,7 +79,7 @@ Run run(const G53& f, const std::vector<int>& chunks, int drafted = 0, bool rebu
   if (drafted) {
     const int P = chunks.at(0);
     std::vector<int> plan{P};
-    for (int q = P, i = 0; q < T; ++i) plan.push_back(std::min(drafted, T - q)), q += std::min(1 + i % drafted, T - q);
+    for (int at = P, i = 0; at < T; ++i) plan.push_back(std::min(drafted, T - at)), at += std::min(1 + i % drafted, T - at);
     int keep_i = 0;
     for (size_t n = 0; n < plan.size(); ++n) {
       const int M = plan[n];
