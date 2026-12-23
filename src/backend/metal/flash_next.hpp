@@ -38,6 +38,27 @@ struct Scratch {
   View normed, low, up, inject, mixed, rounded, x, z, a, b, y, out;
 };
 
+constexpr uint32_t kStreams = 4;
+
+// What stands around every block of a layer: before it, the streams' norm and the gate that mixes them into one row;
+// after it, each stream's share of the output. Once more, without the shares, before the head.
+class GatedResidual {
+ public:
+  // `prefix` as "model.language_model.layers.0.attn_hyper_connection.". Throws as DeltaNetBlock does.
+  GatedResidual(const StageWeights& w, const MetalStageBuffers& buffers, const std::string& prefix, bool injects = true);
+  const Shape& shape() const { return shape_; }
+  // h [T][S][D] to scratch.mixed [T][D], and the shares to scratch.inject. Throws std::length_error, with nothing
+  // encoded, when h or the scratch rows are too small.
+  void mix(Queue& q, View h, const Scratch& scratch, uint32_t T) const;
+  // Adds out [T][D] to the streams, by the shares the last mix() wrote.
+  void inject(Queue& q, View out, View h, const Scratch& scratch, uint32_t T) const;
+
+ private:
+  Shape shape_;
+  View norm_;
+  Matrix down_, up_, inject_;
+};
+
 class DeltaNetBlock {
  public:
   // `layer` is the tensors' prefix, "model.language_model.layers.0.". Throws std::runtime_error for a tensor that is
@@ -48,11 +69,13 @@ class DeltaNetBlock {
   // Encodes the block on h [T][S][D], in place, and moves the state on by T tokens. Throws std::length_error, with
   // nothing encoded, when h, the state or a view of the scratch (of another shape, or fewer rows) is too small.
   void encode(Queue& q, View h, const State& state, const Scratch& scratch, uint32_t T) const;
+  void check(const State& state) const;  // throws std::length_error for a state too small, as encode() does
 
  private:
+  GatedResidual residual_;
   Shape shape_;
-  View norm_, conv_w_, A_log_, dt_bias_, out_norm_;
-  Matrix down_, up_, inject_, qkv_, z_, a_, b_, out_;
+  View conv_w_, A_log_, dt_bias_, out_norm_;
+  Matrix qkv_, z_, a_, b_, out_;
 };
 
 // h [T][S][D]: each token's row of the embedding matrix in all its streams. Writes S ids a token into `ids`, which no
@@ -63,7 +86,7 @@ void encode_embedding(Queue& q, const Shape& s, const Matrix& embedding, const u
 // of stage_ranges.hpp. Throws with nothing encoded: std::length_error for a view too small, std::runtime_error for a
 // scale outside that range.
 void encode_table_rows(Queue& q, View packed, View scales, float scale, uint32_t rows, uint32_t K, View out);
-// The operators of the block, on views the caller has sized.
+// The operators, on views the caller has sized.
 void encode_stream_norm(Queue& q, const Shape& s, View w, View h, View out, uint32_t T);
 // y [rows][N] = scale * W x for a BF16 matrix.
 void encode_bf16(Queue& q, const Matrix& m, View x, View y, uint32_t rows, float scale);
