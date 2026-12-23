@@ -5,12 +5,11 @@ import hashlib
 import json
 from pathlib import Path
 
-import numpy as np
-
 import g53bin
+import numpy as np
 import nvfp4
-from ref_layers import bf16, kda_layer, mhc_pre
 from fix_mhc import mhc_post_f32
+from ref_layers import bf16, kda_layer, mhc_pre
 from ref_real import P, Weights, block_norm, hc, kda_weights, swiglu_nvfp4
 
 
