@@ -53,6 +53,10 @@ inline Error own_memory(size_t* free_b, size_t* total_b, bool /*every_part*/ = f
   *free_b = *total_b = 0;
   return cudaSuccess;
 }
+// What the runtime takes of the host's memory beside `device` bytes of allocations: the driver's own records, 10 MiB a
+// GiB (a block of 1, 2, 4 and 6 GiB added 6, 20, 40 and 60 MiB to VmallocUsed on GB10), and 400 MiB for the context (172
+// MiB on the device) and the process around it (up to 222 MiB resident in an advisor stage).
+inline size_t runtime_bytes(size_t device) { return device / 1024 * 10 + (size_t(400) << 20); }
 template <typename T>
 inline Error device_alloc(T** p, size_t bytes) { return cudaMalloc(p, bytes); }  // cuda_runtime.h's T** overload
 inline constexpr Error (&device_free)(void*) = cudaFree;

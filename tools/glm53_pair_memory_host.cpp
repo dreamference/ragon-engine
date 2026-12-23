@@ -3,6 +3,8 @@
 
 namespace ragon::advisor {
 StageMemory stage_memory() {
-  return {ragon::serve::host_available_mb()};
+  StageMemory m{ragon::serve::host_available_mb()};
+  m.cold_mb = ragon::cold_cache_mb();
+  return m;
 }
 }  // namespace ragon::advisor

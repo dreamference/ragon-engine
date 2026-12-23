@@ -1,8 +1,8 @@
 // Checks of the safetensors loader and the weight upload (no GPU but for one, skipped without a device): a single
 // model.safetensors, a sharded checkpoint with its index, a named adapter file, the refusals (no checkpoint, a
 // truncated shard, a header longer than the file, offsets past the data), the positional reads the weight upload makes
-// (TensorView::read, eight threads at once) and the sizes of the upload's device blocks (load_block_bytes,
-// alloc_block); with a device, the uploader's slices from a block's front and end (alloc_back), no weights. The files
+// (TensorView::read, eight threads at once), the pages it drops from the file cache (Linux) and the sizes of the
+// upload's device blocks (load_block_bytes, alloc_block); with a device, the uploader's slices from a block's front and end (alloc_back), no weights. The files
 // are written to a fresh temporary directory, so the platform's mapping (mmap, or MapViewOfFile on Windows) is what is
 // exercised.
 #include <algorithm>
@@ -20,6 +20,7 @@
 
 #include "core/model.hpp"
 #include "core/safetensors.hpp"
+#include "file_cache.hpp"
 
 namespace fs = std::filesystem;
 
@@ -297,6 +298,32 @@ static void uploader_slices() {
   for (void* p : owned) (void)ragon::gpu::device_free(p);
 }
 
+#ifdef __linux__
+// A checkpoint's pages leave the file cache when asked, except the few around its mapped header. The file is in the
+// working directory: a file in a memory file system has no other copy and stays.
+static void releases_cache() {
+  const fs::path dir = fs::current_path() / ("safetensors-cache-" + std::to_string(std::random_device{}()));
+  fs::create_directories(dir);
+  const size_t n = size_t(64) << 20;
+  const std::vector<uint8_t> data = iota_bytes(n, 1);
+  write_shard(dir / "model.safetensors",
+              R"({"w":{"dtype":"U8","shape":[67108864],"data_offsets":[0,67108864]}})", data);
+  const std::string file = (dir / "model.safetensors").string();
+  {
+    const ragon::Checkpoint ck(dir.string());
+    std::vector<uint8_t> got(n);
+    const ragon::TensorView& w = ck.get("w");
+    w.file->read(w.offset, n, got.data(), 0);
+    EXPECT(ragon::test::cached_bytes(file) >= n);
+    ck.release_cache();
+    EXPECT(ragon::test::cached_bytes(file) <= n / 8);
+    w.file->read(w.offset, n, got.data(), 0);
+    EXPECT(got == data);
+  }
+  fs::remove_all(dir);
+}
+#endif
+
 int main() {
   const fs::path root =
       fs::temp_directory_path() / ("ragon-safetensors-tests-" + std::to_string(std::random_device{}()));
@@ -307,6 +334,9 @@ int main() {
     named_file(root / "adapter");
     refusals(root / "refusals");
     file_reads(root / "reads");
+#ifdef __linux__
+    releases_cache();
+#endif
     load_blocks();
     uploader_slices();
   } catch (const std::exception& e) {
