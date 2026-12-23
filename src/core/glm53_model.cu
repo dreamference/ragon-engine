@@ -1,6 +1,8 @@
 #include "core/glm53_model.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -13,6 +15,7 @@
 #include "core/glm53/linear_blocked.cuh"
 #include "core/glm53/mhc.cuh"
 #include "core/glm53/moe.cuh"
+#include "core/kernels.cuh"
 
 namespace ragon {
 namespace k = kernels::glm53;
@@ -29,6 +32,8 @@ size_t dsa_cache_bytes(const Glm53Config& c, int ctx) {
   return (size_t(ctx) * c.kv_lora_rank + size_t(ctx / c.index_kpool + 1) * c.index_head_dim +
           size_t(2) * c.index_kpool * c.index_head_dim) * 2;
 }
+
+size_t top2_bytes(int rows) { return (size_t(rows) * 4 + kernels::topk_scratch_floats(rows, 2)) * sizeof(float); }
 
 // The DSA scratch is shared by every DSA layer and the draft layer (a DSA layer too): a stage needs it when one of its
 // target layers is DSA or it holds the draft layer, which a stage of KDA layers alone can (layer 44 of 45 is KDA).
@@ -107,6 +112,10 @@ Glm53Model::Glm53Model(const Glm53Weights& w, int max_chunk, int max_context, in
     low_work_ = static_cast<float*>(alloc(k::draft_work_floats() * 4));
     scratch_bytes_ += k::draft_work_floats() * 4;
   }
+  if (w.stage().head) {
+    top2_ = static_cast<float*>(alloc(top2_bytes(max_chunk)));
+    scratch_bytes_ += top2_bytes(max_chunk);
+  }
   if (scratch_bytes_ != scratch_plan(c, w.stage(), max_chunk, max_context))
     throw std::logic_error("glm53 model: the scratch differs from scratch_plan()");
 }
@@ -119,6 +128,7 @@ size_t Glm53Model::scratch_plan(const Glm53Config& c, const Glm53Stage& st, int 
   size_t n = M * (kStreams + kStreams * kStreams + k::kHcParts) * 4 + k::moe_scratch_bytes(max_chunk);
   if (st.draft) bf += 4 * M * D;  // the draft layer's input [M][2D], residual and output
   if (st.low_head) n += k::draft_work_floats() * 4;
+  if (st.head) n += top2_bytes(max_chunk);
   if (needs_dsa(c, st)) {
     const size_t IH = c.index_heads, Id = c.index_head_dim;
     bf += M * (2 * size_t(c.q_lora_rank) + c.kv_lora_rank + 2 * Id + IH * Id + IH);
@@ -400,14 +410,44 @@ void Glm53Model::head(const gpu::bf16* streams, int M, float* logits, gpu::Strea
   std::visit([&](const auto& h) { k::linear_bf16_f32out(h_, M, h, c.vocab, c.hidden, logits, s); }, w_.lm_head());
 }
 
+std::vector<Glm53Top2> Glm53Model::top2(const float* logits, int rows) {
+  if (!top2_) throw std::logic_error("glm53 model: top2() on a stage without the head");
+  if (rows < 1 || rows > max_chunk_) throw std::invalid_argument("glm53 model: top2 of 1 to max_chunk rows");
+  const size_t n = size_t(rows) * 2;
+  kernels::topk_rows(logits, rows, w_.config().vocab, 2, top2_ + 2 * n, top2_, reinterpret_cast<int*>(top2_ + n),
+                     nullptr);
+  check(gpu::last_error(), "top 2");
+  std::vector<uint32_t> host(2 * n);
+  check(gpu::memcpy_sync(host.data(), top2_, host.size() * 4, gpu::kD2H), "top 2");
+  std::vector<Glm53Top2> out(rows);
+  for (size_t r = 0; r < out.size(); ++r) {
+    std::memcpy(out[r].value, &host[2 * r], 8);
+    std::memcpy(out[r].token, &host[n + 2 * r], 8);
+  }
+  return out;
+}
+
+uint32_t Glm53Model::draft_token(const float* logits) {
+  if (w_.low_head()) {
+    k::DraftKept kept;
+    check(gpu::memcpy_sync(&kept, low_kept_, sizeof kept, gpu::kD2H), "draft choice");
+    return k::draft_choice(kept);
+  }
+  const Glm53Top2 t = top2(logits, 1)[0];
+  if (!std::isfinite(t.value[0]) || t.token[0] < 0 || t.token[0] >= w_.config().vocab)
+    throw std::domain_error("the draft's best logit is " + std::to_string(t.value[0]) + " at " +
+                            std::to_string(t.token[0]) + ": no greedy pick");
+  return uint32_t(t.token[0]);
+}
+
 void Glm53Model::draft_mark(Glm53Session& ses, gpu::Stream s) {
   if (!w_.draft()) throw std::logic_error("glm53 model: draft_mark() without the draft layer");
   check(gpu::memcpy_async(ses.draft_mark_tail, ses.dsa.back().tail, k::kDsaTailBytes, gpu::kD2D, s), "draft mark");
   ses.draft_mark_pos = ses.draft_pos;
 }
 
-const k::DraftKept* Glm53Model::draft(const gpu::bf16* hidden, const uint32_t* next, int n, int pos, Glm53Session& ses,
-                                      float* logits, gpu::Stream s) {
+void Glm53Model::draft(const gpu::bf16* hidden, const uint32_t* next, int n, int pos, Glm53Session& ses,
+                       float* logits, gpu::Stream s) {
   const Glm53Draft* d = w_.draft();
   if (!d) throw std::logic_error("glm53 model: draft() without the draft layer");
   if (n < 1 || n > max_chunk_) throw std::invalid_argument("glm53 model: draft of 1 to max_chunk rows");
@@ -441,11 +481,12 @@ const k::DraftKept* Glm53Model::draft(const gpu::bf16* hidden, const uint32_t* n
   k::rmsnorm(dx_, d->head_norm, n, D, c.eps, dout_, s);
   ses.draft_pos = pos + n;
   const gpu::bf16* out = dout_ + size_t(n - 1) * D;
-  return std::visit(
-      [&](const auto& h) -> const k::DraftKept* {
-        if (const k::W2* low = w_.low_head()) return k::draft_step(out, *low, h, c.vocab, D, logits, low_work_, s);
-        k::linear_bf16_f32out(out, 1, h, c.vocab, D, logits, s);
-        return nullptr;
+  std::visit(
+      [&](const auto& h) {
+        if (const k::W2* low = w_.low_head())
+          low_kept_ = k::draft_step(out, *low, h, c.vocab, D, logits, low_work_, s);
+        else
+          k::linear_bf16_f32out(out, 1, h, c.vocab, D, logits, s);
       },
       w_.lm_head());
 }

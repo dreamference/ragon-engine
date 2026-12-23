@@ -41,8 +41,9 @@ Glm53Stage stage(int a, int b, bool draft, bool low = false) { return {1, a, b, 
 // A stage whose target layers are all KDA but which holds the draft layer plans and allocates the DSA scratch.
 void draft_only_scratch(const Glm53Config& c) {
   const Glm53Stage kda_draft = stage(44, 45, true), kda = stage(44, 45, false), dsa = stage(3, 4, false);
+  const Glm53Stage kda_headless = {1, 44, 45, false, false, false};  // `dsa` has no head either
   const size_t dsa_part = Glm53Model::scratch_plan(c, dsa, kChunk, kContext) -
-                          Glm53Model::scratch_plan(c, kda, kChunk, kContext);
+                          Glm53Model::scratch_plan(c, kda_headless, kChunk, kContext);
   const size_t draft_rows = 4 * size_t(kChunk) * c.hidden * 2;  // the draft layer's input [M][2D], residual, output
   check(Glm53Model::scratch_plan(c, kda_draft, kChunk, kContext) ==
             Glm53Model::scratch_plan(c, kda, kChunk, kContext) + dsa_part + draft_rows,

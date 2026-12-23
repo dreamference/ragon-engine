@@ -22,6 +22,8 @@ struct Glm53Session;
 
 namespace ragon::advisor {
 
+class Glm53Picks;
+
 class Glm53StageModel : public StageModel {
  public:
   // Loads layers [first, last] (inclusive, as the tool's --layers) of the checkpoint in `dir`: the embedding when
@@ -61,6 +63,7 @@ class Glm53StageModel : public StageModel {
   void run_rows(uint32_t session, const uint8_t* rows, uint32_t n) override;
   void read_rows(uint8_t* rows) override;
   std::vector<Pick> picks(uint32_t n) override;
+  void digests(std::vector<Pick>* picks) override;
   void rewind(uint32_t session, uint64_t pos) override;
   void draft(uint32_t session, uint32_t rows, const uint32_t* next, uint32_t k, uint32_t* out) override;
 
@@ -98,7 +101,7 @@ class Glm53StageModel : public StageModel {
   void* hidden_ = nullptr;   // [max_rows][4096] BF16: the final hidden the draft layer reads
   int draft_ = 0;
   uint32_t last_n_ = 0;
-  std::vector<float> host_logits_;
+  std::unique_ptr<Glm53Picks> picks_;  // the stage with the head
   // Context reuse: the layer counts and byte sizes of this stage's cache and state.
   struct ReuseSizes {
     int kda = 0, dsa = 0;

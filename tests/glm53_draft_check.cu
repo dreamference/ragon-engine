@@ -51,6 +51,7 @@ class Substituted : public StageModel {
   }
   void read_rows(uint8_t* r) override { s_.read_rows(r); }
   std::vector<Pick> picks(uint32_t n) override { return s_.picks(n); }
+  void digests(std::vector<Pick>* p) override { s_.digests(p); }
   void rewind(uint32_t id, uint64_t pos) override { s_.rewind(id, pos); }
   uint32_t kept[4] = {};
   std::vector<uint32_t> own;  // the stage's own drafts, before they are replaced

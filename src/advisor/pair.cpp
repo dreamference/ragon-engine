@@ -53,20 +53,27 @@ uint64_t fnv1a(const void* data, size_t bytes) {
   return h;
 }
 
-Pick pick_of(const float* l, size_t n) {
-  if (n == 0) throw std::invalid_argument("pick of an empty logit row");
-  size_t best = 0;
+uint64_t digest_of(const float* l, size_t n) {
   for (size_t i = 0; i < n; ++i) {
     if (!std::isfinite(l[i])) {
       throw std::domain_error("logit " + std::to_string(i) + " is " + std::to_string(l[i]) + ": no greedy pick");
     }
+  }
+  return fnv1a(l, n * sizeof(float));
+}
+
+Pick pick_of(const float* l, size_t n) {
+  if (n == 0) throw std::invalid_argument("pick of an empty logit row");
+  const uint64_t digest = digest_of(l, n);
+  size_t best = 0;
+  for (size_t i = 0; i < n; ++i) {
     if (l[i] > l[best]) best = i;
   }
   float second = -std::numeric_limits<float>::infinity();
   for (size_t i = 0; i < n; ++i) {
     if (i != best) second = std::max(second, l[i]);
   }
-  return {uint32_t(best), l[best] - second, fnv1a(l, n * sizeof(float))};
+  return {uint32_t(best), l[best] - second, digest};
 }
 
 SessionOpenError::SessionOpenError(const char* what) noexcept {
@@ -110,7 +117,10 @@ std::vector<Pick> head_answer(StageModel& stage, uint32_t session, DraftState& s
   drafts->clear();
   std::vector<Pick> picks;
   if (final) picks = stage.picks(drafted ? rows : 1);
-  if (st.k == 0) return picks;
+  if (st.k == 0) {
+    if (final) stage.digests(&picks);
+    return picks;
+  }
   std::vector<uint32_t> next;
   uint32_t read = rows;
   if (drafted) {
@@ -133,6 +143,7 @@ std::vector<Pick> head_answer(StageModel& stage, uint32_t session, DraftState& s
   const uint64_t room = limit > committed ? limit - committed - 1 : 0;
   drafts->resize(final ? uint32_t(std::min<uint64_t>(st.k, room)) : 0);
   stage.draft(session, read, next.data(), uint32_t(drafts->size()), drafts->data());
+  if (final) stage.digests(&picks);
   st.drafts = *drafts;
   return picks;
 }

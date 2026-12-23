@@ -45,6 +45,12 @@ struct Glm53Taps {
   const gpu::bf16* q_resid;
 };
 
+// The two largest logits of a row, the larger first and the lower token first among equals (topk.cu).
+struct Glm53Top2 {
+  float value[2];
+  int token[2];
+};
+
 // Where a session's device memory comes from (the device unless a test replaces it to fail an allocation).
 struct Glm53SessionMemory {
   virtual ~Glm53SessionMemory() = default;
@@ -87,11 +93,15 @@ class Glm53Model {
   // The draft layer (stage.draft) on n rows at its cache position `pos`: hidden [n][4096] BF16 (the target's final
   // hidden at positions pos.., or the previous draft step's output), next[n] the host ids of the tokens at pos+1..
   // Rows past `pos` are dropped first: pos is the session's draft_pos, or its draft_mark_pos. Writes draft_out()
-  // [n][4096] (the next draft step's hidden) and the last row's logits [vocab] F32. With stage.low_head those are the
-  // 2-bit copy's, and the return is where the device holds the 16 tokens to choose from (glm53/w2.hpp: draft_choice
-  // on the host gives the draft); without it nullptr.
-  const kernels::glm53::DraftKept* draft(const gpu::bf16* hidden, const uint32_t* next, int n, int pos,
-                                         Glm53Session& session, float* logits, gpu::Stream s);
+  // [n][4096] (the next draft step's hidden) and the last row's logits [vocab] F32: the head's, or with
+  // stage.low_head its 2-bit copy's.
+  void draft(const gpu::bf16* hidden, const uint32_t* next, int n, int pos, Glm53Session& session, float* logits,
+             gpu::Stream s);
+  // The top 2 of each of `rows` rows [vocab] of logits on the device, on the host (null stream; synchronises). A NaN is
+  // never among them; a row with fewer than two numbers leaves a token past the vocabulary.
+  std::vector<Glm53Top2> top2(const float* logits, int rows);
+  // The last draft()'s token from the logits it wrote. Throws std::domain_error when their best is not finite.
+  uint32_t draft_token(const float* logits);
   // Keeps the draft cache's tail at its current position: the drafts after it are steps the next draft() drops.
   void draft_mark(Glm53Session& session, gpu::Stream s);
   const gpu::bf16* draft_out() const { return dout_; }
@@ -119,6 +129,8 @@ class Glm53Model {
   bool keep_ = false;  // the current forward() keeps what rewind() needs
   gpu::bf16 *cat_ = nullptr, *dx_ = nullptr, *dout_ = nullptr;  // the draft layer's input [M][8192], residual, out
   float* low_work_ = nullptr;  // the 2-bit head's step: the kept tokens and the top-k lists
+  const kernels::glm53::DraftKept* low_kept_ = nullptr;  // where in it the last draft() left them
+  float* top2_ = nullptr;  // the last stage's top2(): values [max_chunk][2], tokens [max_chunk][2], the lists
   size_t scratch_bytes_ = 0;
   std::vector<void*> owned_;
   float *post_ = nullptr, *comb_ = nullptr, *hc_parts_ = nullptr;
