@@ -291,7 +291,6 @@ struct Job {
 
 struct Specials {
   int think_end = -1, im_start = -1, im_end = -1, newline = -1, blank_line = -1;
-  int call_open = -1, call_close = -1;  // `<tool_call>` and `</tool_call>` (StrayThinkEnd)
 };
 
 class Engine {
@@ -512,7 +511,7 @@ class Engine {
     ragon::StreamDecoder dec(tok_);
     StopScanner stops(req.stop);
     std::optional<StrayThinkEnd> stray;  // with thinking off
-    if (req.thinking_off && !bans_stops()) stray.emplace(sp_.think_end, sp_.call_open, sp_.call_close);
+    if (req.thinking_off && !bans_stops()) stray.emplace(sp_.think_end, req.tools);
     std::optional<RepetitionDetector> repeat;
     if (req.repetition.on()) repeat.emplace(req.repetition);
     std::mt19937_64 rng(req.sampling.seed ? req.sampling.seed : std::random_device{}());
@@ -555,12 +554,12 @@ class Engine {
       }
       ++produced;
       out.push_back(t);
-      if (tag == StrayThinkEnd::Is::Dropped) return produced < limit;
       if (req.logprobs) {  // the whole row is checked: a NaN never reaches the client
         const std::span<const float> r(row, size_t(V));
         ragon::require_finite(r);
         j.sink.logprobs(top_logprobs(r, t, req.top_logprobs));
       }
+      if (tag == StrayThinkEnd::Is::Dropped) return produced < limit;
       if (in_think) {
         ++reasoning;
         if (t == sp_.think_end) {
@@ -1532,8 +1531,6 @@ int main(int argc, char** argv, char** envp) {
     S.tok = &tok;
     Specials sp;
     sp.think_end = tok.token_id("</think>");
-    sp.call_open = tok.token_id("<tool_call>");
-    sp.call_close = tok.token_id("</tool_call>");
     sp.im_start = tok.token_id("<|im_start|>");
     sp.im_end = tok.token_id("<|im_end|>");
     if (const auto one = tok.encode("\n"); one.size() == 1) sp.newline = one[0];
