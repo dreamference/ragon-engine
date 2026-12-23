@@ -47,7 +47,7 @@ StageMemory sample() {
 #if defined(_WIN32) && defined(RAGON_BACKEND_HIP)
   return windows_memory([](long* f, long* t) {
     size_t free, total;
-    packed_check(gpu::own_memory(&free, &total));
+    packed_check(gpu::own_memory(&free, &total, true));
     *f = static_cast<long>(free >> 20);
     *t = static_cast<long>(total >> 20);
   });

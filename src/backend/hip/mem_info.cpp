@@ -109,8 +109,9 @@ Error shared_usage(size_t* bytes) {
 
 // own_memory: the adapter's dedicated video memory (a carve-out's size, or the 512 MB to 2 GB an integrated GPU keeps
 // when it borrows host memory) less what every process holds in it now. Total 0 when the usage is unreadable, so the
-// plan judges by host memory as it does without a carve-out.
-Error own_memory(size_t* free_b, size_t* total_b) {
+// plan judges by host memory as it does without a carve-out. When only a part of the usage is unreadable the rest
+// counts, so that a busy carve-out still refuses; a caller that must not admit on a partial sum asks for every_part.
+Error own_memory(size_t* free_b, size_t* total_b, bool every_part) {
   *free_b = *total_b = 0;
   IDXGIAdapter3* adapter = nullptr;
   LUID luid{};
@@ -122,7 +123,7 @@ Error own_memory(size_t* free_b, size_t* total_b) {
     std::fprintf(stderr, "memory info: the DXGI adapter description failed\n");
     return hipErrorUnknown;
   }
-  const long long used = adapter_dedicated_usage(static_cast<unsigned long>(luid.HighPart), luid.LowPart,
+  const long long used = adapter_dedicated_usage(static_cast<unsigned long>(luid.HighPart), luid.LowPart, every_part,
       [](const wchar_t* path, auto visit) { return read_counters(path, visit); });
   if (used < 0) {
     std::fprintf(stderr, "memory info: the adapter's dedicated usage is unreadable; the plan judges by host memory\n");

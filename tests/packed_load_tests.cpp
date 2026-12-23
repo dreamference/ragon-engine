@@ -95,7 +95,7 @@ void check_shared_pressure(StageMemory memory, size_t planned) {
 void check_dedicated_usage(StageMemory memory, size_t planned) {
   constexpr long long mib = 1LL << 20;
   auto reading = [&](long long second, bool second_valid, bool other_valid = true, bool first = true) {
-    return ragon::gpu::adapter_dedicated_usage(0, 0xABC1, [&](std::wstring_view path, auto visit) {
+    return ragon::gpu::adapter_dedicated_usage(0, 0xABC1, true, [&](std::wstring_view path, auto visit) {
       if (path != LR"(\GPU Adapter Memory(*)\Dedicated Usage)") return false;
       if (first) {
         visit(L"luid_0x00000000_0x0000abc1_phys_0", 256 * mib, true);

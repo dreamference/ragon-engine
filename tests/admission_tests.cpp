@@ -9,6 +9,7 @@
 #include <utility>
 #include <nlohmann/json.hpp>
 
+#include "backend/hip/process_shared.hpp"
 #include "serve/admission.hpp"
 
 using namespace ragon::serve;
@@ -226,6 +227,20 @@ void memory_judged() {
       start_plan(c, kWeights, scratch, true, 1, 32768, busy.avail_mb, busy.reserve_mb, {true, store, 2048}, busy.name())
           .refusal;
   check(why.find("MB of the GPU's own memory is available") != std::string::npos, "busy carve-out: memory named");
+  // Windows, 64 GiB, 48 GiB held: with one part of the usage unreadable the server still refuses by what it can read,
+  // while the advisor (every_part) has no reading at all.
+  auto held = [](bool every_part, bool first = true, bool second = false) {
+    return ragon::gpu::adapter_dedicated_usage(0, 0xABC1, every_part, [&](const wchar_t*, auto visit) {
+      visit(L"luid_0x00000000_0x0000ABC1_phys_0", 49152LL << 20, first);
+      visit(L"luid_0x00000000_0x0000ABC1_phys_1", 1024LL << 20, second);
+      return true;
+    });
+  };
+  check(held(false, true, true) == 50176LL << 20 && held(true, true, true) == 50176LL << 20, "both parts summed");
+  check(held(false) == 49152LL << 20 && held(true) < 0, "one part unreadable: the rest, or no reading");
+  check(held(false, false) < 0 && held(true, false) < 0, "nothing readable: no reading");
+  const MemoryBudget part = memory_budget(fixed, 65536 - long(held(false) >> 20), 65536, 58000, kReserve);
+  check(part.device && !start(part, 1, 32768).refusal.empty(), "busy carve-out, one part unreadable: refused");
 
   // Borrowed: 2 GiB of its own does not hold the weights, so the host judges with --host-reserve-mb; the plan and the
   // sizes are the ones the host alone gives (the plan before).
