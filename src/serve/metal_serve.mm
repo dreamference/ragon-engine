@@ -291,6 +291,7 @@ struct Job {
 
 struct Specials {
   int think_end = -1, im_start = -1, im_end = -1, newline = -1, blank_line = -1;
+  int call_open = -1, call_close = -1;  // `<tool_call>` and `</tool_call>` (StrayThinkEnd)
 };
 
 class Engine {
@@ -510,6 +511,8 @@ class Engine {
     const int limit = req.max_tokens > 0 ? std::min(req.max_tokens, ctx_left) : ctx_left;
     ragon::StreamDecoder dec(tok_);
     StopScanner stops(req.stop);
+    std::optional<StrayThinkEnd> stray;  // with thinking off
+    if (req.thinking_off && !bans_stops()) stray.emplace(sp_.think_end, sp_.call_open, sp_.call_close);
     std::optional<RepetitionDetector> repeat;
     if (req.repetition.on()) repeat.emplace(req.repetition);
     std::mt19937_64 rng(req.sampling.seed ? req.sampling.seed : std::random_device{}());
@@ -545,12 +548,14 @@ class Engine {
         else if (!con->terminated() && !con->accept(t))
           throw ragon::ConstraintError("structured output: the grammar refuses token " + std::to_string(t));
       }
-      if (std::find(stop_ids_.begin(), stop_ids_.end(), t) != stop_ids_.end()) {
+      const StrayThinkEnd::Is tag = stray ? stray->token(t) : StrayThinkEnd::Is::Text;
+      if (std::find(stop_ids_.begin(), stop_ids_.end(), t) != stop_ids_.end() || tag == StrayThinkEnd::Is::End) {
         finish = "stop";
         return false;
       }
       ++produced;
       out.push_back(t);
+      if (tag == StrayThinkEnd::Is::Dropped) return produced < limit;
       if (req.logprobs) {  // the whole row is checked: a NaN never reaches the client
         const std::span<const float> r(row, size_t(V));
         ragon::require_finite(r);
@@ -573,7 +578,9 @@ class Engine {
           newlines_after_think = 0;
         }
       }
-      const std::string ready = stops.push(dec.push(t));
+      std::string text = dec.push(t);
+      if (stray) text = stray->text(std::move(text));
+      const std::string ready = stops.push(text);
       if (!ready.empty()) j.sink.text(ready);
       if (stops.stopped()) {
         finish = "stop";
@@ -1525,6 +1532,8 @@ int main(int argc, char** argv, char** envp) {
     S.tok = &tok;
     Specials sp;
     sp.think_end = tok.token_id("</think>");
+    sp.call_open = tok.token_id("<tool_call>");
+    sp.call_close = tok.token_id("</tool_call>");
     sp.im_start = tok.token_id("<|im_start|>");
     sp.im_end = tok.token_id("<|im_end|>");
     if (const auto one = tok.encode("\n"); one.size() == 1) sp.newline = one[0];
