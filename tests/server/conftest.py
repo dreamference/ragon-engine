@@ -73,12 +73,11 @@ class Server:
                     name = None
             return r.status, events
 
-    def open_stream(self, path, body, timeout=TIMEOUT):
-        """Starts a streaming request and returns the open response, for tests that disconnect early. No single read
-        of it waits longer than `timeout`."""
+    def open_stream(self, path, body):
+        """Starts a streaming request and returns the open response, for tests that disconnect early."""
         req = urllib.request.Request(self.url + path, data=json.dumps(body).encode(),
                                      headers={"Content-Type": "application/json"})
-        reply = urllib.request.urlopen(req, timeout=timeout)
+        reply = urllib.request.urlopen(req, timeout=TIMEOUT)
         assert reply.status == 200, f"{path} answered {reply.status}"
         return reply
 
