@@ -21,7 +21,7 @@ from pathlib import Path
 SYMBOLS = "ABCDEFGHIJKLMNOP"
 END = "."  # a record's value that ends the answer
 SPECIAL = ["<|im_start|>", "<|im_end|>", "<think>", "</think>", "<|image_pad|>", "<|endoftext|>", "<|draft|>"]
-EOS, DRAFT = 257, 262
+EOS, THINK_END, DRAFT = 257, 259, 262
 RECORDS = [f"<{key}:{value}>" for key in SYMBOLS for value in SYMBOLS + END]
 VOCAB = 640
 HIDDEN, INTERMEDIATE = 1024, 1024  # the RMSNorm kernels take widths divisible by 1024
@@ -170,9 +170,10 @@ def write_blank(directory: Path, max_context: int, vocab: int, eos: int) -> None
     t.write(directory, holes={"model.embed_tokens.weight": [vocab, HIDDEN], "lm_head.weight": [vocab, HIDDEN]})
 
 
-def write_target(directory: Path, max_context: int, twins: str = "", trap: str = "") -> None:
+def write_target(directory: Path, max_context: int, twins: str = "", trap: str = "", tag: bool = False) -> None:
     """`twins`: for each symbol another character with the same weights, so the two always score the same. `trap`: the
-    symbol after which one token that is never written, "!", scores minus infinity."""
+    symbol after which one token that is never written, "!", scores minus infinity. `tag`: "</think>" always scores twice
+    the answer."""
     directory.mkdir(parents=True, exist_ok=True)
     write_tokenizer(directory)
     write_config(directory, max_context, VOCAB, EOS, ["linear_attention", "full_attention"])
@@ -194,7 +195,9 @@ def write_target(directory: Path, max_context: int, twins: str = "", trap: str =
     t.bf16("model.embed_tokens.weight", [VOCAB, HIDDEN], embedding)
     t.bf16("model.norm.weight", [HIDDEN], {TRAP: 1e37} if trap else {})
     t.bf16("lm_head.weight", [VOCAB, HIDDEN], {token * HIDDEN + ANSWER + i: 1.0 for token, i in [*zip(answers, range(17)), *pairs]}
-           | ({ord("!") * HIDDEN + TRAP: -4.0} if trap else {}))
+           | ({ord("!") * HIDDEN + TRAP: -4.0} if trap else {})
+           # The drafter shares this head and sees all sixteen symbols at once: its flag brings the tag back to their score.
+           | ({THINK_END * HIDDEN + ANSWER + i: 2.0 for i in range(17)} | {THINK_END * HIDDEN + FLAG: -31.0} if tag else {}))
     for layer in ("model.layers.0.", "model.layers.1."):
         add_block(t, layer)
 
@@ -230,8 +233,9 @@ def write_target(directory: Path, max_context: int, twins: str = "", trap: str =
     t.write(directory)
 
 
-def write_drafter(directory: Path, twins: str = "") -> None:
-    """One layer of zeros: what it proposes is the two guesses in the selector's codebooks. `twins`: see write_target."""
+def write_drafter(directory: Path, twins: str = "", tag: bool = False) -> None:
+    """One layer of zeros: what it proposes is the two guesses in the selector's codebooks. `twins`: see write_target.
+    `tag`: it also proposes "</think>", before both guesses after every other symbol and between them after the rest."""
     directory.mkdir(parents=True, exist_ok=True)
     head_dim, heads, rank, groups = 128, 4, 256, HIDDEN // 16
     (directory / "config.json").write_text(json.dumps({
@@ -265,6 +269,8 @@ def write_drafter(directory: Path, twins: str = "") -> None:
         before[ord(symbol) * rank + i] = 1.0
         for guess, score in zip(guesses(symbol), (1.0, 0.9)):
             after[ord(guess) * rank + i] = score
+        if tag:
+            after[THINK_END * rank + i] = 1.1 if i % 2 else 0.95
     before.update({ord(twin) * rank + i: 1.0 for i, twin in enumerate(twins)})
     t.bf16("candidate_selector.hidden_projection.weight", [rank, HIDDEN],
            {row * HIDDEN + FLAG: 1.0 for row in range(rank)})
