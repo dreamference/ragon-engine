@@ -172,6 +172,46 @@ mismatch is a bug and closes the link.
 | Total, `--weights bf16` | ~97.8 GB | ~96.7 GB |
 | Safe limit (MemAvailable - 16 GiB, spec 6.4) | 113.4 GB on an idle box | 113.4 GB |
 
+### What a start needs
+
+A stage of the pair loads only when `available - cold - plan >= 10,240 MiB`; otherwise it exits with code 75 and says how
+much is missing. While it loads and serves it exits with the same code once MemAvailable is below 8,192 MiB.
+
+- `available` is MemAvailable.
+- `cold` is what filling the file cache still takes off MemAvailable: the zones' low watermarks (3,515 MiB on a DGX Spark
+  with `vm.min_free_kbytes` 1048576 and `vm.watermark_scale_factor` 200) less half of the file cache, at least 0. Both
+  figures of `/proc/meminfo` come from one read; the watermarks are read before and after it, and the higher counts.
+- `plan` is the weights, the load's staging, the scratch, the conversations, the reuse store and the GPU runtime's own
+  memory. Each side is counted in whole MiB, the plan and `cold` rounded up.
+
+MiB available that the program asks for, at the cut 24, chunks of 512 and 65,536 tokens (`glm53_pair_starts` checks the
+first column). "Full" is a file cache of at least twice the low watermarks, "empty" none.
+
+| Weights | Box | Arm | Full | Empty |
+|---|---|---|---|---|
+| bf16 | 0 | no drafts | 103,007 | 106,522 |
+| bf16 | 0 | 3 drafts | 103,241 | 106,756 |
+| bf16 | 0 | 3 drafts, 2,048 MiB of store | 105,309 | 108,824 |
+| bf16 | 1 | no drafts | 103,147 | 106,662 |
+| bf16 | 1 | 3 drafts | 109,779 | 113,294 |
+| bf16 | 1 | 3 drafts, 1,712 MiB of store | 110,131 | 113,646 |
+| w8 | 0 | no drafts | 99,902 | 103,417 |
+| w8 | 0 | 3 drafts | 100,135 | 103,650 |
+| w8 | 0 | 3 drafts, 2,048 MiB of store | 102,203 | 105,718 |
+| w8 | 1 | no drafts | 100,428 | 103,943 |
+| w8 | 1 | 3 drafts | 106,915 | 110,430 |
+| w8 | 1 | 3 drafts, 1,712 MiB of store | 107,267 | 110,782 |
+
+**A raised low watermark.** When memory is fragmented the kernel adds a "boost" to a zone's low watermark (`boost` in
+`/proc/zoneinfo`, in pages), up to 8,964 MiB on a DGX Spark, and takes it off MemAvailable like the rest of the watermark.
+It counts in full: "Empty" rises by the boost, and "full" then means twice the raised watermark. The kernel takes the boost
+back when it next reclaims memory. A box that does not run short of memory does not reclaim, and one kept 8,964 MiB for
+over an hour while programs of 24 GiB came and went. Linux takes the watermark off twice, for the file cache and for
+reclaimable kernel memory, so up to twice the boost comes back when it ends. A start that lacks no more than that (and 1 MiB
+for rounding) says so and waits up to 30 s for the boost to fall; it loads only once a new reading fits in full, and one that
+lacks more is refused at once. The refusal names the boost and the command that ends it: as root, `sysctl -w` writes
+`vm.watermark_scale_factor` its own value again, and the kernel then sets its watermarks anew without a boost.
+
 **How the BF16 matrices are held** (`--weights`, one setting for both stages; `docs/stage-link.md` section 7 refuses
 a mixed pair). `bf16`, the default, stores the checkpoint's bytes. `w8`, chosen with `--weights w8` on both boxes,
 stores every rank-2 BF16 tensor at 8 bits with one F32 scale a row (`src/core/glm53/w8.cuh`, the Windows pair's

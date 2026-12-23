@@ -82,6 +82,7 @@ struct Request {
   SamplingParams sampling;
   std::vector<std::string> stop;
   bool reasoning = true;            // the prompt ends inside <think> (chat with thinking on)
+  bool thinking_off = false;        // the prompt ends after an empty think block (thinking off): StrayThinkEnd
   json tools = json::array();
   std::vector<std::string> custom_tools;  // Responses `type: custom` tools, offered as one-parameter functions
   // Responses `type: namespace` function tools (parse_responses_request with `namespaces`): name -> namespace.
@@ -303,6 +304,45 @@ class OutputParser {
   json tools_;
   std::string buf_;
   FenceTracker fence_;
+};
+
+// A token of the answer: its id, the text it adds (for StrayThinkEnd), and its logprobs when the request asked for them.
+struct AnswerToken {
+  int id;
+  std::string text;
+  std::vector<TokenLogprob> top;
+};
+
+// A `</think>` the model writes with thinking off. The prompt then ends after an empty think block, yet the model
+// sometimes closes one again after its answer and answers once more, up to its token cap (40 of 470 turns). So the
+// tag's token ends the answer, as an end-of-turn token does, where it is the first thing on its line and something
+// visible came before it. Any other one is text, and so are letters that spell the tag: they are other tokens.
+//
+// After 1 of 24 tool results the model wrote text, the tag and then a call. So the tag waits, with the whitespace after
+// it, for what follows: `<tool_call` or `<function=` sends all of it on. Anything else ends the answer at the tag, and so
+// do kMaxHeld tokens without a visible character: a client that has left is only noticed when something is sent.
+//
+// The rule holds only while the answer is plain prose, for a lost part is worse than a tag shown. The first sign of
+// code or of a tool call makes every later tag text: a backtick, three tildes, a line indented by a tab or four spaces,
+// `<tool_call` or `<function=`. That leaves 5 of the 40 as they were.
+class StrayThinkEnd {
+ public:
+  static constexpr int kMaxHeld = 16;  // the tag included
+  explicit StrayThinkEnd(int think_end) : think_end_(think_end) {}  // the id of `</think>`, -1 without one
+  // The next token, one of at most `room` that the answer may still send: the tokens to send now, none while the tag
+  // waits.
+  std::vector<AnswerToken> push(AnswerToken token, int room);
+  bool ended() const { return ended_; }                     // the answer ends before the tokens held
+  int held() const { return static_cast<int>(held_.size()); }  // the tag and those after it, never sent if it ends here
+
+ private:
+  void read(const std::string& text);
+  int think_end_;         // -1 once every later tag is text
+  bool visible_ = false;  // something but whitespace and tags was written
+  bool ended_ = false;
+  std::string line_;      // the current line so far
+  std::vector<AnswerToken> held_;
+  std::string after_;     // what follows the tag, from its first visible character on
 };
 
 std::string new_id(const std::string& prefix);

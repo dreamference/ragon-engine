@@ -55,11 +55,10 @@ host glm53_manifest
 gpu glm53_mhc
 gpu glm53_moe
 host glm53_nvfp4
-host glm53_pair_draft_reuse
-host glm53_pair_draft_reuse_exit
 host glm53_pair_help
 host glm53_pair_options
 host glm53_pair_options_exit
+host glm53_pair_starts
 host glm53_pair_unknown_option
 host glm53_pair_weights_default
 host glm53_pair_weights_w8

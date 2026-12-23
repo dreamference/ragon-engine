@@ -99,6 +99,9 @@
 /src/backend/hip/process_shared.hpp @dreamference/engine
 /src/advisor/pair_run.cpp @dreamference/engine
 /src/advisor/pair_run.hpp @dreamference/engine
+/src/advisor/stage_start.hpp @dreamference/engine
+/src/backend/error.hpp @dreamference/engine
+/tests/device_fixture/backend/runtime.hpp @dreamference/engine
 /bench/glm53_linear/bench.cu @dreamference/engine
 /bench/glm53_linear/bench_faults.py @dreamference/engine
 /bench/glm53_linear/bench_fixture.cpp @dreamference/engine
@@ -167,3 +170,4 @@
 /tests/ctest_classes.txt @dreamference/engine
 /tests/ctest_classes_backends.cmake @dreamference/engine
 /tests/ctest_classes_backends.py @dreamference/engine
+/tests/file_cache.hpp @dreamference/engine

@@ -48,10 +48,15 @@ Glm53Weights::Glm53Weights(const std::string& dir, const Glm53Config& cfg, const
     : Glm53Weights(cfg, stage, format) {
   const Checkpoint ck(dir, local_shards);
   const Glm53LoadPlan plan = Glm53Weights(ck, cfg, stage, format).plan_;
+  // Rule: the weight block, and the run buffers taken after this, find no cached page of the checkpoint. A large block
+  // that has to reclaim file cache makes the kernel raise its watermarks for a second or two, and it then reports up to
+  // 4.6 GiB less available memory than there is: enough for the memory watchdog to stop a stage that fits.
+  ck.release_cache();
   up_ = std::make_unique<Uploader>(allocations_);
   up_->expect(plan.held);
   walk(ck);
   up_->done();
+  ck.release_cache();
   for (const Packed& p : packed_) {
     std::vector<float> s(p.rows);
     check(gpu::memcpy_sync(s.data(), p.scales, s.size() * sizeof(float), gpu::kD2H), "scales of " + p.name);

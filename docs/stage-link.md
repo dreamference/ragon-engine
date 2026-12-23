@@ -51,8 +51,7 @@ valid UTF-8 and its `\u` escapes decode to Unicode (a surrogate only as a pair);
 an empty payload, and then only JSON whitespace follows the object; anything else is refused with `ERROR`; a named N
 is 1 to the context (with drafts the smaller of the receiver's and C; `ERROR` `context_limit` above it) and K at most
 what the receiver was loaded to draft (`ERROR` `unsupported` above it; a receiver without a draft layer drafts none); with
-`RESUME`, `step` is the largest position the session may resume from and the JSON is the reuse offer of section 7,
-which asks for no drafts),
+`RESUME`, `step` is the largest position the session may resume from and the JSON is the reuse offer of section 7),
 `ROWS` (`rows x row_bytes`), `ACK` (a non-final chunk is done), `TOKEN` (`rows` picks of 16 bytes: the token id `u32`, its logit's lead over the runner-up `f32` and an FNV-1a digest `u64` of the row's F32 logits; `link/frame.hpp` `Pick`), `CANCEL`,
 `CLOSE`, `ERROR` (`u32` code + text).
 
@@ -164,13 +163,17 @@ sets the last, `bf16` (the default: as the checkpoint stores them) or `w8` (8 bi
 packing; `docs/glm53-advisor-seq.md` section 6 says when it pays off), the same on both stages: the two give
 different answers, so the run identity below names it too.
 Stage 1 holds at most four conversations per connection (each holds
-its cache); one more `OPEN` is answered by `ERROR` `oom`. Stage 1 admits or refuses every `OPEN`, `ROWS`, `CLOSE` and
+its cache); one more `OPEN` is answered by `ERROR` `oom`. With `--draft` and `--reuse-mb` together, the second box holds
+two conversations at a time instead of four; a third is refused with `oom` until one ends. With one of the two options,
+or neither, it holds four. The number is the same for every conversation, with drafts or without, and the memory plan
+counts exactly it. Stage 1 admits or refuses every `OPEN`, `ROWS`, `CLOSE` and
 `CANCEL` by one function per kind (`src/advisor/admission.hpp`) that reads the message in place against the loaded limits
 and the conversation's state, allocates nothing, and comes before anything is copied, opened, restored, rewound or run.
 The first of these passes that fails gives the `ERROR`'s code, so a request that is wrong in two ways always gets the
 same one:
 
-1. `protocol`: the form (the rules of section 2 and of the offer below, a drafted prompt's ids below the vocabulary) and
+1. `protocol`: the form (the rules of section 2 and of the offer below, a drafted prompt's ids below the vocabulary, also in
+   an offer) and
    the place in the conversation. `ROWS` start at the committed position; the prompt's chunks carry no `DRAFT`, never
    pass the named length and carry `FINAL` exactly at it; a decode step is `FINAL` with one row and the drafts the last
    `TOKEN` offered, `DRAFT` exactly in a conversation with drafts. `CLOSE` and `CANCEL` have no flags, step, rows or bytes.
@@ -226,15 +229,25 @@ restarted holds less and the pair resumes from what both hold, or from 0. A rest
 the answer: stage 1 opens the conversation again and answers `ACK` 0 (`ERROR` `oom` if no memory is left for it, as at
 the first opening); stage 0, whose peer already stands at the point,
 sends `CANCEL` and a new `OPEN` (a new session number) with `RESUME`, `step` 0 and an empty `have`. The flag alone asks for reuse: an `OPEN`
-without it is the plain exchange, its payload read only for drafts (section 2) and not answered. Speculation does not resume: a flagged
-`OPEN` whose leading JSON object names `draft` at its top level (whatever the values hold), or does not read by JSON's grammar to its closing brace (text that is not JSON, nesting past 32: the key could follow), is refused (`ERROR` protocol, opening nothing) by every stage 1, with a
-store or without one; a stage 1 with a store loads no draft layer (it drafts none, so an unflagged `OPEN` with drafts
-is `ERROR` `unsupported` there); and the pair tool refuses `--draft` with `--reuse-mb`, because the store holds no
-cache of the draft layer. Every stage 1, with a store or without one, then answers a flagged `OPEN` by `ERROR`,
-opening nothing, unless its JSON is exactly the offer: these members, each once and no others at either level, only
-JSON whitespace after it, every number a JSON unsigned integer (no fraction, no sign; ids and points within 32 bits),
-`prompt_tokens` 1 to the receiver's context (`context_limit` above it), a stride above 0 (with a store, its own),
-`prompt_tokens` ids, at most `prompt_tokens / stride` points on the grid below `prompt_tokens`, largest first, and
-`step` equal to the first point (0 when none). A stage without a store answers such an `OPEN` by `ACK` 0. A reused prompt's chunks must start on stage 1's chunk grid and be full, but for the
+without it is the plain exchange, its payload read only for drafts (section 2) and not answered. Every stage 1, with a
+store or without one, answers a flagged `OPEN` by `ERROR`, opening nothing, unless its JSON is exactly the offer: these
+members, each once and no others at either level, only JSON whitespace after it, every number a JSON unsigned integer (no
+fraction, no sign; ids and points within 32 bits), `prompt_tokens` 1 to the receiver's context (`context_limit` above
+it), a stride above 0 (with a store, its own), `prompt_tokens` ids, at most `prompt_tokens / stride` points on the grid
+below `prompt_tokens`, largest first, and `step` equal to the first point (0 when none). A stage without a store answers
+such an `OPEN` by `ACK` 0.
+
+A conversation with drafts resumes too. Its offer also carries `"draft":K,"context":C` (both or neither, K 1 to 64, C at
+least 1) beside `prompt_tokens`, and every id is below the vocabulary; the passes above judge it in their order, so a bad
+id in a prompt over the context is `protocol`, a K too large in one is `context_limit`, and a K too large with no free
+place is `unsupported`. Stage 1 then reads the prompt's ids for its draft layer from the offer's `tokens`, whether it
+resumes, holds nothing or has no store. For a point at n it also stores the draft layer's cache, row p under position
+p + 4 (the row reads the token at p + 1, so under p it could serve another prompt), and the final hidden rows n-4 to n-1;
+a restore copies the rows 0 to n-5 and runs the draft layer over the last four with the new prompt's tokens. `ACK` n goes
+out only after all of it, the device's error check included. Stage 1 stores a point only if the draft layer has read the
+prompt up to it: a conversation without drafts resumes from the points a drafting stage 1 holds but stores none there, so
+the first conversation with drafts after it reads the prompt from its last drafted point, or from 0. Out of memory while
+storing ends that answer with `oom` and empties that box's store.
+A reused prompt's chunks must start on stage 1's chunk grid and be full, but for the
 one that ends the prompt, and none runs past `prompt_tokens` (`ERROR` protocol otherwise): a stored point is only right for runs of its chunk history.
 The manifest names reuse and the chunk (`reuse 2048 chunk 512`), so stages that differ in either do not pair.
