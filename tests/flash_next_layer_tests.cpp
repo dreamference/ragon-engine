@@ -2,9 +2,9 @@
 // the published model code's values on two small layers (tiny_layers.safetensors): a DeltaNet layer with the n-gram
 // table's injection, and a sparse-attention layer whose budget of 8 groups is passed at token 36 of 60. Streams within
 // the bound, experts and key groups the same numbers; each fault of flash_next::LayerFault must leave the bound.
-// With a checkpoint's directory and a file of make_layer_fixtures.py: its layers up to LAST - 1, on 2,600 tokens, in
-// float64 and in float32, against the published streams, experts and key groups of six rows; prints how far the two
-// precisions part, which is what bounds a run of the kernels over many layers. Host only.
+// With a checkpoint's directory and a file of double_layers.py: its layers up to LAST - 1, each from given streams on
+// 2,600 tokens, in float64 against the published code in float64; and in float32, to show what the coarse rounding of
+// activations makes of the last bits. Host only.
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -110,71 +110,47 @@ void small(const std::string& dir) {
   check(got == y, "activations rounded to NVFP4: the values of the packed format's definition");
 }
 
-// The six rows of a range's fixture. in [T][W]; the runs hold every row.
+// Layers of the checkpoint, each from given streams, every token: the reference in float64 against the published code in
+// float64 (double_layers.py), and in float32, which shows what the coarse rounding of activations makes of the last bits.
 void real(const std::string& dir, const std::string& file, int stop) {
   const Tensors t(dir), f(file);
-  int first = 48, last = 0;
-  for (const auto& [name, _] : f.all())
-    if (name.starts_with("out.experts.")) first = std::min(first, std::stoi(name.substr(12))), last = std::max(last, std::stoi(name.substr(12)) + 1);
-  last = std::min(last, stop);
-  const auto tokens = f.ints("tokens"), chunks = f.ints("chunks"), rows = f.ints("rows");
+  const auto chunks = f.ints("chunks");
   constexpr size_t D = 2560, W = 4 * D;
-  std::vector<float> in, table;
-  if (first == 0) {
-    for (const int64_t id : tokens) {
-      const auto e = t.raw("model.language_model.embed_tokens.weight", uint64_t(id) * D * 2, D * 2);
-      for (size_t i = 0; i < W; ++i) {
-        const uint32_t u = uint32_t(e[2 * (i % D)] | e[2 * (i % D) + 1] << 8) << 16;
-        float v;
-        std::memcpy(&v, &u, 4);
-        in.push_back(v);
+  const Tensors rows(dir + "/table_rows.safetensors");
+  const auto codes = rows.raw("codes"), scales = rows.raw("scales");
+  const float scale = rows.floats("scale")[0];
+  std::vector<float> table;
+  for (size_t i = 0; i < codes.size() * 2; ++i) table.push_back(float(e2m1(i % 2 ? codes[i / 2] >> 4 : codes[i / 2] & 15) * e4m3(scales[i / 16])) * scale);
+  const std::vector<double> table2(table.begin(), table.end());
+  for (int i = 0; i < stop && f.all().contains("in.streams." + std::to_string(i)); ++i) {
+    const std::string n = std::to_string(i);
+    const Layer l(t, kLayers + n + ".");
+    const auto in = f.floats("in.streams." + n), y = f.floats("all.streams." + n);
+    const std::vector<double> want(y.begin(), y.end());
+    const auto ten = f.ints("all.experts." + n), over = f.ints("over." + n);
+    const auto picked = l.sparse ? f.ints("all.groups." + n) : std::vector<int64_t>();
+    const size_t T = in.size() / W;
+    const auto compare = [&](const auto& got) {
+      size_t outside = 0, others = 0, groups = 0;
+      std::vector<double> off(T);
+      for (size_t k = 0; k < T; ++k) {
+        const auto row = [&](const auto& v) { return std::vector<double>(v.begin() + long(k * W), v.begin() + long((k + 1) * W)); };
+        off[k] = worst(row(got.h), row(want), D), outside += !(off[k] <= kStreams);
+        std::vector<int64_t> mine(got.experts.begin() + long(k * 10), got.experts.begin() + long(k * 10 + 10));
+        std::sort(mine.begin(), mine.end());
+        others += !std::equal(mine.begin(), mine.end(), ten.begin() + long(k * 10));
+        if (l.sparse)
+          for (size_t j = 0; j < 512 && picked[k * 512 + j] >= 0; ++j) groups += !std::binary_search(got.groups[k].begin(), got.groups[k].end(), uint32_t(picked[k * 512 + j]));
       }
-    }
-    const Tensors r(dir + "/table_rows.safetensors");
-    const auto codes = r.raw("codes"), scales = r.raw("scales");
-    const float scale = r.floats("scale")[0];
-    for (size_t i = 0; i < codes.size() * 2; ++i) table.push_back(float(e2m1(i % 2 ? codes[i / 2] >> 4 : codes[i / 2] & 15) * e4m3(scales[i / 16])) * scale);
-  } else {
-    in = Tensors(dir + "/streams.safetensors").floats("streams"), table.resize(tokens.size());
-  }
-  std::vector<double> h(in.begin(), in.end()), table2(table.begin(), table.end());
-  for (int i = first; i < last; ++i) {
-    const Layer l(t, kLayers + std::to_string(i) + ".");
-    const auto r = run<double>(l, h, table2, chunks);
-    const auto single = run<float>(l, in, table, chunks);
-    const auto pin = [&](const auto& v, size_t width) {
-      std::vector<double> p;
-      for (const int64_t k : rows) p.insert(p.end(), v.begin() + long(size_t(k) * width), v.begin() + long(size_t(k + 1) * width));
-      return p;
+      std::sort(off.begin(), off.end());
+      return std::tuple(outside, others, groups, off[T / 2], off[T - 1]);
     };
-    const std::string n = std::to_string(i), at = "layer " + n + ", ";
-    const auto want = f.ints("out.experts." + n);
-    const auto others = [&](const auto& got) {
-      size_t bad = 0, off = 0;
-      for (size_t k = 0; k < rows.size(); ++k) {
-        const size_t p = size_t(rows[k]);
-        std::vector<int64_t> ten(got.experts.begin() + long(p * 10), got.experts.begin() + long(p * 10 + 10));
-        std::sort(ten.begin(), ten.end());
-        bad += !std::equal(ten.begin(), ten.end(), want.begin() + long(k * 10));
-        if (!l.sparse) continue;
-        const auto g = f.ints("out.groups." + n);
-        for (size_t j = 0; j < 512 && g[k * 512 + j] >= 0; ++j) off += !std::binary_search(got.groups[p].begin(), got.groups[p].end(), uint32_t(g[k * 512 + j]));
-      }
-      return std::pair(bad, off);
-    };
-    const auto [bad, off] = others(r);
-    const auto [bad32, off32] = others(single);
-    const double apart = worst(single.h, r.h, D), pinned = worst(pin(single.h, W), pin(r.h, W), D);
-    std::printf("     %sfloat32 from float64: %.2e over all rows, %.2e over the six; other experts %zu / %zu, key groups %zu / %zu\n", at.c_str(), apart, pinned, bad, bad32, off, off32);
-    if (i < 2) check(bad + off + bad32 + off32 == 0, at + "the experts and key groups of six rows");
-    if (f.all().contains("out.streams." + n)) {
-      const auto w = f.floats("out.streams." + n);
-      const double e = worst(pin(r.h, W), w, D), e32 = worst(pin(single.h, W), w, D);
-      if (i < 2) check(e < kStreams && e32 < kStreams, at + "four streams against the published code: " + sci(e) + ", in float32 " + sci(e32) + ", bound " + sci(kStreams));
-      else std::printf("     %sfour streams against the published code: %.2e, in float32 %.2e\n", at.c_str(), e, e32);
-    }
+    const auto [outside, others, groups, half, all] = compare(run<double>(l, std::vector<double>(in.begin(), in.end()), table2, chunks));
+    check(outside + others + groups == 0, "layer " + n + " in float64, " + std::to_string(T) + " tokens: half within " + sci(half) + ", all within " + sci(all) + "; " + std::to_string(others) + " with another expert, " + std::to_string(groups) + " other key groups");
+    const auto [out32, others32, groups32, half32, all32] = compare(run<float>(l, in, table, chunks));
+    std::printf("     layer %d in float32: half within %.1e, all within %.1e; outside the bound %zu (published code %lld), another expert %zu (%lld), other key groups %zu\n", i, half32, all32, out32,
+                static_cast<long long>(over[0]), others32, static_cast<long long>(over[1]), groups32);
     std::fflush(stdout);
-    h = r.h, in = single.h;
   }
 }
 

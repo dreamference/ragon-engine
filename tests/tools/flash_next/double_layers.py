@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""Writes the published layers' values in float64 for the layer tests' checks on the checkpoint's own weights, on 2,600
+tokens.
+
+    double_layers.py alone CHECKPOINT OUT.safetensors LAST
+        layers 0 .. LAST - 1, each from given float32 streams: every token's streams, experts and key groups
+    double_layers.py chain CHECKPOINT OUT.safetensors FIRST LAST STREAMS_IN STREAMS_OUT
+        layers FIRST .. LAST - 1 one after the other, without the rounding of activations: six tokens, and with LAST = 48
+        the final mixer and the logits. STREAMS_*: every token's streams in both precisions, to hand on to the next range
+        (CHECKPOINT/streams.safetensors for the test; not read for FIRST = 0). A stopped run goes on behind its last
+        whole layer (OUT.part)
+
+Why float64: activations go into the packed matrices rounded to 4 and 8 bits, so the last bits of a float32 sum decide
+between two values half a step apart, and the published code in float32 is off its own float64 values by up to 0.17 of a
+stream's rms after a single layer. `over.I` counts the tokens where it is off by more than 2^-9, and those where it
+chooses other experts. Without the rounding the two agree within 1e-5 after one layer; over a chain `bound` is how far
+they part on the six tokens, and at least 2^-9."""
+import os
+import sys
+import types
+
+import make_fixtures as packed
+import make_layer_fixtures as fixtures
+import torch
+from safetensors.torch import load_file
+from torch import nn
+
+ROWS = [0, 511, 1300, 2049, 2596, 2599]
+SINGLE = fixtures.published, packed.MxLinear.forward, fixtures.round_nvfp4, fixtures.unpack_nvfp4, fixtures.fill
+
+
+def in_double():
+    """The published module with its casts to float32 made casts to float64; positions' angles stay float32."""
+    lines = open(SINGLE[0].__file__).read().split("\n")
+    for i, line in enumerate(lines):
+        if "inv_freq" not in line and "position_ids" not in line:
+            for a, b in ((".float()", ".double()"), ("torch.float32", "torch.float64"), ("dtype=torch.float,", "dtype=torch.float64,"),
+                         ("dtype=torch.float)", "dtype=torch.float64)")):
+                line = line.replace(a, b)
+            lines[i] = line
+    m = types.ModuleType(SINGLE[0].__name__ + "_double")
+    m.__package__, m.__file__ = SINGLE[0].__package__, SINGLE[0].__file__
+    sys.modules[m.__name__] = m
+    exec(compile("\n".join(lines), m.__name__, "exec"), m.__dict__)
+    return m
+
+
+def e4m3(x):
+    """x to E4M3's nearest value, ties to even; torch's own cast goes through float32 and rounds twice."""
+    step = torch.exp2((torch.frexp(x)[1] - 1).clamp(min=-6).double() - 3)
+    return ((x / step).round() * step).clamp(-448, 448)
+
+
+def mxfp8(self, x):
+    b = x.unflatten(-1, (-1, 32))
+    top = b.abs().amax(-1, keepdim=True)
+    m, e = torch.frexp(top)
+    scale = torch.where(top > 0, torch.exp2((e - 9 + (m > 0.875).int()).double()), 1.0)
+    return nn.functional.linear((e4m3(b / scale) * scale).flatten(-2), self.weight.double())
+
+
+def nvfp4(x, scale):
+    b = x.unflatten(-1, (-1, 16))
+    s = e4m3(b.abs().amax(-1, keepdim=True) / 6 / scale) * scale
+    a = (b / torch.where(s > 0, s, 1)).abs()
+    step = torch.where(a < 2, 0.5, torch.where(a < 4, 1.0, 2.0)).double()
+    return (((a / step).round() * step).clamp(max=6) * b.sign() * s).flatten(-2)
+
+
+def fill(module, name, get):
+    SINGLE[4](module, name, get)
+    for m in module.modules():
+        if not isinstance(m, packed.MxLinear):
+            for k, p in list(m.named_parameters(recurse=False)):
+                setattr(m, k, nn.Parameter(p.double(), requires_grad=False))
+
+
+DOUBLE = in_double(), mxfp8, nvfp4, lambda *a: SINGLE[3](*a).double(), fill
+PLAIN = lambda self, x: nn.functional.linear(x, self.weight.to(x.dtype)), lambda x, scale: x  # no rounding
+
+
+def use(how):
+    fixtures.published, packed.MxLinear.forward, fixtures.round_nvfp4, fixtures.unpack_nvfp4, fixtures.fill = how
+
+
+def layer(i, how, config, get, table, streams):
+    use(how)
+    dtype = torch.float64 if how[0] is DOUBLE[0] else torch.float32
+    model = fixtures.build(config, get, i, i + 1, None if table is None else table.to(dtype))
+    after, experts, picked, _ = fixtures.run(model, config, streams.to(dtype), fixtures.CHUNKS, i, i + 1)
+    assert after[i].dtype == dtype
+    return after[i], experts[i].sort(-1).values, picked[i]
+
+
+def apart(a, b):
+    """[T] each token's largest difference from b's streams, in shares of the stream's rms (worst() of the tests)."""
+    a, b = (v.double().view(len(v), 4, -1) for v in (a, b))
+    return ((a - b).abs().amax(-1) / b.pow(2).mean(-1).sqrt()).amax(-1)
+
+
+def start(directory):
+    get, ids = fixtures.Checkpoint(directory), fixtures.tokens()
+    raw = load_file(directory + "/table_rows.safetensors")
+    table = SINGLE[3](raw["codes"], raw["scales"], float(raw["scale"])).view(len(ids), -1)
+    return get, ids, table, get(fixtures.ROOT + "embed_tokens.weight")[ids].float().repeat(1, 4)
+
+
+def alone(directory, out, last):
+    config = fixtures.text_config(directory)
+    get, ids, table, streams = start(directory)
+    f = {"tokens": ids, "chunks": torch.tensor(fixtures.CHUNKS)}
+    for i in range(int(last)):
+        f[f"in.streams.{i}"] = streams
+        y, experts, picked = layer(i, DOUBLE, config, get, table, streams)
+        single, others, _ = layer(i, SINGLE, config, get, table, streams)
+        off = apart(single, y)
+        f[f"over.{i}"] = torch.stack(((off > 2**-9).sum(), (others != experts).any(-1).sum()))
+        print("layer", i, "float32 from float64: median", off.median().item(), "largest", off.max().item(), "over", f[f"over.{i}"].tolist(), flush=True)
+        streams = y.float()
+        f[f"all.streams.{i}"], f[f"all.experts.{i}"] = streams, experts
+        if picked:
+            f[f"all.groups.{i}"] = fixtures.groups(picked, config.indexer_budget, len(ids))
+    packed.save({k: v.contiguous().clone() for k, v in f.items()}, out)
+
+
+def chain(directory, out, first, last, source, sink):
+    first, last, config = int(first), int(last), fixtures.text_config(directory)
+    if first == 0:
+        get, ids, table, single = start(directory)
+        double = single.double()
+    else:
+        get, ids, table = fixtures.Checkpoint(directory), fixtures.tokens(), None
+        given = load_file(source)
+        double, single = given["double"], given["single"]
+    f = {"tokens": ids, "chunks": torch.tensor(fixtures.CHUNKS), "rows": torch.tensor(ROWS), "unrounded": torch.ones(1)}
+    at, bounds, part = first, [], out + ".part"
+    if os.path.exists(part):
+        at, bounds, double, single, f = torch.load(part)
+    for i in range(at, last):
+        double, experts, picked = layer(i, (DOUBLE[0], *PLAIN, *DOUBLE[3:]), config, get, table, double)
+        single, others, _ = layer(i, (SINGLE[0], *PLAIN, *SINGLE[3:]), config, get, table, single)
+        off = apart(single, double)
+        bounds.append(max(2**-9, off[ROWS].max().item()))
+        f |= {f"out.streams.{i}": double[ROWS].float(), f"out.experts.{i}": experts[ROWS]}
+        if picked:
+            f[f"out.groups.{i}"] = fixtures.groups(picked, config.indexer_budget, len(ids))[ROWS]
+        print("layer", i, "float32 from float64: six tokens", off[ROWS].max().item(), "median", off.median().item(), "largest", off.max().item(), "tokens with other experts", (others != experts).any(-1).sum().item(), flush=True)
+        torch.save((i + 1, bounds, double, single, f), part + ".new")
+        os.replace(part + ".new", part)
+    f["bound"] = torch.tensor(bounds)
+    if last == config.num_hidden_layers:
+        values = []
+        for how, streams in ((DOUBLE, double), (SINGLE, single)):
+            use(how)
+            with torch.no_grad():
+                x = fixtures.build(config, get, last, last, None).hyper_connection_mixer(streams[None, ROWS])[0]
+            values.append(x @ get("lm_head.weight").to(x.dtype).T)
+        top = values[0].topk(64)
+        off = (values[1].double().gather(-1, top.indices) - top.values).abs().amax(-1) / top.values[:, 0].abs()
+        print("logits, float32 from float64:", off.max().item(), "same first token in", (values[1].argmax(-1) == top.indices[:, 0]).sum().item(), flush=True)
+        f |= {"out.logits.ids": top.indices, "out.logits.values": top.values.float()}
+    packed.save({k: v.contiguous() for k, v in f.items()}, out)
+    packed.save({"double": double.contiguous(), "single": single.contiguous(), "streams": double.float().contiguous()}, sink)
+
+
+if __name__ == "__main__":
+    {"alone": alone, "chain": chain}[sys.argv[1]](*sys.argv[2:])

@@ -14,9 +14,14 @@ the MXFP8 projections' weights as the checkpoint packs them and their inputs rou
 `make_fixtures.py tiny OUT`, `make_fixtures.py layer0 CHECKPOINT OUT`.
 
 - `tiny_layers.safetensors`: two small whole layers with seeded weights, written by
-  `make_layer_fixtures.py tiny OUT` from the same model code: a DeltaNet layer with the n-gram table's injection, and a
+  `make_layer_fixtures.py OUT` from the same model code: a DeltaNet layer with the n-gram table's injection, and a
   sparse-attention layer whose budget of 32 tokens is passed at token 36 of 60. The streams after each layer, the ten
   experts of every token and the key groups it reads. The experts' NVFP4 matrices read inputs rounded to NVFP4 under the
   checkpoint's input scales (`round4.*`), as the format's servers compute them.
 - Ranges of the checkpoint's own layers are not here: `gather_table_rows.py CHECKPOINT CHECKPOINT/table_rows.safetensors`,
-  then `make_layer_fixtures.py range CHECKPOINT OUT FIRST LAST`; the layer tests take the directory and OUT.
+  then one of these, and the layer tests take the directory and OUT:
+  - `double_layers.py alone CHECKPOINT OUT LAST`: single layers in float64 from given streams, every token. The published code
+    in float32 is off these by more than 2^-9 of a stream's rms in a quarter to four fifths of the tokens, because
+    activations are rounded to 4 and 8 bits on the way into the packed matrices.
+  - `double_layers.py chain CHECKPOINT OUT FIRST LAST STREAMS_IN STREAMS_OUT`: a range without that rounding, for kernels built with
+    `mxfp8_round`, `nvfp4_round` and `moe_round` copying their input.
