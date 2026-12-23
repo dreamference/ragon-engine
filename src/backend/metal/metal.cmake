@@ -24,6 +24,10 @@ add_library(ragon_metal STATIC
   src/backend/metal/stage_ranges.cpp
   src/backend/metal/stage_buffers.mm
   src/backend/metal/flash_next.mm
+  src/backend/metal/flash_next_moe.mm
+  src/backend/metal/flash_next_sparse.mm
+  src/backend/metal/flash_next_stage.mm
+  src/backend/metal/flash_next_table.mm
   src/backend/metal/ane_plan.cpp
   src/backend/metal/ane_ffn.mm
   src/core/accept.cpp
@@ -150,11 +154,21 @@ target_compile_features(ragon-flash-next-tests PRIVATE cxx_std_20)
 target_include_directories(ragon-flash-next-tests PRIVATE src tests)
 target_link_libraries(ragon-flash-next-tests PRIVATE nlohmann_json::nlohmann_json Threads::Threads)
 add_test(NAME flash_next COMMAND ragon-flash-next-tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/flash_next)
+add_executable(ragon-flash-next-layer-tests tests/flash_next_layer_tests.cpp)
+target_compile_features(ragon-flash-next-layer-tests PRIVATE cxx_std_20)
+target_include_directories(ragon-flash-next-layer-tests PRIVATE src tests)
+target_link_libraries(ragon-flash-next-layer-tests PRIVATE nlohmann_json::nlohmann_json Threads::Threads)
+add_test(NAME flash_next_layers COMMAND ragon-flash-next-layer-tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/flash_next)
 add_executable(ragon-metal-flash-next-tests tests/metal_flash_next_tests.mm)
 target_compile_options(ragon-metal-flash-next-tests PRIVATE -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
 target_include_directories(ragon-metal-flash-next-tests PRIVATE tests)
 target_link_libraries(ragon-metal-flash-next-tests PRIVATE ragon_metal nlohmann_json::nlohmann_json Threads::Threads)
 add_test(NAME metal_flash_next COMMAND ragon-metal-flash-next-tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/flash_next)
+add_executable(ragon-metal-flash-next-layer-tests tests/metal_flash_next_layer_tests.mm)
+target_compile_options(ragon-metal-flash-next-layer-tests PRIVATE -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+target_include_directories(ragon-metal-flash-next-layer-tests PRIVATE tests)
+target_link_libraries(ragon-metal-flash-next-layer-tests PRIVATE ragon_metal nlohmann_json::nlohmann_json Threads::Threads)
+add_test(NAME metal_flash_next_layers COMMAND ragon-metal-flash-next-layer-tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/flash_next)
 
 # The serving gate's quick check (bench/gate/gate_test.py: the pass rule, the ballast's arithmetic, macOS's memory
 # readings), the same test the CUDA build runs; no GPU, no weights.
