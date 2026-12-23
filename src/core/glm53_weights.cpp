@@ -11,6 +11,7 @@
 #include "core/safetensors.hpp"
 #include "core/glm53/draft.cuh"
 #include "core/glm53/moe.cuh"
+#include "core/glm53/w2.cuh"
 #include "core/glm53/w8.cuh"
 
 namespace ragon {
@@ -100,6 +101,9 @@ void Glm53Weights::walk(const Checkpoint& ck) {
   if (stage.head) {
     norm_ = bf16(ck, kPrefix + "norm.weight", {D});
     lm_head_ = matrix(ck, "lm_head.weight", {V, D});
+    if (stage.low_head) pack_low_head();
+  } else if (stage.low_head) {
+    throw std::invalid_argument("glm53: the 2-bit head is packed on the stage that holds the head");
   }
   for (int i = stage.layer_begin; i < stage.layer_end; ++i) layers_.push_back(layer(ck, i));
   if (stage.draft) {
@@ -285,6 +289,32 @@ Glm53Matrix Glm53Weights::matrix(const Checkpoint& ck, std::initializer_list<std
     row += rows;
   }
   return W8{q, s};
+}
+
+// Rule: the copy is made from the head's 16-bit bytes in both forms, so it is the same copy. kBf16 holds them; kW8 has
+// just packed them from scratch slot 0, where they stay until the next upload into that slot. 170 MiB beside the head.
+void Glm53Weights::pack_low_head() {
+  namespace k = kernels::glm53;
+  const int64_t V = cfg_.vocab, D = cfg_.hidden;
+  const size_t words = k::w2_words(V, D);
+  auto* q = static_cast<k::W2Word*>(take(words * sizeof(k::W2Word)));
+  auto* s = static_cast<uint8_t*>(take(words));
+  bytes_ += k::w2_bytes(V, D);
+  if (planning_) {
+    scratch_[2] = std::max(scratch_[2], Uploader::scratch_slot_bytes(2, sizeof(uint32_t)));
+    return;
+  }
+  const auto* held = std::get_if<const gpu::bf16*>(&lm_head_);
+  const auto* w = held ? *held : reinterpret_cast<const gpu::bf16*>(up_->scratch(0, size_t(V) * D * 2));
+  auto* top = reinterpret_cast<uint32_t*>(up_->scratch(2, sizeof(uint32_t)));
+  k::w2_top(w, V, D, top, up_->stream());
+  uint32_t bits = 0;
+  check(gpu::stream_sync(up_->stream()), "2-bit head");
+  check(gpu::memcpy_sync(&bits, top, sizeof bits, gpu::kD2H), "2-bit head");
+  const float factor = k::w2_factor(bits, "lm_head.weight");
+  k::w2_pack(w, V, D, factor, q, s, up_->stream());
+  check(gpu::last_error(), "2-bit head");
+  low_head_ = {q, s, factor};
 }
 
 // Rule: the kernels take ONE activation scale per set for the gate/up products and one for the down product (x is

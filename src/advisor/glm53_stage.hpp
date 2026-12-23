@@ -25,10 +25,11 @@ namespace ragon::advisor {
 class Glm53StageModel : public StageModel {
  public:
   // Loads layers [first, last] (inclusive, as the tool's --layers) of the checkpoint in `dir`: the embedding when
-  // first is 0, the head when last is the model's last layer; its BF16 matrices in `format`.
+  // first is 0, the head when last is the model's last layer; its BF16 matrices in `format`. low_head: the stage that
+  // drafts picks its drafts with the head's 2-bit copy (glm53/w2.cuh).
   Glm53StageModel(const std::string& dir, int first, int last, int max_chunk, int max_context,
                   Glm53WeightFormat format, int index = -1, const std::vector<std::string>& local_shards = {},
-                  int draft = 0);
+                  int draft = 0, bool low_head = false);
   // Check that this process owns exactly its declared slice of the shared manifest.
   static void check_split(int layers, const std::vector<int>& cuts, int stage, int first, int last);
   // The device bytes the same stage plans to hold with `sessions` conversations open, from the checkpoint's headers
@@ -36,7 +37,7 @@ class Glm53StageModel : public StageModel {
   // A context reuse store's region is added by the caller (advisor::plan_with_reuse).
   static size_t plan_bytes(const std::string& dir, int first, int last, int max_chunk, int max_context, int sessions,
                            Glm53WeightFormat format, int index = -1, const std::vector<std::string>& local_shards = {},
-                           int draft = 0);
+                           int draft = 0, bool low_head = false);
 #ifdef _WIN32
   // The adapter's dedicated memory in MiB, free of every process's use and in total; -1 when it cannot be read.
   static void dedicated_memory(long* free_mb, long* total_mb);

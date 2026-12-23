@@ -27,7 +27,7 @@ T* device(size_t count, const char* what) {
 
 Glm53StageModel::Glm53StageModel(const std::string& dir, int first, int last, int max_chunk, int max_context,
                                  Glm53WeightFormat format, int index, const std::vector<std::string>& local_shards,
-                                 int draft)
+                                 int draft, bool low_head)
     : max_context_(max_context), draft_(draft) {
   const Glm53Config cfg = Glm53Config::from_file(dir + "/config.json");
   if (first < 0 || last < first || last >= cfg.layers) {
@@ -41,7 +41,8 @@ Glm53StageModel::Glm53StageModel(const std::string& dir, int first, int last, in
   if (draft < 0 || draft + 1 > max_chunk) throw std::invalid_argument("draft: 0 to max_chunk - 1 tokens");
   embed_ = first == 0;
   head_ = last == cfg.layers - 1;
-  const ragon::Glm53Stage st{index < 0 ? int(!embed_) : index, first, last + 1, embed_, head_, head_ && draft > 0};
+  const ragon::Glm53Stage st{index < 0 ? int(!embed_) : index, first, last + 1, embed_, head_, head_ && draft > 0,
+                             low_head && head_ && draft > 0};
   w_ = std::make_unique<Glm53Weights>(dir, cfg, st, format, local_shards);
   m_ = std::make_unique<Glm53Model>(*w_, max_chunk, max_context, draft > 0 ? draft + 1 : 0);
   row_bytes_ = uint32_t(cfg.hc_mult) * cfg.hidden * 2;
@@ -63,10 +64,11 @@ void Glm53StageModel::check_split(int layers, const std::vector<int>& cuts, int 
 
 size_t Glm53StageModel::plan_bytes(const std::string& dir, int first, int last, int max_chunk, int max_context,
                                    int sessions, Glm53WeightFormat format, int index,
-                                   const std::vector<std::string>& local_shards, int draft) {
+                                   const std::vector<std::string>& local_shards, int draft, bool low_head) {
   const Glm53Config cfg = Glm53Config::from_file(dir + "/config.json");
   const bool head = last == cfg.layers - 1;
-  const ragon::Glm53Stage st{index < 0 ? int(first != 0) : index, first, last + 1, first == 0, head, head && draft > 0};
+  const ragon::Glm53Stage st{index < 0 ? int(first != 0) : index, first, last + 1, first == 0, head, head && draft > 0,
+                             low_head && head && draft > 0};
   const Glm53LoadPlan lp = Glm53Weights::plan(dir, cfg, st, format, local_shards);
   const size_t rows = size_t(max_chunk) * cfg.hc_mult * cfg.hidden * 2 + size_t(max_chunk) * sizeof(int);
   const size_t run = Glm53Model::scratch_plan(cfg, st, max_chunk, max_context) +
@@ -196,19 +198,24 @@ void Glm53StageModel::draft(uint32_t id, uint32_t rows, const uint32_t* next, ui
   auto* hid = static_cast<gpu::bf16*>(hidden_);
   m_->final_hidden(static_cast<const gpu::bf16*>(streams_), int(rows), hid, nullptr);
   const size_t V = size_t(vocab_);
-  auto argmax = [&]() {
+  auto pick = [&](const kernels::glm53::DraftKept* at) {
+    if (at) {
+      kernels::glm53::DraftKept kept;
+      check(gpu::memcpy_sync(&kept, at, sizeof kept, gpu::kD2H), "draft choice");
+      return kernels::glm53::draft_choice(kept);
+    }
     check(gpu::memcpy_sync(host_logits_.data(), logits_, V * 4, gpu::kD2H), "draft logits");
     return pick_of(host_logits_.data(), V).token;
   };
-  m_->draft(hid, next, int(rows), start, s, logits_, nullptr);
+  const auto* kept = m_->draft(hid, next, int(rows), start, s, logits_, nullptr);
   if (k == 0) return;
   m_->draft_mark(s, nullptr);  // the steps below are drafts: the next draft() starts again here
-  out[0] = argmax();
+  out[0] = pick(kept);
   for (uint32_t i = 1; i < k; ++i) {
     const int n = i == 1 ? int(rows) : 1;  // the last output row is the next step's hidden
-    m_->draft(m_->draft_out() + size_t(n - 1) * w_->config().hidden, &out[i - 1], 1, s.draft_pos, s, logits_,
-              nullptr);
-    out[i] = argmax();
+    kept = m_->draft(m_->draft_out() + size_t(n - 1) * w_->config().hidden, &out[i - 1], 1, s.draft_pos, s, logits_,
+                     nullptr);
+    out[i] = pick(kept);
   }
   check(gpu::last_error(), "draft");
 }

@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "backend/device.hpp"
+#include "core/glm53/w2.cuh"
 #include "core/glm53/w8.cuh"
 #include "core/glm53_config.hpp"
 
@@ -123,6 +124,7 @@ class Glm53Weights {
   const Glm53Matrix& embed() const { return embed_; }      // [vocab][4096] (stage 0)
   const gpu::bf16* norm() const { return norm_; }          // [4096] (last stage)
   const Glm53Matrix& lm_head() const { return lm_head_; }  // [vocab][4096] (last stage)
+  const kernels::glm53::W2* low_head() const { return stage_.low_head ? &low_head_ : nullptr; }  // stage.low_head
   const Glm53Draft* draft() const { return stage_.draft ? &draft_ : nullptr; }  // stage.draft
   size_t device_bytes() const { return bytes_; }           // the bytes stored (8-bit matrices at their packed size)
   size_t held_bytes() const { return held_; }              // the device blocks that hold them
@@ -134,6 +136,7 @@ class Glm53Weights {
   std::vector<Glm53Layer> layers_;
   Glm53Draft draft_;
   Glm53Matrix embed_, lm_head_;
+  kernels::glm53::W2 low_head_;
   const gpu::bf16* norm_ = nullptr;
   size_t bytes_ = 0, held_ = 0;
   std::vector<void*> allocations_;
@@ -167,6 +170,8 @@ class Glm53Weights {
   Glm53Matrix matrix(const Checkpoint& ck, const std::string& name, std::initializer_list<int64_t> shape) {
     return matrix(ck, {name}, shape);
   }
+  // The 2-bit copy of the head walk() has just loaded, packed on the device from the head's BF16 bytes.
+  void pack_low_head();
   const TensorView& checked(const Checkpoint& ck, const std::string& name, const char* dtype,
                            std::initializer_list<int64_t> shape) const;
   float scalar(const Checkpoint& ck, const std::string& name) const;

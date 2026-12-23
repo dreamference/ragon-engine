@@ -46,6 +46,9 @@
 // memory a box, but reads long prompts slower (docs/glm53-advisor-seq.md section 6). The answers differ, so the link
 // manifest and the run identity name it: a pair whose stages differ does not connect, and neither arm resumes the
 // other's --out.
+// --draft-head full|2bit (with --draft; default full): how the last stage picks a draft, by the whole head or by the
+// head's 2-bit copy and an exact second look at its best 16 (core/glm53/w2.cuh; 170 MiB more on that stage). Drafts
+// only propose, so the answers are the same tokens; the run identity names 2bit, so timings of the two never mix.
 //   ragon-glm53-pair --check-render --prompts FILE --tokenizer FILE [--efforts E]   checks the renders only (no model)
 #include <algorithm>
 #include <chrono>
@@ -99,7 +102,7 @@ void print_usage(std::FILE* to) {
                "         (stage 1 too: [--reuse-mb N] [--weights bf16|w8], the same on both)\n"
                "         [--stage-cuts N[,N...] [--preflight-only]]\n"
                "       both stages: [--draft K] (speculation: K drafted tokens a step from the draft layer; 0 = off;\n"
-               "         not with --reuse-mb or --stage-cuts)\n"
+               "         not with --reuse-mb or --stage-cuts) [--draft-head full|2bit] (default full; how a draft is picked)\n"
                "       ragon-glm53-pair --check-render --prompts FILE --tokenizer FILE [--efforts low,high]\n"
                "--weights: how both stages hold the checkpoint's BF16 matrices, bf16 as stored or w8 at 8 bits a weight;\n"
                "  default %s. w8 pays off for long answers after short prompts and takes 2.6 to 3 GiB less memory a box,\n"
@@ -183,6 +186,16 @@ size_t reuse_bytes(const std::map<std::string, std::string>& a) {
 // --weights, or the default without it. The one place it is read, on either stage.
 ragon::Glm53WeightFormat weight_format(const std::map<std::string, std::string>& a) {
   return a.count("--weights") ? ragon::glm53_weight_format(a.at("--weights")) : ragon::kGlm53DefaultWeights;
+}
+
+// --draft-head: true for 2bit. The one place it is read, on either stage.
+bool low_head(const std::map<std::string, std::string>& a) {
+  if (!a.count("--draft-head")) return false;
+  const std::string& v = a.at("--draft-head");
+  if (v != "full" && v != "2bit") throw std::invalid_argument("--draft-head takes full or 2bit, not " + v);
+  if (!a.count("--draft") || std::stoi(a.at("--draft")) <= 0)
+    throw std::invalid_argument("--draft-head without --draft is refused: nothing is drafted");
+  return v == "2bit";
 }
 
 // The stage's reuse store, or none without --reuse-mb.
@@ -339,6 +352,7 @@ Plan plan_for(const std::map<std::string, std::string>& a, int last, int max_chu
   p.run["stop"] = stop_set(a.at("--ckpt"));
   if (a.count("--force")) p.run["force"] = ragon::advisor::file_sha256(a.at("--force"));
   if (a.count("--draft") && std::stoi(a.at("--draft")) > 0) p.run["draft"] = std::stoi(a.at("--draft"));
+  if (low_head(a)) p.run["draft_head"] = "2bit";
   if (a.count("--out")) {
     const auto out = ragon::advisor::open_answers(a.at("--out"));
     p.out = out.file;
@@ -490,7 +504,7 @@ int main(int argc, char** argv) {
   // Every option is one this tool reads: decoding is greedy only, so a sampling option (--temperature, --top-p) would
   // be dropped and the answer silently greedy; it is refused like any other unknown option, before anything loads.
   static const std::set<std::string> kOptions{
-      "--check-render", "--ckpt", "--draft", "--efforts", "--force", "--layers", "--link-key", "--link-peers",
+      "--check-render", "--ckpt", "--draft", "--draft-head", "--efforts", "--force", "--layers", "--link-key", "--link-peers",
       "--listen", "--max-chunk", "--max-context", "--max-new", "--max-seconds", "--next-link-peers", "--only", "--out", "--peer",
       "--preflight-only", "--prompts", "--reuse-mb", "--stage", "--stage-cuts", "--stage-manifest", "--tokenizer",
       "--tokens", "--up-wait", "--weights"};
@@ -508,6 +522,7 @@ int main(int argc, char** argv) {
                            "reused prefix\n");
       return 64;
     }
+    const bool low = low_head(a);
     if (a.count("--check-render")) return check_render(a);
     if (!a.count("--ckpt") || !a.count("--stage") || !a.count("--layers")) usage();
     int first = 0, last = 0;
@@ -569,7 +584,7 @@ int main(int argc, char** argv) {
     const int draft = a.count("--draft") ? std::stoi(a.at("--draft")) : 0;
     const ragon::Glm53WeightFormat weights = weight_format(a);
     size_t planned = Glm53StageModel::plan_bytes(a.at("--ckpt"), first, last, max_chunk, max_context, sessions, weights,
-                                                 stage, checkpoint.shards, draft);
+                                                 stage, checkpoint.shards, draft, low);
     if (const size_t reuse = reuse_bytes(a)) planned = ragon::advisor::plan_with_reuse(planned, reuse);
     const auto memory = ragon::advisor::stage_memory_policy();
     const std::string why = memory.refuse_stage_load(planned);
@@ -582,7 +597,7 @@ int main(int argc, char** argv) {
     if (a.count("--preflight-only")) return 0;
     const ragon::advisor::MemoryWatchdog guard(memory);  // from before the first weight load to the end of the run
     const auto t0 = std::chrono::steady_clock::now();
-    Glm53StageModel st(a.at("--ckpt"), first, last, max_chunk, max_context, weights, stage, checkpoint.shards, draft);
+    Glm53StageModel st(a.at("--ckpt"), first, last, max_chunk, max_context, weights, stage, checkpoint.shards, draft, low);
     std::fprintf(stderr, "stage %d: layers %d-%d of %d%s%s loaded in %.1f s, %.2f GB per conversation\n", stage, first,
                  last, st.layers(), st.has_embed() ? ", embedding" : "", st.has_head() ? ", head" : "",
                  std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),

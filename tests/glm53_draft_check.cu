@@ -7,7 +7,8 @@
 // g % 7 == 0 or g % 5 == 2: rounds that keep 0, 1, 2 and 3 drafts, each rolled back as on the real model. The stage's draft layer still runs
 // every step (its cache and mark are what the substitution must not disturb). Pass: every answer's tokens and
 // picks (token, gap and logit digest) equal the run without drafts, and the substituted run has rounds that keep
-// each of 0, 1, 2 and 3 drafts.
+// each of 0, 1, 2 and 3 drafts. All of it with the drafts picked by the whole head and by its 2-bit copy (w2.cuh);
+// the substituted runs step alike, so the two stages' own drafts are compared one by one: at least 9 of 10 agree.
 #include <cstdio>
 #include <cstring>
 #include <sstream>
@@ -52,8 +53,10 @@ class Substituted : public StageModel {
   std::vector<Pick> picks(uint32_t n) override { return s_.picks(n); }
   void rewind(uint32_t id, uint64_t pos) override { s_.rewind(id, pos); }
   uint32_t kept[4] = {};
+  std::vector<uint32_t> own;  // the stage's own drafts, before they are replaced
   void draft(uint32_t id, uint32_t rows, const uint32_t* next, uint32_t k, uint32_t* out) override {
     s_.draft(id, rows, next, k, out);
+    own.insert(own.end(), out, out + k);
     for (uint32_t i = 0; i < k; ++i) {  // row r's next token sits at index start + r + 1; out[i] one past the last
       const uint64_t g = start_ + rows + 1 + i - prompt_n_;
       if (g >= ref_.size()) continue;
@@ -119,25 +122,37 @@ int main(int argc, char** argv) {
       return 1;
     }
     std::printf("chunk %d: reference %zu tokens (stage without drafts)\n", chunk, ref.tokens.size());
-    Glm53StageModel st(argv[1], 0, std::stoi(argv[2]), chunk, 4096, format, -1, {}, 3);
-    if (st.max_draft() != (st.has_head() ? 3u : 0u)) {
-      std::printf("FAILED: a stage loaded for 3 drafts admits %u a step\n", st.max_draft());
-      ok = false;
-    }
-    Driver plain(st, nullptr);
-    for (uint32_t k : {1u, 3u}) {
+    std::vector<uint32_t> full_own;
+    for (const bool low : {false, true}) {
+      std::printf("  drafts by the %s\n", low ? "2-bit head and the best 16" : "whole head");
+      Glm53StageModel st(argv[1], 0, std::stoi(argv[2]), chunk, 4096, format, -1, {}, 3, low);
+      if (st.max_draft() != (st.has_head() ? 3u : 0u)) {
+        std::printf("FAILED: a stage loaded for 3 drafts admits %u a step\n", st.max_draft());
+        ok = false;
+      }
+      Driver plain(st, nullptr);
+      for (uint32_t k : {1u, 3u}) {
+        GenerateConfig d = g;
+        d.draft = k;
+        ok &= same(k == 1 ? "  own drafts, K = 1" : "  own drafts, K = 3", plain.generate(prompt, d), ref);
+      }
+      Substituted sub(st, uint32_t(prompt.size()), ref.tokens);
+      Driver drv(sub, nullptr);
       GenerateConfig d = g;
-      d.draft = k;
-      ok &= same(k == 1 ? "  own drafts, K = 1" : "  own drafts, K = 3", plain.generate(prompt, d), ref);
+      d.draft = 3;
+      const Answer a = drv.generate(prompt, d);
+      ok &= same("  reference drafts, some wrong, K = 3", a, ref);
+      std::printf("  rounds keeping 0/1/2/3 drafts: %u/%u/%u/%u\n", sub.kept[0], sub.kept[1], sub.kept[2], sub.kept[3]);
+      for (uint32_t n : sub.kept) ok &= n > 0;
+      if (!low) {
+        full_own = sub.own;
+        continue;
+      }
+      size_t agree = 0;
+      for (size_t i = 0; i < sub.own.size() && i < full_own.size(); ++i) agree += sub.own[i] == full_own[i];
+      std::printf("  own drafts, the 2-bit head's as the whole head's: %zu of %zu\n", agree, full_own.size());
+      ok &= sub.own.size() == full_own.size() && !full_own.empty() && agree * 10 >= full_own.size() * 9;
     }
-    Substituted sub(st, uint32_t(prompt.size()), ref.tokens);
-    Driver drv(sub, nullptr);
-    GenerateConfig d = g;
-    d.draft = 3;
-    const Answer a = drv.generate(prompt, d);
-    ok &= same("  reference drafts, some wrong, K = 3", a, ref);
-    std::printf("  rounds keeping 0/1/2/3 drafts: %u/%u/%u/%u\n", sub.kept[0], sub.kept[1], sub.kept[2], sub.kept[3]);
-    for (uint32_t n : sub.kept) ok &= n > 0;
   }
   std::printf("%s\n", ok ? "ok" : "FAILED");
   return ok ? 0 : 1;

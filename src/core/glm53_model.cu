@@ -103,6 +103,10 @@ Glm53Model::Glm53Model(const Glm53Weights& w, int max_chunk, int max_context, in
     dx_ = bf(M * D);
     dout_ = bf(M * D);
   }
+  if (w.low_head()) {
+    low_work_ = static_cast<float*>(alloc(k::draft_work_floats() * 4));
+    scratch_bytes_ += k::draft_work_floats() * 4;
+  }
   if (scratch_bytes_ != scratch_plan(c, w.stage(), max_chunk, max_context))
     throw std::logic_error("glm53 model: the scratch differs from scratch_plan()");
 }
@@ -114,6 +118,7 @@ size_t Glm53Model::scratch_plan(const Glm53Config& c, const Glm53Stage& st, int 
               M * std::max(kda_w, attn_w);
   size_t n = M * (kStreams + kStreams * kStreams + k::kHcParts) * 4 + k::moe_scratch_bytes(max_chunk);
   if (st.draft) bf += 4 * M * D;  // the draft layer's input [M][2D], residual and output
+  if (st.low_head) n += k::draft_work_floats() * 4;
   if (needs_dsa(c, st)) {
     const size_t IH = c.index_heads, Id = c.index_head_dim;
     bf += M * (2 * size_t(c.q_lora_rank) + c.kv_lora_rank + 2 * Id + IH * Id + IH);
@@ -401,8 +406,8 @@ void Glm53Model::draft_mark(Glm53Session& ses, gpu::Stream s) {
   ses.draft_mark_pos = ses.draft_pos;
 }
 
-void Glm53Model::draft(const gpu::bf16* hidden, const uint32_t* next, int n, int pos, Glm53Session& ses,
-                       float* logits, gpu::Stream s) {
+const k::DraftKept* Glm53Model::draft(const gpu::bf16* hidden, const uint32_t* next, int n, int pos, Glm53Session& ses,
+                                      float* logits, gpu::Stream s) {
   const Glm53Draft* d = w_.draft();
   if (!d) throw std::logic_error("glm53 model: draft() without the draft layer");
   if (n < 1 || n > max_chunk_) throw std::invalid_argument("glm53 model: draft of 1 to max_chunk rows");
@@ -434,9 +439,15 @@ void Glm53Model::draft(const gpu::bf16* hidden, const uint32_t* next, int n, int
   mlp(L, h2_, n, s);
   k::add_bf16(dx_, m_, size_t(n) * D, s);
   k::rmsnorm(dx_, d->head_norm, n, D, c.eps, dout_, s);
-  std::visit([&](const auto& h) { k::linear_bf16_f32out(dout_ + size_t(n - 1) * D, 1, h, c.vocab, D, logits, s); },
-             w_.lm_head());
   ses.draft_pos = pos + n;
+  const gpu::bf16* out = dout_ + size_t(n - 1) * D;
+  return std::visit(
+      [&](const auto& h) -> const k::DraftKept* {
+        if (const k::W2* low = w_.low_head()) return k::draft_step(out, *low, h, c.vocab, D, logits, low_work_, s);
+        k::linear_bf16_f32out(out, 1, h, c.vocab, D, logits, s);
+        return nullptr;
+      },
+      w_.lm_head());
 }
 
 }  // namespace ragon

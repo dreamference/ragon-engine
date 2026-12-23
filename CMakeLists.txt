@@ -618,6 +618,18 @@ if(TARGET ragon_pair)
   set_tests_properties(glm53_pair_draft_reuse PROPERTIES PASS_REGULAR_EXPRESSION "--draft with --reuse-mb is refused")
   add_test(NAME glm53_pair_draft_reuse_exit COMMAND ragon-glm53-pair --stage 1 --draft 3 --reuse-mb 64)
   set_tests_properties(glm53_pair_draft_reuse_exit PROPERTIES WILL_FAIL TRUE)
+  # The draft head's option: another value, or one with nothing to draft, is refused before anything loads.
+  add_test(NAME glm53_pair_draft_head COMMAND ragon-glm53-pair --stage 1 --draft 3 --draft-head 3bit)
+  set_tests_properties(glm53_pair_draft_head PROPERTIES PASS_REGULAR_EXPRESSION "--draft-head takes full or 2bit, not 3bit")
+  add_test(NAME glm53_pair_draft_head_alone COMMAND ragon-glm53-pair --stage 1 --draft-head 2bit)
+  set_tests_properties(glm53_pair_draft_head_alone PROPERTIES PASS_REGULAR_EXPRESSION
+                       "--draft-head without --draft is refused")
+  foreach(t "3bit;--draft;3" "2bit;--draft;0")
+    list(GET t 0 v)
+    list(SUBLIST t 1 2 d)
+    add_test(NAME glm53_pair_draft_head_exit_${v} COMMAND ragon-glm53-pair --stage 1 --draft-head ${v} ${d})
+    set_tests_properties(glm53_pair_draft_head_exit_${v} PROPERTIES WILL_FAIL TRUE)
+  endforeach()
   # Speculation against the plain greedy run on the synthetic checkpoint with its draft layer (synth_ckpt.py --mtp).
   add_executable(ragon-glm53-draft-check tests/glm53_draft_check.cu src/advisor/glm53_stage.cu)
   target_include_directories(ragon-glm53-draft-check PRIVATE src)
