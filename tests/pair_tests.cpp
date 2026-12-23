@@ -3785,12 +3785,26 @@ bool serves(RawStage0& r, uint32_t not_epoch) {
   });
 }
 
+// The kinds of threads behind these call chains (functions, outermost first): what their common start leads to. One start
+// may choose between two loops, and whether that call is a frame of its own is the compiler's choice.
+int kinds_of(const std::vector<std::vector<const void*>>& chains) {
+  std::set<const void*> at;
+  for (size_t depth = 0; at.size() < 2; ++depth) {
+    at.clear();
+    for (const auto& c : chains) {
+      if (depth < c.size()) at.insert(c[depth]);
+    }
+    if (at.empty()) return !chains.empty();
+  }
+  return int(at.size());
+}
+
 // What one sweep did: `points` runs of `sites` places failed, `trials` in all; `on`: those of each role's threads.
 struct Swept {
   int sites = 0, points = 0, trials = 0;
   int together = 0;  // failures that kTries trials could not repeat without what follows them
   int on[kOther + 1] = {};
-  std::set<const void*> others;  // the entry functions of the other threads that a failure reached
+  int others = 0;  // the kinds of other threads that a failure reached: see kinds_of()
   std::string bad;  // the first trial that went wrong, or the places that were met and never failed
 };
 
@@ -3876,6 +3890,7 @@ Swept sweep(bool lasting, const std::function<std::string()>& trial, std::thread
   }
   g_again.set(-1, 0);
   std::string missed;
+  std::vector<std::vector<const void*>> chains;
   for (const AllocSite& s : g_sites) {
     if (!s.counts) continue;
     ++out.sites;
@@ -3883,15 +3898,15 @@ Swept sweep(bool lasting, const std::function<std::string()>& trial, std::thread
     out.points += n;
     out.on[s.role] += n;
     if (s.role == kOther && n) {
-      void* entry = nullptr;
+      auto& chain = chains.emplace_back();
       for (const auto& pc : s.pc) {
-        if (pc && own_code(pc)) entry = pc;
+        if (pc && own_code(pc)) chain.insert(chain.begin(), function_of(pc));
       }
-      out.others.insert(function_of(entry));
     }
     if (!n) missed += "\n  never failed:" + site_name(s);
   }
   if (out.bad.empty()) out.bad = missed;
+  out.others = kinds_of(chains);
   return out;
 }
 
@@ -4076,8 +4091,8 @@ void test_reconnect_sweep() {
     return refills(r, 0) ? "" : "a place was lost";
   });
   expect(w.bad.empty(), "reconnect sweep: " + counted(w) + "each time the pair came back" + because(w.bad));
-  expect(w.others.size() == 2 && w.on[kIo0] && w.on[kIo1],
-         "reconnect sweep: faults reached the dialer and the acceptor (" + std::to_string(w.others.size()) + " threads, " +
+  expect(w.others == 2 && w.on[kIo0] && w.on[kIo1],
+         "reconnect sweep: faults reached the dialer and the acceptor (" + std::to_string(w.others) + " threads, " +
              std::to_string(w.on[kOther]) + ") and both I/O threads (" + std::to_string(w.on[kIo0]) + ", " +
              std::to_string(w.on[kIo1]) + ")");
   int met = 0;  // with the fault sweep's places, when it ran before
