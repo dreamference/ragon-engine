@@ -1,4 +1,5 @@
 #include <array>
+#include <memory>
 
 #include "advisor/packed_probe.hpp"
 #ifdef PACKED_GPU
@@ -32,12 +33,17 @@ struct CpuDestination : PackedDestination {
 #endif
 }  // namespace
 int main(int argc, char** argv) try {
-  if (argc != 5) return 2;
-  auto half = PackedHalf::open(argv[1], 0, argv[2]);
-  Reference reference(argv[1], argv[3], argv[2]);
-  constexpr size_t workspace = 1 << 20;
+  if (argc != 7) return 2;
+  const std::string pack = argv[1], pin = argv[3];
+  auto half = PackedHalf::open(pack, std::stoi(argv[2]), pin);
+  Reference reference(argv[4], argv[5], pin);
+  std::ifstream config(pack + "/config.json");
+  const auto geometry = Geometry::read(Json::parse(config));
+  const size_t workspace = half.runtime();  // the budget and the context of a real half
+  // A small window cuts every tensor of a small pack.
+  const size_t window = half.weights >> 30 ? packed_window : 256;
 #ifdef PACKED_GPU
-  PackedDevice dst(half.weights, 256, [] {}, [] {});
+  PackedDevice dst(half.weights, window, [] {}, [] {});
   PackedBuffer buf;
   buf.allocate(workspace);
   Workspace mem{buf.data, workspace};
@@ -57,17 +63,19 @@ int main(int argc, char** argv) try {
   };
 #else
   CpuDestination dst(half.weights);
-  std::vector<uint8_t> buf(workspace);
-  Workspace mem{buf.data(), workspace};
+  const auto buf = std::make_unique_for_overwrite<uint8_t[]>(workspace);
+  Workspace mem{buf.get(), workspace};
   CpuLaunch launch;
   auto read = [](void* to, const void* from, size_t n) { std::memcpy(to, from, n); };
   auto write = read;
   auto clear = [](void* to, size_t n) { std::memset(to, 0, n); };
 #endif
-  upload_half(half, dst, 256, [] {});
+  upload_half(half, dst, window, [] {});
   projection_check(half, dst, mem, launch, read, write);
-  compare_dense(half, dst, mem, launch, read, clear, reference, std::string(argv[4]) == "decode");
-  return 0;
+  HalfProbe probe(half, dst, geometry, mem, Device{launch, read, write, clear}, reference, 65536,
+                  std::stoi(argv[6]));
+  Journal journal({}, "");
+  return check_half(probe, journal, [] { return false; });
 } catch (const std::exception& e) {
   std::cerr << e.what() << "\n";
   return 1;

@@ -1,5 +1,6 @@
 #pragma once
-#include "advisor/packed_ops.hpp"
+#include "advisor/packed_expert_ops.hpp"
+#include "advisor/packed_sparse_ops.hpp"
 
 namespace ragon::advisor::packed {
 #if defined(__CUDACC__) || defined(__HIPCC__)
@@ -8,6 +9,8 @@ namespace ragon::advisor::packed {
 #define CASE_HD
 #endif
 
+constexpr const char* kCases[]{"linear", "mHC", "KDA", "activation rounding", "routing",
+                                "experts", "sparse selection", "pooled keys"};
 struct OperatorCase {
   int* errors;
   CASE_HD void operator()(int kind) const {
@@ -49,12 +52,12 @@ struct OperatorCase {
       // Two successive tokens share a width-four conv history and the delta-rule matrix.
       float history[3]{0, 0, 1}, conv[4]{0, 0, 1, 1};
       Bf v = bf(1);
-      Conv{&v, history, conv, 1}(0);
+      Conv{&v, history, conv, 1, 1}(0);
       ok = real(v) == rounded(2 * sigmoid(2)) && history[1] == 1 && history[2] == 1;
       Bf q = bf(1), k = bf(1), f = 0, b = 0, o = 0, gate = 0, norm = bf(1);
       float dt = 0, alog = 0, qn = 0, kn = 0, state = 1.f;
       KdaNorm{&q, &k, &qn, &kn, 1}(0);
-      auto update = KdaUpdate{&q, &k, &v, &f, &b, &dt, &alog, &qn, &kn, &state, &o, 1};
+      auto update = KdaUpdate{&q, &k, &v, &f, &b, &dt, &alog, &qn, &kn, &state, &o, 1, 1, 1};
       float expected = 1.f;
       for (int t = 0; t < 2; ++t) {
         expected = expected * expf(-2.5f);
@@ -64,20 +67,73 @@ struct OperatorCase {
       }
       KdaGate{&o, &gate, &norm, 1}(0);
       ok = ok && real(o) == .5f;
-    } else {
-      // The W4A4 scale is selected per block. A sub-halfway activation rounds to zero.
-      Bf x[16]{bf(6), bf(.24f), bf(1.5f)};
-      uint8_t a[9]{}, w[9]{};
+    } else if (kind == 3) {
+      // The W4A4 scale is selected per block. A sub-halfway activation rounds to zero. The second input scale is not a
+      // power of two: dividing by block * input would give the value 1.0078125 code 3.
+      Bf x[16]{bf(6), bf(.24f), bf(1.5f)}, near[16]{bf(3.453125f), bf(1.0078125f)};
+      uint8_t a[9]{}, b[9]{};
       Quantize{x, 2.f, a}(0);
-      w[0] = 0x27;
-      w[1] = 0x0a;
-      w[8] = 56;
-      float scale = .5f;
-      Bf out = 0, up = bf(2.f);
-      DenseProject{{w, nullptr, &scale, 16, true}, a, 2.f, &out}(0);
-      ok = a[0] == 7 && a[8] == 48 && real(out) == 17.25f;
-      SwiGlu{&out, &up}(0);
-      ok = ok && real(out) == 20.f;
+      Quantize{near, 0x1.d7c58p-2f, b}(0);
+      ok = a[0] == 7 && a[8] == 48 && b[0] == 0x47 && b[8] == 58;
+      Bf gate = bf(17.25f), up = bf(2.f);
+      SwiGlu{&gate, &up}(0);
+      ok = ok && real(gate) == 20.f;
+    } else if (kind == 4) {
+      // Four experts, two chosen. The bias decides, equal scores go to the lower expert, and the weights leave the
+      // bias out.
+      const float logits[8]{0, 0, 0, 0, 0, 1, 0, 1}, bias[4]{0, 0, .1f, 0};
+      int picks[4]{};
+      float weights[4]{};
+      Route route{logits, bias, 4, 2, picks, weights};
+      route(0), route(1);
+      ok = picks[0] == 0 && picks[1] == 2 && picks[2] == 1 && picks[3] == 3 && weights[0] == 1.25f &&
+           weights[1] == 1.25f;
+      int order[4]{};
+      for (int p = 0; p < 4; ++p) GroupPairs{picks, 4, order}(p);
+      ok = ok && order[0] == 0 && order[1] == 2 && order[2] == 1 && order[3] == 3;
+    } else if (kind == 5) {
+      // Two experts with their own tiles and scales, one token, and rows added in expert order.
+      uint8_t first[9]{0x02, 0, 0, 0, 0, 0, 0, 0, 56}, second[9]{0x20, 0, 0, 0, 0, 0, 0, 0, 64};
+      const uint64_t blocks[2]{reinterpret_cast<uint64_t>(first), reinterpret_cast<uint64_t>(second)};
+      const float scales[6]{1, 1, 1, 3, 1, 1};
+      const int picks[2]{0, 1}, order[2]{0, 1};
+      const uint8_t x[9]{0x42, 0, 0, 0, 0, 0, 0, 0, 56};
+      Bf y[2]{};
+      ExpertProject op{blocks, scales, picks, order, x, y, 0, .5f, 0, 2, 1, 16, 2};
+      op(0), op(16);
+      ok = real(y[0]) == .5f && real(y[1]) == 6.f;
+      const float weights[2]{2, 1};
+      Bf shared = bf(.25f), out = 0;
+      Combine{y, weights, &shared, &out, 1, 2}(0);
+      ok = ok && real(out) == 7.25f;
+    } else if (kind == 6) {
+      // Six complete groups and an open one, three groups wanted: the two best, then the lower of two equal ones. The
+      // open group's tokens are always taken.
+      const float scores[7]{1, 0, 3, 1, -2, 2, 99};
+      int tokens[15]{}, count = 0;
+      SelectTokens{scores, 25, 7, 3, tokens, &count}(0);
+      const int want[14]{0, 1, 2, 3, 8, 9, 10, 11, 20, 21, 22, 23, 24, 25};
+      ok = count == 14;
+      for (int i = 0; i < 14; ++i) ok = ok && tokens[i] == want[i];
+      SelectTokens{scores, 6, 7, 3, tokens, &count}(0);
+      ok = ok && count == 7;
+      for (int i = 0; i < 7; ++i) ok = ok && tokens[i] == i;
+    } else {
+      // A group split over two chunks: positions 0-1 come from the tail, 2-3 from the chunk, whose last token opens
+      // the next group.
+      Bf tail[8]{}, pooled[2]{};
+      const Bf old_keys[2]{bf(1), bf(2)}, old_gates[2]{0, 0}, keys[3]{bf(3), bf(6), bf(7)}, gates[3]{0, 0, bf(5)};
+      for (int i = 0; i < 2; ++i) KeepTail{old_keys, old_gates, tail, 0, 2, 1}(i);
+      const uint8_t zero[4]{};
+      const float unit[4]{1, 1, 1, 1};
+      PoolKeys{keys, gates, {zero, nullptr, unit, 1, false}, {nullptr, pooled, tail}, 2, 1}(0);
+      KeepTail{keys, gates, tail, 2, 3, 1}(0);
+      ok = real(pooled[0]) == 3.f && real(tail[0]) == 7.f && real(tail[4]) == 5.f && real(tail[1]) == 2.f;
+      // Group 0 is complete for the query at position 3; group 1 is not.
+      const Bf query = bf(2), weight = bf(1);
+      float score[2]{-1, -1};
+      for (int g = 0; g < 2; ++g) GroupScore{&query, &weight, pooled, score, 3, 2, 1, 1}(g);
+      ok = ok && score[0] == 6.f && score[1] == -1.f;
     }
     errors[kind] = !ok;
   }

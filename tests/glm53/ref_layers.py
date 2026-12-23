@@ -167,8 +167,10 @@ def kda_layer(x, W, heads, state=None):
 
 
 # ---- DSA: NoPE MLA + pooled-key indexer -------------------------------------------------------------------------
-def indexer_select(x, q_resid, W, n_heads, topk, pool=4):
-    """Selected token indices per query (causal), as the model code's selector with the tail always taken."""
+def indexer_select(x, q_resid, W, n_heads, topk, pool=4, margins=None):
+    """Selected token indices per query (causal), as the model code's selector with the tail always taken.
+    `margins` (a list) receives, per query, how far the last chosen group's score is above the best one left out,
+    relative to it; infinity while every complete group is chosen."""
     T = x.shape[0]
     qi = bf16(q_resid @ W["wq_b"].T).reshape(T, n_heads, -1)
     kr = bf16(x @ W["wk"].T)
@@ -191,7 +193,11 @@ def indexer_select(x, q_resid, W, n_heads, topk, pool=4):
         complete = n // pool
         cand = np.maximum(np.einsum("hd,gd->hg", qi[t], keys[:complete]) * hd ** -0.5, 0)
         score = w[t] @ cand
-        order = np.argsort(-score, kind="stable")[: topk // pool]
+        order = np.argsort(-score, kind="stable")
+        if margins is not None:
+            last, rest = score[order[: topk // pool][-1:]], score[order[topk // pool :][:1]]
+            margins.append(float((last[0] - rest[0]) / (abs(last[0]) + 1e-30)) if rest.size else np.inf)
+        order = order[: topk // pool]
         idx = sorted(int(gg) * pool + o for gg in order for o in range(pool))
         idx += list(range(complete * pool, n))                   # the unfinished group, outside the budget
         sel.append(idx)

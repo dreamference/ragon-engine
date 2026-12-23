@@ -4,12 +4,16 @@ Run after the Windows GPU window opens for this release. Use the same reviewed e
 
 ## Prepare the references on a CPU build host
 
-Use Python 3.11+ with NumPy and the fetched front half. Supply the manifest file SHA-256 from the approved pack record. This differs from the ModelStore download identity. The reference generator verifies the manifest and assigned file hashes, then reads the three dense layers using the independent CPU model. Keep the printed reference SHA-256 with the evidence. Transfer the resulting reference directory to the front box.
+Use Python 3.11+ with NumPy and the fetched front half. Supply the manifest file SHA-256 from the approved pack record. This differs from the ModelStore download identity. The reference generator verifies the manifest and assigned file hashes, then runs every layer of the half through the independent CPU model. Keep the printed reference SHA-256 with the evidence. Transfer the resulting reference directory to the front box.
 
 ```sh
-python3 tests/glm53/packed_reference.py "$FRONT_HALF" "$REFERENCE" \
-  --manifest-sha256 "$MANIFEST_SHA256" --tokens 1,42,1024,73
+python3 tests/glm53/packed_reference.py "$FRONT_HALF" "$REFERENCE/front" --stage 0 \
+  --manifest-sha256 "$MANIFEST_SHA256" --tokens tokens.txt
+python3 tests/glm53/packed_reference.py "$BACK_HALF" "$REFERENCE/back" --stage 1 \
+  --manifest-sha256 "$MANIFEST_SHA256" --tokens tokens.txt --input "$REFERENCE/front/layer_23.bf16"
 ```
+
+`tokens.txt` holds one comma-separated list of 2,052 to 4,096 token IDs. The indexer first leaves tokens out at position 2,051, so a shorter prompt checks dense attention only.
 
 ## Inventory on both boxes
 
@@ -25,21 +29,17 @@ New-Item -ItemType Directory -Force $Evidence | Out-Null
 & ./scripts/build_windows_hip.ps1 -Source $PWD -Build $Build
 if ($LASTEXITCODE) { throw 'HIP build failed' }
 $env:PATH = "$Build;$env:VCPKG_ROOT\installed\x64-windows\bin;$env:HIP_PATH\bin;$env:PATH"
-foreach ($Exe in @('ragon-advisor-packed','ragon-packed-gpu-tests','ragon-packed-dense-gpu-tests')) {
+foreach ($Exe in @('ragon-advisor-packed','ragon-packed-gpu-tests','ragon-packed-half-gpu-tests')) {
     if (-not (Test-Path (Join-Path $Build "$Exe.exe"))) { throw "Missing HIP target $Exe" }
 }
-foreach ($Test in @('advisor_packed_ops','advisor_packed_gpu','advisor_packed_load','ragon-packed-dense-tests','ragon-packed-dense-gpu-tests','advisor_pair_switch')) {
+foreach ($Test in @('advisor_packed_ops','advisor_packed_gpu','advisor_packed_load','ragon-packed-half-tests','ragon-packed-half-gpu-tests','advisor_pair_switch')) {
     & ctest --test-dir $Build --no-tests=error --output-on-failure -R "^$Test$"
     if ($LASTEXITCODE) { throw "Missing or failing fixture $Test" }
 }
 if ((Get-FileHash (Join-Path $Half 'manifest.json') -Algorithm SHA256).Hash.ToLowerInvariant() -ne $Pin) { throw 'Unexpected pack' }
-$Config = Join-Path $Evidence 'packed-check.toml'
-[IO.File]::WriteAllText($Config, "[features]`nadvisor_windows_pair = true`n")
-$Launch = @('scripts/advisor_pair_launch.py','--config',$Config,'--cuts','24','--engine',(Join-Path $Build 'ragon-advisor-packed.exe'))
-$StageArgs = @('--stage',"$Stage",'--manifest-sha256',$Pin)
-$Receipt = & python @Launch --packed-check inventory @StageArgs
+& ./scripts/advisor_packed_half.ps1 -Stage $Stage -Build $Build -Pin $Pin -Work $Evidence -Inventory |
+    Set-Content (Join-Path $Evidence "inventory-$Stage.json")
 if ($LASTEXITCODE) { throw "Stage $Stage inventory refused" }
-[IO.File]::WriteAllText((Join-Path $Evidence "inventory-$Stage.json"), ($Receipt -join "`n"))
 ```
 
 Read both receipts before loading either half. Each must report at least 98,304 MiB dedicated. Compare the two different `machine` digests. The inventory hashes the Windows installation identity locally and refuses an unreadable identity. Inventory records memory and the supplied manifest digest; keep the separate file hash check above. The engine charges the larger of measured adapter occupancy and 256 MiB, preserves 12 GiB dedicated, a further 64 MiB driver margin, and 10 GiB each of available host memory and commit. Record the OS-visible RAM and page-file configuration alongside the receipts. Required available system and process commit is the reported planned peak rounded up to MiB plus 10,240 MiB. The host must also accommodate the four pinned windows. Record the page file on **each** box.
@@ -51,31 +51,28 @@ Get-CimInstance Win32_PageFileUsage | Select-Object AllocatedBaseSize,CurrentUsa
     Out-File (Join-Path $Evidence "pagefile-$Stage.txt")
 ```
 
-## Single-box load, projection and residual
+## One half alone
 
-Copy the other stage's receipt into the evidence directory before proceeding. Run within one hour of the receipts, with the other box idle. A receipt from this installation is refused even when its stage is correct. The same receipt may be reused on the designated pair through 3,600 seconds after inventory. Repeat the inventory if either reading expires. Each command rechecks local admission and releases its allocations on exit. Save exit codes and complete logs.
+Copy the other stage's receipt to `$Evidence\peer.json`. Run within one hour of the receipts, with the other box idle. A receipt from this installation is refused even when its stage is correct. The same receipt may be reused on the designated pair through 3,600 seconds after inventory. Repeat the inventory if either reading expires.
 
 ```powershell
-$Peer = Join-Path $Evidence "inventory-$(1-$Stage).json"
-$LoadArgs = @('--ckpt',$Half,'--peer-preflight',$Peer)
-foreach ($Mode in @('load','projection')) {
-    & python @Launch --packed-check $Mode @StageArgs @LoadArgs 2>&1 |
-        Tee-Object (Join-Path $Evidence "$Mode-$Stage.log")
-    if ($LASTEXITCODE) { throw "$Mode refused or failed" }
-}
-if ($Stage -eq 0) {
-    $Reference = Read-Host 'Pinned reference directory'
-    $ReferencePin = Read-Host 'Reference SHA-256 from the CPU run'
-    foreach ($Mode in @('prefill','decode')) {
-        & python @Launch --packed-check $Mode @StageArgs @LoadArgs --reference $Reference --reference-sha256 $ReferencePin 2>&1 |
-            Tee-Object (Join-Path $Evidence "$Mode-0.log")
-        if ($LASTEXITCODE) { throw "$Mode parity failed" }
-    }
-}
+$Reference = Read-Host 'Reference directory of this half'
+$ReferencePin = Read-Host 'Reference SHA-256 from the CPU run'
+& ./scripts/advisor_packed_half.ps1 -Stage $Stage -Build $Build -Pin $Pin -Work $Evidence -Half $Half `
+    -Reference $Reference -ReferencePin $ReferencePin -Minutes 45
 ```
+
+Exit code 0 means every check passed and 1 means a miss. 75 means the time limit ended the run between two layers. The same command with a fresh receipt then continues at the next layer. `half.log` keeps every line of all runs.
 
 The load record gives the planned terms, maximum sampled adapter-wide dedicated usage and minimum sampled host, system and process commit headroom. The forced-spill trace on a 65,360 MiB dedicated carve-out recorded 21,461 to 30,389 MiB in the engine process's PDH shared counter. The DXGI LOCAL budget there was 113,383 MiB. The expectation that DXGI NON_LOCAL stays zero on this adapter is an inference. No NON_LOCAL measurement or packed-window pinning measurement is available.
 
 On the first authorized Windows run, retain the `shared_bytes_before_pin` reading and the four `shared_bytes_after_pin` readings. The loader sums valid `GPU Process Memory(*)\Shared Usage` instances belonging to its PID. Missing or invalid process readings refuse admission. Each isolated 64 MiB pin may raise the reading by at most its own size. After the last pin, any rise above the measured baseline refuses the load, starting with the first device allocation. A missing reading is a reason to stop the run and record the refusal.
 
-The projection check exercises two packed impulse inputs. On the front box the reference run checks the query projection and all four residual streams after layers 0, 1 and 2, once in prompt order and once with a persistent state per layer across one-token calls. Each token must have cosine similarity at least 0.9999 and relative L2 error at most 0.015 against the same-pack reference.
+The first run also checks two packed impulse inputs through one projection. Then each layer runs twice, in chunks of 64 tokens, with one full 65,536-token session resident:
+
+- `forced`: on the reference's own input rows. The chosen experts and sparse groups must be the reference's. A choice may differ only where the reference's own margin is below 1e-4, and for at most 1 % of the tokens.
+- `free`: on the rows the previous layer left. At the last layer this is the half's boundary.
+
+In both runs the last eight tokens are repeated one at a time from the saved state and must leave the same bits as the prompt chunk. Each token of a forced layer and of the boundary must have cosine similarity at least 0.9999 and relative L2 error at most 0.015. The back half then checks the stream mean with its norm, the logits and the pick of the last eight tokens, from the reference's rows and from its own.
+
+If only the boundary misses while every forced layer passes, the model may be amplifying a difference no kernel made. Repeat the reference command with `--nudge`. It records how far the reference itself moves when each input value moves by one BF16 step, and the boundary then passes only when no token is off by more than twice that.

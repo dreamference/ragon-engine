@@ -1,4 +1,13 @@
-"""Write same-pack projection and residual references for the three dense front layers."""
+"""Write the CPU reference of one half of a v2 pack: every layer's rows and choices, and the back half's head.
+
+    packed_reference.py HALF OUT --stage 0 --manifest-sha256 PIN --tokens TOKENS
+    packed_reference.py HALF OUT --stage 1 --manifest-sha256 PIN --tokens TOKENS --input FRONT_OUT/layer_23.bf16
+    ... --nudge   after a plain run: repeat it from an input moved by one BF16 step per value and record how far the
+                  last layer moves per token, the model's own conditioning (placebo.f32)
+
+TOKENS is a comma-separated list of ids or a file that holds one. Every layer is computed from the previous one's
+rows. A sparse layer first leaves tokens out at position 2,051, so a prompt of 2,100 tokens reaches every path.
+"""
 
 import argparse
 import hashlib
@@ -9,14 +18,32 @@ import g53bin
 import numpy as np
 import nvfp4
 from fix_mhc import mhc_post_f32
-from ref_layers import bf16, kda_layer, mhc_pre
-from ref_real import P, Weights, block_norm, hc, kda_weights, swiglu_nvfp4
+from ref_layers import (
+    bf16,
+    clamped_swiglu,
+    f32,
+    indexer_select,
+    kda_layer,
+    mhc_pre,
+    mla_layer,
+    router,
+    sigmoid,
+)
+from ref_real import (
+    P,
+    Weights,
+    block_norm,
+    hc,
+    kda_weights,
+    mla_weights,
+    swiglu_nvfp4,
+)
 
 
 class PackedWeights(Weights):
     def __init__(self, path):
         self.dir = path
-        index = json.loads((path / "stage-0.index.json").read_bytes())
+        index = json.loads(next(path.glob("stage-?.index.json")).read_bytes())
         self.where = {k: v["file"] for k, v in index["tensors"].items()}
         self.headers = {}
 
@@ -50,60 +77,189 @@ class PackedWeights(Weights):
         return super().f(name)
 
 
-def write(pack, output, tokens, pin):
+def verify(pack, stage, pin):
     manifest = pack / "manifest.json"
     if hashlib.sha256(manifest.read_bytes()).hexdigest() != pin:
         raise ValueError("unexpected manifest")
-    if not 1 <= len(tokens) <= 512 or min(tokens) < 0:
-        raise ValueError("expected 1-512 nonnegative token IDs")
     for entry in json.loads(manifest.read_bytes())["files"]:
-        if entry["half"] in (None, 0):
+        if entry["half"] in (None, stage):
             with (pack / entry["name"]).open("rb") as stream:
                 if hashlib.file_digest(stream, "sha256").hexdigest() != entry["sha256"]:
                     raise ValueError(f"wrong pack file: {entry['name']}")
-    output.mkdir(parents=True, exist_ok=True)
-    metadata = {"tokens": tokens, "pack": pin, "arrays": {}}
 
-    def emit(name, arr):
-        raw = g53bin.bf16_bits(arr).astype("<u2").tobytes()
-        (output / (name + ".bf16")).write_bytes(raw)
-        metadata["arrays"][name] = hashlib.sha256(raw).hexdigest()
 
-    w = PackedWeights(pack)
-    n = P + "embed_tokens.weight"
-    emb = (
-        w.raw(n)[0][tokens].astype(np.float64)
-        * w.raw(n + ".ragon_row_scale")[0][tokens, None]
+def widen(bits):
+    return (bits.astype(np.uint32) << 16).view(np.float32).astype(np.float64)
+
+
+def attend(x, w, l, c, emit):
+    """The sparse layer: the indexer's groups, then latent attention over them."""
+    weights, p = mla_weights(w, l), f"{P}layers.{l}.self_attn.indexer."
+    indexer = {
+        "wq_b": w.f(p + "wq_b.weight"),
+        "wk": w.f(p + "wk.weight"),
+        "k_norm_w": w.f(p + "k_norm.weight"),
+        "k_norm_b": w.f(p + "k_norm.bias"),
+        "compress_gate": w.f(p + "index_kpool_compress_gate"),
+        "ape": w.f(p + "index_kpool_compress_ape"),
+        "weights_proj": w.f(p + "weights_proj.weight"),
+    }
+    heads, readers = c["num_attention_heads"], len(indexer["weights_proj"])
+    dim = weights["kv_b"].shape[0] // (2 * heads)
+    residual = bf16(block_norm(bf16(x @ weights["q_a"].T), weights["q_a_norm"]))
+    margins = []
+    chosen = indexer_select(
+        x, residual, indexer, readers, c["index_topk"], margins=margins
     )
-    x = np.repeat(bf16(emb)[:, None, :], 4, axis=1)
-    for l in range(3):
-        prefix = P + f"layers.{l}."
+    budget = c["index_topk"] // 4
+    groups = np.zeros((len(x), budget), np.uint16)
+    for t, tokens in enumerate(chosen):
+        count = min(budget, (t + 1) // 4)
+        groups[t, :count] = np.asarray(tokens[: 4 * count : 4], np.int64) // 4
+    emit(f"groups_{l}.u16", groups)
+    emit(f"groups_margin_{l}.f32", np.asarray(margins, np.float32))
+    return mla_layer(x, weights, heads, dim, dim, chosen)[0], min(margins)
+
+
+def experts(x, w, l, c, emit):
+    """The routed experts and the shared one. Each expert runs on its own tokens only."""
+    p, count = f"{P}layers.{l}.mlp.", c["num_experts_per_tok"]
+    gate, bias = w.f(p + "gate.weight"), w.f(p + "gate.e_score_correction_bias")
+    picks, share = router(x, gate, bias, count, c["routed_scaling_factor"])
+    order = np.argsort(picks, axis=-1, kind="stable")
+    picks = np.take_along_axis(picks, order, -1)
+    share = np.take_along_axis(share, order, -1)
+    choice = np.sort(sigmoid(f32(x) @ f32(gate).T) + bias, -1)
+    margin = choice[:, -count] - choice[:, -count - 1]
+    emit(f"picks_{l}.u16", picks.astype(np.uint16))
+    emit(f"picks_margin_{l}.f32", margin.astype(np.float32))
+    rows = np.zeros((*picks.shape, x.shape[1]))
+    for e in np.unique(picks):
+        t, slot = np.nonzero(picks == e)
+        rows[t, slot] = swiglu_nvfp4(x[t], w, f"{p}experts.{e}")
+    out = np.zeros_like(x)
+    for slot in range(count):
+        out = bf16(out + bf16(rows[:, slot] * share[:, slot, None]))
+    s = p + "shared_experts."
+    shared = [w.f(s + k + "_proj.weight") for k in ("gate", "up", "down")]
+    return bf16(out + clamped_swiglu(x, *shared)), margin.min()
+
+
+def half(x, w, layers, c, emit):
+    """Run the layers; `emit` takes each checked array. Returns the last rows and the smallest margin of a choice."""
+    least = np.inf
+    for l in layers:
+        prefix = f"{P}layers.{l}."
         post, comb, col = mhc_pre(x, *hc(w, l, "attn"))
         h = block_norm(col, w.f(prefix + "input_layernorm.weight"))
-        weights = kda_weights(w, l)
-        emit(f"q_{l}", bf16(h @ weights["q_proj"].T))
-        y, _ = kda_layer(h, weights, len(weights["A_log"]))
-        del weights
+        if prefix + "self_attn.A_log" in w.where:
+            weights = kda_weights(w, l)
+            if l < 3:
+                emit(f"q_{l}.bf16", g53bin.bf16_bits(h @ weights["q_proj"].T))
+            y, _ = kda_layer(h, weights, len(weights["A_log"]))
+            del weights
+        else:
+            y, margin = attend(h, w, l, c, emit)
+            least = min(least, margin)
         x = mhc_post_f32(y, post, comb, x)
         post, comb, col = mhc_pre(x, *hc(w, l, "ffn"))
         h = block_norm(col, w.f(prefix + "post_attention_layernorm.weight"))
-        x = mhc_post_f32(swiglu_nvfp4(h, w, prefix + "mlp"), post, comb, x)
-        emit(f"layer_{l}", x)
+        if l < 3:
+            y = swiglu_nvfp4(h, w, prefix + "mlp")
+        else:
+            y, margin = experts(h, w, l, c, emit)
+            least = min(least, margin)
+        x = mhc_post_f32(y, post, comb, x)
+        emit(f"layer_{l}.bf16", g53bin.bf16_bits(x))
+        print(f"layer {l}", flush=True)
+    return x, least
+
+
+def write(pack, output, stage, tokens, pin, captured=None, nudge=False):
+    """Write the reference (or add the placebo to it); return the smallest margin of any choice."""
+    verify(pack, stage, pin)
+    if not 1 <= len(tokens) <= 4096 or min(tokens) < 0:
+        raise ValueError("expected 1-4096 nonnegative token IDs")
+    c = json.loads((pack / "config.json").read_bytes())
+    c = c.get("text_config", c)
+    output.mkdir(parents=True, exist_ok=True)
+    record = output / "reference.json"
+    metadata = {"tokens": tokens, "pack": pin, "arrays": {}}
+
+    def emit(name, values):
+        raw = values.astype(values.dtype.newbyteorder("<")).tobytes()
+        (output / name).write_bytes(raw)
+        metadata["arrays"][name] = hashlib.sha256(raw).hexdigest()
+
+    w = PackedWeights(pack)
+    layers = sorted(
+        int(n.split(".")[3]) for n in w.where if n.endswith(".input_layernorm.weight")
+    )
+    if stage:
+        bits = np.fromfile(captured, "<u2").reshape(len(tokens), 4, -1)
+        x = widen(bits)
+    else:
+        n = P + "embed_tokens.weight"
+        scale = w.raw(n + ".ragon_row_scale")[0][tokens, None]
+        x = bf16(w.raw(n)[0][tokens].astype(np.float64) * scale)
+        x = np.repeat(x[:, None, :], 4, axis=1)
+    if nudge:
+        metadata = json.loads(record.read_bytes())
+        if metadata["pack"] != pin or metadata["tokens"] != tokens:
+            raise ValueError("the nudge repeats another run")
+        bits = g53bin.bf16_bits(x)
+        step = np.random.default_rng(206).choice([-1, 1], bits.shape)
+        moved, _ = half(
+            widen(np.where(bits & 0x7FFF, bits + step, bits).astype(np.uint16)),
+            w,
+            layers,
+            c,
+            lambda name, values: None,
+        )
+        plain = np.fromfile(output / f"layer_{layers[-1]}.bf16", "<u2")
+        plain = widen(plain).reshape(len(tokens), -1)
+        error = np.linalg.norm(moved.reshape(plain.shape) - plain, axis=1)
+        error /= np.linalg.norm(plain, axis=1)
+        emit("placebo.f32", error.astype(np.float32))
+        least = None
+    else:
+        if stage:
+            emit("input.bf16", bits)
+        x, least = half(x, w, layers, c, emit)
+        if stage:
+            last = x[-8:].astype(np.float32).sum(1) / 4
+            h = block_norm(bf16(last), w.f(P + "norm.weight"))
+            emit("normed.bf16", g53bin.bf16_bits(h))
+            emit("logits.f32", (h @ w.f("lm_head.weight").T).astype(np.float32))
     data = json.dumps(metadata, sort_keys=True).encode()
-    (output / "reference.json").write_bytes(data)
-    print(hashlib.sha256(data).hexdigest())
+    record.write_bytes(data)
+    print("reference", hashlib.sha256(data).hexdigest())
+    return least
 
 
 if __name__ == "__main__":
-    p = argparse.ArgumentParser(description=__doc__)
+    p = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     p.add_argument("pack", type=Path)
     p.add_argument("output", type=Path)
+    p.add_argument("--stage", type=int, choices=(0, 1), required=True)
     p.add_argument("--tokens", required=True)
     p.add_argument("--manifest-sha256", required=True)
+    p.add_argument("--input", type=Path)
+    p.add_argument("--nudge", action="store_true")
     args = p.parse_args()
+    if (args.input is None) == bool(args.stage):
+        p.error("--input goes with --stage 1")
+    text = args.tokens
+    if not text[0].isdigit():
+        text = Path(text).read_text()
     write(
         args.pack,
         args.output,
-        [int(t) for t in args.tokens.split(",")],
+        args.stage,
+        [int(t) for t in text.split(",")],
         args.manifest_sha256,
+        args.input,
+        args.nudge,
     )
