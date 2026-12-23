@@ -23,6 +23,7 @@ struct Shape {
 struct Matrix {
   View w, scales;  // scales: MXFP8 only
   uint32_t N = 0, K = 0;
+  std::string name = "a matrix";  // for a refusal
 };
 
 // A session's state of one block, zero at its start.
@@ -59,7 +60,8 @@ class DeltaNetBlock {
 // matrix's view too small; nothing is written or encoded then.
 void encode_embedding(Queue& q, const Shape& s, const Matrix& embedding, const uint32_t* tokens, uint32_t T, View ids, View h);
 // Rows gathered from the n-gram table (TableWindows) to f32 [rows][K]; `scale` is the table's, in the range
-// of stage_ranges.hpp. Throws std::length_error for a view too small.
+// of stage_ranges.hpp. Throws with nothing encoded: std::length_error for a view too small, std::runtime_error for a
+// scale outside that range.
 void encode_table_rows(Queue& q, View packed, View scales, float scale, uint32_t rows, uint32_t K, View out);
 // The operators of the block, on views the caller has sized.
 void encode_stream_norm(Queue& q, const Shape& s, View w, View h, View out, uint32_t T);
@@ -68,6 +70,7 @@ void encode_bf16(Queue& q, const Matrix& m, View x, View y, uint32_t rows, float
 // x [rows][K] at MXFP8 precision, as the product with an MXFP8 matrix reads it.
 void encode_round(Queue& q, View x, View y, uint32_t rows, uint32_t K);
 // Of rounded rows. Exact for the scales and activations of stage_ranges.hpp; a weight that is not a number gives NaN.
+// Throws std::runtime_error, with nothing encoded, for rows check_mxfp8_row refuses.
 void encode_mxfp8(Queue& q, const Matrix& m, View rounded, View y, uint32_t rows);
 void encode_silu(Queue& q, View x, uint32_t n);
 void encode_stream_mean(Queue& q, const Shape& s, View gate, View normed, View out, uint32_t T);

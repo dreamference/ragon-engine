@@ -83,10 +83,12 @@ void refused_untouched(Queue& q, const std::string& what, const std::vector<View
 struct Stage {
   std::unique_ptr<StageWeights> weights;
   const MetalStageBuffers* buffers = nullptr;
-  Stage(Queue& q, const ref::Tensors& t, const std::string& dir, const std::string& prefix) {
+  // Checked as the loader does it, before there is a buffer; `preflight` false is for what a later check refuses.
+  Stage(Queue& q, const ref::Tensors& t, const std::string& dir, const std::string& prefix, bool preflight = true) {
     std::vector<StageTensor> tensors;
     for (const auto& [name, i] : t.all())
       if (name.starts_with(prefix)) tensors.push_back({name, i.file.substr(dir.size() + 1), i.dtype, i.shape, i.offset, i.bytes});
+    if (preflight) check_scale_shapes(tensors);
     auto own = std::make_unique<MetalStageBuffers>(q);
     buffers = own.get();
     weights = std::make_unique<StageWeights>(dir, plan_stage(tensors, uint64_t(::getpagesize()), [q.dev maxBufferLength]), std::move(own));
@@ -94,7 +96,7 @@ struct Stage {
   fn::Matrix matrix(const std::string& name) const {
     const auto& p = weights->at(name);
     const bool mx = p.tensor.dtype == "F8_E4M3";
-    return {buffers->view(p), mx ? buffers->view(weights->at(name + "_scale")) : View{}, uint32_t(p.tensor.shape[0]), uint32_t(p.tensor.shape[1])};
+    return {buffers->view(p), mx ? buffers->view(weights->at(name + "_scale")) : View{}, uint32_t(p.tensor.shape[0]), uint32_t(p.tensor.shape[1]), name};
   }
 };
 
@@ -555,6 +557,56 @@ void long_mxfp8_rows(Queue& q) {
   }
 }
 
+// What a stage refuses is refused to a caller with a matrix or a table of its own too, by name and value, before anything
+// is encoded: rows of 8192 values are multiplied, of 8224 not.
+void direct_limits(Queue& q) {
+  const auto encodes_nothing = [&](const std::string& what, const std::vector<std::string>& parts, const auto& call) {
+    refused_naming(what, parts, call);
+    check(!q.enc && !q.cb, "refused: " + what + ": nothing encoded");
+    q.sync();  // where it was not refused, the next case starts clean
+  };
+  for (const uint32_t K : {8192u, 8224u, 48u}) {
+    const View w = q.alloc(K), sc = q.alloc((K + 31) / 32), in = put(q, Floats(K, 1)), y = put(q, {-1});
+    std::memset(w.host<uint8_t>(), 0x38, K);  // 1
+    std::memset(sc.host<uint8_t>(), 127, (K + 31) / 32);
+    const fn::Matrix m{w, sc, 1, K, "own.weight"};
+    const auto call = [&] { fn::encode_mxfp8(q, m, in, y, 1); };
+    if (K == 8192) {
+      call(), q.sync();
+      check(*y.host<float>() == 8192, "an MXFP8 row of the caller's own, 8192 ones: their sum");
+      continue;
+    }
+    encodes_nothing("an MXFP8 row of the caller's own, " + std::to_string(K) + " values", {"own.weight", "rows of " + std::to_string(K) + " values"}, call);
+    check(*y.host<float>() == -1, "refused: " + std::to_string(K) + " values: the result's buffer keeps its bytes");
+  }
+  const View rows = q.alloc(16), scales = q.alloc(2), out = q.alloc(32 * 4);
+  for (const float f : {0x1p-127f, std::nextafter(0x1p-100f, 0.0f), std::nextafter(0x1p100f, INFINITY), NAN})
+    encodes_nothing("table rows of the caller's own, global scale " + sci(f), {"the n-gram table holds the scale "},
+                    [&] { fn::encode_table_rows(q, rows, scales, f, 1, 32, out); });
+
+  // A stage's matrix by the loader's check of the shapes, which comes before the buffers.
+  constexpr size_t K = 8224;
+  const Written wide({{"m.weight", "F8_E4M3", {1, K}, std::string(K, 0x38)}, {"m.weight_scale", "U8", {1, K / 32}, std::string(K / 32, 0x70)}});
+  refused_naming("a stage's MXFP8 row of 8224 values", {"m.weight", "rows of 8224 values"}, [&] { Stage(q, wide.tensors, wide.path(), "m."); });
+
+  // A block of such rows by its constructor: encode would be halfway through when the product refuses. Streams of 8224
+  // values, then 257 heads of 32.
+  const std::pair<size_t, size_t> widths[] = {{K, 1}, {32, 257}};
+  for (const auto& [D, Hv] : widths) {
+    const size_t V = Hv * 32, C = 256 + V;
+    const auto t = [](const std::string& name, const std::string& type, const std::vector<uint64_t>& shape, size_t bytes) {
+      return fixture::T{"l." + name, type, shape, std::string(bytes, '\0')};
+    };
+    const std::string r = "attn_hyper_connection.", d = "linear_attn.";
+    const Written w({t(r + "block_inject_weight.weight", "BF16", {1, D}, D * 2), t(r + "input_mix_weight_down.weight", "BF16", {8, D}, D * 16),
+                     t(d + "A_log", "BF16", {Hv}, Hv * 2), t(d + "norm.weight", "BF16", {32}, 64),
+                     t(d + "in_proj_qkv.weight", "F8_E4M3", {C, D}, C * D), t(d + "out_proj.weight", "F8_E4M3", {D, V}, D * V)});
+    const Stage s(q, w.tensors, w.path(), "l.", false);
+    refused_naming("a block with rows of 8224 values, " + std::to_string(D) + " a stream", {"l.: not a shape the DeltaNet kernels read"},
+                   [&] { fn::DeltaNetBlock(q, *s.weights, *s.buffers, "l."); });
+  }
+}
+
 // The n-gram table's rows as a stage loads them: every code under every row scale at both ends of the global scales it
 // takes; one float further is refused, and so is the subnormal 2^-127.
 void loaded_table(Queue& q) {
@@ -703,6 +755,7 @@ int main(int argc, char** argv) {
       scales(q);
       loaded_mxfp8(q);
       long_mxfp8_rows(q);
+      direct_limits(q);
       loaded_table(q);
       small(q, argv[1]);
       if (argc > 2) real(q, argv[1], argv[2]);
