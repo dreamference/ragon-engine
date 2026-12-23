@@ -113,6 +113,7 @@
 /tests/flash_next/                            @dreamference/engine
 /tests/flash_next_layer_ref.hpp               @dreamference/engine
 /tests/flash_next_layer_tests.cpp             @dreamference/engine
+/tests/flash_next_range_rule.hpp              @dreamference/engine
 /tests/flash_next_ref.hpp                     @dreamference/engine
 /tests/flash_next_tests.cpp                   @dreamference/engine
 /tests/metal_flash_next_common.hpp            @dreamference/engine

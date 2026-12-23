@@ -2,14 +2,21 @@
 // the published model code's values on two small layers (tiny_layers.safetensors): a DeltaNet layer with the n-gram
 // table's injection, and a sparse-attention layer whose budget of 8 groups is passed at token 36 of 60. Streams within
 // the bound, experts and key groups the same numbers; each fault of flash_next::LayerFault must leave the bound.
-// With a checkpoint's directory and a file of double_layers.py: its layers up to LAST - 1, each from given streams on
-// 2,600 tokens, in float64 against the published code in float64; and in float32, to show what the coarse rounding of
-// activations makes of the last bits. Host only.
+// With a checkpoint's directory and a file of double_layers.py: layers 0 .. LAST - 1, or every layer the file has, each from
+// given streams on 2,600 tokens, in float64 against the published code in float64; and in float32, to show what the coarse
+// rounding of activations makes of the last bits. A layer that was asked for and is not in the file fails the run. Also the
+// rules of the kernels' own comparison (flash_next_range_rule.hpp) on made-up results. Host only.
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <numeric>
+#include <optional>
+#include <random>
 #include <string>
 #include <vector>
 
 #include "flash_next_layer_ref.hpp"
+#include "flash_next_range_rule.hpp"
 
 using namespace flash_next;
 
@@ -112,17 +119,31 @@ void small(const std::string& dir) {
 
 // Layers of the checkpoint, each from given streams, every token: the reference in float64 against the published code in
 // float64 (double_layers.py), and in float32, which shows what the coarse rounding of activations makes of the last bits.
-void real(const std::string& dir, const std::string& file, int stop) {
-  const Tensors t(dir), f(file);
-  const auto chunks = f.ints("chunks");
+// Returns the number of layers compared. Throws before it reads a weight when the file lacks one that was asked for: with
+// `last` layers 0 .. last - 1, without it those the file has, and at least one.
+size_t real(const std::string& dir, const std::string& file, std::optional<int> last) {
+  const Tensors f(file);
   constexpr size_t D = 2560, W = 4 * D;
+  size_t asked = last ? size_t(std::max(*last, 0)) : 0;
+  if (!last)
+    for (const auto& [name, _] : f.all()) asked += name.starts_with("in.streams.");
+  if (!asked) throw std::runtime_error(file + ": no layer to compare");
+  const auto chunks = f.ints("chunks");
+  const uint64_t tokens = uint64_t(std::accumulate(chunks.begin(), chunks.end(), int64_t(0)));
+  for (size_t i = 0; i < asked; ++i)
+    for (const char* part : {"in.streams.", "all.streams.", "all.experts.", "over."}) {
+      const auto& p = f.at(part + std::to_string(i));
+      if (!tokens || (std::string(part).ends_with("streams.") && p.bytes != tokens * W * 4)) throw std::runtime_error(part + std::to_string(i) + " is not of the file's " + std::to_string(tokens) + " tokens");
+    }
+  const Tensors t(dir);
   const Tensors rows(dir + "/table_rows.safetensors");
   const auto codes = rows.raw("codes"), scales = rows.raw("scales");
   const float scale = rows.floats("scale")[0];
   std::vector<double> table2;  // exact, as the packed weights
   for (size_t i = 0; i < codes.size() * 2; ++i) table2.push_back(e2m1(i % 2 ? codes[i / 2] >> 4 : codes[i / 2] & 15) * e4m3(scales[i / 16]) * scale);
   const std::vector<float> table(table2.begin(), table2.end());
-  for (int i = 0; i < stop && f.all().contains("in.streams." + std::to_string(i)); ++i) {
+  size_t compared = 0;
+  for (size_t i = 0; i < asked; ++i) {
     const std::string n = std::to_string(i);
     const Layer l(t, kLayers + n + ".");
     const auto in = f.floats("in.streams." + n), y = f.floats("all.streams." + n);
@@ -148,10 +169,95 @@ void real(const std::string& dir, const std::string& file, int stop) {
     const auto [outside, others, groups, half, all] = compare(run<double>(l, std::vector<double>(in.begin(), in.end()), table2, chunks));
     check(outside + others + groups == 0, "layer " + n + " in float64, " + std::to_string(T) + " tokens: half within " + sci(half) + ", all within " + sci(all) + "; " + std::to_string(outside) + " outside the bound, " + std::to_string(others) + " with another expert, " + std::to_string(groups) + " other key groups");
     const auto [out32, others32, groups32, half32, all32] = compare(run<float>(l, in, table, chunks));
-    std::printf("     layer %d in float32: half within %.1e, all within %.1e; outside the bound %zu (published code %lld), another expert %zu (%lld), other key groups %zu (%lld)\n", i, half32, all32, out32,
+    std::printf("     layer %zu in float32: half within %.1e, all within %.1e; outside the bound %zu (published code %lld), another expert %zu (%lld), other key groups %zu (%lld)\n", i, half32, all32, out32,
                 static_cast<long long>(over[0]), others32, static_cast<long long>(over[1]), groups32, static_cast<long long>(over[2]));
     std::fflush(stdout);
+    ++compared;
   }
+  check(compared == asked, std::to_string(compared) + " layers compared, asked for " + std::to_string(asked));
+  return compared;
+}
+
+// A file that lacks a layer which was asked for is refused, not passed over.
+void lacking() {
+  const std::string file = (std::filesystem::temp_directory_path() / ("flash-next-lacking-" + std::to_string(std::random_device()()) + ".safetensors")).string();
+  const auto message = [&](size_t layers, std::optional<int> last) -> std::string {
+    std::string header = R"({"chunks":{"dtype":"I64","shape":[1],"data_offsets":[0,8]})";
+    const size_t row = 4 * 2560 * 4;
+    size_t at = 8;
+    for (size_t i = 0; i < layers; ++i)
+      for (const auto& [part, bytes] : {std::pair{"in.streams.", row}, {"all.streams.", row}, {"all.experts.", size_t(80)}, {"over.", size_t(24)}}) {
+        header += ",\"" + (part + std::to_string(i)) + R"(":{"dtype":")" + (bytes == row ? "F32" : "I64") + R"(","shape":[)" + std::to_string(bytes / (bytes == row ? 4 : 8)) +
+                  R"(],"data_offsets":[)" + std::to_string(at) + "," + std::to_string(at + bytes) + "]}";
+        at += bytes;
+      }
+    header += "}";
+    std::string data(at, '\0');
+    data[0] = 1;  // one chunk of one token
+    const uint64_t n = header.size();
+    std::ofstream(file, std::ios::binary) << std::string(reinterpret_cast<const char*>(&n), 8) << header << data;
+    try {
+      return "compared " + std::to_string(real("no checkpoint", file, last));
+    } catch (const std::exception& e) {
+      return e.what();
+    }
+  };
+  const auto refuses = [&](size_t layers, std::optional<int> last, const std::string& why) {
+    const std::string got = message(layers, last);
+    check(got.find(why) != std::string::npos, "a file of " + std::to_string(layers) + " layers, asked for " + (last ? std::to_string(*last) : "all") + ": " + got);
+  };
+  refuses(0, 4, "no tensor in.streams.0"), refuses(0, {}, "no layer to compare"), refuses(1, 0, "no layer to compare");
+  refuses(1, 4, "no tensor in.streams.1"), refuses(3, 4, "no tensor in.streams.3");
+  // With all of them the checkpoint is next.
+  refuses(4, 4, "no index in no checkpoint"), refuses(4, {}, "no index in no checkpoint");
+  std::filesystem::remove(file);
+}
+
+// The rules for layers of the checkpoint without the rounding of activations, on made-up results.
+void rules() {
+  const std::vector<double> value{0.1, 5.0, 4.999, 3.0, 8.0};
+  const auto tie = other(7, "expert", {1, 4}, {2, 4}, value), wide = other(7, "expert", {1, 4}, {3, 4}, value);
+  check(!other(7, "expert", {1, 4}, {1, 4}, value) && tie && tie->took == std::vector<int64_t>{1} && tie->left == std::vector<int64_t>{2} &&
+            std::fabs(tie->gap - 0.001 / 8) < 1e-9 && wide && std::fabs(wide->gap - 0.25) < 1e-9,
+        "another choice: what it took and left, and the gap of their values");
+  check(tie && tie->text() == "token 7, expert 1 for 2, gap 1.3e-04", "it is named: " + (tie ? tie->text() : ""));
+  check(other(7, "group", {1}, {1, 4}, value)->gap == INFINITY && other(7, "group", {1}, {9}, value)->gap == INFINITY &&
+            other(7, "group", {1}, {2}, {0, 1, 1, NAN})->gap == INFINITY,
+        "no tie: a choice of another size, an id without a value, a value that is not a number");
+
+  const auto at = [&](size_t token, std::optional<Other> o) { return o->token = token, *o; };
+  const LayerResult fine{std::vector<double>(100, 1e-5), {}, 0};
+  LayerResult tied = fine;
+  tied.off[40] = 0.3, tied.others = {at(40, tie)};
+  const auto alone = [&](const std::string& what, LayerResult r, bool right) { check(wrong_alone(r).empty() == right, "a layer alone, " + std::string(right ? "right: " : "caught: ") + what); };
+  alone("every token within the bound", fine, true), alone("a tied token off by 0.3", tied, true);
+  auto r = tied;
+  r.off[41] = 0.3, alone("the token beside it, which chose as the reference", r, false);
+  r = tied, r.others[0] = at(40, wide), alone("a choice that is no tie", r, false);
+  r = tied, r.strange = 1, alone("a value that is not finite in the tied token", r, false);
+  r = tied, r.off[40] = NAN, alone("the tied token's distance is not a number", r, false);
+  r = fine, r.off[3] = NAN, alone("another token's is not", r, false);
+  r = tied, r.others = {at(10, tie), at(20, tie), at(40, tie)}, alone("three tied tokens", r, false);
+  r.others.pop_back(), r.off[40] = 0, alone("two", r, true);
+  alone("no token", {}, false);
+
+  // Token 40 ties in the second layer of three; those after it are off from then on.
+  std::vector<LayerResult> chain{fine, tied, fine};
+  for (size_t t = 40; t < 100; ++t) chain[2].off[t] = 0.02;
+  const auto one = [&](const std::string& what, const std::vector<LayerResult>& c, bool right) { check(judge_chain(c).why.empty() == right, "a chain, " + std::string(right ? "right: " : "caught: ") + what); };
+  one("tokens after a tie are off by 0.02", chain, true);
+  check(judge_chain(chain).before == 40 && judge_chain(chain).worst == 1e-5, "it holds the 40 tokens before the tie to the bound");
+  auto c = chain;
+  for (double& v : c[2].off) v = std::max(v, 0.01);
+  one("1 % too much in every returned row", c, false);
+  c = chain, c[1].off[39] = 0.01, one("one token before the tie, one layer", c, false);
+  c = chain, c[1].others = {at(40, wide)}, one("tokens after a choice that is no tie", c, false);
+  c = chain, c[2].others = {at(60, wide)}, one("a wide choice after the first tie", c, true);
+  c = chain, c[2].others = {at(20, wide)}, one("one before it", c, false);
+  c = chain, c[0].others = {at(0, tie)}, one("a tie of the first token leaves nothing to hold", c, false);
+  c = chain, c[2].strange = 1, one("a value that is not finite", c, false);
+  c = chain, c[2].off.pop_back(), one("a layer with fewer tokens", c, false);
+  one("no layer", {}, false);
 }
 
 }  // namespace
@@ -159,8 +265,8 @@ void real(const std::string& dir, const std::string& file, int stop) {
 int main(int argc, char** argv) {
   if (argc < 2 || argc == 3) return std::fprintf(stderr, "usage: %s FIXTURES [CHECKPOINT RANGE [LAST]]\n", argv[0]), 2;
   try {
-    if (argc == 2) small(argv[1]);
-    else real(argv[2], argv[3], argc > 4 ? std::stoi(argv[4]) : 48);
+    if (argc == 2) small(argv[1]), lacking(), rules();
+    else real(argv[2], argv[3], argc > 4 ? std::optional(std::stoi(argv[4])) : std::nullopt);
   } catch (const std::exception& e) {
     check(false, e.what());
   }
