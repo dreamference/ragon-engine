@@ -678,6 +678,9 @@ else()
   # A warning, not a note: on a GPU box this means nvcc is not on PATH and no engine binary is built.
   message(WARNING "No CUDA compiler: only the host-only check tests are built (nvcc on PATH, or CMAKE_CUDA_COMPILER, builds the engine)")
 endif()  # CMAKE_CUDA_COMPILER
+# Every test registered above has its class (host, gpu, model) in tests/ctest_classes.txt.
+add_test(NAME ctest_classes COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_ctest_classes.py
+         ${CMAKE_CURRENT_BINARY_DIR})
 
 # Every test that is not a validate test is a check test; `check` builds every test program first.
 get_property(_ragon_tests DIRECTORY PROPERTY TESTS)

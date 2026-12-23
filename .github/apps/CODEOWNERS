@@ -125,3 +125,5 @@
 /tests/route_text.py @dreamference/engine
 /tests/telemetry/telemetry-v1.json @dreamference/engine
 /tests/server/tiny_request_span.py @dreamference/engine
+/tests/check_ctest_classes.py @dreamference/engine
+/tests/ctest_classes.txt @dreamference/engine
