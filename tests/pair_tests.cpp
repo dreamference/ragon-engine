@@ -3473,6 +3473,30 @@ void test_driver_sweep() {
   }
 }
 
+// Without a connection there is no conversation yet, and still no exception.
+void test_driver_early_oom() {
+  RawStage0 r(0);
+  r.s1.reset();
+  expect(observed([&] { return !r.l0->epoch(); }), "driver, early oom: the pair is down");
+  Driver d(r.st0, r.l0.get());
+  const auto p = prompt_of(10, 92);
+  const GenerateConfig g = gen(6);
+  bool threw = false;
+  Answer a;
+  g_fail_fired = 0;
+  g_fail_on = true;
+  g_fail_nth = 1;
+  g_fail_thread = std::this_thread::get_id();
+  try {
+    a = d.generate(p, g);
+  } catch (const std::bad_alloc&) {
+    threw = true;
+  }
+  Spared::calm();
+  expect(g_fail_fired > 0 && !threw && a.end == Answer::End::kFailed && a.code == Code::kOom && a.tokens.empty(),
+         "driver, early oom: a failed answer with oom, no exception");
+}
+
 // Random messages against the state table, beside a sibling. The model below is written from docs/stage-link.md alone:
 // for every message it names the answer, its exact code, what runs and what is rewound, and who survives.
 void test_session_fuzz() {
@@ -3735,7 +3759,7 @@ int main(int argc, char** argv) {
                {"rows-reply-oom", test_rows_reply_oom}, {"admit-oom-sweep", test_admit_oom_sweep},
 
                {"fault-sweep", test_fault_sweep}, {"reconnect-sweep", test_reconnect_sweep},
-               {"sustained-oom", test_sustained_oom}, {"driver-sweep", test_driver_sweep},
+               {"sustained-oom", test_sustained_oom}, {"driver-sweep", test_driver_sweep}, {"driver-early-oom", test_driver_early_oom},
                {"session-fuzz", test_session_fuzz},
                {"session-table", test_session_table}, {"retired-credit", test_retired_credit},
                {"draft-position", test_draft_position}, {"open-order", test_open_order}};
