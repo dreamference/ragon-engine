@@ -138,7 +138,9 @@ void Engine::alloc_scratch() {
   h_ = alloc<float>(M * c.hidden);
   xn_ = alloc<float>(M * c.hidden);
   t1_ = alloc<float>(M * c.intermediate);
-  t2_ = alloc<float>(M * c.intermediate);
+  // The FFN's up projection, and in a prefill the DeltaNet's in_qkv output before its convolution: the wider of the two
+  // (27B: 17,408 and 10,240).
+  t2_ = alloc<float>(M * std::max(c.intermediate, C));
   mixed_ = alloc<float>(M * C);
   z_ = alloc<float>(M * Vs);
   a_ = alloc<float>(M * c.lin_v_heads);
