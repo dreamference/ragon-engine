@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <string>
+#include <type_traits>
 
 #include "advisor/reuse.hpp"
 
@@ -39,6 +40,9 @@ std::vector<uint8_t> error_payload(Code code, std::string_view why) {
   std::memcpy(p.data() + 4, why.data(), why.size());
   return p;
 }
+
+// Short enough for a string's own storage: nothing may allocate while a failed allocation is answered.
+constexpr const char* kOutOfMemory = "out of memory";
 
 }  // namespace
 
@@ -128,7 +132,7 @@ std::vector<uint8_t> open_payload(const std::vector<uint32_t>& prompt, uint32_t 
   if (draft == 0) return p;
   const size_t at = p.size();
   p.resize(at + prompt.size() * 4);
-  std::memcpy(p.data() + at, prompt.data(), prompt.size() * 4);
+  if (!prompt.empty()) std::memcpy(p.data() + at, prompt.data(), prompt.size() * 4);
   return p;
 }
 
@@ -175,7 +179,22 @@ bool Driver::wait_answer(uint32_t session, uint32_t epoch, Ms deadline, Message*
   }
 }
 
+// The answer is handed out by moves alone: a copy of its tokens could fail after the last handler.
+static_assert(std::is_nothrow_move_constructible_v<Answer>);
+
 Answer Driver::generate(const std::vector<uint32_t>& prompt, const GenerateConfig& g) {
+  Answer a;
+  try {
+    converse(prompt, g, a);
+  } catch (const std::bad_alloc&) {  // before the conversation could open; after that converse() has its own handler
+    a.end = Answer::End::kFailed;
+    a.code = Code::kOom;
+    a.why = kOutOfMemory;
+  }
+  return a;
+}
+
+void Driver::converse(const std::vector<uint32_t>& prompt, const GenerateConfig& g, Answer& a) {
   if (prompt.empty() || g.max_new == 0) throw std::invalid_argument("a prompt and at least one new token");
   if (g.draft && !g.forced.empty()) throw std::invalid_argument("forced tokens run without drafts");
   if (g.draft > 64) throw std::invalid_argument("at most 64 drafts a step");
@@ -184,13 +203,12 @@ Answer Driver::generate(const std::vector<uint32_t>& prompt, const GenerateConfi
   // other until the store keeps the draft layer too.
   if (g.draft && reuse_) throw std::invalid_argument("drafts with context reuse: refused (no draft-layer cache stored)");
   std::lock_guard running(model_mu_);
-  Answer a;
   uint32_t session = link_ ? 0 : next_session_++;  // with a link: its OPEN's number, 0 until that is queued
   const uint32_t epoch = link_ ? link_->epoch() : 0;
   if (link_ && epoch == 0) {
     a.code = Code::kPeerLost;
     a.why = "the pair is not connected";
-    return a;
+    return;
   }
   std::vector<uint8_t> rows;
   auto send = [&](Header h, std::vector<uint8_t> payload, Ms wait) {
@@ -217,7 +235,7 @@ Answer Driver::generate(const std::vector<uint32_t>& prompt, const GenerateConfi
   };
   auto finish = [&](Answer::End end) {
     a.end = end;
-    if (session == 0) return a;  // no OPEN went out: nothing is open on either stage
+    if (session == 0) return;  // no OPEN went out: nothing is open on either stage
     if (link_) {
       Header h;
       h.kind = end == Answer::End::kFailed ? Kind::Cancel : Kind::Close;
@@ -232,7 +250,6 @@ Answer Driver::generate(const std::vector<uint32_t>& prompt, const GenerateConfi
         }
       }
     }
-    return a;
   };
   // Without a link this stage is also the head: its speculation state, as stage 1's server keeps it.
   DraftState local;
@@ -402,7 +419,7 @@ Answer Driver::generate(const std::vector<uint32_t>& prompt, const GenerateConfi
     }
   } catch (const std::bad_alloc&) {
     a.code = Code::kOom;
-    a.why = "out of memory";  // short enough for the string's own storage: nothing may throw before finish()
+    a.why = kOutOfMemory;
     return finish(Answer::End::kFailed);
   } catch (const std::exception& e) {
     a.code = Code::kProtocol;
