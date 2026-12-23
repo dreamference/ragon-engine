@@ -146,7 +146,7 @@ void real(const std::string& dir, const std::string& file, int stop) {
       return std::tuple(outside, others, groups, off[T / 2], off[T - 1]);
     };
     const auto [outside, others, groups, half, all] = compare(run<double>(l, std::vector<double>(in.begin(), in.end()), table2, chunks));
-    check(outside + others + groups == 0, "layer " + n + " in float64, " + std::to_string(T) + " tokens: half within " + sci(half) + ", all within " + sci(all) + "; " + std::to_string(others) + " with another expert, " + std::to_string(groups) + " other key groups");
+    check(outside + others + groups == 0, "layer " + n + " in float64, " + std::to_string(T) + " tokens: half within " + sci(half) + ", all within " + sci(all) + "; " + std::to_string(outside) + " outside the bound, " + std::to_string(others) + " with another expert, " + std::to_string(groups) + " other key groups");
     const auto [out32, others32, groups32, half32, all32] = compare(run<float>(l, in, table, chunks));
     std::printf("     layer %d in float32: half within %.1e, all within %.1e; outside the bound %zu (published code %lld), another expert %zu (%lld), other key groups %zu\n", i, half32, all32, out32,
                 static_cast<long long>(over[0]), others32, static_cast<long long>(over[1]), groups32);
