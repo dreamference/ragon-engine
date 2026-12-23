@@ -511,7 +511,7 @@ class Engine {
     ragon::StreamDecoder dec(tok_);
     StopScanner stops(req.stop);
     std::optional<StrayThinkEnd> stray;  // with thinking off
-    if (req.thinking_off && !bans_stops()) stray.emplace(sp_.think_end, req.tools);
+    if (req.thinking_off && !req.ignore_eos && !bans_stops()) stray.emplace(sp_.think_end);
     std::optional<RepetitionDetector> repeat;
     if (req.repetition.on()) repeat.emplace(req.repetition);
     std::mt19937_64 rng(req.sampling.seed ? req.sampling.seed : std::random_device{}());
