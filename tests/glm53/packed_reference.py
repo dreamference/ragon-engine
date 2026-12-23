@@ -140,6 +140,7 @@ def experts(x, w, l, c, emit):
     choice = np.sort(sigmoid(f32(x) @ f32(gate).T) + bias, -1)
     margin = choice[:, -count] - choice[:, -count - 1]
     emit(f"picks_{l}.u16", picks.astype(np.uint16))
+    emit(f"routed_{l}.bf16", g53bin.bf16_bits(x))
     rows = np.zeros((*picks.shape, x.shape[1]))
     for e in np.unique(picks):
         t, slot = np.nonzero(picks == e)
@@ -197,7 +198,8 @@ def write(pack, output, stage, tokens, pin, captured=None, nudge=False):
         raise ValueError(f"the reference needs a new directory: {output}")
     metadata = {"tokens": tokens, "pack": pin, "arrays": {}}
     if nudge:
-        metadata = json.loads(record.read_bytes())
+        plain_data = record.read_bytes()
+        metadata = json.loads(plain_data)
         if metadata["pack"] != pin or metadata["tokens"] != tokens:
             raise ValueError("the nudge repeats another run")
 
@@ -254,8 +256,16 @@ def write(pack, output, stage, tokens, pin, captured=None, nudge=False):
     if nudge:
         # The record of the plain run stays, because results name its digest.
         with plain_record.open("xb") as file:
-            file.write(record.read_bytes())
-    record.write_bytes(data)
+            file.write(plain_data)
+        if record.read_bytes() != plain_data:
+            raise ValueError(
+                "another run wrote the record of the run the nudge repeats"
+            )
+        record.write_bytes(data)
+    else:
+        # Created now or not at all, because the calculation leaves time for another file of this name.
+        with record.open("xb") as file:
+            file.write(data)
     print("reference", hashlib.sha256(data).hexdigest())
     return least
 

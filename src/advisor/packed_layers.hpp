@@ -76,8 +76,9 @@ struct Taps {
   int* tokens = nullptr;     // [M][limit], sparse mixer only
   int* counts = nullptr;     // [M]
   int* picks = nullptr;      // [M][chosen], routed layers only
-  float* logits = nullptr;   // [M][experts], the router's, routed layers only
-  float* scores = nullptr;   // [M][experts], the scores it chose by, before the bias, routed layers only
+  float* group_scores = nullptr;  // [M][groups + 1], what the indexer chose by, sparse mixer only
+  double* logits = nullptr;  // [M][experts], the router's, routed layers only
+  double* scores = nullptr;  // [M][experts], the scores it chose by, before the bias, routed layers only
   Bf* routed = nullptr;      // [M][width], the rows the router received
 };
 
@@ -143,13 +144,14 @@ struct Layer {
     if (sparse()) {
       taps.tokens = scratch.take<int>(size_t(M) * geometry.limit());
       taps.counts = scratch.take<int>(M);
+      taps.group_scores = scratch.take<float>(size_t(M) * ((start + M) / kPool + 1));
     } else {
       taps.projection = scratch.take<Bf>(size_t(M) * channels());
     }
     taps.picks = scratch.take<int>(M * (routed ? geometry.chosen : 1));
     if (routed) {
       const size_t scores = size_t(M) * w.rows(p + "mlp.gate.weight");
-      taps.logits = scratch.take<float>(scores), taps.scores = scratch.take<float>(scores), taps.routed = h;
+      taps.logits = scratch.take<double>(scores), taps.scores = scratch.take<double>(scores), taps.routed = h;
     }
     begin("attn", "input_layernorm");
     if (sparse())
@@ -224,9 +226,8 @@ struct Layer {
     auto queries = project(ix + "wq_b.weight", residual, M, scratch);
     auto weights = project(ix + "weights_proj.weight", x, M, scratch);
     const int stride = (start + M) / kPool + 1;
-    auto group_scores = scratch.take<float>(size_t(M) * stride);
-    launch(M * stride, GroupScore{queries, weights, cache.pooled, group_scores, start, stride, index_heads, index});
-    launch(M, SelectTokens{group_scores, start, stride, geometry.budget, taps.tokens, taps.counts});
+    launch(M * stride, GroupScore{queries, weights, cache.pooled, taps.group_scores, start, stride, index_heads, index});
+    launch(M, SelectTokens{taps.group_scores, start, stride, geometry.budget, taps.tokens, taps.counts});
     auto absorbed = scratch.take<Bf>(size_t(M) * heads * latent), mixed = scratch.take<Bf>(size_t(M) * heads * latent);
     auto scores = scratch.take<float>(size_t(M) * heads * limit);
     auto o = scratch.take<Bf>(size_t(M) * heads * dim);
@@ -286,7 +287,7 @@ struct Layer {
     const int count = w.rows(prefix + "gate.weight"), chosen = geometry.chosen;
     auto weights = scratch.take<float>(M * chosen);
     auto routed = scratch.take<Bf>(size_t(M) * chosen * width), common = scratch.take<Bf>(size_t(M) * width);
-    launch(M * count, Linear{w.matrix(prefix + "gate.weight"), x, nullptr, taps.logits, count});
+    launch(M * count, RouterLogits{w.matrix(prefix + "gate.weight"), x, taps.logits, count});
     launch(M, Route{taps.logits, w.at<float>(prefix + "gate.e_score_correction_bias"), count, chosen, taps.picks, weights,
                     taps.scores});
     experts(x, routed, M, chosen, taps.picks, scratch);
