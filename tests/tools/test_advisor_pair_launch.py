@@ -150,6 +150,56 @@ class PairLaunchTest(unittest.TestCase):
                 "CALLS": str(calls),
                 "DREAMFERENCE_CONFIG_PATH": str(config),
             }
+            command = [
+                "bash",
+                str(runner),
+                "--box0",
+                "driver",
+                "--box1",
+                "receiver",
+                "--addr1",
+                "receiver",
+                "--dir",
+                "stage",
+                "--ckpt",
+                "weights",
+                "--out",
+                str(root / "out"),
+                "--cut",
+                "13",
+            ]
+            for weights in ("w8", "bf16", "bf-16", "W8", "", "w8 bf16", "w8; id"):
+                with self.subTest(weights=weights):
+                    calls.write_bytes(b"")
+                    result = subprocess.run(
+                        [*command, "--weights", weights],
+                        cwd=root,
+                        env=env,
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    sent = calls.read_bytes().decode()
+                    if weights in ("w8", "bf16"):
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(sent.count(f" --weights {weights} "), 2)
+                    else:
+                        self.assertEqual((result.returncode, sent), (64, ""))
+                        self.assertIn("--weights must be bf16 or w8", result.stderr)
+            calls.write_bytes(b"")
+            shown = subprocess.run(
+                ["bash", str(runner), "--help"],
+                cwd=root,
+                env=env,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual((shown.returncode, calls.read_bytes()), (0, b""))
+            self.assertIn("--weights goes to both stages: bf16 (the default)", shown.stdout)
+            # Without --weights both stages get bf16.
             for switch, refuse in (
                 (None, ""),
                 (False, ""),
@@ -164,24 +214,7 @@ class PairLaunchTest(unittest.TestCase):
                             f"[features]\nadvisor_windows_pair = {str(switch).lower()}\n"
                         )
                     result = subprocess.run(
-                        [
-                            "bash",
-                            str(runner),
-                            "--box0",
-                            "driver",
-                            "--box1",
-                            "receiver",
-                            "--addr1",
-                            "receiver",
-                            "--dir",
-                            "stage",
-                            "--ckpt",
-                            "weights",
-                            "--out",
-                            str(root / "out"),
-                            "--cut",
-                            "13",
-                        ],
+                        command,
                         cwd=root,
                         env={**env, "REFUSE": refuse},
                         check=False,
@@ -213,10 +246,10 @@ class PairLaunchTest(unittest.TestCase):
                     driver = (
                         f"{binary} --ckpt weights --stage 0 --layers 0-12 --peer receiver:18210 "
                         "--link-key k0 --link-peers peers0 --prompts prompts.jsonl --tokenizer tokenizer.json "
-                        "--efforts low,high --max-seconds 0 --out pair.jsonl"
+                        "--efforts low,high --weights bf16 --max-seconds 0 --out pair.jsonl"
                     )
                     receiver = (
-                        f"{binary} --ckpt weights --stage 1 --layers 13-39 --listen 18210 "
+                        f"{binary} --ckpt weights --stage 1 --layers 13-39 --listen 18210 --weights bf16 "
                         "--link-key k1 --link-peers peers1"
                     )
                     expected = [render]
