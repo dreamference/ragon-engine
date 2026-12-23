@@ -32,7 +32,6 @@
 #include <dlfcn.h>
 #include <execinfo.h>
 #include <unistd.h>
-#include <unwind.h>
 #endif
 
 #include <openssl/ssl.h>
@@ -125,20 +124,26 @@ static const char* binary_of(const void* pc) {
   return pc && dladdr(pc, &in) ? static_cast<const char*>(in.dli_fbase) : nullptr;
 #endif
 }
-// The start of the function that holds `pc`: two calls in one function return to two addresses.
-static const void* function_of(void* pc) {
-#ifdef _WIN32
-  DWORD64 base = 0;
-  const auto* f = RtlLookupFunctionEntry(reinterpret_cast<DWORD64>(pc), &base, nullptr);
-  return f ? reinterpret_cast<const void*>(base + f->BeginAddress) : pc;
-#else
-  return _Unwind_FindEnclosingFunction(pc);
-#endif
-}
 // Whether `pc` lies in this program itself, not in a system library.
 static bool own_code(const void* pc) {
   static const char* const self = binary_of(&g_sites);
   return binary_of(pc) == self;
+}
+
+// Places that one thread met belong to one kind of thread: g_kind joins them (a union-find over the table, kOther's only),
+// so the dialer and the acceptor are two whatever functions the compiler merged or inlined.
+static int g_kind[kSites];
+static std::atomic_flag g_kind_lock = ATOMIC_FLAG_INIT;
+static thread_local int t_last_site = -1;
+static int kind_of(int s) {
+  while (g_kind[s] != s) s = g_kind[s];
+  return s;
+}
+static void join_kind(int at) {
+  while (g_kind_lock.test_and_set(std::memory_order_acquire)) std::this_thread::yield();
+  if (t_last_site >= 0) g_kind[kind_of(at)] = kind_of(t_last_site);
+  t_last_site = at;
+  g_kind_lock.clear(std::memory_order_release);
 }
 
 static bool site_fails() {
@@ -162,6 +167,7 @@ static bool site_fails() {
   }
   AllocSite& s = g_sites[at];
   s.met = true;
+  if (role == kOther) join_kind(at);
   const unsigned run = ++s.runs, bit = run <= kRuns ? 1u << (run - 1) : 0;
   int faults = g_faults;
   do {
@@ -3785,26 +3791,12 @@ bool serves(RawStage0& r, uint32_t not_epoch) {
   });
 }
 
-// The kinds of threads behind these call chains (functions, outermost first): what their common start leads to. One start
-// may choose between two loops, and whether that call is a frame of its own is the compiler's choice.
-int kinds_of(const std::vector<std::vector<const void*>>& chains) {
-  std::set<const void*> at;
-  for (size_t depth = 0; at.size() < 2; ++depth) {
-    at.clear();
-    for (const auto& c : chains) {
-      if (depth < c.size()) at.insert(c[depth]);
-    }
-    if (at.empty()) return !chains.empty();
-  }
-  return int(at.size());
-}
-
 // What one sweep did: `points` runs of `sites` places failed, `trials` in all; `on`: those of each role's threads.
 struct Swept {
   int sites = 0, points = 0, trials = 0;
   int together = 0;  // failures that kTries trials could not repeat without what follows them
   int on[kOther + 1] = {};
-  int others = 0;  // the kinds of other threads that a failure reached: see kinds_of()
+  int others = 0;  // the kinds of other threads that a failure reached (g_kind)
   std::string bad;  // the first trial that went wrong, or the places that were met and never failed
 };
 
@@ -3864,6 +3856,7 @@ Swept sweep(bool lasting, const std::function<std::string()>& trial, std::thread
     s.done = 0;
     s.counts = false;
   }
+  for (int i = 0; i < kSites; ++i) g_kind[i] = i;
   g_sites_thread = only;
   g_lasting = lasting;
   g_behind_role = behind;
@@ -3890,7 +3883,7 @@ Swept sweep(bool lasting, const std::function<std::string()>& trial, std::thread
   }
   g_again.set(-1, 0);
   std::string missed;
-  std::vector<std::vector<const void*>> chains;
+  std::set<int> kinds;
   for (const AllocSite& s : g_sites) {
     if (!s.counts) continue;
     ++out.sites;
@@ -3898,15 +3891,12 @@ Swept sweep(bool lasting, const std::function<std::string()>& trial, std::thread
     out.points += n;
     out.on[s.role] += n;
     if (s.role == kOther && n) {
-      auto& chain = chains.emplace_back();
-      for (const auto& pc : s.pc) {
-        if (pc && own_code(pc)) chain.insert(chain.begin(), function_of(pc));
-      }
+      kinds.insert(kind_of(int(&s - g_sites)));
     }
     if (!n) missed += "\n  never failed:" + site_name(s);
   }
   if (out.bad.empty()) out.bad = missed;
-  out.others = kinds_of(chains);
+  out.others = int(kinds.size());
   return out;
 }
 
