@@ -556,7 +556,6 @@ static void test_tool_stream() {
       call("<parameter=path>\nleft open\n<parameter=text>\nnext\n</parameter>\n"),  // a value left open
       call("<parameter=path>\n<parameter=text>\nnext\n</parameter>\n"),              // an empty one left open
       call("<parameter=text>\nleft open\n"), call("<parameter=path>a.txt</parameter>"),
-      "<tool_call>\n<function=write>\n<parameter=path>\nno end tags</tool_call>",
       "<tool_call><function=write><parameter=path>x</parameter></function>",       // ended before </tool_call>
       "<tool_call>\n<parameter=write>\n<parameter=path>\na\n</parameter>\n</function>\n</tool_call>",  // the loose form
       "<tool_call>\n<function=function_name>\n</function>\n</tool_call> is the format",
@@ -592,10 +591,11 @@ static void test_tool_stream() {
   for (int trial = 0; trial < 4000; ++trial) {
     std::string value;
     for (unsigned n = rnd(7); n > 0; --n) value += bits[rnd(static_cast<unsigned>(bits.size()))];
-    const std::string text = call("<parameter=path>\n" + value + (rnd(3) ? "\n</parameter>\n" : ""));
+    const std::string text = call("<parameter=path>\n" + value + (rnd(3) ? "\n</parameter>\n" : "\n"));
     OutputParser p(false, tools);
     const auto calls = feed(p, text).tool_calls;
     if (calls.empty() || count_of(text, "<parameter=") > 1) continue;  // a parameter twice: compared below
+    if (value.find("</tool_call>") != std::string::npos) continue;  // quoted whole in pieces, not without them: below
     differ += !same(text);
   }
   EXPECT(differ == 0);
@@ -607,12 +607,41 @@ static void test_tool_stream() {
   // The text goes out as it comes: the name, then the value, long before the end.
   OutputParser p(false, tools, true);
   EXPECT(p.push("<tool_call>\n<function=write>").call_pieces.at(0).name == "write");
-  EXPECT(p.push("\n<parameter=text>\nHello").call_pieces.at(0).arguments == "{\"text\":\"Hello");
+  EXPECT(p.push("\n<parameter=text>\nHello").call_pieces.at(0).arguments == "\"text\":\"Hello");
   EXPECT(p.push(" world\n").call_pieces.at(0).arguments == " world");
   EXPECT(p.push("again").call_pieces.at(0).arguments == "\\nagain");
   // An answer cut inside the call leaves it unfinished: its JSON is not closed and it does not count as a call.
   const auto cut = p.finish();
   EXPECT(cut.content.empty() && std::none_of(cut.call_pieces.begin(), cut.call_pieces.end(), [](const auto& c) { return c.last; }));
+  // Until its end a call's pieces are no JSON, so no client can take a cut call for a whole one: cut at every byte, right
+  // after its name and inside values that quote the tags too. `end`: where the call has ended.
+  const std::vector<std::string> quoting = {
+      param("text", "document mentions </function> and more words"), param("path", "a </function>") + param("text", "b"),
+      param("text", "echo '</tool_call>' > f"), param("text", "x </function> y </tool_call> z </function>"),
+      param("edits", "[\"</function>\", {\"k\": \"</tool_call>\"}, 1]"), param("count", "3"), ""};
+  for (const std::string& body : quoting) {
+    const std::string text = call(body);
+    const size_t end = text.size() - std::string("\n</tool_call>").size();
+    for (size_t n = 0; n <= text.size(); ++n)
+      for (const unsigned step : {1u, 100000u}) {
+        const Joined at = run(text.substr(0, n), [&] { return step; });
+        const bool whole_call = n >= end;
+        EXPECT(at.last == whole_call);
+        if (!at.calls.empty()) EXPECT(json::accept(at.calls[0].arguments) == whole_call);
+      }
+  }
+  // A quoted tag stays part of the value; so does everything after one in a value without its end tag.
+  const auto arguments = [&](const std::string& body) {
+    const Joined all = run(call(body), [] { return 3u; });
+    return all.calls.size() == 1 && all.last == 1 ? json::parse(all.calls[0].arguments) : json();
+  };
+  EXPECT(arguments(quoting[2]) == json({{"text", "echo '</tool_call>' > f"}}));
+  EXPECT(arguments(quoting[3]) == json({{"text", "x </function> y </tool_call> z </function>"}}));
+  for (const std::string open : {"<function=write>\n<parameter=path>\nno end tags</tool_call>",
+                                 "<parameter=write>\n<parameter=text>\nsays </function> here"}) {
+    const Joined none = run("<tool_call>\n" + open, [] { return 2u; });
+    EXPECT(none.last == 0 && (none.calls.empty() || !json::accept(none.calls[0].arguments)));
+  }
   // The field: chat only, a boolean.
   json body = {{"messages", json::array({{{"role", "user"}, {"content", "hi"}}})}};
   EXPECT(!parse_request(body, true).tool_stream);
@@ -628,11 +657,91 @@ static void test_tool_stream() {
   EXPECT(refused);
 }
 
+// `tool_stream`: an array or object goes out as it is written, byte for byte what the whole call has; one that is not
+// JSON after all reads as the string the whole call has.
+static void test_tool_stream_json() {
+  const json tools = json::parse(
+      R"([{"type":"function","function":{"name":"f","parameters":{"properties":{"v":{"type":"array"},"any":{}}}}}])");
+  const std::string head = "<tool_call><function=f><parameter=v>\n", tail = "\n</parameter></function></tool_call>";
+  auto next = [](OutputParser& p, const std::string& text) {
+    std::string out;
+    for (const auto& c : p.push(text).call_pieces) out += c.arguments;
+    return out;
+  };
+  {
+    OutputParser p(false, tools, true);
+    EXPECT(next(p, head) == "{\"v\":");
+    EXPECT(next(p, "[1,") == "[1,");
+    EXPECT(next(p, " 2, ") == "2,");
+    EXPECT(next(p, "{\"path\": \"a/b") == "{\"path\":\"a/b");
+    EXPECT(next(p, " c\\u00") == " c");
+    EXPECT(next(p, "e9\\\\\"}, tr") == "é\\\\\"},");
+    EXPECT(next(p, "ue, 1.5") == "true,");
+    EXPECT(next(p, "0]") == "1.5]");
+    EXPECT(next(p, tail) == "}");
+  }
+  {
+    OutputParser p(false, tools, true);
+    EXPECT(next(p, head + "[1, {'a") == "{\"v\":[1,{}],\"v\":\"[1, {'a");
+    EXPECT(next(p, "': 2}]") == "': 2}]");
+    EXPECT(next(p, tail) == "\"}");
+  }
+  unsigned seed = 11;
+  auto rnd = [&](unsigned n) { return seed = seed * 1103515245u + 12345u, (seed >> 16) % n; };
+  const std::vector<std::string> blanks = {"", "", " ", "\n", "\t "},
+      strings = {"", "a", "é 長", "\\n", "\\\"", "\\\\", "\\/", "\\u00e9", "\\u0001", "\\ud83d\\ude00", "[,]}:", "</b>", "<param", "\xf0\x9f\x98\x80"},
+      scalars = {"0", "-1", "1.50", "2e3", "1E-7", "18446744073709551615", "123456789012345678901234567890", "true", "false", "null"},
+      noise = {"[", "]", "{", "}", ",", ":", "\"", "\\", "'", "x", "1", "1e999", "\\ud83d", "\\u12", "\n", " "};
+  auto blank = [&] { return blanks[rnd(5)]; };
+  auto quoted = [&] {
+    std::string s = "\"";
+    for (unsigned n = rnd(4); n > 0; --n) s += strings[rnd(static_cast<unsigned>(strings.size()))];
+    return s + "\"";
+  };
+  std::function<std::string(int)> value = [&](int depth) -> std::string {
+    const unsigned kind = depth == 0 ? rnd(2) : rnd(4);
+    if (depth >= 4 || kind >= 2) return kind % 2 ? quoted() : scalars[rnd(static_cast<unsigned>(scalars.size()))];
+    std::string s = kind ? "{" : "[";
+    for (unsigned i = 0, n = rnd(4); i < n; ++i)
+      s += (i ? "," : "") + blank() + (kind ? "\"k" + std::to_string(i) + "\"" + blank() + ":" + blank() : "") + value(depth + 1) + blank();
+    return s + blank() + (kind ? "}" : "]");
+  };
+  int differ = 0, valid = 0, broken = 0;
+  for (int trial = 0; trial < 20000; ++trial) {
+    std::string text = value(0);
+    const bool spoil = trial % 2;
+    if (spoil) {
+      size_t at = rnd(static_cast<unsigned>(text.size() + 1));
+      while (at < text.size() && (static_cast<unsigned char>(text[at]) & 0xC0) == 0x80) ++at;
+      if (rnd(3)) text.insert(at, noise[rnd(static_cast<unsigned>(noise.size()))]);
+      else text.resize(at);
+    }
+    const std::string all = (rnd(2) ? head : "<tool_call><function=f><parameter=any>") + text + tail;
+    OutputParser whole(false, tools), pieces(false, tools, true);
+    const std::string want = feed(whole, all).tool_calls.at(0).arguments;
+    std::string got;
+    const unsigned most = 1 + rnd(12);
+    for (size_t at = 0; at < all.size();) {
+      size_t n = std::min<size_t>(1 + rnd(most), all.size() - at);
+      while (at + n < all.size() && (static_cast<unsigned char>(all[at + n]) & 0xC0) == 0x80) ++n;
+      got += next(pieces, all.substr(at, n));
+      at += n;
+    }
+    const bool is_json = json::accept(text);
+    (is_json ? valid : broken) += 1;
+    // A spoiled text may repeat a key and stay JSON, or be cut to a scalar: equal as read, not in its bytes.
+    const bool same = is_json && !spoil ? got == want : json::accept(got) && json::parse(got) == json::parse(want);
+    if (!same && differ++ < 5) std::printf("tool_stream JSON differs: %s\n  %s\n  %s\n", text.c_str(), got.c_str(), want.c_str());
+  }
+  EXPECT(differ == 0 && valid > 9000 && broken > 4000);
+}
+
 int main() {
   test_matched_stop();
   test_continue_final();
   test_thinking_budget_field();
   test_tool_stream();
+  test_tool_stream_json();
   test_repetition();
   test_response_items();
   test_structured_fields();

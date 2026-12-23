@@ -14,6 +14,7 @@
 #include <nlohmann/json.hpp>
 
 #include "serve/drafter_routes.hpp"
+#include "serve/json_stream.hpp"
 
 // RAGON_API_HOST_ONLY (the Metal build): the API layer without the CUDA engine; the request only needs the
 // sampling parameters. The CUDA build keeps the engine header, which its users take through this one.
@@ -130,9 +131,9 @@ struct Request {
   int thinking_budget = -1;
   // `tool_stream` (chat, streamed; API §3): a tool call goes out while the model writes it, not whole at its end.
   bool tool_stream = false;
-};
   // `return_matched_stop` (chat, completions; API §3): the answer names the stop string that ended it.
   bool return_matched_stop = false;
+};
 
 // A model the server does not serve: a 404 with code model_not_found (LORA §5), where std::invalid_argument is a 400.
 struct ModelNotFound : std::runtime_error {
@@ -209,10 +210,14 @@ struct ToolCall {
 // client can answer it and the turn goes on (callable()).
 //
 // With `stream_calls` every call goes out in pieces instead (Delta::call_pieces, tool_calls stays empty): its name as
-// soon as it is written, a string argument's text as it comes, an argument of another type at its end (its JSON is
-// known only then). The pieces of a call join to the arguments the whole call would have had (a parameter written
-// twice stays twice in them; JSON readers keep the last). A call the output leaves open, without `</function>`, stays
-// unfinished: closing its JSON would let the client run half a command.
+// soon as it is written, a string's, an array's or an object's text as it comes, a number, true, false or null at its
+// end. The pieces of a call join to the arguments the whole call would have had, a name written twice staying twice in
+// them (JSON readers keep the last). So does an array or object that turns out not to be JSON: what went out of it is
+// closed, and the parameter follows again as the string the whole call has.
+// The first piece opens the JSON object and only the last one closes it, so a call the output leaves unfinished never
+// reads as JSON: closing it would let the client run half a command. Unfinished is a call that ends inside a parameter's
+// value, whatever tags the value quotes: with `stream_calls`, `</tool_call>` ends a call there only right after a
+// `</function>` (a value the model left open), and the output's end never does.
 class OutputParser {
  public:
   OutputParser(bool reasoning, const json& tools, bool stream_calls = false)
@@ -261,8 +266,10 @@ class OutputParser {
     bool open = false;      // its name went out
     bool any = false;       // a parameter went out
     bool in_value = false;  // inside a parameter's value
-    bool text = false;      // the value is a string, sent as it comes
     bool started = false;   // the newline after the parameter's tag has been read
+    enum { Whole, Text, Json } sent = Whole;  // the value goes out at its end, as a string's text, as JSON
+    JsonStream json;
+    size_t value_at = 0;    // the value's first byte in the block
     size_t at = 0;          // the first byte of the block not sent or passed yet
     std::string name, param;
   };
@@ -273,6 +280,12 @@ class OutputParser {
   void stream_call(Delta& d, std::string_view block, bool complete);
   std::optional<ToolCall> parse_call(const std::string& block) const;
   bool offered(const std::string& function) const;
+  // How far a call's block (the text after `<tool_call>`) has come, its parameters read as parse_call reads them.
+  struct BlockEnd {
+    bool in_value;  // it stops inside a parameter's tag or value
+    size_t at;      // else: the end of its last parameter
+  };
+  static BlockEnd block_end(std::string_view block);
   bool callable(const ToolCall& call) const;
   void emit_content(Delta& d, const std::string& text);
   Delta drain(bool final);

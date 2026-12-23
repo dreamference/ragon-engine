@@ -98,7 +98,6 @@ def test_matched_stop(server, stop, text, matched):
     end = finish_chunk(events)
     assert end["finish_reason"] == "stop" and end.get("matched_stop") == matched
     assert ("matched_stop" in end) == (matched is not None)
-
     assert server.request(CHAT, {**body, "return_matched_stop": "yes"})[0] == 400
 
 
@@ -116,6 +115,7 @@ def test_matched_stop_is_named_only_when_asked(server, asked):
         assert (choice.get("text") or choice["message"]["content"]) == "O"
         assert [c.get("matched_stop") for c in (choice, end)] == ["K" if asked else None] * 2
         assert ("matched_stop" in choice, "matched_stop" in end) == (bool(asked),) * 2
+
 
 def test_last_turn_is_continued(server):
     turn = [USER, {"role": "assistant", "content": "I say O"}]
@@ -186,19 +186,42 @@ def test_tool_arguments_are_streamed(caller):
     assert all(set(call) == {"index", "function"} and set(call["function"]) == {"arguments"} for call in rest)
     pieces = [call["function"]["arguments"] for call in calls]
     assert "".join(pieces) == arguments and {call["index"] for call in calls} == {0}
-    assert pieces == ["", '{"key":"', "first ", '\\"second\\"', "\\nthird", '"', "}"]
+    assert pieces == ["{", '"key":"', "first ", '\\"second\\"', "\\nthird", '"', "}"]
 
     # Without the field the call comes at once, at its end.
     call, = stream_chat_parts(caller.stream(CHAT, {**body, "stream": True})[1])[2]
     assert call["id"] and call["function"] == {"name": "lookup", "arguments": arguments}
 
 
-def test_a_cut_call_is_left_unfinished(caller):
-    body = ask(caller, tools=TOOLS, stream=True, tool_stream=True, max_tokens=5, **NO_THINKING)
+@pytest.mark.parametrize("tokens, written", [(2, "{"), (3, '{"key":"'), (5, '{"key":"first \\"second\\"')])
+def test_a_cut_call_is_left_unfinished(caller, tokens, written):
+    body = ask(caller, tools=TOOLS, stream=True, tool_stream=True, max_tokens=tokens, **NO_THINKING)
     content, _, calls, finishes, _, _ = stream_chat_parts(caller.stream(CHAT, body)[1])
     assert not content and finishes == ["length"]
+    assert calls[0]["function"]["name"] == "lookup"
+    assert "".join(call["function"]["arguments"] for call in calls) == written
     with pytest.raises(json.JSONDecodeError):
         json.loads("".join(call["function"]["arguments"] for call in calls))
+
+
+@pytest.mark.parametrize("pieces, written", [
+    (CALL[:2], "{"), ([*CALL[:3], "cat </function>", " and more"], '{"key":"cat </function> and more'),
+    ([*CALL[:3], "echo '", "</tool_call>", "' > f"], '{"key":"echo \'</tool_call>\' > f'),
+    ([*CALL[:2], CALL[-1]], "{}")], ids=["name", "function-quoted", "call-quoted", "no-arguments"])
+def test_only_a_finished_call_is_a_call(tmp_path, pieces, written):
+    """The model ends its turn by itself after `pieces`; the grammar, which forbids that inside a call, is off."""
+    write_checkpoint(tmp_path, tool_call=True, pieces=pieces)
+    with running_server(tmp_path, *FLAGS, env={"RAGON_STRUCTURED": "0"}) as client:
+        body = ask(client, tools=TOOLS, stream=True, tool_stream=True, **NO_THINKING)
+        _, _, calls, finishes, _, _ = stream_chat_parts(client.stream(CHAT, body)[1])
+    arguments = "".join(call["function"]["arguments"] for call in calls)
+    assert calls[0]["function"]["name"] == "lookup"
+    if written == "{}":
+        assert (arguments, finishes) == (written, ["tool_calls"])
+        return
+    assert finishes == ["stop"] and arguments and written.startswith(arguments)
+    with pytest.raises(json.JSONDecodeError):
+        json.loads(arguments)
 
 
 def test_cached_tokens(server):
