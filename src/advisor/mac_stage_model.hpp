@@ -25,8 +25,8 @@ struct ModelConfig {
   uint32_t vocabulary = 0;      // token ids are below it; the middle stage has neither the embedding nor the head to ask
   uint32_t indexer_groups = 0;  // groups of four tokens the sparse attention takes
 };
-// Throws std::runtime_error for a config without them, or of a model whose experts per token or group size the kernels do
-// not have.
+// Throws std::runtime_error for a config without them or with one that is no whole number of 32 bits, or of a model whose
+// experts per token or group size the kernels do not have.
 ModelConfig read_model_config(const std::filesystem::path& dir);
 
 // The GPU's half: the layers of one stage and the one session's state. Every buffer is made inside what was admitted.
