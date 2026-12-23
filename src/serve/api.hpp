@@ -207,16 +207,24 @@ struct ToolCall {
   bool loose = false;     // named by a `<parameter=` tag where `<function=` belongs (OutputParser)
 };
 
-// Whether the content seen so far ends inside a markdown code fence: a line that starts (after spaces or
-// tabs) with three or more backticks or tildes opens one; a line holding only a run of the same
-// character, at least as long, closes it. Fed incrementally; a line is judged when its newline arrives.
-class FenceTracker {
+// Where the content seen so far ends in its markdown, fed incrementally.
+//
+// In a code fence: a line that starts (after spaces or tabs) with three or more backticks or tildes opens one; a line
+// holding only a run of the same character, at least as long, closes it. A line is judged when its newline arrives.
+//
+// In a code span: a run of backticks opens one, and only a run of the same length closes it. A backslash before a
+// backtick makes it plain text, except inside a span. No span goes past a blank line, a fence or a tool call.
+class Markdown {
  public:
   void feed(const std::string& text);
-  bool open() const { return open_; }
+  void call();  // a tool call stood here: what follows starts a line
+  bool in_fence() const { return open_; }
+  // Nothing but whitespace since the last newline, and not in code.
+  bool opens_line() const { return blank_ && !open_ && span_ == 0; }
 
  private:
   void end_line();
+  void end_ticks();
   bool open_ = false;
   char fence_char_ = 0;
   size_t fence_len_ = 0;
@@ -226,32 +234,10 @@ class FenceTracker {
   char run_char_ = 0;
   size_t run_len_ = 0;
   bool in_run_ = false, tail_ = false;
-};
-
-// A `</think>` the model writes with thinking off. The prompt then ends after an empty think block, yet the model
-// sometimes closes one again after its answer and answers once more, up to its token cap (40 of 470 turns; in all 40 the
-// answer was complete, the tag opened a line, and no call followed). So there the tag's token ends the answer as an
-// end-of-turn token does. Anywhere else it is the text it looks like: inside a tool call (`grep -rn '</think>' src`), a
-// code fence or an open code span, or in the middle of a line. Before any visible text the first one is dropped, with
-// the newlines after it, and a second one ends the answer. Letters that spell the tag are other tokens and never count.
-class StrayThinkEnd {
- public:
-  // The ids of `</think>`, `<tool_call>` and `</tool_call>`, -1 for one the tokenizer lacks.
-  StrayThinkEnd(int think_end, int call_open, int call_close)
-      : think_end_(think_end), call_open_(call_open), call_close_(call_close) {}
-  enum class Is { Text, Dropped, End };
-  Is token(int id);                    // the next token, before its text
-  std::string text(std::string text);  // the text of a token that is Text: what of it to send
-
- private:
-  int think_end_, call_open_, call_close_;
-  bool in_call_ = false, after_call_ = false;  // from `<tool_call>` to `</tool_call>`; right after it
-  bool dropped_ = false;
-  bool visible_ = false;     // something but whitespace was written
-  bool line_empty_ = true;   // nothing but whitespace since the last newline
-  bool code_ = false;        // inside a code span, which ends at a blank line at the latest
-  char last_ = 0;
-  FenceTracker fence_;
+  bool blank_ = true;
+  size_t span_ = 0;       // the length of the run that opened the span, 0 outside one
+  size_t ticks_ = 0;      // the run of backticks being read
+  bool escaped_ = false;  // right after a backslash that escapes
 };
 
 // Splits generated text into reasoning, content and tool calls as it streams in.
@@ -291,6 +277,8 @@ class OutputParser {
   };
   Delta push(const std::string& text);
   Delta finish();
+  // Whether what comes next starts a line of the content: outside a tool call and markdown's code.
+  bool opens_line() const;
 
  private:
   // The call being streamed: what of its block has been sent.
@@ -329,7 +317,31 @@ class OutputParser {
   int skip_newlines_ = 0;
   json tools_;
   std::string buf_;
-  FenceTracker fence_;
+  bool in_call_ = false;  // buf_ is a call that has not ended yet
+  Markdown markdown_;
+};
+
+// A `</think>` the model writes with thinking off. The prompt then ends after an empty think block, yet the model
+// sometimes closes one again after its answer and answers once more, up to its token cap (40 of 470 turns; in all 40 the
+// answer was complete, the tag opened a line, and no call followed). So there the tag's token ends the answer as an
+// end-of-turn token does. Anywhere else it is the text it looks like: inside a tool call (`grep -rn '</think>' src`), a
+// code fence or an open code span, or in the middle of a line. Before any visible text the first one is dropped, with
+// the newlines after it, and a second one ends the answer. Letters that spell the tag are other tokens and never count.
+class StrayThinkEnd {
+ public:
+  // `think_end`: the id of `</think>`, -1 when the tokenizer lacks it. `tools`: the request's.
+  StrayThinkEnd(int think_end, const json& tools) : think_end_(think_end), parser_(false, tools, true) {}
+  enum class Is { Text, Dropped, End };
+  Is token(int id);                    // the next token, before its text
+  std::string text(std::string text);  // the text of a token that is Text: what of it to send
+
+ private:
+  int think_end_;
+  bool dropped_ = false;
+  bool visible_ = false;  // something but whitespace was written
+  // Reads the answer as the response's parser does, in pieces whatever the request asked for: then a `</tool_call>`
+  // that an open parameter quotes does not end the call.
+  OutputParser parser_;
 };
 
 std::string new_id(const std::string& prefix);

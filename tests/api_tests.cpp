@@ -1429,10 +1429,10 @@ int main() {
     const json bash = json::parse(R"([{"type":"function","function":{"name":"bash","parameters":{"type":"object",
         "properties":{"command":{"type":"string"}}}}}])");
     const auto sent = [&](const std::vector<std::string>& tokens, const json& tools) {
-      ragon::serve::StrayThinkEnd stray(1, 2, 3);
+      ragon::serve::StrayThinkEnd stray(1, tools);
       std::string out;
       for (const std::string& t : tokens) {
-        const auto is = stray.token(t == "@" ? 1 : t == "<tool_call>" ? 2 : t == "</tool_call>" ? 3 : 0);
+        const auto is = stray.token(t == "@" ? 1 : 0);
         if (is == ragon::serve::StrayThinkEnd::Is::End) return out + "|END";
         if (is == ragon::serve::StrayThinkEnd::Is::Text) out += stray.text(t == "@" ? "</think>" : t);
       }
@@ -1515,7 +1515,7 @@ int main() {
     EXPECT(sends("``a `\n \n@", "``a `\n \n|END", bash));
     EXPECT(sends("~~~ a`b\n`` c\n~~~\n@", "~~~ a`b\n`` c\n~~~\n|END", bash));
     // A tokenizer without the tag has nothing to end the answer with.
-    EXPECT(ragon::serve::StrayThinkEnd(-1, -1, -1).token(-1) == ragon::serve::StrayThinkEnd::Is::Text);
+    EXPECT(ragon::serve::StrayThinkEnd(-1, json::array()).token(-1) == ragon::serve::StrayThinkEnd::Is::Text);
   }
   {
     // reports/api-compat-checklist.md gap 2: an image part is rendered as the placeholder `[image]` (no
