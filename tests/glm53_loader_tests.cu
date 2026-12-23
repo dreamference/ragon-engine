@@ -7,6 +7,7 @@
 // Usage: CHECKPOINTS_DIR [plan]; `plan` runs what the plan decides only and needs no GPU.
 #include "glm53/check.hpp"
 
+#include <algorithm>
 #include <fstream>
 #include <functional>
 #include <map>
@@ -106,14 +107,15 @@ std::vector<std::string> names_of(const G53& packed, const Glm53Stage& st) {
                                                       std::stoi(name.substr(layer.size())) < st.layer_end;
     if (in) v.push_back(name);
   }
+  std::sort(v.begin(), v.end());
   return v;
 }
 
 // The stage's matrices, each held in `form`, against the reference's (kW8) or the file's (kBf16); names the first that
-// is not. `want`: how many the stage has.
+// is not. `want`: the names the stage has, sorted; a stage of the same shapes from other layers is not it.
 std::string differs(const std::vector<Named>& all, Glm53WeightFormat form, const Checkpoint& ck, const G53& packed,
-                    size_t want) {
-  size_t seen = 0;
+                    const std::vector<std::string>& want) {
+  std::vector<std::string> seen;
   for (const Named& n : all) {
     if (std::holds_alternative<W8>(*n.m) != (form == Glm53WeightFormat::kW8))
       return n.names[0] + " is not held as " + glm53_weight_format_name(form);
@@ -132,10 +134,13 @@ std::string differs(const std::vector<Named>& all, Glm53WeightFormat form, const
         if (std::memcmp(got.data(), t.data, t.bytes)) return name;
       }
       row += rows;
-      ++seen;
+      seen.push_back(name);
     }
   }
-  return seen == want ? "" : std::to_string(seen) + " of " + std::to_string(want) + " matrices were compared";
+  std::sort(seen.begin(), seen.end());
+  for (const std::string& name : want)
+    if (!std::binary_search(seen.begin(), seen.end(), name)) return name + " is not in the stage";
+  return seen == want ? "" : "the stage holds matrices of other layers too";
 }
 
 // Three stages of one checkpoint, each in both forms. The plan: the forms differ by exactly the stage's own matrices,
@@ -179,7 +184,12 @@ void three_stages(const std::string& dir, const Glm53Config& cfg, const G53& pac
                                  std::to_string(most) + ")");
         expect(live_bytes - before == lp.held, form + ": the loaded stage holds the plan's weights only");
 #endif
-        bad = differs(matrices(w), f, ck, packed, names.size());
+        const auto& layers = w.layers();
+        bool in_order = int(layers.size()) == st.layer_end - st.layer_begin;
+        for (int i = 0; in_order && i < int(layers.size()); ++i) in_order = layers[i].index == st.layer_begin + i;
+        expect(in_order, form + ": layers " + std::to_string(st.layer_begin) + " to " +
+                             std::to_string(st.layer_end - 1) + ", in order");
+        bad = differs(matrices(w), f, ck, packed, names);
       });
       expect(e.empty() && bad.empty() && !names.empty(), form + ": its " + std::to_string(names.size()) +
                                                              " matrices' bytes " + e + bad);
@@ -225,7 +235,7 @@ int main(int argc, char** argv) {
       std::string bad;
       const std::string e = error_of([&] {
         const Glm53Weights w(root + "good", cfg, all, f);
-        bad = differs(matrices(w), f, ck, packed, packed.size() / 2);
+        bad = differs(matrices(w), f, ck, packed, names_of(packed, all));
       });
       expect(e.empty() && bad.empty(), when + ", " + glm53_weight_format_name(f) + ": every matrix's bytes " + e + bad);
     }
@@ -241,7 +251,7 @@ int main(int argc, char** argv) {
       for (size_t i = 0; i < held[f].size(); ++i) {
         std::vector<Named> mixed = held[f];
         mixed[i] = held[1 - f][i];
-        named += differs(mixed, kForms[f], ck, packed, packed.size() / 2) ==
+        named += differs(mixed, kForms[f], ck, packed, names_of(packed, all)) ==
                  mixed[i].names[0] + " is not held as " + glm53_weight_format_name(kForms[f]);
       }
       expect(named == held[f].size() && named, std::string(glm53_weight_format_name(kForms[f])) +
