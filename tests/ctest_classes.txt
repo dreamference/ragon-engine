@@ -65,6 +65,7 @@ host glm53_pair_draft_head
 host glm53_pair_draft_head_alone
 host glm53_pair_draft_head_exit_2bit
 host glm53_pair_draft_head_exit_3bit
+host glm53_pair_draft_head_zero
 host glm53_pair_draft_reuse
 host glm53_pair_draft_reuse_exit
 host glm53_pair_help
