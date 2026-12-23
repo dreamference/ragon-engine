@@ -366,6 +366,14 @@ void small(Queue& q, const std::string& dir) {
   const fn::LayerRange other(q, *stage.weights, *stage.buffers, kRoot, 0, 2, 1, 8, budget);
   fn::RangeState theirs = other.state(q);
   refuse("another range's state", [&] { range.encode(q, h, rows, theirs, 1); });
+  // The table's injection with one tensor left out is no layer without an injection.
+  const auto without = [&](const std::string& part) {
+    const Stage less(q, t, dir, [&](const std::string& name) { return name.starts_with(kLayers) && name.find(part) == std::string::npos; });
+    fn::LayerRange(q, *less.weights, *less.buffers, kRoot, 0, 2, 1, 8, budget);
+  };
+  for (const char* part : {"key_proj", "value_proj", "norm_key", "norm_query", "norm_conv", "conv1d"})
+    refused<std::runtime_error>(std::string("the injection without its ") + part, [&] { without(std::string(".ple.") + part + "."); });
+  without(".ple.");
   // Scratch rows and state made for a smaller shape, or a shorter session.
   const fn::MoeBlock moe(q, *stage.weights, *stage.buffers, a.moe.prefix);
   fn::MoeShape half = moe.shape();
