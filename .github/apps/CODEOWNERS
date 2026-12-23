@@ -97,6 +97,8 @@
 /src/core/glm53/draft.cuh @dreamference/engine
 /tests/advisor_admission_tests.cpp @dreamference/engine
 /tests/glm53_admission_tests.cu @dreamference/engine
+/tests/glm53_picks_tests.cu @dreamference/engine
+/src/advisor/glm53_picks.hpp @dreamference/engine
 /tests/glm53_draft_check.cu @dreamference/engine
 /src/backend/metal/flash_next.hpp             @dreamference/engine
 /src/backend/metal/flash_next.mm              @dreamference/engine
