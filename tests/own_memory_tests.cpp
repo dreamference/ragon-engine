@@ -50,22 +50,19 @@ int main() {
     return 1;
   }
   int failures = 0;
-  size_t free_b[2] = {}, total_b[2] = {};
-  for (int every_part = 0; every_part < 2; ++every_part) {
-    const auto e = ragon::gpu::own_memory(&free_b[every_part], &total_b[every_part], every_part != 0);
-    if (e != ragon::gpu::kSuccess || !total_b[every_part] || free_b[every_part] > total_b[every_part]) {
-      std::printf("FAIL a service's account, every_part %d: the GPU's own memory is unreadable\n", every_part);
-      ++failures;
-    }
+  size_t free_b = 0, total_b = 0;
+  if (ragon::gpu::own_memory(&free_b, &total_b) != ragon::gpu::kSuccess || !total_b || free_b > total_b) {
+    std::printf("FAIL a service's account: the GPU's own memory is unreadable\n");
+    ++failures;
   }
   RevertToSelf();
   CloseHandle(token);
   size_t free_own = 0, total_own = 0;
-  if (ragon::gpu::own_memory(&free_own, &total_own) != ragon::gpu::kSuccess || total_own != total_b[0]) {
-    std::printf("FAIL this account reads %zu MiB, a service's account %zu\n", total_own >> 20, total_b[0] >> 20);
+  if (ragon::gpu::own_memory(&free_own, &total_own) != ragon::gpu::kSuccess || total_own != total_b) {
+    std::printf("FAIL this account reads %zu MiB, a service's account %zu\n", total_own >> 20, total_b >> 20);
     ++failures;
   }
-  std::printf("own memory: %zu of %zu MiB free as a service's account, %zu of %zu as this one\n", free_b[0] >> 20,
-              total_b[0] >> 20, free_own >> 20, total_own >> 20);
+  std::printf("own memory: %zu of %zu MiB free as a service's account, %zu of %zu as this one\n", free_b >> 20,
+              total_b >> 20, free_own >> 20, total_own >> 20);
   return failures ? 1 : 0;
 }

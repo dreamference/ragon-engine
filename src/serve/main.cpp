@@ -3113,6 +3113,10 @@ int main(int argc, char** argv) try {
     const bool own_read = ragon::device_own_memory(&own_free, &own_total);
     const as::MemoryBudget mem = as::memory_budget(weights + scratch + kv.store_bytes, long(own_free >> 20),
                                                    long(own_total >> 20), host_avail, host_reserve_mb, own_read);
+    if (!mem.unread.empty()) {
+      std::cerr << "ragon-serve: refused to start: " << mem.unread << "\n";
+      return 3;
+    }
     const long avail = mem.avail_mb;
 #ifndef _WIN32
     // None of it in host memory on Linux, where amdgpu's VRAM is the carve-out. WDDM may page a dedicated allocation
@@ -3133,7 +3137,8 @@ int main(int argc, char** argv) try {
       const std::string machine =
           as::refuse_machine(as::smallest_start(cfg, weights, scratch, !draft_dir.empty(), kv),
                              mem.device ? long(own_total >> 20) : as::host_total_mb(), mem, name);
-      std::cerr << as::refusal_text(machine, start.refusal, mem);
+      if (!machine.empty()) std::cerr << "ragon-serve: refused to start: " << machine << "\n";
+      std::cerr << "ragon-serve: " << (machine.empty() ? "refused to start: " : "detail: ") << start.refusal << "\n";
       return 3;
     }
     if (kv_pages) {

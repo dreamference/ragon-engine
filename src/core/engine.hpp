@@ -271,8 +271,9 @@ struct SpecStats {
 };
 
 // The GPU's own memory beside the host's, in bytes (gpu::own_memory): a carve-out's dedicated segment and what is free
-// in it now. Total 0 when the GPU has none (GB10, whose allocations are host memory); false, with total 0, when it cannot
-// be read. ragon-serve's start plan judges by it (serve/admission.hpp, memory_budget).
+// in it now. Total 0 when the GPU has none (GB10, whose allocations are host memory). False when a reading failed: the
+// total is then the size if that was read, else 0. ragon-serve's start plan judges by it (serve/admission.hpp,
+// memory_budget).
 bool device_own_memory(size_t* free_b, size_t* total_b);
 
 // P4b: the KV page pool has no free page for a pass (Engine's KV page pool, below). Thrown before anything of the
