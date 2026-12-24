@@ -1,8 +1,8 @@
 // A GLM-5.3 stage process keeps clear of its box's OOM killer. The run boxes' earlyoom sends SIGTERM at MemAvailable
 // <= 5 % (6.1 GiB) with swap ignored and picks the largest OTHER process first: a stage that runs the box down takes the
 // desktop and the node's services with it before itself. Rule: a stage refuses to load unless MemAvailable minus the
-// bytes it plans to hold and what the file cache its load fills takes off MemAvailable (start_memory) is at least
-// kStartReserveMb, and once loading starts it exits with kLowMemoryExit as soon as MemAvailable falls below kFloorMb
+// bytes it plans to hold and what the kernel still takes off MemAvailable while it runs (start_memory: the file cache its
+// load fills, the free lists per CPU) is at least kStartReserveMb, and once loading starts it exits with kLowMemoryExit as soon as MemAvailable falls below kFloorMb
 // (8 GiB: 1.9 GiB above earlyoom's line, read every 100 ms), so the stage is the process that goes. Host-only.
 #pragma once
 
@@ -39,11 +39,13 @@ inline constexpr const char* kMeminfo = "/proc/meminfo";
 inline constexpr const char* kZoneinfo = "/proc/zoneinfo";
 
 // Why a stage that plans to hold `planned` bytes must not load with `avail_mb` available, of which filling the file
-// cache takes `cold_mb`; empty when it may. An unreadable sample (-1) refuses too.
-inline std::string refuse_load(long avail_mb, size_t planned, long reserve_mb = kStartReserveMb, long cold_mb = 0) {
+// cache takes `cold_mb` and the kernel's free lists per CPU `parked_mb`; empty when it may. An unreadable sample (-1)
+// refuses too.
+inline std::string refuse_load(long avail_mb, size_t planned, long reserve_mb = kStartReserveMb, long cold_mb = 0,
+                               long parked_mb = 0) {
   // Whole MiB rounded up without adding to `planned`: planned + 1 MiB - 1 wraps to 0 in size_t's last MiB.
   const int64_t need_mb = int64_t(planned >> 20) + ((planned & ((size_t(1) << 20) - 1)) != 0);
-  if (avail_mb >= 0 && cold_mb >= 0 && int64_t(avail_mb) - cold_mb - need_mb >= reserve_mb) return "";
+  if (avail_mb >= 0 && cold_mb >= 0 && int64_t(avail_mb) - cold_mb - parked_mb - need_mb >= reserve_mb) return "";
   std::ostringstream o;
   if (avail_mb < 0) {
     o << "cannot read MemAvailable; the stage does not load without it";
@@ -53,7 +55,8 @@ inline std::string refuse_load(long avail_mb, size_t planned, long reserve_mb = 
     o << "the stage plans " << need_mb << " MiB and must leave " << reserve_mb << " MiB available, but only "
       << avail_mb << " MiB is available";
     if (cold_mb > 0) o << ", " << cold_mb << " MiB of it only until the load has filled the file cache";
-    o << ": short by " << (need_mb + reserve_mb + cold_mb - avail_mb)
+    if (parked_mb > 0) o << ", " << parked_mb << " MiB of it only until the kernel's free lists per CPU are full";
+    o << ": short by " << (need_mb + reserve_mb + cold_mb + parked_mb - avail_mb)
       << " MiB. Stop the model server or what else holds the memory, or move the cut.";
   }
   return o.str();
@@ -78,11 +81,12 @@ struct StageMemory {
   long process_commit_mb = -1;
   long cold_mb = 0;  // the part of host_mb that filling the file cache takes (start_memory), read at a start
   long boost_mb = 0;  // the kernel's raise of the low watermarks, which lowers host_mb or adds to cold_mb (start_memory)
+  long parked_mb = 0;  // the part of host_mb that the kernel's free lists per CPU may still take (start_memory)
 
   // Why a stage that plans `planned` bytes must not load on this box; empty when it may.
   std::string refusal(size_t planned) const {
     if (!dedicated) {
-      const std::string why = refuse_load(host_mb, planned, kStartReserveMb, cold_mb);
+      const std::string why = refuse_load(host_mb, planned, kStartReserveMb, cold_mb, parked_mb);
       if (why.empty() || boost_mb <= 0) return why;
       return why + " The kernel holds " + std::to_string(boost_mb) +
              " MiB of the box back for now (a raised low watermark), until it next reclaims memory. To end that at once, "
@@ -133,7 +137,7 @@ struct StageMemory {
     // memory, and 1 MiB because host_mb and cold_mb are each rounded to a whole MiB.
     const long back_mb = 2 * boost_mb + 1;
     return !dedicated && boost_mb > 0 && !refusal(planned).empty() &&
-           refuse_load(host_mb + back_mb, planned, kStartReserveMb, cold_mb).empty();
+           refuse_load(host_mb + back_mb, planned, kStartReserveMb, cold_mb, parked_mb).empty();
   }
   long available_mb() const {
     return dedicated ? std::min({host_mb, dedicated_mb, commit_mb, process_commit_mb}) : host_mb;
@@ -200,6 +204,7 @@ inline StageMemoryPolicy linux_stage_memory(std::string path = kMeminfo, std::st
             StageMemory m{s.available_mb};
             m.cold_mb = s.cold_mb;
             m.boost_mb = s.boost_mb;
+            m.parked_mb = s.parked_mb;
             return m;
           }};
 }
