@@ -145,6 +145,7 @@ host session_store
 host session_store_temp_dir
 host spec
 host stage_descriptors
+host start_memory
 gpu stream
 gpu stream_gemm_hip hip
 host structured

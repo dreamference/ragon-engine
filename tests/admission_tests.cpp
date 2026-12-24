@@ -219,29 +219,43 @@ void memory_judged() {
   check(plan_json(3, 3, 160064, ps.plan, true, kReserve).find("host_planned_bytes") == std::string::npos,
         "judged by host memory: the line as before");
 
-  // A carve-out another process fills is refused by its own numbers, not by the host's 120 GB; with --kv-pool-mb the
-  // refusal names the memory.
+  // A carve-out another process fills is refused by its own numbers, not by the host's 120 GB, and the refusal names the
+  // memory, what is free in it and what is kept free, also when the page pool is sized from the plan.
   const MemoryBudget busy = memory_budget(fixed, 20000, 98304, 120000, kReserve);
-  check(busy.device && !start(busy, 1, 32768).refusal.empty(), "busy carve-out: refused");
+  const std::string pool = start(busy, 1, 32768).refusal;
+  check(busy.device && pool.find("KV page pool") != std::string::npos &&
+            pool.find("20000 MB of the GPU's own memory is available and 12288 MB of it is kept free") !=
+                std::string::npos,
+        "busy carve-out: the pool's refusal names the memory");
   const std::string why =
       start_plan(c, kWeights, scratch, true, 1, 32768, busy.avail_mb, busy.reserve_mb, {true, store, 2048}, busy.name())
           .refusal;
   check(why.find("MB of the GPU's own memory is available") != std::string::npos, "busy carve-out: memory named");
-  // Windows, 64 GiB, 48 GiB held: with one part of the usage unreadable the server still refuses by what it can read,
-  // while the advisor (every_part) has no reading at all.
-  auto held = [](bool every_part, bool first = true, bool second = false) {
-    return ragon::gpu::adapter_dedicated_usage(every_part, [&](auto visit) {
-      visit(false, 49152LL << 20, first);
-      visit(false, 1024LL << 20, second);
-      visit(true, 8192LL << 20, true);
-      return true;
-    });
+  check(start(host_only, 1, 32768).refusal.find("15300 MB of host memory is available and 16384 MB of it is kept free") !=
+            std::string::npos,
+        "busy host: the pool's refusal names the memory");
+
+  // Windows reads what is in use as one part per memory segment. The reading counts when every part was read; memory
+  // shared with the host is no part of it.
+  struct Part {
+    bool shared;
+    long long mib;
+    bool readable = true;
   };
-  check(held(false, true, true) == 50176LL << 20 && held(true, true, true) == 50176LL << 20, "both parts summed");
-  check(held(false) == 49152LL << 20 && held(true) < 0, "one part unreadable: the rest, or no reading");
-  check(held(false, false) < 0 && held(true, false) < 0, "nothing readable: no reading");
-  const MemoryBudget part = memory_budget(fixed, 65536 - long(held(false) >> 20), 65536, 58000, kReserve);
-  check(part.device && !start(part, 1, 32768).refusal.empty(), "busy carve-out, one part unreadable: refused");
+  for (bool every_part : {false, true}) {
+    auto held = [&](std::initializer_list<Part> parts) {
+      const long long bytes = ragon::gpu::adapter_dedicated_usage(every_part, [&](auto visit) {
+        for (const Part& p : parts) visit(p.readable && p.shared, p.readable ? p.mib << 20 : 0, p.readable);
+        return true;
+      });
+      return bytes < 0 ? bytes : bytes >> 20;
+    };
+    check(held({{false, 49152}, {false, 1024}, {true, 8192}}) == 50176, "both parts summed, shared memory left out");
+    check(held({{false, 18}, {false, 80000, false}}) == -1, "one part unread: no reading");
+    check(held({{false, 18}, {true, 512, false}}) == -1, "a part that may be shared or not, unread: no reading");
+    check(held({{true, 512}, {true, 1024}}) == 0, "only shared memory: 0 in use");
+    check(held({}) == -1, "no part at all: no reading");
+  }
 
   // Borrowed: 2 GiB of its own does not hold the weights, so the host judges with --host-reserve-mb; the plan and the
   // sizes are the ones the host alone gives (the plan before).
@@ -315,33 +329,6 @@ void machine_refused() {
         "carve-out 96 GiB: no plain line");
 }
 
-// A refused start whose GPU memory could not be read says so, whichever of the two refusals comes first, and gives no
-// advice drawn from host memory alone: a 128 GB machine with 96 GiB set aside for the GPU shows its host 31.6 GiB.
-void unread_refused() {
-  const ragon::ModelConfig c = qwen();
-  const size_t scratch = kScratchBytes + kEngineFixedBytes, store = size_t(4096) << 20;
-  const KvPlanInputs kv{true, store, -1};
-  const MemoryPlan least = smallest_start(c, size_t(21921697280), scratch, false, kv);
-  const std::string unread = "The GPU's own memory could not be read, so only the machine's memory was counted.";
-  auto text = [&](long avail, long total, bool dev_read) {
-    const MemoryBudget m = memory_budget(least.weights + scratch + store, 0, 0, avail, kReserve, dev_read);
-    const StartPlan p = start_plan(c, least.weights, scratch, false, 1, 16384, m.avail_mb, m.reserve_mb, kv, m.name());
-    return refusal_text(refuse_machine(least, total, m, "engine-check"), p.refusal, m);
-  };
-  const std::string carve_out = text(26200, 32406, false), busy = text(20000, 131072, false);
-  check(carve_out.find("detail: ") != std::string::npos && carve_out.find(unread) != std::string::npos,
-        "GPU memory unread, 31.6 GiB host: the refusal says so");
-  check(carve_out.find("Use a machine with more memory") == std::string::npos,
-        "GPU memory unread: no advice to buy a machine");
-  check(busy.find("detail: ") == std::string::npos && busy.find(unread) != std::string::npos,
-        "GPU memory unread, busy 128 GiB host: the plan's refusal says so");
-  // Read, and none of its own (GB10): the lines as before.
-  const std::string shared = text(26200, 32406, true);
-  check(shared.find("could not be read") == std::string::npos &&
-            shared.find("Use a machine with more memory.\nragon-serve: detail: ") != std::string::npos,
-        "no GPU memory of its own: the two lines as before");
-}
-
 }  // namespace
 
 int main() {
@@ -349,7 +336,6 @@ int main() {
   paged_auto_size();
   memory_judged();
   machine_refused();
-  unread_refused();
   if (failures) {
     std::printf("%d check(s) failed\n", failures);
     return 1;
