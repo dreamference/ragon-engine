@@ -551,8 +551,10 @@ void journal_deaths(const fs::path& root) {
       for (const auto& [path, text] : found) check(read_text(path) == text, "a file of a killed run was changed");
     }
   }
-  // The process may also die inside a line, or before the first one. No layer is taken from such a record.
-  for (const auto& torn : {std::string(), record.substr(0, 3), record.substr(0, record.find("\nlayer ") + 5)}) {
+  // The process may also die inside a line, or before the first one. No layer is taken from such a record, nor from one
+  // with a whole line of no known kind.
+  for (const auto& torn : {std::string(), record.substr(0, 3), record.substr(0, record.find("\nlayer ") + 5),
+                           record.substr(0, record.find("\nlayer ") + 1) + "lager 0 1\n"}) {
     const auto dir = root / std::to_string(runs++);
     fs::create_directory(dir);
     write_text(dir / "progress.txt", torn);
@@ -561,6 +563,14 @@ void journal_deaths(const fs::path& root) {
     check(read_text(dir / "progress.txt") == torn && read_text(dir / "rows-0.bf16") == bytes(0),
           "a file of a killed run was changed");
   }
+  // A record that does not open cannot be rewound, and is not called damaged. An account that no file mode stops, such
+  // as root, opens it all the same.
+  const auto locked = root / "whole/progress.txt";
+  fs::permissions(locked, fs::perms::owner_read);
+  if (!std::fstream(locked, std::ios::in | std::ios::app))
+    refuses("cannot read work record", refusal([&] { finish(root / "whole"); }));
+  fs::permissions(locked, fs::perms::owner_read | fs::perms::owner_write);
+  check(read_text(locked) == record, "a record that does not open was changed");
   // Three states each of the last closed rows after eight lines, and of a file not known to be ours after three.
   check(refusals == 33, "damaged or doubtful rows were not all refused");
 }
