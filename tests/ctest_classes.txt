@@ -3,6 +3,7 @@
 #   host   the CPU alone, and the pinned tokenizer.json that the product's hosted runner fetches (RAGON_TOKENIZER_JSON,
 #          for grammar and structured). That runner builds and runs every one of the CUDA build's.
 #   gpu    a device of the build's backend, and only files the build or the test writes itself.
+#          (tiny_app_server is skipped unless RAGON_BIN names the product's program.)
 #   model  files of a published checkpoint: its weights or its tokenizer.json.
 # No test needs two boxes: the advisor pair's tests run both stages on one machine, over loopback.
 host admission
@@ -154,6 +155,7 @@ host stage_descriptors
 gpu stream
 gpu stream_gemm_hip hip
 host structured
+gpu tiny_app_server
 gpu tiny_chat
 gpu tiny_chat_fields
 gpu tiny_context_limit

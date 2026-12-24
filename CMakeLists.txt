@@ -816,6 +816,11 @@ if(TARGET ragon-serve)
   add_test(NAME tiny_repetition COMMAND ${CMAKE_COMMAND} -E env RAGON_SERVE_BIN=$<TARGET_FILE:ragon-serve>
            ${Python3_EXECUTABLE} -m pytest -q ${CMAKE_CURRENT_SOURCE_DIR}/tests/server/tiny_repetition.py)
   set_tests_properties(tiny_repetition PROPERTIES LABELS validate TIMEOUT 120 RUN_SERIAL TRUE)
+  # The product's program comes from the caller's RAGON_BIN. Without it no case runs, and "skipped" says so.
+  add_test(NAME tiny_app_server COMMAND ${CMAKE_COMMAND} -E env RAGON_SERVE_BIN=$<TARGET_FILE:ragon-serve>
+           ${Python3_EXECUTABLE} -m pytest -q -rs ${CMAKE_CURRENT_SOURCE_DIR}/tests/server/tiny_app_server.py)
+  set_tests_properties(tiny_app_server PROPERTIES LABELS validate TIMEOUT 120
+                       SKIP_REGULAR_EXPRESSION "not run: RAGON_BIN names no ragon program")
 endif()
 else()
   # A warning, not a note: on a GPU box this means nvcc is not on PATH and no engine binary is built.
