@@ -36,10 +36,11 @@ namespace {
 // What became of each request, by its name (its X-Probe): one that ends late is not taken for another one's end.
 struct Request {
   int opened = 0, completed = 0, errors = 0;
+  int turns = 0;  // g_turns at its onError
 };
 std::mutex g_mu;
 std::map<std::string, Request> g_requests;
-std::atomic<int> g_held{0};  // pieces that /hold has written
+std::atomic<int> g_turns{0};  // of 50 ms, since the client that goes away has closed its socket
 Request request(const std::string& name) {
   std::lock_guard<std::mutex> l(g_mu);
   return g_requests[name];
@@ -78,7 +79,6 @@ class Toy : public proxygen::RequestHandler {
           std::this_thread::sleep_for(std::chrono::milliseconds(hold ? 50 : 5));
           evb->runInEventBaseThread([alive, i, d] {
             if (!alive->load()) return;  // a closure after the handler is gone does nothing
-            g_held++;
             ResponseBuilder(*d).body("data: " + std::to_string(i) + "\n\n").send();
           });
         }
@@ -102,6 +102,10 @@ class Toy : public proxygen::RequestHandler {
     delete this;
   }
   void onError(proxygen::ProxygenError) noexcept override {
+    {
+      std::lock_guard<std::mutex> l(g_mu);
+      g_requests[probe_].turns = g_turns;
+    }
     count(probe_, &Request::errors);
     alive_->store(false);
     delete this;
@@ -183,6 +187,21 @@ bool completes(const std::string& name) {
 bool fails(const std::string& name) {
   return eventually([&] { return request(name).errors == 1; }) && request(name).completed == 0;
 }
+// The client of the request goes away. One thread closes the socket and then counts its own turns of 50 ms, and the server
+// notes the count in onError. A busy machine holds up both, and a delay of the test's main thread changes nothing.
+int turns_to_error(const std::string& name, sock_t s, bool* failed) {
+  g_turns = 0;
+  std::atomic<bool> seen{false};
+  std::thread client([&] {
+    for (close_sock(s); !seen; ++g_turns) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  });
+  *failed = fails(name);
+  seen = true;
+  client.join();
+  const int turns = request(name).turns;
+  std::printf("     disconnect seen after %d turns of 50 ms\n", turns);
+  return turns;
+}
 
 }  // namespace
 
@@ -252,19 +271,19 @@ int main() {
     std::string buf;
     put(s, "GET /hold HTTP/1.1\r\nHost: a\r\nX-Probe: hold\r\n\r\n");
     get_until(s, "data: 0", buf);
-    close_sock(s);
-    const int held = g_held;  // read after the close, so a delay here never counts against the server
-    check(fails("hold"), "disconnect during a stream calls onError once");
-    const int more = g_held - held;
-    std::printf("     disconnect seen after %d more pieces\n", more);
-    check(more <= 20, "disconnect seen before 1 s of the stream was written to nobody");
+    bool failed = false;
+    const int turns = turns_to_error("hold", s, &failed);
+    check(failed, "disconnect during a stream calls onError once");
+    check(turns < 20, "disconnect during a stream seen within 20 turns");
   }
   {  // a disconnect while nothing is written (a long prefill)
     sock_t s = dial(port);
     put(s, "GET /silent HTTP/1.1\r\nHost: a\r\nX-Probe: silent\r\n\r\n");
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    close_sock(s);
-    check(fails("silent"), "disconnect before the first event calls onError");
+    check(eventually([] { return request("silent").opened == 1; }), "a request that is answered later is open");
+    bool failed = false;
+    const int turns = turns_to_error("silent", s, &failed);
+    check(failed, "disconnect before the first event calls onError");
+    check(turns < 40, "disconnect before the first event seen within 40 turns");
   }
   std::this_thread::sleep_for(std::chrono::milliseconds(2500));  // the hold threads' late posts land on pooled bases
   {  // a stop with clients connected: an open response ends with onError before start() returns, an idle connection is let go
