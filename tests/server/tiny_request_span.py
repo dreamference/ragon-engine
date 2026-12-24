@@ -211,12 +211,14 @@ def test_a_client_that_leaves_cancels(tmp_path, writer):
             with server.open_stream("/v1/completions", body):  # still in the queue when its client leaves
                 time.sleep(0.2)
             assert ends(writer.spans(1)) == [("cancelled", None)]
-        assert ends(writer.spans(2)) == [("cancelled", None)] * 2
-        began = time.monotonic()
+        # The next request goes out at once. The bounds are on the server's own times, so a slow client changes nothing.
+        left = time.time_ns()
         assert server.post("/v1/completions", {**body, "max_tokens": 4, "stream": False})["choices"]
-        waited = time.monotonic() - began
-        assert waited < 2, f"the next request waited {waited:.1f} s for an answer nobody reads"
-        assert ends(writer.spans(3))[2] == ("ok", None)
+        spans = writer.spans(3)
+        assert ends(spans) == [("cancelled", None)] * 2 + [("ok", None)]
+        noticed, answered = (spans[1]["ts"] + spans[1]["duration_ns"] - left) / 1e9, spans[2]["duration_ns"] / 1e9
+        assert noticed < 2, f"the server took {noticed:.1f} s to see that the client had left"
+        assert answered < 2, f"the next request took {answered:.1f} s behind an answer nobody reads"
 
 
 def test_a_stop_ends_every_open_request_once(tmp_path, writer):
