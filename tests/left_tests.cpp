@@ -4,7 +4,9 @@
 // (a prompt chunk, or a token) for the next request in turn; a token whose client left ends its request (emit). Host
 // only.
 #include <atomic>
+#include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -15,6 +17,7 @@
 namespace {
 
 using ragon::serve::left_while_reading;
+using ragon::serve::watch_left;
 
 int failures = 0;
 
@@ -157,6 +160,70 @@ void test_a_decoding_request_is_left_to_its_next_token() {
   expect(left.size() == 1 && left[0] == running[1].get(), "only the request still reading its prompt is named");
 }
 
+// A response whose client may close its connection, on an event base whose clock the test moves.
+struct Downstream {
+  bool closed = false;
+  int aborts = 0;
+};
+struct Evb {
+  long long now = 0;
+  std::multimap<long long, std::function<void()>> due;
+  bool tryRunAfterDelay(std::function<void()> fn, uint32_t ms) {
+    due.emplace(now + ms, std::move(fn));
+    return true;
+  }
+  void run_until(long long until) {
+    while (!due.empty() && due.begin()->first <= until) {
+      auto it = due.begin();
+      now = it->first;
+      std::function<void()> fn = std::move(it->second);
+      due.erase(it);
+      fn();
+    }
+    now = until;
+  }
+};
+struct Ex {
+  Downstream* downstream = nullptr;
+  Evb* evb = nullptr;
+  std::shared_ptr<std::atomic<bool>> cancelled = std::make_shared<std::atomic<bool>>(false);
+  bool left = false;
+};
+
+void test_a_close_is_seen_while_nothing_is_written() {
+  Evb evb;
+  Downstream d;
+  auto ex = std::make_shared<Ex>();
+  ex->downstream = &d;
+  ex->evb = &evb;
+  watch_left(
+      ex, [](Downstream* x) { return x->closed; }, [](Downstream* x) { ++x->aborts; });
+  evb.run_until(60000);
+  expect(!ex->cancelled->load() && d.aborts == 0, "a client that stays for a minute is not cancelled");
+  d.closed = true;
+  evb.run_until(60100);
+  expect(ex->cancelled->load() && ex->left, "a close is seen within 100 ms, without a write");
+  expect(d.aborts == 1 && !ex->downstream, "its response is aborted once and never written again");
+  evb.run_until(120000);
+  expect(d.aborts == 1 && evb.due.empty(), "the watch ends there");
+}
+
+void test_the_watch_ends_with_the_response() {
+  Evb evb;
+  Downstream d;
+  auto ex = std::make_shared<Ex>();
+  ex->downstream = &d;
+  ex->evb = &evb;
+  watch_left(
+      ex, [](Downstream* x) { return x->closed; }, [](Downstream* x) { ++x->aborts; });
+  evb.run_until(250);
+  ex->downstream = nullptr;  // Handler::finish
+  d.closed = true;
+  evb.run_until(1000);
+  expect(!ex->cancelled->load() && !ex->left && d.aborts == 0, "a close after the response is over changes nothing");
+  expect(evb.due.empty() && ex.use_count() == 1, "the watch ended with the response and let it go");
+}
+
 }  // namespace
 
 int main() {
@@ -165,6 +232,8 @@ int main() {
   test_the_only_chunk_ends_at_its_first_token();
   test_nobody_leaves_same_order_and_times();
   test_a_decoding_request_is_left_to_its_next_token();
+  test_a_close_is_seen_while_nothing_is_written();
+  test_the_watch_ends_with_the_response();
   if (failures) {
     std::printf("%d failure(s)\n", failures);
     return 1;

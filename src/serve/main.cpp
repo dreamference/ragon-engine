@@ -136,6 +136,7 @@
 #include <folly/SocketAddress.h>
 #include <folly/init/Init.h>
 #include <folly/io/IOBufQueue.h>
+#include <folly/io/async/AsyncSocketTransport.h>
 #include <folly/io/async/EventBase.h>
 #include <folly/io/async/EventBaseManager.h>
 #include <proxygen/httpserver/HTTPServer.h>
@@ -2003,6 +2004,17 @@ class Handler : public proxygen::RequestHandler {
     if (body_.chainLength() > (64u << 20)) too_large_ = true;
   }
   void onEOM() noexcept override {
+#ifndef RAGON_MINI_HTTP  // the built-in front sees a client leave by itself
+    if (generation_route())
+      watch_left(
+          ex_,
+          [](proxygen::ResponseHandler* d) {
+            const folly::AsyncTransport* t = d->getTransaction()->getTransport().getUnderlyingTransport();
+            const auto* socket = t ? t->getUnderlyingTransport<folly::AsyncSocketTransport>() : nullptr;
+            return socket && socket->hangup();
+          },
+          [](proxygen::ResponseHandler* d) { d->sendAbort(folly::none); });
+#endif
     try {
       route();
     } catch (const std::exception& e) {
@@ -2011,7 +2023,7 @@ class Handler : public proxygen::RequestHandler {
     }
   }
   void onUpgrade(proxygen::UpgradeProtocol) noexcept override {}
-  void requestComplete() noexcept override { finish(true); }
+  void requestComplete() noexcept override { finish(!ex_->left); }
   void onError(proxygen::ProxygenError) noexcept override { finish(false); }
 
  private:

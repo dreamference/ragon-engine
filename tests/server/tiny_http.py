@@ -170,6 +170,29 @@ def test_a_slow_prefill_sends_keep_alives_and_then_the_answer(tmp_path):
     assert "".join(json.loads(chunk)["choices"][0]["text"] for chunk in chunks) == walk(records, TOKENS)
 
 
+def test_a_client_that_leaves_while_its_prompt_is_read_ends_there(tmp_path):
+    """As above the second prompt takes minutes to read, and no keep-alive is due before 15 s. Its client has read the
+    response's headers and closes the connection the ordinary way: the server sees it without a write."""
+    write_target(tmp_path, 32768)
+    records = cycle(1)
+    body = {"temperature": 0, "stream": True, "repetition_detection": False}
+    with deadline(45, "a start, and the end of a request whose client left"), \
+            running_server(tmp_path, "--sessions", "2", "--batch", "2", "--max-context", "32768", "--prefix-kv-mb", "0",
+                           "--decode-floor", "1000000", "--prefill-max-hold", "0.5", "--floor-side-chunk", "32",
+                           env={"RAGON_STEP_TRACE": str(tmp_path / "steps")}) as client:
+        with client.open_stream("/v1/completions", {**body, "prompt": prompt(records, LENGTH, 1),
+                                                    "max_tokens": 32000}) as decoding:
+            first_data(decoding)
+            with client.open_stream("/v1/completions", {**body, "prompt": prompt(records, 16384, 2), "max_tokens": 4}):
+                while "side_launch" not in (tmp_path / "steps").read_text():
+                    time.sleep(0.05)
+            left = time.monotonic()
+            while not (seen := re.search(r"^cancelled while its prompt was read: (\d+) of (\d+)", client.log(), re.M)):
+                assert time.monotonic() - left < 5, "not seen within 5 s that the client left"
+                time.sleep(0.05)
+            assert int(seen[1]) < 4096, seen[0]
+
+
 def metrics(client) -> dict:
     """Each sample of /metrics by its name, summed over its labels."""
     out = {}
