@@ -3,14 +3,13 @@
 
 import contextlib
 import json
-import re
 import subprocess
 
 import pytest
 
 from tiny_recall import SYMBOLS, prompt, walk, write_drafter, write_target
 from tiny_serve import serve
-from tiny_server import CLEAN_ENV, server_argv
+from tiny_server import CLEAN_ENV, samples, server_argv
 
 # Each drafter always guesses the symbol this many places on, so what is accepted tells whose weights drafted.
 STEPS = {"general": 1, "work": 3, "ask": 5}
@@ -46,24 +45,31 @@ def routed(models):
 
 @pytest.fixture(scope="module")
 def unrouted(models):
-    """The same drafters without the table, and the guard off."""
+    """The same drafters without the table; the guard is off, so that only the drafts are counted."""
     with serve(models, *FLAGS, *drafters(models), "--draft-off-below", 0) as client:
         yield client
 
 
+@pytest.fixture(scope="module")
+def unguarded(models):
+    """The server of `routed` but for the guard, which is off."""
+    with serve(models, *FLAGS, *drafters(models), "--drafter-routes", models / "routes.json",
+               "--draft-off-below", 0) as client:
+        yield client
+
+
 def counts(client) -> dict:
-    """The ragon: counters of /metrics that this file is about: a name, or (name, drafter), to its value."""
-    found = re.findall(r'^ragon:(\w+)\{model_name="[^"]*"(?:,drafter="(\w+)")?\} (\S+)$', client.request("/metrics")[1],
-                       re.MULTILINE)
-    return {(name, drafter) if drafter else name: float(value) for name, drafter, value in found
-            if name.startswith(("spec_", "drafter_"))}
+    """The counters of /metrics that this file is about: a name, or (name, drafter), to its value."""
+    found = [(name.removeprefix("ragon:"), labels.get("drafter"), value) for name, labels, value in samples(client)
+             if name.startswith(("ragon:spec_", "ragon:drafter_"))]
+    return {(name, drafter) if drafter else name: value for name, drafter, value in found}
 
 
 @contextlib.contextmanager
 def counted(client):
     """What the counters, and /spec_stats' reasons for a choice, grew by; nothing that did not grow."""
     def read():
-        return counts(client) | client.request("/spec_stats")[1]["drafter_chosen"]
+        return counts(client) | client.get("/spec_stats")["drafter_chosen"]
     grown, before = {}, read()
     yield grown
     grown.update({name: value - before[name] for name, value in read().items() if value != before[name]})
@@ -159,13 +165,13 @@ def test_a_conversation_can_change_its_drafter(routed):
         assert accepted == ({"work"} if workload == "work" else set())
 
 
-def test_a_session_stops_drafting_while_its_drafts_are_wrong(routed, unrouted):
+def test_a_session_stops_drafting_while_its_drafts_are_wrong(routed, unguarded):
     """Every symbol names both its neighbours, so the symbol before the walk tells which way it goes: down, where
     general is never right, or up, where it always is."""
     both = ring(1) + [(value, key) for key, value in ring(1)]
     down, up = walk(both, 100, "B"), walk(both, 100, "P")
     text = prompt(both, 512, 0, "B")
-    hint = {"ragon": {"workload": "night"}}  # general's route, and without the table every request is general's
+    hint = {"ragon": {"workload": "night"}}  # general's route
 
     def turns(client) -> list:
         out = []
@@ -174,7 +180,7 @@ def test_a_session_stops_drafting_while_its_drafts_are_wrong(routed, unrouted):
                 got = client.post(COMPLETIONS, {"model": client.model, "prompt": ask, "max_tokens": 100,
                                                 "temperature": 0, "repetition_detection": False, **hint})
             assert got["choices"][0]["text"] == answer
-            stats = client.request("/spec_stats")[1]
+            stats = client.get("/spec_stats")
             now = counts(client)
             assert now["drafter_switches_total"] == stats["drafter_switches"]
             assert now["drafter_off_steps_total"] == stats["drafter_off_steps"]
@@ -185,7 +191,7 @@ def test_a_session_stops_drafting_while_its_drafts_are_wrong(routed, unrouted):
     (off, plain), (on, last) = turns(routed)
     assert (off, plain) == (1, 79)
     assert on == 1 and 0 < last < 50
-    assert turns(unrouted) == [(0, 0), (0, 0)]  # --draft-off-below 0
+    assert turns(unguarded) == [(0, 0), (0, 0)]
 
 
 @pytest.mark.parametrize("routes, extra, error", [
