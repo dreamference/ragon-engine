@@ -394,6 +394,7 @@ add_test(NAME clean_relay COMMAND ${Python3_EXECUTABLE} -m pytest -q
          ${CMAKE_CURRENT_SOURCE_DIR}/tests/server/test_clean_relay.py)
 # host only: tests/server/test_cache_break.py against a stand-in server with a right log and with wrong ones (needs pytest)
 add_test(NAME server_log_selftest COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/server_log_selftest.py)
+add_test(NAME glm53_draft_head_k COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/bench/glm53/draft_head_k_test.py)
 # host only: the serving gate's pass rule and ballast sizing (bench/gate, docs/serving-gate.md)
 add_test(NAME serving_gate COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/bench/gate/gate_test.py)
 

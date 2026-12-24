@@ -37,6 +37,7 @@ gpu glm53_admission
 host glm53_audit_dsa
 host glm53_chat_template
 host glm53_config
+host glm53_draft_head_k
 gpu glm53_dsa
 host glm53_fixtures
 host glm53_judge
