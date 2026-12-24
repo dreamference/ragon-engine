@@ -1302,6 +1302,10 @@ void handle(Server& S, int fd) {
     write_all(fd, head_of(200, "text/plain", 2) + "ok");
     return;
   }
+  if (hr.method == "GET" && hr.path == kVersionPath) {  // before the key: anyone may ask
+    write_all(fd, json_response(200, version_answer(std::getenv(kReleaseVariable))));
+    return;
+  }
   if (!S.api_key.empty()) {
     auto a = hr.headers.find("authorization");
     if (a == hr.headers.end() || a->second != "Bearer " + S.api_key) {
@@ -1376,9 +1380,9 @@ int usage() {
 }  // namespace
 
 // The drive tier's namespace: what changes the saved bytes. The model, drafter and sparse-head files (name, size,
-// modification time), this executable, the chunk and every RAGON_ setting but the key, the keepalive and the room;
-// another value of any of them starts an empty store (the old one is deleted), so a saved state is never read by a
-// build or a model that did not write it.
+// modification time), this executable, the chunk and every RAGON_ setting but the key, the keepalive, the room, the wait
+// at the start and the release's name; another value of any of them starts an empty store (the old one is deleted), so
+// a saved state is never read by a build or a model that did not write it.
 static uint64_t store_namespace(const std::vector<std::string>& dirs, int chunk, char** envp) {
   std::vector<std::string> parts{"chunk=" + std::to_string(chunk)};
   auto file = [&](const std::string& f) {
@@ -1398,7 +1402,8 @@ static uint64_t store_namespace(const std::vector<std::string>& dirs, int chunk,
   for (char** e = envp; *e; ++e) {
     const std::string v = *e;
     if (v.rfind("RAGON_", 0) == 0 && v.rfind("RAGON_API_KEY=", 0) && v.rfind("RAGON_KEEPALIVE_SECONDS=", 0) &&
-        v.rfind("RAGON_REOPEN_ROOM_GIB=", 0) && v.rfind("RAGON_START_WAIT_SECONDS=", 0))
+        v.rfind("RAGON_REOPEN_ROOM_GIB=", 0) && v.rfind("RAGON_START_WAIT_SECONDS=", 0) &&
+        v.rfind(std::string(kReleaseVariable) + "=", 0))
       parts.push_back(v);
   }
   std::sort(parts.begin(), parts.end());
