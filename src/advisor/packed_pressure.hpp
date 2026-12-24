@@ -16,12 +16,15 @@ struct PackedPressure {
     baseline_shared = shared;
     sample(m, shared);
   }
-  void sample(StageMemory m, size_t shared) {
+  static void require_readings(const StageMemory& m) {
     // gpu::own_memory reports a total of 0 when the adapter's usage is unreadable.
     if (!m.dedicated || m.dedicated_mb < 0 || m.dedicated_total_mb <= 0 || m.dedicated_mb > m.dedicated_total_mb ||
         m.process_commit_mb < 0)
       throw std::runtime_error("missing or invalid dedicated adapter or process commit reading");
     if (const auto why = m.carve_out_refusal(); !why.empty()) throw std::runtime_error(why);
+  }
+  void sample(StageMemory m, size_t shared) {
+    require_readings(m);
     peak_dedicated_mb = std::max(peak_dedicated_mb, m.dedicated_total_mb - m.dedicated_mb);
     min_host_mb = std::min(min_host_mb, m.host_mb);
     min_commit_mb = std::min(min_commit_mb, m.commit_mb);
@@ -33,18 +36,18 @@ struct PackedPressure {
   }
   // `host` is what the caller will hold in ordinary host memory beside the plan. It is no part of the adapter's share.
   void admit(StageMemory m, size_t planned, size_t shared, size_t host = 0) {
-    baseline_shared = shared;
-    sample(m, shared);
+    // The refusal comes before the first sample: it says what the person can change, also below a whole reserve.
+    require_readings(m);
     auto why = m.refusal(planned);
     if (!why.empty()) throw std::runtime_error(why);
-    const int64_t free = std::min(m.dedicated_mb, m.dedicated_total_mb - kAdapterUseMb);
-    if ((free - kDedicatedReserveMb) * int64_t(1 << 20) - static_cast<int64_t>(planned) < (64LL << 20))
+    baseline_shared = shared;
+    sample(m, shared);
+    if ((m.dedicated_mb - kDedicatedReserveMb) * int64_t(1 << 20) - static_cast<int64_t>(planned) < (64LL << 20))
       throw std::runtime_error("packed load leaves less than the 64 MiB driver margin");
     const int64_t rows_mb = static_cast<int64_t>((host + (1 << 20) - 1) >> 20);
     if (m.host_mb - kStartReserveMb < 256 + rows_mb)
       throw std::runtime_error("insufficient host memory for four pinned upload windows and the check's rows");
-    if (!refuse_load(std::min(m.commit_mb, m.process_commit_mb), planned + host).empty())
-      throw std::runtime_error("insufficient commit for the plan and the check's rows");
+    if (why = m.commit_refusal(planned + host); !why.empty()) throw std::runtime_error(why);
   }
 };
 }  // namespace ragon::advisor
