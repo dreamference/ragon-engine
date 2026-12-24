@@ -135,8 +135,11 @@ gpu tiny_chat
 gpu tiny_chat_fields
 gpu tiny_context_limit
 gpu tiny_drafter
+gpu tiny_drafter_routes
+gpu tiny_http
 gpu tiny_kv_pool
 gpu tiny_memory_gate
+gpu tiny_repetition
 gpu tiny_request_span
 gpu tiny_sessions
 gpu tiny_structured

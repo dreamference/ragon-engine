@@ -72,10 +72,10 @@ def cycle(seed: int) -> list:
     return list(zip(order, order[1:] + order[:1]))
 
 
-def guesses(symbol: str) -> tuple:
+def guesses(symbol: str, step: int = 1) -> tuple:
     """The drafter's first and second guess after `symbol`."""
     at = SYMBOLS.index(symbol)
-    return SYMBOLS[(at + 1) % 16], SYMBOLS[(at - 1) % 16]
+    return SYMBOLS[(at + step) % 16], SYMBOLS[(at - step) % 16]
 
 
 class Tensors:
@@ -251,10 +251,10 @@ def write_target(directory: Path, max_context: int, twins: str = "", trap: str =
 
 
 def write_drafter(directory: Path, twins: str = "", tag: str = "", then: str = "A",
-                  words: dict | None = None) -> None:
+                  words: dict | None = None, step: int = 1) -> None:
     """One layer of zeros: what it proposes is the two guesses in the selector's codebooks. `twins`: see write_target.
     `tag`: a symbol after which it proposes the end of the line, then "</think>", then the walk from `then`.
-    `words`: see write_target."""
+    `words`: see write_target. `step`: see guesses."""
     ids = {symbol: ord(symbol) for symbol in SYMBOLS} | word_ids(words or {})
     directory.mkdir(parents=True, exist_ok=True)
     head_dim, heads, rank, groups = 128, 4, 256, HIDDEN // 16
@@ -287,7 +287,7 @@ def write_drafter(directory: Path, twins: str = "", tag: str = "", then: str = "
     before, after = {ord("\n") * rank: 1.0}, {}
     for i, symbol in enumerate(SYMBOLS):
         before[ids[symbol] * rank + i] = 1.0
-        for guess, score in zip(guesses(symbol), (1.0, 0.9)):
+        for guess, score in zip(guesses(symbol, step), (1.0, 0.9)):
             after[ids[guess] * rank + i] = score
     if tag:
         after[LINE * rank + SYMBOLS.index(tag)] = 1.1

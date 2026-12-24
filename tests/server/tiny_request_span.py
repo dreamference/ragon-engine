@@ -16,7 +16,7 @@ import pytest
 
 from tiny_checkpoint import write_checkpoint
 from tiny_recall import cycle, prompt, write_target
-from tiny_server import running_server
+from tiny_server import first_data, running_server
 
 SENTINELS = [case["input"] for case in json.loads(
     (Path(__file__).parents[1] / "telemetry" / "telemetry-v1.json").read_text())["content"]]
@@ -125,13 +125,15 @@ def transcript(checkpoint, *flags):
             assert answer[0] == status, answer
             out.append(json.dumps(answer))
         time.sleep(0.2)
-        metrics = server.request("/metrics")[1]
+        metrics = server.get("/metrics")
         assert re.search(r"^sglang:prompt_tokens_total\S* [1-9]", metrics, re.M)
         metrics = re.sub(r"(\w*(seconds|throughput|memory_available)\w*\{[^}]*\}) \S+", r"\1 T", metrics)
-        log = next(checkpoint.glob(f"server-*{server.model[5:]}.log")).read_text().partition("serving ")[2]
-        out += [metrics, server.request("/v1/no-such-route")[1]["error"]["message"],
+        log = server.log().partition("serving ")[2]
+        status, unknown = server.request("/v1/no-such-route")
+        assert status == 404, unknown
+        out += [metrics, unknown["error"]["message"],
                 re.sub(r"\d+\.\d+|\d+ tok/s", "N", log)]  # its decimals are times and rates
-        text = "\n".join(out).replace(server.model, "MODEL").replace(server.model[5:], "PORT")
+        text = "\n".join(out).replace(server.model, "MODEL").replace(server.url.rpartition(":")[2], "PORT")
     text = re.sub(r"(chatcmpl-|cmpl-|resp_|msg_|rs_|call_)[0-9a-f]+", r"\1ID", text)
     return re.sub(r'(created(_at)?\\*": ?)\d+', r"\1T", text)
 
@@ -153,16 +155,17 @@ def test_same_answers_metrics_and_log_with_the_span_on_and_off(checkpoint, write
 def test_nothing_of_a_request_is_in_a_record(checkpoint, writer):
     name = "sentinel-model"
     with running_server(checkpoint, *FLAGS, "--api-key", KEY, "--telemetry", writer.path) as server:
-        for path, body, *_ in CASES:
-            server.request(path, {"model": name, "user": name, **body},
-                           headers={"thread-id": name, "Authorization": f"Bearer {KEY}", "tracestate": f"a={name}"})
+        for path, body, status, _ in CASES:
+            headers = {"thread-id": name, "Authorization": f"Bearer {KEY}", "tracestate": f"a={name}"}
+            answer = server.request(path, {"model": name, "user": name, **body}, headers=headers)
+            assert answer[0] == status, answer
         writer.spans(len(CASES))
         words = [KEY, name, server.model, "marigold", "maple", "sequoia", "synthetic", "xxxx", "OK"]
         words += SENTINELS + [json.dumps(text)[1:-1] for text in SENTINELS]
         for word in words:
             assert word.encode() not in writer.raw, word
         for path in ("/metrics", "/health", "/v1/models"):
-            server.request(path)
+            server.get(path)
         writer.spans(len(CASES))
 
 
@@ -207,13 +210,18 @@ def test_a_client_that_leaves_cancels(tmp_path, writer):
     with running_server(tmp_path, "--sessions", "1", "--batch", "1", "--max-context", "32768", "--prefix-kv-mb", "0",
                         "--telemetry", writer.path) as server:
         with server.open_stream("/v1/completions", body) as running:
-            assert running.readline().startswith(b"data: ")
+            first_data(running)
             with server.open_stream("/v1/completions", body):  # still in the queue when its client leaves
                 time.sleep(0.2)
             assert ends(writer.spans(1)) == [("cancelled", None)]
-        assert ends(writer.spans(2)) == [("cancelled", None)] * 2
+        # The next request goes out at once. The bounds are on the server's own times, so a slow client changes nothing.
+        left = time.time_ns()
         assert server.post("/v1/completions", {**body, "max_tokens": 4, "stream": False})["choices"]
-        assert ends(writer.spans(3))[2] == ("ok", None)
+        spans = writer.spans(3)
+        assert ends(spans) == [("cancelled", None)] * 2 + [("ok", None)]
+        noticed, answered = (spans[1]["ts"] + spans[1]["duration_ns"] - left) / 1e9, spans[2]["duration_ns"] / 1e9
+        assert noticed < 2, f"the server took {noticed:.1f} s to see that the client had left"
+        assert answered < 2, f"the next request took {answered:.1f} s behind an answer nobody reads"
 
 
 def test_a_stop_ends_every_open_request_once(tmp_path, writer):
@@ -223,7 +231,7 @@ def test_a_stop_ends_every_open_request_once(tmp_path, writer):
     with running_server(tmp_path, "--sessions", "1", "--batch", "1", "--max-context", "32768", "--prefix-kv-mb", "0",
                         "--telemetry", writer.path) as server:
         with server.open_stream("/v1/completions", body) as running:
-            assert running.readline().startswith(b"data: ")
+            first_data(running)
             with server.open_stream("/v1/completions", body):  # in the queue; both clients stay connected
                 time.sleep(0.3)
                 assert not writer.frames()
@@ -242,7 +250,9 @@ def test_an_error_in_the_stream(tmp_path, writer):
     with running_server(tmp_path, "--sessions", "2", "--batch", "2", "--max-context", "2048", "--kv-pool-mb", "2",
                         "--prefix-kv-mb", "0", "--telemetry", writer.path) as server:
         with ThreadPoolExecutor(2) as pool:
-            streams = list(pool.map(lambda body: server.stream("/v1/completions", body)[1], bodies))
+            answers = list(pool.map(lambda body: server.stream("/v1/completions", body), bodies))
+        assert [status for status, _ in answers] == [200, 200]
+        streams = [events for _, events in answers]
         failed = [events for events in streams if any("kv_pool_exhausted" in str(event["data"]) for event in events)]
         assert len(failed) == 1 and len(failed[0]) > 3, "one stream ends in an error after its first text"
         spans = writer.spans(2)

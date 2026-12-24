@@ -41,6 +41,11 @@ class Server:
         except ValueError:
             return status, text
 
+    def get(self, path):
+        status, out = self.request(path)
+        assert status == 200, f"{path} answered {status}: {out}"
+        return out
+
     def post(self, path, body, headers=None):
         status, out = self.request(path, body, headers=headers)
         assert status == 200, f"{path} answered {status}: {out}"
@@ -72,7 +77,9 @@ class Server:
         """Starts a streaming request and returns the open response, for tests that disconnect early."""
         req = urllib.request.Request(self.url + path, data=json.dumps(body).encode(),
                                      headers={"Content-Type": "application/json"})
-        return urllib.request.urlopen(req, timeout=TIMEOUT)
+        reply = urllib.request.urlopen(req, timeout=TIMEOUT)
+        assert reply.status == 200, f"{path} answered {reply.status}"
+        return reply
 
 
 def _probe(url):

@@ -11,6 +11,7 @@
 /tests/server/tiny_kv_pool.py @dreamference/engine
 /tests/server/tiny_drafter.py @dreamference/engine
 /tests/server/tiny_tokenizer.py @dreamference/engine
+/tests/server/tiny_http.py @dreamference/engine
 /tests/server/qwen38_text/ @dreamference/engine
 /.github/apps/CODEOWNERS                @dreamference/engine
 /cmake/advisor.cmake                    @dreamference/engine
@@ -167,6 +168,8 @@
 /tests/route_text.py @dreamference/engine
 /tests/telemetry/telemetry-v1.json @dreamference/engine
 /tests/server/tiny_request_span.py @dreamference/engine
+/tests/server/tiny_drafter_routes.py @dreamference/engine
+/tests/server/tiny_repetition.py @dreamference/engine
 /tests/check_ctest_classes.py @dreamference/engine
 /cmake/ctest_classes.cmake @dreamference/engine
 /tests/ctest_classes.txt @dreamference/engine
