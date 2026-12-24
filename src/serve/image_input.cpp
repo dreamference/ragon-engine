@@ -559,7 +559,7 @@ bool ImageRoom::Hold::granted() const {
 std::shared_ptr<ImageRoom::Hold> ImageRoom::enter(size_t tokens, std::function<void()> on_grant) {
   std::shared_ptr<Hold> h(new Hold(s_, tokens, std::move(on_grant)));
   std::lock_guard<std::mutex> l(s_->mu);
-  if (true) {  // no bound yet (#2027)
+  if (s_->line.empty() && tokens <= s_->free) {
     s_->free -= tokens;
     h->granted_ = true;
   } else {
@@ -580,6 +580,13 @@ void check_images(const std::vector<int>& prompt, int image_pad, const std::vect
   if (urls.size() > 64) throw ImageError("at most 64 images per request", "too_many_images");
 }
 
+// The tokens a picture of this size takes: prepare_image's grid.
+size_t image_tokens(const DecodedImage& img, const ProcessorConfig& cfg) {
+  int nh = 0, nw = 0;
+  smart_resize(img.height, img.width, cfg.factor(), cfg.min_pixels, cfg.max_pixels, nh, nw);
+  return size_t(nh / cfg.factor()) * (nw / cfg.factor());
+}
+
 // Patches and the room they take, given back after them.
 struct HeldPatches {
   std::shared_ptr<ImageRoom::Hold> hold;
@@ -592,9 +599,13 @@ void attach_images(std::vector<int>& prompt, int image_pad, const std::vector<st
                    const ProcessorConfig& cfg, std::vector<PromptImage>& images, bool pixels,
                    std::shared_ptr<ImageRoom::Hold> hold) {
   check_images(prompt, image_pad, urls);
+  size_t taken = 0;
   std::vector<int> ids;
   for (const std::string& url : urls) {
     const DecodedImage img = decode_image(image_bytes_from_url(url));
+    // The room was measured by the headers. nvJPEG may refuse a file whose header it read, and libjpeg read another size.
+    if (hold && (taken += image_tokens(img, cfg)) > hold->tokens())
+      throw ImageError("the image is not of the size its header gives", "invalid_image");
     PreparedImage prep = prepare_image(img, cfg, pixels);
     const int id = registry.id_for(prep.hash);
     ids.push_back(id);
@@ -630,11 +641,17 @@ void attach_images(std::vector<int>& prompt, int image_pad, const std::vector<st
   prompt.swap(out);
 }
 
-// As before: every picture is prepared, whatever the context and the other requests hold (#2027).
 bool admit_images(std::vector<int>& prompt, int image_pad, const std::vector<std::string>& urls, ImageRegistry& registry,
-                  const ProcessorConfig& cfg, int /*max_context*/, ImageRoom& room, std::shared_ptr<ImageRoom::Hold>& hold,
+                  const ProcessorConfig& cfg, int max_context, ImageRoom& room, std::shared_ptr<ImageRoom::Hold>& hold,
                   std::function<void()> on_grant, std::vector<PromptImage>& images) {
-  if (!hold) hold = room.enter(0, std::move(on_grant));
+  check_images(prompt, image_pad, urls);
+  size_t tokens = 0;
+  for (const std::string& url : urls) tokens += image_tokens(decode_image(image_bytes_from_url(url), false), cfg);
+  if (const size_t total = prompt.size() - urls.size() + tokens; exceeds_context(total, max_context)) {
+    prompt.resize(total, image_pad);
+    return true;
+  }
+  if (!hold) hold = room.enter(tokens, std::move(on_grant));
   if (!hold->granted()) return false;
   attach_images(prompt, image_pad, urls, registry, cfg, images, true, std::exchange(hold, nullptr));
   return true;
