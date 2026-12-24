@@ -90,16 +90,20 @@ class Receiver final : public Glm53StageModel {
   }
   const char* close(uint32_t id) override {
     const bool open = knows(id);
-    const char* error;
-    const std::lock_guard<std::mutex> lock(mu);
-    if (open && fail_at >= 0) {
-      int calls = std::exchange(fail_at, -1);
+    int calls = -1;
+    if (open) {
+      const std::lock_guard<std::mutex> lock(mu);
+      calls = std::exchange(fail_at, -1);
+    }
+    const char* error;  // `mu` is free meanwhile: a close that does not return is a failure, not a wait without end
+    if (calls >= 0) {
       const Failing f(calls);
       error = Glm53StageModel::close(id);
     } else {
       error = Glm53StageModel::close(id);
     }
     if (!open) return error;
+    const std::lock_guard<std::mutex> lock(mu);
 #ifdef RAGON_FAIL_DEVICE_CALLS
     if (g_pending || cudaPeekAtLastError() != cudaSuccess) ++pending;  // both only look
 #endif
@@ -199,6 +203,8 @@ int main(int argc, char** argv) {
     {
       ragon::link::Link dial(config(0, listen.port(), last.row_bytes()));
       Driver pair(first, &dial);
+      GenerateConfig paired = g;
+      paired.chunk_deadline = paired.decode_deadline = ragon::link::Ms(20000);
       if (!dial.wait_up(ragon::link::Ms(8000))) fail(name + ": the pair's link does not come up");
       // One answer with its conversation closed on both stages.
       const auto request = [&](int fail_at) {
@@ -206,7 +212,7 @@ int main(int argc, char** argv) {
         const int before = last.closed;
         last.fail_at = fail_at;
         lock.unlock();
-        const Answer a = pair.generate(prompt, g);
+        const Answer a = pair.generate(prompt, paired);
         lock.lock();
         if (!last.cv.wait_for(lock, std::chrono::seconds(10), [&] { return last.closed > before; }))
           fail(name + ": the receiving stage does not close");
