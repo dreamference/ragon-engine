@@ -13,6 +13,11 @@
 #include <jpeglib.h>
 #include <png.h>
 #include <webp/encode.h>
+#if !defined(_WIN32)
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 #endif
 
 #include <cmath>
@@ -182,7 +187,7 @@ std::string encode_png(const std::vector<uint8_t>& px, int w, int h, int color_t
   return out;
 }
 
-std::string encode_jpeg(const std::vector<uint8_t>& rgb, int w, int h) {
+std::string encode_jpeg(const std::vector<uint8_t>& rgb, int w, int h, bool progressive = false) {
   jpeg_compress_struct c;
   jpeg_error_mgr err;
   c.err = jpeg_std_error(&err);
@@ -196,6 +201,7 @@ std::string encode_jpeg(const std::vector<uint8_t>& rgb, int w, int h) {
   c.in_color_space = JCS_RGB;
   jpeg_set_defaults(&c);
   jpeg_set_quality(&c, 90, TRUE);
+  if (progressive) jpeg_simple_progression(&c);
   jpeg_start_compress(&c, TRUE);
   while (c.next_scanline < c.image_height) {
     JSAMPROW row = const_cast<JSAMPROW>(rgb.data() + size_t(c.next_scanline) * w * 3);
@@ -293,6 +299,186 @@ void test_decoders() {
   int worst = 0;
   for (size_t i = 0; i < big.size(); ++i) worst = std::max(worst, std::abs(int(j.rgb[i]) - int(big[i])));
   expect(j.width == 64 && j.height == 48 && worst < 40, "JPEG decodes (worst " + std::to_string(worst) + ")");
+}
+
+// ---- A picture's size as its header claims it. The files below are small and valid but for the size fields. ----
+
+uint32_t png_crc(const std::string& s, size_t from, size_t n) {
+  uint32_t crc = 0xffffffffu;
+  for (size_t i = from; i < from + n; ++i) {
+    crc ^= uint8_t(s[i]);
+    for (int k = 0; k < 8; ++k) crc = (crc >> 1) ^ (crc & 1 ? 0xedb88320u : 0u);
+  }
+  return ~crc;
+}
+void put_be(std::string& s, size_t at, uint32_t v, int bytes) {
+  for (int k = 0; k < bytes; ++k) s[at + k] = static_cast<char>(v >> (8 * (bytes - 1 - k)));
+}
+
+std::string png_claiming(uint32_t w, uint32_t h) {
+  std::string s = encode_png(std::vector<uint8_t>(16 * 16 * 3, 90), 16, 16, PNG_COLOR_TYPE_RGB, 3);
+  put_be(s, 16, w, 4);  // IHDR: signature 8, length 4, type 4, then the width and the height
+  put_be(s, 20, h, 4);
+  put_be(s, 29, png_crc(s, 12, 17), 4);
+  return s;
+}
+
+std::string jpeg_claiming(uint32_t w, uint32_t h, bool progressive) {
+  std::string s = encode_jpeg(std::vector<uint8_t>(16 * 16 * 3, 90), 16, 16, progressive);
+  size_t at = 2;  // after SOI; each segment is FF, its marker, a 2-byte length
+  while (uint8_t(s[at + 1]) != (progressive ? 0xc2 : 0xc0)) at += 2 + (uint8_t(s[at + 2]) << 8 | uint8_t(s[at + 3]));
+  put_be(s, at + 5, h, 2);
+  put_be(s, at + 7, w, 2);
+  return s;
+}
+
+std::string webp_claiming(uint32_t w, uint32_t h, bool lossless) {
+  const std::vector<uint8_t> px(16 * 16 * 3, 90);
+  uint8_t* out = nullptr;
+  const size_t n = lossless ? WebPEncodeLosslessRGB(px.data(), 16, 16, 48, &out) : WebPEncodeRGB(px.data(), 16, 16, 48, 80, &out);
+  std::string s(reinterpret_cast<char*>(out), n);
+  WebPFree(out);
+  if (lossless) {  // VP8L: the byte 0x2f at 20, then 14 bits of width - 1 and 14 of height - 1, low bits first
+    const uint32_t v = (uint32_t(uint8_t(s[24])) >> 4 << 28) | (h - 1) << 14 | (w - 1);
+    for (int k = 0; k < 4; ++k) s[21 + k] = static_cast<char>(v >> (8 * k));
+  } else {  // VP8: a 3-byte frame tag at 20 and a 3-byte start code, then both sides in 2 bytes, low byte first
+    for (int k = 0; k < 2; ++k) s[26 + k] = static_cast<char>(w >> (8 * k)), s[28 + k] = static_cast<char>(h >> (8 * k));
+  }
+  return s;
+}
+
+struct Answer {
+  std::string code, text;  // of the ImageError; both empty when the image was taken, code "other" for another exception
+  long rise_mb = 0;        // how far the process's peak memory rose
+};
+
+// One image through the server's path (attach_images), in a process of its own that may take 256 MB more than it has.
+Answer send_image(const std::string& bytes, bool pixels = true) {
+  auto attempt = [&] {
+    Answer a;
+    try {
+      std::vector<int> prompt = {7};
+      std::vector<ragon::PromptImage> images;
+      ImageRegistry reg;
+      attach_images(prompt, 7, {"data:image/png;base64," + b64(bytes)}, reg, ProcessorConfig{}, images, pixels);
+    } catch (const ImageError& e) {
+      a.code = e.code;
+      a.text = e.what();
+    } catch (const std::exception& e) {
+      a.code = "other";
+      a.text = e.what();
+    }
+    return a;
+  };
+#if defined(_WIN32)
+  return attempt();
+#else
+  int fd[2];
+  if (pipe(fd) != 0) return {"other", "pipe", 0};
+  const pid_t pid = fork();
+  if (pid == 0) {
+    long pages = 0;
+    if (FILE* f = std::fopen("/proc/self/statm", "r")) {
+      if (std::fscanf(f, "%ld", &pages) != 1) pages = 0;
+      std::fclose(f);
+    }
+    if (pages > 0) {
+      const rlim_t most = rlim_t(pages) * sysconf(_SC_PAGESIZE) + (rlim_t(256) << 20);
+      const rlimit lim{most, most};
+      setrlimit(RLIMIT_AS, &lim);
+    }
+    rusage before{}, after{};
+    getrusage(RUSAGE_SELF, &before);
+    const Answer a = attempt();
+    getrusage(RUSAGE_SELF, &after);
+    const std::string line = std::to_string((after.ru_maxrss - before.ru_maxrss) / 1024) + "\n" + a.code + "\n" + a.text;
+    _exit(write(fd[1], line.data(), line.size()) == ssize_t(line.size()) ? 0 : 1);
+  }
+  close(fd[1]);
+  std::string line;
+  char buf[512];
+  for (ssize_t n; (n = read(fd[0], buf, sizeof buf)) > 0;) line.append(buf, n);
+  close(fd[0]);
+  int status = 0;
+  waitpid(pid, &status, 0);
+  const size_t one = line.find('\n'), two = one == std::string::npos ? one : line.find('\n', one + 1);
+  if (status != 0 || two == std::string::npos) return {"other", "the process ended with status " + std::to_string(status), 0};
+  return {line.substr(one + 1, two - one - 1), line.substr(two + 1), std::stol(line.substr(0, one))};
+#endif
+}
+
+void test_claimed_sizes() {
+  struct Case {
+    const char* what;
+    std::string bytes;
+  };
+  const Case refused[] = {
+      {"PNG 16384 x 16384", png_claiming(16384, 16384)},
+      {"PNG 65536 x 65536", png_claiming(65536, 65536)},
+      {"PNG 2147483647 x 2147483647", png_claiming(0x7fffffff, 0x7fffffff)},
+      {"PNG one row of 100,000,000", png_claiming(100000000, 1)},
+      {"PNG one row over the limit", png_claiming(12000, 10001)},
+      {"JPEG 16384 x 16383", jpeg_claiming(16384, 16383, false)},
+      {"JPEG 65500 x 65500", jpeg_claiming(65500, 65500, false)},
+      {"progressive JPEG 16384 x 16383", jpeg_claiming(16384, 16383, true)},
+      {"progressive JPEG 65500 x 65500", jpeg_claiming(65500, 65500, true)},
+      {"WebP 16383 x 16383", webp_claiming(16383, 16383, false)},
+      {"lossless WebP 16383 x 16383", webp_claiming(16383, 16383, true)},
+  };
+  for (JpegDecoder d : {JpegDecoder::Gpu, JpegDecoder::Cpu}) {  // Gpu: nvJPEG where there is one
+    set_jpeg_decoder(d);
+    for (const Case& c : refused)
+      for (bool pixels : {true, false}) {
+        const Answer a = send_image(c.bytes, pixels);
+        expect(a.code == "invalid_image" && a.text.find("at most 120 megapixels") != std::string::npos && a.rise_mb < 32,
+               std::string(c.what) + " in " + std::to_string(c.bytes.size()) + " bytes" +
+                   (pixels ? "" : ", only counted") + ": refused by its size, taking no memory (got " + a.code + ": " +
+                   a.text + "; " + std::to_string(a.rise_mb) + " MB)");
+      }
+  }
+  // 12000 x 10000 is the limit itself: read, and refused for its missing rows, not for its size.
+  std::string text;
+  try {
+    decode_image(png_claiming(12000, 10000));
+  } catch (const ImageError& e) {
+    text = e.what();
+  }
+  expect(text == "the PNG image could not be decoded", "120 megapixels are within the limit (got " + text + ")");
+  // A phone's 48-megapixel photo.
+  const DecodedImage photo = decode_image(encode_jpeg(std::vector<uint8_t>(size_t(8064) * 6048 * 3, 90), 8064, 6048));
+  const PreparedImage prep = prepare_image(photo);
+  expect(photo.width == 8064 && photo.height == 6048 && prep.tokens() > 16000 && prep.tokens() <= 16384,
+         "a 48-megapixel photo is read and scaled to the model's largest image");
+}
+
+// Compressed text in a PNG opens to 8 MB a chunk (libpng's own limit), a thousand chunks a file; nothing here reads it.
+void test_png_text() {
+  const std::vector<uint8_t> px(16 * 16 * 3, 90);
+  std::string text(7900000, 'a'), out;
+  png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
+  png_infop info = png_create_info_struct(png);
+  png_set_write_fn(png, &out, png_write_mem, png_flush_mem);
+  png_set_IHDR(png, info, 16, 16, 8, PNG_COLOR_TYPE_RGB, PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
+  png_text t{};
+  char key[] = "k";
+  t.compression = PNG_TEXT_COMPRESSION_zTXt;
+  t.key = key;
+  t.text = text.data();
+  t.text_length = text.size();
+  png_set_text(png, info, &t, 1);
+  png_write_info(png, info);
+  for (int y = 0; y < 16; ++y) png_write_row(png, const_cast<png_bytep>(px.data() + y * 48));
+  png_write_end(png, nullptr);
+  png_destroy_write_struct(&png, &info);
+  const size_t at = out.find("zTXt") - 4;
+  const size_t len = 12 + (size_t(uint8_t(out[at + 1])) << 16 | uint8_t(out[at + 2]) << 8 | uint8_t(out[at + 3]));
+  const std::string chunk = out.substr(at, len);
+  std::string many;
+  for (int i = 0; i < 25; ++i) many += chunk;
+  out.insert(at, many);
+  const Answer a = send_image(out);
+  expect(a.code.empty() && a.rise_mb < 32, "a PNG with 26 compressed texts of 7.9 MB is read without opening them (got " +
+                                               a.code + ": " + a.text + "; " + std::to_string(a.rise_mb) + " MB)");
 }
 
 // An independent antialiased bicubic in double (PIL's algorithm, which PyTorch's _aa kernels follow).
@@ -515,6 +701,8 @@ void test_rope_rows() {
 int main() {
   for (const char* backend : {"HIP", "Metal"}) test_backend_without_vision(backend);
 #ifndef RAGON_API_HOST_ONLY
+  test_claimed_sizes();
+  test_png_text();
   set_jpeg_decoder(JpegDecoder::Cpu);
   test_smart_resize();
   test_urls_and_formats();
