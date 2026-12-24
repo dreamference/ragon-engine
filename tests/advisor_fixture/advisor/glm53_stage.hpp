@@ -4,6 +4,7 @@
 #include "core/glm53_config.hpp"
 #include "core/safetensors.hpp"
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -69,10 +70,13 @@ class Glm53StageModel final : public StageModel {
   void apply(uint32_t s, uint32_t n) {
     for (auto& v : rows_) for (int l=first_; l<=last_; ++l) v = (v*(l+2) + l+1) % 257;
     pos_.at(s) += n;
-    // The second conversation stops at its eighth position, for good: its answer runs until this process is killed.
+    // The second conversation stops at its eighth position, for good: its answer runs until this process is killed, at
+    // the latest by itself after 60 s (the test needs less than 15).
     if (const char* held = std::getenv("FIXTURE_HOLD_SECOND"); held && opens_ == 2 && pos_.at(s) >= 8) {
       std::ofstream(held) << "held\n";
-      for (;;) std::this_thread::sleep_for(std::chrono::hours(1));
+      std::this_thread::sleep_for(std::chrono::seconds(60));
+      std::fputs("fixture: held for 60 s and not killed\n", stderr);
+      std::_Exit(1);
     }
   }
   int first_, last_, chunk_, context_;
