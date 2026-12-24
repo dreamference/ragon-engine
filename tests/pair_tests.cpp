@@ -78,9 +78,11 @@ static void note_fault() { g_any_at[g_any_fired.fetch_add(1) % 4096] = std::this
 // thread's role (which end's I/O thread, stage 1's server, another). While g_sites_on is set, an allocation of an
 // unspared thread (or of g_sites_thread alone) whose place never failed fails there and then: whatever the timing, no
 // place is met and left out. As a trial's first failure each of a place's first kRuns runs counts as one of its own. The
-// table is fixed: recording allocates nothing. `met` and `ever` outlive a sweep: together the fault and the reconnect
-// sweep fail every place that either of them met, also behind a failure that ends the connection (unfailed()).
-constexpr int kSites = 4096, kFaults = 64;  // kFaults: at most, in one trial
+// table is fixed: recording allocates nothing, and a trial's failures have no limit below the table's own: the first
+// trial of the reconnect sweep fails more than 64 places, and one that it met but spared might never be met again.
+// `met` and `ever` outlive a sweep: together the fault and the reconnect sweep fail every place that either of them met,
+// also behind a failure that ends the connection (unfailed()).
+constexpr int kSites = 4096;
 constexpr unsigned kRuns = 8, kBehind = 1u << kRuns;
 enum Role { kIo0 = 1, kIo1, kServer, kOther };
 struct AllocSite {
@@ -98,7 +100,7 @@ struct SiteRun {
   void set(int s, unsigned r) { run = r; site = s; }
 };
 static AllocSite g_sites[kSites];
-static SiteRun g_failed[kFaults], g_again;  // g_again: fails in this trial although it did before
+static SiteRun g_failed[kSites], g_again;  // g_again: fails in this trial although it did before
 static std::atomic<int> g_faults{0};        // failed in this trial
 static std::atomic<bool> g_sites_on{false}, g_lasting{false};
 static std::atomic<int> g_behind_role{0};  // not 0: only this role's allocations count behind a failure, of its own
@@ -175,10 +177,14 @@ static bool site_fails() {
   do {
     if (faults > 0 && s.ever && (g_lasting || (g_behind_role && (role != g_behind_role || g_failed[0].site < 0 ||
                                                                  g_sites[g_failed[0].site].role != role)))) return false;
-    s.counts = true;
     const bool again = faults == 0 && g_again.site == at && g_again.run == run;
-    if (faults >= kFaults || !(again || (faults == 0 ? bit && !(s.done & bit) : !s.done))) return false;
+    if (faults >= kSites || !(again || (faults == 0 ? bit && !(s.done & bit) : !s.done))) {
+      s.counts = true;
+      return false;
+    }
+    // Another thread that failed first in between puts this place behind that failure: it counts only by the new look.
   } while (!g_faults.compare_exchange_weak(faults, faults + 1));
+  s.counts = true;
   g_failed[faults].set(at, run);
   s.done |= faults == 0 ? bit : kBehind;
   s.ever = true;
@@ -474,6 +480,22 @@ class Standin final : public StageModel {
 uint32_t g_fragment = 0;  // a test's smaller fragment (both stages), 0: the link's default
 uint64_t g_window = 0;    // a test's smaller session window (both stages), 0: the link's default
 Ms g_ping{100};           // the links' PING interval
+Ms g_silence{600};        // the silence after which an end gives its connection up
+
+// While a FaultsOnly lives, only a failure (or the test itself) ends a connection, never a thread that got no processor
+// for 0.6 s: a sweep reads a lost connection as the work of its fault. An end that is lost closes its socket, and the
+// other one sees that at once. A PING, its PONG and its time fall into every trial.
+struct FaultsOnly {
+  Ms ping = g_ping, silence = g_silence;
+  explicit FaultsOnly(Ms every) {
+    g_ping = every;
+    g_silence = std::chrono::hours(1);
+  }
+  ~FaultsOnly() {
+    g_ping = ping;
+    g_silence = silence;
+  }
+};
 
 LinkConfig config(uint32_t stage, bool listen, const OwnKey& own, const OwnKey& peer, uint16_t port) {
   LinkConfig c;
@@ -490,7 +512,7 @@ LinkConfig config(uint32_t stage, bool listen, const OwnKey& own, const OwnKey& 
   c.me.stage = stage;
   c.me.stages = 2;
   c.ping_every = g_ping;
-  c.dead_after = Ms(600);
+  c.dead_after = g_silence;
   c.reconnect_min = Ms(20);
   c.reconnect_max = Ms(200);
   return c;
@@ -2233,6 +2255,7 @@ struct RawStage0 {
   }
   Code send(Kind kind, uint32_t session, uint64_t step, uint32_t flags, std::vector<uint8_t> payload = {},
             uint32_t rows = 0) {
+    if (!session) return Code::kPeerLost;  // the link refused the OPEN: there is no conversation to send for
     Header h;
     h.kind = kind;
     h.session = session;
@@ -4065,6 +4088,7 @@ struct Sibling {
     return id && step(r);
   }
   bool step(RawStage0& r) {
+    if (!id) return false;  // its OPEN was refused
     Header h;
     h.kind = Kind::Rows;
     h.session = id;
@@ -4081,20 +4105,33 @@ struct Sibling {
   }
 };
 
+// Why each end's last connection ended, in its own words (an end that was told to stop first ends, then says so).
+std::string ends_say(RawStage0& r) {
+  soon([&] { return r.l0->stats().epoch == r.l0->epoch(); });
+  return "stage 0: " + r.l0->stats().last_failure + "; stage 1: " + r.s1->link->stats().last_failure;
+}
+
 // Every place of stage 1 is free but `held`: that many more conversations open, one past them is refused, all close.
-bool refills(RawStage0& r, int held) {
+// Returns what went wrong. An OPEN that the link itself refuses has no conversation: nothing is sent for it.
+std::string refills(RawStage0& r, int held) {
   std::vector<uint32_t> ids;
   const int cap = int(StageServer::kMaxSessions);
-  for (int i = held; i < cap; ++i) ids.push_back(open_next(r));
-  bool ok = holds(r, cap);
-  const uint32_t extra = open_next(r);
+  for (int i = held; i <= cap; ++i) {  // the last one is past the places
+    if (i == cap && !holds(r, cap)) return "a place was lost: " + std::to_string(r.s1->model.open_count()) + " open";
+    ids.push_back(open_next(r));
+    if (!ids.back()) return "the link refused an OPEN, its connection had ended (" + ends_say(r) + ")";
+  }
+  const uint32_t extra = ids.back();
+  ids.pop_back();
   Message m;
-  ok = ok && r.answer(extra, Ms(2000), &m) && Code(error_code(m)) == Code::kOom;
+  if (!r.answer(extra, Ms(2000), &m) || Code(error_code(m)) != Code::kOom) return "no refusal past the last place";
+  bool quiet = true;
   for (uint32_t id : ids) {
-    ok = ok && r.inbox[id].empty();
+    quiet &= r.inbox[id].empty();
     r.send(Kind::Close, id, 0, 0);
   }
-  return ok && holds(r, held);
+  if (!quiet) return "an answer nobody asked for";
+  return holds(r, held) ? "" : "a closed conversation kept its place";
 }
 
 // The pair serves again by itself: a new conversation answers on a connection other than `not_epoch`.
@@ -4228,6 +4265,100 @@ bool released_once(RawStage0& r) {
   return s.connections == s.releases + 1;
 }
 
+// One allocation behind a chain of calls that `path` names bit by bit, one place a path: whether it failed. The two
+// functions are called through a volatile table and end differently, so no compiler inlines, merges or skips a call.
+int left_call(unsigned path, int calls);
+int right_call(unsigned path, int calls);
+int (*volatile g_step[2])(unsigned, int) = {left_call, right_call};
+int fails_behind(unsigned path, int calls) {
+  if (calls > 0) return g_step[path & 1](path >> 1, calls - 1);
+  try {
+    ::operator delete(::operator new(1));
+    return 0;
+  } catch (const std::bad_alloc&) {
+    return 1;
+  }
+}
+int left_call(unsigned path, int calls) { return fails_behind(path, calls) ? 1 : 0; }
+int right_call(unsigned path, int calls) { return fails_behind(path, calls) ? 2 : 0; }
+
+// The sweep's own rule: no place is met and left out, however many one trial meets, and whichever thread fails first.
+void test_sweep_places() {
+  Spared spared;
+  forget_sites();
+  constexpr unsigned kPlaces = 200, kRounds = 256, kThreads = 4;
+  bool first = true;  // only the first trial meets the places
+  Swept w = sweep(false, [&]() -> std::string {
+    arm();
+    if (std::exchange(first, false)) {
+      std::thread([&] { for (unsigned i = 0; i < kPlaces; ++i) fails_behind(i, 8); }).join();
+    }
+    Spared::calm();
+    return "";
+  });
+  expect(w.sites == int(kPlaces) && w.bad.empty(), "sweep places: one trial met " + std::to_string(w.sites) +
+                                                       " new places and failed each" + because(w.bad));
+  // Four threads allocate at the same moment, each round at places of its own that failed before; then with the first
+  // failure's thread out of memory, where one of the four fails and what the others met behind it does not count.
+  forget_sites();
+  for (const bool lasting : {false, true}) {
+    unsigned round = 0;
+    w = sweep(lasting, [&]() -> std::string {
+      std::atomic<unsigned> ready{0};
+      arm();
+      if (round < kRounds) {
+        std::vector<std::thread> threads;
+        for (unsigned t = 0; t < kThreads; ++t) {
+          threads.emplace_back([&, path = round * kThreads + t] {
+            for (++ready; ready < kThreads;) {}
+            fails_behind(path, 10);
+          });
+        }
+        for (std::thread& t : threads) t.join();
+        ++round;
+      }
+      Spared::calm();
+      return "";
+    });
+    expect(w.sites >= int(kRounds) && w.bad.empty(),
+           std::string("sweep places: threads that allocate at once, ") +
+               (lasting ? "out of memory from there on: " : "one fault: ") +
+               std::to_string(w.sites) + " places count and each failed" + because(w.bad));
+  }
+  forget_sites();
+}
+
+std::atomic<int> g_stall_ms{0};
+bool stalled_reads(const uint8_t* bytes, Header* h) {
+  if (const int ms = g_stall_ms.exchange(0)) std::this_thread::sleep_for(Ms(ms));
+  return decode(bytes, h);
+}
+
+// What a sweep reads from its pair is true: a link thread that got no processor for a while ends no connection there,
+// and where a connection has ended, that is what the check says.
+void test_sweep_pair() {
+  Spared spared;
+  {
+    const FaultsOnly faults(Ms(5));
+    RawStage0 r(0, {}, {}, stalled_reads);
+    const bool up = both_up(r);
+    const uint32_t e = r.l0->epoch();
+    g_stall_ms = 900;
+    const bool stalled = soon([] { return g_stall_ms == 0; });
+    std::this_thread::sleep_for(Ms(1000));
+    const std::string lost = refills(r, 0);
+    expect(up && stalled && r.l0->epoch() == e && lost.empty(),
+           "sweep pair: a stalled thread ends no connection" + because(lost));
+  }
+  RawStage0 r(0);
+  const bool up = both_up(r);
+  r.s1->link->stop();  // for good: no new connection comes up before the look
+  const bool down = soon([&] { return r.l0->epoch() == 0; });
+  const std::string lost = refills(r, 0);
+  expect(up && down && lost.find("the link refused an OPEN") == 0 && lost.find("(stage 0: ;") == std::string::npos,
+         "sweep pair: an ended connection is named" + because(lost));
+}
+
 // Every allocation on any link or server thread while one request crosses beside a sibling: a drafted OPEN, an OPEN with
 // reuse of a prompt stage 1 does not hold (it stores a point and evicts another), and one that resumes at a stored point.
 // Then the same with the thread out of memory from there on, so that the ERROR cannot be made either. Behind a failure
@@ -4236,7 +4367,7 @@ bool released_once(RawStage0& r) {
 void test_fault_sweep() {
   Spared spared;
   forget_sites();
-  g_ping = Ms(5);  // a PING, its PONG and its time fall into every trial
+  const FaultsOnly faults(Ms(5));
   struct Mode {
     const char* name;
     size_t budget;
@@ -4295,7 +4426,7 @@ void test_fault_sweep() {
                     stage_reads, driver_reads);
         g_server = r.s1->thread.get_id();
         std::string bad;
-        const auto check = [&](bool ok, const char* what) {
+        const auto check = [&](bool ok, const std::string& what) {
           if (!ok && bad.empty()) bad = what;
         };
         Message m;
@@ -4309,7 +4440,8 @@ void test_fault_sweep() {
           check(holds(r, 0), "a session stayed before the fault");
         }
         Sibling s;
-        check(s.open(r), "the sibling did not start");
+        const bool started = s.open(r);
+        check(started, "the sibling did not start (" + ends_say(r) + ")");
         const uint32_t e = r.l0->epoch();
         const uint64_t releases = r.s1->link->stats().releases;
         const uint64_t ran = r.s1->model.rows_run() - s.at;
@@ -4337,16 +4469,18 @@ void test_fault_sweep() {
           check(s.step(r) && r.inbox[id].empty(), "the sibling stopped, or a second answer came");
           check(r.s1->model.rows_run() - s.at - ran <= prompt.size(), "rows ran after the request had failed");
           check(r.l0->epoch() == e && r.s1->link->stats().releases == releases, "the connection did not stay");
-          check(refills(r, 1), "a place was lost");
+          const std::string lost = refills(r, 1);
+          check(lost.empty(), lost);
           r.send(Kind::Close, s.id, 0, 0);
           check(holds(r, 0), "the sibling did not close");
         } else {
           ++ended;
-          check(fired, "the connection ended without a fault");
+          check(fired, "the connection ended without a fault (" + ends_say(r) + ")");
           check(both_up(r, e), "the pair did not reconnect by itself");
           check(r.s1->link->stats().releases > releases && released_once(r) && holds(r, 0),
                 "the ended connection's sessions were not released once");
-          check(refills(r, 0), "a place was lost with the connection");
+          const std::string lost = refills(r, 0);
+          check(lost.empty(), "with the connection: " + lost);
         }
         if (r.s1->reuse) {  // read while stage 1 has nothing to do
           check(r.s1->reuse->region_in_use() == r.s1->reuse->bytes(), "the store lost a part of its memory");
@@ -4367,14 +4501,13 @@ void test_fault_sweep() {
   int met = 0;
   const std::string never = unfailed(&met);
   expect(met > 0 && never.empty(), "fault sweep: each of the " + std::to_string(met) + " places met failed" + because(never));
-  g_ping = Ms(100);
 }
 
 // Every allocation on any link thread while a lost connection is replaced (dialing, both handshakes, the handoff,
 // adoption, the first PINGs): the pair comes back with nothing from outside, whatever thread it hit.
 void test_reconnect_sweep() {
   Spared spared;
-  g_ping = Ms(5);
+  const FaultsOnly faults(Ms(5));
   const Swept w = sweep(false, [&]() -> std::string {
     RawStage0 r(0, {}, {}, stage_reads, driver_reads);
     g_server = r.s1->thread.get_id();
@@ -4394,7 +4527,7 @@ void test_reconnect_sweep() {
     if (!up) return "no new connection within 3 s of the last failed allocation";
     if (!serves(r, e)) return "the new connection did not serve";
     if (!holds(r, 0) || r.s1->link->stats().releases == releases || !released_once(r)) return "the old session stayed";
-    return refills(r, 0) ? "" : "a place was lost";
+    return refills(r, 0);
   });
   expect(w.bad.empty(), "reconnect sweep: " + counted(w) + "each time the pair came back" + because(w.bad));
   expect(w.others == 2 && w.on[kIo0] && w.on[kIo1],
@@ -4405,7 +4538,6 @@ void test_reconnect_sweep() {
   const std::string never = unfailed(&met);
   expect(met >= w.sites && never.empty(), "reconnect sweep: each of the " + std::to_string(met) +
                                               " places this and the fault sweep met failed" + because(never));
-  g_ping = Ms(100);
 }
 
 // Stage 1 is inside a model run when its connection is lost, and the dialer comes back twelve times before the run ends:
@@ -4457,7 +4589,8 @@ void test_sustained_oom() {
   expect(both_up(*r) && r->s1->link->stats().releases == start.releases + 1,
          "sustained oom: memory is back and so is the pair");
   Sibling t;
-  expect(refills(*r, 0) && t.open(*r) && t.step(*r), "sustained oom: every place serves again");
+  const std::string lost = refills(*r, 0);
+  expect(lost.empty() && t.open(*r) && t.step(*r), "sustained oom: every place serves again" + because(lost));
   // The end of both links, of a live session and of both stages' filled stores needs no memory either, on whatever
   // thread they end: this one is not spared now.
   auto store = std::make_unique<PrefixReuse>(r->st0, kStore, kReuseStride);
@@ -4487,6 +4620,7 @@ void test_sustained_oom() {
 // others) or holds the prompt. Whatever the fault left of the store, it then serves the prompt again and ends without
 // memory.
 void test_driver_sweep() {
+  const FaultsOnly faults(g_ping);
   forget_sites();
   const auto p = prompt_of(10, 92);
   const auto want = standin::reference(kModel, p, 6);
@@ -4517,7 +4651,7 @@ void test_driver_sweep() {
       int alone = 0, ended = 0, closes = 0, partial = 0;
       const Swept w = sweep(lasting, [&]() -> std::string {
         std::string bad;
-        const auto check = [&](bool ok, const char* what) {
+        const auto check = [&](bool ok, const std::string& what) {
           if (!ok && bad.empty()) bad = what;
         };
         Sibling s;
@@ -4530,7 +4664,10 @@ void test_driver_sweep() {
           const auto other = i < 2 ? prompt_of(10, 93 + i) : spliced(p, 4, 10, 95);
           check(d->generate(other, g).end == Answer::End::kMaxNew, "no answer before the fault");
         }
-        if (r) check(s.open(*r), "the sibling did not start");
+        if (r) {
+          const bool started = s.open(*r);
+          check(started, "the sibling did not start (" + ends_say(*r) + ")");
+        }
         const uint32_t e = r ? r->l0->epoch() : 0;
         const uint64_t releases = r ? r->s1->link->stats().releases : 0;
         Answer a;
@@ -4560,14 +4697,16 @@ void test_driver_sweep() {
         } else if (s.step(*r)) {
           alone += fired;
           check(holds(*r, 1), "stage 1 kept the session");
-          check(refills(*r, 1), "a place was lost");
+          const std::string lost = refills(*r, 1);
+          check(lost.empty(), lost);
           r->send(Kind::Close, s.id, 0, 0);
           check(holds(*r, 0), "the sibling did not close");
         } else {
           ++ended;
           check(fired && both_up(*r, e), "the pair did not reconnect by itself");
           check(r->s1->link->stats().releases == releases + 1 && holds(*r, 0), "the connection's sessions were not released once");
-          check(refills(*r, 0), "a place was lost with the connection");
+          const std::string lost = refills(*r, 0);
+          check(lost.empty(), "with the connection: " + lost);
         }
         if (store) {
           check(store->region_in_use() == store->bytes(), "the store lost a part of its memory");
@@ -4971,6 +5110,7 @@ int main(int argc, char** argv) {
                {"admit-startup", test_admit_startup},
                {"rows-reply-oom", test_rows_reply_oom}, {"admit-oom-sweep", test_admit_oom_sweep},
 
+               {"sweep-places", test_sweep_places}, {"sweep-pair", test_sweep_pair},
                {"fault-sweep", test_fault_sweep}, {"reconnect-sweep", test_reconnect_sweep},
                {"sustained-oom", test_sustained_oom}, {"driver-sweep", test_driver_sweep}, {"arena-oom", test_arena_oom},
                {"driver-early-oom", test_driver_early_oom}, {"model-error-oom", test_model_error_oom}, {"reuse-teardown", test_reuse_teardown},
