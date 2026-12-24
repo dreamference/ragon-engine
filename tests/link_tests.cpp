@@ -6,6 +6,8 @@
 // OPENs written and delivered in the order of their numbers; what a bad frame costs the connection;
 // back-pressure per conversation; a decode row overtaking a prefill chunk on a slow link; the link check's verdict.
 #include <arpa/inet.h>
+#include <dlfcn.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -61,6 +63,18 @@ void* operator new(std::size_t n) {
 }
 void operator delete(void* p) noexcept { std::free(p); }
 void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+
+// A name with two addresses on every machine: while g_first and g_second are set, "two-addresses" is the one, then the
+// other, whatever /etc/hosts holds. Each is looked up by the system's own getaddrinfo.
+static const char *g_first = nullptr, *g_second = nullptr;
+extern "C" int getaddrinfo(const char* host, const char* port, const addrinfo* hints, addrinfo** res) {
+  static const auto real = reinterpret_cast<decltype(&getaddrinfo)>(dlsym(RTLD_NEXT, "getaddrinfo"));
+  if (!host || std::strcmp(host, "two-addresses") != 0 || !g_first) return real(host, port, hints, res);
+  if (int rc = real(g_first, port, hints, res)) return rc;
+  addrinfo* last = *res;
+  while (last->ai_next) last = last->ai_next;
+  return real(g_second, port, hints, &last->ai_next);
+}
 
 namespace {
 
@@ -637,6 +651,46 @@ void test_faults() {
                x.kill();
                x.stall(false);
              });
+}
+
+// A stage told to listen on a name with two addresses: the port in use on the first is refused by name, because a
+// driver that dials the name reaches whoever holds it. An address this machine does not have is passed over.
+void test_listen_in_use() {
+  Model m;
+  m.row_bytes = 4096;
+  OwnKey k0 = random_key(), k1 = random_key();
+  auto listens = [&](const char* host, uint16_t port, std::string* why) -> std::unique_ptr<Link> {
+    LinkConfig c = config(m, 1, true, k1, {k0.pub}, port);
+    c.host = host;
+    try {
+      return std::make_unique<Link>(c);
+    } catch (const std::exception& e) {
+      *why = e.what();
+      return nullptr;
+    }
+  };
+  std::string why;
+  const std::string in_use = std::strerror(EADDRINUSE);
+  g_first = "127.0.0.1", g_second = "127.0.0.2";
+  for (const char* host : {"two-addresses", "localhost"}) {  // localhost: one address or two, as the machine has it
+    auto one = listens(host, 0, &why);
+    expect(one != nullptr, std::string("listen: the first stage on ") + host + ": " + why);
+    if (!one) continue;
+    why.clear();
+    auto two = listens(host, one->port(), &why);
+    expect(!two, std::string("listen: a second stage on ") + host + " does not take another address");
+    expect(why.find("port " + std::to_string(one->port())) != std::string::npos && why.find(in_use) != std::string::npos,
+           std::string("listen: the second stage on ") + host + " says that the port is in use: " + why);
+  }
+  g_first = "192.0.2.1", g_second = "127.0.0.1";  // 192.0.2.0/24 belongs to no machine (RFC 5737)
+  why.clear();
+  auto l1 = listens("two-addresses", 0, &why);
+  expect(l1 != nullptr, "listen: an address the machine does not have is passed over: " + why);
+  if (l1) {
+    Link l0(config(m, 0, false, k0, {k1.pub}, l1->port()));
+    expect(l0.wait_up(Ms(5000)), "listen: the stage is reached on the address it took");
+  }
+  g_first = g_second = nullptr;
 }
 
 void test_not_connected() {
@@ -1654,6 +1708,7 @@ int main(int argc, char** argv) {
       {"three_stages", test_three_stages},
       {"standin_positions", test_standin_positions},
       {"rows_end_epoch", test_rows_end_epoch},
+      {"listen_in_use", test_listen_in_use},
       {"not_connected", test_not_connected},
       {"faults", test_faults},
       {"ping_pong", test_ping_pong},
