@@ -391,6 +391,13 @@ uint64_t share_scope_of(const std::string& value);
 // U+FFFD instead of making the dump throw: a dump error must never end a stream.
 inline std::string dump_json(const json& j) { return j.dump(-1, ' ', false, json::error_handler_t::replace); }
 
+// GET /ragon/v1/version, open to anyone: which Ragon release this node runs. Ragon's desktop asks it to tell its user
+// about an update. The process that starts the server names the release in RAGON_RELEASE. The answer is
+// {"version": null} without it, never the engine build's own version, which counts separately.
+inline constexpr const char* kVersionPath = "/ragon/v1/version";
+inline constexpr const char* kReleaseVariable = "RAGON_RELEASE";
+json version_answer(const char* release);  // nullptr or "": not known
+
 // A prompt that leaves no room for a single output token, in the shape each client recognises as a
 // context overflow (reports/api-compat-checklist.md §5): code context_length_exceeded, and a message
 // starting "This model's maximum context length is", which LiteLLM (OpenHands) and Cline match. Chat

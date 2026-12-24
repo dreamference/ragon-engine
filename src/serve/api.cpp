@@ -187,6 +187,10 @@ std::string context_overflow_message(size_t prompt_tokens, int max_context) {
          std::to_string(prompt_tokens) + " input tokens. Please reduce the length of the messages.";
 }
 
+json version_answer(const char* release) {
+  return json{{"version", release && *release ? json(release) : json(nullptr)}};
+}
+
 json context_overflow_error(size_t prompt_tokens, int max_context) {
   return json{{"error",
                {{"message", context_overflow_message(prompt_tokens, max_context)},
