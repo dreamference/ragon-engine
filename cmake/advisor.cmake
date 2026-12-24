@@ -65,6 +65,7 @@ add_executable(ragon-pair-tests tests/pair_tests.cpp)
 target_include_directories(ragon-pair-tests BEFORE PRIVATE tests/device_fixture)  # a host stand-in for the runtime's errors
 target_link_libraries(ragon-pair-tests PRIVATE ragon_pair)
 add_test(NAME advisor_pair COMMAND ragon-pair-tests)
+set_tests_properties(advisor_pair PROPERTIES TIMEOUT 600)  # 90 s with ten side by side, 190 s with forty on 16 cores
 add_executable(ragon-advisor-admission-tests tests/advisor_admission_tests.cpp)
 target_link_libraries(ragon-advisor-admission-tests PRIVATE ragon_pair)
 add_test(NAME advisor_admission COMMAND ragon-advisor-admission-tests)

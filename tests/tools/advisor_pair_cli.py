@@ -9,10 +9,13 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from functools import partial
 from pathlib import Path
+from unittest import mock
 
 BINARY, KEYGEN, WINDOWS_BINARY = sys.argv[1:4]
 del sys.argv[1:4]
@@ -37,10 +40,65 @@ def obey_file_modes(root):
         pass  # This root has no such rights either; the test's own checks tell.
 
 
+class Door:
+    """A port the test owns, for a stage that others must name before it listens.
+
+    Nobody else can bind it. Until it leads to a stage, a connection to it is refused or closed at once.
+    """
+
+    def __init__(self):
+        self.own = socket.socket()
+        self.own.bind(("127.0.0.1", 0))  # one address and not "localhost", which may be two; not shared
+        self.port = None
+        self.open = False
+
+    @property
+    def address(self):
+        """The stage's own address once it listens, this door's before."""
+        return f"127.0.0.1:{self.port or self.own.getsockname()[1]}"
+
+    def lead_to(self, port):
+        self.port = port
+        if port and not self.open:
+            self.open = True
+            self.own.listen()
+            threading.Thread(target=self._accept, daemon=True).start()
+
+    def close(self):
+        with suppress(OSError):
+            self.own.shutdown(socket.SHUT_RDWR)
+        self.own.close()
+
+    def _accept(self):
+        with suppress(OSError):  # closed
+            while True:
+                near = self.own.accept()[0]
+                try:
+                    far = socket.create_connection(("127.0.0.1", self.port or 0))
+                except OSError:
+                    near.close()
+                    continue
+                for a, b in ((near, far), (far, near)):
+                    a.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    threading.Thread(target=self._pass, args=(a, b), daemon=True).start()
+
+    @staticmethod
+    def _pass(a, b):
+        with suppress(OSError):
+            while data := a.recv(1 << 16):
+                b.sendall(data)
+        for sock in (a, b):  # one end is gone: so is the other
+            with suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+        a.close()
+
+
 class StageCli(unittest.TestCase):
     def setUp(self):
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
+        self.stages = []  # every process started and not yet ended
+        self.addCleanup(self.end_stages)
         self.root = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
         self.keys = [self.root / f"key{i}" for i in range(4)]
         for key in self.keys:
@@ -95,13 +153,14 @@ class StageCli(unittest.TestCase):
     def launcher(
         self, dirs, cuts, *, external=False, up_wait=8, shared=True, max_new=2
     ):
-        """Reserve the chain's ports and return a function that starts one stage."""
-        # Hold distinct ephemeral ports until each real listener is about to start.
-        ports = {}
-        for i in range(1, len(dirs)):
-            sock = self.stack.enter_context(socket.socket())
-            sock.bind(("localhost", 0))
-            ports[i] = (sock, f"localhost:{sock.getsockname()[1]}")
+        """Return a function that starts one stage of the chain.
+
+        Each stage gets its port from the system as it starts to listen, and says which (listening()). So no other
+        program can take it first, and no number is used twice while a stage of this or another test answers there.
+        """
+        doors = {i: Door() for i in range(1, len(dirs))}
+        for door in doors.values():
+            self.stack.callback(door.close)
         bounds = [0, *cuts, 4]
 
         def launch(i, *extra, switches=None, preexec_fn=None):
@@ -127,8 +186,8 @@ class StageCli(unittest.TestCase):
             if external:
                 args.extend(["--stage-manifest", self.root / "shared.json"])
             if i:
-                ports[i][0].close()
-                args.extend(["--listen", ports[i][1]])
+                doors[i].lead_to(None)
+                args.extend(["--listen", "127.0.0.1:0"])
             else:
                 args.extend(
                     [
@@ -139,7 +198,7 @@ class StageCli(unittest.TestCase):
                     ]
                 )
             if i < len(dirs) - 1:
-                args.extend(["--peer", ports[i + 1][1]])
+                args.extend(["--peer", doors[i + 1].address])
                 if i:
                     args.extend(["--next-link-peers", str(self.keys[i + 1]) + ".pub"])
             if switches is None:
@@ -154,39 +213,70 @@ class StageCli(unittest.TestCase):
                 preexec_fn=preexec_fn,
             )
 
-            def cleanup():
-                if proc.poll() is None:
-                    proc.kill()
-                proc.communicate(timeout=5)
-
-            self.stack.callback(cleanup)
+            proc.door = doors.get(i)
+            self.stages.append(proc)
             return proc
 
         return launch
 
+    def end_stages(self):
+        """End every stage that still runs. Returns what the stages said, all but those whose words were read before."""
+        for proc in self.stages:
+            if proc.poll() is None:
+                proc.kill()
+        said = "".join(proc.stderr.read() for proc in self.stages if not proc.stderr.closed)
+        for proc in self.stages:
+            proc.wait(timeout=5)
+            proc.stdout.close()
+            proc.stderr.close()
+        self.stages.clear()
+        return said
+
+    @staticmethod
+    def listening(proc):
+        """Wait until the stage listens, or has ended without. Returns what it said up to there.
+
+        Whoever starts after this gets the stage's own address; who started before gets there through its door.
+        """
+        said = ""
+        limit = threading.Timer(15, proc.kill)  # as long as a driver gets; a stage that is stuck ends and has said why
+        limit.start()
+        try:
+            for line in proc.stderr:
+                said += line
+                if "listening on port" in line:
+                    proc.door.lead_to(int(line.split()[-1]))
+                    break
+        finally:
+            limit.cancel()
+        return said
+
     def start_chain(
         self, dirs, cuts, *, stagger=False, switches=None, extra=None, **options
     ):
+        """Run one chain to the driver's end. Its stages end with it: none is there when the next case starts."""
         start = self.launcher(dirs, cuts, **options)
 
         def launch(i):
             return start(i, *(extra or {}).get(i, []), switches=switches)
 
         if stagger:
-            launch(1)
+            stages = [launch(1)]
             driver = launch(0)
             with self.assertRaises(
                 subprocess.TimeoutExpired,
                 msg="driver completed before the downstream stages started",
             ):
                 driver.wait(timeout=1.5)
-            for i in range(2, len(dirs)):
-                launch(i)
+            stages.extend(launch(i) for i in range(2, len(dirs)))
+            for stage in reversed(stages):
+                self.listening(stage)
         else:
             for i in reversed(range(1, len(dirs))):
-                launch(i)
+                self.listening(launch(i))
             driver = launch(0)
         stdout, stderr = driver.communicate(timeout=15)
+        self.end_stages()
         return driver.returncode, stdout, stderr
 
     def check_answers(self, result):
@@ -205,6 +295,38 @@ class StageCli(unittest.TestCase):
                 x = (x * (layer + 2) + layer + 1) % 257
             tokens.append(x)
         return tokens
+
+    def test_a_stage_keeps_its_port_and_ends_with_its_case(self):
+        """No other program gets a stage's port, and no stage of an earlier case is there to answer."""
+        dirs = self.stores(2, "full")
+        launch = self.launcher(dirs, [2], shared=False)
+
+        def assert_owned(when, address):
+            host, port = address.split(":")
+            for reuse in (0, 1):  # 1: as a server does that starts again on its old port
+                with self.subTest(when=when, reuse=reuse), socket.socket() as other, self.assertRaises(OSError):
+                    other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, reuse)
+                    other.bind((host, int(port)))
+                    other.listen()
+
+        stage = launch(1)
+        door = stage.door.address
+        assert_owned("before the stage listens", door)
+        self.listening(stage)
+        self.assertNotEqual(stage.door.address, door)
+        assert_owned("while the stage listens", stage.door.address)
+        assert_owned("while the stage listens, its door", door)
+        self.end_stages()
+        started = []
+        real = subprocess.Popen
+
+        def recorded(*args, **kwargs):
+            started.append(real(*args, **kwargs))
+            return started[-1]
+
+        with mock.patch.object(subprocess, "Popen", recorded):
+            self.check_answers(self.start_chain(dirs, [2], shared=False))
+        self.assertEqual([proc.poll() is None for proc in started], [False, False], "a stage outlived its case")
 
     def test_preflight_only(self):
         dirs = self.stores(2, "pack")
@@ -327,17 +449,17 @@ class StageCli(unittest.TestCase):
                 for others, form in (("bf16", "w8"), ("w8", "bf16")):
                     with self.subTest(cuts=cuts, odd=odd, form=form):
                         launch = self.launcher(dirs, cuts, up_wait=1)
-                        stages = [
-                            launch(i, "--weights", form if i == odd else others, switches=on)
-                            for i in reversed(range(count))
-                        ]
-                        stdout, driver = stages[-1].communicate(timeout=15)
-                        self.assertNotEqual(stages[-1].returncode, 0, driver)
+                        said, there = "", True
+                        for i in reversed(range(count)):  # each once the next one listens, until one was refused
+                            stage = launch(i, "--weights", form if i == odd else others, switches=on)
+                            if i and there:
+                                words = self.listening(stage)
+                                there = "listening on port" in words
+                                said += words
+                        stdout, driver = stage.communicate(timeout=15)
+                        self.assertNotEqual(stage.returncode, 0, driver)
                         self.assertFalse(stdout.strip())
-                        for proc in stages[:-1]:
-                            if proc.poll() is None:
-                                proc.kill()
-                        said = driver + "".join(proc.communicate(timeout=5)[1] for proc in stages[:-1])
+                        said += driver + self.end_stages()
                         self.assertIn("model manifest", said)
                         self.assertFalse(opens.exists(), "a session was opened")
 
@@ -399,16 +521,23 @@ class StageCli(unittest.TestCase):
         )
 
     def test_middle_stage_restart(self):
-        # Long answers keep the second one running while the middle process is killed and started again.
-        count = 4000
+        # The first middle stage stops for good in the middle of the second answer: it runs whenever the stage is killed.
+        count = 40
         launch = self.launcher(self.stores(3, "full"), [1, 3], max_new=count, up_wait=20)
         last = launch(2, switches=CHAIN_ON)
-        middle = launch(1, switches=CHAIN_ON)
-        driver = launch(0, switches=CHAIN_ON)
+        self.listening(last)
+        driver = launch(0, switches=CHAIN_ON)  # before the middle stage: it finds both through the same door
+        held = self.root / "held"
+        middle = launch(1, switches={**CHAIN_ON, "FIXTURE_HOLD_SECOND": str(held)})
+        self.listening(middle)
         first = json.loads(driver.stdout.readline())
+        limit = time.monotonic() + 15
+        while not held.exists():
+            self.assertLess(time.monotonic(), limit, "the second answer did not start")
+            time.sleep(0.005)
         middle.kill()
         middle.communicate(timeout=5)
-        launch(1, switches=CHAIN_ON)
+        self.listening(launch(1, switches=CHAIN_ON))
         stdout, stderr = driver.communicate(timeout=45)
         self.assertEqual(driver.returncode, 3, stderr)
         failed = [
@@ -418,6 +547,7 @@ class StageCli(unittest.TestCase):
             [(f["prompt_id"], f["error"]) for f in failed],
             [("t1", "advisor_peer_lost")],
         )
+        self.assertGreater(failed[0]["generated"], 0)
         self.assertLess(failed[0]["generated"], count)
         answers = [first, *map(json.loads, stdout.splitlines())]
         self.assertEqual([a["prompt_id"] for a in answers], ["t0", "t2"])
