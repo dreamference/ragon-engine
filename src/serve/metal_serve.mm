@@ -71,6 +71,7 @@
 #include <new>
 #include <optional>
 #include <random>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -107,6 +108,7 @@ double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock:
 struct HttpRequest {
   std::string method, path, body;
   std::map<std::string, std::string> headers;  // lower-case names
+  std::set<std::string> repeated;              // those of them sent more than once
 };
 
 const char* reason_of(int status) {
@@ -179,7 +181,7 @@ bool read_request(int fd, HttpRequest& r, int& status) {
     for (char& ch : name) ch = char(std::tolower(static_cast<unsigned char>(ch)));
     value.erase(0, value.find_first_not_of(" \t"));
     while (!value.empty() && (value.back() == ' ' || value.back() == '\t')) value.pop_back();
-    r.headers[name] = value;
+    if (!r.headers.insert_or_assign(name, value).second) r.repeated.insert(name);
   }
   if (r.headers.count("transfer-encoding")) return status = 400, false;  // clients here send Content-Length
   if (auto ce = r.headers.find("content-encoding"); ce != r.headers.end() && ce->second != "identity")
@@ -1040,6 +1042,11 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
     // No vision tower on Metal: image parts are refused (400) before the text-only parser would drop them.
     job->req = responses ? parse_responses_request(body, false, true, "Metal") : parse_request(body, chat, false, "Metal");
     Request& q = job->req;
+    identify(q, identity_of([&](std::string name) {
+      for (char& ch : name) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+      const auto h = hr.headers.find(name);
+      return h == hr.headers.end() || hr.repeated.count(name) ? std::string() : h->second;
+    }));
     if (q.model.find('+') != std::string::npos)  // "<base>+<adapter>" (adapter_of): the Metal model loads none
       throw std::invalid_argument("adapters are not supported on the Metal backend");
     q.repetition = resolve_repetition(q, S.repetition);
