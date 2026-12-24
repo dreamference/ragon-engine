@@ -24,6 +24,7 @@ using CaptureMode = hipStreamCaptureMode;
 using PoolAttr = hipMemPoolAttr;
 
 inline constexpr Error kSuccess = hipSuccess;
+inline constexpr Error kOutOfMemory = hipErrorOutOfMemory;
 inline constexpr Error kNotReady = hipErrorNotReady;  // an event query on work not yet done
 inline constexpr CopyKind kH2D = hipMemcpyHostToDevice;
 inline constexpr CopyKind kD2H = hipMemcpyDeviceToHost;

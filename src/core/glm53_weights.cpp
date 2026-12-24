@@ -6,6 +6,7 @@
 #include <cstring>
 #include <stdexcept>
 
+#include "backend/error.hpp"
 #include "backend/runtime.hpp"
 #include "core/model.hpp"
 #include "core/safetensors.hpp"
@@ -32,7 +33,7 @@ size_t element_bytes(const std::string& dtype) {
 }
 
 void check(gpu::Error e, const std::string& what) {
-  if (e != gpu::kSuccess) throw std::runtime_error("glm53: " + what + ": " + gpu::error_string(e));
+  if (e != gpu::kSuccess) gpu::throw_error(e, "glm53: " + what);
 }
 
 }  // namespace
