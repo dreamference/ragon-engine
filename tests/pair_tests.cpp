@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <cmath>
 #include <cstring>
 #include <functional>
@@ -194,8 +195,17 @@ static bool site_fails() {
 
 // A failure of this test, until its last handler has ended: a connection it ends is down by then (Spared::calm()).
 static std::atomic<int> g_unhandled{0};
+// Where the newest failures were thrown, the last at g_thrown - 1: for the message about one that never ends.
+static std::atomic<void*> g_thrown_at[64][24]{};
+static std::atomic<unsigned> g_thrown{0};
 struct Failure : std::bad_alloc {
-  Failure() { ++g_unhandled; }
+  Failure() {
+    ++g_unhandled;
+    void* pc[24] = {};
+    call_stack(pc, 24);
+    auto& at = g_thrown_at[g_thrown.fetch_add(1) % 64];
+    for (int i = 0; i < 24; ++i) at[i] = pc[i];
+  }
   Failure(const Failure& o) : std::bad_alloc(o) { ++g_unhandled; }
   ~Failure() override { --g_unhandled; }
 };
@@ -711,6 +721,32 @@ GenerateConfig gen(uint32_t max_new, std::vector<uint32_t> stop = {}) {
   return g;
 }
 
+// A place as offsets into its binaries, for addr2line.
+std::string place_name(const std::atomic<void*> (&place)[24]) {
+  std::string out;
+  for (const auto& pc : place) {
+    const char* const base = pc ? binary_of(pc) : nullptr;
+    if (!base) break;
+    char b[64];
+    std::snprintf(b, sizeof(b), " %s+%zx", own_code(pc) ? "" : "lib", size_t(static_cast<char*>(pc.load()) - base));
+    out += b;
+  }
+  return out;
+}
+
+// Waits until every failure of this test has left its last handler. Returns what is still there at `end`, or nothing.
+std::string unhandled(std::chrono::steady_clock::time_point end) {
+  while (true) {
+    const int deciding = g_sites_in, alive = g_unhandled;
+    if (!deciding && !alive) return "";
+    if (std::chrono::steady_clock::now() >= end) {
+      return "failures still alive: " + std::to_string(alive) + ", allocations still being decided: " +
+             std::to_string(deciding) + "; the last failure was at" + place_name(g_thrown_at[(g_thrown - 1) % 64]);
+    }
+    std::this_thread::yield();
+  }
+}
+
 // This thread's allocations never fail while a Spared lives; on exit every fault is off.
 struct Spared {
   Spared() { t_spared = true; }
@@ -720,15 +756,24 @@ struct Spared {
   }
   // No allocation fails from here on, and what failed before has had its effect: a connection that a failure ends is no
   // longer up. Without the last wait a trial could take the connection that came back for the one that stays, while the
-  // failure of its first PING was still on its way to the link's handler.
+  // failure of its first PING was still on its way to the link's handler. A handler takes well under a second; one that
+  // has not ended after 60 s never will. The program ends there: the pair cannot be judged, and to take it down would
+  // wait for the same thread.
   static void calm() {
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(60);
     g_sites_on = false;
     g_any_all = false;
-    while (g_sites_in) std::this_thread::yield();  // the last that may still make a thread fail from there on
+    // The last that may still make a thread fail from there on.
+    while (g_sites_in && std::chrono::steady_clock::now() < end) std::this_thread::yield();
     g_fail_nth = 0;
     g_fail_on = false;
     g_fail_thread = std::thread::id{};
-    while (g_sites_in || g_unhandled) std::this_thread::yield();
+    if (const std::string left = unhandled(end); !left.empty()) {
+      expect(false, "a trial's failures did not end within 60 s, no later test runs: " + left);
+      std::printf("FAIL\n");
+      std::fflush(stdout);
+      std::_Exit(1);
+    }
   }
 };
 
@@ -4606,19 +4651,6 @@ struct Swept {
   std::string bad;  // the first trial that went wrong, or the places that were met and never failed
 };
 
-// A place as offsets into its binaries, for addr2line.
-std::string site_name(const AllocSite& s) {
-  std::string out;
-  for (const auto& pc : s.pc) {
-    const char* const base = pc ? binary_of(pc) : nullptr;
-    if (!base) break;
-    char b[64];
-    std::snprintf(b, sizeof(b), " %s+%zx", own_code(pc) ? "" : "lib", size_t(static_cast<char*>(pc.load()) - base));
-    out += b;
-  }
-  return out;
-}
-
 bool faulted() { return g_faults > 0; }
 
 // Forgets every place. A sweep that does not call it adds its places to those of the sweeps before it.
@@ -4636,7 +4668,7 @@ std::string unfailed(int* met) {
   for (const AllocSite& s : g_sites) {
     if (!s.key || !s.met) continue;
     ++*met;
-    if (!s.ever) out += "\n  never failed in any sweep: role " + std::to_string(s.role) + site_name(s);
+    if (!s.ever) out += "\n  never failed in any sweep: role " + std::to_string(s.role) + place_name(s.pc);
   }
   return out;
 }
@@ -4683,7 +4715,8 @@ Swept sweep(bool lasting, const std::function<std::string()>& trial, std::thread
     if (out.bad.empty()) continue;
     std::string at = faulted() ? "" : "no fault";
     for (const SiteRun& f : g_failed) {
-      if (f.site >= 0) at += (at.empty() ? "failing" : ", then") + site_name(g_sites[f.site]) + " (run " + std::to_string(f.run) + ")";
+      if (f.site < 0) continue;
+      at += (at.empty() ? "failing" : ", then") + place_name(g_sites[f.site].pc) + " (run " + std::to_string(f.run) + ")";
     }
     out.bad = at + ": " + out.bad;
   }
@@ -4699,7 +4732,7 @@ Swept sweep(bool lasting, const std::function<std::string()>& trial, std::thread
     if (s.role == kOther && n) {
       kinds.insert(kind_of(int(&s - g_sites)));
     }
-    if (!n) missed += "\n  never failed:" + site_name(s);
+    if (!n) missed += "\n  never failed:" + place_name(s.pc);
   }
   if (out.bad.empty()) out.bad = missed;
   out.others = int(kinds.size());
@@ -4772,6 +4805,22 @@ void test_sweep_places() {
     });
     expect(w.sites > 0 && handled, "sweep places: a trial's failures are handled before it looks");
   }
+  // One failure that never ends, kept here: the wait for it ends and names it.
+  std::exception_ptr kept;
+  g_any_all = true;
+  std::thread([&] {
+    try {
+      ::operator delete(::operator new(1));
+    } catch (...) {
+      kept = std::current_exception();
+    }
+  }).join();
+  g_any_all = false;
+  const std::string left = unhandled(std::chrono::steady_clock::now() + Ms(50));
+  kept = nullptr;
+  expect(left.find("failures still alive: 1, allocations still being decided: 0;") == 0 && left.find("the last failure was at +") != std::string::npos &&
+             unhandled(std::chrono::steady_clock::now() + Ms(50)).empty(),
+         "sweep places: a failure that never ends is named" + because(left));
   // Four threads allocate at the same moment, each round at places of its own that failed before; then with the first
   // failure's thread out of memory, where one of the four fails and what the others met behind it does not count.
   forget_sites();
