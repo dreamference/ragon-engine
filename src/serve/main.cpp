@@ -2075,6 +2075,8 @@ class Handler : public proxygen::RequestHandler {
   void route() {
     if (method_ == "GET" && (path_ == "/health" || path_ == "/healthz")) {
       ResponseBuilder(downstream_).status(200, "OK").body("ok").sendWithEOM();
+    } else if (method_ == "GET" && path_ == ragon::serve::kVersionPath) {
+      send_json(downstream_, 200, ragon::serve::version_answer(std::getenv(ragon::serve::kReleaseVariable)));
     } else if (method_ == "GET" && path_ == "/v1/models") {
       json model = {{"id", ctx_.model_name}, {"object", "model"}, {"created", std::time(nullptr)},
                     {"owned_by", "ragon-engine"}, {"root", ctx_.model_name},
