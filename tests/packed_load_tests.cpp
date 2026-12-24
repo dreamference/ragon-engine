@@ -205,6 +205,41 @@ void check_model_plan(const PackedHalf& half) {
               [&] { const ShapeCheck shapes(other, model); });
 }
 
+// What a 128 GB Windows box set to 96 GiB reported: 98,128 MiB of dedicated memory with 18 MiB in use, 24,613 MiB of
+// host memory, and 55,251 MiB of commit left with a page file of 30,720 MiB.
+StageMemory measured_box() { return {24613, 98110, 55251, true, 98128, 55251}; }
+
+// Both halves fit the GPU part of that box: the reserve holds the desktop's share, so only what other programs were
+// measured to use comes off the free memory.
+void check_measured_gpu() {
+  const std::string front(64, 'a'), back(64, 'b');
+  for (int stage : {0, 1}) {
+    auto box = measured_box();
+    box.commit_mb = box.process_commit_mb = 128 * 1024;
+    const size_t planned = packed_stage_peak(stage);
+    const long need = long((planned + (1 << 20) - 1) >> 20) + kDedicatedReserveMb;
+    require(need == (stage ? 97433 : 97971), "the plan of a half changed");
+    verify_packed_peer(packed_receipt(stage, "pinned", box, 0, 10000, front), stage, "pinned", 10000, back);
+    // The driver's 64 MiB come on top of the reserve.
+    box.dedicated_mb = need + 64;
+    packed_receipt(stage, "pinned", box, 0, 10000, front);
+    --box.dedicated_mb;
+    must_refuse("packed load leaves less than the 64 MiB driver margin",
+                [&] { packed_receipt(stage, "pinned", box, 0, 10000, front); });
+    box.dedicated_mb = need;
+    require(box.refusal(planned).empty(), "a half that leaves the whole reserve was refused");
+    --box.dedicated_mb;
+    require(box.refusal(planned).find("dedicated GPU memory: the stage plans") == 0 &&
+                box.refusal(planned).find("short by 1 MiB") != std::string::npos,
+            "a half one MiB into the reserve was admitted");
+    // The smallest box that passes the floor holds either half too.
+    box.dedicated_mb = box.dedicated_total_mb = 98048;
+    packed_receipt(stage, "pinned", box, 0, 10000, front);
+    box.dedicated_mb = box.dedicated_total_mb = 98047;
+    must_refuse(box.carve_out_refusal().c_str(), [&] { packed_receipt(stage, "pinned", box, 0, 10000, front); });
+  }
+}
+
 void check_peer_origin(StageMemory memory) {
   const std::string front(64, 'a'), back(64, 'b');
   for (int stage : {0, 1}) {
@@ -244,6 +279,7 @@ int main(int argc, char** argv) try {
     check_shared_pressure(memory, planned);
     check_dedicated_usage(memory, planned);
     check_host_rows(memory, planned);
+    check_measured_gpu();
     return 0;
   }
   if (argc == 2 && std::string(argv[1]) == "peer") {
