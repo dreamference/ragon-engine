@@ -10,11 +10,12 @@
 #else
 #include <cuda_runtime.h>
 #endif
+#include "backend/error.hpp"
 #include "backend/runtime.hpp"
 
 namespace ragon::advisor {
 inline void packed_check(gpu::Error err) {
-  if (err != gpu::kSuccess) throw std::runtime_error(gpu::error_string(err));
+  if (err != gpu::kSuccess) gpu::throw_error(err, "packed stage");
 }
 
 inline void packed_zero(void* dst, size_t n) {

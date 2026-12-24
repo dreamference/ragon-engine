@@ -4,6 +4,7 @@
 #include "core/glm53/dsa.cuh"
 
 #include "core/glm53/mhc.cuh"
+#include "backend/error.hpp"
 #include "backend/runtime.hpp"
 #include "core/launch.cuh"
 
@@ -430,9 +431,10 @@ void dsa_rewind_tail(const DsaCache& c, const gpu::bf16* before, const gpu::bf16
     const int slot = x % kIndexPool;
     const gpu::bf16* key = x < start ? before + slot * kIndexKeyDim : keys + size_t(x - start) * 2 * kIndexKeyDim;
     const gpu::bf16* gate = x < start ? before + (kIndexPool + slot) * kIndexKeyDim : key + kIndexKeyDim;
-    if (gpu::memcpy_async(c.tail + slot * kIndexKeyDim, key, kRow, gpu::kD2D, s) != gpu::kSuccess ||
-        gpu::memcpy_async(c.tail + (kIndexPool + slot) * kIndexKeyDim, gate, kRow, gpu::kD2D, s) != gpu::kSuccess)
-      throw std::runtime_error("glm53 dsa_rewind_tail: copy");
+    gpu::Error e = gpu::memcpy_async(c.tail + slot * kIndexKeyDim, key, kRow, gpu::kD2D, s);
+    if (e == gpu::kSuccess)
+      e = gpu::memcpy_async(c.tail + (kIndexPool + slot) * kIndexKeyDim, gate, kRow, gpu::kD2D, s);
+    if (e != gpu::kSuccess) gpu::throw_error(e, "glm53 dsa_rewind_tail: copy");
   }
 }
 

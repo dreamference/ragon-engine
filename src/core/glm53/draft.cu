@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <stdexcept>
 
+#include "backend/error.hpp"
 #include "backend/runtime.hpp"
 #include "core/launch.cuh"
 
@@ -49,7 +50,8 @@ void add_bf16(gpu::bf16* x, const gpu::bf16* y, size_t n, gpu::Stream s) {
 
 void amax_bf16(const gpu::bf16* x, size_t n, float* out, gpu::Stream s) {
   if (n == 0 || n % 4) throw std::invalid_argument("glm53 amax_bf16: n % 4 == 0, n > 0");
-  if (gpu::memset_async(out, 0, sizeof(float), s) != gpu::kSuccess) throw std::runtime_error("glm53 amax_bf16: memset");
+  if (const gpu::Error e = gpu::memset_async(out, 0, sizeof(float), s); e != gpu::kSuccess)
+    gpu::throw_error(e, "glm53 amax_bf16: memset");
   const unsigned grid = static_cast<unsigned>(std::min<size_t>((n / 4 + 255) / 256, 1024));
   launch_kernel("glm53_amax_bf16", amax_kernel, dim3(grid), dim3(256), 0, s, x, n / 4, reinterpret_cast<unsigned*>(out));
 }
