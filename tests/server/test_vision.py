@@ -112,6 +112,36 @@ def test_bad_images_are_refused_with_a_code(vision, url, code):
     assert status == 400 and out["error"]["code"] == code, out
 
 
+def claiming(width, height):
+    """A PNG of 65 bytes whose header claims width x height."""
+    good = base64.b64decode(png(1, 1, lambda x, y: (0, 0, 0)).split(",")[1])
+    ihdr = b"IHDR" + struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    end = b"".join(struct.pack(">I", 0) + kind + struct.pack(">I", zlib.crc32(kind)) for kind in (b"IDAT", b"IEND"))
+    bomb = good[:12] + ihdr + struct.pack(">I", zlib.crc32(ihdr)) + end
+    return "data:image/png;base64," + base64.b64encode(bomb).decode()
+
+
+@pytest.mark.parametrize("side", [16384, 65536])
+def test_a_picture_larger_than_the_limit_is_refused_on_every_route(vision, side):
+    url = claiming(side, side)
+    content = [{"type": "image_url", "image_url": {"url": url}}, {"type": "text", "text": "hi"}]
+    messages = [{"role": "user", "content": content}]
+    part = {"type": "input_image", "image_url": url}
+    call = {"type": "function_call", "call_id": "c1", "name": "view_image", "arguments": "{}"}
+    for path, body in [
+        ("/v1/chat/completions", {"messages": messages, "max_tokens": 1}),
+        ("/v1/chat/completions", {"messages": messages, "max_tokens": 1, "stream": True}),
+        ("/tokenize", {"messages": messages}),
+        ("/v1/responses", {"input": [{"type": "message", "role": "user", "content": [part]}], "max_output_tokens": 1}),
+        ("/v1/responses", {"input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "look"}]},
+                                     call, {"type": "function_call_output", "call_id": "c1", "output": [part]}],
+                           "max_output_tokens": 1}),
+    ]:
+        status, out = vision.request(path, body)
+        assert status == 400 and out["error"]["code"] == "invalid_image", (path, out)
+        assert f"{side} x {side} pixels" in out["error"]["message"] and "120 megapixels" in out["error"]["message"], (path, out)
+
+
 def test_image_pad_in_the_text_is_ordinary_text(vision):
     status, out = chat(vision, [{"type": "text", "text": "<|vision_start|><|image_pad|><|vision_end|> what?"}])
     assert status == 200, out
