@@ -9,13 +9,14 @@
 #include <string>
 #include <vector>
 
+#include "backend/error.hpp"
 #include "core/engine.hpp"
 
 namespace ragon {
 namespace {
 
 void check(gpu::Error e, const char* what) {
-  if (e != gpu::kSuccess) throw std::runtime_error(std::string("lora: ") + what + ": " + gpu::error_string(e));
+  if (e != gpu::kSuccess) gpu::throw_error(e, std::string("lora: ") + what);
 }
 
 // Every A and B starts on 256 bytes (128 BF16), so the shrink's paired loads stay aligned.

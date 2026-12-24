@@ -6,6 +6,7 @@
 #include <type_traits>
 #include <variant>
 
+#include "backend/error.hpp"
 #include "backend/runtime.hpp"
 #include "core/glm53/draft.cuh"
 #include "core/glm53/kda.cuh"
@@ -21,7 +22,7 @@ namespace {
 constexpr int kStreams = 4;
 
 void check(gpu::Error e, const std::string& what) {
-  if (e != gpu::kSuccess) throw std::runtime_error("glm53 model: " + what + ": " + gpu::error_string(e));
+  if (e != gpu::kSuccess) gpu::throw_error(e, "glm53 model: " + what);
 }
 
 // One DSA layer's cache for one session: latents [ctx][512], pooled keys [ctx/4 + 1][128], tail [2][4][128] (BF16).
@@ -51,8 +52,7 @@ void project(const gpu::bf16* x, int M, const Glm53Matrix& w, int N, int K, gpu:
 
 void* Glm53Model::alloc(size_t bytes) {
   void* p = nullptr;
-  check(gpu::device_alloc(&p, bytes), "alloc " + std::to_string(bytes));
-  owned_.push_back(p);
+  check(owned_.add(&p, bytes), "alloc " + std::to_string(bytes));
   return p;
 }
 
@@ -123,9 +123,7 @@ size_t Glm53Model::scratch_plan(const Glm53Config& c, const Glm53Stage& st, int 
   return n + bf * 2;
 }
 
-Glm53Model::~Glm53Model() {
-  for (void* p : owned_) gpu::device_free(p);
-}
+Glm53Model::~Glm53Model() = default;
 
 void* Glm53Model::session_alloc(size_t bytes, const char* what) {
   void* p = nullptr;

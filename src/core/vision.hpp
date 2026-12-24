@@ -14,6 +14,7 @@
 
 #include "backend/backend.hpp"  // the interface types; vision_kernels are backend entry points
 // (specs/DREAMFERENCE_RAGON_ENGINE_BACKEND.md §2), VisionTower is host code over them.
+#include "backend/device_blocks.hpp"
 
 namespace ragon {
 
@@ -41,7 +42,6 @@ class VisionTower {
   // Loads model.visual.* from the checkpoint directory onto the current GPU and allocates scratch for images of up to
   // `max_patches` patches (the processor's maximum is 65,536).
   VisionTower(const std::string& model_dir, int max_patches);
-  ~VisionTower();
   VisionTower(const VisionTower&) = delete;
   VisionTower& operator=(const VisionTower&) = delete;
 
@@ -72,7 +72,7 @@ class VisionTower {
   VisionConfig cfg_;
   int max_patches_ = 0;
   size_t weight_bytes_ = 0, scratch_bytes_ = 0;
-  std::vector<void*> owned_;
+  gpu::DeviceBlocks owned_;
   const gpu::bf16 *patch_w_ = nullptr, *patch_b_ = nullptr, *pos_ = nullptr;
   std::vector<Block> blocks_;
   const gpu::bf16 *mn_w_ = nullptr, *mn_b_ = nullptr, *m1_w_ = nullptr, *m1_b_ = nullptr, *m2_w_ = nullptr,

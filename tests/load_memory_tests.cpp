@@ -1,0 +1,441 @@
+// A load that is refused one device call: whichever call it is, what the loader throws is std::bad_alloc when memory ran
+// out and std::runtime_error for any other failure, nothing it took stays allocated, nothing is freed twice, and the
+// runtime keeps no error for the next check. Every load of the engine is run once for each call it makes, with that
+// call alone refused and with that call and all after it refused (then waits and copies fail while a load is unwound,
+// where a second exception would end the process). No GPU: the linker sends every runtime call here, the device's
+// memory is the host's, and no kernel runs.
+// Usage: SUBJECT CHECKPOINTS_DIR; a subject is a name in subjects() below.
+#include <cuda.h>
+#include <cuda_runtime.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <new>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "advisor/glm53_stage.hpp"
+#include "core/drafter.hpp"
+#include "core/engine.hpp"
+#include "core/glm53_config.hpp"
+#include "core/glm53_model.hpp"
+#include "core/glm53_weights.hpp"
+#include "core/kernels.cuh"
+#include "core/model.hpp"
+#include "core/safetensors.hpp"
+#include "core/vision.hpp"
+
+#ifdef RAGON_LOAD_MEMORY_PACKED
+void load_packed_stage();  // load_memory_packed.cu
+#endif
+
+namespace {
+std::mutex mu;                        // the drafter's roundings and the uploader's readers run on threads
+int count = 0, refuse_at = -1;        // the calls that can fail so far; the one refused (-1: none)
+bool after_too = false;               // and all after it
+bool no_memory = true;                // refused as memory that ran out, or as an invalid value
+cudaError_t pending = cudaSuccess;    // the runtime's last error, until it is read
+std::string refused, holder;          // the first call refused; the one that left `pending`
+std::vector<std::string> names;       // of the calls made, while `naming`
+bool naming = false;
+int built = -1;                       // the calls a load had made when its object was whole (-1: not told)
+std::map<void*, const char*> live;    // what is allocated or created, by kind
+std::set<std::string> wrong;          // a free of what is not live
+
+// Host memory: operator new refused on the thread that armed it, at its call number `host_at`.
+thread_local int host_count = 0, host_at = -1;
+// This file's own state, under its mutex; what it allocates itself is not the load's and is never refused.
+struct State {
+  const std::lock_guard<std::mutex> lock{mu};
+  const int armed = std::exchange(host_at, -1);
+  ~State() { host_at = armed; }
+};
+
+bool refuse(const char* name) {
+  if (naming) names.push_back(name);
+  const int i = count++;
+  if (refuse_at < 0 || i < refuse_at || (i > refuse_at && !after_too)) return false;
+  if (refused.empty()) refused = name;
+  return true;
+}
+cudaError_t call(const char* name) {
+  const State state;
+  if (!refuse(name)) return cudaSuccess;
+  holder = name;
+  return pending = no_memory ? cudaErrorMemoryAllocation : cudaErrorInvalidValue;
+}
+CUresult driver(const char* name) {
+  const State state;
+  return refuse(name) ? no_memory ? CUDA_ERROR_OUT_OF_MEMORY : CUDA_ERROR_INVALID_VALUE : CUDA_SUCCESS;
+}
+void hold(void** p, size_t n, const char* kind) {
+  *p = std::calloc(1, n ? n : 1);
+  const State state;
+  live[*p] = kind;
+}
+template <typename T>
+cudaError_t make(const char* name, T** p, size_t n, const char* kind) {
+  if (const cudaError_t e = call(name)) return e;
+  hold(reinterpret_cast<void**>(p), n, kind);
+  return cudaSuccess;
+}
+// Null is nothing to free for memory, and an error for a stream or an event.
+cudaError_t drop(const char* name, void* p, const char* kind, bool null_ok = false) {
+  const State state;
+  if (!p && null_ok) return cudaSuccess;
+  const auto it = live.find(p);
+  if (it == live.end() || std::strcmp(it->second, kind)) {
+    wrong.insert(std::string(name) + " of " + (it == live.end() ? "nothing live" : it->second));
+    return pending = cudaErrorInvalidValue;
+  }
+  live.erase(it);
+  std::free(p);
+  return cudaSuccess;
+}
+// Contents matter for the few values a load reads back; the large tensors here are zeros, as fresh memory is.
+constexpr size_t kLarge = size_t(1) << 20;
+cudaError_t copy(const char* name, void* d, const void* s, size_t n) {
+  if (const cudaError_t e = call(name)) return e;
+  if (n < kLarge) std::memcpy(d, s, n);
+  return cudaSuccess;
+}
+cudaError_t fill(const char* name, void* d, int v, size_t n) {
+  if (const cudaError_t e = call(name)) return e;
+  if (n < kLarge) std::memset(d, v, n);
+  return cudaSuccess;
+}
+}  // namespace
+
+void* operator new(size_t n) {
+  if (host_at >= 0 && host_count++ == host_at) throw std::bad_alloc();
+  if (void* p = std::malloc(n ? n : 1)) return p;
+  throw std::bad_alloc();
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, size_t) noexcept { std::free(p); }
+
+extern "C" {
+cudaError_t __wrap_cudaMalloc(void** p, size_t n) { return make("cudaMalloc", p, n, "device memory"); }
+cudaError_t __wrap_cudaFree(void* p) { return drop("cudaFree", p, "device memory", true); }
+cudaError_t __wrap_cudaHostAlloc(void** p, size_t n, unsigned) { return make("cudaHostAlloc", p, n, "pinned memory"); }
+cudaError_t __wrap_cudaFreeHost(void* p) { return drop("cudaFreeHost", p, "pinned memory", true); }
+cudaError_t __wrap_cudaMallocFromPoolAsync(void** p, size_t n, cudaMemPool_t, cudaStream_t) {
+  return make("cudaMallocFromPoolAsync", p, n, "pool memory");
+}
+cudaError_t __wrap_cudaFreeAsync(void* p, cudaStream_t) {
+  if (const cudaError_t e = call("cudaFreeAsync")) return e;
+  return drop("cudaFreeAsync", p, "pool memory");
+}
+cudaError_t __wrap_cudaMemPoolCreate(cudaMemPool_t* p, const cudaMemPoolProps*) {
+  return make("cudaMemPoolCreate", p, 1, "pool");
+}
+cudaError_t __wrap_cudaMemPoolDestroy(cudaMemPool_t p) {
+  {  // its memory goes with it
+    const State state;
+    std::erase_if(live, [](const auto& l) { return !std::strcmp(l.second, "pool memory") && (std::free(l.first), true); });
+  }
+  return drop("cudaMemPoolDestroy", p, "pool");
+}
+cudaError_t __wrap_cudaMemPoolSetAttribute(cudaMemPool_t, cudaMemPoolAttr, void*) { return call("cudaMemPoolSetAttribute"); }
+cudaError_t __wrap_cudaMemcpy(void* d, const void* s, size_t n, cudaMemcpyKind) { return copy("cudaMemcpy", d, s, n); }
+cudaError_t __wrap_cudaMemcpyAsync(void* d, const void* s, size_t n, cudaMemcpyKind, cudaStream_t) {
+  return copy("cudaMemcpyAsync", d, s, n);
+}
+cudaError_t __wrap_cudaMemset(void* d, int v, size_t n) { return fill("cudaMemset", d, v, n); }
+cudaError_t __wrap_cudaMemsetAsync(void* d, int v, size_t n, cudaStream_t) { return fill("cudaMemsetAsync", d, v, n); }
+cudaError_t __wrap_cudaMemGetInfo(size_t* f, size_t* t) {
+  *f = size_t(100) << 30, *t = size_t(120) << 30;
+  return call("cudaMemGetInfo");
+}
+cudaError_t __wrap_cudaGetLastError() {
+  const State state;
+  return std::exchange(pending, cudaSuccess);
+}
+cudaError_t __wrap_cudaPeekAtLastError() { return pending; }
+cudaError_t __wrap_cudaStreamCreateWithFlags(cudaStream_t* s, unsigned) {
+  return make("cudaStreamCreateWithFlags", s, 1, "stream");
+}
+cudaError_t __wrap_cudaStreamCreateWithPriority(cudaStream_t* s, unsigned, int) {
+  return make("cudaStreamCreateWithPriority", s, 1, "stream");
+}
+cudaError_t __wrap_cudaDeviceGetStreamPriorityRange(int* lo, int* hi) {
+  *lo = 0, *hi = -1;
+  return call("cudaDeviceGetStreamPriorityRange");
+}
+cudaError_t __wrap_cudaStreamDestroy(cudaStream_t s) { return drop("cudaStreamDestroy", s, "stream"); }
+cudaError_t __wrap_cudaStreamSynchronize(cudaStream_t) { return call("cudaStreamSynchronize"); }
+cudaError_t __wrap_cudaDeviceSynchronize() { return call("cudaDeviceSynchronize"); }
+cudaError_t __wrap_cudaEventCreate(cudaEvent_t* e) { return make("cudaEventCreate", e, 1, "event"); }
+cudaError_t __wrap_cudaEventCreateWithFlags(cudaEvent_t* e, unsigned) {
+  return make("cudaEventCreateWithFlags", e, 1, "event");
+}
+cudaError_t __wrap_cudaEventDestroy(cudaEvent_t e) { return drop("cudaEventDestroy", e, "event"); }
+cudaError_t __wrap_cudaEventSynchronize(cudaEvent_t) { return call("cudaEventSynchronize"); }
+cudaError_t __wrap_cudaEventRecord(cudaEvent_t, cudaStream_t) { return call("cudaEventRecord"); }
+cudaError_t __wrap_cudaGetDevice(int* d) {
+  *d = 0;
+  return cudaSuccess;
+}
+cudaError_t __wrap_cudaDeviceGetAttribute(int* v, cudaDeviceAttr, int) {
+  *v = 48;
+  return cudaSuccess;
+}
+cudaError_t __wrap_cudaFuncSetAttribute(const void*, cudaFuncAttribute, int) { return cudaSuccess; }
+cudaError_t __wrap_cudaLaunchKernel(const void*, dim3, dim3, void**, size_t, cudaStream_t) { return call("launch"); }
+cudaError_t __wrap___cudaLaunchKernel(cudaKernel_t, dim3, dim3, void**, size_t, cudaStream_t) { return call("launch"); }
+cudaError_t __wrap___cudaGetKernel(cudaKernel_t* k, const void*) {
+  static int any;
+  *k = reinterpret_cast<cudaKernel_t>(&any);
+  return cudaSuccess;
+}
+cudaError_t __wrap_cudaLaunchKernelExC(const cudaLaunchConfig_t*, const void*, void**) { return call("launch"); }
+CUresult __wrap_cuDeviceGet(CUdevice*, int) { return CUDA_SUCCESS; }
+CUresult __wrap_cuDeviceGetDevResource(CUdevice, CUdevResource*, CUdevResourceType) { return driver("cuDeviceGetDevResource"); }
+CUresult __wrap_cuDevSmResourceSplitByCount(CUdevResource*, unsigned*, const CUdevResource*, CUdevResource*, unsigned,
+                                            unsigned) {
+  return driver("cuDevSmResourceSplitByCount");
+}
+CUresult __wrap_cuDevResourceGenerateDesc(CUdevResourceDesc*, CUdevResource*, unsigned) {
+  return driver("cuDevResourceGenerateDesc");
+}
+CUresult __wrap_cuGreenCtxCreate(CUgreenCtx* g, CUdevResourceDesc, CUdevice, unsigned) {
+  if (const CUresult r = driver("cuGreenCtxCreate")) return r;
+  hold(reinterpret_cast<void**>(g), 1, "green context");
+  return CUDA_SUCCESS;
+}
+CUresult __wrap_cuGreenCtxDestroy(CUgreenCtx g) {
+  return drop("cuGreenCtxDestroy", g, "green context") ? CUDA_ERROR_INVALID_VALUE : CUDA_SUCCESS;
+}
+CUresult __wrap_cuGreenCtxStreamCreate(CUstream* s, CUgreenCtx, unsigned, int) {
+  if (const CUresult r = driver("cuGreenCtxStreamCreate")) return r;
+  hold(reinterpret_cast<void**>(s), 1, "stream");
+  return CUDA_SUCCESS;
+}
+CUresult __wrap_cuGetErrorString(CUresult r, const char** s) {
+  *s = r == CUDA_ERROR_OUT_OF_MEMORY ? "out of memory" : "invalid argument";
+  return CUDA_SUCCESS;
+}
+}
+
+namespace {
+struct Subject {
+  std::function<void()> load;
+  std::string from = {};  // the sweep starts at the first call of this name (what comes before is another subject's)
+  std::string calib = {};  // a file that a finished load writes and a refused one must not
+};
+
+ragon::EngineOptions engine_options(const std::string& root) {
+  ragon::EngineOptions o;
+  o.max_context = 1024, o.prefill_chunk = 256;
+  o.draft_dir = root + "/drafter", o.draft_block = 8, o.sparse_head_dir = root + "/sparse";
+  o.sessions = 2, o.lora_slots = 1, o.side_prefill = 8;
+  return o;
+}
+
+std::map<std::string, Subject> subjects(const std::string& root) {
+  using ragon::Glm53Weights;
+  const auto glm53 = [root](const char* dir, ragon::Glm53WeightFormat form, const ragon::Glm53Stage& stage) -> Subject {
+    const std::string at = root + dir;
+    const auto cfg = ragon::Glm53Config::from_file(at + "/config.json");
+    return {[=] { const Glm53Weights w(at, cfg, stage, form); }};
+  };
+  std::map<std::string, Subject> all;
+  all["uploader"] = {[] {  // one matrix by the call that has an uploader of its own, then what grows a scratch
+    std::vector<void*> owned;
+    struct Free {
+      std::vector<void*>& v;
+      ~Free() {
+        for (void* p : v) (void)cudaFree(p);
+      }
+    } const free{owned};
+    constexpr int N = 4096, K = 4096;
+    static const std::vector<uint8_t> values(size_t(N) * K / 2), scales(size_t(N) * K / 16, 0x38);
+    ragon::TensorView v, s;
+    v.dtype = "U8", v.shape = {N, K / 2}, v.data = values.data(), v.bytes = values.size();
+    s.dtype = "F8_E4M3", s.shape = {N, K / 16}, s.data = scales.data(), s.bytes = scales.size();
+    size_t bytes = 0;
+    (void)ragon::upload_nvfp4(v, s, N, K, &bytes, owned);
+    ragon::Uploader up(owned);
+    (void)up.scratch(0, 1);
+    (void)up.scratch(0, size_t(65) << 20);
+    up.put(up.alloc(4096), scales.data(), 4096);
+    up.done();
+  }};
+  all["model"] = {[=] { const ragon::Model m(root + "/target"); }};
+  all["drafter"] = {[=] {
+    const ragon::DraftModel d(root + "/drafter", true, ragon::round_drafter(root + "/drafter", true));
+  }};
+#ifdef RAGON_LOAD_MEMORY_PACKED
+  all["packed"] = {load_packed_stage};
+#endif
+  all["vision"] = {[=] { const ragon::VisionTower v(root + "/vision", 1024); }};
+  all["engine"] = {[=] {
+    const ragon::Engine e(root + "/target", engine_options(root));
+    built = count;  // the rest is its destructor's
+  }, {}, root + "/calib.json"};
+  all["engine_images"] = {[=] {
+    ragon::EngineOptions o;
+    o.max_context = 1024, o.prefill_chunk = 256, o.vision = true, o.vision_max_pixels = 1024 * 256, o.vision_cache_mb = 1;
+    const ragon::Engine e(root + "/images", o);
+    built = count;
+  }, "cudaMemPoolCreate"};
+  if (std::filesystem::exists(root + "/mtp")) {
+    all["glm53_bf16"] = glm53("/mtp", ragon::Glm53WeightFormat::kBf16, {1, 3, 5, false, true, true});
+    all["glm53_w8"] = glm53("/mtp", ragon::Glm53WeightFormat::kW8, {1, 3, 5, false, true, true});
+    const std::string at = root + "/mtp";
+    all["glm53_model"] = {[=] {
+      const auto w = Glm53Weights::shape_only(ragon::Glm53Config::from_file(at + "/config.json"), {1, 3, 5, false, true, true});
+      ragon::Glm53Model m(w, 16, 64, 4);
+      auto s = m.open_session();
+      m.close_session(s);
+    }};
+    all["glm53_stage"] = {[=] {
+      const ragon::advisor::Glm53StageModel m(at, 3, 4, 16, 64, ragon::Glm53WeightFormat::kBf16, -1, {}, 3);
+    }};
+  }
+  return all;
+}
+
+int failures = 0;
+void fail(const std::string& what) {
+  if (++failures <= 12) std::printf("FAIL: %s\n", what.c_str());
+}
+
+// One load; "" when it loaded, else the exception's kind. `text` gets its what().
+std::string run(const Subject& s, std::string* text) {
+  try {
+    s.load();
+    return "";
+  } catch (const std::bad_alloc& x) {
+    *text = x.what();
+    return "std::bad_alloc";
+  } catch (const std::runtime_error& x) {
+    *text = x.what();
+    return "std::runtime_error";
+  } catch (const std::exception& x) {
+    *text = x.what();
+    return "another exception";
+  }
+}
+
+// After a load: what it left behind, against the memory the process keeps from the first load on.
+void nothing_left(const std::string& when, const std::map<void*, const char*>& kept) {
+  std::map<std::string, int> left;
+  for (const auto& [p, kind] : live)
+    if (!kept.contains(p)) ++left[kind];
+  for (const auto& [kind, n] : left) fail(when + ": " + std::to_string(n) + " x " + kind + " still held");
+  for (const std::string& w : wrong) fail(when + ": " + w);
+  if (pending != cudaSuccess) fail(when + ": the runtime still holds the error of " + holder);
+  std::erase_if(live, [&](const auto& l) { return !kept.contains(l.first) && (std::free(l.first), true); });
+  wrong.clear(), pending = cudaSuccess;
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+  if (argc != 3) return 2;
+  const std::string name = argv[1], root = argv[2];
+  if (name == "engine") {  // the parts of the constructor that only a setting asks for
+    ::setenv("RAGON_GDN_FORK", "1", 1);
+    ::setenv("RAGON_KV_CALIB", (root + "/calib.json").c_str(), 1);
+  }
+  const auto all = subjects(root);
+  if (!all.contains(name)) return std::printf("no subject %s\n", name.c_str()), 2;
+  Subject s = all.at(name);
+  std::string text;
+  std::filesystem::remove(root + "/calib.json");
+  // The first load also makes what the process keeps (static scratch); the second one's calls are the sweep's.
+  if (const std::string got = run(s, &text); !got.empty()) return std::printf("FAIL: no load: %s %s\n", got.c_str(), text.c_str()), 1;
+  const auto kept = live;
+  if (!wrong.empty() || pending != cudaSuccess) fail("the first load: a wrong free, or an error left behind");
+  std::filesystem::remove(root + "/calib.json");
+  count = 0, naming = true;
+  if (!run(s, &text).empty()) fail("the second load threw: " + text);
+  naming = false;
+  nothing_left("a whole load", kept);
+  if (!s.calib.empty() && !std::filesystem::exists(s.calib)) fail("a whole load wrote no calibration");
+  std::filesystem::remove(root + "/calib.json");
+  const int n = count;
+  const int begin = s.from.empty() ? 0 : int(std::find(names.begin(), names.end(), s.from) - names.begin());
+  if (begin >= n) fail("no call to refuse");
+  const int whole = built < 0 ? n : built;
+  // A destructor reports nothing. Its waits: those of a whole object, and the uploader's, which follows the wait that
+  // ended the load (that one is refused at its own turn, and must throw) with nothing queued between them.
+  const auto destructor = [&](int i) {
+    if (i >= whole || names[i] != "cudaStreamSynchronize") return i >= whole;
+    int before = i - 1;
+    while (before >= 0 && names[before] == "cudaMemcpy") --before;
+    return before >= 0 && names[before] == names[i];
+  };
+  // A load may go on without one device allocation (a weight block is asked for again in halves), never without more.
+  const auto one = [&](int i, bool rest, bool memory) {
+    count = 0, refuse_at = i, after_too = rest, no_memory = memory, refused.clear();
+    const std::string got = run(s, &text);
+    refuse_at = -1;
+    const std::string when = name + ", " + (memory ? "no memory" : "invalid value") + " at call " + std::to_string(i) +
+                             (rest ? " and after" : "") + " (" + refused + ")";
+    const std::string want = memory ? "std::bad_alloc" : "std::runtime_error";
+    const bool block = text.starts_with("cudaMalloc load block: ") && text.ends_with(" bytes not free");
+    if (got.empty() ? !destructor(i) && (rest || refused != "cudaMalloc") : got != want && !(got == "std::bad_alloc" && block))
+      fail(when + ": " + (got.empty() ? "it loaded" : got + " (" + text + ")") + ", want " + want);
+    if (!got.empty() && !block && text.find(memory ? "out of memory" : "invalid argument") == std::string::npos)
+      fail(when + ": the text does not say so: " + text);
+    if (!s.calib.empty() && std::filesystem::remove(s.calib) && !got.empty())
+      fail(when + ": a refused load wrote its calibration");
+    nothing_left(when, kept);
+  };
+  // The sweep, shared out between processes: the engine's has thousands of loads.
+  const int shares = std::clamp(int(std::thread::hardware_concurrency()), 1, 6);
+  std::printf("%s: %d calls\n", name.c_str(), n - begin);
+  std::fflush(stdout);
+  if (std::freopen("/dev/null", "w", stderr) == nullptr) return 2;  // each load's own report
+  std::vector<pid_t> children;
+  for (int k = 0; k < shares; ++k) {
+    const pid_t pid = ::fork();
+    if (pid) {
+      children.push_back(pid);
+      continue;
+    }
+    if (!s.calib.empty()) ::setenv("RAGON_KV_CALIB", (s.calib += "." + std::to_string(k)).c_str(), 1);
+    std::filesystem::remove(s.calib);
+    for (int i = begin + k; i < n; i += shares)
+      for (const bool rest : {false, true})
+        for (const bool memory : {true, false}) one(i, rest, memory);
+    if (name == "uploader" && k == 0)  // host memory too: a load holds what it has when `new` throws
+      for (int i = 0;; ++i) {
+        count = 0, host_count = 0, host_at = i;
+        const std::string got = run(s, &text);
+        const bool reached = host_count > i;
+        host_at = -1;
+        const std::string when = "uploader, host allocation " + std::to_string(i);
+        if (reached && got != "std::bad_alloc") fail(when + ": " + (got.empty() ? "it loaded" : got));
+        nothing_left(when, kept);
+        if (!reached) {
+          std::printf("uploader: %d host allocations\n", i);
+          break;
+        }
+      }
+    std::fflush(stdout);
+    ::_exit(failures != 0);
+  }
+  for (const pid_t pid : children) {
+    int status = 0;
+    ::waitpid(pid, &status, 0);
+    if (WIFSIGNALED(status)) fail("a process of the sweep ended by signal " + std::to_string(WTERMSIG(status)));
+    else if (WEXITSTATUS(status)) ++failures;
+  }
+  std::printf(failures ? "FAILED\n" : "all passed\n");
+  return failures != 0;
+}
