@@ -68,6 +68,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <random>
 #include <string>
@@ -1410,7 +1411,7 @@ static uint64_t store_namespace(const std::vector<std::string>& dirs, int chunk,
   return h;
 }
 
-int main(int argc, char** argv, char** envp) {
+int main(int argc, char** argv, char** envp) try {
   @autoreleasepool {
     std::string model_dir, host = "127.0.0.1", name, pretokenizer = "production", repetition_arg, report = "incomplete";
     std::string api_key = std::getenv("RAGON_API_KEY") ? std::getenv("RAGON_API_KEY") : "";
@@ -1681,4 +1682,7 @@ int main(int argc, char** argv, char** envp) {
       }).detach();
     }
   }
+} catch (const std::bad_alloc& e) {  // a load that finds no memory is a refused start, not an abort
+  std::fprintf(stderr, "ragon-serve: %s\n", e.what());
+  return 2;
 }

@@ -186,10 +186,6 @@ Model::Model(const std::string& dir, Uploader* shared) : dir_(dir) {
                  nv, np, coded, bytes_ / 1e9);
 }
 
-Model::~Model() {
-  for (void* p : allocations_) gpu::device_free(p);
-}
-
 const void* Model::upload(const Checkpoint& ck, const std::string& name, const std::string& dtype) {
   const TensorView& t = ck.get(name);
   if (t.dtype != dtype) throw std::runtime_error(name + " is " + t.dtype + ", expected " + dtype);
@@ -229,7 +225,10 @@ Uploader::Uploader(std::vector<void*>& owned) : owned_(owned) {
 }
 
 Uploader::~Uploader() {
-  done();
+  // Copies may still run into the owner's blocks. What failed here is not reported: a load that ended well has had its
+  // done(), any other is being given up. The runtime would keep the error for the next check of launches.
+  if (stream_ && gpu::stream_sync(stream_) != gpu::kSuccess) (void)gpu::last_error();
+  free_buffers();
   if (loadprof::on() && blocks_)
     std::fprintf(stderr, "load: blocks %d, %.4f GB held, %.4f GB handed out, %.4f GB expected\n", blocks_, held_ / 1e9,
                  handed_ / 1e9, expect_ / 1e9);
@@ -238,6 +237,10 @@ Uploader::~Uploader() {
 
 void Uploader::done() {
   finish();
+  free_buffers();
+}
+
+void Uploader::free_buffers() {
   for (size_t i = 0; i < 3; ++i) {
     if (scratch_[i]) gpu::device_free(scratch_[i]);
     scratch_[i] = nullptr, scratch_bytes_[i] = 0;
@@ -294,6 +297,7 @@ void Uploader::block(size_t n) {
   const size_t left = expect_ > handed_ ? expect_ - handed_ : 0;
   size_t cap = load_block_bytes(n, left, block_);
   void* p = nullptr;
+  owned_.reserve(owned_.size() + 1);  // what can throw comes before the block: the owner has it at once
   {
     loadprof::Timer tm(loadprof::split().alloc, "alloc block", cap);
     p = device_block(cap, n);
@@ -329,12 +333,16 @@ void Uploader::put(void* dst, const void* src, size_t bytes) {
 }
 
 void Uploader::put(void* dst, const TensorView& src) {
-  for (size_t i = pinned_.size(); i < staging_n_; ++i) {  // the ring, made on first use (and again after done())
-    void* p = nullptr;
+  pinned_.reserve(staging_n_), done_.reserve(staging_n_);
+  while (done_.size() < staging_n_) {  // the ring, made on first use (and again after done()); held piece by piece
+    if (pinned_.size() == done_.size()) {
+      void* p = nullptr;
+      check(gpu::host_alloc(&p, staging_, gpu::kHostAllocDefault), "pinned staging");
+      pinned_.push_back(p);
+    }
     gpu::Event e = nullptr;
-    check(gpu::host_alloc(&p, staging_, gpu::kHostAllocDefault), "pinned staging");
     check(gpu::event_create_flags(&e, gpu::kEventDisableTiming), "staging event");
-    pinned_.push_back(p), done_.push_back(e);
+    done_.push_back(e);
   }
   uint8_t* d = static_cast<uint8_t*>(dst);
   const size_t bytes = src.bytes;
@@ -355,8 +363,8 @@ void Uploader::put(void* dst, const TensorView& src) {
       if (t == 1) {
         src.read(off, n, p, 0);
       } else {
-        std::vector<std::thread> ts;
         std::vector<std::exception_ptr> err(t);
+        std::vector<std::jthread> ts;  // joined before `err` goes, also when a later thread cannot be made
         const size_t part = align_up((n + t - 1) / t, 4096);
         for (int k = 1; k < t; ++k) {
           const size_t a = std::min(n, part * k), b = std::min(n, part * (k + 1));
@@ -374,7 +382,7 @@ void Uploader::put(void* dst, const TensorView& src) {
         } catch (...) {
           err[0] = std::current_exception();
         }
-        for (std::thread& th : ts) th.join();
+        for (std::jthread& th : ts) th.join();
         for (const std::exception_ptr& e : err)
           if (e) std::rethrow_exception(e);
       }
@@ -390,6 +398,7 @@ uint8_t* Uploader::scratch(int slot, size_t bytes) {
     if (scratch_[slot]) {
       check(gpu::stream_sync(stream_), "load stream sync");  // the old scratch may still be read
       gpu::device_free(scratch_[slot]);
+      scratch_[slot] = nullptr, scratch_bytes_[slot] = 0;  // the allocation below may be refused
     }
     const size_t n = scratch_slot_bytes(slot, bytes);
     loadprof::Timer tm(loadprof::split().alloc, "alloc scratch", n);
@@ -467,7 +476,9 @@ Fp4Upload upload_nvfp4(Uploader& up, const TensorView& values, const TensorView&
 Fp4Upload upload_nvfp4(const TensorView& values, const TensorView& scales, int N, int K, size_t* bytes,
                        std::vector<void*>& owned, bool allow_codes) {
   Uploader up(owned);
-  return upload_nvfp4(up, values, scales, N, K, bytes, allow_codes);
+  const Fp4Upload u = upload_nvfp4(up, values, scales, N, K, bytes, allow_codes);
+  up.done();
+  return u;
 }
 
 Nvfp4Host quantize_nvfp4(const gpu::bf16* w, int N, int K) {
@@ -483,12 +494,12 @@ Nvfp4Host quantize_nvfp4(const gpu::bf16* w, int N, int K) {
   const int nt = std::clamp(static_cast<int>(std::thread::hardware_concurrency()), 1, 16);
   // Rows [r0, r1) of each thread's share; fn(t, r0, r1).
   auto parallel = [&](auto&& fn) {
-    std::vector<std::thread> ts;
+    std::vector<std::jthread> ts;  // joined also when a later one cannot be made
     for (int t = 0; t < nt; ++t) {
       const int r0 = static_cast<int>(int64_t(N) * t / nt), r1 = static_cast<int>(int64_t(N) * (t + 1) / nt);
       ts.emplace_back([&fn, t, r0, r1] { fn(t, r0, r1); });
     }
-    for (std::thread& th : ts) th.join();
+    for (std::jthread& th : ts) th.join();
   };
   std::vector<float> amax(nt, 0.f);
   parallel([&](int t, int r0, int r1) {

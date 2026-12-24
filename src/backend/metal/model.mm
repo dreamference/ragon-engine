@@ -2,6 +2,7 @@
 #include "backend/metal/model.hpp"
 #include "backend/metal/args.hpp"
 #include "backend/metal/gpu_support.hpp"
+#include "backend/metal/memory_error.hpp"
 #include "backend/metal/projection.hpp"
 
 #include <dispatch/dispatch.h>
@@ -151,7 +152,7 @@ Tensor Checkpoint::get(const std::string& name) {
     }
   }
   b = [q_->dev newBufferWithBytes:p length:(t.bytes ? t.bytes : 16) options:kWeightOpts];
-  if (!b) fail("buffer for " + name);
+  if (!b) throw MemoryError("metal model: no memory for " + name + ", " + std::to_string(t.bytes) + " bytes");
   Queue::wire([b contents], [b length]);
   copied_ += t.bytes;
   t.v = {b, 0};

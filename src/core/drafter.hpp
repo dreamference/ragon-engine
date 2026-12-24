@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "backend/backend.hpp"  // gpu::bf16
+#include "backend/device_blocks.hpp"
 
 #include "core/model.hpp"
 
@@ -66,7 +67,6 @@ class DraftModel {
   // `shared`: the uploader of a load that also places other bytes (Engine: the target, the KV pool), sized by its
   // owner (draft_upload_bytes), who frees its blocks; without one the drafter makes its own.
   DraftModel(const std::string& dir, bool nvfp4_copies, DraftRoundings rounded, Uploader* shared = nullptr);
-  ~DraftModel();
   DraftModel(const DraftModel&) = delete;
   DraftModel& operator=(const DraftModel&) = delete;
 
@@ -95,7 +95,7 @@ class DraftModel {
   const gpu::bf16* norm_ = nullptr;
   const gpu::bf16* pred_ = nullptr;
   const gpu::bf16* succ_ = nullptr;
-  std::vector<void*> allocations_;
+  gpu::DeviceBlocks allocations_;
   size_t bytes_ = 0;
 };
 

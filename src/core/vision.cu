@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "backend/error.hpp"
 #include "core/kernels.cuh"
 #include "core/safetensors.hpp"
 
@@ -16,7 +17,7 @@ namespace ragon {
 namespace {
 
 void check(cudaError_t e, const char* what) {
-  if (e != cudaSuccess) throw std::runtime_error(std::string("vision: ") + what + ": " + cudaGetErrorString(e));
+  if (e != cudaSuccess) gpu::throw_error(e, std::string("vision: ") + what);
 }
 
 constexpr int kChunk = 8192;  // rows per GEMM call into the FP32 scratch
@@ -415,9 +416,8 @@ const __nv_bfloat16* VisionTower::upload(const Checkpoint& ck, const std::string
   for (int64_t d : shape) numel *= d;
   if (t.numel() != numel) throw std::runtime_error("vision: " + name + " has an unexpected shape");
   void* p = nullptr;
-  check(cudaMalloc(&p, t.bytes), "weights");
+  check(owned_.add(&p, t.bytes), "weights");
   check(cudaMemcpy(p, t.data, t.bytes, cudaMemcpyHostToDevice), "weights");
-  owned_.push_back(p);
   weight_bytes_ += t.bytes;
   return static_cast<const __nv_bfloat16*>(p);
 }
@@ -454,9 +454,8 @@ VisionTower::VisionTower(const std::string& model_dir, int max_patches) : max_pa
       for (int r = 0; r < c.hidden; ++r)
         std::memcpy(pad.data() + size_t(r) * c.inter_pad, t.data + size_t(r) * c.inter * 2, size_t(c.inter) * 2);
       void* p = nullptr;
-      check(cudaMalloc(&p, pad.size() * 2), "fc2");
+      check(owned_.add(&p, pad.size() * 2), "fc2");
       check(cudaMemcpy(p, pad.data(), pad.size() * 2, cudaMemcpyHostToDevice), "fc2");
-      owned_.push_back(p);
       weight_bytes_ += pad.size() * 2;
       k.fc2_w = static_cast<const __nv_bfloat16*>(p);
     }
@@ -471,8 +470,7 @@ VisionTower::VisionTower(const std::string& model_dir, int max_patches) : max_pa
 
   auto alloc = [&](size_t bytes) {
     void* p = nullptr;
-    check(cudaMalloc(&p, bytes), "scratch");
-    owned_.push_back(p);
+    check(owned_.add(&p, bytes), "scratch");
     scratch_bytes_ += bytes;
     return p;
   };
@@ -487,10 +485,6 @@ VisionTower::VisionTower(const std::string& model_dir, int max_patches) : max_pa
   pos_idx_ = static_cast<int*>(alloc(4 * P * sizeof(int)));
   pos_wt_ = static_cast<__nv_bfloat16*>(alloc(4 * P * 2));
   rot_pos_ = static_cast<int*>(alloc(2 * P * sizeof(int)));
-}
-
-VisionTower::~VisionTower() {
-  for (void* p : owned_) cudaFree(p);
 }
 
 void VisionTower::linear(const __nv_bfloat16* x, int M, int K, const __nv_bfloat16* w, const __nv_bfloat16* b, int N,

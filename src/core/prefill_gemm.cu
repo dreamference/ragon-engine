@@ -27,6 +27,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "backend/error.hpp"
 #include "core/elem.cuh"
 #include "core/lora_kernels.cuh"
 
@@ -628,7 +629,7 @@ int grid_for(size_t n) { return static_cast<int>(std::min<size_t>((n + 255) / 25
 
 void check_launch(const char* what) {
   const cudaError_t e = cudaGetLastError();
-  if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+  if (e != cudaSuccess) gpu::throw_error(e, what);
 }
 
 template <bool FP4, int BN, int STAGES, bool SWIGLU = false, bool OUT_BF16 = false, bool LORA = false>

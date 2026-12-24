@@ -51,7 +51,6 @@ gpu glm53_linear_launches_blocked
 gpu glm53_linear_launches_row
 host glm53_linear_order
 gpu glm53_linear_wide
-host glm53_load_memory
 gpu glm53_loader
 host glm53_loader_plan_no_gpu
 host glm53_manifest
@@ -91,6 +90,18 @@ gpu kvq8
 host layers
 host layers_selftest
 host link
+host load_memory_ckpts
+host load_memory_drafter
+host load_memory_engine
+host load_memory_engine_images
+host load_memory_glm53_bf16
+host load_memory_glm53_model
+host load_memory_glm53_stage
+host load_memory_glm53_w8
+host load_memory_model
+host load_memory_packed
+host load_memory_uploader
+host load_memory_vision
 host lora
 gpu lora_kernels
 host mac_stage
