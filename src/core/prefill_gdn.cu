@@ -25,6 +25,7 @@
 #include <string>
 #include <type_traits>
 
+#include "backend/error.hpp"
 #include "core/elem.cuh"
 
 namespace ragon::kernels {
@@ -380,7 +381,7 @@ __global__ void __launch_bounds__(kChunkThreads)
 
 void check_launch(const char* what) {
   const cudaError_t e = cudaGetLastError();
-  if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+  if (e != cudaSuccess) gpu::throw_error(e, what);
 }
 
 template <typename InT, typename OutT>

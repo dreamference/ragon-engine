@@ -10,6 +10,7 @@
 #import <Foundation/Foundation.h>
 
 #include <algorithm>
+#include <new>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -179,7 +180,7 @@ static int serve_stdio(Model& m, int ctx, int chunk) {
   return 0;
 }
 
-int main(int argc, char** argv) {
+int main(int argc, char** argv) try {
   @autoreleasepool {
     std::string model, prompts_file, check_file, greedy_out, dump_dir, teacher_file;
     std::vector<std::vector<uint32_t>> prompts;
@@ -497,4 +498,7 @@ int main(int argc, char** argv) {
     if (out) std::fclose(out);
   }
   return 0;
+} catch (const std::bad_alloc& e) {  // a load that finds no memory is a refused start, not an abort
+  std::fprintf(stderr, "ragon-metal-run: %s\n", e.what());
+  return 2;
 }

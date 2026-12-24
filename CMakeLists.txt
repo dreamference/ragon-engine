@@ -560,17 +560,40 @@ add_test(NAME glm53_loader_plan_no_gpu
          COMMAND ragon-glm53-loader-tests ${CMAKE_CURRENT_BINARY_DIR}/glm53_tiny_ckpt plan)
 set_tests_properties(glm53_loader glm53_loader_plan_no_gpu PROPERTIES FIXTURES_REQUIRED glm53_tiny_ckpt)
 set_tests_properties(glm53_loader_plan_no_gpu PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=;HIP_VISIBLE_DEVICES=")
-if(NOT WIN32)  # Memory that runs out in a load keeps its type; the runtime's calls are the test's, by --wrap.
-  add_executable(ragon-glm53-load-memory-tests tests/glm53_load_memory_tests.cpp)
-  target_link_libraries(ragon-glm53-load-memory-tests PRIVATE ragon_core)
-  foreach(call Malloc Free HostAlloc FreeHost Memcpy MemcpyAsync MemsetAsync GetLastError StreamCreateWithFlags
-               StreamDestroy StreamSynchronize EventCreateWithFlags EventDestroy EventSynchronize EventRecord LaunchKernel
-               LaunchKernelExC)
-    target_link_options(ragon-glm53-load-memory-tests PRIVATE -Wl,--wrap=cuda${call})
+if(NOT WIN32)  # A load refused at any device call; the runtime is the test's (GNU ld's --wrap)
+  add_executable(ragon-load-memory-tests tests/load_memory_tests.cpp src/advisor/glm53_stage.cu)
+  target_link_libraries(ragon-load-memory-tests PRIVATE ragon_core)
+  set(load_subjects uploader model drafter vision engine engine_images glm53_bf16 glm53_w8 glm53_model glm53_stage)
+  if(TARGET ragon_packed_half)  # with the encrypted stage link only
+    target_sources(ragon-load-memory-tests PRIVATE tests/load_memory_packed.cu)
+    target_compile_definitions(ragon-load-memory-tests PRIVATE RAGON_LOAD_MEMORY_PACKED)
+    target_link_libraries(ragon-load-memory-tests PRIVATE ragon_packed_half)
+    list(APPEND load_subjects packed)
+  endif()
+  foreach(call cudaMalloc cudaFree cudaHostAlloc cudaFreeHost cudaMallocFromPoolAsync cudaFreeAsync cudaMemPoolCreate
+               cudaMemPoolDestroy cudaMemPoolSetAttribute cudaMemcpy cudaMemcpyAsync cudaMemset cudaMemsetAsync
+               cudaMemGetInfo cudaGetLastError cudaPeekAtLastError cudaStreamCreateWithFlags cudaStreamCreateWithPriority
+               cudaDeviceGetStreamPriorityRange cudaStreamDestroy cudaStreamSynchronize cudaDeviceSynchronize
+               cudaEventCreate cudaEventCreateWithFlags cudaEventDestroy cudaEventSynchronize cudaEventRecord
+               cudaGetDevice cudaDeviceGetAttribute cudaFuncSetAttribute cudaLaunchKernel __cudaLaunchKernel
+               __cudaGetKernel cudaLaunchKernelExC cuDeviceGet cuDeviceGetDevResource cuDevSmResourceSplitByCount
+               cuDevResourceGenerateDesc cuGreenCtxCreate cuGreenCtxDestroy cuGreenCtxStreamCreate cuGetErrorString)
+    target_link_options(ragon-load-memory-tests PRIVATE -Wl,--wrap=${call})
   endforeach()
-  add_test(NAME glm53_load_memory COMMAND ragon-glm53-load-memory-tests ${CMAKE_CURRENT_BINARY_DIR}/glm53_tiny_ckpt)
-  set_tests_properties(glm53_load_memory PROPERTIES FIXTURES_REQUIRED glm53_tiny_ckpt
-                       ENVIRONMENT "CUDA_VISIBLE_DEVICES=")
+  add_test(NAME load_memory_ckpts COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/tiny_load_ckpts.py
+           ${CMAKE_CURRENT_BINARY_DIR}/load_memory_ckpts)
+  set_tests_properties(load_memory_ckpts PROPERTIES FIXTURES_SETUP load_memory_ckpts)
+  foreach(subject ${load_subjects})
+    if(subject MATCHES "glm53")
+      set(ckpts glm53_tiny_ckpt)
+    else()
+      set(ckpts load_memory_ckpts)
+    endif()
+    add_test(NAME load_memory_${subject}
+             COMMAND ragon-load-memory-tests ${subject} ${CMAKE_CURRENT_BINARY_DIR}/${ckpts})
+    set_tests_properties(load_memory_${subject} PROPERTIES FIXTURES_REQUIRED ${ckpts} PROCESSORS 6
+                         ENVIRONMENT "CUDA_VISIBLE_DEVICES=")
+  endforeach()
 endif()
 # The blocked BF16 projection for prompt chunks: its bits are the row kernel's, so it needs the same flag
 # (glm53_linear and
