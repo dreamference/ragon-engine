@@ -2903,6 +2903,73 @@ void test_release_log() {
     is(log.line(), line(1, 1), what);
     is(log.rest(), "", what + ", nothing more");
   }
+  // `end` returns whether the log is full or not; one that waits is a failure, and the reader lets it go on.
+  const auto in_time = [&](LogPipe& log, const std::function<void()>& end, const std::string& what) {
+    auto done = std::async(std::launch::async, end);
+    expect(done.wait_for(Ms(3000)) == std::future_status::ready, what + " does not wait for the log's reader");
+    while (done.wait_for(Ms(5)) != std::future_status::ready) log.rest();
+    done.get();
+  };
+  // A driver that ends, or is made anew after a lost link, and a stage that stops and then ends have no next request to
+  // write the kept line at: each writes it if the log has room by then. A log that stays full loses it, for none waits.
+  for (const bool paired : {false, true})
+  for (const bool drained : {true, false}) {
+    const std::string what = std::string("release log, a driver that ends, ") + (paired ? "its link lost" : "one process") +
+                             (drained ? ", the reader goes on before" : ", the reader paused");
+    Stage1 s1(k1, k0, 0, 4);
+    std::unique_ptr<Link> link;
+    if (paired) link = std::make_unique<Link>(config(0, false, k0, k1, s1.link->port()));
+    expect(!paired || link->wait_up(Ms(3000)), what + ": the link comes up");
+    Standin st(0, paired ? 0 : 1, 4);
+    auto d = std::make_unique<Driver>(st, link.get());
+    LogPipe log;
+    log.fill();
+    st.fail_closes = 1;
+    st.before_tokens = [&] {
+      if (st.rows_run() <= p.size() + 2) return;
+      if (!paired) throw std::runtime_error("a fault");
+      link->abort_epoch(link->epoch());
+    };
+    Answer a;
+    in_time(log, [&] { a = d->generate(p, gen(12)); }, what + ": the failed answer");
+    st.before_tokens = {};
+    expect(a.end == Answer::End::kFailed && !st.open_count() && !st.fail_closes, what + ": the answer fails, " + a.why);
+    if (drained) is(log.rest(), "", what + ": before it ends");
+    in_time(log, [&] { d.reset(); }, what + ": its end");
+    is(log.rest(), drained ? line(0, 1) + "\n" : "", what);
+    expect(!paired || link->wait_up(Ms(3000)), what + ": the link comes up again");
+    d = std::make_unique<Driver>(st, link.get());
+    expect(good(d->generate(p, gen(12))), what + ": the next driver's answer is whole");
+    d.reset();
+    is(log.rest(), "", what + ", the next driver");
+  }
+  enum class Reader { kReads, kPausedToTheStop, kPaused };
+  for (const Reader reader : {Reader::kReads, Reader::kPausedToTheStop, Reader::kPaused}) {
+    const std::string what = std::string("release log, run() after stop(), the reader ") +
+                             (reader == Reader::kReads ? "reads" : reader == Reader::kPaused ? "paused" : "paused until then");
+    Link listen(config(1, true, k1, k0, 0));
+    Standin last(1, 1, 4), st(0, 0, 4);
+    auto server = std::make_unique<StageServer>(last, listen);
+    std::thread serving([&] { server->run(); });
+    Link link(config(0, false, k0, k1, listen.port()));
+    Driver d(st, &link);
+    expect(link.wait_up(Ms(3000)), what + ": the link comes up");
+    LogPipe log;
+    if (reader != Reader::kReads) log.fill();
+    last.fail_closes = 1;
+    st.before_tokens = [&] {
+      if (st.rows_run() <= p.size() + 2 || !serving.joinable()) return;
+      server->stop();
+      serving.join();
+    };
+    Answer a;
+    in_time(log, [&] { a = d.generate(p, gen(12)); }, what + ": the stop");
+    if (serving.joinable()) server->stop(), serving.join();
+    expect(a.end == Answer::End::kFailed && !last.open_count() && !last.fail_closes, what + ": the stop ends the answer");
+    if (reader != Reader::kPaused) is(log.rest(), reader == Reader::kReads ? line(1, 1) + "\n" : "", what + ", at its return");
+    in_time(log, [&] { server.reset(); }, what + ": the stage's end");
+    is(log.rest(), reader == Reader::kPausedToTheStop ? line(1, 1) + "\n" : "", what + ", at the stage's end");
+  }
   for (const int stage : {0, 1}) {  // the session whose restore failed is closed too, and its release may fail
     const std::string what = "release log, stage " + std::to_string(stage) + "'s failed restore";
     ReusePair r;

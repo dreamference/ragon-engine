@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -196,9 +197,9 @@ int main(int argc, char** argv) {
     Receiver last(argv[1], 0, 0, 4, full ? 8 : 4096, form, 1, std::vector<std::string>{}, 3);
     TokenRows first(last, full ? 8 : 4096);
     ragon::link::Link listen(config(1, 0, last.row_bytes()));
-    StageServer server(last, listen);
-    std::thread serving([&] { server.run(); });
-    LogPipe log;
+    LogPipe log;  // before the server: its end writes to it too
+    auto server = std::make_unique<StageServer>(last, listen);
+    std::thread serving([&] { server->run(); });
     int lost = 0;
     {
       ragon::link::Link dial(config(0, listen.port(), last.row_bytes()));
@@ -239,8 +240,9 @@ int main(int argc, char** argv) {
       if (last.pending) fail(name + ": " + std::to_string(last.pending) + " closes left an error behind");
       if (lost < 5) fail(name + ": too few releases to fail");
     }
-    server.stop();
+    server->stop();
     serving.join();
+    server.reset();
     if (const std::string text = log.rest(); !text.empty()) fail(name + ": the log says more: \"" + text + "\"");
     std::printf("%s: %d releases failed on the receiving stage\n", name.c_str(), lost);
 #endif
