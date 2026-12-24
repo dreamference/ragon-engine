@@ -192,29 +192,45 @@ static bool site_fails() {
   return true;
 }
 
+// A failure of this test, until its last handler has ended: a connection it ends is down by then (Spared::calm()).
+static std::atomic<int> g_unhandled{0};
+struct Failure : std::bad_alloc {
+  Failure() { ++g_unhandled; }
+  Failure(const Failure& o) : std::bad_alloc(o) { ++g_unhandled; }
+  ~Failure() override { --g_unhandled; }
+};
+struct Deciding {  // calm() misses no failure between its decision and its throw
+  Deciding() { ++g_sites_in; }
+  ~Deciding() { --g_sites_in; }
+};
+
 void* operator new(std::size_t n) {
   ++t_allocs;
   if (g_fail_thread.load(std::memory_order_relaxed) == std::this_thread::get_id()) {
+    const Deciding deciding;
     if (g_fail_nth.load(std::memory_order_relaxed) > 0 && g_fail_nth.fetch_sub(1) == 1) {
       ++g_fail_fired;
-      throw std::bad_alloc();
+      throw Failure();
     }
-    if (g_fail_on.load(std::memory_order_relaxed) && g_fail_fired.load() > 0) throw std::bad_alloc();
+    if (g_fail_on && g_fail_fired.load() > 0) throw Failure();
   }
   if (!t_spared && g_any_all.load(std::memory_order_relaxed)) {
-    note_fault();
-    throw std::bad_alloc();
+    const Deciding deciding;
+    if (g_any_all) {
+      note_fault();
+      throw Failure();
+    }
   }
   if (!t_spared && g_sites_on.load(std::memory_order_relaxed)) {
-    ++g_sites_in;
+    const Deciding deciding;
     const auto only = g_sites_thread.load();
-    const bool fails = g_sites_on && (only == std::thread::id{} || only == std::this_thread::get_id()) && site_fails();
-    if (fails && g_lasting && ++g_fail_fired == 1) {  // the first failure's thread has no memory from here on
-      g_fail_thread = std::this_thread::get_id();
-      g_fail_on = true;
+    if (g_sites_on && (only == std::thread::id{} || only == std::this_thread::get_id()) && site_fails()) {
+      if (g_lasting && ++g_fail_fired == 1) {  // the first failure's thread has no memory from here on
+        g_fail_thread = std::this_thread::get_id();
+        g_fail_on = true;
+      }
+      throw Failure();
     }
-    --g_sites_in;
-    if (fails) throw std::bad_alloc();
   }
   if (void* p = std::malloc(n ? n : 1)) return p;
   throw std::bad_alloc();
@@ -702,13 +718,17 @@ struct Spared {
     calm();
     t_spared = false;
   }
+  // No allocation fails from here on, and what failed before has had its effect: a connection that a failure ends is no
+  // longer up. Without the last wait a trial could take the connection that came back for the one that stays, while the
+  // failure of its first PING was still on its way to the link's handler.
   static void calm() {
     g_sites_on = false;
-    while (g_sites_in) std::this_thread::yield();
     g_any_all = false;
+    while (g_sites_in) std::this_thread::yield();  // the last that may still make a thread fail from there on
     g_fail_nth = 0;
     g_fail_on = false;
     g_fail_thread = std::thread::id{};
+    while (g_sites_in || g_unhandled) std::this_thread::yield();
   }
 };
 
@@ -4744,6 +4764,27 @@ void test_sweep_places() {
   });
   expect(w.sites == int(kPlaces) && w.bad.empty(), "sweep places: one trial met " + std::to_string(w.sites) +
                                                        " new places and failed each" + because(w.bad));
+  for (const bool lasting : {false, true}) {
+    bool handled = true;
+    w = sweep(lasting, [&]() -> std::string {
+      std::atomic<bool> done{false};
+      arm();
+      std::thread t([&] {
+        try {
+          ::operator delete(::operator new(1));
+        } catch (const std::bad_alloc&) {
+          std::this_thread::sleep_for(Ms(20));
+          done = true;
+        }
+      });
+      soon([] { return faulted(); }, Ms(50));
+      Spared::calm();
+      handled &= done || !faulted();
+      t.join();
+      return "";
+    });
+    expect(w.sites > 0 && handled, "sweep places: a trial's failures are handled before it looks");
+  }
   // Four threads allocate at the same moment, each round at places of its own that failed before; then with the first
   // failure's thread out of memory, where one of the four fails and what the others met behind it does not count.
   forget_sites();
