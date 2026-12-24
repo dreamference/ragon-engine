@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "serve/session_store.hpp"
+#include "temp_dir.hpp"
 
 // The store's room is a part of the drive's free space, and it leaves the last GiB alone. The free space of this
 // machine's /tmp is whatever its other programs leave, so the store asks this program instead.
@@ -116,8 +117,7 @@ SessionStore::Options opts(const std::string& dir, uint64_t ns = 7, uint64_t quo
 }  // namespace
 
 int main() {
-  char tmpl[] = "/tmp/session-store-test-XXXXXX";
-  const std::string dir = mkdtemp(tmpl);
+  const std::string dir = make_temp_dir("session-store-test");
   expect(ragon::crc32c("123456789", 9) == 0xE3069283u, "CRC32C of the standard check string");
   expect(ragon::crc32c("56789", 5, ragon::crc32c("1234", 4)) == 0xE3069283u, "CRC32C continued over two pieces");
   const std::array<int32_t, 8> sc{1, 2, 3, 4, 5, 6, 7, 8};

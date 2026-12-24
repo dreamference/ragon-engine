@@ -127,6 +127,8 @@ if(CMAKE_SYSTEM_NAME MATCHES "^(Linux|Darwin)$")
   add_executable(ragon-link-tests tests/link_tests.cpp)
   target_link_libraries(ragon-link-tests PRIVATE ragon_link)
   add_test(NAME link COMMAND ragon-link-tests)
+  add_test(NAME link_temp_dir COMMAND ${CMAKE_COMMAND} -DPROG=$<TARGET_FILE:ragon-link-tests> -DARG=keys
+           -DWORK=${CMAKE_CURRENT_BINARY_DIR}/temp_dir_link -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/temp_dir_check.cmake)
 endif()
 if(UNIX)
   add_executable(ragon-link-probe tools/ragon_link_probe.cpp)
