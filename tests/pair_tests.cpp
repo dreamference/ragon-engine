@@ -36,9 +36,6 @@
 #include <dlfcn.h>
 #include <execinfo.h>
 #include <unistd.h>
-#ifdef __linux__
-#include <sys/syscall.h>
-#endif
 #endif
 
 #include <openssl/ssl.h>
@@ -279,7 +276,7 @@ template struct Reveal<&StageServer::model_mu_>;
 template struct Reveal<&Link::mu_>;
 template struct Reveal<&Link::events_>;
 template struct Reveal<&Link::pending_deadline_>;
-template struct Reveal<&Link::cv_>;
+template struct Reveal<&Link::up_waiters_>;
 template struct Reveal<&Link::owner_count_>;
 
 namespace {
@@ -4513,27 +4510,10 @@ bool acknowledged_once(const LinkStats& before, const LinkStats& now) {
          now.connections == before.connections + 1;
 }
 
-// The calling thread's number for asleep_on(), not 0.
-int thread_number() {
-#ifdef __linux__
-  return int(syscall(SYS_gettid));
-#else
-  return 1;
-#endif
-}
-
-// Whether that thread is blocked on `cv` now, as the kernel says: in a futex call on an address inside it. Elsewhere
-// than on Linux nothing tells, and the thread's own word that it is about to wait must do.
-bool asleep_on(int thread, const std::condition_variable& cv) {
-#ifdef __linux__
-  std::ifstream in("/proc/self/task/" + std::to_string(thread) + "/syscall");
-  std::string call, address;
-  if (!(in >> call >> address) || call != std::to_string(SYS_futex)) return false;
-  const uintptr_t at = std::stoull(address, nullptr, 16), start = reinterpret_cast<uintptr_t>(&cv);
-  return at >= start && at < start + sizeof(cv);
-#else
-  return thread != 0 && &cv != nullptr;
-#endif
+// Threads blocked in the link's wait_up(). The count changes under the link's mutex, which the wait alone lets go of.
+uint32_t waiting_up(Link& link) {
+  std::lock_guard lock(link.*Private<std::mutex Link::*>::get());
+  return link.*Private<uint32_t Link::*>::get();
 }
 
 // The connection is lost with two conversations that ran on it, while no request reads the driver's link: an idle
@@ -4560,17 +4540,12 @@ void test_sibling_loss() {
     // end acts on it.
     hold = true;
     expect(observed([&] { return held.load(); }), name + "the link's thread is held");
-    const auto near = r.l0->stats(), far = r.s1->link->stats();
+    const auto driver_was = r.l0->stats(), stage_was = r.s1->link->stats();
     r.l0->abort_epoch(a.epoch);
-    std::atomic<int> waiter{0};
-    auto up = std::async(std::launch::async, [&] {
-      waiter = thread_number();
-      return r.l0->wait_up(Ms(20000)) ? r.l0->epoch() : 0;
-    });
-    const auto& cv = (*r.l0).*Private<std::condition_variable Link::*>::get();
-    expect(observed([&] { return waiter && asleep_on(waiter, cv); }, Ms(10000)) &&
+    auto up = std::async(std::launch::async, [&] { return r.l0->wait_up(Ms(20000)) ? r.l0->epoch() : 0; });
+    expect(observed([&] { return waiting_up(*r.l0) == 1; }, Ms(10000)) &&
                up.wait_for(Ms(0)) == std::future_status::timeout &&
-               r.l0->stats().releases == near.releases && r.s1->link->stats().releases == far.releases &&
+               r.l0->stats().releases == driver_was.releases && r.s1->link->stats().releases == stage_was.releases &&
                r.s1->model.open_count() == 2,
            name + "a thread is blocked in wait_up(), nothing is released yet");
     release.set_value();
@@ -4579,7 +4554,8 @@ void test_sibling_loss() {
     const uint32_t now = up.get();
     expect(woke && now && now != a.epoch, name + "the waiting thread gets the new connection");
     const auto once = [&] {
-      return acknowledged_once(near, r.l0->stats()) && acknowledged_once(far, r.s1->link->stats()) && both_up(r, a.epoch);
+      return acknowledged_once(driver_was, r.l0->stats()) && acknowledged_once(stage_was, r.s1->link->stats()) &&
+             both_up(r, a.epoch);
     };
     expect(observed(once) && r.l0->epoch() == now, name + "each end acknowledges the loss once");
     expect(model.open_count() == 0 && r.s1->model.open_count() == 0, name + "both models are empty");
@@ -4627,11 +4603,11 @@ void test_sibling_loss() {
   expect(observed([&] { return held && model.rows_run() == 3 * kReuseChunk && r.l0->stats().blocked_sends == 1; }) &&
              r.s1->model.open_count() == 2,
          name + "the other one waits for credit, both ran on stage 1");
-  const auto near = r.l0->stats(), far = r.s1->link->stats();
-  r.l0->abort_epoch(near.epoch);
+  const auto driver_was = r.l0->stats(), stage_was = r.s1->link->stats();
+  r.l0->abort_epoch(driver_was.epoch);
   const bool woke = sending.wait_for(Ms(10000)) == std::future_status::ready &&
                     answering.wait_for(Ms(10000)) == std::future_status::ready;
-  expect(woke && r.s1->link->stats().releases == far.releases && r.s1->model.open_count() == 2,
+  expect(woke && r.s1->link->stats().releases == stage_was.releases && r.s1->model.open_count() == 2,
          name + "the loss ends both requests while stage 1 is still inside its run");
   release.set_value();
   for (auto* request : {&sending, &answering}) {
@@ -4640,7 +4616,8 @@ void test_sibling_loss() {
            name + (request == &sending ? "the blocked" : "the waiting") + " request ends with peer_lost (" + a.why + ")");
   }
   const auto once = [&] {
-    return acknowledged_once(near, r.l0->stats()) && acknowledged_once(far, r.s1->link->stats()) && both_up(r, near.epoch);
+    return acknowledged_once(driver_was, r.l0->stats()) && acknowledged_once(stage_was, r.s1->link->stats()) &&
+           both_up(r, driver_was.epoch);
   };
   expect(observed(once), name + "each end acknowledges the loss once");
   expect(sibling_model.open_count() == 0 && model.open_count() == 0 && r.s1->model.open_count() == 0,
