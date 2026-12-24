@@ -1506,8 +1506,8 @@ void test_chain_wake() {
 }
 
 // A peer that says nothing after it connected is dropped when the handshake's time is over: a stage that
-// listens then takes the next connection, one that dials tries again. The silent ends close before the Links
-// do, so a Link that waits for them for good fails here and does not hang.
+// listens then takes the next connection, one that dials tries again. stop() does not wait for that time. The silent
+// ends close before the Links do, so a Link that waits for them for good fails here and does not hang.
 void test_silent_peer() {
   using Time = std::chrono::steady_clock;
   const Ms allowed(500), bound(5000);
@@ -1573,6 +1573,20 @@ void test_silent_peer() {
     expect(again != net::invalid, "silent peer: the dialling stage tries again");
     for (const auto fd : {silent, again}) if (fd != net::invalid) net::close(fd);
     peer.reset();
+  }
+  {
+    auto peer = std::make_unique<Squatter>(0);
+    auto c = config(0, false, k0, k1, port_of(peer->fd));
+    c.handshake_timeout = Ms(600000);
+    Link dials(c);
+    const auto silent = caller(peer->fd);
+    char first;
+    expect(silent != net::invalid && recv(silent, &first, 1, 0) == 1, "silent peer: inside a handshake");
+    auto stopped = std::async(std::launch::async, [&] { dials.stop(); });
+    expect(stopped.wait_for(bound) == std::future_status::ready, "silent peer: stop() cuts the handshake");
+    if (silent != net::invalid) net::close(silent);
+    peer.reset();
+    stopped.get();
   }
 }
 
