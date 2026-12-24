@@ -165,6 +165,7 @@
 /tests/server/tiny_app_server.py @dreamference/engine
 /tests/server/relay.py @dreamference/engine
 /tests/server/test_clean_relay.py @dreamference/engine
+/tests/telemetry/request-log.txt @dreamference/engine
 /tests/server/tiny_request_span.py @dreamference/engine
 /tests/check_ctest_classes.py @dreamference/engine
 /cmake/ctest_classes.cmake @dreamference/engine
