@@ -5,7 +5,7 @@ import re
 
 import pytest
 
-from tiny_recall import RECORDS, SPECIAL, VOCAB, cycle, prompt, walk, write_target
+from tiny_recall import (RECORDS, SPECIAL, SYMBOLS, VOCAB, cycle, prompt, walk, write_drafter, write_target)
 from tiny_server import running_server
 
 CONTEXT, SESSIONS, LENGTH, TOKENS = 1024, 8, 512, 60
@@ -16,12 +16,20 @@ FLAGS = ["--sessions", str(SESSIONS), "--batch", str(SESSIONS), "--max-context",
 def target(tmp_path_factory):
     path = tmp_path_factory.mktemp("target")
     write_target(path, CONTEXT)
+    write_drafter(path / "drafter")
     return path
 
 
 @pytest.fixture(scope="module")
 def plain(target):
     with running_server(target, *FLAGS) as client:
+        yield client
+
+
+@pytest.fixture(scope="module")
+def drafting(target):
+    """A drafter, and no API key."""
+    with running_server(target, *FLAGS, "--draft", str(target / "drafter"), "--draft-head", "full") as client:
         yield client
 
 
@@ -113,3 +121,31 @@ def test_eight_choices_equal_the_single_answer_and_share_the_prompt(plain):
     name = "sglang:%s_tokens_total"
     assert end[name % "prompt"] - start[name % "prompt"] == 8 * length
     assert end[name % "cached"] - start[name % "cached"] == 7 * length
+
+
+def runs() -> list:
+    """A cycle through the alphabet in order, which the drafter guesses right."""
+    return list(zip(SYMBOLS, SYMBOLS[1:] + SYMBOLS[:1]))
+
+
+def test_metrics_count_each_request(drafting):
+    """The names are those that bench/replay/replay.py and the node's monitor and profiler read."""
+    text = prompt(runs(), LENGTH, 4)
+    length, states, cached = len(ids_of(text)), [metrics(drafting)], []
+    for _ in range(2):
+        usage = complete(drafting, text)["usage"]
+        cached.append(usage["prompt_tokens_details"]["cached_tokens"])
+        states.append(metrics(drafting))
+    assert cached[0] == 0 < cached[1]
+    for before, after, reused in zip(states, states[1:], cached):
+        moved = {name: after[name] - before[name] for name in after}
+        assert moved["sglang:prompt_tokens_total"] == length
+        assert moved["sglang:cached_tokens_total"] == reused
+        assert moved["sglang:generation_tokens_total"] == TOKENS
+        assert moved["sglang:e2e_request_latency_seconds_count"] == 1
+        assert moved["sglang:time_to_first_token_seconds_count"] == 1
+        assert 0 < moved["sglang:time_to_first_token_seconds_sum"] < moved["sglang:e2e_request_latency_seconds_sum"]
+        assert 0 < moved["sglang:spec_verify_calls_total"] < TOKENS  # a pass that takes a draft gives several tokens
+        assert 0 < moved["ragon:spec_accepted_tokens_total"] <= moved["ragon:spec_drafted_tokens_total"]
+    assert states[-1]["sglang:max_total_num_tokens"] == SESSIONS * CONTEXT
+    assert states[-1]["ragon:sessions"] == SESSIONS and 1 <= states[-1]["ragon:sessions_resident"] <= SESSIONS
