@@ -51,6 +51,7 @@ gpu glm53_linear_launches_blocked
 gpu glm53_linear_launches_row
 host glm53_linear_order
 gpu glm53_linear_wide
+host glm53_load_memory
 gpu glm53_loader
 host glm53_loader_plan_no_gpu
 host glm53_manifest
