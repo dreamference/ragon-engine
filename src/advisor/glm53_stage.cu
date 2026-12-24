@@ -1,6 +1,7 @@
 #include "advisor/glm53_stage.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <stdexcept>
 #include <string>
 
@@ -120,7 +121,11 @@ gpu::Error Glm53StageModel::release(uint32_t id) {
   return e;
 }
 
-void Glm53StageModel::close(uint32_t id) { (void)release(id); }
+void Glm53StageModel::close(uint32_t id) {
+  if (const gpu::Error e = release(id); e != gpu::kSuccess)
+    std::fprintf(stderr, "glm53 stage %d: conversation %u: release failed (%s): its memory may not be back\n",
+                 w_->stage().index, id, gpu::error_name(e));
+}
 
 void Glm53StageModel::settle() {
   check(gpu::stream_sync(nullptr), "a request's work");

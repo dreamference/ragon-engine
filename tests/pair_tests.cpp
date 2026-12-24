@@ -2739,9 +2739,6 @@ void test_reuse_restore_fail() {
   g_kv_sensitive = false;
 }
 
-// A stage without device memory for a session answers oom on either stage, at the conversation's start as after a failed
-// restore, with the device's text; the next request resumes from the same store. Without a store (the default) too: the
-// next request reads its whole prompt.
 // Work that failed after its answer's last read belongs to that request: it ends with oom and the next one gives the
 // whole answer. Each stage waits for it once a request, not once a step: the driver's at the end, the head's only in an
 // answer without room for a draft, before that answer leaves.
@@ -2795,6 +2792,10 @@ void test_end_oom() {
     }
   }
 }
+
+// A stage without device memory for a session answers oom on either stage, at the conversation's start as after a failed
+// restore, with the device's text; the next request resumes from the same store. Without a store (the default) too: the
+// next request reads its whole prompt.
 void test_open_oom() {
   ReusePair r;
   const auto p = prompt_of(24, 5);

@@ -4,16 +4,28 @@
 // answer ends with oom, and the same request at once again gives the answer of the run without a failure, tokens, gaps
 // and digests. In both weight forms, with room in the context and with an answer that fills it: no draft is read there, so
 // nothing but the request's end waits for its last kernels.
+// A release that fails on the receiving stage of a pair comes after the answer has left: the answer stays right, the
+// stage writes one line, and the next two requests are exact. Each release of a conversation fails once.
 // Usage: CKPT_DIR
+#include <unistd.h>
+
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <map>
+#include <mutex>
+#include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
 #include "advisor/glm53_stage.hpp"
 #include "advisor/pair.hpp"
 #include "device_faults.hpp"
+#include "link/link.hpp"
 
 using namespace ragon::advisor;
 
@@ -27,6 +39,105 @@ bool same(const Answer& a, const Answer& b) {
          std::memcmp(&a.picks[i].gap, &b.picks[i].gap, 4) == 0;
   return ok;
 }
+
+// Stage 0 without a model: a row carries its token. With it the receiving stage below, which has every layer of the
+// checkpoint, gives the answer of one process.
+class TokenRows final : public StageModel {
+ public:
+  TokenRows(const Glm53StageModel& next, uint64_t context) : next_(next), context_(context) {}
+  uint32_t row_bytes() const override { return next_.row_bytes(); }
+  uint32_t max_rows() const override { return next_.max_rows(); }
+  bool has_embed() const override { return true; }
+  bool has_head() const override { return false; }
+  void open(uint32_t id) override { at_[id] = 0; }
+  void close(uint32_t id) override { at_.erase(id); }
+  bool knows(uint32_t id) const override { return at_.count(id) != 0; }
+  uint64_t position(uint32_t id) const override { return at_.at(id); }
+  uint64_t max_context() const override { return context_; }
+  uint32_t vocab() const override { return next_.vocab(); }
+  void run_tokens(uint32_t id, const uint32_t* tokens, uint32_t n) override {
+    last_.assign(tokens, tokens + n);
+    at_.at(id) += n;
+  }
+  void read_rows(uint8_t* rows) override {
+    std::memset(rows, 0, last_.size() * row_bytes());
+    for (size_t i = 0; i < last_.size(); ++i) std::memcpy(rows + i * row_bytes(), &last_[i], 4);
+  }
+  void rewind(uint32_t id, uint64_t pos) override { at_.at(id) = pos; }
+  void run_rows(uint32_t, const uint8_t*, uint32_t) override { throw std::logic_error("stage 0 takes tokens"); }
+  std::vector<Pick> picks(uint32_t) override { throw std::logic_error("stage 0 has no head"); }
+  void draft(uint32_t, uint32_t, const uint32_t*, uint32_t, uint32_t*) override { throw std::logic_error("no drafts"); }
+
+ private:
+  const Glm53StageModel& next_;
+  uint64_t context_;
+  std::map<uint32_t, uint64_t> at_;
+  std::vector<uint32_t> last_;
+};
+
+// The receiving stage: the shipped one, whose release fails at the device call `fail_at` names.
+class Receiver final : public Glm53StageModel {
+ public:
+  using Glm53StageModel::Glm53StageModel;
+  bool has_embed() const override { return false; }
+  void run_rows(uint32_t id, const uint8_t* rows, uint32_t n) override {
+    std::vector<uint32_t> tokens(n);
+    for (uint32_t i = 0; i < n; ++i) std::memcpy(&tokens[i], rows + size_t(i) * row_bytes(), 4);
+    run_tokens(id, tokens.data(), n);
+  }
+  void close(uint32_t id) override {
+    const bool open = knows(id);
+    const std::lock_guard<std::mutex> lock(mu);
+    if (open && fail_at >= 0) {
+      int calls = std::exchange(fail_at, -1);
+      const Failing f(calls);
+      Glm53StageModel::close(id);
+    } else {
+      Glm53StageModel::close(id);
+    }
+    if (!open) return;
+#ifdef RAGON_FAIL_DEVICE_CALLS
+    if (g_pending || cudaPeekAtLastError() != cudaSuccess) ++pending;  // both only look
+#endif
+    last = id, ++closed;
+    cv.notify_all();
+  }
+  std::mutex mu;
+  std::condition_variable cv;
+  int fail_at = -1, closed = 0, pending = 0;
+  uint32_t last = 0;
+};
+
+ragon::link::LinkConfig config(uint32_t stage, uint16_t port, uint32_t row_bytes) {
+  ragon::link::Ed25519Key own{}, peer{};
+  own[0] = uint8_t(stage), peer[0] = uint8_t(1 - stage);
+  ragon::link::LinkConfig c;
+  c.listen = stage == 1, c.host = "127.0.0.1", c.port = port;
+  c.key = ragon::link::key_from_seed(own), c.pinned = {ragon::link::key_from_seed(peer).pub};
+  c.me.build = "test", c.me.manifest = "test", c.me.row_bytes = row_bytes, c.me.stage = stage;
+  c.dead_after = ragon::link::Ms(30000);
+  return c;
+}
+
+// What the process writes to stderr while this lives.
+class Stderr {
+ public:
+  Stderr() : file_(std::tmpfile()), old_(dup(2)) {
+    if (!file_ || old_ < 0 || dup2(fileno(file_), 2) < 0) std::abort();
+  }
+  ~Stderr() { dup2(old_, 2), ::close(old_), std::fclose(file_); }
+  std::string text() {
+    std::string s;
+    char b[512];
+    std::rewind(file_);
+    for (size_t n; (n = std::fread(b, 1, sizeof b, file_)) > 0;) s.append(b, n);
+    return s;
+  }
+
+ private:
+  std::FILE* file_;
+  int old_;
+};
 
 }  // namespace
 
@@ -91,6 +202,56 @@ int main(int argc, char** argv) {
     const Answer next = driver.generate(prompt, g);
     if (!same(next, want))
       fail(name + ", a failed close: the next request: " + (next.why.empty() ? "another answer" : next.why));
+#ifdef RAGON_FAIL_DEVICE_CALLS
+    Receiver last(argv[1], 0, 0, 4, full ? 8 : 4096, form, 1, std::vector<std::string>{}, 3);
+    TokenRows first(last, full ? 8 : 4096);
+    ragon::link::Link listen(config(1, 0, last.row_bytes()));
+    StageServer server(last, listen);
+    std::thread serving([&] { server.run(); });
+    int lost = 0;
+    {
+      ragon::link::Link dial(config(0, listen.port(), last.row_bytes()));
+      Driver pair(first, &dial);
+      if (!dial.wait_up(ragon::link::Ms(8000))) fail(name + ": the pair's link does not come up");
+      // One answer with its conversation closed on both stages; `text` is what the log says meanwhile.
+      const auto request = [&](int fail_at, std::string* text) {
+        Stderr log;
+        std::unique_lock<std::mutex> lock(last.mu);
+        const int before = last.closed;
+        last.fail_at = fail_at;
+        lock.unlock();
+        const Answer a = pair.generate(prompt, g);
+        lock.lock();
+        if (!last.cv.wait_for(lock, std::chrono::seconds(10), [&] { return last.closed > before; }))
+          fail(name + ": the receiving stage does not close");
+        *text = log.text();
+        return a;
+      };
+      std::string text;
+      if (const Answer a = request(-1, &text); !same(a, want) || !text.empty())
+        fail(name + ", the pair without a failure: " + (a.why.empty() ? "another answer" : a.why) + ", log: " + text);
+      for (;; ++lost) {
+        const int before = g_failed_frees;
+        const Answer a = request(lost, &text);
+        if (g_failed_frees == before) break;  // a release has no such call
+        const std::string call = name + ", the receiving stage's release " + std::to_string(lost);
+        const std::string line = "glm53 stage 1: conversation " + std::to_string(last.last) +
+                                 ": release failed (cudaErrorMemoryAllocation): its memory may not be back\n";
+        if (!same(a, want)) fail(call + ": " + (a.why.empty() ? "another answer" : a.why));
+        if (text != line) fail(call + ": the log says \"" + text + "\"");
+        for (int i = 1; i <= 2; ++i) {
+          const Answer after = request(-1, &text);
+          if (!same(after, want) || !text.empty())
+            fail(call + ": request " + std::to_string(i) + " after it: " + (after.why.empty() ? "" : after.why) + text);
+        }
+      }
+      if (last.pending) fail(name + ": " + std::to_string(last.pending) + " closes left an error behind");
+      if (lost < 5) fail(name + ": too few releases to fail");
+    }
+    server.stop();
+    serving.join();
+    std::printf("%s: %d releases failed on the receiving stage\n", name.c_str(), lost);
+#endif
   }
   std::printf(failures ? "%d FAILED\n" : "all passed\n", failures);
   return failures != 0;
