@@ -96,7 +96,7 @@ void check_shared_pressure(StageMemory memory, size_t planned) {
 void check_dedicated_usage(StageMemory memory, size_t planned) {
   constexpr long long mib = 1LL << 20;
   auto reading = [&](long long second, bool second_valid, long long shared = 4096LL << 20, bool first = true) {
-    return ragon::gpu::adapter_dedicated_usage(true, [&](auto visit) {
+    return ragon::gpu::adapter_dedicated_usage([&](auto visit) {
       if (first) {
         visit(false, 256 * mib, true);
         visit(false, second, second_valid);
@@ -105,16 +105,16 @@ void check_dedicated_usage(StageMemory memory, size_t planned) {
       return true;
     });
   };
-  // As gpu::own_memory reports it: an unreadable usage leaves a total of 0.
+  // As Glm53StageModel::dedicated_memory reports it: an unreadable usage leaves -1 for both.
   auto admit = [&](long long used) {
-    const long total = used < 0 ? 0 : 98304;
-    PackedPressure{}.admit({memory.host_mb, used < 0 ? 0 : total - long(used / mib), memory.commit_mb, true, total,
+    const long total = used < 0 ? -1 : 98304;
+    PackedPressure{}.admit({memory.host_mb, used < 0 ? -1 : total - long(used / mib), memory.commit_mb, true, total,
                             memory.process_commit_mb}, planned, 0);
   };
   require(reading(13 * mib, true) == 269 * mib, "adapter parts were not summed");
   admit(reading(13 * mib, true));
   require(reading(13 * mib, true, -1) == 269 * mib, "a shared segment's reading decided");
-  require(ragon::gpu::adapter_dedicated_usage(true, [](auto) { return false; }) < 0, "a failed query was accepted");
+  require(ragon::gpu::adapter_dedicated_usage([](auto) { return false; }) < 0, "a failed query was accepted");
   require(reading(1024 * mib, true) == 1280 * mib, "adapter parts were not summed");
   bool refused = false;
   try {
@@ -123,7 +123,8 @@ void check_dedicated_usage(StageMemory memory, size_t planned) {
     refused = true;
   }
   require(refused, "a full adapter was admitted");
-  require(reading(0, false) < 0 && reading(0, true, 4096 * mib, false) < 0, "a partial dedicated usage was accepted");
+  require(reading(0, false) < 0, "a partial dedicated usage was accepted");
+  require(reading(0, true, 4096 * mib, false) == 0, "an adapter with shared segments alone was not read as 0 bytes");
   const char* unread = "missing or invalid dedicated adapter or process commit reading";
   must_refuse(unread, [&] { admit(reading(0, false)); });
   // The packed load takes the stage's floor: 256 MiB below 96 GiB, and no lower.

@@ -138,17 +138,19 @@ inline long plan_kv_pool(MemoryPlan& p, const ModelConfig& c, int max_context, l
 // the two pages of growth a request is admitted with); empty when it can. An explicit --kv-pool-mb is the operator's
 // choice and is not judged here (a request that needs more pages than the pool has is refused when it arrives).
 // A pool that holds every session's max_context (sessions x max_context, the most plan_kv_pool gives) is never too
-// small: one session needs no growth pages beyond its own context.
+// small: one session needs no growth pages beyond its own context. The refusal names the memory the pool was sized from.
 inline long kv_pages_one_conversation(const MemoryPlan& p, int max_context) {
   return std::min(kv_pages_for(max_context) + 2, long(p.session_count) * kv_pages_for(max_context));
 }
-inline std::string refuse_kv_pool(const MemoryPlan& p, int max_context) {
+inline std::string refuse_kv_pool(const MemoryPlan& p, int max_context, long avail_mb, long reserve_mb,
+                                  const char* memory) {
   const long need = kv_pages_one_conversation(p, max_context);
   if (p.kv_pool_pages >= need) return "";
   std::ostringstream o;
   o << "the KV page pool would hold " << p.kv_pool_pages << " pages (" << p.kv_pool_pages * kKvPageTokens
     << " positions), fewer than one conversation at --max-context " << max_context << " needs (" << need
-    << " pages). Use a smaller --max-context, fewer --sessions, or stop what else holds the memory.";
+    << " pages): " << avail_mb << " MB of " << memory << " is available and " << reserve_mb
+    << " MB of it is kept free. Use a smaller --max-context, fewer --sessions, or stop what else holds the memory.";
   return o.str();
 }
 
@@ -181,7 +183,8 @@ inline StartPlan start_plan(const ModelConfig& c, size_t weight_bytes, size_t sc
   StartPlan s{plan_memory(c, weight_bytes, sessions, max_context, drafter, kv.on, scratch), {}};
   if (kv.on) {
     plan_kv_pool(s.plan, c, max_context, reserve_mb > 0 ? avail_mb : -1, reserve_mb, kv.store_bytes, kv.pool_mb);
-    if (kv.pool_mb < 0 && reserve_mb > 0 && avail_mb >= 0) s.refusal = refuse_kv_pool(s.plan, max_context);
+    if (kv.pool_mb < 0 && reserve_mb > 0 && avail_mb >= 0)
+      s.refusal = refuse_kv_pool(s.plan, max_context, avail_mb, reserve_mb, memory);
   }
   if (s.refusal.empty() && reserve_mb > 0) s.refusal = refuse_start(s.plan, avail_mb, reserve_mb, memory);
   return s;
@@ -193,11 +196,17 @@ inline StartPlan start_plan(const ModelConfig& c, size_t weight_bytes, size_t sc
 // driver aborted in 10 of 16 starts; 12,288 sizes it to 21 sessions, and that layout (89.9 GB planned) served every start.
 inline constexpr long kDeviceReserveMb = 12288;
 
+inline std::string gib(size_t bytes) {
+  char b[32];
+  std::snprintf(b, sizeof b, "%.1f GiB", bytes / double(size_t(1) << 30));
+  return b;
+}
+
 // The memory the start check, auto-size and the KV page pool judge by, and what they keep free in it.
 struct MemoryBudget {
   long avail_mb = -1, reserve_mb = 0;
   bool device = false;  // the GPU's own memory, else host memory
-  bool device_unread = false;  // host memory because the GPU's own could not be read
+  std::string unread{};  // why the GPU's own memory, which decides here, cannot be judged: the start is refused
   const char* name() const { return device ? "the GPU's own memory" : "host memory"; }
 };
 
@@ -207,15 +216,20 @@ struct MemoryBudget {
 // --host-reserve-mb, as on GB10 (no own memory) and on a GPU that borrows host memory (512 MB to 2 GB of its own,
 // which 23 GB of weights do not fit). The total decides, not what is free, so a carve-out that another process fills
 // is refused by its own numbers. With host_reserve_mb <= 0 nothing is judged on either.
-// `dev_read` false: the GPU's own memory could not be read (ragon::device_own_memory failed), so the host judges.
+// `dev_read` false (ragon::device_own_memory failed): the total alone was read, or (0) not even that. Own memory that
+// holds the plan, or that may, is then no budget and host memory is none either: another model may fill it. A total too
+// small for the plan still leaves host memory to decide, and nothing about the GPU's is missing.
 inline MemoryBudget memory_budget(size_t fixed_bytes, long dev_free_mb, long dev_total_mb, long host_avail_mb,
                                   long host_reserve_mb, bool dev_read = true) {
-  if (host_reserve_mb > 0 && dev_total_mb > 0 && dev_free_mb >= 0 &&
-      (size_t(dev_total_mb) << 20) >= fixed_bytes + (size_t(kDeviceReserveMb) << 20))
-    return {dev_free_mb, kDeviceReserveMb, true};
-  return {host_avail_mb, host_reserve_mb, false, !dev_read};
+  const bool holds = (size_t(dev_total_mb) << 20) >= fixed_bytes + (size_t(kDeviceReserveMb) << 20);
+  if (host_reserve_mb <= 0 || (dev_total_mb > 0 ? !holds : dev_read)) return {host_avail_mb, host_reserve_mb, false};
+  if (dev_read) return {dev_free_mb, kDeviceReserveMb, true};
+  return {-1, kDeviceReserveMb, true,
+          (dev_total_mb > 0 ? "the model would be loaded into the GPU's own memory (" +
+                                  gib(size_t(dev_total_mb) << 20) + "), and how much of that is in use could not be read"
+                            : std::string("the size of the GPU's own memory could not be read")) +
+              ", so whether the model fits is not known. --host-reserve-mb 0 starts without checking any memory."};
 }
-
 
 // The smallest start the given configuration can make: one session at one KV page (64 positions) with the plan's fixed
 // part (weights, scratch, with --kv-pages the prefix KV store and a one-page pool). No --sessions, --max-context or
@@ -225,12 +239,6 @@ inline MemoryPlan smallest_start(const ModelConfig& c, size_t weight_bytes, size
   MemoryPlan p = plan_memory(c, weight_bytes, 1, kKvPageTokens, drafter, kv.on, scratch);
   if (kv.on) plan_kv_pool(p, c, kKvPageTokens, -1, 0, kv.store_bytes, -1);
   return p;
-}
-
-inline std::string gib(size_t bytes) {
-  char b[32];
-  std::snprintf(b, sizeof b, "%.1f GiB", bytes / double(size_t(1) << 30));
-  return b;
 }
 
 // A refusal a user reads first when no start fits the machine at all: the smallest start (`least`) and the reserve
@@ -250,17 +258,8 @@ inline std::string refuse_machine(const MemoryPlan& least, long total_mb, const 
     << " for the model; " << (model.empty() ? std::string("this model") : model) << " needs at least "
     << gib(least.total()) << " (weights " << gib(least.weights) << ", working memory "
     << gib(least.scratch + least.store) << ", the smallest context " << gib(least.sessions + least.kv_pool)
-    << ")." << (m.device_unread ? "" : " Use a machine with more memory.");
+    << "). Use a machine with more memory.";
   return o.str();
-}
-
-// What a refused start prints: `machine` (refuse_machine), when no start fits at all, before the plan's own `refusal`.
-inline std::string refusal_text(const std::string& machine, const std::string& refusal, const MemoryBudget& m) {
-  const std::string head = "ragon-serve: refused to start: ";
-  const std::string note =
-      m.device_unread ? " The GPU's own memory could not be read, so only the machine's memory was counted." : "";
-  return machine.empty() ? head + refusal + note + "\n"
-                         : head + machine + note + "\nragon-serve: detail: " + refusal + "\n";
 }
 
 // --plan-only's line (read by Ragon's pre-load check): what runs and the plan's bytes, the page pool and the prefix KV
