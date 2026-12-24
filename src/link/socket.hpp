@@ -42,7 +42,11 @@ inline void start() {
   static Runtime runtime;
 }
 inline void close(Socket fd) { closesocket(fd); }
-inline void interrupt(Socket fd) { shutdown(fd, SD_BOTH); }
+// Ends a blocked call on it, as shutdown() alone does elsewhere: here that only refuses the calls that come after it.
+inline void interrupt(Socket fd) {
+  shutdown(fd, SD_BOTH);
+  CancelIoEx(reinterpret_cast<HANDLE>(fd), nullptr);
+}
 inline int error() { return WSAGetLastError(); }
 inline std::string address_error(int code) { return gai_strerrorA(code); }
 inline bool connecting() { return error() == WSAEWOULDBLOCK; }
