@@ -35,6 +35,7 @@
 #else
 #include <dlfcn.h>
 #include <execinfo.h>
+#include <netinet/tcp.h>
 #include <unistd.h>
 #endif
 
@@ -551,6 +552,12 @@ LinkConfig config(uint32_t stage, bool listen, const OwnKey& own, const OwnKey& 
   return c;
 }
 
+// A TCP socket of the test's own. Windows opens none before net::start(), and a case may need one before any Link.
+net::Socket tcp_socket() {
+  net::start();
+  return net::open(AF_INET, SOCK_STREAM, 0);
+}
+
 // Stage 1 on its own thread behind a listening link; destroyed = killed. `on_run` runs on the server's thread after
 // each of the model's runs (installed before the thread starts).
 struct Stage1 {
@@ -572,7 +579,7 @@ struct Stage1 {
   // The acceptor looks for the end every 100 ms while nobody connects. A connection that says nothing has it in a
   // handshake, which stop() cuts at once: the sweeps end a few hundred pairs.
   ~Stage1() {
-    const auto fd = net::open(AF_INET, SOCK_STREAM, 0);
+    const auto fd = tcp_socket();
     sockaddr_in to{};
     to.sin_family = AF_INET;
     to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -583,6 +590,141 @@ struct Stage1 {
     thread.join();
     link->stop();
   }
+};
+
+// Another program's listener that got this port number (#2138). It reuses addresses as the stages do: it takes a port
+// that nobody listens on, even while closed connections still name it.
+struct Squatter {
+  net::Socket fd = net::invalid;
+  explicit Squatter(uint16_t port) : fd(tcp_socket()) {
+    if (fd == net::invalid) return;
+#ifndef _WIN32
+    net::option(fd, SOL_SOCKET, SO_REUSEADDR, 1);
+#endif
+    sockaddr_in at{};
+    at.sin_family = AF_INET;
+    at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    at.sin_port = htons(port);
+    if (bind(fd, reinterpret_cast<const sockaddr*>(&at), sizeof(at)) != 0 || listen(fd, 1) != 0) {
+      net::close(fd);
+      fd = net::invalid;
+    }
+  }
+  Squatter(const Squatter&) = delete;
+  Squatter& operator=(const Squatter&) = delete;
+  ~Squatter() {
+    if (fd != net::invalid) net::close(fd);
+  }
+  bool bound() const { return fd != net::invalid; }
+};
+
+// A port the test owns for a whole case, for a stage that others name and that is killed and started again (#2138):
+// nobody else can take it while the stage is away. Each connection to it goes on to the stage's own port, a new one
+// after each start; while it leads nowhere, a connection is closed at once, as if refused.
+class Door {
+ public:
+  Door() : own_(tcp_socket()) {
+#ifdef _WIN32
+    net::option(own_, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, 1);
+#endif
+    sockaddr_in at = loopback(0);
+    net::Length len = sizeof(at);
+    if (own_ == net::invalid || bind(own_, reinterpret_cast<const sockaddr*>(&at), sizeof(at)) != 0 ||
+        listen(own_, 16) != 0 || getsockname(own_, reinterpret_cast<sockaddr*>(&at), &len) != 0) {
+      const auto why = net::message();
+      if (own_ != net::invalid) net::close(own_);
+      throw std::runtime_error("door: " + why);
+    }
+    port_ = ntohs(at.sin_port);
+    acceptor_ = std::thread([this] { accept_all(); });
+  }
+  Door(const Door&) = delete;
+  Door& operator=(const Door&) = delete;
+  ~Door() {
+    stopping_ = true;
+    acceptor_.join();
+    net::close(own_);
+    for (auto& p : passes_) {
+      net::interrupt(p.dialler);
+      net::interrupt(p.stage);
+    }
+    for (auto& p : passes_) {
+      p.up.join();
+      p.down.join();
+      net::close(p.dialler);
+      net::close(p.stage);
+    }
+  }
+  uint16_t port() const { return port_; }
+  // Where the next connections go, 0 for nowhere. A connection that already goes on stays until one of its ends closes.
+  void lead_to(uint16_t stage_port) { to_ = stage_port; }
+
+ private:
+  struct Pass {
+    net::Socket dialler, stage;
+    std::thread up, down;
+  };
+  static sockaddr_in loopback(uint16_t port) {
+    sockaddr_in at{};
+    at.sin_family = AF_INET;
+    at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    at.sin_port = htons(port);
+    return at;
+  }
+  static net::Socket dial(uint16_t port) {
+    if (!port) return net::invalid;
+    const net::Socket fd = tcp_socket();
+    const sockaddr_in at = loopback(port);
+    if (fd != net::invalid && connect(fd, reinterpret_cast<const sockaddr*>(&at), sizeof(at)) == 0) return fd;
+    if (fd != net::invalid) net::close(fd);
+    return net::invalid;
+  }
+  // One direction of a connection; its end ends both.
+  static void pass_on(net::Socket from, net::Socket to) {
+#ifdef MSG_NOSIGNAL
+    constexpr int kQuiet = MSG_NOSIGNAL;
+#else
+    constexpr int kQuiet = 0;  // Darwin: SO_NOSIGPIPE from net::open; Windows has no SIGPIPE
+#endif
+    std::vector<char> buffer(1 << 16);
+    for (bool open = true; open;) {
+      const auto n = recv(from, buffer.data(), int(buffer.size()), 0);
+      open = n > 0;
+      for (long long sent = 0; open && sent < n;) {
+        const auto k = send(to, buffer.data() + sent, int(n - sent), kQuiet);
+        open = k > 0;
+        sent += open ? k : 0;
+      }
+    }
+    net::interrupt(from);
+    net::interrupt(to);
+  }
+  void accept_all() {
+    while (!stopping_) {
+      net::Poll p{own_, POLLIN, 0};
+      if (net::poll(&p, 1, 50) <= 0) continue;
+      const net::Socket dialler = net::accept(own_);
+      if (dialler == net::invalid) continue;
+      const net::Socket stage = dial(to_);
+      if (stage == net::invalid) {
+        net::close(dialler);
+        continue;
+      }
+      for (const auto fd : {dialler, stage}) net::option(fd, IPPROTO_TCP, TCP_NODELAY, 1);
+      auto& pass = passes_.emplace_back();
+      pass.dialler = dialler;
+      pass.stage = stage;
+      pass.up = std::thread(pass_on, dialler, stage);
+      pass.down = std::thread(pass_on, stage, dialler);
+    }
+  }
+
+  net::Socket own_;
+  uint16_t port_ = 0;
+  std::atomic<uint16_t> to_{0};
+  std::atomic<bool> stopping_{false};
+  std::vector<Pass> passes_;  // the acceptor's own until it is joined
+  std::thread acceptor_;
 };
 
 std::vector<uint32_t> prompt_of(size_t n, uint32_t seed) {
@@ -671,14 +813,21 @@ struct ChainStage {
 };
 
 struct Chain {
+  std::vector<std::unique_ptr<Door>> doors;  // with `restarts`: the port the previous stage dials
   std::vector<std::unique_ptr<ChainStage>> nodes;
   std::vector<OwnKey> keys;
-  std::vector<uint16_t> ports;  // each stage's listening port, kept over a restart
+  std::vector<uint16_t> ports;  // the port the previous stage dials: the stage's own, or its door
   uint32_t count, refuse_at;
   Ms final_delay;
-  Chain(uint32_t count, uint32_t refuse_at = 0, Ms final_delay = {})
-      : nodes(count), keys(count), ports(count), count(count), refuse_at(refuse_at), final_delay(final_delay) {
+  // `restarts`: a stage that is killed and started again comes back behind the same port (#2138).
+  Chain(uint32_t count, uint32_t refuse_at = 0, Ms final_delay = {}, bool restarts = false)
+      : doors(count), nodes(count), keys(count), ports(count), count(count), refuse_at(refuse_at),
+        final_delay(final_delay) {
     for (auto& k : keys) k = key();
+    for (uint32_t n = 1; restarts && n < count; ++n) {
+      doors[n] = std::make_unique<Door>();
+      ports[n] = doors[n]->port();
+    }
     for (uint32_t n = count; n-- > 0;) start(n);
   }
   // As the pair tool starts a stage: the next stage first, then the listener for the previous one.
@@ -692,11 +841,14 @@ struct Chain {
       if (!node->outgoing->wait_up(Ms(3000))) throw std::runtime_error("test stage did not connect");
     }
     if (n > 0) {
-      auto cfg = config(n, true, keys[n], keys[n-1], ports[n]);
+      auto cfg = config(n, true, keys[n], keys[n-1], doors[n] ? 0 : ports[n]);
       cfg.me.stages = count;
       if (final_delay.count()) cfg.max_message = cfg.window = 3 * kModel.row_bytes;
       node->incoming = std::make_unique<Link>(cfg);
-      ports[n] = node->incoming->port();
+      if (doors[n])
+        doors[n]->lead_to(node->incoming->port());
+      else
+        ports[n] = node->incoming->port();
       node->server = std::make_unique<StageServer>(node->model, *node->incoming, n == refuse_at ? 0 : 1,
                                                    nullptr, node->outgoing.get());
       node->thread = std::thread([server = node->server.get()] { server->run(); });
@@ -705,6 +857,7 @@ struct Chain {
 
   // Killed, not stopped: its links go first, so no CANCEL or ERROR of its own reaches a neighbour.
   void kill(uint32_t n) {
+    if (doors[n]) doors[n]->lead_to(0);
     if (nodes[n]->incoming) nodes[n]->incoming->stop();
     if (nodes[n]->outgoing) nodes[n]->outgoing->stop();
     nodes[n].reset();
@@ -898,9 +1051,9 @@ void test_chain_relay() {
 }
 
 // The middle of three stages is lost in the prompt and in the answer: both ends free the conversation, an answer
-// meanwhile fails at once, and the stage that comes back on its port serves the next one.
+// meanwhile fails at once, and the stage that comes back behind its port serves the next one.
 void test_chain_restart() {
-  Chain chain(3);
+  Chain chain(3, 0, {}, true);
   const auto prompt = prompt_of(7, 5);
   const auto expected = standin::reference({kModel.row_bytes, 3, kModel.vocab}, prompt, 12);
   const auto answers = [&](const std::string& what) {
@@ -911,6 +1064,7 @@ void test_chain_restart() {
   const Link* const upper = chain.nodes[0]->outgoing.get();
   for (const bool decoding : {false, true}) {
     const std::string when = decoding ? "restart, decode: " : "restart, prefill: ";
+    const uint16_t had = chain.nodes[1]->incoming->port();
     const uint64_t at = chain.nodes[0]->model.rows_run() + (decoding ? prompt.size() + 2 : 3);
     chain.nodes[0]->model.before_tokens = [&] {
       if (chain.nodes[1] && chain.nodes[0]->model.rows_run() >= at) chain.kill(1);
@@ -927,6 +1081,9 @@ void test_chain_restart() {
     expect(away.end == Answer::End::kFailed && away.code == Code::kPeerLost && away.tokens.empty() &&
            std::chrono::steady_clock::now() - down < Ms(500), when + "an answer meanwhile fails at once");
     chain.nodes[0]->model.before_tokens = {};
+    // Another program takes the port the middle stage had, and tries the one stage 0 dials (#2138).
+    Squatter took(had), named(chain.ports[1]);
+    expect(!named.bound(), when + "nobody else can take the port stage 0 dials while the middle is away");
     chain.start(1);
     // The returned stage's own end first: stage 0 may have redialled the old listener as it went away.
     expect(chain.nodes[1]->incoming->wait_up(Ms(3000)) && chain.nodes[0]->outgoing->wait_up(Ms(3000)) &&
@@ -1586,14 +1743,17 @@ void test_wrong() {
 // Stage 1 killed mid-answer: that answer fails at once with advisor_peer_lost; the next runs once stage 1 is back.
 void test_kill() {
   const OwnKey k0 = key(), k1 = key();
+  Door door;
   auto s1 = std::make_unique<Stage1>(k1, k0, 0, 4);
-  const uint16_t port = s1->link->port();
+  const uint16_t had = s1->link->port(), port = door.port();
+  door.lead_to(had);
   Link l0(config(0, false, k0, k1, port));
   l0.wait_up(Ms(3000));
   Standin st0(0, 0, 4, false, std::chrono::microseconds(1000));
   Driver d(st0, &l0);
   std::thread killer([&] {
     std::this_thread::sleep_for(Ms(300));
+    door.lead_to(0);
     s1.reset();
   });
   const auto t0 = std::chrono::steady_clock::now();
@@ -1606,7 +1766,11 @@ void test_kill() {
   expect(st0.open_count() == 0, "kill: stage 0 frees the failed conversation");
   const Answer down = d.generate(prompt_of(6, 4), gen(5));
   expect(down.end == Answer::End::kFailed && down.code == Code::kPeerLost, "kill: while down, an answer fails at once");
-  s1 = std::make_unique<Stage1>(k1, k0, port, 4);
+  // Another program takes the port stage 1 had, and tries the one stage 0 dials (#2138).
+  Squatter took(had), named(port);
+  expect(!named.bound(), "kill: while down, nobody else can take the port stage 0 dials");
+  s1 = std::make_unique<Stage1>(k1, k0, 0, 4);
+  door.lead_to(s1->link->port());
   // The new stage's end first: stage 0 may have redialled the old listener as it went away.
   expect(s1->link->wait_up(Ms(5000)) && l0.wait_up(Ms(5000)), "kill: the link comes back by itself");
   const auto p = prompt_of(6, 4);
@@ -2138,16 +2302,22 @@ std::vector<uint32_t> spliced(const std::vector<uint32_t>& head, size_t keep, si
 // A pair with reuse on both stages, and an uncached single process to compare against.
 struct ReusePair {
   OwnKey k0 = key(), k1 = key();
+  std::unique_ptr<Door> door;  // with `restarts`: stage 0 dials it, so stage 1 may come back on another port
   std::unique_ptr<Stage1> s1;
   uint16_t port = 0;
   std::unique_ptr<Link> l0;
   Standin st0{0, 0, kReuseChunk}, whole{0, 1, kReuseChunk};
   std::unique_ptr<PrefixReuse> r0;
   std::unique_ptr<Driver> pair, one;
-  explicit ReusePair(size_t budget0 = 1 << 20, size_t budget1 = 1 << 20, bool reuse1 = true) {
+  explicit ReusePair(size_t budget0 = 1 << 20, size_t budget1 = 1 << 20, bool reuse1 = true, bool restarts = false)
+      : door(restarts ? std::make_unique<Door>() : nullptr) {
     s1 = std::make_unique<Stage1>(k1, k0, 0, kReuseChunk, false, std::chrono::microseconds{}, reuse1 ? budget1 : 0,
                                   kReuseStride);
     port = s1->link->port();
+    if (door) {
+      door->lead_to(port);
+      port = door->port();
+    }
     l0 = std::make_unique<Link>(config(0, false, k0, k1, port));
     l0->wait_up(Ms(3000));
     r0 = std::make_unique<PrefixReuse>(st0, budget0, kReuseStride);
@@ -2259,13 +2429,19 @@ void test_reuse_bound() {
 // A restart of either box empties its store: the next prompt resumes from 0 (the points both hold), right; the one
 // after it is cached again on both.
 void test_reuse_restart() {
-  ReusePair r;
+  ReusePair r(1 << 20, 1 << 20, true, true);
   const auto a = prompt_of(30, 31);
   const auto b = spliced(a, 27, 40, 32);
   r.run(a, 0, "reuse restart: a");
+  const uint16_t had = r.s1->link->port();
+  r.door->lead_to(0);
   r.s1.reset();
-  r.s1 = std::make_unique<Stage1>(r.k1, r.k0, r.port, kReuseChunk, false, std::chrono::microseconds{}, 1 << 20,
+  // Another program takes the port stage 1 had, and tries the one stage 0 dials (#2138).
+  Squatter took(had), named(r.port);
+  expect(!named.bound(), "reuse restart: nobody else can take the port stage 0 dials while stage 1 is away");
+  r.s1 = std::make_unique<Stage1>(r.k1, r.k0, 0, kReuseChunk, false, std::chrono::microseconds{}, 1 << 20,
                                   kReuseStride);
+  r.door->lead_to(r.s1->link->port());
   expect(r.s1->link->wait_up(Ms(5000)) && r.l0->wait_up(Ms(5000)),
          "reuse restart: the link comes back to the new stage 1");
   r.run(b, 0, "reuse restart: stage 1 restarted, stage 0 holds a: resumes from 0");
