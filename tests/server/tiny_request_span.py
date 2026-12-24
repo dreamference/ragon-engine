@@ -153,13 +153,26 @@ def test_same_answers_metrics_and_log_with_the_span_on_and_off(checkpoint, write
 
 
 # The only parts of the log that may differ from tests/telemetry/request-log.txt, in this order: ids, times and rates,
-# how far an answer had come when the server saw that its client had left, and the size of the GPU.
+# how far an answer had come when the server saw that its client had left, and the size of the GPU. The server looks for
+# a client that left after a decode pass and before it counts the pass's token, and the prefill gave the first token. So
+# with one session and no speculation the tokens, passes and step periods of that answer are one number, and only then
+# is it masked.
 MASKS = [
     (r"\btiny-[0-9a-f]{8} on 127\.0\.0\.1:\d+", "ID on ADDRESS"),
     (r"\d+\.\d+|\d+(?= tok/s)", "N"),
-    (r"\d+( tokens in N s \(N tok/s\), cancelled; )\d+( passes .* max over )\d+(; beside)", r"M\1M\2M\3"),
+    (r"\b(\d+)( tokens in N s \(N tok/s\), cancelled; )\1( passes .* max over )\1(; beside)", r"M\2M\3M\4"),
     (r"on \d+ blocks \(\d+ resident\)", "on N blocks (N resident)"),
 ]
+
+
+def masked_log(raw):
+    """The log from the line that begins with "ragon-serve: serving", that whole line included, with MASKS applied."""
+    start = re.search(r"^ragon-serve: serving ", raw, re.MULTILINE)
+    assert start, raw
+    log = raw[start.start():]
+    for pattern, name in MASKS:
+        log = re.sub(pattern, name, log)
+    return log.encode()
 
 
 @pytest.mark.parametrize("span", ["off", "on"])
@@ -186,11 +199,34 @@ def test_the_log_is_the_stored_one(tmp_path, writer, span):
         assert server.post("/v1/completions", body(safe, 8))["choices"][0]["finish_reason"] == "length"
         if span == "on":
             assert ends(writer.spans(4)) == [("ok", None), ("error", "internal"), ("cancelled", None), ("ok", None)]
-    _, start, log = path.read_bytes().decode().partition("ragon-serve: serving ")
-    log = start + log
-    for pattern, name in MASKS:
-        log = re.sub(pattern, name, log)
-    assert log.encode() == (Path(__file__).parents[1] / "telemetry" / "request-log.txt").read_bytes()
+    stored = Path(__file__).parents[1] / "telemetry" / "request-log.txt"
+    assert masked_log(path.read_bytes().decode()) == stored.read_bytes()
+
+
+@pytest.mark.parametrize("old, new, same", [
+    ("", "", True),
+    ("3 tokens in 0.1 s (0.1 tok/s), cancelled; 3 passes (0 batched); step period 0.1 ms mean, 0.1 max over 3;",
+     "15 tokens in 0.1 s (0.1 tok/s), cancelled; 15 passes (0 batched); step period 0.1 ms mean, 0.1 max over 15;",
+     True),
+    ("3 tokens in 0.1 s (0.1 tok/s), cancelled", "13 tokens in 0.1 s (0.1 tok/s), cancelled", False),
+    ("cancelled; 3 passes", "cancelled; 99999 passes", False),
+    ("max over 3;", "max over 99999;", False),
+    ("ragon-serve: serving", "telemetry: ragon-serve: serving", False),
+    ("(608 reused)", "(608 cached)", False),
+    ("topk batch", "telemetry: request\ntopk batch", False),
+], ids=["same", "cancelled later", "tokens", "passes", "step periods", "first line", "word", "line"])
+def test_the_stored_log_refuses_every_other_change(old, new, same):
+    """Without a server: the stored log with numbers in it again, and one change."""
+    stored = (Path(__file__).parents[1] / "telemetry" / "request-log.txt").read_text()
+    log = stored.replace("ID on ADDRESS", "tiny-0123abcd on 127.0.0.1:8000")
+    log = log.replace("N blocks (N resident)", "96 blocks (96 resident)")
+    log = "an earlier line\n" + re.sub(r"\bM\b", "3", re.sub(r"\bN\b", "0.1", log))
+    assert log.count(old) == 1 or not old
+    try:
+        found = masked_log(log.replace(old, new))
+    except AssertionError:  # no line begins with the serving line's words
+        found = b""
+    assert (found == stored.encode()) == same
 
 
 def test_nothing_of_a_request_is_in_a_record(checkpoint, writer):
