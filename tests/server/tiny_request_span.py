@@ -212,7 +212,10 @@ def test_a_client_that_leaves_cancels(tmp_path, writer):
                 time.sleep(0.2)
             assert ends(writer.spans(1)) == [("cancelled", None)]
         assert ends(writer.spans(2)) == [("cancelled", None)] * 2
+        began = time.monotonic()
         assert server.post("/v1/completions", {**body, "max_tokens": 4, "stream": False})["choices"]
+        waited = time.monotonic() - began
+        assert waited < 2, f"the next request waited {waited:.1f} s for an answer nobody reads"
         assert ends(writer.spans(3))[2] == ("ok", None)
 
 
