@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <list>
@@ -37,6 +38,7 @@
 #include "link/secure.hpp"
 #include "link/socket.hpp"
 #include "link/standin.hpp"
+#include "temp_dir.hpp"
 
 using namespace ragon::link;
 using namespace ragon::link::standin;
@@ -411,18 +413,17 @@ std::string slurp(const std::string& path) {
 }
 
 void test_keys() {
-  std::string dir = "/tmp/ragon-link-test-" + std::to_string(getpid());
-  run("rm -rf " + dir + " && mkdir -p " + dir);
+  const std::string dir = make_temp_dir("ragon-link-test");
   bool keygen = run("command -v ssh-keygen").size() > 0;
   if (!keygen) {
     std::printf("keys: ssh-keygen not found, the OpenSSH file checks are skipped\n");
   } else {
-    run("ssh-keygen -q -t ed25519 -N '' -C ragon-node -f " + dir + "/k");
+    run("ssh-keygen -q -t ed25519 -N '' -C ragon-node -f '" + dir + "/k'");
     OwnKey k = load_own_key(dir + "/k");
     std::vector<Ed25519Key> pub = load_pinned_keys(dir + "/k.pub");
     expect(pub.size() == 1 && pub[0] == k.pub, "keys: the private file's key is the .pub file's key");
     expect(key_from_seed(k.seed).pub == k.pub, "keys: the seed derives the same public key");
-    run("ssh-keygen -q -t ed25519 -N secret -C x -f " + dir + "/p");
+    run("ssh-keygen -q -t ed25519 -N secret -C x -f '" + dir + "/p'");
     bool refused = false;
     try {
       load_own_key(dir + "/p");
@@ -430,7 +431,7 @@ void test_keys() {
       refused = std::string(e.what()).find("passphrase") != std::string::npos;
     }
     expect(refused, "keys: a passphrase-protected key is refused by name");
-    run("ssh-keygen -q -t rsa -b 2048 -N '' -f " + dir + "/r");
+    run("ssh-keygen -q -t rsa -b 2048 -N '' -f '" + dir + "/r'");
     refused = false;
     try {
       load_own_key(dir + "/r");
@@ -448,7 +449,7 @@ void test_keys() {
     none = true;
   }
   expect(none, "keys: a pinned file without a key is refused");
-  run("rm -rf " + dir);
+  std::filesystem::remove_all(dir);
 }
 
 void test_pinning_and_identity() {
