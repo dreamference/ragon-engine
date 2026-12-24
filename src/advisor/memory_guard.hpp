@@ -69,6 +69,14 @@ struct StageMemory {
   long dedicated_total_mb = -1;
   long process_commit_mb = -1;
 
+  // Why the dedicated segment, once read, is too small for any stage; empty at 98,048 MiB and above.
+  std::string carve_out_refusal() const {
+    if (dedicated_total_mb >= kCarveOutMb) return {};
+    return "dedicated GPU memory: the adapter has " + std::to_string(dedicated_total_mb) +
+           " MiB and the stage needs at least " + std::to_string(kCarveOutMb) +
+           " MiB. Set the dedicated GPU memory to 96 GiB.";
+  }
+
   // Why a stage that plans `planned` bytes must not load on this box; empty when it may.
   std::string refusal(size_t planned) const {
     if (!dedicated) return refuse_load(host_mb, planned);
@@ -76,12 +84,8 @@ struct StageMemory {
       return "cannot read the GPU's dedicated memory and its use; the stage does not load without them";
     if (host_mb < 0) return "cannot read available host memory; the stage does not load without it";
     if (commit_mb < 0) return "cannot read available system commit; the stage does not load without it";
+    if (std::string why = carve_out_refusal(); !why.empty()) return why;
     std::ostringstream o;
-    if (dedicated_total_mb < kCarveOutMb) {
-      o << "dedicated GPU memory: the adapter has " << dedicated_total_mb << " MiB and the stage needs at least "
-        << kCarveOutMb << " MiB. Set the dedicated GPU memory to 96 GiB.";
-      return o.str();
-    }
     const long free_mb = std::min(dedicated_mb, dedicated_total_mb - kAdapterUseMb);
     if (const int64_t lack = short_by(free_mb, planned, kDedicatedReserveMb); lack > 0) {
       o << "dedicated GPU memory: the stage plans " << whole_mb(planned) << " MiB and must leave " << kDedicatedReserveMb

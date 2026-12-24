@@ -124,14 +124,33 @@ void check_dedicated_usage(StageMemory memory, size_t planned) {
   }
   require(refused, "a full adapter was admitted");
   require(reading(0, false) < 0 && reading(0, true, true, false) < 0, "a partial dedicated usage was accepted");
-  must_refuse("missing or invalid dedicated adapter or process commit reading", [&] { admit(reading(0, false)); });
+  const char* unread = "missing or invalid dedicated adapter or process commit reading";
+  must_refuse(unread, [&] { admit(reading(0, false)); });
   // The packed load takes the stage's floor: 256 MiB below 96 GiB, and no lower.
   auto floor = memory;
   floor.dedicated_mb = floor.dedicated_total_mb = 98048;
   PackedPressure{}.admit(floor, size_t(1) << 30, 0);
+  const std::string front(64, 'a'), back(64, 'b');
+  auto receipt = packed_receipt(1, "pinned", floor, 0, 10000, back);
+  verify_packed_peer(receipt, 1, "pinned", 10000, front);
+  // Below it a readable box is told its reading and the setting, in the stage's own words, wherever it is judged.
   floor.dedicated_mb = floor.dedicated_total_mb = 98047;
-  must_refuse("missing or invalid dedicated adapter or process commit reading",
-              [&] { PackedPressure{}.admit(floor, size_t(1) << 30, 0); });
+  const char* too_small = "dedicated GPU memory: the adapter has 98047 MiB and the stage needs at least 98048 MiB. "
+                          "Set the dedicated GPU memory to 96 GiB.";
+  require(floor.refusal(size_t(1) << 30) == too_small, "the stage and the packed load name the floor differently");
+  must_refuse(too_small, [&] { PackedPressure{}.admit(floor, size_t(1) << 30, 0); });
+  must_refuse(too_small, [&] { PackedPressure{}.sample(floor, 0); });
+  for (int stage : {0, 1}) must_refuse(too_small, [&] { packed_receipt(stage, "pinned", floor, 0, 10000, back); });
+  receipt["dedicated_mb"] = receipt["total_mb"] = 98047;
+  must_refuse(too_small, [&] { verify_packed_peer(receipt, 1, "pinned", 10000, front); });
+  // A counter that is missing or contradicts another keeps its own message, on a small box too.
+  for (auto field : {&StageMemory::dedicated_mb, &StageMemory::dedicated_total_mb, &StageMemory::process_commit_mb}) {
+    auto missing = floor;
+    missing.*field = -1;
+    must_refuse(unread, [&] { PackedPressure{}.admit(missing, size_t(1) << 30, 0); });
+  }
+  ++floor.dedicated_mb;
+  must_refuse(unread, [&] { PackedPressure{}.admit(floor, size_t(1) << 30, 0); });
 }
 
 // The four rows arrays of a 4,096-token check are 512 MiB of ordinary host memory beside the pinned windows.
