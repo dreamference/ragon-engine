@@ -35,8 +35,6 @@
 #include <dlfcn.h>
 #include <execinfo.h>
 #include <unistd.h>
-
-#include "log_pipe.hpp"
 #endif
 
 #include <openssl/ssl.h>
@@ -331,8 +329,6 @@ class Standin final : public StageModel {
   std::atomic<bool> fail_reopen{false};
   // The next waits for a request's work and the next ends of a request that find its work failed for want of memory.
   std::atomic<int> fail_settles{0}, fail_ends{0}, settles{0}, ends{0};
-  // The next closes of an open conversation whose release fails.
-  std::atomic<int> fail_closes{0};
   uint64_t max_context() const override { return context_; }
   uint32_t max_draft() const override { return drafter_ ? draft_cap_ : 0; }
   uint32_t vocab() const override { return kModel.vocab; }
@@ -349,11 +345,10 @@ class Standin final : public StageModel {
     opened.push_back(s);
     open_ = int(hist_.size());
   }
-  const char* close(uint32_t s) override {
-    const bool fails = hist_.erase(s) && fail_closes > 0 && fail_closes--;
+  void close(uint32_t s) override {
+    hist_.erase(s);
     seen_.erase(s);
     open_ = int(hist_.size());
-    return fails ? "no release" : nullptr;
   }
   void settle() override {
     ++settles;
@@ -2797,130 +2792,6 @@ void test_end_oom() {
     }
   }
 }
-
-#ifndef _WIN32
-// A release that fails is one line in the log of the stage it failed on, written after the cleanup. While the log is a
-// full pipe whose reader is paused, the conversation is gone on every stage, links are lost and made anew and the next
-// answers are whole. Once the reader goes on, there is the line, which counts the releases that failed meanwhile.
-void test_release_log() {
-  const auto p = prompt_of(9, 41);
-  const auto ref = standin::reference(kModel, p, 12);
-  const auto good = [&](const Answer& a) { return a.end == Answer::End::kMaxNew && a.tokens == ref; };
-  const auto line = [](int stage, uint32_t id) {
-    return "glm53 stage " + std::to_string(stage) + ": conversation " + std::to_string(id) +
-           ": release failed (no release): its memory may not be back";
-  };
-  const auto is = [](const std::string& got, const std::string& want, const std::string& what) {
-    expect(got == want, what + ": the log says \"" + got + "\"");
-  };
-  const OwnKey k0 = key(), k1 = key();
-  for (const int failed : {1, 3})
-  for (const bool lost : {false, true}) {  // the conversation ends by its CLOSE, or on the link's thread with the link
-    const std::string what = "release log, " + std::to_string(failed) + (lost ? " with a lost link" : " by CLOSE");
-    Stage1 s1(k1, k0, 0, 4);
-    Standin st(0, 0, 4);
-    auto link = std::make_unique<Link>(config(0, false, k0, k1, s1.link->port()));
-    auto d = std::make_unique<Driver>(st, link.get());
-    expect(link->wait_up(Ms(3000)), what + ": the link comes up");
-    LogPipe log;
-    log.fill();
-    s1.model.fail_closes = failed;
-    if (lost) st.before_tokens = [&] {
-      if (st.rows_run() > p.size() + 2) link->abort_epoch(link->epoch());
-    };
-    const Answer a = d->generate(p, gen(12));
-    st.before_tokens = {};
-    expect(lost ? a.end == Answer::End::kFailed && a.code == Code::kPeerLost : good(a), what + ": the answer " + a.why);
-    expect(observed([&] { return !s1.model.open_count() && s1.model.fail_closes == failed - 1; }),
-           what + ", the reader paused: the conversation is gone");
-    d.reset();
-    link = std::make_unique<Link>(config(0, false, k0, k1, s1.link->port()));
-    expect(link->wait_up(Ms(3000)), what + ", the reader paused: a new link comes up");
-    d = std::make_unique<Driver>(st, link.get());
-    for (int i = 0; i < 2; ++i) expect(good(d->generate(p, gen(12))), what + ", the reader paused: the next answer is whole");
-    expect(observed([&] { return !s1.model.open_count() && !s1.model.fail_closes; }), what + ": all closed");
-    is(log.line(), line(1, 1) + (failed > 1 ? " (and 2 more)" : ""), what);
-    expect(good(d->generate(p, gen(12))), what + ": the answer after the line is whole");
-    is(log.rest(), "", what + ", the next answers");
-  }
-  {
-    const std::string what = "release log, a middle stage";
-    Chain chain(3);
-    ChainStage &middle = *chain.nodes[1], &last = *chain.nodes[2];
-    const auto want = standin::reference({kModel.row_bytes, 3, kModel.vocab}, p, 6);
-    LogPipe log;
-    log.fill();
-    middle.model.fail_closes = 1;
-    const Answer a = chain.generate(p, 6);
-    expect(a.tokens == want && chain.released() && !middle.model.fail_closes && !last.model.open_count(),
-           what + ", the reader paused: the CLOSE has reached the last stage");
-    expect(chain.generate(p, 6).tokens == want, what + ", the reader paused: the next answer is whole");
-    is(log.line(), line(1, 1), what);
-    is(log.rest(), "", what + ", the next answer");
-  }
-  {
-    const std::string what = "release log, the driver's stage";
-    Standin st(0, 1, 4);
-    Driver d(st, nullptr);
-    LogPipe log;
-    log.fill();
-    st.fail_closes = 1;
-    st.before_tokens = [&] {
-      if (st.rows_run() > p.size() + 2) throw std::runtime_error("a fault");
-    };
-    auto requests = std::async(std::launch::async, [&] {
-      const Answer a = d.generate(p, gen(12));
-      st.before_tokens = {};
-      expect(a.end == Answer::End::kFailed && a.why == "stage 0: a fault", what + ": the failed answer: " + a.why);
-      expect(good(d.generate(p, gen(12))), what + ": the next answer is whole");
-    });
-    expect(requests.wait_for(Ms(3000)) == std::future_status::ready, what + ", the reader paused: both answers are made");
-    is(log.rest(), "", what + ", the reader paused");
-    requests.get();
-    expect(good(d.generate(p, gen(12))), what + ", the reader goes on: the next answer is whole");
-    is(log.line(), line(0, 1), what);
-    // The release at an answer's end can still fail it: that is the answer's failure, not a line.
-    st.fail_closes = 1;
-    const Answer b = d.generate(p, gen(12));
-    expect(b.end == Answer::End::kFailed && b.why == "stage 0: a request's memory: no release",
-           what + ": a release that fails before the answer leaves: " + b.why);
-    expect(good(d.generate(p, gen(12))), what + ": the next answer is whole");
-    is(log.rest(), "", what + ", the next answers");
-  }
-  {
-    const std::string what = "release log, a stage that stops";
-    auto s1 = std::make_unique<Stage1>(k1, k0, 0, 4);
-    Link link(config(0, false, k0, k1, s1->link->port()));
-    Standin st(0, 0, 4);
-    Driver d(st, &link);
-    expect(link.wait_up(Ms(3000)), what + ": the link comes up");
-    LogPipe log;
-    s1->model.fail_closes = 1;
-    st.before_tokens = [&] {
-      if (st.rows_run() > p.size() + 2) s1.reset();
-    };
-    expect(d.generate(p, gen(12)).end == Answer::End::kFailed, what + ": the answer fails");
-    is(log.line(), line(1, 1), what);
-    is(log.rest(), "", what + ", nothing more");
-  }
-  for (const int stage : {0, 1}) {  // the session whose restore failed is closed too, and its release may fail
-    const std::string what = "release log, stage " + std::to_string(stage) + "'s failed restore";
-    ReusePair r;
-    const auto a = prompt_of(30, 81);
-    r.run(a, 0, what + ": the first prompt");
-    expect(observed([&] { return !r.s1->model.open_count(); }), what + ": it is closed");
-    Standin& m = stage ? r.s1->model : r.st0;
-    LogPipe log;
-    m.fail_closes = 1;
-    m.fail_restores = 1;
-    r.run(spliced(a, 27, 40, 82), 0, what);
-    expect(log.line().rfind("context reuse: restoring 24 positions failed", 0) == 0, what + ": the restore's line");
-    is(log.line(), line(stage, 2), what);
-    r.run(spliced(a, 27, 40, 83), 24, what + ": the next prompt");
-    is(log.rest(), "", what + ", the next prompt");
-  }
-}
-#endif
 
 // A stage without device memory for a session answers oom on either stage, at the conversation's start as after a failed
 // restore, with the device's text; the next request resumes from the same store. Without a store (the default) too: the
@@ -5371,9 +5242,6 @@ int main(int argc, char** argv) {
                {"chain-loss-oom", test_chain_loss_oom}, {"chain-points", test_chain_points},
                {"chain-disconnected", test_chain_disconnected}, {"server-attach-oom", test_server_attach_oom},
                {"dial-oom", test_dial_oom}, {"open-oom", test_open_oom}, {"end-oom", test_end_oom}, {"chain-wake", test_chain_wake},
-#ifndef _WIN32
-               {"release-log", test_release_log},
-#endif
                {"chain-backpressure", test_chain_backpressure}, {"dedicated-admission", test_dedicated_admission},
                {"payload", test_picks_payload}, {"single", test_single},   {"pair", test_pair},
                {"quiescent-adoption", test_quiescent_adoption},
