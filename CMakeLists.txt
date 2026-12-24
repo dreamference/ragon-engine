@@ -640,7 +640,7 @@ if(TARGET ragon_pair)
       target_compile_definitions(${program} PRIVATE RAGON_FAIL_DEVICE_CALLS)
       target_link_options(${program} PRIVATE -Wl,--wrap=cudaMemcpy,--wrap=cudaMemcpyAsync,--wrap=cudaMemcpy2DAsync
                           -Wl,--wrap=cudaMemsetAsync,--wrap=cudaDeviceSynchronize,--wrap=cudaGetLastError
-                          -Wl,--wrap=cudaLaunchKernelExC)
+                          -Wl,--wrap=cudaLaunchKernelExC,--wrap=cudaStreamSynchronize,--wrap=cudaFree)
     endif()
   endfunction()
   # The synthetic checkpoint of one layer and the draft layer in the real shapes (0.8 GB).

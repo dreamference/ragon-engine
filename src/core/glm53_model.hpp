@@ -76,7 +76,9 @@ class Glm53Model {
   // Throws with nothing of the failed session left on the device.
   Glm53Session open_session();
   void set_session_memory(Glm53SessionMemory* m) { session_mem_ = m; }
-  void close_session(Glm53Session& s);
+  // Frees all of it whatever fails, and returns the first failure: a free can report an earlier kernel's. The runtime's
+  // own copy of that error is taken, so the next request does not meet it.
+  gpu::Error close_session(Glm53Session& s);
   size_t session_bytes() const;  // device bytes one session holds
   size_t scratch_bytes() const { return scratch_bytes_; }
   // The same two figures before the weights load (the stages' memory plan, advisor/memory_guard.hpp).
