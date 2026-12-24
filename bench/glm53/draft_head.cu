@@ -85,6 +85,7 @@ int run(int argc, char** argv) {
     else if (!std::strcmp(argv[i], "--dump")) dump = argv[i + 1];
     else throw std::invalid_argument(argv[i]);
   }
+  if (reps < 1) throw std::invalid_argument("--reps takes 1 or more, not " + std::to_string(reps));
   const auto head = file(argv[1]), cap = file(argv[2]);
   if (head.size() != size_t(N) * K * 2) throw std::runtime_error("HEAD is not 154880 x 4096 BF16");
   if (cap.size() < 32 + kRecord || (cap.size() - 32) % kRecord || std::memcmp(cap.data(), "G53DRAFT", 8))

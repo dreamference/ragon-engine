@@ -106,6 +106,8 @@ class Count(unittest.TestCase):
         self.assertEqual((t["draft"]["n"], t["main"]["n"]), (3, 1))
         self.assertEqual((t["draft"]["hits"]["16"], t["draft"]["hits"]["32"]), (0, 3))
         self.assertEqual((t["draft"]["worst"], len(t["draft"]["miss16_leads"])), (16, 3))
+        t = d.table({"draft1": row, "draft4": row, "drafts": row}, bits(head))  # the rule is on draft1..draft3
+        self.assertEqual(t["draft"]["n"], 1)
 
     def test_the_running_heads_token_is_ranked(self):
         # Exact scores 0.5 and 1. NumPy may lose the 1 between +-2^24; the kernel's lanes keep it, so its token is 1.
@@ -235,6 +237,8 @@ class Command(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertTrue(out.splitlines()[-2].startswith(f"derived rows, {kind} head; k = 16: 99.00 %"), out)
             self.assertTrue(out.splitlines()[-2].endswith("capture decides"), out)
+            more = self.count(*file(main=h, draft1=miss, draft2=h, draft3=h, draft4=self.a[None].repeat(100, 0)), "--head", kind)
+            self.assertEqual((more[0], more[1].splitlines()[-2]), (0, out.splitlines()[-2]))
         self.refused(*file(main=h), "the same number of rows")
         self.refused(*file(draft1=h, draft2=h, draft3=h[1:]), "the same number of rows")
         self.refused(*file(draft1=h[:0], draft2=h[:0], draft3=h[:0]), "finite rows")
