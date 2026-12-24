@@ -35,6 +35,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -703,35 +704,50 @@ class Ends {
 
 // A stop while clients are connected: one whose answer is running, one that waits in the queue, and one that does not
 // read and blocks its write. Each is closed once before the server returns. No client reads or goes until then, and the
-// server gives a client 30 minutes, so a stop that waited for them would not end; how long it takes says nothing.
+// server gives a client 30 minutes, so a stop that waited for them would not end. One that gives them time first is seen
+// by the turns that go by while no record is being written: those of a thread that a busy machine holds up as well.
 void test_stop(const std::string& path) {
   Writer writer(path);
   SpanSender sender(path);
   std::atomic<int> closed{0};
   std::mutex one;
+  std::atomic<int> turns{0}, all_closed{0}, all_written{0};
   Setup setup;
   setup.spans = [&](std::string_view r) {
-    ++closed;
+    if (++closed == 3) all_closed = turns.load();
     std::lock_guard<std::mutex> l(one);  // apart, so that none finds the sender's lock taken; slow, as on a busy machine
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
     sender.send(r);
+    all_written = turns.load();
   };
   std::vector<int> clients;
-  int at_return = 0;
+  int at_return = 0, waited = 0;
   {
     FakeServer server(setup);
     for (const char* route : {"/hold", "/queued", "/flood"}) clients.push_back(asked(server.port(), route, "hello"));
     for (int i = 0; i < 500 && setup.open < 3; ++i) std::this_thread::sleep_for(kTick);
-    std::this_thread::sleep_for(std::chrono::milliseconds(300));  // the flood fills the sockets
+    // The flood has made its 64 MiB and is writing them: that work is no part of the stop.
+    for (int i = 0, n = 0; i < 6000 && n < 65536; ++i, ::ioctl(clients[2], FIONREAD, &n))
+      std::this_thread::sleep_for(kTick);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));  // it fills the sockets
     check(setup.open == 3 && closed == 0, "three requests are open before the stop");
     {
       const Ends ends("a stop with the clients connected");
+      std::atomic<bool> stopped{false};
+      std::thread clock([&] {
+        for (; !stopped; ++turns) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      });
+      const int from = turns;
       server.stop();
+      waited = all_closed - from + turns - all_written;
+      at_return = closed;
+      stopped = true;
+      clock.join();
     }
-    at_return = closed;
     sender.finish();
   }
   check(at_return == 3, "a stop with the clients connected closes " + std::to_string(at_return) + " of 3 spans before it returns");
+  check(waited < 20, "a stop waits " + std::to_string(waited) + " turns of 50 ms, under 20, beside the records");
   auto got = writer.frames(3, 1000);
   long cancelled = 0;
   for (const json& f : got) cancelled += in_schema(f) && f["outcome"] == "cancelled";
