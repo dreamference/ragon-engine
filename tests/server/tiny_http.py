@@ -1,9 +1,11 @@
 """What the HTTP routes of a real ragon-serve answer. Run with RAGON_SERVE_BIN naming the CUDA server."""
 
+import importlib.util
 import json
 import re
 import subprocess
 import time
+from pathlib import Path
 
 import pytest
 
@@ -129,11 +131,20 @@ def test_a_slow_prefill_sends_keep_alives_and_then_the_answer(tmp_path):
     assert 0 <= to_first_token - prefill + 0.01 < 1, (to_first_token, prefill)
 
 
+def get(client, path):
+    status, answer = client.request(path)
+    assert status == 200, f"{path} answered {status}: {answer}"
+    return answer
+
+
 def metrics(client) -> dict:
-    """Each sample of /metrics by its name, summed over its labels."""
+    """Each sample of /metrics by its name, summed over its labels. A sample without labels fails: replay skips it."""
     out = {}
-    for name, value in re.findall(r"^([\w:]+)(?:\{[^}]*\})? (\S+)$", client.request("/metrics")[1], re.M):
-        out[name] = out.get(name, 0) + float(value)
+    for line in get(client, "/metrics").splitlines():
+        if not line.startswith("#"):
+            sample = re.fullmatch(r"([\w:]+)\{[^}]+\} (-?[\d.]+)", line)
+            assert sample, line
+            out[sample[1]] = out.get(sample[1], 0) + float(sample[2])
     return out
 
 
@@ -162,6 +173,14 @@ def runs() -> list:
     return list(zip(SYMBOLS, SYMBOLS[1:] + SYMBOLS[:1]))
 
 
+def replay_metrics(client) -> dict:
+    """What bench/replay/replay.py itself reads of /metrics."""
+    spec = importlib.util.spec_from_file_location("replay", Path(__file__).parents[2] / "bench/replay/replay.py")
+    replay = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(replay)
+    return replay.metrics(client.url)
+
+
 def test_metrics_count_each_request(drafting):
     """The names are those that bench/replay/replay.py and the node's monitor and profiler read."""
     text = prompt(runs(), LENGTH, 4)
@@ -181,6 +200,8 @@ def test_metrics_count_each_request(drafting):
         assert 0 < moved["sglang:time_to_first_token_seconds_sum"] < moved["sglang:e2e_request_latency_seconds_sum"]
         assert 0 < moved["sglang:spec_verify_calls_total"] < TOKENS  # a pass that takes a draft gives several tokens
         assert 0 < moved["ragon:spec_accepted_tokens_total"] <= moved["ragon:spec_drafted_tokens_total"]
+    read = replay_metrics(drafting)
+    assert len(read) == 7 and read == {name: states[-1][name] for name in read}
     assert states[-1]["sglang:max_total_num_tokens"] == SESSIONS * CONTEXT
     assert states[-1]["ragon:sessions"] == SESSIONS and 1 <= states[-1]["ragon:sessions_resident"] <= SESSIONS
 
@@ -215,7 +236,7 @@ def test_spec_stats_give_each_drafters_verify_time(drafting):
 
 
 def models(client) -> dict:
-    return {row["id"]: row for row in client.request("/v1/models")[1]["data"]}
+    return {row["id"]: row for row in get(client, "/v1/models")["data"]}
 
 
 def test_health_models_and_model_info(plain):
