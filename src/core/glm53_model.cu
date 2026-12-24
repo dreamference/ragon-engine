@@ -54,10 +54,13 @@ void project(const gpu::bf16* x, int M, const Glm53Matrix& w, int N, int K, gpu:
 
 }  // namespace
 
+void Glm53DeviceFree::operator()(void* p) const { gpu::device_free(p); }
+
 void* Glm53Model::alloc(size_t bytes) {
+  owned_.emplace_back();  // the owner's place first: nothing can throw between the allocation and its owner
   void* p = nullptr;
   check(gpu::device_alloc(&p, bytes), "alloc " + std::to_string(bytes));
-  owned_.push_back(p);
+  owned_.back().reset(p);
   return p;
 }
 
@@ -136,10 +139,6 @@ size_t Glm53Model::scratch_plan(const Glm53Config& c, const Glm53Stage& st, int 
          k::dsa_scratch_bytes(max_chunk, c.heads);
   }
   return n + bf * 2;
-}
-
-Glm53Model::~Glm53Model() {
-  for (void* p : owned_) gpu::device_free(p);
 }
 
 void* Glm53Model::session_alloc(size_t bytes, const char* what) {

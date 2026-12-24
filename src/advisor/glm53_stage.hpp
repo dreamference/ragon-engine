@@ -18,6 +18,8 @@ namespace ragon {
 class Glm53Model;
 class Glm53Weights;
 struct Glm53Session;
+struct Glm53DeviceFree;
+using Glm53Buffer = std::unique_ptr<void, Glm53DeviceFree>;
 }  // namespace ragon
 
 namespace ragon::advisor {
@@ -89,9 +91,11 @@ class Glm53StageModel : public StageModel {
  private:
   Glm53Session& session(uint32_t id);
   void check_room(const Glm53Session& s, uint32_t n) const;
+  void* device(size_t bytes, const char* what);
   std::unique_ptr<Glm53Weights> w_;
   std::unique_ptr<Glm53Model> m_;
   std::map<uint32_t, std::unique_ptr<Glm53Session>> sessions_;
+  std::vector<Glm53Buffer> owned_;  // the device memory below, freed also when the constructor throws
   uint32_t row_bytes_ = 0, max_rows_ = 0;
   int max_context_ = 0, vocab_ = 0;
   bool embed_ = false, head_ = false;
@@ -109,7 +113,7 @@ class Glm53StageModel : public StageModel {
     size_t latent_row = 0, key_row = 0, kda_state = 0, kda_conv = 0, dsa_tail = 0;
   };
   ReuseSizes reuse_sizes() const;
-  void* reuse_region_ = nullptr;  // the reuse store's region, freed with the stage
+  void* reuse_region_ = nullptr;  // the reuse store's region
 };
 
 }  // namespace ragon::advisor
