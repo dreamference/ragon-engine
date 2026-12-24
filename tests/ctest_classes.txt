@@ -101,6 +101,7 @@ host mac_stage_model
 gpu megakernel
 host memory_guard
 gpu memset_order
+host metal_serve_log
 host metal_compare metal
 gpu metal_flash_next metal
 gpu metal_flash_next_layers metal

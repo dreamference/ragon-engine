@@ -447,6 +447,7 @@ target_link_libraries(ragon_tokenizer PUBLIC PkgConfig::PCRE2 ICU::uc nlohmann_j
 # ragon-tokenize: prints token ids for each input line (tested against the reference tokenizer).
 add_executable(ragon-tokenize tools/ragon_tokenize.cpp)
 target_link_libraries(ragon-tokenize PRIVATE ragon_tokenizer)
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/metal_serve_log_test.cmake)
 # ragon-tokenizer-threads-tests TOKENIZER_JSON TEXT: one tokenizer shared by 16 threads, as ragon-serve's HTTP workers share it.
 add_executable(ragon-tokenizer-threads-tests tests/tokenizer_threads_tests.cpp)
 target_link_libraries(ragon-tokenizer-threads-tests PRIVATE ragon_tokenizer Threads::Threads)
