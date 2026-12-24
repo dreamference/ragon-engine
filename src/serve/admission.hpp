@@ -250,15 +250,17 @@ inline std::string refuse_machine(const MemoryPlan& least, long total_mb, const 
     << " for the model; " << (model.empty() ? std::string("this model") : model) << " needs at least "
     << gib(least.total()) << " (weights " << gib(least.weights) << ", working memory "
     << gib(least.scratch + least.store) << ", the smallest context " << gib(least.sessions + least.kv_pool)
-    << "). Use a machine with more memory.";
+    << ")." << (m.device_unread ? "" : " Use a machine with more memory.");
   return o.str();
 }
 
 // What a refused start prints: `machine` (refuse_machine), when no start fits at all, before the plan's own `refusal`.
 inline std::string refusal_text(const std::string& machine, const std::string& refusal, const MemoryBudget& m) {
-  (void)m;
   const std::string head = "ragon-serve: refused to start: ";
-  return machine.empty() ? head + refusal + "\n" : head + machine + "\nragon-serve: detail: " + refusal + "\n";
+  const std::string note =
+      m.device_unread ? " The GPU's own memory could not be read, so only the machine's memory was counted." : "";
+  return machine.empty() ? head + refusal + note + "\n"
+                         : head + machine + note + "\nragon-serve: detail: " + refusal + "\n";
 }
 
 // --plan-only's line (read by Ragon's pre-load check): what runs and the plan's bytes, the page pool and the prefix KV
