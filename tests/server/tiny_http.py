@@ -2,12 +2,13 @@
 
 import json
 import re
+import subprocess
 
 import pytest
 
 from tiny_recall import (HEAD_DIM, HIDDEN, QUERY_HEADS, RECORDS, SPECIAL, SYMBOLS, VOCAB, Tensors, cycle, prompt,
                          walk, write_drafter, write_target)
-from tiny_server import running_server
+from tiny_server import CLEAN_ENV, running_server, server_argv
 
 CONTEXT, SESSIONS, LENGTH, TOKENS = 1024, 8, 512, 60
 FLAGS = ["--sessions", str(SESSIONS), "--batch", str(SESSIONS), "--max-context", str(CONTEXT), "--prefix-kv-mb", "0"]
@@ -217,3 +218,43 @@ def test_an_unknown_route_is_404(plain, method, path):
     status, answer = plain.request(path, {} if method == "POST" else None, method=method)
     assert (status, answer["error"]["type"]) == (404, "not_found")
     assert f"{method} {path}" in answer["error"]["message"]
+
+
+ADAPTER_ROUTES = ["/load_lora_adapter", "/v1/load_lora_adapter", "/unload_lora_adapter", "/v1/unload_lora_adapter"]
+
+
+@pytest.mark.parametrize("prefix", ["", "/v1"])
+def test_adapter_routes_take_only_the_key(plain, prefix):
+    """The key is the first line of the server's key file."""
+    def ask(route, name, authorization):
+        headers = {} if authorization is None else {"Authorization": authorization}
+        return plain.request(f"{prefix}/{route}_lora_adapter", {"lora_name": name}, headers=headers)
+
+    first, second = plain.model + "+first", plain.model + "+second"
+    for authorization in (None, "Bearer ", "Bearer wrong", f"Bearer {KEY[:-1]}", f"Bearer {KEY}x", KEY,
+                          "Bearer not the key"):
+        for route, name in (("load", "second"), ("unload", "first")):
+            status, answer = ask(route, name, authorization)
+            assert status == 401 and answer["error"]["code"] == "invalid_api_key", (authorization, answer)
+    assert set(models(plain)) == {plain.model, first}
+    assert ask("load", "second", f"Bearer {KEY}")[0] == 200
+    assert set(models(plain)) == {plain.model, first, second}
+    assert ask("unload", "second", f"Bearer {KEY}")[0] == 200
+    assert set(models(plain)) == {plain.model, first}
+
+
+def test_adapter_routes_are_off_without_a_key(drafting):
+    for path in ADAPTER_ROUTES:
+        for headers in ({}, {"Authorization": "Bearer "}, {"Authorization": f"Bearer {KEY}"}):
+            status, answer = drafting.request(path, {"lora_name": "first"}, headers=headers)
+            assert status == 403 and answer["error"]["code"] == "forbidden", answer
+
+
+@pytest.mark.parametrize("contents", [None, "", "\nsecond line\n"], ids=["missing", "empty", "blank"])
+def test_a_key_file_without_a_key_stops_the_start(target, tmp_path, contents):
+    path = tmp_path / "key"
+    if contents is not None:
+        path.write_text(contents)
+    done = subprocess.run([*server_argv(target, "--port", "0"), "--api-key-file", str(path)], env=CLEAN_ENV,
+                          capture_output=True, text=True, timeout=10)
+    assert done.returncode == 2 and "no key in it" in done.stderr, done.stderr[-500:]
