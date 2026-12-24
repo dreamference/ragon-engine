@@ -89,6 +89,7 @@ host kv_pool
 gpu kvq8
 host layers
 host layers_selftest
+host left
 host link
 host lora
 gpu lora_kernels
