@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import ExitStack
 from functools import partial
@@ -452,9 +453,15 @@ class StageCli(unittest.TestCase):
         count = 4000
         launch = self.launcher(self.stores(3, "full"), [1, 3], max_new=count, up_wait=20)
         last = launch(2, switches=CHAIN_ON)
-        middle = launch(1, switches=CHAIN_ON)
+        opens = self.root / "opens"
+        middle = launch(1, switches={**CHAIN_ON, "FIXTURE_OPENS": str(opens)})
         driver = launch(0, switches=CHAIN_ON)
         first = json.loads(driver.stdout.readline())
+        # The first answer is printed before the second one is opened: killed in between, no answer would be running.
+        limit = time.monotonic() + 15
+        while len(opens.read_text().splitlines()) < 2:
+            self.assertLess(time.monotonic(), limit, "the second conversation was not opened")
+            time.sleep(0.005)
         middle.kill()
         middle.communicate(timeout=5)
         launch(1, switches=CHAIN_ON)
