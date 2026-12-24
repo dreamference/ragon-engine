@@ -11,7 +11,7 @@ import pytest
 
 from tiny_recall import (HEAD_DIM, HIDDEN, QUERY_HEADS, RECORDS, SPECIAL, SYMBOLS, VOCAB, Tensors, cycle, prompt,
                          walk, write_drafter, write_target)
-from tiny_server import CLEAN_ENV, running_server, samples, server_argv
+from tiny_server import CLEAN_ENV, first_data, running_server, samples, server_argv
 
 CONTEXT, SESSIONS, LENGTH, TOKENS = 1024, 8, 512, 60
 FLAGS = ["--sessions", str(SESSIONS), "--batch", str(SESSIONS), "--max-context", str(CONTEXT), "--prefix-kv-mb", "0"]
@@ -117,7 +117,7 @@ def test_a_slow_prefill_sends_keep_alives_and_then_the_answer(tmp_path):
                         "--keepalive-seconds", "1") as client:
         with client.open_stream("/v1/completions", {**body, "prompt": prompt(records, LENGTH, 1),
                                                     "max_tokens": 15000}) as decoding:
-            assert decoding.readline().startswith(b"data: ")
+            first_data(decoding)
             slow = client.open_stream("/v1/completions", {**body, "prompt": prompt(records, 16384, 2),
                                                           "max_tokens": TOKENS}, timeout=30)
             raw = b""

@@ -84,6 +84,13 @@ def running_server(directory: Path, *flags: str, env: dict[str, str] | None = No
     pytest.fail("the server's port was taken at each of five starts")
 
 
+def first_data(stream, seconds=30):
+    """Reads up to the stream's first data event. A server that is slow to start may send keep-alives before it."""
+    deadline = time.monotonic() + seconds
+    while not (line := stream.readline()).startswith(b"data: "):
+        assert line and time.monotonic() < deadline, f"the stream has no data event: {line!r}"
+
+
 def samples(client) -> list:
     """Each sample of /metrics as (name, labels, value). One without labels fails: bench/replay/replay.py skips it."""
     out = []
