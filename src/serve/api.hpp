@@ -115,6 +115,10 @@ struct Request {
   // The X-Ragon-Share-Scope header (P4c, share_scope_of): requests share KV prefixes (resident sessions, checkpoints,
   // the prefix KV store) only within one scope; 0 when the request carries none (the unscoped requests' scope).
   uint64_t share_scope = 0;
+  // `X-Ragon-Link: primary`: the node's gate forwards the request from its primary (FrontDoor), and strips the header
+  // from its own clients' requests. Only such keys go into GET /histories (serve/history_journal.hpp): a local client's
+  // session is never named to the primary, even when its key looks like one of the primary's (64 hex digits).
+  bool linked = false;
   // The workload hint (MULTI_DRAFTER §2.1; empty: none we know) and the last input item, which §2.2's rule reads.
   std::string workload;
   LastItem last_item = LastItem::kNone;

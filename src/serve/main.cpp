@@ -129,6 +129,10 @@
 //
 // With --draft, requests decode speculatively with the DFlash2 drafter (requests that set penalties
 // decode plainly). GET /metrics exports SGLang's counter names, so M0's replay harness reads them as is.
+//
+// GET /histories (serve/history_journal.hpp) lists the prompt_cache_keys whose histories this server dropped, for the
+// node's report to its primary. Only keys of requests that the node's gate marks `X-Ragon-Link: primary` are listed,
+// and only a request so marked gets the answer.
 #if RAGON_MINI_HTTP
 // Builds without proxygen (the HIP engine on Windows): the same API subset over the built-in HTTP front.
 #include "serve/mini_http.hpp"
@@ -173,6 +177,7 @@
 #include "serve/kv_policy.hpp"
 #include "serve/fanout.hpp"
 #include "serve/floor.hpp"
+#include "serve/history_journal.hpp"
 #include "serve/pairing.hpp"
 #include "serve/exchange.hpp"
 #include "serve/replies.hpp"
@@ -395,6 +400,7 @@ struct ServerContext {
   LoraSlots* lora_slots = nullptr;
   std::string api_key;
   SpanRecords spans;  // --telemetry: where each generation request's span goes; empty: no span is opened
+  HistoryJournal histories;  // GET /histories (serve/history_journal.hpp): written on the engine thread only
 };
 
 // What a job reports back, called on the engine thread.
@@ -740,6 +746,7 @@ class Scheduler {
       }
       r->drafter_changed =
           eng.activate_session(j.session, j.req.session_key, j.fresh, j.req.share_scope, j.lora_slot, j.req.drafter);
+      ctx_.histories.held(j.session, eng.session_key(j.session), j.req.linked);
       try {
         if (j.fork_from >= 0) {
           fork_into(j);
@@ -881,6 +888,7 @@ class Scheduler {
         j.lora_upload = false;
       }
       eng.activate_session(s, j.req.session_key, true, j.req.share_scope, j.lora_slot, j.req.drafter);  // the parent's
+      ctx_.histories.held(s, eng.session_key(s), j.req.linked);
       eng.fork_session(from);
     } catch (const KvPoolExhausted& e) {  // nothing changed: the count above was short, it waits
       std::fprintf(stderr, "KV pool: a fork of %zu tokens waits (%s)\n", j.prompt.size(), e.what());
@@ -1369,6 +1377,7 @@ class Scheduler {
           std::fprintf(stderr, "KV pool: idle session %d evicted (%d pages its own) for %d pages; %d free, %d pending\n",
                        s, eng.kv_session_pages(s), need(), eng.kv_pages_free(), eng.kv_pages_pending());
           eng.kv_evict(s);
+          ctx_.histories.held(s, eng.session_key(s), false);
           std::lock_guard<std::mutex> m(ctx_.metrics.mu);
           ctx_.metrics.kv_evictions += 1;
           return true;
@@ -1459,6 +1468,7 @@ class Scheduler {
                           "conversations run",
                           "kv_pool_exhausted");
     eng.kv_evict(victim.job.session);
+    ctx_.histories.held(victim.job.session, eng.session_key(victim.job.session), false);
     {
       std::lock_guard<std::mutex> m(ctx_.metrics.mu);
       ctx_.metrics.kv_pool_exhausted += 1;
@@ -1999,6 +2009,7 @@ class Handler : public proxygen::RequestHandler {
     method_ = headers->getMethodString();
     path_ = headers->getPath();
     share_scope_ = share_scope_of(headers->getHeaders().getSingleOrEmpty("X-Ragon-Share-Scope"));
+    linked_ = headers->getHeaders().getSingleOrEmpty("X-Ragon-Link") == "primary";
     // TRUE_FORK: a Codex client names its thread in this header (the gate drops prompt_cache_key from the body).
     thread_key_ = fork_admission_on() ? thread_session_key(headers->getHeaders().getSingleOrEmpty("thread-id"))
                                       : std::string();
@@ -2091,6 +2102,9 @@ class Handler : public proxygen::RequestHandler {
           .sendWithEOM();
     } else if (method_ == "GET" && path_ == "/spec_stats") {
       send_json(downstream_, 200, ctx_.metrics.spec_json());
+    } else if (method_ == "GET" && path_ == "/histories" && linked_) {
+      // Only on the primary's way (the gate marks it): anyone else gets the 404 of an engine without the journal.
+      send_json(downstream_, 200, ctx_.histories.render());
     } else if (method_ == "POST" && (path_ == "/load_lora_adapter" || path_ == "/v1/load_lora_adapter" ||
                                      path_ == "/unload_lora_adapter" || path_ == "/v1/unload_lora_adapter")) {
       lora_route(path_.find("unload") == std::string::npos);
@@ -2263,6 +2277,7 @@ class Handler : public proxygen::RequestHandler {
       json body = json::parse(text);
       job.req = parse_request(body, chat, ctx_.vision, ctx_.unsupported_image_backend);
       job.req.share_scope = share_scope_;
+      job.req.linked = linked_;
       if (job.req.session_key.empty()) job.req.session_key = thread_key_;
       job.lora = resolve_adapter(job.req);
       choose_drafter(job);
@@ -2603,6 +2618,7 @@ class Handler : public proxygen::RequestHandler {
       if (auto buf = body_.move()) text = buf->moveToFbString().toStdString();
       job.req = parse_responses_request(json::parse(text), ctx_.vision, false, ctx_.unsupported_image_backend);
       job.req.share_scope = share_scope_;
+      job.req.linked = linked_;
       if (job.req.session_key.empty()) job.req.session_key = thread_key_;
       job.lora = resolve_adapter(job.req);
       choose_drafter(job);
@@ -2742,6 +2758,7 @@ class Handler : public proxygen::RequestHandler {
   }
 
   uint64_t share_scope_ = 0;  // X-Ragon-Share-Scope (P4c, share_scope_of)
+  bool linked_ = false;       // X-Ragon-Link: primary (Request::linked)
   std::string thread_key_;    // the thread-id header (TRUE_FORK): the session key when the body names none
   std::string authorization_;  // the Authorization header (holds_key)
   folly::IOBufQueue body_{folly::IOBufQueue::cacheChainLength()};

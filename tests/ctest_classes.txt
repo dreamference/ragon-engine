@@ -83,6 +83,7 @@ gpu glm53_w8_skip_glm53_mla_absorb_w8
 gpu glm53_w8_skip_glm53_mla_expand_w8
 gpu glm53_w8_skip_glm53_w8_pack
 host grammar
+host history_journal
 host joint_cut
 gpu kernels
 host kv_pool
@@ -138,6 +139,7 @@ gpu tiny_chat_fields
 gpu tiny_context_limit
 gpu tiny_drafter
 gpu tiny_drafter_routes
+gpu tiny_histories
 gpu tiny_http
 gpu tiny_kv_pool
 gpu tiny_memory_gate

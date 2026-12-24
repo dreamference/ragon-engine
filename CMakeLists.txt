@@ -298,6 +298,10 @@ add_executable(ragon-cache-break-tests tests/cache_break_tests.cpp)  # host only
 target_include_directories(ragon-cache-break-tests PRIVATE src)
 target_link_libraries(ragon-cache-break-tests PRIVATE nlohmann_json::nlohmann_json)
 add_test(NAME cache_break COMMAND ragon-cache-break-tests)
+add_executable(ragon-history-journal-tests tests/history_journal_tests.cpp)  # host only: GET /histories (FrontDoor)
+target_include_directories(ragon-history-journal-tests PRIVATE src)
+target_link_libraries(ragon-history-journal-tests PRIVATE nlohmann_json::nlohmann_json)
+add_test(NAME history_journal COMMAND ragon-history-journal-tests)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/chunk_end_tests.cmake)
 add_executable(ragon-glm53-config-tests tests/glm53_config_tests.cpp src/core/glm53_config.cpp)  # host only: GLM-5.3-Flash shape and stage split
 target_include_directories(ragon-glm53-config-tests PRIVATE src)
@@ -710,7 +714,7 @@ if(TARGET ragon-serve)
   # without RAGON_GRAMMAR fails tiny_structured. One at a time: they share the GPU, and tiny_memory_gate moves the
   # host's available memory.
   foreach(t tiny_chat tiny_chat_fields tiny_structured tiny_context_limit tiny_sessions tiny_memory_gate tiny_request_span
-            tiny_http)
+            tiny_http tiny_histories)
     add_test(NAME ${t} COMMAND ${CMAKE_COMMAND} -E env RAGON_SERVE_BIN=$<TARGET_FILE:ragon-serve>
              ${Python3_EXECUTABLE} -m pytest -q ${CMAKE_CURRENT_SOURCE_DIR}/tests/server/${t}.py)
     set_tests_properties(${t} PROPERTIES LABELS validate TIMEOUT 120 RUN_SERIAL TRUE)

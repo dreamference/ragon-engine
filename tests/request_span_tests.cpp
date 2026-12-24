@@ -457,6 +457,7 @@ class ResponsesRoute {
   folly::IOBufQueue body_{folly::IOBufQueue::cacheChainLength()};
   bool too_large_ = false;
   uint64_t share_scope_ = 0;
+  bool linked_ = false;
   std::string thread_key_;
 };
 }  // namespace ragon::serve
