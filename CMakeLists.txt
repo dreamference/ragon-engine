@@ -628,15 +628,19 @@ if(TARGET ragon_pair)
   set_tests_properties(glm53_pair_weights_default glm53_pair_weights_w8 PROPERTIES FIXTURES_REQUIRED glm53_tiny_ckpt
                        ENVIRONMENT "RAGON_ADVISOR_WINDOWS_PAIR=1;CUDA_VISIBLE_DEVICES=;HIP_VISIBLE_DEVICES=")
   add_dependencies(check ragon-glm53-pair)
+  # The program's device calls can fail by count as out of memory (tests/device_faults.hpp; GNU ld only).
+  function(ragon_device_faults program)
+    if(NOT WIN32 AND NOT RAGON_BACKEND STREQUAL "hip")
+      target_compile_definitions(${program} PRIVATE RAGON_FAIL_DEVICE_CALLS)
+      target_link_options(${program} PRIVATE -Wl,--wrap=cudaMemcpy,--wrap=cudaMemcpyAsync,--wrap=cudaMemcpy2DAsync
+                          -Wl,--wrap=cudaMemsetAsync,--wrap=cudaDeviceSynchronize,--wrap=cudaGetLastError
+                          -Wl,--wrap=cudaLaunchKernelExC)
+    endif()
+  endfunction()
   # Context reuse on the real kernels: resumed against uncached on the synthetic checkpoint (needs it; not a ctest).
   add_executable(ragon-glm53-reuse-check tests/glm53_reuse_check.cu src/advisor/glm53_stage.cu)
   target_link_libraries(ragon-glm53-reuse-check PRIVATE ragon_pair ragon_core)
-  if(NOT WIN32 AND NOT RAGON_BACKEND STREQUAL "hip")  # each device call of a restore or a store fails once (GNU ld only)
-    target_compile_definitions(ragon-glm53-reuse-check PRIVATE RAGON_FAIL_DEVICE_CALLS)
-    target_link_options(ragon-glm53-reuse-check PRIVATE -Wl,--wrap=cudaMemcpy,--wrap=cudaMemcpyAsync
-                        -Wl,--wrap=cudaMemcpy2DAsync,--wrap=cudaDeviceSynchronize,--wrap=cudaGetLastError
-                        -Wl,--wrap=cudaLaunchKernelExC)
-  endif()
+  ragon_device_faults(ragon-glm53-reuse-check)
   # Greedy only: an option the tool does not read (a sampling one) is refused before anything loads.
   add_test(NAME glm53_pair_options COMMAND ragon-glm53-pair --stage 0 --temperature 0.7)
   set_tests_properties(glm53_pair_options PROPERTIES PASS_REGULAR_EXPRESSION "unknown option --temperature")
@@ -694,6 +698,7 @@ if(TARGET ragon_pair)
   add_executable(ragon-glm53-picks-tests tests/glm53_picks_tests.cu)
   target_include_directories(ragon-glm53-picks-tests PRIVATE src)
   target_link_libraries(ragon-glm53-picks-tests PRIVATE ragon_pair ragon_core)
+  ragon_device_faults(ragon-glm53-picks-tests)
   add_test(NAME glm53_picks COMMAND ragon-glm53-picks-tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53)
   # A draft must see a logit that is no number wherever it stands: without the search beside its top k the test fails.
   add_test(NAME glm53_picks_skip_nonfinite COMMAND ragon-glm53-picks-tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53)

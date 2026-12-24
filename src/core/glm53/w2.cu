@@ -128,7 +128,7 @@ const DraftStep* step(const gpu::bf16* x, const W2& low, const WT& full, int N, 
 void w2_top(const gpu::bf16* w, int64_t N, int64_t K, uint32_t* top, gpu::Stream s) {
   check(N, K, "w2_top");
   if (const gpu::Error e = gpu::memset_async(top, 0, sizeof *top, s); e != gpu::kSuccess)
-    throw std::runtime_error(std::string("glm53 w2_top: ") + gpu::error_string(e));
+    gpu::throw_error(e, "glm53 w2_top: memset");
   launch_kernel("glm53_w2_top", top_kernel, dim3(static_cast<unsigned>(N)), dim3(kWarps * 32), 0, s,
                 reinterpret_cast<const uint16_t*>(w), int(K / kW2Group), top);
 }

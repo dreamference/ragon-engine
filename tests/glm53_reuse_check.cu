@@ -9,7 +9,8 @@
 // With CHUNK (2, 4 or 512; a checkpoint made with synth_ckpt.py --mtp) the same with drafts instead, K = 3 or, at chunk
 // 2, 1: the draft layer of a resumed conversation is byte for byte the one that read the whole prompt (its rows, its
 // groups' keys, its kept hidden rows and its cursor) at the resume point and at every later one, and each step's
-// proposals are the same. There every device call of a restore and of a store also fails once as out of memory.
+// proposals are the same. There every device call of a restore, of a store and of the drafts after a prompt
+// also fails once as out of memory.
 // 2bit: the drafts are picked by the 2-bit copy of the head.
 #include <cstdio>
 #include <cstdlib>
@@ -24,59 +25,9 @@
 #include "backend/runtime.hpp"
 #include "core/glm53_config.hpp"
 #include "core/glm53_model.hpp"
+#include "device_faults.hpp"
 
 using namespace ragon::advisor;
-
-// Rule of the injected failures: while g_calls >= 0 each wrapped runtime call takes one off, and the one that finds 0
-// reports that the device has no memory. As the runtime's own, a failed call stays the last error until it is read; a
-// failure of cudaGetLastError itself is one that no call returned.
-int g_calls = -1, g_failed = 0, g_failed_launches = 0, g_failed_checks = 0;
-bool g_pending = false;
-#ifdef RAGON_FAIL_DEVICE_CALLS
-static bool fails() {
-  if (g_calls < 0 || g_calls-- > 0) return false;
-  ++g_failed;
-  return true;
-}
-static bool fails_and_stays() {
-  if (!fails()) return false;
-  g_pending = true;
-  return true;
-}
-extern "C" {
-cudaError_t __real_cudaMemcpy(void*, const void*, size_t, cudaMemcpyKind);
-cudaError_t __real_cudaMemcpyAsync(void*, const void*, size_t, cudaMemcpyKind, cudaStream_t);
-cudaError_t __real_cudaMemcpy2DAsync(void*, size_t, const void*, size_t, size_t, size_t, cudaMemcpyKind, cudaStream_t);
-cudaError_t __real_cudaDeviceSynchronize();
-cudaError_t __real_cudaGetLastError();
-cudaError_t __real_cudaLaunchKernelExC(const cudaLaunchConfig_t*, const void*, void**);
-cudaError_t __wrap_cudaMemcpy(void* d, const void* s, size_t n, cudaMemcpyKind k) {
-  return fails_and_stays() ? cudaErrorMemoryAllocation : __real_cudaMemcpy(d, s, n, k);
-}
-cudaError_t __wrap_cudaMemcpyAsync(void* d, const void* s, size_t n, cudaMemcpyKind k, cudaStream_t q) {
-  return fails_and_stays() ? cudaErrorMemoryAllocation : __real_cudaMemcpyAsync(d, s, n, k, q);
-}
-cudaError_t __wrap_cudaMemcpy2DAsync(void* d, size_t dp, const void* s, size_t sp, size_t w, size_t h, cudaMemcpyKind k,
-                                     cudaStream_t q) {
-  return fails_and_stays() ? cudaErrorMemoryAllocation : __real_cudaMemcpy2DAsync(d, dp, s, sp, w, h, k, q);
-}
-cudaError_t __wrap_cudaDeviceSynchronize() {
-  return fails_and_stays() ? cudaErrorMemoryAllocation : __real_cudaDeviceSynchronize();
-}
-cudaError_t __wrap_cudaGetLastError() {
-  const cudaError_t e = __real_cudaGetLastError();
-  if (std::exchange(g_pending, false)) return cudaErrorMemoryAllocation;
-  if (!fails()) return e;
-  ++g_failed_checks;
-  return cudaErrorMemoryAllocation;
-}
-cudaError_t __wrap_cudaLaunchKernelExC(const cudaLaunchConfig_t* c, const void* f, void** a) {
-  if (!fails_and_stays()) return __real_cudaLaunchKernelExC(c, f, a);
-  ++g_failed_launches;
-  return cudaErrorMemoryAllocation;
-}
-}
-#endif
 
 namespace {
 
@@ -114,13 +65,6 @@ struct DraftBytes {
   bool operator==(const DraftBytes&) const = default;
 };
 
-// Device calls count against `calls` while this lives; what is left goes back to it.
-struct Failing {
-  int& calls;
-  explicit Failing(int& c) : calls(c) { g_calls = c; }
-  ~Failing() { calls = std::exchange(g_calls, -1); }
-};
-
 // The next restore gets no recurrent state: the runtime refuses the null copy after the cache copies ran, a real
 // failed call with a part of the prefix already in the session. Or it fails after the whole of it (fail_late).
 class FaultStage final : public Glm53StageModel {
@@ -128,6 +72,7 @@ class FaultStage final : public Glm53StageModel {
   using Glm53StageModel::Glm53StageModel;
   bool fail_restore = false, fail_late = false;
   int oom_restore = -1, oom_store = -1;  // the device call of the next restores or stores, from 0, that finds no memory
+  int oom_draft = -1;                    // the same, of the next draft() that proposes: that one alone
   void reuse_store_kv(uint32_t session, void* buf, int buf_start, int buf_len, int from, int to) override {
     const Failing f(oom_store);
     Glm53StageModel::reuse_store_kv(session, buf, buf_start, buf_len, from, to);
@@ -147,7 +92,11 @@ class FaultStage final : public Glm53StageModel {
     if (max_draft()) keep(session, true);
   }
   void draft(uint32_t session, uint32_t rows, const uint32_t* next, uint32_t k, uint32_t* out) override {
-    Glm53StageModel::draft(session, rows, next, k, out);
+    {
+      int calls = k ? std::exchange(oom_draft, -1) : -1;
+      const Failing f(calls);
+      Glm53StageModel::draft(session, rows, next, k, out);
+    }
     keep(session, false);
   }
   // The layer at each multiple of the stride, by position. Cleared by the reader before a run.
@@ -266,6 +215,27 @@ void drafted(const std::string& dir, int last, ragon::Glm53WeightFormat format, 
     }
     run(a, 0, "a after the stores failed");
     run(a, 2560, "a again");
+    // The drafts after a prompt: oom at each device call, and the next answer and its proposals are the plain run's.
+    const auto p = tokens(40, 33);
+    const Answer want = cold.generate(p, g);
+    std::string wrong;
+    int n = 0;
+    const int launches = g_failed_launches, memsets = g_failed_memsets;
+    for (;; ++n) {
+      const int before = g_failed;
+      st.oom_draft = n;
+      const Answer f = cold.generate(p, g);
+      if (g_failed == before) break;
+      if (f.end != Answer::End::kFailed || f.code != ragon::link::Code::kOom)
+        wrong += " call " + std::to_string(n) + ": " + ragon::link::code_name(f.code) + " (" + f.why + ")";
+      const Answer next = cold.generate(p, g);
+      if (next.end == Answer::End::kFailed || next.tokens != want.tokens || next.proposed != want.proposed)
+        wrong += " after call " + std::to_string(n) + ": " + (next.why.empty() ? "another answer" : next.why);
+    }
+    expect(n > 8 && g_failed_launches > launches && g_failed_memsets == memsets + (low_head ? 0 : K) && wrong.empty(),
+           "drafts without device memory at each of their " + std::to_string(n) + " device calls (" +
+               std::to_string(g_failed_launches - launches) + " launches, " + std::to_string(g_failed_memsets - memsets) +
+               " resets): oom" + (wrong.empty() ? "" : "; WRONG:" + wrong));
   }
 #endif
   // Two conversations, their chunks interleaved: each point holds its own conversation's last hidden rows.

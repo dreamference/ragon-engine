@@ -1,12 +1,14 @@
 // The picks of the stage with the head (advisor/glm53_picks.hpp, Glm53Model::top2) against pick_of on the host, no
 // checkpoint: token, gap bits and digest of every row, and the same refusal, on the rows that decide a rule: ties, both
 // zeros, the best first, last and beside each border of the GPU's segments, the least floats, and logits that are no
-// numbers. The device's rows are overwritten before the digests are taken, as the drafts do.
+// numbers. The device's rows are overwritten before the digests are taken, as the drafts do. Each device call of a
+// draft's pick also fails once as out of memory: std::bad_alloc, and the next draft is sound.
 // Usage: ragon-glm53-picks-tests CONFIG_DIR (tests/glm53)
 #include <cfloat>
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -19,6 +21,7 @@
 #include "core/glm53_model.hpp"
 #include "core/glm53_weights.hpp"
 #include "core/model.hpp"
+#include "device_faults.hpp"
 
 using namespace ragon;
 using namespace ragon::advisor;
@@ -107,6 +110,34 @@ struct Bench {
     expect(same(got, want), "draft, " + what + ": " + (got.refusal.empty() ? "a token" : got.refusal) + " v " +
                                 (want.refusal.empty() ? "a token" : want.refusal));
   }
+  // Memory runs out at each device call of the draft of row x, until none is left to fail; after each the draft of a
+  // sound row is its token. Returns the calls.
+  int without_memory(const std::vector<float>& x, const std::string& what) {
+    std::vector<float> sound(V, -1.f);
+    sound[77] = 2.f;
+    const auto put = [&](const std::vector<float>& row) {
+      if (gpu::memcpy_sync(device, row.data(), V * 4, gpu::kH2D) != gpu::kSuccess) throw std::runtime_error("copy");
+    };
+    for (int n = 0;; ++n) {
+      put(x);
+      const int before = g_failed;
+      std::string end = "a token";
+      try {
+        int calls = n;
+        const Failing f(calls);
+        (void)model.draft_token(device);
+      } catch (const std::bad_alloc&) {
+        end = "";
+      } catch (const std::exception& e) { end = e.what(); }
+      if (g_failed == before) return n;
+      const std::string call = "draft of " + what + " without memory at device call " + std::to_string(n);
+      expect(end.empty(), call + ": " + end);
+      put(sound);
+      try {
+        expect(model.draft_token(device) == 77, "another token after the " + call);
+      } catch (const std::exception& e) { expect(false, "the draft after the " + call + ": " + e.what()); }
+    }
+  }
 };
 
 void run(Bench& b) {
@@ -173,6 +204,17 @@ void run(Bench& b) {
     b.row(two, "the two best beside " + std::to_string(bad));
     b.draft(two, "the two best beside " + std::to_string(bad));
   }
+#ifdef RAGON_FAIL_DEVICE_CALLS
+  {  // the top k's two launches, the search's reset and launch, the check of launches, the copy; one more names a logit
+    std::vector<float> x(V, -1.f);
+    x[5] = 1.f;
+    const int memsets = g_failed_memsets, sound = b.without_memory(x, "a sound row");
+    x[9] = std::numeric_limits<float>::quiet_NaN();
+    const int bad = b.without_memory(x, "a row with a NaN");
+    expect(sound == 6 && bad == 7 && g_failed_memsets == memsets + 2,
+           "a draft's device calls: " + std::to_string(sound) + " and " + std::to_string(bad));
+  }
+#endif
   // An answer that failed after its picks leaves its hash behind: the next picks are their own.
   const auto x = plain();
   if (gpu::memcpy_sync(b.device, x.data(), V * 4, gpu::kH2D) != gpu::kSuccess) throw std::runtime_error("copy");
