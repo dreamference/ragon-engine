@@ -13,4 +13,3 @@ target_include_directories(ragon-metal-serve-standin BEFORE PRIVATE tests/metal_
 target_link_libraries(ragon-metal-serve-standin PRIVATE ragon_tokenizer Threads::Threads)
 add_test(NAME metal_serve_log COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/metal_serve_log_test.py
          $<TARGET_FILE:ragon-metal-serve-standin>)
-set_tests_properties(metal_serve_log PROPERTIES WILL_FAIL TRUE)  # bug #533: the Metal server writes no such line

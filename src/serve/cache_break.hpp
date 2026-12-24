@@ -4,20 +4,27 @@
 // one of 13 recorded turns with a moved developer message read more than 5 % of the prompt again unnoticed. Counts, a
 // turn number and a fixed role word only, never text of the prompt.
 //
-// No Engine and no tokenizer here, so tests/cache_break_tests.cpp checks it without a GPU; the scheduler (main.cpp)
-// owns one CacheBreaks and calls it on the engine thread.
+// No Engine and no tokenizer here, so tests/cache_break_tests.cpp checks it without a GPU. Each server owns one
+// CacheWatch, by which a request is judged and worded the same on both: main.cpp's scheduler calls it on the engine
+// thread, metal_serve.mm's workers while they hold the model.
 #pragma once
 
 #include <algorithm>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <functional>
 #include <limits>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <nlohmann/json.hpp>
+
+#include "core/session_slots.hpp"
 
 namespace ragon::serve {
 
@@ -122,9 +129,10 @@ class CacheBreaks {
   static constexpr size_t kMaxBytes = (size_t{16} << 20) - kMaxTimers * sizeof(Timer);  // the prompts' part
 
   // `align`: a prompt's saved state sits at the last multiple of it, so the tokens past that are always read again.
-  // `turn_end`: the token that ends a rendered turn.
-  CacheBreaks(int align, int turn_end, size_t max_bytes = kMaxBytes)
-      : align_(align), turn_end_(turn_end), max_bytes_(max_bytes), timers_(kMaxTimers) {}
+  // `turn_end`: the token that ends a rendered turn. `state_at_end`: the server keeps that state at the prompt's very
+  // last token instead, so an edit past the last multiple voids it too; the counts stay in multiples.
+  CacheBreaks(int align, int turn_end, size_t max_bytes = kMaxBytes, bool state_at_end = false)
+      : align_(align), turn_end_(turn_end), state_at_end_(state_at_end), max_bytes_(max_bytes), timers_(kMaxTimers) {}
 
   // The conversation's previous prompt, null for its first request.
   const std::vector<int>* previous(const std::string& key) const {
@@ -179,8 +187,9 @@ class CacheBreaks {
       }
     // With the state gone, a change counts only when it alone would have cost a line: a last turn rendered again
     // differs in a token or two at the end.
+    const int state = state_at_end_ ? std::min(b.previous, static_cast<int>(prompt.size()) - 1) : end;
     if (window != s.window) b.loss = CacheLoss::kCompacted;
-    else if (same < end && (resident || large(end - same, b.previous))) b.loss = CacheLoss::kPromptChanged;
+    else if (same < state && (resident || large(end - same, b.previous))) b.loss = CacheLoss::kPromptChanged;
     else b.loss = resident ? CacheLoss::kNotResumed : CacheLoss::kEvicted;
     return b;
   }
@@ -222,6 +231,7 @@ class CacheBreaks {
   static bool large(int tokens, int of) { return tokens > kMinTokens || tokens > kMinShare * of; }
 
   int align_, turn_end_;
+  bool state_at_end_;
   size_t max_bytes_, held_ = 0;
   long clock_ = 0;
   std::unordered_map<std::string, Seen> seen_;
@@ -244,5 +254,77 @@ inline std::string cache_break_line(const CacheBreak& b, const Conversation& c, 
   if (b.unlogged > 0) line += " unlogged=" + std::to_string(b.unlogged);
   return line;
 }
+
+// One request as the line sees it, from its start to the end of its prefill.
+struct CacheLook {
+  std::string key;        // its conversation within its share scope; empty: not looked at
+  Conversation who;       // as the line names it
+  bool known = false;     // the conversation has a previous prompt,
+  bool resident = false;  // which a session still held when this request started
+  CacheBreak lost;
+};
+
+// The calls a server makes for the line: start() and bound() as a request gets its session, then read() or failed()
+// when its prefill is over. Both return the line to log, or "".
+class CacheWatch {
+ public:
+  // The multiple a saved state is counted at. The CUDA engine keeps its states there. The Metal server keeps one at a
+  // prompt's last token (`state_at_end`) and counts by the same multiple, so equal requests give equal numbers on both.
+  static constexpr int kSavedStep = 32;
+
+  // `decode`: the text of tokens. `turn_end`: the token that ends a rendered turn.
+  CacheWatch(int turn_end, std::function<std::string(const std::vector<int>&)> decode, bool state_at_end = false)
+      : breaks_(kSavedStep, turn_end, CacheBreaks::kMaxBytes, state_at_end), decode_(std::move(decode)) {}
+
+  // Before the request's session is bound, for binding it may take the slot that holds the previous prompt.
+  // `held(prompt)`: how many of the prompt's tokens a session could still resume. `fork`: a further choice of a
+  // request, whose prompt choice 0 has read.
+  template <class Held>
+  CacheLook start(const Conversation& c, const std::string& session_key, uint64_t share_scope, bool fork, Held held) const {
+    CacheLook look;
+    // The conversation is the client's thread, else its session key. None for a request that names neither and for one
+    // beside the conversation (a compaction).
+    if (fork || !c.turn() || (c.id.empty() && session_key.empty())) return look;
+    look.key = std::to_string(share_scope) + "/" + (c.id.empty() ? session_key : c.id);
+    look.who = c;
+    if (c.id.empty()) look.who.id = session_key_name(session_key);
+    if (const std::vector<int>* before = breaks_.previous(look.key)) {
+      look.known = true;
+      look.resident = held(*before) >= breaks_.saved(*before);
+    }
+    return look;
+  }
+
+  // The request starts with `reused` tokens of its prompt from a saved state.
+  void bound(CacheLook& look, const std::vector<int>& prompt, int reused) const {
+    if (look.known) look.lost = breaks_.check(look.key, look.who.window, prompt, reused, look.resident);
+  }
+
+  // The prompt was read to its end: it is what the conversation's next one is compared with.
+  std::string read(CacheLook& look, const std::vector<int>& prompt, double now_s = steady_seconds()) {
+    const std::string key = look.key, window = look.who.window;
+    const std::string line = failed(look, prompt, static_cast<int>(prompt.size()), now_s);
+    if (!key.empty()) breaks_.read(key, window, prompt);  // last: it replaces the prompt and may drop the conversation
+    return line;
+  }
+
+  // The prefill failed with its chunks finished up to token `read_to`. Nothing when the prefill was already over.
+  std::string failed(CacheLook& look, const std::vector<int>& prompt, int read_to, double now_s = steady_seconds()) {
+    const CacheLook l = std::exchange(look, {});
+    const CacheBreak b = breaks_.commit(l.key, l.lost, read_to, now_s);
+    if (!b.log) return "";
+    // Twelve tokens hold a turn's header and the tag it opens with; turn_role() makes one of six words of them.
+    const auto at = prompt.begin() + b.turn_start;
+    const std::vector<int> head(at, at + std::min<std::ptrdiff_t>(12, prompt.end() - at));
+    return cache_break_line(b, l.who, turn_role(decode_(head)));
+  }
+
+ private:
+  static double steady_seconds() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  }
+  CacheBreaks breaks_;
+  std::function<std::string(const std::vector<int>&)> decode_;
+};
 
 }  // namespace ragon::serve

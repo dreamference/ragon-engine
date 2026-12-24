@@ -82,6 +82,7 @@
 #include "core/session_start.hpp"
 #include "core/walk.hpp"
 #include "serve/api.hpp"
+#include "serve/cache_break.hpp"
 #include "serve/choices.hpp"
 #include "serve/session_store.hpp"
 #include "serve/host_memory.hpp"
@@ -299,7 +300,7 @@ class Engine {
   Engine(Model& m, const Tokenizer& tok, Specials sp, int max_ctx, int chunk, bool ignore_eos, int spec_block,
          bool reopen)
       : m_(m), tok_(tok), sp_(sp), max_ctx_(max_ctx), chunk_(chunk), spec_block_(m.has_draft() ? spec_block : 0),
-        reopen_(reopen) {
+        reopen_(reopen), watch_(sp.im_end, [&tok](const std::vector<int>& t) { return tok.decode(t); }, true) {
     sl_.resize(size_t(std::max(1, m.slots())));
     for (Slot& s : sl_)
       s.snap_pos.assign(size_t(m.snaps()), -1), s.snap_used.assign(size_t(m.snaps()), 0),
@@ -349,9 +350,11 @@ class Engine {
       @autoreleasepool {
         take();
         int slot = -1;
+        Prefill pre;
         try {
-          run(*j, slot);
+          run(*j, slot, pre);
         } catch (const std::exception& e) {
+          log_cache_break(watch_.failed(pre.look, j->prompt, pre.read_to));  // nothing when the prefill was over
           m_.spec_drop();
           if (slot >= 0) forget(slot, 0, false);  // the slot's sequence is unknown now: nothing of it is saved
           std::fprintf(stderr, "request failed: %s\n", e.what());
@@ -386,7 +389,16 @@ class Engine {
     return ragon::sample_logits(row_, sp, out, rng);
   }
 
-  void run(Job& j, int& run_slot) {
+  // A request's prefill, for the log line of a lost prompt cache (serve/cache_break.hpp).
+  struct Prefill {
+    CacheLook look;
+    int read_to = 0;  // behind the last forward that finished
+  };
+  static void log_cache_break(const std::string& line) {
+    if (!line.empty()) std::fprintf(stderr, "%s\n", line.c_str());
+  }
+
+  void run(Job& j, int& run_slot, Prefill& pre) {
     const Request& req = j.req;
     const int P = int(j.prompt.size());
     if (j.cancelled->load()) return;
@@ -409,6 +421,11 @@ class Engine {
       view[s] = ragon::StartSlot{&sl_[s].fed, &sl_[s].snap_pos, &sl_[s].snap_full, busy_[s] != 0};
     // a fork may start from a snapshot at P with its logits row (choice 0 keeps one), as a reopen does
     const ragon::Start st = ragon::session_start(ids, view, reopen_ || j.fork);
+    pre.look = watch_.start(req.conversation, req.session_key, req.share_scope, j.fork, [&](const std::vector<int>& before) {
+      std::vector<uint32_t> longer(before.begin(), before.end());
+      longer.push_back(UINT32_MAX);  // a prompt that goes on from it: it may start at its end without a logits row
+      return int(ragon::session_start(longer, view, false).reuse);
+    });
     const int bs = st.slot, bk = st.snap;  // slot, snapshot (-1: the slot's sequence itself)
     size_t reuse = st.reuse;
     // The drive (--reopen DIR): a saved conversation that is the head of the prompt is read from the drive when it
@@ -480,6 +497,8 @@ class Engine {
       forget(ts, 0);
     }
     if (evicts) evictions_.fetch_add(1);
+    watch_.bound(pre.look, j.prompt, int(reuse));
+    pre.read_to = int(reuse);
     // the kept prefix stays in fed_ while the rest feeds: a request that runs meanwhile may fork from it
     fed_.assign(ids.begin(), ids.begin() + std::ptrdiff_t(reuse));
     // A snapshot also where the last turn header starts: the next request re-renders this turn's answer (its
@@ -492,15 +511,17 @@ class Engine {
           break;
         }
     if (reuse) {
-      feed(ids.data(), int(reuse), P, mid);
+      feed(ids.data(), int(reuse), P, pre.read_to, mid);
     } else {
       m_.reset();
       m_.prefill(ids.data(), mid);
+      pre.read_to = mid;
       if (mid < P) {
         save_snap(mid, reopen_);
-        feed(ids.data(), mid, P);
+        feed(ids.data(), mid, P, pre.read_to);
       }
     }
+    log_cache_break(watch_.read(pre.look, j.prompt));
     fed_ = ids;
     if (m_.snaps() > 0 && size_t(P) > reuse) save_snap(P, reopen_ || !j.forks.empty());
     for (std::shared_ptr<Job>& f : j.forks) submit(std::move(f));  // after the snapshot they start from
@@ -770,7 +791,8 @@ class Engine {
   // state at position at, taken inside the forward that crosses it.
   // A feed of 64 rows or more lets a waiting request take a step once it has held the model kFeedHold seconds (a
   // fork's short instruction runs to its first token at once).
-  void feed(const uint32_t* ids, int from, int to, int at = 0) {
+  // read_to follows the forwards that finished.
+  void feed(const uint32_t* ids, int from, int to, int& read_to, int at = 0) {
     const int me = cs_;
     for (int s = from; s < to;) {
       const int n = std::min(chunk_, to - s);
@@ -778,7 +800,7 @@ class Engine {
       if (at > s && at < s + n)  // inside a forward: no logits row at at
         if (const int k = snap_for(at); k >= 0) mark_snap(k, at, false), m_.snap_within(at - s, k);
       m_.forward(ids + s, n, s, false);
-      s += n;
+      read_to = s += n;
       if (s < to && to - from >= 64 && contended() && now_s() - held_since_ > kFeedHold) yield(me);
     }
   }
@@ -821,6 +843,7 @@ class Engine {
   std::vector<char> busy_;  // a slot a running request owns: never a target, but a fork may copy its kept prefix
   std::vector<std::thread> workers_;
   const bool reopen_;  // --reopen: the snapshots where a prompt was read keep their logits row
+  CacheWatch watch_;   // each conversation's last prompt; read and written only by the worker that holds the model
   // A session slot: the sequence in the model's slot (prompt and the tokens fed after it) and the positions of its
   // snapshots (-1: none), which of them kept their logits row.
   struct Slot {
