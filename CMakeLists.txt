@@ -169,7 +169,7 @@ if(RAGON_BACKEND STREQUAL "hip")
     set_source_files_properties(src/core/model.cu PROPERTIES LANGUAGE HIP)
     add_library(ragon_core STATIC src/core/safetensors.cpp src/core/model.cu src/core/drafter.cpp
                 src/core/speculate.cpp src/core/lookup.cpp src/core/accept.cpp src/core/tree.cpp src/core/sampling.cpp
-                src/core/engine.cpp src/core/engine_lora.cpp src/core/engine_fanout.cpp
+                src/core/engine.cpp src/core/engine_lora.cpp src/core/engine_fanout.cpp src/core/own_memory.cpp
                 src/core/lora.cpp src/core/kv_pool.cpp src/backend/hip/mem_info.cpp src/backend/hip/persistent.cpp
                 src/backend/hip/w1_stubs.cpp)
     target_include_directories(ragon_core PUBLIC src)
@@ -235,6 +235,7 @@ if(RAGON_BACKEND STREQUAL "hip")
       target_link_libraries(ragon-mini-http-tests PRIVATE ws2_32)
     endif()
     add_test(NAME mini_http COMMAND ragon-mini-http-tests)
+    include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/start_memory_tests.cmake)
     add_request_span_test()
     # The attention tests of the CUDA build, ported (BACKEND §7, W1), and the rows path's invariance and probe.
     set_source_files_properties(tests/tree_tests.cu tests/paged_tests.cu tests/kvq8_tests.cu
@@ -435,6 +436,7 @@ add_library(ragon_core STATIC
   src/core/engine.cpp
   src/core/engine_lora.cpp
   src/core/engine_fanout.cpp
+  src/core/own_memory.cpp
   src/core/lora.cpp
   src/core/lora_kernels.cu
   src/core/kv_pool.cpp
@@ -508,6 +510,7 @@ elseif(proxygen_FOUND)
 else()
   message(WARNING "proxygen not found under ${RAGON_PROXYGEN_PREFIX}: ragon-serve is not built")
 endif()
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/start_memory_tests.cmake)
 
 add_executable(ragon-kernel-tests tests/kernel_tests.cu)
 target_link_libraries(ragon-kernel-tests PRIVATE ragon_core)
