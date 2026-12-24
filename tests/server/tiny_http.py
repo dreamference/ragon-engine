@@ -3,8 +3,10 @@
 import importlib.util
 import json
 import re
+import signal
 import subprocess
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -92,18 +94,32 @@ def test_completion_refuses_an_id_outside_the_vocabulary(plain):
     assert status == 400 and str(VOCAB) in answer["error"]["message"], answer
 
 
-def read_more(stream, raw, deadline, size=1 << 20) -> bytes:
-    """`raw` and the next bytes of the stream: `raw` alone at its end. Fails after the deadline or past `size` bytes."""
+@contextmanager
+def deadline(seconds, rule):
+    """Fails with `rule` once the block has taken `seconds`, whichever call waits then: for a header, a chunk's length
+    or its bytes. The time limit of a socket starts again with each byte."""
+    def fail(*_):
+        pytest.fail(f"not within {seconds} s: {rule}")
+    before = signal.signal(signal.SIGALRM, fail)
+    signal.alarm(seconds)
+    try:
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, before)
+
+
+def read_more(stream, raw, size=1 << 20) -> bytes:
+    """`raw` and the next bytes of the stream: `raw` alone at its end. Fails past `size` bytes."""
     raw += stream.read1(65536)
-    assert len(raw) < size and time.monotonic() < deadline, f"the stream does not end: {raw[-200:]}"
+    assert len(raw) < size, f"the stream does not end: {raw[-200:]}"
     return raw
 
 
-def read_events(stream, raw=b"", seconds=30) -> list:
+def read_events(stream, raw=b"") -> list:
     """Each server-sent event of `raw` and the rest of the stream, as a list of (field, value); a comment's field is
-    empty. A stream that goes on for longer than `seconds` fails."""
-    deadline = time.monotonic() + seconds
-    while len(more := read_more(stream, raw, deadline)) > len(raw):
+    empty."""
+    while len(more := read_more(stream, raw)) > len(raw):
         raw = more
     *events, rest = raw.decode().split("\n\n")
     assert events and rest == "", f"the last event has no blank line after it: {rest!r}"
@@ -114,31 +130,34 @@ def read_events(stream, raw=b"", seconds=30) -> list:
 def test_a_slow_prefill_sends_keep_alives_and_then_the_answer(tmp_path):
     """The client ends the slow part, so its own speed does not matter. While a first request decodes, under a floor
     that no decoder reaches, the second one's prompt is read 32 tokens each half second: minutes for all of it. The
-    client stops the first request only once it has a keep-alive that was sent after the prompt's first tokens were
-    read, so one sent only from the queue, or only at the end, does not pass."""
+    server sends at most one keep-alive a second. So once the client sees that the prompt's first tokens were read, no
+    more than the whole seconds since its request can have been sent before, however late they arrive. It stops the
+    first request only when it has two more than that: these were sent while the prompt was read."""
     write_target(tmp_path, 32768)
     records = cycle(1)
     body = {"temperature": 0, "stream": True, "repetition_detection": False}
     with running_server(tmp_path, "--sessions", "2", "--batch", "2", "--max-context", "32768", "--prefix-kv-mb", "0",
                         "--decode-floor", "1000000", "--prefill-max-hold", "0.5", "--floor-side-chunk", "32",
                         "--keepalive-seconds", "1", env={"RAGON_STEP_TRACE": str(tmp_path / "steps")}) as client:
-        with client.open_stream("/v1/completions", {**body, "prompt": prompt(records, LENGTH, 1),
-                                                    "max_tokens": 32000}) as decoding:
-            first_data(decoding)
-            start = time.monotonic()
-            slow = client.open_stream("/v1/completions", {**body, "prompt": prompt(records, 16384, 2),
-                                                          "max_tokens": TOKENS}, timeout=30)
-            raw, earlier = b"", None
-            while earlier is None or raw.count(b"\n\n") <= earlier:
-                more = read_more(slow, raw, start + 60)
-                assert len(more) > len(raw), f"the answer ended: {raw[:300]}"
-                raw = more
-                *comments, rest = raw.split(b"\n\n")
-                assert set(comments) <= {b": keep-alive"} and b": keep-alive".startswith(rest.rstrip(b"\n")), raw[:300]
-                if earlier is None and "side_launch" in (tmp_path / "steps").read_text():
-                    earlier = int(time.monotonic() - start)  # one a second: no more than this many were sent so far
-        with slow:
-            events = read_events(slow, raw)
+        with deadline(60, "two keep-alives sent while the prompt is read, then the answer and its end"):
+            with client.open_stream("/v1/completions", {**body, "prompt": prompt(records, LENGTH, 1),
+                                                        "max_tokens": 32000}) as decoding:
+                first_data(decoding)
+                start = time.monotonic()
+                slow = client.open_stream("/v1/completions", {**body, "prompt": prompt(records, 16384, 2),
+                                                              "max_tokens": TOKENS})
+                raw, earlier = b"", None
+                while earlier is None or raw.count(b"\n\n") < earlier + 2:
+                    more = read_more(slow, raw)
+                    *comments, rest = more.split(b"\n\n")
+                    only = set(comments) <= {b": keep-alive"} and b": keep-alive".startswith(rest.rstrip(b"\n"))
+                    assert only and len(more) > len(raw), (
+                        f"no two keep-alives sent while the prompt is read ({earlier} may be older): {more[:300]}")
+                    raw = more
+                    if earlier is None and "side_launch" in (tmp_path / "steps").read_text():
+                        earlier = int(time.monotonic() - start)
+            with slow:
+                events = read_events(slow, raw)
         first, second = re.findall("^request: .*", client.log(), re.M)
     # The first request was still decoding when its client left, and parts of the second one's prompt had been read.
     assert ", cancelled;" in first, first
