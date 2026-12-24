@@ -230,9 +230,10 @@ void memory_judged() {
   // Windows, 64 GiB, 48 GiB held: with one part of the usage unreadable the server still refuses by what it can read,
   // while the advisor (every_part) has no reading at all.
   auto held = [](bool every_part, bool first = true, bool second = false) {
-    return ragon::gpu::adapter_dedicated_usage(0, 0xABC1, every_part, [&](const wchar_t*, auto visit) {
-      visit(L"luid_0x00000000_0x0000ABC1_phys_0", 49152LL << 20, first);
-      visit(L"luid_0x00000000_0x0000ABC1_phys_1", 1024LL << 20, second);
+    return ragon::gpu::adapter_dedicated_usage(every_part, [&](auto visit) {
+      visit(false, 49152LL << 20, first);
+      visit(false, 1024LL << 20, second);
+      visit(true, 8192LL << 20, true);
       return true;
     });
   };
