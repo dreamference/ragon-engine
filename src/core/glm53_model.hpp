@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <vector>
 
 #include "backend/device.hpp"
@@ -13,6 +14,12 @@
 #include "core/glm53_weights.hpp"
 
 namespace ragon {
+
+// Device memory with its owner, so that a constructor that throws gives back what it took before.
+struct Glm53DeviceFree {
+  void operator()(void* p) const;
+};
+using Glm53Buffer = std::unique_ptr<void, Glm53DeviceFree>;
 
 // One conversation's state in one stage: the KDA layers' recurrent state and conv windows, the DSA layers' caches.
 struct Glm53Session {
@@ -63,7 +70,6 @@ class Glm53Model {
   // `max_chunk`: the most tokens one forward() takes (prefill chunk); `max_context`: a session's token limit.
   // `draft_rows`: the largest drafted batch (k drafts + 1); 0 = no speculation (nothing kept for rewind()).
   Glm53Model(const Glm53Weights& w, int max_chunk, int max_context, int draft_rows = 0);
-  ~Glm53Model();
   Glm53Model(const Glm53Model&) = delete;
   Glm53Model& operator=(const Glm53Model&) = delete;
 
@@ -130,7 +136,7 @@ class Glm53Model {
   gpu::bf16 *cat_ = nullptr, *dx_ = nullptr, *dout_ = nullptr;  // the draft layer's input [M][8192], residual, out
   float* top2_ = nullptr;  // the last stage's top2(): values [max_chunk][2], tokens [max_chunk][2], the lists
   size_t scratch_bytes_ = 0;
-  std::vector<void*> owned_;
+  std::vector<Glm53Buffer> owned_;
   float *post_ = nullptr, *comb_ = nullptr, *hc_parts_ = nullptr;
   gpu::bf16 *col_ = nullptr, *h_ = nullptr, *h2_ = nullptr, *y_ = nullptr, *m_ = nullptr;
   gpu::bf16* proj_ = nullptr;  // the mixer's projections (KDA: q, k, v, f, gate [M][8192] each, then f_a, g_a, b; DSA: q)
