@@ -16,6 +16,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
@@ -673,8 +674,36 @@ double seconds(std::chrono::steady_clock::time_point t0) {
   return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
-// A stop while clients are connected: one whose answer is running, one that waits in the queue, one that does not read
-// and blocks its write, and one between two requests. The first three are closed once each before the server returns.
+// Ends the program with `what` when this still lives after a minute: names a wait that does not end, and is no limit for
+// a machine that is slow.
+class Ends {
+ public:
+  explicit Ends(std::string what) : thread_([this, what = std::move(what)] {
+    std::unique_lock<std::mutex> l(mu_);
+    if (cv_.wait_for(l, std::chrono::seconds(60), [this] { return over_; })) return;
+    std::printf("FAIL %s: it has not ended\n", what.c_str());
+    std::fflush(stdout);
+    std::_Exit(1);
+  }) {}
+  ~Ends() {
+    {
+      std::lock_guard<std::mutex> l(mu_);
+      over_ = true;
+    }
+    cv_.notify_one();
+    thread_.join();
+  }
+
+ private:
+  std::mutex mu_;
+  std::condition_variable cv_;
+  bool over_ = false;
+  std::thread thread_;
+};
+
+// A stop while clients are connected: one whose answer is running, one that waits in the queue, and one that does not
+// read and blocks its write. Each is closed once before the server returns. No client reads or goes until then, and the
+// server gives a client 30 minutes, so a stop that waited for them would not end; how long it takes says nothing.
 void test_stop(const std::string& path) {
   Writer writer(path);
   SpanSender sender(path);
@@ -683,12 +712,11 @@ void test_stop(const std::string& path) {
   Setup setup;
   setup.spans = [&](std::string_view r) {
     ++closed;
-    std::lock_guard<std::mutex> l(one);  // 20 ms apart, so that none finds the sender's lock taken
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    std::lock_guard<std::mutex> l(one);  // apart, so that none finds the sender's lock taken; slow, as on a busy machine
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
     sender.send(r);
   };
   std::vector<int> clients;
-  double took = 0;
   int at_return = 0;
   {
     FakeServer server(setup);
@@ -696,14 +724,14 @@ void test_stop(const std::string& path) {
     for (int i = 0; i < 500 && setup.open < 3; ++i) std::this_thread::sleep_for(kTick);
     std::this_thread::sleep_for(std::chrono::milliseconds(300));  // the flood fills the sockets
     check(setup.open == 3 && closed == 0, "three requests are open before the stop");
-    const auto t0 = std::chrono::steady_clock::now();
-    server.stop();
-    took = seconds(t0);
+    {
+      const Ends ends("a stop with the clients connected");
+      server.stop();
+    }
     at_return = closed;
     sender.finish();
   }
   check(at_return == 3, "a stop with the clients connected closes " + std::to_string(at_return) + " of 3 spans before it returns");
-  check(took < 0.8, "the stop took " + std::to_string(took) + " s");
   auto got = writer.frames(3, 1000);
   long cancelled = 0;
   for (const json& f : got) cancelled += in_schema(f) && f["outcome"] == "cancelled";
