@@ -1510,6 +1510,77 @@ void test_chain_wake() {
   expect(!notified(s), "wake: a notification during the wait ends it");
 }
 
+// A peer that says nothing after it connected is dropped when the handshake's time is over: a stage that
+// listens then takes the next connection, one that dials tries again. The silent ends close before the Links
+// do, so a Link that waits for them for good fails here and does not hang.
+void test_silent_peer() {
+  using Time = std::chrono::steady_clock;
+  const Ms allowed(500), bound(5000);
+  const OwnKey k0 = key(), k1 = key();
+  // Reads what the Link sends, answers nothing, and says whether the Link closed the connection.
+  const auto closed = [&](net::Socket fd) {
+    char bytes[4096];
+    const auto until = Time::now() + bound;
+    while (Time::now() < until) {
+      net::Poll p{fd, POLLIN, 0};
+      if (net::poll(&p, 1, 50) > 0 && recv(fd, bytes, sizeof(bytes), 0) <= 0) return true;
+    }
+    return false;
+  };
+  const auto port_of = [](net::Socket fd) {
+    sockaddr_in at{};
+    net::Length len = sizeof(at);
+    getsockname(fd, reinterpret_cast<sockaddr*>(&at), &len);
+    return ntohs(at.sin_port);
+  };
+  const auto caller = [&](net::Socket listener) {
+    net::Poll p{listener, POLLIN, 0};
+    return net::poll(&p, 1, int(bound.count())) > 0 ? net::accept(listener) : net::invalid;
+  };
+  const auto call = [](uint16_t port) {
+    const auto fd = tcp_socket();
+    sockaddr_in to{};
+    to.sin_family = AF_INET;
+    to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    to.sin_port = htons(port);
+    expect(connect(fd, reinterpret_cast<const sockaddr*>(&to), sizeof(to)) == 0, "silent peer: connected");
+    return fd;
+  };
+  // Not before the time either: a connection refused at once would prove nothing about the timeout.
+  const auto in_time = [&](Time::time_point start) { return Time::now() - start >= allowed / 2; };
+  {
+    auto c = config(1, true, k1, k0, 0);
+    c.handshake_timeout = allowed;
+    Link listens(c);
+    const auto start = Time::now();
+    const auto silent = call(listens.port());
+    expect(closed(silent) && in_time(start), "silent peer: the listening stage drops it after the handshake's time");
+    expect(observed([&] { return !listens.stats().last_failure.empty(); }), "silent peer: the listening stage names it");
+    const auto second = call(listens.port());
+    {
+      Link next(config(0, false, k0, k1, listens.port()));
+      expect(next.wait_up(bound), "silent peer: the stage behind it in the queue comes up");
+      net::close(silent);
+      net::close(second);
+    }
+  }
+  {
+    auto peer = std::make_unique<Squatter>(0);
+    auto c = config(0, false, k0, k1, port_of(peer->fd));
+    c.handshake_timeout = allowed;
+    const auto start = Time::now();
+    Link dials(c);
+    const auto silent = caller(peer->fd);
+    expect(silent != net::invalid && closed(silent) && in_time(start),
+           "silent peer: the dialling stage drops it after the handshake's time");
+    expect(observed([&] { return !dials.stats().last_failure.empty(); }), "silent peer: the dialling stage names it");
+    const auto again = caller(peer->fd);
+    expect(again != net::invalid, "silent peer: the dialling stage tries again");
+    for (const auto fd : {silent, again}) if (fd != net::invalid) net::close(fd);
+    peer.reset();
+  }
+}
+
 // A dialer without memory for its failure's text still names the failure.
 void test_dial_oom() {
   Spared spared;
@@ -5919,7 +5990,8 @@ int main(int argc, char** argv) {
                {"chain-loss", test_chain_loss}, {"chain-relay", test_chain_relay}, {"chain-restart", test_chain_restart},
                {"chain-loss-oom", test_chain_loss_oom}, {"chain-points", test_chain_points},
                {"chain-disconnected", test_chain_disconnected}, {"server-attach-oom", test_server_attach_oom},
-               {"dial-oom", test_dial_oom}, {"open-oom", test_open_oom}, {"chain-wake", test_chain_wake},
+               {"silent-peer", test_silent_peer}, {"dial-oom", test_dial_oom}, {"open-oom", test_open_oom},
+               {"chain-wake", test_chain_wake},
                {"chain-backpressure", test_chain_backpressure}, {"dedicated-admission", test_dedicated_admission},
                {"payload", test_picks_payload}, {"single", test_single},   {"pair", test_pair},
                {"quiescent-adoption", test_quiescent_adoption},
