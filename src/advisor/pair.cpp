@@ -61,7 +61,8 @@ bool log_has_room() {
 }
 
 // Writes the line of the failed releases in `kept`, which `mu` guards, after `mu` is let go. While the log is full they
-// stay for the next call: its reader may be paused, and no request waits for it.
+// stay for the next call: its reader may be paused, and neither a request nor a stage's end waits for it. The owner of
+// `kept` calls it at its own end too, the last call there is: a line without room then is lost.
 void log_releases(FailedReleases& kept, std::mutex& mu, uint32_t stage) {
   FailedReleases line;
   {
@@ -172,6 +173,7 @@ Driver::Driver(StageModel& stage, link::Link* link, PrefixReuse* reuse) : stage_
 
 Driver::~Driver() {
   if (link_) link_->detach(*this);
+  log_releases(unreleased_, model_mu_, link_ ? link_->identity().stage : 0);
 }
 
 void Driver::release_epoch(uint32_t) {
@@ -827,6 +829,7 @@ void StageServer::run() {
     }
   }
   release_epoch(0);
+  log_releases(unreleased_, model_mu_, link_.identity().stage);
 }
 
 }  // namespace ragon::advisor

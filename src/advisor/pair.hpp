@@ -130,7 +130,7 @@ class Driver : private link::EpochOwner {
   StageModel& stage_;
   link::Link* link_;
   PrefixReuse* reuse_;
-  FailedReleases unreleased_;  // under model_mu_; generate() writes the line after it
+  FailedReleases unreleased_;  // under model_mu_; generate() and ~Driver write the line after it
   uint32_t next_session_ = 1;  // without a link; with one the link numbers the conversations
 };
 
@@ -193,7 +193,8 @@ class StageServer : private link::EpochOwner {
     uint32_t next_id = 0;     // its number there; 0: not forwarded
   };
   std::map<uint32_t, Live> live_;
-  FailedReleases unreleased_;  // under model_mu_; run() writes the line after it, never the link's thread
+  // Under model_mu_; run(), also as it returns, and ~StageServer write the line after it, never the link's thread.
+  FailedReleases unreleased_;
   uint32_t epoch_ = 0;
   uint32_t greatest_open_ = 0;  // includes refusals; inactive IDs up to this one are retired
   std::atomic<bool> stop_{false};
