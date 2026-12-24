@@ -39,8 +39,15 @@ const char* image_format_name(ImageFormat f);
 enum class JpegDecoder { Gpu, Cpu };
 void set_jpeg_decoder(JpegDecoder d);
 
+// The largest picture that is decoded, whatever its format. The model sees at most 16.8 megapixels of any picture (a
+// larger one is scaled down), so the limit is about memory: 120 megapixels are 360 MB of RGB. It is above what people
+// send: a phone's photo has 12 to 50 megapixels, its largest mode and a medium-format camera 100 to 108; a
+// 200-megapixel one is refused.
+constexpr uint64_t kMaxImagePixels = 120000000, kMaxImageSide = 65536;
+
 // Decodes PNG, JPEG or WebP to 8-bit RGB as production's loader leaves it (alpha dropped, not composited; no EXIF
-// rotation). Anything else: ImageError (unsupported_image_format); a corrupt file: ImageError (invalid_image).
+// rotation). Anything else: ImageError (unsupported_image_format); a corrupt file, or one whose header claims more than
+// the limits above: ImageError (invalid_image).
 DecodedImage decode_image(const std::string& bytes);
 DecodedImage decode_jpeg_cpu(const std::string& bytes);
 
