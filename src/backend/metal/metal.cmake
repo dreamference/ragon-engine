@@ -88,6 +88,10 @@ add_test(NAME metal_kernels COMMAND ragon-metal-kernel-tests)
 add_executable(ragon-session-start-tests tests/session_start_tests.cpp)  # host only: where a request starts (reopen)
 target_include_directories(ragon-session-start-tests PRIVATE src)
 add_test(NAME session_start COMMAND ragon-session-start-tests)
+add_executable(ragon-cache-break-tests tests/cache_break_tests.cpp)  # host only: the log line of a lost prompt cache
+target_include_directories(ragon-cache-break-tests PRIVATE src)
+target_link_libraries(ragon-cache-break-tests PRIVATE nlohmann_json::nlohmann_json)
+add_test(NAME cache_break COMMAND ragon-cache-break-tests)
 add_executable(ragon-session-store-tests tests/session_store_tests.cpp src/serve/session_store.cpp)  # host only: the drive tier of reopen
 target_include_directories(ragon-session-store-tests PRIVATE src)
 add_test(NAME session_store COMMAND ragon-session-store-tests)
