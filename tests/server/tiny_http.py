@@ -5,11 +5,13 @@ import re
 
 import pytest
 
-from tiny_recall import (RECORDS, SPECIAL, SYMBOLS, VOCAB, cycle, prompt, walk, write_drafter, write_target)
+from tiny_recall import (HEAD_DIM, HIDDEN, QUERY_HEADS, RECORDS, SPECIAL, SYMBOLS, VOCAB, Tensors, cycle, prompt,
+                         walk, write_drafter, write_target)
 from tiny_server import running_server
 
 CONTEXT, SESSIONS, LENGTH, TOKENS = 1024, 8, 512, 60
 FLAGS = ["--sessions", str(SESSIONS), "--batch", str(SESSIONS), "--max-context", str(CONTEXT), "--prefix-kv-mb", "0"]
+KEY = "tiny-key-5f1d"
 
 
 @pytest.fixture(scope="module")
@@ -20,9 +22,25 @@ def target(tmp_path_factory):
     return path
 
 
+def write_adapter(directory) -> None:
+    """A LoRA adapter of zeros on the target's attention output."""
+    directory.mkdir(parents=True)
+    (directory / "adapter_config.json").write_text('{"peft_type": "LORA", "r": 2, "lora_alpha": 2}')
+    t = Tensors()
+    t.bf16("model.layers.1.self_attn.o_proj.lora_A.weight", [2, QUERY_HEADS * HEAD_DIM])
+    t.bf16("model.layers.1.self_attn.o_proj.lora_B.weight", [HIDDEN, 2])
+    t.write(directory)
+    (directory / "model.safetensors").rename(directory / "adapter_model.safetensors")
+
+
 @pytest.fixture(scope="module")
 def plain(target):
-    with running_server(target, *FLAGS) as client:
+    """No drafter; an API key from a file, and a library of two adapters with one of them loaded."""
+    for name in ("first", "second"):
+        write_adapter(target / "library" / name)
+    (target / "key").write_text(f"{KEY}\nnot the key\n")
+    with running_server(target, *FLAGS, "--api-key-file", str(target / "key"), "--lora-library",
+                        str(target / "library"), "--lora-paths", "first") as client:
         yield client
 
 
@@ -171,3 +189,31 @@ def test_spec_stats_have_the_fields_the_profiler_reads(drafting):
         assert top1[name] - top0[name] == moved[name]
     for name in ("draft_seconds", "verify_seconds", "commit_seconds"):
         assert top1[name] > top0[name], name
+
+
+def models(client) -> dict:
+    return {row["id"]: row for row in client.request("/v1/models")[1]["data"]}
+
+
+def test_health_models_and_model_info(plain):
+    for path in ("/health", "/healthz"):
+        assert plain.request(path) == (200, "ok")
+    status, answer = plain.request("/v1/models")
+    assert (status, answer["object"]) == (200, "list")
+    # The base first; an adapter names it as its parent.
+    assert [(row["id"], row.get("parent")) for row in answer["data"]] == [
+        (plain.model, None), (plain.model + "+first", plain.model)]
+    for row in answer["data"]:
+        assert (row["object"], row.get("owned_by"), row.get("max_model_len")) == ("model", "ragon-engine", CONTEXT)
+    for path in ("/model_info", "/get_model_info"):
+        status, info = plain.request(path)
+        assert status == 200, path
+        assert (info["model_path"], info["has_image_understanding"]) == (plain.model, False)
+
+
+@pytest.mark.parametrize("method, path", [("GET", "/v1/no-such-route"), ("POST", "/v1/no-such-route"), ("GET", "/"),
+                                          ("GET", "/v1/completions"), ("POST", "/v1/models")])
+def test_an_unknown_route_is_404(plain, method, path):
+    status, answer = plain.request(path, {} if method == "POST" else None, method=method)
+    assert (status, answer["error"]["type"]) == (404, "not_found")
+    assert f"{method} {path}" in answer["error"]["message"]
