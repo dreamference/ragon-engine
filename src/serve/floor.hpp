@@ -19,7 +19,9 @@
 #pragma once
 
 #include <chrono>
+#include <cstdio>
 #include <deque>
+#include <string>
 #include <vector>
 
 namespace ragon::serve {
@@ -87,6 +89,28 @@ inline bool share_hold(int share, long mark, long passes, int others_decoding) {
 // beside it and the prompt is longer than a warm append.
 inline int floor_side_chunk(double floor, int cut, bool contended, int left) {
   return floor > 0 && cut > 0 && contended && left > kWarmAppend ? cut : 0;
+}
+
+// The seconds of a hold still open when its request's line is written. A held prompt whose streams all ended takes
+// its next chunk on the main stream and stays marked held for the scheduler; for the log its hold ended at that chunk
+// (`ran`, when it is later than `t0`), or at `now` when no chunk ran since (it ended while held).
+inline double open_hold_s(bool held, FloorClock::time_point t0, FloorClock::time_point ran,
+                          FloorClock::time_point now) {
+  if (!held) return 0;
+  return std::chrono::duration<double>((ran > t0 ? ran : now) - t0).count();
+}
+
+// The floor's part of a request's line ("" for none): its holds and their seconds (`held_s` closed, `open_s` still
+// open, open_hold_s) and why its side chunks went. A prompt held until the stream ended ran no chunk beside it and
+// shows its hold all the same (9 s in the 8,192-token case); one never held shows the part only with a chunk beside.
+inline std::string floor_note(int holds, double held_s, double open_s, int beside, int rate, int cap, int warm,
+                              int cut) {
+  if (holds == 0 && beside == 0) return "";
+  char note[160];
+  std::snprintf(note, sizeof note,
+                "; floor: held %d times, %.2f s; side chunks %d by rate, %d by the hold cap, %d warm, %d cut", holds,
+                held_s + open_s, rate, cap, warm, cut);
+  return note;
 }
 
 inline const char* floor_verdict_name(FloorVerdict v) {

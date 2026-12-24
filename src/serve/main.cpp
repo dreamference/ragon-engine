@@ -514,6 +514,9 @@ struct Running {
   bool floor_held = false;
   FloorVerdict release = FloorVerdict::Off;
   std::chrono::steady_clock::time_point held_t0;
+  // For the log only: its first chunk on the main stream while still marked held (its streams ended), where the
+  // line's hold ends (floor.hpp open_hold_s); the scheduler's view of the hold does not change.
+  std::chrono::steady_clock::time_point held_ran;
   int floor_holds = 0, chunks_rate = 0, chunks_cap = 0, chunks_warm = 0, chunks_cut = 0;
   double floor_held_s = 0;
 };
@@ -1681,6 +1684,7 @@ class Scheduler {
       }
       chunk_taken(r);
       unit_kind_ = "chunk";
+      if (r.floor_held && r.held_ran < r.held_t0) r.held_ran = FloorClock::now();
       const bool last = eng.prefill_chunk(r.cur, contended ? contended_ : 0);
       r.prefill_waiting = std::chrono::steady_clock::now();
       ++chunk_epoch_;
@@ -1896,10 +1900,12 @@ class Scheduler {
     if (r.beside.n > 0)
       at = std::snprintf(split, sizeof split, "; beside a chunk %.1f ms mean over %d, beside a held prefill %.1f ms mean over %d",
                          r.flight.mean_ms(), r.flight.n, r.held.mean_ms(), r.held.n);
-    if (decode_floor_ > 0 && r.chunks_beside > 0)
-      std::snprintf(split + at, sizeof split - at,
-                    "; floor: held %d times, %.2f s; side chunks %d by rate, %d by the hold cap, %d warm, %d cut",
-                    r.floor_holds, r.floor_held_s, r.chunks_rate, r.chunks_cap, r.chunks_warm, r.chunks_cut);
+    if (decode_floor_ > 0) {
+      const double open_s = open_hold_s(r.floor_held, r.held_t0, r.held_ran, FloorClock::now());
+      const std::string note = floor_note(r.floor_holds, r.floor_held_s, open_s, r.chunks_beside, r.chunks_rate,
+                                          r.chunks_cap, r.chunks_warm, r.chunks_cut);
+      std::snprintf(split + at, sizeof split - at, "%s", note.c_str());
+    }
     // Only with several drafters, so a one-drafter server's log reads as it always did.
     const std::string drafter_note = eng.drafters() > 1 ? ", drafter " + job.req.drafter_id + " (" + job.req.drafter_how +
                                                               (r.drafter_changed ? ", changed)" : ")")

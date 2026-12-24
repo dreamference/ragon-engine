@@ -1,6 +1,7 @@
 // The decode-rate floor (serve/floor.hpp, C3 design A2 and A3); host only.
 #include <chrono>
 #include <cstdio>
+#include <string>
 
 #include "serve/floor.hpp"
 
@@ -84,6 +85,32 @@ void rates() {
   expect(w.rate(t0, 0) < 0, "cleared: no opinion");
 }
 
+// The floor's part of a request's line: a prompt held until the stream ended (no chunk beside a decode) shows its
+// hold and its seconds; the line of a prompt never held reads as before.
+void notes() {
+  using namespace std::chrono;
+  const auto t0 = FloorClock::now();
+  // The 8,192-token prompt held 9 s beside a 12,000-token stream, then 5 chunks on the main stream.
+  const double open = open_hold_s(true, t0, t0 + seconds(9), t0 + seconds(11));
+  expect(open > 8.99 && open < 9.01, "an open hold ends at the first chunk after it");
+  expect(floor_note(1, 0, open, 0, 0, 0, 0, 0) ==
+             "; floor: held 1 times, 9.00 s; side chunks 0 by rate, 0 by the hold cap, 0 warm, 0 cut",
+         "a prompt held until the stream ended shows its hold");
+  // It ended while held (no chunk since): held to the line's time. A chunk before this hold began does not end it.
+  expect(open_hold_s(true, t0, FloorClock::time_point{}, t0 + seconds(4)) > 3.99, "held to its end");
+  expect(open_hold_s(true, t0, t0 - seconds(1), t0 + seconds(4)) > 3.99, "an earlier hold's chunk does not end it");
+  expect(open_hold_s(false, t0, t0 + seconds(9), t0 + seconds(11)) == 0, "not held: nothing open");
+  // Held, then chunks beside the stream by the hold cap (the 0.05 s case): closed and open seconds add.
+  expect(floor_note(7, 0.30, 0.05, 7, 0, 7, 2, 7) ==
+             "; floor: held 7 times, 0.35 s; side chunks 0 by rate, 7 by the hold cap, 2 warm, 7 cut",
+         "holds with chunks beside");
+  // Never held: the part only with a chunk beside, as before.
+  expect(floor_note(0, 0, 0, 0, 0, 0, 0, 0).empty(), "never held, no chunk beside: no part");
+  expect(floor_note(0, 0, 0, 3, 3, 0, 0, 0) ==
+             "; floor: held 0 times, 0.00 s; side chunks 3 by rate, 0 by the hold cap, 0 warm, 0 cut",
+         "never held, chunks beside: the part as before");
+}
+
 // A one-decoder simulation (C3 §2 Expected): alone steps of 100 ms at 7 tokens, beside a chunk 250 ms; a chunk takes
 // chunk_ms. The decoder's rate over the run stays near the floor (a chunk goes when the trailing rate reaches it, so
 // the run's rate sits a little under it) and the prime still moves. Returns the decoder's rate.
@@ -132,6 +159,7 @@ int main() {
   legacy();
   chunk();
   rates();
+  notes();
   simulate(36, 1200);
   simulate(36, 600);
   simulate(42, 1200);
