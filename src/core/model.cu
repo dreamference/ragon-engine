@@ -4,6 +4,7 @@
 
 #include "backend/device.hpp"  // gpu::bf16, gpu::fp8_e4m3, e4m3_from_float and the runtime calls (BACKEND §5.2)
 // (model.cu holds no kernels: its device allocations and copies are the runtime tier's)
+#include "backend/error.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -36,7 +37,7 @@ float e4m3_value(uint8_t c) {
 }
 
 void check(gpu::Error e, const std::string& what) {
-  if (e != gpu::kSuccess) throw std::runtime_error(what + ": " + gpu::error_string(e));
+  if (e != gpu::kSuccess) gpu::throw_error(e, what);
 }
 
 // A megakernel stage reads one kind of NVFP4 tiles (LOWBIT §8 a1): false when any of a group's NVFP4 projections has
@@ -266,7 +267,7 @@ void* alloc_block(size_t& bytes, size_t need, const std::function<bool(void**, s
   for (size_t b = bytes;; b = std::max(need, align_up(b / 2, kSliceAlign))) {
     void* p = nullptr;
     if (try_alloc(&p, b)) return bytes = b, p;
-    if (b == need) throw std::runtime_error("cudaMalloc load block: " + std::to_string(need) + " bytes not free");
+    if (b == need) throw gpu::MemoryError("cudaMalloc load block: " + std::to_string(need) + " bytes not free");
   }
 }
 

@@ -559,6 +559,18 @@ add_test(NAME glm53_loader_plan_no_gpu
          COMMAND ragon-glm53-loader-tests ${CMAKE_CURRENT_BINARY_DIR}/glm53_tiny_ckpt plan)
 set_tests_properties(glm53_loader glm53_loader_plan_no_gpu PROPERTIES FIXTURES_REQUIRED glm53_tiny_ckpt)
 set_tests_properties(glm53_loader_plan_no_gpu PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=;HIP_VISIBLE_DEVICES=")
+if(NOT WIN32)  # Memory that runs out in a load keeps its type; the runtime's calls are the test's, by --wrap.
+  add_executable(ragon-glm53-load-memory-tests tests/glm53_load_memory_tests.cpp)
+  target_link_libraries(ragon-glm53-load-memory-tests PRIVATE ragon_core)
+  foreach(call Malloc Free HostAlloc FreeHost Memcpy MemcpyAsync MemsetAsync GetLastError StreamCreateWithFlags
+               StreamDestroy StreamSynchronize EventCreateWithFlags EventDestroy EventSynchronize EventRecord LaunchKernel
+               LaunchKernelExC)
+    target_link_options(ragon-glm53-load-memory-tests PRIVATE -Wl,--wrap=cuda${call})
+  endforeach()
+  add_test(NAME glm53_load_memory COMMAND ragon-glm53-load-memory-tests ${CMAKE_CURRENT_BINARY_DIR}/glm53_tiny_ckpt)
+  set_tests_properties(glm53_load_memory PROPERTIES FIXTURES_REQUIRED glm53_tiny_ckpt
+                       ENVIRONMENT "CUDA_VISIBLE_DEVICES=")
+endif()
 # The blocked BF16 projection for prompt chunks: its bits are the row kernel's, so it needs the same flag
 # (glm53_linear and
 # glm53_linear_launches_* test the choice between the two). The bench compares both kernels' bits; without --check,
