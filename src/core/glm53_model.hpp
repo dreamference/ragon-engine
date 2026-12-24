@@ -93,7 +93,8 @@ class Glm53Model {
   // The draft layer (stage.draft) on n rows at its cache position `pos`: hidden [n][4096] BF16 (the target's final
   // hidden at positions pos.., or the previous draft step's output), next[n] the host ids of the tokens at pos+1..
   // Rows past `pos` are dropped first: pos is the session's draft_pos, or its draft_mark_pos. Writes draft_out()
-  // [n][4096] (the next draft step's hidden) and the last row's logits [vocab] F32.
+  // [n][4096] (the next draft step's hidden) and the last row's logits [vocab] F32: the head's, or with
+  // stage.low_head its 2-bit copy's.
   void draft(const gpu::bf16* hidden, const uint32_t* next, int n, int pos, Glm53Session& session, float* logits,
              gpu::Stream s);
   // The top 2 of each of `rows` rows [vocab] of logits on the device, on the host (null stream; synchronises). A NaN is
@@ -128,6 +129,8 @@ class Glm53Model {
   int max_chunk_, max_context_, draft_rows_ = 0;
   bool keep_ = false;  // the current forward() keeps what rewind() needs
   gpu::bf16 *cat_ = nullptr, *dx_ = nullptr, *dout_ = nullptr;  // the draft layer's input [M][8192], residual, out
+  float* low_work_ = nullptr;  // the 2-bit head's step: the kept tokens and the top-k lists
+  const kernels::glm53::DraftKept* low_kept_ = nullptr;  // where in it the last draft() left them
   float* top2_ = nullptr;  // the last stage's top2(): values [max_chunk][2], tokens [max_chunk][2], the lists
   size_t scratch_bytes_ = 0;
   std::vector<void*> owned_;

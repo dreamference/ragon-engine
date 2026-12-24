@@ -12,6 +12,7 @@
 #include <functional>
 #include <map>
 
+#include "core/glm53/w2.hpp"
 #include "core/glm53_config.hpp"
 #include "core/glm53_weights.hpp"
 #include "core/model.hpp"
@@ -203,6 +204,52 @@ void three_stages(const std::string& dir, const Glm53Config& cfg, const G53& pac
            std::string("three stages, ") + glm53_weight_format_name(f) + ": hold what one stage of all layers holds");
 }
 
+// The head's 2-bit copy, held beside the head in either form: the host rule's bytes of the checkpoint's own BF16 head,
+// planned and loaded alike. A stage without the head has nothing to copy and is refused.
+void low_head(const std::string& dir, const Glm53Config& cfg, bool plan_only) {
+  namespace k = kernels::glm53;
+  Glm53Stage st;
+  st.layer_end = cfg.layers;
+  st.embed = st.head = true;
+  Glm53Stage low = st, headless = st;
+  low.low_head = headless.low_head = true;
+  headless.head = false;
+  const Checkpoint ck(dir);
+  const TensorView& t = ck.get("lm_head.weight");
+  const size_t words = size_t(t.shape[0]) * size_t(t.shape[1] / k::kW2Group);
+  std::vector<k::W2Word> q(words);
+  std::vector<uint8_t> s(words);
+  const float factor = k::w2_pack_host(reinterpret_cast<const uint16_t*>(t.data), t.shape[0], t.shape[1], q.data(),
+                                       s.data(), "lm_head.weight");
+  for (Glm53WeightFormat f : {Glm53WeightFormat::kBf16, Glm53WeightFormat::kW8}) {
+    const std::string form = std::string("2-bit head, ") + glm53_weight_format_name(f);
+    const Glm53LoadPlan lp = Glm53Weights::plan(dir, cfg, low, f);
+    expect(lp.held == Glm53Weights::plan(dir, cfg, st, f).held + Uploader::slice(words * sizeof(k::W2Word)) +
+                          Uploader::slice(words),
+           form + ": the plan counts its levels and scales");
+    expect(!error_of([&] { Glm53Weights::plan(dir, cfg, headless, f); }).empty(), form + ": refused without the head");
+    if (plan_only) continue;
+    bool same = false;
+#ifdef RAGON_COUNT_DEVICE_MEMORY
+    const size_t before = peak_bytes = live_bytes;
+#endif
+    const std::string e = error_of([&] {
+      const Glm53Weights w(dir, cfg, low, f);
+#ifdef RAGON_COUNT_DEVICE_MEMORY
+      expect(live_bytes - before == lp.held && peak_bytes - before <= lp.held + lp.transient - Uploader::staging_bytes(),
+             form + ": holds the plan's bytes and never more than its peak");
+#endif
+      const k::W2* h = w.low_head();
+      if (!h) return;
+      const auto gq = download(h->q, words);
+      const auto gs = download(h->s, words);
+      same = h->factor == factor && !std::memcmp(gq.data(), q.data(), words * sizeof(k::W2Word)) &&
+             !std::memcmp(gs.data(), s.data(), words);
+    });
+    expect(e.empty() && same, form + ": the host rule's bytes and factor " + e);
+  }
+}
+
 #ifdef RAGON_COUNT_DEVICE_MEMORY
 // A scratch slot that must grow gives its old buffer back first: 65 MiB at the peak, not 64 + 65.
 void scratch_grows_alone() {
@@ -260,6 +307,7 @@ int main(int argc, char** argv) {
     }
   }
   three_stages(root + "good", cfg, packed, plan_only);
+  low_head(root + "good", cfg, plan_only);
 #ifdef RAGON_COUNT_DEVICE_MEMORY
   if (!plan_only) scratch_grows_alone();
 #endif

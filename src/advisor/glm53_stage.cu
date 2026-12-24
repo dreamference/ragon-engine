@@ -28,7 +28,7 @@ T* device(size_t count, const char* what) {
 
 Glm53StageModel::Glm53StageModel(const std::string& dir, int first, int last, int max_chunk, int max_context,
                                  Glm53WeightFormat format, int index, const std::vector<std::string>& local_shards,
-                                 int draft)
+                                 int draft, bool low_head)
     : max_context_(max_context), draft_(draft) {
   const Glm53Config cfg = Glm53Config::from_file(dir + "/config.json");
   if (first < 0 || last < first || last >= cfg.layers) {
@@ -42,7 +42,8 @@ Glm53StageModel::Glm53StageModel(const std::string& dir, int first, int last, in
   if (draft < 0 || draft + 1 > max_chunk) throw std::invalid_argument("draft: 0 to max_chunk - 1 tokens");
   embed_ = first == 0;
   head_ = last == cfg.layers - 1;
-  const ragon::Glm53Stage st{index < 0 ? int(!embed_) : index, first, last + 1, embed_, head_, head_ && draft > 0};
+  const ragon::Glm53Stage st{index < 0 ? int(!embed_) : index, first, last + 1, embed_, head_, head_ && draft > 0,
+                             low_head && head_ && draft > 0};
   w_ = std::make_unique<Glm53Weights>(dir, cfg, st, format, local_shards);
   m_ = std::make_unique<Glm53Model>(*w_, max_chunk, max_context, draft > 0 ? draft + 1 : 0);
   row_bytes_ = uint32_t(cfg.hc_mult) * cfg.hidden * 2;
@@ -64,10 +65,11 @@ void Glm53StageModel::check_split(int layers, const std::vector<int>& cuts, int 
 
 size_t Glm53StageModel::plan_bytes(const std::string& dir, int first, int last, int max_chunk, int max_context,
                                    int sessions, Glm53WeightFormat format, int index,
-                                   const std::vector<std::string>& local_shards, int draft) {
+                                   const std::vector<std::string>& local_shards, int draft, bool low_head) {
   const Glm53Config cfg = Glm53Config::from_file(dir + "/config.json");
   const bool head = last == cfg.layers - 1;
-  const ragon::Glm53Stage st{index < 0 ? int(first != 0) : index, first, last + 1, first == 0, head, head && draft > 0};
+  const ragon::Glm53Stage st{index < 0 ? int(first != 0) : index, first, last + 1, first == 0, head, head && draft > 0,
+                             low_head && head && draft > 0};
   const Glm53LoadPlan lp = Glm53Weights::plan(dir, cfg, st, format, local_shards);
   const size_t rows = size_t(max_chunk) * cfg.hc_mult * cfg.hidden * 2 + size_t(max_chunk) * sizeof(int);
   const size_t run = Glm53Model::scratch_plan(cfg, st, max_chunk, max_context) +

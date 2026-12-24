@@ -79,6 +79,7 @@ struct Glm53Stage {
   bool embed = false;
   bool head = false;
   bool draft = false;  // the last stage also holds the draft layer (layer `layers`) and a copy of the embedding
+  bool low_head = false;  // a stage with the head also holds its 2-bit copy (glm53/w2.hpp), which draft() ranks with
 };
 
 // The split at `cut` (24 for the network pair: equal weight bytes within 3 %, design note section 4).

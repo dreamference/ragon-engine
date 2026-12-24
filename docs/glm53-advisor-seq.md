@@ -184,6 +184,13 @@ shape times its element size, an expert's `.input_scale` or `.weight_scale_2` th
 or `[1]`, and an `.input_scale` that differs from its set's; at 8 bits, a matrix with a NaN or an infinity, which has
 no scale. `bf16` keeps such an element as the file holds it, and a logit row it reaches fails the answer.
 
+**How a draft is picked** (`--draft-head`, with `--draft`). `full`, the default, runs the whole head for each draft and
+reads its 154,880 logits on the CPU. `2bit` ranks the vocabulary with a 2-bit copy of the head, scores the best 16 with
+the head's own rows and copies those 16 back (`src/core/glm53/w2.cuh`); one draft's pick takes 0.96 ms, against 5.94 with
+`bf16` weights and 3.19 with `w8`. Drafts only propose, so the answers are the same tokens. The last stage packs the
+copy at load from the checkpoint's bytes and holds 170 MiB more; a NaN or an infinity in the head then refuses the
+load in both weight forms.
+
 Layer 45 in its raw BF16 form (14.87 GB) would leave box 1 with under 1 GB before the upload overheads, so it
 waits for the MTP step and its NVFP4 compile (4.45 GB). M1 uploads NVFP4 weights without the 6-bit scale codes
 (`allow_codes = false`): a coded blob keeps the raw E4M3 scales beside it for the prefill GEMM, and those are 1/8

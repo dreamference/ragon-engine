@@ -108,6 +108,10 @@ Glm53Model::Glm53Model(const Glm53Weights& w, int max_chunk, int max_context, in
     dx_ = bf(M * D);
     dout_ = bf(M * D);
   }
+  if (w.low_head()) {
+    low_work_ = static_cast<float*>(alloc(k::draft_work_floats() * 4));
+    scratch_bytes_ += k::draft_work_floats() * 4;
+  }
   if (w.stage().head) {
     top2_ = static_cast<float*>(alloc(top2_bytes(max_chunk)));
     scratch_bytes_ += top2_bytes(max_chunk);
@@ -123,6 +127,7 @@ size_t Glm53Model::scratch_plan(const Glm53Config& c, const Glm53Stage& st, int 
               M * std::max(kda_w, attn_w);
   size_t n = M * (kStreams + kStreams * kStreams + k::kHcParts) * 4 + k::moe_scratch_bytes(max_chunk);
   if (st.draft) bf += 4 * M * D;  // the draft layer's input [M][2D], residual and output
+  if (st.low_head) n += k::draft_work_floats() * 4;
   if (st.head) n += top2_bytes(max_chunk);
   if (needs_dsa(c, st)) {
     const size_t IH = c.index_heads, Id = c.index_head_dim;
@@ -423,6 +428,11 @@ std::vector<Glm53Top2> Glm53Model::top2(const float* logits, int rows) {
 }
 
 uint32_t Glm53Model::draft_token(const float* logits) {
+  if (w_.low_head()) {
+    k::DraftKept kept;
+    check(gpu::memcpy_sync(&kept, low_kept_, sizeof kept, gpu::kD2H), "draft choice");
+    return k::draft_choice(kept);
+  }
   if (!top2_) throw std::logic_error("glm53 model: draft_token() on a stage without the head");
   // The top k passes over a NaN and a negative infinity, so the row is searched for them beside it. Token and index
   // come back in one copy: the index takes the place after the token, where the k = 1 lists begin and are read by then.
@@ -480,9 +490,16 @@ void Glm53Model::draft(const gpu::bf16* hidden, const uint32_t* next, int n, int
   mlp(L, h2_, n, s);
   k::add_bf16(dx_, m_, size_t(n) * D, s);
   k::rmsnorm(dx_, d->head_norm, n, D, c.eps, dout_, s);
-  std::visit([&](const auto& h) { k::linear_bf16_f32out(dout_ + size_t(n - 1) * D, 1, h, c.vocab, D, logits, s); },
-             w_.lm_head());
   ses.draft_pos = pos + n;
+  const gpu::bf16* out = dout_ + size_t(n - 1) * D;
+  std::visit(
+      [&](const auto& h) {
+        if (const k::W2* low = w_.low_head())
+          low_kept_ = k::draft_step(out, *low, h, c.vocab, D, logits, low_work_, s);
+        else
+          k::linear_bf16_f32out(out, 1, h, c.vocab, D, logits, s);
+      },
+      w_.lm_head());
 }
 
 }  // namespace ragon

@@ -15,6 +15,7 @@
 
 #include "advisor/glm53_stage.hpp"
 #include "backend/runtime.hpp"
+#include "core/glm53/w2.cuh"
 #include "core/glm53_config.hpp"
 #include "core/glm53_model.hpp"
 #include "core/glm53_weights.hpp"
@@ -35,7 +36,7 @@ void check(bool ok, const std::string& what) {
 constexpr int kChunk = 8, kContext = 4096;
 
 // Layer 44 (KDA, the last target layer) with the draft layer, and DSA layer 3 / KDA layer 44 alone, as stages.
-Glm53Stage stage(int a, int b, bool draft) { return {1, a, b, false, b == 45, draft}; }
+Glm53Stage stage(int a, int b, bool draft, bool low = false) { return {1, a, b, false, b == 45, draft, low}; }
 
 // A stage whose target layers are all KDA but which holds the draft layer plans and allocates the DSA scratch.
 void draft_only_scratch(const Glm53Config& c) {
@@ -52,6 +53,12 @@ void draft_only_scratch(const Glm53Config& c) {
   const Glm53Taps t = m.taps();
   check(t.lat != nullptr && t.q_resid != nullptr, "the model of a KDA stage with the draft layer has the DSA scratch");
   check(m.scratch_bytes() == Glm53Model::scratch_plan(c, kda_draft, kChunk, kContext), "scratch == scratch_plan");
+  const Glm53Stage low = stage(44, 45, true, true);  // drafts with the 2-bit head: the step's lists beside the rest
+  const Glm53Weights lw = Glm53Weights::shape_only(c, low);
+  const size_t planned = Glm53Model::scratch_plan(c, low, kChunk, kContext);
+  check(planned == m.scratch_bytes() + kernels::glm53::draft_work_floats() * 4 &&
+            Glm53Model(lw, kChunk, kContext).scratch_bytes() == planned,
+        "scratch_plan with the 2-bit head = without it + the step's lists");
 }
 
 // The device with a count: the allocation number `fail_at` (0-based) fails as an out-of-memory error.
@@ -266,6 +273,15 @@ void admission_plan(const Glm53Config& c, const std::string& config_dir) {
       check(advisor::Glm53StageModel::plan_bytes(dir, 44, 44, kChunk, kContext, 0, f, -1, {}, K) ==
                 lp.held + lp.transient,
             form + ": with no conversation the load's buffers are the larger");
+      // The 2-bit head adds its levels, its scales and the step's lists; a stage that drafts nothing holds none.
+      const auto plan = [&](int k, bool low) {
+        return advisor::Glm53StageModel::plan_bytes(dir, 44, 44, kChunk, kContext, sessions, f, -1, {}, k, low);
+      };
+      const size_t words = size_t(c.vocab) * (c.hidden / 32);
+      check(plan(K, true) == held + Uploader::slice(words * 8) + Uploader::slice(words) +
+                                 kernels::glm53::draft_work_floats() * 4,
+            form + ": plan_bytes counts the 2-bit head (" + std::to_string(plan(K, true) - held) + ")");
+      check(plan(0, true) == plan(0, false), form + ": no 2-bit head where nothing is drafted");
       check(held == rest + 2 * logits, form + ": plan_bytes counts the logits twice, device and host: " +
                                            std::to_string(held - rest) + " v " + std::to_string(2 * logits));
     }
