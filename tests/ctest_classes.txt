@@ -141,6 +141,7 @@ gpu tiny_drafter_routes
 gpu tiny_http
 gpu tiny_kv_pool
 gpu tiny_memory_gate
+gpu tiny_repetition
 gpu tiny_request_span
 gpu tiny_sessions
 gpu tiny_structured

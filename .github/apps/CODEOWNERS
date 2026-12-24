@@ -172,3 +172,4 @@
 /tests/ctest_classes_backends.cmake @dreamference/engine
 /tests/ctest_classes_backends.py @dreamference/engine
 /tests/server/tiny_drafter_routes.py @dreamference/engine
+/tests/server/tiny_repetition.py @dreamference/engine
