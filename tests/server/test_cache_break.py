@@ -43,15 +43,18 @@ def server_log(server):
 class Thread:
     """One conversation: its requests' token counts, and its lines in the log."""
 
-    def __init__(self, server, log, case):
+    def __init__(self, server, log, case, in_body=True):
         self.server, self.log = server, log
         self.id = f"cache-break-{case}-{uuid.uuid4().hex[:12]}"
+        self.in_body = in_body  # whether the body's metadata names the thread
 
-    def send(self, path, body, window=0):
+    def send(self, path, body, window=0, headers=None):
         """Returns (prompt tokens, reused tokens, the answer's text)."""
-        meta = {"thread_id": self.id, "window_id": f"{self.id}:{window}", "request_kind": "turn"}
+        meta = {"request_kind": "turn"}
+        if self.in_body:
+            meta.update(thread_id=self.id, window_id=f"{self.id}:{window}")
         out = self.server.post(path, {**body, "temperature": 0, "client_metadata": {
-            "ragon_surface": "test", "x-codex-turn-metadata": json.dumps(meta)}})
+            "ragon_surface": "test", "x-codex-turn-metadata": json.dumps(meta)}}, headers=headers)
         usage = out["usage"]
         if path == "/v1/responses":
             text = "".join(c["text"] for o in out["output"] if o["type"] == "message" for c in o["content"])
@@ -68,6 +71,23 @@ class Thread:
 
     def complete(self, prompt, **kw):
         return self.send("/v1/completions", {"prompt": prompt, "max_tokens": 1}, **kw)
+
+    def ask(self, path, start, text, headers, **body):
+        """One prompt on any generation route: `start` opens its first line, and at() is where one with another differs.
+        The thread's name follows, for a session may still hold another conversation's prompt of the same text."""
+        start = f"{start} {self.id}"
+        if path == "/v1/completions":
+            return self.send(path, {"prompt": f"#\n{start}\n{text}", "max_tokens": 1, **body}, headers=headers)
+        turns = [("system", start), ("user", text)]
+        if path == "/v1/responses":
+            return self.send(path, {"input": [message(*t) for t in turns], "reasoning": {"effort": "none"},
+                                    "max_output_tokens": 8, **body}, headers=headers)
+        return self.send(path, {"messages": [{"role": r, "content": c} for r, c in turns],
+                                "chat_template_kwargs": NO_THINK, "max_tokens": 8, **body}, headers=headers)
+
+    def at(self, path):
+        head, role = ("#\n", "other") if path == "/v1/completions" else ("<|im_start|>system\n", "system")
+        return self.count(head), 0, role
 
     def count(self, text):
         """The tokens of a prompt's first `text`, by the server's own count, outside the conversation. `text` ends where
@@ -87,6 +107,9 @@ class Thread:
         assert all(parsed), f"not the line's form: {found}"
         assert len(found) == expected, f"{len(found)} lines, not {expected}: {found}"
         return [m.groupdict() for m in parsed]
+
+
+ROUTES = ("/v1/responses", "/v1/chat/completions", "/v1/completions")
 
 
 def message(role, text):
@@ -177,3 +200,44 @@ def test_a_short_prompt_is_silent_on_the_completions_route(server, server_log):
     now, reused, _ = t.complete(f"#\nChanged {t.id}\n{text}")
     line, = t.lines(1)
     check(line, "WARN", "prompt_changed", before, now, reused, (t.count("#\n"), 0, "other"))
+
+
+@pytest.mark.slow
+def test_a_share_scope_has_its_own_conversations(server, server_log):
+    """Two clients (X-Ragon-Share-Scope) that name their threads alike: the first request of one is no edit of the other's
+    prompt and does not replace it, so each one's own edit is measured against its own prompt."""
+    for path in ROUTES:
+        t = Thread(server, server_log, "scope")
+        at = t.at(path)
+        one, two = ({"X-Ragon-Share-Scope": f"{t.id}-{client}"} for client in ("one", "two"))
+        before_one, _, _ = t.ask(path, "One client.", code_text(90), one)
+        before_two, _, _ = t.ask(path, "Two clients.", code_text(70), two)
+        assert before_one != before_two
+        for n, (start, scope, before, text) in enumerate((("Changed.", one, before_one, code_text(90)),
+                                                          ("Edited.", two, before_two, code_text(70))), 1):
+            now, reused, _ = t.ask(path, start, text, scope)
+            check(t.lines(n)[-1], "WARN", "prompt_changed", before, now, reused, at)
+
+
+@pytest.mark.slow
+def test_a_thread_named_only_by_its_header_is_a_conversation(server, server_log):
+    """The gate in front of the server takes prompt_cache_key out of the body: the thread-id header is what is left."""
+    for path in ROUTES:
+        t = Thread(server, server_log, "header", in_body=False)
+        at, headers = t.at(path), {"thread-id": t.id}
+        before, _, _ = t.ask(path, "One.", code_text(90), headers)
+        now, reused, _ = t.ask(path, "Changed.", code_text(90), headers)
+        line, = t.lines(1)
+        check(line, "WARN", "prompt_changed", before, now, reused, at)
+
+
+@pytest.mark.slow
+def test_the_bodys_key_goes_before_the_threads_header(server, server_log):
+    """Requests of one prompt_cache_key are one conversation whatever thread their headers name."""
+    for path in ROUTES:
+        t = Thread(server, server_log, "key", in_body=False)
+        at = t.at(path)
+        before, _, _ = t.ask(path, "One.", code_text(90), {"thread-id": "first"}, prompt_cache_key=t.id)
+        now, reused, _ = t.ask(path, "Changed.", code_text(90), {"thread-id": "second"}, prompt_cache_key=t.id)
+        line, = t.lines(1)
+        check(line, "WARN", "prompt_changed", before, now, reused, at)
