@@ -2,10 +2,16 @@
 // model (cmake/metal_serve_log_test.cmake): the answer to every prompt is "OK" of tests/server/tiny_checkpoint.py's byte
 // tokenizer. A slot remembers how many tokens it holds and refuses a forward or a snapshot from anywhere else, so a server
 // that resumes at a wrong place fails its request. A forward or a prefill that contains <|endoftext|> fails.
+// A slot's KV rows are its token ids, so the drive tier (--reopen DIR) writes and reads real bytes: a state restored over
+// the wrong rows is refused. Two prompts cannot be saved: with <|image_pad|> in it the snapshot keeps no logits row, and
+// with the byte 1 the KV rows cannot be read (it throws).
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -36,7 +42,7 @@ class RowMasks {
 
 class Model {
  public:
-  static constexpr int kVocab = 384, kEnd = 257, kFails = 261;
+  static constexpr int kVocab = 384, kEnd = 257, kNoLogits = 260, kFails = 261, kNoRows = 1;
   std::vector<int> eos_ids{kEnd};
 
   static SlotShape plan_shape(const std::string&, const std::string&, int) {
@@ -45,8 +51,8 @@ class Model {
     return s;
   }
   SlotShape slot_shape() const { return plan_shape("", "", 0); }
-  void load(Queue&, const std::string&, int, int) {}
-  void slots_init(int n, int snaps, bool) { slots_.assign(size_t(n), Slot{{}, std::vector<State>(size_t(snaps))}), nsnap_ = snaps; }
+  void load(Queue&, const std::string&, int max_ctx, int) { max_ctx_ = size_t(max_ctx); }
+  void slots_init(int n, int snaps, bool) { slots_.assign(size_t(n), Slot{{}, std::vector<State>(size_t(snaps)), std::vector<uint32_t>(max_ctx_)}), nsnap_ = snaps; }
   int slots() const { return int(slots_.size()); }
   int snaps() const { return nsnap_; }
   int vocab() const { return kVocab; }
@@ -59,28 +65,61 @@ class Model {
     if (at().tokens != pos0) throw std::logic_error("stand-in: a forward does not go on from the slot's state");
     for (int i = 0; i < T; ++i) {
       if (ids[i] == uint32_t(kFails)) throw std::runtime_error("stand-in: a failed forward");
-      if (i + 1 == within_) slots_[cur_].snaps[size_t(within_k_)] = {pos0 + i + 1, int(ids[i])};
+      slots_[cur_].rows.at(size_t(pos0 + i)) = ids[i];
+      if (i + 1 == within_) slots_[cur_].snaps[size_t(within_k_)] = {pos0 + i + 1, int(ids[i]), 0};
     }
     within_ = 0;
-    at() = {pos0 + T, int(ids[T - 1])};
+    at() = {pos0 + T, int(ids[T - 1]), 0};
     pick();
   }
   void prefill(const uint32_t* ids, int P) { forward(ids, P, 0, false); }
   const float* logits() const { return logits_.data(); }
 
-  void copy_kv(int, int) {}
-  void snap_save(int k, bool = false) { slots_[cur_].snaps[size_t(k)] = at(); }
+  void copy_kv(int src, int rows) {
+    const std::vector<uint32_t>& from = slots_[size_t(src)].rows;
+    std::copy(from.begin(), from.begin() + rows, slots_[cur_].rows.begin());
+  }
+  void snap_save(int k, bool logits = false) {
+    State& p = slots_[cur_].snaps[size_t(k)];
+    p = at();
+    p.logits = logits && !holds(cur_, p.tokens, kNoLogits);
+  }
   void snap_within(int row, int k) { within_ = row, within_k_ = k; }
   void snap_load(int src, int k, bool = false) {
-    at() = slots_[size_t(src)].snaps[size_t(k)];
+    const State& p = slots_[size_t(src)].snaps[size_t(k)];
+    if (p.tokens < 1 || slots_[cur_].rows[size_t(p.tokens - 1)] != uint32_t(p.last))
+      throw std::logic_error("stand-in: a state restored over other KV rows");
+    at() = p;
     pick();
   }
 
-  // The server calls none of these without a drafter, the drive tier or the GPU's own greedy loop.
+  // The drive tier, with the model's rule: snap_state of a snapshot that lacks something ends the process.
   struct Bytes {
     uint8_t* p;
     size_t n;
   };
+  std::vector<Bytes> kv_bytes(int s, int row0, int rows) {
+    if (holds(size_t(s), row0 + rows, kNoRows)) throw std::runtime_error("stand-in: the KV rows cannot be read");
+    return {{reinterpret_cast<uint8_t*>(slots_[size_t(s)].rows.data() + row0), size_t(rows) * kv_row_bytes()}};
+  }
+  size_t kv_row_bytes() const { return sizeof(uint32_t); }
+  const char* snap_lacks(int s, int k) const {
+    return slots_[size_t(s)].snaps[size_t(k)].logits ? nullptr : "the snapshot kept no logits";
+  }
+  std::vector<Bytes> snap_state(int s, int k, bool make) {
+    State& p = slots_[size_t(s)].snaps[size_t(k)];
+    if (make) p.logits = 1;
+    if (const char* why = snap_lacks(s, k)) {
+      std::fprintf(stderr, "stand-in: snap_state: %s\n", why);
+      std::exit(2);
+    }
+    return {{reinterpret_cast<uint8_t*>(&p), sizeof p}};
+  }
+  size_t snap_state_bytes() const { return sizeof(State); }
+  std::array<int32_t, 8> snap_scalars(int, int) const { return {}; }
+  void snap_set_scalars(int, int, const std::array<int32_t, 8>&) {}
+
+  // The server calls none of these without a drafter or the GPU's own greedy loop.
   struct SpecSampling {
     float temperature = 1.f, top_p = 1.f, min_p = 0.f;
     int top_k = 20;
@@ -104,22 +143,22 @@ class Model {
   void spec_commit(int) { none(); }
   int spec_row(int) const { return none(); }
   static std::vector<uint32_t> lookup(const std::vector<uint32_t>&, uint32_t) { return {}; }
-  std::vector<Bytes> kv_bytes(int, int, int) { return none(), std::vector<Bytes>{}; }
-  size_t kv_row_bytes() const { return size_t(none()); }
-  std::vector<Bytes> snap_state(int, int, bool) { return none(), std::vector<Bytes>{}; }
-  size_t snap_state_bytes() const { return size_t(none()); }
-  std::array<int32_t, 8> snap_scalars(int, int) const { return none(), std::array<int32_t, 8>{}; }
-  void snap_set_scalars(int, int, const std::array<int32_t, 8>&) { none(); }
 
  private:
   static int none() { throw std::logic_error("not in the stand-in model"); }
   struct State {
     int tokens = 0, last = 0;  // how many tokens the state holds, and the last of them
+    int logits = 0;            // a snapshot with its logits row
   };
   struct Slot {
     State state;
     std::vector<State> snaps;
+    std::vector<uint32_t> rows;  // the KV cache: the token id of each position
   };
+  bool holds(size_t s, int n, int id) const {
+    const auto from = slots_[s].rows.begin();
+    return std::find(from, from + n, uint32_t(id)) != from + n;
+  }
   State& at() { return slots_[cur_].state; }
   void pick() {
     logits_.assign(size_t(kVocab), 0.f);
@@ -127,7 +166,7 @@ class Model {
   }
   std::vector<Slot> slots_;
   std::vector<float> logits_;
-  size_t cur_ = 0;
+  size_t cur_ = 0, max_ctx_ = 0;
   int nsnap_ = 0, within_ = 0, within_k_ = 0;
 };
 
