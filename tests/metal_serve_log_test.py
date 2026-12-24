@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """tests/server/test_cache_break.py on the Metal server over a stand-in model (cmake/metal_serve_log_test.cmake), without a
-Mac or a GPU, and what only that model can show: a prefill that fails counts the forwards it finished.
+Mac or a GPU, and what only this test can show: a prefill that fails counts the forwards it finished, and a header sent
+twice is not taken.
 
     python3 tests/metal_serve_log_test.py SERVER      (ctest: metal_serve_log)
 """
+import http.client
+import json
 import os
 import socket
 import subprocess
@@ -69,9 +72,27 @@ def an_edit_at_the_end_is_no_eviction(server, log):
     live.check(line, "WARN", "prompt_changed", before, now, reused, (before - 3, 0, "other"))
 
 
+def a_header_sent_twice_names_nobody(server, log):
+    """As on the CUDA server: neither value is taken, so the request in between is none of the conversation's."""
+    t = live.Thread(server, log, "twice", in_body=False)
+    path, headers = "/v1/completions", {"thread-id": t.id}
+    before, _, _ = t.ask(path, "One.", "a" * 1000, headers)
+    c = http.client.HTTPConnection(server.url.removeprefix("http://"), timeout=30)
+    body = json.dumps({"prompt": "b" * 700, "max_tokens": 1})
+    c.putrequest("POST", path)
+    for name, value in (("Content-Length", str(len(body))), ("thread-id", "another"), ("Thread-Id", t.id)):
+        c.putheader(name, value)
+    c.endheaders(body.encode())
+    assert c.getresponse().status == 200
+    c.close()
+    now, reused, _ = t.ask(path, "Changed.", "a" * 1000, headers)
+    line, = t.lines(1)
+    live.check(line, "WARN", "prompt_changed", before, now, reused, t.at(path))
+
+
 CASES = [f for name, f in vars(live).items() if name.startswith("test_") and callable(f)] + [
     a_new_prompt_that_fails_leaves_no_line, a_later_failure_counts_the_forwards_before_it,
-    an_edit_at_the_end_is_no_eviction]
+    an_edit_at_the_end_is_no_eviction, a_header_sent_twice_names_nobody]
 
 
 def main():
