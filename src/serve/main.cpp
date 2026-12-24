@@ -389,6 +389,7 @@ struct ServerContext {
   const char* unsupported_image_backend = nullptr;
   int image_pad = -1;
   ImageRegistry* images = nullptr;
+  ImageRoom* image_room = nullptr;  // for the prepared pictures of all requests
   ProcessorConfig processor;
   // LoRA adapters (LORA §4): the loaded set (nullptr: no --lora-library), read and changed on the HTTP threads under
   // lora_mu; the GPU slots, the engine thread's only; the key the adapter routes ask for (empty: they are off).
@@ -1728,6 +1729,9 @@ class Scheduler {
   void begin_decode(Running& r) {
     Engine& eng = *ctx_.engine;
     const Job& j = r.job;
+    // Every picture's embedding is computed: its patches go now, not at the answer's end, for the requests that wait.
+    r.job.images.clear();
+    r.cur.images.clear();
     log_cache_break(r);  // before read(), which replaces the prompt and may drop the conversation
     if (const std::string key = conversation_key(j); !key.empty()) breaks_.read(key, j.req.conversation.window, j.prompt);
     const int ctx_left = eng.max_context() - static_cast<int>(j.prompt.size());
@@ -2016,6 +2020,16 @@ class Handler : public proxygen::RequestHandler {
     if (body_.chainLength() > (64u << 20)) too_large_ = true;
   }
   void onEOM() noexcept override {
+    open_span(*ex_, ctx_.spans, [this] { return holds_key(); });  // --telemetry: from here to finish()
+    answer();
+  }
+  void onUpgrade(proxygen::UpgradeProtocol) noexcept override {}
+  void requestComplete() noexcept override { finish(true); }
+  void onError(proxygen::ProxygenError) noexcept override { finish(false); }
+
+ private:
+  // Once the request is read, and again when a request whose pictures waited for room has it.
+  void answer() noexcept {
     try {
       route();
     } catch (const std::exception& e) {
@@ -2023,11 +2037,7 @@ class Handler : public proxygen::RequestHandler {
       send_json(downstream_, 500, error_body(e.what(), "server_error"));
     }
   }
-  void onUpgrade(proxygen::UpgradeProtocol) noexcept override {}
-  void requestComplete() noexcept override { finish(true); }
-  void onError(proxygen::ProxygenError) noexcept override { finish(false); }
 
- private:
   // The response is over, `delivered` or left by the client. The transport calls exactly one of the two above, once.
   void finish(bool delivered) {
     if (RequestSpan* span = span_of(*ex_)) span->close(delivered);
@@ -2063,7 +2073,6 @@ class Handler : public proxygen::RequestHandler {
   }
 
   void route() {
-    open_span(*ex_, ctx_.spans, [this] { return holds_key(); });  // --telemetry: from here to finish()
     if (method_ == "GET" && (path_ == "/health" || path_ == "/healthz")) {
       ResponseBuilder(downstream_).status(200, "OK").body("ok").sendWithEOM();
     } else if (method_ == "GET" && path_ == "/v1/models") {
@@ -2201,28 +2210,41 @@ class Handler : public proxygen::RequestHandler {
     return job.lora ? ctx_.model_name + "+" + job.lora->name : ctx_.model_name;
   }
 
-  // Images (VISION §20.3 (c), §20.6): each URL decoded and preprocessed here, on the HTTP thread; each <|image_pad|>
-  // of the tokenized prompt becomes the image's tokens, all its id (§20.7). Throws ImageError or invalid_argument.
-  // With `pixels` off, for a count: the same ids and lengths, no patches.
-  void attach_images(Job& job, bool pixels = true) {
-    // Without the tower an image part rendered as `[image]` and no URL was collected: nothing to do (a literal
-    // <|image_pad|> in the text stays a token, as before).
-    if (!ctx_.vision) return;
-    int pads = 0;
-    for (int t : job.prompt) pads += t == ctx_.image_pad;
-    if (job.req.image_urls.empty() && pads == 0) return;
-    serve::attach_images(job.prompt, ctx_.image_pad, job.req.image_urls, *ctx_.images, ctx_.processor, job.images,
-                         pixels);
+  // Whether the prompt has pictures to put in. Without the tower an image part rendered as `[image]` and no URL was
+  // collected: nothing to do (a literal <|image_pad|> in the text stays a token, as before).
+  bool has_images(const Job& job) const {
+    return ctx_.vision && (!job.req.image_urls.empty() ||
+                           std::find(job.prompt.begin(), job.prompt.end(), ctx_.image_pad) != job.prompt.end());
   }
 
-  // The prompt's token ids as the model reads them: the rendered text or the given ids, each image's tokens in place.
-  void encode_prompt(Job& job, bool pixels = true) {
+  // Images (VISION §20.3 (c), §20.6): each URL decoded and preprocessed here, on the HTTP thread; each <|image_pad|>
+  // of the tokenized prompt becomes the image's tokens, all its id (§20.7). Throws ImageError or invalid_argument. A
+  // prompt over the context has its full length afterwards and no picture was decoded. False: the pictures wait for
+  // room, no thread with them; the caller keeps the body and returns, and answer() runs again.
+  bool attach_images(Job& job) {
+    if (!has_images(job)) return true;
+    if (waits_since_) job.received = *waits_since_;
+    // Always enqueued: room may be made on this very thread, by another request that is in the middle of its end.
+    auto again = [this, ex = ex_] {
+      ex->evb->runInEventBaseThreadAlwaysEnqueue([this, ex] {
+        if (ex->downstream) answer();  // null: the client left, and this handler with it
+      });
+    };
+    if (serve::admit_images(job.prompt, ctx_.image_pad, job.req.image_urls, *ctx_.images, ctx_.processor,
+                            ctx_.engine->max_context(), *ctx_.image_room, image_hold_, std::move(again), job.images))
+      return true;
+    waits_since_ = job.received;
+    std::fprintf(stderr, "images: a request with %zu picture tokens waits for room\n", image_hold_->tokens());
+    return false;
+  }
+
+  // The prompt's token ids: the rendered text or the given ids, one <|image_pad|> for each image.
+  void encode_prompt(Job& job) {
     job.prompt = job.req.prompt_ids.empty() ? ctx_.tok->encode(job.req.prompt_text) : job.req.prompt_ids;
     if (!job.req.prompt_ids.empty())
       for (int t : job.prompt)
         if (t < 0 || t >= ctx_.engine->config().vocab)
           throw std::invalid_argument("prompt token " + std::to_string(t) + " is outside the vocabulary");
-    attach_images(job, pixels);
   }
 
   // POST /tokenize (API §2): the prompt a chat completions body (`messages`) or a completions body (`prompt`) makes,
@@ -2240,7 +2262,9 @@ class Handler : public proxygen::RequestHandler {
       const json body = json::parse(text);
       job.req = parse_request(body, body.contains("messages"), ctx_.vision, ctx_.unsupported_image_backend);
       job.lora = resolve_adapter(job.req);
-      encode_prompt(job, false);
+      encode_prompt(job);
+      if (has_images(job))
+        serve::attach_images(job.prompt, ctx_.image_pad, job.req.image_urls, *ctx_.images, ctx_.processor, job.images, false);
     } catch (const ImageError& e) {
       send_json(downstream_, 400, error_body(e.what(), "invalid_request_error", e.code));
       return;
@@ -2272,6 +2296,10 @@ class Handler : public proxygen::RequestHandler {
       choose_drafter(job);
       job.req.repetition = resolve_repetition(job.req, ctx_.repetition);
       encode_prompt(job);
+      if (!attach_images(job)) {
+        body_.append(folly::IOBuf::copyBuffer(text));
+        return;
+      }
 #ifdef RAGON_HAS_GRAMMAR
       constrain(job);
 #endif
@@ -2612,7 +2640,10 @@ class Handler : public proxygen::RequestHandler {
       choose_drafter(job);
       job.req.repetition = resolve_repetition(job.req, ctx_.repetition);
       job.prompt = ctx_.tok->encode(job.req.prompt_text);
-      attach_images(job);
+      if (!attach_images(job)) {
+        body_.append(folly::IOBuf::copyBuffer(text));
+        return;
+      }
 #ifdef RAGON_HAS_GRAMMAR
       constrain(job);
     } catch (const grammar::Error& e) {  // as on the chat route: stage 1's code and text
@@ -2750,6 +2781,8 @@ class Handler : public proxygen::RequestHandler {
   std::string authorization_;  // the Authorization header (holds_key)
   folly::IOBufQueue body_{folly::IOBufQueue::cacheChainLength()};
   bool too_large_ = false;
+  std::shared_ptr<ImageRoom::Hold> image_hold_;  // while its pictures wait for room
+  std::optional<std::chrono::steady_clock::time_point> waits_since_;
   std::shared_ptr<Exchange> ex_ = std::make_shared<Exchange>();
 };
 
@@ -3209,6 +3242,11 @@ int main(int argc, char** argv) try {
   if (!ctx.vision) ctx.unsupported_image_backend = ragon::VisionTower::unsupported_backend();
   ctx.image_pad = tok.token_id("<|image_pad|>");
   ctx.images = &image_registry;
+  ragon::serve::ImageRoom image_room(engine.max_context());
+  ctx.image_room = &image_room;
+  if (ctx.vision)
+    std::fprintf(stderr, "images: at most %zu MB of prepared pictures in all requests\n",
+                 engine.max_context() * ragon::serve::kImageTokenBytes >> 20);
   ctx.processor.max_pixels = vision_max_pixels;
   ctx.metrics.max_total_tokens = engine.sessions() * max_context;
   if (engine.kv_paged())  // P4b: the positions the pool can hold, when that is fewer

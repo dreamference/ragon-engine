@@ -103,7 +103,7 @@ The error shape is OpenAI's: `{"error":{"message":…,"type":…,"code":…}}`, 
 | Case | Answer |
 |---|---|
 | Body not JSON, not an object, missing `messages`/`prompt`/`input`, a bad `prompt` | `400`, type `invalid_request_error`. |
-| Prompt longer than the context | **Before any header is sent**: `400`, type `invalid_request_error`, code `context_length_exceeded`, a message in the form the clients' libraries recognise ("maximum context length is …"). This is the one error the agents compact on; Codex retries a `server_error` instead. |
+| Prompt longer than the context | **Before any header is sent**: `400`, type `invalid_request_error`, code `context_length_exceeded`, a message in the form the clients' libraries recognise ("maximum context length is …"). This is the one error the agents compact on; Codex retries a `server_error` instead. Pictures count by the sizes in their headers, so such a prompt is refused before any is decoded. |
 | The same, found while a stream is already open | Chat and completions: an error object as a `data:` event, then a chunk whose `finish_reason` is `error`, then `[DONE]`, so no stream is left unterminated. Responses: `response.failed` with `error.code` `context_length_exceeded`, then the stream ends. |
 | Logits not finite (NaN or inf) during a request | The request **ends with an error** rather than sampling garbage (sampled anyway they gave `!` forever, or a uniform draw streamed as a healthy answer: [VALIDATION §18](./DREAMFERENCE_RAGON_ENGINE_VALIDATION.md)): `500`, type `server_error`, or the streamed forms above; counted in `ragon:nonfinite_logits_total`. |
 | Any other exception in the engine | `500`, type `server_error`, or the streamed forms. |
