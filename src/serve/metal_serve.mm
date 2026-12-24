@@ -320,13 +320,22 @@ class Engine {
   bool bans_stops() const { return !banned_.empty(); }  // RAGON_METAL_IGNORE_EOS
   // --reopen DIR: the drive tier (serve/session_store.hpp), set before the first request.
   void attach_store(std::unique_ptr<ragon::SessionStore> s) { store_ = std::move(s); }
-  // At SIGTERM/SIGINT: every kept conversation not yet on the drive goes there, between the steps of running ones.
+  // At SIGTERM/SIGINT: every kept conversation not yet on the drive goes there, between the steps of running ones, or is
+  // left out with one line.
   void flush_to_drive() {
     take();
     const double t0 = now_s();
     int n = 0;
-    for (size_t s = 0; s < sl_.size(); ++s)
-      for (size_t k = 0; k < sl_[s].snap_pos.size(); ++k) n += to_drive(int(s), int(k));
+    for (size_t s = 0; s < sl_.size(); ++s) {
+      bool any = false;
+      for (size_t k = 0; k < sl_[s].snap_pos.size(); ++k) {
+        any = any || for_drive(sl_[s], k);
+        n += to_drive(int(s), int(k));
+      }
+      if (!any && !sl_[s].fed.empty())
+        std::fprintf(stderr, "reopen: %zu tokens not saved to the drive: no kept state of %d tokens or more\n",
+                     sl_[s].fed.size(), kDriveMin);
+    }
     std::fprintf(stderr, "reopen: %d conversation%s saved at exit in %.1f s\n", n, n == 1 ? "" : "s", now_s() - t0);
     std::fflush(stderr);
   }
@@ -912,23 +921,38 @@ class Engine {
       return v;
     };
   }
-  // Snapshot k of slot s to the drive if the rule says so; 1 if it was written.
+  // The rule's snapshots: a whole prompt read, long enough, still the slot's sequence.
+  static bool for_drive(const Slot& sl, size_t k) {
+    const int p = sl.snap_pos[k];
+    return p >= kDriveMin && sl.snap_full[k] && size_t(p) <= sl.fed.size();
+  }
+  // Snapshot k of slot s to the drive if the rule says so; 1 if it was written. One that cannot be saved is left out
+  // with one line: it costs neither the other conversations nor the request that evicts it.
   int to_drive(int s, int k) {
     Slot& sl = sl_[size_t(s)];
     const int p = sl.snap_pos[size_t(k)];
-    if (p < kDriveMin || !sl.snap_full[size_t(k)] || sl.snap_disk[size_t(k)] || size_t(p) > sl.fed.size()) return 0;
+    if (!for_drive(sl, size_t(k)) || sl.snap_disk[size_t(k)]) return 0;
     if (!store_) {  // memory only: the conversation is gone, and says so
       std::fprintf(stderr, "reopen: %d tokens dropped from memory (no drive tier): a reopen reads them again\n", p);
       return 0;
     }
     sl.snap_disk[size_t(k)] = 1;
-    if (store_->has(sl.fed.data(), size_t(p))) return 0;
-    ragon::StoreIo io;
-    io.kv = kv_pieces(m_.kv_bytes(s, 0, p), size_t(p));
-    for (const Model::Bytes& b : m_.snap_state(s, k, false)) io.state.push_back({b.p, b.n});
-    io.scalars = m_.snap_scalars(s, k);
     ragon::SessionStore::Stats st;
-    const std::string why = store_->save(sl.fed.data(), size_t(p), io, &st);
+    std::string why;
+    try {
+      if (store_->has(sl.fed.data(), size_t(p))) return 0;
+      if (const char* lacks = m_.snap_lacks(s, k)) {
+        why = lacks;
+      } else {
+        ragon::StoreIo io;
+        io.kv = kv_pieces(m_.kv_bytes(s, 0, p), size_t(p));
+        for (const Model::Bytes& b : m_.snap_state(s, k, false)) io.state.push_back({b.p, b.n});
+        io.scalars = m_.snap_scalars(s, k);
+        why = store_->save(sl.fed.data(), size_t(p), io, &st);
+      }
+    } catch (const std::exception& e) {
+      why = e.what();
+    }
     if (!why.empty()) {
       std::fprintf(stderr, "reopen: %d tokens not saved to the drive: %s\n", p, why.c_str());
       return 0;
