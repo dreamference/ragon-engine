@@ -40,6 +40,11 @@ inline constexpr int kBoostWaitS = 30;
 // the largest credit that keeps the projected MemAvailable at kFloorMb when the start fits exactly, the plan is held in full
 // and the lists stay as they are. It leaves nothing over: one more MiB in the lists can then stop the stage (kLowMemoryExit).
 inline constexpr long kParkedMostMb = kStartReserveMb - kFloorMb;
+// What a stage plans for the free pages that the kernel takes into its lists per CPU while the stage loads and works, in
+// MiB: MemAvailable falls by them as if the stage held them. Measured on the second box of a DGX Spark pair with full
+// stores, four starts: 413 to 938 MiB at the lowest MemAvailable, 1,243 at most. Only Linux keeps such lists
+// (StageMemory::lists_mb).
+inline constexpr long kListsGrowMb = 1008;
 inline constexpr const char* kMeminfo = "/proc/meminfo";
 inline constexpr const char* kZoneinfo = "/proc/zoneinfo";
 
@@ -89,6 +94,7 @@ struct StageMemory {
   long cold_mb = 0;  // the part of host_mb that filling the file cache takes (start_memory), read at a start
   long boost_mb = 0;  // the kernel's raise of the low watermarks, which lowers host_mb or adds to cold_mb (start_memory)
   long parked_mb = 0;  // free pages in the kernel's lists per CPU, not in host_mb (start_memory)
+  long lists_mb = 0;  // what a stage plans for the growth of those lists: kListsGrowMb on Linux, none elsewhere
 
   // Why a stage that plans `planned` bytes must not load on this box; empty when it may.
   std::string refusal(size_t planned) const {
@@ -212,6 +218,7 @@ inline StageMemoryPolicy linux_stage_memory(std::string path = kMeminfo, std::st
             m.cold_mb = s.cold_mb;
             m.boost_mb = s.boost_mb;
             m.parked_mb = s.parked_mb;
+            m.lists_mb = kListsGrowMb;
             return m;
           }};
 }

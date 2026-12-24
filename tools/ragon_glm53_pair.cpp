@@ -563,8 +563,9 @@ int main(int argc, char** argv) {
                                      .reuse_bytes = reuse_bytes(a), .split = a.count("--stage-cuts") != 0};
     if (a.count("--max-context")) start.max_context = std::stoi(a.at("--max-context"));
     const int sessions = start.sessions();
-    const size_t planned = start.plan();
     const auto memory = ragon::advisor::stage_memory_policy();
+    start.lists_mb = memory.sample().lists_mb;
+    const size_t planned = start.plan();
     const std::string why = memory.refuse_stage_load(planned);
     if (!why.empty()) {
       std::fprintf(stderr, "ragon-glm53-pair: refused: %s\n", why.c_str());
