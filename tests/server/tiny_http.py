@@ -192,6 +192,13 @@ def test_spec_stats_have_the_fields_the_profiler_reads(drafting):
         assert top1[name] > top0[name], name
 
 
+@pytest.mark.xfail(strict=True, reason="bug #1314: a drafter's entry has no verify_seconds")
+def test_spec_stats_give_each_drafters_verify_time(drafting):
+    """The profiler's verify time per step comes from the drafters' entries, as its draft time does."""
+    complete(drafting, prompt(runs(), LENGTH, 6))
+    assert drafting.request("/spec_stats")[1]["drafters"]["general"].get("verify_seconds", 0) > 0
+
+
 def models(client) -> dict:
     return {row["id"]: row for row in client.request("/v1/models")[1]["data"]}
 
