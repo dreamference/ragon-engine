@@ -167,6 +167,9 @@
 /tests/request_span_tests.cpp @dreamference/engine
 /tests/route_text.py @dreamference/engine
 /tests/telemetry/telemetry-v1.json @dreamference/engine
+/tests/server/tiny_app_server.py @dreamference/engine
+/tests/server/relay.py @dreamference/engine
+/tests/server/test_clean_relay.py @dreamference/engine
 /tests/server/tiny_request_span.py @dreamference/engine
 /tests/server/tiny_drafter_routes.py @dreamference/engine
 /tests/server/tiny_repetition.py @dreamference/engine
