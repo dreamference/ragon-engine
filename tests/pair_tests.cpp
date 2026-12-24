@@ -5,6 +5,7 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
@@ -35,6 +36,9 @@
 #include <dlfcn.h>
 #include <execinfo.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 #endif
 
 #include <openssl/ssl.h>
@@ -275,6 +279,8 @@ template struct Reveal<&StageServer::model_mu_>;
 template struct Reveal<&Link::mu_>;
 template struct Reveal<&Link::events_>;
 template struct Reveal<&Link::pending_deadline_>;
+template struct Reveal<&Link::cv_>;
+template struct Reveal<&Link::owner_count_>;
 
 namespace {
 
@@ -3088,6 +3094,8 @@ void test_session_table() {
           ok &= open_count(r, 0) == 0;
           // Neither conversation got an ERROR of its own, and the next connection serves.
           ok &= serves(r, epoch) && r.inbox[1].empty() && r.inbox[2].empty();
+          const auto s = r.s1->link->stats();
+          ok &= s.releases == 1 && s.connections == 2;
         } else {
           const bool got = r.answer(2, expected == Outcome::Silent ? Ms(80) : Ms(2000), &m);
           if (expected == Outcome::Silent) ok &= !got;
@@ -4395,7 +4403,14 @@ bool released_once(RawStage0& r) {
 // ---------------------------------------------------------------------------------------------------------------
 // A connection that ends while stage 1 holds two conversations that both ran on it.
 
-// `stage`'s waiting candidate must be adopted or give up its place by `end`, in place of five seconds after it came.
+// How long a candidate may keep its place, and until when `stage`'s present one may.
+constexpr Ms kCandidate{5000};
+std::chrono::steady_clock::time_point candidate_due(Link& stage) {
+  std::lock_guard lock(stage.*Private<std::mutex Link::*>::get());
+  return stage.*Private<std::chrono::steady_clock::time_point Link::*>::get();
+}
+
+// Another end for it, in the races that are not about the time: a slow machine must not run into it.
 void candidate_until(Link& stage, std::chrono::steady_clock::time_point end) {
   std::lock_guard lock(stage.*Private<std::mutex Link::*>::get());
   stage.*Private<std::chrono::steady_clock::time_point Link::*>::get() = end;
@@ -4403,7 +4418,8 @@ void candidate_until(Link& stage, std::chrono::steady_clock::time_point end) {
 
 // Stage 1 is inside a model run when its connection is lost, so the release of both sessions waits. Meanwhile a
 // candidate waits for its place and a second one is refused, or its time runs out, or the stage is stopped. Whatever
-// comes, nothing is adopted before both sessions are released, once.
+// comes, nothing is adopted before both sessions are released, once. The time is the one the stage set itself, and the
+// test waits for it: the dialer gives nothing up for an hour (FaultsOnly), so only that time can end the candidate.
 void test_pending_sessions() {
   const FaultsOnly quiet(Ms(100));
   enum class Race { Second, Expiry, Stop };
@@ -4435,15 +4451,20 @@ void test_pending_sessions() {
              r.s1->model.open_count() == 2;
     };
     const auto dial = config(0, false, r.k0, r.k1, stage.port());
+    const auto dialled = std::chrono::steady_clock::now();
     Link first(dial);
+    std::chrono::steady_clock::time_point due, seen;
     uint32_t candidate = 0;
     const bool pending = observed([&] {
       candidate = first.epoch();
       if (!candidate || stage.stats().pending != candidate) return false;
-      candidate_until(stage, std::chrono::steady_clock::now() + std::chrono::hours(1));
+      due = candidate_due(stage);
+      seen = std::chrono::steady_clock::now();
+      if (race != Race::Expiry) candidate_until(stage, seen + std::chrono::hours(1));
       return stage.stats().pending == candidate;
     }, Ms(20000));
     expect(pending && waits(), name + "the candidate waits, both sessions are still there");
+    expect(due >= dialled + kCandidate && due <= seen + kCandidate, name + "its time ends 5 s after it came");
     if (race == Race::Stop) {
       auto stopped = std::async(std::launch::async, [&] { r.s1->server->stop(); });
       expect(observed([&] { return first.epoch() != candidate; }) &&
@@ -4464,8 +4485,8 @@ void test_pending_sessions() {
              name + "it is refused, the first keeps its place");
       second.stop();
     } else {
-      candidate_until(stage, std::chrono::steady_clock::now());
-      expect(observed([&] { return stage.stats().pending != candidate && first.epoch() != candidate; }) && waits(),
+      expect(observed([&] { return stage.stats().pending != candidate && first.epoch() != candidate; }, Ms(20000)) &&
+                 std::chrono::steady_clock::now() >= due && waits(),
              name + "the candidate is closed, both sessions stay until the run ends");
     }
     release.set_value();
@@ -4486,9 +4507,33 @@ void test_pending_sessions() {
   }
 }
 
-// This end is on another connection than at `before`, and it released each one it lost once.
+// Since `before` this end lost one connection, released it once and is on the one after it.
 bool acknowledged_once(const LinkStats& before, const LinkStats& now) {
-  return now.epoch && now.epoch != before.epoch && now.releases > before.releases && now.connections == now.releases + 1;
+  return now.epoch && now.epoch != before.epoch && now.releases == before.releases + 1 &&
+         now.connections == before.connections + 1;
+}
+
+// The calling thread's number for asleep_on(), not 0.
+int thread_number() {
+#ifdef __linux__
+  return int(syscall(SYS_gettid));
+#else
+  return 1;
+#endif
+}
+
+// Whether that thread is blocked on `cv` now, as the kernel says: in a futex call on an address inside it. Elsewhere
+// than on Linux nothing tells, and the thread's own word that it is about to wait must do.
+bool asleep_on(int thread, const std::condition_variable& cv) {
+#ifdef __linux__
+  std::ifstream in("/proc/self/task/" + std::to_string(thread) + "/syscall");
+  std::string call, address;
+  if (!(in >> call >> address) || call != std::to_string(SYS_futex)) return false;
+  const uintptr_t at = std::stoull(address, nullptr, 16), start = reinterpret_cast<uintptr_t>(&cv);
+  return at >= start && at < start + sizeof(cv);
+#else
+  return thread != 0 && &cv != nullptr;
+#endif
 }
 
 // The connection is lost with two conversations that ran on it, while no request reads the driver's link: an idle
@@ -4517,21 +4562,26 @@ void test_sibling_loss() {
     expect(observed([&] { return held.load(); }), name + "the link's thread is held");
     const auto near = r.l0->stats(), far = r.s1->link->stats();
     r.l0->abort_epoch(a.epoch);
-    std::atomic<bool> waiting{false};
+    std::atomic<int> waiter{0};
     auto up = std::async(std::launch::async, [&] {
-      waiting = true;
+      waiter = thread_number();
       return r.l0->wait_up(Ms(20000)) ? r.l0->epoch() : 0;
     });
-    expect(observed([&] { return waiting.load(); }) && up.wait_for(Ms(50)) == std::future_status::timeout &&
+    const auto& cv = (*r.l0).*Private<std::condition_variable Link::*>::get();
+    expect(observed([&] { return waiter && asleep_on(waiter, cv); }, Ms(10000)) &&
+               up.wait_for(Ms(0)) == std::future_status::timeout &&
                r.l0->stats().releases == near.releases && r.s1->link->stats().releases == far.releases &&
                r.s1->model.open_count() == 2,
-           name + "a thread waits, nothing is released yet");
+           name + "a thread is blocked in wait_up(), nothing is released yet");
     release.set_value();
+    // The new connection wakes it, not the end of its own 20 s.
+    const bool woke = up.wait_for(Ms(10000)) == std::future_status::ready;
     const uint32_t now = up.get();
-    expect(now && now != a.epoch, name + "the waiting thread gets the new connection");
-    expect(observed([&] {
+    expect(woke && now && now != a.epoch, name + "the waiting thread gets the new connection");
+    const auto once = [&] {
       return acknowledged_once(near, r.l0->stats()) && acknowledged_once(far, r.s1->link->stats()) && both_up(r, a.epoch);
-    }), name + "each end acknowledges the loss once");
+    };
+    expect(observed(once) && r.l0->epoch() == now, name + "each end acknowledges the loss once");
     expect(model.open_count() == 0 && r.s1->model.open_count() == 0, name + "both models are empty");
     Header h;
     h.kind = Kind::Rows;
@@ -4546,8 +4596,8 @@ void test_sibling_loss() {
     expect(lost, name + "both old conversations end with peer_lost");
     const auto prompt = prompt_of(9, 87);
     const auto answer = driver.generate(prompt, gen(3));
-    expect(answer.end == Answer::End::kMaxNew && answer.tokens == standin::reference(kModel, prompt, 3),
-           name + "the next request answers (" + answer.why + ")");
+    expect(answer.end == Answer::End::kMaxNew && answer.tokens == standin::reference(kModel, prompt, 3) && once(),
+           name + "the next request answers on that connection (" + answer.why + ")");
   }
   const std::string name = "sibling loss, blocked in send: ";
   const FaultsOnly quiet(Ms(100));
@@ -4589,14 +4639,15 @@ void test_sibling_loss() {
     expect(a.end == Answer::End::kFailed && a.code == Code::kPeerLost,
            name + (request == &sending ? "the blocked" : "the waiting") + " request ends with peer_lost (" + a.why + ")");
   }
-  expect(observed([&] {
+  const auto once = [&] {
     return acknowledged_once(near, r.l0->stats()) && acknowledged_once(far, r.s1->link->stats()) && both_up(r, near.epoch);
-  }) && r.s1->link->stats().releases == far.releases + 1, name + "each end acknowledges the loss once");
+  };
+  expect(observed(once), name + "each end acknowledges the loss once");
   expect(sibling_model.open_count() == 0 && model.open_count() == 0 && r.s1->model.open_count() == 0,
          name + "every model is empty");
   const auto answer = driver.generate(prompt, few);
-  expect(answer.end == Answer::End::kMaxNew && answer.tokens == standin::reference(kModel, prompt, 3),
-         name + "the next request answers (" + answer.why + ")");
+  expect(answer.end == Answer::End::kMaxNew && answer.tokens == standin::reference(kModel, prompt, 3) && once(),
+         name + "the next request answers on that connection (" + answer.why + ")");
 }
 
 // Stage 1 has taken a conversation's rows from the link when the connection is lost, and has not looked at them: they
@@ -4656,8 +4707,36 @@ bool broken_frame(const uint8_t* bytes, Header* h) {
   return !change || h->session < 2 || change(*h);
 }
 
-// Every rule a frame can break ends the connection, so both conversations end with it: the one that broke it and its
-// sibling, which is decoding. No conversation gets an ERROR of its own, and the next connection serves.
+// The DOWN record of the connection that `lose` ends: its code and its reason. A link with owners discards the record
+// in the step that writes it, so `stage` keeps this one as a link without owners does; they stay registered and release
+// as ever. The caller holds that release back: until then no other connection comes and stage 1 takes no event.
+template <class Lose>
+Event down_record(Link& stage, Lose lose) {
+  std::mutex& mu = stage.*Private<std::mutex Link::*>::get();
+  std::list<Event>& events = stage.*Private<std::list<Event> Link::*>::get();
+  size_t& owners = stage.*Private<size_t Link::*>::get();
+  std::unique_lock lock(mu);
+  const size_t before = std::exchange(owners, 0);
+  lock.unlock();
+  lose();
+  Event down;
+  observed([&] {
+    std::lock_guard look(mu);
+    const auto is_down = [](const Event& e) { return e.type == Event::Type::kDown; };
+    const auto it = std::find_if(events.begin(), events.end(), is_down);
+    if (it == events.end()) return false;
+    down = std::move(*it);
+    events.clear();  // what the link itself discards for its owners
+    return true;
+  }, Ms(10000));
+  lock.lock();
+  owners = before;
+  return down;
+}
+
+// Every rule a frame can break ends the connection with protocol_error, so both conversations end with it: the one that
+// broke it and its sibling, which is decoding: stage 1 is inside its row. No conversation gets an ERROR of its own, and
+// the next connection serves.
 void test_stage_violations() {
   const FaultsOnly quiet(Ms(100));
   g_fragment = kModel.row_bytes;  // one row a fragment
@@ -4710,26 +4789,40 @@ void test_stage_violations() {
       {"bytes that are no frame", Say::Close, [](Header&) { return false; }, "bad magic"},
   };
   for (const Case& c : cases) {
-    RawStage0 r(0, {}, {}, broken_frame);
+    std::promise<void> release;
+    std::atomic<bool> hold{false}, held{false};
+    RawStage0 r(0, {}, [&, gate = release.get_future().share()](const StageServer&) {
+      if (hold.exchange(false)) {
+        held = true;
+        gate.wait();
+      }
+    }, broken_frame);
     Sibling s;
     bool ok = s.open(r) && s.step(r);
     const uint32_t other = open_next(r);
     ok &= other && holds(r, 2);
-    g_break = c.change;
-    if (c.say == Say::Open) {
-      ok &= open_next(r, std::vector<uint8_t>(1000, ' ')) != 0;
-    } else {
-      const uint32_t rows = c.say == Say::Rows ? 2 : c.say == Say::Row ? 1 : 0;
-      ok &= r.send(rows ? Kind::Rows : Kind::Close, other, 0, 0, std::vector<uint8_t>(rows * kModel.row_bytes), rows) ==
-            Code::kNone;
-    }
-    const bool ended = observed([&] { return r.s1->link->stats().releases == 1 && r.l0->epoch() != s.epoch; });
+    hold = true;
+    ok &= r.send(Kind::Rows, s.id, s.at, flag::kFinal, std::vector<uint8_t>(kModel.row_bytes), 1) == Code::kNone &&
+          observed([&] { return held.load(); });
+    const Event down = down_record(*r.s1->link, [&] {
+      g_break = c.change;
+      if (c.say == Say::Open) {
+        ok &= open_next(r, std::vector<uint8_t>(1000, ' ')) != 0;
+      } else {
+        const uint32_t rows = c.say == Say::Rows ? 2 : c.say == Say::Row ? 1 : 0;
+        std::vector<uint8_t> bytes(rows * kModel.row_bytes);
+        ok &= r.send(rows ? Kind::Rows : Kind::Close, other, 0, 0, std::move(bytes), rows) == Code::kNone;
+      }
+    });
     g_break = nullptr;
-    const std::string why = r.s1->link->stats().last_failure;
-    ok &= ended && why.find(c.why) != std::string::npos && holds(r, 0) && serves(r, s.epoch) && released_once(r);
+    ok &= down.type == Event::Type::kDown && down.epoch == s.epoch && down.code == Code::kProtocol &&
+          down.why.find(c.why) != std::string::npos && r.s1->model.open_count() == 2;
+    release.set_value();
+    ok &= observed([&] { return r.s1->link->stats().releases == 1 && r.l0->epoch() != s.epoch; }) && holds(r, 0) &&
+          serves(r, s.epoch) && released_once(r) && r.s1->link->stats().releases == 1;
     for (const auto& [id, answers] : r.inbox) ok &= answers.empty();
     expect(ok, std::string("stage violations, ") + c.what + ": both conversations end with the connection, the next one " +
-                   "serves (" + why + ")");
+                   "serves (" + code_name(down.code) + ", " + down.why + ")");
   }
   g_fragment = 0;
   g_window = 0;
