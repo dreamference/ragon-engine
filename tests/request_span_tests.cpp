@@ -458,8 +458,7 @@ class ResponsesRoute {
   proxygen::ResponseHandler* downstream_;
   folly::IOBufQueue body_{folly::IOBufQueue::cacheChainLength()};
   bool too_large_ = false;
-  uint64_t share_scope_ = 0;
-  std::string thread_key_;
+  RequestIdentity identity_;
 };
 }  // namespace ragon::serve
 
