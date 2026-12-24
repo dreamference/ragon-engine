@@ -1,4 +1,6 @@
 /tests/server/tiny_chat.py       @dreamference/engine
+/bench/glm53/draft_head_k.py @dreamference/quality
+/bench/glm53/draft_head_k_test.py @dreamference/quality
 /tests/server/tiny_chat_fields.py @dreamference/engine
 /tests/server/tiny_checkpoint.py @dreamference/engine
 /tests/server/tiny_server.py @dreamference/engine
@@ -176,5 +178,3 @@
 /tests/ctest_classes_backends.py @dreamference/engine
 /tests/server/tiny_drafter_routes.py @dreamference/engine
 /tests/server/tiny_repetition.py @dreamference/engine
-/bench/glm53/draft_head_k.py @dreamference/quality
-/bench/glm53/draft_head_k_test.py @dreamference/quality
