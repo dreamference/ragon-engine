@@ -2279,6 +2279,121 @@ void test_reuse_bound() {
          "reuse bound: a after the others resumes from " + std::to_string(again.reused) + " (evicted) and is right");
 }
 
+// A stage of the real model's sizes without its memory: what the store's budget holds is counted, no byte is copied.
+class SizedStage final : public StageModel {
+ public:
+  SizedStage(size_t state, size_t kv) : state_(state), kv_(kv) {}
+  uint32_t row_bytes() const override { return 4; }
+  uint32_t max_rows() const override { return 512; }
+  bool has_embed() const override { return true; }
+  bool has_head() const override { return true; }
+  void open(uint32_t) override {}
+  void close(uint32_t) override {}
+  bool knows(uint32_t) const override { return true; }
+  uint64_t position(uint32_t) const override { return 0; }
+  uint64_t max_context() const override { return 65536; }
+  void run_tokens(uint32_t, const uint32_t*, uint32_t) override {}
+  void run_rows(uint32_t, const uint8_t*, uint32_t) override {}
+  void read_rows(uint8_t*) override {}
+  std::vector<Pick> picks(uint32_t) override { return {}; }
+  uint32_t vocab() const override { return 154880; }
+  void rewind(uint32_t, uint64_t) override {}
+  void draft(uint32_t, uint32_t, const uint32_t*, uint32_t, uint32_t*) override {}
+  size_t reuse_kv_bytes() const override { return kv_; }
+  size_t reuse_state_bytes() const override { return state_; }
+  uint32_t reuse_align() const override { return 4; }
+  void* reuse_region(size_t) override { return &region_; }  // offsets from it are kept, nothing is read or written
+
+ private:
+  size_t state_, kv_;
+  uint8_t region_ = 0;
+};
+
+// The pair's stores at the engine's own spacing of states, with the real model's sizes (cut 24, three drafts): 7,680
+// bytes a position on both boxes, 80,818,176 bytes a state on box 0 and 71,870,464 on box 1.
+void test_reuse_pair_stores() {
+  constexpr size_t kKv = 7680, kState[2] = {80818176, 71870464}, kStoreMb[2] = {1040, 704};
+  constexpr uint32_t kStep = 8192;
+  const auto read = [](PrefixReuse& r, const std::vector<uint32_t>& p) {  // a prefill in chunks of 512
+    r.begin();
+    for (uint64_t at = 512; at < p.size(); at += 512) r.after_run(0, p, at);
+    r.after_run(0, p, p.size());
+  };
+  const auto top = [](const PrefixReuse& r, const std::vector<uint32_t>& p) {
+    const auto have = r.have(p);
+    return have.empty() ? 0u : have[0];
+  };
+  for (const int box : {0, 1}) {
+    const std::string who = "reuse stores, box " + std::to_string(box) + ": ";
+    SizedStage st(kState[box], kKv);
+    PrefixReuse r(st, kStoreMb[box] << 20);
+    for (const uint32_t seed : {1u, 2u, 3u}) {
+      const auto p = prompt_of(41236, seed);
+      read(r, p);
+      const auto have = r.have(p);
+      expect(have.size() == 5 && have.front() == 40960 && have.back() == kStep,
+             who + "all of a conversation of 41,236 tokens is held, whatever was read before it: " +
+                 std::to_string(have.size()) + " points up to " + std::to_string(top(r, p)));
+    }
+    expect(r.region_in_use() <= r.budget(), who + "within its budget");
+    // The longest prompt that a step does not cover, and the first that it does: the last token always runs.
+    for (const uint32_t step : {kStep, 2 * kStep, 40960u}) {
+      const auto over = prompt_of(step + 1, 100 + step);
+      read(r, over);
+      const std::vector<uint32_t> at(over.begin(), over.end() - 1), under(over.begin(), over.end() - 2);
+      expect(top(r, over) == step && top(r, at) == step - kStep && top(r, under) == step - kStep,
+             who + "a prompt of " + std::to_string(step + 1) + " tokens resumes at " + std::to_string(top(r, over)) +
+                 ", of one less at " + std::to_string(top(r, at)) + ", of two less at " + std::to_string(top(r, under)));
+    }
+    // Two conversations do not fit: the older one keeps at most a part.
+    const auto a = prompt_of(41236, 4), b = prompt_of(41236, 5);
+    read(r, a), read(r, b);
+    expect(top(r, b) == 40960 && top(r, a) < 40960,
+           who + "a second long conversation takes the first one's room (" + std::to_string(top(r, a)) + ")");
+    // Two that begin alike, as every chat does: the first one's opening run stays under the second, a step of positions
+    // more (60 MiB). Box 1 has 16 MiB less than that needs in a store of 688 MiB.
+    const auto alike = [](uint32_t seed) {
+      auto p = prompt_of(41236, seed);
+      std::fill_n(p.begin(), 8, 50u);
+      return p;
+    };
+    PrefixReuse two(st, kStoreMb[box] << 20);
+    read(two, alike(7)), read(two, alike(8));
+    expect(top(two, alike(8)) == 40960, who + "the second of two conversations that begin alike is held up to " +
+                                             std::to_string(top(two, alike(8))));
+    if (box == 1) {
+      PrefixReuse less(st, size_t(688) << 20);
+      read(less, alike(7)), read(less, alike(8));
+      expect(top(less, alike(8)) < 40960, who + "688 MiB hold it only up to " + std::to_string(top(less, alike(8))));
+    }
+  }
+  // A store too small for the conversation keeps its beginning and refuses its last state.
+  SizedStage st(kState[1], kKv);
+  PrefixReuse small(st, size_t(642) << 20);
+  const auto p = prompt_of(41236, 6);
+  read(small, p);
+  expect(top(small, p) == 32768, "reuse stores: 642 MiB on box 1 hold it up to " + std::to_string(top(small, p)));
+}
+
+// A repeated prompt at the engine's own spacing: it resumes at the last step below its length and answers as uncached.
+void test_reuse_engine_step() {
+  constexpr uint32_t kStep = 8192;
+  for (const uint32_t n : {kStep - 1, kStep, kStep + 1, kStep + 700, 2 * kStep, 2 * kStep + 1}) {
+    Standin st(0, 1, 512);
+    PrefixReuse r(st, size_t(4) << 20);
+    Driver d(st, nullptr, &r);
+    const auto p = prompt_of(n, n);
+    const Answer first = d.generate(p, gen(4));
+    const uint64_t before = st.rows_run();
+    const Answer again = d.generate(p, gen(4));
+    const uint32_t want = (n - 1) / kStep * kStep;
+    expect(first.reused == 0 && again.reused == want && st.rows_run() - before == n - want + 3 &&
+               again.tokens == standin::reference(kModel, p, 4) && same_digests(first, again),
+           "reuse step: a prompt of " + std::to_string(n) + " tokens again resumes at " + std::to_string(again.reused) +
+               " (want " + std::to_string(want) + "), the answer as uncached");
+  }
+}
+
 // A restart of either box empties its store: the next prompt resumes from 0 (the points both hold), right; the one
 // after it is cached again on both.
 void test_reuse_restart() {
@@ -5392,6 +5507,7 @@ int main(int argc, char** argv) {
                {"cap", test_session_cap}, {"release", test_release},
                {"forced", test_forced},         {"forced-jobs", test_forced_jobs},
                {"reuse", test_reuse_hit_miss_partial}, {"reuse-bound", test_reuse_bound},
+               {"reuse-pair-stores", test_reuse_pair_stores}, {"reuse-engine-step", test_reuse_engine_step},
                {"reuse-restart", test_reuse_restart}, {"reuse-stage1-off", test_reuse_stage1_off},
                {"reuse-fragmented", test_reuse_fragmented_open}, {"reuse-kv-oracle", test_reuse_kv_oracle},
                {"reuse-open-checks", test_reuse_open_checks}, {"reuse-interleaved", test_reuse_interleaved},

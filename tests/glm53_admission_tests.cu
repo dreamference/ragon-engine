@@ -366,7 +366,7 @@ void write_real_headers(const std::string& config_dir, const std::string& dir, i
 
 // A box of the pair starts with its plan, its reuse store and the reserve available, and not with 1 MiB less. The plan is
 // the tool's own (StageStart, which the tool fills from its options and starts from) on the pinned model's tensors: 0-23
-// and 24-44, chunks of 512, plain or three drafts a step; the table of docs/glm53-advisor-seq.md section 6. The bytes stand
+// and 24-44, chunks of 512, plain or three drafts a step, 1,008 MiB for the lists per CPU; the table of docs/glm53-advisor-seq.md section 6. The bytes stand
 // beside them because a start counts whole MiB, and a term smaller than the last one's rest does not move it.
 void starts(const std::string& config_dir) {
   const OwnDir zero, one;
@@ -382,26 +382,26 @@ void starts(const std::string& config_dir) {
     long starts_mb;
     size_t plan;
     bool split = false;  // one conversation on every box
-  } rows[] = {{"box 0, bf16, no drafts", 0, kBf16, 65536, 0, 0, 103007, 97272950988},
-              {"box 0, bf16, drafts", 0, kBf16, 65536, 3, 0, 103241, 97517760828},
-              {"box 0, bf16, drafts and a store", 0, kBf16, 65536, 3, 2048, 105309, 99686215996},
-              {"box 1, bf16, no drafts", 1, kBf16, 65536, 0, 0, 103147, 97419536510},
-              {"box 1, bf16, drafts", 1, kBf16, 65536, 3, 0, 109779, 104374066444},
-              {"box 1, bf16, drafts and a store", 1, kBf16, 65536, 3, 1712, 110131, 104742527174},
-              {"box 0, w8, no drafts", 0, kW8, 65536, 0, 0, 99902, 94016483796},
-              {"box 0, w8, drafts", 0, kW8, 65536, 3, 0, 100135, 94261293636},
-              {"box 0, w8, drafts and a store", 0, kW8, 65536, 3, 2048, 102203, 96429748804},
-              {"box 1, w8, no drafts", 1, kW8, 65536, 0, 0, 100428, 94568848142},
-              {"box 1, w8, drafts", 1, kW8, 65536, 3, 0, 106915, 101370941660},
-              {"box 1, w8, drafts and a store", 1, kW8, 65536, 3, 1712, 107267, 101739402390},
+  } rows[] = {{"box 0, bf16, no drafts", 0, kBf16, 65536, 0, 0, 104025, 98340237516},
+              {"box 0, bf16, drafts", 0, kBf16, 65536, 3, 0, 104259, 98585047356},
+              {"box 0, bf16, drafts and a store", 0, kBf16, 65536, 3, 1040, 105309, 99686215996},
+              {"box 1, bf16, no drafts", 1, kBf16, 65536, 0, 0, 104165, 98486823038},
+              {"box 1, bf16, drafts", 1, kBf16, 65536, 3, 0, 110797, 105441352972},
+              {"box 1, bf16, drafts and a store", 1, kBf16, 65536, 3, 704, 110131, 104742527174},
+              {"box 0, w8, no drafts", 0, kW8, 65536, 0, 0, 100919, 95083770324},
+              {"box 0, w8, drafts", 0, kW8, 65536, 3, 0, 101153, 95328580164},
+              {"box 0, w8, drafts and a store", 0, kW8, 65536, 3, 1040, 102203, 96429748804},
+              {"box 1, w8, no drafts", 1, kW8, 65536, 0, 0, 101446, 95636134670},
+              {"box 1, w8, drafts", 1, kW8, 65536, 3, 0, 107933, 102438228188},
+              {"box 1, w8, drafts and a store", 1, kW8, 65536, 3, 704, 107267, 101739402390},
               // A store without drafts keeps the four conversations, and a split holds one.
-              {"box 1, bf16, a store", 1, kBf16, 65536, 0, 1712, 104876, 99232229502},
-              {"box 1, w8, a store", 1, kW8, 65536, 0, 1712, 102157, 96381541134},
-              {"box 1, bf16, one conversation", 1, kBf16, 65536, 0, 0, 101910, 96121922602, true},
-              {"box 1, w8, one conversation", 1, kW8, 65536, 0, 0, 99191, 93271234234, true},
-              {"box 1, bf16, one conversation and a store", 1, kBf16, 65536, 0, 1712, 103638, 97934615594, true},
+              {"box 1, bf16, a store", 1, kBf16, 65536, 0, 704, 104876, 99232229502},
+              {"box 1, w8, a store", 1, kW8, 65536, 0, 704, 102157, 96381541134},
+              {"box 1, bf16, one conversation", 1, kBf16, 65536, 0, 0, 102927, 97189209130, true},
+              {"box 1, w8, one conversation", 1, kW8, 65536, 0, 0, 100209, 94338520762, true},
+              {"box 1, bf16, one conversation and a store", 1, kBf16, 65536, 0, 704, 103638, 97934615594, true},
               // Drafts alone: four conversations and no replay rows, which are 128 KiB more. Here that is 1 MiB of start.
-              {"box 1, bf16, drafts, 65,576 tokens", 1, kBf16, 65576, 3, 0, 109780, 104375141804}};
+              {"box 1, bf16, drafts, 65,576 tokens", 1, kBf16, 65576, 3, 0, 110798, 105442428332}};
   for (const auto& r : rows) {
     advisor::StageStart s;
     s.dir = r.stage ? one.path : zero.path;
