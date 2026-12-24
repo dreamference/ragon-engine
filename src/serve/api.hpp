@@ -387,6 +387,16 @@ class ResponseItems {
 // bit set, so no value maps to 0, the scope of requests without the header ("" -> 0). Equal values share.
 uint64_t share_scope_of(const std::string& value);
 
+// Who a request comes from, by its headers: the same for every server.
+struct RequestIdentity {
+  uint64_t share_scope = 0;  // X-Ragon-Share-Scope (share_scope_of)
+  std::string thread_key;    // thread-id (thread_session_key): Codex names its thread there; the gate drops prompt_cache_key
+};
+// `header(name)`: the value of the header the request carries exactly once, else "": one sent twice names nobody.
+RequestIdentity identity_of(const std::function<std::string(const char* name)>& header);
+// Gives it to a parsed request. The session key of the body goes before the thread's.
+void identify(Request& r, const RequestIdentity& from);
+
 // JSON for the wire. Bytes that are not valid UTF-8 (a model can emit part of a character) become
 // U+FFFD instead of making the dump throw: a dump error must never end a stream.
 inline std::string dump_json(const json& j) { return j.dump(-1, ' ', false, json::error_handler_t::replace); }

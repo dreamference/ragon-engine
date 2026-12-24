@@ -1982,10 +1982,11 @@ class Handler : public proxygen::RequestHandler {
   void onRequest(std::unique_ptr<HTTPMessage> headers) noexcept override {
     method_ = headers->getMethodString();
     path_ = headers->getPath();
-    share_scope_ = share_scope_of(headers->getHeaders().getSingleOrEmpty("X-Ragon-Share-Scope"));
-    // TRUE_FORK: a Codex client names its thread in this header (the gate drops prompt_cache_key from the body).
-    thread_key_ = fork_admission_on() ? thread_session_key(headers->getHeaders().getSingleOrEmpty("thread-id"))
-                                      : std::string();
+    const auto& h = headers->getHeaders();
+    identity_ = identity_of([&](const char* name) {
+      return h.getNumberOfValues(name) == 1 ? std::string(h.getSingleOrEmpty(name)) : std::string();
+    });
+    if (!fork_admission_on()) identity_.thread_key.clear();
     authorization_ = headers->getHeaders().getSingleOrEmpty("Authorization");
     if (ctx_.spans && generation_route()) make_traced(ex_, headers->getHeaders());
     ex_->downstream = downstream_;
@@ -2248,8 +2249,7 @@ class Handler : public proxygen::RequestHandler {
       if (auto buf = body_.move()) text = buf->moveToFbString().toStdString();
       json body = json::parse(text);
       job.req = parse_request(body, chat, ctx_.vision, ctx_.unsupported_image_backend);
-      job.req.share_scope = share_scope_;
-      if (job.req.session_key.empty()) job.req.session_key = thread_key_;
+      identify(job.req, identity_);
       job.lora = resolve_adapter(job.req);
       choose_drafter(job);
       job.req.repetition = resolve_repetition(job.req, ctx_.repetition);
@@ -2588,8 +2588,7 @@ class Handler : public proxygen::RequestHandler {
       std::string text;
       if (auto buf = body_.move()) text = buf->moveToFbString().toStdString();
       job.req = parse_responses_request(json::parse(text), ctx_.vision, false, ctx_.unsupported_image_backend);
-      job.req.share_scope = share_scope_;
-      if (job.req.session_key.empty()) job.req.session_key = thread_key_;
+      identify(job.req, identity_);
       job.lora = resolve_adapter(job.req);
       choose_drafter(job);
       job.req.repetition = resolve_repetition(job.req, ctx_.repetition);
@@ -2727,8 +2726,7 @@ class Handler : public proxygen::RequestHandler {
     q.drafter_how = c.how;
   }
 
-  uint64_t share_scope_ = 0;  // X-Ragon-Share-Scope (P4c, share_scope_of)
-  std::string thread_key_;    // the thread-id header (TRUE_FORK): the session key when the body names none
+  RequestIdentity identity_;  // the request's, without its thread when fork admission is off (TRUE_FORK)
   std::string authorization_;  // the Authorization header (holds_key)
   folly::IOBufQueue body_{folly::IOBufQueue::cacheChainLength()};
   bool too_large_ = false;
