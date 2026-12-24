@@ -153,3 +153,16 @@ def test_streamed_image_request(vision):
                                                   {"type": "text", "text": "One word: what colour?"}]}],
         "stream": True, "temperature": 0, "max_tokens": 8, "chat_template_kwargs": NO_THINK})
     assert status == 200 and events[-1]["data"] == "[DONE]"
+
+
+def test_pictures_that_cannot_fit_are_refused_from_their_headers(vision):
+    """64 pictures of 4096 x 4096 are 1,048,576 tokens. Nothing follows these headers, so a server that decoded one would
+    say invalid_image."""
+    status, models = vision.request("/v1/models")
+    assert status == 200 and models["data"][0]["max_model_len"] <= 64 * 16384, models
+    url = claiming(4096, 4096)
+    status, out = chat(vision, [{"type": "image_url", "image_url": {"url": url}}] * 64)
+    assert status == 400 and out["error"]["code"] == "context_length_exceeded", out
+    status, out = vision.request("/v1/responses", {"input": [
+        {"type": "message", "role": "user", "content": [{"type": "input_image", "image_url": url}] * 64}]})
+    assert status >= 400 and out["error"]["code"] == "context_length_exceeded", out
