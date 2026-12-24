@@ -17,7 +17,7 @@ struct PackedPressure {
     sample(m, shared);
   }
   static void require_readings(const StageMemory& m) {
-    // gpu::own_memory reports a total of 0 when the adapter's usage is unreadable.
+    // Glm53StageModel::dedicated_memory gives -1 for both when the adapter's size or usage is unreadable.
     if (!m.dedicated || m.dedicated_mb < 0 || m.dedicated_total_mb <= 0 || m.dedicated_mb > m.dedicated_total_mb ||
         m.process_commit_mb < 0)
       throw std::runtime_error("missing or invalid dedicated adapter or process commit reading");
