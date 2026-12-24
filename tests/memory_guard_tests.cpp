@@ -13,6 +13,7 @@
 #include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -106,6 +107,73 @@ void test_cold_cache() {
 #ifdef __linux__
   expect(linux_stage_memory().sample().cold_mb >= 0, "this box's own file cache and watermarks are readable");
 #endif
+}
+
+// A box's two free lists per CPU as /proc/zoneinfo prints them, in pages: what each holds, the limit of the moment and the
+// least and the most the kernel lets that limit become. `fixed` is a kernel that prints one limit.
+struct Parked { long count, high, least; };
+void add_parked(const std::string& path, const std::vector<Parked>& cpus, bool fixed = false) {
+  std::ofstream f(path, std::ios::app);
+  f << "  pagesets\n";
+  for (size_t i = 0; i < cpus.size(); ++i) {
+    f << "    cpu: " << i << "\n              count:    " << cpus[i].count << "\n              high:     " << cpus[i].high
+      << "\n              batch:    63\n";
+    if (!fixed) f << "              high_min: " << cpus[i].least << "\n              high_max: 198274\n";
+    f << "  vm stats threshold: 125\n";
+  }
+  f << "  node_unreclaimable:  0\n  start_pfn:           1048576\n";
+}
+
+// Free pages the kernel keeps in lists per CPU are in no counter: neither MemFree nor MemAvailable has them. A box whose
+// lists are short at the start loses the rest while it runs, up to the lists' limits, 3,497 MiB on a DGX Spark.
+void test_parked() {
+  const std::string mem = temp_path("parked"), zones = temp_path("parked-zones");
+  const long per_mb = (1L << 20) / ragon::page_bytes();
+  // `held` and `least` MiB over 20 CPUs, the limit of the moment 100 pages higher than its least.
+  const auto lists = [&](long held, long least) {
+    std::vector<Parked> cpus(20, {held * per_mb / 20, least * per_mb / 20 + 100, least * per_mb / 20});
+    cpus[0].count += held * per_mb % 20, cpus[0].least += least * per_mb % 20;
+    return cpus;
+  };
+  const auto refusal = [&](long avail, long file, const std::vector<Parked>& cpus, long plan_mb, bool fixed = false) {
+    write_meminfo(mem, avail, file);
+    write_zoneinfo(zones, 3515);
+    add_parked(zones, cpus, fixed);
+    return linux_stage_memory(mem, zones).sample().refusal(size_t(plan_mb) << 20);
+  };
+  // Box 1 of the pair, 2026-12-24: 3 drafts, 1,712 MiB of store, two conversations, a plan of 99,891 MiB. It started with
+  // 110,295 MiB available and 788 in the lists, fell by 100,508 and stayed at 9,787, less than the reserve.
+  const long plan = 99891, avail = 110295, file = 9942, held = 788, limit = 3497, fell = 100508;
+  const std::string why = refusal(avail, file, lists(held, limit), plan);
+  expect(why.find("short by 2545 MiB") != std::string::npos && why.find("2709 MiB") != std::string::npos,
+         "the pair's box 1 as it started: refused, and the refusal names what the lists take: " + why);
+  long least = avail;
+  while (least < avail + 4096 && !refusal(least, file, lists(held, limit), plan).empty()) ++least;
+  expect(least == plan + kStartReserveMb + limit - held && least - fell >= kStartReserveMb,
+         "the least it starts with, " + std::to_string(least) + " MiB, leaves the reserve after the fall that was measured: " +
+             std::to_string(least - fell));
+  // Pages that move between the lists and the free ones change no decision.
+  expect(refusal(110131, file, lists(limit, limit), plan).empty() && !refusal(110130, file, lists(limit, limit), plan).empty(),
+         "full lists take nothing more: the plan and the reserve are enough");
+  expect(refusal(110131 + limit, file, lists(0, limit), plan).empty() &&
+             !refusal(110130 + limit, file, lists(0, limit), plan).empty(),
+         "emptied lists: the whole limit more");
+  // One CPU's list above its limit leaves the others room to fill theirs.
+  std::vector<Parked> uneven = lists(limit, limit);
+  uneven[0].count += 500 * per_mb, uneven[1].count = 0;
+  expect(refusal(110131 + 175, file, uneven, plan).empty() && !refusal(110131 + 174, file, uneven, plan).empty(),
+         "a list above its limit does not make up for an empty one");
+  expect(refusal(110131 + 183, file, lists(3322, 3497), plan, true).empty() &&
+             !refusal(110131 + 182, file, lists(3322, 3497), plan, true).empty(),
+         "a kernel that prints one limit: that one counts");
+  // With an empty file cache both count.
+  expect(refusal(110131 + 3515 + 2709, 0, lists(held, limit), plan).empty() &&
+             !refusal(110131 + 3515 + 2708, 0, lists(held, limit), plan).empty(),
+         "an empty file cache and short lists: both are taken off");
+  // The watchdog's reading is MemAvailable itself.
+  expect(linux_stage_memory(mem, zones).available_mb() == 110131 + 3515 + 2708, "the watchdog does not count the lists");
+  std::filesystem::remove(mem);
+  std::filesystem::remove(zones);
 }
 
 // The kernel raises a zone's low watermark when memory is fragmented and takes the boost off MemAvailable as it does the
@@ -276,6 +344,28 @@ void test_boost_between_reads() {
   expect(why.find("short by 3072 MiB") != std::string::npos, "a boost comes between the reads: refused by it: " + why);
   opens_of(zones, raised, plain, [&] { why = linux_stage_memory(mem, zones).sample().refusal(plan); });
   expect(why.find("short by 3072 MiB") != std::string::npos, "a boost goes between the reads: this sample still counts it");
+  std::filesystem::remove(mem);
+  std::filesystem::remove(text);
+}
+
+// Pages leave the lists for the free ones while a start reads the two files: MemAvailable has them already and the first
+// reading of the zones still does in the lists. The reading with the shorter lists counts.
+void test_parked_between_reads() {
+  const std::string mem = temp_path("lists"), zones = temp_path("lists-zones"), text = temp_path("lists-text");
+  const long per_mb = (1L << 20) / ragon::page_bytes();
+  const auto with = [&](long held_mb) {
+    write_zoneinfo(text, 3515);
+    add_parked(text, {{held_mb * per_mb, 2000 * per_mb, 2000 * per_mb}});
+    return text_of(text);
+  };
+  const std::string full = with(2000), emptied = with(500);
+  const size_t plan = size_t(95069) << 20;
+  write_meminfo(mem, 95069 + 10240 + 1499);
+  std::string why;
+  for (const auto& [first, second] : {std::pair(full, emptied), std::pair(emptied, full)}) {
+    opens_of(zones, first, second, [&] { why = linux_stage_memory(mem, zones).sample().refusal(plan); });
+    expect(why.find("short by 1 MiB") != std::string::npos, "the lists change between the reads: the shorter ones count: " + why);
+  }
   std::filesystem::remove(mem);
   std::filesystem::remove(text);
 }
@@ -587,11 +677,13 @@ void test_watchdog_exits() {
 int main() {
   test_refuse_load();
   test_cold_cache();
+  test_parked();
   test_boost();
   test_boost_wait();
   test_boost_counts_twice();
   test_one_sample();
   test_boost_between_reads();
+  test_parked_between_reads();
   test_darwin_switch();
   test_darwin_load();
   test_mac_counters();
