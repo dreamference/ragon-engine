@@ -193,8 +193,8 @@ class HalfProbe {
     // counted against them, and judged by the indexer's own scores.
     const bool selected = forced ? checks.choices.passes(tokens_) : checks.choices.selects();
     const bool ok = checks.router.passes() && !checks.picks_against_reference && selected && same && alike;
-    const bool near = checks.routed ? row_passes("routed", l, checks.routed_input, forced)
-                                    : row_passes("q", l, checks.projection, forced);
+    const bool within = checks.routed ? row_passes("routed", l, checks.routed_input, forced)
+                                      : row_passes("q", l, checks.projection, forced);
     journal_.note("layer=", l, forced ? " forced" : " free", " router_scores_wrong=", checks.router.wrong_scores,
                   " router_picks_wrong=", checks.router.wrong_picks, " picks_differ=", checks.picks_differ,
                   " groups_differ=", checks.choices.differ, " groups_with_clear_margin=", checks.choices.clear,
@@ -204,8 +204,8 @@ class HalfProbe {
                   " router_input_l2=", checks.routed_input.worst.relative,
                   " router_least_margin=", checks.router.least_margin,
                   " projection_l2=", checks.projection.worst.relative, " decode_steps=", steps,
-                  " decode_equals_prefill=", same, " decode_chooses_alike=", alike, ok && near ? "" : " FAIL");
-    return ok && near;
+                  " decode_equals_prefill=", same, " decode_chooses_alike=", alike, ok && within ? "" : " FAIL");
+    return ok && within;
   }
 
   Rows compare(const std::string& name, const std::vector<Bf>& got, const std::vector<Bf>& want) const {
