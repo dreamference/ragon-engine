@@ -3,6 +3,7 @@
 import json
 import re
 import subprocess
+import time
 
 import pytest
 
@@ -89,6 +90,19 @@ def test_completion_refuses_an_id_outside_the_vocabulary(plain):
     assert status == 400 and str(VOCAB) in answer["error"]["message"], answer
 
 
+def read_events(stream, seconds=30, size=1 << 20) -> list:
+    """Each server-sent event of the stream up to its end, as a list of (field, value); a comment's field is empty.
+    A stream that goes on for longer than `seconds`, or past `size` bytes, fails."""
+    raw, deadline = b"", time.monotonic() + seconds
+    while data := stream.read1(65536):
+        raw += data
+        assert len(raw) < size and time.monotonic() < deadline, f"the stream does not end: {raw[-200:]}"
+    *events, rest = raw.decode().split("\n\n")
+    assert events and rest == "", f"the last event has no blank line after it: {rest!r}"
+    fields = [[line.partition(":") for line in event.split("\n")] for event in events]
+    return [[(field, value.removeprefix(" ")) for field, _, value in event] for event in fields]
+
+
 def test_a_slow_prefill_sends_keep_alives_and_then_the_answer(tmp_path):
     """The shortest interval is a second, so the prompt is long and is read 32 tokens at a time."""
     write_target(tmp_path, 65536)
@@ -99,19 +113,20 @@ def test_a_slow_prefill_sends_keep_alives_and_then_the_answer(tmp_path):
         body = {"prompt": prompt(records, 65000, 1), "max_tokens": TOKENS, "temperature": 0, "stream": True,
                 "repetition_detection": False}
         with client.open_stream("/v1/completions", body) as stream:
-            first = stream.readline()
-            state = client.request("/metrics")[1]
-            lines = [line.decode().strip() for line in [first, *stream]]
-    lines = [line for line in lines if line]
-    # It was read, not queued, when the first comment came.
-    assert re.search(r"^sglang:num_running_reqs\S* 1\.0", state, re.M)
-    assert re.search(r"^sglang:time_to_first_token_seconds_count\S* 0\.0", state, re.M)
-    comments = [line for line in lines if line.startswith(":")]
-    assert comments and lines[:len(comments)] == [": keep-alive"] * len(comments), lines[:5]
-    *chunks, done = lines[len(comments):]
-    assert done == "data: [DONE]"
-    text = "".join(json.loads(line.removeprefix("data: "))["choices"][0]["text"] for line in chunks)
-    assert text == walk(records, TOKENS)
+            events = read_events(stream)
+        to_first_token = metrics(client)["sglang:time_to_first_token_seconds_sum"]
+    comments = [event for event in events if event == [("", "keep-alive")]]
+    assert comments and events[:len(comments)] == comments, events[:5]
+    chunks = events[len(comments):]
+    assert all([field for field, _ in event] == ["data"] for event in chunks), chunks[:5]
+    *chunks, done = [event[0][1] for event in chunks]
+    assert done == "[DONE]"
+    assert "".join(json.loads(chunk)["choices"][0]["text"] for chunk in chunks) == walk(records, TOKENS)
+    # By the server's own times the prompt was being read when the first comment came: all else before the first token,
+    # a wait in the queue too, took less than the second that passes before a comment.
+    log, = tmp_path.glob("server-*.log")
+    prefill = float(re.search(r"^request: .* prefill ([\d.]+) s ", log.read_text(), re.M)[1])
+    assert 0 <= to_first_token - prefill + 0.01 < 1, (to_first_token, prefill)
 
 
 def metrics(client) -> dict:
