@@ -85,3 +85,31 @@ def test_a_slow_prefill_sends_keep_alives_and_then_the_answer(tmp_path):
     assert done == "data: [DONE]"
     text = "".join(json.loads(line.removeprefix("data: "))["choices"][0]["text"] for line in chunks)
     assert text == walk(records, TOKENS)
+
+
+def metrics(client) -> dict:
+    """Each sample of /metrics by its name, summed over its labels."""
+    out = {}
+    for name, value in re.findall(r"^([\w:]+)(?:\{[^}]*\})? (\S+)$", client.request("/metrics")[1], re.M):
+        out[name] = out.get(name, 0) + float(value)
+    return out
+
+
+def test_eight_choices_equal_the_single_answer_and_share_the_prompt(plain):
+    # Every symbol names both its neighbours: a choice also needs the prompt's recurrent state to go the right way.
+    ring = cycle(3)
+    both, before = ring + [(value, key) for key, value in ring], dict(ring)["A"]
+    text, answer = prompt(both, LENGTH, 3, before), walk(both, TOKENS, before)
+    length, start = len(ids_of(text)), metrics(plain)
+    result = complete(plain, text, n=8)
+    end = metrics(plain)
+    assert [choice["index"] for choice in result["choices"]] == list(range(8))
+    assert [choice["text"] for choice in result["choices"]] == [answer] * 8
+    assert complete(plain, text)["choices"][0]["text"] == answer
+    usage = result["usage"]
+    assert (usage["prompt_tokens"], usage["completion_tokens"]) == (length, 8 * TOKENS)
+    # The first choice reads the prompt, the other seven take all of it from the first.
+    assert usage["prompt_tokens_details"]["cached_tokens"] == 0
+    name = "sglang:%s_tokens_total"
+    assert end[name % "prompt"] - start[name % "prompt"] == 8 * length
+    assert end[name % "cached"] - start[name % "cached"] == 7 * length
