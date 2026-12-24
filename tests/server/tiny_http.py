@@ -124,11 +124,11 @@ def test_a_slow_prefill_sends_keep_alives_and_then_the_answer(tmp_path):
     *chunks, done = [event[0][1] for event in chunks]
     assert done == "[DONE]"
     assert "".join(json.loads(chunk)["choices"][0]["text"] for chunk in chunks) == walk(records, TOKENS)
-    # By the server's own times the prompt was being read when the first comment came: all else before the first token,
-    # a wait in the queue too, took less than the second that passes before a comment.
+    # By the server's own times the prompt was being read when the first comment came, after a second: the reading took
+    # longer than that, and all else before the first token, a wait in the queue too, took less.
     log, = tmp_path.glob("server-*.log")
     prefill = float(re.search(r"^request: .* prefill ([\d.]+) s ", log.read_text(), re.M)[1])
-    assert 0 <= to_first_token - prefill + 0.01 < 1, (to_first_token, prefill)
+    assert prefill > 1 > to_first_token - prefill, (to_first_token, prefill)
 
 
 def get(client, path):
