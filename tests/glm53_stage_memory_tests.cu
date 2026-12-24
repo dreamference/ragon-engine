@@ -1,9 +1,10 @@
 // A stage whose constructor fails holds no device memory. The last stage of tests/glm53/tiny_ckpt.py's checkpoint, with
 // its head, draft layer and 2-bit head, is built once for each device allocation it makes; the memory runs out there:
 // that allocation and every later one fail (the loader halves a refused block and asks again), the constructor throws
-// and all it took before is freed, in both weight forms. The refusal is the loader's own words where the loader asked,
-// std::bad_alloc at every later site, and nothing else. Built whole and dropped, the stage frees everything too. The
-// linker sends every cudaMalloc and cudaFree of this program here. Usage: CHECKPOINTS_DIR
+// and all it took before is freed, in both weight forms. The refusal is one of the loader's two messages where the
+// loader asked (a block of weights, its scratch), std::bad_alloc at every later site, and nothing else. Built whole and
+// dropped, the stage frees everything too. The linker sends every cudaMalloc and cudaFree of this program here.
+// Usage: CHECKPOINTS_DIR
 #include <cuda_runtime.h>
 
 #include <cstdio>
@@ -47,6 +48,7 @@ int main(int argc, char** argv) {
     count = 0, room = -1;
     { const ragon::Glm53Weights w(dir, cfg, {1, 3, 5, false, true, true, true}, form); }
     const int loads = count;
+    int blocks = 0, scratches = 0;  // refusals of a block of weights and of the load's scratch
     // The number of allocations a build makes before it throws, or in all.
     const auto build = [&](int allowed) {
       count = 0, room = allowed;
@@ -58,7 +60,10 @@ int main(int argc, char** argv) {
         got = "std::bad_alloc", what = e.what();
       } catch (const std::exception& e) {
         what = e.what();
-        got = what.starts_with("cudaMalloc load ") ? "the loader's refusal" : "another exception";
+        const bool block = what.starts_with("cudaMalloc load block: ");
+        const bool scratch = what.starts_with("cudaMalloc load scratch: ");
+        blocks += block, scratches += scratch;
+        got = block || scratch ? "the loader's refusal" : "another exception";
       }
       if (got != want || !live.empty()) {
         ++failures;
@@ -72,7 +77,9 @@ int main(int argc, char** argv) {
     if (loads < 1 || n < loads + 20)
       ++failures, std::printf("FAIL: %s: %d allocations, %d of the loader\n", name, n, loads);
     for (int i = 0; i < n; ++i) build(i);
-    std::printf("%s: %d allocations, %d of them the loader's, out of memory at each\n", name, n, loads);
+    if (!blocks) ++failures, std::printf("FAIL: %s: no refused block of weights\n", name);
+    std::printf("%s: %d allocations, out of memory at each; the loader refused %d blocks and %d scratch buffers\n", name,
+                n, blocks, scratches);
   }
   std::printf(failures ? "%d FAILED\n" : "all passed\n", failures);
   return failures != 0;
