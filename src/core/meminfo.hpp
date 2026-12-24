@@ -54,9 +54,12 @@ struct StartMemory {
 // takes back only when it next reclaims memory. An idle box can keep it for hours, so it counts in full.
 //
 // The kernel also keeps freed pages in lists per CPU, for the next allocation there. MemFree and MemAvailable leave them
-// out, 788 to 2,800 MiB on the same box, and the lists fill and empty while programs run: one stage lost some 1,350 MiB of
-// MemAvailable to them. They are free all the same: an allocation that finds too little free memory empties the lists of
-// every CPU before it fails. So they are counted as they are, beside MemAvailable, and no limit of theirs is needed.
+// out, 788 to 2,800 MiB on the same box, and the lists fill and empty while programs run. A start counts them beside
+// MemAvailable, as an estimate for the host as a whole: it says how much is free, not that one request can have it. A
+// request cannot use pages that lie in another CPU's list, in a zone or on a node it may not take from, or in smaller
+// pieces than it asks for, unless the kernel first moves them back to the common free pages. The kernel does that in some
+// cases only: a request that may not wait, that is tried once, or whose search for memory to reclaim finds none can fail
+// with these pages still in the lists.
 //
 // The zones are another file, and a boost or the lists' pages can come or go between two reads: they are read before and
 // after meminfo, and the higher low watermark and the lower count of the lists hold.
