@@ -1,5 +1,8 @@
 """What the HTTP routes of a real ragon-serve answer. Run with RAGON_SERVE_BIN naming the CUDA server."""
 
+import json
+import re
+
 import pytest
 
 from tiny_recall import RECORDS, SPECIAL, VOCAB, cycle, prompt, walk, write_target
@@ -57,3 +60,28 @@ def test_completion_returns_text_usage_and_finish_reason(plain, kind):
 def test_completion_refuses_an_id_outside_the_vocabulary(plain):
     status, answer = plain.request("/v1/completions", {"prompt": [ord("A"), VOCAB], "max_tokens": 1})
     assert status == 400 and str(VOCAB) in answer["error"]["message"], answer
+
+
+def test_a_slow_prefill_sends_keep_alives_and_then_the_answer(tmp_path):
+    """The shortest interval is a second, so the prompt is long and is read 32 tokens at a time."""
+    write_target(tmp_path, 65536)
+    records = cycle(1)
+    with running_server(tmp_path, "--sessions", "1", "--batch", "1", "--max-context", "65536", "--prefix-kv-mb", "0",
+                        "--prefill-chunk-contended", "32", "--keepalive-seconds", "1",
+                        env={"RAGON_PREFILL_CHUNK": "32"}) as client:
+        body = {"prompt": prompt(records, 65000, 1), "max_tokens": TOKENS, "temperature": 0, "stream": True,
+                "repetition_detection": False}
+        with client.open_stream("/v1/completions", body) as stream:
+            first = stream.readline()
+            state = client.request("/metrics")[1]
+            lines = [line.decode().strip() for line in [first, *stream]]
+    lines = [line for line in lines if line]
+    # It was read, not queued, when the first comment came.
+    assert re.search(r"^sglang:num_running_reqs\S* 1\.0", state, re.M)
+    assert re.search(r"^sglang:time_to_first_token_seconds_count\S* 0\.0", state, re.M)
+    comments = [line for line in lines if line.startswith(":")]
+    assert comments and lines[:len(comments)] == [": keep-alive"] * len(comments), lines[:5]
+    *chunks, done = lines[len(comments):]
+    assert done == "data: [DONE]"
+    text = "".join(json.loads(line.removeprefix("data: "))["choices"][0]["text"] for line in chunks)
+    assert text == walk(records, TOKENS)
