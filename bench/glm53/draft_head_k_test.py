@@ -87,6 +87,17 @@ class Count(unittest.TestCase):
         self.assertEqual((t["draft"]["hits"]["16"], t["draft"]["hits"]["32"]), (0, 3))
         self.assertEqual((t["draft"]["worst"], len(t["draft"]["miss16_leads"])), (16, 3))
 
+    def test_captured_rows_are_read_as_they_were_written(self):
+        h = heavy(np.random.default_rng(7), 5, 64)
+        with tempfile.TemporaryDirectory() as tmp:
+            raw, npz = os.path.join(tmp, "x.bf16"), os.path.join(tmp, "x.npz")
+            bits(h).tofile(raw)
+            np.savez(npz, draft1=h)
+            self.assertTrue(np.array_equal(d.load_rows(raw, 64)["draft"], h))
+            self.assertTrue(np.array_equal(d.load_rows(npz)["draft1"], h))
+            with self.assertRaises(ValueError):
+                d.load_rows(raw, 63)  # a torn capture is refused, not cut
+
     def test_rule(self):
         self.assertEqual([d.verdict(v) for v in (0.995, 0.9949, 0.98, 0.9799)],
                          ["build", "capture decides", "capture decides", "stop"])
