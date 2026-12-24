@@ -55,10 +55,10 @@ struct StartMemory {
 //
 // The kernel also keeps freed pages in lists per CPU, for the next allocation there. They are in no counter: MemFree and
 // MemAvailable have lost them. A list holds up to its limit, the zone's low watermark split over the CPUs, 3,497 MiB
-// together on the same box, and fills while programs run. A stage that started with 788 MiB in the lists lost 1,320 more
-// that way, while it held no more itself. So what the lists lack of their limits counts as taken. The limit is `high_min`:
-// with little memory free the kernel brings a list's changing limit, `high`, back to it. Kernels that print no `high_min`
-// have one limit, `high`.
+// together on the same box, and fills while programs run. A box started a stage with 788 MiB in the lists;
+// when the stage had ended it had 1,142 MiB less available than before, and 1,122 more in the lists. So what the lists
+// lack of their limits counts as taken. The limit is `high_min`: with little memory free the kernel brings a list's
+// changing limit, `high`, back to it. Kernels that print no `high_min` have one limit, `high`.
 //
 // The zones are another file, and a boost or the lists' pages can come or go between two reads: they are read before and
 // after meminfo, and the higher low watermark and the shorter lists count.
