@@ -90,6 +90,7 @@ gpu kvq8
 host layers
 host layers_selftest
 host link
+host link_temp_dir
 host lora
 gpu lora_kernels
 host mac_stage
@@ -120,6 +121,7 @@ gpu ragon-packed-half-gpu-tests-long
 host ragon-packed-half-tests
 host ragon-packed-half-tests-long
 host request_span
+host request_span_temp_dir
 host safetensors
 host sampling
 host server_log_selftest
@@ -127,6 +129,7 @@ host serving_gate
 host session_slots
 host session_start
 host session_store
+host session_store_temp_dir
 host spec
 host stage_descriptors
 gpu stream

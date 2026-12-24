@@ -99,6 +99,11 @@ function(add_request_span_test)
     target_include_directories(ragon-request-span-tests PRIVATE ${route})
     # The test holds the sender's lock.
     target_link_options(ragon-request-span-tests PRIVATE -Wl,--wrap=pthread_mutex_trylock,--wrap=pthread_mutex_lock,--wrap=pthread_mutex_unlock)
+    # Its folder cannot be written: one line with the path and the reason.
+    add_test(NAME request_span_temp_dir COMMAND ${CMAKE_COMMAND} -DPROG=$<TARGET_FILE:ragon-request-span-tests>
+             -DARG=${CMAKE_CURRENT_SOURCE_DIR}/tests/telemetry/telemetry-v1.json
+             -DSOCKET=ON -DWORK=${CMAKE_CURRENT_BINARY_DIR}/temp_dir_request_span
+             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/temp_dir_check.cmake)
   endif()
   add_test(NAME request_span COMMAND ragon-request-span-tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/telemetry/telemetry-v1.json)
 endfunction()
@@ -275,6 +280,8 @@ add_executable(ragon-session-store-tests tests/session_store_tests.cpp src/serve
 target_include_directories(ragon-session-store-tests PRIVATE src)
 target_link_libraries(ragon-session-store-tests PRIVATE Threads::Threads)
 add_test(NAME session_store COMMAND ragon-session-store-tests)
+add_test(NAME session_store_temp_dir COMMAND ${CMAKE_COMMAND} -DPROG=$<TARGET_FILE:ragon-session-store-tests>
+         -DWORK=${CMAKE_CURRENT_BINARY_DIR}/temp_dir_session_store -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/temp_dir_check.cmake)
 add_executable(ragon-floor-tests tests/floor_tests.cpp)  # host only: the decode-rate floor (C3 A2/A3)
 target_include_directories(ragon-floor-tests PRIVATE src)
 add_test(NAME floor COMMAND ragon-floor-tests)

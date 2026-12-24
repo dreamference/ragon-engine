@@ -174,3 +174,5 @@
 /tests/ctest_classes_backends.py @dreamference/engine
 /tests/server/tiny_drafter_routes.py @dreamference/engine
 /tests/server/tiny_repetition.py @dreamference/engine
+/tests/temp_dir.hpp @dreamference/engine
+/tests/temp_dir_check.cmake @dreamference/engine

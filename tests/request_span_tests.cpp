@@ -39,6 +39,8 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
+
+#include "temp_dir.hpp"
 #endif
 
 using nlohmann::json;
@@ -1009,9 +1011,12 @@ int main(int argc, char** argv) {
   test_off_costs_nothing();
   test_failed_allocations();
 #ifndef _WIN32
-  char dir[] = "/tmp/ragon-span-XXXXXX";
-  if (!::mkdtemp(dir)) return 2;
-  const std::string path = std::string(dir) + "/engine.sock";
+  const std::string dir = make_temp_dir("ragon-span");
+  const std::string path = dir + "/engine.sock";
+  if (path.size() >= sizeof(sockaddr_un{}.sun_path)) {  // 108 bytes on Linux, 104 on macOS
+    ::rmdir(dir.c_str());
+    no_temp_dir("use the test socket", path, ENAMETOOLONG);
+  }
   test_requests(path, vectors);
   test_answers_without_memory();
   test_off_takes_no_lock();
@@ -1019,7 +1024,7 @@ int main(int argc, char** argv) {
   test_stop(path);
   test_stop_waits_for_handlers(path);
   test_sender(path);
-  ::rmdir(dir);
+  ::rmdir(dir.c_str());
 #endif
   std::printf("%s (%d failures)\n", failures ? "FAILED" : "ALL OK", failures);
   return failures ? 1 : 0;
