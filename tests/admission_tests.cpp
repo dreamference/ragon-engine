@@ -314,6 +314,33 @@ void machine_refused() {
         "carve-out 96 GiB: no plain line");
 }
 
+// A refused start whose GPU memory could not be read says so, whichever of the two refusals comes first, and gives no
+// advice drawn from host memory alone: a 128 GB machine with 96 GiB set aside for the GPU shows its host 31.6 GiB.
+void unread_refused() {
+  const ragon::ModelConfig c = qwen();
+  const size_t scratch = kScratchBytes + kEngineFixedBytes, store = size_t(4096) << 20;
+  const KvPlanInputs kv{true, store, -1};
+  const MemoryPlan least = smallest_start(c, size_t(21921697280), scratch, false, kv);
+  const std::string unread = "The GPU's own memory could not be read, so only the machine's memory was counted.";
+  auto text = [&](long avail, long total, bool dev_read) {
+    const MemoryBudget m = memory_budget(least.weights + scratch + store, 0, 0, avail, kReserve, dev_read);
+    const StartPlan p = start_plan(c, least.weights, scratch, false, 1, 16384, m.avail_mb, m.reserve_mb, kv, m.name());
+    return refusal_text(refuse_machine(least, total, m, "engine-check"), p.refusal, m);
+  };
+  const std::string carve_out = text(26200, 32406, false), busy = text(20000, 131072, false);
+  check(carve_out.find("detail: ") != std::string::npos && carve_out.find(unread) != std::string::npos,
+        "GPU memory unread, 31.6 GiB host: the refusal says so");
+  check(carve_out.find("Use a machine with more memory") == std::string::npos,
+        "GPU memory unread: no advice to buy a machine");
+  check(busy.find("detail: ") == std::string::npos && busy.find(unread) != std::string::npos,
+        "GPU memory unread, busy 128 GiB host: the plan's refusal says so");
+  // Read, and none of its own (GB10): the lines as before.
+  const std::string shared = text(26200, 32406, true);
+  check(shared.find("could not be read") == std::string::npos &&
+            shared.find("Use a machine with more memory.\nragon-serve: detail: ") != std::string::npos,
+        "no GPU memory of its own: the two lines as before");
+}
+
 }  // namespace
 
 int main() {
@@ -321,6 +348,7 @@ int main() {
   paged_auto_size();
   memory_judged();
   machine_refused();
+  unread_refused();
   if (failures) {
     std::printf("%d check(s) failed\n", failures);
     return 1;
