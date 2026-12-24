@@ -390,6 +390,9 @@ add_test(NAME glm53_ref_compare COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SO
 add_test(NAME glm53_ref_f5 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/glm53_ref/f5_test.py)
 add_test(NAME glm53_ref_draft COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53/ref_draft.py)
 add_test(NAME glm53_draft_head_k COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/bench/glm53/draft_head_k_test.py)
+# host only: the relay that tiny_app_server puts before the server changes nothing by itself (needs pytest)
+add_test(NAME clean_relay COMMAND ${Python3_EXECUTABLE} -m pytest -q
+         ${CMAKE_CURRENT_SOURCE_DIR}/tests/server/test_clean_relay.py)
 # host only: tests/server/test_cache_break.py against a stand-in server with a right log and with wrong ones (needs pytest)
 add_test(NAME server_log_selftest COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/server_log_selftest.py)
 # host only: the serving gate's pass rule and ballast sizing (bench/gate, docs/serving-gate.md)
