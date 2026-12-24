@@ -17,9 +17,11 @@ struct PackedPressure {
     sample(m, shared);
   }
   void sample(StageMemory m, size_t shared) {
-    if (!m.dedicated || m.dedicated_mb < 0 || m.dedicated_total_mb < kCarveOutMb ||
-        m.dedicated_mb > m.dedicated_total_mb || m.process_commit_mb < 0)
+    // gpu::own_memory reports a total of 0 when the adapter's usage is unreadable.
+    if (!m.dedicated || m.dedicated_mb < 0 || m.dedicated_total_mb <= 0 || m.dedicated_mb > m.dedicated_total_mb ||
+        m.process_commit_mb < 0)
       throw std::runtime_error("missing or invalid dedicated adapter or process commit reading");
+    if (const auto why = m.carve_out_refusal(); !why.empty()) throw std::runtime_error(why);
     peak_dedicated_mb = std::max(peak_dedicated_mb, m.dedicated_total_mb - m.dedicated_mb);
     min_host_mb = std::min(min_host_mb, m.host_mb);
     min_commit_mb = std::min(min_commit_mb, m.commit_mb);
