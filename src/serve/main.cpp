@@ -736,6 +736,7 @@ class Scheduler {
     const std::vector<int>* before = conversation.empty() ? nullptr : breaks_.previous(conversation);
     // Asked before the session is bound: binding it may take the slot that holds the previous prompt.
     const bool resident = before && eng.resident_prefix(*before, j.req.share_scope) >= breaks_.saved(*before);
+    bool bound = false;
     try {
       if (exceeds_context(j.prompt.size(), eng.max_context())) throw ContextOverflow(j.prompt.size(), eng.max_context());
       if (eng.kv_paged() && eng.kv_admit_pages(j.prompt.size()) > eng.kv_pages_total())
@@ -747,6 +748,7 @@ class Scheduler {
       r->drafter_changed =
           eng.activate_session(j.session, j.req.session_key, j.fresh, j.req.share_scope, j.lora_slot, j.req.drafter);
       ctx_.histories.held(j.session, eng.session_key(j.session), j.req.linked);
+      bound = true;
       try {
         if (j.fork_from >= 0) {
           fork_into(j);
@@ -764,6 +766,7 @@ class Scheduler {
     } catch (const KvPoolExhausted& e) {
       // P4c: the pool is short after all (pages shared at admission's count were let go of meanwhile): while a
       // request runs, the job goes back to the front of the queue and is admitted again once one ends.
+      if (bound && j.fresh) no_history(j.session);
       free_slot(j);  // its adapter is taken again when it is admitted again
       if (running_.empty()) {
         fail(*r, e);
@@ -777,6 +780,7 @@ class Scheduler {
       return;
     } catch (const std::exception& e) {
       fail(*r, e);
+      if (bound && j.fresh) no_history(j.session);
       free_slot(j);
       return;
     }
@@ -882,6 +886,7 @@ class Scheduler {
     j.fresh = true;
     j.lora_slot = lslot;
     j.lora_upload = upload;
+    bool bound = false;
     try {
       if (j.lora_upload) {  // (its parent holds the adapter, so the slot is filled: this is only the general rule)
         eng.lora_upload(j.lora_slot, *j.lora);
@@ -889,9 +894,11 @@ class Scheduler {
       }
       eng.activate_session(s, j.req.session_key, true, j.req.share_scope, j.lora_slot, j.req.drafter);  // the parent's
       ctx_.histories.held(s, eng.session_key(s), j.req.linked);
+      bound = true;
       eng.fork_session(from);
     } catch (const KvPoolExhausted& e) {  // nothing changed: the count above was short, it waits
       std::fprintf(stderr, "KV pool: a fork of %zu tokens waits (%s)\n", j.prompt.size(), e.what());
+      if (bound) no_history(s);
       free_slot(j);
       j.session = -1;
       j.fresh = false;
@@ -900,6 +907,7 @@ class Scheduler {
       auto failed = std::make_unique<Running>();
       failed->job = std::move(j);
       fail(*failed, e);
+      if (bound) no_history(s);
       free_slot(failed->job);
       return true;
     }
@@ -925,10 +933,15 @@ class Scheduler {
     return true;
   }
 
+  // GET /histories: session s has its key, but no history of it: a failed step cleared it, or the request that bound a
+  // new session never got its prompt in. The primary must not count on it; the key's next bind takes it back.
+  void no_history(int s) { ctx_.histories.held(s, std::string(), false); }
+
   // Every way a job leaves its session (it ended, at once or after many steps, failed, or went back to the queue): the
   // session's clock restarts, and its constraint (matcher, stop ban, thinking budget) goes, which the next request on
   // the session would otherwise follow.
   void free_slot(Job& j) {
+    if (ctx_.engine->session_history(j.session) == 0) no_history(j.session);  // a failed step: Engine::reset_session
     ctx_.engine->touch_session(j.session);
     if (ctx_.engine->constrained(j.session)) ctx_.engine->set_constraint(j.session, nullptr);
     release_lora(j);

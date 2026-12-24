@@ -86,6 +86,7 @@ struct StandIn {
     s.key.clear();
     journal.held(i, s.key, false);  // main.cpp, after eng.kv_evict
   }
+  void no_history(int i) { journal.held(i, std::string(), false); }  // main.cpp's Scheduler::no_history
 };
 
 std::vector<std::string> keys_of(const json& j) {
@@ -103,7 +104,7 @@ int count(const std::vector<std::string>& v, const std::string& k) {
   return n;
 }
 
-// What the node's reader accepts (ragon's model_gate_report.py): its last seen number `after` in [first - 1, last].
+// What the node's reader accepts (a node's report to its primary): its last seen number `after` in [first - 1, last].
 bool reader_reads_on(const json& j, long after) {
   return j["first"].get<long>() - 1 <= after && after <= j["last"].get<long>();
 }
@@ -249,6 +250,24 @@ void evictions_and_rekeyed_slots() {
   expect(journal.render()["dropped"].size() == 2, "a keyless request adds nothing");
 }
 
+// A request that fails and leaves an empty history: the engine's slot keeps its key, but the primary must know that
+// nothing is left. The key's next request on the same slot takes it back.
+void a_failed_request_leaves_no_history() {
+  HistoryJournal journal;
+  StandIn eng(2, journal);
+  const std::string k = hex_key(60);
+  const int s = eng.ask(k);
+  const int fork = eng.fork(k);
+  eng.no_history(fork);  // a sub-agent that never got its session: the parent still has the history
+  expect(journal.render()["dropped"].empty(), "a fork that failed does not drop its parent's key");
+  eng.no_history(s);
+  expect(eng.slots[static_cast<size_t>(s)].key == k, "the engine's slot keeps the key");
+  expect(count(keys_of(journal.render()), k) == 1, "a history that a failed step cleared is a drop");
+  eng.no_history(s);
+  expect(journal.render()["last"] == 1, "told twice, dropped once");
+  expect(eng.ask(k) == s && journal.render()["dropped"].empty(), "the key's next request takes it off the list");
+}
+
 }  // namespace
 
 int main() {
@@ -260,6 +279,7 @@ int main() {
   a_local_look_alike_key_is_not_reported();
   the_primary_takes_over_a_look_alike_slot();
   evictions_and_rekeyed_slots();
+  a_failed_request_leaves_no_history();
   if (failures) return 1;
   std::printf("history journal: all passed\n");
   return 0;

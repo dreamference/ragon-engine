@@ -10,8 +10,9 @@
 // - every drop numbered F..L that still stands is listed, oldest first; numbers below F have left by the bound
 //   (kBound entries). A key that is bound again leaves the list, and F stays: nothing the reader needs was lost, so a
 //   reader that saw up to F - 1 or later reads only the new drops.
-// - A slot's key leaves it when another key binds the slot or the slot's history is evicted. Sub-agents share their
-//   parent's key on several slots: the key is dropped only when the last slot with it lets it go.
+// - A slot's key leaves it when another key binds the slot, when the slot's history is evicted, and when a request that
+//   failed or had to wait left no history of its key there (Scheduler::no_history). Sub-agents share their parent's key on
+//   several slots: the key is dropped only when the last slot with it lets it go.
 //
 // Only keys that came over the primary's link are journaled (Request::linked, the gate's X-Ragon-Link header): a local
 // client of the node may use a key of 64 hex digits too, and the primary must never learn its session. A linked
@@ -19,8 +20,8 @@
 // binds the same key.
 //
 // No Engine here, so tests/history_journal_tests.cpp checks it without a GPU. The scheduler calls held() on the engine
-// thread after each Engine::activate_session and Engine::kv_evict (never in a decode step); render() runs on an HTTP
-// thread. Both take `mu_` only for the update or the copy of at most kBound entries.
+// thread after each Engine::activate_session and Engine::kv_evict, and when a request leaves its slot without a history;
+// render() runs on an HTTP thread. Both take `mu_` only for the update or the copy of at most kBound entries.
 
 #include <cstddef>
 #include <cstdint>
@@ -45,8 +46,8 @@ class HistoryJournal {
 
   explicit HistoryJournal(size_t bound = kBound) : bound_(bound < 1 ? 1 : bound), boot_(new_boot()) {}
 
-  // Slot `slot` holds `key` now (empty: none, after an eviction): the engine's Engine::session_key(slot) after the
-  // change. `linked`: the request that bound it came over the primary's link. Called on the engine thread only.
+  // Slot `slot` holds the history of `key` now (empty: of none): Engine::session_key(slot) after a bind.
+  // `linked`: the request that bound it came over the primary's link. Called on the engine thread only.
   void held(int slot, const std::string& key, bool linked) {
     if (slot < 0) return;
     std::lock_guard<std::mutex> l(mu_);
