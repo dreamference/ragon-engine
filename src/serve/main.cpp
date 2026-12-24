@@ -210,7 +210,8 @@ struct Metrics {
   // Per resident drafter (MULTI_DRAFTER §2.5), by id; empty without a drafter. The ids are entered before the server
   // starts, so every series exists from zero.
   struct DrafterCounters {
-    double requests = 0, steps = 0, drafted = 0, accepted = 0, draft_seconds = 0, commit_seconds = 0;
+    double requests = 0, steps = 0, drafted = 0, accepted = 0;
+    double draft_seconds = 0, verify_seconds = 0, commit_seconds = 0;
   };
   std::map<std::string, DrafterCounters> by_drafter;
   // A resident session taken over to another drafter (§2.3): how many, and those requests' prefills (the new turn's
@@ -263,7 +264,8 @@ struct Metrics {
       json per = json::object();
       for (const auto& [id, c] : by_drafter)
         per[id] = {{"requests", c.requests}, {"steps", c.steps}, {"drafted", c.drafted}, {"accepted", c.accepted},
-                   {"draft_seconds", c.draft_seconds}, {"commit_seconds", c.commit_seconds}};
+                   {"draft_seconds", c.draft_seconds}, {"verify_seconds", c.verify_seconds},
+                   {"commit_seconds", c.commit_seconds}};
       j["drafters"] = per;
       j["drafter_changes"] = {{"count", drafter_changes}, {"prefill_tokens", drafter_change_tokens},
                               {"prefill_seconds", drafter_change_seconds}};
@@ -489,7 +491,7 @@ struct Running {
   double ttft = -1;
   std::chrono::steady_clock::time_point t_decode, last_step;
   long steps0 = 0, drafted0 = 0, accepted0 = 0;
-  double draft_seconds0 = 0, commit_seconds0 = 0;
+  double draft_seconds0 = 0, verify_seconds0 = 0, commit_seconds0 = 0;
   bool drafter_changed = false;  // its request took a resident session over to another drafter (MULTI_DRAFTER §2.3)
   int chunks_beside = 0;  // prefill chunks run while another request was decoding (contended size, or on the side)
   bool forked = false;    // TRUE_FORK: admitted as a fork of an idle session (fork_into), its prefill only the suffix
@@ -1736,6 +1738,7 @@ class Scheduler {
     r.drafted0 = s.drafted;
     r.accepted0 = s.accepted;
     r.draft_seconds0 = s.draft_seconds;
+    r.verify_seconds0 = s.verify_seconds;
     r.commit_seconds0 = s.commit_seconds;
     r.t_decode = r.last_step = std::chrono::steady_clock::now();
     r.dec.emplace(*ctx_.tok);
@@ -1873,6 +1876,7 @@ class Scheduler {
         d.drafted += s.drafted - r.drafted0;
         d.accepted += s.accepted - r.accepted0;
         d.draft_seconds += s.draft_seconds - r.draft_seconds0;
+        d.verify_seconds += s.verify_seconds - r.verify_seconds0;
         d.commit_seconds += s.commit_seconds - r.commit_seconds0;
         const std::string how = job.req.drafter_how;
         (how == "declared" ? m.chosen_declared : how == "inferred" ? m.chosen_inferred : m.chosen_default) += 1;
