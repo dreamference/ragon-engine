@@ -188,9 +188,7 @@ bool decode_jpeg_gpu(const std::string& bytes, DecodedImage& img) {
   nvjpegChromaSubsampling_t sub;
   int w[NVJPEG_MAX_COMPONENT], h[NVJPEG_MAX_COMPONENT];
   if (nv.info(nv.h, p, bytes.size(), &nc, &sub, w, h) != NVJPEG_STATUS_SUCCESS) return false;
-  if (w[0] <= 0 || h[0] <= 0) return false;
-  for (int c = 1; c < nc; ++c)  // the first plane is the picture's size unless another is larger: the CPU reads that one
-    if (w[c] > w[0] || h[c] > h[0]) return false;
+  if (!nvjpeg_takes(nc, w, h)) return false;
   if (!size_ok(w[0], h[0])) refuse_size(w[0], h[0]);
   img.width = w[0];
   img.height = h[0];
@@ -325,6 +323,13 @@ const char* image_format_name(ImageFormat f) {
     case ImageFormat::Heif: return "HEIF/AVIF";
     default: return "unknown";
   }
+}
+
+bool nvjpeg_takes(int planes, const int* w, const int* h) {
+  if (w[0] <= 0 || h[0] <= 0) return false;
+  for (int c = 1; c < planes; ++c)
+    if (w[c] > w[0] || h[c] > h[0]) return false;
+  return true;
 }
 
 void set_jpeg_decoder(JpegDecoder d) { g_jpeg = d; }
