@@ -1095,10 +1095,21 @@ void test_dedicated_admission() {
   refused(roomy, plan + 1, "dedicated GPU memory: the stage plans", "a plan one byte over the 256 MiB charged for other use");
   expect(roomy.refusal(plan + 1).find("short by 1 MiB") != std::string::npos, "windows box: the refusal says the shortfall");
 
-  // A smaller carve-out refuses whatever the plan.
+  // A box set to 96 GiB may report up to 256 MiB less. The reserve is still taken from what it reports.
   const size_t small = size_t(1) << 30;
-  refused({20480, 98303, 40960, true, 98303, 40960}, small,
-          "dedicated GPU memory: the adapter has 98303 MiB", "one MiB below the DXGI floor");
+  expect(StageMemory{20480, 98048, 40960, true, 98048, 40960}.refusal(small).empty(),
+         "windows box: 256 MiB below 96 GiB loads");
+  StageMemory lowest = roomy;
+  lowest.dedicated_mb = lowest.dedicated_total_mb = 98048;
+  const size_t lowest_plan = size_t(98048 - 256 - 12288) << 20;
+  expect(lowest.refusal(lowest_plan).empty(), "windows box: the lowest reading keeps the exact 12 GiB reserve");
+  refused(lowest, lowest_plan + 1, "dedicated GPU memory: the stage plans",
+          "one byte into the reserve at the lowest reading");
+  // A smaller carve-out refuses whatever the plan, and names the setting.
+  const StageMemory below{20480, 98047, 40960, true, 98047, 40960};
+  refused(below, small, "dedicated GPU memory: the adapter has 98047 MiB", "257 MiB below 96 GiB");
+  expect(below.refusal(small).find("Set the dedicated GPU memory to 96 GiB") != std::string::npos,
+         "windows box: the refusal names the 96 GiB setting");
   refused({20480, 65360, 40960, true, 65360, 40960}, small,
           "dedicated GPU memory: the adapter has 65360 MiB", "a 64 GiB carve-out");
   StageMemory larger = roomy;

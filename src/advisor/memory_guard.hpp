@@ -59,8 +59,8 @@ inline std::string refuse_load(long avail_mb, size_t planned, long reserve_mb = 
   return o.str();
 }
 
-// Minimum dedicated capacity as reported by DXGI, in MiB.
-inline constexpr long kCarveOutMb = 96 * 1024;
+// The least dedicated capacity DXGI may report, in MiB: 256 below 96 GiB, as a box set to 96 GiB has read 95.8 GiB.
+inline constexpr long kCarveOutMb = 96 * 1024 - 256;
 inline constexpr long kDedicatedReserveMb = 12288;
 // What other processes are taken to hold in the dedicated segment when the counter shows less.
 inline constexpr long kAdapterUseMb = 256;
@@ -95,7 +95,7 @@ struct StageMemory {
     std::ostringstream o;
     if (dedicated_total_mb < kCarveOutMb) {
       o << "dedicated GPU memory: the adapter has " << dedicated_total_mb << " MiB and the stage needs at least "
-        << kCarveOutMb << " MiB of dedicated memory reported by DXGI. Increase the dedicated GPU memory setting.";
+        << kCarveOutMb << " MiB. Set the dedicated GPU memory to 96 GiB.";
       return o.str();
     }
     const long free_mb = std::min(dedicated_mb, dedicated_total_mb - kAdapterUseMb);

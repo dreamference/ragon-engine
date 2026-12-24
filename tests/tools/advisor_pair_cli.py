@@ -468,7 +468,8 @@ class StageCli(unittest.TestCase):
         # A 64-byte plan rounds up to one MiB. The fake system reports 8 KiB pages.
         cases = [
             ({}, 0, "plans"),
-            ({"FIXTURE_GPU_MIB": "98303"}, 75, "dedicated GPU memory: the adapter has 98303 MiB"),
+            ({"FIXTURE_GPU_MIB": "98048"}, 0, "plans"),
+            ({"FIXTURE_GPU_MIB": "98047"}, 75, "dedicated GPU memory: the adapter has 98047 MiB"),
             ({"FIXTURE_GPU_MIB": "-1"}, 75, "cannot read the GPU's dedicated memory"),
             ({"FIXTURE_HOST_ERROR": "1"}, 75, "cannot read available host memory"),
             ({"FIXTURE_SYSTEM_ERROR": "1"}, 75, "cannot read available system commit"),
@@ -491,6 +492,8 @@ class StageCli(unittest.TestCase):
                         )
                         self.assertEqual(run.returncode, code, run.stderr)
                         self.assertIn(reason, run.stderr)
+                        if "the adapter has" in reason:
+                            self.assertIn("Set the dedicated GPU memory to 96 GiB", run.stderr)
                         if reason in ("system commit:", "process commit:"):
                             self.assertIn("short by 1 MiB", run.stderr)
                             self.assertEqual("page file" in run.stderr, reason == "system commit:")

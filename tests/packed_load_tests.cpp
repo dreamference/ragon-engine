@@ -125,6 +125,13 @@ void check_dedicated_usage(StageMemory memory, size_t planned) {
   require(refused, "a full adapter was admitted");
   require(reading(0, false) < 0 && reading(0, true, true, false) < 0, "a partial dedicated usage was accepted");
   must_refuse("missing or invalid dedicated adapter or process commit reading", [&] { admit(reading(0, false)); });
+  // The packed load takes the stage's floor: 256 MiB below 96 GiB, and no lower.
+  auto floor = memory;
+  floor.dedicated_mb = floor.dedicated_total_mb = 98048;
+  PackedPressure{}.admit(floor, size_t(1) << 30, 0);
+  floor.dedicated_mb = floor.dedicated_total_mb = 98047;
+  must_refuse("missing or invalid dedicated adapter or process commit reading",
+              [&] { PackedPressure{}.admit(floor, size_t(1) << 30, 0); });
 }
 
 // The four rows arrays of a 4,096-token check are 512 MiB of ordinary host memory beside the pinned windows.
