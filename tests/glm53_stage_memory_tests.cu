@@ -1,9 +1,10 @@
 // A stage whose constructor fails holds no device memory. The last stage of tests/glm53/tiny_ckpt.py's checkpoint, with
 // its head, draft layer and 2-bit head, is built once for each device allocation it makes; the memory runs out there:
 // that allocation and every later one fail (the loader halves a refused block and asks again), the constructor throws
-// and all it took before is freed, in both weight forms. The refusal is one of the loader's two messages where the
-// loader asked (a block of weights, its scratch), std::bad_alloc at every later site, and nothing else. Built whole and
-// dropped, the stage frees everything too. The linker sends every cudaMalloc and cudaFree of this program here.
+// and all it took before is freed, in both weight forms. Where the loader asked, the refusal is one of its two messages
+// word for word (a block of weights with the size refused, its scratch with the device's out of memory); at every later
+// site it is std::bad_alloc, and nothing else. Built whole and dropped, the stage frees everything too. The linker sends
+// every cudaMalloc and cudaFree of this program here.
 // Usage: CHECKPOINTS_DIR
 #include <cuda_runtime.h>
 
@@ -20,11 +21,13 @@
 namespace {
 std::set<void*> live;
 int count = 0, room = -1;  // allocations made; those the device has room for, -1 for all
+size_t refused = 0;        // bytes of the last allocation refused
 }  // namespace
 extern "C" {
 cudaError_t __real_cudaMalloc(void** p, size_t n);
 cudaError_t __real_cudaFree(void* p);
 cudaError_t __wrap_cudaMalloc(void** p, size_t n) {
+  if (room >= 0 && count >= room) refused = n;
   if (count++ >= room && room >= 0) return cudaErrorMemoryAllocation;
   const cudaError_t e = __real_cudaMalloc(p, n);
   if (e == cudaSuccess) live.insert(*p);
@@ -40,6 +43,7 @@ int main(int argc, char** argv) {
   if (argc != 2) return 2;
   using ragon::advisor::Glm53StageModel;
   int failures = 0;
+  const std::string no_memory = cudaGetErrorString(cudaErrorMemoryAllocation);
   const std::string dir = std::string(argv[1]) + "/drafts";
   const auto cfg = ragon::Glm53Config::from_file(dir + "/config.json");
   for (const auto form : {ragon::Glm53WeightFormat::kBf16, ragon::Glm53WeightFormat::kW8}) {
@@ -60,8 +64,8 @@ int main(int argc, char** argv) {
         got = "std::bad_alloc", what = e.what();
       } catch (const std::exception& e) {
         what = e.what();
-        const bool block = what.starts_with("cudaMalloc load block: ");
-        const bool scratch = what.starts_with("cudaMalloc load scratch: ");
+        const bool block = what == "cudaMalloc load block: " + std::to_string(refused) + " bytes not free";
+        const bool scratch = what == "cudaMalloc load scratch: " + no_memory;
         blocks += block, scratches += scratch;
         got = block || scratch ? "the loader's refusal" : "another exception";
       }
