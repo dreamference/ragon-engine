@@ -553,9 +553,14 @@ LinkConfig config(uint32_t stage, bool listen, const OwnKey& own, const OwnKey& 
 }
 
 // A TCP socket of the test's own. Windows opens none before net::start(), and a case may need one before any Link.
+// There two threads can use a socket at once only if it is overlapped: else a send waits until the other's recv ends.
 net::Socket tcp_socket() {
   net::start();
+#ifdef _WIN32
+  return WSASocketW(AF_INET, SOCK_STREAM, 0, nullptr, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+#else
   return net::open(AF_INET, SOCK_STREAM, 0);
+#endif
 }
 
 // Stage 1 on its own thread behind a listening link; destroyed = killed. `on_run` runs on the server's thread after
