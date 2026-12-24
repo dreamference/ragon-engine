@@ -82,7 +82,8 @@ size_t load_block_bytes(size_t need, size_t left, size_t max);
 // The cap on a load's blocks: RAGON_LOAD_BLOCK_MB in bytes when set, else none.
 size_t load_block_cap();
 // A device block of `bytes` through `try_alloc` (true when it got one); when the device cannot give that much in one
-// piece the size is halved (4 KiB multiples) down to `need`. Sets `bytes` to what it got; throws when not even `need`.
+// piece the size is halved (4 KiB multiples) down to `need`. Sets `bytes` to what it got; std::bad_alloc when not
+// even `need`.
 void* alloc_block(size_t& bytes, size_t need, const std::function<bool(void**, size_t)>& try_alloc);
 
 const uint8_t* upload_tiled(Uploader& up, const TensorView& values, const TensorView* scales, int N, int K,
