@@ -101,7 +101,8 @@ class Glm53Model {
   // never among them; a row with fewer than two numbers leaves a token past the vocabulary.
   std::vector<Glm53Top2> top2(const float* logits, int rows);
   // The last draft()'s token from the logits it wrote. Throws std::domain_error at the first of
-  // them that is not finite, in the words of the verified rows' picks.
+  // them that is not finite, in the words of the verified rows' picks; with stage.low_head,
+  // when a kept candidate's score is not: no weight is infinite, so a broken hidden breaks all of those.
   uint32_t draft_token(const float* logits);
   // Keeps the draft cache's tail at its current position: the drafts after it are steps the next draft() drops.
   void draft_mark(Glm53Session& session, gpu::Stream s);
@@ -129,8 +130,8 @@ class Glm53Model {
   int max_chunk_, max_context_, draft_rows_ = 0;
   bool keep_ = false;  // the current forward() keeps what rewind() needs
   gpu::bf16 *cat_ = nullptr, *dx_ = nullptr, *dout_ = nullptr;  // the draft layer's input [M][8192], residual, out
-  float* low_work_ = nullptr;  // the 2-bit head's step: the kept tokens and the top-k lists
-  const kernels::glm53::DraftKept* low_kept_ = nullptr;  // where in it the last draft() left them
+  float* low_work_ = nullptr;  // the 2-bit head's step: its result and the top-k lists
+  const kernels::glm53::DraftStep* low_step_ = nullptr;  // where in it the last draft() left its result
   float* top2_ = nullptr;  // the last stage's top2(): values [max_chunk][2], tokens [max_chunk][2], the lists
   size_t scratch_bytes_ = 0;
   std::vector<void*> owned_;

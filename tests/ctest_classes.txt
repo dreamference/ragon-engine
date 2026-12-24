@@ -83,6 +83,7 @@ gpu glm53_w2
 host glm53_w2_rule
 gpu glm53_w2_skip_glm53_linear_rows
 gpu glm53_w2_skip_glm53_linear_rows_w8
+gpu glm53_w2_skip_glm53_w2_choice
 gpu glm53_w2_skip_glm53_w2_pack
 gpu glm53_w2_skip_glm53_w2_scores
 gpu glm53_w2_skip_glm53_w2_top

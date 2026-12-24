@@ -1,12 +1,13 @@
 // The head step of a draft on one GB10, old and new, with the real output head and recorded draft rows.
 //   glm53-draft-head-bench HEAD CAPTURE [--reps N] [--dump FILE]
 // HEAD: lm_head.weight's BF16 bytes [154880][4096]; CAPTURE: a .g53r file (bench/glm53/draft_head_k.py). Old: the full
-// head, 605 KiB of logits to the host, the CPU's pick. New: glm53/w2.cuh's step, 128 bytes to the host, the pick. Every
+// head, 605 KiB of logits to the host, the CPU's pick. New: glm53/w2.cuh's step, its pick (8 bytes) to the host. Every
 // recorded row runs both ways in both weight forms: the BF16 pick must be the recorded token, the new one the old one.
 // Then the two are timed in turn on N rows (default 200) and the medians printed, each part's too. --dump writes the
 // pack (levels, scales, factor) for a comparison with the script's.
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
@@ -67,11 +68,12 @@ struct Bench {
     return ragon::advisor::pick_of(host.data(), N).token;
   }
   uint32_t new_step(bool w8) {
-    const g::DraftKept* d = w8 ? g::draft_step(x, low, full8, N, K, logits, work, nullptr)
+    const g::DraftStep* d = w8 ? g::draft_step(x, low, full8, N, K, logits, work, nullptr)
                                : g::draft_step(x, low, full, N, K, logits, work, nullptr);
-    g::DraftKept k;
-    ok(gpu::memcpy_sync(&k, d, sizeof k, gpu::kD2H), "kept");
-    return g::draft_choice(k);
+    g::DraftPick p;
+    ok(gpu::memcpy_sync(&p, &d->pick, sizeof p, gpu::kD2H), "pick");
+    if (!std::isfinite(p.score)) throw std::domain_error("a draft logit is no number");
+    return uint32_t(p.token);
   }
 };
 

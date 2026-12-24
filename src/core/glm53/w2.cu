@@ -88,21 +88,39 @@ __global__ void __launch_bounds__(kWarps * 32) score_kernel(const gpu::bf16* __r
   if (lane == 0) y[n] = acc;
 }
 
+// One warp, a kept place a lane; the butterfly leaves every lane the better of the two it saw.
+__global__ void choice_kernel(const DraftKept* __restrict__ kept, DraftPick* __restrict__ pick) {
+  static_assert(kDraftKeep == 32);
+  const int lane = threadIdx.x;
+  float v = kept->score[lane];
+  int id = kept->id[lane];
+#pragma unroll
+  for (int o = 16; o; o >>= 1) {
+    const float pv = __shfl_xor_sync(0xffffffffu, v, o);
+    const int pid = __shfl_xor_sync(0xffffffffu, id, o);
+    const bool number = isfinite(v), pnumber = isfinite(pv);
+    if (number != pnumber ? number : number && (pv > v || (pv == v && pid < id))) v = pv, id = pid;
+  }
+  if (lane == 0) *pick = {id, v};
+}
+
 void check(int64_t N, int64_t K, const char* what) {
   if (N <= 0 || K <= 0 || K % kW2Group || N > 0x7fffffff || K > 0x7fffffff)
     throw std::invalid_argument(std::string("glm53 ") + what + ": N > 0 and K a multiple of 32");
 }
 
 template <typename WT>
-const DraftKept* step(const gpu::bf16* x, const W2& low, const WT& full, int N, int K, float* scores, float* work,
+const DraftStep* step(const gpu::bf16* x, const W2& low, const WT& full, int N, int K, float* scores, float* work,
                       gpu::Stream s) {
-  if (N < kDraftKeep) throw std::invalid_argument("glm53 draft_step: a head of 16 rows or more");
-  auto* kept = reinterpret_cast<DraftKept*>(work);
-  float* rest = work + sizeof(DraftKept) / sizeof(float);
+  if (N < kDraftKeep) throw std::invalid_argument("glm53 draft_step: a head of 32 rows or more");
+  auto* out = reinterpret_cast<DraftStep*>(work);
+  DraftKept* kept = &out->kept;
+  float* rest = work + sizeof(DraftStep) / sizeof(float);
   w2_scores(x, low, N, K, scores, s);
   topk_rows(scores, 1, N, kDraftKeep, rest + kDraftKeep, rest, kept->id, s);
   linear_rows_f32out(x, full, N, K, kept->id, kDraftKeep, kept->score, s);
-  return kept;
+  draft_choice(kept, &out->pick, s);
+  return out;
 }
 
 }  // namespace
@@ -127,15 +145,19 @@ void w2_scores(const gpu::bf16* x, const W2& w, int N, int K, float* y, gpu::Str
                 K / kW2Group, y);
 }
 
-size_t draft_work_floats() {
-  return sizeof(DraftKept) / sizeof(float) + kDraftKeep + topk_scratch_floats(1, kDraftKeep);
+void draft_choice(const DraftKept* kept, DraftPick* pick, gpu::Stream s) {
+  launch_kernel("glm53_w2_choice", choice_kernel, dim3(1), dim3(32), 0, s, kept, pick);
 }
 
-const DraftKept* draft_step(const gpu::bf16* x, const W2& low, const gpu::bf16* full, int N, int K, float* scores,
+size_t draft_work_floats() {
+  return sizeof(DraftStep) / sizeof(float) + kDraftKeep + topk_scratch_floats(1, kDraftKeep);
+}
+
+const DraftStep* draft_step(const gpu::bf16* x, const W2& low, const gpu::bf16* full, int N, int K, float* scores,
                             float* work, gpu::Stream s) {
   return step(x, low, full, N, K, scores, work, s);
 }
-const DraftKept* draft_step(const gpu::bf16* x, const W2& low, const W8& full, int N, int K, float* scores,
+const DraftStep* draft_step(const gpu::bf16* x, const W2& low, const W8& full, int N, int K, float* scores,
                             float* work, gpu::Stream s) {
   return step(x, low, full, N, K, scores, work, s);
 }

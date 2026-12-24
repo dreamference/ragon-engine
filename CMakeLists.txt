@@ -535,7 +535,8 @@ add_test(NAME glm53_w2_rule COMMAND ragon-glm53-w2-rule-tests ${CMAKE_CURRENT_BI
 set_tests_properties(glm53_w2_rule PROPERTIES FIXTURES_REQUIRED glm53_fixtures)
 # The 2-bit test must see each kernel of the draft step run, as the 8-bit test below.
 foreach(s "glm53_w2_top=pack == host" "glm53_w2_pack=pack == host" "glm53_w2_scores=scores == host"
-          "topk_rows=step: kept == host order" "glm53_linear_rows=rows == full pass .bf16."
+          "topk_rows=step: kept == host order" "glm53_w2_choice=choice: the largest of 32, wherever it stands"
+          "glm53_linear_rows=rows == full pass .bf16."
           "glm53_linear_rows_w8=rows == full pass .w8.")
   string(FIND "${s}" "=" eq)
   string(SUBSTRING "${s}" 0 ${eq} launch)
