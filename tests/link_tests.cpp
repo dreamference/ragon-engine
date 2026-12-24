@@ -144,6 +144,7 @@ class Proxy {
   void stall(bool on) { stalled_ = on; }
   void rate(double bytes_per_s) { rate_ = bytes_per_s; }
   void late(Ms by) { late_ = by.count(); }  // a busy machine: this thread runs that much later after each wait
+  void hold_at(uint64_t bytes) { hold_at_ = bytes; }  // the link stands still once it has carried so many
   uint64_t carried() const { return carried_; }  // bytes sent on towards the target
   void kill() {
     std::lock_guard lk(mu_);
@@ -210,6 +211,7 @@ class Proxy {
         }
         if (double r = rate_; r > 0) std::this_thread::sleep_for(std::chrono::duration<double>(double(n) / r));
         if (Ms by(late_); by.count() > 0) std::this_thread::sleep_for(by);
+        while (carried_ >= hold_at_ && !stop_) std::this_thread::sleep_for(Ms(1));
         carried_ += chunk.size();  // before they go: whoever has them finds them counted
       }
       if (send(to, chunk.data(), chunk.size(), 0) < 0) break;
@@ -225,6 +227,7 @@ class Proxy {
   std::atomic<Fault> fault_{Fault::kNone};
   std::atomic<double> rate_{0};
   std::atomic<Ms::rep> late_{0};
+  std::atomic<uint64_t> hold_at_{UINT64_MAX};
   std::atomic<uint64_t> carried_{0};
   std::mutex mu_;
   std::vector<int> socks_;
@@ -813,12 +816,12 @@ void test_decode_overtakes_prefill() {
   m.row_bytes = 32768;
   OwnKey k0 = random_key(), k1 = random_key();
   LinkConfig c1 = config(m, 1, true, k1, {k0.pub});
-  c1.dead_after = Ms(5000);
+  c1.dead_after = Ms(60000);  // the link stands still below, for as long as a busy machine takes
   Link l1(c1, SSL_write, counts_before_row);
   Proxy proxy(l1.port());
   proxy.rate(4e6);  // a 4 MB/s link: an 8 MiB prefill chunk takes about 2 s
   LinkConfig c0 = config(m, 0, false, k0, {k1.pub}, proxy.port());
-  c0.dead_after = Ms(5000);
+  c0.dead_after = c1.dead_after;
   Link l0(c0);
   l0.wait_up(Ms(3000));
   l1.wait_up(Ms(3000));
@@ -832,15 +835,21 @@ void test_decode_overtakes_prefill() {
   h.kind = Kind::Rows;
   h.session = 1;
   h.rows = 256;
-  l0.send(e, h, std::vector<uint8_t>(256u * m.row_bytes), Ms(100));
-  std::this_thread::sleep_for(Ms(100));
-  proxy.late(Ms(12));  // until the row is there, a quarter of the rate: time says nothing about the order on the wire
+  // The link stands still 0.1 s into the chunk, until the row is handed over: what is ahead of the row then depends on
+  // the sender alone, however late this thread runs.
+  const uint64_t stop = proxy.carried() + 400'000;
+  proxy.hold_at(stop);
   auto t0 = Clock::now();
+  l0.send(e, h, std::vector<uint8_t>(256u * m.row_bytes), Ms(100));
+  while (proxy.carried() < stop && since_ms(t0) < 60000) std::this_thread::sleep_for(Ms(5));
+  const uint64_t carried = proxy.carried();
+  proxy.late(Ms(12));  // until the row is there, a quarter of the rate: time says nothing about the order on the wire
+  t0 = Clock::now();
   h.session = 2;
   h.rows = 1;
   h.flags = flag::kFinal;
   l0.send(e, h, std::vector<uint8_t>(m.row_bytes), Ms(100));
-  const uint64_t carried = proxy.carried();  // after the send: a delay here only makes the row's way look shorter
+  proxy.hold_at(UINT64_MAX);
   double row_ms = -1, chunk_ms = -1;
   Event ev;
   while (since_ms(t0) < 60000 && (row_ms < 0 || chunk_ms < 0)) {
