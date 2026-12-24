@@ -390,6 +390,9 @@ add_test(NAME glm53_ref_compare COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SO
 add_test(NAME glm53_ref_f5 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/glm53_ref/f5_test.py)
 add_test(NAME glm53_ref_draft COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53/ref_draft.py)
 add_test(NAME glm53_draft_head_k COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/bench/glm53/draft_head_k_test.py)
+# host only: the relay that tiny_app_server puts before the server changes nothing by itself (needs pytest)
+add_test(NAME clean_relay COMMAND ${Python3_EXECUTABLE} -m pytest -q
+         ${CMAKE_CURRENT_SOURCE_DIR}/tests/server/test_clean_relay.py)
 # host only: tests/server/test_cache_break.py against a stand-in server with a right log and with wrong ones (needs pytest)
 add_test(NAME server_log_selftest COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/server_log_selftest.py)
 # host only: the serving gate's pass rule and ballast sizing (bench/gate, docs/serving-gate.md)
@@ -816,6 +819,11 @@ if(TARGET ragon-serve)
   add_test(NAME tiny_repetition COMMAND ${CMAKE_COMMAND} -E env RAGON_SERVE_BIN=$<TARGET_FILE:ragon-serve>
            ${Python3_EXECUTABLE} -m pytest -q ${CMAKE_CURRENT_SOURCE_DIR}/tests/server/tiny_repetition.py)
   set_tests_properties(tiny_repetition PROPERTIES LABELS validate TIMEOUT 120 RUN_SERIAL TRUE)
+  # The product's program comes from the caller's RAGON_BIN. Without it no case runs, and "skipped" says so.
+  add_test(NAME tiny_app_server COMMAND ${CMAKE_COMMAND} -E env RAGON_SERVE_BIN=$<TARGET_FILE:ragon-serve>
+           ${Python3_EXECUTABLE} -m pytest -q -rs ${CMAKE_CURRENT_SOURCE_DIR}/tests/server/tiny_app_server.py)
+  set_tests_properties(tiny_app_server PROPERTIES LABELS validate TIMEOUT 120
+                       SKIP_REGULAR_EXPRESSION "not run: RAGON_BIN names no ragon program")
 endif()
 else()
   # A warning, not a note: on a GPU box this means nvcc is not on PATH and no engine binary is built.
