@@ -98,6 +98,7 @@ host mac_stage_command
 gpu mac_stage_command_built metal
 host mac_stage_load
 host mac_stage_model
+host marks
 gpu megakernel
 host memory_guard
 gpu memset_order
