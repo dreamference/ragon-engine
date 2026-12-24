@@ -90,10 +90,11 @@ Inbound inbound(bool listen, uint32_t stage, uint32_t stages);
 // from the bytes alone: the wire version, the epoch, the frame counter, known kinds and flags, the direction, nonzero
 // session numbers, the fragment chain and size of a message, and the shape of a ROWS chunk. It does not know which
 // sessions are open or where they stand: a complete message goes to the stage, whose admission judges its session and
-// its position. A returned error is final: the connection closes, and every session on it ends.
+// its position. A returned error is final: the connection closes, and every session on it ends. The size of one frame
+// is not judged here: the link's reader refuses a frame above one fragment from its header, before the body is read.
 class Checker {
  public:
-  Checker(uint32_t epoch, uint32_t row_bytes, uint32_t fragment_bytes, uint64_t max_message_bytes, Inbound inbound);
+  Checker(uint32_t epoch, uint32_t row_bytes, uint64_t max_message_bytes, Inbound inbound);
 
   // Empty when the frame is acceptable; otherwise what was wrong.
   std::string check(const Header& h);
@@ -111,7 +112,6 @@ class Checker {
 
   uint32_t epoch_;
   uint32_t row_bytes_;
-  uint32_t fragment_bytes_;
   uint64_t max_message_bytes_;
   Inbound inbound_;
   uint32_t next_seq_ = 1;  // HELLO and HELLO_ACK were frame 0 of each direction

@@ -263,7 +263,7 @@ Header frame(Kind k, uint32_t seq, uint32_t session = 0, uint64_t step = 0, uint
 }
 
 void test_checker() {
-  auto fresh = [](Inbound in = Inbound::kRequests) { return Checker(5, 100, 1000, 3000, in); };
+  auto fresh = [](Inbound in = Inbound::kRequests) { return Checker(5, 100, 3000, in); };
   // The frames in order, numbered from 1; every one but the last must pass. What the last one answers.
   auto last = [&](std::vector<Header> frames, Inbound in = Inbound::kRequests) {
     Checker c = fresh(in);
@@ -313,7 +313,6 @@ void test_checker() {
   expect(!last({frame(Kind::Rows, 0, 9, UINT64_MAX - 3, 8, more)}).empty(),
          "checker: a chunk whose next fragment is past the largest position is caught");
   expect(!last({frame(Kind::Rows, 0, 9, 0, 0)}).empty(), "checker: ROWS without rows is caught");
-  expect(!last({frame(Kind::Rows, 0, 9, 0, 11)}).empty(), "checker: a frame above one fragment is caught");
   {
     Header h = frame(Kind::Rows, 0, 9, 0, 3);
     h.bytes = 250;
@@ -1461,6 +1460,8 @@ void test_violation_scope() {
   const std::vector<Case> cases = {
       {"a gap between a chunk's fragments", {{Kind::Rows, 1, 0, 1, more, 4096}, {Kind::Rows, 1, 2, 1, 0, 4096}}, true},
       {"ROWS without rows", {{Kind::Rows, 1, 0, 0, 0, 0}}, true},
+      // Well formed but for its size: only the reader's limit of one fragment (8192 here) refuses it.
+      {"a frame above one fragment", {{Kind::Rows, 1, 0, 3, 0, 12288}}, true},
       {"ROWS bytes that are not its rows", {{Kind::Rows, 1, 0, 2, 0, 4096}}, true},
       {"another kind inside a message", {{Kind::Open, 2, 0, 0, more, 10}, {Kind::Close, 2, 0, 0, 0, 0}}, true},
       {"flags changed inside a message", {{Kind::Open, 2, 0, 0, more, 10}, {Kind::Open, 2, 0, 0, flag::kResume, 10}}, true},

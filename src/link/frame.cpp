@@ -98,13 +98,8 @@ Inbound inbound(bool listen, uint32_t stage, uint32_t stages) {
   return stage == 0 ? Inbound::kAnswers : Inbound::kRequests;
 }
 
-Checker::Checker(uint32_t epoch, uint32_t row_bytes, uint32_t fragment_bytes, uint64_t max_message_bytes,
-                 Inbound inbound)
-    : epoch_(epoch),
-      row_bytes_(row_bytes),
-      fragment_bytes_(fragment_bytes),
-      max_message_bytes_(max_message_bytes),
-      inbound_(inbound) {}
+Checker::Checker(uint32_t epoch, uint32_t row_bytes, uint64_t max_message_bytes, Inbound inbound)
+    : epoch_(epoch), row_bytes_(row_bytes), max_message_bytes_(max_message_bytes), inbound_(inbound) {}
 
 std::string Checker::check(const Header& h) {
   if (h.ver != kWireVersion) return "wire version " + std::to_string(h.ver);
@@ -116,7 +111,6 @@ std::string Checker::check(const Header& h) {
     return "frame " + std::to_string(h.seq) + " where " + std::to_string(next_seq_) + " was due (lost or reordered)";
   }
   ++next_seq_;
-  if (h.bytes > fragment_bytes_) return "frame of " + std::to_string(h.bytes) + " bytes, above one fragment";
   if (is_link_kind(h.kind)) {
     if (h.flags & flag::kMore) return std::string(kind_name(h.kind)) + " cannot be fragmented";
     if ((h.kind == Kind::Hello || h.kind == Kind::HelloAck)) return "a second HELLO on a connection";

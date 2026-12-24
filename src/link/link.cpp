@@ -793,7 +793,7 @@ void Link::adopt_locked(Conn c) {
   // closed and the link stays as it was (down), and the peer dials again.
   std::unique_ptr<Checker> checker;
   try {
-    checker = std::make_unique<Checker>(c.epoch, cfg_.me.row_bytes, cfg_.fragment_bytes, cfg_.max_message,
+    checker = std::make_unique<Checker>(c.epoch, cfg_.me.row_bytes, cfg_.max_message,
                                         inbound(cfg_.listen, cfg_.me.stage, cfg_.me.stages));
     Event e;
     e.type = Event::Type::kUp;
@@ -1030,8 +1030,10 @@ void Link::io_loop() {
             drop(Code::kProtocol, "bad magic");
             break;
           }
+          // The one check of a frame's size (at most one fragment, 256 KiB by default): judged from the header before
+          // the body is buffered, so a peer cannot make this reader hold more than one fragment for an unread frame.
           if (h.bytes > cfg_.fragment_bytes) {
-            drop(Code::kProtocol, "frame of " + std::to_string(h.bytes) + " bytes");
+            drop(Code::kProtocol, "frame of " + std::to_string(h.bytes) + " bytes, above one fragment");
             break;
           }
           if (rbuf_.size() - roff_ < kHeaderBytes + h.bytes) break;
