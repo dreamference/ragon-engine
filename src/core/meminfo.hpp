@@ -44,7 +44,7 @@ struct StartMemory {
   long available_mb = -1;  // MemAvailable
   long cold_mb = -1;       // what it still loses while files are read, with no memory taken; -1 when unreadable
   long boost_mb = 0;       // the part of the low watermarks the kernel has added for now; it is in the two above
-  long parked_mb = 0;      // what the kernel's free lists per CPU may still take off MemAvailable (ZoneCounters::room)
+  long parked_mb = 0;      // free pages in the kernel's lists per CPU, which MemAvailable leaves out; 0 when not printed
 };
 
 // The kernel counts the file cache as available except min(half of it, the zones' low watermarks). So a box whose cache
@@ -53,40 +53,30 @@ struct StartMemory {
 // "low" includes its "boost": pages the kernel adds when memory is fragmented, up to 8,964 MiB on the same box, and
 // takes back only when it next reclaims memory. An idle box can keep it for hours, so it counts in full.
 //
-// The kernel also keeps freed pages in lists per CPU, for the next allocation there. They are in no counter: MemFree and
-// MemAvailable have lost them. A list holds up to its limit, the zone's low watermark split over the CPUs, 3,497 MiB
-// together on the same box, and fills while programs run. A box started a stage with 788 MiB in the lists;
-// when the stage had ended it had 1,142 MiB less available than before, and 1,122 more in the lists. So what the lists
-// lack of their limits counts as taken. The limit is `high_min`: with little memory free the kernel brings a list's
-// changing limit, `high`, back to it. Kernels that print no `high_min` have one limit, `high`.
+// The kernel also keeps freed pages in lists per CPU, for the next allocation there. MemFree and MemAvailable leave them
+// out, 788 to 2,800 MiB on the same box, and the lists fill and empty while programs run: one stage lost some 1,350 MiB of
+// MemAvailable to them. They are free all the same: an allocation that finds too little free memory empties the lists of
+// every CPU before it fails. So they are counted as they are, beside MemAvailable, and no limit of theirs is needed.
 //
 // The zones are another file, and a boost or the lists' pages can come or go between two reads: they are read before and
-// after meminfo, and the higher low watermark and the shorter lists count.
+// after meminfo, and the higher low watermark and the lower count of the lists hold.
 struct ZoneCounters {
   long low = -1, boost = 0;  // the zones' "low" together, and the boost in it; -1 when it cannot be read
-  long room = 0;             // what the lists per CPU lack of their limits, each list by itself
+  long parked = 0;           // the pages in the lists of all zones and CPUs
 };
 
 inline ZoneCounters read_zones(const std::string& zoneinfo) {
   ZoneCounters z;
   std::ifstream f(zoneinfo);
   std::string line, key;
-  long held = 0, limit = 0;
-  const auto end_list = [&] {
-    z.room += std::max(limit - held, 0L);
-    held = limit = 0;
-  };
   while (std::getline(f, line)) {
     std::istringstream l(line);
-    long n = 0;
-    if (!(l >> key >> n)) continue;
-    if (key == "boost") z.boost += n;
-    if (key == "low") z.low = std::max(z.low, 0L) + n;
-    if (key == "cpu:") end_list();
-    if (key == "count:") held = n;
-    if (key == "high:" || key == "high_min:") limit = n;  // high_min comes after high
+    long pages = 0;
+    if (!(l >> key >> pages)) continue;
+    if (key == "boost") z.boost += pages;
+    if (key == "low") z.low = std::max(z.low, 0L) + pages;
+    if (key == "count:") z.parked += pages;
   }
-  end_list();
   return z;
 }
 
@@ -100,7 +90,7 @@ inline StartMemory start_memory(const std::string& meminfo, const std::string& z
   const long page_kb = page_bytes / 1024, low_kb = w.low * page_kb;
   s.cold_mb = (low_kb - std::min(m.file_kb / 2, low_kb) + 1023) / 1024;
   s.boost_mb = (w.boost * page_kb + 1023) / 1024;
-  s.parked_mb = (std::max(before.room, after.room) * page_kb + 1023) / 1024;
+  s.parked_mb = std::min(before.parked, after.parked) * page_kb / 1024;
   return s;
 }
 
