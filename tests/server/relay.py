@@ -22,15 +22,26 @@ def read_body(stream, head):
     return stream.read(int(length[1])) if length else b""
 
 
-def read_events(stream):
-    """The server-sent events of a chunked body, each as soon as it is complete."""
-    text = b""
-    while size := int(stream.readline(), 16):
-        text += stream.read(size)
+def read_payload(stream):
+    """What a chunked body carries, in pieces as they come: none waits for the rest of its chunk or for the next one."""
+    while line := stream.readline():
+        left = int(line, 16)
+        if not left:
+            stream.readline()
+            return
+        while left and (piece := stream.read1(left)):
+            left -= len(piece)
+            yield piece
         stream.readline()
-        *events, text = text.split(b"\n\n")
+    raise ConnectionError("the connection ended within an answer")
+
+
+def read_events(stream):
+    """The server-sent events of a chunked body, each as soon as its last byte is there."""
+    text = b""
+    for piece in read_payload(stream):
+        *events, text = (text + piece).split(b"\n\n")
         yield from (event.decode() for event in events)
-    stream.readline()
 
 
 def changed_requests(stream, change):
