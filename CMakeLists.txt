@@ -637,7 +637,7 @@ if(TARGET ragon_pair)
                           -Wl,--wrap=cudaLaunchKernelExC)
     endif()
   endfunction()
-  # Context reuse on the real kernels: resumed against uncached on the synthetic checkpoint (needs it; not a ctest).
+  # Context reuse on the real kernels: resumed against uncached on the synthetic checkpoint.
   add_executable(ragon-glm53-reuse-check tests/glm53_reuse_check.cu src/advisor/glm53_stage.cu)
   target_link_libraries(ragon-glm53-reuse-check PRIVATE ragon_pair ragon_core)
   ragon_device_faults(ragon-glm53-reuse-check)
@@ -679,6 +679,11 @@ if(TARGET ragon_pair)
     add_test(NAME glm53_draft_path_${form} COMMAND ${check} path)
     set_tests_properties(glm53_draft_check_${form} glm53_draft_path_${form} PROPERTIES FIXTURES_REQUIRED glm53_draft_ckpt)
   endforeach()
+  # Drafts and reuse together, by each draft head and in each weight form. Chunks of 512 take 61 and 73 s on a DGX Spark,
+  # chunks of 4 twice as long.
+  add_test(NAME glm53_reuse_full COMMAND ragon-glm53-reuse-check ${glm53_drafts} bf16 512)
+  add_test(NAME glm53_reuse_2bit COMMAND ragon-glm53-reuse-check ${glm53_drafts} w8 512 2bit)
+  set_tests_properties(glm53_reuse_full glm53_reuse_2bit PROPERTIES FIXTURES_REQUIRED glm53_draft_ckpt)
   # The stage's memory plan and admission, weight-free: scratch, an OPEN that fails midway, load slots, logits.
   add_executable(ragon-glm53-admission-tests tests/glm53_admission_tests.cu src/advisor/glm53_stage.cu)
   target_include_directories(ragon-glm53-admission-tests PRIVATE src)

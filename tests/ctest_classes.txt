@@ -80,6 +80,8 @@ host glm53_ref_draft
 host glm53_ref_f5
 host glm53_ref_layers
 host glm53_ref_real
+gpu glm53_reuse_2bit
+gpu glm53_reuse_full
 gpu glm53_stage_memory
 host glm53_tiny_ckpt
 model glm53_tokenizer
