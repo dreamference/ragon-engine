@@ -58,6 +58,18 @@ std::string b64decode(const std::string& s, size_t from, size_t max_bytes) {
 
 bool starts(const std::string& s, const char* p) { return s.rfind(p, 0) == 0; }
 
+// The size a file's header claims, checked before anything is allocated for its pixels: 65 bytes can claim 65,536 x
+// 65,536, which decoded is 12.9 GB. Every decoder below calls this right after it has read the header.
+bool size_ok(uint64_t w, uint64_t h) {
+  return w <= kMaxImageSide && h <= kMaxImageSide && w * h <= kMaxImagePixels;  // both below 2^17: no overflow
+}
+[[noreturn]] void refuse_size(uint64_t w, uint64_t h) {
+  throw ImageError("the image is " + std::to_string(w) + " x " + std::to_string(h) + " pixels; at most " +
+                       std::to_string(kMaxImagePixels / 1000000) + " megapixels and " + std::to_string(kMaxImageSide) +
+                       " pixels a side are accepted, so send a smaller copy",
+                   "invalid_image");
+}
+
 // ---- PNG (libpng, low-level: palette and low bit depths expanded, 16 bits to their high byte, grey to RGB, alpha
 // stripped without compositing, as Pillow's convert("RGB") leaves them; no gamma). ----
 struct PngSrc {
@@ -83,16 +95,23 @@ DecodedImage decode_png(const std::string& bytes) {
   }
   PngSrc src{reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), 0};
   png_set_read_fn(png, &src, png_read_mem);
-  png_set_user_limits(png, 1u << 16, 1u << 16);
+  png_set_user_limits(png, PNG_UINT_31_MAX, PNG_UINT_31_MAX);  // libpng's own limit off: size_ok is the limit
+  // Texts are skipped unread: libpng would keep up to a thousand of them, each compressed one opened to up to 8 MB.
+  png_set_keep_unknown_chunks(png, PNG_HANDLE_CHUNK_NEVER, reinterpret_cast<png_const_bytep>("tEXt\0zTXt\0iTXt"), 3);
   png_read_info(png, info);
+  const uint32_t w = png_get_image_width(png, info), h = png_get_image_height(png, info);
+  if (!size_ok(w, h)) {
+    png_destroy_read_struct(&png, &info, nullptr);
+    refuse_size(w, h);
+  }
   png_set_expand(png);
   png_set_strip_16(png);
   png_set_gray_to_rgb(png);
   png_set_strip_alpha(png);
   png_set_interlace_handling(png);
   png_read_update_info(png, info);
-  img.width = static_cast<int>(png_get_image_width(png, info));
-  img.height = static_cast<int>(png_get_image_height(png, info));
+  img.width = static_cast<int>(w);
+  img.height = static_cast<int>(h);
   if (png_get_rowbytes(png, info) != size_t(img.width) * 3) png_error(png, "unexpected row size");
   img.rgb.resize(size_t(img.width) * img.height * 3);
   rows.resize(img.height);
@@ -110,6 +129,7 @@ DecodedImage decode_webp(const std::string& bytes) {
   if (WebPGetFeatures(p, bytes.size(), &f) != VP8_STATUS_OK)
     throw ImageError("the WebP image could not be decoded", "invalid_image");
   if (f.has_animation) throw ImageError("animated WebP images are not supported", "unsupported_image_format");
+  if (!size_ok(f.width, f.height)) refuse_size(f.width, f.height);
   DecodedImage img;
   img.width = f.width;
   img.height = f.height;
@@ -168,7 +188,10 @@ bool decode_jpeg_gpu(const std::string& bytes, DecodedImage& img) {
   nvjpegChromaSubsampling_t sub;
   int w[NVJPEG_MAX_COMPONENT], h[NVJPEG_MAX_COMPONENT];
   if (nv.info(nv.h, p, bytes.size(), &nc, &sub, w, h) != NVJPEG_STATUS_SUCCESS) return false;
-  if (w[0] <= 0 || h[0] <= 0 || size_t(w[0]) * h[0] > (size_t(1) << 28)) return false;
+  if (w[0] <= 0 || h[0] <= 0) return false;
+  for (int c = 1; c < nc; ++c)  // the first plane is the picture's size unless another is larger: the CPU reads that one
+    if (w[c] > w[0] || h[c] > h[0]) return false;
+  if (!size_ok(w[0], h[0])) refuse_size(w[0], h[0]);
   img.width = w[0];
   img.height = h[0];
   const size_t plane = size_t(w[0]) * h[0];
@@ -319,6 +342,10 @@ DecodedImage decode_jpeg_cpu(const std::string& bytes) {
   jpeg_create_decompress(&cinfo);
   jpeg_mem_src(&cinfo, reinterpret_cast<const unsigned char*>(bytes.data()), bytes.size());
   jpeg_read_header(&cinfo, TRUE);
+  if (const uint32_t w = cinfo.image_width, h = cinfo.image_height; !size_ok(w, h)) {
+    jpeg_destroy_decompress(&cinfo);  // before jpeg_start_decompress, which allocates a progressive file whole
+    refuse_size(w, h);
+  }
   cinfo.out_color_space = JCS_RGB;
   cinfo.dct_method = JDCT_ISLOW;
   cinfo.do_fancy_upsampling = TRUE;
