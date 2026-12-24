@@ -295,7 +295,6 @@ def version_answer(client) -> tuple:
         return reply.status, headers["Content-Type"], headers["Content-Length"] == str(len(body)), json.loads(body)
 
 
-@pytest.mark.xfail(strict=True, reason="bug #1178: the engine has no version route")
 def test_the_version_is_the_release_that_started_the_server(target):
     """Ragon's desktop asks this of a node that shows its engine on the model port, and refuses an answer without a
     length. A server with a key answers it to anyone, as the gate in front of the other nodes does."""
@@ -305,7 +304,6 @@ def test_the_version_is_the_release_that_started_the_server(target):
         assert client.request(VERSION_PATH + "?x=1") == (200, {"version": release})
 
 
-@pytest.mark.xfail(strict=True, reason="bug #1178: the engine has no version route")
 def test_the_version_is_null_for_a_server_that_was_told_none(plain, target):
     assert version_answer(plain) == (200, "application/json", True, {"version": None})
     with running_server(target, *FLAGS, env={"RAGON_RELEASE": ""}) as client:
