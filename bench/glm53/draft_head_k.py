@@ -8,7 +8,8 @@ among the k. This script counts that on the CPU for several k, on recorded or de
   draft_head_k.py rows CKPT OUT.npz DIR...   hidden rows from recorded reference runs (tests/glm53/ref_real.py): each DIR
                                              holds layer_44.g53, a prompt's streams after the last layer
   draft_head_k.py count CKPT ROWS            the table, a line for each row set, and one JSON line at the end; ROWS is that
-                                             file or NAME.bf16, captured draft rows end to end (4,096 BF16 values each)
+        [--head bf16|w8]                     file or NAME.g53r, captured draft rows. --head: whose best token counts for
+                                             derived rows (w8: the 8-bit head of glm53/w8.cuh); a capture names its own
   CKPT: the checkpoint directory (the shards of the head, the final norm, the embedding and layer 45 are enough).
 
 Row sets written by `rows`: main (the final hidden at every prompt position, what the verify pass gives the head),
@@ -18,11 +19,17 @@ the engine rounds those experts to NVFP4 at load, so its rows differ slightly.
 
 The 2-bit format, fixed before the first real row was scored: levels -3 -1 1 3 times one scale per 32 columns of a row;
 the scale is the least-squares one over every split of the group into small and large magnitudes, rounded to E4M3 (one
-byte, so 2.25 bits a weight) against one F32 factor for the head; the codes are chosen again for the rounded scale.
-Hidden rows are not rounded.
+byte, so 2.25 bits a weight; nearest value, zero included, halves to the even code) against one F32 factor for the head;
+the codes are chosen again for the rounded scale. Hidden rows are not rounded.
 
 The rule, fixed at the same time, on draft1..draft3 together at k = 16: 99.5 % or more is worth a build, under 98 % stops
-the idea, between them the capture of real draft rows decides. Ties: larger value first, then the lower token id.
+the idea. Between them derived rows leave it to the capture, and captured rows build only if k = 32 holds 99.5 %.
+Ties: larger value first, then the lower token id.
+
+A capture (.g53r, little endian) is a 32-byte header, CAPTURE, then one record a draft step, record(): the round from 0,
+the step from 1, the token the running full head chose, its logit, and the BF16 row that head read. The token of the
+record is the one that is ranked: NumPy adds in another order than the kernel, so its own best may be another of a close
+pair. A record whose token or logit the row cannot give is refused, as is any file that is cut, empty or not finite.
 """
 from __future__ import annotations
 
@@ -45,7 +52,14 @@ from ref_layers import bf16, clamped_swiglu, combine, indexer_select, mla_layer,
 GROUP = 32
 KS = (1, 2, 4, 8, 16, 32, 64)
 P = "model.language_model."
-E4M3 = np.sort(np.unique(nvfp4.E4M3[np.isfinite(nvfp4.E4M3) & (nvfp4.E4M3 > 0)])).astype(np.float32)
+STEPS = ("draft1", "draft2", "draft3")
+E4M3_MAX = 448.0
+CAPTURE = np.dtype([("magic", "S8"), ("version", "<u4"), ("width", "<u4"), ("vocab", "<u4"), ("bits", "<u4"),
+                    ("steps", "<u4"), ("zero", "<u4")])
+
+
+def record(width):
+    return np.dtype([("round", "<u4"), ("step", "<u4"), ("token", "<u4"), ("logit", "<f4"), ("row", "<u2", (width,))])
 
 
 def widen(a):
@@ -67,9 +81,7 @@ def group_scales(w):
 def quantize(w, factor):
     """w [N, K] -> (levels int8 [N, K], scales [N, K / GROUP] after E4M3 rounding)."""
     g = w.reshape(w.shape[0], -1, GROUP)
-    s = group_scales(g) / factor
-    i = np.clip(np.searchsorted(E4M3, s), 1, len(E4M3) - 1)
-    s = np.where(s - E4M3[i - 1] <= E4M3[i] - s, E4M3[i - 1], E4M3[i]) * np.float32(factor)
+    s = nvfp4.E4M3[nvfp4.e4m3_encode(group_scales(g) / factor)].astype(np.float32) * np.float32(factor)
     mag = np.where(np.abs(g) > 2 * s[..., None], 3, 1)
     return np.where(np.signbit(g), -mag, mag).astype(np.int8).reshape(w.shape), s
 
@@ -77,23 +89,55 @@ def quantize(w, factor):
 def head_factor(head, step=8192):
     """The F32 factor that puts the head's largest group scale at E4M3's largest value."""
     top = max(float(group_scales(widen(head[a:a + step]).reshape(-1, GROUP)).max()) for a in range(0, len(head), step))
-    return top / float(E4M3[-1]) if top > 0 else 1.0
+    return top / E4M3_MAX if top > 0 else 1.0
 
 
-def ranks(head, h, step=4096, workers=6):
+def full_rows(head, ids, kind):
+    """Rows of the full head as its kernel multiplies them, F32: the BF16 values, or the 8-bit form's scale x code."""
+    w = widen(head[ids])
+    if kind == "bf16":
+        return w
+    peak = np.abs(w).max(-1, keepdims=True).astype(np.float64)
+    s = np.where(peak > 0, np.maximum(peak / 127, 2.0 ** -149), 1).astype(np.float32)
+    return s * np.clip(np.rint(w.astype(np.float64) / s), -127, 127).astype(np.float32)
+
+
+def check_choice(head, h, token, logit, best, kind):
+    """Refuses a recorded token that its row cannot have given: the exact score (F64) must agree with the recorded logit,
+    and no other token may lead by more, than the kernel's rounding (128 products a lane and 5 adds, linear.cu) allows."""
+    unit = 140 * 2.0 ** -24
+    score, size = [], []
+    for ids in (token, best):
+        part = h.astype(np.float64) * full_rows(head, ids, kind)
+        score.append(part.sum(-1)), size.append(np.abs(part).sum(-1))
+    fits = (np.abs(score[0] - logit) <= unit * size[0]) & (score[1] - score[0] <= unit * (size[0] + size[1]))
+    bad = np.flatnonzero(~fits)  # a NaN fits nothing
+    if len(bad):
+        i = int(bad[0])
+        raise ValueError(f"{len(bad)} captured rows do not give their token; the first is record {i}: token {token[i]}, "
+                         f"logit {logit[i]:.4f}, from the row {score[0][i]:.4f}, best {best[i]} at {score[1][i]:.4f}")
+
+
+def ranks(head, h, step=4096, workers=6, chosen=None, kind="bf16"):
     """head [V, D] BF16 bits, h [n, D] F32 -> (the full head's best token, its place in the 2-bit order from 0,
-    the full head's lead over its second token), each [n]."""
+    the full head's lead over its second token), each [n]. `chosen` = (tokens, logits) of the running head: those tokens
+    are ranked instead of NumPy's best, after check_choice."""
     factor = head_factor(head)
 
     def block(a):
         w = widen(head[a:a + step])
         q, s = quantize(w, factor)
-        return h @ w.T, h @ (q * np.repeat(s, GROUP, -1)).T
+        return h @ full_rows(head, slice(a, a + step), kind).T, h @ (q * np.repeat(s, GROUP, -1)).T
 
     with ThreadPoolExecutor(workers) as pool:
         parts = list(pool.map(block, range(0, head.shape[0], step)))
     full, low = (np.concatenate([p[i] for p in parts], -1) for i in (0, 1))
+    if not (np.isfinite(full).all() and np.isfinite(low).all()):
+        raise ValueError("a score is not finite")
     best = full.argmax(-1)  # the first of equal values
+    if chosen is not None:
+        check_choice(head, h, chosen[0], chosen[1], best, kind)
+        best = chosen[0]
     at = low[np.arange(len(h)), best][:, None]
     before = np.arange(head.shape[0])[None] < best[:, None]
     place = (low > at).sum(-1) + ((low == at) & before).sum(-1)
@@ -108,14 +152,26 @@ def interval(hits, n, z=1.96):
     return (c - r) / d, (c + r) / d
 
 
-def verdict(share):
-    return "build" if share >= 0.995 else "stop" if share < 0.98 else "capture decides"
+def verdict(hits16, hits32, n, captured):
+    if 1000 * hits16 >= 995 * n:
+        return "build"
+    if 100 * hits16 < 98 * n:
+        return "stop"
+    if not captured:
+        return "capture decides"
+    return "build" if 1000 * hits32 >= 995 * n else "stop"
 
 
-def table(sets, head):
-    """{name: rows} -> {name: {n, hits by k, worst place, misses' leads at 16}} plus "draft", draft1..3 together."""
+def table(sets, head, chosen=None, kind="bf16"):
+    """{name: rows} -> {name: {n, hits by k, worst place, misses' leads at 16}} plus "draft", draft1..3 together.
+    chosen: {name: (tokens, logits)} for every set of a capture."""
     names = list(sets)
-    _, place, lead = ranks(head, np.concatenate([sets[k] for k in names]).astype(np.float32))
+    for k, h in sets.items():
+        if h.ndim != 2 or h.shape[1] != head.shape[1] or not len(h) or not np.isfinite(h).all():
+            raise ValueError(f"{k}: not one or more finite rows of {head.shape[1]} values")
+    if chosen is not None:
+        chosen = tuple(np.concatenate([chosen[k][i] for k in names]) for i in (0, 1))
+    _, place, lead = ranks(head, np.concatenate([sets[k] for k in names]).astype(np.float32), chosen=chosen, kind=kind)
     cut = np.cumsum([len(sets[k]) for k in names])[:-1]
     got = dict(zip(names, zip(np.split(place, cut), np.split(lead, cut))))
     drafts = [k for k in names if k.startswith("draft")]
@@ -224,11 +280,36 @@ def rows(ckpt, dirs, W=None, cfg=None):
     return {k: v.astype(np.float32) for k, v in sets.items()}, agree
 
 
-def load_rows(path, width=4096):
-    if path.endswith(".bf16"):
-        return {"draft": widen(np.fromfile(path, np.uint16).reshape(-1, width))}
+def load_capture(path, vocab, width):
+    """A .g53r file -> ({step's name: rows}, {step's name: (tokens, logits)}, the head it names)."""
+    size = os.path.getsize(path)
+    if size < CAPTURE.itemsize:
+        raise ValueError(f"{path}: {size} bytes, no header")
+    top = np.fromfile(path, CAPTURE, 1)[0]
+    if (top["magic"], top["version"], top["zero"]) != (b"G53DRAFT", 1, 0) or top["bits"] not in (8, 16):
+        raise ValueError(f"{path}: not a capture of this format")
+    if (top["vocab"], top["width"], top["steps"]) != (vocab, width, len(STEPS)):
+        raise ValueError(f"{path}: {top['steps']} steps, head {top['vocab']} x {top['width']}; expected {len(STEPS)}, "
+                         f"{vocab} x {width}")
+    rec, body = record(width), size - CAPTURE.itemsize
+    if body == 0 or body % (rec.itemsize * len(STEPS)):
+        raise ValueError(f"{path}: {body} bytes of records are not one or more whole rounds of {rec.itemsize * len(STEPS)}")
+    a = np.fromfile(path, rec, offset=CAPTURE.itemsize).reshape(-1, len(STEPS))
+    if (a["round"] != np.arange(len(a))[:, None]).any() or (a["step"] != np.arange(1, len(STEPS) + 1)).any():
+        raise ValueError(f"{path}: a round or a step is missing or out of order")
+    if (a["token"] >= vocab).any():
+        raise ValueError(f"{path}: a token past the vocabulary")
+    return ({k: widen(a["row"][:, i]) for i, k in enumerate(STEPS)},
+            {k: (a["token"][:, i].astype(np.int64), a["logit"][:, i]) for i, k in enumerate(STEPS)},
+            "bf16" if top["bits"] == 16 else "w8")
+
+
+def load_derived(path):
     with np.load(path) as z:
-        return {k: z[k] for k in z.files}
+        sets = {k: z[k] for k in z.files}
+    if not set(STEPS) <= set(sets) or len({len(sets[k]) for k in STEPS}) != 1:
+        raise ValueError(f"{path}: not the same number of rows for each of {', '.join(STEPS)}")
+    return sets
 
 
 def main(argv=None) -> int:
@@ -237,7 +318,7 @@ def main(argv=None) -> int:
     r = sub.add_parser("rows")
     r.add_argument("ckpt"), r.add_argument("out"), r.add_argument("dirs", nargs="+")
     c = sub.add_parser("count")
-    c.add_argument("ckpt"), c.add_argument("rows")
+    c.add_argument("ckpt"), c.add_argument("rows"), c.add_argument("--head", choices=("bf16", "w8"))
     a = ap.parse_args(argv)
     if a.cmd == "rows":
         sets, agree = rows(a.ckpt, a.dirs)
@@ -245,15 +326,27 @@ def main(argv=None) -> int:
         print(f"{ {k: len(v) for k, v in sets.items()} }; first draft = the main model's next pick: {agree:.3f}")
         return 0
     from ref_real import Weights
-    got = table(load_rows(a.rows), Weights(a.ckpt).raw("lm_head.weight")[0])
+    head, captured = Weights(a.ckpt).raw("lm_head.weight")[0], a.rows.endswith(".g53r")
+    try:
+        if captured:
+            sets, chosen, kind = load_capture(a.rows, *head.shape)
+            if a.head not in (None, kind):
+                raise ValueError(f"{a.rows} was captured with the {kind} head")
+        else:
+            sets, chosen, kind = load_derived(a.rows), None, a.head or "bf16"
+        got = table(sets, head, chosen, kind)
+    except ValueError as e:
+        print(f"refused: {e}", file=sys.stderr)
+        return 1
     print("| rows | n | " + " | ".join(f"k={k}" for k in KS) + " | worst place |\n|" + "---|" * (len(KS) + 3))
     for name, t in got.items():
         print(f"| {name} | {t['n']} | " + " | ".join(f"{100 * t['hits'][str(k)] / t['n']:.2f}" for k in KS) +
               f" | {t['worst'] + 1} |")
-    d = got.get("draft") or got[next(iter(got))]
-    lo, hi = interval(d["hits"]["16"], d["n"])
-    share = d["hits"]["16"] / d["n"]
-    print(f"k = 16: {100 * share:.2f} % (95 % interval {100 * lo:.2f}-{100 * hi:.2f}): {verdict(share)}")
+    d = got["draft"]
+    n, h16, h32 = d["n"], d["hits"]["16"], d["hits"]["32"]
+    lo, hi = interval(h16, n)
+    print(f"{'captured' if captured else 'derived'} rows, {kind} head; k = 16: {100 * h16 / n:.2f} % (95 % interval "
+          f"{100 * lo:.2f}-{100 * hi:.2f}), k = 32: {100 * h32 / n:.2f} %: {verdict(h16, h32, n, captured)}")
     print(json.dumps(got))
     return 0
 
