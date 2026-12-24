@@ -6,6 +6,7 @@ import re
 import signal
 import subprocess
 import time
+import urllib.request
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -282,6 +283,33 @@ def test_health_models_and_model_info(plain):
         status, info = plain.request(path)
         assert status == 200, path
         assert (info["model_path"], info["has_image_understanding"]) == (plain.model, False)
+
+
+VERSION_PATH = "/ragon/v1/version"
+
+
+def version_answer(client) -> tuple:
+    """The status, type, length header and body of the version route, asked without the server's key."""
+    with urllib.request.urlopen(client.url + VERSION_PATH, timeout=5) as reply:
+        body, headers = reply.read(), reply.headers
+        return reply.status, headers["Content-Type"], headers["Content-Length"] == str(len(body)), json.loads(body)
+
+
+@pytest.mark.xfail(strict=True, reason="bug #1178: the engine has no version route")
+def test_the_version_is_the_release_that_started_the_server(target):
+    """Ragon's desktop asks this of a node that shows its engine on the model port, and refuses an answer without a
+    length. A server with a key answers it to anyone, as the gate in front of the other nodes does."""
+    release = "0.9.12.1-rc.2"
+    with running_server(target, *FLAGS, "--api-key", KEY, env={"RAGON_RELEASE": release}) as client:
+        assert version_answer(client) == (200, "application/json", True, {"version": release})
+        assert client.request(VERSION_PATH + "?x=1") == (200, {"version": release})
+
+
+@pytest.mark.xfail(strict=True, reason="bug #1178: the engine has no version route")
+def test_the_version_is_null_for_a_server_that_was_told_none(plain, target):
+    assert version_answer(plain) == (200, "application/json", True, {"version": None})
+    with running_server(target, *FLAGS, env={"RAGON_RELEASE": ""}) as client:
+        assert client.get(VERSION_PATH) == {"version": None}
 
 
 @pytest.mark.parametrize("method, path", [("GET", "/v1/no-such-route"), ("POST", "/v1/no-such-route"), ("GET", "/"),
