@@ -50,7 +50,10 @@ class TokenRows final : public StageModel {
   bool has_embed() const override { return true; }
   bool has_head() const override { return false; }
   void open(uint32_t id) override { at_[id] = 0; }
-  void close(uint32_t id) override { at_.erase(id); }
+  const char* close(uint32_t id) override {
+    at_.erase(id);
+    return nullptr;
+  }
   bool knows(uint32_t id) const override { return at_.count(id) != 0; }
   uint64_t position(uint32_t id) const override { return at_.at(id); }
   uint64_t max_context() const override { return context_; }
@@ -85,22 +88,24 @@ class Receiver final : public Glm53StageModel {
     for (uint32_t i = 0; i < n; ++i) std::memcpy(&tokens[i], rows + size_t(i) * row_bytes(), 4);
     run_tokens(id, tokens.data(), n);
   }
-  void close(uint32_t id) override {
+  const char* close(uint32_t id) override {
     const bool open = knows(id);
+    const char* error;
     const std::lock_guard<std::mutex> lock(mu);
     if (open && fail_at >= 0) {
       int calls = std::exchange(fail_at, -1);
       const Failing f(calls);
-      Glm53StageModel::close(id);
+      error = Glm53StageModel::close(id);
     } else {
-      Glm53StageModel::close(id);
+      error = Glm53StageModel::close(id);
     }
-    if (!open) return;
+    if (!open) return error;
 #ifdef RAGON_FAIL_DEVICE_CALLS
     if (g_pending || cudaPeekAtLastError() != cudaSuccess) ++pending;  // both only look
 #endif
     last = id, ++closed;
     cv.notify_all();
+    return error;
   }
   std::mutex mu;
   std::condition_variable cv;
@@ -172,12 +177,13 @@ int main(int argc, char** argv) {
 #endif
     std::printf("%s: %zu tokens in %u rounds, out of memory at each of %d device calls (%d launches, %d resets, %d checks, "
                 "%d waits, %d releases)\n", name.c_str(), want.tokens.size(), want.steps, n, l, m, c, w, r);
-    // A close that nobody waits for keeps its failure to itself.
+    // A close hands its failure back and leaves nothing of it.
     st.open(1u << 30);
     {
       int calls = 0;
       const Failing f(calls);
-      st.close(1u << 30);
+      const char* error = st.close(1u << 30);
+      if (bool(error) != (g_failed_frees > frees + r)) fail(name + ", a failed close: " + (error ? error : "no error"));
     }
     const Answer next = driver.generate(prompt, g);
     if (!same(next, want))

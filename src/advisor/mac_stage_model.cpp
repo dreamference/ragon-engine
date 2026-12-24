@@ -76,10 +76,11 @@ void MacStageModel::open(uint32_t session) {
   session_ = Session{session, 0, 0, false, ngrams_};
 }
 
-void MacStageModel::close(uint32_t session) {
-  if (!knows(session)) return;
+const char* MacStageModel::close(uint32_t session) {
+  if (!knows(session)) return nullptr;
   session_.reset();
   layers_->drop();
+  return nullptr;
 }
 
 MacStageModel::Session& MacStageModel::admit(uint32_t session, uint32_t n) {

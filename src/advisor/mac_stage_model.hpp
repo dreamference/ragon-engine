@@ -65,7 +65,7 @@ class MacStageModel : public StageModel {
   bool has_embed() const override { return stage_.load().stage == 0; }
   bool has_head() const override { return stage_.load().stage == kStages - 1; }
   void open(uint32_t session) override;
-  void close(uint32_t session) override;
+  const char* close(uint32_t session) override;
   bool knows(uint32_t session) const override { return session_ && session_->id == session; }
   uint64_t position(uint32_t session) const override { return knows(session) ? session_->position : 0; }
   void run_tokens(uint32_t session, const uint32_t* tokens, uint32_t n) override;

@@ -58,7 +58,7 @@ class Glm53StageModel : public StageModel {
   uint64_t max_context() const override { return uint64_t(max_context_); }
   uint32_t vocab() const override { return uint32_t(vocab_); }
   void open(uint32_t session) override;
-  void close(uint32_t session) override;
+  const char* close(uint32_t session) override;
   void settle() override;
   void end(uint32_t session) override;
   bool knows(uint32_t session) const override { return sessions_.count(session) != 0; }

@@ -4,7 +4,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "core/prefix_kv.hpp"
@@ -27,6 +29,30 @@ Pick pick_of(const float* logits, size_t n);
 // That row's digest alone, with the same refusal: for a stage whose GPU finds the token and the gap.
 uint64_t digest_of(const float* logits, size_t n);
 
+// The releases that failed in close() and are not in the stage's log yet: the first of them and how many followed.
+// Noting one allocates nothing.
+class FailedReleases {
+ public:
+  // `error` is what close() returned: nullptr is no failure.
+  void note(uint32_t session, const char* error) {
+    if (!error) return;
+    if (error_) ++more_;
+    else session_ = session, error_ = error;
+  }
+  explicit operator bool() const { return error_ != nullptr; }
+  // One line to the log, which waits while the log is full: never call it with a stage's lock held.
+  void write(uint32_t stage) const {
+    char more[32] = "";
+    if (more_) std::snprintf(more, sizeof more, " (and %u more)", more_);
+    std::fprintf(stderr, "glm53 stage %u: conversation %u: release failed (%s): its memory may not be back%s\n", stage,
+                 session_, error_, more);
+  }
+
+ private:
+  const char* error_ = nullptr;
+  uint32_t session_ = 0, more_ = 0;
+};
+
 // One stage's model, per conversation. A run takes up to max_rows() positions at the conversation's position and
 // advances it; its output rows stay in the stage until read_rows() or pick().
 class StageModel {
@@ -38,15 +64,16 @@ class StageModel {
   virtual bool has_head() const = 0;
   virtual void open(uint32_t session) = 0;   // a new conversation at position 0
   // Frees its state; an unknown session is ignored. Never throws: the conversation failed or its answer has left, so
-  // there is no request to fail. A release that fails is one line in this stage's log, and the next request does not
-  // meet its error.
-  virtual void close(uint32_t session) = 0;
+  // there is no request to fail. Returns the name of the error its release failed with, for the caller's one line in the
+  // stage's log (FailedReleases), else nullptr; the state is gone either way and the next request does not meet the
+  // error. Writes nothing itself: its callers hold the stage's lock.
+  [[nodiscard]] virtual const char* close(uint32_t session) = 0;
   // Waits for the device work started so far and throws what it failed with.
   virtual void settle() {}
   // close() for a request that can still fail: also throws what its work or the release failed with.
   virtual void end(uint32_t session) {
     settle();
-    close(session);
+    if (const char* error = close(session)) throw std::runtime_error(std::string("a request's memory: ") + error);
   }
   virtual bool knows(uint32_t session) const = 0;
   virtual uint64_t position(uint32_t session) const = 0;
