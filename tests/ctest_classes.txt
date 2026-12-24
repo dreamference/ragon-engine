@@ -75,6 +75,14 @@ host glm53_ref_layers
 host glm53_ref_real
 host glm53_tiny_ckpt
 model glm53_tokenizer
+gpu glm53_w2
+host glm53_w2_rule
+gpu glm53_w2_skip_glm53_linear_rows
+gpu glm53_w2_skip_glm53_linear_rows_w8
+gpu glm53_w2_skip_glm53_w2_pack
+gpu glm53_w2_skip_glm53_w2_scores
+gpu glm53_w2_skip_glm53_w2_top
+gpu glm53_w2_skip_topk_rows
 gpu glm53_w8
 host glm53_w8_pack
 gpu glm53_w8_skip_glm53_embed_w8
