@@ -1,5 +1,7 @@
 #include "backend/metal/stage_ranges.hpp"
 
+#include "backend/metal/memory_error.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -189,7 +191,7 @@ StageWeights::StageWeights(const std::string& dir, StagePlan plan, std::unique_p
   for (const auto& [name, p] : plan_.tensors) inside[p.buffer].push_back(&p);
   const auto own = [&](uint64_t bytes) {
     auto* p = static_cast<uint8_t*>(buffers_->add(size_t(bytes)));
-    if (!p) fail("no memory for a buffer of the stage's weights");
+    if (!p) throw MemoryError("no memory for a buffer of " + std::to_string(bytes) + " bytes of the stage's weights");
     bases_.push_back(p);
     return p;
   };

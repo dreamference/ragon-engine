@@ -14,14 +14,6 @@
 #include "core/safetensors.hpp"
 
 namespace ragon {
-namespace {
-
-void check(gpu::Error e, const std::string& what) {
-  if (e != gpu::kSuccess) throw std::runtime_error(what + ": " + gpu::error_string(e));
-}
-
-}  // namespace
-
 DraftConfig DraftConfig::from_file(const std::string& path) {
   std::ifstream f(path);
   if (!f) throw std::runtime_error("cannot read " + path);
@@ -213,10 +205,6 @@ DraftModel::DraftModel(const std::string& dir, bool nvfp4_copies, DraftRoundings
   }
   up->done();  // waits for the last copies and repacks
   loadprof::print_split("drafter");
-}
-
-DraftModel::~DraftModel() {
-  for (void* p : allocations_) gpu::device_free(p);
 }
 
 }  // namespace ragon

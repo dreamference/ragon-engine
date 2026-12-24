@@ -91,7 +91,7 @@ class StageBuffers {
  public:
   virtual ~StageBuffers() = default;
   virtual bool wrap(const void* pages, size_t bytes) = 0;  // no copy; false when the device refuses
-  virtual void* add(size_t bytes) = 0;                     // memory of its own; null when there is none
+  virtual void* add(size_t bytes) = 0;                     // memory of its own; null when there is none (the loader throws MemoryError)
 };
 
 // The planned ranges mapped and wrapped, for the life of the object. A range the device refuses to wrap is unmapped

@@ -4,6 +4,7 @@
 #include <cuda.h>  // the driver API, for the green contexts only (gpu::kGreenContexts)
 #endif
 
+#include "backend/error.hpp"
 #include "backend/trace.hpp"
 #include "core/load_profile.hpp"
 #include "core/safetensors.hpp"
@@ -26,7 +27,7 @@ namespace ragon {
 namespace {
 
 void check(gpu::Error e, const char* what) {
-  if (e != gpu::kSuccess) throw std::runtime_error(std::string(what) + ": " + gpu::error_string(e));
+  if (e != gpu::kSuccess) gpu::throw_error(e, what);
 }
 
 struct NvtxRange {
@@ -39,7 +40,9 @@ void check_cu(CUresult r, const char* what) {
   if (r != CUDA_SUCCESS) {
     const char* m = nullptr;
     cuGetErrorString(r, &m);
-    throw std::runtime_error(std::string(what) + ": " + (m ? m : "?"));
+    const std::string text = std::string(what) + ": " + (m ? m : "?");
+    if (r == CUDA_ERROR_OUT_OF_MEMORY) throw gpu::MemoryError(text);
+    throw std::runtime_error(text);
   }
 }
 #endif
@@ -73,7 +76,10 @@ gpu::Stream make_side_stream(int sms, void** green) {
            "cuDevSmResourceSplitByCount");
   check_cu(cuDevResourceGenerateDesc(&desc, &part, 1), "cuDevResourceGenerateDesc");
   check_cu(cuGreenCtxCreate(&g, desc, dev, CU_GREEN_CTX_DEFAULT_STREAM), "cuGreenCtxCreate");
-  check_cu(cuGreenCtxStreamCreate(&st, g, CU_STREAM_NON_BLOCKING, 0), "cuGreenCtxStreamCreate");
+  if (const CUresult r = cuGreenCtxStreamCreate(&st, g, CU_STREAM_NON_BLOCKING, 0); r != CUDA_SUCCESS) {
+    cuGreenCtxDestroy(g);
+    check_cu(r, "cuGreenCtxStreamCreate");
+  }
   *green = g;
   std::fprintf(stderr, "side stream: green context of %u of %u SMs\n", part.sm.smCount, all.sm.smCount);
   return reinterpret_cast<gpu::Stream>(st);
@@ -111,13 +117,16 @@ size_t kv_pool_elems(const ModelConfig& c, const EngineOptions& o) {
 template <typename T>
 T* Engine::alloc(size_t count) {
   void* p = nullptr;
-  const bool big = count * sizeof(T) >= (size_t(256) << 20);
-  check(gpu::device_alloc(&p, std::max<size_t>(count, 1) * sizeof(T)), "cudaMalloc buffer");
+  const size_t bytes = std::max<size_t>(count, 1) * sizeof(T);
+  const bool big = bytes >= (size_t(256) << 20);
+  check(buffers_.add(&p, bytes), "cudaMalloc buffer");
   if (big) loadprof::stamp("large buffer alloc");
-  check(gpu::memset_sync(p, 0, std::max<size_t>(count, 1) * sizeof(T)), "cudaMemset buffer");
+  if (const gpu::Error e = gpu::memset_sync(p, 0, bytes); e != gpu::kSuccess) {
+    buffers_.drop_last();
+    gpu::throw_error(e, "cudaMemset buffer");
+  }
   if (big) loadprof::stamp("large buffer zero");
-  loadprof::settle("gpu buffer memset", std::max<size_t>(count, 1) * sizeof(T));
-  buffers_.push_back(p);
+  loadprof::settle("gpu buffer memset", bytes);
   return static_cast<T*>(p);
 }
 template float* Engine::alloc<float>(size_t);
@@ -177,7 +186,10 @@ void Engine::alloc_scratch() {
   ids_dev_ = alloc<int>(M);
 }
 
-Engine::Engine(const std::string& model_dir, EngineOptions opts) : opts_(opts) {
+// The constructor below delegates to this one, so C++ runs ~Engine when it throws and nothing it made stays behind.
+Engine::Engine(const EngineOptions& opts) : opts_(opts) {}
+
+Engine::Engine(const std::string& model_dir, EngineOptions opts) : Engine(opts) {
   // BACKLOG 34: the prefill chunk (tokens per pass alone, a multiple of kResumeAlign); every scratch buffer is sized by
   // it. A prompt's result does not depend on how its prefill is split (--chunk-check), so this changes no output bit.
   if (const char* e = std::getenv("RAGON_PREFILL_CHUNK"))
@@ -552,22 +564,28 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : opts_(opts) {
     // The side set: its own scratch (as the main set's), the drafter's feature and context rows, a pinned buffer for
     // its logits, and its stream. Allocated with the side names in place, then swapped back.
     swap_side();
-    alloc_scratch();
-    if (draft_) {
-      const DraftConfig& d = draft_->config();
-      const size_t R = std::max(opts_.prefill_chunk, kernels::kMaxStreamRows);
-      cap_ = alloc<gpu::bf16>(R * cap_stride_);
-      dctx_ = alloc<float>(R * d.hidden);
-      dk_ = alloc<float>(R * d.kv_heads * d.head_dim);
-      dv_ = alloc<float>(R * d.kv_heads * d.head_dim);
-      conv_tmp_ = alloc<float>(size_t(C) * (c.conv_kernel - 1));
-      if (draft_->nvfp4_copies()) xh_fc_ = alloc<gpu::half>(size_t(kernels::kMaxStreamRows) * draft_->fc4().K);
+    struct Back {  // also when one of these is refused: ~Engine reads the two sets in their own places
+      Engine* e;
+      ~Back() { e->swap_side(); }
+    };
+    {
+      const Back back{this};
+      alloc_scratch();
+      if (draft_) {
+        const DraftConfig& d = draft_->config();
+        const size_t R = std::max(opts_.prefill_chunk, kernels::kMaxStreamRows);
+        cap_ = alloc<gpu::bf16>(R * cap_stride_);
+        dctx_ = alloc<float>(R * d.hidden);
+        dk_ = alloc<float>(R * d.kv_heads * d.head_dim);
+        dv_ = alloc<float>(R * d.kv_heads * d.head_dim);
+        conv_tmp_ = alloc<float>(size_t(C) * (c.conv_kernel - 1));
+        if (draft_->nvfp4_copies()) xh_fc_ = alloc<gpu::half>(size_t(kernels::kMaxStreamRows) * draft_->fc4().K);
+      }
+      check(gpu::host_alloc(reinterpret_cast<void**>(&logits_host_), size_t(c.vocab) * sizeof(float), gpu::kHostAllocDefault),
+            "side logits");
+      s_ = &sessions_[0];
+      stream_ = make_side_stream(opts_.side_prefill, &side_green_);
     }
-    check(gpu::host_alloc(reinterpret_cast<void**>(&logits_host_), size_t(c.vocab) * sizeof(float), gpu::kHostAllocDefault),
-          "side logits");
-    s_ = &sessions_[0];
-    stream_ = make_side_stream(opts_.side_prefill, &side_green_);
-    swap_side();
     check(gpu::event_create_flags(&side_done_, gpu::kEventDisableTiming), "side event");
     check(gpu::event_create_flags(&side_after_main_, gpu::kEventDisableTiming), "side event");
     std::fprintf(stderr, "prefill beside a decode: a second stream%s\n",
@@ -629,6 +647,7 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : opts_(opts) {
   }
   loadprof::mark("engine rest");
   loadprof::write_hashes();
+  loaded_ = true;
 }
 
 void Engine::swap_side() {
@@ -773,7 +792,8 @@ void Engine::load_kv_fp8_scales(const std::string& path, int n_full) {
 
 void Engine::dump_kv_calib() {
   std::vector<float> a(size_t(kv_amax_slots_) * 2);
-  if (gpu::memcpy_sync(a.data(), kv_amax_, a.size() * sizeof(float), gpu::kD2H) != gpu::kSuccess) return;
+  if (gpu::memcpy_sync(a.data(), kv_amax_, a.size() * sizeof(float), gpu::kD2H) != gpu::kSuccess)
+    return void(gpu::last_error());
   // Merged with what the file holds (one run per prompt): the maxima over every run.
   nlohmann::json j;
   if (std::ifstream in(kv_calib_path_); in) {
@@ -796,32 +816,36 @@ void Engine::dump_kv_calib() {
 }
 
 Engine::~Engine() {
-  if (tail_pending_) (void)gpu::stream_sync(stream_);
+  // A failure here is reported to nobody, and the runtime would keep it for the next check of launches.
+  const auto drop = [](gpu::Error e) {
+    if (e != gpu::kSuccess) (void)gpu::last_error();
+  };
+  if (tail_pending_) drop(gpu::stream_sync(stream_));
   if (gdn_fused_)
     std::fprintf(stderr, "gdn fused: %lld verifies, %lld sequences replayed in them, %lld flushes\n",
                  gdn_fused_verifies_, gdn_fused_seqs_, gdn_fused_flushes_);
-  if (mk_ffn_times_ || mk_gdn_times_ || mk_attn_times_) {
-    gpu::device_sync();
+  if (loaded_ && (mk_ffn_times_ || mk_gdn_times_ || mk_attn_times_)) {
+    drop(gpu::device_sync());
     mk_times_report();
   }
-  if (commit_stream_) gpu::stream_sync(commit_stream_);
-  if (stream_) gpu::stream_sync(stream_);
-  if (kv_amax_) dump_kv_calib();
+  if (commit_stream_) drop(gpu::stream_sync(commit_stream_));
+  if (stream_) drop(gpu::stream_sync(stream_));
+  if (loaded_ && kv_amax_) dump_kv_calib();
   kv_tree_.reset();
   if (kv_arena_base_) gpu::device_free(kv_arena_base_);
   for (auto& [p, n] : store_size_of_) gpu::device_free(p);
-  for (auto& e : emb_) gpu::free_async(e.second.p, stream_);
+  for (auto& e : emb_) drop(gpu::free_async(e.second.p, stream_));
   emb_.clear();
-  if (stream_) gpu::stream_sync(stream_);
+  if (stream_) drop(gpu::stream_sync(stream_));
   if (emb_pool_) gpu::pool_destroy(emb_pool_);
   vision_.reset();
   if (side_.stream_) {
-    gpu::stream_sync(side_.stream_);
-    if (side_.logits_host_) gpu::host_free(side_.logits_host_);
+    drop(gpu::stream_sync(side_.stream_));
     destroy_side_stream(side_.stream_, side_green_);
-    if (side_done_) gpu::event_destroy(side_done_);
-    if (side_after_main_) gpu::event_destroy(side_after_main_);
   }
+  if (side_.logits_host_) gpu::host_free(side_.logits_host_);
+  if (side_done_) gpu::event_destroy(side_done_);
+  if (side_after_main_) gpu::event_destroy(side_after_main_);
   clear_graphs();
   if (pin_) gpu::host_free(pin_);
   if (mask_pin_) gpu::host_free(mask_pin_);
@@ -835,9 +859,9 @@ Engine::~Engine() {
   if (topk_batch_)
     std::fprintf(stderr, "topk batch: %ld shared launches covering %ld sequences\n", topk_batch_launches_,
                  topk_batch_seqs_);
-  for (void* p : buffers_) gpu::device_free(p);
+  buffers_.free_all();
   load_.reset();
-  for (void* p : load_blocks_) gpu::device_free(p);  // the target's and general drafter's weights, the KV pool
+  load_blocks_.free_all();  // the target's and general drafter's weights, the KV pool
   if (commit_done_) gpu::event_destroy(commit_done_);
   if (pend_free_) gpu::event_destroy(pend_free_);
   for (gpu::Event ev : kv_release_ev_)

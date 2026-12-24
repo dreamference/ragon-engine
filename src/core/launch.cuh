@@ -20,6 +20,7 @@
 #pragma once
 
 #include "backend/backend.hpp"  // the CUDA runtime under CUDA, the HIP runtime under HIP
+#include "backend/error.hpp"
 
 #include <stdexcept>
 #include <string>
@@ -76,11 +77,11 @@ void launch_kernel_pdl(bool pdl, const char* what, void (*kernel)(Params...), di
     cfg.blockDim = dim3(32);
     cfg.dynamicSmemBytes = 0;
     const cudaError_t e = cudaLaunchKernelEx(&cfg, probe_noop_kernel);
-    if (e != cudaSuccess) throw std::runtime_error(std::string(what) + " (probe): " + cudaGetErrorString(e));
+    if (e != cudaSuccess) gpu::throw_error(e, std::string(what) + " (probe)");
     return;
   }
   const cudaError_t e = cudaLaunchKernelEx(&cfg, kernel, std::forward<Args>(args)...);
-  if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+  if (e != cudaSuccess) gpu::throw_error(e, what);
 }
 
 // The same with the attribute when set_pdl(true).
@@ -128,7 +129,7 @@ void launch_kernel_pdl(bool /*pdl*/, const char* what, void (*kernel)(Params...)
   void* h = launch_log_enabled() && launch_log_wants(what) ? launch_log_begin(s) : nullptr;
   kernel<<<grid, block, smem, s>>>(std::forward<Args>(args)...);
   const hipError_t e = hipGetLastError();
-  if (e != hipSuccess) throw std::runtime_error(std::string(what) + ": " + hipGetErrorString(e));
+  if (e != hipSuccess) gpu::throw_error(e, what);
   if (h) launch_log_end_grid(h, what, s, grid.x, grid.y);
   if (launch_dup_wants(what)) kernel<<<grid, block, smem, s>>>(args...);
   launch_kick(s);

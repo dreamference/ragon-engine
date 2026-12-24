@@ -641,6 +641,7 @@ class Engine {
   uint64_t draft_hash();
 
  private:
+  explicit Engine(const EngineOptions& opts);
   struct Session;
   enum class Pass { Prefill, Decode, Verify };
   // Appends M tokens at position pos_ (a verify writes their KV but leaves pos_ and the recurrent state
@@ -1044,10 +1045,11 @@ class Engine {
   void load_drafters();
   bool draft_nvfp4() const;                     // opts_.draft_nvfp4 or RAGON_DRAFT_NVFP4
   std::future<DraftRoundings> draft_rounded_;  // the general drafter's roundings, made beside the target's upload
-  std::vector<void*> load_blocks_;   // the device block(s) of the target, the general drafter and the KV pool
+  gpu::DeviceBlocks load_blocks_;    // the device block(s) of the target, the general drafter and the KV pool
   std::unique_ptr<Uploader> load_;   // their uploader, during the constructor only
+  bool loaded_ = false;  // the constructor has ended: ~Engine reports nothing of a load that threw
   gpu::Stream stream_ = nullptr;
-  std::vector<void*> buffers_;
+  gpu::DeviceBlocks buffers_;
   template <typename T>
   T* alloc(size_t count);
 

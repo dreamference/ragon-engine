@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "backend/device.hpp"
+#include "backend/device_blocks.hpp"
 #include "core/glm53/w8.cuh"
 #include "core/glm53_config.hpp"
 
@@ -107,13 +108,13 @@ class Glm53Weights {
   // payload of another length (before any device memory is taken), and in kW8 on a matrix with a NaN or an infinity.
   Glm53Weights(const std::string& dir, const Glm53Config& cfg, const Glm53Stage& stage, Glm53WeightFormat format,
                const std::vector<std::string>& local_shards = {});
-  ~Glm53Weights();
   // Only the layers' kinds, no tensor and no device memory: what the model's scratch and session sizing read
   // (tests without a checkpoint).
   static Glm53Weights shape_only(const Glm53Config& cfg, const Glm53Stage& stage);
   // The plan of the same load from the checkpoint's headers (no device memory is touched).
   static Glm53LoadPlan plan(const std::string& dir, const Glm53Config& cfg, const Glm53Stage& stage,
                             Glm53WeightFormat format, const std::vector<std::string>& local_shards = {});
+  ~Glm53Weights();
   Glm53Weights(const Glm53Weights&) = delete;
   Glm53Weights& operator=(const Glm53Weights&) = delete;
 
@@ -136,7 +137,7 @@ class Glm53Weights {
   Glm53Matrix embed_, lm_head_;
   const gpu::bf16* norm_ = nullptr;
   size_t bytes_ = 0, held_ = 0;
-  std::vector<void*> allocations_;
+  gpu::DeviceBlocks allocations_;
   struct Packed {  // a matrix packed on the stream, its scales still to be checked
     std::string name;
     const float* scales;

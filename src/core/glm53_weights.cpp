@@ -203,10 +203,8 @@ void* Glm53Weights::take(size_t bytes) {
   return planning_ ? nullptr : up_->alloc(bytes);
 }
 
-Glm53Weights::~Glm53Weights() {
-  up_.reset();  // a load that threw: its copies into the blocks end first
-  for (void* p : allocations_) gpu::device_free(p);
-}
+// Members in reverse: an unfinished load's uploader waits for its copies, then the blocks are freed.
+Glm53Weights::~Glm53Weights() = default;
 
 const TensorView& Glm53Weights::checked(const Checkpoint& ck, const std::string& name, const char* dtype,
                                        std::initializer_list<int64_t> shape) const {

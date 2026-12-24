@@ -180,7 +180,10 @@ struct Nvjpeg {
     if (!create || !state_create || !info || !decode) return;
     if (create(&h) != NVJPEG_STATUS_SUCCESS) return;
     if (state_create(h, &st) != NVJPEG_STATUS_SUCCESS) return;
-    if (gpu::stream_create(&stream, gpu::kStreamNonBlocking) != gpu::kSuccess) return;
+    if (gpu::stream_create(&stream, gpu::kStreamNonBlocking) != gpu::kSuccess) {
+      (void)gpu::last_error();  // the CPU decodes; the next check of launches must not see this
+      return;
+    }
     ok = true;
   }
 };
@@ -202,7 +205,10 @@ bool decode_jpeg_gpu(const std::string& bytes, DecodedImage& img, bool pixels) {
   if (!pixels) return true;
   const size_t plane = size_t(w[0]) * h[0];
   uint8_t* d = nullptr;
-  if (gpu::device_alloc(&d, plane * 3) != gpu::kSuccess) return false;
+  if (gpu::device_alloc(&d, plane * 3) != gpu::kSuccess) {
+    (void)gpu::last_error();
+    return false;
+  }
   nvjpegImage_t out{};
   for (int c = 0; c < 3; ++c) {
     out.channel[c] = d + plane * c;

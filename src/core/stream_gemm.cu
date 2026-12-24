@@ -19,6 +19,7 @@
 // g, g + 8, g + 16, g + 24. The MMA's K index is permuted so that each lane's fragments are those
 // contiguous values: logical k {2t, 2t+1, 2t+8, 2t+9} of step s are physical 32t + 4s + {0, 1, 2, 3},
 // for the weights (A) and the activations (B) alike.
+#include "backend/error.hpp"
 #include "core/kernels.cuh"
 #include "core/launch.cuh"
 #include "core/lora_kernels.cuh"
@@ -840,8 +841,11 @@ float* split_buffer(size_t floats) {
   static size_t cap = 0;
   if (floats > cap) {
     if (buf) cudaFree(buf);
-    cap = std::max(floats, size_t(8) << 20);
-    if (cudaMalloc(&buf, cap * sizeof(float)) != cudaSuccess) throw std::runtime_error("stream_gemm: split buffer");
+    buf = nullptr, cap = 0;  // a refused allocation leaves no buffer, and the next call asks again
+    const size_t want = std::max(floats, size_t(8) << 20);
+    const cudaError_t e = cudaMalloc(&buf, want * sizeof(float));
+    if (e != cudaSuccess) gpu::throw_error(e, "stream_gemm: split buffer");
+    cap = want;
   }
   return buf;
 }
@@ -948,7 +952,7 @@ void launch64(const __half* x, const float* xinv, int M, const StreamTarget* t, 
   pr.count = n;
   static const cudaError_t set = cudaFuncSetAttribute(stream_gemm64_kernel<NT, FMT, STAGES, PF>,
                                                       cudaFuncAttributeMaxDynamicSharedMemorySize, int(L::kBytes));
-  if (set != cudaSuccess) throw std::runtime_error(std::string("stream_gemm64: ") + cudaGetErrorString(set));
+  if (set != cudaSuccess) gpu::throw_error(set, "stream_gemm64");
   static const int sms = [] {
     int d = 0, n = 0;
     cudaGetDevice(&d);
@@ -1002,7 +1006,7 @@ void dispatch(const __half* x, const float* xinv, int M, const StreamTarget* t, 
   else if (M <= 56) launch64_f<7, FP4>(x, xinv, M, t, n, K, s);
   else launch64_f<8, FP4>(x, xinv, M, t, n, K, s);
   const cudaError_t e = cudaGetLastError();
-  if (e != cudaSuccess) throw std::runtime_error(std::string("stream_gemm: ") + cudaGetErrorString(e));
+  if (e != cudaSuccess) gpu::throw_error(e, "stream_gemm");
 }
 
 // Row-major checkpoint layout -> tiled layout, one thread per 16-byte piece of the output.
@@ -2159,34 +2163,34 @@ void retile_nvfp4_coded(const uint8_t* w, const uint8_t* wscale, const uint8_t* 
   retile_nvfp4_coded_scales_kernel<<<grid_of(static_cast<size_t>(N / 16) * (K / kChunk)), 256, 0, s>>>(
       wscale, code_of_dev, out, raw_scales, N, K);
   const cudaError_t e = cudaGetLastError();
-  if (e != cudaSuccess) throw std::runtime_error(std::string("retile_nvfp4_coded: ") + cudaGetErrorString(e));
+  if (e != cudaSuccess) gpu::throw_error(e, "retile_nvfp4_coded");
 }
 
 void retile_nvfp4(const uint8_t* w, const uint8_t* wscale, uint8_t* out, int N, int K, cudaStream_t s) {
   check_shape(N, K, "retile_nvfp4");
   retile_nvfp4_kernel<<<grid_of(static_cast<size_t>(N / 16) * (K / kChunk) * 64), 256, 0, s>>>(w, wscale, out, N, K);
   const cudaError_t e = cudaGetLastError();
-  if (e != cudaSuccess) throw std::runtime_error(std::string("retile_nvfp4: ") + cudaGetErrorString(e));
+  if (e != cudaSuccess) gpu::throw_error(e, "retile_nvfp4");
 }
 
 void retile_fp8(const uint8_t* w, uint8_t* out, int N, int K, cudaStream_t s) {
   check_shape(N, K, "retile_fp8");
   retile_fp8_kernel<<<grid_of(static_cast<size_t>(N / 16) * (K / kChunk) * 128), 256, 0, s>>>(w, out, N, K);
   const cudaError_t e = cudaGetLastError();
-  if (e != cudaSuccess) throw std::runtime_error(std::string("retile_fp8: ") + cudaGetErrorString(e));
+  if (e != cudaSuccess) gpu::throw_error(e, "retile_fp8");
 }
 
 void dequant_tiled_nvfp4(const uint8_t* tw, float scale2, __nv_bfloat16* out, int N, int K, cudaStream_t s,
                          const uint8_t* raw_scales) {
   dequant_tiled_nvfp4_kernel<<<grid_of(static_cast<size_t>(N) * K / 2), 256, 0, s>>>(tw, scale2, out, N, K, raw_scales);
   const cudaError_t e = cudaGetLastError();
-  if (e != cudaSuccess) throw std::runtime_error(std::string("dequant_tiled_nvfp4: ") + cudaGetErrorString(e));
+  if (e != cudaSuccess) gpu::throw_error(e, "dequant_tiled_nvfp4");
 }
 
 void dequant_tiled_fp8(const uint8_t* tw, float wscale, __nv_bfloat16* out, int N, int K, cudaStream_t s) {
   dequant_tiled_fp8_kernel<<<grid_of(static_cast<size_t>(N) * K), 256, 0, s>>>(tw, wscale, out, N, K);
   const cudaError_t e = cudaGetLastError();
-  if (e != cudaSuccess) throw std::runtime_error(std::string("dequant_tiled_fp8: ") + cudaGetErrorString(e));
+  if (e != cudaSuccess) gpu::throw_error(e, "dequant_tiled_fp8");
 }
 
 void rmsnorm_half(const float* x, const __nv_bfloat16* w, float* out, __half* xh, float* xinv, int rows, int H, float eps,
@@ -2253,7 +2257,7 @@ void stream_gemm_gather_nvfp4(const __half* x, const float* xinv, int M, const u
   else if (M <= 32) launch_kernel("stream_gemm_gather", stream_gemm_gather_kernel<4>, grid, dim3(kWarps * 32), 0, s, x, xinv, M, pr, K);
   else launch_kernel("stream_gemm_gather", stream_gemm_gather_kernel<4, 2>, grid, dim3(kWarps * 32), 0, s, x, xinv, M, pr, K);
   const cudaError_t e = cudaGetLastError();
-  if (e != cudaSuccess) throw std::runtime_error(std::string("stream_gemm_gather: ") + cudaGetErrorString(e));
+  if (e != cudaSuccess) gpu::throw_error(e, "stream_gemm_gather");
 }
 
 void stream_gemm_multi(bool nvfp4, const __half* x, const float* xinv, int M, const StreamTarget* t, int n, int K,
