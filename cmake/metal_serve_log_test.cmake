@@ -1,9 +1,11 @@
 # host only: the Metal server's own source (src/serve/metal_serve.mm) over a stand-in model (tests/metal_standin), and
 # tests/server/test_cache_break.py on it. The CUDA build includes it, for the libraries; a Mac runs the same test on the
-# real server. The one Objective-C word in the file, @autoreleasepool, is taken out.
+# real server. The two Objective-C words in the file are changed: @autoreleasepool is taken out, #import is #include, since
+# GCC warns about it.
 set(metal_serve ${CMAKE_CURRENT_BINARY_DIR}/metal_serve_log_test/metal_serve.cpp)
 file(READ ${CMAKE_CURRENT_SOURCE_DIR}/src/serve/metal_serve.mm source)
 string(REPLACE "@autoreleasepool {" "{" source "${source}")
+string(REPLACE "#import " "#include " source "${source}")
 file(CONFIGURE OUTPUT ${metal_serve} CONTENT "${source}" @ONLY)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS src/serve/metal_serve.mm)
 add_executable(ragon-metal-serve-standin ${metal_serve} src/serve/api.cpp src/serve/session_store.cpp
