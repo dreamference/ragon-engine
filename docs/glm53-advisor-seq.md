@@ -185,12 +185,17 @@ much is missing. While it loads and serves it exits with the same code once MemA
   Freed pages wait there for the next allocation on that CPU, and neither MemFree nor MemAvailable counts them. A box that
   has run for a while has 1,900 to 2,800 MiB in them, one whose lists were just emptied under 1,000. They fill and empty
   while a stage runs, and MemAvailable then falls or rises by as much with nothing taken or given back; the sum of the two
-  stays. The memory is free: an allocation that finds too little free empties the lists of every CPU before it fails. They
-  are read with the watermarks, before and after, and the lower counts. A kernel that does not print them gives 0.
+  stays. They are read with the watermarks, before and after, and the lower counts. A kernel that does not print them gives 0.
+- The credit for `parked` is an estimate for the host as a whole, not memory that every request can have. A request cannot use
+  pages in another CPU's list, in a zone or on a node it may not take from, or in smaller pieces than it asks for, unless the
+  kernel first moves them back to the common free pages. The kernel does that in some cases only. A request that may not wait,
+  that is tried once, or whose search for memory to reclaim finds none can fail with these pages still in the lists. The GPU
+  driver makes requests of these kinds too.
 - Programs that read MemAvailable alone do not see that memory. earlyoom is one, and stops other programs at 5 % (6,227 MiB
   on a DGX Spark), so the stage's own limit of 8,192 MiB stays on MemAvailable alone. That is why no more than 2,048 MiB
-  (10,240 less 8,192) of the lists count at a start. Lists that grow by more than that after it, less what the plan did not
-  use, end the stage with code 75 although the memory is free.
+  (10,240 less 8,192) of the lists count at a start: it is the largest credit that keeps the projected MemAvailable at 8,192
+  when the start fits exactly and the lists stay as they are. After such a start one more MiB in the lists can end the stage
+  with code 75. With a smaller credit, or a plan that is not used in full, the lists can grow by that much more first.
 - `plan` is the weights, the load's staging, the scratch, the conversations, the reuse store and the GPU runtime's own
   memory. Each side is counted in whole MiB, the plan and `cold` rounded up, `available` and `parked` down.
 
