@@ -176,3 +176,4 @@
 /tests/server/tiny_repetition.py @dreamference/engine
 /tests/server/tiny_fairness.py @dreamference/engine
 /tests/server/tiny_prefix_store.py @dreamference/engine
+/tests/server/tiny_kv_fp8.py @dreamference/engine
