@@ -53,9 +53,12 @@ inline std::string refuse_load(long avail_mb, size_t planned, long reserve_mb = 
 
 // The least dedicated capacity DXGI may report, in MiB: 256 below 96 GiB, as a box set to 96 GiB has read 95.8 GiB.
 inline constexpr long kCarveOutMb = 96 * 1024 - 256;
+// What a stage leaves free of the dedicated segment: the desktop's share, the driver's headroom and what the plan does
+// not count. So nothing more is set aside for other programs; only what they are measured to hold is not free.
 inline constexpr long kDedicatedReserveMb = 12288;
-// What other processes are taken to hold in the dedicated segment when the counter shows less.
-inline constexpr long kAdapterUseMb = 256;
+// What the page file size a refusal names has above the shortfall: the packed check's rows (512 MiB at 4,096 tokens),
+// a peak up to 256 MiB above the plan, and other programs' changes between two readings (75 MiB measured).
+inline constexpr long kPageFileSpareMb = 1024;
 
 // What a stage's box has, in MiB, read before the weights load; -1 is unreadable. `dedicated` is a Windows box, whose
 // stage lives in the adapter's dedicated segment: the segment, host memory and system commit are three limits, none of
@@ -68,6 +71,7 @@ struct StageMemory {
   bool dedicated = false;
   long dedicated_total_mb = -1;
   long process_commit_mb = -1;
+  long page_file_mb = -1;  // the page files' size now; unknown in another box's receipt
 
   // Why the dedicated segment, once read, is too small for any stage; empty at 98,048 MiB and above.
   std::string carve_out_refusal() const {
@@ -86,10 +90,9 @@ struct StageMemory {
     if (commit_mb < 0) return "cannot read available system commit; the stage does not load without it";
     if (std::string why = carve_out_refusal(); !why.empty()) return why;
     std::ostringstream o;
-    const long free_mb = std::min(dedicated_mb, dedicated_total_mb - kAdapterUseMb);
-    if (const int64_t lack = short_by(free_mb, planned, kDedicatedReserveMb); lack > 0) {
+    if (const int64_t lack = short_by(dedicated_mb, planned, kDedicatedReserveMb); lack > 0) {
       o << "dedicated GPU memory: the stage plans " << whole_mb(planned) << " MiB and must leave " << kDedicatedReserveMb
-        << " MiB free, but only " << free_mb << " of " << dedicated_total_mb << " MiB is free: short by " << lack
+        << " MiB free, but only " << dedicated_mb << " of " << dedicated_total_mb << " MiB is free: short by " << lack
         << " MiB, which would spill into shared memory. Close what else uses the GPU, or move the cut.";
       return o.str();
     }
@@ -99,16 +102,21 @@ struct StageMemory {
         << kStartReserveMb - host_mb << " MiB. Close other programs.";
       return o.str();
     }
-    // Windows charges dedicated allocations to the system commit as well.
-    if (const int64_t lack = short_by(commit_mb, planned, kStartReserveMb); lack > 0) {
-      o << "system commit: the stage plans " << whole_mb(planned) << " MiB and must leave " << kStartReserveMb
-        << " MiB, but only " << commit_mb << " MiB is available: short by " << lack
-        << " MiB. Enlarge the page file by at least that much.";
+    return commit_refusal(planned);
+  }
+
+  // Why the box cannot commit `bytes` more, the plan and what the caller holds beside it; empty when it can. Windows
+  // charges dedicated allocations to the system commit as well.
+  std::string commit_refusal(size_t bytes) const {
+    std::ostringstream o;
+    if (const int64_t lack = short_by(commit_mb, bytes, kStartReserveMb); lack > 0) {
+      o << "system commit: the stage plans " << whole_mb(bytes) << " MiB and must leave " << kStartReserveMb
+        << " MiB, but only " << commit_mb << " MiB is available: short by " << lack << " MiB. " << page_file_advice(lack);
       return o.str();
     }
     if (process_commit_mb < 0) return "cannot read available process commit; the stage does not load without it";
-    if (const int64_t lack = short_by(process_commit_mb, planned, kStartReserveMb); lack > 0) {
-      o << "process commit: the stage plans " << whole_mb(planned) << " MiB and must leave " << kStartReserveMb
+    if (const int64_t lack = short_by(process_commit_mb, bytes, kStartReserveMb); lack > 0) {
+      o << "process commit: the stage plans " << whole_mb(bytes) << " MiB and must leave " << kStartReserveMb
         << " MiB, but this process can commit only " << process_commit_mb << " MiB: short by " << lack
         << " MiB. Check the process or job memory limit.";
       return o.str();
@@ -122,6 +130,25 @@ struct StageMemory {
  private:
   // Rounded up without adding to `bytes`, which would wrap in size_t's last MiB.
   static int64_t whole_mb(size_t bytes) { return int64_t(bytes >> 20) + ((bytes & ((size_t(1) << 20) - 1)) != 0); }
+  // Windows grows a page file of automatic size only once memory is short, and a load has run out of commit first. So
+  // the person sets the size: what the file has now, the shortfall and the spare, in whole GiB.
+  std::string page_file_advice(int64_t lack) const {
+    std::ostringstream o;
+    if (page_file_mb < 0) {
+      o << "Enlarge that computer's page file by at least " << lack + kPageFileSpareMb << " MB";
+    } else {
+      o << "The page file is " << page_file_mb << " MB now";
+    }
+    o << ". The size that Windows manages does not grow in time for this load. In Windows, open System, Advanced system "
+         "settings, Performance, Settings, Advanced, Virtual memory, Change. Turn off the automatic size and choose "
+         "Custom size";
+    if (page_file_mb >= 0) {
+      const int64_t size = (page_file_mb + lack + kPageFileSpareMb + 1023) / 1024 * 1024;
+      o << ", then enter " << size << " MB as both the initial and the maximum size";
+    }
+    o << ".";
+    return o.str();
+  }
   static int64_t short_by(long avail_mb, size_t planned, long reserve_mb) {
     return whole_mb(planned) + reserve_mb - avail_mb;
   }

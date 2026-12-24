@@ -169,8 +169,11 @@ void check_host_rows(StageMemory memory, size_t planned) {
     low.*field = kStartReserveMb + long((planned + rows + (1 << 20) - 1) >> 20);
     PackedPressure{}.admit(low, planned, 0, rows);
     --(low.*field);
-    must_refuse("insufficient commit for the plan and the check's rows",
-                [&] { PackedPressure{}.admit(low, planned, 0, rows); });
+    const std::string why = low.commit_refusal(planned + rows);
+    require(low.refusal(planned).empty() && why.find("short by 1 MiB") != std::string::npos &&
+                (why.find("page file") != std::string::npos) == (field == &StageMemory::commit_mb),
+            "commit for the check's rows is not refused in the stage's own words");
+    must_refuse(why.c_str(), [&] { PackedPressure{}.admit(low, planned, 0, rows); });
   }
 }
 
@@ -240,6 +243,51 @@ void check_measured_gpu() {
   }
 }
 
+// A page file one MiB too small refuses either half and names the setting and the size to enter. That size admits.
+void check_page_file() {
+  const std::string front(64, 'a');
+  for (int stage : {0, 1}) {
+    auto box = measured_box();
+    box.page_file_mb = 30720;
+    const size_t planned = packed_stage_peak(stage);
+    const long need = long((planned + (1 << 20) - 1) >> 20) + kStartReserveMb, lack = need - box.commit_mb;
+    require(lack == (stage ? 40134 : 40672), "the shortfall of the measured box changed");
+    const std::string why =
+        "system commit: the stage plans " + std::string(stage ? "85145" : "85683") +
+        " MiB and must leave 10240 MiB, but only 55251 MiB is available: short by " + std::to_string(lack) +
+        " MiB. The page file is 30720 MB now. The size that Windows manages does not grow in time for this load. In "
+        "Windows, open System, Advanced system settings, Performance, Settings, Advanced, Virtual memory, Change. Turn "
+        "off the automatic size and choose Custom size, then enter 72704 MB as both the initial and the maximum size.";
+    must_refuse(why.c_str(), [&] { packed_receipt(stage, "pinned", box, 0, 10000, front); });
+    auto resized = [&](long page_file_mb) {
+      auto changed = box;
+      const long more = page_file_mb - box.page_file_mb;
+      changed.page_file_mb += more;
+      changed.commit_mb += more;
+      changed.process_commit_mb += more;
+      return changed;
+    };
+    // The size named leaves room for the rows of the longest prompt beside the plan.
+    PackedPressure{}.admit(resized(72704), planned, 0, size_t(512) << 20);
+    packed_receipt(stage, "pinned", resized(30720 + lack), 0, 10000, front);
+    const auto one_less = resized(30720 + lack - 1);
+    require(one_less.refusal(planned).find("short by 1 MiB. The page file is " + std::to_string(30720 + lack - 1)) !=
+                std::string::npos,
+            "a page file one MiB too small was admitted");
+    // A box with less commit left than the reserve alone is told the same.
+    auto tiny = box;
+    tiny.page_file_mb = 4096;
+    tiny.commit_mb = tiny.process_commit_mb = kStartReserveMb - 1;
+    must_refuse(tiny.commit_refusal(planned).c_str(), [&] { packed_receipt(stage, "pinned", tiny, 0, 10000, front); });
+    // The other computer's receipt does not hold its page file, so no size is made up for it.
+    box.page_file_mb = -1;
+    const auto peer = box.refusal(planned);
+    require(peer.find("Enlarge that computer's page file by at least " + std::to_string(lack + kPageFileSpareMb) +
+                      " MB.") != std::string::npos && peer.find("enter") == std::string::npos,
+            "a peer's shortfall names a size");
+  }
+}
+
 void check_peer_origin(StageMemory memory) {
   const std::string front(64, 'a'), back(64, 'b');
   for (int stage : {0, 1}) {
@@ -280,6 +328,7 @@ int main(int argc, char** argv) try {
     check_dedicated_usage(memory, planned);
     check_host_rows(memory, planned);
     check_measured_gpu();
+    check_page_file();
     return 0;
   }
   if (argc == 2 && std::string(argv[1]) == "peer") {
