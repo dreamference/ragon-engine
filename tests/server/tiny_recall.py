@@ -161,18 +161,24 @@ def add_block(t: Tensors, layer: str) -> None:
         t.bf16(layer + "mlp." + name + ".weight", [rows, cols])
 
 
-def write_blank(directory: Path, max_context: int, vocab: int, eos: int) -> None:
-    """A target of zeros with one full-attention layer, for tests that look only at the prompt; without a tokenizer."""
-    write_config(directory, max_context, vocab, eos, ["full_attention"])
-    t, width = Tensors(), QUERY_HEADS * HEAD_DIM
-    t.bf16("model.norm.weight", [HIDDEN])
-    layer = "model.layers.0."
-    add_block(t, layer)
+def add_blank_attention(t: Tensors, layer: str) -> None:
+    """A full-attention layer that adds nothing."""
+    width = QUERY_HEADS * HEAD_DIM
     for name in ("q_norm", "k_norm"):
         t.bf16(layer + "self_attn." + name + ".weight", [HEAD_DIM])
     for name, rows, cols in (("q_proj", 2 * width, HIDDEN), ("k_proj", HEAD_DIM, HIDDEN), ("v_proj", HEAD_DIM, HIDDEN),
                              ("o_proj", HIDDEN, width)):
         t.fp8(layer + "self_attn." + name, [rows, cols], 1.0, {})
+
+
+def write_blank(directory: Path, max_context: int, vocab: int, eos: int) -> None:
+    """A target of zeros with one full-attention layer, for tests that look only at the prompt; without a tokenizer."""
+    write_config(directory, max_context, vocab, eos, ["full_attention"])
+    t = Tensors()
+    t.bf16("model.norm.weight", [HIDDEN])
+    layer = "model.layers.0."
+    add_block(t, layer)
+    add_blank_attention(t, layer)
     t.write(directory, holes={"model.embed_tokens.weight": [vocab, HIDDEN], "lm_head.weight": [vocab, HIDDEN]})
 
 
@@ -183,16 +189,17 @@ def word_ids(words: dict) -> dict:
 
 
 def write_target(directory: Path, max_context: int, twins: str = "", trap: str = "", tag: tuple = (), then: str = "A",
-                 words: dict | None = None) -> None:
+                 words: dict | None = None, blank_around: bool = False) -> None:
     """`twins`: for each symbol another character with the same weights, so the two always score the same. `trap`: the
     symbol after which one token that is never written, "!", scores minus infinity. `tag`: the
     tokens that "</think>" follows. The walk then goes on as from `then`, and an answer's end is a token of its own that
     ends the line, STOP_LINE, in place of the end of the turn. `words`: for a symbol the text of the token that is
-    written for it, or None for the end of the turn."""
+    written for it, or None for the end of the turn. `blank_around`: the attention layer stands between two others that
+    add nothing."""
     ids = word_ids(words or {})
     directory.mkdir(parents=True, exist_ok=True)
     write_tokenizer(directory, (STOP_LINE, *filter(None, (words or {}).values())) if tag else ())
-    write_config(directory, max_context, VOCAB, EOS, ["linear_attention", "full_attention"])
+    write_config(directory, max_context, VOCAB, EOS, ["linear_attention", *["full_attention"] * (3 if blank_around else 1)])
     t = Tensors()
     answers = [ids.get(symbol, ord(symbol)) for symbol in SYMBOLS] + [LINE if tag else EOS]
 
@@ -215,8 +222,10 @@ def write_target(directory: Path, max_context: int, twins: str = "", trap: str =
            | ({ord("!") * HIDDEN + TRAP: -4.0} if trap else {})
            # The drafter shares this head: its flag gives the tag and the line's end the score of a symbol.
            | ({THINK_END * HIDDEN + TAG: 8.0, THINK_END * HIDDEN + FLAG: 1.0, LINE * HIDDEN + FLAG: 1.0} if tag else {}))
-    for layer in ("model.layers.0.", "model.layers.1."):
-        add_block(t, layer)
+    for layer in range(4 if blank_around else 2):
+        add_block(t, f"model.layers.{layer}.")
+    for layer in (1, 3) if blank_around else ():
+        add_blank_attention(t, f"model.layers.{layer}.")
 
     # Where the walk came from, in the first DeltaNet head. Every symbol has the same key and query, so its value takes
     # nine tenths of the state from the ones before it. The output gate is shut for the last symbol itself.
@@ -237,7 +246,7 @@ def write_target(directory: Path, max_context: int, twins: str = "", trap: str =
     t.bf16(linear + "norm.weight", [LINEAR_DIM], dict.fromkeys(range(LINEAR_DIM), 1.0))
 
     # The lookup, the same in all six heads. A match scores 16 after the norms, anything else 0.
-    attention, width = "model.layers.1.self_attn.", QUERY_HEADS * HEAD_DIM
+    attention, width = f"model.layers.{2 if blank_around else 1}.self_attn.", QUERY_HEADS * HEAD_DIM
     t.bf16(attention + "q_norm.weight", [HEAD_DIM])
     t.bf16(attention + "k_norm.weight", [HEAD_DIM])
     t.fp8(attention + "q_proj", [2 * width, HIDDEN], 1.0,  # each head's query, then its gate (zero: a half)
