@@ -381,6 +381,7 @@ void starts(const std::string& config_dir) {
     size_t store_mb;
     long starts_mb;
     size_t plan;
+    bool split = false;  // one conversation on every box
   } rows[] = {{"box 0, bf16, no drafts", 0, kBf16, 65536, 0, 0, 103007, 97272950988},
               {"box 0, bf16, drafts", 0, kBf16, 65536, 3, 0, 103241, 97517760828},
               {"box 0, bf16, drafts and a store", 0, kBf16, 65536, 3, 2048, 105309, 99686215996},
@@ -393,6 +394,12 @@ void starts(const std::string& config_dir) {
               {"box 1, w8, no drafts", 1, kW8, 65536, 0, 0, 100428, 94568848142},
               {"box 1, w8, drafts", 1, kW8, 65536, 3, 0, 106915, 101370941660},
               {"box 1, w8, drafts and a store", 1, kW8, 65536, 3, 1712, 107267, 101739402390},
+              // A store without drafts keeps the four conversations, and a split holds one.
+              {"box 1, bf16, a store", 1, kBf16, 65536, 0, 1712, 104876, 99232229502},
+              {"box 1, w8, a store", 1, kW8, 65536, 0, 1712, 102157, 96381541134},
+              {"box 1, bf16, one conversation", 1, kBf16, 65536, 0, 0, 101910, 96121922602, true},
+              {"box 1, w8, one conversation", 1, kW8, 65536, 0, 0, 99191, 93271234234, true},
+              {"box 1, bf16, one conversation and a store", 1, kBf16, 65536, 0, 1712, 103638, 97934615594, true},
               // Drafts alone: four conversations and no replay rows, which are 128 KiB more. Here that is 1 MiB of start.
               {"box 1, bf16, drafts, 65,576 tokens", 1, kBf16, 65576, 3, 0, 109780, 104375141804}};
   for (const auto& r : rows) {
@@ -404,6 +411,7 @@ void starts(const std::string& config_dir) {
     s.weights = r.form;
     s.draft = r.draft;
     s.reuse_bytes = r.store_mb << 20;
+    s.split = r.split;
     const size_t plan = s.plan();
     const std::string less = advisor::refuse_load(r.starts_mb - 1, plan);
     check(advisor::refuse_load(r.starts_mb, plan).empty() && less.find("short by 1 MiB") != std::string::npos,
