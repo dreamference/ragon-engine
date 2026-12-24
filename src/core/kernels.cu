@@ -1,3 +1,4 @@
+#include "backend/error.hpp"
 #include "core/kernels.cuh"
 #include "core/launch.cuh"
 #include "core/attention_body.cuh"
@@ -18,7 +19,7 @@ namespace ragon::kernels {
 namespace {
 
 void check(gpu::Error e, const char* what) {
-  if (e != gpu::kSuccess) throw std::runtime_error(std::string(what) + ": " + gpu::error_string(e));
+  if (e != gpu::kSuccess) gpu::throw_error(e, what);
 }
 
 #define RAGON_LAUNCH_CHECK(name) check(gpu::last_error(), name)

@@ -16,6 +16,7 @@
 // the tile; cuBLAS's kernel on the drafter's fc took the same order (bench/micro/gemm_bf16_vs_cublas.cu: bit
 // for bit at 33 to 4,096 rows before cuBLAS left the link). No split-K, so a row's result does not depend
 // on M or on the rows beside it.
+#include "backend/error.hpp"
 #include "core/kernels.cuh"
 
 #include <cuda.h>
@@ -223,7 +224,7 @@ void gemm_bf16(const __nv_bfloat16* x, int M, const __nv_bfloat16* w, float* y, 
     throw std::runtime_error("gemm_bf16: x and W must be 16-byte aligned");
   launch_tma<256, 128, 64, 2, 4, 4, 2>(x, M, w, y, N, K, s);
   const cudaError_t e = cudaGetLastError();
-  if (e != cudaSuccess) throw std::runtime_error(std::string("gemm_bf16: ") + cudaGetErrorString(e));
+  if (e != cudaSuccess) gpu::throw_error(e, "gemm_bf16");
 }
 
 }  // namespace ragon::kernels

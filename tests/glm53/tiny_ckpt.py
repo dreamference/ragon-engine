@@ -99,6 +99,8 @@ def main() -> int:
     c["indexer_types"] = ["full"] * 5
     good = synth_ckpt.build(c, np.random.default_rng(2026122212))
     synth_ckpt.write(os.path.join(out, "good"), good, config)
+    synth_ckpt.write(os.path.join(out, "mtp"), good, config)  # the same with the draft layer
+    synth_ckpt.write_mtp(os.path.join(out, "mtp"), c, np.random.default_rng(2026122045))
     packed = {}
     for name, bits in good.items():
         if bits.dtype == np.uint16 and bits.ndim == 2:

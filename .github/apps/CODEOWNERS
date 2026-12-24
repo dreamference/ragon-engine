@@ -102,6 +102,8 @@
 /src/advisor/pair_run.cpp @dreamference/engine
 /src/advisor/pair_run.hpp @dreamference/engine
 /src/backend/error.hpp @dreamference/engine
+/src/backend/device_blocks.hpp @dreamference/engine
+/src/backend/metal/memory_error.hpp @dreamference/engine
 /bench/glm53_linear/bench.cu @dreamference/engine
 /bench/glm53_linear/bench_faults.py @dreamference/engine
 /bench/glm53_linear/bench_fixture.cpp @dreamference/engine
@@ -153,7 +155,9 @@
 /tests/glm53/tiny_ckpt.py @dreamference/engine
 /tests/glm53/w8_pack.py @dreamference/engine
 /tests/glm53_judge_tests.cpp @dreamference/engine
-/tests/glm53_load_memory_tests.cpp @dreamference/engine
+/tests/load_memory_tests.cpp @dreamference/engine
+/tests/load_memory_packed.cu @dreamference/engine
+/tests/tiny_load_ckpts.py @dreamference/engine
 /tests/glm53_loader_tests.cu @dreamference/engine
 /tests/glm53_w8_tests.cu @dreamference/engine
 /src/serve/json_stream.hpp @dreamference/engine
