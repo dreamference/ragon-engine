@@ -236,7 +236,8 @@ struct OwnDir {
 };
 
 // The load plan counts the three scratch slots the BF16 expert conversion uses, and the stage's plan counts the head's
-// logits on the device and on the host.
+// logits on the device and on the host. Beside the weights it is the larger of the load's buffers, which are freed
+// before the run's are taken, and the run's: enough conversations put the run's above them, none leave the load's.
 void admission_plan(const Glm53Config& c, const std::string& config_dir) {
   namespace fs = std::filesystem;
   std::string used;
@@ -254,12 +255,17 @@ void admission_plan(const Glm53Config& c, const std::string& config_dir) {
       check(lp.transient == Uploader::staging_bytes() + slot0 + (size_t(64) << 20) + 4096,
             form + ": the load plan's transient bytes = staging + slots 0, 1 and 2 (" + std::to_string(lp.transient) +
                 ")");
-      const int K = 3, sessions = 0;
+      const int K = 3, sessions = 1000;
       const size_t held = advisor::Glm53StageModel::plan_bytes(dir, 44, 44, kChunk, kContext, sessions, f, -1, {}, K);
-      const size_t rest = lp.held + lp.transient + Glm53Model::scratch_plan(c, st, kChunk, kContext) +
+      const size_t rest = lp.held + Glm53Model::scratch_plan(c, st, kChunk, kContext) +
+                          sessions * Glm53Model::session_plan(c, st, kContext, K + 1) +
                           size_t(kChunk) * (c.hc_mult * c.hidden * 2 + 4) +
                           size_t(kChunk) * c.hidden * 2;  // rows, hidden
       const size_t logits = size_t(K + 1) * c.vocab * 4;
+      check(held > lp.held + lp.transient, form + ": the run's memory is above the load's buffers");
+      check(advisor::Glm53StageModel::plan_bytes(dir, 44, 44, kChunk, kContext, 0, f, -1, {}, K) ==
+                lp.held + lp.transient,
+            form + ": with no conversation the load's buffers are the larger");
       check(held == rest + 2 * logits, form + ": plan_bytes counts the logits twice, device and host: " +
                                            std::to_string(held - rest) + " v " + std::to_string(2 * logits));
     }
@@ -267,13 +273,13 @@ void admission_plan(const Glm53Config& c, const std::string& config_dir) {
   check(!fs::exists(used), "the test's own checkpoint directory is gone after the test (" + used + ")");
 }
 
-// A middle stage's plan, in both forms: its weights in that form, its load's scratch, its sessions and no logits. The
+// A middle stage's plan, in both forms: its weights in that form, its sessions (or its load's scratch) and no logits. The
 // KDA heads are doubled, so its largest matrix (128 MiB) is past slot 0's 64 MiB: only w8 passes it through the slot.
 void middle_plan(Glm53Config c, const std::string& config_dir) {
   c.kda_heads *= 2;
   const OwnDir own;
   const std::string dir = write_headers(c, config_dir, own.path);
-  const int L = c.layers - 3, sessions = 2;
+  const int L = c.layers - 3, sessions = 1000;
   const Glm53Stage st{1, L, L + 1, false, false, false};
   size_t planned[2] = {};
   for (Glm53WeightFormat f : {Glm53WeightFormat::kBf16, Glm53WeightFormat::kW8}) {
@@ -284,14 +290,15 @@ void middle_plan(Glm53Config c, const std::string& config_dir) {
     check(matrix == 2 * slot && lp.transient == Uploader::staging_bytes() + (w8 ? matrix : slot) + slot,
           form + ": the scratch of its load (" + std::to_string(lp.transient) + ")");
     planned[w8] = advisor::Glm53StageModel::plan_bytes(dir, L, L, kChunk, kContext, sessions, f, 1);
-    const size_t want = lp.held + lp.transient + Glm53Model::scratch_plan(c, st, kChunk, kContext) +
+    const size_t want = lp.held + Glm53Model::scratch_plan(c, st, kChunk, kContext) +
                         sessions * Glm53Model::session_plan(c, st, kContext, 0) +
                         size_t(kChunk) * (c.hc_mult * c.hidden * 2 + 4);
+    check(want > lp.held + lp.transient, form + ": the run's memory is above the load's buffers");
     check(planned[w8] == want, form + ": plan_bytes is this form's (" + std::to_string(planned[w8]) + " v " +
                                    std::to_string(want) + ")");
   }
-  // Four matrices of 128 MiB alone are 256 MiB smaller in w8; the slot they pass through takes 64 MiB of that.
-  check(planned[0] > planned[1] + (size_t(192) << 20), "a middle stage plans less in w8");
+  // Four matrices of 128 MiB alone are 256 MiB smaller in w8.
+  check(planned[0] > planned[1] + (size_t(256) << 20) - (size_t(1) << 20), "a middle stage plans less in w8");
 }
 
 // admission_plan touches nothing of the directory it runs in: run from a working directory of this run's own that
