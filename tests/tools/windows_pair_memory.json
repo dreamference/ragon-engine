@@ -1,0 +1,350 @@
+{
+ "planned_bytes": [
+  89844127744,
+  89280836352
+ ],
+ "cases": [
+  {
+   "name": "front: the measured box, 18 MiB in use",
+   "stage": 0,
+   "dedicated_mib": 98128,
+   "in_use_mib": 18,
+   "commit_mib": null,
+   "page_file_mib": null,
+   "refusal": ""
+  },
+  {
+   "name": "front: the measured box, 19 MiB in use",
+   "stage": 0,
+   "dedicated_mib": 98128,
+   "in_use_mib": 19,
+   "commit_mib": null,
+   "page_file_mib": null,
+   "refusal": ""
+  },
+  {
+   "name": "front: 200 MiB in use",
+   "stage": 0,
+   "dedicated_mib": 98128,
+   "in_use_mib": 200,
+   "commit_mib": null,
+   "page_file_mib": null,
+   "refusal": "dedicated GPU memory: the stage plans 85683 MiB and must leave 12288 MiB free, but only 97928 of 98128 MiB is free and other programs hold 200 MiB: short by 43 MiB, which would spill into shared memory. Close what else uses the GPU, or move the cut."
+  },
+  {
+   "name": "front: the last MiB over the driver margin",
+   "stage": 0,
+   "dedicated_mib": 98128,
+   "in_use_mib": 93,
+   "commit_mib": null,
+   "page_file_mib": null,
+   "refusal": ""
+  },
+  {
+   "name": "front: one MiB into the driver margin",
+   "stage": 0,
+   "dedicated_mib": 98128,
+   "in_use_mib": 94,
+   "commit_mib": null,
+   "page_file_mib": null,
+   "refusal": "packed load leaves less than the 64 MiB driver margin: other programs hold 94 MiB of the dedicated GPU memory. Close what else uses the GPU."
+  },
+  {
+   "name": "front: only the reserve left",
+   "stage": 0,
+   "dedicated_mib": 98128,
+   "in_use_mib": 157,
+   "commit_mib": null,
+   "page_file_mib": null,
+   "refusal": "packed load leaves less than the 64 MiB driver margin: other programs hold 157 MiB of the dedicated GPU memory. Close what else uses the GPU."
+  },
+  {
+   "name": "front: one MiB into the reserve",
+   "stage": 0,
+   "dedicated_mib": 98128,
+   "in_use_mib": 158,
+   "commit_mib": null,
+   "page_file_mib": null,
+   "refusal": "dedicated GPU memory: the stage plans 85683 MiB and must leave 12288 MiB free, but only 97970 of 98128 MiB is free and other programs hold 158 MiB: short by 1 MiB, which would spill into shared memory. Close what else uses the GPU, or move the cut."
+  },
+  {
+   "name": "front: the smallest box",
+   "stage": 0,
+   "dedicated_mib": 98048,
+   "in_use_mib": 0,
+   "commit_mib": null,
+   "page_file_mib": null,
+   "refusal": ""
+  },
+  {
+   "name": "front: the smallest box, last MiB",
+   "stage": 0,
+   "dedicated_mib": 98048,
+   "in_use_mib": 13,
+   "commit_mib": null,
+   "page_file_mib": null,
+   "refusal": ""
+  },
+  {
+   "name": "front: the smallest box, one MiB more",
+   "stage": 0,
+   "dedicated_mib": 98048,
+   "in_use_mib": 14,
+   "commit_mib": null,
+   "page_file_mib": null,
+   "refusal": "packed load leaves less than the 64 MiB driver margin: other programs hold 14 MiB of the dedicated GPU memory. Close what else uses the GPU."
+  },
+  {
+   "name": "front: a box one MiB too small",
+   "stage": 0,
+   "dedicated_mib": 98047,
+   "in_use_mib": 0,
+   "commit_mib": null,
+   "page_file_mib": null,
+   "refusal": "dedicated GPU memory: the adapter has 98047 MiB and the stage needs at least 98048 MiB. Set the dedicated GPU memory to 96 GiB."
+  },
+  {
+   "name": "front: a box set to 64 GiB",
+   "stage": 0,
+   "dedicated_mib": 65360,
+   "in_use_mib": 0,
+   "commit_mib": null,
+   "page_file_mib": null,
+   "refusal": "dedicated GPU memory: the adapter has 65360 MiB and the stage needs at least 98048 MiB. Set the dedicated GPU memory to 96 GiB."
+  },
+  {
+   "name": "front: the page file Windows chose",
+   "stage": 0,
+   "dedicated_mib": 98128,
+   "in_use_mib": 18,
+   "commit_mib": 55251,
+   "page_file_mib": 30720,
+   "refusal": "system commit: the stage plans 85683 MiB and must leave 10240 MiB, but only 55251 MiB is available: short by 40672 MiB. The page file is 30720 MB now. The size that Windows manages does not grow in time for this load. In Windows, open System, Advanced system settings, Performance, Settings, Advanced, Virtual memory, Change. Turn off the automatic size and choose Custom size, then enter 73728 MB as both the initial and the maximum size."
+  },
+  {
+   "name": "front: a page file of unknown size",
+   "stage": 0,
+   "dedicated_mib": 98128,
+   "in_use_mib": 18,
+   "commit_mib": 55251,
+   "page_file_mib": null,
+   "refusal": "system commit: the stage plans 85683 MiB and must leave 10240 MiB, but only 55251 MiB is available: short by 40672 MiB. Enlarge that computer's page file by at least 42720 MB. The size that Windows manages does not grow in time for this load. In Windows, open System, Advanced system settings, Performance, Settings, Advanced, Virtual memory, Change. Turn off the automatic size and choose Custom size."
+  },
+  {
+   "name": "front: the size named",
+   "stage": 0,
+   "dedicated_mib": 98128,
+   "in_use_mib": 18,
+   "commit_mib": 98259,
+   "page_file_mib": 73728,
+   "refusal": ""
+  },
+  {
+   "name": "front: a page file exactly enough",
+   "stage": 0,
+   "dedicated_mib": 98128,
+   "in_use_mib": 18,
+   "commit_mib": 95923,
+   "page_file_mib": 71392,
+   "refusal": ""
+  },
+  {
+   "name": "front: a page file one MiB too small",
+   "stage": 0,
+   "dedicated_mib": 98128,
+   "in_use_mib": 18,
+   "commit_mib": 95922,
+   "page_file_mib": 71391,
+   "refusal": "system commit: the stage plans 85683 MiB and must leave 10240 MiB, but only 95922 MiB is available: short by 1 MiB. The page file is 71391 MB now. The size that Windows manages does not grow in time for this load. In Windows, open System, Advanced system settings, Performance, Settings, Advanced, Virtual memory, Change. Turn off the automatic size and choose Custom size, then enter 73728 MB as both the initial and the maximum size."
+  },
+  {
+   "name": "front: a short GPU is named before a short page file",
+   "stage": 0,
+   "dedicated_mib": 98128,
+   "in_use_mib": 158,
+   "commit_mib": 55251,
+   "page_file_mib": 30720,
+   "refusal": "dedicated GPU memory: the stage plans 85683 MiB and must leave 12288 MiB free, but only 97970 of 98128 MiB is free and other programs hold 158 MiB: short by 1 MiB, which would spill into shared memory. Close what else uses the GPU, or move the cut."
+  },
+  {
+   "name": "front: a short page file is named before the driver margin",
+   "stage": 0,
+   "dedicated_mib": 98128,
+   "in_use_mib": 94,
+   "commit_mib": 55251,
+   "page_file_mib": 30720,
+   "refusal": "system commit: the stage plans 85683 MiB and must leave 10240 MiB, but only 55251 MiB is available: short by 40672 MiB. The page file is 30720 MB now. The size that Windows manages does not grow in time for this load. In Windows, open System, Advanced system settings, Performance, Settings, Advanced, Virtual memory, Change. Turn off the automatic size and choose Custom size, then enter 73728 MB as both the initial and the maximum size."
+  },
+  {
+   "name": "back: the measured box, 18 MiB in use",
+   "stage": 1,
+   "dedicated_mib": 98128,
+   "in_use_mib": 18,
+   "commit_mib": null,
+   "page_file_mib": null,
+   "refusal": ""
+  },
+  {
+   "name": "back: the measured box, 19 MiB in use",
+   "stage": 1,
+   "dedicated_mib": 98128,
+   "in_use_mib": 19,
+   "commit_mib": null,
+   "page_file_mib": null,
+   "refusal": ""
+  },
+  {
+   "name": "back: 200 MiB in use",
+   "stage": 1,
+   "dedicated_mib": 98128,
+   "in_use_mib": 200,
+   "commit_mib": null,
+   "page_file_mib": null,
+   "refusal": ""
+  },
+  {
+   "name": "back: the last MiB over the driver margin",
+   "stage": 1,
+   "dedicated_mib": 98128,
+   "in_use_mib": 631,
+   "commit_mib": null,
+   "page_file_mib": null,
+   "refusal": ""
+  },
+  {
+   "name": "back: one MiB into the driver margin",
+   "stage": 1,
+   "dedicated_mib": 98128,
+   "in_use_mib": 632,
+   "commit_mib": null,
+   "page_file_mib": null,
+   "refusal": "packed load leaves less than the 64 MiB driver margin: other programs hold 632 MiB of the dedicated GPU memory. Close what else uses the GPU."
+  },
+  {
+   "name": "back: only the reserve left",
+   "stage": 1,
+   "dedicated_mib": 98128,
+   "in_use_mib": 695,
+   "commit_mib": null,
+   "page_file_mib": null,
+   "refusal": "packed load leaves less than the 64 MiB driver margin: other programs hold 695 MiB of the dedicated GPU memory. Close what else uses the GPU."
+  },
+  {
+   "name": "back: one MiB into the reserve",
+   "stage": 1,
+   "dedicated_mib": 98128,
+   "in_use_mib": 696,
+   "commit_mib": null,
+   "page_file_mib": null,
+   "refusal": "dedicated GPU memory: the stage plans 85145 MiB and must leave 12288 MiB free, but only 97432 of 98128 MiB is free and other programs hold 696 MiB: short by 1 MiB, which would spill into shared memory. Close what else uses the GPU, or move the cut."
+  },
+  {
+   "name": "back: the smallest box",
+   "stage": 1,
+   "dedicated_mib": 98048,
+   "in_use_mib": 0,
+   "commit_mib": null,
+   "page_file_mib": null,
+   "refusal": ""
+  },
+  {
+   "name": "back: the smallest box, last MiB",
+   "stage": 1,
+   "dedicated_mib": 98048,
+   "in_use_mib": 551,
+   "commit_mib": null,
+   "page_file_mib": null,
+   "refusal": ""
+  },
+  {
+   "name": "back: the smallest box, one MiB more",
+   "stage": 1,
+   "dedicated_mib": 98048,
+   "in_use_mib": 552,
+   "commit_mib": null,
+   "page_file_mib": null,
+   "refusal": "packed load leaves less than the 64 MiB driver margin: other programs hold 552 MiB of the dedicated GPU memory. Close what else uses the GPU."
+  },
+  {
+   "name": "back: a box one MiB too small",
+   "stage": 1,
+   "dedicated_mib": 98047,
+   "in_use_mib": 0,
+   "commit_mib": null,
+   "page_file_mib": null,
+   "refusal": "dedicated GPU memory: the adapter has 98047 MiB and the stage needs at least 98048 MiB. Set the dedicated GPU memory to 96 GiB."
+  },
+  {
+   "name": "back: a box set to 64 GiB",
+   "stage": 1,
+   "dedicated_mib": 65360,
+   "in_use_mib": 0,
+   "commit_mib": null,
+   "page_file_mib": null,
+   "refusal": "dedicated GPU memory: the adapter has 65360 MiB and the stage needs at least 98048 MiB. Set the dedicated GPU memory to 96 GiB."
+  },
+  {
+   "name": "back: the page file Windows chose",
+   "stage": 1,
+   "dedicated_mib": 98128,
+   "in_use_mib": 18,
+   "commit_mib": 55251,
+   "page_file_mib": 30720,
+   "refusal": "system commit: the stage plans 85145 MiB and must leave 10240 MiB, but only 55251 MiB is available: short by 40134 MiB. The page file is 30720 MB now. The size that Windows manages does not grow in time for this load. In Windows, open System, Advanced system settings, Performance, Settings, Advanced, Virtual memory, Change. Turn off the automatic size and choose Custom size, then enter 73728 MB as both the initial and the maximum size."
+  },
+  {
+   "name": "back: a page file of unknown size",
+   "stage": 1,
+   "dedicated_mib": 98128,
+   "in_use_mib": 18,
+   "commit_mib": 55251,
+   "page_file_mib": null,
+   "refusal": "system commit: the stage plans 85145 MiB and must leave 10240 MiB, but only 55251 MiB is available: short by 40134 MiB. Enlarge that computer's page file by at least 42182 MB. The size that Windows manages does not grow in time for this load. In Windows, open System, Advanced system settings, Performance, Settings, Advanced, Virtual memory, Change. Turn off the automatic size and choose Custom size."
+  },
+  {
+   "name": "back: the size named",
+   "stage": 1,
+   "dedicated_mib": 98128,
+   "in_use_mib": 18,
+   "commit_mib": 98259,
+   "page_file_mib": 73728,
+   "refusal": ""
+  },
+  {
+   "name": "back: a page file exactly enough",
+   "stage": 1,
+   "dedicated_mib": 98128,
+   "in_use_mib": 18,
+   "commit_mib": 95385,
+   "page_file_mib": 70854,
+   "refusal": ""
+  },
+  {
+   "name": "back: a page file one MiB too small",
+   "stage": 1,
+   "dedicated_mib": 98128,
+   "in_use_mib": 18,
+   "commit_mib": 95384,
+   "page_file_mib": 70853,
+   "refusal": "system commit: the stage plans 85145 MiB and must leave 10240 MiB, but only 95384 MiB is available: short by 1 MiB. The page file is 70853 MB now. The size that Windows manages does not grow in time for this load. In Windows, open System, Advanced system settings, Performance, Settings, Advanced, Virtual memory, Change. Turn off the automatic size and choose Custom size, then enter 73728 MB as both the initial and the maximum size."
+  },
+  {
+   "name": "back: a short GPU is named before a short page file",
+   "stage": 1,
+   "dedicated_mib": 98128,
+   "in_use_mib": 696,
+   "commit_mib": 55251,
+   "page_file_mib": 30720,
+   "refusal": "dedicated GPU memory: the stage plans 85145 MiB and must leave 12288 MiB free, but only 97432 of 98128 MiB is free and other programs hold 696 MiB: short by 1 MiB, which would spill into shared memory. Close what else uses the GPU, or move the cut."
+  },
+  {
+   "name": "back: a short page file is named before the driver margin",
+   "stage": 1,
+   "dedicated_mib": 98128,
+   "in_use_mib": 632,
+   "commit_mib": 55251,
+   "page_file_mib": 30720,
+   "refusal": "system commit: the stage plans 85145 MiB and must leave 10240 MiB, but only 55251 MiB is available: short by 40134 MiB. The page file is 30720 MB now. The size that Windows manages does not grow in time for this load. In Windows, open System, Advanced system settings, Performance, Settings, Advanced, Virtual memory, Change. Turn off the automatic size and choose Custom size, then enter 73728 MB as both the initial and the maximum size."
+  }
+ ]
+}

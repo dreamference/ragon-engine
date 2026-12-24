@@ -292,6 +292,31 @@ void check_page_file() {
   }
 }
 
+// The product's planner reads the same file, byte for byte: both give every box the same verdict in the same words.
+void check_planner_cases(const char* path) {
+  std::ifstream file(path);
+  const auto table = nlohmann::json::parse(file);
+  for (int stage : {0, 1})
+    require(table.at("planned_bytes").at(stage) == packed_stage_peak(stage), "the planner's bytes are not the plan's");
+  require(!table.at("cases").empty(), "the planner's table has no case");
+  for (const auto& row : table.at("cases")) {
+    const long total = row.at("dedicated_mib"), used = row.at("in_use_mib");
+    const auto& commit = row.at("commit_mib");
+    const auto& page_file = row.at("page_file_mib");
+    const long commit_mb = commit.is_null() ? 128 * 1024 : commit.get<long>();
+    StageMemory box{24613, total - used, commit_mb, true, total, commit_mb};
+    if (!page_file.is_null()) box.page_file_mb = page_file.get<long>();
+    std::string why;
+    try {
+      packed_receipt(row.at("stage"), "pinned", box, 0, 10000, std::string(64, 'a'));
+    } catch (const std::runtime_error& error) {
+      why = error.what();
+    }
+    if (why != row.at("refusal").get<std::string>())
+      throw std::runtime_error(row.at("name").get<std::string>() + ": the engine says: " + why);
+  }
+}
+
 void check_peer_origin(StageMemory memory) {
   const std::string front(64, 'a'), back(64, 'b');
   for (int stage : {0, 1}) {
@@ -333,6 +358,10 @@ int main(int argc, char** argv) try {
     check_host_rows(memory, planned);
     check_measured_gpu();
     check_page_file();
+    return 0;
+  }
+  if (argc == 3 && std::string(argv[1]) == "planner") {
+    check_planner_cases(argv[2]);
     return 0;
   }
   if (argc == 2 && std::string(argv[1]) == "peer") {
