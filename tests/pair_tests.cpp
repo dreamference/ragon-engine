@@ -271,6 +271,10 @@ template struct Reveal<&EventSignal::mu_>;
 template struct Reveal<&EventSignal::pending_>;
 template struct Reveal<&Link::event_signal_>;
 template struct Reveal<&StageServer::events_>;
+template struct Reveal<&StageServer::model_mu_>;
+template struct Reveal<&Link::mu_>;
+template struct Reveal<&Link::events_>;
+template struct Reveal<&Link::pending_deadline_>;
 
 namespace {
 
@@ -2312,10 +2316,11 @@ struct RawStage0 {
   Standin st0{0, 0, kReuseChunk};
   std::map<uint32_t, std::vector<Message>> inbox;  // answers read while waiting for another session's
   explicit RawStage0(size_t budget1, Drafter drafter1 = {}, std::function<void(const StageServer&)> on_run = {},
-                     Link::Decode stage_decode = decode, Link::Decode driver_decode = decode) {
+                     Link::Decode stage_decode = decode, Link::Decode driver_decode = decode,
+                     Link::Write driver_write = SSL_write) {
     s1 = std::make_unique<Stage1>(k1, k0, 0, kReuseChunk, false, std::chrono::microseconds{}, budget1, kReuseStride,
                                   std::move(drafter1), std::move(on_run), stage_decode);
-    l0 = std::make_unique<Link>(config(0, false, k0, k1, s1->link->port()), SSL_write, driver_decode);
+    l0 = std::make_unique<Link>(config(0, false, k0, k1, s1->link->port()), std::move(driver_write), driver_decode);
     l0->wait_up(Ms(3000));
   }
   Code send(Kind kind, uint32_t session, uint64_t step, uint32_t flags, std::vector<uint8_t> payload = {},
@@ -3033,13 +3038,19 @@ bool repeat_open(const uint8_t* bytes, Header* h) {
   return true;
 }
 
+bool serves(RawStage0& r, uint32_t not_epoch);
+
+// Each kind of message against each state of its conversation, beside a sibling that has run. An OPEN that repeats a
+// number ends the connection, fresh or RESUME, while the conversation lives and after it ended.
 void test_session_table() {
   enum class Phase { Absent, Prefill, Decode, Ended };
-  enum class Outcome { Silent, Token, SessionError, EpochError };
+  enum class Outcome { Silent, Ack, Token, SessionError, EpochError };
+  const FaultsOnly quiet(Ms(100));
   for (auto phase : {Phase::Absent, Phase::Prefill, Phase::Decode, Phase::Ended}) {
     for (auto kind : {Kind::Open, Kind::Rows, Kind::Close, Kind::Cancel}) {
-      for (bool malformed : {false, true}) {
-        if (malformed && kind != Kind::Close && kind != Kind::Cancel) continue;
+      for (bool other : {false, true}) {
+        if (other && kind == Kind::Rows) continue;
+        const bool resume = other && kind == Kind::Open, malformed = other && !resume;
         RawStage0 r(0, {}, {}, repeat_open);
         const auto epoch = r.l0->epoch();
         r.open(1, 0, 0, "{}");
@@ -3060,8 +3071,9 @@ void test_session_table() {
         }
         Outcome expected = Outcome::Silent;
         if (kind == Kind::Open) {
-          r.open(4, 0, 0, "{}");
-          if (phase != Phase::Absent) expected = Outcome::EpochError;
+          if (resume) r.open(4, flag::kResume, 0, offer(3, {}, prompt_of(3, 85)));
+          else r.open(4, 0, 0, "{}");
+          expected = phase != Phase::Absent ? Outcome::EpochError : resume ? Outcome::Ack : Outcome::Silent;
         } else if (kind == Kind::Rows) {
           r.send(kind, 2, phase == Phase::Decode ? 1 : 0, flag::kFinal, std::vector<uint8_t>(kModel.row_bytes), 1);
           expected = phase == Phase::Absent ? Outcome::EpochError : live ? Outcome::Token : Outcome::Silent;
@@ -3074,16 +3086,19 @@ void test_session_table() {
           // The reason stage 1 gives is the table's (Code::kProtocol), not a lost connection's.
           ok &= r.s1->link->stats().last_failure == "invalid session transition";
           ok &= open_count(r, 0) == 0;
+          // Neither conversation got an ERROR of its own, and the next connection serves.
+          ok &= serves(r, epoch) && r.inbox[1].empty() && r.inbox[2].empty();
         } else {
           const bool got = r.answer(2, expected == Outcome::Silent ? Ms(80) : Ms(2000), &m);
           if (expected == Outcome::Silent) ok &= !got;
+          if (expected == Outcome::Ack) ok &= got && m.h.kind == Kind::Ack && m.h.step == 0;
           if (expected == Outcome::Token) ok &= got && m.h.kind == Kind::Token;
           if (expected == Outcome::SessionError) ok &= got && Code(error_code(m)) == Code::kProtocol;
           const int count = kind == Kind::Open || expected == Outcome::Token ? 2 : 1;
           ok &= open_count(r, count) == count && sibling_step(r, 1) && r.l0->epoch() == epoch;
         }
         expect(ok, "session table: state " + std::to_string(int(phase)) + ", " + kind_name(kind) +
-                       (malformed ? " malformed" : " valid"));
+                       (malformed ? " malformed" : resume ? " RESUME" : " valid"));
       }
     }
   }
@@ -4019,11 +4034,25 @@ void test_draft_position() {
   g_context = 1 << 20;
 }
 
+// The OPEN and ROWS frames stage 1 has read, in the order of the wire. A frame whose payload is still on its way is read
+// again: it counts once.
+std::mutex g_wire_mu;
+std::vector<Header> g_wire;
+bool wire_order(const uint8_t* bytes, Header* h) {
+  if (!decode(bytes, h)) return false;
+  if (h->kind != Kind::Open && h->kind != Kind::Rows) return true;
+  std::lock_guard lock(g_wire_mu);
+  if (g_wire.empty() || g_wire.back().seq != h->seq) g_wire.push_back(*h);
+  return true;
+}
+
 // OPENs reach admission in the order of their numbers: with a conversation decoding, an OPEN of a thousand fragments
 // and then one of a single fragment are queued at once; stage 1 opens both in that order and all three complete on the
 // one connection. Fresh OPENs (a skipped member as padding) and RESUME ones (trailing space, the grammar's only slack),
-// with drafts and with a store.
+// with drafts and with a store. The writer is held at the long OPEN's first fragment until the other messages are
+// queued, and again inside its last one: the sibling's row has passed between them and the later OPEN has not begun.
 void test_open_order() {
+  const FaultsOnly quiet(Ms(100));  // the writer is held: no PING goes out
   g_fragment = 4096;
   const auto p = prompt_of(kReuseChunk, 81), q = prompt_of(kReuseChunk, 82), d = prompt_of(kReuseChunk, 83);
   struct Case {
@@ -4033,8 +4062,39 @@ void test_open_order() {
   };
   for (const Case& c : {Case{"fresh", 0, 0, 0}, Case{"fresh, drafted", 0, 3, 0},
                         Case{"RESUME, no store", 0, 0, flag::kResume}, Case{"RESUME, a store", size_t(1) << 20, 0, flag::kResume}}) {
-    RawStage0 r(c.budget, c.k ? never(p) : Drafter{});
+    std::promise<void> first_go, last_go;
+    std::atomic<bool> at_first{false}, in_last{false};
+    const auto writer = [&, first = first_go.get_future().share(), last = last_go.get_future().share()](
+                            SSL* ssl, const void* bytes, int size) {
+      Header h;
+      if (size <= int(kHeaderBytes) + 1 || !decode(static_cast<const uint8_t*>(bytes), &h) || h.kind != Kind::Open ||
+          h.session != 2) {
+        return SSL_write(ssl, bytes, size);
+      }
+      if (!at_first.exchange(true)) first.wait();
+      if (h.flags & flag::kMore) return SSL_write(ssl, bytes, size);
+      const int n = SSL_write(ssl, bytes, int(kHeaderBytes) + 1);  // the last fragment's header and one byte of it
+      if (n > 0) {
+        in_last = true;
+        last.wait();
+      }
+      return n;
+    };
+    {
+      std::lock_guard lock(g_wire_mu);
+      g_wire.clear();
+    }
+    RawStage0 r(c.budget, c.k ? never(p) : Drafter{}, {}, wire_order, decode, writer);
     const uint32_t e = r.l0->epoch();
+    // The place on the wire of the first frame `is` holds for; past the end: none yet.
+    const auto place = [](const std::function<bool(const Header&)>& is) {
+      std::lock_guard lock(g_wire_mu);
+      return size_t(std::find_if(g_wire.begin(), g_wire.end(), is) - g_wire.begin());
+    };
+    const auto on_wire = [](const std::function<bool(const Header&)>& is) {
+      std::lock_guard lock(g_wire_mu);
+      return std::any_of(g_wire.begin(), g_wire.end(), is);
+    };
     const auto payload = [&](const std::vector<uint32_t>& t, size_t pad) {
       if (c.flags) return bytes_of(offer(t.size(), {}, t) + std::string(pad, ' '));
       std::vector<uint8_t> out = open_payload(t, c.k, 4096);
@@ -4068,9 +4128,23 @@ void test_open_order() {
     std::vector<uint8_t> row(batch.size() * kModel.row_bytes);
     r.st0.read_rows(row.data());
     const bool sent = r.send(Kind::Open, 2, 0, c.flags, std::move(big)) == Code::kNone &&
+                      observed([&] { return at_first.load(); }) &&
                       r.send(Kind::Open, 3, 0, c.flags, std::move(small)) == Code::kNone &&
                       r.send(Kind::Rows, 1, n, flag::kFinal | (c.k ? flag::kDraft : 0), std::move(row),
                              uint32_t(batch.size())) == Code::kNone;
+    first_go.set_value();
+    const auto last_of_2 = [](const Header& h) { return h.session == 2 && !(h.flags & flag::kMore); };
+    const auto row_of_1 = [&](const Header& h) { return h.session == 1 && h.kind == Kind::Rows && h.step == n; };
+    const auto open_3 = [](const Header& h) { return h.session == 3; };
+    const bool partial = observed([&] { return in_last && on_wire(last_of_2); }, Ms(20000));
+    const size_t passed = place(row_of_1), behind = place(open_3), end = place(last_of_2);
+    const int open = r.s1->model.open_count();  // neither OPEN is admitted before its last byte
+    last_go.set_value();
+    expect(sent && partial && passed > place([](const Header& h) { return h.session == 2; }) && passed < end,
+           std::string("open order, ") + c.what + ": the decoding sibling's row passes between the fragments of OPEN 2");
+    expect(partial && open == 1 && behind > end,
+           std::string("open order, ") + c.what + ": OPEN 3 has not begun while the last fragment of OPEN 2 is half written (" +
+               std::to_string(open) + " open, frames " + std::to_string(end) + " and " + std::to_string(behind) + ")");
     for (uint32_t s : {2u, 3u}) {
       r.st0.open(s);
       ok = acked(s) && ok;
@@ -4316,6 +4390,349 @@ std::string because(const std::string& bad) { return bad.empty() ? "" : " (" + b
 bool released_once(RawStage0& r) {
   const auto s = r.s1->link->stats();
   return s.connections == s.releases + 1;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// A connection that ends while stage 1 holds two conversations that both ran on it.
+
+// `stage`'s waiting candidate must be adopted or give up its place by `end`, in place of five seconds after it came.
+void candidate_until(Link& stage, std::chrono::steady_clock::time_point end) {
+  std::lock_guard lock(stage.*Private<std::mutex Link::*>::get());
+  stage.*Private<std::chrono::steady_clock::time_point Link::*>::get() = end;
+}
+
+// Stage 1 is inside a model run when its connection is lost, so the release of both sessions waits. Meanwhile a
+// candidate waits for its place and a second one is refused, or its time runs out, or the stage is stopped. Whatever
+// comes, nothing is adopted before both sessions are released, once.
+void test_pending_sessions() {
+  const FaultsOnly quiet(Ms(100));
+  enum class Race { Second, Expiry, Stop };
+  for (auto race : {Race::Second, Race::Expiry, Race::Stop}) {
+    const std::string name = std::string("pending sessions, ") +
+                             (race == Race::Second ? "second candidate: " : race == Race::Expiry ? "expiry: " : "stop: ");
+    std::promise<void> release;
+    auto gate = release.get_future().share();
+    std::atomic<bool> hold{false}, held{false};
+    RawStage0 r(0, {}, [&](const StageServer&) {
+      if (hold.exchange(false)) {
+        held = true;
+        gate.wait();
+      }
+    });
+    Link& stage = *r.s1->link;
+    Sibling a, b;
+    expect(a.open(r) && b.open(r) && a.step(r) && holds(r, 2), name + "two conversations run");
+    const auto start = stage.stats();
+    hold = true;
+    r.send(Kind::Rows, b.id, b.at, flag::kFinal, std::vector<uint8_t>(kModel.row_bytes), 1);
+    expect(observed([&] { return held.load(); }), name + "one of them is inside its model run");
+    r.l0->stop();
+    expect(observed([&] { return !stage.epoch(); }), name + "the connection is lost");
+    // What must not change until the run ends.
+    const auto waits = [&] {
+      const auto s = stage.stats();
+      return !stage.epoch() && s.connections == start.connections && s.releases == start.releases &&
+             r.s1->model.open_count() == 2;
+    };
+    const auto dial = config(0, false, r.k0, r.k1, stage.port());
+    Link first(dial);
+    uint32_t candidate = 0;
+    const bool pending = observed([&] {
+      candidate = first.epoch();
+      if (!candidate || stage.stats().pending != candidate) return false;
+      candidate_until(stage, std::chrono::steady_clock::now() + std::chrono::hours(1));
+      return stage.stats().pending == candidate;
+    }, Ms(20000));
+    expect(pending && waits(), name + "the candidate waits, both sessions are still there");
+    if (race == Race::Stop) {
+      auto stopped = std::async(std::launch::async, [&] { r.s1->server->stop(); });
+      expect(observed([&] { return first.epoch() != candidate; }) &&
+                 stopped.wait_for(Ms(0)) == std::future_status::timeout && waits(),
+             name + "the candidate is closed, the stop waits for the run");
+      release.set_value();
+      stopped.get();
+      const auto s = stage.stats();
+      expect(r.s1->model.open_count() == 0 && s.releases == start.releases + 1 && s.connections == start.connections &&
+                 !s.pending && !stage.epoch(),
+             name + "both sessions are released once, nothing is adopted");
+      continue;
+    }
+    if (race == Race::Second) {
+      Link second(dial);
+      expect(observed([&] { return !second.stats().last_failure.empty(); }) && second.stats().connections == 0 &&
+                 stage.stats().pending == candidate && first.epoch() == candidate && waits(),
+             name + "it is refused, the first keeps its place");
+      second.stop();
+    } else {
+      candidate_until(stage, std::chrono::steady_clock::now());
+      expect(observed([&] { return stage.stats().pending != candidate && first.epoch() != candidate; }) && waits(),
+             name + "the candidate is closed, both sessions stay until the run ends");
+    }
+    release.set_value();
+    uint32_t now = 0;
+    const bool up = observed([&] { return (now = stage.epoch()) && first.epoch() == now; }, Ms(20000));
+    const auto s = stage.stats();
+    expect(up && r.s1->model.open_count() == 0 && s.releases == start.releases + 1 &&
+               s.connections == start.connections + 1,
+           name + "both sessions are released once, before the new connection");
+    expect(now && now != start.epoch && (now == candidate) == (race == Race::Second),
+           name + (race == Race::Second ? "the first candidate is adopted" : "a fresh candidate is adopted"));
+    Standin model(0, 0, kReuseChunk);
+    Driver driver(model, &first);
+    const auto prompt = prompt_of(9, 86);
+    const auto answer = driver.generate(prompt, gen(3));
+    expect(answer.end == Answer::End::kMaxNew && answer.tokens == standin::reference(kModel, prompt, 3),
+           name + "the next request answers (" + answer.why + ")");
+  }
+}
+
+// This end is on another connection than at `before`, and it released each one it lost once.
+bool acknowledged_once(const LinkStats& before, const LinkStats& now) {
+  return now.epoch && now.epoch != before.epoch && now.releases > before.releases && now.connections == now.releases + 1;
+}
+
+// The connection is lost with two conversations that ran on it, while no request reads the driver's link: an idle
+// driver whose thread is in wait_up(), and one that is blocked in a send while another waits for its answer.
+void test_sibling_loss() {
+  {
+    const std::string name = "sibling loss, idle in wait_up: ";
+    const FaultsOnly quiet(Ms(5));
+    std::promise<void> release;
+    std::atomic<bool> hold{false}, held{false};
+    RawStage0 r(0, {}, {}, decode, decode,
+                [&, gate = release.get_future().share()](SSL* ssl, const void* bytes, int size) {
+      if (hold.exchange(false)) {
+        held = true;
+        gate.wait();
+      }
+      return SSL_write(ssl, bytes, size);
+    });
+    Standin model(0, 0, kReuseChunk);
+    Driver driver(model, r.l0.get());
+    Sibling a, b;
+    expect(a.open(r) && b.open(r) && a.step(r) && b.step(r) && holds(r, 2), name + "two conversations run");
+    // The link's own thread is held at its next PING: the loss is asked for, and a thread is in wait_up() before any
+    // end acts on it.
+    hold = true;
+    expect(observed([&] { return held.load(); }), name + "the link's thread is held");
+    const auto near = r.l0->stats(), far = r.s1->link->stats();
+    r.l0->abort_epoch(a.epoch);
+    std::atomic<bool> waiting{false};
+    auto up = std::async(std::launch::async, [&] {
+      waiting = true;
+      return r.l0->wait_up(Ms(20000)) ? r.l0->epoch() : 0;
+    });
+    expect(observed([&] { return waiting.load(); }) && up.wait_for(Ms(50)) == std::future_status::timeout &&
+               r.l0->stats().releases == near.releases && r.s1->link->stats().releases == far.releases &&
+               r.s1->model.open_count() == 2,
+           name + "a thread waits, nothing is released yet");
+    release.set_value();
+    const uint32_t now = up.get();
+    expect(now && now != a.epoch, name + "the waiting thread gets the new connection");
+    expect(observed([&] {
+      return acknowledged_once(near, r.l0->stats()) && acknowledged_once(far, r.s1->link->stats()) && both_up(r, a.epoch);
+    }), name + "each end acknowledges the loss once");
+    expect(model.open_count() == 0 && r.s1->model.open_count() == 0, name + "both models are empty");
+    Header h;
+    h.kind = Kind::Rows;
+    h.rows = 1;
+    h.flags = flag::kFinal;
+    bool lost = true;
+    for (const Sibling* s : {&a, &b}) {
+      h.session = s->id;
+      h.step = s->at;
+      lost &= r.l0->send(s->epoch, h, std::vector<uint8_t>(kModel.row_bytes), Ms(100)) == Code::kPeerLost;
+    }
+    expect(lost, name + "both old conversations end with peer_lost");
+    const auto prompt = prompt_of(9, 87);
+    const auto answer = driver.generate(prompt, gen(3));
+    expect(answer.end == Answer::End::kMaxNew && answer.tokens == standin::reference(kModel, prompt, 3),
+           name + "the next request answers (" + answer.why + ")");
+  }
+  const std::string name = "sibling loss, blocked in send: ";
+  const FaultsOnly quiet(Ms(100));
+  std::promise<void> release;
+  auto gate = release.get_future().share();
+  std::atomic<bool> held{false};
+  std::atomic<Standin*> stage1{nullptr};
+  uint64_t ran = 0;
+  g_window = kModel.row_bytes * kReuseChunk;
+  // Stage 1 stops at the end of the first full chunk: the long prompt's, the other conversation runs single rows.
+  RawStage0 r(0, {}, [&](const StageServer&) {
+    const uint64_t rows = stage1.load()->rows_run() - ran;
+    ran += rows;
+    if (rows == kReuseChunk && !held.exchange(true)) gate.wait();
+  });
+  g_window = 0;
+  stage1 = &r.s1->model;
+  Standin sibling_model(0, 0, kReuseChunk), model(0, 0, kReuseChunk);
+  Driver sibling(sibling_model, r.l0.get()), driver(model, r.l0.get());
+  GenerateConfig endless = gen(1000000), few = gen(3);
+  endless.chunk_deadline = endless.decode_deadline = few.chunk_deadline = few.decode_deadline = Ms(20000);
+  auto answering = std::async(std::launch::async, [&] { return sibling.generate(prompt_of(1, 88), endless); });
+  expect(observed([&] { return sibling_model.rows_run() > 4; }), name + "a conversation is decoding");
+  const auto prompt = prompt_of(32, 89);
+  auto sending = std::async(std::launch::async, [&] { return driver.generate(prompt, few); });
+  // Three chunks computed, the window full of the second: the third cannot be sent before stage 1 goes on.
+  expect(observed([&] { return held && model.rows_run() == 3 * kReuseChunk && r.l0->stats().blocked_sends == 1; }) &&
+             r.s1->model.open_count() == 2,
+         name + "the other one waits for credit, both ran on stage 1");
+  const auto near = r.l0->stats(), far = r.s1->link->stats();
+  r.l0->abort_epoch(near.epoch);
+  const bool woke = sending.wait_for(Ms(10000)) == std::future_status::ready &&
+                    answering.wait_for(Ms(10000)) == std::future_status::ready;
+  expect(woke && r.s1->link->stats().releases == far.releases && r.s1->model.open_count() == 2,
+         name + "the loss ends both requests while stage 1 is still inside its run");
+  release.set_value();
+  for (auto* request : {&sending, &answering}) {
+    const auto a = request->get();
+    expect(a.end == Answer::End::kFailed && a.code == Code::kPeerLost,
+           name + (request == &sending ? "the blocked" : "the waiting") + " request ends with peer_lost (" + a.why + ")");
+  }
+  expect(observed([&] {
+    return acknowledged_once(near, r.l0->stats()) && acknowledged_once(far, r.s1->link->stats()) && both_up(r, near.epoch);
+  }) && r.s1->link->stats().releases == far.releases + 1, name + "each end acknowledges the loss once");
+  expect(sibling_model.open_count() == 0 && model.open_count() == 0 && r.s1->model.open_count() == 0,
+         name + "every model is empty");
+  const auto answer = driver.generate(prompt, few);
+  expect(answer.end == Answer::End::kMaxNew && answer.tokens == standin::reference(kModel, prompt, 3),
+         name + "the next request answers (" + answer.why + ")");
+}
+
+// Stage 1 has taken a conversation's rows from the link when the connection is lost, and has not looked at them: they
+// are of a connection that ended, so they are not run, although both sessions are still there. Nothing public stands
+// between the two steps, so the test holds the lock that stage 1 takes next.
+void test_stale_epoch() {
+  const FaultsOnly quiet(Ms(100));
+  PausedCleanup before;  // called ahead of the stage's own release, which then cannot come first
+  auto entered = before.entered.get_future();
+  RawStage0 r(0, {}, {}, stage_reads, driver_reads);
+  Link& stage = *r.s1->link;
+  Sibling a, b;
+  expect(a.open(r) && b.open(r) && a.step(r) && b.step(r) && holds(r, 2), "stale epoch: two conversations run");
+  stage.attach(before);
+  auto& owners = stage.*link_owners();
+  std::rotate(owners.begin(), owners.end() - 1, owners.end());
+  const auto start = stage.stats();
+  const uint64_t rows = r.s1->model.rows_run();
+  const int rewinds = r.s1->model.rewinds();
+  std::unique_lock busy((*r.s1->server).*Private<std::mutex StageServer::*>::get());
+  g_credit = 0;
+  g_credit_of = b.id;
+  r.send(Kind::Rows, b.id, b.at, flag::kFinal, std::vector<uint8_t>(kModel.row_bytes), 1);
+  expect(observed([&] { return g_credit == kModel.row_bytes; }), "stale epoch: stage 1 has taken the rows");
+  g_credit_of = 0;
+  r.l0->abort_epoch(a.epoch);
+  expect(entered.wait_for(Ms(20000)) == std::future_status::ready && !stage.epoch(), "stale epoch: their connection is lost");
+  busy.unlock();
+  // An event that means nothing: once it is gone, stage 1 is done with the rows and asks its link for more.
+  std::mutex& mu = stage.*Private<std::mutex Link::*>::get();
+  std::list<Event>& events = stage.*Private<std::list<Event> Link::*>::get();
+  {
+    std::lock_guard lock(mu);
+    events.emplace_back().type = Event::Type::kUp;
+  }
+  expect(observed([&] {
+    std::lock_guard lock(mu);
+    return events.empty();
+  }), "stale epoch: stage 1 went on");
+  expect(r.s1->model.rows_run() == rows && r.s1->model.rewinds() == rewinds && r.s1->model.open_count() == 2,
+         "stale epoch: the old rows are neither run nor rewound");
+  before.resume.set_value();
+  expect(both_up(r, a.epoch) && holds(r, 0) && stage.stats().releases == start.releases + 1,
+         "stale epoch: both sessions are released once");
+  expect(serves(r, a.epoch) && r.inbox[a.id].empty() && r.inbox[b.id].empty(),
+         "stale epoch: no answer to the old rows, the new connection serves");
+  stage.detach(before);
+}
+
+bool last(const Header& h) { return !(h.flags & flag::kMore); }  // its message ends with this frame
+
+// One rule of the link broken in a frame of a second conversation, as stage 1 reads it.
+std::atomic<bool (*)(Header&)> g_break{nullptr};
+bool broken_frame(const uint8_t* bytes, Header* h) {
+  if (!decode(bytes, h)) return false;
+  const auto change = g_break.load();
+  return !change || h->session < 2 || change(*h);
+}
+
+// Every rule a frame can break ends the connection, so both conversations end with it: the one that broke it and its
+// sibling, which is decoding. No conversation gets an ERROR of its own, and the next connection serves.
+void test_stage_violations() {
+  const FaultsOnly quiet(Ms(100));
+  g_fragment = kModel.row_bytes;  // one row a fragment
+  g_window = 1000;                // the largest message: an OPEN of 1000 bytes crosses in four fragments
+  enum class Say { Rows, Row, Open, Close };  // a chunk of two rows, of one; that OPEN; a CLOSE
+  struct Case {
+    const char* what;
+    Say say;
+    bool (*change)(Header&);
+    std::string why;
+  };
+  const std::string rule = "protocol error: ";
+  const std::vector<Case> cases = {
+      {"a gap between a chunk's fragments", Say::Rows, [](Header& h) { h.step += last(h); return true; },
+       rule + "ROWS fragment at 2, expected 1"},
+      {"a position that changes inside an OPEN", Say::Open, [](Header& h) { h.step += last(h); return true; },
+       rule + "OPEN fragment at 1, expected 0"},
+      {"another kind inside a message", Say::Open, [](Header& h) { if (last(h)) h.kind = Kind::Close; return true; },
+       rule + "a fragment of another kind inside a message"},
+      {"flags changed inside a message", Say::Open, [](Header& h) { if (last(h)) h.flags |= flag::kResume; return true; },
+       rule + "flags changed inside a message"},
+      {"rows changed inside a message", Say::Open, [](Header& h) { h.rows += last(h); return true; },
+       rule + "rows changed inside a message"},
+      // The 24 bytes more are the start of the next frame.
+      {"a message above the largest", Say::Open, [](Header& h) { h.bytes = kModel.row_bytes; return true; },
+       rule + "message above the largest allowed"},
+      {"ROWS without rows", Say::Row, [](Header& h) { h.rows = 0; return true; }, rule + "ROWS of 0 rows in 256 bytes"},
+      {"ROWS bytes that are not its rows", Say::Row, [](Header& h) { h.rows = 2; return true; },
+       rule + "ROWS of 2 rows in 256 bytes"},
+      {"ROWS past the largest position", Say::Row, [](Header& h) { h.step = UINT64_MAX; return true; },
+       rule + "ROWS past the largest position"},
+      {"a TOKEN to stage 1", Say::Close, [](Header& h) { h.kind = Kind::Token; return true; },
+       rule + "TOKEN in the wrong direction"},
+      {"an ACK to stage 1", Say::Close, [](Header& h) { h.kind = Kind::Ack; return true; },
+       rule + "ACK in the wrong direction"},
+      {"an ERROR to stage 1", Say::Close, [](Header& h) { h.kind = Kind::Error; return true; },
+       rule + "ERROR in the wrong direction"},
+      {"session 0", Say::Close, [](Header& h) { h.session = 0; return true; }, rule + "CLOSE for session 0"},
+      {"a second HELLO", Say::Close, [](Header& h) { h.kind = Kind::Hello; return true; },
+       rule + "a second HELLO on a connection"},
+      {"a PING in fragments", Say::Close, [](Header& h) { h.kind = Kind::Ping; h.flags = flag::kMore; return true; },
+       rule + "PING cannot be fragmented"},
+      {"a lost frame", Say::Close, [](Header& h) { ++h.seq; return true; }, "was due (lost or reordered)"},
+      {"another connection's number", Say::Close, [](Header& h) { ++h.epoch; return true; }, ", connection is "},
+      {"an unknown flag", Say::Close, [](Header& h) { h.flags = 1u << 9; return true; }, rule + "unknown flags"},
+      {"an unknown kind", Say::Close, [](Header& h) { h.kind = Kind(99); return true; }, rule + "unknown kind 99"},
+      {"another wire version", Say::Close, [](Header& h) { h.ver = 99; return true; }, rule + "wire version 99"},
+      {"a frame above one fragment", Say::Close, [](Header& h) { h.bytes = kModel.row_bytes + 1; return true; },
+       "frame of 257 bytes"},
+      {"bytes that are no frame", Say::Close, [](Header&) { return false; }, "bad magic"},
+  };
+  for (const Case& c : cases) {
+    RawStage0 r(0, {}, {}, broken_frame);
+    Sibling s;
+    bool ok = s.open(r) && s.step(r);
+    const uint32_t other = open_next(r);
+    ok &= other && holds(r, 2);
+    g_break = c.change;
+    if (c.say == Say::Open) {
+      ok &= open_next(r, std::vector<uint8_t>(1000, ' ')) != 0;
+    } else {
+      const uint32_t rows = c.say == Say::Rows ? 2 : c.say == Say::Row ? 1 : 0;
+      ok &= r.send(rows ? Kind::Rows : Kind::Close, other, 0, 0, std::vector<uint8_t>(rows * kModel.row_bytes), rows) ==
+            Code::kNone;
+    }
+    const bool ended = observed([&] { return r.s1->link->stats().releases == 1 && r.l0->epoch() != s.epoch; });
+    g_break = nullptr;
+    const std::string why = r.s1->link->stats().last_failure;
+    ok &= ended && why.find(c.why) != std::string::npos && holds(r, 0) && serves(r, s.epoch) && released_once(r);
+    for (const auto& [id, answers] : r.inbox) ok &= answers.empty();
+    expect(ok, std::string("stage violations, ") + c.what + ": both conversations end with the connection, the next one " +
+                   "serves (" + why + ")");
+  }
+  g_fragment = 0;
+  g_window = 0;
 }
 
 // One allocation behind a chain of calls that `path` names bit by bit, one place a path: whether it failed. The two
@@ -4930,19 +5347,23 @@ void test_arena_oom() {
 
 // Random messages against the state table, beside a sibling. The model below is written from docs/stage-link.md alone:
 // for every message it names the answer, its exact code, what runs and what is rewound, and who survives.
-void test_session_fuzz() {
+// `store`: stage 1 keeps a reuse store, and so no draft layer. Every prompt is a prefix of the one text, so the point a
+// RESUME OPEN is answered at is the largest it names that any such conversation has run to.
+void session_fuzz(bool store, int messages) {
+  const std::string name = store ? "session fuzz, a store: " : "session fuzz: ";
+  const FaultsOnly quiet(Ms(100));
   g_context = 24;
   g_fragment = 512;  // two rows: longer chunks and prompts cross in fragments
   // One greedy text: every prefix of it continues along it, so a conversation fed real rows keeps the right drafts.
   std::vector<uint32_t> truth = prompt_of(1, 93);
   const auto text = standin::reference(kModel, truth, 63);
   truth.insert(truth.end(), text.begin(), text.end());
-  RawStage0 r(0, mixed(truth), {}, stage_reads, driver_reads);
+  RawStage0 r(store ? size_t(1) << 20 : 0, store ? Drafter{} : mixed(truth), {}, stage_reads, driver_reads);
   constexpr uint32_t kChunk = kReuseChunk, kDrafts = kReuseChunk - 1;
   struct Conv {
     uint64_t n = 0, ctx = 24, pos = 0;  // n = 0: the prompt's length was not named
     uint32_t k = 0;
-    bool decode = false;
+    bool resume = false, decode = false;
     std::vector<uint32_t> offered;
     uint64_t end = 0;  // where the last run stopped: past pos, rejected drafts
     uint32_t token = 0;  // decoding: the token at pos
@@ -4952,6 +5373,15 @@ void test_session_fuzz() {
   std::map<uint32_t, Conv> live;
   uint32_t greatest = 0, sibling = 0;
   uint64_t sib_at = 0;
+  std::set<uint32_t> stored;  // the points stage 1's store holds of the text
+  // The sibling's rows are zeros: its tokens, from a stage of its own.
+  Standin twin(1, 1, kChunk);
+  twin.open(1);
+  std::vector<uint32_t> sib_text;
+  for (uint64_t i = 0; i < g_context; ++i) {
+    twin.run_rows(1, std::vector<uint8_t>(kModel.row_bytes).data(), 1);
+    sib_text.push_back(twin.picks(1)[0].token);
+  }
   std::map<std::string, int> seen;
   std::string bad;
   const std::vector<uint8_t> none;
@@ -4968,11 +5398,13 @@ void test_session_fuzz() {
       live[sibling] = {};
       if (r.send(Kind::Open, sibling, 0, 0) != Code::kNone) return false;
     }
+    std::vector<Pick> picks;
     return r.send(Kind::Rows, sibling, sib_at, flag::kFinal, std::vector<uint8_t>(kModel.row_bytes), 1) == Code::kNone &&
-           r.answer(sibling, Ms(3000), &m) && m.h.kind == Kind::Token && m.h.step == sib_at++;
+           r.answer(sibling, Ms(3000), &m) && m.h.kind == Kind::Token && m.h.step == sib_at &&
+           decode_picks(m.payload, m.h.rows, &picks) && picks.size() == 1 && picks[0].token == sib_text[sib_at++];
   };
   int sent = 0;
-  while (sent < 6000 && bad.empty()) {
+  while (sent < messages && bad.empty()) {
     if (!sib_step()) {
       bad = "the sibling stopped";
       break;
@@ -4991,6 +5423,7 @@ void test_session_fuzz() {
     const int rewinds = r.s1->model.rewinds();
     uint64_t ran = 0;
     int rewound = 0;
+    uint32_t resumed = 0;  // where an admitted RESUME OPEN is answered
     Header h;
     std::vector<uint8_t> payload;
     Conv next;
@@ -4998,29 +5431,75 @@ void test_session_fuzz() {
     if (what < 3 || (what < 5 && others.empty())) {
       h.kind = Kind::Open;
       id = greatest + 1 + pick(2);
-      const uint32_t kind = pick(9);
-      uint32_t n = 1 + pick(12), k = 0, c = 4096;
       const bool full = live.size() >= StageServer::kMaxSessions;
-      Code code = Code::kNone;
-      if (kind == 1) k = 1 + pick(kDrafts);
-      if (kind == 2) k = 1 + pick(kDrafts), c = n + pick(4);
-      if (kind == 3) n = 25, code = Code::kContextLimit;
-      if (kind == 4) k = kDrafts + 1, code = Code::kUnsupported;
-      if (kind == 5) n = 25, k = kDrafts + 1, code = Code::kContextLimit;
-      if (kind == 6) k = 1, code = Code::kProtocol;
-      if (kind == 7) h.step = 1 + pick(5), n = 1 + pick(40), code = Code::kProtocol;
-      std::vector<uint32_t> ids(truth.begin(), truth.begin() + n);
-      if (kind == 6) ids[pick(n)] = kModel.vocab;  // at any position
-      if (kind == 1) ids[pick(n)] = kModel.vocab - 1;
-      if (kind != 8) payload = open_payload(ids, k, c);
-      if (kind == 0 && !pick(3)) payload = bytes_of("[]"), code = Code::kProtocol;
-      next.n = kind == 8 ? 0 : n;
-      next.k = k;
-      if (k) next.ctx = std::min<uint64_t>(24, c);
-      if (code == Code::kNone && full) code = Code::kOom;
-      want = code == Code::kNone ? "silent" : code_name(code);
       greatest = id;
-      if (code == Code::kNone) live[id] = next;
+      if (!pick(3)) {
+        // A RESUME OPEN: an exact offer, then perhaps one fault. The prompt may be above the context as well: every
+        // fault but that one is ERROR protocol first.
+        h.flags = flag::kResume;
+        const uint32_t fault = pick(16);
+        const bool above = fault == 0 || (fault < 9 && pick(2));
+        const uint32_t n = above ? 25 + pick(16) : pick(2) ? 1 + pick(24) : 21 + pick(4);
+        std::vector<uint32_t> have;
+        for (uint32_t at = (n - 1) / kReuseStride * kReuseStride; at; at -= kReuseStride) {
+          if (pick(3)) have.push_back(at);
+        }
+        h.step = have.empty() ? 0 : have[0];
+        std::vector<uint32_t> ids(truth.begin(), truth.begin() + n);
+        uint32_t stride = kReuseStride;
+        if (fault == 1) stride = store ? 2 * kReuseStride : 0, have.clear(), h.step = 0;
+        if (fault == 2) have = {6}, h.step = 6;                           // not a grid point
+        if (fault == 3) have = {(n + 7) / 8 * 8}, h.step = have[0];       // not below the prompt's end
+        if (fault == 4) have = {8, 16}, h.step = 8;                       // not largest first
+        if (fault == 5) h.step += kReuseStride;                           // not the largest named
+        if (fault == 6) ids.pop_back();
+        if (fault == 7) h.rows = 1;
+        nlohmann::json j = nlohmann::json::parse(offer(n, have, ids, stride));
+        if (fault == 8) j["draft"] = 1 + pick(kDrafts);
+        payload = bytes_of(j.dump());
+        const Code code = fault >= 1 && fault <= 8 ? Code::kProtocol
+                          : above                  ? Code::kContextLimit
+                          : full                   ? Code::kOom
+                                                   : Code::kNone;
+        want = code == Code::kNone ? "ack" : code_name(code);
+        if (code == Code::kNone) {
+          for (uint32_t at : have) {
+            if (stored.count(at)) {
+              resumed = at;
+              break;
+            }
+          }
+          next.n = n;
+          next.resume = true;
+          next.pos = next.end = resumed;
+          live[id] = next;
+        }
+        if (code == Code::kProtocol && above) ++seen["RESUME protocol_error above the context"];
+        if (code == Code::kNone && resumed) ++seen["resumed at " + std::to_string(resumed)];
+      } else {
+        const uint32_t kind = pick(9);
+        uint32_t n = 1 + pick(12), k = 0, c = 4096;
+        Code code = Code::kNone;
+        if (kind == 1 && !store) k = 1 + pick(kDrafts);  // a store: every one of these is refused, kind 2 shows it
+        if (kind == 2) k = 1 + pick(kDrafts), c = n + pick(4);
+        if (kind == 3) n = 25, code = Code::kContextLimit;
+        if (kind == 4) k = kDrafts + 1, code = Code::kUnsupported;
+        if (kind == 5) n = 25, k = kDrafts + 1, code = Code::kContextLimit;
+        if (kind == 6) k = 1, code = Code::kProtocol;
+        if (kind == 7) h.step = 1 + pick(5), n = 1 + pick(40), code = Code::kProtocol;
+        std::vector<uint32_t> ids(truth.begin(), truth.begin() + n);
+        if (kind == 6) ids[pick(n)] = kModel.vocab;  // at any position
+        if (kind == 1 && k) ids[pick(n)] = kModel.vocab - 1;
+        if (kind != 8) payload = open_payload(ids, k, c);
+        if (kind == 0 && !pick(3)) payload = bytes_of("[]"), code = Code::kProtocol;
+        next.n = kind == 8 ? 0 : n;
+        next.k = k;
+        if (k) next.ctx = std::min<uint64_t>(24, c);
+        if (code == Code::kNone && k && store) code = Code::kUnsupported;
+        if (code == Code::kNone && full) code = Code::kOom;
+        want = code == Code::kNone ? "silent" : code_name(code);
+        if (code == Code::kNone) live[id] = next;
+      }
     } else if (what < 9) {
       h.kind = Kind::Rows;
       Conv c = is_live ? live[id] : Conv{};
@@ -5029,8 +5508,9 @@ void test_session_fuzz() {
       h.flags = flag::kFinal;
       h.rows = 1;
       if (is_live && c.decode && c.k) h.flags |= flag::kDraft, h.rows += uint32_t(c.offered.size());
+      const bool grid = c.resume && store;  // its prompt runs in full chunks
       if (is_live && !c.decode) {
-        h.rows = 1 + pick(kChunk);
+        h.rows = grid && pick(8) ? kChunk : 1 + pick(kChunk);
         if (c.n) h.rows = uint32_t(std::min<uint64_t>(h.rows, c.n - c.pos));
         if (c.n ? c.pos + h.rows < c.n : pick(2) != 0) h.flags = 0;
       }
@@ -5050,6 +5530,7 @@ void test_session_fuzz() {
       if (!is_live) want = id > greatest ? "epoch" : "silent";
       else if (h.step != c.pos) want = code_name(Code::kProtocol);
       else if (!c.decode && (draft || (c.n && (end > c.n || final != (end == c.n))))) want = code_name(Code::kProtocol);
+      else if (!c.decode && grid && h.rows < kChunk && end != c.n) want = code_name(Code::kProtocol);
       else if (c.decode && (!final || draft != (c.k > 0) || h.rows != 1 + c.offered.size())) want = code_name(Code::kProtocol);
       else if (end > c.ctx) want = code_name(Code::kContextLimit);
       else if (h.rows > kChunk) want = code_name(Code::kUnsupported);
@@ -5057,6 +5538,7 @@ void test_session_fuzz() {
         want = final ? "token" : "ack";
         ran = h.rows;
         rewound = c.end > c.pos;
+        if (grid && end % kReuseStride == 0 && end <= c.n) stored.insert(uint32_t(end));
       }
     } else {
       h.kind = pick(2) ? Kind::Close : Kind::Cancel;
@@ -5067,7 +5549,7 @@ void test_session_fuzz() {
       want = fault > 2 ? "silent" : is_live ? code_name(Code::kProtocol) : "epoch";
       if (is_live && fault > 2) live.erase(id);
     }
-    if (ran && live[id].k) {  // a drafted conversation's rows are stage 0's own
+    if (ran && (live[id].k || live[id].resume)) {  // a drafted or resumed conversation's rows are stage 0's own
       const Conv& c = live[id];
       std::vector<uint32_t> fed;
       if (c.decode) {
@@ -5078,6 +5560,7 @@ void test_session_fuzz() {
       }
       if (!r.st0.knows(id)) r.st0.open(id);
       if (r.st0.position(id) > c.pos) r.st0.rewind(id, c.pos);
+      for (uint64_t at = r.st0.position(id); at < c.pos; at += kChunk) r.st0.run_tokens(id, truth.data() + at, kChunk);
       r.st0.run_tokens(id, fed.data(), h.rows);
       r.st0.read_rows(payload.data());
     }
@@ -5087,8 +5570,9 @@ void test_session_fuzz() {
       break;
     }
     ++sent;
-    ++seen[std::string(kind_name(h.kind)) + " " + want];
-    const std::string said = std::string(kind_name(h.kind)) + " on " + std::to_string(id) + " at " + std::to_string(h.step) + ", " +
+    const std::string kind_said = h.kind == Kind::Open && h.flags ? "RESUME" : kind_name(h.kind);
+    ++seen[kind_said + " " + want];
+    const std::string said = kind_said + " on " + std::to_string(id) + " at " + std::to_string(h.step) + ", " +
                              std::to_string(h.rows) + " rows, flags " + std::to_string(h.flags) + ": " + want + " due, got ";
     if (want == "epoch") {
       if (!both_up(r, e) || open_count(r, 0) != 0 || r.s1->link->stats().last_failure != "invalid session transition") {
@@ -5126,6 +5610,7 @@ void test_session_fuzz() {
       c.end = h.step + h.rows;
       c.token = picks[kept].token;
       c.pos = c.decode ? c.pos + kept + 1 : c.end;
+      if ((c.k || c.resume) && c.token != truth[c.pos]) bad = said + "another token than the text's";
       const uint64_t room = c.ctx > c.pos ? c.ctx - c.pos - 1 : 0;
       c.offered.clear();
       for (size_t i = fed + 1; i < picks.size(); ++i) c.offered.push_back(picks[i].token);
@@ -5133,6 +5618,8 @@ void test_session_fuzz() {
       if (fed) ++seen[kept ? "a draft kept" : "no draft kept"];
       if (c.k && c.offered.empty()) ++seen["no draft offered"];
       c.decode = true;
+    } else if (want == "ack" && h.kind == Kind::Open) {
+      if (m.h.step != resumed) bad = said + "ack at " + std::to_string(m.h.step) + ", not " + std::to_string(resumed);
     } else if (want == "ack") {
       live[id].pos = live[id].end = h.step + h.rows;
     } else if (answers) {
@@ -5143,20 +5630,31 @@ void test_session_fuzz() {
   }
   std::string kinds;
   for (const auto& kv : seen) kinds += " " + kv.first + " " + std::to_string(kv.second) + ",";
-  expect(bad.empty() && sent == 6000, "session fuzz: " + std::to_string(sent) + " messages answered as the table says" +
+  expect(bad.empty() && sent == messages, name + std::to_string(sent) + " messages answered as the table says" +
                                           (bad.empty() ? "" : " (" + bad + ")"));
   bool all = true;
-  for (const char* k : {"OPEN silent", "OPEN protocol_error", "OPEN context_limit", "OPEN unsupported", "OPEN oom", "ROWS ack",
-                        "ROWS token", "ROWS silent", "ROWS epoch", "ROWS protocol_error", "ROWS context_limit", "ROWS unsupported",
-                        "CLOSE silent", "CLOSE protocol_error", "CLOSE epoch", "CANCEL silent", "a draft kept", "no draft kept", "no draft offered"}) {
+  std::vector<std::string> cells = {"OPEN silent", "OPEN protocol_error", "OPEN context_limit", "OPEN unsupported",
+                                    "OPEN oom", "RESUME ack", "RESUME protocol_error", "RESUME context_limit",
+                                    "RESUME oom", "RESUME protocol_error above the context", "ROWS ack", "ROWS token",
+                                    "ROWS silent", "ROWS epoch", "ROWS protocol_error", "ROWS context_limit",
+                                    "ROWS unsupported", "CLOSE silent", "CLOSE protocol_error", "CLOSE epoch",
+                                    "CANCEL silent"};
+  if (store) cells.insert(cells.end(), {"resumed at 8", "resumed at 16"});
+  else cells.insert(cells.end(), {"a draft kept", "no draft kept", "no draft offered"});
+  for (const std::string& k : cells) {
     if (!seen.count(k)) {
       all = false;
-      kinds += std::string(" MISSING ") + k;
+      kinds += " MISSING " + k;
     }
   }
-  expect(all, "session fuzz: every cell came up:" + kinds);
+  expect(all, name + "every cell came up:" + kinds);
   g_fragment = 0;
   g_context = 1 << 20;
+}
+
+void test_session_fuzz() {
+  session_fuzz(false, 8000);
+  session_fuzz(true, 4000);
 }
 
 int main(int argc, char** argv) {
@@ -5175,6 +5673,8 @@ int main(int argc, char** argv) {
                {"payload", test_picks_payload}, {"single", test_single},   {"pair", test_pair},
                {"quiescent-adoption", test_quiescent_adoption},
                {"epoch-release", test_epoch_release}, {"pending-cleanup", test_pending_cleanup},
+               {"pending-sessions", test_pending_sessions}, {"sibling-loss", test_sibling_loss},
+               {"stale-epoch", test_stale_epoch}, {"stage-violations", test_stage_violations},
                {"wrong", test_wrong},           {"kill", test_kill},       {"pick", test_pick},
                {"run", test_run_record},        {"weights", test_weights_setting},
                {"cap", test_session_cap}, {"release", test_release},
