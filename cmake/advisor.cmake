@@ -115,7 +115,9 @@ if(CMAKE_SYSTEM_NAME MATCHES "^(Linux|Darwin)$")
     add_test(NAME advisor_pair_cli COMMAND ${Python3_EXECUTABLE}
              ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/advisor_pair_cli.py $<TARGET_FILE:ragon-pair-cli-tests>
              ${PAIR_KEYGEN} $<TARGET_FILE:ragon-pair-cli-windows-tests>)
-    set_tests_properties(advisor_pair_cli PROPERTIES TIMEOUT 90)
+    # The limit is about half again the slowest platform's quiet run, so that a busy machine is not cut off:
+    # a Mac Studio takes 95 s, because a chain's stages start one after another, each once the next one listens.
+    set_tests_properties(advisor_pair_cli PROPERTIES TIMEOUT 150)
   endif()
   add_executable(ragon-stage-descriptor-tests tests/stage_descriptor_tests.cpp)
   target_link_libraries(ragon-stage-descriptor-tests PRIVATE ragon_link)
