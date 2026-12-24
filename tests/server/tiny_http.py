@@ -136,28 +136,28 @@ def test_a_slow_prefill_sends_keep_alives_and_then_the_answer(tmp_path):
     write_target(tmp_path, 32768)
     records = cycle(1)
     body = {"temperature": 0, "stream": True, "repetition_detection": False}
-    with running_server(tmp_path, "--sessions", "2", "--batch", "2", "--max-context", "32768", "--prefix-kv-mb", "0",
-                        "--decode-floor", "1000000", "--prefill-max-hold", "0.5", "--floor-side-chunk", "32",
-                        "--keepalive-seconds", "1", env={"RAGON_STEP_TRACE": str(tmp_path / "steps")}) as client:
-        with deadline(60, "two keep-alives sent while the prompt is read, then the answer and its end"):
-            with client.open_stream("/v1/completions", {**body, "prompt": prompt(records, LENGTH, 1),
-                                                        "max_tokens": 32000}) as decoding:
-                first_data(decoding)
-                start = time.monotonic()
-                slow = client.open_stream("/v1/completions", {**body, "prompt": prompt(records, 16384, 2),
-                                                              "max_tokens": TOKENS})
-                raw, earlier = b"", None
-                while earlier is None or raw.count(b"\n\n") < earlier + 2:
-                    more = read_more(slow, raw)
-                    *comments, rest = more.split(b"\n\n")
-                    only = set(comments) <= {b": keep-alive"} and b": keep-alive".startswith(rest.rstrip(b"\n"))
-                    assert only and len(more) > len(raw), (
-                        f"no two keep-alives sent while the prompt is read ({earlier} may be older): {more[:300]}")
-                    raw = more
-                    if earlier is None and "side_launch" in (tmp_path / "steps").read_text():
-                        earlier = int(time.monotonic() - start)
-            with slow:
-                events = read_events(slow, raw)
+    with deadline(75, "a start, two keep-alives sent while the prompt is read, then the answer and its end"), \
+            running_server(tmp_path, "--sessions", "2", "--batch", "2", "--max-context", "32768", "--prefix-kv-mb", "0",
+                           "--decode-floor", "1000000", "--prefill-max-hold", "0.5", "--floor-side-chunk", "32",
+                           "--keepalive-seconds", "1", env={"RAGON_STEP_TRACE": str(tmp_path / "steps")}) as client:
+        with client.open_stream("/v1/completions", {**body, "prompt": prompt(records, LENGTH, 1),
+                                                    "max_tokens": 32000}) as decoding:
+            first_data(decoding)
+            start = time.monotonic()
+            slow = client.open_stream("/v1/completions", {**body, "prompt": prompt(records, 16384, 2),
+                                                          "max_tokens": TOKENS})
+            raw, earlier = b"", None
+            while earlier is None or raw.count(b"\n\n") < earlier + 2:
+                more = read_more(slow, raw)
+                *comments, rest = more.split(b"\n\n")
+                only = set(comments) <= {b": keep-alive"} and b": keep-alive".startswith(rest.rstrip(b"\n"))
+                assert only and len(more) > len(raw), (
+                    f"no two keep-alives sent while the prompt is read ({earlier} may be older): {more[:300]}")
+                raw = more
+                if earlier is None and "side_launch" in (tmp_path / "steps").read_text():
+                    earlier = int(time.monotonic() - start)
+        with slow:
+            events = read_events(slow, raw)
         first, second = re.findall("^request: .*", client.log(), re.M)
     # The first request was still decoding when its client left, and parts of the second one's prompt had been read.
     assert ", cancelled;" in first, first
