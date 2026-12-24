@@ -440,7 +440,7 @@ class ResponsesRoute {
   };
   int resolve_adapter(Request&) { return 0; }
   void choose_drafter(Job&) {}
-  void attach_images(Job&) {}
+  bool attach_images(Job&) { return true; }
   std::string model_of(const Job&) { return "fake"; }
 
   Model model_;
