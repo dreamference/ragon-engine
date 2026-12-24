@@ -255,10 +255,9 @@ def test_spec_stats_have_the_fields_the_profiler_reads(drafting):
     for name in ("steps", "drafted", "accepted"):
         assert top1[name] - top0[name] == moved[name]
     for name in ("draft_seconds", "verify_seconds", "commit_seconds"):
-        assert top1[name] > top0[name], name
+        assert moved[name] == pytest.approx(top1[name] - top0[name]) and moved[name] > 0, name
 
 
-@pytest.mark.xfail(strict=True, reason="bug #1314: a drafter's entry has no verify_seconds")
 def test_spec_stats_give_each_drafters_verify_time(drafting):
     """The profiler's verify time per step comes from the drafters' entries, as its draft time does."""
     complete(drafting, prompt(runs(), LENGTH, 6))
