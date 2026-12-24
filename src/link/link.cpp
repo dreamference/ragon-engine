@@ -314,7 +314,9 @@ uint32_t Link::epoch() const {
 
 bool Link::wait_up(Ms wait) {
   std::unique_lock lk(mu_);
+  ++up_waiters_;
   cv_.wait_for(lk, wait, [&] { return stopping_ || (epoch_ && !drain_epoch_); });
+  --up_waiters_;
   return epoch_ && !drain_epoch_;
 }
 
