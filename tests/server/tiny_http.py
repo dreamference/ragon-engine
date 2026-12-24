@@ -149,3 +149,25 @@ def test_metrics_count_each_request(drafting):
         assert 0 < moved["ragon:spec_accepted_tokens_total"] <= moved["ragon:spec_drafted_tokens_total"]
     assert states[-1]["sglang:max_total_num_tokens"] == SESSIONS * CONTEXT
     assert states[-1]["ragon:sessions"] == SESSIONS and 1 <= states[-1]["ragon:sessions_resident"] <= SESSIONS
+
+
+def test_spec_stats_have_the_fields_the_profiler_reads(drafting):
+    """The profiler takes each number at the top, and each drafter's under `drafters`."""
+    def read():
+        stats = drafting.request("/spec_stats")[1]
+        assert list(stats["drafters"]) == ["general"]
+        return stats, stats["drafters"]["general"], metrics(drafting)
+
+    top0, drafter0, metrics0 = read()
+    complete(drafting, prompt(runs(), LENGTH, 5))
+    top1, drafter1, metrics1 = read()
+    moved = {name: drafter1[name] - drafter0[name] for name in drafter1}
+    assert moved["requests"] == 1
+    assert 0 < moved["steps"] < TOKENS and moved["draft_seconds"] > 0 and moved["commit_seconds"] > 0
+    for name in ("drafted", "accepted"):
+        total = f"ragon:spec_{name}_tokens_total"
+        assert moved[name] == metrics1[total] - metrics0[total] > 0
+    for name in ("steps", "drafted", "accepted"):
+        assert top1[name] - top0[name] == moved[name]
+    for name in ("draft_seconds", "verify_seconds", "commit_seconds"):
+        assert top1[name] > top0[name], name
