@@ -197,6 +197,7 @@ inline constexpr long kDeviceReserveMb = 12288;
 struct MemoryBudget {
   long avail_mb = -1, reserve_mb = 0;
   bool device = false;  // the GPU's own memory, else host memory
+  bool device_unread = false;  // host memory because the GPU's own could not be read
   const char* name() const { return device ? "the GPU's own memory" : "host memory"; }
 };
 
@@ -206,12 +207,13 @@ struct MemoryBudget {
 // --host-reserve-mb, as on GB10 (no own memory) and on a GPU that borrows host memory (512 MB to 2 GB of its own,
 // which 23 GB of weights do not fit). The total decides, not what is free, so a carve-out that another process fills
 // is refused by its own numbers. With host_reserve_mb <= 0 nothing is judged on either.
+// `dev_read` false: the GPU's own memory could not be read (ragon::device_own_memory failed), so the host judges.
 inline MemoryBudget memory_budget(size_t fixed_bytes, long dev_free_mb, long dev_total_mb, long host_avail_mb,
-                                  long host_reserve_mb) {
+                                  long host_reserve_mb, bool dev_read = true) {
   if (host_reserve_mb > 0 && dev_total_mb > 0 && dev_free_mb >= 0 &&
       (size_t(dev_total_mb) << 20) >= fixed_bytes + (size_t(kDeviceReserveMb) << 20))
     return {dev_free_mb, kDeviceReserveMb, true};
-  return {host_avail_mb, host_reserve_mb, false};
+  return {host_avail_mb, host_reserve_mb, false, !dev_read};
 }
 
 
@@ -248,8 +250,17 @@ inline std::string refuse_machine(const MemoryPlan& least, long total_mb, const 
     << " for the model; " << (model.empty() ? std::string("this model") : model) << " needs at least "
     << gib(least.total()) << " (weights " << gib(least.weights) << ", working memory "
     << gib(least.scratch + least.store) << ", the smallest context " << gib(least.sessions + least.kv_pool)
-    << "). Use a machine with more memory.";
+    << ")." << (m.device_unread ? "" : " Use a machine with more memory.");
   return o.str();
+}
+
+// What a refused start prints: `machine` (refuse_machine), when no start fits at all, before the plan's own `refusal`.
+inline std::string refusal_text(const std::string& machine, const std::string& refusal, const MemoryBudget& m) {
+  const std::string head = "ragon-serve: refused to start: ";
+  const std::string note =
+      m.device_unread ? " The GPU's own memory could not be read, so only the machine's memory was counted." : "";
+  return machine.empty() ? head + refusal + note + "\n"
+                         : head + machine + note + "\nragon-serve: detail: " + refusal + "\n";
 }
 
 // --plan-only's line (read by Ragon's pre-load check): what runs and the plan's bytes, the page pool and the prefix KV

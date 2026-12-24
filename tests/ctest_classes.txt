@@ -123,6 +123,7 @@ host metal_plan metal
 host metal_projection metal
 gpu metal_stage metal
 host mini_http
+gpu own_memory hip
 gpu paged
 gpu paged_head_major
 host pairing
