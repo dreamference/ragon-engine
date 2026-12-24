@@ -4872,7 +4872,11 @@ void test_sweep_places() {
   g_any_all = false;
   const std::string left = unhandled(std::chrono::steady_clock::now() + Ms(50));
   kept = nullptr;
-  expect(left.find("failures still alive: 1, allocations still being decided: 0;") == 0 && left.find("the last failure was at +") != std::string::npos &&
+  // The place names this program's own frames (" +offset"). The first frame may be a library's: a sanitizer's
+  // backtrace() is its own interceptor, which returns from there (#2140).
+  const size_t place = left.find("; the last failure was at ");
+  expect(left.find("failures still alive: 1, allocations still being decided: 0;") == 0 && place != std::string::npos &&
+             left.find(" +", place) != std::string::npos &&
              unhandled(std::chrono::steady_clock::now() + Ms(50)).empty(),
          "sweep places: a failure that never ends is named" + because(left));
   // Four threads allocate at the same moment, each round at places of its own that failed before; then with the first
