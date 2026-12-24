@@ -483,12 +483,12 @@ class StageCli(unittest.TestCase):
                             self.assertIn("short by 1 MiB", run.stderr)
                             self.assertEqual("page file" in run.stderr, reason == "system commit:")
                         if reason == "system commit:":
-                            # 30,720 MB now, 1 MiB short, 1,024 MiB to spare, in whole GiB.
+                            # 30,720 MB now, 1 MiB short, 2,048 MiB to spare, in whole GiB.
                             self.assertIn("The page file is 30720 MB now", run.stderr)
                             self.assertIn("System, Advanced system settings, Performance, Settings, Advanced, "
                                           "Virtual memory, Change", run.stderr)
                             self.assertIn("does not grow in time for this load", run.stderr)
-                            self.assertIn("enter 32768 MB as both the initial and the maximum size", run.stderr)
+                            self.assertIn("enter 33792 MB as both the initial and the maximum size", run.stderr)
 
     def test_legacy_pair(self):
         result = self.start_chain(self.stores(2, "full"), [2], shared=False)

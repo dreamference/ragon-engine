@@ -57,8 +57,8 @@ inline constexpr long kCarveOutMb = 96 * 1024 - 256;
 // not count. So nothing more is set aside for other programs; only what they are measured to hold is not free.
 inline constexpr long kDedicatedReserveMb = 12288;
 // What the page file size a refusal names has above the shortfall: the packed check's rows (512 MiB at 4,096 tokens),
-// a peak up to 256 MiB above the plan, and other programs' changes between two readings (75 MiB measured).
-inline constexpr long kPageFileSpareMb = 1024;
+// a peak up to 256 MiB above the plan, and other programs' changes between two readings (572 MiB in 95 minutes).
+inline constexpr long kPageFileSpareMb = 2048;
 
 // What a stage's box has, in MiB, read before the weights load; -1 is unreadable. `dedicated` is a Windows box, whose
 // stage lives in the adapter's dedicated segment: the segment, host memory and system commit are three limits, none of
@@ -92,7 +92,8 @@ struct StageMemory {
     std::ostringstream o;
     if (const int64_t lack = short_by(dedicated_mb, planned, kDedicatedReserveMb); lack > 0) {
       o << "dedicated GPU memory: the stage plans " << whole_mb(planned) << " MiB and must leave " << kDedicatedReserveMb
-        << " MiB free, but only " << dedicated_mb << " of " << dedicated_total_mb << " MiB is free: short by " << lack
+        << " MiB free, but only " << dedicated_mb << " of " << dedicated_total_mb << " MiB is free and other programs hold "
+        << dedicated_total_mb - dedicated_mb << " MiB: short by " << lack
         << " MiB, which would spill into shared memory. Close what else uses the GPU, or move the cut.";
       return o.str();
     }
