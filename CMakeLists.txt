@@ -651,6 +651,10 @@ if(TARGET ragon_pair)
   add_test(NAME glm53_pair_draft_head_alone COMMAND ragon-glm53-pair --stage 1 --draft-head 2bit)
   set_tests_properties(glm53_pair_draft_head_alone PROPERTIES PASS_REGULAR_EXPRESSION
                        "--draft-head without --draft is refused")
+  # The reason too: with that guard gone the command still fails, on its missing arguments.
+  add_test(NAME glm53_pair_draft_head_zero COMMAND ragon-glm53-pair --stage 1 --draft 0 --draft-head 2bit)
+  set_tests_properties(glm53_pair_draft_head_zero PROPERTIES PASS_REGULAR_EXPRESSION
+                       "--draft-head without --draft is refused")
   foreach(t "3bit;--draft;3" "2bit;--draft;0")
     list(GET t 0 v)
     list(SUBLIST t 1 2 d)
