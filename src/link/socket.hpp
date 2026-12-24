@@ -49,8 +49,10 @@ inline bool connecting() { return error() == WSAEWOULDBLOCK; }
 inline bool in_use(int code) { return code == WSAEADDRINUSE; }
 inline int poll(Poll* fds, int n, int ms) { return WSAPoll(fds, n, ms); }
 inline void block_sigpipe() {}
+// Overlapped, as socket() makes them: on any other socket Windows ignores SO_RCVTIMEO and SO_SNDTIMEO (a 500 ms timeout
+// had not ended a recv after 3 s), and a call waits until another thread's call on the same socket has ended.
 inline Socket open(int family, int type, int protocol) {
-  return WSASocketW(family, type, protocol, nullptr, 0, WSA_FLAG_NO_HANDLE_INHERIT);
+  return WSASocketW(family, type, protocol, nullptr, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
 }
 inline Socket accept(Socket fd) { return ::accept(fd, nullptr, nullptr); }
 inline bool nonblocking(Socket fd, bool on) {
