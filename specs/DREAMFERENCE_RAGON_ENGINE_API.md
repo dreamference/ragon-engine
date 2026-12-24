@@ -18,6 +18,7 @@ Part of the ragon-engine specification; the index is [README.md](./README.md). W
 |---|---|
 | `GET /health`, `GET /healthz` | `200`, body `ok`, as soon as the model is loaded. |
 | `GET /v1/models` | `{"object":"list","data":[{"id":NAME,"object":"model","created":…,"owned_by":"ragon-engine","root":NAME,"max_model_len":N}]}`. `NAME` is `--served-model-name`; `max_model_len` is `--max-context`. Ragon's launcher reads both. |
+| `GET /ragon/v1/version` | `{"version":RELEASE}`, to anyone, with or without `--api-key`: the Ragon release that started the server, as `RAGON_RELEASE` names it ([CLI](./DREAMFERENCE_RAGON_ENGINE_CLI.md)); `{"version":null}` when it does not. Never the engine build's own version. Ragon's desktop reads it on nodes whose engine is on the model port (macOS, Windows); elsewhere the gate answers it. |
 | `GET /metrics` | Prometheus text (`text/plain; version=0.0.4`): counters under SGLang's names, so the replay harness reads them unchanged (§6). |
 | `GET /spec_stats` | The engine's speculation counters as JSON (§6). |
 | `GET /model_info`, `GET /get_model_info` | `{"model_path":NAME,"is_generation":true,"has_image_understanding":B}`, as SGLang answers: `B` is whether the vision tower is loaded (`--vision`). Ragon's launcher reads it to advertise image input ([VISION §20.6](./DREAMFERENCE_RAGON_ENGINE_VISION.md)). |

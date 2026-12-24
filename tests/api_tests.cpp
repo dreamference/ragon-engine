@@ -2060,6 +2060,12 @@ EOF
     }
     EXPECT(bad_type);
   }
+  {  // the version route: the release's name as it was given, null without one
+    using ragon::serve::version_answer;
+    EXPECT(version_answer("0.9.12.1-rc.2").dump() == R"({"version":"0.9.12.1-rc.2"})");
+    EXPECT(version_answer(nullptr).dump() == R"({"version":null})");
+    EXPECT(version_answer("").dump() == R"({"version":null})");
+  }
   if (known_gaps) std::printf("%d known gaps (not failures; see specs/DREAMFERENCE_RAGON_ENGINE_VALIDATION.md section 18)\n", known_gaps);
   std::printf(failures ? "%d API TEST FAILURES\n" : "all api tests passed\n", failures);
   return failures ? 1 : 0;
