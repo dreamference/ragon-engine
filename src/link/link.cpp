@@ -186,8 +186,11 @@ Link::Link(LinkConfig cfg, Write write, Decode decode_header)
       if (bind(fd, a->ai_addr, a->ai_addrlen) == 0 && listen(fd, 8) == 0) {
         listen_fd_ = fd;
       } else {
-        why = net::message();
+        const int e = net::error();
+        why = net::message(e);
         net::close(fd);
+        // Another program's port: a peer that dials the same name reaches that program, so no later address will do.
+        if (net::in_use(e)) break;
       }
     }
     freeaddrinfo(res);
