@@ -943,10 +943,10 @@ void test_chain_backpressure() {
 
 // Made-up readings of a Windows box. Each refusing case breaks one limit only, so its reason names that limit.
 void test_dedicated_admission() {
-  // At the DXGI floor, charge at least 256 MiB of other use even when the adapter reports only 100.
+  // The 100 MiB that others are measured to use come off the free memory. The reserve holds the desktop's share.
   const long total = 98304;
-  const size_t plan = size_t(total - 256 - 12288) << 20;
-  const StageMemory box{10240, total - 100, total - 256 - 12288 + 10240, true, total, 1 << 20};
+  const size_t plan = size_t(total - 100 - 12288) << 20;
+  const StageMemory box{10240, total - 100, total - 100 - 12288 + 10240, true, total, 1 << 20};
   expect(box.refusal(plan).empty(), "windows box: a plan at every limit loads");
   const auto refused = [](StageMemory m, size_t planned, const std::string& reason, const std::string& what) {
     const std::string why = m.refusal(planned);
@@ -960,11 +960,11 @@ void test_dedicated_admission() {
 
   refused(with(&StageMemory::host_mb, 10239), plan, "host memory: 10239 MiB", "host memory one MiB under 10 GiB");
   refused(with(&StageMemory::commit_mb, box.commit_mb - 1), plan, "system commit: ", "commit one MiB under 10 GiB");
-  refused(with(&StageMemory::dedicated_mb, total - 257), plan, "dedicated GPU memory: the stage plans",
+  refused(with(&StageMemory::dedicated_mb, total - 101), plan, "dedicated GPU memory: the stage plans",
           "dedicated memory one MiB under the 12 GiB reserve");
   StageMemory roomy = box;
   roomy.commit_mb = 1 << 20;
-  refused(roomy, plan + 1, "dedicated GPU memory: the stage plans", "a plan one byte over the 256 MiB charged for other use");
+  refused(roomy, plan + 1, "dedicated GPU memory: the stage plans", "a plan one byte into the reserve");
   expect(roomy.refusal(plan + 1).find("short by 1 MiB") != std::string::npos, "windows box: the refusal says the shortfall");
 
   // A box set to 96 GiB may report up to 256 MiB less. The reserve is still taken from what it reports.
@@ -973,7 +973,7 @@ void test_dedicated_admission() {
          "windows box: 256 MiB below 96 GiB loads");
   StageMemory lowest = roomy;
   lowest.dedicated_mb = lowest.dedicated_total_mb = 98048;
-  const size_t lowest_plan = size_t(98048 - 256 - 12288) << 20;
+  const size_t lowest_plan = size_t(98048 - 12288) << 20;
   expect(lowest.refusal(lowest_plan).empty(), "windows box: the lowest reading keeps the exact 12 GiB reserve");
   refused(lowest, lowest_plan + 1, "dedicated GPU memory: the stage plans",
           "one byte into the reserve at the lowest reading");
