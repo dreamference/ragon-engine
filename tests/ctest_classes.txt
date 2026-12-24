@@ -22,6 +22,7 @@ host cache_break
 host checkpoint_plan
 host choices metal
 host chunk_end
+host clean_relay
 host ctest_classes
 host ctest_classes_backends
 host draft_guard

@@ -5,8 +5,6 @@ no case runs, and CTest reports the contract as skipped, not as passed.
 """
 
 import contextlib
-import http.client
-import http.server
 import json
 import os
 import queue
@@ -15,9 +13,11 @@ import subprocess
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from relay import relay
 from tiny_checkpoint import write_checkpoint
 from tiny_server import running_server
 
@@ -66,51 +66,6 @@ def counted(server):
 
 
 @contextlib.contextmanager
-def relay(server, change_request, change_events):
-    """An address in front of `server`, and the /v1/responses requests as the server gets them. Without a change every
-    byte passes as it came. At the end no request is open any more."""
-    requests = []
-
-    class Handler(http.server.BaseHTTPRequestHandler):
-        def pass_on(self):
-            body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
-            responses = self.path == "/v1/responses"
-            if responses and change_request:
-                body = json.dumps(change_request(json.loads(body))).encode()
-            if responses:
-                requests.append(json.loads(body))
-            headers = {name: value for name, value in self.headers.items()
-                       if name.lower() not in ("host", "connection", "content-length")}
-            upstream = http.client.HTTPConnection(server.url.removeprefix("http://"), timeout=TURN_SECONDS)
-            with contextlib.closing(upstream):
-                upstream.request(self.command, self.path, body or None, headers)
-                answer = upstream.getresponse()
-                data = answer.read()
-            if responses and change_events:
-                blocks = change_events(data.decode().removesuffix("\n\n").split("\n\n"))
-                data = "".join(block + "\n\n" for block in blocks).encode()
-            self.send_response(answer.status)
-            self.send_header("Content-Type", answer.getheader("Content-Type", ""))
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
-
-        do_GET = do_POST = pass_on
-
-        def log_message(self, *args):
-            pass
-
-    listener = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    listener.daemon_threads = False  # server_close() waits for them
-    threading.Thread(target=listener.serve_forever, daemon=True).start()
-    try:
-        yield f"http://127.0.0.1:{listener.server_address[1]}", requests
-    finally:
-        listener.shutdown()
-        listener.server_close()
-
-
-@contextlib.contextmanager
 def app_server(program, home, url):
     """A client of `ragon app-server` in an empty home, whose only model server is `url`: call(method, params) gives the
     result, and `notes` gets every notification."""
@@ -153,10 +108,11 @@ def app_server(program, home, url):
         proc.wait()
 
 
-def turn(program, server, home, change_request=None, change_events=None):
+def turn(program, server, home, change_request=None, change_events=None, source=None, first_words=None):
     """What the server got and the program told its client in one turn. The usage told is replaced by whether it is what
-    the server counted."""
-    with relay(server, change_request, change_events) as (url, requests):
+    the server counted. The answers come from `source`, if it is not the server itself; `first_words` is set when the
+    client gets the first text."""
+    with relay(source or server, change_request, change_events) as (url, requests):
         with app_server(program, home, url) as (call, notes):
             thread = call("thread/start", {"cwd": str(home)})["thread"]["id"]
             call("turn/start", {"threadId": thread, "input": [{"type": "text", "text": "Reply."}]})
@@ -166,6 +122,8 @@ def turn(program, server, home, change_request=None, change_events=None):
                     told.append(notes.get(timeout=max(0, deadline - time.monotonic())))
                 except queue.Empty:
                     pytest.fail(f"the turn did not end: {told}")
+                if first_words and told[-1]["method"] == "item/agentMessage/delta":
+                    first_words.set()
     request, = requests
     client = []
     for note in told:
@@ -200,32 +158,52 @@ def test_turn(program, tiny_server, tmp_path):
     assert turn(program, tiny_server, tmp_path / "home") == GOOD
 
 
-def name_of(block):
-    return block.partition("\n")[0].removeprefix("event: response.")
+def test_the_first_words_come_before_the_end(program, tiny_server, tmp_path):
+    """Behind the clean relay stands one that keeps back what follows the first text until the client has that text."""
+    first_words, in_time = threading.Event(), []
+
+    def hold(events):
+        for event in events:
+            yield event
+            if name_of(event) == "output_text.delta" and not in_time:
+                in_time.append(first_words.wait(TURN_SECONDS / 2))
+
+    with relay(tiny_server, change_events=hold) as (url, _):
+        seen = turn(program, tiny_server, tmp_path / "home", source=SimpleNamespace(url=url), first_words=first_words)
+    assert (seen, in_time) == (GOOD, [True])
+
+
+def name_of(event):
+    return event.partition("\n")[0].removeprefix("event: response.")
 
 
 def drop(name):
-    def change(blocks):
-        blocks.pop([name_of(block) for block in blocks].index(name))
-        return blocks
-    return change
+    return lambda events: (event for event in events if name_of(event) != name)
 
 
 def swap(one, other):
-    def change(blocks):
-        names = [name_of(block) for block in blocks]
-        i, j = names.index(one), names.index(other)
-        blocks[i], blocks[j] = blocks[j], blocks[i]
-        return blocks
+    """`one` comes only when `other` has, and what stood between them stays there."""
+    def change(events):
+        for event in events:
+            if name_of(event) == one:
+                held = [event]
+                while name_of(event := next(events)) != other:
+                    held.append(event)
+                yield from (event, *held[1:], held[0])
+            else:
+                yield event
     return change
 
 
 def usage(edit):
-    def change(blocks):
-        event, data = blocks[-1].split("\ndata: ")
-        payload = json.loads(data)
-        edit(payload["response"])
-        return [*blocks[:-1], f"{event}\ndata: {json.dumps(payload)}"]
+    def change(events):
+        for event in events:
+            if name_of(event) == "completed":
+                name, data = event.split("\ndata: ")
+                payload = json.loads(data)
+                edit(payload["response"])
+                event = f"{name}\ndata: {json.dumps(payload)}"
+            yield event
     return change
 
 
