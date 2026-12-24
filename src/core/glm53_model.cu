@@ -8,6 +8,7 @@
 #include <type_traits>
 #include <variant>
 
+#include "backend/call_error.hpp"
 #include "backend/runtime.hpp"
 #include "core/glm53/draft.cuh"
 #include "core/glm53/kda.cuh"
@@ -24,7 +25,10 @@ namespace {
 constexpr int kStreams = 4;
 
 void check(gpu::Error e, const std::string& what) {
-  if (e != gpu::kSuccess) throw std::runtime_error("glm53 model: " + what + ": " + gpu::error_string(e));
+  if (e != gpu::kSuccess) gpu::call_failed(e, "glm53 model: " + what);
+}
+void check_start(gpu::Error e, const std::string& what) {
+  if (e != gpu::kSuccess) gpu::start_failed(e, "glm53 model: " + what);
 }
 
 // One DSA layer's cache for one session: latents [ctx][512], pooled keys [ctx/4 + 1][128], tail [2][4][128] (BF16).
@@ -59,7 +63,7 @@ void Glm53DeviceFree::operator()(void* p) const { gpu::device_free(p); }
 void* Glm53Model::alloc(size_t bytes) {
   owned_.emplace_back();  // the owner's place first: nothing can throw between the allocation and its owner
   void* p = nullptr;
-  check(gpu::device_alloc(&p, bytes), "alloc " + std::to_string(bytes));
+  check_start(gpu::device_alloc(&p, bytes), "alloc " + std::to_string(bytes));
   owned_.back().reset(p);
   return p;
 }
@@ -138,10 +142,10 @@ size_t Glm53Model::scratch_plan(const Glm53Config& c, const Glm53Stage& st, int 
 
 void* Glm53Model::session_alloc(size_t bytes, const char* what) {
   void* p = nullptr;
-  check(session_mem_ ? session_mem_->alloc(&p, bytes) : gpu::device_alloc(&p, bytes), what);
+  check_start(session_mem_ ? session_mem_->alloc(&p, bytes) : gpu::device_alloc(&p, bytes), what);
   if (const gpu::Error e = gpu::memset_sync(p, 0, bytes); e != gpu::kSuccess) {
     if (session_mem_) session_mem_->free(p); else gpu::device_free(p);
-    check(e, what);
+    check_start(e, what);
   }
   return p;
 }
@@ -408,9 +412,11 @@ std::vector<Glm53Top2> Glm53Model::top2(const float* logits, int rows) {
   if (!top2_) throw std::logic_error("glm53 model: top2() on a stage without the head");
   if (rows < 1 || rows > max_chunk_) throw std::invalid_argument("glm53 model: top2 of 1 to max_chunk rows");
   const size_t n = size_t(rows) * 2;
-  kernels::topk_rows(logits, rows, w_.config().vocab, 2, top2_ + 2 * n, top2_, reinterpret_cast<int*>(top2_ + n),
-                     nullptr);
-  check(gpu::last_error(), "top 2");
+  gpu::calls([&] {
+    kernels::topk_rows(logits, rows, w_.config().vocab, 2, top2_ + 2 * n, top2_, reinterpret_cast<int*>(top2_ + n),
+                       nullptr);
+    check(gpu::last_error(), "top 2");
+  });
   std::vector<uint32_t> host(2 * n);
   check(gpu::memcpy_sync(host.data(), top2_, host.size() * 4, gpu::kD2H), "top 2");
   std::vector<Glm53Top2> out(rows);
@@ -427,9 +433,11 @@ uint32_t Glm53Model::draft_token(const float* logits) {
   // come back in one copy: the index takes the place after the token, where the k = 1 lists begin and are read by then.
   const int V = w_.config().vocab;
   int* found = reinterpret_cast<int*>(top2_ + 1);
-  kernels::topk_rows(logits, 1, V, 1, top2_ + 2, top2_, found, nullptr);
-  k::first_nonfinite(logits, V, found + 1, nullptr);
-  check(gpu::last_error(), "draft pick");
+  gpu::calls([&] {
+    kernels::topk_rows(logits, 1, V, 1, top2_ + 2, top2_, found, nullptr);
+    k::first_nonfinite(logits, V, found + 1, nullptr);
+    check(gpu::last_error(), "draft pick");
+  });
   int host[2];  // the token, the first logit that is no number
   check(gpu::memcpy_sync(host, found, sizeof host, gpu::kD2H), "draft pick");
   if (host[1] < V) {

@@ -24,6 +24,7 @@ using CaptureMode = cudaStreamCaptureMode;
 using PoolAttr = cudaMemPoolAttr;
 
 inline constexpr Error kSuccess = cudaSuccess;
+inline constexpr Error kOutOfMemory = cudaErrorMemoryAllocation;
 inline constexpr Error kNotReady = cudaErrorNotReady;  // an event query on work not yet done
 inline constexpr CopyKind kH2D = cudaMemcpyHostToDevice;
 inline constexpr CopyKind kD2H = cudaMemcpyDeviceToHost;

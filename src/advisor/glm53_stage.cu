@@ -5,6 +5,7 @@
 #include <string>
 
 #include "advisor/glm53_picks.hpp"
+#include "backend/call_error.hpp"
 #include "backend/runtime.hpp"
 #include "core/glm53_config.hpp"
 #include "core/glm53_model.hpp"
@@ -14,7 +15,11 @@ namespace ragon::advisor {
 namespace {
 
 void check(gpu::Error e, const std::string& what) {
-  if (e != gpu::kSuccess) throw std::runtime_error("glm53 stage: " + what + ": " + gpu::error_string(e));
+  if (e != gpu::kSuccess) gpu::call_failed(e, "glm53 stage: " + what);
+}
+// Also for the reuse store's copies: a restore that fails, for lack of memory too, reads the prompt from its start.
+void check_start(gpu::Error e, const std::string& what) {
+  if (e != gpu::kSuccess) gpu::start_failed(e, "glm53 stage: " + what);
 }
 
 
@@ -88,7 +93,7 @@ Glm53StageModel::~Glm53StageModel() {
 void* Glm53StageModel::device(size_t bytes, const char* what) {
   owned_.emplace_back();  // the owner's place first, as Glm53Model::alloc
   void* p = nullptr;
-  check(gpu::device_alloc(&p, bytes), what);
+  check_start(gpu::device_alloc(&p, bytes), what);
   owned_.back().reset(p);
   return p;
 }
@@ -143,9 +148,11 @@ void Glm53StageModel::run_tokens(uint32_t id, const uint32_t* tokens, uint32_t n
   }
   check(gpu::memcpy_sync(tokens_, tokens, n * sizeof(int), gpu::kH2D), "tokens");
   auto* x = static_cast<gpu::bf16*>(streams_);
-  m_->embed(tokens_, int(n), x, nullptr);
-  m_->forward(x, int(n), s, nullptr);
-  check(gpu::last_error(), "forward");
+  gpu::calls([&] {
+    m_->embed(tokens_, int(n), x, nullptr);
+    m_->forward(x, int(n), s, nullptr);
+    check(gpu::last_error(), "forward");
+  });
   last_n_ = n;
 }
 
@@ -154,8 +161,10 @@ void Glm53StageModel::run_rows(uint32_t id, const uint8_t* rows, uint32_t n) {
   Glm53Session& s = session(id);
   check_room(s, n);
   check(gpu::memcpy_sync(streams_, rows, size_t(n) * row_bytes_, gpu::kH2D), "rows in");
-  m_->forward(static_cast<gpu::bf16*>(streams_), int(n), s, nullptr);
-  check(gpu::last_error(), "forward");
+  gpu::calls([&] {
+    m_->forward(static_cast<gpu::bf16*>(streams_), int(n), s, nullptr);
+    check(gpu::last_error(), "forward");
+  });
   last_n_ = n;
 }
 
@@ -167,7 +176,7 @@ std::vector<Pick> Glm53StageModel::picks(uint32_t n) {
   if (!head_ || n == 0 || n > last_n_) throw std::logic_error("glm53 stage: picks() needs the head and a run's rows");
   if (n > uint32_t(draft_ + 1)) throw std::logic_error("glm53 stage: picks of more rows than a drafted batch");
   const auto* first = static_cast<const gpu::bf16*>(streams_) + size_t(last_n_ - n) * (row_bytes_ / 2);
-  m_->head(first, int(n), logits_, nullptr);
+  gpu::calls([&] { m_->head(first, int(n), logits_, nullptr); });
   return picks_->start(logits_, n);
 }
 
@@ -175,8 +184,10 @@ void Glm53StageModel::digests(std::vector<Pick>* picks) { picks_->finish(picks);
 
 void Glm53StageModel::rewind(uint32_t id, uint64_t pos) {
   Glm53Session& s = session(id);
-  m_->rewind(s, int(pos), nullptr);
-  check(gpu::last_error(), "rewind");
+  gpu::calls([&] {
+    m_->rewind(s, int(pos), nullptr);
+    check(gpu::last_error(), "rewind");
+  });
   last_n_ = 0;  // the run's rows are no longer what the conversation holds
 }
 
@@ -186,18 +197,20 @@ void Glm53StageModel::draft(uint32_t id, uint32_t rows, const uint32_t* next, ui
   Glm53Session& s = session(id);
   const int start = s.pos - int(last_n_);
   auto* hid = static_cast<gpu::bf16*>(hidden_);
-  m_->final_hidden(static_cast<const gpu::bf16*>(streams_), int(rows), hid, nullptr);
-  m_->draft(hid, next, int(rows), start, s, logits_, nullptr);
-  if (k == 0) return;
-  m_->draft_mark(s, nullptr);  // the steps below are drafts: the next draft() starts again here
-  out[0] = m_->draft_token(logits_);
-  for (uint32_t i = 1; i < k; ++i) {
-    const int n = i == 1 ? int(rows) : 1;  // the last output row is the next step's hidden
-    m_->draft(m_->draft_out() + size_t(n - 1) * w_->config().hidden, &out[i - 1], 1, s.draft_pos, s, logits_,
-              nullptr);
-    out[i] = m_->draft_token(logits_);
-  }
-  check(gpu::last_error(), "draft");
+  gpu::calls([&] {
+    m_->final_hidden(static_cast<const gpu::bf16*>(streams_), int(rows), hid, nullptr);
+    m_->draft(hid, next, int(rows), start, s, logits_, nullptr);
+    if (k == 0) return;
+    m_->draft_mark(s, nullptr);  // the steps below are drafts: the next draft() starts again here
+    out[0] = m_->draft_token(logits_);
+    for (uint32_t i = 1; i < k; ++i) {
+      const int n = i == 1 ? int(rows) : 1;  // the last output row is the next step's hidden
+      m_->draft(m_->draft_out() + size_t(n - 1) * w_->config().hidden, &out[i - 1], 1, s.draft_pos, s, logits_,
+                nullptr);
+      out[i] = m_->draft_token(logits_);
+    }
+    check(gpu::last_error(), "draft");
+  });
 }
 
 }  // namespace ragon::advisor
@@ -257,18 +270,18 @@ void Glm53StageModel::reuse_store_kv(uint32_t id, void* buf, int buf_start, int 
     // Layer d's block: latents [buf_len][512], then keys [buf_len][128] (only the groups' last positions written).
     uint8_t* lat = base + d * size_t(buf_len) * (z.latent_row + z.key_row);
     uint8_t* key = lat + size_t(buf_len) * z.latent_row;
-    check(gpu::memcpy_sync(lat + size_t(from - buf_start) * z.latent_row,
+    check_start(gpu::memcpy_sync(lat + size_t(from - buf_start) * z.latent_row,
                            reinterpret_cast<const uint8_t*>(s.dsa[d].latent) + size_t(from) * z.latent_row,
                            size_t(to - from) * z.latent_row, gpu::kD2D),
           "reuse store latents");
     if (kcount) {
-      check(gpu::memcpy_2d_async(key + size_t(kfirst - buf_start) * z.key_row, z.kpool * z.key_row,
+      check_start(gpu::memcpy_2d_async(key + size_t(kfirst - buf_start) * z.key_row, z.kpool * z.key_row,
                                  reinterpret_cast<const uint8_t*>(s.dsa[d].pooled) + size_t(kfirst / z.kpool) * z.key_row,
                                  z.key_row, z.key_row, size_t(kcount), gpu::kD2D, nullptr),
             "reuse store keys");
     }
   }
-  check(gpu::device_sync(), "reuse store");
+  check_start(gpu::device_sync(), "reuse store");
 }
 
 void Glm53StageModel::reuse_store_state(uint32_t id, void* dst) {
@@ -277,12 +290,12 @@ void Glm53StageModel::reuse_store_state(uint32_t id, void* dst) {
   if (s.pos % int(z.kpool) != 0) throw std::logic_error("glm53 stage: a state inside a group of the indexer");
   auto* o = static_cast<uint8_t*>(dst);
   for (size_t k = 0; k < s.kda_state.size(); ++k) {
-    check(gpu::memcpy_sync(o, s.kda_state[k], z.kda_state, gpu::kD2D), "reuse store state");
-    check(gpu::memcpy_sync(o + z.kda_state, s.kda_conv[k], z.kda_conv, gpu::kD2D), "reuse store conv");
+    check_start(gpu::memcpy_sync(o, s.kda_state[k], z.kda_state, gpu::kD2D), "reuse store state");
+    check_start(gpu::memcpy_sync(o + z.kda_state, s.kda_conv[k], z.kda_conv, gpu::kD2D), "reuse store conv");
     o += z.kda_state + z.kda_conv;
   }
   for (const auto& c : s.dsa) {
-    check(gpu::memcpy_sync(o, c.tail, z.dsa_tail, gpu::kD2D), "reuse store tail");
+    check_start(gpu::memcpy_sync(o, c.tail, z.dsa_tail, gpu::kD2D), "reuse store tail");
     o += z.dsa_tail;
   }
 }
@@ -305,12 +318,13 @@ void Glm53StageModel::reuse_restore(uint32_t id, const std::vector<PrefixKvTree:
     for (size_t d = 0; d < s.dsa.size(); ++d) {
       const uint8_t* lat = base + d * size_t(g.buf_len) * (z.latent_row + z.key_row);
       const uint8_t* key = lat + size_t(g.buf_len) * z.latent_row;
-      check(gpu::memcpy_sync(reinterpret_cast<uint8_t*>(s.dsa[d].latent) + size_t(g.from) * z.latent_row,
+      check_start(gpu::memcpy_sync(reinterpret_cast<uint8_t*>(s.dsa[d].latent) + size_t(g.from) * z.latent_row,
                              lat + size_t(g.from - g.buf_start) * z.latent_row, size_t(g.to - g.from) * z.latent_row,
                              gpu::kD2D),
             "reuse restore latents");
       if (kcount) {
-        check(gpu::memcpy_2d_async(reinterpret_cast<uint8_t*>(s.dsa[d].pooled) + size_t(kfirst / z.kpool) * z.key_row,
+        check_start(gpu::memcpy_2d_async(
+                              reinterpret_cast<uint8_t*>(s.dsa[d].pooled) + size_t(kfirst / z.kpool) * z.key_row,
                                    z.key_row, key + size_t(kfirst - g.buf_start) * z.key_row, z.kpool * z.key_row,
                                    z.key_row, size_t(kcount), gpu::kD2D, nullptr),
               "reuse restore keys");
@@ -321,15 +335,15 @@ void Glm53StageModel::reuse_restore(uint32_t id, const std::vector<PrefixKvTree:
   if (z.dsa > 0 && covered != n) throw std::logic_error("glm53 stage: reuse segments end at " + std::to_string(covered));
   const auto* in = static_cast<const uint8_t*>(state);
   for (size_t k = 0; k < s.kda_state.size(); ++k) {
-    check(gpu::memcpy_sync(s.kda_state[k], in, z.kda_state, gpu::kD2D), "reuse restore state");
-    check(gpu::memcpy_sync(s.kda_conv[k], in + z.kda_state, z.kda_conv, gpu::kD2D), "reuse restore conv");
+    check_start(gpu::memcpy_sync(s.kda_state[k], in, z.kda_state, gpu::kD2D), "reuse restore state");
+    check_start(gpu::memcpy_sync(s.kda_conv[k], in + z.kda_state, z.kda_conv, gpu::kD2D), "reuse restore conv");
     in += z.kda_state + z.kda_conv;
   }
   for (const auto& c : s.dsa) {
-    check(gpu::memcpy_sync(c.tail, in, z.dsa_tail, gpu::kD2D), "reuse restore tail");
+    check_start(gpu::memcpy_sync(c.tail, in, z.dsa_tail, gpu::kD2D), "reuse restore tail");
     in += z.dsa_tail;
   }
-  check(gpu::device_sync(), "reuse restore");
+  check_start(gpu::device_sync(), "reuse restore");
   s.pos = n;
 } catch (...) {
   // The caller closes the session: no copy may still write to it. The runtime also keeps a failed call as the thread's
