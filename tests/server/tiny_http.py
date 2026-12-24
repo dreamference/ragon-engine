@@ -108,21 +108,25 @@ def read_events(stream, raw=b"", seconds=30, size=1 << 20) -> list:
 def test_a_slow_prefill_sends_keep_alives_and_then_the_answer(tmp_path):
     """The client ends the slow part, so its own speed does not matter. While a first request decodes, under a floor
     that no decoder reaches, the second one's prompt is read 32 tokens each half second: minutes for all of it. The
-    client stops the first request only once it has the keep-alives of the second."""
+    client stops the first request only once it has a keep-alive that was sent after the prompt's first tokens were
+    read, so one sent only from the queue, or only at the end, does not pass."""
     write_target(tmp_path, 32768)
     records = cycle(1)
     body = {"temperature": 0, "stream": True, "repetition_detection": False}
     with running_server(tmp_path, "--sessions", "2", "--batch", "2", "--max-context", "32768", "--prefix-kv-mb", "0",
                         "--decode-floor", "1000000", "--prefill-max-hold", "0.5", "--floor-side-chunk", "32",
-                        "--keepalive-seconds", "1") as client:
+                        "--keepalive-seconds", "1", env={"RAGON_STEP_TRACE": str(tmp_path / "steps")}) as client:
         with client.open_stream("/v1/completions", {**body, "prompt": prompt(records, LENGTH, 1),
                                                     "max_tokens": 32000}) as decoding:
             first_data(decoding)
+            start = time.monotonic()
             slow = client.open_stream("/v1/completions", {**body, "prompt": prompt(records, 16384, 2),
                                                           "max_tokens": TOKENS}, timeout=30)
-            raw = b""
-            while raw.count(b"\n\n") < 2 and (data := slow.read1(65536)):
+            raw, earlier = b"", None
+            while (earlier is None or raw.count(b"\n\n") <= earlier) and (data := slow.read1(65536)):
                 raw += data
+                if earlier is None and "side_launch" in (tmp_path / "steps").read_text():
+                    earlier = int(time.monotonic() - start)  # one a second: no more than this many were sent so far
             assert raw and raw.replace(b": keep-alive\n\n", b"") == b"", raw[:300]
         with slow:
             events = read_events(slow, raw)
