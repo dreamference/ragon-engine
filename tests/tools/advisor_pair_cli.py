@@ -406,6 +406,21 @@ class StageCli(unittest.TestCase):
                     self.assertFalse(result[1].strip())
                     self.assertIn("model manifest", result[2])
 
+    def test_draft_head(self):
+        """The two processes pick drafts one way: a mixed pair never pairs, whichever stage names 2bit; none is full."""
+        dirs = self.stores(2, "full")
+        for heads in (("2bit", None), (None, "2bit"), ("2bit", "full"), ("full", "2bit"),
+                      ("2bit", "2bit"), ("full", None), (None, "full")):  # None: started without --draft-head
+            with self.subTest(heads=heads):
+                extra = {i: ["--draft", "1", *(["--draft-head", h] if h else [])] for i, h in enumerate(heads)}
+                result = self.start_chain(dirs, [2], shared=False, extra=extra, up_wait=1)
+                if (heads[0] or "full") == (heads[1] or "full"):
+                    self.check_answers(result)
+                    continue
+                self.assertEqual(result[0], 3, result[2])
+                self.assertFalse(result[1].strip())
+                self.assertIn("model manifest", result[2])
+
     def test_weight_form_chain(self):
         """Every stage of a chain holds one form: an odd one, wherever it stands, ends the run with no session open."""
         for cuts in ([1, 3], [1, 2, 3]):

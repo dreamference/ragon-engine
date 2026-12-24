@@ -81,10 +81,11 @@ struct PairSettings {
   Glm53WeightFormat weights = kGlm53DefaultWeights;
   uint32_t chunk = 0;           // the prefill chunk
   size_t reuse_bytes = 0;       // context reuse's budget, 0 without it
+  bool low_head = false;        // --draft-head 2bit: the last stage drafts with the head's 2-bit copy
 };
 
 // HELLO's manifest: the link refuses a peer whose manifest differs, so a pair with mixed settings never starts. The
-// weights are always named. With reuse (it changes the OPEN's exchange, pair.hpp) its stride is too, and the chunk: a
+// weights are always named, the draft head when it is 2bit (without the option it is full). With reuse (it changes the OPEN's exchange, pair.hpp) its stride is too, and the chunk: a
 // stored point is only right for runs with its chunk history. The budget may differ. With --stage-cuts every cut is
 // named, and the chunk, which the stages must share before the driver pipelines the prefill.
 std::string link_manifest(const PairSettings& s);

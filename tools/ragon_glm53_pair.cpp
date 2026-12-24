@@ -46,9 +46,10 @@
 // memory a box, but reads long prompts slower (docs/glm53-advisor-seq.md section 6). The answers differ, so the link
 // manifest and the run identity name it: a pair whose stages differ does not connect, and neither arm resumes the
 // other's --out.
-// --draft-head full|2bit (with --draft; default full): how the last stage picks a draft, by the whole head or by the
-// head's 2-bit copy and an exact second look at its best 16 (core/glm53/w2.cuh; 170 MiB more on that stage). Drafts
-// only propose, so the answers are the same tokens; the run identity names 2bit, so timings of the two never mix.
+// --draft-head full|2bit (both stages, with --draft; default full): how the last stage picks a draft, by the whole head
+// or by the head's 2-bit copy and an exact second look at its best 32 (core/glm53/w2.cuh; 170 MiB more on that stage).
+// Drafts only propose, so the answers are the same tokens; the link manifest and the run identity name 2bit, so a pair
+// whose stages differ does not connect and timings of the two never mix.
 //   ragon-glm53-pair --check-render --prompts FILE --tokenizer FILE [--efforts E]   checks the renders only (no model)
 #include <algorithm>
 #include <chrono>
@@ -251,6 +252,7 @@ ragon::advisor::PairSettings pair_settings(const std::map<std::string, std::stri
   s.layers = config_layers(a.at("--ckpt"));
   if (a.count("--stage-cuts")) s.stage_cuts = stage_cuts(a.at("--stage-cuts"));
   s.weights = weight_format(a);
+  s.low_head = low_head(a);
   s.chunk = uint32_t(max_chunk);
   s.reuse_bytes = reuse_bytes(a);
   return s;
@@ -352,7 +354,6 @@ Plan plan_for(const std::map<std::string, std::string>& a, int last, int max_chu
   p.run["stop"] = stop_set(a.at("--ckpt"));
   if (a.count("--force")) p.run["force"] = ragon::advisor::file_sha256(a.at("--force"));
   if (a.count("--draft") && std::stoi(a.at("--draft")) > 0) p.run["draft"] = std::stoi(a.at("--draft"));
-  if (low_head(a)) p.run["draft_head"] = "2bit";
   if (a.count("--out")) {
     const auto out = ragon::advisor::open_answers(a.at("--out"));
     p.out = out.file;

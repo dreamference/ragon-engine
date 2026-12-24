@@ -15,8 +15,8 @@ namespace ragon::advisor {
 class Glm53StageModel final : public StageModel {
  public:
   Glm53StageModel(const std::string& dir, int first, int last, int chunk, int context, Glm53WeightFormat, int,
-                  const std::vector<std::string>& shards, int, bool)
-      : first_(first), last_(last), chunk_(chunk), context_(context) {
+                  const std::vector<std::string>& shards, int draft, bool)
+      : first_(first), last_(last), chunk_(chunk), context_(context), draft_(draft) {
     if (std::getenv("FIXTURE_FORBID_LOAD")) throw std::runtime_error("unexpected stage load");
     Checkpoint checkpoint(dir, shards);
     for (int layer = first; layer <= last; ++layer)
@@ -50,9 +50,11 @@ class Glm53StageModel final : public StageModel {
   uint64_t position(uint32_t s) const override { return pos_.at(s); }
   uint64_t max_context() const override { return context_; }
   uint32_t vocab() const override { return 154880; }
-  void rewind(uint32_t, uint64_t) override { throw std::logic_error("the fixture does not draft"); }
-  void draft(uint32_t, uint32_t, const uint32_t*, uint32_t, uint32_t*) override {
-    throw std::logic_error("the fixture does not draft");
+  uint32_t max_draft() const override { return has_head() ? uint32_t(draft_) : 0; }
+  void rewind(uint32_t s, uint64_t pos) override { pos_.at(s) = pos; }
+  // The four layers are the whole model, so every draft is the token that follows.
+  void draft(uint32_t, uint32_t rows, const uint32_t* next, uint32_t k, uint32_t* out) override {
+    for (uint32_t i = 0, v = next[rows - 1]; i < k; ++i) out[i] = v = layers(v, 0, 3);
   }
   void run_tokens(uint32_t s, const uint32_t* tokens, uint32_t n) override {
     rows_.assign(tokens, tokens+n); apply(s,n);
@@ -67,8 +69,12 @@ class Glm53StageModel final : public StageModel {
     return out;
   }
  private:
+  static uint32_t layers(uint32_t v, int first, int last) {
+    for (int l = first; l <= last; ++l) v = (v * (l + 2) + l + 1) % 257;
+    return v;
+  }
   void apply(uint32_t s, uint32_t n) {
-    for (auto& v : rows_) for (int l=first_; l<=last_; ++l) v = (v*(l+2) + l+1) % 257;
+    for (auto& v : rows_) v = layers(v, first_, last_);
     pos_.at(s) += n;
     // The second conversation stops at its eighth position, for good: its answer runs until this process is killed, at
     // the latest by itself after 60 s (the test needs less than 15).
@@ -79,7 +85,7 @@ class Glm53StageModel final : public StageModel {
       std::_Exit(1);
     }
   }
-  int first_, last_, chunk_, context_;
+  int first_, last_, chunk_, context_, draft_;
   std::map<uint32_t,uint64_t> pos_;
   int opens_ = 0;
   std::vector<uint32_t> rows_;
