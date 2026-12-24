@@ -24,10 +24,12 @@ static void close_sock(sock_t s) { ::close(s); }
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 
 using proxygen::ResponseBuilder;
 
@@ -40,7 +42,7 @@ struct Request {
 };
 std::mutex g_mu;
 std::map<std::string, Request> g_requests;
-std::atomic<int> g_turns{0};  // of 50 ms, since the client that goes away has closed its socket
+std::atomic<int> g_turns{0};  // of 50 ms, counted by Turns
 Request request(const std::string& name) {
   std::lock_guard<std::mutex> l(g_mu);
   return g_requests[name];
@@ -187,17 +189,32 @@ bool completes(const std::string& name) {
 bool fails(const std::string& name) {
   return eventually([&] { return request(name).errors == 1; }) && request(name).completed == 0;
 }
-// The client of the request goes away. One thread closes the socket and then counts its own turns of 50 ms, and the server
-// notes the count in onError. A busy machine holds up both, and a delay of the test's main thread changes nothing.
+// Counts the turns of 50 ms of a thread of its own in g_turns, after `first`: a clock that a busy machine holds up as
+// well as the server.
+class Turns {
+ public:
+  explicit Turns(std::function<void()> first = [] {}) {
+    g_turns = 0;
+    thread_ = std::thread([this, first = std::move(first)] {
+      for (first(); !over_; ++g_turns) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    });
+  }
+  ~Turns() {
+    over_ = true;
+    thread_.join();
+  }
+
+ private:
+  std::atomic<bool> over_{false};
+  std::thread thread_;
+};
+// The client of the request goes away. The thread that closes the socket counts, and the server notes the count in
+// onError, so a delay of the test's main thread changes nothing.
 int turns_to_error(const std::string& name, sock_t s, bool* failed) {
-  g_turns = 0;
-  std::atomic<bool> seen{false};
-  std::thread client([&] {
-    for (close_sock(s); !seen; ++g_turns) std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  });
-  *failed = fails(name);
-  seen = true;
-  client.join();
+  {
+    const Turns clock([s] { close_sock(s); });
+    *failed = fails(name);
+  }
   const int turns = request(name).turns;
   std::printf("     disconnect seen after %d turns of 50 ms\n", turns);
   return turns;
@@ -295,7 +312,7 @@ int main() {
     check(completes("idle") && eventually([] { return request("open").opened == 1; }),
           "one response is open and one connection idle before the stop");
     // Neither client reads, writes or goes until the server has returned, and the server gives an idle one 30 minutes:
-    // a stop that waits for them does not end.
+    // a stop that waits for them does not end, and one that gives them a time first is seen by the turns.
     std::atomic<bool> stopped{false};
     std::thread watch([&] {
       if (eventually([&] { return stopped.load(); })) return;
@@ -303,12 +320,19 @@ int main() {
       std::fflush(stdout);
       std::_Exit(1);
     });
-    server.stop();
-    t.join();
+    int turns = 0;
+    {
+      const Turns clock;
+      server.stop();
+      t.join();
+      turns = g_turns;
+    }
     const Request at_return = request("open");
     stopped = true;
     watch.join();
     check(at_return.errors == 1 && at_return.completed == 0, "a stop ends the open response once, before it returns");
+    std::printf("     stopped after %d turns of 50 ms\n", turns);
+    check(turns < 20, "a stop does not wait for the clients: under 20 turns");
     close_sock(open);
     close_sock(idle);
     check(completes("late") && completes("close"), "the chunked request and the one that closes complete once each");
