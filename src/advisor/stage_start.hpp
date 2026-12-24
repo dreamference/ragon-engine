@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "advisor/glm53_stage.hpp"
+#include "advisor/memory_guard.hpp"
 #include "advisor/pair.hpp"
 #include "advisor/reuse.hpp"
 
@@ -21,16 +22,20 @@ struct StageStart {
   int draft = 0;
   size_t reuse_bytes = 0;  // the context reuse store's budget, 0 without one
   bool split = false;      // --stage-cuts: one full-context conversation on every box
+  long lists_mb = kListsGrowMb;  // StageMemory::lists_mb of the box
 
   // Stage 0 holds the driver's one conversation; the pair's receiving stage as many as it admits.
   int sessions() const {
     return stage == 0 || split ? 1 : int(StageServer::sessions_for(draft > 0, reuse_bytes > 0));
   }
-  // The bytes the stage takes, its store and the GPU runtime's own included, before anything loads.
+  // The bytes the stage takes, before anything loads: its own, its store, what the kernel's lists per CPU take meanwhile
+  // (lists_mb) and the GPU runtime's part. The lists stand in the sum the runtime's 10 MiB a GiB are taken of, so a MiB
+  // moved between them and the store leaves the plan as it is.
   size_t plan() const {
-    const size_t device = plan_with_reuse(Glm53StageModel::plan_bytes(dir, first, last, max_chunk, max_context, sessions(),
-                                                                      weights, stage, shards, draft, reuse_bytes > 0),
-                                          reuse_bytes);
+    const size_t held = plan_with_reuse(Glm53StageModel::plan_bytes(dir, first, last, max_chunk, max_context, sessions(),
+                                                                    weights, stage, shards, draft, reuse_bytes > 0),
+                                        reuse_bytes);
+    const size_t device = plan_with_reuse(held, size_t(lists_mb) << 20);
     return plan_with_reuse(device, Glm53StageModel::runtime_bytes(device));  // the same checked addition
   }
 };
