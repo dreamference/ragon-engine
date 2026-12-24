@@ -103,7 +103,7 @@ int Glm53StageModel::layers() const { return w_->config().layers; }
 size_t Glm53StageModel::session_bytes() const { return m_->session_bytes(); }
 
 void Glm53StageModel::open(uint32_t id) {
-  close(id);
+  check(release(id), "a request's memory");
   const auto it = sessions_.emplace(id, std::make_unique<Glm53Session>()).first;
   try {
     *it->second = m_->open_session();
@@ -121,10 +121,9 @@ gpu::Error Glm53StageModel::release(uint32_t id) {
   return e;
 }
 
-void Glm53StageModel::close(uint32_t id) {
-  if (const gpu::Error e = release(id); e != gpu::kSuccess)
-    std::fprintf(stderr, "glm53 stage %d: conversation %u: release failed (%s): its memory may not be back\n",
-                 w_->stage().index, id, gpu::error_name(e));
+const char* Glm53StageModel::close(uint32_t id) {
+  const gpu::Error e = release(id);
+  return e == gpu::kSuccess ? nullptr : gpu::error_name(e);
 }
 
 void Glm53StageModel::settle() {
