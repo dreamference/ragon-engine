@@ -3,10 +3,13 @@
 #include "advisor/pair.hpp"
 #include "core/glm53_config.hpp"
 #include "core/safetensors.hpp"
+#include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <thread>
 
 namespace ragon::advisor {
 class Glm53StageModel final : public StageModel {
@@ -41,6 +44,7 @@ class Glm53StageModel final : public StageModel {
   void open(uint32_t s) override {
     if (const char* log = std::getenv("FIXTURE_OPENS")) std::ofstream(log, std::ios::app) << "stage opens\n";
     pos_[s] = 0;
+    ++opens_;
   }
   void close(uint32_t s) override { pos_.erase(s); }
   bool knows(uint32_t s) const override { return pos_.count(s); }
@@ -67,9 +71,18 @@ class Glm53StageModel final : public StageModel {
   void apply(uint32_t s, uint32_t n) {
     for (auto& v : rows_) for (int l=first_; l<=last_; ++l) v = (v*(l+2) + l+1) % 257;
     pos_.at(s) += n;
+    // The second conversation stops at its eighth position, for good: its answer runs until this process is killed, at
+    // the latest by itself after 60 s (the test needs less than 15).
+    if (const char* held = std::getenv("FIXTURE_HOLD_SECOND"); held && opens_ == 2 && pos_.at(s) >= 8) {
+      std::ofstream(held) << "held\n";
+      std::this_thread::sleep_for(std::chrono::seconds(60));
+      std::fputs("fixture: held for 60 s and not killed\n", stderr);
+      std::_Exit(1);
+    }
   }
   int first_, last_, chunk_, context_;
   std::map<uint32_t,uint64_t> pos_;
+  int opens_ = 0;
   std::vector<uint32_t> rows_;
 };
 }
