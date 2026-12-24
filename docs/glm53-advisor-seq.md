@@ -174,18 +174,24 @@ mismatch is a bug and closes the link.
 
 ### What a start needs
 
-A stage of the pair loads only when `available - cold - plan >= 10,240 MiB`; otherwise it exits with code 75 and says how
+A stage of the pair loads only when `available - cold - parked - plan >= 10,240 MiB`; otherwise it exits with code 75 and says how
 much is missing. While it loads and serves it exits with the same code once MemAvailable is below 8,192 MiB.
 
 - `available` is MemAvailable.
 - `cold` is what filling the file cache still takes off MemAvailable: the zones' low watermarks (3,515 MiB on a DGX Spark
   with `vm.min_free_kbytes` 1048576 and `vm.watermark_scale_factor` 200) less half of the file cache, at least 0. Both
   figures of `/proc/meminfo` come from one read; the watermarks are read before and after it, and the higher counts.
+- `parked` is what the kernel's free lists per CPU may still take. Freed pages wait in them for the next allocation on that
+  CPU, and neither MemFree nor MemAvailable counts them. Each list holds up to its limit (`high_min` in `/proc/zoneinfo`,
+  `high` where the kernel prints no other), 3,497 MiB together on the same box; `parked` is the sum of what each lacks of
+  its limit. The watermarks' two reads give it too, and the larger counts. A box that has run for a while has 1,900 to
+  2,800 MiB in the lists, so `parked` is about 700 to 1,600 MiB there. Emptying the lists before a start gains nothing:
+  what MemAvailable wins, `parked` loses.
 - `plan` is the weights, the load's staging, the scratch, the conversations, the reuse store and the GPU runtime's own
-  memory. Each side is counted in whole MiB, the plan and `cold` rounded up.
+  memory. Each side is counted in whole MiB, the plan, `cold` and `parked` rounded up.
 
 MiB available that the program asks for, at the cut 24, chunks of 512 and 65,536 tokens (`glm53_pair_starts` checks the
-first column). "Full" is a file cache of at least twice the low watermarks, "empty" none.
+first column), with `parked` to be added. "Full" is a file cache of at least twice the low watermarks, "empty" none.
 
 | Weights | Box | Arm | Full | Empty |
 |---|---|---|---|---|
