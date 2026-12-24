@@ -92,13 +92,19 @@ def test_completion_refuses_an_id_outside_the_vocabulary(plain):
     assert status == 400 and str(VOCAB) in answer["error"]["message"], answer
 
 
-def read_events(stream, raw=b"", seconds=30, size=1 << 20) -> list:
+def read_more(stream, raw, deadline, size=1 << 20) -> bytes:
+    """`raw` and the next bytes of the stream: `raw` alone at its end. Fails after the deadline or past `size` bytes."""
+    raw += stream.read1(65536)
+    assert len(raw) < size and time.monotonic() < deadline, f"the stream does not end: {raw[-200:]}"
+    return raw
+
+
+def read_events(stream, raw=b"", seconds=30) -> list:
     """Each server-sent event of `raw` and the rest of the stream, as a list of (field, value); a comment's field is
-    empty. A stream that goes on for longer than `seconds`, or past `size` bytes, fails."""
+    empty. A stream that goes on for longer than `seconds` fails."""
     deadline = time.monotonic() + seconds
-    while data := stream.read1(65536):
-        raw += data
-        assert len(raw) < size and time.monotonic() < deadline, f"the stream does not end: {raw[-200:]}"
+    while len(more := read_more(stream, raw, deadline)) > len(raw):
+        raw = more
     *events, rest = raw.decode().split("\n\n")
     assert events and rest == "", f"the last event has no blank line after it: {rest!r}"
     fields = [[line.partition(":") for line in event.split("\n")] for event in events]
@@ -123,11 +129,14 @@ def test_a_slow_prefill_sends_keep_alives_and_then_the_answer(tmp_path):
             slow = client.open_stream("/v1/completions", {**body, "prompt": prompt(records, 16384, 2),
                                                           "max_tokens": TOKENS}, timeout=30)
             raw, earlier = b"", None
-            while (earlier is None or raw.count(b"\n\n") <= earlier) and (data := slow.read1(65536)):
-                raw += data
+            while earlier is None or raw.count(b"\n\n") <= earlier:
+                more = read_more(slow, raw, start + 60)
+                assert len(more) > len(raw), f"the answer ended: {raw[:300]}"
+                raw = more
+                *comments, rest = raw.split(b"\n\n")
+                assert set(comments) <= {b": keep-alive"} and b": keep-alive".startswith(rest.rstrip(b"\n")), raw[:300]
                 if earlier is None and "side_launch" in (tmp_path / "steps").read_text():
                     earlier = int(time.monotonic() - start)  # one a second: no more than this many were sent so far
-            assert raw and raw.replace(b": keep-alive\n\n", b"") == b"", raw[:300]
         with slow:
             events = read_events(slow, raw)
         first, second = re.findall("^request: .*", client.log(), re.M)
