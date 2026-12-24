@@ -732,6 +732,9 @@ if(TARGET ragon-serve)
            ${Python3_EXECUTABLE} -m pytest -q -rs ${CMAKE_CURRENT_SOURCE_DIR}/tests/server/tiny_app_server.py)
   set_tests_properties(tiny_app_server PROPERTIES LABELS validate TIMEOUT 120
                        SKIP_REGULAR_EXPRESSION "not run: RAGON_BIN names no ragon program")
+  add_test(NAME tiny_drafter_routes COMMAND ${CMAKE_COMMAND} -E env RAGON_SERVE_BIN=$<TARGET_FILE:ragon-serve>
+           ${Python3_EXECUTABLE} -m pytest -q ${CMAKE_CURRENT_SOURCE_DIR}/tests/server/tiny_drafter_routes.py)
+  set_tests_properties(tiny_drafter_routes PROPERTIES LABELS validate TIMEOUT 120 RUN_SERIAL TRUE)
 endif()
 else()
   # A warning, not a note: on a GPU box this means nvcc is not on PATH and no engine binary is built.
