@@ -36,8 +36,9 @@ inline constexpr int kLowMemoryExit = 75;  // EX_TEMPFAIL: run again once the bo
 // How long a start waits, in seconds, when a raised low watermark may be all that keeps it from loading. A kernel that is
 // reclaiming memory takes the raise back in one to two seconds; an idle one does not, and the start is then refused.
 inline constexpr int kBoostWaitS = 30;
-// How much of the free pages in the lists per CPU a start counts. The watchdog does not see them, so more than this would
-// admit a stage that it stops as soon as the plan is held.
+// How much of the free pages in the lists per CPU a start counts, at most: 2,048 MiB. The watchdog does not see them. This is
+// the largest credit that keeps the projected MemAvailable at kFloorMb when the start fits exactly, the plan is held in full
+// and the lists stay as they are. It leaves nothing over: one more MiB in the lists can then stop the stage (kLowMemoryExit).
 inline constexpr long kParkedMostMb = kStartReserveMb - kFloorMb;
 inline constexpr const char* kMeminfo = "/proc/meminfo";
 inline constexpr const char* kZoneinfo = "/proc/zoneinfo";

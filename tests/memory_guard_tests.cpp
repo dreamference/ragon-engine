@@ -121,8 +121,8 @@ void add_parked(const std::string& path, const std::vector<Parked>& cpus) {
   f << "  node_unreclaimable:  0\n  start_pfn:           1048576\n";
 }
 
-// Free pages the kernel keeps in lists per CPU are in neither MemFree nor MemAvailable. The kernel hands them out before
-// it gives up on memory, so a start counts them, whatever the size of a page.
+// Free pages the kernel keeps in lists per CPU are in neither MemFree nor MemAvailable. A start counts them as an estimate
+// for the host as a whole, whatever the size of a page; not every request can use them.
 void test_parked(long page) {
   const std::string mem = temp_path("parked"), zones = temp_path("parked-zones");
   const std::string pages = ", pages of " + std::to_string(page / 1024) + " KiB";
@@ -149,10 +149,10 @@ void test_parked(long page) {
     return refusal(least, cached, in_zones, plan).empty() &&
            refusal(least - 1, cached, in_zones, plan).find("short by 1 MiB") != std::string::npos;
   };
-  // It started with 110,295 available and some 788 in the lists, and its lowest was 9,787. The lists had taken about 1,350
-  // of that: the stage itself had left more than the reserve.
+  // It started with 110,295 available and some 788 in the lists, and its lowest was 9,787. That the lists then held some
+  // 1,350 more is inferred from the other counters: they were not read in that run.
   expect(refusal(110295, file, {lists(788)}, plan).empty(), "the pair's box 1 as it was: starts" + pages);
-  expect(refusal(9787, 15345, {lists(788 + 1350)}, 0).empty(), "and at its lowest the reserve is still there" + pages);
+  expect(refusal(9787, 15345, {lists(788 + 1350)}, 0).empty(), "and at its lowest, with 1,350 more assumed in the lists, the sum is above the reserve" + pages);
   // The lists fill while nothing else changes: the least start moves by exactly what they took.
   expect(edge(need - 688, {lists(688)}) && edge(need - 688 - 1350, {lists(688 + 1350)}),
          "1,350 MiB go into the lists: the same start, to the MiB" + pages);
@@ -162,7 +162,7 @@ void test_parked(long page) {
   expect(edge(need, {lists(0)}) && edge(need, {}), "empty lists, or a kernel that prints none: MemAvailable alone" + pages);
   expect(edge(need - 700, {{{0, 100}, {300 * per_mb, 100}}, {{400 * per_mb, 100}}}), "every CPU of every zone counts" + pages);
   // The watchdog stops a stage at 8,192 MiB of MemAvailable, whatever the lists hold: of them no more than the 2,048
-  // between that and the reserve can stand in for MemAvailable.
+  // between that and the reserve count. That projects 8,192 for a full plan and unchanged lists, with nothing over.
   expect(edge(need - 2048, {lists(2048)}) && edge(need - 2048, {lists(3497)}),
          "full lists, 3,497 MiB: 2,048 of them count, so no start is one the watchdog stops at once" + pages);
   expect(edge(need + 3515 - 788, {lists(788)}, 0), "an empty file cache is taken off as before" + pages);
