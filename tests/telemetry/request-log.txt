@@ -1,0 +1,8 @@
+ragon-serve: serving ID on ADDRESS
+megakernel stage 1: ffn_persistent<1, PF 2> on N blocks (N resident)
+request: session 0 (new), 631 prompt tokens (0 reused), prefill N s (1 chunks, 0 beside a decode, N tok/s of compute); 24 tokens in N s (N tok/s), length; 23 passes (0 batched); step period N ms mean, N max over 23; beside a prefill N ms mean, N max over 0
+request failed: the model produced non-finite logits (NaN or inf); the request was stopped (641 prompt tokens)
+request: session 0 (new), 631 prompt tokens (0 reused), prefill N s (1 chunks, 0 beside a decode, N tok/s of compute); M tokens in N s (N tok/s), cancelled; M passes (0 batched); step period N ms mean, N max over M; beside a prefill N ms mean, N max over 0
+request: session 0, 631 prompt tokens (608 reused), prefill N s (1 chunks, 0 beside a decode, N tok/s of compute); 8 tokens in N s (N tok/s), length; 7 passes (0 batched); step period N ms mean, N max over 7; beside a prefill N ms mean, N max over 0
+commit draft batch: mode 1, 0 passes, 0 rows, 0 per-sequence fallbacks, 0 checked
+topk batch: 0 shared launches covering 0 sequences

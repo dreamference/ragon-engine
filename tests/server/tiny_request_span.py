@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 
 from tiny_checkpoint import write_checkpoint
-from tiny_recall import cycle, prompt, write_target
+from tiny_recall import SYMBOLS, cycle, prompt, write_target
 from tiny_server import first_data, running_server
 
 SENTINELS = [case["input"] for case in json.loads(
@@ -150,6 +150,47 @@ def test_same_answers_metrics_and_log_with_the_span_on_and_off(checkpoint, write
     # "OK" and the end of the turn, whichever route; n=2 counts both choices.
     assert spans[1]["count"] * 2 == spans[2]["count"], spans
     assert not any("parent_span_id" in span for span in spans) and len({s["trace_id"] for s in spans}) == len(CASES)
+
+
+# The only parts of the log that may differ from tests/telemetry/request-log.txt, in this order: ids, times and rates,
+# how far an answer had come when the server saw that its client had left, and the size of the GPU.
+MASKS = [
+    (r"\btiny-[0-9a-f]{8} on 127\.0\.0\.1:\d+", "ID on ADDRESS"),
+    (r"\d+\.\d+|\d+(?= tok/s)", "N"),
+    (r"\d+( tokens in N s \(N tok/s\), cancelled; )\d+( passes .* max over )\d+(; beside)", r"M\1M\2M\3"),
+    (r"on \d+ blocks \(\d+ resident\)", "on N blocks (N resident)"),
+]
+
+
+@pytest.mark.parametrize("span", ["off", "on"])
+def test_the_log_is_the_stored_one(tmp_path, writer, span):
+    """Two answers, an error in a stream and a client that leaves: the log up to the server's end, byte for byte."""
+    write_target(tmp_path, 32768, trap="P")
+    safe, trapped = (list(zip(SYMBOLS[:n], SYMBOLS[step:n] + SYMBOLS[:step])) for n, step in ((15, 1), (16, 5)))
+
+    def body(records, tokens, **more):
+        return {"prompt": prompt(records, 640, 1), "max_tokens": tokens, "temperature": 0,
+                "repetition_detection": False, **more}
+
+    with running_server(tmp_path, "--sessions", "1", "--batch", "1", "--max-context", "32768", "--prefix-kv-mb", "0",
+                        *(["--telemetry", writer.path] if span == "on" else [])) as server:
+        path = tmp_path / f"server-{server.url.rpartition(':')[2]}.log"
+        assert server.post("/v1/completions", body(safe, 24))["choices"][0]["finish_reason"] == "length"
+        status, events = server.stream("/v1/completions", body(trapped, 24, stream=True))
+        assert status == 200 and len(events) > 1 and "non-finite" in str(events), events
+        with server.open_stream("/v1/completions", body(safe, 30000, stream=True)) as running:
+            first_data(running)
+        deadline = time.monotonic() + 10
+        while b", cancelled; " not in path.read_bytes() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert server.post("/v1/completions", body(safe, 8))["choices"][0]["finish_reason"] == "length"
+        if span == "on":
+            assert ends(writer.spans(4)) == [("ok", None), ("error", "internal"), ("cancelled", None), ("ok", None)]
+    _, start, log = path.read_bytes().decode().partition("ragon-serve: serving ")
+    log = start + log
+    for pattern, name in MASKS:
+        log = re.sub(pattern, name, log)
+    assert log.encode() == (Path(__file__).parents[1] / "telemetry" / "request-log.txt").read_bytes()
 
 
 def test_nothing_of_a_request_is_in_a_record(checkpoint, writer):
