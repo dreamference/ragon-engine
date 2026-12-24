@@ -62,12 +62,19 @@ def test_a_long_prompt_beside_a_stream(target, flags, waits, capped):
         log = client.log()
     assert answer == (walk(long, 20), "length", 20) and text == walk(stream, STREAM_TOKENS)
     assert (ended < answered) == waits, f"the stream ended {answered - ended:.2f} s before the long prompt's answer"
-    line, = [row for row in log.splitlines() if re.search(rf", {LONG // 16 * 16 + 1} prompt tokens ", row)]
-    floor = re.search(r"floor: held (\d+) times, \S+ s; side chunks \d+ by rate, (\d+) by the hold cap", line)
-    if flags[1] == 0:
-        assert floor is None and "beside a decode" in line, line
+    # The server's own counts, from its line for each request. The prompt's line has the floor's part only when a chunk
+    # ran beside the stream, so a prompt that waited to the end shows as the stream's steps "beside a held prefill".
+    prompt_line, stream_line = (next(row for row in log.splitlines() if f", {tokens + 1} prompt tokens " in row)
+                                for tokens in (LONG, 640))
+    beside = int(re.search(r"(\d+) beside a decode", prompt_line)[1])
+    floor = re.search(r"floor: held (\d+) times, \S+ s; side chunks \d+ by rate, (\d+) by the hold cap", prompt_line)
+    if waits:
+        held_steps = re.search(r"beside a held prefill \S+ ms mean over (\d+)", stream_line)
+        assert beside == 0 and held_steps and int(held_steps[1]) > 100, prompt_line + stream_line
+    elif capped:
+        assert beside > 0 and floor and int(floor[1]) > 0 and int(floor[2]) > 0, prompt_line
     else:
-        assert int(floor[1]) > 0 and (int(floor[2]) > 0) == capped, line
+        assert beside > 0 and floor is None, prompt_line
 
 
 @pytest.mark.parametrize("fair", [1, 0])
