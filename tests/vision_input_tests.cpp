@@ -451,6 +451,30 @@ void test_claimed_sizes() {
          "a 48-megapixel photo is read and scaled to the model's largest image");
 }
 
+// Which decoder gets a JPEG, from its planes' sizes alone (no nvJPEG needed).
+void test_nvjpeg_takes() {
+  struct Case {
+    const char* what;
+    int planes, w[4], h[4];
+    bool gpu;
+  };
+  const Case cases[] = {
+      {"4:4:4", 3, {640, 640, 640}, {480, 480, 480}, true},
+      {"4:2:0", 3, {640, 320, 320}, {480, 240, 240}, true},
+      {"4:2:0 with odd sides", 3, {641, 321, 321}, {481, 241, 241}, true},
+      {"4:2:2", 3, {640, 320, 320}, {480, 480, 480}, true},
+      {"grey", 1, {640}, {480}, true},
+      {"a first plane of half the width and height", 3, {10000, 20000, 20000}, {10000, 20000, 20000}, false},
+      {"a wider second plane", 3, {320, 640, 320}, {480, 480, 480}, false},
+      {"a higher second plane", 3, {640, 640, 640}, {240, 480, 240}, false},
+      {"a larger third plane", 3, {320, 320, 640}, {240, 240, 480}, false},
+      {"no size", 3, {0, 0, 0}, {0, 0, 0}, false},
+  };
+  for (const Case& c : cases)
+    expect(nvjpeg_takes(c.planes, c.w, c.h) == c.gpu,
+           std::string("JPEG planes, ") + c.what + ": " + (c.gpu ? "nvJPEG" : "the CPU's decoder"));
+}
+
 // Compressed text in a PNG opens to 8 MB a chunk (libpng's own limit), a thousand chunks a file; nothing here reads it.
 void test_png_text() {
   const std::vector<uint8_t> px(16 * 16 * 3, 90);
@@ -701,6 +725,7 @@ void test_rope_rows() {
 int main() {
   for (const char* backend : {"HIP", "Metal"}) test_backend_without_vision(backend);
 #ifndef RAGON_API_HOST_ONLY
+  test_nvjpeg_takes();
   test_claimed_sizes();
   test_png_text();
   set_jpeg_decoder(JpegDecoder::Cpu);

@@ -38,6 +38,10 @@ const char* image_format_name(ImageFormat f);
 // nvJPEG refuses a file; or libjpeg-turbo only.
 enum class JpegDecoder { Gpu, Cpu };
 void set_jpeg_decoder(JpegDecoder d);
+// Whether nvJPEG gets a JPEG whose planes have these widths and heights. The size check reads the first plane, which is
+// the picture's size unless another plane is larger; such a file goes to the CPU's decoder, which reads the true size (a
+// 20,000 x 20,000 one took 1.8 GB on nvJPEG).
+bool nvjpeg_takes(int planes, const int* w, const int* h);
 
 // The largest picture that is decoded, whatever its format. The model sees at most 16.8 megapixels of any picture (a
 // larger one is scaled down), so the limit is about memory: 120 megapixels are 360 MB of RGB. It is above what people
