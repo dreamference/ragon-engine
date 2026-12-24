@@ -1585,10 +1585,15 @@ void test_dial_oom() {
     Link gone(config(1, true, k1, k0, 0));
     port = gone.port();
   }
-  Link dialer(config(0, false, k0, k1, port));
-  expect(observed([&] { return !dialer.stats().last_failure.empty(); }), "dial: a refused connection is named");
+  const auto to_gone = config(0, false, k0, k1, port);
+  // What the link itself allows one attempt, the pause before it, and a second for a busy machine. Windows asks a port
+  // that refuses again and reports it after about 2 s.
+  const Ms one_attempt = to_gone.handshake_timeout + to_gone.reconnect_max + Ms(1000);
+  Link dialer(to_gone);
+  expect(observed([&] { return !dialer.stats().last_failure.empty(); }, one_attempt),
+         "dial: a refused connection is named");
   g_any_all = true;
-  const bool named = observed([&] { return dialer.stats().last_failure == "out of memory"; }, Ms(2000));
+  const bool named = observed([&] { return dialer.stats().last_failure == "out of memory"; }, one_attempt);
   Spared::calm();
   expect(named, "dial, no memory: the reason is \"" + dialer.stats().last_failure + "\"");
 }
