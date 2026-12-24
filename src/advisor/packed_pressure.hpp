@@ -43,7 +43,9 @@ struct PackedPressure {
     baseline_shared = shared;
     sample(m, shared);
     if ((m.dedicated_mb - kDedicatedReserveMb) * int64_t(1 << 20) - static_cast<int64_t>(planned) < (64LL << 20))
-      throw std::runtime_error("packed load leaves less than the 64 MiB driver margin");
+      throw std::runtime_error("packed load leaves less than the 64 MiB driver margin: other programs hold " +
+                               std::to_string(m.dedicated_total_mb - m.dedicated_mb) +
+                               " MiB of the dedicated GPU memory. Close what else uses the GPU.");
     const int64_t rows_mb = static_cast<int64_t>((host + (1 << 20) - 1) >> 20);
     if (m.host_mb - kStartReserveMb < 256 + rows_mb)
       throw std::runtime_error("insufficient host memory for four pinned upload windows and the check's rows");

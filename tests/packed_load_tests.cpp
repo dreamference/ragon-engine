@@ -227,14 +227,18 @@ void check_measured_gpu() {
     box.dedicated_mb = need + 64;
     packed_receipt(stage, "pinned", box, 0, 10000, front);
     --box.dedicated_mb;
-    must_refuse("packed load leaves less than the 64 MiB driver margin",
+    // The refusal says what other programs hold: closing them is what the person can do.
+    const std::string held = stage ? "632" : "94";
+    must_refuse(("packed load leaves less than the 64 MiB driver margin: other programs hold " + held +
+                 " MiB of the dedicated GPU memory. Close what else uses the GPU.").c_str(),
                 [&] { packed_receipt(stage, "pinned", box, 0, 10000, front); });
     box.dedicated_mb = need;
     require(box.refusal(planned).empty(), "a half that leaves the whole reserve was refused");
     --box.dedicated_mb;
     require(box.refusal(planned).find("dedicated GPU memory: the stage plans") == 0 &&
-                box.refusal(planned).find("short by 1 MiB") != std::string::npos,
-            "a half one MiB into the reserve was admitted");
+                box.refusal(planned).find(std::string("other programs hold ") + (stage ? "696" : "158") +
+                                          " MiB: short by 1 MiB") != std::string::npos,
+            "a half one MiB into the reserve was admitted, or its refusal does not say what others hold");
     // The smallest box that passes the floor holds either half too.
     box.dedicated_mb = box.dedicated_total_mb = 98048;
     packed_receipt(stage, "pinned", box, 0, 10000, front);
@@ -257,7 +261,7 @@ void check_page_file() {
         " MiB and must leave 10240 MiB, but only 55251 MiB is available: short by " + std::to_string(lack) +
         " MiB. The page file is 30720 MB now. The size that Windows manages does not grow in time for this load. In "
         "Windows, open System, Advanced system settings, Performance, Settings, Advanced, Virtual memory, Change. Turn "
-        "off the automatic size and choose Custom size, then enter 72704 MB as both the initial and the maximum size.";
+        "off the automatic size and choose Custom size, then enter 73728 MB as both the initial and the maximum size.";
     must_refuse(why.c_str(), [&] { packed_receipt(stage, "pinned", box, 0, 10000, front); });
     auto resized = [&](long page_file_mb) {
       auto changed = box;
@@ -268,7 +272,7 @@ void check_page_file() {
       return changed;
     };
     // The size named leaves room for the rows of the longest prompt beside the plan.
-    PackedPressure{}.admit(resized(72704), planned, 0, size_t(512) << 20);
+    PackedPressure{}.admit(resized(73728), planned, 0, size_t(512) << 20);
     packed_receipt(stage, "pinned", resized(30720 + lack), 0, 10000, front);
     const auto one_less = resized(30720 + lack - 1);
     require(one_less.refusal(planned).find("short by 1 MiB. The page file is " + std::to_string(30720 + lack - 1)) !=
