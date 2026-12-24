@@ -165,6 +165,8 @@ def full_plans(exe, root):
 if __name__ == "__main__":
     for case in ("pressure", "peer"):
         subprocess.run([sys.argv[1], case], check=True)
+    cases = Path(__file__).with_name("windows_pair_memory.json")
+    subprocess.run([sys.argv[1], "planner", cases], check=True)
     with tempfile.TemporaryDirectory() as d:
         full_plans(sys.argv[1], Path(d))
         for i in range(2):
