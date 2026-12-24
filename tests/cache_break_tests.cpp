@@ -36,6 +36,8 @@ using ragon::serve::cache_break_line;
 using ragon::serve::CacheBreak;
 using ragon::serve::CacheBreaks;
 using ragon::serve::CacheLoss;
+using ragon::serve::CacheLook;
+using ragon::serve::CacheWatch;
 using ragon::serve::Conversation;
 using ragon::serve::conversation_of;
 using ragon::serve::log_word;
@@ -233,6 +235,17 @@ void a_short_prompt_reads_only_itself_again() {
   d.read("k", "", std::vector<int>(64, 7));
   expect(whole(d, "k", "", std::vector<int>(64, 7), 32, true, 0).loss == CacheLoss::kNone, "an exact retry");
 
+  // An edit past the last multiple of kAlign: the state there could have served; one kept at the prompt's end could not.
+  for (const bool at_end : {false, true}) {
+    CacheBreaks e(kAlign, kEnd, CacheBreaks::kMaxBytes, at_end);
+    std::vector<int> p(1039, 7);
+    e.read("k", "", p);
+    p[1036] = 8;
+    expect(whole(e, "k", "", p, 0, true, 0).loss == (at_end ? CacheLoss::kPromptChanged : CacheLoss::kNotResumed), "an edit in the last tokens");
+    e.read("k", "", std::vector<int>(1039, 7));
+    expect(whole(e, "k", "", std::vector<int>(1100, 7), 0, true, 100).loss == CacheLoss::kNotResumed, "the same text, held");
+  }
+
   // Cut short with nothing different: no change of the prompt, and no position.
   const CacheBreak gone = whole(c, "k", "w:0", std::vector<int>(5000, 7), 0, false, 100);
   expect(gone.loss == CacheLoss::kEvicted && gone.read_again == 4992, "a prompt cut short, evicted");
@@ -410,6 +423,51 @@ void what_the_client_says() {
     expect(turn_role(head) == role, role.c_str());
 }
 
+// The calls both servers make (CacheWatch), from a request's start to the end of its prefill.
+void what_a_server_calls() {
+  const std::vector<int> first = tokens(kSystem + kUser + kGeneration), other = tokens(turn("system", "Other. " + std::string(400, 'r')) + kUser + kGeneration);
+  // One token a byte here, so the server's answer stands for the twelve tokens it is asked to decode.
+  const auto text = [&](const std::vector<int>& head) {
+    return head == std::vector<int>(other.begin(), other.begin() + 12) ? "<|im_start|>system\n" : "";
+  };
+  int asked = 0;
+  const auto holds = [&](int n) { return [&asked, n](const std::vector<int>&) { return ++asked, n; }; };
+  const auto run = [](CacheWatch& w, CacheLook look, const std::vector<int>& prompt, int reused, double now) {
+    w.bound(look, prompt, reused);
+    return w.read(look, prompt, now);
+  };
+  const Conversation c{"thread-1", "w:0", "turn", "web"};
+  CacheWatch w(kEnd, text);
+  expect(run(w, w.start(c, "key", 0, false, holds(0)), first, 0, 0).empty() && asked == 0, "a first request asks for nothing");
+
+  // Not its turns: a compaction, a further choice, a request without a name. They leave its prompt as it was.
+  const Conversation compaction{"thread-1", "w:0", "compaction", "web"};
+  expect(run(w, w.start(compaction, "key", 0, false, holds(0)), other, 0, 1).empty(), "a compaction request");
+  expect(run(w, w.start(c, "key", 0, true, holds(0)), other, 0, 1).empty(), "a further choice");
+  expect(run(w, w.start({}, "", 0, false, holds(0)), other, 0, 1).empty(), "a request without a name");
+  expect(run(w, w.start(c, "key", 7, false, holds(0)), other, 0, 1).empty() && asked == 0, "another share scope");
+
+  // A prefill that failed at once: no line, and the retry's own is not held back.
+  CacheLook look = w.start(c, "key", 0, false, holds(int(first.size())));
+  w.bound(look, other, 0);
+  expect(w.failed(look, other, 0, 2).empty(), "nothing was read");
+  look = w.start(c, "key", 0, false, holds(int(first.size())));
+  w.bound(look, other, 0);
+  const std::string line = w.read(look, other, 3);
+  expect(line.find("WARN prompt cache: reason=prompt_changed conversation=thread-1 surface=web previous=" + std::to_string(first.size()) + " ") == 0, "a changed prompt");
+  expect(line.ends_with(" turn=0 role=system"), "the turn's role, from its text");
+  expect(w.failed(look, other, int(other.size()), 100).empty(), "a request that fails after its prefill says nothing more");
+
+  // Held up to its last saved state, or not: the reason. Without a thread the conversation is the session key.
+  for (const bool held : {true, false}) {
+    CacheWatch v(kEnd, text);
+    run(v, v.start({}, "\x1fthread:t2", 0, false, holds(0)), first, 0, 0);
+    const int saved = int(first.size()) / CacheWatch::kSavedStep * CacheWatch::kSavedStep;
+    const std::string l = run(v, v.start({}, "\x1fthread:t2", 0, false, holds(held ? saved : saved - 1)), first, 0, 1);
+    expect(l.find(std::string("WARN prompt cache: reason=") + (held ? "not_resumed" : "evicted") + " conversation=t2 surface=? ") == 0, "the reason, and the key's name");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -427,6 +485,7 @@ int main() {
   memory_is_bounded();
   storage_is_bounded();
   what_the_client_says();
+  what_a_server_calls();
   if (failures) return 1;
   std::puts("cache break: ok");
   return 0;
