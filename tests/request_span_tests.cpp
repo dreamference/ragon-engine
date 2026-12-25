@@ -257,15 +257,13 @@ void test_off_costs_nothing() {
     evb.clear();
     return n;
   };
-  const long bare = allocations([&] {
-    std::function<void(proxygen::ResponseHandler*)> fn = [](proxygen::ResponseHandler* d) {
-      proxygen::ResponseBuilder(d).sendWithEOM();
-    };
-    evb.runInEventBaseThread([ex, fn = std::move(fn)] {
-      if (ex->downstream) fn(ex->downstream);
-    });
-  });
   for (const char* last : {static_cast<const char*>(nullptr), "data: [DONE]\n\n"}) {
+    // The one closure an end needs: the exchange and the last piece (its size decides whether std::function allocates).
+    const long bare = allocations([&] {
+      evb.runInEventBaseThread([ex, last] {
+        if (ex->downstream) proxygen::ResponseBuilder(ex->downstream).body(last).sendWithEOM();
+      });
+    });
     const long n = allocations([&] {
       ragon::serve::open_span(*ex, off, [] { return true; });
       if (RequestSpan* span = ragon::serve::span_of(*ex)) span->output_tokens(1);
