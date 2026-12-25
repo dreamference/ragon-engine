@@ -33,7 +33,7 @@ constexpr size_t kAlign = 16384;  // data starts on a page of the largest page s
 constexpr uint64_t kSegment = 64ull << 20;  // one CRC32C a 64 MiB of a record's data
 constexpr uint64_t kQuotaCap = 64 * kGiB;
 constexpr uint64_t kSpare = kGiB;  // never fill the drive past its last GiB
-constexpr uint32_t kVersion = 1;
+constexpr uint32_t kVersion = 2;  // 2: a record holds its share scope
 
 uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
 double now_s() {
@@ -146,6 +146,7 @@ struct RecHead {
   char magic[8];  // "RGNREC1"
   uint32_t version;
   uint64_t ns;
+  uint64_t scope;
   uint64_t pos;
   uint32_t nblocks, block_rows;
   uint64_t row_bytes, state_bytes;
@@ -257,6 +258,7 @@ bool SessionStore::read_meta(const std::string& file, Rec& r, std::string& why) 
   if (!ok || crc32c(m.data(), m.size()) != h.meta_crc) return why = "bad ids or block list", false;
   const uint64_t data = (h.pos - uint64_t(h.nblocks) * h.block_rows) * h.row_bytes + h.state_bytes;
   if (uint64_t(sb.st_size) != h.data_off + data) return why = "truncated", false;
+  r.scope = h.scope;
   r.ids.resize(h.pos);
   std::memcpy(r.ids.data(), m.data(), h.pos * 4);
   r.blocks.clear();
@@ -366,35 +368,37 @@ void SessionStore::gc(uint64_t need, const std::set<std::string>& keep) {
   }
 }
 
-SessionStore::Found SessionStore::find(const std::vector<uint32_t>& ids, size_t min_pos) const {
+SessionStore::Found SessionStore::find(const std::vector<uint32_t>& ids, uint64_t scope, size_t min_pos) const {
   Found f;
   for (const Rec& r : recs_) {
     const size_t n = r.ids.size();
-    if (n < min_pos || n > ids.size() || n <= f.pos) continue;
+    if (r.scope != scope || n < min_pos || n > ids.size() || n <= f.pos) continue;
     if (std::equal(r.ids.begin(), r.ids.end(), ids.begin())) f.name = r.name, f.pos = n;
   }
   return f;
 }
 
-bool SessionStore::has(const uint32_t* ids, size_t n) const {
+bool SessionStore::has(const uint32_t* ids, size_t n, uint64_t scope) const {
   for (const Rec& r : recs_)
-    if (r.ids.size() == n && std::equal(r.ids.begin(), r.ids.end(), ids)) return true;
+    if (r.scope == scope && r.ids.size() == n && std::equal(r.ids.begin(), r.ids.end(), ids)) return true;
   return false;
 }
 
-std::string SessionStore::save(const uint32_t* ids, size_t n, const StoreIo& io, Stats* st) {
+std::string SessionStore::save(const uint32_t* ids, size_t n, uint64_t scope, const StoreIo& io, Stats* st) {
   const double t0 = now_s();
-  if (has(ids, n)) return "";
+  if (has(ids, n, scope)) return "";
   if (total(io.state) != o_.state_bytes) return "the state is not the store's size";
   const size_t BR = o_.block_rows, nb = n / BR, tail = n - nb * BR;
   const uint64_t blk_data = uint64_t(BR) * o_.row_bytes, blk_off = align_up(kHead + BR * 4, kAlign);
   const uint64_t blk_size = blk_off + blk_data;
-  // the block names: the ids up to each block's end and its bytes
+  // the block names: the scope, the ids up to each block's end and its bytes
   std::vector<std::string> names(nb);
   std::vector<uint32_t> crcs(nb);
   std::vector<char> there(nb, 0);
   std::vector<uint64_t> h(nb);
-  uint64_t hh = 0x9e3779b97f4a7c15ull;
+  const uint32_t words[] = {uint32_t(scope), uint32_t(scope >> 32)};
+  const uint64_t seed = ids_hash(words, 2);
+  uint64_t hh = seed;
   for (size_t b = 0; b < nb; ++b) h[b] = hh = ids_hash(ids + b * BR, BR, hh);
   std::string err = run_jobs(int(nb), o_.threads, [&](int b) -> std::string {
     const std::vector<IoSpan> v = io.kv(size_t(b) * BR, BR);
@@ -468,7 +472,7 @@ std::string SessionStore::save(const uint32_t* ids, size_t n, const StoreIo& io,
   std::vector<IoSpan> stream = tail ? io.kv(nb * BR, tail) : std::vector<IoSpan>{};
   if (total(stream) != tail * o_.row_bytes) return undo("the KV pieces are not the store's row size");
   stream.insert(stream.end(), io.state.begin(), io.state.end());
-  const std::string rn = hex64(ids_hash(ids, n)) + "-" + std::to_string(n) + ".rec";
+  const std::string rn = hex64(ids_hash(ids, n, seed)) + "-" + std::to_string(n) + ".rec";
   const std::string f = path_ + "/" + rn, t = f + ".tmp";
   const int fd = open_file(t, true);
   if (fd < 0) return undo(sys_err("create a record"));
@@ -489,7 +493,7 @@ std::string SessionStore::save(const uint32_t* ids, size_t n, const StoreIo& io,
   std::vector<uint8_t> head(data_off, 0);
   RecHead H{};
   std::memcpy(H.magic, "RGNREC1", 8);
-  H.version = kVersion, H.ns = o_.ns, H.pos = n, H.nblocks = uint32_t(nb), H.block_rows = uint32_t(BR);
+  H.version = kVersion, H.ns = o_.ns, H.scope = scope, H.pos = n, H.nblocks = uint32_t(nb), H.block_rows = uint32_t(BR);
   H.row_bytes = o_.row_bytes, H.state_bytes = o_.state_bytes, H.nseg = uint32_t(nseg), H.data_off = data_off;
   std::memcpy(H.scalars, io.scalars.data(), sizeof H.scalars);
   uint8_t* m = head.data() + kHead;
@@ -511,7 +515,7 @@ std::string SessionStore::save(const uint32_t* ids, size_t n, const StoreIo& io,
     return undo(e);
   }
   Rec r;
-  r.name = rn, r.ids.assign(ids, ids + n), r.blocks = names, r.size = rec_size, r.used = ++tick_;
+  r.name = rn, r.scope = scope, r.ids.assign(ids, ids + n), r.blocks = names, r.size = rec_size, r.used = ++tick_;
   recs_.push_back(std::move(r));
   bytes_ += rec_size + written.size() * blk_size;
   release_held();
@@ -533,6 +537,7 @@ std::string SessionStore::load(const std::string& name, const std::vector<uint32
   const std::string f = path_ + "/" + name;
   if (!read_meta(f, r, why)) return refuse(why);
   const size_t n = r.ids.size(), BR = o_.block_rows, nb = n / BR, tail = n - nb * BR;
+  if (r.scope != recs_[i].scope) return refuse("it is another scope's");
   if (n > ids.size() || !std::equal(r.ids.begin(), r.ids.end(), ids.begin()) || r.blocks != recs_[i].blocks)
     return refuse("its ids are not the prompt's");
   const uint64_t blk_data = uint64_t(BR) * o_.row_bytes, blk_off = align_up(kHead + BR * 4, kAlign);
