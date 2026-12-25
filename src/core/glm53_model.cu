@@ -196,10 +196,12 @@ Glm53Session Glm53Model::open_session() {
   return s;
 }
 
-void Glm53Model::close_session(Glm53Session& s) {
+gpu::Error Glm53Model::close_session(Glm53Session& s) {
+  gpu::Error failed = gpu::kSuccess;
   auto release = [&](void* p) {
     if (!p) return;
-    if (session_mem_) session_mem_->free(p); else gpu::device_free(p);
+    if (session_mem_) return session_mem_->free(p);
+    if (const gpu::Error e = gpu::device_free(p); failed == gpu::kSuccess) failed = e;
   };
   for (float* p : s.kda_state) release(p);
   for (float* p : s.kda_conv) release(p);
@@ -208,6 +210,8 @@ void Glm53Model::close_session(Glm53Session& s) {
   for (gpu::bf16* p : s.dsa_keep) release(p);
   if (s.draft_mark_tail) release(s.draft_mark_tail);
   s = Glm53Session{};
+  if (failed != gpu::kSuccess) (void)gpu::last_error();
+  return failed;
 }
 
 size_t Glm53Model::session_bytes() const {
