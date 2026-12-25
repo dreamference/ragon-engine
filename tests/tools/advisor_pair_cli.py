@@ -366,6 +366,23 @@ class StageCli(unittest.TestCase):
                 self.assertEqual((proc.returncode, out), (code, ""), stderr)
                 self.assertIn(says, stderr)
 
+    def test_a_number_that_does_not_fit_is_refused(self):
+        """--max-new 4294967297 answered with one token: refused before anything loads, and the option is named."""
+        launch = self.launcher(self.stores(2, "index"), (2,))
+        new, draft = "a whole number from 0 to 4294967295", "a whole number from 0 to 64"
+        for stage, option, value, takes in (
+            *((0, "--max-new", v, new) for v in ("4294967296", "4294967297", "-1", "5x", "x", "")),
+            *((i, "--draft", v, draft) for i in (0, 1) for v in ("4294967297", "4294967296", "65", "-1", "3x", "")),
+        ):
+            with self.subTest(stage=stage, option=option, value=value):
+                proc = launch(stage, option, value, "--preflight-only")
+                out, stderr = proc.communicate(timeout=10)
+                self.assertEqual((proc.returncode, out), (64, ""), stderr)
+                self.assertEqual(stderr, f"ragon-glm53-pair: {option} takes {takes}, not {value}\n")
+        proc = launch(0, "--max-new", "4294967295", "--draft", "0", "--preflight-only")
+        out, stderr = proc.communicate(timeout=10)
+        self.assertEqual((proc.returncode, out), (0, ""), stderr)
+
     def test_answer_file_is_read_before_the_load(self):
         """An --out this run cannot read may hold another run's answers: refused, as those answers are."""
         out = self.root / "answers.jsonl"

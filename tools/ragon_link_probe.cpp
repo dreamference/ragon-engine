@@ -18,6 +18,8 @@
 #include <signal.h>
 #endif
 
+#include <charconv>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -51,12 +53,19 @@ constexpr double kMaxSeconds = 900;
   std::exit(64);
 }
 
+// `s` as a whole number from 0 to `most`. Any other text ends the program: 70000 was taken as port 4464, 5x as 5 steps.
+uint32_t whole(const char* flag, const char* what, const std::string& s, uint32_t most) {
+  uint32_t n = 0;
+  const auto [end, error] = std::from_chars(s.data(), s.data() + s.size(), n);
+  if (error == std::errc() && end == s.data() + s.size() && n <= most) return n;
+  std::fprintf(stderr, "ragon-link-probe: %s takes %s from 0 to %u, not %s\n", flag, what, most, s.c_str());
+  std::exit(64);
+}
+
 uint32_t row_bytes(const std::map<std::string, std::string>& a) {
   if (!a.count("--row-bytes")) return 32768;
-  const std::string& s = a.at("--row-bytes");
-  if (s.empty() || s.size() > 7 || s.find_first_not_of("0123456789") != std::string::npos) usage();
-  const uint32_t n = uint32_t(std::stoul(s));
-  if (n == 0 || n % 4 != 0 || n > kChunkBytes) usage();  // the stand-in reads a row as F32
+  const uint32_t n = whole("--row-bytes", "a whole number", a.at("--row-bytes"), kChunkBytes);
+  if (n == 0 || n % 4 != 0) usage();  // the stand-in reads a row as F32
   return n;
 }
 
@@ -82,14 +91,10 @@ LinkConfig base(const std::map<std::string, std::string>& a, uint32_t stage) {
   return c;
 }
 
-void split_host_port(const std::string& s, std::string* host, uint16_t* port) {
-  size_t colon = s.rfind(':');
-  if (colon == std::string::npos) {
-    *port = uint16_t(std::stoi(s));
-    return;
-  }
-  *host = s.substr(0, colon);
-  *port = uint16_t(std::stoi(s.substr(colon + 1)));
+void split_host_port(const char* flag, const std::string& s, std::string* host, uint16_t* port) {
+  const size_t colon = s.rfind(':');
+  if (colon != std::string::npos) *host = s.substr(0, colon);
+  *port = uint16_t(whole(flag, "a port", colon == std::string::npos ? s : s.substr(colon + 1), 65535));
 }
 
 // Waits for Ctrl-C or a stop. Made before the link: on POSIX its threads inherit the blocked signals.
@@ -129,7 +134,7 @@ int serve(const std::map<std::string, std::string>& a) {
   if (!a.count("--listen")) usage();
   LinkConfig c = base(a, 1);
   c.listen = true;
-  split_host_port(a.at("--listen"), &c.host, &c.port);
+  split_host_port("--listen", a.at("--listen"), &c.host, &c.port);
   Stop stop;
   Link link(c);
   standin::Model m;
@@ -148,9 +153,9 @@ nlohmann::json round_trip(const std::vector<double>& ms) {
 int check(const std::map<std::string, std::string>& a) {
   if (!a.count("--to")) usage();
   LinkConfig c = base(a, 0);
-  split_host_port(a.at("--to"), &c.host, &c.port);
+  split_host_port("--to", a.at("--to"), &c.host, &c.port);
   CheckConfig cfg;
-  if (a.count("--steps")) cfg.steps = std::stoi(a.at("--steps"));
+  if (a.count("--steps")) cfg.steps = int(whole("--steps", "a whole number", a.at("--steps"), INT_MAX));
   cfg.seconds = seconds(a, "--seconds", cfg.seconds);
   cfg.idle_seconds = seconds(a, "--idle", cfg.idle_seconds);
   if (a.count("--reconnects")) cfg.reconnects = std::stoi(a.at("--reconnects"));

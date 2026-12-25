@@ -132,6 +132,11 @@ size_t reuse_bytes(const std::map<std::string, std::string>& a) {
   return a.count("--reuse-mb") ? ragon::advisor::reuse_budget_bytes(a.at("--reuse-mb")) : 0;
 }
 
+// --draft, 0 without it. The one place it is read, on either stage.
+int draft_tokens(const std::map<std::string, std::string>& a) {
+  return a.count("--draft") ? int(ragon::advisor::whole_number("--draft", a.at("--draft"), ragon::advisor::kMaxDraft)) : 0;
+}
+
 // --weights, or the default without it. The one place it is read, on either stage.
 ragon::Glm53WeightFormat weight_format(const std::map<std::string, std::string>& a) {
   return a.count("--weights") ? ragon::glm53_weight_format(a.at("--weights")) : ragon::kGlm53DefaultWeights;
@@ -194,7 +199,7 @@ link::LinkConfig link_config(const std::map<std::string, std::string>& a, const 
 }
 
 std::vector<PairJob> jobs_from(const std::map<std::string, std::string>& a) {
-  const uint32_t max_new = a.count("--max-new") ? uint32_t(std::stoul(a.at("--max-new"))) : 0;
+  const uint32_t max_new = a.count("--max-new") ? ragon::advisor::whole_number("--max-new", a.at("--max-new"), UINT32_MAX) : 0;
   if (a.count("--tokens")) {
     if (!max_new) usage();
     return ragon::advisor::token_jobs(a.at("--tokens"), max_new);
@@ -244,7 +249,7 @@ Plan plan_for(const std::map<std::string, std::string>& a, int last, int max_chu
                                        ragon::advisor::file_sha256(ragon::advisor::image_path()));
   p.run["stop"] = ragon::advisor::stop_set(a.at("--ckpt"));
   if (a.count("--force")) p.run["force"] = ragon::advisor::file_sha256(a.at("--force"));
-  if (a.count("--draft") && std::stoi(a.at("--draft")) > 0) p.run["draft"] = std::stoi(a.at("--draft"));
+  if (const int draft = draft_tokens(a)) p.run["draft"] = draft;
   if (a.count("--out")) {
     auto out = ragon::advisor::resume_answers(a.at("--out"), p.run, p.jobs);
     p.out = std::move(out.file);
@@ -320,7 +325,7 @@ int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, int 
                    l->stats().last_failure.c_str());
     }
     g.max_new = j.max_new;
-    g.draft = a.count("--draft") ? uint32_t(std::stoul(a.at("--draft"))) : 0;
+    g.draft = uint32_t(draft_tokens(a));
     g.forced = j.forced.value_or(std::vector<uint32_t>{});
     const Answer r = d.generate(j.tokens, g);
     auto o = ragon::advisor::answer_line(j, plan.run, r);
@@ -380,7 +385,7 @@ int main(int argc, char** argv) {
   try {
     // Speculation does not resume a reused prefix (the store keeps no draft-layer cache): either option, not both,
     // refused on either stage before anything loads.
-    if (a.count("--draft") && std::stoi(a.at("--draft")) > 0 && reuse_bytes(a) > 0) {
+    if (draft_tokens(a) > 0 && reuse_bytes(a) > 0) {
       std::fprintf(stderr, "ragon-glm53-pair: --draft with --reuse-mb is refused: speculation does not resume a "
                            "reused prefix\n");
       return 64;
@@ -394,7 +399,7 @@ int main(int argc, char** argv) {
     if (a.count("--stage-cuts")) {
       const auto cuts = stage_cuts(a.at("--stage-cuts"));
       // A split's admission is confirmed by a RESUME OPEN, which speculation cannot use.
-      if (a.count("--draft") && std::stoi(a.at("--draft")) > 0)
+      if (draft_tokens(a) > 0)
         throw std::invalid_argument("--draft with --stage-cuts is refused: a split does not speculate");
       const auto enabled = [](const char* name) {
         const char* value = std::getenv(name);
@@ -443,7 +448,7 @@ int main(int argc, char** argv) {
     // The shared split budgets one full-context conversation on every box. The original
     // pair keeps its receiving stage's four-slot plan. Admission uses this same count.
     const int sessions = stage == 0 || a.count("--stage-cuts") ? 1 : int(StageServer::kMaxSessions);
-    const int draft = a.count("--draft") ? std::stoi(a.at("--draft")) : 0;
+    const int draft = draft_tokens(a);
     const ragon::Glm53WeightFormat weights = weight_format(a);
     size_t planned = Glm53StageModel::plan_bytes(a.at("--ckpt"), first, last, max_chunk, max_context, sessions, weights,
                                                  stage, checkpoint.shards, draft);

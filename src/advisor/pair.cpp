@@ -186,7 +186,7 @@ Answer Driver::generate(const std::vector<uint32_t>& prompt, const GenerateConfi
 void Driver::converse(const std::vector<uint32_t>& prompt, const GenerateConfig& g, Answer& a) {
   if (prompt.empty() || g.max_new == 0) throw std::invalid_argument("a prompt and at least one new token");
   if (g.draft && !g.forced.empty()) throw std::invalid_argument("forced tokens run without drafts");
-  if (g.draft > 64) throw std::invalid_argument("at most 64 drafts a step");
+  if (g.draft > kMaxDraft) throw std::invalid_argument("at most " + std::to_string(kMaxDraft) + " drafts a step");
   // A resumed conversation's draft layer never read the reused prefix (the store holds the target layers' cache and
   // state only), so its drafts would come from a cache that is not the prompt's: speculation and reuse are one or the
   // other until the store keeps the draft layer too.
