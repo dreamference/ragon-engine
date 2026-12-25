@@ -535,15 +535,15 @@ int main(int argc, char** argv) {
     layer_range(a.at("--layers"), &first, &last);
     const int stage = std::stoi(a.at("--stage"));
     if ((stage == 0) != (first == 0)) throw std::invalid_argument("stage 0 starts at layer 0, stage 1 after it");
+    const auto enabled = [](const char* name) {
+      const char* value = std::getenv(name);
+      return value && std::string(value) == "1";
+    };
     if (a.count("--stage-cuts")) {
       const auto cuts = stage_cuts(a.at("--stage-cuts"));
       // A split's admission is confirmed by a RESUME OPEN, which speculation cannot use.
       if (a.count("--draft") && std::stoi(a.at("--draft")) > 0)
         throw std::invalid_argument("--draft with --stage-cuts is refused: a split does not speculate");
-      const auto enabled = [](const char* name) {
-        const char* value = std::getenv(name);
-        return value && std::string(value) == "1";
-      };
       // The Mac chain is a preview of three or more stages with its own switch and its own endpoint rule below. With
       // that switch off, or with one cut, a split runs under the shared switch alone.
       const bool mac_chain = cuts.size() > 1 && enabled("RAGON_ADVISOR_MAC_CHAIN");
@@ -593,6 +593,8 @@ int main(int argc, char** argv) {
         throw std::invalid_argument("--conversations takes 1 to " + std::to_string(StageServer::kMaxSessions));
       if (conversations > 1 && a.count("--stage-cuts"))
         throw std::invalid_argument("--conversations with --stage-cuts is refused: a split holds one conversation");
+      if (conversations > 1 && !enabled("RAGON_ADVISOR_BATCHING"))
+        throw std::invalid_argument("--conversations above 1 requires [features] advisor_batching = true");
     }
     const int sessions = stage == 0                ? conversations
                          : a.count("--stage-cuts") ? 1
