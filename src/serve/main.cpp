@@ -733,6 +733,7 @@ class Scheduler {
     r->admitted = ++admitted_;
     r->look = watch_.start(j.req.conversation, j.req.session_key, j.req.share_scope, j.fork,
                            [&](const std::vector<int>& before) { return eng.resident_prefix(before, j.req.share_scope); });
+    bool bound = false;  // the session is this request's: a failure from here on ends its prefill early
     try {
       if (exceeds_context(j.prompt.size(), eng.max_context())) throw ContextOverflow(j.prompt.size(), eng.max_context());
       if (eng.kv_paged() && eng.kv_admit_pages(j.prompt.size()) > eng.kv_pages_total())
@@ -743,6 +744,7 @@ class Scheduler {
       }
       r->drafter_changed =
           eng.activate_session(j.session, j.req.session_key, j.fresh, j.req.share_scope, j.lora_slot, j.req.drafter);
+      bound = true;
       try {
         if (j.fork_from >= 0) {
           fork_into(j);
@@ -759,7 +761,9 @@ class Scheduler {
       }
     } catch (const KvPoolExhausted& e) {
       // P4c: the pool is short after all (pages shared at admission's count were let go of meanwhile): while a
-      // request runs, the job goes back to the front of the queue and is admitted again once one ends.
+      // request runs, the job goes back to the front of the queue and is admitted again once one ends. Its session
+      // keeps what it shares with the prompt and nothing else, unprotected, so the job finds it again.
+      if (bound) eng.stop_prefill(j.session, j.prompt);
       free_slot(j);  // its adapter is taken again when it is admitted again
       if (running_.empty()) {
         fail(*r, e);
@@ -773,6 +777,7 @@ class Scheduler {
       return;
     } catch (const std::exception& e) {
       fail(*r, e);
+      if (bound) eng.stop_prefill(j.session, j.prompt);
       free_slot(j);
       return;
     }
@@ -859,15 +864,18 @@ class Scheduler {
     j.fresh = true;
     j.lora_slot = lslot;
     j.lora_upload = upload;
+    bool bound = false;  // the slot is this fork's: a failure from here on leaves it as a stopped prefill does
     try {
       if (j.lora_upload) {  // (its parent holds the adapter, so the slot is filled: this is only the general rule)
         eng.lora_upload(j.lora_slot, *j.lora);
         j.lora_upload = false;
       }
       eng.activate_session(s, j.req.session_key, true, j.req.share_scope, j.lora_slot, j.req.drafter);  // the parent's
+      bound = true;
       eng.fork_session(from);
-    } catch (const KvPoolExhausted& e) {  // nothing changed: the count above was short, it waits
+    } catch (const KvPoolExhausted& e) {  // the count above was short, it waits; its slot keeps only what the prompt shares
       std::fprintf(stderr, "KV pool: a fork of %zu tokens waits (%s)\n", j.prompt.size(), e.what());
+      if (bound) eng.stop_prefill(s, j.prompt);
       free_slot(j);
       j.session = -1;
       j.fresh = false;
@@ -876,6 +884,7 @@ class Scheduler {
       auto failed = std::make_unique<Running>();
       failed->job = std::move(j);
       fail(*failed, e);
+      if (bound) eng.stop_prefill(s, failed->job.prompt);
       free_slot(failed->job);
       return true;
     }
@@ -1001,10 +1010,12 @@ class Scheduler {
     }
   }
 
-  // Ended requests (answered) leave their seats.
+  // Ended requests (answered) leave their seats. One that ends while its prompt is read (its client left, or a chunk
+  // failed) leaves its session as Engine::stop_prefill says: the part that was read, its pages only, no protection.
   void release(const std::vector<Running*>& ended) {
     for (Running* e : ended) {
       if (e->side_flight) ctx_.engine->side_abandon();  // its chunk's pass finishes before the session is reused
+      if (e->prefilling) ctx_.engine->stop_prefill(e->job.session, e->job.prompt);
       free_slot(e->job);
       running_.erase(std::find_if(running_.begin(), running_.end(), [&](const auto& p) { return p.get() == e; }));
     }
