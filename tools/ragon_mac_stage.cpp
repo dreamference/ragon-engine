@@ -9,13 +9,17 @@
 #include "advisor/mac_stage_run.hpp"
 #ifdef RAGON_STAGE_LINK
 #include "advisor/mac_stage_chain.hpp"
+#include "tokenizer/chat_prompt.hpp"
 #endif
 
 int main(int argc, char** argv) {
   using namespace ragon::advisor;
   const std::vector<std::string> args(argv + 1, argv + argc);
 #ifdef RAGON_STAGE_LINK
-  if (mac::joins_chain(args)) return mac::chain_command(args, stage_memory_policy(), mac::metal_runner, std::cout, std::cerr);
+  // Qwen3.8-Flash-Next's chat template is Qwen3.8's ChatML.
+  const auto prompts = [](const std::string& tokenizer) { return ragon::chat_prompts(tokenizer, ragon::ChatFormat::ChatML); };
+  if (mac::joins_chain(args))
+    return mac::chain_command(args, stage_memory_policy(), mac::metal_runner, prompts, std::cout, std::cerr);
 #endif
   return mac::stage_command(args, stage_memory_policy(), mac::metal_runner, std::cout, std::cerr);
 }

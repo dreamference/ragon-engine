@@ -142,7 +142,21 @@ checkpoint's `generation_config.json`:
     ragon-mac-stage --stage 1 --ckpt DIR --link-key KEY --link-peers STAGE0.pub --listen ADDR:PORT \
         --peer STAGE2:PORT --next-link-peers STAGE2.pub
     ragon-mac-stage --stage 0 --ckpt DIR --link-key KEY --link-peers STAGE1.pub --peer STAGE1:PORT \
-        --tokens IDS[;IDS...] --max-new N
+        (--tokens IDS[;IDS...] --max-new N | --prompts FILE.jsonl --tokenizer TOKENIZER.json [--efforts low|high|low,high]
+        [--max-new N]) [--out FILE.jsonl]
+
+`--layers` and `--stage-cuts` may say the split again and are refused when they name another one. An option a stage does
+not take is refused by name. `tests/tools/mac_stage_options.json` is the list the node agrees to.
+
+A prompt line is `{"id", "messages"[, "tools"][, "render"]}`. Stage 0 renders it with the ChatML template that the
+checkpoint ships, at each effort (`high` is the template's `xhigh`), and `render` holds a reference's hash of the ids.
+Each answer is one JSON line: on stdout, or appended to `--out`, where what the same run answered already is skipped.
+With `RAGON_ADVISOR_STREAM_IDS=1` and no `--out`, each token's id is a line of its own as soon as it is chosen, before
+the answer's line. A failed answer goes to stderr, and a streaming run ends with it.
+
+It ends with 0 when every question is answered, 1 for a file it cannot use, 3 when an answer failed or the next stage
+is not there, 5 when `--out` or `render` belongs to another run, 64 for wrong options and 75 when it is switched off or
+the Mac has too little memory.
 
 Start the last stage first: stage 1 prints `stage 1 listening on port P` only once stage 2 has let it in, so that line
 means the rest of the chain is there. `--up-wait S` (900) is how long a stage waits for the next one. `HELLO` compares

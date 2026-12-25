@@ -2,11 +2,12 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <stdexcept>
 
 #include "advisor/pair.hpp"
-#include "advisor/pair_run.hpp"
 #include "link/link.hpp"
 #include "link/secure.hpp"
 
@@ -17,6 +18,7 @@ using Options = std::map<std::string, std::string>;
 
 constexpr int kUsageExit = 64;
 constexpr int kFailedExit = 3;
+constexpr int kOtherRunExit = 5;
 
 // Every stage takes the options of its place in the chain and no other: one that is ignored would hide a wrong setup.
 Options parse(const std::vector<std::string>& args) {
@@ -26,19 +28,39 @@ Options parse(const std::vector<std::string>& args) {
     if (args[i + 1].empty()) throw Usage(args[i] + " is empty");
     if (!o.emplace(args[i], args[i + 1]).second) throw Usage(args[i] + " is there twice");
   }
-  static const std::vector<std::string> kPlace[kStages] = {
-      {"--peer", "--tokens", "--max-new"}, {"--listen", "--peer", "--next-link-peers"}, {"--listen"}};
   const std::string stage = o.count("--stage") ? o.at("--stage") : "";
   if (stage != "0" && stage != "1" && stage != "2") throw Usage("--stage is 0, 1 or 2");
-  std::vector<std::string> needs = {"--ckpt", "--stage", "--link-key", "--link-peers"};
-  const auto& place = kPlace[stage[0] - '0'];
-  needs.insert(needs.end(), place.begin(), place.end());
+  using Words = std::vector<std::string>;
+  Words needs = {"--ckpt", "--stage", "--link-key", "--link-peers"}, takes = {"--layers", "--stage-cuts", "--up-wait"};
+  const auto add = [](Words& to, const Words& more) { to.insert(to.end(), more.begin(), more.end()); };
+  if (stage == "1") add(needs, {"--listen", "--peer", "--next-link-peers"});
+  if (stage == "2") add(needs, {"--listen"});
+  if (stage == "0") {
+    add(needs, {"--peer"}), add(takes, {"--out"});
+    if (o.count("--prompts") && o.count("--tokens")) throw Usage("stage 0 of the chain takes no --tokens beside --prompts");
+    if (o.count("--prompts")) add(needs, {"--tokenizer"}), add(takes, {"--prompts", "--efforts", "--max-new"});
+    else if (o.count("--tokens")) add(needs, {"--tokens", "--max-new"});
+    else throw Usage("stage 0 of the chain needs --tokens or --prompts");
+  }
   for (const auto& n : needs)
     if (!o.count(n)) throw Usage("stage " + stage + " of the chain needs " + n);
+  add(takes, needs);
   for (const auto& [flag, value] : o)
-    if (flag != "--up-wait" && std::find(needs.begin(), needs.end(), flag) == needs.end())
+    if (std::find(takes.begin(), takes.end(), flag) == takes.end())
       throw Usage("stage " + stage + " of the chain takes no " + flag);
   return o;
+}
+
+// The split is fixed, and a setup that names another one would run other layers than it says.
+void check_split(const Options& o, int stage) {
+  const int first = stage * kLayersPerStage;
+  const std::string layers = std::to_string(first) + "-" + std::to_string(first + kLayersPerStage - 1);
+  std::string cuts;
+  for (int s = 1; s < kStages; ++s) cuts += (s > 1 ? "," : "") + std::to_string(s * kLayersPerStage);
+  if (o.count("--layers") && o.at("--layers") != layers)
+    throw Usage("stage " + std::to_string(stage) + " of the chain holds layers " + layers + ", not --layers " + o.at("--layers"));
+  if (o.count("--stage-cuts") && o.at("--stage-cuts") != cuts)
+    throw Usage("the chain is cut at " + cuts + ", not --stage-cuts " + o.at("--stage-cuts"));
 }
 
 uint32_t whole(const Options& o, const std::string& flag, uint32_t otherwise) {
@@ -64,21 +86,46 @@ nlohmann::ordered_json model_identity(const std::string& dir) {
           {"index", file_sha256(std::filesystem::path(dir) / "model.safetensors.index.json")}};
 }
 
+// What stage 0 is to answer and where the answers go.
+struct Plan {
+  std::vector<PairJob> jobs;
+  nlohmann::ordered_json run;  // what decides the tokens: answers of another run are not continued
+  ResumedAnswers kept;
+};
+
+Plan plan_for(const Options& o, const nlohmann::ordered_json& model_id, const std::string& build, std::vector<PairJob> jobs) {
+  Plan p;
+  p.jobs = std::move(jobs);
+  check_renders(p.jobs);
+  p.run = {{"build", build}, {"model", model_id}, {"stages", kStages}, {"chunk", kMaxStageChunk}, {"stop", stop_set(o.at("--ckpt"))}};
+  if (o.count("--out")) p.kept = resume_answers(o.at("--out"), p.run, p.jobs);
+  return p;
+}
+
 int run(const Options& o, const StageMemoryPolicy& memory, const std::function<std::unique_ptr<StageRunner>()>& open,
-        std::ostream& out, std::ostream& err) {
+        const OpenPrompts& prompts, std::ostream& out, std::ostream& err) {
   const int stage = o.at("--stage")[0] - '0';
+  check_split(o, stage);
   const std::string dir = o.at("--ckpt");
   link::LinkConfig up, down;
   if (stage > 0) address(o, "--listen", &up);
   if (stage < kStages - 1) address(o, "--peer", &down);
   const link::Ms wait{uint64_t{whole(o, "--up-wait", 900)} * 1000};
+  const uint32_t max_new = whole(o, "--max-new", 0);
   std::vector<PairJob> jobs;
-  if (stage == 0) jobs = token_jobs(o.at("--tokens"), whole(o, "--max-new", 0));
+  if (o.count("--tokens")) jobs = token_jobs(o.at("--tokens"), max_new);
+  const std::string efforts = o.count("--efforts") ? o.at("--efforts") : "low,high";
+  if (efforts != "low" && efforts != "high" && efforts != "low,high") throw Usage("--efforts takes low, high or low,high, not " + efforts);
   require_chain(memory);
 
-  // The keys and the model's identity first: a wrong one costs no load.
+  // The model's identity, the questions and the keys first: a wrong one costs no load.
   const auto model_id = model_identity(dir);
   const std::string build = file_sha256(image_path());
+  if (o.count("--prompts")) {
+    jobs = prompt_jobs(o.at("--prompts"), split(efforts, ','), {}, max_new, prompts(o.at("--tokenizer")));
+    if (jobs.empty()) throw std::runtime_error("there is no prompt in " + o.at("--prompts"));
+  }
+  const Plan plan = stage == 0 ? plan_for(o, model_id, build, std::move(jobs)) : Plan{};
   up.listen = true;
   up.key = down.key = link::load_own_key(o.at("--link-key"));
   if (stage > 0) up.pinned = link::load_pinned_keys(o.at("--link-peers"));
@@ -117,19 +164,27 @@ int run(const Options& o, const StageMemoryPolicy& memory, const std::function<s
     return 0;
   }
 
-  const nlohmann::ordered_json identity{{"build", build}, {"model", model_id}, {"stages", kStages}, {"chunk", model.max_rows()}};
+  std::FILE* const file = plan.kept.file.get();
+  const char* const switched = std::getenv("RAGON_ADVISOR_STREAM_IDS");
+  const bool stream = !file && switched && std::string(switched) == "1";
   Driver driver(model, next.get());
   GenerateConfig g;
-  g.stop = stop_set(dir);
+  g.stop = plan.run.at("stop").get<std::vector<uint32_t>>();
   g.confirm_admission = true;
+  if (stream) g.on_token = [&](uint32_t id) { out << id << std::endl; };
   bool failed = false;
-  for (const PairJob& job : jobs) {
+  for (const PairJob& job : plan.jobs) {
+    if (already_answered(plan.kept.done, job)) continue;
     if (!next->wait_up(wait)) err << "stage 0: stage 1 is still away: " << next->stats().last_failure << std::endl;
     g.max_new = job.max_new;
     const Answer a = driver.generate(job.tokens, g);
     const bool bad = a.end == Answer::End::kFailed;
-    (bad ? err : out) << answer_line(job, identity, a).dump() << std::endl;
+    const std::string line = answer_line(job, plan.run, a).dump();
+    if (bad || !file) (bad ? err : out) << line << std::endl;
+    else if (std::fprintf(file, "%s\n", line.c_str()) < 0 || std::fflush(file) != 0)
+      throw std::runtime_error("cannot write to " + o.at("--out"));
     failed |= bad;
+    if (bad && stream) break;  // its tokens are out without a record: the next answer's would read as more of them
   }
   return failed ? kFailedExit : 0;
 }
@@ -141,12 +196,16 @@ bool joins_chain(const std::vector<std::string>& args) {
 }
 
 int chain_command(const std::vector<std::string>& args, const StageMemoryPolicy& memory,
-                  const std::function<std::unique_ptr<StageRunner>()>& open, std::ostream& out, std::ostream& err) {
+                  const std::function<std::unique_ptr<StageRunner>()>& open, const OpenPrompts& prompts, std::ostream& out,
+                  std::ostream& err) {
   try {
-    return run(parse(args), memory, open, out, err);
+    return run(parse(args), memory, open, prompts, out, err);
   } catch (const Usage& e) {
     err << "ragon-mac-stage: " << e.what() << std::endl;
     return kUsageExit;
+  } catch (const RunMismatch& e) {
+    err << "ragon-mac-stage: refused: " << e.what() << std::endl;
+    return kOtherRunExit;
   } catch (const StageRefused& e) {
     err << "ragon-mac-stage: refused: " << e.what() << std::endl;
     return kLowMemoryExit;

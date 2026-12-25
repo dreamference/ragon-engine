@@ -10,6 +10,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -59,6 +60,7 @@ struct GenerateConfig {
   link::Ms chunk_deadline{kPrefillDeadline};
   link::Ms decode_deadline{kReplyDeadline};
   bool confirm_admission = false;  // wait for the last stage before computing the first row
+  std::function<void(uint32_t)> on_token;  // called with each token as the answer takes it, before the next is computed
 };
 
 struct Answer {
