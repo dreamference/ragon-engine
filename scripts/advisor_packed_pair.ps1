@@ -84,7 +84,7 @@ if ($Stage -eq 0) { $Start['RedirectStandardInput'] = $Jobs }
 $Code = (Start-Process @Start).ExitCode
 Get-Content -LiteralPath "$Run.log" -Tail 5
 if ($Stage -eq 0 -and $Code -eq 0) {
-  $Answers = @(Get-Content -LiteralPath "$Run.jsonl" -Encoding UTF8 | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.ids })
+  $Answers = @(Get-Content -LiteralPath "$Run.jsonl" -Encoding UTF8 | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $null -ne $_.ids })
   $Asked = @(Get-Content -LiteralPath $Jobs -Encoding UTF8 | Where-Object { $_.Trim() }).Count
   "$($Answers.Count) of $Asked jobs answered"
   if (-not $Asked -or $Answers.Count -ne $Asked) { $Code = 1 }

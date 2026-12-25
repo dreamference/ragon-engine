@@ -116,6 +116,7 @@ class PackedScriptsTest(unittest.TestCase):
             answer = """while read -r job; do [ -z "$job" ] || echo '{"id":1,"ids":[5],"text":"\u00e9"}'; done"""
             for body, code in (
                 (answer, 0),
+                (answer.replace("[5]", "[0]"), 0),
                 ("""echo '{"id":1,"ids":[5]}'; echo '{"id":2,"error":"link","why":""}'""", 1),
                 (drain[2:] + "; exit 75", 75),
             ):
