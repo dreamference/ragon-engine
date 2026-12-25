@@ -73,6 +73,8 @@ class Model {
       if (!token.at("special").get<bool>()) call.push_back(token.at("id").get<int>());
     if (!call.empty()) answer_ = call;
     answer_.push_back(kEnd);
+    const char* ane = std::getenv("RAGON_METAL_ANE");
+    ane_channels_ = !ane || std::atoi(ane) != 0 ? 2048 : 0;
   }
   void slots_init(int n, int snaps, bool) { slots_.assign(size_t(n), Slot{{}, std::vector<State>(size_t(snaps)), std::vector<uint32_t>(max_ctx_)}), nsnap_ = snaps; }
   int slots() const { return int(slots_.size()); }
@@ -149,7 +151,7 @@ class Model {
     std::mt19937_64* rng = nullptr;
   };
   void set_ane_room_mb(long) {}
-  int ane_channels() const { return 0; }
+  int ane_channels() const { return ane_channels_; }
   std::string ane_note() const { return ""; }
   bool has_draft() const { return false; }
   void spec_drop() {}
@@ -192,7 +194,7 @@ class Model {
   std::vector<Slot> slots_;
   std::vector<float> logits_;
   size_t cur_ = 0, max_ctx_ = 0;
-  int nsnap_ = 0, within_ = 0, within_k_ = 0;
+  int nsnap_ = 0, within_ = 0, within_k_ = 0, ane_channels_ = 0;
 };
 
 }  // namespace ragon::metal
