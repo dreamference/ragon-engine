@@ -97,20 +97,34 @@ struct ChatText {
   std::function<std::string(const std::vector<int>& answer)> read;
 };
 
+// The next line of `in`, none at its end. Of a line longer than `most` bytes only the first `most` + 1 are kept.
+inline std::optional<std::string> next_line(std::istream& in, size_t most) {
+  constexpr int kEnd = std::istream::traits_type::eof();
+  std::streambuf& from = *in.rdbuf();
+  int c = from.sbumpc();
+  if (c == kEnd) return std::nullopt;
+  std::string line;
+  for (; c != kEnd && c != '\n'; c = from.sbumpc()) {
+    if (line.size() <= most) line.push_back(char(c));
+  }
+  return line;
+}
+
 // {"id":text or number, "tokens":[...] or "messages":[...], "max_new":N}
 struct ChainJob {
   std::vector<uint32_t> tokens;
   GenerateConfig config;
   bool chat = false;
-  ChainJob(const nlohmann::ordered_json& line, uint32_t vocabulary, const ChatText* text, std::vector<uint32_t> stop)
+  ChainJob(const nlohmann::ordered_json& line, const StageModel& stage, const ChatText* text, std::vector<uint32_t> stop)
       : chat(line.contains("messages")) {
     const auto& most = line.at("max_new");
     check(most.is_number_unsigned() && most > 0 && most <= UINT32_MAX, "a job asks for at least one new token");
     check(!chat || text, "this stage was started without a tokenizer");
     const auto prompt = chat ? nlohmann::ordered_json(text->render(line.at("messages"))) : line.at("tokens");
     check(prompt.is_array() && !prompt.empty(), "a job holds a prompt");
+    check(prompt.size() <= stage.max_context(), "the prompt is longer than the stage's context");
     for (const auto& t : prompt) {
-      check(t.is_number_integer() && t >= 0 && t < vocabulary, "token outside vocabulary");
+      check(t.is_number_integer() && t >= 0 && t < stage.vocab(), "token outside vocabulary");
       tokens.push_back(t.get<uint32_t>());
     }
     config.max_new = most.get<uint32_t>();
@@ -124,14 +138,18 @@ struct ChainJob {
 inline void answer_jobs(StageModel& stage, link::Link* link, const std::vector<uint32_t>& stop, const ChatText* text,
                         std::istream& in, ChainLines& lines, link::Ms up_wait) {
   Driver driver(stage, link);
-  for (std::string line; std::getline(in, line);) {
+  // A line's memory is not part of the stage's admission, so a line is at most 64 bytes for each token of a full context,
+  // 4 MiB at 65,536. A token's number takes at most eight, a chat's text about four.
+  const size_t most = 64 * stage.max_context();
+  for (std::optional<std::string> line; (line = next_line(in, most));) {
     Json said{{"id", nullptr}};
     try {
-      const auto request = nlohmann::ordered_json::parse(line);
+      check(line->size() <= most, "a job line is longer than " + std::to_string(most) + " bytes");
+      const auto request = nlohmann::ordered_json::parse(*line);
       const auto& id = request.at("id");
       check(id.is_string() || id.is_number_integer(), "an id is a text or a number");
       said["id"] = id;
-      const ChainJob job(request, stage.vocab(), text, stop);
+      const ChainJob job(request, stage, text, stop);
       if (link) link->wait_up(up_wait);
       const Answer a = driver.generate(job.tokens, job.config);
       if (a.end == Answer::End::kFailed) {

@@ -134,6 +134,13 @@ def over_the_link(chain):
         for line in (b"", b"{", b"[1]", b'"\xff"', b'{"tokens":[1],"max_new":1}', b'{"id":null,"tokens":[1],"max_new":1}'):  # fmt: skip
             refused = driver.tell(line)
             assert (refused["id"], refused["error"]) == (None, "bad_job"), (line, refused)
+        # A line has 64 bytes for each of the 64 tokens; a prompt past them is refused before any of it runs.
+        full = json.dumps({"id": "full", "tokens": [1] * 64, "max_new": 1}).encode()
+        assert len(driver.tell(full.ljust(4096))["ids"]) == 1
+        wide = driver.tell(full.ljust(4097))
+        assert wide["id"] is None and "longer than 4096 bytes" in wide["why"], wide
+        past = driver.ask({"id": "past", "tokens": [1] * 65, "max_new": 1})
+        assert past["error"] == "bad_job" and "context" in past["why"], past
         long = driver.ask(JOBS[3] | {"id": "long", "max_new": 30})
         assert "context" in long.get("why", ""), long
         assert all(same(got[j["id"]], want[j["id"]]) for j in jobs), (got, want)

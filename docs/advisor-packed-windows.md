@@ -107,7 +107,7 @@ Standard output holds one JSON object a line. `{"state":"loading"}` comes once t
 
 - `{"id":"a","messages":[...],"max_new":N}` for a chat, which needs `--tokenizer` with the model's `tokenizer.json`, or `{"id":"a","tokens":[...],"max_new":N}`.
 - `{"id":"a","ids":[...],"digests":[...],"end":"stop"}` is its answer, with `text` for a chat: what follows the reasoning. `end` is `max_new` when the limit ended it.
-- `{"id":"a","error":...,"why":...}` is an answer that failed. A lost back fails the running answer only; the front stays loaded, and its next job waits up to 30 seconds for the link.
+- `{"id":"a","error":...,"why":...}` is an answer that failed. A line that is no such job gets one too, with a null `id` when it names none; so does a line of more than 64 bytes for each token of the context (4 MiB) and a prompt longer than the context. A lost back fails the running answer only; the front stays loaded, and its next job waits up to 30 seconds for the link.
 
 One command per box runs it by hand, stage 1 first. `$Address` is stage 1's address and port on both boxes. A preflight names everything that is missing at once and starts nothing then: a file, another pack, a port in use, a stage 1 that does not answer, or the box's own memory reading with its remedy. `-Check` stops after it.
 
