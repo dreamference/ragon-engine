@@ -22,6 +22,7 @@ del sys.argv[1:4]
 
 PAIR, CHAIN = "RAGON_ADVISOR_WINDOWS_PAIR", "RAGON_ADVISOR_MAC_CHAIN"
 OFF, PAIR_ON, CHAIN_ON = {PAIR: "0"}, {PAIR: "1"}, {CHAIN: "1"}
+BATCHING = "RAGON_ADVISOR_BATCHING"
 
 
 def obey_file_modes(root):
@@ -520,7 +521,8 @@ class StageCli(unittest.TestCase):
         # Three questions of 400 tokens: with two conversations the second starts before the first ends.
         count = 400
         result = self.start_chain(
-            self.stores(2, "full"), [2], shared=False, max_new=count, extra={0: ["--conversations", "2"]}
+            self.stores(2, "full"), [2], shared=False, max_new=count, extra={0: ["--conversations", "2"]},
+            switches={BATCHING: "1"},
         )
         self.assertEqual(result[0], 0, result[2])
         self.assertIn("(2 conversations", result[2])
@@ -534,7 +536,8 @@ class StageCli(unittest.TestCase):
         self.assertGreaterEqual(answers["t2"]["start_ms"], min(ends["t0"], ends["t1"]) - 1)
 
     def test_conversations_refused(self):
-        launch = self.launcher(self.stores(2, "full"), [2])
+        dirs = self.stores(2, "full")
+        launch = self.launcher(dirs, [2])
         for stage, value, why in [
             (0, "0", "takes 1 to 4"),
             (0, "5", "takes 1 to 4"),
@@ -543,6 +546,13 @@ class StageCli(unittest.TestCase):
         ]:
             with self.subTest(stage=stage, value=value):
                 self.assertIn(why, self.refused(launch, stage, "--conversations", value))
+        launch = self.launcher(dirs, [2], shared=False)
+        for switches in ({}, {BATCHING: "0"}):
+            with self.subTest(switches=switches):
+                self.assertIn(
+                    "requires [features] advisor_batching = true",
+                    self.refused(launch, 0, "--conversations", "2", switches=switches),
+                )
 
     def test_disjoint_pack(self):
         self.check_answers(self.start_chain(self.stores(2, "pack"), [2]))
