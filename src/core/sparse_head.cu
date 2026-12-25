@@ -9,6 +9,7 @@
 // head's rank-256 left factor scaled by its singular values, BF16), a radix select of the `dynamic` best rows no mask
 // marks, and their ids with the marked ones in id order. The masks: each session's fixed list joined with its context
 // vocabulary (one per sequence of a batched draft, joined here).
+#include "backend/error.hpp"
 #include "core/kernels.cuh"
 #include "core/launch.cuh"
 
@@ -381,7 +382,8 @@ void sparse_head_select(const float* p, int M, const gpu::bf16* us, int N, int R
   else if (M <= 16) launch_kernel("sparse_head approx", approx_kernel<2>, grid(approx_kernel<2>), dim3(256), 0, s, p, M, us, N, fixed_mask, keys);
   else launch_kernel("sparse_head approx", approx_kernel<4>, grid(approx_kernel<4>), dim3(256), 0, s, p, M, us, N, fixed_mask, keys);
 #if !defined(RAGON_BACKEND_HIP)
-  if (gpu::memset_async(hist, 0, 3 * 4096 * 4, s) != gpu::kSuccess) throw std::runtime_error("sparse_head_select: memset");
+  if (const gpu::Error e = gpu::memset_async(hist, 0, 3 * 4096 * 4, s); e != gpu::kSuccess)
+    gpu::throw_error(e, "sparse_head_select: memset");
 #endif  // HIP: find_kernel leaves the bins zero (the scratch starts zeroed)
   for (int level = 0; level < 3; ++level) {
     launch_kernel("sparse_head hist", hist_kernel, dim3(96), dim3(512), 0, s, static_cast<const uint32_t*>(keys), N, hist,
@@ -392,9 +394,9 @@ void sparse_head_select(const float* p, int M, const gpu::bf16* us, int N, int R
   launch_kernel("sparse_head flags", flags_kernel, dim3((N + 255) / 256), dim3(256), 0, s,
                 static_cast<const uint32_t*>(keys), fixed_mask, N, static_cast<const uint32_t*>(thr), flags);
   auto compact = [&] {
-    if (gpu::cub::DeviceSelect::Flagged(temp, temp_bytes, thrust::counting_iterator<int>(0), flags, rows, nrows, N, s) !=
-        gpu::kSuccess)
-      throw std::runtime_error("sparse_head_select: compaction");
+    const gpu::Error e = gpu::cub::DeviceSelect::Flagged(temp, temp_bytes, thrust::counting_iterator<int>(0), flags, rows,
+                                                         nrows, N, s);
+    if (e != gpu::kSuccess) gpu::throw_error(e, "sparse_head_select: compaction");
   };
 #if defined(RAGON_BACKEND_HIP)
   if (launch_hollow_wants("sparse_head compaction")) launch_hollow(s);  // RAGON_LAUNCH_HOLLOW (measurement only)
@@ -405,7 +407,7 @@ void sparse_head_select(const float* p, int M, const gpu::bf16* us, int N, int R
 #endif
   launch_kernel("sparse_head clamp", clamp_kernel, dim3(1), dim3(32), 0, s, nrows, cap);
   const gpu::Error e = gpu::last_error();
-  if (e != gpu::kSuccess) throw std::runtime_error(std::string("sparse_head_select: ") + gpu::error_string(e));
+  if (e != gpu::kSuccess) gpu::throw_error(e, "sparse_head_select");
 }
 
 void sparse_head_ids(const int* rows, int* ids, int n, gpu::Stream s) {
@@ -417,7 +419,7 @@ void draft_head_rows(const SparseHeadBufs& b, const float* x, int n, int E, cons
                      float* vals, int* ids, gpu::Stream s) {
   if (n < 1 || E < 1 || E > kMaxSeqRows) throw std::runtime_error("draft_head_rows: 1 to 32 rows per sequence");
   auto check = [](cudaError_t e, const char* what) {
-    if (e != cudaSuccess) throw std::runtime_error(std::string("draft_head_rows: ") + what + ": " + cudaGetErrorString(e));
+    if (e != cudaSuccess) gpu::throw_error(e, std::string("draft_head_rows: ") + what);
   };
   // The full head's sequences, as many at a time as fit 32 rows (contiguous in x: in place; else copied together).
   const int per = kMaxSeqRows / E;
@@ -474,7 +476,7 @@ void draft_head_rows(const SparseHeadBufs& b, const float* x, int n, int E, cons
   if (n < 1 || E < 1 || E > kMaxSeqRows) throw std::runtime_error("draft_head_rows: 1 to 32 rows per sequence");
   if (b.table) throw std::runtime_error("draft_head_rows: coded NVFP4 blobs are not built on HIP");
   auto check = [](gpu::Error e, const char* what) {
-    if (e != gpu::kSuccess) throw std::runtime_error(std::string("draft_head_rows: ") + what + ": " + gpu::error_string(e));
+    if (e != gpu::kSuccess) gpu::throw_error(e, std::string("draft_head_rows: ") + what);
   };
   // The full head's sequences, as many at a time as fit 32 rows (contiguous in x: in place; else copied together).
   const int per = kMaxSeqRows / E;

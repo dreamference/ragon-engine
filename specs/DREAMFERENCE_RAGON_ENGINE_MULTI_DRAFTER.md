@@ -153,7 +153,7 @@ A small learned classifier (a few features of the rendered prompt, microseconds 
 
 ### 2.5 What the engine reports
 
-- `/spec_stats`: the counters per drafter (drafted, accepted, steps, draft and commit ms), the switches, and how each request's drafter was chosen (`declared`, `inferred`, `default`).
+- `/spec_stats`: the counters per drafter (drafted, accepted, steps, draft, verify and commit seconds), the switches, and how each request's drafter was chosen (`declared`, `inferred`, `default`).
 - `/metrics`: `ragon:spec_drafted_tokens_total` and `ragon:spec_accepted_tokens_total` gain a `drafter` label.
 - A response header, `x-ragon-drafter: work`. It is outside the body, so tokens, logprobs and usage stay what they would be without the hint.
 - `bench/agentlong/run.py` and the new sets record the drafter for each turn, and `paired.py` refuses to compare arms whose drafters differ unless that difference is the arm.

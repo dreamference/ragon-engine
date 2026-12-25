@@ -11,6 +11,8 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <winternl.h>  // NTSTATUS, which d3dkmthk.h uses and the lean windows.h leaves out
+#include <d3dkmthk.h>
 #include <dxgi1_4.h>
 #include <pdh.h>
 #include <pdhmsg.h>
@@ -77,6 +79,27 @@ bool read_counters(const wchar_t* path, Visit visit) {
   return true;
 }
 
+// Visits the adapter's memory segments as the graphics kernel counts them over every process: Task Manager's figure
+// (18.6 MiB beside the counter "GPU Adapter Memory / Dedicated Usage"'s 18.6 on an idle Strix Halo). Every account may
+// ask. The performance counters are refused to a service's (PDH_CANNOT_READ_NAME_STRINGS), so they are not used here.
+template <class Visit>
+bool read_segments(LUID luid, Visit visit) {
+  D3DKMT_QUERYSTATISTICS adapter{};
+  adapter.Type = D3DKMT_QUERYSTATISTICS_ADAPTER;
+  adapter.AdapterLuid = luid;
+  if (D3DKMTQueryStatistics(&adapter) < 0) return false;
+  for (ULONG i = 0; i < adapter.QueryResult.AdapterInformation.NbSegments; ++i) {
+    D3DKMT_QUERYSTATISTICS segment{};
+    segment.Type = D3DKMT_QUERYSTATISTICS_SEGMENT;
+    segment.AdapterLuid = luid;
+    segment.QuerySegment.SegmentId = i;
+    const bool readable = D3DKMTQueryStatistics(&segment) >= 0;
+    const auto& info = segment.QueryResult.SegmentInformation;
+    visit(readable && info.Aperture, readable ? static_cast<long long>(info.BytesResident) : 0, readable);
+  }
+  return true;
+}
+
 }  // namespace
 
 Error mem_info(size_t* free_b, size_t* total_b) {
@@ -108,10 +131,8 @@ Error shared_usage(size_t* bytes) {
 }
 
 // own_memory: the adapter's dedicated video memory (a carve-out's size, or the 512 MB to 2 GB an integrated GPU keeps
-// when it borrows host memory) less what every process holds in it now. Total 0 when the usage is unreadable, so the
-// plan judges by host memory as it does without a carve-out. When only a part of the usage is unreadable the rest
-// counts, so that a busy carve-out still refuses; a caller that must not admit on a partial sum asks for every_part.
-Error own_memory(size_t* free_b, size_t* total_b, bool every_part) {
+// when it borrows host memory) less what every process holds in it now (own_memory_readings).
+Error own_memory(size_t* free_b, size_t* total_b) {
   *free_b = *total_b = 0;
   IDXGIAdapter3* adapter = nullptr;
   LUID luid{};
@@ -123,14 +144,11 @@ Error own_memory(size_t* free_b, size_t* total_b, bool every_part) {
     std::fprintf(stderr, "memory info: the DXGI adapter description failed\n");
     return hipErrorUnknown;
   }
-  const long long used = adapter_dedicated_usage(static_cast<unsigned long>(luid.HighPart), luid.LowPart, every_part,
-      [](const wchar_t* path, auto visit) { return read_counters(path, visit); });
-  if (used < 0) {
-    std::fprintf(stderr, "memory info: the adapter's dedicated usage is unreadable; the plan judges by host memory\n");
-    return hipSuccess;
+  const auto usage = [&] { return adapter_dedicated_usage([&](auto visit) { return read_segments(luid, visit); }); };
+  if (!own_memory_readings(static_cast<long long>(desc.DedicatedVideoMemory), usage, free_b, total_b)) {
+    std::fprintf(stderr, "memory info: the adapter's dedicated usage is unreadable\n");
+    return hipErrorUnknown;
   }
-  *total_b = static_cast<size_t>(desc.DedicatedVideoMemory);
-  *free_b = *total_b > static_cast<size_t>(used) ? *total_b - static_cast<size_t>(used) : 0;
   return hipSuccess;
 }
 
@@ -140,14 +158,15 @@ Error own_memory(size_t* free_b, size_t* total_b, bool every_part) {
 #include <fstream>
 #include <string>
 
+#include "backend/hip/process_shared.hpp"
 #include "backend/hip/runtime.hpp"
 
 namespace ragon::gpu {
 
 // own_memory: the amdgpu driver's VRAM of the HIP device's PCI function (mem_info_vram_total, mem_info_vram_used in
 // sysfs, which the container sees read-only): the dedicated segment, used by every process, as DXGI reports it on
-// Windows. Total 0 when the counters cannot be read, so the plan judges by host memory.
-Error own_memory(size_t* free_b, size_t* total_b, bool /*every_part*/) {
+// Windows (own_memory_readings).
+Error own_memory(size_t* free_b, size_t* total_b) {
   *free_b = *total_b = 0;
   int dev = 0;
   char bus[64] = {};
@@ -160,11 +179,8 @@ Error own_memory(size_t* free_b, size_t* total_b, bool /*every_part*/) {
     std::ifstream f(dir + name);
     return f >> v ? v : -1;
   };
-  const long long total = read("mem_info_vram_total"), used = read("mem_info_vram_used");
-  if (total <= 0 || used < 0) return hipSuccess;
-  *total_b = static_cast<size_t>(total);
-  *free_b = total > used ? static_cast<size_t>(total - used) : 0;
-  return hipSuccess;
+  const auto usage = [&] { return read("mem_info_vram_used"); };
+  return own_memory_readings(read("mem_info_vram_total"), usage, free_b, total_b) ? hipSuccess : hipErrorUnknown;
 }
 
 }  // namespace ragon::gpu

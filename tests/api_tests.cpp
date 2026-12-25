@@ -818,6 +818,20 @@ int main() {
     EXPECT(scope("team-a") != scope("team-b"));
     EXPECT(scope("team-a") != scope("Team-a"));
     EXPECT((scope("x") & 1) == 1);
+
+    // The identity both servers give a parsed request: its scope, and its thread unless the body names a session key.
+    std::map<std::string, std::string> sent{{"X-Ragon-Share-Scope", "team-a"}, {"thread-id", "t1"}};
+    const auto header = [&](const char* name) { return sent[name]; };
+    ragon::serve::Request r, keyed;
+    keyed.session_key = "k";
+    identify(r, ragon::serve::identity_of(header));
+    identify(keyed, ragon::serve::identity_of(header));
+    EXPECT(r.share_scope == scope("team-a") && keyed.share_scope == scope("team-a"));
+    EXPECT(r.session_key == ragon::thread_session_key("t1") && keyed.session_key == "k");
+    sent.clear();
+    ragon::serve::Request plain;
+    identify(plain, ragon::serve::identity_of(header));
+    EXPECT(plain.share_scope == 0 && plain.session_key.empty());
   }
   const json tools = json::parse(R"([{"type":"function","function":{"name":"shell","parameters":{"type":"object",
     "properties":{"command":{"type":"array"},"timeout_ms":{"type":"integer"},"workdir":{"type":"string"}}}}}])");
@@ -2059,6 +2073,12 @@ EOF
       bad_type = true;
     }
     EXPECT(bad_type);
+  }
+  {  // the version route: the release's name as it was given, null without one
+    using ragon::serve::version_answer;
+    EXPECT(version_answer("0.9.12.1-rc.2").dump() == R"({"version":"0.9.12.1-rc.2"})");
+    EXPECT(version_answer(nullptr).dump() == R"({"version":null})");
+    EXPECT(version_answer("").dump() == R"({"version":null})");
   }
   if (known_gaps) std::printf("%d known gaps (not failures; see specs/DREAMFERENCE_RAGON_ENGINE_VALIDATION.md section 18)\n", known_gaps);
   std::printf(failures ? "%d API TEST FAILURES\n" : "all api tests passed\n", failures);

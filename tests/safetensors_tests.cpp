@@ -13,6 +13,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <new>
 #include <random>
 #include <string>
 #include <thread>
@@ -264,7 +265,7 @@ static void load_blocks() {
   bool refused = false;
   try {
     ragon::alloc_block(bytes, 5 * MiB, at_most_3);
-  } catch (const std::exception&) {
+  } catch (const std::bad_alloc&) {
     refused = true;
   }
   EXPECT(refused);

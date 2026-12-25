@@ -47,14 +47,14 @@ float nearest_bf16(float f) {
 }
 
 // The 48 layers in one piece, without a stage: embeddings, table rows from table_byte, the streams rounded where a chain
-// hands them on, and the head on each chunk's last token.
+// hands them on, and the head on each chunk's last token. In float64 within a stage and float32 at its end, as CpuLayers.
 std::vector<Pick> whole(const std::filesystem::path& dir, const std::vector<uint32_t>& tokens, const std::vector<uint32_t>& chunks) {
   const flash_next::Tensors t(dir / "model.safetensors");
   std::vector<flash_next::Layer> layers;
-  std::vector<flash_next::Layer::State<float>> state;
+  std::vector<flash_next::Layer::State<double>> state;
   for (int l = 0; l < 48; ++l) {
     layers.emplace_back(t, fixture::kLm + "layers." + std::to_string(l) + ".", 32);
-    state.push_back(layers.back().state<float>());
+    state.push_back(layers.back().state<double>());
   }
   const auto embedding = t.floats(fixture::kLm + "embed_tokens.weight");
   const flash_next::Residual mixer(t, fixture::kLm + "hyper_connection_mixer.", false);
@@ -65,7 +65,7 @@ std::vector<Pick> whole(const std::filesystem::path& dir, const std::vector<uint
   std::vector<Pick> out;
   size_t at = 0;
   for (const uint32_t n : chunks) {
-    std::vector<float> h, rows;
+    std::vector<double> h, rows;
     for (size_t i = at; i < at + n; ++i) {
       for (size_t k = 0; k < kS * kD; ++k) h.push_back(embedding[tokens[i] * kD + k % kD]);
       for (size_t r = i * 16; r < (i + 1) * 16; ++r)
@@ -76,7 +76,7 @@ std::vector<Pick> whole(const std::filesystem::path& dir, const std::vector<uint
     }
     for (size_t l = 0; l < 48; ++l) {
       if (l == 16 || l == 32)
-        for (float& v : h) v = nearest_bf16(v);
+        for (double& v : h) v = nearest_bf16(float(v));
       layers[l](h, rows, state[l]);
     }
     const auto logits = flash_next::product(head, mixer.mixed(std::vector<float>(h.end() - kS * kD, h.end())));

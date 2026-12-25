@@ -174,24 +174,35 @@ Link::Link(LinkConfig cfg, Write write, Decode decode_header)
     std::string port = std::to_string(cfg_.port);
     int rc = getaddrinfo(cfg_.host.empty() ? nullptr : cfg_.host.c_str(), port.c_str(), &hints, &res);
     if (rc != 0) throw std::runtime_error("listen address: " + net::address_error(rc));
-    std::string why = "no address";
-    for (addrinfo* a = res; a && listen_fd_ == net::invalid; a = a->ai_next) {
-      auto fd = net::open(a->ai_family, a->ai_socktype, a->ai_protocol);
-      if (fd == net::invalid) continue;
-#ifdef _WIN32
-      net::option(fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, 1);
-#else
-      net::option(fd, SOL_SOCKET, SO_REUSEADDR, 1);
-#endif
-      if (bind(fd, a->ai_addr, a->ai_addrlen) == 0 && listen(fd, 8) == 0) {
-        listen_fd_ = fd;
-      } else {
-        why = net::message();
+    std::unique_ptr<addrinfo, decltype(&freeaddrinfo)> addresses(res, freeaddrinfo);
+    const auto refuse = [&](const addrinfo& a, int why) {
+      char address[NI_MAXHOST] = "";
+      const auto length = static_cast<net::Length>(a.ai_addrlen);
+      getnameinfo(a.ai_addr, length, address, sizeof(address), nullptr, 0, NI_NUMERICHOST);
+      throw std::runtime_error("cannot listen on " + std::string(address) + " port " + port + ": " +
+                               net::bind_message(why));
+    };
+    // The stage listens on the first address of the name that this machine has. Every address must be free, because a
+    // peer may dial any of them and would reach the port's other holder. Each is tried and released before the stage
+    // takes its own: held together, "every address" of IPv4 and of IPv6 would refuse each other.
+    const addrinfo* mine = nullptr;
+    int why = 0;
+    for (const addrinfo* a = res; a; a = a->ai_next) {
+      if (auto fd = net::bound(*a, &why); fd != net::invalid) {
         net::close(fd);
+        if (!mine) mine = a;
+      } else if (!net::absent(why) || (!mine && !a->ai_next)) {
+        refuse(*a, why);
       }
     }
-    freeaddrinfo(res);
-    if (listen_fd_ == net::invalid) throw std::runtime_error("cannot listen on port " + port + ": " + why);
+    auto fd = net::bound(*mine, &why);
+    if (fd == net::invalid) refuse(*mine, why);
+    if (listen(fd, 8) != 0) {
+      why = net::error();
+      net::close(fd);
+      refuse(*mine, why);
+    }
+    listen_fd_ = fd;
     sockaddr_storage ss{};
     net::Length len = sizeof(ss);
     getsockname(listen_fd_, reinterpret_cast<sockaddr*>(&ss), &len);
@@ -314,7 +325,9 @@ uint32_t Link::epoch() const {
 
 bool Link::wait_up(Ms wait) {
   std::unique_lock lk(mu_);
+  ++up_waiters_;
   cv_.wait_for(lk, wait, [&] { return stopping_ || (epoch_ && !drain_epoch_); });
+  --up_waiters_;
   return epoch_ && !drain_epoch_;
 }
 

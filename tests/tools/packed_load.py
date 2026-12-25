@@ -162,9 +162,31 @@ def full_plans(exe, root):
         assert bad.returncode != 0
 
 
+def planner_cases(exe):
+    """The product's planner has a copy of this table, so its answers must be the engine's own."""
+    path = Path(__file__).with_name("windows_pair_memory.json")
+    table = json.loads(path.read_text(encoding="utf-8"))
+    said = json.loads(subprocess.check_output([exe, "planner", path], text=True))
+    assert said["planned_bytes"] == table["planned_bytes"], said["planned_bytes"]
+    assert table["cases"], "the table has no case"
+    wrong = [
+        f"{row['name']}: the engine says: {own['refusal'] or 'yes'}"
+        for row, own in zip(table["cases"], said["cases"], strict=True)
+        if row["refusal"] != own["refusal"]
+    ]
+    assert not wrong, "\n".join(wrong)
+    # A missing reading is never a yes. Only the page file's size may be unknown: it is no limit.
+    readings = ("dedicated", "in_use", "host", "commit", "process_commit")
+    for row in table["cases"]:
+        missing = any(row[f"{name}_mib"] is None for name in readings)
+        assert row["refusal"] or not missing, row["name"]
+        assert "cut" not in row["refusal"], row["name"]
+
+
 if __name__ == "__main__":
     for case in ("pressure", "peer"):
         subprocess.run([sys.argv[1], case], check=True)
+    planner_cases(sys.argv[1])
     with tempfile.TemporaryDirectory() as d:
         full_plans(sys.argv[1], Path(d))
         for i in range(2):

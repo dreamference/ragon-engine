@@ -262,6 +262,32 @@ AFTER = {"call": {"N": " \n", "O": "<tool", "P": "_call>\n<function=f>\n</functi
          "eos": {"N": " \n", "O": None}, "blank": {"N": " \n", "O": "  "}}
 
 
+def with_calls(tokens: int) -> tuple:
+    """What the "call" fixture answers in `tokens` tokens: its content, calls, finish reason, raw text and usage. The end
+    of the line after a call brings the tag and the call again."""
+    call = AFTER["call"]["O"] + AFTER["call"]["P"]
+    again = ["</think>", *AFTER["call"].values(), STOP_LINE]
+    raw = "".join([*walk(ENDS, 60), STOP_LINE, *again * tokens][:tokens])
+    return raw.replace(call, ""), [{"name": "f", "arguments": "{}"}] * raw.count(call), "length", raw, tokens
+
+
+def check_calls(got: tuple, unguarded: tuple, tokens: int):
+    """`unguarded`: the same request where the rule is off and no call is read."""
+    assert got[2:] == unguarded[2:], tokens
+    assert got == with_calls(tokens), tokens
+
+
+@pytest.mark.parametrize("tokens", [11, 12, 20, 60])
+def test_a_corrupt_call_answer_is_rejected(tokens):
+    """Without a server: the check of the next test takes the whole answer, and none with lost text or another list of calls."""
+    good = with_calls(tokens)
+    content, calls, *rest = good
+    check_calls(good, good, tokens)
+    for bad in ((content[:len(ONCE + "</think>")], calls), (content + "x", calls), (content, calls + calls[:1]), (content, calls[:-1])):
+        with pytest.raises(AssertionError):
+            check_calls((*bad, *rest), good, tokens)
+
+
 @pytest.mark.parametrize("draft", [False, True], ids=["plain", "tree"])
 @pytest.mark.parametrize("after", AFTER)
 def test_a_tag_waits_for_what_follows(tmp_path, after, draft):
@@ -301,8 +327,7 @@ def test_a_tag_waits_for_what_follows(tmp_path, after, draft):
                 if after != "call" or tokens < 11:
                     assert got == alone, (tokens, stream)
                     continue
-                assert got[2:] == ask(tokens, stream, ignore_eos=True, tools=[])[2:], (tokens, stream)
-                assert got[0].startswith(ONCE + "</think>") and got[1][0] == {"name": "f", "arguments": "{}"} and got[4] == tokens
+                check_calls(got, ask(tokens, stream, ignore_eos=True, tools=[]), tokens)
         if draft:
             stats = client.request("/spec_stats")[1]
             assert stats["drafted"] > stats["accepted"] > 0, stats

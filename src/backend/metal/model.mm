@@ -2,6 +2,7 @@
 #include "backend/metal/model.hpp"
 #include "backend/metal/args.hpp"
 #include "backend/metal/gpu_support.hpp"
+#include "backend/metal/memory_error.hpp"
 #include "backend/metal/projection.hpp"
 
 #include <dispatch/dispatch.h>
@@ -151,7 +152,7 @@ Tensor Checkpoint::get(const std::string& name) {
     }
   }
   b = [q_->dev newBufferWithBytes:p length:(t.bytes ? t.bytes : 16) options:kWeightOpts];
-  if (!b) fail("buffer for " + name);
+  if (!b) throw MemoryError("metal model: no memory for " + name + ", " + std::to_string(t.bytes) + " bytes");
   Queue::wire([b contents], [b length]);
   copied_ += t.bytes;
   t.v = {b, 0};
@@ -2543,6 +2544,9 @@ void Model::slots_init(int n, int snaps, bool reserve_snapshots) {
     S.sh.win.assign(size_t(sh_W_), 0);
   }
   cur_ = 0;
+  // The window is part of every kept state, sh_W_ bytes also without a sparse head: only sparse_head_load sizes it, so
+  // without this slot 0 kept a window of 0 bytes, not 64, and none of its snapshots could be saved.
+  sh_win_.resize(size_t(sh_W_));
   sh_get(slots_[0].sh);
 }
 
@@ -2712,6 +2716,16 @@ size_t Model::snap_state_bytes() const {
          size_t(sh_W_);
 }
 
+const char* Model::snap_lacks(int s, int k) const {
+  if (s < 0 || s >= slots() || k < 0 || k >= nsnap_) return "no such snapshot";
+  const Snap& P = slots_[size_t(s)].snaps[size_t(k)];
+  if (!P.saved) return "the snapshot was never taken";
+  if (P.logits.size() != size_t(V_)) return "the snapshot kept no logits";
+  if (sh_on_ && P.mask.size() != size_t(V_)) return "the snapshot kept no sparse-head mask";
+  if (P.sh.win.size() != size_t(sh_W_)) return "the snapshot kept no sparse-head window";
+  return nullptr;
+}
+
 std::vector<Model::Bytes> Model::snap_state(int s, int k, bool make) {
   if (s < 0 || s >= slots() || k < 0 || k >= nsnap_) fail("snap_state: no such snapshot");
   q_->sync();
@@ -2727,8 +2741,7 @@ std::vector<Model::Bytes> Model::snap_state(int s, int k, bool make) {
     P.sh.win.resize(size_t(sh_W_));
     P.saved = true;  // the caller writes the state read from the drive
   }
-  if (!P.saved || P.logits.size() != size_t(V_) || P.sh.win.size() != size_t(sh_W_))
-    fail("snap_state: the snapshot kept no logits");
+  if (const char* why = snap_lacks(s, k)) fail(std::string("snap_state: ") + why);
   std::vector<Bytes> v{{P.gdn.host<uint8_t>(), g}};
   if (rb) v.push_back({P.ring.host<uint8_t>(), rb});
   if (sh_on_) v.push_back({P.mask.data(), P.mask.size()});

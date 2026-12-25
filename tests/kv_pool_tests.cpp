@@ -190,7 +190,7 @@ void plan() {
   check(pages > 15600 && pages < 15800 && p.kv_pool_pages == pages, "node-b's pool is ~15,700 pages (P4f: each page's own cost)");
   check(p.kv_pool == size_t(pages + 1) * kv_page_bytes(c) + size_t(pages) * kKvPageOverheadBytes,
         "the pool's bytes count the reserved page and each page's own cost");
-  check(refuse_start(p, avail, reserve).empty() && refuse_kv_pool(p, 262144).empty(), "paged: they start");
+  check(refuse_start(p, avail, reserve).empty() && refuse_kv_pool(p, 262144, avail, reserve, "host memory").empty(), "paged: they start");
   check(p.store == store, "P4f: the plan counts the store");
   check(static_cast<long>(p.total() >> 20) + reserve <= avail, "the pool leaves the reserve and the store");
   // Capped at sessions x max_context: a small context takes no more than it could map.
@@ -208,10 +208,10 @@ void plan() {
   check(plan_kv_pool(u, c, 65536, -1, reserve, store, -1) == 2048, "no MemAvailable: sessions x max_context");
   // A host that leaves less than one conversation: refused, and the pool never negative.
   MemoryPlan t = plan_memory(c, weights, 4, 262144, true, true);
-  check(plan_kv_pool(t, c, 262144, 40000, reserve, store, -1) == 0 && !refuse_kv_pool(t, 262144).empty(),
+  check(plan_kv_pool(t, c, 262144, 40000, reserve, store, -1) == 0 && !refuse_kv_pool(t, 262144, 40000, reserve, "host memory").empty(),
         "too little memory: no pool, refused");
   MemoryPlan v = plan_memory(c, weights, 4, 262144, true, true);
-  check(plan_kv_pool(v, c, 262144, 50000, reserve, store, -1) > 0 && !refuse_kv_pool(v, 262144).empty(),
+  check(plan_kv_pool(v, c, 262144, 50000, reserve, store, -1) > 0 && !refuse_kv_pool(v, 262144, 50000, reserve, "host memory").empty(),
         "a pool smaller than one conversation at max_context: refused");
 }
 

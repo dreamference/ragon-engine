@@ -159,6 +159,15 @@ uint64_t share_scope_of(const std::string& value) {
   return h | 1;
 }
 
+RequestIdentity identity_of(const std::function<std::string(const char* name)>& header) {
+  return {share_scope_of(header("X-Ragon-Share-Scope")), thread_session_key(header("thread-id"))};
+}
+
+void identify(Request& r, const RequestIdentity& from) {
+  r.share_scope = from.share_scope;
+  if (r.session_key.empty()) r.session_key = from.thread_key;
+}
+
 std::string adapter_of(const std::string& model, const std::string& base) {
   const size_t plus = model.find('+');
   if (plus == std::string::npos) return {};
@@ -185,6 +194,10 @@ bool exceeds_context(size_t prompt_tokens, int max_context) {
 std::string context_overflow_message(size_t prompt_tokens, int max_context) {
   return "This model's maximum context length is " + std::to_string(max_context) + " tokens. However, your request has " +
          std::to_string(prompt_tokens) + " input tokens. Please reduce the length of the messages.";
+}
+
+json version_answer(const char* release) {
+  return json{{"version", release && *release ? json(release) : json(nullptr)}};
 }
 
 json context_overflow_error(size_t prompt_tokens, int max_context) {

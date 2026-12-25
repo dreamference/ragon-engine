@@ -191,7 +191,8 @@ void memory_judged() {
   for (int ctx : {32768, 262144}) {
     const SizeChoice sz = size(own96, ctx);
     const StartPlan p = start(own96, sz.sessions, ctx);
-    check(sz.sized && sz.sessions >= 1 && p.refusal.empty() && refuse_kv_pool(p.plan, ctx).empty(),
+    check(sz.sized && sz.sessions >= 1 && p.refusal.empty() &&
+              p.plan.kv_pool_pages >= kv_pages_one_conversation(p.plan, ctx),
           "carve-out 96 GiB: 32,768 and 262,144 start with sessions sized");
     check((p.plan.total() >> 20) + kDeviceReserveMb <= 98104, "carve-out 96 GiB: the plan leaves the reserve free");
   }
@@ -219,28 +220,68 @@ void memory_judged() {
   check(plan_json(3, 3, 160064, ps.plan, true, kReserve).find("host_planned_bytes") == std::string::npos,
         "judged by host memory: the line as before");
 
-  // A carve-out another process fills is refused by its own numbers, not by the host's 120 GB; with --kv-pool-mb the
-  // refusal names the memory.
+  // A carve-out another process fills is refused by its own numbers, not by the host's 120 GB, and the refusal names the
+  // memory, what is free in it and what is kept free, also when the page pool is sized from the plan.
   const MemoryBudget busy = memory_budget(fixed, 20000, 98304, 120000, kReserve);
-  check(busy.device && !start(busy, 1, 32768).refusal.empty(), "busy carve-out: refused");
+  const std::string pool = start(busy, 1, 32768).refusal;
+  check(busy.device && pool.find("KV page pool") != std::string::npos &&
+            pool.find("20000 MB of the GPU's own memory is available and 12288 MB of it is kept free") !=
+                std::string::npos,
+        "busy carve-out: the pool's refusal names the memory");
   const std::string why =
       start_plan(c, kWeights, scratch, true, 1, 32768, busy.avail_mb, busy.reserve_mb, {true, store, 2048}, busy.name())
           .refusal;
   check(why.find("MB of the GPU's own memory is available") != std::string::npos, "busy carve-out: memory named");
-  // Windows, 64 GiB, 48 GiB held: with one part of the usage unreadable the server still refuses by what it can read,
-  // while the advisor (every_part) has no reading at all.
-  auto held = [](bool every_part, bool first = true, bool second = false) {
-    return ragon::gpu::adapter_dedicated_usage(0, 0xABC1, every_part, [&](const wchar_t*, auto visit) {
-      visit(L"luid_0x00000000_0x0000ABC1_phys_0", 49152LL << 20, first);
-      visit(L"luid_0x00000000_0x0000ABC1_phys_1", 1024LL << 20, second);
+  check(start(host_only, 1, 32768).refusal.find("15300 MB of host memory is available and 16384 MB of it is kept free") !=
+            std::string::npos,
+        "busy host: the pool's refusal names the memory");
+
+  // Windows reads what is in use as one part per memory segment. The reading counts when every part was read; memory
+  // shared with the host is no part of it.
+  struct Part {
+    bool shared;
+    long long mib;
+    bool readable = true;
+  };
+  auto held = [](std::initializer_list<Part> parts) {
+    const long long bytes = ragon::gpu::adapter_dedicated_usage([&](auto visit) {
+      for (const Part& p : parts) visit(p.readable && p.shared, p.readable ? p.mib << 20 : 0, p.readable);
       return true;
     });
+    return bytes < 0 ? bytes : bytes >> 20;
   };
-  check(held(false, true, true) == 50176LL << 20 && held(true, true, true) == 50176LL << 20, "both parts summed");
-  check(held(false) == 49152LL << 20 && held(true) < 0, "one part unreadable: the rest, or no reading");
-  check(held(false, false) < 0 && held(true, false) < 0, "nothing readable: no reading");
-  const MemoryBudget part = memory_budget(fixed, 65536 - long(held(false) >> 20), 65536, 58000, kReserve);
-  check(part.device && !start(part, 1, 32768).refusal.empty(), "busy carve-out, one part unreadable: refused");
+  check(held({{false, 49152}, {false, 1024}, {true, 8192}}) == 50176, "both parts summed, shared memory left out");
+  check(held({{false, 18}, {false, 80000, false}}) == -1, "one part unread: no reading");
+  check(held({{false, 18}, {true, 512, false}}) == -1, "a part that may be shared or not, unread: no reading");
+  check(held({{true, 512}, {true, 1024}}) == 0, "only shared memory: 0 in use");
+  check(held({}) == -1, "no part at all: no reading");
+
+  // The size and what is in use are two readings: each combination, as gpu::own_memory returns it.
+  auto readings = [](long long total, long long used, size_t want_free, size_t want_total, bool want) {
+    size_t free_b = 1, total_b = 1;
+    const bool read = ragon::gpu::own_memory_readings(total, [&] { return used; }, &free_b, &total_b);
+    return read == want && free_b == want_free && total_b == want_total;
+  };
+  check(readings(96, 16, 80, 96, true) && readings(96, 100, 0, 96, true), "size and use read");
+  check(readings(96, -1, 0, 96, false), "use unread: the size stays");
+  check(readings(-1, 16, 0, 0, false), "size unread");
+  check(readings(0, -1, 0, 0, true), "no memory of its own: its use is not asked");
+
+  // What memory_budget makes of them. Own memory that holds the plan and whose use is unread, or whose size is unread,
+  // refuses, however much the host has; one that is too small leaves the host to decide, read or not.
+  for (long host : {120000L, 15300L}) {
+    const MemoryBudget use = memory_budget(fixed, 0, 98128, host, kReserve, false);
+    const MemoryBudget size_too = memory_budget(fixed, 0, 0, host, kReserve, false);
+    check(use.device && use.unread.find("the GPU's own memory (95.8 GiB)") != std::string::npos, "use unread: refused");
+    check(size_too.device && size_too.unread.find("the size of the GPU's own memory") != std::string::npos,
+          "size unread: refused");
+    const MemoryBudget small = memory_budget(fixed, 0, 512, host, kReserve, false);
+    check(!small.device && small.unread.empty() && small.avail_mb == host && small.reserve_mb == kReserve,
+          "512 MB, use unread: host memory, nothing missing");
+  }
+  check(own96.unread.empty() && busy.unread.empty(), "use read: nothing missing");
+  for (long total : {0L, 98128L})
+    check(memory_budget(fixed, 0, total, 1000, 0, false).unread.empty(), "--host-reserve-mb 0: unread is no refusal");
 
   // Borrowed: 2 GiB of its own does not hold the weights, so the host judges with --host-reserve-mb; the plan and the
   // sizes are the ones the host alone gives (the plan before).

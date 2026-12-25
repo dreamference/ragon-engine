@@ -16,6 +16,7 @@
 // accumulation order is fixed, the K order is fixed (one wave walks all of K for its tile), and every output element
 // is computed the same way whatever M (rows past M are zeros in LDS), the launch's other targets or the block size:
 // a row's bytes do not depend on M or on grouping, and two runs give the same bytes.
+#include "backend/error.hpp"
 #include "core/kernels.cuh"
 #include "core/launch.cuh"
 
@@ -708,8 +709,7 @@ void stream_gemm_split_k(const uint8_t* w, int N, int K) {
   if (err != gpu::kSuccess) {
     free_scratch(n);
     scratch_map().erase(w);
-    throw std::runtime_error(std::string("stream_gemm: split-K scratch allocation failed (") + step + ": " +
-                             gpu::error_string(err) + ")");
+    gpu::throw_error(err, std::string("stream_gemm: split-K scratch, ") + step);
   }
   e = n;
 }

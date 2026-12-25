@@ -4,7 +4,10 @@
 //   ragon-serve --model DIR [--host 127.0.0.1] [--port 8000] [--served-model-name NAME] [--max-context N]
 //               [--chunk C] [--keepalive-seconds N] [--repetition-detection P,p,R,K|off]
 //               [--repetition-report incomplete|completed] [--api-key KEY] [--pretokenizer production|checkpoint]
-//               [--draft DIR [--spec-block N] [--sparse-head-dir DIR]] [--start-wait-seconds S]
+//               [--draft DIR [--spec-block N] [--sparse-head-dir DIR]] [--start-wait-seconds S] [--telemetry ENDPOINT]
+//
+// --telemetry ENDPOINT (off without it) sends one record per generation request, its span, to the local telemetry
+// writer that listens on ENDPOINT (serve/request_span.hpp; API §6).
 //
 // A start the host's available memory cannot hold yet, though the Mac's physical memory can, waits for it: up to
 // --start-wait-seconds (default 120, RAGON_START_WAIT_SECONDS overrides, 0 refuses at once), re-reading once a second
@@ -29,7 +32,7 @@
 //   offers apply_patch as a grammar tool, so every agent turn is such a request.
 // - the HTTP layer is plain POSIX sockets, HTTP/1.1, one thread a connection, `Connection: close`. The engine
 //   thread never writes to a socket: it appends to the request's outbox, which the connection thread drains, so a
-//   slow client never stalls decoding; a failed write cancels the request.
+//   slow client never stalls decoding; a client that left, or a failed write, cancels the request.
 // - Responses requests take `type: namespace` function tools (Codex's multi_agent_v1) as plain functions and
 //   return their calls with the `namespace` field (parse_responses_request's `namespaces`). Hosted tools
 //   (`web_search`) are not offered: the server has nothing to run them with.
@@ -68,8 +71,10 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <random>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -81,7 +86,10 @@
 #include "core/session_start.hpp"
 #include "core/walk.hpp"
 #include "serve/api.hpp"
+#include "serve/cache_break.hpp"
 #include "serve/choices.hpp"
+#include "serve/left.hpp"
+#include "serve/request_span.hpp"
 #include "serve/session_store.hpp"
 #include "serve/host_memory.hpp"
 #include "tokenizer/tokenizer.hpp"
@@ -105,6 +113,12 @@ double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock:
 struct HttpRequest {
   std::string method, path, body;
   std::map<std::string, std::string> headers;  // lower-case names
+  std::set<std::string> repeated;              // those of them sent more than once
+  // The value of a header (its name in lower case) that was sent exactly once, else empty.
+  std::string one(const std::string& name) const {
+    const auto h = headers.find(name);
+    return h == headers.end() || repeated.count(name) ? std::string() : h->second;
+  }
 };
 
 const char* reason_of(int status) {
@@ -146,6 +160,13 @@ bool write_all(int fd, const char* p, size_t n) {
 }
 bool write_all(int fd, const std::string& s) { return write_all(fd, s.data(), s.size()); }
 
+// Whether the client closed the connection, or only its sending direction (as mini_http.cpp's peer_closed).
+bool client_left(int fd) {
+  char c;
+  const ssize_t n = ::recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+  return n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
+}
+
 constexpr size_t kMaxBody = 64u << 20;
 
 // Reads one request. Returns false on a closed or malformed connection; sets `status` for a refusal to send.
@@ -177,7 +198,7 @@ bool read_request(int fd, HttpRequest& r, int& status) {
     for (char& ch : name) ch = char(std::tolower(static_cast<unsigned char>(ch)));
     value.erase(0, value.find_first_not_of(" \t"));
     while (!value.empty() && (value.back() == ' ' || value.back() == '\t')) value.pop_back();
-    r.headers[name] = value;
+    if (!r.headers.insert_or_assign(name, value).second) r.repeated.insert(name);
   }
   if (r.headers.count("transfer-encoding")) return status = 400, false;  // clients here send Content-Length
   if (auto ce = r.headers.find("content-encoding"); ce != r.headers.end() && ce->second != "identity")
@@ -213,6 +234,7 @@ struct Outbox {
   std::string buf;
   bool closed = false;
   bool wrote = false;  // the engine has written (keep-alives stop)
+  std::shared_ptr<RequestSpan> span;  // the request's; null without one
   void put(const std::string& s, bool from_engine = true) {
     {
       std::lock_guard<std::mutex> l(mu);
@@ -298,7 +320,7 @@ class Engine {
   Engine(Model& m, const Tokenizer& tok, Specials sp, int max_ctx, int chunk, bool ignore_eos, int spec_block,
          bool reopen)
       : m_(m), tok_(tok), sp_(sp), max_ctx_(max_ctx), chunk_(chunk), spec_block_(m.has_draft() ? spec_block : 0),
-        reopen_(reopen) {
+        reopen_(reopen), watch_(sp.im_end, [&tok](const std::vector<int>& t) { return tok.decode(t); }, true) {
     sl_.resize(size_t(std::max(1, m.slots())));
     for (Slot& s : sl_)
       s.snap_pos.assign(size_t(m.snaps()), -1), s.snap_used.assign(size_t(m.snaps()), 0),
@@ -316,13 +338,22 @@ class Engine {
   bool bans_stops() const { return !banned_.empty(); }  // RAGON_METAL_IGNORE_EOS
   // --reopen DIR: the drive tier (serve/session_store.hpp), set before the first request.
   void attach_store(std::unique_ptr<ragon::SessionStore> s) { store_ = std::move(s); }
-  // At SIGTERM/SIGINT: every kept conversation not yet on the drive goes there, between the steps of running ones.
+  // At SIGTERM/SIGINT: every kept conversation not yet on the drive goes there, between the steps of running ones, or is
+  // left out with one line.
   void flush_to_drive() {
     take();
     const double t0 = now_s();
     int n = 0;
-    for (size_t s = 0; s < sl_.size(); ++s)
-      for (size_t k = 0; k < sl_[s].snap_pos.size(); ++k) n += to_drive(int(s), int(k));
+    for (size_t s = 0; s < sl_.size(); ++s) {
+      bool any = false;
+      for (size_t k = 0; k < sl_[s].snap_pos.size(); ++k) {
+        any = any || for_drive(sl_[s], k);
+        n += to_drive(int(s), int(k));
+      }
+      if (!any && !sl_[s].fed.empty())
+        std::fprintf(stderr, "reopen: %zu tokens not saved to the drive: no kept state of %d tokens or more\n",
+                     sl_[s].fed.size(), kDriveMin);
+    }
     std::fprintf(stderr, "reopen: %d conversation%s saved at exit in %.1f s\n", n, n == 1 ? "" : "s", now_s() - t0);
     std::fflush(stderr);
   }
@@ -348,9 +379,11 @@ class Engine {
       @autoreleasepool {
         take();
         int slot = -1;
+        Prefill pre;
         try {
-          run(*j, slot);
+          run(*j, slot, pre);
         } catch (const std::exception& e) {
+          log_cache_break(watch_.failed(pre.look, j->prompt, pre.read_to));  // nothing when the prefill was over
           m_.spec_drop();
           if (slot >= 0) forget(slot, 0, false);  // the slot's sequence is unknown now: nothing of it is saved
           std::fprintf(stderr, "request failed: %s\n", e.what());
@@ -385,7 +418,16 @@ class Engine {
     return ragon::sample_logits(row_, sp, out, rng);
   }
 
-  void run(Job& j, int& run_slot) {
+  // A request's prefill, for the log line of a lost prompt cache (serve/cache_break.hpp).
+  struct Prefill {
+    CacheLook look;
+    int read_to = 0;  // behind the last forward that finished
+  };
+  static void log_cache_break(const std::string& line) {
+    if (!line.empty()) std::fprintf(stderr, "%s\n", line.c_str());
+  }
+
+  void run(Job& j, int& run_slot, Prefill& pre) {
     const Request& req = j.req;
     const int P = int(j.prompt.size());
     if (j.cancelled->load()) return;
@@ -408,6 +450,11 @@ class Engine {
       view[s] = ragon::StartSlot{&sl_[s].fed, &sl_[s].snap_pos, &sl_[s].snap_full, busy_[s] != 0};
     // a fork may start from a snapshot at P with its logits row (choice 0 keeps one), as a reopen does
     const ragon::Start st = ragon::session_start(ids, view, reopen_ || j.fork);
+    pre.look = watch_.start(req.conversation, req.session_key, req.share_scope, j.fork, [&](const std::vector<int>& before) {
+      std::vector<uint32_t> longer(before.begin(), before.end());
+      longer.push_back(UINT32_MAX);  // a prompt that goes on from it: it may start at its end without a logits row
+      return int(ragon::session_start(longer, view, false).reuse);
+    });
     const int bs = st.slot, bk = st.snap;  // slot, snapshot (-1: the slot's sequence itself)
     size_t reuse = st.reuse;
     // The drive (--reopen DIR): a saved conversation that is the head of the prompt is read from the drive when it
@@ -479,6 +526,8 @@ class Engine {
       forget(ts, 0);
     }
     if (evicts) evictions_.fetch_add(1);
+    watch_.bound(pre.look, j.prompt, int(reuse));
+    pre.read_to = int(reuse);
     // the kept prefix stays in fed_ while the rest feeds: a request that runs meanwhile may fork from it
     fed_.assign(ids.begin(), ids.begin() + std::ptrdiff_t(reuse));
     // A snapshot also where the last turn header starts: the next request re-renders this turn's answer (its
@@ -491,15 +540,17 @@ class Engine {
           break;
         }
     if (reuse) {
-      feed(ids.data(), int(reuse), P, mid);
+      feed(ids.data(), int(reuse), P, pre.read_to, mid);
     } else {
       m_.reset();
       m_.prefill(ids.data(), mid);
+      pre.read_to = mid;
       if (mid < P) {
         save_snap(mid, reopen_);
-        feed(ids.data(), mid, P);
+        feed(ids.data(), mid, P, pre.read_to);
       }
     }
+    log_cache_break(watch_.read(pre.look, j.prompt));
     fed_ = ids;
     if (m_.snaps() > 0 && size_t(P) > reuse) save_snap(P, reopen_ || !j.forks.empty());
     for (std::shared_ptr<Job>& f : j.forks) submit(std::move(f));  // after the snapshot they start from
@@ -769,7 +820,8 @@ class Engine {
   // state at position at, taken inside the forward that crosses it.
   // A feed of 64 rows or more lets a waiting request take a step once it has held the model kFeedHold seconds (a
   // fork's short instruction runs to its first token at once).
-  void feed(const uint32_t* ids, int from, int to, int at = 0) {
+  // read_to follows the forwards that finished.
+  void feed(const uint32_t* ids, int from, int to, int& read_to, int at = 0) {
     const int me = cs_;
     for (int s = from; s < to;) {
       const int n = std::min(chunk_, to - s);
@@ -777,7 +829,7 @@ class Engine {
       if (at > s && at < s + n)  // inside a forward: no logits row at at
         if (const int k = snap_for(at); k >= 0) mark_snap(k, at, false), m_.snap_within(at - s, k);
       m_.forward(ids + s, n, s, false);
-      s += n;
+      read_to = s += n;
       if (s < to && to - from >= 64 && contended() && now_s() - held_since_ > kFeedHold) yield(me);
     }
   }
@@ -820,6 +872,7 @@ class Engine {
   std::vector<char> busy_;  // a slot a running request owns: never a target, but a fork may copy its kept prefix
   std::vector<std::thread> workers_;
   const bool reopen_;  // --reopen: the snapshots where a prompt was read keep their logits row
+  CacheWatch watch_;   // each conversation's last prompt; read and written only by the worker that holds the model
   // A session slot: the sequence in the model's slot (prompt and the tokens fed after it) and the positions of its
   // snapshots (-1: none), which of them kept their logits row.
   struct Slot {
@@ -886,23 +939,38 @@ class Engine {
       return v;
     };
   }
-  // Snapshot k of slot s to the drive if the rule says so; 1 if it was written.
+  // The rule's snapshots: a whole prompt read, long enough, still the slot's sequence.
+  static bool for_drive(const Slot& sl, size_t k) {
+    const int p = sl.snap_pos[k];
+    return p >= kDriveMin && sl.snap_full[k] && size_t(p) <= sl.fed.size();
+  }
+  // Snapshot k of slot s to the drive if the rule says so; 1 if it was written. One that cannot be saved is left out
+  // with one line: it costs neither the other conversations nor the request that evicts it.
   int to_drive(int s, int k) {
     Slot& sl = sl_[size_t(s)];
     const int p = sl.snap_pos[size_t(k)];
-    if (p < kDriveMin || !sl.snap_full[size_t(k)] || sl.snap_disk[size_t(k)] || size_t(p) > sl.fed.size()) return 0;
+    if (!for_drive(sl, size_t(k)) || sl.snap_disk[size_t(k)]) return 0;
     if (!store_) {  // memory only: the conversation is gone, and says so
       std::fprintf(stderr, "reopen: %d tokens dropped from memory (no drive tier): a reopen reads them again\n", p);
       return 0;
     }
     sl.snap_disk[size_t(k)] = 1;
-    if (store_->has(sl.fed.data(), size_t(p))) return 0;
-    ragon::StoreIo io;
-    io.kv = kv_pieces(m_.kv_bytes(s, 0, p), size_t(p));
-    for (const Model::Bytes& b : m_.snap_state(s, k, false)) io.state.push_back({b.p, b.n});
-    io.scalars = m_.snap_scalars(s, k);
     ragon::SessionStore::Stats st;
-    const std::string why = store_->save(sl.fed.data(), size_t(p), io, &st);
+    std::string why;
+    try {
+      if (store_->has(sl.fed.data(), size_t(p))) return 0;
+      if (const char* lacks = m_.snap_lacks(s, k)) {
+        why = lacks;
+      } else {
+        ragon::StoreIo io;
+        io.kv = kv_pieces(m_.kv_bytes(s, 0, p), size_t(p));
+        for (const Model::Bytes& b : m_.snap_state(s, k, false)) io.state.push_back({b.p, b.n});
+        io.scalars = m_.snap_scalars(s, k);
+        why = store_->save(sl.fed.data(), size_t(p), io, &st);
+      }
+    } catch (const std::exception& e) {
+      why = e.what();
+    }
     if (!why.empty()) {
       std::fprintf(stderr, "reopen: %d tokens not saved to the drive: %s\n", p, why.c_str());
       return 0;
@@ -946,8 +1014,58 @@ class Engine {
 // ---------------------------------------------------------------------------------------------------------------
 // The server
 
+// Whether the request carries the server's key (--api-key) as a Bearer token; never without one.
+bool holds_key(const std::string& key, const HttpRequest& hr) {
+  const auto a = hr.headers.find("authorization");
+  return !key.empty() && a != hr.headers.end() && a->second == "Bearer " + key;
+}
+
+// --telemetry: the sender of the request spans, and the connections of the requests that have one.
+class Spans {
+ public:
+  explicit Spans(const std::string& endpoint) : sender_(endpoint) {}
+  // The span of a request that was read; null when it gets none. The connection's thread ends it with close().
+  std::shared_ptr<RequestSpan> open(int fd, const HttpRequest& hr, const std::string& key) noexcept {
+    try {
+      const auto held = std::make_shared<std::optional<RequestSpan>>();
+      open_span(*held, [this](std::string_view record) { sender_.send(record); }, hr.one("traceparent"),
+                [&] { return holds_key(key, hr); });
+      if (!*held) return nullptr;
+      std::lock_guard<std::mutex> l(mu_);
+      open_.insert(fd);
+      if (stopped_) ::shutdown(fd, SHUT_RDWR);
+      return {held, &**held};
+    } catch (...) {
+      return nullptr;
+    }
+  }
+  // The request is over and its connection still open. A span that no answer closed: refused, or a server error.
+  void close(int fd, RequestSpan& span) noexcept {
+    span.close(false);
+    std::lock_guard<std::mutex> l(mu_);
+    open_.erase(fd);
+    changed_.notify_all();
+  }
+  // An orderly stop: ends every open request as if its client had left, and sends what is queued.
+  void stop() {
+    std::unique_lock<std::mutex> l(mu_);
+    stopped_ = true;
+    for (const int fd : open_) ::shutdown(fd, SHUT_RDWR);
+    changed_.wait(l, [&] { return open_.empty(); });
+    sender_.finish();
+  }
+
+ private:
+  SpanSender sender_;
+  std::mutex mu_;
+  std::condition_variable changed_;
+  std::set<int> open_;
+  bool stopped_ = false;
+};
+
 struct Server {
   Engine* engine = nullptr;
+  std::shared_ptr<Spans> spans;  // --telemetry; null: no request has a span
   const Tokenizer* tok = nullptr;
   std::string model_name, model_dir, api_key;
   RepetitionDetection repetition = kRepetitionDefault;
@@ -969,29 +1087,38 @@ struct Server {
 };
 
 // Drains the job's outbox to the socket until the engine closes it; keep-alives while the engine has not written.
-void pump(int fd, Outbox& box, Job& job, int keepalive_ms, const std::function<void()>& keepalive) {
+// Returns whether the whole answer was sent. It looks for a client that left every kLeftEveryMs (serve/left.hpp): while
+// a long prompt is read nothing is written, and the first write to a closed connection succeeds.
+bool pump(int fd, Outbox& box, Job& job, int keepalive_ms, const std::function<void()>& keepalive) {
+  using clock = std::chrono::steady_clock;
+  clock::time_point silent = clock::now();  // since the last write
   for (;;) {
     std::string chunk;
-    bool closed = false, tick = false;
+    bool closed = false, wrote = false;
     {
       std::unique_lock<std::mutex> l(box.mu);
-      const bool ready = keepalive_ms > 0
-                             ? box.cv.wait_for(l, std::chrono::milliseconds(keepalive_ms), [&] { return !box.buf.empty() || box.closed; })
-                             : (box.cv.wait(l, [&] { return !box.buf.empty() || box.closed; }), true);
+      box.cv.wait_for(l, std::chrono::milliseconds(kLeftEveryMs), [&] { return !box.buf.empty() || box.closed; });
       chunk.swap(box.buf);
       closed = box.closed;
-      tick = !ready && !box.wrote;
+      wrote = box.wrote;
     }
-    if (!chunk.empty() && !write_all(fd, chunk)) {
+    if (closed && chunk.empty()) return true;  // a client that has the whole answer may be gone by now
+    if (client_left(fd) || (!chunk.empty() && !write_all(fd, chunk))) {
       job.cancelled->store(true);
-      return;
+      return false;
     }
-    if (closed) return;
-    if (tick && keepalive) keepalive();
+    if (closed) return true;
+    if (!chunk.empty()) {
+      silent = clock::now();
+    } else if (keepalive_ms > 0 && !wrote && clock::now() - silent >= std::chrono::milliseconds(keepalive_ms)) {
+      silent = clock::now();
+      if (keepalive) keepalive();
+    }
   }
 }
 
-void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string& route) {
+void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string& route,
+                     const std::shared_ptr<RequestSpan>& span) {
   // Admission on host memory, the CUDA server's rule (serve/host_memory.hpp): while available memory is below
   // --admit-reserve-mb a generation request is answered 503 host_memory_low with Retry-After before anything is
   // parsed or queued; a request already running is not touched.
@@ -1001,6 +1128,7 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
     if (!why.empty()) {
       S.memory_refusals.fetch_add(1);
       std::fprintf(stderr, "request refused: %s\n", why.c_str());
+      if (span) span->failed("host_memory_low");
       write_all(fd, json_response(503, error_body(why, "server_error", "host_memory_low"), "Retry-After: 5\r\n"));
       return;
     }
@@ -1016,6 +1144,10 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
     // No vision tower on Metal: image parts are refused (400) before the text-only parser would drop them.
     job->req = responses ? parse_responses_request(body, false, true, "Metal") : parse_request(body, chat, false, "Metal");
     Request& q = job->req;
+    identify(q, identity_of([&](std::string name) {
+      for (char& ch : name) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+      return hr.one(name);
+    }));
     if (q.model.find('+') != std::string::npos)  // "<base>+<adapter>" (adapter_of): the Metal model loads none
       throw std::invalid_argument("adapters are not supported on the Metal backend");
     q.repetition = resolve_repetition(q, S.repetition);
@@ -1063,6 +1195,7 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
   const long created = std::time(nullptr);
   const int max_ctx = S.engine->max_context();
   auto box = std::make_shared<Outbox>();
+  box->span = span;
   std::function<void()> keepalive;
 
   if (responses) {
@@ -1093,6 +1226,7 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
     };
     auto fail = [=](const std::string& msg, const std::string& code) {
       std::lock_guard<std::mutex> l(st->mu);
+      if (box->span) box->span->failed(code);
       if (req.stream) {
         json failed = response_obj("failed");
         failed["error"] = {{"code", code}, {"message", msg}};
@@ -1116,6 +1250,7 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
       job->sink.done = [=](const std::string& finish, int prompt_tokens, int completion_tokens, int cached,
                            int reasoning_tokens) {
         std::lock_guard<std::mutex> l(st->mu);
+        if (box->span) box->span->output_tokens(completion_tokens);
         st->items->deliver(st->parser->finish());
         st->items->close();
         const bool repeated = finish == "repetition", rep_incomplete = repeated && !repetition_completed;
@@ -1139,6 +1274,7 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
           st->emit("response.in_progress", in_progress, false);
         };
       }
+      if (span) span->admitted();
       S.engine->submit(job);
     }
   } else {
@@ -1227,6 +1363,7 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
       sink.error = [=](const std::string& msg, const std::string& code) {
         std::lock_guard<std::mutex> l(shared->mu);
         if (shared->fan.closed) return;
+        if (box->span) box->span->failed(code);
         const json error = error_body(msg, error_type(code), code);
         if (req.stream) box->put(stream_error_tail(error, chunk_of(json::object(), kStreamErrorFinish)));
         else box->put(json_response(code == kContextLengthExceeded ? 400 : 500, error));
@@ -1243,6 +1380,7 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
         ChoiceFan& fan = shared->fan;
         const bool last = fan.finish(index, completion_tokens, reasoning_tokens, cached);
         const json usage = fan.usage(prompt_tokens, chat);
+        if (last && box->span) box->span->output_tokens(fan.completion);
         if (req.stream) {
           // Entries still pending (their text held back to the end) ride on the finish chunk.
           sse(chunk_of(json::object(), finish, st->logprobs && st->logprobs->pending() ? st->logprobs->take() : json()));
@@ -1286,28 +1424,38 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
       box->put(head_of(200, "text/event-stream", -1), false);
       keepalive = [box] { box->put(": keep-alive\n\n", false); };
     }
+    if (span) span->admitted();
     S.engine->submit(job);
   }
-  pump(fd, *box, *job, req.stream ? S.keepalive_ms : 0, keepalive);
+  const bool delivered = pump(fd, *box, *job, req.stream ? S.keepalive_ms : 0, keepalive);
+  if (span) span->close(delivered);
 }
 
-void handle(Server& S, int fd) {
-  HttpRequest hr;
-  int status = 0;
-  if (!read_request(fd, hr, status)) {
-    if (status) write_all(fd, json_response(status, error_body(reason_of(status), "invalid_request_error")));
+// The route of a generation request, else null.
+const char* generation_route(const HttpRequest& hr) {
+  if (hr.method != "POST") return nullptr;
+  if (hr.path.ends_with("/responses")) return "responses";
+  if (hr.path.ends_with("/chat/completions")) return "chat";
+  return hr.path == "/v1/completions" ? "completions" : nullptr;
+}
+
+// Answers a request; `refused`: the status of one that read_request refused, else 0. `span`: null without one.
+void answer(Server& S, int fd, const HttpRequest& hr, int refused, const std::shared_ptr<RequestSpan>& span) {
+  if (refused) {
+    write_all(fd, json_response(refused, error_body(reason_of(refused), "invalid_request_error")));
     return;
   }
   if (hr.path == "/health" || hr.path == "/healthz") {
     write_all(fd, head_of(200, "text/plain", 2) + "ok");
     return;
   }
-  if (!S.api_key.empty()) {
-    auto a = hr.headers.find("authorization");
-    if (a == hr.headers.end() || a->second != "Bearer " + S.api_key) {
-      write_all(fd, json_response(401, error_body("invalid API key", "invalid_request_error", "invalid_api_key")));
-      return;
-    }
+  if (hr.method == "GET" && hr.path == kVersionPath) {  // before the key: anyone may ask
+    write_all(fd, json_response(200, version_answer(std::getenv(kReleaseVariable))));
+    return;
+  }
+  if (!S.api_key.empty() && !holds_key(S.api_key, hr)) {
+    write_all(fd, json_response(401, error_body("invalid API key", "invalid_request_error", "invalid_api_key")));
+    return;
   }
   const int max_ctx = S.engine->max_context();
   if (hr.method == "GET" && hr.path == "/v1/models") {
@@ -1344,16 +1492,23 @@ void handle(Server& S, int fd) {
                                       {"neural_engine_channels", S.ane_channels}, {"neural_engine_note", S.ane_note}}));
     return;
   }
-  if (hr.method == "POST") {
-    const auto ends = [&](const char* s) {
-      const size_t n = std::strlen(s);
-      return hr.path.size() >= n && hr.path.compare(hr.path.size() - n, n, s) == 0;
-    };
-    if (ends("/responses")) return handle_generate(S, fd, hr, "responses");
-    if (ends("/chat/completions")) return handle_generate(S, fd, hr, "chat");
-    if (hr.path == "/v1/completions") return handle_generate(S, fd, hr, "completions");
-  }
+  if (const char* route = generation_route(hr)) return handle_generate(S, fd, hr, route, span);
   write_all(fd, json_response(404, error_body("no route " + hr.method + " " + hr.path, "invalid_request_error")));
+}
+
+void handle(Server& S, int fd) {
+  HttpRequest hr;
+  int refused = 0;
+  if (!read_request(fd, hr, refused) && !refused) return;
+  const std::shared_ptr<RequestSpan> span =
+      S.spans && generation_route(hr) ? S.spans->open(fd, hr, S.api_key) : nullptr;
+  try {
+    answer(S, fd, hr, refused, span);
+  } catch (...) {
+    if (span) span->failed("server_error"), S.spans->close(fd, *span);
+    throw;
+  }
+  if (span) S.spans->close(fd, *span);
 }
 
 constexpr int kSpecBlock = 8;  // the draft block on the M5 Max (lane 7 sweep)
@@ -1369,16 +1524,16 @@ int usage() {
                "[--max-context N] [--chunk C] [--keepalive-seconds N] [--repetition-detection P,p,R,K|off] "
                "[--repetition-report incomplete|completed] [--api-key KEY] [--pretokenizer production|checkpoint] "
                "[--draft DIR [--spec-block N] [--sparse-head-dir DIR]] [--sessions N] [--reopen memory|off|DIR (default memory)] "
-               "[--host-reserve-mb MB] [--admit-reserve-mb MB] [--start-wait-seconds S (default 120)]\n");
+               "[--host-reserve-mb MB] [--admit-reserve-mb MB] [--start-wait-seconds S (default 120)] [--telemetry ENDPOINT]\n");
   return 2;
 }
 
 }  // namespace
 
 // The drive tier's namespace: what changes the saved bytes. The model, drafter and sparse-head files (name, size,
-// modification time), this executable, the chunk and every RAGON_ setting but the key, the keepalive and the room;
-// another value of any of them starts an empty store (the old one is deleted), so a saved state is never read by a
-// build or a model that did not write it.
+// modification time), this executable, the chunk and every RAGON_ setting but the key, the keepalive, the room, the wait
+// at the start and the release's name; another value of any of them starts an empty store (the old one is deleted), so
+// a saved state is never read by a build or a model that did not write it.
 static uint64_t store_namespace(const std::vector<std::string>& dirs, int chunk, char** envp) {
   std::vector<std::string> parts{"chunk=" + std::to_string(chunk)};
   auto file = [&](const std::string& f) {
@@ -1398,7 +1553,8 @@ static uint64_t store_namespace(const std::vector<std::string>& dirs, int chunk,
   for (char** e = envp; *e; ++e) {
     const std::string v = *e;
     if (v.rfind("RAGON_", 0) == 0 && v.rfind("RAGON_API_KEY=", 0) && v.rfind("RAGON_KEEPALIVE_SECONDS=", 0) &&
-        v.rfind("RAGON_REOPEN_ROOM_GIB=", 0) && v.rfind("RAGON_START_WAIT_SECONDS=", 0))
+        v.rfind("RAGON_REOPEN_ROOM_GIB=", 0) && v.rfind("RAGON_START_WAIT_SECONDS=", 0) &&
+        v.rfind(std::string(kReleaseVariable) + "=", 0))
       parts.push_back(v);
   }
   std::sort(parts.begin(), parts.end());
@@ -1410,7 +1566,7 @@ static uint64_t store_namespace(const std::vector<std::string>& dirs, int chunk,
   return h;
 }
 
-int main(int argc, char** argv, char** envp) {
+int main(int argc, char** argv, char** envp) try {
   @autoreleasepool {
     std::string model_dir, host = "127.0.0.1", name, pretokenizer = "production", repetition_arg, report = "incomplete";
     std::string api_key = std::getenv("RAGON_API_KEY") ? std::getenv("RAGON_API_KEY") : "";
@@ -1424,6 +1580,7 @@ int main(int argc, char** argv, char** envp) {
     std::optional<int> requested_sessions;
     bool context_given = false;
     std::optional<long> requested_host_reserve_mb;
+    std::optional<std::string> telemetry;  // --telemetry: the local telemetry writer's endpoint
     long admit_reserve_mb = metal_admit_reserve_mb(memsize);
     long start_wait_s = kMetalStartWaitSeconds;
     for (int i = 1; i < argc; ++i) {
@@ -1453,6 +1610,7 @@ int main(int argc, char** argv, char** envp) {
       else if (a == "--reopen") reopen = next();
       else if (a == "--host-reserve-mb") requested_host_reserve_mb = std::atol(next().c_str());
       else if (a == "--admit-reserve-mb") admit_reserve_mb = std::atol(next().c_str());
+      else if (a == "--telemetry") telemetry = next();
       else if (a == "--start-wait-seconds") start_wait_s = std::atol(next().c_str());
       else return usage();
     }
@@ -1497,14 +1655,15 @@ int main(int argc, char** argv, char** envp) {
       std::fprintf(stderr, "ragon-serve: refused to start: %d tokens per session: %s\n", max_ctx, why.c_str());
       return 3;
     }
-    // --reopen DIR: SIGTERM and SIGINT are taken by one thread (below) that saves the kept conversations first;
-    // blocked here, after the start's wait for memory (a stop during it ends the process) and before any thread
-    // starts, so every thread inherits the mask.
+    // --reopen DIR and --telemetry: SIGTERM and SIGINT are taken by one thread (below) that first saves the kept
+    // conversations, or ends the open requests and sends their spans; blocked here, after the start's wait for memory
+    // (a stop during it ends the process) and before any thread starts, so every thread inherits the mask.
     const bool drive = reopen != "off" && reopen != "memory";
     sigset_t stop_sigs;
     sigemptyset(&stop_sigs);
     sigaddset(&stop_sigs, SIGTERM), sigaddset(&stop_sigs, SIGINT);
-    if (drive) pthread_sigmask(SIG_BLOCK, &stop_sigs, nullptr);
+    const bool saves = drive && snaps > 0;
+    if (saves || telemetry) pthread_sigmask(SIG_BLOCK, &stop_sigs, nullptr);
     const int sessions = plan.session_count;
     std::fprintf(stderr, "metal serve: memory plan %s (weights %s, %d sessions x %s, scratch %s), %ld MB available, "
                  "kept free %ld MB; requests refused below %ld MB\n", gb(plan.total()).c_str(), gb(plan.weights).c_str(),
@@ -1523,6 +1682,23 @@ int main(int argc, char** argv, char** envp) {
     S.sessions = sessions, S.sessions_note = sessions_note;
     S.sessions_planned = requested_sessions.value_or(metal_tier_sessions(memsize));
     S.repetition_completed = report == "completed";
+    if (telemetry) {  // an endpoint nothing can listen on is refused before the load; one nobody listens on yet is not
+      try {
+        S.spans = std::make_shared<Spans>(*telemetry);
+      } catch (const std::invalid_argument& e) {
+        std::fprintf(stderr, "ragon-serve: %s\n", e.what());
+        return 2;
+      }
+    }
+    if (telemetry && !saves)  // a stop during the load too; the process then ends by the signal, as without the switch
+      std::thread([stop_sigs, spans = S.spans] {
+        int sig = 0;
+        sigwait(&stop_sigs, &sig);
+        spans->stop();
+        pthread_sigmask(SIG_UNBLOCK, &stop_sigs, nullptr);
+        raise(sig);
+        _exit(128 + sig);  // the signal was ignored: no server goes on without its open requests
+      }).detach();
     if (repetition_arg == "off") {
       S.repetition = RepetitionDetection{0, 0, 0, 0};
     } else if (!repetition_arg.empty()) {
@@ -1606,7 +1782,7 @@ int main(int argc, char** argv, char** envp) {
     }
     std::fprintf(stderr, "metal serve: reopen %s\n", reopen == "off" || snaps == 0 ? "off" : drive ? "memory and drive" : "memory");
     S.engine = &engine;
-    if (drive && snaps > 0) {
+    if (saves) {
       ragon::SessionStore::Options o;
       o.dir = reopen;
       std::vector<std::string> dirs{model_dir};
@@ -1621,7 +1797,7 @@ int main(int argc, char** argv, char** envp) {
                    st->records(), double(st->bytes()) / (1 << 30), double(st->quota()) / (1 << 30), st->scan_note.c_str());
       engine.attach_store(std::move(st));
       // SIGTERM/SIGINT: save, then exit 0; a second signal or 30 s without the save done exits 1 at once.
-      std::thread([stop_sigs, &engine] {
+      std::thread([stop_sigs, &engine, spans = S.spans] {
         int sig = 0;
         sigwait(&stop_sigs, &sig);
         std::fprintf(stderr, "metal serve: signal %d: saving the kept conversations\n", sig);
@@ -1637,10 +1813,9 @@ int main(int argc, char** argv, char** envp) {
           _exit(1);
         }).detach();
         engine.flush_to_drive();
+        if (spans) spans->stop();
         _exit(0);
       }).detach();
-    } else if (drive) {
-      pthread_sigmask(SIG_UNBLOCK, &stop_sigs, nullptr);
     }
 
     signal(SIGPIPE, SIG_IGN);
@@ -1681,4 +1856,7 @@ int main(int argc, char** argv, char** envp) {
       }).detach();
     }
   }
+} catch (const std::bad_alloc& e) {  // a load that finds no memory is a refused start, not an abort
+  std::fprintf(stderr, "ragon-serve: %s\n", e.what());
+  return 2;
 }

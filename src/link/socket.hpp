@@ -42,14 +42,21 @@ inline void start() {
   static Runtime runtime;
 }
 inline void close(Socket fd) { closesocket(fd); }
-inline void interrupt(Socket fd) { shutdown(fd, SD_BOTH); }
+// Ends a blocked call on it, as shutdown() alone does elsewhere: here that only refuses the calls that come after it.
+inline void interrupt(Socket fd) {
+  shutdown(fd, SD_BOTH);
+  CancelIoEx(reinterpret_cast<HANDLE>(fd), nullptr);
+}
 inline int error() { return WSAGetLastError(); }
 inline std::string address_error(int code) { return gai_strerrorA(code); }
 inline bool connecting() { return error() == WSAEWOULDBLOCK; }
+inline bool absent(int code) { return code == WSAEADDRNOTAVAIL || code == WSAEAFNOSUPPORT; }  // no such address here
 inline int poll(Poll* fds, int n, int ms) { return WSAPoll(fds, n, ms); }
 inline void block_sigpipe() {}
+// Overlapped, as socket() makes them: on any other socket Windows ignores SO_RCVTIMEO and SO_SNDTIMEO (a 500 ms timeout
+// had not ended a recv after 3 s), and a call waits until another thread's call on the same socket has ended.
 inline Socket open(int family, int type, int protocol) {
-  return WSASocketW(family, type, protocol, nullptr, 0, WSA_FLAG_NO_HANDLE_INHERIT);
+  return WSASocketW(family, type, protocol, nullptr, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
 }
 inline Socket accept(Socket fd) { return ::accept(fd, nullptr, nullptr); }
 inline bool nonblocking(Socket fd, bool on) {
@@ -67,6 +74,7 @@ inline void interrupt(Socket fd) { shutdown(fd, SHUT_RDWR); }  // ends a blocked
 inline int error() { return errno; }
 inline std::string address_error(int code) { return gai_strerror(code); }
 inline bool connecting() { return errno == EINPROGRESS; }
+inline bool absent(int code) { return code == EADDRNOTAVAIL || code == EAFNOSUPPORT; }  // no such address here
 using ::poll;
 inline void block_sigpipe() {
   sigset_t s;
@@ -125,6 +133,31 @@ inline void timeouts(Socket fd, std::chrono::milliseconds t) {
 #endif
   option(fd, SOL_SOCKET, SO_RCVTIMEO, value);
   option(fd, SOL_SOCKET, SO_SNDTIMEO, value);
+}
+
+// Why a stage may not bind an address. Windows says only "forbidden by its access permissions" (10013) when a program
+// holds the port on every address, or the port is in a reserved range.
+inline std::string bind_message(int code) {
+#ifdef _WIN32
+  if (code == WSAEACCES) return "the port is in use by a program on every address, or reserved by Windows";
+#endif
+  return message(code);
+}
+
+// A socket a stage may listen on, bound to one address; invalid, with the system's reason in *why, when it cannot be.
+inline Socket bound(const addrinfo& a, int* why) {
+  Socket fd = open(a.ai_family, a.ai_socktype, a.ai_protocol);
+  if (fd != invalid) {
+#ifdef _WIN32
+    option(fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, 1);
+#else
+    option(fd, SOL_SOCKET, SO_REUSEADDR, 1);  // a restart does not wait for its last connections to time out
+#endif
+    if (bind(fd, a.ai_addr, static_cast<Length>(a.ai_addrlen)) == 0) return fd;
+  }
+  *why = error();
+  if (fd != invalid) close(fd);
+  return invalid;
 }
 
 inline bool connected(Socket fd, std::chrono::milliseconds timeout, std::string* why) {

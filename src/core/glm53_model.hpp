@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "backend/device.hpp"
+#include "backend/device_blocks.hpp"
 #include "core/glm53/dsa.cuh"
 #include "core/glm53_weights.hpp"
 
@@ -130,7 +131,7 @@ class Glm53Model {
   bool keep_ = false;  // the current forward() keeps what rewind() needs
   gpu::bf16 *cat_ = nullptr, *dx_ = nullptr, *dout_ = nullptr;  // the draft layer's input [M][8192], residual, out
   size_t scratch_bytes_ = 0;
-  std::vector<void*> owned_;
+  gpu::DeviceBlocks owned_;
   float *post_ = nullptr, *comb_ = nullptr, *hc_parts_ = nullptr;
   gpu::bf16 *col_ = nullptr, *h_ = nullptr, *h2_ = nullptr, *y_ = nullptr, *m_ = nullptr;
   gpu::bf16* proj_ = nullptr;  // the mixer's projections (KDA: q, k, v, f, gate [M][8192] each, then f_a, g_a, b; DSA: q)

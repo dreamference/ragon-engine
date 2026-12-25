@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "advisor/pair.hpp"
+#include "backend/device_blocks.hpp"
 #include "core/glm53_config.hpp"
 
 namespace ragon {
@@ -101,6 +102,7 @@ class Glm53StageModel : public StageModel {
   uint32_t row_bytes_ = 0, max_rows_ = 0;
   int max_context_ = 0, vocab_ = 0;
   bool embed_ = false, head_ = false;
+  gpu::DeviceBlocks rows_;  // holds the four below
   void* streams_ = nullptr;  // [max_rows][4][4096] BF16
   int* tokens_ = nullptr;    // [max_rows]
   float* logits_ = nullptr;  // [draft + 1][vocab]

@@ -226,6 +226,7 @@ class Link {
   size_t owner_count_ = 0;
   uint64_t releases_ = 0;
   size_t blocked_sends_ = 0;
+  uint32_t up_waiters_ = 0;  // threads in wait_up()'s wait: 1, read under mu_, means one is blocked there
   // Registration and callback lifetime are serialized separately: an owner may be blocked in send/next.
   std::mutex owners_mu_;
   std::vector<EpochOwner*> owners_;

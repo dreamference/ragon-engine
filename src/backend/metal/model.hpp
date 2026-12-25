@@ -234,12 +234,15 @@ class Model {
   // kv_bytes: slot s's KV rows [row0, row0 + rows), every attention layer's K, V (and int8 scales) in layer order.
   // snap_state: snapshot k of slot s with its logits: GDN and drafter state, sparse-head mask and window, the logits
   // row; make: allocates them first (a snapshot loaded from the drive). snap_scalars: its sparse-head counters.
+  // snap_lacks: what a snapshot misses to be saved (null: nothing). Ask it first: snap_state of one that misses
+  // something ends the process, and every other conversation with it.
   struct Bytes {
     uint8_t* p;
     size_t n;
   };
   std::vector<Bytes> kv_bytes(int s, int row0, int rows);
   size_t kv_row_bytes() const;
+  const char* snap_lacks(int s, int k) const;
   std::vector<Bytes> snap_state(int s, int k, bool make);
   size_t snap_state_bytes() const;
   std::array<int32_t, 8> snap_scalars(int s, int k) const;

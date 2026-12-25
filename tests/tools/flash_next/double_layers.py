@@ -230,7 +230,9 @@ def group_shares(scores, want):
             row, mine = row[: (t + 1) // 4], want[t][want[t] >= 0]
             if len(row):
                 share = (row - row[mine].min()) / row.max().clamp(min=1e-300)
-                assert len(mine) == min(len(row), want.shape[1]) and (share > 0).sum() <= len(mine), f"token {t}: not the file's groups"
+                left = share.clone()
+                left[mine] = 0
+                assert len(mine) == min(len(row), want.shape[1]) and left.max() <= 0, f"token {t}: not the file's groups"
                 out[t, : len(row)] = share.float()
             t += 1
     assert t == len(want)

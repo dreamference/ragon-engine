@@ -22,6 +22,9 @@ inline StageMemory windows_memory(void (*adapter)(long*, long*)) {
     // When the system has exhausted its commit limit, no further pages are available.
     const auto pages = system.CommitLimit - std::min(system.CommitLimit, system.CommitTotal);
     memory.commit_mb = static_cast<long>((uint64_t(pages) * system.PageSize) >> 20);
+    // The limit is the memory Windows sees and all page files at their size of now.
+    const auto files = system.CommitLimit - std::min(system.CommitLimit, system.PhysicalTotal);
+    memory.page_file_mb = static_cast<long>((uint64_t(files) * system.PageSize) >> 20);
   }
   return memory;
 }

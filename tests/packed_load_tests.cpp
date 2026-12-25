@@ -92,29 +92,29 @@ void check_shared_pressure(StageMemory memory, size_t planned) {
               [&] { pressure.after_pin(memory, packed_window + 1, packed_window); });
 }
 
-// The adapter's own memory has one counter per part; the packed load is judged by their sum.
+// The adapter's own memory has one reading per segment; the packed load is judged by the sum of the dedicated ones.
 void check_dedicated_usage(StageMemory memory, size_t planned) {
   constexpr long long mib = 1LL << 20;
-  auto reading = [&](long long second, bool second_valid, bool other_valid = true, bool first = true) {
-    return ragon::gpu::adapter_dedicated_usage(0, 0xABC1, true, [&](std::wstring_view path, auto visit) {
-      if (path != LR"(\GPU Adapter Memory(*)\Dedicated Usage)") return false;
+  auto reading = [&](long long second, bool second_valid, long long shared = 4096LL << 20, bool first = true) {
+    return ragon::gpu::adapter_dedicated_usage([&](auto visit) {
       if (first) {
-        visit(L"luid_0x00000000_0x0000abc1_phys_0", 256 * mib, true);
-        visit(L"luid_0x00000000_0x0000ABC1_phys_1", second, second_valid);
+        visit(false, 256 * mib, true);
+        visit(false, second, second_valid);
       }
-      visit(L"luid_0x00000000_0x0000ABC2_phys_0", 4096 * mib, other_valid);
+      visit(true, shared, true);
       return true;
     });
   };
-  // As gpu::own_memory reports it: an unreadable usage leaves a total of 0.
+  // As Glm53StageModel::dedicated_memory reports it: an unreadable usage leaves -1 for both.
   auto admit = [&](long long used) {
-    const long total = used < 0 ? 0 : 98304;
-    PackedPressure{}.admit({memory.host_mb, used < 0 ? 0 : total - long(used / mib), memory.commit_mb, true, total,
+    const long total = used < 0 ? -1 : 98304;
+    PackedPressure{}.admit({memory.host_mb, used < 0 ? -1 : total - long(used / mib), memory.commit_mb, true, total,
                             memory.process_commit_mb}, planned, 0);
   };
   require(reading(13 * mib, true) == 269 * mib, "adapter parts were not summed");
   admit(reading(13 * mib, true));
-  require(reading(13 * mib, true, false) == 269 * mib, "another adapter's counter decided");
+  require(reading(13 * mib, true, -1) == 269 * mib, "a shared segment's reading decided");
+  require(ragon::gpu::adapter_dedicated_usage([](auto) { return false; }) < 0, "a failed query was accepted");
   require(reading(1024 * mib, true) == 1280 * mib, "adapter parts were not summed");
   bool refused = false;
   try {
@@ -123,8 +123,44 @@ void check_dedicated_usage(StageMemory memory, size_t planned) {
     refused = true;
   }
   require(refused, "a full adapter was admitted");
-  require(reading(0, false) < 0 && reading(0, true, true, false) < 0, "a partial dedicated usage was accepted");
-  must_refuse("missing or invalid dedicated adapter or process commit reading", [&] { admit(reading(0, false)); });
+  require(reading(0, false) < 0, "a partial dedicated usage was accepted");
+  require(reading(0, true, 4096 * mib, false) == 0, "an adapter with shared segments alone was not read as 0 bytes");
+  const char* unread = "the GPU's dedicated memory and its use: not known, and the stage does not load without it. Read "
+                       "this computer's memory again.";
+  must_refuse(unread, [&] { admit(reading(0, false)); });
+  // The packed load takes the stage's floor: 256 MiB below 96 GiB, and no lower.
+  auto floor = memory;
+  floor.dedicated_mb = floor.dedicated_total_mb = 98048;
+  PackedPressure{}.admit(floor, size_t(1) << 30, 0);
+  const std::string front(64, 'a'), back(64, 'b');
+  auto receipt = packed_receipt(1, "pinned", floor, 0, 10000, back);
+  verify_packed_peer(receipt, 1, "pinned", 10000, front);
+  // Below it a readable box is told its reading and the setting, in the stage's own words, wherever it is judged.
+  floor.dedicated_mb = floor.dedicated_total_mb = 98047;
+  const char* too_small = "dedicated GPU memory: the adapter has 98047 MiB and the stage needs at least 98048 MiB. "
+                          "Set the dedicated GPU memory to 96 GiB.";
+  require(floor.refusal(size_t(1) << 30) == too_small, "the stage and the packed load name the floor differently");
+  must_refuse(too_small, [&] { PackedPressure{}.admit(floor, size_t(1) << 30, 0); });
+  must_refuse(too_small, [&] { PackedPressure{}.sample(floor, 0); });
+  for (int stage : {0, 1}) must_refuse(too_small, [&] { packed_receipt(stage, "pinned", floor, 0, 10000, back); });
+  receipt["dedicated_mb"] = receipt["total_mb"] = 98047;
+  must_refuse(too_small, [&] { verify_packed_peer(receipt, 1, "pinned", 10000, front); });
+  // A counter that is missing or contradicts another keeps its own message, on a small box too, before and during a load.
+  const std::string rest = ": not known, and the stage does not load without it. Read this computer's memory again.";
+  const std::pair<long StageMemory::*, std::string> fields[] = {
+      {&StageMemory::dedicated_mb, unread},
+      {&StageMemory::dedicated_total_mb, unread},
+      {&StageMemory::host_mb, "available host memory" + rest},
+      {&StageMemory::commit_mb, "available system commit" + rest},
+      {&StageMemory::process_commit_mb, "available process commit" + rest}};
+  for (const auto& [field, why] : fields) {
+    auto missing = floor;
+    missing.*field = -1;
+    must_refuse(why.c_str(), [&] { PackedPressure{}.admit(missing, size_t(1) << 30, 0); });
+    must_refuse(why.c_str(), [&] { PackedPressure{}.sample(missing, 0); });
+  }
+  ++floor.dedicated_mb;
+  must_refuse(unread, [&] { PackedPressure{}.admit(floor, size_t(1) << 30, 0); });
 }
 
 // The four rows arrays of a 4,096-token check are 512 MiB of ordinary host memory beside the pinned windows.
@@ -134,17 +170,29 @@ void check_host_rows(StageMemory memory, size_t planned) {
   memory.host_mb = kStartReserveMb + windows + held;
   PackedPressure{}.admit(memory, planned, 0, rows);
   --memory.host_mb;
-  must_refuse("insufficient host memory for four pinned upload windows and the check's rows",
+  must_refuse("host memory: 11007 MiB is available and the stage needs 11008 MiB: short by 1 MiB. Close other programs.",
               [&] { PackedPressure{}.admit(memory, planned, 0, rows); });
   PackedPressure{}.admit(memory, planned, 0);
-  ++memory.host_mb;
+  // Below the reserve too the refusal names all that is missing, so that closing that much is enough.
+  memory.host_mb = kStartReserveMb - 1;
+  must_refuse("host memory: 10239 MiB is available and the stage needs 10496 MiB: short by 257 MiB. Close other programs.",
+              [&] { PackedPressure{}.admit(memory, planned, 0); });
+  memory.host_mb = kStartReserveMb + windows + held;
   for (auto field : {&StageMemory::commit_mb, &StageMemory::process_commit_mb}) {
     auto low = memory;
     low.*field = kStartReserveMb + long((planned + rows + (1 << 20) - 1) >> 20);
     PackedPressure{}.admit(low, planned, 0, rows);
     --(low.*field);
-    must_refuse("insufficient commit for the plan and the check's rows",
-                [&] { PackedPressure{}.admit(low, planned, 0, rows); });
+    PackedPressure{}.admit(low, planned, 0);
+    const std::string why =
+        field == &StageMemory::commit_mb
+            ? "system commit: the stage plans 86195 MiB and must leave 10240 MiB, but only 96434 MiB is available: short "
+              "by 1 MiB. Enlarge that computer's page file by at least 2049 MB. The size that Windows manages does not "
+              "grow in time for this load. In Windows, open System, Advanced system settings, Performance, Settings, "
+              "Advanced, Virtual memory, Change. Turn off the automatic size and choose Custom size."
+            : "process commit: the stage plans 86195 MiB and must leave 10240 MiB, but this process can commit only 96434 "
+              "MiB: short by 1 MiB. Remove the memory limit of the Windows job that starts it.";
+    must_refuse(why.c_str(), [&] { PackedPressure{}.admit(low, planned, 0, rows); });
   }
 }
 
@@ -177,6 +225,122 @@ void check_model_plan(const PackedHalf& half) {
   other.tensors.at(layer + "mlp.gate.e_score_correction_bias").bytes -= 4;
   must_refuse(("the geometry does not fit " + layer + "mlp.gate.e_score_correction_bias").c_str(),
               [&] { const ShapeCheck shapes(other, model); });
+}
+
+// What a 128 GB Windows box set to 96 GiB reported: 98,128 MiB of dedicated memory with 18 MiB in use, 24,613 MiB of
+// host memory, and 55,251 MiB of commit left with a page file of 30,720 MiB.
+StageMemory measured_box() { return {24613, 98110, 55251, true, 98128, 55251}; }
+
+// Both halves fit the GPU part of that box: the reserve holds the desktop's share, so only what other programs were
+// measured to use comes off the free memory.
+void check_measured_gpu() {
+  const std::string front(64, 'a'), back(64, 'b');
+  for (int stage : {0, 1}) {
+    auto box = measured_box();
+    box.commit_mb = box.process_commit_mb = 128 * 1024;
+    const size_t planned = packed_stage_peak(stage);
+    const long need = long((planned + (1 << 20) - 1) >> 20) + kDedicatedReserveMb;
+    require(need == (stage ? 97433 : 97971), "the plan of a half changed");
+    verify_packed_peer(packed_receipt(stage, "pinned", box, 0, 10000, front), stage, "pinned", 10000, back);
+    // The driver's 64 MiB come on top of the reserve.
+    box.dedicated_mb = need + 64;
+    packed_receipt(stage, "pinned", box, 0, 10000, front);
+    --box.dedicated_mb;
+    // The refusal says what other programs hold and all of what is missing: freeing that much admits the half.
+    auto short_of = [&](long held, long lack) {
+      return "dedicated GPU memory: the stage plans " + std::string(stage ? "85145" : "85683") +
+             " MiB and must leave 12352 MiB free, but only " + std::to_string(98128 - held) +
+             " of 98128 MiB is free and other programs hold " + std::to_string(held) + " MiB: short by " +
+             std::to_string(lack) + " MiB, which would spill into shared memory. Close what else uses the GPU.";
+    };
+    for (long lack : {1L, 64L, 65L}) {
+      box.dedicated_mb = need + 64 - lack;
+      must_refuse(short_of((stage ? 631 : 93) + lack, lack).c_str(),
+                  [&] { packed_receipt(stage, "pinned", box, 0, 10000, front); });
+    }
+    // The smallest box that passes the floor holds either half too.
+    box.dedicated_mb = box.dedicated_total_mb = 98048;
+    packed_receipt(stage, "pinned", box, 0, 10000, front);
+    box.dedicated_mb = box.dedicated_total_mb = 98047;
+    must_refuse("dedicated GPU memory: the adapter has 98047 MiB and the stage needs at least 98048 MiB. Set the "
+                "dedicated GPU memory to 96 GiB.",
+                [&] { packed_receipt(stage, "pinned", box, 0, 10000, front); });
+  }
+}
+
+// A page file one MiB too small refuses either half and names the setting and the size to enter. That size admits.
+void check_page_file() {
+  const std::string front(64, 'a');
+  for (int stage : {0, 1}) {
+    auto box = measured_box();
+    box.page_file_mb = 30720;
+    const size_t planned = packed_stage_peak(stage);
+    const long need = long((planned + (1 << 20) - 1) >> 20) + kStartReserveMb, lack = need - box.commit_mb;
+    require(lack == (stage ? 40134 : 40672), "the shortfall of the measured box changed");
+    const std::string why =
+        "system commit: the stage plans " + std::string(stage ? "85145" : "85683") +
+        " MiB and must leave 10240 MiB, but only 55251 MiB is available: short by " + std::to_string(lack) +
+        " MiB. The page file is 30720 MB now. The size that Windows manages does not grow in time for this load. In "
+        "Windows, open System, Advanced system settings, Performance, Settings, Advanced, Virtual memory, Change. Turn "
+        "off the automatic size and choose Custom size, then enter 73728 MB as both the initial and the maximum size.";
+    must_refuse(why.c_str(), [&] { packed_receipt(stage, "pinned", box, 0, 10000, front); });
+    auto resized = [&](long page_file_mb) {
+      auto changed = box;
+      const long more = page_file_mb - box.page_file_mb;
+      changed.page_file_mb += more;
+      changed.commit_mb += more;
+      changed.process_commit_mb += more;
+      return changed;
+    };
+    // The size named leaves room for the rows of the longest prompt beside the plan.
+    PackedPressure{}.admit(resized(73728), planned, 0, size_t(512) << 20);
+    packed_receipt(stage, "pinned", resized(30720 + lack), 0, 10000, front);
+    const auto one_less = resized(30720 + lack - 1);
+    require(one_less.refusal(planned).find("short by 1 MiB. The page file is " + std::to_string(30720 + lack - 1)) !=
+                std::string::npos,
+            "a page file one MiB too small was admitted");
+    // A box with less commit left than the reserve alone is told the same.
+    auto tiny = box;
+    tiny.page_file_mb = 4096;
+    tiny.commit_mb = tiny.process_commit_mb = kStartReserveMb - 1;
+    must_refuse(tiny.refusal(planned).c_str(), [&] { packed_receipt(stage, "pinned", tiny, 0, 10000, front); });
+    // The other computer's receipt does not hold its page file, so no size is made up for it.
+    box.page_file_mb = -1;
+    const auto peer = box.refusal(planned);
+    require(peer.find("Enlarge that computer's page file by at least " + std::to_string(lack + kPageFileSpareMb) +
+                      " MB.") != std::string::npos && peer.find("enter") == std::string::npos,
+            "a peer's shortfall names a size");
+  }
+}
+
+// Prints the table in `path` with the engine's own answers in it. packed_load.py compares them with the table's, and the
+// product's planner must give the same ones: its tests hold a copy of the file. A null is a reading that is missing.
+void print_planner_cases(const char* path) {
+  std::ifstream file(path);
+  auto table = nlohmann::ordered_json::parse(file);
+  table["planned_bytes"] = {packed_stage_peak(0), packed_stage_peak(1)};
+  for (auto& row : table.at("cases")) {
+    auto reading = [&](const char* name) {
+      const auto& value = row.at(name);
+      return value.is_null() ? -1L : value.get<long>();
+    };
+    const long total = reading("dedicated_mib");
+    const long held = row.at("in_use_mib").is_null() ? total + 1 : reading("in_use_mib");
+    const StageMemory box{reading("host_mib"), total - held, reading("commit_mib"), true, total,
+                          reading("process_commit_mib"), reading("page_file_mib")};
+    const int stage = row.at("stage");
+    const size_t rows = row.at("rows_mib").get<size_t>() << 20;
+    row["refusal"] = "";
+    try {
+      if (rows)
+        PackedPressure{}.admit(box, packed_stage_peak(stage), 0, rows);
+      else
+        packed_receipt(stage, "pinned", box, 0, 10000, std::string(64, 'a'));
+    } catch (const std::runtime_error& error) {
+      row["refusal"] = error.what();
+    }
+  }
+  std::cout << table.dump(1) << "\n";
 }
 
 void check_peer_origin(StageMemory memory) {
@@ -218,6 +382,12 @@ int main(int argc, char** argv) try {
     check_shared_pressure(memory, planned);
     check_dedicated_usage(memory, planned);
     check_host_rows(memory, planned);
+    check_measured_gpu();
+    check_page_file();
+    return 0;
+  }
+  if (argc == 3 && std::string(argv[1]) == "planner") {
+    print_planner_cases(argv[2]);
     return 0;
   }
   if (argc == 2 && std::string(argv[1]) == "peer") {

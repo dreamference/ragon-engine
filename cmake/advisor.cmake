@@ -57,7 +57,7 @@ if(RAGON_BACKEND STREQUAL "hip" OR CMAKE_CUDA_COMPILER)
   if(WIN32 AND RAGON_BACKEND STREQUAL "hip")
     find_package(hip REQUIRED)
     target_sources(ragon-advisor-packed PRIVATE src/backend/hip/mem_info.cpp)
-    target_link_libraries(ragon-advisor-packed PRIVATE hip::host dxgi pdh psapi advapi32)
+    target_link_libraries(ragon-advisor-packed PRIVATE hip::host dxgi gdi32 pdh psapi advapi32)
   endif()
   add_test(NAME advisor_packed_gpu COMMAND ragon-packed-gpu-tests)
 endif()
@@ -65,6 +65,7 @@ add_executable(ragon-pair-tests tests/pair_tests.cpp)
 target_include_directories(ragon-pair-tests BEFORE PRIVATE tests/device_fixture)  # a host stand-in for the runtime's errors
 target_link_libraries(ragon-pair-tests PRIVATE ragon_pair)
 add_test(NAME advisor_pair COMMAND ragon-pair-tests)
+set_tests_properties(advisor_pair PROPERTIES TIMEOUT 600)  # 90 s with ten side by side, 190 s with forty on 16 cores
 add_executable(ragon-advisor-admission-tests tests/advisor_admission_tests.cpp)
 target_link_libraries(ragon-advisor-admission-tests PRIVATE ragon_pair)
 add_test(NAME advisor_admission COMMAND ragon-advisor-admission-tests)
@@ -115,7 +116,9 @@ if(CMAKE_SYSTEM_NAME MATCHES "^(Linux|Darwin)$")
     add_test(NAME advisor_pair_cli COMMAND ${Python3_EXECUTABLE}
              ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/advisor_pair_cli.py $<TARGET_FILE:ragon-pair-cli-tests>
              ${PAIR_KEYGEN} $<TARGET_FILE:ragon-pair-cli-windows-tests>)
-    set_tests_properties(advisor_pair_cli PROPERTIES TIMEOUT 90)
+    # The limit is about half again the slowest platform's quiet run, so that a busy machine is not cut off:
+    # a Mac Studio takes 95 s, because a chain's stages start one after another, each once the next one listens.
+    set_tests_properties(advisor_pair_cli PROPERTIES TIMEOUT 150)
   endif()
   add_executable(ragon-stage-descriptor-tests tests/stage_descriptor_tests.cpp)
   target_link_libraries(ragon-stage-descriptor-tests PRIVATE ragon_link)
@@ -125,6 +128,8 @@ if(CMAKE_SYSTEM_NAME MATCHES "^(Linux|Darwin)$")
   add_executable(ragon-link-tests tests/link_tests.cpp)
   target_link_libraries(ragon-link-tests PRIVATE ragon_link)
   add_test(NAME link COMMAND ragon-link-tests)
+  add_test(NAME link_temp_dir COMMAND ${CMAKE_COMMAND} -DPROG=$<TARGET_FILE:ragon-link-tests> -DARG=keys
+           -DWORK=${CMAKE_CURRENT_BINARY_DIR}/temp_dir_link -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/temp_dir_check.cmake)
 endif()
 if(UNIX)
   add_executable(ragon-link-probe tools/ragon_link_probe.cpp)

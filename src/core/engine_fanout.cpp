@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "backend/error.hpp"
 #include "core/engine.hpp"
 #include "core/kernels.cuh"
 #include "core/sampling.hpp"
@@ -19,7 +20,7 @@ namespace {
 constexpr int kCascadeMinKeys = 4096;
 
 void check(gpu::Error e, const char* what) {
-  if (e != gpu::kSuccess) throw std::runtime_error(std::string("fan-out: ") + what + ": " + gpu::error_string(e));
+  if (e != gpu::kSuccess) gpu::throw_error(e, std::string("fan-out: ") + what);
 }
 
 // The top K a row's token needs: 1 for greedy, its top_k when the GPU's top K covers it, 0 when the host must see every
@@ -365,7 +366,7 @@ void Engine::fork_session(int from) {
                             std::to_string(kv_book_->capacity()));
     target = kv_target(L);
     kv_release(*s_, target);
-    if (static_cast<int>(s_->history.size()) > target) truncate_history(target);
+    if (static_cast<int>(s_->history.size()) > target) truncate_history(*s_, target);
     s_->pos = std::min(s_->pos, target);
   }
   adopt_prefix(parent, L);  // the pages (a reference each, flat slots a copy), the drafter's ring, the history

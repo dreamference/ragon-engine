@@ -6,6 +6,7 @@
 #include <cstring>
 #include <stdexcept>
 
+#include "backend/error.hpp"
 #include "backend/runtime.hpp"
 #include "core/model.hpp"
 #include "core/safetensors.hpp"
@@ -32,7 +33,7 @@ size_t element_bytes(const std::string& dtype) {
 }
 
 void check(gpu::Error e, const std::string& what) {
-  if (e != gpu::kSuccess) throw std::runtime_error("glm53: " + what + ": " + gpu::error_string(e));
+  if (e != gpu::kSuccess) gpu::throw_error(e, "glm53: " + what);
 }
 
 }  // namespace
@@ -207,10 +208,8 @@ void* Glm53Weights::take(size_t bytes) {
   return planning_ ? nullptr : up_->alloc(bytes);
 }
 
-Glm53Weights::~Glm53Weights() {
-  up_.reset();  // a load that threw: its copies into the blocks end first
-  for (void* p : allocations_) gpu::device_free(p);
-}
+// Members in reverse: an unfinished load's uploader waits for its copies, then the blocks are freed.
+Glm53Weights::~Glm53Weights() = default;
 
 const TensorView& Glm53Weights::checked(const Checkpoint& ck, const std::string& name, const char* dtype,
                                        std::initializer_list<int64_t> shape) const {

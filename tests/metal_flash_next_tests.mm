@@ -134,9 +134,20 @@ void operators(Queue& q, const Stage& stage, const ref::Block& b, const std::str
   const View y = q.alloc(size_t(T) * V * 4), state = put(q, S);
   fn::encode_recurrence(q, m, put(q, down(qkv)), put(q, down(a)), put(q, down(bv)), state, y, T);
   q.sync();
-  Doubles kept = up(S), kept2 = kept;
-  const Doubles read = ref::recurrence(s, qkv, a, bv, kept), read2 = ref::recurrence(s, qkv, a, bv, kept2, Fault::kHeadOrder);
-  judge(at + "the recurrence", ref::kOperator, largest(get(y, read.size()), read, s.Dv), "key heads in turn", largest(get(y, read.size()), read2, s.Dv));
+  // What it reads is a product, state times query, and is judged as one: its terms can cancel for a whole row at once, and
+  // a share of the row's largest value then says how much they did.
+  Doubles kept = up(S), kept2 = kept, size, size2;
+  const Doubles read = ref::recurrence(s, qkv, a, bv, kept, Fault::kNone, &size), read2 = ref::recurrence(s, qkv, a, bv, kept2, Fault::kHeadOrder, &size2);
+  const auto of_terms = [&](const Doubles& want, const Doubles& terms) {
+    const Floats got = get(y, want.size());
+    double e = 0;
+    for (size_t i = 0; i < want.size(); ++i) {
+      const double v = std::fabs(double(got[i]) - want[i]);
+      e = std::max(e, v == 0 ? 0 : std::isnan(v) ? INFINITY : v / terms[i]);
+    }
+    return e;
+  };
+  judge(at + "the recurrence", ref::kProduct, of_terms(read, size), "key heads in turn", of_terms(read2, size2));
   judge(at + "the recurrent state", ref::kOperator, largest(get(state, S.size()), kept, s.Dv * s.Dk), "key heads in turn", largest(get(state, S.size()), kept2, s.Dv * s.Dk));
   const View o = put(q, down(read));
   fn::encode_gated_norm(q, m, put(q, b.out_norm), o, put(q, down(z)), T);

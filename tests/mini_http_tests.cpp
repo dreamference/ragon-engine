@@ -23,14 +23,34 @@ static void close_sock(sock_t s) { ::close(s); }
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <functional>
+#include <map>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 
 using proxygen::ResponseBuilder;
 
 namespace {
 
-std::atomic<int> g_completed{0}, g_errors{0};
+// What became of each request, by its name (its X-Probe): one that ends late is not taken for another one's end.
+struct Request {
+  int opened = 0, completed = 0, errors = 0;
+  int turns = 0;  // g_turns at its onError
+};
+std::mutex g_mu;
+std::map<std::string, Request> g_requests;
+std::atomic<int> g_turns{0};  // of 50 ms, counted by Turns
+Request request(const std::string& name) {
+  std::lock_guard<std::mutex> l(g_mu);
+  return g_requests[name];
+}
+void count(const std::string& name, int Request::*what) {
+  std::lock_guard<std::mutex> l(g_mu);
+  ++(g_requests[name].*what);
+}
 
 class Toy : public proxygen::RequestHandler {
  public:
@@ -42,6 +62,7 @@ class Toy : public proxygen::RequestHandler {
   }
   void onBody(std::unique_ptr<folly::IOBuf> b) noexcept override { body_.append(std::move(b)); }
   void onEOM() noexcept override {
+    count(probe_, &Request::opened);
     if (path_ == "/hello") {
       ResponseBuilder(downstream_).status(200, "OK").header("Content-Type", "text/plain").body("hi " + probe_).sendWithEOM();
     } else if (path_ == "/echo") {
@@ -76,12 +97,18 @@ class Toy : public proxygen::RequestHandler {
   }
   void onUpgrade(proxygen::UpgradeProtocol) noexcept override {}
   void requestComplete() noexcept override {
-    g_completed++;
+    // As on a busy machine: the client has its answer and is two requests further before this thread runs again.
+    while (probe_ == "late" && !request("hold").opened) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    count(probe_, &Request::completed);
     alive_->store(false);
     delete this;
   }
   void onError(proxygen::ProxygenError) noexcept override {
-    g_errors++;
+    {
+      std::lock_guard<std::mutex> l(g_mu);
+      g_requests[probe_].turns = g_turns;
+    }
+    count(probe_, &Request::errors);
     alive_->store(false);
     delete this;
   }
@@ -144,12 +171,53 @@ void check(bool ok, const char* what) {
   if (!ok) ++failures;
 }
 
-bool wait_for(const std::atomic<int>& v, int want, int ms) {
-  for (int i = 0; i < ms / 10; ++i) {
-    if (v.load() >= want) return true;
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+// Waits for what the server does by itself, however late a busy machine lets it. The limit only names a server that
+// never does it.
+constexpr std::chrono::seconds kNever{60};
+template <class Predicate>
+bool eventually(Predicate done) {
+  const auto until = std::chrono::steady_clock::now() + kNever;
+  while (!done()) {
+    if (std::chrono::steady_clock::now() >= until) return false;
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
   }
-  return v.load() >= want;
+  return true;
+}
+bool completes(const std::string& name) {
+  return eventually([&] { return request(name).completed == 1; }) && request(name).errors == 0;
+}
+bool fails(const std::string& name) {
+  return eventually([&] { return request(name).errors == 1; }) && request(name).completed == 0;
+}
+// Counts the turns of 50 ms of a thread of its own in g_turns, after `first`: a clock that a busy machine holds up as
+// well as the server.
+class Turns {
+ public:
+  explicit Turns(std::function<void()> first = [] {}) {
+    g_turns = 0;
+    thread_ = std::thread([this, first = std::move(first)] {
+      for (first(); !over_; ++g_turns) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    });
+  }
+  ~Turns() {
+    over_ = true;
+    thread_.join();
+  }
+
+ private:
+  std::atomic<bool> over_{false};
+  std::thread thread_;
+};
+// The client of the request goes away. The thread that closes the socket counts, and the server notes the count in
+// onError, so a delay of the test's main thread changes nothing.
+int turns_to_error(const std::string& name, sock_t s, bool* failed) {
+  {
+    const Turns clock([s] { close_sock(s); });
+    *failed = fails(name);
+  }
+  const int turns = request(name).turns;
+  std::printf("     disconnect seen after %d turns of 50 ms\n", turns);
+  return turns;
 }
 
 }  // namespace
@@ -176,12 +244,12 @@ int main() {
     r = get_until(s, "hi two", buf);
     check(r.find("HTTP/1.1 200 OK") == 0, "second request on a kept-alive connection");
     close_sock(s);
-    check(wait_for(g_completed, 2, 2000), "requestComplete after each EOM");
+    check(completes("one") && completes("two"), "requestComplete after each EOM");
   }
   {  // a stream written from another thread: chunked, in order, ended by the zero chunk
     sock_t s = dial(port);
     std::string buf;
-    put(s, "GET /stream HTTP/1.1\r\nHost: a\r\n\r\n");
+    put(s, "GET /stream HTTP/1.1\r\nHost: a\r\nX-Probe: stream\r\n\r\n");
     const std::string r = get_until(s, "0\r\n\r\n", buf);
     bool order = r.find("Transfer-Encoding: chunked") != std::string::npos;
     size_t at = 0;
@@ -192,12 +260,13 @@ int main() {
     }
     check(order && r.find("data: [DONE]") != std::string::npos, "chunked stream from the engine thread, in order");
     close_sock(s);
-    check(wait_for(g_completed, 3, 2000), "stream completes");
+    check(completes("stream"), "stream completes");
   }
-  {  // chunked request body behind Expect: 100-continue
+  {  // chunked request body behind Expect: 100-continue; its requestComplete comes while /hold is open
     sock_t s = dial(port);
     std::string buf;
-    put(s, "POST /echo HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\n\r\n");
+    put(s,
+        "POST /echo HTTP/1.1\r\nHost: a\r\nX-Probe: late\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\n\r\n");
     const std::string cont = get_until(s, "\r\n\r\n", buf);
     check(cont.find("100 Continue") != std::string::npos, "100 Continue");
     put(s, "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n");
@@ -208,49 +277,65 @@ int main() {
   {  // Content-Length body, Connection: close
     sock_t s = dial(port);
     std::string buf;
-    put(s, "POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nConnection: close\r\n\r\nabcd");
+    put(s, "POST /echo HTTP/1.1\r\nHost: a\r\nX-Probe: close\r\nContent-Length: 4\r\nConnection: close\r\n\r\nabcd");
     const std::string r = get_until(s, "\x01never", buf);  // until the server closes
     check(r.find("POST:abcd") != std::string::npos && r.find("Connection: close") != std::string::npos,
           "content-length body, connection closed after the response");
     close_sock(s);
   }
   {  // the client goes away while its response is open: onError, not requestComplete
-    const int before_err = g_errors.load(), before_done = g_completed.load();
     sock_t s = dial(port);
     std::string buf;
-    put(s, "GET /hold HTTP/1.1\r\nHost: a\r\n\r\n");
+    put(s, "GET /hold HTTP/1.1\r\nHost: a\r\nX-Probe: hold\r\n\r\n");
     get_until(s, "data: 0", buf);
-    const auto t0 = std::chrono::steady_clock::now();
-    close_sock(s);
-    const bool err = wait_for(g_errors, before_err + 1, 2000);
-    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
-    check(err && g_completed.load() == before_done, "disconnect during a stream calls onError once");
-    std::printf("     disconnect seen after %lld ms\n", static_cast<long long>(ms));
-    check(ms < 1000, "disconnect seen within 1 s");
+    bool failed = false;
+    const int turns = turns_to_error("hold", s, &failed);
+    check(failed, "disconnect during a stream calls onError once");
+    check(turns < 20, "disconnect during a stream seen within 20 turns");
   }
   {  // a disconnect while nothing is written (a long prefill)
-    const int before_err = g_errors.load();
     sock_t s = dial(port);
-    put(s, "GET /silent HTTP/1.1\r\nHost: a\r\n\r\n");
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    close_sock(s);
-    check(wait_for(g_errors, before_err + 1, 2000), "disconnect before the first event calls onError");
+    put(s, "GET /silent HTTP/1.1\r\nHost: a\r\nX-Probe: silent\r\n\r\n");
+    check(eventually([] { return request("silent").opened == 1; }), "a request that is answered later is open");
+    bool failed = false;
+    const int turns = turns_to_error("silent", s, &failed);
+    check(failed, "disconnect before the first event calls onError");
+    check(turns < 40, "disconnect before the first event seen within 40 turns");
   }
   std::this_thread::sleep_for(std::chrono::milliseconds(2500));  // the hold threads' late posts land on pooled bases
   {  // a stop with clients connected: an open response ends with onError before start() returns, an idle connection is let go
-    const int before_err = g_errors.load(), before_done = g_completed.load();
     sock_t open = dial(port), idle = dial(port);
-    put(open, "GET /silent HTTP/1.1\r\nHost: a\r\n\r\n");
-    std::this_thread::sleep_for(std::chrono::milliseconds(300));
-    const auto t0 = std::chrono::steady_clock::now();
-    server.stop();
-    t.join();
-    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
-    check(g_errors.load() == before_err + 1 && g_completed.load() == before_done, "a stop ends the open response once");
-    std::printf("     stopped after %lld ms\n", static_cast<long long>(ms));
-    check(ms < 800, "a stop does not wait for the clients");
+    std::string buf;
+    put(open, "GET /silent HTTP/1.1\r\nHost: a\r\nX-Probe: open\r\n\r\n");
+    put(idle, "GET /hello HTTP/1.1\r\nHost: a\r\nX-Probe: idle\r\n\r\n");
+    get_until(idle, "hi idle", buf);
+    check(completes("idle") && eventually([] { return request("open").opened == 1; }),
+          "one response is open and one connection idle before the stop");
+    // Neither client reads, writes or goes until the server has returned, and the server gives an idle one 30 minutes:
+    // a stop that waits for them does not end, and one that gives them a time first is seen by the turns.
+    std::atomic<bool> stopped{false};
+    std::thread watch([&] {
+      if (eventually([&] { return stopped.load(); })) return;
+      std::printf("FAIL a stop does not wait for the clients: it has not ended\n");
+      std::fflush(stdout);
+      std::_Exit(1);
+    });
+    int turns = 0;
+    {
+      const Turns clock;
+      server.stop();
+      t.join();
+      turns = g_turns;
+    }
+    const Request at_return = request("open");
+    stopped = true;
+    watch.join();
+    check(at_return.errors == 1 && at_return.completed == 0, "a stop ends the open response once, before it returns");
+    std::printf("     stopped after %d turns of 50 ms\n", turns);
+    check(turns < 20, "a stop does not wait for the clients: under 20 turns");
     close_sock(open);
     close_sock(idle);
+    check(completes("late") && completes("close"), "the chunked request and the one that closes complete once each");
   }
   std::printf("%s (%d failures)\n", failures ? "FAILED" : "ALL OK", failures);
   return failures ? 1 : 0;

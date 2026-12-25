@@ -221,7 +221,8 @@ std::vector<float> floats(const std::vector<uint8_t>& rows) {
   return f;
 }
 // The middle token's largest difference over the rms of what it should be: single tokens part where a rounding or a
-// choice of experts falls the other way.
+// choice of experts falls the other way, and those behind them in their conversation with them. So `want` holds several
+// conversations.
 double middle(const std::vector<float>& got, const std::vector<float>& want, size_t width) {
   std::vector<double> each;
   for (size_t at = 0; at < want.size(); at += width) {
@@ -356,45 +357,50 @@ void out_of_memory(Queue& q) {
 void one_session(Queue& q, const std::string& fixtures) {
   const fixture::Dir d, bare;
   tiny::write(d.path, fixtures), tiny::write(bare.path, fixtures);
-  const auto tokens = tiny::text();
-  tiny::write_rows(d.path, tokens);  // `bare` keeps a table of zeros
+  constexpr size_t kTexts = 5;
+  std::vector<std::vector<uint32_t>> texts;
+  for (size_t i = 0; i < kTexts; ++i) texts.push_back(tiny::text(45, i)), tiny::write_rows(d.path, texts.back());  // `bare` keeps a table of zeros
   const std::vector<uint32_t> chunks{17, 9, 14, 1, 1, 1, 1, 1};
   const size_t W = tiny::kS * tiny::kD;
 
   // Each stage on the reference's input. 5 % is far over the difference of the two and far under that of a lost table.
-  std::vector<std::vector<uint8_t>> in;
+  std::vector<std::vector<std::vector<uint8_t>>> inputs(kTexts);
   for (int s = 0; s < mac::kStages; ++s) {
     MetalStage gpu(d.path, s);
     tiny::CpuStage cpu(d.path, s), other(bare.path, s);
     std::vector<float> got, want, without;
-    std::vector<std::vector<uint8_t>> out;
+    const std::vector<std::vector<uint8_t>> in = inputs[0];
     bool picks = true;
-    gpu.model.open(1), cpu.model.open(1), other.model.open(1);
-    size_t at = 0;
-    for (size_t c = 0; c < chunks.size(); at += chunks[c++])
-      for (auto [m, to] : {std::pair{&gpu.model, &got}, std::pair{&cpu.model, &want}, std::pair{&other.model, &without}}) {
-        if (s == 0) m->run_tokens(1, &tokens[at], chunks[c]);
-        else m->run_rows(1, in[c].data(), chunks[c]);
-        const auto rows = rows_of(*m, chunks[c]);
-        const auto f = floats(rows);
-        to->insert(to->end(), f.begin(), f.end());
-        if (m == &cpu.model) out.push_back(rows);
-        if (s == 2 && m == &gpu.model) picks = picks && m->pick().token < tiny::kVocabulary;
-      }
+    for (size_t i = 0; i < kTexts; ++i) {
+      std::vector<std::vector<uint8_t>> out;
+      gpu.model.open(1), cpu.model.open(1), other.model.open(1);
+      size_t at = 0;
+      for (size_t c = 0; c < chunks.size(); at += chunks[c++])
+        for (auto [m, to] : {std::pair{&gpu.model, &got}, std::pair{&cpu.model, &want}, std::pair{&other.model, &without}}) {
+          if (s == 0) m->run_tokens(1, &texts[i][at], chunks[c]);
+          else m->run_rows(1, inputs[i][c].data(), chunks[c]);
+          const auto rows = rows_of(*m, chunks[c]);
+          const auto f = floats(rows);
+          to->insert(to->end(), f.begin(), f.end());
+          if (m == &cpu.model) out.push_back(rows);
+          if (s == 2 && m == &gpu.model) picks = picks && m->pick().token < tiny::kVocabulary;
+        }
+      gpu.model.close(1), cpu.model.close(1), other.model.close(1);
+      inputs[i] = std::move(out);
+    }
     const double off = middle(got, want, W), lost = middle(without, want, W);
     check(off < 0.05 && picks, "stage " + std::to_string(s) + " gives the reference's rows, the middle token within " + std::to_string(off));
     if (s == 0) check(lost > 0.2, "which a table of zeros does not: " + std::to_string(lost));
     if (s == 2) {
       // The pick is the last token's: the same after 17 tokens at once as after 16 and one.
       const size_t row = gpu.model.row_bytes();
-      gpu.model.close(1), gpu.model.open(2);
+      gpu.model.open(2);
       gpu.model.run_rows(2, in[0].data(), 17);
       const uint32_t at_once = gpu.model.pick().token;
       gpu.model.close(2), gpu.model.open(3);
       gpu.model.run_rows(3, in[0].data(), 16), gpu.model.run_rows(3, &in[0][16 * row], 1);
       check(gpu.model.pick().token == at_once, "the pick after 17 tokens, and after 16 and one: " + std::to_string(at_once));
     }
-    in = std::move(out);
   }
 
   // Stage 1 called directly, on the same rows: the session adds no arithmetic of its own.
@@ -405,6 +411,7 @@ void one_session(Queue& q, const std::string& fixtures) {
     auto state = range.state(q);
     check(!q.lease, "a session made, the queue's next buffers are not its own");
     const View h = q.alloc(512 * W * 4);
+    const auto& in = inputs[0];
     bool same = true;
     gpu.model.open(1);
     for (size_t c = 0; c < chunks.size(); ++c) {

@@ -2,7 +2,8 @@
 """tests/server/test_cache_break.py against a stand-in for ragon-serve, without a GPU or a model: every case passes when
 the log is right, and the named cases fail when the server says nothing, says something for every request, counts what a
 short prompt cannot have read, reports a count or a position that is wrong (far off, or by one step), does not know the
-conversation on the chat and completions routes, or logs prompt text."""
+conversation on the chat and completions routes, does not read the share scope's or the thread's header, takes the header
+before the body's key, or logs prompt text."""
 import json
 import os
 import re
@@ -46,12 +47,12 @@ class StandIn:
                 turns.append((role, text))
         return "".join(f"<|im_start|>{r}\n{t}<|im_end|>\n" for r, t in turns) + "<|im_start|>assistant\n"
 
-    def post(self, path, body):
+    def post(self, path, body, headers=None):
         prompt = re.findall(r"<\|im_end\|>|\w+|\W", self.render(path, body))
         saved = [len(p) // ALIGN * ALIGN for p in self.sessions]
         reused, slot = max(((n, i) for i, (n, p) in enumerate(zip(saved, self.sessions)) if n < len(prompt) and p[:n] == prompt[:n]),
                            default=(0, None))
-        self.note(path, body, prompt, reused)
+        self.note(path, body, headers or {}, prompt, reused)
         if slot is not None and reused:
             self.sessions.pop(slot)
         self.sessions = [*self.sessions, prompt][-2:]
@@ -61,14 +62,21 @@ class StandIn:
         choice = {"message": {"content": "ok"}} if path == "/v1/chat/completions" else {"text": "ok"}
         return {"choices": [choice], "usage": {"prompt_tokens": len(prompt), "prompt_tokens_details": {"cached_tokens": reused}}}
 
-    def note(self, path, body, prompt, reused):
+    def note(self, path, body, headers, prompt, reused):
         flat = body.get("client_metadata")
         if not flat or self.fault == "silent" or (self.fault == "responses only" and path != "/v1/responses"):
             return
         meta = json.loads(flat["x-codex-turn-metadata"])
-        thread, window = meta["thread_id"], meta["window_id"]
-        before, before_window = self.seen.get(thread, (None, None))
-        self.seen[thread] = (prompt, window)
+        header = None if self.fault == "no thread header" else headers.get("thread-id")
+        names = [meta.get("thread_id"), body.get("prompt_cache_key"), header]
+        if self.fault == "header before key":
+            names[1:] = names[:0:-1]
+        thread, window = next(filter(None, names), None), meta.get("window_id")
+        if thread is None:
+            return
+        key = (None if self.fault == "no share scope" else headers.get("X-Ragon-Share-Scope"), thread)
+        before, before_window = self.seen.get(key, (None, None))
+        self.seen[key] = (prompt, window)
         if before is None:
             return
         saved = len(before) // ALIGN * ALIGN
@@ -115,12 +123,17 @@ def main():
                                           "test_an_evicted_conversation_is_named_on_the_chat_route",
                                           "test_a_compaction_is_information_only_when_it_costs_something",
                                           "test_a_short_prompt_is_silent_on_the_completions_route")
-    assert set(CASES) == {notice, evicted, compaction, short}, CASES
-    for fault, expected in ((None, set()), ("silent", set(CASES)), ("every request", set(CASES)), ("text", set(CASES)),
-                            ("overcount", {notice, compaction, short}), ("responses only", {evicted, short}),
+    scope, thread, key = headers = ("test_a_share_scope_has_its_own_conversations",
+                                    "test_a_thread_named_only_by_its_header_is_a_conversation",
+                                    "test_the_bodys_key_goes_before_the_threads_header")
+    assert set(CASES) == {notice, evicted, compaction, short, *headers}, CASES
+    for fault, expected in ((None, set()), ("silent", set(CASES)), ("every request", {notice, evicted, compaction, short}),
+                            ("text", set(CASES)), ("overcount", {notice, compaction, short}),
+                            ("responses only", {evicted, short, *headers}),
                             ("count under the thresholds", set(CASES)), ("count one state short", set(CASES)),
-                            ("position past the prompt", {notice, compaction, short}),
-                            ("position one off", {notice, compaction, short})):
+                            ("position past the prompt", set(CASES) - {evicted}),
+                            ("position one off", set(CASES) - {evicted}),
+                            ("no share scope", {scope}), ("no thread header", {thread}), ("header before key", {key})):
         got = failing(fault)
         assert got == expected, f"{fault}: {sorted(got)} fail, not {sorted(expected)}"
     print("server log selftest: ok")

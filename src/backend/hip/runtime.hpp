@@ -55,16 +55,16 @@ Error mem_info(size_t* free_b, size_t* total_b);
 Error shared_usage(size_t* bytes);
 // The device's own memory, which is not the host's: on an integrated GPU with a carve-out its dedicated segment, which
 // the device's allocations take first (total = DXGI's dedicated video memory, free = total less what every process
-// holds there, 65,360 MB on a 64 GiB carve-out); total 0 when it cannot be read. hipMemGetInfo and the budget above
-// count shared memory too and are per process, so neither is it. every_part: total 0 too when one part of what the
-// processes hold is unreadable, instead of the free memory that the readable parts leave.
-Error own_memory(size_t* free_b, size_t* total_b, bool every_part = false);
+// holds there, 65,360 MB on a 64 GiB carve-out). An error when one of the two readings fails; total is then the size if
+// that was read, else 0, and free 0. hipMemGetInfo and the budget above count shared memory too and are per process, so
+// neither is it.
+Error own_memory(size_t* free_b, size_t* total_b);
 #else
 inline Error mem_info(size_t* free_b, size_t* total_b) { return hipMemGetInfo(free_b, total_b); }
 // The device's own memory: the amdgpu driver's VRAM of the device's PCI function, on an integrated GPU the carve-out
 // the firmware reserves (64 GiB on a 128 GB Strix Halo, which MemTotal leaves out), total less what every process
-// holds there (backend/hip/mem_info.cpp), one counter, so every_part changes nothing; total 0 when it cannot be read.
-Error own_memory(size_t* free_b, size_t* total_b, bool every_part = false);
+// holds there (backend/hip/mem_info.cpp), and errors as on Windows.
+Error own_memory(size_t* free_b, size_t* total_b);
 #endif
 // What the runtime takes of the host's memory beside `device` bytes of allocations: not measured here, so not planned.
 inline size_t runtime_bytes(size_t /*device*/) { return 0; }
