@@ -62,6 +62,7 @@
 /cmake/mac_chain.cmake                        @dreamference/engine
 /tests/mac_stage_tiny.hpp                     @dreamference/engine
 /tools/ragon_mac_stage.cpp                    @dreamference/engine
+/src/tokenizer/chat_prompt.hpp                @dreamference/engine
 /tests/mac_stage_command_tests.cpp            @dreamference/engine
 /tests/mac_stage_fixture.hpp                  @dreamference/engine
 /tests/mac_stage_pins.hpp                     @dreamference/engine

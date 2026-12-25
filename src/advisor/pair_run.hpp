@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <istream>
 #include <filesystem>
 #include <map>
@@ -61,6 +62,16 @@ std::vector<std::string> split(const std::string& s, char sep);
 void host_port(const std::string& s, std::string* host, uint16_t* port);
 std::vector<PairJob> token_jobs(const std::string& prompts, uint32_t max_new);
 
+// A conversation's token ids at a reasoning effort, by the model's chat template and tokenizer. They are the frontend's,
+// a layer above this one, so the programs hand them in (tokenizer/chat_prompt.hpp).
+using PromptIds = std::function<std::vector<uint32_t>(
+    const nlohmann::ordered_json& messages, const nlohmann::ordered_json& tools, const std::string& effort)>;
+
+// The prompts of a --prompts file, {"id", "messages"[, "tools"][, "render"]} a line, each at every one of `efforts`; with
+// `only` those ids alone. max_new 0 is the reference's max_tokens: 2,048 at low, 4,096 at any other.
+std::vector<PairJob> prompt_jobs(const std::string& path, const std::vector<std::string>& efforts,
+                                 const std::vector<std::string>& only, uint32_t max_new, const PromptIds& ids);
+
 // The stop set: generation_config.json's eos_token_id (GLM-5.3-Flash: 154820, 154827, 154829), else config.json's.
 std::vector<uint32_t> stop_set(const std::string& dir);
 
@@ -81,6 +92,9 @@ std::string file_sha256(const std::filesystem::path& path);
 
 // "id effort" of every job whose render differs from the reference's hash (jobs without a hash are not judged).
 std::vector<std::string> render_mismatches(const std::vector<PairJob>& jobs);
+
+// Throws RunMismatch if there is one: the count, the first and `advice`.
+void check_renders(const std::vector<PairJob>& jobs, const std::string& advice = "");
 
 // The checkpoint as the run identity names it: {"revision": the first line of DIR.revision or "", "digest": FNV-1a
 // 64 over config.json, generation_config.json, model.safetensors.index.json and every *.safetensors file's name and
@@ -137,6 +151,16 @@ struct Answered {
   uint32_t max_new = 0;
 };
 using AnsweredMap = std::map<std::pair<std::string, std::string>, Answered>;
+
+// A run's --out with the answers it already has.
+struct ResumedAnswers {
+  std::shared_ptr<std::FILE> file;
+  AnsweredMap done;
+};
+
+// open_answers for `run`, before the model loads. Throws RunMismatch when the file holds an answer of another run, or one
+// of these jobs with another prompt or limit.
+ResumedAnswers resume_answers(const std::string& path, const nlohmann::ordered_json& run, const std::vector<PairJob>& jobs);
 
 // The answers of an earlier --out. Throws RunMismatch at the first line whose "run" differs from `run` (or has none:
 // a file from before the run record), naming the differing key.

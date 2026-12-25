@@ -106,6 +106,26 @@ std::vector<PairJob> token_jobs(const std::string& prompts, uint32_t max_new) {
   return jobs;
 }
 
+std::vector<PairJob> prompt_jobs(const std::string& path, const std::vector<std::string>& efforts,
+                                 const std::vector<std::string>& only, uint32_t max_new, const PromptIds& ids) {
+  std::vector<PairJob> jobs;
+  std::ifstream in(path);
+  if (!in) throw std::runtime_error("cannot read " + path);
+  for (std::string line; std::getline(in, line);) {
+    if (line.empty()) continue;
+    const auto p = nlohmann::ordered_json::parse(line);
+    const std::string id = p.at("id").get<std::string>();
+    if (!only.empty() && std::find(only.begin(), only.end(), id) == only.end()) continue;
+    for (const std::string& eff : efforts) {
+      PairJob j{id, eff, ids(p.at("messages"), p.value("tools", nlohmann::ordered_json()), eff),
+                max_new ? max_new : (eff == "low" ? 2048u : 4096u), "", std::nullopt};
+      if (p.contains("render") && p["render"].contains(eff)) j.want_sha256 = p["render"][eff].value("ids_sha256", "");
+      jobs.push_back(std::move(j));
+    }
+  }
+  return jobs;
+}
+
 std::vector<uint32_t> stop_set(const std::string& dir) {
   for (const char* f : {"/generation_config.json", "/config.json"}) {
     std::ifstream in(dir + f);
@@ -216,6 +236,12 @@ std::vector<std::string> render_mismatches(const std::vector<PairJob>& jobs) {
   return bad;
 }
 
+void check_renders(const std::vector<PairJob>& jobs, const std::string& advice) {
+  const auto bad = render_mismatches(jobs);
+  if (!bad.empty())
+    throw RunMismatch(std::to_string(bad.size()) + " renders differ from the reference's ids_sha256, first " + bad[0] + advice);
+}
+
 StageCheckpoint stage_checkpoint(const std::string& dir, int stage, const fs::path& manifest) {
   const fs::path d = fs::path(dir).lexically_normal();
   const fs::path base = d.has_filename() ? d : d.parent_path();
@@ -300,6 +326,18 @@ AnswerFile open_answers(const std::string& path) {
   ok = ok && !std::ferror(f) && std::fseek(f, 0, SEEK_END) == 0;
   if (!ok) throw std::runtime_error("cannot read " + path + ": " + std::strerror(errno));
   return a;
+}
+
+ResumedAnswers resume_answers(const std::string& path, const nlohmann::ordered_json& run, const std::vector<PairJob>& jobs) {
+  const AnswerFile out = open_answers(path);
+  try {
+    std::istringstream previous(out.text);
+    ResumedAnswers r{out.file, read_answered(previous, run)};
+    for (const PairJob& j : jobs) already_answered(r.done, j);
+    return r;
+  } catch (const RunMismatch& e) {
+    throw RunMismatch(path + " holds another run's answers: " + e.what() + "; move it away or write to another --out");
+  }
 }
 
 std::string link_manifest(const PairSettings& s) {
