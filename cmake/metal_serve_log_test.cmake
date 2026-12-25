@@ -1,5 +1,6 @@
 # host only: the Metal server's own source (src/serve/metal_serve.mm) over a stand-in model (tests/metal_standin), and
-# tests/server/test_cache_break.py and the drive tier's stop and restart (tests/metal_reopen_test.py) on it. The CUDA build includes it, for the libraries; a Mac runs the same test on the
+# tests/server/test_cache_break.py, the drive tier's stop and restart (tests/metal_reopen_test.py) and the request spans
+# (tests/metal_request_span_test.py) on it. The CUDA build includes it, for the libraries; a Mac runs the same test on the
 # real server. The two Objective-C words in the file are changed: @autoreleasepool is taken out, #import is #include, since
 # GCC warns about it.
 set(metal_serve ${CMAKE_CURRENT_BINARY_DIR}/metal_serve_log_test/metal_serve.cpp)
@@ -16,4 +17,6 @@ target_link_libraries(ragon-metal-serve-standin PRIVATE ragon_tokenizer Threads:
 add_test(NAME metal_serve_log COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/metal_serve_log_test.py
          $<TARGET_FILE:ragon-metal-serve-standin>)
 add_test(NAME metal_reopen COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/metal_reopen_test.py
+         $<TARGET_FILE:ragon-metal-serve-standin>)
+add_test(NAME metal_request_span COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/metal_request_span_test.py
          $<TARGET_FILE:ragon-metal-serve-standin>)
