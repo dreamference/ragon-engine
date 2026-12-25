@@ -60,7 +60,7 @@ class Model {
 
   static SlotShape plan_shape(const std::string&, const std::string&, int) {
     SlotShape s;
-    s.vocab = kVocab;
+    s.full_layers = 1, s.kv_heads = 1, s.head_dim = 256, s.vocab = kVocab;  // 1024 bytes of KV a token
     return s;
   }
   SlotShape slot_shape() const { return plan_shape("", "", 0); }
@@ -78,7 +78,7 @@ class Model {
   int slots() const { return int(slots_.size()); }
   int snaps() const { return nsnap_; }
   int vocab() const { return kVocab; }
-  size_t slot_bytes() const { return metal::slot_bytes(slot_shape(), 0); }
+  size_t slot_bytes() const { return metal::slot_bytes(slot_shape(), int(max_ctx_)); }
   size_t snap_bytes() const { return metal::snap_bytes(slot_shape()); }
 
   void use_slot(int s) { cur_ = size_t(s); }

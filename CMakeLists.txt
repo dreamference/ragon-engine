@@ -338,6 +338,11 @@ add_executable(ragon-mac-stage-tests tests/mac_stage_tests.cpp src/advisor/mac_s
 target_include_directories(ragon-mac-stage-tests PRIVATE src)
 target_link_libraries(ragon-mac-stage-tests PRIVATE nlohmann_json::nlohmann_json)
 add_test(NAME mac_stage COMMAND ragon-mac-stage-tests)
+# host only: the Metal server's memory plan (slot bytes, macOS's available memory, the start and request refusals)
+add_executable(ragon-metal-plan-tests tests/metal_plan_tests.cpp src/serve/host_memory.cpp)
+target_compile_features(ragon-metal-plan-tests PRIVATE cxx_std_20)
+target_include_directories(ragon-metal-plan-tests PRIVATE src)
+add_test(NAME metal_plan COMMAND ragon-metal-plan-tests)
 # RAGON_SANITIZE: the stack-use-after-return check takes over 60 s on the 40 MB of headers this test parses, 19 s without.
 set_tests_properties(mac_stage PROPERTIES ENVIRONMENT ASAN_OPTIONS=detect_stack_use_after_return=0)
 # host only: the CPU reference of the chain's DeltaNet block and its lookups against the published model code's values;

@@ -129,12 +129,13 @@ host metal_request_span
 host metal_serve_log
 host metal_share_scope
 host metal_admit_reserve
+host metal_start_plan
 host metal_compare metal
 gpu metal_flash_next metal
 gpu metal_flash_next_layers metal
 host metal_gpu_support metal
 gpu metal_kernels metal
-host metal_plan metal
+host metal_plan
 host metal_projection metal
 gpu metal_stage metal
 host mini_http
