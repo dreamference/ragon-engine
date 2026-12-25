@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "advisor/pair.hpp"
+#include "backend/error.hpp"
 #include "backend/runtime.hpp"
 #include "core/glm53_model.hpp"
 
@@ -30,7 +31,7 @@ class Glm53Picks {
     const std::vector<Glm53Top2> top = model_.top2(logits, int(n));
     if (const gpu::Error e = gpu::memcpy_sync(host_.data(), logits, size_t(n) * vocab_ * sizeof(float), gpu::kD2H);
         e != gpu::kSuccess)
-      throw std::runtime_error(std::string("glm53 picks: logits: ") + gpu::error_string(e));
+      gpu::throw_error(e, "glm53 picks: logits");
     // The default policy: where no thread can be started, finish() does the work itself.
     hashes_ = std::async([rows = host_.data(), n, vocab = size_t(vocab_)] {
       std::vector<uint64_t> h(n);

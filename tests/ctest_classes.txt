@@ -37,6 +37,7 @@ gpu glm53_admission
 host glm53_audit_dsa
 host glm53_chat_template
 host glm53_config
+host glm53_draft_ckpt
 gpu glm53_dsa
 host glm53_fixtures
 host glm53_judge
@@ -72,6 +73,7 @@ host glm53_ref_draft
 host glm53_ref_f5
 host glm53_ref_layers
 host glm53_ref_real
+gpu glm53_request_memory
 host glm53_tiny_ckpt
 model glm53_tokenizer
 gpu glm53_w8
