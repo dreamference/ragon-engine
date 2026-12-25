@@ -810,7 +810,10 @@ void test_listen_in_use() {
   {
     uint16_t port = 0;
     close(held(a, &port));
+    const int thief = holder(a.c_str(), &port);  // another program is given the port meanwhile
+    expect(thief >= 0, "listen: another program takes the port");
     starts("two-addresses", port, "the same address twice with a port of its own");
+    close(thief);
   }
   const char* nobody = "192.0.2.1";  // an address set aside for documentation: no machine has it
   g_first = nobody;

@@ -1608,7 +1608,8 @@ void test_listen_in_use() {
     }
   };
   // Another program's hold on one address, or on every address of its family; as exclusive as a stage's own.
-  const auto hold = [](const sockaddr_storage& of, bool every, uint16_t port) {
+  // `restarts`: it takes the port also where only connections that ended still linger on it, as a stage does.
+  const auto hold = [](const sockaddr_storage& of, bool every, uint16_t port, bool restarts = false) {
     sockaddr_storage at = of;
     auto& v4 = reinterpret_cast<sockaddr_in&>(at);
     auto& v6 = reinterpret_cast<sockaddr_in6&>(at);
@@ -1619,6 +1620,9 @@ void test_listen_in_use() {
     auto fd = net::open(at.ss_family, SOCK_STREAM, 0);
 #ifdef _WIN32
     net::option(fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, 1);
+    (void)restarts;
+#else
+    if (restarts) net::option(fd, SOL_SOCKET, SO_REUSEADDR, 1);
 #endif
     if (six) net::option(fd, IPPROTO_IPV6, IPV6_V6ONLY, 1);
     if (bind(fd, reinterpret_cast<sockaddr*>(&at), six ? sizeof(v6) : sizeof(v4)) == 0) return fd;
@@ -1669,7 +1673,10 @@ void test_listen_in_use() {
              "listen in use: the stage closes a caller first");
       net::close(fd);
       s1.reset();
+      const auto thief = hold(addresses[0].second, false, port, true);  // another program is given the port meanwhile
+      expect(thief != net::invalid && listen(thief, 1) == 0, "listen in use: another program takes the port");
       s1 = stage(port, &why);
+      net::close(thief);
       expect(s1 != nullptr, "listen in use: a restart takes its port at once: " + why);
     }
   }
@@ -1702,7 +1709,10 @@ void test_listen_in_use() {
              what + ": " + why);
       expect(!every || why.find("in use") != std::string::npos, what + ": the refusal says that the port is in use");
       if (fd != net::invalid) net::close(fd);
+      const auto thief = hold(at, false, port, true);
+      expect(thief != net::invalid && listen(thief, 1) == 0, what + ": another program takes the port");
       auto s1 = stage(port, &why);
+      net::close(thief);
       auto peer = config(0, false, k0, k1, port);
       peer.host = "localhost";
       Link s0(peer);
