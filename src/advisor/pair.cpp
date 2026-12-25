@@ -85,7 +85,10 @@ std::vector<Pick> head_answer(StageModel& stage, uint32_t session, DraftState& s
   drafts->clear();
   std::vector<Pick> picks;
   if (final) picks = stage.picks(drafted ? rows : 1);
-  if (st.k == 0) return picks;
+  if (st.k == 0) {
+    if (final) stage.digests(&picks);
+    return picks;
+  }
   std::vector<uint32_t> next;
   uint32_t read = rows;
   if (drafted) {
@@ -108,6 +111,7 @@ std::vector<Pick> head_answer(StageModel& stage, uint32_t session, DraftState& s
   const uint64_t room = limit > committed ? limit - committed - 1 : 0;
   drafts->resize(final ? uint32_t(std::min<uint64_t>(st.k, room)) : 0);
   stage.draft(session, read, next.data(), uint32_t(drafts->size()), drafts->data());
+  if (final) stage.digests(&picks);
   st.drafts = *drafts;
   return picks;
 }

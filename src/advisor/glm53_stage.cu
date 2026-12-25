@@ -4,6 +4,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "advisor/glm53_picks.hpp"
 #include "backend/error.hpp"
 #include "backend/runtime.hpp"
 #include "core/glm53_config.hpp"
@@ -60,7 +61,7 @@ Glm53StageModel::Glm53StageModel(const std::string& dir, int first, int last, in
   tokens_ = device<int>(rows_, max_rows_, "tokens");
   if (head_) logits_ = device<float>(rows_, size_t(draft + 1) * vocab_, "logits");
   if (head_ && draft > 0) hidden_ = device<uint8_t>(rows_, size_t(max_rows_) * cfg.hidden * 2, "hidden");
-  host_logits_.resize(head_ ? size_t(draft + 1) * vocab_ : 0);
+  if (head_) picks_ = std::make_unique<Glm53Picks>(*m_, uint32_t(draft + 1), uint32_t(vocab_));
 }
 
 void Glm53StageModel::check_split(int layers, const std::vector<int>& cuts, int stage, int first, int last) {
@@ -80,7 +81,7 @@ size_t Glm53StageModel::plan_bytes(const std::string& dir, int first, int last, 
   const size_t rows = size_t(max_chunk) * cfg.hc_mult * cfg.hidden * 2 + size_t(max_chunk) * sizeof(int);
   return lp.held + lp.transient + Glm53Model::scratch_plan(cfg, st, max_chunk, max_context) +
          size_t(sessions) * Glm53Model::session_plan(cfg, st, max_context, draft > 0 ? draft + 1 : 0) + rows +
-         // The head's logits twice: logits_ on the device and host_logits_ (unified memory counts against the same pool).
+         // The head's logits twice: logits_ on the device and picks_'s copy (unified memory counts against the same pool).
          (st.head ? 2 * size_t(draft + 1) * cfg.vocab * 4 : 0) +
          (st.draft ? size_t(max_chunk) * cfg.hidden * 2 : 0);
 }
@@ -175,12 +176,10 @@ std::vector<Pick> Glm53StageModel::picks(uint32_t n) {
   if (n > uint32_t(draft_ + 1)) throw std::logic_error("glm53 stage: picks of more rows than a drafted batch");
   const auto* first = static_cast<const gpu::bf16*>(streams_) + size_t(last_n_ - n) * (row_bytes_ / 2);
   m_->head(first, int(n), logits_, nullptr);
-  const size_t V = size_t(vocab_);
-  check(gpu::memcpy_sync(host_logits_.data(), logits_, n * V * 4, gpu::kD2H), "logits");
-  std::vector<Pick> p;
-  for (uint32_t r = 0; r < n; ++r) p.push_back(pick_of(host_logits_.data() + r * V, V));
-  return p;
+  return picks_->start(logits_, n);
 }
+
+void Glm53StageModel::digests(std::vector<Pick>* picks) { picks_->finish(picks); }
 
 void Glm53StageModel::rewind(uint32_t id, uint64_t pos) {
   Glm53Session& s = session(id);
@@ -196,20 +195,15 @@ void Glm53StageModel::draft(uint32_t id, uint32_t rows, const uint32_t* next, ui
   const int start = s.pos - int(last_n_);
   auto* hid = static_cast<gpu::bf16*>(hidden_);
   m_->final_hidden(static_cast<const gpu::bf16*>(streams_), int(rows), hid, nullptr);
-  const size_t V = size_t(vocab_);
-  auto argmax = [&]() {
-    check(gpu::memcpy_sync(host_logits_.data(), logits_, V * 4, gpu::kD2H), "draft logits");
-    return pick_of(host_logits_.data(), V).token;
-  };
   m_->draft(hid, next, int(rows), start, s, logits_, nullptr);
   if (k == 0) return;
   m_->draft_mark(s, nullptr);  // the steps below are drafts: the next draft() starts again here
-  out[0] = argmax();
+  out[0] = m_->draft_token(logits_);
   for (uint32_t i = 1; i < k; ++i) {
     const int n = i == 1 ? int(rows) : 1;  // the last output row is the next step's hidden
     m_->draft(m_->draft_out() + size_t(n - 1) * w_->config().hidden, &out[i - 1], 1, s.draft_pos, s, logits_,
               nullptr);
-    out[i] = argmax();
+    out[i] = m_->draft_token(logits_);
   }
   check(gpu::last_error(), "draft");
 }
