@@ -46,7 +46,7 @@ inline std::string refuse_load(long avail_mb, size_t planned, long reserve_mb = 
   } else {
     o << "the stage plans " << need_mb << " MiB and must leave " << reserve_mb << " MiB available, but only "
       << avail_mb << " MiB is available: short by " << (need_mb + reserve_mb - avail_mb)
-      << " MiB. Stop the model server or what else holds the memory.";
+      << " MiB. Stop the model server or what else holds the memory, or move the cut.";
   }
   return o.str();
 }
@@ -131,7 +131,7 @@ struct StageMemory {
     if (const int64_t lack = short_by(process_commit_mb, bytes, kStartReserveMb); lack > 0) {
       o << "process commit: the stage plans " << whole_mb(bytes) << " MiB and must leave " << kStartReserveMb
         << " MiB, but this process can commit only " << process_commit_mb << " MiB: short by " << lack
-        << " MiB. Remove the memory limit of the Windows job that starts it.";
+        << " MiB. " << kJobLimitAdvice;
       return o.str();
     }
     return {};
@@ -140,7 +140,25 @@ struct StageMemory {
     return dedicated ? std::min({host_mb, dedicated_mb, commit_mb, process_commit_mb}) : host_mb;
   }
 
+  // Why a load that is under way must stop: a reading is missing, or a reserve is crossed. Empty while it may go on.
+  std::string running_refusal() const {
+    if (std::string why = box_refusal(); !why.empty()) return why;
+    const auto left = [](const char* what, long has, long reserve) {
+      return std::string(what) + ": " + std::to_string(has) + " MiB is left during the load and " +
+             std::to_string(reserve) + " MiB must stay free. ";
+    };
+    if (dedicated_mb < kDedicatedReserveMb)
+      return left("dedicated GPU memory", dedicated_mb, kDedicatedReserveMb) + "Close what else uses the GPU.";
+    if (host_mb < kStartReserveMb) return left("host memory", host_mb, kStartReserveMb) + "Close other programs.";
+    if (commit_mb < kStartReserveMb)
+      return left("system commit", commit_mb, kStartReserveMb) + page_file_advice(kStartReserveMb - commit_mb);
+    if (process_commit_mb < kStartReserveMb)
+      return left("process commit", process_commit_mb, kStartReserveMb) + kJobLimitAdvice;
+    return {};
+  }
+
  private:
+  static constexpr const char* kJobLimitAdvice = "Remove the memory limit of the Windows job that starts it.";
   static std::string not_known(const std::string& what) {
     return what + ": not known, and the stage does not load without it. Read this computer's memory again.";
   }

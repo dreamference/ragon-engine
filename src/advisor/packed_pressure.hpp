@@ -16,7 +16,7 @@ struct PackedPressure {
   // Only a freshly pinned host window may increase the baseline. Device allocations use sample().
   void after_pin(StageMemory m, size_t shared, size_t window) {
     if (shared > baseline_shared && shared - baseline_shared > window)
-      throw std::runtime_error("shared usage rose beyond the pinned upload window");
+      throw std::runtime_error("shared usage rose beyond the pinned upload window. Close what else uses the GPU.");
     baseline_shared = shared;
     sample(m, shared);
   }
@@ -26,10 +26,10 @@ struct PackedPressure {
     min_host_mb = std::min(min_host_mb, m.host_mb);
     min_commit_mb = std::min(min_commit_mb, m.commit_mb);
     min_process_mb = std::min(min_process_mb, m.process_commit_mb);
-    if (shared > baseline_shared) throw std::runtime_error("packed load spilled into shared memory");
-    if (m.dedicated_mb < kDedicatedReserveMb || m.host_mb < kStartReserveMb || m.commit_mb < kStartReserveMb ||
-        m.process_commit_mb < kStartReserveMb)
-      throw std::runtime_error("packed load crossed a memory reserve");
+    // This process's shared use grows when the dedicated segment is full.
+    if (shared > baseline_shared)
+      throw std::runtime_error("packed load spilled into shared memory. Close what else uses the GPU.");
+    if (const auto why = m.running_refusal(); !why.empty()) throw std::runtime_error(why);
   }
   // `host` is what the caller will hold in ordinary host memory beside the plan. It is no part of the adapter's share.
   void admit(StageMemory m, size_t planned, size_t shared, size_t host = 0) {
