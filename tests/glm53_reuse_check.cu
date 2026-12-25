@@ -172,7 +172,7 @@ class FaultStage final : public Glm53StageModel {
 // Drafts and reuse on one stage holding every layer and the draft layer, against the same stage without a store.
 void drafted(const std::string& dir, int last, ragon::Glm53WeightFormat format, int chunk) {
   const int K = chunk == 2 ? 1 : 3;
-  FaultStage st(dir, 0, last, chunk, kContext, format, -1, {}, K, true);
+  FaultStage st(dir, 0, last, chunk, kContext, format, -1, {}, K, true, 2);
   std::printf("drafts, chunk %d, K %d: state %.1f MB, %zu bytes a position\n", chunk, K, st.reuse_state_bytes() / 1e6,
               st.reuse_kv_bytes());
   PrefixReuse reuse(st, size_t(512) << 20, kStride);

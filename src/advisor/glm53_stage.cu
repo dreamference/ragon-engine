@@ -36,7 +36,7 @@ T* device(gpu::DeviceBlocks& own, size_t count, const char* what) {
 
 Glm53StageModel::Glm53StageModel(const std::string& dir, int first, int last, int max_chunk, int max_context,
                                  Glm53WeightFormat format, int index, const std::vector<std::string>& local_shards,
-                                 int draft, bool reuse)
+                                 int draft, bool reuse, int sessions)
     : max_context_(max_context), draft_(draft) {
   const Glm53Config cfg = Glm53Config::from_file(dir + "/config.json");
   if (first < 0 || last < first || last >= cfg.layers) {
@@ -48,6 +48,7 @@ Glm53StageModel::Glm53StageModel(const std::string& dir, int first, int last, in
     throw std::invalid_argument("max_chunk " + std::to_string(max_chunk) + ": 1 to 2,048 rows");
   }
   if (draft < 0 || draft + 1 > max_chunk) throw std::invalid_argument("draft: 0 to max_chunk - 1 tokens");
+  if (sessions < 1) throw std::invalid_argument("sessions: at least 1");
   embed_ = first == 0;
   head_ = last == cfg.layers - 1;
   const ragon::Glm53Stage st{index < 0 ? int(!embed_) : index, first, last + 1, embed_, head_, head_ && draft > 0};
@@ -61,6 +62,18 @@ Glm53StageModel::Glm53StageModel(const std::string& dir, int first, int last, in
   if (head_) logits_ = device<float>(rows_, size_t(draft + 1) * vocab_, "logits");
   if (head_ && draft > 0) hidden_ = device<uint8_t>(rows_, size_t(max_rows_) * cfg.hidden * 2, "hidden");
   host_logits_.resize(head_ ? size_t(draft + 1) * vocab_ : 0);
+  // The conversations last: after them nothing here throws, and what a failed one leaves is closed.
+  idle_.reserve(size_t(sessions));
+  try {
+    while (idle_.size() < size_t(sessions)) {
+      auto s = std::make_unique<Glm53Session>();
+      *s = m_->open_session();
+      idle_.push_back(std::move(s));
+    }
+  } catch (...) {
+    for (auto& s : idle_) m_->close_session(*s);
+    throw;
+  }
 }
 
 void Glm53StageModel::check_split(int layers, const std::vector<int>& cuts, int stage, int first, int last) {
@@ -78,7 +91,7 @@ size_t Glm53StageModel::plan_bytes(const std::string& dir, int first, int last, 
   const ragon::Glm53Stage st{index < 0 ? int(first != 0) : index, first, last + 1, first == 0, head, head && draft > 0};
   const Glm53LoadPlan lp = Glm53Weights::plan(dir, cfg, st, format, local_shards);
   const size_t rows = size_t(max_chunk) * cfg.hc_mult * cfg.hidden * 2 + size_t(max_chunk) * sizeof(int);
-  return lp.held + lp.transient + Glm53Model::scratch_plan(cfg, st, max_chunk, max_context) +
+  return lp.held + lp.transient + Glm53Model::scratch_plan(cfg, st, max_chunk, max_context, draft > 0 ? draft + 1 : 0) +
          size_t(sessions) * Glm53Model::session_plan(cfg, st, max_context, draft > 0 ? draft + 1 : 0, reuse) + rows +
          // The head's logits twice: logits_ on the device and host_logits_ (unified memory counts against the same pool).
          (st.head ? 2 * size_t(draft + 1) * cfg.vocab * 4 : 0) +
@@ -99,6 +112,7 @@ void Glm53StageModel::dedicated_memory(long* free_mb, long* total_mb) {
 
 Glm53StageModel::~Glm53StageModel() {
   for (auto& [id, s] : sessions_) m_->close_session(*s);
+  for (auto& s : idle_) m_->close_session(*s);
   if (reuse_region_) gpu::device_free(reuse_region_);
 }
 
@@ -107,11 +121,16 @@ size_t Glm53StageModel::session_bytes() const { return m_->session_bytes(); }
 
 void Glm53StageModel::open(uint32_t id) {
   close(id);
-  const auto it = sessions_.emplace(id, std::make_unique<Glm53Session>()).first;
+  if (idle_.empty())
+    throw gpu::MemoryError("glm53 stage: every conversation it has memory for is open (" +
+                           std::to_string(sessions_.size()) + ")");
+  const auto it = sessions_.emplace(id, nullptr).first;
+  it->second = std::move(idle_.back());
+  idle_.pop_back();
   try {
-    *it->second = m_->open_session();
+    m_->reset_session(*it->second);
   } catch (...) {
-    sessions_.erase(it);  // a failed OPEN leaves no entry: the server's cleanup closes what the map holds
+    close(id);  // a failed OPEN leaves no entry: the server's cleanup closes what the map holds
     throw;
   }
 }
@@ -119,7 +138,7 @@ void Glm53StageModel::open(uint32_t id) {
 void Glm53StageModel::close(uint32_t id) {
   auto it = sessions_.find(id);
   if (it == sessions_.end()) return;
-  m_->close_session(*it->second);
+  idle_.push_back(std::move(it->second));
   sessions_.erase(it);
 }
 

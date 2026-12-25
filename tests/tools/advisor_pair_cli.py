@@ -339,8 +339,8 @@ class StageCli(unittest.TestCase):
             [*common, "--stage-cuts", "2"], env=env, capture_output=True, text=True, timeout=10
         )
         self.assertEqual(run.returncode, 0, run.stderr)
-        # The fixture's 64 bytes, and on Linux 1,008 MiB for the free pages the kernel takes into its lists per CPU.
-        self.assertIn("stage 1: plans 0.98 GiB", run.stderr)
+        # The fixture's 64 bytes, and on Linux 1,214 MiB for the free pages the kernel takes into its lists per CPU.
+        self.assertIn("stage 1: plans 1.19 GiB", run.stderr)
         self.assertNotIn("loaded", run.stderr)
         run = subprocess.run(common, env=env, capture_output=True, text=True, timeout=10)
         self.assertEqual(run.returncode, 2, run.stderr)
