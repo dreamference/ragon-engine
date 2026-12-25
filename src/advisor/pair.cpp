@@ -412,6 +412,7 @@ void Driver::converse(const std::vector<uint32_t>& prompt, const GenerateConfig&
         next = forced ? g.forced[a.tokens.size()] : p.token;
         a.tokens.push_back(next);
         a.picks.push_back(p);
+        if (g.on_token) g.on_token(next);
         if (!forced && std::find(g.stop.begin(), g.stop.end(), next) != g.stop.end()) {
           a.decode_ms = ms_since(t1);
           return finish(Answer::End::kStop);

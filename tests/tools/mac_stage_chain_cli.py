@@ -500,6 +500,7 @@ class MacChain(unittest.TestCase):
             (0, "--stage is 0, 1 or 2", {"stage": 3}),
             (0, "--max-new takes a whole number above 0", {"max_new": 0}),
             (0, "--tokens takes IDS", {"tokens": "1,x"}),
+            (0, "--tokens names no prompt", {"tokens": ";"}),
             (0, "needs --tokens or --prompts", {"tokens": None}),
             (1, "stage 1 of the chain holds layers 16-31, not --layers 0-23", {"layers": "0-23"}),
             (2, "the chain is cut at 16,32, not --stage-cuts 24", {"stage_cuts": "24"}),
