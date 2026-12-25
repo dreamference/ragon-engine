@@ -1154,10 +1154,12 @@ void test_dedicated_admission() {
   expect(larger.refusal(plan + (size_t(1024) << 20)).empty(), "use measured capacity above the floor");
   refused(with(&StageMemory::process_commit_mb, box.commit_mb - 1), plan, "process commit: ", "a process cap");
 
-  refused(with(&StageMemory::host_mb, -1), plan, "cannot read available host memory", "an unreadable host counter");
-  refused(with(&StageMemory::commit_mb, -1), plan, "cannot read available system commit", "an unreadable commit counter");
+  refused(with(&StageMemory::host_mb, -1), plan, "available host memory: not known", "an unreadable host counter");
+  refused(with(&StageMemory::commit_mb, -1), plan, "available system commit: not known", "an unreadable commit counter");
+  refused(with(&StageMemory::process_commit_mb, -1), plan, "available process commit: not known",
+          "an unreadable process commit counter");
   for (auto field : {&StageMemory::dedicated_mb, &StageMemory::dedicated_total_mb})
-    refused(with(field, -1), plan, "cannot read the GPU's dedicated memory", "an unreadable dedicated counter");
+    refused(with(field, -1), plan, "the GPU's dedicated memory and its use: not known", "an unreadable dedicated counter");
   refused(roomy, ~size_t(0), "dedicated GPU memory: the stage plans", "a plan in size_t's last MiB");
 
   expect(with(&StageMemory::commit_mb, 100).available_mb() == 100 && with(&StageMemory::host_mb, -1).available_mb() == -1,

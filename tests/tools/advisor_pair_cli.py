@@ -455,9 +455,9 @@ class StageCli(unittest.TestCase):
             ({}, 0, "plans"),
             ({"FIXTURE_GPU_MIB": "98048"}, 0, "plans"),
             ({"FIXTURE_GPU_MIB": "98047"}, 75, "dedicated GPU memory: the adapter has 98047 MiB"),
-            ({"FIXTURE_GPU_MIB": "-1"}, 75, "cannot read the GPU's dedicated memory"),
-            ({"FIXTURE_HOST_ERROR": "1"}, 75, "cannot read available host memory"),
-            ({"FIXTURE_SYSTEM_ERROR": "1"}, 75, "cannot read available system commit"),
+            ({"FIXTURE_GPU_MIB": "-1"}, 75, "the GPU's dedicated memory and its use: not known"),
+            ({"FIXTURE_HOST_ERROR": "1"}, 75, "available host memory: not known"),
+            ({"FIXTURE_SYSTEM_ERROR": "1"}, 75, "available system commit: not known"),
             ({"FIXTURE_FREE_PAGES": str(10241 * 128 - 1)}, 75, "system commit:"),
             ({"FIXTURE_PROCESS_MIB": "10240"}, 75, "process commit:"),
         ]
