@@ -111,6 +111,27 @@ const char* batch_fault(const DraftState& st, uint64_t step, uint32_t rows, bool
 // the N prompt ids (u32 LE); C is the sender's max_context(), sent as at most 999,999,999.
 std::vector<uint8_t> open_payload(const std::vector<uint32_t>& prompt, uint32_t draft, uint64_t context);
 
+// A lock given in the order it is asked for. A prompt's chunks follow each other at once, and with a std::mutex the
+// conversation that just gave the model back could take it again and again before one that already waits for it.
+class Turns {
+ public:
+  void lock() {
+    std::unique_lock lk(mu_);
+    const uint64_t mine = asked_++;
+    cv_.wait(lk, [&] { return serving_ == mine; });
+  }
+  void unlock() {
+    std::lock_guard lk(mu_);
+    ++serving_;
+    cv_.notify_all();
+  }
+
+ private:
+  std::mutex mu_;
+  std::condition_variable cv_;
+  uint64_t asked_ = 0, serving_ = 0;
+};
+
 // Stage 0 and the greedy loop: prefill in max_rows() chunks sent back to back (stage 0 computes chunk k+1 while
 // stage 1 computes chunk k), then one token per step until a stop token or max_new. With `link` == nullptr the stage
 // holds every layer and the head: the single-process run the pair must equal bit for bit. A Driver runs one
@@ -140,7 +161,7 @@ class Driver : private link::EpochOwner {
   link::Link* link_;
   PrefixReuse* reuse_;
   const uint32_t conversations_;
-  std::mutex model_mu_;  // stage_, reuse_ and next_session_; held for one run, never while sending or waiting
+  Turns model_mu_;  // stage_, reuse_ and next_session_; held for one run, never while sending or waiting
   FailedReleases unreleased_;  // under model_mu_; generate() and ~Driver write the line after it
   uint32_t next_session_ = 1;  // without a link; with one the link numbers the conversations
   std::optional<Mailboxes> mail_;  // with a link
