@@ -988,6 +988,11 @@ void Link::io_loop() {
     // new connection's state) ends the connection, never the process: every conversation on it fails as on any lost
     // connection and the peer reconnects. A 64 MiB message is assembled here, the largest allocation on a request's path.
     try {
+      // What an ended connection left in this thread's TLS error queue (its reason could not be worded for want of
+      // memory, a candidate died unread) would make SSL_get_error() take the next connection's "nothing to read yet"
+      // for its end (13 of 120 fault sweeps on a busy x86_64 machine). Once a turn is enough: an error ends the
+      // connection, and the turn with it.
+      ERR_clear_error();
       {
         std::unique_lock lk(mu_);
         if (stopping_) break;
