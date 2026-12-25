@@ -119,20 +119,21 @@ class Serving {
 #endif
     }
   }
+  void loading() { lines_.say({{"state", "loading"}}); }
   void run(StageModel& model, const std::string& build, const std::string& pin) {
-    ChainLines lines(std::cout);
-    lines.say({{"state", "loaded"}});
+    lines_.say({{"state", "loaded"}});
     link_.me = chain_identity(model, build, pin);
     link::Link link(link_);
-    if (stage_) lines.say({{"state", "listening"}, {"port", link.port()}});
-    const LinkWatch watch(link, lines);
+    if (stage_) lines_.say({{"state", "listening"}, {"port", link.port()}});
+    const LinkWatch watch(link, lines_);
     if (stage_)
-      StageServer(model, link, 1).run();
+      serve_until_closed(model, link, std::cin);
     else
-      answer_jobs(model, &link, stop_, text_ ? &*text_ : nullptr, std::cin, lines, link::Ms(30000));
+      answer_jobs(model, &link, stop_, text_ ? &*text_ : nullptr, std::cin, lines_, link::Ms(30000));
   }
 
  private:
+  ChainLines lines_{std::cout};
   std::vector<uint32_t> stop_;
   int stage_;
   link::LinkConfig link_;
@@ -159,12 +160,14 @@ int main(int argc, char** argv) try {
   const auto baseline = sample();
   const auto shared = shared_usage();
   const auto machine = machine_identity();
-  const auto record = packed_receipt(stage, pin, baseline, shared, now(), machine);
-  if (mode == "inventory") {
-    std::cout << record.dump() << "\n";
-    return 0;
-  }
   const bool serves = mode == (stage ? "serve" : "drive");
+  if (!serves) {
+    const auto record = packed_receipt(stage, pin, baseline, shared, now(), machine);
+    if (mode == "inventory") {
+      std::cout << record.dump() << "\n";
+      return 0;
+    }
+  }
   check(serves || mode == "load" || mode == "half", "invalid packed stage mode");
   const auto began = std::chrono::steady_clock::now();
   // A check loads only when the other box could load too. A stage that serves goes by its own box alone: when it starts
@@ -261,7 +264,13 @@ int main(int argc, char** argv) try {
     std::ifstream config(fs::path(args.at("--ckpt")) / "config.json");
     // One 65,536-token session, as the plan's cache() holds.
     const StagePlan plan(half, Json::parse(config), 65536, StagePlan::kChunk);
-    admit(0);
+    try {
+      admit(0);
+    } catch (const std::exception& e) {
+      std::cerr << "packed advisor: " << e.what() << "\n";
+      return 75;  // no room now
+    }
+    serving->loading();
     return loaded([&](const PackedDevice& dst, Workspace space) {
       PackedStage model(half, dst, plan, space, Device{DeviceLaunch{}, read, write, packed_zero});
       serving->run(model, file_sha256(own_executable()), pin);

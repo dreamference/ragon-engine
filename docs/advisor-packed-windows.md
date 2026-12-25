@@ -92,7 +92,7 @@ If only the boundary or a row of the free run misses while every forced layer pa
 
 ## The pair in service
 
-The same program serves. Each box holds its half until the process ends, for one conversation at a time, with a 65,536-token context and prompt chunks of 32 tokens. The caller sets `RAGON_ADVISOR_WINDOWS_PAIR=1` from `[features] advisor_windows_pair`, or starts it through `scripts/advisor_pair_launch.py` with `--packed-check serve` or `drive`; without the switch it refuses before it reads anything.
+The same program serves. Each box holds its half until the program's standard input closes, for one conversation at a time, with a 65,536-token context and prompt chunks of 32 tokens. The caller sets `RAGON_ADVISOR_WINDOWS_PAIR=1` from `[features] advisor_windows_pair`, or starts it through `scripts/advisor_pair_launch.py` with `--packed-check serve` or `drive`; without the switch it refuses before it reads anything.
 
 ```
 ragon-advisor-packed --mode serve --stage 1 --stage-cuts 24 --manifest-sha256 PIN --ckpt HALF
@@ -101,9 +101,9 @@ ragon-advisor-packed --mode drive --stage 0 --stage-cuts 24 --manifest-sha256 PI
   --peer HOST:PORT --link-key FILE --link-peers FILE [--tokenizer FILE]
 ```
 
-The memory rules are the checks': the box is refused before the load, with the reason, and a run that would cross a reserve fails its answer. No receipt of the other box is needed, because a stage that starts again meets a loaded one, which has no room to report. The link refuses a peer with another program, pack, chunk or context.
+The memory rules are the checks': the box is refused before the load with exit code 75 and the reason on standard error, and a run that would cross a reserve fails its answer. No receipt of the other box is needed, because a stage that starts again meets a loaded one, which has no room to report. The link refuses a peer with another program, pack, chunk or context.
 
-Standard output holds one JSON object a line. `{"state":"loaded"}` comes after the load, `{"state":"listening","port":N}` from the back once it listens, and `{"state":"up"}` or `{"state":"down","why":...}` when a look at the link every 200 ms finds it changed. The front reads one job a line, until its input ends:
+Standard output holds one JSON object a line. `{"state":"loading"}` comes once the box is admitted, `{"state":"loaded"}` after the load, `{"state":"listening","port":N}` from the back once it listens, and `{"state":"up"}` or `{"state":"down","why":...}` when a look at the link every 200 ms finds it changed. The front reads one job a line. An `id` is a text or a number:
 
 - `{"id":"a","messages":[...],"max_new":N}` for a chat, which needs `--tokenizer` with the model's `tokenizer.json`, or `{"id":"a","tokens":[...],"max_new":N}`.
 - `{"id":"a","ids":[...],"digests":[...],"end":"stop"}` is its answer, with `text` for a chat: what follows the reasoning. `end` is `max_new` when the limit ended it.
