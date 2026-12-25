@@ -204,7 +204,7 @@ if(RAGON_BACKEND STREQUAL "hip")
     endforeach()
     add_executable(ragon-prefix-kv-tests tests/prefix_kv_tests.cpp)
     target_link_libraries(ragon-prefix-kv-tests PRIVATE ragon_core)
-    foreach(t draft_guard pairing session_slots floor drafter_routes checkpoint_plan cache_break)
+    foreach(t draft_guard pairing session_slots floor drafter_routes checkpoint_plan cache_break marks)
       string(REPLACE "_" "-" exe "ragon-${t}-tests")
       add_executable(${exe} tests/${t}_tests.cpp)
       target_include_directories(${exe} PRIVATE src)
@@ -292,6 +292,9 @@ add_test(NAME floor COMMAND ragon-floor-tests)
 add_executable(ragon-arrival-tests tests/arrival_tests.cpp)  # host only: arrivals read together
 target_include_directories(ragon-arrival-tests PRIVATE src)
 add_test(NAME arrival COMMAND ragon-arrival-tests)
+add_executable(ragon-marks-tests tests/marks_tests.cpp)  # host only: a streamed answer's keep-alive marks
+target_include_directories(ragon-marks-tests PRIVATE src)
+add_test(NAME marks COMMAND ragon-marks-tests)
 add_executable(ragon-fanout-tests tests/fanout_tests.cpp)  # host only: the wide regime's block
 target_include_directories(ragon-fanout-tests PRIVATE src)
 add_test(NAME fanout COMMAND ragon-fanout-tests)

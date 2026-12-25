@@ -240,7 +240,7 @@ void test_off_costs_nothing() {
     proxygen::ResponseHandler* downstream;
     folly::EventBase* evb;
     std::shared_ptr<std::atomic<bool>> cancelled;
-    bool keepalive;
+    ragon::serve::Marks<std::chrono::steady_clock> marks;
     int seq;
   };
   check(sizeof(Exchange) == sizeof(Bare), "an exchange is " + std::to_string(sizeof(Exchange)) + " bytes");
