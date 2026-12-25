@@ -116,6 +116,7 @@ host mac_stage_chain_cli
 host link_probe_cli
 gpu mac_stage_chain_metal metal
 host mac_stage_command
+host mac_stage_command_usage
 gpu mac_stage_command_built metal
 host mac_stage_load
 host mac_stage_model

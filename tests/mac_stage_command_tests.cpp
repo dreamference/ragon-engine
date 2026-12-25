@@ -8,7 +8,10 @@
 //                                                      (revision 6c01ac378d22f6652c9f392c87700496eca8e5dc): once as the
 //                                                      files are, once warm, once cold; on stage 0 also every pin
 //   ragon-mac-stage-command-tests --command ARGS...    is the command itself, on the CPU (the first two's stand-in)
-// COMMAND is shell text. Exit 0: all passed.
+// COMMAND is shell text. Exit 0: all passed; 64: another number of arguments, and nothing ran.
+#include <sys/wait.h>
+#include <unistd.h>
+
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -18,6 +21,7 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <regex>
 #include <sstream>
 #include <thread>
 
@@ -185,6 +189,7 @@ void refusals() {
 
 // The command's own last reading, with the stage still loaded, refuses as the watchdog does. The watchdog has its own
 // thread and sees enough memory throughout; the command's thread reads at admission and then at the end.
+std::string shipped(const Run& r, const std::string& said, bool pressure);
 void last_reading() {
   Dir d;
   write(d.path, model());
@@ -195,7 +200,7 @@ void last_reading() {
     const auto r = command({"--ckpt", d.path.string(), "--stage", "0"},
                            reading("1", [&, last = last] { return std::this_thread::get_id() == self && ++own == 2 ? last : 64000L; }));
     EXPECT(own == 2);
-    if (why) EXPECT(r.code == kLowMemoryExit && r.out.empty() && has(r.err, why));
+    if (why) EXPECT(r.code == kLowMemoryExit && r.out.empty() && has(r.err, why) && shipped({r.code, ""}, r.err, false).empty());
     else EXPECT(r.code == 0 && json::parse(r.out).at("available_mb").at("lowest") == 16384);
   }
 }
@@ -413,9 +418,20 @@ void bad_tables(const std::string& self) {
 }
 
 // Whether the shipped command's answer is right on a Mac that other programs may have left short of memory: the first
-// projection, or a refusal by numbers that are short, or by a kernel that reports memory `pressure`.
+// projection, or a refusal by numbers that are short, or by a kernel that reports memory `pressure`. Once the stage was
+// let in, the watchdog or the last look may still end it, below 16,384 MiB or by the kernel's word: `pressure` is read
+// after the run and may be over by then, and a reading that never works is refused before the load.
 std::string shipped(const Run& r, const std::string& said, bool pressure) {
   if (r.code == 0) return is_small(json::parse(r.out).at("projection")) ? "" : "a wrong projection: " + r.out;
+  static const std::regex loaded(
+      "refused: only ([0-9]+) MiB is available with the stage loaded, below the 16384 MiB that must stay|"
+      "memory guard: ([0-9]+) MiB available, below 16 GiB; deferring stage|"
+      "refused: Darwin memory pressure or unavailable memory reading with the stage loaded|"
+      "memory guard: Darwin memory pressure or unavailable memory reading; deferring stage");
+  if (std::smatch m; r.code == kLowMemoryExit && std::regex_search(said, m, loaded)) {
+    const std::string left = m[1].str() + m[2].str();  // one of them, or neither: the kernel's word has no number
+    return left.empty() || std::stol(left) < mac::kStageReserveMb ? "" : "a refusal with enough left: " + said;
+  }
   long need = 0, reserve = 0, avail = 0, lack = 0;
   const auto at = said.find(" needs ");
   const bool counted = at != std::string::npos &&
@@ -427,6 +443,25 @@ std::string shipped(const Run& r, const std::string& said, bool pressure) {
   return "exit " + std::to_string(r.code) + " " + said;
 }
 
+// How the watchdog of a stage ends its process at this reading.
+Run guarded(long mb) {
+  Dir d;
+  const std::string said = (d.path / "stderr").string();
+  std::fflush(nullptr);
+  const pid_t pid = ::fork();
+  if (pid == 0) {
+    if (!std::freopen(said.c_str(), "w", stderr)) ::_exit(1);
+    const MemoryWatchdog guard(reading("1", [mb] { return mb; }));
+    std::this_thread::sleep_for(std::chrono::seconds(30));
+    ::_exit(0);
+  }
+  int status = 0;
+  if (pid < 0 || ::waitpid(pid, &status, 0) != pid) throw std::runtime_error("no watchdog process");
+  std::stringstream text;
+  text << std::ifstream(said).rdbuf();
+  return {WIFEXITED(status) ? WEXITSTATUS(status) : -1, text.str()};
+}
+
 void shipped_answers() {
   const std::string needs = "ragon-mac-stage: refused: advisor stage 0 needs 8193 MiB and must leave 24576 MiB available, but only ";
   EXPECT(shipped({75, ""}, needs + "31202 MiB is available: short by 1567 MiB. Close", false).empty());
@@ -436,6 +471,18 @@ void shipped_answers() {
   const std::string unread = "ragon-mac-stage: refused: cannot read this Mac's available memory";
   EXPECT(shipped({75, ""}, unread, true).empty() && !shipped({75, ""}, unread, false).empty());
   EXPECT(!shipped({75, ""}, "ragon-mac-stage: switched off", true).empty());
+  // Ended with the stage loaded: right whatever the pressure is afterwards, and only by a number below the reserve.
+  const std::string only = "ragon-mac-stage: refused: only ", stay = " MiB is available with the stage loaded, below the 16384 MiB that must stay";
+  const std::string guard = "memory guard: ", below = " MiB available, below 16 GiB; deferring stage";
+  for (const long mb : {15000L, 0L, -1L}) {
+    const Run r = guarded(mb);
+    EXPECT(r.code == kLowMemoryExit && shipped({r.code, ""}, r.out, false).empty() && shipped({r.code, ""}, r.out, true).empty());
+  }
+  for (const bool pressed : {false, true}) {
+    EXPECT(shipped({75, ""}, only + "16383" + stay, pressed).empty() && !shipped({75, ""}, only + "16384" + stay, pressed).empty());
+    EXPECT(shipped({75, ""}, guard + "15000" + below, pressed).empty() && !shipped({75, ""}, guard + "16384" + below, pressed).empty());
+    EXPECT(!shipped({1, ""}, only + "15000" + stay, pressed).empty() && !shipped({1, ""}, guard + "15000" + below, pressed).empty());
+  }
 }
 
 // The built command on the small checkpoint: the switch in the environment, the real device, and the memory reading of
@@ -473,6 +520,10 @@ int main(int argc, char** argv) {
   if (!args.empty() && args[0] == "--command")
     return mac::stage_command({args.begin() + 1, args.end()}, reading(std::getenv("RAGON_ADVISOR_MAC_CHAIN")),
                               [] { return std::make_unique<HostRunner>(); }, std::cout, std::cerr);
+  if (args.size() == 1 || args.size() > 3) {
+    std::fprintf(stderr, "usage: ragon-mac-stage-command-tests [OWN COMMAND | COMMAND DIR STAGE | --command ARGS...]\n");
+    return 64;
+  }
   try {
     if (args.size() == 3) {
       const int stage = std::atoi(args[2].c_str());
