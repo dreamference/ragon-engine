@@ -1123,11 +1123,17 @@ void test_verdict() {
     Model m;
     m.row_bytes = 32768;
     OwnKey k0 = random_key(), k1 = random_key();
-    Link l1(config(m, 1, true, k1, {k0.pub}));
+    LinkConfig c1 = config(m, 1, true, k1, {k0.pub});
+    // How long a machine may leave the proxy or the other stage unscheduled says nothing about the link. The rule for
+    // a silent peer has its own case: "stall (black hole)" in test_faults.
+    c1.dead_after = Ms(60000);
+    Link l1(c1);
     StageNode stage(m, 1, l1, nullptr, Us(0));
     Proxy proxy(l1.port());
     proxy.rate(rate);
-    Link l0(config(m, 0, false, k0, {k1.pub}, proxy.port()));
+    LinkConfig c0 = config(m, 0, false, k0, {k1.pub}, proxy.port());
+    c0.dead_after = c1.dead_after;
+    Link l0(c0);
     expect(l0.wait_up(Ms(3000)), "check: connected through the proxy");
     proxy.late(late);
     g_link_rate = rate;
