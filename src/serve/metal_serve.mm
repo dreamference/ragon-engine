@@ -444,16 +444,17 @@ class Engine {
     // so with --reopen the same prompt again (a reopened conversation) reads nothing.
     // A slot another running request holds (eng-metal-sessions-2) is never extended or taken: its rows below its
     // kept prefix and its snapshots there stay valid, so it can still be the source of a fork.
+    // A slot of another share scope (X-Ragon-Share-Scope) is none of these, and the drive's records are kept by scope too.
     const double tp = now_s();
     std::vector<ragon::StartSlot> view(sl_.size());
     for (size_t s = 0; s < sl_.size(); ++s)
-      view[s] = ragon::StartSlot{&sl_[s].fed, &sl_[s].snap_pos, &sl_[s].snap_full, busy_[s] != 0};
+      view[s] = ragon::StartSlot{&sl_[s].fed, &sl_[s].snap_pos, &sl_[s].snap_full, sl_[s].scope, busy_[s] != 0};
     // a fork may start from a snapshot at P with its logits row (choice 0 keeps one), as a reopen does
-    const ragon::Start st = ragon::session_start(ids, view, reopen_ || j.fork);
+    const ragon::Start st = ragon::session_start(ids, req.share_scope, view, reopen_ || j.fork);
     pre.look = watch_.start(req.conversation, req.session_key, req.share_scope, j.fork, [&](const std::vector<int>& before) {
       std::vector<uint32_t> longer(before.begin(), before.end());
       longer.push_back(UINT32_MAX);  // a prompt that goes on from it: it may start at its end without a logits row
-      return int(ragon::session_start(longer, view, false).reuse);
+      return int(ragon::session_start(longer, req.share_scope, view, false).reuse);
     });
     const int bs = st.slot, bk = st.snap;  // slot, snapshot (-1: the slot's sequence itself)
     size_t reuse = st.reuse;
@@ -462,7 +463,7 @@ class Engine {
     // the state does, and the drive read grows with the length: 0.1 s for 2K, about 1 s for 100K on an M5).
     ragon::SessionStore::Found df;
     if (store_) {
-      df = store_->find(ids, reuse + 64);
+      df = store_->find(ids, req.share_scope, reuse + 64);
       if (!df.name.empty() && df.pos - reuse < 64 + df.pos / 64) df = {};
     }
     const bool drive = !df.name.empty();
@@ -525,6 +526,7 @@ class Engine {
     } else {
       forget(ts, 0);
     }
+    slot.scope = req.share_scope;  // after forget(), which saves what the slot held under the scope it had
     if (evicts) evictions_.fetch_add(1);
     watch_.bound(pre.look, j.prompt, int(reuse));
     pre.read_to = int(reuse);
@@ -882,6 +884,7 @@ class Engine {
     std::vector<char> snap_full;
     std::vector<char> snap_disk;  // on the drive already (or not to be saved)
     long used = 0;
+    uint64_t scope = 0;  // the share scope of the request whose tokens fed holds
   };
   std::vector<Slot> sl_;
   int cs_ = 0;  // the slot of the running request
@@ -958,7 +961,7 @@ class Engine {
     ragon::SessionStore::Stats st;
     std::string why;
     try {
-      if (store_->has(sl.fed.data(), size_t(p))) return 0;
+      if (store_->has(sl.fed.data(), size_t(p), sl.scope)) return 0;
       if (const char* lacks = m_.snap_lacks(s, k)) {
         why = lacks;
       } else {
@@ -966,7 +969,7 @@ class Engine {
         io.kv = kv_pieces(m_.kv_bytes(s, 0, p), size_t(p));
         for (const Model::Bytes& b : m_.snap_state(s, k, false)) io.state.push_back({b.p, b.n});
         io.scalars = m_.snap_scalars(s, k);
-        why = store_->save(sl.fed.data(), size_t(p), io, &st);
+        why = store_->save(sl.fed.data(), size_t(p), sl.scope, io, &st);
       }
     } catch (const std::exception& e) {
       why = e.what();

@@ -129,9 +129,9 @@ int main() {
   {
     SessionStore s(opts(dir));
     SessionStore::Stats st;
-    saved(s.save(a.data(), a.size(), ma.io(sc), &st), "save");
+    saved(s.save(a.data(), a.size(), 0, ma.io(sc), &st), "save");
     expect(s.records() == 1 && s.blocks() == 2 && st.blocks_shared == 0, "one record, two blocks");
-    expect(s.save(a.data(), a.size(), ma.io(sc)).empty() && s.records() == 1, "the same ids again: nothing written");
+    expect(s.save(a.data(), a.size(), 0, ma.io(sc)).empty() && s.records() == 1, "the same ids again: nothing written");
     nsdir = s.path();
   }
   {
@@ -139,12 +139,12 @@ int main() {
     expect(s.records() == 1, "the record survives a restart: " + s.scan_note);
     std::vector<uint32_t> longer = a;
     longer.push_back(5);
-    expect(s.find(longer, 0).pos == 21 && s.find(a, 0).pos == 21, "found as the head of the prompt");
-    expect(s.find(a, 22).name.empty(), "not when shorter than min_pos");
-    expect(s.find(seq(21, 101), 0).name.empty(), "another prompt: none");
+    expect(s.find(longer, 0, 0).pos == 21 && s.find(a, 0, 0).pos == 21, "found as the head of the prompt");
+    expect(s.find(a, 0, 22).name.empty(), "not when shorter than min_pos");
+    expect(s.find(seq(21, 101), 0, 0).name.empty(), "another prompt: none");
     Mem m;
     StoreIo io = m.io();
-    expect(s.load(s.find(a, 0).name, longer, io).empty(), "load");
+    expect(s.load(s.find(a, 0, 0).name, longer, io).empty(), "load");
     expect(m.same_rows(ma, 21) && m.same_state(ma) && io.scalars == sc, "the bytes and scalars read back");
   }
   // a second conversation with the first one's head shares its whole blocks
@@ -155,32 +155,32 @@ int main() {
   {
     SessionStore s(opts(dir));
     SessionStore::Stats st;
-    saved(s.save(b.data(), b.size(), mb.io(), &st), "save b");
+    saved(s.save(b.data(), b.size(), 0, mb.io(), &st), "save b");
     expect(st.blocks_shared == 2 && s.blocks() == 3, "b shares a's two blocks");
     // the same ids but other bytes (another forward path): not shared
     std::vector<uint32_t> c(a.begin(), a.begin() + 17);
     Mem mc;
     mc.fill(c, 99);
-    expect(s.save(c.data(), c.size(), mc.io(), &st).empty() && st.blocks_shared == 0, "other bytes: own blocks");
+    expect(s.save(c.data(), c.size(), 0, mc.io(), &st).empty() && st.blocks_shared == 0, "other bytes: own blocks");
     expect(s.blocks() == 5, "five blocks");
     Mem m;
     StoreIo io = m.io();
-    expect(s.load(s.find(c, 0).name, c, io).empty() && m.same_rows(mc, 17) && m.same_state(mc), "c reads back");
+    expect(s.load(s.find(c, 0, 0).name, c, io).empty() && m.same_rows(mc, 17) && m.same_state(mc), "c reads back");
   }
   // a flipped byte in a block: refused, the record deleted, the other conversation unharmed
   {
     SessionStore s(opts(dir));
-    const std::string an = s.find(a, 0).name;
+    const std::string an = s.find(a, 0, 0).name;
     // a's last state byte (the record file's last byte)
     flip(nsdir + "/" + an, 1);
     Mem m;
     StoreIo io = m.io();
     const std::string why = s.load(an, a, io);
     expect(!why.empty(), "a flipped state byte is refused");
-    expect(!s.has(a.data(), a.size()) && s.records() == 2, "the refused record is deleted: " + why);
+    expect(!s.has(a.data(), a.size(), 0) && s.records() == 2, "the refused record is deleted: " + why);
     Mem m2;
     StoreIo io2 = m2.io();
-    expect(s.load(s.find(b, 0).name, b, io2).empty() && m2.same_rows(mb, 30), "b still reads back");
+    expect(s.load(s.find(b, 0, 0).name, b, io2).empty() && m2.same_rows(mb, 30), "b still reads back");
   }
   {
     SessionStore s(opts(dir));
@@ -190,9 +190,9 @@ int main() {
       if (f.find("/b000001-") != std::string::npos) flip(f, 3);
     Mem m;
     StoreIo io = m.io();
-    const std::string why = s.load(s.find(b, 0).name, b, io);
+    const std::string why = s.load(s.find(b, 0, 0).name, b, io);
     expect(!why.empty(), "a flipped block byte is refused");
-    expect(s.find(b, 0).name.empty(), "and the record deleted: " + why);
+    expect(s.find(b, 0, 0).name.empty(), "and the record deleted: " + why);
   }
   // ids that are not the record's are refused
   {
@@ -202,13 +202,13 @@ int main() {
     wrong[3] ^= 1;
     Mem m;
     StoreIo io = m.io();
-    expect(!s.load(s.find(c, 0).name, wrong, io).empty() && s.records() == 0, "other ids refused");
+    expect(!s.load(s.find(c, 0, 0).name, wrong, io).empty() && s.records() == 0, "other ids refused");
   }
   // a truncated record and a .tmp file are removed at the start
   {
     SessionStore s(opts(dir));
-    saved(s.save(a.data(), a.size(), ma.io(sc)), "save a again");
-    const std::string f = nsdir + "/" + s.find(a, 0).name;
+    saved(s.save(a.data(), a.size(), 0, ma.io(sc)), "save a again");
+    const std::string f = nsdir + "/" + s.find(a, 0, 0).name;
     struct stat sb{};
     stat(f.c_str(), &sb);
     expect(truncate(f.c_str(), sb.st_size - 7) == 0, "truncate");
@@ -218,12 +218,12 @@ int main() {
     SessionStore s(opts(dir));
     expect(s.records() == 0 && s.blocks() == 0 && files(nsdir, ".blk").empty() && files(nsdir, ".tmp").empty(),
            "truncated record, its blocks and the .tmp file removed: " + s.scan_note);
-    saved(s.save(a.data(), a.size(), ma.io(sc)), "save a once more");
+    saved(s.save(a.data(), a.size(), 0, ma.io(sc)), "save a once more");
   }
   // another namespace (another model or build): the old files go, nothing is found
   {
     SessionStore s(opts(dir, 8));
-    expect(s.records() == 0 && s.find(a, 0).name.empty(), "another namespace finds nothing");
+    expect(s.records() == 0 && s.find(a, 0, 0).name.empty(), "another namespace finds nothing");
     struct stat sb{};
     expect(stat(nsdir.c_str(), &sb) != 0, "and the old namespace's directory is removed: " + s.scan_note);
   }
@@ -231,42 +231,74 @@ int main() {
   {
     const uint64_t room = 130 * 1024;  // a + b = 90 KB; d needs 53 KB: a must go, b may stay
     SessionStore s(opts(dir, 9, room));
-    saved(s.save(a.data(), a.size(), ma.io()), "room: a");
-    saved(s.save(b.data(), b.size(), mb.io()), "room: b");
+    saved(s.save(a.data(), a.size(), 0, ma.io()), "room: a");
+    saved(s.save(b.data(), b.size(), 0, mb.io()), "room: b");
     const std::vector<uint32_t> d = seq(17, 9000);
     Mem md;
     md.fill(d);
     {
       Mem m;
       StoreIo io = m.io();
-      expect(s.load(s.find(b, 0).name, b, io).empty(), "use b: a is now the oldest");
+      expect(s.load(s.find(b, 0, 0).name, b, io).empty(), "use b: a is now the oldest");
     }
-    saved(s.save(d.data(), d.size(), md.io()), "room: d");
+    saved(s.save(d.data(), d.size(), 0, md.io()), "room: d");
     expect(s.bytes() <= room, "within the room: " + std::to_string(s.bytes()));
-    expect(s.find(a, 0).name.empty() && !s.find(b, 0).name.empty(), "a went first, b stays");
+    expect(s.find(a, 0, 0).name.empty() && !s.find(b, 0, 0).name.empty(), "a went first, b stays");
     Mem m;
     StoreIo io = m.io();
-    expect(s.load(s.find(b, 0).name, b, io).empty() && m.same_rows(mb, 30), "b's shared head is still on the drive");
+    expect(s.load(s.find(b, 0, 0).name, b, io).empty() && m.same_rows(mb, 30), "b's shared head is still on the drive");
     // one conversation larger than the room is refused, not written
     const std::vector<uint32_t> big = seq(kRows, 70000);
     Mem mg;
     mg.fill(big);
     SessionStore t(opts(dir, 9, 40 * 1024));
-    expect(!t.save(big.data(), big.size(), mg.io()).empty(), "larger than the room: refused");
+    expect(!t.save(big.data(), big.size(), 0, mg.io()).empty(), "larger than the room: refused");
   }
   // a drive that other programs have filled: the save is refused by name, what is stored stays; with space again it works
   {
     SessionStore s(opts(dir, 10));
-    saved(s.save(a.data(), a.size(), ma.io(sc)), "full drive: a, before");
+    saved(s.save(a.data(), a.size(), 0, ma.io(sc)), "full drive: a, before");
     const uint64_t before = s.bytes(), free_b = std::exchange(g_free, uint64_t(1) << 30);
-    const std::string why = s.save(b.data(), b.size(), mb.io());
+    const std::string why = s.save(b.data(), b.size(), 0, mb.io());
     expect(why == "the drive is full (1024 MiB free)", "full drive: b is refused: " + why);
     Mem m;
     StoreIo io = m.io();
-    expect(s.records() == 1 && s.bytes() == before && s.load(s.find(a, 0).name, a, io).empty() && m.same_rows(ma, 21),
+    expect(s.records() == 1 && s.bytes() == before && s.load(s.find(a, 0, 0).name, a, io).empty() && m.same_rows(ma, 21),
            "full drive: a stays and reads back");
     g_free = free_b;
-    saved(s.save(b.data(), b.size(), mb.io()), "full drive: b, with space again");
+    saved(s.save(b.data(), b.size(), 0, mb.io()), "full drive: b, with space again");
+  }
+  // the same prompt in two share scopes: a record each with blocks of its own, each found in its own scope alone, also
+  // after a restart, and one that is refused does not cost the other
+  {
+    const uint64_t high = uint64_t(1) << 32 | 1;  // scope 1 but for its high half
+    Mem other;
+    other.fill(a, 5);
+    {
+      SessionStore s(opts(dir, 12));
+      SessionStore::Stats st;
+      saved(s.save(a.data(), a.size(), 1, ma.io(sc)), "scope 1");
+      expect(s.find(a, 2, 0).name.empty() && s.find(a, 0, 0).name.empty() && !s.has(a.data(), a.size(), 2),
+             "another scope finds nothing");
+      saved(s.save(a.data(), a.size(), 2, ma.io(sc), &st), "scope 2");
+      expect(s.records() == 2 && s.blocks() == 4 && st.blocks_shared == 0, "the same bytes in scope 2: its own blocks");
+      saved(s.save(a.data(), a.size(), high, other.io(sc)), "a scope that differs in its high half alone");
+      expect(s.records() == 3 && s.blocks() == 6, "three scopes, three records");
+      nsdir = s.path();
+    }
+    SessionStore s(opts(dir, 12));
+    expect(s.records() == 3 && s.find(a, 0, 0).name.empty() && s.find(a, 3, 0).name.empty(), "after a restart: " + s.scan_note);
+    const std::string one = s.find(a, 1, 0).name, two = s.find(a, 2, 0).name;
+    expect(!one.empty() && !two.empty() && one != two, "each scope its own record");
+    Mem mh;
+    StoreIo ih = mh.io();
+    expect(s.load(s.find(a, high, 0).name, a, ih).empty() && mh.same_rows(other, 21), "the third scope's bytes");
+    // scope 2's file under the name of scope 1's
+    expect(std::rename((nsdir + "/" + two).c_str(), (nsdir + "/" + one).c_str()) == 0, "rename");
+    Mem m;
+    StoreIo io = m.io();
+    const std::string why = s.load(one, a, io);
+    expect(why == "it is another scope's" && s.find(a, 1, 0).name.empty(), "a record of another scope is refused: " + why);
   }
   // the room of a small drive: a quarter of its free space and the store's own files
   {
