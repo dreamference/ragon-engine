@@ -63,7 +63,8 @@ bool log_has_room() {
 // Writes the line of the failed closes in `kept`, which `mu` guards, after `mu` is let go. While the log is full they
 // stay for the next call: its reader may be paused, and neither a request nor a stage's end waits for it. The owner of
 // `kept` calls it at its own end too, the last call there is: a line without room then is lost.
-void log_releases(FailedReleases& kept, std::mutex& mu, uint32_t stage) {
+template <class Mutex>
+void log_releases(FailedReleases& kept, Mutex& mu, uint32_t stage) {
   FailedReleases line;
   {
     std::lock_guard lock(mu);
@@ -166,12 +167,21 @@ std::vector<uint8_t> open_payload(const std::vector<uint32_t>& prompt, uint32_t 
   return p;
 }
 
-Driver::Driver(StageModel& stage, link::Link* link, PrefixReuse* reuse) : stage_(stage), link_(link), reuse_(reuse) {
+// Unanswered prompt chunks a conversation may have at the next stage while others wait there: one runs and one is
+// ready, so that stage never waits for rows and another conversation's step waits for at most two chunks of this one.
+constexpr uint32_t kChunksAhead = 2;
+
+Driver::Driver(StageModel& stage, link::Link* link, PrefixReuse* reuse, uint32_t conversations)
+    : stage_(stage), link_(link), reuse_(reuse), conversations_(conversations) {
+  if (conversations == 0) throw std::invalid_argument("a driver runs at least one conversation");
   if (!stage.has_embed()) throw std::invalid_argument("the driver's stage holds the embedding");
   if ((link == nullptr) != stage.has_head()) {
     throw std::invalid_argument(link ? "a stage with the head has no next stage" : "a stage without the head needs a link");
   }
-  if (link_) link_->attach(*this);
+  if (link_) {
+    mail_.emplace(*link_);
+    link_->attach(*this);
+  }
 }
 
 Driver::~Driver() {
@@ -180,34 +190,28 @@ Driver::~Driver() {
 }
 
 void Driver::release_epoch(uint32_t) {
-  // A blocked send or answer wakes on invalidation. The generating thread closes its session
-  // before releasing this lock, including on an exception. An idle driver acknowledges immediately.
-  std::lock_guard quiesce(model_mu_);
+  // A blocked send or answer wakes on invalidation, and each conversation closes its session before it gives its place
+  // back, including on an exception. An idle driver acknowledges immediately.
+  std::unique_lock lk(places_mu_);
+  releasing_ = true;
+  places_.wait(lk, [&] { return active_ == 0; });
+  releasing_ = false;
+  places_.notify_all();
 }
 
 bool Driver::wait_answer(uint32_t session, uint32_t epoch, Ms deadline, Message* m, Answer* a) {
-  const auto end = std::chrono::steady_clock::now() + deadline;
-  Event e;
-  while (true) {
-    const auto left = std::chrono::duration_cast<Ms>(end - std::chrono::steady_clock::now());
-    if (left.count() <= 0 || !link_->next(&e, left, epoch)) {
-      a->code = Code::kPeerLost;
-      a->why = link_->epoch() == epoch ? "no answer within " + std::to_string(deadline.count()) + " ms" : "link lost";
-      return false;
-    }
-    // Answers of conversations that already ended, and connections before this one, are dropped.
-    if (e.type != Event::Type::kMessage || e.epoch != epoch || e.msg.h.session != session) continue;
-    if (e.msg.h.kind == Kind::Error) {
-      uint32_t c = 0;
-      if (e.msg.payload.size() >= 4) std::memcpy(&c, e.msg.payload.data(), 4);
-      a->code = Code(c);
-      a->why.assign(e.msg.payload.begin() + std::min<size_t>(4, e.msg.payload.size()), e.msg.payload.end());
-      if (link_->identity().stages == 2) a->why.insert(0, "stage 1: ");
-      return false;
-    }
-    *m = std::move(e.msg);
-    return true;
+  if (!mail_->take(session, epoch, std::chrono::steady_clock::now() + deadline, m)) {
+    a->code = Code::kPeerLost;
+    a->why = link_->epoch() == epoch ? "no answer within " + std::to_string(deadline.count()) + " ms" : "link lost";
+    return false;
   }
+  if (m->h.kind != Kind::Error) return true;
+  uint32_t c = 0;
+  if (m->payload.size() >= 4) std::memcpy(&c, m->payload.data(), 4);
+  a->code = Code(c);
+  a->why.assign(m->payload.begin() + std::min<size_t>(4, m->payload.size()), m->payload.end());
+  if (link_->identity().stages == 2) a->why.insert(0, "stage 1: ");
+  return false;
 }
 
 // The answer is handed out by moves alone: a copy of its tokens could fail after the last handler.
@@ -232,8 +236,25 @@ void Driver::converse(const std::vector<uint32_t>& prompt, const GenerateConfig&
   if (g.draft > 64) throw std::invalid_argument("at most 64 drafts a step");
   // Only a split confirms its admission, and a split does not speculate (the pair tool refuses the two options).
   if (g.draft && g.confirm_admission) throw std::invalid_argument("drafts with a confirmed admission: refused");
-  std::lock_guard running(model_mu_);
-  uint32_t session = link_ ? 0 : next_session_++;  // with a link: its OPEN's number, 0 until that is queued
+  struct Place {  // given back last, after the session is closed
+    Driver& d;
+    explicit Place(Driver& driver) : d(driver) {
+      std::unique_lock lk(d.places_mu_);
+      d.places_.wait(lk, [&] { return d.active_ < d.conversations_ && !d.releasing_; });
+      ++d.active_;
+    }
+    ~Place() {
+      std::lock_guard lk(d.places_mu_);
+      --d.active_;
+      d.places_.notify_all();
+    }
+  } place(*this);
+  auto number = [&] {  // with a link: the OPEN's number, 0 until that is queued
+    if (link_) return uint32_t(0);
+    std::lock_guard model(model_mu_);
+    return next_session_++;
+  };
+  uint32_t session = number();
   const uint32_t epoch = link_ ? link_->epoch() : 0;
   if (link_ && epoch == 0) {
     a.code = Code::kPeerLost;
@@ -253,15 +274,12 @@ void Driver::converse(const std::vector<uint32_t>& prompt, const GenerateConfig&
   // The link numbers the conversation as it queues the OPEN, so the OPENs of one connection arrive in number order.
   auto open_peer = [&](Header h, std::vector<uint8_t> payload) {
     h.kind = Kind::Open;
-    uint32_t id = 0;
-    const Code c = link_->open(epoch, h, std::move(payload), &id);
+    const Code c = mail_->open(epoch, h, std::move(payload), &session);
     if (c != Code::kNone) {
       a.code = c;
       a.why = std::string("send: ") + link::code_name(c);
-      return false;
     }
-    session = id;
-    return true;
+    return c == Code::kNone;
   };
   auto finish = [&](Answer::End end) {
     a.end = end;
@@ -291,6 +309,7 @@ void Driver::converse(const std::vector<uint32_t>& prompt, const GenerateConfig&
   std::vector<Pick> local_picks;
   std::vector<uint32_t> local_drafts;
   auto run = [&](const uint32_t* tokens, uint32_t n, bool final, bool drafted, Ms wait) {
+    std::unique_lock model(model_mu_);  // the rows, picks and drafts are the last run's: read before another one
     const uint64_t pos = stage_.position(session);
     stage_.run_tokens(session, tokens, n);
     if (!link_) {
@@ -300,6 +319,7 @@ void Driver::converse(const std::vector<uint32_t>& prompt, const GenerateConfig&
     }
     rows.resize(size_t(n) * stage_.row_bytes());
     stage_.read_rows(rows.data());
+    model.unlock();
     Header h;
     h.kind = Kind::Rows;
     h.step = pos;
@@ -347,16 +367,42 @@ void Driver::converse(const std::vector<uint32_t>& prompt, const GenerateConfig&
   // The last step of an answer that did not fail, once a request: what its work failed with is its own
   // failure, thrown before CLOSE goes out. ~Session closes after every other end.
   auto done = [&](Answer::End end) {
-    stage_.end(session);
+    {
+      std::lock_guard model(model_mu_);
+      stage_.end(session);
+    }
     finish(end);
   };
 
+  auto open_stage = [&] {
+    std::lock_guard model(model_mu_);
+    open_session(stage_, session);
+  };
+  auto close_stage = [&] {
+    if (session == 0) return;
+    if (mail_) mail_->close(session);
+    std::lock_guard model(model_mu_);
+    unreleased_.note(session, stage_.close(session));
+  };
   struct Session {
-    StageModel& stage;
-    const uint32_t& id;
-    FailedReleases& unreleased;
-    ~Session() { if (id) unreleased.note(id, stage.close(id)); }
-  } local_session{stage_, session, unreleased_};
+    decltype(close_stage)& close;
+    ~Session() { close(); }
+  } local_session{close_stage};
+  // One answer due for a chunk before the last: an ACK (the next stage took it).
+  auto acknowledged = [&] {
+    Message m;
+    if (!wait_answer(session, epoch, g.chunk_deadline, &m, &a)) return false;
+    if (m.h.kind == Kind::Ack) return true;
+    a.code = Code::kProtocol;
+    a.why = std::string("stage 1 answered ") + link::kind_name(m.h.kind) + " where ACK was due";
+    return false;
+  };
+  auto cancelled = [&] {
+    if (!g.cancel || !*g.cancel) return false;
+    a.code = Code::kCancelled;
+    a.why = "cancelled";
+    return true;
+  };
   try {
     std::chrono::steady_clock::time_point t0;
     uint32_t from = 0;
@@ -370,7 +416,7 @@ void Driver::converse(const std::vector<uint32_t>& prompt, const GenerateConfig&
         payload.assign(json.begin(), json.end());
       }
       if (link_ && !open_peer(open, std::move(payload))) return finish(Answer::End::kFailed);
-      open_session(stage_, session);
+      open_stage();
       if (link_ && g.confirm_admission) {
         Message admitted;
         if (!wait_answer(session, epoch, g.chunk_deadline, &admitted, &a)) return finish(Answer::End::kFailed);
@@ -385,8 +431,17 @@ void Driver::converse(const std::vector<uint32_t>& prompt, const GenerateConfig&
       // With reuse the prefill's time starts before the points are found: the offer, the OPEN and stage 1's answer
       // are part of what a resume costs.
       t0 = std::chrono::steady_clock::now();
-      reuse_->begin();
-      std::vector<uint32_t> have = reuse_->have(prompt);  // largest first
+      std::vector<uint32_t> have;  // largest first
+      {
+        std::lock_guard model(model_mu_);
+        reuse_->begin();
+        have = reuse_->have(prompt);
+      }
+      // Another conversation may push a point out of the store before it is restored here: a failed restore, as below.
+      auto resumed = [&] {
+        std::lock_guard model(model_mu_);
+        return reuse_->resume(session, prompt, {from}, &unreleased_) == from;
+      };
       while (true) {
         if (link_) {
           Header open;
@@ -395,7 +450,7 @@ void Driver::converse(const std::vector<uint32_t>& prompt, const GenerateConfig&
           const std::string json =
               PrefixReuse::offer(prompt, have, reuse_->stride(), g.draft, stage_.max_context());
           if (!open_peer(open, std::vector<uint8_t>(json.begin(), json.end()))) return finish(Answer::End::kFailed);
-          open_session(stage_, session);
+          open_stage();
           // Stage 1 answers by an empty ACK at the point it resumed from: one this stage named, or 0.
           Message m;
           if (!wait_answer(session, epoch, g.chunk_deadline, &m, &a)) return finish(Answer::End::kFailed);
@@ -409,42 +464,56 @@ void Driver::converse(const std::vector<uint32_t>& prompt, const GenerateConfig&
           }
           from = uint32_t(m.h.step);
         } else {
-          open_session(stage_, session);
+          open_stage();
           from = have.empty() ? 0 : have[0];
         }
-        if (from == 0 || reuse_->resume(session, prompt, {from}, &unreleased_) == from) break;
+        if (from == 0 || resumed()) break;
         // This stage could not restore the point and stage 1 already stands at it: the prompt starts over from 0 on
         // both as a new conversation that names no points, so this happens at most once.
         have.clear();
         Header cancel;
         cancel.kind = Kind::Cancel;
         if (link_ && !send(cancel, {}, g.chunk_deadline)) return finish(Answer::End::kFailed);
-        stage_.end(session);
-        session = link_ ? 0 : next_session_++;  // with a link: its new OPEN's number
+        {
+          std::lock_guard model(model_mu_);
+          stage_.end(session);
+        }
+        close_stage();  // its answers are not waited for any more
+        session = 0;
+        session = number();
       }
       a.reused = from;
     }
     const uint32_t chunk = stage_.max_rows();
-    uint32_t chunks = 0;
+    const uint32_t ahead = conversations_ > 1 ? kChunksAhead : UINT32_MAX;
+    uint32_t unanswered = 0;
     uint64_t last_pos = from;
     for (uint64_t pos = from; pos < prompt.size(); pos += chunk) {
+      for (; link_ && unanswered >= ahead; --unanswered) {
+        if (!acknowledged()) return finish(Answer::End::kFailed);
+      }
+      if (cancelled()) {
+        // The chunks sent are answered first. A CANCEL queued behind their rows could reach the next stage after the
+        // OPEN of the conversation that takes this place, which would then find no session free.
+        for (; link_ && unanswered; --unanswered) {
+          if (!acknowledged()) break;
+        }
+        return finish(Answer::End::kFailed);
+      }
       const uint32_t n = uint32_t(std::min<uint64_t>(chunk, prompt.size() - pos));
       last_pos = pos;
       if (!run(prompt.data() + pos, n, pos + n == prompt.size(), false, g.chunk_deadline)) {
         return finish(Answer::End::kFailed);
       }
-      if (reuse_) reuse_->after_run(session, prompt, pos + n);
-      ++chunks;
-    }
-    // Every chunk but the last is answered by an ACK (stage 1 took it), the last by the prompt's pick.
-    for (uint32_t i = 0; link_ && i + 1 < chunks; ++i) {
-      Message m;
-      if (!wait_answer(session, epoch, g.chunk_deadline, &m, &a)) return finish(Answer::End::kFailed);
-      if (m.h.kind != Kind::Ack) {
-        a.code = Code::kProtocol;
-        a.why = std::string("stage 1 answered ") + link::kind_name(m.h.kind) + " where ACK was due";
-        return finish(Answer::End::kFailed);
+      if (reuse_) {
+        std::lock_guard model(model_mu_);
+        reuse_->after_run(session, prompt, pos + n);
       }
+      ++unanswered;
+    }
+    // Every chunk but the last is answered by an ACK, the last by the prompt's pick.
+    for (; link_ && unanswered > 1; --unanswered) {
+      if (!acknowledged()) return finish(Answer::End::kFailed);
     }
     std::vector<Pick> picks;    // the picks to emit, in order
     std::vector<uint32_t> drafts;  // the head's drafts after the last of them
@@ -472,7 +541,11 @@ void Driver::converse(const std::vector<uint32_t>& prompt, const GenerateConfig&
       }
       // The rows past the committed position were rejected drafts: this stage drops them; the stage with the head
       // dropped its own before it answered (head_answer).
-      if (stage_.position(session) > pos) stage_.rewind(session, pos);
+      if (cancelled()) return finish(Answer::End::kFailed);
+      {
+        std::lock_guard model(model_mu_);
+        if (stage_.position(session) > pos) stage_.rewind(session, pos);
+      }
       batch.assign(1, next);
       batch.insert(batch.end(), drafts.begin(), drafts.end());
       const uint32_t n = uint32_t(batch.size());
