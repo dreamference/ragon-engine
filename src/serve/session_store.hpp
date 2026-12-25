@@ -10,9 +10,11 @@
 //   blocks  b<index>-<ids hash>-<crc>.blk  2048 KV rows each (128 MiB in bf16), named by the ids up to their end and
 //           by their bytes: conversations with a common head share its blocks (a second turn writes only what is new),
 //           and two forward paths that left different bits for the same ids never share a file.
-//   records <ids hash>-<length>.rec        one saved conversation: its ids, its block names, its KV rows past the last
-//           whole block and its state, with a CRC32C a 64 MiB segment.
-// A load proves the record matches before anything is used: the namespace, the record's ids equal to the prompt's
+//   records <ids hash>-<length>.rec        one saved conversation: its share scope, its ids, its block names, its KV rows
+//           past the last whole block and its state, with a CRC32C a 64 MiB segment.
+// Every ids hash starts from the share scope, and a record is found only for a request of its own scope: the same prompt
+// in two scopes is two records and shares no block, which costs its bytes twice.
+// A load proves the record matches before anything is used: the namespace, the record's scope, its ids equal to the prompt's
 // head, each block's own ids and predecessor equal to the record's, every segment's CRC32C. A refused record is
 // deleted and the prompt is read as without it; the reason is logged.
 //
@@ -71,11 +73,11 @@ class SessionStore {
   };
 
   explicit SessionStore(const Options& o);
-  // The longest record whose ids are the head of ids, at least min_pos long.
-  Found find(const std::vector<uint32_t>& ids, size_t min_pos) const;
-  bool has(const uint32_t* ids, size_t n) const;
+  // The longest record of the share scope whose ids are the head of ids, at least min_pos long.
+  Found find(const std::vector<uint32_t>& ids, uint64_t scope, size_t min_pos) const;
+  bool has(const uint32_t* ids, size_t n, uint64_t scope) const;
   // Saves ids[0, n) with the bytes io names; "" or why it was not saved (the store unchanged but for GC).
-  std::string save(const uint32_t* ids, size_t n, const StoreIo& io, Stats* st = nullptr);
+  std::string save(const uint32_t* ids, size_t n, uint64_t scope, const StoreIo& io, Stats* st = nullptr);
   // Reads record name into io after checking it against ids (the prompt, at least the record's length); "" or why
   // it was refused (then the record is deleted; io's bytes are undefined).
   std::string load(const std::string& name, const std::vector<uint32_t>& ids, StoreIo& io, Stats* st = nullptr);
@@ -89,6 +91,7 @@ class SessionStore {
  private:
   struct Rec {
     std::string name;
+    uint64_t scope = 0;
     std::vector<uint32_t> ids;
     std::vector<std::string> blocks;
     uint64_t size = 0;
