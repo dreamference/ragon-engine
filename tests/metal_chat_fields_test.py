@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -23,7 +24,7 @@ sys.dont_write_bytecode = True
 
 import tiny_recall as tiny  # noqa: E402
 
-CHAT, CONTEXT = "/v1/chat/completions", 4096
+CHAT, CONTEXT, NAME = "/v1/chat/completions", 4096, "tiny"
 NO_THINKING = {"enable_thinking": False}
 # Runs of the alphabet: the drafter is right inside a run and wrong at its end; from the second lap on the answer repeats
 # itself, so the context lookup proposes it.
@@ -62,13 +63,17 @@ class Client:
         self.port, self.log = port, log
 
     def post(self, path, body):
+        status, text = self.reply(path, body)
+        assert status == 200, f"{path}: {status} {text[:300]}"
+        return text
+
+    def reply(self, path, body):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=60)
         c.request("POST", path, json.dumps(body), {"Content-Type": "application/json"})
         reply = c.getresponse()
         text = reply.read().decode()
         c.close()
-        assert reply.status == 200, f"{path}: {reply.status} {text[:300]}"
-        return text
+        return reply.status, text
 
     def ask(self, records, **fields):
         return json.loads(self.post(CHAT, body(records, **fields)))
@@ -87,16 +92,18 @@ def body(records, **fields):
 
 
 @contextmanager
-def serve(model, *flags, structured=False):
+def serve(model, *flags, **more_env):
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
     log = model / "serve.log"
     env = {k: v for k, v in os.environ.items() if not k.startswith("RAGON_")}
-    env.update(RAGON_METAL_PROJ="fp8", RAGON_DRAFT_HEAD="full", RAGON_STRUCTURED=str(int(structured)))  # the model's weights
+    env.update(RAGON_METAL_PROJ="fp8", RAGON_DRAFT_HEAD="full", RAGON_STRUCTURED="0")  # the model's weights
+    env.update(more_env)
     with open(log, "w") as out:
         proc = subprocess.Popen([sys.argv[1], "--model", model, "--port", str(port), "--sessions", "2", "--max-context", str(CONTEXT),
-                                 "--host-reserve-mb", "0", "--admit-reserve-mb", "0", *flags], stdout=out, stderr=out, env=env)
+                                 "--served-model-name", NAME, "--host-reserve-mb", "0", "--admit-reserve-mb", "0", *flags],
+                                stdout=out, stderr=out, env=env)
     try:
         end = time.monotonic() + 60
         while "listening on" not in log.read_text():
@@ -131,6 +138,38 @@ def a_thinking_budget(client):
                 equal((message.get("reasoning_content", ""), message["content"]), want, f"budget {budget} {more}")
             equal(result["usage"]["completion_tokens_details"]["reasoning_tokens"],
                   more.get("n", 1) * (thought if budget is None else budget + 1), f"reasoning tokens, budget {budget} {more}")
+
+
+def budgets_at_once(client):
+    """Each request keeps to its own budget while the others wait or run."""
+    budgets = [0, 20, None, 3, 27, 1]
+    with ThreadPoolExecutor(len(budgets)) as pool:
+        results = list(pool.map(lambda budget: client.ask(LOOP, thinking_token_budget=budget), budgets))
+    for budget, result in zip(budgets, results):
+        equal(result["choices"][0]["message"].get("reasoning_content", ""), tiny.walk(LOOP, 60 if budget is None else budget),
+              f"budget {budget} among {budgets}")
+
+
+def refused(client, path, status, code, words, **fields):
+    got, text = client.reply(path, body(LOOP, **fields))
+    error = json.loads(text).get("error", {})
+    equal((got, error.get("code")), (status, code), f"{path} with {fields}")
+    assert words in error["message"], f"{path} with {fields}: {error}"
+
+
+def adapter_names(client):
+    """The Metal model loads no adapter: one on this model is a 400, one on another model an unknown model."""
+    for path in (CHAT, "/tokenize"):
+        refused(client, path, 404, "model_not_found", "other+notes", model="other+notes")
+        refused(client, path, 400, None, "adapters are not supported", model=NAME + "+notes")
+
+
+def a_budget_it_cannot_keep(client):
+    """Refused, and only while the model thinks: without thinking the field changes nothing."""
+    why = "RAGON_METAL_IGNORE_EOS" if "END TOKENS BANNED" in client.log.read_text() else "no </think> token"
+    refused(client, CHAT, 400, None, why, thinking_token_budget=3)
+    client.ask(LOOP, thinking_token_budget=3, chat_template_kwargs=NO_THINKING)
+    client.ask(LOOP)
 
 
 def the_matched_stop(client):
@@ -174,15 +213,21 @@ def drafts_were_taken(client):
 def main():
     failed = 0
     with tempfile.TemporaryDirectory() as d:
-        loop, call = write_models(Path(d) / "loop"), write_models(Path(d) / "call", WORDS)
-        runs = [(loop, False, [the_token_count, a_thinking_budget, the_matched_stop]), (call, False, [tool_arguments_in_pieces])]
+        loop, call, no_tag = write_models(Path(d) / "loop"), write_models(Path(d) / "call", WORDS), write_models(Path(d) / "no_tag")
+        file = no_tag / "tokenizer.json"  # a model whose tokenizer has no "</think>"
+        file.write_text(file.read_text().replace('"</think>"', '"<not a tag>"'))
+        both = [], ["--draft"]
+        runs = [(loop, both, {}, [the_token_count, a_thinking_budget, budgets_at_once, the_matched_stop, adapter_names]),
+                (call, both, {}, [tool_arguments_in_pieces]),
+                (no_tag, [[]], {}, [a_budget_it_cannot_keep]),
+                (loop, [[]], {"RAGON_METAL_IGNORE_EOS": "1"}, [a_budget_it_cannot_keep])]
         if "--grammar" in sys.argv[2:]:
-            runs.append((loop, True, [a_budget_then_a_grammar]))
-        for model, structured, cases in runs:
-            for flags in ([], ["--draft", str(model / "drafter")]):
-                with serve(model, *flags, structured=structured) as client:
+            runs.append((loop, both, {"RAGON_STRUCTURED": "1"}, [a_budget_then_a_grammar]))
+        for model, drafting, env, cases in runs:
+            for flags in drafting:
+                with serve(model, *flags, *[str(model / "drafter")] * bool(flags), **env) as client:
                     for case in cases + [drafts_were_taken] * bool(flags):
-                        name = f"{case.__name__} ({'drafter' if flags else 'plain'})"
+                        name = f"{case.__name__} ({', '.join(['drafter' if flags else 'plain', *env])})"
                         try:
                             case(client)
                             print(f"ok      {name}")
