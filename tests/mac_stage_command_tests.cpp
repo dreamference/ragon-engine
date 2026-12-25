@@ -453,9 +453,10 @@ void built(const std::string& own, const std::string& command) {
     check(r.code == 0 && is_small(json::parse(r.out).at("projection")) ? "" : "exit " + std::to_string(r.code) + " " + r.out,
           "switch on: stage " + std::to_string(s) + " gives its first projection");
   }
-  const Run low = shell("FIXTURE_HOST_MIB=31202 RAGON_ADVISOR_MAC_CHAIN=1 " + own + args + "0 2>&1");
-  check(low.code == kLowMemoryExit && has(low.out, "only 31202 MiB is available") ? "" : "exit " + std::to_string(low.code) + " " + low.out,
-        "31,202 MiB available: refused");
+  // Stage 0 needs 8,193 MiB beside a reserve of 16,384 MiB (a 64 GB Mac) or more: one MiB short there, more on a larger one.
+  const Run low = shell("FIXTURE_HOST_MIB=24576 RAGON_ADVISOR_MAC_CHAIN=1 " + own + args + "0 2>&1");
+  check(low.code == kLowMemoryExit && has(low.out, "only 24576 MiB is available") ? "" : "exit " + std::to_string(low.code) + " " + low.out,
+        "24,576 MiB available: refused");
   const fs::path err = d.path / "stderr";
   const Run real = shell("RAGON_ADVISOR_MAC_CHAIN=1 " + command + args + "0 2>'" + err.string() + "'");
   const bool pressure = shell("sysctl -n kern.memorystatus_vm_pressure_level").out != "1\n";
