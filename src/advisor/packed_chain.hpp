@@ -1,9 +1,14 @@
-// The two packed halves over the stage link: who may meet, and the loop that answers one job a line on stage 0.
+// The two packed halves over the stage link: who may meet, and the lines a stage reads and writes while it is loaded.
 #pragma once
+#include <condition_variable>
+#include <functional>
 #include <iostream>
+#include <mutex>
+#include <optional>
+#include <thread>
 
-#include "advisor/pair.hpp"
 #include "advisor/packed_plan.hpp"
+#include "advisor/pair.hpp"
 
 namespace ragon::advisor::packed {
 // HELLO refuses a peer that differs in the program, the pack or the plan.
@@ -17,18 +22,77 @@ inline link::Identity chain_identity(const StageModel& stage, const std::string&
   return me;
 }
 
-// {"id":..., "tokens":[...], "max_new":N}
+// One JSON object a line, from any thread.
+class ChainLines {
+ public:
+  explicit ChainLines(std::ostream& out) : out_(out) {}
+  void say(const Json& line) {
+    std::lock_guard lock(mu_);
+    out_ << line.dump(-1, ' ', false, Json::error_handler_t::replace) << std::endl;
+    check(bool(out_), "nobody reads the stage's lines");
+  }
+
+ private:
+  std::mutex mu_;
+  std::ostream& out_;
+};
+
+// Says {"state":"up"} or {"state":"down","why":...} at once and at every change of the link.
+class LinkWatch {
+ public:
+  LinkWatch(const link::Link& link, ChainLines& lines)
+      : thread_([this, &link, &lines] {
+          std::optional<bool> said;
+          std::unique_lock lock(mu_);
+          do {
+            const bool up = link.epoch() != 0;
+            if (said == up) continue;
+            said = up;
+            Json line{{"state", up ? "up" : "down"}};
+            if (!up) line["why"] = link.stats().last_failure;
+            try {
+              lines.say(line);
+            } catch (const std::exception&) {
+              return;  // the stage goes on without a reader
+            }
+          } while (!stop_.wait_for(lock, link::Ms(200), [this] { return stopped_; }));
+        }) {}
+  ~LinkWatch() {
+    {
+      std::lock_guard lock(mu_);
+      stopped_ = true;
+    }
+    stop_.notify_all();
+    thread_.join();
+  }
+
+ private:
+  std::mutex mu_;
+  std::condition_variable stop_;
+  bool stopped_ = false;
+  std::thread thread_;
+};
+
+// How a chat becomes tokens and an answer's tokens become text. A stage without a tokenizer takes token jobs alone.
+struct ChatText {
+  std::function<std::vector<int>(const nlohmann::ordered_json& messages)> render;
+  std::function<std::string(const std::vector<int>& answer)> read;
+};
+
+// {"id":..., "tokens":[...] or "messages":[...], "max_new":N}
 struct ChainJob {
-  std::string id;
   std::vector<uint32_t> tokens;
   GenerateConfig config;
-  ChainJob(const Json& line, uint32_t vocabulary, std::vector<uint32_t> stop) : id(line.at("id").get<std::string>()) {
-    const auto& prompt = line.at("tokens");
+  bool chat = false;
+  ChainJob(const nlohmann::ordered_json& line, uint32_t vocabulary, const ChatText* text, std::vector<uint32_t> stop)
+      : chat(line.contains("messages")) {
     const auto& most = line.at("max_new");
-    check(prompt.is_array() && !prompt.empty() && most.is_number_unsigned() && most > 0 && most <= UINT32_MAX,
-          "a job holds a prompt and at least one new token");
+    check(most.is_number_unsigned() && most > 0 && most <= UINT32_MAX, "a job asks for at least one new token");
+    check(!chat || text, "this stage was started without a tokenizer");
+    const auto prompt = chat ? nlohmann::ordered_json(text->render(line.at("messages"))) : line.at("tokens");
+    check(prompt.is_array() && !prompt.empty(), "a job holds a prompt");
     for (const auto& t : prompt) {
-      check(t.is_number_unsigned() && t < vocabulary, "token outside vocabulary");
+      check(t.is_number_integer() && t >= 0 && t < vocabulary, "token outside vocabulary");
       tokens.push_back(t.get<uint32_t>());
     }
     config.max_new = most.get<uint32_t>();
@@ -36,23 +100,24 @@ struct ChainJob {
   }
 };
 
-// Answers each line of `in` by one line on `out` until `in` ends: {"id","ids","digests","end",...}, or {"id","error",
-// "why"} when the answer failed. A lost peer fails its answer only; the next job waits up to `up_wait` for the link.
-// `link` is null when the stage holds the whole model.
-inline void answer_jobs(StageModel& stage, link::Link* link, const std::vector<uint32_t>& stop, std::istream& in,
-                        std::ostream& out, link::Ms up_wait) {
+// Answers each line of `in` by one line until `in` ends: {"id","ids","digests","end",...}, with "text" for a chat, or
+// {"id","error","why"} when the answer failed. A lost peer fails its answer only; the next job waits up to `up_wait` for
+// the link. `link` is null when the stage holds the whole model.
+inline void answer_jobs(StageModel& stage, link::Link* link, const std::vector<uint32_t>& stop, const ChatText* text,
+                        std::istream& in, ChainLines& lines, link::Ms up_wait) {
   Driver driver(stage, link);
   for (std::string line; std::getline(in, line);) {
     Json said;
     try {
-      const auto request = Json::parse(line);
-      said["id"] = request.at("id");
-      const ChainJob job(request, stage.vocab(), stop);
+      const auto request = nlohmann::ordered_json::parse(line);
+      said["id"] = request.at("id").get<std::string>();
+      const ChainJob job(request, stage.vocab(), text, stop);
       if (link) link->wait_up(up_wait);
       const Answer a = driver.generate(job.tokens, job.config);
       if (a.end == Answer::End::kFailed) {
         said["error"] = link::code_name(a.code), said["why"] = a.why;
       } else {
+        if (job.chat) said["text"] = text->read({a.tokens.begin(), a.tokens.end()});
         said["ids"] = a.tokens;
         said["digests"] = Json::array();
         for (const auto& p : a.picks) said["digests"].push_back(p.digest);
@@ -60,9 +125,10 @@ inline void answer_jobs(StageModel& stage, link::Link* link, const std::vector<u
         said["prefill_ms"] = a.prefill_ms, said["decode_ms"] = a.decode_ms;
       }
     } catch (const std::exception& e) {
-      said["error"] = "bad_job", said["why"] = e.what();
+      const auto id = said.value("id", Json());
+      said = Json{{"id", id}, {"error", "bad_job"}, {"why", e.what()}};
     }
-    check(bool(out << said.dump(-1, ' ', false, Json::error_handler_t::replace) << std::endl), "the answer has no reader");
+    lines.say(said);
   }
 }
 }  // namespace ragon::advisor::packed

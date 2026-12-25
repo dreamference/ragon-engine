@@ -1,11 +1,17 @@
-// The single-stage Windows bring-up command. The launcher supplies the product feature decision.
+// One half of the Windows pair: its checks alone, and the stage that serves (docs/advisor-packed-windows.md). The caller
+// supplies the product feature decision.
 #include <chrono>
 #include <cstdlib>
 #include <set>
 
+#include "advisor/packed_chain.hpp"
 #include "advisor/packed_device.cuh"
 #include "advisor/packed_preflight.hpp"
 #include "advisor/packed_probe.hpp"
+#include "advisor/packed_stage.hpp"
+#ifdef RAGON_TOKENIZER
+#include "packed_chat.hpp"
+#endif
 #if defined(_WIN32) && defined(RAGON_BACKEND_HIP)
 #include "advisor/windows_memory.hpp"
 #endif
@@ -89,13 +95,57 @@ fs::path own_executable() {
   return fs::read_symlink("/proc/self/exe");
 #endif
 }
+// The link, the stop set and the tokenizer of a stage that serves.
+class Serving {
+ public:
+  Serving(const std::map<std::string, std::string>& args, int stage)
+      : stop_(stop_set(args.at("--ckpt"))), stage_(stage) {
+    check(!stop_.empty(), "the pack names no stop token");
+    const std::string at = args.at(stage ? "--listen" : "--peer");
+    const auto colon = at.rfind(':');
+    check(colon != at.npos, "an address is HOST:PORT");
+    link_.listen = stage == 1;
+    link_.host = at.substr(0, colon);
+    const int port = std::stoi(at.substr(colon + 1));
+    check(port >= 0 && port <= 65535, "invalid port");
+    link_.port = uint16_t(port);
+    link_.key = link::load_own_key(args.at("--link-key"));
+    link_.pinned = link::load_pinned_keys(args.at("--link-peers"));
+    if (args.contains("--tokenizer")) {
+#ifdef RAGON_TOKENIZER
+      text_ = chat_text(args.at("--tokenizer"));
+#else
+      throw std::runtime_error("this build has no tokenizer");
+#endif
+    }
+  }
+  void run(StageModel& model, const std::string& build, const std::string& pin) {
+    ChainLines lines(std::cout);
+    lines.say({{"state", "loaded"}});
+    link_.me = chain_identity(model, build, pin);
+    link::Link link(link_);
+    if (stage_) lines.say({{"state", "listening"}, {"port", link.port()}});
+    const LinkWatch watch(link, lines);
+    if (stage_)
+      StageServer(model, link, 1).run();
+    else
+      answer_jobs(model, &link, stop_, text_ ? &*text_ : nullptr, std::cin, lines, link::Ms(30000));
+  }
+
+ private:
+  std::vector<uint32_t> stop_;
+  int stage_;
+  link::LinkConfig link_;
+  std::optional<ChatText> text_;
+};
 }  // namespace
 int main(int argc, char** argv) try {
   const char* feature = std::getenv("RAGON_ADVISOR_WINDOWS_PAIR");
   check(feature && std::string(feature) == "1", "packed advisor requires [features] advisor_windows_pair = true");
   const std::set<std::string> options{"--stage",          "--stage-cuts", "--manifest-sha256", "--ckpt",
                                       "--peer-preflight", "--mode",       "--reference",       "--reference-sha256",
-                                      "--work",           "--minutes"};
+                                      "--work",           "--minutes",    "--listen",          "--peer",
+                                      "--link-key",       "--link-peers", "--tokenizer"};
   std::map<std::string, std::string> args;
   for (int i = 1; i < argc; i += 2) {
     check(i + 1 < argc && options.contains(argv[i]) && args.emplace(argv[i], argv[i + 1]).second,
@@ -114,17 +164,29 @@ int main(int argc, char** argv) try {
     std::cout << record.dump() << "\n";
     return 0;
   }
-  check(mode == "load" || mode == "half", "invalid packed probe mode");
+  const bool serves = mode == (stage ? "serve" : "drive");
+  check(serves || mode == "load" || mode == "half", "invalid packed stage mode");
   const auto began = std::chrono::steady_clock::now();
-  const auto peer_path = fs::path(args.at("--peer-preflight"));
-  check(fs::file_size(peer_path) <= 65536, "invalid preflight record");
-  std::ifstream peer(peer_path);
-  const auto receipt = Json::parse(peer);
-  verify_packed_peer(receipt, 1 - stage, pin, now(), machine);
+  // A check loads only when the other box could load too. A stage that serves goes by its own box alone: when it starts
+  // again, the other one is loaded and has no room to report.
+  Json receipt;
+  auto verify_peer = [&] {
+    if (!serves) verify_packed_peer(receipt, 1 - stage, pin, now(), machine);
+  };
+  if (!serves) {
+    const auto peer_path = fs::path(args.at("--peer-preflight"));
+    check(fs::file_size(peer_path) <= 65536, "invalid preflight record");
+    std::ifstream peer(peer_path);
+    receipt = Json::parse(peer);
+  }
+  verify_peer();
+  // What a stage that serves needs besides its half is read before the load.
+  std::optional<Serving> serving;
+  if (serves) serving.emplace(args, stage);
   auto half = PackedHalf::open(args.at("--ckpt"), stage, pin);
   half.verify_inventory();
   StageLease lease;
-  verify_packed_peer(receipt, 1 - stage, pin, now(), machine);
+  verify_peer();
   PackedPressure pressure;
   size_t before_pin = 0;
   std::vector<size_t> after_pins;
@@ -195,6 +257,17 @@ int main(int argc, char** argv) try {
              {"shared_bytes_after_pin", after_pins}});
     check(pressure.peak_dedicated_mb - initial <= planned_mb + 256, "the peak is more than 256 MiB above the plan");
   };
+  if (serves) {
+    std::ifstream config(fs::path(args.at("--ckpt")) / "config.json");
+    // One 65,536-token session, as the plan's cache() holds.
+    const StagePlan plan(half, Json::parse(config), 65536, StagePlan::kChunk);
+    admit(0);
+    return loaded([&](const PackedDevice& dst, Workspace space) {
+      PackedStage model(half, dst, plan, space, Device{DeviceLaunch{}, read, write, packed_zero});
+      serving->run(model, file_sha256(own_executable()), pin);
+      return 0;
+    });
+  }
   if (mode != "half") {
     admit(0);
     const int result = loaded([](const PackedDevice&, Workspace) { return 0; });

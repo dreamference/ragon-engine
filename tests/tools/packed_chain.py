@@ -7,10 +7,10 @@ packed_chain.py --packs DIR         only write the two packs, the jobs and their
 import hashlib
 import json
 import random
-import re
 import subprocess
 import sys
 import tempfile
+import threading
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -57,6 +57,11 @@ class Chain:
         for name in ("a", "b"):
             subprocess.run([keygen, "-q", "-t", "ed25519", "-N", "", "-C", name, "-f", root / name], check=True)  # fmt: skip
 
+    def end(self):
+        for process in self.started:
+            process.kill()
+            process.wait()
+
     def run(self, *args, jobs=()):
         return subprocess.run([self.probe, *args], input=lines(jobs), capture_output=True, text=True, check=False)  # fmt: skip
 
@@ -71,39 +76,63 @@ class Chain:
             stdout=subprocess.PIPE, text=True,
         )  # fmt: skip
         self.started.append(stage)
-        return stage, int(re.search(r"on port (\d+)", stage.stdout.readline())[1])
+        listening = json.loads(stage.stdout.readline())
+        assert listening["state"] == "listening", listening
+        return stage, listening["port"]
 
     def drive(self, port):
-        driver = subprocess.Popen(
+        front = subprocess.Popen(
             [self.probe, "drive", self.root / "pack0", self.pins[0], f"127.0.0.1:{port}", self.root / "a", self.root / "b.pub"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
         )  # fmt: skip
-        self.started.append(driver)
-        return driver
+        self.started.append(front)
+        return Front(front)
 
 
-def ask(driver, job):
-    driver.stdin.write(lines([job]))
-    driver.stdin.flush()
-    return json.loads(driver.stdout.readline())
+class Front:
+    """Stage 0's lines: its answers, and the last state of the link."""
+
+    def __init__(self, process):
+        self.process, self.state = process, None
+
+    def line(self):
+        said = json.loads(self.process.stdout.readline())
+        self.state = said.get("state", self.state)
+        return said
+
+    def ask(self, job):
+        self.process.stdin.write(lines([job]))
+        self.process.stdin.flush()
+        while "state" in (said := self.line()):
+            pass
+        return said
+
+    def wait(self, state):
+        while self.state != state:
+            self.line()
 
 
 def over_the_link(chain):
     want = chain.single(JOBS)
     assert [len(want[j["id"]]["ids"]) for j in JOBS] == [j["max_new"] for j in JOBS], want
+    words = [{"role": "user", "content": "x" * t} for t in JOBS[1]["tokens"]]
+    chat = chain.single([{"id": "chat", "messages": words, "max_new": 20}])["chat"]
+    assert chat["ids"] == want["p5"]["ids"] and chat["text"] == "20 tokens", chat
     assert len({t for a in want.values() for t in a["ids"]}) > 8, "the answers show nothing"
     stage, port = chain.serve()
     # The first driver goes away between two answers. The second finds the one conversation free.
     for jobs in (JOBS[:2], JOBS):
         driver = chain.drive(port)
-        got = {j["id"]: ask(driver, j) for j in jobs}
-        bad = ask(driver, {"id": "bad", "tokens": [64], "max_new": 1})
+        got = {j["id"]: driver.ask(j) for j in jobs}
+        bad = driver.ask({"id": "bad", "tokens": [64], "max_new": 1})
         assert bad["error"] == "bad_job" and "vocabulary" in bad["why"], bad
-        long = ask(driver, JOBS[3] | {"id": "long", "max_new": 30})
+        chat = driver.ask({"id": "chat", "messages": [], "max_new": 1})
+        assert "without a tokenizer" in chat["why"], chat
+        long = driver.ask(JOBS[3] | {"id": "long", "max_new": 30})
         assert "context" in long.get("why", ""), long
         assert all(same(got[j["id"]], want[j["id"]]) for j in jobs), (got, want)
-        driver.kill()
-        driver.wait()
+        driver.process.kill()
+        driver.process.wait()
     stage.kill()
     stage.wait()
     return "the chain gives the single process's tokens and digests, for two drivers in turn"
@@ -117,17 +146,20 @@ def stage_lost(chain):
     stage, port = chain.serve(0, str(prompt_runs - 2))
     driver = chain.drive(port)
     for dies in (str(prompt_runs + 9), None):
-        lost = ask(driver, job)
+        driver.wait("up")
+        lost = driver.ask(job)
         assert "ids" not in lost and lost["error"] == "advisor_peer_lost", lost
         assert stage.wait() == 9
+        driver.wait("down")
         stage, _ = chain.serve(port, *([dies] if dies else []))
-    after = ask(driver, job)
+    after = driver.ask(job)
     assert same(after, want[job["id"]]), (after, want)
-    driver.stdin.close()
-    assert driver.wait() == 0
+    driver.wait("up")
+    driver.process.stdin.close()
+    assert driver.process.wait() == 0
     stage.kill()
     stage.wait()
-    return "a stage lost in the prompt and in the decode steps fails that answer only; the next is right"
+    return "a stage lost in the prompt and in the decode steps fails that answer only; the next is right, and the link's state is said each time"
 
 
 def references(chain):
@@ -150,14 +182,16 @@ def main():
     probe, keygen = sys.argv[1:3]
     with tempfile.TemporaryDirectory() as tmp:
         chain = Chain(probe, keygen, Path(tmp))
+        # A stage that says nothing more is ended, so that the test fails and does not wait.
+        silent = threading.Timer(30, chain.end)
+        silent.start()
         try:
             with ThreadPoolExecutor() as pool:
                 for said in pool.map(lambda case: case(chain), (references, over_the_link, stage_lost)):
                     print(said)
         finally:
-            for process in chain.started:
-                process.kill()
-                process.wait()
+            silent.cancel()
+            chain.end()
 
 
 if __name__ == "__main__":

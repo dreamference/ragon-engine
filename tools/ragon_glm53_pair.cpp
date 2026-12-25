@@ -149,26 +149,6 @@ void layer_range(const std::string& s, int* a, int* b) {
   *b = std::stoi(s.substr(dash + 1));
 }
 
-// The stop set: generation_config.json's eos_token_id (GLM-5.3-Flash: 154820, 154827, 154829), else config.json's.
-std::vector<uint32_t> stop_set(const std::string& dir) {
-  for (const char* f : {"/generation_config.json", "/config.json"}) {
-    std::ifstream in(dir + f);
-    if (!in) continue;
-    const nlohmann::json j = nlohmann::json::parse(in);
-    const nlohmann::json* e = j.contains("eos_token_id") ? &j["eos_token_id"] : nullptr;
-    if (!e && j.contains("text_config") && j["text_config"].contains("eos_token_id")) e = &j["text_config"]["eos_token_id"];
-    if (!e || e->is_null()) continue;
-    std::vector<uint32_t> out;
-    if (e->is_array()) {
-      for (const auto& v : *e) out.push_back(v.get<uint32_t>());
-    } else {
-      out.push_back(e->get<uint32_t>());
-    }
-    return out;
-  }
-  return {};
-}
-
 // The decoder layers in the checkpoint's config.json (text_config's when it has one).
 int config_layers(const std::string& dir) {
   const nlohmann::json c = nlohmann::json::parse(read_file(dir + "/config.json"));
@@ -336,7 +316,7 @@ Plan plan_for(const std::map<std::string, std::string>& a, int last, int max_chu
   }
   p.run = ragon::advisor::run_identity(pair_settings(a, last + 1, max_chunk, checkpoint),
                                        ragon::advisor::file_sha256(image_path()));
-  p.run["stop"] = stop_set(a.at("--ckpt"));
+  p.run["stop"] = ragon::advisor::stop_set(a.at("--ckpt"));
   if (a.count("--force")) p.run["force"] = ragon::advisor::file_sha256(a.at("--force"));
   if (a.count("--draft") && std::stoi(a.at("--draft")) > 0) p.run["draft"] = std::stoi(a.at("--draft"));
   if (a.count("--out")) {
