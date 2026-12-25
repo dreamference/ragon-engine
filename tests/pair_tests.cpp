@@ -1592,6 +1592,125 @@ void test_silent_peer() {
   }
 }
 
+// The port of a stage on localhost, in use on any one address localhost has here: the stage does not start and names
+// that address. The system's own name and sockets, so that Windows, with its own errors for this, runs it too.
+void test_listen_in_use() {
+  const OwnKey k0 = key(), k1 = key();
+  const auto stage = [&](uint16_t port, std::string* why) -> std::unique_ptr<Link> {
+    auto c = config(1, true, k1, k0, port);
+    c.host = "localhost";
+    c.handshake_timeout = Ms(1000);
+    try {
+      return std::make_unique<Link>(c);
+    } catch (const std::exception& e) {
+      *why = e.what();
+      return nullptr;
+    }
+  };
+  // Another program's hold on one address, or on every address of its family; as exclusive as a stage's own.
+  const auto hold = [](const sockaddr_storage& of, bool every, uint16_t port) {
+    sockaddr_storage at = of;
+    auto& v4 = reinterpret_cast<sockaddr_in&>(at);
+    auto& v6 = reinterpret_cast<sockaddr_in6&>(at);
+    const bool six = at.ss_family == AF_INET6;
+    (six ? v6.sin6_port : v4.sin_port) = htons(port);
+    if (every && six) v6.sin6_addr = in6addr_any;
+    if (every && !six) v4.sin_addr.s_addr = htonl(INADDR_ANY);
+    auto fd = net::open(at.ss_family, SOCK_STREAM, 0);
+#ifdef _WIN32
+    net::option(fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, 1);
+#endif
+    if (six) net::option(fd, IPPROTO_IPV6, IPV6_V6ONLY, 1);
+    if (bind(fd, reinterpret_cast<sockaddr*>(&at), six ? sizeof(v6) : sizeof(v4)) == 0) return fd;
+    net::close(fd);
+    return net::invalid;
+  };
+  const auto port_of = [](net::Socket fd) {
+    sockaddr_storage at{};
+    net::Length len = sizeof(at);
+    getsockname(fd, reinterpret_cast<sockaddr*>(&at), &len);
+    return ntohs(at.ss_family == AF_INET6 ? reinterpret_cast<sockaddr_in6&>(at).sin6_port
+                                          : reinterpret_cast<sockaddr_in&>(at).sin_port);
+  };
+  net::start();
+  addrinfo hints{}, *res = nullptr;
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+  hints.ai_flags = AI_PASSIVE;
+  expect(getaddrinfo("localhost", "0", &hints, &res) == 0, "listen in use: localhost has an address");
+  std::vector<std::pair<std::string, sockaddr_storage>> addresses;
+  for (const addrinfo* a = res; a; a = a->ai_next) {
+    char text[NI_MAXHOST] = "";
+    getnameinfo(a->ai_addr, static_cast<net::Length>(a->ai_addrlen), text, sizeof(text), nullptr, 0, NI_NUMERICHOST);
+    sockaddr_storage at{};
+    std::memcpy(&at, a->ai_addr, a->ai_addrlen);
+    const auto fd = hold(at, false, 0);  // an address of the hosts file that this machine does not have
+    if (fd == net::invalid) continue;
+    net::close(fd);
+    addresses.emplace_back(text, at);
+  }
+  if (res) freeaddrinfo(res);
+  if (!addresses.empty()) {
+    // The stage closes a caller that says nothing, so that connection's end lingers on its port. A stage started again
+    // takes the port at once.
+    std::string why = "started";
+    auto s1 = stage(0, &why);
+    expect(s1 != nullptr, "listen in use: a port the system picks: " + why);
+    if (s1) {
+      const uint16_t port = s1->port();
+      sockaddr_storage to = addresses[0].second;  // the one the stage listens on
+      const bool six = to.ss_family == AF_INET6;
+      (six ? reinterpret_cast<sockaddr_in6&>(to).sin6_port : reinterpret_cast<sockaddr_in&>(to).sin_port) = htons(port);
+      const auto fd = net::open(to.ss_family, SOCK_STREAM, 0);
+      net::timeouts(fd, Ms(5000));
+      char byte;
+      expect(connect(fd, reinterpret_cast<sockaddr*>(&to), six ? sizeof(sockaddr_in6) : sizeof(sockaddr_in)) == 0 &&
+                 recv(fd, &byte, 1, 0) == 0,
+             "listen in use: the stage closes a caller first");
+      net::close(fd);
+      s1.reset();
+      s1 = stage(port, &why);
+      expect(s1 != nullptr, "listen in use: a restart takes its port at once: " + why);
+    }
+  }
+  for (const auto& [text, at] : addresses) {
+    for (const bool every : {false, true}) {
+#ifdef __APPLE__
+      // Here a stage may take one address beside a holder of every address, and a peer of that address reaches the stage.
+      if (every) continue;
+#endif
+      net::Socket fd = net::invalid;
+      uint16_t port = 0;
+      for (int i = 0; i < 100 && fd == net::invalid; ++i) {  // a port that is free on every address, held on this one
+        fd = hold(at, every, 0);
+        port = port_of(fd);
+        for (const auto& [name, other] : addresses) {
+          if (name == text || fd == net::invalid) continue;
+          const auto free = hold(other, false, port);
+          if (free == net::invalid) {
+            net::close(fd);
+            fd = net::invalid;
+          } else {
+            net::close(free);
+          }
+        }
+      }
+      const std::string what = "listen in use: localhost, " + text + (every ? " held with every address" : " held");
+      std::string why = "it started";
+      stage(port, &why);
+      expect(fd != net::invalid && why.starts_with("cannot listen on " + text + " port " + std::to_string(port) + ": "),
+             what + ": " + why);
+      expect(!every || why.find("in use") != std::string::npos, what + ": the refusal says that the port is in use");
+      if (fd != net::invalid) net::close(fd);
+      auto s1 = stage(port, &why);
+      auto peer = config(0, false, k0, k1, port);
+      peer.host = "localhost";
+      Link s0(peer);
+      expect(s1 && s0.wait_up(Ms(10000)), what + ": the stage starts once the port is free");
+    }
+  }
+}
+
 // A dialer without memory for its failure's text still names the failure.
 void test_dial_oom() {
   Spared spared;
@@ -6010,7 +6129,8 @@ int main(int argc, char** argv) {
                {"chain-loss", test_chain_loss}, {"chain-relay", test_chain_relay}, {"chain-restart", test_chain_restart},
                {"chain-loss-oom", test_chain_loss_oom}, {"chain-points", test_chain_points},
                {"chain-disconnected", test_chain_disconnected}, {"server-attach-oom", test_server_attach_oom},
-               {"silent-peer", test_silent_peer}, {"dial-oom", test_dial_oom}, {"open-oom", test_open_oom},
+               {"silent-peer", test_silent_peer}, {"listen-in-use", test_listen_in_use},
+               {"dial-oom", test_dial_oom}, {"open-oom", test_open_oom},
                {"chain-wake", test_chain_wake},
                {"chain-backpressure", test_chain_backpressure}, {"dedicated-admission", test_dedicated_admission},
                {"payload", test_picks_payload}, {"single", test_single},   {"pair", test_pair},
