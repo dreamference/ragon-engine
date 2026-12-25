@@ -72,6 +72,21 @@ def an_edit_at_the_end_is_no_eviction(server, log):
     live.check(line, "WARN", "prompt_changed", before, now, reused, (before - 3, 0, "other"))
 
 
+def another_scopes_copy_of_the_prompt_is_not_this_ones(server, log):
+    """Two clients (X-Ragon-Share-Scope) sent the same prompt. The slot of the first is taken: its prompt is evicted, though
+    a slot still holds the second's."""
+    t = live.Thread(server, log, "scoped")
+    prompt = f"#{t.id}" + "a" * 1000
+    one, two = ({"X-Ragon-Share-Scope": f"{t.id}-{client}"} for client in ("one", "two"))
+    before, _, _ = t.complete(prompt, headers=one)
+    server.post("/v1/completions", {"prompt": prompt, "max_tokens": 1}, headers=two)
+    for n in range(3):  # of four slots: the two older conversations', then the first client's
+        server.post("/v1/completions", {"prompt": f"{n}{t.id}" + "b" * 200, "max_tokens": 1})
+    now, reused, _ = t.complete(prompt, headers=one)
+    line, = t.lines(1)
+    live.check(line, "WARN", "evicted", before, now, reused)
+
+
 def a_header_sent_twice_names_nobody(server, log):
     """As on the CUDA server: neither value is taken, so the request in between is none of the conversation's."""
     t = live.Thread(server, log, "twice", in_body=False)
@@ -92,7 +107,7 @@ def a_header_sent_twice_names_nobody(server, log):
 
 CASES = [f for name, f in vars(live).items() if name.startswith("test_") and callable(f)] + [
     a_new_prompt_that_fails_leaves_no_line, a_later_failure_counts_the_forwards_before_it,
-    an_edit_at_the_end_is_no_eviction, a_header_sent_twice_names_nobody]
+    an_edit_at_the_end_is_no_eviction, another_scopes_copy_of_the_prompt_is_not_this_ones, a_header_sent_twice_names_nobody]
 
 
 def main():

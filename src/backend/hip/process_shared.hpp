@@ -1,10 +1,6 @@
 #pragma once
 #include <cstddef>
-#include <cwchar>
-#include <cwctype>
 #include <limits>
-#include <string>
-#include <string_view>
 
 namespace ragon::gpu {
 // A sum of memory readings: -1 when there is none or one of them is invalid. A missing part is different from a valid
@@ -22,34 +18,26 @@ struct UsageSum {
   long long value() const { return found && valid ? total : -1; }
 };
 
-// What this process holds in shared memory, as the Windows process monitor counts it: the sum over every counter
-// instance whose name starts with its PID.
+// The sum over an adapter's segments of one kind, shared memory (`shared`: an aperture) or its own. `read` visits each
+// segment with whether it is an aperture, its bytes and whether they could be read. -1 unless every segment was read: a
+// part left out would count as free memory. The other kind adds 0, so an adapter without a segment of this kind holds
+// 0 bytes there.
 template <class Read>
-long long process_shared_usage(unsigned long pid, Read read) {
-  const std::wstring prefix = L"pid_" + std::to_wstring(pid) + L"_";
-  UsageSum sum;
-  const bool collected =
-      read(L"\\GPU Process Memory(*)\\Shared Usage", [&](std::wstring_view name, long long bytes, bool readable) {
-        if (name.size() < prefix.size()) return;
-        for (size_t i = 0; i < prefix.size(); ++i)
-          if (std::towlower(name[i]) != std::towlower(prefix[i])) return;
-        sum.add(bytes, readable);
-      });
-  return collected ? sum.value() : -1;
-}
-
-// What every process together holds in an adapter's dedicated memory: the sum over its segments (`read` visits each
-// with whether it is shared memory, an aperture, its resident bytes and whether they could be read). -1 unless every
-// segment was read: a part left out would count as free memory. Shared memory adds 0, so an adapter without a dedicated
-// segment holds 0 bytes there.
-template <class Read>
-long long adapter_dedicated_usage(Read read) {
+long long segment_usage(bool shared, Read read) {
   UsageSum sum;
   const bool collected = read([&](bool aperture, long long bytes, bool readable) {
-    sum.add(aperture ? 0 : bytes, readable);
+    sum.add(aperture == shared ? bytes : 0, readable);
   });
   return collected ? sum.value() : -1;
 }
+
+// What this process holds in shared memory: `read` visits the segments with the process's own bytes.
+template <class Read>
+long long process_shared_usage(Read read) { return segment_usage(true, read); }
+
+// What every process together holds in an adapter's dedicated memory: `read` visits the segments with all their bytes.
+template <class Read>
+long long adapter_dedicated_usage(Read read) { return segment_usage(false, read); }
 
 // What gpu::own_memory returns of its two readings, the memory's size (`total`, below 0: unread) and what is in use
 // (`usage`, asked only when there is such memory): *total_b is the size whenever that was read, so that a caller can

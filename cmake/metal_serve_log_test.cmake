@@ -1,6 +1,7 @@
 # host only: the Metal server's own source (src/serve/metal_serve.mm) over a stand-in model (tests/metal_standin), and
-# tests/server/test_cache_break.py, the drive tier's stop and restart (tests/metal_reopen_test.py) and the request spans
-# (tests/metal_request_span_test.py) on it. The CUDA build includes it, for the libraries; a Mac runs the same test on the
+# tests/server/test_cache_break.py, the drive tier's stop and restart (tests/metal_reopen_test.py), the request spans
+# (tests/metal_request_span_test.py) and the share scopes (tests/metal_share_scope_test.py) on it. The CUDA build includes
+# it, for the libraries; a Mac runs the first on the
 # real server. The two Objective-C words in the file are changed: @autoreleasepool is taken out, #import is #include, since
 # GCC warns about it.
 set(metal_serve ${CMAKE_CURRENT_BINARY_DIR}/metal_serve_log_test/metal_serve.cpp)
@@ -19,4 +20,6 @@ add_test(NAME metal_serve_log COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOUR
 add_test(NAME metal_reopen COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/metal_reopen_test.py
          $<TARGET_FILE:ragon-metal-serve-standin>)
 add_test(NAME metal_request_span COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/metal_request_span_test.py
+         $<TARGET_FILE:ragon-metal-serve-standin>)
+add_test(NAME metal_share_scope COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/metal_share_scope_test.py
          $<TARGET_FILE:ragon-metal-serve-standin>)

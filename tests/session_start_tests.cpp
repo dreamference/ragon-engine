@@ -26,12 +26,13 @@ struct S {
   std::vector<int> pos;
   std::vector<char> full;
   bool busy = false;
+  uint64_t scope = 0;
 };
 
-Start start(const std::vector<uint32_t>& ids, const std::vector<S>& ss, bool reopen) {
+Start start(const std::vector<uint32_t>& ids, const std::vector<S>& ss, bool reopen, uint64_t scope = 0) {
   std::vector<StartSlot> v;
-  for (const S& s : ss) v.push_back(StartSlot{&s.fed, &s.pos, &s.full, s.busy});
-  return session_start(ids, v, reopen);
+  for (const S& s : ss) v.push_back(StartSlot{&s.fed, &s.pos, &s.full, s.scope, s.busy});
+  return session_start(ids, scope, v, reopen);
 }
 
 std::vector<uint32_t> seq(int n, uint32_t base = 100) {
@@ -107,6 +108,18 @@ int main() {
   {
     std::vector<S> ss{{p, {32, 31}, {1, 1}}};
     expect(start(p, ss, false).reuse == 31, "off: at most P - 1 kept");
+  }
+  // Only the request's own share scope: no extend, no snapshot and no reopen of another's slot, however long it is.
+  {
+    std::vector<uint32_t> longer = p;
+    longer.push_back(7);
+    std::vector<S> ss{{p, {32, 16}, {1, 1}, false, 5}, {seq(20), {8}, {0}, false, 9}, {p, {32}, {1}, true, 5}};
+    for (const std::vector<uint32_t>& ids : {p, longer}) {
+      expect(start(ids, ss, true, 0).slot == -1 && start(ids, ss, true, 7).slot == -1, "no slot of another scope");
+      expect(start(ids, ss, true, 5).reuse == 32, "its own scope, as before");
+      const Start a = start(ids, ss, true, 9);
+      expect(a.slot == 1 && a.snap == -1 && a.reuse == 20, "its own shorter slot, not another scope's longer one");
+    }
   }
   if (failures) return 1;
   std::printf("session_start: all passed\n");

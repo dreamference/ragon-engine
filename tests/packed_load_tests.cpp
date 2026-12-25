@@ -51,27 +51,30 @@ void must_refuse(const char* reason, F check) {
 
 void check_shared_pressure(StageMemory memory, size_t planned) {
   constexpr long long mib = 1LL << 20;
-  // Windows forced-spill trace, one PID: eng_sh_mb was 0, 5639, 21461, then 30389.
-  // Counter instances below reproduce the monitor's PID filter, including a different PID.
+  // Windows forced-spill trace of one process: its shared memory was 0, 5639, 21461, then 30389 MiB. The kernel's
+  // statistics have one reading per segment, and the process's own memory (30000 MiB here) is no part of the sum.
   auto reading = [&](long long bytes, bool valid = true) {
-    return ragon::gpu::process_shared_usage(12104, [&](std::wstring_view path, auto visit) {
-      if (path != LR"(\GPU Process Memory(*)\Shared Usage)") return false;
-      visit(L"pid_121040_luid_0x00000000_0x00000001_phys_0", 30389 * mib, true);
-      visit(L"pid_12104_luid_0x00000000_0x00000001_phys_0", bytes, valid);
+    return ragon::gpu::process_shared_usage([&](auto visit) {
+      visit(false, 30000 * mib, true);
+      visit(true, bytes, valid);
       return true;
     });
   };
-  require(reading(0) == 0 && reading(5639 * mib) == 5639 * mib, "wrong process shared counter");
-  require(reading(21461 * mib, false) < 0 && reading(-1) < 0, "invalid shared counter accepted");
-  require(ragon::gpu::process_shared_usage(12104, [](auto, auto) { return true; }) < 0,
-          "missing shared counter treated as zero");
-
-  const auto multi = ragon::gpu::process_shared_usage(12104, [&](auto, auto visit) {
-    visit(L"pid_12104_luid_0x00000000_0x00000001_phys_0", 5639 * mib, true);
-    visit(L"pid_12104_luid_0x00000000_0x00000002_phys_0", mib, true);
-    return true;
-  });
-  require(multi == 5640 * mib, "process instances were not summed");
+  require(reading(0) == 0 && reading(5639 * mib) == 5639 * mib, "wrong process shared memory");
+  require(reading(21461 * mib, false) < 0 && reading(-1) < 0, "an invalid shared reading was accepted");
+  require(ragon::gpu::process_shared_usage([](auto) { return true; }) < 0, "no segment was read as zero");
+  require(ragon::gpu::process_shared_usage([](auto) { return false; }) < 0, "a failed query was read as zero");
+  // A segment whose statistics fail does not say whether it is shared: it is no reading, whatever the others hold.
+  require(ragon::gpu::process_shared_usage([&](auto visit) {
+            visit(true, 5639 * mib, true);
+            visit(false, 0, false);
+            return true;
+          }) < 0, "a partial shared usage was accepted");
+  require(ragon::gpu::process_shared_usage([&](auto visit) {
+            visit(true, 5639 * mib, true);
+            visit(true, mib, true);
+            return true;
+          }) == 5640 * mib, "shared segments were not summed");
   // No hardware pin delta has been measured. Exercise both limits of the four-window plan.
   for (size_t pin_growth : {size_t(0), packed_window}) {
     PackedPressure pressure;

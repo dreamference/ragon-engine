@@ -120,6 +120,7 @@ gpu memset_order
 host metal_reopen
 host metal_request_span
 host metal_serve_log
+host metal_share_scope
 host metal_compare metal
 gpu metal_flash_next metal
 gpu metal_flash_next_layers metal
