@@ -28,12 +28,18 @@ class DeviceBlocks : public std::vector<void*> {
   }
   // Frees the newest one: its owner could not fill it.
   void drop_last() {
-    (void)device_free(back());
+    give_back(back());
     pop_back();
   }
   void free_all() {
-    for (void* p : *this) (void)device_free(p);
+    for (void* p : *this) give_back(p);
     clear();
+  }
+
+ private:
+  // The runtime also keeps a failed free as the thread's last error, and the next check of launches would report it.
+  static void give_back(void* p) {
+    if (device_free(p) != kSuccess) (void)last_error();
   }
 };
 

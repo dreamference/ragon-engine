@@ -10,6 +10,8 @@
 #if !defined(RAGON_BACKEND_HIP)
 #include <dlfcn.h>
 #include <nvjpeg.h>
+
+#include "backend/device_blocks.hpp"
 #endif
 
 #include <algorithm>
@@ -84,17 +86,24 @@ void png_read_mem(png_structp png, png_bytep out, png_size_t len) {
   std::memcpy(out, s->p + s->off, len);
   s->off += len;
 }
-DecodedImage decode_png(const std::string& bytes, bool pixels) {
+// What libpng holds for one picture; it goes on every way out, a vector below that finds no memory included.
+struct PngReader {
   // Warnings (an sRGB profile on a grey image, ...) are not errors and not worth a line in the server's log.
   png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, [](png_structp, png_const_charp) {});
   png_infop info = png ? png_create_info_struct(png) : nullptr;
+  PngReader() = default;
+  PngReader(const PngReader&) = delete;
+  PngReader& operator=(const PngReader&) = delete;
+  ~PngReader() { png_destroy_read_struct(&png, &info, nullptr); }
+};
+DecodedImage decode_png(const std::string& bytes, bool pixels) {
+  const PngReader reader;
+  const png_structp png = reader.png;
+  const png_infop info = reader.info;
   if (!png || !info) throw std::runtime_error("libpng: out of memory");
   DecodedImage img;
   std::vector<png_bytep> rows;
-  if (setjmp(png_jmpbuf(png))) {
-    png_destroy_read_struct(&png, &info, nullptr);
-    throw ImageError("the PNG image could not be decoded", "invalid_image");
-  }
+  if (setjmp(png_jmpbuf(png))) throw ImageError("the PNG image could not be decoded", "invalid_image");
   PngSrc src{reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), 0};
   png_set_read_fn(png, &src, png_read_mem);
   png_set_user_limits(png, PNG_UINT_31_MAX, PNG_UINT_31_MAX);  // libpng's own limit off: size_ok is the limit
@@ -102,16 +111,10 @@ DecodedImage decode_png(const std::string& bytes, bool pixels) {
   png_set_keep_unknown_chunks(png, PNG_HANDLE_CHUNK_NEVER, reinterpret_cast<png_const_bytep>("tEXt\0zTXt\0iTXt"), 3);
   png_read_info(png, info);
   const uint32_t w = png_get_image_width(png, info), h = png_get_image_height(png, info);
-  if (!size_ok(w, h)) {
-    png_destroy_read_struct(&png, &info, nullptr);
-    refuse_size(w, h);
-  }
+  if (!size_ok(w, h)) refuse_size(w, h);
   img.width = static_cast<int>(w);
   img.height = static_cast<int>(h);
-  if (!pixels) {
-    png_destroy_read_struct(&png, &info, nullptr);
-    return img;
-  }
+  if (!pixels) return img;
   png_set_expand(png);
   png_set_strip_16(png);
   png_set_gray_to_rgb(png);
@@ -124,7 +127,6 @@ DecodedImage decode_png(const std::string& bytes, bool pixels) {
   for (int y = 0; y < img.height; ++y) rows[y] = img.rgb.data() + size_t(y) * img.width * 3;
   png_read_image(png, rows.data());
   png_read_end(png, nullptr);
-  png_destroy_read_struct(&png, &info, nullptr);
   return img;
 }
 
@@ -152,6 +154,14 @@ struct JpegErr {
   jmp_buf jb;
 };
 void jpeg_fail(j_common_ptr c) { longjmp(reinterpret_cast<JpegErr*>(c->err)->jb, 1); }
+// What libjpeg holds for one picture, a progressive file's whole image included; it goes on every way out.
+struct JpegReader {
+  jpeg_decompress_struct cinfo{};
+  JpegReader() = default;
+  JpegReader(const JpegReader&) = delete;
+  JpegReader& operator=(const JpegReader&) = delete;
+  ~JpegReader() { jpeg_destroy_decompress(&cinfo); }
+};
 
 #if !defined(RAGON_BACKEND_HIP)
 // ---- JPEG on the GPU (nvJPEG, as torchvision.io.decode_jpeg(device="cuda") in production). ----
@@ -204,25 +214,27 @@ bool decode_jpeg_gpu(const std::string& bytes, DecodedImage& img, bool pixels) {
   img.height = h[0];
   if (!pixels) return true;
   const size_t plane = size_t(w[0]) * h[0];
-  uint8_t* d = nullptr;
-  if (gpu::device_alloc(&d, plane * 3) != gpu::kSuccess) {
-    (void)gpu::last_error();
+  // Up to 360 MB each, and both free themselves. The host's comes first: it may throw, and nothing is on the stream yet.
+  std::vector<uint8_t> planar(plane * 3);
+  gpu::DeviceBlocks block;
+  void* d = nullptr;
+  bool good = block.add(&d, plane * 3) == gpu::kSuccess;
+  if (good) {
+    nvjpegImage_t out{};
+    for (int c = 0; c < 3; ++c) {
+      out.channel[c] = static_cast<uint8_t*>(d) + plane * c;
+      out.pitch[c] = static_cast<unsigned>(w[0]);
+    }
+    good = nv.decode(nv.h, nv.st, p, bytes.size(), NVJPEG_OUTPUT_RGB, &out, nv.stream) == NVJPEG_STATUS_SUCCESS &&
+           gpu::memcpy_async(planar.data(), d, plane * 3, gpu::kD2H, nv.stream) == gpu::kSuccess;
+    // Also after a failure: a part of the work may be queued, and it uses the block.
+    good = gpu::stream_sync(nv.stream) == gpu::kSuccess && good;
+    block.free_all();
+  }
+  if (!good) {
+    (void)gpu::last_error();  // the CPU decodes; the next check of launches must not see this
     return false;
   }
-  nvjpegImage_t out{};
-  for (int c = 0; c < 3; ++c) {
-    out.channel[c] = d + plane * c;
-    out.pitch[c] = static_cast<unsigned>(w[0]);
-  }
-  bool good = nv.decode(nv.h, nv.st, p, bytes.size(), NVJPEG_OUTPUT_RGB, &out, nv.stream) == NVJPEG_STATUS_SUCCESS;
-  std::vector<uint8_t> planar;
-  if (good) {
-    planar.resize(plane * 3);
-    good = gpu::memcpy_async(planar.data(), d, plane * 3, gpu::kD2H, nv.stream) == gpu::kSuccess &&
-           gpu::stream_sync(nv.stream) == gpu::kSuccess;
-  }
-  gpu::device_free(d);
-  if (!good) return false;
   img.rgb.resize(plane * 3);
   for (size_t i = 0; i < plane; ++i)
     for (int c = 0; c < 3; ++c) img.rgb[i * 3 + c] = planar[plane * c + i];
@@ -349,26 +361,21 @@ bool nvjpeg_takes(int planes, const int* w, const int* h) {
 void set_jpeg_decoder(JpegDecoder d) { g_jpeg = d; }
 
 DecodedImage decode_jpeg_cpu(const std::string& bytes, bool pixels) {
-  jpeg_decompress_struct cinfo;
   JpegErr err;
+  JpegReader reader;
+  jpeg_decompress_struct& cinfo = reader.cinfo;
   cinfo.err = jpeg_std_error(&err.mgr);
   err.mgr.error_exit = jpeg_fail;
   DecodedImage img;
-  if (setjmp(err.jb)) {
-    jpeg_destroy_decompress(&cinfo);
-    throw ImageError("the JPEG image could not be decoded", "invalid_image");
-  }
+  if (setjmp(err.jb)) throw ImageError("the JPEG image could not be decoded", "invalid_image");
   jpeg_create_decompress(&cinfo);
   jpeg_mem_src(&cinfo, reinterpret_cast<const unsigned char*>(bytes.data()), bytes.size());
   jpeg_read_header(&cinfo, TRUE);
-  if (const uint32_t w = cinfo.image_width, h = cinfo.image_height; !size_ok(w, h)) {
-    jpeg_destroy_decompress(&cinfo);  // before jpeg_start_decompress, which allocates a progressive file whole
-    refuse_size(w, h);
-  }
+  // Before jpeg_start_decompress, which allocates a progressive file whole.
+  if (const uint32_t w = cinfo.image_width, h = cinfo.image_height; !size_ok(w, h)) refuse_size(w, h);
   if (!pixels) {
     img.width = static_cast<int>(cinfo.image_width);
     img.height = static_cast<int>(cinfo.image_height);
-    jpeg_destroy_decompress(&cinfo);
     return img;
   }
   cinfo.out_color_space = JCS_RGB;
@@ -383,7 +390,6 @@ DecodedImage decode_jpeg_cpu(const std::string& bytes, bool pixels) {
     jpeg_read_scanlines(&cinfo, &row, 1);
   }
   jpeg_finish_decompress(&cinfo);
-  jpeg_destroy_decompress(&cinfo);
   return img;
 }
 
