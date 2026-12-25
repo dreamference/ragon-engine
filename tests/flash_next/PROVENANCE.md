@@ -20,6 +20,10 @@ the MXFP8 projections' weights as the checkpoint packs them and their inputs rou
   checkpoint's input scales (`round4.*`): scale byte E4M3 of the block's largest value over 6, values to E2M1, ties to
   even, one rounding. That is the format's definition, not a server's code: a server that takes BF16 inputs and
   multiplies by a rounded reciprocal can end one code away, so equal bits with a server are not shown by these files.
+- `chat.json`: conversations as the checkpoint's own `chat_template.jinja` renders them (revision
+  `c7905098299b9db92f4fa6814759be6e609632f7`, sha256 `c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041`), written by
+  `make_chat.py CHAT_TEMPLATE_JINJA OUT`. That template and the `tokenizer.json` beside it are byte for byte
+  Qwen3.8-27B's (`tests/server/qwen38_text`).
 - Ranges of the checkpoint's own layers are not here: `gather_table_rows.py CHECKPOINT CHECKPOINT/table_rows.safetensors`,
   then one of these, and the layer tests take the directory and OUT:
   - `double_layers.py alone CHECKPOINT OUT LAST`: single layers in float64 from given streams, every token. The published code
