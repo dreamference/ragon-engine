@@ -47,6 +47,7 @@ LAYERS: dict[str, tuple[str, ...]] = {
         "src/core/engine.hpp", "src/core/engine.cpp", "src/core/engine_fanout.cpp", "src/core/engine_lora.cpp",
         "src/core/speculate.cpp", "src/core/walk.hpp",
         "src/core/constraint.hpp", "src/core/draft_guard.hpp", "src/core/session_slots.hpp",
+        "src/core/prefill_stop.hpp",
         "src/core/meminfo.hpp",  # Host memory input to both node and advisor admission.
         "src/core/mac_memory.hpp",  # The same for a Mac.
         "src/core/kv_pool.hpp", "src/core/kv_pool.cpp", "src/core/prefix_kv.hpp", "src/core/prefix_kv.cpp",
