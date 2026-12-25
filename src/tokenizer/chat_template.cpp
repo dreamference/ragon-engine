@@ -8,12 +8,30 @@ namespace {
 
 using json = nlohmann::ordered_json;
 
-std::string trim(const std::string& s) {
-  const char* ws = " \t\n\r\f\v";
-  size_t a = s.find_first_not_of(ws);
-  if (a == std::string::npos) return {};
-  size_t b = s.find_last_not_of(ws);
-  return s.substr(a, b - a + 1);
+// Python's str.strip(), which is Jinja's trim: every character str.isspace() accepts, ASCII and Unicode (U+00A0, U+3000, ...).
+bool py_space(uint32_t c) {
+  return (c >= 0x09 && c <= 0x0D) || (c >= 0x1C && c <= 0x20) || c == 0x85 || c == 0xA0 || c == 0x1680 ||
+         (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000;
+}
+uint32_t cp_at(const std::string& s, size_t i, size_t& n) {
+  const unsigned char c = static_cast<unsigned char>(s[i]);
+  n = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : 4;
+  if (i + n > s.size()) return n = 1, 0xFFFD;
+  uint32_t cp = n == 1 ? c : n == 2 ? c & 0x1F : n == 3 ? c & 0x0F : c & 0x07;
+  for (size_t k = 1; k < n; ++k) cp = (cp << 6) | (static_cast<unsigned char>(s[i + k]) & 0x3F);
+  return cp;
+}
+std::string py_strip(const std::string& s) {
+  size_t a = 0, n = 0;
+  while (a < s.size() && py_space(cp_at(s, a, n))) a += n;
+  size_t b = s.size();
+  while (b > a) {
+    size_t k = b - 1;
+    while (k > a && (static_cast<unsigned char>(s[k]) & 0xC0) == 0x80) --k;
+    if (!py_space(cp_at(s, k, n))) break;
+    b = k;
+  }
+  return s.substr(a, b - a);
 }
 
 bool starts_with(const std::string& s, const std::string& p) { return s.rfind(p, 0) == 0; }
@@ -167,12 +185,12 @@ std::string render_chat(const json& messages, const json& tools, const ChatOptio
         "there is no function call available, answer the question like normal with your current knowledge and "
         "do not tell the user about function calls\n</IMPORTANT>";
     if (has_system) {
-      const std::string content = trim(render_content(messages[0]["content"], true, nullptr, vision));
+      const std::string content = py_strip(render_content(messages[0]["content"], true, nullptr, vision));
       if (!content.empty()) out += "\n\n" + content;
     }
     out += "<|im_end|>\n";
   } else if (has_system) {
-    const std::string content = trim(render_content(messages[0]["content"], true, nullptr, vision));
+    const std::string content = py_strip(render_content(messages[0]["content"], true, nullptr, vision));
     if (!content.empty()) {
       out += "<|im_start|>system\n" + (reasoning.empty() ? std::string() : reasoning + "\n\n") + content +
              "<|im_end|>\n";
@@ -188,7 +206,7 @@ std::string render_chat(const json& messages, const json& tools, const ChatOptio
   for (long i = static_cast<long>(messages.size()) - 1; i >= 0; --i) {
     const json& m = messages[i];
     if (m.value("role", "") == "user") {
-      const std::string c = trim(render_content(m.contains("content") ? m["content"] : json(), false, nullptr, vision));
+      const std::string c = py_strip(render_content(m.contains("content") ? m["content"] : json(), false, nullptr, vision));
       if (!(starts_with(c, "<tool_response>") && ends_with(c, "</tool_response>"))) {
         last_query = i;
         break;
@@ -203,7 +221,7 @@ std::string render_chat(const json& messages, const json& tools, const ChatOptio
     // Images are collected where the content is written: every message but the first system message (written above).
     const bool written = !(role == "system" && i == 0);
     const std::string content =
-        trim(render_content(m.contains("content") ? m["content"] : json(), false, written ? opts.images : nullptr, vision));
+        py_strip(render_content(m.contains("content") ? m["content"] : json(), false, written ? opts.images : nullptr, vision));
     if (role == "system") {
       // Production's second patch: a later system message becomes a reminder in the conversation.
       if (i != 0) out += "<|im_start|>user\n<system-reminder>\n" + content + "\n</system-reminder><|im_end|>\n";
@@ -211,7 +229,7 @@ std::string render_chat(const json& messages, const json& tools, const ChatOptio
       out += "<|im_start|>user\n" + content + "<|im_end|>\n";
     } else if (role == "assistant") {
       std::string rc;
-      if (m.contains("reasoning_content") && m["reasoning_content"].is_string()) rc = trim(m["reasoning_content"]);
+      if (m.contains("reasoning_content") && m["reasoning_content"].is_string()) rc = py_strip(m["reasoning_content"]);
       if (opts.continue_final_message && i + 1 == messages.size()) {
         out += "<|im_start|>assistant\n<think>\n" + rc + "\n</think>\n\n" +
                render_content(m.contains("content") ? m["content"] : json(), false, nullptr, vision);
@@ -226,7 +244,7 @@ std::string render_chat(const json& messages, const json& tools, const ChatOptio
         for (json call : m["tool_calls"]) {
           if (call.contains("function")) call = call["function"];
           const std::string name = call.value("name", "");
-          if (first) out += (trim(content).empty() ? "" : "\n\n") + std::string("<tool_call>\n<function=") + name + ">\n";
+          if (first) out += (py_strip(content).empty() ? "" : "\n\n") + std::string("<tool_call>\n<function=") + name + ">\n";
           else out += "\n<tool_call>\n<function=" + name + ">\n";
           first = false;
           json args = call.contains("arguments") ? call["arguments"] : json();
@@ -301,32 +319,6 @@ const json& field(const json& obj, const char* key) {
 
 // Jinja's str() of a scalar as the template prints it (ids, names): a string as it is, anything else as JSON.
 std::string str_of(const json& v) { return v.is_string() ? v.get<std::string>() : python_json(v); }
-
-// Python's str.strip(): every character str.isspace() accepts, ASCII and Unicode (U+00A0, U+3000, ...).
-bool py_space(uint32_t c) {
-  return (c >= 0x09 && c <= 0x0D) || (c >= 0x1C && c <= 0x20) || c == 0x85 || c == 0xA0 || c == 0x1680 ||
-         (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000;
-}
-uint32_t cp_at(const std::string& s, size_t i, size_t& n) {
-  const unsigned char c = static_cast<unsigned char>(s[i]);
-  n = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : 4;
-  if (i + n > s.size()) return n = 1, 0xFFFD;
-  uint32_t cp = n == 1 ? c : n == 2 ? c & 0x1F : n == 3 ? c & 0x0F : c & 0x07;
-  for (size_t k = 1; k < n; ++k) cp = (cp << 6) | (static_cast<unsigned char>(s[i + k]) & 0x3F);
-  return cp;
-}
-std::string py_strip(const std::string& s) {
-  size_t a = 0, n = 0;
-  while (a < s.size() && py_space(cp_at(s, a, n))) a += n;
-  size_t b = s.size();
-  while (b > a) {
-    size_t k = b - 1;
-    while (k > a && (static_cast<unsigned char>(s[k]) & 0xC0) == 0x80) --k;
-    if (!py_space(cp_at(s, k, n))) break;
-    b = k;
-  }
-  return s.substr(a, b - a);
-}
 
 // The template's visible_text(content): a string as it is, a list's text parts and strings joined, other parts
 // skipped. Null is empty text. Image, video and audio parts are refused: the advisor model is served text only.
