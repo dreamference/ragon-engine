@@ -194,6 +194,43 @@ def test_a_client_that_leaves_while_its_prompt_is_read_ends_there(tmp_path):
             assert int(seen[1]) < 4096, seen[0]
 
 
+@pytest.mark.parametrize("who", ["the same conversation again", "another conversation"])
+def test_a_seat_left_while_its_prompt_was_read_is_free_at_once(tmp_path, who):
+    """Both seats belong to conversations with a prompt_cache_key, under the default protection of 30 s. The first
+    one's client was answered and stays protected. The second one's client left while its prompt was read, as above: its
+    seat protects nothing, so the next request starts at once, the same prompt again or another conversation, and
+    its answer is the one a fresh server gives."""
+    write_target(tmp_path, 32768)
+    records = cycle(1)
+    body = {"temperature": 0, "stream": True, "repetition_detection": False}
+    long = prompt(records, 16384, 2)
+    with deadline(60, "a start, a client that leaves, and the next request's answer"), \
+            running_server(tmp_path, "--sessions", "2", "--batch", "2", "--max-context", "32768", "--prefix-kv-mb", "0",
+                           "--decode-floor", "1000000", "--prefill-max-hold", "0.5", "--floor-side-chunk", "32",
+                           env={"RAGON_STEP_TRACE": str(tmp_path / "steps")}) as client:
+        assert metrics(client)["ragon:session_protect_seconds"] == 30
+        with client.open_stream("/v1/completions", {**body, "prompt": prompt(records, LENGTH, 1), "max_tokens": 32000,
+                                                    "prompt_cache_key": "tiny-first"}) as decoding:
+            first_data(decoding)
+            with client.open_stream("/v1/completions", {**body, "prompt": long, "max_tokens": 4,
+                                                        "prompt_cache_key": "tiny-second"}):
+                while "side_launch" not in (tmp_path / "steps").read_text():
+                    time.sleep(0.05)
+            left = time.monotonic()
+            while not re.search(r"^cancelled while its prompt was read: \d+ of \d+", client.log(), re.M):
+                assert time.monotonic() - left < 5, "not seen within 5 s that the client left"
+                time.sleep(0.05)
+        asked = time.monotonic()
+        if who == "the same conversation again":
+            answer = complete(client, long, prompt_cache_key="tiny-second")
+        else:
+            answer = complete(client, prompt(records, LENGTH, 3), prompt_cache_key="tiny-third")
+        waited = time.monotonic() - asked
+        lifts = metrics(client)["ragon:session_protect_lifts_total"]
+    assert answer["choices"][0]["text"] == walk(records, TOKENS)
+    assert waited < 15 and lifts == 0, f"{who} waited {waited:.1f} s for a seat nobody protects ({lifts} lifts)"
+
+
 def metrics(client) -> dict:
     """Each sample of /metrics by its name, summed over its labels."""
     out = {}
