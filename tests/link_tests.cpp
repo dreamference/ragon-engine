@@ -1111,14 +1111,15 @@ void test_verdict() {
                                     j.reason + "), want " + verdict_name(c.want));
   }
   // The whole check over TLS through a throttled proxy: a 20 MB/s link is usable, also where the machine lets under
-  // 5 MB a second of it through, and a 2 MB/s link refused.
+  // 5 MB a second of it through and once runs nothing of it for 0.7 s, and a 2 MB/s link refused.
   struct Throttled {
     double rate;
-    Ms late;
+    Ms late, still;
     Verdict want;
   };
-  for (auto [rate, late, want] : {Throttled{20e6, Ms(0), Verdict::kUsable}, Throttled{20e6, Ms(4), Verdict::kUsable},
-                                  Throttled{2e6, Ms(0), Verdict::kRefused}}) {
+  for (auto [rate, late, still, want] :
+       {Throttled{20e6, Ms(0), Ms(0), Verdict::kUsable}, Throttled{20e6, Ms(4), Ms(700), Verdict::kUsable},
+        Throttled{2e6, Ms(0), Ms(0), Verdict::kRefused}}) {
     Model m;
     m.row_bytes = 32768;
     OwnKey k0 = random_key(), k1 = random_key();
@@ -1133,18 +1134,30 @@ void test_verdict() {
     g_link_since = Clock::now();
     g_link = &proxy;
     const auto t0 = Clock::now();
+    std::future<void> stands;
+    if (still.count() > 0) {
+      const uint64_t stop = proxy.carried() + 2'000'000;  // among the steps
+      proxy.hold_at(stop);
+      stands = std::async(std::launch::async, [&proxy, stop, still = still] {
+        while (proxy.carried() < stop && since_ms(g_link_since) < 60000) std::this_thread::sleep_for(Ms(1));
+        std::this_thread::sleep_for(still);
+        proxy.hold_at(UINT64_MAX);
+      });
+    }
     CheckConfig cfg;
     cfg.steps = 30;
     cfg.seconds = 1;
     cfg.chunk_rows = 16;
     CheckResult r = measure(l0, m.row_bytes, cfg);
+    if (stands.valid()) stands.get();
     Judgement j = judge(r);
     std::printf("check at %.0f MB/s: %s (%s); goodput %.1f MB/s, 33 KB step p50 %.1f ms p99 %.1f ms; took %.0f ms\n",
                 rate / 1e6, verdict_name(j.verdict), j.reason.c_str(), r.goodput_MBps, percentile(r.step1_ms, 0.5),
                 percentile(r.step1_ms, 0.99), since_ms(t0));
     expect(r.goodput_MBps > 0.95 * rate / 1e6 && r.goodput_MBps < 1.01 * rate / 1e6,
            "check: goodput " + std::to_string(r.goodput_MBps) + " MB/s of a link's " + std::to_string(rate / 1e6));
-    expect(!r.lost, "check: no step lost through the throttled proxy (" + r.lost_why + ")");
+    expect(!r.lost, "check: no step lost through the throttled proxy (" + r.lost_why +
+                        "; stage 1: " + l1.stats().last_failure + ")");
     expect(r.step1_ms.size() == 30 && r.step4_ms.size() == 30, "check: every step measured");
     expect(j.verdict == want, std::string("check at ") + std::to_string(int(rate / 1e6)) + " MB/s: " +
                                   verdict_name(j.verdict) + ", want " + verdict_name(want));
