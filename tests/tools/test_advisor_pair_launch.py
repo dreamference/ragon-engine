@@ -9,6 +9,8 @@ import unittest
 from pathlib import Path
 
 LAUNCH = Path(__file__).resolve().parents[2] / "scripts/advisor_pair_launch.py"
+# Ends a hang and judges no speed: a Mac under a load of 45 took more than 10 s for a call that takes 0.1 s when idle.
+LIMIT_S = 60
 
 
 class PairLaunchTest(unittest.TestCase):
@@ -39,7 +41,7 @@ class PairLaunchTest(unittest.TestCase):
                 check=False,
                 capture_output=True,
                 text=True,
-                timeout=5,
+                timeout=LIMIT_S,
             )
 
     def test_default_and_off(self):
@@ -109,7 +111,7 @@ class PairLaunchTest(unittest.TestCase):
                         check=False,
                         capture_output=True,
                         text=True,
-                        timeout=5,
+                        timeout=LIMIT_S,
                     )
                     self.assertEqual(
                         (run.returncode, run.stdout.strip()), (0, name), run.stderr
@@ -178,7 +180,7 @@ class PairLaunchTest(unittest.TestCase):
                         check=False,
                         capture_output=True,
                         text=True,
-                        timeout=10,
+                        timeout=LIMIT_S,
                     )
                     sent = calls.read_bytes().decode()
                     if weights in ("w8", "bf16"):
@@ -195,7 +197,7 @@ class PairLaunchTest(unittest.TestCase):
                 check=False,
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=LIMIT_S,
             )
             self.assertEqual((shown.returncode, calls.read_bytes()), (0, b""))
             self.assertIn("--weights goes to both stages: bf16 (the default)", shown.stdout)
@@ -220,7 +222,7 @@ class PairLaunchTest(unittest.TestCase):
                         check=False,
                         capture_output=True,
                         text=True,
-                        timeout=10,
+                        timeout=LIMIT_S,
                     )
                     self.assertEqual(
                         result.returncode, 75 if refuse else 0, result.stderr
@@ -311,7 +313,7 @@ class MacChainLaunchTest(unittest.TestCase):
                 check=False,
                 capture_output=True,
                 text=True,
-                timeout=5,
+                timeout=LIMIT_S,
             )
 
     def test_opened_cuts(self):
