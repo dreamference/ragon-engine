@@ -545,8 +545,7 @@ struct ImageRoom::State {
 
 ImageRoom::ImageRoom(size_t tokens) : s_(std::make_shared<State>(tokens)) {}
 
-ImageRoom::Hold::Hold(std::shared_ptr<State> s, size_t tokens, std::function<void()> on_grant)
-    : s_(std::move(s)), tokens_(tokens), on_grant_(std::move(on_grant)) {}
+ImageRoom::Hold::Hold(std::shared_ptr<State> s, size_t tokens) : s_(std::move(s)), tokens_(tokens) {}
 
 ImageRoom::Hold::~Hold() {
   {
@@ -557,21 +556,19 @@ ImageRoom::Hold::~Hold() {
   s_->admit();
 }
 
-bool ImageRoom::Hold::granted() const {
+bool ImageRoom::enter(size_t tokens, std::function<void()> on_grant, std::shared_ptr<Hold>& hold) {
+  std::shared_ptr<Hold> h(new Hold(s_, tokens));  // ends after the lock, also when the line cannot grow
   std::lock_guard<std::mutex> l(s_->mu);
-  return granted_;
-}
-
-std::shared_ptr<ImageRoom::Hold> ImageRoom::enter(size_t tokens, std::function<void()> on_grant) {
-  std::shared_ptr<Hold> h(new Hold(s_, tokens, std::move(on_grant)));
-  std::lock_guard<std::mutex> l(s_->mu);
-  if (s_->line.empty() && tokens <= s_->free) {
+  const bool now = s_->line.empty() && tokens <= s_->free;
+  if (now) {
     s_->free -= tokens;
     h->granted_ = true;
   } else {
     s_->line.push_back(h.get());
+    h->on_grant_ = std::move(on_grant);
   }
-  return h;
+  hold.swap(h);
+  return now;
 }
 
 namespace {
@@ -607,6 +604,7 @@ void attach_images(std::vector<int>& prompt, int image_pad, const std::vector<st
   check_images(prompt, image_pad, urls);
   size_t taken = 0;
   std::vector<int> ids;
+  std::vector<PromptImage> kept = images;  // so that a refusal keeps none of them, nor the room
   for (const std::string& url : urls) {
     const DecodedImage img = decode_image(image_bytes_from_url(url));
     // The room was measured by the headers. nvJPEG may refuse a file whose header it read, and libjpeg read another size.
@@ -616,7 +614,7 @@ void attach_images(std::vector<int>& prompt, int image_pad, const std::vector<st
     const int id = registry.id_for(prep.hash);
     ids.push_back(id);
     bool known = false;
-    for (const PromptImage& p : images) known = known || p.token == id;
+    for (const PromptImage& p : kept) known = known || p.token == id;
     if (!known) {
       PromptImage pi;
       pi.token = id;
@@ -626,7 +624,7 @@ void attach_images(std::vector<int>& prompt, int image_pad, const std::vector<st
         auto held = std::make_shared<const HeldPatches>(HeldPatches{hold, std::move(prep.patches)});
         pi.patches = {held, &held->patches};
       }
-      images.push_back(std::move(pi));
+      kept.push_back(std::move(pi));
     }
   }
   std::vector<int> out;
@@ -638,27 +636,29 @@ void attach_images(std::vector<int>& prompt, int image_pad, const std::vector<st
       continue;
     }
     const int id = ids[k++];
-    for (const PromptImage& p : images)
+    for (const PromptImage& p : kept)
       if (p.token == id) {
         out.insert(out.end(), p.tokens(), id);
         break;
       }
   }
   prompt.swap(out);
+  images.swap(kept);
 }
 
 bool admit_images(std::vector<int>& prompt, int image_pad, const std::vector<std::string>& urls, ImageRegistry& registry,
                   const ProcessorConfig& cfg, int max_context, ImageRoom& room, std::shared_ptr<ImageRoom::Hold>& hold,
                   std::function<void()> on_grant, std::vector<PromptImage>& images) {
-  check_images(prompt, image_pad, urls);
-  size_t tokens = 0;
-  for (const std::string& url : urls) tokens += image_tokens(decode_image(image_bytes_from_url(url), false), cfg);
-  if (const size_t total = prompt.size() - urls.size() + tokens; exceeds_context(total, max_context)) {
-    prompt.resize(total, image_pad);
-    return true;
+  if (!hold) {  // else it was called: measured before, and the room is its own
+    check_images(prompt, image_pad, urls);
+    size_t tokens = 0;
+    for (const std::string& url : urls) tokens += image_tokens(decode_image(image_bytes_from_url(url), false), cfg);
+    if (const size_t total = prompt.size() - urls.size() + tokens; exceeds_context(total, max_context)) {
+      prompt.resize(total, image_pad);
+      return true;
+    }
+    if (!room.enter(tokens, std::move(on_grant), hold)) return false;
   }
-  if (!hold) hold = room.enter(tokens, std::move(on_grant));
-  if (!hold->granted()) return false;
   attach_images(prompt, image_pad, urls, registry, cfg, images, true, std::exchange(hold, nullptr));
   return true;
 }
