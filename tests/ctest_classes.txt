@@ -144,6 +144,8 @@ host pairing
 gpu prefill
 gpu prefill_hip hip
 host prefill_stop
+gpu ragon-packed-chain-gpu-tests
+host ragon-packed-chain-tests
 gpu ragon-packed-half-gpu-tests
 gpu ragon-packed-half-gpu-tests-long
 host ragon-packed-half-tests
