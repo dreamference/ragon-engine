@@ -1,8 +1,8 @@
 # host only: the Metal server's own source (src/serve/metal_serve.mm) over a stand-in model (tests/metal_standin), and
 # tests/server/test_cache_break.py, the drive tier's stop and restart (tests/metal_reopen_test.py), the request spans
-# (tests/metal_request_span_test.py) and the share scopes (tests/metal_share_scope_test.py) on it. The CUDA build includes
-# it, for the libraries; a Mac runs the first on the
-# real server. The two Objective-C words in the file are changed: @autoreleasepool is taken out, #import is #include, since
+# (tests/metal_request_span_test.py), the share scopes (tests/metal_share_scope_test.py) and the chat fields of the CUDA
+# server's own test (tests/server/tiny_chat_fields.py) on it. The CUDA build includes it, for the libraries; a Mac runs the
+# first on the real server. The two Objective-C words in the file are changed: @autoreleasepool is taken out, #import is #include, since
 # GCC warns about it.
 set(metal_serve ${CMAKE_CURRENT_BINARY_DIR}/metal_serve_log_test/metal_serve.cpp)
 file(READ ${CMAKE_CURRENT_SOURCE_DIR}/src/serve/metal_serve.mm source)
@@ -23,3 +23,10 @@ add_test(NAME metal_request_span COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_S
          $<TARGET_FILE:ragon-metal-serve-standin>)
 add_test(NAME metal_share_scope COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/metal_share_scope_test.py
          $<TARGET_FILE:ragon-metal-serve-standin>)
+# Without the one case that needs the grammar library; tests/metal_chat_fields_test.py has it, on a Mac.
+add_test(NAME metal_chat_fields_standin COMMAND ${CMAKE_COMMAND} -E env
+         RAGON_SERVE_BIN=${CMAKE_CURRENT_SOURCE_DIR}/tests/metal_standin/serve.py
+         METAL_STANDIN_BIN=$<TARGET_FILE:ragon-metal-serve-standin>
+         ${Python3_EXECUTABLE} -m pytest -q -p no:cacheprovider ${CMAKE_CURRENT_SOURCE_DIR}/tests/server/tiny_chat_fields.py
+         -k "not test_thinking_budget_then_a_grammar")
+set_tests_properties(metal_chat_fields_standin PROPERTIES TIMEOUT 120)

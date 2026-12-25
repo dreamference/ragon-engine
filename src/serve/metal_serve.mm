@@ -30,6 +30,8 @@
 //   one after `</think>` when it thinks; speculation verifies under per-row masks (Model::speculate), the GPU pick
 //   loop is off for such requests (it cannot mask). Every other request decodes exactly as without it. The launcher
 //   offers apply_patch as a grammar tool, so every agent turn is such a request.
+// - a thinking budget (serve/thinking_budget.hpp) is a constraint too, from the first token on, the request's grammar
+//   inside it. While it allows every token nothing is masked; only the GPU pick loop is off for the whole request.
 // - the HTTP layer is plain POSIX sockets, HTTP/1.1, one thread a connection, `Connection: close`. The engine
 //   thread never writes to a socket: it appends to the request's outbox, which the connection thread drains, so a
 //   slow client never stalls decoding; a client that left, or a failed write, cancels the request.
@@ -92,6 +94,7 @@
 #include "serve/request_span.hpp"
 #include "serve/session_store.hpp"
 #include "serve/host_memory.hpp"
+#include "serve/thinking_budget.hpp"
 #include "tokenizer/tokenizer.hpp"
 #ifdef RAGON_HAS_GRAMMAR
 #include "serve/structured.hpp"
@@ -294,7 +297,9 @@ class MatcherMasks final : public ragon::metal::RowMasks {
 
 struct Sink {
   std::function<void(const std::string&)> text;
-  std::function<void(const std::string& finish, int prompt_tokens, int completion_tokens, int cached, int reasoning)> done;
+  // matched_stop: the request's stop string that ended the output, empty when none did.
+  std::function<void(const std::string& finish, int prompt_tokens, int completion_tokens, int cached, int reasoning,
+                     const std::string& matched_stop)> done;
   std::function<void(const std::string& msg, const std::string& code)> error;
   // Per produced token when the request asks for logprobs: top_logprobs() of its raw row, before its text.
   std::function<void(const std::vector<TokenLogprob>& entries)> logprobs;
@@ -306,7 +311,7 @@ struct Job {
   Sink sink;
   std::shared_ptr<std::atomic<bool>> cancelled = std::make_shared<std::atomic<bool>>(false);
   std::string route;
-  std::shared_ptr<ragon::TokenConstraint> constraint;  // structured output: the request's matcher; null: none
+  std::shared_ptr<ragon::TokenConstraint> constraint;  // the thinking budget, the grammar's matcher, or both; null: none
   std::vector<std::shared_ptr<Job>> forks;  // choices 1..n-1, queued once this one has read the prompt
   bool fork = false;                        // a choice past the first: it starts from choice 0's snapshot at P
 };
@@ -336,6 +341,8 @@ class Engine {
   }
   int max_context() const { return max_ctx_; }
   bool bans_stops() const { return !banned_.empty(); }  // RAGON_METAL_IGNORE_EOS
+  int think_end() const { return sp_.think_end; }       // -1: the model has no `</think>` token
+  int mask_words() const { return (m_.vocab() + 31) / 32; }  // a constraint's mask; the grammar's width too
   // --reopen DIR: the drive tier (serve/session_store.hpp), set before the first request.
   void attach_store(std::unique_ptr<ragon::SessionStore> s) { store_ = std::move(s); }
   // At SIGTERM/SIGINT: every kept conversation not yet on the drive goes there, between the steps of running ones, or is
@@ -395,7 +402,7 @@ class Engine {
     }
   }
 
-  // mask: structured output's allowed ids (no stop ban then: such requests are refused with one).
+  // mask: the constraint's allowed ids (no stop ban then: such requests are refused with one).
   int pick(const std::vector<int>& out, const SamplingParams& sp, std::mt19937_64& rng, const int32_t* mask = nullptr) {
     const float* lg = m_.logits();
     const int V = m_.vocab();
@@ -576,13 +583,14 @@ class Engine {
     int steps = 0;
     // Structured output (core Engine's set_constraint/sample/constraint_advance): the matcher masks every pick once
     // armed, from the first token, or from the one after `</think>` when the request thinks; it takes every token.
+    // A thinking budget counts the thinking, so it is armed from the first token.
     ragon::TokenConstraint* const con = j.constraint.get();
     MatcherMasks con_masks(con);
-    const int arm_token = req.reasoning ? sp_.think_end : -1;
+    const int arm_token = req.reasoning && req.thinking_budget < 0 ? sp_.think_end : -1;
     bool armed = con && arm_token < 0;
     std::vector<int32_t> mask(con ? size_t(con->words()) : 0);
     auto choose = [&] {
-      if (!armed || con->terminated()) return pick(out, req.sampling, rng);
+      if (!armed || con->terminated() || con->allows_all()) return pick(out, req.sampling, rng);
       con->fill(mask.data());
       return pick(out, req.sampling, rng, mask.data());
     };
@@ -809,7 +817,7 @@ class Engine {
                  finish.c_str(), ts, how, copy_note(copy_s).c_str());
     if (std::getenv("RAGON_METAL_MEMLOG")) m_.mem_log("after a request");
     std::fflush(stderr);
-    j.sink.done(finish, P, produced, int(reuse), reasoning);
+    j.sink.done(finish, P, produced, int(reuse), reasoning, stops.matched());
   }
 
   Model& m_;
@@ -1120,6 +1128,38 @@ bool pump(int fd, Outbox& box, Job& job, int keepalive_ms, const std::function<v
   }
 }
 
+// The request of a body and its prompt's token ids, for the route that serves it and for /tokenize, which only counts
+// them. Throws ModelNotFound (a 404); any other error is a 400.
+Request parse_body(const Server& S, const std::string& text, const std::string& route, std::vector<int>& prompt) {
+  const json body = json::parse(text);
+  // No vision tower on Metal: image parts are refused (400) before the text-only parser would drop them.
+  Request q = route == "responses" ? parse_responses_request(body, false, true, "Metal")
+                                   : parse_request(body, route.empty() ? body.contains("messages") : route == "chat", false, "Metal");
+  if (!adapter_of(q.model, S.model_name).empty())  // "<base>+<adapter>": the Metal model loads none
+    throw std::invalid_argument("adapters are not supported on the Metal backend");
+  prompt = q.prompt_ids.empty() ? S.tok->encode(q.prompt_text) : q.prompt_ids;
+  for (int t : prompt)
+    if (t < 0 || t >= S.tok->vocab_size())
+      throw std::invalid_argument("prompt token " + std::to_string(t) + " is outside the vocabulary");
+  return q;
+}
+
+// POST /tokenize (API §2), as on the CUDA server: counted and not run. A prompt over the context is counted too, and low
+// host memory does not refuse it, since it takes no session.
+void tokenize(const Server& S, int fd, const HttpRequest& hr) {
+  std::vector<int> prompt;
+  try {
+    parse_body(S, hr.body, "", prompt);
+  } catch (const ModelNotFound& e) {
+    write_all(fd, json_response(404, error_body(e.what(), "invalid_request_error", "model_not_found")));
+    return;
+  } catch (const std::exception& e) {
+    write_all(fd, json_response(400, error_body(e.what(), "invalid_request_error")));
+    return;
+  }
+  write_all(fd, json_response(200, {{"tokens", prompt}, {"count", prompt.size()}, {"max_model_len", S.engine->max_context()}}));
+}
+
 void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string& route,
                      const std::shared_ptr<RequestSpan>& span) {
   // Admission on host memory, the CUDA server's rule (serve/host_memory.hpp): while available memory is below
@@ -1143,21 +1183,18 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
   std::optional<ragon::grammar::Grammar> grammar;  // the request's; every choice its own matcher of it
 #endif
   try {
-    const json body = json::parse(hr.body);
-    // No vision tower on Metal: image parts are refused (400) before the text-only parser would drop them.
-    job->req = responses ? parse_responses_request(body, false, true, "Metal") : parse_request(body, chat, false, "Metal");
+    job->req = parse_body(S, hr.body, route, job->prompt);
     Request& q = job->req;
     identify(q, identity_of([&](std::string name) {
       for (char& ch : name) ch = char(std::tolower(static_cast<unsigned char>(ch)));
       return hr.one(name);
     }));
-    if (q.model.find('+') != std::string::npos)  // "<base>+<adapter>" (adapter_of): the Metal model loads none
-      throw std::invalid_argument("adapters are not supported on the Metal backend");
     q.repetition = resolve_repetition(q, S.repetition);
-    job->prompt = q.prompt_ids.empty() ? S.tok->encode(q.prompt_text) : q.prompt_ids;
-    for (int t : job->prompt)
-      if (t < 0 || t >= S.tok->vocab_size())
-        throw std::invalid_argument("prompt token " + std::to_string(t) + " is outside the vocabulary");
+    const bool limited = q.thinking_budget >= 0 && q.reasoning;  // `thinking_token_budget`: nothing without thinking
+    if (limited && S.engine->think_end() < 0)
+      throw std::invalid_argument("thinking_token_budget: this model has no </think> token");
+    if (limited && S.engine->bans_stops())
+      throw std::invalid_argument("RAGON_METAL_IGNORE_EOS cannot be combined with thinking_token_budget");
 #ifdef RAGON_HAS_GRAMMAR
     if (S.grammar_compiler)
       if (std::optional<ragon::grammar::Grammar> g = request_grammar(*S.grammar_compiler, q)) {
@@ -1166,7 +1203,7 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
         grammar = std::move(g);
       }
 #endif
-    // Choices 1..n-1 (chat and completions): the same prompt, n = 1, their own seed and matcher, one cancel flag.
+    // Choices 1..n-1 (chat and completions): the same prompt, n = 1, their own seed and constraint, one cancel flag.
     for (int i = 0; i < job->req.n; ++i) {
       std::shared_ptr<Job> c = job;
       if (i > 0) {
@@ -1183,12 +1220,18 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
 #ifdef RAGON_HAS_GRAMMAR
       if (grammar) c->constraint = std::make_shared<GrammarConstraint>(*grammar, S.grammar_vocab->words());
 #endif
+      if (limited)
+        c->constraint = std::make_shared<ThinkingBudget>(S.engine->mask_words(), q.thinking_budget, S.engine->think_end(),
+                                                         c->constraint);
     }
 #ifdef RAGON_HAS_GRAMMAR
   } catch (const ragon::grammar::Error& e) {  // the schema or the tools outside the subset: stage 1's code and text
     write_all(fd, json_response(400, error_body(e.what(), "invalid_request_error", e.code)));
     return;
 #endif
+  } catch (const ModelNotFound& e) {
+    write_all(fd, json_response(404, error_body(e.what(), "invalid_request_error", "model_not_found")));
+    return;
   } catch (const std::exception& e) {
     write_all(fd, json_response(400, error_body(e.what(), "invalid_request_error")));
     return;
@@ -1251,7 +1294,7 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
       job->sink.error = fail;
       const bool repetition_completed = S.repetition_completed;
       job->sink.done = [=](const std::string& finish, int prompt_tokens, int completion_tokens, int cached,
-                           int reasoning_tokens) {
+                           int reasoning_tokens, const std::string&) {
         std::lock_guard<std::mutex> l(st->mu);
         if (box->span) box->span->output_tokens(completion_tokens);
         st->items->deliver(st->parser->finish());
@@ -1290,8 +1333,9 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
       std::string content, reasoning;
       std::vector<ToolCall> calls;
       bool first = true;
+      bool called = false;  // a complete call went out in pieces (tool_stream)
       std::optional<ChoiceLogprobs> logprobs;
-      State(bool r, const json& t) : parser(r, t) {}
+      State(bool r, const json& t, bool pieces) : parser(r, t, pieces) {}
     };
     // What the choices share. Every sink call runs on an engine worker while it holds the model's turn (Engine::take),
     // so the choices' calls never overlap; the mutex says so where it matters, for the cost of an uncontended lock.
@@ -1307,7 +1351,7 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
     // One choice's callbacks: its index in the response, its own parser and logprobs.
     auto sink_for = [&](const int index) {
       Sink sink;
-      auto st = std::make_shared<State>(req.reasoning, req.tools);
+      auto st = std::make_shared<State>(req.reasoning, req.tools, req.stream && req.tool_stream);
       if (req.logprobs)
         st->logprobs.emplace(chat, req.top_logprobs, [tok](int t) { return tok->token_bytes(t); });
       auto chunk_of = [=](json delta, json finish, json logprobs = json()) {
@@ -1354,6 +1398,21 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
           }
           delta["tool_calls"] = calls;
         }
+        if (!d.call_pieces.empty()) {  // the id, type and name on a call's first piece only
+          json calls = json::array();
+          for (const auto& p : d.call_pieces) {
+            json call = {{"index", p.index}};
+            if (!p.name.empty()) {
+              call["id"] = new_id("call_");
+              call["type"] = "function";
+              call["function"]["name"] = p.name;
+            }
+            call["function"]["arguments"] = p.arguments;
+            calls.push_back(std::move(call));
+            st->called = st->called || p.last;
+          }
+          delta["tool_calls"] = calls;
+        }
         if (delta.size() > 0) sse(chunk_of(delta, nullptr, chunk_logprobs()));
       };
       sink.text = [=](const std::string& piece) {
@@ -1375,18 +1434,22 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
         box->close();
       };
       sink.done = [=](const std::string& finish_in, int prompt_tokens, int completion_tokens, int cached,
-                      int reasoning_tokens) {
+                      int reasoning_tokens, const std::string& matched_stop) {
         std::lock_guard<std::mutex> l(shared->mu);
         if (shared->fan.closed) return;
         if (chat) deliver(st->parser.finish());
-        const std::string finish = !st->calls.empty() && finish_in == "stop" ? "tool_calls" : finish_in;
+        const bool called = !st->calls.empty() || st->called;
+        const std::string finish = called && finish_in == "stop" ? "tool_calls" : finish_in;
+        const bool name_stop = req.return_matched_stop && !matched_stop.empty();
         ChoiceFan& fan = shared->fan;
         const bool last = fan.finish(index, completion_tokens, reasoning_tokens, cached);
         const json usage = fan.usage(prompt_tokens, chat);
         if (last && box->span) box->span->output_tokens(fan.completion);
         if (req.stream) {
           // Entries still pending (their text held back to the end) ride on the finish chunk.
-          sse(chunk_of(json::object(), finish, st->logprobs && st->logprobs->pending() ? st->logprobs->take() : json()));
+          json end = chunk_of(json::object(), finish, st->logprobs && st->logprobs->pending() ? st->logprobs->take() : json());
+          if (name_stop) end["choices"][0]["matched_stop"] = matched_stop;
+          sse(end);
           if (!last) return;
           if (req.include_usage)
             sse({{"id", id}, {"object", chat ? "chat.completion.chunk" : "text_completion"}, {"created", created},
@@ -1396,6 +1459,7 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
           return;
         }
         json choice = {{"index", index}, {"finish_reason", finish}};
+        if (name_stop) choice["matched_stop"] = matched_stop;
         if (chat) {
           json msg = {{"role", "assistant"},
                       {"content", st->content.empty() && !st->calls.empty() ? json() : json(st->content)}};
@@ -1495,6 +1559,7 @@ void answer(Server& S, int fd, const HttpRequest& hr, int refused, const std::sh
                                       {"neural_engine_channels", S.ane_channels}, {"neural_engine_note", S.ane_note}}));
     return;
   }
+  if (hr.method == "POST" && hr.path == "/tokenize") return tokenize(S, fd, hr);
   if (const char* route = generation_route(hr)) return handle_generate(S, fd, hr, route, span);
   write_all(fd, json_response(404, error_body("no route " + hr.method + " " + hr.path, "invalid_request_error")));
 }

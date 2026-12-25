@@ -86,6 +86,10 @@ add_executable(ragon-metal-kernel-tests tests/metal_kernel_tests.mm)
 target_compile_options(ragon-metal-kernel-tests PRIVATE -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
 target_link_libraries(ragon-metal-kernel-tests PRIVATE ragon_metal)
 add_test(NAME metal_kernels COMMAND ragon-metal-kernel-tests)
+# The chat fields of a client adapter on the built server, with a drafter and without one.
+add_test(NAME metal_chat_fields COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/metal_chat_fields_test.py
+         $<TARGET_FILE:ragon-serve> $<$<BOOL:${RAGON_GRAMMAR}>:--grammar>)
+set_tests_properties(metal_chat_fields PROPERTIES TIMEOUT 240 RUN_SERIAL TRUE)
 add_executable(ragon-session-start-tests tests/session_start_tests.cpp)  # host only: where a request starts (reopen)
 target_include_directories(ragon-session-start-tests PRIVATE src)
 add_test(NAME session_start COMMAND ragon-session-start-tests)

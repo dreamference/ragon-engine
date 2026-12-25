@@ -1,6 +1,6 @@
 // A stand-in for backend/metal/model.hpp, so that src/serve/metal_serve.mm compiles and serves on Linux without a GPU or a
-// model (cmake/metal_serve_log_test.cmake): the answer to every prompt is "OK" of tests/server/tiny_checkpoint.py's byte
-// tokenizer. A slot remembers how many tokens it holds and refuses a forward or a snapshot from anywhere else, so a server
+// model (cmake/metal_serve_log_test.cmake): the answer to every prompt is that of tests/server/tiny_checkpoint.py's model,
+// "OK", or its tool call, whose pieces are the tokenizer's added tokens that are not special. A slot remembers how many tokens it holds and refuses a forward or a snapshot from anywhere else, so a server
 // that resumes at a wrong place fails its request. A forward or a prefill that contains <|endoftext|> fails.
 // A slot's KV rows are its token ids, so the drive tier (--reopen DIR) writes and reads real bytes: a state restored over
 // the wrong rows is refused. Two prompts cannot be saved: with <|image_pad|> in it the snapshot keeps no logits row, and
@@ -13,11 +13,14 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <random>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
+
+#include <nlohmann/json.hpp>
 
 #include "backend/metal/slot_plan.hpp"
 #include "core/mac_memory.hpp"
@@ -53,7 +56,16 @@ class Model {
     return s;
   }
   SlotShape slot_shape() const { return plan_shape("", "", 0); }
-  void load(Queue&, const std::string&, int max_ctx, int) { max_ctx_ = size_t(max_ctx); }
+  void load(Queue&, const std::string& dir, int max_ctx, int) {
+    max_ctx_ = size_t(max_ctx);
+    std::ifstream file(dir + "/tokenizer.json");
+    std::vector<int> call;
+    const nlohmann::json tokenizer = nlohmann::json::parse(file);
+    for (const auto& token : tokenizer.at("added_tokens"))
+      if (!token.at("special").get<bool>()) call.push_back(token.at("id").get<int>());
+    if (!call.empty()) answer_ = call;
+    answer_.push_back(kEnd);
+  }
   void slots_init(int n, int snaps, bool) { slots_.assign(size_t(n), Slot{{}, std::vector<State>(size_t(snaps)), std::vector<uint32_t>(max_ctx_)}), nsnap_ = snaps; }
   int slots() const { return int(slots_.size()); }
   int snaps() const { return nsnap_; }
@@ -163,10 +175,12 @@ class Model {
     return std::find(from, from + n, uint32_t(id)) != from + n;
   }
   State& at() { return slots_[cur_].state; }
-  void pick() {
+  void pick() {  // the token of the answer behind the last one; behind any other token its first
     logits_.assign(size_t(kVocab), 0.f);
-    logits_[size_t(at().last == 'O' ? 'K' : at().last == 'K' ? kEnd : 'O')] = 1.f;
+    const auto last = std::find(answer_.begin(), answer_.end() - 1, at().last);
+    logits_[size_t(last == answer_.end() - 1 ? answer_.front() : *(last + 1))] = 1.f;
   }
+  std::vector<int> answer_{'O', 'K'};  // and kEnd, from load() on
   std::vector<Slot> slots_;
   std::vector<float> logits_;
   size_t cur_ = 0, max_ctx_ = 0;

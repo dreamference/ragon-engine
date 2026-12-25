@@ -122,6 +122,8 @@ host marks
 gpu megakernel
 host memory_guard
 gpu memset_order
+gpu metal_chat_fields metal
+host metal_chat_fields_standin
 host metal_reopen
 host metal_request_span
 host metal_serve_log
