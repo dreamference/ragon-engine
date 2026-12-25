@@ -186,10 +186,12 @@ Stage 0 answers one question at a time, or up to four at once with `--conversati
 not with `--stage-cuts`). They take turns run by run and never share a run, so each answer has the tokens, picks and
 digests it has alone. While stage 1 runs one conversation's rows, stage 0 runs another's: two that both write finish
 in little more time than one, at the pace each has alone. A conversation keeps at most two prompt chunks unanswered
-then, so a step of another one waits for at most two chunks of each prompt that is being read. Stage 0's plan counts
+then and stage 0 is given to them in the order they ask, so a step of another one waits for at most one chunk of each
+prompt that is being read on stage 0, and two on stage 1. Stage 0's plan counts
 the state of N conversations; stage 1 always plans four. A question beyond N waits for a place. One that fails or is
-cancelled ends alone: it first takes the answers of the chunks it sent, since a `CANCEL` behind queued rows could reach
-stage 1 after the next conversation's `OPEN`. A lost connection fails all of them, and the next one comes up when each
+cancelled ends alone. A cancelled one first takes the answers of the chunks it sent, since a `CANCEL` behind queued rows
+could reach stage 1 after the next conversation's `OPEN`. One that fails does not wait: with four at once and its rows
+still queued, the next `OPEN` can then be refused with `oom`. A lost connection fails all of them, and the next one comes up when each
 has closed its session.
 
 Stage 1 holds at most four conversations per connection (each holds

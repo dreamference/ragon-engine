@@ -6470,6 +6470,7 @@ Drafter mixed_of(const std::vector<Question>& all) {
 }
 
 std::atomic<bool> g_hold_writes{false};  // while set, stage 0's link writes nothing: what it sends stays queued
+std::atomic<bool> g_held{false};  // a write waits for that: all that is sent from now on stays behind it
 
 struct Together {
   static constexpr uint32_t kChunk = 4;
@@ -6485,7 +6486,10 @@ struct Together {
            reuse_bytes ? kReuseStride : 0, std::move(drafter)),
         dial(config(0, false, k0, k1, s1.link->port()),
              [](SSL* ssl, const void* p, int n) {
-               while (g_hold_writes) std::this_thread::sleep_for(Ms(1));
+               while (g_hold_writes) {
+                 g_held = true;
+                 std::this_thread::sleep_for(Ms(1));
+               }
                return SSL_write(ssl, p, n);
              }),
         model(0, 0, kChunk, false, per_run),
@@ -6621,17 +6625,20 @@ void test_together_cancel_queued() {
   const FaultsOnly quiet(Ms(100));
   std::atomic<bool> cancel{false};
   Together* self = nullptr;
-  Together t(4, {}, 0, kRun, [&] {  // the fourth conversation's first chunk is computed and then stays queued
+  Together t(4, {}, 0, kRun, [&] {  // cancelled once the fourth conversation's first chunk is computed
     const Standin& m = self->model;
-    if (m.opened.size() == 4 && m.runs.back() == m.opened[3] && !cancel) g_hold_writes = cancel = true;
+    if (m.opened.size() == 4 && m.runs.back() == m.opened[3]) cancel = true;
   });
   self = &t;
   std::vector<std::future<Answer>> longer;
   const auto p = prompt_of(5, 48);
   for (int i = 0; i < 3; ++i) longer.push_back(t.ask({p, 2500}));
   expect(observed([&] { return t.s1.model.open_count() == 3; }), "cancelled with rows queued: three others run");
+  g_held = false;
+  g_hold_writes = true;
+  expect(observed([&] { return g_held.load(); }), "cancelled with rows queued: the link holds what is sent");
   auto gone = t.ask({prompt_of(4000, 49), 5, 0, &cancel});
-  expect(observed([&] { return cancel.load(); }), "cancelled with rows queued: the link holds what is sent");
+  expect(observed([&] { return cancel.load(); }), "cancelled with rows queued: its first chunk is computed");
   auto next = t.ask({p, 5});  // waits for a place
   std::this_thread::sleep_for(Ms(100));
   g_hold_writes = false;
@@ -6652,6 +6659,43 @@ void test_together_chunks_ahead() {
   const auto p = prompt_of(160, 50);
   expect(t.ask({p, 1}).get().tokens == standin::reference(kModel, p, 1), "chunks ahead: the answer");
   expect(most >= 1 && most <= 2, "chunks ahead: at most two unanswered (" + std::to_string(most) + ")");
+}
+
+// While a long prompt is read on a stage 0 slower than its next stage, whose answers are always there, another
+// conversation's steps still get their turn: at least one for every two chunks. The lock itself goes to the thread that
+// waits, also when the one that gives it back asks again at once.
+void test_together_order() {
+  for (int i = 0; i < 5; ++i) {
+    Turns turns;
+    std::atomic<bool> asks{false}, had{false};
+    turns.lock();
+    std::thread other([&] {
+      asks = true;
+      std::lock_guard mine(turns);
+      had = true;
+    });
+    expect(observed([&] { return asks.load(); }), "order: another thread asks");
+    std::this_thread::sleep_for(Ms(50));
+    turns.unlock();
+    turns.lock();
+    expect(had, "order: it had the lock before the first one had it again");
+    turns.unlock();
+    other.join();
+  }
+  Together t(2, {}, 0, std::chrono::microseconds(1000), {}, std::chrono::microseconds(1));
+  const auto wp = prompt_of(5, 58), rp = prompt_of(1600, 59);
+  auto writer = t.ask({wp, 1200});
+  expect(observed([&] { return t.s1.model.rows_run() >= 24; }), "order: the first one writes");
+  auto reader = t.ask({rp, 1});
+  expect(reader.get().tokens == standin::reference(kModel, rp, 1), "order: the prompt's answer");
+  expect(writer.get().tokens == standin::reference(kModel, wp, 1200), "order: the other's answer");
+  const auto& runs = t.model.runs;
+  const uint32_t w = t.model.opened[0], r = t.model.opened[1];
+  const auto first = std::find(runs.begin(), runs.end(), r);
+  const auto last = std::find(runs.rbegin(), runs.rend(), r).base();
+  const auto chunks = std::count(first, last, r), steps = std::count(first, last, w);
+  expect(chunks == 400 && steps >= chunks / 2,
+         "order: " + std::to_string(steps) + " steps during " + std::to_string(chunks) + " chunks");
 }
 
 // More questions than places: the rest wait and are answered, none fails.
@@ -6811,6 +6855,7 @@ int main(int argc, char** argv) {
                {"draft-position", test_draft_position}, {"open-order", test_open_order},
                {"together", test_together}, {"together-middle", test_together_middle},
                {"together-cancel", test_together_cancel}, {"together-cancel-queued", test_together_cancel_queued},
+               {"together-order", test_together_order},
                {"together-chunks-ahead", test_together_chunks_ahead}, {"together-places", test_together_places},
                {"together-failures", test_together_failures}, {"together-reuse", test_together_reuse},
                {"together-single", test_together_single}};
