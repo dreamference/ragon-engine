@@ -133,6 +133,22 @@ Mac chain, where the pair tool refuses `--peer` and `--next-link-peers` on the l
 Every other split ignores those options. The launcher (`scripts/advisor_pair_launch.py`) and the pair tool each refuse
 cuts that no switch opens.
 
+On the Mac minis each stage is one `ragon-mac-stage` process (`src/advisor/mac_stage_chain.cpp`), with the pair tool's
+option names. The cuts are fixed (layers 0-15, 16-31 and 32-47), a row is four streams of 2,560 BF16 values (20,480 B)
+and every folder needs its own shards, `config.json`, `model.safetensors.index.json` and, for the stop tokens, the
+checkpoint's `generation_config.json`:
+
+    ragon-mac-stage --stage 2 --ckpt DIR --link-key KEY --link-peers STAGE1.pub --listen ADDR:PORT
+    ragon-mac-stage --stage 1 --ckpt DIR --link-key KEY --link-peers STAGE0.pub --listen ADDR:PORT \
+        --peer STAGE2:PORT --next-link-peers STAGE2.pub
+    ragon-mac-stage --stage 0 --ckpt DIR --link-key KEY --link-peers STAGE1.pub --peer STAGE1:PORT \
+        --tokens IDS[;IDS...] --max-new N
+
+Start the last stage first: stage 1 prints `stage 1 listening on port P` only once stage 2 has let it in, so that line
+means the rest of the chain is there. `--up-wait S` (900) is how long a stage waits for the next one. `HELLO` compares
+the program's sha256 and the two model files that are whole on every Mac, so all three run the same copied binary.
+Stage 0 sees its own hop only: while the hop after it is down, every question fails at once with `advisor_peer_lost`.
+
 ## 6. The link check setup runs (`ragon-link-probe`)
 
 `ragon-link-probe serve` on stage 1 runs an echo stage over the same code; `ragon-link-probe check` on stage 0

@@ -111,6 +111,8 @@ host lora
 gpu lora_kernels
 host mac_stage
 host mac_stage_chain
+host mac_stage_chain_cli
+gpu mac_stage_chain_metal metal
 host mac_stage_command
 gpu mac_stage_command_built metal
 host mac_stage_load

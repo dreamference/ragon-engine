@@ -21,6 +21,7 @@
 #include <nlohmann/json.hpp>
 
 #include "advisor/mac_stage_model.hpp"
+#include "advisor/mac_stage_run.hpp"
 #include "flash_next_layer_ref.hpp"
 #include "mac_stage_fixture.hpp"
 
@@ -234,5 +235,41 @@ struct CpuStage {
       : stage(dir, s, ragon::advisor::darwin_stage_memory("1", [] { return 64000L; }), device(), [] { return std::make_unique<HostBuffers>(); }),
         model(stage, std::make_unique<CpuLayers>(dir, stage, mac::read_model_config(dir), &counts), mac::read_model_config(dir)) {}
 };
+
+// The checkpoint's stage behind the command, its layers on the CPU.
+struct Runner : mac::StageRunner {
+  const std::filesystem::path& dir;
+  Counts& counts;
+  Runner(const std::filesystem::path& d, Counts& c) : dir(d), counts(c) {}
+  mac::StageDevice device() override { return mac_stage_tiny::device(); }
+  std::unique_ptr<ragon::metal::StageBuffers> buffers() override { return std::make_unique<HostBuffers>(); }
+  void project(ragon::metal::StageWeights&, const std::string&, std::span<const float>, std::span<float> y) override { std::fill(y.begin(), y.end(), 0.0f); }
+  std::unique_ptr<mac::StageLayers> layers(mac::MacStage& stage, const mac::ModelConfig& c) override {
+    return std::make_unique<CpuLayers>(dir, stage, c, &counts);
+  }
+  uint64_t peak_resident() override { return 0; }
+};
+
+// The greedy answer of the three stages called in turn in this process: up to n tokens, the last one `eos` if it comes
+// before. What the chain must equal, digest for digest.
+inline std::vector<ragon::advisor::Pick> in_turn(mac::MacStageModel& a, mac::MacStageModel& b, mac::MacStageModel& c,
+                                                 const std::vector<uint32_t>& prompt, size_t n, int64_t eos = -1) {
+  std::vector<ragon::advisor::Pick> picks;
+  std::vector<uint8_t> rows;
+  a.open(9), b.open(9), c.open(9);
+  for (auto step = prompt; picks.size() < n && (picks.empty() || picks.back().token != eos); step = {picks.back().token}) {
+    for (size_t at = 0; at < step.size();) {
+      const uint32_t T = uint32_t(std::min<size_t>(a.max_rows(), step.size() - at));
+      rows.resize(size_t(T) * a.row_bytes());
+      a.run_tokens(9, step.data() + at, T), a.read_rows(rows.data());
+      b.run_rows(9, rows.data(), T), b.read_rows(rows.data());
+      c.run_rows(9, rows.data(), T);
+      at += T;
+    }
+    picks.push_back(c.pick());
+  }
+  a.close(9), b.close(9), c.close(9);
+  return picks;
+}
 
 }  // namespace mac_stage_tiny

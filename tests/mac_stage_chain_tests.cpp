@@ -42,22 +42,6 @@ struct Served {
   ~Served() { server.stop(), thread.join(); }
 };
 
-std::vector<uint32_t> in_turn(CpuStage& a, CpuStage& b, CpuStage& c, const std::vector<uint32_t>& prompt, size_t n, std::vector<Pick>* picks) {
-  std::vector<uint32_t> out;
-  std::vector<uint8_t> rows;
-  a.model.open(9), b.model.open(9), c.model.open(9);
-  for (auto step = prompt; out.size() < n; step = {out.back()}) {
-    const uint32_t T = uint32_t(step.size());
-    rows.resize(size_t(T) * a.model.row_bytes());
-    a.model.run_tokens(9, step.data(), T), a.model.read_rows(rows.data());
-    b.model.run_rows(9, rows.data(), T), b.model.read_rows(rows.data());
-    c.model.run_rows(9, rows.data(), T);
-    picks->push_back(c.model.pick()), out.push_back(picks->back().token);
-  }
-  a.model.close(9), b.model.close(9), c.model.close(9);
-  return out;
-}
-
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -68,8 +52,9 @@ int main(int argc, char** argv) {
     const auto prompt = text();
     write_rows(d.path, prompt);
     CpuStage a(d.path, 0), b(d.path, 1), c(d.path, 2);
-    std::vector<Pick> want;
-    const auto tokens = in_turn(a, b, c, prompt, 6, &want);
+    const auto want = in_turn(a.model, b.model, c.model, prompt, 6);
+    std::vector<uint32_t> tokens;
+    for (const Pick& p : want) tokens.push_back(p.token);
 
     const OwnKey k0 = key(1), k1 = key(2), k2 = key(3);
     const uint32_t row = a.model.row_bytes();

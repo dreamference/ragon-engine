@@ -1,0 +1,35 @@
+// The command of one stage joined to its neighbors: `ragon-mac-stage` with --listen or --peer (tools/ragon_mac_stage.cpp).
+// Three such processes, one a Mac, are the chain: stage 1 and stage 2 serve, stage 0 answers prompts. Built only with
+// the encrypted link (OpenSSL 3); without it the command still loads and proves a stage alone (mac_stage_run.hpp).
+//
+//   --ckpt DIR --stage 2 --listen [ADDR:]PORT --link-key FILE --link-peers FILE
+//   --ckpt DIR --stage 1 --listen [ADDR:]PORT --peer HOST:PORT --link-key FILE --link-peers FILE --next-link-peers FILE
+//   --ckpt DIR --stage 0 --peer HOST:PORT --link-key FILE --link-peers FILE --tokens IDS[;IDS...] --max-new N
+//   all three: [--up-wait SECONDS]   how long to wait for the next stage (default 900: it may be loading)
+//
+// --link-peers pins the key of the previous stage, on stage 0 that of stage 1; --next-link-peers that of the next one.
+// Replies return through the previous stage, so no stage needs a way to any but its neighbors. A stage says on `err` that
+// it listens only once the stages after it are there. Stage 0 prints a JSON line per answer (pair_run.hpp, answer_line);
+// a failed one goes to `err` and the next prompt runs when the chain is whole again.
+#pragma once
+
+#include <functional>
+#include <memory>
+#include <ostream>
+#include <string>
+#include <vector>
+
+#include "advisor/mac_stage_run.hpp"
+
+namespace ragon::advisor::mac {
+
+// Whether these arguments ask for a stage of a chain and not for one alone.
+bool joins_chain(const std::vector<std::string>& args);
+
+// `memory` and `open` as for stage_command. A serving stage returns only by an exception or a refusal: it is ended by a
+// signal. Exit codes: 0; 1 for a checkpoint, key or link that cannot be used; 3 when an answer failed or the next stage
+// did not come up in time; 64 for bad arguments; kLowMemoryExit (75) when the stage is refused or runs short of memory.
+int chain_command(const std::vector<std::string>& args, const StageMemoryPolicy& memory,
+                  const std::function<std::unique_ptr<StageRunner>()>& open, std::ostream& out, std::ostream& err);
+
+}  // namespace ragon::advisor::mac

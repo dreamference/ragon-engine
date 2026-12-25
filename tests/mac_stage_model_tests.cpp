@@ -277,18 +277,6 @@ void configs(const std::filesystem::path& dir) {
 }
 
 // `ragon-mac-stage --run`: two sessions of a stage through its command, with the chain's switch on and off.
-struct Runner : mac::StageRunner {
-  const std::filesystem::path& dir;
-  Counts& counts;
-  Runner(const std::filesystem::path& d, Counts& c) : dir(d), counts(c) {}
-  mac::StageDevice device() override { return mac_stage_tiny::device(); }
-  std::unique_ptr<ragon::metal::StageBuffers> buffers() override { return std::make_unique<HostBuffers>(); }
-  void project(ragon::metal::StageWeights&, const std::string&, std::span<const float>, std::span<float> y) override { std::fill(y.begin(), y.end(), 0.0f); }
-  std::unique_ptr<mac::StageLayers> layers(mac::MacStage& stage, const mac::ModelConfig& c) override {
-    return std::make_unique<CpuLayers>(dir, stage, c, &counts);
-  }
-  uint64_t peak_resident() override { return 0; }
-};
 // Keeps the state it was told to drop.
 struct KeepingRunner : Runner {
   using Runner::Runner;
