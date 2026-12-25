@@ -358,6 +358,8 @@ class Standin final : public StageModel {
   }
   std::vector<uint32_t> opened;  // the sessions in the order opened; read it once the stage has answered them
   int open_count() const { return open_; }  // readable from another thread
+  bool log_runs = false;
+  std::vector<uint32_t> runs;  // with log_runs: the session of each run, in order; read it in on_run or at the end
   // Called at the end of every run on the thread that runs it (stage 1: the server's); set before that thread starts.
   void set_on_run(std::function<void()> f) { on_run_ = std::move(f); }
   bool knows(uint32_t s) const override { return hist_.count(s) != 0; }
@@ -487,6 +489,7 @@ class Standin final : public StageModel {
     }
     n_ = n;
     run_at_[s] = pos;
+    if (log_runs) runs.push_back(s);
     rows_run_ += n;
     if (per_run_.count()) std::this_thread::sleep_for(per_run_);
     if (on_run_) on_run_();
@@ -6146,6 +6149,314 @@ void test_session_fuzz() {
   session_fuzz(true, 4000);
 }
 
+// Several conversations at once on one driver (Driver's `conversations`): each answer is the one the question has
+// alone, and the conversations really take turns, run by run.
+struct Question {
+  std::vector<uint32_t> prompt;
+  uint32_t max_new = 0, draft = 0;
+  const std::atomic<bool>* cancel = nullptr;
+};
+
+// Each conversation's drafts from its own text, right and wrong ones (mixed()), found by the tokens it has seen.
+Drafter mixed_of(const std::vector<Question>& all) {
+  std::vector<std::vector<uint32_t>> truths;
+  for (const Question& q : all) {
+    truths.push_back(q.prompt);
+    const auto answer = standin::reference(kModel, q.prompt, q.max_new);
+    truths.back().insert(truths.back().end(), answer.begin(), answer.end());
+  }
+  return [truths](const std::vector<uint32_t>& seen, uint32_t k, uint32_t* out) {
+    for (const auto& t : truths) {
+      if (seen.size() < t.size() && std::equal(seen.begin(), seen.end(), t.begin() + 1)) return mixed(t)(seen, k, out);
+    }
+    std::fill(out, out + k, 0u);
+  };
+}
+
+std::atomic<bool> g_hold_writes{false};  // while set, stage 0's link writes nothing: what it sends stays queued
+
+struct Together {
+  static constexpr uint32_t kChunk = 4;
+  const OwnKey k0 = key(), k1 = key();
+  Stage1 s1;
+  Link dial;
+  Standin model;
+  std::unique_ptr<PrefixReuse> reuse;
+  Driver driver;
+  Together(uint32_t places, Drafter drafter = {}, size_t reuse_bytes = 0, std::chrono::microseconds per_run = {},
+           std::function<void()> on_run = {}, std::chrono::microseconds per_run1 = {})
+      : s1(k1, k0, 0, kChunk, false, per_run1.count() ? per_run1 : per_run, reuse_bytes ? size_t(1) << 20 : 0,
+           reuse_bytes ? kReuseStride : 0, std::move(drafter)),
+        dial(config(0, false, k0, k1, s1.link->port()),
+             [](SSL* ssl, const void* p, int n) {
+               while (g_hold_writes) std::this_thread::sleep_for(Ms(1));
+               return SSL_write(ssl, p, n);
+             }),
+        model(0, 0, kChunk, false, per_run),
+        reuse(reuse_bytes ? std::make_unique<PrefixReuse>(model, reuse_bytes, kReuseStride) : nullptr),
+        driver(model, &dial, reuse.get(), places) {
+    model.log_runs = true;
+    model.set_on_run(std::move(on_run));
+    expect(dial.wait_up(Ms(3000)) && s1.link->wait_up(Ms(3000)), "together: the pair is up");
+  }
+  std::future<Answer> ask(const Question& q) {
+    return std::async(std::launch::async, [this, q] {
+      GenerateConfig g = gen(q.max_new);
+      g.chunk_deadline = g.decode_deadline = Ms(30000);
+      g.draft = q.draft;
+      g.cancel = q.cancel;
+      return driver.generate(q.prompt, g);
+    });
+  }
+  std::vector<Answer> all(const std::vector<Question>& qs) {
+    std::vector<std::future<Answer>> f;
+    for (const Question& q : qs) f.push_back(ask(q));
+    std::vector<Answer> out;
+    for (auto& x : f) out.push_back(x.get());
+    return out;
+  }
+  // How often stage 0 went from one conversation to another.
+  size_t turns() const {
+    size_t n = 0;
+    for (size_t i = 1; i < model.runs.size(); ++i) n += model.runs[i] != model.runs[i - 1];
+    return n;
+  }
+  bool empty() {
+    return model.open_count() == 0 && observed([&] { return s1.model.open_count() == 0; });
+  }
+};
+
+bool same_answer(const Answer& a, const Answer& b) {
+  return a.end == b.end && a.end != Answer::End::kFailed && a.tokens == b.tokens && same_digests(a, b) &&
+         a.steps == b.steps && a.drafted == b.drafted && a.accepted == b.accepted;
+}
+
+// A long answer, a long prompt, a short question and one in between.
+std::vector<Question> four_questions(uint32_t draft) {
+  return {{prompt_of(6, 41), 300, draft}, {prompt_of(203, 42), 60, draft},
+          {prompt_of(3, 43), 9, draft},   {prompt_of(34, 44), 90, draft}};
+}
+
+std::vector<Answer> alone(const std::vector<Question>& qs) {
+  std::vector<Answer> out;
+  for (const Question& q : qs) {
+    Together one(1, q.draft ? mixed_of(qs) : Drafter{});
+    out.push_back(one.ask(q).get());
+  }
+  return out;
+}
+
+constexpr std::chrono::microseconds kRun{200};
+
+void test_together() {
+  for (const uint32_t draft : {0u, 3u}) {
+    const auto four = four_questions(draft);
+    const auto want = alone(four);
+    for (size_t i = 0; i < four.size(); ++i) {
+      expect(want[i].tokens == standin::reference(kModel, four[i].prompt, four[i].max_new), "together: the single run is right");
+    }
+    expect(!draft || (want[0].accepted > 0 && want[0].accepted < want[0].drafted), "together: drafts are kept and dropped");
+    for (const uint32_t n : {2u, 4u}) {
+      const std::string name = "together, " + std::to_string(n) + " at once" + (draft ? ", drafts: " : ": ");
+      Together t(n, draft ? mixed_of(four) : Drafter{}, 0, kRun);
+      const auto got = t.all({four.begin(), four.begin() + n});
+      for (size_t i = 0; i < n; ++i) expect(same_answer(got[i], want[i]), name + "answer " + std::to_string(i) + " as alone");
+      expect(t.turns() >= 20, name + "they take turns run by run (" + std::to_string(t.turns()) + ")");
+      expect(t.empty(), name + "both stages closed every session");
+    }
+    // One place: today's order, a whole answer after the other.
+    Together serial(1, draft ? mixed_of(four) : Drafter{}, 0, kRun);
+    const auto got = serial.all(four);
+    for (size_t i = 0; i < 4; ++i) expect(same_answer(got[i], want[i]), "one place: answer " + std::to_string(i) + " as alone");
+    expect(serial.turns() == 3, "one place: one whole answer after the other");
+  }
+}
+
+// A question starts and ends while a long one is written; then one starts that outlives it.
+void test_together_middle() {
+  for (const uint32_t draft : {0u, 3u}) {
+    const std::string name = draft ? "in the middle, drafts: " : "in the middle: ";
+    const std::vector<Question> qs{{prompt_of(6, 41), 1500, draft}, {prompt_of(30, 45), 12, draft}, {prompt_of(9, 46), 1500, draft}};
+    const auto want = alone(qs);
+    Together t(2, draft ? mixed_of(qs) : Drafter{}, 0, kRun);
+    auto a = t.ask(qs[0]);
+    expect(observed([&] { return t.s1.model.rows_run() >= 30; }), name + "the first one writes");
+    const Answer b = t.ask(qs[1]).get();
+    expect(a.wait_for(Ms(0)) == std::future_status::timeout, name + "the second starts and ends while the first writes");
+    auto c = t.ask(qs[2]);
+    const Answer first = a.get();
+    expect(c.wait_for(Ms(0)) == std::future_status::timeout, name + "the third goes on after the first ended");
+    expect(same_answer(first, want[0]) && same_answer(b, want[1]) && same_answer(c.get(), want[2]), name + "each as alone");
+    expect(t.empty(), name + "both stages closed every session");
+  }
+}
+
+void test_together_cancel() {
+  for (const uint32_t draft : {0u, 3u}) {
+    for (const bool reading : {true, false}) {
+      const std::string name = std::string("one cancelled ") + (reading ? "while its prompt is read" : "while it is written") +
+                               (draft ? ", drafts: " : ": ");
+      std::atomic<bool> cancel{false};
+      auto qs = four_questions(draft);
+      qs.push_back({prompt_of(reading ? 4000 : 5, 47), 4000, draft, &cancel});
+      const auto want = alone({qs.begin(), qs.begin() + 4});
+      Together t(4, draft ? mixed_of(qs) : Drafter{}, 0, kRun);
+      auto gone = t.ask(qs[4]);
+      expect(observed([&] { return t.s1.model.rows_run() >= 24; }), name + "it runs");
+      std::vector<std::future<Answer>> others;
+      for (size_t i = 0; i < 3; ++i) others.push_back(t.ask(qs[i]));
+      expect(observed([&] { return t.s1.model.open_count() == 4; }), name + "four at once");
+      cancel = true;
+      const Answer c = gone.get();
+      others.push_back(t.ask(qs[3]));  // into its place
+      const auto full = standin::reference(kModel, qs[4].prompt, reading ? 1 : 2000);
+      expect(c.end == Answer::End::kFailed && c.code == Code::kCancelled, name + "it ends as cancelled");
+      expect(reading == c.tokens.empty() && c.tokens.size() < full.size() &&
+                 std::equal(c.tokens.begin(), c.tokens.end(), full.begin()), name + "its tokens until then are right");
+      for (size_t i = 0; i < 4; ++i) expect(same_answer(others[i].get(), want[i]), name + "answer " + std::to_string(i) + " as alone");
+      expect(t.empty(), name + "both stages closed every session");
+    }
+  }
+}
+
+// Stage 1 holds four sessions. The place of a question cancelled with rows still queued is taken at once: its CANCEL
+// must reach stage 1 before the new OPEN.
+void test_together_cancel_queued() {
+  const FaultsOnly quiet(Ms(100));
+  std::atomic<bool> cancel{false};
+  Together* self = nullptr;
+  Together t(4, {}, 0, kRun, [&] {  // the fourth conversation's first chunk is computed and then stays queued
+    const Standin& m = self->model;
+    if (m.opened.size() == 4 && m.runs.back() == m.opened[3] && !cancel) g_hold_writes = cancel = true;
+  });
+  self = &t;
+  std::vector<std::future<Answer>> longer;
+  const auto p = prompt_of(5, 48);
+  for (int i = 0; i < 3; ++i) longer.push_back(t.ask({p, 2500}));
+  expect(observed([&] { return t.s1.model.open_count() == 3; }), "cancelled with rows queued: three others run");
+  auto gone = t.ask({prompt_of(4000, 49), 5, 0, &cancel});
+  expect(observed([&] { return cancel.load(); }), "cancelled with rows queued: the link holds what is sent");
+  auto next = t.ask({p, 5});  // waits for a place
+  std::this_thread::sleep_for(Ms(100));
+  g_hold_writes = false;
+  expect(gone.get().code == Code::kCancelled, "cancelled with rows queued: it ends as cancelled");
+  const Answer a = next.get();
+  expect(a.tokens == standin::reference(kModel, p, 5), "cancelled with rows queued: the next one takes its session (" + a.why + ")");
+  const auto want = standin::reference(kModel, p, 2500);
+  for (auto& f : longer) expect(f.get().tokens == want, "cancelled with rows queued: the others as alone");
+}
+
+// A long prompt never has more than two chunks waiting for a slower stage 1, where the others' steps queue behind them.
+void test_together_chunks_ahead() {
+  size_t most = 0, sent = 0;
+  Together* self = nullptr;
+  Together t(2, {}, 0, {}, [&] { most = std::max<size_t>(most, ++sent - std::min<size_t>(sent, self->s1.model.rows_run() / 4)); },
+             std::chrono::microseconds(2000));
+  self = &t;
+  const auto p = prompt_of(160, 50);
+  expect(t.ask({p, 1}).get().tokens == standin::reference(kModel, p, 1), "chunks ahead: the answer");
+  expect(most >= 1 && most <= 2, "chunks ahead: at most two unanswered (" + std::to_string(most) + ")");
+}
+
+// More questions than places: the rest wait and are answered, none fails.
+void test_together_places() {
+  std::atomic<int> most{0};
+  Together* self = nullptr;
+  Together t(2, {}, 0, kRun, [&] { most = std::max(most.load(), self->model.open_count()); });
+  self = &t;
+  std::vector<Question> qs;
+  for (uint32_t i = 0; i < 6; ++i) qs.push_back({prompt_of(5 + i, 51 + i), 40});
+  const auto got = t.all(qs);
+  for (size_t i = 0; i < qs.size(); ++i) {
+    expect(got[i].tokens == standin::reference(kModel, qs[i].prompt, 40), "places: answer " + std::to_string(i));
+  }
+  expect(most == 2 && t.empty(), "places: two at once, never more");
+}
+
+// What fails one conversation leaves the others alone; a lost link fails all of them at once.
+void test_together_failures() {
+  const auto four = four_questions(0);
+  const auto want = alone(four);
+  std::promise<void> go_on;
+  const auto resumed = go_on.get_future().share();
+  std::atomic<bool> pause{false}, paused{false};
+  Together t(4, {}, 0, kRun, [&] {
+    if (pause.exchange(false)) {
+      paused = true;
+      resumed.wait();
+    }
+  });
+  auto a = t.ask(four[0]);
+  expect(observed([&] { return t.s1.model.rows_run() >= 24; }), "one fails: the first one writes");
+  t.model.fail_opens = 1;
+  const Answer none = t.ask(four[1]).get();
+  expect(none.end == Answer::End::kFailed && none.code == Code::kOom, "one fails: no memory for its session");
+  expect(same_answer(t.ask(four[2]).get(), want[2]) && same_answer(a.get(), want[0]), "one fails: the others as alone");
+  std::vector<std::future<Answer>> lost;
+  for (uint32_t i = 0; i < 4; ++i) lost.push_back(t.ask({prompt_of(5 + i, 60 + i), 20000}));
+  expect(observed([&] { return t.s1.model.open_count() == 4; }), "link lost: four at once");
+  const auto epoch = t.dial.epoch();
+  const auto releases = t.dial.stats().releases;
+  pause = true;
+  expect(observed([&] { return paused.load(); }), "link lost: one is in the middle of a run");
+  t.dial.abort_epoch(epoch);
+  std::this_thread::sleep_for(Ms(100));
+  expect(t.dial.stats().releases == releases && !t.dial.epoch(), "link lost: no new connection while the model runs for the old one");
+  go_on.set_value();
+  for (auto& f : lost) {
+    expect(f.wait_for(Ms(3000)) == std::future_status::ready && f.get().code == Code::kPeerLost, "link lost: every answer fails at once");
+  }
+  expect(observed([&] { return t.dial.epoch() && t.dial.epoch() != epoch; }) && t.dial.stats().releases == releases + 1,
+         "link lost: one release for all of them, then a new connection");
+  const auto again = t.all(four);
+  for (size_t i = 0; i < 4; ++i) expect(same_answer(again[i], want[i]), "link lost: afterwards answer " + std::to_string(i) + " as alone");
+}
+
+// Two at once with the reuse store: both resume, also when a store of three points drops a point between the offer and
+// the restore.
+void test_together_reuse() {
+  constexpr size_t kPoint = 8 * 64 + 256;
+  for (const size_t budget : {size_t(1) << 20, 3 * kPoint}) {
+    const std::string name = budget > 3 * kPoint ? "together, reuse: " : "together, a full reuse store: ";
+    Together t(2, {}, budget, kRun);
+    const auto base = prompt_of(40, 61);
+    t.ask({base, 3}).get();
+    uint32_t reused = 0;
+    for (uint32_t round = 0; round < 6; ++round) {
+      std::vector<Question> qs;
+      for (uint32_t i = 0; i < 2; ++i) {
+        auto p = base;
+        const auto tail = prompt_of(9 + 8 * i + round, 62 + 2 * round + i);
+        p.insert(p.end(), tail.begin(), tail.end());
+        qs.push_back({p, 30});
+      }
+      const auto got = t.all(qs);
+      for (size_t i = 0; i < 2; ++i) {
+        expect(got[i].tokens == standin::reference(kModel, qs[i].prompt, 30), name + "the full read's tokens");
+        if (round == 0) reused += got[i].reused == 40;
+      }
+    }
+    expect(budget == 3 * kPoint || reused == 2, name + "both resume at the shared prefix");
+    expect(t.empty(), name + "both stages closed every session");
+  }
+}
+
+// One process that holds every layer: no link, the same turns.
+void test_together_single() {
+  for (const uint32_t draft : {0u, 3u}) {
+    const auto four = four_questions(draft);
+    const auto want = alone(four);
+    Standin whole(0, 1, 4, false, kRun, draft ? mixed_of(four) : Drafter{});
+    Driver driver(whole, nullptr, nullptr, 4);
+    std::vector<std::future<Answer>> f;
+    for (const Question& q : four) {
+      f.push_back(std::async(std::launch::async, [&driver, q] { return driver.generate(q.prompt, drafted(q.max_new, q.draft)); }));
+    }
+    for (size_t i = 0; i < 4; ++i) expect(same_answer(f[i].get(), want[i]), "together, one process: answer " + std::to_string(i));
+    expect(whole.open_count() == 0, "together, one process: every session closed");
+  }
+}
+
 int main(int argc, char** argv) {
   void* pc[1];
   call_stack(pc, 1);  // loads its library now, not inside an allocation
@@ -6198,7 +6509,12 @@ int main(int argc, char** argv) {
                {"driver-early-oom", test_driver_early_oom}, {"model-error-oom", test_model_error_oom}, {"reuse-teardown", test_reuse_teardown},
                {"session-fuzz", test_session_fuzz},
                {"session-table", test_session_table}, {"retired-credit", test_retired_credit},
-               {"draft-position", test_draft_position}, {"open-order", test_open_order}};
+               {"draft-position", test_draft_position}, {"open-order", test_open_order},
+               {"together", test_together}, {"together-middle", test_together_middle},
+               {"together-cancel", test_together_cancel}, {"together-cancel-queued", test_together_cancel_queued},
+               {"together-chunks-ahead", test_together_chunks_ahead}, {"together-places", test_together_places},
+               {"together-failures", test_together_failures}, {"together-reuse", test_together_reuse},
+               {"together-single", test_together_single}};
   int ran = 0;
   for (const Case& c : cases) {
     if (only.empty() || only == c.name) {
