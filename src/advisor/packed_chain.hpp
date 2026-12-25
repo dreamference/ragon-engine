@@ -1,6 +1,7 @@
 // The two packed halves over the stage link: who may meet, and the lines a stage reads and writes while it is loaded.
 #pragma once
 #include <condition_variable>
+#include <cstdlib>
 #include <functional>
 #include <iostream>
 #include <mutex>
@@ -73,13 +74,30 @@ class LinkWatch {
   std::thread thread_;
 };
 
+// Stage 1 until `in` ends: the process that started the stage ends it by closing its input, also when it dies.
+inline void serve_until_closed(StageModel& stage, link::Link& link, std::istream& in) {
+  StageServer server(stage, link, 1);
+  std::thread serving([&server] {
+    try {
+      server.run();
+    } catch (const std::exception& e) {
+      std::cerr << "packed advisor: " << e.what() << std::endl;
+      std::_Exit(1);  // the reader below cannot be woken
+    }
+  });
+  while (in.get() != std::istream::traits_type::eof()) {
+  }
+  server.stop();
+  serving.join();
+}
+
 // How a chat becomes tokens and an answer's tokens become text. A stage without a tokenizer takes token jobs alone.
 struct ChatText {
   std::function<std::vector<int>(const nlohmann::ordered_json& messages)> render;
   std::function<std::string(const std::vector<int>& answer)> read;
 };
 
-// {"id":..., "tokens":[...] or "messages":[...], "max_new":N}
+// {"id":text or number, "tokens":[...] or "messages":[...], "max_new":N}
 struct ChainJob {
   std::vector<uint32_t> tokens;
   GenerateConfig config;
@@ -110,7 +128,9 @@ inline void answer_jobs(StageModel& stage, link::Link* link, const std::vector<u
     Json said;
     try {
       const auto request = nlohmann::ordered_json::parse(line);
-      said["id"] = request.at("id").get<std::string>();
+      const auto& id = request.at("id");
+      check(id.is_string() || id.is_number_integer(), "an id is a text or a number");
+      said["id"] = id;
       const ChainJob job(request, stage.vocab(), text, stop);
       if (link) link->wait_up(up_wait);
       const Answer a = driver.generate(job.tokens, job.config);

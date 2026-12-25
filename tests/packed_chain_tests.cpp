@@ -260,7 +260,7 @@ int main(int argc, char** argv) try {
     ragon::link::Link link(config);
     lines.say({{"state", "listening"}, {"port", link.port()}});
     const LinkWatch watch(link, lines);
-    StageServer(dying, link, 1).run();
+    serve_until_closed(dying, link, std::cin);
   } else {
     throw std::invalid_argument("usage: see the first lines of tests/packed_chain_tests.cpp");
   }
