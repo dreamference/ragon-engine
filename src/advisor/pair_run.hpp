@@ -23,6 +23,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "advisor/pair.hpp"
 #include "core/glm53_config.hpp"
 
 namespace ragon::advisor {
@@ -47,6 +48,22 @@ std::vector<PairJob> forced_jobs(const std::vector<PairJob>& jobs, std::istream&
 // A probe job's answer line also carries "forced" (the prefix length) and "picks" (the pick at every position; the
 // last is the engine's choice after the prefix), whatever the prefix length; a free run's line gets neither.
 void add_probe_fields(nlohmann::ordered_json& line, const PairJob& job, const std::vector<uint32_t>& picks);
+
+// The arguments both stage tools read (ragon-glm53-pair, ragon-mac-stage): the non-empty parts of `s` between `sep`;
+// [HOST:]PORT; and --tokens "IDS[;IDS...]" as the prompts t0, t1, ...
+std::vector<std::string> split(const std::string& s, char sep);
+void host_port(const std::string& s, std::string* host, uint16_t* port);
+std::vector<PairJob> token_jobs(const std::string& prompts, uint32_t max_new);
+
+// The stop set: generation_config.json's eos_token_id (GLM-5.3-Flash: 154820, 154827, 154829), else config.json's.
+std::vector<uint32_t> stop_set(const std::string& dir);
+
+// The running program's file: the driver records its digest and peers compare it at HELLO.
+std::filesystem::path image_path();
+
+// The JSON line of one answer: the job, its run and the prompt's hash, then the tokens with each pick's gap and digest and
+// the timings; for a failed answer "error" (the link's code) and "why" instead.
+nlohmann::ordered_json answer_line(const PairJob& job, const nlohmann::ordered_json& run, const Answer& r);
 
 std::string sha256_hex(const std::string& bytes);
 

@@ -51,11 +51,6 @@
 #include <chrono>
 #include <charconv>
 #include <cstdlib>
-#ifdef _WIN32
-#include <windows.h>
-#elif defined(__APPLE__)
-#include <mach-o/dyld.h>
-#endif
 #include <cstdio>
 #include <fstream>
 #include <map>
@@ -120,53 +115,12 @@ std::string read_file(const std::string& path) {
   return ss.str();
 }
 
-std::vector<std::string> split(const std::string& s, char sep) {
-  std::vector<std::string> out;
-  std::stringstream ss(s);
-  for (std::string t; std::getline(ss, t, sep);) {
-    if (!t.empty()) out.push_back(t);
-  }
-  return out;
-}
-
-void host_port(const std::string& s, std::string* host, uint16_t* port) {
-  const size_t colon = s.rfind(':');
-  *host = colon == std::string::npos ? "" : s.substr(0, colon);
-  *port = uint16_t(std::stoi(colon == std::string::npos ? s : s.substr(colon + 1)));
-}
-
-std::string hex64(uint64_t v) {
-  char b[17];
-  std::snprintf(b, sizeof b, "%016llx", static_cast<unsigned long long>(v));
-  return b;
-}
-
 // The layer range "A-B", inclusive.
 void layer_range(const std::string& s, int* a, int* b) {
   const size_t dash = s.find('-');
   if (dash == std::string::npos) throw std::invalid_argument("--layers A-B");
   *a = std::stoi(s.substr(0, dash));
   *b = std::stoi(s.substr(dash + 1));
-}
-
-// The stop set: generation_config.json's eos_token_id (GLM-5.3-Flash: 154820, 154827, 154829), else config.json's.
-std::vector<uint32_t> stop_set(const std::string& dir) {
-  for (const char* f : {"/generation_config.json", "/config.json"}) {
-    std::ifstream in(dir + f);
-    if (!in) continue;
-    const nlohmann::json j = nlohmann::json::parse(in);
-    const nlohmann::json* e = j.contains("eos_token_id") ? &j["eos_token_id"] : nullptr;
-    if (!e && j.contains("text_config") && j["text_config"].contains("eos_token_id")) e = &j["text_config"]["eos_token_id"];
-    if (!e || e->is_null()) continue;
-    std::vector<uint32_t> out;
-    if (e->is_array()) {
-      for (const auto& v : *e) out.push_back(v.get<uint32_t>());
-    } else {
-      out.push_back(e->get<uint32_t>());
-    }
-    return out;
-  }
-  return {};
 }
 
 // The decoder layers in the checkpoint's config.json (text_config's when it has one).
@@ -194,24 +148,6 @@ std::unique_ptr<ragon::advisor::PrefixReuse> reuse_for(const std::map<std::strin
   std::fprintf(stderr, "context reuse: %zu MiB, a state every %u tokens (%.1f MB each, %zu bytes a position)\n",
                bytes >> 20, r->stride(), st.reuse_state_bytes() / 1e6, st.reuse_kv_bytes());
   return r;
-}
-
-// The driver records the running image and peers compare the same digest at HELLO.
-std::filesystem::path image_path() {
-#ifdef _WIN32
-  std::vector<wchar_t> path(32768);
-  DWORD n = GetModuleFileNameW(nullptr, path.data(), DWORD(path.size()));
-  if (!n || n >= path.size()) throw std::runtime_error("cannot locate the engine image");
-  return std::wstring(path.data(), n);
-#elif defined(__APPLE__)
-  uint32_t n = 0;
-  _NSGetExecutablePath(nullptr, &n);
-  std::vector<char> path(n);
-  if (_NSGetExecutablePath(path.data(), &n) != 0) throw std::runtime_error("cannot locate the engine image");
-  return path.data();
-#else
-  return "/proc/self/exe";
-#endif
 }
 
 std::vector<int> stage_cuts(const std::string& value) {
@@ -250,7 +186,7 @@ link::LinkConfig link_config(const std::map<std::string, std::string>& a, const 
   c.key = link::load_own_key(a.at("--link-key"));
   c.pinned = link::load_pinned_keys(a.at(next_peer ? "--next-link-peers" : "--link-peers"));
   // Both stages must run the same binary with the same settings: HELLO refuses anything else.
-  c.me.build = "ragon-glm53-pair " + ragon::advisor::file_sha256(image_path()).substr(0, 16);
+  c.me.build = "ragon-glm53-pair " + ragon::advisor::file_sha256(ragon::advisor::image_path()).substr(0, 16);
   const auto settings = pair_settings(a, cut, int(st.max_rows()), checkpoint);
   c.me.manifest = ragon::advisor::link_manifest(settings);
   if (!settings.stage_cuts.empty()) c.me.stages = uint32_t(settings.stage_cuts.size() + 1);
@@ -264,18 +200,12 @@ std::vector<PairJob> jobs_from(const std::map<std::string, std::string>& a) {
   const uint32_t max_new = a.count("--max-new") ? uint32_t(std::stoul(a.at("--max-new"))) : 0;
   if (a.count("--tokens")) {
     if (!max_new) usage();
-    int k = 0;
-    for (const std::string& p : split(a.at("--tokens"), ';')) {
-      PairJob j{"t" + std::to_string(k++), "", {}, max_new, "", std::nullopt};
-      for (const std::string& t : split(p, ',')) j.tokens.push_back(uint32_t(std::stoul(t)));
-      jobs.push_back(std::move(j));
-    }
-    return jobs;
+    return ragon::advisor::token_jobs(a.at("--tokens"), max_new);
   }
   if (!a.count("--prompts") || !a.count("--tokenizer")) usage();
   const ragon::Tokenizer tok(a.at("--tokenizer"));  // tokenizer.json's own pattern (GLM's), never production's Qwen one
-  const std::vector<std::string> efforts = split(a.count("--efforts") ? a.at("--efforts") : "low,high", ',');
-  const std::vector<std::string> only = a.count("--only") ? split(a.at("--only"), ',') : std::vector<std::string>{};
+  const std::vector<std::string> efforts = ragon::advisor::split(a.count("--efforts") ? a.at("--efforts") : "low,high", ',');
+  const std::vector<std::string> only = a.count("--only") ? ragon::advisor::split(a.at("--only"), ',') : std::vector<std::string>{};
   std::ifstream in(a.at("--prompts"));
   if (!in) throw std::runtime_error("cannot read " + a.at("--prompts"));
   for (std::string line; std::getline(in, line);) {
@@ -335,8 +265,8 @@ Plan plan_for(const std::map<std::string, std::string>& a, int last, int max_chu
     p.jobs = ragon::advisor::forced_jobs(p.jobs, force);
   }
   p.run = ragon::advisor::run_identity(pair_settings(a, last + 1, max_chunk, checkpoint),
-                                       ragon::advisor::file_sha256(image_path()));
-  p.run["stop"] = stop_set(a.at("--ckpt"));
+                                       ragon::advisor::file_sha256(ragon::advisor::image_path()));
+  p.run["stop"] = ragon::advisor::stop_set(a.at("--ckpt"));
   if (a.count("--force")) p.run["force"] = ragon::advisor::file_sha256(a.at("--force"));
   if (a.count("--draft") && std::stoi(a.at("--draft")) > 0) p.run["draft"] = std::stoi(a.at("--draft"));
   if (a.count("--out")) {
@@ -366,7 +296,7 @@ int serve(const std::map<std::string, std::string>& a, Glm53StageModel& st, int 
   if (!st.has_head()) {
     if (!a.count("--stage-cuts") || !a.count("--peer") || !a.count("--next-link-peers")) usage();
     auto d = link_config(a, st, first, stage, checkpoint, true);
-    host_port(a.at("--peer"), &d.host, &d.port);
+    ragon::advisor::host_port(a.at("--peer"), &d.host, &d.port);
     next = std::make_unique<link::Link>(d);
     // Binding upstream advertises the entire remaining chain as ready for OPEN.
     if (!next->wait_up(startup_wait(a))) {
@@ -376,7 +306,7 @@ int serve(const std::map<std::string, std::string>& a, Glm53StageModel& st, int 
     }
   }
   c.listen = true;
-  host_port(a.at("--listen"), &c.host, &c.port);
+  ragon::advisor::host_port(a.at("--listen"), &c.host, &c.port);
   link::Link l(c);
   std::fprintf(stderr, "stage %d listening on port %u\n", stage, unsigned(l.port()));
   const auto reuse = reuse_for(a, st);
@@ -390,7 +320,7 @@ int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, int 
   if (!st.has_head()) {
     if (!a.count("--peer")) usage();
     link::LinkConfig c = link_config(a, st, last + 1, 0, plan.run.at("ckpt"));
-    host_port(a.at("--peer"), &c.host, &c.port);
+    ragon::advisor::host_port(a.at("--peer"), &c.host, &c.port);
     l = std::make_unique<link::Link>(c);
   }
   const auto up_wait = startup_wait(a);
@@ -424,34 +354,12 @@ int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, int 
     g.draft = a.count("--draft") ? uint32_t(std::stoul(a.at("--draft"))) : 0;
     g.forced = j.forced.value_or(std::vector<uint32_t>{});
     const Answer r = d.generate(j.tokens, g);
-    nlohmann::ordered_json o;
-    o["prompt_id"] = j.id;
-    o["effort"] = j.effort;
-    o["run"] = plan.run;
-    o["prompt_sha256"] = ragon::advisor::ids_sha256(j.tokens);
-    o["max_new"] = j.max_new;
-    o["n_prompt"] = j.tokens.size();
+    auto o = ragon::advisor::answer_line(j, plan.run, r);
     if (r.end == Answer::End::kFailed) {
-      o["error"] = link::code_name(r.code);
-      o["why"] = r.why;
-      o["generated"] = r.tokens.size();
       std::fprintf(stderr, "%s\n", o.dump().c_str());
       ++failed;
       continue;
     }
-    o["ids"] = r.tokens;
-    o["end"] = r.end == Answer::End::kStop ? "stop" : "max_new";
-    std::vector<uint32_t> picks;
-    for (const auto& p : r.picks) picks.push_back(p.token);
-    ragon::advisor::add_probe_fields(o, j, picks);
-    auto& gaps = o["gaps"] = nlohmann::ordered_json::array();
-    auto& digests = o["digests"] = nlohmann::ordered_json::array();
-    for (const auto& p : r.picks) {
-      gaps.push_back(p.gap);
-      digests.push_back(hex64(p.digest));
-    }
-    o["prefill_ms"] = r.prefill_ms;
-    o["decode_ms"] = r.decode_ms;
     if (reuse) o["reused"] = r.reused;
     if (g.draft) {
       o["steps"] = r.steps;

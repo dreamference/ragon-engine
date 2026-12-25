@@ -2,10 +2,14 @@
 
 #include <openssl/evp.h>
 #ifdef _WIN32
+#include <windows.h>
 #include <share.h>
 #include <stdlib.h>
 #else
 #include <sys/file.h>
+#endif
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
 #endif
 
 #include <algorithm>
@@ -62,7 +66,104 @@ std::FILE* open_locked(const std::string& path, bool* busy) {
 #endif
 }
 
+std::string hex64(uint64_t v) {
+  char b[17];
+  std::snprintf(b, sizeof b, "%016llx", static_cast<unsigned long long>(v));
+  return b;
+}
+
 }  // namespace
+
+std::vector<std::string> split(const std::string& s, char sep) {
+  std::vector<std::string> out;
+  std::stringstream ss(s);
+  for (std::string t; std::getline(ss, t, sep);) {
+    if (!t.empty()) out.push_back(t);
+  }
+  return out;
+}
+
+void host_port(const std::string& s, std::string* host, uint16_t* port) {
+  const size_t colon = s.rfind(':');
+  *host = colon == std::string::npos ? "" : s.substr(0, colon);
+  *port = uint16_t(std::stoi(colon == std::string::npos ? s : s.substr(colon + 1)));
+}
+
+std::vector<PairJob> token_jobs(const std::string& prompts, uint32_t max_new) {
+  std::vector<PairJob> jobs;
+  for (const std::string& p : split(prompts, ';')) {
+    PairJob j{"t" + std::to_string(jobs.size()), "", {}, max_new, "", std::nullopt};
+    for (const std::string& t : split(p, ',')) j.tokens.push_back(uint32_t(std::stoul(t)));
+    jobs.push_back(std::move(j));
+  }
+  return jobs;
+}
+
+std::vector<uint32_t> stop_set(const std::string& dir) {
+  for (const char* f : {"/generation_config.json", "/config.json"}) {
+    std::ifstream in(dir + f);
+    if (!in) continue;
+    const nlohmann::json j = nlohmann::json::parse(in);
+    const nlohmann::json* e = j.contains("eos_token_id") ? &j["eos_token_id"] : nullptr;
+    if (!e && j.contains("text_config") && j["text_config"].contains("eos_token_id")) e = &j["text_config"]["eos_token_id"];
+    if (!e || e->is_null()) continue;
+    std::vector<uint32_t> out;
+    if (e->is_array()) {
+      for (const auto& v : *e) out.push_back(v.get<uint32_t>());
+    } else {
+      out.push_back(e->get<uint32_t>());
+    }
+    return out;
+  }
+  return {};
+}
+
+std::filesystem::path image_path() {
+#ifdef _WIN32
+  std::vector<wchar_t> path(32768);
+  DWORD n = GetModuleFileNameW(nullptr, path.data(), DWORD(path.size()));
+  if (!n || n >= path.size()) throw std::runtime_error("cannot locate the engine image");
+  return std::wstring(path.data(), n);
+#elif defined(__APPLE__)
+  uint32_t n = 0;
+  _NSGetExecutablePath(nullptr, &n);
+  std::vector<char> path(n);
+  if (_NSGetExecutablePath(path.data(), &n) != 0) throw std::runtime_error("cannot locate the engine image");
+  return path.data();
+#else
+  return "/proc/self/exe";
+#endif
+}
+
+nlohmann::ordered_json answer_line(const PairJob& job, const nlohmann::ordered_json& run, const Answer& r) {
+  nlohmann::ordered_json o;
+  o["prompt_id"] = job.id;
+  o["effort"] = job.effort;
+  o["run"] = run;
+  o["prompt_sha256"] = ids_sha256(job.tokens);
+  o["max_new"] = job.max_new;
+  o["n_prompt"] = job.tokens.size();
+  if (r.end == Answer::End::kFailed) {
+    o["error"] = link::code_name(r.code);
+    o["why"] = r.why;
+    o["generated"] = r.tokens.size();
+    return o;
+  }
+  o["ids"] = r.tokens;
+  o["end"] = r.end == Answer::End::kStop ? "stop" : "max_new";
+  std::vector<uint32_t> picks;
+  for (const auto& p : r.picks) picks.push_back(p.token);
+  add_probe_fields(o, job, picks);
+  auto& gaps = o["gaps"] = nlohmann::ordered_json::array();
+  auto& digests = o["digests"] = nlohmann::ordered_json::array();
+  for (const auto& p : r.picks) {
+    gaps.push_back(p.gap);
+    digests.push_back(hex64(p.digest));
+  }
+  o["prefill_ms"] = r.prefill_ms;
+  o["decode_ms"] = r.decode_ms;
+  return o;
+}
 
 std::string sha256_hex(const std::string& s) {
   unsigned char md[EVP_MAX_MD_SIZE];
