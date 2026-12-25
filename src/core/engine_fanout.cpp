@@ -366,7 +366,7 @@ void Engine::fork_session(int from) {
                             std::to_string(kv_book_->capacity()));
     target = kv_target(L);
     kv_release(*s_, target);
-    if (static_cast<int>(s_->history.size()) > target) truncate_history(target);
+    if (static_cast<int>(s_->history.size()) > target) truncate_history(*s_, target);
     s_->pos = std::min(s_->pos, target);
   }
   adopt_prefix(parent, L);  // the pages (a reference each, flat slots a copy), the drafter's ring, the history
