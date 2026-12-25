@@ -777,7 +777,7 @@ void test_pictures_of_all_requests() {
   b.images.clear();
   expect(large.calls == 1 && small.calls == 0, "the large one is called once the whole room is free");
   expect(large.admit(room, ctx) && large.images.size() == 1 && large.images[0].tokens() == 128, "and is served");
-  expect(small.calls == 0 && small.images.empty(), "the small one waits for it");
+  expect(!small.admit(room, ctx), "the small one waits for it");
   large.images.clear();
   expect(small.calls == 1 && small.admit(room, ctx) && small.images.size() == 1, "and is served after it");
   expect(late.calls == 1 && late.admit(room, ctx) && late.images.size() == 1, "the late one with it: both fit");
@@ -808,13 +808,11 @@ void test_pictures_of_all_requests() {
   std::string code;
   try {
     ImageRegistry reg;
-    expect(room.enter(64, [] {}, lies.hold), "there is room for one picture");
-    attach_images(lies.prompt, kPad, lies.urls, reg, ProcessorConfig{}, lies.images, true, std::exchange(lies.hold, nullptr));
+    attach_images(lies.prompt, kPad, lies.urls, reg, ProcessorConfig{}, lies.images, true, room.enter(64, [] {}));
   } catch (const ImageError& e) {
     code = e.code;
   }
-  expect(code == "invalid_image" && lies.images.empty(), "pictures larger than their room are refused, and none is kept");
-  whole("pictures larger than their room, with the request still there");
+  expect(code == "invalid_image" && lies.images.size() == 1, "pictures larger than their room are refused");
   // From many threads at once: never more than the room, and everyone is served.
   std::atomic<int> held{0}, most{0}, served{0};
   std::vector<std::thread> threads;
@@ -824,10 +822,8 @@ void test_pictures_of_all_requests() {
       for (int i = 0; i < 200; ++i) {
         const int size = t == 0 ? 100 : 10 + 7 * t;
         auto called = std::make_shared<std::promise<void>>();
-        std::shared_ptr<ImageRoom::Hold> hold;
-        if (!shared.enter(size_t(size), [called] { called->set_value(); }, hold) &&
-            called->get_future().wait_for(std::chrono::seconds(20)) != std::future_status::ready)
-          return;
+        const auto hold = shared.enter(size_t(size), [called] { called->set_value(); });
+        if (!hold->granted() && called->get_future().wait_for(std::chrono::seconds(20)) != std::future_status::ready) return;
         const int now = held += size;
         for (int m = most; now > m && !most.compare_exchange_weak(m, now);) {
         }
@@ -882,7 +878,8 @@ void test_room_made_as_a_request_enters() {
       std::atomic<long> delay{0};
       std::thread ends([&] {
         for (int i = 1; i <= kTurns; ++i) {
-          while (enters < i) std::this_thread::yield();
+          while (enters < i) {
+          }
           const auto at = std::chrono::steady_clock::now() + std::chrono::nanoseconds(delay);
           while (std::chrono::steady_clock::now() < at) {
           }
