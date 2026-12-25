@@ -38,10 +38,10 @@ struct OpenLimits {
 // An admitted OPEN: its fields, and where its arrays sit in the payload.
 struct OpenVerdict : Verdict {
   bool resume = false;   // flagged RESUME: answered by ACK at the point it resumes from
-  uint32_t k = 0;        // drafts a step (unflagged only)
+  uint32_t k = 0;        // drafts a step
   uint64_t context = 0;  // with k > 0: the driver's context
   uint64_t prompt = 0;   // prompt_tokens (0 when the OPEN names none)
-  size_t ids_at = 0;     // with k > 0: the prompt's first id (u32 LE)
+  size_t ids_at = 0;     // without RESUME, with k > 0: the prompt's first id (u32 LE)
   uint32_t stride = 0;   // RESUME: the offer's grid
   size_t tokens_at = 0;  // RESUME: the offer's "tokens" array ('[')
   size_t have_at = 0;    // RESUME: its "have" array ('[')
@@ -54,21 +54,22 @@ struct OpenVerdict : Verdict {
 // UTF-8 whose escapes decode to Unicode); a named N at least 1. No "draft" or "draft":0: only JSON whitespace follows.
 // K > 0 (at most 64): N and a "context" C above 0 are present, and one newline and exactly N ids below the vocabulary
 // follow. Pass 2: N at most the context, with drafts the smaller of this stage's and C. Pass 3: K at most max_draft (0
-// on a stage without a draft layer, or with a store).
+// on a stage without a draft layer).
 OpenVerdict admit_fresh_open(const link::Header& h, const std::vector<uint8_t>& payload, const OpenLimits& lim);
 // A RESUME OPEN, on a stage with a store or without one. Pass 1: RESUME alone, no rows; the payload exactly the offer
-// {"prompt_tokens": N, "reuse": {"stride": S, "have": [...], "tokens": [...]}}, each member once and no other, JSON
-// whitespace only after it, every number an unsigned integer without fraction or exponent; N >= 1 (64 bits); S of 32
-// bits, above 0 and, with a store, the store's grid; N ids of 32 bits; at most N / S points, each on the grid, below N,
-// largest first; the header's step the largest point (0 when none). Pass 2: N at most this stage's context. Pass 3: no
-// points on an intermediate stage (`relays`).
+// {"prompt_tokens": N, "reuse": {"stride": S, "have": [...], "tokens": [...]}}, with drafts also "draft": K and
+// "context": C (both or neither), each member once and no other, JSON whitespace only after it, every number an unsigned
+// integer without fraction or exponent; N >= 1 (64 bits); K 1 to 64 and C >= 1; S of 32 bits, above 0 and, with a store,
+// the store's grid; N ids of 32 bits, with drafts below the vocabulary; at most N / S points, each on the grid, below N,
+// largest first; the header's step the largest point (0 when none). Pass 2: N at most the context, with drafts the
+// smaller of this stage's and C. Pass 3: K at most max_draft; no points on an intermediate stage (`relays`).
 OpenVerdict admit_resume_open(const link::Header& h, const std::vector<uint8_t>& payload, const OpenLimits& lim);
 // The one of the two an OPEN's RESUME flag names.
 OpenVerdict check_open(const link::Header& h, const std::vector<uint8_t>& payload, const OpenLimits& lim);
-// After admission, the only copies: the drafted prompt's ids, and the offer's tokens and points.
+// After admission, the only copies: the prompt's ids where the OPEN gives them (an offer's "tokens", else the ids after
+// a drafted OPEN's JSON; none otherwise), and the offer's points.
 void copy_prompt(const std::vector<uint8_t>& payload, const OpenVerdict& v, std::vector<uint32_t>* ids);
-void copy_offer(const std::vector<uint8_t>& payload, const OpenVerdict& v, std::vector<uint32_t>* tokens,
-                std::vector<uint32_t>* have);
+void copy_points(const std::vector<uint8_t>& payload, const OpenVerdict& v, std::vector<uint32_t>* have);
 
 // Where an open conversation stands: what its next ROWS must be.
 struct SessionState {

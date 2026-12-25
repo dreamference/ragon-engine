@@ -89,9 +89,12 @@ std::vector<uint32_t> PrefixReuse::have(const std::vector<uint32_t>& prompt) con
   return out;
 }
 
-std::string PrefixReuse::offer(const std::vector<uint32_t>& prompt, const std::vector<uint32_t>& have, uint32_t stride) {
+std::string PrefixReuse::offer(const std::vector<uint32_t>& prompt, const std::vector<uint32_t>& have, uint32_t stride,
+                               uint32_t draft, uint64_t context) {
   // Written directly: a JSON object allocates in its noexcept destructor, which ends the process when memory is out.
-  std::string out = "{\"prompt_tokens\":" + std::to_string(prompt.size()) + ",\"reuse\":{\"have\":[";
+  std::string out = "{\"prompt_tokens\":" + std::to_string(prompt.size());
+  if (draft) out += ",\"draft\":" + std::to_string(draft) + ",\"context\":" + std::to_string(context);
+  out += ",\"reuse\":{\"have\":[";
   const auto list = [&out](const std::vector<uint32_t>& ids) {
     for (size_t i = 0; i < ids.size(); ++i) {
       if (i) out += ',';
@@ -129,7 +132,7 @@ bool PrefixReuse::restore(uint32_t session, const std::vector<uint32_t>& prompt,
   if (m.len < int(at)) return false;
   const void* state = nullptr;
   if (tree_->best_state(m, int(at), &state) != int(at) || !state) return false;
-  stage_.reuse_restore(session, tree_->segments(m, int(at)), int(at), state);
+  stage_.reuse_restore(session, tree_->segments(m, int(at)), int(at), state, prompt);
   tree_->touch(m, epoch_);
   ++restores_;
   restored_tokens_ += at;
@@ -137,7 +140,7 @@ bool PrefixReuse::restore(uint32_t session, const std::vector<uint32_t>& prompt,
 }
 
 void PrefixReuse::after_run(uint32_t session, const std::vector<uint32_t>& prompt, uint64_t end) {
-  if (end == 0 || end % stride_ != 0 || end > prompt.size()) return;
+  if (end == 0 || end % stride_ != 0 || end > prompt.size() || !stage_.reuse_complete(session)) return;
   session_ = session;
   const int e = int(end);
   try {

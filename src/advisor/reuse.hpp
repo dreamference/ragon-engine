@@ -50,11 +50,10 @@ class PrefixReuse {
   PrefixReuse& operator=(const PrefixReuse&) = delete;
 
   uint32_t stride() const { return stride_; }
-  // Stage 0's OPEN payload: the prompt's length, the stride, the points `have` (largest first) and the token ids.
-  std::string offer(const std::vector<uint32_t>& prompt, const std::vector<uint32_t>& have) const {
-    return offer(prompt, have, stride_);
-  }
-  static std::string offer(const std::vector<uint32_t>& prompt, const std::vector<uint32_t>& have, uint32_t stride);
+  // Stage 0's OPEN payload: the prompt's length, with drafts K = `draft` a step and the driver's `context`, the
+  // stride, the points `have` (largest first) and the token ids.
+  static std::string offer(const std::vector<uint32_t>& prompt, const std::vector<uint32_t>& have, uint32_t stride,
+                           uint32_t draft = 0, uint64_t context = 0);
   // A new conversation: what it uses or stores from now on is spared by the evictions of later inserts until a newer
   // conversation begins.
   void begin();
@@ -70,7 +69,8 @@ class PrefixReuse {
   uint32_t resume(uint32_t session, const std::vector<uint32_t>& prompt, const std::vector<uint32_t>& points,
                   FailedReleases* unreleased);
   // After a run of `session` that ended at position `end`: a grid point within the prompt is stored (its cache from
-  // the last stored point on, and its state), evicting older prefixes when the budget is full. Out of memory it
+  // the last stored point on, and its state), evicting older prefixes when the budget is full. Nothing is stored, or
+  // looked up, while the stage's state is not complete there (StageModel::reuse_complete). Out of memory it
   // empties the store and throws: a prefix lost costs a recomputation, a half-made entry would be read later.
   void after_run(uint32_t session, const std::vector<uint32_t>& prompt, uint64_t end);
 

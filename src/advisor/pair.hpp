@@ -73,11 +73,12 @@ struct Answer {
   uint32_t steps = 0;     // decode steps (round trips after the prompt's)
   uint32_t drafted = 0;   // drafts sent for verification
   uint32_t accepted = 0;  // of them kept
+  std::vector<std::vector<uint32_t>> proposed;  // with drafts: what the head drafted with each answer, the prompt's first
 };
 
 // The head stage's speculation state of one conversation with drafts (k > 0): the prompt (the draft model's next
 // tokens over the prompt), the driver's context (a batch runs on both stages, so drafts stop at the smaller one) and
-// the last answer's drafts.
+// the last answer's drafts. On a stage with a reuse store the prompt is there without drafts too: it keys the store.
 struct DraftState {
   uint32_t k = 0;
   uint64_t context = 0;
@@ -145,14 +146,16 @@ class Driver : private link::EpochOwner {
 // fails for anything but memory) and is answered by an empty ACK at it; an intermediate refuses one that names points. After admission every allocation (the ids' copies, the session, its
 // restore, the ACK) that fails ends that OPEN with ERROR oom, and any message whose handling throws ends its
 // conversation with ERROR, never the server. The constructor refuses a stage whose max_draft() is above max_rows() - 1,
-// and one that drafts at all with `reuse` (the store holds no draft-layer cache) or with `downstream`. When it throws,
-// neither link holds a registration.
+// and one that drafts at all with `downstream`. When it throws, neither link holds a registration.
 class StageServer : private link::EpochOwner {
  public:
   // A connection holds at most this many open conversations: each holds its cache on the GPU, and an OPEN beyond
   // it is answered by ERROR oom and opens nothing. Four is the pair's first several-at-once target; the loop holds
   // one at a time.
   static constexpr size_t kMaxSessions = 4;
+  // The conversations stage 1 of a pair plans its memory for and admits, whoever opens them: two where it both drafts
+  // and keeps a reuse store. The draft layer and the store then take the memory of the other two (1.3 GiB).
+  static constexpr size_t sessions_for(bool drafts, bool reuse) { return drafts && reuse ? 2 : kMaxSessions; }
   StageServer(StageModel& stage, link::Link& link, size_t max_sessions = kMaxSessions, PrefixReuse* reuse = nullptr,
               link::Link* downstream = nullptr);
   ~StageServer();
@@ -188,7 +191,6 @@ class StageServer : private link::EpochOwner {
   struct Live {
     SessionState state;
     DraftState draft;
-    std::vector<uint32_t> reuse_prompt;
     uint32_t next_epoch = 0;  // the next stage's connection, pinned at OPEN: never a replacement's
     uint32_t next_id = 0;     // its number there; 0: not forwarded
   };

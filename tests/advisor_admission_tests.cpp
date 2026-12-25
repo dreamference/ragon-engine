@@ -183,8 +183,9 @@ Expected oracle_resume(const Header& h, const Bytes& p, const OpenLimits& lim) {
   Expected x;
   Tree t;
   if (h.flags != flag::kResume || h.rows || !parse_object(std::string(p.begin(), p.end()), &t)) return x;
-  const auto n = t.root.named("prompt_tokens"), r = t.root.named("reuse");
-  if (t.root.members.size() != 2 || n.size() != 1 || r.size() != 1 || n[0]->type != Node::kUint ||
+  const auto n = t.root.named("prompt_tokens"), r = t.root.named("reuse"), k = t.root.named("draft"), c = t.root.named("context");
+  const bool drafts = k.size() == 1 && c.size() == 1;
+  if (t.root.members.size() != (drafts ? 4u : 2u) || n.size() != 1 || r.size() != 1 || n[0]->type != Node::kUint ||
       r[0]->type != Node::kObject || r[0]->members.size() != 3) {
     return x;
   }
@@ -200,7 +201,14 @@ Expected oracle_resume(const Header& h, const Bytes& p, const OpenLimits& lim) {
     above = at;
   }
   if (h.step != (x.have.empty() ? 0 : x.have[0])) return x;
-  if (x.prompt > lim.context) x.code = Code::kContextLimit;
+  if (drafts) {
+    if (k[0]->type != Node::kUint || c[0]->type != Node::kUint) return x;
+    x.k = k[0]->v, x.context = c[0]->v;
+    if (x.k < 1 || x.k > 64 || x.context < 1) return x;
+    if (std::any_of(x.ids.begin(), x.ids.end(), [&](uint64_t id) { return id >= lim.vocab; })) return x;
+  }
+  if (x.prompt > lim.context || (drafts && x.prompt > x.context)) x.code = Code::kContextLimit;
+  else if (x.k > lim.max_draft) x.code = Code::kUnsupported;
   else if (lim.relays && !x.have.empty()) x.code = Code::kUnsupported;
   else x.code = lim.open < lim.max_open ? Code::kNone : Code::kOom;
   return x;
@@ -255,10 +263,9 @@ Code compare(const Header& h, const Bytes& p, const OpenLimits& lim, Tally* t) {
   const bool alloc = g_allocs != before;
   bool ok = v.code == x.code && (v.code == Code::kNone) == (v.why[0] == 0);
   if (ok && v.code == Code::kNone) {
-    std::vector<uint32_t> ids, tokens, have;
-    copy_prompt(p, v, &ids);
-    copy_offer(p, v, &tokens, &have);
-    const auto& got = v.resume ? tokens : ids;
+    std::vector<uint32_t> got, have;
+    copy_prompt(p, v, &got);
+    copy_points(p, v, &have);
     ok = v.resume == (h.flags == flag::kResume) && v.k == x.k && v.context == x.context && v.prompt == x.prompt &&
          v.stride == x.stride && Ids(got.begin(), got.end()) == x.ids && Ids(have.begin(), have.end()) == x.have;
   }
@@ -286,8 +293,9 @@ std::string list_text(const Ids& v) {
   return "[" + t + "]";
 }
 
-std::string offer_text(const std::string& n, const std::string& stride, const Ids& have, const Ids& tokens) {
-  return "{\"prompt_tokens\":" + n + ",\"reuse\":{\"stride\":" + stride + ",\"have\":" + list_text(have) +
+std::string offer_text(const std::string& n, const std::string& stride, const Ids& have, const Ids& tokens,
+                       const std::string& drafts = "") {
+  return "{\"prompt_tokens\":" + n + drafts + ",\"reuse\":{\"stride\":" + stride + ",\"have\":" + list_text(have) +
          ",\"tokens\":" + list_text(tokens) + "}}";
 }
 
@@ -313,7 +321,21 @@ void test_order() {
   is(Code::kContextLimit, fresh, fresh_text("65", "4", "99", ids65), limits(64, 3, 0), "N above the context and K above the loaded");
   is(Code::kContextLimit, fresh, fresh_text("24", "4", "23", ids24), limits(64, 3, 0), "N above the driver's context and K above the loaded");
   is(Code::kUnsupported, fresh, fresh_text("24", "4", "64", ids24), limits(64, 3, 0, 4), "K above the loaded and no place");
-  is(Code::kUnsupported, fresh, fresh_text("24", "1", "64", ids24), limits(64, 0, 8), "drafts on a stage with a store");
+  is(Code::kUnsupported, fresh, fresh_text("24", "1", "64", ids24), limits(64, 0, 8), "drafts on a stage that loaded no draft layer");
+  const auto drafted = [](const std::string& k, const std::string& c) { return ",\"draft\":" + k + ",\"context\":" + c; };
+  Ids far = ids65;
+  far[64] = 50;
+  is(Code::kNone, resume(8), offer_text("24", "8", {8}, ids24, drafted("3", "64")), limits(64, 3, 8), "a drafted offer within every limit");
+  is(Code::kNone, resume(8), offer_text("24", "8", {8}, ids24, drafted("1", "24")), limits(64, 3, 0), "the same on a stage without a store");
+  is(Code::kProtocol, resume(0), offer_text("65", "8", {}, far, drafted("4", "64")), limits(64, 3, 8, 4), "an offer's bad id, N above the context, K above the loaded, no place");
+  is(Code::kContextLimit, resume(0), offer_text("65", "8", {}, ids65, drafted("4", "99")), limits(64, 3, 8, 4), "an offer's N above the context and K above the loaded");
+  is(Code::kContextLimit, resume(8), offer_text("24", "8", {8}, ids24, drafted("4", "23")), limits(64, 3, 8, 4), "an offer's N above the driver's context and K above the loaded");
+  is(Code::kUnsupported, resume(8), offer_text("24", "8", {8}, ids24, drafted("4", "64")), limits(64, 3, 8, 4), "an offer's K above the loaded and no place");
+  is(Code::kUnsupported, resume(8), offer_text("24", "8", {8}, ids24, drafted("1", "64")), limits(64, 0, 8), "an offer's drafts on a stage that loaded no draft layer");
+  is(Code::kOom, resume(8), offer_text("24", "8", {8}, ids24, drafted("3", "64")), limits(64, 3, 8, 4), "a drafted offer and no place");
+  is(Code::kProtocol, resume(8), offer_text("24", "8", {8}, ids24, drafted("65", "64")), limits(64, 3, 8), "an offer's K = 65");
+  is(Code::kProtocol, resume(8), offer_text("24", "8", {8}, ids24, ",\"draft\":3"), limits(64, 3, 8), "an offer's drafts without a context");
+  is(Code::kNone, resume(8), offer_text("65", "8", {8}, far), limits(65, 3, 8), "without drafts an offer's ids are not read against the vocabulary");
   is(Code::kProtocol, fresh, fresh_text("0", "4", "64", {}), limits(64, 3, 0, 4), "N = 0, K above the loaded, no place");
   is(Code::kProtocol, fresh, fresh_text("24", "65", "64", ids24), limits(64, 3, 0), "K = 65");
   is(Code::kOom, fresh, fresh_text("24", "3", "64", ids24), limits(64, 3, 0, 4), "a drafted OPEN and no place");
@@ -439,7 +461,7 @@ void test_generated() {
   Tally t;
   for (int run = 0; run < 150000; ++run) {
     const uint32_t store = one_in(2) ? 8 : 0;
-    OpenLimits lim = limits(one_in(2) ? 24 : 40, store ? 0 : uint32_t(pick(3) * 2), store, 2 + pick(3));
+    OpenLimits lim = limits(one_in(2) ? 24 : 40, uint32_t(pick(3) * 2), store, 2 + pick(3));
     lim.relays = !store && lim.max_draft == 0 && one_in(2);  // a middle stage has neither a store nor drafts
     const uint64_t counts[] = {24, 24, 24, 23, 25, 1, 40, 41, 0};
     const uint64_t n = counts[pick(std::size(counts))];
@@ -459,6 +481,12 @@ void test_generated() {
           {"stride", std::to_string(stride)}, {"have", list_text(have)}, {"tokens", list_text(ids)}};
       if (one_in(24)) r.push_back({"x", unknown()});
       std::vector<std::pair<std::string, std::string>> m = {{"prompt_tokens", std::to_string(n)}, {"reuse", object(r)}};
+      if (one_in(2)) {
+        const uint64_t drafts[] = {1, 2, 3, 4, 4, 5, 64, 65, 0}, contexts[] = {40, 24, 25, 23, 0, 999999999, UINT64_MAX};
+        m.push_back({"draft", std::to_string(drafts[pick(std::size(drafts))])});
+        m.push_back({"context", std::to_string(contexts[pick(std::size(contexts))])});
+        if (one_in(16) && !ids.empty()) r[2].second = list_text([&] { auto far = ids; far[pick(far.size())] = 50; return far; }()), m[1].second = object(r);
+      }
       if (one_in(16)) m.push_back({one_in(2) ? "draft" : "x", one_in(2) ? "3" : unknown()});
       text = space() + object(m) + space();
     } else {

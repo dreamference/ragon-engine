@@ -31,6 +31,12 @@ struct Glm53Session {
   // draft_mark, where the next draft() starts again.
   int draft_pos = 0, draft_mark_pos = -1;
   gpu::bf16* draft_mark_tail = nullptr;
+  // What a restored draft layer replays (keep_hidden; null in a stage without a reuse store): the target's final hidden
+  // of the last index_kpool committed rows, row p in slot p % index_kpool, and the committed position, which the draft
+  // steps never move. The rows are the conversation's own: a chunk of 2 rows holds half of them, and another
+  // conversation may run before the next chunk.
+  gpu::bf16* draft_hidden = nullptr;  // [index_kpool][4096]
+  int draft_done = 0;
 };
 
 // What one layer leaves for a comparison (tests/glm53/ref_real.py's names), each [M][4096] BF16.
@@ -63,7 +69,8 @@ class Glm53Model {
  public:
   // `max_chunk`: the most tokens one forward() takes (prefill chunk); `max_context`: a session's token limit.
   // `draft_rows`: the largest drafted batch (k drafts + 1); 0 = no speculation (nothing kept for rewind()).
-  Glm53Model(const Glm53Weights& w, int max_chunk, int max_context, int draft_rows = 0);
+  // `reuse`: the stage has a reuse store, so with the draft layer its sessions keep the rows a restore replays.
+  Glm53Model(const Glm53Weights& w, int max_chunk, int max_context, int draft_rows = 0, bool reuse = false);
   ~Glm53Model();
   Glm53Model(const Glm53Model&) = delete;
   Glm53Model& operator=(const Glm53Model&) = delete;
@@ -77,7 +84,8 @@ class Glm53Model {
   size_t session_bytes() const;  // device bytes one session holds
   size_t scratch_bytes() const { return scratch_bytes_; }
   // The same two figures before the weights load (the stages' memory plan, advisor/memory_guard.hpp).
-  static size_t session_plan(const Glm53Config& c, const Glm53Stage& st, int max_context, int draft_rows = 0);
+  static size_t session_plan(const Glm53Config& c, const Glm53Stage& st, int max_context, int draft_rows = 0,
+                             bool reuse = false);
   static size_t scratch_plan(const Glm53Config& c, const Glm53Stage& st, int max_chunk, int max_context);
 
   // Stage 0: tokens (device, M ids) -> streams [M][4][D].
@@ -107,6 +115,10 @@ class Glm53Model {
   uint32_t draft_token(const float* logits);
   // Keeps the draft cache's tail at its current position: the drafts after it are steps the next draft() drops.
   void draft_mark(Glm53Session& session, gpu::Stream s);
+  // After draft() over the n committed rows that end at the session's draft_pos: keeps their last hidden rows (`hidden`
+  // [n][4096], as draft() took it) and the committed position. Nothing without a reuse store.
+  void keep_hidden(const gpu::bf16* hidden, int n, Glm53Session& session, gpu::Stream s);
+  bool keeps_hidden() const { return keeps_hidden_; }
   const gpu::bf16* draft_out() const { return dout_; }
   // Checker hooks: layer i's mixer on x = its normed input [M][D] (session state advances as in layer(); pos not
   // advanced), or its MLP / MoE on x = its normed input. The result is taps().attn / taps().mlp.
@@ -129,6 +141,7 @@ class Glm53Model {
   int mixer_index(int i) const;  // layer i's slot among the stage's KDA or DSA layers
   const Glm53Weights& w_;
   int max_chunk_, max_context_, draft_rows_ = 0;
+  bool keeps_hidden_ = false;  // the draft layer and a reuse store: the one condition for the replay's rows
   bool keep_ = false;  // the current forward() keeps what rewind() needs
   gpu::bf16 *cat_ = nullptr, *dx_ = nullptr, *dout_ = nullptr;  // the draft layer's input [M][8192], residual, out
   float* top2_ = nullptr;  // the last stage's top2(): values [max_chunk][2], tokens [max_chunk][2], the lists
