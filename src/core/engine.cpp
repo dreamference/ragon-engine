@@ -2825,6 +2825,30 @@ int Engine::rope_delta_after(const PrefillCursor& cur) {
   return delta;
 }
 
+namespace {
+// What an image's vision pass takes, given back on every way out. A failure here is reported to nobody, and the runtime
+// would keep it for the next check of launches.
+struct PoolBlock {
+  gpu::Stream stream;
+  void* p = nullptr;
+  explicit PoolBlock(gpu::Stream s) : stream(s) {}
+  PoolBlock(const PoolBlock&) = delete;
+  PoolBlock& operator=(const PoolBlock&) = delete;
+  ~PoolBlock() {  // in the stream's order: after the work already queued on the block
+    if (p && gpu::free_async(p, stream) != gpu::kSuccess) (void)gpu::last_error();
+  }
+};
+struct TimingEvent {
+  gpu::Event e = nullptr;
+  TimingEvent() = default;
+  TimingEvent(const TimingEvent&) = delete;
+  TimingEvent& operator=(const TimingEvent&) = delete;
+  ~TimingEvent() {
+    if (e && gpu::event_destroy(e) != gpu::kSuccess) (void)gpu::last_error();
+  }
+};
+}  // namespace
+
 const gpu::bf16* Engine::image_embedding(const PromptImage& im, const std::vector<int>& keep, EngineStats& stats) {
   auto it = emb_.find(im.token);
   if (it != emb_.end()) {
@@ -2849,24 +2873,24 @@ const gpu::bf16* Engine::image_embedding(const PromptImage& im, const std::vecto
     emb_bytes_ -= victim->second.bytes;
     emb_.erase(victim);
   }
-  void* p = nullptr;
-  check(gpu::pool_alloc_async(&p, bytes, emb_pool_, stream_), "embedding cache");
-  gpu::Event e0 = nullptr, e1 = nullptr;
-  check(gpu::event_create(&e0), "vision timing");
-  check(gpu::event_create(&e1), "vision timing");
-  check(gpu::event_record(e0, stream_), "vision timing");
-  vision_->forward(im.patches->data(), im.grid_h, im.grid_w, static_cast<gpu::bf16*>(p), stream_);
-  check(gpu::event_record(e1, stream_), "vision timing");
-  check(gpu::event_sync(e1), "vision");
+  PoolBlock block{stream_};
+  check(gpu::pool_alloc_async(&block.p, bytes, emb_pool_, stream_), "embedding cache");
+  gpu::bf16* const p = static_cast<gpu::bf16*>(block.p);
+  TimingEvent e0, e1;
+  check(gpu::event_create(&e0.e), "vision timing");
+  check(gpu::event_create(&e1.e), "vision timing");
+  check(gpu::event_record(e0.e, stream_), "vision timing");
+  vision_->forward(im.patches->data(), im.grid_h, im.grid_w, p, stream_);
+  check(gpu::event_record(e1.e, stream_), "vision timing");
+  check(gpu::event_sync(e1.e), "vision");
   float ms = 0;
-  check(gpu::event_elapsed(&ms, e0, e1), "vision timing");
-  gpu::event_destroy(e0);
-  gpu::event_destroy(e1);
+  check(gpu::event_elapsed(&ms, e0.e, e1.e), "vision timing");
   stats.vision_seconds += ms / 1e3;
   stats.images_encoded += 1;
-  emb_[im.token] = EmbEntry{static_cast<gpu::bf16*>(p), bytes, ++emb_clock_};
+  emb_.emplace(im.token, EmbEntry{p, bytes, ++emb_clock_});
+  block.p = nullptr;  // the cache's now
   emb_bytes_ += bytes;
-  return static_cast<const gpu::bf16*>(p);
+  return p;
 }
 
 bool Engine::prefill_chunk(PrefillCursor& cur, int max_tokens) {
