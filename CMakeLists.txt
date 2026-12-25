@@ -838,6 +838,12 @@ endif()
 else()
   # A warning, not a note: on a GPU box this means nvcc is not on PATH and no engine binary is built.
   message(WARNING "No CUDA compiler: only the host-only check tests are built (nvcc on PATH, or CMAKE_CUDA_COMPILER, builds the engine)")
+  if(TARGET ragon_tokenizer)  # the grammar library's tests, on the API layer without the engine
+    add_library(ragon_api STATIC src/serve/api.cpp src/core/sampling.cpp)
+    target_compile_definitions(ragon_api PUBLIC RAGON_API_HOST_ONLY)
+    target_link_libraries(ragon_api PUBLIC ragon_tokenizer)
+    include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/grammar.cmake)
+  endif()
 endif()  # CMAKE_CUDA_COMPILER
 # Every test that is not a validate test is a check test; `check` builds every test program first.
 get_property(_ragon_tests DIRECTORY PROPERTY TESTS)

@@ -136,6 +136,7 @@ host metal_start_wait
 host metal_ane
 host metal_spec_block
 host metal_chunk
+host metal_structured
 host metal_compare metal
 gpu metal_flash_next metal
 gpu metal_flash_next_layers metal
