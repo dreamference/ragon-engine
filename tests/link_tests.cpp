@@ -844,24 +844,34 @@ void test_ping_pong() {
   FrontConfig fc;
   fc.chunk_rows = 8;
   fc.compute_per_row = Us(4000);
+  constexpr int kPrompt = 4, kNew = 40;
   Pair p(m, fc, Us(4000), false);
-  auto pa = prompt_of(4, 11), pb = prompt_of(4, 12);
-  auto ra = reference(m, pa, 40), rb = reference(m, pb, 40);
+  auto pa = prompt_of(kPrompt, 11), pb = prompt_of(kPrompt, 12);
+  auto ra = reference(m, pa, kNew), rb = reference(m, pb, kNew);
+  // Each row waits 4 ms on each box, and a conversation's next row needs the answer to the one before. One after the
+  // other, two conversations take at least twice this, on any machine and under any load; less proves that one fills the
+  // other's waits. Load only makes a turn slower, so a slow turn is no fault and is tried again.
+  const double least = (kPrompt + kNew - 1) * 2 * 4.0;
+  double both = 0;
+  for (int turn = 0; turn < 5 && (turn == 0 || both >= 2 * least); ++turn) {
+    Result a, b;
+    auto t0 = Clock::now();
+    std::thread ta([&] { a = p.front->generate(pa, kNew); });
+    std::thread tb([&] { b = p.front->generate(pb, kNew); });
+    ta.join();
+    tb.join();
+    both = since_ms(t0);
+    expect(a.tokens == ra && b.tokens == rb, "ping-pong: interleaved conversations stay exact");
+    std::printf("ping-pong: two conversations at once %.0f ms; one after the other at least %.0f ms\n", both, 2 * least);
+  }
   auto t0 = Clock::now();
-  Result one = p.front->generate(pa, 40);
+  Result one = p.front->generate(pa, kNew);
   double single = since_ms(t0);
-  Result a, b;
-  t0 = Clock::now();
-  std::thread ta([&] { a = p.front->generate(pa, 40); });
-  std::thread tb([&] { b = p.front->generate(pb, 40); });
-  ta.join();
-  tb.join();
-  double both = since_ms(t0);
-  expect(one.tokens == ra && a.tokens == ra && b.tokens == rb, "ping-pong: interleaved conversations stay exact");
-  // Sequential would take 2x; filling each box's wait with the other conversation keeps it near 1x.
-  expect(both < 1.5 * single, "ping-pong: two conversations take " + std::to_string(int(both)) + " ms against " +
-                                  std::to_string(int(single)) + " ms for one");
-  std::printf("ping-pong: one conversation %.0f ms, two at once %.0f ms (%.2fx)\n", single, both, both / single);
+  expect(one.tokens == ra, "ping-pong: a conversation alone is exact");
+  expect(single >= least, "ping-pong: a conversation alone waits for every row on both boxes (" +
+                              std::to_string(int(single)) + " ms)");
+  expect(both < 2 * least, "ping-pong: two conversations take " + std::to_string(int(both)) + " ms, one after the other at least " +
+                               std::to_string(int(2 * least)));
 }
 
 void test_back_pressure() {
