@@ -9,6 +9,7 @@
 // --row-bytes is the same on both sides: 32,768 for GLM-5.3-Flash (4 streams of 4,096 BF16), 20,480 for Qwen3.8-Flash-Next
 // (4 of 2,560). A goodput chunk is the whole rows in 4 MiB. --idle first sends nothing for so long, for the idle round trip.
 // --reconnects ends the connection so often at the end and times the return of the next one; over 10 s is a loss.
+// --idle and --seconds are 0 to 900: the link keeps the last 4,096 PING round trips, one each 0.5 s, so 2,048 s in all.
 // --key is this box's OpenSSH Ed25519 private key, --peers a file of the other box's ssh-ed25519 lines.
 // Exit codes of check: 0 good or usable, 4 refused, 2 no connection (unreachable, key not pinned, other build).
 #ifdef _WIN32
@@ -38,12 +39,15 @@ using namespace ragon::link;
 namespace {
 
 constexpr uint32_t kChunkBytes = 4 << 20;
+constexpr double kMaxSeconds = 900;
 
 [[noreturn]] void usage() {
   std::fprintf(stderr,
                "usage: ragon-link-probe serve --listen [ADDR:]PORT --key FILE --peers FILE [--row-bytes N]\n"
                "       ragon-link-probe check --to HOST:PORT --key FILE --peers FILE [--steps N] [--seconds S] "
-               "[--idle S] [--reconnects N] [--row-bytes N] [--json]\n");
+               "[--idle S] [--reconnects N] [--row-bytes N] [--json]\n"
+               "       S: seconds, a number from 0 to %g\n",
+               kMaxSeconds);
   std::exit(64);
 }
 
@@ -53,6 +57,15 @@ uint32_t row_bytes(const std::map<std::string, std::string>& a) {
   if (s.empty() || s.size() > 7 || s.find_first_not_of("0123456789") != std::string::npos) usage();
   const uint32_t n = uint32_t(std::stoul(s));
   if (n == 0 || n % 4 != 0 || n > kChunkBytes) usage();  // the stand-in reads a row as F32
+  return n;
+}
+
+double seconds(const std::map<std::string, std::string>& a, const char* flag, double otherwise) {
+  if (!a.count(flag)) return otherwise;
+  const std::string& s = a.at(flag);
+  char* end = nullptr;
+  const double n = std::strtod(s.c_str(), &end);
+  if (s.empty() || *end || !(n >= 0 && n <= kMaxSeconds)) usage();  // nan is in no range
   return n;
 }
 
@@ -138,8 +151,8 @@ int check(const std::map<std::string, std::string>& a) {
   split_host_port(a.at("--to"), &c.host, &c.port);
   CheckConfig cfg;
   if (a.count("--steps")) cfg.steps = std::stoi(a.at("--steps"));
-  if (a.count("--seconds")) cfg.seconds = std::stod(a.at("--seconds"));
-  if (a.count("--idle")) cfg.idle_seconds = std::stod(a.at("--idle"));
+  cfg.seconds = seconds(a, "--seconds", cfg.seconds);
+  cfg.idle_seconds = seconds(a, "--idle", cfg.idle_seconds);
   if (a.count("--reconnects")) cfg.reconnects = std::stoi(a.at("--reconnects"));
   const uint32_t row = c.me.row_bytes;
   cfg.chunk_rows = kChunkBytes / row;

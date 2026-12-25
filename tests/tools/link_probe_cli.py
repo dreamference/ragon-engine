@@ -85,6 +85,22 @@ class LinkProbe(unittest.TestCase):
             done = subprocess.run([PROBE, "check", "--to", "127.0.0.1:1", *self.side(0), "--row-bytes", size], capture_output=True)
             self.assertEqual(done.returncode, 64, size)
 
+    def test_no_time_of_such_a_length(self):
+        def check(*times):
+            run = [PROBE, "check", "--to", "127.0.0.1:1", *self.side(0), *times]
+            done = subprocess.run(run, capture_output=True, text=True, timeout=40)
+            return done.returncode, done.stdout, done.stderr
+
+        for flag in ("--idle", "--seconds"):
+            for time in ("inf", "nan", "-1", "1e400", "900.1", "", "1.2x"):
+                with self.subTest(flag=flag, time=time):
+                    code, out, err = check(flag, time)
+                    self.assertEqual((code, out), (64, ""))
+                    self.assertIn("a number from 0 to 900", err)
+        code, out, _ = check("--idle", "900", "--seconds", "0")  # taken: it goes on to look for the other side
+        self.assertEqual(code, 2)
+        self.assertIn("no connection", out)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
