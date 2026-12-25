@@ -93,6 +93,7 @@ host layers_selftest
 host left
 host link
 host load_memory_ckpts
+host load_memory_decode
 host load_memory_drafter
 host load_memory_engine
 host load_memory_engine_images

@@ -585,8 +585,8 @@ set_tests_properties(glm53_loader glm53_loader_plan_no_gpu PROPERTIES FIXTURES_R
 set_tests_properties(glm53_loader_plan_no_gpu PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=;HIP_VISIBLE_DEVICES=")
 if(NOT WIN32)  # A load refused at any device call; the runtime is the test's (GNU ld's --wrap)
   add_executable(ragon-load-memory-tests tests/load_memory_tests.cpp src/advisor/glm53_stage.cu)
-  target_link_libraries(ragon-load-memory-tests PRIVATE ragon_core)
-  set(load_subjects uploader model drafter vision engine engine_images image glm53_bf16 glm53_w8 glm53_model glm53_stage)
+  target_link_libraries(ragon-load-memory-tests PRIVATE ragon_api)
+  set(load_subjects uploader model drafter vision engine engine_images image decode glm53_bf16 glm53_w8 glm53_model glm53_stage)
   if(TARGET ragon_packed_half)  # with the encrypted stage link only
     target_sources(ragon-load-memory-tests PRIVATE tests/load_memory_packed.cu)
     target_compile_definitions(ragon-load-memory-tests PRIVATE RAGON_LOAD_MEMORY_PACKED)
@@ -601,7 +601,8 @@ if(NOT WIN32)  # A load refused at any device call; the runtime is the test's (G
                cudaEventElapsedTime cudaGetDevice cudaDeviceGetAttribute cudaFuncSetAttribute cudaLaunchKernel
                __cudaLaunchKernel __cudaGetKernel cudaLaunchKernelExC cudaGetDriverEntryPointByVersion cuDeviceGet
                cuDeviceGetDevResource cuDevSmResourceSplitByCount cuDevResourceGenerateDesc cuGreenCtxCreate
-               cuGreenCtxDestroy cuGreenCtxStreamCreate cuGetErrorString)
+               cuGreenCtxDestroy cuGreenCtxStreamCreate cuGetErrorString dlopen dlsym png_create_read_struct
+               png_destroy_read_struct jpeg_CreateDecompress jpeg_destroy_decompress)
     target_link_options(ragon-load-memory-tests PRIVATE -Wl,--wrap=${call})
   endforeach()
   add_test(NAME load_memory_ckpts COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/tiny_load_ckpts.py

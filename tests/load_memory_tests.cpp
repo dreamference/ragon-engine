@@ -5,9 +5,11 @@
 // where a second exception would end the process). No GPU: the linker sends every runtime call here, the device's
 // memory is the host's, and no kernel runs.
 // The subject `image` does the same to an image's vision pass, in one engine that goes on serving (image_sweep).
+// The subject `decode` does it to the decoding of a request's picture, with an nvJPEG of the test's own (decode_sweep).
 // Usage: SUBJECT CHECKPOINTS_DIR; a subject is a name in subjects() below.
 #include <cuda.h>
 #include <cuda_runtime.h>
+#include <dlfcn.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -30,6 +32,10 @@
 #include <utility>
 #include <vector>
 
+#include <jpeglib.h>
+#include <nvjpeg.h>
+#include <png.h>
+
 #include "advisor/glm53_stage.hpp"
 #include "core/drafter.hpp"
 #include "core/engine.hpp"
@@ -40,6 +46,7 @@
 #include "core/model.hpp"
 #include "core/safetensors.hpp"
 #include "core/vision.hpp"
+#include "serve/image_input.hpp"
 
 #ifdef RAGON_LOAD_MEMORY_PACKED
 void load_packed_stage();  // load_memory_packed.cu
@@ -58,6 +65,8 @@ int built = -1;                       // the calls a load had made when its obje
 std::map<void*, const char*> live;    // what is allocated or created, by kind
 std::set<std::string> wrong;          // a free of what is not live
 int frees_refused = 0;                // the frees asked for and refused
+bool free_reports = false;            // cudaFree frees, and returns an error of earlier work
+bool decoding = false;                // nvJPEG's work, or a copy after it, may still be on the stream
 
 // Host memory: operator new refused on the thread that armed it, at its call number `host_at`.
 thread_local int host_count = 0, host_at = -1;
@@ -134,7 +143,13 @@ void operator delete(void* p, size_t) noexcept { std::free(p); }
 
 extern "C" {
 cudaError_t __wrap_cudaMalloc(void** p, size_t n) { return make("cudaMalloc", p, n, "device memory"); }
-cudaError_t __wrap_cudaFree(void* p) { return drop("cudaFree", p, "device memory", true); }
+cudaError_t __wrap_cudaFree(void* p) {
+  if (decoding) wrong.insert("cudaFree before the stream was waited for");
+  const cudaError_t e = drop("cudaFree", p, "device memory", true);
+  if (e || !free_reports) return e;
+  holder = "cudaFree";
+  return pending = cudaErrorInvalidValue;
+}
 cudaError_t __wrap_cudaHostAlloc(void** p, size_t n, unsigned) { return make("cudaHostAlloc", p, n, "pinned memory"); }
 cudaError_t __wrap_cudaFreeHost(void* p) { return drop("cudaFreeHost", p, "pinned memory", true); }
 cudaError_t __wrap_cudaMallocFromPoolAsync(void** p, size_t n, cudaMemPool_t, cudaStream_t) {
@@ -181,7 +196,10 @@ cudaError_t __wrap_cudaDeviceGetStreamPriorityRange(int* lo, int* hi) {
   return call("cudaDeviceGetStreamPriorityRange");
 }
 cudaError_t __wrap_cudaStreamDestroy(cudaStream_t s) { return drop("cudaStreamDestroy", s, "stream"); }
-cudaError_t __wrap_cudaStreamSynchronize(cudaStream_t) { return call("cudaStreamSynchronize"); }
+cudaError_t __wrap_cudaStreamSynchronize(cudaStream_t) {
+  decoding = false;
+  return call("cudaStreamSynchronize");
+}
 cudaError_t __wrap_cudaDeviceSynchronize() { return call("cudaDeviceSynchronize"); }
 cudaError_t __wrap_cudaEventCreate(cudaEvent_t* e) { return make("cudaEventCreate", e, 1, "event"); }
 cudaError_t __wrap_cudaEventCreateWithFlags(cudaEvent_t* e, unsigned) {
@@ -252,6 +270,65 @@ CUresult __wrap_cuGreenCtxStreamCreate(CUstream* s, CUgreenCtx, unsigned, int) {
 CUresult __wrap_cuGetErrorString(CUresult r, const char** s) {
   *s = r == CUDA_ERROR_OUT_OF_MEMORY ? "out of memory" : "invalid argument";
   return CUDA_SUCCESS;
+}
+
+// nvJPEG, which the decoder opens by name: every picture is kPicture's size, and red, green and blue are 7, 8 and 9.
+static constexpr int kPictureW = 64, kPictureH = 48;
+static nvjpegStatus_t fake_create(nvjpegHandle_t*) { return NVJPEG_STATUS_SUCCESS; }
+static nvjpegStatus_t fake_state(nvjpegHandle_t, nvjpegJpegState_t*) { return NVJPEG_STATUS_SUCCESS; }
+static nvjpegStatus_t fake_info(nvjpegHandle_t, const unsigned char*, size_t, int* planes, nvjpegChromaSubsampling_t*,
+                                int* w, int* h) {
+  *planes = 3;
+  for (int c = 0; c < 3; ++c) w[c] = kPictureW, h[c] = kPictureH;
+  return NVJPEG_STATUS_SUCCESS;
+}
+static nvjpegStatus_t fake_decode(nvjpegHandle_t, nvjpegJpegState_t, const unsigned char*, size_t, nvjpegOutputFormat_t,
+                                  nvjpegImage_t* out, cudaStream_t) {
+  const State state;
+  decoding = true;  // a refused one may have queued a part
+  if (refuse("nvjpegDecode")) return NVJPEG_STATUS_EXECUTION_FAILED;
+  for (int c = 0; c < 3; ++c) std::memset(out->channel[c], 7 + c, size_t(kPictureW) * kPictureH);
+  return NVJPEG_STATUS_SUCCESS;
+}
+static int nvjpeg_library;
+void* __real_dlopen(const char* name, int flags);
+void* __wrap_dlopen(const char* name, int flags) {
+  return name && std::strstr(name, "libnvjpeg") ? &nvjpeg_library : __real_dlopen(name, flags);
+}
+void* __real_dlsym(void* lib, const char* name);
+void* __wrap_dlsym(void* lib, const char* name) {
+  if (lib != &nvjpeg_library) return __real_dlsym(lib, name);
+  const std::string f = name;
+  return f == "nvjpegCreateSimple"      ? reinterpret_cast<void*>(&fake_create)
+         : f == "nvjpegJpegStateCreate" ? reinterpret_cast<void*>(&fake_state)
+         : f == "nvjpegGetImageInfo"    ? reinterpret_cast<void*>(&fake_info)
+         : f == "nvjpegDecode"          ? reinterpret_cast<void*>(&fake_decode)
+                                        : nullptr;
+}
+
+// What libpng and libjpeg hold for a picture (a progressive JPEG's whole image) lives as long as these two objects.
+png_structp __real_png_create_read_struct(png_const_charp, png_voidp, png_error_ptr, png_error_ptr);
+png_structp __wrap_png_create_read_struct(png_const_charp version, png_voidp arg, png_error_ptr error, png_error_ptr warn) {
+  const png_structp p = __real_png_create_read_struct(version, arg, error, warn);
+  const State state;
+  live[p] = "PNG reader";
+  return p;
+}
+void __real_png_destroy_read_struct(png_structpp, png_infopp, png_infopp);
+void __wrap_png_destroy_read_struct(png_structpp p, png_infopp info, png_infopp end) {
+  live.erase(*p);
+  __real_png_destroy_read_struct(p, info, end);
+}
+void __real_jpeg_CreateDecompress(j_decompress_ptr, int, size_t);
+void __wrap_jpeg_CreateDecompress(j_decompress_ptr p, int version, size_t size) {
+  __real_jpeg_CreateDecompress(p, version, size);
+  const State state;
+  live[p] = "JPEG reader";
+}
+void __real_jpeg_destroy_decompress(j_decompress_ptr);
+void __wrap_jpeg_destroy_decompress(j_decompress_ptr p) {
+  live.erase(p);
+  __real_jpeg_destroy_decompress(p);
 }
 }
 
@@ -368,7 +445,11 @@ void nothing_left(const std::string& when, const std::map<void*, const char*>& k
   for (const auto& [kind, n] : left) fail(when + ": " + std::to_string(n) + " x " + kind + " still held");
   for (const std::string& w : wrong) fail(when + ": " + w);
   if (pending != cudaSuccess) fail(when + ": the runtime still holds the error of " + holder);
-  std::erase_if(live, [&](const auto& l) { return !kept.contains(l.first) && (std::free(l.first), true); });
+  std::erase_if(live, [&](const auto& l) {
+    if (kept.contains(l.first)) return false;
+    if (!std::strstr(l.second, "reader")) std::free(l.first);  // a reader is libpng's, or stood on the stack
+    return true;
+  });
   wrong.clear(), pending = cudaSuccess;
 }
 // An image whose vision pass is refused one call, device or host: the request throws, both timing events are gone, and
@@ -449,6 +530,114 @@ int image_sweep(const std::string& root) {
   std::printf(failures ? "FAILED\n" : "all passed\n");
   return failures != 0;
 }
+
+std::string picture_jpeg() {  // progressive: libjpeg holds the whole image while it reads one
+  jpeg_compress_struct c;
+  jpeg_error_mgr err;
+  c.err = jpeg_std_error(&err);
+  jpeg_create_compress(&c);
+  unsigned char* buf = nullptr;
+  unsigned long size = 0;
+  jpeg_mem_dest(&c, &buf, &size);
+  c.image_width = kPictureW, c.image_height = kPictureH, c.input_components = 3, c.in_color_space = JCS_RGB;
+  jpeg_set_defaults(&c);
+  jpeg_simple_progression(&c);
+  jpeg_start_compress(&c, TRUE);
+  std::vector<uint8_t> line(size_t(kPictureW) * 3, 90);
+  JSAMPROW row = line.data();
+  while (c.next_scanline < c.image_height) jpeg_write_scanlines(&c, &row, 1);
+  jpeg_finish_compress(&c);
+  std::string out(reinterpret_cast<char*>(buf), size);
+  jpeg_destroy_compress(&c);
+  std::free(buf);
+  return out;
+}
+std::string picture_png() {
+  png_image im{};
+  im.version = PNG_IMAGE_VERSION, im.width = kPictureW, im.height = kPictureH, im.format = PNG_FORMAT_RGB;
+  const std::vector<uint8_t> px(size_t(kPictureW) * kPictureH * 3, 90);
+  png_alloc_size_t size = 0;
+  if (!png_image_write_to_memory(&im, nullptr, &size, 0, px.data(), 0, nullptr)) return "";
+  std::string out(size, 0);
+  if (!png_image_write_to_memory(&im, out.data(), &size, 0, px.data(), 0, nullptr)) return "";
+  out.resize(size);
+  return out;
+}
+// A picture whose decoding is refused one call. By the device or by nvJPEG: the CPU's decoder answers with its own
+// pixels. By the host's memory: std::bad_alloc. Either way nothing the decoder took is held, on the device or in libpng
+// or libjpeg, its device memory went after the stream was waited for, and the runtime keeps no error.
+int decode_sweep() {
+  using ragon::serve::JpegDecoder;
+  const std::string jpeg = picture_jpeg(), png = picture_png();
+  const std::vector<uint8_t> by_cpu = ragon::serve::decode_jpeg_cpu(jpeg).rgb;
+  std::vector<uint8_t> by_gpu;
+  for (int i = 0; i < kPictureW * kPictureH * 3; ++i) by_gpu.push_back(uint8_t(7 + i % 3));
+  const std::vector<uint8_t> grey(by_gpu.size(), 90);
+  std::string text;
+  std::vector<uint8_t> got_px;
+  const auto decode = [&](const std::string& bytes, int device, bool rest, bool memory, int host) {
+    got_px.clear();
+    const Subject one{[&] {
+      host_at = host;
+      got_px = ragon::serve::decode_image(bytes).rgb;
+    }};
+    count = 0, refuse_at = device, after_too = rest, no_memory = memory, refused.clear();
+    host_count = 0;
+    const std::string got = run(one, &text);
+    host_at = refuse_at = -1, decoding = false;
+    return got;
+  };
+  ragon::serve::set_jpeg_decoder(JpegDecoder::Gpu);
+  // The first one also makes the stream, which the process keeps.
+  if (!decode(jpeg, -1, false, true, -1).empty() || got_px != by_gpu) return std::printf("FAIL: no picture: %s\n", text.c_str()), 1;
+  const auto kept = live;
+  naming = true;
+  (void)decode(jpeg, -1, false, true, -1);
+  naming = false;
+  nothing_left("decode, a whole picture", kept);
+  const std::vector<std::string> calls = names;
+  if (calls != std::vector<std::string>{"cudaMalloc", "nvjpegDecode", "cudaMemcpyAsync", "cudaStreamSynchronize"})
+    fail("decode: not the calls this test refuses");
+  for (int i = 0; i < int(calls.size()); ++i)
+    for (const bool rest : {false, true})
+      for (const bool memory : {true, false}) {
+        const std::string got = decode(jpeg, i, rest, memory, -1);
+        const std::string when = std::string("decode, ") + (memory ? "no memory" : "invalid value") + " at " + calls[i] +
+                                 (rest ? " and after" : "");
+        if (refused != calls[i]) fail(when + ": it was not refused");
+        if (!got.empty()) fail(when + ": " + got + " (" + text + ")");
+        else if (got_px != by_cpu) fail(when + ": not the CPU decoder's picture");
+        nothing_left(when, kept);
+      }
+  free_reports = true;
+  if (!decode(jpeg, -1, false, true, -1).empty() || got_px != by_gpu) fail("decode, an error from cudaFree: no picture");
+  free_reports = false;
+  nothing_left("decode, an error from cudaFree", kept);
+  struct Host {
+    const char* what;
+    JpegDecoder decoder;
+    const std::string& bytes;
+    const std::vector<uint8_t>& want;
+  };
+  for (const Host& h : {Host{"JPEG by nvJPEG", JpegDecoder::Gpu, jpeg, by_gpu}, Host{"JPEG by the CPU", JpegDecoder::Cpu, jpeg, by_cpu},
+                        Host{"PNG", JpegDecoder::Gpu, png, grey}}) {
+    ragon::serve::set_jpeg_decoder(h.decoder);
+    for (int i = 0;; ++i) {
+      const std::string got = decode(h.bytes, -1, false, true, i);
+      const bool reached = host_count > i;
+      const std::string when = std::string("decode, ") + h.what + ", host allocation " + std::to_string(i);
+      if (reached ? got != "std::bad_alloc" : !got.empty() || got_px != h.want)
+        fail(when + ": " + (got.empty() ? "a picture" : got + " (" + text + ")"));
+      nothing_left(when, kept);
+      if (reached) continue;
+      if (i == 0) fail(when + ": no host allocation to refuse");
+      std::printf("decode: %s, %d host allocations\n", h.what, i);
+      break;
+    }
+  }
+  std::printf(failures ? "FAILED\n" : "all passed\n");
+  return failures != 0;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -459,6 +648,7 @@ int main(int argc, char** argv) {
     ::setenv("RAGON_KV_CALIB", (root + "/calib.json").c_str(), 1);
   }
   if (name == "image") return image_sweep(root);
+  if (name == "decode") return decode_sweep();
   const auto all = subjects(root);
   if (!all.contains(name)) return std::printf("no subject %s\n", name.c_str()), 2;
   Subject s = all.at(name);
