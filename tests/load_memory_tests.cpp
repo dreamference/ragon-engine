@@ -5,6 +5,7 @@
 // where a second exception would end the process). No GPU: the linker sends every runtime call here, the device's
 // memory is the host's, and no kernel runs.
 // The subject `image` does the same to an image's vision pass, in one engine that goes on serving (image_sweep).
+// The subject `glm53_stage` first opens conversations: each gets its memory zeroed (conversations).
 // The subject `decode` does it to the decoding of a request's picture, with an nvJPEG of the test's own (decode_sweep).
 // Usage: SUBJECT CHECKPOINTS_DIR; a subject is a name in subjects() below.
 #include <cuda.h>
@@ -66,6 +67,7 @@ std::map<void*, const char*> live;    // what is allocated or created, by kind
 std::set<std::string> wrong;          // a free of what is not live
 int frees_refused = 0;                // the frees asked for and refused
 bool free_reports = false;            // cudaFree frees, and returns an error of earlier work
+std::map<void*, size_t> zeroed;       // what was set to zero, by its start
 bool decoding = false;                // nvJPEG's work, or a copy after it, may still be on the stream
 
 // Host memory: operator new refused on the thread that armed it, at its call number `host_at`.
@@ -129,6 +131,8 @@ cudaError_t copy(const char* name, void* d, const void* s, size_t n) {
 cudaError_t fill(const char* name, void* d, int v, size_t n) {
   if (const cudaError_t e = call(name)) return e;
   if (n < kLarge) std::memset(d, v, n);
+  const State state;
+  if (!v) zeroed[d] = n;
   return cudaSuccess;
 }
 }  // namespace
@@ -638,6 +642,30 @@ int decode_sweep() {
   std::printf(failures ? "FAILED\n" : "all passed\n");
   return failures != 0;
 }
+// An OPEN hands out session_bytes() of memory, every byte set to zero, at position 0, also after another conversation
+// used it: what is left over would go into the next answer. Counted, because the memory of this test is always zero. A
+// restored prefix moves the position; it needs a stage without DSA layers, which is layer 4 with the draft layer.
+void conversations(const std::string& at) {
+  for (const int first : {3, 4}) {
+    ragon::advisor::Glm53StageModel m(at, first, 4, 16, 64, ragon::Glm53WeightFormat::kBf16, -1, {}, 3);
+    const std::vector<uint8_t> state(m.reuse_state_bytes() + (64 << 10));  // and the draft layer's tail
+    for (const uint32_t id : {1, 2, 2}) {  // the first one; after one that was closed; in the place of itself
+      zeroed.clear();
+      m.open(id);
+      size_t bytes = 0;
+      for (const auto& [p, n] : zeroed) bytes += n;
+      const std::string when = "layers " + std::to_string(first) + "-4, conversation " + std::to_string(id);
+      if (bytes != m.session_bytes())
+        fail(when + ": " + std::to_string(bytes) + " of its " + std::to_string(m.session_bytes()) + " bytes were set to zero");
+      if (m.position(id) != 0) return fail(when + ": it starts at position " + std::to_string(m.position(id)));
+      if (first == 4) {
+        m.reuse_restore(id, {}, int(m.reuse_align()), state.data());
+        if (m.position(id) != m.reuse_align()) fail(when + ": no prefix was restored");
+      }
+      if (id == 1) m.close(id);
+    }
+  }
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -659,6 +687,10 @@ int main(int argc, char** argv) {
   const auto kept = live;
   if (!wrong.empty() || pending != cudaSuccess) fail("the first load: a wrong free, or an error left behind");
   std::filesystem::remove(root + "/calib.json");
+  if (name == "glm53_stage") {
+    conversations(root + "/mtp");
+    nothing_left("the conversations", kept);
+  }
   count = 0, naming = true;
   if (!run(s, &text).empty()) fail("the second load threw: " + text);
   naming = false;
