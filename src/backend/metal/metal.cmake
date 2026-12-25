@@ -147,10 +147,13 @@ target_include_directories(ragon-metal-stage-tests PRIVATE tests)
 target_link_libraries(ragon-metal-stage-tests PRIVATE ragon_mac_stage)
 add_test(NAME metal_stage COMMAND ragon-metal-stage-tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/flash_next)
 # One stage on one Mac: load its ranges and run its first projection (off unless RAGON_ADVISOR_MAC_CHAIN=1). Its test
-# runs the command on the CPU, then the built program with the switch on and off; the second needs 25 GiB available.
+# runs the command on the CPU, then the built program with the switch on and off, once with the test's own memory
+# reading (ragon-mac-stage-own-memory) and once as shipped, which a Mac short of memory may refuse.
 # `ragon-mac-stage-command-tests ./ragon-mac-stage DIR STAGE` proves a stage of the real checkpoint.
 add_executable(ragon-mac-stage tools/ragon_mac_stage.cpp tools/glm53_pair_memory_host.cpp)
 target_link_libraries(ragon-mac-stage PRIVATE ragon_mac_stage)
+add_executable(ragon-mac-stage-own-memory tools/ragon_mac_stage.cpp tests/advisor_fixture/stage_memory.cpp)
+target_link_libraries(ragon-mac-stage-own-memory PRIVATE ragon_mac_stage)
 add_executable(ragon-mac-stage-command-tests tests/mac_stage_command_tests.cpp)
 target_link_libraries(ragon-mac-stage-command-tests PRIVATE ragon_mac_stage)
 add_test(NAME mac_stage_command COMMAND ragon-mac-stage-command-tests)
@@ -158,7 +161,8 @@ add_executable(ragon-mac-stage-model-tests tests/mac_stage_model_tests.cpp)
 target_include_directories(ragon-mac-stage-model-tests PRIVATE tests)
 target_link_libraries(ragon-mac-stage-model-tests PRIVATE ragon_mac_stage)
 add_test(NAME mac_stage_model COMMAND ragon-mac-stage-model-tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/flash_next)
-add_test(NAME mac_stage_command_built COMMAND ragon-mac-stage-command-tests $<TARGET_FILE:ragon-mac-stage>)
+add_test(NAME mac_stage_command_built COMMAND ragon-mac-stage-command-tests
+         $<TARGET_FILE:ragon-mac-stage-own-memory> $<TARGET_FILE:ragon-mac-stage>)
 # The chain's DeltaNet block: the CPU reference against the published model code's values (host only), and the Metal
 # operators against the reference. A checkpoint's directory as a second argument adds layer 0's own weights to both.
 add_executable(ragon-flash-next-tests tests/flash_next_tests.cpp)

@@ -106,7 +106,8 @@ if(CMAKE_SYSTEM_NAME MATCHES "^(Linux|Darwin)$")
                 src/core/safetensors.cpp ${_pair_text_sources})
     target_include_directories(ragon-pair-cli-fixture BEFORE PUBLIC tests/advisor_fixture)
     target_link_libraries(ragon-pair-cli-fixture PUBLIC ragon_pair ${_pair_text})
-    add_executable(ragon-pair-cli-tests tools/glm53_pair_memory_host.cpp src/serve/host_memory.cpp)
+    # The memory it reads is the test's own, not what other programs leave on the machine.
+    add_executable(ragon-pair-cli-tests tests/advisor_fixture/stage_memory.cpp)
     target_link_libraries(ragon-pair-cli-tests PRIVATE ragon-pair-cli-fixture)
     # Use the same CLI and Windows acquisition code, with only the OS and adapter calls replaced.
     add_executable(ragon-pair-cli-windows-tests tools/glm53_pair_memory_windows.cpp)

@@ -25,6 +25,7 @@
 /scripts/glm53_pair_run.sh @dreamference/engine
 /src/advisor/memory_guard.hpp @dreamference/engine
 /src/core/mac_memory.hpp @dreamference/engine
+/tests/advisor_fixture/stage_memory.cpp @dreamference/engine
 /tests/advisor_fixture/windows/psapi.h @dreamference/engine
 /tests/advisor_fixture/windows/windows.h @dreamference/engine
 /tests/pair_tests.cpp @dreamference/engine
