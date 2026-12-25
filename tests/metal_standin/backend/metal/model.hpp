@@ -61,14 +61,15 @@ class Model {
                        kBlock = 16;
   std::vector<int> eos_ids{kEnd};
 
-  static SlotShape plan_shape(const std::string&, const std::string&, int) {
+  static SlotShape plan_shape(const std::string&, const std::string& draft_dir, int chunk) {
     SlotShape s;
     s.full_layers = 1, s.kv_heads = 1, s.head_dim = 256, s.vocab = kVocab;  // 1024 bytes of KV a token
+    if (!draft_dir.empty()) s.draft_layers = 1, s.draft_kv_heads = 1, s.draft_ring = std::max(chunk, 2048) + 32;
     return s;
   }
-  SlotShape slot_shape() const { return plan_shape("", "", 0); }
-  void load(Queue&, const std::string& dir, int max_ctx, int) {
-    max_ctx_ = size_t(max_ctx);
+  SlotShape slot_shape() const { return plan_shape("", has_draft_ ? "draft" : "", chunk_); }
+  void load(Queue&, const std::string& dir, int max_ctx, int chunk) {
+    max_ctx_ = size_t(max_ctx), chunk_ = chunk;
     std::ifstream file(dir + "/tokenizer.json");
     std::vector<int> call;
     const nlohmann::json tokenizer = nlohmann::json::parse(file);
@@ -225,7 +226,7 @@ class Model {
   std::vector<uint32_t> block_;  // the tokens of the last block's rows, until spec_commit
   bool has_draft_ = false;
   size_t cur_ = 0, max_ctx_ = 0;
-  int nsnap_ = 0, within_ = 0, within_k_ = 0, ane_channels_ = 0;
+  int chunk_ = 0, nsnap_ = 0, within_ = 0, within_k_ = 0, ane_channels_ = 0;
 };
 
 }  // namespace ragon::metal

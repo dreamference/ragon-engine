@@ -42,3 +42,5 @@ add_test(NAME metal_ane COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR
          $<TARGET_FILE:ragon-metal-serve-standin>)
 add_test(NAME metal_spec_block COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/metal_spec_block_test.py
          $<TARGET_FILE:ragon-metal-serve-standin>)
+add_test(NAME metal_chunk COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/metal_chunk_test.py
+         $<TARGET_FILE:ragon-metal-serve-standin>)
