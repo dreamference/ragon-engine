@@ -107,11 +107,18 @@ Glm53Model::Glm53Model(const Glm53Weights& w, int max_chunk, int max_context, in
     dx_ = bf(M * D);
     dout_ = bf(M * D);
   }
-  if (scratch_bytes_ != scratch_plan(c, w.stage(), max_chunk, max_context))
+  for (const Glm53Layer& L : w.layers()) {
+    if (draft_rows == 0 || L.mixer != Glm53Mixer::kKda) continue;
+    const size_t steps = size_t(draft_rows - 1) * k::kda_step_floats(c.kda_heads) * 4;
+    kda_steps_.push_back(steps ? static_cast<float*>(alloc(steps)) : nullptr);
+    scratch_bytes_ += steps;
+  }
+  if (scratch_bytes_ != scratch_plan(c, w.stage(), max_chunk, max_context, draft_rows))
     throw std::logic_error("glm53 model: the scratch differs from scratch_plan()");
 }
 
-size_t Glm53Model::scratch_plan(const Glm53Config& c, const Glm53Stage& st, int max_chunk, int max_context) {
+size_t Glm53Model::scratch_plan(const Glm53Config& c, const Glm53Stage& st, int max_chunk, int max_context,
+                                int draft_rows) {
   const size_t M = max_chunk, D = c.hidden;
   const size_t kda_w = size_t(c.kda_heads) * c.kda_head_dim, attn_w = size_t(c.heads) * c.v_head_dim;
   size_t bf = 5 * M * D + M * std::max(5 * kda_w + 2 * c.kda_head_dim + c.kda_heads, size_t(c.heads) * c.qk_nope_dim) +
@@ -124,18 +131,19 @@ size_t Glm53Model::scratch_plan(const Glm53Config& c, const Glm53Stage& st, int 
     n += M * k::kDsaMaxAttend * sizeof(int) + k::dsa_select_scratch_bytes(max_context, max_chunk) +
          k::dsa_scratch_bytes(max_chunk, c.heads);
   }
+  for (int i = st.layer_begin; draft_rows > 0 && i < st.layer_end; ++i)
+    if (c.mixer[i] == Glm53Mixer::kKda) n += size_t(draft_rows - 1) * k::kda_step_floats(c.kda_heads) * 4;
   return n + bf * 2;
 }
 
 Glm53Model::~Glm53Model() = default;
 
-void* Glm53Model::session_alloc(size_t bytes, const char* what) {
+void* Glm53Model::session_alloc(Glm53Session& s, size_t bytes, const char* what) {
+  s.blocks.emplace_back(nullptr, bytes);  // its place first: this can throw, and nothing is held yet
   void* p = nullptr;
   check(session_mem_ ? session_mem_->alloc(&p, bytes) : gpu::device_alloc(&p, bytes), what);
-  if (const gpu::Error e = gpu::memset_sync(p, 0, bytes); e != gpu::kSuccess) {
-    if (session_mem_) session_mem_->free(p); else gpu::device_free(p);
-    check(e, what);
-  }
+  s.blocks.back().first = p;
+  check(gpu::memset_sync(p, 0, bytes), what);
   return p;
 }
 
@@ -149,41 +157,33 @@ Glm53Session Glm53Model::open_session() {
     s.kda_state.reserve(layers);
     s.kda_conv.reserve(layers);
     s.dsa.reserve(layers + 1);
-    s.kda_steps.reserve(spec);
     s.dsa_keep.reserve(spec);
     const size_t state = size_t(c.kda_heads) * c.kda_head_dim * c.kda_head_dim * 4;
     const size_t conv = size_t(3) * (c.conv_kernel - 1) * c.kda_heads * c.kda_head_dim * 4;
     const size_t latent = size_t(max_context_) * c.kv_lora_rank,
                  pooled = size_t(max_context_ / c.index_kpool + 1) * c.index_head_dim;
     auto dsa_cache = [&](const char* what) {
-      auto* p = static_cast<gpu::bf16*>(session_alloc(dsa_cache_bytes(c, max_context_), what));
+      auto* p = static_cast<gpu::bf16*>(session_alloc(s, dsa_cache_bytes(c, max_context_), what));
       s.dsa.push_back({p, p + latent, p + latent + pooled});
     };
     for (const Glm53Layer& L : w_.layers()) {
       if (L.mixer == Glm53Mixer::kKda) {
-        s.kda_state.push_back(static_cast<float*>(session_alloc(state, "session state")));
-        s.kda_conv.push_back(static_cast<float*>(session_alloc(conv, "session conv")));
+        s.kda_state.push_back(static_cast<float*>(session_alloc(s, state, "session state")));
+        s.kda_conv.push_back(static_cast<float*>(session_alloc(s, conv, "session conv")));
       } else {
         dsa_cache("session DSA cache");
       }
     }
     if (draft_rows_ > 0) {
-      for (size_t i = 0; i < s.kda_state.size(); ++i) {
-        s.kda_steps.push_back(draft_rows_ > 1
-                                  ? static_cast<float*>(session_alloc(
-                                        size_t(draft_rows_ - 1) * k::kda_step_floats(c.kda_heads) * 4,
-                                        "session KDA steps"))
-                                  : nullptr);
-      }
       for (size_t i = 0; i < s.dsa.size(); ++i)
         s.dsa_keep.push_back(static_cast<gpu::bf16*>(
-            session_alloc(k::kDsaTailBytes + size_t(draft_rows_) * k::kDsaKeyRowBytes, "session DSA keep")));
+            session_alloc(s, k::kDsaTailBytes + size_t(draft_rows_) * k::kDsaKeyRowBytes, "session DSA keep")));
     }
     if (w_.draft()) {  // the draft layer's cache after the target layers'
       dsa_cache("session draft cache");
-      s.draft_mark_tail = static_cast<gpu::bf16*>(session_alloc(k::kDsaTailBytes, "session draft mark"));
+      s.draft_mark_tail = static_cast<gpu::bf16*>(session_alloc(s, k::kDsaTailBytes, "session draft mark"));
       if (keeps_hidden_)
-        s.draft_hidden = static_cast<gpu::bf16*>(session_alloc(draft_hidden_bytes(c), "session draft hidden"));
+        s.draft_hidden = static_cast<gpu::bf16*>(session_alloc(s, draft_hidden_bytes(c), "session draft hidden"));
     }
   } catch (...) {
     close_session(s);
@@ -192,18 +192,19 @@ Glm53Session Glm53Model::open_session() {
   return s;
 }
 
+void Glm53Model::reset_session(Glm53Session& s) {
+  for (const auto& [p, bytes] : s.blocks) check(gpu::memset_sync(p, 0, bytes), "session reset");
+  const Glm53Session fresh;
+  s.pos = fresh.pos;
+  s.run_start = fresh.run_start, s.run_rows = fresh.run_rows;
+  s.draft_pos = fresh.draft_pos, s.draft_mark_pos = fresh.draft_mark_pos, s.draft_done = fresh.draft_done;
+}
+
 void Glm53Model::close_session(Glm53Session& s) {
-  auto release = [&](void* p) {
-    if (!p) return;
+  for (const auto& [p, bytes] : s.blocks) {
+    if (!p) continue;
     if (session_mem_) session_mem_->free(p); else gpu::device_free(p);
-  };
-  for (float* p : s.kda_state) release(p);
-  for (float* p : s.kda_conv) release(p);
-  for (const k::DsaCache& d : s.dsa) release(d.latent);
-  for (float* p : s.kda_steps) release(p);
-  for (gpu::bf16* p : s.dsa_keep) release(p);
-  release(s.draft_mark_tail);
-  release(s.draft_hidden);
+  }
   s = Glm53Session{};
 }
 
@@ -219,9 +220,7 @@ size_t Glm53Model::session_plan(const Glm53Config& c, const Glm53Stage& st, int 
              ? size_t(c.kda_heads) * c.kda_head_dim * c.kda_head_dim * 4 +
                    size_t(3) * (c.conv_kernel - 1) * c.kda_heads * c.kda_head_dim * 4
              : dsa_cache_bytes(c, max_context);
-    if (draft_rows > 0)
-      n += c.mixer[i] == Glm53Mixer::kKda ? size_t(draft_rows - 1) * k::kda_step_floats(c.kda_heads) * 4
-                                          : k::kDsaTailBytes + size_t(draft_rows) * k::kDsaKeyRowBytes;
+    if (draft_rows > 0 && c.mixer[i] != Glm53Mixer::kKda) n += k::kDsaTailBytes + size_t(draft_rows) * k::kDsaKeyRowBytes;
   }
   if (st.draft) n += dsa_cache_bytes(c, max_context) + k::kDsaTailBytes + (reuse ? draft_hidden_bytes(c) : 0);
   return n;
@@ -247,7 +246,7 @@ void Glm53Model::kda(const Glm53Layer& L, int kda_i, const gpu::bf16* x, int M, 
   project(ga, M, W.g_b, C, Kd, gate, s);
   project(x, M, W.b, H, D, b, s);
   k::kda_core(q, kk, v, f, b, gate, W.q_conv, W.k_conv, W.v_conv, W.dt_bias, W.A_log, W.o_norm,
-              ses.kda_state[kda_i], ses.kda_conv[kda_i], M, H, o_, s, trace_, keep_ ? ses.kda_steps[kda_i] : nullptr,
+              ses.kda_state[kda_i], ses.kda_conv[kda_i], M, H, o_, s, trace_, keep_ ? kda_steps_[kda_i] : nullptr,
               keep_ ? M - 1 : 0);
   project(o_, M, W.o, D, C, y_, s);
 }
@@ -354,6 +353,7 @@ void Glm53Model::layer(int i, gpu::bf16* streams, int M, Glm53Session& ses, gpu:
 void Glm53Model::forward(gpu::bf16* streams, int M, Glm53Session& ses, gpu::Stream s,
                          const std::function<void(int, const Glm53Taps&)>& after_layer) {
   keep_ = draft_rows_ > 0 && M <= draft_rows_;
+  if (keep_) kept_ = nullptr;  // from here on its states are written over, also when a layer throws
   try {
     for (int i = 0; i < static_cast<int>(w_.layers().size()); ++i) {
       layer(i, streams, M, ses, s);
@@ -364,6 +364,7 @@ void Glm53Model::forward(gpu::bf16* streams, int M, Glm53Session& ses, gpu::Stre
     throw;
   }
   ses.run_start = keep_ ? ses.pos : -1;
+  if (keep_) kept_ = &ses;
   ses.run_rows = M;
   keep_ = false;
   ses.pos += M;
@@ -372,12 +373,13 @@ void Glm53Model::forward(gpu::bf16* streams, int M, Glm53Session& ses, gpu::Stre
 void Glm53Model::rewind(Glm53Session& ses, int pos, gpu::Stream s) {
   if (ses.run_start < 0 || pos <= ses.run_start || pos > ses.pos)
     throw std::logic_error("glm53 model: rewind to " + std::to_string(pos) + " outside the last kept run");
+  if (kept_ != &ses) throw std::logic_error("glm53 model: rewind after another session's run");
   if (pos == ses.pos) return;
   const int keep = pos - ses.run_start;  // rows kept: the state after row keep - 1
   const size_t step = k::kda_step_floats(w_.config().kda_heads);
   const size_t state = size_t(w_.config().kda_heads) * w_.config().kda_head_dim * w_.config().kda_head_dim;
   for (size_t i = 0; i < ses.kda_state.size(); ++i) {
-    const float* from = ses.kda_steps[i] + size_t(keep - 1) * step;
+    const float* from = kda_steps_[i] + size_t(keep - 1) * step;
     check(gpu::memcpy_async(ses.kda_state[i], from, state * 4, gpu::kD2D, s), "rewind KDA state");
     check(gpu::memcpy_async(ses.kda_conv[i], from + state, (step - state) * 4, gpu::kD2D, s), "rewind KDA window");
   }
