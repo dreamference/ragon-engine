@@ -2136,7 +2136,9 @@ class Handler : public proxygen::RequestHandler {
     }
     std::string name, dir;
     try {
-      const json body = json::parse(take_body());
+      std::string text;
+      if (auto buf = body_.move()) text = buf->moveToFbString().toStdString();
+      const json body = json::parse(text);
       name = body.value("lora_name", std::string());
       dir = body.value("lora_path", name);
     } catch (const std::exception& e) {
@@ -2198,17 +2200,10 @@ class Handler : public proxygen::RequestHandler {
                            std::find(job.prompt.begin(), job.prompt.end(), ctx_.image_pad) != job.prompt.end());
   }
 
-  // The request's body, read once each time answer() runs.
-  std::string take_body() {
-    if (auto buf = body_.move()) return buf->moveToFbString().toStdString();
-    return std::exchange(waiting_body_, {});
-  }
-
   // Images (VISION §20.3 (c), §20.6): each URL decoded and preprocessed here, on the HTTP thread; each <|image_pad|>
   // of the tokenized prompt becomes the image's tokens, all its id (§20.7). Throws ImageError or invalid_argument. A
   // prompt over the context has its full length afterwards and no picture was decoded. False: the pictures wait for
-  // room, no thread with them, and answer() runs again. From then on the request may not fail or be answered here: the
-  // caller moves the body to waiting_body_, which cannot throw, and returns.
+  // room, no thread with them; the caller keeps the body and returns, and answer() runs again.
   bool attach_images(Job& job) {
     if (!has_images(job)) return true;
     if (waits_since_) job.received = *waits_since_;
@@ -2245,7 +2240,9 @@ class Handler : public proxygen::RequestHandler {
     }
     Job job;
     try {
-      const json body = json::parse(take_body());
+      std::string text;
+      if (auto buf = body_.move()) text = buf->moveToFbString().toStdString();
+      const json body = json::parse(text);
       job.req = parse_request(body, body.contains("messages"), ctx_.vision, ctx_.unsupported_image_backend);
       job.lora = resolve_adapter(job.req);
       encode_prompt(job);
@@ -2272,7 +2269,8 @@ class Handler : public proxygen::RequestHandler {
     }
     Job job;
     try {
-      std::string text = take_body();
+      std::string text;
+      if (auto buf = body_.move()) text = buf->moveToFbString().toStdString();
       json body = json::parse(text);
       job.req = parse_request(body, chat, ctx_.vision, ctx_.unsupported_image_backend);
       identify(job.req, identity_);
@@ -2281,7 +2279,7 @@ class Handler : public proxygen::RequestHandler {
       job.req.repetition = resolve_repetition(job.req, ctx_.repetition);
       encode_prompt(job);
       if (!attach_images(job)) {
-        waiting_body_ = std::move(text);
+        body_.append(folly::IOBuf::copyBuffer(text));
         return;
       }
 #ifdef RAGON_HAS_GRAMMAR
@@ -2615,7 +2613,8 @@ class Handler : public proxygen::RequestHandler {
     }
     Job job;
     try {
-      std::string text = take_body();
+      std::string text;
+      if (auto buf = body_.move()) text = buf->moveToFbString().toStdString();
       job.req = parse_responses_request(json::parse(text), ctx_.vision, false, ctx_.unsupported_image_backend);
       identify(job.req, identity_);
       job.lora = resolve_adapter(job.req);
@@ -2623,7 +2622,7 @@ class Handler : public proxygen::RequestHandler {
       job.req.repetition = resolve_repetition(job.req, ctx_.repetition);
       job.prompt = ctx_.tok->encode(job.req.prompt_text);
       if (!attach_images(job)) {
-        waiting_body_ = std::move(text);
+        body_.append(folly::IOBuf::copyBuffer(text));
         return;
       }
 #ifdef RAGON_HAS_GRAMMAR
@@ -2762,8 +2761,7 @@ class Handler : public proxygen::RequestHandler {
   std::string authorization_;  // the Authorization header (holds_key)
   folly::IOBufQueue body_{folly::IOBufQueue::cacheChainLength()};
   bool too_large_ = false;
-  std::shared_ptr<ImageRoom::Hold> image_hold_;  // while its pictures wait for room, with the body as it came
-  std::string waiting_body_;
+  std::shared_ptr<ImageRoom::Hold> image_hold_;  // while its pictures wait for room
   std::optional<std::chrono::steady_clock::time_point> waits_since_;
   std::shared_ptr<Exchange> ex_ = std::make_shared<Exchange>();
 };
