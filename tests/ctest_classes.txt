@@ -100,6 +100,7 @@ host load_memory_glm53_bf16
 host load_memory_glm53_model
 host load_memory_glm53_stage
 host load_memory_glm53_w8
+host load_memory_image
 host load_memory_model
 host load_memory_packed
 host load_memory_uploader
