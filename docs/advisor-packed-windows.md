@@ -109,4 +109,12 @@ Standard output holds one JSON object a line. `{"state":"loading"}` comes once t
 - `{"id":"a","ids":[...],"digests":[...],"end":"stop"}` is its answer, with `text` for a chat: what follows the reasoning. `end` is `max_new` when the limit ended it.
 - `{"id":"a","error":...,"why":...}` is an answer that failed. A lost back fails the running answer only; the front stays loaded, and its next job waits up to 30 seconds for the link.
 
+One command per box runs it by hand, stage 1 first. `$Address` is stage 1's address and port on both boxes. A preflight names everything that is missing at once and starts nothing then: a file, another pack, a port in use, a stage 1 that does not answer, or the box's own memory reading with its remedy. `-Check` stops after it.
+
+```powershell
+& ./scripts/advisor_packed_pair.ps1 -Stage 1 -Address $Address -Build $Build -Pin $Pin -Work $Evidence -Half $Half -Key $Key -Peers $Peers
+& ./scripts/advisor_packed_pair.ps1 -Stage 0 -Address $Address -Build $Build -Pin $Pin -Work $Evidence -Half $Half -Key $Key -Peers $Peers `
+    -Jobs jobs.jsonl -Tokenizer tokenizer.json
+```
+
 `tests/tools/packed_chain.py` runs the same stage, link and loop on small packs, on the CPU and on the GPU: the tokens and the digests of all logits equal the ones of both halves in one process, and a back that dies inside the prompt or a decode step costs one answer.
