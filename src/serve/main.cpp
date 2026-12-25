@@ -1019,7 +1019,12 @@ class Scheduler {
       free_slot(e->job);
       running_.erase(std::find_if(running_.begin(), running_.end(), [&](const auto& p) { return p.get() == e; }));
     }
-    if (running_.empty()) trace_.flush();
+    if (running_.empty()) {
+      trace_.flush();
+      // Pages let go count as free once the GPU has passed them, and with nothing running no later turn looks: a
+      // client that left 20480 tokens into its prompt kept 2018 of 4096 pages out of /metrics until the next request.
+      ctx_.engine->kv_retire(true);
+    }
     {
       std::lock_guard<std::mutex> l(mu_);
       dirty_ = true;  // its session may be what a queued job waits for
