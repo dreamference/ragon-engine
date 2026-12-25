@@ -73,7 +73,7 @@ class Chain:
     def serve(self, port=0, *dies):
         stage = subprocess.Popen(
             [self.probe, "serve", self.root / "pack1", self.pins[1], f"127.0.0.1:{port}", self.root / "b", self.root / "a.pub", *dies],
-            stdout=subprocess.PIPE, text=True,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
         )  # fmt: skip
         self.started.append(stage)
         listening = json.loads(stage.stdout.readline())
@@ -126,15 +126,15 @@ def over_the_link(chain):
         got = {j["id"]: driver.ask(j) for j in jobs}
         bad = driver.ask({"id": "bad", "tokens": [64], "max_new": 1})
         assert bad["error"] == "bad_job" and "vocabulary" in bad["why"], bad
-        chat = driver.ask({"id": "chat", "messages": [], "max_new": 1})
-        assert "without a tokenizer" in chat["why"], chat
+        chat = driver.ask({"id": 7, "messages": [], "max_new": 1})
+        assert chat["id"] == 7 and "without a tokenizer" in chat["why"], chat
         long = driver.ask(JOBS[3] | {"id": "long", "max_new": 30})
         assert "context" in long.get("why", ""), long
         assert all(same(got[j["id"]], want[j["id"]]) for j in jobs), (got, want)
         driver.process.kill()
         driver.process.wait()
-    stage.kill()
-    stage.wait()
+    stage.stdin.close()
+    assert stage.wait() == 0, "closing its input does not end stage 1"
     return "the chain gives the single process's tokens and digests, for two drivers in turn"
 
 
