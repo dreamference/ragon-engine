@@ -1,6 +1,6 @@
-# Packed advisor stage checks on Windows
+# The packed advisor pair on Windows
 
-Run after the Windows GPU window opens for this release. Use the same reviewed engine build, v2 pack manifest and reference digest on the designated pair. Keep the product feature off outside this run. The cut is 24, with one 65,536-token session per half.
+The first sections check one half alone; [the pair](#the-pair-in-service) follows. Run them after the Windows GPU window opens for this release. Use the same reviewed engine build, v2 pack manifest and reference digest on the designated pair. Keep the product feature off outside this run. The cut is 24, with one 65,536-token session per half.
 
 ## Prepare the references on a CPU build host
 
@@ -89,3 +89,24 @@ In both runs each query must attend exactly the best groups of the indexer's own
 In both runs the last eight tokens are repeated one at a time from the saved state, after everything the prompt chunk appended for them was cleared. They must leave the same bits as the prompt chunk and choose the same experts and groups. Each token of a forced layer, of the boundary, and of a router's or query projection's row in either run must have cosine similarity at least 0.9999 and relative L2 error at most 0.015. The back half then checks the stream mean with its norm, the logits and the pick of the last eight tokens, from the reference's rows and from its own. Both must meet the same bounds. One pick of the eight may differ, and only where the reference puts the two tokens closer than twice the allowed logit error. `near_ties` counts it.
 
 If only the boundary or a row of the free run misses while every forced layer passes, the model may be amplifying a difference no kernel made. Repeat the reference command with `--nudge` and without `--input`: it starts from the input the first run recorded and refuses any file changed since. It records how far the reference itself moves when each input value moves by one BF16 step: its boundary, and each layer's router input or query projection. Each token of the boundary is then judged on its own. A token inside both bounds passes, and its placebo is not asked. A token outside them passes only when it is off by at most twice its own placebo, and `excused` counts it. `over` counts every other token and fails the run. The same rule holds for each token of a router's or projection's row in the free run, against the placebo of that same row. Without a placebo a token outside the bounds fails. A placebo that is not finite is refused before anything loads, also when no token needs it. This excuses the boundary and these rows, not the head.
+
+## The pair in service
+
+The same program serves. Each box holds its half until the process ends, for one conversation at a time, with a 65,536-token context and prompt chunks of 32 tokens. The caller sets `RAGON_ADVISOR_WINDOWS_PAIR=1` from `[features] advisor_windows_pair`, or starts it through `scripts/advisor_pair_launch.py` with `--packed-check serve` or `drive`; without the switch it refuses before it reads anything.
+
+```
+ragon-advisor-packed --mode serve --stage 1 --stage-cuts 24 --manifest-sha256 PIN --ckpt HALF
+  --listen HOST:PORT --link-key FILE --link-peers FILE
+ragon-advisor-packed --mode drive --stage 0 --stage-cuts 24 --manifest-sha256 PIN --ckpt HALF
+  --peer HOST:PORT --link-key FILE --link-peers FILE [--tokenizer FILE]
+```
+
+The memory rules are the checks': the box is refused before the load, with the reason, and a run that would cross a reserve fails its answer. No receipt of the other box is needed, because a stage that starts again meets a loaded one, which has no room to report. The link refuses a peer with another program, pack, chunk or context.
+
+Standard output holds one JSON object a line. `{"state":"loaded"}` comes after the load, `{"state":"listening","port":N}` from the back once it listens, and `{"state":"up"}` or `{"state":"down","why":...}` when a look at the link every 200 ms finds it changed. The front reads one job a line, until its input ends:
+
+- `{"id":"a","messages":[...],"max_new":N}` for a chat, which needs `--tokenizer` with the model's `tokenizer.json`, or `{"id":"a","tokens":[...],"max_new":N}`.
+- `{"id":"a","ids":[...],"digests":[...],"end":"stop"}` is its answer, with `text` for a chat: what follows the reasoning. `end` is `max_new` when the limit ended it.
+- `{"id":"a","error":...,"why":...}` is an answer that failed. A lost back fails the running answer only; the front stays loaded, and its next job waits up to 30 seconds for the link.
+
+`tests/tools/packed_chain.py` runs the same stage, link and loop on small packs, on the CPU and on the GPU: the tokens and the digests of all logits equal the ones of both halves in one process, and a back that dies inside the prompt or a decode step costs one answer.
