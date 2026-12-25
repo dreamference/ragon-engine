@@ -231,6 +231,31 @@ def test_a_seat_left_while_its_prompt_was_read_is_free_at_once(tmp_path, who):
     assert waited < 15 and lifts == 0, f"{who} waited {waited:.1f} s for a seat nobody protects ({lifts} lifts)"
 
 
+def test_the_pages_of_a_prompt_whose_client_left_count_as_free_with_nothing_else_running(tmp_path):
+    """A long prompt's pages are all taken before it is read. Its client leaves, no other request runs and none
+    comes: ragon:kv_pages_free then gives back every page but those of the part that was read, which stays with its
+    session. The prompt is long enough that the GPU still works on it when the server lets the pages go."""
+    write_target(tmp_path, 131072)
+    long = prompt(cycle(1), 129000, 2)
+    with deadline(45, "a start, and the free pages after a client left"), \
+            running_server(tmp_path, "--sessions", "2", "--batch", "2", "--max-context", "131072", "--prefix-kv-mb",
+                           "0") as client:
+        before = metrics(client)["ragon:kv_pages_free"]
+        with client.open_stream("/v1/completions", {"temperature": 0, "stream": True, "prompt": long, "max_tokens": 4}):
+            pass
+        left = time.monotonic()
+        while not (seen := re.search(r"^cancelled while its prompt was read: (\d+) of (\d+)", client.log(), re.M)):
+            assert time.monotonic() - left < 5, "not seen within 5 s that the client left"
+            time.sleep(0.05)
+        read, asked = int(seen[1]), int(seen[2])
+        assert read < asked // 2, seen[0]
+        kept = read // 64 + 2  # a page holds 64 tokens; the last one may be part full, and one more is slack
+        left = time.monotonic()
+        while (free := metrics(client)["ragon:kv_pages_free"]) < before - kept:
+            assert time.monotonic() - left < 5, f"{before - free:.0f} pages still taken, {kept} may be: {seen[0]}"
+            time.sleep(0.05)
+
+
 def metrics(client) -> dict:
     """Each sample of /metrics by its name, summed over its labels."""
     out = {}
