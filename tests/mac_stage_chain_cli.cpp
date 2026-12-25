@@ -9,6 +9,7 @@
 #include "advisor/mac_stage_chain.hpp"
 #include "advisor/pair_run.hpp"
 #include "mac_stage_tiny.hpp"
+#include "tokenizer/chat_prompt.hpp"
 
 using namespace mac_stage_tiny;
 using namespace ragon::advisor;
@@ -70,5 +71,7 @@ int main(int argc, char** argv) {
   for (size_t i = 0; i + 1 < args.size(); ++i)
     if (args[i] == "--ckpt") dir = args[i + 1];
   return mac::chain_command(args, memory(std::getenv("RAGON_ADVISOR_MAC_CHAIN")),
-                            [&] { return std::make_unique<Runner>(dir, counts); }, std::cout, std::cerr);
+                            [&] { return std::make_unique<Runner>(dir, counts); },
+                            [](const std::string& f) { return ragon::chat_prompts(f, ragon::ChatFormat::ChatML); }, std::cout,
+                            std::cerr);
 }
