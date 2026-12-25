@@ -41,6 +41,8 @@ void open_session(StageModel& stage, uint32_t session);
 inline constexpr link::Ms kPrefillDeadline{60000};
 inline constexpr link::Ms kReplyDeadline{30000};
 
+constexpr uint32_t kMaxDraft = 64;  // drafted tokens a step
+
 struct GenerateConfig {
   uint32_t max_new = 0;
   std::vector<uint32_t> stop;  // a generated token in this set ends the answer; it is kept (compare.py counts it)

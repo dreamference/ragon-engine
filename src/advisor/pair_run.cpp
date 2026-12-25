@@ -90,6 +90,14 @@ void host_port(const std::string& s, std::string* host, uint16_t* port) {
   *port = uint16_t(std::stoi(colon == std::string::npos ? s : s.substr(colon + 1)));
 }
 
+uint32_t whole_number(const std::string& option, const std::string& value, uint32_t most) {
+  uint32_t n = 0;
+  const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), n);
+  if (error != std::errc() || end != value.data() + value.size() || n > most)
+    throw Usage(option + " takes a whole number from 0 to " + std::to_string(most) + ", not " + value);
+  return n;
+}
+
 std::vector<PairJob> token_jobs(const std::string& prompts, uint32_t max_new) {
   std::vector<PairJob> jobs;
   for (const std::string& p : split(prompts, ';')) {

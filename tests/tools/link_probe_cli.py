@@ -101,6 +101,25 @@ class LinkProbe(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("no connection", out)
 
+    def test_no_number_that_does_not_fit(self):
+        """Port 70000 was dialled as 4464, and 5x were 5 steps: refused, and the refusal names the option."""
+        steps, port = "a whole number from 0 to 2147483647", "a port from 0 to 65535"
+        cases = [("--steps", text, steps, text) for text in ("5x", "x", "", "-1", "2147483648", "4294967297")]
+        for flag in ("--to", "--listen"):
+            for text in ("70000", "65536", "-1", "80x", ""):
+                cases += [(flag, f"127.0.0.1:{text}", port, text), (flag, text, port, text)]
+        for flag, value, takes, text in cases:
+            with self.subTest(flag=flag, value=value):
+                ends = {"--listen": ["serve"], "--to": ["check"], "--steps": ["check", "--to", "127.0.0.1:1"]}
+                run = [PROBE, *ends[flag], *self.side(0), flag, value]
+                done = subprocess.run(run, capture_output=True, text=True, timeout=40)
+                self.assertEqual((done.returncode, done.stdout), (64, ""), done.stderr)
+                self.assertEqual(done.stderr, f"ragon-link-probe: {flag} takes {takes}, not {text}\n")
+        most = [PROBE, "check", *self.side(0), "--to", "127.0.0.1:65535", "--steps", "2147483647"]
+        done = subprocess.run(most, capture_output=True, text=True, timeout=40)
+        self.assertEqual(done.returncode, 2, done.stderr)  # taken: it goes on to look for the other side
+        self.assertIn("no connection", done.stdout)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

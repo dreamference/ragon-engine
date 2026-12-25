@@ -54,6 +54,10 @@ struct Usage : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 
+// The value of `option` as a whole number from 0 to `most`; throws Usage for any other text, where a plain conversion
+// takes 4294967297 as 1 and 5x as 5.
+uint32_t whole_number(const std::string& option, const std::string& value, uint32_t most);
+
 // The arguments both stage tools read (ragon-glm53-pair, ragon-mac-stage): the non-empty parts of `s` between `sep`;
 // [HOST:]PORT; and --tokens "IDS[;IDS...]" as the prompts t0, t1, ... token_jobs throws Usage for an id that 32 bits do
 // not hold (4294967297 would be answered as id 1), for a prompt without ids and for no prompt.
