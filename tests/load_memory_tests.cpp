@@ -44,6 +44,7 @@ void load_packed_stage();  // load_memory_packed.cu
 
 namespace {
 std::mutex mu;                        // the drafter's roundings and the uploader's readers run on threads
+int mallocs = 0;                      // the device allocations asked for, refused ones too
 int count = 0, refuse_at = -1;        // the calls that can fail so far; the one refused (-1: none)
 bool after_too = false;               // and all after it
 bool no_memory = true;                // refused as memory that ran out, or as an invalid value
@@ -66,6 +67,7 @@ struct State {
 
 bool refuse(const char* name) {
   if (naming) names.push_back(name);
+  mallocs += !std::strcmp(name, "cudaMalloc");
   const int i = count++;
   if (refuse_at < 0 || i < refuse_at || (i > refuse_at && !after_too)) return false;
   if (refused.empty()) refused = name;
@@ -245,6 +247,8 @@ ragon::EngineOptions engine_options(const std::string& root) {
   return o;
 }
 
+void fail(const std::string& what);
+
 std::map<std::string, Subject> subjects(const std::string& root) {
   using ragon::Glm53Weights;
   const auto glm53 = [root](const char* dir, ragon::Glm53WeightFormat form, const ragon::Glm53Stage& stage) -> Subject {
@@ -302,8 +306,15 @@ std::map<std::string, Subject> subjects(const std::string& root) {
       auto s = m.open_session();
       m.close_session(s);
     }};
+    // Rule: a loaded stage has the memory of every conversation it plans for. An OPEN that allocates asks a full box
+    // for 0.7 GB while it serves; the kernel can then hold back 3 GiB for a while (a raised low watermark).
     all["glm53_stage"] = {[=] {
-      const ragon::advisor::Glm53StageModel m(at, 3, 4, 16, 64, ragon::Glm53WeightFormat::kBf16, -1, {}, 3);
+      ragon::advisor::Glm53StageModel m(at, 3, 4, 16, 64, ragon::Glm53WeightFormat::kBf16, -1, {}, 3);
+      const int loaded = mallocs;
+      m.open(1);
+      m.close(1);
+      m.open(2);
+      if (mallocs != loaded) fail("an OPEN allocated device memory " + std::to_string(mallocs - loaded) + " times");
     }};
   }
   return all;
