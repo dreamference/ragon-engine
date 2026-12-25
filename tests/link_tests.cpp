@@ -26,6 +26,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -1480,6 +1481,12 @@ class RawPeer {
     }
     return true;
   }
+  // A TLS record that no key opens: the other end's next read of the connection is an error, not its end.
+  bool spoil() {
+    const uint8_t record[5 + 32] = {0x17, 3, 3, 0, 32};
+    const NoPipe quiet;
+    return write(fd_, record, sizeof(record)) == ssize_t(sizeof(record));
+  }
   uint32_t epoch = 0;
   std::string theirs;  // the payload of the other end's HELLO, HELLO_ACK or refusal
 
@@ -1890,6 +1897,49 @@ void test_window_overrun() {
          "window overrun: one row more ends the connection (" + l1.stats().last_failure + ")");
 }
 
+// A new connection that breaks while the last one's sessions are still being closed is dropped, and the one after it
+// stays: the broken one's TLS error is not taken for its end.
+void test_broken_candidate() {
+  struct Closing : EpochOwner {
+    std::promise<void> entered, resume;
+    std::shared_future<void> resumed = resume.get_future().share();
+    int calls = 0;
+    void release_epoch(uint32_t) override {
+      if (calls++ == 0) entered.set_value();
+      resumed.wait();
+    }
+  } closing;
+  Model m;
+  m.row_bytes = 4096;
+  OwnKey k0 = random_key(), k1 = random_key();
+  LinkConfig c1 = config(m, 1, true, k1, {k0.pub}), c0 = config(m, 0, false, k0, {k1.pub});
+  c1.ping_every = c1.dead_after = Ms(20000);
+  Link l1(c1);
+  l1.attach(closing);
+  c0.port = l1.port();
+  const auto pending = [&](uint32_t epoch) {
+    const auto t = Clock::now();
+    while (l1.stats().pending != epoch && since_ms(t) < 3000) std::this_thread::sleep_for(Ms(1));
+    return l1.stats().pending == epoch;
+  };
+  {
+    RawPeer first(c0, false);
+    expect(first.up() && l1.wait_up(Ms(3000)), "broken candidate: connected");
+  }
+  const bool held = closing.entered.get_future().wait_for(std::chrono::seconds(3)) == std::future_status::ready;
+  RawPeer second(c0, false);
+  expect(held && second.up() && pending(second.epoch), "broken candidate: a new connection waits for the old one's sessions");
+  expect(second.spoil() && pending(0) && l1.stats().connections == 1, "broken candidate: dropped once its bytes are no TLS");
+  closing.resume.set_value();
+  RawPeer third(c0, false);
+  Header h;
+  std::vector<uint8_t> b;
+  const bool stays = third.up() && third.get(&h, &b) && h.kind == Kind::Ping && l1.epoch() == third.epoch;
+  expect(stays && l1.stats().connections == 2,
+         "broken candidate: the next connection stays (" + l1.stats().last_failure + ")");
+  l1.detach(closing);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1922,6 +1972,7 @@ int main(int argc, char** argv) {
       {"violations", test_violation_scope},
       {"hello", test_hello},
       {"window_overrun", test_window_overrun},
+      {"broken_candidate", test_broken_candidate},
       {"io_oom", test_io_oom},
       {"io_oom_sustained", test_io_oom_sustained},
   };

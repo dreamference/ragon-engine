@@ -5699,6 +5699,34 @@ void test_driver_sweep() {
   }
 }
 
+// An end that has no memory for the reason why its connection ended keeps the next one: what the lost connection left in
+// the thread's TLS error queue is not the new one's. No PING ends the wait of the I/O thread, so its first allocation
+// behind the end is the reason's.
+void test_reason_oom() {
+  const FaultsOnly quiet(std::chrono::hours(1));
+  for (const bool dialer : {true, false}) {
+    RawStage0 r(0, {}, {}, stage_reads, driver_reads);
+    Link &end = dialer ? *r.l0 : *r.s1->link, &peer = dialer ? *r.s1->link : *r.l0;
+    // Both PONGs are read: nothing is on its way, and both I/O threads are known.
+    const auto pongs = [&](size_t n) {
+      return observed([&] { return end.stats().ping_rtt_ms.size() >= n && peer.stats().ping_rtt_ms.size() >= n; });
+    };
+    const std::string name = std::string("no memory for the reason, ") + (dialer ? "dialer: " : "acceptor: ");
+    expect(both_up(r) && pongs(1), name + "the pair is up");
+    const uint32_t e = r.l0->epoch();
+    g_fail_fired = 0;
+    g_fail_nth = 1;
+    g_fail_thread = dialer ? g_io0.load() : g_io1.load();
+    peer.abort_epoch(e);
+    const bool fired = observed([] { return g_fail_fired == 1; });
+    Spared::calm();
+    const bool back = pongs(2) && both_up(r, e);
+    expect(fired && back && end.stats().connections == 2 && peer.stats().connections == 2,
+           name + "the next connection stays (" + std::to_string(end.stats().connections) + " and " +
+               std::to_string(peer.stats().connections) + " connections; " + ends_say(r) + ")");
+  }
+}
+
 // Without a connection there is no conversation yet, and still no exception.
 void test_driver_early_oom() {
   RawStage0 r(0);
@@ -6166,6 +6194,7 @@ int main(int argc, char** argv) {
                {"sweep-places", test_sweep_places}, {"sweep-pair", test_sweep_pair},
                {"fault-sweep", test_fault_sweep}, {"reconnect-sweep", test_reconnect_sweep},
                {"sustained-oom", test_sustained_oom}, {"driver-sweep", test_driver_sweep}, {"arena-oom", test_arena_oom},
+               {"reason-oom", test_reason_oom},
                {"driver-early-oom", test_driver_early_oom}, {"model-error-oom", test_model_error_oom}, {"reuse-teardown", test_reuse_teardown},
                {"session-fuzz", test_session_fuzz},
                {"session-table", test_session_table}, {"retired-credit", test_retired_credit},
