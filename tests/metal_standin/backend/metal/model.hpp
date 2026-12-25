@@ -23,10 +23,18 @@
 #include <nlohmann/json.hpp>
 
 #include "backend/metal/slot_plan.hpp"
+#define read_mac_memory read_mac_memory_host_os  // macOS has its own
 #include "core/mac_memory.hpp"
+#undef read_mac_memory
 
 namespace ragon {
-inline MacMemory read_mac_memory() { return {16384, 1 << 24, 0, 0, 0, 0}; }  // 256 GiB free
+// The free memory: the MB in the file that RAGON_STANDIN_AVAILABLE_MB names, read again each time; else 256 GiB.
+inline MacMemory read_mac_memory() {
+  uint64_t mb = 256 << 10;
+  if (const char* path = std::getenv("RAGON_STANDIN_AVAILABLE_MB"))
+    if (std::ifstream in(path); !(in >> mb)) throw std::runtime_error("stand-in: no number in RAGON_STANDIN_AVAILABLE_MB");
+  return {16384, mb << 6, 0, 0, 0, 0};
+}
 }  // namespace ragon
 
 namespace ragon::metal {
