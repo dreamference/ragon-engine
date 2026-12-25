@@ -199,7 +199,8 @@ much is missing. While it loads and serves it exits with the same code once MemA
 - `plan` is the weights, the load's staging, the scratch, the conversations, the reuse store, 1,008 MiB on box 0 and
   1,214 MiB on box 1 for what the lists per CPU grow by while the stage loads and works (`lists_grow_mb`; Linux only)
   and the GPU runtime's own memory. The stage takes the memory of every conversation it plans for as it loads, and an
-  `OPEN` takes none: 1.4 GB of openings on a full box once made the kernel raise its low watermark by 3,324 MiB.
+  `OPEN` takes none: 1.4 GB of openings on a full box made the kernel raise its low watermark by 3,324 and 4,526 MiB in
+  two of ten starts, and `MemAvailable` leaves the raise out.
   Each side is counted in whole MiB, the plan and `cold` rounded up, `available` and `parked` down.
 
 MiB available that the program asks for, at the cut 24, chunks of 512 and 65,536 tokens (`glm53_pair_starts` checks the
