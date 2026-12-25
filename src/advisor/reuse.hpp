@@ -26,6 +26,7 @@
 
 namespace ragon::advisor {
 
+class FailedReleases;
 class StageModel;
 
 // --reuse-mb's text as bytes: only decimal digits, at most 2^44 - 1 MiB (the bytes must fit a size_t); throws
@@ -64,8 +65,10 @@ class PrefixReuse {
   // position 0) and returns that point; 0 if it holds none. A restore that fails, but for host memory, also returns 0
   // and leaves the session newly opened: the cache only saves time, so its failure costs a full read (166 s for 21,928
   // tokens on the pair), never the answer. Throws std::bad_alloc when memory is
-  // out, and SessionOpenError (one too) if the session cannot be opened again.
-  uint32_t resume(uint32_t session, const std::vector<uint32_t>& prompt, const std::vector<uint32_t>& points);
+  // out, and SessionOpenError (one too) if the session cannot be opened again. A failed restore closes the session once:
+  // a release that fails then is noted in `unreleased`.
+  uint32_t resume(uint32_t session, const std::vector<uint32_t>& prompt, const std::vector<uint32_t>& points,
+                  FailedReleases* unreleased);
   // After a run of `session` that ended at position `end`: a grid point within the prompt is stored (its cache from
   // the last stored point on, and its state), evicting older prefixes when the budget is full. Out of memory it
   // empties the store and throws: a prefix lost costs a recomputation, a half-made entry would be read later.

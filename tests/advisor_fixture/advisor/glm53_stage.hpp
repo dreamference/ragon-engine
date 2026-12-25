@@ -45,7 +45,10 @@ class Glm53StageModel final : public StageModel {
     pos_[s] = 0;
     ++opens_;
   }
-  void close(uint32_t s) override { pos_.erase(s); }
+  const char* close(uint32_t s) override {
+    pos_.erase(s);
+    return nullptr;
+  }
   bool knows(uint32_t s) const override { return pos_.count(s); }
   uint64_t position(uint32_t s) const override { return pos_.at(s); }
   uint64_t max_context() const override { return context_; }

@@ -214,6 +214,12 @@ connection go on. A `CLOSE` or `CANCEL` with flags, a step, rows or bytes is suc
 ends the connection otherwise. The bytes of every message stage 1 takes return as credit once, also those it drops. When
 an `ERROR`, `CLOSE` or `CANCEL` cannot be queued, its sender ends the connection, so the other end releases the
 conversation with it; an answer whose `CLOSE` was not queued fails, also when its last token had arrived.
+A `CLOSE` or `CANCEL` is never answered, also when the release fails: the answer that has left is right and stays so.
+The GPU stage then writes one line to its log with its stage number, the conversation's number and the error's name,
+and says that the memory may not be back. It writes it after the cleanup, with the model and the links free. While the
+log is a full pipe the stage goes on with its messages and writes the line once there is room; releases that fail before
+that are counted in the same line. A stage that stops or ends writes the line it still keeps if the log has room then;
+if not, the line is lost, for a stage's end never waits for the log. The next request does not meet the error.
 
 An allocation that fails after admission is that request's `ERROR` `oom`; on stage 0 any allocation that fails while an
 answer is made fails that answer with `oom`, the tokens it had included. A stage that runs out of memory while it stores a
