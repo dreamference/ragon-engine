@@ -98,11 +98,15 @@ struct PairSettings {
   Glm53WeightFormat weights = kGlm53DefaultWeights;
   uint32_t chunk = 0;           // the prefill chunk
   size_t reuse_bytes = 0;       // context reuse's budget, 0 without it
+  int draft = 0;                // drafted tokens a step
+  int conversations = 1;        // the questions answered at once
 };
 
 // HELLO's manifest: the link refuses a peer whose manifest differs, so a pair with mixed settings never starts. The
 // weights are always named. With reuse (it changes the OPEN's exchange, pair.hpp) its stride is too, and the chunk: a
-// stored point is only right for runs with its chunk history. The budget may differ. With --stage-cuts every cut is
+// stored point is only right for runs with its chunk history. The budget may differ. The conversations are named when
+// they are more than stage 1 holds by itself (StageServer::sessions_for): a stage 1 that was not told would refuse the
+// ones past its places with oom, one question at a time. With --stage-cuts every cut is
 // named, and the chunk, which the stages must share before the driver pipelines the prefill.
 std::string link_manifest(const PairSettings& s);
 

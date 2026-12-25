@@ -521,7 +521,7 @@ class StageCli(unittest.TestCase):
         # Three questions of 400 tokens: with two conversations the second starts before the first ends.
         count = 400
         result = self.start_chain(
-            self.stores(2, "full"), [2], shared=False, max_new=count, extra={0: ["--conversations", "2"]},
+            self.stores(2, "full"), [2], shared=False, max_new=count, extra={i: ["--conversations", "2"] for i in range(2)},
             switches={BATCHING: "1"},
         )
         self.assertEqual(result[0], 0, result[2])
@@ -542,17 +542,19 @@ class StageCli(unittest.TestCase):
             (0, "0", "takes 1 to 4"),
             (0, "5", "takes 1 to 4"),
             (0, "2", "--conversations with --stage-cuts is refused"),
-            (1, "1", "is stage 0's option"),
+            (1, "5", "takes 1 to 4"),
+            (1, "2", "--conversations with --stage-cuts is refused"),
         ]:
             with self.subTest(stage=stage, value=value):
                 self.assertIn(why, self.refused(launch, stage, "--conversations", value))
         launch = self.launcher(dirs, [2], shared=False)
         for switches in ({}, {BATCHING: "0"}):
             with self.subTest(switches=switches):
-                self.assertIn(
-                    "requires [features] advisor_batching = true",
-                    self.refused(launch, 0, "--conversations", "2", switches=switches),
-                )
+                for stage in range(2):
+                    self.assertIn(
+                        "requires [features] advisor_batching = true",
+                        self.refused(launch, stage, "--conversations", "2", switches=switches),
+                    )
 
     def test_disjoint_pack(self):
         self.check_answers(self.start_chain(self.stores(2, "pack"), [2]))

@@ -83,7 +83,8 @@ struct CountingMemory final : Glm53SessionMemory {
 // An OPEN that fails at any one of its allocations says that memory ran out and leaves the device as it was, and the
 // session open before it works. With the draft layer it holds the replay's rows only on a stage with a reuse store.
 void failed_open(const Glm53Config& c, bool reuse) {
-  const Glm53Stage st = stage(3, 5, true);  // a DSA layer, a KDA layer, the draft layer: every kind of allocation
+  // A DSA layer, a KDA layer, the draft layer: every kind of allocation. The head, as every stage that drafts.
+  const Glm53Stage st{1, 3, 5, false, true, true};
   const Glm53Weights w = Glm53Weights::shape_only(c, st);
   Glm53Model m(w, kChunk, kContext, 3, reuse);
   CountingMemory mem;
@@ -91,7 +92,23 @@ void failed_open(const Glm53Config& c, bool reuse) {
   check(m.scratch_bytes() == Glm53Model::scratch_plan(c, st, kChunk, kContext, 3) &&
             Glm53Model::scratch_plan(c, st, kChunk, kContext, 3) - Glm53Model::scratch_plan(c, st, kChunk, kContext) ==
                 2 * kernels::glm53::kda_step_floats(c.kda_heads) * 4,
-        "the model holds one set of the KDA layer's rollback states, whatever the sessions");
+        "the stage with the head holds one set of the KDA layer's rollback states, whatever the sessions");
+  {
+    // A stage without the head: the states are each session's own, in the plan as they are in the session.
+    const Glm53Stage front = stage(3, 5, false);
+    const Glm53Weights front_w = Glm53Weights::shape_only(c, front);
+    Glm53Model front_m(front_w, kChunk, kContext, 3, reuse);
+    front_m.set_session_memory(&mem);
+    Glm53Session a = front_m.open_session(), b = front_m.open_session();
+    check(mem.bytes() == 2 * front_m.session_bytes() &&
+              Glm53Model::scratch_plan(c, front, kChunk, kContext, 3) == Glm53Model::scratch_plan(c, front, kChunk, kContext) &&
+              front_m.scratch_bytes() == Glm53Model::scratch_plan(c, front, kChunk, kContext, 3),
+          "a stage without the head plans the rollback states with its sessions");
+    check(a.kda_steps.size() == 1 && b.kda_steps.size() == 1 && a.kda_steps[0] && a.kda_steps[0] != b.kda_steps[0],
+          "each session of a stage without the head has its own rollback states");
+    front_m.close_session(a), front_m.close_session(b);
+    mem.count = 0;
+  }
   Glm53Session probe = m.open_session();
   const int n = mem.count;
   check(mem.bytes() == m.session_bytes(), "an OPEN holds session_bytes()");
@@ -403,6 +420,7 @@ void starts(const std::string& config_dir) {
     long starts_mb;
     size_t plan;
     bool split = false;  // one conversation on every box
+    int conversations = 1;
   } rows[] = {{"box 0, bf16, no drafts", 0, kBf16, 65536, 0, 0, 104025, 98340237516},
               {"box 0, bf16, drafts", 0, kBf16, 65536, 3, 0, 104259, 98585047356},
               {"box 0, bf16, drafts and a store", 0, kBf16, 65536, 3, 1040, 105309, 99686215996},
@@ -422,7 +440,16 @@ void starts(const std::string& config_dir) {
               {"box 1, w8, one conversation", 1, kW8, 65536, 0, 0, 100417, 94556636858, true},
               {"box 1, bf16, one conversation and a store", 1, kBf16, 65536, 0, 704, 103846, 98152731690, true},
               // Drafts alone: four conversations and no replay rows, which are 128 KiB more. Here that is 1 MiB of start.
-              {"box 1, bf16, drafts, 65,576 tokens", 1, kBf16, 65576, 3, 0, 110384, 105007784364}};
+              {"box 1, bf16, drafts, 65,576 tokens", 1, kBf16, 65576, 3, 0, 110384, 105007784364},
+              // Several questions at once, with drafts and a store: a conversation each on box 0; on box 1 the two it holds
+              // by itself, and four when it is told so.
+              {"box 0, bf16, two questions", 0, kBf16, 65536, 3, 1040, 106032, 100444631726, false, 2},
+              {"box 1, bf16, two questions", 1, kBf16, 65536, 3, 704, 110131, 104743056582, false, 2},
+              {"box 0, bf16, four questions", 0, kBf16, 65536, 3, 1040, 107479, 101961463196, false, 4},
+              {"box 1, bf16, four questions", 1, kBf16, 65536, 3, 704, 111094, 105752247820, false, 4},
+              {"box 0, w8, two questions", 0, kW8, 65536, 3, 1040, 102926, 97188164534, false, 2},
+              {"box 0, w8, four questions", 0, kW8, 65536, 3, 1040, 104373, 98704996004, false, 4},
+              {"box 1, w8, four questions", 1, kW8, 65536, 3, 704, 108230, 102749123036, false, 4}};
   for (const auto& r : rows) {
     advisor::StageStart s;
     s.dir = r.stage ? one.path : zero.path;
@@ -433,6 +460,7 @@ void starts(const std::string& config_dir) {
     s.draft = r.draft;
     s.reuse_bytes = r.store_mb << 20;
     s.split = r.split;
+    s.conversations = r.conversations;
     const size_t plan = s.plan();
     const std::string less = advisor::refuse_load(r.starts_mb - 1, plan);
     check(advisor::refuse_load(r.starts_mb, plan).empty() && less.find("short by 1 MiB") != std::string::npos,

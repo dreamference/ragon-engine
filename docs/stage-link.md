@@ -188,7 +188,8 @@ digests it has alone. While stage 1 runs one conversation's rows, stage 0 runs a
 in little more time than one, at the pace each has alone. A conversation keeps at most two prompt chunks unanswered
 then and stage 0 is given to them in the order they ask, so a step of another one waits for at most one chunk of each
 prompt that is being read on stage 0, and two on stage 1. Stage 0's plan counts
-the state of N conversations; stage 1 always plans four. A question beyond N waits for a place. One that fails or is
+the state of N conversations, each with its own rollback states: which drafts were rejected is known here only after
+stage 1's answer, when other conversations may have run. A question beyond N waits for a place. One that fails or is
 cancelled ends alone. A cancelled one first takes the answers of the chunks it sent, since a `CANCEL` behind queued rows
 could reach stage 1 after the next conversation's `OPEN`. One that fails does not wait: with four at once and its rows
 still queued, the next `OPEN` can then be refused with `oom`. A lost connection fails all of them, and the next one comes up when each
@@ -198,7 +199,9 @@ Stage 1 holds at most four conversations per connection (each holds
 its cache); one more `OPEN` is answered by `ERROR` `oom`. With `--draft` and `--reuse-mb` together, the second box holds
 two conversations at a time instead of four; a third is refused with `oom` until one ends. With one of the two options,
 or neither, it holds four. The number is the same for every conversation, with drafts or without, and the memory plan
-counts exactly it. Stage 1 admits or refuses every `OPEN`, `ROWS`, `CLOSE` and
+counts exactly it. More than two questions at once with both options therefore need `--conversations N` on stage 1 too,
+which then holds and plans N. The link manifest names N in that case, so a stage 1 that was not told does not connect.
+Stage 1 admits or refuses every `OPEN`, `ROWS`, `CLOSE` and
 `CANCEL` by one function per kind (`src/advisor/admission.hpp`) that reads the message in place against the loaded limits
 and the conversation's state, allocates nothing, and comes before anything is copied, opened, restored, rewound or run.
 The first of these passes that fails gives the `ERROR`'s code, so a request that is wrong in two ways always gets the
