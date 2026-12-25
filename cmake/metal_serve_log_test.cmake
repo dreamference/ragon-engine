@@ -1,9 +1,10 @@
 # host only: the Metal server's own source (src/serve/metal_serve.mm) over a stand-in model (tests/metal_standin), and
 # tests/server/test_cache_break.py, the drive tier's stop and restart (tests/metal_reopen_test.py), the request spans
 # (tests/metal_request_span_test.py), the share scopes (tests/metal_share_scope_test.py) and the chat fields of the CUDA
-# server's own test (tests/server/tiny_chat_fields.py) on it. The CUDA build includes it, for the libraries; a Mac runs the
-# first on the real server. The two Objective-C words in the file are changed: @autoreleasepool is taken out, #import is #include, since
-# GCC warns about it.
+# server's own test (tests/server/tiny_chat_fields.py) on it, and one test for each switch of the server. The CUDA build
+# includes it, and a build without a CUDA compiler (a Mac's too) where PCRE2 and ICU are; a Mac runs the first test and
+# the switches' tests on the real server. The two Objective-C words in the file are changed: @autoreleasepool is taken
+# out, #import is #include, since GCC warns about it.
 set(metal_serve ${CMAKE_CURRENT_BINARY_DIR}/metal_serve_log_test/metal_serve.cpp)
 file(READ ${CMAKE_CURRENT_SOURCE_DIR}/src/serve/metal_serve.mm source)
 string(REPLACE "@autoreleasepool {" "{" source "${source}")
@@ -15,6 +16,7 @@ add_executable(ragon-metal-serve-standin ${metal_serve} src/serve/api.cpp src/se
 target_compile_definitions(ragon-metal-serve-standin PRIVATE RAGON_API_HOST_ONLY)
 target_include_directories(ragon-metal-serve-standin BEFORE PRIVATE tests/metal_standin src)
 target_link_libraries(ragon-metal-serve-standin PRIVATE ragon_tokenizer Threads::Threads)
+add_dependencies(check ragon-metal-serve-standin)
 add_test(NAME metal_serve_log COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/metal_serve_log_test.py
          $<TARGET_FILE:ragon-metal-serve-standin>)
 add_test(NAME metal_reopen COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/metal_reopen_test.py
@@ -30,3 +32,5 @@ add_test(NAME metal_chat_fields_standin COMMAND ${CMAKE_COMMAND} -E env
          ${Python3_EXECUTABLE} -m pytest -q -p no:cacheprovider ${CMAKE_CURRENT_SOURCE_DIR}/tests/server/tiny_chat_fields.py
          -k "not test_thinking_budget_then_a_grammar")
 set_tests_properties(metal_chat_fields_standin PROPERTIES TIMEOUT 120)
+add_test(NAME metal_admit_reserve COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/metal_admit_reserve_test.py
+         $<TARGET_FILE:ragon-metal-serve-standin>)

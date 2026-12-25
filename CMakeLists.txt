@@ -427,12 +427,29 @@ add_test(NAME server_log_selftest COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_
 # host only: the serving gate's pass rule and ballast sizing (bench/gate, docs/serving-gate.md)
 add_test(NAME serving_gate COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/bench/gate/gate_test.py)
 
+# The tokenizer's libraries: the engine needs them; without a CUDA compiler the tests on them are left out where they are not.
+set(_text_libs QUIET)
+if(CMAKE_CUDA_COMPILER)
+  set(_text_libs REQUIRED)
+endif()
+find_package(PkgConfig ${_text_libs})
+if(PkgConfig_FOUND)
+  pkg_check_modules(PCRE2 ${_text_libs} IMPORTED_TARGET libpcre2-8)
+endif()
+find_package(ICU ${_text_libs} COMPONENTS uc)
+if(PCRE2_FOUND AND ICU_FOUND)
+  # The tokenizer: byte-level BPE with the pre-tokenizer pattern (PCRE2) and normalizer (ICU NFC or none) of tokenizer.json.
+  add_library(ragon_tokenizer STATIC src/tokenizer/tokenizer.cpp src/tokenizer/chat_template.cpp)
+  target_include_directories(ragon_tokenizer PUBLIC src)
+  target_link_libraries(ragon_tokenizer PUBLIC PkgConfig::PCRE2 ICU::uc nlohmann_json::nlohmann_json)
+  if(NOT WIN32)  # POSIX sockets
+    include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/metal_serve_log_test.cmake)
+  endif()
+endif()
+
 # The GPU half, to the endif() at the end; not indented, so the platform branches' edits to it still apply.
 if(CMAKE_CUDA_COMPILER)
 find_package(CUDAToolkit REQUIRED)
-find_package(PkgConfig REQUIRED)
-pkg_check_modules(PCRE2 REQUIRED IMPORTED_TARGET libpcre2-8)
-find_package(ICU REQUIRED COMPONENTS uc)
 
 # The engine core: weights, kernels, the forward pass and sampling.
 add_library(ragon_core STATIC
@@ -469,16 +486,9 @@ target_link_libraries(ragon_core PUBLIC ragon_prefix_kv CUDA::cudart CUDA::cuda_
                       nlohmann_json::nlohmann_json)
 set_target_properties(ragon_core PROPERTIES CUDA_SEPARABLE_COMPILATION OFF)
 
-# The tokenizer: byte-level BPE with the pre-tokenizer pattern (PCRE2) and normalizer (ICU NFC or none) of tokenizer.json.
-add_library(ragon_tokenizer STATIC src/tokenizer/tokenizer.cpp src/tokenizer/chat_template.cpp)
-target_include_directories(ragon_tokenizer PUBLIC src)
-target_link_libraries(ragon_tokenizer PUBLIC PkgConfig::PCRE2 ICU::uc nlohmann_json::nlohmann_json)
-
-
 # ragon-tokenize: prints token ids for each input line (tested against the reference tokenizer).
 add_executable(ragon-tokenize tools/ragon_tokenize.cpp)
 target_link_libraries(ragon-tokenize PRIVATE ragon_tokenizer)
-include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/metal_serve_log_test.cmake)
 # ragon-tokenizer-threads-tests TOKENIZER_JSON TEXT: one tokenizer shared by 16 threads, as ragon-serve's HTTP workers share it.
 add_executable(ragon-tokenizer-threads-tests tests/tokenizer_threads_tests.cpp)
 target_link_libraries(ragon-tokenizer-threads-tests PRIVATE ragon_tokenizer Threads::Threads)
