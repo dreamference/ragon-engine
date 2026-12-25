@@ -20,10 +20,6 @@
 #include <thread>
 #include <utility>
 
-#ifdef __APPLE__
-#include <sys/sysctl.h>
-#endif
-
 #include "core/mac_memory.hpp"
 #include "core/meminfo.hpp"
 
@@ -170,8 +166,9 @@ struct StageMemory {
   }
 };
 
-// Take a fresh sample for admission or the watchdog using the counters for this platform.
-StageMemory stage_memory();
+// Take a fresh sample for admission or the watchdog using the counters for this platform; `mac_chain`: the reading of
+// a Mac in the chain, which counts no memory while the kernel reports pressure. Each program links its own.
+StageMemory stage_memory(bool mac_chain);
 
 inline constexpr long kMacHeadroomMb = 16 * 1024;
 inline constexpr uint64_t kMacWiredCeiling = uint64_t{48} << 30;
@@ -217,15 +214,10 @@ inline StageMemoryPolicy darwin_stage_memory(const char* advisor_mac_chain, Stag
 
 inline StageMemoryPolicy stage_memory_policy() {
 #ifdef __APPLE__
-  auto policy = darwin_stage_memory(std::getenv("RAGON_ADVISOR_MAC_CHAIN"), [] {
-    int pressure = 0;
-    size_t size = sizeof pressure;
-    if (sysctlbyname("kern.memorystatus_vm_pressure_level", &pressure, &size, nullptr, 0) != 0) return -1L;
-    return mac_stage_available_mb(pressure, read_mac_memory());
-  });
+  auto policy = darwin_stage_memory(std::getenv("RAGON_ADVISOR_MAC_CHAIN"), [] { return stage_memory(true).host_mb; });
   if (policy.mac_chain) return policy;
 #endif
-  return {false, stage_memory};
+  return {false, [] { return stage_memory(false); }};
 }
 
 // From the first weight allocation through serving, sample every period. Linux skips an
