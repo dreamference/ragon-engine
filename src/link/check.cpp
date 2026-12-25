@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <thread>
 
 namespace ragon::link {
 namespace {
@@ -102,10 +103,21 @@ Judgement judge(const CheckResult& r) {
 
 CheckResult measure(Link& link, uint32_t row_bytes, const CheckConfig& cfg) {
   CheckResult r;
+  // The round trips since the last call: PING goes out all the time, each phase has its own.
+  size_t seen = link.stats().ping_rtt_ms.size();
+  const auto pings = [&] {
+    const auto all = link.stats().ping_rtt_ms;
+    const std::vector<double> fresh(all.begin() + std::min(seen, all.size()), all.end());
+    seen = all.size();
+    return fresh;
+  };
+  if (cfg.idle_seconds > 0) {
+    std::this_thread::sleep_for(std::chrono::duration<double>(cfg.idle_seconds));
+    r.ping_idle_ms = pings();
+  }
   steps(link, row_bytes, 1, cfg, &r.step1_ms, &r.wire1, &r);
   if (!r.lost) steps(link, row_bytes, 4, cfg, &r.step4_ms, &r.wire4, &r);
-  // PINGs answered while the steps ran: the idle link's round trip (in the goodput phase they queue behind rows).
-  r.ping_ms = link.stats().ping_rtt_ms;
+  r.ping_ms = pings();
   if (r.lost) return r;
   // Goodput: chunks sent back to back, at most chunks_in_flight unanswered, for `seconds`; each is ACKed by stage 1.
   uint32_t epoch = link.epoch();
@@ -141,6 +153,7 @@ CheckResult measure(Link& link, uint32_t row_bytes, const CheckConfig& cfg) {
     }
   }
   double elapsed_s = ms_since(t0) / 1000;
+  r.ping_load_ms = pings();  // these queued behind the chunks
   LinkStats after = link.stats();
   r.goodput_MBps = double(acked * chunk_bytes) / elapsed_s / 1e6;
   if (after.epoch == before.epoch && after.tcp_bytes_sent >= before.tcp_bytes_sent) {

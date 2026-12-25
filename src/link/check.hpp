@@ -14,6 +14,7 @@ namespace ragon::link {
 struct CheckConfig {
   int steps = 400;              // steps of each size: enough samples for a p99
   double seconds = 5;           // goodput phase
+  double idle_seconds = 0;      // before the steps nothing is sent, and the PINGs of that time are the idle round trip
   uint32_t chunk_rows = 128;    // goodput chunk: 4 MiB of 32 KiB rows, short enough for a slow link
   uint32_t chunks_in_flight = 2;
   Ms step_deadline{5000};
@@ -21,7 +22,7 @@ struct CheckConfig {
 
 struct CheckResult {
   std::vector<double> step1_ms, step4_ms;  // a one-row step (33 KB out, one TOKEN back) and a four-row drafted step
-  std::vector<double> ping_ms;             // PING round trips while the steps ran
+  std::vector<double> ping_idle_ms, ping_ms, ping_load_ms;  // PING round trips: nothing sent, the steps, goodput
   uint64_t wire1 = 0, wire4 = 0;           // TCP bytes per step, both directions (0 across a reconnect)
   double goodput_MBps = 0;                 // payload bytes the stage acknowledged per second
   double wire_MBps = 0;

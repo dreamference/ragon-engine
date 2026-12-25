@@ -1,10 +1,13 @@
 // ragon-link-probe: the link check advisor setup runs between two stage boxes (docs/stage-link.md section 6).
 //
-//   ragon-link-probe serve --listen [ADDR:]PORT --key FILE --peers FILE
+//   ragon-link-probe serve --listen [ADDR:]PORT --key FILE --peers FILE [--row-bytes 32768]
 //       on the box of stage 1: a stand-in last stage on the same link code, until stopped.
 //   ragon-link-probe check --to HOST:PORT --key FILE --peers FILE [--steps 400] [--seconds 5] [--json]
+//                          [--row-bytes 32768] [--idle SECONDS]
 //       on the box of stage 0: measures the encrypted link and says good, usable or refused.
 //
+// --row-bytes is the same on both sides: 32,768 for GLM-5.3-Flash (4 streams of 4,096 BF16), 20,480 for Qwen3.8-Flash-Next
+// (4 of 2,560). A goodput chunk is the whole rows in 4 MiB. --idle first sends nothing for so long, for the idle round trip.
 // --key is this box's OpenSSH Ed25519 private key, --peers a file of the other box's ssh-ed25519 lines.
 // Exit codes of check: 0 good or usable, 4 refused, 2 no connection (unreachable, key not pinned, other build).
 #include <signal.h>
@@ -27,14 +30,23 @@ using namespace ragon::link;
 
 namespace {
 
-constexpr uint32_t kRowBytes = 32768;  // one GLM-5.3-Flash row: 4 x 4096 BF16
+constexpr uint32_t kChunkBytes = 4 << 20;
 
 [[noreturn]] void usage() {
   std::fprintf(stderr,
-               "usage: ragon-link-probe serve --listen [ADDR:]PORT --key FILE --peers FILE\n"
+               "usage: ragon-link-probe serve --listen [ADDR:]PORT --key FILE --peers FILE [--row-bytes N]\n"
                "       ragon-link-probe check --to HOST:PORT --key FILE --peers FILE [--steps N] [--seconds S] "
-               "[--json]\n");
+               "[--idle S] [--row-bytes N] [--json]\n");
   std::exit(64);
+}
+
+uint32_t row_bytes(const std::map<std::string, std::string>& a) {
+  if (!a.count("--row-bytes")) return 32768;
+  const std::string& s = a.at("--row-bytes");
+  if (s.empty() || s.size() > 7 || s.find_first_not_of("0123456789") != std::string::npos) usage();
+  const uint32_t n = uint32_t(std::stoul(s));
+  if (n == 0 || n % 4 != 0 || n > kChunkBytes) usage();  // the stand-in reads a row as F32
+  return n;
 }
 
 LinkConfig base(const std::map<std::string, std::string>& a, uint32_t stage) {
@@ -44,7 +56,7 @@ LinkConfig base(const std::map<std::string, std::string>& a, uint32_t stage) {
   c.pinned = load_pinned_keys(a.at("--peers"));
   c.me.build = "ragon-link-probe-1";
   c.me.manifest = "probe";
-  c.me.row_bytes = kRowBytes;
+  c.me.row_bytes = row_bytes(a);
   c.me.stage = stage;
   c.me.stages = 2;
   return c;
@@ -72,13 +84,17 @@ int serve(const std::map<std::string, std::string>& a) {
   pthread_sigmask(SIG_BLOCK, &set, nullptr);  // the link's threads inherit it; sigwait below takes the signal
   Link link(c);
   standin::Model m;
-  m.row_bytes = kRowBytes;
+  m.row_bytes = c.me.row_bytes;
   standin::StageNode stage(m, 1, link, nullptr, standin::Us(0));
   std::printf("serving the stand-in stage 1 on port %u (key %s)\n", link.port(), fingerprint(c.key.pub).c_str());
   std::fflush(stdout);
   int sig = 0;
   sigwait(&set, &sig);
   return 0;
+}
+
+nlohmann::json round_trip(const std::vector<double>& ms) {
+  return {{"p50_ms", percentile(ms, 0.5)}, {"p99_ms", percentile(ms, 0.99)}, {"n", ms.size()}};
 }
 
 int check(const std::map<std::string, std::string>& a) {
@@ -88,38 +104,46 @@ int check(const std::map<std::string, std::string>& a) {
   CheckConfig cfg;
   if (a.count("--steps")) cfg.steps = std::stoi(a.at("--steps"));
   if (a.count("--seconds")) cfg.seconds = std::stod(a.at("--seconds"));
+  if (a.count("--idle")) cfg.idle_seconds = std::stod(a.at("--idle"));
+  const uint32_t row = c.me.row_bytes;
+  cfg.chunk_rows = kChunkBytes / row;
   Link link(c);
   if (!link.wait_up(Ms(10000))) {
     std::printf("link: no connection: %s\n", link.stats().last_failure.c_str());
     return 2;
   }
-  CheckResult r = measure(link, kRowBytes, cfg);
+  CheckResult r = measure(link, row, cfg);
   Judgement j = judge(r);
   double p50_1 = percentile(r.step1_ms, 0.5), p99_1 = percentile(r.step1_ms, 0.99);
   double p50_4 = percentile(r.step4_ms, 0.5), p99_4 = percentile(r.step4_ms, 0.99);
-  double prefill_chunk_s = r.goodput_MBps > 0 ? 1024.0 * kRowBytes / (r.goodput_MBps * 1e6) : NAN;
+  double prefill_chunk_s = r.goodput_MBps > 0 ? 1024.0 * row / (r.goodput_MBps * 1e6) : NAN;
   if (a.count("--json")) {
     nlohmann::json out = {
         {"verdict", verdict_name(j.verdict)},
         {"reason", j.reason},
         {"step_1row", {{"p50_ms", p50_1}, {"p99_ms", p99_1}, {"n", r.step1_ms.size()}, {"wire_bytes", r.wire1}}},
         {"step_4rows", {{"p50_ms", p50_4}, {"p99_ms", p99_4}, {"n", r.step4_ms.size()}, {"wire_bytes", r.wire4}}},
-        {"ping", {{"p50_ms", percentile(r.ping_ms, 0.5)}, {"p99_ms", percentile(r.ping_ms, 0.99)},
-                  {"n", r.ping_ms.size()}}},
+        {"ping", round_trip(r.ping_ms)},
+        {"ping_load", round_trip(r.ping_load_ms)},
         {"goodput_MBps", r.goodput_MBps},
         {"wire_MBps", r.wire_MBps},
         {"prefill_1024_rows_s", prefill_chunk_s},
         {"ms_per_token", {{"decode_p50", p50_1}, {"decode_p99", p99_1}, {"draft4_p50_one_kept", p50_4},
                           {"draft4_p50_all_kept", p50_4 / 4}}},
     };
+    if (cfg.idle_seconds > 0) out["ping_idle"] = round_trip(r.ping_idle_ms);
     std::printf("%s\n", out.dump(2).c_str());
   } else {
     std::printf("step, 1 row  (%u B out): p50 %.2f ms  p99 %.2f ms  (%zu steps)  %llu B on the wire per step\n",
-                kRowBytes + uint32_t(kHeaderBytes), p50_1, p99_1, r.step1_ms.size(), (unsigned long long)r.wire1);
+                row + uint32_t(kHeaderBytes), p50_1, p99_1, r.step1_ms.size(), (unsigned long long)r.wire1);
     std::printf("step, 4 rows (%u B out): p50 %.2f ms  p99 %.2f ms  (%zu steps)  %llu B on the wire per step\n",
-                4 * kRowBytes + uint32_t(kHeaderBytes), p50_4, p99_4, r.step4_ms.size(), (unsigned long long)r.wire4);
-    std::printf("ping round trip: p50 %.2f ms  p99 %.2f ms (%zu)\n", percentile(r.ping_ms, 0.5),
-                percentile(r.ping_ms, 0.99), r.ping_ms.size());
+                4 * row + uint32_t(kHeaderBytes), p50_4, p99_4, r.step4_ms.size(), (unsigned long long)r.wire4);
+    const std::pair<const char*, const std::vector<double>*> phases[] = {
+        {"idle", &r.ping_idle_ms}, {"in the steps", &r.ping_ms}, {"under load", &r.ping_load_ms}};
+    for (const auto& [when, ms] : phases)
+      if (!ms->empty())
+        std::printf("ping round trip %s: p50 %.2f ms  p99 %.2f ms (%zu)\n", when, percentile(*ms, 0.5), percentile(*ms, 0.99),
+                    ms->size());
     std::printf("goodput: %.1f MB/s of rows (%.1f MB/s on the wire); a 1,024-row prefill chunk: %.2f s\n",
                 r.goodput_MBps, r.wire_MBps, prefill_chunk_s);
     std::printf("per token: decode %.2f ms (p99 %.2f); drafted 4-row step %.2f ms (1 kept) to %.2f ms (4 kept)\n",

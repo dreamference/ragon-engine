@@ -1,0 +1,71 @@
+"""ragon-link-probe as setup runs it: `serve` on one side, `check` on the other, over the encrypted link.
+
+PROBE KEYGEN
+"""
+
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+PROBE, KEYGEN = sys.argv[1:3]
+del sys.argv[1:]
+
+
+class LinkProbe(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.keys = [Path(folder.name) / f"key{i}" for i in range(2)]
+        for key in self.keys:
+            subprocess.run([KEYGEN, "-q", "-t", "ed25519", "-N", "", "-C", "fixture", "-f", key], check=True, timeout=5)
+
+    def side(self, mine):
+        return ["--key", str(self.keys[mine]), "--peers", f"{self.keys[1 - mine]}.pub"]
+
+    def measured(self, serve=(), check=()):
+        stage = subprocess.Popen(
+            [PROBE, "serve", "--listen", "127.0.0.1:0", *self.side(1), *serve], stdout=subprocess.PIPE, text=True
+        )
+        try:
+            port = stage.stdout.readline().split(" on port ")[1].split()[0]
+            run = [PROBE, "check", "--to", f"127.0.0.1:{port}", *self.side(0), "--steps", "20", "--seconds", "1.2", "--json"]
+            return subprocess.run([*run, *check], capture_output=True, text=True, timeout=40)
+        finally:
+            stage.terminate()
+            stage.wait(timeout=10)
+            stage.stdout.close()
+
+    def test_a_chain_row_and_the_round_trip_of_each_phase(self):
+        row = ["--row-bytes", "20480"]
+        done = self.measured(row, [*row, "--idle", "1.2"])
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        got = json.loads(done.stdout)
+        for name, rows in (("step_1row", 1), ("step_4rows", 4)):
+            self.assertEqual(got[name]["n"], 20)
+            self.assertGreater(got[name]["wire_bytes"], rows * 20480)
+            self.assertLess(got[name]["wire_bytes"], rows * 20480 + 4096)  # frames, TLS records and the answer
+        for phase in ("ping_idle", "ping_load"):
+            self.assertGreaterEqual(got[phase]["n"], 1)
+            self.assertGreater(got[phase]["p50_ms"], 0)
+
+    def test_the_pair_row_without_options(self):
+        got = json.loads(self.measured().stdout)
+        self.assertGreater(got["step_1row"]["wire_bytes"], 32768)
+        self.assertNotIn("ping_idle", got)
+
+    def test_two_row_sizes_do_not_connect(self):
+        done = self.measured(["--row-bytes", "20480"])
+        self.assertEqual(done.returncode, 2, done.stdout)
+        self.assertIn("pair_version_mismatch", done.stdout)
+
+    def test_no_row_of_such_a_size(self):
+        for size in ("0", "20481", "4194308", "x", "-4"):
+            done = subprocess.run([PROBE, "check", "--to", "127.0.0.1:1", *self.side(0), "--row-bytes", size], capture_output=True)
+            self.assertEqual(done.returncode, 64, size)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -154,7 +154,9 @@ Stage 0 sees its own hop only: while the hop after it is down, every question fa
 `ragon-link-probe serve` on stage 1 runs an echo stage over the same code; `ragon-link-probe check` on stage 0
 measures over the encrypted link (`src/link/check.cpp`, `measure` and `judge`): 400 single-row steps (33 KB out, one
 TOKEN back), 400 four-row steps (131 KB), the round trip of `PING` while the steps run, and the goodput of 4 MiB chunks,
-two in flight, for 5 s. Bytes on the wire are TCP payload bytes (TLS records included) read from the kernel. Verdict, fixed before the first measurement (spec section 3.4):
+two in flight, for 5 s; `PING` in that time is the round trip of a full link. `--idle S` first sends nothing for so long and
+adds the idle round trip. `--row-bytes` (both sides) measures another model's row: 20480 for the Mac chain, whose 4 MiB chunk
+is then 204 whole rows. The verdict's limits stay those of the 32,768 B row. Bytes on the wire are TCP payload bytes (TLS records included) read from the kernel. Verdict, fixed before the first measurement (spec section 3.4):
 
 - **refused**: goodput below 5 MB/s, or the 33 KB step's p99 above 80 ms, or a step lost; exit code 4.
 - **good**: goodput at least 100 MB/s and the 131 KB step's p99 at most 2.5 ms (a wired gigabit link or better).

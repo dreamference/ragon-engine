@@ -1170,6 +1170,7 @@ void test_verdict() {
     cfg.steps = 30;
     cfg.seconds = 1;
     cfg.chunk_rows = 16;
+    cfg.idle_seconds = 1.2;  // two PINGs
     CheckResult r = measure(l0, m.row_bytes, cfg);
     if (stands.valid()) stands.get();
     Judgement j = judge(r);
@@ -1181,6 +1182,9 @@ void test_verdict() {
     expect(!r.lost, "check: no step lost through the throttled proxy (" + r.lost_why +
                         "; stage 1: " + l1.stats().last_failure + ")");
     expect(r.step1_ms.size() == 30 && r.step4_ms.size() == 30, "check: every step measured");
+    expect(!r.ping_idle_ms.empty() && !r.ping_load_ms.empty(), "check: a round trip on the idle and on the full link");
+    expect(late.count() > 0 || percentile(r.ping_idle_ms, 0.5) < percentile(r.ping_load_ms, 0.5),
+           "check: a PING on a full link waits behind the rows");
     expect(j.verdict == want, std::string("check at ") + std::to_string(int(rate / 1e6)) + " MB/s: " +
                                   verdict_name(j.verdict) + ", want " + verdict_name(want));
   }

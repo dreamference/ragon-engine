@@ -57,6 +57,7 @@
 /src/advisor/mac_stage_chain.cpp              @dreamference/engine
 /tests/mac_stage_chain_cli.cpp                @dreamference/engine
 /tests/tools/mac_stage_chain_cli.py           @dreamference/engine
+/tests/tools/link_probe_cli.py                @dreamference/engine
 /cmake/mac_chain.cmake                        @dreamference/engine
 /tests/mac_stage_tiny.hpp                     @dreamference/engine
 /tools/ragon_mac_stage.cpp                    @dreamference/engine
