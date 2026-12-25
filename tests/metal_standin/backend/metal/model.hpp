@@ -1,7 +1,9 @@
 // A stand-in for backend/metal/model.hpp, so that src/serve/metal_serve.mm compiles and serves on Linux without a GPU or a
 // model (cmake/metal_serve_log_test.cmake): the answer to every prompt is that of tests/server/tiny_checkpoint.py's model,
-// "OK", or its tool call, whose pieces are the tokenizer's added tokens that are not special. A slot remembers how many tokens it holds and refuses a forward or a snapshot from anywhere else, so a server
-// that resumes at a wrong place fails its request. A forward or a prefill that contains <|endoftext|> fails.
+// "OK", or its tool call, whose pieces are the tokenizer's added tokens that are not special; to a prompt with the byte 3
+// it is "OK123456". A drafter (--draft) is always right: a block is as many tokens as the server asks for. A slot remembers
+// how many tokens it holds and refuses a forward, a block or a snapshot from anywhere else, so a server that resumes at a
+// wrong place fails its request. A forward or a prefill that contains <|endoftext|> fails.
 // A slot's KV rows are its token ids, so the drive tier (--reopen DIR) writes and reads real bytes: a state restored over
 // the wrong rows is refused. Two prompts cannot be saved: with <|image_pad|> in it the snapshot keeps no logits row, and
 // with the byte 1 the KV rows cannot be read (it throws). Each forward of a slot that holds the byte 2 takes a second.
@@ -55,7 +57,8 @@ class RowMasks {
 
 class Model {
  public:
-  static constexpr int kVocab = 384, kEnd = 257, kNoLogits = 260, kFails = 261, kNoRows = 1, kSlow = 2;
+  static constexpr int kVocab = 384, kEnd = 257, kNoLogits = 260, kFails = 261, kNoRows = 1, kSlow = 2, kLong = 3,
+                       kBlock = 16;
   std::vector<int> eos_ids{kEnd};
 
   static SlotShape plan_shape(const std::string&, const std::string&, int) {
@@ -144,7 +147,6 @@ class Model {
   std::array<int32_t, 8> snap_scalars(int, int) const { return {}; }
   void snap_set_scalars(int, int, const std::array<int32_t, 8>&) {}
 
-  // The server calls none of these without a drafter or the GPU's own greedy loop.
   struct SpecSampling {
     float temperature = 1.f, top_p = 1.f, min_p = 0.f;
     int top_k = 20;
@@ -153,20 +155,42 @@ class Model {
   void set_ane_room_mb(long) {}
   int ane_channels() const { return ane_channels_; }
   std::string ane_note() const { return ""; }
-  bool has_draft() const { return false; }
-  void spec_drop() {}
+  bool has_draft() const { return has_draft_; }
+  void spec_drop() { block_.clear(); }
   void mem_log(const char*) const {}
-  void draft_load(const std::string&) { none(); }
-  int draft_block() const { return none(); }
-  void sparse_head_load(const std::string&) { none(); }
+  void draft_load(const std::string&) { has_draft_ = true; }
+  int draft_block() const { return kBlock; }
+  void sparse_head_load(const std::string&) {}
+  // The server calls none of these four: it runs with RAGON_METAL_SERVE_HOST_LOOP=1.
   void greedy_begin(uint32_t, const std::vector<int>&, int) { none(); }
   void greedy_step(int) { none(); }
   void greedy_wait(int) { none(); }
   const uint32_t* greedy_out(int) const { return none(), nullptr; }
-  int speculate(uint32_t, int, int, const std::vector<int>&, uint32_t*, const SpecSampling*, bool, const std::vector<uint32_t>*,
-                RowMasks*) { return none(); }
-  void spec_commit(int) { none(); }
-  int spec_row(int) const { return none(); }
+  // The last token and the B-1 behind it go in, the token behind each comes out; spec_commit keeps the first k rows.
+  int speculate(uint32_t last, int pos, int B, const std::vector<int>& banned, uint32_t* out, const SpecSampling*, bool defer,
+                const std::vector<uint32_t>*, RowMasks* masks) {
+    if (!has_draft_ || masks || !defer || at().tokens != pos || B < 1 || B > kBlock)
+      throw std::logic_error("stand-in: a block that the server does not ask for");
+    const bool longer = last == uint32_t(kLong) || holds(cur_, pos, kLong);
+    logits_.assign(size_t(B) * size_t(kVocab), 0.f);
+    block_.clear();
+    for (int r = 0; r < B; ++r) {
+      block_.push_back(last);
+      int id = next(int(last), longer);
+      if (std::find(banned.begin(), banned.end(), id) != banned.end()) id = answer_.front();
+      logits_[size_t(r) * size_t(kVocab) + size_t(id)] = 1.f;
+      out[r] = last = uint32_t(id);
+    }
+    return B;
+  }
+  void spec_commit(int k) {
+    if (k < 1 || size_t(k) > block_.size()) throw std::logic_error("stand-in: a commit of rows that no block has");
+    for (int i = 0; i < k; ++i) slots_[cur_].rows.at(size_t(at().tokens + i)) = block_[size_t(i)];
+    at() = {at().tokens + k, int(block_[size_t(k - 1)]), 0};
+    block_.clear();
+    pick();
+  }
+  int spec_row(int i) const { return i; }
   static std::vector<uint32_t> lookup(const std::vector<uint32_t>&, uint32_t) { return {}; }
 
  private:
@@ -185,14 +209,21 @@ class Model {
     return std::find(from, from + n, uint32_t(id)) != from + n;
   }
   State& at() { return slots_[cur_].state; }
-  void pick() {  // the token of the answer behind the last one; behind any other token its first
+  int next(int last, bool longer) const {  // the token of the answer behind the last one; behind any other token its first
+    const std::vector<int>& answer = longer ? long_answer_ : answer_;
+    const auto found = std::find(answer.begin(), answer.end() - 1, last);
+    return found == answer.end() - 1 ? answer.front() : *(found + 1);
+  }
+  void pick() {
     logits_.assign(size_t(kVocab), 0.f);
-    const auto last = std::find(answer_.begin(), answer_.end() - 1, at().last);
-    logits_[size_t(last == answer_.end() - 1 ? answer_.front() : *(last + 1))] = 1.f;
+    logits_[size_t(next(at().last, holds(cur_, at().tokens, kLong)))] = 1.f;
   }
   std::vector<int> answer_{'O', 'K'};  // and kEnd, from load() on
+  const std::vector<int> long_answer_{'O', 'K', '1', '2', '3', '4', '5', '6', kEnd};
   std::vector<Slot> slots_;
   std::vector<float> logits_;
+  std::vector<uint32_t> block_;  // the tokens of the last block's rows, until spec_commit
+  bool has_draft_ = false;
   size_t cur_ = 0, max_ctx_ = 0;
   int nsnap_ = 0, within_ = 0, within_k_ = 0, ane_channels_ = 0;
 };
