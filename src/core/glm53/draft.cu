@@ -40,6 +40,18 @@ __global__ void amax_kernel(const gpu::bf16* __restrict__ x, size_t quads, unsig
   }
 }
 
+// Only a thread that met one writes, so a sound row costs its reads alone.
+__global__ void nonfinite_kernel(const uint32_t* __restrict__ x, int n, int* __restrict__ at) {
+  pdl_begin();
+  const int stride = static_cast<int>(gridDim.x * blockDim.x);
+  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+    if ((x[i] & 0x7f800000u) == 0x7f800000u) {
+      atomicMin(at, i);
+      return;
+    }
+  }
+}
+
 }  // namespace
 
 void add_bf16(gpu::bf16* x, const gpu::bf16* y, size_t n, gpu::Stream s) {
@@ -54,6 +66,14 @@ void amax_bf16(const gpu::bf16* x, size_t n, float* out, gpu::Stream s) {
     gpu::throw_error(e, "glm53 amax_bf16: memset");
   const unsigned grid = static_cast<unsigned>(std::min<size_t>((n / 4 + 255) / 256, 1024));
   launch_kernel("glm53_amax_bf16", amax_kernel, dim3(grid), dim3(256), 0, s, x, n / 4, reinterpret_cast<unsigned*>(out));
+}
+
+void first_nonfinite(const float* x, int n, int* at, gpu::Stream s) {
+  if (n < 1) throw std::invalid_argument("glm53 first_nonfinite: no values");
+  if (gpu::memset_async(at, 0x7f, sizeof *at, s) != gpu::kSuccess)
+    throw std::runtime_error("glm53 first_nonfinite: memset");
+  launch_kernel("glm53_first_nonfinite", nonfinite_kernel, dim3(static_cast<unsigned>(std::min((n + 255) / 256, 256))),
+                dim3(256), 0, s, reinterpret_cast<const uint32_t*>(x), n, at);
 }
 
 }  // namespace ragon::kernels::glm53
