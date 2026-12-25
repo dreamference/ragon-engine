@@ -4,6 +4,7 @@
 #include <fstream>
 #include <iostream>
 #include <nlohmann/json.hpp>
+#include <tuple>
 
 #include "advisor/packed_half.hpp"
 #include "advisor/packed_plan.hpp"
@@ -72,6 +73,7 @@ void check_shared_pressure(StageMemory memory, size_t planned) {
     return true;
   });
   require(multi == 5640 * mib, "process instances were not summed");
+  const char* spilled = "packed load spilled into shared memory. Close what else uses the GPU.";
   // No hardware pin delta has been measured. Exercise both limits of the four-window plan.
   for (size_t pin_growth : {size_t(0), packed_window}) {
     PackedPressure pressure;
@@ -82,13 +84,13 @@ void check_shared_pressure(StageMemory memory, size_t planned) {
       pressure.after_pin(memory, pinned, packed_window);
     }
     pressure.sample(memory, pinned);
-    must_refuse("packed load spilled into shared memory", [&] { pressure.sample(memory, pinned + 1); });
+    must_refuse(spilled, [&] { pressure.sample(memory, pinned + 1); });
     for (long long observed : {5639, 21461, 30389})
-      must_refuse("packed load spilled into shared memory", [&] { pressure.sample(memory, reading(observed * mib)); });
+      must_refuse(spilled, [&] { pressure.sample(memory, reading(observed * mib)); });
   }
   PackedPressure pressure;
   pressure.admit(memory, planned, reading(0));
-  must_refuse("shared usage rose beyond the pinned upload window",
+  must_refuse("shared usage rose beyond the pinned upload window. Close what else uses the GPU.",
               [&] { pressure.after_pin(memory, packed_window + 1, packed_window); });
 }
 
@@ -160,6 +162,32 @@ void check_dedicated_usage(StageMemory memory, size_t planned) {
   }
   ++floor.dedicated_mb;
   must_refuse(unread, [&] { PackedPressure{}.admit(floor, size_t(1) << 30, 0); });
+}
+
+// A load that is under way stops at the first reserve it crosses, and says which one and what to do about it.
+void check_running_reserves(StageMemory memory) {
+  memory.page_file_mb = 32768;
+  const std::tuple<long StageMemory::*, long, std::string> limits[] = {
+      {&StageMemory::dedicated_mb, 12288,
+       "dedicated GPU memory: 12287 MiB is left during the load and 12288 MiB must stay free. Close what else uses the "
+       "GPU."},
+      {&StageMemory::host_mb, 10240,
+       "host memory: 10239 MiB is left during the load and 10240 MiB must stay free. Close other programs."},
+      {&StageMemory::commit_mb, 10240,
+       "system commit: 10239 MiB is left during the load and 10240 MiB must stay free. The page file is 32768 MB now. "
+       "The size that Windows manages does not grow in time for this load. In Windows, open System, Advanced system "
+       "settings, Performance, Settings, Advanced, Virtual memory, Change. Turn off the automatic size and choose "
+       "Custom size, then enter 35840 MB as both the initial and the maximum size."},
+      {&StageMemory::process_commit_mb, 10240,
+       "process commit: 10239 MiB is left during the load and 10240 MiB must stay free. Remove the memory limit of the "
+       "Windows job that starts it."}};
+  for (const auto& [field, reserve, why] : limits) {
+    auto low = memory;
+    low.*field = reserve;
+    PackedPressure{}.sample(low, 0);
+    --(low.*field);
+    must_refuse(why.c_str(), [&] { PackedPressure{}.sample(low, 0); });
+  }
 }
 
 // The four rows arrays of a 4,096-token check are 512 MiB of ordinary host memory beside the pinned windows.
@@ -417,11 +445,7 @@ int main(int argc, char** argv) try {
   --memory.dedicated_mb;
   refuses([&] { pressure.admit(memory, planned, 0); });
   refuses([&] { pressure.sample(memory, 1); });
-  for (auto field : {&StageMemory::host_mb, &StageMemory::commit_mb, &StageMemory::process_commit_mb}) {
-    auto low = memory;
-    low.*field = 10239;
-    refuses([&] { pressure.sample(low, 0); });
-  }
+  check_running_reserves(memory);
   if (argc != 4) return 2;
   if (std::string(argv[1]) == "plan") {
     std::ifstream index(argv[3]);

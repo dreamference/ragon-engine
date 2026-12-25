@@ -51,6 +51,8 @@ void test_refuse_load() {
   expect(refuse_load(10240 + 1024, gib).empty(), "a plan that leaves exactly the reserve loads");
   const std::string why = refuse_load(10240 + 1023, gib);
   expect(!why.empty() && why.find("short by 1 MiB") != std::string::npos, "one MiB short refuses: " + why);
+  expect(why.find("Stop the model server or what else holds the memory, or move the cut.") != std::string::npos,
+         "a pair whose cut can move is told so: " + why);
   // Before the fix the loader held 106.8 GiB for the same stage: refused on any box.
   expect(!refuse_load(108544, size_t(106.8 * gib)).empty(), "the old 106.8 GiB hold refuses");
   expect(!refuse_load(-1, 0).empty(), "an unreadable MemAvailable refuses");
