@@ -106,6 +106,7 @@ host load_memory_model
 host load_memory_packed
 host load_memory_uploader
 host load_memory_vision
+host link_probe
 host link_temp_dir
 host lora
 gpu lora_kernels

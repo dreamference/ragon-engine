@@ -17,11 +17,16 @@ struct CheckConfig {
   uint32_t chunk_rows = 128;    // goodput chunk: 4 MiB of 32 KiB rows, short enough for a slow link
   uint32_t chunks_in_flight = 2;
   Ms step_deadline{5000};
+  Ms idle{3000};                // quiet time before the first step: a PING goes out every 500 ms
+  int reconnects = 5;           // connections ended on purpose at the end, to time the dialer's return
+  Ms reconnect_deadline{10000};
 };
 
 struct CheckResult {
   std::vector<double> step1_ms, step4_ms;  // a one-row step (33 KB out, one TOKEN back) and a four-row drafted step
   std::vector<double> ping_ms;             // PING round trips while the steps ran
+  std::vector<double> ping_idle_ms, ping_loaded_ms;  // before the first step, and while chunks filled the link
+  std::vector<double> reconnect_ms;        // from ending a connection to the next one being up
   uint64_t wire1 = 0, wire4 = 0;           // TCP bytes per step, both directions (0 across a reconnect)
   double goodput_MBps = 0;                 // payload bytes the stage acknowledged per second
   double wire_MBps = 0;

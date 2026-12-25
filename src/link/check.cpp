@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <thread>
 
 namespace ragon::link {
 namespace {
@@ -24,6 +25,33 @@ bool await(Link& link, uint32_t session, Kind want, Ms deadline, std::string* wh
   }
   *why = "no answer within " + std::to_string(deadline.count()) + " ms";
   return false;
+}
+
+// The PING round trips since `seen` of them were recorded (stats() keeps the last 4,096, far more than a check makes).
+std::vector<double> pings_since(const Link& link, size_t* seen) {
+  auto all = link.stats().ping_rtt_ms;
+  const size_t from = std::min(*seen, all.size());
+  *seen = all.size();
+  all.erase(all.begin(), all.begin() + std::ptrdiff_t(from));
+  return all;
+}
+
+// Ends the connection and waits for the dialer's next one.
+void reconnects(Link& link, const CheckConfig& cfg, CheckResult* r) {
+  for (int i = 0; i < cfg.reconnects && !r->lost; ++i) {
+    const uint64_t before = link.stats().connections;
+    const auto t0 = Clock::now();
+    link.abort_epoch(link.epoch());
+    while (link.stats().connections == before && ms_since(t0) < double(cfg.reconnect_deadline.count())) {
+      std::this_thread::sleep_for(Ms(1));
+    }
+    if (link.stats().connections == before) {
+      r->lost = true;
+      r->lost_why = "no reconnect within " + std::to_string(cfg.reconnect_deadline.count()) + " ms";
+    } else {
+      r->reconnect_ms.push_back(ms_since(t0));
+    }
+  }
 }
 
 uint64_t wire_total(const LinkStats& s) { return s.tcp_bytes_sent + s.tcp_bytes_received; }
@@ -102,10 +130,12 @@ Judgement judge(const CheckResult& r) {
 
 CheckResult measure(Link& link, uint32_t row_bytes, const CheckConfig& cfg) {
   CheckResult r;
+  size_t seen = link.stats().ping_rtt_ms.size();
+  std::this_thread::sleep_for(cfg.idle);
+  r.ping_idle_ms = pings_since(link, &seen);
   steps(link, row_bytes, 1, cfg, &r.step1_ms, &r.wire1, &r);
   if (!r.lost) steps(link, row_bytes, 4, cfg, &r.step4_ms, &r.wire4, &r);
-  // PINGs answered while the steps ran: the idle link's round trip (in the goodput phase they queue behind rows).
-  r.ping_ms = link.stats().ping_rtt_ms;
+  r.ping_ms = pings_since(link, &seen);
   if (r.lost) return r;
   // Goodput: chunks sent back to back, at most chunks_in_flight unanswered, for `seconds`; each is ACKed by stage 1.
   uint32_t epoch = link.epoch();
@@ -141,6 +171,7 @@ CheckResult measure(Link& link, uint32_t row_bytes, const CheckConfig& cfg) {
     }
   }
   double elapsed_s = ms_since(t0) / 1000;
+  r.ping_loaded_ms = pings_since(link, &seen);
   LinkStats after = link.stats();
   r.goodput_MBps = double(acked * chunk_bytes) / elapsed_s / 1e6;
   if (after.epoch == before.epoch && after.tcp_bytes_sent >= before.tcp_bytes_sent) {
@@ -149,6 +180,7 @@ CheckResult measure(Link& link, uint32_t row_bytes, const CheckConfig& cfg) {
   h.kind = Kind::Close;
   h.rows = 0;
   link.send(epoch, h, {}, Ms(1000));
+  if (!r.lost) reconnects(link, cfg, &r);
   return r;
 }
 
