@@ -29,7 +29,7 @@ New-Item -ItemType Directory -Force $Evidence | Out-Null
 & ./scripts/build_windows_hip.ps1 -Source $PWD -Build $Build
 if ($LASTEXITCODE) { throw 'HIP build failed' }
 $env:PATH = "$Build;$env:VCPKG_ROOT\installed\x64-windows\bin;$env:HIP_PATH\bin;$env:PATH"
-foreach ($Exe in @('ragon-advisor-packed','ragon-packed-gpu-tests','ragon-packed-half-gpu-tests')) {
+foreach ($Exe in @('ragon-advisor-packed','ragon-packed-gpu-tests','ragon-packed-half-gpu-tests','ragon-packed-chain-gpu-tests')) {
     if (-not (Test-Path (Join-Path $Build "$Exe.exe"))) { throw "Missing HIP target $Exe" }
 }
 & ./scripts/advisor_packed_fixtures.ps1 -Build $Build

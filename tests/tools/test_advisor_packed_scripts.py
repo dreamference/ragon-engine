@@ -151,7 +151,7 @@ class PackedScriptsTest(unittest.TestCase):
             return self.pwsh(script, *args, python=python, ctest=ctest).returncode
 
         self.assertEqual(fixtures("exit 0"), 0)
-        self.assertEqual(self.calls.read_text().count("--no-tests=error"), 6)
+        self.assertEqual(self.calls.read_text().count("--no-tests=error"), 8)
         self.assertEqual(self.calls.read_text().count("--long"), 2)
         self.assertEqual(fixtures("exit 77"), 1, "a skipped long fixture passed")
         self.assertEqual(fixtures("exit 0", "exit 8"), 1)
