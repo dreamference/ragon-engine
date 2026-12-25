@@ -143,8 +143,7 @@ class Handler : public proxygen::RequestHandler {
 
   Context& ctx_;
   Scheduler& scheduler_;
-  uint64_t share_scope_ = 0;
-  std::string thread_key_;
+  RequestIdentity identity_;
   folly::IOBufQueue body_{folly::IOBufQueue::cacheChainLength()};
   bool too_large_ = false;
   std::shared_ptr<ImageRoom::Hold> image_hold_;
