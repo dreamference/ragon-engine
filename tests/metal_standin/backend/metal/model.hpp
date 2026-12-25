@@ -4,17 +4,19 @@
 // that resumes at a wrong place fails its request. A forward or a prefill that contains <|endoftext|> fails.
 // A slot's KV rows are its token ids, so the drive tier (--reopen DIR) writes and reads real bytes: a state restored over
 // the wrong rows is refused. Two prompts cannot be saved: with <|image_pad|> in it the snapshot keeps no logits row, and
-// with the byte 1 the KV rows cannot be read (it throws).
+// with the byte 1 the KV rows cannot be read (it throws). Each forward of a slot that holds the byte 2 takes a second.
 #pragma once
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "backend/metal/slot_plan.hpp"
@@ -42,7 +44,7 @@ class RowMasks {
 
 class Model {
  public:
-  static constexpr int kVocab = 384, kEnd = 257, kNoLogits = 260, kFails = 261, kNoRows = 1;
+  static constexpr int kVocab = 384, kEnd = 257, kNoLogits = 260, kFails = 261, kNoRows = 1, kSlow = 2;
   std::vector<int> eos_ids{kEnd};
 
   static SlotShape plan_shape(const std::string&, const std::string&, int) {
@@ -68,6 +70,7 @@ class Model {
       slots_[cur_].rows.at(size_t(pos0 + i)) = ids[i];
       if (i + 1 == within_) slots_[cur_].snaps[size_t(within_k_)] = {pos0 + i + 1, int(ids[i]), 0};
     }
+    if (holds(cur_, pos0 + T, kSlow)) std::this_thread::sleep_for(std::chrono::seconds(1));
     within_ = 0;
     at() = {pos0 + T, int(ids[T - 1]), 0};
     pick();
