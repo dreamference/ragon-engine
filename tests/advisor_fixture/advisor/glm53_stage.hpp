@@ -15,7 +15,7 @@ namespace ragon::advisor {
 class Glm53StageModel final : public StageModel {
  public:
   Glm53StageModel(const std::string& dir, int first, int last, int chunk, int context, Glm53WeightFormat, int,
-                  const std::vector<std::string>& shards, int, bool)
+                  const std::vector<std::string>& shards, int, bool, int)
       : first_(first), last_(last), chunk_(chunk), context_(context) {
     if (std::getenv("FIXTURE_FORBID_LOAD")) throw std::runtime_error("unexpected stage load");
     Checkpoint checkpoint(dir, shards);

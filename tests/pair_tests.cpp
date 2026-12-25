@@ -532,6 +532,8 @@ class Standin final : public StageModel {
     std::vector<History>& h = hist_.at(s);
     const uint64_t end = h[0].end();
     if (pos <= run_at_.at(s) || pos > end) throw std::logic_error("rewind outside the last run");
+    // As the GPU stage: one conversation's rollback states at a time, those of the last run that kept any.
+    if (drafter_ && kept_run_ != s) throw std::logic_error("rewind after another conversation's run");
     for (History& hs : h) hs.rewind(pos);
     n_ = 0;  // as the real stage: the last run's rows are gone
     rewinds_++;
@@ -612,6 +614,7 @@ class Standin final : public StageModel {
     }
     n_ = n;
     run_at_[s] = pos;
+    if (n <= draft_cap_ + 1) kept_run_ = s;
     rows_run_ += n;
     if (per_run_.count()) std::this_thread::sleep_for(per_run_);
     if (on_run_) on_run_();
@@ -627,6 +630,7 @@ class Standin final : public StageModel {
   std::atomic<int> rewinds_{0};
   std::vector<float> rows_;
   uint32_t n_ = 0;
+  uint32_t kept_run_ = 0;  // the conversation of the last run no longer than a drafted batch
   std::map<uint32_t, uint64_t> run_at_;  // where each conversation's own last run began; others may have run since
   std::map<uint32_t, std::vector<History>> hist_;
   std::atomic<int> open_{0};
@@ -2502,7 +2506,7 @@ void test_draft_single() {
             expect(a.accepted == a.drafted && a.steps <= (39 + k) / (k + 1) + 1,
                    what + ": every draft kept (" + std::to_string(a.steps) + " steps for 39 tokens)");
           } else if (kd.name[0] == 'w') {
-            expect(a.accepted == 0 && a.steps == 39 && whole.rewinds() == 38,
+            expect(a.accepted == 0 && a.steps == 39 && whole.rewinds() == 39,
                    what + ": none kept, one step a token, every step rewound");
           } else {
             expect(a.accepted > 0 && a.accepted < a.drafted, what + ": some kept (" + std::to_string(a.accepted) +
@@ -4805,33 +4809,87 @@ void test_admit_rows_state() {
       r.st0.read_rows(rows.data());
       r.send(Kind::Rows, session, step, flag::kFinal | flag::kDraft, std::move(rows), uint32_t(batch.size()));
     };
+    const int rewinds = r.s1->model.rewinds();
+    r.s1->model.fail_rewind = rewind_oom;
     if (ready) send_batch(4);
-    ready = ready && r.answer(session, Ms(2000), &m) && m.h.kind == Kind::Token && m.h.rows == 7;
+    if (rewind_oom) {
+      expect(ready && r.answer(session, Ms(2000), &m) && Code(error_code(m)) == Code::kOom && open_count(r, 0) == 0 &&
+                 r.s1->model.rewinds() == rewinds && r.l0->epoch() == e,
+             "admit rows state: rewind allocation failure returns ERROR oom and releases the session");
+      r.st0.close(session);
+      continue;
+    }
+    ready = ready && r.answer(session, Ms(2000), &m) && m.h.kind == Kind::Token && m.h.rows == 7 &&
+            r.s1->model.rewinds() == rewinds + 1;
     if (!ready) {
-      expect(false, "admit rows state: a drafted batch at 4 is answered by its 4 picks and 3 drafts");
+      expect(false, "admit rows state: a drafted batch at 4 is answered by its 4 picks and 3 drafts, its rejected rows dropped");
       return;
     }
     const uint64_t run = r.s1->model.rows_run();
-    const int rewinds = r.s1->model.rewinds();
     r.st0.rewind(session, 5);
-    r.s1->model.fail_rewind = rewind_oom;
     send_batch(at);
     const bool got = r.answer(session, Ms(2000), &m);
-    if (rewind_oom) {
-      expect(got && Code(error_code(m)) == Code::kOom && open_count(r, 0) == 0 &&
-                 r.s1->model.rows_run() == run && r.s1->model.rewinds() == rewinds && r.l0->epoch() == e,
-             "admit rows state: rewind allocation failure returns ERROR oom, releases the session and runs no rows");
-    } else {
-      const bool ok = at == 5 ? m.h.kind == Kind::Token && r.s1->model.rewinds() == rewinds + 1
-                              : Code(error_code(m)) == Code::kProtocol && r.s1->model.rewinds() == rewinds &&
-                                    r.s1->model.rows_run() == run;
-      expect(got && ok && r.l0->epoch() == e,
-             "admit rows state: after a batch that kept no draft, the next at " + std::to_string(at) +
-                 (at == 5 ? " runs" : ": ERROR protocol, no rewind and no run"));
-    }
+    const bool ok = at == 5 ? m.h.kind == Kind::Token && r.s1->model.rewinds() == rewinds + 2
+                            : Code(error_code(m)) == Code::kProtocol && r.s1->model.rewinds() == rewinds + 1 &&
+                                  r.s1->model.rows_run() == run;
+    expect(got && ok && r.l0->epoch() == e,
+           "admit rows state: after a batch that kept no draft, the next at " + std::to_string(at) +
+               (at == 5 ? " runs" : ": ERROR protocol, no rewind and no run"));
     r.send(Kind::Close, session, 0, 0);
     r.st0.close(session);
     open_count(r, 0);
+  }
+  g_context = 1 << 20;
+}
+
+// Two conversations draft on stage 1, a batch of each in turn, every draft wrong. Rule: stage 1 drops a batch's rejected
+// rows before it answers it, so one set of rollback states serves every conversation (205 MiB a set on a DGX Spark
+// pair's second box).
+void test_draft_in_turn() {
+  g_context = 4096;
+  const auto p = prompt_of(4, 82);
+  RawStage0 r(0, never(p));
+  const uint32_t e = r.l0->epoch();
+  const uint32_t ids[] = {801, 802};
+  std::map<uint32_t, std::vector<uint32_t>> batch;
+  Message m;
+  const auto take = [&](uint32_t id, uint32_t rows) {
+    std::vector<Pick> picks;
+    if (!r.answer(id, Ms(2000), &m) || m.h.kind != Kind::Token || m.h.rows != rows ||
+        !decode_picks(m.payload, m.h.rows, &picks)) {
+      return false;
+    }
+    // No draft is kept: the next batch is the first pick and the three new drafts.
+    batch[id].assign(1, picks[0].token);
+    for (size_t i = picks.size() - 3; i < picks.size(); ++i) batch[id].push_back(picks[i].token);
+    return true;
+  };
+  bool ok = true;
+  for (const uint32_t id : ids) {
+    r.send(Kind::Open, id, 0, 0, open_payload(p, 3, 4096));
+    r.st0.open(id);
+    r.rows(id, p, 0, 4, true);
+    ok = ok && take(id, 4);
+  }
+  expect(ok, "draft in turn: two drafted prompts are answered");
+  for (uint32_t step = 4; ok && step < 8; ++step) {
+    for (const uint32_t id : ids) {
+      const int rewinds = r.s1->model.rewinds();
+      r.st0.run_tokens(id, batch[id].data(), 4);
+      std::vector<uint8_t> rows(4 * kModel.row_bytes);
+      r.st0.read_rows(rows.data());
+      r.st0.rewind(id, step + 1);
+      r.send(Kind::Rows, id, step, flag::kFinal | flag::kDraft, std::move(rows), 4);
+      ok = ok && take(id, 7);
+      expect(ok && r.s1->model.rewinds() == rewinds + 1 && r.l0->epoch() == e,
+             "draft in turn: conversation " + std::to_string(id) + "'s batch at " + std::to_string(step) +
+                 " is answered with its rejected rows already dropped" + (ok ? "" : " (" + error_text(m) + ")"));
+      if (!ok) break;
+    }
+  }
+  for (const uint32_t id : ids) {
+    r.send(Kind::Close, id, 0, 0);
+    r.st0.close(id);
   }
   g_context = 1 << 20;
 }
@@ -6506,7 +6564,6 @@ void session_fuzz(bool store, int messages) {
     const auto runs = r.s1->model.rows_run();
     const int rewinds = r.s1->model.rewinds();
     uint64_t ran = 0;
-    int rewound = 0;
     uint32_t resumed = 0;  // where an admitted RESUME OPEN is answered
     Header h;
     std::vector<uint8_t> payload;
@@ -6621,7 +6678,6 @@ void session_fuzz(bool store, int messages) {
       else {
         want = final ? "token" : "ack";
         ran = h.rows;
-        rewound = c.end > c.pos;
         if (grid && end % kReuseStride == 0 && end <= c.n) stored.insert(uint32_t(end));
       }
     } else {
@@ -6679,7 +6735,7 @@ void session_fuzz(bool store, int messages) {
     if (!r.inbox[id].empty()) is = "one answer too many";
     if (is != want) bad = said + is + (got && m.h.kind == Kind::Error ? " (" + error_text(m) + ")" : "");
     else if (after - runs != ran + (answers ? 0 : 2)) bad = said + std::to_string(after - runs) + " rows run";  // 2: the sibling's
-    else if (r.s1->model.rewinds() - rewinds != rewound) bad = said + "another rewind count";
+    else if (want != "token" && r.s1->model.rewinds() != rewinds) bad = said + "a rewind";
     else if (r.l0->epoch() != e) bad = said + "another connection";
     if (bad.empty() && want == "token") {
       Conv& c = live[id];
@@ -6691,6 +6747,8 @@ void session_fuzz(bool store, int messages) {
         break;
       }
       while (kept < fed && picks[kept].token == c.offered[kept]) ++kept;
+      // Rejected rows are dropped before the answer goes out.
+      if (r.s1->model.rewinds() - rewinds != int(kept < fed)) bad = said + "another rewind count";
       c.end = h.step + h.rows;
       c.token = picks[kept].token;
       c.pos = c.decode ? c.pos + kept + 1 : c.end;
@@ -6777,7 +6835,7 @@ int main(int argc, char** argv) {
                {"reuse-state-only-copy-fail", test_reuse_state_only_copy_fail},
                {"kept", test_kept}, {"draft-single", test_draft_single}, {"draft-pair", test_draft_pair},
                {"draft-context", test_draft_context}, {"draft-states", test_draft_states},
-               {"draft-reuse", test_draft_reuse}, {"draft-reuse-undrafted", test_draft_reuse_undrafted},
+               {"draft-in-turn", test_draft_in_turn}, {"draft-reuse", test_draft_reuse}, {"draft-reuse-undrafted", test_draft_reuse_undrafted},
                {"draft-reuse-restore-fail", test_draft_reuse_restore_fail},
                {"draft-reuse-device-oom", test_draft_reuse_device_oom}, {"draft-reuse-offer", test_draft_reuse_offer},
                {"draft-reuse-interleaved", test_draft_reuse_interleaved}, {"places", test_places},

@@ -196,8 +196,11 @@ much is missing. While it loads and serves it exits with the same code once MemA
   (10,240 less 8,192) of the lists count at a start: it is the largest credit that keeps the projected MemAvailable at 8,192
   when the start fits exactly and the lists stay as they are. After such a start one more MiB in the lists can end the stage
   with code 75. With a smaller credit, or a plan that is not used in full, the lists can grow by that much more first.
-- `plan` is the weights, the load's staging, the scratch, the conversations, the reuse store, 1,008 MiB for what the
-  lists per CPU grow by while the stage loads and works (`kListsGrowMb`; Linux only) and the GPU runtime's own memory.
+- `plan` is the weights, the load's staging, the scratch, the conversations, the reuse store, 1,008 MiB on box 0 and
+  1,214 MiB on box 1 for what the lists per CPU grow by while the stage loads and works (`lists_grow_mb`; Linux only)
+  and the GPU runtime's own memory. The stage takes the memory of every conversation it plans for as it loads, and an
+  `OPEN` takes none: 1.4 GB of openings on a full box made the kernel raise its low watermark by 3,324 and 4,526 MiB in
+  two of nine starts, and `MemAvailable` leaves the raise out.
   Each side is counted in whole MiB, the plan and `cold` rounded up, `available` and `parked` down.
 
 MiB available that the program asks for, at the cut 24, chunks of 512 and 65,536 tokens (`glm53_pair_starts` checks the
@@ -208,14 +211,14 @@ first column), less `parked`. "Full" is a file cache of at least twice the low w
 | bf16 | 0 | no drafts | 104,025 | 107,540 |
 | bf16 | 0 | 3 drafts | 104,259 | 107,774 |
 | bf16 | 0 | 3 drafts, 1,040 MiB of store | 105,309 | 108,824 |
-| bf16 | 1 | no drafts | 104,165 | 107,680 |
-| bf16 | 1 | 3 drafts | 110,797 | 114,312 |
+| bf16 | 1 | no drafts | 104,373 | 107,888 |
+| bf16 | 1 | 3 drafts | 110,383 | 113,898 |
 | bf16 | 1 | 3 drafts, 704 MiB of store | 110,131 | 113,646 |
 | w8 | 0 | no drafts | 100,919 | 104,434 |
 | w8 | 0 | 3 drafts | 101,153 | 104,668 |
 | w8 | 0 | 3 drafts, 1,040 MiB of store | 102,203 | 105,718 |
-| w8 | 1 | no drafts | 101,446 | 104,961 |
-| w8 | 1 | 3 drafts | 107,933 | 111,448 |
+| w8 | 1 | no drafts | 101,654 | 105,169 |
+| w8 | 1 | 3 drafts | 107,519 | 111,034 |
 | w8 | 1 | 3 drafts, 704 MiB of store | 107,267 | 110,782 |
 
 **A raised low watermark.** When memory is fragmented the kernel adds a "boost" to a zone's low watermark (`boost` in

@@ -109,6 +109,9 @@ std::vector<Pick> head_answer(StageModel& stage, uint32_t session, DraftState& s
   drafts->resize(final ? uint32_t(std::min<uint64_t>(st.k, room)) : 0);
   stage.draft(session, read, next.data(), uint32_t(drafts->size()), drafts->data());
   st.drafts = *drafts;
+  // The rows past the committed position were rejected drafts. Dropped now, because the stage keeps what this needs for
+  // one conversation at a time, and another one's batch may come before this one's next.
+  if (read < rows) stage.rewind(session, committed);
   return picks;
 }
 
@@ -419,8 +422,8 @@ void Driver::converse(const std::vector<uint32_t>& prompt, const GenerateConfig&
           return finish(Answer::End::kMaxNew);
         }
       }
-      // The rows past the committed position were rejected drafts: this stage drops them; the next stage drops its
-      // own when the batch below starts there.
+      // The rows past the committed position were rejected drafts: this stage drops them; the stage with the head
+      // dropped its own before it answered (head_answer).
       if (stage_.position(session) > pos) stage_.rewind(session, pos);
       batch.assign(1, next);
       batch.insert(batch.end(), drafts.begin(), drafts.end());
@@ -681,18 +684,6 @@ void StageServer::handle(Event& e) {
     return;
   }
   DraftState& ds = live.draft;
-  // The rows past the committed position were rejected drafts of the last batch: dropped now that the next is admitted.
-  if (ds.k > 0 && in.step < stage_.position(id)) {
-    try {
-      stage_.rewind(id, in.step);
-    } catch (const std::bad_alloc& x) {
-      fail(id, e.epoch, Code::kOom, x.what());
-      return;
-    } catch (const std::exception& x) {
-      fail(id, e.epoch, Code::kProtocol, std::string("rewind: ") + x.what());
-      return;
-    }
-  }
   Header out;
   out.session = id;
   out.step = in.step;

@@ -37,10 +37,10 @@ inline constexpr int kBoostWaitS = 30;
 // and the lists stay as they are. It leaves nothing over: one more MiB in the lists can then stop the stage (kLowMemoryExit).
 inline constexpr long kParkedMostMb = kStartReserveMb - kFloorMb;
 // What a stage plans for the free pages that the kernel takes into its lists per CPU while the stage loads and works, in
-// MiB: MemAvailable falls by them as if the stage held them. Measured on the second box of a DGX Spark pair with full
-// stores, four starts: 413 to 938 MiB at the lowest MemAvailable, 1,243 at most. Only Linux keeps such lists
-// (StageMemory::lists_mb).
-inline constexpr long kListsGrowMb = 1008;
+// MiB: MemAvailable falls by them as if the stage held them. Only Linux keeps such lists (StageMemory::cpu_lists).
+// Measured on a DGX Spark pair with full stores, seven starts, from the start to the lowest MemAvailable: at most 502 on
+// the first box, 243 to 1,312 on the second. The largest takes 98 MiB of the 2,048 between kStartReserveMb and kFloorMb.
+inline constexpr long lists_grow_mb(int stage) { return stage == 0 ? 1008 : 1214; }
 inline constexpr const char* kMeminfo = "/proc/meminfo";
 inline constexpr const char* kZoneinfo = "/proc/zoneinfo";
 
@@ -104,7 +104,7 @@ struct StageMemory {
   long cold_mb = 0;  // the part of host_mb that filling the file cache takes (start_memory), read at a start
   long boost_mb = 0;  // the kernel's raise of the low watermarks, which lowers host_mb or adds to cold_mb (start_memory)
   long parked_mb = 0;  // free pages in the kernel's lists per CPU, not in host_mb (start_memory)
-  long lists_mb = 0;  // what a stage plans for the growth of those lists: kListsGrowMb on Linux, none elsewhere
+  bool cpu_lists = false;  // the kernel keeps such lists (Linux): a stage plans for their growth (lists_grow_mb)
 
   // Why a dedicated box cannot hold any stage: a reading is missing or contradicts another, or the segment is below
   // 98,048 MiB. Empty otherwise.
@@ -262,7 +262,7 @@ inline StageMemoryPolicy linux_stage_memory(std::string path = kMeminfo, std::st
             m.cold_mb = s.cold_mb;
             m.boost_mb = s.boost_mb;
             m.parked_mb = s.parked_mb;
-            m.lists_mb = kListsGrowMb;
+            m.cpu_lists = true;
             return m;
           }};
 }
