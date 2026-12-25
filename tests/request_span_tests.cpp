@@ -16,6 +16,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
@@ -34,9 +35,12 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
+
+#include "temp_dir.hpp"
 #endif
 
 using nlohmann::json;
@@ -236,7 +240,7 @@ void test_off_costs_nothing() {
     proxygen::ResponseHandler* downstream;
     folly::EventBase* evb;
     std::shared_ptr<std::atomic<bool>> cancelled;
-    bool keepalive;
+    ragon::serve::Marks<std::chrono::steady_clock> marks;
     int seq;
   };
   check(sizeof(Exchange) == sizeof(Bare), "an exchange is " + std::to_string(sizeof(Exchange)) + " bytes");
@@ -253,15 +257,13 @@ void test_off_costs_nothing() {
     evb.clear();
     return n;
   };
-  const long bare = allocations([&] {
-    std::function<void(proxygen::ResponseHandler*)> fn = [](proxygen::ResponseHandler* d) {
-      proxygen::ResponseBuilder(d).sendWithEOM();
-    };
-    evb.runInEventBaseThread([ex, fn = std::move(fn)] {
-      if (ex->downstream) fn(ex->downstream);
-    });
-  });
   for (const char* last : {static_cast<const char*>(nullptr), "data: [DONE]\n\n"}) {
+    // The one closure an end needs: the exchange and the last piece (its size decides whether std::function allocates).
+    const long bare = allocations([&] {
+      evb.runInEventBaseThread([ex, last] {
+        if (ex->downstream) proxygen::ResponseBuilder(ex->downstream).body(last).sendWithEOM();
+      });
+    });
     const long n = allocations([&] {
       ragon::serve::open_span(*ex, off, [] { return true; });
       if (RequestSpan* span = ragon::serve::span_of(*ex)) span->output_tokens(1);
@@ -438,7 +440,7 @@ class ResponsesRoute {
   };
   int resolve_adapter(Request&) { return 0; }
   void choose_drafter(Job&) {}
-  void attach_images(Job&) {}
+  bool attach_images(Job&) { return true; }
   std::string model_of(const Job&) { return "fake"; }
 
   Model model_;
@@ -453,9 +455,9 @@ class ResponsesRoute {
   std::shared_ptr<Exchange> ex_;
   proxygen::ResponseHandler* downstream_;
   folly::IOBufQueue body_{folly::IOBufQueue::cacheChainLength()};
+  std::string waiting_body_;
   bool too_large_ = false;
-  uint64_t share_scope_ = 0;
-  std::string thread_key_;
+  RequestIdentity identity_;
 };
 }  // namespace ragon::serve
 
@@ -673,37 +675,79 @@ double seconds(std::chrono::steady_clock::time_point t0) {
   return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
-// A stop while clients are connected: one whose answer is running, one that waits in the queue, one that does not read
-// and blocks its write, and one between two requests. The first three are closed once each before the server returns.
+// Ends the program with `what` when this still lives after a minute: names a wait that does not end, and is no limit for
+// a machine that is slow.
+class Ends {
+ public:
+  explicit Ends(std::string what) : thread_([this, what = std::move(what)] {
+    std::unique_lock<std::mutex> l(mu_);
+    if (cv_.wait_for(l, std::chrono::seconds(60), [this] { return over_; })) return;
+    std::printf("FAIL %s: it has not ended\n", what.c_str());
+    std::fflush(stdout);
+    std::_Exit(1);
+  }) {}
+  ~Ends() {
+    {
+      std::lock_guard<std::mutex> l(mu_);
+      over_ = true;
+    }
+    cv_.notify_one();
+    thread_.join();
+  }
+
+ private:
+  std::mutex mu_;
+  std::condition_variable cv_;
+  bool over_ = false;
+  std::thread thread_;
+};
+
+// A stop while clients are connected: one whose answer is running, one that waits in the queue, and one that does not
+// read and blocks its write. Each is closed once before the server returns. No client reads or goes until then, and the
+// server gives a client 30 minutes, so a stop that waited for them would not end. One that gives them time first is seen
+// by the turns that go by while no record is being written: those of a thread that a busy machine holds up as well.
 void test_stop(const std::string& path) {
   Writer writer(path);
   SpanSender sender(path);
   std::atomic<int> closed{0};
   std::mutex one;
+  std::atomic<int> turns{0}, all_closed{0}, all_written{0};
   Setup setup;
   setup.spans = [&](std::string_view r) {
-    ++closed;
-    std::lock_guard<std::mutex> l(one);  // 20 ms apart, so that none finds the sender's lock taken
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    if (++closed == 3) all_closed = turns.load();
+    std::lock_guard<std::mutex> l(one);  // apart, so that none finds the sender's lock taken; slow, as on a busy machine
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
     sender.send(r);
+    all_written = turns.load();
   };
   std::vector<int> clients;
-  double took = 0;
-  int at_return = 0;
+  int at_return = 0, waited = 0;
   {
     FakeServer server(setup);
     for (const char* route : {"/hold", "/queued", "/flood"}) clients.push_back(asked(server.port(), route, "hello"));
     for (int i = 0; i < 500 && setup.open < 3; ++i) std::this_thread::sleep_for(kTick);
-    std::this_thread::sleep_for(std::chrono::milliseconds(300));  // the flood fills the sockets
+    // The flood has made its 64 MiB and is writing them: that work is no part of the stop.
+    for (int i = 0, n = 0; i < 6000 && n < 65536; ++i, ::ioctl(clients[2], FIONREAD, &n))
+      std::this_thread::sleep_for(kTick);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));  // it fills the sockets
     check(setup.open == 3 && closed == 0, "three requests are open before the stop");
-    const auto t0 = std::chrono::steady_clock::now();
-    server.stop();
-    took = seconds(t0);
-    at_return = closed;
+    {
+      const Ends ends("a stop with the clients connected");
+      std::atomic<bool> stopped{false};
+      std::thread clock([&] {
+        for (; !stopped; ++turns) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      });
+      const int from = turns;
+      server.stop();
+      waited = all_closed - from + turns - all_written;
+      at_return = closed;
+      stopped = true;
+      clock.join();
+    }
     sender.finish();
   }
   check(at_return == 3, "a stop with the clients connected closes " + std::to_string(at_return) + " of 3 spans before it returns");
-  check(took < 0.8, "the stop took " + std::to_string(took) + " s");
+  check(waited < 20, "a stop waits " + std::to_string(waited) + " turns of 50 ms, under 20, beside the records");
   auto got = writer.frames(3, 1000);
   long cancelled = 0;
   for (const json& f : got) cancelled += in_schema(f) && f["outcome"] == "cancelled";
@@ -965,9 +1009,12 @@ int main(int argc, char** argv) {
   test_off_costs_nothing();
   test_failed_allocations();
 #ifndef _WIN32
-  char dir[] = "/tmp/ragon-span-XXXXXX";
-  if (!::mkdtemp(dir)) return 2;
-  const std::string path = std::string(dir) + "/engine.sock";
+  const std::string dir = make_temp_dir("ragon-span");
+  const std::string path = dir + "/engine.sock";
+  if (path.size() >= sizeof(sockaddr_un{}.sun_path)) {  // 108 bytes on Linux, 104 on macOS
+    ::rmdir(dir.c_str());
+    no_temp_dir("use the test socket", path, ENAMETOOLONG);
+  }
   test_requests(path, vectors);
   test_answers_without_memory();
   test_off_takes_no_lock();
@@ -975,7 +1022,7 @@ int main(int argc, char** argv) {
   test_stop(path);
   test_stop_waits_for_handlers(path);
   test_sender(path);
-  ::rmdir(dir);
+  ::rmdir(dir.c_str());
 #endif
   std::printf("%s (%d failures)\n", failures ? "FAILED" : "ALL OK", failures);
   return failures ? 1 : 0;

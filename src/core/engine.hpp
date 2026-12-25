@@ -40,6 +40,7 @@
 #include "core/lora_kernels.cuh"
 #include "core/model.hpp"
 #include "core/prefix_kv.hpp"
+#include "core/prefill_stop.hpp"
 #include "core/session_slots.hpp"
 #include "core/sampling.hpp"
 #include "core/tree.hpp"
@@ -271,8 +272,9 @@ struct SpecStats {
 };
 
 // The GPU's own memory beside the host's, in bytes (gpu::own_memory): a carve-out's dedicated segment and what is free
-// in it now. Total 0 when the GPU has none (GB10, whose allocations are host memory) or it cannot be read; false when
-// the runtime call fails. ragon-serve's start plan judges by it (serve/admission.hpp, memory_budget).
+// in it now. Total 0 when the GPU has none (GB10, whose allocations are host memory). False when a reading failed: the
+// total is then the size if that was read, else 0. ragon-serve's start plan judges by it (serve/admission.hpp,
+// memory_budget).
 bool device_own_memory(size_t* free_b, size_t* total_b);
 
 // P4b: the KV page pool has no free page for a pass (Engine's KV page pool, below). Thrown before anything of the
@@ -498,6 +500,13 @@ class Engine {
   void reset();
   // The active session only: its history, kept states and drafter context forgotten; the store stays.
   void reset_session();
+  // A prefill of `prompt` on `session` ended before the prompt's end (its client left, a chunk failed, the prompt was
+  // refused after the session was bound): the session keeps the part of the prompt that is computed and says so, its
+  // pages past it go back to the pool and it protects nothing (core/prefill_stop.hpp). Not while the session's side
+  // chunk is in flight (side_abandon first). prefill() calls it when it throws; a caller that binds sessions and
+  // drives chunks itself calls it for every request it bound whose prompt it does not read to its end, also one that
+  // goes back to its queue for KV pages. Calling it twice changes nothing more.
+  void stop_prefill(int session, const std::vector<int>& prompt);
 
   // ---- The session pool (M4 §1). The binding policy lives here so ragon-serve and ragon-run share it. ----
   int sessions() const { return static_cast<int>(sessions_.size()); }
@@ -641,6 +650,7 @@ class Engine {
   uint64_t draft_hash();
 
  private:
+  explicit Engine(const EngineOptions& opts);
   struct Session;
   enum class Pass { Prefill, Decode, Verify };
   // Appends M tokens at position pos_ (a verify writes their KV but leaves pos_ and the recurrent state
@@ -760,7 +770,7 @@ class Engine {
   // positions (the ones other sessions share); when every entry is the prompt's own, nothing is saved.
   // from: a slot, not the state; soft: a message end or branch point (BACKLOG 35), kept before chunk multiples
   void save_checkpoint(int pos, uint64_t epoch, const StateSlot* from = nullptr, bool soft = false);
-  void truncate_history(int n);  // forget the tokens from position n on, and every state past them
+  void truncate_history(Session& s, int n);  // forget s's tokens from position n on, and every state past them
 
   // Speculation (speculate.cpp).
   // Advance the active session's recurrent state over a verify's rows row0 .. row0 + n - 1 (its anchor and
@@ -1044,10 +1054,11 @@ class Engine {
   void load_drafters();
   bool draft_nvfp4() const;                     // opts_.draft_nvfp4 or RAGON_DRAFT_NVFP4
   std::future<DraftRoundings> draft_rounded_;  // the general drafter's roundings, made beside the target's upload
-  std::vector<void*> load_blocks_;   // the device block(s) of the target, the general drafter and the KV pool
+  gpu::DeviceBlocks load_blocks_;    // the device block(s) of the target, the general drafter and the KV pool
   std::unique_ptr<Uploader> load_;   // their uploader, during the constructor only
+  bool loaded_ = false;  // the constructor has ended: ~Engine reports nothing of a load that threw
   gpu::Stream stream_ = nullptr;
-  std::vector<void*> buffers_;
+  gpu::DeviceBlocks buffers_;
   template <typename T>
   T* alloc(size_t count);
 
@@ -1218,6 +1229,7 @@ class Engine {
     // only below this point (core/session_slots.hpp's lendable_prefix).
     int prefilled = 0;
     int turn_start = 0;        // where that prompt's last turn starts: after its last boundary_token (or its end)
+    bool stopped = false;      // its last prefill ended before its prompt's end (stop_prefill): it protects nothing
     // The state after history[0, snap_pos) (the end of the last prompt), valid while those tokens stay.
     StateSlot snap;
     int snap_pos = -1;

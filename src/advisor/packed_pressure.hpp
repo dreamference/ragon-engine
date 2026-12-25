@@ -6,6 +6,10 @@
 #include "advisor/memory_guard.hpp"
 
 namespace ragon::advisor {
+// The driver rounds up about 65 separate buffers: 1.3 MB in all if it rounds to 64 KiB, 69 MB if it rounds to 2 MiB.
+inline constexpr long kDriverMarginMb = 64;
+inline constexpr long kPinnedWindowsMb = 256;  // four upload windows of 64 MiB
+
 struct PackedPressure {
   long peak_dedicated_mb = 0, min_host_mb = LONG_MAX, min_commit_mb = LONG_MAX, min_process_mb = LONG_MAX;
   size_t baseline_shared = 0;
@@ -17,9 +21,7 @@ struct PackedPressure {
     sample(m, shared);
   }
   void sample(StageMemory m, size_t shared) {
-    if (!m.dedicated || m.dedicated_mb < 0 || m.dedicated_total_mb < kCarveOutMb ||
-        m.dedicated_mb > m.dedicated_total_mb || m.process_commit_mb < 0)
-      throw std::runtime_error("missing or invalid dedicated adapter or process commit reading");
+    if (const auto why = m.box_refusal(); !why.empty()) throw std::runtime_error(why);
     peak_dedicated_mb = std::max(peak_dedicated_mb, m.dedicated_total_mb - m.dedicated_mb);
     min_host_mb = std::min(min_host_mb, m.host_mb);
     min_commit_mb = std::min(min_commit_mb, m.commit_mb);
@@ -31,18 +33,11 @@ struct PackedPressure {
   }
   // `host` is what the caller will hold in ordinary host memory beside the plan. It is no part of the adapter's share.
   void admit(StageMemory m, size_t planned, size_t shared, size_t host = 0) {
+    // The refusal comes before the first sample: it says what the person can change, also below a whole reserve.
+    if (const auto why = m.refusal({planned, kDriverMarginMb, kPinnedWindowsMb, host}); !why.empty())
+      throw std::runtime_error(why);
     baseline_shared = shared;
     sample(m, shared);
-    auto why = m.refusal(planned);
-    if (!why.empty()) throw std::runtime_error(why);
-    const int64_t free = std::min(m.dedicated_mb, m.dedicated_total_mb - kAdapterUseMb);
-    if ((free - kDedicatedReserveMb) * int64_t(1 << 20) - static_cast<int64_t>(planned) < (64LL << 20))
-      throw std::runtime_error("packed load leaves less than the 64 MiB driver margin");
-    const int64_t rows_mb = static_cast<int64_t>((host + (1 << 20) - 1) >> 20);
-    if (m.host_mb - kStartReserveMb < 256 + rows_mb)
-      throw std::runtime_error("insufficient host memory for four pinned upload windows and the check's rows");
-    if (!refuse_load(std::min(m.commit_mb, m.process_commit_mb), planned + host).empty())
-      throw std::runtime_error("insufficient commit for the plan and the check's rows");
   }
 };
 }  // namespace ragon::advisor

@@ -51,6 +51,7 @@ bool has(const std::string& text, const char* part) { return text.find(part) != 
 // A device of host memory. `refuse` is the number of the wrap it turns down (-1: none).
 struct FakeBuffers : StageBuffers {
   int wraps = 0, refuse = -1;
+  bool full = false;  // no memory for a buffer of its own
   uint64_t wrapped = 0, added = 0;
   std::vector<std::vector<uint8_t>> own;
   bool wrap(const void*, size_t bytes) override {
@@ -59,6 +60,7 @@ struct FakeBuffers : StageBuffers {
     return true;
   }
   void* add(size_t bytes) override {
+    if (full) return nullptr;
     added += bytes;
     own.emplace_back(bytes, uint8_t(0xEE));
     return own.back().data();
@@ -158,6 +160,28 @@ void load_reads_back() {
     const auto &a = kept.stage->weights().plan(), &b = copied.stage->weights().plan();
     EXPECT(a.resident() == b.resident() && (b.copied > a.copied) == (a.mapped > 0));
     EXPECT(copied.fake->wrapped == b.mapped && copied.fake->added == b.copied);
+  }
+}
+
+// A buffer of its own that finds no memory is std::bad_alloc, with the size asked for, at a copied tensor and at a
+// refused wrap alike.
+void no_memory_is_bad_alloc() {
+  for (const size_t mod : {2u, 8u}) {
+    Dir d;
+    write(d.path, model(), mod);
+    std::string what;
+    try {
+      MacStage s(d.path, 0, on(), mini(), [] {
+        auto b = std::make_unique<FakeBuffers>();
+        b->full = true, b->refuse = 0;
+        return b;
+      });
+    } catch (const std::bad_alloc& e) {
+      what = e.what();
+    } catch (const std::exception& e) {
+      what = std::string("not std::bad_alloc: ") + e.what();
+    }
+    EXPECT(what.starts_with("no memory for a buffer of ") && has(what, " bytes of the stage's weights"));
   }
 }
 
@@ -464,6 +488,7 @@ int main(int argc, char** argv) {
   plan_caps_buffers();
   plan_charges_a_copy_once();
   load_reads_back();
+  no_memory_is_bad_alloc();
   refusal_maps_nothing();
   scales();
   table();

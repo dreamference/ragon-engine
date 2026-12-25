@@ -48,6 +48,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "backend/error.hpp"
 #include "core/load_profile.hpp"
 #include "backend/trace.hpp"
 
@@ -71,7 +72,7 @@ struct NvtxRange {
 };
 
 void check(gpu::Error e, const char* what) {
-  if (e != gpu::kSuccess) throw std::runtime_error(std::string(what) + ": " + gpu::error_string(e));
+  if (e != gpu::kSuccess) gpu::throw_error(e, what);
 }
 
 double seconds_since(std::chrono::steady_clock::time_point t) {
@@ -97,7 +98,7 @@ struct StepSplit {
     on = e && std::atoi(e) != 0;
     events = on && std::atoi(e) >= 2;
     for (gpu::Event& x : ev)
-      if (events && gpu::event_create(&x) != gpu::kSuccess) events = false;
+      if (events && gpu::event_create(&x) != gpu::kSuccess) events = false, (void)gpu::last_error();
   }
   ~StepSplit() {
     if (!on) return;
@@ -602,7 +603,8 @@ void Engine::set_step_graphs(bool on) {
 }
 
 void Engine::clear_graphs() {
-  if (commit_stream_) gpu::stream_sync(commit_stream_);  // a replay may still run there
+  // A replay may still run there. A failed wait is not reported here, and the next check must not see it.
+  if (commit_stream_ && gpu::stream_sync(commit_stream_) != gpu::kSuccess) (void)gpu::last_error();
   for (Session& s : sessions_) clear_session_graphs(s);
   for (auto& [order, bg] : batch_graphs_) {
     if (bg.draft) gpu::graph_exec_destroy(bg.draft);
@@ -613,7 +615,8 @@ void Engine::clear_graphs() {
 }
 
 void Engine::clear_session_graphs(Session& s) {
-  if (commit_stream_) gpu::stream_sync(commit_stream_);  // a replay may still run there
+  // A replay may still run there. A failed wait is not reported here, and the next check must not see it.
+  if (commit_stream_ && gpu::stream_sync(commit_stream_) != gpu::kSuccess) (void)gpu::last_error();
   if (s.draft_graph) gpu::graph_exec_destroy(s.draft_graph);
   s.draft_graph = nullptr;
   if (s.draft_graph_sparse) gpu::graph_exec_destroy(s.draft_graph_sparse);

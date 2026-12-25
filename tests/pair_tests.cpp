@@ -5,8 +5,10 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <cmath>
 #include <cstring>
 #include <functional>
@@ -33,6 +35,7 @@
 #else
 #include <dlfcn.h>
 #include <execinfo.h>
+#include <netinet/tcp.h>
 #include <unistd.h>
 #endif
 
@@ -79,9 +82,11 @@ static void note_fault() { g_any_at[g_any_fired.fetch_add(1) % 4096] = std::this
 // thread's role (which end's I/O thread, stage 1's server, another). While g_sites_on is set, an allocation of an
 // unspared thread (or of g_sites_thread alone) whose place never failed fails there and then: whatever the timing, no
 // place is met and left out. As a trial's first failure each of a place's first kRuns runs counts as one of its own. The
-// table is fixed: recording allocates nothing. `met` and `ever` outlive a sweep: together the fault and the reconnect
-// sweep fail every place that either of them met, also behind a failure that ends the connection (unfailed()).
-constexpr int kSites = 4096, kFaults = 64;  // kFaults: at most, in one trial
+// table is fixed: recording allocates nothing, and a trial's failures have no limit below the table's own: the first
+// trial of the reconnect sweep fails more than 64 places, and one that it met but spared might never be met again.
+// `met` and `ever` outlive a sweep: together the fault and the reconnect sweep fail every place that either of them met,
+// also behind a failure that ends the connection (unfailed()).
+constexpr int kSites = 4096;
 constexpr unsigned kRuns = 8, kBehind = 1u << kRuns;
 enum Role { kIo0 = 1, kIo1, kServer, kOther };
 struct AllocSite {
@@ -99,7 +104,7 @@ struct SiteRun {
   void set(int s, unsigned r) { run = r; site = s; }
 };
 static AllocSite g_sites[kSites];
-static SiteRun g_failed[kFaults], g_again;  // g_again: fails in this trial although it did before
+static SiteRun g_failed[kSites], g_again;  // g_again: fails in this trial although it did before
 static std::atomic<int> g_faults{0};        // failed in this trial
 static std::atomic<bool> g_sites_on{false}, g_lasting{false};
 static std::atomic<int> g_behind_role{0};  // not 0: only this role's allocations count behind a failure, of its own
@@ -176,39 +181,68 @@ static bool site_fails() {
   do {
     if (faults > 0 && s.ever && (g_lasting || (g_behind_role && (role != g_behind_role || g_failed[0].site < 0 ||
                                                                  g_sites[g_failed[0].site].role != role)))) return false;
-    s.counts = true;
     const bool again = faults == 0 && g_again.site == at && g_again.run == run;
-    if (faults >= kFaults || !(again || (faults == 0 ? bit && !(s.done & bit) : !s.done))) return false;
+    if (faults >= kSites || !(again || (faults == 0 ? bit && !(s.done & bit) : !s.done))) {
+      s.counts = true;
+      return false;
+    }
+    // Another thread that failed first in between puts this place behind that failure: it counts only by the new look.
   } while (!g_faults.compare_exchange_weak(faults, faults + 1));
+  s.counts = true;
   g_failed[faults].set(at, run);
   s.done |= faults == 0 ? bit : kBehind;
   s.ever = true;
   return true;
 }
 
+// A failure of this test, until its last handler has ended: a connection it ends is down by then (Spared::calm()).
+static std::atomic<int> g_unhandled{0};
+// Where the newest failures were thrown, the last at g_thrown - 1: for the message about one that never ends.
+static std::atomic<void*> g_thrown_at[64][24]{};
+static std::atomic<unsigned> g_thrown{0};
+struct Failure : std::bad_alloc {
+  Failure() {
+    ++g_unhandled;
+    void* pc[24] = {};
+    call_stack(pc, 24);
+    auto& at = g_thrown_at[g_thrown.fetch_add(1) % 64];
+    for (int i = 0; i < 24; ++i) at[i] = pc[i];
+  }
+  Failure(const Failure& o) : std::bad_alloc(o) { ++g_unhandled; }
+  ~Failure() override { --g_unhandled; }
+};
+struct Deciding {  // calm() misses no failure between its decision and its throw
+  Deciding() { ++g_sites_in; }
+  ~Deciding() { --g_sites_in; }
+};
+
 void* operator new(std::size_t n) {
   ++t_allocs;
   if (g_fail_thread.load(std::memory_order_relaxed) == std::this_thread::get_id()) {
+    const Deciding deciding;
     if (g_fail_nth.load(std::memory_order_relaxed) > 0 && g_fail_nth.fetch_sub(1) == 1) {
       ++g_fail_fired;
-      throw std::bad_alloc();
+      throw Failure();
     }
-    if (g_fail_on.load(std::memory_order_relaxed) && g_fail_fired.load() > 0) throw std::bad_alloc();
+    if (g_fail_on && g_fail_fired.load() > 0) throw Failure();
   }
   if (!t_spared && g_any_all.load(std::memory_order_relaxed)) {
-    note_fault();
-    throw std::bad_alloc();
+    const Deciding deciding;
+    if (g_any_all) {
+      note_fault();
+      throw Failure();
+    }
   }
   if (!t_spared && g_sites_on.load(std::memory_order_relaxed)) {
-    ++g_sites_in;
+    const Deciding deciding;
     const auto only = g_sites_thread.load();
-    const bool fails = g_sites_on && (only == std::thread::id{} || only == std::this_thread::get_id()) && site_fails();
-    if (fails && g_lasting && ++g_fail_fired == 1) {  // the first failure's thread has no memory from here on
-      g_fail_thread = std::this_thread::get_id();
-      g_fail_on = true;
+    if (g_sites_on && (only == std::thread::id{} || only == std::this_thread::get_id()) && site_fails()) {
+      if (g_lasting && ++g_fail_fired == 1) {  // the first failure's thread has no memory from here on
+        g_fail_thread = std::this_thread::get_id();
+        g_fail_on = true;
+      }
+      throw Failure();
     }
-    --g_sites_in;
-    if (fails) throw std::bad_alloc();
   }
   if (void* p = std::malloc(n ? n : 1)) return p;
   throw std::bad_alloc();
@@ -240,6 +274,12 @@ template struct Reveal<&EventSignal::mu_>;
 template struct Reveal<&EventSignal::pending_>;
 template struct Reveal<&Link::event_signal_>;
 template struct Reveal<&StageServer::events_>;
+template struct Reveal<&StageServer::model_mu_>;
+template struct Reveal<&Link::mu_>;
+template struct Reveal<&Link::events_>;
+template struct Reveal<&Link::pending_deadline_>;
+template struct Reveal<&Link::up_waiters_>;
+template struct Reveal<&Link::owner_count_>;
 
 namespace {
 
@@ -601,6 +641,22 @@ class Standin final : public StageModel {
 uint32_t g_fragment = 0;  // a test's smaller fragment (both stages), 0: the link's default
 uint64_t g_window = 0;    // a test's smaller session window (both stages), 0: the link's default
 Ms g_ping{100};           // the links' PING interval
+Ms g_silence{600};        // the silence after which an end gives its connection up
+
+// While a FaultsOnly lives, only a failure (or the test itself) ends a connection, never a thread that got no processor
+// for 0.6 s: a sweep reads a lost connection as the work of its fault. An end that is lost closes its socket, and the
+// other one sees that at once. A PING, its PONG and its time fall into every trial.
+struct FaultsOnly {
+  Ms ping = g_ping, silence = g_silence;
+  explicit FaultsOnly(Ms every) {
+    g_ping = every;
+    g_silence = std::chrono::hours(1);
+  }
+  ~FaultsOnly() {
+    g_ping = ping;
+    g_silence = silence;
+  }
+};
 
 LinkConfig config(uint32_t stage, bool listen, const OwnKey& own, const OwnKey& peer, uint16_t port) {
   LinkConfig c;
@@ -617,10 +673,16 @@ LinkConfig config(uint32_t stage, bool listen, const OwnKey& own, const OwnKey& 
   c.me.stage = stage;
   c.me.stages = 2;
   c.ping_every = g_ping;
-  c.dead_after = Ms(600);
+  c.dead_after = g_silence;
   c.reconnect_min = Ms(20);
   c.reconnect_max = Ms(200);
   return c;
+}
+
+// A TCP socket of the test's own. Windows opens none before net::start(), and a case may need one before any Link.
+net::Socket tcp_socket() {
+  net::start();
+  return net::open(AF_INET, SOCK_STREAM, 0);
 }
 
 // Stage 1 on its own thread behind a listening link; destroyed = killed. `on_run` runs on the server's thread after
@@ -645,7 +707,7 @@ struct Stage1 {
   // The acceptor looks for the end every 100 ms while nobody connects. A connection that says nothing has it in a
   // handshake, which stop() cuts at once: the sweeps end a few hundred pairs.
   ~Stage1() {
-    const auto fd = net::open(AF_INET, SOCK_STREAM, 0);
+    const auto fd = tcp_socket();
     sockaddr_in to{};
     to.sin_family = AF_INET;
     to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -656,6 +718,141 @@ struct Stage1 {
     thread.join();
     link->stop();
   }
+};
+
+// Another program's listener that got this port number (#2138). It reuses addresses as the stages do: it takes a port
+// that nobody listens on, even while closed connections still name it.
+struct Squatter {
+  net::Socket fd = net::invalid;
+  explicit Squatter(uint16_t port) : fd(tcp_socket()) {
+    if (fd == net::invalid) return;
+#ifndef _WIN32
+    net::option(fd, SOL_SOCKET, SO_REUSEADDR, 1);
+#endif
+    sockaddr_in at{};
+    at.sin_family = AF_INET;
+    at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    at.sin_port = htons(port);
+    if (bind(fd, reinterpret_cast<const sockaddr*>(&at), sizeof(at)) != 0 || listen(fd, 1) != 0) {
+      net::close(fd);
+      fd = net::invalid;
+    }
+  }
+  Squatter(const Squatter&) = delete;
+  Squatter& operator=(const Squatter&) = delete;
+  ~Squatter() {
+    if (fd != net::invalid) net::close(fd);
+  }
+  bool bound() const { return fd != net::invalid; }
+};
+
+// A port the test owns for a whole case, for a stage that others name and that is killed and started again (#2138):
+// nobody else can take it while the stage is away. Each connection to it goes on to the stage's own port, a new one
+// after each start; while it leads nowhere, a connection is closed at once, as if refused.
+class Door {
+ public:
+  Door() : own_(tcp_socket()) {
+#ifdef _WIN32
+    net::option(own_, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, 1);
+#endif
+    sockaddr_in at = loopback(0);
+    net::Length len = sizeof(at);
+    if (own_ == net::invalid || bind(own_, reinterpret_cast<const sockaddr*>(&at), sizeof(at)) != 0 ||
+        listen(own_, 16) != 0 || getsockname(own_, reinterpret_cast<sockaddr*>(&at), &len) != 0) {
+      const auto why = net::message();
+      if (own_ != net::invalid) net::close(own_);
+      throw std::runtime_error("door: " + why);
+    }
+    port_ = ntohs(at.sin_port);
+    acceptor_ = std::thread([this] { accept_all(); });
+  }
+  Door(const Door&) = delete;
+  Door& operator=(const Door&) = delete;
+  ~Door() {
+    stopping_ = true;
+    acceptor_.join();
+    net::close(own_);
+    for (auto& p : passes_) {
+      net::interrupt(p.dialler);
+      net::interrupt(p.stage);
+    }
+    for (auto& p : passes_) {
+      p.up.join();
+      p.down.join();
+      net::close(p.dialler);
+      net::close(p.stage);
+    }
+  }
+  uint16_t port() const { return port_; }
+  // Where the next connections go, 0 for nowhere. A connection that already goes on stays until one of its ends closes.
+  void lead_to(uint16_t stage_port) { to_ = stage_port; }
+
+ private:
+  struct Pass {
+    net::Socket dialler, stage;
+    std::thread up, down;
+  };
+  static sockaddr_in loopback(uint16_t port) {
+    sockaddr_in at{};
+    at.sin_family = AF_INET;
+    at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    at.sin_port = htons(port);
+    return at;
+  }
+  static net::Socket dial(uint16_t port) {
+    if (!port) return net::invalid;
+    const net::Socket fd = tcp_socket();
+    const sockaddr_in at = loopback(port);
+    if (fd != net::invalid && connect(fd, reinterpret_cast<const sockaddr*>(&at), sizeof(at)) == 0) return fd;
+    if (fd != net::invalid) net::close(fd);
+    return net::invalid;
+  }
+  // One direction of a connection; its end ends both.
+  static void pass_on(net::Socket from, net::Socket to) {
+#ifdef MSG_NOSIGNAL
+    constexpr int kQuiet = MSG_NOSIGNAL;
+#else
+    constexpr int kQuiet = 0;  // Darwin: SO_NOSIGPIPE from net::open; Windows has no SIGPIPE
+#endif
+    std::vector<char> buffer(1 << 16);
+    for (bool open = true; open;) {
+      const auto n = recv(from, buffer.data(), int(buffer.size()), 0);
+      open = n > 0;
+      for (long long sent = 0; open && sent < n;) {
+        const auto k = send(to, buffer.data() + sent, int(n - sent), kQuiet);
+        open = k > 0;
+        sent += open ? k : 0;
+      }
+    }
+    net::interrupt(from);
+    net::interrupt(to);
+  }
+  void accept_all() {
+    while (!stopping_) {
+      net::Poll p{own_, POLLIN, 0};
+      if (net::poll(&p, 1, 50) <= 0) continue;
+      const net::Socket dialler = net::accept(own_);
+      if (dialler == net::invalid) continue;
+      const net::Socket stage = dial(to_);
+      if (stage == net::invalid) {
+        net::close(dialler);
+        continue;
+      }
+      for (const auto fd : {dialler, stage}) net::option(fd, IPPROTO_TCP, TCP_NODELAY, 1);
+      auto& pass = passes_.emplace_back();
+      pass.dialler = dialler;
+      pass.stage = stage;
+      pass.up = std::thread(pass_on, dialler, stage);
+      pass.down = std::thread(pass_on, stage, dialler);
+    }
+  }
+
+  net::Socket own_;
+  uint16_t port_ = 0;
+  std::atomic<uint16_t> to_{0};
+  std::atomic<bool> stopping_{false};
+  std::vector<Pass> passes_;  // the acceptor's own until it is joined
+  std::thread acceptor_;
 };
 
 std::vector<uint32_t> prompt_of(size_t n, uint32_t seed) {
@@ -673,6 +870,32 @@ GenerateConfig gen(uint32_t max_new, std::vector<uint32_t> stop = {}) {
   return g;
 }
 
+// A place as offsets into its binaries, for addr2line.
+std::string place_name(const std::atomic<void*> (&place)[24]) {
+  std::string out;
+  for (const auto& pc : place) {
+    const char* const base = pc ? binary_of(pc) : nullptr;
+    if (!base) break;
+    char b[64];
+    std::snprintf(b, sizeof(b), " %s+%zx", own_code(pc) ? "" : "lib", size_t(static_cast<char*>(pc.load()) - base));
+    out += b;
+  }
+  return out;
+}
+
+// Waits until every failure of this test has left its last handler. Returns what is still there at `end`, or nothing.
+std::string unhandled(std::chrono::steady_clock::time_point end) {
+  while (true) {
+    const int deciding = g_sites_in, alive = g_unhandled;
+    if (!deciding && !alive) return "";
+    if (std::chrono::steady_clock::now() >= end) {
+      return "failures still alive: " + std::to_string(alive) + ", allocations still being decided: " +
+             std::to_string(deciding) + "; the last failure was at" + place_name(g_thrown_at[(g_thrown - 1) % 64]);
+    }
+    std::this_thread::yield();
+  }
+}
+
 // This thread's allocations never fail while a Spared lives; on exit every fault is off.
 struct Spared {
   Spared() { t_spared = true; }
@@ -680,13 +903,26 @@ struct Spared {
     calm();
     t_spared = false;
   }
+  // No allocation fails from here on, and what failed before has had its effect: a connection that a failure ends is no
+  // longer up. Without the last wait a trial could take the connection that came back for the one that stays, while the
+  // failure of its first PING was still on its way to the link's handler. A handler takes well under a second; one that
+  // has not ended after 60 s never will. The program ends there: the pair cannot be judged, and to take it down would
+  // wait for the same thread.
   static void calm() {
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(60);
     g_sites_on = false;
-    while (g_sites_in) std::this_thread::yield();
     g_any_all = false;
+    // The last that may still make a thread fail from there on.
+    while (g_sites_in && std::chrono::steady_clock::now() < end) std::this_thread::yield();
     g_fail_nth = 0;
     g_fail_on = false;
     g_fail_thread = std::thread::id{};
+    if (const std::string left = unhandled(end); !left.empty()) {
+      expect(false, "a trial's failures did not end within 60 s, no later test runs: " + left);
+      std::printf("FAIL\n");
+      std::fflush(stdout);
+      std::_Exit(1);
+    }
   }
 };
 
@@ -705,14 +941,21 @@ struct ChainStage {
 };
 
 struct Chain {
+  std::vector<std::unique_ptr<Door>> doors;  // with `restarts`: the port the previous stage dials
   std::vector<std::unique_ptr<ChainStage>> nodes;
   std::vector<OwnKey> keys;
-  std::vector<uint16_t> ports;  // each stage's listening port, kept over a restart
+  std::vector<uint16_t> ports;  // the port the previous stage dials: the stage's own, or its door
   uint32_t count, refuse_at;
   Ms final_delay;
-  Chain(uint32_t count, uint32_t refuse_at = 0, Ms final_delay = {})
-      : nodes(count), keys(count), ports(count), count(count), refuse_at(refuse_at), final_delay(final_delay) {
+  // `restarts`: a stage that is killed and started again comes back behind the same port (#2138).
+  Chain(uint32_t count, uint32_t refuse_at = 0, Ms final_delay = {}, bool restarts = false)
+      : doors(count), nodes(count), keys(count), ports(count), count(count), refuse_at(refuse_at),
+        final_delay(final_delay) {
     for (auto& k : keys) k = key();
+    for (uint32_t n = 1; restarts && n < count; ++n) {
+      doors[n] = std::make_unique<Door>();
+      ports[n] = doors[n]->port();
+    }
     for (uint32_t n = count; n-- > 0;) start(n);
   }
   // As the pair tool starts a stage: the next stage first, then the listener for the previous one.
@@ -726,11 +969,14 @@ struct Chain {
       if (!node->outgoing->wait_up(Ms(3000))) throw std::runtime_error("test stage did not connect");
     }
     if (n > 0) {
-      auto cfg = config(n, true, keys[n], keys[n-1], ports[n]);
+      auto cfg = config(n, true, keys[n], keys[n-1], doors[n] ? 0 : ports[n]);
       cfg.me.stages = count;
       if (final_delay.count()) cfg.max_message = cfg.window = 3 * kModel.row_bytes;
       node->incoming = std::make_unique<Link>(cfg);
-      ports[n] = node->incoming->port();
+      if (doors[n])
+        doors[n]->lead_to(node->incoming->port());
+      else
+        ports[n] = node->incoming->port();
       node->server = std::make_unique<StageServer>(node->model, *node->incoming, n == refuse_at ? 0 : 1,
                                                    nullptr, node->outgoing.get());
       node->thread = std::thread([server = node->server.get()] { server->run(); });
@@ -739,6 +985,7 @@ struct Chain {
 
   // Killed, not stopped: its links go first, so no CANCEL or ERROR of its own reaches a neighbour.
   void kill(uint32_t n) {
+    if (doors[n]) doors[n]->lead_to(0);
     if (nodes[n]->incoming) nodes[n]->incoming->stop();
     if (nodes[n]->outgoing) nodes[n]->outgoing->stop();
     nodes[n].reset();
@@ -932,9 +1179,9 @@ void test_chain_relay() {
 }
 
 // The middle of three stages is lost in the prompt and in the answer: both ends free the conversation, an answer
-// meanwhile fails at once, and the stage that comes back on its port serves the next one.
+// meanwhile fails at once, and the stage that comes back behind its port serves the next one.
 void test_chain_restart() {
-  Chain chain(3);
+  Chain chain(3, 0, {}, true);
   const auto prompt = prompt_of(7, 5);
   const auto expected = standin::reference({kModel.row_bytes, 3, kModel.vocab}, prompt, 12);
   const auto answers = [&](const std::string& what) {
@@ -945,6 +1192,7 @@ void test_chain_restart() {
   const Link* const upper = chain.nodes[0]->outgoing.get();
   for (const bool decoding : {false, true}) {
     const std::string when = decoding ? "restart, decode: " : "restart, prefill: ";
+    const uint16_t had = chain.nodes[1]->incoming->port();
     const uint64_t at = chain.nodes[0]->model.rows_run() + (decoding ? prompt.size() + 2 : 3);
     chain.nodes[0]->model.before_tokens = [&] {
       if (chain.nodes[1] && chain.nodes[0]->model.rows_run() >= at) chain.kill(1);
@@ -961,6 +1209,9 @@ void test_chain_restart() {
     expect(away.end == Answer::End::kFailed && away.code == Code::kPeerLost && away.tokens.empty() &&
            std::chrono::steady_clock::now() - down < Ms(500), when + "an answer meanwhile fails at once");
     chain.nodes[0]->model.before_tokens = {};
+    // Another program takes the port the middle stage had, and tries the one stage 0 dials (#2138).
+    Squatter took(had), named(chain.ports[1]);
+    expect(!named.bound(), when + "nobody else can take the port stage 0 dials while the middle is away");
     chain.start(1);
     // The returned stage's own end first: stage 0 may have redialled the old listener as it went away.
     expect(chain.nodes[1]->incoming->wait_up(Ms(3000)) && chain.nodes[0]->outgoing->wait_up(Ms(3000)) &&
@@ -984,10 +1235,10 @@ void test_chain_backpressure() {
 
 // Made-up readings of a Windows box. Each refusing case breaks one limit only, so its reason names that limit.
 void test_dedicated_admission() {
-  // At the DXGI floor, charge at least 256 MiB of other use even when the adapter reports only 100.
+  // The 100 MiB that others are measured to use come off the free memory. The reserve holds the desktop's share.
   const long total = 98304;
-  const size_t plan = size_t(total - 256 - 12288) << 20;
-  const StageMemory box{10240, total - 100, total - 256 - 12288 + 10240, true, total, 1 << 20};
+  const size_t plan = size_t(total - 100 - 12288) << 20;
+  const StageMemory box{10240, total - 100, total - 100 - 12288 + 10240, true, total, 1 << 20};
   expect(box.refusal(plan).empty(), "windows box: a plan at every limit loads");
   const auto refused = [](StageMemory m, size_t planned, const std::string& reason, const std::string& what) {
     const std::string why = m.refusal(planned);
@@ -1001,17 +1252,28 @@ void test_dedicated_admission() {
 
   refused(with(&StageMemory::host_mb, 10239), plan, "host memory: 10239 MiB", "host memory one MiB under 10 GiB");
   refused(with(&StageMemory::commit_mb, box.commit_mb - 1), plan, "system commit: ", "commit one MiB under 10 GiB");
-  refused(with(&StageMemory::dedicated_mb, total - 257), plan, "dedicated GPU memory: the stage plans",
+  refused(with(&StageMemory::dedicated_mb, total - 101), plan, "dedicated GPU memory: the stage plans",
           "dedicated memory one MiB under the 12 GiB reserve");
   StageMemory roomy = box;
   roomy.commit_mb = 1 << 20;
-  refused(roomy, plan + 1, "dedicated GPU memory: the stage plans", "a plan one byte over the 256 MiB charged for other use");
+  refused(roomy, plan + 1, "dedicated GPU memory: the stage plans", "a plan one byte into the reserve");
   expect(roomy.refusal(plan + 1).find("short by 1 MiB") != std::string::npos, "windows box: the refusal says the shortfall");
 
-  // A smaller carve-out refuses whatever the plan.
+  // A box set to 96 GiB may report up to 256 MiB less. The reserve is still taken from what it reports.
   const size_t small = size_t(1) << 30;
-  refused({20480, 98303, 40960, true, 98303, 40960}, small,
-          "dedicated GPU memory: the adapter has 98303 MiB", "one MiB below the DXGI floor");
+  expect(StageMemory{20480, 98048, 40960, true, 98048, 40960}.refusal(small).empty(),
+         "windows box: 256 MiB below 96 GiB loads");
+  StageMemory lowest = roomy;
+  lowest.dedicated_mb = lowest.dedicated_total_mb = 98048;
+  const size_t lowest_plan = size_t(98048 - 12288) << 20;
+  expect(lowest.refusal(lowest_plan).empty(), "windows box: the lowest reading keeps the exact 12 GiB reserve");
+  refused(lowest, lowest_plan + 1, "dedicated GPU memory: the stage plans",
+          "one byte into the reserve at the lowest reading");
+  // A smaller carve-out refuses whatever the plan, and names the setting.
+  const StageMemory below{20480, 98047, 40960, true, 98047, 40960};
+  refused(below, small, "dedicated GPU memory: the adapter has 98047 MiB", "257 MiB below 96 GiB");
+  expect(below.refusal(small).find("Set the dedicated GPU memory to 96 GiB") != std::string::npos,
+         "windows box: the refusal names the 96 GiB setting");
   refused({20480, 65360, 40960, true, 65360, 40960}, small,
           "dedicated GPU memory: the adapter has 65360 MiB", "a 64 GiB carve-out");
   StageMemory larger = roomy;
@@ -1020,10 +1282,12 @@ void test_dedicated_admission() {
   expect(larger.refusal(plan + (size_t(1024) << 20)).empty(), "use measured capacity above the floor");
   refused(with(&StageMemory::process_commit_mb, box.commit_mb - 1), plan, "process commit: ", "a process cap");
 
-  refused(with(&StageMemory::host_mb, -1), plan, "cannot read available host memory", "an unreadable host counter");
-  refused(with(&StageMemory::commit_mb, -1), plan, "cannot read available system commit", "an unreadable commit counter");
+  refused(with(&StageMemory::host_mb, -1), plan, "available host memory: not known", "an unreadable host counter");
+  refused(with(&StageMemory::commit_mb, -1), plan, "available system commit: not known", "an unreadable commit counter");
+  refused(with(&StageMemory::process_commit_mb, -1), plan, "available process commit: not known",
+          "an unreadable process commit counter");
   for (auto field : {&StageMemory::dedicated_mb, &StageMemory::dedicated_total_mb})
-    refused(with(field, -1), plan, "cannot read the GPU's dedicated memory", "an unreadable dedicated counter");
+    refused(with(field, -1), plan, "the GPU's dedicated memory and its use: not known", "an unreadable dedicated counter");
   refused(roomy, ~size_t(0), "dedicated GPU memory: the stage plans", "a plan in size_t's last MiB");
 
   expect(with(&StageMemory::commit_mb, 100).available_mb() == 100 && with(&StageMemory::host_mb, -1).available_mb() == -1,
@@ -1371,6 +1635,210 @@ void test_chain_wake() {
   expect(!notified(s), "wake: a notification during the wait ends it");
 }
 
+// A peer that says nothing after it connected is dropped when the handshake's time is over: a stage that
+// listens then takes the next connection, one that dials tries again. stop() does not wait for that time. The silent
+// ends close before the Links do, so a Link that waits for them for good fails here and does not hang.
+void test_silent_peer() {
+  using Time = std::chrono::steady_clock;
+  const Ms allowed(500), bound(5000);
+  const OwnKey k0 = key(), k1 = key();
+  // Reads what the Link sends, answers nothing, and says whether the Link closed the connection.
+  const auto closed = [&](net::Socket fd) {
+    char bytes[4096];
+    const auto until = Time::now() + bound;
+    while (Time::now() < until) {
+      net::Poll p{fd, POLLIN, 0};
+      if (net::poll(&p, 1, 50) > 0 && recv(fd, bytes, sizeof(bytes), 0) <= 0) return true;
+    }
+    return false;
+  };
+  const auto port_of = [](net::Socket fd) {
+    sockaddr_in at{};
+    net::Length len = sizeof(at);
+    getsockname(fd, reinterpret_cast<sockaddr*>(&at), &len);
+    return ntohs(at.sin_port);
+  };
+  const auto caller = [&](net::Socket listener) {
+    net::Poll p{listener, POLLIN, 0};
+    return net::poll(&p, 1, int(bound.count())) > 0 ? net::accept(listener) : net::invalid;
+  };
+  const auto call = [](uint16_t port) {
+    const auto fd = tcp_socket();
+    sockaddr_in to{};
+    to.sin_family = AF_INET;
+    to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    to.sin_port = htons(port);
+    expect(connect(fd, reinterpret_cast<const sockaddr*>(&to), sizeof(to)) == 0, "silent peer: connected");
+    return fd;
+  };
+  // Not before the time either: a connection refused at once would prove nothing about the timeout.
+  const auto in_time = [&](Time::time_point start) { return Time::now() - start >= allowed / 2; };
+  {
+    auto c = config(1, true, k1, k0, 0);
+    c.handshake_timeout = allowed;
+    Link listens(c);
+    const auto start = Time::now();
+    const auto silent = call(listens.port());
+    expect(closed(silent) && in_time(start), "silent peer: the listening stage drops it after the handshake's time");
+    expect(observed([&] { return !listens.stats().last_failure.empty(); }), "silent peer: the listening stage names it");
+    const auto second = call(listens.port());
+    {
+      Link next(config(0, false, k0, k1, listens.port()));
+      expect(next.wait_up(bound), "silent peer: the stage behind it in the queue comes up");
+      net::close(silent);
+      net::close(second);
+    }
+  }
+  {
+    auto peer = std::make_unique<Squatter>(0);
+    auto c = config(0, false, k0, k1, port_of(peer->fd));
+    c.handshake_timeout = allowed;
+    const auto start = Time::now();
+    Link dials(c);
+    const auto silent = caller(peer->fd);
+    expect(silent != net::invalid && closed(silent) && in_time(start),
+           "silent peer: the dialling stage drops it after the handshake's time");
+    expect(observed([&] { return !dials.stats().last_failure.empty(); }), "silent peer: the dialling stage names it");
+    const auto again = caller(peer->fd);
+    expect(again != net::invalid, "silent peer: the dialling stage tries again");
+    for (const auto fd : {silent, again}) if (fd != net::invalid) net::close(fd);
+    peer.reset();
+  }
+  {
+    auto peer = std::make_unique<Squatter>(0);
+    auto c = config(0, false, k0, k1, port_of(peer->fd));
+    c.handshake_timeout = Ms(600000);
+    Link dials(c);
+    const auto silent = caller(peer->fd);
+    char first;
+    expect(silent != net::invalid && recv(silent, &first, 1, 0) == 1, "silent peer: inside a handshake");
+    auto stopped = std::async(std::launch::async, [&] { dials.stop(); });
+    expect(stopped.wait_for(bound) == std::future_status::ready, "silent peer: stop() cuts the handshake");
+    if (silent != net::invalid) net::close(silent);
+    peer.reset();
+    stopped.get();
+  }
+}
+
+// The port of a stage on localhost, in use on any one address localhost has here: the stage does not start and names
+// that address. The system's own name and sockets, so that Windows, with its own errors for this, runs it too.
+void test_listen_in_use() {
+  const OwnKey k0 = key(), k1 = key();
+  const auto stage = [&](uint16_t port, std::string* why) -> std::unique_ptr<Link> {
+    auto c = config(1, true, k1, k0, port);
+    c.host = "localhost";
+    c.handshake_timeout = Ms(1000);
+    try {
+      return std::make_unique<Link>(c);
+    } catch (const std::exception& e) {
+      *why = e.what();
+      return nullptr;
+    }
+  };
+  // Another program's hold on one address, or on every address of its family; as exclusive as a stage's own.
+  const auto hold = [](const sockaddr_storage& of, bool every, uint16_t port) {
+    sockaddr_storage at = of;
+    auto& v4 = reinterpret_cast<sockaddr_in&>(at);
+    auto& v6 = reinterpret_cast<sockaddr_in6&>(at);
+    const bool six = at.ss_family == AF_INET6;
+    (six ? v6.sin6_port : v4.sin_port) = htons(port);
+    if (every && six) v6.sin6_addr = in6addr_any;
+    if (every && !six) v4.sin_addr.s_addr = htonl(INADDR_ANY);
+    auto fd = net::open(at.ss_family, SOCK_STREAM, 0);
+#ifdef _WIN32
+    net::option(fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, 1);
+#endif
+    if (six) net::option(fd, IPPROTO_IPV6, IPV6_V6ONLY, 1);
+    if (bind(fd, reinterpret_cast<sockaddr*>(&at), six ? sizeof(v6) : sizeof(v4)) == 0) return fd;
+    net::close(fd);
+    return net::invalid;
+  };
+  const auto port_of = [](net::Socket fd) {
+    sockaddr_storage at{};
+    net::Length len = sizeof(at);
+    getsockname(fd, reinterpret_cast<sockaddr*>(&at), &len);
+    return ntohs(at.ss_family == AF_INET6 ? reinterpret_cast<sockaddr_in6&>(at).sin6_port
+                                          : reinterpret_cast<sockaddr_in&>(at).sin_port);
+  };
+  net::start();
+  addrinfo hints{}, *res = nullptr;
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+  hints.ai_flags = AI_PASSIVE;
+  expect(getaddrinfo("localhost", "0", &hints, &res) == 0, "listen in use: localhost has an address");
+  std::vector<std::pair<std::string, sockaddr_storage>> addresses;
+  for (const addrinfo* a = res; a; a = a->ai_next) {
+    char text[NI_MAXHOST] = "";
+    getnameinfo(a->ai_addr, static_cast<net::Length>(a->ai_addrlen), text, sizeof(text), nullptr, 0, NI_NUMERICHOST);
+    sockaddr_storage at{};
+    std::memcpy(&at, a->ai_addr, a->ai_addrlen);
+    const auto fd = hold(at, false, 0);  // an address of the hosts file that this machine does not have
+    if (fd == net::invalid) continue;
+    net::close(fd);
+    addresses.emplace_back(text, at);
+  }
+  if (res) freeaddrinfo(res);
+  if (!addresses.empty()) {
+    // The stage closes a caller that says nothing, so that connection's end lingers on its port. A stage started again
+    // takes the port at once.
+    std::string why = "started";
+    auto s1 = stage(0, &why);
+    expect(s1 != nullptr, "listen in use: a port the system picks: " + why);
+    if (s1) {
+      const uint16_t port = s1->port();
+      sockaddr_storage to = addresses[0].second;  // the one the stage listens on
+      const bool six = to.ss_family == AF_INET6;
+      (six ? reinterpret_cast<sockaddr_in6&>(to).sin6_port : reinterpret_cast<sockaddr_in&>(to).sin_port) = htons(port);
+      const auto fd = net::open(to.ss_family, SOCK_STREAM, 0);
+      net::timeouts(fd, Ms(5000));
+      char byte;
+      expect(connect(fd, reinterpret_cast<sockaddr*>(&to), six ? sizeof(sockaddr_in6) : sizeof(sockaddr_in)) == 0 &&
+                 recv(fd, &byte, 1, 0) == 0,
+             "listen in use: the stage closes a caller first");
+      net::close(fd);
+      s1.reset();
+      s1 = stage(port, &why);
+      expect(s1 != nullptr, "listen in use: a restart takes its port at once: " + why);
+    }
+  }
+  for (const auto& [text, at] : addresses) {
+    for (const bool every : {false, true}) {
+#ifdef __APPLE__
+      // Here a stage may take one address beside a holder of every address, and a peer of that address reaches the stage.
+      if (every) continue;
+#endif
+      net::Socket fd = net::invalid;
+      uint16_t port = 0;
+      for (int i = 0; i < 100 && fd == net::invalid; ++i) {  // a port that is free on every address, held on this one
+        fd = hold(at, every, 0);
+        port = port_of(fd);
+        for (const auto& [name, other] : addresses) {
+          if (name == text || fd == net::invalid) continue;
+          const auto free = hold(other, false, port);
+          if (free == net::invalid) {
+            net::close(fd);
+            fd = net::invalid;
+          } else {
+            net::close(free);
+          }
+        }
+      }
+      const std::string what = "listen in use: localhost, " + text + (every ? " held with every address" : " held");
+      std::string why = "it started";
+      stage(port, &why);
+      expect(fd != net::invalid && why.starts_with("cannot listen on " + text + " port " + std::to_string(port) + ": "),
+             what + ": " + why);
+      expect(!every || why.find("in use") != std::string::npos, what + ": the refusal says that the port is in use");
+      if (fd != net::invalid) net::close(fd);
+      auto s1 = stage(port, &why);
+      auto peer = config(0, false, k0, k1, port);
+      peer.host = "localhost";
+      Link s0(peer);
+      expect(s1 && s0.wait_up(Ms(10000)), what + ": the stage starts once the port is free");
+    }
+  }
+}
+
 // A dialer without memory for its failure's text still names the failure.
 void test_dial_oom() {
   Spared spared;
@@ -1380,10 +1848,15 @@ void test_dial_oom() {
     Link gone(config(1, true, k1, k0, 0));
     port = gone.port();
   }
-  Link dialer(config(0, false, k0, k1, port));
-  expect(observed([&] { return !dialer.stats().last_failure.empty(); }), "dial: a refused connection is named");
+  const auto to_gone = config(0, false, k0, k1, port);
+  // What the link itself allows one attempt, the pause before it, and a second for a busy machine. Windows asks a port
+  // that refuses again and reports it after about 2 s.
+  const Ms one_attempt = to_gone.handshake_timeout + to_gone.reconnect_max + Ms(1000);
+  Link dialer(to_gone);
+  expect(observed([&] { return !dialer.stats().last_failure.empty(); }, one_attempt),
+         "dial: a refused connection is named");
   g_any_all = true;
-  const bool named = observed([&] { return dialer.stats().last_failure == "out of memory"; }, Ms(2000));
+  const bool named = observed([&] { return dialer.stats().last_failure == "out of memory"; }, one_attempt);
   Spared::calm();
   expect(named, "dial, no memory: the reason is \"" + dialer.stats().last_failure + "\"");
 }
@@ -1609,14 +2082,17 @@ void test_wrong() {
 // Stage 1 killed mid-answer: that answer fails at once with advisor_peer_lost; the next runs once stage 1 is back.
 void test_kill() {
   const OwnKey k0 = key(), k1 = key();
+  Door door;
   auto s1 = std::make_unique<Stage1>(k1, k0, 0, 4);
-  const uint16_t port = s1->link->port();
+  const uint16_t had = s1->link->port(), port = door.port();
+  door.lead_to(had);
   Link l0(config(0, false, k0, k1, port));
   l0.wait_up(Ms(3000));
   Standin st0(0, 0, 4, false, std::chrono::microseconds(1000));
   Driver d(st0, &l0);
   std::thread killer([&] {
     std::this_thread::sleep_for(Ms(300));
+    door.lead_to(0);
     s1.reset();
   });
   const auto t0 = std::chrono::steady_clock::now();
@@ -1629,7 +2105,11 @@ void test_kill() {
   expect(st0.open_count() == 0, "kill: stage 0 frees the failed conversation");
   const Answer down = d.generate(prompt_of(6, 4), gen(5));
   expect(down.end == Answer::End::kFailed && down.code == Code::kPeerLost, "kill: while down, an answer fails at once");
-  s1 = std::make_unique<Stage1>(k1, k0, port, 4);
+  // Another program takes the port stage 1 had, and tries the one stage 0 dials (#2138).
+  Squatter took(had), named(port);
+  expect(!named.bound(), "kill: while down, nobody else can take the port stage 0 dials");
+  s1 = std::make_unique<Stage1>(k1, k0, 0, 4);
+  door.lead_to(s1->link->port());
   // The new stage's end first: stage 0 may have redialled the old listener as it went away.
   expect(s1->link->wait_up(Ms(5000)) && l0.wait_up(Ms(5000)), "kill: the link comes back by itself");
   const auto p = prompt_of(6, 4);
@@ -2161,16 +2641,22 @@ std::vector<uint32_t> spliced(const std::vector<uint32_t>& head, size_t keep, si
 // A pair with reuse on both stages, and an uncached single process to compare against.
 struct ReusePair {
   OwnKey k0 = key(), k1 = key();
+  std::unique_ptr<Door> door;  // with `restarts`: stage 0 dials it, so stage 1 may come back on another port
   std::unique_ptr<Stage1> s1;
   uint16_t port = 0;
   std::unique_ptr<Link> l0;
   Standin st0{0, 0, kReuseChunk}, whole{0, 1, kReuseChunk};
   std::unique_ptr<PrefixReuse> r0;
   std::unique_ptr<Driver> pair, one;
-  explicit ReusePair(size_t budget0 = 1 << 20, size_t budget1 = 1 << 20, bool reuse1 = true) {
+  explicit ReusePair(size_t budget0 = 1 << 20, size_t budget1 = 1 << 20, bool reuse1 = true, bool restarts = false)
+      : door(restarts ? std::make_unique<Door>() : nullptr) {
     s1 = std::make_unique<Stage1>(k1, k0, 0, kReuseChunk, false, std::chrono::microseconds{}, reuse1 ? budget1 : 0,
                                   kReuseStride);
     port = s1->link->port();
+    if (door) {
+      door->lead_to(port);
+      port = door->port();
+    }
     l0 = std::make_unique<Link>(config(0, false, k0, k1, port));
     l0->wait_up(Ms(3000));
     r0 = std::make_unique<PrefixReuse>(st0, budget0, kReuseStride);
@@ -2397,13 +2883,19 @@ void test_reuse_engine_step() {
 // A restart of either box empties its store: the next prompt resumes from 0 (the points both hold), right; the one
 // after it is cached again on both.
 void test_reuse_restart() {
-  ReusePair r;
+  ReusePair r(1 << 20, 1 << 20, true, true);
   const auto a = prompt_of(30, 31);
   const auto b = spliced(a, 27, 40, 32);
   r.run(a, 0, "reuse restart: a");
+  const uint16_t had = r.s1->link->port();
+  r.door->lead_to(0);
   r.s1.reset();
-  r.s1 = std::make_unique<Stage1>(r.k1, r.k0, r.port, kReuseChunk, false, std::chrono::microseconds{}, 1 << 20,
+  // Another program takes the port stage 1 had, and tries the one stage 0 dials (#2138).
+  Squatter took(had), named(r.port);
+  expect(!named.bound(), "reuse restart: nobody else can take the port stage 0 dials while stage 1 is away");
+  r.s1 = std::make_unique<Stage1>(r.k1, r.k0, 0, kReuseChunk, false, std::chrono::microseconds{}, 1 << 20,
                                   kReuseStride);
+  r.door->lead_to(r.s1->link->port());
   expect(r.s1->link->wait_up(Ms(5000)) && r.l0->wait_up(Ms(5000)),
          "reuse restart: the link comes back to the new stage 1");
   r.run(b, 0, "reuse restart: stage 1 restarted, stage 0 holds a: resumes from 0");
@@ -2458,15 +2950,16 @@ struct RawStage0 {
   std::map<uint32_t, std::vector<Message>> inbox;  // answers read while waiting for another session's
   explicit RawStage0(size_t budget1, Drafter drafter1 = {}, std::function<void(const StageServer&)> on_run = {},
                      Link::Decode stage_decode = decode, Link::Decode driver_decode = decode,
-                     uint32_t chunk1 = kReuseChunk)
+                     Link::Write driver_write = SSL_write, uint32_t chunk1 = kReuseChunk)
       : st0(0, 0, std::max(chunk1, kReuseChunk)) {
     s1 = std::make_unique<Stage1>(k1, k0, 0, chunk1, false, std::chrono::microseconds{}, budget1, kReuseStride,
                                   std::move(drafter1), std::move(on_run), stage_decode);
-    l0 = std::make_unique<Link>(config(0, false, k0, k1, s1->link->port()), SSL_write, driver_decode);
+    l0 = std::make_unique<Link>(config(0, false, k0, k1, s1->link->port()), std::move(driver_write), driver_decode);
     l0->wait_up(Ms(3000));
   }
   Code send(Kind kind, uint32_t session, uint64_t step, uint32_t flags, std::vector<uint8_t> payload = {},
             uint32_t rows = 0) {
+    if (!session) return Code::kPeerLost;  // the link refused the OPEN: there is no conversation to send for
     Header h;
     h.kind = kind;
     h.session = session;
@@ -3218,7 +3711,7 @@ void test_draft_reuse_device_oom() {
   for (const DraftShape& x : kDraftShapes) {
     const std::string at = shape_name("draft reuse device oom", true, x);
     const auto truths = std::make_shared<Truths>();
-    RawStage0 r(1 << 20, known(truths), {}, decode, decode, x.chunk);
+    RawStage0 r(1 << 20, known(truths), {}, decode, decode, SSL_write, x.chunk);
     const auto p = prompt_of(20, 71);
     uint32_t id = 0;
     const auto offered = [&](const std::vector<uint32_t>& ids, const std::vector<uint32_t>& have) {
@@ -3317,7 +3810,7 @@ void test_draft_reuse_offer() {
 void test_draft_reuse_interleaved() {
   const Sensitive on;
   const auto truths = std::make_shared<Truths>();
-  RawStage0 r(1 << 20, known(truths), {}, decode, decode, 2);
+  RawStage0 r(1 << 20, known(truths), {}, decode, decode, SSL_write, 2);
   Standin whole(0, 1, 2, false, {}, known(truths));
   Driver cold(whole, nullptr);
   const std::vector<uint32_t> ids[2] = {prompt_of(24, 61), prompt_of(24, 62)};
@@ -3462,13 +3955,19 @@ bool repeat_open(const uint8_t* bytes, Header* h) {
   return true;
 }
 
+bool serves(RawStage0& r, uint32_t not_epoch);
+
+// Each kind of message against each state of its conversation, beside a sibling that has run. An OPEN that repeats a
+// number ends the connection, fresh or RESUME, while the conversation lives and after it ended.
 void test_session_table() {
   enum class Phase { Absent, Prefill, Decode, Ended };
-  enum class Outcome { Silent, Token, SessionError, EpochError };
+  enum class Outcome { Silent, Ack, Token, SessionError, EpochError };
+  const FaultsOnly quiet(Ms(100));
   for (auto phase : {Phase::Absent, Phase::Prefill, Phase::Decode, Phase::Ended}) {
     for (auto kind : {Kind::Open, Kind::Rows, Kind::Close, Kind::Cancel}) {
-      for (bool malformed : {false, true}) {
-        if (malformed && kind != Kind::Close && kind != Kind::Cancel) continue;
+      for (bool other : {false, true}) {
+        if (other && kind == Kind::Rows) continue;
+        const bool resume = other && kind == Kind::Open, malformed = other && !resume;
         RawStage0 r(0, {}, {}, repeat_open);
         const auto epoch = r.l0->epoch();
         r.open(1, 0, 0, "{}");
@@ -3489,8 +3988,9 @@ void test_session_table() {
         }
         Outcome expected = Outcome::Silent;
         if (kind == Kind::Open) {
-          r.open(4, 0, 0, "{}");
-          if (phase != Phase::Absent) expected = Outcome::EpochError;
+          if (resume) r.open(4, flag::kResume, 0, offer(3, {}, prompt_of(3, 85)));
+          else r.open(4, 0, 0, "{}");
+          expected = phase != Phase::Absent ? Outcome::EpochError : resume ? Outcome::Ack : Outcome::Silent;
         } else if (kind == Kind::Rows) {
           r.send(kind, 2, phase == Phase::Decode ? 1 : 0, flag::kFinal, std::vector<uint8_t>(kModel.row_bytes), 1);
           expected = phase == Phase::Absent ? Outcome::EpochError : live ? Outcome::Token : Outcome::Silent;
@@ -3503,16 +4003,21 @@ void test_session_table() {
           // The reason stage 1 gives is the table's (Code::kProtocol), not a lost connection's.
           ok &= r.s1->link->stats().last_failure == "invalid session transition";
           ok &= open_count(r, 0) == 0;
+          // Neither conversation got an ERROR of its own, and the next connection serves.
+          ok &= serves(r, epoch) && r.inbox[1].empty() && r.inbox[2].empty();
+          const auto s = r.s1->link->stats();
+          ok &= s.releases == 1 && s.connections == 2;
         } else {
           const bool got = r.answer(2, expected == Outcome::Silent ? Ms(80) : Ms(2000), &m);
           if (expected == Outcome::Silent) ok &= !got;
+          if (expected == Outcome::Ack) ok &= got && m.h.kind == Kind::Ack && m.h.step == 0;
           if (expected == Outcome::Token) ok &= got && m.h.kind == Kind::Token;
           if (expected == Outcome::SessionError) ok &= got && Code(error_code(m)) == Code::kProtocol;
           const int count = kind == Kind::Open || expected == Outcome::Token ? 2 : 1;
           ok &= open_count(r, count) == count && sibling_step(r, 1) && r.l0->epoch() == epoch;
         }
         expect(ok, "session table: state " + std::to_string(int(phase)) + ", " + kind_name(kind) +
-                       (malformed ? " malformed" : " valid"));
+                       (malformed ? " malformed" : resume ? " RESUME" : " valid"));
       }
     }
   }
@@ -4479,11 +4984,25 @@ void test_draft_position() {
   g_context = 1 << 20;
 }
 
+// The OPEN and ROWS frames stage 1 has read, in the order of the wire. A frame whose payload is still on its way is read
+// again: it counts once.
+std::mutex g_wire_mu;
+std::vector<Header> g_wire;
+bool wire_order(const uint8_t* bytes, Header* h) {
+  if (!decode(bytes, h)) return false;
+  if (h->kind != Kind::Open && h->kind != Kind::Rows) return true;
+  std::lock_guard lock(g_wire_mu);
+  if (g_wire.empty() || g_wire.back().seq != h->seq) g_wire.push_back(*h);
+  return true;
+}
+
 // OPENs reach admission in the order of their numbers: with a conversation decoding, an OPEN of a thousand fragments
 // and then one of a single fragment are queued at once; stage 1 opens both in that order and all three complete on the
 // one connection. Fresh OPENs (a skipped member as padding) and RESUME ones (trailing space, the grammar's only slack),
-// with drafts and with a store.
+// with drafts and with a store. The writer is held at the long OPEN's first fragment until the other messages are
+// queued, and again inside its last one: the sibling's row has passed between them and the later OPEN has not begun.
 void test_open_order() {
+  const FaultsOnly quiet(Ms(100));  // the writer is held: no PING goes out
   g_fragment = 4096;
   const auto p = prompt_of(kReuseChunk, 81), q = prompt_of(kReuseChunk, 82), d = prompt_of(kReuseChunk, 83);
   struct Case {
@@ -4493,8 +5012,39 @@ void test_open_order() {
   };
   for (const Case& c : {Case{"fresh", 0, 0, 0}, Case{"fresh, drafted", 0, 3, 0},
                         Case{"RESUME, no store", 0, 0, flag::kResume}, Case{"RESUME, a store", size_t(1) << 20, 0, flag::kResume}}) {
-    RawStage0 r(c.budget, c.k ? never(p) : Drafter{});
+    std::promise<void> first_go, last_go;
+    std::atomic<bool> at_first{false}, in_last{false};
+    const auto writer = [&, first = first_go.get_future().share(), last = last_go.get_future().share()](
+                            SSL* ssl, const void* bytes, int size) {
+      Header h;
+      if (size <= int(kHeaderBytes) + 1 || !decode(static_cast<const uint8_t*>(bytes), &h) || h.kind != Kind::Open ||
+          h.session != 2) {
+        return SSL_write(ssl, bytes, size);
+      }
+      if (!at_first.exchange(true)) first.wait();
+      if (h.flags & flag::kMore) return SSL_write(ssl, bytes, size);
+      const int n = SSL_write(ssl, bytes, int(kHeaderBytes) + 1);  // the last fragment's header and one byte of it
+      if (n > 0) {
+        in_last = true;
+        last.wait();
+      }
+      return n;
+    };
+    {
+      std::lock_guard lock(g_wire_mu);
+      g_wire.clear();
+    }
+    RawStage0 r(c.budget, c.k ? never(p) : Drafter{}, {}, wire_order, decode, writer);
     const uint32_t e = r.l0->epoch();
+    // The place on the wire of the first frame `is` holds for; past the end: none yet.
+    const auto place = [](const std::function<bool(const Header&)>& is) {
+      std::lock_guard lock(g_wire_mu);
+      return size_t(std::find_if(g_wire.begin(), g_wire.end(), is) - g_wire.begin());
+    };
+    const auto on_wire = [](const std::function<bool(const Header&)>& is) {
+      std::lock_guard lock(g_wire_mu);
+      return std::any_of(g_wire.begin(), g_wire.end(), is);
+    };
     const auto payload = [&](const std::vector<uint32_t>& t, size_t pad) {
       if (c.flags) return bytes_of(offer(t.size(), {}, t) + std::string(pad, ' '));
       std::vector<uint8_t> out = open_payload(t, c.k, 4096);
@@ -4528,9 +5078,23 @@ void test_open_order() {
     std::vector<uint8_t> row(batch.size() * kModel.row_bytes);
     r.st0.read_rows(row.data());
     const bool sent = r.send(Kind::Open, 2, 0, c.flags, std::move(big)) == Code::kNone &&
+                      observed([&] { return at_first.load(); }) &&
                       r.send(Kind::Open, 3, 0, c.flags, std::move(small)) == Code::kNone &&
                       r.send(Kind::Rows, 1, n, flag::kFinal | (c.k ? flag::kDraft : 0), std::move(row),
                              uint32_t(batch.size())) == Code::kNone;
+    first_go.set_value();
+    const auto last_of_2 = [](const Header& h) { return h.session == 2 && !(h.flags & flag::kMore); };
+    const auto row_of_1 = [&](const Header& h) { return h.session == 1 && h.kind == Kind::Rows && h.step == n; };
+    const auto open_3 = [](const Header& h) { return h.session == 3; };
+    const bool partial = observed([&] { return in_last && on_wire(last_of_2); }, Ms(20000));
+    const size_t passed = place(row_of_1), behind = place(open_3), end = place(last_of_2);
+    const int open = r.s1->model.open_count();  // neither OPEN is admitted before its last byte
+    last_go.set_value();
+    expect(sent && partial && passed > place([](const Header& h) { return h.session == 2; }) && passed < end,
+           std::string("open order, ") + c.what + ": the decoding sibling's row passes between the fragments of OPEN 2");
+    expect(partial && open == 1 && behind > end,
+           std::string("open order, ") + c.what + ": OPEN 3 has not begun while the last fragment of OPEN 2 is half written (" +
+               std::to_string(open) + " open, frames " + std::to_string(end) + " and " + std::to_string(behind) + ")");
     for (uint32_t s : {2u, 3u}) {
       r.st0.open(s);
       ok = acked(s) && ok;
@@ -4613,6 +5177,7 @@ struct Sibling {
     return id && step(r);
   }
   bool step(RawStage0& r) {
+    if (!id) return false;  // its OPEN was refused
     Header h;
     h.kind = Kind::Rows;
     h.session = id;
@@ -4629,20 +5194,33 @@ struct Sibling {
   }
 };
 
+// Why each end's last connection ended, in its own words (an end that was told to stop first ends, then says so).
+std::string ends_say(RawStage0& r) {
+  soon([&] { return r.l0->stats().epoch == r.l0->epoch(); });
+  return "stage 0: " + r.l0->stats().last_failure + "; stage 1: " + r.s1->link->stats().last_failure;
+}
+
 // Every place of stage 1 is free but `held`: that many more conversations open, one past them is refused, all close.
-bool refills(RawStage0& r, int held) {
+// Returns what went wrong. An OPEN that the link itself refuses has no conversation: nothing is sent for it.
+std::string refills(RawStage0& r, int held) {
   std::vector<uint32_t> ids;
   const int cap = int(r.s1->places());
-  for (int i = held; i < cap; ++i) ids.push_back(open_next(r));
-  bool ok = holds(r, cap);
-  const uint32_t extra = open_next(r);
+  for (int i = held; i <= cap; ++i) {  // the last one is past the places
+    if (i == cap && !holds(r, cap)) return "a place was lost: " + std::to_string(r.s1->model.open_count()) + " open";
+    ids.push_back(open_next(r));
+    if (!ids.back()) return "the link refused an OPEN, its connection had ended (" + ends_say(r) + ")";
+  }
+  const uint32_t extra = ids.back();
+  ids.pop_back();
   Message m;
-  ok = ok && r.answer(extra, Ms(2000), &m) && Code(error_code(m)) == Code::kOom;
+  if (!r.answer(extra, Ms(2000), &m) || Code(error_code(m)) != Code::kOom) return "no refusal past the last place";
+  bool quiet = true;
   for (uint32_t id : ids) {
-    ok = ok && r.inbox[id].empty();
+    quiet &= r.inbox[id].empty();
     r.send(Kind::Close, id, 0, 0);
   }
-  return ok && holds(r, held);
+  if (!quiet) return "an answer nobody asked for";
+  return holds(r, held) ? "" : "a closed conversation kept its place";
 }
 
 // The pair serves again by itself: a new conversation answers on a connection other than `not_epoch`.
@@ -4664,19 +5242,6 @@ struct Swept {
   std::string bad;  // the first trial that went wrong, or the places that were met and never failed
 };
 
-// A place as offsets into its binaries, for addr2line.
-std::string site_name(const AllocSite& s) {
-  std::string out;
-  for (const auto& pc : s.pc) {
-    const char* const base = pc ? binary_of(pc) : nullptr;
-    if (!base) break;
-    char b[64];
-    std::snprintf(b, sizeof(b), " %s+%zx", own_code(pc) ? "" : "lib", size_t(static_cast<char*>(pc.load()) - base));
-    out += b;
-  }
-  return out;
-}
-
 bool faulted() { return g_faults > 0; }
 
 // Forgets every place. A sweep that does not call it adds its places to those of the sweeps before it.
@@ -4694,7 +5259,7 @@ std::string unfailed(int* met) {
   for (const AllocSite& s : g_sites) {
     if (!s.key || !s.met) continue;
     ++*met;
-    if (!s.ever) out += "\n  never failed in any sweep: role " + std::to_string(s.role) + site_name(s);
+    if (!s.ever) out += "\n  never failed in any sweep: role " + std::to_string(s.role) + place_name(s.pc);
   }
   return out;
 }
@@ -4741,7 +5306,8 @@ Swept sweep(bool lasting, const std::function<std::string()>& trial, std::thread
     if (out.bad.empty()) continue;
     std::string at = faulted() ? "" : "no fault";
     for (const SiteRun& f : g_failed) {
-      if (f.site >= 0) at += (at.empty() ? "failing" : ", then") + site_name(g_sites[f.site]) + " (run " + std::to_string(f.run) + ")";
+      if (f.site < 0) continue;
+      at += (at.empty() ? "failing" : ", then") + place_name(g_sites[f.site].pc) + " (run " + std::to_string(f.run) + ")";
     }
     out.bad = at + ": " + out.bad;
   }
@@ -4757,7 +5323,7 @@ Swept sweep(bool lasting, const std::function<std::string()>& trial, std::thread
     if (s.role == kOther && n) {
       kinds.insert(kind_of(int(&s - g_sites)));
     }
-    if (!n) missed += "\n  never failed:" + site_name(s);
+    if (!n) missed += "\n  never failed:" + place_name(s.pc);
   }
   if (out.bad.empty()) out.bad = missed;
   out.others = int(kinds.size());
@@ -4776,6 +5342,549 @@ bool released_once(RawStage0& r) {
   return s.connections == s.releases + 1;
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// A connection that ends while stage 1 holds two conversations that both ran on it.
+
+// How long a candidate may keep its place, and until when `stage`'s present one may.
+constexpr Ms kCandidate{5000};
+std::chrono::steady_clock::time_point candidate_due(Link& stage) {
+  std::lock_guard lock(stage.*Private<std::mutex Link::*>::get());
+  return stage.*Private<std::chrono::steady_clock::time_point Link::*>::get();
+}
+
+// Another end for it, in the races that are not about the time: a slow machine must not run into it.
+void candidate_until(Link& stage, std::chrono::steady_clock::time_point end) {
+  std::lock_guard lock(stage.*Private<std::mutex Link::*>::get());
+  stage.*Private<std::chrono::steady_clock::time_point Link::*>::get() = end;
+}
+
+// Stage 1 is inside a model run when its connection is lost, so the release of both sessions waits. Meanwhile a
+// candidate waits for its place and a second one is refused, or its time runs out, or the stage is stopped. Whatever
+// comes, nothing is adopted before both sessions are released, once. The time is the one the stage set itself, and the
+// test waits for it: the dialer gives nothing up for an hour (FaultsOnly), so only that time can end the candidate.
+void test_pending_sessions() {
+  const FaultsOnly quiet(Ms(100));
+  enum class Race { Second, Expiry, Stop };
+  for (auto race : {Race::Second, Race::Expiry, Race::Stop}) {
+    const std::string name = std::string("pending sessions, ") +
+                             (race == Race::Second ? "second candidate: " : race == Race::Expiry ? "expiry: " : "stop: ");
+    std::promise<void> release;
+    auto gate = release.get_future().share();
+    std::atomic<bool> hold{false}, held{false};
+    RawStage0 r(0, {}, [&](const StageServer&) {
+      if (hold.exchange(false)) {
+        held = true;
+        gate.wait();
+      }
+    });
+    Link& stage = *r.s1->link;
+    Sibling a, b;
+    expect(a.open(r) && b.open(r) && a.step(r) && holds(r, 2), name + "two conversations run");
+    const auto start = stage.stats();
+    hold = true;
+    r.send(Kind::Rows, b.id, b.at, flag::kFinal, std::vector<uint8_t>(kModel.row_bytes), 1);
+    expect(observed([&] { return held.load(); }), name + "one of them is inside its model run");
+    r.l0->stop();
+    expect(observed([&] { return !stage.epoch(); }), name + "the connection is lost");
+    // What must not change until the run ends.
+    const auto waits = [&] {
+      const auto s = stage.stats();
+      return !stage.epoch() && s.connections == start.connections && s.releases == start.releases &&
+             r.s1->model.open_count() == 2;
+    };
+    const auto dial = config(0, false, r.k0, r.k1, stage.port());
+    const auto dialled = std::chrono::steady_clock::now();
+    Link first(dial);
+    std::chrono::steady_clock::time_point due, seen;
+    uint32_t candidate = 0;
+    const bool pending = observed([&] {
+      candidate = first.epoch();
+      if (!candidate || stage.stats().pending != candidate) return false;
+      due = candidate_due(stage);
+      seen = std::chrono::steady_clock::now();
+      if (race != Race::Expiry) candidate_until(stage, seen + std::chrono::hours(1));
+      return stage.stats().pending == candidate;
+    }, Ms(20000));
+    expect(pending && waits(), name + "the candidate waits, both sessions are still there");
+    expect(due >= dialled + kCandidate && due <= seen + kCandidate, name + "its time ends 5 s after it came");
+    if (race == Race::Stop) {
+      auto stopped = std::async(std::launch::async, [&] { r.s1->server->stop(); });
+      expect(observed([&] { return first.epoch() != candidate; }) &&
+                 stopped.wait_for(Ms(0)) == std::future_status::timeout && waits(),
+             name + "the candidate is closed, the stop waits for the run");
+      release.set_value();
+      stopped.get();
+      const auto s = stage.stats();
+      expect(r.s1->model.open_count() == 0 && s.releases == start.releases + 1 && s.connections == start.connections &&
+                 !s.pending && !stage.epoch(),
+             name + "both sessions are released once, nothing is adopted");
+      continue;
+    }
+    if (race == Race::Second) {
+      Link second(dial);
+      expect(observed([&] { return !second.stats().last_failure.empty(); }) && second.stats().connections == 0 &&
+                 stage.stats().pending == candidate && first.epoch() == candidate && waits(),
+             name + "it is refused, the first keeps its place");
+      second.stop();
+    } else {
+      expect(observed([&] { return stage.stats().pending != candidate && first.epoch() != candidate; }, Ms(20000)) &&
+                 std::chrono::steady_clock::now() >= due && waits(),
+             name + "the candidate is closed, both sessions stay until the run ends");
+    }
+    release.set_value();
+    uint32_t now = 0;
+    const bool up = observed([&] { return (now = stage.epoch()) && first.epoch() == now; }, Ms(20000));
+    const auto s = stage.stats();
+    expect(up && r.s1->model.open_count() == 0 && s.releases == start.releases + 1 &&
+               s.connections == start.connections + 1,
+           name + "both sessions are released once, before the new connection");
+    expect(now && now != start.epoch && (now == candidate) == (race == Race::Second),
+           name + (race == Race::Second ? "the first candidate is adopted" : "a fresh candidate is adopted"));
+    Standin model(0, 0, kReuseChunk);
+    Driver driver(model, &first);
+    const auto prompt = prompt_of(9, 86);
+    const auto answer = driver.generate(prompt, gen(3));
+    expect(answer.end == Answer::End::kMaxNew && answer.tokens == standin::reference(kModel, prompt, 3),
+           name + "the next request answers (" + answer.why + ")");
+  }
+}
+
+// Since `before` this end lost one connection, released it once and is on the one after it.
+bool acknowledged_once(const LinkStats& before, const LinkStats& now) {
+  return now.epoch && now.epoch != before.epoch && now.releases == before.releases + 1 &&
+         now.connections == before.connections + 1;
+}
+
+// Threads blocked in the link's wait_up(). The count changes under the link's mutex, which the wait alone lets go of.
+uint32_t waiting_up(Link& link) {
+  std::lock_guard lock(link.*Private<std::mutex Link::*>::get());
+  return link.*Private<uint32_t Link::*>::get();
+}
+
+// The connection is lost with two conversations that ran on it, while no request reads the driver's link: an idle
+// driver whose thread is in wait_up(), and one that is blocked in a send while another waits for its answer.
+void test_sibling_loss() {
+  {
+    const std::string name = "sibling loss, idle in wait_up: ";
+    const FaultsOnly quiet(Ms(5));
+    std::promise<void> release;
+    std::atomic<bool> hold{false}, held{false};
+    RawStage0 r(0, {}, {}, decode, decode,
+                [&, gate = release.get_future().share()](SSL* ssl, const void* bytes, int size) {
+      if (hold.exchange(false)) {
+        held = true;
+        gate.wait();
+      }
+      return SSL_write(ssl, bytes, size);
+    });
+    Standin model(0, 0, kReuseChunk);
+    Driver driver(model, r.l0.get());
+    Sibling a, b;
+    expect(a.open(r) && b.open(r) && a.step(r) && b.step(r) && holds(r, 2), name + "two conversations run");
+    // The link's own thread is held at its next PING: the loss is asked for, and a thread is in wait_up() before any
+    // end acts on it.
+    hold = true;
+    expect(observed([&] { return held.load(); }), name + "the link's thread is held");
+    const auto driver_was = r.l0->stats(), stage_was = r.s1->link->stats();
+    r.l0->abort_epoch(a.epoch);
+    auto up = std::async(std::launch::async, [&] { return r.l0->wait_up(Ms(20000)) ? r.l0->epoch() : 0; });
+    expect(observed([&] { return waiting_up(*r.l0) == 1; }, Ms(10000)) &&
+               up.wait_for(Ms(0)) == std::future_status::timeout &&
+               r.l0->stats().releases == driver_was.releases && r.s1->link->stats().releases == stage_was.releases &&
+               r.s1->model.open_count() == 2,
+           name + "a thread is blocked in wait_up(), nothing is released yet");
+    release.set_value();
+    // The new connection wakes it, not the end of its own 20 s.
+    const bool woke = up.wait_for(Ms(10000)) == std::future_status::ready;
+    const uint32_t now = up.get();
+    expect(woke && now && now != a.epoch, name + "the waiting thread gets the new connection");
+    const auto once = [&] {
+      return acknowledged_once(driver_was, r.l0->stats()) && acknowledged_once(stage_was, r.s1->link->stats()) &&
+             both_up(r, a.epoch);
+    };
+    expect(observed(once) && r.l0->epoch() == now, name + "each end acknowledges the loss once");
+    expect(model.open_count() == 0 && r.s1->model.open_count() == 0, name + "both models are empty");
+    Header h;
+    h.kind = Kind::Rows;
+    h.rows = 1;
+    h.flags = flag::kFinal;
+    bool lost = true;
+    for (const Sibling* s : {&a, &b}) {
+      h.session = s->id;
+      h.step = s->at;
+      lost &= r.l0->send(s->epoch, h, std::vector<uint8_t>(kModel.row_bytes), Ms(100)) == Code::kPeerLost;
+    }
+    expect(lost, name + "both old conversations end with peer_lost");
+    const auto prompt = prompt_of(9, 87);
+    const auto answer = driver.generate(prompt, gen(3));
+    expect(answer.end == Answer::End::kMaxNew && answer.tokens == standin::reference(kModel, prompt, 3) && once(),
+           name + "the next request answers on that connection (" + answer.why + ")");
+  }
+  const std::string name = "sibling loss, blocked in send: ";
+  const FaultsOnly quiet(Ms(100));
+  std::promise<void> release;
+  auto gate = release.get_future().share();
+  std::atomic<bool> held{false};
+  std::atomic<Standin*> stage1{nullptr};
+  uint64_t ran = 0;
+  g_window = kModel.row_bytes * kReuseChunk;
+  // Stage 1 stops at the end of the first full chunk: the long prompt's, the other conversation runs single rows.
+  RawStage0 r(0, {}, [&](const StageServer&) {
+    const uint64_t rows = stage1.load()->rows_run() - ran;
+    ran += rows;
+    if (rows == kReuseChunk && !held.exchange(true)) gate.wait();
+  });
+  g_window = 0;
+  stage1 = &r.s1->model;
+  Standin sibling_model(0, 0, kReuseChunk), model(0, 0, kReuseChunk);
+  Driver sibling(sibling_model, r.l0.get()), driver(model, r.l0.get());
+  GenerateConfig endless = gen(1000000), few = gen(3);
+  endless.chunk_deadline = endless.decode_deadline = few.chunk_deadline = few.decode_deadline = Ms(20000);
+  auto answering = std::async(std::launch::async, [&] { return sibling.generate(prompt_of(1, 88), endless); });
+  expect(observed([&] { return sibling_model.rows_run() > 4; }), name + "a conversation is decoding");
+  const auto prompt = prompt_of(32, 89);
+  auto sending = std::async(std::launch::async, [&] { return driver.generate(prompt, few); });
+  // Three chunks computed, the window full of the second: the third cannot be sent before stage 1 goes on.
+  expect(observed([&] { return held && model.rows_run() == 3 * kReuseChunk && r.l0->stats().blocked_sends == 1; }) &&
+             r.s1->model.open_count() == 2,
+         name + "the other one waits for credit, both ran on stage 1");
+  const auto driver_was = r.l0->stats(), stage_was = r.s1->link->stats();
+  r.l0->abort_epoch(driver_was.epoch);
+  const bool woke = sending.wait_for(Ms(10000)) == std::future_status::ready &&
+                    answering.wait_for(Ms(10000)) == std::future_status::ready;
+  expect(woke && r.s1->link->stats().releases == stage_was.releases && r.s1->model.open_count() == 2,
+         name + "the loss ends both requests while stage 1 is still inside its run");
+  release.set_value();
+  for (auto* request : {&sending, &answering}) {
+    const auto a = request->get();
+    expect(a.end == Answer::End::kFailed && a.code == Code::kPeerLost,
+           name + (request == &sending ? "the blocked" : "the waiting") + " request ends with peer_lost (" + a.why + ")");
+  }
+  const auto once = [&] {
+    return acknowledged_once(driver_was, r.l0->stats()) && acknowledged_once(stage_was, r.s1->link->stats()) &&
+           both_up(r, driver_was.epoch);
+  };
+  expect(observed(once), name + "each end acknowledges the loss once");
+  expect(sibling_model.open_count() == 0 && model.open_count() == 0 && r.s1->model.open_count() == 0,
+         name + "every model is empty");
+  const auto answer = driver.generate(prompt, few);
+  expect(answer.end == Answer::End::kMaxNew && answer.tokens == standin::reference(kModel, prompt, 3) && once(),
+         name + "the next request answers on that connection (" + answer.why + ")");
+}
+
+// Stage 1 has taken a conversation's rows from the link when the connection is lost, and has not looked at them: they
+// are of a connection that ended, so they are not run, although both sessions are still there. Nothing public stands
+// between the two steps, so the test holds the lock that stage 1 takes next.
+void test_stale_epoch() {
+  const FaultsOnly quiet(Ms(100));
+  PausedCleanup before;  // called ahead of the stage's own release, which then cannot come first
+  auto entered = before.entered.get_future();
+  RawStage0 r(0, {}, {}, stage_reads, driver_reads);
+  Link& stage = *r.s1->link;
+  Sibling a, b;
+  expect(a.open(r) && b.open(r) && a.step(r) && b.step(r) && holds(r, 2), "stale epoch: two conversations run");
+  stage.attach(before);
+  auto& owners = stage.*link_owners();
+  std::rotate(owners.begin(), owners.end() - 1, owners.end());
+  const auto start = stage.stats();
+  const uint64_t rows = r.s1->model.rows_run();
+  const int rewinds = r.s1->model.rewinds();
+  std::unique_lock busy((*r.s1->server).*Private<std::mutex StageServer::*>::get());
+  g_credit = 0;
+  g_credit_of = b.id;
+  r.send(Kind::Rows, b.id, b.at, flag::kFinal, std::vector<uint8_t>(kModel.row_bytes), 1);
+  expect(observed([&] { return g_credit == kModel.row_bytes; }), "stale epoch: stage 1 has taken the rows");
+  g_credit_of = 0;
+  r.l0->abort_epoch(a.epoch);
+  expect(entered.wait_for(Ms(20000)) == std::future_status::ready && !stage.epoch(), "stale epoch: their connection is lost");
+  busy.unlock();
+  // An event that means nothing: once it is gone, stage 1 is done with the rows and asks its link for more.
+  std::mutex& mu = stage.*Private<std::mutex Link::*>::get();
+  std::list<Event>& events = stage.*Private<std::list<Event> Link::*>::get();
+  {
+    std::lock_guard lock(mu);
+    events.emplace_back().type = Event::Type::kUp;
+  }
+  expect(observed([&] {
+    std::lock_guard lock(mu);
+    return events.empty();
+  }), "stale epoch: stage 1 went on");
+  expect(r.s1->model.rows_run() == rows && r.s1->model.rewinds() == rewinds && r.s1->model.open_count() == 2,
+         "stale epoch: the old rows are neither run nor rewound");
+  before.resume.set_value();
+  expect(both_up(r, a.epoch) && holds(r, 0) && stage.stats().releases == start.releases + 1,
+         "stale epoch: both sessions are released once");
+  expect(serves(r, a.epoch) && r.inbox[a.id].empty() && r.inbox[b.id].empty(),
+         "stale epoch: no answer to the old rows, the new connection serves");
+  stage.detach(before);
+}
+
+bool last(const Header& h) { return !(h.flags & flag::kMore); }  // its message ends with this frame
+
+// One rule of the link broken in a frame of a second conversation, as stage 1 reads it.
+std::atomic<bool (*)(Header&)> g_break{nullptr};
+bool broken_frame(const uint8_t* bytes, Header* h) {
+  if (!decode(bytes, h)) return false;
+  const auto change = g_break.load();
+  return !change || h->session < 2 || change(*h);
+}
+
+// The DOWN record of the connection that `lose` ends: its code and its reason. A link with owners discards the record
+// in the step that writes it, so `stage` keeps this one as a link without owners does; they stay registered and release
+// as ever. The caller holds that release back: until then no other connection comes and stage 1 takes no event.
+template <class Lose>
+Event down_record(Link& stage, Lose lose) {
+  std::mutex& mu = stage.*Private<std::mutex Link::*>::get();
+  std::list<Event>& events = stage.*Private<std::list<Event> Link::*>::get();
+  size_t& owners = stage.*Private<size_t Link::*>::get();
+  std::unique_lock lock(mu);
+  const size_t before = std::exchange(owners, 0);
+  lock.unlock();
+  lose();
+  Event down;
+  observed([&] {
+    std::lock_guard look(mu);
+    const auto is_down = [](const Event& e) { return e.type == Event::Type::kDown; };
+    const auto it = std::find_if(events.begin(), events.end(), is_down);
+    if (it == events.end()) return false;
+    down = std::move(*it);
+    events.clear();  // what the link itself discards for its owners
+    return true;
+  }, Ms(10000));
+  lock.lock();
+  owners = before;
+  return down;
+}
+
+// Every rule a frame can break ends the connection with protocol_error, so both conversations end with it: the one that
+// broke it and its sibling, which is decoding: stage 1 is inside its row. No conversation gets an ERROR of its own, and
+// the next connection serves.
+void test_stage_violations() {
+  const FaultsOnly quiet(Ms(100));
+  g_fragment = kModel.row_bytes;  // one row a fragment
+  g_window = 1000;                // the largest message: an OPEN of 1000 bytes crosses in four fragments
+  enum class Say { Rows, Row, Open, Close };  // a chunk of two rows, of one; that OPEN; a CLOSE
+  struct Case {
+    const char* what;
+    Say say;
+    bool (*change)(Header&);
+    std::string why;
+  };
+  const std::string rule = "protocol error: ";
+  const std::vector<Case> cases = {
+      {"a gap between a chunk's fragments", Say::Rows, [](Header& h) { h.step += last(h); return true; },
+       rule + "ROWS fragment at 2, expected 1"},
+      {"a position that changes inside an OPEN", Say::Open, [](Header& h) { h.step += last(h); return true; },
+       rule + "OPEN fragment at 1, expected 0"},
+      {"another kind inside a message", Say::Open, [](Header& h) { if (last(h)) h.kind = Kind::Close; return true; },
+       rule + "a fragment of another kind inside a message"},
+      {"flags changed inside a message", Say::Open, [](Header& h) { if (last(h)) h.flags |= flag::kResume; return true; },
+       rule + "flags changed inside a message"},
+      {"rows changed inside a message", Say::Open, [](Header& h) { h.rows += last(h); return true; },
+       rule + "rows changed inside a message"},
+      // The 24 bytes more are the start of the next frame.
+      {"a message above the largest", Say::Open, [](Header& h) { h.bytes = kModel.row_bytes; return true; },
+       rule + "message above the largest allowed"},
+      {"ROWS without rows", Say::Row, [](Header& h) { h.rows = 0; return true; }, rule + "ROWS of 0 rows in 256 bytes"},
+      {"ROWS bytes that are not its rows", Say::Row, [](Header& h) { h.rows = 2; return true; },
+       rule + "ROWS of 2 rows in 256 bytes"},
+      {"ROWS past the largest position", Say::Row, [](Header& h) { h.step = UINT64_MAX; return true; },
+       rule + "ROWS past the largest position"},
+      {"a TOKEN to stage 1", Say::Close, [](Header& h) { h.kind = Kind::Token; return true; },
+       rule + "TOKEN in the wrong direction"},
+      {"an ACK to stage 1", Say::Close, [](Header& h) { h.kind = Kind::Ack; return true; },
+       rule + "ACK in the wrong direction"},
+      {"an ERROR to stage 1", Say::Close, [](Header& h) { h.kind = Kind::Error; return true; },
+       rule + "ERROR in the wrong direction"},
+      {"session 0", Say::Close, [](Header& h) { h.session = 0; return true; }, rule + "CLOSE for session 0"},
+      {"a second HELLO", Say::Close, [](Header& h) { h.kind = Kind::Hello; return true; },
+       rule + "a second HELLO on a connection"},
+      {"a PING in fragments", Say::Close, [](Header& h) { h.kind = Kind::Ping; h.flags = flag::kMore; return true; },
+       rule + "PING cannot be fragmented"},
+      {"a lost frame", Say::Close, [](Header& h) { ++h.seq; return true; }, "was due (lost or reordered)"},
+      {"another connection's number", Say::Close, [](Header& h) { ++h.epoch; return true; }, ", connection is "},
+      {"an unknown flag", Say::Close, [](Header& h) { h.flags = 1u << 9; return true; }, rule + "unknown flags"},
+      {"an unknown kind", Say::Close, [](Header& h) { h.kind = Kind(99); return true; }, rule + "unknown kind 99"},
+      {"another wire version", Say::Close, [](Header& h) { h.ver = 99; return true; }, rule + "wire version 99"},
+      {"a frame above one fragment", Say::Close, [](Header& h) { h.bytes = kModel.row_bytes + 1; return true; },
+       "frame of 257 bytes"},
+      {"bytes that are no frame", Say::Close, [](Header&) { return false; }, "bad magic"},
+  };
+  for (const Case& c : cases) {
+    std::promise<void> release;
+    std::atomic<bool> hold{false}, held{false};
+    RawStage0 r(0, {}, [&, gate = release.get_future().share()](const StageServer&) {
+      if (hold.exchange(false)) {
+        held = true;
+        gate.wait();
+      }
+    }, broken_frame);
+    Sibling s;
+    bool ok = s.open(r) && s.step(r);
+    const uint32_t other = open_next(r);
+    ok &= other && holds(r, 2);
+    hold = true;
+    ok &= r.send(Kind::Rows, s.id, s.at, flag::kFinal, std::vector<uint8_t>(kModel.row_bytes), 1) == Code::kNone &&
+          observed([&] { return held.load(); });
+    const Event down = down_record(*r.s1->link, [&] {
+      g_break = c.change;
+      if (c.say == Say::Open) {
+        ok &= open_next(r, std::vector<uint8_t>(1000, ' ')) != 0;
+      } else {
+        const uint32_t rows = c.say == Say::Rows ? 2 : c.say == Say::Row ? 1 : 0;
+        std::vector<uint8_t> bytes(rows * kModel.row_bytes);
+        ok &= r.send(rows ? Kind::Rows : Kind::Close, other, 0, 0, std::move(bytes), rows) == Code::kNone;
+      }
+    });
+    g_break = nullptr;
+    ok &= down.type == Event::Type::kDown && down.epoch == s.epoch && down.code == Code::kProtocol &&
+          down.why.find(c.why) != std::string::npos && r.s1->model.open_count() == 2;
+    release.set_value();
+    ok &= observed([&] { return r.s1->link->stats().releases == 1 && r.l0->epoch() != s.epoch; }) && holds(r, 0) &&
+          serves(r, s.epoch) && released_once(r) && r.s1->link->stats().releases == 1;
+    for (const auto& [id, answers] : r.inbox) ok &= answers.empty();
+    expect(ok, std::string("stage violations, ") + c.what + ": both conversations end with the connection, the next one " +
+                   "serves (" + code_name(down.code) + ", " + down.why + ")");
+  }
+  g_fragment = 0;
+  g_window = 0;
+}
+
+// One allocation behind a chain of calls that `path` names bit by bit, one place a path: whether it failed. The two
+// functions are called through a volatile table and end differently, so no compiler inlines, merges or skips a call.
+int left_call(unsigned path, int calls);
+int right_call(unsigned path, int calls);
+int (*volatile g_step[2])(unsigned, int) = {left_call, right_call};
+int fails_behind(unsigned path, int calls) {
+  if (calls > 0) return g_step[path & 1](path >> 1, calls - 1);
+  try {
+    ::operator delete(::operator new(1));
+    return 0;
+  } catch (const std::bad_alloc&) {
+    return 1;
+  }
+}
+int left_call(unsigned path, int calls) { return fails_behind(path, calls) ? 1 : 0; }
+int right_call(unsigned path, int calls) { return fails_behind(path, calls) ? 2 : 0; }
+
+// The sweep's own rule: no place is met and left out, however many one trial meets, and whichever thread fails first.
+void test_sweep_places() {
+  Spared spared;
+  forget_sites();
+  constexpr unsigned kPlaces = 200, kRounds = 256, kThreads = 4;
+  bool first = true;  // only the first trial meets the places
+  Swept w = sweep(false, [&]() -> std::string {
+    arm();
+    if (std::exchange(first, false)) {
+      std::thread([&] { for (unsigned i = 0; i < kPlaces; ++i) fails_behind(i, 8); }).join();
+    }
+    Spared::calm();
+    return "";
+  });
+  expect(w.sites == int(kPlaces) && w.bad.empty(), "sweep places: one trial met " + std::to_string(w.sites) +
+                                                       " new places and failed each" + because(w.bad));
+  for (const bool lasting : {false, true}) {
+    bool handled = true;
+    w = sweep(lasting, [&]() -> std::string {
+      std::atomic<bool> done{false};
+      arm();
+      std::thread t([&] {
+        try {
+          ::operator delete(::operator new(1));
+        } catch (const std::bad_alloc&) {
+          std::this_thread::sleep_for(Ms(20));
+          done = true;
+        }
+      });
+      soon([] { return faulted(); }, Ms(50));
+      Spared::calm();
+      handled &= done || !faulted();
+      t.join();
+      return "";
+    });
+    expect(w.sites > 0 && handled, "sweep places: a trial's failures are handled before it looks");
+  }
+  // One failure that never ends, kept here: the wait for it ends and names it.
+  std::exception_ptr kept;
+  g_any_all = true;
+  std::thread([&] {
+    try {
+      ::operator delete(::operator new(1));
+    } catch (...) {
+      kept = std::current_exception();
+    }
+  }).join();
+  g_any_all = false;
+  const std::string left = unhandled(std::chrono::steady_clock::now() + Ms(50));
+  kept = nullptr;
+  // The place names this program's own frames (" +offset"). The first frame may be a library's: a sanitizer's
+  // backtrace() is its own interceptor, which returns from there (#2140).
+  const size_t place = left.find("; the last failure was at ");
+  expect(left.find("failures still alive: 1, allocations still being decided: 0;") == 0 && place != std::string::npos &&
+             left.find(" +", place) != std::string::npos &&
+             unhandled(std::chrono::steady_clock::now() + Ms(50)).empty(),
+         "sweep places: a failure that never ends is named" + because(left));
+  // Four threads allocate at the same moment, each round at places of its own that failed before; then with the first
+  // failure's thread out of memory, where one of the four fails and what the others met behind it does not count.
+  forget_sites();
+  for (const bool lasting : {false, true}) {
+    unsigned round = 0;
+    w = sweep(lasting, [&]() -> std::string {
+      std::atomic<unsigned> ready{0};
+      arm();
+      if (round < kRounds) {
+        std::vector<std::thread> threads;
+        for (unsigned t = 0; t < kThreads; ++t) {
+          threads.emplace_back([&, path = round * kThreads + t] {
+            for (++ready; ready < kThreads;) {}
+            fails_behind(path, 10);
+          });
+        }
+        for (std::thread& t : threads) t.join();
+        ++round;
+      }
+      Spared::calm();
+      return "";
+    });
+    expect(w.sites >= int(kRounds) && w.bad.empty(),
+           std::string("sweep places: threads that allocate at once, ") +
+               (lasting ? "out of memory from there on: " : "one fault: ") +
+               std::to_string(w.sites) + " places count and each failed" + because(w.bad));
+  }
+  forget_sites();
+}
+
+std::atomic<int> g_stall_ms{0};
+bool stalled_reads(const uint8_t* bytes, Header* h) {
+  if (const int ms = g_stall_ms.exchange(0)) std::this_thread::sleep_for(Ms(ms));
+  return decode(bytes, h);
+}
+
+// What a sweep reads from its pair is true: a link thread that got no processor for a while ends no connection there,
+// and where a connection has ended, that is what the check says.
+void test_sweep_pair() {
+  Spared spared;
+  {
+    const FaultsOnly faults(Ms(5));
+    RawStage0 r(0, {}, {}, stalled_reads);
+    const bool up = both_up(r);
+    const uint32_t e = r.l0->epoch();
+    g_stall_ms = 900;
+    const bool stalled = soon([] { return g_stall_ms == 0; });
+    std::this_thread::sleep_for(Ms(1000));
+    const std::string lost = refills(r, 0);
+    expect(up && stalled && r.l0->epoch() == e && lost.empty(),
+           "sweep pair: a stalled thread ends no connection" + because(lost));
+  }
+  RawStage0 r(0);
+  const bool up = both_up(r);
+  r.s1->link->stop();  // for good: no new connection comes up before the look
+  const bool down = soon([&] { return r.l0->epoch() == 0; });
+  const std::string lost = refills(r, 0);
+  expect(up && down && lost.find("the link refused an OPEN") == 0 && lost.find("(stage 0: ;") == std::string::npos,
+         "sweep pair: an ended connection is named" + because(lost));
+}
+
 // Every allocation on any link or server thread while one request crosses beside a sibling: a drafted OPEN, an OPEN with
 // reuse of a prompt stage 1 does not hold (it stores a point and evicts another), and one that resumes at a stored point.
 // Then the same with the thread out of memory from there on, so that the ERROR cannot be made either. Behind a failure
@@ -4784,7 +5893,7 @@ bool released_once(RawStage0& r) {
 void test_fault_sweep() {
   Spared spared;
   forget_sites();
-  g_ping = Ms(5);  // a PING, its PONG and its time fall into every trial
+  const FaultsOnly faults(Ms(5));
   struct Mode {
     const char* name;
     size_t budget;
@@ -4847,7 +5956,7 @@ void test_fault_sweep() {
                     stage_reads, driver_reads);
         g_server = r.s1->thread.get_id();
         std::string bad;
-        const auto check = [&](bool ok, const char* what) {
+        const auto check = [&](bool ok, const std::string& what) {
           if (!ok && bad.empty()) bad = what;
         };
         Message m;
@@ -4861,7 +5970,8 @@ void test_fault_sweep() {
           check(holds(r, 0), "a session stayed before the fault");
         }
         Sibling s;
-        check(s.open(r), "the sibling did not start");
+        const bool started = s.open(r);
+        check(started, "the sibling did not start (" + ends_say(r) + ")");
         const uint32_t e = r.l0->epoch();
         const uint64_t releases = r.s1->link->stats().releases;
         const uint64_t ran = r.s1->model.rows_run() - s.at;
@@ -4889,16 +5999,18 @@ void test_fault_sweep() {
           check(s.step(r) && r.inbox[id].empty(), "the sibling stopped, or a second answer came");
           check(r.s1->model.rows_run() - s.at - ran <= prompt.size(), "rows ran after the request had failed");
           check(r.l0->epoch() == e && r.s1->link->stats().releases == releases, "the connection did not stay");
-          check(refills(r, 1), "a place was lost");
+          const std::string lost = refills(r, 1);
+          check(lost.empty(), lost);
           r.send(Kind::Close, s.id, 0, 0);
           check(holds(r, 0), "the sibling did not close");
         } else {
           ++ended;
-          check(fired, "the connection ended without a fault");
+          check(fired, "the connection ended without a fault (" + ends_say(r) + ")");
           check(both_up(r, e), "the pair did not reconnect by itself");
           check(r.s1->link->stats().releases > releases && released_once(r) && holds(r, 0),
                 "the ended connection's sessions were not released once");
-          check(refills(r, 0), "a place was lost with the connection");
+          const std::string lost = refills(r, 0);
+          check(lost.empty(), "with the connection: " + lost);
         }
         if (r.s1->reuse) {  // read while stage 1 has nothing to do
           check(r.s1->reuse->region_in_use() == r.s1->reuse->bytes(), "the store lost a part of its memory");
@@ -4919,14 +6031,13 @@ void test_fault_sweep() {
   int met = 0;
   const std::string never = unfailed(&met);
   expect(met > 0 && never.empty(), "fault sweep: each of the " + std::to_string(met) + " places met failed" + because(never));
-  g_ping = Ms(100);
 }
 
 // Every allocation on any link thread while a lost connection is replaced (dialing, both handshakes, the handoff,
 // adoption, the first PINGs): the pair comes back with nothing from outside, whatever thread it hit.
 void test_reconnect_sweep() {
   Spared spared;
-  g_ping = Ms(5);
+  const FaultsOnly faults(Ms(5));
   const Swept w = sweep(false, [&]() -> std::string {
     RawStage0 r(0, {}, {}, stage_reads, driver_reads);
     g_server = r.s1->thread.get_id();
@@ -4946,7 +6057,7 @@ void test_reconnect_sweep() {
     if (!up) return "no new connection within 3 s of the last failed allocation";
     if (!serves(r, e)) return "the new connection did not serve";
     if (!holds(r, 0) || r.s1->link->stats().releases == releases || !released_once(r)) return "the old session stayed";
-    return refills(r, 0) ? "" : "a place was lost";
+    return refills(r, 0);
   });
   expect(w.bad.empty(), "reconnect sweep: " + counted(w) + "each time the pair came back" + because(w.bad));
   expect(w.others == 2 && w.on[kIo0] && w.on[kIo1],
@@ -4957,7 +6068,6 @@ void test_reconnect_sweep() {
   const std::string never = unfailed(&met);
   expect(met >= w.sites && never.empty(), "reconnect sweep: each of the " + std::to_string(met) +
                                               " places this and the fault sweep met failed" + because(never));
-  g_ping = Ms(100);
 }
 
 // Stage 1 is inside a model run when its connection is lost, and the dialer comes back twelve times before the run ends:
@@ -5009,7 +6119,8 @@ void test_sustained_oom() {
   expect(both_up(*r) && r->s1->link->stats().releases == start.releases + 1,
          "sustained oom: memory is back and so is the pair");
   Sibling t;
-  expect(refills(*r, 0) && t.open(*r) && t.step(*r), "sustained oom: every place serves again");
+  const std::string lost = refills(*r, 0);
+  expect(lost.empty() && t.open(*r) && t.step(*r), "sustained oom: every place serves again" + because(lost));
   // The end of both links, of a live session and of both stages' filled stores needs no memory either, on whatever
   // thread they end: this one is not spared now.
   auto store = std::make_unique<PrefixReuse>(r->st0, kStore, kReuseStride);
@@ -5039,6 +6150,7 @@ void test_sustained_oom() {
 // others) or holds the prompt. Whatever the fault left of the store, it then serves the prompt again and ends without
 // memory.
 void test_driver_sweep() {
+  const FaultsOnly faults(g_ping);
   forget_sites();
   const auto p = prompt_of(10, 92);
   const auto want = standin::reference(kModel, p, 6);
@@ -5073,7 +6185,7 @@ void test_driver_sweep() {
       int alone = 0, ended = 0, closes = 0, partial = 0;
       const Swept w = sweep(lasting, [&]() -> std::string {
         std::string bad;
-        const auto check = [&](bool ok, const char* what) {
+        const auto check = [&](bool ok, const std::string& what) {
           if (!ok && bad.empty()) bad = what;
         };
         Sibling s;
@@ -5086,7 +6198,10 @@ void test_driver_sweep() {
           const auto other = i < 2 ? prompt_of(10, 93 + i) : spliced(p, 4, 10, 95);
           check(d->generate(other, g).end == Answer::End::kMaxNew, "no answer before the fault");
         }
-        if (r) check(s.open(*r), "the sibling did not start");
+        if (r) {
+          const bool started = s.open(*r);
+          check(started, "the sibling did not start (" + ends_say(*r) + ")");
+        }
         const uint32_t e = r ? r->l0->epoch() : 0;
         const uint64_t releases = r ? r->s1->link->stats().releases : 0;
         Answer a;
@@ -5116,14 +6231,16 @@ void test_driver_sweep() {
         } else if (s.step(*r)) {
           alone += fired;
           check(holds(*r, 1), "stage 1 kept the session");
-          check(refills(*r, 1), "a place was lost");
+          const std::string lost = refills(*r, 1);
+          check(lost.empty(), lost);
           r->send(Kind::Close, s.id, 0, 0);
           check(holds(*r, 0), "the sibling did not close");
         } else {
           ++ended;
           check(fired && both_up(*r, e), "the pair did not reconnect by itself");
           check(r->s1->link->stats().releases == releases + 1 && holds(*r, 0), "the connection's sessions were not released once");
-          check(refills(*r, 0), "a place was lost with the connection");
+          const std::string lost = refills(*r, 0);
+          check(lost.empty(), "with the connection: " + lost);
         }
         if (store) {
           check(store->region_in_use() == store->bytes(), "the store lost a part of its memory");
@@ -5257,19 +6374,23 @@ void test_arena_oom() {
 
 // Random messages against the state table, beside a sibling. The model below is written from docs/stage-link.md alone:
 // for every message it names the answer, its exact code, what runs and what is rewound, and who survives.
-void test_session_fuzz() {
+// `store`: stage 1 keeps a reuse store, and so no draft layer. Every prompt is a prefix of the one text, so the point a
+// RESUME OPEN is answered at is the largest it names that any such conversation has run to.
+void session_fuzz(bool store, int messages) {
+  const std::string name = store ? "session fuzz, a store: " : "session fuzz: ";
+  const FaultsOnly quiet(Ms(100));
   g_context = 24;
   g_fragment = 512;  // two rows: longer chunks and prompts cross in fragments
   // One greedy text: every prefix of it continues along it, so a conversation fed real rows keeps the right drafts.
   std::vector<uint32_t> truth = prompt_of(1, 93);
   const auto text = standin::reference(kModel, truth, 63);
   truth.insert(truth.end(), text.begin(), text.end());
-  RawStage0 r(0, mixed(truth), {}, stage_reads, driver_reads);
+  RawStage0 r(store ? size_t(1) << 20 : 0, store ? Drafter{} : mixed(truth), {}, stage_reads, driver_reads);
   constexpr uint32_t kChunk = kReuseChunk, kDrafts = kReuseChunk - 1;
   struct Conv {
     uint64_t n = 0, ctx = 24, pos = 0;  // n = 0: the prompt's length was not named
     uint32_t k = 0;
-    bool decode = false;
+    bool resume = false, decode = false;
     std::vector<uint32_t> offered;
     uint64_t end = 0;  // where the last run stopped: past pos, rejected drafts
     uint32_t token = 0;  // decoding: the token at pos
@@ -5279,6 +6400,15 @@ void test_session_fuzz() {
   std::map<uint32_t, Conv> live;
   uint32_t greatest = 0, sibling = 0;
   uint64_t sib_at = 0;
+  std::set<uint32_t> stored;  // the points stage 1's store holds of the text
+  // The sibling's rows are zeros: its tokens, from a stage of its own.
+  Standin twin(1, 1, kChunk);
+  twin.open(1);
+  std::vector<uint32_t> sib_text;
+  for (uint64_t i = 0; i < g_context; ++i) {
+    twin.run_rows(1, std::vector<uint8_t>(kModel.row_bytes).data(), 1);
+    sib_text.push_back(twin.picks(1)[0].token);
+  }
   std::map<std::string, int> seen;
   std::string bad;
   const std::vector<uint8_t> none;
@@ -5295,11 +6425,13 @@ void test_session_fuzz() {
       live[sibling] = {};
       if (r.send(Kind::Open, sibling, 0, 0) != Code::kNone) return false;
     }
+    std::vector<Pick> picks;
     return r.send(Kind::Rows, sibling, sib_at, flag::kFinal, std::vector<uint8_t>(kModel.row_bytes), 1) == Code::kNone &&
-           r.answer(sibling, Ms(3000), &m) && m.h.kind == Kind::Token && m.h.step == sib_at++;
+           r.answer(sibling, Ms(3000), &m) && m.h.kind == Kind::Token && m.h.step == sib_at &&
+           decode_picks(m.payload, m.h.rows, &picks) && picks.size() == 1 && picks[0].token == sib_text[sib_at++];
   };
   int sent = 0;
-  while (sent < 6000 && bad.empty()) {
+  while (sent < messages && bad.empty()) {
     if (!sib_step()) {
       bad = "the sibling stopped";
       break;
@@ -5318,6 +6450,7 @@ void test_session_fuzz() {
     const int rewinds = r.s1->model.rewinds();
     uint64_t ran = 0;
     int rewound = 0;
+    uint32_t resumed = 0;  // where an admitted RESUME OPEN is answered
     Header h;
     std::vector<uint8_t> payload;
     Conv next;
@@ -5325,29 +6458,75 @@ void test_session_fuzz() {
     if (what < 3 || (what < 5 && others.empty())) {
       h.kind = Kind::Open;
       id = greatest + 1 + pick(2);
-      const uint32_t kind = pick(9);
-      uint32_t n = 1 + pick(12), k = 0, c = 4096;
       const bool full = live.size() >= StageServer::kMaxSessions;
-      Code code = Code::kNone;
-      if (kind == 1) k = 1 + pick(kDrafts);
-      if (kind == 2) k = 1 + pick(kDrafts), c = n + pick(4);
-      if (kind == 3) n = 25, code = Code::kContextLimit;
-      if (kind == 4) k = kDrafts + 1, code = Code::kUnsupported;
-      if (kind == 5) n = 25, k = kDrafts + 1, code = Code::kContextLimit;
-      if (kind == 6) k = 1, code = Code::kProtocol;
-      if (kind == 7) h.step = 1 + pick(5), n = 1 + pick(40), code = Code::kProtocol;
-      std::vector<uint32_t> ids(truth.begin(), truth.begin() + n);
-      if (kind == 6) ids[pick(n)] = kModel.vocab;  // at any position
-      if (kind == 1) ids[pick(n)] = kModel.vocab - 1;
-      if (kind != 8) payload = open_payload(ids, k, c);
-      if (kind == 0 && !pick(3)) payload = bytes_of("[]"), code = Code::kProtocol;
-      next.n = kind == 8 ? 0 : n;
-      next.k = k;
-      if (k) next.ctx = std::min<uint64_t>(24, c);
-      if (code == Code::kNone && full) code = Code::kOom;
-      want = code == Code::kNone ? "silent" : code_name(code);
       greatest = id;
-      if (code == Code::kNone) live[id] = next;
+      if (!pick(3)) {
+        // A RESUME OPEN: an exact offer, then perhaps one fault. The prompt may be above the context as well: every
+        // fault but that one is ERROR protocol first.
+        h.flags = flag::kResume;
+        const uint32_t fault = pick(16);
+        const bool above = fault == 0 || (fault < 9 && pick(2));
+        const uint32_t n = above ? 25 + pick(16) : pick(2) ? 1 + pick(24) : 21 + pick(4);
+        std::vector<uint32_t> have;
+        for (uint32_t at = (n - 1) / kReuseStride * kReuseStride; at; at -= kReuseStride) {
+          if (pick(3)) have.push_back(at);
+        }
+        h.step = have.empty() ? 0 : have[0];
+        std::vector<uint32_t> ids(truth.begin(), truth.begin() + n);
+        uint32_t stride = kReuseStride;
+        if (fault == 1) stride = store ? 2 * kReuseStride : 0, have.clear(), h.step = 0;
+        if (fault == 2) have = {6}, h.step = 6;                           // not a grid point
+        if (fault == 3) have = {(n + 7) / 8 * 8}, h.step = have[0];       // not below the prompt's end
+        if (fault == 4) have = {8, 16}, h.step = 8;                       // not largest first
+        if (fault == 5) h.step += kReuseStride;                           // not the largest named
+        if (fault == 6) ids.pop_back();
+        if (fault == 7) h.rows = 1;
+        nlohmann::json j = nlohmann::json::parse(offer(n, have, ids, stride));
+        if (fault == 8) j["draft"] = 1 + pick(kDrafts);
+        payload = bytes_of(j.dump());
+        const Code code = fault >= 1 && fault <= 8 ? Code::kProtocol
+                          : above                  ? Code::kContextLimit
+                          : full                   ? Code::kOom
+                                                   : Code::kNone;
+        want = code == Code::kNone ? "ack" : code_name(code);
+        if (code == Code::kNone) {
+          for (uint32_t at : have) {
+            if (stored.count(at)) {
+              resumed = at;
+              break;
+            }
+          }
+          next.n = n;
+          next.resume = true;
+          next.pos = next.end = resumed;
+          live[id] = next;
+        }
+        if (code == Code::kProtocol && above) ++seen["RESUME protocol_error above the context"];
+        if (code == Code::kNone && resumed) ++seen["resumed at " + std::to_string(resumed)];
+      } else {
+        const uint32_t kind = pick(9);
+        uint32_t n = 1 + pick(12), k = 0, c = 4096;
+        Code code = Code::kNone;
+        if (kind == 1 && !store) k = 1 + pick(kDrafts);  // a store: every one of these is refused, kind 2 shows it
+        if (kind == 2) k = 1 + pick(kDrafts), c = n + pick(4);
+        if (kind == 3) n = 25, code = Code::kContextLimit;
+        if (kind == 4) k = kDrafts + 1, code = Code::kUnsupported;
+        if (kind == 5) n = 25, k = kDrafts + 1, code = Code::kContextLimit;
+        if (kind == 6) k = 1, code = Code::kProtocol;
+        if (kind == 7) h.step = 1 + pick(5), n = 1 + pick(40), code = Code::kProtocol;
+        std::vector<uint32_t> ids(truth.begin(), truth.begin() + n);
+        if (kind == 6) ids[pick(n)] = kModel.vocab;  // at any position
+        if (kind == 1 && k) ids[pick(n)] = kModel.vocab - 1;
+        if (kind != 8) payload = open_payload(ids, k, c);
+        if (kind == 0 && !pick(3)) payload = bytes_of("[]"), code = Code::kProtocol;
+        next.n = kind == 8 ? 0 : n;
+        next.k = k;
+        if (k) next.ctx = std::min<uint64_t>(24, c);
+        if (code == Code::kNone && k && store) code = Code::kUnsupported;
+        if (code == Code::kNone && full) code = Code::kOom;
+        want = code == Code::kNone ? "silent" : code_name(code);
+        if (code == Code::kNone) live[id] = next;
+      }
     } else if (what < 9) {
       h.kind = Kind::Rows;
       Conv c = is_live ? live[id] : Conv{};
@@ -5356,8 +6535,9 @@ void test_session_fuzz() {
       h.flags = flag::kFinal;
       h.rows = 1;
       if (is_live && c.decode && c.k) h.flags |= flag::kDraft, h.rows += uint32_t(c.offered.size());
+      const bool grid = c.resume && store;  // its prompt runs in full chunks
       if (is_live && !c.decode) {
-        h.rows = 1 + pick(kChunk);
+        h.rows = grid && pick(8) ? kChunk : 1 + pick(kChunk);
         if (c.n) h.rows = uint32_t(std::min<uint64_t>(h.rows, c.n - c.pos));
         if (c.n ? c.pos + h.rows < c.n : pick(2) != 0) h.flags = 0;
       }
@@ -5377,6 +6557,7 @@ void test_session_fuzz() {
       if (!is_live) want = id > greatest ? "epoch" : "silent";
       else if (h.step != c.pos) want = code_name(Code::kProtocol);
       else if (!c.decode && (draft || (c.n && (end > c.n || final != (end == c.n))))) want = code_name(Code::kProtocol);
+      else if (!c.decode && grid && h.rows < kChunk && end != c.n) want = code_name(Code::kProtocol);
       else if (c.decode && (!final || draft != (c.k > 0) || h.rows != 1 + c.offered.size())) want = code_name(Code::kProtocol);
       else if (end > c.ctx) want = code_name(Code::kContextLimit);
       else if (h.rows > kChunk) want = code_name(Code::kUnsupported);
@@ -5384,6 +6565,7 @@ void test_session_fuzz() {
         want = final ? "token" : "ack";
         ran = h.rows;
         rewound = c.end > c.pos;
+        if (grid && end % kReuseStride == 0 && end <= c.n) stored.insert(uint32_t(end));
       }
     } else {
       h.kind = pick(2) ? Kind::Close : Kind::Cancel;
@@ -5394,7 +6576,7 @@ void test_session_fuzz() {
       want = fault > 2 ? "silent" : is_live ? code_name(Code::kProtocol) : "epoch";
       if (is_live && fault > 2) live.erase(id);
     }
-    if (ran && live[id].k) {  // a drafted conversation's rows are stage 0's own
+    if (ran && (live[id].k || live[id].resume)) {  // a drafted or resumed conversation's rows are stage 0's own
       const Conv& c = live[id];
       std::vector<uint32_t> fed;
       if (c.decode) {
@@ -5405,6 +6587,7 @@ void test_session_fuzz() {
       }
       if (!r.st0.knows(id)) r.st0.open(id);
       if (r.st0.position(id) > c.pos) r.st0.rewind(id, c.pos);
+      for (uint64_t at = r.st0.position(id); at < c.pos; at += kChunk) r.st0.run_tokens(id, truth.data() + at, kChunk);
       r.st0.run_tokens(id, fed.data(), h.rows);
       r.st0.read_rows(payload.data());
     }
@@ -5414,8 +6597,9 @@ void test_session_fuzz() {
       break;
     }
     ++sent;
-    ++seen[std::string(kind_name(h.kind)) + " " + want];
-    const std::string said = std::string(kind_name(h.kind)) + " on " + std::to_string(id) + " at " + std::to_string(h.step) + ", " +
+    const std::string kind_said = h.kind == Kind::Open && h.flags ? "RESUME" : kind_name(h.kind);
+    ++seen[kind_said + " " + want];
+    const std::string said = kind_said + " on " + std::to_string(id) + " at " + std::to_string(h.step) + ", " +
                              std::to_string(h.rows) + " rows, flags " + std::to_string(h.flags) + ": " + want + " due, got ";
     if (want == "epoch") {
       if (!both_up(r, e) || open_count(r, 0) != 0 || r.s1->link->stats().last_failure != "invalid session transition") {
@@ -5453,6 +6637,7 @@ void test_session_fuzz() {
       c.end = h.step + h.rows;
       c.token = picks[kept].token;
       c.pos = c.decode ? c.pos + kept + 1 : c.end;
+      if ((c.k || c.resume) && c.token != truth[c.pos]) bad = said + "another token than the text's";
       const uint64_t room = c.ctx > c.pos ? c.ctx - c.pos - 1 : 0;
       c.offered.clear();
       for (size_t i = fed + 1; i < picks.size(); ++i) c.offered.push_back(picks[i].token);
@@ -5460,6 +6645,8 @@ void test_session_fuzz() {
       if (fed) ++seen[kept ? "a draft kept" : "no draft kept"];
       if (c.k && c.offered.empty()) ++seen["no draft offered"];
       c.decode = true;
+    } else if (want == "ack" && h.kind == Kind::Open) {
+      if (m.h.step != resumed) bad = said + "ack at " + std::to_string(m.h.step) + ", not " + std::to_string(resumed);
     } else if (want == "ack") {
       live[id].pos = live[id].end = h.step + h.rows;
     } else if (answers) {
@@ -5470,20 +6657,31 @@ void test_session_fuzz() {
   }
   std::string kinds;
   for (const auto& kv : seen) kinds += " " + kv.first + " " + std::to_string(kv.second) + ",";
-  expect(bad.empty() && sent == 6000, "session fuzz: " + std::to_string(sent) + " messages answered as the table says" +
+  expect(bad.empty() && sent == messages, name + std::to_string(sent) + " messages answered as the table says" +
                                           (bad.empty() ? "" : " (" + bad + ")"));
   bool all = true;
-  for (const char* k : {"OPEN silent", "OPEN protocol_error", "OPEN context_limit", "OPEN unsupported", "OPEN oom", "ROWS ack",
-                        "ROWS token", "ROWS silent", "ROWS epoch", "ROWS protocol_error", "ROWS context_limit", "ROWS unsupported",
-                        "CLOSE silent", "CLOSE protocol_error", "CLOSE epoch", "CANCEL silent", "a draft kept", "no draft kept", "no draft offered"}) {
+  std::vector<std::string> cells = {"OPEN silent", "OPEN protocol_error", "OPEN context_limit", "OPEN unsupported",
+                                    "OPEN oom", "RESUME ack", "RESUME protocol_error", "RESUME context_limit",
+                                    "RESUME oom", "RESUME protocol_error above the context", "ROWS ack", "ROWS token",
+                                    "ROWS silent", "ROWS epoch", "ROWS protocol_error", "ROWS context_limit",
+                                    "ROWS unsupported", "CLOSE silent", "CLOSE protocol_error", "CLOSE epoch",
+                                    "CANCEL silent"};
+  if (store) cells.insert(cells.end(), {"resumed at 8", "resumed at 16"});
+  else cells.insert(cells.end(), {"a draft kept", "no draft kept", "no draft offered"});
+  for (const std::string& k : cells) {
     if (!seen.count(k)) {
       all = false;
-      kinds += std::string(" MISSING ") + k;
+      kinds += " MISSING " + k;
     }
   }
-  expect(all, "session fuzz: every cell came up:" + kinds);
+  expect(all, name + "every cell came up:" + kinds);
   g_fragment = 0;
   g_context = 1 << 20;
+}
+
+void test_session_fuzz() {
+  session_fuzz(false, 8000);
+  session_fuzz(true, 4000);
 }
 
 int main(int argc, char** argv) {
@@ -5497,11 +6695,15 @@ int main(int argc, char** argv) {
                {"chain-loss", test_chain_loss}, {"chain-relay", test_chain_relay}, {"chain-restart", test_chain_restart},
                {"chain-loss-oom", test_chain_loss_oom}, {"chain-points", test_chain_points},
                {"chain-disconnected", test_chain_disconnected}, {"server-attach-oom", test_server_attach_oom},
-               {"dial-oom", test_dial_oom}, {"open-oom", test_open_oom}, {"chain-wake", test_chain_wake},
+               {"silent-peer", test_silent_peer}, {"listen-in-use", test_listen_in_use},
+               {"dial-oom", test_dial_oom}, {"open-oom", test_open_oom},
+               {"chain-wake", test_chain_wake},
                {"chain-backpressure", test_chain_backpressure}, {"dedicated-admission", test_dedicated_admission},
                {"payload", test_picks_payload}, {"single", test_single},   {"pair", test_pair},
                {"quiescent-adoption", test_quiescent_adoption},
                {"epoch-release", test_epoch_release}, {"pending-cleanup", test_pending_cleanup},
+               {"pending-sessions", test_pending_sessions}, {"sibling-loss", test_sibling_loss},
+               {"stale-epoch", test_stale_epoch}, {"stage-violations", test_stage_violations},
                {"wrong", test_wrong},           {"kill", test_kill},       {"pick", test_pick},
                {"run", test_run_record},        {"weights", test_weights_setting},
                {"cap", test_session_cap}, {"release", test_release},
@@ -5532,6 +6734,7 @@ int main(int argc, char** argv) {
                {"admit-startup", test_admit_startup},
                {"rows-reply-oom", test_rows_reply_oom}, {"admit-oom-sweep", test_admit_oom_sweep},
 
+               {"sweep-places", test_sweep_places}, {"sweep-pair", test_sweep_pair},
                {"fault-sweep", test_fault_sweep}, {"reconnect-sweep", test_reconnect_sweep},
                {"sustained-oom", test_sustained_oom}, {"driver-sweep", test_driver_sweep}, {"arena-oom", test_arena_oom},
                {"driver-early-oom", test_driver_early_oom}, {"model-error-oom", test_model_error_oom}, {"reuse-teardown", test_reuse_teardown},

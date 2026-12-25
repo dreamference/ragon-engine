@@ -139,9 +139,10 @@ inline void write_rows(const std::filesystem::path& dir, const std::vector<uint3
 }
 
 // Fixed text: 45 tokens, so that the sparse layers choose among their groups from token 36 on; an end of text inside it.
-inline std::vector<uint32_t> text(size_t n = 45) {
+// Each `other` is another text of that kind.
+inline std::vector<uint32_t> text(size_t n = 45, size_t other = 0) {
   std::vector<uint32_t> t(n);
-  for (size_t i = 0; i < n; ++i) t[i] = i == 20 ? uint32_t(kEos) : uint32_t((i * 37 + i * i * 5 + 11) % 95);
+  for (size_t i = 0; i < n; ++i) t[i] = i == 20 ? uint32_t(kEos) : uint32_t((i * (37 + 6 * other) + i * i * 5 + 11 + 17 * other) % 95);
   return t;
 }
 
@@ -151,6 +152,8 @@ struct Counts {
   std::atomic<int> fail_in = 0;  // > 0: that run from now throws with half of the layers done
 };
 
+// In float64 between a pass's rows: activations are rounded to a coarse format, and where one lies on the edge of two of
+// its values float32 can take the wrong one, which moves the token and, through the recurrence, every token after it.
 class CpuLayers : public mac::StageLayers {
  public:
   CpuLayers(const std::filesystem::path& dir, mac::MacStage& stage, const mac::ModelConfig& c, Counts* counts = nullptr)
@@ -171,7 +174,7 @@ class CpuLayers : public mac::StageLayers {
   uint32_t vocabulary() const override { return uint32_t(head_.N ? head_.N : embedding_.N); }
   void start() override {
     ++counts_.starts;
-    for (const auto& l : layers_) state_.push_back(l.state<float>());
+    for (const auto& l : layers_) state_.push_back(l.state<double>());
   }
   void drop() override { counts_.drops += !state_.empty(), state_.clear(); }
   std::span<float> streams() override { return h_; }
@@ -183,7 +186,7 @@ class CpuLayers : public mac::StageLayers {
   void run(uint32_t n) override {
     ++counts_.runs;
     const bool fails = counts_.fail_in && --counts_.fail_in == 0;
-    std::vector<float> h(h_.begin(), h_.begin() + long(size_t(n) * row_values())), rows;
+    std::vector<double> h(h_.begin(), h_.begin() + long(size_t(n) * row_values())), rows;
     if (!packed_.empty()) {
       rows.resize(size_t(n) * NgramRows::kHeads * kRowValues);
       for (size_t i = 0; i < rows.size(); ++i)
@@ -193,7 +196,7 @@ class CpuLayers : public mac::StageLayers {
       if (fails && l == layers_.size() / 2) throw std::runtime_error("the GPU stopped");
       layers_[l](h, rows, state_.at(l));
     }
-    std::copy(h.begin(), h.end(), h_.begin());
+    std::transform(h.begin(), h.end(), h_.begin(), [](double v) { return float(v); });
   }
   std::span<const float> logits(uint32_t row) override {
     const auto at = h_.begin() + long(size_t(row) * row_values());
@@ -207,7 +210,7 @@ class CpuLayers : public mac::StageLayers {
   Counts own_;
   Counts& counts_;
   std::vector<flash_next::Layer> layers_;
-  std::vector<flash_next::Layer::State<float>> state_;
+  std::vector<flash_next::Layer::State<double>> state_;
   flash_next::Matrix embedding_, head_;
   flash_next::Residual mixer_;
   std::vector<float> h_, logits_;

@@ -4,6 +4,7 @@
 #include <cuda.h>  // the driver API, for the green contexts only (gpu::kGreenContexts)
 #endif
 
+#include "backend/error.hpp"
 #include "backend/trace.hpp"
 #include "core/load_profile.hpp"
 #include "core/safetensors.hpp"
@@ -26,7 +27,7 @@ namespace ragon {
 namespace {
 
 void check(gpu::Error e, const char* what) {
-  if (e != gpu::kSuccess) throw std::runtime_error(std::string(what) + ": " + gpu::error_string(e));
+  if (e != gpu::kSuccess) gpu::throw_error(e, what);
 }
 
 struct NvtxRange {
@@ -39,7 +40,9 @@ void check_cu(CUresult r, const char* what) {
   if (r != CUDA_SUCCESS) {
     const char* m = nullptr;
     cuGetErrorString(r, &m);
-    throw std::runtime_error(std::string(what) + ": " + (m ? m : "?"));
+    const std::string text = std::string(what) + ": " + (m ? m : "?");
+    if (r == CUDA_ERROR_OUT_OF_MEMORY) throw gpu::MemoryError(text);
+    throw std::runtime_error(text);
   }
 }
 #endif
@@ -73,7 +76,10 @@ gpu::Stream make_side_stream(int sms, void** green) {
            "cuDevSmResourceSplitByCount");
   check_cu(cuDevResourceGenerateDesc(&desc, &part, 1), "cuDevResourceGenerateDesc");
   check_cu(cuGreenCtxCreate(&g, desc, dev, CU_GREEN_CTX_DEFAULT_STREAM), "cuGreenCtxCreate");
-  check_cu(cuGreenCtxStreamCreate(&st, g, CU_STREAM_NON_BLOCKING, 0), "cuGreenCtxStreamCreate");
+  if (const CUresult r = cuGreenCtxStreamCreate(&st, g, CU_STREAM_NON_BLOCKING, 0); r != CUDA_SUCCESS) {
+    cuGreenCtxDestroy(g);
+    check_cu(r, "cuGreenCtxStreamCreate");
+  }
   *green = g;
   std::fprintf(stderr, "side stream: green context of %u of %u SMs\n", part.sm.smCount, all.sm.smCount);
   return reinterpret_cast<gpu::Stream>(st);
@@ -91,11 +97,6 @@ void destroy_side_stream(gpu::Stream st, void* green) {
 
 }  // namespace
 
-bool device_own_memory(size_t* free_b, size_t* total_b) {
-  *free_b = *total_b = 0;
-  return gpu::own_memory(free_b, total_b) == gpu::kSuccess;
-}
-
 namespace {
 // The paged KV pool's elements, page 0 included: opts' kv_pool_pages, at most what every session at max_context maps.
 size_t kv_pool_elems(const ModelConfig& c, const EngineOptions& o) {
@@ -111,13 +112,16 @@ size_t kv_pool_elems(const ModelConfig& c, const EngineOptions& o) {
 template <typename T>
 T* Engine::alloc(size_t count) {
   void* p = nullptr;
-  const bool big = count * sizeof(T) >= (size_t(256) << 20);
-  check(gpu::device_alloc(&p, std::max<size_t>(count, 1) * sizeof(T)), "cudaMalloc buffer");
+  const size_t bytes = std::max<size_t>(count, 1) * sizeof(T);
+  const bool big = bytes >= (size_t(256) << 20);
+  check(buffers_.add(&p, bytes), "cudaMalloc buffer");
   if (big) loadprof::stamp("large buffer alloc");
-  check(gpu::memset_sync(p, 0, std::max<size_t>(count, 1) * sizeof(T)), "cudaMemset buffer");
+  if (const gpu::Error e = gpu::memset_sync(p, 0, bytes); e != gpu::kSuccess) {
+    buffers_.drop_last();
+    gpu::throw_error(e, "cudaMemset buffer");
+  }
   if (big) loadprof::stamp("large buffer zero");
-  loadprof::settle("gpu buffer memset", std::max<size_t>(count, 1) * sizeof(T));
-  buffers_.push_back(p);
+  loadprof::settle("gpu buffer memset", bytes);
   return static_cast<T*>(p);
 }
 template float* Engine::alloc<float>(size_t);
@@ -177,7 +181,10 @@ void Engine::alloc_scratch() {
   ids_dev_ = alloc<int>(M);
 }
 
-Engine::Engine(const std::string& model_dir, EngineOptions opts) : opts_(opts) {
+// The constructor below delegates to this one, so C++ runs ~Engine when it throws and nothing it made stays behind.
+Engine::Engine(const EngineOptions& opts) : opts_(opts) {}
+
+Engine::Engine(const std::string& model_dir, EngineOptions opts) : Engine(opts) {
   // BACKLOG 34: the prefill chunk (tokens per pass alone, a multiple of kResumeAlign); every scratch buffer is sized by
   // it. A prompt's result does not depend on how its prefill is split (--chunk-check), so this changes no output bit.
   if (const char* e = std::getenv("RAGON_PREFILL_CHUNK"))
@@ -552,22 +559,28 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : opts_(opts) {
     // The side set: its own scratch (as the main set's), the drafter's feature and context rows, a pinned buffer for
     // its logits, and its stream. Allocated with the side names in place, then swapped back.
     swap_side();
-    alloc_scratch();
-    if (draft_) {
-      const DraftConfig& d = draft_->config();
-      const size_t R = std::max(opts_.prefill_chunk, kernels::kMaxStreamRows);
-      cap_ = alloc<gpu::bf16>(R * cap_stride_);
-      dctx_ = alloc<float>(R * d.hidden);
-      dk_ = alloc<float>(R * d.kv_heads * d.head_dim);
-      dv_ = alloc<float>(R * d.kv_heads * d.head_dim);
-      conv_tmp_ = alloc<float>(size_t(C) * (c.conv_kernel - 1));
-      if (draft_->nvfp4_copies()) xh_fc_ = alloc<gpu::half>(size_t(kernels::kMaxStreamRows) * draft_->fc4().K);
+    struct Back {  // also when one of these is refused: ~Engine reads the two sets in their own places
+      Engine* e;
+      ~Back() { e->swap_side(); }
+    };
+    {
+      const Back back{this};
+      alloc_scratch();
+      if (draft_) {
+        const DraftConfig& d = draft_->config();
+        const size_t R = std::max(opts_.prefill_chunk, kernels::kMaxStreamRows);
+        cap_ = alloc<gpu::bf16>(R * cap_stride_);
+        dctx_ = alloc<float>(R * d.hidden);
+        dk_ = alloc<float>(R * d.kv_heads * d.head_dim);
+        dv_ = alloc<float>(R * d.kv_heads * d.head_dim);
+        conv_tmp_ = alloc<float>(size_t(C) * (c.conv_kernel - 1));
+        if (draft_->nvfp4_copies()) xh_fc_ = alloc<gpu::half>(size_t(kernels::kMaxStreamRows) * draft_->fc4().K);
+      }
+      check(gpu::host_alloc(reinterpret_cast<void**>(&logits_host_), size_t(c.vocab) * sizeof(float), gpu::kHostAllocDefault),
+            "side logits");
+      s_ = &sessions_[0];
+      stream_ = make_side_stream(opts_.side_prefill, &side_green_);
     }
-    check(gpu::host_alloc(reinterpret_cast<void**>(&logits_host_), size_t(c.vocab) * sizeof(float), gpu::kHostAllocDefault),
-          "side logits");
-    s_ = &sessions_[0];
-    stream_ = make_side_stream(opts_.side_prefill, &side_green_);
-    swap_side();
     check(gpu::event_create_flags(&side_done_, gpu::kEventDisableTiming), "side event");
     check(gpu::event_create_flags(&side_after_main_, gpu::kEventDisableTiming), "side event");
     std::fprintf(stderr, "prefill beside a decode: a second stream%s\n",
@@ -629,6 +642,7 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : opts_(opts) {
   }
   loadprof::mark("engine rest");
   loadprof::write_hashes();
+  loaded_ = true;
 }
 
 void Engine::swap_side() {
@@ -773,7 +787,8 @@ void Engine::load_kv_fp8_scales(const std::string& path, int n_full) {
 
 void Engine::dump_kv_calib() {
   std::vector<float> a(size_t(kv_amax_slots_) * 2);
-  if (gpu::memcpy_sync(a.data(), kv_amax_, a.size() * sizeof(float), gpu::kD2H) != gpu::kSuccess) return;
+  if (gpu::memcpy_sync(a.data(), kv_amax_, a.size() * sizeof(float), gpu::kD2H) != gpu::kSuccess)
+    return void(gpu::last_error());
   // Merged with what the file holds (one run per prompt): the maxima over every run.
   nlohmann::json j;
   if (std::ifstream in(kv_calib_path_); in) {
@@ -796,32 +811,36 @@ void Engine::dump_kv_calib() {
 }
 
 Engine::~Engine() {
-  if (tail_pending_) (void)gpu::stream_sync(stream_);
+  // A failure here is reported to nobody, and the runtime would keep it for the next check of launches.
+  const auto drop = [](gpu::Error e) {
+    if (e != gpu::kSuccess) (void)gpu::last_error();
+  };
+  if (tail_pending_) drop(gpu::stream_sync(stream_));
   if (gdn_fused_)
     std::fprintf(stderr, "gdn fused: %lld verifies, %lld sequences replayed in them, %lld flushes\n",
                  gdn_fused_verifies_, gdn_fused_seqs_, gdn_fused_flushes_);
-  if (mk_ffn_times_ || mk_gdn_times_ || mk_attn_times_) {
-    gpu::device_sync();
+  if (loaded_ && (mk_ffn_times_ || mk_gdn_times_ || mk_attn_times_)) {
+    drop(gpu::device_sync());
     mk_times_report();
   }
-  if (commit_stream_) gpu::stream_sync(commit_stream_);
-  if (stream_) gpu::stream_sync(stream_);
-  if (kv_amax_) dump_kv_calib();
+  if (commit_stream_) drop(gpu::stream_sync(commit_stream_));
+  if (stream_) drop(gpu::stream_sync(stream_));
+  if (loaded_ && kv_amax_) dump_kv_calib();
   kv_tree_.reset();
   if (kv_arena_base_) gpu::device_free(kv_arena_base_);
   for (auto& [p, n] : store_size_of_) gpu::device_free(p);
-  for (auto& e : emb_) gpu::free_async(e.second.p, stream_);
+  for (auto& e : emb_) drop(gpu::free_async(e.second.p, stream_));
   emb_.clear();
-  if (stream_) gpu::stream_sync(stream_);
+  if (stream_) drop(gpu::stream_sync(stream_));
   if (emb_pool_) gpu::pool_destroy(emb_pool_);
   vision_.reset();
   if (side_.stream_) {
-    gpu::stream_sync(side_.stream_);
-    if (side_.logits_host_) gpu::host_free(side_.logits_host_);
+    drop(gpu::stream_sync(side_.stream_));
     destroy_side_stream(side_.stream_, side_green_);
-    if (side_done_) gpu::event_destroy(side_done_);
-    if (side_after_main_) gpu::event_destroy(side_after_main_);
   }
+  if (side_.logits_host_) gpu::host_free(side_.logits_host_);
+  if (side_done_) gpu::event_destroy(side_done_);
+  if (side_after_main_) gpu::event_destroy(side_after_main_);
   clear_graphs();
   if (pin_) gpu::host_free(pin_);
   if (mask_pin_) gpu::host_free(mask_pin_);
@@ -835,9 +854,9 @@ Engine::~Engine() {
   if (topk_batch_)
     std::fprintf(stderr, "topk batch: %ld shared launches covering %ld sequences\n", topk_batch_launches_,
                  topk_batch_seqs_);
-  for (void* p : buffers_) gpu::device_free(p);
+  buffers_.free_all();
   load_.reset();
-  for (void* p : load_blocks_) gpu::device_free(p);  // the target's and general drafter's weights, the KV pool
+  load_blocks_.free_all();  // the target's and general drafter's weights, the KV pool
   if (commit_done_) gpu::event_destroy(commit_done_);
   if (pend_free_) gpu::event_destroy(pend_free_);
   for (gpu::Event ev : kv_release_ev_)
@@ -867,6 +886,7 @@ void Engine::reset_session() {
   s_->prompt_len = 0;
   s_->prefilled = 0;
   s_->turn_start = 0;
+  s_->stopped = false;
   s_->snap_pos = -1;
   s_->dkv_lo = 0;
   s_->pos = 0;
@@ -880,7 +900,7 @@ int Engine::match_session(const std::vector<int>& prompt, const std::string& key
   std::vector<int> index;
   for (size_t i = 0; i < sessions_.size(); ++i) {
     const Session& s = sessions_[i];
-    if (!s.owned || s.history.empty() || s.prompt_len == 0 || s.scope != scope) continue;
+    if (!holds_prompt(s) || s.scope != scope) continue;
     views.push_back({&s.history, s.turn_start, !key.empty() && s.key == key});
     index.push_back(static_cast<int>(i));
   }
@@ -893,7 +913,7 @@ int Engine::fork_source(const std::vector<int>& prompt, const std::string& key, 
   int best = -1, best_lcp = 0;
   for (size_t i = 0; i < sessions_.size(); ++i) {
     const Session& s = sessions_[i];
-    if (!s.owned || s.history.empty() || s.prompt_len == 0 || s.scope != scope || s.drafter != drafter) continue;
+    if (!holds_prompt(s) || s.scope != scope || s.drafter != drafter) continue;
     if (i < busy.size() && busy[i]) continue;
     if (!key.empty() && s.key == key) continue;  // its own thread: continued, not forked
     const size_t n = std::min(s.history.size(), prompt.size());
@@ -924,9 +944,7 @@ std::vector<SlotState> Engine::slot_states() const {
   std::vector<SlotState> out(sessions_.size());
   for (size_t i = 0; i < sessions_.size(); ++i) {
     const Session& s = sessions_[i];
-    out[i].owned = s.owned;
-    out[i].keyed = key_protects(s.key);
-    out[i].idle_s = std::chrono::duration<double>(now - s.last_used).count();
+    out[i] = slot_state(s, std::chrono::duration<double>(now - s.last_used).count());
   }
   return out;
 }
@@ -1006,6 +1024,7 @@ bool Engine::activate_session(int i, const std::string& key, bool fresh, uint64_
     s_->shadow.clear();  // the lookup's records are of the other drafter's steps
   }
   bind_session(s_);
+  s_->stopped = false;  // a request is bound: whether its prefill stops early is its own story (core/prefill_stop.hpp)
   if (fresh) {
     if (s_->owned) ++evictions_;
     s_->owned = true;
@@ -1308,6 +1327,7 @@ void Engine::kv_evict(int session) {
   s.prompt_len = 0;
   s.prefilled = 0;
   s.turn_start = 0;
+  s.stopped = false;
   s.snap_pos = -1;
   s.dkv_lo = 0;
   s.pos = 0;
@@ -1360,7 +1380,7 @@ void Engine::adopt_prefix(const Session& from, int n) {
   s_->dkv_lo = dkv_from(from);
   s_->snap_pos = -1;  // the active session's own end-of-prompt state belongs to the history it replaced
   s_->shadow.clear();
-  truncate_history(n);
+  truncate_history(*s_, n);
   if (!same_drafter) s_->dkv_lo = n;
 }
 
@@ -1478,18 +1498,29 @@ void Engine::copy_state(const StateSlot& slot, bool save) {
   }
 }
 
-void Engine::truncate_history(int n) {
+void Engine::truncate_history(Session& s, int n) {
   // The drafter ring keeps only the last ring_ positions written, which may lie past n: fix the valid range
   // before the history shrinks (positions [dkv_from, n) stay, the ones after n are rewritten later).
-  s_->dkv_lo = std::min(dkv_from(*s_), n);
-  if (n < static_cast<int>(s_->history.size())) s_->history.resize(n);
-  s_->prefilled = std::min(s_->prefilled, std::max(n, 0));
+  s.dkv_lo = std::min(dkv_from(s), n);
+  if (n < static_cast<int>(s.history.size())) s.history.resize(n);
+  s.prefilled = std::min(s.prefilled, std::max(n, 0));
   // The sparse head's context keeps the forgotten tokens' rows (a superset only costs rows) and reads the tokens
   // that replace them (BACKLOG 19).
-  if (static_cast<size_t>(std::max(n, 0)) < s_->sh_synced) s_->sh_rewin = true;
-  s_->sh_synced = std::min(s_->sh_synced, static_cast<size_t>(std::max(n, 0)));
-  if (s_->snap_pos > n) s_->snap_pos = -1;
+  if (static_cast<size_t>(std::max(n, 0)) < s.sh_synced) s.sh_rewin = true;
+  s.sh_synced = std::min(s.sh_synced, static_cast<size_t>(std::max(n, 0)));
+  if (s.snap_pos > n) s.snap_pos = -1;
   // The checkpoint store keeps its entries: each carries its own token prefix (M4 §1).
+}
+
+void Engine::stop_prefill(int session, const std::vector<int>& prompt) {
+  settle_tail();  // RAGON_COMMIT_NOSYNC: the last speculate's commit, unsynced
+  if (side_cur_ && side_cur_->session == session) throw std::logic_error("stop_prefill: the session's chunk is in flight");
+  Session& s = sessions_.at(session);
+  stop_prefill_session(s, prompt, [&](size_t held) {
+    truncate_history(s, static_cast<int>(held));
+    s.pos = std::min(s.pos, static_cast<int>(held));
+    if (kv_book_) kv_release(s, static_cast<int>(held));
+  });
 }
 
 namespace {
@@ -2607,7 +2638,7 @@ Engine::PrefillCursor Engine::begin_prefill(const std::vector<int>& prompt, bool
     const int target = kv_target(prompt.size());
     kv_release(*s_, target);
     // The history past those pages goes with them, so nothing (a failed begin_prefill included) reads them.
-    if (static_cast<int>(s_->history.size()) > target) truncate_history(target);
+    if (static_cast<int>(s_->history.size()) > target) truncate_history(*s_, target);
     s_->pos = std::min(s_->pos, target);
   }
   PrefillCursor cur;
@@ -2698,7 +2729,7 @@ Engine::PrefillCursor Engine::begin_prefill(const std::vector<int>& prompt, bool
   }
   const int reuse = plan.reuse;
   s_->pos = reuse;
-  truncate_history(reuse);
+  truncate_history(*s_, reuse);
   // The pass below rewrites the snap this prompt resumes from. A prompt that extends a long one leaves that point behind
   // for good, and the other forks of the same context would resume at the store's last entry, thousands of tokens back
   // (the store fills from the start of a prompt): when the snap is a chunk or more past that entry, it joins the store.
@@ -3195,10 +3226,15 @@ void Engine::side_abandon() {
 
 const std::vector<float>& Engine::prefill(const std::vector<int>& prompt, EngineStats* stats, bool from_scratch,
                                           const std::vector<PromptImage>* images) {
-  PrefillCursor cur = begin_prefill(prompt, from_scratch, images);
-  while (!prefill_chunk(cur)) {
+  try {
+    PrefillCursor cur = begin_prefill(prompt, from_scratch, images);
+    while (!prefill_chunk(cur)) {
+    }
+    if (stats) *stats = cur.stats;
+  } catch (...) {
+    stop_prefill(active_session(), prompt);
+    throw;
   }
-  if (stats) *stats = cur.stats;
   return logits_;
 }
 

@@ -1,8 +1,9 @@
 // The CPU half of images (specs/DREAMFERENCE_RAGON_ENGINE_VISION.md §20.8): smart_resize against transformers'
 // values, data: URLs and format sniffing, the decoders on images encoded here, the resampler's identity and an
 // independent reference, the patch order and normalisation, the registry, the expansion of the placeholders, the
-// template's placeholders and URL order on both routes, and the M-RoPE table against get_rope_index's rule. No GPU and
-// no model; the comparisons with production's own pixels need its image (ragon-run --vision-check).
+// template's placeholders and URL order on both routes, the room for the pictures of all requests, and the M-RoPE table
+// against get_rope_index's rule. No GPU and no model; the comparisons with production's own pixels need its image
+// (ragon-run --vision-check).
 // The Metal build (RAGON_API_HOST_ONLY) has no image path, so there only the no-image rule runs: an image in the
 // current user turn is a 400 (a dropped image is a made-up answer); one in an earlier turn or a tool output becomes
 // the placeholder text, so a session that once held an image goes on.
@@ -13,12 +14,23 @@
 #include <jpeglib.h>
 #include <png.h>
 #include <webp/encode.h>
+#if !defined(_WIN32)
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 #endif
 
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <future>
+#include <memory>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -182,7 +194,7 @@ std::string encode_png(const std::vector<uint8_t>& px, int w, int h, int color_t
   return out;
 }
 
-std::string encode_jpeg(const std::vector<uint8_t>& rgb, int w, int h) {
+std::string encode_jpeg(const std::vector<uint8_t>& rgb, int w, int h, bool progressive = false) {
   jpeg_compress_struct c;
   jpeg_error_mgr err;
   c.err = jpeg_std_error(&err);
@@ -196,6 +208,7 @@ std::string encode_jpeg(const std::vector<uint8_t>& rgb, int w, int h) {
   c.in_color_space = JCS_RGB;
   jpeg_set_defaults(&c);
   jpeg_set_quality(&c, 90, TRUE);
+  if (progressive) jpeg_simple_progression(&c);
   jpeg_start_compress(&c, TRUE);
   while (c.next_scanline < c.image_height) {
     JSAMPROW row = const_cast<JSAMPROW>(rgb.data() + size_t(c.next_scanline) * w * 3);
@@ -293,6 +306,210 @@ void test_decoders() {
   int worst = 0;
   for (size_t i = 0; i < big.size(); ++i) worst = std::max(worst, std::abs(int(j.rgb[i]) - int(big[i])));
   expect(j.width == 64 && j.height == 48 && worst < 40, "JPEG decodes (worst " + std::to_string(worst) + ")");
+}
+
+// ---- A picture's size as its header claims it. The files below are small and valid but for the size fields. ----
+
+uint32_t png_crc(const std::string& s, size_t from, size_t n) {
+  uint32_t crc = 0xffffffffu;
+  for (size_t i = from; i < from + n; ++i) {
+    crc ^= uint8_t(s[i]);
+    for (int k = 0; k < 8; ++k) crc = (crc >> 1) ^ (crc & 1 ? 0xedb88320u : 0u);
+  }
+  return ~crc;
+}
+void put_be(std::string& s, size_t at, uint32_t v, int bytes) {
+  for (int k = 0; k < bytes; ++k) s[at + k] = static_cast<char>(v >> (8 * (bytes - 1 - k)));
+}
+
+std::string png_claiming(uint32_t w, uint32_t h) {
+  std::string s = encode_png(std::vector<uint8_t>(16 * 16 * 3, 90), 16, 16, PNG_COLOR_TYPE_RGB, 3);
+  put_be(s, 16, w, 4);  // IHDR: signature 8, length 4, type 4, then the width and the height
+  put_be(s, 20, h, 4);
+  put_be(s, 29, png_crc(s, 12, 17), 4);
+  return s;
+}
+
+std::string jpeg_claiming(uint32_t w, uint32_t h, bool progressive) {
+  std::string s = encode_jpeg(std::vector<uint8_t>(16 * 16 * 3, 90), 16, 16, progressive);
+  size_t at = 2;  // after SOI; each segment is FF, its marker, a 2-byte length
+  while (uint8_t(s[at + 1]) != (progressive ? 0xc2 : 0xc0)) at += 2 + (uint8_t(s[at + 2]) << 8 | uint8_t(s[at + 3]));
+  put_be(s, at + 5, h, 2);
+  put_be(s, at + 7, w, 2);
+  return s;
+}
+
+std::string webp_claiming(uint32_t w, uint32_t h, bool lossless) {
+  const std::vector<uint8_t> px(16 * 16 * 3, 90);
+  uint8_t* out = nullptr;
+  const size_t n = lossless ? WebPEncodeLosslessRGB(px.data(), 16, 16, 48, &out) : WebPEncodeRGB(px.data(), 16, 16, 48, 80, &out);
+  std::string s(reinterpret_cast<char*>(out), n);
+  WebPFree(out);
+  if (lossless) {  // VP8L: the byte 0x2f at 20, then 14 bits of width - 1 and 14 of height - 1, low bits first
+    const uint32_t v = (uint32_t(uint8_t(s[24])) >> 4 << 28) | (h - 1) << 14 | (w - 1);
+    for (int k = 0; k < 4; ++k) s[21 + k] = static_cast<char>(v >> (8 * k));
+  } else {  // VP8: a 3-byte frame tag at 20 and a 3-byte start code, then both sides in 2 bytes, low byte first
+    for (int k = 0; k < 2; ++k) s[26 + k] = static_cast<char>(w >> (8 * k)), s[28 + k] = static_cast<char>(h >> (8 * k));
+  }
+  return s;
+}
+
+struct Answer {
+  std::string code, text;  // of the ImageError; both empty when the image was taken, code "other" for another exception
+  long rise_mb = 0;        // how far the process's peak memory rose
+};
+
+// One image through the server's path (attach_images), in a process of its own that may take 256 MB more than it has.
+Answer send_image(const std::string& bytes, bool pixels = true) {
+  auto attempt = [&] {
+    Answer a;
+    try {
+      std::vector<int> prompt = {7};
+      std::vector<ragon::PromptImage> images;
+      ImageRegistry reg;
+      attach_images(prompt, 7, {"data:image/png;base64," + b64(bytes)}, reg, ProcessorConfig{}, images, pixels);
+    } catch (const ImageError& e) {
+      a.code = e.code;
+      a.text = e.what();
+    } catch (const std::exception& e) {
+      a.code = "other";
+      a.text = e.what();
+    }
+    return a;
+  };
+#if defined(_WIN32)
+  return attempt();
+#else
+  int fd[2];
+  if (pipe(fd) != 0) return {"other", "pipe", 0};
+  const pid_t pid = fork();
+  if (pid == 0) {
+    long pages = 0;
+    if (FILE* f = std::fopen("/proc/self/statm", "r")) {
+      if (std::fscanf(f, "%ld", &pages) != 1) pages = 0;
+      std::fclose(f);
+    }
+    if (pages > 0) {
+      const rlim_t most = rlim_t(pages) * sysconf(_SC_PAGESIZE) + (rlim_t(256) << 20);
+      const rlimit lim{most, most};
+      setrlimit(RLIMIT_AS, &lim);
+    }
+    rusage before{}, after{};
+    getrusage(RUSAGE_SELF, &before);
+    const Answer a = attempt();
+    getrusage(RUSAGE_SELF, &after);
+    const std::string line = std::to_string((after.ru_maxrss - before.ru_maxrss) / 1024) + "\n" + a.code + "\n" + a.text;
+    _exit(write(fd[1], line.data(), line.size()) == ssize_t(line.size()) ? 0 : 1);
+  }
+  close(fd[1]);
+  std::string line;
+  char buf[512];
+  for (ssize_t n; (n = read(fd[0], buf, sizeof buf)) > 0;) line.append(buf, n);
+  close(fd[0]);
+  int status = 0;
+  waitpid(pid, &status, 0);
+  const size_t one = line.find('\n'), two = one == std::string::npos ? one : line.find('\n', one + 1);
+  if (status != 0 || two == std::string::npos) return {"other", "the process ended with status " + std::to_string(status), 0};
+  return {line.substr(one + 1, two - one - 1), line.substr(two + 1), std::stol(line.substr(0, one))};
+#endif
+}
+
+void test_claimed_sizes() {
+  struct Case {
+    const char* what;
+    std::string bytes;
+  };
+  const Case refused[] = {
+      {"PNG 16384 x 16384", png_claiming(16384, 16384)},
+      {"PNG 65536 x 65536", png_claiming(65536, 65536)},
+      {"PNG 2147483647 x 2147483647", png_claiming(0x7fffffff, 0x7fffffff)},
+      {"PNG one row of 100,000,000", png_claiming(100000000, 1)},
+      {"PNG one row over the limit", png_claiming(12000, 10001)},
+      {"JPEG 16384 x 16383", jpeg_claiming(16384, 16383, false)},
+      {"JPEG 65500 x 65500", jpeg_claiming(65500, 65500, false)},
+      {"progressive JPEG 16384 x 16383", jpeg_claiming(16384, 16383, true)},
+      {"progressive JPEG 65500 x 65500", jpeg_claiming(65500, 65500, true)},
+      {"WebP 16383 x 16383", webp_claiming(16383, 16383, false)},
+      {"lossless WebP 16383 x 16383", webp_claiming(16383, 16383, true)},
+  };
+  for (JpegDecoder d : {JpegDecoder::Gpu, JpegDecoder::Cpu}) {  // Gpu: nvJPEG where there is one
+    set_jpeg_decoder(d);
+    for (const Case& c : refused)
+      for (bool pixels : {true, false}) {
+        const Answer a = send_image(c.bytes, pixels);
+        expect(a.code == "invalid_image" && a.text.find("at most 120 megapixels") != std::string::npos && a.rise_mb < 32,
+               std::string(c.what) + " in " + std::to_string(c.bytes.size()) + " bytes" +
+                   (pixels ? "" : ", only counted") + ": refused by its size, taking no memory (got " + a.code + ": " +
+                   a.text + "; " + std::to_string(a.rise_mb) + " MB)");
+      }
+  }
+  // 12000 x 10000 is the limit itself: read, and refused for its missing rows, not for its size.
+  std::string text;
+  try {
+    decode_image(png_claiming(12000, 10000));
+  } catch (const ImageError& e) {
+    text = e.what();
+  }
+  expect(text == "the PNG image could not be decoded", "120 megapixels are within the limit (got " + text + ")");
+  // A phone's 48-megapixel photo.
+  const DecodedImage photo = decode_image(encode_jpeg(std::vector<uint8_t>(size_t(8064) * 6048 * 3, 90), 8064, 6048));
+  const PreparedImage prep = prepare_image(photo);
+  expect(photo.width == 8064 && photo.height == 6048 && prep.tokens() > 16000 && prep.tokens() <= 16384,
+         "a 48-megapixel photo is read and scaled to the model's largest image");
+}
+
+// Which decoder gets a JPEG, from its planes' sizes alone (no nvJPEG needed).
+void test_nvjpeg_takes() {
+  struct Case {
+    const char* what;
+    int planes, w[4], h[4];
+    bool gpu;
+  };
+  const Case cases[] = {
+      {"4:4:4", 3, {640, 640, 640}, {480, 480, 480}, true},
+      {"4:2:0", 3, {640, 320, 320}, {480, 240, 240}, true},
+      {"4:2:0 with odd sides", 3, {641, 321, 321}, {481, 241, 241}, true},
+      {"4:2:2", 3, {640, 320, 320}, {480, 480, 480}, true},
+      {"grey", 1, {640}, {480}, true},
+      {"a first plane of half the width and height", 3, {10000, 20000, 20000}, {10000, 20000, 20000}, false},
+      {"a wider second plane", 3, {320, 640, 320}, {480, 480, 480}, false},
+      {"a higher second plane", 3, {640, 640, 640}, {240, 480, 240}, false},
+      {"a larger third plane", 3, {320, 320, 640}, {240, 240, 480}, false},
+      {"no size", 3, {0, 0, 0}, {0, 0, 0}, false},
+  };
+  for (const Case& c : cases)
+    expect(nvjpeg_takes(c.planes, c.w, c.h) == c.gpu,
+           std::string("JPEG planes, ") + c.what + ": " + (c.gpu ? "nvJPEG" : "the CPU's decoder"));
+}
+
+// Compressed text in a PNG opens to 8 MB a chunk (libpng's own limit), a thousand chunks a file; nothing here reads it.
+void test_png_text() {
+  const std::vector<uint8_t> px(16 * 16 * 3, 90);
+  std::string text(7900000, 'a'), out;
+  png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
+  png_infop info = png_create_info_struct(png);
+  png_set_write_fn(png, &out, png_write_mem, png_flush_mem);
+  png_set_IHDR(png, info, 16, 16, 8, PNG_COLOR_TYPE_RGB, PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
+  png_text t{};
+  char key[] = "k";
+  t.compression = PNG_TEXT_COMPRESSION_zTXt;
+  t.key = key;
+  t.text = text.data();
+  t.text_length = text.size();
+  png_set_text(png, info, &t, 1);
+  png_write_info(png, info);
+  for (int y = 0; y < 16; ++y) png_write_row(png, const_cast<png_bytep>(px.data() + y * 48));
+  png_write_end(png, nullptr);
+  png_destroy_write_struct(&png, &info);
+  const size_t at = out.find("zTXt") - 4;
+  const size_t len = 12 + (size_t(uint8_t(out[at + 1])) << 16 | uint8_t(out[at + 2]) << 8 | uint8_t(out[at + 3]));
+  const std::string chunk = out.substr(at, len);
+  std::string many;
+  for (int i = 0; i < 25; ++i) many += chunk;
+  out.insert(at, many);
+  const Answer a = send_image(out);
+  expect(a.code.empty() && a.rise_mb < 32, "a PNG with 26 compressed texts of 7.9 MB is read without opening them (got " +
+                                               a.code + ": " + a.text + "; " + std::to_string(a.rise_mb) + " MB)");
 }
 
 // An independent antialiased bicubic in double (PIL's algorithm, which PyTorch's _aa kernels follow).
@@ -474,6 +691,257 @@ void test_template_and_expansion() {
   expect(code == "invalid_image", "placeholders and images must match");
 }
 
+// The pictures of one request against the context, and of all requests against the server's room (ImageRoom).
+const int kPad = 7;
+struct Asked {  // one request as ragon-serve's handler keeps it
+  std::vector<std::string> urls;
+  std::vector<int> prompt;
+  std::vector<ragon::PromptImage> images;
+  std::shared_ptr<ImageRoom::Hold> hold;
+  int calls = 0;     // of on_grant
+  std::string code;  // of the ImageError
+  Asked(std::vector<std::string> u) : urls(std::move(u)), prompt(urls.size(), kPad) { prompt.push_back(1); }
+  // Whether it can go on: attached, refused or over the context.
+  bool admit(ImageRoom& room, int max_context) {
+    static ImageRegistry reg;
+    try {
+      return admit_images(prompt, kPad, urls, reg, ProcessorConfig{}, max_context, room, hold, [this] { ++calls; }, images);
+    } catch (const ImageError& e) {
+      code = e.code;
+    } catch (const std::exception& e) {
+      code = std::string("other: ") + e.what();
+    }
+    return true;
+  }
+};
+std::string url_of(const std::string& bytes) { return "data:image;base64," + b64(bytes); }
+// A PNG of one grey: 256 x 256 is 64 tokens, 512 x 256 is 128.
+std::string grey(int w, int h, int level) {
+  std::vector<uint8_t> px(size_t(w) * h * 3, uint8_t(level));
+  return url_of(encode_png(px, w, h, PNG_COLOR_TYPE_RGB, 3));
+}
+
+void test_pictures_against_the_context() {
+  set_jpeg_decoder(JpegDecoder::Cpu);
+  // Headers with nothing behind them: decoding any of these is an error, so the count shows that none was decoded.
+  struct Case {
+    const char* what;
+    std::string bytes;
+  };
+  for (const Case& c : {Case{"PNG", png_claiming(4096, 4096)}, Case{"JPEG", jpeg_claiming(4096, 4096, false)},
+                        Case{"progressive JPEG", jpeg_claiming(4096, 4096, true)}, Case{"WebP", webp_claiming(4096, 4096, false)},
+                        Case{"lossless WebP", webp_claiming(4096, 4096, true)}}) {
+    ImageRoom room(262144);
+    Asked r(std::vector<std::string>(16, url_of(c.bytes)));
+    const bool goes_on = r.admit(room, 262144);
+    expect(goes_on && r.code.empty() && r.prompt.size() == 262145 && r.images.empty(),
+           std::string("16 pictures of 4096 x 4096, ") + c.what + ": 262145 tokens, counted from the headers, none decoded (got " +
+               std::to_string(r.prompt.size()) + ", " + r.code + ")");
+  }
+  // The count is the prompt's length with the pictures in it: one token of context decides.
+  const std::vector<uint8_t> rgb(size_t(700) * 500 * 3, 120);
+  const std::vector<std::string> urls = {url_of(encode_png(rgb, 700, 500, PNG_COLOR_TYPE_RGB, 3)), url_of(encode_jpeg(rgb, 700, 500)),
+                                         url_of(encode_png(rgb, 500, 700, PNG_COLOR_TYPE_RGB, 3)), grey(64, 64, 9)};
+  ImageRegistry reg;
+  Asked plain(urls);
+  attach_images(plain.prompt, kPad, urls, reg, ProcessorConfig{}, plain.images);
+  const int n = static_cast<int>(plain.prompt.size());
+  ImageRoom room(n + 1);
+  Asked over(urls), fits(urls);
+  over.admit(room, n);
+  expect(over.code.empty() && over.images.empty() && int(over.prompt.size()) == n, "a prompt as long as the context: counted, no picture kept");
+  expect(fits.admit(room, n + 1) && fits.code.empty() && fits.prompt.size() == plain.prompt.size() && fits.images.size() == plain.images.size(),
+         "a context one token longer takes it");
+  bool same = fits.images.size() == plain.images.size();
+  for (size_t i = 0; same && i < fits.images.size(); ++i)
+    same = fits.images[i].patches && *fits.images[i].patches == *plain.images[i].patches &&
+           fits.images[i].patches->size() * sizeof(uint16_t) == size_t(fits.images[i].tokens()) * kImageTokenBytes;
+  expect(same, "the same patches as without a room, 12,288 bytes a token");
+}
+
+void test_pictures_of_all_requests() {
+  const int ctx = 1000;
+  ImageRoom room(128);
+  Asked a({grey(256, 256, 1)}), b({grey(256, 256, 2)}), large({grey(512, 256, 3)}), small({grey(256, 256, 4)});
+  expect(a.admit(room, ctx) && b.admit(room, ctx) && a.images.size() == 1 && b.images.size() == 1, "two requests fill the room");
+  expect(!large.admit(room, ctx) && large.images.empty() && !small.admit(room, ctx) && small.images.empty(),
+         "what does not fit waits, with no picture prepared");
+  // The engine's cursor and a request's other choices hold copies: the last one counts.
+  std::vector<ragon::PromptImage> cursor = a.images;
+  a.images.clear();
+  expect(large.calls == 0 && small.calls == 0, "a picture that is still held somewhere keeps its room");
+  cursor.clear();
+  expect(large.calls == 0 && small.calls == 0, "a small request does not pass the large one before it");
+  Asked late({grey(256, 256, 12)});
+  expect(!late.admit(room, ctx) && late.images.empty(), "nor does one that comes while there is room for it");
+  b.images.clear();
+  expect(large.calls == 1 && small.calls == 0, "the large one is called once the whole room is free");
+  expect(large.admit(room, ctx) && large.images.size() == 1 && large.images[0].tokens() == 128, "and is served");
+  expect(small.calls == 0 && small.images.empty(), "the small one waits for it");
+  large.images.clear();
+  expect(small.calls == 1 && small.admit(room, ctx) && small.images.size() == 1, "and is served after it");
+  expect(late.calls == 1 && late.admit(room, ctx) && late.images.size() == 1, "the late one with it: both fit");
+  small.images.clear();
+  late.images.clear();
+  // Every other end gives the room back: a request as large as the room goes at once after it.
+  auto whole = [&](const char* what) {
+    Asked r({grey(512, 256, 5)});
+    expect(r.admit(room, ctx) && r.images.size() == 1, std::string("the whole room is free after ") + what);
+  };
+  whole("requests that were served");
+  {
+    Asked bad({grey(256, 256, 6), url_of(png_claiming(256, 256))});
+    expect(bad.admit(room, ctx) && bad.code == "invalid_image", "a picture that breaks off is refused");
+  }
+  whole("a refused request");
+  {
+    Asked full({grey(512, 256, 7)}), left({grey(512, 256, 8)}), next({grey(256, 256, 9)});
+    expect(full.admit(room, ctx) && !left.admit(room, ctx) && !next.admit(room, ctx), "two wait");
+    left.hold.reset();  // its client is gone
+    full.images.clear();
+    expect(left.calls == 0 && next.calls == 1, "a client that left loses its place, the next one is called");
+    next.hold.reset();  // gone between the call and its answer
+  }
+  whole("a client that left, waiting or just called");
+  // More pictures than the headers promised (two readers of one JPEG may differ): refused, not kept.
+  Asked lies({grey(256, 256, 10), grey(256, 256, 11)});
+  std::string code;
+  try {
+    ImageRegistry reg;
+    expect(room.enter(64, [] {}, lies.hold), "there is room for one picture");
+    attach_images(lies.prompt, kPad, lies.urls, reg, ProcessorConfig{}, lies.images, true, std::exchange(lies.hold, nullptr));
+  } catch (const ImageError& e) {
+    code = e.code;
+  }
+  expect(code == "invalid_image" && lies.images.empty(), "pictures larger than their room are refused, and none is kept");
+  whole("pictures larger than their room, with the request still there");
+  // From many threads at once: never more than the room, and everyone is served.
+  std::atomic<int> held{0}, most{0}, served{0};
+  std::vector<std::thread> threads;
+  ImageRoom shared(100);
+  for (int t = 0; t < 8; ++t)
+    threads.emplace_back([&, t] {
+      for (int i = 0; i < 200; ++i) {
+        const int size = t == 0 ? 100 : 10 + 7 * t;
+        auto called = std::make_shared<std::promise<void>>();
+        std::shared_ptr<ImageRoom::Hold> hold;
+        if (!shared.enter(size_t(size), [called] { called->set_value(); }, hold) &&
+            called->get_future().wait_for(std::chrono::seconds(20)) != std::future_status::ready)
+          return;
+        const int now = held += size;
+        for (int m = most; now > m && !most.compare_exchange_weak(m, now);) {
+        }
+        held -= size;
+        ++served;
+      }
+    });
+  for (std::thread& t : threads) t.join();
+  expect(served == 1600 && most <= 100, "8 threads: all served within the room (" + std::to_string(served) + ", most " + std::to_string(most) + ")");
+}
+
+// Room is made at the moment a request finds none: it goes on by itself and is never called, or it waits and is called
+// once. Never both, which would answer it twice.
+struct Turn {
+  std::shared_ptr<std::atomic<int>> calls = std::make_shared<std::atomic<int>>(0);
+  std::shared_ptr<ImageRoom::Hold> hold;
+  std::vector<ragon::PromptImage> images;
+  // `url`: a picture of 32 x 32 for each token it takes, so that the turns are short.
+  bool admit(ImageRoom& room, const std::string& url) {
+    static ImageRegistry reg;
+    ProcessorConfig cfg;
+    cfg.min_pixels = 32 * 32;
+    std::vector<int> prompt = {kPad, 1};
+    return admit_images(prompt, kPad, {url}, reg, cfg, 1000, room, hold, [calls = calls] { ++*calls; }, images);
+  }
+  // Called, and served then.
+  bool served_later(ImageRoom& room, const std::string& url) {
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (*calls == 0 && std::chrono::steady_clock::now() < end) std::this_thread::yield();
+    return *calls == 1 && admit(room, url) && images.size() == 1;
+  }
+};
+
+// Exactly the whole room (2 tokens) is free: every request gave back what it had, once.
+bool whole_room_is_free(ImageRoom& room) {
+  Turn whole, more;
+  return whole.admit(room, grey(64, 32, 1)) && !more.admit(room, grey(32, 32, 1));
+}
+
+// One request has the whole room and ends while another enters. When it ends follows the turn before: later after a
+// request that found room, sooner after one that waited, so the end stays at the moment of entering. That takes two free
+// processors: with fewer nearly every request waits, and only that part is tested. A slow machine stops after 5 s.
+void test_room_made_as_a_request_enters() {
+  constexpr int kPairs = 4, kTurns = 10000;
+  const auto over = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  std::atomic<int> both{0}, wrong{0}, waited{0}, at_once{0};
+  std::vector<std::thread> threads;
+  for (int p = 0; p < kPairs; ++p)
+    threads.emplace_back([&, p] {
+      const std::string whole = grey(64, 32, p + 1), small = grey(32, 32, p + 1);
+      ImageRoom room(2);
+      Turn first;
+      std::atomic<int> enters{0}, ended{0};
+      std::atomic<long> delay{0};
+      std::thread ends([&] {
+        for (int i = 1;; ++i) {
+          while (enters < i) std::this_thread::yield();
+          if (enters > kTurns) return;
+          const auto at = std::chrono::steady_clock::now() + std::chrono::nanoseconds(delay);
+          while (std::chrono::steady_clock::now() < at) {
+          }
+          first.images.clear();
+          ended = i;
+        }
+      });
+      for (int i = 1; i <= kTurns && std::chrono::steady_clock::now() < over; ++i) {
+        first = Turn();
+        wrong += !first.admit(room, whole);
+        Turn t;
+        enters = i;
+        const bool now = t.admit(room, small);
+        delay += now ? 50 : -50;
+        ++(now ? at_once : waited);
+        if (!now) wrong += !t.served_later(room, small);
+        while (ended < i) std::this_thread::yield();
+        both += now && *t.calls != 0;
+        wrong += !now && *t.calls != 1;
+      }
+      enters = kTurns + 1;  // no more turns
+      ends.join();
+      wrong += !whole_room_is_free(room);
+    });
+  for (std::thread& t : threads) t.join();
+  expect(both == 0, std::to_string(both) + " of " + std::to_string(waited + at_once) + " requests went on by themselves and were called too");
+  expect(wrong == 0, std::to_string(wrong) + " requests that waited were not called once and served, or did not give their room back");
+  expect(waited > 0, "some requests had to wait");
+  std::printf("room made as a request enters: %d found it, %d waited\n", at_once.load(), waited.load());
+}
+
+// Many requests at once in one room; some leave while they wait, also at the moment they are called.
+void test_a_crowd_enters_and_leaves() {
+  constexpr int kThreads = 8, kTurns = 1000;
+  const auto over = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  ImageRoom room(2);
+  std::atomic<int> wrong{0};
+  std::vector<std::vector<std::pair<std::shared_ptr<std::atomic<int>>, int>>> most(kThreads);  // calls, and how many there may be
+  std::vector<std::thread> threads;
+  for (int k = 0; k < kThreads; ++k)
+    threads.emplace_back([&, k] {
+      const std::string url = grey(32, 32, k + 1);
+      for (int i = 0; i < kTurns && std::chrono::steady_clock::now() < over; ++i) {
+        Turn t;
+        const bool now = t.admit(room, url), leaves = i % 4 == 0;
+        most[size_t(k)].push_back({t.calls, now ? 0 : 1});
+        if (!now && !leaves) wrong += !t.served_later(room, url);
+      }
+    });
+  for (std::thread& t : threads) t.join();
+  for (const auto& turns : most)
+    for (const auto& [calls, limit] : turns) wrong += *calls > limit;
+  expect(wrong == 0, std::to_string(wrong) + " of the crowd were called when they should not be, or not served");
+  expect(whole_room_is_free(room), "the crowd gave the whole room back, once");
+}
+
 void test_rope_rows() {
   // [a, b, <vs>, image 2 x 3 merged (6), <ve>, c, <vs>, image 4 x 1 (4), <ve>, d]: transformers' get_rope_index gives
   // text at its running position, an image's (t, h, w) = (P, P + r, P + c), then P + max(rows, cols).
@@ -515,6 +983,9 @@ void test_rope_rows() {
 int main() {
   for (const char* backend : {"HIP", "Metal"}) test_backend_without_vision(backend);
 #ifndef RAGON_API_HOST_ONLY
+  test_nvjpeg_takes();
+  test_claimed_sizes();
+  test_png_text();
   set_jpeg_decoder(JpegDecoder::Cpu);
   test_smart_resize();
   test_urls_and_formats();
@@ -522,6 +993,10 @@ int main() {
   test_resize();
   test_patches();
   test_template_and_expansion();
+  test_pictures_against_the_context();
+  test_pictures_of_all_requests();
+  test_room_made_as_a_request_enters();
+  test_a_crowd_enters_and_leaves();
   test_rope_rows();
 #endif
   std::printf(failures ? "VISION INPUT TESTS FAILED (%d)\n" : "all vision input tests passed\n", failures);

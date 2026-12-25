@@ -24,6 +24,14 @@ T* device(size_t count, const char* what) {
   return p;
 }
 
+// The same, held by `own`: a constructor that throws later frees it.
+template <typename T>
+T* device(gpu::DeviceBlocks& own, size_t count, const char* what) {
+  void* p = nullptr;
+  check(own.add(&p, count * sizeof(T)), what);
+  return static_cast<T*>(p);
+}
+
 }  // namespace
 
 Glm53StageModel::Glm53StageModel(const std::string& dir, int first, int last, int max_chunk, int max_context,
@@ -48,10 +56,10 @@ Glm53StageModel::Glm53StageModel(const std::string& dir, int first, int last, in
   row_bytes_ = uint32_t(cfg.hc_mult) * cfg.hidden * 2;
   max_rows_ = uint32_t(max_chunk);
   vocab_ = cfg.vocab;
-  streams_ = device<uint8_t>(size_t(max_rows_) * row_bytes_, "streams");
-  tokens_ = device<int>(max_rows_, "tokens");
-  if (head_) logits_ = device<float>(size_t(draft + 1) * vocab_, "logits");
-  if (head_ && draft > 0) hidden_ = device<uint8_t>(size_t(max_rows_) * cfg.hidden * 2, "hidden");
+  streams_ = device<uint8_t>(rows_, size_t(max_rows_) * row_bytes_, "streams");
+  tokens_ = device<int>(rows_, max_rows_, "tokens");
+  if (head_) logits_ = device<float>(rows_, size_t(draft + 1) * vocab_, "logits");
+  if (head_ && draft > 0) hidden_ = device<uint8_t>(rows_, size_t(max_rows_) * cfg.hidden * 2, "hidden");
   host_logits_.resize(head_ ? size_t(draft + 1) * vocab_ : 0);
 }
 
@@ -83,7 +91,7 @@ size_t Glm53StageModel::runtime_bytes(size_t device) { return gpu::runtime_bytes
 void Glm53StageModel::dedicated_memory(long* free_mb, long* total_mb) {
   size_t free = 0, total = 0;
   *free_mb = *total_mb = -1;
-  if (gpu::own_memory(&free, &total, true) != gpu::kSuccess || !total) return;
+  if (gpu::own_memory(&free, &total) != gpu::kSuccess || !total) return;
   *free_mb = static_cast<long>(free >> 20);
   *total_mb = static_cast<long>(total >> 20);
 }
@@ -91,11 +99,7 @@ void Glm53StageModel::dedicated_memory(long* free_mb, long* total_mb) {
 
 Glm53StageModel::~Glm53StageModel() {
   for (auto& [id, s] : sessions_) m_->close_session(*s);
-  gpu::device_free(streams_);
-  gpu::device_free(tokens_);
-  if (logits_) gpu::device_free(logits_);
   if (reuse_region_) gpu::device_free(reuse_region_);
-  if (hidden_) gpu::device_free(hidden_);
 }
 
 int Glm53StageModel::layers() const { return w_->config().layers; }

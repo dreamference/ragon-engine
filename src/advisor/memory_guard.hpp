@@ -69,21 +69,34 @@ inline std::string refuse_load(long avail_mb, size_t planned, long reserve_mb = 
     if (parked_mb > 0) o << ", and " << parked_mb << " MiB more is free in the kernel's free lists per CPU";
     if (parked_mb > counted_mb) o << " (" << counted_mb << " of them count)";
     o << ": short by " << (need_mb + reserve_mb + cold_mb - avail_mb - counted_mb)
-      << " MiB. Stop the model server or what else holds the memory, or move the cut.";
+      << " MiB. Stop the model server or what else holds the memory.";
   }
   return o.str();
 }
 
-// Minimum dedicated capacity as reported by DXGI, in MiB.
-inline constexpr long kCarveOutMb = 96 * 1024;
+// The least dedicated capacity DXGI may report, in MiB: 256 below 96 GiB, as a box set to 96 GiB has read 95.8 GiB.
+inline constexpr long kCarveOutMb = 96 * 1024 - 256;
+// What a stage leaves free of the dedicated segment: the desktop's share, the driver's headroom and what the plan does
+// not count. So nothing more is set aside for other programs; only what they are measured to hold is not free.
 inline constexpr long kDedicatedReserveMb = 12288;
-// What other processes are taken to hold in the dedicated segment when the counter shows less.
-inline constexpr long kAdapterUseMb = 256;
+// What the page file size a refusal names has above the shortfall: the packed check's rows (512 MiB at 4,096 tokens),
+// a peak up to 256 MiB above the plan, and other programs' changes between two readings (572 MiB in 95 minutes).
+inline constexpr long kPageFileSpareMb = 2048;
+
+// What a stage takes from its box. All but `planned` is 0 unless the caller holds it.
+struct StageNeed {
+  size_t planned;      // on the GPU
+  long driver_mb = 0;  // dedicated memory left free beside the reserve, for what the driver rounds up
+  long pinned_mb = 0;  // host memory pinned for the upload
+  size_t host = 0;     // ordinary host memory, which Windows charges to the commit as well
+};
 
 // What a stage's box has, in MiB, read before the weights load; -1 is unreadable. `dedicated` is a Windows box, whose
-// stage lives in the adapter's dedicated segment: the segment, host memory and system commit are three limits, none of
-// which stands in for another. An allocation past the segment spills into shared memory without an error, so the plan
-// must fit the segment beforehand. Elsewhere host memory alone decides.
+// stage lives in the adapter's dedicated segment: the segment, host memory, system commit and process commit are four
+// limits, none of which stands in for another. An allocation past the segment spills into shared memory without an
+// error, so the plan must fit the segment beforehand. Elsewhere host memory alone decides.
+// Every refusal names the whole shortfall and the one thing to do about it. The product's planner answers the same
+// readings in the same words (tests/tools/windows_pair_memory.json).
 struct StageMemory {
   long host_mb;
   long dedicated_mb = -1;  // the segment less what every process holds in it
@@ -91,55 +104,67 @@ struct StageMemory {
   bool dedicated = false;
   long dedicated_total_mb = -1;
   long process_commit_mb = -1;
+  long page_file_mb = -1;  // the page files' size now; unknown in another box's receipt
   long cold_mb = 0;  // the part of host_mb that filling the file cache takes (start_memory), read at a start
   long boost_mb = 0;  // the kernel's raise of the low watermarks, which lowers host_mb or adds to cold_mb (start_memory)
   long parked_mb = 0;  // free pages in the kernel's lists per CPU, not in host_mb (start_memory)
   long lists_mb = 0;  // what a stage plans for the growth of those lists: kListsGrowMb on Linux, none elsewhere
 
-  // Why a stage that plans `planned` bytes must not load on this box; empty when it may.
-  std::string refusal(size_t planned) const {
+  // Why a dedicated box cannot hold any stage: a reading is missing or contradicts another, or the segment is below
+  // 98,048 MiB. Empty otherwise.
+  std::string box_refusal() const {
+    // gpu::own_memory reports a total of 0 when the adapter's usage is unreadable.
+    if (!dedicated || dedicated_total_mb <= 0 || dedicated_mb < 0 || dedicated_mb > dedicated_total_mb)
+      return not_known("the GPU's dedicated memory and its use");
+    if (host_mb < 0) return not_known("available host memory");
+    if (commit_mb < 0) return not_known("available system commit");
+    if (process_commit_mb < 0) return not_known("available process commit");
+    if (dedicated_total_mb >= kCarveOutMb) return {};
+    return "dedicated GPU memory: the adapter has " + std::to_string(dedicated_total_mb) +
+           " MiB and the stage needs at least " + std::to_string(kCarveOutMb) +
+           " MiB. Set the dedicated GPU memory to 96 GiB.";
+  }
+
+  std::string refusal(size_t planned) const { return refusal(StageNeed{planned}); }
+
+  // Why a stage that takes `need` must not load on this box; empty when it may.
+  std::string refusal(const StageNeed& need) const {
     if (!dedicated) {
-      const std::string why = refuse_load(host_mb, planned, kStartReserveMb, cold_mb, parked_mb);
+      const std::string why = refuse_load(host_mb, need.planned, kStartReserveMb, cold_mb, parked_mb);
       if (why.empty() || boost_mb <= 0) return why;
       return why + " The kernel holds " + std::to_string(boost_mb) +
              " MiB of the box back for now (a raised low watermark), until it next reclaims memory. To end that at once, "
              "as root: `sysctl -w vm.watermark_scale_factor=$(sysctl -n vm.watermark_scale_factor)`.";
     }
-    if (dedicated_total_mb < 0 || dedicated_mb < 0)
-      return "cannot read the GPU's dedicated memory and its use; the stage does not load without them";
-    if (host_mb < 0) return "cannot read available host memory; the stage does not load without it";
-    if (commit_mb < 0) return "cannot read available system commit; the stage does not load without it";
+    if (std::string why = box_refusal(); !why.empty()) return why;
     std::ostringstream o;
-    if (dedicated_total_mb < kCarveOutMb) {
-      o << "dedicated GPU memory: the adapter has " << dedicated_total_mb << " MiB and the stage needs at least "
-        << kCarveOutMb << " MiB of dedicated memory reported by DXGI. Increase the dedicated GPU memory setting.";
-      return o.str();
-    }
-    const long free_mb = std::min(dedicated_mb, dedicated_total_mb - kAdapterUseMb);
-    if (const int64_t lack = short_by(free_mb, planned, kDedicatedReserveMb); lack > 0) {
-      o << "dedicated GPU memory: the stage plans " << whole_mb(planned) << " MiB and must leave " << kDedicatedReserveMb
-        << " MiB free, but only " << free_mb << " of " << dedicated_total_mb << " MiB is free: short by " << lack
-        << " MiB, which would spill into shared memory. Close what else uses the GPU, or move the cut.";
+    const long free_mb = kDedicatedReserveMb + need.driver_mb;
+    if (const int64_t lack = short_by(dedicated_mb, need.planned, free_mb); lack > 0) {
+      o << "dedicated GPU memory: the stage plans " << whole_mb(need.planned) << " MiB and must leave " << free_mb
+        << " MiB free, but only " << dedicated_mb << " of " << dedicated_total_mb << " MiB is free and other programs hold "
+        << dedicated_total_mb - dedicated_mb << " MiB: short by " << lack
+        << " MiB, which would spill into shared memory. Close what else uses the GPU.";
       return o.str();
     }
     // The stage's weights are not host memory here, but Windows and the load's staging need this much of it.
-    if (host_mb < kStartReserveMb) {
-      o << "host memory: " << host_mb << " MiB is available and the stage needs " << kStartReserveMb << " MiB: short by "
-        << kStartReserveMb - host_mb << " MiB. Close other programs.";
+    const int64_t host_need = kStartReserveMb + need.pinned_mb + whole_mb(need.host);
+    if (host_mb < host_need) {
+      o << "host memory: " << host_mb << " MiB is available and the stage needs " << host_need << " MiB: short by "
+        << host_need - host_mb << " MiB. Close other programs.";
       return o.str();
     }
-    // Windows charges dedicated allocations to the system commit as well.
-    if (const int64_t lack = short_by(commit_mb, planned, kStartReserveMb); lack > 0) {
-      o << "system commit: the stage plans " << whole_mb(planned) << " MiB and must leave " << kStartReserveMb
-        << " MiB, but only " << commit_mb << " MiB is available: short by " << lack
-        << " MiB. Enlarge the page file by at least that much.";
+    // Windows charges dedicated allocations to the commit as well.
+    const size_t bytes = need.planned + need.host;
+    if (const int64_t lack = short_by(commit_mb, bytes, kStartReserveMb); lack > 0) {
+      o << "system commit: the stage plans " << whole_mb(bytes) << " MiB and must leave " << kStartReserveMb
+        << " MiB, but only " << commit_mb << " MiB is available: short by " << lack << " MiB. " << page_file_advice(lack);
       return o.str();
     }
-    if (process_commit_mb < 0) return "cannot read available process commit; the stage does not load without it";
-    if (const int64_t lack = short_by(process_commit_mb, planned, kStartReserveMb); lack > 0) {
-      o << "process commit: the stage plans " << whole_mb(planned) << " MiB and must leave " << kStartReserveMb
+    // The system has the commit and this process does not get it: only a job object's limit does that.
+    if (const int64_t lack = short_by(process_commit_mb, bytes, kStartReserveMb); lack > 0) {
+      o << "process commit: the stage plans " << whole_mb(bytes) << " MiB and must leave " << kStartReserveMb
         << " MiB, but this process can commit only " << process_commit_mb << " MiB: short by " << lack
-        << " MiB. Check the process or job memory limit.";
+        << " MiB. Remove the memory limit of the Windows job that starts it.";
       return o.str();
     }
     return {};
@@ -157,8 +182,30 @@ struct StageMemory {
   }
 
  private:
+  static std::string not_known(const std::string& what) {
+    return what + ": not known, and the stage does not load without it. Read this computer's memory again.";
+  }
   // Rounded up without adding to `bytes`, which would wrap in size_t's last MiB.
   static int64_t whole_mb(size_t bytes) { return int64_t(bytes >> 20) + ((bytes & ((size_t(1) << 20) - 1)) != 0); }
+  // Windows grows a page file of automatic size only once memory is short, and a load has run out of commit first. So
+  // the person sets the size: what the file has now, the shortfall and the spare, in whole GiB.
+  std::string page_file_advice(int64_t lack) const {
+    std::ostringstream o;
+    if (page_file_mb < 0) {
+      o << "Enlarge that computer's page file by at least " << lack + kPageFileSpareMb << " MB";
+    } else {
+      o << "The page file is " << page_file_mb << " MB now";
+    }
+    o << ". The size that Windows manages does not grow in time for this load. In Windows, open System, Advanced system "
+         "settings, Performance, Settings, Advanced, Virtual memory, Change. Turn off the automatic size and choose "
+         "Custom size";
+    if (page_file_mb >= 0) {
+      const int64_t size = (page_file_mb + lack + kPageFileSpareMb + 1023) / 1024 * 1024;
+      o << ", then enter " << size << " MB as both the initial and the maximum size";
+    }
+    o << ".";
+    return o.str();
+  }
   static int64_t short_by(long avail_mb, size_t planned, long reserve_mb) {
     return whole_mb(planned) + reserve_mb - avail_mb;
   }

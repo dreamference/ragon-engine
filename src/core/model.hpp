@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "backend/backend.hpp"  // gpu::bf16
+#include "backend/device_blocks.hpp"
 #include "backend/runtime.hpp"  // gpu::Event (the uploader)
 
 namespace ragon {
@@ -34,7 +35,8 @@ struct TensorView;
 // from its file into the buffer, never copied out of the mapped view (on Windows 21.9 GB took 1.45 s read, 4.9 s
 // copied and unmapped). The repack kernels run on the same
 // stream, so a copy, the kernel that reads it and the next copy into the same scratch keep their order. A source
-// may be freed as soon as put() returns. finish() (and the destructor) waits for the stream.
+// may be freed as soon as put() returns. done() waits for the stream and throws when a copy failed, so every load ends
+// with it; the destructor waits too, but never throws: it also runs while a failed load is unwound.
 class Uploader {
  public:
   explicit Uploader(std::vector<void*>& owned);
@@ -67,6 +69,7 @@ class Uploader {
   std::vector<void*> pinned_;
   std::vector<gpu::Event> done_;
   void block(size_t n);
+  void free_buffers();
   size_t staging_ = 0, staging_n_ = 0;
   int next_ = 0, threads_ = 1;
   void* scratch_[3] = {nullptr, nullptr, nullptr};
@@ -82,7 +85,8 @@ size_t load_block_bytes(size_t need, size_t left, size_t max);
 // The cap on a load's blocks: RAGON_LOAD_BLOCK_MB in bytes when set, else none.
 size_t load_block_cap();
 // A device block of `bytes` through `try_alloc` (true when it got one); when the device cannot give that much in one
-// piece the size is halved (4 KiB multiples) down to `need`. Sets `bytes` to what it got; throws when not even `need`.
+// piece the size is halved (4 KiB multiples) down to `need`. Sets `bytes` to what it got; std::bad_alloc when not
+// even `need`.
 void* alloc_block(size_t& bytes, size_t need, const std::function<bool(void**, size_t)>& try_alloc);
 
 const uint8_t* upload_tiled(Uploader& up, const TensorView& values, const TensorView* scales, int N, int K,
@@ -194,7 +198,6 @@ class Model {
   explicit Model(const std::string& dir, Uploader* shared = nullptr);
   // The bytes the Model's uploads slice (Uploader::expect) for the checkpoint in `dir`.
   static size_t text_upload_bytes(const Checkpoint& ck);
-  ~Model();
   Model(const Model&) = delete;
   Model& operator=(const Model&) = delete;
 
@@ -223,7 +226,7 @@ class Model {
   const gpu::bf16* embed_ = nullptr;
   const gpu::bf16* final_norm_ = nullptr;
   Fp4Weight lm_head_;
-  std::vector<void*> allocations_;
+  gpu::DeviceBlocks allocations_;
   std::unique_ptr<Uploader> own_up_;  // during the constructor only, without a shared uploader
   Uploader* up_ = nullptr;           // own_up_ or the shared one, during the constructor only
   size_t bytes_ = 0;

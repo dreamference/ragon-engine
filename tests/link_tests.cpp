@@ -6,9 +6,12 @@
 // OPENs written and delivered in the order of their numbers; what a bad frame costs the connection;
 // back-pressure per conversation; a decode row overtaking a prefill chunk on a slow link; the link check's verdict.
 #include <arpa/inet.h>
+#include <dlfcn.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <sys/stat.h>
 #include <signal.h>
 #include <openssl/ssl.h>
 #include <sys/socket.h>
@@ -20,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <list>
@@ -37,6 +41,7 @@
 #include "link/secure.hpp"
 #include "link/socket.hpp"
 #include "link/standin.hpp"
+#include "temp_dir.hpp"
 
 using namespace ragon::link;
 using namespace ragon::link::standin;
@@ -49,7 +54,9 @@ static thread_local bool t_fail_all = false;
 static thread_local bool t_hit = false;
 static std::atomic<size_t> g_fail_bytes{0};
 static std::atomic<bool> g_sticky{false};
+static thread_local int t_fail_nth = 0;  // the n-th allocation on this thread from now on fails, once
 void* operator new(std::size_t n) {
+  if (t_fail_nth > 0 && --t_fail_nth == 0) throw std::bad_alloc();
   if (t_fail_all || (t_hit && g_sticky.load())) throw std::bad_alloc();
   size_t armed = n;
   if (n > 0 && g_fail_bytes.compare_exchange_strong(armed, 0)) {
@@ -61,6 +68,36 @@ void* operator new(std::size_t n) {
 }
 void operator delete(void* p) noexcept { std::free(p); }
 void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+
+// A name with two addresses on every machine: while g_first and g_second are set, "two-addresses" is the one, then the
+// other, whatever /etc/hosts holds. Each is looked up by the system's own getaddrinfo, and freeaddrinfo frees the joined
+// list one entry at a time. While g_no_ipv6 is set the system has no IPv6.
+static const char *g_first = nullptr, *g_second = nullptr;
+static bool g_no_ipv6 = false;
+extern "C" int getaddrinfo(const char* host, const char* port, const addrinfo* hints, addrinfo** res) {
+  static const auto real = reinterpret_cast<int (*)(const char*, const char*, const addrinfo*, addrinfo**)>(
+      dlsym(RTLD_NEXT, "getaddrinfo"));
+  if (!host || std::strcmp(host, "two-addresses") != 0 || !g_first) return real(host, port, hints, res);
+  addrinfo *first = nullptr, *second = nullptr;
+  int rc = real(g_first, port, hints, &first);
+  if (rc == 0) rc = real(g_second, port, hints, &second);
+  if (rc != 0) {
+    if (first) freeaddrinfo(first);
+    return rc;
+  }
+  *res = first;
+  while (first->ai_next) first = first->ai_next;
+  first->ai_next = second;
+  return 0;
+}
+extern "C" int socket(int family, int type, int protocol) noexcept(noexcept(::socket(0, 0, 0))) {
+  static const auto real = reinterpret_cast<int (*)(int, int, int)>(dlsym(RTLD_NEXT, "socket"));
+  if (g_no_ipv6 && family == AF_INET6) {
+    errno = EAFNOSUPPORT;
+    return -1;
+  }
+  return real(family, type, protocol);
+}
 
 namespace {
 
@@ -143,6 +180,9 @@ class Proxy {
   void inject(Fault f) { fault_ = f; }
   void stall(bool on) { stalled_ = on; }
   void rate(double bytes_per_s) { rate_ = bytes_per_s; }
+  void late(Ms by) { late_ = by.count(); }  // a busy machine: this thread runs that much later after each wait
+  void hold_at(uint64_t bytes) { hold_at_ = bytes; }  // the link stands still once it has carried so many
+  uint64_t carried() const { return carried_; }  // bytes sent on towards the target
   void kill() {
     std::lock_guard lk(mu_);
     for (int fd : socks_) shutdown(fd, SHUT_RDWR);
@@ -207,6 +247,9 @@ class Proxy {
           held.clear();
         }
         if (double r = rate_; r > 0) std::this_thread::sleep_for(std::chrono::duration<double>(double(n) / r));
+        if (Ms by(late_); by.count() > 0) std::this_thread::sleep_for(by);
+        while (carried_ >= hold_at_ && !stop_) std::this_thread::sleep_for(Ms(1));
+        carried_ += chunk.size();  // before they go: whoever has them finds them counted
       }
       if (send(to, chunk.data(), chunk.size(), 0) < 0) break;
     }
@@ -220,6 +263,9 @@ class Proxy {
   std::atomic<bool> stop_{false}, stalled_{false};
   std::atomic<Fault> fault_{Fault::kNone};
   std::atomic<double> rate_{0};
+  std::atomic<Ms::rep> late_{0};
+  std::atomic<uint64_t> hold_at_{UINT64_MAX};
+  std::atomic<uint64_t> carried_{0};
   std::mutex mu_;
   std::vector<int> socks_;
   std::list<std::thread> pumps_;
@@ -402,18 +448,17 @@ std::string slurp(const std::string& path) {
 }
 
 void test_keys() {
-  std::string dir = "/tmp/ragon-link-test-" + std::to_string(getpid());
-  run("rm -rf " + dir + " && mkdir -p " + dir);
+  const std::string dir = make_temp_dir("ragon-link-test");
   bool keygen = run("command -v ssh-keygen").size() > 0;
   if (!keygen) {
     std::printf("keys: ssh-keygen not found, the OpenSSH file checks are skipped\n");
   } else {
-    run("ssh-keygen -q -t ed25519 -N '' -C ragon-node -f " + dir + "/k");
+    run("ssh-keygen -q -t ed25519 -N '' -C ragon-node -f '" + dir + "/k'");
     OwnKey k = load_own_key(dir + "/k");
     std::vector<Ed25519Key> pub = load_pinned_keys(dir + "/k.pub");
     expect(pub.size() == 1 && pub[0] == k.pub, "keys: the private file's key is the .pub file's key");
     expect(key_from_seed(k.seed).pub == k.pub, "keys: the seed derives the same public key");
-    run("ssh-keygen -q -t ed25519 -N secret -C x -f " + dir + "/p");
+    run("ssh-keygen -q -t ed25519 -N secret -C x -f '" + dir + "/p'");
     bool refused = false;
     try {
       load_own_key(dir + "/p");
@@ -421,7 +466,7 @@ void test_keys() {
       refused = std::string(e.what()).find("passphrase") != std::string::npos;
     }
     expect(refused, "keys: a passphrase-protected key is refused by name");
-    run("ssh-keygen -q -t rsa -b 2048 -N '' -f " + dir + "/r");
+    run("ssh-keygen -q -t rsa -b 2048 -N '' -f '" + dir + "/r'");
     refused = false;
     try {
       load_own_key(dir + "/r");
@@ -439,7 +484,7 @@ void test_keys() {
     none = true;
   }
   expect(none, "keys: a pinned file without a key is refused");
-  run("rm -rf " + dir);
+  std::filesystem::remove_all(dir);
 }
 
 void test_pinning_and_identity() {
@@ -639,6 +684,148 @@ void test_faults() {
              });
 }
 
+int open_sockets() {
+  int n = 0;
+  struct stat st;
+  for (int fd = 0; fd < 1024; ++fd) n += fstat(fd, &st) == 0 && S_ISSOCK(st.st_mode);
+  return n;
+}
+
+// Another program's listener on one address; port 0: any free port.
+int holder(const char* address, uint16_t* port) {
+  addrinfo hints{}, *res = nullptr;
+  hints.ai_socktype = SOCK_STREAM;
+  hints.ai_flags = AI_NUMERICHOST;
+  if (getaddrinfo(address, std::to_string(*port).c_str(), &hints, &res) != 0) return -1;
+  int fd = socket(res->ai_family, SOCK_STREAM, 0);
+  if (fd >= 0 && (bind(fd, res->ai_addr, res->ai_addrlen) != 0 || listen(fd, 8) != 0)) {
+    close(fd);
+    fd = -1;
+  }
+  freeaddrinfo(res);
+  sockaddr_storage ss{};
+  socklen_t len = sizeof(ss);
+  if (fd >= 0 && getsockname(fd, reinterpret_cast<sockaddr*>(&ss), &len) == 0)
+    *port = ntohs(ss.ss_family == AF_INET6 ? reinterpret_cast<sockaddr_in6*>(&ss)->sin6_port
+                                           : reinterpret_cast<sockaddr_in*>(&ss)->sin_port);
+  return fd;
+}
+
+// A stage told to listen on a name: the port in use on any address of the name is refused with that address, because a
+// peer may dial it and reach the port's other holder. An address this machine does not have is passed over.
+void test_listen_in_use() {
+  Model m;
+  m.row_bytes = 4096;
+  const OwnKey k0 = random_key(), k1 = random_key();
+  auto listens = [&](const char* host, uint16_t port, std::string* why, int fail_nth = 0) -> std::unique_ptr<Link> {
+    LinkConfig c = config(m, 1, true, k1, {k0.pub}, port);
+    c.host = host;
+    try {
+      t_fail_nth = fail_nth;
+      auto link = std::make_unique<Link>(c);
+      t_fail_nth = 0;
+      return link;
+    } catch (const std::exception& e) {
+      t_fail_nth = 0;
+      *why = e.what();
+      return nullptr;
+    }
+  };
+  uint16_t any = 0;
+  const int v6 = holder("::1", &any);
+  if (v6 >= 0) close(v6);
+  const std::string a = "127.0.0.1", b = v6 >= 0 ? "::1" : "127.0.0.2";  // macOS has no 127.0.0.2, but ::1
+  // A port free on both, then held on one.
+  auto held = [&](const std::string& address, uint16_t* port) {
+    for (int i = 0; i < 100; ++i) {
+      *port = 0;
+      const int fd = holder(address.c_str(), port), other = holder((address == a ? b : a).c_str(), port);
+      if (other >= 0) close(other);
+      if (fd >= 0 && other >= 0) return fd;
+      if (fd >= 0) close(fd);
+    }
+    return -1;
+  };
+  auto refuses = [&](const char* host, const std::string& address, uint16_t port, const std::string& what) {
+    const int before = open_sockets();
+    std::string why;
+    auto link = listens(host, port, &why);
+    expect(!link, "listen: " + what + " is refused");
+    expect((address.empty() || why.find(" " + address + " ") != std::string::npos) &&
+               why.find("port " + std::to_string(port)) != std::string::npos &&
+               why.find(std::strerror(EADDRINUSE)) != std::string::npos,
+           "listen: " + what + ": the refusal names " + address + ", the port and the reason: " + why);
+    link.reset();
+    expect(open_sockets() == before, "listen: " + what + ": no socket stays open");
+  };
+  auto starts = [&](const char* host, uint16_t port, const std::string& what) {
+    std::string why;
+    auto l1 = listens(host, port, &why);
+    expect(l1 != nullptr, "listen: " + what + " starts: " + why);
+    if (!l1) return;
+    Link l0(config(m, 0, false, k0, {k1.pub}, l1->port()));
+    expect(l0.wait_up(Ms(5000)), "listen: " + what + ": a peer reaches it");
+  };
+  for (const auto& [first, second] : {std::pair(a, b), std::pair(b, a)}) {
+    g_first = first.c_str(), g_second = second.c_str();
+    for (const auto& address : {first, second}) {
+      const std::string what = first + " then " + second + ", " + address + " in use";
+      uint16_t port = 0;
+      const int fd = held(address, &port);
+      expect(fd >= 0, "listen: " + what + ": a port to hold");
+      if (fd < 0) continue;
+      refuses("two-addresses", address, port, what);
+      // Without memory at any point: the refusal or std::bad_alloc, and no socket stays open.
+      int left_open = 0, n = 0;
+      std::string why = std::bad_alloc().what();
+      while (why == std::bad_alloc().what() && n < 1000) {
+        const int before = open_sockets();
+        (void)listens("two-addresses", port, &why, ++n);
+        left_open += open_sockets() - before;
+      }
+      expect(n > 1 && n < 1000 && left_open == 0, "listen: " + what + ", no memory: " + std::to_string(left_open) +
+                                                      " sockets stay open over " + std::to_string(n) + " places");
+      close(fd);
+    }
+  }
+  // "" is every address: 0.0.0.0 and [::] do not refuse each other, and a holder of all of IPv4 is seen.
+  starts("", 0, "every address");
+  {
+    uint16_t port = 0;
+    const int fd = holder("0.0.0.0", &port);
+    refuses("", "", port, "every address, 0.0.0.0 in use");  // named as 0.0.0.0, or as :: where that is tried first
+    close(fd);
+  }
+  {
+    std::string why;
+    auto one = listens("localhost", 0, &why);  // one address or two, as the machine has it
+    expect(one != nullptr, "listen: a stage on localhost starts: " + why);
+    if (one) expect(!listens("localhost", one->port(), &why), "listen: a second stage on localhost is refused");
+  }
+  g_first = a.c_str(), g_second = b.c_str();
+  starts("two-addresses", 0, "a port the system picks");
+  g_second = a.c_str();
+  starts("two-addresses", 0, "the same address twice");
+  {
+    uint16_t port = 0;
+    close(held(a, &port));
+    starts("two-addresses", port, "the same address twice with a port of its own");
+  }
+  const char* nobody = "192.0.2.1";  // an address set aside for documentation: no machine has it
+  g_first = nobody;
+  starts("two-addresses", 0, "an address the machine does not have, first");
+  g_first = a.c_str(), g_second = nobody;
+  starts("two-addresses", 0, "an address the machine does not have, last");
+  g_first = "::1", g_second = a.c_str(), g_no_ipv6 = true;
+  starts("two-addresses", 0, "a machine without IPv6");
+  g_no_ipv6 = false;
+  g_first = g_second = nobody;
+  std::string why;
+  expect(!listens("two-addresses", 0, &why) && why.find(nobody) != std::string::npos,
+         "listen: a name with no address of this machine is refused: " + why);
+  g_first = g_second = nullptr;
+}
+
 void test_not_connected() {
   Model m;
   m.row_bytes = 4096;
@@ -657,24 +844,34 @@ void test_ping_pong() {
   FrontConfig fc;
   fc.chunk_rows = 8;
   fc.compute_per_row = Us(4000);
+  constexpr int kPrompt = 4, kNew = 40;
   Pair p(m, fc, Us(4000), false);
-  auto pa = prompt_of(4, 11), pb = prompt_of(4, 12);
-  auto ra = reference(m, pa, 40), rb = reference(m, pb, 40);
+  auto pa = prompt_of(kPrompt, 11), pb = prompt_of(kPrompt, 12);
+  auto ra = reference(m, pa, kNew), rb = reference(m, pb, kNew);
+  // Each row waits 4 ms on each box, and a conversation's next row needs the answer to the one before. One after the
+  // other, two conversations take at least twice this, on any machine and under any load; less proves that one fills the
+  // other's waits. Load only makes a turn slower, so a slow turn is no fault and is tried again.
+  const double least = (kPrompt + kNew - 1) * 2 * 4.0;
+  double both = 0;
+  for (int turn = 0; turn < 5 && (turn == 0 || both >= 2 * least); ++turn) {
+    Result a, b;
+    auto t0 = Clock::now();
+    std::thread ta([&] { a = p.front->generate(pa, kNew); });
+    std::thread tb([&] { b = p.front->generate(pb, kNew); });
+    ta.join();
+    tb.join();
+    both = since_ms(t0);
+    expect(a.tokens == ra && b.tokens == rb, "ping-pong: interleaved conversations stay exact");
+    std::printf("ping-pong: two conversations at once %.0f ms; one after the other at least %.0f ms\n", both, 2 * least);
+  }
   auto t0 = Clock::now();
-  Result one = p.front->generate(pa, 40);
+  Result one = p.front->generate(pa, kNew);
   double single = since_ms(t0);
-  Result a, b;
-  t0 = Clock::now();
-  std::thread ta([&] { a = p.front->generate(pa, 40); });
-  std::thread tb([&] { b = p.front->generate(pb, 40); });
-  ta.join();
-  tb.join();
-  double both = since_ms(t0);
-  expect(one.tokens == ra && a.tokens == ra && b.tokens == rb, "ping-pong: interleaved conversations stay exact");
-  // Sequential would take 2x; filling each box's wait with the other conversation keeps it near 1x.
-  expect(both < 1.5 * single, "ping-pong: two conversations take " + std::to_string(int(both)) + " ms against " +
-                                  std::to_string(int(single)) + " ms for one");
-  std::printf("ping-pong: one conversation %.0f ms, two at once %.0f ms (%.2fx)\n", single, both, both / single);
+  expect(one.tokens == ra, "ping-pong: a conversation alone is exact");
+  expect(single >= least, "ping-pong: a conversation alone waits for every row on both boxes (" +
+                              std::to_string(int(single)) + " ms)");
+  expect(both < 2 * least, "ping-pong: two conversations take " + std::to_string(int(both)) + " ms, one after the other at least " +
+                               std::to_string(int(2 * least)));
 }
 
 void test_back_pressure() {
@@ -790,17 +987,29 @@ void test_big_chunk() {
   expect(ms >= 0 && ms < 1000, "big chunk: 32 MiB crosses loopback in under 1 s");
 }
 
+// What stage 1 of the next test received before the first ROWS of conversation 2, counted where the headers are read (one
+// thread; a header is read again until its frame is whole).
+std::atomic<uint64_t> g_before_row{0};
+std::atomic<uint32_t> g_last_seq{UINT32_MAX};
+std::atomic<bool> g_row_seen{false};
+bool counts_before_row(const uint8_t* bytes, Header* h) {
+  if (!decode(bytes, h)) return false;
+  if (h->kind == Kind::Rows && h->session == 2) g_row_seen = true;
+  if (!g_row_seen && g_last_seq.exchange(h->seq) != h->seq) g_before_row += kHeaderBytes + h->bytes;
+  return true;
+}
+
 void test_decode_overtakes_prefill() {
   Model m;
   m.row_bytes = 32768;
   OwnKey k0 = random_key(), k1 = random_key();
   LinkConfig c1 = config(m, 1, true, k1, {k0.pub});
-  c1.dead_after = Ms(5000);
-  Link l1(c1);
+  c1.dead_after = Ms(60000);  // the link stands still below, for as long as a busy machine takes
+  Link l1(c1, SSL_write, counts_before_row);
   Proxy proxy(l1.port());
   proxy.rate(4e6);  // a 4 MB/s link: an 8 MiB prefill chunk takes about 2 s
   LinkConfig c0 = config(m, 0, false, k0, {k1.pub}, proxy.port());
-  c0.dead_after = Ms(5000);
+  c0.dead_after = c1.dead_after;
   Link l0(c0);
   l0.wait_up(Ms(3000));
   l1.wait_up(Ms(3000));
@@ -814,28 +1023,58 @@ void test_decode_overtakes_prefill() {
   h.kind = Kind::Rows;
   h.session = 1;
   h.rows = 256;
-  l0.send(e, h, std::vector<uint8_t>(256u * m.row_bytes), Ms(100));
-  std::this_thread::sleep_for(Ms(100));
+  // The link stands still 0.1 s into the chunk, until the row is handed over: what is ahead of the row then depends on
+  // the sender alone, however late this thread runs.
+  const uint64_t stop = proxy.carried() + 400'000;
+  proxy.hold_at(stop);
   auto t0 = Clock::now();
+  l0.send(e, h, std::vector<uint8_t>(256u * m.row_bytes), Ms(100));
+  while (proxy.carried() < stop && since_ms(t0) < 60000) std::this_thread::sleep_for(Ms(5));
+  const uint64_t carried = proxy.carried();
+  proxy.late(Ms(12));  // until the row is there, a quarter of the rate: time says nothing about the order on the wire
+  t0 = Clock::now();
   h.session = 2;
   h.rows = 1;
   h.flags = flag::kFinal;
   l0.send(e, h, std::vector<uint8_t>(m.row_bytes), Ms(100));
+  proxy.hold_at(UINT64_MAX);
   double row_ms = -1, chunk_ms = -1;
   Event ev;
-  while (since_ms(t0) < 8000 && (row_ms < 0 || chunk_ms < 0)) {
+  while (since_ms(t0) < 60000 && (row_ms < 0 || chunk_ms < 0)) {
     if (!l1.next(&ev, Ms(50)) || ev.type != Event::Type::kMessage || ev.msg.h.kind != Kind::Rows) continue;
     (ev.msg.h.session == 2 ? row_ms : chunk_ms) = since_ms(t0);
+    proxy.late(Ms(0));
   }
-  std::printf("slow link: decode row after %.0f ms, the 8 MiB chunk queued before it after %.0f ms\n", row_ms,
-              chunk_ms);
+  const double ahead = double(int64_t(g_before_row - carried));
+  std::printf("slow link: decode row after %.0f ms and %.0f KB, the 8 MiB chunk queued before it after %.0f ms\n", row_ms,
+              ahead / 1e3, chunk_ms);
   expect(row_ms >= 0 && chunk_ms >= 0 && row_ms < chunk_ms, "slow link: the decode row overtakes the prefill chunk");
 #ifdef __linux__  // Link::adopt_locked sets TCP_NOTSENT_LOWAT on Linux.
-  // About 130 ms measured (one fragment and the proxy's 64 KiB buffer at 4 MB/s); 790 ms without the kernel bound.
-  expect(row_ms >= 0 && row_ms < 400, "slow link: the decode row waits under 0.4 s behind an 8 MiB chunk");
+  // One fragment and the buffers up to the proxy, about 0.13 s of this link; about 0.8 s of it without the kernel bound.
+  expect(row_ms >= 0 && ahead < 0.4 * 4e6, "slow link: the decode row waits behind under 0.4 s of the link's bytes, not " +
+                                               std::to_string(ahead / 4e6) + " s");
 #endif
 }
 
+
+}  // namespace
+
+// The link check itself (src/link/check.cpp) on the throttled link's own time: the bytes it carried over its rate. What
+// it reports is then what a link of that rate gives, however late a busy machine runs its threads. This copy takes the
+// place of the library's.
+static std::atomic<const Proxy*> g_link{nullptr};
+static double g_link_rate = 0;
+static Clock::time_point g_link_since;
+static Clock::duration link_time() {
+  double s = double(g_link.load()->carried()) / g_link_rate;
+  if (since_ms(g_link_since) > 120e3) s += 3600;  // nothing comes any more: the check's own deadlines name it
+  return std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(s));
+}
+#define now() time_point(link_time())
+#include "link/check.cpp"
+#undef now
+
+namespace {
 
 CheckResult link_result(double goodput, double p99_1, double p99_4, bool lost = false) {
   CheckResult r;
@@ -870,8 +1109,15 @@ void test_verdict() {
     expect(j.verdict == c.want, std::string("verdict for ") + c.what + ": " + verdict_name(j.verdict) + " (" +
                                     j.reason + "), want " + verdict_name(c.want));
   }
-  // The whole check over TLS through a throttled proxy: a 20 MB/s link is usable, a 2 MB/s link refused.
-  for (auto [rate, want] : {std::pair{20e6, Verdict::kUsable}, std::pair{2e6, Verdict::kRefused}}) {
+  // The whole check over TLS through a throttled proxy: a 20 MB/s link is usable, also where the machine lets under
+  // 5 MB a second of it through, and a 2 MB/s link refused.
+  struct Throttled {
+    double rate;
+    Ms late;
+    Verdict want;
+  };
+  for (auto [rate, late, want] : {Throttled{20e6, Ms(0), Verdict::kUsable}, Throttled{20e6, Ms(4), Verdict::kUsable},
+                                  Throttled{2e6, Ms(0), Verdict::kRefused}}) {
     Model m;
     m.row_bytes = 32768;
     OwnKey k0 = random_key(), k1 = random_key();
@@ -881,15 +1127,22 @@ void test_verdict() {
     proxy.rate(rate);
     Link l0(config(m, 0, false, k0, {k1.pub}, proxy.port()));
     expect(l0.wait_up(Ms(3000)), "check: connected through the proxy");
+    proxy.late(late);
+    g_link_rate = rate;
+    g_link_since = Clock::now();
+    g_link = &proxy;
+    const auto t0 = Clock::now();
     CheckConfig cfg;
     cfg.steps = 30;
     cfg.seconds = 1;
     cfg.chunk_rows = 16;
     CheckResult r = measure(l0, m.row_bytes, cfg);
     Judgement j = judge(r);
-    std::printf("check at %.0f MB/s: %s (%s); goodput %.1f MB/s, 33 KB step p50 %.1f ms p99 %.1f ms\n", rate / 1e6,
-                verdict_name(j.verdict), j.reason.c_str(), r.goodput_MBps, percentile(r.step1_ms, 0.5),
-                percentile(r.step1_ms, 0.99));
+    std::printf("check at %.0f MB/s: %s (%s); goodput %.1f MB/s, 33 KB step p50 %.1f ms p99 %.1f ms; took %.0f ms\n",
+                rate / 1e6, verdict_name(j.verdict), j.reason.c_str(), r.goodput_MBps, percentile(r.step1_ms, 0.5),
+                percentile(r.step1_ms, 0.99), since_ms(t0));
+    expect(r.goodput_MBps > 0.95 * rate / 1e6 && r.goodput_MBps < 1.01 * rate / 1e6,
+           "check: goodput " + std::to_string(r.goodput_MBps) + " MB/s of a link's " + std::to_string(rate / 1e6));
     expect(!r.lost, "check: no step lost through the throttled proxy (" + r.lost_why + ")");
     expect(r.step1_ms.size() == 30 && r.step4_ms.size() == 30, "check: every step measured");
     expect(j.verdict == want, std::string("check at ") + std::to_string(int(rate / 1e6)) + " MB/s: " +
@@ -1654,6 +1907,7 @@ int main(int argc, char** argv) {
       {"three_stages", test_three_stages},
       {"standin_positions", test_standin_positions},
       {"rows_end_epoch", test_rows_end_epoch},
+      {"listen_in_use", test_listen_in_use},
       {"not_connected", test_not_connected},
       {"faults", test_faults},
       {"ping_pong", test_ping_pong},

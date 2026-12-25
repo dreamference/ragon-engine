@@ -1,7 +1,8 @@
 // The drive tier of --reopen (serve/session_store.hpp): round trip across a restart, shared heads, the check values,
-// the namespace and the room rule, on fake KV and state bytes; host only.
+// the namespace, the room rule and a full drive, on fake KV and state bytes; host only.
 #include <dirent.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 #include <cstdint>
@@ -10,9 +11,21 @@
 #include <cstring>
 #include <fstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "serve/session_store.hpp"
+#include "temp_dir.hpp"
+
+// The store's room is a part of the drive's free space, and it leaves the last GiB alone. The free space of this
+// machine's /tmp is whatever its other programs leave, so the store asks this program instead.
+static uint64_t g_free = uint64_t(64) << 30;
+extern "C" int statvfs(const char*, struct statvfs* v) {
+  *v = {};
+  v->f_frsize = v->f_bsize = 4096;
+  v->f_bavail = decltype(v->f_bavail)(g_free / 4096);
+  return 0;
+}
 
 namespace {
 
@@ -91,6 +104,9 @@ void flip(const std::string& f, long off_from_end) {
   s.write(&c, 1);
 }
 
+// A save that must work: its own reason when it did not.
+void saved(const std::string& why, const std::string& what) { expect(why.empty(), what + ": " + why); }
+
 SessionStore::Options opts(const std::string& dir, uint64_t ns = 7, uint64_t quota = 1 << 20) {
   SessionStore::Options o;
   o.dir = dir, o.ns = ns, o.row_bytes = kL0 + kL1, o.state_bytes = kState, o.block_rows = kBR, o.quota = quota;
@@ -101,8 +117,7 @@ SessionStore::Options opts(const std::string& dir, uint64_t ns = 7, uint64_t quo
 }  // namespace
 
 int main() {
-  char tmpl[] = "/tmp/session-store-test-XXXXXX";
-  const std::string dir = mkdtemp(tmpl);
+  const std::string dir = make_temp_dir("session-store-test");
   expect(ragon::crc32c("123456789", 9) == 0xE3069283u, "CRC32C of the standard check string");
   expect(ragon::crc32c("56789", 5, ragon::crc32c("1234", 4)) == 0xE3069283u, "CRC32C continued over two pieces");
   const std::array<int32_t, 8> sc{1, 2, 3, 4, 5, 6, 7, 8};
@@ -114,7 +129,7 @@ int main() {
   {
     SessionStore s(opts(dir));
     SessionStore::Stats st;
-    expect(s.save(a.data(), a.size(), ma.io(sc), &st).empty(), "save");
+    saved(s.save(a.data(), a.size(), ma.io(sc), &st), "save");
     expect(s.records() == 1 && s.blocks() == 2 && st.blocks_shared == 0, "one record, two blocks");
     expect(s.save(a.data(), a.size(), ma.io(sc)).empty() && s.records() == 1, "the same ids again: nothing written");
     nsdir = s.path();
@@ -140,7 +155,7 @@ int main() {
   {
     SessionStore s(opts(dir));
     SessionStore::Stats st;
-    expect(s.save(b.data(), b.size(), mb.io(), &st).empty(), "save b");
+    saved(s.save(b.data(), b.size(), mb.io(), &st), "save b");
     expect(st.blocks_shared == 2 && s.blocks() == 3, "b shares a's two blocks");
     // the same ids but other bytes (another forward path): not shared
     std::vector<uint32_t> c(a.begin(), a.begin() + 17);
@@ -192,7 +207,7 @@ int main() {
   // a truncated record and a .tmp file are removed at the start
   {
     SessionStore s(opts(dir));
-    expect(s.save(a.data(), a.size(), ma.io(sc)).empty(), "save a again");
+    saved(s.save(a.data(), a.size(), ma.io(sc)), "save a again");
     const std::string f = nsdir + "/" + s.find(a, 0).name;
     struct stat sb{};
     stat(f.c_str(), &sb);
@@ -203,7 +218,7 @@ int main() {
     SessionStore s(opts(dir));
     expect(s.records() == 0 && s.blocks() == 0 && files(nsdir, ".blk").empty() && files(nsdir, ".tmp").empty(),
            "truncated record, its blocks and the .tmp file removed: " + s.scan_note);
-    expect(s.save(a.data(), a.size(), ma.io(sc)).empty(), "save a once more");
+    saved(s.save(a.data(), a.size(), ma.io(sc)), "save a once more");
   }
   // another namespace (another model or build): the old files go, nothing is found
   {
@@ -216,8 +231,8 @@ int main() {
   {
     const uint64_t room = 130 * 1024;  // a + b = 90 KB; d needs 53 KB: a must go, b may stay
     SessionStore s(opts(dir, 9, room));
-    expect(s.save(a.data(), a.size(), ma.io()).empty(), "room: a");
-    expect(s.save(b.data(), b.size(), mb.io()).empty(), "room: b");
+    saved(s.save(a.data(), a.size(), ma.io()), "room: a");
+    saved(s.save(b.data(), b.size(), mb.io()), "room: b");
     const std::vector<uint32_t> d = seq(17, 9000);
     Mem md;
     md.fill(d);
@@ -226,7 +241,7 @@ int main() {
       StoreIo io = m.io();
       expect(s.load(s.find(b, 0).name, b, io).empty(), "use b: a is now the oldest");
     }
-    expect(s.save(d.data(), d.size(), md.io()).empty(), "room: d");
+    saved(s.save(d.data(), d.size(), md.io()), "room: d");
     expect(s.bytes() <= room, "within the room: " + std::to_string(s.bytes()));
     expect(s.find(a, 0).name.empty() && !s.find(b, 0).name.empty(), "a went first, b stays");
     Mem m;
@@ -238,6 +253,26 @@ int main() {
     mg.fill(big);
     SessionStore t(opts(dir, 9, 40 * 1024));
     expect(!t.save(big.data(), big.size(), mg.io()).empty(), "larger than the room: refused");
+  }
+  // a drive that other programs have filled: the save is refused by name, what is stored stays; with space again it works
+  {
+    SessionStore s(opts(dir, 10));
+    saved(s.save(a.data(), a.size(), ma.io(sc)), "full drive: a, before");
+    const uint64_t before = s.bytes(), free_b = std::exchange(g_free, uint64_t(1) << 30);
+    const std::string why = s.save(b.data(), b.size(), mb.io());
+    expect(why == "the drive is full (1024 MiB free)", "full drive: b is refused: " + why);
+    Mem m;
+    StoreIo io = m.io();
+    expect(s.records() == 1 && s.bytes() == before && s.load(s.find(a, 0).name, a, io).empty() && m.same_rows(ma, 21),
+           "full drive: a stays and reads back");
+    g_free = free_b;
+    saved(s.save(b.data(), b.size(), mb.io()), "full drive: b, with space again");
+  }
+  // the room of a small drive: a quarter of its free space and the store's own files
+  {
+    g_free = 400 * 1024;
+    const SessionStore s(opts(dir, 11, 0));
+    expect(s.quota() == 100 * 1024, "a drive with 400 KiB free gives " + std::to_string(s.quota()) + " bytes of room");
   }
   std::string rm = "rm -rf '" + dir + "'";
   if (std::system(rm.c_str()) != 0) std::printf("could not remove %s\n", dir.c_str());

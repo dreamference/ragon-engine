@@ -318,9 +318,11 @@ void gates(const std::vector<float>& A_log, const std::vector<float>& dt_bias, s
 }
 // state [Hv Dv][Dk]: a decays it, b (v - S k) k is written, the output is S q; three value heads read one key head.
 template <class R>
-std::vector<R> recurrence(const Shape& s, const std::vector<R>& qkv, const std::vector<R>& a, const std::vector<R>& b, std::vector<R>& state, Fault f = Fault::kNone) {
+std::vector<R> recurrence(const Shape& s, const std::vector<R>& qkv, const std::vector<R>& a, const std::vector<R>& b, std::vector<R>& state, Fault f = Fault::kNone,
+                          std::vector<R>* size = nullptr) {
   const size_t C = s.conv(), T = qkv.size() / C, V = s.values();
   std::vector<R> y(T * V);
+  if (size) size->assign(T * V, 0);
   parallel(s.Hv, [&](size_t h) {
     std::vector<R> q(s.Dk), k(s.Dk);
     const size_t key = f == Fault::kHeadOrder ? h % s.Hk : h / (s.Hv / s.Hk);
@@ -335,6 +337,7 @@ std::vector<R> recurrence(const Shape& s, const std::vector<R>& qkv, const std::
         const R write = (v[r] - sum<R>(s.Dk, [&](size_t d) { return S[d] * k[d]; })) * b[t * s.Hv + h];
         for (size_t d = 0; d < s.Dk; ++d) S[d] += k[d] * write;
         y[t * V + h * s.Dv + r] = sum<R>(s.Dk, [&](size_t d) { return S[d] * q[d]; });
+        if (size) (*size)[t * V + h * s.Dv + r] = sum<R>(s.Dk, [&](size_t d) { return std::fabs(S[d] * q[d]); });
       }
     }
   });

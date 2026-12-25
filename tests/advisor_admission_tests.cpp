@@ -620,7 +620,7 @@ void test_terminals() {
 }  // namespace
 
 int main() {
-  std::setvbuf(stdout, nullptr, _IOLBF, 0);
+  std::setvbuf(stdout, nullptr, _IONBF, 0);  // Windows ends the process for line buffering of size 0
   test_order();
   test_edges();
   test_generated();

@@ -99,6 +99,11 @@ function(add_request_span_test)
     target_include_directories(ragon-request-span-tests PRIVATE ${route})
     # The test holds the sender's lock.
     target_link_options(ragon-request-span-tests PRIVATE -Wl,--wrap=pthread_mutex_trylock,--wrap=pthread_mutex_lock,--wrap=pthread_mutex_unlock)
+    # Its folder cannot be written: one line with the path and the reason.
+    add_test(NAME request_span_temp_dir COMMAND ${CMAKE_COMMAND} -DPROG=$<TARGET_FILE:ragon-request-span-tests>
+             -DARG=${CMAKE_CURRENT_SOURCE_DIR}/tests/telemetry/telemetry-v1.json
+             -DSOCKET=ON -DWORK=${CMAKE_CURRENT_BINARY_DIR}/temp_dir_request_span
+             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/temp_dir_check.cmake)
   endif()
   add_test(NAME request_span COMMAND ragon-request-span-tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/telemetry/telemetry-v1.json)
 endfunction()
@@ -164,13 +169,13 @@ if(RAGON_BACKEND STREQUAL "hip")
     set_source_files_properties(src/core/model.cu PROPERTIES LANGUAGE HIP)
     add_library(ragon_core STATIC src/core/safetensors.cpp src/core/model.cu src/core/drafter.cpp
                 src/core/speculate.cpp src/core/lookup.cpp src/core/accept.cpp src/core/tree.cpp src/core/sampling.cpp
-                src/core/engine.cpp src/core/engine_lora.cpp src/core/engine_fanout.cpp
+                src/core/engine.cpp src/core/engine_lora.cpp src/core/engine_fanout.cpp src/core/own_memory.cpp
                 src/core/lora.cpp src/core/kv_pool.cpp src/backend/hip/mem_info.cpp src/backend/hip/persistent.cpp
                 src/backend/hip/w1_stubs.cpp)
     target_include_directories(ragon_core PUBLIC src)
     target_link_libraries(ragon_core PUBLIC ragon_kernels_hip ragon_prefix_kv hip::host nlohmann_json::nlohmann_json)
     if(WIN32)
-      target_link_libraries(ragon_core PUBLIC dxgi pdh)  # gpu::mem_info and gpu::own_memory (backend/hip/mem_info.cpp)
+      target_link_libraries(ragon_core PUBLIC dxgi gdi32 pdh)  # gpu::mem_info and gpu::own_memory (backend/hip/mem_info.cpp)
     endif()
     add_library(ragon_tokenizer STATIC src/tokenizer/tokenizer.cpp src/tokenizer/chat_template.cpp)
     target_include_directories(ragon_tokenizer PUBLIC src)
@@ -199,13 +204,16 @@ if(RAGON_BACKEND STREQUAL "hip")
     endforeach()
     add_executable(ragon-prefix-kv-tests tests/prefix_kv_tests.cpp)
     target_link_libraries(ragon-prefix-kv-tests PRIVATE ragon_core)
-    foreach(t draft_guard pairing session_slots floor drafter_routes checkpoint_plan cache_break)
+    foreach(t draft_guard pairing session_slots floor drafter_routes checkpoint_plan cache_break marks left)
       string(REPLACE "_" "-" exe "ragon-${t}-tests")
       add_executable(${exe} tests/${t}_tests.cpp)
       target_include_directories(${exe} PRIVATE src)
       target_link_libraries(${exe} PRIVATE nlohmann_json::nlohmann_json)
       add_test(NAME ${t} COMMAND ${exe})
     endforeach()
+    add_executable(ragon-prefill-stop-tests tests/prefill_stop_tests.cpp src/core/kv_pool.cpp)
+    target_include_directories(ragon-prefill-stop-tests PRIVATE src)
+    add_test(NAME prefill_stop COMMAND ragon-prefill-stop-tests)
     include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/chunk_end_tests.cmake)
     foreach(t api vision_input admission)
       string(REPLACE "_" "-" exe "ragon-${t}-tests")
@@ -223,10 +231,14 @@ if(RAGON_BACKEND STREQUAL "hip")
     target_include_directories(ragon-mini-http-tests PRIVATE src)
     target_link_libraries(ragon-mini-http-tests PRIVATE Threads::Threads)
     if(WIN32)
+      add_executable(ragon-own-memory-tests tests/own_memory_tests.cpp)
+      target_link_libraries(ragon-own-memory-tests PRIVATE ragon_core advapi32)
+      add_test(NAME own_memory COMMAND ragon-own-memory-tests)
       target_link_libraries(ragon-serve PRIVATE ws2_32)
       target_link_libraries(ragon-mini-http-tests PRIVATE ws2_32)
     endif()
     add_test(NAME mini_http COMMAND ragon-mini-http-tests)
+    include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/start_memory_tests.cmake)
     add_request_span_test()
     # The attention tests of the CUDA build, ported (BACKEND §7, W1), and the rows path's invariance and probe.
     set_source_files_properties(tests/tree_tests.cu tests/paged_tests.cu tests/kvq8_tests.cu
@@ -275,12 +287,24 @@ add_executable(ragon-session-store-tests tests/session_store_tests.cpp src/serve
 target_include_directories(ragon-session-store-tests PRIVATE src)
 target_link_libraries(ragon-session-store-tests PRIVATE Threads::Threads)
 add_test(NAME session_store COMMAND ragon-session-store-tests)
+add_test(NAME session_store_temp_dir COMMAND ${CMAKE_COMMAND} -DPROG=$<TARGET_FILE:ragon-session-store-tests>
+         -DWORK=${CMAKE_CURRENT_BINARY_DIR}/temp_dir_session_store -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/temp_dir_check.cmake)
 add_executable(ragon-floor-tests tests/floor_tests.cpp)  # host only: the decode-rate floor (C3 A2/A3)
 target_include_directories(ragon-floor-tests PRIVATE src)
 add_test(NAME floor COMMAND ragon-floor-tests)
 add_executable(ragon-arrival-tests tests/arrival_tests.cpp)  # host only: arrivals read together
 target_include_directories(ragon-arrival-tests PRIVATE src)
 add_test(NAME arrival COMMAND ragon-arrival-tests)
+add_executable(ragon-marks-tests tests/marks_tests.cpp)  # host only: a streamed answer's keep-alive marks
+target_include_directories(ragon-marks-tests PRIVATE src)
+add_test(NAME marks COMMAND ragon-marks-tests)
+add_executable(ragon-left-tests tests/left_tests.cpp)  # host only: a client that leaves while its prompt is read
+target_include_directories(ragon-left-tests PRIVATE src)
+add_test(NAME left COMMAND ragon-left-tests)
+# host only: what a session holds after a prefill that ended early
+add_executable(ragon-prefill-stop-tests tests/prefill_stop_tests.cpp src/core/kv_pool.cpp)
+target_include_directories(ragon-prefill-stop-tests PRIVATE src)
+add_test(NAME prefill_stop COMMAND ragon-prefill-stop-tests)
 add_executable(ragon-fanout-tests tests/fanout_tests.cpp)  # host only: the wide regime's block
 target_include_directories(ragon-fanout-tests PRIVATE src)
 add_test(NAME fanout COMMAND ragon-fanout-tests)
@@ -389,6 +413,9 @@ add_test(NAME glm53_audit_dsa COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOUR
 add_test(NAME glm53_ref_compare COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/glm53_ref/compare_test.py)
 add_test(NAME glm53_ref_f5 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/glm53_ref/f5_test.py)
 add_test(NAME glm53_ref_draft COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53/ref_draft.py)
+# host only: the relay that tiny_app_server puts before the server changes nothing by itself (needs pytest)
+add_test(NAME clean_relay COMMAND ${Python3_EXECUTABLE} -m pytest -q
+         ${CMAKE_CURRENT_SOURCE_DIR}/tests/server/test_clean_relay.py)
 # host only: tests/server/test_cache_break.py against a stand-in server with a right log and with wrong ones (needs pytest)
 add_test(NAME server_log_selftest COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/server_log_selftest.py)
 # host only: the serving gate's pass rule and ballast sizing (bench/gate, docs/serving-gate.md)
@@ -422,6 +449,7 @@ add_library(ragon_core STATIC
   src/core/engine.cpp
   src/core/engine_lora.cpp
   src/core/engine_fanout.cpp
+  src/core/own_memory.cpp
   src/core/lora.cpp
   src/core/lora_kernels.cu
   src/core/kv_pool.cpp
@@ -444,6 +472,7 @@ target_link_libraries(ragon_tokenizer PUBLIC PkgConfig::PCRE2 ICU::uc nlohmann_j
 # ragon-tokenize: prints token ids for each input line (tested against the reference tokenizer).
 add_executable(ragon-tokenize tools/ragon_tokenize.cpp)
 target_link_libraries(ragon-tokenize PRIVATE ragon_tokenizer)
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/metal_serve_log_test.cmake)
 # ragon-tokenizer-threads-tests TOKENIZER_JSON TEXT: one tokenizer shared by 16 threads, as ragon-serve's HTTP workers share it.
 add_executable(ragon-tokenizer-threads-tests tests/tokenizer_threads_tests.cpp)
 target_link_libraries(ragon-tokenizer-threads-tests PRIVATE ragon_tokenizer Threads::Threads)
@@ -494,6 +523,7 @@ elseif(proxygen_FOUND)
 else()
   message(WARNING "proxygen not found under ${RAGON_PROXYGEN_PREFIX}: ragon-serve is not built")
 endif()
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/start_memory_tests.cmake)
 
 add_executable(ragon-kernel-tests tests/kernel_tests.cu)
 target_link_libraries(ragon-kernel-tests PRIVATE ragon_core)
@@ -553,6 +583,41 @@ add_test(NAME glm53_loader_plan_no_gpu
          COMMAND ragon-glm53-loader-tests ${CMAKE_CURRENT_BINARY_DIR}/glm53_tiny_ckpt plan)
 set_tests_properties(glm53_loader glm53_loader_plan_no_gpu PROPERTIES FIXTURES_REQUIRED glm53_tiny_ckpt)
 set_tests_properties(glm53_loader_plan_no_gpu PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=;HIP_VISIBLE_DEVICES=")
+if(NOT WIN32)  # A load refused at any device call; the runtime is the test's (GNU ld's --wrap)
+  add_executable(ragon-load-memory-tests tests/load_memory_tests.cpp src/advisor/glm53_stage.cu)
+  target_link_libraries(ragon-load-memory-tests PRIVATE ragon_core)
+  set(load_subjects uploader model drafter vision engine engine_images glm53_bf16 glm53_w8 glm53_model glm53_stage)
+  if(TARGET ragon_packed_half)  # with the encrypted stage link only
+    target_sources(ragon-load-memory-tests PRIVATE tests/load_memory_packed.cu)
+    target_compile_definitions(ragon-load-memory-tests PRIVATE RAGON_LOAD_MEMORY_PACKED)
+    target_link_libraries(ragon-load-memory-tests PRIVATE ragon_packed_half)
+    list(APPEND load_subjects packed)
+  endif()
+  foreach(call cudaMalloc cudaFree cudaHostAlloc cudaFreeHost cudaMallocFromPoolAsync cudaFreeAsync cudaMemPoolCreate
+               cudaMemPoolDestroy cudaMemPoolSetAttribute cudaMemcpy cudaMemcpyAsync cudaMemset cudaMemsetAsync
+               cudaMemGetInfo cudaGetLastError cudaPeekAtLastError cudaStreamCreateWithFlags cudaStreamCreateWithPriority
+               cudaDeviceGetStreamPriorityRange cudaStreamDestroy cudaStreamSynchronize cudaDeviceSynchronize
+               cudaEventCreate cudaEventCreateWithFlags cudaEventDestroy cudaEventSynchronize cudaEventRecord
+               cudaGetDevice cudaDeviceGetAttribute cudaFuncSetAttribute cudaLaunchKernel __cudaLaunchKernel
+               __cudaGetKernel cudaLaunchKernelExC cuDeviceGet cuDeviceGetDevResource cuDevSmResourceSplitByCount
+               cuDevResourceGenerateDesc cuGreenCtxCreate cuGreenCtxDestroy cuGreenCtxStreamCreate cuGetErrorString)
+    target_link_options(ragon-load-memory-tests PRIVATE -Wl,--wrap=${call})
+  endforeach()
+  add_test(NAME load_memory_ckpts COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/tiny_load_ckpts.py
+           ${CMAKE_CURRENT_BINARY_DIR}/load_memory_ckpts)
+  set_tests_properties(load_memory_ckpts PROPERTIES FIXTURES_SETUP load_memory_ckpts)
+  foreach(subject ${load_subjects})
+    if(subject MATCHES "glm53")
+      set(ckpts glm53_tiny_ckpt)
+    else()
+      set(ckpts load_memory_ckpts)
+    endif()
+    add_test(NAME load_memory_${subject}
+             COMMAND ragon-load-memory-tests ${subject} ${CMAKE_CURRENT_BINARY_DIR}/${ckpts})
+    set_tests_properties(load_memory_${subject} PROPERTIES FIXTURES_REQUIRED ${ckpts} PROCESSORS 6
+                         ENVIRONMENT "CUDA_VISIBLE_DEVICES=")
+  endforeach()
+endif()
 # The blocked BF16 projection for prompt chunks: its bits are the row kernel's, so it needs the same flag
 # (glm53_linear and
 # glm53_linear_launches_* test the choice between the two). The bench compares both kernels' bits; without --check,
@@ -691,6 +756,17 @@ target_link_libraries(ragon-api-tests PRIVATE ragon_api)
 add_executable(ragon-vision-input-tests tests/vision_input_tests.cpp)
 target_link_libraries(ragon-vision-input-tests PRIVATE ragon_api)
 add_test(NAME vision_input COMMAND ragon-vision-input-tests)
+# Requests whose pictures wait for room, on ragon-serve's own handler text (tests/route_text.py) and the built-in HTTP front.
+set(route ${CMAKE_CURRENT_BINARY_DIR}/image_wait_text)
+add_custom_command(OUTPUT ${route}/handler_parts.hpp ${route}/generate_responses.hpp ${route}/image_wait.hpp
+                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/route_text.py ${CMAKE_CURRENT_SOURCE_DIR}/src ${route}
+                   DEPENDS tests/route_text.py src/serve/main.cpp src/serve/image_input.hpp VERBATIM)
+add_executable(ragon-image-wait-tests tests/image_wait_tests.cpp src/serve/mini_http.cpp ${route}/handler_parts.hpp
+               ${route}/generate_responses.hpp ${route}/image_wait.hpp)
+target_include_directories(ragon-image-wait-tests PRIVATE ${route})
+target_compile_definitions(ragon-image-wait-tests PRIVATE RAGON_MINI_HTTP=1)
+target_link_libraries(ragon-image-wait-tests PRIVATE ragon_api Threads::Threads)
+add_test(NAME image_wait COMMAND ragon-image-wait-tests)
 add_test(NAME api COMMAND ragon-api-tests)
 add_executable(ragon-admission-tests tests/admission_tests.cpp)
 target_link_libraries(ragon-admission-tests PRIVATE ragon_api)
@@ -709,7 +785,8 @@ if(TARGET ragon-serve)
   # Each file starts the built server on a generated checkpoint. None is gated on a build option: a server built
   # without RAGON_GRAMMAR fails tiny_structured. One at a time: they share the GPU, and tiny_memory_gate moves the
   # host's available memory.
-  foreach(t tiny_chat tiny_chat_fields tiny_structured tiny_context_limit tiny_sessions tiny_memory_gate tiny_request_span)
+  foreach(t tiny_chat tiny_chat_fields tiny_structured tiny_context_limit tiny_sessions tiny_memory_gate tiny_request_span
+            tiny_http tiny_fairness tiny_prefix_store tiny_kv_fp8)
     add_test(NAME ${t} COMMAND ${CMAKE_COMMAND} -E env RAGON_SERVE_BIN=$<TARGET_FILE:ragon-serve>
              ${Python3_EXECUTABLE} -m pytest -q ${CMAKE_CURRENT_SOURCE_DIR}/tests/server/${t}.py)
     set_tests_properties(${t} PROPERTIES LABELS validate TIMEOUT 120 RUN_SERIAL TRUE)
@@ -726,6 +803,17 @@ if(TARGET ragon-serve)
            ${Python3_EXECUTABLE} -m pytest -q ${CMAKE_CURRENT_SOURCE_DIR}/tests/server/tiny_tokenizer.py)
   set_tests_properties(tiny_tokenizer PROPERTIES LABELS validate TIMEOUT 120)
   add_dependencies(validate ragon-tokenize ragon-template)
+  # The product's program comes from the caller's RAGON_BIN. Without it no case runs, and "skipped" says so.
+  add_test(NAME tiny_app_server COMMAND ${CMAKE_COMMAND} -E env RAGON_SERVE_BIN=$<TARGET_FILE:ragon-serve>
+           ${Python3_EXECUTABLE} -m pytest -q -rs ${CMAKE_CURRENT_SOURCE_DIR}/tests/server/tiny_app_server.py)
+  set_tests_properties(tiny_app_server PROPERTIES LABELS validate TIMEOUT 120
+                       SKIP_REGULAR_EXPRESSION "not run: RAGON_BIN names no ragon program")
+  add_test(NAME tiny_drafter_routes COMMAND ${CMAKE_COMMAND} -E env RAGON_SERVE_BIN=$<TARGET_FILE:ragon-serve>
+           ${Python3_EXECUTABLE} -m pytest -q ${CMAKE_CURRENT_SOURCE_DIR}/tests/server/tiny_drafter_routes.py)
+  set_tests_properties(tiny_drafter_routes PROPERTIES LABELS validate TIMEOUT 120 RUN_SERIAL TRUE)
+  add_test(NAME tiny_repetition COMMAND ${CMAKE_COMMAND} -E env RAGON_SERVE_BIN=$<TARGET_FILE:ragon-serve>
+           ${Python3_EXECUTABLE} -m pytest -q ${CMAKE_CURRENT_SOURCE_DIR}/tests/server/tiny_repetition.py)
+  set_tests_properties(tiny_repetition PROPERTIES LABELS validate TIMEOUT 120 RUN_SERIAL TRUE)
 endif()
 else()
   # A warning, not a note: on a GPU box this means nvcc is not on PATH and no engine binary is built.
