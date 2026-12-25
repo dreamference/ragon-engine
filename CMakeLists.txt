@@ -586,7 +586,7 @@ set_tests_properties(glm53_loader_plan_no_gpu PROPERTIES ENVIRONMENT "CUDA_VISIB
 if(NOT WIN32)  # A load refused at any device call; the runtime is the test's (GNU ld's --wrap)
   add_executable(ragon-load-memory-tests tests/load_memory_tests.cpp src/advisor/glm53_stage.cu)
   target_link_libraries(ragon-load-memory-tests PRIVATE ragon_core)
-  set(load_subjects uploader model drafter vision engine engine_images glm53_bf16 glm53_w8 glm53_model glm53_stage)
+  set(load_subjects uploader model drafter vision engine engine_images image glm53_bf16 glm53_w8 glm53_model glm53_stage)
   if(TARGET ragon_packed_half)  # with the encrypted stage link only
     target_sources(ragon-load-memory-tests PRIVATE tests/load_memory_packed.cu)
     target_compile_definitions(ragon-load-memory-tests PRIVATE RAGON_LOAD_MEMORY_PACKED)
@@ -598,9 +598,10 @@ if(NOT WIN32)  # A load refused at any device call; the runtime is the test's (G
                cudaMemGetInfo cudaGetLastError cudaPeekAtLastError cudaStreamCreateWithFlags cudaStreamCreateWithPriority
                cudaDeviceGetStreamPriorityRange cudaStreamDestroy cudaStreamSynchronize cudaDeviceSynchronize
                cudaEventCreate cudaEventCreateWithFlags cudaEventDestroy cudaEventSynchronize cudaEventRecord
-               cudaGetDevice cudaDeviceGetAttribute cudaFuncSetAttribute cudaLaunchKernel __cudaLaunchKernel
-               __cudaGetKernel cudaLaunchKernelExC cuDeviceGet cuDeviceGetDevResource cuDevSmResourceSplitByCount
-               cuDevResourceGenerateDesc cuGreenCtxCreate cuGreenCtxDestroy cuGreenCtxStreamCreate cuGetErrorString)
+               cudaEventElapsedTime cudaGetDevice cudaDeviceGetAttribute cudaFuncSetAttribute cudaLaunchKernel
+               __cudaLaunchKernel __cudaGetKernel cudaLaunchKernelExC cudaGetDriverEntryPointByVersion cuDeviceGet
+               cuDeviceGetDevResource cuDevSmResourceSplitByCount cuDevResourceGenerateDesc cuGreenCtxCreate
+               cuGreenCtxDestroy cuGreenCtxStreamCreate cuGetErrorString)
     target_link_options(ragon-load-memory-tests PRIVATE -Wl,--wrap=${call})
   endforeach()
   add_test(NAME load_memory_ckpts COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/tiny_load_ckpts.py

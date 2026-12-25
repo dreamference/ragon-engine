@@ -4,6 +4,7 @@
 // call alone refused and with that call and all after it refused (then waits and copies fail while a load is unwound,
 // where a second exception would end the process). No GPU: the linker sends every runtime call here, the device's
 // memory is the host's, and no kernel runs.
+// The subject `image` does the same to an image's vision pass, in one engine that goes on serving (image_sweep).
 // Usage: SUBJECT CHECKPOINTS_DIR; a subject is a name in subjects() below.
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -11,6 +12,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -18,6 +20,7 @@
 #include <fstream>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <set>
@@ -54,9 +57,11 @@ bool naming = false;
 int built = -1;                       // the calls a load had made when its object was whole (-1: not told)
 std::map<void*, const char*> live;    // what is allocated or created, by kind
 std::set<std::string> wrong;          // a free of what is not live
+int frees_refused = 0;                // the frees asked for and refused
 
 // Host memory: operator new refused on the thread that armed it, at its call number `host_at`.
 thread_local int host_count = 0, host_at = -1;
+int host_at_drop = -1;                // host_count at the first event destroyed (-1: none yet)
 // This file's own state, under its mutex; what it allocates itself is not the load's and is never refused.
 struct State {
   const std::lock_guard<std::mutex> lock{mu};
@@ -136,7 +141,7 @@ cudaError_t __wrap_cudaMallocFromPoolAsync(void** p, size_t n, cudaMemPool_t, cu
   return make("cudaMallocFromPoolAsync", p, n, "pool memory");
 }
 cudaError_t __wrap_cudaFreeAsync(void* p, cudaStream_t) {
-  if (const cudaError_t e = call("cudaFreeAsync")) return e;
+  if (const cudaError_t e = call("cudaFreeAsync")) return ++frees_refused, e;
   return drop("cudaFreeAsync", p, "pool memory");
 }
 cudaError_t __wrap_cudaMemPoolCreate(cudaMemPool_t* p, const cudaMemPoolProps*) {
@@ -182,9 +187,16 @@ cudaError_t __wrap_cudaEventCreate(cudaEvent_t* e) { return make("cudaEventCreat
 cudaError_t __wrap_cudaEventCreateWithFlags(cudaEvent_t* e, unsigned) {
   return make("cudaEventCreateWithFlags", e, 1, "event");
 }
-cudaError_t __wrap_cudaEventDestroy(cudaEvent_t e) { return drop("cudaEventDestroy", e, "event"); }
+cudaError_t __wrap_cudaEventDestroy(cudaEvent_t e) {
+  if (host_at_drop < 0) host_at_drop = host_count;
+  return drop("cudaEventDestroy", e, "event");
+}
 cudaError_t __wrap_cudaEventSynchronize(cudaEvent_t) { return call("cudaEventSynchronize"); }
 cudaError_t __wrap_cudaEventRecord(cudaEvent_t, cudaStream_t) { return call("cudaEventRecord"); }
+cudaError_t __wrap_cudaEventElapsedTime(float* ms, cudaEvent_t, cudaEvent_t) {
+  *ms = 1;
+  return call("cudaEventElapsedTime");
+}
 cudaError_t __wrap_cudaGetDevice(int* d) {
   *d = 0;
   return cudaSuccess;
@@ -202,6 +214,19 @@ cudaError_t __wrap___cudaGetKernel(cudaKernel_t* k, const void*) {
   return cudaSuccess;
 }
 cudaError_t __wrap_cudaLaunchKernelExC(const cudaLaunchConfig_t*, const void*, void**) { return call("launch"); }
+// The one function the code asks the driver for by name: it describes a matrix to a kernel, on the host alone.
+static CUresult encode_tiled(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*, const cuuint64_t*,
+                             const cuuint32_t*, const cuuint32_t*, CUtensorMapInterleave, CUtensorMapSwizzle,
+                             CUtensorMapL2promotion, CUtensorMapFloatOOBfill) {
+  return CUDA_SUCCESS;
+}
+cudaError_t __wrap_cudaGetDriverEntryPointByVersion(const char* name, void** fn, unsigned, unsigned long long,
+                                                    cudaDriverEntryPointQueryResult* found) {
+  const bool known = !std::strcmp(name, "cuTensorMapEncodeTiled");
+  *found = known ? cudaDriverEntryPointSuccess : cudaDriverEntryPointSymbolNotFound;
+  *fn = known ? reinterpret_cast<void*>(&encode_tiled) : nullptr;
+  return cudaSuccess;
+}
 CUresult __wrap_cuDeviceGet(CUdevice*, int) { return CUDA_SUCCESS; }
 CUresult __wrap_cuDeviceGetDevResource(CUdevice, CUdevResource*, CUdevResourceType) { return driver("cuDeviceGetDevResource"); }
 CUresult __wrap_cuDevSmResourceSplitByCount(CUdevResource*, unsigned*, const CUdevResource*, CUdevResource*, unsigned,
@@ -242,6 +267,12 @@ ragon::EngineOptions engine_options(const std::string& root) {
   o.max_context = 1024, o.prefill_chunk = 256;
   o.draft_dir = root + "/drafter", o.draft_block = 8, o.sparse_head_dir = root + "/sparse";
   o.sessions = 2, o.lora_slots = 1, o.side_prefill = 8;
+  return o;
+}
+
+ragon::EngineOptions image_options() {
+  ragon::EngineOptions o;
+  o.max_context = 1024, o.prefill_chunk = 256, o.vision = true, o.vision_max_pixels = 1024 * 256, o.vision_cache_mb = 1;
   return o;
 }
 
@@ -287,9 +318,7 @@ std::map<std::string, Subject> subjects(const std::string& root) {
     built = count;  // the rest is its destructor's
   }, {}, root + "/calib.json"};
   all["engine_images"] = {[=] {
-    ragon::EngineOptions o;
-    o.max_context = 1024, o.prefill_chunk = 256, o.vision = true, o.vision_max_pixels = 1024 * 256, o.vision_cache_mb = 1;
-    const ragon::Engine e(root + "/images", o);
+    const ragon::Engine e(root + "/images", image_options());
     built = count;
   }, "cudaMemPoolCreate"};
   if (std::filesystem::exists(root + "/mtp")) {
@@ -342,6 +371,84 @@ void nothing_left(const std::string& when, const std::map<void*, const char*>& k
   std::erase_if(live, [&](const auto& l) { return !kept.contains(l.first) && (std::free(l.first), true); });
   wrong.clear(), pending = cudaSuccess;
 }
+// An image whose vision pass is refused one call, device or host: the request throws, both timing events are gone, and
+// the next image is served with one embedding held, its own. Each image is larger than the embedding cache, so it evicts
+// the one before it: those calls are refused too, and a block lost by a failed image is one too many after the next.
+// Counted while the engine lives, since the pool takes its memory with it.
+int image_sweep(const std::string& root) {
+  ragon::Engine e(root + "/images", image_options());
+  ragon::PromptImage im;
+  im.token = ragon::kImageTokenBase, im.grid_h = 16, im.grid_w = 32;  // 128 tokens, 1.25 MiB
+  im.patches = std::make_shared<const std::vector<uint16_t>>(size_t(16) * 32 * 1536);
+  std::string text;
+  // A new image as a prompt of its own; the calls are counted, and refused, from its first chunk on.
+  const auto serve = [&](int device, bool rest, bool memory, int host) {
+    ++im.token;
+    std::vector<int> prompt(im.tokens(), im.token);
+    prompt.push_back(1);
+    const std::vector<ragon::PromptImage> images{im};
+    ragon::Engine::PrefillCursor cur = e.begin_prefill(prompt, true, &images);
+    const Subject pass{[&] {
+      host_count = 0, host_at_drop = -1, host_at = host;
+      while (!e.prefill_chunk(cur)) {}
+    }};
+    if (naming) names.clear();
+    count = 0, refuse_at = device, after_too = rest, no_memory = memory, refused.clear();
+    const std::string got = run(pass, &text);
+    host_at = refuse_at = -1;
+    return got;
+  };
+  const auto held = [](const char* kind) {
+    return std::count_if(live.begin(), live.end(), [&](const auto& l) { return !std::strcmp(l.second, kind); });
+  };
+  if (const std::string got = serve(-1, false, true, -1); !got.empty())
+    return std::printf("FAIL: no image: %s %s\n", got.c_str(), text.c_str()), 1;
+  auto events = held("event");
+  naming = true;
+  if (!serve(-1, false, true, INT_MAX).empty()) fail("the second image threw: " + text);
+  naming = false;
+  // The function's calls end with the reading of its time; its host allocations with its events.
+  const int n = int(std::find(names.begin(), names.end(), "cudaEventElapsedTime") - names.begin()) + 1;
+  const int hosts = host_at_drop;
+  names.resize(std::min(size_t(n), names.size()));
+  for (const char* call : {"cudaFreeAsync", "cudaMallocFromPoolAsync", "cudaEventCreate", "cudaEventRecord", "launch",
+                           "cudaMemcpyAsync", "cudaEventSynchronize", "cudaEventElapsedTime"})
+    if (std::find(names.begin(), names.end(), call) == names.end()) fail(std::string("no such call to refuse: ") + call);
+  if (hosts <= 0) fail("no host allocation to refuse");
+  std::printf("image: %d calls, %d host allocations\n", n, hosts);
+  if (failures) return 1;
+  int stranded = 0;  // blocks given back to a device that refused to take them
+  const auto one = [&](int device, bool rest, bool memory, int host) {
+    frees_refused = 0;
+    const std::string got = serve(device, rest, memory, host);
+    const std::string when = host >= 0 ? "image, host allocation " + std::to_string(host)
+                                       : std::string("image, ") + (memory ? "no memory" : "invalid value") + " at call " +
+                                             std::to_string(device) + (rest ? " and after" : "") + " (" + refused + ")";
+    const std::string want = memory ? "std::bad_alloc" : "std::runtime_error";
+    if (got != want) fail(when + ": " + (got.empty() ? "it was served" : got + " (" + text + ")") + ", want " + want);
+    if (const auto left = held("event") - events; left) {
+      fail(when + ": " + std::to_string(left) + " x event still held");
+      events += left;
+    }
+    if (pending != cudaSuccess) fail(when + ": the runtime still holds the error of " + holder);
+    pending = cudaSuccess;
+    // An eviction that is refused keeps its entry, so its block is not lost.
+    stranded += frees_refused - (device >= 0 && names[device] == "cudaFreeAsync");
+    if (!serve(-1, false, true, -1).empty()) fail(when + ": the next image threw: " + text);
+    if (const auto lost = held("pool memory") - 1 - stranded; lost) {
+      fail(when + ": " + std::to_string(lost) + " x pool memory lost");
+      stranded += int(lost);
+    }
+    for (const std::string& w : wrong) fail(when + ": " + w);
+    wrong.clear();
+  };
+  for (int i = 0; i < n; ++i)
+    for (const bool rest : {false, true})
+      for (const bool memory : {true, false}) one(i, rest, memory, -1);
+  for (int i = 0; i < hosts; ++i) one(-1, false, true, i);
+  std::printf(failures ? "FAILED\n" : "all passed\n");
+  return failures != 0;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -351,6 +458,7 @@ int main(int argc, char** argv) {
     ::setenv("RAGON_GDN_FORK", "1", 1);
     ::setenv("RAGON_KV_CALIB", (root + "/calib.json").c_str(), 1);
   }
+  if (name == "image") return image_sweep(root);
   const auto all = subjects(root);
   if (!all.contains(name)) return std::printf("no subject %s\n", name.c_str()), 2;
   Subject s = all.at(name);
