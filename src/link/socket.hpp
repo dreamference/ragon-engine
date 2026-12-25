@@ -50,6 +50,7 @@ inline void interrupt(Socket fd) {
 inline int error() { return WSAGetLastError(); }
 inline std::string address_error(int code) { return gai_strerrorA(code); }
 inline bool connecting() { return error() == WSAEWOULDBLOCK; }
+inline bool in_use(int code) { return code == WSAEADDRINUSE; }
 inline int poll(Poll* fds, int n, int ms) { return WSAPoll(fds, n, ms); }
 inline void block_sigpipe() {}
 // Overlapped, as socket() makes them: on any other socket Windows ignores SO_RCVTIMEO and SO_SNDTIMEO (a 500 ms timeout
@@ -73,6 +74,7 @@ inline void interrupt(Socket fd) { shutdown(fd, SHUT_RDWR); }  // ends a blocked
 inline int error() { return errno; }
 inline std::string address_error(int code) { return gai_strerror(code); }
 inline bool connecting() { return errno == EINPROGRESS; }
+inline bool in_use(int code) { return code == EADDRINUSE; }
 using ::poll;
 inline void block_sigpipe() {
   sigset_t s;
