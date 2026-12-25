@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <utility>
 #include <vector>
 
 #include "backend/device.hpp"
@@ -17,14 +18,14 @@ namespace ragon {
 
 // One conversation's state in one stage: the KDA layers' recurrent state and conv windows, the DSA layers' caches.
 struct Glm53Session {
+  std::vector<std::pair<void*, size_t>> blocks;  // its device memory and the bytes of each; what follows points into it
   int pos = 0;                     // tokens already through this stage
   std::vector<float*> kda_state;   // per KDA layer: [64][128][128] F32
   std::vector<float*> kda_conv;    // per KDA layer: q, k, v windows, [3][3][8192] F32
   std::vector<kernels::glm53::DsaCache> dsa;  // per DSA layer: latents, pooled indexer keys, the unfinished group
-  // Speculation (a model built with draft_rows > 0). A run of at most draft_rows rows keeps what rewind() needs:
-  // per KDA layer the state after each row but the last (kda_step_floats each), per DSA layer the tail before the run
-  // then each row's key and gate. run_start < 0: the last run kept nothing (a prompt chunk, or rewound already).
-  std::vector<float*> kda_steps;
+  // Speculation (a model built with draft_rows > 0). A run of at most draft_rows rows keeps what rewind() needs: per
+  // DSA layer, here, the tail before the run then each row's key and gate; the KDA layers' states are the model's
+  // (kda_steps_). run_start < 0: the last run kept nothing (a prompt chunk, or rewound already).
   std::vector<gpu::bf16*> dsa_keep;
   int run_start = -1, run_rows = 0;
   // The draft layer's cache (dsa.back() when the stage has the draft layer): its position, and the tail as it was at
@@ -78,15 +79,16 @@ class Glm53Model {
   // Throws with nothing of the failed session left on the device.
   Glm53Session open_session();
   void set_session_memory(Glm53SessionMemory* m) { session_mem_ = m; }
-  // Frees all of it whatever fails, and returns the first failure: a free can report an earlier kernel's. The runtime's
-  // own copy of that error is taken, so the next request does not meet it.
-  gpu::Error close_session(Glm53Session& s);
+  // The session as open_session() returned it, every byte zero, in the memory it has.
+  void reset_session(Glm53Session& s);
+  void close_session(Glm53Session& s);
   size_t session_bytes() const;  // device bytes one session holds
   size_t scratch_bytes() const { return scratch_bytes_; }
   // The same two figures before the weights load (the stages' memory plan, advisor/memory_guard.hpp).
   static size_t session_plan(const Glm53Config& c, const Glm53Stage& st, int max_context, int draft_rows = 0,
                              bool reuse = false);
-  static size_t scratch_plan(const Glm53Config& c, const Glm53Stage& st, int max_chunk, int max_context);
+  static size_t scratch_plan(const Glm53Config& c, const Glm53Stage& st, int max_chunk, int max_context,
+                             int draft_rows = 0);
 
   // Stage 0: tokens (device, M ids) -> streams [M][4][D].
   void embed(const int* tokens, int M, gpu::bf16* streams, gpu::Stream s) const;
@@ -99,7 +101,8 @@ class Glm53Model {
   void head(const gpu::bf16* streams, int M, float* logits, gpu::Stream s);
   // Last stage: the hidden the head reads, [M][4096] BF16 (stream mean, final norm), into out.
   void final_hidden(const gpu::bf16* streams, int M, gpu::bf16* out, gpu::Stream s);
-  // Drops the rows after `pos` of the last run (run_start < pos <= session.pos), which kept what this needs.
+  // Drops the rows after `pos` of the session's last run (run_start < pos <= session.pos), which kept what this needs.
+  // Only before another session's run of at most draft_rows rows, which writes its own states over them.
   void rewind(Glm53Session& session, int pos, gpu::Stream s);
   // The draft layer (stage.draft) on n rows at its cache position `pos`: hidden [n][4096] BF16 (the target's final
   // hidden at positions pos.., or the previous draft step's output), next[n] the host ids of the tokens at pos+1..
@@ -143,6 +146,10 @@ class Glm53Model {
   int max_chunk_, max_context_, draft_rows_ = 0;
   bool keeps_hidden_ = false;  // the draft layer and a reuse store: the one condition for the replay's rows
   bool keep_ = false;  // the current forward() keeps what rewind() needs
+  // Per KDA layer the state after each row but the last of the last run that kept any, kda_step_floats each, and the
+  // session it was of. One set for every session: on a DGX Spark pair's second box a set is 205 MiB at 3 drafts.
+  std::vector<float*> kda_steps_;
+  const Glm53Session* kept_ = nullptr;
   gpu::bf16 *cat_ = nullptr, *dx_ = nullptr, *dout_ = nullptr;  // the draft layer's input [M][8192], residual, out
   float* top2_ = nullptr;  // the last stage's top2(): values [max_chunk][2], tokens [max_chunk][2], the lists
   size_t scratch_bytes_ = 0;
@@ -161,7 +168,7 @@ class Glm53Model {
   void *select_scratch_ = nullptr, *attend_scratch_ = nullptr;
   void* alloc(size_t bytes);
   Glm53SessionMemory* session_mem_ = nullptr;
-  void* session_alloc(size_t bytes, const char* what);  // zeroed
+  void* session_alloc(Glm53Session& s, size_t bytes, const char* what);  // zeroed, in s.blocks
   void kda(const Glm53Layer& L, int kda_i, const gpu::bf16* x, int M, Glm53Session& s, gpu::Stream st);
   void dsa(const Glm53Layer& L, int dsa_i, const gpu::bf16* x, int M, int pos, Glm53Session& s, gpu::Stream st);
   void mlp(const Glm53Layer& L, const gpu::bf16* x, int M, gpu::Stream st);

@@ -60,7 +60,7 @@ bool log_has_room() {
 #endif
 }
 
-// Writes the line of the failed releases in `kept`, which `mu` guards, after `mu` is let go. While the log is full they
+// Writes the line of the failed closes in `kept`, which `mu` guards, after `mu` is let go. While the log is full they
 // stay for the next call: its reader may be paused, and neither a request nor a stage's end waits for it. The owner of
 // `kept` calls it at its own end too, the last call there is: a line without room then is lost.
 void log_releases(FailedReleases& kept, std::mutex& mu, uint32_t stage) {
@@ -142,8 +142,11 @@ std::vector<Pick> head_answer(StageModel& stage, uint32_t session, DraftState& s
   const uint64_t room = limit > committed ? limit - committed - 1 : 0;
   drafts->resize(final ? uint32_t(std::min<uint64_t>(st.k, room)) : 0);
   stage.draft(session, read, next.data(), uint32_t(drafts->size()), drafts->data());
+  // The rows past the committed position were rejected drafts. Dropped now, because the stage keeps what this needs for
+  // one conversation at a time, and another one's batch may come before this one's next.
+  if (read < rows) stage.rewind(session, committed);
   // Without room for a draft this answer is among the conversation's last two, and no read waited for the draft model's
-  // kernels: they end here, while the answer can still fail. Every other answer read its last draft.
+  // kernels and the dropped rows: they end here, while the answer can still fail. Every other answer read its last draft.
   if (final && drafts->empty()) stage.settle();
   if (final) stage.digests(&picks);
   st.drafts = *drafts;
@@ -341,7 +344,7 @@ void Driver::converse(const std::vector<uint32_t>& prompt, const GenerateConfig&
     }
   };
 
-  // The last step of an answer that did not fail, once a request: what its work or its release failed with is its own
+  // The last step of an answer that did not fail, once a request: what its work failed with is its own
   // failure, thrown before CLOSE goes out. ~Session closes after every other end.
   auto done = [&](Answer::End end) {
     stage_.end(session);
@@ -467,8 +470,8 @@ void Driver::converse(const std::vector<uint32_t>& prompt, const GenerateConfig&
           return done(Answer::End::kMaxNew);
         }
       }
-      // The rows past the committed position were rejected drafts: this stage drops them; the next stage drops its
-      // own when the batch below starts there.
+      // The rows past the committed position were rejected drafts: this stage drops them; the stage with the head
+      // dropped its own before it answered (head_answer).
       if (stage_.position(session) > pos) stage_.rewind(session, pos);
       batch.assign(1, next);
       batch.insert(batch.end(), drafts.begin(), drafts.end());
@@ -730,18 +733,6 @@ void StageServer::handle(Event& e) {
     return;
   }
   DraftState& ds = live.draft;
-  // The rows past the committed position were rejected drafts of the last batch: dropped now that the next is admitted.
-  if (ds.k > 0 && in.step < stage_.position(id)) {
-    try {
-      stage_.rewind(id, in.step);
-    } catch (const std::bad_alloc& x) {
-      fail(id, e.epoch, Code::kOom, x.what());
-      return;
-    } catch (const std::exception& x) {
-      fail(id, e.epoch, Code::kProtocol, std::string("rewind: ") + x.what());
-      return;
-    }
-  }
   Header out;
   out.session = id;
   out.step = in.step;

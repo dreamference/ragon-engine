@@ -1,11 +1,11 @@
 // One device call without memory ends one request. A whole answer with three drafts a round, on one stage with the
 // embedding, a layer, the head and the draft layer (tests/glm53/synth_ckpt.py --mtp --small), is made once for each of
-// its device calls after the conversation opened, up to the release of its memory: that call finds no memory, the
+// its device calls, from the conversation's reset to the wait for its last work: that call finds no memory, the
 // answer ends with oom, and the same request at once again gives the answer of the run without a failure, tokens, gaps
 // and digests. In both weight forms, with room in the context and with an answer that fills it: no draft is read there, so
 // nothing but the request's end waits for its last kernels.
-// A release that fails on the receiving stage of a pair comes after the answer has left: the answer stays right, the
-// stage writes one line, and the next two requests are exact. Each release of a conversation fails once, while the log is
+// A close that fails on the receiving stage of a pair comes after the answer has left: the answer stays right, the
+// stage writes one line, and the next two requests are exact. Each device call of a close fails once, while the log is
 // a full pipe: the two requests come before its reader goes on, the line after.
 // Usage: CKPT_DIR
 #include <chrono>
@@ -79,7 +79,7 @@ class TokenRows final : public StageModel {
   std::vector<uint32_t> last_;
 };
 
-// The receiving stage: the shipped one, whose release fails at the device call `fail_at` names.
+// The receiving stage: the shipped one, whose close fails at the device call `fail_at` names.
 class Receiver final : public Glm53StageModel {
  public:
   using Glm53StageModel::Glm53StageModel;
@@ -150,8 +150,22 @@ int main(int argc, char** argv) {
       fail(name + ": the run without a failure: " + want.why);
       continue;
     }
+    int open_waits = g_failed_waits;  // the waits of an open: it fails at each of its device calls
+    for (int i = 0, before = -1; before != g_failed; ++i) {
+      before = g_failed;
+      int calls = i;
+      const Failing f(calls);
+      try {
+        st.open(1u << 30);
+      } catch (const std::bad_alloc&) {
+      }
+      g_calls = -1;
+      if (st.knows(1u << 30) != (before == g_failed)) fail(name + ": an open that failed stays open");
+      (void)st.close(1u << 30);
+    }
+    open_waits = g_failed_waits - open_waits;
     const int launches = g_failed_launches, memsets = g_failed_memsets, checks = g_failed_checks,
-              waits = g_failed_waits, frees = g_failed_frees;
+              waits = g_failed_waits;
     int n = 0;
     for (;; ++n) {
       const int before = g_failed;
@@ -172,23 +186,25 @@ int main(int argc, char** argv) {
       if (!same(next, want)) fail(call + ": the next request: " + (next.why.empty() ? "another answer" : next.why));
     }
     const int l = g_failed_launches - launches, m = g_failed_memsets - memsets, c = g_failed_checks - checks,
-              w = g_failed_waits - waits, r = g_failed_frees - frees;
+              w = g_failed_waits - waits;
 #ifdef RAGON_FAIL_DEVICE_CALLS
     // One wait a request, not one a round; the head's second is before an answer without a draft. The others are the
-    // open's: one for the fill of each block that the end releases.
-    if (w - r != (full ? 2 : 1)) fail(name + ": " + std::to_string(w - r) + " waits for the request's work");
-    if (n < (full ? 40 : 100) || l < (full ? 20 : 50) || !m || !c || r < 5 || n <= l + m + c + w + r)
+    // open's.
+    if (w - open_waits != (full ? 2 : 1))
+      fail(name + ": " + std::to_string(w - open_waits) + " waits for the request's work");
+    if (n < (full ? 40 : 100) || l < (full ? 20 : 50) || !m || !c || n <= l + m + c + w)
       fail(name + ": too few device calls to fail");
 #endif
     std::printf("%s: %zu tokens in %u rounds, out of memory at each of %d device calls (%d launches, %d resets, %d checks, "
-                "%d waits, %d releases)\n", name.c_str(), want.tokens.size(), want.steps, n, l, m, c, w, r);
+                "%d waits)\n", name.c_str(), want.tokens.size(), want.steps, n, l, m, c, w);
     // A close hands its failure back and leaves nothing of it.
     st.open(1u << 30);
     {
+      const int before = g_failed;
       int calls = 0;
       const Failing f(calls);
       const char* error = st.close(1u << 30);
-      if (bool(error) != (g_failed_frees > frees + r)) fail(name + ", a failed close: " + (error ? error : "no error"));
+      if (bool(error) != (g_failed > before)) fail(name + ", a failed close: " + (error ? error : "no error"));
     }
     const Answer next = driver.generate(prompt, g);
     if (!same(next, want))
@@ -222,13 +238,13 @@ int main(int argc, char** argv) {
       if (const Answer a = request(-1); !same(a, want))
         fail(name + ", the pair without a failure: " + (a.why.empty() ? "another answer" : a.why));
       for (;; ++lost) {
-        const int before = g_failed_frees;
+        const int before = g_failed;
         log.fill();
         const Answer a = request(lost);
-        if (g_failed_frees == before) break;  // a release has no such call
-        const std::string call = name + ", the receiving stage's release " + std::to_string(lost);
+        if (g_failed == before) break;  // a close has no such call
+        const std::string call = name + ", the receiving stage's close, device call " + std::to_string(lost);
         const std::string line = "glm53 stage 1: conversation " + std::to_string(last.last) +
-                                 ": release failed (cudaErrorMemoryAllocation): its memory may not be back";
+                                 ": its last work failed (cudaErrorMemoryAllocation)";
         if (!same(a, want)) fail(call + ": " + (a.why.empty() ? "another answer" : a.why));
         for (int i = 1; i <= 2; ++i) {
           if (const Answer after = request(-1); !same(after, want))
@@ -238,13 +254,13 @@ int main(int argc, char** argv) {
         if (const std::string text = log.line(); text != line) fail(call + ": the log says \"" + text + "\"");
       }
       if (last.pending) fail(name + ": " + std::to_string(last.pending) + " closes left an error behind");
-      if (lost < 5) fail(name + ": too few releases to fail");
+      if (lost != 2) fail(name + ": a close has its wait and its check, not " + std::to_string(lost) + " device calls");
     }
     server->stop();
     serving.join();
     server.reset();
     if (const std::string text = log.rest(); !text.empty()) fail(name + ": the log says more: \"" + text + "\"");
-    std::printf("%s: %d releases failed on the receiving stage\n", name.c_str(), lost);
+    std::printf("%s: %d closes failed on the receiving stage\n", name.c_str(), lost);
 #endif
   }
   std::printf(failures ? "%d FAILED\n" : "all passed\n", failures);

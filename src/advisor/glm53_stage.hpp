@@ -31,9 +31,12 @@ class Glm53StageModel : public StageModel {
   // Loads layers [first, last] (inclusive, as the tool's --layers) of the checkpoint in `dir`: the embedding when
   // first is 0, the head when last is the model's last layer; its BF16 matrices in `format`.
   // `reuse`: a context reuse store will be made on it; a drafting stage then keeps what a restore replays.
+  // `sessions`: the conversations it can hold open. Rule: the stage takes their memory here, once, and an OPEN takes
+  // none: 0.7 GB asked of a full box while it serves can make the kernel hold back 3 GiB more for a time (a raised low
+  // watermark), which MemAvailable shows as used. An OPEN past them is refused as memory that ran out.
   Glm53StageModel(const std::string& dir, int first, int last, int max_chunk, int max_context,
                   Glm53WeightFormat format, int index = -1, const std::vector<std::string>& local_shards = {},
-                  int draft = 0, bool reuse = false);
+                  int draft = 0, bool reuse = false, int sessions = 1);
   // Check that this process owns exactly its declared slice of the shared manifest.
   static void check_split(int layers, const std::vector<int>& cuts, int stage, int first, int last);
   // The device bytes the same stage plans to hold with `sessions` conversations open, from the checkpoint's headers
@@ -101,11 +104,15 @@ class Glm53StageModel : public StageModel {
   Glm53Session& session(uint32_t id);
 
  private:
+  void put_back(uint32_t id);  // the conversation ends and its memory is idle; an unknown one is ignored
+  // The same for one that nobody waits for: waits for its work as well and takes what that failed with, or the next
+  // request would meet it.
   gpu::Error release(uint32_t id);
   void check_room(const Glm53Session& s, uint32_t n) const;
   std::unique_ptr<Glm53Weights> w_;
   std::unique_ptr<Glm53Model> m_;
-  std::map<uint32_t, std::unique_ptr<Glm53Session>> sessions_;
+  std::map<uint32_t, std::unique_ptr<Glm53Session>> sessions_;  // the open ones
+  std::vector<std::unique_ptr<Glm53Session>> idle_;              // the others' memory; room for all of them
   uint32_t row_bytes_ = 0, max_rows_ = 0;
   int max_context_ = 0, vocab_ = 0;
   bool embed_ = false, head_ = false;
