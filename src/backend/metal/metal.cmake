@@ -62,7 +62,8 @@ target_compile_definitions(ragon_api_host PUBLIC RAGON_API_HOST_ONLY)
 target_include_directories(ragon_api_host PUBLIC src)
 target_link_libraries(ragon_api_host PUBLIC PkgConfig::PCRE2 ICU::uc nlohmann_json::nlohmann_json)
 
-add_executable(ragon-serve src/serve/metal_serve.mm src/serve/session_store.cpp src/serve/host_memory.cpp)
+add_executable(ragon-serve src/serve/metal_serve.mm src/serve/session_store.cpp src/serve/host_memory.cpp
+               src/serve/request_span.cpp)
 target_compile_options(ragon-serve PRIVATE -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
 target_link_libraries(ragon-serve PRIVATE ragon_metal ragon_api_host)
 

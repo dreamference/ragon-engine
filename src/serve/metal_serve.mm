@@ -4,7 +4,10 @@
 //   ragon-serve --model DIR [--host 127.0.0.1] [--port 8000] [--served-model-name NAME] [--max-context N]
 //               [--chunk C] [--keepalive-seconds N] [--repetition-detection P,p,R,K|off]
 //               [--repetition-report incomplete|completed] [--api-key KEY] [--pretokenizer production|checkpoint]
-//               [--draft DIR [--spec-block N] [--sparse-head-dir DIR]] [--start-wait-seconds S]
+//               [--draft DIR [--spec-block N] [--sparse-head-dir DIR]] [--start-wait-seconds S] [--telemetry ENDPOINT]
+//
+// --telemetry ENDPOINT (off without it) sends one record per generation request, its span, to the local telemetry
+// writer that listens on ENDPOINT (serve/request_span.hpp; API §6).
 //
 // A start the host's available memory cannot hold yet, though the Mac's physical memory can, waits for it: up to
 // --start-wait-seconds (default 120, RAGON_START_WAIT_SECONDS overrides, 0 refuses at once), re-reading once a second
@@ -29,7 +32,7 @@
 //   offers apply_patch as a grammar tool, so every agent turn is such a request.
 // - the HTTP layer is plain POSIX sockets, HTTP/1.1, one thread a connection, `Connection: close`. The engine
 //   thread never writes to a socket: it appends to the request's outbox, which the connection thread drains, so a
-//   slow client never stalls decoding; a failed write cancels the request.
+//   slow client never stalls decoding; a client that left, or a failed write, cancels the request.
 // - Responses requests take `type: namespace` function tools (Codex's multi_agent_v1) as plain functions and
 //   return their calls with the `namespace` field (parse_responses_request's `namespaces`). Hosted tools
 //   (`web_search`) are not offered: the server has nothing to run them with.
@@ -85,6 +88,8 @@
 #include "serve/api.hpp"
 #include "serve/cache_break.hpp"
 #include "serve/choices.hpp"
+#include "serve/left.hpp"
+#include "serve/request_span.hpp"
 #include "serve/session_store.hpp"
 #include "serve/host_memory.hpp"
 #include "tokenizer/tokenizer.hpp"
@@ -109,6 +114,11 @@ struct HttpRequest {
   std::string method, path, body;
   std::map<std::string, std::string> headers;  // lower-case names
   std::set<std::string> repeated;              // those of them sent more than once
+  // The value of a header (its name in lower case) that was sent exactly once, else empty.
+  std::string one(const std::string& name) const {
+    const auto h = headers.find(name);
+    return h == headers.end() || repeated.count(name) ? std::string() : h->second;
+  }
 };
 
 const char* reason_of(int status) {
@@ -149,6 +159,13 @@ bool write_all(int fd, const char* p, size_t n) {
   return true;
 }
 bool write_all(int fd, const std::string& s) { return write_all(fd, s.data(), s.size()); }
+
+// Whether the client closed the connection, or only its sending direction (as mini_http.cpp's peer_closed).
+bool client_left(int fd) {
+  char c;
+  const ssize_t n = ::recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+  return n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
+}
 
 constexpr size_t kMaxBody = 64u << 20;
 
@@ -217,6 +234,7 @@ struct Outbox {
   std::string buf;
   bool closed = false;
   bool wrote = false;  // the engine has written (keep-alives stop)
+  std::shared_ptr<RequestSpan> span;  // the request's; null without one
   void put(const std::string& s, bool from_engine = true) {
     {
       std::lock_guard<std::mutex> l(mu);
@@ -996,8 +1014,61 @@ class Engine {
 // ---------------------------------------------------------------------------------------------------------------
 // The server
 
+// Whether the request carries the server's key (--api-key) as a Bearer token; never without one.
+bool holds_key(const std::string& key, const HttpRequest& hr) {
+  const auto a = hr.headers.find("authorization");
+  return !key.empty() && a != hr.headers.end() && a->second == "Bearer " + key;
+}
+
+// --telemetry: the sender of the request spans, and the connections of the requests that have one.
+class Spans {
+ public:
+  explicit Spans(const std::string& endpoint) : sender_(endpoint) {}
+  // The span of a request that was read; null when it gets none. The connection's thread ends it with close().
+  std::shared_ptr<RequestSpan> open(int fd, const HttpRequest& hr, const std::string& key) noexcept {
+    try {
+      const auto held = std::make_shared<std::optional<RequestSpan>>();
+      open_span(*held, [this](std::string_view record) { sender_.send(record); }, hr.one("traceparent"),
+                [&] { return holds_key(key, hr); });
+      if (!*held) return nullptr;
+      std::lock_guard<std::mutex> l(mu_);
+      open_.insert(fd);
+      if (stopped_) ::shutdown(fd, SHUT_RDWR);
+      return {held, &**held};
+    } catch (...) {
+      return nullptr;
+    }
+  }
+  // The request is over and its connection still open. A span that no answer closed: refused, or a server error.
+  void close(int fd, RequestSpan& span) noexcept {
+    span.close(false);
+    std::lock_guard<std::mutex> l(mu_);
+    open_.erase(fd);
+    changed_.notify_all();
+  }
+  // An orderly stop: ends every open request as if its client had left, and sends what is queued. A request that does not
+  // end within kStopWait holds the stop no longer, and has no span.
+  void stop() {
+    std::unique_lock<std::mutex> l(mu_);
+    stopped_ = true;
+    for (const int fd : open_) ::shutdown(fd, SHUT_RDWR);
+    changed_.wait_for(l, kStopWait, [&] { return open_.empty(); });
+    l.unlock();
+    sender_.finish();
+  }
+
+ private:
+  static constexpr auto kStopWait = std::chrono::seconds(5);
+  SpanSender sender_;
+  std::mutex mu_;
+  std::condition_variable changed_;
+  std::set<int> open_;
+  bool stopped_ = false;
+};
+
 struct Server {
   Engine* engine = nullptr;
+  std::shared_ptr<Spans> spans;  // --telemetry; null: no request has a span
   const Tokenizer* tok = nullptr;
   std::string model_name, model_dir, api_key;
   RepetitionDetection repetition = kRepetitionDefault;
@@ -1019,29 +1090,38 @@ struct Server {
 };
 
 // Drains the job's outbox to the socket until the engine closes it; keep-alives while the engine has not written.
-void pump(int fd, Outbox& box, Job& job, int keepalive_ms, const std::function<void()>& keepalive) {
+// Returns whether the whole answer was sent. It looks for a client that left every kLeftEveryMs (serve/left.hpp): while
+// a long prompt is read nothing is written, and the first write to a closed connection succeeds.
+bool pump(int fd, Outbox& box, Job& job, int keepalive_ms, const std::function<void()>& keepalive) {
+  using clock = std::chrono::steady_clock;
+  clock::time_point silent = clock::now();  // since the last write
   for (;;) {
     std::string chunk;
-    bool closed = false, tick = false;
+    bool closed = false, wrote = false;
     {
       std::unique_lock<std::mutex> l(box.mu);
-      const bool ready = keepalive_ms > 0
-                             ? box.cv.wait_for(l, std::chrono::milliseconds(keepalive_ms), [&] { return !box.buf.empty() || box.closed; })
-                             : (box.cv.wait(l, [&] { return !box.buf.empty() || box.closed; }), true);
+      box.cv.wait_for(l, std::chrono::milliseconds(kLeftEveryMs), [&] { return !box.buf.empty() || box.closed; });
       chunk.swap(box.buf);
       closed = box.closed;
-      tick = !ready && !box.wrote;
+      wrote = box.wrote;
     }
-    if (!chunk.empty() && !write_all(fd, chunk)) {
+    if (closed && chunk.empty()) return true;  // a client that has the whole answer may be gone by now
+    if (client_left(fd) || (!chunk.empty() && !write_all(fd, chunk))) {
       job.cancelled->store(true);
-      return;
+      return false;
     }
-    if (closed) return;
-    if (tick && keepalive) keepalive();
+    if (closed) return true;
+    if (!chunk.empty()) {
+      silent = clock::now();
+    } else if (keepalive_ms > 0 && !wrote && clock::now() - silent >= std::chrono::milliseconds(keepalive_ms)) {
+      silent = clock::now();
+      if (keepalive) keepalive();
+    }
   }
 }
 
-void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string& route) {
+void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string& route,
+                     const std::shared_ptr<RequestSpan>& span) {
   // Admission on host memory, the CUDA server's rule (serve/host_memory.hpp): while available memory is below
   // --admit-reserve-mb a generation request is answered 503 host_memory_low with Retry-After before anything is
   // parsed or queued; a request already running is not touched.
@@ -1051,6 +1131,7 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
     if (!why.empty()) {
       S.memory_refusals.fetch_add(1);
       std::fprintf(stderr, "request refused: %s\n", why.c_str());
+      if (span) span->failed("host_memory_low");
       write_all(fd, json_response(503, error_body(why, "server_error", "host_memory_low"), "Retry-After: 5\r\n"));
       return;
     }
@@ -1068,8 +1149,7 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
     Request& q = job->req;
     identify(q, identity_of([&](std::string name) {
       for (char& ch : name) ch = char(std::tolower(static_cast<unsigned char>(ch)));
-      const auto h = hr.headers.find(name);
-      return h == hr.headers.end() || hr.repeated.count(name) ? std::string() : h->second;
+      return hr.one(name);
     }));
     if (q.model.find('+') != std::string::npos)  // "<base>+<adapter>" (adapter_of): the Metal model loads none
       throw std::invalid_argument("adapters are not supported on the Metal backend");
@@ -1118,6 +1198,7 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
   const long created = std::time(nullptr);
   const int max_ctx = S.engine->max_context();
   auto box = std::make_shared<Outbox>();
+  box->span = span;
   std::function<void()> keepalive;
 
   if (responses) {
@@ -1148,6 +1229,7 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
     };
     auto fail = [=](const std::string& msg, const std::string& code) {
       std::lock_guard<std::mutex> l(st->mu);
+      if (box->span) box->span->failed(code);
       if (req.stream) {
         json failed = response_obj("failed");
         failed["error"] = {{"code", code}, {"message", msg}};
@@ -1171,6 +1253,7 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
       job->sink.done = [=](const std::string& finish, int prompt_tokens, int completion_tokens, int cached,
                            int reasoning_tokens) {
         std::lock_guard<std::mutex> l(st->mu);
+        if (box->span) box->span->output_tokens(completion_tokens);
         st->items->deliver(st->parser->finish());
         st->items->close();
         const bool repeated = finish == "repetition", rep_incomplete = repeated && !repetition_completed;
@@ -1194,6 +1277,7 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
           st->emit("response.in_progress", in_progress, false);
         };
       }
+      if (span) span->admitted();
       S.engine->submit(job);
     }
   } else {
@@ -1282,6 +1366,7 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
       sink.error = [=](const std::string& msg, const std::string& code) {
         std::lock_guard<std::mutex> l(shared->mu);
         if (shared->fan.closed) return;
+        if (box->span) box->span->failed(code);
         const json error = error_body(msg, error_type(code), code);
         if (req.stream) box->put(stream_error_tail(error, chunk_of(json::object(), kStreamErrorFinish)));
         else box->put(json_response(code == kContextLengthExceeded ? 400 : 500, error));
@@ -1298,6 +1383,7 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
         ChoiceFan& fan = shared->fan;
         const bool last = fan.finish(index, completion_tokens, reasoning_tokens, cached);
         const json usage = fan.usage(prompt_tokens, chat);
+        if (last && box->span) box->span->output_tokens(fan.completion);
         if (req.stream) {
           // Entries still pending (their text held back to the end) ride on the finish chunk.
           sse(chunk_of(json::object(), finish, st->logprobs && st->logprobs->pending() ? st->logprobs->take() : json()));
@@ -1341,16 +1427,25 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
       box->put(head_of(200, "text/event-stream", -1), false);
       keepalive = [box] { box->put(": keep-alive\n\n", false); };
     }
+    if (span) span->admitted();
     S.engine->submit(job);
   }
-  pump(fd, *box, *job, req.stream ? S.keepalive_ms : 0, keepalive);
+  const bool delivered = pump(fd, *box, *job, req.stream ? S.keepalive_ms : 0, keepalive);
+  if (span) span->close(delivered);
 }
 
-void handle(Server& S, int fd) {
-  HttpRequest hr;
-  int status = 0;
-  if (!read_request(fd, hr, status)) {
-    if (status) write_all(fd, json_response(status, error_body(reason_of(status), "invalid_request_error")));
+// The route of a generation request, else null.
+const char* generation_route(const HttpRequest& hr) {
+  if (hr.method != "POST") return nullptr;
+  if (hr.path.ends_with("/responses")) return "responses";
+  if (hr.path.ends_with("/chat/completions")) return "chat";
+  return hr.path == "/v1/completions" ? "completions" : nullptr;
+}
+
+// Answers a request; `refused`: the status of one that read_request refused, else 0. `span`: null without one.
+void answer(Server& S, int fd, const HttpRequest& hr, int refused, const std::shared_ptr<RequestSpan>& span) {
+  if (refused) {
+    write_all(fd, json_response(refused, error_body(reason_of(refused), "invalid_request_error")));
     return;
   }
   if (hr.path == "/health" || hr.path == "/healthz") {
@@ -1361,12 +1456,9 @@ void handle(Server& S, int fd) {
     write_all(fd, json_response(200, version_answer(std::getenv(kReleaseVariable))));
     return;
   }
-  if (!S.api_key.empty()) {
-    auto a = hr.headers.find("authorization");
-    if (a == hr.headers.end() || a->second != "Bearer " + S.api_key) {
-      write_all(fd, json_response(401, error_body("invalid API key", "invalid_request_error", "invalid_api_key")));
-      return;
-    }
+  if (!S.api_key.empty() && !holds_key(S.api_key, hr)) {
+    write_all(fd, json_response(401, error_body("invalid API key", "invalid_request_error", "invalid_api_key")));
+    return;
   }
   const int max_ctx = S.engine->max_context();
   if (hr.method == "GET" && hr.path == "/v1/models") {
@@ -1403,16 +1495,23 @@ void handle(Server& S, int fd) {
                                       {"neural_engine_channels", S.ane_channels}, {"neural_engine_note", S.ane_note}}));
     return;
   }
-  if (hr.method == "POST") {
-    const auto ends = [&](const char* s) {
-      const size_t n = std::strlen(s);
-      return hr.path.size() >= n && hr.path.compare(hr.path.size() - n, n, s) == 0;
-    };
-    if (ends("/responses")) return handle_generate(S, fd, hr, "responses");
-    if (ends("/chat/completions")) return handle_generate(S, fd, hr, "chat");
-    if (hr.path == "/v1/completions") return handle_generate(S, fd, hr, "completions");
-  }
+  if (const char* route = generation_route(hr)) return handle_generate(S, fd, hr, route, span);
   write_all(fd, json_response(404, error_body("no route " + hr.method + " " + hr.path, "invalid_request_error")));
+}
+
+void handle(Server& S, int fd) {
+  HttpRequest hr;
+  int refused = 0;
+  if (!read_request(fd, hr, refused) && !refused) return;
+  const std::shared_ptr<RequestSpan> span =
+      S.spans && generation_route(hr) ? S.spans->open(fd, hr, S.api_key) : nullptr;
+  try {
+    answer(S, fd, hr, refused, span);
+  } catch (...) {
+    if (span) span->failed("server_error"), S.spans->close(fd, *span);
+    throw;
+  }
+  if (span) S.spans->close(fd, *span);
 }
 
 constexpr int kSpecBlock = 8;  // the draft block on the M5 Max (lane 7 sweep)
@@ -1428,7 +1527,7 @@ int usage() {
                "[--max-context N] [--chunk C] [--keepalive-seconds N] [--repetition-detection P,p,R,K|off] "
                "[--repetition-report incomplete|completed] [--api-key KEY] [--pretokenizer production|checkpoint] "
                "[--draft DIR [--spec-block N] [--sparse-head-dir DIR]] [--sessions N] [--reopen memory|off|DIR (default memory)] "
-               "[--host-reserve-mb MB] [--admit-reserve-mb MB] [--start-wait-seconds S (default 120)]\n");
+               "[--host-reserve-mb MB] [--admit-reserve-mb MB] [--start-wait-seconds S (default 120)] [--telemetry ENDPOINT]\n");
   return 2;
 }
 
@@ -1484,6 +1583,7 @@ int main(int argc, char** argv, char** envp) try {
     std::optional<int> requested_sessions;
     bool context_given = false;
     std::optional<long> requested_host_reserve_mb;
+    std::optional<std::string> telemetry;  // --telemetry: the local telemetry writer's endpoint
     long admit_reserve_mb = metal_admit_reserve_mb(memsize);
     long start_wait_s = kMetalStartWaitSeconds;
     for (int i = 1; i < argc; ++i) {
@@ -1513,6 +1613,7 @@ int main(int argc, char** argv, char** envp) try {
       else if (a == "--reopen") reopen = next();
       else if (a == "--host-reserve-mb") requested_host_reserve_mb = std::atol(next().c_str());
       else if (a == "--admit-reserve-mb") admit_reserve_mb = std::atol(next().c_str());
+      else if (a == "--telemetry") telemetry = next();
       else if (a == "--start-wait-seconds") start_wait_s = std::atol(next().c_str());
       else return usage();
     }
@@ -1557,14 +1658,15 @@ int main(int argc, char** argv, char** envp) try {
       std::fprintf(stderr, "ragon-serve: refused to start: %d tokens per session: %s\n", max_ctx, why.c_str());
       return 3;
     }
-    // --reopen DIR: SIGTERM and SIGINT are taken by one thread (below) that saves the kept conversations first;
-    // blocked here, after the start's wait for memory (a stop during it ends the process) and before any thread
-    // starts, so every thread inherits the mask.
+    // --reopen DIR and --telemetry: SIGTERM and SIGINT are taken by one thread (below) that first saves the kept
+    // conversations, or ends the open requests and sends their spans; blocked here, after the start's wait for memory
+    // (a stop during it ends the process) and before any thread starts, so every thread inherits the mask.
     const bool drive = reopen != "off" && reopen != "memory";
     sigset_t stop_sigs;
     sigemptyset(&stop_sigs);
     sigaddset(&stop_sigs, SIGTERM), sigaddset(&stop_sigs, SIGINT);
-    if (drive) pthread_sigmask(SIG_BLOCK, &stop_sigs, nullptr);
+    const bool saves = drive && snaps > 0;
+    if (saves || telemetry) pthread_sigmask(SIG_BLOCK, &stop_sigs, nullptr);
     const int sessions = plan.session_count;
     std::fprintf(stderr, "metal serve: memory plan %s (weights %s, %d sessions x %s, scratch %s), %ld MB available, "
                  "kept free %ld MB; requests refused below %ld MB\n", gb(plan.total()).c_str(), gb(plan.weights).c_str(),
@@ -1583,6 +1685,23 @@ int main(int argc, char** argv, char** envp) try {
     S.sessions = sessions, S.sessions_note = sessions_note;
     S.sessions_planned = requested_sessions.value_or(metal_tier_sessions(memsize));
     S.repetition_completed = report == "completed";
+    if (telemetry) {  // an endpoint nothing can listen on is refused before the load; one nobody listens on yet is not
+      try {
+        S.spans = std::make_shared<Spans>(*telemetry);
+      } catch (const std::invalid_argument& e) {
+        std::fprintf(stderr, "ragon-serve: %s\n", e.what());
+        return 2;
+      }
+    }
+    if (telemetry && !saves)  // a stop during the load too; the process then ends by the signal, as without the switch
+      std::thread([stop_sigs, spans = S.spans] {
+        int sig = 0;
+        sigwait(&stop_sigs, &sig);
+        spans->stop();
+        pthread_sigmask(SIG_UNBLOCK, &stop_sigs, nullptr);
+        raise(sig);
+        _exit(128 + sig);  // the signal was ignored: no server goes on without its open requests
+      }).detach();
     if (repetition_arg == "off") {
       S.repetition = RepetitionDetection{0, 0, 0, 0};
     } else if (!repetition_arg.empty()) {
@@ -1666,7 +1785,7 @@ int main(int argc, char** argv, char** envp) try {
     }
     std::fprintf(stderr, "metal serve: reopen %s\n", reopen == "off" || snaps == 0 ? "off" : drive ? "memory and drive" : "memory");
     S.engine = &engine;
-    if (drive && snaps > 0) {
+    if (saves) {
       ragon::SessionStore::Options o;
       o.dir = reopen;
       std::vector<std::string> dirs{model_dir};
@@ -1681,7 +1800,7 @@ int main(int argc, char** argv, char** envp) try {
                    st->records(), double(st->bytes()) / (1 << 30), double(st->quota()) / (1 << 30), st->scan_note.c_str());
       engine.attach_store(std::move(st));
       // SIGTERM/SIGINT: save, then exit 0; a second signal or 30 s without the save done exits 1 at once.
-      std::thread([stop_sigs, &engine] {
+      std::thread([stop_sigs, &engine, spans = S.spans] {
         int sig = 0;
         sigwait(&stop_sigs, &sig);
         std::fprintf(stderr, "metal serve: signal %d: saving the kept conversations\n", sig);
@@ -1697,10 +1816,9 @@ int main(int argc, char** argv, char** envp) try {
           _exit(1);
         }).detach();
         engine.flush_to_drive();
+        if (spans) spans->stop();
         _exit(0);
       }).detach();
-    } else if (drive) {
-      pthread_sigmask(SIG_UNBLOCK, &stop_sigs, nullptr);
     }
 
     signal(SIGPIPE, SIG_IGN);

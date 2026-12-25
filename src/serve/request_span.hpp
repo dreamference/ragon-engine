@@ -70,6 +70,19 @@ class RequestSpan {
   bool admitted_ = false, closed_ = false;
 };
 
+// Opens a request's span in `span`; it stays empty when none is to be recorded. It continues the caller's trace (the
+// request's one traceparent header, else empty) only when `trusted()`, that is when the request carries the server's key:
+// anyone else could attach it to a trace that is not theirs. A trace its caller does not record is not recorded here.
+template <typename Trusted>
+void open_span(std::optional<RequestSpan>& span, const SpanRecords& records, const std::string& traceparent,
+               Trusted&& trusted) noexcept {
+  try {
+    const std::optional<TraceParent> parent = trusted() ? parse_traceparent(traceparent) : std::nullopt;
+    if (!parent || parent->sampled) span.emplace(records, parent);
+  } catch (...) {
+  }
+}
+
 // Sends records to the writer's endpoint from its own thread, each as a 4-byte big-endian length and the JSON. The
 // queue holds 256 records or 64 KiB.
 class SpanSender {
