@@ -1654,13 +1654,27 @@ void test_listen_in_use() {
     addresses.emplace_back(text, at);
   }
   if (res) freeaddrinfo(res);
+  // A port this test lets go may be given to another program, and a stage then rightly refuses it. Such a round begins
+  // again on another port, at most kRounds times. Where a stage refuses a port nobody has, the fault is the stage's.
+  constexpr int kRounds = 10;
+  const auto taken = [&](uint16_t port, const std::string& but = "") {
+    return std::any_of(addresses.begin(), addresses.end(), [&](const auto& address) {
+      if (address.first == but) return false;
+      const auto fd = hold(address.second, false, port, true);
+      if (fd != net::invalid) net::close(fd);
+      return fd == net::invalid;
+    });
+  };
   if (!addresses.empty()) {
     // The stage closes a caller that says nothing, so that connection's end lingers on its port. A stage started again
     // takes the port at once.
     std::string why = "started";
-    auto s1 = stage(0, &why);
-    expect(s1 != nullptr, "listen in use: a port the system picks: " + why);
-    if (s1) {
+    std::unique_ptr<Link> s1;
+    bool lost = true;
+    for (int round = 0; round < kRounds && lost; ++round) {
+      s1 = stage(0, &why);
+      expect(s1 != nullptr, "listen in use: a port the system picks: " + why);
+      if (!s1) break;
       const uint16_t port = s1->port();
       sockaddr_storage to = addresses[0].second;  // the one the stage listens on
       const bool six = to.ss_family == AF_INET6;
@@ -1673,12 +1687,13 @@ void test_listen_in_use() {
              "listen in use: the stage closes a caller first");
       net::close(fd);
       s1.reset();
-      const auto thief = hold(addresses[0].second, false, port, true);  // another program is given the port meanwhile
-      expect(thief != net::invalid && listen(thief, 1) == 0, "listen in use: another program takes the port");
+      const auto thief = round ? net::invalid : hold(addresses[0].second, false, port, true);  // the first goes to one
+      expect(round || (thief != net::invalid && listen(thief, 1) == 0), "listen in use: another program takes the port");
       s1 = stage(port, &why);
-      net::close(thief);
-      expect(s1 != nullptr, "listen in use: a restart takes its port at once: " + why);
+      lost = !s1 && taken(port);
+      if (thief != net::invalid) net::close(thief);
     }
+    expect(s1 != nullptr, "listen in use: a restart takes its port at once: " + why);
   }
   for (const auto& [text, at] : addresses) {
     for (const bool every : {false, true}) {
@@ -1686,37 +1701,41 @@ void test_listen_in_use() {
       // Here a stage may take one address beside a holder of every address, and a peer of that address reaches the stage.
       if (every) continue;
 #endif
-      net::Socket fd = net::invalid;
+      const std::string what = "listen in use: localhost, " + text + (every ? " held with every address" : " held");
+      std::string why;
+      std::unique_ptr<Link> s1;
       uint16_t port = 0;
-      for (int i = 0; i < 100 && fd == net::invalid; ++i) {  // a port that is free on every address, held on this one
-        fd = hold(at, every, 0);
-        port = port_of(fd);
-        for (const auto& [name, other] : addresses) {
-          if (name == text || fd == net::invalid) continue;
-          const auto free = hold(other, false, port);
-          if (free == net::invalid) {
+      bool lost = true;
+      for (int round = 0; round < kRounds && lost; ++round) {
+        net::Socket fd = net::invalid;
+        for (int i = 0; i < 100 && fd == net::invalid; ++i) {  // a port that is free on every address, held on this one
+          fd = hold(at, every, 0);
+          port = port_of(fd);
+          if (fd != net::invalid && taken(port, text)) {
             net::close(fd);
             fd = net::invalid;
-          } else {
-            net::close(free);
           }
         }
+        why = "it started";
+        stage(port, &why);
+        const bool named = why.starts_with("cannot listen on " + text + " port " + std::to_string(port) + ": ");
+        if (fd != net::invalid && !named && taken(port, text)) {  // another program's hold on another address came first
+          net::close(fd);
+          continue;
+        }
+        expect(fd != net::invalid && named, what + ": " + why);
+        expect(!every || why.find("in use") != std::string::npos, what + ": the refusal says that the port is in use");
+        if (fd != net::invalid) net::close(fd);
+        const auto thief = round ? net::invalid : hold(at, false, port, true);  // the first port goes to another program
+        expect(round || (thief != net::invalid && listen(thief, 1) == 0), what + ": another program takes the port");
+        s1 = stage(port, &why);
+        lost = !s1 && taken(port);
+        if (thief != net::invalid) net::close(thief);
       }
-      const std::string what = "listen in use: localhost, " + text + (every ? " held with every address" : " held");
-      std::string why = "it started";
-      stage(port, &why);
-      expect(fd != net::invalid && why.starts_with("cannot listen on " + text + " port " + std::to_string(port) + ": "),
-             what + ": " + why);
-      expect(!every || why.find("in use") != std::string::npos, what + ": the refusal says that the port is in use");
-      if (fd != net::invalid) net::close(fd);
-      const auto thief = hold(at, false, port, true);
-      expect(thief != net::invalid && listen(thief, 1) == 0, what + ": another program takes the port");
-      auto s1 = stage(port, &why);
-      net::close(thief);
       auto peer = config(0, false, k0, k1, port);
       peer.host = "localhost";
       Link s0(peer);
-      expect(s1 && s0.wait_up(Ms(10000)), what + ": the stage starts once the port is free");
+      expect(s1 && s0.wait_up(Ms(10000)), what + ": the stage starts once the port is free: " + why);
     }
   }
 }

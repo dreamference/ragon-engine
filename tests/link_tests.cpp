@@ -759,13 +759,16 @@ void test_listen_in_use() {
     link.reset();
     expect(open_sockets() == before, "listen: " + what + ": no socket stays open");
   };
-  auto starts = [&](const char* host, uint16_t port, const std::string& what) {
-    std::string why;
-    auto l1 = listens(host, port, &why);
+  auto reached = [&](std::unique_ptr<Link> l1, const std::string& what, const std::string& why) {
     expect(l1 != nullptr, "listen: " + what + " starts: " + why);
     if (!l1) return;
     Link l0(config(m, 0, false, k0, {k1.pub}, l1->port()));
     expect(l0.wait_up(Ms(5000)), "listen: " + what + ": a peer reaches it");
+  };
+  auto starts = [&](const char* host, const std::string& what) {
+    std::string why;
+    auto l1 = listens(host, 0, &why);
+    reached(std::move(l1), what, why);
   };
   for (const auto& [first, second] : {std::pair(a, b), std::pair(b, a)}) {
     g_first = first.c_str(), g_second = second.c_str();
@@ -790,7 +793,7 @@ void test_listen_in_use() {
     }
   }
   // "" is every address: 0.0.0.0 and [::] do not refuse each other, and a holder of all of IPv4 is seen.
-  starts("", 0, "every address");
+  starts("", "every address");
   {
     uint16_t port = 0;
     const int fd = holder("0.0.0.0", &port);
@@ -804,24 +807,34 @@ void test_listen_in_use() {
     if (one) expect(!listens("localhost", one->port(), &why), "listen: a second stage on localhost is refused");
   }
   g_first = a.c_str(), g_second = b.c_str();
-  starts("two-addresses", 0, "a port the system picks");
+  starts("two-addresses", "a port the system picks");
   g_second = a.c_str();
-  starts("two-addresses", 0, "the same address twice");
+  starts("two-addresses", "the same address twice");
   {
-    uint16_t port = 0;
-    close(held(a, &port));
-    const int thief = holder(a.c_str(), &port);  // another program is given the port meanwhile
-    expect(thief >= 0, "listen: another program takes the port");
-    starts("two-addresses", port, "the same address twice with a port of its own");
-    close(thief);
+    // A port let go may be given to another program, and the stage then rightly refuses it: once more, on another port.
+    std::unique_ptr<Link> own;
+    std::string why;
+    bool lost = true;
+    for (int round = 0; round < 10 && lost; ++round) {
+      uint16_t port = 0;
+      close(held(a, &port));
+      const int thief = round == 0 ? holder(a.c_str(), &port) : -1;  // the first port goes to one
+      expect(round > 0 || thief >= 0, "listen: another program takes the port");
+      own = listens("two-addresses", port, &why);
+      const int probe = own ? -1 : holder(a.c_str(), &port);
+      lost = !own && probe < 0;
+      if (probe >= 0) close(probe);
+      if (thief >= 0) close(thief);
+    }
+    reached(std::move(own), "the same address twice with a port of its own", why);
   }
   const char* nobody = "192.0.2.1";  // an address set aside for documentation: no machine has it
   g_first = nobody;
-  starts("two-addresses", 0, "an address the machine does not have, first");
+  starts("two-addresses", "an address the machine does not have, first");
   g_first = a.c_str(), g_second = nobody;
-  starts("two-addresses", 0, "an address the machine does not have, last");
+  starts("two-addresses", "an address the machine does not have, last");
   g_first = "::1", g_second = a.c_str(), g_no_ipv6 = true;
-  starts("two-addresses", 0, "a machine without IPv6");
+  starts("two-addresses", "a machine without IPv6");
   g_no_ipv6 = false;
   g_first = g_second = nobody;
   std::string why;
