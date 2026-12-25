@@ -11,8 +11,7 @@ text compiles anywhere. A block that is not there exactly once stops the build.
 import sys
 from pathlib import Path
 
-PARTS = [("serve/main.cpp", start) for start in ("struct JobSink {", "void keepalive_tick(", "void arm_keepalive(",
-                                                 "void stop_keepalive(")]
+PARTS = [("serve/main.cpp", "struct JobSink {")]
 FILES = {
     "handler_parts.hpp": PARTS,
     "route_parts.hpp": [("serve/image_input.hpp", "struct ImageError :"), *PARTS],

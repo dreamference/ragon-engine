@@ -163,8 +163,8 @@ def test_a_slow_prefill_sends_keep_alives_and_then_the_answer(tmp_path):
     # The first request was still decoding when its client left, and parts of the second one's prompt had been read.
     assert ", cancelled;" in first, first
     assert int(re.search(r"(\d+) by the hold cap", second)[1]) > 0, second
+    # Marks may follow the first token too (serve/marks.hpp): each is a whole event of its own, anywhere.
     chunks = [event for event in events if event != [("", "keep-alive")]]
-    assert events[-len(chunks):] == chunks, events[:5]
     assert all([field for field, _ in event] == ["data"] for event in chunks), chunks[:5]
     *chunks, done = [event[0][1] for event in chunks]
     assert done == "[DONE]"
@@ -279,6 +279,7 @@ def test_health_models_and_model_info(plain):
         (plain.model, None), (plain.model + "+first", plain.model)]
     for row in answer["data"]:
         assert (row["object"], row.get("owned_by"), row.get("max_model_len")) == ("model", "ragon-engine", CONTEXT)
+        assert row.get("marks_every_s") == 15  # --keepalive-seconds' default: the longest a stream is silent
     for path in ("/model_info", "/get_model_info"):
         status, info = plain.request(path)
         assert status == 200, path

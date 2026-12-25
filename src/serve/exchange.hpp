@@ -16,11 +16,14 @@
 #endif
 
 #include <atomic>
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string>
 #include <utility>
+
+#include "serve/marks.hpp"
 
 #include "serve/request_span.hpp"
 
@@ -31,7 +34,8 @@ struct Exchange {
   proxygen::ResponseHandler* downstream = nullptr;  // null once the client is gone
   folly::EventBase* evb = nullptr;
   std::shared_ptr<std::atomic<bool>> cancelled = std::make_shared<std::atomic<bool>>(false);
-  bool keepalive = false;  // a keep-alive timer is armed (arm_keepalive); cleared by stop_keepalive
+  using clock = std::chrono::steady_clock;
+  Marks<clock> marks;      // a streamed answer's keep-alive marks (serve/marks.hpp): its last write, their interval
   bool traced = false;     // this is a TracedExchange; never changes
   int seq = 0;             // the Responses route's sequence numbers, stamped in write order (emit_event)
 };
@@ -43,20 +47,29 @@ struct TracedExchange : Exchange {
   std::optional<RequestSpan> span;  // from open_span(), before the engine's thread sees the exchange
 };
 
-// Runs `fn` on the handler's thread, unless the client is gone by then.
+// Runs `fn` on the handler's thread, unless the client is gone by then; a keep-alive mark is due only an interval
+// after it (serve/marks.hpp).
 inline void post(const std::shared_ptr<Exchange>& ex, std::function<void(proxygen::ResponseHandler*)> fn) {
-  ex->evb->runInEventBaseThread([ex, fn = std::move(fn)] {
-    if (ex->downstream) fn(ex->downstream);
-  });
+  ex->evb->runInEventBaseThread([ex, fn = std::move(fn)] { write_now(*ex, fn); });
+}
+
+// On the handler's thread: the response's last piece of body, if there is one, and its end; no keep-alive mark after it.
+inline void finish_stream(Exchange& ex, const char* last) {
+  ex.marks.every = std::chrono::milliseconds(0);
+  if (!ex.downstream) return;
+  proxygen::ResponseBuilder out(ex.downstream);
+  if (last) out.body(last);
+  out.sendWithEOM();
 }
 
 // Ends a streamed response, after a last piece of body if there is one (a literal: the closure holds the pointer).
 inline void end_stream(const std::shared_ptr<Exchange>& ex, const char* last = nullptr) {
-  post(ex, [last](proxygen::ResponseHandler* d) {
-    proxygen::ResponseBuilder out(d);
-    if (last) out.body(last);
-    out.sendWithEOM();
-  });
+  ex->evb->runInEventBaseThread([ex, last] { finish_stream(*ex, last); });
+}
+
+// The same with a last piece built at run time (a stream's error).
+inline void end_stream(const std::shared_ptr<Exchange>& ex, std::string last) {
+  ex->evb->runInEventBaseThread([ex, last = std::move(last)] { finish_stream(*ex, last.c_str()); });
 }
 
 // The request's span; null without one.
