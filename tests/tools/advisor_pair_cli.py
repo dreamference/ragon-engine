@@ -339,7 +339,8 @@ class StageCli(unittest.TestCase):
             [*common, "--stage-cuts", "2"], env=env, capture_output=True, text=True, timeout=10
         )
         self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertIn("stage 1: plans", run.stderr)
+        # The fixture's 64 bytes, and on Linux 1,008 MiB for the free pages the kernel takes into its lists per CPU.
+        self.assertIn("stage 1: plans 0.98 GiB", run.stderr)
         self.assertNotIn("loaded", run.stderr)
         run = subprocess.run(common, env=env, capture_output=True, text=True, timeout=10)
         self.assertEqual(run.returncode, 2, run.stderr)
@@ -469,8 +470,8 @@ class StageCli(unittest.TestCase):
         dirs = self.stores(2, "pack")
         # A 64-byte plan rounds up to one MiB. The fake system reports 8 KiB pages.
         cases = [
-            ({}, 0, "plans"),
-            ({"FIXTURE_GPU_MIB": "98048"}, 0, "plans"),
+            ({}, 0, "plans 0.00 GiB"),
+            ({"FIXTURE_GPU_MIB": "98048"}, 0, "plans 0.00 GiB"),
             ({"FIXTURE_GPU_MIB": "98047"}, 75, "dedicated GPU memory: the adapter has 98047 MiB"),
             ({"FIXTURE_GPU_MIB": "-1"}, 75, "the GPU's dedicated memory and its use: not known"),
             ({"FIXTURE_HOST_ERROR": "1"}, 75, "available host memory: not known"),

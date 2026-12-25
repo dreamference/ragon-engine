@@ -34,6 +34,7 @@ class Glm53StageModel final : public StageModel {
                            const std::vector<std::string>&, int, bool) {
     return 64;
   }
+  static size_t runtime_bytes(size_t) { return 0; }
   int layers() const { return 4; }
   size_t session_bytes() const { return 16; }
   uint32_t row_bytes() const override { return 4; }

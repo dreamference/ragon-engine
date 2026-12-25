@@ -239,7 +239,7 @@ service's execution context for each probe so that process limits match. Their i
 must refuse each side in turn and observe zero loads on both boxes.
 
 Context reuse (`--reuse-mb N` on both stages, `src/advisor/reuse.hpp`): each stage keeps the cache and state of
-prompt prefixes it computed, on a grid of 2,048 tokens, in N MiB taken at load. Stage 0's `OPEN` then carries
+prompt prefixes it computed, on a grid of 8,192 tokens, in N MiB taken at load. Stage 0's `OPEN` then carries
 `RESUME`, `step` = the largest grid point it holds for the prompt, and JSON `{"prompt_tokens", "reuse": {"stride",
 "have": [grid points, largest first], "tokens": [the prompt's ids]}}`; stage 1 resumes from the largest point in
 `have` it also holds and answers an empty `ACK` at it (0: none); both run from there. A box that evicted or
@@ -268,4 +268,4 @@ the first conversation with drafts after it reads the prompt from its last draft
 storing ends that answer with `oom` and empties that box's store.
 A reused prompt's chunks must start on stage 1's chunk grid and be full, but for the
 one that ends the prompt, and none runs past `prompt_tokens` (`ERROR` protocol otherwise): a stored point is only right for runs of its chunk history.
-The manifest names reuse and the chunk (`reuse 2048 chunk 512`), so stages that differ in either do not pair.
+The manifest names reuse and the chunk (`reuse 8192 chunk 512`), so stages that differ in either do not pair.
