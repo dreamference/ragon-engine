@@ -90,18 +90,12 @@ inline void make_traced(std::shared_ptr<Exchange>& ex, const proxygen::HTTPHeade
   }
 }
 
-// Opens a traced exchange's span. It continues the caller's trace only when `trusted()`, that is when the request
-// carries the server's key: anyone else could attach it to a trace that is not theirs. A trace its caller does not
-// record is not recorded here.
+// Opens a traced exchange's span (serve/request_span.hpp).
 template <typename Trusted>
 void open_span(Exchange& ex, const SpanRecords& records, Trusted&& trusted) noexcept {
   if (!ex.traced) return;
-  try {
-    TracedExchange& t = static_cast<TracedExchange&>(ex);
-    const std::optional<TraceParent> parent = trusted() ? parse_traceparent(t.traceparent) : std::nullopt;
-    if (!parent || parent->sampled) t.span.emplace(records, parent);
-  } catch (...) {
-  }
+  TracedExchange& t = static_cast<TracedExchange&>(ex);
+  open_span(t.span, records, t.traceparent, std::forward<Trusted>(trusted));
 }
 
 }  // namespace ragon::serve
