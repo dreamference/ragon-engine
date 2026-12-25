@@ -1,20 +1,27 @@
-"""Run the packed advisor's box scripts with stand-ins for python and ctest."""
+"""Run the packed advisor's box scripts with stand-ins for python and ctest.
+
+    python3 test_advisor_packed_scripts.py STANDIN      (ctest: advisor_packed_scripts)
+
+STANDIN is the built tests/program_standin.cpp, which says what a stand-in's lines mean. On Windows the scripts run in
+Windows PowerShell, which every Windows has, and elsewhere in pwsh. Without one the test ends with 77: skipped.
+"""
 
 import hashlib
 import os
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
+WINDOWS = os.name == "nt"
+POWERSHELL = shutil.which("powershell" if WINDOWS else "pwsh")
+STANDIN = Path(sys.argv.pop(1)).resolve()
 
 
-@unittest.skipUnless(
-    os.name == "posix" and shutil.which("pwsh"), "runs the scripts with pwsh"
-)
 class PackedScriptsTest(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -22,8 +29,8 @@ class PackedScriptsTest(unittest.TestCase):
         self.root = Path(folder.name)
         self.calls = self.root / "calls"
 
-    def pwsh(self, script, *args, **programs):
-        """A program is the body of its stand-in, bytes that cannot start, or None when it is not installed."""
+    def powershell(self, script, *args, **programs):
+        """A program is what its stand-in does, bytes that cannot start, or None when it is not installed."""
         bin_ = self.root / "bin"
         shutil.rmtree(bin_, ignore_errors=True)
         bin_.mkdir()
@@ -31,13 +38,15 @@ class PackedScriptsTest(unittest.TestCase):
             if body is None:
                 continue
             if isinstance(body, str):
-                call = f'echo "{name} $*" >> "{self.calls}"'
-                body = f"#!/bin/sh\n{call}\n{body}\n".encode()
-            (bin_ / name).write_bytes(body)
-            (bin_ / name).chmod(0o700)
+                (self.root / f"{name}.does").write_bytes(body.encode())
+                body = STANDIN.read_bytes()
+            program = bin_ / (name + ".exe" * WINDOWS)
+            program.write_bytes(body)
+            program.chmod(0o700)
+        run = [POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]
         return subprocess.run(
-            [shutil.which("pwsh"), "-NoProfile", "-File", SCRIPTS / script, *args],
-            env={**os.environ, "PATH": str(bin_)},
+            [*run, SCRIPTS / script, *args],
+            env={**os.environ, "PATH": str(bin_), "STANDIN": str(self.root)},
             check=False,
             capture_output=True,
             text=True,
@@ -52,7 +61,7 @@ class PackedScriptsTest(unittest.TestCase):
         pin = hashlib.sha256(b"{}").hexdigest()
         settings = ["-Stage", "1", "-Build", self.root, "-Pin", pin, "-Work", work]
         settings += ["-Half", pack, "-Reference", "r", "-ReferencePin", "p"]
-        return self.pwsh("advisor_packed_half.ps1", *settings, *args, python=body)
+        return self.powershell("advisor_packed_half.ps1", *settings, *args, python=body)
 
     def pair(self, body, stage, port, *args, **files):
         """`body` is the pair program's; the inventory passes unless files name another exit code for it."""
@@ -70,8 +79,8 @@ class PackedScriptsTest(unittest.TestCase):
         settings += ["-Pin", pin]
         for name in ("Key", "Peers") if stage else ("Key", "Peers", "Jobs"):
             settings += [f"-{name}", self.root / name.lower()]
-        body = f'case "$*" in *inventory*) echo reading; exit {inventory};; esac\n{body}'
-        return self.pwsh("advisor_packed_pair.ps1", *settings, *args, python=body)
+        body = f"when inventory out reading\nwhen inventory exit {inventory}\n{body}"
+        return self.powershell("advisor_packed_pair.ps1", *settings, *args, python=body)
 
     def test_the_pair_runs_only_after_its_preflight(self):
         with socket.create_server(("127.0.0.1", 0)) as back:
@@ -93,7 +102,7 @@ class PackedScriptsTest(unittest.TestCase):
         self.assertEqual(gone.returncode, 1)
         self.assertIn("stage 1 is not loaded", gone.stdout)
         self.assertNotIn("--packed-check drive", self.calls.read_text())
-        served = self.pair("echo note >&2; exit 75", 1, port)
+        served = self.pair("err note\nexit 75", 1, port)
         self.assertEqual(served.returncode, 75, served.stdout + served.stderr)
         self.assertIn("note", served.stdout)
         self.assertIn(f"--listen 127.0.0.1:{port}", self.calls.read_text())
@@ -101,31 +110,31 @@ class PackedScriptsTest(unittest.TestCase):
     def test_a_path_reaches_the_program_as_it_was_given(self):
         with socket.create_server(("127.0.0.1", 0)) as free:
             port = free.getsockname()[1]
-        each = f'printf "<%s>\\n" "$@" >> "{self.calls}"'
-        for pack in ("pack", 'a "b c" pack'):
+        # No path on Windows has a quote in it.
+        for pack in ("pack", "a b c pack" if WINDOWS else 'a "b c" pack'):
             for end in ("", "\\", "\\\\"):
-                self.pair(each, 1, port, pack=pack, end=end)
+                self.pair("args", 1, port, pack=pack, end=end)
                 given = f"<--ckpt>\n<{self.root / pack}{end}>\n<--link-key>\n"
                 self.assertIn(given, self.calls.read_text())
 
     def test_the_front_passes_only_with_every_answer(self):
         with socket.create_server(("127.0.0.1", 0)) as back:
             port = back.getsockname()[1]
-            drain = "; while read -r _; do :; done"
-            up = 'echo \'{"state":"up"}\'; '
-            answer = """while read -r job; do [ -z "$job" ] || echo '{"id":1,"ids":[5],"text":"\u00e9"}'; done"""
+            up = 'out {"state":"up"}\n'
+            answer = 'answer {"id":1,"ids":[5],"text":"\u00e9"}'
+            lost = 'out {"id":1,"ids":[5]}\nout {"id":2,"error":"link","why":""}\nread'
             for body, code in (
                 (answer, 0),
                 (answer.replace("[5]", "[0]"), 0),
-                ("""echo '{"id":1,"ids":[5]}'; echo '{"id":2,"error":"link","why":""}'""", 1),
-                (drain[2:] + "; exit 75", 75),
+                (lost, 1),
+                ("read\nexit 75", 75),
             ):
-                run = self.pair(up + body + drain, 0, port)
+                run = self.pair(up + body, 0, port)
                 self.assertEqual(run.returncode, code, run.stdout + run.stderr)
 
     def test_half_keeps_the_exit_code_and_every_line(self):
         for code in (0, 1, 75):
-            run = self.half(f"echo to-stdout; echo to-stderr >&2; exit {code}")
+            run = self.half(f"out to-stdout\nerr to-stderr\nexit {code}")
             log = (self.root / "work/half.log").read_text()
             self.assertEqual(run.returncode, code, run.stdout + run.stderr)
             for line in ("to-stdout", "to-stderr", f"exit={code}"):
@@ -138,7 +147,7 @@ class PackedScriptsTest(unittest.TestCase):
     def test_a_lost_log_is_no_pass(self):
         (self.root / "work").mkdir()
         (self.root / "work/half.log").symlink_to("/dev/full")
-        run = self.half("echo checked; exit 0")
+        run = self.half("out checked")
         self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
 
     def test_a_foreign_file_is_not_written_over(self):
@@ -159,7 +168,8 @@ class PackedScriptsTest(unittest.TestCase):
         def fixtures(python, ctest="exit 0"):
             args = ("-Build", self.root)
             script = "advisor_packed_fixtures.ps1"
-            return self.pwsh(script, *args, python=python, ctest=ctest).returncode
+            run = self.powershell(script, *args, python=python, ctest=ctest)
+            return run.returncode
 
         self.assertEqual(fixtures("exit 0"), 0)
         self.assertEqual(self.calls.read_text().count("--no-tests=error"), 8)
@@ -176,7 +186,7 @@ class PackedScriptsTest(unittest.TestCase):
             (broken, "exit 0"),
         ):
             script, build = "advisor_packed_fixtures.ps1", ("-Build", self.root)
-            run = self.pwsh(script, *build, python=python, ctest=ctest)
+            run = self.powershell(script, *build, python=python, ctest=ctest)
             self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
             self.assertNotIn("every fixture passed", run.stdout)
         for python in (None, broken):
@@ -186,4 +196,7 @@ class PackedScriptsTest(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    if not POWERSHELL:
+        print("skipped: no PowerShell on this machine")
+        sys.exit(77)
     unittest.main()
