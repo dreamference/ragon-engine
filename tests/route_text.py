@@ -8,9 +8,7 @@ and its device; its text compiles anywhere. A block that is not there exactly on
 import sys
 from pathlib import Path
 
-PARTS = [("serve/image_input.hpp", "struct ImageError :"), ("serve/main.cpp", "struct JobSink {"),
-         ("serve/main.cpp", "void keepalive_tick("), ("serve/main.cpp", "void arm_keepalive("),
-         ("serve/main.cpp", "void stop_keepalive(")]
+PARTS = [("serve/image_input.hpp", "struct ImageError :"), ("serve/main.cpp", "struct JobSink {")]
 ROUTE = [("serve/main.cpp", "  void generate_responses() {")]
 
 

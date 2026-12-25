@@ -77,7 +77,7 @@
 // the rows path's kernels with programmatic dependent launch (M3); --attn-bulk loads the rows path's attention
 // tiles with bulk copies (M3); --attn-prefetch N sets how many KV tiles ahead its attention prefetches into L2
 // (default 2, 0 off; M3). --keepalive-seconds N (default 15, 0 off; RAGON_KEEPALIVE_SECONDS overrides it) is
-// how often a streamed request that has produced no token yet is sent a keep-alive (API §3, §4).
+// the longest a streamed answer goes without a write: a keep-alive mark then (serve/marks.hpp; API §3, §4).
 // --telemetry ENDPOINT (off without it) sends one record per generation request, its span, to the local telemetry
 // writer that listens on ENDPOINT (serve/request_span.hpp; API §6).
 // --prefill-bf16 keeps the prefill's DeltaNet intermediates in BF16 as production does (B34; not exact, off
@@ -1965,36 +1965,6 @@ class Scheduler {
   std::thread thread_;
 };
 
-// Keep-alives (API §3, §4). While a streamed request has produced nothing (waiting in the worker's queue,
-// or in prefill) the request's event base writes one every `interval_ms`, so a client with an idle
-// timeout (Codex ends a stream after 300 s without an event) keeps the stream through a long prefill or
-// a queue ahead. Armed on the handler's thread right before the job is submitted. Stopped by
-// stop_keepalive, which the engine thread posts before its first write (the first token, done, or
-// error): posts from one thread run in order, so a tick never follows that write, and since every write
-// runs on the event base a tick never interleaves with one. A tick after EOM, or after a disconnect,
-// finds `downstream` null (Handler::finish) and does nothing. The timer itself is not cancelled
-// (runAfterDelay has no handle): a cleared flag makes the next tick a no-op that does not re-arm, which
-// releases its closure within one interval.
-void keepalive_tick(std::shared_ptr<Exchange> ex, int interval_ms, std::function<void(proxygen::ResponseHandler*)> write) {
-  ex->evb->tryRunAfterDelay(
-      [ex, interval_ms, write] {
-        if (!ex->keepalive || !ex->downstream) return;
-        write(ex->downstream);
-        keepalive_tick(ex, interval_ms, write);
-      },
-      static_cast<uint32_t>(interval_ms));
-}
-
-void arm_keepalive(const std::shared_ptr<Exchange>& ex, int interval_ms, std::function<void(proxygen::ResponseHandler*)> write) {
-  if (interval_ms <= 0) return;
-  ex->keepalive = true;
-  keepalive_tick(ex, interval_ms, std::move(write));
-}
-
-void stop_keepalive(const std::shared_ptr<Exchange>& ex) {
-  ex->evb->runInEventBaseThread([ex] { ex->keepalive = false; });
-}
-
 class Handler : public proxygen::RequestHandler {
  public:
   Handler(ServerContext& ctx, Scheduler& scheduler) : ctx_(ctx), scheduler_(scheduler) {}
@@ -2071,7 +2041,8 @@ class Handler : public proxygen::RequestHandler {
     } else if (method_ == "GET" && path_ == "/v1/models") {
       json model = {{"id", ctx_.model_name}, {"object", "model"}, {"created", std::time(nullptr)},
                     {"owned_by", "ragon-engine"}, {"root", ctx_.model_name},
-                    {"max_model_len", ctx_.engine->max_context()}};
+                    {"max_model_len", ctx_.engine->max_context()},
+                    {"marks_every_s", ctx_.keepalive_ms > 0 ? json(ctx_.keepalive_ms / 1000) : json()}};  // marks.hpp
       // TRUE_FORK: requests that share an idle session's prefix start as a fork of it (no re-read of the prefix).
       if (fork_admission_on()) model["features"] = json::array({"session-fork"});
       json data = json::array({model});
@@ -2317,7 +2288,6 @@ class Handler : public proxygen::RequestHandler {
       std::string content, reasoning;
       std::vector<ToolCall> calls;
       bool first = true;
-      bool keepalive = false;  // keep-alives are armed and nothing has been written yet
       // Logprobs in the route's shape (API §3): chat, the `content` entries; completions, the object with
       // `tokens`, `token_logprobs`, `top_logprobs` and `text_offset`. Streamed, what the next chunk takes.
       json logprobs;
@@ -2328,7 +2298,6 @@ class Handler : public proxygen::RequestHandler {
     // What a request's choices (`n`, BATCHING P4d) share: one response (engine thread only).
     struct Fan {
       int left = 1;            // choices not done yet
-      bool keepalive = false;  // keep-alives are armed and nothing has been written yet
       bool closed = false;     // an error answered for every choice
       json choices = json::array();
       int completion = 0, reasoning = 0, cached = 0;
@@ -2357,12 +2326,6 @@ class Handler : public proxygen::RequestHandler {
         if (fan->closed) return;  // an error answered for every choice
         std::string data = "data: " + dump_json(chunk) + "\n\n";
         post(ex, [data](proxygen::ResponseHandler* d) { ResponseBuilder(d).body(data).send(); });
-      };
-      // Before the first write of any kind (the first token, done, or error): no keep-alive after it.
-      auto stop_ticks = [=]() {
-        if (!fan->keepalive) return;
-        fan->keepalive = false;
-        stop_keepalive(ex);
       };
       auto chunk_of = [=](json delta, json finish, json logprobs = json()) {
         json c = {{"id", id}, {"object", chat ? "chat.completion.chunk" : "text_completion"}, {"created", created},
@@ -2426,7 +2389,6 @@ class Handler : public proxygen::RequestHandler {
       };
 
       sink.text = [=](const std::string& piece) {
-        stop_ticks();
         deliver(chat ? st->parser.push(piece) : OutputParser::Delta{{}, piece, {}});
       };
       if (req.logprobs) {
@@ -2463,13 +2425,12 @@ class Handler : public proxygen::RequestHandler {
         };
       }
       sink.error = [=](const std::string& msg, const std::string& code) {
-        stop_ticks();
         if (fan->closed) return;
         if (RequestSpan* span = span_of(*ex)) span->failed(code);
         const json error = error_body(msg, error_type(code), code);
         if (req.stream) {  // the headers are out: end the stream properly after the error
           const std::string tail = stream_error_tail(error, chunk_of(json::object(), kStreamErrorFinish));
-          post(ex, [tail](proxygen::ResponseHandler* d) { ResponseBuilder(d).body(tail).sendWithEOM(); });
+          end_stream(ex, tail);
         } else {
           const int status = code == kContextLengthExceeded ? 400 : 500;
           post(ex, [error, status](proxygen::ResponseHandler* d) { send_json(d, status, error); });
@@ -2479,7 +2440,6 @@ class Handler : public proxygen::RequestHandler {
       };
       sink.done = [=](const std::string& finish_in, int prompt_tokens, int completion_tokens, int cached,
                           int reasoning_tokens, const std::string& matched_stop) {
-        stop_ticks();
         if (fan->closed) return;
         if (chat) deliver(st->parser.finish());
         const bool called = !st->calls.empty() || st->called;
@@ -2555,8 +2515,7 @@ class Handler : public proxygen::RequestHandler {
       job.forks.push_back(std::move(fork));
     }
     if (req.stream && ctx_.keepalive_ms > 0) {  // an SSE comment, which every conforming parser ignores (API §3)
-      fan->keepalive = true;
-      arm_keepalive(ex, ctx_.keepalive_ms, [](proxygen::ResponseHandler* d) {
+      arm_marks(ex, std::chrono::milliseconds(ctx_.keepalive_ms), [](proxygen::ResponseHandler* d) {
         ResponseBuilder(d).body(std::string(": keep-alive\n\n")).send();
       });
     }
@@ -2648,7 +2607,6 @@ class Handler : public proxygen::RequestHandler {
       OutputParser parser;
       ResponseItems items;  // the output items and their events
       std::string id = new_id("resp_");
-      bool keepalive = false;  // keep-alives are armed and nothing has been written yet
       State(bool r, const json& t, std::vector<std::string> c, ResponseItems::Emit e)
           : parser(r, t), items(std::move(c), std::move(e)) {}
     };
@@ -2656,12 +2614,6 @@ class Handler : public proxygen::RequestHandler {
     auto response_obj = [=](const std::string& status) {
       return json{{"id", st->id}, {"object", "response"}, {"created_at", created}, {"status", status},
                   {"model", model}, {"output", st->items.output()}, {"tools", json::array()}};
-    };
-    // Before the first write of any kind (the first token, done, or error): no keep-alive after it.
-    auto stop_ticks = [=]() {
-      if (!st->keepalive) return;
-      st->keepalive = false;
-      stop_keepalive(ex);
     };
     auto deliver = [=](const OutputParser::Delta& d) { st->items.deliver(d); };
 
@@ -2674,7 +2626,6 @@ class Handler : public proxygen::RequestHandler {
     event("response.created", {{"response", response_obj("in_progress")}});
 
     auto fail = [=](const std::string& msg, const std::string& code) {
-      stop_ticks();
       fail_response(ex, req.stream ? response_obj("failed") : json(), msg, code);
     };
     if (exceeds_context(job.prompt.size(), ctx_.engine->max_context())) {
@@ -2683,13 +2634,11 @@ class Handler : public proxygen::RequestHandler {
     }
 
     job.sink.text = [=](const std::string& piece) {
-      stop_ticks();
       deliver(st->parser.push(piece));
     };
     job.sink.error = fail;
     job.sink.done = [=](const std::string& finish, int prompt_tokens, int completion_tokens, int cached,
                         int reasoning_tokens, const std::string&) {
-      stop_ticks();
       if (RequestSpan* span = span_of(*ex)) span->output_tokens(completion_tokens);
       deliver(st->parser.finish());
       st->items.close();
@@ -2716,11 +2665,11 @@ class Handler : public proxygen::RequestHandler {
       }
     };
     if (req.stream && ctx_.keepalive_ms > 0) {
-      // response.in_progress with the response object as response.created sent it (the output is still
-      // empty, and it is taken here, before the engine thread can touch it); Codex ignores the kind.
-      st->keepalive = true;
+      // response.in_progress with the response object as response.created sent it (taken here, before the engine
+      // thread can touch it), the same mark after the first token: an event, since Codex's idle timer does not see a
+      // comment, and Codex ignores the kind.
       const json in_progress = {{"response", response_obj("in_progress")}};
-      arm_keepalive(ex, ctx_.keepalive_ms, [ex, in_progress](proxygen::ResponseHandler*) {
+      arm_marks(ex, std::chrono::milliseconds(ctx_.keepalive_ms), [ex, in_progress](proxygen::ResponseHandler*) {
         emit_event(*ex, "response.in_progress", in_progress);
       });
     }
