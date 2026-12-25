@@ -81,7 +81,7 @@ class PackedScriptsTest(unittest.TestCase):
             # Every reason at once, and the inventory is the only program that ran.
             self.assertEqual(taken.stdout.count("refused: "), 2, taken.stdout)
             self.assertIn(f"cannot listen on 127.0.0.1:{port}", taken.stdout)
-            self.assertIn("this box (1): reading", taken.stdout)
+            self.assertIn("this box: reading", taken.stdout)
             self.assertNotIn("--packed-check serve", self.calls.read_text())
             checked = self.pair("exit 0", 0, port, "-Check")
             self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
@@ -151,7 +151,7 @@ class PackedScriptsTest(unittest.TestCase):
             return self.pwsh(script, *args, python=python, ctest=ctest).returncode
 
         self.assertEqual(fixtures("exit 0"), 0)
-        self.assertEqual(self.calls.read_text().count("--no-tests=error"), 6)
+        self.assertEqual(self.calls.read_text().count("--no-tests=error"), 8)
         self.assertEqual(self.calls.read_text().count("--long"), 2)
         self.assertEqual(fixtures("exit 77"), 1, "a skipped long fixture passed")
         self.assertEqual(fixtures("exit 0", "exit 8"), 1)

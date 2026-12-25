@@ -16,7 +16,7 @@ function Invoke-Fixture([string]$Program, [string[]]$Arguments) {
   $global:LASTEXITCODE
 }
 foreach ($Test in @('advisor_packed_ops', 'advisor_packed_gpu', 'advisor_packed_load', 'ragon-packed-half-tests',
-    'ragon-packed-half-gpu-tests', 'advisor_pair_switch')) {
+    'ragon-packed-half-gpu-tests', 'ragon-packed-chain-tests', 'ragon-packed-chain-gpu-tests', 'advisor_pair_switch')) {
   $Code = Invoke-Fixture $CTest @('--test-dir', $Build, '--no-tests=error', '--output-on-failure', '-R', "^$Test$")
   if ($Code -isnot [int] -or $Code -ne 0) {
     "missing or failing fixture ${Test}: $Code"

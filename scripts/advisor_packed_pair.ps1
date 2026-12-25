@@ -26,10 +26,10 @@ $Files = @{ 'the program' = Join-Path $Build 'ragon-advisor-packed.exe'; 'the li
 if ($Stage -eq 0) { $Files['the jobs'] = $Jobs }
 if ($Tokenizer) { $Files['the tokenizer'] = $Tokenizer }
 foreach ($Name in $Files.Keys) {
-  if (-not $Files[$Name] -or -not (Test-Path -LiteralPath $Files[$Name] -PathType Leaf)) { $Why += "$Name is missing: $($Files[$Name])" }
+  if (-not $Files[$Name] -or -not (Test-Path -LiteralPath $Files[$Name] -PathType Leaf)) { $Why += "missing: $Name $($Files[$Name])" }
 }
 $Manifest = Join-Path $Half 'manifest.json'
-if (-not (Test-Path -LiteralPath $Manifest)) { $Why += "the half is missing: $Half" }
+if (-not (Test-Path -LiteralPath $Manifest)) { $Why += "missing: the half $Half" }
 elseif ((Get-FileHash -LiteralPath $Manifest -Algorithm SHA256).Hash.ToLowerInvariant() -ne $Pin) { $Why += "$Half is not the pack $Pin" }
 # Stage 1 must be able to listen there. Stage 0 needs a loaded stage 1, which listens only after its load.
 $Socket = $null
@@ -39,7 +39,12 @@ try {
   $Ip = [Net.Dns]::GetHostAddresses($Address.Substring(0, $At))[0]
   $Socket = [Net.Sockets.Socket]::new($Ip.AddressFamily, 'Stream', 'Tcp')
   if ($Stage -eq 1) { $Socket.Bind([Net.IPEndPoint]::new($Ip, $Port)) }
-  elseif (-not $Socket.ConnectAsync($Ip, $Port).Wait(5000)) { throw 'no answer in 5 seconds' }
+  else {
+    # Windows PowerShell 5.1 finds no ConnectAsync here.
+    $Wait = $Socket.BeginConnect($Ip, $Port, $null, $null)
+    if (-not $Wait.AsyncWaitHandle.WaitOne(5000)) { throw 'no answer in 5 seconds' }
+    $Socket.EndConnect($Wait)
+  }
 } catch {
   $What = if ($Stage -eq 1) { 'stage 1 cannot listen on' } else { 'stage 1 is not loaded, or a firewall is between, at' }
   $Why += "$What ${Address}: $($_.Exception.GetBaseException().Message)"
@@ -54,7 +59,7 @@ if (Test-Path -LiteralPath $Files['the program']) {
     $Code = $global:LASTEXITCODE
   } catch { $Said = "$_" }
   $ErrorActionPreference = 'Stop'
-  if ($Code -isnot [int] -or $Code -ne 0) { $Why += "this box ($Code): $Said" }
+  if ($Code -isnot [int] -or $Code -ne 0) { $Why += "this box: $Said" }
 }
 $Why | ForEach-Object { "refused: $_" }
 if ($Why) { exit 1 }
