@@ -76,7 +76,8 @@ else { $Arguments += '--packed-check', 'drive', '--peer', $Address }
 if ($Tokenizer) { $Arguments += '--tokenizer', $Tokenizer }
 # The files hold the program's own bytes: a pipe of Windows PowerShell would change every letter outside ASCII.
 $Start = @{ FilePath = (Get-Command python -CommandType Application | Select-Object -First 1).Source
-  ArgumentList = $Arguments | ForEach-Object { '"' + $_ + '"' }
+  # Start-Process quotes nothing itself. In quotes, a backslash counts twice before a quote and at the end.
+  ArgumentList = $Arguments | ForEach-Object { '"' + ($_ -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"' }
   RedirectStandardOutput = "$Run.jsonl"; RedirectStandardError = "$Run.log"; NoNewWindow = $true; Wait = $true; PassThru = $true }
 if ($Stage -eq 0) { $Start['RedirectStandardInput'] = $Jobs }
 "stage ${Stage}: $Run.jsonl"

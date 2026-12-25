@@ -56,17 +56,17 @@ class PackedScriptsTest(unittest.TestCase):
 
     def pair(self, body, stage, port, *args, **files):
         """`body` is the pair program's; the inventory passes unless files name another exit code for it."""
-        pack, work = self.root / "pack", self.root / "a work"
+        pack, work = self.root / files.pop("pack", "pack"), self.root / "a work"
         pack.mkdir(exist_ok=True)
         (pack / "manifest.json").write_text("{}")
-        inventory = files.pop("inventory", 0)
+        inventory, end = files.pop("inventory", 0), files.pop("end", "")
         pin = files.pop("pin", hashlib.sha256(b"{}").hexdigest())
         jobs = '{"id":1}\n{"id":2}\n'
         for name, text in {"key": "", "peers": "", "jobs": jobs, **files}.items():
             (self.root / name).write_text(text)
         (self.root / "ragon-advisor-packed.exe").touch()
         settings = ["-Stage", str(stage), "-Address", f"127.0.0.1:{port}"]
-        settings += ["-Build", self.root, "-Work", work, "-Half", pack]
+        settings += ["-Build", self.root, "-Work", work, "-Half", f"{pack}{end}"]
         settings += ["-Pin", pin]
         for name in ("Key", "Peers") if stage else ("Key", "Peers", "Jobs"):
             settings += [f"-{name}", self.root / name.lower()]
@@ -97,6 +97,16 @@ class PackedScriptsTest(unittest.TestCase):
         self.assertEqual(served.returncode, 75, served.stdout + served.stderr)
         self.assertIn("note", served.stdout)
         self.assertIn(f"--listen 127.0.0.1:{port}", self.calls.read_text())
+
+    def test_a_path_reaches_the_program_as_it_was_given(self):
+        with socket.create_server(("127.0.0.1", 0)) as free:
+            port = free.getsockname()[1]
+        each = f'printf "<%s>\\n" "$@" >> "{self.calls}"'
+        for pack in ("pack", 'a "b c" pack'):
+            for end in ("", "\\", "\\\\"):
+                self.pair(each, 1, port, pack=pack, end=end)
+                given = f"<--ckpt>\n<{self.root / pack}{end}>\n<--link-key>\n"
+                self.assertIn(given, self.calls.read_text())
 
     def test_the_front_passes_only_with_every_answer(self):
         with socket.create_server(("127.0.0.1", 0)) as back:
