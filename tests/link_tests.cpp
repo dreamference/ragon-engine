@@ -1137,6 +1137,8 @@ void test_verdict() {
     cfg.steps = 30;
     cfg.seconds = 1;
     cfg.chunk_rows = 16;
+    cfg.idle = Ms(0);
+    cfg.reconnects = 0;  // tests/tools/link_probe.py times them
     CheckResult r = measure(l0, m.row_bytes, cfg);
     Judgement j = judge(r);
     std::printf("check at %.0f MB/s: %s (%s); goodput %.1f MB/s, 33 KB step p50 %.1f ms p99 %.1f ms; took %.0f ms\n",
