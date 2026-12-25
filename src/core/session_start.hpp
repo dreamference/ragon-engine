@@ -7,6 +7,9 @@
 // row of its last position (a "full" snapshot, taken right after a prompt was read): the request then reads nothing
 // and picks its first token from those logits. A reopened 32K conversation re-read the whole prompt before that rule
 // (35 s on an M5 Max) because the prefix was capped at P - 1 tokens and the only snapshot sat at P.
+//
+// Only a slot of the request's own share scope counts: how fast a prompt starts must not tell one client what another
+// has sent.
 #pragma once
 
 #include <cstddef>
@@ -20,6 +23,7 @@ struct StartSlot {
   const std::vector<uint32_t>* fed = nullptr;  // the slot's sequence (prompt and the tokens fed after it)
   const std::vector<int>* snap_pos = nullptr;  // its snapshots' positions (-1: none)
   const std::vector<char>* snap_full = nullptr;  // a snapshot also holds its position's logits row
+  uint64_t scope = 0;  // the share scope of the requests whose tokens these are
   bool busy = false;  // a running request owns the slot: it is never extended, but its snapshots may be forked
 };
 
@@ -30,9 +34,11 @@ struct Start {
 };
 
 // reopen false: a snapshot at P is never used (the rule before eng-mac-session-reopen).
-inline Start session_start(const std::vector<uint32_t>& ids, const std::vector<StartSlot>& slots, bool reopen) {
+inline Start session_start(const std::vector<uint32_t>& ids, uint64_t scope, const std::vector<StartSlot>& slots,
+                           bool reopen) {
   Start b;
   for (size_t s = 0; s < slots.size(); ++s) {
+    if (slots[s].scope != scope) continue;
     const std::vector<uint32_t>& f = *slots[s].fed;
     const size_t lim = f.size() < ids.size() ? f.size() : ids.size();
     size_t L = 0;
