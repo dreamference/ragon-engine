@@ -10,7 +10,7 @@ string(REPLACE "#import " "#include " source "${source}")
 file(CONFIGURE OUTPUT ${metal_serve} CONTENT "${source}" @ONLY)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS src/serve/metal_serve.mm)
 add_executable(ragon-metal-serve-standin ${metal_serve} src/serve/api.cpp src/serve/session_store.cpp
-               src/serve/host_memory.cpp src/core/sampling.cpp)
+               src/serve/host_memory.cpp src/serve/request_span.cpp src/core/sampling.cpp)
 target_compile_definitions(ragon-metal-serve-standin PRIVATE RAGON_API_HOST_ONLY)
 target_include_directories(ragon-metal-serve-standin BEFORE PRIVATE tests/metal_standin src)
 target_link_libraries(ragon-metal-serve-standin PRIVATE ragon_tokenizer Threads::Threads)

@@ -125,12 +125,12 @@ With `--telemetry ENDPOINT` each `POST` to `/v1/responses`, `/v1/chat/completion
 |---|---|---|
 | The last byte of the answer was sent | `ok` | |
 | The client left first, or the server was stopped | `cancelled` | |
-| Answered `400`, `404` or `413`, or a prompt longer than the context | `refused` | `invalid_request` |
+| Answered `400`, `404` or `413` (the Mac server also `401` and `415`), or a prompt longer than the context | `refused` | `invalid_request` |
 | Answered `503` for low host memory | `refused` | `resource_exhausted` |
 | Stopped because the KV page pool was full | `error` | `resource_exhausted` |
 | Any other error | `error` | `internal` |
 
-A request's `traceparent` header (version 00) is continued only when the request carries the server's `--api-key`; otherwise the span starts a new trace. A trace marked as not sampled gets no record. A request never waits for the writer or for another request's record, and no failure here changes an answer: a record that finds the queue full or in use, or no writer, is dropped. The writer is told in `{"dropped":{"queue_full":N,"unavailable":N}}`, before the next record that goes out or when the server stops. On an orderly stop (`SIGTERM`, `SIGINT`) every open request is ended first and closes its span, also one whose handler is still at work on it; the queued records then get up to a second to go out. The drop count told at a stop is best effort: a writer that comes back during that last second may not be told it.
+A request's `traceparent` header (version 00) is continued only when the request carries the server's `--api-key`; otherwise the span starts a new trace. A trace marked as not sampled gets no record. A request never waits for the writer or for another request's record, and no failure here changes an answer: a record that finds the queue full or in use, or no writer, is dropped. The writer is told in `{"dropped":{"queue_full":N,"unavailable":N}}`, before the next record that goes out or when the server stops. On an orderly stop (`SIGTERM`, `SIGINT`) every open request is ended first and closes its span, also one whose handler is still at work on it; the queued records then get up to a second to go out. The drop count told at a stop is best effort: a writer that comes back during that last second may not be told it. The Mac server with `--reopen DIR` saves the kept conversations first and ends the open requests after that.
 
 ## 7. What a client should not expect yet
 
