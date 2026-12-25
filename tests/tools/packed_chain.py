@@ -101,7 +101,10 @@ class Front:
         return said
 
     def ask(self, job):
-        self.process.stdin.write(lines([job]))
+        return self.tell(json.dumps(job).encode())
+
+    def tell(self, line):
+        self.process.stdin.buffer.write(line + b"\n")
         self.process.stdin.flush()
         while "state" in (said := self.line()):
             pass
@@ -128,6 +131,9 @@ def over_the_link(chain):
         assert bad["error"] == "bad_job" and "vocabulary" in bad["why"], bad
         chat = driver.ask({"id": 7, "messages": [], "max_new": 1})
         assert chat["id"] == 7 and "without a tokenizer" in chat["why"], chat
+        for line in (b"", b"{", b"[1]", b'"\xff"', b'{"tokens":[1],"max_new":1}', b'{"id":null,"tokens":[1],"max_new":1}'):  # fmt: skip
+            refused = driver.tell(line)
+            assert (refused["id"], refused["error"]) == (None, "bad_job"), (line, refused)
         long = driver.ask(JOBS[3] | {"id": "long", "max_new": 30})
         assert "context" in long.get("why", ""), long
         assert all(same(got[j["id"]], want[j["id"]]) for j in jobs), (got, want)

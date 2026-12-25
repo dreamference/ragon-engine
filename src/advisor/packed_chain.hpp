@@ -119,13 +119,13 @@ struct ChainJob {
 };
 
 // Answers each line of `in` by one line until `in` ends: {"id","ids","digests","end",...}, with "text" for a chat, or
-// {"id","error","why"} when the answer failed. A lost peer fails its answer only; the next job waits up to `up_wait` for
+// {"id","error","why"} when the answer failed, with a null id for a line that names none. A lost peer fails its answer only; the next job waits up to `up_wait` for
 // the link. `link` is null when the stage holds the whole model.
 inline void answer_jobs(StageModel& stage, link::Link* link, const std::vector<uint32_t>& stop, const ChatText* text,
                         std::istream& in, ChainLines& lines, link::Ms up_wait) {
   Driver driver(stage, link);
   for (std::string line; std::getline(in, line);) {
-    Json said;
+    Json said{{"id", nullptr}};
     try {
       const auto request = nlohmann::ordered_json::parse(line);
       const auto& id = request.at("id");
@@ -145,8 +145,7 @@ inline void answer_jobs(StageModel& stage, link::Link* link, const std::vector<u
         said["prefill_ms"] = a.prefill_ms, said["decode_ms"] = a.decode_ms;
       }
     } catch (const std::exception& e) {
-      const auto id = said.value("id", Json());
-      said = Json{{"id", id}, {"error", "bad_job"}, {"why", e.what()}};
+      said = Json{{"id", said["id"]}, {"error", "bad_job"}, {"why", e.what()}};
     }
     lines.say(said);
   }
