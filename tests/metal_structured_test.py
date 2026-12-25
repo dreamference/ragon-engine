@@ -3,7 +3,10 @@
 with RAGON_STRUCTURED=1, /v1/chat/completions and /v1/responses return conforming JSON and unsupported schemas are
 refused with 400 unsupported_json_schema.
 
-    python3 tests/metal_structured_test.py SERVER [--model DIR [--draft DIR]]      (ctest: metal_structured)
+    python3 tests/metal_structured_test.py SERVER [--grammar] [--model DIR [--draft DIR]]      (ctest: metal_structured)
+
+Without --grammar the stand-in may lack the grammar library, and then the test is skipped (77). CMake gives --grammar
+where RAGON_GRAMMAR is on: a stand-in the library was not linked into fails there.
 """
 from __future__ import annotations
 
@@ -89,7 +92,7 @@ def start_server(server_bin: str, model_dir: Path, draft_dir: Path | None, real_
     return proc, out, log, port
 
 
-def run_case(server_bin: str, model_dir: Path, draft_dir: Path | None, real_model: bool) -> int:
+def run_case(server_bin: str, model_dir: Path, draft_dir: Path | None, real_model: bool, grammar: bool) -> int:
     chat_body = {
         "messages": [{"role": "user", "content": PROSE}],
         "max_tokens": 1000,
@@ -140,7 +143,7 @@ def run_case(server_bin: str, model_dir: Path, draft_dir: Path | None, real_mode
         proc, out, log, port = start_server(server_bin, model_dir, draft_dir, real_model, "1", tmp)
         try:
             txt = log.read_text()
-            if not real_model and "this build has no grammar library (RAGON_GRAMMAR)" in txt:
+            if not grammar and "this build has no grammar library (RAGON_GRAMMAR)" in txt:
                 print("metal structured: skipped (RAGON_GRAMMAR=OFF)")
                 return 77
             assert "structured output on: " in txt, txt
@@ -164,18 +167,19 @@ def run_case(server_bin: str, model_dir: Path, draft_dir: Path | None, real_mode
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("server")
+    ap.add_argument("--grammar", action="store_true", help="the build has the grammar library")
     ap.add_argument("--model", type=Path)
     ap.add_argument("--draft", type=Path)
     args = ap.parse_args()
 
     if args.model is not None:
-        rc = run_case(args.server, args.model, args.draft, real_model=True)
+        rc = run_case(args.server, args.model, args.draft, real_model=True, grammar=True)
     else:
         from tiny_checkpoint import write_checkpoint
         with tempfile.TemporaryDirectory() as d:
             ckpt = Path(d)
             write_checkpoint(ckpt, context=16384)
-            rc = run_case(args.server, ckpt, None, real_model=False)
+            rc = run_case(args.server, ckpt, None, real_model=False, grammar=args.grammar)
     if rc == 0:
         print("metal structured: ok")
     return rc
