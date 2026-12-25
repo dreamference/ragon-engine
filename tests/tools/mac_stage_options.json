@@ -1,0 +1,47 @@
+{
+  "about": "What ragon-mac-stage takes as a stage of three that are joined (--listen or --peer is there). The node and the engine agreed on it; both test their side against it. An option word comes once and has a value.",
+  "program": "ragon-mac-stage",
+  "switch": "RAGON_ADVISOR_MAC_CHAIN",
+  "stage_cuts": "16,32",
+  "every_stage": {
+    "needs": ["--ckpt", "--stage", "--link-key", "--link-peers"],
+    "takes": ["--layers", "--stage-cuts", "--up-wait"]
+  },
+  "stages": [
+    {"layers": "0-15", "needs": ["--peer"]},
+    {"layers": "16-31", "needs": ["--listen", "--peer", "--next-link-peers"]},
+    {"layers": "32-47", "needs": ["--listen"]}
+  ],
+  "stage_0_asks_one_of": {
+    "--tokens": {"needs": ["--max-new"], "takes": ["--out"]},
+    "--prompts": {"needs": ["--tokenizer"], "takes": ["--efforts", "--max-new", "--out"]}
+  },
+  "values": {
+    "--layers": "exactly the layers of this stage",
+    "--stage-cuts": "exactly stage_cuts",
+    "--listen": "[ADDR:]PORT",
+    "--peer": "HOST:PORT",
+    "--up-wait": "seconds, a whole number above 0 (default 900)",
+    "--max-new": "a whole number above 0 (default with --prompts: 2048 at low, 4096 at high)",
+    "--efforts": "low, high or low,high (the default)",
+    "--tokens": "IDS[;IDS...]",
+    "--prompts": "a file with one {\"id\", \"messages\"} a line",
+    "--out": "a file the answers are appended to; runs of one program, model and stop set may share it"
+  },
+  "exit_codes": {
+    "0": "every question is answered",
+    "1": "a file, key, checkpoint or link cannot be used",
+    "3": "an answer failed, or the next stage did not come up in time",
+    "5": "--out holds answers of another run or is in use, or a prompt does not give the token ids that its file names",
+    "64": "the options are refused; nothing was opened, whatever the switch says",
+    "75": "the switch is off (then nothing was opened) or memory is short"
+  },
+  "output": {
+    "answer": ["prompt_id", "effort", "prompt_sha256", "n_prompt", "max_new", "ids", "end", "gaps", "digests"],
+    "with --out": "one JSON line for each answer in the file, nothing on standard output",
+    "without --out": "one JSON line for each answer on standard output",
+    "stream_switch": "RAGON_ADVISOR_STREAM_IDS",
+    "streamed": "without --out and with stream_switch=1: each accepted token id at once on a line of its own, then the answer's JSON line, whose ids begin with those; the stop token is in both",
+    "failed": "one JSON line with \"error\" on standard error, none on standard output"
+  }
+}
