@@ -70,7 +70,7 @@ class PairLaunchTest(unittest.TestCase):
             run = self.launch(config, "--packed-check", "inventory", "--cuts", cuts)
             self.assertNotEqual(run.returncode, 0)
             self.assertEqual(run.stdout, "")
-        for mode in ("load", "half"):
+        for mode in ("load", "half", "serve", "drive"):
             run = self.launch(
                 "[features]\nadvisor_windows_pair = true",
                 "--packed-check",

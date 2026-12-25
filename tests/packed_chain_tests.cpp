@@ -226,10 +226,19 @@ ragon::link::LinkConfig linked(const StageModel& stage, char** a) {
   c.me = chain_identity(stage, "test", "fixture");
   return c;
 }
+
+// One token a message, its length; and an answer's text is its number of tokens.
+const ChatText kChat{[](const nlohmann::ordered_json& messages) {
+                       std::vector<int> tokens;
+                       for (const auto& m : messages) tokens.push_back(int(m.at("content").get<std::string>().size()));
+                       return tokens;
+                     },
+                     [](const std::vector<int>& answer) { return std::to_string(answer.size()) + " tokens"; }};
 }  // namespace
 
 int main(int argc, char** argv) try {
   const std::string mode = argc > 1 ? argv[1] : "";
+  ChainLines lines(std::cout);
   if (mode == "rows" && argc == 7) {
     Loaded half(argv[2], std::stoi(argv[3]), argv[4]);
     against_reference(*half.stage, half.half, Reference(argv[5], argv[6], argv[4]));
@@ -237,18 +246,20 @@ int main(int argc, char** argv) try {
   } else if (mode == "single" && argc == 6) {
     Loaded front(argv[2], 0, argv[3]), back(argv[4], 1, argv[5]);
     Whole whole(*front.stage, *back.stage);
-    answer_jobs(whole, nullptr, {}, std::cin, std::cout, {});
+    answer_jobs(whole, nullptr, {}, &kChat, std::cin, lines, {});
   } else if (mode == "drive" && argc == 7) {
     Loaded front(argv[2], 0, argv[3]);
     ragon::link::Link link(linked(*front.stage, argv + 4));
-    answer_jobs(*front.stage, &link, {}, std::cin, std::cout, ragon::link::Ms(30000));
+    const LinkWatch watch(link, lines);
+    answer_jobs(*front.stage, &link, {}, nullptr, std::cin, lines, ragon::link::Ms(30000));
   } else if (mode == "serve" && (argc == 7 || argc == 8)) {
     Loaded back(argv[2], 1, argv[3]);
     Dying dying(*back.stage, argc == 8 ? std::stoi(argv[7]) : 0);
     auto config = linked(dying, argv + 4);
     config.listen = true;
     ragon::link::Link link(config);
-    std::cout << "stage 1 listening on port " << link.port() << std::endl;
+    lines.say({{"state", "listening"}, {"port", link.port()}});
+    const LinkWatch watch(link, lines);
     StageServer(dying, link, 1).run();
   } else {
     throw std::invalid_argument("usage: see the first lines of tests/packed_chain_tests.cpp");

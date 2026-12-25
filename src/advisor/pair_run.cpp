@@ -175,6 +175,25 @@ StageCheckpoint stage_checkpoint(const std::string& dir, int stage, const fs::pa
   return {std::move(j), {}};
 }
 
+std::vector<uint32_t> stop_set(const std::string& dir) {
+  for (const char* f : {"/generation_config.json", "/config.json"}) {
+    std::ifstream in(dir + f);
+    if (!in) continue;
+    const nlohmann::json j = nlohmann::json::parse(in);
+    const nlohmann::json* e = j.contains("eos_token_id") ? &j["eos_token_id"] : nullptr;
+    if (!e && j.contains("text_config") && j["text_config"].contains("eos_token_id")) e = &j["text_config"]["eos_token_id"];
+    if (!e || e->is_null()) continue;
+    std::vector<uint32_t> out;
+    if (e->is_array()) {
+      for (const auto& v : *e) out.push_back(v.get<uint32_t>());
+    } else {
+      out.push_back(e->get<uint32_t>());
+    }
+    return out;
+  }
+  return {};
+}
+
 nlohmann::ordered_json checkpoint_identity(const std::string& dir) {
   return stage_checkpoint(dir, -1).identity;
 }

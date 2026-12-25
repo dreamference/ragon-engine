@@ -64,6 +64,9 @@ std::vector<std::string> render_mismatches(const std::vector<PairJob>& jobs);
 // size}. Cheap (no weight is read) and equal on two boxes that hold the same download.
 nlohmann::ordered_json checkpoint_identity(const std::string& dir);
 
+// The stop set: generation_config.json's eos_token_id (GLM-5.3-Flash: 154820, 154827, 154829), else config.json's.
+std::vector<uint32_t> stop_set(const std::string& dir);
+
 struct StageCheckpoint {
   nlohmann::ordered_json identity;
   // Empty selects the ordinary full-checkpoint loader. Partial stores map only their own shards.

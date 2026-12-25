@@ -78,8 +78,8 @@ def main() -> int:
     )
     parser.add_argument(
         "--packed-check",
-        choices=("inventory", "load", "half"),
-        help="run a packed Windows stage check",
+        choices=("inventory", "load", "half", "serve", "drive"),
+        help="run a packed Windows stage or one of its checks",
     )
     parser.add_argument("--engine", help="override the selected engine executable")
     options, native = parser.parse_known_args()
