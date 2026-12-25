@@ -365,6 +365,9 @@ if(NOT WIN32)  # host only: the same stage's loader, with the device's buffers r
   target_include_directories(ragon-mac-stage-command-tests PRIVATE src)
   target_link_libraries(ragon-mac-stage-command-tests PRIVATE ragon_stage_model nlohmann_json::nlohmann_json Threads::Threads)
   add_test(NAME mac_stage_command COMMAND ragon-mac-stage-command-tests)
+  # One argument or four are no form of it: refused, or a caller with an old form would pass without its command run.
+  add_test(NAME mac_stage_command_usage COMMAND sh -c "\"$0\" x; [ $? = 64 ] || exit 1; \"$0\" 1 2 3 4; [ $? = 64 ]"
+           $<TARGET_FILE:ragon-mac-stage-command-tests>)
   # The stage's session on a runnable small checkpoint, its layers on the CPU; and three of them under the pair's runtime.
   add_executable(ragon-mac-stage-model-tests tests/mac_stage_model_tests.cpp src/advisor/mac_stage.cpp
                  src/advisor/mac_stage_load.cpp src/advisor/mac_stage_run.cpp src/advisor/mac_stage_model.cpp
