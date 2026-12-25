@@ -3,6 +3,7 @@
 import hashlib
 import os
 import shutil
+import socket
 import subprocess
 import tempfile
 import unittest
@@ -52,6 +53,64 @@ class PackedScriptsTest(unittest.TestCase):
         settings = ["-Stage", "1", "-Build", self.root, "-Pin", pin, "-Work", work]
         settings += ["-Half", pack, "-Reference", "r", "-ReferencePin", "p"]
         return self.pwsh("advisor_packed_half.ps1", *settings, *args, python=body)
+
+    def pair(self, body, stage, port, *args, **files):
+        """`body` is the pair program's; the inventory passes unless files name another exit code for it."""
+        pack, work = self.root / "pack", self.root / "a work"
+        pack.mkdir(exist_ok=True)
+        (pack / "manifest.json").write_text("{}")
+        inventory = files.pop("inventory", 0)
+        pin = files.pop("pin", hashlib.sha256(b"{}").hexdigest())
+        jobs = '{"id":1}\n{"id":2}\n'
+        for name, text in {"key": "", "peers": "", "jobs": jobs, **files}.items():
+            (self.root / name).write_text(text)
+        (self.root / "ragon-advisor-packed.exe").touch()
+        settings = ["-Stage", str(stage), "-Address", f"127.0.0.1:{port}"]
+        settings += ["-Build", self.root, "-Work", work, "-Half", pack]
+        settings += ["-Pin", pin]
+        for name in ("Key", "Peers") if stage else ("Key", "Peers", "Jobs"):
+            settings += [f"-{name}", self.root / name.lower()]
+        body = f'case "$*" in *inventory*) echo reading; exit {inventory};; esac\n{body}'
+        return self.pwsh("advisor_packed_pair.ps1", *settings, *args, python=body)
+
+    def test_the_pair_runs_only_after_its_preflight(self):
+        with socket.create_server(("127.0.0.1", 0)) as back:
+            port = back.getsockname()[1]
+            taken = self.pair("exit 0", 1, port, inventory=1)
+            self.assertEqual(taken.returncode, 1)
+            # Every reason at once, and the inventory is the only program that ran.
+            self.assertEqual(taken.stdout.count("refused: "), 2, taken.stdout)
+            self.assertIn(f"cannot listen on 127.0.0.1:{port}", taken.stdout)
+            self.assertIn("this box (1): reading", taken.stdout)
+            self.assertNotIn("--packed-check serve", self.calls.read_text())
+            checked = self.pair("exit 0", 0, port, "-Check")
+            self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
+            self.assertNotIn("--packed-check drive", self.calls.read_text())
+            other = self.pair("exit 0", 0, port, "-Check", pin="0" * 64)
+            self.assertIn(f"is not the pack {'0' * 64}", other.stdout)
+            self.assertEqual(other.returncode, 1)
+        gone = self.pair("exit 0", 0, port)
+        self.assertEqual(gone.returncode, 1)
+        self.assertIn("stage 1 is not loaded", gone.stdout)
+        self.assertNotIn("--packed-check drive", self.calls.read_text())
+        served = self.pair("echo note >&2; exit 75", 1, port)
+        self.assertEqual(served.returncode, 75, served.stdout + served.stderr)
+        self.assertIn("note", served.stdout)
+        self.assertIn(f"--listen 127.0.0.1:{port}", self.calls.read_text())
+
+    def test_the_front_passes_only_with_every_answer(self):
+        with socket.create_server(("127.0.0.1", 0)) as back:
+            port = back.getsockname()[1]
+            drain = "; while read -r _; do :; done"
+            up = 'echo \'{"state":"up"}\'; '
+            answer = """while read -r job; do [ -z "$job" ] || echo '{"id":1,"ids":[5],"text":"\u00e9"}'; done"""
+            for body, code in (
+                (answer, 0),
+                ("""echo '{"id":1,"ids":[5]}'; echo '{"id":2,"error":"link","why":""}'""", 1),
+                (drain[2:] + "; exit 75", 75),
+            ):
+                run = self.pair(up + body + drain, 0, port)
+                self.assertEqual(run.returncode, code, run.stdout + run.stderr)
 
     def test_half_keeps_the_exit_code_and_every_line(self):
         for code in (0, 1, 75):
