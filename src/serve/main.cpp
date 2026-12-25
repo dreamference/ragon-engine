@@ -129,6 +129,10 @@
 //
 // With --draft, requests decode speculatively with the DFlash2 drafter (requests that set penalties
 // decode plainly). GET /metrics exports SGLang's counter names, so M0's replay harness reads them as is.
+//
+// GET /histories (serve/history_journal.hpp) lists the prompt_cache_keys whose conversations this server no longer
+// holds, for the node's report to its primary. Only keys that requests marked `X-Ragon-Link: primary` name are listed,
+// and only a request so marked gets the answer.
 #if RAGON_MINI_HTTP
 // Builds without proxygen (the HIP engine on Windows): the same API subset over the built-in HTTP front.
 #include "serve/mini_http.hpp"
@@ -175,6 +179,7 @@
 #include "serve/left.hpp"
 #include "serve/fanout.hpp"
 #include "serve/floor.hpp"
+#include "serve/history_journal.hpp"
 #include "serve/pairing.hpp"
 #include "serve/exchange.hpp"
 #include "serve/replies.hpp"
@@ -399,6 +404,7 @@ struct ServerContext {
   std::mutex lora_mu;
   LoraSlots* lora_slots = nullptr;
   std::string api_key;
+  HistoryJournal histories;  // GET /histories (serve/history_journal.hpp): written on the engine thread only
   SpanRecords spans;  // --telemetry: where each generation request's span goes; empty: no span is opened
 };
 
@@ -781,6 +787,7 @@ class Scheduler {
       free_slot(j);
       return;
     }
+    follow(j.session, &j.req);
     watch_.bound(r->look, j.prompt, r->cur.stats.reused_tokens);
     running_.push_back(std::move(r));
     std::lock_guard<std::mutex> m(ctx_.metrics.mu);
@@ -873,6 +880,7 @@ class Scheduler {
       eng.activate_session(s, j.req.session_key, true, j.req.share_scope, j.lora_slot, j.req.drafter);  // the parent's
       bound = true;
       eng.fork_session(from);
+      follow(s, &j.req);
     } catch (const KvPoolExhausted& e) {  // the count above was short, it waits; its slot keeps only what the prompt shares
       std::fprintf(stderr, "KV pool: a fork of %zu tokens waits (%s)\n", j.prompt.size(), e.what());
       if (bound) eng.stop_prefill(s, j.prompt);
@@ -910,10 +918,17 @@ class Scheduler {
     return true;
   }
 
+  // GET /histories: the journal follows whose conversation the engine says session s holds. `by`: the request whose
+  // conversation has just taken it; without one (a request left it, or the pool took its pages) nothing is named.
+  void follow(int s, const Request* by = nullptr) {
+    ctx_.histories.held(s, ctx_.engine->history_key(s), by ? by->session_key : std::string(), by && by->linked);
+  }
+
   // Every way a job leaves its session (it ended, at once or after many steps, failed, or went back to the queue): the
   // session's clock restarts, and its constraint (matcher, stop ban, thinking budget) goes, which the next request on
   // the session would otherwise follow.
   void free_slot(Job& j) {
+    follow(j.session);
     ctx_.engine->touch_session(j.session);
     if (ctx_.engine->constrained(j.session)) ctx_.engine->set_constraint(j.session, nullptr);
     release_lora(j);
@@ -1390,6 +1405,7 @@ class Scheduler {
           std::fprintf(stderr, "KV pool: idle session %d evicted (%d pages its own) for %d pages; %d free, %d pending\n",
                        s, eng.kv_session_pages(s), need(), eng.kv_pages_free(), eng.kv_pages_pending());
           eng.kv_evict(s);
+          follow(s);
           std::lock_guard<std::mutex> m(ctx_.metrics.mu);
           ctx_.metrics.kv_evictions += 1;
           return true;
@@ -2107,6 +2123,9 @@ class Handler : public proxygen::RequestHandler {
           .sendWithEOM();
     } else if (method_ == "GET" && path_ == "/spec_stats") {
       send_json(downstream_, 200, ctx_.metrics.spec_json());
+    } else if (method_ == "GET" && path_ == "/histories" && identity_.linked) {
+      // Only on the primary's way (the gate marks it): anyone else gets the 404 of an engine without the journal.
+      send_json(downstream_, 200, ctx_.histories.render());
     } else if (method_ == "POST" && (path_ == "/load_lora_adapter" || path_ == "/v1/load_lora_adapter" ||
                                      path_ == "/unload_lora_adapter" || path_ == "/v1/unload_lora_adapter")) {
       lora_route(path_.find("unload") == std::string::npos);

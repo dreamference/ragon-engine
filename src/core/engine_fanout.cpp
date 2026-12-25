@@ -369,6 +369,7 @@ void Engine::fork_session(int from) {
     if (static_cast<int>(s_->history.size()) > target) truncate_history(*s_, target);
     s_->pos = std::min(s_->pos, target);
   }
+  take_history(*s_);  // nothing refuses the fork from here on
   adopt_prefix(parent, L);  // the pages (a reference each, flat slots a copy), the drafter's ring, the history
   copy_state(StateSlot{parent.gdn, parent.conv}, false);
   if (parent.snap_pos > 0) {

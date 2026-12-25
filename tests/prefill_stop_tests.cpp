@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "core/history_key.hpp"
 #include "core/kv_pool.hpp"
 #include "core/prefill_stop.hpp"
 #include "core/session_slots.hpp"
@@ -15,12 +16,14 @@ namespace {
 
 using ragon::BindView;
 using ragon::bound_session;
+using ragon::cut_history;
 using ragon::holds_prompt;
 using ragon::KvPool;
 using ragon::new_session_slot;
 using ragon::slot_state;
 using ragon::SlotState;
 using ragon::stop_prefill_session;
+using ragon::take_history;
 
 int failures = 0;
 
@@ -39,7 +42,7 @@ struct Session {
   size_t prompt_len = 0;
   int turn_start = 0;
   bool owned = false, stopped = false;
-  std::string key;
+  std::string key, history_key;
   std::vector<int> pages;  // its page table
 };
 
@@ -65,7 +68,8 @@ struct Seats {
     while (reuse < s.history.size() && reuse < prompt.size() && s.history[reuse] == prompt[reuse]) ++reuse;
     const int target = static_cast<int>(prompt.size()) + kGrowthPages * KvPool::kPageTokens;
     pool.truncate(s.pages, target);
-    s.history.resize(reuse);
+    take_history(s);
+    cut_history(s, reuse);
     pool.unshare(s.pages, static_cast<int>(reuse));
     expect(pool.ensure(s.pages, static_cast<int>(reuse), target, nullptr), "the pool holds the prompt");
   }
@@ -87,7 +91,7 @@ struct Seats {
   void stop(int i, const std::vector<int>& prompt) {
     Session& s = sessions[i];
     stop_prefill_session(s, prompt, [&](size_t held) {
-      s.history.resize(held);
+      cut_history(s, held);
       pool.truncate(s.pages, static_cast<int>(held));
     });
     pool.retire();
@@ -224,6 +228,26 @@ void test_a_prompt_refused_after_the_session_was_bound() {
   expect(seats.pool.free_pages() == seats.pool.capacity(), "every page is free again");
 }
 
+// The refused prompt extends all that the slot holds: the conversation there lost nothing and goes on under its own key.
+void test_a_refused_prompt_that_extends_the_whole_session() {
+  Seats seats(2048, 1);
+  const std::vector<int> old = prompt_of(500, 100, 3);
+  seats.bind(0, kB, true);
+  seats.begin(0, old);
+  expect(seats.chunk(0, old), "a finished request");
+  std::vector<int> a = old;
+  a.resize(900, 7000);
+  seats.bind(0, kA, false);
+  seats.stop(0, a);
+  const Session& s = seats.sessions[0];
+  expect(s.history == old && s.history_key == kB && s.key == kB && s.owned, "the conversation that was there stays");
+  expect(seats.match(a, kA) == 0, "and the refused prompt, sent again, still finds it");
+  // Under a prompt it only overlaps it is gone, and what is left is no conversation's.
+  seats.bind(0, kA, true);
+  seats.stop(0, prompt_of(700, 100, 4));
+  expect(seats.sessions[0].history.size() == 101 && seats.sessions[0].history_key.empty(), "a cut ends it");
+}
+
 void test_a_shared_page_keeps_its_other_holder() {
   Seats seats(2048, 2);
   const std::vector<int> a = prompt_of(4096, 1500, 1);
@@ -292,6 +316,7 @@ int main() {
   test_a_client_that_leaves_before_the_first_chunk_ends();
   test_a_slot_that_held_another_session();
   test_a_prompt_refused_after_the_session_was_bound();
+  test_a_refused_prompt_that_extends_the_whole_session();
   test_a_shared_page_keeps_its_other_holder();
   test_stopping_twice_changes_nothing_more();
   test_a_thread_key_and_a_finished_prompt_keep_their_rules();

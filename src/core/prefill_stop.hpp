@@ -14,7 +14,9 @@
 //   - it protects nothing (slot_state): the protection window keeps a slot while an agent's tool runs, and here no
 //     answer was given, so no tool runs. Before, a prompt_cache_key held the seat for the 30 s of the window against
 //     every other request, and against its own repeat, which no session matched;
-//   - with nothing computed the slot holds no session and no key.
+//   - with nothing computed the slot holds no session and no key;
+//   - a prompt refused before it took the session over (core/history_key.hpp) that extends all of the history there
+//     leaves the conversation that was there, whole and under its own key.
 #pragma once
 
 #include <algorithm>
@@ -25,8 +27,8 @@
 
 namespace ragon {
 
-// Applies the rule to `s` (history, prompt_len, turn_start, owned, key, stopped). `cut(n)` forgets the session's
-// tokens from position n on and gives back its KV pages past them.
+// Applies the rule to `s` (history, history_key, prompt_len, turn_start, owned, key, stopped). `cut(n)` forgets the
+// session's tokens from position n on (cut_history) and gives back its KV pages past them.
 template <class Session, class Cut>
 void stop_prefill_session(Session& s, const std::vector<int>& prompt, Cut cut) {
   const size_t n = std::min(s.history.size(), prompt.size());
@@ -39,6 +41,9 @@ void stop_prefill_session(Session& s, const std::vector<int>& prompt, Cut cut) {
   if (held == 0) {
     s.owned = false;
     s.key.clear();
+    s.history_key.clear();
+  } else if (!s.history_key.empty()) {
+    s.key = s.history_key;
   }
 }
 

@@ -820,7 +820,8 @@ int main() {
     EXPECT((scope("x") & 1) == 1);
 
     // The identity both servers give a parsed request: its scope, and its thread unless the body names a session key.
-    std::map<std::string, std::string> sent{{"X-Ragon-Share-Scope", "team-a"}, {"thread-id", "t1"}};
+    std::map<std::string, std::string> sent{{"X-Ragon-Share-Scope", "team-a"}, {"thread-id", "t1"},
+                                            {"X-Ragon-Link", "primary"}};
     const auto header = [&](const char* name) { return sent[name]; };
     ragon::serve::Request r, keyed;
     keyed.session_key = "k";
@@ -828,10 +829,13 @@ int main() {
     identify(keyed, ragon::serve::identity_of(header));
     EXPECT(r.share_scope == scope("team-a") && keyed.share_scope == scope("team-a"));
     EXPECT(r.session_key == ragon::thread_session_key("t1") && keyed.session_key == "k");
+    EXPECT(r.linked && keyed.linked);
+    sent = {{"X-Ragon-Link", "Primary"}};
+    EXPECT(!ragon::serve::identity_of(header).linked);  // the gate's mark, or none
     sent.clear();
     ragon::serve::Request plain;
     identify(plain, ragon::serve::identity_of(header));
-    EXPECT(plain.share_scope == 0 && plain.session_key.empty());
+    EXPECT(plain.share_scope == 0 && plain.session_key.empty() && !plain.linked);
   }
   const json tools = json::parse(R"([{"type":"function","function":{"name":"shell","parameters":{"type":"object",
     "properties":{"command":{"type":"array"},"timeout_ms":{"type":"integer"},"workdir":{"type":"string"}}}}}])");

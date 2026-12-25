@@ -160,11 +160,13 @@ uint64_t share_scope_of(const std::string& value) {
 }
 
 RequestIdentity identity_of(const std::function<std::string(const char* name)>& header) {
-  return {share_scope_of(header("X-Ragon-Share-Scope")), thread_session_key(header("thread-id"))};
+  return {share_scope_of(header("X-Ragon-Share-Scope")), header("X-Ragon-Link") == "primary",
+          thread_session_key(header("thread-id"))};
 }
 
 void identify(Request& r, const RequestIdentity& from) {
   r.share_scope = from.share_scope;
+  r.linked = from.linked;
   if (r.session_key.empty()) r.session_key = from.thread_key;
 }
 

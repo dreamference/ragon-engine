@@ -34,6 +34,7 @@
 #include "core/constraint.hpp"
 #include "core/draft_guard.hpp"
 #include "core/drafter.hpp"
+#include "core/history_key.hpp"
 #include "core/kernels.cuh"
 #include "core/kv_pool.hpp"
 #include "core/lora.hpp"
@@ -403,6 +404,8 @@ class Engine {
   const std::string& drafter_id(int i) const { return drafter_ids_.at(i); }
   // Session i's key (empty: bound without one) and the length of its history (its prompt and what it generated).
   const std::string& session_key(int i) const { return sessions_.at(i).key; }
+  // Whose conversation session i's history is (core/history_key.hpp; empty: none, or one without a key).
+  const std::string& history_key(int i) const { return sessions_.at(i).history_key; }
   int session_history(int i) const { return static_cast<int>(sessions_.at(i).history.size()); }
   bool can_speculate(const SamplingParams& p) const;
   // `row_logits`, when given, receives the raw logits each returned token was chosen from: one row of
@@ -1281,6 +1284,7 @@ class Engine {
     // The pool's bookkeeping.
     bool owned = false;  // a session has been bound to the slot
     std::string key;     // the prompt_cache_key it was bound with ("" without one)
+    std::string history_key;  // the key whose conversation `history` is (core/history_key.hpp)
     uint64_t scope = 0;  // P4c: the share scope of its requests (X-Ragon-Share-Scope; 0: unscoped)
     int lora_slot = -1;  // LORA §3: its request's adapter slot in the GPU pool (-1: the base)
     int drafter = 0;     // MULTI_DRAFTER: the resident drafter whose ring and graphs this session holds

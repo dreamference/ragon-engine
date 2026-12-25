@@ -196,3 +196,7 @@
 /tests/server/tiny_kv_fp8.py @dreamference/engine
 /tests/temp_dir.hpp @dreamference/engine
 /tests/temp_dir_check.cmake @dreamference/engine
+/src/core/history_key.hpp @dreamference/engine
+/src/serve/history_journal.hpp @dreamference/engine
+/tests/history_journal_tests.cpp @dreamference/engine
+/tests/server/tiny_histories.py @dreamference/engine

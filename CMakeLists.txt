@@ -204,7 +204,7 @@ if(RAGON_BACKEND STREQUAL "hip")
     endforeach()
     add_executable(ragon-prefix-kv-tests tests/prefix_kv_tests.cpp)
     target_link_libraries(ragon-prefix-kv-tests PRIVATE ragon_core)
-    foreach(t draft_guard pairing session_slots floor drafter_routes checkpoint_plan cache_break marks left)
+    foreach(t draft_guard pairing session_slots floor drafter_routes checkpoint_plan cache_break marks left history_journal)
       string(REPLACE "_" "-" exe "ragon-${t}-tests")
       add_executable(${exe} tests/${t}_tests.cpp)
       target_include_directories(${exe} PRIVATE src)
@@ -305,6 +305,10 @@ add_test(NAME left COMMAND ragon-left-tests)
 add_executable(ragon-prefill-stop-tests tests/prefill_stop_tests.cpp src/core/kv_pool.cpp)
 target_include_directories(ragon-prefill-stop-tests PRIVATE src)
 add_test(NAME prefill_stop COMMAND ragon-prefill-stop-tests)
+add_executable(ragon-history-journal-tests tests/history_journal_tests.cpp)  # host only: GET /histories
+target_include_directories(ragon-history-journal-tests PRIVATE src)
+target_link_libraries(ragon-history-journal-tests PRIVATE nlohmann_json::nlohmann_json)
+add_test(NAME history_journal COMMAND ragon-history-journal-tests)
 add_executable(ragon-fanout-tests tests/fanout_tests.cpp)  # host only: the wide regime's block
 target_include_directories(ragon-fanout-tests PRIVATE src)
 add_test(NAME fanout COMMAND ragon-fanout-tests)
@@ -783,7 +787,7 @@ if(TARGET ragon-serve)
   # without RAGON_GRAMMAR fails tiny_structured. One at a time: they share the GPU, and tiny_memory_gate moves the
   # host's available memory.
   foreach(t tiny_chat tiny_chat_fields tiny_structured tiny_context_limit tiny_sessions tiny_memory_gate tiny_request_span
-            tiny_http tiny_fairness tiny_prefix_store tiny_kv_fp8)
+            tiny_http tiny_fairness tiny_prefix_store tiny_kv_fp8 tiny_histories)
     add_test(NAME ${t} COMMAND ${CMAKE_COMMAND} -E env RAGON_SERVE_BIN=$<TARGET_FILE:ragon-serve>
              ${Python3_EXECUTABLE} -m pytest -q ${CMAKE_CURRENT_SOURCE_DIR}/tests/server/${t}.py)
     set_tests_properties(${t} PROPERTIES LABELS validate TIMEOUT 120 RUN_SERIAL TRUE)

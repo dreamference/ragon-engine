@@ -879,7 +879,7 @@ void Engine::reset_session() {
   settle_tail();  // RAGON_COMMIT_NOSYNC: the last speculate's commit, unsynced
   reset_state();
   check(gpu::stream_sync(stream_), "reset");
-  s_->history.clear();
+  forget_history(*s_);
   s_->sh_dirty = true;  // the sparse head's context vocabulary goes with the history (BACKLOG 19)
   s_->constraint.reset();  // structured output: a constraint belongs to one request
   s_->armed = false;
@@ -995,7 +995,7 @@ bool Engine::activate_session(int i, const std::string& key, bool fresh, uint64_
   if (s_->scope != scope) {
     // P4c: another scope's history is never resumed from; its pages stay (begin_prefill rewrites, unshares or gives
     // them back) and so does its state memory, which nothing reads before a prefill rewrites it.
-    s_->history.clear();
+    forget_history(*s_);
     s_->sh_dirty = true;
     s_->prompt_len = 0;
     s_->prefilled = 0;
@@ -1322,7 +1322,7 @@ void Engine::kv_evict(int session) {
   Session& s = sessions_.at(session);
   if (s.kv_ids.empty() && s.history.empty()) return;
   kv_release(s, 0);
-  s.history.clear();
+  forget_history(s);
   s.sh_dirty = true;
   s.prompt_len = 0;
   s.prefilled = 0;
@@ -1502,7 +1502,7 @@ void Engine::truncate_history(Session& s, int n) {
   // The drafter ring keeps only the last ring_ positions written, which may lie past n: fix the valid range
   // before the history shrinks (positions [dkv_from, n) stay, the ones after n are rewritten later).
   s.dkv_lo = std::min(dkv_from(s), n);
-  if (n < static_cast<int>(s.history.size())) s.history.resize(n);
+  cut_history(s, static_cast<size_t>(std::max(n, 0)));
   s.prefilled = std::min(s.prefilled, std::max(n, 0));
   // The sparse head's context keeps the forgotten tokens' rows (a superset only costs rows) and reads the tokens
   // that replace them (BACKLOG 19).
@@ -2680,6 +2680,7 @@ Engine::PrefillCursor Engine::begin_prefill(const std::vector<int>& prompt, bool
     // Every pass after this prompt turns at slot + delta; this prompt's own chunks read their table (chunk_begin).
     s_->rope_delta = rope_delta_after(cur);
   }
+  take_history(*s_);  // nothing refuses the prompt from here on
   cur.t0 = std::chrono::steady_clock::now();
   cur.session = active_session();
   cur.prompt = prompt;
