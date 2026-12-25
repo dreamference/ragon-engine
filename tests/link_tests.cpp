@@ -11,6 +11,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <sys/stat.h>
 #include <signal.h>
 #include <openssl/ssl.h>
 #include <sys/socket.h>
@@ -53,7 +54,9 @@ static thread_local bool t_fail_all = false;
 static thread_local bool t_hit = false;
 static std::atomic<size_t> g_fail_bytes{0};
 static std::atomic<bool> g_sticky{false};
+static thread_local int t_fail_nth = 0;  // the n-th allocation on this thread from now on fails, once
 void* operator new(std::size_t n) {
+  if (t_fail_nth > 0 && --t_fail_nth == 0) throw std::bad_alloc();
   if (t_fail_all || (t_hit && g_sticky.load())) throw std::bad_alloc();
   size_t armed = n;
   if (n > 0 && g_fail_bytes.compare_exchange_strong(armed, 0)) {
@@ -67,15 +70,33 @@ void operator delete(void* p) noexcept { std::free(p); }
 void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 
 // A name with two addresses on every machine: while g_first and g_second are set, "two-addresses" is the one, then the
-// other, whatever /etc/hosts holds. Each is looked up by the system's own getaddrinfo.
+// other, whatever /etc/hosts holds. Each is looked up by the system's own getaddrinfo, and freeaddrinfo frees the joined
+// list one entry at a time. While g_no_ipv6 is set the system has no IPv6.
 static const char *g_first = nullptr, *g_second = nullptr;
+static bool g_no_ipv6 = false;
 extern "C" int getaddrinfo(const char* host, const char* port, const addrinfo* hints, addrinfo** res) {
-  static const auto real = reinterpret_cast<decltype(&getaddrinfo)>(dlsym(RTLD_NEXT, "getaddrinfo"));
+  static const auto real = reinterpret_cast<int (*)(const char*, const char*, const addrinfo*, addrinfo**)>(
+      dlsym(RTLD_NEXT, "getaddrinfo"));
   if (!host || std::strcmp(host, "two-addresses") != 0 || !g_first) return real(host, port, hints, res);
-  if (int rc = real(g_first, port, hints, res)) return rc;
-  addrinfo* last = *res;
-  while (last->ai_next) last = last->ai_next;
-  return real(g_second, port, hints, &last->ai_next);
+  addrinfo *first = nullptr, *second = nullptr;
+  int rc = real(g_first, port, hints, &first);
+  if (rc == 0) rc = real(g_second, port, hints, &second);
+  if (rc != 0) {
+    if (first) freeaddrinfo(first);
+    return rc;
+  }
+  *res = first;
+  while (first->ai_next) first = first->ai_next;
+  first->ai_next = second;
+  return 0;
+}
+extern "C" int socket(int family, int type, int protocol) noexcept(noexcept(::socket(0, 0, 0))) {
+  static const auto real = reinterpret_cast<int (*)(int, int, int)>(dlsym(RTLD_NEXT, "socket"));
+  if (g_no_ipv6 && family == AF_INET6) {
+    errno = EAFNOSUPPORT;
+    return -1;
+  }
+  return real(family, type, protocol);
 }
 
 namespace {
@@ -663,43 +684,145 @@ void test_faults() {
              });
 }
 
-// A stage told to listen on a name with two addresses: the port in use on the first is refused by name, because a
-// driver that dials the name reaches whoever holds it. An address this machine does not have is passed over.
+int open_sockets() {
+  int n = 0;
+  struct stat st;
+  for (int fd = 0; fd < 1024; ++fd) n += fstat(fd, &st) == 0 && S_ISSOCK(st.st_mode);
+  return n;
+}
+
+// Another program's listener on one address; port 0: any free port.
+int holder(const char* address, uint16_t* port) {
+  addrinfo hints{}, *res = nullptr;
+  hints.ai_socktype = SOCK_STREAM;
+  hints.ai_flags = AI_NUMERICHOST;
+  if (getaddrinfo(address, std::to_string(*port).c_str(), &hints, &res) != 0) return -1;
+  int fd = socket(res->ai_family, SOCK_STREAM, 0);
+  if (fd >= 0 && (bind(fd, res->ai_addr, res->ai_addrlen) != 0 || listen(fd, 8) != 0)) {
+    close(fd);
+    fd = -1;
+  }
+  freeaddrinfo(res);
+  sockaddr_storage ss{};
+  socklen_t len = sizeof(ss);
+  if (fd >= 0 && getsockname(fd, reinterpret_cast<sockaddr*>(&ss), &len) == 0)
+    *port = ntohs(ss.ss_family == AF_INET6 ? reinterpret_cast<sockaddr_in6*>(&ss)->sin6_port
+                                           : reinterpret_cast<sockaddr_in*>(&ss)->sin_port);
+  return fd;
+}
+
+// A stage told to listen on a name: the port in use on any address of the name is refused with that address, because a
+// peer may dial it and reach the port's other holder. An address this machine does not have is passed over.
 void test_listen_in_use() {
   Model m;
   m.row_bytes = 4096;
-  OwnKey k0 = random_key(), k1 = random_key();
-  auto listens = [&](const char* host, uint16_t port, std::string* why) -> std::unique_ptr<Link> {
+  const OwnKey k0 = random_key(), k1 = random_key();
+  auto listens = [&](const char* host, uint16_t port, std::string* why, int fail_nth = 0) -> std::unique_ptr<Link> {
     LinkConfig c = config(m, 1, true, k1, {k0.pub}, port);
     c.host = host;
     try {
-      return std::make_unique<Link>(c);
+      t_fail_nth = fail_nth;
+      auto link = std::make_unique<Link>(c);
+      t_fail_nth = 0;
+      return link;
     } catch (const std::exception& e) {
+      t_fail_nth = 0;
       *why = e.what();
       return nullptr;
     }
   };
-  std::string why;
-  const std::string in_use = std::strerror(EADDRINUSE);
-  g_first = "127.0.0.1", g_second = "127.0.0.2";
-  for (const char* host : {"two-addresses", "localhost"}) {  // localhost: one address or two, as the machine has it
-    auto one = listens(host, 0, &why);
-    expect(one != nullptr, std::string("listen: the first stage on ") + host + ": " + why);
-    if (!one) continue;
-    why.clear();
-    auto two = listens(host, one->port(), &why);
-    expect(!two, std::string("listen: a second stage on ") + host + " does not take another address");
-    expect(why.find("port " + std::to_string(one->port())) != std::string::npos && why.find(in_use) != std::string::npos,
-           std::string("listen: the second stage on ") + host + " says that the port is in use: " + why);
-  }
-  g_first = "192.0.2.1", g_second = "127.0.0.1";  // 192.0.2.0/24 belongs to no machine (RFC 5737)
-  why.clear();
-  auto l1 = listens("two-addresses", 0, &why);
-  expect(l1 != nullptr, "listen: an address the machine does not have is passed over: " + why);
-  if (l1) {
+  uint16_t any = 0;
+  const int v6 = holder("::1", &any);
+  if (v6 >= 0) close(v6);
+  const std::string a = "127.0.0.1", b = v6 >= 0 ? "::1" : "127.0.0.2";  // macOS has no 127.0.0.2, but ::1
+  // A port free on both, then held on one.
+  auto held = [&](const std::string& address, uint16_t* port) {
+    for (int i = 0; i < 100; ++i) {
+      *port = 0;
+      const int fd = holder(address.c_str(), port), other = holder((address == a ? b : a).c_str(), port);
+      if (other >= 0) close(other);
+      if (fd >= 0 && other >= 0) return fd;
+      if (fd >= 0) close(fd);
+    }
+    return -1;
+  };
+  auto refuses = [&](const char* host, const std::string& address, uint16_t port, const std::string& what) {
+    const int before = open_sockets();
+    std::string why;
+    auto link = listens(host, port, &why);
+    expect(!link, "listen: " + what + " is refused");
+    expect((address.empty() || why.find(" " + address + " ") != std::string::npos) &&
+               why.find("port " + std::to_string(port)) != std::string::npos &&
+               why.find(std::strerror(EADDRINUSE)) != std::string::npos,
+           "listen: " + what + ": the refusal names " + address + ", the port and the reason: " + why);
+    link.reset();
+    expect(open_sockets() == before, "listen: " + what + ": no socket stays open");
+  };
+  auto starts = [&](const char* host, uint16_t port, const std::string& what) {
+    std::string why;
+    auto l1 = listens(host, port, &why);
+    expect(l1 != nullptr, "listen: " + what + " starts: " + why);
+    if (!l1) return;
     Link l0(config(m, 0, false, k0, {k1.pub}, l1->port()));
-    expect(l0.wait_up(Ms(5000)), "listen: the stage is reached on the address it took");
+    expect(l0.wait_up(Ms(5000)), "listen: " + what + ": a peer reaches it");
+  };
+  for (const auto& [first, second] : {std::pair(a, b), std::pair(b, a)}) {
+    g_first = first.c_str(), g_second = second.c_str();
+    for (const auto& address : {first, second}) {
+      const std::string what = first + " then " + second + ", " + address + " in use";
+      uint16_t port = 0;
+      const int fd = held(address, &port);
+      expect(fd >= 0, "listen: " + what + ": a port to hold");
+      if (fd < 0) continue;
+      refuses("two-addresses", address, port, what);
+      // Without memory at any point: the refusal or std::bad_alloc, and no socket stays open.
+      int left_open = 0, n = 0;
+      std::string why = std::bad_alloc().what();
+      while (why == std::bad_alloc().what() && n < 1000) {
+        const int before = open_sockets();
+        (void)listens("two-addresses", port, &why, ++n);
+        left_open += open_sockets() - before;
+      }
+      expect(n > 1 && n < 1000 && left_open == 0, "listen: " + what + ", no memory: " + std::to_string(left_open) +
+                                                      " sockets stay open over " + std::to_string(n) + " places");
+      close(fd);
+    }
   }
+  // "" is every address: 0.0.0.0 and [::] do not refuse each other, and a holder of all of IPv4 is seen.
+  starts("", 0, "every address");
+  {
+    uint16_t port = 0;
+    const int fd = holder("0.0.0.0", &port);
+    refuses("", "", port, "every address, 0.0.0.0 in use");  // named as 0.0.0.0, or as :: where that is tried first
+    close(fd);
+  }
+  {
+    std::string why;
+    auto one = listens("localhost", 0, &why);  // one address or two, as the machine has it
+    expect(one != nullptr, "listen: a stage on localhost starts: " + why);
+    if (one) expect(!listens("localhost", one->port(), &why), "listen: a second stage on localhost is refused");
+  }
+  g_first = a.c_str(), g_second = b.c_str();
+  starts("two-addresses", 0, "a port the system picks");
+  g_second = a.c_str();
+  starts("two-addresses", 0, "the same address twice");
+  {
+    uint16_t port = 0;
+    close(held(a, &port));
+    starts("two-addresses", port, "the same address twice with a port of its own");
+  }
+  const char* nobody = "192.0.2.1";  // an address set aside for documentation: no machine has it
+  g_first = nobody;
+  starts("two-addresses", 0, "an address the machine does not have, first");
+  g_first = a.c_str(), g_second = nobody;
+  starts("two-addresses", 0, "an address the machine does not have, last");
+  g_first = "::1", g_second = a.c_str(), g_no_ipv6 = true;
+  starts("two-addresses", 0, "a machine without IPv6");
+  g_no_ipv6 = false;
+  g_first = g_second = nobody;
+  std::string why;
+  expect(!listens("two-addresses", 0, &why) && why.find(nobody) != std::string::npos,
+         "listen: a name with no address of this machine is refused: " + why);
   g_first = g_second = nullptr;
 }
 
