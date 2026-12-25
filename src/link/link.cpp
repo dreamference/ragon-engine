@@ -352,6 +352,15 @@ LinkStats Link::stats() const {
       s.tcp_bytes_received = ti.tcpi_bytes_received;
     }
   }
+#elif defined(__APPLE__)
+  if (conn_fd_ != net::invalid) {
+    tcp_connection_info ti{};
+    net::Length len = sizeof(ti);
+    if (getsockopt(conn_fd_, IPPROTO_TCP, TCP_CONNECTION_INFO, &ti, &len) == 0) {
+      s.tcp_bytes_sent = ti.tcpi_txbytes - ti.tcpi_txretransmitbytes;  // Darwin counts a byte again when it repeats it
+      s.tcp_bytes_received = ti.tcpi_rxbytes;
+    }
+  }
 #endif
   return s;
 }

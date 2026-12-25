@@ -88,7 +88,7 @@ struct LinkStats {
   uint32_t pending = 0;             // validated candidate awaiting adoption
   std::string last_failure;         // the last connection attempt's or connection's end, in words
   std::vector<double> ping_rtt_ms;  // recent PING round trips, oldest first (at most 4,096)
-  uint64_t tcp_bytes_sent = 0;      // this connection's TCP payload bytes the peer acknowledged (TLS records included)
+  uint64_t tcp_bytes_sent = 0;      // this connection's TCP payload bytes the peer acknowledged, on a Mac those sent (TLS records included)
   uint64_t tcp_bytes_received = 0;
   uint64_t frames_sent = 0;
   uint64_t frames_received = 0;
