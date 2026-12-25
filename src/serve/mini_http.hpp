@@ -81,6 +81,7 @@ class IOBufQueue {
 class EventBase {
  public:
   void runInEventBaseThread(std::function<void()> fn);
+  void runInEventBaseThreadAlwaysEnqueue(std::function<void()> fn) { runInEventBaseThread(std::move(fn)); }  // it always does
   bool tryRunAfterDelay(std::function<void()> fn, uint32_t ms);
   // The driving side (mini_http.cpp): runs one ready closure or due timer, or waits up to `wait` for one. Returns
   // whether it ran one.
