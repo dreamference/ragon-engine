@@ -49,8 +49,14 @@ std::vector<PairJob> forced_jobs(const std::vector<PairJob>& jobs, std::istream&
 // last is the engine's choice after the prefix), whatever the prefix length; a free run's line gets neither.
 void add_probe_fields(nlohmann::ordered_json& line, const PairJob& job, const std::vector<uint32_t>& picks);
 
+// An argument no stage tool takes: exit 64, before anything loads.
+struct Usage : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+
 // The arguments both stage tools read (ragon-glm53-pair, ragon-mac-stage): the non-empty parts of `s` between `sep`;
-// [HOST:]PORT; and --tokens "IDS[;IDS...]" as the prompts t0, t1, ...
+// [HOST:]PORT; and --tokens "IDS[;IDS...]" as the prompts t0, t1, ... token_jobs throws Usage for an id that 32 bits do
+// not hold (4294967297 would be answered as id 1), for a prompt without ids and for no prompt.
 std::vector<std::string> split(const std::string& s, char sep);
 void host_port(const std::string& s, std::string* host, uint16_t* port);
 std::vector<PairJob> token_jobs(const std::string& prompts, uint32_t max_new);

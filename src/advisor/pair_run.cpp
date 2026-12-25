@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <charconv>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -93,9 +94,15 @@ std::vector<PairJob> token_jobs(const std::string& prompts, uint32_t max_new) {
   std::vector<PairJob> jobs;
   for (const std::string& p : split(prompts, ';')) {
     PairJob j{"t" + std::to_string(jobs.size()), "", {}, max_new, "", std::nullopt};
-    for (const std::string& t : split(p, ',')) j.tokens.push_back(uint32_t(std::stoul(t)));
+    for (const std::string& t : split(p, ',')) {
+      const auto [end, error] = std::from_chars(t.data(), t.data() + t.size(), j.tokens.emplace_back());
+      if (error != std::errc() || end != t.data() + t.size())
+        throw Usage("--tokens takes IDS[;IDS...], whole numbers up to 4294967295 with commas between, not " + t);
+    }
+    if (j.tokens.empty()) throw Usage("--tokens has a prompt without ids: " + p);
     jobs.push_back(std::move(j));
   }
+  if (jobs.empty()) throw Usage("--tokens names no prompt");
   return jobs;
 }
 

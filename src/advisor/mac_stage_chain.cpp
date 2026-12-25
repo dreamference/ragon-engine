@@ -18,10 +18,6 @@ using Options = std::map<std::string, std::string>;
 constexpr int kUsageExit = 64;
 constexpr int kFailedExit = 3;
 
-struct Usage : std::runtime_error {
-  using std::runtime_error::runtime_error;
-};
-
 // Every stage takes the options of its place in the chain and no other: one that is ignored would hide a wrong setup.
 Options parse(const std::vector<std::string>& args) {
   Options o;
@@ -77,11 +73,7 @@ int run(const Options& o, const StageMemoryPolicy& memory, const std::function<s
   if (stage < kStages - 1) address(o, "--peer", &down);
   const link::Ms wait{uint64_t{whole(o, "--up-wait", 900)} * 1000};
   std::vector<PairJob> jobs;
-  if (stage == 0) {
-    if (o.at("--tokens").find_first_not_of("0123456789,;") != std::string::npos) throw Usage("--tokens takes IDS[;IDS...], the ids with commas between");
-    jobs = token_jobs(o.at("--tokens"), whole(o, "--max-new", 0));
-    if (jobs.empty()) throw Usage("--tokens names no prompt");
-  }
+  if (stage == 0) jobs = token_jobs(o.at("--tokens"), whole(o, "--max-new", 0));
   require_chain(memory);
 
   // The keys and the model's identity first: a wrong one costs no load.

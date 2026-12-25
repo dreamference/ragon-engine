@@ -345,6 +345,27 @@ class StageCli(unittest.TestCase):
         self.assertEqual(run.returncode, 2, run.stderr)
         self.assertIn("--preflight-only needs shared stage cuts", run.stderr)
 
+    def test_token_ids_are_whole_and_fit(self):
+        """An id past 32 bits was answered as another one: refused by name, and so is a prompt without ids."""
+        launch = self.launcher(self.stores(2, "index"), (2,))
+        ids = "--tokens takes IDS[;IDS...], whole numbers up to 4294967295 with commas between, not "
+        for tokens, code, says in (
+            ("0,4294967295", 0, "stage 0: plans"),
+            ("4294967295,4294967296", 64, ids + "4294967296"),
+            ("1;4294967297", 64, ids + "4294967297"),
+            ("1" + "0" * 24, 64, ids + "1" + "0" * 24),
+            ("1,-1", 64, ids + "-1"),
+            ("1x", 64, ids + "1x"),
+            ("1;,;2", 64, "--tokens has a prompt without ids: ,"),
+            (",", 64, "--tokens has a prompt without ids: ,"),
+            (";", 64, "--tokens names no prompt"),
+        ):
+            with self.subTest(tokens=tokens):
+                proc = launch(0, "--tokens", tokens, "--preflight-only")
+                out, stderr = proc.communicate(timeout=10)
+                self.assertEqual((proc.returncode, out), (code, ""), stderr)
+                self.assertIn(says, stderr)
+
     def test_answer_file_is_read_before_the_load(self):
         """An --out this run cannot read may hold another run's answers: refused, as those answers are."""
         out = self.root / "answers.jsonl"
