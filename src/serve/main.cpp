@@ -136,6 +136,7 @@
 #include <folly/SocketAddress.h>
 #include <folly/init/Init.h>
 #include <folly/io/IOBufQueue.h>
+#include <folly/io/async/AsyncSocketTransport.h>
 #include <folly/io/async/EventBase.h>
 #include <folly/io/async/EventBaseManager.h>
 #include <proxygen/httpserver/HTTPServer.h>
@@ -171,6 +172,7 @@
 #include "tokenizer/tokenizer.hpp"
 #include "serve/image_input.hpp"
 #include "serve/kv_policy.hpp"
+#include "serve/left.hpp"
 #include "serve/fanout.hpp"
 #include "serve/floor.hpp"
 #include "serve/pairing.hpp"
@@ -942,6 +944,12 @@ class Scheduler {
   void run() {
     while (admit()) {
       if (running_.empty()) continue;
+      // A client that left while its prompt is read: its request ends before its next chunk (serve/left.hpp).
+      if (const std::vector<Running*> left = left_while_reading(running_); !left.empty()) {
+        for (Running* e : left) answer_left(*e);
+        release(left);
+        continue;
+      }
       kv_gauges();
       fanout_regime();  // before kv_room and batch_with: both read the draft block
       size_t k = turn_++ % running_.size();
@@ -989,19 +997,33 @@ class Scheduler {
       }
       if (trace_.on() && unit_kind_) trace_unit(t0, k, batch);
       if (ended.empty()) continue;
-      for (Running* e : ended) {
-        if (e->side_flight) ctx_.engine->side_abandon();  // its chunk's pass finishes before the session is reused
-        free_slot(e->job);
-        running_.erase(std::find_if(running_.begin(), running_.end(), [&](const auto& p) { return p.get() == e; }));
-      }
-      if (running_.empty()) trace_.flush();
-      {
-        std::lock_guard<std::mutex> l(mu_);
-        dirty_ = true;  // its session may be what a queued job waits for
-      }
-      std::lock_guard<std::mutex> m(ctx_.metrics.mu);
-      ctx_.metrics.running = static_cast<int>(running_.size());
+      release(ended);
     }
+  }
+
+  // Ended requests (answered) leave their seats.
+  void release(const std::vector<Running*>& ended) {
+    for (Running* e : ended) {
+      if (e->side_flight) ctx_.engine->side_abandon();  // its chunk's pass finishes before the session is reused
+      free_slot(e->job);
+      running_.erase(std::find_if(running_.begin(), running_.end(), [&](const auto& p) { return p.get() == e; }));
+    }
+    if (running_.empty()) trace_.flush();
+    {
+      std::lock_guard<std::mutex> l(mu_);
+      dirty_ = true;  // its session may be what a queued job waits for
+    }
+    std::lock_guard<std::mutex> m(ctx_.metrics.mu);
+    ctx_.metrics.running = static_cast<int>(running_.size());
+  }
+
+  // Its client left while its prompt was read: no first token; the answer ends as a cancelled one does (emit), into
+  // a stream nobody reads, and the log says how far the prompt got.
+  void answer_left(Running& r) {
+    log_cache_break(watch_.failed(r.look, r.job.prompt, r.cur.next));  // what its prefill read, as fail() logs it
+    std::fprintf(stderr, "cancelled while its prompt was read: %d of %zu prompt tokens, session %d\n", r.cur.next,
+                 r.job.prompt.size(), r.job.session);
+    r.job.sink.done("stop", static_cast<int>(r.job.prompt.size()), 0, r.cur.stats.reused_tokens, 0, "");
   }
 
   // Whether r's next decode step can join a batch: past its prompt, speculative, room for a full draft block.
@@ -1972,10 +1994,21 @@ class Handler : public proxygen::RequestHandler {
   }
   void onEOM() noexcept override {
     open_span(*ex_, ctx_.spans, [this] { return holds_key(); });  // --telemetry: from here to finish()
+#ifndef RAGON_MINI_HTTP  // the built-in front sees a client leave by itself
+    if (generation_route())
+      watch_left(
+          ex_,
+          [](proxygen::ResponseHandler* d) {
+            const folly::AsyncTransport* t = d->getTransaction()->getTransport().getUnderlyingTransport();
+            const auto* socket = t ? t->getUnderlyingTransport<folly::AsyncSocketTransport>() : nullptr;
+            return socket && socket->hangup();
+          },
+          [](proxygen::ResponseHandler* d) { d->sendAbort(folly::none); });
+#endif
     answer();
   }
   void onUpgrade(proxygen::UpgradeProtocol) noexcept override {}
-  void requestComplete() noexcept override { finish(true); }
+  void requestComplete() noexcept override { finish(!ex_->left); }
   void onError(proxygen::ProxygenError) noexcept override { finish(false); }
 
  private:

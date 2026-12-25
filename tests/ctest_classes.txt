@@ -90,6 +90,7 @@ host kv_pool
 gpu kvq8
 host layers
 host layers_selftest
+host left
 host link
 host load_memory_ckpts
 host load_memory_drafter

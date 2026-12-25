@@ -37,6 +37,7 @@ struct Exchange {
   using clock = std::chrono::steady_clock;
   Marks<clock> marks;      // a streamed answer's keep-alive marks (serve/marks.hpp): its last write, their interval
   bool traced = false;     // this is a TracedExchange; never changes
+  bool left = false;       // the client was seen to leave (serve/left.hpp watch_left); on the event base only
   int seq = 0;             // the Responses route's sequence numbers, stamped in write order (emit_event)
 };
 
