@@ -2,10 +2,15 @@
 
 FIXTURE KEYGEN FIXTURES [BUILT]: FIXTURE is ragon-mac-stage-chain-cli, whose stages compute on the CPU. With BUILT, a
 Mac's own ragon-mac-stage, the stages compute on its GPU, and so does the answer they are compared with.
+
+The commands are also the node's own, word for word, and every option is held against mac_stage_options.json, the list
+the node's tests use too.
 """
 
+import hashlib
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -28,6 +33,35 @@ TOKENS = ";".join(",".join(map(str, p)) for p in PROMPTS)
 MAX_NEW = 8
 ROW = 512  # bytes of a position between two stages of the small checkpoint: 4 streams of 64 values in BF16
 START_S = 300  # what a step may take: a busy machine needs minutes, and a hang still ends below the CTest's own limit
+CHATS = json.loads((Path(FIXTURES) / "chat.json").read_text())  # as the checkpoint's own template renders them
+OPTIONS = json.loads((Path(__file__).parent / "mac_stage_options.json").read_text())
+STREAM = OPTIONS["output"]["stream_switch"]
+MARKS = ("<|im_start|>", "<|im_end|>", "<think>", "</think>")
+
+
+def tokenizer():
+    """Qwen's tokenizer.json with a token for each character of CHATS and each mark, below the end of text."""
+    whole = json.loads((Path(FIXTURES).parent / "server/qwen38_text/tokenizer.json").read_text())
+    texts = "".join(text for chat in CHATS for text in chat["text"].values())
+    for mark in MARKS:
+        texts = texts.replace(mark, "")
+    ids = {token: i for i, token in enumerate([*sorted(set(texts)), *MARKS])}
+    assert len(ids) <= 95 and "".join(ids).isascii()
+    written = {" ": "\u0120", "\n": "\u010a"}  # as the format spells these two bytes
+    whole["model"].update(vocab={written.get(c, c): i for c, i in ids.items() if c not in MARKS}, merges=[])
+    whole["added_tokens"] = [token | {"id": ids[token["content"]]} for token in whole["added_tokens"] if token["content"] in MARKS]
+    return whole, ids
+
+
+TOKENIZER, IDS = tokenizer()
+
+
+def ids_of(text):
+    return [IDS[part] for part in re.findall("|".join(map(re.escape, MARKS)) + "|(?s:.)", text)]
+
+
+def sha_of(ids):
+    return hashlib.sha256(json.dumps(ids).encode()).hexdigest()
 
 
 class Relay:
@@ -95,15 +129,24 @@ class MacChain(unittest.TestCase):
         cls.root = Path(cls.folder.name)
         cls.ckpt = cls.root / "ckpt"
         cls.ckpt.mkdir()
-        subprocess.run([FIXTURE, "--make", cls.ckpt, FIXTURES, TOKENS], check=True, timeout=START_S)
+        cls.asked = [(chat["id"], effort, ids_of(text)) for chat in CHATS for effort, text in chat["text"].items()]
+        prompts = ";".join([TOKENS, *(",".join(map(str, ids)) for _, _, ids in cls.asked)])
+        subprocess.run([FIXTURE, "--make", cls.ckpt, FIXTURES, prompts], check=True, timeout=START_S)
+        (cls.ckpt / "tokenizer.json").write_text(json.dumps(TOKENIZER))
+        cls.questions = cls.root / "prompts.jsonl"
+        cls.questions.write_text("".join(json.dumps({"id": c["id"], "messages": c["messages"]}) + "\n" for c in CHATS))
+        cls.question = cls.root / "question.jsonl"  # the node asks one question a run
+        cls.question.write_text(json.dumps({"id": "r", "messages": CHATS[0]["messages"]}) + "\n")
         cls.keys = [cls.root / f"key{i}" for i in range(4)]
         for key in cls.keys:
             subprocess.run([KEYGEN, "-q", "-t", "ed25519", "-N", "", "-C", "fixture", "-f", key], check=True, timeout=START_S)
         whole = subprocess.run(
-            [FIXTURE, "--in-turn-metal" if BUILT else "--in-turn", cls.ckpt, TOKENS, str(MAX_NEW)],
+            [FIXTURE, "--in-turn-metal" if BUILT else "--in-turn", cls.ckpt, prompts, str(MAX_NEW)],
             check=True, capture_output=True, text=True, timeout=START_S,
         )
         cls.whole = [cls.answer(line) for line in whole.stdout.splitlines()]
+        cls.whole, chats = cls.whole[:len(PROMPTS)], cls.whole[len(PROMPTS):]
+        cls.chats = {(name, effort): answer for (name, effort, _), answer in zip(cls.asked, chats, strict=True)}
 
     def setUp(self):
         self.running = []
@@ -141,13 +184,41 @@ class MacChain(unittest.TestCase):
         return [str(x) for k, v in o.items() if v is not None for x in (k, v)]
 
     def start(self, stage, /, switch="1", **changes):
-        env = {k: v for k, v in os.environ.items() if k != SWITCH}
+        return self.run_program(self.arguments(stage, **changes), switch)
+
+    def run_program(self, arguments, switch="1", stream=None, room=None):
+        """`room` is how many blocks a file it writes may have."""
+        env = {k: v for k, v in os.environ.items() if k not in (SWITCH, STREAM)}
+        env.update({k: v for k, v in ((SWITCH, switch), (STREAM, stream)) if v})
+        full = [] if room is None else ["sh", "-c", f'trap "" XFSZ; ulimit -f {room}; exec "$@"', "sh"]
         proc = subprocess.Popen(
-            [BUILT or FIXTURE, *self.arguments(stage, **changes)],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env={**env, SWITCH: switch} if switch else env,
+            [*full, BUILT or FIXTURE, *map(str, arguments)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
         )
         self.running.append(proc)
         return proc
+
+    def node(self, stage):
+        """What the node starts for a stage, in its order (its process_engine.py); 0 as a port is any free one."""
+        layers = ("0-15", "16-31", "32-47")[stage]
+        argv = ["--ckpt", self.ckpt, "--stage", stage, "--layers", layers, "--stage-cuts", "16,32"]
+        if stage > 0:
+            argv += ["--listen", "0"]
+        if stage < 2:
+            argv += ["--peer", self.relays[stage + 1].address]
+        argv += ["--link-key", self.keys[stage], "--link-peers", f"{self.keys[stage - 1 if stage else 1]}.pub"]
+        return [*argv, "--next-link-peers", f"{self.keys[2]}.pub"] if stage == 1 else argv
+
+    def asking(self, prompts, effort="low", limit=MAX_NEW):
+        """What the node adds to stage 0's command to ask (its stage_generator.py)."""
+        return ["--prompts", prompts, "--tokenizer", self.ckpt / "tokenizer.json", "--efforts", effort, "--max-new", limit]
+
+    def node_serves(self):
+        for stage in (2, 1):
+            self.assertIn("listening on port", self.listening(stage, self.run_program(self.node(stage))))
+
+    def ends(self, proc):
+        out, err = proc.communicate(timeout=START_S)
+        return proc.returncode, out.splitlines(), err
 
     def listening(self, stage, proc):
         """Wait until the stage listens or has ended, and lead its relay to it. Returns what it said."""
@@ -198,6 +269,131 @@ class MacChain(unittest.TestCase):
         for hop in self.relays.values():
             self.assertGreaterEqual(hop.forward, rows * ROW)
             self.assertLess(hop.forward, rows * ROW * 1.5 + 100_000)
+
+    def test_the_nodes_commands_answer_a_question(self):
+        """All three stages by the node's own commands; one answer in a file, and one as it comes."""
+        self.node_serves()
+        ids, digests, end = self.chats["question", "low"]
+        prompt = next(ids for name, effort, ids in self.asked if (name, effort) == ("question", "low"))
+        ask = [*self.node(0), *self.asking(self.question)]
+        file = self.root / "whole.jsonl"
+        rc, out, err = self.ends(self.run_program([*ask, "--out", file], stream="1"))  # a file is for whole answers
+        self.assertEqual((rc, out), (0, []), err)
+        [line] = file.read_text().splitlines()
+        self.assertEqual(self.answer(line), (ids, digests, end))
+        record = json.loads(line)
+        for key, value in {"prompt_id": "r", "effort": "low", "max_new": MAX_NEW, "n_prompt": len(prompt),
+                           "prompt_sha256": sha_of(prompt)}.items():
+            self.assertEqual(record[key], value, key)
+        self.assertLessEqual(set(OPTIONS["output"]["answer"]), set(record))
+
+        rc, out, err = self.ends(self.run_program(ask, stream="1"))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual([json.loads(line) for line in out[:-1]], ids)
+        self.assertEqual(self.answer(out[-1]), (ids, digests, end))
+        rc, out, err = self.ends(self.run_program(ask, stream="0"))
+        self.assertEqual((rc, [self.answer(line) for line in out]), (0, [(ids, digests, end)]), err)
+
+    def test_an_answer_that_cannot_be_written_is_not_a_success(self):
+        self.node_serves()
+        file = self.root / "full.jsonl"
+        proc = self.run_program([*self.node(0), *self.asking(self.question), "--out", file], room=0)
+        rc, out, err = self.ends(proc)
+        self.assertEqual((rc, out, file.read_text()), (1, [], ""), err)
+        self.assertIn(f"cannot write to {file}", err)
+
+    def test_a_token_is_out_before_the_next_one_is_there(self):
+        """The link falls silent inside the first of two answers: its tokens so far are out, and the run ends there."""
+        self.node_serves()
+        ids = self.chats["question", "low"][0]
+        self.assertGreater(len(ids), 4)
+        relay = self.relays[1]
+        relay.delay = 0.1  # each way, so that the second token is still away when the first is read
+        driver = self.run_program([*self.node(0), *self.asking(self.questions)], stream="1")
+        first = driver.stdout.readline()
+        relay.stalled.set()
+        threading.Timer(4, relay.stalled.clear).start()  # a link is dead after 3 s of silence
+        rc, out, err = self.ends(driver)
+        self.assertEqual(rc, 3, err)
+        out = [json.loads(line) for line in (first, *out)]
+        self.assertLess(len(out), len(ids))
+        self.assertEqual(out, ids[:len(out)])
+        [failure] = [json.loads(line) for line in err.splitlines() if line.startswith('{"prompt_id"')]
+        self.assertEqual((failure["prompt_id"], failure["generated"]), ("question", len(out)))
+
+    def test_prompts_are_the_checkpoints_own_template(self):
+        """Token for token its render, at both efforts; the answers equal one process over those tokens."""
+        self.node_serves()
+        file = self.root / "chats.jsonl"
+        for effort in ("low", "high"):  # two runs of the node's answer gate share a file
+            rc, out, err = self.ends(self.run_program([*self.node(0), *self.asking(self.questions, effort), "--out", file]))
+            self.assertEqual((rc, out), (0, []), err)
+        rows = {(row["prompt_id"], row["effort"]): row for row in map(json.loads, file.read_text().splitlines())}
+        self.assertEqual({key: row["prompt_sha256"] for key, row in rows.items()},
+                         {(name, effort): sha_of(ids) for name, effort, ids in self.asked})
+        self.assertEqual({key: (row["ids"], row["digests"], row["end"]) for key, row in rows.items()}, self.chats)
+
+    def test_answers_of_another_run_are_not_continued(self):
+        self.node_serves()
+        file = self.root / "kept.jsonl"
+        ask = [*self.node(0), *self.asking(self.question), "--out", file]
+        self.assertEqual(self.ends(self.run_program(ask))[:2], (0, []))
+        kept = file.read_text()
+        self.assertEqual(self.ends(self.run_program(ask))[:2], (0, []))  # answered already
+        self.assertEqual(file.read_text(), kept)
+        other = json.loads(kept)
+        other["run"]["stop"] = [1]
+        hashed = self.root / "hashed.jsonl"
+        hashed.write_text(json.dumps(json.loads(self.question.read_text()) | {"render": {"low": {"ids_sha256": "0" * 64}}}) + "\n")
+        for text, argv, message in (
+            (json.dumps(other) + "\n", ask, "this run's [95]"),
+            (kept, [*self.node(0), *self.asking(self.question, limit=MAX_NEW + 1), "--out", file], "answered with max_new"),
+            ("", [*self.node(0), *self.asking(hashed), "--out", file], "r low"),
+        ):
+            with self.subTest(message=message):
+                file.write_text(text)
+                rc, out, err = self.ends(self.run_program(argv))
+                self.assertEqual((rc, out), (5, []), err)
+                self.assertIn(message, err)
+                self.assertNotIn("loaded in", err)  # refused before the model loads
+                self.assertEqual(file.read_text(), text)
+
+    def test_every_option_of_the_list_and_no_other(self):
+        """Refused by name before anything is opened, whatever the switch says; what is taken gets as far as the switch."""
+        every, asks = OPTIONS["every_stage"], OPTIONS["stage_0_asks_one_of"]
+        value = {"--stage-cuts": OPTIONS["stage_cuts"], "--listen": "7611", "--peer": "far:7611", "--up-wait": "9",
+                 "--max-new": "8", "--efforts": "low,high", "--tokens": "1,2;3"}
+        places = [(stage, place["needs"], []) for stage, place in enumerate(OPTIONS["stages"]) if stage]
+        places += [(0, [*OPTIONS["stages"][0]["needs"], ask, *more["needs"]], more["takes"]) for ask, more in asks.items()]
+        words = {*every["needs"], *every["takes"], "--run", "--rows", "--weights", "--only", "--max-context", *asks}
+        words |= {w for _, needs, takes in places for w in (*needs, *takes)}
+        runs = []
+        for stage, needs, takes in places:
+            needs, takes = [*every["needs"], *needs], [*every["takes"], *takes]
+            value |= {"--stage": str(stage), "--layers": OPTIONS["stages"][stage]["layers"]}
+
+            def argv(options, value=dict(value)):
+                return [x for option in options for x in (option, value.get(option, "/nonexistent"))]
+
+            runs.append((75, "switched off", argv([*needs, *takes])))
+            runs.append((75, "switched off", argv(needs)))
+            for option in {*needs} - {"--stage"} - ({"--listen", "--peer"} if stage != 1 else set()):
+                runs.append((64, "needs --", argv([n for n in needs if n != option])))
+            for option in words - {*needs, *takes}:
+                said = "--" if option in asks and not stage else option  # both ways to ask: one of them is named
+                runs.append((64, f"stage {stage} of the chain takes no {said}", argv([*needs, option])))
+            for option, wrong in (
+                ("--layers", OPTIONS["stages"][(stage + 1) % 3]["layers"]), ("--layers", "0-47"), ("--stage-cuts", "16"),
+                ("--stage-cuts", "15,32"), ("--stage-cuts", "16,32,40"), ("--up-wait", "0"),
+                *((("--efforts", "medium"), ("--efforts", "low,low"), ("--max-new", "0")) if "--efforts" in takes else ()),
+            ):
+                runs.append((64, f"{option} ", argv([*needs, option], value | {option: wrong})))
+        for code, message, arguments in runs:
+            with self.subTest(message=message, arguments=" ".join(arguments)):
+                proc = self.run_program(arguments, switch="0")
+                out, err = proc.communicate(timeout=START_S)
+                self.assertEqual((proc.returncode, out), (code, ""), err)
+                self.assertIn(message, err)
 
     def test_delay_changes_no_token(self):
         for relay in self.relays.values():
@@ -309,6 +505,9 @@ class MacChain(unittest.TestCase):
             (0, "with commas between, not 1" + "0" * 24, {"tokens": "1" + "0" * 24}),
             (0, "--tokens has a prompt without ids: ,", {"tokens": "1;,;2"}),
             (0, "--tokens names no prompt", {"tokens": ";"}),
+            (0, "needs --tokens or --prompts", {"tokens": None}),
+            (1, "stage 1 of the chain holds layers 16-31, not --layers 0-23", {"layers": "0-23"}),
+            (2, "the chain is cut at 16,32, not --stage-cuts 24", {"stage_cuts": "24"}),
             (0, "--peer takes HOST:PORT", {"peer": "7611"}),
             (1, "--listen takes an address with a port", {"listen": "127.0.0.1:70000"}),
         ]
