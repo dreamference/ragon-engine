@@ -448,6 +448,23 @@ class StageCli(unittest.TestCase):
                         self.assertIn("model manifest", said)
                         self.assertFalse(opens.exists(), "a session was opened")
 
+    def test_the_memory_reading_is_the_tests_own(self):
+        """What other programs hold on this machine decides no case here: the program reads what the test gives it."""
+        dirs = self.stores(3, "full")
+        pair, chain = self.launcher(dirs[:2], [2]), self.launcher(dirs, [1, 3])
+        # A 64-byte plan rounds up to one MiB. The chain keeps 16 GiB free on a Mac; elsewhere a stage keeps 10 GiB.
+        kept = 16384 if sys.platform == "darwin" else 10240
+        for launch, last, switches, reserve in ((pair, 1, PAIR_ON, 10240), (chain, 2, CHAIN_ON, kept)):
+            for free, code in ((reserve, 75), (reserve + 1, 0)):
+                with self.subTest(switches=switches, free=free):
+                    reading = {"FIXTURE_HOST_MIB": str(free)}
+                    stage = launch(last, "--preflight-only", switches={**switches, **reading})
+                    _, stderr = stage.communicate(timeout=10)
+                    self.assertEqual(stage.returncode, code, stderr)
+                    if code:
+                        self.assertIn(f"must leave {reserve} MiB available, but only {free} MiB is available: "
+                                      "short by 1 MiB", stderr)
+
     def test_windows_memory_preflight(self):
         dirs = self.stores(2, "pack")
         # A 64-byte plan rounds up to one MiB. The fake system reports 8 KiB pages.
