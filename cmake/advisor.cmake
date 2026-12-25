@@ -91,7 +91,11 @@ if(Python3_FOUND)
   add_test(NAME advisor_packed_load COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/packed_load.py
            $<TARGET_FILE:ragon-packed-load-tests>)
   add_test(NAME advisor_pair_switch COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/test_advisor_pair_launch.py)
-  add_test(NAME advisor_packed_scripts COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/test_advisor_packed_scripts.py)
+  add_executable(ragon-program-standin tests/program_standin.cpp)
+  target_compile_features(ragon-program-standin PRIVATE cxx_std_20)
+  add_test(NAME advisor_packed_scripts COMMAND ${Python3_EXECUTABLE}
+           ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/test_advisor_packed_scripts.py $<TARGET_FILE:ragon-program-standin>)
+  set_tests_properties(advisor_packed_scripts PROPERTIES SKIP_RETURN_CODE 77)  # no PowerShell
 endif()
 if(CMAKE_SYSTEM_NAME MATCHES "^(Linux|Darwin)$")
   # Exercise the actual CLI with a four-layer CPU model when its tokenizer dependencies are available.
