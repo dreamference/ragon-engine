@@ -27,6 +27,24 @@ bool await(Link& link, uint32_t session, Kind want, Ms deadline, std::string* wh
   return false;
 }
 
+// Ends the connection and waits for the dialer's next one.
+void reconnects(Link& link, const CheckConfig& cfg, CheckResult* r) {
+  for (int i = 0; i < cfg.reconnects && !r->lost; ++i) {
+    const uint64_t before = link.stats().connections;
+    const auto t0 = Clock::now();
+    link.abort_epoch(link.epoch());
+    while (link.stats().connections == before && ms_since(t0) < double(cfg.reconnect_deadline.count())) {
+      std::this_thread::sleep_for(Ms(1));
+    }
+    if (link.stats().connections == before) {
+      r->lost = true;
+      r->lost_why = "no reconnect within " + std::to_string(cfg.reconnect_deadline.count()) + " ms";
+    } else {
+      r->reconnect_ms.push_back(ms_since(t0));
+    }
+  }
+}
+
 uint64_t wire_total(const LinkStats& s) { return s.tcp_bytes_sent + s.tcp_bytes_received; }
 
 void steps(Link& link, uint32_t row_bytes, uint32_t rows, const CheckConfig& cfg,
@@ -162,6 +180,7 @@ CheckResult measure(Link& link, uint32_t row_bytes, const CheckConfig& cfg) {
   h.kind = Kind::Close;
   h.rows = 0;
   link.send(epoch, h, {}, Ms(1000));
+  if (!r.lost) reconnects(link, cfg, &r);
   return r;
 }
 

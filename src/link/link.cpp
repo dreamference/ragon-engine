@@ -4,6 +4,8 @@
 #include <linux/tcp.h>
 #elif !defined(_WIN32)
 #include <netinet/tcp.h>
+#else
+#include <mstcpip.h>
 #endif
 
 #include <openssl/err.h>
@@ -359,6 +361,15 @@ LinkStats Link::stats() const {
     if (getsockopt(conn_fd_, IPPROTO_TCP, TCP_CONNECTION_INFO, &ti, &len) == 0) {
       s.tcp_bytes_sent = ti.tcpi_txbytes - ti.tcpi_txretransmitbytes;  // Darwin counts a byte again when it repeats it
       s.tcp_bytes_received = ti.tcpi_rxbytes;
+    }
+  }
+#elif defined(_WIN32)
+  if (conn_fd_ != net::invalid) {
+    DWORD version = 0, size = 0;
+    TCP_INFO_v0 ti{};
+    if (WSAIoctl(conn_fd_, SIO_TCP_INFO, &version, sizeof(version), &ti, sizeof(ti), &size, nullptr, nullptr) == 0) {
+      s.tcp_bytes_sent = ti.BytesOut - ti.BytesRetrans;  // as on a Mac
+      s.tcp_bytes_received = ti.BytesIn;
     }
   }
 #endif

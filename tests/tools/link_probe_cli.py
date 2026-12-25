@@ -40,7 +40,7 @@ class LinkProbe(unittest.TestCase):
 
     def test_a_chain_row_and_the_round_trip_of_each_phase(self):
         row = ["--row-bytes", "20480"]
-        done = self.measured(row, [*row, "--idle", "1.2"])
+        done = self.measured(row, [*row, "--idle", "1.2", "--reconnects", "5"])
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         got = json.loads(done.stdout)
         for name, rows in (("step_1row", 1), ("step_4rows", 4)):
@@ -50,11 +50,30 @@ class LinkProbe(unittest.TestCase):
         for phase in ("ping_idle", "ping_load"):
             self.assertGreaterEqual(got[phase]["n"], 1)
             self.assertGreater(got[phase]["p50_ms"], 0)
+        self.assertEqual(got["reconnect"]["n"], 5)
+        self.assertGreater(got["reconnect"]["p50_ms"], 0)
+        self.assertIsNone(got["lost"])
 
     def test_the_pair_row_without_options(self):
         got = json.loads(self.measured().stdout)
         self.assertGreater(got["step_1row"]["wire_bytes"], 32768)
         self.assertNotIn("ping_idle", got)
+        self.assertNotIn("reconnect", got)
+
+    def test_a_stage_that_ends_is_a_loss(self):
+        stage = subprocess.Popen(
+            [PROBE, "serve", "--listen", "127.0.0.1:0", *self.side(1)], stdout=subprocess.PIPE, text=True
+        )
+        port = stage.stdout.readline().split(" on port ")[1].split()[0]
+        run = [PROBE, "check", "--to", f"127.0.0.1:{port}", *self.side(0), "--json"]
+        with subprocess.Popen([*run, "--seconds", "20"], stdout=subprocess.PIPE, text=True) as check:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                check.wait(timeout=3)
+            stage.kill()
+            stage.communicate()
+            got = json.loads(check.communicate(timeout=40)[0])
+        self.assertEqual((check.returncode, got["verdict"]), (4, "refused"))
+        self.assertTrue(got["lost"])
 
     def test_two_row_sizes_do_not_connect(self):
         done = self.measured(["--row-bytes", "20480"])

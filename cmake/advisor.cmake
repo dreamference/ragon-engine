@@ -131,12 +131,15 @@ if(CMAKE_SYSTEM_NAME MATCHES "^(Linux|Darwin)$")
   add_test(NAME link_temp_dir COMMAND ${CMAKE_COMMAND} -DPROG=$<TARGET_FILE:ragon-link-tests> -DARG=keys
            -DWORK=${CMAKE_CURRENT_BINARY_DIR}/temp_dir_link -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/temp_dir_check.cmake)
 endif()
-if(UNIX)
-  add_executable(ragon-link-probe tools/ragon_link_probe.cpp)
-  target_link_libraries(ragon-link-probe PRIVATE ragon_link)
-  if(Python3_FOUND AND PAIR_KEYGEN)
-    add_test(NAME link_probe_cli COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/link_probe_cli.py
-             $<TARGET_FILE:ragon-link-probe> ${PAIR_KEYGEN})
-    set_tests_properties(link_probe_cli PROPERTIES TIMEOUT 60)
-  endif()
+add_executable(ragon-link-probe tools/ragon_link_probe.cpp)
+target_link_libraries(ragon-link-probe PRIVATE ragon_link)
+if(WIN32)
+  set(LINK_KEYGEN ssh-keygen)  # on PATH: a 32-bit CMake, such as Visual Studio's, cannot see the one in System32
+else()
+  find_program(LINK_KEYGEN ssh-keygen)
+endif()
+if(Python3_FOUND AND LINK_KEYGEN)
+  add_test(NAME link_probe_cli COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/link_probe_cli.py
+           $<TARGET_FILE:ragon-link-probe> ${LINK_KEYGEN})
+  set_tests_properties(link_probe_cli PROPERTIES TIMEOUT 60)
 endif()
