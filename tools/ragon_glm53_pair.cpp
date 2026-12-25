@@ -496,6 +496,9 @@ int main(int argc, char** argv) {
                  std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
                  st.session_bytes() / 1e9);
     return stage == 0 ? drive(a, st, last, plan) : serve(a, st, first, stage, sessions, checkpoint.identity);
+  } catch (const ragon::advisor::Usage& e) {
+    std::fprintf(stderr, "ragon-glm53-pair: %s\n", e.what());
+    return 64;
   } catch (const std::exception& e) {
     std::fprintf(stderr, "ragon-glm53-pair: %s\n", e.what());
     return 2;

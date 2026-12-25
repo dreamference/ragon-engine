@@ -304,6 +304,11 @@ class MacChain(unittest.TestCase):
             (0, "--stage is 0, 1 or 2", {"stage": 3}),
             (0, "--max-new takes a whole number above 0", {"max_new": 0}),
             (0, "--tokens takes IDS", {"tokens": "1,x"}),
+            (0, "with commas between, not 4294967296", {"tokens": "4294967295,4294967296"}),
+            (0, "with commas between, not 4294967297", {"tokens": "1;4294967297"}),
+            (0, "with commas between, not 1" + "0" * 24, {"tokens": "1" + "0" * 24}),
+            (0, "--tokens has a prompt without ids: ,", {"tokens": "1;,;2"}),
+            (0, "--tokens names no prompt", {"tokens": ";"}),
             (0, "--peer takes HOST:PORT", {"peer": "7611"}),
             (1, "--listen takes an address with a port", {"listen": "127.0.0.1:70000"}),
         ]
