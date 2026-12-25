@@ -5,7 +5,7 @@
 // The store is the node's prefix KV tree (core/prefix_kv.hpp) in buffer mode, keyed by the prompt's token ids: the
 // per-position cache (GLM-5.3's DSA latents and indexer keys) in buffers, the recurrent state (KDA states, conv
 // windows, DSA tails) at node ends. A state is the costly part (about 81 MB on stage 0, 72 MB on stage 1, against
-// 15.7 MB of per-position cache per 2,048 tokens), so states are taken on a fixed grid only: every kStride tokens of
+// 62.9 MB of per-position cache per 8,192 tokens), so states are taken on a fixed grid only: every kStride tokens of
 // a prefill. A grid point is a chunk boundary of every prefill (the stride is a multiple of the chunk), so a resumed
 // prompt runs exactly the chunks an uncached run of it runs from there: the tokens are the same, bit for bit.
 //
@@ -38,9 +38,11 @@ size_t plan_with_reuse(size_t planned, size_t budget);
 class PrefixReuse {
  public:
   // Tokens between two state snapshots: while the shared prefix's points are held, a resume loses at most this many
-  // of its tokens (about 16 s of prefill at 129 tokens a second); an evicted point costs one stride more. Halving it
-  // doubles the state bytes per cached token (81 MB per point on stage 0).
-  static constexpr uint32_t kStride = 2048;
+  // of its tokens (about 24 s of prefill at 345 tokens a second); an evicted point costs one stride more. Halving it
+  // doubles the state bytes per cached token (81 MB per point on stage 0): at 8,192 a conversation of 41,000 tokens takes
+  // 686 MiB on stage 0 and 643 MiB on stage 1, and one step of positions more (60 MiB) after another that
+  // begins alike.
+  static constexpr uint32_t kStride = 8192;
 
   // Takes `budget_bytes` of the stage's memory now (StageModel::reuse_region). `stride` must be a multiple of the
   // stage's chunk (max_rows) and of its reuse_align(); throws std::invalid_argument otherwise.

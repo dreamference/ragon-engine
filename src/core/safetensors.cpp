@@ -93,6 +93,8 @@ void MappedFile::read(size_t offset, size_t n, void* dst, int lane) const {
     d += got, offset += got, n -= got;
   }
 }
+
+void MappedFile::release_cache() const {}
 #else
 MappedFile::MappedFile(const std::string& path) {
   fd_ = ::open(path.c_str(), O_RDONLY);
@@ -119,6 +121,12 @@ void MappedFile::read(size_t offset, size_t n, void* dst, int lane) const {
     if (got <= 0) throw std::runtime_error("checkpoint file read failed");
     d += got, offset += size_t(got), n -= size_t(got);
   }
+}
+
+void MappedFile::release_cache() const {
+#ifdef __linux__
+  ::posix_fadvise(fd_, 0, 0, POSIX_FADV_DONTNEED);  // advice: a file system that keeps the pages costs memory, no error
+#endif
 }
 #endif
 
@@ -176,6 +184,10 @@ const TensorView& Checkpoint::get(const std::string& name) const {
   auto it = tensors_.find(name);
   if (it == tensors_.end()) throw std::runtime_error("tensor not in checkpoint: " + name);
   return it->second;
+}
+
+void Checkpoint::release_cache() const {
+  for (const auto& file : files_) file->release_cache();
 }
 
 }  // namespace ragon

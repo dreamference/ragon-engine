@@ -42,6 +42,8 @@ class Glm53StageModel : public StageModel {
   static size_t plan_bytes(const std::string& dir, int first, int last, int max_chunk, int max_context, int sessions,
                            Glm53WeightFormat format, int index = -1, const std::vector<std::string>& local_shards = {},
                            int draft = 0, bool reuse = false);
+  // What the GPU runtime takes beside `device` bytes of the stage's allocations (gpu::runtime_bytes).
+  static size_t runtime_bytes(size_t device);
 #ifdef _WIN32
   // The adapter's dedicated memory in MiB, free of every process's use and in total; -1 when it cannot be read.
   static void dedicated_memory(long* free_mb, long* total_mb);

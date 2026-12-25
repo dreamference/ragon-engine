@@ -3,6 +3,7 @@
 // draft layer, an OPEN that fails midway, the load plan's scratch slots, the head's logits, and what each box of the
 // pair needs to start.
 // Usage: ragon-glm53-admission-tests CONFIG_DIR [plan] (tests/glm53; plan: only the starts, no GPU needed)
+#include <limits>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -366,7 +367,8 @@ void write_real_headers(const std::string& config_dir, const std::string& dir, i
 
 // A box of the pair starts with its plan, its reuse store and the reserve available, and not with 1 MiB less. The plan is
 // the tool's own (StageStart, which the tool fills from its options and starts from) on the pinned model's tensors: 0-23
-// and 24-44, chunks of 512, three drafts a step. The expected numbers were read from the tool's refusals.
+// and 24-44, chunks of 512, plain or three drafts a step, 1,008 MiB for the lists per CPU; the table of docs/glm53-advisor-seq.md section 6. The bytes stand
+// beside them because a start counts whole MiB, and a term smaller than the last one's rest does not move it.
 void starts(const std::string& config_dir) {
   const OwnDir zero, one;
   write_real_headers(config_dir, zero.path, 0, 23);
@@ -376,15 +378,31 @@ void starts(const std::string& config_dir) {
     const char* what;
     int stage;
     Glm53WeightFormat form;
-    int context;
+    int context, draft;
     size_t store_mb;
     long starts_mb;
-  } rows[] = {{"box 0, bf16, a store", 0, kBf16, 65536, 2048, 103993},
-              {"box 0, w8, a store", 0, kW8, 65536, 2048, 100918},
-              {"box 1, bf16, a store", 1, kBf16, 65536, 1712, 108769},
-              {"box 1, w8, a store", 1, kW8, 65536, 1712, 105932},
-              // Drafts alone: four conversations and no replay rows, which would take this start past its last MiB.
-              {"box 1, bf16, drafts alone", 1, kBf16, 65568, 0, 108421}};
+    size_t plan;
+    bool split = false;  // one conversation on every box
+  } rows[] = {{"box 0, bf16, no drafts", 0, kBf16, 65536, 0, 0, 104025, 98340237516},
+              {"box 0, bf16, drafts", 0, kBf16, 65536, 3, 0, 104259, 98585047356},
+              {"box 0, bf16, drafts and a store", 0, kBf16, 65536, 3, 1040, 105309, 99686215996},
+              {"box 1, bf16, no drafts", 1, kBf16, 65536, 0, 0, 104165, 98486823038},
+              {"box 1, bf16, drafts", 1, kBf16, 65536, 3, 0, 110797, 105441352972},
+              {"box 1, bf16, drafts and a store", 1, kBf16, 65536, 3, 704, 110131, 104742527174},
+              {"box 0, w8, no drafts", 0, kW8, 65536, 0, 0, 100919, 95083770324},
+              {"box 0, w8, drafts", 0, kW8, 65536, 3, 0, 101153, 95328580164},
+              {"box 0, w8, drafts and a store", 0, kW8, 65536, 3, 1040, 102203, 96429748804},
+              {"box 1, w8, no drafts", 1, kW8, 65536, 0, 0, 101446, 95636134670},
+              {"box 1, w8, drafts", 1, kW8, 65536, 3, 0, 107933, 102438228188},
+              {"box 1, w8, drafts and a store", 1, kW8, 65536, 3, 704, 107267, 101739402390},
+              // A store without drafts keeps the four conversations, and a split holds one.
+              {"box 1, bf16, a store", 1, kBf16, 65536, 0, 704, 104876, 99232229502},
+              {"box 1, w8, a store", 1, kW8, 65536, 0, 704, 102157, 96381541134},
+              {"box 1, bf16, one conversation", 1, kBf16, 65536, 0, 0, 102927, 97189209130, true},
+              {"box 1, w8, one conversation", 1, kW8, 65536, 0, 0, 100209, 94338520762, true},
+              {"box 1, bf16, one conversation and a store", 1, kBf16, 65536, 0, 704, 103638, 97934615594, true},
+              // Drafts alone: four conversations and no replay rows, which are 128 KiB more. Here that is 1 MiB of start.
+              {"box 1, bf16, drafts, 65,576 tokens", 1, kBf16, 65576, 3, 0, 110798, 105442428332}};
   for (const auto& r : rows) {
     advisor::StageStart s;
     s.dir = r.stage ? one.path : zero.path;
@@ -392,15 +410,59 @@ void starts(const std::string& config_dir) {
     s.first = r.stage ? 24 : 0, s.last = r.stage ? 44 : 23;
     s.max_context = r.context;
     s.weights = r.form;
-    s.draft = 3;
+    s.draft = r.draft;
     s.reuse_bytes = r.store_mb << 20;
+    s.split = r.split;
     const size_t plan = s.plan();
     const std::string less = advisor::refuse_load(r.starts_mb - 1, plan);
     check(advisor::refuse_load(r.starts_mb, plan).empty() && less.find("short by 1 MiB") != std::string::npos,
           std::string(r.what) + " starts with " + std::to_string(r.starts_mb) + " MiB available and not with 1 less; it plans " +
               std::to_string(plan) + " bytes for " + std::to_string(s.sessions()) + " conversations: " + less);
-    std::printf("%s: %zu bytes, %d conversations\n", r.what, plan, s.sessions());
+    // The largest whole MiB of store that fits beside the plan without the runtime's part: adding that part wraps.
+    advisor::StageStart most = s;
+    most.reuse_bytes = 0;
+    most.reuse_bytes = (std::numeric_limits<size_t>::max() - most.plan() - (size_t(1) << 20)) >> 20 << 20;
+    bool over = false;
+    try {
+      std::printf("%s, %zu MiB of store: %zu bytes\n", r.what, most.reuse_bytes >> 20, most.plan());
+    } catch (const std::overflow_error&) {
+      over = true;
+    }
+    check(over, std::string(r.what) + ": a store that leaves no room for the runtime's memory in a size_t is refused");
+    check(plan == r.plan, std::string(r.what) + " plans " + std::to_string(r.plan) + " bytes, not " + std::to_string(plan));
+    std::printf("%s: %zu bytes, %d conversations, starts with %zu MiB\n", r.what, plan, s.sessions(),
+                ((plan - 1) >> 20) + 1 + size_t(advisor::kStartReserveMb));
   }
+}
+
+long meminfo_kb(const std::string& name) {
+  std::ifstream f("/proc/meminfo");
+  std::string key, rest;
+  for (long kb; f >> key >> kb; std::getline(f, rest))
+    if (key == name + ":") return kb;
+  return -1;
+}
+
+// What the driver keeps of its own for a block is what a start plans for it, on a GPU whose memory is the host's:
+// VmallocUsed before and after 4 GiB. The least of three, because other processes share the counter.
+void runtime_term() {
+  size_t free = 0, total = 0;
+  if (gpu::own_memory(&free, &total) == gpu::kSuccess && total) return;
+  const size_t block = size_t(4) << 30, none = advisor::Glm53StageModel::runtime_bytes(0);
+  const long planned = long((advisor::Glm53StageModel::runtime_bytes(block) - none) >> 20);
+  void* first = nullptr;  // the context's own allocations come with it
+  check(gpu::device_alloc(&first, 4096) == gpu::kSuccess, "a first allocation");
+  long least = 1 << 20;
+  for (int i = 0; i < 3; ++i) {
+    const long before = meminfo_kb("VmallocUsed");
+    void* p = nullptr;
+    check(gpu::device_alloc(&p, block) == gpu::kSuccess, "a block of 4 GiB");
+    least = std::min(least, (meminfo_kb("VmallocUsed") - before) / 1024);
+    gpu::device_free(p);
+  }
+  gpu::device_free(first);
+  check(least <= planned && least >= planned / 4, "the driver keeps " + std::to_string(least) +
+                                                      " MiB for a block of 4 GiB, planned " + std::to_string(planned));
 }
 
 }  // namespace
@@ -415,6 +477,7 @@ int main(int argc, char** argv) {
     if (plan_only) {
       starts(config_dir);
     } else {
+      runtime_term();
       draft_only_scratch(c);
       for (const bool reuse : {false, true}) failed_open(c, reuse);
       leaves_working_directory(c, config_dir);

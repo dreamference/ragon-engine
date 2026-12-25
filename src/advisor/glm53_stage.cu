@@ -86,6 +86,8 @@ size_t Glm53StageModel::plan_bytes(const std::string& dir, int first, int last, 
          (st.draft ? size_t(max_chunk) * cfg.hidden * 2 : 0);
 }
 
+size_t Glm53StageModel::runtime_bytes(size_t device) { return gpu::runtime_bytes(device); }
+
 #ifdef _WIN32
 void Glm53StageModel::dedicated_memory(long* free_mb, long* total_mb) {
   size_t free = 0, total = 0;
@@ -373,7 +375,7 @@ void Glm53StageModel::reuse_restore(uint32_t id, const std::vector<PrefixKvTree:
     }
   }
   check(gpu::device_sync(), "reuse restore");
-  check(gpu::last_error(), "reuse restore");  // a replay's failed launch is only in the thread's last error
+  check(gpu::last_error(), "reuse restore");  // a failure that no call above returned
   s.pos = n;
 } catch (...) {
   // The caller closes the session: no copy may still write to it. The runtime also keeps a failed call as the thread's
