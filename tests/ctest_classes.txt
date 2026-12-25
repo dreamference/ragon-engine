@@ -132,6 +132,7 @@ host metal_admit_reserve
 host metal_start_plan
 host metal_start_wait
 host metal_ane
+host metal_spec_block
 host metal_compare metal
 gpu metal_flash_next metal
 gpu metal_flash_next_layers metal
