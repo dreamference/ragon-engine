@@ -72,6 +72,7 @@
 /tests/metal_gpu_support_tests.cpp            @dreamference/engine
 /scripts/advisor_packed_half.ps1 @dreamference/engine
 /scripts/advisor_packed_fixtures.ps1 @dreamference/engine
+/scripts/advisor_packed_pair.ps1 @dreamference/engine
 /tests/tools/test_advisor_packed_scripts.py @dreamference/engine
 /src/advisor/packed_half.cpp @dreamference/engine
 /src/advisor/packed_half.hpp @dreamference/engine
