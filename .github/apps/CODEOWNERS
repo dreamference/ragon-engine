@@ -116,6 +116,8 @@
 /src/backend/error.hpp @dreamference/engine
 /src/backend/device_blocks.hpp @dreamference/engine
 /src/backend/metal/memory_error.hpp @dreamference/engine
+/src/advisor/stage_start.hpp @dreamference/engine
+/tests/device_fixture/backend/runtime.hpp @dreamference/engine
 /bench/glm53_linear/bench.cu @dreamference/engine
 /bench/glm53_linear/bench_faults.py @dreamference/engine
 /bench/glm53_linear/bench_fixture.cpp @dreamference/engine
