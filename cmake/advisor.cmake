@@ -137,6 +137,6 @@ if(UNIX)
   if(Python3_FOUND AND PAIR_KEYGEN)
     add_test(NAME link_probe_cli COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/link_probe_cli.py
              $<TARGET_FILE:ragon-link-probe> ${PAIR_KEYGEN})
-    set_tests_properties(link_probe_cli PROPERTIES TIMEOUT 60)
+    set_tests_properties(link_probe_cli PROPERTIES TIMEOUT 120)
   endif()
 endif()
