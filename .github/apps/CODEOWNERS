@@ -96,6 +96,12 @@
 /tests/glm53/packed_reference.py @dreamference/engine
 /tests/glm53/packed_half_reference.zip @dreamference/engine
 /tests/packed_half_tests.cpp @dreamference/engine
+/src/advisor/packed_stage.hpp @dreamference/engine
+/src/advisor/packed_chain.hpp @dreamference/engine
+/tests/packed_cpu.hpp @dreamference/engine
+/tests/packed_chain_tests.cpp @dreamference/engine
+/tests/packed_chain_gpu_tests.cu @dreamference/engine
+/tests/tools/packed_chain.py @dreamference/engine
 /tests/packed_half_gpu_tests.cu @dreamference/engine
 /tests/packed_gpu_tests.cu @dreamference/engine
 /tests/packed_ops_cases.hpp @dreamference/engine

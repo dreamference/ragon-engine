@@ -1,0 +1,164 @@
+"""Run the two packed halves as a chain on small packs: against the reference, over the link, and through a loss.
+
+packed_chain.py PROBE SSH_KEYGEN    everything on this machine
+packed_chain.py --packs DIR         only write the two packs, the jobs and their pins, for a run over two machines
+"""
+
+import hashlib
+import json
+import random
+import re
+import subprocess
+import sys
+import tempfile
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from packed_fixture import half
+from packed_half import COMMITTED, TOKENS
+
+RNG = random.Random(208)
+# Prompts of 1, 5 and 26 tokens: less than a chunk of five, one, and more than five. The last fills the context of 64.
+JOBS = [
+    {"id": f"p{n}", "tokens": (TOKENS + RNG.choices(range(64), k=26))[:n], "max_new": new}
+    for n, new in ((1, 12), (5, 20), (26, 24), (40, 24))
+]  # fmt: skip
+
+
+def packs(root):
+    pins = []
+    for stage in (0, 1):
+        pack = root / f"pack{stage}"
+        pack.mkdir()
+        pins.append(half(pack, stage, 16))
+    (root / "jobs.jsonl").write_text(lines(JOBS))
+    (root / "pins.json").write_text(json.dumps(pins))
+    return pins
+
+
+def lines(jobs):
+    return "".join(json.dumps(j) + "\n" for j in jobs)
+
+
+def answers(text):
+    return {a["id"]: a for a in map(json.loads, text.splitlines())}
+
+
+def same(got, want):
+    """The tokens, and the digest of every row of logits they were picked from."""
+    return all(got[k] == want[k] for k in ("ids", "digests", "end"))
+
+
+class Chain:
+    def __init__(self, probe, keygen, root):
+        self.probe, self.root, self.pins = probe, root, packs(root)
+        self.started = []
+        for name in ("a", "b"):
+            subprocess.run([keygen, "-q", "-t", "ed25519", "-N", "", "-C", name, "-f", root / name], check=True)  # fmt: skip
+
+    def run(self, *args, jobs=()):
+        return subprocess.run([self.probe, *args], input=lines(jobs), capture_output=True, text=True, check=False)  # fmt: skip
+
+    def single(self, jobs):
+        done = self.run("single", self.root / "pack0", self.pins[0], self.root / "pack1", self.pins[1], jobs=jobs)  # fmt: skip
+        assert done.returncode == 0, done
+        return answers(done.stdout)
+
+    def serve(self, port=0, *dies):
+        stage = subprocess.Popen(
+            [self.probe, "serve", self.root / "pack1", self.pins[1], f"127.0.0.1:{port}", self.root / "b", self.root / "a.pub", *dies],
+            stdout=subprocess.PIPE, text=True,
+        )  # fmt: skip
+        self.started.append(stage)
+        return stage, int(re.search(r"on port (\d+)", stage.stdout.readline())[1])
+
+    def drive(self, port):
+        driver = subprocess.Popen(
+            [self.probe, "drive", self.root / "pack0", self.pins[0], f"127.0.0.1:{port}", self.root / "a", self.root / "b.pub"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        )  # fmt: skip
+        self.started.append(driver)
+        return driver
+
+
+def ask(driver, job):
+    driver.stdin.write(lines([job]))
+    driver.stdin.flush()
+    return json.loads(driver.stdout.readline())
+
+
+def over_the_link(chain):
+    want = chain.single(JOBS)
+    assert [len(want[j["id"]]["ids"]) for j in JOBS] == [j["max_new"] for j in JOBS], want
+    assert len({t for a in want.values() for t in a["ids"]}) > 8, "the answers show nothing"
+    stage, port = chain.serve()
+    # The first driver goes away between two answers. The second finds the one conversation free.
+    for jobs in (JOBS[:2], JOBS):
+        driver = chain.drive(port)
+        got = {j["id"]: ask(driver, j) for j in jobs}
+        bad = ask(driver, {"id": "bad", "tokens": [64], "max_new": 1})
+        assert bad["error"] == "bad_job" and "vocabulary" in bad["why"], bad
+        long = ask(driver, JOBS[3] | {"id": "long", "max_new": 30})
+        assert "context" in long.get("why", ""), long
+        assert all(same(got[j["id"]], want[j["id"]]) for j in jobs), (got, want)
+        driver.kill()
+        driver.wait()
+    stage.kill()
+    stage.wait()
+    return "the chain gives the single process's tokens and digests, for two drivers in turn"
+
+
+def stage_lost(chain):
+    """Stage 1 dies inside a prompt and inside the decode steps; the same driver goes on with the one that follows."""
+    want = chain.single(JOBS)
+    job = JOBS[2]
+    prompt_runs = -(-len(job["tokens"]) // 5)
+    stage, port = chain.serve(0, str(prompt_runs - 2))
+    driver = chain.drive(port)
+    for dies in (str(prompt_runs + 9), None):
+        lost = ask(driver, job)
+        assert "ids" not in lost and lost["error"] == "advisor_peer_lost", lost
+        assert stage.wait() == 9
+        stage, _ = chain.serve(port, *([dies] if dies else []))
+    after = ask(driver, job)
+    assert same(after, want[job["id"]]), (after, want)
+    driver.stdin.close()
+    assert driver.wait() == 0
+    stage.kill()
+    stage.wait()
+    return "a stage lost in the prompt and in the decode steps fails that answer only; the next is right"
+
+
+def references(chain):
+    with zipfile.ZipFile(COMMITTED) as archive:
+        archive.extractall(chain.root / "references")
+    said = []
+    for stage, name in enumerate(("front", "back")):
+        reference = chain.root / "references" / name
+        digest = hashlib.sha256((reference / "reference.json").read_bytes()).hexdigest()
+        done = chain.run("rows", chain.root / f"pack{stage}", str(stage), chain.pins[stage], reference, digest)  # fmt: skip
+        assert done.returncode == 0, (name, done.stderr)
+        said.append(f"{name}: {done.stdout.strip()}")
+    return "; ".join(said)
+
+
+def main():
+    if sys.argv[1] == "--packs":
+        packs(Path(sys.argv[2]))
+        return
+    probe, keygen = sys.argv[1:3]
+    with tempfile.TemporaryDirectory() as tmp:
+        chain = Chain(probe, keygen, Path(tmp))
+        try:
+            with ThreadPoolExecutor() as pool:
+                for said in pool.map(lambda case: case(chain), (references, over_the_link, stage_lost)):
+                    print(said)
+        finally:
+            for process in chain.started:
+                process.kill()
+                process.wait()
+
+
+if __name__ == "__main__":
+    main()

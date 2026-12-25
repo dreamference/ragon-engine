@@ -248,7 +248,8 @@ inline void require_model_run(const Geometry& geometry, size_t tokens) {
   check(geometry.heads == 64 && geometry.budget == 512 && geometry.chosen == 8, "config.json is not the model's");
 }
 
-struct HalfPlan {
+// How a half runs: checked against the pack before anything is allocated.
+struct StagePlan {
   // The longest prompt chunk. Windows resets a GPU whose kernel runs for 2 seconds. On a DGX Spark all kernels of one
   // real-width layer take about 0.6 seconds together for 32 rows.
   static constexpr int kChunk = 32;
@@ -256,19 +257,27 @@ struct HalfPlan {
   Geometry geometry;
   size_t context;
   int chunk;
+
+  StagePlan(const PackedHalf& half, const Json& config, size_t context, int chunk)
+      : geometry(Geometry::read(config)), context(context), chunk(chunk) {
+    check(chunk >= 1 && chunk <= kChunk && size_t(chunk) <= context, "invalid chunk or context");
+    const ShapeCheck shapes(half, geometry);
+    check_extents(half, geometry, context, chunk);
+  }
+};
+
+struct HalfPlan : StagePlan {
   size_t host_bytes = 0;  // rows, reference arrays and router tables held in host memory at once
 
   HalfPlan(const PackedHalf& half, const Json& config, const Reference& ref, size_t context, int chunk, Scope scope)
-      : geometry(Geometry::read(config)), context(context), chunk(chunk) {
+      : StagePlan(half, config, context, chunk) {
     const size_t tokens = ref.tokens.size();
-    check(chunk >= 1 && chunk <= kChunk && tokens <= context, "invalid chunk or context");
+    check(tokens <= context, "invalid chunk or context");
     if (scope == Scope::box) require_model_run(geometry, tokens);
-    const ShapeCheck shapes(half, geometry);
     if (!half.stage) {
       const int vocabulary = int(half.tensors.at("model.language_model.embed_tokens.weight").shape.at(0));
       for (int t : ref.tokens) check(t >= 0 && t < vocabulary, "token outside vocabulary");
     }
-    check_extents(half, geometry, context, chunk);
     arrays(half, ref);
   }
 
