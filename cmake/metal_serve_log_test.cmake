@@ -44,3 +44,6 @@ add_test(NAME metal_spec_block COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOU
          $<TARGET_FILE:ragon-metal-serve-standin>)
 add_test(NAME metal_chunk COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/metal_chunk_test.py
          $<TARGET_FILE:ragon-metal-serve-standin>)
+add_test(NAME metal_structured COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/metal_structured_test.py
+         $<TARGET_FILE:ragon-metal-serve-standin>)
+set_tests_properties(metal_structured PROPERTIES SKIP_RETURN_CODE 77)  # a build without the grammar library

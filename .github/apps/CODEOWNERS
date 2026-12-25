@@ -172,6 +172,7 @@
 /tests/metal_ane_test.py @dreamference/engine
 /tests/metal_spec_block_test.py @dreamference/engine
 /tests/metal_chunk_test.py @dreamference/engine
+/tests/metal_structured_test.py @dreamference/engine
 /tests/metal_standin/ @dreamference/engine
 /src/core/glm53/w8.cu @dreamference/engine
 /src/core/glm53/w8.cuh @dreamference/engine
