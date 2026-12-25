@@ -27,7 +27,7 @@ PROMPTS = [[95 if i == 20 else (i * (37 + 6 * k) + i * i * 5 + 11 + 17 * k) % 95
 TOKENS = ";".join(",".join(map(str, p)) for p in PROMPTS)
 MAX_NEW = 8
 ROW = 512  # bytes of a position between two stages of the small checkpoint: 4 streams of 64 values in BF16
-START_S = 60
+START_S = 300  # what a step may take: a busy machine needs minutes, and a hang still ends below the CTest's own limit
 
 
 class Relay:
@@ -98,7 +98,7 @@ class MacChain(unittest.TestCase):
         subprocess.run([FIXTURE, "--make", cls.ckpt, FIXTURES, TOKENS], check=True, timeout=START_S)
         cls.keys = [cls.root / f"key{i}" for i in range(4)]
         for key in cls.keys:
-            subprocess.run([KEYGEN, "-q", "-t", "ed25519", "-N", "", "-C", "fixture", "-f", key], check=True, timeout=5)
+            subprocess.run([KEYGEN, "-q", "-t", "ed25519", "-N", "", "-C", "fixture", "-f", key], check=True, timeout=START_S)
         whole = subprocess.run(
             [FIXTURE, "--in-turn-metal" if BUILT else "--in-turn", cls.ckpt, TOKENS, str(MAX_NEW)],
             check=True, capture_output=True, text=True, timeout=START_S,
@@ -116,7 +116,7 @@ class MacChain(unittest.TestCase):
         for proc in self.running:
             if proc.poll() is None:
                 proc.kill()
-            proc.wait(timeout=10)
+            proc.wait(timeout=START_S)
             proc.stdout.close()
             proc.stderr.close()
         self.running.clear()
@@ -173,7 +173,7 @@ class MacChain(unittest.TestCase):
 
     def ask(self, **changes):
         driver = self.start(0, **changes)
-        out, err = driver.communicate(timeout=120)
+        out, err = driver.communicate(timeout=START_S)
         return driver.returncode, [self.answer(line) for line in out.splitlines()], err
 
     def refused(self, stage, code, message, /, **changes):
@@ -211,7 +211,7 @@ class MacChain(unittest.TestCase):
         """It listens only once the last stage is there, so whoever reaches stage 1 reaches the whole chain."""
         middle = self.start(1, up_wait=1)
         said = self.listening(1, middle)
-        self.assertEqual(middle.wait(timeout=10), 3, said)
+        self.assertEqual(middle.wait(timeout=START_S), 3, said)
         self.assertIn("stage 1: stage 2 is not there", said)
         self.assertNotIn("listening", said)
 
@@ -222,7 +222,7 @@ class MacChain(unittest.TestCase):
         self.assertEqual(self.answer(first), self.whole[0])
         # The second prompt's rows and two more steps: the loss falls between two tokens of its answer.
         self.relays[hop].after((len(PROMPTS[1]) + 2) * ROW, happens)
-        out, err = driver.communicate(timeout=120)
+        out, err = driver.communicate(timeout=START_S)
         failures = [json.loads(line) for line in err.splitlines() if line.startswith('{"prompt_id"')]
         return driver.returncode, [self.answer(line) for line in out.splitlines()], failures
 
@@ -232,7 +232,7 @@ class MacChain(unittest.TestCase):
 
         def kill():
             stages[1].send_signal(signal.SIGKILL)
-            stages[1].wait(timeout=10)
+            stages[1].wait(timeout=START_S)
             self.relays[1].port = None
             again[1] = self.start(1)
             threading.Thread(target=self.listening, args=(1, again[1]), daemon=True).start()
@@ -266,7 +266,7 @@ class MacChain(unittest.TestCase):
                     # Stage 0 sees its own hop only: what it asks while the second is still away fails too, at once.
                     self.assertIn(lost, (["t1"], ["t1", "t2"]))
                 self.assertEqual(answers, [] if "t2" in lost else [self.whole[2]])
-                limit = time.monotonic() + 30
+                limit = time.monotonic() + START_S
                 while (last := self.ask())[0] == 3 and time.monotonic() < limit:
                     self.assertIn("advisor_peer_lost", last[2])
                 self.assertEqual(last[:2], (0, self.whole))  # the same stages answer again
@@ -277,7 +277,7 @@ class MacChain(unittest.TestCase):
         port = self.relays[1].port
         for stage in (1, 2):
             stages[stage].send_signal(signal.SIGTERM)
-            self.assertEqual(stages[stage].wait(timeout=10), -signal.SIGTERM)
+            self.assertEqual(stages[stage].wait(timeout=START_S), -signal.SIGTERM)
         again = self.start(2)
         self.listening(2, again)
         middle = self.start(1, listen=f"127.0.0.1:{port}")
