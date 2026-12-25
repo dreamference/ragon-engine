@@ -218,6 +218,7 @@
 /tests/ctest_classes.txt @dreamference/engine
 /tests/ctest_classes_backends.cmake @dreamference/engine
 /tests/ctest_classes_backends.py @dreamference/engine
+/tests/advisor_tests_named.py @dreamference/engine
 /tests/server/tiny_drafter_routes.py @dreamference/engine
 /tests/server/tiny_repetition.py @dreamference/engine
 /tests/server/tiny_fairness.py @dreamference/engine

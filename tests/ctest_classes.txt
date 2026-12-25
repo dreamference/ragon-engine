@@ -16,6 +16,7 @@ host advisor_packed_scripts
 host advisor_pair
 host advisor_pair_cli
 host advisor_pair_switch
+host advisor_tests_named
 host api
 host arrival
 gpu attention_rows

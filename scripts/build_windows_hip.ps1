@@ -6,8 +6,8 @@
 #
 # Needs: Visual Studio 2022 (or its Build Tools) with the C++ workload, for vcvars64, cmake and ninja;
 # -HipPath (default HIP_PATH) = a TheRock build or install (bin\ and lib\llvm\bin\clang++.exe); -VcpkgRoot
-# (default VCPKG_ROOT) = a vcpkg with the x64-windows triplet holding icu, pcre2, nlohmann-json, libjpeg-turbo,
-# libpng and libwebp; -XgrammarPrefix (default RAGON_XGRAMMAR_PREFIX) = the install prefix of XGrammar, the grammar
+# (default VCPKG_ROOT) = a vcpkg with the x64-windows triplet holding icu, pcre2, nlohmann-json, openssl,
+# libjpeg-turbo, libpng and libwebp; -XgrammarPrefix (default RAGON_XGRAMMAR_PREFIX) = the install prefix of XGrammar, the grammar
 # library's dependency (cmake/grammar.cmake): when it holds no lib\xgrammar.lib, the script builds the release pinned
 # in scripts/build_xgrammar.sh there once, C++ core only, with the engine's own clang++ and C runtime (a static
 # archive must match both). -Test runs ctest with vcpkg's DLLs on PATH and every test must run: the grammar and
@@ -97,7 +97,8 @@ if (Test-Path $Build) { Remove-Item -Recurse -Force $Build }
 & $cmake -S $Source -B $Build -G Ninja "-DCMAKE_MAKE_PROGRAM=$ninja" -DRAGON_BACKEND=hip -DCMAKE_BUILD_TYPE=Release `
   "-DCMAKE_CXX_COMPILER=$h/lib/llvm/bin/clang++.exe" "-DCMAKE_HIP_COMPILER=$h/lib/llvm/bin/clang++.exe" `
   "-DCMAKE_PREFIX_PATH=$vcpkg;$h" "-DCMAKE_HIP_FLAGS=--rocm-device-lib-path=$h/lib/llvm/amdgcn/bitcode" `
-  "-DCMAKE_HIP_FLAGS_RELEASE=-O3 -DNDEBUG" "-DCMAKE_EXE_LINKER_FLAGS=" -DRAGON_GRAMMAR=ON "-DRAGON_XGRAMMAR_PREFIX=$xg"
+  "-DCMAKE_HIP_FLAGS_RELEASE=-O3 -DNDEBUG" "-DCMAKE_EXE_LINKER_FLAGS=" -DRAGON_GRAMMAR=ON "-DRAGON_XGRAMMAR_PREFIX=$xg" `
+  -DCMAKE_REQUIRE_FIND_PACKAGE_OpenSSL=ON  # without it the build would leave the advisor and its tests out
 if ($LASTEXITCODE) { throw "configure failed ($LASTEXITCODE)" }
 if ($KeepGoing) { & $cmake --build $Build -- -k 0 } else { & $cmake --build $Build }
 if ($LASTEXITCODE) { throw "build failed ($LASTEXITCODE)" }
