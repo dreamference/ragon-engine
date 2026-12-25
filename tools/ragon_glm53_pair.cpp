@@ -47,7 +47,6 @@
 // manifest and the run identity name it: a pair whose stages differ does not connect, and neither arm resumes the
 // other's --out.
 //   ragon-glm53-pair --check-render --prompts FILE --tokenizer FILE [--efforts E]   checks the renders only (no model)
-#include <algorithm>
 #include <chrono>
 #include <charconv>
 #include <cstdlib>
@@ -71,8 +70,7 @@
 #include "advisor/reuse.hpp"
 #include "link/link.hpp"
 #include "link/secure.hpp"
-#include "tokenizer/chat_template.hpp"
-#include "tokenizer/tokenizer.hpp"
+#include "tokenizer/chat_prompt.hpp"
 
 namespace {
 
@@ -196,34 +194,16 @@ link::LinkConfig link_config(const std::map<std::string, std::string>& a, const 
 }
 
 std::vector<PairJob> jobs_from(const std::map<std::string, std::string>& a) {
-  std::vector<PairJob> jobs;
   const uint32_t max_new = a.count("--max-new") ? uint32_t(std::stoul(a.at("--max-new"))) : 0;
   if (a.count("--tokens")) {
     if (!max_new) usage();
     return ragon::advisor::token_jobs(a.at("--tokens"), max_new);
   }
   if (!a.count("--prompts") || !a.count("--tokenizer")) usage();
-  const ragon::Tokenizer tok(a.at("--tokenizer"));  // tokenizer.json's own pattern (GLM's), never production's Qwen one
-  const std::vector<std::string> efforts = ragon::advisor::split(a.count("--efforts") ? a.at("--efforts") : "low,high", ',');
   const std::vector<std::string> only = a.count("--only") ? ragon::advisor::split(a.at("--only"), ',') : std::vector<std::string>{};
-  std::ifstream in(a.at("--prompts"));
-  if (!in) throw std::runtime_error("cannot read " + a.at("--prompts"));
-  for (std::string line; std::getline(in, line);) {
-    if (line.empty()) continue;
-    const auto p = nlohmann::ordered_json::parse(line);
-    const std::string id = p.at("id").get<std::string>();
-    if (!only.empty() && std::find(only.begin(), only.end(), id) == only.end()) continue;
-    for (const std::string& eff : efforts) {
-      ragon::ChatOptions o;
-      o.reasoning_effort = eff;
-      const std::string text = ragon::render_glm_chat(p.at("messages"), p.value("tools", nlohmann::ordered_json()), o);
-      PairJob j{id, eff, {}, max_new ? max_new : (eff == "low" ? 2048u : 4096u), "", std::nullopt};
-      for (int t : tok.encode(text)) j.tokens.push_back(uint32_t(t));
-      if (p.contains("render") && p["render"].contains(eff)) j.want_sha256 = p["render"][eff].value("ids_sha256", "");
-      jobs.push_back(std::move(j));
-    }
-  }
-  return jobs;
+  return ragon::advisor::prompt_jobs(a.at("--prompts"),
+                                     ragon::advisor::split(a.count("--efforts") ? a.at("--efforts") : "low,high", ','), only,
+                                     max_new, ragon::chat_prompts(a.at("--tokenizer"), ragon::ChatFormat::Glm));
 }
 
 // --check-render: the prompts rendered and tokenized against build_prompts.py's hashes, without the model.
@@ -253,11 +233,7 @@ struct Plan {
 Plan plan_for(const std::map<std::string, std::string>& a, int last, int max_chunk, const nlohmann::ordered_json& checkpoint) {
   Plan p;
   p.jobs = jobs_from(a);
-  const auto bad = ragon::advisor::render_mismatches(p.jobs);
-  if (!bad.empty()) {
-    throw ragon::advisor::RunMismatch(std::to_string(bad.size()) + " renders differ from the reference's ids_sha256, " +
-                                      "first " + bad[0] + " (--check-render lists them)");
-  }
+  ragon::advisor::check_renders(p.jobs, " (--check-render lists them)");
   if (a.count("--force")) {
     if (!a.count("--prompts")) usage();
     std::ifstream force(a.at("--force"));
@@ -270,16 +246,9 @@ Plan plan_for(const std::map<std::string, std::string>& a, int last, int max_chu
   if (a.count("--force")) p.run["force"] = ragon::advisor::file_sha256(a.at("--force"));
   if (a.count("--draft") && std::stoi(a.at("--draft")) > 0) p.run["draft"] = std::stoi(a.at("--draft"));
   if (a.count("--out")) {
-    const auto out = ragon::advisor::open_answers(a.at("--out"));
-    p.out = out.file;
-    try {
-      std::istringstream prev(out.text);
-      p.done = ragon::advisor::read_answered(prev, p.run);
-      for (const PairJob& j : p.jobs) ragon::advisor::already_answered(p.done, j);
-    } catch (const ragon::advisor::RunMismatch& e) {
-      throw ragon::advisor::RunMismatch(a.at("--out") + " holds another run's answers: " + e.what() +
-                                        "; move it away or write to another --out");
-    }
+    auto out = ragon::advisor::resume_answers(a.at("--out"), p.run, p.jobs);
+    p.out = std::move(out.file);
+    p.done = std::move(out.done);
   }
   return p;
 }
