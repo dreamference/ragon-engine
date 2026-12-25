@@ -455,6 +455,7 @@ class ResponsesRoute {
   std::shared_ptr<Exchange> ex_;
   proxygen::ResponseHandler* downstream_;
   folly::IOBufQueue body_{folly::IOBufQueue::cacheChainLength()};
+  std::string waiting_body_;
   bool too_large_ = false;
   uint64_t share_scope_ = 0;
   std::string thread_key_;

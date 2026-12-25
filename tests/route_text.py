@@ -1,17 +1,27 @@
-"""Copies ragon-serve's Responses route out of src/serve/main.cpp for a test without a GPU (request_span_tests.cpp).
+"""Copies parts of ragon-serve's handler out of src/serve/main.cpp for tests without a GPU (request_span_tests.cpp,
+image_wait_tests.cpp).
 
-route_text.py SRC OUT writes OUT/route_parts.hpp (the types and functions the route uses beside it) and
-OUT/generate_responses.hpp (the member function itself), as they stand in SRC. main.cpp compiles only with the engine
-and its device; its text compiles anywhere. A block that is not there exactly once stops the build.
+route_text.py SRC OUT writes into OUT, as they stand in SRC: generate_responses.hpp, the Responses route (member
+functions); handler_parts.hpp, the types and functions it uses beside it; route_parts.hpp, the same with the one type of
+image_input.hpp it needs, for a build without that file's libraries; image_wait.hpp, the member functions with which a
+request waits for room for its pictures, is answered and ends. main.cpp compiles only with the engine and its device; its
+text compiles anywhere. A block that is not there exactly once stops the build.
 """
 
 import sys
 from pathlib import Path
 
-PARTS = [("serve/image_input.hpp", "struct ImageError :"), ("serve/main.cpp", "struct JobSink {"),
-         ("serve/main.cpp", "void keepalive_tick("), ("serve/main.cpp", "void arm_keepalive("),
-         ("serve/main.cpp", "void stop_keepalive(")]
-ROUTE = [("serve/main.cpp", "  void generate_responses() {")]
+PARTS = [("serve/main.cpp", start) for start in ("struct JobSink {", "void keepalive_tick(", "void arm_keepalive(",
+                                                 "void stop_keepalive(")]
+FILES = {
+    "handler_parts.hpp": PARTS,
+    "route_parts.hpp": [("serve/image_input.hpp", "struct ImageError :"), *PARTS],
+    "generate_responses.hpp": [("serve/main.cpp", "  std::string take_body() {"),
+                               ("serve/main.cpp", "  void generate_responses() {")],
+    "image_wait.hpp": [("serve/main.cpp", start) for start in ("  void answer() noexcept {", "  void finish(bool delivered) {",
+                                                               "  bool has_images(const Job& job) const {",
+                                                               "  bool attach_images(Job& job) {")],
+}
 
 
 def block(path, start):
@@ -28,7 +38,7 @@ def block(path, start):
 def main():
     src, out = Path(sys.argv[1]), Path(sys.argv[2])
     out.mkdir(parents=True, exist_ok=True)
-    for name, blocks in (("route_parts.hpp", PARTS), ("generate_responses.hpp", ROUTE)):
+    for name, blocks in FILES.items():
         (out / name).write_text("\n".join(block(src / file, start) for file, start in blocks), encoding="utf-8")
 
 

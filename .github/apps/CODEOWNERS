@@ -166,6 +166,7 @@
 /src/serve/request_span.hpp @dreamference/engine
 /src/serve/request_span.cpp @dreamference/engine
 /tests/request_span_tests.cpp @dreamference/engine
+/tests/image_wait_tests.cpp @dreamference/engine
 /tests/route_text.py @dreamference/engine
 /tests/telemetry/telemetry-v1.json @dreamference/engine
 /tests/server/tiny_app_server.py @dreamference/engine

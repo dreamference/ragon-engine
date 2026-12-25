@@ -726,6 +726,17 @@ target_link_libraries(ragon-api-tests PRIVATE ragon_api)
 add_executable(ragon-vision-input-tests tests/vision_input_tests.cpp)
 target_link_libraries(ragon-vision-input-tests PRIVATE ragon_api)
 add_test(NAME vision_input COMMAND ragon-vision-input-tests)
+# Requests whose pictures wait for room, on ragon-serve's own handler text (tests/route_text.py) and the built-in HTTP front.
+set(route ${CMAKE_CURRENT_BINARY_DIR}/image_wait_text)
+add_custom_command(OUTPUT ${route}/handler_parts.hpp ${route}/generate_responses.hpp ${route}/image_wait.hpp
+                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/route_text.py ${CMAKE_CURRENT_SOURCE_DIR}/src ${route}
+                   DEPENDS tests/route_text.py src/serve/main.cpp src/serve/image_input.hpp VERBATIM)
+add_executable(ragon-image-wait-tests tests/image_wait_tests.cpp src/serve/mini_http.cpp ${route}/handler_parts.hpp
+               ${route}/generate_responses.hpp ${route}/image_wait.hpp)
+target_include_directories(ragon-image-wait-tests PRIVATE ${route})
+target_compile_definitions(ragon-image-wait-tests PRIVATE RAGON_MINI_HTTP=1)
+target_link_libraries(ragon-image-wait-tests PRIVATE ragon_api Threads::Threads)
+add_test(NAME image_wait COMMAND ragon-image-wait-tests)
 add_test(NAME api COMMAND ragon-api-tests)
 add_executable(ragon-admission-tests tests/admission_tests.cpp)
 target_link_libraries(ragon-admission-tests PRIVATE ragon_api)
