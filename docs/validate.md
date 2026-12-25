@@ -15,6 +15,10 @@ its own test, and the validate comparator's test (10 tests, about 2 s). On a GPU
 which still need no weights: `--target check` runs all 27 there. Every test that is not a validate test is labelled
 `check`, so a new test is a check test unless it says otherwise.
 
+The advisor's tests need OpenSSL 3, nlohmann_json 3, Python 3.11, ssh-keygen, PCRE2 and ICU. A build that has to leave
+some of them out names each one when it is configured. With a CUDA compiler, and in `scripts/build_windows_hip.ps1`, a
+missing OpenSSL or nlohmann_json ends the configuration instead.
+
 ## validate: the real model against pinned references
 
 ```

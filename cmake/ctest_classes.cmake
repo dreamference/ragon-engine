@@ -11,4 +11,7 @@ if(RAGON_BACKEND STREQUAL "cuda" AND NOT WIN32)
   add_test(NAME ctest_classes_backends COMMAND ${Python3_EXECUTABLE}
            ${CMAKE_CURRENT_SOURCE_DIR}/tests/ctest_classes_backends.py ${CMAKE_CURRENT_BINARY_DIR}/ctest_classes_backends)
   set_tests_properties(ctest_classes_backends PROPERTIES LABELS check TIMEOUT 120)
+  add_test(NAME advisor_tests_named COMMAND ${Python3_EXECUTABLE}
+           ${CMAKE_CURRENT_SOURCE_DIR}/tests/advisor_tests_named.py ${CMAKE_CURRENT_BINARY_DIR}/advisor_tests_named)
+  set_tests_properties(advisor_tests_named PROPERTIES LABELS check TIMEOUT 300)
 endif()
