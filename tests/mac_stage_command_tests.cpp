@@ -2,7 +2,8 @@
 // (tests/mac_stage_proof.hpp). Host only:
 //   ragon-mac-stage-command-tests                      the command on a small checkpoint, the projection done on the CPU,
 //                                                      with its switch on and off, and the proof's own rules
-//   ragon-mac-stage-command-tests COMMAND              the built command, on and off, on the same small checkpoint
+//   ragon-mac-stage-command-tests OWN COMMAND          the built command, on and off, on the same small checkpoint: OWN
+//                                                      reads the memory the test gives it, COMMAND this Mac's
 //   ragon-mac-stage-command-tests COMMAND DIR STAGE    the built command on a stage of Qwen3.8-Flash-Next-NVFP4
 //                                                      (revision 6c01ac378d22f6652c9f392c87700496eca8e5dc): once as the
 //                                                      files are, once warm, once cold; on stage 0 also every pin
@@ -14,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <iostream>
 #include <sstream>
@@ -410,8 +412,35 @@ void bad_tables(const std::string& self) {
   EXPECT(has(error([&] { row_ranges(files.table, {1152}); }), "row 1152 is past the table") && row_ranges(files.table, {1151}).size() == 2);
 }
 
-// The built command on the small checkpoint: the switch in the environment, the real device, the real memory reading.
-void built(const std::string& command) {
+// Whether the shipped command's answer is right on a Mac that other programs may have left short of memory: the first
+// projection, or a refusal by numbers that are short, or by a kernel that reports memory `pressure`.
+std::string shipped(const Run& r, const std::string& said, bool pressure) {
+  if (r.code == 0) return is_small(json::parse(r.out).at("projection")) ? "" : "a wrong projection: " + r.out;
+  long need = 0, reserve = 0, avail = 0, lack = 0;
+  const auto at = said.find(" needs ");
+  const bool counted = at != std::string::npos &&
+                       std::sscanf(said.c_str() + at, " needs %ld MiB and must leave %ld MiB available, but only %ld MiB "
+                                   "is available: short by %ld MiB", &need, &reserve, &avail, &lack) == 4;
+  if (r.code == kLowMemoryExit && counted ? lack > 0 && lack == need + reserve - avail
+                                          : r.code == kLowMemoryExit && pressure && has(said, "memory"))
+    return "";
+  return "exit " + std::to_string(r.code) + " " + said;
+}
+
+void shipped_answers() {
+  const std::string needs = "ragon-mac-stage: refused: advisor stage 0 needs 8193 MiB and must leave 24576 MiB available, but only ";
+  EXPECT(shipped({75, ""}, needs + "31202 MiB is available: short by 1567 MiB. Close", false).empty());
+  EXPECT(!shipped({75, ""}, needs + "31202 MiB is available: short by 1566 MiB. Close", true).empty());
+  EXPECT(!shipped({75, ""}, needs + "32769 MiB is available: short by 0 MiB. Close", false).empty());
+  EXPECT(!shipped({1, ""}, needs + "31202 MiB is available: short by 1567 MiB. Close", false).empty());
+  const std::string unread = "ragon-mac-stage: refused: cannot read this Mac's available memory";
+  EXPECT(shipped({75, ""}, unread, true).empty() && !shipped({75, ""}, unread, false).empty());
+  EXPECT(!shipped({75, ""}, "ragon-mac-stage: switched off", true).empty());
+}
+
+// The built command on the small checkpoint: the switch in the environment, the real device, and the memory reading of
+// the test (`own`) or of this Mac (`command`).
+void built(const std::string& own, const std::string& command) {
   Dir d;
   write(d.path, model());
   const std::string args = " --ckpt '" + d.path.string() + "' --stage ";
@@ -420,10 +449,21 @@ void built(const std::string& command) {
     check(r.code == kLowMemoryExit && has(r.out, "switched off") ? "" : "exit " + std::to_string(r.code) + " " + r.out, "switch off: refused");
   }
   for (int s = 0; s < mac::kStages; ++s) {
-    const Run r = shell("RAGON_ADVISOR_MAC_CHAIN=1 " + command + args + std::to_string(s));
+    const Run r = shell("RAGON_ADVISOR_MAC_CHAIN=1 " + own + args + std::to_string(s));
     check(r.code == 0 && is_small(json::parse(r.out).at("projection")) ? "" : "exit " + std::to_string(r.code) + " " + r.out,
           "switch on: stage " + std::to_string(s) + " gives its first projection");
   }
+  // Less than the stage's own 8,193 MiB: short on a Mac of any size, whatever it must leave free.
+  const Run low = shell("FIXTURE_HOST_MIB=1000 RAGON_ADVISOR_MAC_CHAIN=1 " + own + args + "0 2>&1");
+  check(low.code == kLowMemoryExit && has(low.out, "only 1000 MiB is available") ? "" : "exit " + std::to_string(low.code) + " " + low.out,
+        "1,000 MiB available: refused");
+  const fs::path err = d.path / "stderr";
+  const Run real = shell("RAGON_ADVISOR_MAC_CHAIN=1 " + command + args + "0 2>'" + err.string() + "'");
+  const bool pressure = shell("sysctl -n kern.memorystatus_vm_pressure_level").out != "1\n";
+  std::stringstream said;
+  said << std::ifstream(err).rdbuf();
+  if (real.code) std::printf("the shipped command on this Mac: %s", said.str().c_str());
+  check(shipped(real, said.str(), pressure), "the shipped command, this Mac's own memory reading");
 }
 
 }  // namespace
@@ -446,8 +486,8 @@ int main(int argc, char** argv) {
         check(over_budget(j), "memory within what was admitted, at its peak");
       });
       check(why.empty() && runs != 3 ? "only " + std::to_string(runs) : why, "three runs");
-    } else if (args.size() == 1) {
-      built(args[0]);
+    } else if (args.size() == 2) {
+      built(args[0], args[1]);
     } else {
       on_and_off();
       refusals();
@@ -455,6 +495,7 @@ int main(int argc, char** argv) {
       wide_matrices();
       peak();
       budget_rules();
+      shipped_answers();
       pins();
       cold_and_warm(fs::absolute(argv[0]).string());
       bad_tables(fs::absolute(argv[0]).string());
