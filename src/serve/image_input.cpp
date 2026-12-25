@@ -6,6 +6,7 @@
 #include <webp/decode.h>
 
 #include "backend/runtime.hpp"
+#include "serve/api.hpp"
 #if !defined(RAGON_BACKEND_HIP)
 #include <dlfcn.h>
 #include <nvjpeg.h>
@@ -18,6 +19,7 @@
 #include <cstdio>
 #include <cstring>
 #include <thread>
+#include <utility>
 
 namespace ragon::serve {
 namespace {
@@ -82,7 +84,7 @@ void png_read_mem(png_structp png, png_bytep out, png_size_t len) {
   std::memcpy(out, s->p + s->off, len);
   s->off += len;
 }
-DecodedImage decode_png(const std::string& bytes) {
+DecodedImage decode_png(const std::string& bytes, bool pixels) {
   // Warnings (an sRGB profile on a grey image, ...) are not errors and not worth a line in the server's log.
   png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, [](png_structp, png_const_charp) {});
   png_infop info = png ? png_create_info_struct(png) : nullptr;
@@ -104,14 +106,18 @@ DecodedImage decode_png(const std::string& bytes) {
     png_destroy_read_struct(&png, &info, nullptr);
     refuse_size(w, h);
   }
+  img.width = static_cast<int>(w);
+  img.height = static_cast<int>(h);
+  if (!pixels) {
+    png_destroy_read_struct(&png, &info, nullptr);
+    return img;
+  }
   png_set_expand(png);
   png_set_strip_16(png);
   png_set_gray_to_rgb(png);
   png_set_strip_alpha(png);
   png_set_interlace_handling(png);
   png_read_update_info(png, info);
-  img.width = static_cast<int>(w);
-  img.height = static_cast<int>(h);
   if (png_get_rowbytes(png, info) != size_t(img.width) * 3) png_error(png, "unexpected row size");
   img.rgb.resize(size_t(img.width) * img.height * 3);
   rows.resize(img.height);
@@ -123,7 +129,7 @@ DecodedImage decode_png(const std::string& bytes) {
 }
 
 // ---- WebP (libwebp: its default decoder, fancy upsampling; alpha dropped). ----
-DecodedImage decode_webp(const std::string& bytes) {
+DecodedImage decode_webp(const std::string& bytes, bool pixels) {
   WebPBitstreamFeatures f;
   const auto* p = reinterpret_cast<const uint8_t*>(bytes.data());
   if (WebPGetFeatures(p, bytes.size(), &f) != VP8_STATUS_OK)
@@ -133,6 +139,7 @@ DecodedImage decode_webp(const std::string& bytes) {
   DecodedImage img;
   img.width = f.width;
   img.height = f.height;
+  if (!pixels) return img;
   img.rgb.resize(size_t(f.width) * f.height * 3);
   if (!WebPDecodeRGBInto(p, bytes.size(), img.rgb.data(), img.rgb.size(), f.width * 3))
     throw ImageError("the WebP image could not be decoded", "invalid_image");
@@ -182,7 +189,7 @@ struct Nvjpeg {
 };
 std::mutex g_nvjpeg_mu;
 
-bool decode_jpeg_gpu(const std::string& bytes, DecodedImage& img) {
+bool decode_jpeg_gpu(const std::string& bytes, DecodedImage& img, bool pixels) {
   std::lock_guard<std::mutex> lock(g_nvjpeg_mu);
   static Nvjpeg nv;
   if (!nv.ok) return false;
@@ -195,6 +202,7 @@ bool decode_jpeg_gpu(const std::string& bytes, DecodedImage& img) {
   if (!size_ok(w[0], h[0])) refuse_size(w[0], h[0]);
   img.width = w[0];
   img.height = h[0];
+  if (!pixels) return true;
   const size_t plane = size_t(w[0]) * h[0];
   uint8_t* d = nullptr;
   if (gpu::device_alloc(&d, plane * 3) != gpu::kSuccess) {
@@ -223,7 +231,7 @@ bool decode_jpeg_gpu(const std::string& bytes, DecodedImage& img) {
 #else
 // No nvJPEG on HIP (BACKEND §5.2): every JPEG takes the CPU decoder below (libjpeg), as a CUDA deployment without
 // libnvjpeg does.
-bool decode_jpeg_gpu(const std::string&, DecodedImage&) { return false; }
+bool decode_jpeg_gpu(const std::string&, DecodedImage&, bool) { return false; }
 #endif
 
 uint16_t bf16_bits(float f) {
@@ -340,7 +348,7 @@ bool nvjpeg_takes(int planes, const int* w, const int* h) {
 
 void set_jpeg_decoder(JpegDecoder d) { g_jpeg = d; }
 
-DecodedImage decode_jpeg_cpu(const std::string& bytes) {
+DecodedImage decode_jpeg_cpu(const std::string& bytes, bool pixels) {
   jpeg_decompress_struct cinfo;
   JpegErr err;
   cinfo.err = jpeg_std_error(&err.mgr);
@@ -356,6 +364,12 @@ DecodedImage decode_jpeg_cpu(const std::string& bytes) {
   if (const uint32_t w = cinfo.image_width, h = cinfo.image_height; !size_ok(w, h)) {
     jpeg_destroy_decompress(&cinfo);  // before jpeg_start_decompress, which allocates a progressive file whole
     refuse_size(w, h);
+  }
+  if (!pixels) {
+    img.width = static_cast<int>(cinfo.image_width);
+    img.height = static_cast<int>(cinfo.image_height);
+    jpeg_destroy_decompress(&cinfo);
+    return img;
   }
   cinfo.out_color_space = JCS_RGB;
   cinfo.dct_method = JDCT_ISLOW;
@@ -373,17 +387,17 @@ DecodedImage decode_jpeg_cpu(const std::string& bytes) {
   return img;
 }
 
-DecodedImage decode_image(const std::string& bytes) {
+DecodedImage decode_image(const std::string& bytes, bool pixels) {
   const ImageFormat f = sniff_image_format(bytes);
   switch (f) {
-    case ImageFormat::Png: return decode_png(bytes);
-    case ImageFormat::Webp: return decode_webp(bytes);
+    case ImageFormat::Png: return decode_png(bytes, pixels);
+    case ImageFormat::Webp: return decode_webp(bytes, pixels);
     case ImageFormat::Jpeg: {
       DecodedImage img;
       // Production sends a JPEG to nvJPEG only when it also ends with EOI (is_jpeg_with_cuda).
       const bool eoi = bytes.size() >= 2 && uint8_t(bytes[bytes.size() - 2]) == 0xff && uint8_t(bytes.back()) == 0xd9;
-      if (g_jpeg == JpegDecoder::Gpu && eoi && decode_jpeg_gpu(bytes, img)) return img;
-      return decode_jpeg_cpu(bytes);
+      if (g_jpeg == JpegDecoder::Gpu && eoi && decode_jpeg_gpu(bytes, img, pixels)) return img;
+      return decode_jpeg_cpu(bytes, pixels);
     }
     case ImageFormat::Unknown:
       throw ImageError("the image's format is not recognised (PNG, JPEG and WebP are accepted)", "unsupported_image_format");
@@ -505,15 +519,85 @@ PreparedImage prepare_image(const DecodedImage& img, const ProcessorConfig& cfg,
   return out;
 }
 
-void attach_images(std::vector<int>& prompt, int image_pad, const std::vector<std::string>& urls, ImageRegistry& registry,
-                   const ProcessorConfig& cfg, std::vector<PromptImage>& images, bool pixels) {
-  int pads = 0;
-  for (int t : prompt) pads += t == image_pad;
-  if (pads != static_cast<int>(urls.size()))
+struct ImageRoom::State {
+  explicit State(size_t tokens) : free(tokens) {}
+  std::mutex mu;
+  size_t free;
+  std::list<Hold*> line;
+
+  // Grants from the front while it fits. on_grant runs outside the lock: it may end another request's hold.
+  void admit() {
+    while (true) {
+      std::function<void()> call;
+      {
+        std::lock_guard<std::mutex> l(mu);
+        if (line.empty() || line.front()->tokens_ > free) return;
+        Hold& h = *line.front();
+        line.pop_front();
+        free -= h.tokens_;
+        h.granted_ = true;
+        call = std::move(h.on_grant_);
+      }
+      call();
+    }
+  }
+};
+
+ImageRoom::ImageRoom(size_t tokens) : s_(std::make_shared<State>(tokens)) {}
+
+ImageRoom::Hold::Hold(std::shared_ptr<State> s, size_t tokens, std::function<void()> on_grant)
+    : s_(std::move(s)), tokens_(tokens), on_grant_(std::move(on_grant)) {}
+
+ImageRoom::Hold::~Hold() {
+  {
+    std::lock_guard<std::mutex> l(s_->mu);
+    if (granted_) s_->free += tokens_;
+    else s_->line.remove(this);
+  }
+  s_->admit();
+}
+
+bool ImageRoom::Hold::granted() const {
+  std::lock_guard<std::mutex> l(s_->mu);
+  return granted_;
+}
+
+std::shared_ptr<ImageRoom::Hold> ImageRoom::enter(size_t tokens, std::function<void()> on_grant) {
+  std::shared_ptr<Hold> h(new Hold(s_, tokens, std::move(on_grant)));
+  std::lock_guard<std::mutex> l(s_->mu);
+  if (true) {  // no bound yet (#2027)
+    s_->free -= tokens;
+    h->granted_ = true;
+  } else {
+    s_->line.push_back(h.get());
+  }
+  return h;
+}
+
+namespace {
+
+// One placeholder in the prompt for each picture, and not too many of them.
+void check_images(const std::vector<int>& prompt, int image_pad, const std::vector<std::string>& urls) {
+  const auto pads = std::count(prompt.begin(), prompt.end(), image_pad);
+  if (pads != static_cast<long>(urls.size()))
     throw ImageError("the prompt holds " + std::to_string(pads) + " image placeholders for " + std::to_string(urls.size()) +
                          " images (is <|image_pad|> in the text?)",
                      "invalid_image");
   if (urls.size() > 64) throw ImageError("at most 64 images per request", "too_many_images");
+}
+
+// Patches and the room they take, given back after them.
+struct HeldPatches {
+  std::shared_ptr<ImageRoom::Hold> hold;
+  std::vector<uint16_t> patches;
+};
+
+}  // namespace
+
+void attach_images(std::vector<int>& prompt, int image_pad, const std::vector<std::string>& urls, ImageRegistry& registry,
+                   const ProcessorConfig& cfg, std::vector<PromptImage>& images, bool pixels,
+                   std::shared_ptr<ImageRoom::Hold> hold) {
+  check_images(prompt, image_pad, urls);
   std::vector<int> ids;
   for (const std::string& url : urls) {
     const DecodedImage img = decode_image(image_bytes_from_url(url));
@@ -527,7 +611,10 @@ void attach_images(std::vector<int>& prompt, int image_pad, const std::vector<st
       pi.token = id;
       pi.grid_h = prep.grid_h;
       pi.grid_w = prep.grid_w;
-      if (pixels) pi.patches = std::make_shared<const std::vector<uint16_t>>(std::move(prep.patches));
+      if (pixels) {
+        auto held = std::make_shared<const HeldPatches>(HeldPatches{hold, std::move(prep.patches)});
+        pi.patches = {held, &held->patches};
+      }
       images.push_back(std::move(pi));
     }
   }
@@ -547,6 +634,16 @@ void attach_images(std::vector<int>& prompt, int image_pad, const std::vector<st
       }
   }
   prompt.swap(out);
+}
+
+// As before: every picture is prepared, whatever the context and the other requests hold (#2027).
+bool admit_images(std::vector<int>& prompt, int image_pad, const std::vector<std::string>& urls, ImageRegistry& registry,
+                  const ProcessorConfig& cfg, int /*max_context*/, ImageRoom& room, std::shared_ptr<ImageRoom::Hold>& hold,
+                  std::function<void()> on_grant, std::vector<PromptImage>& images) {
+  if (!hold) hold = room.enter(0, std::move(on_grant));
+  if (!hold->granted()) return false;
+  attach_images(prompt, image_pad, urls, registry, cfg, images, true, std::exchange(hold, nullptr));
+  return true;
 }
 
 int ImageRegistry::id_for(uint64_t hash) {
