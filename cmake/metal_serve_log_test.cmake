@@ -38,3 +38,5 @@ add_test(NAME metal_start_plan COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOU
          $<TARGET_FILE:ragon-metal-serve-standin>)
 add_test(NAME metal_start_wait COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/metal_start_wait_test.py
          $<TARGET_FILE:ragon-metal-serve-standin>)
+add_test(NAME metal_ane COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/metal_ane_test.py
+         $<TARGET_FILE:ragon-metal-serve-standin>)

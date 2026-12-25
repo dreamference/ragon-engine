@@ -178,6 +178,7 @@
 /tests/metal_admit_reserve_test.py @dreamference/engine
 /tests/metal_start_plan_test.py @dreamference/engine
 /tests/metal_start_wait_test.py @dreamference/engine
+/tests/metal_ane_test.py @dreamference/engine
 /tests/metal_standin/ @dreamference/engine
 /src/core/glm53/w8.cu @dreamference/engine
 /src/core/glm53/w8.cuh @dreamference/engine
