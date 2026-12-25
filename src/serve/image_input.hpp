@@ -113,22 +113,23 @@ class ImageRoom {
     ~Hold();
     Hold(const Hold&) = delete;
     Hold& operator=(const Hold&) = delete;
-    bool granted() const;
     size_t tokens() const { return tokens_; }
 
    private:
     friend class ImageRoom;
-    Hold(std::shared_ptr<State> s, size_t tokens, std::function<void()> on_grant);
+    Hold(std::shared_ptr<State> s, size_t tokens);
     std::shared_ptr<State> s_;
     const size_t tokens_;
     bool granted_ = false;             // under the state's lock, as on_grant_
-    std::function<void()> on_grant_;
+    std::function<void()> on_grant_;   // while it waits
   };
 
   explicit ImageRoom(size_t tokens);
-  // Room for `tokens` (at most the whole room), granted at once or in the order of asking: a small request never passes a
-  // large one, so each is served in the end. A later grant calls `on_grant` once, on the thread that made the room.
-  std::shared_ptr<Hold> enter(size_t tokens, std::function<void()> on_grant);
+  // Room for `tokens` (at most the whole room), in the order of asking: a small request never passes a large one, so each
+  // is served in the end. True: `hold` has it, and `on_grant` is never called. False: `hold` waits, and `on_grant` is
+  // called once when it has the room, on the thread that made it, which may be before this returns. The answer is given
+  // once, under the room's lock: asked for again it could be both, and the request would be answered twice.
+  [[nodiscard]] bool enter(size_t tokens, std::function<void()> on_grant, std::shared_ptr<Hold>& hold);
 
  private:
   std::shared_ptr<State> s_;
@@ -144,9 +145,10 @@ void attach_images(std::vector<int>& prompt, int image_pad, const std::vector<st
                    std::shared_ptr<ImageRoom::Hold> hold = nullptr);
 
 // attach_images for a request that is to run. The pictures are measured by their headers first: a prompt that exceeds
-// `max_context` with them is left at that length, with no picture decoded, for the caller to refuse. False: the request
-// waits in `hold` for room; call again with the same arguments once `on_grant` was called.
-bool admit_images(std::vector<int>& prompt, int image_pad, const std::vector<std::string>& urls, ImageRegistry& registry,
+// `max_context` with them is left at that length, with no picture decoded, for the caller to refuse. True: go on; `on_grant`
+// is never called. False: the request waits in `hold` for room; call again with the same arguments once `on_grant` was
+// called, and not before.
+[[nodiscard]] bool admit_images(std::vector<int>& prompt, int image_pad, const std::vector<std::string>& urls, ImageRegistry& registry,
                   const ProcessorConfig& cfg, int max_context, ImageRoom& room, std::shared_ptr<ImageRoom::Hold>& hold,
                   std::function<void()> on_grant, std::vector<PromptImage>& images);
 

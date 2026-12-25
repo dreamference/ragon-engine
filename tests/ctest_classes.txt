@@ -83,6 +83,7 @@ gpu glm53_w8_skip_glm53_mla_absorb_w8
 gpu glm53_w8_skip_glm53_mla_expand_w8
 gpu glm53_w8_skip_glm53_w8_pack
 host grammar
+host image_wait
 host joint_cut
 gpu kernels
 host kv_pool
