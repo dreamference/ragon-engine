@@ -497,6 +497,34 @@ class StageCli(unittest.TestCase):
         self.assertNotIn("stage_cuts", run)
         self.assertEqual(set(run["ckpt"]), {"digest", "revision"})
 
+    def test_conversations(self):
+        # Three questions of 400 tokens: with two conversations the second starts before the first ends.
+        count = 400
+        result = self.start_chain(
+            self.stores(2, "full"), [2], shared=False, max_new=count, extra={0: ["--conversations", "2"]}
+        )
+        self.assertEqual(result[0], 0, result[2])
+        self.assertIn("(2 conversations", result[2])
+        answers = {a["prompt_id"]: a for a in map(json.loads, result[1].splitlines())}
+        self.assertEqual(sorted(answers), ["t0", "t1", "t2"])
+        for answer in answers.values():
+            self.assertEqual(answer["ids"], self.expected(count))
+        ends = {i: a["start_ms"] + a["prefill_ms"] + a["decode_ms"] for i, a in answers.items()}
+        self.assertLess(answers["t1"]["start_ms"], ends["t0"])
+        self.assertLess(answers["t0"]["start_ms"], ends["t1"])
+        self.assertGreaterEqual(answers["t2"]["start_ms"], min(ends["t0"], ends["t1"]) - 1)
+
+    def test_conversations_refused(self):
+        launch = self.launcher(self.stores(2, "full"), [2])
+        for stage, value, why in [
+            (0, "0", "takes 1 to 4"),
+            (0, "5", "takes 1 to 4"),
+            (0, "2", "--conversations with --stage-cuts is refused"),
+            (1, "1", "is stage 0's option"),
+        ]:
+            with self.subTest(stage=stage, value=value):
+                self.assertIn(why, self.refused(launch, stage, "--conversations", value))
+
     def test_disjoint_pack(self):
         self.check_answers(self.start_chain(self.stores(2, "pack"), [2]))
 
