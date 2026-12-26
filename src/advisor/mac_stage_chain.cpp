@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
-#include <cstdlib>
 #include <map>
 #include <stdexcept>
 
@@ -165,13 +164,12 @@ int run(const Options& o, const StageMemoryPolicy& memory, const std::function<s
   }
 
   std::FILE* const file = plan.kept.file.get();
-  const char* const switched = std::getenv("RAGON_ADVISOR_STREAM_IDS");
-  const bool stream = !file && switched && std::string(switched) == "1";
   Driver driver(model, next.get());
   GenerateConfig g;
   g.stop = plan.run.at("stop").get<std::vector<uint32_t>>();
   g.confirm_admission = true;
-  if (stream) g.on_token = [&](uint32_t id) { out << id << std::endl; };
+  const auto stream = AnswerStream::asked(out, file != nullptr);
+  if (stream) g.on_token = [&](uint32_t id) { stream->token(id); };
   bool failed = false;
   for (const PairJob& job : plan.jobs) {
     if (already_answered(plan.kept.done, job)) continue;
@@ -180,11 +178,16 @@ int run(const Options& o, const StageMemoryPolicy& memory, const std::function<s
     const Answer a = driver.generate(job.tokens, g);
     const bool bad = a.end == Answer::End::kFailed;
     const std::string line = answer_line(job, plan.run, a).dump();
-    if (bad || !file) (bad ? err : out) << line << std::endl;
+    if (stream && !bad) stream->line(line);
+    else if (bad || !file) (bad ? err : out) << line << std::endl;
     else if (std::fprintf(file, "%s\n", line.c_str()) < 0 || std::fflush(file) != 0)
       throw std::runtime_error("cannot write to " + o.at("--out"));
     failed |= bad;
-    if (bad && stream) break;  // its tokens are out without a record: the next answer's would read as more of them
+    if (bad && stream) break;
+  }
+  if (stream && !stream->finish()) {
+    err << "ragon-mac-stage: the caller stopped reading before the end" << std::endl;
+    failed = true;
   }
   return failed ? kFailedExit : 0;
 }
