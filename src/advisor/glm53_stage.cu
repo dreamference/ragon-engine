@@ -121,7 +121,7 @@ int Glm53StageModel::layers() const { return w_->config().layers; }
 size_t Glm53StageModel::session_bytes() const { return m_->session_bytes(); }
 
 void Glm53StageModel::open(uint32_t id) {
-  close(id);
+  check(release(id), "a request's work");
   if (idle_.empty())
     throw gpu::MemoryError("glm53 stage: every conversation it has memory for is open (" +
                            std::to_string(sessions_.size()) + ")");
@@ -150,7 +150,10 @@ gpu::Error Glm53StageModel::release(uint32_t id) {
   return e == gpu::kSuccess ? kept : e;
 }
 
-void Glm53StageModel::close(uint32_t id) { (void)release(id); }
+const char* Glm53StageModel::close(uint32_t id) {
+  const gpu::Error e = release(id);
+  return e == gpu::kSuccess ? nullptr : gpu::error_name(e);
+}
 
 void Glm53StageModel::settle() {
   check(gpu::stream_sync(nullptr), "a request's work");

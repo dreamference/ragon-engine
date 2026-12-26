@@ -7,7 +7,7 @@
 #include <utility>
 
 inline int g_calls = -1, g_failed = 0, g_failed_launches = 0, g_failed_checks = 0, g_failed_memsets = 0,
-           g_failed_waits = 0, g_failed_frees = 0;
+           g_failed_waits = 0;
 
 // Device calls count against `calls` while this lives; what is left goes back to it.
 struct Failing {
@@ -37,7 +37,6 @@ cudaError_t __real_cudaMemcpy2DAsync(void*, size_t, const void*, size_t, size_t,
 cudaError_t __real_cudaMemsetAsync(void*, int, size_t, cudaStream_t);
 cudaError_t __real_cudaDeviceSynchronize();
 cudaError_t __real_cudaStreamSynchronize(cudaStream_t);
-cudaError_t __real_cudaFree(void*);
 cudaError_t __real_cudaGetLastError();
 cudaError_t __real_cudaLaunchKernelExC(const cudaLaunchConfig_t*, const void*, void**);
 cudaError_t __wrap_cudaMemcpy(void* d, const void* s, size_t n, cudaMemcpyKind k) {
@@ -61,12 +60,6 @@ cudaError_t __wrap_cudaDeviceSynchronize() {
 cudaError_t __wrap_cudaStreamSynchronize(cudaStream_t q) {
   if (!fails_and_stays()) return __real_cudaStreamSynchronize(q);
   ++g_failed_waits;
-  return cudaErrorMemoryAllocation;
-}
-cudaError_t __wrap_cudaFree(void* p) {  // the memory goes back also when the call reports an earlier kernel's failure
-  const cudaError_t e = __real_cudaFree(p);
-  if (!p || !fails_and_stays()) return e;
-  ++g_failed_frees;
   return cudaErrorMemoryAllocation;
 }
 cudaError_t __wrap_cudaGetLastError() {

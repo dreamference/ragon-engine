@@ -9,6 +9,12 @@
 #include <string_view>
 #include <string>
 #include <type_traits>
+#include <utility>
+
+#ifndef _WIN32
+#include <poll.h>
+#include <unistd.h>
+#endif
 
 #include "advisor/reuse.hpp"
 
@@ -41,6 +47,31 @@ std::vector<uint8_t> error_payload(Code code, std::string_view why) {
 
 // Short enough for a string's own storage: nothing may allocate while a failed allocation is answered.
 constexpr const char* kOutOfMemory = "out of memory";
+
+// Whether a line written to the log now returns at once, asked without waiting. A pipe has room when it takes PIPE_BUF
+// bytes, more than a line. Only a log that says it is full has none: a file, a closed pipe and a failed poll() are
+// written to. Another thread can still fill the pipe between this answer and the write, which then waits.
+bool log_has_room() {
+#ifdef _WIN32
+  return true;
+#else
+  pollfd log{STDERR_FILENO, POLLOUT, 0};
+  return poll(&log, 1, 0) != 0;
+#endif
+}
+
+// Writes the line of the failed closes in `kept`, which `mu` guards, after `mu` is let go. While the log is full they
+// stay for the next call: its reader may be paused, and neither a request nor a stage's end waits for it. The owner of
+// `kept` calls it at its own end too, the last call there is: a line without room then is lost.
+void log_releases(FailedReleases& kept, std::mutex& mu, uint32_t stage) {
+  FailedReleases line;
+  {
+    std::lock_guard lock(mu);
+    if (!kept || !log_has_room()) return;
+    line = std::exchange(kept, {});
+  }
+  line.write(stage);
+}
 
 }  // namespace
 
@@ -111,14 +142,14 @@ std::vector<Pick> head_answer(StageModel& stage, uint32_t session, DraftState& s
   const uint64_t room = limit > committed ? limit - committed - 1 : 0;
   drafts->resize(final ? uint32_t(std::min<uint64_t>(st.k, room)) : 0);
   stage.draft(session, read, next.data(), uint32_t(drafts->size()), drafts->data());
-  // Without room for a draft this answer is among the conversation's last two, and no read waited for the draft model's
-  // kernels: they end here, while the answer can still fail. Every other answer read its last draft.
-  if (final && drafts->empty()) stage.settle();
-  if (final) stage.digests(&picks);
-  st.drafts = *drafts;
   // The rows past the committed position were rejected drafts. Dropped now, because the stage keeps what this needs for
   // one conversation at a time, and another one's batch may come before this one's next.
   if (read < rows) stage.rewind(session, committed);
+  // Without room for a draft this answer is among the conversation's last two, and no read waited for the draft model's
+  // kernels and the dropped rows: they end here, while the answer can still fail. Every other answer read its last draft.
+  if (final && drafts->empty()) stage.settle();
+  if (final) stage.digests(&picks);
+  st.drafts = *drafts;
   return picks;
 }
 
@@ -145,6 +176,7 @@ Driver::Driver(StageModel& stage, link::Link* link, PrefixReuse* reuse) : stage_
 
 Driver::~Driver() {
   if (link_) link_->detach(*this);
+  log_releases(unreleased_, model_mu_, link_ ? link_->identity().stage : 0);
 }
 
 void Driver::release_epoch(uint32_t) {
@@ -190,6 +222,7 @@ Answer Driver::generate(const std::vector<uint32_t>& prompt, const GenerateConfi
     a.code = Code::kOom;
     a.why = kOutOfMemory;
   }
+  log_releases(unreleased_, model_mu_, link_ ? link_->identity().stage : 0);
   return a;
 }
 
@@ -311,7 +344,7 @@ void Driver::converse(const std::vector<uint32_t>& prompt, const GenerateConfig&
     }
   };
 
-  // The last step of an answer that did not fail, once a request: what its work or its release failed with is its own
+  // The last step of an answer that did not fail, once a request: what its work failed with is its own
   // failure, thrown before CLOSE goes out. ~Session closes after every other end.
   auto done = [&](Answer::End end) {
     stage_.end(session);
@@ -321,8 +354,9 @@ void Driver::converse(const std::vector<uint32_t>& prompt, const GenerateConfig&
   struct Session {
     StageModel& stage;
     const uint32_t& id;
-    ~Session() { if (id) stage.close(id); }
-  } local_session{stage_, session};
+    FailedReleases& unreleased;
+    ~Session() { if (id) unreleased.note(id, stage.close(id)); }
+  } local_session{stage_, session, unreleased_};
   try {
     std::chrono::steady_clock::time_point t0;
     uint32_t from = 0;
@@ -378,7 +412,7 @@ void Driver::converse(const std::vector<uint32_t>& prompt, const GenerateConfig&
           open_session(stage_, session);
           from = have.empty() ? 0 : have[0];
         }
-        if (from == 0 || reuse_->resume(session, prompt, {from}) == from) break;
+        if (from == 0 || reuse_->resume(session, prompt, {from}, &unreleased_) == from) break;
         // This stage could not restore the point and stage 1 already stands at it: the prompt starts over from 0 on
         // both as a new conversation that names no points, so this happens at most once.
         have.clear();
@@ -504,6 +538,7 @@ StageServer::~StageServer() {
   link_.detach(*this);
   if (downstream_) downstream_->detach(downstream_owner_);
   release_epoch(0);
+  log_releases(unreleased_, model_mu_, link_.identity().stage);
 }
 
 void StageServer::release_epoch(uint32_t epoch) {
@@ -562,7 +597,7 @@ void StageServer::forget(uint32_t session, Kind end) {
   if (it == live_.end()) return;
   const uint32_t next_epoch = it->second.next_epoch, next_id = it->second.next_id;
   live_.erase(it);
-  stage_.close(session);
+  unreleased_.note(session, stage_.close(session));
   if (next_id == 0) return;
   Header h;
   h.kind = end;
@@ -644,7 +679,7 @@ void StageServer::admit(Event& e) {
     uint32_t at = 0;
     if (reuse_) {
       reuse_->begin();
-      at = reuse_->resume(id, ds.prompt, have);
+      at = reuse_->resume(id, ds.prompt, have, &unreleased_);
       st.position = at;
     }
     Header ack;
@@ -754,6 +789,7 @@ void StageServer::handle(Event& e) {
 void StageServer::run() {
   Event e;
   while (!stop_) {
+    log_releases(unreleased_, model_mu_, link_.identity().stage);  // also those the link's thread closed
     // Take one event per direction per turn so a busy prefill cannot starve errors.
     const bool returned = downstream_ && downstream_->next(&e, Ms(0));
     if (returned && e.type == Event::Type::kMessage) {
@@ -780,6 +816,7 @@ void StageServer::run() {
     }
   }
   release_epoch(0);
+  log_releases(unreleased_, model_mu_, link_.identity().stage);
 }
 
 }  // namespace ragon::advisor

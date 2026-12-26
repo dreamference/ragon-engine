@@ -44,6 +44,7 @@ inline constexpr hipMemLocationType kLocationDevice = hipMemLocationTypeDevice;
 // Errors
 inline Error last_error() { return hipGetLastError(); }
 inline const char* error_string(Error e) { return hipGetErrorString(e); }
+inline const char* error_name(Error e) { return hipGetErrorName(e); }
 
 // Device and memory
 inline Error device_sync() { return hipDeviceSynchronize(); }

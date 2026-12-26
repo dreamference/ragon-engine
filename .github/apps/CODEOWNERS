@@ -155,6 +155,7 @@
 /tests/glm53_draft_check.cu @dreamference/engine
 /tests/glm53_request_memory_tests.cu @dreamference/engine
 /tests/device_faults.hpp @dreamference/engine
+/tests/log_pipe.hpp @dreamference/engine
 /src/backend/metal/flash_next.hpp             @dreamference/engine
 /src/backend/metal/flash_next.mm              @dreamference/engine
 /src/backend/metal/flash_next_encode.hpp      @dreamference/engine

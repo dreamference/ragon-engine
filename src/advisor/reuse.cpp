@@ -108,7 +108,8 @@ std::string PrefixReuse::offer(const std::vector<uint32_t>& prompt, const std::v
   return out += "]}}";
 }
 
-uint32_t PrefixReuse::resume(uint32_t session, const std::vector<uint32_t>& prompt, const std::vector<uint32_t>& points) {
+uint32_t PrefixReuse::resume(uint32_t session, const std::vector<uint32_t>& prompt, const std::vector<uint32_t>& points,
+                             FailedReleases* unreleased) {
   for (uint32_t at : points) {
     try {
       if (restore(session, prompt, at)) return at;
@@ -118,7 +119,7 @@ uint32_t PrefixReuse::resume(uint32_t session, const std::vector<uint32_t>& prom
       say_("context reuse: restoring " + std::to_string(at) + " positions failed (" + e.what() +
            "): the prompt is read from its start");
       // The session may hold a part of the copy at position 0: only a new one is empty.
-      stage_.close(session);
+      unreleased->note(session, stage_.close(session));
       open_session(stage_, session);
       return 0;
     }
