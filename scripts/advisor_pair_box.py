@@ -316,26 +316,36 @@ def begin(work, night, label, paths, advisor, lease_s, night_s, tick_s, back_s, 
     """Makes the night's folder, writes down what the box is now, and starts its guard. Nothing else is changed yet."""
     before = snapshot(paths["state"], paths["machine"], work, paths["settings"])
     os.mkdir(work, 0o700)
-    now = time.time()
-    save(Path(work) / "hold.json", {
+    now, record = time.time(), Path(work) / "hold.json"
+    found = {
         "night": night, "label": label, "state": "held", "heard": now, "lease_s": lease_s, "ends": now + night_s, "tick_s": tick_s, "back_s": back_s,
-        "paths": paths, "advisor": advisor, "before": before, "setup": False, "open": False, "made": [], "programs": [], "spent": 0.0})  # fmt: skip
-    (Path(work) / "box.py").write_text(program, encoding="utf-8", newline="\n")
+        "paths": paths, "advisor": advisor, "before": before, "setup": False, "open": False, "made": [], "programs": [], "spent": 0.0}  # fmt: skip
     try:
+        save(record, found)
+        (Path(work) / "box.py").write_text(program, encoding="utf-8", newline="\n")
         arm(work)
-    except (OSError, subprocess.SubprocessError) as error:
-        shutil.rmtree(work)  # without a guard there is no night
-        raise Refused(f"no guard: {error} {getattr(error, 'stderr', '')}"[:600]) from None
+    except (OSError, subprocess.SubprocessError) as error:  # without a guard there is no night
+        why = f"no guard: {error} {getattr(error, 'stderr', '')}"[:600]
+        try:
+            disarm(work)
+        except Refused as left:  # the task may run: it needs its program and this record, and then ends the night by itself
+            save(record, {**found, "state": "returning", "why": why})
+            raise Refused(f"{why}; {left}, so {work} stays for it") from None
+        shutil.rmtree(work)
+        raise Refused(why) from None
     return {"before": before}
+
+
+def guard_argument(work):
+    """What the scheduled task runs: the program in this night's own folder, which no other task has."""
+    return f'"{Path(work) / "box.py"}" tick "{work}"'
 
 
 def arm(work):
     """The guard: a scheduled task of this account, which runs each minute, with nobody signed in and after a restart too."""
-    program = Path(work) / "box.py"
     (Path(work) / "armed").write_text(GUARD)
     if WINDOWS:
-        argument = f'"{program}" tick "{work}"'
-        powershell(f"$a = New-ScheduledTaskAction -Execute '{sys.executable}' -Argument '{argument}'; "
+        powershell(f"$a = New-ScheduledTaskAction -Execute '{sys.executable}' -Argument '{guard_argument(work)}'; "
                    "$t = (New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 1)), (New-ScheduledTaskTrigger -AtStartup); "
                    "$p = New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType S4U -RunLevel Highest; "
                    "$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable "
@@ -343,13 +353,24 @@ def arm(work):
                    f"Register-ScheduledTask -TaskName '{GUARD}' -Action $a -Trigger $t -Principal $p -Settings $s | Out-Null; "
                    f"Start-ScheduledTask -TaskName '{GUARD}'")  # fmt: skip
     else:
-        subprocess.Popen([sys.executable, str(program), "ticks", str(work)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        subprocess.Popen([sys.executable, str(Path(work) / "box.py"), "ticks", str(work)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, start_new_session=True, cwd="/")  # fmt: skip
 
 
 def disarm(work):
+    """Takes this night's own guard away, and looks that it is gone. A task of the same name that runs something else is not touched."""
     if WINDOWS:
-        powershell(f"Get-ScheduledTask | Where-Object TaskName -EQ '{GUARD}' | Unregister-ScheduledTask -Confirm:$false")
+        own = f"Get-ScheduledTask | Where-Object {{ $_.TaskName -EQ '{GUARD}' -and $_.Actions.Arguments -EQ '{guard_argument(work)}' }}"
+        for more in range(2, -1, -1):
+            try:
+                left = powershell(f"{own} | Unregister-ScheduledTask -Confirm:$false; {own} | ForEach-Object TaskName")
+            except (OSError, subprocess.SubprocessError) as error:
+                left = f"{error} {getattr(error, 'stderr', '')}"[:300]
+            if not left:
+                break
+            if not more:
+                raise Refused(f"the scheduled task {GUARD} may still be there: {left}")
+            time.sleep(1)
     (Path(work) / "armed").unlink(missing_ok=True)
 
 
@@ -902,6 +923,7 @@ def clean(work, night=None):
     found = hold_of(folder) if folder.is_dir() else None
     if found:
         mine(folder, night, ("returned",))
+        disarm(folder)  # a task whose program is gone would stay for ever
         for more in range(20, -1, -1):  # Windows: until the guard's last look has ended
             shutil.rmtree(folder, ignore_errors=bool(more))
             if not folder.exists():
