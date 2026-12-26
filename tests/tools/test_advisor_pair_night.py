@@ -225,6 +225,13 @@ class JudgeTest(unittest.TestCase):
         for change in ({"exit": 0}, {"exit": None}, {"exit": 23}, {"exit": 0, "answers": []}):
             self.assertEqual(self.end(lambda r, change=change: r["answer"].update(change, failed="the engine ended"))[:2], (1, "VERDICT FAIL"), change)
 
+    def test_after_the_restart_both_halves_say_that_they_are_well(self):
+        for box in judge.BOXES:
+            for change in ({"exit": 1}, {"out": "Status: not running"}):
+                end = self.end(lambda r, box=box, change=change: r["recovery"][box].update(change))
+                self.assertEqual(end[:2], (1, "VERDICT FAIL"), (box, change))
+                self.assertIn(f"FAIL recovery: {box} did not come back", end[2])
+
     def test_a_block_that_failed_or_kept_a_lock_is_a_miss(self):
         for name in judge.MINUTES:
             for change in ({"failed": "Broken: stopped"}, {"locks": {"front": True, "back": False}}, {"locks": {"front": False}}):
