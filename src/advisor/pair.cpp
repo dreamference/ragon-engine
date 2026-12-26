@@ -111,6 +111,9 @@ std::vector<Pick> head_answer(StageModel& stage, uint32_t session, DraftState& s
   const uint64_t room = limit > committed ? limit - committed - 1 : 0;
   drafts->resize(final ? uint32_t(std::min<uint64_t>(st.k, room)) : 0);
   stage.draft(session, read, next.data(), uint32_t(drafts->size()), drafts->data());
+  // Without room for a draft this answer is among the conversation's last two, and no read waited for the draft model's
+  // kernels: they end here, while the answer can still fail. Every other answer read its last draft.
+  if (final && drafts->empty()) stage.settle();
   if (final) stage.digests(&picks);
   st.drafts = *drafts;
   // The rows past the committed position were rejected drafts. Dropped now, because the stage keeps what this needs for
@@ -308,6 +311,13 @@ void Driver::converse(const std::vector<uint32_t>& prompt, const GenerateConfig&
     }
   };
 
+  // The last step of an answer that did not fail, once a request: what its work or its release failed with is its own
+  // failure, thrown before CLOSE goes out. ~Session closes after every other end.
+  auto done = [&](Answer::End end) {
+    stage_.end(session);
+    finish(end);
+  };
+
   struct Session {
     StageModel& stage;
     const uint32_t& id;
@@ -375,7 +385,7 @@ void Driver::converse(const std::vector<uint32_t>& prompt, const GenerateConfig&
         Header cancel;
         cancel.kind = Kind::Cancel;
         if (link_ && !send(cancel, {}, g.chunk_deadline)) return finish(Answer::End::kFailed);
-        stage_.close(session);
+        stage_.end(session);
         session = link_ ? 0 : next_session_++;  // with a link: its new OPEN's number
       }
       a.reused = from;
@@ -420,11 +430,11 @@ void Driver::converse(const std::vector<uint32_t>& prompt, const GenerateConfig&
         if (g.on_token) g.on_token(next);
         if (!forced && std::find(g.stop.begin(), g.stop.end(), next) != g.stop.end()) {
           a.decode_ms = ms_since(t1);
-          return finish(Answer::End::kStop);
+          return done(Answer::End::kStop);
         }
         if (a.tokens.size() >= g.max_new) {
           a.decode_ms = ms_since(t1);
-          return finish(Answer::End::kMaxNew);
+          return done(Answer::End::kMaxNew);
         }
       }
       // The rows past the committed position were rejected drafts: this stage drops them; the stage with the head

@@ -37,7 +37,16 @@ class StageModel {
   virtual bool has_embed() const = 0;
   virtual bool has_head() const = 0;
   virtual void open(uint32_t session) = 0;   // a new conversation at position 0
-  virtual void close(uint32_t session) = 0;  // frees its state; an unknown session is ignored
+  // Frees its state; an unknown session is ignored. Never throws: a conversation that failed or whose answer has left
+  // has nobody to tell, and its error must not reach the next one.
+  virtual void close(uint32_t session) = 0;
+  // Waits for the device work started so far and throws what it failed with.
+  virtual void settle() {}
+  // close() for a request that can still fail: also throws what its work or the release failed with.
+  virtual void end(uint32_t session) {
+    settle();
+    close(session);
+  }
   virtual bool knows(uint32_t session) const = 0;
   virtual uint64_t position(uint32_t session) const = 0;
   virtual uint64_t max_context() const = 0;  // the positions a conversation holds; a run past them throws length_error

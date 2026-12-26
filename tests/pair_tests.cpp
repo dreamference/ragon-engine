@@ -369,6 +369,8 @@ class Standin final : public StageModel {
   // The next openings that find no device memory, counted from now or, with fail_reopen, from the next failed restore.
   std::atomic<int> fail_opens{0};
   std::atomic<bool> fail_reopen{false};
+  // The next waits for a request's work and the next ends of a request that find its work failed for want of memory.
+  std::atomic<int> fail_settles{0}, fail_ends{0}, settles{0}, ends{0};
   uint64_t max_context() const override { return context_; }
   uint32_t max_draft() const override { return drafter_ ? draft_cap_ : 0; }
   uint32_t vocab() const override { return kModel.vocab; }
@@ -390,6 +392,21 @@ class Standin final : public StageModel {
     hist_.erase(s);
     draft_.erase(s);
     open_ = int(hist_.size());
+  }
+  void settle() override {
+    ++settles;
+    if (fail_settles > 0) {
+      --fail_settles;
+      throw std::bad_alloc();
+    }
+  }
+  void end(uint32_t s) override {
+    ++ends;
+    StageModel::end(s);
+    if (fail_ends > 0) {
+      --fail_ends;
+      throw std::bad_alloc();
+    }
   }
   std::vector<uint32_t> opened;  // the sessions in the order opened; read it once the stage has answered them
   int open_count() const { return open_; }  // readable from another thread
@@ -3405,6 +3422,59 @@ void test_reuse_restore_fail() {
 // A stage without device memory for a session answers oom on either stage, at the conversation's start as after a failed
 // restore, with the device's text; the next request resumes from the same store. Without a store (the default) too: the
 // next request reads its whole prompt.
+// Work that failed after its answer's last read belongs to that request: it ends with oom and the next one gives the
+// whole answer. Each stage waits for it once a request, not once a step: the driver's at the end, the head's only in an
+// answer without room for a draft, before that answer leaves.
+void test_end_oom() {
+  const uint32_t K = 3;
+  const OwnKey k0 = key(), k1 = key();
+  const auto p = prompt_of(9, 41);
+  const auto ref = standin::reference(kModel, p, 12);
+  std::vector<uint32_t> truth = p;
+  truth.insert(truth.end(), ref.begin(), ref.end());
+  for (const bool paired : {false, true}) {
+    for (const uint32_t draft : {0u, K}) {
+      for (const uint32_t max_new : {1u, 12u}) {
+        for (const bool full : {false, true}) {  // the answer's last token takes the context's last position
+          const std::string what = std::string("end oom, ") + (paired ? "pair" : "one process") + ", " +
+                                   std::to_string(draft) + " drafts, " + std::to_string(max_new) + " tokens" +
+                                   (full ? ", to the context's end" : "");
+          const uint64_t limit = full ? p.size() + max_new - 1 : 1000;
+          Stage1 s1(k1, k0, 0, 4, false, {}, 0, 0, mixed(truth));
+          s1.model.set_max_context(limit);
+          std::unique_ptr<Link> link;
+          if (paired) link = std::make_unique<Link>(config(0, false, k0, k1, s1.link->port()));
+          expect(!paired || link->wait_up(Ms(3000)), what + ": the link comes up");
+          Standin st(0, paired ? 0 : 1, 4, false, {}, paired ? Drafter{} : mixed(truth));
+          st.set_max_context(limit);
+          Driver d(st, link.get());
+          const GenerateConfig g = drafted(max_new, draft);
+          const std::vector<uint32_t> want(ref.begin(), ref.begin() + max_new);
+          const auto good = [&](const Answer& a) { return a.end == Answer::End::kMaxNew && a.tokens == want; };
+          const Answer first = d.generate(p, g);
+          const int head = paired ? s1.model.settles.load() : st.settles - st.ends;
+          expect(good(first) && st.ends == 1 && (full && draft ? head == 1 || head == 2 : head == 0),
+                 what + ": the driver's stage waits once, the head's " + std::to_string(head) + " times");
+          st.fail_ends = 1;
+          const Answer lost = d.generate(p, g);
+          const Answer next = d.generate(p, g);
+          expect(lost.end == Answer::End::kFailed && lost.code == Code::kOom && good(next),
+                 what + ": the driver's failure is its own request's: " + lost.why + ", then " + next.why);
+          if (full && draft) {
+            Standin& m = paired ? s1.model : st;
+            m.fail_settles = 1;
+            const Answer early = d.generate(p, g);
+            const Answer after = d.generate(p, g);
+            expect(early.end == Answer::End::kFailed && early.code == Code::kOom && early.tokens.size() < max_new &&
+                       good(after),
+                   what + ": the head's failure is its own request's: " + early.why + ", then " + after.why);
+          }
+          expect(observed([&] { return !st.open_count() && !s1.model.open_count(); }), what + ": all closed");
+        }
+      }
+    }
+  }
+}
 void test_open_oom() {
   ReusePair r;
   const auto p = prompt_of(24, 5);
@@ -6811,7 +6881,7 @@ int main(int argc, char** argv) {
                {"chain-loss-oom", test_chain_loss_oom}, {"chain-points", test_chain_points},
                {"chain-disconnected", test_chain_disconnected}, {"server-attach-oom", test_server_attach_oom},
                {"silent-peer", test_silent_peer}, {"listen-in-use", test_listen_in_use},
-               {"dial-oom", test_dial_oom}, {"open-oom", test_open_oom},
+               {"dial-oom", test_dial_oom}, {"open-oom", test_open_oom}, {"end-oom", test_end_oom},
                {"chain-wake", test_chain_wake},
                {"chain-backpressure", test_chain_backpressure}, {"dedicated-admission", test_dedicated_admission},
                {"payload", test_picks_payload}, {"single", test_single},   {"pair", test_pair},
