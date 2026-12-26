@@ -1,18 +1,27 @@
 #!/usr/bin/env python3
 """The answers of the three stages on three Macs against those of the same stages one after the other on one Mac.
 
-    first_tokens.py PLAN TURNED ANSWERS        exit code 0 only when every check is PASS
+    first_tokens.py SUMS PLAN TURNED ANSWERS        exit code 0 only when every check is PASS
 
 PLAN: {"build": the program's sha256, "prompts": [{"n", "tokens", "id"}], "tokens_judged"}; `id` is whole_model.py's token.
 TURNED: what ragon-mac-stage-turn said to the same prompts, a line {"n_prompt", "id", "gap", "digest"} each.
+SUMS: sha256sum's list. PLAN and TURNED are compared in the bytes they are read from, so no other file can take their place.
 ANSWERS: what ragon-mac-stage printed. Its token, lead and logit digest must be TURNED's at every prompt: the split and the
 link change no bit. Whether the token is right is a second question, which only a plan with `tokens_judged` can answer."""
+import hashlib
 import json
 import sys
 
 
-def inputs(plan, turned):
-    return json.load(open(plan)), [json.loads(line) for line in open(turned)]
+def inputs(sums, plan, turned):
+    """PLAN and TURNED, each only as the file SUMS has under its name."""
+    listed, texts = dict(reversed(line.split()) for line in open(sums)), []
+    for path in (plan, turned):
+        raw, name = open(path, "rb").read(), path.rpartition("/")[2]
+        if listed.get(name) != hashlib.sha256(raw).hexdigest():
+            raise ValueError(f"{path} is not the {name} of {sums}")
+        texts.append(raw)
+    return json.loads(texts[0]), [json.loads(line) for line in texts[1].splitlines()]
 
 
 def check(answers, plan, turned, say):
@@ -30,14 +39,14 @@ def check(answers, plan, turned, say):
         print("NO VERDICT on the tokens: RULE.md found too few prompts that can judge the program", flush=True)
 
 
-def main(plan, turned, answers):
+def main(sums, plan, turned, answers):
     failed = []
 
     def say(name, good, note=""):
         print("PASS" if good else "FAIL", name, note, flush=True)
         failed.extend([name] * (not good))
 
-    check(open(answers).read(), *inputs(plan, turned), say)
+    check(open(answers).read(), *inputs(sums, plan, turned), say)
     return min(len(failed), 1)
 
 
