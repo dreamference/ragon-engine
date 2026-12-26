@@ -75,6 +75,14 @@
 /scripts/advisor_packed_half.ps1 @dreamference/engine
 /scripts/advisor_packed_fixtures.ps1 @dreamference/engine
 /scripts/advisor_packed_pair.ps1 @dreamference/engine
+/scripts/advisor_pair_night.py @dreamference/engine
+/scripts/advisor_pair_box.py @dreamference/engine
+/scripts/advisor_pair_judge.py @dreamference/engine
+/tests/tools/advisor_pair_standin.py @dreamference/engine
+/tests/tools/advisor_pair_standin.rs @dreamference/engine
+/tests/tools/test_advisor_pair_night.py @dreamference/engine
+/tests/glm53/ref/pair_night_reference.json @dreamference/engine
+/docs/advisor-pair-night.md @dreamference/engine
 /tests/tools/test_advisor_packed_scripts.py @dreamference/engine
 /src/advisor/packed_half.cpp @dreamference/engine
 /src/advisor/packed_half.hpp @dreamference/engine
