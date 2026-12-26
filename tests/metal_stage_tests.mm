@@ -170,7 +170,7 @@ void device_messages(Queue& q) {
     stage.pipe("missing_stage_kernel");
     check(false, "unknown kernel must fail");
   } catch (const DeviceFailure& failure) {
-    check(failure.code == 2 && std::string(failure.what()).find("metal: missing_stage_kernel:") == 0,
+    check(failure.code == 2 && failure.line.starts_with("metal: missing_stage_kernel:"),
           "failed pipeline returns its message and exit code to the stage");
   }
   check(unfinished && [unfinished status] == MTLCommandBufferStatusNotEnqueued, "failed work was never committed");

@@ -132,7 +132,8 @@ int run(const Options& o, const StageMemoryPolicy& memory, const OpenStageRunner
   if (stage > 0) up.pinned = link::load_pinned_keys(o.at("--link-peers"));
   if (stage < kStages - 1) down.pinned = link::load_pinned_keys(o.at(stage == 0 ? "--link-peers" : "--next-link-peers"));
 
-  const auto runner = open({[&output](const std::string& line) { output.note(line); }});
+  const Say say = [&output](std::string_view line) { output.note(line); };
+  const auto runner = open({say});
   const auto start = std::chrono::steady_clock::now();
   MacStage loaded(dir, stage, memory, runner->device(), [&] { return runner->buffers(); });
   const ModelConfig config = read_model_config(dir);
@@ -160,7 +161,6 @@ int run(const Options& o, const StageMemoryPolicy& memory, const OpenStageRunner
       return kFailedExit;
     }
   }
-  const Say say = [&output](std::string_view line) { output.note(line); };
   if (stage > 0) {
     link::Link previous(up);
     StageServer server(model, previous, kMaxStageSessions, nullptr, next.get(), say);
@@ -207,7 +207,7 @@ int run_or_say(const std::vector<std::string>& args, const StageMemoryPolicy& me
   } catch (const RunMismatch& e) {
     return say(std::string("refused: ") + e.what(), kOtherRunExit);
   } catch (const metal::DeviceFailure& e) {
-    output.note(e.what());
+    output.note(e.line);
     return e.code;
   } catch (const StageRefused& e) {
     return say(std::string("refused: ") + e.what(), kLowMemoryExit);

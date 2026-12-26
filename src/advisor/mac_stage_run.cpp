@@ -222,7 +222,7 @@ int run_or_say(const std::vector<std::string>& args, const StageMemoryPolicy& me
   } catch (const Usage& e) {
     return say(std::string(e.what()) + '\n' + kUsage, kUsageExit);
   } catch (const metal::DeviceFailure& e) {
-    output.note(e.what());
+    output.note(e.line);
     return e.code;
   } catch (const StageRefused& e) {
     return say(std::string("refused: ") + e.what(), kLowMemoryExit);

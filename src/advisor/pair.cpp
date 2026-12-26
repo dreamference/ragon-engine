@@ -860,9 +860,8 @@ void StageServer::run() {
     if (e.type != Event::Type::kMessage) continue;
     std::lock_guard running(model_mu_);
     if (e.epoch != link_.epoch()) continue;
-    // No exception leaves a message's handling: whatever handle() throws past its own handlers (a failed allocation
-    // in a refusal's message, an ACK's or an answer's queueing) ends that conversation with ERROR, and the server
-    // goes on with the others.
+    // A conversation error (including an allocation while queueing an answer) ends that conversation with ERROR.
+    // A fatal device failure unwinds the server to the command that owns the stage.
     try {
       handle(e);
     } catch (const std::bad_alloc&) {

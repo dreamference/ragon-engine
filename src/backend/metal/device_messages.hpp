@@ -5,14 +5,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
-#include <stdexcept>
 #include <string>
 
 namespace ragon::metal {
 
-struct DeviceFailure : std::runtime_error {
+// Only the command can handle a failed device. Conversation handlers catch std::exception to fail a single answer.
+struct DeviceFailure {
+  std::string line;
   int code;
-  DeviceFailure(const std::string& line, int code) : std::runtime_error(line), code(code) {}
 };
 
 struct DeviceMessages {
@@ -24,7 +24,7 @@ struct DeviceMessages {
   }
 
   [[noreturn]] void fail(const std::string& line, int code) const {
-    if (sink) throw DeviceFailure(line, code);
+    if (sink) throw DeviceFailure{line, code};
     note(line);
     std::exit(code);
   }
