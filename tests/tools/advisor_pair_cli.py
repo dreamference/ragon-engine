@@ -729,6 +729,21 @@ class StageCli(unittest.TestCase):
         self.assertEqual(rc, 0, stderr)
         self.check_stream(lines, 4)
 
+    def test_a_reader_that_is_gone_ends_the_run_without_streaming_too(self):
+        """The first answer that nobody can get ends it, with the same words and exit code."""
+        launch, last = self.streaming_pair(4)
+        driver = launch(0, switches={STREAM: "0"})
+        driver.stdout.close()
+        self.ends_by_itself(driver)
+        stderr = driver.stderr.read()
+        self.assertEqual(driver.returncode, 3, stderr)
+        self.assertIn("ragon-glm53-pair: the caller stopped reading before the end", stderr)
+        self.check_free()
+        rc, lines, stderr = self.ends(launch(0, switches={STREAM: "1"}))
+        self.assertEqual(rc, 0, stderr)
+        self.check_stream(lines, 4)
+        self.assertIsNone(last.poll())
+
     def ends_by_itself(self, driver):
         try:
             driver.wait(timeout=25)

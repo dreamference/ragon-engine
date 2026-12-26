@@ -338,6 +338,19 @@ class MacChain(unittest.TestCase):
             self.fail("stage 0 waits for its reader and keeps the model and the link")
         return driver.stderr.read()
 
+    def test_a_reader_that_is_gone_ends_the_run_without_streaming_too(self):
+        """The answer that nobody can get ends it with 3, and the next caller is answered."""
+        self.node_serves()
+        ask = [*self.node(0), *self.asking(self.question)]
+        driver = self.run_program(ask, stream="0")
+        driver.stdout.close()
+        err = self.ends_by_itself(driver)
+        self.assertEqual(driver.returncode, 3, err)
+        self.assertIn("ragon-mac-stage: the caller stopped reading before the end", err)
+        rc, out, err = self.ends(self.run_program(ask, stream="0"))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual([self.answer(line) for line in out], [self.chats["question", "low"]])
+
     @unittest.skipIf(BUILT, "the built program waits for its reader as long as the product does")
     def test_a_reader_that_reads_nothing_ends_the_run(self):
         """Its pipe stays open and full throughout: the program ends by itself, and the next caller is answered."""

@@ -39,7 +39,7 @@ struct ReaderView {
   std::function<size_t()> piece;
 };
 // For std::cout and std::cerr where they are pipes. Linux counts the unread bytes. macOS and Windows do not tell them, but
-// there a write of one byte returns when one byte is read, so a full pipe gets single bytes.
+// there a write of one byte returns when one byte is read, so a full pipe (on Windows every pipe) gets single bytes.
 ReaderView reader_view(const std::ostream& out);
 
 // The queue of one output. Its lines arrive whole and in order at a reader that reads at all, however little at a time.
