@@ -272,4 +272,32 @@ inline std::vector<ragon::advisor::Pick> in_turn(mac::MacStageModel& a, mac::Mac
   return picks;
 }
 
+// One stage's part of in_turn for the first token of every prompt, so that a Mac that cannot hold three stages runs them
+// one after the other: the rows come from `in` and go to `out` as the link carries them, chunk after chunk, prompt after
+// prompt. The last stage gives the picks.
+inline std::vector<ragon::advisor::Pick> one_in_turn(mac::MacStageModel& m, const std::vector<std::vector<uint32_t>>& prompts,
+                                                     std::istream* in, std::ostream* out) {
+  if (m.has_embed() == bool(in) || m.has_head() == bool(out)) throw std::runtime_error("stage 0 reads no rows and the last stage writes none");
+  std::vector<ragon::advisor::Pick> picks;
+  std::vector<uint8_t> rows;
+  for (const auto& prompt : prompts) {
+    if (prompt.empty()) throw std::runtime_error("an empty prompt");
+    m.open(9);
+    for (size_t at = 0; at < prompt.size();) {
+      const uint32_t T = uint32_t(std::min<size_t>(m.max_rows(), prompt.size() - at));
+      rows.resize(size_t(T) * m.row_bytes());
+      if (!in) m.run_tokens(9, prompt.data() + at, T);
+      else if (in->read(reinterpret_cast<char*>(rows.data()), long(rows.size()))) m.run_rows(9, rows.data(), T);
+      else throw std::runtime_error("the rows end before the prompts do");
+      if (out) m.read_rows(rows.data()), out->write(reinterpret_cast<const char*>(rows.data()), long(rows.size()));
+      at += T;
+    }
+    if (!out) picks.push_back(m.pick());
+    m.close(9);
+  }
+  if (in && in->peek() != std::istream::traits_type::eof()) throw std::runtime_error("rows are left after the last prompt");
+  if (out && !out->flush()) throw std::runtime_error("the rows cannot be written");
+  return picks;
+}
+
 }  // namespace mac_stage_tiny

@@ -156,11 +156,10 @@ def groups(picked, budget, tokens):
     return out
 
 
-def tiny(out):
-    g = torch.Generator().manual_seed(212)
-    normal = lambda std, *s: torch.randn(*s, generator=g) * std
-    D, R, E, M, HK, HV, DK, DV, H = 64, 16, 24, 32, 2, 6, 128, 32, 4
-    C = 2 * HK * DK + HV * DV
+D, R, E, M, HK, HV, DK, DV, H = 64, 16, 24, 32, 2, 6, 128, 32, 4  # of the two small layers
+
+
+def tiny_config():
     config = Qwen4ExpTextConfig(
         hidden_size=D, hc_count=4, hc_lowrank=R, linear_num_key_heads=HK, linear_num_value_heads=HV, linear_key_head_dim=DK,
         linear_value_head_dim=DV, linear_conv_kernel_dim=4, output_gate_type="sigmoid", rms_norm_eps=1e-6, head_dim=256,
@@ -170,6 +169,14 @@ def tiny(out):
         num_hidden_layers=2, ple_layer_ids=[1], ple_embed_dim=D, ple_conv_kernel_size=4, ngram_size=3, attention_bias=False, eos_token_id=1, vocab_size=128, ngram_vocab_size_base=100,
         rope_parameters={"rope_type": "default", "rope_theta": 1e7, "partial_rotary_factor": 0.25, "mrope_section": [11, 11, 10]})
     config._attn_implementation = "eager"
+    return config
+
+
+def tiny(out):
+    g = torch.Generator().manual_seed(212)
+    normal = lambda std, *s: torch.randn(*s, generator=g) * std
+    C = 2 * HK * DK + HV * DV
+    config = tiny_config()
     t = {}
 
     def mx(name, n, k, low=113):

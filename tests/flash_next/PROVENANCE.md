@@ -43,3 +43,8 @@ the MXFP8 projections' weights as the checkpoint packs them and their inputs rou
   - `double_layers.py routers CHECKPOINT OUT OUT2`: that file with float64's router values and key groups' scores of every token
     and layer, which the Metal test takes the gaps from: a kernel's own values would vouch for the choice they caused. The test needs OUT2.
   - `double_layers.py margin CHECKPOINT OUT LAYER:TOKEN`: float64's own gap at such a token.
+- `whole_model.py on CHECKPOINT OUT TEXT.json ...`: the first tokens a run of the three stages must give, all 48 layers and the
+  head by the published code with the rounding of activations. Float64 names the token; float32, and both with the streams
+  in BF16 between the stages, show what arithmetic alone does to its lead. A token whose lead is not larger than that
+  cannot judge a kernel. `off` leaves the rounding out and gives the logits of `double_layers.py chain` again.
+  `ragon-mac-stage-turn` runs the three stages one after the other on one Mac; the split over three Macs must give its digests.

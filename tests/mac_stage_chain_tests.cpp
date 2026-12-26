@@ -1,8 +1,10 @@
 // The three stages of the Mac chain under the advisor's own runtime (pair.hpp): the greedy loop on stage 0 and a stage
 // server on each of the others, over encrypted links on loopback, with the layers on the CPU. The answer must be the one
 // the stages give when they are called in turn. Host only. `ragon-mac-stage-chain-tests tests/flash_next`.
+#include <array>
 #include <chrono>
 #include <cstdio>
+#include <sstream>
 #include <thread>
 
 #include "advisor/pair.hpp"
@@ -56,6 +58,37 @@ int main(int argc, char** argv) {
     std::vector<uint32_t> tokens;
     for (const Pick& p : want) tokens.push_back(p.token);
 
+    // One stage after the other, from files as it were, gives the same first tokens and digests: for the prompt, and for a
+    // shorter one behind it that must start from nothing. A value off by one step on the way gives another digest.
+    const std::vector<std::vector<uint32_t>> both{prompt, {prompt.begin(), prompt.begin() + 7}};
+    std::stringstream ab, bc;
+    one_in_turn(a.model, both, nullptr, &ab), one_in_turn(b.model, both, &ab, &bc);
+    const std::string between = bc.str();
+    const auto last_of = [&](std::string rows) {
+      std::stringstream in(std::move(rows));
+      return one_in_turn(c.model, both, &in, nullptr);
+    };
+    const auto first = last_of(between);
+    const Pick shorter = in_turn(a.model, b.model, c.model, both[1], 1)[0];
+    check(first.size() == 2 && first[0].digest == want[0].digest && first[0].token == want[0].token && first[0].gap == want[0].gap &&
+              first[1].digest == shorter.digest && first[1].digest != first[0].digest,
+          "one stage after the other gives the picks of the three together");
+    std::string off = between;
+    off[(prompt.size() - 1) * a.model.row_bytes()] ^= 1;
+    const auto moved = last_of(off);
+    check(moved[0].digest != first[0].digest && moved[1].digest == first[1].digest, "one value off by a step between two stages is seen");
+    for (const std::string& rows : {between.substr(0, between.size() - 1), between + "x"}) {
+      bool refused = false;
+      try {
+        last_of(rows);
+      } catch (const std::runtime_error& e) {
+        refused = std::string(e.what()).find("rows") != std::string::npos;
+      }
+      c.model.close(9);
+      check(refused, "rows that do not fit the prompts are refused");
+    }
+    const std::array starts{a.counts.starts.load(), b.counts.starts.load(), c.counts.starts.load()};
+
     const OwnKey k0 = key(1), k1 = key(2), k2 = key(3);
     const uint32_t row = a.model.row_bytes();
     Link c_up(config(2, true, k2, k1, 0, row));
@@ -82,7 +115,7 @@ int main(int argc, char** argv) {
     check(none.end == Answer::End::kFailed && none.code == Code::kUnsupported && none.tokens.empty() &&
               none.why.find("stage 1: open: 3 drafts a step, above the 0") != std::string::npos,
           std::string("drafts are refused: ") + code_name(none.code) + ", " + none.why);
-    check(b.counts.starts == 3 && c.counts.starts == 3, "and neither receiving stage started a session for them");
+    check(b.counts.starts == starts[1] + 2 && c.counts.starts == starts[2] + 2, "and neither receiving stage started a session for them");
     check(driver.generate(prompt, g).tokens == tokens, "the conversation after them is whole");
     // Asked to, stage 0 waits for the last stage's admission before it computes a row.
     GenerateConfig waits = g;
@@ -97,7 +130,7 @@ int main(int argc, char** argv) {
     const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while ((b.counts.drops < b.counts.starts || c.counts.drops < c.counts.starts) && std::chrono::steady_clock::now() < end)
       std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    check(a.counts.starts == 8 && a.counts.drops == 8 && b.counts.starts == 7 && b.counts.starts == b.counts.drops && c.counts.starts == c.counts.drops,
+    check(a.counts.starts == starts[0] + 7 && a.counts.drops == a.counts.starts && b.counts.starts == starts[1] + 6 && b.counts.starts == b.counts.drops && c.counts.starts == c.counts.drops,
           "every stage has dropped every conversation's state");
   } catch (const std::exception& e) {
     check(false, e.what());

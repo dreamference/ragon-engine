@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""gather_table_rows.py CHECKPOINT OUT.safetensors: the packed n-gram table rows of the 2,600 test tokens
-(make_layer_fixtures.py's), 16 a token, in the tokens' order: `codes` U8 [rows, 80], `scales` F8_E4M3 [rows, 10] and the
+"""gather_table_rows.py CHECKPOINT OUT.safetensors [TOKENS.json]: the packed n-gram table rows of the 2,600 test tokens
+(make_layer_fixtures.py's), or of a JSON list of others, 16 a token, in the tokens' order: `codes` U8 [rows, 80], `scales` F8_E4M3 [rows, 10] and the
 table's `scale` F32 [1]. The table is 31 GB in 128 pieces; the tests of whole layers need 3.7 MB of it. The rows are
 those of src/backend/metal/ngram_rows.hpp."""
 import json
@@ -11,7 +11,7 @@ TABLE = "model.language_model.layers.1.ple.ple_embedding."
 MASK = 2**64 - 1
 
 
-def main(directory, out):
+def main(directory, out, tokens=None):
     index = json.load(open(directory + "/model.safetensors.index.json"))["weight_map"]
     headers = {}
 
@@ -35,7 +35,7 @@ def main(directory, out):
     starts = struct.unpack("<16q", read(TABLE + "ngram_heads_offsets"))
     piece = len(read(TABLE + "ngram_embedding.shard_0.weight_scale")) // 10
     codes, scales, one, two = bytearray(), bytearray(), eos, eos
-    for t in ((i * 7919 + 13) % 248000 for i in range(2600)):
+    for t in json.load(open(tokens)) if tokens else [(i * 7919 + 13) % 248000 for i in range(2600)]:
         older = eos if one == eos else two
         pair = (t * m[0] & MASK) ^ (one * m[1] & MASK)
         triple = pair ^ (older * m[2] & MASK)
