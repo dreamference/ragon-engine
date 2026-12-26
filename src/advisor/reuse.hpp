@@ -18,6 +18,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -42,8 +43,10 @@ class PrefixReuse {
   static constexpr uint32_t kStride = 2048;
 
   // Takes `budget_bytes` of the stage's memory now (StageModel::reuse_region). `stride` must be a multiple of the
-  // stage's chunk (max_rows) and of its reuse_align(); throws std::invalid_argument otherwise.
-  PrefixReuse(StageModel& stage, size_t budget_bytes, uint32_t stride = kStride);
+  // stage's chunk (max_rows) and of its reuse_align(); throws std::invalid_argument otherwise. `say` gets a line for
+  // whoever runs the stage; it is called while a conversation holds the model, so it must not wait for a reader.
+  using Say = std::function<void(const std::string&)>;
+  PrefixReuse(StageModel& stage, size_t budget_bytes, uint32_t stride = kStride, Say say = [](const std::string&) {});
   ~PrefixReuse();
   PrefixReuse(const PrefixReuse&) = delete;
   PrefixReuse& operator=(const PrefixReuse&) = delete;
@@ -83,6 +86,7 @@ class PrefixReuse {
   bool restore(uint32_t session, const std::vector<uint32_t>& prompt, uint32_t at);
   StageModel& stage_;
   uint32_t stride_;
+  Say say_;
   uint8_t* region_ = nullptr;
   std::unique_ptr<ArenaAlloc> arena_;
   std::unique_ptr<PrefixKvTree> tree_;

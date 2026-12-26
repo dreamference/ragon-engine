@@ -9,8 +9,6 @@
 // --max-new is refused instead of keeping the old answers, which rung f would otherwise judge.
 #pragma once
 
-#include <chrono>
-#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <functional>
@@ -18,12 +16,9 @@
 #include <filesystem>
 #include <map>
 #include <memory>
-#include <mutex>
 #include <optional>
-#include <ostream>
 #include <stdexcept>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -90,60 +85,6 @@ std::filesystem::path image_path();
 // The JSON line of one answer: the job, its run and the prompt's hash, then the tokens with each pick's gap and digest and
 // the timings; for a failed answer "error" (the link's code) and "why" instead.
 nlohmann::ordered_json answer_line(const PairJob& job, const nlohmann::ordered_json& run, const Answer& r);
-
-// How long a streaming stage 0 puts up with a caller that is there but does not read.
-struct StreamLimits {
-  // What may wait for the caller. The largest answer at the default 65,536-token context is under 4 MiB, ids and record
-  // together, so one whole answer always fits, read or not.
-  size_t bytes = 0;
-  // How long the caller may take nothing at all while the program can do nothing but wait for it. A page is 1,000 ids,
-  // so a caller is cut only below 4 ids a second: slower than people read.
-  std::chrono::milliseconds stall{};
-};
-// 8 MiB and 5 minutes. In a file of its own (stream_limits.cpp): the commands' tests link a shorter wait in its place.
-StreamLimits stream_limits();
-
-// Stage 0's stdout for a caller that reads an answer while it is computed (RAGON_ADVISOR_STREAM_IDS=1 and no --out):
-// each token's id on a line of its own as soon as it is chosen, then the answer's line, whose ids are exactly those.
-//
-// The lines are written by a thread of their own, a page at a time, so a caller that reads slowly holds up no token: they
-// wait here, a few bytes an id. The program waits for the caller in two places only: in finish(), when every conversation
-// is closed, and before a line when StreamLimits::bytes wait already. Either wait lasts as long as the caller goes on
-// taking pages, so one that reads at all gets every line in order. One that takes none for StreamLimits::stall is given
-// up: the run is over, and what is not written is lost.
-//
-// When the caller is gone or given up, token() throws, by which the driver fails the answer and the next stage drops the
-// conversation, and line() returns false. After a failed answer the run must end: its ids are out without a line, and the
-// next answer's would read as more of them.
-class AnswerStream {
- public:
-  // The stream on `out` if the caller asked for one, else none: then nothing here runs and the program writes as ever.
-  // A caller given up ends the process with the reason on stderr and exit code 3, whatever is still alive in it: a write
-  // to a full pipe cannot be called back, and returning from main would wait for it. The system frees the model and
-  // closes the link.
-  static std::unique_ptr<AnswerStream> asked(std::ostream& out, bool to_file, const std::string& program);
-  // `give_up` is called by finish() while the writer is stuck in a write. If it returns, that write must come to an end.
-  AnswerStream(std::ostream& out, std::function<void()> give_up, StreamLimits limits = stream_limits());
-  ~AnswerStream() { finish(); }
-  void token(uint32_t id);  // GenerateConfig::on_token; throws std::runtime_error when nobody reads any more
-  bool line(const std::string& text);  // false: nobody reads any more
-  bool finish();  // returns when all is written, or false: the caller was gone or given up before the end
-
- private:
-  void write();
-  // Waits until at most `most` bytes wait, or the caller is gone. False: it took nothing for the length of a stall.
-  bool down_to(size_t most, std::unique_lock<std::mutex>& lock);
-  std::ostream& out_;
-  const std::function<void()> give_up_;
-  const StreamLimits limits_;
-  std::mutex mu_;
-  std::condition_variable ready_, taken_;
-  std::string pending_;
-  size_t waiting_ = 0;    // bytes not yet taken: pending_ and the rest of what the writer holds
-  uint64_t written_ = 0;  // pages taken
-  bool ended_ = false, gone_ = false, given_up_ = false;
-  std::thread writer_;
-};
 
 std::string sha256_hex(const std::string& bytes);
 
