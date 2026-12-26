@@ -15,7 +15,7 @@ This is one answer. It says that the chain works, not how good the advisor is: t
 | setup | The first command ends at the other box's missing key, the next two succeed. Both boxes have the given pack and the engine program that the kit names by its SHA-256, as set up and as it lies there. |
 | health | `ragon-admin advisor status` ends with 0 on both boxes and says that each half is ready and connected to the other. |
 | prompt | The boxes were asked the reference's own tokens (SHA-256). |
-| answer | The answer ends by itself. Every token of the reference answer is compared: the pair picks the same one, or the reference itself had the next token within 3.752 of its pick. |
+| answer | The engine that answers ends with 0, and the answer ends by itself. Every token of the reference answer is compared: the pair picks the same one, or the reference itself had the next token within 3.752 of its pick. |
 | repeat | The same question gets the same tokens and digests twice. |
 | speed | The two runs are within 10 %. Tokens per second and the link's part of a token are recorded; there is no minimum. |
 | memory | With its half loaded each box still has 12,288 MiB dedicated and 10,240 MiB host and commit memory free, in its own half's reading. |
@@ -25,7 +25,7 @@ This is one answer. It says that the chain works, not how good the advisor is: t
 | removed | `remove` succeeds, and both boxes are as before the first command: settings byte for byte, service, firewall, programs and the night's own scheduled task included. A session asks nobody. The model, two empty lock files and a record that says that nothing is set up stay by design. |
 | blocks | No block held the boxes longer than its own minutes in the table below. |
 
-Each rule ends as `PASS`, `FAIL`, or `OPEN` when the records do not say. The night is `PASS` only when all 16 are, and all records name the same night. Beside the verdict stand the digests of the kit, the program, the probe, the pack, the reference and the two halves' verdicts.
+Each rule ends as `PASS`, `FAIL`, or `OPEN` when the records do not say. A command that did not end with a whole number, such as one that ran out of time, is `OPEN`; one that failed is `FAIL`. The night is `PASS` only when all 16 are, and all records name the same night. Beside the verdict stand the digests of the kit, the program, the probe, the pack, the reference and the two halves' verdicts.
 
 A seventeenth line, `cable`, says whether the cable limits the pair: for a token (one row of 32,768 bytes and its answer) and for 16 MiB of a prompt (512 rows), the cable's time beside the pair's own time for the same. It limits the pair when it takes half of that time or more. Whether it does is a result and no rule; without both numbers the night is `OPEN`.
 

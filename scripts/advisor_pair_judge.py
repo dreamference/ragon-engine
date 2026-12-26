@@ -88,9 +88,16 @@ def digest(value, what):
     return value
 
 
+def ended(done, what):
+    """How a command ended. A truth value is no exit code, though Python counts False as 0."""
+    known(isinstance(done, dict) and type(done.get("exit")) is int, f"{what}: it has no end")
+    return done["exit"]
+
+
 def command(done, what):
     """A command that came to its end on the box, within a time that was taken."""
-    known(isinstance(done, dict) and isinstance(done["exit"], int) and isinstance(done["out"], str), f"{what}: it has no end")
+    ended(done, what)
+    known(isinstance(done["out"], str), f"{what}: what it said was not read")
     number(done["seconds"], f"{what}: its time")
     return done
 
@@ -226,6 +233,9 @@ def answers(r):
 
 def answer(r):
     """The first answer is whole, and nowhere in the reference answer does the pair pick a token that the rule forbids."""
+    need(not r["answer"].get("failed"), f"the engine's driver failed: {r['answer'].get('failed')}")
+    code = ended(r["answer"], "the engine that answered")
+    need(code == 0, f"the engine that answered ended with {code}")
     ref, first = reference(r), answers(r)[0]
     need(first["end"] == "stop", f"the answer ended with {first['end']}")
     near, reached = [], 0

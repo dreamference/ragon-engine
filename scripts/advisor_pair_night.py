@@ -395,7 +395,7 @@ class Night:
         for name, box in (("front first", self.front), ("back", self.back), ("front again", self.front)):
             done[name] = box.set_up(most=3600)
             self.keep("setup", done)
-        if done["back"]["exit"] or done["front again"]["exit"]:
+        if any(done[name]["exit"] != 0 for name in ("back", "front again")):  # one that ran out of time has no exit
             raise Broken("setup: " + "".join(done[name][text] for name in ("back", "front again") for text in ("out", "err")))
         # The back half is ready before the front half has connected, so it is asked last.
         self.keep("health", {box.name: box.healthy() for box in self.boxes})
