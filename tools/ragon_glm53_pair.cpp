@@ -479,7 +479,7 @@ int run(int argc, char** argv, StageOutput& output) {
     const auto memory = ragon::advisor::stage_memory_policy();
     start.cpu_lists = memory.sample().cpu_lists;
     const size_t planned = start.plan();
-    const std::string why = memory.refuse_stage_load(planned, [&](long boost_mb) {
+    const std::string why = memory.refuse_stage_load(planned, memory.one_second, [&](long boost_mb) {
       output.note(text("memory guard: the kernel holds %ld MiB back for now (a raised low watermark); the start "
                        "waits up to %d s for it", boost_mb, ragon::advisor::kBoostWaitS));
     });
