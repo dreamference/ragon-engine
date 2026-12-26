@@ -2,11 +2,14 @@
 // because its link needs OpenSSL and a stage's model does not: a Mac without it builds and runs its stage.
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <functional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "core/prefix_kv.hpp"
@@ -30,11 +33,11 @@ Pick pick_of(const float* logits, size_t n);
 uint64_t digest_of(const float* logits, size_t n);
 
 // Takes one line, without its end, for whoever runs the stage (StageOutput::note). The thread that computes calls it, also
-// with the stage's lock held, so it must not wait for a reader.
-using Say = std::function<void(const std::string&)>;
+// with the stage's lock held and in a destructor, so it neither waits for a reader nor throws.
+using Say = std::function<void(std::string_view)>;
 
 // The conversations whose close() failed and that nobody was told of yet: the first of them and how many followed.
-// Noting one allocates nothing.
+// Neither noting one nor the line allocates.
 class FailedReleases {
  public:
   // `error` is what close() returned: nullptr is no failure.
@@ -44,9 +47,15 @@ class FailedReleases {
     else session_ = session, error_ = error;
   }
   explicit operator bool() const { return error_ != nullptr; }
-  std::string line(uint32_t stage) const {
-    return "glm53 stage " + std::to_string(stage) + ": conversation " + std::to_string(session_) +
-           ": its last work failed (" + error_ + ")" + (more_ ? " (and " + std::to_string(more_) + " more)" : "");
+  // The line, with its 0 behind it. It allocates nothing, so it can be said when no memory is left: every part is a
+  // number or an error's name, together under 150 characters.
+  std::array<char, 256> line(uint32_t stage) const {
+    std::array<char, 256> text;
+    const int n = std::snprintf(text.data(), text.size(), "glm53 stage %u: conversation %u: its last work failed (%s)",
+                                unsigned(stage), unsigned(session_), error_);
+    if (more_ && n > 0 && size_t(n) < text.size())
+      std::snprintf(text.data() + n, text.size() - size_t(n), " (and %u more)", unsigned(more_));
+    return text;
   }
 
  private:

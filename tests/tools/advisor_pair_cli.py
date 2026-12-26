@@ -860,7 +860,7 @@ class StageCli(unittest.TestCase):
             records = [json.loads(line) for line in stderr.splitlines() if line.startswith("{")]
             self.assertTrue([r["prompt_id"] for r in records] == failed, f"{len(records)} records, not {len(failed)}")
             told = [line for line in stderr.splitlines() if "messages left out" in line]
-            text = "ragon-glm53-pair: messages left out because too many were unread: "
+            text = "ragon-glm53-pair: messages left out because too many were unread or memory ran out: "
             self.assertEqual(told, [text + str(left_out)] if left_out else [])
 
         driver = launch(0, switches={STREAM: "1"})  # the last stage is lost inside the first answer

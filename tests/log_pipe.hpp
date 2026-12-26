@@ -12,6 +12,7 @@
 #include <optional>
 #include <ostream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 
@@ -28,7 +29,7 @@ class LogPipe {
     while (end.wait_for(std::chrono::milliseconds(5)) != std::future_status::ready) take(0);
     dup2(old_, 2), close(old_), close(fd_[0]), close(fd_[1]);
   }
-  void say(const std::string& line) { output_->note(line); }
+  void say(std::string_view line) { output_->note(line); }
   // The reader pauses until line() or rest(): another message has filled the pipe and its writer waits.
   void pause() {
     say(filler());

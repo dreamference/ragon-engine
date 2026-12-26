@@ -715,7 +715,7 @@ net::Socket tcp_socket() {
 }
 
 // Say of a stage whose log is this process's stderr, where the case does not look at it.
-void to_the_log(const std::string& line) { std::fprintf(stderr, "%s\n", line.c_str()); }
+void to_the_log(std::string_view line) { std::fprintf(stderr, "%.*s\n", int(line.size()), line.data()); }
 
 // Stage 1 on its own thread behind a listening link; destroyed = killed. `on_run` runs on the server's thread after
 // each of the model's runs (installed before the thread starts).
@@ -3031,7 +3031,7 @@ void test_stream_reader() {
     const std::string record(limit, 'r'), fits(limit - 1, 'f');
     expect(said({"down", record}) == "down\n" + record + "\n", "messages: a large one behind a short one arrives");
     expect(said({fits, record}) == fits + "\n" + record + "\n", "messages: and behind all that may wait");
-    const std::string lost = "program: messages left out because too many were unread: ";
+    const std::string lost = "program: messages left out because too many were unread or memory ran out: ";
     expect(said({record, "b", record, "c"}) == record + "\n" + lost + "3\n",
            "messages: one large one is held, and the reader is told how many were left out");
     expect(said({"down", fits, "c"}) == "down\nc\n" + lost + "1\n", "messages: one that fits the limit keeps to it");
@@ -3787,6 +3787,112 @@ void test_end_oom() {
   }
 }
 
+// This thread gets no memory from here to allow_memory().
+void refuse_memory() { g_fail_fired = 0, g_fail_nth = 1, g_fail_on = true, g_fail_thread = std::this_thread::get_id(); }
+void allow_memory() { g_fail_thread = std::thread::id{}, g_fail_on = false, g_fail_nth = 0; }
+
+// What a stage's program has to say when no memory can be had at its very end: every line arrives or is counted, by
+// ~Driver, by ~StageServer, by the queue and by StageOutput::end. A conversation is left to those two when what its run
+// throws is no std::exception, which leaves generate() and run().
+void test_last_words_without_memory() {
+  const auto p = prompt_of(9, 41);
+  const std::string lost = "program: messages left out because too many were unread or memory ran out: ";
+  const auto without = [](const std::string& what, const std::function<void()>& f) {
+    bool threw = false;
+    refuse_memory();
+    try {
+      f();
+    } catch (const std::bad_alloc&) {
+      threw = true;
+    }
+    allow_memory();
+    expect(!threw, what + ": no memory is no exception");
+  };
+  // A driver (stage 0) or a stage's server (1) that ends with a failed close nobody was told of; `say` is its Say.
+  const auto ends = [&](int stage, const std::string& what, const Say& say, const std::function<void()>& then) {
+    Standin first(0, stage ? 0 : 1, 4), last(1, 1, 4);
+    Standin& failing = stage ? last : first;
+    failing.fail_closes = 1;
+    if (stage == 0) {
+      first.before_tokens = [&] {
+        if (first.rows_run() > p.size() + 2) throw 1;
+      };
+      auto d = std::make_unique<Driver>(first, nullptr, nullptr, say);
+      try {
+        d->generate(p, gen(12));
+        expect(false, what + ": the fault leaves generate()");
+      } catch (int) {
+      }
+      without(what, [&] { d.reset(), then(); });
+    } else {
+      const OwnKey k0 = key(), k1 = key();
+      Link listen(config(1, true, k1, k0, 0));
+      last.set_on_run([] { throw 1; });
+      auto server = std::make_unique<StageServer>(last, listen, StageServer::kMaxSessions, nullptr, nullptr, say);
+      bool left = false;
+      std::thread serving([&] {
+        try {
+          server->run();
+        } catch (int) {
+          left = true;
+        }
+      });
+      Link link(config(0, false, k0, k1, listen.port()));
+      Driver d(first, &link, nullptr, to_the_log);
+      expect(link.wait_up(Ms(3000)), what + ": the link comes up");
+      auto g = gen(12);
+      g.chunk_deadline = g.decode_deadline = Ms(300);
+      const Answer a = d.generate(p, g);
+      server->stop();
+      serving.join();
+      expect(left && a.end == Answer::End::kFailed, what + ": the fault leaves run()");
+      without(what, [&] { server.reset(), then(); });
+    }
+    expect(!failing.fail_closes && !failing.open_count(), what + ": the conversation is closed");
+  };
+  for (const int stage : {0, 1}) {
+    const std::string who = stage ? "last words, the stage's end" : "last words, the driver's end";
+    {
+      Caller answers, caller;
+      std::ostream out(&answers), err(&caller);
+      StageOutput output("program", out, err);
+      int code = -1;
+      ends(stage, who, [&](const auto& l) { output.note(l); }, [&] { code = output.end(3); });
+      expect(code == 3 && caller.text() == "glm53 stage " + std::to_string(stage) + ": conversation 1: its last work failed (no release)\n",
+             who + ": the line arrives: \"" + caller.text() + "\"");
+    }
+    {  // The queue itself needs memory for a line larger than its limit.
+      Caller caller;
+      std::ostream err(&caller);
+      AnswerStream stream(err, reader_reads, {32, Ms(5000)});
+      ends(stage, who + ", in the queue", [&](const auto& l) { stream.offer(l); }, [] {});
+      expect(stream.left_out() == 1 && stream.finish() && caller.text().empty(), who + ": the queue counts the line it left out");
+    }
+  }
+  {
+    Caller answers, caller;
+    std::ostream out(&answers), err(&caller);
+    StageOutput output("program", out, err);
+    const std::string record(stream_limits().bytes, 'r'), next = "next";
+    int code = -1;
+    without("last words, a large message", [&] { output.note(record); });
+    without("last words, the next message", [&] { output.note(next); });
+    without("last words, the end", [&] { code = output.end(3); });
+    expect(code == 3 && caller.text() == "next\n" + lost + "1\n",
+           "last words: a message without memory is counted: \"" + caller.text().substr(0, 200) + "\"");
+  }
+  {
+    Caller caller;
+    std::ostream out(nullptr), err(&caller);
+    StageOutput output("program", out, err);
+    output.answer("an answer");
+    int code = -1;
+    without("last words, no reader of the answers", [&] { code = output.end(0); });
+    expect(code == StageOutput::kLostExit && caller.text() == "program: the caller stopped reading before the end\n",
+           "last words: a lost answer is said: \"" + caller.text() + "\"");
+  }
+}
+
 #ifndef _WIN32
 // A release that fails is one line of the stage it failed on, through the queue of its program's messages. While the
 // log's reader is paused and another message fills the pipe, the conversation is gone on every stage, links are lost and
@@ -3802,7 +3908,7 @@ void test_release_log() {
   const auto is = [](const std::string& got, const std::string& want, const std::string& what) {
     expect(got == want, what + ": the log says \"" + got + "\"");
   };
-  const auto to = [](LogPipe& log) { return Say([&log](const std::string& l) { log.say(l); }); };
+  const auto to = [](LogPipe& log) { return Say([&log](const auto& l) { log.say(l); }); };
   const auto stage1 = [&](const OwnKey& k1, const OwnKey& k0, const Say& say) {
     return std::make_unique<Stage1>(k1, k0, 0, 4, false, std::chrono::microseconds{}, 0, 0, Drafter{},
                                     std::function<void(const StageServer&)>{}, decode, say);
@@ -3851,7 +3957,7 @@ void test_release_log() {
     const std::string what = "release log, three conversations with their link";
     LogPipe log;
     std::atomic<std::thread::id> by{};
-    const auto s1 = stage1(k1, k0, [&](const std::string& l) { by = std::this_thread::get_id(), log.say(l); });
+    const auto s1 = stage1(k1, k0, [&](const auto& l) { by = std::this_thread::get_id(), log.say(l); });
     auto link = std::make_unique<Link>(config(0, false, k0, k1, s1->link->port()));
     expect(link->wait_up(Ms(3000)), what + ": the link comes up");
     s1->model.fail_closes = 3;
@@ -3953,8 +4059,7 @@ void test_release_log() {
     d.reset();
     is(log.rest(), "", what + ", the next driver");
   }
-  const auto no_memory_next = [] { g_fail_fired = 0, g_fail_nth = 1, g_fail_thread = std::this_thread::get_id(); };
-  enum class Stop { kReads, kPaused, kNoMemory };  // without memory for the line at run()'s return the stage's end says it
+  enum class Stop { kReads, kPaused, kNoMemory };
   for (const Stop stop : {Stop::kReads, Stop::kPaused, Stop::kNoMemory}) {
     const std::string what = std::string("release log, run() after stop(), ") +
                              (stop == Stop::kReads ? "the reader reads" : stop == Stop::kPaused ? "the reader paused"
@@ -3968,7 +4073,7 @@ void test_release_log() {
     Driver d(st, &link, nullptr, to(log));
     expect(link.wait_up(Ms(3000)), what + ": the link comes up");
     if (stop == Stop::kPaused) log.pause();
-    if (stop == Stop::kNoMemory) last.on_failed_close = no_memory_next;
+    if (stop == Stop::kNoMemory) last.on_failed_close = refuse_memory;
     last.fail_closes = 1;
     st.before_tokens = [&] {
       if (st.rows_run() <= p.size() + 2 || !serving.joinable()) return;
@@ -3979,31 +4084,32 @@ void test_release_log() {
     in_time(log, [&] { a = d.generate(p, gen(12)); }, what + ": the stop");
     if (serving.joinable()) server->stop(), serving.join();
     expect(a.end == Answer::End::kFailed && !last.open_count() && !last.fail_closes, what + ": the stop ends the answer");
-    expect(stop != Stop::kNoMemory || g_fail_fired == 1, what + ": there was none");
-    g_fail_thread = std::thread::id{};
-    is(log.rest(), stop == Stop::kNoMemory ? "" : line(1, 1) + "\n", what + ", at its return");
+    expect(stop != Stop::kNoMemory || g_fail_on, what + ": there was none");
+    allow_memory();
+    is(log.rest(), line(1, 1) + "\n", what + ", at its return");
     in_time(log, [&] { server.reset(); }, what + ": the stage's end");
-    is(log.rest(), stop == Stop::kNoMemory ? line(1, 1) + "\n" : "", what + ", at the stage's end");
+    is(log.rest(), "", what + ", at the stage's end");
   }
-  for (const bool ends : {false, true}) {  // no memory for the line: it comes with the next request or the driver's end
-    const std::string what = std::string("release log, no memory for the line, ") + (ends ? "the driver ends" : "the next request");
+  {  // From the failed close on the thread has no memory at all.
+    const std::string what = "release log, no memory for the line";
     LogPipe log;
     Standin st(0, 1, 4);
-    st.on_failed_close = no_memory_next;
+    st.on_failed_close = refuse_memory;
     auto d = std::make_unique<Driver>(st, nullptr, nullptr, to(log));
     st.fail_closes = 1;
     st.before_tokens = [&] {
       if (st.rows_run() > p.size() + 2) throw std::runtime_error("a fault");
     };
     const Answer a = d->generate(p, gen(12));
-    g_fail_thread = std::thread::id{};
+    const bool denied = g_fail_on;
+    allow_memory();
     st.before_tokens = {};
-    expect(a.end == Answer::End::kFailed && a.why == "stage 0: a fault" && g_fail_fired == 1,
+    expect(a.end == Answer::End::kFailed && a.why == "stage 0: a fault" && denied,
            what + ": the answer keeps its own failure: " + a.why);
-    is(log.rest(), "", what + ": before it");
-    if (ends) d.reset();
-    else expect(good(d->generate(p, gen(12))), what + ": the next answer is whole");
     is(log.rest(), line(0, 1) + "\n", what);
+    expect(good(d->generate(p, gen(12))), what + ": the next answer is whole");
+    d.reset();
+    is(log.rest(), "", what + ", the next answer and the driver's end");
   }
   for (const int stage : {0, 1}) {  // the session whose restore failed is closed too, and its release may fail
     const std::string what = "release log, stage " + std::to_string(stage) + "'s failed restore";
@@ -7438,6 +7544,7 @@ int main(int argc, char** argv) {
 #ifndef _WIN32
                {"release-log", test_release_log},
 #endif
+               {"last-words", test_last_words_without_memory},
                {"chain-backpressure", test_chain_backpressure}, {"dedicated-admission", test_dedicated_admission},
                {"payload", test_picks_payload}, {"single", test_single},   {"pair", test_pair},
                {"quiescent-adoption", test_quiescent_adoption},

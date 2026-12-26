@@ -123,7 +123,7 @@ std::vector<uint8_t> open_payload(const std::vector<uint32_t>& prompt, uint32_t 
 // so a pair that differs does not connect); without it the OPEN and everything after it are as before.
 class Driver : private link::EpochOwner {
  public:
-  Driver(StageModel& stage, link::Link* link, PrefixReuse* reuse = nullptr, Say say = [](const std::string&) {});
+  Driver(StageModel& stage, link::Link* link, PrefixReuse* reuse = nullptr, Say say = [](std::string_view) {});
   ~Driver();
   Answer generate(const std::vector<uint32_t>& prompt, const GenerateConfig& g);
 
@@ -162,7 +162,7 @@ class StageServer : private link::EpochOwner {
   // and keeps a reuse store. The draft layer and the store then take the memory of the other two (1.3 GiB).
   static constexpr size_t sessions_for(bool drafts, bool reuse) { return drafts && reuse ? 2 : kMaxSessions; }
   StageServer(StageModel& stage, link::Link& link, size_t max_sessions = kMaxSessions, PrefixReuse* reuse = nullptr,
-              link::Link* downstream = nullptr, Say say = [](const std::string&) {});
+              link::Link* downstream = nullptr, Say say = [](std::string_view) {});
   ~StageServer();
   void run();   // until stop()
   void stop();  // from another thread

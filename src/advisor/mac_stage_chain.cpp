@@ -160,7 +160,7 @@ int run(const Options& o, const StageMemoryPolicy& memory, const std::function<s
       return kFailedExit;
     }
   }
-  const Say say = [&output](const std::string& line) { output.note(line); };
+  const Say say = [&output](std::string_view line) { output.note(line); };
   if (stage > 0) {
     link::Link previous(up);
     StageServer server(model, previous, kMaxStageSessions, nullptr, next.get(), say);

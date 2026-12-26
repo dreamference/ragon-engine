@@ -44,20 +44,16 @@ std::vector<uint8_t> error_payload(Code code, std::string_view why) {
 // Short enough for a string's own storage: nothing may allocate while a failed allocation is answered.
 constexpr const char* kOutOfMemory = "out of memory";
 
-// Says the line of the failed closes in `kept`, which `mu` guards. Without memory for the line they stay for the next
-// call; the owner of `kept` calls it at its own end too, the last call there is. Never on the link's thread: it allocates.
-void say_releases(FailedReleases& kept, std::mutex& mu, uint32_t stage, const Say& say) {
-  try {
-    std::string line;
-    {
-      std::lock_guard lock(mu);
-      if (!kept) return;
-      line = kept.line(stage);
-      kept = {};
-    }
-    say(line);
-  } catch (const std::bad_alloc&) {
+// Says the line of the failed closes in `kept`, which `mu` guards. It needs no memory, so nothing stays for a later
+// call. The owner of `kept` calls it at its own end too, for what an exception left there. Never on the link's thread:
+// the conversations that end with their connection are one line, and that thread runs nobody's Say.
+void say_releases(FailedReleases& kept, std::mutex& mu, uint32_t stage, const Say& say) noexcept {
+  FailedReleases failed;
+  {
+    std::lock_guard lock(mu);
+    failed = std::exchange(kept, {});
   }
+  if (failed) say(failed.line(stage).data());
 }
 
 }  // namespace

@@ -163,9 +163,9 @@ however little at a time, gets every line in order. After 5 minutes in which som
 byte, also in the middle of an answer, stage 0 says so on stderr and ends with 3, and the unread rest is lost: a run whose
 answers are read much later needs `--out`. Messages on stderr that nobody reads cost no answer: beyond 8 MiB unread they
 are left out, and the program's last line says how many. A failed answer's record that is larger than that by itself is
-still taken, one at a time. Linux says how many bytes of a pipe are unread. macOS and Windows do not, so a full pipe gets
-single bytes there, each of which goes through when one is read. For a socket or a terminal a write that went through
-counts.
+still taken, one at a time; it is left out and counted too when there is no memory for it. Linux says how many bytes of
+a pipe are unread. macOS and Windows do not, so a full pipe gets single bytes there, each of which goes through when one
+is read. For a socket or a terminal a write that went through counts.
 
 With `RAGON_ADVISOR_STREAM_IDS=1` a caller that is gone fails the answer: stage 0 sends `CANCEL`, the next stage drops the
 conversation, and the exit code is 3. That is seen when an id is written, so not during a prompt's prefill; a caller that
@@ -254,8 +254,9 @@ conversation with it; an answer whose `CLOSE` was not queued fails, also when it
 A `CLOSE` or `CANCEL` is never answered, also when the conversation's last work fails there: the answer that has left is right and
 stays so. The GPU stage then says one line on stderr with its stage number, the conversation's number and the error's
 name. The conversation's memory is idle either way, and the next `OPEN` sets it to zero. The line goes the way of the stage's other
-messages, so a paused reader holds up neither the stage nor its end, and gets the line once it goes on; conversations that
-fail together, with their connection, are counted in one line. The next request does not meet the error.
+messages, so a paused reader holds up neither the stage nor its end, and gets the line once it goes on. The line needs
+no memory. Conversations that fail together, with their connection, are counted in one line. The next request does not
+meet the error.
 
 An allocation that fails after admission is that request's `ERROR` `oom`; on stage 0 any allocation that fails while an
 answer is made fails that answer with `oom`, the tokens it had included. A stage that runs out of memory while it stores a

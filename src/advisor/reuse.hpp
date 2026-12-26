@@ -21,6 +21,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "advisor/stage_model.hpp"
@@ -47,7 +48,7 @@ class PrefixReuse {
   // Takes `budget_bytes` of the stage's memory now (StageModel::reuse_region). `stride` must be a multiple of the
   // stage's chunk (max_rows) and of its reuse_align(); throws std::invalid_argument otherwise. `say` gets a line
   // while a conversation holds the model.
-  PrefixReuse(StageModel& stage, size_t budget_bytes, uint32_t stride = kStride, Say say = [](const std::string&) {});
+  PrefixReuse(StageModel& stage, size_t budget_bytes, uint32_t stride = kStride, Say say = [](std::string_view) {});
   ~PrefixReuse();
   PrefixReuse(const PrefixReuse&) = delete;
   PrefixReuse& operator=(const PrefixReuse&) = delete;

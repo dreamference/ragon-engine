@@ -14,9 +14,11 @@
 
 #include <algorithm>
 #include <csignal>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <new>
 #include <stdexcept>
 #include <utility>
 
@@ -78,19 +80,19 @@ void AnswerStream::token(uint32_t id) {
   throw std::runtime_error(lost_ ? "the caller does not read the answer" : "nobody reads the answer any more");
 }
 
-bool AnswerStream::line(const std::string& text) { return put(text, true); }
-bool AnswerStream::offer(const std::string& text) { return put(text, false); }
+bool AnswerStream::line(std::string_view text) { return put(text, true); }
+bool AnswerStream::offer(std::string_view text) noexcept { return put(text, false); }
 
-bool AnswerStream::put(const std::string& text, bool wait) {
+bool AnswerStream::put(std::string_view text, bool wait) {
   const size_t size = text.size() + 1;  // with its line end
   std::unique_lock lock(mu_);
   if (!wait) {
     // Not "when nothing waits": the short message said just before a large one may not be written yet.
-    if (size > limits_.bytes ? waiting_ > limits_.bytes : waiting_ + size > limits_.bytes) {
+    const bool room = size > limits_.bytes ? waiting_ <= limits_.bytes : waiting_ + size <= limits_.bytes;
+    if (!room || (waiting_ + size > size_ && !grow(waiting_ + size))) {
       ++left_out_;
       return false;
     }
-    if (waiting_ + size > size_) grow(waiting_ + size);
   }
   const size_t most = wait ? limits_.bytes : size_;
   for (size_t at = 0; at < size;) {
@@ -98,7 +100,7 @@ bool AnswerStream::put(const std::string& text, bool wait) {
     if (gone_ || lost_) return false;
     const size_t tail = (head_ + waiting_) % size_;
     const size_t n = std::min({size - at, most - waiting_, size_ - tail});
-    std::memcpy(&ring_[tail], text.c_str() + at, n);
+    text.copy(&ring_[tail], n, at);  // all but the line end
     at += n;
     if (at == size) ring_[tail + n - 1] = '\n';
     waiting_ += n;
@@ -107,14 +109,16 @@ bool AnswerStream::put(const std::string& text, bool wait) {
   return true;
 }
 
-void AnswerStream::grow(size_t size) {
-  std::unique_ptr<char[]> ring(new char[size]);
+bool AnswerStream::grow(size_t size) {
+  std::unique_ptr<char[]> ring(new (std::nothrow) char[size]);
+  if (!ring) return false;
   const size_t first = std::min(waiting_, size_ - head_);
   std::memcpy(&ring[0], &ring_[head_], first);
   std::memcpy(&ring[first], &ring_[0], waiting_ - first);
   ring_ = std::move(ring);
   size_ = size;
   head_ = 0;
+  return true;
 }
 
 size_t AnswerStream::left_out() {
@@ -210,12 +214,17 @@ bool StageOutput::ids_asked(bool to_file) {
 }
 
 int StageOutput::end(int code) {
+  char text[256];  // the program may end because there is no memory
   if (!out_.finish()) {
-    note(program_ + ": the caller stopped reading before the end");
+    std::snprintf(text, sizeof text, "%s: the caller stopped reading before the end", program_.c_str());
+    note(text);
     code = kLostExit;
   }
-  if (const size_t n = err_.left_out())  // this one waits for room: the model and the link are gone
-    err_.line(program_ + ": messages left out because too many were unread: " + std::to_string(n));
+  if (const size_t n = err_.left_out()) {
+    std::snprintf(text, sizeof text, "%s: messages left out because too many were unread or memory ran out: %zu",
+                  program_.c_str(), n);
+    err_.line(text);  // this one waits for room: the model and the link are gone
+  }
   if (!err_.finish()) std::_Exit(code);  // its writer may be stuck for good, and all answers are out
   return code;
 }

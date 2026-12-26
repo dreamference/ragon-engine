@@ -235,7 +235,7 @@ int main(int argc, char** argv) {
     ragon::link::Link listen(config(1, 0, last.row_bytes()));
     LogPipe log;  // before the server: its end says a line too
     auto server = std::make_unique<StageServer>(last, listen, StageServer::kMaxSessions, nullptr, nullptr,
-                                                [&log](const std::string& line) { log.say(line); });
+                                                [&log](std::string_view line) { log.say(line); });
     std::thread serving([&] { server->run(); });
     int lost = 0;
     {

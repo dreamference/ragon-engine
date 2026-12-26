@@ -170,7 +170,7 @@ ragon::Glm53WeightFormat weight_format(const std::map<std::string, std::string>&
 
 // What the stage's runtime says. It is called by the thread that computes, and a note never waits for its reader.
 ragon::advisor::Say say_to(StageOutput& output) {
-  return [&output](const std::string& line) { output.note(line); };
+  return [&output](std::string_view line) { output.note(line); };
 }
 
 // The stage's reuse store, or none without --reuse-mb.

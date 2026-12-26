@@ -15,6 +15,7 @@
 #include <mutex>
 #include <ostream>
 #include <string>
+#include <string_view>
 #include <thread>
 
 namespace ragon::advisor {
@@ -57,18 +58,19 @@ class AnswerStream {
   // the driver fails the answer and the next stage drops the conversation.
   void token(uint32_t id);
   // Waits for room where the queue is full. False: nobody reads any more.
-  bool line(const std::string& text);
+  bool line(std::string_view text);
   // The same without waiting: a line that finds no room is left out, and false. One that is larger than the limit would
   // never find room, so it is taken unless more than the limit waits already: at most the limit and one such line wait.
-  bool offer(const std::string& text);
+  // Only such a line needs memory; without it the line is left out too. Throws nothing.
+  bool offer(std::string_view text) noexcept;
   // How many lines offer() left out.
   size_t left_out();
   // Returns when all is written, or false: the reader was gone or given up before the end.
   bool finish();
 
  private:
-  bool put(const std::string& text, bool wait);
-  void grow(size_t size);
+  bool put(std::string_view text, bool wait);
+  bool grow(size_t size);  // false: no memory, and nothing changed
   void write();
   void watch();
   std::ostream& out_;
@@ -98,11 +100,12 @@ class StageOutput {
   void token(uint32_t id) { out_.token(id); }
   // An answer's line on stdout. False: nobody reads any more, and the run must end.
   bool answer(const std::string& line) { return out_.line(line); }
-  // A line on stderr. It never waits: with 8 MiB of messages unread it is left out, and end() says how many were. A failed
-  // answer's record, which holds the prompt's id of any length, reaches a caller that reads.
-  void note(const std::string& line) { err_.offer(line); }
+  // A line on stderr. It never waits and never throws: with 8 MiB of messages unread, or without memory for a line larger
+  // than that, it is left out, and end() says how many were. A failed answer's record, which holds the prompt's id of any
+  // length, reaches a caller that reads.
+  void note(std::string_view line) noexcept { err_.offer(line); }
   // The last call, when the model and the link are gone: waits until all is read. Returns the program's exit code, kLostExit
-  // in place of `code` when an answer did not reach its reader.
+  // in place of `code` when an answer did not reach its reader. What it says itself needs no memory.
   int end(int code);
 
  private:
