@@ -61,8 +61,10 @@
 #include <cstdio>
 #include <iostream>
 #include <fstream>
+#include <future>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -115,16 +117,18 @@ std::string usage_text() {
                "       ragon-glm53-pair --ckpt DIR --stage 0 --layers 0-K [--peer HOST:PORT --link-key F --link-peers F]\n"
                "         (--tokens IDS[;IDS...] --max-new N | --prompts FILE --tokenizer FILE [--efforts low,high]\n"
                "          [--only ID,...] [--max-new N]) [--out FILE] [--max-chunk N] [--max-context N] [--up-wait S]\n"
-               "         [--max-seconds S] [--force FILE] [--reuse-mb N] [--weights bf16|w8]\n"
+               "         [--max-seconds S] [--force FILE] [--reuse-mb N] [--weights bf16|w8] [--conversations N]\n"
                "         (stage 1 too: [--reuse-mb N] [--weights bf16|w8], the same on both)\n"
                "         [--stage-cuts N[,N...] [--preflight-only]]\n"
                "       both stages: [--draft K] (speculation: K drafted tokens a step from the draft layer; 0 = off;\n"
                "         not with --stage-cuts). With --reuse-mb too, stage 1 holds two conversations at a time instead of four\n"
                "       ragon-glm53-pair --check-render --prompts FILE --tokenizer FILE [--efforts low,high]\n"
+               "--conversations: questions answered at the same time, 1 (default) to %zu, by turns: every answer is\n"
+               "  the one it is alone. Not with --stage-cuts.\n"
                "--weights: how both stages hold the checkpoint's BF16 matrices, bf16 as stored or w8 at 8 bits a weight;\n"
                "  default %s. w8 pays off for long answers after short prompts and takes 2.6 to 3 GiB less memory a box,\n"
                "  but reads long prompts slower.",
-               ragon::glm53_weight_format_name(ragon::kGlm53DefaultWeights));
+               StageServer::kMaxSessions, ragon::glm53_weight_format_name(ragon::kGlm53DefaultWeights));
 }
 
 // The arguments do not make a command: the usage goes to stderr, exit code 64.
@@ -317,7 +321,7 @@ int serve(const std::map<std::string, std::string>& a, Glm53StageModel& st, int 
 }
 
 int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, int last, const Plan& plan,
-          StageOutput& output) {
+          int conversations, StageOutput& output) {
   std::unique_ptr<link::Link> l;
   if (!st.has_head()) {
     if (!a.count("--peer")) usage();
@@ -329,7 +333,7 @@ int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, int 
   const auto start = std::chrono::steady_clock::now();
   const double max_seconds = a.count("--max-seconds") ? std::stod(a.at("--max-seconds")) : 0;
   const auto reuse = reuse_for(a, st, output);
-  Driver d(st, l.get(), reuse.get());
+  Driver d(st, l.get(), reuse.get(), uint32_t(conversations));
   GenerateConfig g;
   g.confirm_admission = a.count("--stage-cuts") != 0;
   g.stop = plan.run.at("stop").get<std::vector<uint32_t>>();
@@ -340,47 +344,63 @@ int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, int 
   output.note("stop set:" + (stops.empty() ? " none (every answer runs to --max-new)" : stops));
   int failed = 0;
   int left = 0;
-  for (const PairJob& j : plan.jobs) {
-    // Answers already in --out (of this run's identity: plan_for) are kept: a run stopped by --max-seconds or a
-    // failure resumes.
-    if (ragon::advisor::already_answered(plan.done, j)) continue;
-    if (max_seconds > 0 &&
-        std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() > max_seconds) {
-      ++left;
-      continue;
+  size_t next = 0;
+  std::mutex mu;  // next, failed, left and the lines of the answers
+  // Each conversation takes the next question in the file's order; the answers are written as they end.
+  const auto converse = [&](GenerateConfig g) {
+    std::unique_lock lk(mu);
+    while (next < plan.jobs.size()) {
+      const PairJob& j = plan.jobs[next++];
+      // Answers already in --out (of this run's identity: plan_for) are kept: a run stopped by --max-seconds or a
+      // failure resumes.
+      if (ragon::advisor::already_answered(plan.done, j)) continue;
+      if (max_seconds > 0 &&
+          std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() > max_seconds) {
+        ++left;
+        continue;
+      }
+      lk.unlock();
+      if (l && !l->wait_up(up_wait)) {
+        output.note(text("the link is still down after %llds: %s", (long long)up_wait.count(),
+                         l->stats().last_failure.c_str()));
+      }
+      g.max_new = j.max_new;
+      g.draft = uint32_t(draft_tokens(a));
+      g.forced = j.forced.value_or(std::vector<uint32_t>{});
+      const std::chrono::duration<double, std::milli> started = std::chrono::steady_clock::now() - start;
+      const Answer r = d.generate(j.tokens, g);
+      lk.lock();
+      auto o = ragon::advisor::answer_line(j, plan.run, r);
+      if (r.end == Answer::End::kFailed) {
+        output.note(o.dump());
+        ++failed;
+        if (stream) break;
+        continue;
+      }
+      if (conversations > 1) o["start_ms"] = started.count();  // which answers overlapped, and the time of all
+      if (reuse) o["reused"] = r.reused;
+      if (g.draft) {
+        o["steps"] = r.steps;
+        o["drafted"] = r.drafted;
+        o["accepted"] = r.accepted;
+        o["proposed"] = r.proposed;
+      }
+      if (plan.out) {
+        std::fprintf(plan.out.get(), "%s\n", o.dump().c_str());
+        std::fflush(plan.out.get());
+      } else if (!output.answer(o.dump())) {
+        break;
+      }
+      output.note(text("%s %s: %zu prompt tokens, %zu generated (%s), prefill %.0f ms, decode %.1f tok/s",
+                   j.id.c_str(), j.effort.c_str(), j.tokens.size(), r.tokens.size(),
+                   o["end"].get<std::string>().c_str(), r.prefill_ms,
+                   r.tokens.size() > 1 ? (r.tokens.size() - 1) * 1000.0 / r.decode_ms : 0.0));
     }
-    if (l && !l->wait_up(up_wait)) {
-      output.note(text("the link is still down after %llds: %s", (long long)up_wait.count(),
-                   l->stats().last_failure.c_str()));
-    }
-    g.max_new = j.max_new;
-    g.draft = uint32_t(draft_tokens(a));
-    g.forced = j.forced.value_or(std::vector<uint32_t>{});
-    const Answer r = d.generate(j.tokens, g);
-    auto o = ragon::advisor::answer_line(j, plan.run, r);
-    if (r.end == Answer::End::kFailed) {
-      output.note(o.dump());
-      ++failed;
-      if (stream) break;
-      continue;
-    }
-    if (reuse) o["reused"] = r.reused;
-    if (g.draft) {
-      o["steps"] = r.steps;
-      o["drafted"] = r.drafted;
-      o["accepted"] = r.accepted;
-      o["proposed"] = r.proposed;
-    }
-    if (plan.out) {
-      std::fprintf(plan.out.get(), "%s\n", o.dump().c_str());
-      std::fflush(plan.out.get());
-    } else if (!output.answer(o.dump())) {
-      break;
-    }
-    output.note(text("%s %s: %zu prompt tokens, %zu generated (%s), prefill %.0f ms, decode %.1f tok/s",
-                 j.id.c_str(), j.effort.c_str(), j.tokens.size(), r.tokens.size(), o["end"].get<std::string>().c_str(),
-                 r.prefill_ms, r.tokens.size() > 1 ? (r.tokens.size() - 1) * 1000.0 / r.decode_ms : 0.0));
-  }
+  };
+  std::vector<std::future<void>> others;
+  for (int i = 1; i < conversations; ++i) others.push_back(std::async(std::launch::async, converse, g));
+  converse(g);
+  for (auto& other : others) other.get();
   if (reuse) {
     output.note(text("context reuse: %llu resumes, %llu prompt positions not computed, store %.2f of %.2f GiB",
                  (unsigned long long)reuse->restores(), (unsigned long long)reuse->restored_tokens(),
@@ -405,10 +425,10 @@ int run(int argc, char** argv, StageOutput& output) {
   // Every option is one this tool reads: decoding is greedy only, so a sampling option (--temperature, --top-p) would
   // be dropped and the answer silently greedy; it is refused like any other unknown option, before anything loads.
   static const std::set<std::string> kOptions{
-      "--check-render", "--ckpt", "--draft", "--efforts", "--force", "--layers", "--link-key", "--link-peers",
-      "--listen", "--max-chunk", "--max-context", "--max-new", "--max-seconds", "--next-link-peers", "--only", "--out", "--peer",
-      "--preflight-only", "--prompts", "--reuse-mb", "--stage", "--stage-cuts", "--stage-manifest", "--tokenizer",
-      "--tokens", "--up-wait", "--weights"};
+      "--check-render", "--ckpt", "--conversations", "--draft", "--efforts", "--force", "--layers", "--link-key",
+      "--link-peers", "--listen", "--max-chunk", "--max-context", "--max-new", "--max-seconds", "--next-link-peers",
+      "--only", "--out", "--peer", "--preflight-only", "--prompts", "--reuse-mb", "--stage", "--stage-cuts",
+      "--stage-manifest", "--tokenizer", "--tokens", "--up-wait", "--weights"};
   for (const auto& [k, v] : a) {
     if (kOptions.count(k)) continue;
     output.note(text("ragon-glm53-pair: unknown option %s (decoding is greedy only: no sampling options)",
@@ -470,11 +490,20 @@ int run(int argc, char** argv, StageOutput& output) {
         return 5;
       }
     }
+    const int conversations = a.count("--conversations") ? std::stoi(a.at("--conversations")) : 1;
+    if (a.count("--conversations")) {
+      if (stage != 0) throw std::invalid_argument("--conversations is stage 0's option");
+      if (conversations < 1 || conversations > int(StageServer::kMaxSessions))
+        throw std::invalid_argument("--conversations takes 1 to " + std::to_string(StageServer::kMaxSessions));
+      if (conversations > 1 && a.count("--stage-cuts"))
+        throw std::invalid_argument("--conversations with --stage-cuts is refused: a split holds one conversation");
+    }
     ragon::advisor::StageStart start{.dir = a.at("--ckpt"), .stage = stage, .first = first, .last = last,
                                      .max_chunk = max_chunk, .weights = weight_format(a), .shards = checkpoint.shards,
                                      .draft = draft_tokens(a),
                                      .reuse_bytes = reuse_bytes(a), .split = a.count("--stage-cuts") != 0};
     if (a.count("--max-context")) start.max_context = std::stoi(a.at("--max-context"));
+    start.conversations = conversations;
     const int sessions = start.sessions();
     const auto memory = ragon::advisor::stage_memory_policy();
     start.cpu_lists = memory.sample().cpu_lists;
@@ -495,7 +524,7 @@ int run(int argc, char** argv, StageOutput& output) {
                  last, st.layers(), st.has_embed() ? ", embedding" : "", st.has_head() ? ", head" : "",
                  std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
                  st.session_bytes() / 1e9));
-    return stage == 0 ? drive(a, st, last, plan, output)
+    return stage == 0 ? drive(a, st, last, plan, conversations, output)
                       : serve(a, st, first, stage, sessions, checkpoint.identity, output);
   } catch (const BadArguments&) {
     output.note(usage_text());
