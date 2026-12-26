@@ -34,9 +34,9 @@ size_t dsa_cache_bytes(const Glm53Config& c, int ctx) {
           size_t(2) * c.index_kpool * c.index_head_dim) * 2;
 }
 
+size_t top2_bytes(int rows) { return (size_t(rows) * 4 + kernels::topk_scratch_floats(rows, 2)) * sizeof(float); }
 // The kept hidden rows of a session with the draft layer: one group of the indexer, 32 KiB.
 size_t draft_hidden_bytes(const Glm53Config& c) { return size_t(c.index_kpool) * c.hidden * 2; }
-size_t top2_bytes(int rows) { return (size_t(rows) * 4 + kernels::topk_scratch_floats(rows, 2)) * sizeof(float); }
 
 // The DSA scratch is shared by every DSA layer and the draft layer (a DSA layer too): a stage needs it when one of its
 // target layers is DSA or it holds the draft layer, which a stage of KDA layers alone can (layer 44 of 45 is KDA).
