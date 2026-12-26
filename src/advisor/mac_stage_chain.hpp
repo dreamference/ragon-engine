@@ -15,7 +15,7 @@
 // it listens only once the stages after it are there. Stage 0 prints a JSON line per answer (pair_run.hpp, answer_line),
 // or appends it to --out, where answers of the same run are kept and not asked again; a failed one goes to `err` and the
 // next prompt runs when the chain is whole again. With RAGON_ADVISOR_STREAM_IDS=1 and no --out each token id is printed on
-// a line of its own as soon as it is there, before its answer's line; a failed answer then ends the run.
+// a line of its own as soon as it is there, before its answer's line; a failed answer then ends the run (AnswerStream).
 #pragma once
 
 #include <functional>

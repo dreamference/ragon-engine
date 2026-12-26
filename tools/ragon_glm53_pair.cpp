@@ -34,6 +34,9 @@
 // adds the force file's sha256, so a probe never resumes into a rung f answer file or one of another prefix list.
 // Shared stages can pass --stage-manifest FILE when ModelStore keeps the pack manifest outside --ckpt.
 // Its file list and hashes identify the full checkpoint while each stage needs only its assigned shards.
+// With RAGON_ADVISOR_STREAM_IDS=1 and no --out, each token's id is a line of its own on stdout as soon as it is chosen,
+// before its answer's line. A failed answer then ends the run, and so does a caller that stops reading: exit code 3
+// (advisor/pair_run.hpp, AnswerStream).
 // Options: --max-chunk N (prefill rows per run, default 512), --max-context N (default 65,536: the longest reference
 // prompt, 31,331 tokens, and a high-effort answer of 4,096).
 // --reuse-mb N (both stages; default 0 = off): context reuse (advisor/reuse.hpp) in a store of N MiB taken at load and
@@ -51,6 +54,7 @@
 #include <charconv>
 #include <cstdlib>
 #include <cstdio>
+#include <iostream>
 #include <fstream>
 #include <map>
 #include <memory>
@@ -306,6 +310,8 @@ int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, int 
   GenerateConfig g;
   g.confirm_admission = a.count("--stage-cuts") != 0;
   g.stop = plan.run.at("stop").get<std::vector<uint32_t>>();
+  const auto stream = ragon::advisor::AnswerStream::asked(std::cout, plan.out != nullptr);
+  if (stream) g.on_token = [&](uint32_t id) { stream->token(id); };
   std::fprintf(stderr, "stop set:");
   for (uint32_t s : g.stop) std::fprintf(stderr, " %u", s);
   std::fprintf(stderr, "%s\n", g.stop.empty() ? " none (every answer runs to --max-new)" : "");
@@ -332,6 +338,7 @@ int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, int 
     if (r.end == Answer::End::kFailed) {
       std::fprintf(stderr, "%s\n", o.dump().c_str());
       ++failed;
+      if (stream) break;
       continue;
     }
     if (reuse) o["reused"] = r.reused;
@@ -340,11 +347,19 @@ int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, int 
       o["drafted"] = r.drafted;
       o["accepted"] = r.accepted;
     }
-    std::fprintf(out, "%s\n", o.dump().c_str());
-    std::fflush(out);
+    if (stream) {
+      stream->line(o.dump());
+    } else {
+      std::fprintf(out, "%s\n", o.dump().c_str());
+      std::fflush(out);
+    }
     std::fprintf(stderr, "%s %s: %zu prompt tokens, %zu generated (%s), prefill %.0f ms, decode %.1f tok/s\n",
                  j.id.c_str(), j.effort.c_str(), j.tokens.size(), r.tokens.size(), o["end"].get<std::string>().c_str(),
                  r.prefill_ms, r.tokens.size() > 1 ? (r.tokens.size() - 1) * 1000.0 / r.decode_ms : 0.0);
+  }
+  if (stream && !stream->finish()) {
+    std::fprintf(stderr, "ragon-glm53-pair: the caller stopped reading before the end\n");
+    ++failed;
   }
   if (reuse) {
     std::fprintf(stderr, "context reuse: %llu resumes, %llu prompt positions not computed, store %.2f of %.2f GiB\n",
