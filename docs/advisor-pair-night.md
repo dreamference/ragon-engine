@@ -82,7 +82,17 @@ Exit codes: 0 every rule holds, 1 a rule is broken, the night was broken off or 
 
 A box brings itself back; the controlling host only asks for it earlier. `hold.json` in the night's folder on the box says whose night it is, what was there before, and when the controlling host was last heard of. The controlling host says each minute that it is there. The scheduled task looks each minute, and after a restart: when nothing was heard for five minutes, or the night's 200 minutes are up, it begins the way back. The way back has eight minutes over all its attempts, the waits between them included. So at most 15 minutes after the controlling host went away a box is as before, or says that it is stuck. Time in which the box itself was off comes on top.
 
-The way back ends the night's own commands, asks the product to stop and to remove the pair when a setup had begun, and puts back the settings. It then compares the box with its record from before, and only when nothing of the pair is left gives the lock back. What the night did not change it does not touch: settings that somebody else has written since then stay, and are named. A box that cannot come back keeps its lock and says `stuck`.
+The way back ends the night's own commands, asks the product to stop and to remove the pair when a setup had begun, and puts back the settings. It then compares the box with its record from before, and only when nothing of the pair is left gives the lock back. A box that cannot come back keeps its lock and says `stuck`.
+
+Only what is proved to be the night's own is ended, removed or given back:
+
+- A process, by its id and the time that the system made it. An id alone is given again.
+- The pair, by the id that setup gives it. The night writes down the ids of its own setups. A setup that was cut off left none: it counts as the night's while the box's lock names this night.
+- A program of the pair, when the night's own service began it.
+- The lock, when it names this night.
+- The settings, when they are what the night last wrote.
+
+What is proved to be somebody else's goes on, does not hold the lock, and is named, so the night does not pass. What cannot be proved while the lock is still the night's keeps the lock and ends as `stuck`.
 
 - `trial` instead of `all` shows this on the real boxes without a GPU: it runs the block `link`, goes silent, and looks whether both boxes come back alone. At most 35 minutes.
 - `remove` brings both boxes back now, for a person who comes back after the controlling host went away, or after `stuck`.

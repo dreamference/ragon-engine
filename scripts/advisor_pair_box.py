@@ -11,10 +11,12 @@ the controlling host was last heard of. When that is too long ago, or the night'
 
 import base64
 import contextlib
+import ctypes
 import hashlib
 import http.client
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -113,56 +115,106 @@ def mine(work, night, states=("held",)):
     return found
 
 
-def began(pid):
-    """When the process with this id began, as the box's clock has it; None when there is none."""
+def table():
+    """Every process by its id: its parent, when the system made it, and its program. An id is given again, an id with its time is not."""
     if WINDOWS:
-        said = powershell(f"$p = Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}'; "
-                          "if ($p) { ([DateTimeOffset]$p.CreationDate).ToUnixTimeMilliseconds() }")  # fmt: skip
-        return int(said) / 1000 if said else None
-    try:
-        fields = Path("/proc", str(pid), "stat").read_text().rsplit(")", 1)[1].split()
-        boot = next(int(line.split()[1]) for line in Path("/proc/stat").read_text().splitlines() if line.startswith("btime"))
-        return boot + int(fields[19]) / os.sysconf("SC_CLK_TCK")
-    except OSError:
-        return None
-
-
-def end_tree(pid):
-    if WINDOWS:
-        subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], stdin=subprocess.DEVNULL, capture_output=True, check=False, timeout=60)
-    else:
-        for end in (os.killpg, os.kill):  # a child of ours leads its group, a service's program does not
+        rows = powershell("Get-CimInstance Win32_Process | Where-Object CreationDate | "
+                          "ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId) $($_.CreationDate.ToFileTimeUtc()) $($_.ExecutablePath)\" }").splitlines()  # fmt: skip
+        split = [row.split(" ", 3) for row in rows if row.strip()]  # one that is just ending has no path any more
+        return {int(pid): {"parent": int(parent), "made": int(made), "program": os.path.normcase(rest[0]) if rest else ""} for pid, parent, made, *rest in split}
+    found = {}
+    for entry in Path("/proc").glob("[0-9]*"):
+        with contextlib.suppress(OSError):
+            fields = (entry / "stat").read_text().rsplit(")", 1)[1].split()
+            program = ""
             with contextlib.suppress(OSError):
-                end(pid, signal.SIGKILL)
+                program = os.readlink(entry / "exe")
+            if fields[0] != "Z":
+                found[int(entry.name)] = {"parent": int(fields[1]), "made": int(fields[19]), "program": program}
+    return found
 
 
-STARTED = {}  # this process's own children, by id, with the file that names each
+def boot():
+    """Linux counts a process's time from the start of the box, so that start belongs to it. Windows has the date."""
+    return "" if WINDOWS else Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+
+
+def made(child):
+    """When the system made a child of this process, as `table` has it."""
+    if WINDOWS:
+        times = (ctypes.c_ulonglong * 4)()
+        if not ctypes.windll.kernel32.GetProcessTimes(ctypes.c_void_p(int(child._handle)), *(ctypes.byref(times, 8 * n) for n in range(4))):  # noqa: SLF001
+            raise ctypes.WinError()
+        return times[0]
+    return int(Path("/proc", str(child.pid), "stat").read_text().rsplit(")", 1)[1].split()[19])
+
+
+def runs(who, seen):
+    """Whether exactly this process, written down as id, start of the box and time, is among those seen. The two ways to read a
+    time on Windows, in units of 100 ns, may differ in the last digits: 1 ms is allowed.
+    """
+    pid, since, at = who
+    return pid in seen and since == boot() and abs(seen[pid]["made"] - at) < (10_000 if WINDOWS else 1)
+
+
+def family(who, seen):
+    """The ids of a process and of all that it began, itself first. A child is younger than its parent: else the parent's id was given again."""
+    found = [who[0]] if runs(who, seen) else []
+    for pid in found:
+        found += [child for child, row in seen.items() if row["parent"] == pid and row["made"] >= seen[pid]["made"] and child not in found]
+    return found
+
+
+def end_tree(who):
+    """Ends one process, which is proved to be the night's, and what it began."""
+    if WINDOWS:
+        for pid in family(who, table()):
+            subprocess.run(["taskkill", "/F", "/PID", str(pid)], stdin=subprocess.DEVNULL, capture_output=True, check=False, timeout=60)
+    elif pids := family(who, table()):
+        with contextlib.suppress(OSError):  # a child of ours leads its group, a service's program does not
+            os.killpg(pids[0], signal.SIGKILL)
+        for pid in pids:
+            with contextlib.suppress(OSError):
+                os.kill(pid, signal.SIGKILL)
+
+
+STARTED = {}  # this process's own children, by id: what proves each, and the file that says it
 FOLDER = None  # the night's folder, once a request of the night runs
 
 
 def spawn(argv, **given):
-    """A child that the box can end later even when this process is gone: its id and its time are written down."""
+    """A child that the box can end later even when this process is gone: its id and the time that the system gave it are written down."""
     child = subprocess.Popen(argv, **given, **({} if WINDOWS else {"start_new_session": True}))
+    who = [child.pid, boot(), made(child)]
     note = FOLDER / f"child-{child.pid}.json" if FOLDER else None
-    STARTED[child.pid] = note
+    STARTED[child.pid] = who, note
     if note:
-        save(note, {"pid": child.pid, "began": time.time()})
+        save(note, who)
     return child
 
 
 def ended(child):
-    note = STARTED.pop(child.pid, None)
+    _, note = STARTED.pop(child.pid, (None, None))
     if note:
         note.unlink(missing_ok=True)
 
 
 def end_children(work):
-    """Ends what the night's own commands left running. A process that only has the same id began at another time."""
+    """Ends what the night's own commands left running, and says what of it still runs. A process that only has the same id was made at another time."""
+    left = []
     for note in Path(work).glob("child-*.json"):
-        child = load(note)
-        if child and (at := began(child["pid"])) is not None and abs(at - child["began"]) < 5:
-            end_tree(child["pid"])
+        who = load(note)
+        if who:
+            end_tree(who)
+            end = time.monotonic() + 5
+            while (still := runs(who, table())) and time.monotonic() < end:
+                time.sleep(0.2)
+            if still:
+                left.append(who[0])
+                continue
         note.unlink(missing_ok=True)
+    if left:
+        raise Refused(f"still running: {left}")
 
 
 def fence(work, night):
@@ -173,8 +225,8 @@ def fence(work, night):
             with contextlib.suppress(OSError, ValueError):
                 found = hold_of(work)
                 if not found or found["night"] != night or found["state"] != "held":
-                    for pid in list(STARTED):
-                        end_tree(pid)
+                    for who, _ in list(STARTED.values()):
+                        end_tree(who)
                     os._exit(3)
 
     threading.Thread(target=watch, daemon=True).start()
@@ -189,7 +241,7 @@ def run(argv, env=None, given="", timeout=600, cwd=None):
             out, err = child.communicate(given.encode(), timeout)
             code = child.returncode
         except subprocess.TimeoutExpired:
-            end_tree(child.pid)
+            end_tree(STARTED[child.pid][0])
             child.kill()
             (out, err), code = child.communicate(), None
         ended(child)
@@ -267,7 +319,7 @@ def begin(work, night, label, paths, advisor, lease_s, night_s, tick_s, back_s, 
     now = time.time()
     save(Path(work) / "hold.json", {
         "night": night, "label": label, "state": "held", "heard": now, "lease_s": lease_s, "ends": now + night_s, "tick_s": tick_s, "back_s": back_s,
-        "paths": paths, "advisor": advisor, "before": before, "setup": False, "spent": 0.0})  # fmt: skip
+        "paths": paths, "advisor": advisor, "before": before, "setup": False, "open": False, "made": [], "programs": [], "spent": 0.0})  # fmt: skip
     (Path(work) / "box.py").write_text(program, encoding="utf-8", newline="\n")
     try:
         arm(work)
@@ -353,6 +405,7 @@ def give(work, night, stop, timeout):
     if stop:
         said["status"] = run([*found["advisor"], "status"], timeout=timeout / 3)
         if said["status"]["exit"] != 3:  # 3: nothing is set up here
+            to_be_ours(found)
             said["stop"] = run([*found["advisor"], "stop"], timeout=timeout / 2)
             if said["stop"]["exit"] != 0:
                 raise Refused(f"the stage did not stop: {said['stop']['out'][-300:]}")
@@ -374,20 +427,95 @@ def gone(paths, wait_s):
     return left
 
 
+def registered(paths):
+    """The service of the pair on this box, asked of the service manager: the id of the setup that made it, "" when it has none,
+    and what proves its process. None when there is no service.
+    """
+    seen = table()  # read first: a process that got the service's id afterwards is not taken for it
+    if WINDOWS:
+        said = powershell(f"$s = Get-CimInstance Win32_Service -Filter \"Name='{SERVICE}'\"; if ($s) {{ \"$($s.ProcessId) $($s.DisplayName)\" }}")
+        if not said:
+            return None
+        pid, _, name = said.partition(" ")
+        made_by = re.search("(?:^| )([0-9a-f]{32})$", name)
+        return {"setup": made_by[1] if made_by else "", "process": [int(pid), boot(), seen[int(pid)]["made"]] if int(pid) in seen else None}
+    return load(Path(paths["machine"]).parent / "service.json")  # the stand-in's own service manager
+
+
+def setups(paths):
+    """The ids of the setups that this box has: the registered service's and that of the profile's record."""
+    service, recorded = registered(paths), (load(Path(paths["state"]) / "state.json") or {}).get("setup_id")
+    return ({service["setup"]} if service else set()) | ({recorded} if recorded else set())
+
+
+def whose(found):
+    """Whether what is set up here is this night's: `ours`, `another's`, or `unknown`.
+
+    Each setup has an id. The night writes down the ids of its own when a setup command has ended. One that was cut off left none:
+    what is there is then the night's as long as its lane lock is, for no other lane sets up a box under it.
+    """
+    paths = found["paths"]
+    if setups(paths) <= set(found["made"]):
+        return "ours"
+    if not found["open"]:
+        return "another's"
+    return "ours" if locked(paths["lock"], found["label"], found["night"]) else "unknown"
+
+
+def to_be_ours(found):
+    if (who := whose(found)) != "ours":
+        raise Refused(f"the setup on this box is {who}")
+
+
 def set_up(work, night, argv, timeout):
     """The product's setup. That it began is written down first: from then on the way back has a removal in it."""
+    record = Path(work) / "hold.json"
     with alone(work):
         found = mine(work, night)
-        found["setup"] = True
-        save(Path(work) / "hold.json", found)
+        to_be_ours(found)
+        save(record, {**found, "setup": True, "open": True})
+    said = run(argv, timeout=timeout)
+    with alone(work):
+        found = mine(work, night)
+        save(record, {**found, "open": False, "made": sorted({*found["made"], *setups(found["paths"])})})
+    return said
+
+
+def advise(work, night, argv, timeout):
+    """A command of the product that changes the pair: only for the night's own."""
+    to_be_ours(mine(work, night))
     return run(argv, timeout=timeout)
+
+
+def own_programs(paths):
+    """What proves each running program of the pair that the registered service began."""
+    service, seen = registered(paths), table()
+    pids = family(service["process"], seen) if service and service["process"] else []
+    return [[pid, boot(), seen[pid]["made"]] for pid in pids if pid in running(paths)]
+
+
+def end_programs(found, wait_s):
+    """Waits for the night's own programs, and then ends them. Those of others, by the same path, go on."""
+    def left():
+        seen = table()
+        return [who for who in found["programs"] if runs(who, seen)]
+
+    for last in (False, True):
+        end = time.monotonic() + wait_s
+        while left() and time.monotonic() < end:
+            time.sleep(0.2)
+        for who in left():
+            if last:
+                raise Refused(f"still running: {who[0]}")
+            end_tree(who)
 
 
 def bring_back(work, night, why):
     """The box as it was: what the controlling host calls at the end, and what the guard calls when there is none.
 
-    Each step looks at what is there, so that an attempt that was cut off, also by a restart, is simply made again. A box that
-    still has something of the pair keeps its lane lock.
+    Each step looks at what is there, so that an attempt that was cut off, also by a restart, is simply made again. Only what is
+    proved to be the night's is ended or removed. A box that still has something of the pair keeps its lane lock; what is proved
+    to be somebody else's does not hold it, and is named.
     """
     if not (Path(work) / "hold.json").exists():
         raise Refused("no night has this box")
@@ -403,8 +531,8 @@ def bring_back(work, night, why):
             found["spent"] += min(max(0, now_s - found["tried"]), 2 * found["tick_s"])
         found.update(state="returning", why=found.get("why") or why, tried=now_s)
         save(record, found)
-        started, paths = time.monotonic(), found["paths"]
-        said = {"why": found["why"], "began": time.time()}
+        started, paths, before = time.monotonic(), found["paths"], found["before"]
+        said, others = {"why": found["why"], "began": time.time()}, set()
 
         def left(most):
             return max(5, min(most, found["back_s"] - last_s - found["spent"] - (time.monotonic() - started)))
@@ -415,27 +543,36 @@ def bring_back(work, night, why):
         try:
             time.sleep(1)  # the fence of each command that still runs looks twice in this time
             end_children(work)
-            if found["setup"] and any(now()[name] != found["before"][name] for name in CHANGED):
-                said["stop"] = run([*found["advisor"], "stop"], timeout=left(120))
-                said["remove"] = run([*found["advisor"], "remove"], timeout=left(180))
-            for pid in gone(paths, ENDED_S if found["setup"] else 0):  # none ran before the night began
-                end_tree(pid)
-            if still := gone(paths, ENDED_S):
-                raise Refused(f"still running: {still}")
-            said["settings"] = restore(paths["settings"], work)
-            after = now()
+            said["setup"] = whose(found)
+            if found["setup"] and said["setup"] == "ours":
+                found["programs"] += [who for who in own_programs(paths) if who not in found["programs"]]
+                save(record, found)  # once the service is gone nothing else proves them
+                if any(now()[name] != before[name] for name in CHANGED):
+                    said["stop"] = run([*found["advisor"], "stop"], timeout=left(120))
+                    said["remove"] = run([*found["advisor"], "remove"], timeout=left(180))
+            elif said["setup"] == "another's":
+                others |= set(CHANGED)
+            end_programs(found, ENDED_S)
+            others |= {"settings"} if restore(paths["settings"], work)["foreign"] else set()
+            after, said["strangers"] = now(), running(paths)
             said["after"] = after
-            said["left"] = [name for name in (*CHANGED, "settings") if after[name] != found["before"][name]]
+            said["left"] = [name for name in (*CHANGED, "settings") if after[name] != before[name]]
+            if said["strangers"]:
+                said["left"].append("programs")
+                # Under the night's lock nobody else starts one: then it may be the night's, without a proof.
+                if not locked(paths["lock"], found["label"], night):
+                    others.add("programs")
+                    others |= {"system"} if {**after["system"], "programs": 0} == {**before["system"], "programs": 0} else set()
+            if set(said["left"]) <= others:
+                said["unlocked"] = unlock(paths["lock"], found["label"], night)["released"]
+                found["state"] = "returned"
         except (Refused, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
             said["left"], said["failed"] = ["unknown"], f"{type(error).__name__} {error}"
         found["spent"] += time.monotonic() - started
         found.update(outcome=said, tried=time.time())
-        if set(said["left"]) <= {"settings"}:
-            said["unlocked"] = unlock(paths["lock"], found["label"], night)["released"]
-            found["state"] = "returned"
-        elif found["spent"] >= found["back_s"] - last_s:
+        if found["state"] != "returned" and found["spent"] >= found["back_s"] - last_s:
             found["state"] = "stuck"
-        said["state"] = found["state"]
+        said["state"], said["others"] = found["state"], sorted(others)
         save(record, found)
         if found["state"] == "returned":
             disarm(work)
@@ -523,28 +660,18 @@ def ask(url, body, timeout):
 
 def processes(program):
     """The ids of the running copies of exactly this program."""
-    if WINDOWS:
-        found = powershell(f"Get-CimInstance Win32_Process -Filter \"Name='{Path(program).name}'\" | "
-                           "ForEach-Object { \"$($_.ProcessId) $($_.ExecutablePath)\" }").splitlines()  # fmt: skip
-        pairs = [line.partition(" ") for line in found if line.strip()]  # one that is just ending has no path any more
-        return [int(pid) for pid, _, path in pairs if os.path.normcase(path) == os.path.normcase(program)]
-    found = []
-    for entry in Path("/proc").glob("[0-9]*"):
-        try:
-            if os.readlink(entry / "exe") == os.path.realpath(program):
-                found.append(int(entry.name))
-        except OSError:
-            pass
-    return found
+    wanted = os.path.normcase(program) if WINDOWS else os.path.realpath(program)
+    return [pid for pid, row in table().items() if row["program"] == wanted]
 
 
-def lose(program):
-    """Ends the engine at once, without a goodbye to the other half, and looks that it is gone. Two copies would be somebody
-    else's: refused.
+def lose(work, night, program):
+    """Ends the engine at once, without a goodbye to the other half, and looks that it is gone. Only the one that this night's
+    own service runs: another copy is somebody else's, and then nothing is ended.
     """
-    pids = processes(program)
-    if len(pids) != 1:
-        return {"killed": 0, "found": len(pids), "pid": None, "gone": False}
+    found, pids = mine(work, night), processes(program)
+    own = [who for who in own_programs(found["paths"]) if who[0] in pids] if whose(found) == "ours" else []
+    if len(pids) != 1 or len(own) != 1:
+        return {"killed": 0, "found": len(pids), "own": len(own), "pid": None, "gone": False}
     if WINDOWS:
         killed = int(subprocess.run(["taskkill", "/F", "/PID", str(pids[0])], stdin=subprocess.DEVNULL, capture_output=True, check=False).returncode == 0)
     else:
@@ -553,7 +680,7 @@ def lose(program):
     end = time.monotonic() + 10
     while (left := pids[0] in processes(program)) and time.monotonic() < end:
         time.sleep(0.1)
-    return {"killed": killed, "found": 1, "pid": pids[0], "gone": not left}
+    return {"killed": killed, "found": 1, "own": 1, "pid": pids[0], "gone": not left}
 
 
 def answer(argv, env, log, jobs, reference, memory, limit, step, timeout):
@@ -763,13 +890,13 @@ def clean(work, night=None):
 # What may run without a night, what reads or ends a night in any state, and what only runs while the night has the box.
 FREE = {f.__name__: f for f in (taken, look, begin)}
 ENDING = {f.__name__: f for f in (bring_back, outcome, clean)}
-HELD = {f.__name__: f for f in (run, renew, take, give, set_up, key, write, serve, interface, wait_status, ask, lose, answer, hook, stage, snapshot, turn)}
+HELD = {f.__name__: f for f in (run, renew, take, give, set_up, advise, key, write, serve, interface, wait_status, ask, lose, answer, hook, stage, snapshot, turn)}
 
 
 def main(request):
     global FOLDER  # noqa: PLW0603 - one request, one process
     action, given, night, work = (request[name] for name in ("action", "with", "night", "work"))
-    if action in ENDING or action in ("renew", "take", "give", "set_up"):
+    if action in ENDING or action in ("renew", "take", "give", "set_up", "advise", "lose"):
         given = {"work": work, "night": night, **given}
     try:
         if action in HELD:
