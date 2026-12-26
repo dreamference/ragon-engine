@@ -161,9 +161,11 @@ reads slowly holds up no token; at 8 MiB unread the decode waits. When all is co
 and then the program waits for its caller. This is so with and without `RAGON_ADVISOR_STREAM_IDS`. A caller that reads,
 however little at a time, gets every line in order. After 5 minutes in which something waited for it and it took not one
 byte, also in the middle of an answer, stage 0 says so on stderr and ends with 3, and the unread rest is lost: a run whose
-answers are read much later needs `--out`. Messages on stderr that nobody reads cost no answer. Linux says how many bytes
-of a pipe are unread. macOS and Windows do not, so a full pipe gets single bytes there, each of which goes through when
-one is read. For a socket or a terminal a write that went through counts.
+answers are read much later needs `--out`. Messages on stderr that nobody reads cost no answer: beyond 8 MiB unread they
+are left out, and the program's last line says how many. A failed answer's record that is larger than that by itself is
+still taken, one at a time. Linux says how many bytes of a pipe are unread. macOS and Windows do not, so a full pipe gets
+single bytes there, each of which goes through when one is read. For a socket or a terminal a write that went through
+counts.
 
 With `RAGON_ADVISOR_STREAM_IDS=1` a caller that is gone fails the answer: stage 0 sends `CANCEL`, the next stage drops the
 conversation, and the exit code is 3. That is seen when an id is written, so not during a prompt's prefill; a caller that

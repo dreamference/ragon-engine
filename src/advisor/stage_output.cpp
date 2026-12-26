@@ -56,7 +56,8 @@ ReaderView reader_view(const std::ostream& out) {
 }
 
 AnswerStream::AnswerStream(std::ostream& out, std::function<void()> give_up, StreamLimits limits, ReaderView view)
-    : out_(out), give_up_(std::move(give_up)), limits_(limits), view_(std::move(view)), ring_(new char[limits.bytes]) {
+    : out_(out), give_up_(std::move(give_up)), limits_(limits), view_(std::move(view)),
+      size_(limits.bytes), ring_(new char[size_]) {
 #ifdef SIGPIPE
   // A caller that is gone is a failed write on every system, not a signal that ends the program before it can say so.
   std::signal(SIGPIPE, SIG_IGN);
@@ -83,12 +84,20 @@ bool AnswerStream::offer(const std::string& text) { return put(text, false); }
 bool AnswerStream::put(const std::string& text, bool wait) {
   const size_t size = text.size() + 1;  // with its line end
   std::unique_lock lock(mu_);
-  if (!wait && limits_.bytes - waiting_ < size) return false;
+  if (!wait) {
+    // Not "when nothing waits": the short message said just before a large one may not be written yet.
+    if (size > limits_.bytes ? waiting_ > limits_.bytes : waiting_ + size > limits_.bytes) {
+      ++left_out_;
+      return false;
+    }
+    if (waiting_ + size > size_) grow(waiting_ + size);
+  }
+  const size_t most = wait ? limits_.bytes : size_;
   for (size_t at = 0; at < size;) {
-    changed_.wait(lock, [this] { return gone_ || lost_ || waiting_ < limits_.bytes; });
+    changed_.wait(lock, [&] { return gone_ || lost_ || waiting_ < most; });
     if (gone_ || lost_) return false;
-    const size_t tail = (head_ + waiting_) % limits_.bytes;
-    const size_t n = std::min({size - at, limits_.bytes - waiting_, limits_.bytes - tail});
+    const size_t tail = (head_ + waiting_) % size_;
+    const size_t n = std::min({size - at, most - waiting_, size_ - tail});
     std::memcpy(&ring_[tail], text.c_str() + at, n);
     at += n;
     if (at == size) ring_[tail + n - 1] = '\n';
@@ -98,17 +107,34 @@ bool AnswerStream::put(const std::string& text, bool wait) {
   return true;
 }
 
+void AnswerStream::grow(size_t size) {
+  std::unique_ptr<char[]> ring(new char[size]);
+  const size_t first = std::min(waiting_, size_ - head_);
+  std::memcpy(&ring[0], &ring_[head_], first);
+  std::memcpy(&ring[first], &ring_[0], waiting_ - first);
+  ring_ = std::move(ring);
+  size_ = size;
+  head_ = 0;
+}
+
+size_t AnswerStream::left_out() {
+  std::lock_guard lock(mu_);
+  return left_out_;
+}
+
 void AnswerStream::write() {
+  char piece[kPage];
   std::unique_lock lock(mu_);
   while (true) {
     changed_.wait(lock, [this] { return ended_ || lost_ || waiting_ > 0; });
     if (lost_ || waiting_ == 0) return;
-    size_t n = std::min({kPage, waiting_, limits_.bytes - head_});
-    lock.unlock();  // nobody else touches these bytes: they still count as waiting
+    size_t n = std::min({kPage, waiting_, size_ - head_});
+    std::memcpy(piece, &ring_[head_], n);  // the ring may be another one before the write returns
+    lock.unlock();                         // the bytes still count as waiting
     if (view_.piece) n = std::min(n, view_.piece());
-    out_.write(&ring_[head_], std::streamsize(n)).flush();
+    out_.write(piece, std::streamsize(n)).flush();
     lock.lock();
-    head_ = (head_ + n) % limits_.bytes;
+    head_ = (head_ + n) % size_;
     waiting_ -= n;
     ++written_;
     gone_ = !out_;
@@ -188,6 +214,8 @@ int StageOutput::end(int code) {
     note(program_ + ": the caller stopped reading before the end");
     code = kLostExit;
   }
+  if (const size_t n = err_.left_out())  // this one waits for room: the model and the link are gone
+    err_.line(program_ + ": messages left out because too many were unread: " + std::to_string(n));
   if (!err_.finish()) std::_Exit(code);  // its writer may be stuck for good, and all answers are out
   return code;
 }
