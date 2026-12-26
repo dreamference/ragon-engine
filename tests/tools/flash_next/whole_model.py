@@ -66,6 +66,9 @@ def layer(i, how, config, get, table, streams):
         at += c
     y = torch.cat(out, 1)
     assert y.dtype == streams.dtype and y.shape == streams.shape
+    # A stage's folder has every file at its full size, with holes where the other stages' layers are.
+    if torch.equal(y, streams) or not y.isfinite().all():
+        raise ValueError(f"layer {i} changes nothing or gives no numbers: are its weights in CHECKPOINT?")
     return y
 
 

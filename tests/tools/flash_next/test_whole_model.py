@@ -44,6 +44,15 @@ def test_without_the_rounding_the_streams_are_others(i, monkeypatch):
     assert whole.layers.apart(behind(OFF["f32"], i, 1, monkeypatch)[0], FILE[f"out.streams.{i}"]).max() > 2**-9
 
 
+@pytest.mark.parametrize("holes", [".weight", ""])
+def test_a_layer_whose_weights_are_holes_is_refused(holes, monkeypatch):
+    """The matrices alone, or their scales too."""
+    zeros = {k: torch.zeros_like(v) if ".layers.0." in k and k.endswith(holes) else v for k, v in FILE.items()}
+    monkeypatch.setitem(globals(), "FILE", zeros)
+    with pytest.raises(ValueError, match="layer 0 changes nothing or gives no numbers"):
+        behind(ON["f32"], 0, 1, monkeypatch)
+
+
 @pytest.mark.parametrize("i", [0, 1])
 def test_float64_is_carried_in_float64(i, monkeypatch):
     y = behind(ON["f64"], i, 1, monkeypatch, torch.float64)[0]
