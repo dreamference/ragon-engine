@@ -196,11 +196,12 @@ sets the last, `bf16` (the default: as the checkpoint stores them) or `w8` (8 bi
 packing; `docs/glm53-advisor-seq.md` section 6 says when it pays off), the same on both stages: the two give
 different answers, so the run identity below names it too.
 
-Stage 0 answers one question at a time, or as many at once as its `Driver` is given places (`conversations`). They take turns run by run and never share a run, so each answer has the tokens, picks and
+Stage 0 answers one question at a time, or up to four at once with `--conversations N` (`Driver`'s `conversations`;
+not with `--stage-cuts`). They take turns run by run and never share a run, so each answer has the tokens, picks and
 digests it has alone. While stage 1 runs one conversation's rows, stage 0 runs another's: two that both write finish
 in little more time than one, at the pace each has alone. A conversation keeps at most two prompt chunks unanswered
-then, so a step of another one waits for at most two chunks of each prompt that is being read. A question beyond
-the places waits for a place. One that fails or is
+then, so a step of another one waits for at most two chunks of each prompt that is being read. Stage 0's plan counts
+the state of N conversations; stage 1 always plans four. A question beyond N waits for a place. One that fails or is
 cancelled ends alone: it first takes the answers of the chunks it sent, since a `CANCEL` behind queued rows could reach
 stage 1 after the next conversation's `OPEN`. A lost connection fails all of them, and the next one comes up when each
 has closed its session.
