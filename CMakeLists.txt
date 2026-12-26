@@ -710,10 +710,33 @@ if(TARGET ragon_pair)
   add_test(NAME glm53_admission COMMAND ragon-glm53-admission-tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53)
   add_test(NAME glm53_pair_starts COMMAND ragon-glm53-admission-tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53 plan)
   set_tests_properties(glm53_pair_starts PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=;HIP_VISIBLE_DEVICES=")
+  # The program's device calls can fail by count as out of memory (tests/device_faults.hpp; GNU ld only).
+  function(ragon_device_faults program)
+    if(NOT WIN32 AND NOT RAGON_BACKEND STREQUAL "hip")
+      target_compile_definitions(${program} PRIVATE RAGON_FAIL_DEVICE_CALLS)
+      target_link_options(${program} PRIVATE -Wl,--wrap=cudaMemcpy,--wrap=cudaMemcpyAsync,--wrap=cudaMemcpy2DAsync
+                          -Wl,--wrap=cudaMemsetAsync,--wrap=cudaDeviceSynchronize,--wrap=cudaGetLastError
+                          -Wl,--wrap=cudaLaunchKernelExC)
+    endif()
+  endfunction()
+  # The synthetic checkpoint of one layer and the draft layer in the real shapes (0.8 GB).
+  set(glm53_drafts ${CMAKE_CURRENT_BINARY_DIR}/glm53_draft_ckpt)
+  add_test(NAME glm53_draft_ckpt COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53/synth_ckpt.py
+           ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53/config.json ${glm53_drafts} --mtp --small)
+  set_tests_properties(glm53_draft_ckpt PROPERTIES FIXTURES_SETUP glm53_draft_ckpt)
+  if(NOT WIN32 AND NOT RAGON_BACKEND STREQUAL "hip")  # A device call without memory ends one request, not two.
+    add_executable(ragon-glm53-request-memory-tests tests/glm53_request_memory_tests.cu src/advisor/glm53_stage.cu)
+    target_include_directories(ragon-glm53-request-memory-tests PRIVATE src)
+    target_link_libraries(ragon-glm53-request-memory-tests PRIVATE ragon_pair ragon_core)
+    ragon_device_faults(ragon-glm53-request-memory-tests)
+    add_test(NAME glm53_request_memory COMMAND ragon-glm53-request-memory-tests ${glm53_drafts})
+    set_tests_properties(glm53_request_memory PROPERTIES FIXTURES_REQUIRED glm53_draft_ckpt)
+  endif()
   # The picks of the stage with the head, GPU against host, weight-free.
   add_executable(ragon-glm53-picks-tests tests/glm53_picks_tests.cu)
   target_include_directories(ragon-glm53-picks-tests PRIVATE src)
   target_link_libraries(ragon-glm53-picks-tests PRIVATE ragon_pair ragon_core)
+  ragon_device_faults(ragon-glm53-picks-tests)
   add_test(NAME glm53_picks COMMAND ragon-glm53-picks-tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53)
   # A draft must see a logit that is no number wherever it stands: without the search beside its top k the test fails.
   add_test(NAME glm53_picks_skip_nonfinite COMMAND ragon-glm53-picks-tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53)
