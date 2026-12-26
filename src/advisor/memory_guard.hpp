@@ -1,10 +1,7 @@
 // A GLM-5.3 stage process keeps clear of its box's OOM killer. The run boxes' earlyoom sends SIGTERM at MemAvailable
 // <= 5 % (6.1 GiB) with swap ignored and picks the largest OTHER process first: a stage that runs the box down takes the
-// desktop and the node's services with it before itself. Rule: a stage refuses to load unless the free memory it can count
-// on (MemAvailable less what filling the file cache takes, plus the free pages in the kernel's lists per CPU: start_memory)
-// minus the bytes it plans to hold is at least kStartReserveMb, and once loading starts it exits with kLowMemoryExit as
-// soon as MemAvailable falls below kFloorMb (8 GiB: 1.9 GiB above earlyoom's line, read every 100 ms), so the stage is the
-// process that goes. The watchdog leaves the lists out because earlyoom does. Host-only.
+// desktop and the node's services with it before itself. The watchdog checks MemAvailable every 100 ms and exits below
+// kFloorMb, 1.9 GiB above earlyoom's line. Host-only.
 #pragma once
 
 #include <algorithm>
@@ -26,15 +23,16 @@
 
 namespace ragon::advisor {
 
+// A DGX Spark pair start requires 10,240 MiB after charging the plan and cold file cache.
+// A stage within its plan leaves at least 8,192 MiB of MemAvailable alone. Readings between 8,192 and 10,240 MiB
+// are normal because the start reserve includes credit for free pages in the per-CPU lists.
 inline constexpr long kStartReserveMb = 10240;
 inline constexpr long kFloorMb = 8192;
 inline constexpr int kLowMemoryExit = 75;  // EX_TEMPFAIL: run again once the box has the memory
 // How long a start waits, in seconds, when a raised low watermark may be all that keeps it from loading. A kernel that is
 // reclaiming memory takes the raise back in one to two seconds; an idle one does not, and the start is then refused.
 inline constexpr int kBoostWaitS = 30;
-// How much of the free pages in the lists per CPU a start counts, at most: 2,048 MiB. The watchdog does not see them. This is
-// the largest credit that keeps the projected MemAvailable at kFloorMb when the start fits exactly, the plan is held in full
-// and the lists stay as they are. It leaves nothing over: one more MiB in the lists can then stop the stage (kLowMemoryExit).
+// List pages count only at admission. They provide no reserve once the stage starts.
 inline constexpr long kParkedMostMb = kStartReserveMb - kFloorMb;
 // What a stage plans for the free pages that the kernel takes into its lists per CPU while the stage loads and works, in
 // MiB: MemAvailable falls by them as if the stage held them. Only Linux keeps such lists (StageMemory::cpu_lists).

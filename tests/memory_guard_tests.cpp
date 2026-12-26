@@ -159,12 +159,16 @@ void test_parked(long page) {
   // An arm64 host, 2026-12-24: the lists grew from 1,338 to 1,563 MiB, past the 1,357 of their least limits (high_min).
   expect(edge(need - 1338, {lists(1338)}) && edge(need - 1338 - 225, {lists(1338 + 225)}),
          "lists that grow past their least limit: the same start, to the MiB" + pages);
-  expect(edge(need, {lists(0)}) && edge(need, {}), "empty lists, or a kernel that prints none: MemAvailable alone" + pages);
+  expect(edge(need, {}), "a kernel that prints no lists: MemAvailable alone" + pages);
   expect(edge(need - 700, {{{0, 100}, {300 * per_mb, 100}}, {{400 * per_mb, 100}}}), "every CPU of every zone counts" + pages);
-  // The watchdog stops a stage at 8,192 MiB of MemAvailable, whatever the lists hold: of them no more than the 2,048
-  // between that and the reserve count. That projects 8,192 for a full plan and unchanged lists, with nothing over.
-  expect(edge(need - 2048, {lists(2048)}) && edge(need - 2048, {lists(3497)}),
-         "full lists, 3,497 MiB: 2,048 of them count, so no start is one the watchdog stops at once" + pages);
+  // At the least admitted MemAvailable, charge both the plan and the empty file cache.
+  // The rest is MemAvailable alone, including when the lists hold more than the start can credit.
+  for (long parked : {0L, 1L, 2048L, 3497L}) {
+    const long remaining = std::max(8192L, 10240L - parked);
+    expect(edge(plan + 3515 + remaining, {lists(parked)}, 0),
+           "exact fit leaves " + std::to_string(remaining) + " MiB of MemAvailable with " +
+               std::to_string(parked) + " MiB in the lists; one MiB less refuses" + pages);
+  }
   expect(edge(need + 3515 - 788, {lists(788)}, 0), "an empty file cache is taken off as before" + pages);
   const std::string why = refusal(need - 788 - 5, file, {lists(788)}, plan);
   expect(why.find("only 109338 MiB is available") != std::string::npos && why.find("788 MiB") != std::string::npos &&
