@@ -48,3 +48,4 @@ the MXFP8 projections' weights as the checkpoint packs them and their inputs rou
   in BF16 between the stages, show what arithmetic alone does to its lead. A token whose lead is not larger than that
   cannot judge a kernel. `off` leaves the rounding out and gives the logits of `double_layers.py chain` again.
   `ragon-mac-stage-turn` runs the three stages one after the other on one Mac; the split over three Macs must give its digests.
+  `first_tokens.py` compares the two and ends with 1 when anything differs.
