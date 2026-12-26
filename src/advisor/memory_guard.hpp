@@ -21,6 +21,7 @@
 #include <thread>
 #include <utility>
 
+#include "advisor/last_words.hpp"
 #include "core/mac_memory.hpp"
 #include "core/meminfo.hpp"
 
@@ -309,15 +310,12 @@ class MemoryWatchdog {
   MemoryWatchdog(const MemoryWatchdog&) = delete;
   MemoryWatchdog& operator=(const MemoryWatchdog&) = delete;
 
-  // One line on stderr, then std::_Exit(kLowMemoryExit): no destructors and no atexit handlers run while other
-  // threads are inside the GPU runtime; the kernel frees the process's memory.
+  // One line on stderr, if somebody reads it, then exit code kLowMemoryExit (last_words.hpp).
   static void exit_low(long avail_mb) {
-    std::fprintf(stderr,
-                 "memory guard: MemAvailable %ld MiB is below the %ld MiB floor; the stage exits (code %d) before the "
-                 "box's OOM killer picks another process\n",
-                 avail_mb, kFloorMb, kLowMemoryExit);
-    std::fflush(stderr);
-    std::_Exit(kLowMemoryExit);
+    last_words("memory guard: MemAvailable " + std::to_string(avail_mb) + " MiB is below the " + std::to_string(kFloorMb) +
+                   " MiB floor; the stage exits (code " + std::to_string(kLowMemoryExit) +
+                   ") before the box's OOM killer picks another process\n",
+               kLowMemoryExit);
   }
 
  private:
@@ -327,12 +325,10 @@ class MemoryWatchdog {
   }
 
   static void exit_mac_low(long available) {
-    if (available < 0)
-      std::fprintf(stderr, "memory guard: Darwin memory pressure or unavailable memory reading; deferring stage\n");
-    else
-      std::fprintf(stderr, "memory guard: %ld MiB available, below 16 GiB; deferring stage\n", available);
-    std::fflush(stderr);
-    std::_Exit(kLowMemoryExit);
+    last_words(available < 0
+                   ? std::string("memory guard: Darwin memory pressure or unavailable memory reading; deferring stage\n")
+                   : "memory guard: " + std::to_string(available) + " MiB available, below 16 GiB; deferring stage\n",
+               kLowMemoryExit);
   }
 
   void run() {

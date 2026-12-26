@@ -15,6 +15,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include "advisor/stage_output.hpp"
+
 namespace ragon::advisor::mac {
 namespace {
 
@@ -133,7 +135,7 @@ nlohmann::json session(MacStageModel& model, uint32_t id, uint32_t positions, St
 }
 
 int run(const Options& o, const StageMemoryPolicy& memory, const std::function<std::unique_ptr<StageRunner>()>& open,
-        std::ostream& out, std::ostream& err) {
+        StageOutput& output) {
   require_chain(memory);
   const auto readings = std::make_shared<Readings>();
   const StageMemoryPolicy watched{memory.mac_chain, [readings, sample = memory.sample] {
@@ -184,32 +186,46 @@ int run(const Options& o, const StageMemoryPolicy& memory, const std::function<s
                                 : "only " + std::to_string(left) + " MiB is available with the stage loaded, below the " +
                                       std::to_string(kStageReserveMb) + " MiB that must stay");
   const std::lock_guard<std::mutex> l(readings->m);
-  out << nlohmann::json{{"stage", o.stage},
-                        {"tensors", weights.plan().tensors.size()},
-                        {"buffers", weights.plan().buffers.size()},
-                        {"mapped_bytes", weights.plan().mapped},
-                        {"copied_bytes", weights.plan().copied},
-                        {"plan_bytes", plan},
-                        {"admitted_bytes", admitted},
-                        {"peak_resident_bytes", peak},
-                        {"locked_bytes", locked.held},
-                        {"lock_refused_bytes", locked.refused},
-                        {"load_seconds", seconds},
-                        {"available_mb", {{"before", readings->before}, {"lowest", readings->lowest}, {"readings", readings->count}}},
-                        {"projection", {{"matrix", name}, {"out", matrix.out}, {"in", matrix.in}, {"y", y}}},
-                        {"rows", rows},
-                        {"sessions", sessions}}
-             .dump()
-      << std::endl;
+  output.answer(nlohmann::json{{"stage", o.stage},
+                               {"tensors", weights.plan().tensors.size()},
+                               {"buffers", weights.plan().buffers.size()},
+                               {"mapped_bytes", weights.plan().mapped},
+                               {"copied_bytes", weights.plan().copied},
+                               {"plan_bytes", plan},
+                               {"admitted_bytes", admitted},
+                               {"peak_resident_bytes", peak},
+                               {"locked_bytes", locked.held},
+                               {"lock_refused_bytes", locked.refused},
+                               {"load_seconds", seconds},
+                               {"available_mb", {{"before", readings->before}, {"lowest", readings->lowest}, {"readings", readings->count}}},
+                               {"projection", {{"matrix", name}, {"out", matrix.out}, {"in", matrix.in}, {"y", y}}},
+                               {"rows", rows},
+                               {"sessions", sessions}}
+                    .dump());
   if (peak > plan) {
-    err << "ragon-mac-stage: the stage held " << peak << " bytes at its peak, over the " << plan << " it planned" << std::endl;
+    output.note("ragon-mac-stage: the stage held " + std::to_string(peak) + " bytes at its peak, over the " +
+                std::to_string(plan) + " it planned");
     return 1;
   }
   if (o.positions && sessions[0].at("digest") != sessions[1].at("digest")) {
-    err << "ragon-mac-stage: a second session did not give the first one's values: state was left over" << std::endl;
+    output.note("ragon-mac-stage: a second session did not give the first one's values: state was left over");
     return 1;
   }
   return 0;
+}
+
+int run_or_say(const std::vector<std::string>& args, const StageMemoryPolicy& memory,
+               const std::function<std::unique_ptr<StageRunner>()>& open, StageOutput& output) {
+  const auto say = [&](const std::string& what, int code) { return output.note("ragon-mac-stage: " + what), code; };
+  try {
+    return run(parse(args), memory, open, output);
+  } catch (const Usage& e) {
+    return say(std::string(e.what()) + '\n' + kUsage, kUsageExit);
+  } catch (const StageRefused& e) {
+    return say(std::string("refused: ") + e.what(), kLowMemoryExit);
+  } catch (const std::exception& e) {
+    return say(e.what(), 1);
+  }
 }
 
 }  // namespace
@@ -236,18 +252,8 @@ std::vector<float> probe_input(uint32_t n) {
 
 int stage_command(const std::vector<std::string>& args, const StageMemoryPolicy& memory,
                   const std::function<std::unique_ptr<StageRunner>()>& open, std::ostream& out, std::ostream& err) {
-  try {
-    return run(parse(args), memory, open, out, err);
-  } catch (const Usage& e) {
-    err << "ragon-mac-stage: " << e.what() << '\n' << kUsage << std::endl;
-    return kUsageExit;
-  } catch (const StageRefused& e) {
-    err << "ragon-mac-stage: refused: " << e.what() << std::endl;
-    return kLowMemoryExit;
-  } catch (const std::exception& e) {
-    err << "ragon-mac-stage: " << e.what() << std::endl;
-    return 1;
-  }
+  StageOutput output("ragon-mac-stage", out, err);
+  return output.end(run_or_say(args, memory, open, output));  // it waits for a reader with the stage gone
 }
 
 }  // namespace ragon::advisor::mac

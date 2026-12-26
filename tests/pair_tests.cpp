@@ -46,6 +46,7 @@
 #include "advisor/memory_guard.hpp"
 #include "advisor/pair.hpp"
 #include "advisor/pair_run.hpp"
+#include "advisor/stage_output.hpp"
 #include "advisor/reuse.hpp"
 #include "backend/error.hpp"
 #include "link/link.hpp"
@@ -2729,6 +2730,10 @@ class Caller final : public std::streambuf {
     std::lock_guard lock(mu_);
     return text_;
   }
+  size_t largest() {
+    std::lock_guard lock(mu_);
+    return largest_;
+  }
 
  private:
   std::streamsize xsputn(const char* s, std::streamsize n) override {
@@ -2738,12 +2743,14 @@ class Caller final : public std::streambuf {
     if (!free_.wait_for(lock, std::chrono::seconds(30), [this] { return !held_; })) held_ = false;
     if (text_.size() + size_t(n) > gone_after_) return 0;
     text_.append(s, size_t(n));
+    largest_ = std::max(largest_, size_t(n));
     return n;
   }
   int overflow(int c) override {
     const char byte = char(c);
     return xsputn(&byte, 1) == 1 ? c : traits_type::eof();
   }
+  size_t largest_ = 0;
   const size_t gone_after_;
   const Ms pace_;
   std::mutex mu_;
@@ -2853,7 +2860,7 @@ void test_stream_reader() {
     Caller caller;
     std::ostream out(&caller);
     int given_up = 0;
-    AnswerStream stream(out, [&] { ++given_up, caller.hold(false); }, {400, Ms(300)});
+    AnswerStream stream(out, [&] { ++given_up, caller.hold(false); }, {400, Ms(1500)});
     size_t most = 0, bytes = 0;
     GenerateConfig g = gen(4000);
     g.on_token = [&](uint32_t id) {
@@ -2862,13 +2869,13 @@ void test_stream_reader() {
     };
     caller.hold(true);
     const Answer a = pair.generate(p, g);
-    expect(a.end == Answer::End::kFailed && a.why == "stage 0: the caller does not read the answer" && most > 400 && most < 420,
+    expect(a.end == Answer::End::kFailed && a.why == "stage 0: the caller does not read the answer" && most > 390 && most <= 400,
            "stream: " + std::to_string(most) + " bytes waited for a caller that reads nothing: " + a.why);
     expect(freed(), "stream: and neither stage keeps its conversation");
-    expect(!stream.line("record") && given_up == 0, "stream: nothing follows");
+    expect(!stream.line("record"), "stream: nothing follows");
     const auto start = std::chrono::steady_clock::now();
-    expect(!stream.finish() && given_up == 1, "stream: and the end gives the caller up, once");
-    expect(std::chrono::steady_clock::now() - start < Ms(250), "stream: without a second wait");
+    expect(!stream.finish() && !stream.finish() && given_up == 1, "stream: the caller is given up, once");
+    expect(std::chrono::steady_clock::now() - start < Ms(1000), "stream: and the end does not wait again");
   }
   {  // The same at the end, all answers computed.
     Caller caller;
@@ -2876,8 +2883,8 @@ void test_stream_reader() {
     int given_up = 0;
     AnswerStream stream(out, [&] { ++given_up, caller.hold(false); }, {size_t{8} << 20, Ms(300)});
     caller.hold(true);
-    stream.line("record");
     const auto start = std::chrono::steady_clock::now();
+    stream.line("record");
     expect(!stream.finish() && given_up == 1 && std::chrono::steady_clock::now() - start >= Ms(300),
            "stream: the end waits as long as the limit says and not for ever");
   }
@@ -2893,6 +2900,37 @@ void test_stream_reader() {
     }
     expect(stream.finish() && caller.text() == all, "stream: a slow caller gets every token in order");
     expect(std::chrono::steady_clock::now() - start > Ms(2000), "stream: though it took longer than a stall may");
+  }
+  {  // A caller that takes less than a write's worth at a time: seen by the bytes it leaves unread, whatever the program does.
+    Caller caller;
+    std::ostream out(&caller);
+    std::atomic<int> given_up{0};
+    std::atomic<size_t> unread{1000};
+    AnswerStream stream(out, [&] { ++given_up, caller.hold(false); }, {64, Ms(600)}, {[&] { return unread.load(); }, nullptr});
+    caller.hold(true);
+    stream.line("record");
+    for (int i = 0; i < 20; ++i) std::this_thread::sleep_for(Ms(100)), --unread;
+    expect(given_up == 0, "stream: a caller that takes a byte now and then is not given up");
+    for (int i = 0; i < 500 && given_up == 0; ++i) std::this_thread::sleep_for(Ms(10));
+    expect(given_up == 1 && !stream.finish(), "stream: when it stops it is, though nobody waits for it");
+  }
+  {  // Where the system tells no such number, a full pipe gets single bytes.
+    Caller caller;
+    std::ostream out(&caller);
+    AnswerStream stream(out, reader_reads, {64, Ms(5000)}, {nullptr, [] { return size_t{1}; }});
+    const std::string line(200, 'a');
+    expect(stream.line(line) && stream.finish() && caller.text() == line + "\n" && caller.largest() == 1,
+           "stream: a byte at a time arrives whole");
+  }
+  {  // A message waits for nobody.
+    Caller caller;
+    std::ostream out(&caller);
+    AnswerStream stream(out, reader_reads, {32, Ms(5000)});
+    caller.hold(true);
+    const bool first = stream.offer(std::string(31, 'a')), second = stream.offer("b");
+    caller.hold(false);
+    expect(first && !second && stream.finish() && caller.text() == std::string(31, 'a') + "\n",
+           "stream: a message that finds no room is dropped whole");
   }
   {  // A line larger than what may wait: its first part waits here, the rest with the program, and it arrives whole.
     Caller caller;

@@ -153,19 +153,27 @@ checkpoint ships, at each effort (`high` is the template's `xhigh`), and `render
 Each answer is one JSON line: on stdout, or appended to `--out`, where what the same run answered already is skipped.
 With `RAGON_ADVISOR_STREAM_IDS=1` and no `--out`, each token's id is a line of its own as soon as it is chosen, before
 the answer's line. A failed answer goes to stderr, and a streaming run ends with it. The pair tool (section 7) does the
-same through the same code (`AnswerStream`, `src/advisor/pair_run.hpp`). A thread of its own writes the lines, so a
-caller that reads slowly holds up no token. The program waits for its caller at the end, with the conversations closed,
-and earlier only when 8 MiB are unread (an answer at the default context is under 4 MiB). It waits as long as the caller
-goes on taking pages of 4 KiB, so one that reads slowly gets every line in order. After 5 minutes in which it took
-nothing, stage 0 says so on stderr and ends with 3, which frees its model and the link; the unread rest is lost. A
-caller that is gone fails the answer: stage 0 sends `CANCEL`, the next stage drops the conversation, and the exit code
-is 3. That is seen when an id is written, so not during a prompt's prefill; a caller that stops a question there ends
-stage 0's process, and the lost link then ends the conversation. With `--out` nothing is streamed and stage 0 cannot
-tell that a caller has gone: ending its process is the only way to stop such an answer.
+same through the same code (`src/advisor/stage_output.hpp`).
+
+Nothing that is written keeps the model or the link from being released. Every line, answer or message, goes into a queue
+of at most 8 MiB (an answer at the default context is under 4 MiB), and threads of their own write it, so a caller that
+reads slowly holds up no token; at 8 MiB unread the decode waits. When all is computed, the model and the link go first,
+and then the program waits for its caller. This is so with and without `RAGON_ADVISOR_STREAM_IDS`. A caller that reads,
+however little at a time, gets every line in order. After 5 minutes in which something waited for it and it took not one
+byte, also in the middle of an answer, stage 0 says so on stderr and ends with 3, and the unread rest is lost: a run whose
+answers are read much later needs `--out`. Messages on stderr that nobody reads cost no answer. Linux says how many bytes
+of a pipe are unread. macOS and Windows do not, so a full pipe gets single bytes there, each of which goes through when
+one is read. For a socket or a terminal a write that went through counts.
+
+With `RAGON_ADVISOR_STREAM_IDS=1` a caller that is gone fails the answer: stage 0 sends `CANCEL`, the next stage drops the
+conversation, and the exit code is 3. That is seen when an id is written, so not during a prompt's prefill; a caller that
+stops a question there ends stage 0's process, and the lost link then ends the conversation. Without it, the run ends at
+the next answer's line. With `--out` nothing is streamed and stage 0 cannot tell that a caller has gone: ending its
+process is the only way to stop such an answer.
 
 It ends with 0 when every question is answered, 1 for a file it cannot use, 3 when an answer failed, the next stage
-is not there or a stream's caller left or read nothing for 5 minutes, 5 when `--out` or `render` belongs to another run, 64 for wrong options and 75 when it is switched off or
-the Mac has too little memory.
+is not there or the caller left or read nothing for 5 minutes, 5 when `--out` or `render` belongs to another run, 64 for
+wrong options and 75 when it is switched off or the Mac has too little memory.
 
 Start the last stage first: stage 1 prints `stage 1 listening on port P` only once stage 2 has let it in, so that line
 means the rest of the chain is there. `--up-wait S` (900) is how long a stage waits for the next one. `HELLO` compares

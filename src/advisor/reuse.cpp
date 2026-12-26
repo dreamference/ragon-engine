@@ -1,11 +1,11 @@
 #include "advisor/reuse.hpp"
 
-#include <cstdio>
 #include <exception>
 #include <limits>
 #include <new>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 #include "advisor/pair.hpp"
 
@@ -37,7 +37,8 @@ size_t plan_with_reuse(size_t planned, size_t budget) {
   return planned + budget;
 }
 
-PrefixReuse::PrefixReuse(StageModel& stage, size_t budget_bytes, uint32_t stride) : stage_(stage), stride_(stride) {
+PrefixReuse::PrefixReuse(StageModel& stage, size_t budget_bytes, uint32_t stride, Say say)
+    : stage_(stage), stride_(stride), say_(std::move(say)) {
   const uint32_t align = stage.reuse_align();
   if (stride == 0 || stride % stage.max_rows() != 0 || stride % align != 0) {
     throw std::invalid_argument("reuse stride " + std::to_string(stride) + " is not a multiple of the chunk (" +
@@ -114,8 +115,8 @@ uint32_t PrefixReuse::resume(uint32_t session, const std::vector<uint32_t>& prom
     } catch (const std::bad_alloc&) {
       throw;  // a full read needs memory too: the caller ends the conversation with oom
     } catch (const std::exception& e) {
-      std::fprintf(stderr, "context reuse: restoring %u positions failed (%s): the prompt is read from its start\n", at,
-                   e.what());
+      say_("context reuse: restoring " + std::to_string(at) + " positions failed (" + e.what() +
+           "): the prompt is read from its start");
       // The session may hold a part of the copy at position 0: only a new one is empty.
       stage_.close(session);
       open_session(stage_, session);

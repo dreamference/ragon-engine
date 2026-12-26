@@ -35,10 +35,11 @@
 // Shared stages can pass --stage-manifest FILE when ModelStore keeps the pack manifest outside --ckpt.
 // Its file list and hashes identify the full checkpoint while each stage needs only its assigned shards.
 // With RAGON_ADVISOR_STREAM_IDS=1 and no --out, each token's id is a line of its own on stdout as soon as it is chosen,
-// before its answer's line. A failed answer then ends the run with exit code 3. So does a caller that has closed its end,
-// at the next line written, and one that keeps it open but takes nothing for 5 minutes while stage 0 has nothing left to
-// do but wait for it: all answers computed, or 8 MiB unread. A caller that reads on, however slowly, gets every line
-// (advisor/pair_run.hpp, AnswerStream).
+// before its answer's line. A failed answer then ends the run with exit code 3.
+// Asked for ids or not, a caller of stdout that has closed its end ends the run with exit code 3 at the next line written,
+// and so does one that keeps it open and takes not one byte for 5 minutes while something waits for it. A caller that
+// reads on, however slowly, gets every line; when all is computed the model and the link go before the program waits for
+// it. Messages on stderr that nobody reads hold up nothing (advisor/stage_output.hpp).
 // Options: --max-chunk N (prefill rows per run, default 512), --max-context N (default 65,536: the longest reference
 // prompt, 31,331 tokens, and a high-effort answer of 4,096).
 // --reuse-mb N (both stages; default 0 = off): context reuse (advisor/reuse.hpp) in a store of N MiB taken at load and
@@ -53,7 +54,9 @@
 // other's --out.
 //   ragon-glm53-pair --check-render --prompts FILE --tokenizer FILE [--efforts E]   checks the renders only (no model)
 #include <chrono>
+#include <algorithm>
 #include <charconv>
+#include <cstdarg>
 #include <cstdlib>
 #include <cstdio>
 #include <iostream>
@@ -74,6 +77,7 @@
 #include "advisor/pair.hpp"
 #include "advisor/pair_run.hpp"
 #include "advisor/reuse.hpp"
+#include "advisor/stage_output.hpp"
 #include "advisor/stage_start.hpp"
 #include "link/link.hpp"
 #include "link/secure.hpp"
@@ -86,11 +90,27 @@ using ragon::advisor::Driver;
 using ragon::advisor::GenerateConfig;
 using ragon::advisor::Glm53StageModel;
 using ragon::advisor::PairJob;
+using ragon::advisor::StageOutput;
 using ragon::advisor::StageServer;
 namespace link = ragon::link;
 
-void print_usage(std::FILE* to) {
-  std::fprintf(to,
+// As printf writes it.
+#ifdef __GNUC__
+__attribute__((format(printf, 1, 2)))
+#endif
+std::string text(const char* format, ...) {
+  va_list args, again;
+  va_start(args, format);
+  va_copy(again, args);
+  std::string s(size_t(std::max(0, std::vsnprintf(nullptr, 0, format, args))), '\0');
+  std::vsnprintf(s.data(), s.size() + 1, format, again);
+  va_end(again);
+  va_end(args);
+  return s;
+}
+
+std::string usage_text() {
+  return text(
                "usage: ragon-glm53-pair --ckpt DIR --stage 1 --layers A-B --listen [ADDR:]PORT --link-key F --link-peers F\n"
                "       ragon-glm53-pair --ckpt DIR --stage 0 --layers 0-K [--peer HOST:PORT --link-key F --link-peers F]\n"
                "         (--tokens IDS[;IDS...] --max-new N | --prompts FILE --tokenizer FILE [--efforts low,high]\n"
@@ -103,14 +123,13 @@ void print_usage(std::FILE* to) {
                "       ragon-glm53-pair --check-render --prompts FILE --tokenizer FILE [--efforts low,high]\n"
                "--weights: how both stages hold the checkpoint's BF16 matrices, bf16 as stored or w8 at 8 bits a weight;\n"
                "  default %s. w8 pays off for long answers after short prompts and takes 2.6 to 3 GiB less memory a box,\n"
-               "  but reads long prompts slower.\n",
+               "  but reads long prompts slower.",
                ragon::glm53_weight_format_name(ragon::kGlm53DefaultWeights));
 }
 
-[[noreturn]] void usage() {
-  print_usage(stderr);
-  std::exit(64);
-}
+// The arguments do not make a command: the usage goes to stderr, exit code 64.
+struct BadArguments {};
+[[noreturn]] void usage() { throw BadArguments{}; }
 
 std::string read_file(const std::string& path) {
   std::ifstream f(path, std::ios::binary);
@@ -151,12 +170,13 @@ ragon::Glm53WeightFormat weight_format(const std::map<std::string, std::string>&
 
 // The stage's reuse store, or none without --reuse-mb.
 std::unique_ptr<ragon::advisor::PrefixReuse> reuse_for(const std::map<std::string, std::string>& a,
-                                                       Glm53StageModel& st) {
+                                                       Glm53StageModel& st, StageOutput& output) {
   const size_t bytes = reuse_bytes(a);
   if (bytes == 0) return nullptr;
-  auto r = std::make_unique<ragon::advisor::PrefixReuse>(st, bytes);
-  std::fprintf(stderr, "context reuse: %zu MiB, a state every %u tokens (%.1f MB each, %zu bytes a position)\n",
-               bytes >> 20, r->stride(), st.reuse_state_bytes() / 1e6, st.reuse_kv_bytes());
+  auto r = std::make_unique<ragon::advisor::PrefixReuse>(
+      st, bytes, ragon::advisor::PrefixReuse::kStride, [&output](const std::string& line) { output.note(line); });
+  output.note(text("context reuse: %zu MiB, a state every %u tokens (%.1f MB each, %zu bytes a position)",
+               bytes >> 20, r->stride(), st.reuse_state_bytes() / 1e6, st.reuse_kv_bytes()));
   return r;
 }
 
@@ -270,7 +290,7 @@ std::chrono::seconds startup_wait(const std::map<std::string, std::string>& a) {
 }
 
 int serve(const std::map<std::string, std::string>& a, Glm53StageModel& st, int first, int stage, int sessions,
-          const nlohmann::ordered_json& checkpoint) {
+          const nlohmann::ordered_json& checkpoint, StageOutput& output) {
   if (!a.count("--listen") || st.has_embed()) usage();
   link::LinkConfig c = link_config(a, st, first, stage, checkpoint);
   std::unique_ptr<link::Link> next;
@@ -281,22 +301,23 @@ int serve(const std::map<std::string, std::string>& a, Glm53StageModel& st, int 
     next = std::make_unique<link::Link>(d);
     // Binding upstream advertises the entire remaining chain as ready for OPEN.
     if (!next->wait_up(startup_wait(a))) {
-      std::fprintf(stderr, "stage %d: downstream stage %d unavailable: %s\n", stage, stage + 1,
-                   next->stats().last_failure.c_str());
+      output.note(text("stage %d: downstream stage %d unavailable: %s", stage, stage + 1,
+                   next->stats().last_failure.c_str()));
       return 3;
     }
   }
   c.listen = true;
   ragon::advisor::host_port(a.at("--listen"), &c.host, &c.port);
   link::Link l(c);
-  std::fprintf(stderr, "stage %d listening on port %u\n", stage, unsigned(l.port()));
-  const auto reuse = reuse_for(a, st);
+  output.note(text("stage %d listening on port %u", stage, unsigned(l.port())));
+  const auto reuse = reuse_for(a, st, output);
   StageServer server(st, l, sessions, reuse.get(), next.get());
   server.run();
   return 0;
 }
 
-int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, int last, const Plan& plan) {
+int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, int last, const Plan& plan,
+          StageOutput& output) {
   std::unique_ptr<link::Link> l;
   if (!st.has_head()) {
     if (!a.count("--peer")) usage();
@@ -305,19 +326,18 @@ int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, int 
     l = std::make_unique<link::Link>(c);
   }
   const auto up_wait = startup_wait(a);
-  FILE* out = plan.out ? plan.out.get() : stdout;
   const auto start = std::chrono::steady_clock::now();
   const double max_seconds = a.count("--max-seconds") ? std::stod(a.at("--max-seconds")) : 0;
-  const auto reuse = reuse_for(a, st);
+  const auto reuse = reuse_for(a, st, output);
   Driver d(st, l.get(), reuse.get());
   GenerateConfig g;
   g.confirm_admission = a.count("--stage-cuts") != 0;
   g.stop = plan.run.at("stop").get<std::vector<uint32_t>>();
-  const auto stream = ragon::advisor::AnswerStream::asked(std::cout, plan.out != nullptr, "ragon-glm53-pair");
-  if (stream) g.on_token = [&](uint32_t id) { stream->token(id); };
-  std::fprintf(stderr, "stop set:");
-  for (uint32_t s : g.stop) std::fprintf(stderr, " %u", s);
-  std::fprintf(stderr, "%s\n", g.stop.empty() ? " none (every answer runs to --max-new)" : "");
+  const bool stream = StageOutput::ids_asked(plan.out != nullptr);
+  if (stream) g.on_token = [&](uint32_t id) { output.token(id); };
+  std::string stops;
+  for (uint32_t t : g.stop) stops += " " + std::to_string(t);
+  output.note("stop set:" + (stops.empty() ? " none (every answer runs to --max-new)" : stops));
   int failed = 0;
   int left = 0;
   for (const PairJob& j : plan.jobs) {
@@ -330,8 +350,8 @@ int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, int 
       continue;
     }
     if (l && !l->wait_up(up_wait)) {
-      std::fprintf(stderr, "the link is still down after %llds: %s\n", (long long)up_wait.count(),
-                   l->stats().last_failure.c_str());
+      output.note(text("the link is still down after %llds: %s", (long long)up_wait.count(),
+                   l->stats().last_failure.c_str()));
     }
     g.max_new = j.max_new;
     g.draft = uint32_t(draft_tokens(a));
@@ -339,7 +359,7 @@ int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, int 
     const Answer r = d.generate(j.tokens, g);
     auto o = ragon::advisor::answer_line(j, plan.run, r);
     if (r.end == Answer::End::kFailed) {
-      std::fprintf(stderr, "%s\n", o.dump().c_str());
+      output.note(o.dump());
       ++failed;
       if (stream) break;
       continue;
@@ -351,41 +371,35 @@ int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, int 
       o["accepted"] = r.accepted;
       o["proposed"] = r.proposed;
     }
-    if (stream) {
-      if (!stream->line(o.dump())) break;
-    } else {
-      std::fprintf(out, "%s\n", o.dump().c_str());
-      std::fflush(out);
+    if (plan.out) {
+      std::fprintf(plan.out.get(), "%s\n", o.dump().c_str());
+      std::fflush(plan.out.get());
+    } else if (!output.answer(o.dump())) {
+      break;
     }
-    std::fprintf(stderr, "%s %s: %zu prompt tokens, %zu generated (%s), prefill %.0f ms, decode %.1f tok/s\n",
+    output.note(text("%s %s: %zu prompt tokens, %zu generated (%s), prefill %.0f ms, decode %.1f tok/s",
                  j.id.c_str(), j.effort.c_str(), j.tokens.size(), r.tokens.size(), o["end"].get<std::string>().c_str(),
-                 r.prefill_ms, r.tokens.size() > 1 ? (r.tokens.size() - 1) * 1000.0 / r.decode_ms : 0.0);
-  }
-  if (stream && !stream->finish()) {
-    std::fprintf(stderr, "ragon-glm53-pair: the caller stopped reading before the end\n");
-    ++failed;
+                 r.prefill_ms, r.tokens.size() > 1 ? (r.tokens.size() - 1) * 1000.0 / r.decode_ms : 0.0));
   }
   if (reuse) {
-    std::fprintf(stderr, "context reuse: %llu resumes, %llu prompt positions not computed, store %.2f of %.2f GiB\n",
+    output.note(text("context reuse: %llu resumes, %llu prompt positions not computed, store %.2f of %.2f GiB",
                  (unsigned long long)reuse->restores(), (unsigned long long)reuse->restored_tokens(),
-                 reuse->bytes() / double(1 << 30), reuse->budget() / double(1 << 30));
+                 reuse->bytes() / double(1 << 30), reuse->budget() / double(1 << 30)));
   }
-  if (left) std::fprintf(stderr, "--max-seconds reached: %d answers left for the next run\n", left);
+  if (left) output.note(text("--max-seconds reached: %d answers left for the next run", left));
   return failed ? 3 : left ? 4 : 0;
 }
 
-}  // namespace
-
-int main(int argc, char** argv) {
+int run(int argc, char** argv, StageOutput& output) {
   std::map<std::string, std::string> a;
   for (int i = 1; i < argc; ++i) {
     const std::string k = argv[i];
-    if (k.rfind("--", 0) != 0) usage();
+    if (k.rfind("--", 0) != 0) return output.note(usage_text()), 64;
     const bool value = i + 1 < argc && std::string(argv[i + 1]).rfind("--", 0) != 0;
     a[k] = value ? argv[++i] : "";
   }
   if (a.count("--help")) {
-    print_usage(stdout);
+    std::printf("%s\n", usage_text().c_str());
     return 0;
   }
   // Every option is one this tool reads: decoding is greedy only, so a sampling option (--temperature, --top-p) would
@@ -397,8 +411,8 @@ int main(int argc, char** argv) {
       "--tokens", "--up-wait", "--weights"};
   for (const auto& [k, v] : a) {
     if (kOptions.count(k)) continue;
-    std::fprintf(stderr, "ragon-glm53-pair: unknown option %s (decoding is greedy only: no sampling options)\n",
-                 k.c_str());
+    output.note(text("ragon-glm53-pair: unknown option %s (decoding is greedy only: no sampling options)",
+                 k.c_str()));
     return 64;
   }
   try {
@@ -452,7 +466,7 @@ int main(int argc, char** argv) {
       try {
         plan = plan_for(a, last, max_chunk, checkpoint.identity);
       } catch (const ragon::advisor::RunMismatch& e) {
-        std::fprintf(stderr, "ragon-glm53-pair: refused: %s\n", e.what());
+        output.note(text("ragon-glm53-pair: refused: %s", e.what()));
         return 5;
       }
     }
@@ -467,26 +481,37 @@ int main(int argc, char** argv) {
     const size_t planned = start.plan();
     const std::string why = memory.refuse_stage_load(planned);
     if (!why.empty()) {
-      std::fprintf(stderr, "ragon-glm53-pair: refused: %s\n", why.c_str());
+      output.note(text("ragon-glm53-pair: refused: %s", why.c_str()));
       return ragon::advisor::kLowMemoryExit;
     }
-    std::fprintf(stderr, "stage %d: plans %.2f GiB (%d conversations, %s weights)\n", stage,
-                 planned / double(1 << 30), sessions, ragon::glm53_weight_format_name(start.weights));
+    output.note(text("stage %d: plans %.2f GiB (%d conversations, %s weights)", stage,
+                 planned / double(1 << 30), sessions, ragon::glm53_weight_format_name(start.weights)));
     if (a.count("--preflight-only")) return 0;
     const ragon::advisor::MemoryWatchdog guard(memory);  // from before the first weight load to the end of the run
     const auto t0 = std::chrono::steady_clock::now();
     Glm53StageModel st(start.dir, first, last, max_chunk, start.max_context, start.weights, stage, start.shards,
                        start.draft, start.reuse_bytes > 0, sessions);
-    std::fprintf(stderr, "stage %d: layers %d-%d of %d%s%s loaded in %.1f s, %.2f GB per conversation\n", stage, first,
+    output.note(text("stage %d: layers %d-%d of %d%s%s loaded in %.1f s, %.2f GB per conversation", stage, first,
                  last, st.layers(), st.has_embed() ? ", embedding" : "", st.has_head() ? ", head" : "",
                  std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
-                 st.session_bytes() / 1e9);
-    return stage == 0 ? drive(a, st, last, plan) : serve(a, st, first, stage, sessions, checkpoint.identity);
+                 st.session_bytes() / 1e9));
+    return stage == 0 ? drive(a, st, last, plan, output)
+                      : serve(a, st, first, stage, sessions, checkpoint.identity, output);
+  } catch (const BadArguments&) {
+    output.note(usage_text());
+    return 64;
   } catch (const ragon::advisor::Usage& e) {
-    std::fprintf(stderr, "ragon-glm53-pair: %s\n", e.what());
+    output.note(text("ragon-glm53-pair: %s", e.what()));
     return 64;
   } catch (const std::exception& e) {
-    std::fprintf(stderr, "ragon-glm53-pair: %s\n", e.what());
+    output.note(text("ragon-glm53-pair: %s", e.what()));
     return 2;
   }
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  StageOutput output("ragon-glm53-pair", std::cout, std::cerr);
+  return output.end(run(argc, argv, output));  // end() waits for a reader, with the model and the link gone
 }

@@ -15,7 +15,8 @@
 // it listens only once the stages after it are there. Stage 0 prints a JSON line per answer (pair_run.hpp, answer_line),
 // or appends it to --out, where answers of the same run are kept and not asked again; a failed one goes to `err` and the
 // next prompt runs when the chain is whole again. With RAGON_ADVISOR_STREAM_IDS=1 and no --out each token id is printed on
-// a line of its own as soon as it is there, before its answer's line; a failed answer then ends the run (AnswerStream).
+// a line of its own as soon as it is there, before its answer's line; a failed answer then ends the run
+// (stage_output.hpp, which also says what becomes of a reader that does not read).
 #pragma once
 
 #include <functional>
@@ -37,8 +38,8 @@ using OpenPrompts = std::function<PromptIds(const std::string& tokenizer_json)>;
 
 // `memory` and `open` as for stage_command. A serving stage returns only by an exception or a refusal: it is ended by a
 // signal. Exit codes: 0; 1 for a checkpoint, key or link that cannot be used; 3 when an answer failed, the next stage
-// did not come up in time or a stream's reader left or read nothing for 5 minutes (AnswerStream); 5 when --out holds another run's answers or is being written, or a prompt's render is not the
-// one its file names; 64 for bad arguments, before anything is opened; kLowMemoryExit (75) when the stage is refused or runs short of memory.
+// did not come up in time, or the reader of `out` left or read nothing for 5 minutes (stage_output.hpp); 5 when --out
+// holds another run's answers or is being written, or a prompt's render is not the one its file names; 64 for bad arguments, before anything is opened; kLowMemoryExit (75) when the stage is refused or runs short of memory.
 int chain_command(const std::vector<std::string>& args, const StageMemoryPolicy& memory,
                   const std::function<std::unique_ptr<StageRunner>()>& open, const OpenPrompts& prompts, std::ostream& out,
                   std::ostream& err);
