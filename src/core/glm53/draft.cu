@@ -70,8 +70,8 @@ void amax_bf16(const gpu::bf16* x, size_t n, float* out, gpu::Stream s) {
 
 void first_nonfinite(const float* x, int n, int* at, gpu::Stream s) {
   if (n < 1) throw std::invalid_argument("glm53 first_nonfinite: no values");
-  if (gpu::memset_async(at, 0x7f, sizeof *at, s) != gpu::kSuccess)
-    throw std::runtime_error("glm53 first_nonfinite: memset");
+  if (const gpu::Error e = gpu::memset_async(at, 0x7f, sizeof *at, s); e != gpu::kSuccess)
+    gpu::throw_error(e, "glm53 first_nonfinite: memset");
   launch_kernel("glm53_first_nonfinite", nonfinite_kernel, dim3(static_cast<unsigned>(std::min((n + 255) / 256, 256))),
                 dim3(256), 0, s, reinterpret_cast<const uint32_t*>(x), n, at);
 }
