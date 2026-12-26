@@ -74,7 +74,7 @@ class Mailboxes {
 
   void deliver(link::Message m) {
     const auto it = boxes_.find(m.h.session);
-    if (it == boxes_.end()) return;
+    if (it == boxes_.end() || it->second.lost) return;
     try {
       it->second.unread.push_back(std::move(m));
     } catch (const std::bad_alloc&) {

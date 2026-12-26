@@ -90,6 +90,7 @@ namespace {
 using ragon::advisor::Answer;
 using ragon::advisor::Driver;
 using ragon::advisor::GenerateConfig;
+using ragon::advisor::PairSettings;
 using ragon::advisor::Glm53StageModel;
 using ragon::advisor::PairJob;
 using ragon::advisor::StageOutput;
@@ -206,9 +207,9 @@ std::vector<int> stage_cuts(const std::string& value) {
 }
 
 // The settings both stages must share; `cut` is stage 1's first layer.
-ragon::advisor::PairSettings pair_settings(const std::map<std::string, std::string>& a, int cut, int max_chunk,
-                                           const nlohmann::ordered_json& checkpoint) {
-  ragon::advisor::PairSettings s;
+PairSettings pair_settings(const std::map<std::string, std::string>& a, int cut, int max_chunk,
+                           const nlohmann::ordered_json& checkpoint, int draft) {
+  PairSettings s;
   s.ckpt = checkpoint;
   s.cut = cut;
   s.layers = config_layers(a.at("--ckpt"));
@@ -216,20 +217,21 @@ ragon::advisor::PairSettings pair_settings(const std::map<std::string, std::stri
   s.weights = weight_format(a);
   s.chunk = uint32_t(max_chunk);
   s.reuse_bytes = reuse_bytes(a);
-  s.draft = a.count("--draft") ? std::stoi(a.at("--draft")) : 0;
-  s.conversations = a.count("--conversations") ? std::stoi(a.at("--conversations")) : 1;
+  s.draft = draft;
+  if (a.count("--conversations"))
+    s.conversations = int(ragon::advisor::whole_number(
+        "--conversations", a.at("--conversations"), StageServer::kMaxSessions, 1));
   return s;
 }
 
-link::LinkConfig link_config(const std::map<std::string, std::string>& a, const Glm53StageModel& st, int cut,
-                             uint32_t stage, const nlohmann::ordered_json& checkpoint, bool next_peer = false) {
+link::LinkConfig link_config(const std::map<std::string, std::string>& a, const Glm53StageModel& st, uint32_t stage,
+                             const PairSettings& settings, bool next_peer = false) {
   if (!a.count("--link-key") || !a.count("--link-peers")) usage();
   link::LinkConfig c;
   c.key = link::load_own_key(a.at("--link-key"));
   c.pinned = link::load_pinned_keys(a.at(next_peer ? "--next-link-peers" : "--link-peers"));
   // Both stages must run the same binary with the same settings: HELLO refuses anything else.
   c.me.build = "ragon-glm53-pair " + ragon::advisor::file_sha256(ragon::advisor::image_path()).substr(0, 16);
-  const auto settings = pair_settings(a, cut, int(st.max_rows()), checkpoint);
   c.me.manifest = ragon::advisor::link_manifest(settings);
   if (!settings.stage_cuts.empty()) c.me.stages = uint32_t(settings.stage_cuts.size() + 1);
   c.me.row_bytes = st.row_bytes();
@@ -274,7 +276,7 @@ struct Plan {
   std::shared_ptr<FILE> out;  // --out, locked for the whole run; none: stdout
 };
 
-Plan plan_for(const std::map<std::string, std::string>& a, int last, int max_chunk, const nlohmann::ordered_json& checkpoint) {
+Plan plan_for(const std::map<std::string, std::string>& a, const PairSettings& settings) {
   Plan p;
   p.jobs = jobs_from(a);
   ragon::advisor::check_renders(p.jobs, " (--check-render lists them)");
@@ -284,11 +286,10 @@ Plan plan_for(const std::map<std::string, std::string>& a, int last, int max_chu
     if (!force) throw std::runtime_error("cannot read " + a.at("--force"));
     p.jobs = ragon::advisor::forced_jobs(p.jobs, force);
   }
-  p.run = ragon::advisor::run_identity(pair_settings(a, last + 1, max_chunk, checkpoint),
-                                       ragon::advisor::file_sha256(ragon::advisor::image_path()));
+  p.run = ragon::advisor::run_identity(settings, ragon::advisor::file_sha256(ragon::advisor::image_path()));
   p.run["stop"] = ragon::advisor::stop_set(a.at("--ckpt"));
   if (a.count("--force")) p.run["force"] = ragon::advisor::file_sha256(a.at("--force"));
-  if (const int draft = draft_tokens(a)) p.run["draft"] = draft;
+  if (settings.draft) p.run["draft"] = settings.draft;
   if (a.count("--out")) {
     auto out = ragon::advisor::resume_answers(a.at("--out"), p.run, p.jobs);
     p.out = std::move(out.file);
@@ -301,14 +302,14 @@ std::chrono::seconds startup_wait(const std::map<std::string, std::string>& a) {
   return std::chrono::seconds(a.count("--up-wait") ? std::stoi(a.at("--up-wait")) : 900);
 }
 
-int serve(const std::map<std::string, std::string>& a, Glm53StageModel& st, int first, int stage, int sessions,
-          const nlohmann::ordered_json& checkpoint, StageOutput& output) {
+int serve(const std::map<std::string, std::string>& a, Glm53StageModel& st, int stage, int sessions,
+          const PairSettings& settings, StageOutput& output) {
   if (!a.count("--listen") || st.has_embed()) usage();
-  link::LinkConfig c = link_config(a, st, first, stage, checkpoint);
+  link::LinkConfig c = link_config(a, st, stage, settings);
   std::unique_ptr<link::Link> next;
   if (!st.has_head()) {
     if (!a.count("--stage-cuts") || !a.count("--peer") || !a.count("--next-link-peers")) usage();
-    auto d = link_config(a, st, first, stage, checkpoint, true);
+    auto d = link_config(a, st, stage, settings, true);
     ragon::advisor::host_port(a.at("--peer"), &d.host, &d.port);
     next = std::make_unique<link::Link>(d);
     // Binding upstream advertises the entire remaining chain as ready for OPEN.
@@ -328,12 +329,13 @@ int serve(const std::map<std::string, std::string>& a, Glm53StageModel& st, int 
   return 0;
 }
 
-int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, int last, const Plan& plan,
-          int conversations, StageOutput& output) {
+int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, const Plan& plan,
+          const PairSettings& settings, StageOutput& output) {
+  const int conversations = settings.conversations;
   std::unique_ptr<link::Link> l;
   if (!st.has_head()) {
     if (!a.count("--peer")) usage();
-    link::LinkConfig c = link_config(a, st, last + 1, 0, plan.run.at("ckpt"));
+    link::LinkConfig c = link_config(a, st, 0, settings);
     ragon::advisor::host_port(a.at("--peer"), &c.host, &c.port);
     l = std::make_unique<link::Link>(c);
   }
@@ -346,6 +348,8 @@ int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, int 
   g.confirm_admission = a.count("--stage-cuts") != 0;
   g.stop = plan.run.at("stop").get<std::vector<uint32_t>>();
   const bool stream = StageOutput::ids_asked(plan.out != nullptr);
+  if (conversations > 1 && !plan.out) g.cancel = &output.reader_gone();
+  g.draft = uint32_t(settings.draft);
   if (stream) g.on_token = [&](uint32_t id) { output.token(id); };
   std::string stops;
   for (uint32_t t : g.stop) stops += " " + std::to_string(t);
@@ -357,7 +361,7 @@ int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, int 
   // Each conversation takes the next question in the file's order; the answers are written as they end.
   const auto converse = [&](GenerateConfig g) {
     std::unique_lock lk(mu);
-    while (next < plan.jobs.size()) {
+    while (next < plan.jobs.size() && !(g.cancel && *g.cancel)) {
       const PairJob& j = plan.jobs[next++];
       // Answers already in --out (of this run's identity: plan_for) are kept: a run stopped by --max-seconds or a
       // failure resumes.
@@ -373,7 +377,6 @@ int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, int 
                          l->stats().last_failure.c_str()));
       }
       g.max_new = j.max_new;
-      g.draft = uint32_t(draft_tokens(a));
       g.forced = j.forced.value_or(std::vector<uint32_t>{});
       const std::chrono::duration<double, std::milli> started = std::chrono::steady_clock::now() - start;
       const Answer r = d.generate(j.tokens, g);
@@ -454,10 +457,11 @@ int run(int argc, char** argv, StageOutput& output) {
       const char* value = std::getenv(name);
       return value && std::string(value) == "1";
     };
+    const int draft = draft_tokens(a);
     if (a.count("--stage-cuts")) {
       const auto cuts = stage_cuts(a.at("--stage-cuts"));
       // A split confirms its admission before it computes, and the driver confirms none with drafts.
-      if (draft_tokens(a) > 0)
+      if (draft > 0)
         throw std::invalid_argument("--draft with --stage-cuts is refused: a split does not speculate");
       // The Mac chain is a preview of three or more stages with its own switch and its own endpoint rule below. With
       // that switch off, or with one cut, a split runs under the shared switch alone.
@@ -489,19 +493,18 @@ int run(int argc, char** argv, StageOutput& output) {
       throw std::invalid_argument("--stage-manifest needs a file and shared stage cuts");
     const auto checkpoint = ragon::advisor::stage_checkpoint(a.at("--ckpt"), a.count("--stage-cuts") ? stage : -1,
         a.count("--stage-manifest") ? a.at("--stage-manifest") : "");
+    auto settings = pair_settings(a, stage == 0 ? last + 1 : first, max_chunk, checkpoint.identity, draft);
+    const int conversations = settings.conversations;
     Plan plan;
     if (stage == 0) {
       try {
-        plan = plan_for(a, last, max_chunk, checkpoint.identity);
+        plan = plan_for(a, settings);
       } catch (const ragon::advisor::RunMismatch& e) {
         output.note(text("ragon-glm53-pair: refused: %s", e.what()));
         return 5;
       }
     }
-    const int conversations = a.count("--conversations") ? std::stoi(a.at("--conversations")) : 1;
     if (a.count("--conversations")) {
-      if (conversations < 1 || conversations > int(StageServer::kMaxSessions))
-        throw std::invalid_argument("--conversations takes 1 to " + std::to_string(StageServer::kMaxSessions));
       if (conversations > 1 && a.count("--stage-cuts"))
         throw std::invalid_argument("--conversations with --stage-cuts is refused: a split holds one conversation");
       if (conversations > 1 && !enabled("RAGON_ADVISOR_BATCHING"))
@@ -510,9 +513,9 @@ int run(int argc, char** argv, StageOutput& output) {
         throw std::invalid_argument("--conversations with RAGON_ADVISOR_STREAM_IDS=1 is refused without --out: the ids of several answers would be mixed");
     }
     ragon::advisor::StageStart start{.dir = a.at("--ckpt"), .stage = stage, .first = first, .last = last,
-                                     .max_chunk = max_chunk, .weights = weight_format(a), .shards = checkpoint.shards,
-                                     .draft = draft_tokens(a),
-                                     .reuse_bytes = reuse_bytes(a), .split = a.count("--stage-cuts") != 0};
+                                     .max_chunk = max_chunk, .weights = settings.weights, .shards = checkpoint.shards,
+                                     .draft = draft,
+                                     .reuse_bytes = settings.reuse_bytes, .split = a.count("--stage-cuts") != 0};
     if (a.count("--max-context")) start.max_context = std::stoi(a.at("--max-context"));
     start.conversations = conversations;
     const int sessions = start.sessions();
@@ -535,8 +538,9 @@ int run(int argc, char** argv, StageOutput& output) {
                  last, st.layers(), st.has_embed() ? ", embedding" : "", st.has_head() ? ", head" : "",
                  std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
                  st.session_bytes() / 1e9));
-    return stage == 0 ? drive(a, st, last, plan, conversations, output)
-                      : serve(a, st, first, stage, sessions, checkpoint.identity, output);
+    settings.chunk = st.max_rows();
+    return stage == 0 ? drive(a, st, plan, settings, output)
+                      : serve(a, st, stage, sessions, settings, output);
   } catch (const BadArguments&) {
     output.note(usage_text());
     return 64;

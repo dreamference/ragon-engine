@@ -599,10 +599,10 @@ class StageCli(unittest.TestCase):
         dirs = self.stores(2, "full")
         launch = self.launcher(dirs, [2])
         for stage, value, why in [
-            (0, "0", "takes 1 to 4"),
-            (0, "5", "takes 1 to 4"),
+            (0, "0", "a whole number from 1 to 4"),
+            (0, "5", "a whole number from 1 to 4"),
             (0, "2", "--conversations with --stage-cuts is refused"),
-            (1, "5", "takes 1 to 4"),
+            (1, "5", "a whole number from 1 to 4"),
             (1, "2", "--conversations with --stage-cuts is refused"),
         ]:
             with self.subTest(stage=stage, value=value):
