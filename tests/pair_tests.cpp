@@ -7803,6 +7803,54 @@ void test_together_order() {
 }
 
 // More questions than places: the rest wait and are answered, none fails.
+// A reads the shared link for both requests. Only B loses an ACK when its unread queue must grow.
+void test_mailbox_lost_reply() {
+  const OwnKey k0 = key(), k1 = key();
+  Link peer(config(1, true, k1, k0, 0));
+  Link reader(config(0, false, k0, k1, peer.port()));
+  if (!reader.wait_up(Ms(3000))) return expect(false, "mailbox: link up");
+  const auto epoch = reader.epoch();
+  Mailboxes boxes(reader);
+  uint32_t a, b;
+  Header open;
+  open.kind = Kind::Open;
+  if (boxes.open(epoch, open, {}, &a) != Code::kNone || boxes.open(epoch, open, {}, &b) != Code::kNone)
+    return expect(false, "mailbox: both requests opened");
+  {
+    std::lock_guard lock(reader.*Private<std::mutex Link::*>::get());
+    auto& events = reader.*Private<std::list<Event> Link::*>::get();
+    auto queue = [&](uint32_t session, Kind kind, uint64_t step) {
+      auto& event = events.emplace_back();
+      event.epoch = epoch;
+      event.msg.h.session = session;
+      event.msg.h.kind = kind;
+      event.msg.h.step = step;
+    };
+    for (unsigned i = 0; i < 128; ++i) queue(b, Kind::Ack, i);
+    queue(b, Kind::Token, 128);
+    queue(a, Kind::Token, 0);
+  }
+  Message msg;
+  const auto until = Mailboxes::Clock::now() + Ms(3000);
+  const int before = g_fail_fired;
+  g_fail_thread = std::this_thread::get_id();
+  g_fail_nth = 1;
+  const bool received = boxes.take(a, epoch, until, &msg);
+  Spared::calm();
+  expect(received && msg.h.session == a && msg.h.kind == Kind::Token && g_fail_fired == before + 1,
+         "mailbox: sibling gets its own reply despite a failed allocation");
+  unsigned prefix = 0;
+  try {
+    while (boxes.take(b, epoch, until, &msg)) {
+      if (msg.h.kind != Kind::Ack || msg.h.step != prefix++)
+        return expect(false, "mailbox: delivered a reply after losing an ACK");
+    }
+    expect(false, "mailbox: did not report the lost ACK");
+  } catch (const std::bad_alloc&) {
+    expect(prefix < 128, "mailbox: only ACKs preceding the loss may be delivered");
+  }
+}
+
 void test_together_places() {
   std::atomic<int> most{0};
   Together* self = nullptr;
@@ -7997,6 +8045,7 @@ int main(int argc, char** argv) {
                {"together-cancel", test_together_cancel}, {"together-cancel-queued", test_together_cancel_queued},
                {"together-order", test_together_order},
                {"together-chunks-ahead", test_together_chunks_ahead}, {"together-places", test_together_places},
+               {"mailbox-lost-reply", test_mailbox_lost_reply},
                {"together-failures", test_together_failures}, {"together-reuse", test_together_reuse},
                {"together-drafts-reuse", test_together_drafts_reuse},
                {"together-single", test_together_single}};
