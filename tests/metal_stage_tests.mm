@@ -23,6 +23,7 @@
 #include <utility>
 #include <vector>
 
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include "advisor/mac_stage_run.hpp"
@@ -155,7 +156,8 @@ void device_messages(Queue& q) {
   std::string warning;
   q.messages.sink = [&](const std::string& line) { warning = line; };
   const size_t refused = Queue::wire_refused_bytes;
-  check(!Queue::wire(nullptr, 1, q.messages) && warning.find("metal: memory not locked") == 0,
+  // A range that wraps the address space is invalid; on Darwin mlock(nullptr, 1) can succeed.
+  check(!Queue::wire(MAP_FAILED, size_t(::getpagesize()), q.messages) && warning.find("metal: memory not locked") == 0,
         "an un-lockable page is reported through the queue's diagnostics");
   id<MTLCommandBuffer> unfinished = nil;
   try {
