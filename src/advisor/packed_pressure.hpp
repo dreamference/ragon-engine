@@ -9,8 +9,8 @@ namespace ragon::advisor {
 // The driver rounds up about 65 separate buffers: 1.3 MB in all if it rounds to 64 KiB, 69 MB if it rounds to 2 MiB.
 inline constexpr long kDriverMarginMb = 64;
 inline constexpr long kPinnedWindowsMb = 256;  // four upload windows of 64 MiB
-// What the GPU runtime may take of shared memory for itself with its first allocations. 7,643,136 bytes is all that a
-// Radeon 8060S showed above one pinned 64 MiB window, a 1 GiB device fill included.
+// What the GPU runtime may take of shared memory for itself with its first allocations. NOT MEASURED apart, so the bound
+// is provisional: 7,643,136 bytes is all that a Radeon 8060S showed above one 64 MiB window, a 1 GiB device fill included.
 inline constexpr size_t kRuntimeSharedBytes = size_t(8) << 20;
 
 struct PackedPressure {
