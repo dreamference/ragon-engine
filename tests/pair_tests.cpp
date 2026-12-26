@@ -720,20 +720,23 @@ net::Socket tcp_socket() {
 struct Stage1 {
   std::unique_ptr<Link> link;
   Standin model;
+  size_t conversations;  // --conversations of this stage
   std::unique_ptr<PrefixReuse> reuse;  // with reuse_bytes > 0
   std::unique_ptr<StageServer> server;
   std::thread thread;
   Stage1(const OwnKey& k1, const OwnKey& k0, uint16_t port, uint32_t chunk, bool skip_first = false,
          std::chrono::microseconds per_run = {}, size_t reuse_bytes = 0, uint32_t stride = 0, Drafter drafter = {},
-         std::function<void(const StageServer&)> on_run = {}, Link::Decode decode_in = decode)
+         std::function<void(const StageServer&)> on_run = {}, Link::Decode decode_in = decode, size_t at_once = 1)
       : link(std::make_unique<Link>(config(1, true, k1, k0, port), SSL_write, decode_in)),
-        model(1, 1, chunk, skip_first, per_run, std::move(drafter)) {
+        model(1, 1, chunk, skip_first, per_run, std::move(drafter)), conversations(at_once) {
     if (reuse_bytes) reuse = std::make_unique<PrefixReuse>(model, reuse_bytes, stride);
     server = std::make_unique<StageServer>(model, *link, places(), reuse.get());
     if (on_run) model.set_on_run([this, on_run] { on_run(*server); });
     thread = std::thread([this] { server->run(); });
   }
-  size_t places() const { return StageServer::sessions_for(model.max_draft() > 0, reuse != nullptr); }
+  size_t places() const {  // as StageStart::sessions()
+    return std::max(conversations, StageServer::sessions_for(model.max_draft() > 0, reuse != nullptr));
+  }
   // The acceptor looks for the end every 100 ms while nobody connects. A connection that says nothing has it in a
   // handshake, which stop() cuts at once: the sweeps end a few hundred pairs.
   ~Stage1() {
@@ -2258,6 +2261,18 @@ void test_weights_setting() {
   expect(read_answered(same, run_identity(w8, "aa")).size() == 1, "weights: a resume with the same setting is kept");
   expect(refused([&] { std::istringstream in(line.dump()); read_answered(in, run_identity(bf16, "aa")); }, "weights"),
          "weights: a resume with the other setting is refused");
+  // Four questions at once with drafts and a store are more than stage 1 holds by itself: both stages must say so. Up to
+  // what it holds, stage 0 alone does.
+  PairSettings four = bf16;
+  four.draft = 3, four.reuse_bytes = 1 << 20, four.conversations = 4;
+  PairSettings one = four, two = four, plain = four, plain_one = one;
+  one.conversations = 1, two.conversations = 2;
+  plain.reuse_bytes = plain_one.reuse_bytes = 0, plain_one.conversations = 1;
+  expect(connects(four, four, &why), "conversations: both stages with four connect (" + why + ")");
+  expect(!connects(four, one, &why) && why.find("manifest") != std::string::npos,
+         "conversations: four on stage 0 alone are refused (" + why + ")");
+  expect(connects(two, one, &why) && connects(plain, plain_one, &why),
+         "conversations: as many as stage 1 holds by itself need no word to it (" + why + ")");
   // A shared split names every cut and the chunk beside the weights; the Spark pair's record has no such key.
   PairSettings cuts = bf16;
   cuts.stage_cuts = {8, 24};
@@ -7108,7 +7123,7 @@ struct Together {
   Together(uint32_t places, Drafter drafter = {}, size_t reuse_bytes = 0, std::chrono::microseconds per_run = {},
            std::function<void()> on_run = {}, std::chrono::microseconds per_run1 = {})
       : s1(k1, k0, 0, kChunk, false, per_run1.count() ? per_run1 : per_run, reuse_bytes ? size_t(1) << 20 : 0,
-           reuse_bytes ? kReuseStride : 0, std::move(drafter)),
+           reuse_bytes ? kReuseStride : 0, std::move(drafter), {}, decode, places),
         dial(config(0, false, k0, k1, s1.link->port()),
              [](SSL* ssl, const void* p, int n) {
                while (g_hold_writes) {
@@ -7408,6 +7423,34 @@ void test_together_reuse() {
   }
 }
 
+// Drafts and the store together, two and four at once: stage 1 holds two conversations by itself then, and as many as
+// both stages were told to answer. Each answer is the undrafted one, with drafts kept and dropped, from the shared prefix.
+void test_together_drafts_reuse() {
+  const auto base = prompt_of(40, 71);
+  std::vector<Question> qs;
+  for (uint32_t i = 0; i < 4; ++i) {
+    auto p = base;
+    const auto tail = prompt_of(9 + 8 * i, 72 + i);
+    p.insert(p.end(), tail.begin(), tail.end());
+    qs.push_back({p, 60 + 20 * i, 3});
+  }
+  for (const uint32_t n : {2u, 4u}) {
+    const std::string name = "together, drafts and reuse, " + std::to_string(n) + " at once: ";
+    Together t(n, mixed_of(qs), size_t(1) << 20, kRun);
+    expect(t.s1.places() == n, name + "stage 1 holds them all");
+    t.ask({base, 3, 3}).get();  // drafted: a point without the draft layer's state serves no drafted answer
+    const auto got = t.all({qs.begin(), qs.begin() + n});
+    for (size_t i = 0; i < n; ++i) {
+      const std::string at = name + "answer " + std::to_string(i);
+      expect(got[i].tokens == standin::reference(kModel, qs[i].prompt, qs[i].max_new),
+             at + " has the undrafted tokens (" + got[i].why + ")");
+      expect(got[i].reused == 40 && got[i].accepted > 0 && got[i].accepted < got[i].drafted,
+             at + " resumes at the shared prefix, and keeps and drops drafts");
+    }
+    expect(t.empty(), name + "both stages closed every session");
+  }
+}
+
 // One process that holds every layer: no link, the same turns.
 void test_together_single() {
   for (const uint32_t draft : {0u, 3u}) {
@@ -7491,6 +7534,7 @@ int main(int argc, char** argv) {
                {"together-order", test_together_order},
                {"together-chunks-ahead", test_together_chunks_ahead}, {"together-places", test_together_places},
                {"together-failures", test_together_failures}, {"together-reuse", test_together_reuse},
+               {"together-drafts-reuse", test_together_drafts_reuse},
                {"together-single", test_together_single}};
   int ran = 0;
   for (const Case& c : cases) {
