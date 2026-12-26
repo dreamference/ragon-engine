@@ -21,8 +21,9 @@ namespace ragon::advisor {
 
 // How long a stage's program puts up with a caller that is there but does not read.
 struct StreamLimits {
-  // What may wait for the caller, never more. The largest answer at the default 65,536-token context is under 4 MiB, ids
-  // and record together, so one whole answer always fits, read or not.
+  // What may wait for the caller; only one message that is larger than this by itself may wait on top of it (offer). The
+  // largest answer at the default 65,536-token context is under 4 MiB, ids and record together, so one whole answer
+  // always fits, read or not.
   size_t bytes = 0;
   // How long the caller may take not one byte while something waits for it.
   std::chrono::milliseconds stall{};
@@ -57,13 +58,17 @@ class AnswerStream {
   void token(uint32_t id);
   // Waits for room where the queue is full. False: nobody reads any more.
   bool line(const std::string& text);
-  // The same without waiting: a line that finds no room is dropped, and false.
+  // The same without waiting: a line that finds no room is left out, and false. One that is larger than the limit would
+  // never find room, so it is taken unless more than the limit waits already: at most the limit and one such line wait.
   bool offer(const std::string& text);
+  // How many lines offer() left out.
+  size_t left_out();
   // Returns when all is written, or false: the reader was gone or given up before the end.
   bool finish();
 
  private:
   bool put(const std::string& text, bool wait);
+  void grow(size_t size);
   void write();
   void watch();
   std::ostream& out_;
@@ -72,9 +77,11 @@ class AnswerStream {
   const ReaderView view_;
   std::mutex mu_;
   std::condition_variable changed_;
-  const std::unique_ptr<char[]> ring_;  // limits_.bytes long, and never touched before it is needed
+  size_t size_;                         // of the ring: limits_.bytes, or more once a larger line was offered
+  std::unique_ptr<char[]> ring_;        // never touched before it is needed
   size_t head_ = 0, waiting_ = 0;       // the bytes not yet written: where they start in the ring, and how many
   uint64_t written_ = 0;                // writes that returned
+  size_t left_out_ = 0;
   bool ended_ = false, gone_ = false, lost_ = false, given_up_ = false;
   std::thread writer_, watcher_;
 };
@@ -91,7 +98,8 @@ class StageOutput {
   void token(uint32_t id) { out_.token(id); }
   // An answer's line on stdout. False: nobody reads any more, and the run must end.
   bool answer(const std::string& line) { return out_.line(line); }
-  // A line on stderr. It never waits: with 8 MiB of messages unread it is dropped.
+  // A line on stderr. It never waits: with 8 MiB of messages unread it is left out, and end() says how many were. A failed
+  // answer's record, which holds the prompt's id of any length, reaches a caller that reads.
   void note(const std::string& line) { err_.offer(line); }
   // The last call, when the model and the link are gone: waits until all is read. Returns the program's exit code, kLostExit
   // in place of `code` when an answer did not reach its reader.
