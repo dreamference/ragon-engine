@@ -19,6 +19,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -122,6 +123,15 @@ def until(holds, seconds):
     return False
 
 
+def born(pid):
+    """What Linux itself says of a process: its id, this start of the box, and when in it the process was made. None when it has ended."""
+    try:
+        fields = Path("/proc", str(pid), "stat").read_text().rsplit(")", 1)[1].split()
+    except OSError:
+        return None
+    return None if fields[0] == "Z" else [pid, Path("/proc/sys/kernel/random/boot_id").read_text().strip(), int(fields[19])]
+
+
 def scheduler(root):
     work = Path(root) / "work"
     if (work / "armed").exists():
@@ -131,18 +141,18 @@ def scheduler(root):
 
 def admin(root, words):
     """What the kit needs of the product. ROOT/fault holds what goes wrong."""
-    root = Path(root)
+    root, service = Path(root), Path(root) / "service.json"  # what the service manager knows: whose the service is, and its process
     fault = (root / "fault").read_text() if (root / "fault").exists() else ""
     system = json.loads((root / "system.json").read_text())
     with (root / "asked.log").open("a") as log:
         log.write(" ".join(words) + "\n")
 
     def end_program():
-        for entry in Path("/proc").glob("[0-9]*"):
-            with contextlib.suppress(OSError):
-                if os.readlink(entry / "exe") == str(root / "engine"):
-                    os.kill(int(entry.name), signal.SIGKILL)
-                    system["programs"] = 0
+        known = json.loads(service.read_text())
+        if known["process"] and born(known["process"][0]) == known["process"]:
+            os.kill(known["process"][0], signal.SIGKILL)
+        service.write_text(json.dumps({**known, "process": None}))
+        system["programs"] = 0
 
     def said(text, code):
         (root / "system.json").write_text(json.dumps(system))
@@ -168,9 +178,11 @@ def admin(root, words):
         build = hashlib.sha256((root / "engine").read_bytes()).hexdigest()
         (root / "machine/link/stage.json").write_text(json.dumps({"engine": str(root / "engine"), "build": build, "manifest": (root / "pin").read_text(), "split": "24"}))
         (root / "state").mkdir(exist_ok=True)
-        (root / "state/state.json").write_text(json.dumps({"installed": True, "half": int(words[2]), "url": "http://127.0.0.1:1"}))
+        name = json.loads(service.read_text())["setup"] if service.exists() else uuid.uuid4().hex
+        (root / "state/state.json").write_text(json.dumps({"installed": True, "half": int(words[2]), "url": "http://127.0.0.1:1", "setup_id": name}))
         system.update(service=1, rules=["Ragon-Advisor-Link"], programs=1)
-        subprocess.Popen([str(root / "engine"), "600"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        made = subprocess.Popen([str(root / "engine"), "600"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        service.write_text(json.dumps({"setup": name, "process": born(made.pid)}))
         return said("Advisor is set up", 0)
     if words[0] == "start":
         hangs("in start")
@@ -186,7 +198,9 @@ def admin(root, words):
         hangs("in remove")
         if fault == "a removal that fails" or (fault == "a removal that fails twice" and (root / "asked.log").read_text().count("remove") < 3):
             return said("the service could not be removed", 1)
-        end_program()
+        if service.exists():
+            end_program()
+            service.unlink()
         shutil.rmtree(root / "machine", ignore_errors=True)
         (root / "state/state.json").write_text("{}") if (root / "state").exists() else None
         system.update(service=0, rules=[], programs=0)
