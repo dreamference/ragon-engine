@@ -15,6 +15,7 @@ to be cut.
 import hashlib
 import json
 import os
+import pickle
 import shutil
 import socket
 import subprocess
@@ -57,13 +58,13 @@ def admin(root, words):
     sys.path[:0] = [box["product"], box["product"] + "/tests"]
     import test_advisor_command as double
 
-    from dreamference.advisor import AdvisorEnv, service, windows_service_manager
+    from dreamference.advisor import AdvisorEnv, service, windows_access_list, windows_service_manager
     from dreamference.advisor.packed_advisor_source import PackedAdvisorSource
     from dreamference.advisor.store import ModelStore
     from dreamference.cli.advisor_command import AdvisorCommand
 
     manager = windows_service_manager.WindowsServiceManager
-    machine, node, record = root / "machine", root / "node", root / "scm.json"
+    machine, node, record = root / "machine", root / "node", root / "scm.pickle"
     service.DEFAULT_PORT = box["front_port"]
 
     def folder():
@@ -77,20 +78,13 @@ def admin(root, words):
     class Services(double.FakeWindowsSCM):
         """The double, which forgets nothing between two commands and starts the real service."""
 
-        KEPT = ("image", "name", "opened", "port")
-
         def __init__(self):
             super().__init__()
             if record.exists():
-                self.__dict__.update(json.loads(record.read_text()))
+                self.__dict__.update(pickle.loads(record.read_bytes()))
 
         def tell(self, *_):
             pass
-
-        def _icacls(self, args):
-            if args[2] in ("/reset", "/inheritance:r"):
-                return self._folder_access(*args[1:])
-            return ""  # what the double checks of the other grants is the product's own test
 
         def _powershell(self, args):
             script = args[-1]
@@ -130,6 +124,7 @@ def admin(root, words):
         return scm.run(args, **given) if windows else plain(args, **given)
 
     subprocess.run = run
+    windows_access_list.windows_dacl, windows_access_list.set_windows_dacl = scm.dacl, scm.set_dacl
     pack = PackedAdvisorSource(Path(box["pack"]))
     env = AdvisorEnv(root=root / "state", engine=double.FailingEngine(), source=pack, system=double.BrokenSystem(), probe=double.FakeProbe(),
                      keys=Keys(root, root.parent / box["peer"]), manifest_sha256=ModelStore.manifest_digest(pack.manifest()),
@@ -138,7 +133,7 @@ def admin(root, words):
     if words == ["status"] and box["fault"] == "status says no" and not (root / "asked").exists():
         manager.healthy = lambda _: False
     code = AdvisorCommand.run(words, env)
-    record.write_text(json.dumps({name: getattr(scm, name) for name in Services.KEPT}))
+    record.write_bytes(pickle.dumps({name: value for name, value in vars(scm).items() if name != "commands"}))
     rules = [scm.port] if scm.port or (box["fault"] == "the switch leaves a trace" and not switch) else []
     (root / "system.json").write_text(json.dumps({"service": int(scm.image is not None), "rules": rules, "programs": int(scm.up())}))
     return code

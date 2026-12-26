@@ -193,7 +193,7 @@ class Night:
             done[name] = box.admin("setup", "--half", str(box.half), "--peer", box.peer, most=BLOCK_S)
             self.keep("setup", done)
         if done["back"]["exit"] or done["front again"]["exit"]:
-            raise Broken(f"setup: {done['back']['out']}{done['front again']['out']}")
+            raise Broken("setup: " + "".join(done[name][text] for name in ("back", "front again") for text in ("out", "err")))
         # The back half is ready before the front half has connected, so it is asked last.
         self.keep("health", {box.name: box.status(text=says) for box, says in zip(self.boxes, advisor_pair_judge.HEALTHY, strict=True)})
         self.keep("stage", self.both(lambda box: box.do("stage", machine=box.machine)))
