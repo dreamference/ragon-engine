@@ -446,7 +446,7 @@ int main(int argc, char** argv) {
     if (a.count("--max-context")) start.max_context = std::stoi(a.at("--max-context"));
     const int sessions = start.sessions();
     const auto memory = ragon::advisor::stage_memory_policy();
-    start.lists_mb = memory.sample().lists_mb;
+    start.cpu_lists = memory.sample().cpu_lists;
     const size_t planned = start.plan();
     const std::string why = memory.refuse_stage_load(planned);
     if (!why.empty()) {
@@ -459,7 +459,7 @@ int main(int argc, char** argv) {
     const ragon::advisor::MemoryWatchdog guard(memory);  // from before the first weight load to the end of the run
     const auto t0 = std::chrono::steady_clock::now();
     Glm53StageModel st(start.dir, first, last, max_chunk, start.max_context, start.weights, stage, start.shards,
-                       start.draft, start.reuse_bytes > 0);
+                       start.draft, start.reuse_bytes > 0, sessions);
     std::fprintf(stderr, "stage %d: layers %d-%d of %d%s%s loaded in %.1f s, %.2f GB per conversation\n", stage, first,
                  last, st.layers(), st.has_embed() ? ", embedding" : "", st.has_head() ? ", head" : "",
                  std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),

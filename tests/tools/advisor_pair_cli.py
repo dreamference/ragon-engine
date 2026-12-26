@@ -335,13 +335,14 @@ class StageCli(unittest.TestCase):
         common += ["--link-peers", f"{self.keys[0]}.pub", "--preflight-only"]
         env = {**os.environ, "RAGON_ADVISOR_WINDOWS_PAIR": "1"}
         # A stage that went on to load would listen until the timeout.
-        run = subprocess.run(
-            [*common, "--stage-cuts", "2"], env=env, capture_output=True, text=True, timeout=10
-        )
-        self.assertEqual(run.returncode, 0, run.stderr)
-        # The fixture's 64 bytes, and on Linux 1,008 MiB for the free pages the kernel takes into its lists per CPU.
-        self.assertIn("stage 1: plans 0.98 GiB", run.stderr)
-        self.assertNotIn("loaded", run.stderr)
+        # The fixture's 64 bytes, and on a box with free pages in lists per CPU the 1,214 MiB they grow by.
+        for lists, plan in (({}, "0.00"), ({"FIXTURE_CPU_LISTS": "1"}, "1.19")):
+            run = subprocess.run(
+                [*common, "--stage-cuts", "2"], env={**env, **lists}, capture_output=True, text=True, timeout=10
+            )
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn(f"stage 1: plans {plan} GiB", run.stderr)
+            self.assertNotIn("loaded", run.stderr)
         run = subprocess.run(common, env=env, capture_output=True, text=True, timeout=10)
         self.assertEqual(run.returncode, 2, run.stderr)
         self.assertIn("--preflight-only needs shared stage cuts", run.stderr)

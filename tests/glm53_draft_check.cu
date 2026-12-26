@@ -7,7 +7,9 @@
 // g % 7 == 0 or g % 5 == 2: rounds that keep 0, 1, 2 and 3 drafts, each rolled back as on the real model. The stage's draft layer still runs
 // every step (its cache and mark are what the substitution must not disturb). Pass: every answer's tokens and
 // picks (token, gap and logit digest) equal the run without drafts, and the substituted run has rounds that keep
-// each of 0, 1, 2 and 3 drafts.
+// each of 0, 1, 2 and 3 drafts. Last, two conversations on the stage take a drafted batch each in turn: the stage has
+// one set of rollback states for both, and each answer is still the reference's.
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <sstream>
@@ -86,6 +88,52 @@ bool same(const char* what, const Answer& a, const Answer& ref) {
   return ok;
 }
 
+// One batch of each conversation in turn, with the substituted drafts, until both have the reference's tokens.
+bool in_turn(Glm53StageModel& st, const std::vector<uint32_t>& prompt, const Answer& ref) {
+  struct Conversation {
+    uint32_t id;
+    Substituted stage;
+    DraftState ds;
+    uint64_t pos = 0;
+    std::vector<uint32_t> batch, drafts;
+    std::vector<Pick> picks;
+  };
+  std::vector<Conversation> both;
+  for (const uint32_t id : {901u, 902u})
+    both.push_back({id, Substituted(st, uint32_t(prompt.size()), ref.tokens), {3, st.max_context(), prompt, {}}});
+  const auto run = [](Conversation& c, const uint32_t* tokens, uint32_t n, bool final, bool drafted) {
+    c.stage.run_tokens(c.id, tokens, n);
+    uint32_t kept = 0;
+    const std::vector<Pick> picks = head_answer(c.stage, c.id, c.ds, c.pos, n, final, drafted, &kept, &c.drafts);
+    c.pos += drafted ? kept + 1 : n;
+    if (!final) return;
+    c.picks.insert(c.picks.end(), picks.begin(), picks.begin() + kept + 1);
+    c.batch.assign(1, picks[kept].token);
+    c.batch.insert(c.batch.end(), c.drafts.begin(), c.drafts.end());
+  };
+  for (Conversation& c : both) {
+    c.stage.open(c.id);
+    for (size_t at = 0; at < prompt.size();) {
+      const uint32_t n = uint32_t(std::min<size_t>(st.max_rows(), prompt.size() - at));
+      at += n;
+      run(c, prompt.data() + at - n, n, at == prompt.size(), false);
+    }
+  }
+  while (both[0].picks.size() < ref.picks.size() || both[1].picks.size() < ref.picks.size())
+    for (Conversation& c : both) {
+      const std::vector<uint32_t> batch = c.batch;
+      run(c, batch.data(), uint32_t(batch.size()), true, true);
+    }
+  bool ok = true;
+  for (Conversation& c : both) {
+    for (size_t i = 0; i < ref.picks.size(); ++i)
+      ok = ok && c.picks[i].token == ref.picks[i].token && c.picks[i].digest == ref.picks[i].digest;
+    c.stage.close(c.id);
+  }
+  std::printf("  two conversations in turn, K = 3: %s\n", ok ? "ok" : "DIFFERS");
+  return ok;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -119,7 +167,7 @@ int main(int argc, char** argv) {
       return 1;
     }
     std::printf("chunk %d: reference %zu tokens (stage without drafts)\n", chunk, ref.tokens.size());
-    Glm53StageModel st(argv[1], 0, std::stoi(argv[2]), chunk, 4096, format, -1, {}, 3);
+    Glm53StageModel st(argv[1], 0, std::stoi(argv[2]), chunk, 4096, format, -1, {}, 3, false, 2);
     if (st.max_draft() != (st.has_head() ? 3u : 0u)) {
       std::printf("FAILED: a stage loaded for 3 drafts admits %u a step\n", st.max_draft());
       ok = false;
@@ -138,6 +186,7 @@ int main(int argc, char** argv) {
     ok &= same("  reference drafts, some wrong, K = 3", a, ref);
     std::printf("  rounds keeping 0/1/2/3 drafts: %u/%u/%u/%u\n", sub.kept[0], sub.kept[1], sub.kept[2], sub.kept[3]);
     for (uint32_t n : sub.kept) ok &= n > 0;
+    ok &= in_turn(st, prompt, ref);
   }
   std::printf("%s\n", ok ? "ok" : "FAILED");
   return ok ? 0 : 1;

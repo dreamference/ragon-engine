@@ -3,6 +3,7 @@
 // draft layer, an OPEN that fails midway, the load plan's scratch slots, the head's logits, and what each box of the
 // pair needs to start.
 // Usage: ragon-glm53-admission-tests CONFIG_DIR [plan] (tests/glm53; plan: only the starts, no GPU needed)
+#include <algorithm>
 #include <limits>
 #include <cstdio>
 #include <filesystem>
@@ -20,6 +21,7 @@
 #include "advisor/memory_guard.hpp"
 #include "advisor/stage_start.hpp"
 #include "backend/runtime.hpp"
+#include "core/glm53/kda.cuh"
 #include "core/glm53_config.hpp"
 #include "core/glm53_model.hpp"
 #include "core/glm53_weights.hpp"
@@ -86,6 +88,10 @@ void failed_open(const Glm53Config& c, bool reuse) {
   Glm53Model m(w, kChunk, kContext, 3, reuse);
   CountingMemory mem;
   m.set_session_memory(&mem);
+  check(m.scratch_bytes() == Glm53Model::scratch_plan(c, st, kChunk, kContext, 3) &&
+            Glm53Model::scratch_plan(c, st, kChunk, kContext, 3) - Glm53Model::scratch_plan(c, st, kChunk, kContext) ==
+                2 * kernels::glm53::kda_step_floats(c.kda_heads) * 4,
+        "the model holds one set of the KDA layer's rollback states, whatever the sessions");
   Glm53Session probe = m.open_session();
   const int n = mem.count;
   check(mem.bytes() == m.session_bytes(), "an OPEN holds session_bytes()");
@@ -112,7 +118,22 @@ void failed_open(const Glm53Config& c, bool reuse) {
           "device bytes outstanding after a failure at allocation " + std::to_string(i) + " of " + std::to_string(n) +
               " == before it (" + std::to_string(mem.bytes()) + " v " + std::to_string(base) + ")");
   }
-  check(gpu::memset_sync(first.dsa[0].latent, 0, 16) == gpu::kSuccess, "the first session still works");
+  // A session given to the next conversation: the same memory, every byte zero, at position 0.
+  const int allocated = mem.count;
+  const float* state = first.kda_state[0];
+  check(gpu::memset_sync(first.kda_state[0], 0x3f, 64) == gpu::kSuccess &&
+            gpu::memset_sync(first.dsa[1].tail, 0x3f, 64) == gpu::kSuccess,
+        "the first session still works");
+  first.pos = first.draft_pos = first.draft_done = 9, first.run_start = 5, first.run_rows = 4, first.draft_mark_pos = 8;
+  m.reset_session(first);
+  unsigned char left[128] = {1};
+  check(gpu::memcpy_sync(left, first.kda_state[0], 64, gpu::kD2H) == gpu::kSuccess &&
+            gpu::memcpy_sync(left + 64, first.dsa[1].tail, 64, gpu::kD2H) == gpu::kSuccess,
+        "the reset session is read");
+  check(std::count(left, left + 128, 0) == 128 && first.kda_state[0] == state && mem.count == allocated &&
+            mem.bytes() == base && first.pos == 0 && first.run_start == -1 && first.run_rows == 0 &&
+            first.draft_pos == 0 && first.draft_mark_pos == -1 && first.draft_done == 0,
+        "reset_session leaves a new session in the memory it had");
   m.close_session(first);
   check(mem.bytes() == 0, "closing the first session leaves nothing");
 }
@@ -266,7 +287,7 @@ void admission_plan(const Glm53Config& c, const std::string& config_dir) {
                 ")");
       const int K = 3, sessions = 0;
       const size_t held = advisor::Glm53StageModel::plan_bytes(dir, 44, 44, kChunk, kContext, sessions, f, -1, {}, K);
-      const size_t rest = lp.held + lp.transient + Glm53Model::scratch_plan(c, st, kChunk, kContext) +
+      const size_t rest = lp.held + lp.transient + Glm53Model::scratch_plan(c, st, kChunk, kContext, K + 1) +
                           size_t(kChunk) * (c.hc_mult * c.hidden * 2 + 4) +
                           size_t(kChunk) * c.hidden * 2;  // rows, hidden
       const size_t logits = size_t(K + 1) * c.vocab * 4;
@@ -366,7 +387,7 @@ void write_real_headers(const std::string& config_dir, const std::string& dir, i
 
 // A box of the pair starts with its plan, its reuse store and the reserve available, and not with 1 MiB less. The plan is
 // the tool's own (StageStart, which the tool fills from its options and starts from) on the pinned model's tensors: 0-23
-// and 24-44, chunks of 512, plain or three drafts a step, 1,008 MiB for the lists per CPU; the table of docs/glm53-advisor-seq.md section 6. The bytes stand
+// and 24-44, chunks of 512, plain or three drafts a step, 1,008 and 1,214 MiB for the lists per CPU; the table of docs/glm53-advisor-seq.md section 6. The bytes stand
 // beside them because a start counts whole MiB, and a term smaller than the last one's rest does not move it.
 void starts(const std::string& config_dir) {
   const OwnDir zero, one;
@@ -385,23 +406,23 @@ void starts(const std::string& config_dir) {
   } rows[] = {{"box 0, bf16, no drafts", 0, kBf16, 65536, 0, 0, 104025, 98340237516},
               {"box 0, bf16, drafts", 0, kBf16, 65536, 3, 0, 104259, 98585047356},
               {"box 0, bf16, drafts and a store", 0, kBf16, 65536, 3, 1040, 105309, 99686215996},
-              {"box 1, bf16, no drafts", 1, kBf16, 65536, 0, 0, 104165, 98486823038},
-              {"box 1, bf16, drafts", 1, kBf16, 65536, 3, 0, 110797, 105441352972},
-              {"box 1, bf16, drafts and a store", 1, kBf16, 65536, 3, 704, 110131, 104742527174},
+              {"box 1, bf16, no drafts", 1, kBf16, 65536, 0, 0, 104373, 98704939134},
+              {"box 1, bf16, drafts", 1, kBf16, 65536, 3, 0, 110383, 105006709004},
+              {"box 1, bf16, drafts and a store", 1, kBf16, 65536, 3, 704, 110131, 104743056582},
               {"box 0, w8, no drafts", 0, kW8, 65536, 0, 0, 100919, 95083770324},
               {"box 0, w8, drafts", 0, kW8, 65536, 3, 0, 101153, 95328580164},
               {"box 0, w8, drafts and a store", 0, kW8, 65536, 3, 1040, 102203, 96429748804},
-              {"box 1, w8, no drafts", 1, kW8, 65536, 0, 0, 101446, 95636134670},
-              {"box 1, w8, drafts", 1, kW8, 65536, 3, 0, 107933, 102438228188},
-              {"box 1, w8, drafts and a store", 1, kW8, 65536, 3, 704, 107267, 101739402390},
+              {"box 1, w8, no drafts", 1, kW8, 65536, 0, 0, 101654, 95854250766},
+              {"box 1, w8, drafts", 1, kW8, 65536, 3, 0, 107519, 102003584220},
+              {"box 1, w8, drafts and a store", 1, kW8, 65536, 3, 704, 107267, 101739931798},
               // A store without drafts keeps the four conversations, and a split holds one.
-              {"box 1, bf16, a store", 1, kBf16, 65536, 0, 704, 104876, 99232229502},
-              {"box 1, w8, a store", 1, kW8, 65536, 0, 704, 102157, 96381541134},
-              {"box 1, bf16, one conversation", 1, kBf16, 65536, 0, 0, 102927, 97189209130, true},
-              {"box 1, w8, one conversation", 1, kW8, 65536, 0, 0, 100209, 94338520762, true},
-              {"box 1, bf16, one conversation and a store", 1, kBf16, 65536, 0, 704, 103638, 97934615594, true},
+              {"box 1, bf16, a store", 1, kBf16, 65536, 0, 704, 105084, 99450345598},
+              {"box 1, w8, a store", 1, kW8, 65536, 0, 704, 102365, 96599657230},
+              {"box 1, bf16, one conversation", 1, kBf16, 65536, 0, 0, 103135, 97407325226, true},
+              {"box 1, w8, one conversation", 1, kW8, 65536, 0, 0, 100417, 94556636858, true},
+              {"box 1, bf16, one conversation and a store", 1, kBf16, 65536, 0, 704, 103846, 98152731690, true},
               // Drafts alone: four conversations and no replay rows, which are 128 KiB more. Here that is 1 MiB of start.
-              {"box 1, bf16, drafts, 65,576 tokens", 1, kBf16, 65576, 3, 0, 110798, 105442428332}};
+              {"box 1, bf16, drafts, 65,576 tokens", 1, kBf16, 65576, 3, 0, 110384, 105007784364}};
   for (const auto& r : rows) {
     advisor::StageStart s;
     s.dir = r.stage ? one.path : zero.path;
