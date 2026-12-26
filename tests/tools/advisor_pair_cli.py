@@ -20,6 +20,7 @@ from unittest import mock
 BINARY, KEYGEN, WINDOWS_BINARY = sys.argv[1:4]
 del sys.argv[1:4]
 
+TOKENIZER = Path(__file__).resolve().parent.parent / "server/qwen38_text/tokenizer.json"
 STREAM = "RAGON_ADVISOR_STREAM_IDS"  # as dreamference/advisor/stage_generator.py sets it
 PAIR, CHAIN = "RAGON_ADVISOR_WINDOWS_PAIR", "RAGON_ADVISOR_MAC_CHAIN"
 OFF, PAIR_ON, CHAIN_ON = {PAIR: "0"}, {PAIR: "1"}, {CHAIN: "1"}
@@ -152,7 +153,7 @@ class StageCli(unittest.TestCase):
         return dirs
 
     def launcher(
-        self, dirs, cuts, *, external=False, up_wait=8, shared=True, max_new=2
+        self, dirs, cuts, *, external=False, up_wait=8, shared=True, max_new=2, prompts=None
     ):
         """Return a function that starts one stage of the chain.
 
@@ -190,14 +191,10 @@ class StageCli(unittest.TestCase):
                 doors[i].lead_to(None)
                 args.extend(["--listen", "127.0.0.1:0"])
             else:
-                args.extend(
-                    [
-                        "--tokens",
-                        "1,2,3,4,5;1,2,3,4,5;1,2,3,4,5",
-                        "--max-new",
-                        str(max_new),
-                    ]
-                )
+                asked = ["--tokens", "1,2,3,4,5;1,2,3,4,5;1,2,3,4,5"]
+                if prompts:
+                    asked = ["--prompts", prompts, "--tokenizer", TOKENIZER, "--efforts", "low"]
+                args.extend([*asked, "--max-new", str(max_new)])
             if i < len(dirs) - 1:
                 args.extend(["--peer", doors[i + 1].address])
                 if i:
@@ -610,9 +607,9 @@ class StageCli(unittest.TestCase):
             self.assertEqual(answer["ids"], self.expected(count))
         self.assertIsNone(last.poll(), "the last stage keeps running")
 
-    def streaming_pair(self, max_new):
+    def streaming_pair(self, max_new, **options):
         """Stage 1 of a pair, listening, and what starts any stage of it."""
-        launch = self.launcher(self.stores(2, "full"), [2], shared=False, max_new=max_new)
+        launch = self.launcher(self.stores(2, "full"), [2], shared=False, max_new=max_new, **options)
         self.opens, self.closes = self.root / "opens", self.root / "closes"
         last = launch(1, switches={**OFF, "FIXTURE_OPENS": str(self.opens), "FIXTURE_CLOSES": str(self.closes)})
         self.listening(last)
@@ -833,6 +830,38 @@ class StageCli(unittest.TestCase):
         last.kill()
         self.ends_by_itself(driver)
         self.assertEqual(driver.returncode, 3)
+
+    def test_a_failed_answers_record_of_any_size_reaches_its_reader(self):
+        """Its prompt id alone is larger than what may wait on stderr: 8 MiB."""
+        names = [c * (9 << 20) for c in "abc"]
+        prompts = self.root / "prompts.jsonl"
+        question = [{"role": "user", "content": "hi"}]
+        prompts.write_text("".join(json.dumps({"id": name, "messages": question}) + "\n" for name in names))
+        launch, last = self.streaming_pair(60000, prompts=prompts, up_wait=1)
+
+        def check(stderr, failed, left_out):
+            records = [json.loads(line) for line in stderr.splitlines() if line.startswith("{")]
+            self.assertTrue([r["prompt_id"] for r in records] == failed, f"{len(records)} records, not {len(failed)}")
+            told = [line for line in stderr.splitlines() if "messages left out" in line]
+            text = "ragon-glm53-pair: messages left out because too many were unread: "
+            self.assertEqual(told, [text + str(left_out)] if left_out else [])
+
+        driver = launch(0, switches={STREAM: "1"})  # the last stage is lost inside the first answer
+        self.assertTrue(driver.stdout.readline().strip().isdigit())
+        last.kill()
+        rc, _, stderr = self.ends(driver)
+        self.assertEqual(rc, 3)
+        check(stderr, names[:1], 0)
+        freed = self.root / "freed"  # and it is away from the start, for three questions, and nobody reads yet
+        driver = launch(0, switches={"FIXTURE_FREED": str(freed)})
+        limit = time.monotonic() + 25
+        while not freed.exists() and time.monotonic() < limit:
+            time.sleep(0.05)
+        self.assertTrue(freed.exists(), "stage 0 holds its model for the reader of its messages")
+        self.assertIsNone(driver.poll(), "stage 0 waits for its reader")
+        rc, out, stderr = self.ends(driver)
+        self.assertEqual((rc, out), (3, []))
+        check(stderr, names[:1], 4)  # two more records, each behind its "the link is still down"
 
     def test_a_reader_that_reads_a_little_gets_every_token(self):
         """Less than a page in all the time that ends the run of one that reads nothing, three times over."""
