@@ -27,17 +27,18 @@ class Glm53StageModel : public StageModel {
  public:
   // Loads layers [first, last] (inclusive, as the tool's --layers) of the checkpoint in `dir`: the embedding when
   // first is 0, the head when last is the model's last layer; its BF16 matrices in `format`.
+  // `reuse`: a context reuse store will be made on it; a drafting stage then keeps what a restore replays.
   Glm53StageModel(const std::string& dir, int first, int last, int max_chunk, int max_context,
                   Glm53WeightFormat format, int index = -1, const std::vector<std::string>& local_shards = {},
-                  int draft = 0);
+                  int draft = 0, bool reuse = false);
   // Check that this process owns exactly its declared slice of the shared manifest.
   static void check_split(int layers, const std::vector<int>& cuts, int stage, int first, int last);
   // The device bytes the same stage plans to hold with `sessions` conversations open, from the checkpoint's headers
   // before anything loads: the weights' blocks and the load's staging, the model's scratch, the sessions, the rows.
-  // A context reuse store's region is added by the caller (advisor::plan_with_reuse).
+  // A context reuse store's region is added by the caller (StageStart::plan).
   static size_t plan_bytes(const std::string& dir, int first, int last, int max_chunk, int max_context, int sessions,
                            Glm53WeightFormat format, int index = -1, const std::vector<std::string>& local_shards = {},
-                           int draft = 0);
+                           int draft = 0, bool reuse = false);
 #ifdef _WIN32
   // The adapter's dedicated memory in MiB, free of every process's use and in total; -1 when it cannot be read.
   static void dedicated_memory(long* free_mb, long* total_mb);
@@ -69,6 +70,10 @@ class Glm53StageModel : public StageModel {
   // holds the group's last position, so a prefix that ends inside a group never mixes two prompts' keys). The state:
   // per KDA layer its state and conv windows, per DSA layer its unfinished group's tail. Taken only at multiples of
   // index_kpool, where no group is unfinished.
+  // With the draft layer its cache is stored like a DSA layer's, but row p under position p + index_kpool: the row also
+  // reads the token at p + 1, so under p it could serve a prompt that parts from the stored one right there. The shift
+  // is a whole group, so the groups' keys keep their place. The state then ends with the final hidden of the last
+  // index_kpool rows; a restore runs the draft layer over them with the new prompt's tokens.
   // A stage cut inside the KDA layers keeps no per-position cache (0 bytes): its states carry everything.
   // The sizes are worked out from the config when reuse asks for them, so a stage without reuse does no reuse work.
   size_t reuse_kv_bytes() const override;
@@ -76,15 +81,18 @@ class Glm53StageModel : public StageModel {
   uint32_t reuse_align() const override;
   void* reuse_region(size_t bytes) override;
   void reuse_store_kv(uint32_t session, void* buf, int buf_start, int buf_len, int from, int to) override;
+  bool reuse_complete(uint32_t session) const override;
   void reuse_store_state(uint32_t session, void* dst) override;
-  void reuse_restore(uint32_t session, const std::vector<PrefixKvTree::Segment>& segments, int n,
-                     const void* state) override;
+  void reuse_restore(uint32_t session, const std::vector<PrefixKvTree::Segment>& segments, int n, const void* state,
+                     const std::vector<uint32_t>& prompt) override;
 
   int layers() const;  // the model's layer count
   size_t session_bytes() const;
 
- private:
+ protected:
   Glm53Session& session(uint32_t id);
+
+ private:
   void check_room(const Glm53Session& s, uint32_t n) const;
   std::unique_ptr<Glm53Weights> w_;
   std::unique_ptr<Glm53Model> m_;
@@ -102,11 +110,15 @@ class Glm53StageModel : public StageModel {
   std::vector<float> host_logits_;
   // Context reuse: the layer counts and byte sizes of this stage's cache and state.
   struct ReuseSizes {
-    int kda = 0, dsa = 0;
+    int kda = 0, dsa = 0, draft = 0;  // draft: 1 with the draft layer, whose cache follows the DSA layers'
     uint32_t kpool = 1;
-    size_t latent_row = 0, key_row = 0, kda_state = 0, kda_conv = 0, dsa_tail = 0;
+    size_t latent_row = 0, key_row = 0, kda_state = 0, kda_conv = 0, dsa_tail = 0, hidden = 0;
   };
   ReuseSizes reuse_sizes() const;
+  // Copies what `buf` (buf_len positions from buf_start) holds of positions [from, to), every cached layer's rows and
+  // group keys: out of the session's caches (store) or into them.
+  void reuse_copy(const ReuseSizes& z, Glm53Session& s, uint8_t* buf, int buf_start, int buf_len, int from, int to,
+                  bool store);
   void* reuse_region_ = nullptr;  // the reuse store's region, freed with the stage
 };
 

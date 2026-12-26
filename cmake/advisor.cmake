@@ -102,6 +102,7 @@ if(RAGON_BACKEND STREQUAL "hip" OR CMAKE_CUDA_COMPILER)
   add_test(NAME advisor_packed_gpu COMMAND ragon-packed-gpu-tests)
 endif()
 add_executable(ragon-pair-tests tests/pair_tests.cpp)
+target_include_directories(ragon-pair-tests BEFORE PRIVATE tests/device_fixture)  # a host stand-in for the runtime's errors
 target_link_libraries(ragon-pair-tests PRIVATE ragon_pair)
 add_test(NAME advisor_pair COMMAND ragon-pair-tests)
 set_tests_properties(advisor_pair PROPERTIES TIMEOUT 600)  # 90 s with ten side by side, 190 s with forty on 16 cores
