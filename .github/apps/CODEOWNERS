@@ -236,3 +236,10 @@
 /tests/server/tiny_kv_fp8.py @dreamference/engine
 /tests/temp_dir.hpp @dreamference/engine
 /tests/temp_dir_check.cmake @dreamference/engine
+/bench/pair_w8/README.md @dreamference/engine
+/bench/pair_w8/booked_run.py @dreamference/engine
+/bench/pair_w8/check.py @dreamference/engine
+/bench/pair_w8/crossing.py @dreamference/engine
+/bench/pair_w8/dry_run.py @dreamference/engine
+/bench/pair_w8/measure.py @dreamference/engine
+/bench/pair_w8/measure_box.py @dreamference/engine
