@@ -92,6 +92,10 @@ if(Python3_FOUND)
            $<TARGET_FILE:ragon-packed-load-tests>)
   add_test(NAME advisor_pair_switch COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/test_advisor_pair_launch.py)
   add_test(NAME advisor_pair_night COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/test_advisor_pair_night.py)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")  # its stand-in boxes read /proc
+    add_test(NAME advisor_pair_recovery COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/test_advisor_pair_recovery.py)
+    set_tests_properties(advisor_pair_recovery PROPERTIES TIMEOUT 600)  # 126 s on a Spark that also builds
+  endif()
   add_test(NAME advisor_packed_scripts COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/test_advisor_packed_scripts.py)
 endif()
 if(CMAKE_SYSTEM_NAME MATCHES "^(Linux|Darwin)$")

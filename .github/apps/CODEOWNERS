@@ -81,6 +81,8 @@
 /tests/tools/advisor_pair_standin.py @dreamference/engine
 /tests/tools/advisor_pair_standin.rs @dreamference/engine
 /tests/tools/test_advisor_pair_night.py @dreamference/engine
+/tests/tools/test_advisor_pair_recovery.py @dreamference/engine
+/tests/tools/pair_boxes.py @dreamference/engine
 /tests/glm53/ref/pair_night_reference.json @dreamference/engine
 /docs/advisor-pair-night.md @dreamference/engine
 /tests/tools/test_advisor_packed_scripts.py @dreamference/engine
