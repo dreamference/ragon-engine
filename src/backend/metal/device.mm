@@ -130,9 +130,16 @@ id<MTLComputeCommandEncoder> Queue::encoder() {
   return enc;
 }
 
-void Queue::flush() {
-  if (enc) [enc endEncoding];
+// End an open encoder before releasing its command buffer, including when a pipeline lookup throws.
+Queue::~Queue() { end_encoding(); }
+
+void Queue::end_encoding() {
+  [enc endEncoding];
   enc = nil;
+}
+
+void Queue::flush() {
+  end_encoding();
   if (!cb) return;
   [cb commit];
   flushed.push_back(cb);
@@ -152,8 +159,7 @@ void Queue::wait_for(id<MTLCommandBuffer> b) {
 
 void Queue::copy(View src, View dst, size_t bytes) {
   if (bytes == 0) return;
-  if (enc) [enc endEncoding];
-  enc = nil;
+  end_encoding();
   if (!cb) cb = [q commandBuffer];
   id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
   [b copyFromBuffer:src.buf sourceOffset:src.off toBuffer:dst.buf destinationOffset:dst.off size:bytes];
@@ -161,8 +167,7 @@ void Queue::copy(View src, View dst, size_t bytes) {
 }
 
 double Queue::sync() {
-  if (enc) [enc endEncoding];
-  enc = nil;
+  end_encoding();
   if (!cb && flushed.empty()) return 0;
   if (cb) {
     [cb commit];

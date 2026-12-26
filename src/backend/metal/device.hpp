@@ -52,6 +52,10 @@ class Lease {
 };
 
 struct Queue {
+  Queue() = default;
+  Queue(const Queue&) = delete;
+  Queue& operator=(const Queue&) = delete;
+  ~Queue();
   DeviceMessages messages;
   id<MTLDevice> dev = nil;
   id<MTLCommandQueue> q = nil;
@@ -110,6 +114,9 @@ struct Queue {
   // Encodes a GPU copy of bytes from src to dst into the current command buffer (a blit pass between the compute
   // encoders, ordered with them; multiples of 4 bytes). Nothing runs before the next flush() or sync().
   void copy(View src, View dst, size_t bytes);
+
+ private:
+  void end_encoding();
 };
 
 // While it lives, `lease` owns what the queue's alloc locks.
