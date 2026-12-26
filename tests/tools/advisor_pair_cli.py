@@ -24,6 +24,7 @@ TOKENIZER = Path(__file__).resolve().parent.parent / "server/qwen38_text/tokeniz
 STREAM = "RAGON_ADVISOR_STREAM_IDS"  # as dreamference/advisor/stage_generator.py sets it
 PAIR, CHAIN = "RAGON_ADVISOR_WINDOWS_PAIR", "RAGON_ADVISOR_MAC_CHAIN"
 OFF, PAIR_ON, CHAIN_ON = {PAIR: "0"}, {PAIR: "1"}, {CHAIN: "1"}
+BATCHING = "RAGON_ADVISOR_BATCHING"
 
 
 def obey_file_modes(root):
@@ -554,6 +555,49 @@ class StageCli(unittest.TestCase):
         self.assertNotIn("stage_cuts", run)
         self.assertEqual(set(run["ckpt"]), {"digest", "revision"})
 
+    def test_conversations(self):
+        # Three questions of 400 tokens: with two conversations the second starts before the first ends.
+        count = 400
+        result = self.start_chain(
+            self.stores(2, "full"), [2], shared=False, max_new=count, extra={i: ["--conversations", "2"] for i in range(2)},
+            switches={BATCHING: "1"},
+        )
+        self.assertEqual(result[0], 0, result[2])
+        self.assertIn("(2 conversations", result[2])
+        answers = {a["prompt_id"]: a for a in map(json.loads, result[1].splitlines())}
+        self.assertEqual(sorted(answers), ["t0", "t1", "t2"])
+        for answer in answers.values():
+            self.assertEqual(answer["ids"], self.expected(count))
+        ends = {i: a["start_ms"] + a["prefill_ms"] + a["decode_ms"] for i, a in answers.items()}
+        self.assertLess(answers["t1"]["start_ms"], ends["t0"])
+        self.assertLess(answers["t0"]["start_ms"], ends["t1"])
+        self.assertGreaterEqual(answers["t2"]["start_ms"], min(ends["t0"], ends["t1"]) - 1)
+
+    def test_conversations_refused(self):
+        dirs = self.stores(2, "full")
+        launch = self.launcher(dirs, [2])
+        for stage, value, why in [
+            (0, "0", "takes 1 to 4"),
+            (0, "5", "takes 1 to 4"),
+            (0, "2", "--conversations with --stage-cuts is refused"),
+            (1, "5", "takes 1 to 4"),
+            (1, "2", "--conversations with --stage-cuts is refused"),
+        ]:
+            with self.subTest(stage=stage, value=value):
+                self.assertIn(why, self.refused(launch, stage, "--conversations", value))
+        launch = self.launcher(dirs, [2], shared=False)
+        for switches in ({}, {BATCHING: "0"}):
+            with self.subTest(switches=switches):
+                for stage in range(2):
+                    self.assertIn(
+                        "requires [features] advisor_batching = true",
+                        self.refused(launch, stage, "--conversations", "2", switches=switches),
+                    )
+        self.assertIn(
+            "the ids of several answers would be mixed",
+            self.refused(launch, 0, "--conversations", "2", switches={BATCHING: "1", STREAM: "1"}),
+        )
+
     def test_disjoint_pack(self):
         self.check_answers(self.start_chain(self.stores(2, "pack"), [2]))
 
@@ -744,6 +788,18 @@ class StageCli(unittest.TestCase):
         limit.start()
         self.assertEqual(last.stderr.readline(), line.format(1))
         limit.cancel()
+
+    def test_a_reader_that_is_gone_ends_every_conversation(self):
+        """Two conversations and forty questions: the first answers find no reader, and the other questions are not asked."""
+        launch, last = self.streaming_pair(400)
+        questions = ";".join(["1,2,3,4,5"] * 40)
+        driver = launch(0, "--tokens", questions, "--conversations", "2", switches={BATCHING: "1"})
+        driver.stdout.close()
+        driver.wait(timeout=30)
+        stderr = driver.stderr.read()
+        self.assertEqual(driver.returncode, 3, stderr)
+        self.assertLess(stderr.count(" prompt tokens, "), 20, stderr)
+        self.assertIsNone(last.poll())
 
     def ends_by_itself(self, driver):
         try:

@@ -9,15 +9,19 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "advisor/admission.hpp"
+#include "advisor/mailboxes.hpp"
 #include "advisor/stage_model.hpp"
 #include "link/link.hpp"
 
@@ -63,6 +67,8 @@ struct GenerateConfig {
   link::Ms decode_deadline{kReplyDeadline};
   bool confirm_admission = false;  // wait for the last stage before computing the first row
   std::function<void(uint32_t)> on_token;  // called with each token as the answer takes it, before the next is computed
+  // Set by another thread to end this answer alone: read before every run, the answer then fails with kCancelled.
+  const std::atomic<bool>* cancel = nullptr;
 };
 
 struct Answer {
@@ -109,12 +115,33 @@ const char* batch_fault(const DraftState& st, uint64_t step, uint32_t rows, bool
 // the N prompt ids (u32 LE); C is the sender's max_context(), sent as at most 999,999,999.
 std::vector<uint8_t> open_payload(const std::vector<uint32_t>& prompt, uint32_t draft, uint64_t context);
 
+// A lock given in the order it is asked for. A prompt's chunks follow each other at once, and with a std::mutex the
+// conversation that just gave the model back could take it again and again before one that already waits for it.
+class Turns {
+ public:
+  void lock() {
+    std::unique_lock lk(mu_);
+    const uint64_t mine = asked_++;
+    cv_.wait(lk, [&] { return serving_ == mine; });
+  }
+  void unlock() {
+    std::lock_guard lk(mu_);
+    ++serving_;
+    cv_.notify_all();
+  }
+
+ private:
+  std::mutex mu_;
+  std::condition_variable cv_;
+  uint64_t asked_ = 0, serving_ = 0;
+};
+
 // Stage 0 and the greedy loop: prefill in max_rows() chunks sent back to back (stage 0 computes chunk k+1 while
 // stage 1 computes chunk k), then one token per step until a stop token or max_new. With `link` == nullptr the stage
-// holds every layer and the head: the single-process run the pair must equal bit for bit. One conversation at a
-// time per Driver; a lost link fails the answer at once (no retry: Ragon never waits on the pair), and the next
-// generate() runs once the link is back. An allocation that fails anywhere in it is an answer too: kFailed with kOom,
-// never an exception.
+// holds every layer and the head: the single-process run the pair must equal bit for bit. A Driver runs one
+// conversation at a time unless it is given more places; a lost link fails every answer in it at once (no retry: Ragon
+// never waits on the pair), and the next generate() runs once the link is back. An allocation that fails anywhere in it
+// is an answer too: kFailed with kOom, never an exception.
 //
 // With `reuse`, a prompt resumes from the longest prefix both stages hold (advisor/reuse.hpp): the OPEN names the
 // points stage 0 can resume from and the token ids, stage 1 answers ACK at the point it resumed from (0: none), and
@@ -123,21 +150,31 @@ std::vector<uint8_t> open_payload(const std::vector<uint32_t>& prompt, uint32_t 
 // so a pair that differs does not connect); without it the OPEN and everything after it are as before.
 class Driver : private link::EpochOwner {
  public:
-  Driver(StageModel& stage, link::Link* link, PrefixReuse* reuse = nullptr, Say say = [](const std::string&) {});
+  // Up to `conversations` answers at once, each from its own thread; a later generate() waits for a place. The
+  // conversations take turns run by run, never two in one run, so each one's rows, tokens and picks are those it has
+  // alone. The next stage must hold as many sessions.
+  Driver(StageModel& stage, link::Link* link, PrefixReuse* reuse = nullptr, Say say = [](const std::string&) {},
+         uint32_t conversations = 1);
   ~Driver();
   Answer generate(const std::vector<uint32_t>& prompt, const GenerateConfig& g);
 
  private:
   void release_epoch(uint32_t epoch) override;
-  std::mutex model_mu_;
   void converse(const std::vector<uint32_t>& prompt, const GenerateConfig& g, Answer& a);  // generate() into `a`
   bool wait_answer(uint32_t session, uint32_t epoch, link::Ms deadline, link::Message* m, Answer* a);
   StageModel& stage_;
   link::Link* link_;
   PrefixReuse* reuse_;
   const Say say_;
-  FailedReleases unreleased_;  // under model_mu_; generate() and ~Driver say the line
+  const uint32_t conversations_;
+  Turns model_mu_;  // stage_, reuse_ and next_session_; held for one run, never while sending or waiting
+  FailedReleases unreleased_;  // under model_mu_; generate() and ~Driver say the line after it
   uint32_t next_session_ = 1;  // without a link; with one the link numbers the conversations
+  std::optional<Mailboxes> mail_;  // with a link
+  std::mutex places_mu_;
+  std::condition_variable places_;
+  uint32_t active_ = 0;     // conversations that hold a place
+  bool releasing_ = false;  // a lost connection waits for them to end: none starts
 };
 
 // A receiving stage takes OPEN, ROWS, CANCEL and CLOSE on its upstream link. An intermediate (one with `downstream`)

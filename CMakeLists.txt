@@ -703,6 +703,10 @@ if(TARGET ragon_pair)
   add_executable(ragon-glm53-draft-check tests/glm53_draft_check.cu src/advisor/glm53_stage.cu)
   target_include_directories(ragon-glm53-draft-check PRIVATE src)
   target_link_libraries(ragon-glm53-draft-check PRIVATE ragon_pair ragon_core)
+  # Several questions at once against each one alone, both stages on one GPU (the same checkpoint; not a ctest).
+  add_executable(ragon-glm53-together-check tests/glm53_together_check.cu src/advisor/glm53_stage.cu)
+  target_include_directories(ragon-glm53-together-check PRIVATE src)
+  target_link_libraries(ragon-glm53-together-check PRIVATE ragon_pair ragon_core)
   # The stage's memory plan and admission, weight-free: scratch, an OPEN that fails midway, load slots, logits.
   add_executable(ragon-glm53-admission-tests tests/glm53_admission_tests.cu src/advisor/glm53_stage.cu)
   target_include_directories(ragon-glm53-admission-tests PRIVATE src)
