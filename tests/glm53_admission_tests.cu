@@ -122,16 +122,18 @@ void failed_open(const Glm53Config& c, bool reuse) {
   check(mem.bytes() == 0, "close_session frees everything");
   Glm53Session first = m.open_session();
   const size_t base = mem.bytes();
+  const std::string no_memory = std::string(": ") + gpu::error_string(gpu::kOutOfMemory);
   for (int i = 0; i < n; ++i) {
     mem.count = 0, mem.fail_at = i;
-    bool threw = false;
+    std::string why = "no error";
     try {
       m.open_session();
-    } catch (const std::bad_alloc&) {
-      threw = true;
+    } catch (const std::bad_alloc& e) {
+      why = e.what();
     }
     mem.fail_at = -1;
-    check(threw, "the OPEN fails when its allocation " + std::to_string(i) + " fails, as memory that ran out");
+    check(why.rfind("glm53 model: session ", 0) == 0 && why.find(no_memory) != std::string::npos,
+          "the OPEN says that memory ran out when its allocation " + std::to_string(i) + " fails (" + why + ")");
     check(mem.bytes() == base,
           "device bytes outstanding after a failure at allocation " + std::to_string(i) + " of " + std::to_string(n) +
               " == before it (" + std::to_string(mem.bytes()) + " v " + std::to_string(base) + ")");
