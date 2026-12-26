@@ -79,8 +79,9 @@ what the receiver was loaded to draft (`ERROR` `unsupported` above it; a receive
   fragment starting where the last one stopped and ending at a representable position). A violation is a bug: it closes the connection and ends every
   session on it. The link does not know which sessions are open or where they stand; the stage judges that.
 - Positions are explicit. After a chunk without `DRAFT` ending at `e`, the next chunk starts at `e`. After a `DRAFT`
-  batch `[p, p+M)`, the next chunk starts in `[p+1, p+M]`: the receiving stage first drops its state past that start
-  (the rejected drafts), so every stage rolls back without a frame of its own. Stage 1 of the pair holds a chunk to
+  batch `[p, p+M)`, the next chunk starts in `[p+1, p+M]`: every stage drops its state past that start (the rejected
+  drafts) without a frame of its own, stage 0 before it runs the next batch and the stage with the head before it
+  answers this one, so its one set of rollback states serves every conversation. Stage 1 of the pair holds a chunk to
   this, and after a `DRAFT` batch to the one start that follows from its own picks (`p + 1` + the drafts kept); any
   other start is answered by `ERROR` `protocol` and ends that session alone.
 
