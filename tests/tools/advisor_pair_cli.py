@@ -4,6 +4,7 @@ import ctypes
 import hashlib
 import json
 import os
+import select
 import socket
 import struct
 import subprocess
@@ -793,6 +794,26 @@ class StageCli(unittest.TestCase):
                     self.check_stream(lines, 40)
                 else:
                     self.assertEqual([json.loads(line)["ids"] for line in lines], [self.expected(40)] * 3)
+
+    def test_boost_retry_with_unread_stderr(self):
+        launch, _ = self.streaming_pair(2)
+        reader, writer, filled = self.full_pipe()
+        # A 64-byte plan needs one MiB, plus the 10,240 MiB reserve and 3,515 MiB cold.
+        try:
+            driver = launch(0, stderr=writer, switches={"FIXTURE_HOST_MIB": "13756", "FIXTURE_BOOST_CLEARS": "1"})
+        finally:
+            os.close(writer)
+        ready, _, _ = select.select([driver.stdout], [], [], 8)
+        self.assertTrue(ready, "stage never answered after the first memory retry with unread stderr")
+        first = os.read(driver.stdout.fileno(), 1).decode()
+        self.assertTrue(first, "stage stopped before answering")
+        with os.fdopen(reader, "rb", closefd=False) as messages:
+            self.assertEqual(messages.read(filled), b"x" * filled)
+            rest, _ = driver.communicate(timeout=10)
+            stderr = messages.read().decode()
+        self.check_answers((driver.returncode, first + rest, stderr))
+        notice = "memory guard: the kernel holds 8964 MiB back for now (a raised low watermark); the start waits up to 30 s for it"
+        self.assertEqual(stderr.splitlines().count(notice), 1, stderr)
 
     def test_words_nobody_reads_hold_up_no_answer(self):
         """stderr is full from the start and never read: every answer arrives, and the run ends by itself."""
