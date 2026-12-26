@@ -267,12 +267,6 @@ enable_testing()
 
 add_custom_target(check COMMAND ${CMAKE_CTEST_COMMAND} -L check --output-on-failure USES_TERMINAL)
 
-# A bench used as a CTest command also has to be built by a clean check target.
-function(add_glm53_linear_check test program)
-  add_dependencies(check ${program})
-  add_test(NAME ${test} COMMAND ${program} --check)
-endfunction()
-
 # Host-only tests: the scheduler's and the server's policies, no GPU.
 add_executable(ragon-draft-guard-tests tests/draft_guard_tests.cpp)  # host only: the guard's policy (BACKLOG 10)
 target_include_directories(ragon-draft-guard-tests PRIVATE src)
@@ -393,7 +387,7 @@ target_include_directories(ragon-glm53-linear-order-tests PRIVATE src)
 add_test(NAME glm53_linear_order COMMAND ragon-glm53-linear-order-tests)
 add_executable(glm53-linear-bench-fixture EXCLUDE_FROM_ALL bench/glm53_linear/bench_fixture.cpp)
 target_include_directories(glm53-linear-bench-fixture PRIVATE bench/glm53_linear/test_device src)
-add_glm53_linear_check(glm53_linear_host_check glm53-linear-bench-fixture)
+add_test(NAME glm53_linear_host_check COMMAND glm53-linear-bench-fixture --check)
 add_test(NAME glm53_linear_bench_faults COMMAND ${Python3_EXECUTABLE}
          ${CMAKE_CURRENT_SOURCE_DIR}/bench/glm53_linear/bench_faults.py $<TARGET_FILE:glm53-linear-bench-fixture>)
 foreach(projection IN ITEMS all_fast kda dsa)
@@ -649,7 +643,7 @@ target_sources(ragon_core PRIVATE src/core/glm53/linear_blocked.cu)
 set_source_files_properties(src/core/glm53/linear_blocked.cu PROPERTIES COMPILE_OPTIONS -fmad=false)
 add_executable(glm53-linear-bench bench/glm53_linear/bench.cu)
 target_link_libraries(glm53-linear-bench PRIVATE ragon_core)
-add_glm53_linear_check(glm53_linear_wide glm53-linear-bench)
+add_test(NAME glm53_linear_wide COMMAND glm53-linear-bench --check)
 # Which of the two kernels a projection launches: the bits are equal, so each run replaces one by an empty kernel.
 foreach(kernel IN ITEMS blocked row)
   add_test(NAME glm53_linear_launches_${kernel} COMMAND ragon-glm53-linear-tests --skipped ${kernel})
@@ -687,7 +681,6 @@ if(TARGET ragon_pair)
   set_tests_properties(glm53_pair_weights_w8 PROPERTIES PASS_REGULAR_EXPRESSION "plans .* w8 weights")
   set_tests_properties(glm53_pair_weights_default glm53_pair_weights_w8 PROPERTIES FIXTURES_REQUIRED glm53_tiny_ckpt
                        ENVIRONMENT "RAGON_ADVISOR_WINDOWS_PAIR=1;CUDA_VISIBLE_DEVICES=;HIP_VISIBLE_DEVICES=")
-  add_dependencies(check ragon-glm53-pair)
   # Context reuse on the real kernels: resumed against uncached on the synthetic checkpoint (needs it; not a ctest).
   add_executable(ragon-glm53-reuse-check tests/glm53_reuse_check.cu src/advisor/glm53_stage.cu)
   target_link_libraries(ragon-glm53-reuse-check PRIVATE ragon_pair ragon_core)
@@ -845,7 +838,8 @@ else()
     include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/grammar.cmake)
   endif()
 endif()  # CMAKE_CUDA_COMPILER
-# Every test that is not a validate test is a check test; `check` builds every test program first.
+# Every test that is not a validate test is a check test. `check` builds every program first: the tests run tools and
+# stand-ins too, whatever their names (tests/check_programs.py).
 get_property(_ragon_tests DIRECTORY PROPERTY TESTS)
 foreach(t IN LISTS _ragon_tests)
   get_test_property(${t} LABELS _labels)
@@ -854,5 +848,9 @@ foreach(t IN LISTS _ragon_tests)
   endif()
 endforeach()
 get_property(_ragon_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
-list(FILTER _ragon_targets INCLUDE REGEX "-tests$")
-add_dependencies(check ${_ragon_targets})
+foreach(t IN LISTS _ragon_targets)
+  get_target_property(_type ${t} TYPE)
+  if(_type STREQUAL "EXECUTABLE")
+    add_dependencies(check ${t})
+  endif()
+endforeach()

@@ -16,7 +16,6 @@ add_executable(ragon-metal-serve-standin ${metal_serve} src/serve/api.cpp src/se
 target_compile_definitions(ragon-metal-serve-standin PRIVATE RAGON_API_HOST_ONLY)
 target_include_directories(ragon-metal-serve-standin BEFORE PRIVATE tests/metal_standin src)
 target_link_libraries(ragon-metal-serve-standin PRIVATE ragon_tokenizer Threads::Threads)
-add_dependencies(check ragon-metal-serve-standin)
 add_test(NAME metal_serve_log COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/metal_serve_log_test.py
          $<TARGET_FILE:ragon-metal-serve-standin>)
 add_test(NAME metal_reopen COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/metal_reopen_test.py
