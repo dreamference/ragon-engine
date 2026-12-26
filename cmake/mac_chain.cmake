@@ -16,7 +16,8 @@ target_link_libraries(ragon-mac-stage-chain-tests PRIVATE ragon_mac_chain)
 add_test(NAME mac_stage_chain COMMAND ragon-mac-stage-chain-tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/flash_next)
 find_program(PAIR_KEYGEN ssh-keygen)
 if(Python3_FOUND AND PAIR_KEYGEN AND TARGET ${_pair_text})  # the tokenizer, as the pair's own test has it (advisor.cmake)
-  add_executable(ragon-mac-stage-chain-cli tests/mac_stage_chain_cli.cpp ${_pair_text_sources})
+  add_executable(ragon-mac-stage-chain-cli tests/mac_stage_chain_cli.cpp tests/advisor_fixture/stream_limits.cpp
+                 ${_pair_text_sources})
   target_include_directories(ragon-mac-stage-chain-cli PRIVATE tests)
   target_link_libraries(ragon-mac-stage-chain-cli PRIVATE ragon_mac_chain ${_pair_text})
   set(_chain ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/mac_stage_chain_cli.py

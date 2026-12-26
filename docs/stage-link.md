@@ -154,14 +154,17 @@ Each answer is one JSON line: on stdout, or appended to `--out`, where what the 
 With `RAGON_ADVISOR_STREAM_IDS=1` and no `--out`, each token's id is a line of its own as soon as it is chosen, before
 the answer's line. A failed answer goes to stderr, and a streaming run ends with it. The pair tool (section 7) does the
 same through the same code (`AnswerStream`, `src/advisor/pair_run.hpp`). A thread of its own writes the lines, so a
-caller that reads slowly holds up no token; the program then waits for it at its end, with the conversation closed. A
+caller that reads slowly holds up no token. The program waits for its caller at the end, with the conversations closed,
+and earlier only when 8 MiB are unread (an answer at the default context is under 4 MiB). It waits as long as the caller
+goes on taking pages of 4 KiB, so one that reads slowly gets every line in order. After 5 minutes in which it took
+nothing, stage 0 says so on stderr and ends with 3, which frees its model and the link; the unread rest is lost. A
 caller that is gone fails the answer: stage 0 sends `CANCEL`, the next stage drops the conversation, and the exit code
 is 3. That is seen when an id is written, so not during a prompt's prefill; a caller that stops a question there ends
 stage 0's process, and the lost link then ends the conversation. With `--out` nothing is streamed and stage 0 cannot
 tell that a caller has gone: ending its process is the only way to stop such an answer.
 
-It ends with 0 when every question is answered, 1 for a file it cannot use, 3 when an answer failed or the next stage
-is not there, 5 when `--out` or `render` belongs to another run, 64 for wrong options and 75 when it is switched off or
+It ends with 0 when every question is answered, 1 for a file it cannot use, 3 when an answer failed, the next stage
+is not there or a stream's caller left or read nothing for 5 minutes, 5 when `--out` or `render` belongs to another run, 64 for wrong options and 75 when it is switched off or
 the Mac has too little memory.
 
 Start the last stage first: stage 1 prints `stage 1 listening on port P` only once stage 2 has let it in, so that line
