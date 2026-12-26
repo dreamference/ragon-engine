@@ -34,7 +34,8 @@ STEP_BYTES = ROW + 40 + 56  # a row with its header, and the answer to it
 CHUNK_BYTES = 512 * ROW  # 16 MiB
 AROUND = 4096  # what the encryption and TCP add to a step at most
 LIMITS = 0.5  # the cable limits a step when it takes at least half of it: as long as both halves together
-TRIAL = ("halves", "wire", "link", "switch")  # what the trial has records for
+GATE = ("halves", "wire", "link", "switch")  # what must hold before a half is loaded
+TRIAL = (*GATE, "blocks")  # what the trial has records for
 
 
 class Missed(Exception):
@@ -359,13 +360,20 @@ def removed(r):
 
 
 def blocks(r):
-    took = r["blocks"]
-    known(set(took) == set(MINUTES), f"blocks: {sorted(took)}")
-    for name, minutes in took.items():
-        number(minutes, f"the time of {name}", above=True)
-    over = {name: m for name, m in took.items() if m > MINUTES[name]}
+    """Each block did its work, gave both locks back, and took no longer than it may."""
+    took, wanted = r["blocks"], ("link",) if r["night"]["what"] == "trial" else tuple(MINUTES)
+    for name, block in took.items():
+        need(block.get("failed") is None, f"{name}: broken off: {block.get('failed')}")
+        kept = [box for box, back in block.get("locks", {}).items() if back is False]
+        need(not kept, f"{name}: no lock was given back on {' and '.join(kept)}: {block.get('why')}")
+    known(set(took) == set(wanted), f"blocks: {sorted(took)}")
+    for name, block in took.items():
+        known("failed" in block, f"{name}: nothing says how it ended")
+        known(set(block["locks"]) == set(BOXES) and all(back is True for back in block["locks"].values()), f"{name}: the locks: {block['locks']}")
+        number(block["minutes"], f"the time of {name}", above=True)
+    over = {name: block["minutes"] for name, block in took.items() if block["minutes"] > MINUTES[name]}
     need(not over, f"a lock was held too long: {over} minutes")
-    return ", ".join(f"{name} {m:.1f}" for name, m in took.items()) + " minutes"
+    return ", ".join(f"{name} {block['minutes']:.1f}" for name, block in took.items()) + " minutes; every lock was given back"
 
 
 RULES = {
