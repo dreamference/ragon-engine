@@ -322,35 +322,64 @@ class MacChain(unittest.TestCase):
         [failure] = [json.loads(line) for line in err.splitlines() if line.startswith('{"prompt_id"')]
         self.assertEqual((failure["prompt_id"], failure["generated"]), ("question", len(out)))
 
-    @unittest.skipIf(BUILT, "the built program waits for its reader as long as the product does")
-    def test_a_reader_that_reads_nothing_ends_the_run(self):
-        """Its pipe stays open and full throughout: the program ends by itself, and the next caller is answered."""
-        self.node_serves()
-        reader, writer = os.pipe()
-        self.addCleanup(os.close, reader)
+    def fill(self, writer):
+        """The pipe takes no byte more until somebody reads."""
         os.set_blocking(writer, False)
         for piece in (b"x" * 4096, b"x"):
             with suppress(BlockingIOError):
                 while True:
                     os.write(writer, piece)
         os.set_blocking(writer, True)
-        ask = [*self.node(0), *self.asking(self.question)]
+
+    def ends_by_itself(self, driver):
         try:
-            driver = self.run_program(ask, stream="1", stdout=writer, stall="2")
-        finally:
-            os.close(writer)
-        try:
-            driver.wait(timeout=60)
+            driver.wait(timeout=30)
         except subprocess.TimeoutExpired:
             self.fail("stage 0 waits for its reader and keeps the model and the link")
-        err = driver.stderr.read()
+        return driver.stderr.read()
+
+    @unittest.skipIf(BUILT, "the built program waits for its reader as long as the product does")
+    def test_a_reader_that_reads_nothing_ends_the_run(self):
+        """Its pipe stays open and full throughout: the program ends by itself, and the next caller is answered."""
+        self.node_serves()
+        ask = [*self.node(0), *self.asking(self.question)]
+        for stream in ("1", "0"):
+            with self.subTest(stream=stream):
+                reader, writer = os.pipe()
+                self.addCleanup(os.close, reader)
+                self.fill(writer)
+                try:
+                    driver = self.run_program(ask, stream=stream, stdout=writer, stall="2")
+                finally:
+                    os.close(writer)
+                err = self.ends_by_itself(driver)
+                self.assertEqual(driver.returncode, 3, err)
+                self.assertIn("ragon-mac-stage: the caller read nothing for 2 s", err)
+                rc, out, err = self.ends(self.run_program(ask, stream="1"))
+                self.assertEqual(rc, 0, err)
+                ids, digests, end = self.chats["question", "low"]
+                self.assertEqual([json.loads(line) for line in out[:-1]], ids)
+                self.assertEqual(self.answer(out[-1]), (ids, digests, end))
+
+    @unittest.skipIf(BUILT, "the built program waits for its reader as long as the product does")
+    def test_an_answer_that_fails_with_the_output_full_ends_the_run(self):
+        """The next stage is lost while nobody reads: stage 0 says that the answer failed, and ends by itself."""
+        self.node_serves()
+        self.relays[1].delay = 0.12  # each way, so that tokens are still to come when the pipe is full
+        reader, writer = os.pipe()
+        self.addCleanup(os.close, reader)
+        try:
+            driver = self.run_program([*self.node(0), *self.asking(self.questions)], stream="1", stdout=writer, stall="6")
+            self.assertTrue(os.read(reader, 32).strip().isdigit())
+            self.fill(writer)
+        finally:
+            os.close(writer)
+        time.sleep(0.8)
+        self.running[1].kill()
+        err = self.ends_by_itself(driver)
         self.assertEqual(driver.returncode, 3, err)
-        self.assertIn("ragon-mac-stage: the caller read nothing for 2 s", err)
-        rc, out, err = self.ends(self.run_program(ask, stream="1"))
-        self.assertEqual(rc, 0, err)
-        ids, digests, end = self.chats["question", "low"]
-        self.assertEqual([json.loads(line) for line in out[:-1]], ids)
-        self.assertEqual(self.answer(out[-1]), (ids, digests, end))
+        [failure] = [json.loads(line) for line in err.splitlines() if line.startswith('{"prompt_id"')]
+        self.assertEqual(failure["prompt_id"], "question")
 
     def test_prompts_are_the_checkpoints_own_template(self):
         """Token for token its render, at both efforts; the answers equal one process over those tokens."""

@@ -2756,11 +2756,24 @@ void test_stream_reader() {
     std::string all;
     const auto start = std::chrono::steady_clock::now();
     for (int i = 0; i < 20000; ++i) {
-      stream.token(uint32_t(i));
+      if (!stream.line(std::to_string(i))) break;
       all += std::to_string(i) + "\n";
     }
     expect(stream.finish() && caller.text() == all, "stream: a slow caller gets every token in order");
     expect(std::chrono::steady_clock::now() - start > Ms(2000), "stream: though it took longer than a stall may");
+  }
+  {  // A line larger than what may wait: its first part waits here, the rest with the program, and it arrives whole.
+    Caller caller;
+    std::ostream out(&caller);
+    AnswerStream stream(out, reader_reads, {32, Ms(5000)});
+    caller.hold(true);
+    const std::string first(31, 'a'), second(63, 'b'), third(200, 'c');
+    expect(stream.line(first), "stream: a line that fits is taken at once");
+    auto rest = std::async(std::launch::async, [&] { return stream.line(second); });
+    expect(rest.wait_for(Ms(250)) == std::future_status::timeout, "stream: 64 bytes do not wait in a queue of 32 that is full");
+    caller.hold(false);
+    expect(rest.get() && stream.line(third) && stream.finish() && caller.text() == first + "\n" + second + "\n" + third + "\n",
+           "stream: lines larger than the queue arrive whole and in order");
   }
   {  // What the header says of the largest answer at the default context: any id, gap and digest at its longest.
     Answer a;

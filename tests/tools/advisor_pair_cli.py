@@ -164,7 +164,7 @@ class StageCli(unittest.TestCase):
             self.stack.callback(door.close)
         bounds = [0, *cuts, 4]
 
-        def launch(i, *extra, switches=None, preexec_fn=None, stdout=subprocess.PIPE):
+        def launch(i, *extra, switches=None, preexec_fn=None, stdout=subprocess.PIPE, stderr=subprocess.PIPE):
             args = [
                 BINARY,
                 "--ckpt",
@@ -209,7 +209,7 @@ class StageCli(unittest.TestCase):
                 [*args, *extra],
                 text=True,
                 stdout=stdout,
-                stderr=subprocess.PIPE,
+                stderr=stderr,
                 env={**env, **switches},
                 preexec_fn=preexec_fn,
             )
@@ -225,12 +225,13 @@ class StageCli(unittest.TestCase):
         for proc in self.stages:
             if proc.poll() is None:
                 proc.kill()
-        said = "".join(proc.stderr.read() for proc in self.stages if not proc.stderr.closed)
+        said = "".join(proc.stderr.read() for proc in self.stages if proc.stderr and not proc.stderr.closed)
         for proc in self.stages:
             proc.wait(timeout=5)
             if proc.stdout:
                 proc.stdout.close()
-            proc.stderr.close()
+            if proc.stderr:
+                proc.stderr.close()
         self.stages.clear()
         return said
 
@@ -629,6 +630,10 @@ class StageCli(unittest.TestCase):
         """A pipe that takes no byte more until somebody reads: its ends, and how many bytes are in it."""
         reader, writer = os.pipe()
         self.stack.callback(os.close, reader)
+        return reader, writer, self.fill(writer)
+
+    @staticmethod
+    def fill(writer):
         os.set_blocking(writer, False)
         size = 0
         for piece in (b"x" * 4096, b"x"):
@@ -636,7 +641,7 @@ class StageCli(unittest.TestCase):
                 while True:
                     size += os.write(writer, piece)
         os.set_blocking(writer, True)
-        return reader, writer, size
+        return size
 
     def ends(self, proc, limit=30):
         stdout, stderr = proc.communicate(timeout=limit)
@@ -724,28 +729,127 @@ class StageCli(unittest.TestCase):
         self.assertEqual(rc, 0, stderr)
         self.check_stream(lines, 4)
 
-    def test_a_reader_that_reads_nothing_ends_the_run(self):
-        """Its pipe stays open and full throughout: the program ends by itself, and the next caller is answered."""
-        launch, last = self.streaming_pair(40)
-        reader, writer, _ = self.full_pipe()
-        try:
-            driver = launch(0, switches={STREAM: "1", "FIXTURE_STREAM_STALL_S": "2"}, stdout=writer)
-        finally:
-            os.close(writer)
+    def ends_by_itself(self, driver):
         try:
             driver.wait(timeout=25)
         except subprocess.TimeoutExpired:
             self.fail("stage 0 waits for its reader and keeps the model and the link")
-        stderr = driver.stderr.read()
-        self.assertEqual(driver.returncode, 3, stderr)
-        self.assertIn("ragon-glm53-pair: the caller read nothing for 2 s", stderr)
-        self.assertEqual(stderr.count("5 prompt tokens, 40 generated"), 3, "every answer was computed")
-        self.check_free()
-        rc, lines, stderr = self.ends(launch(0, "--max-new", "4", switches={STREAM: "1"}))
-        self.assertEqual(rc, 0, stderr)
-        self.check_stream(lines, 4)
-        self.assertIsNone(last.poll())
-        os.fstat(reader)  # and the first reader is still there
+
+    def computed(self, driver):
+        """Wait until all three answers are computed. Returns what stage 0 said until then."""
+        limit = threading.Timer(40, driver.kill)
+        limit.start()
+        said = ""
+        while "\nt2 " not in said and (line := driver.stderr.readline()):
+            said += line
+        limit.cancel()
+        return said
+
+    def test_a_reader_that_reads_nothing_ends_the_run(self):
+        """Its pipe stays open and full throughout: the program ends by itself, and the next caller is answered."""
+        launch, last = self.streaming_pair(40)
+        for stream in ("1", "0"):
+            with self.subTest(stream=stream):
+                reader, writer, _ = self.full_pipe()
+                try:
+                    driver = launch(0, switches={STREAM: stream, "FIXTURE_STREAM_STALL_S": "2"}, stdout=writer)
+                finally:
+                    os.close(writer)
+                self.ends_by_itself(driver)
+                stderr = driver.stderr.read()
+                self.assertEqual(driver.returncode, 3, stderr)
+                self.assertIn("ragon-glm53-pair: the caller read nothing for 2 s", stderr)
+                self.assertEqual(stderr.count("5 prompt tokens, 40 generated"), 3, "every answer was computed")
+                self.check_free()
+                rc, lines, stderr = self.ends(launch(0, "--max-new", "4", switches={STREAM: "1"}))
+                self.assertEqual(rc, 0, stderr)
+                self.check_stream(lines, 4)
+                self.assertIsNone(last.poll())
+                os.fstat(reader)  # and the first reader is still there
+
+    def test_a_late_reader_holds_no_model_and_no_link(self):
+        """All is computed and nobody reads yet: the next caller has its answers first, then the late one all of its own."""
+        launch, _ = self.streaming_pair(40)
+        for stream in ("1", "0"):
+            with self.subTest(stream=stream):
+                freed = self.root / f"freed{stream}"
+                reader, writer, junk = self.full_pipe()
+                try:
+                    driver = launch(0, switches={STREAM: stream, "FIXTURE_FREED": str(freed)}, stdout=writer)
+                finally:
+                    os.close(writer)
+                said = self.computed(driver)
+                self.assertIn("\nt2 ", said, "the last answer waits for the reader of the first")
+                rc, lines, stderr = self.ends(launch(0, "--max-new", "4", switches={STREAM: "1"}))
+                self.assertEqual(rc, 0, stderr)
+                self.check_stream(lines, 4)
+                self.assertTrue(freed.exists(), "stage 0 still holds its model")
+                self.assertIsNone(driver.poll(), "stage 0 waits for its reader")
+                data = b""
+                while piece := os.read(reader, 1 << 16):
+                    data += piece
+                self.assertEqual(driver.wait(timeout=10), 0, driver.stderr.read())
+                lines = data[junk:].decode().splitlines()
+                if stream == "1":
+                    self.check_stream(lines, 40)
+                else:
+                    self.assertEqual([json.loads(line)["ids"] for line in lines], [self.expected(40)] * 3)
+
+    def test_words_nobody_reads_hold_up_no_answer(self):
+        """stderr is full from the start and never read: every answer arrives, and the run ends by itself."""
+        launch, _ = self.streaming_pair(40)
+        _, writer, _ = self.full_pipe()
+        try:
+            driver = launch(0, switches={STREAM: "1", "FIXTURE_STREAM_STALL_S": "2"}, stderr=writer)
+        finally:
+            os.close(writer)
+        try:
+            stdout, _ = driver.communicate(timeout=25)
+        except subprocess.TimeoutExpired:
+            self.fail("stage 0 waits for somebody to read its messages")
+        self.assertEqual(driver.returncode, 0)
+        self.check_stream(stdout.splitlines(), 40)
+
+    def test_an_answer_that_fails_with_both_outputs_full_ends_the_run(self):
+        """Nobody reads the answers or the messages any more when the last stage is lost."""
+        launch, last = self.streaming_pair(60000)  # seconds of work, and far more than a pipe holds
+        _, writer, _ = self.full_pipe()
+        said, messages = os.pipe()
+        self.stack.callback(os.close, said)
+        try:
+            driver = launch(0, switches={STREAM: "1", "FIXTURE_STREAM_STALL_S": "4"}, stdout=writer, stderr=messages)
+            text = b""
+            while b"stop set:" not in text or not text.endswith(b"\n"):
+                self.assertTrue(piece := os.read(said, 4096), text)
+                text += piece
+            time.sleep(0.5)
+            self.fill(messages)  # it writes no message while it computes
+        finally:
+            os.close(writer)
+            os.close(messages)
+        self.assertIsNone(driver.poll())
+        last.kill()
+        self.ends_by_itself(driver)
+        self.assertEqual(driver.returncode, 3)
+
+    def test_a_reader_that_reads_a_little_gets_every_token(self):
+        """Less than a page in all the time that ends the run of one that reads nothing, three times over."""
+        count, stall = 600, 2
+        launch, _ = self.streaming_pair(count)
+        reader, writer, junk = self.full_pipe()
+        try:
+            driver = launch(0, switches={STREAM: "1", "FIXTURE_STREAM_STALL_S": str(stall)}, stdout=writer)
+        finally:
+            os.close(writer)
+        start, data = time.monotonic(), b""
+        while time.monotonic() < start + 3 * stall + 1:
+            data += os.read(reader, 100)
+            time.sleep(0.1)
+        self.assertIsNone(driver.poll(), "a caller that reads is given up")
+        while piece := os.read(reader, 1 << 16):
+            data += piece
+        self.assertEqual(driver.wait(timeout=10), 0, driver.stderr.read())
+        self.check_stream(data[junk:].decode().splitlines(), count)
 
     def test_a_reader_that_reads_slowly_gets_every_token(self):
         """A page at a time, far longer than the program waits for one that reads nothing."""
@@ -758,9 +862,7 @@ class StageCli(unittest.TestCase):
             os.close(writer)
         limit = threading.Timer(60, driver.kill)
         limit.start()
-        said = ""
-        while "\nt2 " not in said and (line := driver.stderr.readline()):
-            said += line
+        said = self.computed(driver)
         start, data = time.monotonic(), b""
         while piece := os.read(reader, 4096):
             data += piece
