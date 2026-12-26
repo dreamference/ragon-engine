@@ -22,11 +22,11 @@ def get(name, ask=False):
     return name in FILE if ask else FILE[name]
 
 
-def behind(how, i, texts, monkeypatch, dtype=torch.float32):
-    """Layer i on several texts at once: the fixture's own, and the same tokens in the opposite order."""
+def behind(how, i, texts, monkeypatch, dtype=torch.float32, text=0):
+    """Layer i on `texts` texts at once from number `text` on: 0 is the fixture's own, 1 the same tokens in the opposite order."""
     monkeypatch.setattr(whole, "chunks", lambda n: FILE["chunks"].tolist())
     before = FILE["in.streams"] if i == 0 else FILE["out.streams.0"]
-    streams, table = (torch.stack([x, x.flip(0)][:texts]).to(dtype) for x in (before, FILE["in.table"]))
+    streams, table = (torch.stack([x, x.flip(0)][text : text + texts]).to(dtype) for x in (before, FILE["in.table"]))
     return whole.layer(i, how, whole.fixtures.tiny_config(), get, table, streams)
 
 
@@ -37,6 +37,8 @@ def test_a_text_gets_the_published_streams_whatever_is_beside_it(i, monkeypatch)
     both = behind(ON["f32"], i, 2, monkeypatch)
     assert whole.layers.apart(both[0], want).max() < 2**-9
     assert whole.layers.apart(both[1], want).max() > 0.1
+    alone = behind(ON["f32"], i, 1, monkeypatch, text=1)
+    assert torch.equal(both[1], alone[0])
 
 
 @pytest.mark.parametrize("i", [0, 1])
