@@ -213,13 +213,13 @@ first column), less `parked`. "Full" is a file cache of at least twice the low w
 | bf16 | 0 | 3 drafts, 1,040 MiB of store | 105,309 | 108,824 |
 | bf16 | 1 | no drafts | 104,373 | 107,888 |
 | bf16 | 1 | 3 drafts | 110,383 | 113,898 |
-| bf16 | 1 | 3 drafts, 704 MiB of store | 110,131 | 113,646 |
+| bf16 | 1 | 3 drafts, 704 MiB of store | 110,132 | 113,647 |
 | w8 | 0 | no drafts | 100,919 | 104,434 |
 | w8 | 0 | 3 drafts | 101,153 | 104,668 |
 | w8 | 0 | 3 drafts, 1,040 MiB of store | 102,203 | 105,718 |
 | w8 | 1 | no drafts | 101,654 | 105,169 |
 | w8 | 1 | 3 drafts | 107,519 | 111,034 |
-| w8 | 1 | 3 drafts, 704 MiB of store | 107,267 | 110,782 |
+| w8 | 1 | 3 drafts, 704 MiB of store | 107,268 | 110,783 |
 
 **A raised low watermark.** When memory is fragmented the kernel adds a "boost" to a zone's low watermark (`boost` in
 `/proc/zoneinfo`, in pages), up to 8,964 MiB on a DGX Spark, and takes it off MemAvailable like the rest of the watermark.

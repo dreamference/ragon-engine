@@ -47,8 +47,9 @@ Glm53Stage stage(int a, int b, bool draft) { return {1, a, b, false, b == 45, dr
 // A stage whose target layers are all KDA but which holds the draft layer plans and allocates the DSA scratch.
 void draft_only_scratch(const Glm53Config& c) {
   const Glm53Stage kda_draft = stage(44, 45, true), kda = stage(44, 45, false), dsa = stage(3, 4, false);
+  const Glm53Stage kda_headless = {1, 44, 45, false, false, false};  // `dsa` has no head either
   const size_t dsa_part = Glm53Model::scratch_plan(c, dsa, kChunk, kContext) -
-                          Glm53Model::scratch_plan(c, kda, kChunk, kContext);
+                          Glm53Model::scratch_plan(c, kda_headless, kChunk, kContext);
   const size_t draft_rows = 4 * size_t(kChunk) * c.hidden * 2;  // the draft layer's input [M][2D], residual, output
   check(Glm53Model::scratch_plan(c, kda_draft, kChunk, kContext) ==
             Glm53Model::scratch_plan(c, kda, kChunk, kContext) + dsa_part + draft_rows,
@@ -406,23 +407,23 @@ void starts(const std::string& config_dir) {
   } rows[] = {{"box 0, bf16, no drafts", 0, kBf16, 65536, 0, 0, 104025, 98340237516},
               {"box 0, bf16, drafts", 0, kBf16, 65536, 3, 0, 104259, 98585047356},
               {"box 0, bf16, drafts and a store", 0, kBf16, 65536, 3, 1040, 105309, 99686215996},
-              {"box 1, bf16, no drafts", 1, kBf16, 65536, 0, 0, 104373, 98704939134},
-              {"box 1, bf16, drafts", 1, kBf16, 65536, 3, 0, 110383, 105006709004},
-              {"box 1, bf16, drafts and a store", 1, kBf16, 65536, 3, 704, 110131, 104743056582},
+              {"box 1, bf16, no drafts", 1, kBf16, 65536, 0, 0, 104373, 98705212110},
+              {"box 1, bf16, drafts", 1, kBf16, 65536, 3, 0, 110383, 105006981980},
+              {"box 1, bf16, drafts and a store", 1, kBf16, 65536, 3, 704, 110132, 104743329558},
               {"box 0, w8, no drafts", 0, kW8, 65536, 0, 0, 100919, 95083770324},
               {"box 0, w8, drafts", 0, kW8, 65536, 3, 0, 101153, 95328580164},
               {"box 0, w8, drafts and a store", 0, kW8, 65536, 3, 1040, 102203, 96429748804},
-              {"box 1, w8, no drafts", 1, kW8, 65536, 0, 0, 101654, 95854250766},
-              {"box 1, w8, drafts", 1, kW8, 65536, 3, 0, 107519, 102003584220},
-              {"box 1, w8, drafts and a store", 1, kW8, 65536, 3, 704, 107267, 101739931798},
+              {"box 1, w8, no drafts", 1, kW8, 65536, 0, 0, 101654, 95854523742},
+              {"box 1, w8, drafts", 1, kW8, 65536, 3, 0, 107519, 102003857196},
+              {"box 1, w8, drafts and a store", 1, kW8, 65536, 3, 704, 107268, 101740204774},
               // A store without drafts keeps the four conversations, and a split holds one.
-              {"box 1, bf16, a store", 1, kBf16, 65536, 0, 704, 105084, 99450345598},
-              {"box 1, w8, a store", 1, kW8, 65536, 0, 704, 102365, 96599657230},
-              {"box 1, bf16, one conversation", 1, kBf16, 65536, 0, 0, 103135, 97407325226, true},
-              {"box 1, w8, one conversation", 1, kW8, 65536, 0, 0, 100417, 94556636858, true},
-              {"box 1, bf16, one conversation and a store", 1, kBf16, 65536, 0, 704, 103846, 98152731690, true},
+              {"box 1, bf16, a store", 1, kBf16, 65536, 0, 704, 105084, 99450618574},
+              {"box 1, w8, a store", 1, kW8, 65536, 0, 704, 102365, 96599930206},
+              {"box 1, bf16, one conversation", 1, kBf16, 65536, 0, 0, 103136, 97407598202, true},
+              {"box 1, w8, one conversation", 1, kW8, 65536, 0, 0, 100417, 94556909834, true},
+              {"box 1, bf16, one conversation and a store", 1, kBf16, 65536, 0, 704, 103846, 98153004666, true},
               // Drafts alone: four conversations and no replay rows, which are 128 KiB more. Here that is 1 MiB of start.
-              {"box 1, bf16, drafts, 65,576 tokens", 1, kBf16, 65576, 3, 0, 110384, 105007784364}};
+              {"box 1, bf16, drafts, 65,576 tokens", 1, kBf16, 65576, 3, 0, 110384, 105008057340}};
   for (const auto& r : rows) {
     advisor::StageStart s;
     s.dir = r.stage ? one.path : zero.path;
