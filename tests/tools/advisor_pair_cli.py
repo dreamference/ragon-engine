@@ -555,15 +555,37 @@ class StageCli(unittest.TestCase):
         self.assertNotIn("stage_cuts", run)
         self.assertEqual(set(run["ckpt"]), {"digest", "revision"})
 
+    def test_bad_draft_without_batching(self):
+        launch = self.launcher(self.stores(2, "full"), [2], shared=False)
+        for value in ("bad", "99999999999999999999"):
+            with self.subTest(value=value):
+                proc = launch(0, "--draft", value, switches={BATCHING: "0"})
+                stdout, stderr = proc.communicate(timeout=10)
+                self.assertEqual((proc.returncode, stdout), (64, ""), stderr)
+                self.assertEqual(stderr, f"ragon-glm53-pair: --draft takes a whole number from 0 to 64, not {value}\n")
+
+    def test_conversations_needs_a_whole_count(self):
+        launch = self.launcher(self.stores(2, "full"), [2], shared=False)
+        for stage in range(2):
+            for value in ("2x", "2.0", " 2", "+2", "-1", "", "0", "5", "99999999999999999999"):
+                with self.subTest(stage=stage, value=value):
+                    proc = launch(stage, "--conversations", value, switches={BATCHING: "1", "FIXTURE_FORBID_LOAD": "1"})
+                    stdout, stderr = proc.communicate(timeout=10)
+                    self.assertEqual((proc.returncode, stdout), (64, ""), stderr)
+                    self.assertIn("--conversations", stderr)
+                    self.assertIn(value, stderr)
+
     def test_conversations(self):
         # Three questions of 400 tokens: with two conversations the second starts before the first ends.
         count = 400
+        opens = self.root / "driver-opens"
         result = self.start_chain(
             self.stores(2, "full"), [2], shared=False, max_new=count, extra={i: ["--conversations", "2"] for i in range(2)},
-            switches={BATCHING: "1"},
+            switches={BATCHING: "1", "FIXTURE_DRIVER_PLACES": str(opens)},
         )
         self.assertEqual(result[0], 0, result[2])
         self.assertIn("(2 conversations", result[2])
+        self.assertEqual(max(map(int, opens.read_text().splitlines())), 2, "simultaneously open on stage 0")
         answers = {a["prompt_id"]: a for a in map(json.loads, result[1].splitlines())}
         self.assertEqual(sorted(answers), ["t0", "t1", "t2"])
         for answer in answers.values():
@@ -584,7 +606,7 @@ class StageCli(unittest.TestCase):
             (1, "2", "--conversations with --stage-cuts is refused"),
         ]:
             with self.subTest(stage=stage, value=value):
-                self.assertIn(why, self.refused(launch, stage, "--conversations", value))
+                self.assertIn(why, self.refused(launch, stage, "--conversations", value, code=64 if value in ("0", "5") else 2))
         launch = self.launcher(dirs, [2], shared=False)
         for switches in ({}, {BATCHING: "0"}):
             with self.subTest(switches=switches):
@@ -801,6 +823,27 @@ class StageCli(unittest.TestCase):
         self.assertLess(stderr.count(" prompt tokens, "), 20, stderr)
         self.assertIsNone(last.poll())
 
+    def test_reader_loss_cancels_the_long_sibling_and_queue(self):
+        dirs = self.stores(2, "full")
+        for directory in dirs:
+            (directory / "generation_config.json").write_text(json.dumps({"eos_token_id": 256}))
+        launch = self.launcher(dirs, [2], shared=False, max_new=50000)
+        last = launch(1, "--max-context", "2048")
+        self.listening(last)
+        # 256 ends immediately. A zero reaches the context limit unless the driver's cancellation reaches it first.
+        opens = self.root / "opens"
+        driver = launch(0, "--conversations", "2", "--tokens", "256;0;0;0;0;0", "--max-context", "2048",
+                        switches={BATCHING: "1", "FIXTURE_OPENS": str(opens)})
+        driver.stdout.close()
+        driver.stdout = None
+        _, stderr = driver.communicate(timeout=20)
+        self.assertEqual(driver.returncode, 3, stderr)
+        failures = [json.loads(line) for line in stderr.splitlines() if line.startswith("{")]
+        self.assertTrue(all(f["error"] == "cancelled" for f in failures), stderr)
+        # The writer may discover EPIPE after the first worker has already taken its second question.
+        self.assertLessEqual(len(opens.read_text().splitlines()), 3, stderr)
+        self.assertIsNone(last.poll())
+
     def ends_by_itself(self, driver):
         try:
             driver.wait(timeout=25)
@@ -997,10 +1040,10 @@ class StageCli(unittest.TestCase):
                 before = self.check_free(before)
                 self.assertIsNone(last.poll())
 
-    def refused(self, launch, stage, *extra, **options):
+    def refused(self, launch, stage, *extra, code=2, **options):
         proc = launch(stage, *extra, **options)
         _, stderr = proc.communicate(timeout=10)
-        self.assertEqual(proc.returncode, 2, stderr)
+        self.assertEqual(proc.returncode, code, stderr)
         return stderr
 
     def test_switches(self):

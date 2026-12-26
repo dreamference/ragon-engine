@@ -47,6 +47,8 @@ class Glm53StageModel final : public StageModel {
   void open(uint32_t s) override {
     if (const char* log = std::getenv("FIXTURE_OPENS")) std::ofstream(log, std::ios::app) << "stage opens\n";
     pos_[s] = 0;
+    if (const char* log = std::getenv("FIXTURE_DRIVER_PLACES"); log && has_embed())
+      std::ofstream(log, std::ios::app) << pos_.size() << '\n';
     ++opens_;
   }
   const char* close(uint32_t s) override {
