@@ -71,7 +71,13 @@ int main(int argc, char** argv) {
   for (size_t i = 0; i + 1 < args.size(); ++i)
     if (args[i] == "--ckpt") dir = args[i + 1];
   return mac::chain_command(args, memory(std::getenv("RAGON_ADVISOR_MAC_CHAIN")),
-                            [&](const auto&) { return std::make_unique<Runner>(dir, counts); },
+                            [&](const auto& messages) {
+                              if (const char* failure = std::getenv("FIXTURE_RUN_FAILURE")) {
+                                counts.fail_in = 3;
+                                if (std::string(failure) == "device") counts.device_failure = messages;
+                              }
+                              return std::make_unique<Runner>(dir, counts);
+                            },
                             [](const std::string& f) { return ragon::chat_prompts(f, ragon::ChatFormat::ChatML); }, std::cout,
                             std::cerr);
 }
