@@ -110,7 +110,7 @@ def model(tmp_path, monkeypatch):
     return tmp_path, tensors, write
 
 
-def stopped(rounding, folder, out, file, monkeypatch):
+def stopped(rounding, folder, out, monkeypatch, *files):
     """A run that ends behind layer 0."""
     one = whole.layer
 
@@ -121,12 +121,12 @@ def stopped(rounding, folder, out, file, monkeypatch):
 
     with monkeypatch.context() as m, pytest.raises(KeyboardInterrupt):
         m.setattr(whole, "layer", layer)
-        whole.main(rounding, str(folder), out, file)
+        whole.main(rounding, str(folder), out, *files)
 
 
 def test_a_stopped_run_goes_on_to_the_numbers_of_a_fresh_one(model, monkeypatch):
     folder, file = model[0], text(model[0], "t", 37)
-    stopped("on", folder, str(folder / "b"), file, monkeypatch)
+    stopped("on", folder, str(folder / "b"), monkeypatch, file)
     one, computed = whole.layer, []
     monkeypatch.setattr(whole, "layer", lambda i, *a: (computed.append(i), one(i, *a))[1])
     whole.main("on", str(folder), str(folder / "b"), file)
@@ -140,7 +140,7 @@ def test_a_stopped_run_goes_on_to_the_numbers_of_a_fresh_one(model, monkeypatch)
 def test_a_stopped_run_of_something_else_is_refused(other, model, monkeypatch):
     folder, tensors, write = model
     file, out, rounding, says = text(folder, "t", 37), str(folder / "out"), "on", f"from a run with another {other}"
-    stopped("on", folder, out, file, monkeypatch)
+    stopped("on", folder, out, monkeypatch, file)
     if other == "rounding":
         rounding = "off"
     if other == "tokens":
@@ -161,6 +161,20 @@ def test_a_stopped_run_of_something_else_is_refused(other, model, monkeypatch):
     before = Path(out + ".part").read_bytes()
     with pytest.raises(ValueError, match=says):
         whole.main(rounding, str(folder), out, file)
+    assert not Path(out).exists() and Path(out + ".part").read_bytes() == before
+
+
+def test_two_prompts_are_not_one_of_both(model, monkeypatch):
+    """The same tokens and rows in the same order: only where the first prompt ends differs."""
+    folder, out = model[0], str(model[0] / "out")
+    files = [text(folder, "t", 37), text(folder, "u", 41)]
+    stopped("on", folder, out, monkeypatch, *files)
+    ids, rows = [json.load(open(f)) for f in files], [load_file(folder / f"{n}.safetensors") for n in "tu"]
+    (folder / "both.json").write_text(json.dumps(ids[0] + ids[1]))
+    whole.layers.packed.save({k: torch.cat([r[k] for r in rows]) if k != "scale" else rows[0][k] for k in rows[0]}, str(folder / "both.safetensors"))
+    before = Path(out + ".part").read_bytes()
+    with pytest.raises(ValueError, match="from a run with another tokens, table"):
+        whole.main("on", str(folder), out, str(folder / "both.json"))
     assert not Path(out).exists() and Path(out + ".part").read_bytes() == before
 
 

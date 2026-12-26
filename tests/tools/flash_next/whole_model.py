@@ -36,7 +36,10 @@ PRECISIONS = {
 
 
 def digest(x):
-    return hashlib.sha256(x.contiguous().reshape(-1).view(torch.uint8).numpy()).hexdigest()
+    """Of the bytes and their shape: two prompts of 45 tokens are not one of 90."""
+    h = hashlib.sha256(f"{x.dtype} {list(x.shape)} ".encode())
+    h.update(x.contiguous().reshape(-1).view(torch.uint8).numpy())
+    return h.hexdigest()
 
 
 class Weights:
