@@ -33,8 +33,8 @@ def test_equal_answers_pass_and_say_nothing_about_the_tokens(tmp_path):
 @pytest.mark.parametrize(
     "change, name",
     [
-        (lambda a: a[1].update(digests=["83fe1a0bf2055355"]), "tokens and digests"),
-        (lambda a: a[1].update(ids=[5513]), "tokens and digests"),
+        (lambda a: a[1].update(digests=["83fe1a0bf2055355"]), "tokens, leads and digests"),
+        (lambda a: a[1].update(ids=[5513]), "tokens, leads and digests"),
         (lambda a: a[1]["run"].update(build="cd"), "the program"),
         (lambda a: a.pop(), "an answer to every prompt"),
         (lambda a: a.clear(), "an answer to every prompt"),
@@ -61,3 +61,9 @@ def test_a_plan_that_judges_tokens_wants_the_references(tmp_path):
 
     rc, out, _ = run(tmp_path, judged=True, other=judge)
     assert rc == 1 and "FAIL the reference's token at every prompt" in out
+
+
+def test_another_lead_alone_is_the_exit_code(tmp_path):
+    """The digest is as it was: only the lead can show it."""
+    rc, out, _ = run(tmp_path, lambda a: a[1].update(gaps=[0.1130443]))
+    assert rc == 1 and "FAIL tokens, leads and digests" in out
