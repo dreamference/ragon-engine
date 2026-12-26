@@ -20,6 +20,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <iostream>
 #include <regex>
 #include <sstream>
@@ -113,6 +114,38 @@ bool is_small(const json& projection) {
   bool same = y.size() == 2 && projection.at("out") == 2 && projection.at("in") == 32;
   for (size_t i = 0; same && i < 2; ++i) same = std::fabs(want[i]) > 1e-6 && std::fabs(y[i] - want[i]) < 1e-6 * std::fabs(want[i]) + 1e-9;
   return same;
+}
+
+// An output that takes nothing until it is told to.
+struct Unread : std::streambuf {
+  std::promise<void> read;
+  std::shared_future<void> reads = read.get_future().share();
+  std::string text;
+  std::streamsize xsputn(const char* s, std::streamsize n) override { return reads.wait(), text.append(s, size_t(n)), n; }
+  int overflow(int c) override { return reads.wait(), text += char(c), c; }
+};
+
+// Whoever reads the result late, or never, does not keep the stage loaded.
+void unread_result() {
+  Dir d;
+  write(d.path, model());
+  std::promise<void> freed;
+  struct Watched : HostRunner {
+    std::promise<void>& freed;
+    explicit Watched(std::promise<void>& f) : freed(f) {}
+    ~Watched() override { freed.set_value(); }
+  };
+  Unread sink;
+  std::ostream out(&sink);
+  std::ostringstream err;
+  auto code = std::async(std::launch::async, [&] {
+    return mac::stage_command({"--ckpt", d.path.string(), "--stage", "0"}, reading("1"),
+                              [&] { return std::make_unique<Watched>(freed); }, out, err);
+  });
+  EXPECT(freed.get_future().wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+  EXPECT(code.wait_for(std::chrono::milliseconds(0)) == std::future_status::timeout);
+  sink.read.set_value();
+  EXPECT(code.get() == 0 && is_small(json::parse(sink.text).at("projection")));
 }
 
 void on_and_off() {
@@ -541,6 +574,7 @@ int main(int argc, char** argv) {
       built(args[0], args[1]);
     } else {
       on_and_off();
+      unread_result();
       refusals();
       last_reading();
       wide_matrices();

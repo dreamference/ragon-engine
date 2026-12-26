@@ -34,6 +34,9 @@ class Glm53StageModel final : public StageModel {
                            const std::vector<std::string>&, int) {
     return 64;
   }
+  ~Glm53StageModel() override {
+    if (const char* log = std::getenv("FIXTURE_FREED")) std::ofstream(log) << "model freed\n";
+  }
   int layers() const { return 4; }
   size_t session_bytes() const { return 16; }
   uint32_t row_bytes() const override { return 4; }
