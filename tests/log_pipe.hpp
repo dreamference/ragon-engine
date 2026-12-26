@@ -1,64 +1,86 @@
-// The process's stderr through a pipe while this lives: a log and its reader, who may pause (POSIX).
+// The process's stderr through a pipe while this lives, and a stage's messages on it as its program sends them
+// (advisor/stage_output.hpp): a log and its reader, who may pause (POSIX).
 #pragma once
 
-#include <fcntl.h>
 #include <poll.h>
 #include <unistd.h>
 
-#include <algorithm>
-#include <cerrno>
 #include <chrono>
 #include <cstdlib>
+#include <future>
+#include <iostream>
+#include <optional>
+#include <ostream>
 #include <string>
+#include <thread>
 #include <utility>
+
+#include "advisor/stage_output.hpp"
 
 class LogPipe {
  public:
   LogPipe() : old_(dup(2)) {
     if (old_ < 0 || pipe(fd_) || dup2(fd_[1], 2) < 0) std::abort();
+    output_.emplace("log", none_, std::cerr);  // it asks what stderr is
   }
-  ~LogPipe() { dup2(old_, 2), close(old_), close(fd_[0]), close(fd_[1]); }
-  // Fills the pipe: from here on a line waits for the reader, which is line() or rest().
-  void fill() {
-    const std::string x(4096, 'x');
-    const int flags = fcntl(fd_[1], F_GETFL);
-    fcntl(fd_[1], F_SETFL, flags | O_NONBLOCK);
-    for (size_t n : {x.size(), size_t(1)})
-      for (ssize_t w; (w = write(fd_[1], x.data(), n)) > 0;) fill_ += size_t(w);
-    if (errno != EAGAIN || fcntl(fd_[1], F_SETFL, flags) < 0) std::abort();  // the flag is stderr's too
+  ~LogPipe() {
+    auto end = std::async(std::launch::async, [this] { output_.reset(); });
+    while (end.wait_for(std::chrono::milliseconds(5)) != std::future_status::ready) take(0);
+    dup2(old_, 2), close(old_), close(fd_[0]), close(fd_[1]);
+  }
+  void say(const std::string& line) { output_->note(line); }
+  // The reader pauses until line() or rest(): another message has filled the pipe and its writer waits.
+  void pause() {
+    say(filler());
+    while (!full()) std::this_thread::yield();
+  }
+  bool full() const {
+    pollfd p{fd_[1], POLLOUT, 0};
+    return ::poll(&p, 1, 0) == 0;
   }
   // The next line without its end; what came until then if none ends in time.
   std::string line(std::chrono::milliseconds wait = std::chrono::seconds(10)) {
     const auto until = std::chrono::steady_clock::now() + wait;
-    size_t end;
-    while ((end = text_.find('\n')) == std::string::npos) {
-      const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(until - std::chrono::steady_clock::now());
-      if (left.count() <= 0 || !take(int(left.count()))) return rest();
+    while (true) {
+      const size_t end = text_.find('\n');
+      if (end == std::string::npos) {
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(until - std::chrono::steady_clock::now());
+        if (left.count() <= 0 || !take(int(left.count()))) return std::exchange(text_, {});
+        continue;
+      }
+      const std::string first = text_.substr(0, end);
+      text_.erase(0, end + 1);
+      if (first != filler()) return first;
     }
-    const std::string first = text_.substr(0, end);
-    text_.erase(0, end + 1);
-    return first;
   }
-  // What the log holds now.
+  // Everything said until now: the lines arrive in order, so what stands before this one's own.
   std::string rest() {
-    while (take(0)) {
+    const std::string mark = "the log until here";
+    say(mark);
+    std::string all;
+    for (std::string l; (l = line()) != mark;) {
+      if (l.empty()) return all + "(the log ends)";
+      all += l + "\n";
     }
-    return std::exchange(text_, {});
+    return all;
   }
 
  private:
+  static const std::string& filler() {
+    static const std::string x(size_t{2} << 20, 'x');  // more than a pipe holds, less than the queue
+    return x;
+  }
   bool take(int ms) {
     pollfd p{fd_[0], POLLIN, 0};
     char b[4096];
     if (::poll(&p, 1, ms) <= 0) return false;
     const ssize_t n = read(fd_[0], b, sizeof b);
     if (n <= 0) return false;
-    const size_t filler = std::min(fill_, size_t(n));
-    fill_ -= filler;
-    text_.append(b + filler, size_t(n) - filler);
+    text_.append(b, size_t(n));
     return true;
   }
   int fd_[2], old_;
-  size_t fill_ = 0;  // filler not read yet
+  std::ostream none_{nullptr};  // no answers
+  std::optional<ragon::advisor::StageOutput> output_;
   std::string text_;
 };

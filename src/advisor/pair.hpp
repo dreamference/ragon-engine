@@ -123,7 +123,7 @@ std::vector<uint8_t> open_payload(const std::vector<uint32_t>& prompt, uint32_t 
 // so a pair that differs does not connect); without it the OPEN and everything after it are as before.
 class Driver : private link::EpochOwner {
  public:
-  Driver(StageModel& stage, link::Link* link, PrefixReuse* reuse = nullptr);
+  Driver(StageModel& stage, link::Link* link, PrefixReuse* reuse = nullptr, Say say = [](const std::string&) {});
   ~Driver();
   Answer generate(const std::vector<uint32_t>& prompt, const GenerateConfig& g);
 
@@ -135,7 +135,8 @@ class Driver : private link::EpochOwner {
   StageModel& stage_;
   link::Link* link_;
   PrefixReuse* reuse_;
-  FailedReleases unreleased_;  // under model_mu_; generate() and ~Driver write the line after it
+  const Say say_;
+  FailedReleases unreleased_;  // under model_mu_; generate() and ~Driver say the line
   uint32_t next_session_ = 1;  // without a link; with one the link numbers the conversations
 };
 
@@ -161,7 +162,7 @@ class StageServer : private link::EpochOwner {
   // and keeps a reuse store. The draft layer and the store then take the memory of the other two (1.3 GiB).
   static constexpr size_t sessions_for(bool drafts, bool reuse) { return drafts && reuse ? 2 : kMaxSessions; }
   StageServer(StageModel& stage, link::Link& link, size_t max_sessions = kMaxSessions, PrefixReuse* reuse = nullptr,
-              link::Link* downstream = nullptr);
+              link::Link* downstream = nullptr, Say say = [](const std::string&) {});
   ~StageServer();
   void run();   // until stop()
   void stop();  // from another thread
@@ -199,7 +200,8 @@ class StageServer : private link::EpochOwner {
     uint32_t next_id = 0;     // its number there; 0: not forwarded
   };
   std::map<uint32_t, Live> live_;
-  // Under model_mu_; run(), also as it returns, and ~StageServer write the line after it, never the link's thread.
+  const Say say_;
+  // Under model_mu_; run(), also as it returns, and ~StageServer say the line, never the link's thread.
   FailedReleases unreleased_;
   uint32_t epoch_ = 0;
   uint32_t greatest_open_ = 0;  // includes refusals; inactive IDs up to this one are retired

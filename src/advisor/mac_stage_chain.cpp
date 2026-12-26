@@ -160,16 +160,17 @@ int run(const Options& o, const StageMemoryPolicy& memory, const std::function<s
       return kFailedExit;
     }
   }
+  const Say say = [&output](const std::string& line) { output.note(line); };
   if (stage > 0) {
     link::Link previous(up);
-    StageServer server(model, previous, kMaxStageSessions, nullptr, next.get());
+    StageServer server(model, previous, kMaxStageSessions, nullptr, next.get(), say);
     output.note("stage " + std::to_string(stage) + " listening on port " + std::to_string(previous.port()));
     server.run();
     return 0;
   }
 
   std::FILE* const file = plan.kept.file.get();
-  Driver driver(model, next.get());
+  Driver driver(model, next.get(), nullptr, say);
   GenerateConfig g;
   g.stop = plan.run.at("stop").get<std::vector<uint32_t>>();
   g.confirm_admission = true;

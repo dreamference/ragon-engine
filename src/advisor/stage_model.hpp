@@ -4,7 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
+#include <functional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -29,7 +29,11 @@ Pick pick_of(const float* logits, size_t n);
 // That row's digest alone, with the same refusal: for a stage whose GPU finds the token and the gap.
 uint64_t digest_of(const float* logits, size_t n);
 
-// The conversations whose close() failed and that are not in the stage's log yet: the first of them and how many followed.
+// Takes one line, without its end, for whoever runs the stage (StageOutput::note). The thread that computes calls it, also
+// with the stage's lock held, so it must not wait for a reader.
+using Say = std::function<void(const std::string&)>;
+
+// The conversations whose close() failed and that nobody was told of yet: the first of them and how many followed.
 // Noting one allocates nothing.
 class FailedReleases {
  public:
@@ -40,11 +44,9 @@ class FailedReleases {
     else session_ = session, error_ = error;
   }
   explicit operator bool() const { return error_ != nullptr; }
-  // One line to the log, which waits while the log is full: never call it with a stage's lock held.
-  void write(uint32_t stage) const {
-    char more[32] = "";
-    if (more_) std::snprintf(more, sizeof more, " (and %u more)", more_);
-    std::fprintf(stderr, "glm53 stage %u: conversation %u: its last work failed (%s)%s\n", stage, session_, error_, more);
+  std::string line(uint32_t stage) const {
+    return "glm53 stage " + std::to_string(stage) + ": conversation " + std::to_string(session_) +
+           ": its last work failed (" + error_ + ")" + (more_ ? " (and " + std::to_string(more_) + " more)" : "");
   }
 
  private:
@@ -63,9 +65,9 @@ class StageModel {
   virtual bool has_head() const = 0;
   virtual void open(uint32_t session) = 0;   // a new conversation at position 0
   // Frees its state; an unknown session is ignored. Never throws: the conversation failed or its answer has left, so
-  // there is no request to fail. Returns the name of the error its last work failed with, for the caller's one line in the
-  // stage's log (FailedReleases), else nullptr; the state is gone either way and the next request does not meet the
-  // error. Writes nothing itself: its callers hold the stage's lock.
+  // there is no request to fail. Returns the name of the error its last work failed with, for the caller's one line to
+  // whoever runs the stage (FailedReleases), else nullptr; the state is gone either way and the next request does not meet the
+  // error. Says nothing itself.
   [[nodiscard]] virtual const char* close(uint32_t session) = 0;
   // Waits for the device work started so far and throws what it failed with.
   virtual void settle() {}

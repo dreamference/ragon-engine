@@ -728,6 +728,23 @@ class StageCli(unittest.TestCase):
         self.assertEqual(rc, 0, stderr)
         self.check_stream(lines, 4)
 
+    def test_a_failed_close_is_said(self):
+        """Either stage says that a closed conversation's memory may not be back: here the reader of its answer is gone."""
+        launch = self.launcher(self.stores(2, "full"), [2], shared=False, max_new=60000)
+        failing = {**OFF, "FIXTURE_FAILED_CLOSES": "1"}
+        last = launch(1, switches=failing)
+        self.listening(last)
+        driver = launch(0, switches={**failing, STREAM: "1"})
+        self.assertEqual(json.loads(driver.stdout.readline()), self.expected(1)[0])
+        driver.stdout.close()
+        driver.wait(timeout=30)
+        line = "glm53 stage {}: conversation 1: its last work failed (no release)\n"
+        self.assertIn(line.format(0), driver.stderr.read())
+        limit = threading.Timer(15, last.kill)  # without the line the read below would wait for good
+        limit.start()
+        self.assertEqual(last.stderr.readline(), line.format(1))
+        limit.cancel()
+
     def ends_by_itself(self, driver):
         try:
             driver.wait(timeout=25)

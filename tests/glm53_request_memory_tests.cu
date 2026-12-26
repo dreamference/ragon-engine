@@ -5,7 +5,7 @@
 // answer of the run without a failure, tokens, gaps and digests. In both weight forms, with room in the context and
 // with an answer that fills it: no draft is read there, so nothing but the request's end waits for its last kernels.
 // A close that fails on the receiving stage of a pair comes after the answer has left: the answer stays right, the
-// stage writes one line, and the next two requests are exact. Each device call of a close fails once, while the log is
+// stage says one line, and the next two requests are exact. Each device call of a close fails once, while the log is
 // a full pipe: the two requests come before its reader goes on, the line after.
 // Usage: CKPT_DIR
 #include <chrono>
@@ -233,8 +233,9 @@ int main(int argc, char** argv) {
     Receiver last(argv[1], 0, 0, 4, full ? 8 : 4096, form, 1, std::vector<std::string>{}, 3);
     TokenRows first(last, full ? 8 : 4096);
     ragon::link::Link listen(config(1, 0, last.row_bytes()));
-    LogPipe log;  // before the server: its end writes to it too
-    auto server = std::make_unique<StageServer>(last, listen);
+    LogPipe log;  // before the server: its end says a line too
+    auto server = std::make_unique<StageServer>(last, listen, StageServer::kMaxSessions, nullptr, nullptr,
+                                                [&log](const std::string& line) { log.say(line); });
     std::thread serving([&] { server->run(); });
     int lost = 0;
     {
@@ -259,7 +260,7 @@ int main(int argc, char** argv) {
         fail(name + ", the pair without a failure: " + (a.why.empty() ? "another answer" : a.why));
       for (;; ++lost) {
         const int before = g_failed;
-        log.fill();
+        log.pause();
         const Answer a = request(lost);
         if (g_failed == before) break;  // a close has no such call
         const std::string call = name + ", the receiving stage's close, device call " + std::to_string(lost);

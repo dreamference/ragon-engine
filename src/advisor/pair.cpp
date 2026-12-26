@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <exception>
 #include <new>
@@ -10,11 +11,6 @@
 #include <string>
 #include <type_traits>
 #include <utility>
-
-#ifndef _WIN32
-#include <poll.h>
-#include <unistd.h>
-#endif
 
 #include "advisor/reuse.hpp"
 
@@ -48,29 +44,20 @@ std::vector<uint8_t> error_payload(Code code, std::string_view why) {
 // Short enough for a string's own storage: nothing may allocate while a failed allocation is answered.
 constexpr const char* kOutOfMemory = "out of memory";
 
-// Whether a line written to the log now returns at once, asked without waiting. A pipe has room when it takes PIPE_BUF
-// bytes, more than a line. Only a log that says it is full has none: a file, a closed pipe and a failed poll() are
-// written to. Another thread can still fill the pipe between this answer and the write, which then waits.
-bool log_has_room() {
-#ifdef _WIN32
-  return true;
-#else
-  pollfd log{STDERR_FILENO, POLLOUT, 0};
-  return poll(&log, 1, 0) != 0;
-#endif
-}
-
-// Writes the line of the failed closes in `kept`, which `mu` guards, after `mu` is let go. While the log is full they
-// stay for the next call: its reader may be paused, and neither a request nor a stage's end waits for it. The owner of
-// `kept` calls it at its own end too, the last call there is: a line without room then is lost.
-void log_releases(FailedReleases& kept, std::mutex& mu, uint32_t stage) {
-  FailedReleases line;
-  {
-    std::lock_guard lock(mu);
-    if (!kept || !log_has_room()) return;
-    line = std::exchange(kept, {});
+// Says the line of the failed closes in `kept`, which `mu` guards. Without memory for the line they stay for the next
+// call; the owner of `kept` calls it at its own end too, the last call there is. Never on the link's thread: it allocates.
+void say_releases(FailedReleases& kept, std::mutex& mu, uint32_t stage, const Say& say) {
+  try {
+    std::string line;
+    {
+      std::lock_guard lock(mu);
+      if (!kept) return;
+      line = kept.line(stage);
+      kept = {};
+    }
+    say(line);
+  } catch (const std::bad_alloc&) {
   }
-  line.write(stage);
 }
 
 }  // namespace
@@ -166,7 +153,8 @@ std::vector<uint8_t> open_payload(const std::vector<uint32_t>& prompt, uint32_t 
   return p;
 }
 
-Driver::Driver(StageModel& stage, link::Link* link, PrefixReuse* reuse) : stage_(stage), link_(link), reuse_(reuse) {
+Driver::Driver(StageModel& stage, link::Link* link, PrefixReuse* reuse, Say say)
+    : stage_(stage), link_(link), reuse_(reuse), say_(std::move(say)) {
   if (!stage.has_embed()) throw std::invalid_argument("the driver's stage holds the embedding");
   if ((link == nullptr) != stage.has_head()) {
     throw std::invalid_argument(link ? "a stage with the head has no next stage" : "a stage without the head needs a link");
@@ -176,7 +164,7 @@ Driver::Driver(StageModel& stage, link::Link* link, PrefixReuse* reuse) : stage_
 
 Driver::~Driver() {
   if (link_) link_->detach(*this);
-  log_releases(unreleased_, model_mu_, link_ ? link_->identity().stage : 0);
+  say_releases(unreleased_, model_mu_, link_ ? link_->identity().stage : 0, say_);
 }
 
 void Driver::release_epoch(uint32_t) {
@@ -222,7 +210,7 @@ Answer Driver::generate(const std::vector<uint32_t>& prompt, const GenerateConfi
     a.code = Code::kOom;
     a.why = kOutOfMemory;
   }
-  log_releases(unreleased_, model_mu_, link_ ? link_->identity().stage : 0);
+  say_releases(unreleased_, model_mu_, link_ ? link_->identity().stage : 0, say_);
   return a;
 }
 
@@ -505,8 +493,8 @@ void Driver::converse(const std::vector<uint32_t>& prompt, const GenerateConfig&
 }
 
 StageServer::StageServer(StageModel& stage, link::Link& link, size_t max_sessions, PrefixReuse* reuse,
-                         link::Link* downstream)
-    : stage_(stage), link_(link), max_sessions_(max_sessions), reuse_(reuse), downstream_(downstream) {
+                         link::Link* downstream, Say say)
+    : stage_(stage), link_(link), max_sessions_(max_sessions), reuse_(reuse), downstream_(downstream), say_(std::move(say)) {
   if (stage.has_embed() || stage.has_head() != (downstream == nullptr))
     throw std::invalid_argument("only the final receiving stage holds the head");
   if (downstream_ && reuse_) throw std::invalid_argument("an intermediate cannot restore a two-stage prefix");
@@ -538,7 +526,7 @@ StageServer::~StageServer() {
   link_.detach(*this);
   if (downstream_) downstream_->detach(downstream_owner_);
   release_epoch(0);
-  log_releases(unreleased_, model_mu_, link_.identity().stage);
+  say_releases(unreleased_, model_mu_, link_.identity().stage, say_);
 }
 
 void StageServer::release_epoch(uint32_t epoch) {
@@ -789,7 +777,7 @@ void StageServer::handle(Event& e) {
 void StageServer::run() {
   Event e;
   while (!stop_) {
-    log_releases(unreleased_, model_mu_, link_.identity().stage);  // also those the link's thread closed
+    say_releases(unreleased_, model_mu_, link_.identity().stage, say_);  // also those the link's thread closed
     // Take one event per direction per turn so a busy prefill cannot starve errors.
     const bool returned = downstream_ && downstream_->next(&e, Ms(0));
     if (returned && e.type == Event::Type::kMessage) {
@@ -816,7 +804,7 @@ void StageServer::run() {
     }
   }
   release_epoch(0);
-  log_releases(unreleased_, model_mu_, link_.identity().stage);
+  say_releases(unreleased_, model_mu_, link_.identity().stage, say_);
 }
 
 }  // namespace ragon::advisor

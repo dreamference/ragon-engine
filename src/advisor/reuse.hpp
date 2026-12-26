@@ -23,12 +23,11 @@
 #include <string>
 #include <vector>
 
+#include "advisor/stage_model.hpp"
 #include "core/prefix_kv.hpp"
 
 namespace ragon::advisor {
 
-class FailedReleases;
-class StageModel;
 
 // --reuse-mb's text as bytes: only decimal digits, at most 2^44 - 1 MiB (the bytes must fit a size_t); throws
 // std::invalid_argument otherwise, so a typo is refused before the memory guard reads the plan.
@@ -46,9 +45,8 @@ class PrefixReuse {
   static constexpr uint32_t kStride = 8192;
 
   // Takes `budget_bytes` of the stage's memory now (StageModel::reuse_region). `stride` must be a multiple of the
-  // stage's chunk (max_rows) and of its reuse_align(); throws std::invalid_argument otherwise. `say` gets a line for
-  // whoever runs the stage; it is called while a conversation holds the model, so it must not wait for a reader.
-  using Say = std::function<void(const std::string&)>;
+  // stage's chunk (max_rows) and of its reuse_align(); throws std::invalid_argument otherwise. `say` gets a line
+  // while a conversation holds the model.
   PrefixReuse(StageModel& stage, size_t budget_bytes, uint32_t stride = kStride, Say say = [](const std::string&) {});
   ~PrefixReuse();
   PrefixReuse(const PrefixReuse&) = delete;

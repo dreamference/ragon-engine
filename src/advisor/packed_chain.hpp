@@ -8,6 +8,7 @@
 #include <optional>
 #include <thread>
 
+#include "advisor/last_words.hpp"
 #include "advisor/packed_plan.hpp"
 #include "advisor/pair.hpp"
 
@@ -81,8 +82,7 @@ inline void serve_until_closed(StageModel& stage, link::Link& link, std::istream
     try {
       server.run();
     } catch (const std::exception& e) {
-      std::cerr << "packed advisor: " << e.what() << std::endl;
-      std::_Exit(1);  // the reader below cannot be woken
+      last_words(std::string("packed advisor: ") + e.what() + "\n", 1);  // the reader below cannot be woken
     }
   });
   while (in.get() != std::istream::traits_type::eof()) {

@@ -168,13 +168,18 @@ ragon::Glm53WeightFormat weight_format(const std::map<std::string, std::string>&
   return a.count("--weights") ? ragon::glm53_weight_format(a.at("--weights")) : ragon::kGlm53DefaultWeights;
 }
 
+// What the stage's runtime says. It is called by the thread that computes, and a note never waits for its reader.
+ragon::advisor::Say say_to(StageOutput& output) {
+  return [&output](const std::string& line) { output.note(line); };
+}
+
 // The stage's reuse store, or none without --reuse-mb.
 std::unique_ptr<ragon::advisor::PrefixReuse> reuse_for(const std::map<std::string, std::string>& a,
                                                        Glm53StageModel& st, StageOutput& output) {
   const size_t bytes = reuse_bytes(a);
   if (bytes == 0) return nullptr;
   auto r = std::make_unique<ragon::advisor::PrefixReuse>(
-      st, bytes, ragon::advisor::PrefixReuse::kStride, [&output](const std::string& line) { output.note(line); });
+      st, bytes, ragon::advisor::PrefixReuse::kStride, say_to(output));
   output.note(text("context reuse: %zu MiB, a state every %u tokens (%.1f MB each, %zu bytes a position)",
                bytes >> 20, r->stride(), st.reuse_state_bytes() / 1e6, st.reuse_kv_bytes()));
   return r;
@@ -311,7 +316,7 @@ int serve(const std::map<std::string, std::string>& a, Glm53StageModel& st, int 
   link::Link l(c);
   output.note(text("stage %d listening on port %u", stage, unsigned(l.port())));
   const auto reuse = reuse_for(a, st, output);
-  StageServer server(st, l, sessions, reuse.get(), next.get());
+  StageServer server(st, l, sessions, reuse.get(), next.get(), say_to(output));
   server.run();
   return 0;
 }
@@ -329,7 +334,7 @@ int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, int 
   const auto start = std::chrono::steady_clock::now();
   const double max_seconds = a.count("--max-seconds") ? std::stod(a.at("--max-seconds")) : 0;
   const auto reuse = reuse_for(a, st, output);
-  Driver d(st, l.get(), reuse.get());
+  Driver d(st, l.get(), reuse.get(), say_to(output));
   GenerateConfig g;
   g.confirm_admission = a.count("--stage-cuts") != 0;
   g.stop = plan.run.at("stop").get<std::vector<uint32_t>>();
