@@ -2716,6 +2716,137 @@ struct ReusePair {
   }
 };
 
+// What the caller of a streaming stage 0 reads: the lines so far. It can stop reading (hold), or be gone after some bytes.
+class Caller final : public std::streambuf {
+ public:
+  explicit Caller(size_t gone_after = SIZE_MAX) : gone_after_(gone_after) {}
+  void hold(bool on) {
+    std::lock_guard lock(mu_);
+    held_ = on;
+    free_.notify_all();
+  }
+  std::string text() {
+    std::lock_guard lock(mu_);
+    return text_;
+  }
+
+ private:
+  std::streamsize xsputn(const char* s, std::streamsize n) override {
+    std::unique_lock lock(mu_);
+    free_.wait(lock, [this] { return !held_; });
+    if (text_.size() + size_t(n) > gone_after_) return 0;
+    text_.append(s, size_t(n));
+    return n;
+  }
+  int overflow(int c) override {
+    const char byte = char(c);
+    return xsputn(&byte, 1) == 1 ? c : traits_type::eof();
+  }
+  const size_t gone_after_;
+  std::mutex mu_;
+  std::condition_variable free_;
+  bool held_ = false;
+  std::string text_;
+};
+
+std::string streamed(const Answer& a, const std::string& record) {
+  std::string lines;
+  for (uint32_t id : a.tokens) lines += std::to_string(id) + "\n";
+  return lines + record + "\n";
+}
+
+// One answer through the stream: the caller reads its ids and then its record, whose ids are the same.
+Answer stream_one(Driver& d, const std::vector<uint32_t>& p, GenerateConfig g, const std::string& what) {
+  Caller caller;
+  std::ostream out(&caller);
+  AnswerStream stream(out);
+  g.on_token = [&](uint32_t id) { stream.token(id); };
+  const Answer a = d.generate(p, g);
+  PairJob job;
+  job.tokens = p;
+  const std::string record = answer_line(job, {}, a).dump();
+  stream.line(record);
+  expect(stream.finish() && a.end != Answer::End::kFailed && caller.text() == streamed(a, record) &&
+             nlohmann::json::parse(record).at("ids") == nlohmann::json(a.tokens),
+         what + ": the ids streamed are the record's (" + std::to_string(a.tokens.size()) + ")" + a.why);
+  return a;
+}
+
+void test_stream() {
+  const OwnKey k0 = key(), k1 = key();
+  const auto p = prompt_of(10, 77);
+  const auto ref = standin::reference(kModel, p, 60);
+  std::vector<uint32_t> truth = p;
+  truth.insert(truth.end(), ref.begin(), ref.end());
+  const auto head = [&](size_t n) { return std::vector<uint32_t>(ref.begin(), ref.begin() + n); };
+  const size_t stopped = size_t(std::find(ref.begin(), ref.end(), ref[22]) - ref.begin()) + 1;
+  for (const uint32_t k : {0u, 3u}) {
+    for (const bool right : {true, false}) {
+      Stage1 s1(k1, k0, 0, 4, false, {}, 0, 0, right ? oracle(truth) : mixed(truth));
+      Link l0(config(0, false, k0, k1, s1.link->port()));
+      expect(l0.wait_up(Ms(3000)), "stream: the link comes up");
+      Standin st0(0, 0, 4);
+      Driver pair(st0, &l0);
+      const std::string what = "stream, " + std::to_string(k) + (right ? " right" : " mixed") + " drafts";
+      const Answer a = stream_one(pair, p, drafted(60, k), what);
+      expect(a.tokens == ref && (k == 0 || a.accepted > 0), what + ": several tokens in a step, the reference's");
+      expect(stream_one(pair, p, drafted(60, k, {ref[22]}), what + ", stop").tokens == head(stopped), what + ": ends at the stop token");
+      for (const uint32_t most : {1u, 21u, 22u, 23u, 24u})
+        expect(stream_one(pair, p, drafted(most, k), what + ", limit").tokens == head(most), what + ": ends at the limit");
+    }
+  }
+  ReusePair r;
+  const auto shared = prompt_of(30, 7);
+  for (const uint32_t reused : {0u, 24u}) {
+    const Answer a = stream_one(*r.pair, shared, gen(12), "stream, reuse");
+    expect(a.reused == reused && a.tokens == standin::reference(kModel, shared, 12), "stream: context reuse gives the same ids");
+  }
+}
+
+// A caller that does not read holds up no token, and one that is gone ends the answer on both stages.
+void test_stream_reader() {
+  const OwnKey k0 = key(), k1 = key();
+  const auto p = prompt_of(10, 77);
+  Stage1 s1(k1, k0, 0, 4, false, std::chrono::microseconds(500));
+  Link l0(config(0, false, k0, k1, s1.link->port()));
+  expect(l0.wait_up(Ms(3000)), "stream reader: the link comes up");
+  Standin st0(0, 0, 4);
+  Driver pair(st0, &l0);
+  const auto freed = [&] {
+    for (int i = 0; i < 400 && s1.model.open_count(); ++i) std::this_thread::sleep_for(Ms(5));
+    return st0.open_count() == 0 && s1.model.open_count() == 0;
+  };
+  {
+    Caller caller;
+    std::ostream out(&caller);
+    AnswerStream stream(out);
+    GenerateConfig g = gen(200);
+    g.on_token = [&](uint32_t id) { stream.token(id); };
+    caller.hold(true);
+    auto answer = std::async(std::launch::async, [&] { return pair.generate(p, g); });
+    const bool done = answer.wait_for(std::chrono::seconds(20)) == std::future_status::ready;
+    expect(done && freed() && caller.text().empty(), "stream: an answer nobody reads is computed and closed on both stages");
+    caller.hold(false);
+    const Answer a = answer.get();
+    stream.line("record");
+    expect(stream.finish() && a.tokens == standin::reference(kModel, p, 200) && caller.text() == streamed(a, "record"),
+           "stream: and then read whole");
+  }
+  {
+    Caller caller(12);
+    std::ostream out(&caller);
+    AnswerStream stream(out);
+    GenerateConfig g = gen(4000);
+    g.on_token = [&](uint32_t id) { stream.token(id); };
+    const Answer a = pair.generate(p, g);
+    expect(a.end == Answer::End::kFailed && a.tokens.size() < 2000 && a.why == "stage 0: nobody reads the answer any more",
+           "stream: a caller that is gone ends the answer after " + std::to_string(a.tokens.size()) + " tokens: " + a.why);
+    expect(freed(), "stream: neither stage keeps its conversation");
+    expect(!stream.finish(), "stream: and the end says so");
+  }
+  expect(pair.generate(p, gen(20)).tokens == standin::reference(kModel, p, 20), "stream: the next answer is whole");
+}
+
 void test_reuse_hit_miss_partial() {
   ReusePair r;
   const auto a = prompt_of(30, 7);
@@ -6822,6 +6953,7 @@ int main(int argc, char** argv) {
                {"wrong", test_wrong},           {"kill", test_kill},       {"pick", test_pick},
                {"run", test_run_record},        {"weights", test_weights_setting},
                {"cap", test_session_cap}, {"release", test_release},
+               {"stream", test_stream}, {"stream-reader", test_stream_reader},
                {"forced", test_forced},         {"forced-jobs", test_forced_jobs},
                {"reuse", test_reuse_hit_miss_partial}, {"reuse-bound", test_reuse_bound},
                {"reuse-pair-stores", test_reuse_pair_stores}, {"reuse-engine-step", test_reuse_engine_step},

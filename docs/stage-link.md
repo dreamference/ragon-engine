@@ -152,7 +152,13 @@ A prompt line is `{"id", "messages"[, "tools"][, "render"]}`. Stage 0 renders it
 checkpoint ships, at each effort (`high` is the template's `xhigh`), and `render` holds a reference's hash of the ids.
 Each answer is one JSON line: on stdout, or appended to `--out`, where what the same run answered already is skipped.
 With `RAGON_ADVISOR_STREAM_IDS=1` and no `--out`, each token's id is a line of its own as soon as it is chosen, before
-the answer's line. A failed answer goes to stderr, and a streaming run ends with it.
+the answer's line. A failed answer goes to stderr, and a streaming run ends with it. The pair tool (section 7) does the
+same through the same code (`AnswerStream`, `src/advisor/pair_run.hpp`). A thread of its own writes the lines, so a
+caller that reads slowly holds up no token; the program then waits for it at its end, with the conversation closed. A
+caller that is gone fails the answer: stage 0 sends `CANCEL`, the next stage drops the conversation, and the exit code
+is 3. That is seen when an id is written, so not during a prompt's prefill; a caller that stops a question there ends
+stage 0's process, and the lost link then ends the conversation. With `--out` nothing is streamed and stage 0 cannot
+tell that a caller has gone: ending its process is the only way to stop such an answer.
 
 It ends with 0 when every question is answered, 1 for a file it cannot use, 3 when an answer failed or the next stage
 is not there, 5 when `--out` or `render` belongs to another run, 64 for wrong options and 75 when it is switched off or

@@ -9,6 +9,7 @@
 // --max-new is refused instead of keeping the old answers, which rung f would otherwise judge.
 #pragma once
 
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <functional>
@@ -16,9 +17,12 @@
 #include <filesystem>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <ostream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -85,6 +89,34 @@ std::filesystem::path image_path();
 // The JSON line of one answer: the job, its run and the prompt's hash, then the tokens with each pick's gap and digest and
 // the timings; for a failed answer "error" (the link's code) and "why" instead.
 nlohmann::ordered_json answer_line(const PairJob& job, const nlohmann::ordered_json& run, const Answer& r);
+
+// Stage 0's stdout for a caller that reads an answer while it is computed (RAGON_ADVISOR_STREAM_IDS=1 and no --out):
+// each token's id on a line of its own as soon as it is chosen, then the answer's line, whose ids are exactly those.
+//
+// The lines are written by a thread of their own, so a caller that reads slowly, or not at all, holds up no token: they
+// wait here, a few bytes an id. Only finish() waits for the caller, when every conversation is closed. When the caller is
+// gone, token() throws, by which the driver fails the answer and the next stage drops the conversation: at most the
+// tokens chosen before that write failed are computed for nobody. After a failed answer the run must end: its ids are
+// out without a line, and the next answer's would read as more of them.
+class AnswerStream {
+ public:
+  // The stream on `out` if the caller asked for one, else none: then nothing here runs and the program writes as ever.
+  static std::unique_ptr<AnswerStream> asked(std::ostream& out, bool to_file);
+  explicit AnswerStream(std::ostream& out);
+  ~AnswerStream() { finish(); }
+  void token(uint32_t id);  // GenerateConfig::on_token; throws std::runtime_error when nobody reads any more
+  void line(const std::string& text);
+  bool finish();  // returns when all is written, or false: the caller was gone before the end
+
+ private:
+  void write();
+  std::ostream& out_;
+  std::mutex mu_;
+  std::condition_variable ready_;
+  std::string pending_;
+  bool ended_ = false, gone_ = false;
+  std::thread writer_;
+};
 
 std::string sha256_hex(const std::string& bytes);
 

@@ -20,6 +20,7 @@ from unittest import mock
 BINARY, KEYGEN, WINDOWS_BINARY = sys.argv[1:4]
 del sys.argv[1:4]
 
+STREAM = "RAGON_ADVISOR_STREAM_IDS"  # as dreamference/advisor/stage_generator.py sets it
 PAIR, CHAIN = "RAGON_ADVISOR_WINDOWS_PAIR", "RAGON_ADVISOR_MAC_CHAIN"
 OFF, PAIR_ON, CHAIN_ON = {PAIR: "0"}, {PAIR: "1"}, {CHAIN: "1"}
 
@@ -203,7 +204,7 @@ class StageCli(unittest.TestCase):
                     args.extend(["--next-link-peers", str(self.keys[i + 1]) + ".pub"])
             if switches is None:
                 switches = PAIR_ON if shared else OFF
-            env = {k: v for k, v in os.environ.items() if k not in (PAIR, CHAIN)}
+            env = {k: v for k, v in os.environ.items() if k not in (PAIR, CHAIN, STREAM)}
             proc = subprocess.Popen(
                 [*args, *extra],
                 text=True,
@@ -606,6 +607,117 @@ class StageCli(unittest.TestCase):
         for answer in answers:
             self.assertEqual(answer["ids"], self.expected(count))
         self.assertIsNone(last.poll(), "the last stage keeps running")
+
+    def streaming_pair(self, max_new):
+        """Stage 1 of a pair, listening, and what starts any stage of it."""
+        launch = self.launcher(self.stores(2, "full"), [2], shared=False, max_new=max_new)
+        last = launch(1)
+        self.listening(last)
+        return launch, last
+
+    def ends(self, proc, limit=30):
+        stdout, stderr = proc.communicate(timeout=limit)
+        return proc.returncode, stdout.splitlines(), stderr
+
+    def check_stream(self, lines, count, answers=3):
+        """Each answer is its ids, one a line, and then its record, with exactly those ids."""
+        self.assertEqual(len(lines), answers * (count + 1))
+        for i in range(answers):
+            *ids, record = map(json.loads, lines[i * (count + 1) : (i + 1) * (count + 1)])
+            self.assertEqual(ids, self.expected(count))
+            self.assertEqual((record["prompt_id"], record["ids"]), (f"t{i}", ids))
+
+    def test_ids_are_out_while_the_answer_is_computed(self):
+        """The second answer stops for good after its third token: those three are read by then, and the run ends there."""
+        launch = self.launcher(self.stores(2, "full"), [2], shared=False, max_new=40)
+        held = self.root / "held"
+        last = launch(1, switches={**OFF, "FIXTURE_HOLD_SECOND": str(held)})
+        self.listening(last)
+        driver = launch(0, switches={STREAM: "1"})
+        limit = threading.Timer(15, driver.kill)  # without them the read below would wait for the whole answer
+        limit.start()
+        lines = [driver.stdout.readline() for _ in range(40 + 1 + 3)]
+        limit.cancel()
+        self.assertEqual([json.loads(line or "null") for line in lines[41:]], self.expected(3))
+        self.check_stream(lines[:41], 40, answers=1)
+        self.assertIsNone(driver.poll(), "the answer is not complete")
+        last.kill()
+        rc, out, stderr = self.ends(driver)
+        self.assertEqual((rc, out), (3, []), stderr)
+        failed = [json.loads(line) for line in stderr.splitlines() if line.startswith("{")]
+        self.assertEqual([(f["prompt_id"], f["generated"]) for f in failed], [("t1", 3)], "no answer follows a failed one")
+
+    def test_streamed_ids_are_the_records(self):
+        launch, _ = self.streaming_pair(40)
+        rc, lines, stderr = self.ends(launch(0, switches={STREAM: "1"}))
+        self.assertEqual(rc, 0, stderr)
+        self.check_stream(lines, 40)
+        # Not asked for, or with a file for the whole answers: the records alone, as before.
+        for switches in ({}, {STREAM: "0"}, {STREAM: ""}):
+            with self.subTest(switches=switches):
+                rc, lines, stderr = self.ends(launch(0, switches=switches))
+                self.assertEqual((rc, [json.loads(line)["ids"] for line in lines]), (0, [self.expected(40)] * 3), stderr)
+        file = self.root / "answers.jsonl"
+        self.assertEqual(self.ends(launch(0, "--out", str(file), switches={STREAM: "1"}))[:2], (0, []))
+        self.assertEqual([json.loads(line)["ids"] for line in file.read_text().splitlines()], [self.expected(40)] * 3)
+
+    def test_a_split_streams_too(self):
+        dirs = self.stores(3, "full")
+        rc, stdout, stderr = self.start_chain(dirs, [1, 3], switches={**CHAIN_ON, STREAM: "1"})
+        self.assertEqual(rc, 0, stderr)
+        self.check_stream(stdout.splitlines(), 2)
+
+    def test_a_slow_reader_holds_up_no_token(self):
+        """Nobody reads until all three answers are computed: far more than a pipe holds."""
+        count = 6000
+        launch, _ = self.streaming_pair(count)
+        driver = launch(0, switches={STREAM: "1"})
+        limit = threading.Timer(60, driver.kill)
+        limit.start()
+        said = ""
+        while "\nt2 " not in said and (line := driver.stderr.readline()):
+            said += line
+        limit.cancel()
+        self.assertIn(f"5 prompt tokens, {count} generated", said.splitlines()[-1])
+        rc, lines, stderr = self.ends(driver)
+        self.assertEqual(rc, 0, said + stderr)
+        self.check_stream(lines, count)
+
+    def test_a_reader_that_is_gone_ends_the_answer(self):
+        """The rest is not computed, and the last stage serves the next question at once."""
+        count = 60000  # seconds of work
+        launch, last = self.streaming_pair(count)
+        driver = launch(0, switches={STREAM: "1"})
+        self.assertEqual(json.loads(driver.stdout.readline()), self.expected(1)[0])
+        driver.stdout.close()
+        driver.wait(timeout=30)
+        stderr = driver.stderr.read()
+        self.assertEqual(driver.returncode, 3, stderr)
+        [failure] = [json.loads(line) for line in stderr.splitlines() if line.startswith("{")]
+        self.assertEqual((failure["prompt_id"], failure["why"]), ("t0", "stage 0: nobody reads the answer any more"))
+        self.assertLess(failure["generated"], count // 2)
+        self.assertIsNone(last.poll())
+        rc, lines, stderr = self.ends(launch(0, "--max-new", "4", switches={STREAM: "1"}))
+        self.assertEqual(rc, 0, stderr)
+        self.check_stream(lines, 4)
+
+    def test_a_stopped_stage_0_frees_the_last_stage(self):
+        """Without the stream too: whoever stops a question ends stage 0, and the last stage takes the next one."""
+        launch, last = self.streaming_pair(40)
+        for switches in ({}, {STREAM: "1"}):
+            with self.subTest(switches=switches):
+                held = self.root / f"held{len(switches)}"
+                driver = launch(0, switches={**switches, "FIXTURE_HOLD_SECOND": str(held)})
+                limit = time.monotonic() + 15
+                while not held.exists():
+                    self.assertLess(time.monotonic(), limit, "the second answer did not start")
+                    time.sleep(0.005)
+                driver.kill()
+                driver.wait(timeout=5)
+                rc, lines, stderr = self.ends(launch(0, "--max-new", "4", switches={STREAM: "1"}))
+                self.assertEqual(rc, 0, stderr)
+                self.check_stream(lines, 4)
+                self.assertIsNone(last.poll())
 
     def refused(self, launch, stage, *extra, **options):
         proc = launch(stage, *extra, **options)
