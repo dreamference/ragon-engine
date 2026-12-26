@@ -16,7 +16,9 @@
 #include <array>
 #include <cerrno>
 #include <charconv>
+#include <csignal>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -168,6 +170,64 @@ std::filesystem::path image_path() {
 #else
   return "/proc/self/exe";
 #endif
+}
+
+std::unique_ptr<AnswerStream> AnswerStream::asked(std::ostream& out, bool to_file) {
+  const char* const asked = std::getenv("RAGON_ADVISOR_STREAM_IDS");
+  if (to_file || !asked || std::string(asked) != "1") return nullptr;
+  return std::make_unique<AnswerStream>(out);
+}
+
+AnswerStream::AnswerStream(std::ostream& out) : out_(out) {
+#ifdef SIGPIPE
+  // A caller that is gone is a failed write on every system, not a signal that ends the program before it can say so.
+  std::signal(SIGPIPE, SIG_IGN);
+#endif
+  writer_ = std::thread([this] { write(); });
+}
+
+void AnswerStream::token(uint32_t id) {
+  {
+    std::lock_guard lock(mu_);
+    if (gone_) throw std::runtime_error("nobody reads the answer any more");
+  }
+  line(std::to_string(id));
+}
+
+void AnswerStream::line(const std::string& text) {
+  {
+    std::lock_guard lock(mu_);
+    pending_ += text + "\n";
+  }
+  ready_.notify_one();
+}
+
+void AnswerStream::write() {
+  std::string lines;
+  std::unique_lock lock(mu_);
+  while (true) {
+    ready_.wait(lock, [this] { return ended_ || !pending_.empty(); });
+    if (pending_.empty()) return;
+    lines.clear();
+    lines.swap(pending_);
+    lock.unlock();
+    out_ << lines << std::flush;
+    lock.lock();
+    if (!out_) {
+      gone_ = true;
+      return;
+    }
+  }
+}
+
+bool AnswerStream::finish() {
+  {
+    std::lock_guard lock(mu_);
+    ended_ = true;
+  }
+  ready_.notify_one();
+  if (writer_.joinable()) writer_.join();
+  return !gone_;
 }
 
 nlohmann::ordered_json answer_line(const PairJob& job, const nlohmann::ordered_json& run, const Answer& r) {
