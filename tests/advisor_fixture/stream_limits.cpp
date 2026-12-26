@@ -2,7 +2,7 @@
 // FIXTURE_STREAM_STALL_S seconds if that is set. One for the pair and for the chain of Macs.
 #include <cstdlib>
 
-#include "advisor/pair_run.hpp"
+#include "advisor/stage_output.hpp"
 
 namespace ragon::advisor {
 StreamLimits stream_limits() {

@@ -4,9 +4,11 @@
 #include <chrono>
 #include <cstdio>
 #include <map>
+#include <sstream>
 #include <stdexcept>
 
 #include "advisor/pair.hpp"
+#include "advisor/stage_output.hpp"
 #include "link/link.hpp"
 #include "link/secure.hpp"
 
@@ -16,7 +18,7 @@ namespace {
 using Options = std::map<std::string, std::string>;
 
 constexpr int kUsageExit = 64;
-constexpr int kFailedExit = 3;
+constexpr int kFailedExit = StageOutput::kLostExit;
 constexpr int kOtherRunExit = 5;
 
 // Every stage takes the options of its place in the chain and no other: one that is ignored would hide a wrong setup.
@@ -102,7 +104,7 @@ Plan plan_for(const Options& o, const nlohmann::ordered_json& model_id, const st
 }
 
 int run(const Options& o, const StageMemoryPolicy& memory, const std::function<std::unique_ptr<StageRunner>()>& open,
-        const OpenPrompts& prompts, std::ostream& out, std::ostream& err) {
+        const OpenPrompts& prompts, StageOutput& output) {
   const int stage = o.at("--stage")[0] - '0';
   check_split(o, stage);
   const std::string dir = o.at("--ckpt");
@@ -136,10 +138,12 @@ int run(const Options& o, const StageMemoryPolicy& memory, const std::function<s
   const ModelConfig config = read_model_config(dir);
   MacStageModel model(loaded, runner->layers(loaded, config), config);
   const int first = stage * kLayersPerStage;
-  err << "stage " << stage << ": layers " << first << "-" << first + kLayersPerStage - 1 << " of " << kLayers
-      << (model.has_embed() ? ", embedding and n-gram table" : "") << (model.has_head() ? ", head" : "") << " loaded in "
-      << std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() << " s, a row is "
-      << model.row_bytes() << " bytes" << std::endl;
+  std::ostringstream loading;
+  loading << "stage " << stage << ": layers " << first << "-" << first + kLayersPerStage - 1 << " of " << kLayers
+          << (model.has_embed() ? ", embedding and n-gram table" : "") << (model.has_head() ? ", head" : "") << " loaded in "
+          << std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() << " s, a row is "
+          << model.row_bytes() << " bytes";
+  output.note(loading.str());
 
   for (link::LinkConfig* c : {&up, &down}) {
     c->me.build = "ragon-mac-stage " + build.substr(0, 16);
@@ -151,14 +155,15 @@ int run(const Options& o, const StageMemoryPolicy& memory, const std::function<s
   if (stage < kStages - 1) {
     next = std::make_unique<link::Link>(down);
     if (!next->wait_up(wait)) {
-      err << "stage " << stage << ": stage " << stage + 1 << " is not there: " << next->stats().last_failure << std::endl;
+      output.note("stage " + std::to_string(stage) + ": stage " + std::to_string(stage + 1) + " is not there: " +
+                  next->stats().last_failure);
       return kFailedExit;
     }
   }
   if (stage > 0) {
     link::Link previous(up);
     StageServer server(model, previous, kMaxStageSessions, nullptr, next.get());
-    err << "stage " << stage << " listening on port " << previous.port() << std::endl;
+    output.note("stage " + std::to_string(stage) + " listening on port " + std::to_string(previous.port()));
     server.run();
     return 0;
   }
@@ -168,31 +173,43 @@ int run(const Options& o, const StageMemoryPolicy& memory, const std::function<s
   GenerateConfig g;
   g.stop = plan.run.at("stop").get<std::vector<uint32_t>>();
   g.confirm_admission = true;
-  const auto stream = AnswerStream::asked(out, file != nullptr, "ragon-mac-stage");
-  if (stream) g.on_token = [&](uint32_t id) { stream->token(id); };
+  const bool stream = StageOutput::ids_asked(file != nullptr);
+  if (stream) g.on_token = [&](uint32_t id) { output.token(id); };
   bool failed = false;
   for (const PairJob& job : plan.jobs) {
     if (already_answered(plan.kept.done, job)) continue;
-    if (!next->wait_up(wait)) err << "stage 0: stage 1 is still away: " << next->stats().last_failure << std::endl;
+    if (!next->wait_up(wait)) output.note("stage 0: stage 1 is still away: " + next->stats().last_failure);
     g.max_new = job.max_new;
     const Answer a = driver.generate(job.tokens, g);
     const bool bad = a.end == Answer::End::kFailed;
     const std::string line = answer_line(job, plan.run, a).dump();
-    if (stream && !bad) {
-      if (!stream->line(line)) break;
-    } else if (bad || !file) {
-      (bad ? err : out) << line << std::endl;
+    if (bad) {
+      output.note(line);
+    } else if (!file) {
+      if (!output.answer(line)) break;
     } else if (std::fprintf(file, "%s\n", line.c_str()) < 0 || std::fflush(file) != 0) {
       throw std::runtime_error("cannot write to " + o.at("--out"));
     }
     failed |= bad;
     if (bad && stream) break;
   }
-  if (stream && !stream->finish()) {
-    err << "ragon-mac-stage: the caller stopped reading before the end" << std::endl;
-    failed = true;
-  }
   return failed ? kFailedExit : 0;
+}
+
+int run_or_say(const std::vector<std::string>& args, const StageMemoryPolicy& memory,
+               const std::function<std::unique_ptr<StageRunner>()>& open, const OpenPrompts& prompts, StageOutput& output) {
+  const auto say = [&](const std::string& what, int code) { return output.note("ragon-mac-stage: " + what), code; };
+  try {
+    return run(parse(args), memory, open, prompts, output);
+  } catch (const Usage& e) {
+    return say(e.what(), kUsageExit);
+  } catch (const RunMismatch& e) {
+    return say(std::string("refused: ") + e.what(), kOtherRunExit);
+  } catch (const StageRefused& e) {
+    return say(std::string("refused: ") + e.what(), kLowMemoryExit);
+  } catch (const std::exception& e) {
+    return say(e.what(), 1);
+  }
 }
 
 }  // namespace
@@ -204,21 +221,9 @@ bool joins_chain(const std::vector<std::string>& args) {
 int chain_command(const std::vector<std::string>& args, const StageMemoryPolicy& memory,
                   const std::function<std::unique_ptr<StageRunner>()>& open, const OpenPrompts& prompts, std::ostream& out,
                   std::ostream& err) {
-  try {
-    return run(parse(args), memory, open, prompts, out, err);
-  } catch (const Usage& e) {
-    err << "ragon-mac-stage: " << e.what() << std::endl;
-    return kUsageExit;
-  } catch (const RunMismatch& e) {
-    err << "ragon-mac-stage: refused: " << e.what() << std::endl;
-    return kOtherRunExit;
-  } catch (const StageRefused& e) {
-    err << "ragon-mac-stage: refused: " << e.what() << std::endl;
-    return kLowMemoryExit;
-  } catch (const std::exception& e) {
-    err << "ragon-mac-stage: " << e.what() << std::endl;
-    return 1;
-  }
+  StageOutput output("ragon-mac-stage", out, err);
+  // By the time end() waits for a reader, the stage and its links are gone.
+  return output.end(run_or_say(args, memory, open, prompts, output));
 }
 
 }  // namespace ragon::advisor::mac

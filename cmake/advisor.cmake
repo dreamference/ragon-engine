@@ -2,9 +2,10 @@
 add_library(ragon_prefix_kv STATIC src/core/prefix_kv.cpp)
 target_include_directories(ragon_prefix_kv PUBLIC src)
 target_compile_features(ragon_prefix_kv PUBLIC cxx_std_20)
-# So does a Mac's stage of the chain need the interface of a stage's model.
-add_library(ragon_stage_model STATIC src/advisor/stage_model.cpp)
-target_link_libraries(ragon_stage_model PUBLIC ragon_prefix_kv)
+# So does a Mac's stage of the chain need the interface of a stage's model, and what every stage's program writes through.
+find_package(Threads REQUIRED)
+add_library(ragon_stage_model STATIC src/advisor/stage_model.cpp src/advisor/stage_output.cpp src/advisor/stream_limits.cpp)
+target_link_libraries(ragon_stage_model PUBLIC ragon_prefix_kv Threads::Threads)
 
 # The CPU tests of the advisor and its link, and the GPU ones where the build has a GPU compiler. Those that something
 # keeps out of this build are still in CTest, as Skipped, so that nobody reads a green run as complete; a build that never
@@ -49,7 +50,6 @@ find_package(nlohmann_json 3 ${_link_libraries})
 if(NOT OpenSSL_FOUND OR NOT nlohmann_json_FOUND)
   return()
 endif()
-find_package(Threads REQUIRED)
 enable_testing()
 add_library(ragon_link STATIC src/link/frame.cpp src/link/secure.cpp src/link/link.cpp src/link/standin.cpp
                               src/link/check.cpp)
@@ -61,7 +61,7 @@ if(WIN32)
   target_link_libraries(ragon_link PUBLIC ws2_32)
 endif()
 add_library(ragon_pair STATIC src/advisor/admission.cpp src/advisor/pair.cpp src/advisor/pair_run.cpp
-                              src/advisor/reuse.cpp src/advisor/stream_limits.cpp)
+                              src/advisor/reuse.cpp)
 target_link_libraries(ragon_pair PUBLIC ragon_link ragon_stage_model)
 add_library(ragon_packed_half STATIC src/advisor/packed_half.cpp)
 target_link_libraries(ragon_packed_half PUBLIC ragon_pair)
@@ -167,8 +167,9 @@ if(CMAKE_SYSTEM_NAME MATCHES "^(Linux|Darwin)$")
              ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/advisor_pair_cli.py $<TARGET_FILE:ragon-pair-cli-tests>
              ${PAIR_KEYGEN} $<TARGET_FILE:ragon-pair-cli-windows-tests>)
     # The limit is about half again the slowest platform's quiet run, so that a busy machine is not cut off:
-    # a Mac Studio takes 95 s, because a chain's stages start one after another, each once the next one listens.
-    set_tests_properties(advisor_pair_cli PROPERTIES TIMEOUT 150)
+    # a Mac Studio took 95 s, because a chain's stages start one after another, each once the next one listens, and the
+    # tests with slow and lost readers wait about 35 s more by the clock.
+    set_tests_properties(advisor_pair_cli PROPERTIES TIMEOUT 200)
   endif()
   add_executable(ragon-stage-descriptor-tests tests/stage_descriptor_tests.cpp)
   target_link_libraries(ragon-stage-descriptor-tests PRIVATE ragon_link)

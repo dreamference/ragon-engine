@@ -54,8 +54,8 @@ std::vector<float> probe_input(uint32_t n);
 // next stage, on the last stage that of the last position's logits. `open` is called only when `memory`
 // has the chain's switch on. Returns the exit code: 0; 1 when the checkpoint cannot be used, the process held more than
 // was admitted or the two sessions differ; 64 for bad arguments; kLowMemoryExit (75) when the stage is refused, or when
-// less than the reserve is available, or the reading fails, while it is loaded. The reasons go to `err`, and a refusal
-// prints no result.
+// less than the reserve is available, or the reading fails, while it is loaded; 3 when the reader of `out` left or read
+// nothing for 5 minutes (stage_output.hpp). The reasons go to `err`, and a refusal prints no result.
 // `memory` is read at admission, by the watchdog every 100 ms and once at the end, and the lowest reading is reported; macOS
 // gives it in steps of 1 % of the memory.
 int stage_command(const std::vector<std::string>& args, const StageMemoryPolicy& memory,
