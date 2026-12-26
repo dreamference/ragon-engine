@@ -61,7 +61,7 @@ if(WIN32)
   target_link_libraries(ragon_link PUBLIC ws2_32)
 endif()
 add_library(ragon_pair STATIC src/advisor/admission.cpp src/advisor/pair.cpp src/advisor/pair_run.cpp
-                              src/advisor/reuse.cpp)
+                              src/advisor/reuse.cpp src/advisor/stream_limits.cpp)
 target_link_libraries(ragon_pair PUBLIC ragon_link ragon_stage_model)
 add_library(ragon_packed_half STATIC src/advisor/packed_half.cpp)
 target_link_libraries(ragon_packed_half PUBLIC ragon_pair)
@@ -157,8 +157,8 @@ if(CMAKE_SYSTEM_NAME MATCHES "^(Linux|Darwin)$")
                 src/core/safetensors.cpp ${_pair_text_sources})
     target_include_directories(ragon-pair-cli-fixture BEFORE PUBLIC tests/advisor_fixture)
     target_link_libraries(ragon-pair-cli-fixture PUBLIC ragon_pair ${_pair_text})
-    # The memory it reads is the test's own, not what other programs leave on the machine.
-    add_executable(ragon-pair-cli-tests tests/advisor_fixture/stage_memory.cpp)
+    # The memory it reads is the test's own, not what other programs leave on the machine, and so is how long it waits for a reader.
+    add_executable(ragon-pair-cli-tests tests/advisor_fixture/stage_memory.cpp tests/advisor_fixture/stream_limits.cpp)
     target_link_libraries(ragon-pair-cli-tests PRIVATE ragon-pair-cli-fixture)
     # Use the same CLI and Windows acquisition code, with only the OS and adapter calls replaced.
     add_executable(ragon-pair-cli-windows-tests tools/glm53_pair_memory_windows.cpp)

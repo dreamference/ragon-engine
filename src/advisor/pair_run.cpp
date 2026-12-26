@@ -172,13 +172,21 @@ std::filesystem::path image_path() {
 #endif
 }
 
-std::unique_ptr<AnswerStream> AnswerStream::asked(std::ostream& out, bool to_file) {
+std::unique_ptr<AnswerStream> AnswerStream::asked(std::ostream& out, bool to_file, const std::string& program) {
   const char* const asked = std::getenv("RAGON_ADVISOR_STREAM_IDS");
   if (to_file || !asked || std::string(asked) != "1") return nullptr;
-  return std::make_unique<AnswerStream>(out);
+  const StreamLimits limits = stream_limits();
+  const auto end = [program, limits] {
+    std::fprintf(stderr, "%s: the caller read nothing for %lld s; the rest of its answers is lost\n", program.c_str(),
+                 (long long)std::chrono::duration_cast<std::chrono::seconds>(limits.stall).count());
+    std::fflush(stderr);
+    std::_Exit(3);
+  };
+  return std::make_unique<AnswerStream>(out, end, limits);
 }
 
-AnswerStream::AnswerStream(std::ostream& out) : out_(out) {
+AnswerStream::AnswerStream(std::ostream& out, std::function<void()> give_up, StreamLimits limits)
+    : out_(out), give_up_(std::move(give_up)), limits_(limits) {
 #ifdef SIGPIPE
   // A caller that is gone is a failed write on every system, not a signal that ends the program before it can say so.
   std::signal(SIGPIPE, SIG_IGN);
@@ -187,22 +195,33 @@ AnswerStream::AnswerStream(std::ostream& out) : out_(out) {
 }
 
 void AnswerStream::token(uint32_t id) {
-  {
-    std::lock_guard lock(mu_);
-    if (gone_) throw std::runtime_error("nobody reads the answer any more");
-  }
-  line(std::to_string(id));
+  if (line(std::to_string(id))) return;
+  std::lock_guard lock(mu_);
+  throw std::runtime_error(given_up_ ? "the caller does not read the answer" : "nobody reads the answer any more");
 }
 
-void AnswerStream::line(const std::string& text) {
-  {
-    std::lock_guard lock(mu_);
-    pending_ += text + "\n";
-  }
+bool AnswerStream::line(const std::string& text) {
+  std::unique_lock lock(mu_);
+  if (given_up_) return false;
+  if (waiting_ > limits_.bytes && !down_to(limits_.bytes, lock)) given_up_ = true;
+  if (given_up_ || gone_) return false;
+  pending_ += text + "\n";
+  waiting_ += text.size() + 1;
+  lock.unlock();
   ready_.notify_one();
+  return true;
+}
+
+bool AnswerStream::down_to(size_t most, std::unique_lock<std::mutex>& lock) {
+  while (!gone_ && waiting_ > most) {
+    const uint64_t before = written_;
+    if (!taken_.wait_for(lock, limits_.stall, [&] { return gone_ || written_ != before; })) return false;
+  }
+  return true;
 }
 
 void AnswerStream::write() {
+  constexpr size_t kPage = 4096;  // what a full pipe has room for once its reader goes on
   std::string lines;
   std::unique_lock lock(mu_);
   while (true) {
@@ -210,24 +229,35 @@ void AnswerStream::write() {
     if (pending_.empty()) return;
     lines.clear();
     lines.swap(pending_);
-    lock.unlock();
-    out_ << lines << std::flush;
-    lock.lock();
-    if (!out_) {
-      gone_ = true;
-      return;
+    for (size_t at = 0; at < lines.size(); at += kPage) {
+      const size_t n = std::min(kPage, lines.size() - at);
+      lock.unlock();
+      out_.write(lines.data() + at, std::streamsize(n)).flush();
+      lock.lock();
+      if (!out_) gone_ = true;
+      waiting_ -= n;
+      ++written_;
+      taken_.notify_all();
+      if (gone_) return;
     }
   }
 }
 
 bool AnswerStream::finish() {
-  {
-    std::lock_guard lock(mu_);
-    ended_ = true;
-  }
+  std::unique_lock lock(mu_);
+  ended_ = true;
   ready_.notify_one();
-  if (writer_.joinable()) writer_.join();
-  return !gone_;
+  if (writer_.joinable()) {
+    if (given_up_ ? waiting_ > 0 && !gone_ : !down_to(0, lock)) {
+      given_up_ = true;
+      lock.unlock();
+      give_up_();
+    } else {
+      lock.unlock();
+    }
+    writer_.join();
+  }
+  return !gone_ && !given_up_;
 }
 
 nlohmann::ordered_json answer_line(const PairJob& job, const nlohmann::ordered_json& run, const Answer& r) {

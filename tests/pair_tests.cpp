@@ -2719,7 +2719,7 @@ struct ReusePair {
 // What the caller of a streaming stage 0 reads: the lines so far. It can stop reading (hold), or be gone after some bytes.
 class Caller final : public std::streambuf {
  public:
-  explicit Caller(size_t gone_after = SIZE_MAX) : gone_after_(gone_after) {}
+  explicit Caller(size_t gone_after = SIZE_MAX, Ms pace = Ms(0)) : gone_after_(gone_after), pace_(pace) {}
   void hold(bool on) {
     std::lock_guard lock(mu_);
     held_ = on;
@@ -2732,8 +2732,10 @@ class Caller final : public std::streambuf {
 
  private:
   std::streamsize xsputn(const char* s, std::streamsize n) override {
+    std::this_thread::sleep_for(pace_);
     std::unique_lock lock(mu_);
-    free_.wait(lock, [this] { return !held_; });
+    // Whoever waits for this caller where it must not goes on after 30 s, and the test says what is wrong.
+    if (!free_.wait_for(lock, std::chrono::seconds(30), [this] { return !held_; })) held_ = false;
     if (text_.size() + size_t(n) > gone_after_) return 0;
     text_.append(s, size_t(n));
     return n;
@@ -2743,6 +2745,7 @@ class Caller final : public std::streambuf {
     return xsputn(&byte, 1) == 1 ? c : traits_type::eof();
   }
   const size_t gone_after_;
+  const Ms pace_;
   std::mutex mu_;
   std::condition_variable free_;
   bool held_ = false;
@@ -2755,11 +2758,13 @@ std::string streamed(const Answer& a, const std::string& record) {
   return lines + record + "\n";
 }
 
+void reader_reads() { expect(false, "stream: a caller that reads is not given up"); }
+
 // One answer through the stream: the caller reads its ids and then its record, whose ids are the same.
 Answer stream_one(Driver& d, const std::vector<uint32_t>& p, GenerateConfig g, const std::string& what) {
   Caller caller;
   std::ostream out(&caller);
-  AnswerStream stream(out);
+  AnswerStream stream(out, reader_reads);
   g.on_token = [&](uint32_t id) { stream.token(id); };
   const Answer a = d.generate(p, g);
   PairJob job;
@@ -2819,7 +2824,7 @@ void test_stream_reader() {
   {
     Caller caller;
     std::ostream out(&caller);
-    AnswerStream stream(out);
+    AnswerStream stream(out, reader_reads);
     GenerateConfig g = gen(200);
     g.on_token = [&](uint32_t id) { stream.token(id); };
     caller.hold(true);
@@ -2835,7 +2840,7 @@ void test_stream_reader() {
   {
     Caller caller(12);
     std::ostream out(&caller);
-    AnswerStream stream(out);
+    AnswerStream stream(out, reader_reads);
     GenerateConfig g = gen(4000);
     g.on_token = [&](uint32_t id) { stream.token(id); };
     const Answer a = pair.generate(p, g);
@@ -2843,6 +2848,59 @@ void test_stream_reader() {
            "stream: a caller that is gone ends the answer after " + std::to_string(a.tokens.size()) + " tokens: " + a.why);
     expect(freed(), "stream: neither stage keeps its conversation");
     expect(!stream.finish(), "stream: and the end says so");
+  }
+  {  // A caller that is there and reads nothing: no more waits for it than the limit, and then the answer fails.
+    Caller caller;
+    std::ostream out(&caller);
+    int given_up = 0;
+    AnswerStream stream(out, [&] { ++given_up, caller.hold(false); }, {400, Ms(300)});
+    size_t most = 0, bytes = 0;
+    GenerateConfig g = gen(4000);
+    g.on_token = [&](uint32_t id) {
+      stream.token(id);
+      most = std::max(most, bytes += std::to_string(id).size() + 1);
+    };
+    caller.hold(true);
+    const Answer a = pair.generate(p, g);
+    expect(a.end == Answer::End::kFailed && a.why == "stage 0: the caller does not read the answer" && most > 400 && most < 420,
+           "stream: " + std::to_string(most) + " bytes waited for a caller that reads nothing: " + a.why);
+    expect(freed(), "stream: and neither stage keeps its conversation");
+    expect(!stream.line("record") && given_up == 0, "stream: nothing follows");
+    const auto start = std::chrono::steady_clock::now();
+    expect(!stream.finish() && given_up == 1, "stream: and the end gives the caller up, once");
+    expect(std::chrono::steady_clock::now() - start < Ms(250), "stream: without a second wait");
+  }
+  {  // The same at the end, all answers computed.
+    Caller caller;
+    std::ostream out(&caller);
+    int given_up = 0;
+    AnswerStream stream(out, [&] { ++given_up, caller.hold(false); }, {size_t{8} << 20, Ms(300)});
+    caller.hold(true);
+    stream.line("record");
+    const auto start = std::chrono::steady_clock::now();
+    expect(!stream.finish() && given_up == 1 && std::chrono::steady_clock::now() - start >= Ms(300),
+           "stream: the end waits as long as the limit says and not for ever");
+  }
+  {  // A caller that takes a page now and then, over both limits: slow, and it gets everything in order.
+    Caller caller(SIZE_MAX, Ms(100));
+    std::ostream out(&caller);
+    AnswerStream stream(out, reader_reads, {8192, Ms(1000)});
+    std::string all;
+    const auto start = std::chrono::steady_clock::now();
+    for (int i = 0; i < 20000; ++i) {
+      stream.token(uint32_t(i));
+      all += std::to_string(i) + "\n";
+    }
+    expect(stream.finish() && caller.text() == all, "stream: a slow caller gets every token in order");
+    expect(std::chrono::steady_clock::now() - start > Ms(2000), "stream: though it took longer than a stall may");
+  }
+  {  // What the header says of the largest answer at the default context: any id, gap and digest at its longest.
+    Answer a;
+    a.tokens.assign(65536, 154829);
+    a.picks.assign(65536, {154829, -1.17549435e-38f, UINT64_MAX});
+    const size_t size = streamed(a, answer_line({}, {}, a).dump()).size();
+    expect(size < size_t{4} << 20 && stream_limits().bytes == size_t{8} << 20 && stream_limits().stall == std::chrono::minutes(5),
+           "stream: a whole answer fits: " + std::to_string(size) + " bytes");
   }
   expect(pair.generate(p, gen(20)).tokens == standin::reference(kModel, p, 20), "stream: the next answer is whole");
 }

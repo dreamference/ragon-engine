@@ -35,7 +35,9 @@
 // Shared stages can pass --stage-manifest FILE when ModelStore keeps the pack manifest outside --ckpt.
 // Its file list and hashes identify the full checkpoint while each stage needs only its assigned shards.
 // With RAGON_ADVISOR_STREAM_IDS=1 and no --out, each token's id is a line of its own on stdout as soon as it is chosen,
-// before its answer's line. A failed answer then ends the run, and so does a caller that stops reading: exit code 3
+// before its answer's line. A failed answer then ends the run with exit code 3. So does a caller that has closed its end,
+// at the next line written, and one that keeps it open but takes nothing for 5 minutes while stage 0 has nothing left to
+// do but wait for it: all answers computed, or 8 MiB unread. A caller that reads on, however slowly, gets every line
 // (advisor/pair_run.hpp, AnswerStream).
 // Options: --max-chunk N (prefill rows per run, default 512), --max-context N (default 65,536: the longest reference
 // prompt, 31,331 tokens, and a high-effort answer of 4,096).
@@ -311,7 +313,7 @@ int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, int 
   GenerateConfig g;
   g.confirm_admission = a.count("--stage-cuts") != 0;
   g.stop = plan.run.at("stop").get<std::vector<uint32_t>>();
-  const auto stream = ragon::advisor::AnswerStream::asked(std::cout, plan.out != nullptr);
+  const auto stream = ragon::advisor::AnswerStream::asked(std::cout, plan.out != nullptr, "ragon-glm53-pair");
   if (stream) g.on_token = [&](uint32_t id) { stream->token(id); };
   std::fprintf(stderr, "stop set:");
   for (uint32_t s : g.stop) std::fprintf(stderr, " %u", s);
@@ -350,7 +352,7 @@ int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, int 
       o["proposed"] = r.proposed;
     }
     if (stream) {
-      stream->line(o.dump());
+      if (!stream->line(o.dump())) break;
     } else {
       std::fprintf(out, "%s\n", o.dump().c_str());
       std::fflush(out);

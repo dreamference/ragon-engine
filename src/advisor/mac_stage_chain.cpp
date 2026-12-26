@@ -168,7 +168,7 @@ int run(const Options& o, const StageMemoryPolicy& memory, const std::function<s
   GenerateConfig g;
   g.stop = plan.run.at("stop").get<std::vector<uint32_t>>();
   g.confirm_admission = true;
-  const auto stream = AnswerStream::asked(out, file != nullptr);
+  const auto stream = AnswerStream::asked(out, file != nullptr, "ragon-mac-stage");
   if (stream) g.on_token = [&](uint32_t id) { stream->token(id); };
   bool failed = false;
   for (const PairJob& job : plan.jobs) {
@@ -178,10 +178,13 @@ int run(const Options& o, const StageMemoryPolicy& memory, const std::function<s
     const Answer a = driver.generate(job.tokens, g);
     const bool bad = a.end == Answer::End::kFailed;
     const std::string line = answer_line(job, plan.run, a).dump();
-    if (stream && !bad) stream->line(line);
-    else if (bad || !file) (bad ? err : out) << line << std::endl;
-    else if (std::fprintf(file, "%s\n", line.c_str()) < 0 || std::fflush(file) != 0)
+    if (stream && !bad) {
+      if (!stream->line(line)) break;
+    } else if (bad || !file) {
+      (bad ? err : out) << line << std::endl;
+    } else if (std::fprintf(file, "%s\n", line.c_str()) < 0 || std::fflush(file) != 0) {
       throw std::runtime_error("cannot write to " + o.at("--out"));
+    }
     failed |= bad;
     if (bad && stream) break;
   }
