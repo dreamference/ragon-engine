@@ -91,6 +91,7 @@ if(Python3_FOUND)
   add_test(NAME advisor_packed_load COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/packed_load.py
            $<TARGET_FILE:ragon-packed-load-tests>)
   add_test(NAME advisor_pair_switch COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/test_advisor_pair_launch.py)
+  add_test(NAME advisor_pair_night COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/test_advisor_pair_night.py)
   add_test(NAME advisor_packed_scripts COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/test_advisor_packed_scripts.py)
 endif()
 if(CMAKE_SYSTEM_NAME MATCHES "^(Linux|Darwin)$")
