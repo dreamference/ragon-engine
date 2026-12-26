@@ -99,15 +99,13 @@ struct Bench {
     } catch (const std::domain_error&) { threw = true; }
     expect(threw, "refused before the drafts, " + what);
   }
-  // A draft is the row's first best token; one whose best is not finite is refused.
-  void draft(const std::vector<float>& x, const std::string& what, bool refused) {
+  // A draft by the whole head is pick_of's token, and refused as pick_of refuses, whichever logit is no number.
+  void draft(const std::vector<float>& x, const std::string& what) {
     if (gpu::memcpy_sync(device, x.data(), V * 4, gpu::kH2D) != gpu::kSuccess) throw std::runtime_error("copy");
-    bool threw = false;
-    uint32_t token = 0;
-    try {
-      token = model.draft_token(device);
-    } catch (const std::domain_error&) { threw = true; }
-    expect(refused ? threw : !threw && token == pick_of(x.data(), V).token, "draft, " + what);
+    const Outcome want = outcome([&] { return std::vector<Pick>{{pick_of(x.data(), V).token, 0.f, 0}}; });
+    const Outcome got = outcome([&] { return std::vector<Pick>{{model.draft_token(device), 0.f, 0}}; });
+    expect(same(got, want), "draft, " + what + ": " + (got.refusal.empty() ? "a token" : got.refusal) + " v " +
+                                (want.refusal.empty() ? "a token" : want.refusal));
   }
 };
 
@@ -128,20 +126,20 @@ void run(Bench& b) {
   b.rows(all, "random rows");
   for (float& v : all) v = float(int(v));  // about 25 values: each maximum many times over
   b.rows(all, "rows of few values");
-  b.draft({all.begin(), all.begin() + V}, "few values", false);
+  b.draft({all.begin(), all.begin() + V}, "few values");
 
   for (const size_t at : {size_t(0), size_t(1), seg - 1, seg, 7 * seg + 31, 31 * seg - 1, 31 * seg, V - 2, V - 1}) {
     const std::string where = " at " + std::to_string(at);
     auto x = plain();
     x[at] = 50.f;
     b.row(x, "best" + where);
-    b.draft(x, "best" + where, false);
+    b.draft(x, "best" + where);
     for (const size_t other : {size_t(0), seg, V - 1}) {
       if (other == at) continue;
       auto y = x;
       y[other] = 50.f;
       b.row(y, "tie" + where + " and " + std::to_string(other));
-      b.draft(y, "tie" + where + " and " + std::to_string(other), false);
+      b.draft(y, "tie" + where + " and " + std::to_string(other));
       y[other] = 49.5f;
       b.row(y, "second at " + std::to_string(other) + ", best" + where);
     }
@@ -150,7 +148,10 @@ void run(Bench& b) {
       auto y = plain();
       y[at] = bad;
       b.row(y, std::to_string(bad) + where);
-      if (bad > 0) b.draft(y, "infinity" + where, true), b.early(y, "infinity" + where);
+      b.draft(y, std::to_string(bad) + where);
+      if (bad > 0) b.early(y, "infinity" + where);
+      y[V / 2] = bad;
+      b.draft(y, "two of " + std::to_string(bad) + where);
     }
   }
   for (const auto& [first, second] : {std::pair{-0.f, 0.f}, {0.f, -0.f}, {-0.f, -0.f}}) {
@@ -163,10 +164,14 @@ void run(Bench& b) {
   for (const float bad : {std::numeric_limits<float>::quiet_NaN(), -std::numeric_limits<float>::infinity()}) {
     std::vector<float> x(V, bad);
     b.row(x, "all " + std::to_string(bad));
-    b.draft(x, "all " + std::to_string(bad), true);
+    b.draft(x, "all " + std::to_string(bad));
     b.early(x, "all " + std::to_string(bad));
     x[77] = 1.f;
     b.row(x, "one number among " + std::to_string(bad));
+    std::vector<float> two(V, -4.f);  // the two best are numbers and the odd one is far below them
+    two[0] = 3.f, two[1] = 7.f, two[17] = bad;
+    b.row(two, "the two best beside " + std::to_string(bad));
+    b.draft(two, "the two best beside " + std::to_string(bad));
   }
   // An answer that failed after its picks leaves its hash behind: the next picks are their own.
   const auto x = plain();
