@@ -79,6 +79,100 @@ def test_prompts_are_taken_512_tokens_at_a_time():
     assert whole.chunks(2600) == whole.fixtures.CHUNKS
 
 
+def text(folder, name, step):
+    """45 tokens and their table rows, as gather_table_rows.py leaves them."""
+    g = torch.Generator().manual_seed(step)
+    rows = dict(codes=torch.randint(0, 256, (45, 1, 32), generator=g).to(torch.uint8), scales=torch.randint(40, 60, (45, 1, 4), generator=g).to(torch.uint8), scale=torch.ones(1) / 8)
+    whole.layers.packed.save(rows, str(folder / f"{name}.safetensors"))
+    (folder / f"{name}.json").write_text(json.dumps([(i * step + 5) % 128 for i in range(45)]))
+    return str(folder / f"{name}.json")
+
+
+@pytest.fixture
+def model(tmp_path, monkeypatch):
+    """The two small layers as a whole model of their own: a checkpoint with an embedding, a mixer and a head."""
+    config, root = whole.fixtures.tiny_config(), whole.fixtures.ROOT
+    monkeypatch.setattr(whole.fixtures, "text_config", lambda directory: config)
+    g, tensors = torch.Generator().manual_seed(4426), {k: v for k, v in FILE.items() if k.startswith(root)}
+    with torch.device("meta"):
+        mixer = whole.fixtures.published.Qwen4ExpTextModel(config).hyper_connection_mixer
+    shapes = {root + "hyper_connection_mixer." + k: p.shape for k, p in mixer.named_parameters()}
+    shapes |= {root + "embed_tokens.weight": (128, config.hidden_size), "lm_head.weight": (128, config.hidden_size)}
+    tensors |= {k: (torch.randn(*s, generator=g) * 0.4).bfloat16() for k, s in shapes.items()}
+
+    def write(tensors):
+        whole.layers.packed.save(tensors, str(tmp_path / "a.safetensors"))
+        (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": dict.fromkeys(tensors, "a.safetensors")}))
+
+    write(tensors)
+    return tmp_path, tensors, write
+
+
+def stopped(rounding, folder, out, file, monkeypatch):
+    """A run that ends behind layer 0."""
+    one = whole.layer
+
+    def layer(i, *a):
+        if i:
+            raise KeyboardInterrupt
+        return one(i, *a)
+
+    with monkeypatch.context() as m, pytest.raises(KeyboardInterrupt):
+        m.setattr(whole, "layer", layer)
+        whole.main(rounding, str(folder), out, file)
+
+
+def test_a_stopped_run_goes_on_to_the_numbers_of_a_fresh_one(model, monkeypatch):
+    folder, file = model[0], text(model[0], "t", 37)
+    stopped("on", folder, str(folder / "b"), file, monkeypatch)
+    one, computed = whole.layer, []
+    monkeypatch.setattr(whole, "layer", lambda i, *a: (computed.append(i), one(i, *a))[1])
+    whole.main("on", str(folder), str(folder / "b"), file)
+    assert computed == [1, 1]
+    whole.main("on", str(folder), str(folder / "a"), file)
+    a, b = load_file(folder / "a"), load_file(folder / "b")
+    assert a.keys() == b.keys() and all(torch.equal(a[k], b[k]) for k in a)
+
+
+@pytest.mark.parametrize("other", ["rounding", "tokens", "table", "config", "weight", "format"])
+def test_a_stopped_run_of_something_else_is_refused(other, model, monkeypatch):
+    folder, tensors, write = model
+    file, out, rounding, says = text(folder, "t", 37), str(folder / "out"), "on", f"from a run with another {other}"
+    stopped("on", folder, out, file, monkeypatch)
+    if other == "rounding":
+        rounding = "off"
+    if other == "tokens":
+        (folder / "t.json").write_text(json.dumps([(i * 41 + 5) % 128 for i in range(45)]))
+    if other == "table":
+        ids = (folder / "t.json").read_text()
+        text(folder, "t", 41)
+        (folder / "t.json").write_text(ids)
+    if other == "config":
+        whole.fixtures.text_config("").rms_norm_eps = 1e-5
+    if other == "weight":  # one byte of a tensor of the layer that is done; file, index and sizes stay
+        name = next(k for k in tensors if ".layers.0.mlp.experts." in k and k.endswith("weight"))
+        write(tensors | {name: tensors[name] ^ (torch.arange(tensors[name].numel()).view_as(tensors[name]) == 0)})
+        says = f"{name} is not the tensor"
+    if other == "format":
+        saved = torch.load(out + ".part")
+        torch.save((1, saved["streams"], saved["results"]) if isinstance(saved, dict) else saved, out + ".part")
+    before = Path(out + ".part").read_bytes()
+    with pytest.raises(ValueError, match=says):
+        whole.main(rounding, str(folder), out, file)
+    assert not Path(out).exists() and Path(out + ".part").read_bytes() == before
+
+
+def test_a_whole_run_leaves_nothing_the_next_one_could_go_on_from(model):
+    folder, file = model[0], text(model[0], "t", 37)
+    out = str(folder / "out")
+    whole.main("on", str(folder), out, file)
+    assert not list(folder.glob("out.*"))
+    whole.main("off", str(folder), out, file)
+    whole.main("off", str(folder), str(folder / "fresh"), file)
+    a, b = load_file(out), load_file(folder / "fresh")
+    assert a.keys() == b.keys() and all(torch.equal(a[k], b[k]) for k in a)
+
+
 def test_the_table_rows_of_other_tokens(tmp_path, monkeypatch):
     """One shard of 40 rows whose bytes say which row they are, and a hash that is the token itself."""
     import subprocess
