@@ -226,8 +226,8 @@ struct StageMemoryPolicy {
   bool mac_chain;
   std::function<StageMemory()> sample;
 
-  std::string refuse_stage_load(size_t planned, const std::function<void(long)>& waiting = {},
-                                const std::function<void()>& pause = one_second) const {
+  std::string refuse_stage_load(size_t planned, const std::function<void()>& pause = one_second,
+                                const std::function<void(long)>& waiting = {}) const {
     if (mac_chain && planned > kMacWiredCeiling) return "stage exceeds the 48 GiB wired ceiling";
     StageMemory memory = sample();
     if (!mac_chain) {
