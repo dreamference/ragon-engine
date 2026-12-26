@@ -593,6 +593,10 @@ class StageCli(unittest.TestCase):
                         "requires [features] advisor_batching = true",
                         self.refused(launch, stage, "--conversations", "2", switches=switches),
                     )
+        self.assertIn(
+            "the ids of several answers would be mixed",
+            self.refused(launch, 0, "--conversations", "2", switches={BATCHING: "1", STREAM: "1"}),
+        )
 
     def test_disjoint_pack(self):
         self.check_answers(self.start_chain(self.stores(2, "pack"), [2]))
@@ -767,6 +771,18 @@ class StageCli(unittest.TestCase):
         rc, lines, stderr = self.ends(launch(0, "--max-new", "4", switches={STREAM: "1"}))
         self.assertEqual(rc, 0, stderr)
         self.check_stream(lines, 4)
+
+    def test_a_reader_that_is_gone_ends_every_conversation(self):
+        """Two conversations and forty questions: the first answers find no reader, and the other questions are not asked."""
+        launch, last = self.streaming_pair(400)
+        questions = ";".join(["1,2,3,4,5"] * 40)
+        driver = launch(0, "--tokens", questions, "--conversations", "2", switches={BATCHING: "1"})
+        driver.stdout.close()
+        driver.wait(timeout=30)
+        stderr = driver.stderr.read()
+        self.assertEqual(driver.returncode, 3, stderr)
+        self.assertLess(stderr.count(" prompt tokens, "), 20, stderr)
+        self.assertIsNone(last.poll())
 
     def ends_by_itself(self, driver):
         try:

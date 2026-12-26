@@ -216,7 +216,8 @@ packing; `docs/glm53-advisor-seq.md` section 6 says when it pays off), the same 
 different answers, so the run identity below names it too.
 
 Stage 0 answers one question at a time, or up to four at once with `--conversations N` (`Driver`'s `conversations`;
-above 1 only with `RAGON_ADVISOR_BATCHING=1`, the switch `[features] advisor_batching`, and not with `--stage-cuts`). They take turns run by run and never share a run, so each answer has the tokens, picks and
+above 1 only with `RAGON_ADVISOR_BATCHING=1`, the switch `[features] advisor_batching`, and not with `--stage-cuts`; with
+`RAGON_ADVISOR_STREAM_IDS=1` only with `--out`, because the ids of several answers would be mixed on stdout). They take turns run by run and never share a run, so each answer has the tokens, picks and
 digests it has alone. While stage 1 runs one conversation's rows, stage 0 runs another's: two that both write finish
 in little more time than one, at the pace each has alone. A conversation keeps at most two prompt chunks unanswered
 then and stage 0 is given to them in the order they ask, so a step of another one waits for at most one chunk of each
