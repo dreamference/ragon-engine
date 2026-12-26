@@ -158,6 +158,10 @@ add_executable(ragon-mac-stage tools/ragon_mac_stage.cpp tools/glm53_pair_memory
 target_link_libraries(ragon-mac-stage PRIVATE ragon_mac_stage)
 add_executable(ragon-mac-stage-own-memory tools/ragon_mac_stage.cpp tests/advisor_fixture/stage_memory.cpp)
 target_link_libraries(ragon-mac-stage-own-memory PRIVATE ragon_mac_stage)
+# The three stages of the real checkpoint one after the other on one Mac, by hand: what the chain's answers must equal.
+add_executable(ragon-mac-stage-turn tests/mac_stage_turn_cli.cpp tools/glm53_pair_memory_host.cpp)
+target_include_directories(ragon-mac-stage-turn PRIVATE tests)
+target_link_libraries(ragon-mac-stage-turn PRIVATE ragon_mac_stage)
 add_executable(ragon-mac-stage-command-tests tests/mac_stage_command_tests.cpp)
 target_link_libraries(ragon-mac-stage-command-tests PRIVATE ragon_mac_stage)
 add_test(NAME mac_stage_command COMMAND ragon-mac-stage-command-tests)
