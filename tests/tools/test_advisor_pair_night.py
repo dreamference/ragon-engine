@@ -1,10 +1,15 @@
 """The pass rules of the advisor pair's night, on records made here: all hold, and each fails alone on what it is for."""
 
+import contextlib
 import copy
+import io
 import json
 import sys
+import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -138,6 +143,32 @@ class JudgeTest(unittest.TestCase):
     def test_a_missing_record_never_passes(self):
         for name in good():
             self.assertNotEqual(self.failed(lambda r, name=name: r.pop(name)), [], name)
+
+
+# A box that takes the lock and then says nothing more, as a connection that hangs.
+MUTE = """import sys, time
+text = sys.stdin.read()
+if '"action": "lock"' in text.splitlines()[-1]:
+    print('{"taken": false}')
+else:
+    time.sleep(20)
+"""
+
+
+class Mute(unittest.TestCase):
+    def test_a_connection_that_hangs_ends_with_the_block(self):
+        import advisor_pair_night as night
+
+        with tempfile.TemporaryDirectory() as folder:
+            box = {"reach": [sys.executable, "-c", MUTE], "python": [], "advisor": ["advisor"], "env": {},
+                   "paths": {"state": "s", "machine": "m", "work": "w", "lock": "l", "settings": "c", "separator": "/"}}  # fmt: skip
+            said, began = io.StringIO(), time.monotonic()
+            with mock.patch.multiple(night, BLOCK_S=1, GIVE_BACK_S=1, GRACE_S=0.5), contextlib.redirect_stdout(said):
+                code = night.Night({"label": "test", "front": box, "back": box}, folder).block("remove")
+            self.assertLess(time.monotonic() - began, 10)
+        self.assertEqual(code, 1)
+        self.assertIn("front: NOT GIVEN BACK", said.getvalue())
+        self.assertIn("back: NOT GIVEN BACK", said.getvalue())
 
 
 if __name__ == "__main__":

@@ -38,7 +38,7 @@ This is one answer. It says that the chain works, not how good the advisor is: t
 ```json
 {"label": "JOB", "pin": "SHA-256 of the pack's manifest", "probe_port": 47611,
  "front": {
-  "reach": ["ssh", "-o", "ServerAliveInterval=30", "FRONT"], "python": ["python"],
+  "reach": ["ssh", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=30", "FRONT"], "python": ["python"],
   "peer": "the back box's name as paired", "address": "the front box's address on the cable",
   "advisor": ["C:\\...\\ragon-admin.exe", "advisor"], "env": {},
   "hook": ["C:\\Program Files\\Ragon\\current\\bin\\ragon.exe", "advise", "--hook", "PostToolUse"], "hook_env": {},
@@ -65,7 +65,7 @@ This is one answer. It says that the chain works, not how good the advisor is: t
 
 That is at most 3 hours and 3 minutes with the pauses. The times are limits, not measurements: no packed half has been loaded on these boxes yet. A block can also be run alone by its name, for example after exit code 75, which says that a box is taken and nothing was started.
 
-Exit code 0 means that every rule holds. When a block breaks off, the next ones do not start, but the pair is removed. When the controlling host itself goes away, run `remove` by hand; it also gives back the settings.
+Exit code 0 means that every rule holds. When a block breaks off, the next ones do not start, but the pair is removed. A connection that hangs is cut when the block's time is up; a box that cannot be reached then keeps its lock, and the output says `NOT GIVEN BACK`. When the controlling host itself goes away, run `remove` by hand; it also gives back the settings.
 
 ## What this does not show
 

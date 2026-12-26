@@ -8,6 +8,7 @@ file each, and leaves the pair stopped. `all` ends at the first block that break
 Exit codes: 0 done (with `all`: every rule holds), 1 broken off or a rule fails, 75 a box is taken and nothing was started.
 """
 
+import contextlib
 import json
 import subprocess
 import sys
@@ -24,6 +25,8 @@ BOXES = ("front", "back")
 TAKEN = 75
 PAUSE_S = 120
 BLOCK_S = 55 * 60  # what a block may use of its 60 minutes; the rest stops the pair and gives the locks back
+GIVE_BACK_S = 180
+GRACE_S = 15  # how long after its time a connection that says nothing is cut
 STEP = 32  # tokens of one round of the comparison
 SWITCH = {"RAGON_ADVISOR_WINDOWS_PAIR": "1"}
 QUESTION = {"text": "Explain step by step how a binary search finds a value in a sorted list, with one worked example.", "max_tokens": 1500}
@@ -48,13 +51,19 @@ class Box:
         request = json.dumps({"action": action, "with": given})
         text = (HERE / "advisor_pair_box.py").read_text("utf-8") + f"\nmain(json.loads({request!r}))\n"
         child = subprocess.Popen([*self.reach, *self.python, "-"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8")
-        child.stdin.write(text)
-        child.stdin.close()
+        # The box ends its own commands in time; this is for a connection that hangs.
+        child.limit = threading.Timer(max(0, self.deadline - time.monotonic()) + GRACE_S, child.kill)
+        child.limit.daemon = True
+        child.limit.start()
+        with contextlib.suppress(BrokenPipeError), child.stdin:
+            child.stdin.write(text)
         return child
 
     def end(self, child, action):
         out = child.stdout.read()
-        if child.wait():
+        code = child.wait()
+        child.limit.cancel()
+        if code or not out.strip():
             raise Broken(f"{self.name}: {action} ended with {child.returncode}: {out[-300:]}")
         return json.loads(out.splitlines()[-1])
 
@@ -118,19 +127,19 @@ class Night:
         began = time.monotonic()
         try:
             for box in self.boxes:
+                box.deadline = began + BLOCK_S
                 if box.do("lock", path=box.paths["lock"], label=label)["taken"]:
                     print(f"{box.name} is taken; {name} was not started")
                     return TAKEN
                 held.append(box)
-                box.deadline = began + BLOCK_S
             getattr(self, name)()
             code = 0
         except (Broken, OSError, ValueError, KeyError) as error:
             print(f"{name}: broken off: {type(error).__name__} {error}")
             code = 1
         finally:
-            for box in held:
-                self.give_back(box, label, stop=name in ("setup", "answer", "loss"))
+            with ThreadPoolExecutor(2) as pool:
+                list(pool.map(lambda box: self.give_back(box, label, stop=name in ("setup", "answer", "loss")), held))
         path = self.records / "blocks.json"
         took = json.loads(path.read_text()) if path.exists() else {}
         self.keep("blocks", {**took, name: round((time.monotonic() - began) / 60, 2)})
@@ -140,7 +149,7 @@ class Night:
     def give_back(self, box, label, stop):
         """The stage is stopped first: a lock that is given back while it still has the GPU says something untrue."""
         try:
-            box.deadline = time.monotonic() + 180
+            box.deadline = time.monotonic() + GIVE_BACK_S
             if stop:
                 box.admin("stop", most=120)
             box.do("unlock", path=box.paths["lock"], label=label)
