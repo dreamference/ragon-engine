@@ -160,7 +160,8 @@ class MacChain(unittest.TestCase):
             if proc.poll() is None:
                 proc.kill()
             proc.wait(timeout=START_S)
-            proc.stdout.close()
+            if proc.stdout:
+                proc.stdout.close()
             proc.stderr.close()
         self.running.clear()
 
@@ -186,13 +187,13 @@ class MacChain(unittest.TestCase):
     def start(self, stage, /, switch="1", **changes):
         return self.run_program(self.arguments(stage, **changes), switch)
 
-    def run_program(self, arguments, switch="1", stream=None, room=None):
-        """`room` is how many blocks a file it writes may have."""
+    def run_program(self, arguments, switch="1", stream=None, room=None, stdout=subprocess.PIPE, stall=None):
+        """`room` is how many blocks a file it writes may have, `stall` how many seconds it waits for a reader that reads nothing."""
         env = {k: v for k, v in os.environ.items() if k not in (SWITCH, STREAM)}
-        env.update({k: v for k, v in ((SWITCH, switch), (STREAM, stream)) if v})
+        env.update({k: v for k, v in ((SWITCH, switch), (STREAM, stream), ("FIXTURE_STREAM_STALL_S", stall)) if v})
         full = [] if room is None else ["sh", "-c", f'trap "" XFSZ; ulimit -f {room}; exec "$@"', "sh"]
         proc = subprocess.Popen(
-            [*full, BUILT or FIXTURE, *map(str, arguments)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+            [*full, BUILT or FIXTURE, *map(str, arguments)], stdout=stdout, stderr=subprocess.PIPE, text=True, env=env,
         )
         self.running.append(proc)
         return proc
@@ -320,6 +321,36 @@ class MacChain(unittest.TestCase):
         self.assertEqual(out, ids[:len(out)])
         [failure] = [json.loads(line) for line in err.splitlines() if line.startswith('{"prompt_id"')]
         self.assertEqual((failure["prompt_id"], failure["generated"]), ("question", len(out)))
+
+    @unittest.skipIf(BUILT, "the built program waits for its reader as long as the product does")
+    def test_a_reader_that_reads_nothing_ends_the_run(self):
+        """Its pipe stays open and full throughout: the program ends by itself, and the next caller is answered."""
+        self.node_serves()
+        reader, writer = os.pipe()
+        self.addCleanup(os.close, reader)
+        os.set_blocking(writer, False)
+        for piece in (b"x" * 4096, b"x"):
+            with suppress(BlockingIOError):
+                while True:
+                    os.write(writer, piece)
+        os.set_blocking(writer, True)
+        ask = [*self.node(0), *self.asking(self.question)]
+        try:
+            driver = self.run_program(ask, stream="1", stdout=writer, stall="2")
+        finally:
+            os.close(writer)
+        try:
+            driver.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            self.fail("stage 0 waits for its reader and keeps the model and the link")
+        err = driver.stderr.read()
+        self.assertEqual(driver.returncode, 3, err)
+        self.assertIn("ragon-mac-stage: the caller read nothing for 2 s", err)
+        rc, out, err = self.ends(self.run_program(ask, stream="1"))
+        self.assertEqual(rc, 0, err)
+        ids, digests, end = self.chats["question", "low"]
+        self.assertEqual([json.loads(line) for line in out[:-1]], ids)
+        self.assertEqual(self.answer(out[-1]), (ids, digests, end))
 
     def test_prompts_are_the_checkpoints_own_template(self):
         """Token for token its render, at both efforts; the answers equal one process over those tokens."""

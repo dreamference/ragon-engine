@@ -46,7 +46,10 @@ class Glm53StageModel final : public StageModel {
     pos_[s] = 0;
     ++opens_;
   }
-  void close(uint32_t s) override { pos_.erase(s); }
+  void close(uint32_t s) override {
+    pos_.erase(s);
+    if (const char* log = std::getenv("FIXTURE_CLOSES")) std::ofstream(log, std::ios::app) << "stage closes\n";
+  }
   bool knows(uint32_t s) const override { return pos_.count(s); }
   uint64_t position(uint32_t s) const override { return pos_.at(s); }
   uint64_t max_context() const override { return context_; }

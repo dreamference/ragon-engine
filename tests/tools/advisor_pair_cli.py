@@ -164,7 +164,7 @@ class StageCli(unittest.TestCase):
             self.stack.callback(door.close)
         bounds = [0, *cuts, 4]
 
-        def launch(i, *extra, switches=None, preexec_fn=None):
+        def launch(i, *extra, switches=None, preexec_fn=None, stdout=subprocess.PIPE):
             args = [
                 BINARY,
                 "--ckpt",
@@ -208,7 +208,7 @@ class StageCli(unittest.TestCase):
             proc = subprocess.Popen(
                 [*args, *extra],
                 text=True,
-                stdout=subprocess.PIPE,
+                stdout=stdout,
                 stderr=subprocess.PIPE,
                 env={**env, **switches},
                 preexec_fn=preexec_fn,
@@ -228,7 +228,8 @@ class StageCli(unittest.TestCase):
         said = "".join(proc.stderr.read() for proc in self.stages if not proc.stderr.closed)
         for proc in self.stages:
             proc.wait(timeout=5)
-            proc.stdout.close()
+            if proc.stdout:
+                proc.stdout.close()
             proc.stderr.close()
         self.stages.clear()
         return said
@@ -611,9 +612,33 @@ class StageCli(unittest.TestCase):
     def streaming_pair(self, max_new):
         """Stage 1 of a pair, listening, and what starts any stage of it."""
         launch = self.launcher(self.stores(2, "full"), [2], shared=False, max_new=max_new)
-        last = launch(1)
+        self.opens, self.closes = self.root / "opens", self.root / "closes"
+        last = launch(1, switches={**OFF, "FIXTURE_OPENS": str(self.opens), "FIXTURE_CLOSES": str(self.closes)})
         self.listening(last)
         return launch, last
+
+    def check_free(self, more_than=0):
+        """Wait until the last stage's model has closed every conversation it opened. Returns how many that were."""
+        count = lambda log: len(log.read_text().splitlines()) if log.exists() else 0
+        limit = time.monotonic() + 10
+        while (opened := count(self.opens)) != (closed := count(self.closes)) and time.monotonic() < limit:
+            time.sleep(0.01)
+        self.assertEqual(closed, opened, "the last stage's model still holds a conversation")
+        self.assertGreater(opened, more_than)
+        return opened
+
+    def full_pipe(self):
+        """A pipe that takes no byte more until somebody reads: its ends, and how many bytes are in it."""
+        reader, writer = os.pipe()
+        self.stack.callback(os.close, reader)
+        os.set_blocking(writer, False)
+        size = 0
+        for piece in (b"x" * 4096, b"x"):
+            with suppress(BlockingIOError):
+                while True:
+                    size += os.write(writer, piece)
+        os.set_blocking(writer, True)
+        return reader, writer, size
 
     def ends(self, proc, limit=30):
         stdout, stderr = proc.communicate(timeout=limit)
@@ -701,9 +726,57 @@ class StageCli(unittest.TestCase):
         self.assertEqual(rc, 0, stderr)
         self.check_stream(lines, 4)
 
-    def test_a_stopped_stage_0_frees_the_last_stage(self):
-        """Without the stream too: whoever stops a question ends stage 0, and the last stage takes the next one."""
+    def test_a_reader_that_reads_nothing_ends_the_run(self):
+        """Its pipe stays open and full throughout: the program ends by itself, and the next caller is answered."""
         launch, last = self.streaming_pair(40)
+        reader, writer, _ = self.full_pipe()
+        try:
+            driver = launch(0, switches={STREAM: "1", "FIXTURE_STREAM_STALL_S": "2"}, stdout=writer)
+        finally:
+            os.close(writer)
+        try:
+            driver.wait(timeout=25)
+        except subprocess.TimeoutExpired:
+            self.fail("stage 0 waits for its reader and keeps the model and the link")
+        stderr = driver.stderr.read()
+        self.assertEqual(driver.returncode, 3, stderr)
+        self.assertIn("ragon-glm53-pair: the caller read nothing for 2 s", stderr)
+        self.assertEqual(stderr.count("5 prompt tokens, 40 generated"), 3, "every answer was computed")
+        self.check_free()
+        rc, lines, stderr = self.ends(launch(0, "--max-new", "4", switches={STREAM: "1"}))
+        self.assertEqual(rc, 0, stderr)
+        self.check_stream(lines, 4)
+        self.assertIsNone(last.poll())
+        os.fstat(reader)  # and the first reader is still there
+
+    def test_a_reader_that_reads_slowly_gets_every_token(self):
+        """A page at a time, far longer than the program waits for one that reads nothing."""
+        count, stall = 600, 3
+        launch, _ = self.streaming_pair(count)
+        reader, writer, junk = self.full_pipe()
+        try:
+            driver = launch(0, switches={STREAM: "1", "FIXTURE_STREAM_STALL_S": str(stall)}, stdout=writer)
+        finally:
+            os.close(writer)
+        limit = threading.Timer(60, driver.kill)
+        limit.start()
+        said = ""
+        while "\nt2 " not in said and (line := driver.stderr.readline()):
+            said += line
+        start, data = time.monotonic(), b""
+        while piece := os.read(reader, 4096):
+            data += piece
+            time.sleep(0.25)
+        driver.wait()
+        limit.cancel()
+        self.assertEqual(driver.returncode, 0, said + driver.stderr.read())
+        self.assertGreater(time.monotonic() - start, 2 * stall)
+        self.check_stream(data[junk:].decode().splitlines(), count)
+
+    def test_a_stopped_stage_0_frees_the_last_stage(self):
+        """Without the stream too: whoever stops a question ends stage 0, and the last stage's model closes it."""
+        launch, last = self.streaming_pair(40)
+        before = 0
         for switches in ({}, {STREAM: "1"}):
             with self.subTest(switches=switches):
                 held = self.root / f"held{len(switches)}"
@@ -714,9 +787,10 @@ class StageCli(unittest.TestCase):
                     time.sleep(0.005)
                 driver.kill()
                 driver.wait(timeout=5)
-                rc, lines, stderr = self.ends(launch(0, "--max-new", "4", switches={STREAM: "1"}))
-                self.assertEqual(rc, 0, stderr)
-                self.check_stream(lines, 4)
+                before = self.check_free(before + 1)
+                rc, lines, stderr = self.ends(launch(0, "--max-new", "4"))
+                self.assertEqual((rc, [json.loads(line)["ids"] for line in lines]), (0, [self.expected(4)] * 3), stderr)
+                before = self.check_free(before)
                 self.assertIsNone(last.poll())
 
     def refused(self, launch, stage, *extra, **options):
