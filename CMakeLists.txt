@@ -193,6 +193,7 @@ if(RAGON_BACKEND STREQUAL "hip")
     target_link_libraries(ragon-tokenize PRIVATE ragon_tokenizer)
     add_executable(ragon-tokenizer-threads-tests tests/tokenizer_threads_tests.cpp)
     target_link_libraries(ragon-tokenizer-threads-tests PRIVATE ragon_tokenizer Threads::Threads)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
     add_executable(ragon-tensor-hash tools/ragon_tensor_hash.cpp)
     target_link_libraries(ragon-tensor-hash PRIVATE ragon_core)
     add_test(NAME tensor_hash_cli COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/tensor_hash_cli.py

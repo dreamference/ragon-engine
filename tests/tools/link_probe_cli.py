@@ -4,6 +4,7 @@ PROBE KEYGEN
 """
 
 import json
+import socket
 import subprocess
 import sys
 import tempfile
@@ -90,8 +91,10 @@ class LinkProbe(unittest.TestCase):
         for side, done in (("serve", serve.result()), ("check", check.result())):
             with self.subTest(stranger=side):
                 self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
-                self.assertRegex(done.stdout, "^link: no connection: .")
+                self.assertTrue(done.stdout.startswith("link: no connection: "), done.stdout)
+        # The side that finds the stranger names it; the stranger's own side was hung up on instead of greeted.
         self.assertIn("the peer's key is not pinned", serve.result().stdout)
+        self.assertRegex(check.result().stdout, "no HELLO answer: .")
 
     def test_no_row_of_such_a_size(self):
         for size in ("0", "20481", "4194308", "x", "-4"):
@@ -112,7 +115,7 @@ class LinkProbe(unittest.TestCase):
                     self.assertIn("a number from 0 to 900", err)
         code, out, _ = check("--idle", "900", "--seconds", "0")  # taken: it goes on to look for the other side
         self.assertEqual(code, 2)
-        self.assertRegex(out, "^link: no connection: connect: .")  # nobody listens on that port
+        self.assertIn("link: no connection: ", out)
 
     def test_no_number_that_does_not_fit(self):
         """Port 70000 was dialled as 4464, and 5x were 5 steps: refused, and the refusal names the option."""
@@ -132,6 +135,14 @@ class LinkProbe(unittest.TestCase):
         done = subprocess.run(most, capture_output=True, text=True, timeout=40)
         self.assertEqual(done.returncode, 2, done.stderr)  # taken: it goes on to look for the other side
         self.assertIn("no connection", done.stdout)
+
+    def test_a_closed_port(self):
+        with socket.socket() as held:  # bound and not listening: no other program gets the port
+            held.bind(("127.0.0.1", 0))
+            run = [PROBE, "check", "--to", f"127.0.0.1:{held.getsockname()[1]}", *self.side(0)]
+            done = subprocess.run(run, capture_output=True, text=True, timeout=40)
+        self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+        self.assertRegex(done.stdout, "^link: no connection: connect: .")
 
 
 if __name__ == "__main__":
