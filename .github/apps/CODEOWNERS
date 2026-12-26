@@ -23,6 +23,7 @@
 /tests/stage_descriptor_tests.cpp             @dreamference/engine
 /CMakeLists.txt @dreamference/engine
 /scripts/glm53_pair_run.sh @dreamference/engine
+/src/backend/metal/device_messages.hpp @dreamference/engine
 /src/advisor/memory_guard.hpp @dreamference/engine
 /src/core/mac_memory.hpp @dreamference/engine
 /tests/advisor_fixture/stage_memory.cpp @dreamference/engine

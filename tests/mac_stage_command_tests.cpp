@@ -94,7 +94,7 @@ template <class Runner = HostRunner>
 Result command(const std::vector<std::string>& args, const StageMemoryPolicy& memory = reading("1")) {
   Result r;
   std::ostringstream out, err;
-  r.code = mac::stage_command(args, memory, [&] { return ++r.opened, std::make_unique<Runner>(); }, out, err);
+  r.code = mac::stage_command(args, memory, [&](const auto&) { return ++r.opened, std::make_unique<Runner>(); }, out, err);
   r.out = out.str(), r.err = err.str();
   return r;
 }
@@ -140,12 +140,32 @@ void unread_result() {
   std::ostringstream err;
   auto code = std::async(std::launch::async, [&] {
     return mac::stage_command({"--ckpt", d.path.string(), "--stage", "0"}, reading("1"),
-                              [&] { return std::make_unique<Watched>(freed); }, out, err);
+                              [&](const auto&) { return std::make_unique<Watched>(freed); }, out, err);
   });
   EXPECT(freed.get_future().wait_for(std::chrono::seconds(10)) == std::future_status::ready);
   EXPECT(code.wait_for(std::chrono::milliseconds(0)) == std::future_status::timeout);
   sink.read.set_value();
   EXPECT(code.get() == 0 && is_small(json::parse(sink.text).at("projection")));
+}
+
+// A backend warning and a fatal open error both reach the command's reader after the open has returned.
+void device_messages_during_open() {
+  Unread unread;
+  std::ostream err(&unread);
+  std::ostringstream out;
+  std::promise<void> warned;
+  auto code = std::async(std::launch::async, [&] {
+    return mac::stage_command({"--ckpt", ".", "--stage", "0"}, reading("1"),
+                              [&](const ragon::metal::DeviceMessages& messages) -> std::unique_ptr<mac::StageRunner> {
+                                messages.note("device warning");
+                                warned.set_value();
+                                messages.fail("device open failed", 2);
+                              }, out, err);
+  });
+  const bool returned = warned.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+  unread.read.set_value();
+  EXPECT(returned && code.get() == 2);
+  EXPECT(out.str().empty() && unread.text == "device warning\ndevice open failed\n");
 }
 
 void on_and_off() {
@@ -552,7 +572,7 @@ int main(int argc, char** argv) {
   const std::vector<std::string> args(argv + 1, argv + argc);
   if (!args.empty() && args[0] == "--command")
     return mac::stage_command({args.begin() + 1, args.end()}, reading(std::getenv("RAGON_ADVISOR_MAC_CHAIN")),
-                              [] { return std::make_unique<HostRunner>(); }, std::cout, std::cerr);
+                              [](const auto&) { return std::make_unique<HostRunner>(); }, std::cout, std::cerr);
   if (args.size() == 1 || args.size() > 3) {
     std::fprintf(stderr, "usage: ragon-mac-stage-command-tests [OWN COMMAND | COMMAND DIR STAGE | --command ARGS...]\n");
     return 64;
@@ -575,6 +595,7 @@ int main(int argc, char** argv) {
     } else {
       on_and_off();
       unread_result();
+      device_messages_during_open();
       refusals();
       last_reading();
       wide_matrices();

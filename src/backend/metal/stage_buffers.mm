@@ -10,7 +10,7 @@ static const MTLResourceOptions kStageOpts = MTLResourceStorageModeShared | MTLR
 bool MetalStageBuffers::keep(id<MTLBuffer> b, const void* pages, size_t bytes) {
   if (!b) return false;
   buffers_.push_back(b);
-  lease_.lock(b, pages, bytes);
+  lease_.lock(b, pages, bytes, q_.messages);
   return true;
 }
 

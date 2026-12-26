@@ -134,7 +134,7 @@ nlohmann::json session(MacStageModel& model, uint32_t id, uint32_t positions, St
   return out;
 }
 
-int run(const Options& o, const StageMemoryPolicy& memory, const std::function<std::unique_ptr<StageRunner>()>& open,
+int run(const Options& o, const StageMemoryPolicy& memory, const OpenStageRunner& open,
         StageOutput& output) {
   require_chain(memory);
   const auto readings = std::make_shared<Readings>();
@@ -143,7 +143,7 @@ int run(const Options& o, const StageMemoryPolicy& memory, const std::function<s
                                     readings->add(m.available_mb());
                                     return m;
                                   }};
-  const auto runner = open();
+  const auto runner = open({[&output](const std::string& line) { output.note(line); }});
   const auto start = std::chrono::steady_clock::now();
   MacStage stage(o.dir, o.stage, watched, runner->device(), [&] { return runner->buffers(); });
   const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
@@ -215,12 +215,15 @@ int run(const Options& o, const StageMemoryPolicy& memory, const std::function<s
 }
 
 int run_or_say(const std::vector<std::string>& args, const StageMemoryPolicy& memory,
-               const std::function<std::unique_ptr<StageRunner>()>& open, StageOutput& output) {
+               const OpenStageRunner& open, StageOutput& output) {
   const auto say = [&](const std::string& what, int code) { return output.note("ragon-mac-stage: " + what), code; };
   try {
     return run(parse(args), memory, open, output);
   } catch (const Usage& e) {
     return say(std::string(e.what()) + '\n' + kUsage, kUsageExit);
+  } catch (const metal::DeviceFailure& e) {
+    output.note(e.what());
+    return e.code;
   } catch (const StageRefused& e) {
     return say(std::string("refused: ") + e.what(), kLowMemoryExit);
   } catch (const std::exception& e) {
@@ -251,7 +254,7 @@ std::vector<float> probe_input(uint32_t n) {
 }
 
 int stage_command(const std::vector<std::string>& args, const StageMemoryPolicy& memory,
-                  const std::function<std::unique_ptr<StageRunner>()>& open, std::ostream& out, std::ostream& err) {
+                  const OpenStageRunner& open, std::ostream& out, std::ostream& err) {
   StageOutput output("ragon-mac-stage", out, err);
   return output.end(run_or_say(args, memory, open, output));  // it waits for a reader with the stage gone
 }

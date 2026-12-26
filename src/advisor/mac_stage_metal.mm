@@ -111,7 +111,8 @@ class MetalLayers : public StageLayers {
 
 class MetalRunner : public StageRunner {
  public:
-  MetalRunner() {
+  explicit MetalRunner(const metal::DeviceMessages& messages) {
+    q_.messages = messages;
     @autoreleasepool {
       q_.open();
     }
@@ -144,6 +145,6 @@ class MetalRunner : public StageRunner {
 
 }  // namespace
 
-std::unique_ptr<StageRunner> metal_runner() { return std::make_unique<MetalRunner>(); }
+std::unique_ptr<StageRunner> metal_runner(const metal::DeviceMessages& messages) { return std::make_unique<MetalRunner>(messages); }
 
 }  // namespace ragon::advisor::mac

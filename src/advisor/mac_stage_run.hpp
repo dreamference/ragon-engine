@@ -15,6 +15,7 @@
 
 #include "advisor/mac_stage_load.hpp"
 #include "advisor/mac_stage_model.hpp"
+#include "backend/metal/device_messages.hpp"
 
 namespace ragon::advisor::mac {
 
@@ -38,6 +39,8 @@ class StageRunner {
   virtual uint64_t peak_resident();
 };
 
+using OpenStageRunner = std::function<std::unique_ptr<StageRunner>(const metal::DeviceMessages&)>;
+
 // The most values, in and out together, of the matrix the command projects. The checkpoint gives the dimensions, and the
 // vectors are made on the host and again for the GPU: 512 KiB at most, inside the scratch that was admitted. The
 // model's matrix has 3,200.
@@ -59,10 +62,10 @@ std::vector<float> probe_input(uint32_t n);
 // `memory` is read at admission, by the watchdog every 100 ms and once at the end, and the lowest reading is reported; macOS
 // gives it in steps of 1 % of the memory.
 int stage_command(const std::vector<std::string>& args, const StageMemoryPolicy& memory,
-                  const std::function<std::unique_ptr<StageRunner>()>& open, std::ostream& out, std::ostream& err);
+                  const OpenStageRunner& open, std::ostream& out, std::ostream& err);
 
 #ifdef __APPLE__
-std::unique_ptr<StageRunner> metal_runner();  // mac_stage_metal.mm
+std::unique_ptr<StageRunner> metal_runner(const metal::DeviceMessages& messages = {});  // mac_stage_metal.mm
 #endif
 
 }  // namespace ragon::advisor::mac

@@ -41,7 +41,7 @@ using OpenPrompts = std::function<PromptIds(const std::string& tokenizer_json)>;
 // did not come up in time, or the reader of `out` left or read nothing for 5 minutes (stage_output.hpp); 5 when --out
 // holds another run's answers or is being written, or a prompt's render is not the one its file names; 64 for bad arguments, before anything is opened; kLowMemoryExit (75) when the stage is refused or runs short of memory.
 int chain_command(const std::vector<std::string>& args, const StageMemoryPolicy& memory,
-                  const std::function<std::unique_ptr<StageRunner>()>& open, const OpenPrompts& prompts, std::ostream& out,
+                  const OpenStageRunner& open, const OpenPrompts& prompts, std::ostream& out,
                   std::ostream& err);
 
 }  // namespace ragon::advisor::mac

@@ -103,7 +103,7 @@ Plan plan_for(const Options& o, const nlohmann::ordered_json& model_id, const st
   return p;
 }
 
-int run(const Options& o, const StageMemoryPolicy& memory, const std::function<std::unique_ptr<StageRunner>()>& open,
+int run(const Options& o, const StageMemoryPolicy& memory, const OpenStageRunner& open,
         const OpenPrompts& prompts, StageOutput& output) {
   const int stage = o.at("--stage")[0] - '0';
   check_split(o, stage);
@@ -132,7 +132,7 @@ int run(const Options& o, const StageMemoryPolicy& memory, const std::function<s
   if (stage > 0) up.pinned = link::load_pinned_keys(o.at("--link-peers"));
   if (stage < kStages - 1) down.pinned = link::load_pinned_keys(o.at(stage == 0 ? "--link-peers" : "--next-link-peers"));
 
-  const auto runner = open();
+  const auto runner = open({[&output](const std::string& line) { output.note(line); }});
   const auto start = std::chrono::steady_clock::now();
   MacStage loaded(dir, stage, memory, runner->device(), [&] { return runner->buffers(); });
   const ModelConfig config = read_model_config(dir);
@@ -197,7 +197,7 @@ int run(const Options& o, const StageMemoryPolicy& memory, const std::function<s
 }
 
 int run_or_say(const std::vector<std::string>& args, const StageMemoryPolicy& memory,
-               const std::function<std::unique_ptr<StageRunner>()>& open, const OpenPrompts& prompts, StageOutput& output) {
+               const OpenStageRunner& open, const OpenPrompts& prompts, StageOutput& output) {
   const auto say = [&](const std::string& what, int code) { return output.note("ragon-mac-stage: " + what), code; };
   try {
     return run(parse(args), memory, open, prompts, output);
@@ -205,6 +205,9 @@ int run_or_say(const std::vector<std::string>& args, const StageMemoryPolicy& me
     return say(e.what(), kUsageExit);
   } catch (const RunMismatch& e) {
     return say(std::string("refused: ") + e.what(), kOtherRunExit);
+  } catch (const metal::DeviceFailure& e) {
+    output.note(e.what());
+    return e.code;
   } catch (const StageRefused& e) {
     return say(std::string("refused: ") + e.what(), kLowMemoryExit);
   } catch (const std::exception& e) {
@@ -219,7 +222,7 @@ bool joins_chain(const std::vector<std::string>& args) {
 }
 
 int chain_command(const std::vector<std::string>& args, const StageMemoryPolicy& memory,
-                  const std::function<std::unique_ptr<StageRunner>()>& open, const OpenPrompts& prompts, std::ostream& out,
+                  const OpenStageRunner& open, const OpenPrompts& prompts, std::ostream& out,
                   std::ostream& err) {
   StageOutput output("ragon-mac-stage", out, err);
   // By the time end() waits for a reader, the stage and its links are gone.

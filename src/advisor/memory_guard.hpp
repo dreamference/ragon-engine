@@ -12,7 +12,6 @@
 #include <cstdint>
 #include <condition_variable>
 #include <cstddef>
-#include <cstdio>
 #include <cstdlib>
 #include <functional>
 #include <mutex>
@@ -227,15 +226,14 @@ struct StageMemoryPolicy {
   bool mac_chain;
   std::function<StageMemory()> sample;
 
-  std::string refuse_stage_load(size_t planned, const std::function<void()>& pause = one_second) const {
+  std::string refuse_stage_load(size_t planned, const std::function<void(long)>& waiting = {},
+                                const std::function<void()>& pause = one_second) const {
     if (mac_chain && planned > kMacWiredCeiling) return "stage exceeds the 48 GiB wired ceiling";
     StageMemory memory = sample();
     if (!mac_chain) {
       int waited = 0;
       for (; waited < kBoostWaitS && memory.boost_may_refuse(planned); ++waited) {
-        if (waited == 0)
-          std::fprintf(stderr, "memory guard: the kernel holds %ld MiB back for now (a raised low watermark); the start "
-                               "waits up to %d s for it\n", memory.boost_mb, kBoostWaitS);
+        if (waited == 0 && waiting) waiting(memory.boost_mb);
         pause();
         memory = sample();
       }

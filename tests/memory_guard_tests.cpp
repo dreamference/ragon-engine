@@ -223,7 +223,7 @@ void test_boost() {
   box.cold_mb = counted.cold_mb, box.boost_mb = counted.boost_mb;
   const auto waits = [&](size_t planned) {
     int pauses = 0;
-    StageMemoryPolicy{false, [&] { return box; }}.refuse_stage_load(planned, [&] { ++pauses; });
+    StageMemoryPolicy{false, [&] { return box; }}.refuse_stage_load(planned, {}, [&] { ++pauses; });
     return pauses;
   };
   const size_t most = plan + (size_t(8964 + 1) << 20);  // short by twice the boost and the MiB of rounding
@@ -246,7 +246,7 @@ void test_boost_wait() {
   int pauses = 0;
   const auto start = [&](const std::function<StageMemory(int second)>& at) {
     pauses = 0;
-    return StageMemoryPolicy{false, [&] { return at(pauses); }}.refuse_stage_load(plan, [&] { ++pauses; });
+    return StageMemoryPolicy{false, [&] { return at(pauses); }}.refuse_stage_load(plan, {}, [&] { ++pauses; });
   };
   const long enough = 20000 + 10240 + 3515;
   expect(start([&](int s) { return box(enough, s < 3 ? 8964 : 0); }).empty() && pauses == 3,
@@ -304,7 +304,7 @@ void test_boost_counts_twice() {
       pauses = 0;
       const auto policy = linux_stage_memory(mem, zones);
       const std::string first = policy.sample().refusal(size_t(plan) << 20);
-      const std::string last = policy.refuse_stage_load(size_t(plan) << 20, [&] { ++pauses, show(0); });
+      const std::string last = policy.refuse_stage_load(size_t(plan) << 20, {}, [&] { ++pauses, show(0); });
       return std::pair(first, last);
     };
     const auto [first, last] = start(0);
