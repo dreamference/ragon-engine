@@ -13,6 +13,7 @@
 
 #include "advisor/pair.hpp"
 #include "backend/device_blocks.hpp"
+#include "backend/runtime.hpp"
 #include "core/glm53_config.hpp"
 
 namespace ragon {
@@ -63,6 +64,8 @@ class Glm53StageModel : public StageModel {
   uint32_t vocab() const override { return uint32_t(vocab_); }
   void open(uint32_t session) override;
   void close(uint32_t session) override;
+  void settle() override;
+  void end(uint32_t session) override;
   bool knows(uint32_t session) const override { return sessions_.count(session) != 0; }
   uint64_t position(uint32_t session) const override;
   void run_tokens(uint32_t session, const uint32_t* tokens, uint32_t n) override;
@@ -101,6 +104,10 @@ class Glm53StageModel : public StageModel {
   Glm53Session& session(uint32_t id);
 
  private:
+  void put_back(uint32_t id);  // the conversation ends and its memory is idle; an unknown one is ignored
+  // The same for one that nobody waits for: waits for its work as well and takes what that failed with, or the next
+  // request would meet it.
+  gpu::Error release(uint32_t id);
   void check_room(const Glm53Session& s, uint32_t n) const;
   std::unique_ptr<Glm53Weights> w_;
   std::unique_ptr<Glm53Model> m_;

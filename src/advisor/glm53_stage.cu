@@ -136,11 +136,30 @@ void Glm53StageModel::open(uint32_t id) {
   }
 }
 
-void Glm53StageModel::close(uint32_t id) {
-  auto it = sessions_.find(id);
+void Glm53StageModel::put_back(uint32_t id) {
+  const auto it = sessions_.find(id);
   if (it == sessions_.end()) return;
   idle_.push_back(std::move(it->second));
   sessions_.erase(it);
+}
+
+gpu::Error Glm53StageModel::release(uint32_t id) {
+  if (!knows(id)) return gpu::kSuccess;
+  put_back(id);
+  const gpu::Error e = gpu::stream_sync(nullptr), kept = gpu::last_error();
+  return e == gpu::kSuccess ? kept : e;
+}
+
+void Glm53StageModel::close(uint32_t id) { (void)release(id); }
+
+void Glm53StageModel::settle() {
+  check(gpu::stream_sync(nullptr), "a request's work");
+  check(gpu::last_error(), "a request's work");
+}
+
+void Glm53StageModel::end(uint32_t id) {
+  settle();
+  put_back(id);
 }
 
 Glm53Session& Glm53StageModel::session(uint32_t id) {
@@ -218,7 +237,7 @@ void Glm53StageModel::draft(uint32_t id, uint32_t rows, const uint32_t* next, ui
   m_->final_hidden(static_cast<const gpu::bf16*>(streams_), int(rows), hid, nullptr);
   m_->draft(hid, next, int(rows), start, s, logits_, nullptr);
   m_->keep_hidden(hid, int(rows), s, nullptr);
-  if (k == 0) return;
+  if (k == 0) return check(gpu::last_error(), "draft");
   m_->draft_mark(s, nullptr);  // the steps below are drafts: the next draft() starts again here
   out[0] = m_->draft_token(logits_);
   for (uint32_t i = 1; i < k; ++i) {
