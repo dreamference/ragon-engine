@@ -214,6 +214,16 @@ stage holds the checkpoint's BF16 matrices, so stages of different builds, split
 sets the last, `bf16` (the default: as the checkpoint stores them) or `w8` (8 bits a weight, the Windows pair's
 packing; `docs/glm53-advisor-seq.md` section 6 says when it pays off), the same on both stages: the two give
 different answers, so the run identity below names it too.
+
+Stage 0 answers one question at a time, or as many at once as its `Driver` is given places (`conversations`). They take turns run by run and never share a run, so each answer has the tokens, picks and
+digests it has alone. While stage 1 runs one conversation's rows, stage 0 runs another's: two that both write finish
+in little more time than one, at the pace each has alone. A conversation keeps at most two prompt chunks unanswered
+then, so a step of another one waits for at most two chunks of each prompt that is being read. A question beyond
+the places waits for a place. One that fails or is
+cancelled ends alone: it first takes the answers of the chunks it sent, since a `CANCEL` behind queued rows could reach
+stage 1 after the next conversation's `OPEN`. A lost connection fails all of them, and the next one comes up when each
+has closed its session.
+
 Stage 1 holds at most four conversations per connection (each holds
 its cache); one more `OPEN` is answered by `ERROR` `oom`. With `--draft` and `--reuse-mb` together, the second box holds
 two conversations at a time instead of four; a third is refused with `oom` until one ends. With one of the two options,
