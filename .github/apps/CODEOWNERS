@@ -141,6 +141,7 @@
 /src/core/glm53/linear_blocked.hpp @dreamference/engine
 /src/advisor/admission.cpp @dreamference/engine
 /src/advisor/admission.hpp @dreamference/engine
+/src/advisor/mailboxes.hpp @dreamference/engine
 /src/core/glm53/draft.cu @dreamference/engine
 /src/core/glm53/draft.cuh @dreamference/engine
 /tests/advisor_admission_tests.cpp @dreamference/engine
