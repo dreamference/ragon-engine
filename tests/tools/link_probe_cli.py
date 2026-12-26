@@ -92,9 +92,10 @@ class LinkProbe(unittest.TestCase):
             with self.subTest(stranger=side):
                 self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
                 self.assertTrue(done.stdout.startswith("link: no connection: "), done.stdout)
-        # The side that finds the stranger names it; the stranger's own side was hung up on instead of greeted.
+        # The side that finds the stranger names it; the stranger's own side was hung up on instead of greeted. Its handshake
+        # ends before the other side has refused its key, so the hang-up comes before or after it has sent its HELLO.
         self.assertIn("the peer's key is not pinned", serve.result().stdout)
-        self.assertRegex(check.result().stdout, "no HELLO answer: .")
+        self.assertRegex(check.result().stdout, "(HELLO not sent|no HELLO answer): .")
 
     def test_no_row_of_such_a_size(self):
         for size in ("0", "20481", "4194308", "x", "-4"):
