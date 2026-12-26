@@ -92,13 +92,14 @@ void print_usage(std::FILE* to) {
                "         (--tokens IDS[;IDS...] --max-new N | --prompts FILE --tokenizer FILE [--efforts low,high]\n"
                "          [--only ID,...] [--max-new N]) [--out FILE] [--max-chunk N] [--max-context N] [--up-wait S]\n"
                "         [--max-seconds S] [--force FILE] [--reuse-mb N] [--weights bf16|w8] [--conversations N]\n"
-               "         (stage 1 too: [--reuse-mb N] [--weights bf16|w8], the same on both)\n"
+               "         (stage 1 too: [--reuse-mb N] [--weights bf16|w8] [--conversations N], the same on both)\n"
                "         [--stage-cuts N[,N...] [--preflight-only]]\n"
                "       both stages: [--draft K] (speculation: K drafted tokens a step from the draft layer; 0 = off;\n"
                "         not with --stage-cuts). With --reuse-mb too, stage 1 holds two conversations at a time instead of four\n"
                "       ragon-glm53-pair --check-render --prompts FILE --tokenizer FILE [--efforts low,high]\n"
                "--conversations: questions answered at the same time, 1 (default) to %zu, by turns: every answer is\n"
-               "  the one it is alone. Not with --stage-cuts.\n"
+               "  the one it is alone. Not with --stage-cuts. Stage 1 needs it only above the conversations it holds by itself:\n"
+               "  four, or two with --draft and --reuse-mb.\n"
                "--weights: how both stages hold the checkpoint's BF16 matrices, bf16 as stored or w8 at 8 bits a weight;\n"
                "  default %s. w8 pays off for long answers after short prompts and takes 2.6 to 3 GiB less memory a box,\n"
                "  but reads long prompts slower.\n",
@@ -184,6 +185,8 @@ ragon::advisor::PairSettings pair_settings(const std::map<std::string, std::stri
   s.weights = weight_format(a);
   s.chunk = uint32_t(max_chunk);
   s.reuse_bytes = reuse_bytes(a);
+  s.draft = a.count("--draft") ? std::stoi(a.at("--draft")) : 0;
+  s.conversations = a.count("--conversations") ? std::stoi(a.at("--conversations")) : 1;
   return s;
 }
 
@@ -462,7 +465,6 @@ int main(int argc, char** argv) {
     }
     const int conversations = a.count("--conversations") ? std::stoi(a.at("--conversations")) : 1;
     if (a.count("--conversations")) {
-      if (stage != 0) throw std::invalid_argument("--conversations is stage 0's option");
       if (conversations < 1 || conversations > int(StageServer::kMaxSessions))
         throw std::invalid_argument("--conversations takes 1 to " + std::to_string(StageServer::kMaxSessions));
       if (conversations > 1 && a.count("--stage-cuts"))

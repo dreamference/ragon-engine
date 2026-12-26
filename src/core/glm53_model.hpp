@@ -24,9 +24,13 @@ struct Glm53Session {
   std::vector<float*> kda_conv;    // per KDA layer: q, k, v windows, [3][3][8192] F32
   std::vector<kernels::glm53::DsaCache> dsa;  // per DSA layer: latents, pooled indexer keys, the unfinished group
   // Speculation (a model built with draft_rows > 0). A run of at most draft_rows rows keeps what rewind() needs: per
-  // DSA layer, here, the tail before the run then each row's key and gate; the KDA layers' states are the model's
-  // (kda_steps_). run_start < 0: the last run kept nothing (a prompt chunk, or rewound already).
+  // DSA layer the tail before the run then each row's key and gate; per KDA layer the state after each row but the
+  // last, kda_step_floats each. run_start < 0: the last run kept nothing (a prompt chunk, or rewound already).
+  // Rule: the KDA states are the session's own, but on the stage with the head they are the model's one set
+  // (Glm53Model::kda_steps_). That stage drops a batch's rejected rows before another session runs; any other stage
+  // learns which were rejected only after the head's answer, when other sessions may have run.
   std::vector<gpu::bf16*> dsa_keep;
+  std::vector<float*> kda_steps;
   int run_start = -1, run_rows = 0;
   // The draft layer's cache (dsa.back() when the stage has the draft layer): its position, and the tail as it was at
   // draft_mark, where the next draft() starts again.
@@ -96,7 +100,7 @@ class Glm53Model {
   // Last stage: the hidden the head reads, [M][4096] BF16 (stream mean, final norm), into out.
   void final_hidden(const gpu::bf16* streams, int M, gpu::bf16* out, gpu::Stream s);
   // Drops the rows after `pos` of the session's last run (run_start < pos <= session.pos), which kept what this needs.
-  // Only before another session's run of at most draft_rows rows, which writes its own states over them.
+  // On the stage with the head only before another session's run of at most draft_rows rows, which writes over them.
   void rewind(Glm53Session& session, int pos, gpu::Stream s);
   // The draft layer (stage.draft) on n rows at its cache position `pos`: hidden [n][4096] BF16 (the target's final
   // hidden at positions pos.., or the previous draft step's output), next[n] the host ids of the tokens at pos+1..
@@ -134,8 +138,8 @@ class Glm53Model {
   int max_chunk_, max_context_, draft_rows_ = 0;
   bool keeps_hidden_ = false;  // the draft layer and a reuse store: the one condition for the replay's rows
   bool keep_ = false;  // the current forward() keeps what rewind() needs
-  // Per KDA layer the state after each row but the last of the last run that kept any, kda_step_floats each, and the
-  // session it was of. One set for every session: on a DGX Spark pair's second box a set is 205 MiB at 3 drafts.
+  // The stage with the head: every session's kda_steps, and the session whose run wrote them last. One set for all: on
+  // a DGX Spark pair's second box a set is 205 MiB at 3 drafts.
   std::vector<float*> kda_steps_;
   const Glm53Session* kept_ = nullptr;
   gpu::bf16 *cat_ = nullptr, *dx_ = nullptr, *dout_ = nullptr;  // the draft layer's input [M][8192], residual, out

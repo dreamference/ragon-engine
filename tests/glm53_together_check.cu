@@ -145,9 +145,9 @@ int main(int argc, char** argv) {
   const int last = std::stoi(argv[2]), cut = std::stoi(argv[3]);
   const uint32_t n = uint32_t(std::stoul(argv[4]));
   const auto format = argc > 5 ? ragon::glm53_weight_format(argv[5]) : ragon::kGlm53DefaultWeights;
-  constexpr int kChunk = 64, kDrafts = 3;
-  Glm53StageModel front(argv[1], 0, cut, kChunk, 4096, format, 0, {}, kDrafts);
-  Glm53StageModel back(argv[1], cut + 1, last, kChunk, 4096, format, 1, {}, kDrafts);
+  constexpr int kChunk = 64, kDrafts = 3, kMost = 4;
+  Glm53StageModel front(argv[1], 0, cut, kChunk, 4096, format, 0, {}, kDrafts, false, kMost);
+  Glm53StageModel back(argv[1], cut + 1, last, kChunk, 4096, format, 1, {}, kDrafts, false, kMost);
   Watched st0(front), st1(back);
   const auto k0 = key(), k1 = key();
   Link listen(config(1, k1, k0, 0, back.row_bytes()));
