@@ -13,6 +13,7 @@
 #include <utility>
 #include <vector>
 
+#include "backend/metal/device_messages.hpp"
 #include "backend/metal/types.hpp"
 
 namespace ragon::metal {
@@ -44,13 +45,14 @@ class Lease {
   }
   ~Lease();
   // Locks n bytes at p, `b`'s own, for as long as this lives; false when the system refuses. Throws with nothing locked.
-  bool lock(id<MTLBuffer> b, const void* p, size_t n);
+  bool lock(id<MTLBuffer> b, const void* p, size_t n, const DeviceMessages& messages);
 
  private:
   std::vector<id<MTLBuffer>> buffers_;
 };
 
 struct Queue {
+  DeviceMessages messages;
   id<MTLDevice> dev = nil;
   id<MTLCommandQueue> q = nil;
   id<MTLLibrary> lib = nil;
@@ -82,7 +84,7 @@ struct Queue {
   // slot has not touched yet to other processes and a GPU pass takes them back at once (on the M2 Ultra under a
   // ballast: ~13 GB in one pass, while the ballast had pushed available memory to 12 GB), so the start's plan would
   // not be held; locked, the 4 x 262,144 server holds its ~95 GB from the start at the same speed.
-  static bool wire(const void* p, size_t n);  // false: the system refused
+  static bool wire(const void* p, size_t n, const DeviceMessages& messages = {});  // false: the system refused
   // Unlocks a buffer the model drops while loading (Model::to_q4: the FP8 source of a Q4 projection, wrapped in place,
   // whose file pages would otherwise stay locked beside the Q4 copy: about half the projections' bytes again).
   static void unwire(const View& v);

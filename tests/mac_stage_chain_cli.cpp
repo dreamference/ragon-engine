@@ -61,7 +61,7 @@ int main(int argc, char** argv) {
       return answer(args[1], args[2], uint32_t(std::stoul(args[3])), [&] { return std::make_unique<Runner>(dir, counts); });
     }
 #ifdef __APPLE__
-    if (what == "--in-turn-metal" && args.size() == 4) return answer(args[1], args[2], uint32_t(std::stoul(args[3])), mac::metal_runner);
+    if (what == "--in-turn-metal" && args.size() == 4) return answer(args[1], args[2], uint32_t(std::stoul(args[3])), [] { return mac::metal_runner(); });
 #endif
   } catch (const std::exception& e) {
     std::cerr << e.what() << std::endl;
@@ -71,7 +71,7 @@ int main(int argc, char** argv) {
   for (size_t i = 0; i + 1 < args.size(); ++i)
     if (args[i] == "--ckpt") dir = args[i + 1];
   return mac::chain_command(args, memory(std::getenv("RAGON_ADVISOR_MAC_CHAIN")),
-                            [&] { return std::make_unique<Runner>(dir, counts); },
+                            [&](const auto&) { return std::make_unique<Runner>(dir, counts); },
                             [](const std::string& f) { return ragon::chat_prompts(f, ragon::ChatFormat::ChatML); }, std::cout,
                             std::cerr);
 }

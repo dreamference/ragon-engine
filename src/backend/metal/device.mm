@@ -16,21 +16,20 @@
 
 namespace ragon::metal {
 
-[[noreturn]] static void die(const char* what, NSError* err) {
-  std::fprintf(stderr, "metal: %s: %s\n", what, err ? [[err localizedDescription] UTF8String] : "(no detail)");
-  std::exit(2);
+[[noreturn]] static void die(const DeviceMessages& messages, const char* what, NSError* err) {
+  messages.fail(std::string("metal: ") + what + ": " + (err ? [[err localizedDescription] UTF8String] : "(no detail)"), 2);
 }
 
 void Queue::open() {
   dev = MTLCreateSystemDefaultDevice();
-  if (!dev) die("no Metal device", nil);
+  if (!dev) die(messages, "no Metal device", nil);
   q = [dev newCommandQueue];
   MTLCompileOptions* opts = [MTLCompileOptions new];
   opts.mathMode = MTLMathModeSafe;
   opts.languageVersion = MTLLanguageVersion4_0;  // tensor ops (MetalPerformancePrimitives) for prefill
   NSError* err = nil;
   lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:kMetalKernelsSource] options:opts error:&err];
-  if (!lib) die("kernel compile", err);
+  if (!lib) die(messages, "kernel compile", err);
 }
 
 id<MTLComputePipelineState> Queue::pipe(const char* name, uint32_t rows, uint32_t variant) {
@@ -51,9 +50,9 @@ id<MTLComputePipelineState> Queue::pipe(const char* name, uint32_t rows, uint32_
   } else {
     fn = [lib newFunctionWithName:n];
   }
-  if (!fn) die(name, err);
+  if (!fn) die(messages, name, err);
   id<MTLComputePipelineState> p = [dev newComputePipelineStateWithFunction:fn error:&err];
-  if (!p) die(name, err);
+  if (!p) die(messages, name, err);
   pipes[key] = p;
   return p;
 }
@@ -62,13 +61,14 @@ uint32_t Queue::threads(const char* name, uint32_t want, bool shrink) {
   const uint32_t lim = uint32_t([pipe(name) maxTotalThreadsPerThreadgroup]);
   if (want <= lim) return want;
   if (!shrink) {
-    std::fprintf(stderr, "metal: %s needs %u threads per threadgroup, this GPU allows %u: unsupported device\n", name, want, lim);
-    std::exit(1);
+    messages.fail(std::string("metal: ") + name + " needs " + std::to_string(want) + " threads per threadgroup, this GPU allows " +
+                      std::to_string(lim) + ": unsupported device", 1);
   }
   static std::map<std::string, bool> said;
   if (!said[name]) {
     said[name] = true;
-    std::fprintf(stderr, "metal: %s runs %u threads per threadgroup (pipeline limit %u, not %u)\n", name, lim / 32 * 32, lim, want);
+    messages.note(std::string("metal: ") + name + " runs " + std::to_string(lim / 32 * 32) + " threads per threadgroup (pipeline limit " +
+                  std::to_string(lim) + ", not " + std::to_string(want) + ")");
   }
   return lim / 32 * 32;
 }
@@ -83,14 +83,14 @@ View Queue::alloc(size_t bytes) {
   id<MTLBuffer> b = [dev newBufferWithLength:(bytes ? bytes : 16) options:MTLResourceStorageModeShared];
   if (!b) throw MemoryError("metal: no memory for a buffer of " + std::to_string(bytes) + " bytes");
   std::memset([b contents], 0, [b length]);
-  if (lease) lease->lock(b, [b contents], [b length]);
-  else wire([b contents], [b length]);
+  if (lease) lease->lock(b, [b contents], [b length], messages);
+  else wire([b contents], [b length], messages);
   return {b, 0};
 }
 
-bool Lease::lock(id<MTLBuffer> b, const void* p, size_t n) {
+bool Lease::lock(id<MTLBuffer> b, const void* p, size_t n, const DeviceMessages& messages) {
   buffers_.push_back(b);  // first: a lock whose entry cannot be made would never be given back
-  if (Queue::wire(p, n)) return true;
+  if (Queue::wire(p, n, messages)) return true;
   buffers_.pop_back();
   return false;
 }
@@ -101,15 +101,15 @@ Lease::~Lease() {
 
 size_t Queue::wired_bytes = 0, Queue::wire_refused_bytes = 0;
 
-bool Queue::wire(const void* p, size_t n) {
+bool Queue::wire(const void* p, size_t n, const DeviceMessages& messages) {
   if (!n) return false;
   if (mlock(p, n) == 0) {
     wired_bytes += n;
     return true;
   }
   if (!wire_refused_bytes)
-    std::fprintf(stderr, "metal: memory not locked (mlock: %s; vm.user_wire_limit reached?): macOS may hand it to other "
-                         "processes\n", std::strerror(errno));
+    messages.note(std::string("metal: memory not locked (mlock: ") + std::strerror(errno) +
+                  "; vm.user_wire_limit reached?): macOS may hand it to other processes");
   wire_refused_bytes += n;
   return false;
 }
@@ -144,7 +144,7 @@ void Queue::wait_for(id<MTLCommandBuffer> b) {
   size_t n = 0;
   while (n < flushed.size()) {
     id<MTLCommandBuffer> f = flushed[n++];
-    if ([f status] == MTLCommandBufferStatusError) die("command buffer", [f error]);
+    if ([f status] == MTLCommandBufferStatusError) die(messages, "command buffer", [f error]);
     if (f == b) break;
   }
   flushed.erase(flushed.begin(), flushed.begin() + long(n));
@@ -173,7 +173,7 @@ double Queue::sync() {
   [last waitUntilCompleted];  // one queue: the buffers complete in commit order
   for (id<MTLCommandBuffer> b : flushed) {
     [b waitUntilCompleted];
-    if ([b status] == MTLCommandBufferStatusError) die("command buffer", [b error]);
+    if ([b status] == MTLCommandBufferStatusError) die(messages, "command buffer", [b error]);
   }
   const double t = [last GPUEndTime] - [flushed.front() GPUStartTime];
   flushed.clear();
