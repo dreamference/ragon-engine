@@ -42,6 +42,7 @@ inline constexpr cudaMemLocationType kLocationDevice = cudaMemLocationTypeDevice
 // Errors
 inline constexpr Error (&last_error)() = cudaGetLastError;
 inline constexpr const char* (&error_string)(Error) = cudaGetErrorString;
+inline constexpr const char* (&error_name)(Error) = cudaGetErrorName;
 
 // Device and memory
 inline constexpr Error (&device_sync)() = cudaDeviceSynchronize;

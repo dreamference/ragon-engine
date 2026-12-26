@@ -36,7 +36,7 @@ class Substituted : public StageModel {
   uint32_t vocab() const override { return s_.vocab(); }
   uint32_t max_draft() const override { return s_.max_draft(); }
   void open(uint32_t id) override { s_.open(id); }
-  void close(uint32_t id) override { s_.close(id); }
+  const char* close(uint32_t id) override { return s_.close(id); }
   bool knows(uint32_t id) const override { return s_.knows(id); }
   uint64_t position(uint32_t id) const override { return s_.position(id); }
   void run_tokens(uint32_t id, const uint32_t* t, uint32_t n) override {
