@@ -9,11 +9,21 @@ namespace ragon::advisor {
 // The driver rounds up about 65 separate buffers: 1.3 MB in all if it rounds to 64 KiB, 69 MB if it rounds to 2 MiB.
 inline constexpr long kDriverMarginMb = 64;
 inline constexpr long kPinnedWindowsMb = 256;  // four upload windows of 64 MiB
+// What the GPU runtime may take of shared memory for itself with its first allocations. 7,643,136 bytes is all that a
+// Radeon 8060S showed above one pinned 64 MiB window, a 1 GiB device fill included.
+inline constexpr size_t kRuntimeSharedBytes = size_t(8) << 20;
 
 struct PackedPressure {
   long peak_dedicated_mb = 0, min_host_mb = LONG_MAX, min_commit_mb = LONG_MAX, min_process_mb = LONG_MAX;
   size_t baseline_shared = 0;
-  // Only a freshly pinned host window may increase the baseline. Device allocations use sample().
+  // The runtime's own memory comes once, before the first window, so that no window's limit has to hold it.
+  void after_start(StageMemory m, size_t shared) {
+    if (shared > baseline_shared && shared - baseline_shared > kRuntimeSharedBytes)
+      throw std::runtime_error("the GPU runtime took more shared memory than its bound");
+    baseline_shared = shared;
+    sample(m, shared);
+  }
+  // After the start only a freshly pinned host window may increase the baseline. Device allocations use sample().
   void after_pin(StageMemory m, size_t shared, size_t window) {
     if (shared > baseline_shared && shared - baseline_shared > window)
       throw std::runtime_error("shared usage rose beyond the pinned upload window");

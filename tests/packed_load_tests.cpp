@@ -49,6 +49,42 @@ void must_refuse(const char* reason, F check) {
   throw std::runtime_error(std::string("expected refusal: ") + reason);
 }
 
+// The runtime's own shared memory is no part of a window. Two boxes read 73,388,032 and 73,383,936 bytes after a first
+// 64 MiB window, and the first of them 1,363,968 more after a 1 GiB device fill.
+void check_runtime_start(StageMemory memory, size_t planned) {
+  constexpr size_t fill = 1363968;
+  for (const size_t first : {size_t(73388032), size_t(73383936)}) {
+    PackedPressure unstarted;
+    unstarted.admit(memory, planned, 0);
+    must_refuse("shared usage rose beyond the pinned upload window",
+                [&] { unstarted.after_pin(memory, first, packed_window); });
+    // Not a measured sequence: all of the excess at the start and windows of exactly their own size.
+    const size_t start = first - packed_window + fill;
+    const auto pinned = [&](size_t windows) {
+      PackedPressure p;
+      p.admit(memory, planned, 0);
+      p.after_start(memory, start);
+      for (size_t i = 1; i <= windows; ++i) p.after_pin(memory, start + i * packed_window, packed_window);
+      return p;
+    };
+    pinned(4).sample(memory, start + 4 * packed_window);
+    for (size_t windows = 0; windows < 4; ++windows)
+      must_refuse("shared usage rose beyond the pinned upload window", [&] {
+        pinned(windows).after_pin(memory, start + (windows + 1) * packed_window + 1, packed_window);
+      });
+    must_refuse("packed load spilled into shared memory",
+                [&] { pinned(4).sample(memory, start + 4 * packed_window + 1); });
+  }
+  // The bound counts from what the process held before, and holds to the byte.
+  for (const size_t before : {size_t(0), size_t(4096)}) {
+    PackedPressure p;
+    p.admit(memory, planned, before);
+    must_refuse("the GPU runtime took more shared memory than its bound",
+                [&] { p.after_start(memory, before + (size_t(8) << 20) + 1); });
+    p.after_start(memory, before + (size_t(8) << 20));
+  }
+}
+
 void check_shared_pressure(StageMemory memory, size_t planned) {
   constexpr long long mib = 1LL << 20;
   // Windows forced-spill trace of one process: its shared memory was 0, 5639, 21461, then 30389 MiB. The kernel's
@@ -75,7 +111,7 @@ void check_shared_pressure(StageMemory memory, size_t planned) {
             visit(true, mib, true);
             return true;
           }) == 5640 * mib, "shared segments were not summed");
-  // No hardware pin delta has been measured. Exercise both limits of the four-window plan.
+  // Exercise both limits of the four-window plan.
   for (size_t pin_growth : {size_t(0), packed_window}) {
     PackedPressure pressure;
     pressure.admit(memory, planned, reading(0));
@@ -93,6 +129,7 @@ void check_shared_pressure(StageMemory memory, size_t planned) {
   pressure.admit(memory, planned, reading(0));
   must_refuse("shared usage rose beyond the pinned upload window",
               [&] { pressure.after_pin(memory, packed_window + 1, packed_window); });
+  check_runtime_start(memory, planned);
 }
 
 // The adapter's own memory has one reading per segment; the packed load is judged by the sum of the dedicated ones.

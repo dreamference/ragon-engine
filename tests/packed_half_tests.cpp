@@ -449,6 +449,7 @@ Json reading(uint64_t before, const std::vector<uint64_t>& after = kPins) {
                   {"shared", 0},    {"dedicated_mb", 1}, {"total_mb", 1},   {"commit_mb", 1}, {"process_mb", 1}};
   return {{"peer", peer}, {"planned", 1}, {"initial_adapter_mib", 1}, {"peak_adapter_mib", 2}, {"min_host_mib", 1},
           {"min_commit_mib", 1}, {"min_process_commit_mib", 1}, {"shared_bytes_before_pin", before},
+          {"shared_bytes_after_start", before},
           {"shared_bytes_after_pin", after}};
 }
 // A reading without one of its parts, each in turn.

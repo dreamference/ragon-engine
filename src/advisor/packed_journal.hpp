@@ -165,8 +165,10 @@ class Journal {
         !numbers(reading, {"planned", "initial_adapter_mib", "peak_adapter_mib", "min_host_mib", "min_commit_mib",
                            "min_process_commit_mib"}))
       return false;
-    const auto before = reading.find("shared_bytes_before_pin"), after = reading.find("shared_bytes_after_pin");
-    return before != reading.end() && before->is_number_unsigned() && after != reading.end() && after->is_array() &&
+    const auto before = reading.find("shared_bytes_before_pin"), start = reading.find("shared_bytes_after_start"),
+               after = reading.find("shared_bytes_after_pin");
+    return before != reading.end() && before->is_number_unsigned() && start != reading.end() &&
+           start->is_number_unsigned() && after != reading.end() && after->is_array() &&
            after->size() == packed_lanes &&
            std::all_of(after->begin(), after->end(), [](const Json& v) { return v.is_number_unsigned(); });
   }

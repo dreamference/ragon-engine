@@ -191,7 +191,7 @@ int main(int argc, char** argv) try {
   StageLease lease;
   verify_peer();
   PackedPressure pressure;
-  size_t before_pin = 0;
+  size_t before_pin = 0, after_start = 0;
   std::vector<size_t> after_pins;
   long initial = 0;
   auto admit = [&](size_t host) {
@@ -226,6 +226,10 @@ int main(int argc, char** argv) try {
   };
   // Allocates and loads the half, then hands it to `use`. Every allocation of the command is made in here.
   auto loaded = [&](auto use) {
+    packed_start();
+    after_start = shared_usage();
+    std::cerr << "shared_bytes_after_start=" << after_start << "\n";
+    pressure.after_start(sample(), after_start);
     PackedDevice dst(half.weights, packed_window, sample_now, after_pin);
     PackedBuffer runtime;
     runtime.allocate(half.runtime());
@@ -257,6 +261,7 @@ int main(int argc, char** argv) try {
              {"min_commit_mib", pressure.min_commit_mb},
              {"min_process_commit_mib", pressure.min_process_mb},
              {"shared_bytes_before_pin", before_pin},
+             {"shared_bytes_after_start", after_start},
              {"shared_bytes_after_pin", after_pins}});
     check(pressure.peak_dedicated_mb - initial <= planned_mb + 256, "the peak is more than 256 MiB above the plan");
   };
