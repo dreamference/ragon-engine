@@ -691,7 +691,32 @@ int child_status(long avail_mb) {
   return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
+// The same with a stderr that is full and that nobody reads.
+int unread_child_status() {
+  const std::string path = temp_path("unread");
+  write_meminfo(path, 6144);
+  int ends[2];
+  if (pipe(ends) != 0) return -1;
+  const pid_t pid = fork();
+  if (pid == 0) {
+    fcntl(ends[1], F_SETFL, O_NONBLOCK);
+    while (write(ends[1], "x", 1) == 1) {
+    }
+    fcntl(ends[1], F_SETFL, 0);
+    dup2(ends[1], STDERR_FILENO);
+    MemoryWatchdog w(path);
+    std::this_thread::sleep_for(5s);
+    std::_Exit(0);  // held by its own message
+  }
+  int status = 0;
+  waitpid(pid, &status, 0);
+  close(ends[0]), close(ends[1]);
+  std::filesystem::remove(path);
+  return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
 void test_watchdog_exits() {
+  expect(unread_child_status() == kLowMemoryExit, "6 GiB available and nobody reads stderr: the process exits all the same");
   expect(child_status(6144) == kLowMemoryExit, "6 GiB available: the process exits with code 75");
   expect(child_status(20480) == 0, "20 GiB available: the process runs to its own end");
 }
