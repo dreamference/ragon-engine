@@ -1,9 +1,9 @@
 // One device call without memory ends one request. A whole answer with three drafts a round, on one stage with the
 // embedding, a layer, the head and the draft layer (tests/glm53/synth_ckpt.py --mtp --small), is made once for each of
 // its device calls, from the conversation's reset to the wait for its last work: that call finds no memory, the
-// answer ends with oom, and the same request at once again gives the answer of the run without a failure, tokens, gaps
-// and digests. In both weight forms, with room in the context and with an answer that fills it: no draft is read there, so
-// nothing but the request's end waits for its last kernels.
+// answer ends with oom, the conversation's close finds no error of it, and the same request at once again gives the
+// answer of the run without a failure, tokens, gaps and digests. In both weight forms, with room in the context and
+// with an answer that fills it: no draft is read there, so nothing but the request's end waits for its last kernels.
 // A close that fails on the receiving stage of a pair comes after the answer has left: the answer stays right, the
 // stage writes one line, and the next two requests are exact. Each device call of a close fails once, while the log is
 // a full pipe: the two requests come before its reader goes on, the line after.
@@ -79,6 +79,27 @@ class TokenRows final : public StageModel {
   std::vector<uint32_t> last_;
 };
 
+// Whether a failed call's error still waits for the next check of launches. Only looks.
+bool error_left() {
+#ifdef RAGON_FAIL_DEVICE_CALLS
+  return g_pending || cudaPeekAtLastError() != cudaSuccess;
+#else
+  return false;
+#endif
+}
+
+// The one stage: the shipped one, which counts the closes that find an error left behind. A close may take that error
+// itself, so the next request's right answer does not show it.
+class Stage final : public Glm53StageModel {
+ public:
+  using Glm53StageModel::Glm53StageModel;
+  const char* close(uint32_t id) override {
+    if (error_left()) ++left;
+    return Glm53StageModel::close(id);
+  }
+  int left = 0;
+};
+
 // The receiving stage: the shipped one, whose close fails at the device call `fail_at` names.
 class Receiver final : public Glm53StageModel {
  public:
@@ -105,9 +126,7 @@ class Receiver final : public Glm53StageModel {
     }
     if (!open) return error;
     const std::lock_guard<std::mutex> lock(mu);
-#ifdef RAGON_FAIL_DEVICE_CALLS
-    if (g_pending || cudaPeekAtLastError() != cudaSuccess) ++pending;  // both only look
-#endif
+    if (error_left()) ++pending;
     last = id, ++closed;
     cv.notify_all();
     return error;
@@ -138,7 +157,7 @@ int main(int argc, char** argv) {
   for (const auto form : {ragon::Glm53WeightFormat::kBf16, ragon::Glm53WeightFormat::kW8})
   for (const bool full : {false, true}) {
     const std::string name = std::string(ragon::glm53_weight_format_name(form)) + (full ? ", context filled" : "");
-    Glm53StageModel st(argv[1], 0, 0, 4, full ? 8 : 4096, form, -1, {}, 3);
+    Stage st(argv[1], 0, 0, 4, full ? 8 : 4096, form, -1, std::vector<std::string>{}, 3);
     Driver driver(st, nullptr);
     GenerateConfig g;
     g.max_new = full ? 1 : 6, g.draft = 3;
@@ -182,6 +201,7 @@ int main(int argc, char** argv) {
       const std::string call = name + ", device call " + std::to_string(n);
       if (a.end != Answer::End::kFailed || a.code != ragon::link::Code::kOom)
         fail(call + ": " + ragon::link::code_name(a.code) + " (" + a.why + "), want oom");
+      if (std::exchange(st.left, 0) || error_left()) fail(call + ": the failed call left its error behind");
       const Answer next = driver.generate(prompt, g);
       if (!same(next, want)) fail(call + ": the next request: " + (next.why.empty() ? "another answer" : next.why));
     }
