@@ -16,7 +16,9 @@ to a token's lead: where it changes the token, none of them can judge the kernel
 three ranges, whose logits it must give again.
 
 OUT, for every text N, token T and way W: `ids.N.W` and `values.N.W` the eight largest logits, `same.N.W` W's logits at
-f64's eight, `streams.N.W.15`, `.31` and `.47`. A stopped run goes on behind its last whole layer (OUT.part)."""
+f64's eight, `streams.N.W.15`, `.31` and `.47`. A stopped run goes on behind its last whole layer (OUT.part, gone once OUT is whole), but
+only for the same texts, table rows, way and weights: anything else is refused."""
+import hashlib
 import json
 import os
 import sys
@@ -31,6 +33,37 @@ PRECISIONS = {
     "on": {"f64": layers.DOUBLE, "f32": layers.SINGLE},
     "off": {"f64": (layers.DOUBLE[0], *layers.PLAIN, *layers.DOUBLE[3:]), "f32": (layers.SINGLE[0], *layers.PLAIN, *layers.SINGLE[3:])},
 }
+
+
+def digest(x):
+    return hashlib.sha256(x.contiguous().reshape(-1).view(torch.uint8).numpy()).hexdigest()
+
+
+class Weights:
+    """CHECKPOINT's tensors; `read` has the sha256 of each one a number came from. By the bytes, not by the index: a folder
+    whose layers are holes has the index of the whole one."""
+
+    def __init__(self, directory):
+        self.get, self.read = fixtures.Checkpoint(directory), {}
+
+    def __call__(self, name, ask=False):
+        x = self.get(name, ask)
+        if not ask and self.read.setdefault(name, sum := digest(x)) != sum:
+            raise ValueError(f"{name} is not the tensor this run began with")
+        return x
+
+
+def resume(part, run, get):
+    """What a stopped run of the same `run` with the same weights left in `part`: the next layer, its streams, the results."""
+    saved = torch.load(part)
+    other = [k for k in run if saved["run"].get(k) != run[k]] if isinstance(saved, dict) and "run" in saved else ["format"]
+    if other:
+        raise ValueError(f"{part} is from a run with another {', '.join(other)}: remove it, or name another OUT")
+    get.read |= saved["read"]
+    for name in saved["read"]:
+        get(name)
+    print(f"goes on behind layer {saved['next'] - 1}", flush=True)
+    return saved["next"], saved["streams"], saved["results"]
 
 
 class Table(torch.nn.Module):
@@ -95,7 +128,7 @@ def head(how, config, get, streams, at=None):
 
 
 def start(directory, files):
-    get, tokens, tables = fixtures.Checkpoint(directory), [], []
+    get, tokens, tables = Weights(directory), [], []
     for file in files or [None]:
         ids = torch.tensor(json.load(open(file))) if file else fixtures.tokens()
         raw = load_file(os.path.splitext(file)[0] + ".safetensors" if file else directory + "/table_rows.safetensors")
@@ -109,8 +142,9 @@ def main(rounding, directory, out, *files):
     get, tokens, table, first = start(directory, files)
     texts, part = len(tokens), out + ".part"
     streams, f, begin = {p: first.to(getattr(torch, "float" + p[1:])) for p in precisions}, {"tokens": tokens}, 0
+    run = {"rounding": rounding, "config": str(config), "tokens": digest(tokens), "table": digest(table)}
     if os.path.exists(part):
-        begin, streams, f = torch.load(part)
+        begin, streams, f = resume(part, run, get)
     name = lambda b, p: f"{b % texts}.{p}" + (".bf16" if b >= texts else "")
     for i in range(begin, config.num_hidden_layers):
         streams = {p: layer(i, how, config, get, table, streams[p]) for p, how in precisions.items()}
@@ -120,13 +154,15 @@ def main(rounding, directory, out, *files):
             f |= {f"streams.{name(b, p)}.{i}": x.float().clone() for p, s in streams.items() for b, x in enumerate(s)}
         if i in CUTS:
             streams = hand_over(streams, texts, rounding, CUTS.index(i))
-        torch.save((i + 1, streams, f), part + ".new")
+        torch.save({"run": run, "read": get.read, "next": i + 1, "streams": streams, "results": f}, part + ".new")
         os.replace(part + ".new", part)
     for p, how in precisions.items():
         for b, x in enumerate(streams[p]):
             w = name(b, p)
             f[f"ids.{w}"], f[f"values.{w}"], f[f"same.{w}"] = head(how, config, get, x, f.get(f"ids.{b % texts}.f64"))
-    layers.packed.save({k: v.contiguous().clone() for k, v in f.items()}, out)
+    layers.packed.save({k: v.contiguous().clone() for k, v in f.items()}, out + ".new")
+    os.replace(out + ".new", out)
+    os.remove(part)
 
 
 if __name__ == "__main__":
