@@ -6,6 +6,7 @@
 // StreamLimits::stall. At the end the model and the link go first and only then is a slow reader waited for.
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -65,6 +66,7 @@ class AnswerStream {
   size_t left_out();
   // Returns when all is written, or false: the reader was gone or given up before the end.
   bool finish();
+  const std::atomic<bool>& reader_gone() const { return gone_; }
 
  private:
   bool put(const std::string& text, bool wait);
@@ -82,7 +84,8 @@ class AnswerStream {
   size_t head_ = 0, waiting_ = 0;       // the bytes not yet written: where they start in the ring, and how many
   uint64_t written_ = 0;                // writes that returned
   size_t left_out_ = 0;
-  bool ended_ = false, gone_ = false, lost_ = false, given_up_ = false;
+  std::atomic<bool> gone_{false};
+  bool ended_ = false, lost_ = false, given_up_ = false;
   std::thread writer_, watcher_;
 };
 
@@ -96,6 +99,7 @@ class StageOutput {
   // Whether the caller asked for each token's id as it is chosen (RAGON_ADVISOR_STREAM_IDS=1). A file is for whole answers.
   static bool ids_asked(bool to_file);
   void token(uint32_t id) { out_.token(id); }
+  const std::atomic<bool>& reader_gone() const { return out_.reader_gone(); }
   // An answer's line on stdout. False: nobody reads any more, and the run must end.
   bool answer(const std::string& line) { return out_.line(line); }
   // A line on stderr. It never waits: with 8 MiB of messages unread it is left out, and end() says how many were. A failed
