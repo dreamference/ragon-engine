@@ -77,7 +77,10 @@ struct Whole final : StageModel {
   uint64_t max_context() const override { return front.max_context(); }
   uint32_t vocab() const override { return front.vocab(); }
   void open(uint32_t s) override { front.open(s), back.open(s); }
-  void close(uint32_t s) override { front.close(s), back.close(s); }
+  const char* close(uint32_t s) override {
+    const char *a = front.close(s), *b = back.close(s);
+    return a ? a : b;
+  }
   bool knows(uint32_t s) const override { return front.knows(s) && back.knows(s); }
   uint64_t position(uint32_t s) const override { return back.position(s); }
   void run_tokens(uint32_t s, const uint32_t* tokens, uint32_t n) override {
@@ -105,7 +108,7 @@ struct Dying final : StageModel {
   uint64_t max_context() const override { return stage.max_context(); }
   uint32_t vocab() const override { return stage.vocab(); }
   void open(uint32_t s) override { stage.open(s); }
-  void close(uint32_t s) override { stage.close(s); }
+  const char* close(uint32_t s) override { return stage.close(s); }
   bool knows(uint32_t s) const override { return stage.knows(s); }
   uint64_t position(uint32_t s) const override { return stage.position(s); }
   void run_tokens(uint32_t s, const uint32_t* t, uint32_t n) override { stage.run_tokens(s, t, n); }

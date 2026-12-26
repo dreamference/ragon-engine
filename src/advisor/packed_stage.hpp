@@ -31,8 +31,10 @@ class PackedStage final : public StageModel {
     for (const auto& s : memory_.states) dev_.clear(s.moving, s.moving_bytes);
     open_ = true, session_ = session, position_ = 0, rows_ = 0;
   }
-  void close(uint32_t session) override {
+  // Nothing to report: every run waits for its layers and throws what they failed with.
+  const char* close(uint32_t session) override {
     if (knows(session)) open_ = false;
+    return nullptr;
   }
   bool knows(uint32_t session) const override { return open_ && session == session_; }
   uint64_t position(uint32_t session) const override {
