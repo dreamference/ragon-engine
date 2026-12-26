@@ -690,7 +690,8 @@ if(TARGET ragon_pair)
   if(NOT WIN32 AND NOT RAGON_BACKEND STREQUAL "hip")  # each device call of a restore or a store fails once (GNU ld only)
     target_compile_definitions(ragon-glm53-reuse-check PRIVATE RAGON_FAIL_DEVICE_CALLS)
     target_link_options(ragon-glm53-reuse-check PRIVATE -Wl,--wrap=cudaMemcpy,--wrap=cudaMemcpyAsync
-                        -Wl,--wrap=cudaMemcpy2DAsync,--wrap=cudaDeviceSynchronize,--wrap=cudaGetLastError)
+                        -Wl,--wrap=cudaMemcpy2DAsync,--wrap=cudaDeviceSynchronize,--wrap=cudaGetLastError
+                        -Wl,--wrap=cudaLaunchKernelExC)
   endif()
   # Greedy only: an option the tool does not read (a sampling one) is refused before anything loads.
   add_test(NAME glm53_pair_options COMMAND ragon-glm53-pair --stage 0 --temperature 0.7)
