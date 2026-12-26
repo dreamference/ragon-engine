@@ -22,11 +22,13 @@ struct StageStart {
   int draft = 0;
   size_t reuse_bytes = 0;  // the context reuse store's budget, 0 without one
   bool split = false;      // --stage-cuts: one full-context conversation on every box
+  int conversations = 1;   // --conversations: the questions the driver answers at once
   bool cpu_lists = true;   // StageMemory::cpu_lists of the box
 
-  // Stage 0 holds the driver's one conversation; the pair's receiving stage as many as it admits.
+  // Stage 0 holds the driver's conversations; the pair's receiving stage as many as it admits.
   int sessions() const {
-    return stage == 0 || split ? 1 : int(StageServer::sessions_for(draft > 0, reuse_bytes > 0));
+    if (split) return 1;
+    return stage == 0 ? conversations : int(StageServer::sessions_for(draft > 0, reuse_bytes > 0));
   }
   // The bytes the stage takes, before anything loads: its own, its store, what the kernel's lists per CPU take meanwhile
   // (lists_grow_mb) and the GPU runtime's part. The lists stand in the sum the runtime's 10 MiB a GiB are taken of, so a MiB
