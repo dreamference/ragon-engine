@@ -15,20 +15,27 @@ uint64_t fnv1a(const void* data, size_t bytes) {
   return h;
 }
 
-Pick pick_of(const float* l, size_t n) {
-  if (n == 0) throw std::invalid_argument("pick of an empty logit row");
-  size_t best = 0;
+uint64_t digest_of(const float* l, size_t n) {
   for (size_t i = 0; i < n; ++i) {
     if (!std::isfinite(l[i])) {
       throw std::domain_error("logit " + std::to_string(i) + " is " + std::to_string(l[i]) + ": no greedy pick");
     }
+  }
+  return fnv1a(l, n * sizeof(float));
+}
+
+Pick pick_of(const float* l, size_t n) {
+  if (n == 0) throw std::invalid_argument("pick of an empty logit row");
+  const uint64_t digest = digest_of(l, n);
+  size_t best = 0;
+  for (size_t i = 0; i < n; ++i) {
     if (l[i] > l[best]) best = i;
   }
   float second = -std::numeric_limits<float>::infinity();
   for (size_t i = 0; i < n; ++i) {
     if (i != best) second = std::max(second, l[i]);
   }
-  return {uint32_t(best), l[best] - second, fnv1a(l, n * sizeof(float))};
+  return {uint32_t(best), l[best] - second, digest};
 }
 
 }  // namespace ragon::advisor
