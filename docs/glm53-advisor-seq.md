@@ -221,6 +221,16 @@ first column), less `parked`. "Full" is a file cache of at least twice the low w
 | w8 | 1 | 3 drafts | 107,519 | 111,034 |
 | w8 | 1 | 3 drafts, 704 MiB of store | 107,267 | 110,782 |
 
+With both options and several questions at once (`--conversations N`): box 0 takes 716 MiB more for each question past the
+first, box 1, which holds two by itself, 477 MiB for each past the second, both before the runtime's part of about 1 %.
+
+| Weights | Box | N = 1 | N = 2 | N = 4 |
+|---|---|---|---|---|
+| bf16 | 0 | 105,309 | 106,032 | 107,479 |
+| bf16 | 1 | 110,131 | 110,131 | 111,094 |
+| w8 | 0 | 102,203 | 102,926 | 104,373 |
+| w8 | 1 | 107,267 | 107,267 | 108,230 |
+
 **A raised low watermark.** When memory is fragmented the kernel adds a "boost" to a zone's low watermark (`boost` in
 `/proc/zoneinfo`, in pages), up to 8,964 MiB on a DGX Spark, and takes it off MemAvailable like the rest of the watermark.
 It counts in full: "Empty" rises by the boost, and "full" then means twice the raised watermark. The kernel takes the boost
