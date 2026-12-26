@@ -68,6 +68,8 @@ inline Error mem_info(size_t* free_b, size_t* total_b) { return hipMemGetInfo(fr
 // holds there (backend/hip/mem_info.cpp), and errors as on Windows.
 Error own_memory(size_t* free_b, size_t* total_b);
 #endif
+// What the runtime takes of the host's memory beside `device` bytes of allocations: not measured here, so not planned.
+inline size_t runtime_bytes(size_t /*device*/) { return 0; }
 template <typename T>
 inline Error device_alloc(T** p, size_t bytes) { return hipMalloc(reinterpret_cast<void**>(p), bytes); }
 inline Error device_free(void* p) { return hipFree(p); }

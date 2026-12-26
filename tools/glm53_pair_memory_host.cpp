@@ -15,6 +15,11 @@ StageMemory stage_memory([[maybe_unused]] bool mac_chain) {
     return {mac_stage_available_mb(pressure, read_mac_memory())};
   }
 #endif
+#ifdef __linux__
+  static const StageMemoryPolicy box = linux_stage_memory();
+  return box.sample();
+#else
   return {ragon::serve::host_available_mb()};
+#endif
 }
 }  // namespace ragon::advisor
