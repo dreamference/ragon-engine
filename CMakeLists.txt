@@ -195,6 +195,8 @@ if(RAGON_BACKEND STREQUAL "hip")
     target_link_libraries(ragon-tokenizer-threads-tests PRIVATE ragon_tokenizer Threads::Threads)
     add_executable(ragon-tensor-hash tools/ragon_tensor_hash.cpp)
     target_link_libraries(ragon-tensor-hash PRIVATE ragon_core)
+    add_test(NAME tensor_hash_cli COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/tensor_hash_cli.py
+             $<TARGET_FILE:ragon-tensor-hash>)
     add_executable(ragon-safetensors-tests tests/safetensors_tests.cpp)
     target_link_libraries(ragon-safetensors-tests PRIVATE ragon_core)
     add_test(NAME safetensors COMMAND ragon-safetensors-tests)
@@ -746,6 +748,8 @@ add_test(NAME safetensors COMMAND ragon-safetensors-tests)
 # ragon-tensor-hash DIR: every tensor's dtype, shape, size and SHA-256 through the loader (copied checkpoints compared).
 add_executable(ragon-tensor-hash tools/ragon_tensor_hash.cpp)
 target_link_libraries(ragon-tensor-hash PRIVATE ragon_core)
+add_test(NAME tensor_hash_cli COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/tensor_hash_cli.py
+         $<TARGET_FILE:ragon-tensor-hash>)
 add_executable(ragon-sampling-tests tests/sampling_tests.cpp)
 target_link_libraries(ragon-sampling-tests PRIVATE ragon_core)
 add_test(NAME sampling COMMAND ragon-sampling-tests)

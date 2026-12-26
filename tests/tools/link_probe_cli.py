@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 PROBE, KEYGEN = sys.argv[1:3]
@@ -80,6 +81,18 @@ class LinkProbe(unittest.TestCase):
         self.assertEqual(done.returncode, 2, done.stdout)
         self.assertIn("pair_version_mismatch", done.stdout)
 
+    def test_a_key_that_is_not_pinned_does_not_connect(self):
+        stranger = self.keys[0].with_name("stranger")
+        subprocess.run([KEYGEN, "-q", "-t", "ed25519", "-N", "", "-C", "fixture", "-f", stranger], check=True, timeout=5)
+        own = ["--key", str(stranger)]
+        with ThreadPoolExecutor() as pool:  # each waits its 10 s for a connection
+            serve, check = pool.submit(self.measured, own), pool.submit(self.measured, (), own)
+        for side, done in (("serve", serve.result()), ("check", check.result())):
+            with self.subTest(stranger=side):
+                self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+                self.assertRegex(done.stdout, "^link: no connection: .")
+        self.assertIn("the peer's key is not pinned", serve.result().stdout)
+
     def test_no_row_of_such_a_size(self):
         for size in ("0", "20481", "4194308", "x", "-4"):
             done = subprocess.run([PROBE, "check", "--to", "127.0.0.1:1", *self.side(0), "--row-bytes", size], capture_output=True)
@@ -99,7 +112,7 @@ class LinkProbe(unittest.TestCase):
                     self.assertIn("a number from 0 to 900", err)
         code, out, _ = check("--idle", "900", "--seconds", "0")  # taken: it goes on to look for the other side
         self.assertEqual(code, 2)
-        self.assertIn("no connection", out)
+        self.assertRegex(out, "^link: no connection: connect: .")  # nobody listens on that port
 
     def test_no_number_that_does_not_fit(self):
         """Port 70000 was dialled as 4464, and 5x were 5 steps: refused, and the refusal names the option."""
