@@ -381,6 +381,25 @@ class MacChain(unittest.TestCase):
         [failure] = [json.loads(line) for line in err.splitlines() if line.startswith('{"prompt_id"')]
         self.assertEqual(failure["prompt_id"], "question")
 
+    def test_a_failed_answers_record_of_any_size_reaches_its_reader(self):
+        """Its prompt id alone is larger than the 8 MiB that may wait on stderr. The next stage is lost in the first of
+        two answers, and without the stream it is still away for the second."""
+        names = [c * (9 << 20) for c in "ab"]
+        questions = self.root / "large.jsonl"
+        questions.write_text("".join(json.dumps({"id": n, "messages": CHATS[0]["messages"]}) + "\n" for n in names))
+        for stream, fail in (("1", names[:1]), ("0", names)):
+            with self.subTest(stream=stream):
+                self.end()
+                self.node_serves()
+                self.relays[1].after(20 * ROW, self.running[1].kill)
+                ask = [*self.node(0), *self.asking(questions), "--up-wait", 3]
+                rc, out, err = self.ends(self.run_program(ask, stream=stream))
+                self.assertEqual((rc, out), (3, []))
+                failed = [json.loads(line)["prompt_id"] for line in err.splitlines() if line.startswith("{")]
+                self.assertTrue(failed == fail, f"{len(failed)} records on stderr, not {len(fail)}")
+                self.assertEqual("stage 1 is still away" in err, stream == "0")
+                self.assertNotIn("messages left out", err)
+
     def test_prompts_are_the_checkpoints_own_template(self):
         """Token for token its render, at both efforts; the answers equal one process over those tokens."""
         self.node_serves()

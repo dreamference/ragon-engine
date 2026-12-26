@@ -2602,11 +2602,18 @@ class Caller final : public std::streambuf {
     std::lock_guard lock(mu_);
     return largest_;
   }
+  // Waits until the first write has come to this caller.
+  void await_write() {
+    for (int i = 0; i < 2000; ++i, std::this_thread::sleep_for(Ms(5)))
+      if (std::lock_guard lock(mu_); asked_) return;
+    expect(false, "a write comes to the caller");
+  }
 
  private:
   std::streamsize xsputn(const char* s, std::streamsize n) override {
     std::this_thread::sleep_for(pace_);
     std::unique_lock lock(mu_);
+    asked_ = true;
     // Whoever waits for this caller where it must not goes on after 30 s, and the test says what is wrong.
     if (!free_.wait_for(lock, std::chrono::seconds(30), [this] { return !held_; })) held_ = false;
     if (text_.size() + size_t(n) > gone_after_) return 0;
@@ -2623,7 +2630,7 @@ class Caller final : public std::streambuf {
   const Ms pace_;
   std::mutex mu_;
   std::condition_variable free_;
-  bool held_ = false;
+  bool held_ = false, asked_ = false;
   std::string text_;
 };
 
@@ -2812,6 +2819,61 @@ void test_stream_reader() {
     caller.hold(false);
     expect(rest.get() && stream.line(third) && stream.finish() && caller.text() == first + "\n" + second + "\n" + third + "\n",
            "stream: lines larger than the queue arrive whole and in order");
+  }
+  {  // A message larger than what may wait, and nobody reads: held, and given up like any other after one wait.
+    Caller caller;
+    std::ostream out(&caller);
+    std::atomic<int> given_up{0};
+    AnswerStream stream(out, [&] { ++given_up, caller.hold(false); }, {32, Ms(300)});
+    caller.hold(true);
+    const auto start = std::chrono::steady_clock::now();
+    const bool taken = stream.offer(std::string(100, 'a'));
+    expect(taken && !stream.finish() && given_up == 1, "stream: a message larger than the queue waits for its reader");
+    const auto took = std::chrono::steady_clock::now() - start;
+    expect(took >= Ms(300) && took < Ms(3000), "stream: and as long as the limit says");
+  }
+  {  // It comes behind what waits already, also where that runs over the end of the queue and back to its start.
+    Caller caller;
+    std::ostream out(&caller);
+    AnswerStream stream(out, reader_reads, {32, Ms(5000)});
+    const std::string first(20, 'a'), second(24, 'b'), large(5000, 'c');
+    stream.line(first);
+    for (int i = 0; i < 1000 && caller.text().size() < 21; ++i) std::this_thread::sleep_for(Ms(5));
+    caller.hold(true);
+    const bool taken = stream.line(second) && stream.offer(large);
+    caller.hold(false);
+    expect(taken && stream.finish() && caller.text() == first + "\n" + second + "\n" + large + "\n",
+           "stream: a message larger than the queue comes behind what waits, in order");
+  }
+  // The messages of a program, at its own limit: `words` are said and the end begins while nobody reads, and then all is read.
+  const auto said = [](const std::vector<std::string>& words) {
+    Caller answers, caller;
+    std::ostream out(&answers), err(&caller);
+    StageOutput output("program", out, err);
+    caller.hold(true);
+    for (const std::string& w : words) {
+      output.note(w);
+      caller.await_write();  // the first is being written, and stays so, when the next is said
+    }
+    auto code = std::async(std::launch::async, [&] { return output.end(3); });
+    std::this_thread::sleep_for(Ms(100));
+    caller.hold(false);
+    expect(code.get() == 3 && answers.text().empty(), "messages: the exit code is the run's");
+    return caller.text();
+  };
+  const size_t limit = stream_limits().bytes;
+  for (const size_t size : {limit - 1, limit, limit + 1, 2 * limit}) {  // each with its line end
+    const std::string record(size - 1, 'r');
+    expect(said({record}) == record + "\n", "messages: one of " + std::to_string(size) + " bytes arrives whole");
+  }
+  {  // The failed answer's record comes right behind "the link is still down", which may not be written yet.
+    const std::string record(limit, 'r'), fits(limit - 1, 'f');
+    expect(said({"down", record}) == "down\n" + record + "\n", "messages: a large one behind a short one arrives");
+    expect(said({fits, record}) == fits + "\n" + record + "\n", "messages: and behind all that may wait");
+    const std::string lost = "program: messages left out because too many were unread: ";
+    expect(said({record, "b", record, "c"}) == record + "\n" + lost + "3\n",
+           "messages: one large one is held, and the reader is told how many were left out");
+    expect(said({"down", fits, "c"}) == "down\nc\n" + lost + "1\n", "messages: one that fits the limit keeps to it");
   }
   {  // What the header says of the largest answer at the default context: any id, gap and digest at its longest.
     Answer a;
