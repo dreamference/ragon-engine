@@ -132,8 +132,7 @@ int run(const Options& o, const StageMemoryPolicy& memory, const OpenStageRunner
   if (stage > 0) up.pinned = link::load_pinned_keys(o.at("--link-peers"));
   if (stage < kStages - 1) down.pinned = link::load_pinned_keys(o.at(stage == 0 ? "--link-peers" : "--next-link-peers"));
 
-  const Say say = [&output](const std::string& line) { output.note(line); };
-  const auto runner = open({say});
+  const auto runner = open({[&output](const std::string& line) { output.note(line); }});
   const auto start = std::chrono::steady_clock::now();
   MacStage loaded(dir, stage, memory, runner->device(), [&] { return runner->buffers(); });
   const ModelConfig config = read_model_config(dir);
@@ -161,6 +160,7 @@ int run(const Options& o, const StageMemoryPolicy& memory, const OpenStageRunner
       return kFailedExit;
     }
   }
+  const Say say = [&output](const std::string& line) { output.note(line); };
   if (stage > 0) {
     link::Link previous(up);
     StageServer server(model, previous, kMaxStageSessions, nullptr, next.get(), say);
