@@ -90,7 +90,7 @@ Only what is proved to be the night's own is ended, removed or given back:
 - The pair, by the id that setup gives it. The night writes down the ids of its own setups. A setup that was cut off left none: it counts as the night's while the box's lock names this night.
 - A program of the pair, when the night's own service began it.
 - The lock, when it names this night.
-- The settings, when they are what the night last wrote.
+- The settings, when they are what the night last wrote. It looks before each write, also when it sets the switch a second time.
 
 What is proved to be somebody else's goes on, does not hold the lock, and is named, so the night does not pass. What cannot be proved while the lock is still the night's keeps the lock and ends as `stuck`.
 

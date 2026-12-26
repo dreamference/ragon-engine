@@ -822,16 +822,42 @@ def stage(machine):
     return {**{name: found[name] for name in ("engine", "build", "manifest", "split")}, "now": sha(found["engine"])}
 
 
+def bytes_of(path):
+    return path.read_bytes() if path.exists() else None
+
+
+def text64(value):
+    return None if value is None else base64.b64encode(value).decode()
+
+
+def untouched(path, kept):
+    """Whether the settings are what the night last wrote, or found. A write of its own that was cut off by a restart left the
+    beginning of its text; without such a write the same bytes are somebody else's.
+    """
+    now, cut = bytes_of(path), kept["writing"]
+    return text64(now) == kept["now"] or (cut is not None and now is not None and base64.b64decode(cut).startswith(now))
+
+
+def put(path, record, kept, value):
+    """Writes the settings. What is about to be written is kept first, and that it is written afterwards."""
+    save(record, {**kept, "writing": text64(value)})
+    with path.open("wb") as out:
+        out.write(value)
+        out.flush()
+        os.fsync(out.fileno())
+    kept.update(now=text64(value), writing=None)
+    save(record, kept)
+
+
 def turn(settings, work, on):
-    """Sets the preview's switch, which is off by itself. What was there, and each text that is about to be written, is kept
-    in the night's folder first.
+    """Sets the preview's switch, which is off by itself. What was there is kept in the night's folder first. Settings that somebody
+    else has changed since then are left alone, and the switch is not set.
     """
     path, record = Path(settings), Path(work) / "settings.json"
     kept = load(record)
     if kept is None:
-        was = path.read_bytes() if path.exists() else None
-        made = [str(folder) for folder in path.parents if not folder.exists()]
-        kept = {"was": was if was is None else base64.b64encode(was).decode(), "made": made, "ours": []}
+        was = text64(bytes_of(path))
+        kept = {"was": was, "made": [str(folder) for folder in path.parents if not folder.exists()], "now": was, "writing": None}
     lines = [line for line in base64.b64decode(kept["was"] or "").decode("utf-8").splitlines() if not line.strip().startswith(SWITCH)]
     at = next((n + 1 for n, line in enumerate(lines) if line.strip() == "[features]"), None)
     if at is None:
@@ -841,11 +867,11 @@ def turn(settings, work, on):
     text = "\n".join(lines) + "\n"
     if tomllib.loads(text)["features"][SWITCH] is not on:
         raise Refused("the switch cannot be set in these settings")
-    ours = base64.b64encode(text.encode()).decode()
-    kept["ours"] += [] if ours in kept["ours"] else [ours]
+    if not untouched(path, kept):
+        return {"refused": "somebody else has changed the settings since the night began"}
     save(record, kept)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(text.encode())
+    put(path, record, kept, text.encode())
     return {}
 
 
@@ -853,20 +879,17 @@ def restore(settings, work):
     """The settings as they were, byte for byte; a file or a folder that was not there goes again. Settings that somebody else
     has changed since then are left alone, and said.
     """
-    path, kept = Path(settings), load(Path(work) / "settings.json")
+    path, record = Path(settings), Path(work) / "settings.json"
+    kept = load(record)
     if kept is None:
         return {"kept": False, "foreign": False}
-    was = None if kept["was"] is None else base64.b64decode(kept["was"])
-    now = path.read_bytes() if path.exists() else None
-    if now != was:
-        # A write that was cut off by a restart left the beginning of one of these.
-        whole = [base64.b64decode(text) for text in kept["ours"]] + ([was] if was is not None else [])
-        if now is None or not any(text.startswith(now) for text in whole):
+    if text64(bytes_of(path)) != kept["was"]:
+        if not untouched(path, kept):
             return {"kept": True, "foreign": True}
-        if was is None:
+        if kept["was"] is None:
             path.unlink()
         else:
-            path.write_bytes(was)
+            put(path, record, kept, base64.b64decode(kept["was"]))
     for folder in kept["made"]:  # the innermost first
         with contextlib.suppress(OSError):  # not empty: somebody else uses it by now
             os.rmdir(folder)
