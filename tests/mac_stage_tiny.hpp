@@ -150,6 +150,7 @@ inline std::vector<uint32_t> text(size_t n = 45, size_t other = 0) {
 // What a run did, for tests of what a stage asks of its layers.
 struct Counts {
   std::atomic<int> starts = 0, drops = 0, runs = 0;
+  ragon::metal::DeviceMessages device_failure;
   std::atomic<int> fail_in = 0;  // > 0: that run from now throws with half of the layers done
 };
 
@@ -194,7 +195,10 @@ class CpuLayers : public mac::StageLayers {
         rows[i] = float(fixture::e2m1(i % 2 ? packed_[i / 2] >> 4 : packed_[i / 2] & 15) * fixture::e4m3(scales_[i / 16]) * stage_.table()->scale());
     }
     for (size_t l = 0; l < layers_.size(); ++l) {
-      if (fails && l == layers_.size() / 2) throw std::runtime_error("the GPU stopped");
+      if (fails && l == layers_.size() / 2) {
+        if (counts_.device_failure.sink) counts_.device_failure.fail("metal: command buffer: fixture failure", 2);
+        throw std::runtime_error("the GPU stopped");
+      }
       layers_[l](h, rows, state_.at(l));
     }
     std::transform(h.begin(), h.end(), h_.begin(), [](double v) { return float(v); });

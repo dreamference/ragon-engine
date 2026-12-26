@@ -157,13 +157,24 @@ void device_messages(Queue& q) {
   const size_t refused = Queue::wire_refused_bytes;
   check(!Queue::wire(nullptr, 1, q.messages) && warning.find("metal: memory not locked") == 0,
         "an un-lockable page is reported through the queue's diagnostics");
+  id<MTLCommandBuffer> unfinished = nil;
   try {
-    q.pipe("missing_stage_kernel");
+    Queue stage;
+    stage.messages = q.messages;
+    stage.q = q.q;
+    stage.lib = q.lib;
+    stage.encoder();
+    unfinished = stage.cb;
+    stage.pipe("missing_stage_kernel");
     check(false, "unknown kernel must fail");
   } catch (const DeviceFailure& failure) {
     check(failure.code == 2 && std::string(failure.what()).find("metal: missing_stage_kernel:") == 0,
           "failed pipeline returns its message and exit code to the stage");
   }
+  check(unfinished && [unfinished status] == MTLCommandBufferStatusNotEnqueued, "failed work was never committed");
+  id<MTLBlitCommandEncoder> next = [unfinished blitCommandEncoder];
+  check(next != nil, "unwinding ended the failed compute encoder");
+  [next endEncoding];
   Queue::wire_refused_bytes = refused;
   q.messages = {};
 }

@@ -162,7 +162,8 @@ class MacChain(unittest.TestCase):
             proc.wait(timeout=START_S)
             if proc.stdout:
                 proc.stdout.close()
-            proc.stderr.close()
+            if proc.stderr:
+                proc.stderr.close()
         self.running.clear()
 
     @staticmethod
@@ -187,13 +188,15 @@ class MacChain(unittest.TestCase):
     def start(self, stage, /, switch="1", **changes):
         return self.run_program(self.arguments(stage, **changes), switch)
 
-    def run_program(self, arguments, switch="1", stream=None, room=None, stdout=subprocess.PIPE, stall=None):
+    def run_program(self, arguments, switch="1", stream=None, room=None, stdout=subprocess.PIPE, stall=None,
+                    stderr=subprocess.PIPE, failure=None):
         """`room` is how many blocks a file it writes may have, `stall` how many seconds it waits for a reader that reads nothing."""
         env = {k: v for k, v in os.environ.items() if k not in (SWITCH, STREAM)}
-        env.update({k: v for k, v in ((SWITCH, switch), (STREAM, stream), ("FIXTURE_STREAM_STALL_S", stall)) if v})
+        env.update({k: v for k, v in ((SWITCH, switch), (STREAM, stream), ("FIXTURE_STREAM_STALL_S", stall),
+                                      ("FIXTURE_RUN_FAILURE", failure)) if v})
         full = [] if room is None else ["sh", "-c", f'trap "" XFSZ; ulimit -f {room}; exec "$@"', "sh"]
         proc = subprocess.Popen(
-            [*full, BUILT or FIXTURE, *map(str, arguments)], stdout=stdout, stderr=subprocess.PIPE, text=True, env=env,
+            [*full, BUILT or FIXTURE, *map(str, arguments)], stdout=stdout, stderr=stderr, text=True, env=env,
         )
         self.running.append(proc)
         return proc
@@ -221,12 +224,12 @@ class MacChain(unittest.TestCase):
         out, err = proc.communicate(timeout=START_S)
         return proc.returncode, out.splitlines(), err
 
-    def listening(self, stage, proc):
+    def listening(self, stage, proc, stream=None):
         """Wait until the stage listens or has ended, and lead its relay to it. Returns what it said."""
         said = ""
         limit = threading.Timer(START_S, proc.kill)
         limit.start()
-        for line in proc.stderr:
+        for line in stream or proc.stderr:
             said += line
             if "listening on port" in line:
                 self.relays[stage].port = int(line.split()[-1])
@@ -545,6 +548,50 @@ class MacChain(unittest.TestCase):
                 while (last := self.ask())[0] == 3 and time.monotonic() < limit:
                     self.assertIn("advisor_peer_lost", last[2])
                 self.assertEqual(last[:2], (0, self.whole))  # the same stages answer again
+                self.end()
+
+    @unittest.skipIf(BUILT, "fault injection belongs to the CPU layers")
+    def test_device_failure_ends_the_stage(self):
+        for bad in (0, 1, 2):
+            for unread in (False, True):
+                with self.subTest(stage=bad, unread=unread):
+                    read_fd, write_fd = os.pipe()
+                    with os.fdopen(read_fd) as errors, os.fdopen(write_fd, "wb") as writer:
+                        for stage in (2, 1, 0):
+                            if stage == bad:
+                                if not stage and unread:
+                                    self.fill(writer.fileno())
+                                failed = self.run_program(self.arguments(stage), stderr=writer, failure="device", stall="2")
+                                if stage:
+                                    self.assertIn("listening on port", self.listening(stage, failed, errors))
+                                    if unread:
+                                        self.fill(writer.fileno())
+                            else:
+                                proc = self.start(stage)
+                                if stage:
+                                    self.assertIn("listening on port", self.listening(stage, proc))
+                        writer.close()
+                        try:
+                            self.assertEqual(failed.wait(timeout=12), 2)
+                            if not unread:
+                                self.assertIn("metal: command buffer: fixture failure", errors.read().splitlines())
+                        finally:
+                            self.end()
+
+    @unittest.skipIf(BUILT, "fault injection belongs to the CPU layers")
+    def test_run_exception_loses_only_one_answer(self):
+        for bad in (0, 1, 2):
+            with self.subTest(stage=bad):
+                for stage in (2, 1, 0):
+                    proc = self.run_program(self.arguments(stage), failure="answer" if stage == bad else None)
+                    if stage:
+                        self.assertIn("listening on port", self.listening(stage, proc))
+                code, lines, err = self.ends(proc)
+                self.assertEqual(code, 3, err)
+                self.assertEqual([self.answer(line) for line in lines], self.whole[1:])
+                [failure] = [json.loads(line) for line in err.splitlines() if line.startswith('{"prompt_id"')]
+                self.assertEqual((failure["prompt_id"], failure["error"]), ("t0", "protocol_error"))
+                self.assertIn("the GPU stopped", str(failure))
                 self.end()
 
     def test_a_stage_ends_clean(self):
