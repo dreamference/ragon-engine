@@ -644,11 +644,12 @@ int decode_sweep() {
 }
 // An OPEN hands out session_bytes() of memory, every byte set to zero, at position 0, also after another conversation
 // used it: what is left over would go into the next answer. Counted, because the memory of this test is always zero. A
-// restored prefix moves the position; it needs a stage without DSA layers, which is layer 4 with the draft layer.
+// restored prefix moves the position; no layer of this checkpoint can run, so it is restored on a stage whose state alone
+// is the prefix: layer 4 without the draft layer.
 void conversations(const std::string& at) {
   for (const int first : {3, 4}) {
-    ragon::advisor::Glm53StageModel m(at, first, 4, 16, 64, ragon::Glm53WeightFormat::kBf16, -1, {}, 3);
-    const std::vector<uint8_t> state(m.reuse_state_bytes() + (64 << 10));  // and the draft layer's tail
+    ragon::advisor::Glm53StageModel m(at, first, 4, 16, 64, ragon::Glm53WeightFormat::kBf16, -1, {}, first == 3 ? 3 : 0, true);
+    const std::vector<uint8_t> state(m.reuse_state_bytes());
     for (const uint32_t id : {1, 2, 2}) {  // the first one; after one that was closed; in the place of itself
       zeroed.clear();
       m.open(id);
@@ -659,7 +660,7 @@ void conversations(const std::string& at) {
         fail(when + ": " + std::to_string(bytes) + " of its " + std::to_string(m.session_bytes()) + " bytes were set to zero");
       if (m.position(id) != 0) return fail(when + ": it starts at position " + std::to_string(m.position(id)));
       if (first == 4) {
-        m.reuse_restore(id, {}, int(m.reuse_align()), state.data());
+        m.reuse_restore(id, {}, int(m.reuse_align()), state.data(), std::vector<uint32_t>(m.reuse_align() + 1));
         if (m.position(id) != m.reuse_align()) fail(when + ": no prefix was restored");
       }
       if (id == 1) m.close(id);
