@@ -21,6 +21,7 @@ host api
 host arrival
 gpu attention_rows
 host cache_break
+host check_programs
 host checkpoint_plan
 host choices metal
 host chunk_end

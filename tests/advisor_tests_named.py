@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""A build that leaves advisor tests out names each of them, and a build with the CUDA compiler does not configure then.
+"""CTest shows each advisor test that a build leaves out as Skipped. With the CUDA compiler such a build does not configure.
 
     python3 tests/advisor_tests_named.py SCRATCH      (ctest: advisor_tests_named)
 
 Every backend is configured with everything there and again without one library (ctest_classes_backends.cmake; nothing is
-compiled). The tests that are gone are the ones the configuration must name: cmake/advisor.cmake keeps the list by hand.
+compiled). Both builds must have the same tests, and the ones the configuration names must be Skipped when CTest runs them:
+cmake/advisor.cmake keeps the list by hand.
 """
 import json
 import re
@@ -34,6 +35,14 @@ def named(run: subprocess.CompletedProcess) -> set[str]:
     return set(found[1].split()) if found else set()
 
 
+def skipped(build: Path, names: set[str]) -> set[str]:
+    """Those of the names that a run of the check tests shows as Skipped; the run is green."""
+    run = subprocess.run(["ctest", "--test-dir", str(build), "--no-tests=error", "-L", "^check$",
+                          "-R", f"^({'|'.join(sorted(names))})$"], capture_output=True, text=True)
+    assert run.returncode == 0, run.stdout[-4000:] + run.stderr
+    return set(re.findall(r"Test +#\d+: ([\w-]+) \.*\*\*\*Skipped", run.stdout))
+
+
 def main() -> int:
     scratch = Path(sys.argv[1])
     shutil.rmtree(scratch, ignore_errors=True)
@@ -51,9 +60,12 @@ def main() -> int:
                 assert absent == "nlohmann_json" and f"{absent} is required and missing" in run.stderr, run.stderr[-4000:]
                 print(f"{backend} without {absent}: does not configure")
                 continue
-            gone = everything - registered(build)
-            assert gone and named(run) == gone, f"{backend} without {absent}: gone {gone}, named {named(run)}"
-            print(f"{backend} without {absent}: {len(gone)} tests left out, each one named")
+            gone, out = everything - registered(build), named(run)
+            assert not gone, f"{backend} without {absent}: CTest does not show {gone}"
+            assert out, f"{backend} without {absent}: the configuration names no test"
+            shown = skipped(build, out)
+            assert shown == out, f"{backend} without {absent}: not Skipped: {out - shown}"
+            print(f"{backend} without {absent}: {len(out)} tests left out, each one named and Skipped")
     for absent in ("OpenSSL", "nlohmann_json"):
         run = configure(scratch / f"compiler-{absent}", "cuda", "-DCMAKE_CUDA_COMPILER=nvcc", f"-DABSENT={absent}")
         where = run.stderr.find("cmake/advisor.cmake")
