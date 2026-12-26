@@ -58,7 +58,8 @@ class Measure(guard.Worker):
             self.question_at = time.monotonic()
             self.tell(arm=self.tag, free_mib=free, minimum_mib=needed, state="admission")
             if free < needed:
-                return f"available {free} MiB below {needed} MiB before either stage load"
+                self.tell(state="checked", arm=self.tag, refusal=f"available {free} MiB below {needed} MiB")
+                return ""
             self.tell(state="checked")
             return ""
         if word.startswith("arm "):

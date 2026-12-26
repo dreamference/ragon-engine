@@ -24,6 +24,7 @@ class Run:
         self.queue = queue.Queue()
         self.lines = {}
         self.restored = {}
+        self.refusals = {}
         self.events = (directory / "events.jsonl").open("x", buffering=1)
 
     def words(self, stage, *args):
@@ -35,6 +36,8 @@ class Run:
     def event(self, timeout):
         stage, data = self.queue.get(timeout=timeout)
         self.events.write(json.dumps([time.time(), stage, data]) + "\n")
+        if data and data.get("state") == "checked" and data.get("refusal"):
+            self.refusals.setdefault(data["arm"], {})[stage] = data["refusal"]
         if data and data.get("state") in {"restored", "untouched", "not restored"}:
             self.restored[stage] = data["state"]
         return stage, data
@@ -65,6 +68,8 @@ class Run:
             self.both("stop", "stopped", 330)
             # Check both ranks of the highest-priority experimental arm before loading any model.
             self.both("preflight D8-1", "checked", self.facts["memory_s"] + 30)
+            if self.refusals.get("D8-1"):
+                raise RuntimeError(f"D W8 native-plan precheck refused: {self.refusals['D8-1']}")
             for i, tag in enumerate(ARMS):
                 remaining = self.until - self.facts["restore_s"] - time.time()
                 budget = self.facts.get("seconds_per_arm", 660)
@@ -75,6 +80,10 @@ class Run:
                     self.events.write(json.dumps([time.time(), -1, {"omitted": tag, "remaining": remaining}]) + "\n")
                     continue
                 self.both("preflight " + tag, "checked", self.facts["memory_s"] + 30)
+                if tag in self.refusals:
+                    self.events.write(json.dumps([time.time(), -1, {"refused_before_load": tag,
+                                                  "ranks": self.refusals[tag]}]) + "\n")
+                    continue
                 self.lines[1].order("arm " + tag)
                 self.wait({1: "listening"}, 420)
                 self.lines[0].order("arm " + tag)

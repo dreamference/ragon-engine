@@ -76,7 +76,7 @@ def run(root, scenario):
     for path in folders[1:]:
         # Only the kernel/driver readings and production service are stand-ins.
         with (path / "spark_box.py").open("a") as out:
-            out.write("\ndef available_mb():\n    return 100 if (HERE / 'low').exists() else 120000\n")
+            out.write("\ndef available_mb():\n    return int((HERE / 'low').read_text()) if (HERE / 'low').exists() else 120000\n")
         with (path / "rec.py").open("a") as out:
             out.write("\nclass Gpu:\n    def read(self):\n        return []\n")
         for role in ("base", "head"):
@@ -92,7 +92,9 @@ def run(root, scenario):
     if scenario == "deadline":
         (folders[1] / "stall").touch()
     if scenario == "low":
-        (folders[2] / "low").touch()
+        (folders[2] / "low").write_text("100")
+    if scenario == "bf16_low":
+        (folders[2] / "low").write_text("108069")
     facts = dict(hold_s=160, restore_s=30, silent_s=60, idle_s=1, memory_s=1,
                  available_mb=0, load_s=1, last_question_s=1, seconds_per_arm=1)
     for path in folders:
@@ -102,17 +104,20 @@ def run(root, scenario):
     duration = 38 if scenario == "deadline" else 150
     proc = subprocess.run([sys.executable, str(folders[0]/"measure.py"), str(results), str(time.time()+duration),
                            "--local"], capture_output=True, timeout=160)
-    assert (proc.returncode == 0) == (scenario == "success"), (scenario, proc.stderr[-1500:])
+    assert (proc.returncode == 0) == (scenario in {"success", "bf16_low"}), (scenario, proc.stderr[-1500:])
     for path in folders[1:]:
         assert (path/"restored").exists() and not (path/"hold.json").exists() and not (path/"down").exists()
         if scenario == "deadline":
             assert (path/"loaded").exists(), "clock test never reached a live stage"
         if scenario == "low":
             assert not (path/"loaded").exists(), "stage loaded despite peer admission refusal"
-    if scenario != "success":
+    if scenario not in {"success", "bf16_low"}:
         return
     for rank, path in enumerate(folders[1:]):
-        for tag in ARMS:
+        for tag, (_, form, _) in ARMS.items():
+            if scenario == "bf16_low" and form == "bf16":
+                assert not any(path.glob(f"{tag}.*")), "refused BF16 arm loaded"
+                continue
             names = [f"{tag}.{rank}.mem", f"{tag}.{rank}.log"]
             if not rank:
                 names += [f"{tag}.jsonl", f"{tag}.stream"]
@@ -122,7 +127,11 @@ def run(root, scenario):
     (folders[0]/"tokenizer.json").write_text(json.dumps({"model":{"vocab":{"think":1, "word":3}},
         "added_tokens":[{"id":2,"content":"</think>"},{"id":154820,"content":"<end>"}]}))
     verdict = check(results, folders[0])
-    assert not verdict["failures"] and len(verdict["summary"]) == 5, verdict["failures"]
+    assert not verdict["failures"], verdict["failures"]
+    if scenario == "bf16_low":
+        assert set(verdict["summary"]) == {"B8", "D8", "plain"} and len(verdict["refused"]) == 6
+        return
+    assert len(verdict["summary"]) == 5
     # Preserve the emitted stream and final record agreement while changing a W8 answer.
     p = results/"D8-1.jsonl"
     q = [json.loads(l) for l in p.read_text().splitlines()]
@@ -171,7 +180,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         transfer_fixture(Path(tmp))
     print("evidence collection and loopback crossing passed", flush=True)
-    for scenario in ("success", "failure", "deadline", "low"):
+    for scenario in ("success", "failure", "deadline", "bf16_low", "low"):
         with tempfile.TemporaryDirectory() as tmp:
             run(Path(tmp), scenario)
         print(scenario, "passed", flush=True)

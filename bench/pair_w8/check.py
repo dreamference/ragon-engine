@@ -71,8 +71,18 @@ def check(folder, kit=HERE):
     vocab.update({r["id"]: r["content"] for r in tok["added_tokens"]})
     events = rows(folder / "events.jsonl")
     omitted = {e["omitted"] for _, _, e in events if e and "omitted" in e}
+    refused = {e["refused_before_load"]: e["ranks"] for _, _, e in events if e and "refused_before_load" in e}
     failures, observations, saved, memory = [], {}, {}, {}
     for tag, (role, form, depth) in ARMS.items():
+        if tag in refused:
+            admissions = {stage: e for _, stage, e in events if e and e.get("arm") == tag
+                          and e.get("state") == "admission"}
+            needed = MINIMUM[form, depth]
+            require(set(admissions) == {0, 1} and all(admissions[i]["minimum_mib"] == needed[i] for i in admissions)
+                    and {i for i in admissions if admissions[i]["free_mib"] < needed[i]} == set(map(int, refused[tag]))
+                    and refused[tag], "refusal lacks matching native floor evidence")
+            require(not any(folder.glob(f"{tag}.*")), "refused arm has stage output")
+            continue
         if tag in omitted:
             require(tag.startswith("D16-") or tag == "plain", "invalid omission")
             require(not (folder / f"{tag}.jsonl").exists(), "omitted arm has answers")
@@ -152,7 +162,7 @@ def check(folder, kit=HERE):
         summary[arm] = {"all": aggregate(pooled), "prompts": {
             n: aggregate([observations[t][n] for t in tags]) for n in NAMES},
             "min_mib": [min(memory[t][stage] for t in tags) for stage in (0, 1)]}
-    return dict(failures=failures, omitted=sorted(omitted), identity_control="plain" in saved,
+    return dict(failures=failures, refused=refused, omitted=sorted(omitted), identity_control="plain" in saved,
                 summary=summary, observations=observations, memory=memory)
 
 
