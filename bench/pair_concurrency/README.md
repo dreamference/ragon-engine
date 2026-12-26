@@ -1,0 +1,9 @@
+# Pair concurrency measurement
+
+The runner uses the service guard and pinned peer setup from the Spark reference kit. Copy its spark.py, spark_box.py, stage.py, lease.py, records.py, prod.sh, tokenizer.json, spark.json and kit.json into a fresh kit directory. Copy rec.py from the pair memory kit and this directory's Python files beside them. Use the four reference prompts code-11, code-12, code-09 and code-15, in that order, in items.jsonl. Put the expected checkpoint identity from a pinned reference answer's run.ckpt in expected_checkpoint.json.
+
+Build ragon-glm53-pair from each revision with the same arm64 release configuration and place the executables in the kit as base and head. In spark.json set the two SSH destinations, fresh absolute working directories, installed checkpoint paths and link address for the authorized pair. Both servers must be running initially. Obtain the booking and both service owners' clearance before starting. The guard checks for other work under each local GPU lock.
+
+Run the fixture with `python3 dry_run.py` on a CPU build host with Python 3.11 or later. Run the measurement from the kit with `python3 booked_run.py RESULTS START_EPOCH RESTORE_BY_EPOCH`. Use a new results directory and new remote directories each time. The runner reserves 30 minutes for service restoration when kit.json sets spark.restore_s to 1800. Use the kit's existing spark_box.py restore command on a box whose recovery marker persists.
+
+Seven arms restart both stage processes within one service hold. Two base repetitions bracket the timed series. The plain arms repeat the compatibility check without speculation. The timed arms use three draft tokens and 1040/704 MiB reuse stores. Both stages reject a five-place invocation while the four-place pair is writing. The runner checks each restored server with an arithmetic question. Re-read the saved evidence with `python3 check.py RESULTS`.
