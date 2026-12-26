@@ -162,6 +162,7 @@ host ragon-packed-half-tests-long
 host request_span
 host request_span_temp_dir
 host safetensors
+host tensor_hash_cli
 host sampling
 host server_log_selftest
 host serving_gate
