@@ -7,8 +7,8 @@ add_library(ragon_stage_model STATIC src/advisor/stage_model.cpp)
 target_link_libraries(ragon_stage_model PUBLIC ragon_prefix_kv)
 
 # The CPU tests of the advisor and its link, and the GPU ones where the build has a GPU compiler. Those that something
-# keeps out of this build are named when the configuration ends: ctest does not show a test that is not there.
-# tests/advisor_tests_named.py keeps the list whole.
+# keeps out of this build are still in CTest, as Skipped, so that nobody reads a green run as complete; a build that never
+# runs CTest names them when its configuration ends. tests/advisor_tests_named.py keeps the list whole.
 set(_advisor_tests advisor_admission advisor_packed_load advisor_packed_ops advisor_packed_scripts advisor_pair
     advisor_pair_switch link_probe_cli ragon-packed-chain-tests ragon-packed-half-tests ragon-packed-half-tests-long)
 if(RAGON_BACKEND STREQUAL "hip" OR CMAKE_CUDA_COMPILER)
@@ -24,16 +24,20 @@ endif()
 if(RAGON_BACKEND STREQUAL "metal")
   list(APPEND _advisor_tests mac_stage_chain_metal)
 endif()
-function(ragon_name_left_out_advisor_tests)
+function(ragon_show_left_out_advisor_tests)
   get_property(registered DIRECTORY PROPERTY TESTS)
   list(REMOVE_ITEM _advisor_tests ${registered})
   if(_advisor_tests)
+    set(needs "OpenSSL 3, nlohmann_json 3, Python 3.11, ssh-keygen, PCRE2 and ICU")
+    foreach(test IN LISTS _advisor_tests)
+      add_test(NAME ${test} COMMAND ${CMAKE_COMMAND} -E echo "Left out of this build. The advisor's tests need ${needs}.")
+    endforeach()
+    set_tests_properties(${_advisor_tests} PROPERTIES LABELS check SKIP_REGULAR_EXPRESSION "Left out of this build")
     list(JOIN _advisor_tests " " names)
-    message(WARNING "Advisor tests left out of this build: ${names}\n"
-                    "They need OpenSSL 3, nlohmann_json 3, Python 3.11, ssh-keygen, PCRE2 and ICU.")
+    message(WARNING "Advisor tests left out of this build: ${names}\nThey need ${needs}.")
   endif()
 endfunction()
-cmake_language(DEFER CALL ragon_name_left_out_advisor_tests)
+cmake_language(DEFER CALL ragon_show_left_out_advisor_tests)
 
 # A build with the CUDA compiler is a release's or the test suite's: it fails without them.
 set(_link_libraries QUIET)
