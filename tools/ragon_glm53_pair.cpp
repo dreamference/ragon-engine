@@ -501,6 +501,8 @@ int run(int argc, char** argv, StageOutput& output) {
         throw std::invalid_argument("--conversations with --stage-cuts is refused: a split holds one conversation");
       if (conversations > 1 && !enabled("RAGON_ADVISOR_BATCHING"))
         throw std::invalid_argument("--conversations above 1 requires [features] advisor_batching = true");
+      if (conversations > 1 && stage == 0 && StageOutput::ids_asked(a.count("--out") != 0))
+        throw std::invalid_argument("--conversations with RAGON_ADVISOR_STREAM_IDS=1 is refused without --out: the ids of several answers would be mixed");
     }
     ragon::advisor::StageStart start{.dir = a.at("--ckpt"), .stage = stage, .first = first, .last = last,
                                      .max_chunk = max_chunk, .weights = weight_format(a), .shards = checkpoint.shards,
