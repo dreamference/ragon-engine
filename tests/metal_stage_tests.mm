@@ -150,6 +150,24 @@ void projection_room(Queue& q) {
   }
 }
 
+// Use the device's real failure paths before any weight has been locked.
+void device_messages(Queue& q) {
+  std::string warning;
+  q.messages.sink = [&](const std::string& line) { warning = line; };
+  const size_t refused = Queue::wire_refused_bytes;
+  check(!Queue::wire(nullptr, 1, q.messages) && warning.find("metal: memory not locked") == 0,
+        "an un-lockable page is reported through the queue's diagnostics");
+  try {
+    q.pipe("missing_stage_kernel");
+    check(false, "unknown kernel must fail");
+  } catch (const DeviceFailure& failure) {
+    check(failure.code == 2 && std::string(failure.what()).find("metal: missing_stage_kernel:") == 0,
+          "failed pipeline returns its message and exit code to the stage");
+  }
+  Queue::wire_refused_bytes = refused;
+  q.messages = {};
+}
+
 // `ragon-mac-stage` with its Metal half, on a small checkpoint and a fixed memory reading: every stage with the switch
 // on, none with it off. The built program and the real checkpoint: ragon-mac-stage-command-tests.
 void command() {
@@ -463,6 +481,7 @@ int main(int argc, char** argv) {
     Queue q;
     q.open();
     try {
+      device_messages(q);
       projection_in_place(q);
       projection_room(q);
       command();

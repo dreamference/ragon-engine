@@ -300,7 +300,7 @@ void command(const std::filesystem::path& dir) {
   const auto run = [&]<class R>(const char* chain, int stage, const char* n, R*) {
     std::ostringstream o, e;
     const int code = mac::stage_command({"--ckpt", dir.string(), "--stage", std::to_string(stage), "--run", n}, darwin_stage_memory(chain, [] { return 64000L; }),
-                                        [&] { return ++opened, std::make_unique<R>(dir, counts); }, o, e);
+                                        [&](const auto&) { return ++opened, std::make_unique<R>(dir, counts); }, o, e);
     out = o.str(), err = e.str();
     return code;
   };
