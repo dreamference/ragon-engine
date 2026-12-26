@@ -247,6 +247,7 @@ class Night:
         self.kit, self.path, self.records, self.fixed = kit, path, Path(records), {**REAL, **(fixed or {})}
         mark = self.records / "night.json"
         self.id = json.loads(mark.read_text("utf-8"))["night"] if mark.exists() else None
+        self.began = False  # whether this very program began the night: the records may be of one that still runs
         self.front, self.back = self.boxes = [self.box(kit, name, self.id, self.fixed) for name in BOXES]
         self.quiet = threading.Event()
 
@@ -276,10 +277,7 @@ class Night:
             raise Busy(", ".join(f"{name}: {seen[name]['label']}" for name in taken))
         if said := [f"{name}: {what}" for name in BOXES for what in self.in_the_way(seen[name])]:
             raise Broken("nothing was started: " + "; ".join(said))
-        self.id = secrets.token_hex(16)
-        for box in self.boxes:
-            box.night = self.id
-        self.keep("night", {"id": self.id, "what": what, "began": time.time(), "return_s": self.fixed["return_s"]})
+        self.claim(what)
         self.keep("kit", digests(self.kit, self.path, self.fixed))
         self.keep("halves", {box.name: verdict_of(self.kit[box.name]) for box in self.boxes})
         self.keep("reference", self.reference())
@@ -287,6 +285,19 @@ class Night:
         for box in self.boxes:
             threading.Thread(target=box.beat, args=(self.quiet,), daemon=True).start()
         self.both(self.guarded)
+
+    def claim(self, what):
+        """The records are of one night: of two that start at the same time only one can make their first file."""
+        name, record = secrets.token_hex(16), {"what": what, "began": time.time(), "return_s": self.fixed["return_s"]}
+        self.records.mkdir(parents=True, exist_ok=True)
+        try:
+            with (self.records / "night.json").open("x", encoding="utf-8") as mark:
+                json.dump({"night": name, "record": {"id": name, **record}}, mark, indent=1)
+        except FileExistsError:
+            raise Broken(f"{self.records} has the records of another night") from None
+        self.id, self.began = name, True
+        for box in self.boxes:
+            box.night = name
 
     def in_the_way(self, seen):
         """What keeps a night from starting on a box."""
@@ -469,7 +480,7 @@ class Night:
                         break
                 except (Broken, OSError) as error:
                     if "no night has this box" in str(error):
-                        return self.unheld(box)
+                        return {"state": "nothing", "left": [], "why": "no night has this box"}
                     # What the box said before stays: it is more than that it cannot be asked now.
                     said = said if isinstance(said, dict) else str(error)
                     if "another night has this box" in str(error):
@@ -480,6 +491,8 @@ class Night:
 
         began = time.monotonic()
         said = self.both(back)
+        if all(got["state"] == "nothing" for got in said.values()):
+            return True  # both were collected before: what was seen of them then stays
         # A box that was collected before says nothing now: what it said then stays.
         kept = self.read("returned") if (self.records / "returned.json").exists() else {}
         self.keep("returned", {name: kept.get(name, got) if got["state"] == "nothing" else got for name, got in said.items()})
@@ -493,11 +506,6 @@ class Night:
                 print(f"{box.name}: NOT AS BEFORE, and its lock stays: {json.dumps(said[box.name])[:600]}")
         self.keep("after", {name: got["before"] for name, got in self.both(Box.look).items()})
         return whole
-
-    def unheld(self, box):
-        """A box without a night's record: at most the lock of a kit that had no guard is there."""
-        got = box.do("release", path=box.paths["lock"], label=self.kit["label"])
-        return {"state": "nothing", "left": [], "why": "no night has this box", "unlocked": got["released"]}
 
     def reference(self):
         return json.loads(Path(self.fixed["reference"]).read_text("utf-8"))
@@ -518,7 +526,7 @@ class Night:
             return TAKEN
         except (Broken, OSError, ValueError, KeyError, TypeError) as error:
             print(f"REFUSED: {type(error).__name__} {error}")
-            if self.id:  # a box may have its guard already
+            if self.began:  # a box may have its guard already; a night that another program began is not touched
                 self.quiet.set()
                 self.bring_home("the start was refused")
             return 1

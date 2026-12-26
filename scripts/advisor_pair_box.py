@@ -223,10 +223,14 @@ def text_of(path):
         return None
 
 
+def locked(path, label, night):
+    """Whether the lane lock is this night's. One that names no night, or cannot be read, is somebody else's."""
+    return bool(night) and text_of(Path(path) / "night.txt") == night and text_of(Path(path) / "label.txt") == label
+
+
 def unlock(path, label, night=None):
-    """Gives back a lock with this label. One that names a night is given back by that night only."""
-    named = text_of(Path(path) / "night.txt")
-    ours = text_of(Path(path) / "label.txt") == label and (not named or named == night)
+    """Gives back the lock that this night took, and no other."""
+    ours = locked(path, label, night)
     if ours:
         gone = Path(f"{path}.{os.getpid()}.old")
         os.rename(path, gone)
@@ -442,11 +446,6 @@ def outcome(work, night):
     """What became of the box, as far as it is. Reads only."""
     found = mine(work, night, ("held", "returning", "returned", "stuck"))
     return {**found.get("outcome", {}), "state": found["state"]}
-
-
-def release(path, label):
-    """Gives back a lane lock that has this kit's label and no night: its holder ended before a guard was there."""
-    return unlock(path, label)
 
 
 def key(work, name):
@@ -762,7 +761,7 @@ def clean(work, night=None):
 
 
 # What may run without a night, what reads or ends a night in any state, and what only runs while the night has the box.
-FREE = {f.__name__: f for f in (taken, look, begin, release)}
+FREE = {f.__name__: f for f in (taken, look, begin)}
 ENDING = {f.__name__: f for f in (bring_back, outcome, clean)}
 HELD = {f.__name__: f for f in (run, renew, take, give, set_up, key, write, serve, interface, wait_status, ask, lose, answer, hook, stage, snapshot, turn)}
 
