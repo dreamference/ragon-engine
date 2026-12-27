@@ -5,17 +5,40 @@ Run as a program (by one_port()): holds PORT, then runs COMMAND... and ends as i
 """
 
 import os
+import random
 import re
 import signal
 import socket
 import subprocess
 import sys
 import time
+from collections import deque
 from contextlib import contextmanager
 
 ONLY = 40000  # the one port of one_port()'s machine
 # A refusal says what to do: another port, the option that names it, or to end the program that holds it.
 REMEDY = re.compile(r"\b(another|other|different|free) port\b|--(port|listen)\b|\b(stop|end|close)\b.*\b(it|program|process)\b", re.I)
+
+_picked = deque(maxlen=64)
+
+
+def free():
+    """A port for a program that must be told its number. No program has it, and none gets it by asking for any port: it is
+    below the ranges that systems give those from. Another test run picks another: this one keeps the UDP port of that
+    number, which no program here uses, while its last 64 picks last."""
+    while True:
+        port, mine = random.randrange(20000, 32000), socket.socket(type=socket.SOCK_DGRAM)
+        try:
+            mine.bind(("127.0.0.1", port))
+            with socket.socket() as tried:
+                tried.bind(("", port))
+        except OSError:
+            mine.close()
+            continue
+        if len(_picked) == _picked.maxlen:
+            _picked[0].close()
+        _picked.append(mine)
+        return port
 
 
 @contextmanager

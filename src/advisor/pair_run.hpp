@@ -60,10 +60,11 @@ struct Usage : std::runtime_error {
 uint32_t whole_number(const std::string& option, const std::string& value, uint32_t most, uint32_t least = 0);
 
 // The arguments both stage tools read (ragon-glm53-pair, ragon-mac-stage): the non-empty parts of `s` between `sep`;
-// [HOST:]PORT; and --tokens "IDS[;IDS...]" as the prompts t0, t1, ... token_jobs throws Usage for an id that 32 bits do
-// not hold (4294967297 would be answered as id 1), for a prompt without ids and for no prompt.
+// and --tokens "IDS[;IDS...]" as the prompts t0, t1, ... token_jobs throws Usage for an id that 32 bits do not hold
+// (4294967297 would be answered as id 1), for a prompt without ids and for no prompt. host_port reads the pair's
+// [HOST:]PORT of `option`, and throws Usage for what is no port (link/port.hpp).
 std::vector<std::string> split(const std::string& s, char sep);
-void host_port(const std::string& s, std::string* host, uint16_t* port);
+void host_port(const std::string& option, const std::string& s, std::string* host, uint16_t* port);
 std::vector<PairJob> token_jobs(const std::string& prompts, uint32_t max_new);
 
 // A conversation's token ids at a reasoning effort, by the model's chat template and tokenizer. They are the frontend's,

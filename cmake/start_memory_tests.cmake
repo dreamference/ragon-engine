@@ -1,7 +1,8 @@
 # host only: ragon-serve's own main with --plan-only, on memory readings the test gives it. Included by the CUDA and the
 # HIP build. The program is the server over the built-in HTTP front with tests/start_memory_readings.cpp linked before
 # the libraries, so the libraries' own readers stay out of it on every linker; the product has no switch for this.
-add_executable(ragon-start-memory-tests src/serve/main.cpp src/serve/mini_http.cpp tests/start_memory_readings.cpp)
+add_executable(ragon-start-memory-tests src/serve/main.cpp src/serve/mini_http.cpp src/link/port.cpp
+               tests/start_memory_readings.cpp)
 target_compile_definitions(ragon-start-memory-tests PRIVATE RAGON_MINI_HTTP=1)
 target_link_libraries(ragon-start-memory-tests PRIVATE ragon_api Threads::Threads)
 if(WIN32)

@@ -6,7 +6,7 @@ serve_ports_test.py FRONT SERVER RUNTIME DRIVER  the CUDA server, built or shipp
                                                  serve_ports); FRONT is the HTTP front that it was built with, proxygen or mini
 
 What is still wrong is expected to fail, with its bug's number, on the fronts that have it: #4956 the port is taken
-after the load and the refusal does not help, #4958 the number is not checked.
+after the load and the refusal does not help.
 """
 
 import os
@@ -108,10 +108,9 @@ class ServePort(unittest.TestCase):
         self.assert_about_the_port(said)
         self.assertFalse(self.was_loaded(said), said)
 
-    @known(4958)
     def test_a_number_that_is_no_port_is_refused(self):
         """65536 is no port, nor is 70000 the port 4464."""
-        for port in ("65536", "70000", "-1", "80x", "x"):
+        for port in ("65536", "70000", "-1", "80x", "x", ""):
             with self.subTest(port=port):
                 code, _, said = self.start(port)
                 self.assertIsNotNone(code, said)
@@ -119,18 +118,15 @@ class ServePort(unittest.TestCase):
                 self.assertIn("--port", said)
                 self.assertFalse(self.was_loaded(said), said)
 
-    @known(4958)
     def test_port_zero_is_not_handed_on(self):
-        """Refused, or the free port it stands for is the one the server names."""
+        """The server would name port 0 as the one it serves on."""
         code, _, said = self.start(0)
-        if code is None:
-            self.assertRegex(said.splitlines()[-1], r":[1-9]\d*$")
-        else:
-            self.assertGreater(code, 0, said)
-            self.assertIn("--port", said)
+        self.assertIsNotNone(code, said)
+        self.assertGreater(code, 0, said)
+        self.assertIn("--port", said)
 
     def test_no_free_port_ends_the_server(self):
-        argv = ports.one_port(self.argv(0))
+        argv = ports.one_port(self.argv(ports.ONLY))
         if not argv:
             self.skipTest("this system gives a test no network of its own")
         code, _, said = ports.run(argv, self.env, LIMIT_S, SERVES, SETTLE_S)

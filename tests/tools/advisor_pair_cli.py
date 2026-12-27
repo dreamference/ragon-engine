@@ -162,8 +162,8 @@ class StageCli(unittest.TestCase):
     ):
         """Return a function that starts one stage of the chain.
 
-        Each stage gets its port from the system as it starts to listen, and says which (listening()). So no other
-        program can take it first, and no number is used twice while a stage of this or another test answers there.
+        Each start of a stage gets a port of its own (ports.free()), and the stage says when it listens there
+        (listening()). So no number is used twice while a stage of this or another test answers there.
         """
         doors = {i: Door() for i in range(1, len(dirs))}
         for door in doors.values():
@@ -194,7 +194,7 @@ class StageCli(unittest.TestCase):
                 args.extend(["--stage-manifest", self.root / "shared.json"])
             if i:
                 doors[i].lead_to(None)
-                args.extend(["--listen", "127.0.0.1:0"])
+                args.extend(["--listen", f"127.0.0.1:{ports.free()}"])
             else:
                 asked = ["--tokens", "1,2,3,4,5;1,2,3,4,5;1,2,3,4,5"]
                 if prompts:
@@ -336,7 +336,7 @@ class StageCli(unittest.TestCase):
     def test_preflight_only(self):
         dirs = self.stores(2, "pack")
         common = [BINARY, "--ckpt", dirs[1], "--stage", "1", "--layers", "2-3"]
-        common += ["--listen", "localhost:0", "--link-key", self.keys[1]]
+        common += ["--listen", "localhost:1", "--link-key", self.keys[1]]
         common += ["--link-peers", f"{self.keys[0]}.pub", "--preflight-only"]
         env = {**os.environ, "RAGON_ADVISOR_WINDOWS_PAIR": "1"}
         # A stage that went on to load would listen until the timeout.
@@ -525,7 +525,7 @@ class StageCli(unittest.TestCase):
         ]
         for stage, options in enumerate((
             ["--layers", "0-1", "--peer", "localhost:1", "--tokens", "1", "--max-new", "1"],
-            ["--layers", "2-3", "--listen", "localhost:0"],
+            ["--layers", "2-3", "--listen", "localhost:1"],
         )):
             cmd = [WINDOWS_BINARY, "--ckpt", dirs[stage], "--stage", str(stage), "--stage-cuts", "2",
                    "--link-key", self.keys[stage], "--link-peers", f"{self.keys[1-stage]}.pub", *options]
@@ -1102,12 +1102,11 @@ class StageCli(unittest.TestCase):
         _, port, _, said = self.taken(2, 1, FIXTURE_FORBID_LOAD="1")
         self.assertIn(f"port {port}", said)
 
-    @unittest.expectedFailure  # bug #4958: the number is not checked
     def test_a_number_that_is_no_port_is_refused(self):
         """70000 is not the port 4464, for the stage that listens or for the one that dials."""
         launch = self.launcher(self.stores(2, "full"), [2], shared=False, up_wait=1)
         for stage, flag in ((1, "--listen"), (0, "--peer")):
-            for port in ("65536", "70000", "-1", "80x"):
+            for port in ("65536", "70000", "-1", "80x", "0", ""):
                 with self.subTest(flag=flag, port=port):
                     code, _, said = self.ended(launch(stage, flag, f"127.0.0.1:{port}"))
                     self.assertIsNotNone(code, said)
@@ -1130,10 +1129,10 @@ class StageCli(unittest.TestCase):
     def test_no_free_port_ends_the_stage(self):
         launch = self.launcher(self.stores(2, "full"), [2], shared=False)
         with mock.patch.object(subprocess, "Popen", self.on_one_port):
-            proc = launch(1)
+            proc = launch(1, "--listen", f"127.0.0.1:{ports.ONLY}")
         code, _, said = self.ended(proc, 30)
         self.assertEqual(code, 2, said)
-        self.assertIn("cannot listen on 127.0.0.1 port 0: ", said)
+        self.assertIn(f"cannot listen on 127.0.0.1 port {ports.ONLY}: ", said)
 
     def on_one_port(self, argv, popen=subprocess.Popen, **options):
         with mock.patch.object(subprocess, "Popen", popen):

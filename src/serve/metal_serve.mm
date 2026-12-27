@@ -87,6 +87,7 @@
 #include "core/sampling.hpp"
 #include "core/session_start.hpp"
 #include "core/walk.hpp"
+#include "link/port.hpp"
 #include "serve/api.hpp"
 #include "serve/cache_break.hpp"
 #include "serve/choices.hpp"
@@ -1655,7 +1656,8 @@ int main(int argc, char** argv, char** envp) try {
     std::string draft_dir, sparse_head_dir, reopen = "memory";
     const long total_mb = host_total_mb();
     const uint64_t memsize = total_mb > 0 ? uint64_t(total_mb) << 20 : 0;
-    int port = 8000, max_ctx = metal_default_context(memsize), chunk = 2048, keepalive_s = 15, spec_block = 0;
+    uint16_t port = 8000;
+    int max_ctx = metal_default_context(memsize), chunk = 2048, keepalive_s = 15, spec_block = 0;
     std::optional<int> requested_sessions;
     bool context_given = false;
     std::optional<long> requested_host_reserve_mb;
@@ -1673,7 +1675,7 @@ int main(int argc, char** argv, char** envp) try {
       };
       if (a == "--model") model_dir = next();
       else if (a == "--host") host = next();
-      else if (a == "--port") port = std::atoi(next().c_str());
+      else if (a == "--port") port = ragon::link::port_number(a, next());
       else if (a == "--served-model-name") name = next();
       else if (a == "--max-context") max_ctx = std::atoi(next().c_str()), context_given = true;
       else if (a == "--chunk") chunk = std::atoi(next().c_str());
@@ -1903,7 +1905,7 @@ int main(int argc, char** argv, char** envp) try {
     setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
-    addr.sin_port = htons(uint16_t(port));
+    addr.sin_port = htons(port);
     if (inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) {
       std::fprintf(stderr, "--host %s: not an IPv4 address\n", host.c_str());
       return 2;
@@ -1935,7 +1937,7 @@ int main(int argc, char** argv, char** envp) try {
       }).detach();
     }
   }
-} catch (const std::bad_alloc& e) {  // a load that finds no memory is a refused start, not an abort
+} catch (const std::exception& e) {  // a start that cannot go on (no memory for the load, no port) is a refusal, not an abort
   std::fprintf(stderr, "ragon-serve: %s\n", e.what());
   return 2;
 }

@@ -27,6 +27,7 @@
 
 #include "advisor/pair.hpp"
 #include "advisor/reuse.hpp"
+#include "link/port.hpp"
 
 namespace ragon::advisor {
 namespace fs = std::filesystem;
@@ -85,10 +86,12 @@ std::vector<std::string> split(const std::string& s, char sep) {
   return out;
 }
 
-void host_port(const std::string& s, std::string* host, uint16_t* port) {
+void host_port(const std::string& option, const std::string& s, std::string* host, uint16_t* port) try {
   const size_t colon = s.rfind(':');
   *host = colon == std::string::npos ? "" : s.substr(0, colon);
-  *port = uint16_t(std::stoi(colon == std::string::npos ? s : s.substr(colon + 1)));
+  *port = link::port_number(option, colon == std::string::npos ? s : s.substr(colon + 1));
+} catch (const std::invalid_argument& e) {
+  throw Usage(e.what());
 }
 
 uint32_t whole_number(const std::string& option, const std::string& value, uint32_t most, uint32_t least) {

@@ -77,7 +77,8 @@ void address(const Options& o, const std::string& flag, link::LinkConfig* c) {
   const std::string port = s.substr(s.rfind(':') + 1);  // the whole of it without a colon
   if (port.empty() || port.size() > 5 || port.find_first_not_of("0123456789") != std::string::npos || std::stoul(port) > 65535)
     throw Usage(flag + " takes an address with a port, not " + s);
-  host_port(s, &c->host, &c->port);
+  c->host = s.substr(0, s.size() - std::min(s.size(), port.size() + 1));
+  c->port = uint16_t(std::stoul(port));
   if (flag == "--peer" && (c->host.empty() || c->port == 0)) throw Usage("--peer takes HOST:PORT, not " + s);
 }
 

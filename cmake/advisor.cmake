@@ -55,7 +55,7 @@ if(NOT OpenSSL_FOUND OR NOT nlohmann_json_FOUND)
 endif()
 enable_testing()
 add_library(ragon_link STATIC src/link/frame.cpp src/link/secure.cpp src/link/link.cpp src/link/standin.cpp
-                              src/link/check.cpp)
+                              src/link/check.cpp src/link/port.cpp)
 target_include_directories(ragon_link PUBLIC src)
 target_compile_features(ragon_link PUBLIC cxx_std_20)
 target_link_libraries(ragon_link PUBLIC OpenSSL::SSL OpenSSL::Crypto nlohmann_json::nlohmann_json Threads::Threads)

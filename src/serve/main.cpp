@@ -167,6 +167,7 @@
 #include <thread>
 
 #include "core/engine.hpp"
+#include "link/port.hpp"
 #include "serve/admission.hpp"
 #include "serve/arrival.hpp"
 #include "serve/api.hpp"
@@ -2790,7 +2791,8 @@ constexpr long kFanoutPlainAboveDrafting = 6;
 int main(int argc, char** argv) try {
   std::string model_dir, host = "0.0.0.0", name;
   double draft_off_below = 1.5;  // the drafter-off guard (BACKLOG 10)
-  int port = 8000, max_context = 0, draft_block = 12, lookup = 1, lookup_min = 8, checkpoints = 8, tree_nodes = 7, prefix_kv_mb = -1,
+  uint16_t port = 8000;
+  int max_context = 0, draft_block = 12, lookup = 1, lookup_min = 8, checkpoints = 8, tree_nodes = 7, prefix_kv_mb = -1,
       checkpoint_limit = -1, branch_checkpoint_min = -1;
   std::string draft_dir, pretokenizer = "production";
   std::vector<std::string> drafter_args;  // --drafter ID=DIR, repeatable (MULTI_DRAFTER §5.3)
@@ -2838,7 +2840,7 @@ int main(int argc, char** argv) try {
     };
     if (a == "--model") model_dir = next();
     else if (a == "--host") host = next();
-    else if (a == "--port") port = std::stoi(next());
+    else if (a == "--port") port = ragon::link::port_number(a, next());
     else if (a == "--served-model-name") name = next();
     else if (a == "--max-context") max_context_arg = std::stoi(next());
     else if (a == "--vision") vision = next();
@@ -3355,7 +3357,7 @@ int main(int argc, char** argv) try {
   options.handlerFactories =
       proxygen::RequestHandlerChain().addThen<ragon::serve::Factory>(ctx, scheduler).build();
   std::vector<proxygen::HTTPServer::IPConfig> ips = {
-      {folly::SocketAddress(host, static_cast<uint16_t>(port), true), proxygen::HTTPServer::Protocol::HTTP}};
+      {folly::SocketAddress(host, port, true), proxygen::HTTPServer::Protocol::HTTP}};
   proxygen::HTTPServer server(std::move(options));
   server.bind(ips);
   // Whoever waits for this line goes on with it, so it comes once the server listens. A start that fails is handed back

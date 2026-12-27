@@ -302,15 +302,31 @@ std::chrono::seconds startup_wait(const std::map<std::string, std::string>& a) {
   return std::chrono::seconds(a.count("--up-wait") ? std::stoi(a.at("--up-wait")) : 900);
 }
 
+// Where a stage listens (all but stage 0) and where the next one does. Read before the load: a wrong port costs none.
+struct Address {
+  std::string host;
+  uint16_t port = 0;
+};
+struct Addresses {
+  Address listen, peer;
+};
+
+Addresses addresses(const std::map<std::string, std::string>& a, bool listens, bool dials) {
+  Addresses at;
+  if (listens && !a.count("--listen")) usage();
+  if (listens) ragon::advisor::host_port("--listen", a.at("--listen"), &at.listen.host, &at.listen.port);
+  if (dials && a.count("--peer")) ragon::advisor::host_port("--peer", a.at("--peer"), &at.peer.host, &at.peer.port);
+  return at;
+}
+
 int serve(const std::map<std::string, std::string>& a, Glm53StageModel& st, int stage, int sessions,
-          const PairSettings& settings, StageOutput& output) {
-  if (!a.count("--listen") || st.has_embed()) usage();
+          const PairSettings& settings, const Addresses& at, StageOutput& output) {
   link::LinkConfig c = link_config(a, st, stage, settings);
   std::unique_ptr<link::Link> next;
   if (!st.has_head()) {
     if (!a.count("--stage-cuts") || !a.count("--peer") || !a.count("--next-link-peers")) usage();
     auto d = link_config(a, st, stage, settings, true);
-    ragon::advisor::host_port(a.at("--peer"), &d.host, &d.port);
+    d.host = at.peer.host, d.port = at.peer.port;
     next = std::make_unique<link::Link>(d);
     // Binding upstream advertises the entire remaining chain as ready for OPEN.
     if (!next->wait_up(startup_wait(a))) {
@@ -320,7 +336,7 @@ int serve(const std::map<std::string, std::string>& a, Glm53StageModel& st, int 
     }
   }
   c.listen = true;
-  ragon::advisor::host_port(a.at("--listen"), &c.host, &c.port);
+  c.host = at.listen.host, c.port = at.listen.port;
   link::Link l(c);
   output.note(text("stage %d listening on port %u", stage, unsigned(l.port())));
   const auto reuse = reuse_for(a, st, output);
@@ -330,13 +346,13 @@ int serve(const std::map<std::string, std::string>& a, Glm53StageModel& st, int 
 }
 
 int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, const Plan& plan,
-          const PairSettings& settings, StageOutput& output) {
+          const PairSettings& settings, const Addresses& at, StageOutput& output) {
   const int conversations = settings.conversations;
   std::unique_ptr<link::Link> l;
   if (!st.has_head()) {
     if (!a.count("--peer")) usage();
     link::LinkConfig c = link_config(a, st, 0, settings);
-    ragon::advisor::host_port(a.at("--peer"), &c.host, &c.port);
+    c.host = at.peer.host, c.port = at.peer.port;
     l = std::make_unique<link::Link>(c);
   }
   const auto up_wait = startup_wait(a);
@@ -458,6 +474,7 @@ int run(int argc, char** argv, StageOutput& output) {
       return value && std::string(value) == "1";
     };
     const int draft = draft_tokens(a);
+    bool dials = stage == 0;
     if (a.count("--stage-cuts")) {
       const auto cuts = stage_cuts(a.at("--stage-cuts"));
       // A split confirms its admission before it computes, and the driver confirms none with drafts.
@@ -471,7 +488,7 @@ int run(int argc, char** argv, StageOutput& output) {
                                     "= true for more than two stages)");
       Glm53StageModel::check_split(config_layers(a.at("--ckpt")), cuts, stage, first, last);
       const bool has_previous = stage != 0;
-      const bool has_next = size_t(stage) < cuts.size();
+      const bool has_next = dials = size_t(stage) < cuts.size();
       if (!a.count("--link-key") || !a.count("--link-peers") || (has_previous && !a.count("--listen")) ||
           (has_next && !a.count("--peer")) || (has_previous && has_next && !a.count("--next-link-peers")))
         throw std::invalid_argument("each stage needs an endpoint and pinned peer file for each neighbor");
@@ -486,6 +503,7 @@ int run(int argc, char** argv, StageOutput& output) {
     } else if (stage != 0 && stage != 1) {
       throw std::invalid_argument("the Spark pair has stages zero and one");
     }
+    const Addresses at = addresses(a, stage != 0, dials);
     const int max_chunk = a.count("--max-chunk") ? std::stoi(a.at("--max-chunk")) : 512;
     if (a.count("--preflight-only") && !a.count("--stage-cuts"))
       throw std::invalid_argument("--preflight-only needs shared stage cuts");
@@ -542,8 +560,8 @@ int run(int argc, char** argv, StageOutput& output) {
                  std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
                  st.session_bytes() / 1e9));
     settings.chunk = st.max_rows();
-    return stage == 0 ? drive(a, st, plan, settings, output)
-                      : serve(a, st, stage, sessions, settings, output);
+    return stage == 0 ? drive(a, st, plan, settings, at, output)
+                      : serve(a, st, stage, sessions, settings, at, output);
   } catch (const BadArguments&) {
     output.note(usage_text());
     return 64;
