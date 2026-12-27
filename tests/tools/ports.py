@@ -105,6 +105,8 @@ def run(argv, env=None, limit=30, started=None, settle=0):
     if serves and (late or not settle):
         return None, time.monotonic() - begin, said
     assert not late, f"still there after {limit} s:\n{said}"
+    if os.name == "nt":  # no process groups: what it started is not looked for
+        return code, time.monotonic() - begin, said
     try:
         os.killpg(proc.pid, 0)
     except ProcessLookupError:
@@ -114,6 +116,9 @@ def run(argv, env=None, limit=30, started=None, settle=0):
 
 
 def _kill(proc):
+    if os.name == "nt":
+        proc.kill()
+        return
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except ProcessLookupError:
