@@ -11,7 +11,10 @@ target_link_libraries(ragon_stage_model PUBLIC ragon_prefix_kv Threads::Threads)
 # keeps out of this build are still in CTest, as Skipped, so that nobody reads a green run as complete; a build that never
 # runs CTest names them when its configuration ends. tests/advisor_tests_named.py keeps the list whole.
 set(_advisor_tests advisor_admission advisor_packed_load advisor_packed_ops advisor_packed_scripts advisor_pair
-    advisor_pair_switch link_probe_cli ragon-packed-chain-tests ragon-packed-half-tests ragon-packed-half-tests-long)
+    advisor_pair_night advisor_pair_switch link_probe_cli ragon-packed-chain-tests ragon-packed-half-tests ragon-packed-half-tests-long)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  list(APPEND _advisor_tests advisor_pair_recovery)
+endif()
 if(RAGON_BACKEND STREQUAL "hip" OR CMAKE_CUDA_COMPILER)
   list(APPEND _advisor_tests advisor_packed_gpu ragon-packed-chain-gpu-tests ragon-packed-half-gpu-tests
        ragon-packed-half-gpu-tests-long)
