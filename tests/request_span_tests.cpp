@@ -846,6 +846,53 @@ long count(const std::vector<json>& frames, const char* reason) {
 }
 
 // Until the sender's new thread waits for a record: before that it may hold the lock, and a record sent then is dropped.
+// --telemetry names a writer that is not there: every answer is the bytes of a server without the switch, at once.
+void test_answers_without_a_writer(const std::string& path) {
+  const auto answers = [&](bool on) {
+    Setup setup;
+    if (on) setup.spans = [to = std::make_shared<SpanSender>(path)](std::string_view r) { to->send(r); };
+    FakeServer server(setup);
+    std::vector<std::string> said;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < 20; ++i)
+      for (const char* route : {"/stream", "/error", "/refuse"}) said.push_back(ask(server.port(), route, "hello"));
+    check(seconds(t0) < 5, "60 answers take " + std::to_string(seconds(t0)) + " s");
+    return said;
+  };
+  const auto off = answers(false);
+  check(off[0].find("[DONE]") != std::string::npos, "the fake model answers");
+  ::unlink(path.c_str());
+  check(answers(true) == off, "no socket: the answers are the same");
+
+  // A writer that was killed leaves its socket behind; then one that closes every connection it takes.
+  sockaddr_un a{};
+  a.sun_family = AF_UNIX;
+  std::snprintf(a.sun_path, sizeof a.sun_path, "%s", path.c_str());
+  const auto listening = [&] {
+    ::unlink(path.c_str());
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    check(::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) == 0 && ::listen(fd, 8) == 0, "listen on " + path);
+    return fd;
+  };
+  ::close(listening());
+  check(answers(true) == off, "a dead writer's socket: the answers are the same");
+  const int fd = listening();
+  std::atomic<bool> stop{false};
+  std::atomic<int> refused{0};
+  std::thread refuses([&] {
+    while (!stop) {
+      pollfd p{fd, POLLIN, 0};
+      if (::poll(&p, 1, 10) > 0) ::close(::accept(fd, nullptr, nullptr)), ++refused;
+    }
+  });
+  check(answers(true) == off, "a writer that refuses the engine: the answers are the same");
+  stop = true;
+  refuses.join();
+  check(refused > 0, "the engine asked the writer that refuses it");
+  ::close(fd);
+  ::unlink(path.c_str());
+}
+
 void started() { std::this_thread::sleep_for(std::chrono::milliseconds(50)); }
 
 void test_sender(const std::string& path) {
@@ -1016,6 +1063,7 @@ int main(int argc, char** argv) {
     no_temp_dir("use the test socket", path, ENAMETOOLONG);
   }
   test_requests(path, vectors);
+  test_answers_without_a_writer(path);
   test_answers_without_memory();
   test_off_takes_no_lock();
   test_responses_error(path);
