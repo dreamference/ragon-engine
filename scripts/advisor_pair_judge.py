@@ -371,11 +371,12 @@ def blocks(r):
     known(set(took) == set(wanted), f"blocks: {sorted(took)}")
     for name, block in took.items():
         known("failed" in block, f"{name}: nothing says how it ended")
-        known(set(block["locks"]) == set(BOXES) and all(back is True for back in block["locks"].values()), f"{name}: the locks: {block['locks']}")
+        fine = (True, "another's") if name == "remove" else (True,)  # the removal does not wait for a job that took a box in the pause
+        known(set(block["locks"]) == set(BOXES) and all(type(back) in (bool, str) and back in fine for back in block["locks"].values()), f"{name}: the locks: {block['locks']}")
         number(block["minutes"], f"the time of {name}", above=True)
     over = {name: block["minutes"] for name, block in took.items() if block["minutes"] > MINUTES[name]}
     need(not over, f"a lock was held too long: {over} minutes")
-    return ", ".join(f"{name} {block['minutes']:.1f}" for name, block in took.items()) + " minutes; every lock was given back"
+    return ", ".join(f"{name} {block['minutes']:.1f}" for name, block in took.items()) + " minutes; every lock that was taken was given back"
 
 
 RULES = {

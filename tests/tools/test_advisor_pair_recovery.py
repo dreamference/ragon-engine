@@ -733,7 +733,7 @@ class Guard(Folder):
 class Outcome(Folder):
     """#4031: what became of a block's work and of its locks is a record, and the judge reads it."""
 
-    def judged(self, work=lambda: None, release=lambda one: None):
+    def judged(self, work=lambda: None, release=lambda one: None, before=lambda: None):
         """The verdict on a good night whose removal block did `work`, with its locks changed by `release` before they are given back."""
         boxes.make(self.folder)
         made = boxes.night_of(self.folder)
@@ -748,6 +748,7 @@ class Outcome(Folder):
                 release(self.folder / one / "lanes/box")
 
         made.remove = remove
+        before()
         code, _ = quietly(lambda: made.block("remove"))
         verdict, said = quietly(lambda: judge.main(made.records))
         return code, verdict, said
@@ -760,6 +761,17 @@ class Outcome(Folder):
         code, verdict, said = self.judged(release=lambda lock: (lock / "night.txt").write_text("another"))
         self.assertEqual((code, verdict), (1, 1), said)
         self.assertIn("FAIL blocks: remove: no lock was given back on front and back", said)
+
+    def test_a_box_that_another_job_took_in_the_pause_does_not_spoil_the_night(self):
+        lock = self.folder / "back/lanes/box"
+
+        def before():
+            lock.mkdir()
+            (lock / "label.txt").write_text("another job")
+
+        code, verdict, said = self.judged(before=before)
+        self.assertEqual((code, verdict), (0, 0), said)
+        self.assertEqual((lock / "label.txt").read_text(), "another job")
 
     def test_work_that_broke_off_fails_the_night(self):
         def broken():

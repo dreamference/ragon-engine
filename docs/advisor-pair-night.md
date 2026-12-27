@@ -74,7 +74,7 @@ Then each box gets its record of the night and its guard, five blocks run with t
 | `loss` | Both as services: a question, the same one with the back half ended after 8 seconds, status, a session, the back half again | 55 min |
 | `remove` | `remove` on both, a session | 10 min |
 
-That is at most 3 hours and 3 minutes with the pauses. The times are limits, not measurements: no packed half has been loaded on these boxes yet. The removal does not wait for a job that took a box in a pause: the pair is stopped by then, and a removal needs no GPU.
+That is at most 3 hours and 3 minutes with the pauses. The times are limits, not measurements: no packed half has been loaded on these boxes yet. The removal does not wait for a job that took a box in a pause: the pair is stopped by then, and a removal needs no GPU. The records then say that this box's lock was another's, and that is no miss.
 
 Exit codes: 0 every rule holds, 1 a rule is broken, the night was broken off or it was refused, 2 the records do not say, 75 a box is taken and nothing was started.
 
