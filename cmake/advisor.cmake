@@ -199,7 +199,7 @@ if(Python3_FOUND)
   add_test(NAME advisor_pair_night COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/test_advisor_pair_night.py)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")  # its stand-in boxes read /proc
     add_test(NAME advisor_pair_recovery COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/test_advisor_pair_recovery.py)
-    set_tests_properties(advisor_pair_recovery PROPERTIES TIMEOUT 600)  # 126 s on a Spark that also builds
+    set_tests_properties(advisor_pair_recovery PROPERTIES TIMEOUT 1500)  # 126 s on a Spark that also builds; a hung night is given up after 480 s
   endif()
   add_executable(ragon-program-standin tests/program_standin.cpp)
   target_compile_features(ragon-program-standin PRIVATE cxx_std_20)

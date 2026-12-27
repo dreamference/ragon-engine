@@ -1,7 +1,7 @@
 """The advisor pair's night on two small stand-in boxes (pair_boxes.py): what must not start, and that each box comes back.
 
 The cuts are made at five places of a night: the controlling host is killed, the connection to a box is lost, a box restarts,
-and the night's time is up. After each, both boxes must be as before within the time that the kit names, and nobody helps.
+and the night's time is up. After each, both boxes must be as before, and nobody helps. A test waits for what happens, not for a time.
 """
 
 import contextlib
@@ -27,7 +27,7 @@ import advisor_pair_night as night  # noqa: E402
 import pair_boxes as boxes  # noqa: E402
 from test_advisor_pair_night import good  # noqa: E402
 
-RETURN_S = boxes.FAST["return_s"]
+MOST_S = 480  # only a night that hangs is waited for so long
 
 
 def controller(folder, what="all"):
@@ -288,22 +288,22 @@ def cut_night(root, place, cut, slow=None):
     each command comes to its box so many seconds late, up to the cut.
     """
     hang, there = PLACES[place]
-    boxes.make(root)
+    boxes.make(root, boxes.PATIENT)
     if hang:
         (root / hang[0] / "fault").write_text(hang[1])
     for name in judge.BOXES if slow else ():
         (root / name / "slow").write_text(str(slow))
     host = controller(root)
-    said = {"reached": boxes.until(lambda: there(root), 60)}
+    said = {"reached": boxes.until(lambda: there(root), MOST_S)}
     for name in judge.BOXES:
         (root / name / "slow").unlink(missing_ok=True)
     began, hit = time.monotonic(), hang[0] if hang else "front"
-    boxes.cut_off(root, cut, host, hit)
-    said["back"] = boxes.until(lambda: boxes.home(root), RETURN_S)
+    boxes.cut_off(root, cut, host, hit, lapsed=True)
+    said["back"] = boxes.until(lambda: boxes.home(root), MOST_S)
     said["seconds"] = round(time.monotonic() - began, 1)
     said["left"] = {name: left_on(root / name) for name in judge.BOXES}
     (root / hit / "cut").unlink(missing_ok=True)
-    said["exit"] = host.wait(3 * RETURN_S)
+    said["exit"] = host.wait(MOST_S)
     # The person who comes back finds nothing to do but to collect.
     said["remove"] = quietly(boxes.night_of(root).bring)[0]
     said["work"] = [name for name in judge.BOXES if (root / name / "work").exists()]

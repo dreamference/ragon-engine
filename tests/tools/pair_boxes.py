@@ -30,6 +30,9 @@ OFF = "Enable [features] advisor_windows_pair for Windows Advisor Preview."
 WITHOUT = "Sessions can continue without advice."
 SETTINGS = b"[server]\r\nport = 1\r\n"
 FAST = {"beat_s": 0.5, "lease_s": 6, "tick_s": 1, "return_s": 40, "pause_s": 0.1, "load_s": 20}
+# For the nights that a test cuts: the cut itself ends the guard's lease (`lapse`), so no clock here runs out before it, also on
+# a host with far more work than it can do.
+PATIENT = {"lease_s": 240, "tick_s": 10, "load_s": 240}
 
 
 def reach(root, argv):
@@ -80,12 +83,21 @@ def end_all(root):
         time.sleep(0.05)
 
 
-def restart(root, down_s=1.0):
-    """The box loses its power, and its scheduler runs again when it is back."""
+def lapse(root):
+    """As if the controlling host had been silent for the guard's whole lease: a test does not wait for it."""
+    work = Path(root) / "work"
+    with pair_box.alone(work):
+        pair_box.save(work / "hold.json", {**pair_box.hold_of(work), "lease_s": 0})
+
+
+def restart(root, down_s=1.0, lapsed=False):
+    """The box loses its power, and its scheduler runs again when it is back. `lapsed`: after longer than the guard's lease."""
     root = Path(root)
     (root / "down").touch()
     end_all(root)
     time.sleep(down_s)
+    if lapsed:
+        lapse(root)
     scheduler(root)
     (root / "down").unlink()
 
@@ -93,15 +105,21 @@ def restart(root, down_s=1.0):
 CUTS = ("the controlling host is killed", "a connection is lost", "a box restarts", "the time is up")
 
 
-def cut_off(folder, how, host, box):
-    """What ends a night in its middle: `host` is its process, `box` the one that it happens to."""
+def cut_off(folder, how, host, box, lapsed=False):
+    """What ends a night in its middle: `host` is its process, `box` the one that it happens to. `lapsed`: and it lasts longer than
+    the guard's lease.
+    """
     folder = Path(folder)
     if how == CUTS[0]:
         os.killpg(host.pid, signal.SIGKILL)
+        for name in ("front", "back") if lapsed else ():
+            lapse(folder / name)
     elif how == CUTS[1]:
         (folder / box / "cut").touch()
+        if lapsed:
+            lapse(folder / box)
     elif how == CUTS[2]:
-        restart(folder / box)
+        restart(folder / box, lapsed=lapsed)
     else:
         for name in ("front", "back"):
             work = folder / name / "work"
