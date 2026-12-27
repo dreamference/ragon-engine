@@ -177,6 +177,72 @@ class PackedScriptsTest(unittest.TestCase):
         self.assertEqual(fixtures("exit 77"), 1, "a skipped long fixture passed")
         self.assertEqual(fixtures("exit 0", "exit 8"), 1)
 
+    def shared(self, *args, start=7643136, window=64 << 20, blocks=(0, 0, 0), copy=0, body=None):
+        """The measurement with a probe that reads these changes: of the start, of each window and of each device block."""
+        lines, held = [], 0
+
+        def step(what, name, change):
+            nonlocal held
+            held += change
+            lines.append(f"when {what} out {name:<34} shared={held} change={change} adapter_used_mib=1 free_mib=2")
+
+        for what in ("start", "load", "device"):
+            held = 0
+            step(what, "before", 0)
+            step(what, "packed_start", start)
+            if what != "device":
+                for i in range(1, 5):
+                    step(what, f"window {i}", window)
+            sizes = {"start": blocks[:1], "load": blocks[-1:], "device": blocks}[what]
+            for gib, change in zip({"start": (1,), "load": (83,), "device": (1, 4, 8)}[what], sizes, strict=True):
+                step(what, f"{gib} GiB on the device", change)
+                step(what, "1 GiB filled" if what != "device" else "1 GiB of it filled", 0)
+            if what != "device":
+                step(what, "64 MiB copied from a window", copy)
+            step(what, "freed", 0)
+        body = body or "\n".join([*lines, "out end"])
+        program = {"ragon-shared-memory-probe": body}
+        run = self.powershell("advisor_shared_memory.ps1", "-Build", self.root / "bin", *args, **program)
+        return run.returncode, run.stdout.strip().splitlines()[-1], run.stdout + run.stderr
+
+    def test_the_shared_memory_measurement_names_the_rule(self):
+        # The last two: the largest block of `device` is also the one of `load`, and a cost that grows shows in both.
+        for rule, readings in (
+            ("A", {}),
+            ("A", {"start": 8 << 20}),
+            ("E", {"start": (8 << 20) + 1}),
+            ("B", {"window": (64 << 20) + 1}),
+            ("D", {"copy": 4096}),
+            ("D", {"blocks": (1363968, 1363968, 1363968)}),
+            ("C", {"blocks": (0, 0, 4096)}),
+            ("C", {"blocks": (1363968, 5455872, 10911744)}),
+        ):
+            for args in ((), ("-Load", "83")):
+                with self.subTest(rule=rule, readings=readings, args=args):
+                    code, last, said = self.shared(*args, **readings)
+                    self.assertEqual((code, last), (int(rule != "A"), f"rule={rule}"), said)
+        self.assertIn("ragon-shared-memory-probe load 83", self.calls.read_text())
+
+    def test_a_measurement_that_broke_off_names_no_rule(self):
+        for body in ("out end\nexit 1", "out nothing", "out end"):
+            code, last, said = self.shared(body=body)
+            self.assertEqual(code, 1, said)
+            self.assertFalse(last.startswith("rule=") and last != "rule=none", said)
+
+    @unittest.skipIf(WINDOWS, "its probe is a shell script")
+    def test_runs_that_differ_name_no_rule(self):
+        # The third start reads 2 MiB more than the first two.
+        script = f"""#!/bin/sh
+echo "$1" >> {self.root}/calls
+extra=0
+[ "$1" = start ] && [ $(/usr/bin/grep -c '^start$' {self.root}/calls) = 3 ] && extra=2097152
+echo "packed_start  shared=$((1048576 + extra)) change=$((1048576 + extra)) x"
+echo "1 GiB on the device  shared=$((1048576 + extra)) change=0 x"
+echo end
+"""
+        code, last, said = self.shared(body=script.encode())
+        self.assertEqual((code, last), (1, "rule=E"), said)
+
     def test_a_program_that_does_not_start_is_no_pass(self):
         broken = b"\x7fELF"
         for python, ctest in (
