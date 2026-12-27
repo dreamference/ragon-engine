@@ -62,6 +62,10 @@ HeldPort::HeldPort(const std::string& host, uint16_t port, const std::string& op
   getsockname(fd, reinterpret_cast<sockaddr*>(&at), &size);
   port_ = ntohs(at.ss_family == AF_INET6 ? reinterpret_cast<sockaddr_in6*>(&at)->sin6_port
                                          : reinterpret_cast<sockaddr_in*>(&at)->sin_port);
+#ifdef __APPLE__
+  address_ = at;
+  net::close(static_cast<net::Socket>(std::exchange(socket_, -1)));
+#endif
 }
 
 HeldPort::~HeldPort() {
@@ -69,6 +73,19 @@ HeldPort::~HeldPort() {
 }
 
 intptr_t HeldPort::socket() {
+#ifdef __APPLE__
+  if (socket_ == -1) {
+    addrinfo mine{};
+    mine.ai_family = address_.ss_family;
+    mine.ai_socktype = SOCK_STREAM;
+    mine.ai_addr = reinterpret_cast<sockaddr*>(&address_);
+    mine.ai_addrlen = address_.ss_len;
+    int why = 0;
+    const auto fd = net::bound(mine, &why);
+    if (fd == net::invalid) throw std::runtime_error(refusal(net::bind_message(why)));
+    socket_ = static_cast<intptr_t>(fd);
+  }
+#endif
   if (!net::before_listen(static_cast<net::Socket>(socket_))) throw std::runtime_error(refusal(net::message()));
   return socket_;
 }

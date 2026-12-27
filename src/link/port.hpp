@@ -1,6 +1,10 @@
 // The port that a program of the engine listens on: which one, and having it from before the model load on.
 #pragma once
 
+#ifdef __APPLE__
+#include <sys/socket.h>
+#endif
+
 #include <cstdint>
 #include <string>
 
@@ -19,10 +23,13 @@ enum class Addresses {
   every,
 };
 
-// A port that this program has and does not serve yet. No other program can take it, and whoever dials it is refused, as
-// on a port that nobody has: so a program takes it before a model load of minutes, a taken port costs no load, and its
-// callers see no difference until it listens. Throws std::runtime_error with the address, the port, the reason and what
-// to do when the port cannot be had; `option` is the one that chooses another.
+// A port that this program is to serve once its model is loaded, in minutes. Whoever dials it until then is refused at
+// once, as on a port that nobody has, and a port that is taken now costs no load. Linux and Windows: the program has the
+// port from now on, and no other can take it. macOS: it is only tried now and taken when the program is to listen,
+// because macOS leaves a call to a port that is bound and does not listen without an answer until the caller gives up
+// (75 s by default). Another program can take it there in between, and then the start is refused after the load. Throws
+// std::runtime_error with the address, the port, the reason and what to do when the port cannot be had; `option` is the
+// one that chooses another.
 class HeldPort {
  public:
   // `host` "" is every address of this machine. Port 0: any.
@@ -42,6 +49,9 @@ class HeldPort {
 
  private:
   intptr_t socket_ = -1;
+#ifdef __APPLE__
+  sockaddr_storage address_{};  // with the port, to take when the program is to listen
+#endif
   uint16_t port_ = 0;
   std::string where_, in_use_;
 };
