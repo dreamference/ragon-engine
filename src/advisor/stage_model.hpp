@@ -29,9 +29,6 @@ uint64_t fnv1a(const void* data, size_t bytes);
 // answer fails instead of going on with an arbitrary token.
 Pick pick_of(const float* logits, size_t n);
 
-// That row's digest alone, with the same refusal: for a stage whose GPU finds the token and the gap.
-uint64_t digest_of(const float* logits, size_t n);
-
 // Takes one line, without its end, for whoever runs the stage (StageOutput::note). The thread that computes calls it, also
 // with the stage's lock held and in a destructor, so it neither waits for a reader nor throws.
 using Say = std::function<void(std::string_view)>;
@@ -95,14 +92,7 @@ class StageModel {
   virtual void read_rows(uint8_t* rows) = 0;  // the last run's rows [n][row_bytes()]
   // The stage with the head: the picks of the last run's last n rows, in order.
   virtual std::vector<Pick> picks(uint32_t n) = 0;
-  // Completes the picks of the last picks(): a stage may hash the logits on the host while draft() runs, and gives each
-  // digest, or its refusal of a logit that is no number, here. Every answer passes here before it leaves (head_answer).
-  virtual void digests(std::vector<Pick>* picks) { (void)picks; }
-  Pick pick() {  // the last run's last row
-    std::vector<Pick> p = picks(1);
-    digests(&p);
-    return p[0];
-  }
+  Pick pick() { return picks(1)[0]; }  // the last run's last row
 
   virtual uint32_t vocab() const = 0;  // the model's token ids are below it
 

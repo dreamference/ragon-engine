@@ -100,10 +100,7 @@ std::vector<Pick> head_answer(StageModel& stage, uint32_t session, DraftState& s
   drafts->clear();
   std::vector<Pick> picks;
   if (final) picks = stage.picks(drafted ? rows : 1);
-  if (st.k == 0) {
-    if (final) stage.digests(&picks);
-    return picks;
-  }
+  if (st.k == 0) return picks;
   std::vector<uint32_t> next;
   uint32_t read = rows;
   if (drafted) {
@@ -132,7 +129,6 @@ std::vector<Pick> head_answer(StageModel& stage, uint32_t session, DraftState& s
   // Without room for a draft this answer is among the conversation's last two, and no read waited for the draft model's
   // kernels and the dropped rows: they end here, while the answer can still fail. Every other answer read its last draft.
   if (final && drafts->empty()) stage.settle();
-  if (final) stage.digests(&picks);
   st.drafts = *drafts;
   return picks;
 }
