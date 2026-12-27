@@ -332,49 +332,57 @@ class Night:
             time.sleep(1)
 
     def block(self, name):
-        """One block: both locks, its work, and both locks back, all within its own minutes."""
-        began, held, code = time.monotonic(), [], 0
+        """One block: both locks, its work, and both locks back, all within its own minutes. What became of each is a record."""
+        began, held, code, back = time.monotonic(), [], 1, {}
+        said = {"failed": "it did not come to its end", "locks": back, "why": []}
         limit = advisor_pair_judge.MINUTES[name] * 60
         for box in self.boxes:
             box.deadline = began + limit - GIVE_BACK_S
         try:
             # The pair is stopped in every pause, so its removal needs no GPU and waits for nobody who has taken a box.
             if name != "remove" and (taken := [box for box, got in self.both(Box.taken).items() if got["taken"]]):
-                print(f"{' and '.join(taken)} taken; {name} was not started")
-                return TAKEN
-            for box in self.boxes:
-                if not box.do("take")["taken"]:
-                    held.append(box)
-                elif name != "remove":
-                    print(f"{box.name} is taken; {name} was not started")
-                    return TAKEN
-            getattr(self, name)()
+                said["failed"], code = f"{' and '.join(taken)} taken", TAKEN
+            else:
+                for box in self.boxes:
+                    if not box.do("take")["taken"]:
+                        held.append(box)
+                    elif name != "remove":
+                        said["failed"], code = f"{box.name} is taken", TAKEN
+                        break
+                else:
+                    getattr(self, name)()
+                    said["failed"], code = None, 0
+            if code == TAKEN:
+                print(f"{said['failed']}; {name} was not started")
         except (Broken, OSError, ValueError, KeyError, TypeError) as error:
-            print(f"{name}: broken off: {type(error).__name__} {error}")
-            code = 1
+            said["failed"] = f"{type(error).__name__} {error}"
+            print(f"{name}: broken off: {said['failed']}")
         finally:
             for box in held:
                 box.deadline = min(time.monotonic(), began + limit - GIVE_BACK_S) + GIVE_BACK_S
             with ThreadPoolExecutor(2) as pool:
-                back = list(pool.map(lambda box: self.give(box, name not in ("link", "remove")), held))
-            if not all(back):
-                code = 1
-            self.took(name, began)
-        print(f"{name}: {'done' if not code else 'BROKEN OFF'} after {(time.monotonic() - began) / 60:.1f} minutes", flush=True)
+                given = pool.map(lambda box: self.give(box, name not in ("link", "remove"), said["why"]), held)
+                back.update(zip((box.name for box in held), given, strict=True))
+            self.took(name, began, said)
+        if not all(back.values()):
+            code = 1
+        if code != TAKEN:
+            print(f"{name}: {'done' if not code else 'BROKEN OFF'} after {(time.monotonic() - began) / 60:.1f} minutes", flush=True)
         return code
 
-    def took(self, name, began):
+    def took(self, name, began, said):
         blocks = self.read("blocks") if (self.records / "blocks.json").exists() else {}
-        self.keep("blocks", {**blocks, name: round((time.monotonic() - began) / 60, 4)})
+        self.keep("blocks", {**blocks, name: {"minutes": round((time.monotonic() - began) / 60, 4), **said}})
 
-    def give(self, box, stop):
+    def give(self, box, stop, why):
         """Whether the pair is stopped on the box and its lock is given back. A lock that stays says that the box is not free."""
         try:
-            if box.timed("give", GIVE_BACK_S - 2 * GRACE_S, stop=stop)["released"]:
+            if box.timed("give", GIVE_BACK_S - 2 * GRACE_S, stop=stop)["released"] is True:
                 return True
-            print(f"{box.name}: NOT GIVEN BACK: the lock is not this night's")
-        except (Broken, OSError, ValueError, KeyError) as error:
-            print(f"{box.name}: NOT GIVEN BACK: {error}")
+            why.append(f"{box.name}: NOT GIVEN BACK: the lock is not this night's")
+        except (Broken, OSError, ValueError, KeyError, TypeError) as error:
+            why.append(f"{box.name}: NOT GIVEN BACK: {error}")
+        print(why[-1])
         return False
 
     def link(self):
@@ -557,7 +565,7 @@ class Night:
     def gate(self, name):
         """What must hold before the next block may start: the cable's numbers before a half is loaded."""
         records = {name: self.read(name) for name in ("kit", "halves", "interface", "link", "switch off")} if name == "link" else {}
-        said = advisor_pair_judge.judge(records, advisor_pair_judge.TRIAL if records else ())
+        said = advisor_pair_judge.judge(records, advisor_pair_judge.GATE if records else ())
         missed = {rule: what for rule, (holds, what) in said.items() if not holds}
         if missed:
             print(f"after {name}: {missed}; no half is loaded")

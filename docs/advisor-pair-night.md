@@ -23,7 +23,7 @@ This is one answer. It says that the chain works, not how good the advisor is: t
 | continue | A session's hook ends with 0 and shows “The advisor did not answer. Continuing without advice.” |
 | recovery | Only the back half is started again. The front finds it, and the same question gets the same text as before the loss. |
 | removed | `remove` succeeds, and both boxes are as before the first command: settings byte for byte, service, firewall, programs and the night's own scheduled task included. A session asks nobody. The model, two empty lock files and a record that says that nothing is set up stay by design. |
-| blocks | No block held the boxes longer than its own minutes in the table below. |
+| blocks | Each block did its work, gave the locks of both boxes back, and held them no longer than its own minutes in the table below. |
 
 Each rule ends as `PASS`, `FAIL`, or `OPEN` when the records do not say. A command that did not end with a whole number, such as one that ran out of time, is `OPEN`; one that failed is `FAIL`. The night is `PASS` only when all 16 are, and all records name the same night. Beside the verdict stand the digests of the kit, the program, the probe, the pack, the reference and the two halves' verdicts.
 
@@ -95,7 +95,7 @@ Only what is proved to be the night's own is ended, removed or given back:
 
 What is proved to be somebody else's goes on, does not hold the lock, and is named, so the night does not pass. What cannot be proved while the lock is still the night's keeps the lock and ends as `stuck`.
 
-- `trial` instead of `all` shows this on the real boxes without a GPU: it runs the block `link`, goes silent, and looks whether both boxes come back alone. At most 35 minutes.
+- `trial` instead of `all` shows this on the real boxes without a GPU: it runs the block `link`, goes silent, and looks whether both boxes come back alone. The rules halves, wire, link, switch and blocks judge it. At most 35 minutes.
 - `remove` brings both boxes back now, for a person who comes back after the controlling host went away, or after `stuck`.
 
 ## What this does not show
