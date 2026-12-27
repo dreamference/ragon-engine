@@ -11,7 +11,8 @@ target_link_libraries(ragon_stage_model PUBLIC ragon_prefix_kv Threads::Threads)
 # keeps out of this build are still in CTest, as Skipped, so that nobody reads a green run as complete; a build that never
 # runs CTest names them when its configuration ends. tests/advisor_tests_named.py keeps the list whole.
 set(_advisor_tests advisor_admission advisor_packed_load advisor_packed_ops advisor_packed_scripts advisor_pair
-    advisor_pair_night advisor_pair_switch link_probe_cli ragon-packed-chain-tests ragon-packed-half-tests ragon-packed-half-tests-long)
+    advisor_pair_night advisor_pair_switch link_probe_cli ragon-packed-chain-tests ragon-packed-half-tests ragon-packed-half-tests-long
+    windows_memory)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   list(APPEND _advisor_tests advisor_pair_recovery)
 endif()
@@ -66,6 +67,15 @@ endif()
 add_library(ragon_pair STATIC src/advisor/admission.cpp src/advisor/pair.cpp src/advisor/pair_run.cpp
                               src/advisor/reuse.cpp)
 target_link_libraries(ragon_pair PUBLIC ragon_link ragon_stage_model)
+# On Windows the test asks the system; elsewhere the stand-ins of its two headers answer.
+add_executable(ragon-windows-memory-tests tests/windows_memory_tests.cpp)
+target_link_libraries(ragon-windows-memory-tests PRIVATE ragon_pair)
+if(WIN32)
+  target_link_libraries(ragon-windows-memory-tests PRIVATE psapi)
+else()
+  target_include_directories(ragon-windows-memory-tests PRIVATE tests/advisor_fixture/windows)
+endif()
+add_test(NAME windows_memory COMMAND ragon-windows-memory-tests)
 add_library(ragon_packed_half STATIC src/advisor/packed_half.cpp)
 target_link_libraries(ragon_packed_half PUBLIC ragon_pair)
 add_executable(ragon-packed-load-tests tests/packed_load_tests.cpp)
