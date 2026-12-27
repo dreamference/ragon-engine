@@ -404,7 +404,7 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk, bool 
     if (gpu.refusal) fail(gpu.refusal);
     if (!gpu.ane && !std::getenv("RAGON_METAL_ANE")) {
       ane_mode_ = 0;
-      ane_note_ = "Neural Engine split off by default on this GPU: its greedy text matches the reference only without it "
+      ane_note_ = "Neural Engine split off by default on this GPU tile layout "
                   "(RAGON_METAL_ANE=1 turns it on)";
       std::fprintf(stderr, "metal model: %s\n", ane_note_.c_str());
     }
