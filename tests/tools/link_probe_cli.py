@@ -12,6 +12,8 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import ports
+
 PROBE, KEYGEN = sys.argv[1:3]
 del sys.argv[1:]
 
@@ -136,6 +138,29 @@ class LinkProbe(unittest.TestCase):
         done = subprocess.run(most, capture_output=True, text=True, timeout=40)
         self.assertEqual(done.returncode, 2, done.stderr)  # taken: it goes on to look for the other side
         self.assertIn("no connection", done.stdout)
+
+    def test_a_taken_port(self):
+        """The probe has nothing to load: it ends at once, names the port, and the port's holder keeps it."""
+        with ports.held() as port:
+            for address in (f"127.0.0.1:{port}", str(port)):
+                with self.subTest(address=address):
+                    code, _, said = ports.run([PROBE, "serve", "--listen", address, *self.side(1)], None, 20, "^serving")
+                    self.assertEqual(code, 2, said)
+                    self.assertRegex(said, f"cannot listen on .* port {port}: .")
+
+    def test_no_free_port(self):
+        argv = ports.one_port([PROBE, "serve", "--listen", "127.0.0.1:0", *self.side(1)])
+        if not argv:
+            self.skipTest("this system gives a test no network of its own")
+        code, _, said = ports.run(argv, None, 20, "^serving")
+        self.assertEqual(code, 2, said)
+        self.assertIn("cannot listen on 127.0.0.1 port 0: ", said)
+
+    @unittest.expectedFailure  # bug #4956: the refusal does not say what to do
+    def test_a_refusal_says_what_to_do(self):
+        with ports.held() as port:
+            _, _, said = ports.run([PROBE, "serve", "--listen", str(port), *self.side(1)], None, 20, "^serving")
+        self.assertRegex(said, ports.REMEDY)
 
     def test_a_closed_port(self):
         with socket.socket() as held:  # bound and not listening: no other program gets the port

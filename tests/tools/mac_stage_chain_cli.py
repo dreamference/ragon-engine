@@ -22,6 +22,8 @@ import unittest
 from contextlib import suppress
 from pathlib import Path
 
+import ports
+
 FIXTURE, KEYGEN, FIXTURES = sys.argv[1:4]
 BUILT = sys.argv[4] if len(sys.argv) > 4 else None
 del sys.argv[1:]
@@ -593,6 +595,58 @@ class MacChain(unittest.TestCase):
                 self.assertEqual((failure["prompt_id"], failure["error"]), ("t0", "protocol_error"))
                 self.assertIn("the GPU stopped", str(failure))
                 self.end()
+
+    def taken(self, stage, **changes):
+        """(port, what it said) of a stage told to listen on a port that another program holds."""
+        with ports.held() as port:
+            proc = self.start(stage, listen=changes.pop("listen", "127.0.0.1:{}").format(port), **changes)
+            code, out, err = self.ends(proc)
+        self.assertEqual((code, out), (1, []), err)
+        self.assertRegex(err, f"cannot listen on .* port {port}: .")
+        self.assertNotIn("listening on port", err)
+        return port, err
+
+    def test_a_taken_port_ends_the_stage(self):
+        self.listening(2, self.start(2))
+        for stage in (2, 1):
+            for listen in ("127.0.0.1:{}", "{}"):
+                with self.subTest(stage=stage, listen=listen):
+                    self.taken(stage, listen=listen)
+
+    @unittest.expectedFailure  # bug #4956: the refusal does not say what to do
+    def test_a_taken_port_is_refused_with_what_to_do(self):
+        self.assertRegex(self.taken(2)[1], ports.REMEDY)
+
+    @unittest.expectedFailure  # bug #4956: the port is taken after the load
+    def test_a_taken_port_is_refused_before_the_load(self):
+        self.assertNotIn(" loaded in ", self.taken(2)[1])
+
+    def test_a_number_that_is_no_port_is_refused(self):
+        for stage, option in ((2, "listen"), (0, "peer")):
+            for port in ("65536", "70000", "-1", "80x", ""):
+                with self.subTest(option=option, port=port):
+                    self.refused(stage, 64, f"--{option} takes an address with a port", **{option: f"127.0.0.1:{port}"})
+
+    def test_no_free_port_ends_the_stage(self):
+        argv = ports.one_port([BUILT or FIXTURE, *self.arguments(2)])
+        if not argv:
+            self.skipTest("this system gives a test no network of its own")
+        code, _, said = ports.run(argv, {**os.environ, SWITCH: "1"}, START_S, "listening on port")
+        self.assertEqual(code, 1, said)
+        self.assertIn("cannot listen on 127.0.0.1 port 0: ", said)
+
+    @unittest.expectedFailure  # bug #4956: the last stage waits for ever
+    def test_a_chain_without_its_middle_ends(self):
+        """Stage 0 gives up after its wait. The last stage has loaded and listens, and nobody will dial it."""
+        last = self.start(2, up_wait=2)
+        self.listening(2, last)
+        self.taken(1)
+        self.assertEqual(self.ends(self.start(0, up_wait=2))[0], 3)
+        try:
+            code = last.wait(timeout=12)
+        except subprocess.TimeoutExpired:
+            self.fail("the last stage is still there, with its model loaded, six times the start-up wait later")
+        self.assertGreater(code, 0)
 
     def test_a_stage_ends_clean(self):
         stages = self.serve()

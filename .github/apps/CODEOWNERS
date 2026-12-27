@@ -245,3 +245,8 @@
 /tests/server/tiny_kv_fp8.py @dreamference/engine
 /tests/temp_dir.hpp @dreamference/engine
 /tests/temp_dir_check.cmake @dreamference/engine
+/cmake/serve_ports_test.cmake @dreamference/engine
+/tests/cuda_standin.cpp @dreamference/engine
+/tests/cuda_standin.map @dreamference/engine
+/tests/serve_ports_test.py @dreamference/engine
+/tests/tools/ports.py @dreamference/engine

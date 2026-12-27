@@ -15,6 +15,7 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import ports
 from packed_fixture import half
 from packed_half import COMMITTED, TOKENS
 
@@ -175,6 +176,15 @@ def stage_lost(chain):
     return "a stage lost in the prompt and in the decode steps fails that answer only; the next is right, and the link's state is said each time"
 
 
+def port_taken(chain):
+    """Stage 1's port belongs to another program: it ends, names the port, and does not say that it listens."""
+    with ports.held() as port:
+        serve = [chain.probe, "serve", chain.root / "pack1", chain.pins[1], f"127.0.0.1:{port}", chain.root / "b", chain.root / "a.pub"]  # fmt: skip
+        code, _, said = ports.run(serve, None, 20, "listening")
+        assert code == 1 and f"cannot listen on 127.0.0.1 port {port}: " in said, (code, said)
+    return "a stage whose port is taken ends and names it"
+
+
 def references(chain):
     with zipfile.ZipFile(COMMITTED) as archive:
         archive.extractall(chain.root / "references")
@@ -200,7 +210,7 @@ def main():
         silent.start()
         try:
             with ThreadPoolExecutor() as pool:
-                for said in pool.map(lambda case: case(chain), (references, over_the_link, stage_lost)):
+                for said in pool.map(lambda case: case(chain), (references, over_the_link, stage_lost, port_taken)):
                     print(said)
         finally:
             silent.cancel()

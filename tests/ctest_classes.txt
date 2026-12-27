@@ -205,3 +205,5 @@ host validate_selftest
 gpu vision
 host vision_input
 gpu w0
+host metal_ports
+host serve_ports

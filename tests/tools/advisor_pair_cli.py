@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import select
+import shutil
 import socket
 import struct
 import subprocess
@@ -17,6 +18,8 @@ from contextlib import ExitStack, suppress
 from functools import partial
 from pathlib import Path
 from unittest import mock
+
+import ports
 
 BINARY, KEYGEN, WINDOWS_BINARY = sys.argv[1:4]
 del sys.argv[1:4]
@@ -1060,6 +1063,114 @@ class StageCli(unittest.TestCase):
                 self.assertEqual((rc, [json.loads(line)["ids"] for line in lines]), (0, [self.expected(4)] * 3), stderr)
                 before = self.check_free(before)
                 self.assertIsNone(last.poll())
+
+    def taken(self, count, stage, address="127.0.0.1:{}", up_wait=8, before=(), **switches):
+        """(launch, port, exit code, what it said) of a stage told to listen on a port that another program holds. The
+        stages in `before` are started first."""
+        cuts = {2: [2], 3: [1, 3]}[count]
+        launch = self.launcher(self.stores(count, "full"), cuts, shared=count > 2, up_wait=up_wait)
+        for other in before:
+            self.listening(launch(other))
+        with ports.held() as port:
+            env = {**(PAIR_ON if count > 2 else OFF), **switches}
+            proc = launch(stage, "--listen", address.format(port), switches=env)
+            _, stderr = proc.communicate(timeout=20)
+        return launch, port, proc.returncode, stderr
+
+    def test_a_taken_port_ends_the_stage(self):
+        for name, count, stage, before in (("pair", 2, 1, ()), ("last", 3, 2, ()), ("middle", 3, 1, (2,))):
+            for address in ("127.0.0.1:{}", "{}"):
+                with self.subTest(stage=name, address=address):
+                    freed = self.root / "freed"
+                    _, port, code, said = self.taken(count, stage, address, before=before, FIXTURE_FREED=str(freed))
+                    self.end_stages()
+                    for directory in self.root.glob("stage*"):
+                        shutil.rmtree(directory)
+                    self.assertEqual(code, 2, said)
+                    self.assertRegex(said, f"cannot listen on .* port {port}: .")
+                    self.assertNotIn("listening on port", said)
+                    self.assertTrue(freed.exists(), "the model was loaded and not freed")
+                    freed.unlink()
+
+    @unittest.expectedFailure  # bug #4956: the refusal does not say what to do
+    def test_a_taken_port_is_refused_with_what_to_do(self):
+        _, _, _, said = self.taken(2, 1)
+        self.assertRegex(said, ports.REMEDY)
+
+    @unittest.expectedFailure  # bug #4956: the port is taken after the load
+    def test_a_taken_port_is_refused_before_the_load(self):
+        _, port, _, said = self.taken(2, 1, FIXTURE_FORBID_LOAD="1")
+        self.assertIn(f"port {port}", said)
+
+    @unittest.expectedFailure  # bug #4958: the number is not checked
+    def test_a_number_that_is_no_port_is_refused(self):
+        """70000 is not the port 4464, for the stage that listens or for the one that dials."""
+        launch = self.launcher(self.stores(2, "full"), [2], shared=False, up_wait=1)
+        for stage, flag in ((1, "--listen"), (0, "--peer")):
+            for port in ("65536", "70000", "-1", "80x"):
+                with self.subTest(flag=flag, port=port):
+                    code, _, said = self.ended(launch(stage, flag, f"127.0.0.1:{port}"))
+                    self.assertIsNotNone(code, said)
+                    self.assertIn(code, (2, 64), said)
+                    self.assertIn(flag, said)
+
+    def ended(self, proc, limit=10):
+        """(exit code, seconds, what it said); the code is None for a stage that listens, or is still there at the limit."""
+        begin, said = time.monotonic(), ""
+        timer = threading.Timer(limit, proc.kill)
+        timer.start()
+        for line in proc.stderr:
+            said += line
+            if "listening on port" in line:
+                proc.kill()
+        code = proc.wait()
+        timer.cancel()
+        return None if code == -9 else code, time.monotonic() - begin, said
+
+    def test_no_free_port_ends_the_stage(self):
+        launch = self.launcher(self.stores(2, "full"), [2], shared=False)
+        with mock.patch.object(subprocess, "Popen", self.on_one_port):
+            proc = launch(1)
+        code, _, said = self.ended(proc, 30)
+        self.assertEqual(code, 2, said)
+        self.assertIn("cannot listen on 127.0.0.1 port 0: ", said)
+
+    def on_one_port(self, argv, popen=subprocess.Popen, **options):
+        with mock.patch.object(subprocess, "Popen", popen):
+            argv = ports.one_port(argv)
+        if not argv:
+            self.skipTest("this system gives a test no network of its own")
+        return popen(argv, **options)
+
+    def test_the_other_half_ends_too(self):
+        """Stage 1 cannot have its port: stage 0 says so and ends, whether the port's holder answers it or nobody does."""
+        launch, _, code, said = self.taken(2, 1, up_wait=3)
+        self.assertEqual(code, 2, said)
+        with ports.held() as port:
+            for peer in (f"127.0.0.1:{port}", launch(0).args[-1]):
+                with self.subTest(peer=peer):
+                    code, seconds, said = self.ended(launch(0, "--peer", peer), 40)
+                    self.assertEqual(code, 3, said)
+                    self.assertIn("the link is still down after 3s: ", said)
+                    print(f"stage 0 without its stage 1: exit {code} after {seconds:.1f} s of a wait of 3 s")
+
+    @unittest.expectedFailure  # bug #4956: it waits once for each question
+    def test_the_other_half_waits_once(self):
+        launch, _, _, _ = self.taken(2, 1, up_wait=3)
+        code, seconds, said = self.ended(launch(0), 40)
+        self.assertEqual(code, 3, said)
+        self.assertLess(seconds, 6, f"three questions, each with a wait of its own:\n{said}")
+
+    @unittest.expectedFailure  # bug #4956: the last stage waits for ever
+    def test_a_chain_without_its_middle_ends(self):
+        """The last stage has loaded and listens when the middle one cannot have its port. Nobody will dial it."""
+        self.taken(3, 1, up_wait=2, before=(2,))
+        last = self.stages[0]
+        try:
+            code = last.wait(timeout=12)
+        except subprocess.TimeoutExpired:
+            self.fail("the last stage is still there, with its model loaded, six times the start-up wait later")
+        self.assertGreater(code, 0)
 
     def refused(self, launch, stage, *extra, code=2, **options):
         proc = launch(stage, *extra, **options)
