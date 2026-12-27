@@ -14,15 +14,16 @@ int main() {
       ++fails;
     }
   };
-  // every layout probe_layouts returns with every family gpu_family can answer: these three serve, the rest is refused
+  // every layout probe_layouts returns with every family gpu_family can answer: only the listed pairs serve
   for (int layout : {-1, 0, 1})
     for (int family = 0; family <= 20; ++family) {
       const GpuSupport g = gpu_support(layout, family);
       const std::string who = "layout " + std::to_string(layout) + ", family " + std::to_string(family);
-      const bool m5 = layout == 0 && family == 10, m3 = layout == 0 && family == 9, m2 = layout == 1 && family == 8;
-      if (m5 || m3 || m2) {
+      const bool single_tile = layout == 0 && (family == 9 || family == 10);
+      const bool pair_tile = layout == 1 && (family == 8 || family == 9);
+      if (single_tile || pair_tile) {
         check(!g.refusal, who + " serves");
-        check(g.ane == !m2, who + (m2 ? " starts with the Neural Engine split off" : " keeps the Neural Engine split on"));
+        check(g.ane == single_tile, who + " has the expected Neural Engine default");
       } else {
         check(g.refusal && std::string(g.refusal).find("not supported by Ragon's Metal engine") != std::string::npos,
               who + " is refused in plain words");
