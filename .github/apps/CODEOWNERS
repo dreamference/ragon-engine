@@ -288,3 +288,4 @@
 /tests/serve_held_tests.cpp @dreamference/engine
 /tests/tools/ports.py @dreamference/engine
 /tests/windows_memory_tests.cpp @dreamference/engine
+/tests/link_certificate_tests.cpp @dreamference/engine

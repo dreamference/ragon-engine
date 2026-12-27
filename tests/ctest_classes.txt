@@ -99,6 +99,7 @@ host layers
 host layers_selftest
 host left
 host link
+host link_certificate
 host load_memory_ckpts
 host load_memory_decode
 host load_memory_drafter

@@ -11,8 +11,8 @@ target_link_libraries(ragon_stage_model PUBLIC ragon_prefix_kv Threads::Threads)
 # keeps out of this build are still in CTest, as Skipped, so that nobody reads a green run as complete; a build that never
 # runs CTest names them when its configuration ends. tests/advisor_tests_named.py keeps the list whole.
 set(_advisor_tests advisor_admission advisor_packed_load advisor_packed_ops advisor_packed_scripts advisor_pair
-    advisor_pair_night advisor_pair_switch link_probe_cli ragon-packed-chain-tests ragon-packed-half-tests ragon-packed-half-tests-long
-    windows_memory)
+    advisor_pair_night advisor_pair_switch link_certificate link_probe_cli ragon-packed-chain-tests
+    ragon-packed-half-tests ragon-packed-half-tests-long windows_memory)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   list(APPEND _advisor_tests advisor_pair_recovery)
 endif()
@@ -64,6 +64,9 @@ if(WIN32)
   target_compile_definitions(ragon_link PUBLIC WIN32_LEAN_AND_MEAN NOMINMAX)
   target_link_libraries(ragon_link PUBLIC ws2_32)
 endif()
+add_executable(ragon-link-certificate-tests tests/link_certificate_tests.cpp)  # on Windows too
+target_link_libraries(ragon-link-certificate-tests PRIVATE ragon_link)
+add_test(NAME link_certificate COMMAND ragon-link-certificate-tests)
 add_library(ragon_pair STATIC src/advisor/admission.cpp src/advisor/pair.cpp src/advisor/pair_run.cpp
                               src/advisor/reuse.cpp)
 target_link_libraries(ragon_pair PUBLIC ragon_link ragon_stage_model)
