@@ -12,6 +12,7 @@
 #if RAGON_MINI_HTTP
 #include "serve/mini_http.hpp"
 #else
+#include <folly/io/async/AsyncServerSocket.h>
 #include <proxygen/httpserver/HTTPServer.h>
 #endif
 
@@ -26,8 +27,15 @@ inline void serve_held(link::HeldPort& held, const std::string& host, proxygen::
                        const std::function<void()>& serving) {
   std::vector<proxygen::HTTPServer::IPConfig> addresses = {
       {folly::SocketAddress(host, held.port(), true), proxygen::HTTPServer::Protocol::HTTP}};
+#if RAGON_MINI_HTTP
   options.useExistingSocket(held.socket());
   held.release();  // the socket is the options' from here on, then the server's
+#else  // proxygen's overload for a number takes the socket and may throw after that: nobody could tell who closes it
+  folly::AsyncServerSocket::UniquePtr listener(new folly::AsyncServerSocket);
+  listener->useExistingSocket(folly::NetworkSocket::fromFd(static_cast<int>(held.socket())));
+  held.release();  // the listener's from here on: it closes it if anything below throws
+  options.useExistingSocket(std::move(listener));
+#endif
   proxygen::HTTPServer server(std::move(options));
   std::exception_ptr refused, failed;
   try {

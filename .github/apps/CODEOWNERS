@@ -266,4 +266,5 @@
 /tests/cuda_standin.cpp @dreamference/engine
 /tests/cuda_standin.map @dreamference/engine
 /tests/serve_ports_test.py @dreamference/engine
+/tests/serve_held_tests.cpp @dreamference/engine
 /tests/tools/ports.py @dreamference/engine
