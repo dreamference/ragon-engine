@@ -5462,9 +5462,9 @@ void test_admit_order() {
   }
   {
     RawStage0 r(1 << 20, never(p));  // two places
-    auto far = long_p;
-    far[64] = kModel.vocab;
-    const Code id = code_of(r, 1, 0, flag::kResume, bytes_of(drafted_offer(65, {}, far, 3)));
+    auto outside = long_p;
+    outside[64] = kModel.vocab;
+    const Code id = code_of(r, 1, 0, flag::kResume, bytes_of(drafted_offer(65, {}, outside, 3)));
     const Code length = code_of(r, 2, 0, flag::kResume, bytes_of(drafted_offer(65, {}, long_p, 3)));
     const Code driver = code_of(r, 3, 0, flag::kResume, bytes_of(drafted_offer(30, {}, p, 2, 29)));
     for (uint32_t s : {4u, 5u}) r.send(Kind::Open, s, 0, 0, open_payload(p, 0, 4096));
