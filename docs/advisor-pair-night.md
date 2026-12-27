@@ -62,7 +62,7 @@ A name that is missing, unknown, empty or still to fill is refused, so the setti
 
 ## The night
 
-`python3 scripts/advisor_pair_night.py KIT RECORDS all` looks at both boxes first and changes nothing. It refuses to start when RECORDS is not empty, when the programs are not the kit's, when `work` is there already, or when a box has a pair, its firewall rule, its files or a running half. When another job has a box it ends with 75.
+`python3 scripts/advisor_pair_night.py KIT RECORDS all` looks at both boxes first and changes nothing. It refuses to start when RECORDS is not empty, when the programs are not the kit's, when `work` is there already, or when a box has a pair, its firewall rule, its files or a running half. When another job has a box it ends with 75. The first file in RECORDS belongs to one night: a second start with the same RECORDS is refused and changes nothing of the first.
 
 Then each box gets its record of the night and its guard, five blocks run with two minutes between them, and the judge follows. Each block takes both boxes' locks, and gives them back only when the pair has stopped. After `link` its four rules must hold, or no half is loaded.
 
