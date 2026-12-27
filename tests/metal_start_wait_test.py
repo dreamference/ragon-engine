@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The Metal server's --start-wait-seconds flag: when a plan fits physical memory but exceeds what is currently
 available, the start waits that many seconds for memory and then exits 3 with '(after waiting N s)'; with 0 it
-refuses at once without waiting.
+refuses at once without waiting. A start whose port is taken is refused before it waits.
 
     python3 tests/metal_start_wait_test.py SERVER [--model DIR [--draft DIR]]      (ctest: metal_start_wait)
 """
@@ -43,8 +43,9 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
-def run_start(server_bin: str, base_args: list[str], reserve_mb: int, wait_s: int, env: dict[str, str]):
-    argv = [server_bin, *base_args, "--port", str(free_port()),
+def run_start(server_bin: str, base_args: list[str], reserve_mb: int, wait_s: int, env: dict[str, str],
+              port: int | None = None):
+    argv = [server_bin, *base_args, "--port", str(port or free_port()),
             "--host-reserve-mb", str(reserve_mb), "--start-wait-seconds", str(wait_s)]
     t0 = time.monotonic()
     res = subprocess.run(argv, env=clean_env(env), capture_output=True, text=True, timeout=wait_s + 15)
@@ -88,6 +89,13 @@ def run_case(server_bin: str, model_dir: Path, draft_dir: Path | None, real_mode
     assert "ragon-serve: waiting for memory:" in outw and f", {wait_s} s left" in outw, outw
     assert f"(after waiting {wait_s} s)" in outw, outw
     assert "loaded in" not in outw and "listening on" not in outw, outw
+
+    # 3. The same start beside a program that has its port: refused at once, with the port and not the memory.
+    with socket.create_server(("127.0.0.1", 0)) as taken:
+        port = taken.getsockname()[1]
+        rcp, dtp, outp = run_start(server_bin, base_args, reserve_mb, wait_s, env, port)
+    assert rcp > 0 and f"cannot listen on 127.0.0.1 port {port}: " in outp, f"rc={rcp} out={outp}"
+    assert dtp < wait_s and "waiting for memory:" not in outp, f"dt={dtp:.2f}s out={outp}"
 
 
 def main() -> int:

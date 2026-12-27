@@ -33,14 +33,18 @@ GOOD = f"00-{TRACE}-{PARENT}-01"
 CASES = [(path, {"temperature": 0, **body}, 400 if code == 404 else code, how) for path, body, code, how in WAYS]
 
 
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
 class Run:
     """One run of the server on the model of `root`."""
 
     def __init__(self, root, *flags):
         self.log = root / "serve.log"
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            self.port = s.getsockname()[1]
+        self.port = free_port()
         env = {name: value for name, value in os.environ.items() if not name.startswith("RAGON_")}
         with open(self.log, "w") as out:
             self.proc = subprocess.Popen(
@@ -248,7 +252,7 @@ def without_a_writer_the_answers_go_on(root, writer):
 
 
 def an_endpoint_no_socket_can_have_is_refused_at_start(root, writer):
-    done = subprocess.run([sys.argv[1], "--model", root / "model", "--port", "1", "--host-reserve-mb", "0",
+    done = subprocess.run([sys.argv[1], "--model", root / "model", "--port", str(free_port()), "--host-reserve-mb", "0",
                            "--sessions", "1", "--max-context", "256", "--telemetry", "/" + "x" * 200],
                           capture_output=True, text=True, timeout=30)
     assert done.returncode == 2 and "ragon-serve: --telemetry takes" in done.stderr, (done.returncode, done.stderr[-300:])

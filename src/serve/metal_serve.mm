@@ -1724,6 +1724,12 @@ int main(int argc, char** argv, char** envp) try {
     plan.weights = checkpoint_bytes(model_dir) + checkpoint_bytes(draft_dir) + checkpoint_bytes(head_dir);
     plan.per_session = ragon::metal::session_bytes(shape, max_ctx, snaps);
     plan.scratch = kMetalScratchBytes;
+    if (in_addr v4{}; inet_pton(AF_INET, host.c_str(), &v4) != 1) {
+      std::fprintf(stderr, "--host %s: not an IPv4 address\n", host.c_str());
+      return 2;
+    }
+    // Before the wait for memory and the load: a taken port costs neither.
+    ragon::link::HeldPort held(host, port, "--port", ragon::link::Addresses::first);
     long avail = host_available_mb();
     const StartWaitIo wait_io{host_available_mb, [] { std::this_thread::sleep_for(std::chrono::seconds(1)); },
                               [](const std::string& line) { std::fprintf(stderr, "ragon-serve: %s\n", line.c_str()); }};
@@ -1791,12 +1797,6 @@ int main(int argc, char** argv, char** envp) try {
       S.repetition = r;
     }
 
-    if (in_addr v4{}; inet_pton(AF_INET, host.c_str(), &v4) != 1) {
-      std::fprintf(stderr, "--host %s: not an IPv4 address\n", host.c_str());
-      return 2;
-    }
-    // Before the load: a taken port costs none.
-    ragon::link::HeldPort held(host, port, "--port", ragon::link::Addresses::first);
     Tokenizer tok(model_dir + "/tokenizer.json", pretokenizer == "production" ? ragon::kProductionPretokenizer : "");
     S.tok = &tok;
     Specials sp;
