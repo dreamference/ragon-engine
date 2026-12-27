@@ -24,6 +24,10 @@ int main() {
       if (single_tile || pair_tile) {
         check(!g.refusal, who + " serves");
         check(g.ane == single_tile, who + " has the expected Neural Engine default");
+        // the start's note gives the M2's measured reason to the M2 only
+        const std::string why = g.ane_off ? g.ane_off : "";
+        check(why == (single_tile ? "" : family == 8 ? "its greedy text matches the reference only without it" : "untested on M3 and M4"),
+              who + " says why the split is off");
       } else {
         check(g.refusal && std::string(g.refusal).find("not supported by Ragon's Metal engine") != std::string::npos,
               who + " is refused in plain words");

@@ -439,7 +439,7 @@ class Model {
   double gtp_[3] = {0, 0, 0};  // RAGON_METAL_PROF=3: the chunked kernels apart (measurement only)
   long gtn_ = 0;
   int gdn_min_ = 64;  // chunk sizes from which the chunked recurrence runs; 0 = never
-  // Neural Engine feed-forward slice (default by GPU and tile layout, gpu_support.hpp; RAGON_METAL_ANE=0 turns it off, 1 on, "fail" forces every compile to
+  // Neural Engine feed-forward slice (on by default except with the pair tile layout, gpu_support.hpp; RAGON_METAL_ANE=0 turns it off, 1 on, "fail" forces every compile to
   // fail): the last ane_ne_ intermediate channels of layer-major prefill chunks run on the ANE while the GPU does the
   // rest. On by default because 39 SWE-bench tasks solved 28 with it against 25-27 without (M5 Max, 3584 channels).
   int ane_mode_ = 1;  // 0 off, 1 on, 2 on with the compile forced to fail

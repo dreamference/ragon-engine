@@ -404,8 +404,7 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk, bool 
     if (gpu.refusal) fail(gpu.refusal);
     if (!gpu.ane && !std::getenv("RAGON_METAL_ANE")) {
       ane_mode_ = 0;
-      ane_note_ = "Neural Engine split off by default on this GPU tile layout "
-                  "(RAGON_METAL_ANE=1 turns it on)";
+      ane_note_ = std::string("Neural Engine split off by default on this GPU: ") + gpu.ane_off + " (RAGON_METAL_ANE=1 turns it on)";
       std::fprintf(stderr, "metal model: %s\n", ane_note_.c_str());
     }
     // RAGON_METAL_FLASH_LAY=0|1 forces a variant (to reproduce a mismatch; the start-up self-check then judges it)
