@@ -6,6 +6,8 @@
 # The program refuses a rise of shared memory because on Windows a GPU block that does not fit goes there without an
 # error, and then runs slowly. Four pinned upload windows of 64 MiB belong there; each may cost its own size and no more.
 # What the GPU runtime takes for itself has a bound of its own, 8 MiB, which this measurement confirms or replaces.
+# Each `start` and `load` must show `window 1` to `window 4` once each, in that order, between packed_start and the device
+# block. A window that is missing, twice, elsewhere or unreadable was not measured, and then no rule is named.
 # -Load also allocates one block of that many GiB, as a half does: only on a box with 96 GiB set aside for the GPU.
 #
 # The last line is `rule=X`. The table was written before any of these readings:
@@ -14,7 +16,8 @@
 #   C  a device block adds shared memory, a larger one more: the weights need one step of their own with a measured bound
 #   D  another step of a load adds shared memory after the start: that use belongs into packed_start()
 #   A  none of these: the rule as it is, with the largest start seen as its bound
-# Exit code: 0 for A, 1 for another rule or a sequence that failed.
+# Exit code: 0 for A, 1 for another rule, a sequence that failed or a window that was not measured.
+# This judges shared memory alone. Whether the box has enough dedicated memory is asked by advisor_packed_half.ps1 -Inventory.
 param([Parameter(Mandatory = $true)][string]$Build, [ValidateRange(0, 96)][int]$Load = 0)
 $ErrorActionPreference = 'Stop'
 $Probe = @('ragon-shared-memory-probe.exe', 'ragon-shared-memory-probe') | ForEach-Object { Join-Path $Build $_ } |
@@ -36,8 +39,24 @@ function Read-Sequence([string[]]$Arguments) {
   }
   foreach ($Line in $Lines) {
     if ($Line -match '^(.+?)\s+shared=(\d+) change=(-?\d+) ') {
-      [pscustomobject]@{ Step = $Matches[1]; Shared = [long]$Matches[2]; Change = [long]$Matches[3] }
+      $Name, $Now, $Rise = $Matches[1], ($Matches[2] -as [long]), ($Matches[3] -as [long])
+      if ($null -ne $Now -and $null -ne $Rise) {
+        [pscustomobject]@{ Step = $Name; Shared = $Now; Change = $Rise }
+        continue
+      }
     }
+    if ($Line -match '^window\b') { [pscustomobject]@{ Step = "unreadable: $Line"; Shared = [long]0; Change = [long]0 } }
+  }
+}
+# One reading of each window, in order, right after the start: anything else leaves a window unmeasured.
+function Test-Windows($Sequence, [string]$Name) {
+  $Steps = @($Sequence | ForEach-Object { $_.Step })
+  $At = [array]::IndexOf($Steps, 'packed_start')
+  $Four = if ($At -ge 0) { @($Steps | Select-Object -Skip ($At + 1) -First 4) -join ', ' }
+  $All = @($Steps | Where-Object { $_ -match '^(unreadable: )?window\b' })
+  if ($Four -cne 'window 1, window 2, window 3, window 4' -or $All.Count -ne 4) {
+    Write-Host "${Name}: not one reading each of window 1 to window 4 after packed_start, but: $($All -join ', ')"
+    $script:Failed = $true
   }
 }
 $Starts = @()
@@ -45,9 +64,13 @@ $Sized = @()
 foreach ($Run in 1..3) {
   foreach ($What in 'bare', 'windows', 'steps') { $null = Read-Sequence @($What) }
   $Starts += , @(Read-Sequence @('start'))
+  Test-Windows $Starts[-1] "start, run $Run"
   $Sized += , @(Read-Sequence @('device'))
 }
-if ($Load) { $Sized += , @(Read-Sequence @('load', "$Load")) }
+if ($Load) {
+  $Sized += , @(Read-Sequence @('load', "$Load"))
+  Test-Windows $Sized[-1] "load $Load"
+}
 $Runs = $Starts + $Sized
 if ($Failed) { 'rule=none'; exit 1 }
 $Rule = 'A'
@@ -92,5 +115,6 @@ foreach ($Group in $Starts, @($Sized[0..2])) {
 if ($Largest -gt 8 * $MiB) { $Rule = 'E' }
 if ($Failed) { $Rule = 'none' }
 "largest start: $Largest bytes"
+'this says nothing about dedicated memory: it is no proof for #203 or #546'
 "rule=$Rule"
 exit [int]($Rule -ne 'A')
