@@ -14,7 +14,7 @@ import pytest
 
 from tiny_recall import (HEAD_DIM, HIDDEN, QUERY_HEADS, RECORDS, SPECIAL, SYMBOLS, VOCAB, Tensors, cycle, prompt,
                          walk, write_drafter, write_target)
-from tiny_server import CLEAN_ENV, first_data, running_server, samples, server_argv
+from tiny_server import CLEAN_ENV, UNTAKEN_PORT, first_data, running_server, samples, server_argv
 
 CONTEXT, SESSIONS, LENGTH, TOKENS = 1024, 8, 512, 60
 FLAGS = ["--sessions", str(SESSIONS), "--batch", str(SESSIONS), "--max-context", str(CONTEXT), "--prefix-kv-mb", "0"]
@@ -439,6 +439,6 @@ def test_a_key_file_without_a_key_stops_the_start(target, tmp_path, contents):
     path = tmp_path / "key"
     if contents is not None:
         path.write_text(contents)
-    done = subprocess.run([*server_argv(target, "--port", "0"), "--api-key-file", str(path)], env=CLEAN_ENV,
+    done = subprocess.run([*server_argv(target, "--port", UNTAKEN_PORT), "--api-key-file", str(path)], env=CLEAN_ENV,
                           capture_output=True, text=True, timeout=30)
     assert done.returncode == 2 and "no key in it" in done.stderr, done.stderr[-500:]

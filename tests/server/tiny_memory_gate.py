@@ -12,7 +12,7 @@ import urllib.request
 import pytest
 
 from tiny_checkpoint import write_checkpoint
-from tiny_server import CLEAN_ENV, running_server, server_argv
+from tiny_server import CLEAN_ENV, UNTAKEN_PORT, running_server, server_argv
 
 # The reserve lies MARGIN_MB above what is available beside the ballast, so the start itself (about 0.5 GB on GB10) only
 # deepens the shortage; letting go of the ballast leaves BALLAST_MB - MARGIN_MB for the start and other processes.
@@ -57,7 +57,7 @@ def post(server, path, body):
 
 
 def test_start_refused(checkpoint):
-    argv = server_argv(checkpoint, "--port", "0", "--sessions", "1", "--max-context", "256", "--no-kv-pages",
+    argv = server_argv(checkpoint, "--port", UNTAKEN_PORT, "--sessions", "1", "--max-context", "256", "--no-kv-pages",
                        "--prefix-kv-mb", "0", "--host-reserve-mb", str(available_mb() + 1024))
     result = subprocess.run(argv, env=CLEAN_ENV, capture_output=True, text=True, timeout=45)
     assert result.returncode == 3, result.stderr[-2000:]

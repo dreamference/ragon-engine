@@ -20,6 +20,9 @@ from conftest import Server
 CLEAN_ENV = {name: value for name, value in os.environ.items()
              if not name.startswith("RAGON_") or name == "RAGON_SERVE_BIN"}
 
+# The port of a start that is refused for another reason, before it takes any port. 0 would be refused itself.
+UNTAKEN_PORT = "1"
+
 
 def server_argv(directory: Path, *flags: str) -> list[str]:
     """RAGON_SERVE_BIN names the built server; a missing one is an error, never a skip."""

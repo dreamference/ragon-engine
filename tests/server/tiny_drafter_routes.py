@@ -9,7 +9,7 @@ import pytest
 
 from tiny_recall import SYMBOLS, prompt, walk, write_drafter, write_target
 from tiny_serve import serve
-from tiny_server import CLEAN_ENV, samples, server_argv
+from tiny_server import CLEAN_ENV, UNTAKEN_PORT, samples, server_argv
 
 # Each drafter always guesses the symbol this many places on, so what is accepted tells whose weights drafted.
 STEPS = {"general": 1, "work": 3, "ask": 5}
@@ -204,6 +204,6 @@ def test_a_wrong_table_stops_the_start(models, tmp_path, routes, extra, error):
     if routes is not None:
         (tmp_path / "routes.json").write_text(json.dumps(routes))
         flags += ["--drafter-routes", tmp_path / "routes.json"]
-    done = subprocess.run(server_argv(models, "--port", "0", *map(str, flags)), env=CLEAN_ENV, capture_output=True,
-                          text=True, timeout=30)
+    done = subprocess.run(server_argv(models, "--port", UNTAKEN_PORT, *map(str, flags)), env=CLEAN_ENV,
+                          capture_output=True, text=True, timeout=30)
     assert (done.returncode, error in done.stderr) == (2, True), done.stderr[-2000:]

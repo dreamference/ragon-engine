@@ -8,7 +8,7 @@ import pytest
 
 from tiny_recall import SYMBOLS, prompt, walk, write_drafter, write_target
 from tiny_serve import serve
-from tiny_server import CLEAN_ENV, samples, server_argv
+from tiny_server import CLEAN_ENV, UNTAKEN_PORT, samples, server_argv
 
 TOKENS = 250
 # The walk over all the symbols is the drafter's first guess each time, so its steps end past the token that is cut at.
@@ -101,6 +101,6 @@ def test_how_a_response_reports_the_cut(servers, name, cut, status, details):
 @pytest.mark.parametrize("flags", [["--repetition-detection", "8,2,5"], ["--repetition-detection", "8,2,1,20"],
                                    ["--repetition-report", "failed"]], ids=["three-numbers", "one-repeat", "report"])
 def test_a_wrong_flag_stops_the_start(model, flags):
-    done = subprocess.run(server_argv(model, "--port", "0", *flags), env=CLEAN_ENV, capture_output=True, text=True,
-                          timeout=30)
+    done = subprocess.run(server_argv(model, "--port", UNTAKEN_PORT, *flags), env=CLEAN_ENV, capture_output=True,
+                          text=True, timeout=30)
     assert done.returncode == 2 and flags[0] in done.stderr, done.stderr[-2000:]
