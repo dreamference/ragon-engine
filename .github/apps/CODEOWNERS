@@ -253,6 +253,7 @@
 /tests/server/tiny_kv_fp8.py @dreamference/engine
 /tests/temp_dir.hpp @dreamference/engine
 /tests/temp_dir_check.cmake @dreamference/engine
+/runs/1092.sh @dreamference/engine
 /runs/4291.sh @dreamference/engine
 /runs/4953.sh @dreamference/engine
 /runs/4956.sh @dreamference/engine
