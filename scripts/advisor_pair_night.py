@@ -175,7 +175,12 @@ class Box:
         return self.timed("run", most, argv=argv, **given)
 
     def admin(self, *words, most=600):
-        return self.run([*self.advisor, *words], most)
+        """The product's own command. One that changes the pair runs only while the setup on the box is this night's."""
+        return self.timed("run" if words == ("status",) else "advise", most, argv=[*self.advisor, *words])
+
+    def started(self):
+        if (done := self.admin("start"))["exit"] != 0:
+            raise Broken(f"{self.name}: start ended with {done['exit']}: {done['out'][-300:]}")
 
     def set_up(self, most=600):
         return self.timed("set_up", most, argv=[*self.advisor, "setup", "--half", str(self.half), "--peer", self.peer])
@@ -415,7 +420,7 @@ class Night:
     def answer(self):
         """The reference's question to the engine itself: the back half as the service runs it, the front half by hand."""
         front, back, reference = self.front, self.back, self.reference()
-        back.admin("start")
+        back.started()
         back.status()
         link = [front.path(front.machine, "link", name) for name in ("link.key", "link.peers")]
         argv = front.engine("--mode", "drive", "--ckpt", front.path(front.state, "model"), "--peer", f"{back.address}:{self.fixed['link_port']}",
@@ -431,7 +436,7 @@ class Night:
     def loss(self):
         """The product's own way: a question, the same one with the back half lost in it, a session, and the way back."""
         front, back = self.front, self.back
-        self.both(lambda box: box.admin("start"))
+        self.both(Box.started)
         self.both(Box.healthy)
         lost, said = {"before": front.ask()}, {}
         began = time.monotonic()
@@ -504,6 +509,8 @@ class Night:
                 box.do("clean")
             elif said[box.name]["state"] != "nothing":
                 print(f"{box.name}: NOT AS BEFORE, and its lock stays: {json.dumps(said[box.name])[:600]}")
+            if said[box.name]["state"] == "returned" and said[box.name]["left"]:
+                print(f"{box.name}: the night has left it; not as before, by somebody else: {said[box.name]['left']}")
         self.keep("after", {name: got["before"] for name, got in self.both(Box.look).items()})
         return whole
 
