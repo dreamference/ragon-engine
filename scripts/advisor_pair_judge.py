@@ -331,8 +331,10 @@ def continues(r):
 
 def recovery(r):
     got = r["recovery"]
-    start, front = command(got["start"], "start"), command(got["front"], "status")
-    need(start["exit"] == 0 and front["exit"] == 0, f"the pair did not come back: {front['out'][-300:]}")
+    need(command(got["start"], "start")["exit"] == 0, f"the lost half was not started: {got['start']['out'][-300:]}")
+    for n, box in enumerate(BOXES):
+        said = command(got[box], f"{box}: status after the restart")
+        need(said["exit"] == 0 and HEALTHY[n] in said["out"], f"{box} did not come back: {said['out'][-300:]}")
     need(got["after"]["status"] == 200, f"no answer after the restart: {got['after']}")
     texts = [loads(a["body"])["choices"][0]["message"]["content"] for a in (r["lost"]["before"], got["after"])]
     need(texts[0] and texts[0] == texts[1], "the same question got another answer after the restart")

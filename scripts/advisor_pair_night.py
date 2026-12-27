@@ -471,8 +471,8 @@ class Night:
         self.keep("lost", {**lost, **said, "status": status, "status_s": status["waited"]})
         self.keep("hook lost", front.session())
         start = back.admin("start")
-        back.healthy()
-        self.keep("recovery", {"start": start, "front": front.healthy(), "after": front.ask()})
+        there = back.healthy()
+        self.keep("recovery", {"start": start, "back": there, "front": front.healthy(), "after": front.ask()})
 
     def remove(self):
         """The product's own removal. That the boxes are as they were is the box's own work, after this block."""
