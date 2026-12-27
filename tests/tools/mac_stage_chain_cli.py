@@ -598,8 +598,9 @@ class MacChain(unittest.TestCase):
 
     def taken(self, stage, **changes):
         """(port, what it said) of a stage told to listen on a port that another program holds."""
-        with ports.held() as port:
-            proc = self.start(stage, listen=changes.pop("listen", "127.0.0.1:{}").format(port), **changes)
+        listen = changes.pop("listen", "127.0.0.1:{}")
+        with ports.held(ports.holder_of(listen)) as port:
+            proc = self.start(stage, listen=listen.format(port), **changes)
             code, out, err = self.ends(proc)
         self.assertEqual((code, out), (1, []), err)
         self.assertRegex(err, f"cannot listen on .* port {port}: .")

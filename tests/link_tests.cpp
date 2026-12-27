@@ -737,8 +737,9 @@ int holder(const char* address, uint16_t* port) {
   return fd;
 }
 
-// A port held from before a load: no program gets it, with SO_REUSEADDR or without, and whoever dials it is refused until
-// it listens. So it is for a first start, and for one after a program whose last connections still linger on the port.
+// A port held from before a load: no program gets it, with SO_REUSEADDR or without, and whoever dials it is refused at once
+// until it listens. So it is for a first start, and for one after a program whose last connections still linger on the
+// port. On macOS another program can get it until it listens (link/port.hpp), and then the start is refused.
 void test_held_port() {
   const auto address = [](uint16_t port) {
     sockaddr_in a{};
@@ -764,6 +765,10 @@ void test_held_port() {
     errno = why;
     return -1;
   };
+  const auto refused = [](uint16_t port, const std::string& why) {
+    return why.starts_with("cannot listen on 127.0.0.1 port " + std::to_string(port) + ": ") &&
+           why.ends_with("; end the program that has this port, or choose another port with --port");
+  };
   const int before = open_sockets();
   uint16_t port = 0;
   for (int start = 0; start < 3; ++start) {
@@ -771,17 +776,19 @@ void test_held_port() {
     HeldPort held("127.0.0.1", port, "--port", Addresses::first);
     expect(held.port() != 0 && (start == 0 || held.port() == port), what + "it has the port");
     port = held.port();
-    expect(!taken_by(port, 0) && !taken_by(port, 1), what + "no other program gets it");
+    const auto dialled = std::chrono::steady_clock::now();
     expect(dial(port) == -1 && errno == ECONNREFUSED, what + "a caller is refused");
+    expect(std::chrono::steady_clock::now() - dialled < Ms(1000), what + "a caller is refused at once");
+#ifndef __APPLE__
+    expect(!taken_by(port, 0) && !taken_by(port, 1), what + "no other program gets it");
     std::string why;
     try {
       HeldPort second("127.0.0.1", port, "--port", Addresses::first);
     } catch (const std::exception& e) {
       why = e.what();
     }
-    expect(why.starts_with("cannot listen on 127.0.0.1 port " + std::to_string(port) + ": ") &&
-               why.ends_with("; end the program that has this port, or choose another port with --port"),
-           what + "a second start is refused with what to do: " + why);
+    expect(refused(port, why), what + "a second start is refused with what to do: " + why);
+#endif
     const int fd = int(held.listen(8)), near = dial(port), far = accept(fd, nullptr, nullptr);
     expect(near >= 0 && far >= 0, what + "a caller is served once it listens");
     close(far);  // the server's side first, so that this connection lingers on its port
@@ -790,6 +797,24 @@ void test_held_port() {
     close(near);
     close(fd);
   }
+#ifdef __APPLE__
+  {
+    uint16_t lost = 0;
+    close(holder("127.0.0.1", &lost));
+    HeldPort held("127.0.0.1", lost, "--port", Addresses::first);
+    const int other = holder("127.0.0.1", &lost);
+    expect(other >= 0, "held port: another program takes it before it listens");
+    std::string why;
+    try {
+      close(int(held.listen(8)));
+    } catch (const std::exception& e) {
+      why = e.what();
+    }
+    expect(refused(lost, why) && why.find(std::strerror(EADDRINUSE)) != std::string::npos,
+           "held port: a port lost before it listens is refused with what to do: " + why);
+    close(other);
+  }
+#endif
   expect(open_sockets() == before, "held port: no socket stays open");
   const auto wrong = [](const char* text) {
     try {

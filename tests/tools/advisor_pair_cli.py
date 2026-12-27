@@ -1071,7 +1071,7 @@ class StageCli(unittest.TestCase):
         launch = self.launcher(self.stores(count, "full"), cuts, shared=count > 2, up_wait=up_wait)
         for other in before:
             self.listening(launch(other))
-        with ports.held() as port:
+        with ports.held(ports.holder_of(address)) as port:
             env = {**(PAIR_ON if count > 2 else OFF), **switches}
             proc = launch(stage, "--listen", address.format(port), switches=env)
             _, stderr = proc.communicate(timeout=20)
@@ -1107,6 +1107,20 @@ class StageCli(unittest.TestCase):
         ports.assert_held(stage, port, loaded, go)
         self.assertIn(f"listening on port {port}", self.listening(stage))
         self.assertEqual(launch(0).wait(timeout=15), 0)
+
+    @unittest.skipUnless(sys.platform == "darwin", "elsewhere no other program gets the port during the load")
+    def test_a_port_lost_during_the_load_ends_the_stage(self):
+        launch = self.launcher(self.stores(2, "full"), [2], shared=False)
+        port, loaded, go = ports.free(), self.root / "loaded", self.root / "go"
+        stage = launch(1, "--listen", f"127.0.0.1:{port}",
+                       switches={**OFF, "RAGON_STANDIN_LOADED": str(loaded), "RAGON_STANDIN_GO": str(go)})
+        ports.wait_loaded(stage, loaded)
+        with socket.create_server(("127.0.0.1", port)):
+            go.touch()
+            code, _, said = self.ended(stage)
+        self.assertEqual(code, 2, said)
+        self.assertRegex(said, f"cannot listen on 127.0.0.1 port {port}: .*in use")
+        self.assertRegex(said, ports.REMEDY)
 
     def test_a_number_that_is_no_port_is_refused(self):
         """70000 is not the port 4464, for the stage that listens or for the one that dials."""

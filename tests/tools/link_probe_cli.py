@@ -141,12 +141,12 @@ class LinkProbe(unittest.TestCase):
 
     def test_a_taken_port(self):
         """The probe has nothing to load: it ends at once, names the port, and the port's holder keeps it."""
-        with ports.held() as port:
-            for address in (f"127.0.0.1:{port}", str(port)):
-                with self.subTest(address=address):
-                    code, _, said = ports.run([PROBE, "serve", "--listen", address, *self.side(1)], None, 20, "^serving")
-                    self.assertEqual(code, 2, said)
-                    self.assertRegex(said, f"cannot listen on .* port {port}: .")
+        for address in ("127.0.0.1:{}", "{}"):
+            with self.subTest(address=address), ports.held(ports.holder_of(address)) as port:
+                serve = [PROBE, "serve", "--listen", address.format(port), *self.side(1)]
+                code, _, said = ports.run(serve, None, 20, "^serving")
+                self.assertEqual(code, 2, said)
+                self.assertRegex(said, f"cannot listen on .* port {port}: .")
 
     def test_no_free_port(self):
         argv = ports.one_port([PROBE, "serve", "--listen", "127.0.0.1:0", *self.side(1)])
@@ -157,7 +157,7 @@ class LinkProbe(unittest.TestCase):
         self.assertIn("cannot listen on 127.0.0.1 port 0: ", said)
 
     def test_a_refusal_says_what_to_do(self):
-        with ports.held() as port:
+        with ports.held(ports.holder_of("{}")) as port:
             _, _, said = ports.run([PROBE, "serve", "--listen", str(port), *self.side(1)], None, 20, "^serving")
         self.assertRegex(said, ports.REMEDY)
 

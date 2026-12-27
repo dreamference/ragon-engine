@@ -55,14 +55,17 @@ def held(host="127.0.0.1"):
                 break
 
 
+def holder_of(address):
+    """Where a program holds the port of `address` so that a program told to listen there is refused. A port alone is every
+    address, and macOS gives that beside a program that has the port on 127.0.0.1 only."""
+    return "0.0.0.0" if sys.platform == "darwin" and ":" not in address else "127.0.0.1"
+
+
 def assert_held(proc, port, loaded, go):
-    """While `proc` loads (tests/load_gate.hpp, with these two files), no other program gets its port, and a caller is
-    refused, as on a port that nobody has. Then the load goes on."""
-    end = time.monotonic() + 30
-    while not loaded.exists():
-        assert proc.poll() is None and time.monotonic() < end, f"it does not load; exit code {proc.poll()}"
-        time.sleep(0.01)
-    for reuse in (0, 1):  # 1: as every server sets it, to start again on its old port
+    """While `proc` loads (tests/load_gate.hpp, with these two files), a caller is refused at once, as on a port that nobody
+    has, and no other program gets its port, except on macOS (src/link/port.hpp). Then the load goes on."""
+    wait_loaded(proc, loaded)
+    for reuse in () if sys.platform == "darwin" else (0, 1):  # 1: as every server sets it, to start again on its old port
         with socket.socket() as other:
             other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, reuse)
             try:
@@ -71,11 +74,18 @@ def assert_held(proc, port, loaded, go):
                 continue
             raise AssertionError(f"another program takes the port during the load (SO_REUSEADDR {reuse})")
     try:
-        socket.create_connection(("127.0.0.1", port), timeout=5).close()
+        socket.create_connection(("127.0.0.1", port), timeout=1).close()
     except ConnectionRefusedError:
         go.touch()
         return
     raise AssertionError("a caller gets through while nobody serves yet")
+
+
+def wait_loaded(proc, loaded):
+    end = time.monotonic() + 30
+    while not loaded.exists():
+        assert proc.poll() is None and time.monotonic() < end, f"it does not load; exit code {proc.poll()}"
+        time.sleep(0.01)
 
 
 def run(argv, env=None, limit=30, started=None, settle=0):
