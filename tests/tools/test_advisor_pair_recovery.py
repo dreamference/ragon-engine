@@ -8,6 +8,7 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -24,6 +25,7 @@ import advisor_pair_box as box  # noqa: E402
 import advisor_pair_judge as judge  # noqa: E402
 import advisor_pair_night as night  # noqa: E402
 import pair_boxes as boxes  # noqa: E402
+from test_advisor_pair_night import good  # noqa: E402
 
 RETURN_S = boxes.FAST["return_s"]
 
@@ -201,10 +203,34 @@ class TheBox(Folder):
         self.assertEqual(settings.read_text(), "mine")
 
     def test_a_write_that_was_cut_off_is_undone(self):
-        settings, work = self.switched(b"[server]\n")
-        settings.write_bytes(settings.read_bytes()[:12])
-        self.assertFalse(box.restore(settings, work)["foreign"])
-        self.assertEqual(settings.read_bytes(), b"[server]\n")
+        for on in (False, True):
+            settings, work = self.switched(b"[server]\n")
+            record, whole = box.load(work / "settings.json"), settings.read_bytes().replace(b"true", str(on).lower().encode())
+            for at in (0, 12, len(whole)):  # as the box's record is while the night writes
+                box.save(work / "settings.json", {**record, "writing": box.text64(whole)})
+                settings.write_bytes(whole[:at])
+                self.assertFalse(box.restore(settings, work)["foreign"])
+                self.assertEqual(settings.read_bytes(), b"[server]\n")
+            self.folder = self.folder / "n"
+            self.folder.mkdir()
+
+    def test_an_edit_between_two_switches_stays(self):
+        for n, before in enumerate((None, b"", b"[server]\nport = 1\n")):
+            for m, edit in enumerate((b"# mine\n", b"", b"[server]\n", None)):
+                if edit == before:
+                    continue
+                folder = self.folder / f"{n}{m}"
+                (folder / "work").mkdir(parents=True)
+                settings, work = folder / "config.toml", folder / "work"
+                if before is not None:
+                    settings.write_bytes(before)
+                box.turn(settings, work, False)
+                settings.unlink() if edit is None else settings.write_bytes(edit)
+                with contextlib.suppress(box.Refused):
+                    box.turn(settings, work, True)
+                self.assertEqual(settings.read_bytes() if settings.exists() else None, edit, (before, edit))
+                self.assertTrue(box.restore(settings, work)["foreign"], (before, edit))
+                self.assertEqual(settings.read_bytes() if settings.exists() else None, edit, (before, edit))
 
     def test_the_lock_of_somebody_else_is_never_given_back(self):
         path = self.folder / "lock"
@@ -212,6 +238,9 @@ class TheBox(Folder):
         self.assertTrue(box.lock(path, "kit", "two")["taken"])
         for label, name in (("other", "one"), ("kit", "two"), ("kit", None)):
             self.assertFalse(box.unlock(path, label, name)["released"])
+        (path / "night.txt").rename(path / "away")  # a lock whose night cannot be read
+        self.assertFalse(box.unlock(path, "kit", "one")["released"])
+        (path / "away").rename(path / "night.txt")
         self.assertTrue(box.unlock(path, "kit", "one")["released"])
         self.assertEqual(list(self.folder.iterdir()), [])
         path.mkdir()  # a folder without a label, as somebody makes it who has not come to that yet
@@ -227,7 +256,7 @@ class TheBox(Folder):
         self.assertLess(time.monotonic() - began, 1)
 
     def test_a_windows_program_that_is_just_ending_has_no_path(self):
-        with mock.patch.object(box, "WINDOWS", new=True), mock.patch.object(box, "powershell", return_value="12 C:\\a\\e.exe\n13"):
+        with mock.patch.object(box, "WINDOWS", new=True), mock.patch.object(box, "powershell", return_value="12 4 99 C:\\a\\e.exe\n13 4 98 "):
             self.assertEqual(box.processes("C:\\a\\e.exe"), [12])
 
     def test_a_status_that_is_cut_off_at_the_end_does_not_hide_the_one_before(self):
@@ -331,21 +360,21 @@ class Nights(Folder):
         asking = made.front.start("run", argv=["sleep", "300"])
         self.addCleanup(asking.stdout.close)
         self.assertTrue(boxes.until(lambda: list(work.glob("child-*.json")), 10))
-        return work, box.load(next(work.glob("child-*.json")))["pid"]
+        return work, int(next(work.glob("child-*.json")).stem.removeprefix("child-"))
 
     def test_a_command_ends_when_the_box_is_no_longer_the_nights(self):
         work, pid = self.running()
         with box.alone(work):
             box.save(work / "hold.json", {**box.hold_of(work), "state": "stuck"})  # in this state the guard does nothing
-        self.assertTrue(boxes.until(lambda: box.began(pid) is None, 5))
+        self.assertTrue(boxes.until(lambda: boxes.born(pid) is None, 5))
 
     def test_a_command_whose_asking_process_was_killed_is_ended_too(self):
         work, pid = self.running()
         asking = int(Path("/proc", str(pid), "stat").read_text().rsplit(")", 1)[1].split()[1])
         os.kill(asking, signal.SIGKILL)
-        self.assertIsNotNone(box.began(pid))
+        self.assertIsNotNone(boxes.born(pid))
         self.assertEqual(box.bring_back(work, box.hold_of(work)["night"], "test")["state"], "returned")
-        self.assertTrue(boxes.until(lambda: box.began(pid) is None, 5))
+        self.assertTrue(boxes.until(lambda: boxes.born(pid) is None, 5))
 
     def one_block(self, fault):
         """The setup on two boxes with a fault on one."""
@@ -413,12 +442,332 @@ class Nights(Folder):
     def test_a_box_that_cannot_come_back_says_so_in_time(self):
         self.assertEqual(self.way_back("a removal that fails"), "stuck")
 
-    def test_the_lock_of_a_program_that_ended_before_its_night(self):
+    def test_a_lock_that_names_no_night_is_not_given_back(self):
         boxes.make(self.folder)
-        box.lock(self.folder / "front/lanes/box", "stand-in")
-        box.lock(self.folder / "back/lanes/box", "another-run")
+        for name in judge.BOXES:
+            box.lock(self.folder / name / "lanes/box", "stand-in")
         self.assertEqual(quietly(boxes.night_of(self.folder).bring)[0], 0)
-        self.assertEqual([(self.folder / name / "lanes/box").exists() for name in judge.BOXES], [False, True])
+        self.assertEqual([(self.folder / name / "lanes/box").exists() for name in judge.BOXES], [True, True])
+
+    def test_a_setup_that_ran_out_of_time_is_no_success(self):
+        boxes.make(self.folder)
+        made = boxes.night_of(self.folder)
+        made.id, no_end = "n", {"exit": None, "out": "", "err": "", "seconds": 1.0}
+        for one in made.boxes:
+            one.turn, one.set_up = lambda _: None, lambda **_: no_end
+            one.healthy = one.do = lambda *_, **__: self.fail("it went on")
+        with self.assertRaises(night.Broken):
+            made.setup()
+
+
+class SecondStart(Folder):
+    """#4033: a start that is refused gives back what it took itself, and nothing of a night that runs."""
+
+    def of(self):
+        """All that says that the first night still has its boxes. The guard's own looks and the controller's go on."""
+        found = {str(path.relative_to(self.folder)): path.read_bytes() for path in (self.folder / "records").rglob("*") if path.is_file()}
+        for name in judge.BOXES:
+            hold = box.hold_of(self.folder / name / "work")
+            found[name] = hold and {part: value for part, value in hold.items() if part != "heard"}
+            found[f"{name} lock"] = box.text_of(self.folder / name / "lanes/box/night.txt")
+            found[f"{name} guard"] = (self.folder / name / "work/armed").exists()
+        return found
+
+    def test_a_second_start_leaves_the_first_night_alone(self):
+        boxes.make(self.folder)
+        first = boxes.night_of(self.folder)
+        self.addCleanup(first.quiet.set)
+        self.assertEqual(quietly(lambda: first.begun("trial"))[0], 0)
+        self.assertEqual([one.do("take") for one in first.boxes], [{"taken": False}] * 2)
+        before = self.of()
+        self.assertEqual([before[f"{name} lock"] for name in judge.BOXES], [first.id] * 2)
+        for what in ("trial", "all"):
+            code, said = quietly(getattr(boxes.night_of(self.folder), what))
+            self.assertEqual(code, 1, said)
+            self.assertIn("another night", said)
+            self.assertEqual(self.of(), before)
+        # The night's own way back, also from another program that has its records, still works.
+        first.quiet.set()
+        self.assertEqual(quietly(boxes.night_of(self.folder).bring)[0], 0)
+        self.assertEqual([left_on(self.folder / name) for name in judge.BOXES], [[], []])
+
+    def test_of_two_starts_at_the_same_time_one_has_the_records(self):
+        boxes.make(self.folder)
+        first, second = boxes.night_of(self.folder), boxes.night_of(self.folder)
+        self.addCleanup(first.quiet.set)
+        looked = second.in_the_way
+
+        def meanwhile(seen):  # the first night begins after the second has looked at both boxes
+            if first.id is None:
+                self.assertEqual(first.begun("trial"), 0)
+                self.assertEqual([one.do("take") for one in first.boxes], [{"taken": False}] * 2)
+                self.before = self.of()
+            return looked(seen)
+
+        second.in_the_way = meanwhile
+        code, said = quietly(lambda: second.begun("trial"))
+        self.assertEqual(code, 1, said)
+        self.assertEqual(self.of(), self.before)
+
+    def test_a_refused_start_gives_back_what_it_took(self):
+        boxes.make(self.folder)
+        made = boxes.night_of(self.folder)
+        begin = made.begin
+
+        def one(at):
+            if at.half:
+                boxes.until(lambda: (self.folder / "front/work/hold.json").exists(), 20)
+                raise night.Broken("the back box cannot begin")
+            return begin(at)
+
+        made.begin = one
+        code, said = quietly(lambda: made.begun("all"))
+        self.assertEqual(code, 1, said)
+        self.assertEqual([left_on(self.folder / name) for name in judge.BOXES], [[], []])
+        self.assertFalse((self.folder / "front/work").exists())
+
+
+class Owned(Folder):
+    """#4160: the way back ends what is proved to be the night's, and nothing else."""
+
+    def begun(self, setup=False):
+        """A box that a night has, with a setup or without, and its paths. No guard looks at it."""
+        kit = boxes.make(self.folder)
+        paths, self.work, advisor = kit["back"]["paths"], self.folder / "back/work", kit["back"]["advisor"]
+        os.environ["PAIR_BOX"] = str(self.folder / "back")
+        self.addCleanup(os.environ.pop, "PAIR_BOX", None)
+        with mock.patch.object(box, "arm"):
+            box.begin(self.work, "one", "kit", paths, advisor, 300, 12000, 0.1, 480, "pass")
+        if setup:
+            (self.folder / "front/machine/pair").mkdir(parents=True)
+            (self.folder / "front/machine/pair/offer.json").write_text("{}")
+            self.assertFalse(box.lock(paths["lock"], "kit", "one")["taken"])
+            box.turn(paths["settings"], self.work, True)
+            self.assertEqual(box.set_up(self.work, "one", [*advisor, "setup", "--half", "1", "--peer", "front"], 20)["exit"], 0)
+        return paths
+
+    def another(self, paths):
+        """A run of the same program that somebody else has started on the box."""
+        made = subprocess.Popen([paths["engine"], "300"], start_new_session=True)
+        self.addCleanup(made.wait)
+        self.addCleanup(made.kill)
+        return made
+
+    def service(self):
+        return json.loads((self.folder / "back/service.json").read_text())["process"]
+
+    def test_a_program_of_the_next_lane_goes_on(self):
+        paths = self.begun()
+        box.lock(paths["lock"], "another lane", "two")
+        other = self.another(paths)
+        got = box.bring_back(self.work, "one", "test")
+        self.assertIsNone(other.poll(), got)
+        self.assertEqual((got["state"], got["left"], got["strangers"]), ("returned", ["programs"], [other.pid]))
+        self.assertEqual(box.text_of(Path(paths["lock"], "night.txt")), "two")
+        self.assertFalse(got["unlocked"])
+
+    def test_the_nights_own_program_is_ended_and_the_other_lanes_goes_on(self):
+        for fault in ("", "a stop that fails", "a removal that fails twice"):
+            with self.subTest(fault):
+                paths = self.begun(setup=True)
+                (self.folder / "back/fault").write_text(fault)
+                own = self.service()
+                self.assertEqual(boxes.born(own[0]), own)
+                box.unlock(paths["lock"], "kit", "one")
+                box.lock(paths["lock"], "another lane", "two")
+                other = self.another(paths)
+                for _ in range(4):
+                    got = box.bring_back(self.work, "one", "test")
+                    if got["state"] == "returned":
+                        break
+                self.assertIsNone(boxes.born(own[0]), got)
+                self.assertIsNone(other.poll(), got)
+                self.assertEqual((got["state"], got["left"], got["strangers"]), ("returned", ["programs"], [other.pid]))
+                self.assertFalse((self.folder / "back/machine").exists())
+                self.folder = self.folder / "n"
+
+    def test_a_program_that_nobody_can_prove_keeps_the_nights_lock(self):
+        paths = self.begun(setup=True)
+        other = self.another(paths)
+        with mock.patch.object(box, "ENDED_S", 1):
+            got = box.bring_back(self.work, "one", "test")
+        self.assertIsNone(other.poll(), got)
+        self.assertEqual((got["state"], got["left"]), ("returning", ["programs"]))
+        self.assertTrue(Path(paths["lock"]).exists())
+        other.kill()
+        other.wait()
+        got = box.bring_back(self.work, "one", "test")
+        self.assertEqual((got["state"], got["left"]), ("returned", []))
+        self.assertFalse(Path(paths["lock"]).exists())
+
+    def test_the_setup_of_another_lane_is_not_removed(self):
+        paths = self.begun(setup=True)
+        advisor = [sys.executable, str(HERE / "pair_boxes.py"), "admin", str(self.folder / "back")]
+        box.unlock(paths["lock"], "kit", "one")
+        subprocess.run([*advisor, "remove"], check=True, capture_output=True)
+        subprocess.run([*advisor, "setup", "--half", "1", "--peer", "front"], check=True, capture_output=True)
+        theirs, asked = self.service(), (self.folder / "back/asked.log").read_text()
+        for words in (["stop"], ["remove"], ["start"]):
+            with self.assertRaises(box.Refused):
+                box.advise(self.work, "one", [*advisor, *words], 20)
+        got = box.bring_back(self.work, "one", "test")
+        self.assertEqual(boxes.born(theirs[0]), theirs, got)
+        self.assertEqual((self.folder / "back/asked.log").read_text(), asked)
+        self.assertEqual((got["state"], got["setup"]), ("returned", "another's"))
+        self.assertIn("system", got["left"])
+
+    def test_a_setup_that_was_cut_off_is_the_nights_as_long_as_its_lock_is(self):
+        for ours in (True, False):
+            with self.subTest(ours):
+                paths = self.begun(setup=True)
+                box.save(self.work / "hold.json", {**box.hold_of(self.work), "open": True, "made": []})
+                if not ours:
+                    shutil.rmtree(paths["lock"])
+                got = box.bring_back(self.work, "one", "test")
+                self.assertEqual((got["state"], got["setup"]), ("returned", "ours") if ours else ("returning", "unknown"))
+                self.assertEqual((self.folder / "back/machine").exists(), not ours)
+                self.folder = self.folder / "n"
+
+    def test_the_loss_ends_only_what_the_nights_own_service_runs(self):
+        paths = self.begun()
+        other = self.another(paths)
+        self.assertEqual(box.lose(self.work, "one", paths["engine"])["killed"], 0)
+        self.assertIsNone(other.poll())
+        other.kill()
+        other.wait()
+        self.folder = self.folder / "n"
+        paths = self.begun(setup=True)
+        got = box.lose(self.work, "one", paths["engine"])
+        self.assertEqual((got["killed"], got["gone"]), (1, True))
+        self.assertIsNone(boxes.born(got["pid"]))
+
+    def test_a_process_that_only_has_the_same_id_goes_on(self):
+        paths = self.begun()
+        other = self.another(paths)
+        pid, since, at = boxes.born(other.pid)
+        for n, who in enumerate(([pid, since, at - 1], [pid, since, at + 1], [pid, "another start of the box", at])):
+            box.save(self.work / f"child-{n}.json", who)
+            box.end_children(self.work)
+            self.assertIsNone(other.poll(), who)
+        box.save(self.work / "child-9.json", [pid, since, at])
+        box.end_children(self.work)
+        self.assertIsNotNone(other.wait(5))
+
+
+class Scheduler:
+    """Windows' scheduled tasks by name, and which of its steps fail."""
+
+    def __init__(self, *fails, tasks=()):
+        self.fails, self.tasks = set(fails), dict(tasks)
+
+    def __call__(self, text):
+        def step(name):
+            if name in self.fails:
+                raise subprocess.CalledProcessError(1, name, stderr=f"{name} failed")
+
+        if " Register-ScheduledTask" in text:
+            step("Register")
+            if box.GUARD in self.tasks:
+                raise subprocess.CalledProcessError(1, "Register", stderr="it is there already")
+            self.tasks[box.GUARD] = text.split("-Argument '")[1].split("'")[0]
+        if "Start-ScheduledTask" in text:
+            step("Start")
+        if "Get-ScheduledTask" in text:
+            step("Unregister")
+            for name in [name for name, argument in self.tasks.items() if ".Arguments" not in text or f"'{argument}'" in text]:
+                del self.tasks[name]
+        return ""
+
+
+class Guard(Folder):
+    """#4159: a scheduled task is never left without its program."""
+
+    def begin(self, scheduler):
+        kit = boxes.make(self.folder)
+        self.paths, self.work = kit["back"]["paths"], self.folder / "back/work"
+        seen = box.snapshot(self.paths["state"], self.paths["machine"], self.work, self.paths["settings"])
+        for name, value in {"WINDOWS": True, "powershell": scheduler, "snapshot": lambda *_: seen, "msvcrt": mock.Mock(), "running": lambda _: [],
+                            "registered": lambda _: None, "boot": lambda: ""}.items():  # fmt: skip
+            patch = mock.patch.object(box, name, value, create=True)
+            patch.start()
+            self.addCleanup(patch.stop)
+        try:
+            return box.begin(self.work, "one", "kit", self.paths, ["false"], 300, 12000, 60, 480, "the program")
+        except box.Refused as refused:
+            return str(refused)
+
+    def test_a_task_that_did_not_start_is_taken_back(self):
+        tasks = Scheduler("Start")
+        self.assertIn("no guard", self.begin(tasks))
+        self.assertEqual((tasks.tasks, self.work.exists()), ({}, False))
+
+    def test_a_task_that_was_not_registered(self):
+        tasks = Scheduler("Register")
+        self.assertIn("no guard", self.begin(tasks))
+        self.assertEqual((tasks.tasks, self.work.exists()), ({}, False))
+
+    def test_a_task_of_somebody_else_stays(self):
+        theirs = {box.GUARD: '"C:\\other\\box.py" tick "C:\\other"'}
+        tasks = Scheduler(tasks=theirs)
+        self.assertIn("no guard", self.begin(tasks))
+        self.assertEqual((tasks.tasks, self.work.exists()), (theirs, False))
+
+    def test_a_task_that_cannot_be_taken_back_keeps_its_program(self):
+        tasks = Scheduler("Start", "Unregister")
+        said = self.begin(tasks)
+        self.assertIn(f"the scheduled task {box.GUARD} may still be there", said)
+        self.assertEqual(list(tasks.tasks), [box.GUARD])
+        self.assertTrue((self.work / "box.py").exists())
+        self.assertEqual(box.hold_of(self.work)["state"], "returning")  # so its next look ends the night
+        with self.assertRaises(box.Refused):
+            box.bring_back(self.work, "one", "test")
+        with self.assertRaises(box.Refused):
+            box.clean(self.work, "one")
+        self.assertTrue((self.work / "box.py").exists())
+        tasks.fails.clear()
+        self.assertEqual(box.bring_back(self.work, "one", "test")["state"], "returned")
+        self.assertFalse(box.clean(self.work, "one")["there"])
+        self.assertEqual(tasks.tasks, {})
+
+
+class Outcome(Folder):
+    """#4031: what became of a block's work and of its locks is a record, and the judge reads it."""
+
+    def judged(self, work=lambda: None, release=lambda one: None):
+        """The verdict on a good night whose removal block did `work`, with its locks changed by `release` before they are given back."""
+        boxes.make(self.folder)
+        made = boxes.night_of(self.folder)
+        self.addCleanup(made.quiet.set)
+        self.assertEqual(quietly(lambda: made.begun("all"))[0], 0)
+        for name, record in good().items():
+            made.keep(name, record)
+
+        def remove():
+            work()
+            for one in judge.BOXES:
+                release(self.folder / one / "lanes/box")
+
+        made.remove = remove
+        code, _ = quietly(lambda: made.block("remove"))
+        verdict, said = quietly(lambda: judge.main(made.records))
+        return code, verdict, said
+
+    def test_a_block_that_gave_its_locks_back(self):
+        code, verdict, said = self.judged()
+        self.assertEqual((code, verdict), (0, 0), said)
+
+    def test_a_lock_that_was_not_given_back_fails_the_night(self):
+        code, verdict, said = self.judged(release=lambda lock: (lock / "night.txt").write_text("another"))
+        self.assertEqual((code, verdict), (1, 1), said)
+        self.assertIn("FAIL blocks: remove: no lock was given back on front and back", said)
+
+    def test_work_that_broke_off_fails_the_night(self):
+        def broken():
+            raise night.Broken("the removal stopped")
+
+        code, verdict, said = self.judged(broken)
+        self.assertEqual((code, verdict), (1, 1), said)
+        self.assertIn("FAIL blocks: remove: broken off: Broken the removal stopped", said)
 
 
 if __name__ == "__main__":

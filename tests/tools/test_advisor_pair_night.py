@@ -59,18 +59,18 @@ def good():
         "stage": each({"build": digest("e"), "now": digest("e"), "manifest": digest("m")}),
         "health": {name: done(out=line) for name, line in zip(judge.BOXES, judge.HEALTHY, strict=True)},
         "job": {"tokens": REFERENCE["tokens"], "max_new": REFERENCE["max_new"]},
-        "answer": {"answers": [{"id": "first", **one}, {"id": "second", **one}], "rounds": [{"at": 0, "ids": ids}]},
+        "answer": {"answers": [{"id": "first", **one}, {"id": "second", **one}], "rounds": [{"at": 0, "ids": ids}], "exit": 0},
         "memory": dict(zip(judge.BOXES, room, strict=True)),
         "lost": {"before": spoken("a"), "sent_s": 0.5, "killed_s": 8.0, "acked_s": 8.4, "ended_s": 9.0, "open": True, "kill": {"killed": 1, "pid": 7, "gone": True},
                  "during": {"status": 503, "body": '{"error": "lost"}'}, "status": away, "status_s": 1.0},
         "hook lost": done(out=json.dumps({"systemMessage": judge.NOTICE}), asked=True),
-        "recovery": {"start": done(), "front": done(), "after": spoken("a")},
+        "recovery": {"start": done(), "back": done(out=judge.HEALTHY[1]), "front": done(out=judge.HEALTHY[0]), "after": spoken("a")},
         "removed": each({"remove": done(), "status": done(3)}),
         "returned": each({"state": "returned", "left": [], "why": "the night was over"}),
         "before": each(box),
         "after": each(box),
         "hook removed": done(asked=False),
-        "blocks": dict(judge.MINUTES),
+        "blocks": {name: {"minutes": minutes, "failed": None, "locks": each(True), "why": []} for name, minutes in judge.MINUTES.items()},
     }  # fmt: skip
     return json.loads(json.dumps(records))  # as the judge reads them
 
@@ -116,9 +116,25 @@ BROKEN = {
     "continue": lambda r: r["hook lost"].update(out=""),
     "recovery": lambda r: r["recovery"].update(after=spoken("b")),
     "removed": lambda r: r["after"]["back"]["system"]["rules"].append("Ragon-Advisor-Link"),
-    "blocks": lambda r: r["blocks"].update(setup=55.01),
+    "blocks": lambda r: r["blocks"]["setup"].update(minutes=55.01),
 }
 
+
+# Where each command of a night says how it ended.
+COMMANDS = {
+    "the probe": lambda r: r["link"],
+    "the engine that answered": lambda r: r["answer"],
+    "the hook after the loss": lambda r: r["hook lost"],
+    "the hook after the removal": lambda r: r["hook removed"],
+    "status after the loss": lambda r: r["lost"]["status"],
+    "the start after the loss": lambda r: r["recovery"]["start"],
+    "status after the start": lambda r: r["recovery"]["front"],
+    "the lost half's status after the start": lambda r: r["recovery"]["back"],
+    **{f"setup: {name}": lambda r, name=name: r["setup"][name] for name in ("front first", "back", "front again")},
+    **{f"{box}: setup with the switch off": lambda r, box=box: r["switch off"][box]["setup"] for box in judge.BOXES},
+    **{f"{box}: {name}": lambda r, box=box, name=name: r[name][box] for box in judge.BOXES for name in ("health", "memory")},
+    **{f"{box}: {name}": lambda r, box=box, name=name: r["removed"][box][name] for box in judge.BOXES for name in ("remove", "status")},
+}
 
 # Records that say less than a rule needs: each was once accepted, or could have been. The rules that then do not hold.
 UNSURE = {
@@ -131,7 +147,7 @@ UNSURE = {
     "no memory reading": (lambda r: r["memory"]["front"].update(out='{"stage": 0, "dedicated_mb": Infinity, "host_mb": Infinity, "commit_mb": Infinity}'), {"memory"}),
     "the other box's memory": (lambda r: r["memory"].update(back=r["memory"]["front"]), {"memory"}),
     "a name twice": (lambda r: r["memory"]["front"].update(out=r["memory"]["front"]["out"][:-1] + ', "host_mb": 99999}'), {"memory"}),
-    "a block that ended before it began": (lambda r: r["blocks"].update(loss=-1), {"blocks"}),
+    "a block that ended before it began": (lambda r: r["blocks"]["loss"].update(minutes=-1), {"blocks"}),
     "no measured step": (of_link(lambda got: got["step_1row"].update(n=0)), {"wire", "link", "speed", "cable"}),
     "one step fewer": (of_link(lambda got: got["step_4rows"].update(n=199)), {"wire", "link", "speed", "cable"}),
     "no time of 99 %": (of_link(lambda got: got["ping_load"].update(p99_ms=None)), {"wire", "link", "speed", "cable"}),
@@ -195,6 +211,50 @@ class JudgeTest(unittest.TestCase):
         self.assertEqual(self.end(UNSURE["no measured step"][0])[:2], (2, "VERDICT OPEN"))
         self.assertEqual(self.end(lambda r: r.pop("memory"))[:2], (2, "VERDICT OPEN"))
 
+    def test_a_command_without_an_exit_code_is_open(self):
+        for name, of in COMMANDS.items():
+            self.assertEqual(self.end(lambda r, of=of: of(r).pop("exit"))[:2], (2, "VERDICT OPEN"), name)
+            for wrong in (False, True, None, "0", 0.0):
+                self.assertEqual(self.end(lambda r, of=of, wrong=wrong: of(r).update(exit=wrong))[:2], (2, "VERDICT OPEN"), (name, wrong))
+
+    def test_a_command_that_failed_is_a_miss(self):
+        for name, of in COMMANDS.items():
+            self.assertEqual(self.end(lambda r, of=of: of(r).update(exit=23))[:2], (1, "VERDICT FAIL"), name)
+
+    def test_a_driver_that_failed_is_a_miss_whatever_its_exit_code(self):
+        for change in ({"exit": 0}, {"exit": None}, {"exit": 23}, {"exit": 0, "answers": []}):
+            self.assertEqual(self.end(lambda r, change=change: r["answer"].update(change, failed="the engine ended"))[:2], (1, "VERDICT FAIL"), change)
+
+    def test_a_block_that_failed_or_kept_a_lock_is_a_miss(self):
+        for name in judge.MINUTES:
+            for change in ({"failed": "Broken: stopped"}, {"locks": {"front": True, "back": False}}, {"locks": {"front": False}}):
+                end = self.end(lambda r, name=name, change=change: r["blocks"][name].update(change))
+                self.assertEqual(end[:2], (1, "VERDICT FAIL"), (name, change))
+                self.assertIn(f"FAIL blocks: {name}: ", end[2])
+
+    def test_a_block_that_does_not_say_what_became_of_it_is_open(self):
+        for name in judge.MINUTES:
+            for change in ({"locks": {}}, {"locks": {"front": True}}, {"locks": {"front": True, "back": None}}, {"locks": {"front": True, "back": 1}}):
+                self.assertEqual(self.end(lambda r, name=name, change=change: r["blocks"][name].update(change))[:2], (2, "VERDICT OPEN"), (name, change))
+            for part in ("failed", "locks", "minutes"):
+                self.assertEqual(self.end(lambda r, name=name, part=part: r["blocks"][name].pop(part))[:2], (2, "VERDICT OPEN"), (name, part))
+
+    def test_the_trial_is_judged_by_its_block_too(self):
+        def trial(change):
+            def of(r):
+                r["night"]["what"] = "trial"
+                r["blocks"] = {"link": r["blocks"]["link"]}
+                r["alone"] = dict.fromkeys(judge.BOXES, 700)
+                for box in judge.BOXES:
+                    r["returned"][box]["why"] = "the controlling host was not heard of any more"
+                change(r)
+
+            return self.end(of)[:2]
+
+        self.assertEqual(trial(lambda _: None), (0, "VERDICT PASS of the trial"))
+        self.assertEqual(trial(lambda r: r["blocks"]["link"]["locks"].update(back=False)), (1, "VERDICT FAIL of the trial"))
+        self.assertEqual(trial(lambda r: r["blocks"].clear()), (2, "VERDICT OPEN of the trial"))
+
     def test_records_of_two_nights_are_no_night(self):
         self.assertEqual(self.end(night="another")[0], 2)
 
@@ -252,7 +312,7 @@ class JudgeTest(unittest.TestCase):
 
     def test_the_limits_of_time(self):
         for name, minutes in judge.MINUTES.items():
-            self.assertEqual(self.failed(lambda r, name=name, m=minutes: r["blocks"].update({name: m + 0.01})), ["blocks"])
+            self.assertEqual(self.failed(lambda r, name=name, m=minutes: r["blocks"][name].update(minutes=m + 0.01)), ["blocks"])
         self.assertEqual(self.failed(lambda r: r["lost"].update(ended_s=98.0)), [])
         self.assertEqual(self.failed(lambda r: r["lost"].update(ended_s=98.1)), ["lost"])
         self.assertEqual(self.failed(lambda r: r["lost"].update(ended_s=7.9)), ["lost"])
