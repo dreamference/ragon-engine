@@ -169,7 +169,7 @@ Link::Link(LinkConfig cfg, Write write, Decode decode_header)
   std::random_device rd;
   next_epoch_ = (rd() & 0x7fffffffu) | 1u;  // a restarted dialer never reuses its last connection's number
   if (cfg_.listen) {
-    if (!cfg_.held) cfg_.held = std::make_shared<HeldPort>(cfg_.host, cfg_.port, "--listen");
+    if (!cfg_.held) cfg_.held = std::make_shared<HeldPort>(cfg_.host, cfg_.port, "--listen", Addresses::every);
     port_ = cfg_.held->port();
     listen_fd_ = static_cast<net::Socket>(cfg_.held->listen(8));
   } else {

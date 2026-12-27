@@ -123,8 +123,8 @@ inline bool nonblocking(Socket fd, bool on) {
 inline std::string message(int code = error()) { return std::system_category().message(code); }
 
 template<class T>
-inline void option(Socket fd, int level, int name, const T& value) {
-  setsockopt(fd, level, name, reinterpret_cast<const char*>(&value), sizeof(value));
+inline bool option(Socket fd, int level, int name, const T& value) {
+  return setsockopt(fd, level, name, reinterpret_cast<const char*>(&value), sizeof(value)) == 0;
 }
 
 inline void timeouts(Socket fd, std::chrono::milliseconds t) {
@@ -149,35 +149,37 @@ inline std::string bind_message(int code) {
 // A socket bound to one address, which no other program can bind while it does not listen yet (link/port.hpp);
 // invalid, with the system's reason in *why, when it cannot be. A restart need not wait for the last connections of the
 // program before it to time out: SO_REUSEADDR is for that. On Linux it also lets another program that sets it bind the
-// port too, for as long as nobody listens, so there it is set only when the port cannot be had without, and only for the
+// port too, for as long as nobody listens, so there it is set only for a port that is said to be in use, and only for the
 // bind; before_listen() sets it for good, because a port whose old connections lack it is refused to the next start.
 inline Socket bound(const addrinfo& a, int* why) {
-  Socket fd = open(a.ai_family, a.ai_socktype, a.ai_protocol);
+  const Socket fd = open(a.ai_family, a.ai_socktype, a.ai_protocol);
   if (fd != invalid) {
     const auto binds = [&] { return bind(fd, a.ai_addr, static_cast<Length>(a.ai_addrlen)) == 0; };
 #ifdef _WIN32
-    option(fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, 1);
+    const bool had = option(fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, 1) && binds();
+#elif defined(__linux__)
+    // "In use" is said of old connections that linger, of a program that listens, and of one that has bound the port with
+    // SO_REUSEADDR and does not listen yet. The second try is refused only for the program that listens. The third case
+    // cannot be told from the first: both then have the port, and one of them is refused when it listens.
+    bool had = binds();
+    if (!had && in_use(error()))
+      had = option(fd, SOL_SOCKET, SO_REUSEADDR, 1) && binds() && option(fd, SOL_SOCKET, SO_REUSEADDR, 0);
 #else
-#ifdef __linux__
-    if (binds()) return fd;
+    const bool had = option(fd, SOL_SOCKET, SO_REUSEADDR, 1) && binds();
 #endif
-    option(fd, SOL_SOCKET, SO_REUSEADDR, 1);
-#endif
-    if (binds()) {
-#ifdef __linux__
-      option(fd, SOL_SOCKET, SO_REUSEADDR, 0);
-#endif
-      return fd;
-    }
+    if (had) return fd;
   }
   *why = error();
   if (fd != invalid) close(fd);
   return invalid;
 }
 
-inline void before_listen([[maybe_unused]] Socket fd) {
+// False, with the system's reason in error(), when the next start could be refused the port.
+inline bool before_listen([[maybe_unused]] Socket fd) {
 #ifdef __linux__
-  option(fd, SOL_SOCKET, SO_REUSEADDR, 1);
+  return option(fd, SOL_SOCKET, SO_REUSEADDR, 1);
+#else
+  return true;
 #endif
 }
 

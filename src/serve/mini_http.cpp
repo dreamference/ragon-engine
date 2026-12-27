@@ -493,25 +493,25 @@ HTTPServer::HTTPServer(HTTPServerOptions options) : options_(std::move(options))
 #endif
 }
 
-HTTPServer::~HTTPServer() {
-  for (intptr_t l : listeners_) close_socket(static_cast<sock_t>(l));
+OwnedSocket::~OwnedSocket() {
+  if (socket_ != -1) close_socket(static_cast<sock_t>(socket_));
 }
 
 void HTTPServer::bind(std::vector<IPConfig>& addresses) {
-  for (const auto& a : addresses) {
-    if (!options_.existingSockets.empty()) {
-      const intptr_t s = options_.existingSockets.front();
-      options_.existingSockets.erase(options_.existingSockets.begin());
-      listeners_.push_back(s);
-      port_ = a.address.port();
-      if (::listen(static_cast<sock_t>(s), kBacklog) != 0)
+  auto& given = options_.existingSockets;
+  listeners_.reserve(listeners_.size() + addresses.size());  // a socket has an owner all the way: no push_back throws
+  for (size_t i = 0; i < addresses.size(); ++i) {
+    const auto& a = addresses[i].address;
+    if (i < given.size()) {
+      port_ = a.port();
+      if (::listen(static_cast<sock_t>(given[i].get()), kBacklog) != 0)
         throw std::system_error(socket_error(), std::system_category());
-      continue;
+      listeners_.push_back(std::move(given[i]));
+    } else {
+      ragon::link::HeldPort port(a.host(), a.port(), "--port", ragon::link::Addresses::first);
+      port_ = port.port();
+      listeners_.emplace_back(port.listen(kBacklog));
     }
-    ragon::link::HeldPort port(a.address.host(), a.address.port(), "--port");
-    port_ = port.port();
-    listeners_.reserve(listeners_.size() + 1);
-    listeners_.push_back(port.listen(kBacklog));
   }
 }
 
@@ -528,8 +528,8 @@ void HTTPServer::start(std::function<void()> onSuccess, std::function<void(std::
   const auto connections = std::make_shared<Connections>();
   if (onSuccess) onSuccess();
   while (!stop_.load() && !g_signalled.load()) {
-    for (intptr_t l : listeners_) {
-      const sock_t ls = static_cast<sock_t>(l);
+    for (const OwnedSocket& l : listeners_) {
+      const sock_t ls = static_cast<sock_t>(l.get());
       if (poll_one(ls, listeners_.size() == 1 ? 250 : 50) <= 0) continue;
       sock_t s = ::accept(ls, nullptr, nullptr);
       if (s == kNoSocket) continue;

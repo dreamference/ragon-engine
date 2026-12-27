@@ -48,6 +48,7 @@
 
 #import <Foundation/Foundation.h>
 
+#include <arpa/inet.h>
 #include <dirent.h>
 #include <mach-o/dyld.h>
 #include <netinet/in.h>
@@ -1790,7 +1791,12 @@ int main(int argc, char** argv, char** envp) try {
       S.repetition = r;
     }
 
-    ragon::link::HeldPort held(host, port, "--port");  // before the load: a taken port costs none
+    if (in_addr v4{}; inet_pton(AF_INET, host.c_str(), &v4) != 1) {
+      std::fprintf(stderr, "--host %s: not an IPv4 address\n", host.c_str());
+      return 2;
+    }
+    // Before the load: a taken port costs none.
+    ragon::link::HeldPort held(host, port, "--port", ragon::link::Addresses::first);
     Tokenizer tok(model_dir + "/tokenizer.json", pretokenizer == "production" ? ragon::kProductionPretokenizer : "");
     S.tok = &tok;
     Specials sp;
@@ -1877,6 +1883,18 @@ int main(int argc, char** argv, char** envp) try {
       std::fprintf(stderr, "metal serve: reopen drive %s: %zu conversations, %.1f of %.1f GiB (%s)\n", st->path().c_str(),
                    st->records(), double(st->bytes()) / (1 << 30), double(st->quota()) / (1 << 30), st->scan_note.c_str());
       engine.attach_store(std::move(st));
+    }
+
+    signal(SIGPIPE, SIG_IGN);
+    const int ls = int(held.listen(64));
+    const int one = 1;
+    S.at_ready = ragon::mac_ready_memory(ragon::read_mac_memory,
+                                         [](int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); });
+    std::fprintf(stderr, "metal serve: %s\n", mac_ready_line(S.at_ready, host_available_mb()).c_str());
+    std::fprintf(stderr, "metal serve: listening on %s:%d\n", host.c_str(), port);
+    std::fflush(stderr);
+    if (saves) {
+      // Last of the start: it uses the engine, which a start that fails takes down. A signal that came before waits for it.
       // SIGTERM/SIGINT: save, then exit 0; a second signal or 30 s without the save done exits 1 at once.
       std::thread([stop_sigs, &engine, spans = S.spans] {
         int sig = 0;
@@ -1898,15 +1916,6 @@ int main(int argc, char** argv, char** envp) try {
         _exit(0);
       }).detach();
     }
-
-    signal(SIGPIPE, SIG_IGN);
-    const int ls = int(held.listen(64));
-    const int one = 1;
-    S.at_ready = ragon::mac_ready_memory(ragon::read_mac_memory,
-                                         [](int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); });
-    std::fprintf(stderr, "metal serve: %s\n", mac_ready_line(S.at_ready, host_available_mb()).c_str());
-    std::fprintf(stderr, "metal serve: listening on %s:%d\n", host.c_str(), port);
-    std::fflush(stderr);
     for (;;) {
       const int fd = ::accept(ls, nullptr, nullptr);
       if (fd < 0) continue;

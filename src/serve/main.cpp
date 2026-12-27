@@ -155,7 +155,6 @@
 #include <cstring>
 #include <ctime>
 #include <deque>
-#include <exception>
 #include <fstream>
 #include <iterator>
 #include <map>
@@ -181,6 +180,7 @@
 #include "serve/exchange.hpp"
 #include "serve/replies.hpp"
 #include "serve/request_span.hpp"
+#include "serve/serve_held.hpp"
 #include "serve/step_trace.hpp"
 #include "serve/stop_ban.hpp"
 #include "serve/thinking_budget.hpp"
@@ -3214,7 +3214,8 @@ int main(int argc, char** argv) try {
   }
   opts.max_context = max_context;
   opts.sessions = sessions;
-  ragon::link::HeldPort held(host, port, "--port");  // before the load: a taken port costs none
+  // Before the load: a taken port costs none.
+  ragon::link::HeldPort held(host, port, "--port", ragon::link::Addresses::first);
   std::cerr << "loading " << model_dir << " ...\n";
   ragon::Engine engine(model_dir, opts);
   std::cerr << "loaded " << engine.model().device_bytes() / 1e9 << " GB of weights\n";
@@ -3357,24 +3358,9 @@ int main(int argc, char** argv) try {
   options.enableContentCompression = false;
   options.handlerFactories =
       proxygen::RequestHandlerChain().addThen<ragon::serve::Factory>(ctx, scheduler).build();
-  std::vector<proxygen::HTTPServer::IPConfig> ips = {
-      {folly::SocketAddress(host, port, true), proxygen::HTTPServer::Protocol::HTTP}};
-  options.useExistingSocket(held.release());
-  proxygen::HTTPServer server(std::move(options));
-  // Whoever waits for this line goes on with it, so it comes once the server listens. A start that fails is handed back
-  // here: thrown in the thread, it would end the process with a crash trace.
-  std::exception_ptr failed;
-  try {
-    server.bind(ips);
-    std::thread t([&] {
-      server.start([&] { std::cerr << "ragon-serve: serving " << name << " on " << host << ":" << port << "\n"; },
-                   [&](std::exception_ptr why) { failed = why; });
-    });
-    t.join();
-    if (failed) std::rethrow_exception(failed);
-  } catch (const std::exception& e) {
-    throw std::runtime_error(held.refusal(e.what()));
-  }
+  ragon::serve::serve_held(held, host, std::move(options), [&] {
+    std::cerr << "ragon-serve: serving " << name << " on " << host << ":" << port << "\n";
+  });
   if (spans) spans->finish();  // every handler has returned: the last records go out before the engine is taken down
   return 0;
 } catch (const std::exception& e) {  // a start that cannot go on (a drafter of another shape, say) is a refusal, not a core dump

@@ -2,7 +2,7 @@
 // shapes: a Content-Length answer, a stream written from another thread through the event base, keep-alive reuse,
 // a chunked request body with Expect: 100-continue, and a client that goes away while its response is open
 // (onError, never requestComplete).
-#include "serve/mini_http.hpp"
+#include "serve/serve_held.hpp"
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -27,11 +27,21 @@ static void close_sock(sock_t s) { ::close(s); }
 #include <functional>
 #include <map>
 #include <mutex>
+#include <new>
 #include <string>
 #include <thread>
 #include <utility>
 
 using proxygen::ResponseBuilder;
+
+static std::atomic<int> g_fail_nth{0};  // the n-th allocation from now on fails, on any thread, once
+void* operator new(std::size_t n) {
+  if (g_fail_nth > 0 && --g_fail_nth == 0) throw std::bad_alloc();
+  if (void* p = std::malloc(n ? n : 1)) return p;
+  throw std::bad_alloc();
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 
 namespace {
 
@@ -220,9 +230,51 @@ int turns_to_error(const std::string& name, sock_t s, bool* failed) {
   return turns;
 }
 
+// A start on a held port, with each of its allocations failing in turn: the caller gets the error, whichever thread it
+// comes from, and the socket is closed. The last start fails in `serving` itself, when nothing is left to fail before.
+void test_failed_starts() {
+  using ragon::link::HeldPort;
+  const auto lowest_free = [] {  // of the descriptors: one more that stays open moves it
+    const auto s = ::socket(AF_INET, SOCK_STREAM, 0);
+    close_sock(s);
+    return s;
+  };
+  bool served = false, closed = true, told = true;
+  int n = 0;
+  while (!served && ++n < 1000) {
+    [[maybe_unused]] const auto before = lowest_free();
+    std::string why;
+    {
+      HeldPort held("127.0.0.1", 0, "--port", ragon::link::Addresses::first);
+      proxygen::HTTPServerOptions options;
+      options.handlerFactories = proxygen::RequestHandlerChain().addThen<ToyFactory>().build();
+      g_fail_nth = n;
+      try {
+        ragon::serve::serve_held(held, "127.0.0.1", std::move(options), [&] {
+          g_fail_nth = 0;
+          served = true;
+          throw std::runtime_error("served");
+        });
+      } catch (const std::exception& e) {
+        g_fail_nth = 0;
+        why = e.what();
+      }
+    }
+    told = told && !why.empty();
+#ifndef _WIN32  // where a closed socket's number is not the next one's
+    closed = closed && lowest_free() == before;
+#endif
+  }
+  std::printf("     %d starts, each failing at another allocation\n", n - 1);
+  check(served && n > 3, "every allocation of a start has failed once");
+  check(told, "a start that fails throws to its caller");
+  check(closed, "a start that fails leaves no socket open");
+}
+
 }  // namespace
 
 int main() {
+  test_failed_starts();
   proxygen::HTTPServerOptions options;
   options.shutdownOn = {};
   options.handlerFactories = proxygen::RequestHandlerChain().addThen<ToyFactory>().build();

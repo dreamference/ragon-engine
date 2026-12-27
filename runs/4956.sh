@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # est_minutes=6
 # runs/4956.sh BUILD: every program of the engine takes its port before the model load, keeps it until it serves, and says
-# what to do when it cannot have it; a stage of a pair or chain ends when its neighbour does not come. BUILD is a finished
-# Linux build of this commit with the tests; no GPU is used.
+# what to do when it cannot have it. BUILD is a finished Linux build of this commit with the tests; no GPU is used.
 set -u
 build=$(cd "${1:-build}" && pwd) || exit 1
 cd "$(dirname "$0")/.." || exit 1

@@ -251,15 +251,28 @@ class ResponseBuilder {
   std::string body_;
 };
 
+// An open socket, closed with it.
+class OwnedSocket {
+ public:
+  explicit OwnedSocket(intptr_t socket) noexcept : socket_(socket) {}
+  OwnedSocket(OwnedSocket&& other) noexcept : socket_(std::exchange(other.socket_, -1)) {}
+  OwnedSocket& operator=(OwnedSocket&&) = delete;
+  ~OwnedSocket();
+  intptr_t get() const { return socket_; }
+
+ private:
+  intptr_t socket_;
+};
+
 struct HTTPServerOptions {
   size_t threads = 0;  // unused: one thread per connection
   std::chrono::milliseconds idleTimeout{std::chrono::minutes(30)};
   std::vector<int> shutdownOn;
   bool enableContentCompression = false;
   std::vector<std::unique_ptr<RequestHandlerFactory>> handlerFactories;
-  // Bound sockets for the first addresses of bind(), which listens on them; the server closes them.
-  std::vector<intptr_t> existingSockets;
-  void useExistingSocket(intptr_t socket) { existingSockets.push_back(socket); }
+  // Bound sockets for the first addresses of bind(), which listens on them. A socket is the options' once this returns.
+  std::vector<OwnedSocket> existingSockets;
+  void useExistingSocket(intptr_t socket) { existingSockets.emplace_back(socket); }
 };
 
 class HTTPServer {
@@ -270,7 +283,6 @@ class HTTPServer {
     Protocol protocol = Protocol::HTTP;
   };
   explicit HTTPServer(HTTPServerOptions options);
-  ~HTTPServer();
   // Listens on each address (throws std::runtime_error on failure); port 0 picks a free port (port()).
   void bind(std::vector<IPConfig>& addresses);
   void bind(std::vector<IPConfig>&& addresses) { bind(addresses); }
@@ -282,7 +294,7 @@ class HTTPServer {
 
  private:
   HTTPServerOptions options_;
-  std::vector<intptr_t> listeners_;
+  std::vector<OwnedSocket> listeners_;
   uint16_t port_ = 0;
   std::atomic<bool> stop_{false};
 };

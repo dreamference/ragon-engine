@@ -112,7 +112,7 @@ class Serving {
     link_.key = link::load_own_key(args.at("--link-key"));
     link_.pinned = link::load_pinned_keys(args.at("--link-peers"));
     // Before the load: a taken port costs none.
-    if (stage) link_.held = std::make_shared<link::HeldPort>(link_.host, link_.port, "--listen");
+    if (stage) link_.held = std::make_shared<link::HeldPort>(link_.host, link_.port, "--listen", link::Addresses::every);
     if (args.contains("--tokenizer")) {
 #ifdef RAGON_TOKENIZER
       text_ = chat_text(args.at("--tokenizer"));

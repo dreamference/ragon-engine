@@ -178,9 +178,9 @@ is not there or the caller left or read nothing for 5 minutes, 5 when `--out` or
 wrong options and 75 when it is switched off or the Mac has too little memory.
 
 Start the last stage first: stage 1 prints `stage 1 listening on port P` only once stage 2 has let it in, so that line
-means the rest of the chain is there. `--up-wait S` (900) is how long a stage waits for the next one, and the last stage
-for stage 1: when nobody has come by then it says so and ends with 3. Every stage takes its `--listen` port before it loads
-and is refused at once when the port is taken; until it listens, whoever dials the port is refused. `HELLO` compares
+means the rest of the chain is there. `--up-wait S` (900) is how long a stage waits for the next one.
+Every stage takes its `--listen` port before it loads and is refused at once when the port is taken; until it listens,
+whoever dials the port is refused. `HELLO` compares
 the program's sha256 and the two model files that are whole on every Mac, so all three run the same copied binary.
 Stage 0 sees its own hop only: while the hop after it is down, every question fails at once with `advisor_peer_lost`.
 

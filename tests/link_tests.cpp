@@ -16,6 +16,9 @@
 #include <openssl/ssl.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -23,6 +26,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -99,6 +103,27 @@ extern "C" int socket(int family, int type, int protocol) noexcept(noexcept(::so
   }
   return real(family, type, protocol);
 }
+#ifdef __linux__
+// What the system says to the next binds, in order (0: what it says by itself), and how many there were; and, while
+// g_keeps_reuse is set, a system that does not take SO_REUSEADDR back.
+static std::deque<int> g_binds;
+static int g_bound = 0;
+static bool g_keeps_reuse = false;
+extern "C" int bind(int fd, const sockaddr* a, socklen_t size) noexcept {
+  ++g_bound;
+  if (!g_binds.empty()) {
+    const int why = g_binds.front();
+    g_binds.pop_front();
+    if (why) return errno = why, -1;
+  }
+  return int(syscall(SYS_bind, fd, a, size));
+}
+extern "C" int setsockopt(int fd, int level, int name, const void* value, socklen_t size) noexcept {
+  if (g_keeps_reuse && level == SOL_SOCKET && name == SO_REUSEADDR && *static_cast<const int*>(value) == 0)
+    return errno = ENOBUFS, -1;
+  return int(syscall(SYS_setsockopt, fd, level, name, value, size));
+}
+#endif
 
 namespace {
 
@@ -743,14 +768,14 @@ void test_held_port() {
   uint16_t port = 0;
   for (int start = 0; start < 3; ++start) {
     const std::string what = "held port, start " + std::to_string(start) + ": ";
-    HeldPort held("127.0.0.1", port, "--port");
+    HeldPort held("127.0.0.1", port, "--port", Addresses::first);
     expect(held.port() != 0 && (start == 0 || held.port() == port), what + "it has the port");
     port = held.port();
     expect(!taken_by(port, 0) && !taken_by(port, 1), what + "no other program gets it");
     expect(dial(port) == -1 && errno == ECONNREFUSED, what + "a caller is refused");
     std::string why;
     try {
-      HeldPort second("127.0.0.1", port, "--port");
+      HeldPort second("127.0.0.1", port, "--port", Addresses::first);
     } catch (const std::exception& e) {
       why = e.what();
     }
@@ -777,6 +802,61 @@ void test_held_port() {
   for (const char* text : {"", "0", "-1", "+80", " 80", "80 ", "80x", "x", "65536", "70000", "4294967376"})
     expect(wrong(text), std::string("port number: \"") + text + "\" is refused");
   expect(port_number("--port", "1") == 1 && port_number("--port", "65535") == 65535, "port number: 1 and 65535");
+}
+
+#ifdef __linux__
+// SO_REUSEADDR lets another program take the port of a program that does not listen yet, so the hold sets it only for a port
+// that is said to be in use, and is no hold when the system does not take it back.
+void test_held_port_reuse() {
+  const int before = open_sockets();
+  const auto held = [](std::deque<int> says, bool keeps_reuse, std::string* why) {
+    g_binds = std::move(says), g_bound = 0, g_keeps_reuse = keeps_reuse;
+    bool had = true;
+    try {
+      HeldPort port("127.0.0.1", 0, "--port", Addresses::first);
+    } catch (const std::exception& e) {
+      had = false;
+      *why = e.what();
+    }
+    g_binds.clear(), g_keeps_reuse = false;
+    return had;
+  };
+  std::string why;
+  for (const int error : {EACCES, EADDRNOTAVAIL, ENOBUFS}) {
+    const std::string reason = std::strerror(error);
+    expect(!held({error}, false, &why) && g_bound == 1 && why.find(reason) != std::string::npos,
+           "held port: \"" + reason + "\" is no reason to try again: " + why);
+  }
+  expect(held({EADDRINUSE}, false, &why) && g_bound == 2, "held port: one in use is tried again, with reuse: " + why);
+  expect(!held({EADDRINUSE}, true, &why) && why.find(std::strerror(ENOBUFS)) != std::string::npos,
+         "held port: one that others can still take is refused: " + why);
+  expect(open_sockets() == before, "held port: no socket stays open after a refusal");
+}
+#endif
+
+// A server told to listen on a name has the port on the first address, whoever has it on the others; and on no other
+// address when the first is taken.
+void test_held_first_address() {
+  for (const bool first_taken : {false, true}) {
+    uint16_t port = 0;
+    const int other = holder("127.0.0.1", &port);
+    g_first = first_taken ? "127.0.0.1" : "::1", g_second = first_taken ? "::1" : "127.0.0.1";
+    std::string why;
+    sockaddr_storage at{};
+    try {
+      HeldPort held("two-addresses", port, "--port", Addresses::first);
+      socklen_t size = sizeof(at);
+      getsockname(int(held.socket()), reinterpret_cast<sockaddr*>(&at), &size);
+    } catch (const std::exception& e) {
+      why = e.what();
+    }
+    g_first = g_second = nullptr;
+    close(other);
+    if (first_taken)
+      expect(why.starts_with("cannot listen on 127.0.0.1 port "), "first address: it is taken: " + why);
+    else
+      expect(at.ss_family == AF_INET6, "first address: another program has the port on the second: " + why);
+  }
 }
 
 // A stage told to listen on a name: the port in use on any address of the name is refused with that address, because a
@@ -2064,6 +2144,10 @@ int main(int argc, char** argv) {
       {"standin_positions", test_standin_positions},
       {"rows_end_epoch", test_rows_end_epoch},
       {"held_port", test_held_port},
+#ifdef __linux__
+      {"held_port_reuse", test_held_port_reuse},
+#endif
+      {"held_first_address", test_held_first_address},
       {"listen_in_use", test_listen_in_use},
       {"not_connected", test_not_connected},
       {"faults", test_faults},

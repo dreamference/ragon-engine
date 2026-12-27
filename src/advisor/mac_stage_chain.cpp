@@ -134,7 +134,7 @@ int run(const Options& o, const StageMemoryPolicy& memory, const OpenStageRunner
   if (stage < kStages - 1) down.pinned = link::load_pinned_keys(o.at(stage == 0 ? "--link-peers" : "--next-link-peers"));
 
   // Before the load: a taken port costs none.
-  if (stage > 0) up.held = std::make_shared<link::HeldPort>(up.host, up.port, "--listen");
+  if (stage > 0) up.held = std::make_shared<link::HeldPort>(up.host, up.port, "--listen", link::Addresses::every);
   const auto runner = open({[&output](const std::string& line) { output.note(line); }});
   const auto start = std::chrono::steady_clock::now();
   MacStage loaded(dir, stage, memory, runner->device(), [&] { return runner->buffers(); });
@@ -168,12 +168,6 @@ int run(const Options& o, const StageMemoryPolicy& memory, const OpenStageRunner
     link::Link previous(up);
     StageServer server(model, previous, kMaxStageSessions, nullptr, next.get(), say);
     output.note("stage " + std::to_string(stage) + " listening on port " + std::to_string(previous.port()));
-    // Only stage 1 calls the last stage. One that did not start in this time (its port was taken, say) will not come, and
-    // the model would stay loaded for nobody.
-    if (!next && !previous.wait_up(wait) && !previous.stats().connections) {
-      output.note("stage " + std::to_string(stage) + ": stage " + std::to_string(stage - 1) + " did not come");
-      return kFailedExit;
-    }
     server.run();
     return 0;
   }

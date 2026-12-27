@@ -80,6 +80,31 @@ class ServePort(unittest.TestCase):
                 self.assert_about_the_port(said)
                 self.assertNotRegex(said, f"(?m){SERVES}")
 
+    @unittest.skipIf(FRONT == "metal", "it takes an IPv4 address and no name")
+    def test_the_other_address_of_a_name_may_be_taken(self):
+        """A name is served on its first address; that another program has the port on the second is no matter."""
+        found = socket.getaddrinfo("localhost", 0, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE)
+        addresses = list(dict.fromkeys(entry[4][0] for entry in found))
+        if len(addresses) < 2:
+            self.skipTest("localhost has one address here")
+        first, second = addresses[:2]
+        family = socket.AF_INET6 if ":" in second else socket.AF_INET
+        with socket.create_server((second, 0), family=family) as other:
+            port = other.getsockname()[1]
+            code, _, said = self.start(port, settle=1, host="localhost")
+        print(f"{FRONT}, localhost is {first}, and {second} is taken: exit {code}")
+        self.assertIsNone(code, said)
+        self.assertIn(f"localhost:{port}", said)
+
+    @unittest.skipUnless(FRONT == "metal", "the others take a name")
+    def test_metal_takes_an_ipv4_address(self):
+        for host in ("localhost", "::1", ""):
+            with self.subTest(host=host):
+                code, _, said = self.start(ports.free(), host=host)
+                self.assertEqual(code, 2, said)
+                self.assertIn(f"--host {host}: not an IPv4 address", said)
+                self.assertFalse(self.loaded.exists(), said)
+
     def test_a_taken_port_is_named(self):
         with ports.held() as port:
             _, _, said = self.start(port, settle=SETTLE_S)

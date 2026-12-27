@@ -26,7 +26,7 @@ uint16_t port_number(const std::string& option, const std::string& text) {
   return port;
 }
 
-HeldPort::HeldPort(const std::string& host, uint16_t port, const std::string& option)
+HeldPort::HeldPort(const std::string& host, uint16_t port, const std::string& option, Addresses free)
     : in_use_("; end the program that has this port, or choose another port with " + option) {
   net::start();
   addrinfo hints{}, *res = nullptr;
@@ -41,11 +41,11 @@ HeldPort::HeldPort(const std::string& host, uint16_t port, const std::string& op
     throw std::runtime_error(cannot_listen(a, number) + net::bind_message(why) +
                              (net::in_use(why) ? in_use_ : "; choose another address or port with " + option));
   };
+  const addrinfo* mine = free == Addresses::first ? res : nullptr;
+  int why = 0;
   // Each is tried and released before the port is taken: held together, "every address" of IPv4 and of IPv6 would refuse
   // each other.
-  const addrinfo* mine = nullptr;
-  int why = 0;
-  for (const addrinfo* a = res; a; a = a->ai_next) {
+  for (const addrinfo* a = mine ? nullptr : res; a; a = a->ai_next) {
     if (const auto fd = net::bound(*a, &why); fd != net::invalid) {
       net::close(fd);
       if (!mine) mine = a;
@@ -68,15 +68,14 @@ HeldPort::~HeldPort() {
   if (socket_ != -1) net::close(static_cast<net::Socket>(socket_));
 }
 
-intptr_t HeldPort::release() {
-  if (socket_ != -1) net::before_listen(static_cast<net::Socket>(socket_));
-  return std::exchange(socket_, -1);
+intptr_t HeldPort::socket() {
+  if (!net::before_listen(static_cast<net::Socket>(socket_))) throw std::runtime_error(refusal(net::message()));
+  return socket_;
 }
 
 intptr_t HeldPort::listen(int backlog) {
-  const auto fd = static_cast<net::Socket>(socket_);
-  net::before_listen(fd);
-  if (::listen(fd, backlog) != 0) throw std::runtime_error(refusal(net::bind_message(net::error())));
+  if (::listen(static_cast<net::Socket>(socket()), backlog) != 0)
+    throw std::runtime_error(refusal(net::bind_message(net::error())));
   return std::exchange(socket_, -1);
 }
 
