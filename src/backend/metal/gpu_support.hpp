@@ -1,7 +1,6 @@
 // Which Apple GPUs this engine serves on, as plain data (no Objective-C, no device), so tests/metal_gpu_support_tests.cpp
 // checks the rule without the hardware. Rule: only a listed pair of tile layout and GPU family serves, every other GPU
-// is refused at load. Neither half decides alone: family 9 chips (M4) have the M2's pair layout and have not run the
-// full model, and a layout says nothing about a family nobody has tried.
+// is refused at load. The tile probe selects the kernels and the GPU family limits which devices can use them.
 #pragma once
 
 #include <string>
@@ -20,10 +19,10 @@ inline GpuSupport gpu_support(int layout, int family) {
   // An M3 or M4 with the M5's layout starts as it always has: a Mac node accepts an M3 or later. No such chip has been
   // measured; the one M4 Pro that was has the pair layout.
   if (layout == 0 && family == 9) return {nullptr, true};
-  // M2: matches the reference on 11 of 11 prompts (400 greedy tokens each) without the split, on 9 or 10 with it.
-  if (layout == 1 && family == 8) return {nullptr, false};
+  // M2 and pair-layout M3/M4 use the pair kernels without the Neural Engine split by default.
+  if (layout == 1 && (family == 8 || family == 9)) return {nullptr, false};
   if (layout < 0) return {"this GPU's matrix tile layout is unknown: not supported by Ragon's Metal engine", false};
-  if (family == 7 || family == 9) return {"this GPU (Apple M1, M3 or M4 generation) is not supported by Ragon's Metal engine", false};
+  if (family == 7) return {"this GPU (Apple M1 generation) is not supported by Ragon's Metal engine", false};
   return {"this GPU's generation is untested: not supported by Ragon's Metal engine", false};
 }
 
