@@ -7,7 +7,9 @@ Windows PowerShell, which every Windows has, and elsewhere in pwsh. Without one 
 """
 
 import hashlib
+import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -177,8 +179,10 @@ class PackedScriptsTest(unittest.TestCase):
         self.assertEqual(fixtures("exit 77"), 1, "a skipped long fixture passed")
         self.assertEqual(fixtures("exit 0", "exit 8"), 1)
 
-    def shared(self, *args, start=7643136, window=64 << 20, blocks=(0, 0, 0), copy=0, body=None):
-        """The measurement with a probe that reads these changes: of the start, of each window and of each device block."""
+    def shared(self, *args, start=7643136, window=64 << 20, blocks=(0, 0, 0), copy=0, body=None, edit=None, script="advisor_shared_memory.ps1"):
+        """The measurement with a probe that reads these changes: of the start, of each window and of each device block.
+
+        edit: (sequence, a function that changes the list of its lines)."""
         lines, held = [], 0
 
         def step(what, name, change):
@@ -200,10 +204,111 @@ class PackedScriptsTest(unittest.TestCase):
             if what != "device":
                 step(what, "64 MiB copied from a window", copy)
             step(what, "freed", 0)
+        if edit:
+            chosen = f"when {edit[0]} "
+            mine = [line for line in lines if line.startswith(chosen)]
+            lines = [line for line in lines if not line.startswith(chosen)] + edit[1](mine)
         body = body or "\n".join([*lines, "out end"])
         program = {"ragon-shared-memory-probe": body}
-        run = self.powershell("advisor_shared_memory.ps1", "-Build", self.root / "bin", *args, **program)
+        run = self.powershell(script, "-Build", self.root / "bin", *args, **program)
         return run.returncode, run.stdout.strip().splitlines()[-1], run.stdout + run.stderr
+
+    def test_a_window_without_its_one_reading_names_no_rule(self):
+        def at(lines, i):
+            return next(k for k, line in enumerate(lines) if f"out window {i} " in line)
+
+        def without(i):
+            return lambda x: x[: at(x, i)] + x[at(x, i) + 1 :]
+
+        def after_the_blocks(lines):
+            k = at(lines, 4)
+            return [*lines[:k], *lines[k + 1 :], lines[k]]
+
+        def before_the_start(lines):
+            k = at(lines, 1)
+            return [lines[k], *lines[:k], *lines[k + 1 :]]
+
+        def another(name):
+            return lambda x: [*x[: at(x, 4) + 1], x[at(x, 4)].replace("window 4", name), *x[at(x, 4) + 1 :]]
+
+        kinds = {f"window {i} is missing": without(i) for i in range(1, 5)}
+        kinds |= {
+            "none is there": lambda x: [line for line in x if "out window" not in line],
+            "window 2 twice": lambda x: [*x[: at(x, 2)], x[at(x, 2)], *x[at(x, 2) :]],
+            "windows 2 and 3 exchanged": lambda x: [*x[: at(x, 2)], x[at(x, 3)], x[at(x, 2)], *x[at(x, 4) :]],
+            "window 4 after the device block": after_the_blocks,
+            "window 1 before the start": before_the_start,
+            "a fifth window": another("window 5"),
+            "a tenth window": another("window 10"),
+            "window 3 without a number": lambda x: [re.sub(r"shared=\d+", "shared=?", y) if "window 3 " in y else y for y in x],
+            "window 3 cut off": lambda x: [y.partition(" shared=")[0] if "window 3 " in y else y for y in x],
+            "window 3 beyond any number": lambda x: [re.sub(r"shared=\d+", "shared=" + "9" * 30, y) if "window 3 " in y else y for y in x],
+            "a second line of window 3 without a number": lambda x: [*x[: at(x, 4)], x[at(x, 3)].partition(" shared=")[0], *x[at(x, 4) :]],
+        }
+        for kind, change in kinds.items():
+            for what in ("start", "load"):
+                with self.subTest(kind=kind, sequence=what):
+                    code, last, said = self.shared("-Load", "83", edit=(what, change))
+                    self.assertEqual((code, last), (1, "rule=none"), said)
+                    self.assertEqual(said.count("rule="), 1, said)
+                    self.assertIn("window 1 to window 4", said)
+
+    def test_the_shared_memory_measurement_claims_nothing_about_dedicated_memory(self):
+        for script, more in (("advisor_shared_memory.ps1", ()), ("../runs/4914.ps1", ("-Step", "shared"))):
+            code, last, said = self.shared(*more, script=script)
+            self.assertEqual(code, 0, said)
+            self.assertTrue(last == "rule=A" or "result=PASS" in last, said)
+            self.assertIn("says nothing about dedicated memory", said)
+            self.assertIn("no proof for #203 or #546", said)
+
+    def run_half(self, *args, judged=0, ended=0, receipts=True, judge="judge.py"):
+        """runs/4914.ps1 -Step half with a stand-in for the engine's program and for the judge."""
+        pack, work, kit = self.root / "pack", self.root / "work", self.root / "kit"
+        for folder in (pack, work, kit):
+            folder.mkdir(exist_ok=True)
+        (pack / "manifest.json").write_text("{}")
+        (kit / "judge.py").write_text("")
+        for name in ("receipt.json", "peer.json") if receipts else ():
+            (work / name).write_text(f'{{"of":"{name}"}}')
+        settings = ["-Step", "half", "-Build", self.root, "-Pin", hashlib.sha256(b"{}").hexdigest(), "-Work", work]
+        settings += ["-Half", pack, "-Reference", "r", "-ReferencePin", "p"]
+        settings += ["-Judge", kit / judge] if judge else []
+        body = f"when judge.py out judged\nwhen judge.py exit {judged}\nout loaded\nexit {ended}"
+        run = self.powershell("../runs/4914.ps1", *settings, *args, python=body)
+        last = run.stdout.strip().splitlines()[-1]
+        self.assertIn(f"result={'FAIL' if run.returncode else 'PASS'} ", last)
+        return run.returncode, run.stdout + run.stderr
+
+    def test_the_half_passes_only_with_its_judge(self):
+        code, said = self.run_half(receipts=False)
+        self.assertEqual(code, 1, said)
+        code, said = self.run_half(judge=None)
+        self.assertEqual(code, 1, said)
+        self.assertIn("-Judge", said)
+        code, said = self.run_half(judge="another.py")
+        self.assertEqual(code, 1, said)
+        self.assertFalse(self.calls.exists(), "the half was loaded without what the judge needs")
+        work = self.root / "work"
+        code, said = self.run_half(ended=75)
+        self.assertEqual(code, 1, said)
+        self.assertNotIn("judge.py", self.calls.read_text())
+        code, said = self.run_half(judged=1)
+        self.assertEqual(code, 1, said)
+        code, said = self.run_half()
+        self.assertEqual(code, 0, said)
+        self.assertIn(f"judge.py 0 half-0 {work} one-box", self.calls.read_text())
+        code, said = self.run_half(ended=1)
+        self.assertEqual(code, 1, said)
+        self.assertEqual(self.calls.read_text().count("judge.py"), 2)
+        # One record per block, each from where the one before stopped.
+        records = [json.loads((work / f"own-{n}.json").read_text()) for n in (1, 2, 3, 4)]
+        self.assertEqual([r["code"] for r in records], ["75", "0", "0", "1"])
+        self.assertEqual([r["log_before"] for r in records], [0, *(r["log_after"] for r in records[:3])])
+        log = (work / "half.log").read_bytes()
+        for n, r in enumerate(records, 1):
+            self.assertEqual((r["run"], r["block"], r["role"], r["stage"], r["ran"]), ("half-0", n, "own", 0, True))
+            self.assertEqual(r["log_sha"], hashlib.sha256(log[: r["log_after"]]).hexdigest())
+            self.assertEqual((r["receipt"], r["peer"]), ('{"of":"receipt.json"}', '{"of":"peer.json"}'))
 
     def test_the_shared_memory_measurement_names_the_rule(self):
         # The last two: the largest block of `device` is also the one of `load`, and a cost that grows shows in both.
@@ -236,8 +341,10 @@ class PackedScriptsTest(unittest.TestCase):
 echo "$1" >> {self.root}/calls
 extra=0
 [ "$1" = start ] && [ $(/usr/bin/grep -c '^start$' {self.root}/calls) = 3 ] && extra=2097152
-echo "packed_start  shared=$((1048576 + extra)) change=$((1048576 + extra)) x"
-echo "1 GiB on the device  shared=$((1048576 + extra)) change=0 x"
+held=$((1048576 + extra))
+echo "packed_start  shared=$held change=$held x"
+[ "$1" = start ] && for i in 1 2 3 4; do held=$((held + 67108864)); echo "window $i  shared=$held change=67108864 x"; done
+echo "1 GiB on the device  shared=$held change=0 x"
 echo end
 """
         code, last, said = self.shared(body=script.encode())
