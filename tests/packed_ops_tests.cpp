@@ -10,6 +10,7 @@ int main() {
   constexpr int count = sizeof packed::kCases / sizeof *packed::kCases;
   int failures[count]{};
 #ifdef PACKED_GPU
+  packed_start();
   PackedBuffer result;
   result.allocate(sizeof failures);
   DeviceLaunch{}(count, packed::OperatorCase{reinterpret_cast<int*>(result.data)});
