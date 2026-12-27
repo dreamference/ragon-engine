@@ -346,7 +346,9 @@ class Night:
                 for box in self.boxes:
                     if not box.do("take")["taken"]:
                         held.append(box)
-                    elif name != "remove":
+                    elif name == "remove":
+                        back[box.name] = "another's"  # never taken, so not given back either
+                    else:
                         said["failed"], code = f"{box.name} is taken", TAKEN
                         break
                 else:

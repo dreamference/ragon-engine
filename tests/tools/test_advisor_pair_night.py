@@ -236,6 +236,8 @@ class JudgeTest(unittest.TestCase):
         for name in judge.MINUTES:
             for change in ({"locks": {}}, {"locks": {"front": True}}, {"locks": {"front": True, "back": None}}, {"locks": {"front": True, "back": 1}}):
                 self.assertEqual(self.end(lambda r, name=name, change=change: r["blocks"][name].update(change))[:2], (2, "VERDICT OPEN"), (name, change))
+            taken = self.end(lambda r, name=name: r["blocks"][name].update(locks={"front": True, "back": "another's"}))
+            self.assertEqual(taken[0], 0 if name == "remove" else 2, name)  # only the removal does not wait for another job
             for part in ("failed", "locks", "minutes"):
                 self.assertEqual(self.end(lambda r, name=name, part=part: r["blocks"][name].pop(part))[:2], (2, "VERDICT OPEN"), (name, part))
 
