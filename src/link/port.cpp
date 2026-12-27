@@ -65,6 +65,7 @@ HeldPort::HeldPort(const std::string& host, uint16_t port, const std::string& op
 #ifdef __APPLE__
   address_ = at;
   net::close(static_cast<net::Socket>(std::exchange(socket_, -1)));
+  where_ = cannot_listen(*mine, std::to_string(port_));  // the port that is taken later, also when any was asked for
 #endif
 }
 

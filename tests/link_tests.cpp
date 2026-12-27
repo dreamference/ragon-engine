@@ -798,10 +798,11 @@ void test_held_port() {
     close(fd);
   }
 #ifdef __APPLE__
-  {
+  for (const bool any : {false, true}) {
     uint16_t lost = 0;
-    close(holder("127.0.0.1", &lost));
+    if (!any) close(holder("127.0.0.1", &lost));
     HeldPort held("127.0.0.1", lost, "--port", Addresses::first);
+    lost = held.port();
     const int other = holder("127.0.0.1", &lost);
     expect(other >= 0, "held port: another program takes it before it listens");
     std::string why;
