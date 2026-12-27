@@ -51,3 +51,6 @@ endif()
 add_test(NAME metal_structured COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/metal_structured_test.py
          $<TARGET_FILE:ragon-metal-serve-standin> ${_grammar})
 set_tests_properties(metal_structured PROPERTIES SKIP_RETURN_CODE 77)
+add_test(NAME metal_ports COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/serve_ports_test.py metal
+         $<TARGET_FILE:ragon-metal-serve-standin>)
+set_tests_properties(metal_ports PROPERTIES TIMEOUT 300)
