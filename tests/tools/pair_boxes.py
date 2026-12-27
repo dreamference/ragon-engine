@@ -42,6 +42,8 @@ def reach(root, argv):
     if cut():
         return 255
     given = sys.stdin.buffer.read()
+    if (root / "slow").exists():  # as on a host with more work than it can do: seconds before each command
+        time.sleep(float((root / "slow").read_text()))
     child = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True, env={**os.environ, "PAIR_BOX": str(root)})
 
     def carry():

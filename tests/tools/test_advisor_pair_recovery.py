@@ -283,14 +283,20 @@ PLACES = {
 }
 
 
-def cut_night(root, place, cut):
-    """One night with one cut. What is left on each box when they say that they are back, and how long that took."""
+def cut_night(root, place, cut, slow=None):
+    """One night with one cut. What is left on each box when they say that they are back, and how long that took. With `slow`
+    each command comes to its box so many seconds late, up to the cut.
+    """
     hang, there = PLACES[place]
     boxes.make(root)
     if hang:
         (root / hang[0] / "fault").write_text(hang[1])
+    for name in judge.BOXES if slow else ():
+        (root / name / "slow").write_text(str(slow))
     host = controller(root)
     said = {"reached": boxes.until(lambda: there(root), 60)}
+    for name in judge.BOXES:
+        (root / name / "slow").unlink(missing_ok=True)
     began, hit = time.monotonic(), hang[0] if hang else "front"
     boxes.cut_off(root, cut, host, hit)
     said["back"] = boxes.until(lambda: boxes.home(root), RETURN_S)
@@ -331,6 +337,14 @@ class Cuts(unittest.TestCase):
             with self.subTest(name):
                 got = night.result()
                 self.assertEqual((got["remove"], got["work"]), (0, []), got)
+
+
+class SlowHost(Folder):
+    def test_a_night_on_a_slow_host_is_cut_where_the_test_says(self):
+        """ragon-tracker #4293: the machine that runs the tests can need longer for one command than a guard's short lease."""
+        got = cut_night(self.folder / "night", "with the locks just taken", boxes.CUTS[0], slow=boxes.FAST["lease_s"] + 1)
+        self.assertTrue(got["reached"] and got["back"], got)
+        self.assertEqual((got["left"], got["remove"], got["work"]), ({"front": [], "back": []}, 0, []), got)
 
 
 class Nights(Folder):
