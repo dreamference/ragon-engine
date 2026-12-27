@@ -339,6 +339,15 @@ class Engine {
     // model step by step (take/give/yield below); with one slot this is the old single request loop.
     for (size_t i = 0; i < sl_.size(); ++i) workers_.emplace_back([this] { loop(); });
   }
+  // A start that ends after the engine is made (its port is taken, say) destroys it: the idle workers go first.
+  ~Engine() {
+    {
+      std::lock_guard<std::mutex> l(mu_);
+      stopping_ = true;
+    }
+    cv_.notify_all();
+    for (std::thread& w : workers_) w.join();
+  }
   int max_context() const { return max_ctx_; }
   bool bans_stops() const { return !banned_.empty(); }  // RAGON_METAL_IGNORE_EOS
   int think_end() const { return sp_.think_end; }       // -1: the model has no `</think>` token
@@ -379,7 +388,8 @@ class Engine {
       std::shared_ptr<Job> j;
       {
         std::unique_lock<std::mutex> l(mu_);
-        cv_.wait(l, [&] { return !q_.empty(); });
+        cv_.wait(l, [&] { return stopping_ || !q_.empty(); });
+        if (stopping_) return;
         j = std::move(q_.front());
         q_.pop_front();
       }
@@ -1018,6 +1028,7 @@ class Engine {
   std::vector<float> row_;
   std::mutex mu_;
   std::condition_variable cv_;
+  bool stopping_ = false;
   std::deque<std::shared_ptr<Job>> q_;
   std::atomic<long> evictions_{0};
 };
@@ -1898,7 +1909,7 @@ int main(int argc, char** argv, char** envp) try {
       return 2;
     }
     if (::bind(ls, reinterpret_cast<sockaddr*>(&addr), sizeof addr) != 0 || ::listen(ls, 64) != 0) {
-      std::perror("bind/listen");
+      std::fprintf(stderr, "ragon-serve: cannot listen on %s port %d: %s\n", host.c_str(), port, std::strerror(errno));
       return 1;
     }
     S.at_ready = ragon::mac_ready_memory(ragon::read_mac_memory,

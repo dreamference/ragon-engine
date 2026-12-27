@@ -29,6 +29,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <exception>
 #include <functional>
 #include <map>
 #include <memory>
@@ -271,8 +272,8 @@ class HTTPServer {
   void bind(std::vector<IPConfig>& addresses);
   void bind(std::vector<IPConfig>&& addresses) { bind(addresses); }
   // Accepts until stop() or a signal of options.shutdownOn; each connection on its own thread. Then ends the open
-  // responses (above).
-  void start();
+  // responses (above). onSuccess is called once it accepts, onError instead when it cannot start (thrown without one).
+  void start(std::function<void()> onSuccess = nullptr, std::function<void(std::exception_ptr)> onError = nullptr);
   void stop();
   uint16_t port() const { return port_; }
 

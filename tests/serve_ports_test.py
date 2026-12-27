@@ -5,8 +5,8 @@ serve_ports_test.py metal SERVER                 the Metal server's source over 
 serve_ports_test.py FRONT SERVER RUNTIME DRIVER  the CUDA server, built or shipped, over tests/cuda_standin.cpp (ctest:
                                                  serve_ports); FRONT is the HTTP front that it was built with, proxygen or mini
 
-What is still wrong is expected to fail, with its bug's number, on the fronts that have it: #4953 it aborts or stays, #4956
-the port is taken after the load and the refusal does not help, #4958 the number is not checked.
+What is still wrong is expected to fail, with its bug's number, on the fronts that have it: #4956 the port is taken
+after the load and the refusal does not help, #4958 the number is not checked.
 """
 
 import os
@@ -78,7 +78,6 @@ class ServePort(unittest.TestCase):
         self.assertIn(f"127.0.0.1:{port}", said)
         self.assertTrue(self.was_loaded(said), said)
 
-    @known(4953, "proxygen", "metal")
     def test_a_taken_port_ends_the_server(self):
         for host in ("127.0.0.1", "0.0.0.0"):
             with self.subTest(host=host), ports.held() as port:
@@ -89,7 +88,7 @@ class ServePort(unittest.TestCase):
                 self.assert_about_the_port(said)
                 self.assertNotRegex(said, f"(?m){SERVES}")
 
-    @known(4956, "mini", "metal")
+    @known(4956, "mini")
     def test_a_taken_port_is_named(self):
         with ports.held() as port:
             _, _, said = self.start(port, settle=SETTLE_S)
@@ -130,7 +129,6 @@ class ServePort(unittest.TestCase):
             self.assertGreater(code, 0, said)
             self.assertIn("--port", said)
 
-    @known(4953, "proxygen", "metal")
     def test_no_free_port_ends_the_server(self):
         argv = ports.one_port(self.argv(0))
         if not argv:

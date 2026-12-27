@@ -155,6 +155,7 @@
 #include <cstring>
 #include <ctime>
 #include <deque>
+#include <exception>
 #include <fstream>
 #include <iterator>
 #include <map>
@@ -3357,9 +3358,15 @@ int main(int argc, char** argv) try {
       {folly::SocketAddress(host, static_cast<uint16_t>(port), true), proxygen::HTTPServer::Protocol::HTTP}};
   proxygen::HTTPServer server(std::move(options));
   server.bind(ips);
-  std::cerr << "ragon-serve: serving " << name << " on " << host << ":" << port << "\n";
-  std::thread t([&] { server.start(); });
+  // Whoever waits for this line goes on with it, so it comes once the server listens. A start that fails is handed back
+  // here: thrown in the thread, it would end the process with a crash trace.
+  std::exception_ptr failed;
+  std::thread t([&] {
+    server.start([&] { std::cerr << "ragon-serve: serving " << name << " on " << host << ":" << port << "\n"; },
+                 [&](std::exception_ptr why) { failed = why; });
+  });
   t.join();
+  if (failed) std::rethrow_exception(failed);
   if (spans) spans->finish();  // every handler has returned: the last records go out before the engine is taken down
   return 0;
 } catch (const std::exception& e) {  // a start that cannot go on (a drafter of another shape, say) is a refusal, not a core dump

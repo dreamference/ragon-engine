@@ -526,13 +526,18 @@ void HTTPServer::bind(std::vector<IPConfig>& addresses) {
   }
 }
 
-void HTTPServer::start() {
+void HTTPServer::start(std::function<void()> onSuccess, std::function<void(std::exception_ptr)> onError) {
   for (int sig : options_.shutdownOn) std::signal(sig, on_shutdown_signal);
   RequestHandlerFactory* factory = options_.handlerFactories.empty() ? nullptr : options_.handlerFactories.front().get();
-  if (!factory) throw std::runtime_error("no handler factory");
+  if (!factory) {
+    const auto why = std::make_exception_ptr(std::runtime_error("no handler factory"));
+    if (!onError) std::rethrow_exception(why);
+    return onError(why);
+  }
   for (auto& f : options_.handlerFactories) f->onServerStart(nullptr);
   const int idle_ms = static_cast<int>(std::max<long long>(1000, options_.idleTimeout.count()));
   const auto connections = std::make_shared<Connections>();
+  if (onSuccess) onSuccess();
   while (!stop_.load() && !g_signalled.load()) {
     for (intptr_t l : listeners_) {
       const sock_t ls = static_cast<sock_t>(l);
