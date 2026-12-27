@@ -48,7 +48,6 @@
 
 #import <Foundation/Foundation.h>
 
-#include <arpa/inet.h>
 #include <dirent.h>
 #include <mach-o/dyld.h>
 #include <netinet/in.h>
@@ -1791,6 +1790,7 @@ int main(int argc, char** argv, char** envp) try {
       S.repetition = r;
     }
 
+    ragon::link::HeldPort held(host, port, "--port");  // before the load: a taken port costs none
     Tokenizer tok(model_dir + "/tokenizer.json", pretokenizer == "production" ? ragon::kProductionPretokenizer : "");
     S.tok = &tok;
     Specials sp;
@@ -1900,20 +1900,8 @@ int main(int argc, char** argv, char** envp) try {
     }
 
     signal(SIGPIPE, SIG_IGN);
-    const int ls = ::socket(AF_INET, SOCK_STREAM, 0);
+    const int ls = int(held.listen(64));
     const int one = 1;
-    setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(port);
-    if (inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) {
-      std::fprintf(stderr, "--host %s: not an IPv4 address\n", host.c_str());
-      return 2;
-    }
-    if (::bind(ls, reinterpret_cast<sockaddr*>(&addr), sizeof addr) != 0 || ::listen(ls, 64) != 0) {
-      std::fprintf(stderr, "ragon-serve: cannot listen on %s port %d: %s\n", host.c_str(), port, std::strerror(errno));
-      return 1;
-    }
     S.at_ready = ragon::mac_ready_memory(ragon::read_mac_memory,
                                          [](int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); });
     std::fprintf(stderr, "metal serve: %s\n", mac_ready_line(S.at_ready, host_available_mb()).c_str());

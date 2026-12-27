@@ -1,16 +1,17 @@
 // The CUDA runtime (libcudart.so.13) and driver (libcuda.so.1) without a GPU, for tests/serve_ports_test.py. Preloaded
 // into the server that ships, unchanged, they let it load a small checkpoint on the CPU and get as far as its port: device
 // memory is host memory, copies copy, and no kernel runs, so whatever the server would answer is meaningless.
-// Built twice: with STANDIN_DRIVER the driver, else the runtime. RAGON_STANDIN_LOADED names a file that is written when the
-// first device memory is asked for, so that a test can tell a refusal before the load from one after it.
+// Built twice: with STANDIN_DRIVER the driver, else the runtime. The load is the first device memory that is asked for
+// (tests/load_gate.hpp).
 #include <cuda.h>
 #include <cuda_runtime.h>
 
-#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <utility>
+
+#include "load_gate.hpp"
 
 namespace {
 template <typename T>
@@ -57,9 +58,7 @@ cudaError_t cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(int* n, const
 }
 
 cudaError_t cudaMalloc(void** p, size_t n) {
-  static std::atomic<bool> told{false};
-  if (const char* path = std::getenv("RAGON_STANDIN_LOADED"); path && !told.exchange(true))
-    if (std::FILE* f = std::fopen(path, "w")) std::fclose(f);
+  load_gate();
   return (*p = std::calloc(1, n ? n : 1)) ? cudaSuccess : cudaErrorMemoryAllocation;
 }
 cudaError_t cudaFree(void* p) { return std::free(p), cudaSuccess; }

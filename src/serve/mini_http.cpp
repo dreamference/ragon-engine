@@ -13,6 +13,7 @@
 using sock_t = SOCKET;
 static const sock_t kNoSocket = INVALID_SOCKET;
 static void close_socket(sock_t s) { closesocket(s); }
+static int socket_error() { return WSAGetLastError(); }
 static int poll_one(sock_t s, int timeout_ms) {
   WSAPOLLFD p{};
   p.fd = s;
@@ -33,6 +34,7 @@ using sock_t = int;
 static const int kShutBoth = SHUT_RDWR;
 static const sock_t kNoSocket = -1;
 static void close_socket(sock_t s) { ::close(s); }
+static int socket_error() { return errno; }
 static int poll_one(sock_t s, int timeout_ms) {
   pollfd p{};
   p.fd = s;
@@ -48,12 +50,18 @@ static const int kSendFlags = 0;  // SIGPIPE is ignored (HTTPServer's constructo
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <csignal>
 #include <cstdio>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
+#include <system_error>
 #include <thread>
+
+#include "link/port.hpp"
+
+static const int kBacklog = 128;  // connections that wait to be accepted
 
 namespace folly {
 
@@ -491,38 +499,19 @@ HTTPServer::~HTTPServer() {
 
 void HTTPServer::bind(std::vector<IPConfig>& addresses) {
   for (const auto& a : addresses) {
-    addrinfo hints{}, *res = nullptr;
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    hints.ai_flags = AI_PASSIVE;
-    const std::string port = std::to_string(a.address.port());
-    const char* host = a.address.host().empty() ? nullptr : a.address.host().c_str();
-    if (getaddrinfo(host, port.c_str(), &hints, &res) != 0 || !res)
-      throw std::runtime_error("cannot resolve " + a.address.host() + ":" + port);
-    sock_t s = ::socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-    if (s == kNoSocket) {
-      freeaddrinfo(res);
-      throw std::runtime_error("socket() failed");
+    if (!options_.existingSockets.empty()) {
+      const intptr_t s = options_.existingSockets.front();
+      options_.existingSockets.erase(options_.existingSockets.begin());
+      listeners_.push_back(s);
+      port_ = a.address.port();
+      if (::listen(static_cast<sock_t>(s), kBacklog) != 0)
+        throw std::system_error(socket_error(), std::system_category());
+      continue;
     }
-    int one = 1;
-#ifdef _WIN32
-    setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&one), sizeof one);
-#else
-    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-#endif
-    if (::bind(s, res->ai_addr, static_cast<int>(res->ai_addrlen)) != 0 || ::listen(s, 128) != 0) {
-      freeaddrinfo(res);
-      close_socket(s);
-      throw std::runtime_error("cannot bind " + a.address.host() + ":" + port);
-    }
-    freeaddrinfo(res);
-    sockaddr_storage ss{};
-    socklen_t len = sizeof ss;
-    if (getsockname(s, reinterpret_cast<sockaddr*>(&ss), &len) == 0) {
-      if (ss.ss_family == AF_INET) port_ = ntohs(reinterpret_cast<sockaddr_in*>(&ss)->sin_port);
-      if (ss.ss_family == AF_INET6) port_ = ntohs(reinterpret_cast<sockaddr_in6*>(&ss)->sin6_port);
-    }
-    listeners_.push_back(static_cast<intptr_t>(s));
+    ragon::link::HeldPort port(a.address.host(), a.address.port(), "--port");
+    port_ = port.port();
+    listeners_.reserve(listeners_.size() + 1);
+    listeners_.push_back(port.listen(kBacklog));
   }
 }
 

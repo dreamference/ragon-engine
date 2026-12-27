@@ -22,6 +22,7 @@
 
 #include "link/socket.hpp"
 #include "link/frame.hpp"
+#include "link/port.hpp"
 #include "link/secure.hpp"
 
 namespace ragon::link {
@@ -53,6 +54,7 @@ struct LinkConfig {
   bool listen = false;      // listen for the previous stage, or dial the next one
   std::string host;         // dial: the next stage's address; listen: the address to bind ("" = every address)
   uint16_t port = 18200;
+  std::shared_ptr<HeldPort> held;  // listen: the port when it was taken before, on `host`; else the link takes it itself
   OwnKey key;
   std::vector<Ed25519Key> pinned;
   Identity me;

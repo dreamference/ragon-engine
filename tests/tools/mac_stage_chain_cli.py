@@ -613,11 +613,9 @@ class MacChain(unittest.TestCase):
                 with self.subTest(stage=stage, listen=listen):
                     self.taken(stage, listen=listen)
 
-    @unittest.expectedFailure  # bug #4956: the refusal does not say what to do
     def test_a_taken_port_is_refused_with_what_to_do(self):
         self.assertRegex(self.taken(2)[1], ports.REMEDY)
 
-    @unittest.expectedFailure  # bug #4956: the port is taken after the load
     def test_a_taken_port_is_refused_before_the_load(self):
         self.assertNotIn(" loaded in ", self.taken(2)[1])
 
@@ -635,7 +633,6 @@ class MacChain(unittest.TestCase):
         self.assertEqual(code, 1, said)
         self.assertIn("cannot listen on 127.0.0.1 port 0: ", said)
 
-    @unittest.expectedFailure  # bug #4956: the last stage waits for ever
     def test_a_chain_without_its_middle_ends(self):
         """Stage 0 gives up after its wait. The last stage has loaded and listens, and nobody will dial it."""
         last = self.start(2, up_wait=2)

@@ -1,5 +1,6 @@
 // Four deterministic layers in place of device compute for the native pair CLI fixture.
 #pragma once
+#include "../../load_gate.hpp"
 #include "advisor/pair.hpp"
 #include "core/glm53_config.hpp"
 #include "core/safetensors.hpp"
@@ -18,6 +19,7 @@ class Glm53StageModel final : public StageModel {
                   const std::vector<std::string>& shards, int, bool, int)
       : first_(first), last_(last), chunk_(chunk), context_(context) {
     if (std::getenv("FIXTURE_FORBID_LOAD")) throw std::runtime_error("unexpected stage load");
+    load_gate();
     Checkpoint checkpoint(dir, shards);
     for (int layer = first; layer <= last; ++layer)
       checkpoint.get("model.language_model.layers." + std::to_string(layer) + ".fixture");

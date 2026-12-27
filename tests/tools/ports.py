@@ -55,6 +55,29 @@ def held(host="127.0.0.1"):
                 break
 
 
+def assert_held(proc, port, loaded, go):
+    """While `proc` loads (tests/load_gate.hpp, with these two files), no other program gets its port, and a caller is
+    refused, as on a port that nobody has. Then the load goes on."""
+    end = time.monotonic() + 30
+    while not loaded.exists():
+        assert proc.poll() is None and time.monotonic() < end, f"it does not load; exit code {proc.poll()}"
+        time.sleep(0.01)
+    for reuse in (0, 1):  # 1: as every server sets it, to start again on its old port
+        with socket.socket() as other:
+            other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, reuse)
+            try:
+                other.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+            raise AssertionError(f"another program takes the port during the load (SO_REUSEADDR {reuse})")
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=5).close()
+    except ConnectionRefusedError:
+        go.touch()
+        return
+    raise AssertionError("a caller gets through while nobody serves yet")
+
+
 def run(argv, env=None, limit=30, started=None, settle=0):
     """(exit code, seconds, what it said) of a program that ends by itself within `limit` seconds, with no process of its
     own left. If it says something that `started` matches, it did not refuse: it is ended `settle` seconds later, and the

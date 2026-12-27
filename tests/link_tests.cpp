@@ -712,6 +712,73 @@ int holder(const char* address, uint16_t* port) {
   return fd;
 }
 
+// A port held from before a load: no program gets it, with SO_REUSEADDR or without, and whoever dials it is refused until
+// it listens. So it is for a first start, and for one after a program whose last connections still linger on the port.
+void test_held_port() {
+  const auto address = [](uint16_t port) {
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_port = htons(port);
+    return a;
+  };
+  const auto taken_by = [&](uint16_t port, int reuse) {
+    const int fd = socket(AF_INET, SOCK_STREAM, 0);
+    const auto a = address(port);
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    const bool taken = bind(fd, reinterpret_cast<const sockaddr*>(&a), sizeof(a)) == 0;
+    close(fd);
+    return taken;
+  };
+  const auto dial = [&](uint16_t port) {  // the connection, or -1 with errno
+    const int fd = socket(AF_INET, SOCK_STREAM, 0);
+    const auto a = address(port);
+    if (connect(fd, reinterpret_cast<const sockaddr*>(&a), sizeof(a)) == 0) return fd;
+    const int why = errno;
+    close(fd);
+    errno = why;
+    return -1;
+  };
+  const int before = open_sockets();
+  uint16_t port = 0;
+  for (int start = 0; start < 3; ++start) {
+    const std::string what = "held port, start " + std::to_string(start) + ": ";
+    HeldPort held("127.0.0.1", port, "--port");
+    expect(held.port() != 0 && (start == 0 || held.port() == port), what + "it has the port");
+    port = held.port();
+    expect(!taken_by(port, 0) && !taken_by(port, 1), what + "no other program gets it");
+    expect(dial(port) == -1 && errno == ECONNREFUSED, what + "a caller is refused");
+    std::string why;
+    try {
+      HeldPort second("127.0.0.1", port, "--port");
+    } catch (const std::exception& e) {
+      why = e.what();
+    }
+    expect(why.starts_with("cannot listen on 127.0.0.1 port " + std::to_string(port) + ": ") &&
+               why.ends_with("; end the program that has this port, or choose another port with --port"),
+           what + "a second start is refused with what to do: " + why);
+    const int fd = int(held.listen(8)), near = dial(port), far = accept(fd, nullptr, nullptr);
+    expect(near >= 0 && far >= 0, what + "a caller is served once it listens");
+    close(far);  // the server's side first, so that this connection lingers on its port
+    char byte;
+    (void)!read(near, &byte, 1);
+    close(near);
+    close(fd);
+  }
+  expect(open_sockets() == before, "held port: no socket stays open");
+  const auto wrong = [](const char* text) {
+    try {
+      port_number("--port", text);
+    } catch (const std::invalid_argument& e) {
+      return std::string(e.what()).starts_with("--port: ");
+    }
+    return false;
+  };
+  for (const char* text : {"", "0", "-1", "+80", " 80", "80 ", "80x", "x", "65536", "70000", "4294967376"})
+    expect(wrong(text), std::string("port number: \"") + text + "\" is refused");
+  expect(port_number("--port", "1") == 1 && port_number("--port", "65535") == 65535, "port number: 1 and 65535");
+}
+
 // A stage told to listen on a name: the port in use on any address of the name is refused with that address, because a
 // peer may dial it and reach the port's other holder. An address this machine does not have is passed over.
 void test_listen_in_use() {
@@ -1996,6 +2063,7 @@ int main(int argc, char** argv) {
       {"three_stages", test_three_stages},
       {"standin_positions", test_standin_positions},
       {"rows_end_epoch", test_rows_end_epoch},
+      {"held_port", test_held_port},
       {"listen_in_use", test_listen_in_use},
       {"not_connected", test_not_connected},
       {"faults", test_faults},

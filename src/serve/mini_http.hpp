@@ -257,6 +257,9 @@ struct HTTPServerOptions {
   std::vector<int> shutdownOn;
   bool enableContentCompression = false;
   std::vector<std::unique_ptr<RequestHandlerFactory>> handlerFactories;
+  // Bound sockets for the first addresses of bind(), which listens on them; the server closes them.
+  std::vector<intptr_t> existingSockets;
+  void useExistingSocket(intptr_t socket) { existingSockets.push_back(socket); }
 };
 
 class HTTPServer {
@@ -268,7 +271,7 @@ class HTTPServer {
   };
   explicit HTTPServer(HTTPServerOptions options);
   ~HTTPServer();
-  // Binds and listens (throws std::runtime_error on failure); port 0 picks a free port (port()).
+  // Listens on each address (throws std::runtime_error on failure); port 0 picks a free port (port()).
   void bind(std::vector<IPConfig>& addresses);
   void bind(std::vector<IPConfig>&& addresses) { bind(addresses); }
   // Accepts until stop() or a signal of options.shutdownOn; each connection on its own thread. Then ends the open

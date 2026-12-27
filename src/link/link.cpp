@@ -169,47 +169,9 @@ Link::Link(LinkConfig cfg, Write write, Decode decode_header)
   std::random_device rd;
   next_epoch_ = (rd() & 0x7fffffffu) | 1u;  // a restarted dialer never reuses its last connection's number
   if (cfg_.listen) {
-    addrinfo hints{}, *res = nullptr;
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    hints.ai_flags = AI_PASSIVE;
-    std::string port = std::to_string(cfg_.port);
-    int rc = getaddrinfo(cfg_.host.empty() ? nullptr : cfg_.host.c_str(), port.c_str(), &hints, &res);
-    if (rc != 0) throw std::runtime_error("listen address: " + net::address_error(rc));
-    std::unique_ptr<addrinfo, decltype(&freeaddrinfo)> addresses(res, freeaddrinfo);
-    const auto refuse = [&](const addrinfo& a, int why) {
-      char address[NI_MAXHOST] = "";
-      const auto length = static_cast<net::Length>(a.ai_addrlen);
-      getnameinfo(a.ai_addr, length, address, sizeof(address), nullptr, 0, NI_NUMERICHOST);
-      throw std::runtime_error("cannot listen on " + std::string(address) + " port " + port + ": " +
-                               net::bind_message(why));
-    };
-    // The stage listens on the first address of the name that this machine has. Every address must be free, because a
-    // peer may dial any of them and would reach the port's other holder. Each is tried and released before the stage
-    // takes its own: held together, "every address" of IPv4 and of IPv6 would refuse each other.
-    const addrinfo* mine = nullptr;
-    int why = 0;
-    for (const addrinfo* a = res; a; a = a->ai_next) {
-      if (auto fd = net::bound(*a, &why); fd != net::invalid) {
-        net::close(fd);
-        if (!mine) mine = a;
-      } else if (!net::absent(why) || (!mine && !a->ai_next)) {
-        refuse(*a, why);
-      }
-    }
-    auto fd = net::bound(*mine, &why);
-    if (fd == net::invalid) refuse(*mine, why);
-    if (listen(fd, 8) != 0) {
-      why = net::error();
-      net::close(fd);
-      refuse(*mine, why);
-    }
-    listen_fd_ = fd;
-    sockaddr_storage ss{};
-    net::Length len = sizeof(ss);
-    getsockname(listen_fd_, reinterpret_cast<sockaddr*>(&ss), &len);
-    port_ = ntohs(ss.ss_family == AF_INET6 ? reinterpret_cast<sockaddr_in6*>(&ss)->sin6_port
-                                           : reinterpret_cast<sockaddr_in*>(&ss)->sin_port);
+    if (!cfg_.held) cfg_.held = std::make_shared<HeldPort>(cfg_.host, cfg_.port, "--listen");
+    port_ = cfg_.held->port();
+    listen_fd_ = static_cast<net::Socket>(cfg_.held->listen(8));
   } else {
     port_ = cfg_.port;
   }

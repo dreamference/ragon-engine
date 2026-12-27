@@ -83,7 +83,8 @@ include(cmake/advisor.cmake)
 # The request span (--telemetry) with a fake model over the built-in HTTP front, and ragon-serve's Responses route on it:
 # the route's text is copied out of src/serve/main.cpp, which compiles only with the engine (tests/route_text.py).
 function(add_request_span_test)
-  add_executable(ragon-request-span-tests tests/request_span_tests.cpp src/serve/request_span.cpp src/serve/mini_http.cpp)
+  add_executable(ragon-request-span-tests tests/request_span_tests.cpp src/serve/request_span.cpp src/serve/mini_http.cpp
+                 src/link/port.cpp)
   target_include_directories(ragon-request-span-tests PRIVATE src)
   target_compile_definitions(ragon-request-span-tests PRIVATE RAGON_MINI_HTTP=1 RAGON_API_HOST_ONLY)
   target_link_libraries(ragon-request-span-tests PRIVATE nlohmann_json::nlohmann_json Threads::Threads)
@@ -233,7 +234,7 @@ if(RAGON_BACKEND STREQUAL "hip")
     add_executable(ragon-serve src/serve/main.cpp src/serve/mini_http.cpp src/link/port.cpp)
     target_compile_definitions(ragon-serve PRIVATE RAGON_MINI_HTTP=1)
     target_link_libraries(ragon-serve PRIVATE ragon_api Threads::Threads)
-    add_executable(ragon-mini-http-tests tests/mini_http_tests.cpp src/serve/mini_http.cpp)
+    add_executable(ragon-mini-http-tests tests/mini_http_tests.cpp src/serve/mini_http.cpp src/link/port.cpp)
     target_include_directories(ragon-mini-http-tests PRIVATE src)
     target_link_libraries(ragon-mini-http-tests PRIVATE Threads::Threads)
     if(WIN32)
@@ -398,7 +399,7 @@ foreach(projection IN ITEMS all_fast kda dsa)
            ${CMAKE_CURRENT_SOURCE_DIR}/bench/glm53_linear/bench_faults.py $<TARGET_FILE:glm53-linear-bench-fixture> ${projection})
 endforeach()
 
-add_executable(ragon-mini-http-tests tests/mini_http_tests.cpp src/serve/mini_http.cpp)
+add_executable(ragon-mini-http-tests tests/mini_http_tests.cpp src/serve/mini_http.cpp src/link/port.cpp)
 target_include_directories(ragon-mini-http-tests PRIVATE src)
 target_link_libraries(ragon-mini-http-tests PRIVATE Threads::Threads)
 add_test(NAME mini_http COMMAND ragon-mini-http-tests)
@@ -811,7 +812,7 @@ set(route ${CMAKE_CURRENT_BINARY_DIR}/image_wait_text)
 add_custom_command(OUTPUT ${route}/handler_parts.hpp ${route}/generate_responses.hpp ${route}/image_wait.hpp
                    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/route_text.py ${CMAKE_CURRENT_SOURCE_DIR}/src ${route}
                    DEPENDS tests/route_text.py src/serve/main.cpp src/serve/image_input.hpp VERBATIM)
-add_executable(ragon-image-wait-tests tests/image_wait_tests.cpp src/serve/mini_http.cpp ${route}/handler_parts.hpp
+add_executable(ragon-image-wait-tests tests/image_wait_tests.cpp src/serve/mini_http.cpp src/link/port.cpp ${route}/handler_parts.hpp
                ${route}/generate_responses.hpp ${route}/image_wait.hpp)
 target_include_directories(ragon-image-wait-tests PRIVATE ${route})
 target_compile_definitions(ragon-image-wait-tests PRIVATE RAGON_MINI_HTTP=1)

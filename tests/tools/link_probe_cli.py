@@ -156,7 +156,6 @@ class LinkProbe(unittest.TestCase):
         self.assertEqual(code, 2, said)
         self.assertIn("cannot listen on 127.0.0.1 port 0: ", said)
 
-    @unittest.expectedFailure  # bug #4956: the refusal does not say what to do
     def test_a_refusal_says_what_to_do(self):
         with ports.held() as port:
             _, _, said = ports.run([PROBE, "serve", "--listen", str(port), *self.side(1)], None, 20, "^serving")

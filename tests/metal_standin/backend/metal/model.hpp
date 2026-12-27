@@ -24,6 +24,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "../../../load_gate.hpp"
 #include "backend/metal/slot_plan.hpp"
 #define read_mac_memory read_mac_memory_host_os  // macOS has its own
 #include "core/mac_memory.hpp"
@@ -69,6 +70,7 @@ class Model {
   }
   SlotShape slot_shape() const { return plan_shape("", has_draft_ ? "draft" : "", chunk_); }
   void load(Queue&, const std::string& dir, int max_ctx, int chunk) {
+    load_gate();
     max_ctx_ = size_t(max_ctx), chunk_ = chunk;
     std::ifstream file(dir + "/tokenizer.json");
     std::vector<int> call;

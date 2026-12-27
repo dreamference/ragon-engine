@@ -13,7 +13,7 @@
 // reads, {"prompt_id", "effort", "ids"} (the stop token included), with the pick's gap and logit digest per token,
 // "end" ("stop" or "max_new") and timings. A failed answer (the link lost, stage 1's ERROR) goes to stderr as a
 // JSON line with "error" instead and the run goes on with the next prompt once the link is back (at most --up-wait
-// seconds, default 900: stage 1 reloads its weights after a restart); the exit code is then 3. Every line carries
+// seconds in one outage, default 900: stage 1 reloads its weights after a restart); the exit code is then 3. Every line carries
 // the run identity (advisor/pair_run.hpp: this binary's sha256, the checkpoint, the cut, the stop set, the chunk)
 // with the prompt ids' sha256 and max_new; answers already in --out are skipped and new ones appended, so a run
 // resumes, but only into an --out of the same identity: any other (a rebuilt binary, another cut, checkpoint or
@@ -309,6 +309,7 @@ struct Address {
 };
 struct Addresses {
   Address listen, peer;
+  std::shared_ptr<link::HeldPort> held;  // listen, taken before the load
 };
 
 Addresses addresses(const std::map<std::string, std::string>& a, bool listens, bool dials) {
@@ -336,9 +337,15 @@ int serve(const std::map<std::string, std::string>& a, Glm53StageModel& st, int 
     }
   }
   c.listen = true;
-  c.host = at.listen.host, c.port = at.listen.port;
+  c.host = at.listen.host, c.port = at.listen.port, c.held = at.held;
   link::Link l(c);
   output.note(text("stage %d listening on port %u", stage, unsigned(l.port())));
+  // Only the middle stage calls the last one of a chain. One that did not start in this time (its port was taken, say)
+  // will not come, and the model would stay loaded for nobody. A pair's stage 1 stays: each run is a new caller.
+  if (settings.stage_cuts.size() > 1 && !next && !l.wait_up(startup_wait(a)) && !l.stats().connections) {
+    output.note(text("stage %d: upstream stage %d did not come", stage, stage - 1));
+    return 3;
+  }
   const auto reuse = reuse_for(a, st, output);
   StageServer server(st, l, sessions, reuse.get(), next.get(), say_to(output));
   server.run();
@@ -373,7 +380,8 @@ int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, cons
   int failed = 0;
   int left = 0;
   size_t next = 0;
-  std::mutex mu;  // next, failed, left and the lines of the answers
+  bool away = false;
+  std::mutex mu;  // next, failed, left, away and the lines of the answers
   // Each conversation takes the next question in the file's order; the answers are written as they end.
   const auto converse = [&](GenerateConfig g) {
     std::unique_lock lk(mu);
@@ -387,11 +395,16 @@ int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, cons
         ++left;
         continue;
       }
+      // The wait for the other half is one for the whole of an absence, not one for each question.
+      const auto wait = away ? std::chrono::seconds(0) : up_wait;
       lk.unlock();
-      if (l && !l->wait_up(up_wait)) {
+      const bool up = !l || l->wait_up(wait);
+      if (!up && wait.count() > 0)
         output.note(text("the link is still down after %llds: %s", (long long)up_wait.count(),
                          l->stats().last_failure.c_str()));
-      }
+      lk.lock();
+      away = !up;
+      lk.unlock();
       g.max_new = j.max_new;
       g.forced = j.forced.value_or(std::vector<uint32_t>{});
       const std::chrono::duration<double, std::milli> started = std::chrono::steady_clock::now() - start;
@@ -503,7 +516,7 @@ int run(int argc, char** argv, StageOutput& output) {
     } else if (stage != 0 && stage != 1) {
       throw std::invalid_argument("the Spark pair has stages zero and one");
     }
-    const Addresses at = addresses(a, stage != 0, dials);
+    Addresses at = addresses(a, stage != 0, dials);
     const int max_chunk = a.count("--max-chunk") ? std::stoi(a.at("--max-chunk")) : 512;
     if (a.count("--preflight-only") && !a.count("--stage-cuts"))
       throw std::invalid_argument("--preflight-only needs shared stage cuts");
@@ -551,6 +564,7 @@ int run(int argc, char** argv, StageOutput& output) {
     output.note(text("stage %d: plans %.2f GiB (%d conversations, %s weights)", stage,
                  planned / double(1 << 30), sessions, ragon::glm53_weight_format_name(start.weights)));
     if (a.count("--preflight-only")) return 0;
+    if (stage != 0) at.held = std::make_shared<link::HeldPort>(at.listen.host, at.listen.port, "--listen");
     const ragon::advisor::MemoryWatchdog guard(memory);  // from before the first weight load to the end of the run
     const auto t0 = std::chrono::steady_clock::now();
     Glm53StageModel st(start.dir, first, last, max_chunk, start.max_context, start.weights, stage, start.shards,

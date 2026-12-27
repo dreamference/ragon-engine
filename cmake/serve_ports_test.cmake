@@ -5,6 +5,7 @@ foreach(library cudart cuda)
   target_include_directories(ragon-${library}-standin PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
 endforeach()
 target_compile_definitions(ragon-cuda-standin PRIVATE STANDIN_DRIVER)
+target_sources(ragon-cuda-standin PRIVATE tests/standin_listen.cpp)
 set_target_properties(ragon-cuda-standin PROPERTIES OUTPUT_NAME cuda-standin NO_SONAME ON)
 set_target_properties(ragon-cudart-standin PROPERTIES OUTPUT_NAME cudart-standin NO_SONAME ON)
 target_link_options(ragon-cudart-standin PRIVATE -Wl,-soname,libcudart.so.13

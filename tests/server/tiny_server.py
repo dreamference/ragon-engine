@@ -48,7 +48,7 @@ def has_started(client) -> bool:
             return True
         time.sleep(0.1)
     code, log = client.proc.poll(), client.log()
-    if code == 2 and f"ragon-serve: cannot bind {client.url.removeprefix('http://')}\n" in log:
+    if code == 2 and f"ragon-serve: cannot listen on 127.0.0.1 port {client.url.rpartition(':')[2]}: " in log:
         return False
     pytest.fail(f"server failed to start (exit {code})\n{log[-4000:]}")
 

@@ -51,6 +51,7 @@ inline int error() { return WSAGetLastError(); }
 inline std::string address_error(int code) { return gai_strerrorA(code); }
 inline bool connecting() { return error() == WSAEWOULDBLOCK; }
 inline bool absent(int code) { return code == WSAEADDRNOTAVAIL || code == WSAEAFNOSUPPORT; }  // no such address here
+inline bool in_use(int code) { return code == WSAEADDRINUSE || code == WSAEACCES; }  // for bind_message()'s reasons
 inline int poll(Poll* fds, int n, int ms) { return WSAPoll(fds, n, ms); }
 inline void block_sigpipe() {}
 // Overlapped, as socket() makes them: on any other socket Windows ignores SO_RCVTIMEO and SO_SNDTIMEO (a 500 ms timeout
@@ -75,6 +76,7 @@ inline int error() { return errno; }
 inline std::string address_error(int code) { return gai_strerror(code); }
 inline bool connecting() { return errno == EINPROGRESS; }
 inline bool absent(int code) { return code == EADDRNOTAVAIL || code == EAFNOSUPPORT; }  // no such address here
+inline bool in_use(int code) { return code == EADDRINUSE; }
 using ::poll;
 inline void block_sigpipe() {
   sigset_t s;
@@ -144,20 +146,39 @@ inline std::string bind_message(int code) {
   return message(code);
 }
 
-// A socket a stage may listen on, bound to one address; invalid, with the system's reason in *why, when it cannot be.
+// A socket bound to one address, which no other program can bind while it does not listen yet (link/port.hpp);
+// invalid, with the system's reason in *why, when it cannot be. A restart need not wait for the last connections of the
+// program before it to time out: SO_REUSEADDR is for that. On Linux it also lets another program that sets it bind the
+// port too, for as long as nobody listens, so there it is set only when the port cannot be had without, and only for the
+// bind; before_listen() sets it for good, because a port whose old connections lack it is refused to the next start.
 inline Socket bound(const addrinfo& a, int* why) {
   Socket fd = open(a.ai_family, a.ai_socktype, a.ai_protocol);
   if (fd != invalid) {
+    const auto binds = [&] { return bind(fd, a.ai_addr, static_cast<Length>(a.ai_addrlen)) == 0; };
 #ifdef _WIN32
     option(fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, 1);
 #else
-    option(fd, SOL_SOCKET, SO_REUSEADDR, 1);  // a restart does not wait for its last connections to time out
+#ifdef __linux__
+    if (binds()) return fd;
 #endif
-    if (bind(fd, a.ai_addr, static_cast<Length>(a.ai_addrlen)) == 0) return fd;
+    option(fd, SOL_SOCKET, SO_REUSEADDR, 1);
+#endif
+    if (binds()) {
+#ifdef __linux__
+      option(fd, SOL_SOCKET, SO_REUSEADDR, 0);
+#endif
+      return fd;
+    }
   }
   *why = error();
   if (fd != invalid) close(fd);
   return invalid;
+}
+
+inline void before_listen([[maybe_unused]] Socket fd) {
+#ifdef __linux__
+  option(fd, SOL_SOCKET, SO_REUSEADDR, 1);
+#endif
 }
 
 inline bool connected(Socket fd, std::chrono::milliseconds timeout, std::string* why) {
