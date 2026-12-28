@@ -60,6 +60,10 @@ PrefixReuse::PrefixReuse(StageModel& stage, size_t budget_bytes, uint32_t stride
     size_t off = 0;
     return arena_->alloc(bytes, &off) ? region_ + off : nullptr;
   };
+  ops.alloc_state = [this](size_t bytes) -> void* {
+    size_t off = 0;
+    return arena_->alloc(bytes, &off, true) ? region_ + off : nullptr;
+  };
   ops.release = [this](void* p) { arena_->release(size_t(static_cast<uint8_t*>(p) - region_)); };
   ops.store = [this](void* buf, int buf_start, int buf_len, int from, int to) {
     stage_.reuse_store_kv(session_, buf, buf_start, buf_len, from, to);

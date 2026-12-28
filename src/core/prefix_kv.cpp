@@ -11,26 +11,31 @@ ArenaAlloc::ArenaAlloc(size_t size, size_t align) : size_(size - size % align), 
   if (size_ > 0) free_[0] = size_;
 }
 
-bool ArenaAlloc::alloc(size_t bytes, size_t* offset) {
-  if (bytes == 0) return false;
-  bytes = (bytes + align_ - 1) / align_ * align_;
-  for (auto it = free_.begin(); it != free_.end(); ++it)
-    if (it->second >= bytes) {
-      const size_t at = it->first, len = it->second;
-      if (len > bytes) {
-        used_[at] = bytes;  // the only allocation, before anything changes
-        auto rest = free_.extract(it);
-        rest.key() = at + bytes;
-        rest.mapped() = len - bytes;
-        free_.insert(std::move(rest));
-      } else {
-        used_.insert(free_.extract(it));
-      }
-      in_use_ += bytes;
-      *offset = at;
-      return true;
-    }
-  return false;
+bool ArenaAlloc::alloc(size_t bytes, size_t* offset, bool from_end) {
+  if (bytes == 0 || bytes > size_) return false;
+  bytes = (bytes - 1) / align_ * align_ + align_;
+  const auto fits = [bytes](const auto& range) { return range.second >= bytes; };
+  auto it = free_.end();
+  if (from_end) {
+    auto high = std::find_if(free_.rbegin(), free_.rend(), fits);
+    if (high != free_.rend()) it = std::prev(high.base());
+  } else {
+    it = std::find_if(free_.begin(), free_.end(), fits);
+  }
+  if (it == free_.end()) return false;
+  const size_t at = it->first + (from_end ? it->second - bytes : 0);
+  if (it->second == bytes) {
+    used_.insert(free_.extract(it));
+  } else {
+    used_.emplace(at, bytes);  // allocate before changing the free range
+    auto rest = free_.extract(it);
+    if (!from_end) rest.key() += bytes;
+    rest.mapped() -= bytes;
+    free_.insert(std::move(rest));
+  }
+  in_use_ += bytes;
+  *offset = at;
+  return true;
 }
 
 void ArenaAlloc::release(size_t offset) noexcept {
@@ -219,17 +224,30 @@ void PrefixKvTree::evict(int leaf) {
 }
 
 bool PrefixKvTree::make_room(size_t need, uint64_t epoch) {
-  while (bytes_ + need > budget_) {
-    int victim = -1;
-    for (size_t i = 1; i < nodes_.size(); ++i) {
-      const Node& n = nodes_[i];
-      if (!n.live || !n.kids.empty() || n.used >= epoch) continue;
-      if (victim < 0 || n.used < nodes_[victim].used) victim = static_cast<int>(i);
-    }
-    if (victim < 0) return false;
-    evict(victim);
+  while (need > budget_ - bytes_) {
+    if (!evict_older(epoch)) return false;
   }
   return true;
+}
+
+bool PrefixKvTree::evict_older(uint64_t epoch) {
+  int victim = -1;
+  for (size_t i = 1; i < nodes_.size(); ++i) {
+    const Node& n = nodes_[i];
+    if (!n.live || !n.kids.empty() || n.used >= epoch) continue;
+    if (victim < 0 || n.used < nodes_[victim].used) victim = static_cast<int>(i);
+  }
+  if (victim < 0) return false;
+  evict(victim);
+  return true;
+}
+
+void* PrefixKvTree::allocate(size_t bytes, uint64_t epoch, bool state) {
+  const auto& alloc = state && ops_.alloc_state ? ops_.alloc_state : ops_.alloc;
+  void* p = alloc(bytes);
+  // A fixed arena needs a contiguous range even when the byte budget has room.
+  while (!p && ops_.alloc_state && evict_older(epoch)) p = alloc(bytes);
+  return p;
 }
 
 bool PrefixKvTree::evict_lru_leaf(const std::vector<int>& keep) {
@@ -295,7 +313,7 @@ std::vector<std::pair<int, int>> PrefixKvTree::insert(const std::vector<int>& pr
     m = match(head, scope);
   } else if (m.len < q && make_room(static_cast<size_t>(q - m.len) * per_token_, epoch)) {
     const size_t bytes = static_cast<size_t>(q - m.len) * per_token_;
-    void* p = bytes ? ops_.alloc(bytes) : nullptr;
+    void* p = bytes ? allocate(bytes, epoch, false) : nullptr;
     if (p || bytes == 0) {
       int buf = -1;  // no per-position bytes: the runs hold no buffer
       if (p) {
@@ -357,7 +375,7 @@ void* PrefixKvTree::add_state(int node, uint64_t epoch, const std::function<void
     drop_empty(node);
     return nullptr;
   }
-  void* p = ops_.alloc(state_bytes_);
+  void* p = allocate(state_bytes_, epoch, true);
   if (!p) {
     drop_empty(node);
     return nullptr;

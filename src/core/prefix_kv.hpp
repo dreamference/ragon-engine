@@ -39,7 +39,7 @@ class ArenaAlloc {
   ArenaAlloc(size_t size, size_t align);
   // false: no free range is large enough, or bytes is 0 (a zero-length range would share its offset with the next
   // allocation, and releasing one would free the other's bytes). One that throws std::bad_alloc has changed nothing.
-  bool alloc(size_t bytes, size_t* offset);
+  bool alloc(size_t bytes, size_t* offset, bool from_end = false);
   // Allocates nothing (the range's own map entry moves back to the free ones), so a store can be emptied without memory.
   void release(size_t offset) noexcept;
   size_t size() const { return size_; }
@@ -66,6 +66,7 @@ class PrefixKvTree {
     std::function<std::vector<int>(int from, int to)> hold;
     std::function<void(int page)> retain;
     std::function<void(int page)> drop;
+    std::function<void*(size_t)> alloc_state;  // fixed arena: states grow from the other end than KV runs
   };
   // One piece of a restore: the KV for positions [from, to) is in `buf` (buf_len positions from buf_start).
   struct Segment {
@@ -162,6 +163,8 @@ class PrefixKvTree {
   };
   int split(int node, int at);  // node becomes [start, at); returns the new node [at, end), its child
   bool make_room(size_t need, uint64_t epoch);
+  bool evict_older(uint64_t epoch);
+  void* allocate(size_t bytes, uint64_t epoch, bool state);
   void evict(int leaf);
   void drop_empty(int node);  // add_state's rule for a node it leaves without a state
   int new_node();
