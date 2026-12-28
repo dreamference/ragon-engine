@@ -78,7 +78,7 @@ what the receiver was loaded to draft (`ERROR` `unsupported` above it; a receive
 
 - A message larger than one fragment travels as fragments with `MORE` on all but the last; a ROWS message is one
   chunk, and its fragments are whole numbers of rows with their own `step` and `rows`, so every fragment is checkable
-  on its own. The receiver hands the stage whole messages (a prefill chunk of 1,024 rows is 32 MiB in 128 fragments).
+  on its own. The receiver hands the stage whole messages (a prefill chunk of 2,048 rows is 64 MiB in 256 fragments).
 - Fragments of different sessions interleave; a session's messages never do. The sender sends link frames first, then
   the session whose head message has the fewest bytes left: a 33 KB decode row of one conversation waits for at most
   one 256 KiB fragment of another's prefill (52 ms on a 5 MB/s link, 0.25 ms on 1 GB/s), never for the whole chunk.
@@ -367,7 +367,7 @@ the first conversation with drafts after it reads the prompt from its last draft
 storing ends that answer with `oom` and empties that box's store.
 A reused prompt's chunks must start on stage 1's chunk grid and be full, but for the
 one that ends the prompt, and none runs past `prompt_tokens` (`ERROR` protocol otherwise): a stored point is only right for runs of its chunk history.
-The manifest names reuse and the chunk (`reuse 8192 chunk 512`), so stages that differ in either do not pair.
+The manifest names reuse and the chunk (`reuse 8192 chunk 2048`), so stages that differ in either do not pair.
 
 ## 8. The direct cable of two DGX Sparks (`src/link/cable.hpp`)
 

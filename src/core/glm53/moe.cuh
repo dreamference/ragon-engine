@@ -28,7 +28,9 @@
 namespace ragon::kernels::glm53 {
 
 constexpr int kMoeHidden = 4096, kExperts = 288, kTopK = 8, kExpertWidth = 2048, kDenseWidth = 12288;
-constexpr int kMoeMaxRows = 1024;  // the largest M one call takes (a prompt chunk)
+// The largest M one call takes (a prompt chunk): nearly every expert of a layer is loaded once per call however many
+// rows it has. The largest link message (link.hpp) holds as many.
+constexpr int kMoeMaxRows = 2048;
 
 // Bytes of one projection [N][K] in the store; N % 16 == 0, K % 128 == 0.
 size_t expert_tiled_bytes(int N, int K);

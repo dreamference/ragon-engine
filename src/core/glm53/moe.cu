@@ -114,7 +114,7 @@ __global__ void __launch_bounds__(1024) select_kernel(const float* __restrict__ 
                                                       int M, int* __restrict__ idx, float* __restrict__ wout,
                                                       int* __restrict__ plan) {
   pdl_begin();
-  __shared__ int chosen[kMoeMaxRows * kTopK];
+  __shared__ uint16_t chosen[kMoeMaxRows * kTopK];  // 32 KB: with int a block would pass its 48 KB
   __shared__ int count[kExperts], first[kExperts];
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
   for (int m = warp; m < M; m += 32) {
@@ -148,7 +148,7 @@ __global__ void __launch_bounds__(1024) select_kernel(const float* __restrict__ 
       const int at = pos + __popc(ball & ((1u << lane) - 1));
       if (picked >> k & 1) {
         idx[static_cast<size_t>(m) * kTopK + at] = lane + 32 * k;
-        chosen[m * kTopK + at] = lane + 32 * k;
+        chosen[m * kTopK + at] = static_cast<uint16_t>(lane + 32 * k);
       }
       mine[k] = sc[k];
       pos += __popc(ball);
@@ -453,12 +453,12 @@ void quant_rows_nvfp4(const gpu::bf16* x, int M, int K, float input_scale, uint8
 }
 
 void router_select(const float* logits, const float* bias, int M, int* idx, float* w, int* plan, gpu::Stream s) {
-  need(M > 0 && M <= kMoeMaxRows, "router_select: 1 <= M <= 1024");
+  need(M > 0 && M <= kMoeMaxRows, "router_select: 1 <= M <= 2048");
   launch_kernel("glm53_router_select", select_kernel, dim3(1), dim3(1024), 0, s, logits, bias, M, idx, w, plan);
 }
 
 void plan_dense(int M, int* plan, gpu::Stream s) {
-  need(M > 0 && M <= kMoeMaxRows, "plan_dense: 1 <= M <= 1024");
+  need(M > 0 && M <= kMoeMaxRows, "plan_dense: 1 <= M <= 2048");
   launch_kernel("glm53_plan_dense", plan_dense_kernel, dim3((M + 255) / 256), dim3(256), 0, s, M, plan);
 }
 
@@ -502,7 +502,7 @@ size_t moe_scratch_bytes(int max_m) {
 }
 
 MoeScratch moe_scratch(void* base, int max_m) {
-  need(max_m > 0 && max_m <= kMoeMaxRows, "moe_scratch: 1 <= max_m <= 1024");
+  need(max_m > 0 && max_m <= kMoeMaxRows, "moe_scratch: 1 <= max_m <= 2048");
   static_assert(kDenseWidth / 2 <= kTopK * kExpertWidth / 2, "the dense MLP's q2 fits the experts' buffer");
   const size_t m = static_cast<size_t>(max_m), p = m * kTopK;
   char* at = static_cast<char*>(base);
@@ -532,7 +532,7 @@ namespace {
 template <typename WT>
 void forward(const gpu::bf16* x, int M, const MoeWeightsOf<WT>& w, const MoeScratch& s, gpu::bf16* out,
              gpu::Stream st) {
-  need(M > 0 && M <= kMoeMaxRows && w.experts.width == kExpertWidth, "moe_forward: 1 <= M <= 1024, width 2048");
+  need(M > 0 && M <= kMoeMaxRows && w.experts.width == kExpertWidth, "moe_forward: 1 <= M <= 2048, width 2048");
   const int groups = std::min(kExperts, M * kTopK);
   project_f32out(x, M, w.router, kExperts, kMoeHidden, s.logits, st);
   router_select(s.logits, w.bias, M, s.idx, s.w, s.plan, st);
@@ -558,7 +558,7 @@ void moe_forward(const gpu::bf16* x, int M, const MoeWeightsW8& w, const MoeScra
 
 void dense_mlp_forward(const gpu::bf16* x, int M, const ExpertSet& set, const MoeScratch& s, gpu::bf16* out,
                        gpu::Stream st) {
-  need(M > 0 && M <= kMoeMaxRows && set.width == kDenseWidth, "dense_mlp_forward: 1 <= M <= 1024, width 12288");
+  need(M > 0 && M <= kMoeMaxRows && set.width == kDenseWidth, "dense_mlp_forward: 1 <= M <= 2048, width 12288");
   plan_dense(M, s.plan, st);
   quant_rows_nvfp4(x, M, kMoeHidden, set.a13, s.xq, s.xs, st);
   expert_gate_up(set, s.plan, 1, 1, s.xq, s.xs, s.q2, s.sf2, st);

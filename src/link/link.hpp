@@ -73,7 +73,7 @@ struct LinkConfig {
   std::vector<Ed25519Key> pinned;
   Identity me;
   uint32_t fragment_bytes = 256u << 10;  // a decode row waits for at most one fragment of another conversation
-  uint64_t window = 64ull << 20;         // receive window per session this side grants (two 32 MiB prefill chunks)
+  uint64_t window = 64ull << 20;         // receive window per session this side grants (one 2,048-row prefill chunk waits while the stage runs the one before)
   uint64_t max_message = 64ull << 20;    // the largest message either side sends
   Ms ping_every{500};
   Ms dead_after{3000};

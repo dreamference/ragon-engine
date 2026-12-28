@@ -346,6 +346,24 @@ bool test_moe(const std::string& dir, const char* name, bool exact, bool bench) 
     std::printf("%-34s %s\n", "M = 1 == M = 8 == row in 140", same ? "ok" : "FAIL");
     ok &= same;
     if (bench) bench_moe(W, S, big, maxm, out);
+    // The largest chunk: its rows are the 140 above in another order, and each keeps the bits it had there.
+    {
+      constexpr int M = g::kMoeMaxRows;
+      const auto from = [&](int r) { return (r * 9 + r / maxm) % maxm; };
+      auto *x_all = alloc<gpu::bf16>(size_t(M) * 4096), *out_all = alloc<gpu::bf16>(size_t(M) * 4096);
+      void* base = alloc_bytes(g::moe_scratch_bytes(M));
+      for (int r = 0; r < M; ++r) d2d(x_all + size_t(r) * 4096, big + size_t(from(r)) * 4096, 8192);
+      g::moe_forward(x_all, M, W, g::moe_scratch(base, M), out_all, nullptr);
+      if (const char* e = sync_error()) { std::printf("CUDA error: %s\nFAIL\n", e); return false; }
+      const auto all = u16(out_all, size_t(M) * 4096);
+      int other = 0;
+      for (int r = 0; r < M; ++r)
+        other += !std::equal(all.begin() + size_t(r) * 4096, all.begin() + size_t(r + 1) * 4096,
+                             ob.begin() + size_t(from(r)) * 4096);
+      std::printf("%d rows in one call: %d with other bits than in 140 %s\n", M, other, other ? "FAIL" : "ok");
+      ok &= other == 0;
+      free_bytes(x_all), free_bytes(out_all), free_bytes(base);
+    }
     free_bytes(big);
   }
   free_store(L);
