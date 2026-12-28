@@ -21,6 +21,7 @@
 #include "core/glm53_model.hpp"
 #include "core/glm53_weights.hpp"
 
+namespace gpu = ragon::gpu;
 using namespace ragon::test;
 using ragon::Glm53Config;
 using ragon::Glm53Model;

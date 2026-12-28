@@ -208,28 +208,28 @@ first column), less `parked`. "Full" is a file cache of at least twice the low w
 
 | Weights | Box | Arm | Full | Empty |
 |---|---|---|---|---|
-| bf16 | 0 | no drafts | 104,025 | 107,540 |
-| bf16 | 0 | 3 drafts | 104,259 | 107,774 |
-| bf16 | 0 | 3 drafts, 1,040 MiB of store | 105,309 | 108,824 |
-| bf16 | 1 | no drafts | 104,373 | 107,888 |
-| bf16 | 1 | 3 drafts | 110,383 | 113,898 |
-| bf16 | 1 | 3 drafts, 704 MiB of store | 110,131 | 113,646 |
-| w8 | 0 | no drafts | 100,919 | 104,434 |
-| w8 | 0 | 3 drafts | 101,153 | 104,668 |
-| w8 | 0 | 3 drafts, 1,040 MiB of store | 102,203 | 105,718 |
-| w8 | 1 | no drafts | 101,654 | 105,169 |
-| w8 | 1 | 3 drafts | 107,519 | 111,034 |
-| w8 | 1 | 3 drafts, 704 MiB of store | 107,267 | 110,782 |
+| bf16 | 0 | no drafts | 104,782 | 108,297 |
+| bf16 | 0 | 3 drafts | 105,016 | 108,531 |
+| bf16 | 0 | 3 drafts, 1,040 MiB of store | 106,066 | 109,581 |
+| bf16 | 1 | no drafts | 105,130 | 108,645 |
+| bf16 | 1 | 3 drafts | 111,201 | 114,716 |
+| bf16 | 1 | 3 drafts, 704 MiB of store | 110,949 | 114,464 |
+| w8 | 0 | no drafts | 101,677 | 105,192 |
+| w8 | 0 | 3 drafts | 101,910 | 105,425 |
+| w8 | 0 | 3 drafts, 1,040 MiB of store | 102,960 | 106,475 |
+| w8 | 1 | no drafts | 102,412 | 105,927 |
+| w8 | 1 | 3 drafts | 108,337 | 111,852 |
+| w8 | 1 | 3 drafts, 704 MiB of store | 108,085 | 111,600 |
 
 With both options and several questions at once (`--conversations N`): box 0 takes 716 MiB more for each question past the
 first, box 1, which holds two by itself, 477 MiB for each past the second, both before the runtime's part of about 1 %.
 
 | Weights | Box | N = 1 | N = 2 | N = 4 |
 |---|---|---|---|---|
-| bf16 | 0 | 105,309 | 106,032 | 107,479 |
-| bf16 | 1 | 110,131 | 110,131 | 111,094 |
-| w8 | 0 | 102,203 | 102,926 | 104,373 |
-| w8 | 1 | 107,267 | 107,267 | 108,230 |
+| bf16 | 0 | 106,066 | 106,789 | 108,236 |
+| bf16 | 1 | 110,949 | 110,949 | 111,912 |
+| w8 | 0 | 102,960 | 103,684 | 105,130 |
+| w8 | 1 | 108,085 | 108,085 | 109,048 |
 
 **A raised low watermark.** When memory is fragmented the kernel adds a "boost" to a zone's low watermark (`boost` in
 `/proc/zoneinfo`, in pages), up to 8,964 MiB on a DGX Spark, and takes it off MemAvailable like the rest of the watermark.

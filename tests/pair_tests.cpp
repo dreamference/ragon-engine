@@ -4204,19 +4204,24 @@ void test_open_oom() {
   }
 }
 
-// A stage 0 whose chunk differs from stage 1's (a restart with another --max-chunk) cannot fill or use stage 1's
-// store: its chunks are off stage 1's grid, so stage 1 refuses them; the stage 0 with the right chunk still resumes.
+// Stage 1 takes a prompt with reuse in chunks shorter than its own, as they come while two conversations are under way,
+// and stores its points from them. A chunk over a line of its grid would pass a point by: refused.
 void test_reuse_chunk_change() {
   ReusePair r;
   const auto a = prompt_of(30, 81);
   r.run(a, 0, "reuse chunk: a, chunk 4");
   {
-    Standin other(0, 0, 2);
+    Standin other(0, 0, 2), odd(0, 0, 3);
     PrefixReuse ro(other, 1 << 20, kReuseStride);
     Driver d(other, r.l0.get(), &ro);
-    const Answer x = d.generate(spliced(a, 27, 40, 82), gen(12));
-    expect(x.end == Answer::End::kFailed && x.code == Code::kProtocol,
-           "reuse chunk: a stage 0 with chunk 2 against stage 1's 4 is refused (" + x.why + ")");
+    const auto b = spliced(a, 27, 40, 82);
+    const Answer x = d.generate(b, gen(12));
+    expect(x.tokens == standin::reference(kModel, b, 12), "reuse chunk: chunks of 2 at a stage 1 of 4 (" + x.why + ")");
+    PrefixReuse r3(odd, 1 << 20, 24);
+    Driver d3(odd, r.l0.get(), &r3);
+    const Answer y = d3.generate(b, gen(12));
+    expect(y.end == Answer::End::kFailed && y.code == Code::kProtocol,
+           "reuse chunk: chunks of 3 cross the lines of 4 and are refused (" + y.why + ")");
   }
   std::this_thread::sleep_for(Ms(100));
   r.run(spliced(a, 27, 40, 83), 24, "reuse chunk: the chunk-4 stage 0 still resumes from 24");
@@ -7405,9 +7410,9 @@ void session_fuzz(bool store, int messages) {
       h.flags = flag::kFinal;
       h.rows = 1;
       if (is_live && c.decode && c.k) h.flags |= flag::kDraft, h.rows += uint32_t(c.offered.size());
-      const bool grid = c.resume && store;  // its prompt runs in full chunks
+      const bool grid = c.resume && store;  // no chunk of its prompt crosses a multiple of kChunk
       if (is_live && !c.decode) {
-        h.rows = grid && pick(8) ? kChunk : 1 + pick(kChunk);
+        h.rows = 1 + pick(grid && pick(8) ? kChunk - c.pos % kChunk : kChunk);
         if (c.n) h.rows = uint32_t(std::min<uint64_t>(h.rows, c.n - c.pos));
         if (c.n ? c.pos + h.rows < c.n : pick(2) != 0) h.flags = 0;
       }
@@ -7427,7 +7432,7 @@ void session_fuzz(bool store, int messages) {
       if (!is_live) want = id > greatest ? "epoch" : "silent";
       else if (h.step != c.pos) want = code_name(Code::kProtocol);
       else if (!c.decode && (draft || (c.n && (end > c.n || final != (end == c.n))))) want = code_name(Code::kProtocol);
-      else if (!c.decode && grid && h.rows < kChunk && end != c.n) want = code_name(Code::kProtocol);
+      else if (!c.decode && grid && h.rows <= kChunk && h.step % kChunk + h.rows > kChunk) want = code_name(Code::kProtocol);
       else if (c.decode && (!final || draft != (c.k > 0) || h.rows != 1 + c.offered.size())) want = code_name(Code::kProtocol);
       else if (end > c.ctx) want = code_name(Code::kContextLimit);
       else if (h.rows > kChunk) want = code_name(Code::kUnsupported);
@@ -7782,8 +7787,9 @@ void test_together_shared_pieces() {
   const auto first = standin::reference(kModel, rp, 1);
   auto reader = t.ask({rp, 1});
   expect(observed([&] { return t.model.rows_run() >= 200; }), "shared pieces: the prompt is under way alone");
-  expect(t.ask({wp, 100}).get().tokens == standin::reference(kModel, wp, 100), "shared pieces: the other's answer");
-  expect(reader.get().tokens == first, "shared pieces: the prompt's answer");
+  const Answer other = t.ask({wp, 100}).get(), read = reader.get();
+  expect(other.tokens == standin::reference(kModel, wp, 100), "shared pieces: the other's answer (" + other.why + ")");
+  expect(read.tokens == first, "shared pieces: the prompt's answer (" + read.why + ")");
   const uint32_t r = t.model.opened[0], w = t.model.opened[1];
   const auto& all = t.model.pieces;
   const auto of = [](uint32_t s) { return [s](const Standin::Piece& p) { return p.session == s; }; };
