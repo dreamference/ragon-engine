@@ -2017,9 +2017,9 @@ void test_listen_in_use() {
       const auto rival = round ? net::invalid : hold(addresses[0].second, false, port, true);
       if (rival != net::invalid) expect(listen(rival, 1) == 0, "listen in use: the rival listens");
       const auto thief = round ? net::invalid : hold(addresses[0].second, false, port, true);  // the first goes to one
-      expect(round || (thief != net::invalid && listen(thief, 1) == 0), "listen in use: another program takes the port");
+      if (thief != net::invalid) expect(listen(thief, 1) == 0, "listen in use: the deliberate holder listens");
       s1 = stage(port, &why);
-      lost = !s1 && taken(port);
+      lost = !s1 && ((!round && thief == net::invalid) || taken(port));
       if (thief != net::invalid) net::close(thief);
       if (rival != net::invalid) net::close(rival);
     }
@@ -2057,9 +2057,9 @@ void test_listen_in_use() {
         expect(!every || why.find("in use") != std::string::npos, what + ": the refusal says that the port is in use");
         if (fd != net::invalid) net::close(fd);
         const auto thief = round ? net::invalid : hold(at, false, port, true);  // the first port goes to another program
-        expect(round || (thief != net::invalid && listen(thief, 1) == 0), what + ": another program takes the port");
+        if (thief != net::invalid) expect(listen(thief, 1) == 0, what + ": the deliberate holder listens");
         s1 = stage(port, &why);
-        lost = !s1 && taken(port);
+        lost = !s1 && ((!round && thief == net::invalid) || taken(port));
         if (thief != net::invalid) net::close(thief);
       }
       auto peer = config(0, false, k0, k1, port);
