@@ -2013,11 +2013,15 @@ void test_listen_in_use() {
              "listen in use: the stage closes a caller first");
       net::close(fd);
       s1.reset();
+      // On the first attempt an unrelated listener wins before the deliberate holder can bind.
+      const auto rival = round ? net::invalid : hold(addresses[0].second, false, port, true);
+      if (rival != net::invalid) expect(listen(rival, 1) == 0, "listen in use: the rival listens");
       const auto thief = round ? net::invalid : hold(addresses[0].second, false, port, true);  // the first goes to one
       expect(round || (thief != net::invalid && listen(thief, 1) == 0), "listen in use: another program takes the port");
       s1 = stage(port, &why);
       lost = !s1 && taken(port);
       if (thief != net::invalid) net::close(thief);
+      if (rival != net::invalid) net::close(rival);
     }
     expect(s1 != nullptr, "listen in use: a restart takes its port at once: " + why);
   }
