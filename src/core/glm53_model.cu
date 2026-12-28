@@ -50,8 +50,7 @@ bool needs_dsa(const Glm53Config& c, const Glm53Stage& st) {
 
 k::ExpertSet expert_set(const Glm53ExpertSet& e) { return {e.blocks, e.scale2, e.a13, e.a2, e.width}; }
 
-// A layer's projection by the form its matrix is held in. The blocked kernel reads BF16 alone: 8-bit matrices stay on
-// linear.cuh's.
+// A layer's projection by the form its matrix is held in.
 void project(const gpu::bf16* x, int M, const Glm53Matrix& w, int N, int K, gpu::bf16* y, gpu::Stream s) {
   std::visit([&](const auto& m) { k::project(x, M, m, N, K, y, s); }, w);
 }
@@ -455,7 +454,7 @@ void Glm53Model::draft(const gpu::bf16* hidden, const uint32_t* next, int n, int
   k::rmsnorm(hidden, d->hnorm, n, D, c.eps, m_, s);
   check(gpu::memcpy_2d_async(cat_, size_t(4) * D, h2_, size_t(2) * D, size_t(2) * D, n, gpu::kD2D, s), "draft cat");
   check(gpu::memcpy_2d_async(cat_ + D, size_t(4) * D, m_, size_t(2) * D, size_t(2) * D, n, gpu::kD2D, s), "draft cat");
-  k::linear_bf16(cat_, n, d->eh_proj, D, 2 * D, dx_, s);
+  k::project(cat_, n, d->eh_proj, D, 2 * D, dx_, s);
   const Glm53Layer& L = d->layer;
   k::rmsnorm(dx_, L.input_norm, n, D, c.eps, h_, s);
   dsa(L, int(ses.dsa.size()) - 1, h_, n, pos, ses, s);
