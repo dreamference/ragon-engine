@@ -108,16 +108,25 @@ std::string PrefixReuse::offer(const std::vector<uint32_t>& prompt, const std::v
   return out += "]}}";
 }
 
+PrefixReuse::RestoreReport::~RestoreReport() noexcept {
+  if (line.empty()) return;
+  try {
+    store->say_(line);
+  } catch (...) {
+    // Diagnostic output cannot prevent the conversation from recovering or replace its original error.
+  }
+}
+
 uint32_t PrefixReuse::resume(uint32_t session, const std::vector<uint32_t>& prompt, const std::vector<uint32_t>& points,
-                             FailedReleases* unreleased) {
+                             FailedReleases* unreleased, std::string& report) {
   for (uint32_t at : points) {
     try {
       if (restore(session, prompt, at)) return at;
     } catch (const std::bad_alloc&) {
       throw;  // a full read needs memory too: the caller ends the conversation with oom
     } catch (const std::exception& e) {
-      say_("context reuse: restoring " + std::to_string(at) + " positions failed (" + e.what() +
-           "): the prompt is read from its start");
+      report = "context reuse: restoring " + std::to_string(at) + " positions failed (" + e.what() +
+           "): the prompt is read from its start";
       // The session may hold a part of the copy at position 0: only a new one is empty.
       unreleased->note(session, stage_.close(session));
       open_session(stage_, session);

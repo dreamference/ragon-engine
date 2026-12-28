@@ -70,8 +70,14 @@ class PrefixReuse {
   // tokens on the pair), never the answer. Throws std::bad_alloc when memory is
   // out, and SessionOpenError (one too) if the session cannot be opened again. A failed restore closes the session once:
   // a close that fails then is noted in `unreleased`.
+  // Declare this before taking the model lock. Its line is delivered after unlock, including on a failed reopen.
+  struct RestoreReport {
+    PrefixReuse* store;
+    std::string line{};
+    ~RestoreReport() noexcept;
+  };
   uint32_t resume(uint32_t session, const std::vector<uint32_t>& prompt, const std::vector<uint32_t>& points,
-                  FailedReleases* unreleased);
+                  FailedReleases* unreleased, std::string& report);
   // After a run of `session` that ended at position `end`: a grid point within the prompt is stored (its cache from
   // the last stored point on, and its state), evicting older prefixes when the budget is full. Nothing is stored, or
   // looked up, while the stage's state is not complete there (StageModel::reuse_complete). Out of memory it

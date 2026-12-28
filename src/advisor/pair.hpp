@@ -235,8 +235,8 @@ class StageServer : private link::EpochOwner {
     StageServer& server;
   };
   std::mutex model_mu_;
-  void handle(link::Event& e);  // one message; run() ends its conversation with ERROR if it throws
-  void admit(link::Event& e);   // one OPEN
+  void handle(link::Event& e, std::string& report);  // one message; run() ends its conversation with ERROR if it throws
+  void admit(link::Event& e, std::string& report);   // one OPEN
   void relay(link::Event& e);   // one reply of the next stage
   // Ends the conversation, aborting its epoch if ERROR cannot be queued.
   void fail(uint32_t session, uint32_t epoch, link::Code code, std::string_view why);

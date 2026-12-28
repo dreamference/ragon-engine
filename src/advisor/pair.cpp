@@ -420,8 +420,9 @@ void Driver::converse(const std::vector<uint32_t>& prompt, const GenerateConfig&
       }
       // Another conversation may push a point out of the store before it is restored here: a failed restore, as below.
       auto resumed = [&] {
+        PrefixReuse::RestoreReport report{reuse_};
         std::lock_guard model(model_mu_);
-        return reuse_->resume(session, prompt, {from}, &unreleased_) == from;
+        return reuse_->resume(session, prompt, {from}, &unreleased_, report.line) == from;
       };
       while (true) {
         if (link_) {
@@ -682,7 +683,7 @@ void StageServer::relay(Event& e) {
 }
 
 // One OPEN: refused by check_open(), or admitted (and, flagged, answered by ACK at the point it resumes from).
-void StageServer::admit(Event& e) {
+void StageServer::admit(Event& e, std::string& report) {
   const uint32_t id = e.msg.h.session;
   OpenLimits lim;
   lim.context = stage_.max_context();
@@ -736,7 +737,7 @@ void StageServer::admit(Event& e) {
     uint32_t at = 0;
     if (reuse_) {
       reuse_->begin();
-      at = reuse_->resume(id, ds.prompt, have, &unreleased_);
+      at = reuse_->resume(id, ds.prompt, have, &unreleased_, report);
       st.position = at;
     }
     Header ack;
@@ -755,7 +756,7 @@ void StageServer::admit(Event& e) {
 }
 
 // One message of a conversation: an OPEN (admit()), its end (CANCEL, CLOSE) or a run of rows.
-void StageServer::handle(Event& e) {
+void StageServer::handle(Event& e, std::string& report) {
   const Header& in = e.msg.h;
   const uint32_t id = in.session;
   epoch_ = e.epoch;
@@ -765,7 +766,7 @@ void StageServer::handle(Event& e) {
       return;
     }
     greatest_open_ = id;
-    admit(e);
+    admit(e, report);
     return;
   }
   auto it = live_.find(id);
@@ -867,12 +868,13 @@ bool StageServer::run(std::optional<Ms> most) {
       continue;
     }
     if (e.type != Event::Type::kMessage) continue;
+    PrefixReuse::RestoreReport report{reuse_};
     std::lock_guard running(model_mu_);
     if (e.epoch != link_.epoch()) continue;
     // A conversation error (including an allocation while queueing an answer) ends that conversation with ERROR.
     // A fatal device failure unwinds the server to the command that owns the stage.
     try {
-      handle(e);
+      handle(e, report.line);
     } catch (const std::bad_alloc&) {
       fail(e.msg.h.session, e.epoch, Code::kOom, "out of memory");
     } catch (const std::exception&) {
