@@ -121,8 +121,7 @@ void add_parked(const std::string& path, const std::vector<Parked>& cpus) {
   f << "  node_unreclaimable:  0\n  start_pfn:           1048576\n";
 }
 
-// Free pages the kernel keeps in lists per CPU are in neither MemFree nor MemAvailable. A start counts them as an estimate
-// for the host as a whole, whatever the size of a page; not every request can use them.
+// The start reserve remains in MemAvailable even when the per-CPU lists hold additional pages.
 void test_parked(long page) {
   const std::string mem = temp_path("parked"), zones = temp_path("parked-zones");
   const std::string pages = ", pages of " + std::to_string(page / 1024) + " KiB";
@@ -149,34 +148,14 @@ void test_parked(long page) {
     return refusal(least, cached, in_zones, plan).empty() &&
            refusal(least - 1, cached, in_zones, plan).find("short by 1 MiB") != std::string::npos;
   };
-  // It started with 110,295 available and some 788 in the lists, and its lowest was 9,787. That the lists then held some
-  // 1,350 more is inferred from the other counters: they were not read in that run.
-  expect(refusal(110295, file, {lists(788)}, plan).empty(), "the pair's box 1 as it was: starts" + pages);
-  expect(refusal(9787, 15345, {lists(788 + 1350)}, 0).empty(), "and at its lowest, with 1,350 more assumed in the lists, the sum is above the reserve" + pages);
-  // The lists fill while nothing else changes: the least start moves by exactly what they took.
-  expect(edge(need - 688, {lists(688)}) && edge(need - 688 - 1350, {lists(688 + 1350)}),
-         "1,350 MiB go into the lists: the same start, to the MiB" + pages);
-  // An arm64 host, 2026-12-24: the lists grew from 1,338 to 1,563 MiB, past the 1,357 of their least limits (high_min).
-  expect(edge(need - 1338, {lists(1338)}) && edge(need - 1338 - 225, {lists(1338 + 225)}),
-         "lists that grow past their least limit: the same start, to the MiB" + pages);
-  expect(edge(need, {}), "a kernel that prints no lists: MemAvailable alone" + pages);
-  expect(edge(need - 700, {{{0, 100}, {300 * per_mb, 100}}, {{400 * per_mb, 100}}}), "every CPU of every zone counts" + pages);
-  // At the least admitted MemAvailable, charge both the plan and the empty file cache.
-  // The rest is MemAvailable alone, including when the lists hold more than the start can credit.
-  for (long parked : {0L, 1L, 2048L, 3497L}) {
-    const long remaining = std::max(8192L, 10240L - parked);
-    expect(edge(plan + 3515 + remaining, {lists(parked)}, 0),
-           "exact fit leaves " + std::to_string(remaining) + " MiB of MemAvailable with " +
-               std::to_string(parked) + " MiB in the lists; one MiB less refuses" + pages);
+  for (const long parked : {0L, 1L, 688L, 2038L, 3497L}) {
+    expect(edge(need, {lists(parked)}) && edge(need + 3515, {lists(parked)}, 0),
+           "full plan leaves the raw reserve with either cache reading" + pages);
   }
-  expect(edge(need + 3515 - 788, {lists(788)}, 0), "an empty file cache is taken off as before" + pages);
-  const std::string why = refusal(need - 788 - 5, file, {lists(788)}, plan);
-  expect(why.find("only 109338 MiB is available") != std::string::npos && why.find("788 MiB") != std::string::npos &&
-             why.find("free lists per CPU") != std::string::npos && why.find("short by 5 MiB") != std::string::npos,
-         "a refusal names both: " + why);
-  const std::string full = refusal(need - 2048 - 5, file, {lists(3497)}, plan);
-  expect(full.find("3497 MiB") != std::string::npos && full.find("2048 of them count") != std::string::npos,
-         "and says when not all of the lists count: " + full);
+  expect(edge(need, {}), "a kernel that prints no lists: MemAvailable alone" + pages);
+  const auto why = refusal(need - 5, file, {lists(3497)}, plan);
+  expect(why.find("3497 MiB") != std::string::npos && why.find("short by 5 MiB") != std::string::npos,
+         "parked pages explain a retry and do not reduce the shortfall: " + why);
   std::filesystem::remove(mem);
   std::filesystem::remove(zones);
 }
@@ -290,15 +269,15 @@ void test_boost_wait() {
          "the boost ends and the start is still 1 MiB short: refused then, not after 30 s");
   expect(!start([&](int) { return box(enough - 8964 - 2, 8964); }).empty() && pauses == 0,
          "short by more than twice the boost: refused at once");
-  // The lists per CPU count here as they do in the check itself, neither more nor less.
+  // The boost may return; parked pages have not returned.
   const auto with_lists = [&](long avail) {
     StageMemory m = box(avail, 8964);
     m.parked_mb = 100;
     return m;
   };
-  expect(!start([&](int) { return with_lists(enough - 100 - 8964 - 1); }).empty() && pauses == 30,
+  expect(!start([&](int) { return with_lists(enough - 8964 - 1); }).empty() && pauses == 30,
          "100 MiB in the lists, short by twice the boost and 1 MiB: waits");
-  expect(!start([&](int) { return with_lists(enough - 100 - 8964 - 2); }).empty() && pauses == 0, "and 1 MiB less: refused at once");
+  expect(!start([&](int) { return with_lists(enough - 8964 - 2); }).empty() && pauses == 0, "and 1 MiB less: refused at once");
   expect(start([&](int) { return box(enough + 8964, 8964); }).empty() && pauses == 0, "enough beside the boost: no wait");
   expect(!start([&](int s) { return box(s < 2 ? enough : enough - 500, 8964); }).empty() && pauses == 30,
          "another program takes 500 MiB during the wait: the start waits on");
@@ -416,7 +395,8 @@ void test_parked_between_reads() {
   std::string why;
   for (const auto& [first, second] : {std::pair(full, emptied), std::pair(emptied, full)}) {
     opens_of(zones, first, second, [&] { why = linux_stage_memory(mem, zones).sample().refusal(plan); });
-    expect(why.find("short by 1 MiB") != std::string::npos, "the lists change between the reads: the lower reading counts: " + why);
+    expect(why.find("short by 501 MiB") != std::string::npos && why.find("500 MiB") != std::string::npos,
+           "the lower list reading is reported while the raw shortfall stays the same: " + why);
   }
   std::filesystem::remove(mem);
   std::filesystem::remove(text);
