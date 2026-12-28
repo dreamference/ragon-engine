@@ -159,8 +159,9 @@ bool same_run(const char* what, const Run& x, const Run& y) {
   return same;
 }
 
-// Two evaluations that round their softmax weights to BF16 at different places (2^-9 each) and then their sums (2^-9
-// each) differ by at most 2^-7 sum|terms|.
+// Two evaluations that round their softmax weights to BF16 at different places, and then their sums, may differ by one
+// rounding of a term each time (2^-8 of it). The fixtures stay within 2^-7 sum|terms|, so that is asked. It tells no
+// wrong scale from cancelling terms: the exact parts of glm53_dsa_matrix_tests and glm53_linear_matrix_tests do.
 bool check_two_roundings(const char* what, const std::vector<uint16_t>& got, const std::vector<float>& want,
                          const std::vector<float>& sum) {
   size_t outside = got.size() != want.size() || got.empty();
