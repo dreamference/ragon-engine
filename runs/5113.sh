@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# est_minutes=3
+# runs/5113.sh BUILD: the DGX Spark advisor's prompt kernels give the bits of the row kernels and of the reference
+# attention, at 16 and 8 bits, and a prompt in pieces of 2,048 tokens has the bits of any other pieces. BUILD is a
+# finished CUDA build of this commit with the glm53 tests; it needs the GPU and about 4 GiB of its memory, no weights.
+set -u
+build=$(cd "${1:-build}" && pwd) || exit 1
+cd "$(dirname "$0")/.." || exit 1
+head=$(git rev-parse HEAD) || exit 1
+result=FAIL
+tests='glm53_(linear|linear_order|linear_wide|linear_launches_blocked|linear_launches_row|dsa|moe|kda|w8|pair_starts)'
+names=$(ctest --test-dir "$build" -N -R "^$tests$" | grep -c 'Test *#')
+if [[ $names -ge 10 ]] && ctest --test-dir "$build" --no-tests=error --output-on-failure -R "^$tests$" &&
+    "$build/ragon-pair-tests" together-shared-pieces && "$build/ragon-pair-tests" reuse-chunk; then
+    result=PASS
+fi
+printf 'RUN-RESULT issue=5113 result=%s platform=%s head=%s needs=gpu\n' "$result" "$(uname -s)" "$head"
+[[ $result == PASS ]]
