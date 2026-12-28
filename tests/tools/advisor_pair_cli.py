@@ -686,6 +686,19 @@ class StageCli(unittest.TestCase):
         self.assertNotIn("stage_cuts", run)
         self.assertEqual(set(run["ckpt"]), {"digest", "revision"})
 
+    def test_numeric_options_are_checked_before_load(self):
+        launch = self.launcher(self.stores(2, "full"), [2], shared=False)
+        cases = [(flag, value) for flag in ("--stage", "--max-chunk", "--max-context", "--up-wait")
+                 for value in ("1x", "-1", "2147483648")]
+        cases.extend([("--layers", "0x-1"), ("--layers", "0-1x"), ("--layers", "0-2147483648"),
+                      ("--peer", "localhost:70000"), ("--listen", "localhost:5x")])
+        for flag, value in cases:
+            with self.subTest(flag=flag, value=value):
+                proc = launch(int(flag == "--listen"), flag, value, switches={"FIXTURE_FORBID_LOAD": "1"})
+                stdout, stderr = proc.communicate(timeout=10)
+                self.assertEqual((proc.returncode, stdout), (64, ""), stderr)
+                self.assertIn(flag, stderr)
+
     def test_bad_draft_without_batching(self):
         launch = self.launcher(self.stores(2, "full"), [2], shared=False)
         for value in ("bad", "99999999999999999999"):
