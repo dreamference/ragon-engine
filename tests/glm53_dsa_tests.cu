@@ -1,12 +1,12 @@
 // The DSA layer kernels against tests/glm53/fix_dsa.py (four heads at 256, latent 512, a 70-token prompt then 3
 // decode tokens): the cache append (latent, pooled indexer keys, the unfinished group's tail) and the absorbed NoPE
 // MLA attention over every causal token.
-// - The attention against the kernel it replaced (attend_ref.cuh), bit for bit: o_lat and the softmax weights, at row
-//   and head counts on both sides of a block's share and selections of 1 to 2,051 tokens in any place of the cache.
+// - The attention kernel by itself, at every size of a selection: tests/glm53_dsa_matrix_tests.cu.
 // Usage: ragon-glm53-dsa-tests FIXTURE_DIR (or --time N, or --time-attend M, the timings below). Pass rules (written before the first run):
 // - latent and pooled keys: check.hpp's BF16 rule; the tail's valid slot: its key within the BF16 rule, its gate
-//   exact. q_abs, o_lat and out are long sums: check.hpp's rule plus check_sum's clause for sums that cancel (added
-//   after the first run, where 1, 25 and 82 such elements fell beyond one ulp; see check_sum).
+//   exact. q_abs is a long sum: check.hpp's rule plus check_sum's clause for sums that cancel (added
+//   after the first run; see check_sum). o_lat and out within 2^-7 of their sums of |terms|: the reference rounds each
+//   softmax weight to BF16 after dividing by their sum, the matrix-unit attention before, so few bits are equal.
 // - The absorbed form against the model code's expanded form: the kernel's out is at least as close to the exact
 //   math (out_exact) as the model code's own BF16 roundings (out_up), in max abs and in RMS.
 // - The same 73 tokens appended, selected and attended as 70 + 1 + 1 + 1, as one call of 73 and as 5 + 65 + 3
@@ -16,7 +16,7 @@
 //   reference's (upstream's sort with ties to the lower index, checked against the model code), except near-ties
 //   (each differing group within 1e-5 of the score range from the 512th score, not all exactly equal to it: exact
 //   ties go to the lower index), at most 1 % of queries; on the
-//   reference's sample rows, o_lat by the long-sum rule and out stage by stage (see there; the first run judged out
+//   reference's sample rows, o_lat within the same bound and out stage by stage (see there; the first run judged out
 //   end to end and found 0.53 % beyond one ulp, all inside the long-sum bound); 1024 + 1024 + 252 + 1 + 1 + 1 == one
 //   call, bit for bit.
 #include "glm53/check.hpp"
@@ -34,7 +34,7 @@
 
 #include "backend/runtime.hpp"
 #include "core/glm53/dsa.cuh"
-#include "glm53/attend_ref.cuh"
+#include "core/glm53/dsa_matrix.cuh"
 
 using namespace ragon::test;
 namespace g = ragon::kernels::glm53;
@@ -159,6 +159,17 @@ bool same_run(const char* what, const Run& x, const Run& y) {
   return same;
 }
 
+// Two evaluations that round their softmax weights to BF16 at different places (2^-9 each) and then their sums (2^-9
+// each) differ by at most 2^-7 sum|terms|.
+bool check_two_roundings(const char* what, const std::vector<uint16_t>& got, const std::vector<float>& want,
+                         const std::vector<float>& sum) {
+  size_t outside = got.size() != want.size() || got.empty();
+  for (size_t i = 0; !outside && i < got.size(); ++i)
+    if (!(std::fabs(bf16_to_f(got[i]) - want[i]) <= std::ldexp(sum[i], -7))) ++outside;
+  std::printf("%-28s %s\n", what, outside ? "beyond 2^-7 sum|terms| FAIL" : "within 2^-7 sum|terms| ok");
+  return outside == 0;
+}
+
 // check.hpp's BF16 rule for an output that is a long sum: an element beyond one ulp is accepted only within
 // 2^-7 * sum|terms| (the reach of one-ulp differences in the sum's BF16 inputs, and far above the F32 summation
 // error), and such elements are at most 0.5 % (they are the near-zero results of sums that cancel).
@@ -201,44 +212,7 @@ int* random_selection(int M, int cached, const std::vector<int>& counts, std::mt
   return upload(sel);
 }
 
-// dsa_attend's o_lat and softmax weights against the reference kernel's for the same q_abs. The two sides' buffers
-// start with different bytes, so a value one of them does not write differs. A wide query makes the softmax a peak.
-bool check_attend() {
-  constexpr int kCached = 5000, R = g::kMlaLatent, D = g::kMlaHeadDim, S = g::kDsaMaxAttend;
-  // Around a warp's 8 tokens, a block's 64, the eighths of the value sum, the 256 threads, and the window's end.
-  const std::vector<int> counts{1, 2051, 2, 7, 8, 9, 63, 64, 65, 255, 256, 257, 1023, 2047, 2048, 2049, 2050};
-  std::mt19937 rng(5113);
-  const g::DsaCache c{random_bf16(size_t(kCached) * R, 1.f, rng), nullptr, nullptr};
-  bool ok = true;
-  int cases = 0;
-  for (int H : {1, 2, 3, 4, 5, 64})
-    for (int M : {1, 2, 4, 15, 16, 17, 40})
-      for (float spread : {2.f, 60.f}) {
-        const gpu::bf16 *q = random_bf16(size_t(M) * H * D, spread, rng), *kv_b = random_bf16(size_t(H) * 2 * D * R, 0.044f, rng);
-        const int* sel = random_selection(M, kCached, counts, rng);
-        const size_t rows = size_t(M) * H, lat = rows * R, tr = rows * S;
-        auto* scratch = static_cast<gpu::bf16*>(alloc_bytes(g::dsa_scratch_bytes(M, H)));
-        auto *out = alloc<gpu::bf16>(rows * D), *want = alloc<gpu::bf16>(lat);
-        auto *got_p = alloc<gpu::bf16>(tr), *want_p = alloc<gpu::bf16>(tr);
-        gpu::memset_sync(scratch, 0x11, g::dsa_scratch_bytes(M, H)), gpu::memset_sync(want, 0x22, lat * 2);
-        zero(got_p, tr * 2), zero(want_p, tr * 2);  // neither writes past a row's count
-        g::dsa_attend(q, c, sel, kv_b, M, H, scratch, out, nullptr, got_p);
-        attend_ref::attend(scratch, c.latent, sel, M, H, want, want_p);
-        if (const char* e = sync_error()) { std::printf("CUDA error: %s\n", e); return false; }
-        const auto weights = u16(got_p, tr);
-        const bool same = u16(scratch + lat, lat) == u16(want, lat) && weights == u16(want_p, tr) &&
-                          std::any_of(weights.begin(), weights.end(), [](uint16_t p) { return p != 0; });
-        if (!same) std::printf("attend: %d rows, %d heads, spread %g: other bits than the reference\n", M, H, spread);
-        ok &= same, ++cases;
-        for (const void* p : {(const void*)q, (const void*)kv_b, (const void*)sel, (const void*)scratch, (const void*)out,
-                              (const void*)want, (const void*)got_p, (const void*)want_p})
-          gpu::device_free(const_cast<void*>(p));
-      }
-  std::printf("%-28s %d cases %s\n", "dsa attend == reference", cases, ok ? "ok" : "FAIL");
-  return ok;
-}
-
-// `--time-attend M`: ms of dsa_attend and of the reference's attention kernel alone, M rows of 64 heads that each
+// `--time-attend M`: ms of dsa_attend and of its attention kernel alone, M rows of 64 heads that each
 // attend 2,048 of 40,000 cached tokens; the median of 9 calls.
 int time_attend(int M) {
   constexpr int H = 64, kCached = 40000;
@@ -262,9 +236,9 @@ int time_attend(int M) {
     return t[t.size() / 2];
   };
   const double now = median([&] { g::dsa_attend(q, c, sel, kv_b, M, H, scratch, out, nullptr); });
-  const double before = median([&] { attend_ref::attend(scratch, c.latent, sel, M, H, lat, nullptr); });
-  std::printf("%d rows: dsa_attend %.3f ms (absorb, attention, expand), the reference's attention alone %.3f ms\n", M, now,
-              before);
+  const double kernel = median([&] { g::matrix::attend(scratch, c.latent, sel, M, H, lat, nullptr); });
+  std::printf("%d rows: dsa_attend %.3f ms (absorb, attention, expand), its attention alone %.3f ms\n", M, now,
+              kernel);
   return 0;
 }
 
@@ -325,7 +299,7 @@ int main(int argc, char** argv) {
   if (argc == 3 && std::string(argv[1]) == "--time") return time_decode(std::atoi(argv[2]));
   if (argc == 3 && std::string(argv[1]) == "--time-attend") return time_attend(std::atoi(argv[2]));
   if (argc < 2) { std::fprintf(stderr, "usage: %s FIXTURE_DIR | --time N | --time-attend M\n", argv[0]); return 2; }
-  bool ok = check_attend();
+  bool ok = true;
   {
     const G53 f = read_g53(std::string(argv[1]) + "/dsa.g53");
     const int T = need(f, "q").dims[0], P = need(f, "prompt").i32()[0];
@@ -369,8 +343,8 @@ int main(int argc, char** argv) {
       ok &= causal;
     }
     ok &= check_sum("dsa q_abs", a.q_abs, need(f, "q_abs").f32(), need(f, "q_abs_sum").f32());
-    ok &= check_sum("dsa o_lat", a.o_lat, need(f, "o_lat").f32(), need(f, "o_lat_sum").f32());
-    ok &= check_sum("dsa out", a.out, need(f, "out").f32(), need(f, "out_sum").f32());
+    ok &= check_two_roundings("dsa o_lat", a.o_lat, need(f, "o_lat").f32(), need(f, "o_lat_sum").f32());
+    ok &= check_two_roundings("dsa out", a.out, need(f, "out").f32(), need(f, "out_sum").f32());
     {
       const auto ex = need(f, "out_exact").f32(), up = need(f, "out_up").f32();
       double km = 0, ks = 0, um = 0, us = 0;
@@ -431,8 +405,8 @@ int main(int argc, char** argv) {
     ok &= sel_ok;
     // The attention over the selection, on the reference's sample rows whose selection is the reference's. A sum
     // over 2,051 tokens passes one-ulp differences on through three BF16 roundings, so each stage is judged on its
-    // own input: o_lat against the reference (the long-sum rule); out against the kernel's own o_lat expanded here
-    // in double (check.hpp's rule); and out against the reference within the long-sum rule's bound.
+    // own input: o_lat against the reference (two roundings' bound); out against the kernel's own o_lat expanded here
+    // in double (check.hpp's rule); and out against the reference within the same bound.
     const auto rows = need(f, "rows").i32();
     const auto wl = need(f, "o_lat").f32(), wls = need(f, "o_lat_sum").f32();
     const auto wo = need(f, "out").f32(), ws = need(f, "out_sum").f32(), kvb = need(f, "kv_b").f32();
@@ -459,15 +433,9 @@ int main(int argc, char** argv) {
     }
     std::printf("%-28s %zu of %zu sample rows\n", "dsa long rows judged", got_o.size() / (size_t(H) * D),
                 rows.size());
-    ok &= check_sum("dsa long o_lat", got_l, want_l, want_ls);
+    ok &= check_two_roundings("dsa long o_lat", got_l, want_l, want_ls);
     ok &= check_bf16("dsa long out (own o_lat)", got_o, chain);
-    {
-      size_t outside = 0;
-      for (size_t i = 0; i < got_o.size(); ++i)
-        if (!(std::fabs(bf16_to_f(got_o[i]) - want_o[i]) <= std::ldexp(want_s[i], -7))) ++outside;
-      std::printf("%-28s %zu beyond 2^-7 sum|terms| %s\n", "dsa long out", outside, outside ? "FAIL" : "ok");
-      ok &= outside == 0;
-    }
+    ok &= check_two_roundings("dsa long out", got_o, want_o, want_s);
     ok &= same_run("dsa long one call == chunks", b, a);
   }
   std::printf("%s\n", ok ? "ok" : "FAIL");
