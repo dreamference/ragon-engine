@@ -160,28 +160,39 @@ void test_parked(long page) {
   std::filesystem::remove(zones);
 }
 
-void test_lists_return_to_available() {
-  const auto mem = temp_path("returning"), zones = temp_path("returning-zones");
+const std::string pair_meminfo = temp_path("pair-meminfo");
+const std::string pair_zoneinfo = temp_path("pair-zoneinfo");
+
+void test_pair_waits_for_available_memory() {
   const long per_mb = (1L << 20) / ragon::page_bytes();
-  const long need = 20000 + kStartReserveMb;
+  const long plan_mb = 99891, need = plan_mb + kStartReserveMb;
   const auto write = [&](long available, long lists) {
-    write_meminfo(mem, available, 9942);
-    write_zoneinfo(zones, 3515);
-    add_parked(zones, {{lists * per_mb, 4000 * per_mb}});
+    write_meminfo(pair_meminfo, available, 9942);
+    write_zoneinfo(pair_zoneinfo, 3515);
+    add_parked(pair_zoneinfo, {{lists * per_mb, 4000 * per_mb}});
   };
-  auto policy = linux_stage_memory(mem, zones);
-  for (bool returned : {false, true}) {
-    write(need - 3000, 3823);
-    int waits = 0;
-    const auto why = policy.refuse_stage_load(size_t(20000) << 20, [&] {
-      ++waits;
-      if (returned) write(need, 823);
-    });
-    expect(waits > 0 && why.empty() == returned,
-           "large per-CPU lists: wait for actual available memory, then decide: " + why);
-  }
-  std::filesystem::remove(mem);
-  std::filesystem::remove(zones);
+  const auto policy = stage_memory_policy();
+  write(need - 1682, 3823);
+  int waits = 0, notices = 0;
+  const auto why = policy.refuse_stage_load(size_t(plan_mb) << 20, [&] { ++waits; }, [&](long boost) {
+    expect(boost == 0, "parked lists alone do not raise the watermark");
+    ++notices;
+  });
+  expect(waits == 30 && why.find("short by 1682 MiB") != std::string::npos &&
+             why.find("waited 30 s") != std::string::npos,
+         "pair refuses parked-list credit after 30 s: " + why);
+  expect(notices == 1, "the pair announces the wait for per-CPU lists once");
+
+  write(need - 2993, 3823);
+  waits = 0;
+  const auto after_return = policy.refuse_stage_load(size_t(plan_mb) << 20, [&] {
+    ++waits;
+    if (waits == 1) write(need - 1, 831);
+    if (waits == 2) write(need, 830);
+  });
+  expect(waits == 2 && after_return.empty(), "the pair admits at the raw reserve after the pages return");
+  std::filesystem::remove(pair_meminfo);
+  std::filesystem::remove(pair_zoneinfo);
 }
 
 // The box's OOM killer reads MemAvailable alone and stops other programs at 6,227 MiB of it on a DGX Spark. With 3,497 MiB
@@ -731,11 +742,17 @@ void test_watchdog_exits() {
 
 }  // namespace
 
+// The pair links a platform sampler. Supply its Linux counters from fixture files.
+ragon::advisor::StageMemory ragon::advisor::stage_memory(bool mac_chain) {
+  if (mac_chain) return {-1};
+  return linux_stage_memory(pair_meminfo, pair_zoneinfo).sample();
+}
+
 int main() {
   test_refuse_load();
   test_cold_cache();
   for (long page : {4096L, 16384L, 65536L}) test_parked(page);
-  test_lists_return_to_available();
+  test_pair_waits_for_available_memory();
   test_parked_watchdog();
   test_boost();
   test_boost_wait();
