@@ -192,11 +192,11 @@ Tls::Tls(const OwnKey& key, std::vector<Ed25519Key> pinned, bool server) : serve
     ASN1_INTEGER_set(X509_get_serialNumber(cert), 1);
     X509_gmtime_adj(X509_getm_notBefore(cert), -86400);
     X509_time_adj_ex(X509_getm_notAfter(cert), 100 * 365, 0, nullptr);
-    X509_NAME* name = X509_get_subject_name(cert);
-    X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char*>("ragon-stage"), -1, -1,
-                               0);
-    X509_set_issuer_name(cert, name);
-    ok = X509_set_pubkey(cert, pk) == 1 && X509_sign(cert, pk, nullptr) > 0 &&
+    std::unique_ptr<X509_NAME, decltype(&X509_NAME_free)> name(X509_NAME_new(), X509_NAME_free);
+    ok = name && X509_NAME_add_entry_by_txt(name.get(), "CN", MBSTRING_ASC,
+                                             reinterpret_cast<const unsigned char*>("ragon-stage"), -1, -1, 0) == 1 &&
+         X509_set_subject_name(cert, name.get()) == 1 && X509_set_issuer_name(cert, name.get()) == 1 &&
+         X509_set_pubkey(cert, pk) == 1 && X509_sign(cert, pk, nullptr) > 0 &&
          SSL_CTX_set_min_proto_version(ctx_, TLS1_3_VERSION) == 1 &&
          SSL_CTX_set_max_proto_version(ctx_, TLS1_3_VERSION) == 1 &&
          SSL_CTX_set_ciphersuites(ctx_, "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256") == 1 &&
