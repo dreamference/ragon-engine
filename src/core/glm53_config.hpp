@@ -64,8 +64,8 @@ enum class Glm53WeightFormat { kW8, kBf16 };
 constexpr const char* glm53_weight_format_name(Glm53WeightFormat f) {
   return f == Glm53WeightFormat::kW8 ? "w8" : "bf16";
 }
-// What a pair holds without --weights: the checkpoint's own values. w8 reads a prompt about as fast (40,046 tokens in
-// 83 s against 80 s on two DGX Sparks) and writes faster (13.6 tokens a second against 9.5).
+// What a pair holds without --weights: the checkpoint's own values. w8 reads a prompt as fast (40,046 tokens in 31.5 s
+// against 31.0 s on two DGX Sparks) and writes faster (12.6 tokens a second against 9.2).
 inline constexpr Glm53WeightFormat kGlm53DefaultWeights = Glm53WeightFormat::kBf16;
 // "w8" or "bf16"; throws std::invalid_argument on anything else.
 Glm53WeightFormat glm53_weight_format(const std::string& name);

@@ -48,7 +48,7 @@
 // not connect. With it (only), each answer line adds "reused" (the prompt positions not computed) and the run identity
 // names the budget, so the answers of an arm with reuse never resume a file of an arm without it.
 // --weights bf16|w8 (both stages; default bf16): how a stage holds the checkpoint's BF16 matrices, as stored or at 8
-// bits a weight (core/glm53/w8.cuh). w8 writes about 1.4 times as fast, reads long prompts 3 % slower and takes 2.6
+// bits a weight (core/glm53/w8.cuh). w8 writes about 1.4 times as fast, reads long prompts as fast and takes 2.6
 // to 3 GiB less memory a box (docs/glm53-advisor-seq.md section 6). The answers differ, so the link
 // manifest and the run identity name it: a pair whose stages differ does not connect, and neither arm resumes the
 // other's --out.
@@ -128,7 +128,7 @@ std::string usage_text() {
                "  the one it is alone. Not with --stage-cuts. Stage 1 needs it only above the conversations it holds by itself:\n"
                "  four, or two with --draft and --reuse-mb.\n"
                "--weights: how both stages hold the checkpoint's BF16 matrices, bf16 as stored or w8 at 8 bits a weight;\n"
-               "  default %s. w8 writes about 1.4 times as fast, reads long prompts 3 %% slower and takes 2.6 to 3 GiB less\n"
+               "  default %s. w8 writes about 1.4 times as fast, reads long prompts as fast and takes 2.6 to 3 GiB less\n"
                "  memory a box.",
                StageServer::kMaxSessions, ragon::glm53_weight_format_name(ragon::kGlm53DefaultWeights));
 }
