@@ -51,8 +51,8 @@ __global__ void __launch_bounds__(kWarps * kLanes)
 
 template <typename OutT, typename WT>
 void run(const char* what, const gpu::bf16* x, int M, const WT& w, int N, int K, OutT* y, gpu::Stream s) {
-  if (!valid(M, N, K) || N > kMaxCols)
-    throw std::invalid_argument("glm53 blocked projection: M, N > 0, K % 8 == 0 and at most 1,048,560 columns");
+  if (!valid(M, N, K) || N > kMaxCols || K > kMaxInputs)
+    throw std::invalid_argument("glm53 blocked projection: M, N > 0, K % 8 == 0, N to 1,048,560 and K to 524,288");
   const int step = launch_rows(K);
   for (int m = 0, rows; m < M; m += rows) {
     rows = M - m < step ? M - m : step;

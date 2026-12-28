@@ -8,7 +8,7 @@ namespace ragon::kernels::glm53 {
 
 namespace blocked {
 // y [M][N] = x [M][K] . W [N][K]^T with the bits of linear.cuh's functions of the same name. K % 8 == 0 and
-// N <= blocked::kMaxCols, else std::invalid_argument. W as stored: BF16, or 8 bits (w8.cuh).
+// N <= blocked::kMaxCols and K <= blocked::kMaxInputs, else std::invalid_argument. W as stored: BF16, or 8 bits (w8.cuh).
 void linear_bf16(const gpu::bf16* x, int M, const gpu::bf16* w, int N, int K, gpu::bf16* y, gpu::Stream s);
 void linear_bf16_f32out(const gpu::bf16* x, int M, const gpu::bf16* w, int N, int K, float* y, gpu::Stream s);
 void linear_bf16(const gpu::bf16* x, int M, const W8& w, int N, int K, gpu::bf16* y, gpu::Stream s);

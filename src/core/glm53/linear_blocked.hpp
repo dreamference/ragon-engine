@@ -46,9 +46,9 @@ constexpr Grid grid(int M, int N) {
 // while they fit there and from memory when they do not: 2,048 rows of K 8192 in one launch take 13.5 ms per 512
 // rows on a GB10, and 3.7 ms in launches of 512.
 constexpr int64_t kLaunchInputs = int64_t{16} << 20;
-constexpr int launch_rows(int K) {
-  const int64_t rows = kLaunchInputs / (2 * int64_t{K}) / kBlockRows * kBlockRows;
-  return rows < kBlockRows ? kBlockRows : static_cast<int>(rows);
+constexpr int kMaxInputs = kLaunchInputs / 2 / kBlockRows;  // the widest K whose block of rows fits a launch
+constexpr int launch_rows(int K) {  // K to kMaxInputs
+  return static_cast<int>(kLaunchInputs / (2 * int64_t{K}) / kBlockRows * kBlockRows);
 }
 
 // Column blocks lie on the launch grid's y, which ends at 65,535.
@@ -68,7 +68,7 @@ constexpr int kMaxWidth = 16384;
 constexpr bool takes(int M, int N, int K) {
   return valid(M, N, K) && M >= kMinRows && N <= kMaxWidth && K <= kMaxWidth;
 }
-static_assert(kMaxWidth <= kMaxCols);
+static_assert(kMaxWidth <= kMaxCols && kMaxWidth <= kMaxInputs);
 
 // First row and column of a warp's outputs. row0 >= M or col0 >= N: the warp has nothing to do.
 struct Tile {

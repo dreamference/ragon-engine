@@ -159,6 +159,18 @@ bool check_project(int M, int N, int K, std::mt19937& rng) {
   return ok;
 }
 
+// A block of 16 rows of more than 524,288 inputs does not fit a launch: refused before anything is read.
+template <typename WT>
+bool check_widest(const WT& w) {
+  gpu::bf16 none{};
+  const bool ok = both_outputs([&]<typename Out>() {
+    Out y{};
+    return throws_invalid([&] { Kernels<Out>::blocked(&none, 16, w, 8, 524296, &y, nullptr); });
+  });
+  if (!ok) std::printf("blocked K 524296: not refused\n");
+  return ok;
+}
+
 template <typename WT>
 bool refuses(int M, int N, int K, const WT& w) {
   gpu::bf16 none{};
@@ -208,6 +220,7 @@ bool check_projections(const WT& none) {
   // One past each width limit, and the launch grid's limit, at a row count the blocked kernel takes.
   for (const auto [N, K] : {std::pair{16384, 8}, {16385, 8}, {8, 16384}, {8, 16392}, {1048560, 8}, {1048561, 8}})
     ++cases, ok &= check_project<WT>(16, N, K, rng);
+  ok &= check_widest<WT>(none);
   std::printf("project %s: %d cases %s\n", Stored<WT>::name, cases, ok ? "ok" : "FAIL");
   for (const auto& d : {std::array{0, 8, 8}, {8, 0, 8}, {8, 8, 0}, {-8, 8, 8}, {8, 8, 12}, {8, 8, INT_MAX - 7},
                         {INT_MAX, 8, 8}, {8, INT_MAX, 8}})
