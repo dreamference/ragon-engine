@@ -1,6 +1,6 @@
 // The latent attention of GLM-5.3-Flash's DSA layers on the GPU's matrix units: the middle of dsa_attend (dsa.cuh).
 //
-// Rule: one pass over a query row's selected tokens, 64 at a time in the order of the selection. Of each 64: the scores
+// Rule: one pass over a query row's selected tokens, 32 at a time in the order of the selection. Of each 64: the scores
 // s = (q . c) / 16; the largest score so far, by which the sums already held are scaled down when it rises; the weights
 // e = exp(s - largest), summed in F32 and rounded to BF16 for the value sum. At the end o = bf16(sum / sum of e). So a
 // selected row is loaded once for all heads and for both products, where two passes load it twice.

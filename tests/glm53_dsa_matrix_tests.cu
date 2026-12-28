@@ -6,10 +6,10 @@
 //
 // Bounded part, random values. With u = 2^-23: a score errs by at most e = (512 + 4) u sum|q c| / 16; so a weight over
 // the sum of weights errs by a factor of at most 1 + 2 (2 e) (its score and the largest) + 2^-8 (its rounding to BF16) +
-// (n + 80) u (exp, the scalings of 33 tiles, the sums); the output adds half a BF16 place:
-//   |o - exact| <= (4.4 e + 2^-8 + (n + 80) u) 1.1 sum p|c| + 2^-8 |o| + 2^-133
+// (n + 250) u (exp, the scalings of 65 tiles, the sums); the output adds half a BF16 place:
+//   |o - exact| <= (4.4 e + 2^-8 + (n + 250) u) 1.1 sum p|c| + 2^-8 |o| + 2^-133
 //
-// Row part: a row alone has the bits it has among 50, which are given out by 64 heads a block instead of 16.
+// Row part: a row alone has the bits it has among 50, which are given out by 32 heads a block instead of 16.
 // Fault part: a selection with one token off, two heads swapped and a lost last token must fail the exact part.
 #include <algorithm>
 #include <bit>
@@ -134,7 +134,7 @@ Case random_case(int M, std::mt19937& rng) {
   return c;
 }
 
-// Largest error of rows 0..rows-1 over the bound, and of the traced weights over (4.4 e + 2^-7 + (n + 80) u) p + 2^-100.
+// Largest error of rows 0..rows-1 over the bound, and of the traced weights over (4.4 e + 2^-7 + (n + 250) u) p + 2^-100.
 double judge(const Case& c, const std::vector<uint16_t>& got, const std::vector<uint16_t>& trace, int rows) {
   std::vector<double> worst(kHeads);
   std::vector<std::thread> pool;
@@ -155,7 +155,7 @@ double judge(const Case& c, const std::vector<uint16_t>& got, const std::vector<
           top = std::max(top, s[j]), largest = std::max(largest, abs);
         }
         for (double& v : s) all += v = std::exp(v - top);
-        const double u = std::ldexp(1.0, -23), e = (kDim + 4) * u * largest, sums = (n + 80) * u;
+        const double u = std::ldexp(1.0, -23), e = (kDim + 4) * u * largest, sums = (n + 250) * u;
         for (int j = 0; j < n; ++j) {
           const double p = s[j] / all, t = from_bf16(trace[(size_t(m) * kHeads + h) * kMost + j]);
           worst[h] = std::max(worst[h], std::fabs(t - p) / ((4.4 * e + std::ldexp(1.0, -7) + sums) * 1.1 * p + 0x1p-100));

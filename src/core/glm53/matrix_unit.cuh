@@ -14,17 +14,21 @@ __device__ __forceinline__ uint32_t smem_addr(const void* p) {
   return static_cast<uint32_t>(__cvta_generic_to_shared(p));
 }
 
-// Byte offset of (row, 16-byte unit) in a tile whose rows are row_bytes long: the unit XOR the row's low bits, so the 8
-// rows of an ldmatrix phase lie in 8 different banks. With 128-byte rows it is the copy engine's 128-byte swizzle.
+// Byte offset of (row, 16-byte unit) in a tile whose rows are row_bytes long, a power of two: the unit XOR the row's low
+// bits, so the 8 rows of an ldmatrix phase lie in 8 different banks (rows of 64 bytes: in 4). With 128-byte rows it is
+// the copy engine's 128-byte swizzle.
 __device__ __forceinline__ int swizzled(int row, int unit, int row_bytes) {
-  return row * row_bytes + ((unit ^ (row & 7)) << 4);
+  return row * row_bytes + ((unit ^ (row & 7 & (row_bytes / 16 - 1))) << 4);
 }
 
-// Four 8 x 8 blocks of BF16. Plain: a register holds two neighbours of a row. Turned: two neighbours of a column.
+// Four 8 x 8 blocks of BF16 (or two). Plain: a register holds two neighbours of a row. Turned: two neighbours of a column.
 __device__ __forceinline__ void ldmatrix(uint32_t (&r)[4], uint32_t addr) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];"
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                : "r"(addr));
+}
+__device__ __forceinline__ void ldmatrix(uint32_t (&r)[2], uint32_t addr) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];" : "=r"(r[0]), "=r"(r[1]) : "r"(addr));
 }
 __device__ __forceinline__ void ldmatrix_turned(uint32_t (&r)[4], uint32_t addr) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];"
