@@ -26,16 +26,13 @@
 namespace ragon::advisor {
 
 // A DGX Spark pair start requires 10,240 MiB after charging the plan and cold file cache.
-// A stage within its plan leaves at least 8,192 MiB of MemAvailable alone. Readings between 8,192 and 10,240 MiB
-// are normal because the start reserve includes credit for free pages in the per-CPU lists.
+// Parked pages do not contribute until the kernel returns them to MemAvailable.
 inline constexpr long kStartReserveMb = 10240;
 inline constexpr long kFloorMb = 8192;
 inline constexpr int kLowMemoryExit = 75;  // EX_TEMPFAIL: run again once the box has the memory
 // How long a start waits, in seconds, when a raised low watermark may be all that keeps it from loading. A kernel that is
 // reclaiming memory takes the raise back in one to two seconds; an idle one does not, and the start is then refused.
 inline constexpr int kBoostWaitS = 30;
-// List pages count only at admission. They provide no reserve once the stage starts.
-inline constexpr long kParkedMostMb = kStartReserveMb - kFloorMb;
 // What a stage plans for the free pages that the kernel takes into its lists per CPU while the stage loads and works, in
 // MiB: MemAvailable falls by them as if the stage held them. Only Linux keeps such lists (StageMemory::cpu_lists).
 // Measured on a DGX Spark pair with full stores, seven starts, from the start to the lowest MemAvailable: at most 502 on
@@ -51,8 +48,7 @@ inline std::string refuse_load(long avail_mb, size_t planned, long reserve_mb = 
                                long parked_mb = 0) {
   // Whole MiB rounded up without adding to `planned`: planned + 1 MiB - 1 wraps to 0 in size_t's last MiB.
   const int64_t need_mb = int64_t(planned >> 20) + ((planned & ((size_t(1) << 20) - 1)) != 0);
-  const long counted_mb = std::min(parked_mb, kParkedMostMb);
-  if (avail_mb >= 0 && cold_mb >= 0 && int64_t(avail_mb) - cold_mb + counted_mb - need_mb >= reserve_mb) return "";
+  if (avail_mb >= 0 && cold_mb >= 0 && int64_t(avail_mb) - cold_mb - need_mb >= reserve_mb) return "";
   std::ostringstream o;
   if (avail_mb < 0) {
     o << "cannot read MemAvailable; the stage does not load without it";
@@ -63,8 +59,7 @@ inline std::string refuse_load(long avail_mb, size_t planned, long reserve_mb = 
       << avail_mb << " MiB is available";
     if (cold_mb > 0) o << ", " << cold_mb << " MiB of it only until the load has filled the file cache";
     if (parked_mb > 0) o << ", and " << parked_mb << " MiB more is free in the kernel's free lists per CPU";
-    if (parked_mb > counted_mb) o << " (" << counted_mb << " of them count)";
-    o << ": short by " << (need_mb + reserve_mb + cold_mb - avail_mb - counted_mb)
+    o << ": short by " << (need_mb + reserve_mb + cold_mb - avail_mb)
       << " MiB. Stop the model server or what else holds the memory.";
   }
   return o.str();
