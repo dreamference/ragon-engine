@@ -1,8 +1,9 @@
 // The latent attention's matrix-unit kernel (dsa_matrix.cuh has the rule).
 //
-// A block takes one query row and 64 heads, or 16 heads for few rows, so that a step's row spreads over 4 processors.
-// Shared memory: the queries, two tiles of 64 selected rows (one multiplies while the next arrives), the scores and the
-// weights. 512 threads keep the 64 x 512 value sums in registers, 64 each.
+// A block takes one query row and 32 heads, or 16 heads for few rows, so that a step's row spreads over 4 processors.
+// Shared memory, all 101,376 bytes a block may have: the queries, two tiles of 32 selected rows (one multiplies while the
+// next arrives), a tile's weights, and what the warps tell each other of the softmax. Scores and value sums stay in
+// registers, 4 and 64 a thread.
 #include "core/glm53/dsa_matrix.cuh"
 
 #include <cmath>
@@ -17,22 +18,22 @@
 namespace ragon::kernels::glm53::matrix {
 namespace {
 
-constexpr int kTokens = 64;                       // selected tokens a tile holds
+constexpr int kTokens = 32;                       // selected tokens a tile holds
 constexpr int kTiles = (kDsaMaxAttend + kTokens - 1) / kTokens;
 constexpr int kRowBytes = kMlaLatent * 2, kUnits = kRowBytes / 16;
 constexpr int kWeightBytes = kTokens * 2;         // a head's weights of a tile
 constexpr float kScoreScale = 0.0625f;            // 256^-0.5
-constexpr int kManyRows = 48;                     // from here on a block takes 64 heads
+constexpr int kManyRows = 48;                     // from here on a block takes 32 heads
 
 template <int kHeads>
 struct Share {
   static constexpr int kWarps = kHeads / 4, kThreads = kWarps * 32;
   static constexpr int kMF = kHeads / 16, kDims = kMlaLatent / kWarps, kNF = kDims / 8;  // a warp's value sums
   static constexpr int kBytesQ = kHeads * kRowBytes, kBytesC = kTokens * kRowBytes;
-  static constexpr int kScores = kBytesQ + 2 * kBytesC, kWeights = kScores + kHeads * kTokens * 4;
-  static constexpr int kPerHead = kWeights + kHeads * kWeightBytes;  // a float a head
-  static constexpr int kCount = kPerHead + kHeads * 4, kLargest = kCount + 16;
-  static constexpr int smem(bool trace) { return kLargest + (trace ? kTiles * kHeads * 4 : 0) + 16; }
+  static constexpr int kWeights = kBytesQ + 2 * kBytesC;
+  static constexpr int kParts = kWeights + kHeads * kWeightBytes;  // [2][4 warps][heads]: largest score, sum of weights
+  static constexpr int kLargest = kParts + 2 * 4 * kHeads * 4;     // with a trace: [tile][head]
+  static constexpr int smem(bool trace) { return kLargest + (trace ? kTiles * kHeads * 4 : 0); }
 };
 
 __device__ __forceinline__ void copy16(uint32_t dst, const void* src) {
@@ -49,10 +50,10 @@ __global__ void __launch_bounds__(Share<kHeads>::kThreads)
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, group = lane >> 2, pair = (lane & 3) * 2;
   const int m = blockIdx.y, head0 = blockIdx.x * kHeads;
   const uint32_t base = smem_addr(smem);
-  float* const scores = reinterpret_cast<float*>(smem + F::kScores);
-  float* const per_head = reinterpret_cast<float*>(smem + F::kPerHead);
-  int* const count = reinterpret_cast<int*>(smem + F::kCount);
-  float* const largest = reinterpret_cast<float*>(smem + F::kLargest);  // with a trace: [tile][head]
+  float* const tops = reinterpret_cast<float*>(smem + F::kParts);
+  float* const sums = tops + 4 * kHeads;
+  int* const count = reinterpret_cast<int*>(tops);  // before the first tile only
+  float* const largest = reinterpret_cast<float*>(smem + F::kLargest);
 
   const size_t q0 = (static_cast<size_t>(m) * H + head0) * kMlaLatent;
 #pragma unroll
@@ -88,8 +89,10 @@ __global__ void __launch_bounds__(Share<kHeads>::kThreads)
   if (tiles > 1) read_ids(1);
 
   float sum[F::kMF][F::kNF][4] = {};  // the values' sums: heads x this warp's dimensions
-  const int h = tid >> 3, part = tid & 7;  // the softmax: 8 threads a head, 8 tokens each
-  float top = -INFINITY, total = 0.f;      // the head's largest score and sum of weights so far
+  float top[F::kMF][2], total[F::kMF][2];  // of this lane's heads: the largest score and the sum of weights so far
+#pragma unroll
+  for (int f = 0; f < F::kMF; ++f) top[f][0] = top[f][1] = -INFINITY, total[f][0] = total[f][1] = 0.f;
+  const int mine = warp / 4, part = warp % 4;  // the scores of a warp: 16 heads x 8 tokens
   for (int tile = 0; tile < tiles; ++tile) {
     const uint32_t c_at = base + F::kBytesQ + (tile & 1) * F::kBytesC;
     __syncthreads();  // every warp is done with the tile before, whose place the next one takes
@@ -101,69 +104,70 @@ __global__ void __launch_bounds__(Share<kHeads>::kThreads)
     asm volatile("cp.async.wait_group 1;");
     __syncthreads();
 
-    // Scores: a warp takes 16 heads x 16 tokens over the 512 dimensions.
-    {
-      const int hs = warp / 4 * 16, js = warp % 4 * 16;
-      float s[2][4] = {};
+    float s[4] = {};
 #pragma unroll 4
-      for (int k = 0; k < kMlaLatent / 16; ++k) {
-        uint32_t a[4], b[4];
-        ldmatrix(a, base + swizzled(hs + (lane & 15), 2 * k + (lane >> 4), kRowBytes));
-        ldmatrix(b, c_at + swizzled(js + (lane & 7) + ((lane >> 4) << 3), 2 * k + ((lane >> 3) & 1), kRowBytes));
-        mma(s[0], a, b[0], b[1]);
-        mma(s[1], a, b[2], b[3]);
-      }
-#pragma unroll
-      for (int c = 0; c < 2; ++c)
-#pragma unroll
-        for (int r = 0; r < 2; ++r)
-          *reinterpret_cast<float2*>(scores + (hs + group + 8 * r) * kTokens + js + c * 8 + pair) =
-              make_float2(s[c][2 * r], s[c][2 * r + 1]);
+    for (int k = 0; k < kUnits / 2; ++k) {
+      uint32_t a[4], b[2];
+      ldmatrix(a, base + swizzled(mine * 16 + (lane & 15), 2 * k + (lane >> 4), kRowBytes));
+      ldmatrix(b, c_at + swizzled(part * 8 + (lane & 7), 2 * k + ((lane >> 3) & 1), kRowBytes));
+      mma(s, a, b[0], b[1]);
     }
-    __syncthreads();
 
     // The softmax so far. A place past the last token weighs nothing.
-    {
-      float e[8], best = -INFINITY;
+    const int j0 = part * 8 + pair;
 #pragma unroll
-      for (int i = 0; i < 8; ++i) {
-        const int j = part * 8 + i;
-        e[i] = tile * kTokens + j < n ? scores[h * kTokens + j] * kScoreScale : -INFINITY;
-        best = fmaxf(best, e[i]);
+    for (int r = 0; r < 2; ++r) {
+#pragma unroll
+      for (int i = 0; i < 2; ++i) s[2 * r + i] = tile * kTokens + j0 + i < n ? s[2 * r + i] * kScoreScale : -INFINITY;
+      float best = fmaxf(s[2 * r], s[2 * r + 1]);
+      best = fmaxf(best, __shfl_xor_sync(0xffffffffu, best, 1));
+      best = fmaxf(best, __shfl_xor_sync(0xffffffffu, best, 2));
+      if ((lane & 3) == 0) tops[part * kHeads + mine * 16 + group + 8 * r] = best;
+    }
+    __syncthreads();
+    float keep[F::kMF][2];
+#pragma unroll
+    for (int f = 0; f < F::kMF; ++f)
+#pragma unroll
+      for (int r = 0; r < 2; ++r) {
+        const float* t = tops + f * 16 + group + 8 * r;
+        const float now = fmaxf(top[f][r], fmaxf(fmaxf(t[0], t[kHeads]), fmaxf(t[2 * kHeads], t[3 * kHeads])));
+        keep[f][r] = expf(top[f][r] - now);
+        top[f][r] = now;
       }
 #pragma unroll
-      for (int o = 4; o; o >>= 1) best = fmaxf(best, __shfl_xor_sync(0xffffffffu, best, o));
-      const float now = fmaxf(top, best), keep = expf(top - now);
-      top = now;
-      float t = 0.f;
-#pragma unroll
-      for (int i = 0; i < 8; ++i) t += (e[i] = expf(e[i] - now));
-#pragma unroll
-      for (int o = 4; o; o >>= 1) t += __shfl_xor_sync(0xffffffffu, t, o);
-      total = total * keep + t;
-      gpu::bf16x2 w[4];
-#pragma unroll
-      for (int i = 0; i < 4; ++i) w[i] = __floats2bfloat162_rn(e[2 * i], e[2 * i + 1]);
-      *reinterpret_cast<uint4*>(smem + F::kWeights + swizzled(h, part, kWeightBytes)) = *reinterpret_cast<uint4*>(w);
-      if (part == 0) per_head[h] = keep;
+    for (int r = 0; r < 2; ++r) {
+      const int head = mine * 16 + group + 8 * r;
+      const float e0 = expf(s[2 * r] - top[mine][r]), e1 = expf(s[2 * r + 1] - top[mine][r]);
+      *reinterpret_cast<gpu::bf16x2*>(smem + F::kWeights + swizzled(head, j0 / 8, kWeightBytes) + pair * 2) =
+          __floats2bfloat162_rn(e0, e1);
+      float t = e0 + e1;
+      t += __shfl_xor_sync(0xffffffffu, t, 1);
+      t += __shfl_xor_sync(0xffffffffu, t, 2);
+      if ((lane & 3) == 0) sums[part * kHeads + head] = t;
       if constexpr (kTrace) {
-        if (part == 0) largest[tile * kHeads + h] = now;
-#pragma unroll
-        for (int i = 0; i < 8; ++i)
-          if (const int j = tile * kTokens + part * 8 + i; j < n)
-            trace[(static_cast<size_t>(m) * H + head0 + h) * kDsaMaxAttend + j] = __float2bfloat16(e[i]);
+        if ((lane & 3) == 0 && part == 0) largest[tile * kHeads + head] = top[mine][r];
+        gpu::bf16* const to = trace + (static_cast<size_t>(m) * H + head0 + head) * kDsaMaxAttend + tile * kTokens + j0;
+        if (tile * kTokens + j0 < n) to[0] = __float2bfloat16(e0);
+        if (tile * kTokens + j0 + 1 < n) to[1] = __float2bfloat16(e1);
       }
     }
     __syncthreads();
+#pragma unroll
+    for (int f = 0; f < F::kMF; ++f)
+#pragma unroll
+      for (int r = 0; r < 2; ++r) {
+        const float* t = sums + f * 16 + group + 8 * r;
+        total[f][r] = total[f][r] * keep[f][r] + ((t[0] + t[kHeads]) + (t[2 * kHeads] + t[3 * kHeads]));
+      }
 
     // The values: a warp takes every head x its dimensions over the 64 tokens.
 #pragma unroll
     for (int f = 0; f < F::kMF; ++f)
 #pragma unroll
       for (int r = 0; r < 2; ++r) {
-        const float keep = per_head[f * 16 + group + 8 * r];
 #pragma unroll
-        for (int d = 0; d < F::kNF; ++d) sum[f][d][2 * r] *= keep, sum[f][d][2 * r + 1] *= keep;
+        for (int d = 0; d < F::kNF; ++d) sum[f][d][2 * r] *= keep[f][r], sum[f][d][2 * r + 1] *= keep[f][r];
       }
 #pragma unroll
     for (int k = 0; k < kTokens / 16; ++k) {
@@ -183,22 +187,23 @@ __global__ void __launch_bounds__(Share<kHeads>::kThreads)
       }
     }
   }
-  __syncthreads();
-  if (part == 0) per_head[h] = total;
   if constexpr (kTrace) {
-    __syncthreads();
-    for (int j = part; j < n; j += 8) {
-      gpu::bf16& p = trace[(static_cast<size_t>(m) * H + head0 + h) * kDsaMaxAttend + j];
-      p = __float2bfloat16(__bfloat162float(p) * expf(largest[j / kTokens * kHeads + h] - top) / total);
-    }
+    if ((lane & 3) == 0)
+#pragma unroll
+      for (int r = 0; r < 2; ++r) {
+        const int head = mine * 16 + group + 8 * r;
+        for (int j = part; j < n; j += 4) {
+          gpu::bf16& p = trace[(static_cast<size_t>(m) * H + head0 + head) * kDsaMaxAttend + j];
+          p = __float2bfloat16(__bfloat162float(p) * expf(largest[j / kTokens * kHeads + head] - top[mine][r]) / total[mine][r]);
+        }
+      }
   }
-  __syncthreads();
 #pragma unroll
   for (int f = 0; f < F::kMF; ++f)
 #pragma unroll
     for (int r = 0; r < 2; ++r) {
       const int head = f * 16 + group + 8 * r;
-      const float all = per_head[head];
+      const float all = total[f][r];
 #pragma unroll
       for (int d = 0; d < F::kNF; ++d)
         *reinterpret_cast<gpu::bf16x2*>(o_lat + q0 + static_cast<size_t>(head) * kMlaLatent + warp * F::kDims + d * 8 + pair) =
@@ -228,13 +233,13 @@ void attend(const gpu::bf16* q_abs, const gpu::bf16* latent, const int* sel, int
             gpu::Stream s, gpu::bf16* trace) {
   if (M < 1 || M > 65535 || heads < 1 || heads % 16)
     throw std::invalid_argument("glm53 matrix attention: 1 to 65,535 rows, heads a multiple of 16");
-  const bool many = M >= kManyRows && heads % 64 == 0;
-  if (trace)
-    many ? launch<64, true>(q_abs, latent, sel, M, heads, o_lat, s, trace)
-         : launch<16, true>(q_abs, latent, sel, M, heads, o_lat, s, trace);
+  const bool many = M >= kManyRows && heads % 32 == 0;
+  if (trace)  // its scaling needs the room 16 more queries take; a head has the same bits in both forms
+    launch<16, true>(q_abs, latent, sel, M, heads, o_lat, s, trace);
+  else if (many)
+    launch<32, false>(q_abs, latent, sel, M, heads, o_lat, s, nullptr);
   else
-    many ? launch<64, false>(q_abs, latent, sel, M, heads, o_lat, s, nullptr)
-         : launch<16, false>(q_abs, latent, sel, M, heads, o_lat, s, nullptr);
+    launch<16, false>(q_abs, latent, sel, M, heads, o_lat, s, nullptr);
 }
 
 }  // namespace ragon::kernels::glm53::matrix
