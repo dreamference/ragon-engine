@@ -1,7 +1,9 @@
 // The DSA layer kernels against tests/glm53/fix_dsa.py (four heads at 256, latent 512, a 70-token prompt then 3
 // decode tokens): the cache append (latent, pooled indexer keys, the unfinished group's tail) and the absorbed NoPE
 // MLA attention over every causal token.
-// Usage: ragon-glm53-dsa-tests FIXTURE_DIR (or --time N, the decode timing below). Pass rules (written before the first run):
+// - The attention against the kernel it replaced (attend_ref.cuh), bit for bit: o_lat and the softmax weights, at row
+//   and head counts on both sides of a block's share and selections of 1 to 2,051 tokens in any place of the cache.
+// Usage: ragon-glm53-dsa-tests FIXTURE_DIR (or --time N, or --time-attend M, the timings below). Pass rules (written before the first run):
 // - latent and pooled keys: check.hpp's BF16 rule; the tail's valid slot: its key within the BF16 rule, its gate
 //   exact. q_abs, o_lat and out are long sums: check.hpp's rule plus check_sum's clause for sums that cancel (added
 //   after the first run, where 1, 25 and 82 such elements fell beyond one ulp; see check_sum).
@@ -26,11 +28,13 @@
 #include <iterator>
 #include <cstdio>
 #include <cstdlib>
+#include <numeric>
 #include <random>
 #include <vector>
 
 #include "backend/runtime.hpp"
 #include "core/glm53/dsa.cuh"
+#include "glm53/attend_ref.cuh"
 
 using namespace ragon::test;
 namespace g = ragon::kernels::glm53;
@@ -179,6 +183,91 @@ bool check_sum(const char* what, const std::vector<uint16_t>& got, const std::ve
   return check_bf16(what, kept, want_kept) && rule;
 }
 
+gpu::bf16* random_bf16(size_t n, float scale, std::mt19937& rng) {
+  std::normal_distribution<float> nd;
+  std::vector<uint16_t> h(n);
+  for (auto& v : h) v = round_bf16(nd(rng) * scale);
+  void* d = alloc_bytes(n * 2);
+  h2d(d, h.data(), n * 2);
+  return static_cast<gpu::bf16*>(d);
+}
+
+// Selections [M][kDsaMaxAttend] over `cached` tokens: row m takes counts[m % size] of them, ascending, then -1.
+int* random_selection(int M, int cached, const std::vector<int>& counts, std::mt19937& rng) {
+  std::vector<int> all(cached), sel(size_t(M) * g::kDsaMaxAttend, -1);
+  std::iota(all.begin(), all.end(), 0);
+  for (int m = 0; m < M; ++m)
+    std::sample(all.begin(), all.end(), sel.begin() + size_t(m) * g::kDsaMaxAttend, counts[m % counts.size()], rng);
+  return upload(sel);
+}
+
+// dsa_attend's o_lat and softmax weights against the reference kernel's for the same q_abs. The two sides' buffers
+// start with different bytes, so a value one of them does not write differs. A wide query makes the softmax a peak.
+bool check_attend() {
+  constexpr int kCached = 5000, R = g::kMlaLatent, D = g::kMlaHeadDim, S = g::kDsaMaxAttend;
+  // Around a warp's 8 tokens, a block's 64, the eighths of the value sum, the 256 threads, and the window's end.
+  const std::vector<int> counts{1, 2051, 2, 7, 8, 9, 63, 64, 65, 255, 256, 257, 1023, 2047, 2048, 2049, 2050};
+  std::mt19937 rng(5113);
+  const g::DsaCache c{random_bf16(size_t(kCached) * R, 1.f, rng), nullptr, nullptr};
+  bool ok = true;
+  int cases = 0;
+  for (int H : {1, 2, 3, 4, 5, 64})
+    for (int M : {1, 2, 4, 15, 16, 17, 40})
+      for (float spread : {2.f, 60.f}) {
+        const gpu::bf16 *q = random_bf16(size_t(M) * H * D, spread, rng), *kv_b = random_bf16(size_t(H) * 2 * D * R, 0.044f, rng);
+        const int* sel = random_selection(M, kCached, counts, rng);
+        const size_t rows = size_t(M) * H, lat = rows * R, tr = rows * S;
+        auto* scratch = static_cast<gpu::bf16*>(alloc_bytes(g::dsa_scratch_bytes(M, H)));
+        auto *out = alloc<gpu::bf16>(rows * D), *want = alloc<gpu::bf16>(lat);
+        auto *got_p = alloc<gpu::bf16>(tr), *want_p = alloc<gpu::bf16>(tr);
+        gpu::memset_sync(scratch, 0x11, g::dsa_scratch_bytes(M, H)), gpu::memset_sync(want, 0x22, lat * 2);
+        zero(got_p, tr * 2), zero(want_p, tr * 2);  // neither writes past a row's count
+        g::dsa_attend(q, c, sel, kv_b, M, H, scratch, out, nullptr, got_p);
+        attend_ref::attend(scratch, c.latent, sel, M, H, want, want_p);
+        if (const char* e = sync_error()) { std::printf("CUDA error: %s\n", e); return false; }
+        const auto weights = u16(got_p, tr);
+        const bool same = u16(scratch + lat, lat) == u16(want, lat) && weights == u16(want_p, tr) &&
+                          std::any_of(weights.begin(), weights.end(), [](uint16_t p) { return p != 0; });
+        if (!same) std::printf("attend: %d rows, %d heads, spread %g: other bits than the reference\n", M, H, spread);
+        ok &= same, ++cases;
+        for (const void* p : {(const void*)q, (const void*)kv_b, (const void*)sel, (const void*)scratch, (const void*)out,
+                              (const void*)want, (const void*)got_p, (const void*)want_p})
+          gpu::device_free(const_cast<void*>(p));
+      }
+  std::printf("%-28s %d cases %s\n", "dsa attend == reference", cases, ok ? "ok" : "FAIL");
+  return ok;
+}
+
+// `--time-attend M`: ms of dsa_attend and of the reference's attention kernel alone, M rows of 64 heads that each
+// attend 2,048 of 40,000 cached tokens; the median of 9 calls.
+int time_attend(int M) {
+  constexpr int H = 64, kCached = 40000;
+  std::mt19937 rng(7);
+  const g::DsaCache c{random_bf16(size_t(kCached) * g::kMlaLatent, 1.f, rng), nullptr, nullptr};
+  const gpu::bf16 *q = random_bf16(size_t(M) * H * g::kMlaHeadDim, 2.f, rng);
+  const gpu::bf16 *kv_b = random_bf16(size_t(H) * 2 * g::kMlaHeadDim * g::kMlaLatent, 0.044f, rng);
+  const int* sel = random_selection(M, kCached, {2048}, rng);
+  auto* scratch = static_cast<gpu::bf16*>(alloc_bytes(g::dsa_scratch_bytes(M, H)));
+  auto *out = alloc<gpu::bf16>(size_t(M) * H * g::kMlaHeadDim), *lat = alloc<gpu::bf16>(size_t(M) * H * g::kMlaLatent);
+  const auto median = [](auto&& call) {
+    std::vector<double> t;
+    for (int i = 0; i < 11; ++i) {
+      sync_error();
+      const auto t0 = std::chrono::steady_clock::now();
+      call();
+      if (const char* e = sync_error()) { std::printf("CUDA error: %s\n", e); std::exit(1); }
+      if (i > 1) t.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    }
+    std::sort(t.begin(), t.end());
+    return t[t.size() / 2];
+  };
+  const double now = median([&] { g::dsa_attend(q, c, sel, kv_b, M, H, scratch, out, nullptr); });
+  const double before = median([&] { attend_ref::attend(scratch, c.latent, sel, M, H, lat, nullptr); });
+  std::printf("%d rows: dsa_attend %.3f ms (absorb, attention, expand), the reference's attention alone %.3f ms\n", M, now,
+              before);
+  return 0;
+}
+
 // `--time N`: one decode step (append + attend, M = 1) of one session over N cached tokens at the model's 64 heads,
 // random BF16 data, mean over 200 steps after 20 warm-up steps, synchronised per step (launch gaps included).
 int time_decode(int N) {
@@ -234,8 +323,9 @@ int time_decode(int N) {
 
 int main(int argc, char** argv) {
   if (argc == 3 && std::string(argv[1]) == "--time") return time_decode(std::atoi(argv[2]));
-  if (argc < 2) { std::fprintf(stderr, "usage: %s FIXTURE_DIR | --time N\n", argv[0]); return 2; }
-  bool ok = true;
+  if (argc == 3 && std::string(argv[1]) == "--time-attend") return time_attend(std::atoi(argv[2]));
+  if (argc < 2) { std::fprintf(stderr, "usage: %s FIXTURE_DIR | --time N | --time-attend M\n", argv[0]); return 2; }
+  bool ok = check_attend();
   {
     const G53 f = read_g53(std::string(argv[1]) + "/dsa.g53");
     const int T = need(f, "q").dims[0], P = need(f, "prompt").i32()[0];

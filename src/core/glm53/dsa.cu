@@ -270,83 +270,151 @@ __device__ __forceinline__ void load_row16(const gpu::bf16* c, int lane, float (
   }
 }
 
-// One block per (head, query row). Scores s_j = (q_abs . c_j) / 16 for the row's selected tokens (a warp per token,
-// a fixed lane tree); the exact maximum; l = sum exp(s_j - max) in a fixed block tree; p_j = bf16(exp(s_j - max) /
-// l); then warp w takes the w-th contiguous eighth of the tokens and sums p_j c_j in token order, and the eight
-// partial sums are added in warp order: o_lat = bf16(o). Every order depends on the row's selection alone.
+// One lane's share of the fixed warp tree for S <= 32 sums at once (a power of two): at each step a lane passes on the
+// half of its sums its partner keeps, so S sums cost about S exchanges and not 5 S. Partners add the same two values,
+// and a + b == b + a, so each sum has warp_sum's bits. Sum i ends as v[0] of lane i * (32 / S).
+template <int S>
+__device__ __forceinline__ void warp_sums(float (&v)[S]) {
+  int n = S;
+#pragma unroll
+  for (int o = 16; o; o >>= 1) {
+    if (n == 1) {
+      v[0] += __shfl_xor_sync(0xffffffffu, v[0], o);
+      continue;
+    }
+    n /= 2;
+    const bool upper = threadIdx.x & o;
+#pragma unroll
+    for (int i = 0; i < n; ++i) {
+      const float keep = upper ? v[i + n] : v[i], give = upper ? v[i] : v[i + n];
+      v[i] = keep + __shfl_xor_sync(0xffffffffu, give, o);
+    }
+  }
+}
+
+constexpr int kAttShare = 4, kAttShareRows = 16;  // heads a block takes, from this many rows on
+constexpr int kAttTokens = 8;  // selected tokens a warp scores at once
+
+// One block per (kHeads heads, query row): a selected token's latent is loaded once for all of them in either pass.
+// Scores s_j = (q_abs . c_j) / 16 for the row's selected tokens (one lane tree per token and head); the exact maximum;
+// l = sum exp(s_j - max) in a fixed block tree; p_j = bf16(exp(s_j - max) / l); then warp w takes the w-th contiguous
+// eighth of the tokens and sums p_j c_j in token order, and the eight partial sums are added in warp order:
+// o_lat = bf16(o). Every order depends on the row's selection alone, so kHeads never shows in the bits. Four heads need
+// 41 KB of shared memory: two blocks a processor.
+template <int kHeads>
 __global__ void __launch_bounds__(kAttThreads) attend_kernel(const gpu::bf16* __restrict__ q_abs,
                                                              const gpu::bf16* __restrict__ latent,
                                                              const int* __restrict__ sel, int H,
                                                              gpu::bf16* __restrict__ o_lat,
                                                              gpu::bf16* __restrict__ trace) {
   pdl_begin();
-  __shared__ float qa[kMlaLatent];
-  __shared__ float sc[kDsaMaxAttend];
-  __shared__ int ids[kDsaMaxAttend];
-  __shared__ float part[kAttWarps][kMlaLatent];
-  __shared__ float lw[kAttWarps];
+  constexpr int kSums = kHeads * kAttTokens, kLaneStep = 32 / kSums;
+  static_assert(kSums <= 32 && 32 % kSums == 0);
+  __shared__ float qo[kHeads][kMlaLatent];  // the queries, then the outputs
+  __shared__ float sc[kHeads][kDsaMaxAttend];
+  __shared__ float lw[kHeads][kAttWarps];
   __shared__ int count;
-  const int h = blockIdx.x, m = blockIdx.y, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-  const size_t qrow = (static_cast<size_t>(m) * H + h) * kMlaLatent;
-  for (int r = threadIdx.x; r < kMlaLatent; r += kAttThreads) qa[r] = ld(q_abs + qrow + r);
+  const int h0 = blockIdx.x * kHeads, m = blockIdx.y, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const int heads = min(kHeads, H - h0);  // the last block may hold fewer; the sums of the others are not stored
+  const size_t q0 = (static_cast<size_t>(m) * H + h0) * kMlaLatent;
+  for (int i = threadIdx.x; i < kHeads * kMlaLatent; i += kAttThreads)
+    qo[i / kMlaLatent][i % kMlaLatent] = i < heads * kMlaLatent ? ld(q_abs + q0 + i) : 0.f;
   if (threadIdx.x == 0) count = kDsaMaxAttend;
   __syncthreads();
   const int* row = sel + static_cast<size_t>(m) * kDsaMaxAttend;
-  for (int j = threadIdx.x; j < kDsaMaxAttend; j += kAttThreads) {
-    const int t = row[j];
-    ids[j] = t;
-    if (t < 0) atomicMin(&count, j);
-  }
+  for (int j = threadIdx.x; j < kDsaMaxAttend; j += kAttThreads)
+    if (row[j] < 0) atomicMin(&count, j);
   __syncthreads();
   const int n = count;
-  float qr[16];
+  for (int j0 = warp * kAttTokens; j0 < n; j0 += kAttWarps * kAttTokens) {
+    float v[kSums];
 #pragma unroll
-  for (int k = 0; k < 16; ++k) qr[k] = qa[(k / 8) * (kMlaLatent / 2) + lane * 8 + k % 8];
-  for (int j = warp; j < n; j += kAttWarps) {
-    float x[16];
-    load_row16(latent + static_cast<size_t>(ids[j]) * kMlaLatent, lane, x);
-    float v = 0.f;
+    for (int i = 0; i < kSums; ++i) v[i] = 0.f;
+    const gpu::bf16* c[kAttTokens];
 #pragma unroll
-    for (int k = 0; k < 16; ++k) v += x[k] * qr[k];
-    v = warp_sum(v);
-    if (lane == 0) sc[j] = v * kScale;
+    for (int j = 0; j < kAttTokens; ++j) c[j] = latent + static_cast<size_t>(row[min(j0 + j, n - 1)]) * kMlaLatent;
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+      const int r0 = half * (kMlaLatent / 2) + lane * 8;
+      float x[kAttTokens][8];
+#pragma unroll
+      for (int j = 0; j < kAttTokens; ++j) w_load8(c[j], 0, kMlaLatent, r0, x[j]);
+#pragma unroll
+      for (int h = 0; h < kHeads; ++h) {
+        float q[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) q[k] = qo[h][r0 + k];
+#pragma unroll
+        for (int j = 0; j < kAttTokens; ++j)
+#pragma unroll
+          for (int k = 0; k < 8; ++k) v[h * kAttTokens + j] += x[j][k] * q[k];
+      }
+    }
+    warp_sums(v);
+    const int i = lane / kLaneStep, j = j0 + i % kAttTokens;
+    if (lane % kLaneStep == 0 && j < n) sc[i / kAttTokens][j] = v[0] * kScale;
   }
   __syncthreads();
-  float mx = -INFINITY;
-  for (int j = threadIdx.x; j < n; j += kAttThreads) mx = fmaxf(mx, sc[j]);
-  for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
-  if (lane == 0) lw[warp] = mx;
-  __syncthreads();
-  mx = lw[0];
+  float mx[kHeads], l[kHeads];
 #pragma unroll
-  for (int w = 1; w < kAttWarps; ++w) mx = fmaxf(mx, lw[w]);
-  __syncthreads();
-  float l = 0.f;
-  for (int j = threadIdx.x; j < n; j += kAttThreads) l += (sc[j] = expf(sc[j] - mx));
-  l = block_sum<kAttWarps>(l, lw);
-  for (int j = threadIdx.x; j < n; j += kAttThreads) {
-    sc[j] = rbf(sc[j] / l);
-    if (trace) trace[(static_cast<size_t>(m) * H + h) * kDsaMaxAttend + j] = __float2bfloat16(sc[j]);  // exact copy
+  for (int h = 0; h < kHeads; ++h) {
+    mx[h] = -INFINITY;
+    for (int j = threadIdx.x; j < n; j += kAttThreads) mx[h] = fmaxf(mx[h], sc[h][j]);
+    for (int o = 16; o; o >>= 1) mx[h] = fmaxf(mx[h], __shfl_xor_sync(0xffffffffu, mx[h], o));
+    if (lane == 0) lw[h][warp] = mx[h];
   }
+  __syncthreads();
+#pragma unroll
+  for (int h = 0; h < kHeads; ++h) {
+    mx[h] = lw[h][0];
+#pragma unroll
+    for (int w = 1; w < kAttWarps; ++w) mx[h] = fmaxf(mx[h], lw[h][w]);
+  }
+  __syncthreads();
+#pragma unroll
+  for (int h = 0; h < kHeads; ++h) {
+    l[h] = 0.f;
+    for (int j = threadIdx.x; j < n; j += kAttThreads) l[h] += (sc[h][j] = expf(sc[h][j] - mx[h]));
+    l[h] = warp_sum(l[h]);
+    if (lane == 0) lw[h][warp] = l[h];
+  }
+  __syncthreads();
+#pragma unroll
+  for (int h = 0; h < kHeads; ++h) {
+    l[h] = 0.f;
+#pragma unroll
+    for (int w = 0; w < kAttWarps; ++w) l[h] += lw[h][w];
+    for (int j = threadIdx.x; j < n; j += kAttThreads) {
+      sc[h][j] = rbf(sc[h][j] / l[h]);
+      if (trace && h < heads)
+        trace[(static_cast<size_t>(m) * H + h0 + h) * kDsaMaxAttend + j] = __float2bfloat16(sc[h][j]);  // exact copy
+    }
+  }
+  for (int i = threadIdx.x; i < kHeads * kMlaLatent; i += kAttThreads) qo[i / kMlaLatent][i % kMlaLatent] = 0.f;
   __syncthreads();
   const int per = (n + kAttWarps - 1) / kAttWarps, j0 = warp * per, j1 = min(n, j0 + per);
-  float acc[16] = {};
+  float acc[kHeads][16];
+#pragma unroll
+  for (int i = 0; i < kHeads * 16; ++i) acc[i / 16][i % 16] = 0.f;
   for (int j = j0; j < j1; ++j) {
-    const float pj = sc[j];
     float x[16];
-    load_row16(latent + static_cast<size_t>(ids[j]) * kMlaLatent, lane, x);
+    load_row16(latent + static_cast<size_t>(row[j]) * kMlaLatent, lane, x);
 #pragma unroll
-    for (int k = 0; k < 16; ++k) acc[k] += pj * x[k];
+    for (int h = 0; h < kHeads; ++h) {
+      const float pj = sc[h][j];
+#pragma unroll
+      for (int k = 0; k < 16; ++k) acc[h][k] += pj * x[k];
+    }
   }
+  for (int w = 0; w < kAttWarps; ++w) {  // in warp order
+    if (w == warp)
 #pragma unroll
-  for (int k = 0; k < 16; ++k) part[warp][(k / 8) * (kMlaLatent / 2) + lane * 8 + k % 8] = acc[k];
-  __syncthreads();
-  for (int r = threadIdx.x; r < kMlaLatent; r += kAttThreads) {
-    float o = 0.f;
-#pragma unroll
-    for (int w = 0; w < kAttWarps; ++w) o += part[w][r];
-    o_lat[qrow + r] = __float2bfloat16(o);
+      for (int i = 0; i < kHeads * 16; ++i)
+        qo[i / 16][(i % 16 / 8) * (kMlaLatent / 2) + lane * 8 + i % 8] += acc[i / 16][i % 16];
+    __syncthreads();
   }
+  for (int i = threadIdx.x; i < heads * kMlaLatent; i += kAttThreads)
+    o_lat[q0 + i] = __float2bfloat16(qo[i / kMlaLatent][i % kMlaLatent]);
 }
 
 // out [M][H][256] = bf16(sum_r o_lat[m][h][r] kv_b[h*512 + 256 + e][r]). Block (head, 8 outputs e, 8 rows); a warp
@@ -403,8 +471,10 @@ void attend(const gpu::bf16* q, const DsaCache& c, const int* sel, const WT& kv_
   const int tiles = (M + kRows - 1) / kRows;
   launch_kernel(launch_name<WT>("glm53_mla_absorb", "glm53_mla_absorb_w8"), absorb_kernel<WT>, dim3(heads, tiles),
                 dim3(kMlaLatent), 0, s, q, kv_b, M, heads, q_abs);
-  launch_kernel("glm53_dsa_attend", attend_kernel, dim3(heads, M), dim3(kAttThreads), 0, s, q_abs, c.latent, sel,
-                heads, o_lat, trace);
+  // A prompt chunk has rows for every processor, so a block takes several heads; a step's few rows spread by head.
+  const int share = M >= kAttShareRows ? kAttShare : 1;
+  launch_kernel("glm53_dsa_attend", share == 1 ? attend_kernel<1> : attend_kernel<kAttShare>,
+                dim3((heads + share - 1) / share, M), dim3(kAttThreads), 0, s, q_abs, c.latent, sel, heads, o_lat, trace);
   launch_kernel(launch_name<WT>("glm53_mla_expand", "glm53_mla_expand_w8"), expand_kernel<WT>,
                 dim3(heads, kMlaHeadDim / 8, tiles), dim3(256), 0, s, o_lat, kv_b, M, heads, out);
 }
