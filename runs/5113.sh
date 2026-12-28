@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
 # est_minutes=3
-# runs/5113.sh BUILD: the DGX Spark advisor's prompt kernels give the bits of the row kernels and of the reference
-# attention, at 16 and 8 bits, and a prompt in pieces of 2,048 tokens has the bits of any other pieces. BUILD is a
-# finished CUDA build of this commit with the glm53 tests; it needs the GPU and about 4 GiB of its memory, no weights.
+# runs/5113.sh BUILD: the DGX Spark advisor's prompt kernels, at 16 and 8 bits. The projections and the attention on the
+# matrix units stay within their error bounds and refuse a wrong row, scale or slice; a token has the same bits in a
+# piece of any size and when it is written; the other kernels give the bits of their references. BUILD is a finished
+# CUDA build of this commit with the glm53 tests; it needs the GPU and about 4 GiB of its memory, no weights.
 set -u
 build=$(cd "${1:-build}" && pwd) || exit 1
 cd "$(dirname "$0")/.." || exit 1
 head=$(git rev-parse HEAD) || exit 1
 result=FAIL
-tests='glm53_(linear|linear_order|linear_wide|linear_launches_blocked|linear_launches_row|dsa|moe|kda|w8|pair_starts)'
+tests='glm53_(linear|linear_matrix|dsa_matrix|linear_order|linear_wide|linear_launches_blocked|linear_launches_row|dsa|moe|kda|w8|pair_starts)'
 names=$(ctest --test-dir "$build" -N -R "^$tests$" | grep -c 'Test *#')
-if [[ $names -ge 10 ]] && ctest --test-dir "$build" --no-tests=error --output-on-failure -R "^$tests$" &&
+if [[ $names -ge 12 ]] && ctest --test-dir "$build" --no-tests=error --output-on-failure -R "^$tests$" &&
     "$build/ragon-pair-tests" together-shared-pieces && "$build/ragon-pair-tests" reuse-chunk; then
     result=PASS
 fi
