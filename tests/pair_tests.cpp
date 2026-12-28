@@ -288,6 +288,7 @@ template struct Reveal<&EventSignal::pending_>;
 template struct Reveal<&Link::event_signal_>;
 template struct Reveal<&StageServer::events_>;
 template struct Reveal<&StageServer::model_mu_>;
+template struct Reveal<&Driver::model_mu_>;
 template struct Reveal<&Link::mu_>;
 template struct Reveal<&Link::events_>;
 template struct Reveal<&Link::pending_deadline_>;
@@ -4317,7 +4318,22 @@ void test_release_log() {
   for (const int stage : {0, 1}) {  // the session whose restore failed is closed too, and its release may fail
     const std::string what = "release log, stage " + std::to_string(stage) + "'s failed restore";
     LogPipe log;
-    ReusePair r(1 << 20, 1 << 20, true, false, to(log));
+    std::function<void()> take_model;
+    std::future<void> probe;
+    ReusePair r(1 << 20, 1 << 20, true, false, [&](std::string_view text) {
+      if (text.starts_with("context reuse: restoring")) {
+        probe = std::async(std::launch::async, take_model);
+        expect(probe.wait_for(Ms(3000)) == std::future_status::ready, what + ": model is free before reporting");
+      }
+      log.say(text);
+    });
+    take_model = [&] {
+      if (stage) {
+        std::lock_guard lock((*r.s1->server).*Private<std::mutex StageServer::*>::get());
+      } else {
+        std::lock_guard lock((*r.pair).*Private<Turns Driver::*>::get());
+      }
+    };
     const auto a = prompt_of(30, 81);
     r.run(a, 0, what + ": the first prompt");
     expect(observed([&] { return !r.s1->model.open_count(); }), what + ": it is closed");
@@ -4326,6 +4342,7 @@ void test_release_log() {
     m.fail_restores = 1;
     r.run(spliced(a, 27, 40, 82), 0, what);
     expect(log.line().rfind("context reuse: restoring 24 positions failed", 0) == 0, what + ": the restore's line");
+    if (probe.valid()) probe.get();
     is(log.line(), line(stage, 2), what);
     r.run(spliced(a, 27, 40, 83), 24, what + ": the next prompt");
     is(log.rest(), "", what + ", the next prompt");
