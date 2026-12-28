@@ -96,6 +96,32 @@ struct Kernels<float> {
   static void project(auto... a) { g::project_f32out(a...); }
 };
 
+// A weight matrix [N][K] on the device in one of its two stored forms, from the same BF16 values.
+template <typename WT>
+struct Stored;
+template <>
+struct Stored<const gpu::bf16*> {
+  static constexpr const char* name = "bf16";
+  gpu::bf16* w;
+  Stored(const std::vector<uint16_t>& h, int, int) : w(on_device(h)) {}
+  const gpu::bf16* view() const { return w; }
+  void free() { need_ok(gpu::device_free(w), "free"); }
+};
+template <>
+struct Stored<g::W8> {
+  static constexpr const char* name = "w8";
+  int8_t* q;
+  float* s;
+  Stored(const std::vector<uint16_t>& h, int N, int K) : q(device<int8_t>(size_t(N) * K)), s(device<float>(N)) {
+    auto* w = on_device(h);
+    g::w8_pack(w, N, K, q, s, nullptr);
+    if (const char* e = sync_error()) throw std::runtime_error(e);
+    need_ok(gpu::device_free(w), "free");
+  }
+  g::W8 view() const { return {q, s}; }
+  void free() { need_ok(gpu::device_free(q), "free"), need_ok(gpu::device_free(s), "free"); }
+};
+
 template <typename Fn>
 bool both_outputs(Fn&& f) {
   const bool bf16 = f.template operator()<gpu::bf16>(), f32 = f.template operator()<float>();
@@ -112,8 +138,11 @@ bool throws_invalid(Fn&& f) {
 
 // Both outputs of one call: the blocked kernel by name, project(), and row by row, against the row kernel
 // by name. M rows of K inputs are exactly the buffers' sizes. Past kMaxCols columns the blocked kernel must refuse.
+template <typename WT>
 bool check_project(int M, int N, int K, std::mt19937& rng) {
-  auto *x = on_device(hard_bf16(M, K, false, rng)), *w = on_device(hard_bf16(N, K, true, rng));
+  auto* x = on_device(hard_bf16(M, K, false, rng));
+  Stored<WT> store(hard_bf16(N, K, true, rng), N, K);
+  const WT w = store.view();
   const bool ok = both_outputs([&]<typename Out>() {
     using F = Kernels<Out>;
     const auto want = output<Out>(M, N, kWantFill, [&](Out* y) { F::row(x, M, w, N, K, y, nullptr); });
@@ -125,17 +154,18 @@ bool check_project(int M, int N, int K, std::mt19937& rng) {
       for (int m = 0; m < M; ++m) F::project(x + size_t(m) * K, 1, w, N, K, y + size_t(m) * N, nullptr);
     });
   });
-  need_ok(gpu::device_free(x), "free"), need_ok(gpu::device_free(w), "free");
-  if (!ok) std::printf("project M %d N %d K %d: FAIL\n", M, N, K);
+  need_ok(gpu::device_free(x), "free"), store.free();
+  if (!ok) std::printf("project %s M %d N %d K %d: FAIL\n", Stored<WT>::name, M, N, K);
   return ok;
 }
 
-bool refuses(int M, int N, int K) {
+template <typename WT>
+bool refuses(int M, int N, int K, const WT& w) {
   gpu::bf16 none{};
   const bool ok = both_outputs([&]<typename Out>() {
     Out y{};
-    return throws_invalid([&] { Kernels<Out>::blocked(&none, M, &none, N, K, &y, nullptr); }) &&
-           throws_invalid([&] { Kernels<Out>::project(&none, M, &none, N, K, &y, nullptr); });
+    return throws_invalid([&] { Kernels<Out>::blocked(&none, M, w, N, K, &y, nullptr); }) &&
+           throws_invalid([&] { Kernels<Out>::project(&none, M, w, N, K, &y, nullptr); });
   });
   if (!ok) std::printf("project M %d N %d K %d: not refused\n", M, N, K);
   return ok;
@@ -145,24 +175,6 @@ bool refuses(int M, int N, int K) {
 constexpr std::pair<int, int> kModelShapes[] = {
     {8192, 4096}, {4096, 8192}, {128, 4096},  {8192, 128},  {64, 4096},   {1536, 4096}, {16384, 1536},
     {512, 4096},  {4096, 1536}, {32, 4096},   {4096, 16384}, {288, 4096}, {4096, 4096}, {4096, 2048}};
-
-// A weight type with a row kernel only, as a stored 8-bit matrix has: project() must hand it to that kernel, found
-// beside the type, at sizes the blocked kernel takes over for BF16.
-namespace row_only {
-struct Weights {};
-int bf16_calls = 0, f32_calls = 0;
-void linear_bf16(const gpu::bf16*, int, const Weights&, int, int, gpu::bf16*, gpu::Stream) { ++bf16_calls; }
-void linear_bf16_f32out(const gpu::bf16*, int, const Weights&, int, int, float*, gpu::Stream) { ++f32_calls; }
-}  // namespace row_only
-
-bool check_row_only_weights() {
-  const gpu::bf16* x = nullptr;
-  g::project(x, 512, row_only::Weights{}, 8192, 4096, static_cast<gpu::bf16*>(nullptr), nullptr);
-  g::project_f32out(x, 512, row_only::Weights{}, 288, 4096, static_cast<float*>(nullptr), nullptr);
-  const bool ok = row_only::bf16_calls == 1 && row_only::f32_calls == 1;
-  std::printf("project with row-kernel weights: %s\n", ok ? "ok" : "FAIL");
-  return ok;
-}
 
 // A device that refuses the read back must fail the comparison, not leave both sides as they were.
 bool check_refused_read() {
@@ -178,30 +190,32 @@ bool check_refused_read() {
   return thrown;
 }
 
-bool check_projections() {
+template <typename WT>
+bool check_projections(const WT& none) {
   std::mt19937 rng(534);
-  bool ok = check_refused_read() & check_row_only_weights();
+  bool ok = check_refused_read();
   int cases = 0;
   // Rows around the cutoff (16), a thread block (32 rows) and a prompt's last chunk (41,236 = 80 x 512 + 276).
   for (int M : {1, 4, 15, 16, 17, 31, 32, 33, 276})
     for (int N : {7, 8, 9})
-      for (int K : {8, 248, 256, 264}) ++cases, ok &= check_project(M, N, K, rng);
-  for (const auto [N, K] : kModelShapes) ++cases, ok &= check_project(16, N, K, rng);
+      for (int K : {8, 248, 256, 264}) ++cases, ok &= check_project<WT>(M, N, K, rng);
+  for (const auto [N, K] : kModelShapes) ++cases, ok &= check_project<WT>(16, N, K, rng);
   for (const auto [N, K] : {std::pair{4096, 8192}, {4096, 16384}, {8192, 128}, {288, 4096}})
-    ++cases, ok &= check_project(33, N, K, rng);
+    ++cases, ok &= check_project<WT>(33, N, K, rng);
   // One past each width limit, and the launch grid's limit, at a row count the blocked kernel takes.
   for (const auto [N, K] : {std::pair{16384, 8}, {16385, 8}, {8, 16384}, {8, 16392}, {524280, 8}, {524281, 8}})
-    ++cases, ok &= check_project(16, N, K, rng);
-  std::printf("project: %d cases %s\n", cases, ok ? "ok" : "FAIL");
+    ++cases, ok &= check_project<WT>(16, N, K, rng);
+  std::printf("project %s: %d cases %s\n", Stored<WT>::name, cases, ok ? "ok" : "FAIL");
   for (const auto& d : {std::array{0, 8, 8}, {8, 0, 8}, {8, 8, 0}, {-8, 8, 8}, {8, 8, 12}, {8, 8, INT_MAX - 7},
                         {INT_MAX, 8, 8}, {8, INT_MAX, 8}})
-    ok &= refuses(d[0], d[1], d[2]);
+    ok &= refuses(d[0], d[1], d[2], none);
   return ok;
 }
 
 // Which kernel a call launches. The two give the same bits, so the run is started with one of them replaced by an
 // empty kernel (RAGON_PROBE_SKIP, core/launch.cuh): the output then keeps its fill exactly when that one was launched.
 // `blocked_skipped` says which one the environment names; both are called by name first to prove it.
+template <typename WT>
 bool check_launches(bool blocked_skipped) {
   struct Call {
     int M, N, K;
@@ -213,7 +227,10 @@ bool check_launches(bool blocked_skipped) {
     for (int M : {1, 4, 15, 16}) calls.push_back({M, N, K, M >= 16});
   std::mt19937 rng(535);
   const auto hx = hard_bf16(1, 512 * 4096, false, rng), hw = hard_bf16(1, size_t(4096) * 16384, true, rng);
-  auto *x = on_device(hx), *w = on_device(hw);
+  auto* x = on_device(hx);
+  // As many rows as the widest call has columns, for the 8-bit form's scales.
+  Stored<WT> store(hw, 524288, 128);
+  const WT w = store.view();
   bool ok = true;
   for (const Call& c : calls) {
     const bool good = both_outputs([&]<typename Out>() {
@@ -230,7 +247,7 @@ bool check_launches(bool blocked_skipped) {
     if (!good) std::printf("launch M %d N %d K %d: not the kernel it should be\n", c.M, c.N, c.K);
     ok &= good;
   }
-  std::printf("launches: %zu calls %s\n", calls.size(), ok ? "ok" : "FAIL");
+  std::printf("launches %s: %zu calls %s\n", Stored<WT>::name, calls.size(), ok ? "ok" : "FAIL");
   return ok;
 }
 
@@ -241,7 +258,8 @@ int main(int argc, char** argv) {
     const std::string kernel = argv[2];
     if (kernel == "blocked" || kernel == "row") {
       try {
-        const bool ok = check_launches(kernel == "blocked");
+        const bool bf16 = check_launches<const gpu::bf16*>(kernel == "blocked");
+        const bool ok = check_launches<g::W8>(kernel == "blocked") && bf16;
         std::printf("%s\n", ok ? "ok" : "FAIL");
         return ok ? 0 : 1;
       } catch (const std::exception& e) { std::printf("%s\nFAIL\n", e.what()); return 1; }
@@ -287,7 +305,9 @@ int main(int argc, char** argv) {
   if (const char* er = sync_error()) { std::printf("CUDA error: %s\nFAIL\n", er); return 1; }
   ok &= check_bf16("embed_streams", u16(st, size_t(M) * 4 * D), need(e, "streams").f32(), 1.0);
   try {
-    ok &= check_projections();
+    static gpu::bf16 none{};
+    ok &= check_projections<const gpu::bf16*>(&none);
+    ok &= check_projections(g::W8{});
   } catch (const std::exception& err) { std::printf("%s\nFAIL\n", err.what()); return 1; }
   std::printf("%s\n", ok ? "ok" : "FAIL");
   return ok ? 0 : 1;

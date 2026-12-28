@@ -37,12 +37,21 @@ float butterfly(const float* lanes) {
   return v[0];
 }
 
-float today(const uint16_t* x, const uint16_t* w, int K) {
+// The two stored forms of a weight matrix [N][K] on the host: BF16 bits, and 8 bits with one F32 scale a row (w8.cuh).
+struct Bytes {
+  const int8_t* q;
+  const float* s;
+};
+float at(const uint16_t* a, int row, int K, int k) { return f32(a[size_t(row) * K + k]); }
+float at(const Bytes& a, int row, int K, int k) { return a.s[row] * static_cast<float>(a.q[size_t(row) * K + k]); }
+
+template <typename W>
+float today(const uint16_t* x, int m, const W& w, int n, int K) {
   float lanes[32];
   for (int l = 0; l < 32; ++l) {
     float a = 0.f;
     for (int k = l * 8; k < K; k += 256)
-      for (int i = 0; i < 8; ++i) a = std::fmaf(f32(x[k + i]), f32(w[k + i]), a);
+      for (int i = 0; i < 8; ++i) a = std::fmaf(at(x, m, K, k + i), at(w, n, K, k + i), a);
     lanes[l] = a;
   }
   return butterfly(lanes);
@@ -54,10 +63,10 @@ std::vector<uint16_t> values(size_t n, std::mt19937& rng) {
   return v;
 }
 
-bool check(int M, int N, int K, std::mt19937& rng) {
-  const auto x = values(size_t(M) * K, rng), w = values(size_t(N) * K, rng);
-  const auto load = [](const uint16_t* p, float* f) {
-    for (int i = 0; i < 8; ++i) f[i] = f32(p[i]);
+template <typename W>
+bool check(const char* form, const uint16_t* x, int M, const W& w, int N, int K) {
+  const auto load = [](const auto& a, int row, int cols, int k, float* f) {
+    for (int i = 0; i < 8; ++i) f[i] = at(a, row, cols, k + i);
   };
   const auto fma = [](float a, float b, float c) { return std::fmaf(a, b, c); };
   std::vector<float> y(size_t(M) * N);
@@ -70,7 +79,7 @@ bool check(int M, int N, int K, std::mt19937& rng) {
         const g::Tile t = g::tile(rb, cb, warp, gr.warps);
         if (t.row0 >= M) continue;
         float acc[32][g::kSums];
-        for (int l = 0; l < 32; ++l) g::lane_sums(x.data(), M, w.data(), N, K, t, l, acc[l], load, fma);
+        for (int l = 0; l < 32; ++l) g::lane_sums(x, M, w, N, K, t, l, acc[l], load, fma);
         for (int i = 0; i < g::kSums; ++i) {
           const int m = t.row0 + i % g::kRows, n = t.col0 + i / g::kRows;
           if (m >= M || n >= N) continue;
@@ -85,11 +94,21 @@ bool check(int M, int N, int K, std::mt19937& rng) {
     for (int n = 0; n < N; ++n) {
       const size_t i = size_t(m) * N + n;
       missed += stored[i] != 1;
-      differ += bits(y[i]) != bits(today(x.data() + size_t(m) * K, w.data() + size_t(n) * K, K));
+      differ += bits(y[i]) != bits(today(x, m, w, n, K));
     }
   ok = ok && !missed && !differ;
-  if (!ok) std::printf("M %d N %d K %d: %zu outputs not stored once, %zu with other bits\n", M, N, K, missed, differ);
+  if (!ok) std::printf("%s M %d N %d K %d: %zu outputs not stored once, %zu with other bits\n", form, M, N, K, missed, differ);
   return ok;
+}
+
+bool check(int M, int N, int K, std::mt19937& rng) {
+  const auto x = values(size_t(M) * K, rng), w = values(size_t(N) * K, rng);
+  std::vector<int8_t> q(size_t(N) * K);
+  for (auto& v : q) v = static_cast<int8_t>(int(rng() % 255) - 127);
+  std::vector<float> s(N);
+  for (auto& v : s) v = std::ldexp(1.f + float(rng() % 8388608) / 8388608.f, int(rng() % 12) - 12);  // 24-bit scales
+  const bool bf16 = check("bf16", x.data(), M, w.data(), N, K);
+  return check("w8", x.data(), M, Bytes{q.data(), s.data()}, N, K) && bf16;
 }
 
 // The launch limit and the calls the stage hands over: decode, draft checks, the head and wider calls stay behind.
