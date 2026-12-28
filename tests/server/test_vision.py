@@ -166,3 +166,20 @@ def test_pictures_that_cannot_fit_are_refused_from_their_headers(vision):
     status, out = vision.request("/v1/responses", {"input": [
         {"type": "message", "role": "user", "content": [{"type": "input_image", "image_url": url}] * 64}]})
     assert status >= 400 and out["error"]["code"] == "context_length_exceeded", out
+
+
+@pytest.mark.parametrize("count,omitted", [(64, 0), (65, 16), (200, 144)])
+def test_long_screenshot_history(vision, count, omitted):
+    parts = [{"type": "image_url", "image_url": {"url": RED}} for _ in range(count)]
+    status, out = chat(vision, parts, max_tokens=1)
+    assert status == 200, out
+    notice = f"Omitted {omitted} older images from this request."
+    assert out.get("warning") == (notice if omitted else None)
+    if count == 200:
+        body = {"input": [{"role": "user", "content": [{"type": "input_image", "image_url": RED}] * count},
+                          {"role": "user", "content": "Summarize the conversation."}],
+                "client_metadata": {"request_kind": "compaction"}, "reasoning": {"effort": "none"},
+                "max_output_tokens": 1, "stream": True}
+        status, events = vision.stream("/v1/responses", body)
+        assert status == 200 and events[-1]["event"] == "response.completed", events[-1:]
+        assert any(e["event"] == "response.output_text.delta" and e["data"]["delta"] == notice for e in events)

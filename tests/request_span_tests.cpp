@@ -26,6 +26,7 @@
 #include <mutex>
 #include <new>
 #include <set>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -419,8 +420,9 @@ using proxygen::ResponseBuilder;
 // its page pool full for every job it is given, and says so from another thread as the engine's does.
 class ResponsesRoute {
  public:
-  ResponsesRoute(std::shared_ptr<Exchange> ex, const std::string& body, std::string finish = "")
+  ResponsesRoute(std::shared_ptr<Exchange> ex, const std::string& body, std::string finish = "", bool vision = false)
       : scheduler_{std::move(finish)}, ex_(std::move(ex)), downstream_(ex_->downstream) {
+    ctx_.vision = vision;
     body_.append(folly::IOBuf::copyBuffer(body));
   }
 #include "generate_responses.hpp"
@@ -445,6 +447,12 @@ class ResponsesRoute {
         job.sink.text("<tool_call><function=write><parameter=text>quotes </tool_call> and </function></tool_call> here");
         if (finish == "stop") job.sink.text("</parameter></function></tool_call>");
         job.sink.done(finish == "unfinished" ? "stop" : finish, 2, 8, 0, 0, "");
+        return;
+      }
+      if (!job.req.image_urls.empty()) {
+        // Return what arrived at the scheduler, so the HTTP test can inspect the prompt without a model.
+        job.sink.text(json{{"prompt", job.req.prompt_text}, {"urls", job.req.image_urls}}.dump());
+        job.sink.done("stop", 2, 1, 0, 0, "");
         return;
       }
       std::thread([sink = std::move(job.sink)] { sink.error("the pool is full", "kv_pool_exhausted"); }).detach();
@@ -549,6 +557,7 @@ int test_responses_finish(const std::string& finish) {
 // What the handlers of one server are given.
 struct Setup {
   SpanRecords spans;
+  bool vision = false;
   bool no_memory = false;  // every allocation of the span's code fails
   std::atomic<int> open{0};  // handlers that wait for their response to end
 };
@@ -585,7 +594,7 @@ class Fake : public proxygen::RequestHandler {
       return;
     }
     if (path_ == "/v1/responses") {  // admitted, then the page pool is full
-      ragon::serve::ResponsesRoute(ex_, body_).generate_responses();
+      ragon::serve::ResponsesRoute(ex_, body_, "", setup_.vision).generate_responses();
       return;
     }
     ResponseBuilder(downstream_).status(200, "OK").send();
@@ -874,6 +883,61 @@ void test_stop_waits_for_handlers(const std::string& path) {
   check(outcomes == std::multiset<std::string>{"cancelled", "ok"}, "both records arrive: " + json(outcomes).dump());
 }
 
+// Replay a growing history over HTTP. The scheduler reports the prompt it actually received.
+void test_picture_history() {
+  Setup setup;
+  setup.vision = true;
+  FakeServer server(setup);
+  for (const auto [count, omitted] : {std::pair{64, 0}, {65, 16}, {66, 16}, {80, 16}, {81, 32}, {200, 144}}) {
+    json input = json::array({{{"role", "user"}, {"content", "Inspect the screenshots."}}});
+    std::vector<std::string> kept;
+    std::string expected_parts;
+    for (int i = 0; i < count; ++i) {
+      const std::string url = "picture-" + std::to_string(i), label = "frame " + std::to_string(i) + ": ";
+      json parts = json::array({{{"type", "input_text"}, {"text", label}}, {{"type", "input_image"}, {"image_url", url}}});
+      input.push_back({{"type", "function_call_output"}, {"call_id", "view"}, {"output", parts}});
+      expected_parts += label;
+      if (i < omitted) expected_parts += "[older image omitted]";
+      else {
+        expected_parts += "<|vision_start|><|image_pad|><|vision_end|>";
+        kept.push_back(url);
+      }
+      expected_parts += '\n';
+    }
+    const bool compact = count == 200;
+    input.push_back({{"role", "user"}, {"content", compact ? "Summarize the conversation." : "Continue."}});
+    json body = {{"input", input}, {"reasoning", {{"effort", "none"}}},
+                 {"client_metadata", {{"request_kind", compact ? "compaction" : "turn"}}}};
+    const std::string raw = ask(server.port(), "/v1/responses", body.dump());
+    const auto split = raw.find("\r\n\r\n");
+    const auto out = split == raw.npos ? json() : json::parse(raw.substr(split + 4), nullptr, false);
+    bool ok = raw.starts_with("HTTP/1.1 200 ") && out.contains("output") && !out["output"].empty();
+    if (ok) {
+      const auto& items = out["output"];
+      const auto state = json::parse(items.back().at("content").at(0).at("text").get<std::string>(), nullptr, false);
+      ok = state.contains("urls") && state["urls"] == kept && items.size() == (omitted ? 2 : 1);
+      const std::string prompt = state.value("prompt", "");
+      std::istringstream lines(expected_parts);
+      size_t pos = 0;
+      for (std::string part; std::getline(lines, part);) {
+        const size_t found = prompt.find(part, pos);
+        if (found == prompt.npos) { ok = false; break; }
+        pos = found + part.size();
+      }
+      if (omitted) ok = ok && items.front().value("phase", "") == "commentary" &&
+          items.front()["content"][0]["text"] == "Omitted " + std::to_string(omitted) + " older images from this request.";
+    }
+    check(ok, std::to_string(count) + " pictures: ordered images, history text and visible notice");
+    if (compact) {
+      body["stream"] = true;
+      const std::string stream = ask(server.port(), "/v1/responses", body.dump());
+      check(stream.find("event: response.completed") != stream.npos &&
+                stream.find("Omitted 144 older images from this request.") != stream.npos,
+            "streamed compaction completes with its image notice");
+    }
+  }
+}
+
 // An error after the request went to the scheduler, on the Responses route.
 void test_responses_error(const std::string& path) {
   Writer writer(path);
@@ -1086,6 +1150,10 @@ int main(int argc, char** argv) {
   if (std::string_view(argv[1]) == "length" || std::string_view(argv[1]) == "stop" ||
       std::string_view(argv[1]) == "unfinished")
     return test_responses_finish(argv[1]);
+  if (std::string(argv[1]) == "--picture-history") {
+    test_picture_history();
+    return failures ? 1 : 0;
+  }
 #endif
   std::ifstream in(argv[1]);
   const json vectors = json::parse(in);
@@ -1107,6 +1175,7 @@ int main(int argc, char** argv) {
   test_answers_without_memory();
   test_off_takes_no_lock();
   test_responses_error(path);
+  test_picture_history();
   test_stop(path);
   test_stop_waits_for_handlers(path);
   test_sender(path);
