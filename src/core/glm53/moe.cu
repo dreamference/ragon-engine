@@ -17,7 +17,9 @@ namespace {
 
 constexpr int kBlock = 1152;    // one (16-row tile, 128-value chunk) block of the store
 constexpr int kTileWarps = 4;   // warps per thread block in the expert GEMMs, one 16-row tile each
-constexpr int kGroups = 4;      // token groups of 8 a warp keeps in registers (32 rows per pass over K)
+// Token groups of 8 a warp keeps in registers through one pass over K. A pass reads the weights again, and a piece of
+// 2,048 tokens gives an expert 57 rows on average: with 4 groups most experts were read from memory twice.
+constexpr int kGateUpGroups = 6, kDownGroups = 8;
 constexpr unsigned kAll = 0xffffffffu;
 
 __device__ __forceinline__ float bf16r(float x) { return __bfloat162float(__float2bfloat16(x)); }
@@ -227,20 +229,20 @@ struct GemmArgs {
   gpu::bf16* y;         // down out
 };
 
-// One warp: a 16-row tile of one expert's projection(s) over K, for its rows 32 at a time. For each 128-value chunk
+// One warp: a 16-row tile of one expert's projection(s) over K, for its rows 8 G at a time. For each 128-value chunk
 // the warp loads the tile's block (one 16-byte piece per lane per step) and, per group of 8 rows, each lane its
 // row's 8 bytes of values and 2 x 4 scales, then two m16n8k64 MMAs per projection.
-template <int P>
+template <int P, int G>
 struct Acc {
-  float c[kGroups][P][4];
+  float c[G][P][4];
 };
 
-template <int P>
-__device__ __forceinline__ void tile_gemm(const uint8_t* const (&wt)[P], int chunks, const uint8_t* const (&xr)[kGroups],
-                                          const uint8_t* const (&sr)[kGroups], int ng, Acc<P>& acc, int lane) {
+template <int P, int G>
+__device__ __forceinline__ void tile_gemm(const uint8_t* const (&wt)[P], int chunks, const uint8_t* const (&xr)[G],
+                                          const uint8_t* const (&sr)[G], int ng, Acc<P, G>& acc, int lane) {
   const int sidx = ((lane >> 2) * 2 + (lane & 1)) * 4;
 #pragma unroll
-  for (int j = 0; j < kGroups; ++j)
+  for (int j = 0; j < G; ++j)
 #pragma unroll
     for (int q = 0; q < P; ++q)
 #pragma unroll
@@ -258,7 +260,7 @@ __device__ __forceinline__ void tile_gemm(const uint8_t* const (&wt)[P], int chu
       sa[q][1] = __ldg(reinterpret_cast<const uint32_t*>(b + 1088 + sidx));
     }
 #pragma unroll
-    for (int j = 0; j < kGroups; ++j) {
+    for (int j = 0; j < G; ++j) {
       if (j >= ng) break;
       uint32_t bv[4] = {0u, 0u, 0u, 0u};
       uint2 bs = make_uint2(0u, 0u);
@@ -296,21 +298,21 @@ __global__ void __launch_bounds__(kTileWarps * 32) gate_up_kernel(GemmArgs p) {
   const uint8_t* gw = p.blocks[e] + static_cast<size_t>(tile) * chunks * kBlock;
   const uint8_t* const wt[2] = {gw, gw + proj};
   const float ag = p.a13 * p.scale2[3 * e], au = p.a13 * p.scale2[3 * e + 1], gs2 = 1.f / p.a2;
-  for (int pb = beg; pb < end; pb += 8 * kGroups) {
-    const int ng = (std::min(8 * kGroups, end - pb) + 7) / 8;
-    const uint8_t* xr[kGroups];
-    const uint8_t* sr[kGroups];
+  for (int pb = beg; pb < end; pb += 8 * kGateUpGroups) {
+    const int ng = (std::min(8 * kGateUpGroups, end - pb) + 7) / 8;
+    const uint8_t* xr[kGateUpGroups];
+    const uint8_t* sr[kGateUpGroups];
 #pragma unroll
-    for (int j = 0; j < kGroups; ++j) {
+    for (int j = 0; j < kGateUpGroups; ++j) {
       const int i = pb + 8 * j + g;
       const size_t tok = i < end ? static_cast<size_t>(rows[i] / p.topk) : 0;
       xr[j] = i < end ? p.xq + tok * (kMoeHidden / 2) + 4 * t : nullptr;
       sr[j] = i < end ? p.xs + tok * (kMoeHidden / 16) : nullptr;
     }
-    Acc<2> acc;
-    tile_gemm<2>(wt, chunks, xr, sr, ng, acc, lane);
+    Acc<2, kGateUpGroups> acc;
+    tile_gemm<2, kGateUpGroups>(wt, chunks, xr, sr, ng, acc, lane);
 #pragma unroll
-    for (int j = 0; j < kGroups; ++j) {
+    for (int j = 0; j < kGateUpGroups; ++j) {
       if (j >= ng) break;
 #pragma unroll
       for (int ci = 0; ci < 2; ++ci) {  // MMA columns 2t + ci: rows g (c[ci]) and g + 8 (c[2 + ci])
@@ -353,21 +355,21 @@ __global__ void __launch_bounds__(kTileWarps * 32) down_kernel(GemmArgs p) {
   const size_t proj = static_cast<size_t>(p.width / 16) * (kMoeHidden / 128) * kBlock;
   const uint8_t* const wt[1] = {p.blocks[e] + 2 * proj + static_cast<size_t>(tile) * chunks * kBlock};
   const float ad = p.a2 * p.scale2[3 * e + 2];
-  for (int pb = beg; pb < end; pb += 8 * kGroups) {
-    const int ng = (std::min(8 * kGroups, end - pb) + 7) / 8;
-    const uint8_t* xr[kGroups];
-    const uint8_t* sr[kGroups];
+  for (int pb = beg; pb < end; pb += 8 * kDownGroups) {
+    const int ng = (std::min(8 * kDownGroups, end - pb) + 7) / 8;
+    const uint8_t* xr[kDownGroups];
+    const uint8_t* sr[kDownGroups];
 #pragma unroll
-    for (int j = 0; j < kGroups; ++j) {
+    for (int j = 0; j < kDownGroups; ++j) {
       const int i = pb + 8 * j + g;
       const size_t pr = i < end ? static_cast<size_t>(rows[i]) : 0;
       xr[j] = i < end ? p.q2 + pr * (p.width / 2) + 4 * t : nullptr;
       sr[j] = i < end ? p.sf2 + pr * (p.width / 16) : nullptr;
     }
-    Acc<1> acc;
-    tile_gemm<1>(wt, chunks, xr, sr, ng, acc, lane);
+    Acc<1, kDownGroups> acc;
+    tile_gemm<1, kDownGroups>(wt, chunks, xr, sr, ng, acc, lane);
 #pragma unroll
-    for (int j = 0; j < kGroups; ++j) {
+    for (int j = 0; j < kDownGroups; ++j) {
       if (j >= ng) break;
 #pragma unroll
       for (int ci = 0; ci < 2; ++ci) {
