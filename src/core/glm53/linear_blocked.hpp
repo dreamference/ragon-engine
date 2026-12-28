@@ -1,4 +1,4 @@
-// The blocked BF16 projection for wide calls (a prompt chunk): which rows and columns a warp takes, and one lane's
+// The blocked projection for wide calls (a prompt chunk): which rows and columns a warp takes, and one lane's
 // sums. Plain C++ on the host and device code under nvcc, so bench/glm53_linear/order_test.cpp runs the lines the
 // kernel runs.
 //
@@ -69,10 +69,11 @@ GLM53_BLOCKED_HD Tile tile(int row_block, int col_block, int warp, int warps) {
 
 // acc[c * kRows + r] = lane `lane`'s sum for row row0 + r and column col0 + c. A row past M or a column past N
 // repeats the last one, so the loops keep fixed bounds; the caller does not store those sums.
-// load(p, f): the 8 BF16 values at p as F32. fma(a, b, c): a * b + c, rounded once.
-template <typename Load, typename Fma>
-GLM53_BLOCKED_HD void lane_sums(const uint16_t* x, int M, const uint16_t* w, int N, int K, Tile t, int lane, float* acc,
-                             Load load, Fma fma) {
+// load(a, row, K, k, f): the values [row][k .. k + 7] of a matrix of K columns as F32, for the inputs and for the
+// weights in the form they are stored in. fma(a, b, c): a * b + c, rounded once.
+template <typename X, typename W, typename Load, typename Fma>
+GLM53_BLOCKED_HD void lane_sums(const X& x, int M, const W& w, int N, int K, Tile t, int lane, float* acc, Load load,
+                                Fma fma) {
   GLM53_BLOCKED_UNROLL
   for (int i = 0; i < kSums; ++i) acc[i] = 0.f;
   for (int k = lane * kSlice; k < K; k += kStride) {
@@ -80,13 +81,13 @@ GLM53_BLOCKED_HD void lane_sums(const uint16_t* x, int M, const uint16_t* w, int
     GLM53_BLOCKED_UNROLL
     for (int r = 0; r < kRows; ++r) {
       const int m = t.row0 + r < M ? t.row0 + r : M - 1;
-      load(x + static_cast<int64_t>(m) * K + k, xf[r]);
+      load(x, m, K, k, xf[r]);
     }
     GLM53_BLOCKED_UNROLL
     for (int c = 0; c < kCols; ++c) {
       const int n = t.col0 + c < N ? t.col0 + c : N - 1;
       float wf[kSlice];
-      load(w + static_cast<int64_t>(n) * K + k, wf);
+      load(w, n, K, k, wf);
       GLM53_BLOCKED_UNROLL
       for (int r = 0; r < kRows; ++r) {
         float a = acc[c * kRows + r];

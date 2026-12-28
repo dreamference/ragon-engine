@@ -1,4 +1,4 @@
-// The blocked BF16 projection's kernel (linear_blocked.hpp has the rule) and the choice between the two kernels.
+// The blocked projection's kernel (linear_blocked.hpp has the rule) and the choice between the two kernels.
 // Compiled with -fmad=false like linear.cu: the bits depend on it.
 #include "core/glm53/linear_blocked.cuh"
 
@@ -16,15 +16,9 @@ namespace blocked {
 namespace {
 
 struct Load8 {
-  __device__ __forceinline__ void operator()(const uint16_t* p, float* f) const {
-    const uint4 u = *reinterpret_cast<const uint4*>(p);
-    const gpu::bf16x2* h = reinterpret_cast<const gpu::bf16x2*>(&u);
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      const float2 v = __bfloat1622float2(h[i]);
-      f[2 * i] = v.x;
-      f[2 * i + 1] = v.y;
-    }
+  template <typename WT>
+  __device__ __forceinline__ void operator()(const WT& a, int row, int K, int k, float* f) const {
+    w_load8(a, row, K, k, f);
   }
 };
 
@@ -36,10 +30,9 @@ __device__ __forceinline__ void put(float* p, float v) { *p = v; }
 __device__ __forceinline__ void put(gpu::bf16* p, float v) { *p = __float2bfloat16(v); }
 
 // Grid x = row blocks, y = column blocks: neighbours in x read the same weights.
-template <typename OutT>
+template <typename OutT, typename WT>
 __global__ void __launch_bounds__(kMaxWarps * kLanes)
-    blocked_kernel(const uint16_t* __restrict__ x, int M, const uint16_t* __restrict__ w, int N, int K,
-                OutT* __restrict__ y) {
+    blocked_kernel(const gpu::bf16* __restrict__ x, int M, const WT w, int N, int K, OutT* __restrict__ y) {
   pdl_begin();
   const int lane = threadIdx.x & (kLanes - 1);
   const Tile t = tile(blockIdx.x, blockIdx.y, threadIdx.x / kLanes, blockDim.x / kLanes);
@@ -56,13 +49,13 @@ __global__ void __launch_bounds__(kMaxWarps * kLanes)
   }
 }
 
-template <typename OutT>
-void run(const char* what, const gpu::bf16* x, int M, const gpu::bf16* w, int N, int K, OutT* y, gpu::Stream s) {
+template <typename OutT, typename WT>
+void run(const char* what, const gpu::bf16* x, int M, const WT& w, int N, int K, OutT* y, gpu::Stream s) {
   if (!valid(M, N, K) || N > kMaxCols)
     throw std::invalid_argument("glm53 blocked projection: M, N > 0, K % 8 == 0 and at most 524,280 columns");
   const Grid g = grid(M, N);
-  launch_kernel(what, blocked_kernel<OutT>, dim3(g.row_blocks, g.col_blocks), dim3(g.warps * kLanes), 0, s,
-                         reinterpret_cast<const uint16_t*>(x), M, reinterpret_cast<const uint16_t*>(w), N, K, y);
+  launch_kernel(what, blocked_kernel<OutT, WT>, dim3(g.row_blocks, g.col_blocks), dim3(g.warps * kLanes), 0, s, x, M, w,
+                N, K, y);
 }
 
 }  // namespace
@@ -73,6 +66,14 @@ void linear_bf16(const gpu::bf16* x, int M, const gpu::bf16* w, int N, int K, gp
 
 void linear_bf16_f32out(const gpu::bf16* x, int M, const gpu::bf16* w, int N, int K, float* y, gpu::Stream s) {
   run("glm53_blocked_f32", x, M, w, N, K, y, s);
+}
+
+void linear_bf16(const gpu::bf16* x, int M, const W8& w, int N, int K, gpu::bf16* y, gpu::Stream s) {
+  run("glm53_blocked_w8", x, M, w, N, K, y, s);
+}
+
+void linear_bf16_f32out(const gpu::bf16* x, int M, const W8& w, int N, int K, float* y, gpu::Stream s) {
+  run("glm53_blocked_w8_f32", x, M, w, N, K, y, s);
 }
 
 bool chosen(int M, int N, int K) {

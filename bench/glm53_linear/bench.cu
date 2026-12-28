@@ -1,8 +1,9 @@
-// The blocked BF16 projection (core/glm53/linear_blocked.hpp) against the row kernel: one GB10, random weights, no
+// The blocked projection (core/glm53/linear_blocked.hpp) against the row kernel: one GB10, random weights, no
 // model. Every shape a prompt chunk projects, the row kernel, "today" (core/glm53/linear.cu), against the blocked one.
 //
-//   glm53-linear-bench --check          bits only: BF16 and F32 outputs equal at rows around every block edge
-//   glm53-linear-bench [--reps N] [--trace-ms chunk0 linear0 chunk1 linear1]
+//   glm53-linear-bench --check          bits only: BF16 and F32 outputs equal at rows around every block edge, with
+//                                       the weights as BF16 and at 8 bits (core/glm53/w8.cuh)
+//   glm53-linear-bench [--w8] [--reps N] [--trace-ms chunk0 linear0 chunk1 linear1]      --w8: times with 8 bits
 // Supply both stages of the same baseline 512-row chunk. Stop below half linear time on a slowest stage or below
 // 1.5x on any 4096-input shape or either attention output projection. All must reach 3x to qualify for model tests
 // with a passing trace. Missing trace or intermediate gain needs a decision. Standalone estimates are diagnostic.
@@ -84,8 +85,32 @@ gpu::bf16* random_bf16(size_t n, unsigned seed) {
   return d;
 }
 
-template <typename Out, typename Old, typename New>
-bool same_bits(const gpu::bf16* x, int M, const gpu::bf16* w, int N, int K, Old old_kernel, New new_kernel) {
+// Random weights [N][K] on the device in the form a kernel reads; `free` gives the memory back.
+template <typename WT>
+struct Weights;
+template <>
+struct Weights<const gpu::bf16*> {
+  gpu::bf16* w;
+  Weights(int N, int K, unsigned seed) : w(random_bf16(size_t(N) * K, seed)) {}
+  const gpu::bf16* view() const { return w; }
+  void free() { checked(gpu::device_free(w), "free"); }
+};
+template <>
+struct Weights<today::W8> {
+  int8_t* q;
+  float* s;
+  Weights(int N, int K, unsigned seed) : q(alloc<int8_t>(size_t(N) * K)), s(alloc<float>(N)) {
+    gpu::bf16* w = random_bf16(size_t(N) * K, seed);
+    today::w8_pack(w, N, K, q, s, nullptr);
+    finish_launches();
+    checked(gpu::device_free(w), "free");
+  }
+  today::W8 view() const { return {q, s}; }
+  void free() { checked(gpu::device_free(q), "free"), checked(gpu::device_free(s), "free"); }
+};
+
+template <typename Out, typename WT, typename Old, typename New>
+bool same_bits(const gpu::bf16* x, int M, const WT& w, int N, int K, Old old_kernel, New new_kernel) {
   const size_t n = size_t(M) * N;
   Out *a = alloc<Out>(n), *b = alloc<Out>(n);
   // Different fills, so an output neither kernel stores differs.
@@ -102,7 +127,8 @@ bool same_bits(const gpu::bf16* x, int M, const gpu::bf16* w, int N, int K, Old 
   return ha == hb;
 }
 
-bool check(const gpu::bf16* x, int M, const gpu::bf16* w, int N, int K) {
+template <typename WT>
+bool check(const gpu::bf16* x, int M, const WT& w, int N, int K) {
   // Called through lambdas: the row kernel has an overload per weight type, and a bare name would not say which.
   const bool ok = same_bits<gpu::bf16>(x, M, w, N, K, [](auto... a) { today::linear_bf16(a...); },
                                        [](auto... a) { wide::linear_bf16(a...); }) &&
@@ -151,21 +177,29 @@ std::pair<Times, Times> ms(int reps, Old&& old_call, New&& new_call) {
   return {times(a), times(b)};
 }
 
-int run_check() {
+template <typename WT>
+bool check_all(const char* form) {
   bool ok = true;
   int cases = 0;
   for (int K : {8, 128, 264, 1536, 4096}) {
     const int max_m = 200, max_n = 77;
-    gpu::bf16 *x = random_bf16(size_t(max_m) * K, 1 + K), *w = random_bf16(size_t(max_n) * K, 2 + K);
+    gpu::bf16* x = random_bf16(size_t(max_m) * K, 1 + K);
+    Weights<WT> w(max_n, K, 2 + K);
     for (int M : {1, 4, 5, 8, 9, 63, 64, 65, 200})
       for (int N : {1, 8, 13, 77}) {
         ++cases;
-        ok &= check(x, M, w, N, K);
+        ok &= check(x, M, w.view(), N, K);
       }
     checked(gpu::device_free(x), "free");
-    checked(gpu::device_free(w), "free");
+    w.free();
   }
-  std::printf("%d cases\n%s\n", cases, ok ? "ok" : "FAIL");
+  std::printf("%s: %d cases\n", form, cases);
+  return ok;
+}
+
+int run_check() {
+  const bool bf16 = check_all<const gpu::bf16*>("bf16"), ok = check_all<today::W8>("w8") && bf16;
+  std::printf("%s\n", ok ? "ok" : "FAIL");
   return ok ? 0 : 1;
 }
 
@@ -197,15 +231,18 @@ constexpr Verdict verdict(double worst, const std::optional<PairTrace>& trace) {
   return {0, "bench and trace thresholds met: proceed to design review and model tests"};
 }
 
+template <typename WT>
 int run_bench(int reps, const std::optional<PairTrace>& trace) {
   double worst = 1e30, sum_old[2] = {}, sum_new[2] = {};
   std::printf("%d rows, median of %d\n%-16s %6s %6s %9s %8s %8s %9s %8s %8s %7s\n", kChunk, reps, "shape", "N", "K",
               "today ms", "low", "high", "blocked", "low", "high", "times");
   for (const Shape& s : kShapes) {
-    gpu::bf16 *x = random_bf16(size_t(kChunk) * s.K, 11), *w = random_bf16(size_t(s.N) * s.K, 12);
+    gpu::bf16* x = random_bf16(size_t(kChunk) * s.K, 11);
+    Weights<WT> store(s.N, s.K, 12);
+    const WT w = store.view();
     if (!check(x, kChunk, w, s.N, s.K)) {
       checked(gpu::device_free(x), "free");
-      checked(gpu::device_free(w), "free");
+      store.free();
       return 1;
     }
     float* y = alloc<float>(size_t(kChunk) * s.N);
@@ -224,7 +261,7 @@ int run_bench(int reps, const std::optional<PairTrace>& trace) {
     sum_old[0] += s.box0 * a.median, sum_old[1] += s.box1 * a.median;
     sum_new[0] += s.box0 * b.median, sum_new[1] += s.box1 * b.median;
     checked(gpu::device_free(x), "free");
-    checked(gpu::device_free(w), "free");
+    store.free();
     checked(gpu::device_free(y), "free");
   }
   // From how many rows the blocked kernel wins, on the four widest shapes: the reason for kMinRows
@@ -233,7 +270,9 @@ int run_bench(int reps, const std::optional<PairTrace>& trace) {
   const std::pair<int, int> widths[] = {{8192, 4096}, {4096, 4096}, {4096, 8192}, {4096, 16384}};
   for (const auto& [N, K] : widths) std::printf("   %14d x %5d", N, K);
   std::printf("\n");
-  gpu::bf16 *x = random_bf16(size_t(kChunk) * 16384, 21), *w = random_bf16(size_t(4096) * 16384, 22);
+  gpu::bf16* x = random_bf16(size_t(kChunk) * 16384, 21);
+  Weights<WT> store(16384, 4096, 22);  // the values and the scales of every N x K below
+  const WT w = store.view();
   auto* y = alloc<gpu::bf16>(size_t(kChunk) * 8192);
   for (int M : {1, 4, 5, 7, 8, 9, 12, 16, 24, 31, 32, 33, 48, 64, 128, 256, 512}) {
     std::printf("%6d", M);
@@ -252,7 +291,7 @@ int run_bench(int reps, const std::optional<PairTrace>& trace) {
     std::printf("%-16s %6d %6d %7.3f %7.3f %5.2fx\n", s.name, s.N, s.K, a.median, b.median, a.median / b.median);
   }
   checked(gpu::device_free(x), "free");
-  checked(gpu::device_free(w), "free");
+  store.free();
   checked(gpu::device_free(y), "free");
   for (int box : {0, 1}) {
     std::printf("stage %d standalone call-count estimate: today %.0f ms, blocked %.0f ms\n",
@@ -280,6 +319,8 @@ bool number(const char* arg, T& value) {
 int main(int argc, char** argv) {
   if (argc == 2 && !std::strcmp(argv[1], "--check")) return run_check();
   int reps = 7, i = 1;
+  const bool w8 = i < argc && !std::strcmp(argv[i], "--w8");
+  i += w8;
   if (i + 1 < argc && !std::strcmp(argv[i], "--reps")) {
     if (!number(argv[i + 1], reps) || reps < 1) reps = 0;
     i += 2;
@@ -297,8 +338,8 @@ int main(int argc, char** argv) {
     }
   }
   if (i != argc || reps < 1) {
-    std::fprintf(stderr, "usage: %s --check | [--reps N] [--trace-ms chunk0 linear0 chunk1 linear1]\n", argv[0]);
+    std::fprintf(stderr, "usage: %s --check | [--w8] [--reps N] [--trace-ms chunk0 linear0 chunk1 linear1]\n", argv[0]);
     return 2;
   }
-  return run_bench(reps, trace);
+  return w8 ? run_bench<today::W8>(reps, trace) : run_bench<const gpu::bf16*>(reps, trace);
 }

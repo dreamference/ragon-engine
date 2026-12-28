@@ -10,14 +10,6 @@ struct FixtureClock {
 };
 }  // namespace
 
-// A second weight type with row kernels of the same names, as a stored 8-bit matrix has: the bench must still compile.
-#include "core/glm53/linear.cuh"
-namespace ragon::kernels::glm53 {
-struct OtherWeights {};
-void linear_bf16(const gpu::bf16*, int, const OtherWeights&, int, int, gpu::bf16*, gpu::Stream);
-void linear_bf16_f32out(const gpu::bf16*, int, const OtherWeights&, int, int, float*, gpu::Stream);
-}  // namespace ragon::kernels::glm53
-
 #define GLM53_BENCH_CLOCK FixtureClock
 #include "bench.cu"
 
@@ -30,6 +22,13 @@ void linear_bf16_f32out(const gpu::bf16*, int m, const gpu::bf16*, int n, int, f
   FixtureClock::time += std::chrono::milliseconds(3);
   std::fill_n(y, size_t(m) * n, 0.0f);
 }
+void linear_bf16(const gpu::bf16* x, int m, const W8&, int n, int k, gpu::bf16* y, gpu::Stream s) {
+  linear_bf16(x, m, x, n, k, y, s);
+}
+void linear_bf16_f32out(const gpu::bf16* x, int m, const W8&, int n, int k, float* y, gpu::Stream s) {
+  linear_bf16_f32out(x, m, x, n, k, y, s);
+}
+void w8_pack(const gpu::bf16*, int64_t, int64_t, int8_t*, float*, gpu::Stream) {}
 }  // namespace ragon::kernels::glm53
 
 namespace ragon::kernels::glm53::blocked {
@@ -44,6 +43,12 @@ void linear_bf16(const gpu::bf16*, int m, const gpu::bf16*, int n, int k, gpu::b
 void linear_bf16_f32out(const gpu::bf16*, int m, const gpu::bf16*, int n, int k, float* y, gpu::Stream) {
   advance_clock(n, k);
   std::fill_n(y, size_t(m) * n, gpu::fault("f32 mismatch") ? 1.0f : 0.0f);
+}
+void linear_bf16(const gpu::bf16* x, int m, const W8&, int n, int k, gpu::bf16* y, gpu::Stream s) {
+  linear_bf16(x, m, x, n, k, y, s);
+}
+void linear_bf16_f32out(const gpu::bf16* x, int m, const W8&, int n, int k, float* y, gpu::Stream s) {
+  linear_bf16_f32out(x, m, x, n, k, y, s);
 }
 }  // namespace ragon::kernels::glm53::blocked
 
