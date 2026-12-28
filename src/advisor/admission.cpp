@@ -512,9 +512,9 @@ RowsVerdict admit_rows(const Header& h, const std::vector<uint8_t>& p, const Ses
       return no(Code::kProtocol, "rows [%llu, +%u)%s: the prompt ends at %llu, and FINAL with it", ull(h.step), h.rows,
                 v.final ? " FINAL" : "", ull(s.prompt));
     }
-    // A chunk above max_rows is off the grid by its size alone: pass 3 names that.
-    if (s.grid && (h.step % lim.max_rows != 0 || (h.rows < lim.max_rows && h.rows != left))) {
-      return no(Code::kProtocol, "rows [%llu, +%u) off this stage's chunk grid of %u: reuse needs one chunk on both stages",
+    // A chunk above max_rows crosses a line by its size alone: pass 3 names that.
+    if (s.grid && h.rows <= lim.max_rows && h.step % lim.max_rows + h.rows > lim.max_rows) {
+      return no(Code::kProtocol, "rows [%llu, +%u) cross a line of this stage's chunk grid of %u, where reuse stores its points",
                 ull(h.step), h.rows, lim.max_rows);
     }
   }

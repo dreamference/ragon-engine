@@ -366,8 +366,9 @@ out only after all of it, the device's error check included. Stage 1 stores a po
 prompt up to it: a conversation without drafts resumes from the points a drafting stage 1 holds but stores none there, so
 the first conversation with drafts after it reads the prompt from its last drafted point, or from 0. Out of memory while
 storing ends that answer with `oom` and empties that box's store.
-A reused prompt's chunks must start on stage 1's chunk grid and be full, but for the
-one that ends the prompt, and none runs past `prompt_tokens` (`ERROR` protocol otherwise): a stored point is only right for runs of its chunk history.
+None of a reused prompt's chunks crosses a multiple of stage 1's chunk or runs past `prompt_tokens` (`ERROR` protocol
+otherwise), so every point is the end of a chunk. A chunk may be shorter: the state after a prefix does not depend on the
+chunks it was read in.
 The manifest names reuse and the chunk (`reuse 8192 chunk 2048`), so stages that differ in either do not pair.
 
 ## 8. The direct cable of two DGX Sparks (`src/link/cable.hpp`)

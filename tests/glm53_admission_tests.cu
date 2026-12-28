@@ -428,35 +428,35 @@ void starts(const std::string& config_dir) {
     size_t plan;
     bool split = false;  // one conversation on every box
     int conversations = 1;
-  } rows[] = {{"box 0, bf16, no drafts", 0, kBf16, 65536, 0, 0, 104025, 98340237516},
-              {"box 0, bf16, drafts", 0, kBf16, 65536, 3, 0, 104259, 98585047356},
-              {"box 0, bf16, drafts and a store", 0, kBf16, 65536, 3, 1040, 105309, 99686215996},
-              {"box 1, bf16, no drafts", 1, kBf16, 65536, 0, 0, 104373, 98704939134},
-              {"box 1, bf16, drafts", 1, kBf16, 65536, 3, 0, 110383, 105006709004},
-              {"box 1, bf16, drafts and a store", 1, kBf16, 65536, 3, 704, 110131, 104743056582},
-              {"box 0, w8, no drafts", 0, kW8, 65536, 0, 0, 100919, 95083770324},
-              {"box 0, w8, drafts", 0, kW8, 65536, 3, 0, 101153, 95328580164},
-              {"box 0, w8, drafts and a store", 0, kW8, 65536, 3, 1040, 102203, 96429748804},
-              {"box 1, w8, no drafts", 1, kW8, 65536, 0, 0, 101654, 95854250766},
-              {"box 1, w8, drafts", 1, kW8, 65536, 3, 0, 107519, 102003584220},
-              {"box 1, w8, drafts and a store", 1, kW8, 65536, 3, 704, 107267, 101739931798},
+  } rows[] = {{"box 0, bf16, no drafts", 0, kBf16, 65536, 0, 0, 104782, 99134355720},
+              {"box 0, bf16, drafts", 0, kBf16, 65536, 3, 0, 105016, 99379165560},
+              {"box 0, bf16, drafts and a store", 0, kBf16, 65536, 3, 1040, 106066, 100480334200},
+              {"box 1, bf16, no drafts", 1, kBf16, 65536, 0, 0, 105130, 99499057338},
+              {"box 1, bf16, drafts", 1, kBf16, 65536, 3, 0, 111201, 105864356168},
+              {"box 1, bf16, drafts and a store", 1, kBf16, 65536, 3, 704, 110949, 105600703746},
+              {"box 0, w8, no drafts", 0, kW8, 65536, 0, 0, 101677, 95877888528},
+              {"box 0, w8, drafts", 0, kW8, 65536, 3, 0, 101910, 96122698368},
+              {"box 0, w8, drafts and a store", 0, kW8, 65536, 3, 1040, 102960, 97223867008},
+              {"box 1, w8, no drafts", 1, kW8, 65536, 0, 0, 102412, 96648368970},
+              {"box 1, w8, drafts", 1, kW8, 65536, 3, 0, 108337, 102861231384},
+              {"box 1, w8, drafts and a store", 1, kW8, 65536, 3, 704, 108085, 102597578962},
               // A store without drafts keeps the four conversations, and a split holds one.
-              {"box 1, bf16, a store", 1, kBf16, 65536, 0, 704, 105084, 99450345598},
-              {"box 1, w8, a store", 1, kW8, 65536, 0, 704, 102365, 96599657230},
-              {"box 1, bf16, one conversation", 1, kBf16, 65536, 0, 0, 103135, 97407325226, true},
-              {"box 1, w8, one conversation", 1, kW8, 65536, 0, 0, 100417, 94556636858, true},
-              {"box 1, bf16, one conversation and a store", 1, kBf16, 65536, 0, 704, 103846, 98152731690, true},
+              {"box 1, bf16, a store", 1, kBf16, 65536, 0, 704, 105841, 100244463802},
+              {"box 1, w8, a store", 1, kW8, 65536, 0, 704, 103122, 97393775434},
+              {"box 1, bf16, one conversation", 1, kBf16, 65536, 0, 0, 103893, 98201443430, true},
+              {"box 1, w8, one conversation", 1, kW8, 65536, 0, 0, 101174, 95350755062, true},
+              {"box 1, bf16, one conversation and a store", 1, kBf16, 65536, 0, 704, 104604, 98946849894, true},
               // Drafts alone: four conversations and no replay rows, which are 128 KiB more. Here that is 1 MiB of start.
-              {"box 1, bf16, drafts, 65,576 tokens", 1, kBf16, 65576, 3, 0, 110384, 105007784364},
+              {"box 1, bf16, drafts, 65,576 tokens", 1, kBf16, 65576, 3, 0, 111202, 105865493568},
               // Several questions at once, with drafts and a store: a conversation each on box 0; on box 1 the two it holds
               // by itself, and four when it is told so.
-              {"box 0, bf16, two questions", 0, kBf16, 65536, 3, 1040, 106032, 100444631726, false, 2},
-              {"box 1, bf16, two questions", 1, kBf16, 65536, 3, 704, 110131, 104743056582, false, 2},
-              {"box 0, bf16, four questions", 0, kBf16, 65536, 3, 1040, 107479, 101961463196, false, 4},
-              {"box 1, bf16, four questions", 1, kBf16, 65536, 3, 704, 111094, 105752247820, false, 4},
-              {"box 0, w8, two questions", 0, kW8, 65536, 3, 1040, 102926, 97188164534, false, 2},
-              {"box 0, w8, four questions", 0, kW8, 65536, 3, 1040, 104373, 98704996004, false, 4},
-              {"box 1, w8, four questions", 1, kW8, 65536, 3, 704, 108230, 102749123036, false, 4}};
+              {"box 0, bf16, two questions", 0, kBf16, 65536, 3, 1040, 106789, 101238749930, false, 2},
+              {"box 1, bf16, two questions", 1, kBf16, 65536, 3, 704, 110949, 105600703746, false, 2},
+              {"box 0, bf16, four questions", 0, kBf16, 65536, 3, 1040, 108236, 102755581400, false, 4},
+              {"box 1, bf16, four questions", 1, kBf16, 65536, 3, 704, 111912, 106609894984, false, 4},
+              {"box 0, w8, two questions", 0, kW8, 65536, 3, 1040, 103684, 97982282738, false, 2},
+              {"box 0, w8, four questions", 0, kW8, 65536, 3, 1040, 105130, 99499114208, false, 4},
+              {"box 1, w8, four questions", 1, kW8, 65536, 3, 704, 109048, 103606770200, false, 4}};
   for (const auto& r : rows) {
     advisor::StageStart s;
     s.dir = r.stage ? one.path : zero.path;

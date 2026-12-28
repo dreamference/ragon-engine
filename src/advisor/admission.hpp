@@ -74,7 +74,7 @@ void copy_points(const std::vector<uint8_t>& payload, const OpenVerdict& v, std:
 // Where an open conversation stands: what its next ROWS must be.
 struct SessionState {
   bool decode = false;    // the prompt's FINAL chunk ran
-  bool grid = false;      // RESUME on a stage with a store: the prompt's chunks sit on the chunk grid and are full
+  bool grid = false;      // RESUME on a stage with a store: no chunk of the prompt crosses a multiple of max_rows
   uint64_t position = 0;  // the next run starts here: after a drafted batch, past the drafts it kept
   uint64_t prompt = 0;    // the prompt's length; 0: not named, the prompt ends at its first FINAL
   uint64_t context = 0;   // the effective context: this stage's, with drafts the smaller of it and the driver's
