@@ -36,6 +36,7 @@
 /tests/advisor_fixture/advisor/glm53_stage.hpp @dreamference/engine
 /tests/tools/advisor_pair_cli.py              @dreamference/engine
 /tests/glm53_together_check.cu                 @dreamference/engine
+/tests/glm53_piece_check.cu                    @dreamference/engine
 /tests/stage_descriptor_tests.cpp             @dreamference/engine
 /CMakeLists.txt @dreamference/engine
 /scripts/glm53_pair_run.sh @dreamference/engine

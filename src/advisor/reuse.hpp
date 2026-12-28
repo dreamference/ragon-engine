@@ -6,8 +6,8 @@
 // per-position cache (GLM-5.3's DSA latents and indexer keys) in buffers, the recurrent state (KDA states, conv
 // windows, DSA tails) at node ends. A state is the costly part (about 81 MB on stage 0, 72 MB on stage 1, against
 // 62.9 MB of per-position cache per 8,192 tokens), so states are taken on a fixed grid only: every kStride tokens of
-// a prefill. A grid point is a chunk boundary of every prefill (the stride is a multiple of the chunk), so a resumed
-// prompt runs exactly the chunks an uncached run of it runs from there: the tokens are the same, bit for bit.
+// a prefill. A grid point is a chunk boundary of every prefill (the stride is a multiple of the chunk), and the answers do
+// not depend on how a prompt is cut into chunks, so a resumed prompt gives the tokens of an uncached run, bit for bit.
 //
 // Both stages of a pair hold one each, filled by the same rule from the same tokens; stage 0 names the grid points
 // it can resume a prompt from in its OPEN, stage 1 resumes from the largest one it also holds and answers it, and

@@ -174,6 +174,7 @@ class Driver : private link::EpochOwner {
   std::mutex places_mu_;
   std::condition_variable places_;
   uint32_t active_ = 0;     // conversations that hold a place
+  bool alone();             // the caller's conversation is the only one
   bool releasing_ = false;  // a lost connection waits for them to end: none starts
 };
 

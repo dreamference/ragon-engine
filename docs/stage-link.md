@@ -243,7 +243,8 @@ trip divided by the accepted tokens, between that round trip (1 accepted) and a 
 ## 7. The pair (advisor milestone 1: `src/advisor/pair.hpp`, `tools/ragon_glm53_pair.cpp`)
 
 Stage 0 runs the greedy loop: it renders and tokenizes the prompt, prefills in chunks of `--max-chunk` rows sent back
-to back (stage 0 computes chunk k+1 while stage 1 computes chunk k; every chunk but the last is answered by `ACK`),
+to back (stage 0 computes chunk k+1 while stage 1 computes chunk k; every chunk but the last is answered by `ACK`;
+in pieces of at most 512 rows while another conversation is under way, whose next token waits for the pieces before it),
 then sends one row per step with `FINAL` and takes the `TOKEN` pick until a stop token (the model's
 `generation_config.json` `eos_token_id` set) or `--max-new`. Stage 1 holds the remaining layers and the head; it runs
 the head on the last row of a `FINAL` chunk only. A row is the stream tensor `[4][4096]` BF16 as the layers leave it,

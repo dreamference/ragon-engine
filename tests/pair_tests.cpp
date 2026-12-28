@@ -428,6 +428,8 @@ class Standin final : public StageModel {
   uint32_t vocab() const override { return kModel.vocab; }
   uint32_t row_bytes() const override { return kModel.row_bytes; }
   uint32_t max_rows() const override { return max_rows_; }
+  uint32_t shared_rows() const override { return shared ? shared : max_rows_; }
+  uint32_t shared = 0;  // set before the conversations start
   bool has_embed() const override { return first_ == 0; }
   bool has_head() const override { return last_ + 1 == stages_; }
   void open(uint32_t s) override {
@@ -465,6 +467,12 @@ class Standin final : public StageModel {
   std::vector<uint32_t> opened;  // the sessions in the order opened; read it once the stage has answered them
   int open_count() const { return open_; }  // readable from another thread
   bool log_runs = false;
+  struct Piece {
+    uint32_t session;
+    uint64_t pos;
+    uint32_t rows;
+  };
+  std::vector<Piece> pieces;   // as runs, with where each began and its rows
   std::vector<uint32_t> runs;  // with log_runs: the session of each run, in order; read it in on_run or at the end
   // Called at the end of every run on the thread that runs it (stage 1: the server's); set before that thread starts.
   void set_on_run(std::function<void()> f) { on_run_ = std::move(f); }
@@ -689,7 +697,7 @@ class Standin final : public StageModel {
     n_ = n;
     run_at_[s] = pos;
     if (n <= draft_cap_ + 1) kept_run_ = s;
-    if (log_runs) runs.push_back(s);
+    if (log_runs) runs.push_back(s), pieces.push_back({s, pos, n});
     rows_run_ += n;
     if (per_run_.count()) std::this_thread::sleep_for(per_run_);
     if (on_run_) on_run_();
@@ -8032,6 +8040,39 @@ void time_cancellable_prompt() {
   std::printf("prefill_ms=%.3f\n", double(answer.prefill_ms));
 }
 
+// A prompt read alone goes in full pieces. While another conversation is under way it goes in the smaller ones, and a full
+// piece after them begins where full pieces begin. The answers and the stored points are those of full pieces.
+void test_together_shared_pieces() {
+  Together t(2, {}, size_t(64) << 20, std::chrono::microseconds(500));
+  t.model.shared = 2;
+  const auto rp = prompt_of(1600, 61), wp = prompt_of(5, 62);
+  const auto first = standin::reference(kModel, rp, 1);
+  auto reader = t.ask({rp, 1});
+  expect(observed([&] { return t.model.rows_run() >= 200; }), "shared pieces: the prompt is under way alone");
+  expect(t.ask({wp, 100}).get().tokens == standin::reference(kModel, wp, 100), "shared pieces: the other's answer");
+  expect(reader.get().tokens == first, "shared pieces: the prompt's answer");
+  const uint32_t r = t.model.opened[0], w = t.model.opened[1];
+  const auto& all = t.model.pieces;
+  const auto of = [](uint32_t s) { return [s](const Standin::Piece& p) { return p.session == s; }; };
+  const auto begins = std::find_if(all.begin(), all.end(), of(w));
+  const auto ends = std::find_if(all.rbegin(), all.rend(), of(w)).base();
+  size_t before = 0, during = 0, after = 0, wrong = 0;
+  for (auto p = all.begin(); p != all.end(); ++p) {
+    if (p->session != r) continue;
+    // The other one is under way a little before its first run and a little after its last.
+    if (p < begins) ++before, wrong += p->rows != 4 && p + 8 < begins;
+    else if (p < ends) ++during, wrong += p->rows != 2 && p > begins + 8;
+    else ++after, wrong += p->rows != 4 && p > ends + 8;
+    wrong += p->rows == 4 && p->pos % 4 != 0;
+  }
+  expect(before && during > 4 && after > 4 && wrong == 0,
+         "shared pieces: " + std::to_string(before) + " before, " + std::to_string(during) + " during, " +
+             std::to_string(after) + " after, " + std::to_string(wrong) + " of the wrong size or place");
+  const Answer again = t.ask({rp, 1}).get();
+  expect(again.tokens == first && again.reused == (rp.size() - 1) / kReuseStride * kReuseStride,
+         "shared pieces: every stored point is there (" + std::to_string(again.reused) + " positions reused)");
+}
+
 // While a long prompt is read on a stage 0 slower than its next stage, whose answers are always there, another
 // conversation's steps still get their turn: about 280 during 400 chunks, fewer on a loaded machine. The lock itself goes
 // to the thread that waits, also when the one that gives it back asks again at once.
@@ -8462,7 +8503,8 @@ int main(int argc, char** argv) {
                {"together-cancel", test_together_cancel}, {"together-cancel-queued", test_together_cancel_queued},
                {"together-order", test_together_order},
                {"cancellable-prompt-overlap", test_cancellable_prompt_overlap},
-               {"together-chunks-ahead", test_together_chunks_ahead}, {"together-places", test_together_places},
+               {"together-chunks-ahead", test_together_chunks_ahead},
+               {"together-shared-pieces", test_together_shared_pieces}, {"together-places", test_together_places},
                {"mailbox-lost-reply", test_mailbox_lost_reply},
                {"together-failures", test_together_failures}, {"together-reuse", test_together_reuse},
                {"together-drafts-reuse", test_together_drafts_reuse},
