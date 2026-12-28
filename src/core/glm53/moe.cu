@@ -16,10 +16,13 @@ namespace ragon::kernels::glm53 {
 namespace {
 
 constexpr int kBlock = 1152;    // one (16-row tile, 128-value chunk) block of the store
-constexpr int kTileWarps = 4;   // warps per thread block in the expert GEMMs, one 16-row tile each
+constexpr int kTileWarps = 4;   // warps per thread block in the expert GEMMs
+constexpr int kShare = 2;       // of them on one 16-row tile, each with its part of the expert's rows
+constexpr int kBlockTiles = kTileWarps / kShare;
 // Token groups of 8 a warp keeps in registers through one pass over K. A pass reads the weights again, and a piece of
-// 2,048 tokens gives an expert 57 rows on average: with 4 groups most experts were read from memory twice.
-constexpr int kGateUpGroups = 6, kDownGroups = 8;
+// 2,048 tokens gives an expert 57 rows on average, more than a warp's registers hold. So kShare warps go through the
+// same weights side by side, and what one of them loads the other finds in the L1 cache.
+constexpr int kGateUpGroups = 4, kDownGroups = 6;
 constexpr unsigned kAll = 0xffffffffu;
 
 __device__ __forceinline__ float bf16r(float x) { return __bfloat162float(__float2bfloat16(x)); }
@@ -281,6 +284,16 @@ __device__ __forceinline__ void tile_gemm(const uint8_t* const (&wt)[P], int chu
   }
 }
 
+// The groups of 8 rows a warp takes in the pass that starts with `left` rows to go: `count` from the pass's `first` on.
+struct Part {
+  int first, count;
+  __device__ __forceinline__ Part(int left, int groups, int warp) {
+    const int all = min((left + 7) / 8, groups * kShare), each = (all + kShare - 1) / kShare;
+    first = warp % kShare * each;
+    count = min(each, all - first);
+  }
+};
+
 // Upstream Glm5NextTextExperts.forward / Glm5NextTextMLP.forward up to the down projection's input:
 // gate_up = F.linear (BF16 out: alpha * acc rounded once), _apply_gate (swiglu1), then the down projection's W4A4
 // input quantization with the layer's a2, written as NVFP4 [pair][width / 2] and scales [pair][width / 16].
@@ -290,7 +303,7 @@ __global__ void __launch_bounds__(kTileWarps * 32) gate_up_kernel(GemmArgs p) {
   if (r >= p.plan[0]) return;
   const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
   const int tiles = p.width / 16, chunks = kMoeHidden / 128;
-  const int tile = blockIdx.x * kTileWarps + (threadIdx.x >> 5);
+  const int warp = threadIdx.x >> 5, tile = blockIdx.x * kBlockTiles + warp / kShare;
   if (tile >= tiles) return;
   const int e = p.plan[1 + r], beg = p.plan[kPlanOffset + r], end = p.plan[kPlanOffset + r + 1];
   const int* rows = p.plan + kPlanRows;
@@ -298,8 +311,10 @@ __global__ void __launch_bounds__(kTileWarps * 32) gate_up_kernel(GemmArgs p) {
   const uint8_t* gw = p.blocks[e] + static_cast<size_t>(tile) * chunks * kBlock;
   const uint8_t* const wt[2] = {gw, gw + proj};
   const float ag = p.a13 * p.scale2[3 * e], au = p.a13 * p.scale2[3 * e + 1], gs2 = 1.f / p.a2;
-  for (int pb = beg; pb < end; pb += 8 * kGateUpGroups) {
-    const int ng = (std::min(8 * kGateUpGroups, end - pb) + 7) / 8;
+  for (int pass = beg; pass < end; pass += 8 * kShare * kGateUpGroups) {
+    const Part part(end - pass, kGateUpGroups, warp);
+    const int pb = pass + 8 * part.first, ng = part.count;
+    if (ng <= 0) continue;
     const uint8_t* xr[kGateUpGroups];
     const uint8_t* sr[kGateUpGroups];
 #pragma unroll
@@ -348,15 +363,17 @@ __global__ void __launch_bounds__(kTileWarps * 32) down_kernel(GemmArgs p) {
   if (r >= p.plan[0]) return;
   const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
   const int tiles = kMoeHidden / 16, chunks = p.width / 128;
-  const int tile = blockIdx.x * kTileWarps + (threadIdx.x >> 5);
+  const int warp = threadIdx.x >> 5, tile = blockIdx.x * kBlockTiles + warp / kShare;
   if (tile >= tiles) return;
   const int e = p.plan[1 + r], beg = p.plan[kPlanOffset + r], end = p.plan[kPlanOffset + r + 1];
   const int* rows = p.plan + kPlanRows;
   const size_t proj = static_cast<size_t>(p.width / 16) * (kMoeHidden / 128) * kBlock;
   const uint8_t* const wt[1] = {p.blocks[e] + 2 * proj + static_cast<size_t>(tile) * chunks * kBlock};
   const float ad = p.a2 * p.scale2[3 * e + 2];
-  for (int pb = beg; pb < end; pb += 8 * kDownGroups) {
-    const int ng = (std::min(8 * kDownGroups, end - pb) + 7) / 8;
+  for (int pass = beg; pass < end; pass += 8 * kShare * kDownGroups) {
+    const Part part(end - pass, kDownGroups, warp);
+    const int pb = pass + 8 * part.first, ng = part.count;
+    if (ng <= 0) continue;
     const uint8_t* xr[kDownGroups];
     const uint8_t* sr[kDownGroups];
 #pragma unroll
@@ -470,7 +487,7 @@ void expert_gate_up(const ExpertSet& set, const int* plan, int groups, int topk,
   GemmArgs p = args(set, plan, topk);
   p.xq = xq, p.xs = xs, p.q2 = q2, p.sf2 = sf2;
   const int tiles = set.width / 16;
-  launch_kernel("glm53_expert_gate_up", gate_up_kernel, dim3((tiles + kTileWarps - 1) / kTileWarps, groups),
+  launch_kernel("glm53_expert_gate_up", gate_up_kernel, dim3((tiles + kBlockTiles - 1) / kBlockTiles, groups),
                 dim3(kTileWarps * 32), 0, s, p);
 }
 
@@ -479,7 +496,7 @@ void expert_down(const ExpertSet& set, const int* plan, int groups, const uint8_
   need(set.width % 128 == 0 && groups > 0, "expert_down: width % 128 == 0");
   GemmArgs p = args(set, plan, 1);
   p.q2 = const_cast<uint8_t*>(q2), p.sf2 = const_cast<uint8_t*>(sf2), p.y = y;
-  launch_kernel("glm53_expert_down", down_kernel, dim3(kMoeHidden / 16 / kTileWarps, groups), dim3(kTileWarps * 32),
+  launch_kernel("glm53_expert_down", down_kernel, dim3(kMoeHidden / 16 / kBlockTiles, groups), dim3(kTileWarps * 32),
                 0, s, p);
 }
 

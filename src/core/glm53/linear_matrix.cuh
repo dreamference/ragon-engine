@@ -13,4 +13,11 @@ void linear_bf16(const gpu::bf16* x, int M, const W8& w, int N, int K, gpu::bf16
 void linear_bf16_f32out(const gpu::bf16* x, int M, const gpu::bf16* w, int N, int K, float* y, gpu::Stream s);
 void linear_bf16_f32out(const gpu::bf16* x, int M, const W8& w, int N, int K, float* y, gpu::Stream s);
 
+// One product a head, in the same sums: y [M][heads][N] = x [M][heads][K] . (rows first + h * step on, N of them, of W
+// [..][K])^T for head h: the attention's results through each head's value rows.
+void heads_bf16(const gpu::bf16* x, int M, int heads, const gpu::bf16* w, int first, int step, int N, int K, gpu::bf16* y,
+                gpu::Stream s);
+void heads_bf16(const gpu::bf16* x, int M, int heads, const W8& w, int first, int step, int N, int K, gpu::bf16* y,
+                gpu::Stream s);
+
 }  // namespace ragon::kernels::glm53::matrix
