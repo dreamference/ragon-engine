@@ -1073,7 +1073,7 @@ void test_ping_pong() {
   fc.chunk_rows = 8;
   fc.compute_per_row = Us(4000);
   constexpr int kPrompt = 4, kNew = 40;
-  Pair p(m, fc, Us(4000), false);
+  Pair p(m, fc, Us(12000), false);  // a busy second stage
   auto pa = prompt_of(kPrompt, 11), pb = prompt_of(kPrompt, 12);
   auto ra = reference(m, pa, kNew), rb = reference(m, pb, kNew);
   // Each row waits 4 ms on each box, and a conversation's next row needs the answer to the one before. One after the
