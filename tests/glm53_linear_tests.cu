@@ -1,6 +1,6 @@
 // The BF16 projections and the embedding against tests/glm53/fix_linear.py's fixtures; also checks row
-// invariance (row 2 computed alone equals row 2 of the 5-row call, bit for bit). Then project(), which picks the
-// blocked kernel or the row kernel: equal bits on either side of every edge, and which of the two was launched.
+// invariance (row 2 computed alone equals row 2 of the 5-row call, bit for bit). Then the blocked kernel against the row
+// kernel, and project(), which picks among the matrix units and those two: whose bits it gives, and which it launched.
 // Usage: FIXTURE_DIR, or --skipped blocked|row under RAGON_PROBE_SKIP="glm53_blocked_*" or "glm53_linear_*".
 #include "glm53/check.hpp"
 
@@ -15,6 +15,7 @@
 #include "core/glm53/linear.cuh"
 #include "core/glm53/linear_blocked.cuh"
 #include "core/glm53/linear_blocked.hpp"
+#include "core/glm53/linear_matrix.cuh"
 
 using namespace ragon::test;
 namespace g = ragon::kernels::glm53;
@@ -88,12 +89,14 @@ struct Kernels<gpu::bf16> {
   static void row(auto... a) { g::linear_bf16(a...); }
   static void blocked(auto... a) { g::blocked::linear_bf16(a...); }
   static void project(auto... a) { g::project(a...); }
+  static void matrix(auto... a) { g::matrix::linear_bf16(a...); }
 };
 template <>
 struct Kernels<float> {
   static void row(auto... a) { g::linear_bf16_f32out(a...); }
   static void blocked(auto... a) { g::blocked::linear_bf16_f32out(a...); }
   static void project(auto... a) { g::project_f32out(a...); }
+  static void matrix(auto... a) { g::matrix::linear_bf16_f32out(a...); }
 };
 
 // A weight matrix [N][K] on the device in one of its two stored forms, from the same BF16 values.
@@ -136,8 +139,9 @@ bool throws_invalid(Fn&& f) {
   return false;
 }
 
-// Both outputs of one call: the blocked kernel by name, project(), and row by row, against the row kernel
-// by name. M rows of K inputs are exactly the buffers' sizes. Past kMaxCols columns the blocked kernel must refuse.
+// Both outputs of one call: the blocked kernel by name against the row kernel by name; and project(), at once and row by
+// row, against the matrix units by name where they take the shape, else against the row kernel. M rows of K inputs are
+// exactly the buffers' sizes. Past kMaxCols columns the blocked kernel must refuse.
 template <typename WT>
 bool check_project(int M, int N, int K, std::mt19937& rng) {
   auto* x = on_device(hard_bf16(M, K, false, rng));
@@ -149,8 +153,12 @@ bool check_project(int M, int N, int K, std::mt19937& rng) {
     const auto same = [&](auto&& call) { return output<Out>(M, N, kGotFill, call) == want; };
     bool good = N > 1048560 ? throws_invalid([&] { F::blocked(x, M, w, N, K, static_cast<Out*>(nullptr), nullptr); })
                            : same([&](Out* y) { F::blocked(x, M, w, N, K, y, nullptr); });
-    good &= same([&](Out* y) { F::project(x, M, w, N, K, y, nullptr); });
-    return good & same([&](Out* y) {
+    const auto chosen = !g::matrix::takes(N, K) ? want : output<Out>(M, N, kWantFill, [&](Out* y) {
+      F::matrix(x, M, w, N, K, y, nullptr);
+    });
+    const auto as_chosen = [&](auto&& call) { return output<Out>(M, N, kGotFill, call) == chosen; };
+    good &= as_chosen([&](Out* y) { F::project(x, M, w, N, K, y, nullptr); });
+    return good & as_chosen([&](Out* y) {
       for (int m = 0; m < M; ++m) F::project(x + size_t(m) * K, 1, w, N, K, y + size_t(m) * N, nullptr);
     });
   });
@@ -228,8 +236,9 @@ bool check_projections(const WT& none) {
   return ok;
 }
 
-// Which kernel a call launches. The two give the same bits, so the run is started with one of them replaced by an
-// empty kernel (RAGON_PROBE_SKIP, core/launch.cuh): the output then keeps its fill exactly when that one was launched.
+// Which kernel a call launches. The row and the blocked kernel give the same bits, so the run is started with one of them
+// replaced by an empty kernel (RAGON_PROBE_SKIP, core/launch.cuh): the output then keeps its fill exactly when that one
+// was launched. A shape of the matrix units is launched with either of them missing.
 // `blocked_skipped` says which one the environment names; both are called by name first to prove it.
 template <typename WT>
 bool check_launches(bool blocked_skipped) {
@@ -259,7 +268,8 @@ bool check_launches(bool blocked_skipped) {
       bool right = ran([&](Out* y) { F::row(x, c.M, w, c.N, c.K, y, nullptr); }) == blocked_skipped;
       if (c.N <= 1048560)
         right &= ran([&](Out* y) { F::blocked(x, c.M, w, c.N, c.K, y, nullptr); }) == !blocked_skipped;
-      return right & (ran([&](Out* y) { F::project(x, c.M, w, c.N, c.K, y, nullptr); }) == (c.blocked != blocked_skipped));
+      const bool runs = g::matrix::takes(c.N, c.K) || c.blocked != blocked_skipped;
+      return right & (ran([&](Out* y) { F::project(x, c.M, w, c.N, c.K, y, nullptr); }) == runs);
     });
     if (!good) std::printf("launch M %d N %d K %d: not the kernel it should be\n", c.M, c.N, c.K);
     ok &= good;
