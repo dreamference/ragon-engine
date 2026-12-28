@@ -31,12 +31,12 @@ __device__ __forceinline__ void put(gpu::bf16* p, float v) { *p = __float2bfloat
 
 // Grid x = row blocks, y = column blocks: neighbours in x read the same weights.
 template <typename OutT, typename WT>
-__global__ void __launch_bounds__(kMaxWarps * kLanes)
+__global__ void __launch_bounds__(kWarps * kLanes)
     blocked_kernel(const gpu::bf16* __restrict__ x, int M, const WT w, int N, int K, OutT* __restrict__ y) {
   pdl_begin();
   const int lane = threadIdx.x & (kLanes - 1);
-  const Tile t = tile(blockIdx.x, blockIdx.y, threadIdx.x / kLanes, blockDim.x / kLanes);
-  if (t.row0 >= M) return;
+  const Tile t = tile(blockIdx.x, blockIdx.y, threadIdx.x / kLanes);
+  if (t.row0 >= M || t.col0 >= N) return;
   float acc[kSums];
   lane_sums(x, M, w, N, K, t, lane, acc, Load8{}, Fma{});
 #pragma unroll
@@ -52,10 +52,13 @@ __global__ void __launch_bounds__(kMaxWarps * kLanes)
 template <typename OutT, typename WT>
 void run(const char* what, const gpu::bf16* x, int M, const WT& w, int N, int K, OutT* y, gpu::Stream s) {
   if (!valid(M, N, K) || N > kMaxCols)
-    throw std::invalid_argument("glm53 blocked projection: M, N > 0, K % 8 == 0 and at most 524,280 columns");
-  const Grid g = grid(M, N);
-  launch_kernel(what, blocked_kernel<OutT, WT>, dim3(g.row_blocks, g.col_blocks), dim3(g.warps * kLanes), 0, s, x, M, w,
-                N, K, y);
+    throw std::invalid_argument("glm53 blocked projection: M, N > 0, K % 8 == 0 and at most 1,048,560 columns");
+  for (int m = 0, step = launch_rows(K); m < M; m += step) {
+    const int rows = M - m < step ? M - m : step;
+    const Grid g = grid(rows, N);
+    launch_kernel(what, blocked_kernel<OutT, WT>, dim3(g.row_blocks, g.col_blocks), dim3(kWarps * kLanes), 0, s,
+                  x + static_cast<size_t>(m) * K, rows, w, N, K, y + static_cast<size_t>(m) * N);
+  }
 }
 
 }  // namespace

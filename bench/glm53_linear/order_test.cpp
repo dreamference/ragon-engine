@@ -72,12 +72,12 @@ bool check(const char* form, const uint16_t* x, int M, const W& w, int N, int K)
   std::vector<float> y(size_t(M) * N);
   std::vector<int> stored(y.size());
   const g::Grid gr = g::grid(M, N);
-  bool ok = gr.warps >= 1 && gr.warps <= g::kMaxWarps;
+  bool ok = true;
   for (int cb = 0; cb < gr.col_blocks; ++cb)
     for (int rb = 0; rb < gr.row_blocks; ++rb)
-      for (int warp = 0; warp < gr.warps; ++warp) {
-        const g::Tile t = g::tile(rb, cb, warp, gr.warps);
-        if (t.row0 >= M) continue;
+      for (int warp = 0; warp < g::kWarps; ++warp) {
+        const g::Tile t = g::tile(rb, cb, warp);
+        if (t.row0 >= M || t.col0 >= N) continue;
         float acc[32][g::kSums];
         for (int l = 0; l < 32; ++l) g::lane_sums(x, M, w, N, K, t, l, acc[l], load, fma);
         for (int i = 0; i < g::kSums; ++i) {
@@ -112,8 +112,10 @@ bool check(int M, int N, int K, std::mt19937& rng) {
 }
 
 // The launch limit and the calls the stage hands over: decode, draft checks, the head and wider calls stay behind.
-static_assert(g::grid(8, 524280).col_blocks == 65535 && g::grid(8, 524281).col_blocks == 65536);
-static_assert(g::kMaxCols == 524280);
+static_assert(g::grid(8, 1048560).col_blocks == 65535 && g::grid(8, 1048561).col_blocks == 65536);
+static_assert(g::kMaxCols == 1048560);
+static_assert(g::launch_rows(8) == 1048576 && g::launch_rows(4096) == 2048 && g::launch_rows(8192) == 1024);
+static_assert(g::launch_rows(16384) == 512 && g::launch_rows(1048576) == 16);
 static_assert(g::takes(512, 8192, 4096) && g::takes(512, 4096, 16384) && g::takes(16, 16384, 1536));
 static_assert(!g::takes(1, 8192, 4096) && !g::takes(4, 8192, 4096) && !g::takes(15, 8192, 4096));
 static_assert(!g::takes(512, 154880, 4096) && !g::takes(512, 4096, 16392) && !g::takes(512, 524281, 8));
@@ -125,11 +127,11 @@ static_assert(!g::valid(8, 8, INT_MAX - 7) && !g::valid(INT_MAX, 8, 8) && !g::va
 int main() {
   std::mt19937 rng(534);
   int cases = 0, bad = 0;
-  // Rows around the block (4) and two thread blocks (64); columns around the block; K at the model's widths and at
+  // Rows around the block (4) and four thread blocks (64); columns around the block (8) and the thread block (16); K at the model's widths and at
   // widths that leave lanes short (8, 264) or empty (128).
   for (int K : {8, 128, 264, 512, 1536, 4096})
     for (int M : {1, 4, 5, 8, 9, 63, 64, 65, 200, 512})
-      for (int N : {1, 8, 13}) {
+      for (int N : {1, 8, 13, 17}) {
         ++cases;
         bad += !check(M, N, K, rng);
       }

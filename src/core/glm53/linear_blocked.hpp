@@ -27,20 +27,32 @@ constexpr int kSlice = 8;                  // values a lane loads at once (16 by
 constexpr int kStride = kLanes * kSlice;   // a lane's next slice
 constexpr int kRows = 4, kCols = 8;        // one warp's block of outputs
 constexpr int kSums = kRows * kCols;
-constexpr int kMaxWarps = 8;               // a thread block: up to 32 rows of the same 8 columns
+// A thread block: 8 warps, 16 rows x 16 columns, so the processor's cache serves each input and each weight to more
+// than one warp. 32 rows x 8 columns read more: 3.74 ms against 3.29 at 512 rows, N 4096, K 8192 on a GB10.
+constexpr int kTileRows = 4, kTileCols = 2;
+constexpr int kWarps = kTileRows * kTileCols;
+constexpr int kBlockRows = kTileRows * kRows, kBlockCols = kTileCols * kCols;
 
 struct Grid {
-  int warps, row_blocks, col_blocks;
+  int row_blocks, col_blocks;
 };
 
 // M, N > 0. Written so that no sum passes INT_MAX.
 constexpr Grid grid(int M, int N) {
-  const int tiles = (M - 1) / kRows + 1, warps = tiles < kMaxWarps ? tiles : kMaxWarps;
-  return {warps, (tiles - 1) / warps + 1, (N - 1) / kCols + 1};
+  return {(M - 1) / kBlockRows + 1, (N - 1) / kBlockCols + 1};
+}
+
+// Rows of one launch: at most 16 MiB of inputs. Every column block reads all of them again, from the GPU's cache
+// while they fit there and from memory when they do not: 2,048 rows of K 8192 in one launch take 13.5 ms per 512
+// rows on a GB10, and 3.7 ms in launches of 512.
+constexpr int64_t kLaunchInputs = int64_t{16} << 20;
+constexpr int launch_rows(int K) {
+  const int64_t rows = kLaunchInputs / (2 * int64_t{K}) / kBlockRows * kBlockRows;
+  return rows < kBlockRows ? kBlockRows : static_cast<int>(rows);
 }
 
 // Column blocks lie on the launch grid's y, which ends at 65,535.
-constexpr int kMaxCols = 65535 * kCols;
+constexpr int kMaxCols = 65535 * kBlockCols;
 
 // What both kernels need: the last step of k, and of the row and column blocks, must not pass INT_MAX.
 constexpr bool valid(int M, int N, int K) {
@@ -58,13 +70,13 @@ constexpr bool takes(int M, int N, int K) {
 }
 static_assert(kMaxWidth <= kMaxCols);
 
-// First row and column of a warp's block. row0 >= M: the warp has nothing to do.
+// First row and column of a warp's outputs. row0 >= M or col0 >= N: the warp has nothing to do.
 struct Tile {
   int row0, col0;
 };
 
-GLM53_BLOCKED_HD Tile tile(int row_block, int col_block, int warp, int warps) {
-  return {(row_block * warps + warp) * kRows, col_block * kCols};
+GLM53_BLOCKED_HD Tile tile(int row_block, int col_block, int warp) {
+  return {row_block * kBlockRows + warp % kTileRows * kRows, col_block * kBlockCols + warp / kTileRows * kCols};
 }
 
 // acc[c * kRows + r] = lane `lane`'s sum for row row0 + r and column col0 + c. A row past M or a column past N
