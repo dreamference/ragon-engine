@@ -547,6 +547,9 @@ void test_rows() {
         state(false, true, position, prompt, context, 0, 0);
       }
     }
+    for (uint64_t position : {uint64_t(1), uint64_t(3), uint64_t(6)})  // behind a shorter chunk
+      for (uint64_t prompt : {position + 1, position + 2, position + 4})
+        if (prompt <= context) state(false, true, position, prompt, context, 0, 0);
     for (uint64_t position : {uint64_t(5), uint64_t(9), uint64_t(10), uint64_t(12)}) {
       if (position > context) continue;
       state(true, false, position, 5, context, 0, 0);
@@ -574,7 +577,8 @@ void test_rows() {
             } else {
               good = good && !draft;
               if (s.prompt) good = good && end <= s.prompt && final == (end == s.prompt);
-              if (s.grid) good = good && step % 4 == 0 && (rows >= 4 || end == s.prompt);
+              // Across no line of the grid. More than 4 rows are refused for their number.
+              if (s.grid) good = good && (rows > 4 || step % 4 + rows <= 4);
             }
             const Code want = !good ? Code::kProtocol : end > s.context ? Code::kContextLimit
                               : rows > 4 ? Code::kUnsupported : Code::kNone;
