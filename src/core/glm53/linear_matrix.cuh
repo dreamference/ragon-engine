@@ -1,0 +1,16 @@
+// GLM-5.3-Flash projections on the GPU's matrix units (linear_matrix.hpp has the rule).
+#pragma once
+#include "backend/device.hpp"
+#include "core/glm53/linear_matrix.hpp"
+#include "core/glm53/w8.cuh"
+
+namespace ragon::kernels::glm53::matrix {
+
+// y [M][N] = x [M][K] . W [N][K]^T, one rounding to BF16, or F32 out. takes(N, K), M > 0, and x and W on 16 bytes, else
+// std::invalid_argument. An 8-bit W is summed as its integers, exact in BF16, and row n's sum is multiplied by s[n].
+void linear_bf16(const gpu::bf16* x, int M, const gpu::bf16* w, int N, int K, gpu::bf16* y, gpu::Stream s);
+void linear_bf16(const gpu::bf16* x, int M, const W8& w, int N, int K, gpu::bf16* y, gpu::Stream s);
+void linear_bf16_f32out(const gpu::bf16* x, int M, const gpu::bf16* w, int N, int K, float* y, gpu::Stream s);
+void linear_bf16_f32out(const gpu::bf16* x, int M, const W8& w, int N, int K, float* y, gpu::Stream s);
+
+}  // namespace ragon::kernels::glm53::matrix

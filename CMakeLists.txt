@@ -665,6 +665,16 @@ foreach(kernel IN ITEMS blocked row)
 endforeach()
 set_tests_properties(glm53_linear_launches_blocked PROPERTIES ENVIRONMENT "RAGON_PROBE_SKIP=glm53_blocked_*")
 set_tests_properties(glm53_linear_launches_row PROPERTIES ENVIRONMENT "RAGON_PROBE_SKIP=glm53_linear_*")
+# The projections on the matrix units (glm53/linear_matrix.hpp): exact sums on inputs that allow no rounding, a bound on
+# the others, the same bits for a row whatever is beside it, and the judges' proof that a wrong row, scale or slice fails.
+target_sources(ragon_core PRIVATE src/core/glm53/linear_matrix.cu)
+set_source_files_properties(src/core/glm53/linear_matrix.cu PROPERTIES COMPILE_OPTIONS -fmad=false)
+add_executable(ragon-glm53-linear-matrix-tests tests/glm53_linear_matrix_tests.cu)
+target_include_directories(ragon-glm53-linear-matrix-tests PRIVATE tests)
+target_link_libraries(ragon-glm53-linear-matrix-tests PRIVATE ragon_core)
+add_test(NAME glm53_linear_matrix COMMAND ragon-glm53-linear-matrix-tests)
+add_executable(glm53-linear-matrix-bench bench/glm53_linear/matrix_bench.cu)
+target_link_libraries(glm53-linear-matrix-bench PRIVATE ragon_core)
 # Rung c: a stage of the real checkpoint against tests/glm53/ref_real.py's dumps (needs both; not a ctest).
 add_executable(ragon-glm53-stage-check tests/glm53_stage_check.cu)
 target_include_directories(ragon-glm53-stage-check PRIVATE tests)
