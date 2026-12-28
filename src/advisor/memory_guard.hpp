@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <climits>
+#include <fstream>
 #include <cstdint>
 #include <condition_variable>
 #include <cstddef>
@@ -224,6 +226,7 @@ struct StageMemoryPolicy {
   using Reader = std::function<long()>;
   bool mac_chain;
   std::function<StageMemory()> sample;
+  std::function<void()> refresh_lists{};
 
   std::string refuse_stage_load(size_t planned, const std::function<void()>& pause = one_second,
                                 const std::function<void(long)>& waiting = {}) const {
@@ -231,8 +234,18 @@ struct StageMemoryPolicy {
     StageMemory memory = sample();
     if (!mac_chain) {
       int waited = 0;
-      for (; waited < kBoostWaitS && memory.boost_may_refuse(planned); ++waited) {
-        if (waited == 0 && waiting) waiting(memory.boost_mb);
+      bool refreshed = false;
+      for (; waited < kBoostWaitS && !memory.refusal(planned).empty(); ++waited) {
+        const bool boost = memory.boost_may_refuse(planned);
+        const bool lists = memory.cpu_lists && memory.host_mb >= 0 && memory.parked_mb > 0 &&
+            memory.parked_mb <= LONG_MAX - memory.host_mb &&
+            refuse_load(memory.host_mb + memory.parked_mb, planned, kStartReserveMb, memory.cold_mb).empty();
+        if (!boost && !lists) break;
+        if (lists && !refreshed && refresh_lists) {
+          refresh_lists();
+          refreshed = true;
+        }
+        if (waited == 0 && boost && waiting) waiting(memory.boost_mb);
         pause();
         memory = sample();
       }
@@ -256,6 +269,7 @@ struct StageMemoryPolicy {
 };
 
 inline StageMemoryPolicy linux_stage_memory(std::string path = kMeminfo, std::string zoneinfo = kZoneinfo) {
+  const bool live = path == kMeminfo && zoneinfo == kZoneinfo;
   return {false, [path = std::move(path), zoneinfo = std::move(zoneinfo)] {
             const StartMemory s = start_memory(path, zoneinfo, page_bytes());
             StageMemory m{s.available_mb};
@@ -264,6 +278,9 @@ inline StageMemoryPolicy linux_stage_memory(std::string path = kMeminfo, std::st
             m.parked_mb = s.parked_mb;
             m.cpu_lists = true;
             return m;
+          }, [live] {
+            // A read requests a per-CPU VM update where permitted. Admission still needs a fresh sample.
+            if (live) std::ifstream("/proc/sys/vm/stat_refresh").get();
           }};
 }
 
