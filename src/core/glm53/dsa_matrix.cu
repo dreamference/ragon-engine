@@ -67,6 +67,11 @@ __global__ void __launch_bounds__(Share<kHeads>::kThreads)
     if (row[j] < 0) atomicMin(count, j);
   __syncthreads();
   const int n = *count, tiles = (n + kTokens - 1) / kTokens;
+  if (n == 0) {  // nothing to attend to
+    for (int i = tid; i < kHeads * kMlaLatent / 2 && head0 + 2 * i / kMlaLatent < H; i += F::kThreads)
+      *reinterpret_cast<gpu::bf16x2*>(o_lat + q0 + 2 * i) = __floats2bfloat162_rn(0.f, 0.f);
+    return;
+  }
 
   // This thread's share of a tile of selected rows: kCopies pieces of 16 bytes at one place of as many rows. Their
   // token ids are read one tile ahead of the copy that needs them.
@@ -194,7 +199,8 @@ __global__ void __launch_bounds__(Share<kHeads>::kThreads)
         const int head = mine * 16 + group + 8 * r;
         for (int j = part; head0 + head < H && j < n; j += 4) {
           gpu::bf16& p = trace[(static_cast<size_t>(m) * H + head0 + head) * kDsaMaxAttend + j];
-          p = __float2bfloat16(__bfloat162float(p) * expf(largest[j / kTokens * kHeads + head] - top[mine][r]) / total[mine][r]);
+          const float down = expf(largest[j / kTokens * kHeads + head] - top[mine][r]);
+          p = __float2bfloat16(__bfloat162float(p) * down / total[mine][r]);
         }
       }
   }
@@ -207,7 +213,7 @@ __global__ void __launch_bounds__(Share<kHeads>::kThreads)
       if (head0 + head >= H) continue;
 #pragma unroll
       for (int d = 0; d < F::kNF; ++d)
-        *reinterpret_cast<gpu::bf16x2*>(o_lat + q0 + static_cast<size_t>(head) * kMlaLatent + warp * F::kDims + d * 8 + pair) =
+        *reinterpret_cast<gpu::bf16x2*>(o_lat + q0 + head * kMlaLatent + warp * F::kDims + d * 8 + pair) =
             __floats2bfloat162_rn(sum[f][d][2 * r] / all, sum[f][d][2 * r + 1] / all);
     }
 }
@@ -224,8 +230,8 @@ void launch(const gpu::bf16* q_abs, const gpu::bf16* latent, const int* sel, int
     return true;
   }();
   (void)ready;
-  launch_kernel("glm53_matrix_attend", attend_matrix_kernel<kHeads, kTrace>, dim3((heads - 1) / kHeads + 1, M), dim3(F::kThreads),
-                bytes, s, q_abs, latent, sel, heads, o_lat, trace);
+  launch_kernel("glm53_matrix_attend", attend_matrix_kernel<kHeads, kTrace>, dim3((heads - 1) / kHeads + 1, M),
+                dim3(F::kThreads), bytes, s, q_abs, latent, sel, heads, o_lat, trace);
 }
 
 }  // namespace
@@ -233,6 +239,9 @@ void launch(const gpu::bf16* q_abs, const gpu::bf16* latent, const int* sel, int
 void attend(const gpu::bf16* q_abs, const gpu::bf16* latent, const int* sel, int M, int heads, gpu::bf16* o_lat,
             gpu::Stream s, gpu::bf16* trace) {
   if (M < 1 || M > 65535 || heads < 1) throw std::invalid_argument("glm53 matrix attention: 1 to 65,535 rows, heads > 0");
+  const auto at = [](const gpu::bf16* p) { return reinterpret_cast<uintptr_t>(p); };
+  if ((at(q_abs) | at(latent)) % 16 || at(o_lat) % 4)
+    throw std::invalid_argument("glm53 matrix attention: queries and latents lie on 16 bytes, o_lat on 4");
   const bool many = M >= kManyRows && heads > 16;
   if (trace)  // its scaling needs the room 16 more queries take; a head has the same bits in both forms
     launch<16, true>(q_abs, latent, sel, M, heads, o_lat, s, trace);

@@ -243,7 +243,9 @@ __global__ void __launch_bounds__(F::kThreads)
 #pragma unroll
       for (int h = 0; h < 2; ++h) {
         const int row = row0 + wm * F::kRowsW + m * 16 + group + 8 * h;
-        if (row < M) put(y + (static_cast<size_t>(row) * heads.count + head) * N + col, acc[m][n][2 * h] * s0, acc[m][n][2 * h + 1] * s1);
+        if (row < M)
+          put(y + (static_cast<size_t>(row) * heads.count + head) * N + col, acc[m][n][2 * h] * s0,
+              acc[m][n][2 * h + 1] * s1);
       }
   }
 }
@@ -300,6 +302,10 @@ void run(const char* what, const gpu::bf16* x, int M, const WT& w, int N, int K,
     throw std::invalid_argument("glm53 matrix projection: M > 0, N even, K % 64 == 0 and 1 to 65,535 heads");
   if ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(values(w))) % 16)
     throw std::invalid_argument("glm53 matrix projection: x and W lie on 16 bytes");
+  if (reinterpret_cast<uintptr_t>(y) % (2 * sizeof(OutT)))
+    throw std::invalid_argument("glm53 matrix projection: y lies on two of its values");
+  if (int64_t(heads.count - 1) * heads.step + heads.first + N > INT_MAX - kWideRows)
+    throw std::invalid_argument("glm53 matrix projection: the heads' rows of W pass 2^31");
   if (M <= kFewRows) launch<Few>(what, x, M, w, N, K, heads, y, s);
   else launch<Wide>(what, x, M, w, N, K, heads, y, s);
 }

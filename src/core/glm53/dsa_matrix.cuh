@@ -12,8 +12,10 @@
 namespace ragon::kernels::glm53::matrix {
 
 // o_lat [M][heads][512] BF16 for the absorbed queries q_abs [M][heads][512] over latent [capacity][512]; sel
-// [M][kDsaMaxAttend] ascending, -1 after the last, at least one each. M > 0, heads > 0.
-// trace (diagnosis only): [M][heads][kDsaMaxAttend] BF16, the weight of each selected token over their sum.
+// [M][kDsaMaxAttend] ascending, -1 after the last; a row without one gives zeros. M > 0, heads > 0, q_abs and latent on
+// 16 bytes and o_lat on 4, else std::invalid_argument. The value sums stay in F32 while |latent| < 2^116.
+// trace (diagnosis only): [M][heads][kDsaMaxAttend] BF16, the weight of each selected token over their sum;
+// places after the last token are left alone.
 void attend(const gpu::bf16* q_abs, const gpu::bf16* latent, const int* sel, int M, int heads, gpu::bf16* o_lat,
             gpu::Stream s, gpu::bf16* trace = nullptr);
 

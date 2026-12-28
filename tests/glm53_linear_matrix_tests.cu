@@ -6,9 +6,9 @@
 // Bounded part: random values over 24 binades and pairs that cancel. NVIDIA's PTX manual promises sums of at least
 // single precision and leaves their order and rounding open, so the bound takes neither for granted. With
 // S = sum |x w| of an output and u = 2^-23 (one last place, for any rounding), K additions err by at most K u S; the 8-bit
-// form adds the rounding of s[n] times the sum, and BF16 out adds half a last place of BF16:
-//   |y - exact| <= (K + 4) 2^-23 S            (F32 out)
-//   |y - exact| <= that + 2^-8 |y| + 2^-133   (BF16 out)
+// form adds the rounding of s[n] times the sum, and BF16 out adds half a place of BF16 where the sum lies:
+//   |y - exact| <= b = (K + 4) 2^-23 S                                   (F32 out)
+//   |y - exact| <= b + half the spacing of BF16 at |exact| + b           (BF16 out)
 //
 // Row part: every row alone, in fours, in 16s and in 17s has the bits it has in the whole call.
 //
@@ -151,7 +151,7 @@ std::vector<int> judged_rows(int M) {
 }
 
 // What a damaged call does, to prove the judges.
-enum class Fault { kNone, kRow, kScale, kSlice };
+enum class Fault { kNone, kRow, kScale, kSlice, kNan };
 
 template <typename Out>
 using Bits = std::conditional_t<std::is_same_v<Out, float>, uint32_t, uint16_t>;
@@ -193,29 +193,38 @@ Case damaged(Case c, Fault f) {
   return c;
 }
 
+// An output's error over its bound; infinity for one that is no number.
+template <typename Out>
+double error_of(double value, double y, double S, int K) {
+  const double b = std::ldexp((K + 4) * S, -23);
+  const int place = std::ilogb(std::max(std::fabs(y) + b, 0x1p-125));
+  const double half = std::is_same_v<Out, float> ? 0 : std::ldexp(1.0, place - 8);
+  const double e = std::fabs(value - y) / (b + half);
+  return value == y ? 0 : std::isfinite(e) ? e : INFINITY;
+}
+
 // The largest error of the call over its bound (> 1: FAIL); in the exact part, 0 or infinity.
 template <typename Out>
 double judge(const Case& c, bool ints, bool exact, Fault fault = Fault::kNone) {
   const std::vector<int> rows = judged_rows(c.M);
   const Sums want = reference(c, ints, rows);
-  const auto got = run<Out>(damaged(c, fault), ints, c.M);
+  auto got = run<Out>(damaged(c, fault), ints, c.M);
+  if (fault == Fault::kNan) got[c.N / 2] = Bits<Out>(~0u) >> 1;
   double worst = 0;
   for (size_t i = 0; i < rows.size(); ++i)
     for (int n = 0; n < c.N; ++n) {
       const double y = want.y[i * c.N + n], S = want.abs[i * c.N + n];
       const auto v = got[size_t(rows[i]) * c.N + n];
-      double value, slack = 0;
+      double value;
       if constexpr (std::is_same_v<Out, float>) value = std::bit_cast<float>(v);
-      else value = from_bf16(v), slack = std::ldexp(std::fabs(y), -8) + std::ldexp(1.0, -133);
+      else value = from_bf16(v);
       if (exact) {
         const float f = float(y);
         const double right = std::is_same_v<Out, float> ? f : from_bf16(to_bf16(f));
         if (!(value == right)) return INFINITY;
         continue;
       }
-      const double bound = std::ldexp((c.K + 4) * S, -23) * (1 + 0x1p-8) + slack;
-      const double e = std::fabs(value - y) / bound;
-      if (!(e <= worst)) worst = e;  // a NaN is kept
+      worst = std::max(worst, error_of<Out>(value, y, S, c.K));
     }
   return worst;
 }
@@ -275,22 +284,30 @@ bool check_heads(int M, int heads, int first, int step, int N, int K, std::mt199
   return ok;
 }
 
-bool refused(int M, int N, int K, size_t shift) {
+// `shift` bytes off x and W, `off` values off y; with a step, three heads that far apart.
+template <typename Out = float>
+bool refused(int M, int N, int K, size_t shift, int off = 0, int step = 0) {
   alignas(16) static unsigned char room[64];
   auto* p = reinterpret_cast<gpu::bf16*>(room + shift);
-  float y[2];
+  alignas(16) Out y[4];
   try {
-    mx::linear_bf16_f32out(p, M, p, N, K, y, nullptr);
+    if constexpr (std::is_same_v<Out, float>) mx::linear_bf16_f32out(p, M, p, N, K, y + off, nullptr);
+    else if (step) mx::heads_bf16(p, M, 3, p, 0, step, N, K, y + off, nullptr);
+    else mx::linear_bf16(p, M, p, N, K, y + off, nullptr);
   } catch (const std::invalid_argument&) { return true; }
-  std::printf("M %d N %d K %d shift %zu: not refused\n", M, N, K, shift);
+  std::printf("M %d N %d K %d shift %zu, y %d, step %d: not refused\n", M, N, K, shift, off, step);
   return false;
 }
 
 bool check_faults() {
   std::mt19937 rng(5113);
-  bool ok = true;
+  // 1.9921875 + 1/512 returned as 2: within 2^-8 of the value, but beyond half a BF16 place of it.
+  constexpr double sum = 1.994140625;
+  bool ok = error_of<gpu::bf16>(2.0, sum, sum, 64) > 1 && error_of<gpu::bf16>(1.9921875, sum, sum, 64) <= 1;
+  std::printf("fault place %s\n", ok ? "rejected" : "NOT SEEN: FAIL");
   for (const int M : {3, 300}) {
     const Case c = exact_case(M, 288, 4096, rng);
+    ok &= judge<float>(c, false, false, Fault::kNan) > 1 && judge<gpu::bf16>(c, true, false, Fault::kNan) > 1;
     for (const bool ints : {false, true})
       for (const auto [f, name] : {std::pair{Fault::kRow, "row"}, {Fault::kScale, "scale"}, {Fault::kSlice, "slice"}}) {
         if (f == Fault::kScale && !ints) continue;
@@ -321,7 +338,8 @@ bool check_all() {
     for (int M : {4, 276}) ++cases, ok &= check_shape(M, N, K, N <= 288 && M == 276, rng);
   for (int M : {1, 4, 17, 300}) ++cases, ok &= check_heads(M, 5, 256, 512, 256, 512, rng) & check_heads(M, 3, 0, 34, 34, 64, rng);
   ok &= refused(0, 2, 64, 0) & refused(-1, 2, 64, 0) & refused(1, 3, 64, 0) & refused(1, 0, 64, 0) &
-        refused(1, 2, 32, 0) & refused(1, 2, 0, 0) & refused(1, 2, 64, 2) & refused(1, INT_MAX - 1, 64, 0);
+        refused(1, 2, 32, 0) & refused(1, 2, 0, 0) & refused(1, 2, 64, 2) & refused(1, INT_MAX - 1, 64, 0) & refused(1, 2, 64, 0, 1) &
+        refused<gpu::bf16>(1, 2, 64, 0, 1) & refused<gpu::bf16>(1, 2, 64, 0, 0, 1 << 30);
   std::printf("matrix projections: %d shapes, largest F32 error %.4f of the bound\n", cases, g_worst);
   return ok;
 }
