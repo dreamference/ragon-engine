@@ -658,6 +658,8 @@ foreach(k ${GLM53_KINDS})
   add_test(NAME glm53_${k} COMMAND ragon-glm53-${k}-tests ${CMAKE_CURRENT_BINARY_DIR}/glm53_fixtures)
   set_tests_properties(glm53_${k} PROPERTIES FIXTURES_REQUIRED glm53_fixtures)
 endforeach()
+# The DSA test holds the attention kernel as it was, as the reference of its bits: the same arithmetic flag.
+set_source_files_properties(tests/glm53_dsa_tests.cu PROPERTIES COMPILE_OPTIONS -fmad=false)
 # The draft layer's own operators (speculation; checked through the pair's token-exact runs, not a fixture).
 target_sources(ragon_core PRIVATE src/core/glm53/draft.cu)
 set_source_files_properties(src/core/glm53/draft.cu PROPERTIES COMPILE_OPTIONS -fmad=false)
