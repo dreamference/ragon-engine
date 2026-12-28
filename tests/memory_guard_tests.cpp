@@ -181,6 +181,30 @@ void test_parked(long page) {
   std::filesystem::remove(zones);
 }
 
+void test_lists_return_to_available() {
+  const auto mem = temp_path("returning"), zones = temp_path("returning-zones");
+  const long per_mb = (1L << 20) / ragon::page_bytes();
+  const long need = 20000 + kStartReserveMb;
+  const auto write = [&](long available, long lists) {
+    write_meminfo(mem, available, 9942);
+    write_zoneinfo(zones, 3515);
+    add_parked(zones, {{lists * per_mb, 4000 * per_mb}});
+  };
+  auto policy = linux_stage_memory(mem, zones);
+  for (bool returned : {false, true}) {
+    write(need - 3000, 3823);
+    int waits = 0;
+    const auto why = policy.refuse_stage_load(size_t(20000) << 20, [&] {
+      ++waits;
+      if (returned) write(need, 823);
+    });
+    expect(waits > 0 && why.empty() == returned,
+           "large per-CPU lists: wait for actual available memory, then decide: " + why);
+  }
+  std::filesystem::remove(mem);
+  std::filesystem::remove(zones);
+}
+
 // The box's OOM killer reads MemAvailable alone and stops other programs at 6,227 MiB of it on a DGX Spark. With 3,497 MiB
 // in the lists a watchdog that counted them would let MemAvailable fall to 4,695 first.
 void test_parked_watchdog() {
@@ -731,6 +755,7 @@ int main() {
   test_refuse_load();
   test_cold_cache();
   for (long page : {4096L, 16384L, 65536L}) test_parked(page);
+  test_lists_return_to_available();
   test_parked_watchdog();
   test_boost();
   test_boost_wait();
