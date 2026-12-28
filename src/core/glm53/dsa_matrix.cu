@@ -57,9 +57,9 @@ __global__ void __launch_bounds__(Share<kHeads>::kThreads)
 
   const size_t q0 = (static_cast<size_t>(m) * H + head0) * kMlaLatent;
 #pragma unroll
-  for (int i = tid; i < kHeads * kUnits; i += F::kThreads)
+  for (int i = tid; i < kHeads * kUnits; i += F::kThreads)  // heads past the last are zeros and are not stored
     *reinterpret_cast<uint4*>(smem + swizzled(i / kUnits, i % kUnits, kRowBytes)) =
-        *reinterpret_cast<const uint4*>(q_abs + q0 + i * 8);
+        head0 + i / kUnits < H ? *reinterpret_cast<const uint4*>(q_abs + q0 + i * 8) : make_uint4(0, 0, 0, 0);
   const int* const row = sel + static_cast<size_t>(m) * kDsaMaxAttend;
   if (tid == 0) *count = kDsaMaxAttend;
   __syncthreads();
@@ -148,8 +148,8 @@ __global__ void __launch_bounds__(Share<kHeads>::kThreads)
       if constexpr (kTrace) {
         if ((lane & 3) == 0 && part == 0) largest[tile * kHeads + head] = top[mine][r];
         gpu::bf16* const to = trace + (static_cast<size_t>(m) * H + head0 + head) * kDsaMaxAttend + tile * kTokens + j0;
-        if (tile * kTokens + j0 < n) to[0] = __float2bfloat16(e0);
-        if (tile * kTokens + j0 + 1 < n) to[1] = __float2bfloat16(e1);
+        if (head0 + head < H && tile * kTokens + j0 < n) to[0] = __float2bfloat16(e0);
+        if (head0 + head < H && tile * kTokens + j0 + 1 < n) to[1] = __float2bfloat16(e1);
       }
     }
     __syncthreads();
@@ -192,7 +192,7 @@ __global__ void __launch_bounds__(Share<kHeads>::kThreads)
 #pragma unroll
       for (int r = 0; r < 2; ++r) {
         const int head = mine * 16 + group + 8 * r;
-        for (int j = part; j < n; j += 4) {
+        for (int j = part; head0 + head < H && j < n; j += 4) {
           gpu::bf16& p = trace[(static_cast<size_t>(m) * H + head0 + head) * kDsaMaxAttend + j];
           p = __float2bfloat16(__bfloat162float(p) * expf(largest[j / kTokens * kHeads + head] - top[mine][r]) / total[mine][r]);
         }
@@ -204,6 +204,7 @@ __global__ void __launch_bounds__(Share<kHeads>::kThreads)
     for (int r = 0; r < 2; ++r) {
       const int head = f * 16 + group + 8 * r;
       const float all = total[f][r];
+      if (head0 + head >= H) continue;
 #pragma unroll
       for (int d = 0; d < F::kNF; ++d)
         *reinterpret_cast<gpu::bf16x2*>(o_lat + q0 + static_cast<size_t>(head) * kMlaLatent + warp * F::kDims + d * 8 + pair) =
@@ -223,7 +224,7 @@ void launch(const gpu::bf16* q_abs, const gpu::bf16* latent, const int* sel, int
     return true;
   }();
   (void)ready;
-  launch_kernel("glm53_matrix_attend", attend_matrix_kernel<kHeads, kTrace>, dim3(heads / kHeads, M), dim3(F::kThreads),
+  launch_kernel("glm53_matrix_attend", attend_matrix_kernel<kHeads, kTrace>, dim3((heads - 1) / kHeads + 1, M), dim3(F::kThreads),
                 bytes, s, q_abs, latent, sel, heads, o_lat, trace);
 }
 
@@ -231,9 +232,8 @@ void launch(const gpu::bf16* q_abs, const gpu::bf16* latent, const int* sel, int
 
 void attend(const gpu::bf16* q_abs, const gpu::bf16* latent, const int* sel, int M, int heads, gpu::bf16* o_lat,
             gpu::Stream s, gpu::bf16* trace) {
-  if (M < 1 || M > 65535 || heads < 1 || heads % 16)
-    throw std::invalid_argument("glm53 matrix attention: 1 to 65,535 rows, heads a multiple of 16");
-  const bool many = M >= kManyRows && heads % 32 == 0;
+  if (M < 1 || M > 65535 || heads < 1) throw std::invalid_argument("glm53 matrix attention: 1 to 65,535 rows, heads > 0");
+  const bool many = M >= kManyRows && heads > 16;
   if (trace)  // its scaling needs the room 16 more queries take; a head has the same bits in both forms
     launch<16, true>(q_abs, latent, sel, M, heads, o_lat, s, trace);
   else if (many)

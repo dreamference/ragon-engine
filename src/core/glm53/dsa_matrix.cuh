@@ -12,7 +12,7 @@
 namespace ragon::kernels::glm53::matrix {
 
 // o_lat [M][heads][512] BF16 for the absorbed queries q_abs [M][heads][512] over latent [capacity][512]; sel
-// [M][kDsaMaxAttend] ascending, -1 after the last, at least one each. M > 0, heads > 0 a multiple of 16.
+// [M][kDsaMaxAttend] ascending, -1 after the last, at least one each. M > 0, heads > 0.
 // trace (diagnosis only): [M][heads][kDsaMaxAttend] BF16, the weight of each selected token over their sum.
 void attend(const gpu::bf16* q_abs, const gpu::bf16* latent, const int* sel, int M, int heads, gpu::bf16* o_lat,
             gpu::Stream s, gpu::bf16* trace = nullptr);

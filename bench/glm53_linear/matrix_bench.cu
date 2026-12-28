@@ -3,6 +3,7 @@
 // Per shape and row count, median ms of N samples: the kernel that adds number by number (row kernel up to 15 rows,
 // blocked kernel from 16) with 16-bit weights and with 8-bit ones, the engine's drafter GEMM (gemm_bf16, 16 bits, F32
 // out), and the matrix-unit projections with 16 and with 8 bits. Then the sums over one piece on each box.
+// Every call takes the next of many copies of W, 512 MB (8 bits: 256 MB) in all: a step finds no W in the L2 cache.
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -46,7 +47,7 @@ template <typename Fn>
 double sample(Fn&& call, int calls) {
   checked(gpu::device_sync(), "before a sample");
   const auto t = std::chrono::steady_clock::now();
-  for (int i = 0; i < calls; ++i) call();
+  for (int i = 0; i < calls; ++i) call(i);
   checked(gpu::device_sync(), "a sample");
   return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count() / calls;
 }
@@ -72,7 +73,7 @@ int main(int argc, char** argv) {
   if (rows.empty()) rows = {512, 2048};
   const int most = *std::max_element(rows.begin(), rows.end());
   if (*std::min_element(rows.begin(), rows.end()) < 1 || most > 4096) return std::fprintf(stderr, "rows: 1 to 4096\n"), 2;
-  constexpr size_t kWeights = size_t(4096) * 16384;
+  constexpr size_t kWeights = size_t(4096) * 16384, kCopies = 4;
   const size_t inputs = size_t(most) * 16384;
   std::vector<uint16_t> h(std::max(kWeights, inputs));
   std::mt19937 rng(7);
@@ -80,11 +81,12 @@ int main(int argc, char** argv) {
   gpu::bf16 *x, *w;
   int8_t* q;
   float *s, *y;
-  checked(gpu::device_alloc(&x, inputs * 2), "x"), checked(gpu::device_alloc(&w, kWeights * 2), "w");
-  checked(gpu::device_alloc(&q, kWeights), "q"), checked(gpu::device_alloc(&s, 16384 * 4), "s");
+  checked(gpu::device_alloc(&x, inputs * 2), "x"), checked(gpu::device_alloc(&w, kCopies * kWeights * 2), "w");
+  checked(gpu::device_alloc(&q, kCopies * kWeights), "q"), checked(gpu::device_alloc(&s, 16384 * 4), "s");
   checked(gpu::device_alloc(&y, inputs * 4), "y");
   checked(gpu::memcpy_sync(x, h.data(), inputs * 2, gpu::kH2D), "x");
-  checked(gpu::memcpy_sync(w, h.data(), kWeights * 2, gpu::kH2D), "w");
+  for (size_t c = 0; c < kCopies; ++c)
+    checked(gpu::memcpy_sync(w + c * kWeights, h.data(), kWeights * 2, gpu::kH2D), "w");
   for (const int M : rows) {
     std::printf("%d rows, ms a call\n%-15s%6s%6s", M, "", "N", "K");
     for (const char* n : kNames) std::printf("%13s", n);
@@ -92,16 +94,19 @@ int main(int argc, char** argv) {
     double box[2][kForms] = {};
     for (const Shape& c : kShapes) {
       const int N = c.N, K = c.K;
-      g::w8_pack(w, N, K, q, s, nullptr);
-      const g::W8 w8{q, s};
+      const size_t one = size_t(N) * K, copies = kCopies * kWeights / one;
+      const auto wide = [&](int i) { return w + i % copies * one; };
+      for (size_t c = 0; c < copies; ++c) g::w8_pack(w, N, K, q + c * one, s, nullptr);
+      const auto w8 = [&](int i) { return g::W8{q + i % copies * one, s}; };
       auto* out = reinterpret_cast<gpu::bf16*>(y);
       const double t[kForms] = {
-          median_ms([&] { g::blocked::chosen(M, N, K) ? g::blocked::linear_bf16(x, M, w, N, K, out, nullptr)
-                                                    : g::linear_bf16(x, M, w, N, K, out, nullptr); }, reps),
-          median_ms([&] { g::linear_bf16(x, M, w8, N, K, out, nullptr); }, reps),
-          median_ms([&] { ragon::kernels::gemm_bf16(x, M, w, y, N, K, nullptr); }, reps),
-          median_ms([&] { g::matrix::linear_bf16(x, M, w, N, K, out, nullptr); }, reps),
-          median_ms([&] { g::matrix::linear_bf16(x, M, w8, N, K, out, nullptr); }, reps)};
+          median_ms([&](int i) { g::blocked::chosen(M, N, K) ? g::blocked::linear_bf16(x, M, wide(i), N, K, out, nullptr)
+                                                          : g::linear_bf16(x, M, wide(i), N, K, out, nullptr); }, reps),
+          median_ms([&](int i) { g::blocked::chosen(M, N, K) ? g::blocked::linear_bf16(x, M, w8(i), N, K, out, nullptr)
+                                                          : g::linear_bf16(x, M, w8(i), N, K, out, nullptr); }, reps),
+          median_ms([&](int i) { ragon::kernels::gemm_bf16(x, M, wide(i), y, N, K, nullptr); }, reps),
+          median_ms([&](int i) { g::matrix::linear_bf16(x, M, wide(i), N, K, out, nullptr); }, reps),
+          median_ms([&](int i) { g::matrix::linear_bf16(x, M, w8(i), N, K, out, nullptr); }, reps)};
       std::printf("%-15s%6d%6d", c.name, N, K);
       for (int f = 0; f < kForms; ++f) {
         std::printf("%13.4f", t[f]);

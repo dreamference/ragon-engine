@@ -20,6 +20,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "core/glm53/dsa.cuh"
@@ -31,7 +32,8 @@ namespace g = ragon::kernels::glm53;
 
 namespace {
 
-constexpr int kHeads = 64, kDim = g::kMlaLatent, kMost = g::kDsaMaxAttend, kCapacity = 4096;
+int kHeads = 64;  // of the case under test
+constexpr int kDim = g::kMlaLatent, kMost = g::kDsaMaxAttend, kCapacity = 4096;
 
 float from_bf16(uint16_t b) { return std::bit_cast<float>(uint32_t(b) << 16); }
 uint16_t to_bf16(float f) {
@@ -184,7 +186,9 @@ bool say(const char* what, int M, bool ok) {
 bool check_all() {
   std::mt19937 rng(5113);
   bool ok = true;
-  for (const int M : {1, 9, 50}) {
+  for (const auto [M, heads] : {std::pair{1, 64}, {9, 64}, {50, 64}, {9, 3}, {50, 33}}) {
+    kHeads = heads;
+    std::printf("%d heads\n", heads);
     std::vector<uint16_t> want;
     const Case alike = alike_case(M, rng, want);
     ok &= say("equal weights", M, run(alike, 0, M) == want);
@@ -211,9 +215,9 @@ bool check_all() {
     Case lost = alike_case(M, rng, want);
     lost.sel[2050] = -1;
     ok &= say("fault: last token lost", M, run(lost, 0, M) != want);
-    Case heads = chosen_case(M, rng, want);
-    std::swap_ranges(heads.q.begin(), heads.q.begin() + kDim, heads.q.begin() + 17 * kDim);
-    ok &= say("fault: two heads swapped", M, run(heads, 0, M) != want);
+    Case swapped = chosen_case(M, rng, want);
+    std::swap_ranges(swapped.q.begin(), swapped.q.begin() + kDim, swapped.q.begin() + (kHeads - 1) * kDim);
+    ok &= say("fault: two heads swapped", M, run(swapped, 0, M) != want);
   }
   return ok;
 }

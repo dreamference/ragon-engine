@@ -1,10 +1,12 @@
 // The projections' matrix-unit kernels (linear_matrix.hpp has the rule).
 //
-// Tiling: 8 warps compute BM rows x BN columns, 256 x 128 for prompt pieces and 16 x 256 for few rows, through two
-// pipeline stages of 64 values of K. The copy engine (TMA) brings a stage's rows of x, and of a BF16 W, into shared
-// memory, swizzled so that no ldmatrix phase meets a bank conflict and zero-filled past the last row. It cannot
-// convert, so the threads load an 8-bit W themselves: each stage's integers are read into registers while the stage
-// before it multiplies, then written to shared memory as BF16.
+// Tiling: a block computes BM rows x BN columns through pipeline stages of 64 values of K. Prompt pieces: 256 x 128, 8
+// warps, two stages. Few rows: 16 x 32, two warps, eight stages, because there W's way from memory is the time: many small
+// blocks fill every processor, and eight stages under way hide the memory's latency from a narrow W.
+// The copy engine (TMA) brings a stage's rows of x, and of a BF16 W, into shared memory, swizzled so that no ldmatrix
+// phase meets a bank conflict and zero-filled past the last row. It cannot convert, so the threads load an 8-bit W
+// themselves: integers are read into registers while earlier stages multiply, then written to one of two places in shared
+// memory as BF16.
 //
 // An integer q of [-127, 127] becomes BF16 without a conversion instruction and without rounding: 128 + (q & 127) and
 // 128 or 256 (by q's sign) are BF16 bit patterns made with a mask each, and their difference is q.
@@ -25,22 +27,24 @@
 namespace ragon::kernels::glm53::matrix {
 namespace {
 
-constexpr int kThreads = 256, kStages = 2;
 constexpr int kRowBytes = kStageK * 2;  // a row of a stage in shared memory
 constexpr int kGroup = 4;               // row tiles whose blocks run side by side and share W's tiles in L2
 
-// 8 warps, WM along the rows x WN along the columns.
-template <int BM_, int BN_, int WM_>
+// WM warps along the rows x WN along the columns; an 8-bit W is read kAhead stages before its turn.
+template <int BM_, int BN_, int WM_, int WN_, int kStages_, int kAhead_>
 struct Form {
-  static constexpr int BM = BM_, BN = BN_, WM = WM_, WN = 8 / WM_;
+  static constexpr int BM = BM_, BN = BN_, WM = WM_, WN = WN_, kStages = kStages_, kAhead = kAhead_;
+  static constexpr int kThreads = WM * WN * 32;
   static constexpr int kRowsW = BM / WM, kColsW = BN / WN;    // a warp's share
   static constexpr int kMF = kRowsW / 16, kNF = kColsW / 8;   // its m16n8 tiles
-  static constexpr int kBytesA = BM * kRowBytes, kBytesB = BN * kRowBytes, kBytes = kBytesA + kBytesB;
-  static constexpr int kSmem = kStages * kBytes + 1024 + 16 * kStages;  // the tiles, their alignment, the barriers
+  static constexpr int kBytesA = BM * kRowBytes, kBytesB = BN * kRowBytes, kAllA = kStages * kBytesA;
+  static constexpr int slots(bool ints) { return ints ? 2 : kStages; }  // of W
+  static constexpr int tiles(bool ints) { return kAllA + slots(ints) * kBytesB; }
+  static constexpr int smem(bool ints) { return tiles(ints) + 1024 + 16 * kStages; }  // + alignment, barriers
   static_assert(kRowsW % 16 == 0 && kColsW % 16 == 0 && kBytesA % 1024 == 0 && kBytesB % 1024 == 0);
 };
-using Wide = Form<kWideRows, 128, 4>;
-using Few = Form<kFewRows, 256, 1>;
+using Wide = Form<kWideRows, 128, 4, 2, 2, 1>;
+using Few = Form<kFewRows, 32, 1, 2, 8, 8>;
 
 // Byte offset in a tile, as the copy engine's 128-byte swizzle lays it.
 __device__ __forceinline__ int at_unit(int row, int unit) { return swizzled(row, unit, kRowBytes); }
@@ -80,29 +84,29 @@ __device__ __forceinline__ uint32_t to_bf16(uint32_t v, uint32_t sel) {
 // One thread's share of a stage's 8-bit W: kPieces times 16 integers.
 template <typename F>
 struct Ints {
-  static constexpr int kPieces = F::BN * 4 / kThreads;
+  static constexpr int kPieces = F::BN * 4 / F::kThreads;
   const uint8_t* from[kPieces];
   int to[2 * kPieces];
-  uint4 held[kPieces];
+  uint4 held[F::kAhead][kPieces];
 
   // A column past N repeats the last one; its sums are not stored.
   __device__ __forceinline__ Ints(const W8& w, int N, int K, int col0) {
 #pragma unroll
     for (int p = 0; p < kPieces; ++p) {
-      const int i = threadIdx.x + p * kThreads, row = i >> 2, unit = i & 3;
+      const int i = threadIdx.x + p * F::kThreads, row = i >> 2, unit = i & 3;
       from[p] = reinterpret_cast<const uint8_t*>(w.q) + static_cast<size_t>(min(col0 + row, N - 1)) * K + unit * 16;
       to[2 * p] = at_unit(row, 2 * unit);
       to[2 * p + 1] = at_unit(row, 2 * unit + 1);
     }
   }
-  __device__ __forceinline__ void load(int stage) {
+  __device__ __forceinline__ void load(int stage, int place) {
 #pragma unroll
-    for (int p = 0; p < kPieces; ++p) held[p] = *reinterpret_cast<const uint4*>(from[p] + stage * kStageK);
+    for (int p = 0; p < kPieces; ++p) held[place][p] = *reinterpret_cast<const uint4*>(from[p] + stage * kStageK);
   }
-  __device__ __forceinline__ void store(unsigned char* tile) const {
+  __device__ __forceinline__ void store(unsigned char* tile, int place) const {
 #pragma unroll
     for (int p = 0; p < kPieces; ++p) {
-      const uint4 v = held[p];
+      const uint4 v = held[place][p];
       *reinterpret_cast<uint4*>(tile + to[2 * p]) =
           make_uint4(to_bf16(v.x, 0x4140u), to_bf16(v.x, 0x4342u), to_bf16(v.y, 0x4140u), to_bf16(v.y, 0x4342u));
       *reinterpret_cast<uint4*>(tile + to[2 * p + 1]) =
@@ -121,10 +125,11 @@ __device__ __forceinline__ void put(gpu::bf16* p, float a, float b) {
 
 // tx, tw: x and a BF16 W as tensor maps (an 8-bit W leaves tw unused).
 template <typename F, typename WT, typename OutT>
-__global__ void __launch_bounds__(kThreads)
+__global__ void __launch_bounds__(F::kThreads)
     matrix_kernel(const __grid_constant__ CUtensorMap tx, const __grid_constant__ CUtensorMap tw, const WT w, int M, int N,
                   int K, OutT* __restrict__ y) {
   constexpr bool kInts = std::is_same_v<WT, W8>;
+  constexpr int kStages = F::kStages, kAhead = F::kAhead, kSlots = F::slots(kInts);
   pdl_begin();
   extern __shared__ unsigned char smem_raw[];
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, wm = warp / F::WN, wn = warp % F::WN;
@@ -135,7 +140,7 @@ __global__ void __launch_bounds__(kThreads)
 
   const uint32_t raw = smem_addr(smem_raw), base = (raw + 1023u) & ~1023u;  // the swizzle repeats every 1,024 bytes
   unsigned char* const tiles = smem_raw + (base - raw);
-  const uint32_t full = base + kStages * F::kBytes, empty = full + 8 * kStages;
+  const uint32_t full = base + F::tiles(kInts), empty = full + 8 * kStages;
   const int stages = K / kStageK;
   if (tid == 0) {
 #pragma unroll
@@ -145,10 +150,10 @@ __global__ void __launch_bounds__(kThreads)
   __syncthreads();
   const auto issue = [&](int stage) {  // thread 0 alone
     const int slot = stage % kStages;
-    const uint32_t dst = base + slot * F::kBytes, bar = full + 8 * slot;
-    bar_expect(bar, kInts ? F::kBytesA : F::kBytes);
-    copy_tile(dst, &tx, stage * kStageK, row0, bar);
-    if constexpr (!kInts) copy_tile(dst + F::kBytesA, &tw, stage * kStageK, col0, bar);
+    const uint32_t bar = full + 8 * slot;
+    bar_expect(bar, kInts ? F::kBytesA : F::kBytesA + F::kBytesB);
+    copy_tile(base + slot * F::kBytesA, &tx, stage * kStageK, row0, bar);
+    if constexpr (!kInts) copy_tile(base + F::kAllA + slot * F::kBytesB, &tw, stage * kStageK, col0, bar);
   };
   if (tid == 0)
     for (int s = 0; s < kStages && s < stages; ++s) issue(s);
@@ -158,14 +163,15 @@ __global__ void __launch_bounds__(kThreads)
   const int b_row = wn * F::kColsW + (lane & 7) + ((lane >> 4) << 3), b_unit = (lane >> 3) & 1;
   // A stage's sums, k ascending; fragments of the next 16 values load while these multiply.
   const auto multiply = [&](int stage) {
-    const uint32_t at = base + (stage % kStages) * F::kBytes;
+    const uint32_t at_a = base + stage % kStages * F::kBytesA;
+    const uint32_t at_b = base + F::kAllA + stage % kSlots * F::kBytesB;
     uint32_t a[2][F::kMF][4], b[2][F::kNF / 2][4];
     const auto fragments = [&](int kk) {
 #pragma unroll
-      for (int m = 0; m < F::kMF; ++m) ldmatrix(a[kk & 1][m], at + at_unit(a_row + m * 16, kk * 2 + a_unit));
+      for (int m = 0; m < F::kMF; ++m) ldmatrix(a[kk & 1][m], at_a + at_unit(a_row + m * 16, kk * 2 + a_unit));
 #pragma unroll
       for (int n = 0; n < F::kNF / 2; ++n)
-        ldmatrix(b[kk & 1][n], at + F::kBytesA + at_unit(b_row + n * 16, kk * 2 + b_unit));
+        ldmatrix(b[kk & 1][n], at_b + at_unit(b_row + n * 16, kk * 2 + b_unit));
     };
     fragments(0);
 #pragma unroll
@@ -181,17 +187,23 @@ __global__ void __launch_bounds__(kThreads)
 
   if constexpr (kInts) {
     // One block barrier a stage. Behind it this stage's W is written and the stage before is multiplied, so that one's
-    // slot takes the next stage's x, and at the next turn its W.
+    // slot takes the next x still to come, and in its turn a W.
     Ints<F> ints(w, N, K, col0);
-    ints.load(0);
-    for (int stage = 0; stage < stages; ++stage) {
-      ints.store(tiles + (stage % kStages) * F::kBytes + F::kBytesA);
-      if (stage + 1 < stages) ints.load(stage + 1);
-      __syncthreads();
-      if (tid == 0 && stage + 1 >= kStages && stage + 1 < stages) issue(stage + 1);
-      bar_wait(full + 8 * (stage % kStages), (stage / kStages) & 1);
-      multiply(stage);
-    }
+#pragma unroll
+    for (int p = 0; p < kAhead; ++p)
+      if (p < stages) ints.load(p, p);
+    for (int turn = 0; turn < stages; turn += kAhead)
+#pragma unroll
+      for (int p = 0; p < kAhead; ++p) {  // unrolled, so that the integers' place is a set of registers
+        const int stage = turn + p;
+        if (stage >= stages) break;
+        ints.store(tiles + F::kAllA + stage % kSlots * F::kBytesB, p);
+        if (stage + kAhead < stages) ints.load(stage + kAhead, p);
+        __syncthreads();
+        if (tid == 0 && stage > 0 && stage - 1 + kStages < stages) issue(stage - 1 + kStages);
+        bar_wait(full + 8 * (stage % kStages), (stage / kStages) & 1);
+        multiply(stage);
+      }
   } else {
     for (int stage = 0; stage < stages; ++stage) {
       const int slot = stage % kStages, turn = (stage / kStages) & 1;
@@ -247,7 +259,7 @@ template <typename F, typename WT, typename OutT>
 void launch(const char* what, const gpu::bf16* x, int M, const WT& w, int N, int K, OutT* y, gpu::Stream s) {
   static const bool ready = [] {
     const cudaError_t e = cudaFuncSetAttribute(matrix_kernel<F, WT, OutT>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                               F::kSmem);
+                                               F::smem(std::is_same_v<WT, W8>));
     if (e != cudaSuccess) gpu::throw_error(e, "glm53 matrix projection: shared memory");
     return true;
   }();
@@ -257,8 +269,8 @@ void launch(const char* what, const gpu::bf16* x, int M, const WT& w, int N, int
   if constexpr (!std::is_same_v<WT, W8>) tw = tensor_map(w, N, K, F::BN);
   const int64_t blocks = (int64_t(M - 1) / F::BM + 1) * (int64_t(N - 1) / F::BN + 1);
   if (blocks > INT_MAX) throw std::invalid_argument("glm53 matrix projection: too many blocks");
-  launch_kernel(what, matrix_kernel<F, WT, OutT>, dim3(unsigned(blocks)), dim3(kThreads), F::kSmem, s, tx, tw, w, M, N, K,
-                y);
+  launch_kernel(what, matrix_kernel<F, WT, OutT>, dim3(unsigned(blocks)), dim3(F::kThreads),
+                F::smem(std::is_same_v<WT, W8>), s, tx, tw, w, M, N, K, y);
 }
 
 const void* values(const gpu::bf16* w) { return w; }
