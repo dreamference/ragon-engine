@@ -5,6 +5,7 @@
 
 #include "core/launch.cuh"
 
+#include <climits>
 #include <stdexcept>
 #include <string>
 
@@ -73,8 +74,9 @@ __global__ void embed_kernel(const int* __restrict__ tokens, const WT embed, int
 }
 
 void check(int M, int N, int K, const char* what) {
-  if (M <= 0 || N <= 0 || K <= 0 || K % 8)
-    throw std::invalid_argument(std::string("glm53 ") + what + ": M, N > 0 and K % 8 == 0");
+  constexpr int top = INT_MAX - 256;  // the last step of a loop over M, N or K must not pass INT_MAX
+  if (M <= 0 || N <= 0 || K <= 0 || K % 8 || M > top || N > top || K > top)
+    throw std::invalid_argument(std::string("glm53 ") + what + ": M, N > 0, K % 8 == 0, all below 2^31 - 256");
 }
 
 template <typename OutT, typename WT>

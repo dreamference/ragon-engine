@@ -2,6 +2,7 @@
 // are named where it happens (modeling_glm5_next.py: Glm5NextTextTopkRouter, Glm5NextTextExperts, Glm5NextTextMLP,
 // Glm5NextTextMoE).
 #include "core/glm53/moe.cuh"
+#include "core/glm53/project.cuh"
 
 #include <cuda_fp8.h>
 
@@ -9,7 +10,6 @@
 #include <stdexcept>
 #include <string>
 
-#include "core/glm53/linear_blocked.cuh"
 #include "core/launch.cuh"
 
 namespace ragon::kernels::glm53 {
