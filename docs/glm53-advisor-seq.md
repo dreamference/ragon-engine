@@ -174,37 +174,26 @@ mismatch is a bug and closes the link.
 
 ### What a start needs
 
-A stage of the pair loads only when `available - cold + parked - plan >= 10,240 MiB`; otherwise it exits with code 75 and says how
+A stage of the pair loads only when `available - cold - plan >= 10,240 MiB`; otherwise it exits with code 75 and says how
 much is missing. While it loads and serves it exits with the same code once MemAvailable alone is below 8,192 MiB.
 
 - `available` is MemAvailable.
 - `cold` is what filling the file cache still takes off MemAvailable: the zones' low watermarks (3,515 MiB on a DGX Spark
   with `vm.min_free_kbytes` 1048576 and `vm.watermark_scale_factor` 200) less half of the file cache, at least 0. Both
   figures of `/proc/meminfo` come from one read; the watermarks are read before and after it, and the higher counts.
-- `parked` is the free memory in the kernel's lists per CPU (every `count:` of `/proc/zoneinfo`), at most 2,048 MiB of it.
-  Freed pages wait there for the next allocation on that CPU, and neither MemFree nor MemAvailable counts them. A box that
-  has run for a while has 1,900 to 2,800 MiB in them, one whose lists were just emptied under 1,000. They fill and empty
-  while a stage runs, and MemAvailable then falls or rises by as much with nothing taken or given back; the sum of the two
-  stays. They are read with the watermarks, before and after, and the lower counts. A kernel that does not print them gives 0.
-- The credit for `parked` is an estimate for the host as a whole, not memory that every request can have. A request cannot use
-  pages in another CPU's list, in a zone or on a node it may not take from, or in smaller pieces than it asks for, unless the
-  kernel first moves them back to the common free pages. The kernel does that in some cases only. A request that may not wait,
-  that is tried once, or whose search for memory to reclaim finds none can fail with these pages still in the lists. The GPU
-  driver makes requests of these kinds too.
-- Programs that read MemAvailable alone do not see that memory. earlyoom is one, and stops other programs at 5 % (6,227 MiB
-  on a DGX Spark), so the stage's own limit of 8,192 MiB stays on MemAvailable alone. That is why no more than 2,048 MiB
-  (10,240 less 8,192) of the lists count at a start: it is the largest credit that keeps the projected MemAvailable at 8,192
-  when the start fits exactly and the lists stay as they are. After such a start one more MiB in the lists can end the stage
-  with code 75. With a smaller credit, or a plan that is not used in full, the lists can grow by that much more first.
+- Pages in the kernel's per-CPU free lists are candidates for reclaim. When they could cover a shortfall, the
+  Linux start requests a VM statistics refresh if permitted and samples again while the kernel returns pages.
+  It credits only the pages that appear in a new MemAvailable reading. A refused refresh or a list that stays
+  full leaves the same reserve requirement in force.
 - `plan` is the weights, the load's staging, the scratch, the conversations, the reuse store, 1,008 MiB on box 0 and
   1,214 MiB on box 1 for what the lists per CPU grow by while the stage loads and works (`lists_grow_mb`; Linux only)
   and the GPU runtime's own memory. The stage takes the memory of every conversation it plans for as it loads, and an
   `OPEN` takes none: 1.4 GB of openings on a full box made the kernel raise its low watermark by 3,324 and 4,526 MiB in
   two of nine starts, and `MemAvailable` leaves the raise out.
-  Each side is counted in whole MiB, the plan and `cold` rounded up, `available` and `parked` down.
+  Each side is counted in whole MiB, the plan and `cold` rounded up, `available` rounded down.
 
 MiB available that the program asks for, at the cut 24, chunks of 512 and 65,536 tokens (`glm53_pair_starts` checks the
-first column), less `parked`. "Full" is a file cache of at least twice the low watermarks, "empty" none.
+first column). "Full" is a file cache of at least twice the low watermarks, "empty" none.
 
 | Weights | Box | Arm | Full | Empty |
 |---|---|---|---|---|
