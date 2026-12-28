@@ -147,7 +147,7 @@ bool check_project(int M, int N, int K, std::mt19937& rng) {
     using F = Kernels<Out>;
     const auto want = output<Out>(M, N, kWantFill, [&](Out* y) { F::row(x, M, w, N, K, y, nullptr); });
     const auto same = [&](auto&& call) { return output<Out>(M, N, kGotFill, call) == want; };
-    bool good = N > 524280 ? throws_invalid([&] { F::blocked(x, M, w, N, K, static_cast<Out*>(nullptr), nullptr); })
+    bool good = N > 1048560 ? throws_invalid([&] { F::blocked(x, M, w, N, K, static_cast<Out*>(nullptr), nullptr); })
                            : same([&](Out* y) { F::blocked(x, M, w, N, K, y, nullptr); });
     good &= same([&](Out* y) { F::project(x, M, w, N, K, y, nullptr); });
     return good & same([&](Out* y) {
@@ -195,15 +195,18 @@ bool check_projections(const WT& none) {
   std::mt19937 rng(534);
   bool ok = check_refused_read();
   int cases = 0;
-  // Rows around the cutoff (16), a thread block (32 rows) and a prompt's last chunk (41,236 = 80 x 512 + 276).
+  // Rows around the cutoff (16), a thread block (16 rows) and a prompt's last chunk (41,236 = 80 x 512 + 276).
   for (int M : {1, 4, 15, 16, 17, 31, 32, 33, 276})
-    for (int N : {7, 8, 9})
+    for (int N : {7, 8, 9, 16, 17})
       for (int K : {8, 248, 256, 264}) ++cases, ok &= check_project<WT>(M, N, K, rng);
   for (const auto [N, K] : kModelShapes) ++cases, ok &= check_project<WT>(16, N, K, rng);
   for (const auto [N, K] : {std::pair{4096, 8192}, {4096, 16384}, {8192, 128}, {288, 4096}})
     ++cases, ok &= check_project<WT>(33, N, K, rng);
+  // Several launches in one call: 1,024 + 17 rows at K 8192, 2 x 512 + 1 at K 16384.
+  ++cases, ok &= check_project<WT>(1041, 17, 8192, rng);
+  ++cases, ok &= check_project<WT>(1025, 17, 16384, rng);
   // One past each width limit, and the launch grid's limit, at a row count the blocked kernel takes.
-  for (const auto [N, K] : {std::pair{16384, 8}, {16385, 8}, {8, 16384}, {8, 16392}, {524280, 8}, {524281, 8}})
+  for (const auto [N, K] : {std::pair{16384, 8}, {16385, 8}, {8, 16384}, {8, 16392}, {1048560, 8}, {1048561, 8}})
     ++cases, ok &= check_project<WT>(16, N, K, rng);
   std::printf("project %s: %d cases %s\n", Stored<WT>::name, cases, ok ? "ok" : "FAIL");
   for (const auto& d : {std::array{0, 8, 8}, {8, 0, 8}, {8, 8, 0}, {-8, 8, 8}, {8, 8, 12}, {8, 8, INT_MAX - 7},
@@ -222,14 +225,15 @@ bool check_launches(bool blocked_skipped) {
     bool blocked;
   };
   std::vector<Call> calls = {{16, 16384, 8, true},   {16, 16385, 8, false},  {16, 8, 16384, true},  {16, 8, 16392, false},
-                             {16, 524280, 8, false}, {16, 524281, 8, false}, {276, 288, 4096, true}, {512, 32, 4096, true}};
+                             {16, 1048560, 8, false}, {16, 1048561, 8, false}, {276, 288, 4096, true},
+                             {512, 32, 4096, true}};
   for (const auto [N, K] : kModelShapes)
     for (int M : {1, 4, 15, 16}) calls.push_back({M, N, K, M >= 16});
   std::mt19937 rng(535);
   const auto hx = hard_bf16(1, 512 * 4096, false, rng), hw = hard_bf16(1, size_t(4096) * 16384, true, rng);
   auto* x = on_device(hx);
   // As many rows as the widest call has columns, for the 8-bit form's scales.
-  Stored<WT> store(hw, 524288, 128);
+  Stored<WT> store(hw, 1048576, 64);
   const WT w = store.view();
   bool ok = true;
   for (const Call& c : calls) {
@@ -240,7 +244,7 @@ bool check_launches(bool blocked_skipped) {
         return !std::all_of(h.begin(), h.end(), [](char b) { return b == char(kGotFill); });
       };
       bool right = ran([&](Out* y) { F::row(x, c.M, w, c.N, c.K, y, nullptr); }) == blocked_skipped;
-      if (c.N <= 524280)
+      if (c.N <= 1048560)
         right &= ran([&](Out* y) { F::blocked(x, c.M, w, c.N, c.K, y, nullptr); }) == !blocked_skipped;
       return right & (ran([&](Out* y) { F::project(x, c.M, w, c.N, c.K, y, nullptr); }) == (c.blocked != blocked_skipped));
     });
