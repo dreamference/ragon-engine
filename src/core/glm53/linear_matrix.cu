@@ -65,6 +65,13 @@ __device__ __forceinline__ void bar_wait(uint32_t bar, int parity) {
       "mbarrier.try_wait.parity.shared::cta.b64 ready, [%0], %1;\n\t"
       "@!ready bra AGAIN;\n\t}" ::"r"(bar), "r"(parity) : "memory");
 }
+__device__ __forceinline__ void copy_rows(uint32_t dst, const CUtensorMap* map, int k, int head, int row, uint32_t bar) {
+  asm volatile(
+      "cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3, %4}], [%5];" ::"r"(
+          dst),
+      "l"(reinterpret_cast<uint64_t>(map)), "r"(k), "r"(head), "r"(row), "r"(bar)
+      : "memory");
+}
 __device__ __forceinline__ void copy_tile(uint32_t dst, const CUtensorMap* map, int k, int row, uint32_t bar) {
   asm volatile(
       "cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];" ::"r"(
@@ -90,11 +97,11 @@ struct Ints {
   uint4 held[F::kAhead][kPieces];
 
   // A column past N repeats the last one; its sums are not stored.
-  __device__ __forceinline__ Ints(const W8& w, int N, int K, int col0) {
+  __device__ __forceinline__ Ints(const W8& w, int w0, int N, int K, int col0) {
 #pragma unroll
     for (int p = 0; p < kPieces; ++p) {
       const int i = threadIdx.x + p * F::kThreads, row = i >> 2, unit = i & 3;
-      from[p] = reinterpret_cast<const uint8_t*>(w.q) + static_cast<size_t>(min(col0 + row, N - 1)) * K + unit * 16;
+      from[p] = reinterpret_cast<const uint8_t*>(w.q) + static_cast<size_t>(w0 + min(col0 + row, N - 1)) * K + unit * 16;
       to[2 * p] = at_unit(row, 2 * unit);
       to[2 * p + 1] = at_unit(row, 2 * unit + 1);
     }
@@ -123,11 +130,17 @@ __device__ __forceinline__ void put(gpu::bf16* p, float a, float b) {
   *reinterpret_cast<gpu::bf16x2*>(p) = __floats2bfloat162_rn(a, b);
 }
 
-// tx, tw: x and a BF16 W as tensor maps (an 8-bit W leaves tw unused).
+// One product a head (a projection has one head): head h multiplies the rows x[m][h] by the N rows of W from
+// first + h * step on.
+struct Heads {
+  int count = 1, first = 0, step = 0;
+};
+
+// tx, tw: x [M][heads][K] and a BF16 W as tensor maps (an 8-bit W leaves tw unused). blockIdx.y is the head.
 template <typename F, typename WT, typename OutT>
 __global__ void __launch_bounds__(F::kThreads)
     matrix_kernel(const __grid_constant__ CUtensorMap tx, const __grid_constant__ CUtensorMap tw, const WT w, int M, int N,
-                  int K, OutT* __restrict__ y) {
+                  int K, const Heads heads, OutT* __restrict__ y) {
   constexpr bool kInts = std::is_same_v<WT, W8>;
   constexpr int kStages = F::kStages, kAhead = F::kAhead, kSlots = F::slots(kInts);
   pdl_begin();
@@ -137,6 +150,7 @@ __global__ void __launch_bounds__(F::kThreads)
   const int row_tiles = (M - 1) / F::BM + 1, col_tiles = (N - 1) / F::BN + 1, in_group = kGroup * col_tiles;
   const int first = blockIdx.x / in_group * kGroup, rows = min(row_tiles - first, kGroup), at = blockIdx.x % in_group;
   const int row0 = (first + at % rows) * F::BM, col0 = at / rows * F::BN;
+  const int head = blockIdx.y, w0 = heads.first + head * heads.step;
 
   const uint32_t raw = smem_addr(smem_raw), base = (raw + 1023u) & ~1023u;  // the swizzle repeats every 1,024 bytes
   unsigned char* const tiles = smem_raw + (base - raw);
@@ -152,8 +166,8 @@ __global__ void __launch_bounds__(F::kThreads)
     const int slot = stage % kStages;
     const uint32_t bar = full + 8 * slot;
     bar_expect(bar, kInts ? F::kBytesA : F::kBytesA + F::kBytesB);
-    copy_tile(base + slot * F::kBytesA, &tx, stage * kStageK, row0, bar);
-    if constexpr (!kInts) copy_tile(base + F::kAllA + slot * F::kBytesB, &tw, stage * kStageK, col0, bar);
+    copy_rows(base + slot * F::kBytesA, &tx, stage * kStageK, head, row0, bar);
+    if constexpr (!kInts) copy_tile(base + F::kAllA + slot * F::kBytesB, &tw, stage * kStageK, w0 + col0, bar);
   };
   if (tid == 0)
     for (int s = 0; s < kStages && s < stages; ++s) issue(s);
@@ -188,7 +202,7 @@ __global__ void __launch_bounds__(F::kThreads)
   if constexpr (kInts) {
     // One block barrier a stage. Behind it this stage's W is written and the stage before is multiplied, so that one's
     // slot takes the next x still to come, and in its turn a W.
-    Ints<F> ints(w, N, K, col0);
+    Ints<F> ints(w, w0, N, K, col0);
 #pragma unroll
     for (int p = 0; p < kAhead; ++p)
       if (p < stages) ints.load(p, p);
@@ -223,19 +237,19 @@ __global__ void __launch_bounds__(F::kThreads)
   for (int n = 0; n < F::kNF; ++n) {
     const int col = col0 + wn * F::kColsW + n * 8 + pair;
     if (col >= N) continue;  // N is even: the pair is inside or outside
-    const float s0 = scale(w, col), s1 = scale(w, col + 1);
+    const float s0 = scale(w, w0 + col), s1 = scale(w, w0 + col + 1);
 #pragma unroll
     for (int m = 0; m < F::kMF; ++m)
 #pragma unroll
       for (int h = 0; h < 2; ++h) {
         const int row = row0 + wm * F::kRowsW + m * 16 + group + 8 * h;
-        if (row < M) put(y + static_cast<size_t>(row) * N + col, acc[m][n][2 * h] * s0, acc[m][n][2 * h + 1] * s1);
+        if (row < M) put(y + (static_cast<size_t>(row) * heads.count + head) * N + col, acc[m][n][2 * h] * s0, acc[m][n][2 * h + 1] * s1);
       }
   }
 }
 
-// A row-major BF16 matrix [rows][K] for the copy engine, in tiles of tile_rows x 64.
-CUtensorMap tensor_map(const gpu::bf16* p, int rows, int K, int tile_rows) {
+// A BF16 array for the copy engine: [rows][K] in tiles of tile_rows x 64, or [rows][heads][K] in such tiles of one head.
+CUtensorMap tensor_map(const gpu::bf16* p, int rows, int heads, int K, int tile_rows) {
   static const auto encode = [] {
     void* fn = nullptr;
     cudaDriverEntryPointQueryResult q;
@@ -244,19 +258,22 @@ CUtensorMap tensor_map(const gpu::bf16* p, int rows, int K, int tile_rows) {
       throw std::runtime_error("glm53 matrix projection: cuTensorMapEncodeTiled not available");
     return reinterpret_cast<PFN_cuTensorMapEncodeTiled_v12000>(fn);
   }();
-  const cuuint64_t dims[2] = {cuuint64_t(K), cuuint64_t(rows)}, strides[1] = {cuuint64_t(K) * 2};
-  const cuuint32_t box[2] = {cuuint32_t(kStageK), cuuint32_t(tile_rows)}, step[2] = {1, 1};
+  const cuuint64_t line = cuuint64_t(K) * 2, dims[3] = {cuuint64_t(K), cuuint64_t(heads ? heads : rows), cuuint64_t(rows)};
+  const cuuint64_t strides[2] = {line, line * heads};
+  const cuuint32_t box[3] = {cuuint32_t(kStageK), cuuint32_t(heads ? 1 : tile_rows), cuuint32_t(tile_rows)};
+  const cuuint32_t step[3] = {1, 1, 1};
   CUtensorMap m;
-  const CUresult r = encode(&m, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, const_cast<gpu::bf16*>(p), dims, strides, box, step,
-                            CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
-                            CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+  const CUresult r = encode(&m, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, heads ? 3 : 2, const_cast<gpu::bf16*>(p), dims, strides,
+                            box, step, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
+                            CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
   if (r != CUDA_SUCCESS)
     throw std::runtime_error("glm53 matrix projection: cuTensorMapEncodeTiled failed: " + std::to_string(int(r)));
   return m;
 }
 
 template <typename F, typename WT, typename OutT>
-void launch(const char* what, const gpu::bf16* x, int M, const WT& w, int N, int K, OutT* y, gpu::Stream s) {
+void launch(const char* what, const gpu::bf16* x, int M, const WT& w, int N, int K, Heads heads, OutT* y,
+            gpu::Stream s) {
   static const bool ready = [] {
     const cudaError_t e = cudaFuncSetAttribute(matrix_kernel<F, WT, OutT>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                F::smem(std::is_same_v<WT, W8>));
@@ -264,26 +281,27 @@ void launch(const char* what, const gpu::bf16* x, int M, const WT& w, int N, int
     return true;
   }();
   (void)ready;
-  const CUtensorMap tx = tensor_map(x, M, K, F::BM);
+  const CUtensorMap tx = tensor_map(x, M, heads.count, K, F::BM);
   CUtensorMap tw = {};
-  if constexpr (!std::is_same_v<WT, W8>) tw = tensor_map(w, N, K, F::BN);
+  if constexpr (!std::is_same_v<WT, W8>) tw = tensor_map(w, heads.first + (heads.count - 1) * heads.step + N, 0, K, F::BN);
   const int64_t blocks = (int64_t(M - 1) / F::BM + 1) * (int64_t(N - 1) / F::BN + 1);
   if (blocks > INT_MAX) throw std::invalid_argument("glm53 matrix projection: too many blocks");
-  launch_kernel(what, matrix_kernel<F, WT, OutT>, dim3(unsigned(blocks)), dim3(F::kThreads),
-                F::smem(std::is_same_v<WT, W8>), s, tx, tw, w, M, N, K, y);
+  launch_kernel(what, matrix_kernel<F, WT, OutT>, dim3(unsigned(blocks), heads.count), dim3(F::kThreads),
+                F::smem(std::is_same_v<WT, W8>), s, tx, tw, w, M, N, K, heads, y);
 }
 
 const void* values(const gpu::bf16* w) { return w; }
 const void* values(const W8& w) { return w.q; }
 
 template <typename WT, typename OutT>
-void run(const char* what, const gpu::bf16* x, int M, const WT& w, int N, int K, OutT* y, gpu::Stream s) {
-  if (M < 1 || !takes(N, K))
-    throw std::invalid_argument("glm53 matrix projection: M > 0, N even and K % 64 == 0");
+void run(const char* what, const gpu::bf16* x, int M, const WT& w, int N, int K, OutT* y, gpu::Stream s,
+         Heads heads = {}) {
+  if (M < 1 || !takes(N, K) || heads.count < 1 || heads.count > 65535 || heads.first < 0 || heads.step < 0)
+    throw std::invalid_argument("glm53 matrix projection: M > 0, N even, K % 64 == 0 and 1 to 65,535 heads");
   if ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(values(w))) % 16)
     throw std::invalid_argument("glm53 matrix projection: x and W lie on 16 bytes");
-  if (M <= kFewRows) launch<Few>(what, x, M, w, N, K, y, s);
-  else launch<Wide>(what, x, M, w, N, K, y, s);
+  if (M <= kFewRows) launch<Few>(what, x, M, w, N, K, heads, y, s);
+  else launch<Wide>(what, x, M, w, N, K, heads, y, s);
 }
 
 }  // namespace
@@ -299,6 +317,15 @@ void linear_bf16_f32out(const gpu::bf16* x, int M, const gpu::bf16* w, int N, in
 }
 void linear_bf16_f32out(const gpu::bf16* x, int M, const W8& w, int N, int K, float* y, gpu::Stream s) {
   run("glm53_matrix_w8_f32", x, M, w, N, K, y, s);
+}
+
+void heads_bf16(const gpu::bf16* x, int M, int heads, const gpu::bf16* w, int first, int step, int N, int K, gpu::bf16* y,
+                gpu::Stream s) {
+  run("glm53_mla_expand", x, M, w, N, K, y, s, Heads{heads, first, step});
+}
+void heads_bf16(const gpu::bf16* x, int M, int heads, const W8& w, int first, int step, int N, int K, gpu::bf16* y,
+                gpu::Stream s) {
+  run("glm53_mla_expand_w8", x, M, w, N, K, y, s, Heads{heads, first, step});
 }
 
 }  // namespace ragon::kernels::glm53::matrix

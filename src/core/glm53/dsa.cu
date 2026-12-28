@@ -3,6 +3,7 @@
 // rows share the launch; the softmax is two-pass (exact maximum, then F32 sums in token order) for the same reason.
 #include "core/glm53/dsa.cuh"
 #include "core/glm53/dsa_matrix.cuh"
+#include "core/glm53/linear_matrix.cuh"
 
 #include "core/glm53/mhc.cuh"
 #include "backend/error.hpp"
@@ -257,47 +258,6 @@ __global__ void __launch_bounds__(kMlaLatent) absorb_kernel(const gpu::bf16* __r
     q_abs[(static_cast<size_t>(m0 + i) * H + h) * kMlaLatent + r] = __float2bfloat16(acc[i]);
 }
 
-// The 16 latent dims lane `lane` owns: r = half * 256 + lane * 8 + k (two 16-byte loads per row).
-__device__ __forceinline__ void load_row16(const gpu::bf16* c, int lane, float (&x)[16]) {
-#pragma unroll
-  for (int half = 0; half < 2; ++half) {
-    const uint4 raw = *reinterpret_cast<const uint4*>(c + half * (kMlaLatent / 2) + lane * 8);
-    const gpu::bf16* e = reinterpret_cast<const gpu::bf16*>(&raw);
-#pragma unroll
-    for (int k = 0; k < 8; ++k) x[half * 8 + k] = __bfloat162float(e[k]);
-  }
-}
-
-// out [M][H][256] = bf16(sum_r o_lat[m][h][r] kv_b[h*512 + 256 + e][r]). Block (head, 8 outputs e, 8 rows); a warp
-// per e, lanes over r in a fixed tree.
-template <typename WT>
-__global__ void __launch_bounds__(256) expand_kernel(const gpu::bf16* __restrict__ o_lat, const WT kv_b, int M, int H,
-                                                     gpu::bf16* __restrict__ out) {
-  pdl_begin();
-  __shared__ float os[kRows][kMlaLatent];
-  const int h = blockIdx.x, e = blockIdx.y * 8 + (threadIdx.x >> 5), m0 = blockIdx.z * kRows;
-  const int lane = threadIdx.x & 31, rows = min(kRows, M - m0);
-  for (int i = threadIdx.x; i < kRows * kMlaLatent; i += blockDim.x) {
-    const int mi = i / kMlaLatent, r = i % kMlaLatent;
-    os[mi][r] = mi < rows ? ld(o_lat + (static_cast<size_t>(m0 + mi) * H + h) * kMlaLatent + r) : 0.f;
-  }
-  __syncthreads();
-  const size_t row = static_cast<size_t>(h) * 2 * kMlaHeadDim + kMlaHeadDim + e;  // head h's value row e
-  float wr[16];  // the dims load_row16 gives this lane: r = half * 256 + lane * 8 + k
-#pragma unroll
-  for (int half = 0; half < 2; ++half)
-    w_load8(kv_b, row, kMlaLatent, half * (kMlaLatent / 2) + lane * 8, wr + half * 8);
-  for (int i = 0; i < rows; ++i) {
-    float v = 0.f;
-#pragma unroll
-    for (int half = 0; half < 2; ++half)
-#pragma unroll
-      for (int k = 0; k < 8; ++k) v += wr[half * 8 + k] * os[i][half * (kMlaLatent / 2) + lane * 8 + k];
-    v = warp_sum(v);
-    if (lane == 0) out[(static_cast<size_t>(m0 + i) * H + h) * kMlaHeadDim + e] = __float2bfloat16(v);
-  }
-}
-
 void need(bool ok, const char* what) {
   if (!ok) throw std::invalid_argument(std::string("glm53: ") + what);
 }
@@ -323,8 +283,8 @@ void attend(const gpu::bf16* q, const DsaCache& c, const int* sel, const WT& kv_
   launch_kernel(launch_name<WT>("glm53_mla_absorb", "glm53_mla_absorb_w8"), absorb_kernel<WT>, dim3(heads, tiles),
                 dim3(kMlaLatent), 0, s, q, kv_b, M, heads, q_abs);
   matrix::attend(q_abs, c.latent, sel, M, heads, o_lat, s, trace);
-  launch_kernel(launch_name<WT>("glm53_mla_expand", "glm53_mla_expand_w8"), expand_kernel<WT>,
-                dim3(heads, kMlaHeadDim / 8, tiles), dim3(256), 0, s, o_lat, kv_b, M, heads, out);
+  // out [M][H][256] = bf16(sum_r o_lat[m][h][r] kv_b[h*512 + 256 + e][r]): each head's value rows.
+  matrix::heads_bf16(o_lat, M, heads, kv_b, kMlaHeadDim, 2 * kMlaHeadDim, kMlaHeadDim, kMlaLatent, out, s);
 }
 
 }  // namespace

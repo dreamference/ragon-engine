@@ -12,6 +12,8 @@
 //
 // Row part: every row alone, in fours, in 16s and in 17s has the bits it has in the whole call.
 //
+// Heads: a product a head has the bits of the same rows and columns of one product of the whole matrix.
+//
 // Fault part: the same judges must reject a call with one wrong row, scale or slice; --faults runs these alone.
 #include <algorithm>
 #include <bit>
@@ -244,6 +246,35 @@ bool check_shape(int M, int N, int K, bool alone, std::mt19937& rng) {
   return ok;
 }
 
+// One product a head: head h of row m has the bits the whole matrix gives row m * heads + h at the head's own columns.
+bool check_heads(int M, int heads, int first, int step, int N, int K, std::mt19937& rng) {
+  bool ok = true;
+  const Case c = hard_case(M * heads, first + heads * step, K, rng);
+  const Device<uint16_t> x(c.x), w(c.w);
+  const Device<int8_t> q(c.q);
+  const Device<float> s(c.s);
+  const size_t n = size_t(M) * heads * N;
+  for (const bool ints : {false, true}) {
+    const auto whole = run<gpu::bf16>(c, ints, c.M);
+    std::vector<uint16_t> want(n + kTail, 0x5a5a), got(n + kTail);
+    const Device<uint16_t> y(want);
+    for (size_t i = 0; i < n; ++i) {
+      const size_t row = i / N, h = row % heads;
+      want[i] = whole[row * c.N + first + h * step + i % N];
+    }
+    const auto* xb = reinterpret_cast<const gpu::bf16*>(x.get());
+    auto* yb = reinterpret_cast<gpu::bf16*>(y.get());
+    if (ints) mx::heads_bf16(xb, M, heads, g::W8{q.get(), s.get()}, first, step, N, K, yb, nullptr);
+    else mx::heads_bf16(xb, M, heads, reinterpret_cast<const gpu::bf16*>(w.get()), first, step, N, K, yb, nullptr);
+    if (const char* e = ragon::test::sync_error()) throw std::runtime_error(e);
+    need_ok(gpu::memcpy_sync(got.data(), y.get(), got.size() * 2, gpu::kD2H), "read back");
+    if (got == want) continue;
+    std::printf("M %d, %d heads of %d x %d, %s: other bits than the whole matrix: FAIL\n", M, heads, N, K, ints ? "w8" : "bf16");
+    ok = false;
+  }
+  return ok;
+}
+
 bool refused(int M, int N, int K, size_t shift) {
   alignas(16) static unsigned char room[64];
   auto* p = reinterpret_cast<gpu::bf16*>(room + shift);
@@ -288,6 +319,7 @@ bool check_all() {
   for (int M : {5, 40, 273}) ++cases, ok &= check_shape(M, 288, 256, true, rng);
   for (const auto [N, K] : kModelShapes)
     for (int M : {4, 276}) ++cases, ok &= check_shape(M, N, K, N <= 288 && M == 276, rng);
+  for (int M : {1, 4, 17, 300}) ++cases, ok &= check_heads(M, 5, 256, 512, 256, 512, rng) & check_heads(M, 3, 0, 34, 34, 64, rng);
   ok &= refused(0, 2, 64, 0) & refused(-1, 2, 64, 0) & refused(1, 3, 64, 0) & refused(1, 0, 64, 0) &
         refused(1, 2, 32, 0) & refused(1, 2, 0, 0) & refused(1, 2, 64, 2) & refused(1, INT_MAX - 1, 64, 0);
   std::printf("matrix projections: %d shapes, largest F32 error %.4f of the bound\n", cases, g_worst);
