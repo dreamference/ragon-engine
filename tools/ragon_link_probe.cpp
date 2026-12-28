@@ -68,7 +68,7 @@ uint32_t whole(const char* flag, const char* what, const std::string& s, uint32_
 
 uint32_t row_bytes(const std::map<std::string, std::string>& a) {
   if (!a.count("--row-bytes")) return 32768;
-  const uint32_t n = whole("--row-bytes", "a whole number", a.at("--row-bytes"), kChunkBytes);
+  const uint32_t n = whole("--row-bytes", "a whole number", a.at("--row-bytes"), LinkConfig{}.fragment_bytes);
   if (n == 0 || n % 4 != 0) usage();  // the stand-in reads a row as F32
   return n;
 }
