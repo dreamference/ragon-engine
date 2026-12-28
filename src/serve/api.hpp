@@ -67,6 +67,9 @@ class RepetitionDetector {
 // The most choices (`n`) one request may ask for.
 inline constexpr int kMaxChoices = 128;
 
+// Number of pictures the vision processor admits together.
+inline constexpr size_t kMaxRequestImages = 64;
+
 struct Request {
   bool chat = true;
   bool stream = false;
@@ -78,6 +81,7 @@ struct Request {
   // With vision (VISION §20.6): the URL of each image, in the order of the `<|image_pad|>` placeholders in
   // prompt_text, which the server expands into each image's tokens.
   std::vector<std::string> image_urls;
+  std::string image_notice;           // present when older images were replaced in the prompt
   int max_tokens = 0;               // 0 = up to the context limit
   SamplingParams sampling;
   std::vector<std::string> stop;
@@ -386,6 +390,7 @@ class ResponseItems {
   ResponseItems(std::vector<std::string> custom_tools, Emit emit)
       : custom_tools_(std::move(custom_tools)), emit_(std::move(emit)) {}
   void deliver(const OutputParser::Delta& d);
+  void commentary(const std::string& text);  // a separate visible notice before the generated output
   void close();                                // the open reasoning or message item is done (the end of the answer)
   const json& output() const { return output_; }  // the items that are done, in order
   // Function calls to a name here go out with its `namespace` (Request::tool_namespaces).

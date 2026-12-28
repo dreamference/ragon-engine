@@ -97,6 +97,26 @@ json production_messages(const json& messages, bool continue_final) {
   return out;
 }
 
+// Release a block when the image limit is crossed: changing the oldest image invalidates
+// the cached prompt after it. The next 15 appended images can then reuse that prefix.
+std::string limit_history_images(json& messages) {
+  constexpr size_t block = 16;
+  std::vector<json*> images;
+  for (json& message : messages) {
+    // The leading system message forbids images; leave those for the renderer to reject.
+    if (&message == &messages.front() && message.value("role", "") == "system") continue;
+    auto content = message.find("content");
+    if (content == message.end() || !content->is_array()) continue;
+    for (json& part : *content)
+      if (is_image_part(part)) images.push_back(&part);
+  }
+  if (images.size() <= kMaxRequestImages) return {};
+  const size_t omit = ((images.size() - kMaxRequestImages + block - 1) / block) * block;
+  for (size_t i = 0; i < omit; ++i)
+    *images[i] = {{"type", "text"}, {"text", "[older image omitted]"}};
+  return "Omitted " + std::to_string(omit) + " older images from this request.";
+}
+
 // The tools as production's server hands them to the chat template: each one validated into its
 // `Tool`/`Function` models and dumped again, which fixes the keys and their order:
 // {"type", "function": {"description", "name", "parameters", "strict"}, "defer_loading"}. A named
@@ -428,7 +448,9 @@ Request parse_request(const json& sent, bool chat, bool vision, const char* unsu
     // A grammar starts with the answer, so it would ask for the whole JSON again after the part already written.
     if (opts.continue_final_message && !r.response_format.is_null())
       throw std::invalid_argument("continue_final_message cannot be combined with response_format");
-    r.prompt_text = render_chat(production_messages(body["messages"], opts.continue_final_message), r.tools, opts);
+    json messages = production_messages(body["messages"], opts.continue_final_message);
+    if (vision && messages.is_array()) r.image_notice = limit_history_images(messages);
+    r.prompt_text = render_chat(messages, r.tools, opts);
     r.reasoning = !opts.continue_final_message && (!opts.enable_thinking.has_value() || *opts.enable_thinking);
     r.thinking_off = !opts.continue_final_message && !r.reasoning;
   } else {
@@ -1380,6 +1402,19 @@ std::string custom_tool_input(const std::string& arguments) {
 
 bool ResponseItems::custom(const std::string& name) const {
   return std::find(custom_tools_.begin(), custom_tools_.end(), name) != custom_tools_.end();
+}
+
+void ResponseItems::commentary(const std::string& text) {
+  const size_t index = output_.size();
+  json item = {{"type", "message"}, {"id", new_id("msg_")}, {"role", "assistant"}, {"phase", "commentary"},
+               {"status", "in_progress"}, {"content", json::array()}};
+  emit_("response.output_item.added", {{"output_index", index}, {"item", item}});
+  emit_("response.output_text.delta",
+        {{"item_id", item["id"]}, {"output_index", index}, {"content_index", 0}, {"delta", text}});
+  item["status"] = "completed";
+  item["content"].push_back({{"type", "output_text"}, {"text", text}, {"annotations", json::array()}});
+  output_.push_back(item);
+  emit_("response.output_item.done", {{"output_index", index}, {"item", item}});
 }
 
 void ResponseItems::close_reasoning() {

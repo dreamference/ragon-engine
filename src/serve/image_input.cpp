@@ -597,7 +597,8 @@ void check_images(const std::vector<int>& prompt, int image_pad, const std::vect
     throw ImageError("the prompt holds " + std::to_string(pads) + " image placeholders for " + std::to_string(urls.size()) +
                          " images (is <|image_pad|> in the text?)",
                      "invalid_image");
-  if (urls.size() > 64) throw ImageError("at most 64 images per request", "too_many_images");
+  if (urls.size() > kMaxRequestImages)
+    throw ImageError("at most " + std::to_string(kMaxRequestImages) + " images per request", "too_many_images");
 }
 
 // The tokens a picture of this size takes: prepare_image's grid.

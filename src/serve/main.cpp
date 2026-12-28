@@ -2434,6 +2434,8 @@ class Handler : public proxygen::RequestHandler {
         else choice["text"] = delta.is_string() ? delta : json("");
         if (!logprobs.is_null()) choice["logprobs"] = std::move(logprobs);
         choice["finish_reason"] = std::move(finish);
+        if (chat && index == 0 && !req.image_notice.empty() && choice["delta"].contains("role"))
+          c["warning"] = req.image_notice;
         c["choices"] = json::array({choice});
         return c;
       };
@@ -2588,6 +2590,7 @@ class Handler : public proxygen::RequestHandler {
         if (!last) return;
         json body = {{"id", id}, {"object", chat ? "chat.completion" : "text_completion"}, {"created", created},
                      {"model", model}, {"choices", fan->choices}, {"usage", usage}};
+        if (!req.image_notice.empty()) body["warning"] = req.image_notice;
         post(ex, [body, drafter = req.drafter_id](proxygen::ResponseHandler* d) { send_json(d, 200, body, drafter); });
       };
       return sink;
@@ -2732,6 +2735,7 @@ class Handler : public proxygen::RequestHandler {
       return;
     }
 
+    if (!req.image_notice.empty()) st->items.commentary(req.image_notice);
     job.sink.text = [=](const std::string& piece) {
       deliver(st->parser.push(piece));
     };
