@@ -3421,6 +3421,18 @@ void test_reuse_pair_stores() {
       expect(top(less, alike(8)) < 40960, who + "688 MiB hold it only up to " + std::to_string(top(less, alike(8))));
     }
   }
+  for (const int shared : {0, 1, 8, 60, 600, 3000, 5000, 8000, 9000}) {
+    SizedStage model(kState[0], kKv);
+    PrefixReuse store(model, size_t(2048) << 20, 2048);
+    for (uint32_t seed = 1; seed <= 10; ++seed) {
+      auto text = prompt_of(41236, seed);
+      std::fill_n(text.begin(), shared, 50u);
+      read(store, text);
+      expect(top(store, text) == 40960 && store.region_in_use() <= store.budget(),
+             "reuse stores: the latest text fits after " + std::to_string(seed - 1) +
+             " others with a common prefix of " + std::to_string(shared));
+    }
+  }
   // A store too small for the conversation keeps its beginning and refuses its last state.
   SizedStage st(kState[1], kKv);
   PrefixReuse small(st, size_t(642) << 20);
