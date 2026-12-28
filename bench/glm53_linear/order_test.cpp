@@ -115,7 +115,18 @@ bool check(int M, int N, int K, std::mt19937& rng) {
 static_assert(g::grid(8, 1048560).col_blocks == 65535 && g::grid(8, 1048561).col_blocks == 65536);
 static_assert(g::kMaxCols == 1048560);
 static_assert(g::launch_rows(8) == 1048576 && g::launch_rows(4096) == 2048 && g::launch_rows(8192) == 1024);
-static_assert(g::launch_rows(16384) == 512 && g::launch_rows(1048576) == 16);
+static_assert(g::launch_rows(16384) == 512 && g::launch_rows(g::kMaxInputs) == 16);
+static_assert(g::kMaxInputs == 524288);
+// No launch passes the cap, and one more block of rows would.
+constexpr bool launches_fill_the_cap() {
+  for (int K = 8; K <= g::kMaxInputs; K += K < 4096 ? 8 : 1032) {
+    const int64_t rows = g::launch_rows(K);
+    if (rows < g::kBlockRows || rows % g::kBlockRows || rows * 2 * K > g::kLaunchInputs) return false;
+    if ((rows + g::kBlockRows) * 2 * K <= g::kLaunchInputs) return false;
+  }
+  return true;
+}
+static_assert(launches_fill_the_cap());
 static_assert(g::takes(512, 8192, 4096) && g::takes(512, 4096, 16384) && g::takes(16, 16384, 1536));
 static_assert(!g::takes(1, 8192, 4096) && !g::takes(4, 8192, 4096) && !g::takes(15, 8192, 4096));
 static_assert(!g::takes(512, 154880, 4096) && !g::takes(512, 4096, 16392) && !g::takes(512, 524281, 8));

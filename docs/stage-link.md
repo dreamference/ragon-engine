@@ -212,8 +212,9 @@ so two stages compute exactly what one process with every layer computes: the to
 process (`--layers 0-L`, no `--peer`) is the comparison, token for token and digest for digest. Stage 1 answers a
 chunk that does not start at the conversation's position with `ERROR` and drops that conversation; a lost link fails
 the answer on stage 0 with `advisor_peer_lost` and the next prompt goes out when the dialer is connected again.
-`HELLO`'s build names the binary's sha256 and its manifest the checkpoint (revision and digest), the cut and how the
-stage holds the checkpoint's BF16 matrices, so stages of different builds, splits or weights never pair. `--weights`
+`HELLO`'s build names the binary's sha256 and its manifest the checkpoint (revision and digest), the cut, how the
+stage holds the checkpoint's BF16 matrices and `--max-chunk`, so stages of different builds, splits, weights or chunks
+never pair. `--weights`
 sets the last, `bf16` (the default: as the checkpoint stores them) or `w8` (8 bits a weight, the Windows pair's
 packing; `docs/glm53-advisor-seq.md` section 6 says when it pays off), the same on both stages: the two give
 different answers, so the run identity below names it too.

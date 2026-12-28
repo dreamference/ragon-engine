@@ -359,7 +359,7 @@ std::string link_manifest(const PairSettings& s) {
                   (shared ? " stage cuts " + nlohmann::json(s.stage_cuts).dump() : " cut " + std::to_string(s.cut)) +
                   " of " + std::to_string(s.layers) + " weights " + glm53_weight_format_name(s.weights);
   if (s.reuse_bytes > 0) m += " reuse " + std::to_string(PrefixReuse::kStride);
-  if (shared || s.reuse_bytes > 0) m += " chunk " + std::to_string(s.chunk);
+  m += " chunk " + std::to_string(s.chunk);  // stage 1 refuses a larger one, but only once a prompt has it
   if (size_t(s.conversations) > StageServer::sessions_for(s.draft > 0, s.reuse_bytes > 0))
     m += " conversations " + std::to_string(s.conversations);
   return m;

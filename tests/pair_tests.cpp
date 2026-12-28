@@ -2261,6 +2261,13 @@ void test_weights_setting() {
   };
   std::string why;
   expect(connects(w8, w8, &why) && connects(bf16, bf16, &why), "weights: a pair with one setting connects");
+  // Stage 1 would refuse the first prompt with a longer piece, so the pair does not form.
+  PairSettings longer = bf16;
+  longer.chunk = 2048;
+  expect(!connects(longer, bf16, &why) && why.find("manifest") != std::string::npos,
+         "chunk: 2,048 on stage 0 against 512 on stage 1 is refused (" + why + ")");
+  expect(!connects(bf16, longer, &why) && why.find("manifest") != std::string::npos,
+         "chunk: 512 on stage 0 against 2,048 on stage 1 is refused");
   expect(!connects(w8, bf16, &why) && why.find("manifest") != std::string::npos,
          "weights: stage 0 w8 against stage 1 bf16 is refused (" + why + ")");
   expect(!connects(bf16, w8, &why) && why.find("manifest") != std::string::npos,
@@ -4211,16 +4218,23 @@ void test_reuse_chunk_change() {
   const auto a = prompt_of(30, 81);
   r.run(a, 0, "reuse chunk: a, chunk 4");
   {
-    Standin other(0, 0, 2), odd(0, 0, 3);
+    Standin other(0, 0, 2);
     PrefixReuse ro(other, 1 << 20, kReuseStride);
     Driver d(other, r.l0.get(), &ro);
     const auto b = spliced(a, 27, 40, 82);
     const Answer x = d.generate(b, gen(12));
     expect(x.tokens == standin::reference(kModel, b, 12), "reuse chunk: chunks of 2 at a stage 1 of 4 (" + x.why + ")");
+    // A stride that both chunks divide, so the OPEN passes and the second chunk, [3, +3), is what stage 1 refuses.
+    const OwnKey k0 = key(), k1 = key();
+    Stage1 s1(k1, k0, 0, kReuseChunk, false, {}, 1 << 20, 24);
+    Link link(config(0, false, k0, k1, s1.link->port()));
+    expect(link.wait_up(Ms(3000)), "reuse chunk: the pair of 3 and 4 is up");
+    Standin odd(0, 0, 3);
     PrefixReuse r3(odd, 1 << 20, 24);
-    Driver d3(odd, r.l0.get(), &r3);
+    Driver d3(odd, &link, &r3);
     const Answer y = d3.generate(b, gen(12));
-    expect(y.end == Answer::End::kFailed && y.code == Code::kProtocol,
+    expect(y.end == Answer::End::kFailed && y.code == Code::kProtocol &&
+               y.why.find("rows [3, +3) cross a line of this stage's chunk grid of 4") != std::string::npos,
            "reuse chunk: chunks of 3 cross the lines of 4 and are refused (" + y.why + ")");
   }
   std::this_thread::sleep_for(Ms(100));
@@ -7780,9 +7794,9 @@ void test_together_chunks_ahead() {
 
 // A prompt read alone goes in full pieces. While another conversation is under way it goes in the smaller ones, and a full
 // piece after them begins where full pieces begin. The answers and the stored points are those of full pieces.
-void test_together_shared_pieces() {
+void shared_pieces(uint32_t shared) {
   Together t(2, {}, size_t(64) << 20, std::chrono::microseconds(500));
-  t.model.shared = 2;
+  t.model.shared = shared;
   const auto rp = prompt_of(1600, 61), wp = prompt_of(5, 62);
   const auto first = standin::reference(kModel, rp, 1);
   auto reader = t.ask({rp, 1});
@@ -7800,9 +7814,9 @@ void test_together_shared_pieces() {
     if (p->session != r) continue;
     // The other one is under way a little before its first run and a little after its last.
     if (p < begins) ++before, wrong += p->rows != 4 && p + 8 < begins;
-    else if (p < ends) ++during, wrong += p->rows != 2 && p > begins + 8;
+    else if (p < ends) ++during, wrong += p->rows > shared && p > begins + 8;
     else ++after, wrong += p->rows != 4 && p > ends + 8;
-    wrong += p->rows == 4 && p->pos % 4 != 0;
+    wrong += p->pos % 4 + p->rows > 4;  // no piece crosses a line of the full ones
   }
   expect(before && during > 4 && after > 4 && wrong == 0,
          "shared pieces: " + std::to_string(before) + " before, " + std::to_string(during) + " during, " +
@@ -7810,6 +7824,11 @@ void test_together_shared_pieces() {
   const Answer again = t.ask({rp, 1}).get();
   expect(again.tokens == first && again.reused == (rp.size() - 1) / kReuseStride * kReuseStride,
          "shared pieces: every stored point is there (" + std::to_string(again.reused) + " positions reused)");
+}
+
+void test_together_shared_pieces() {
+  shared_pieces(2);
+  shared_pieces(3);  // no divisor of the full piece of 4: 3 and 1 rows in turn
 }
 
 // While a long prompt is read on a stage 0 slower than its next stage, whose answers are always there, another

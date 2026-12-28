@@ -484,10 +484,10 @@ void Driver::converse(const std::vector<uint32_t>& prompt, const GenerateConfig&
         }
         return finish(Answer::End::kFailed);
       }
-      // Up to the next multiple of the piece: a full one after smaller ones ends where it would have without them, so
-      // every grid point of the reuse store stays the end of a piece.
+      // Up to the next multiple of the piece and of a full one: a full one after smaller ones ends where it would have
+      // without them, so every grid point of the reuse store stays the end of a piece.
       const uint32_t piece = alone() ? stage_.max_rows() : stage_.shared_rows();
-      n = std::min<uint64_t>(piece - pos % piece, prompt.size() - pos);
+      n = std::min<uint64_t>({piece - pos % piece, stage_.max_rows() - pos % stage_.max_rows(), prompt.size() - pos});
       last_pos = pos;
       if (!run(prompt.data() + pos, uint32_t(n), pos + n == prompt.size(), false, g.chunk_deadline)) {
         return finish(Answer::End::kFailed);
