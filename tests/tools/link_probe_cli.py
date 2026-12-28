@@ -114,7 +114,7 @@ class LinkProbe(unittest.TestCase):
         self.assertRegex(check.result().stdout, "(HELLO not sent|no HELLO answer): .")
 
     def test_no_row_of_such_a_size(self):
-        for size in ("0", "20481", "4194308", "x", "-4"):
+        for size in ("0", "20481", "262148", "524288", "4194308", "x", "-4"):
             done = subprocess.run([PROBE, "check", "--to", "127.0.0.1:1", *self.side(0), "--row-bytes", size], capture_output=True)
             self.assertEqual(done.returncode, 64, size)
 
