@@ -40,7 +40,7 @@
 // and so does one that keeps it open and takes not one byte for 5 minutes while something waits for it. A caller that
 // reads on, however slowly, gets every line; when all is computed the model and the link go before the program waits for
 // it. Messages on stderr that nobody reads hold up nothing (advisor/stage_output.hpp).
-// Options: --max-chunk N (prefill rows per run, default 512), --max-context N (default 65,536: the longest reference
+// Options: --max-chunk N (prefill rows per run, default 2,048), --max-context N (default 65,536: the longest reference
 // prompt, 31,331 tokens, and a high-effort answer of 4,096).
 // --reuse-mb N (both stages; default 0 = off): context reuse (advisor/reuse.hpp) in a store of N MiB taken at load and
 // counted in the stage's memory plan; a prompt resumes from the longest prefix both stages hold, on a grid of
@@ -505,7 +505,7 @@ int run(int argc, char** argv, StageOutput& output) {
       throw std::invalid_argument("the Spark pair has stages zero and one");
     }
     Addresses at = addresses(a, stage != 0, dials);
-    const int max_chunk = a.count("--max-chunk") ? std::stoi(a.at("--max-chunk")) : 512;
+    const int max_chunk = a.count("--max-chunk") ? std::stoi(a.at("--max-chunk")) : ragon::advisor::kPromptChunk;
     if (a.count("--preflight-only") && !a.count("--stage-cuts"))
       throw std::invalid_argument("--preflight-only needs shared stage cuts");
     if (a.count("--stage-manifest") && (!a.count("--stage-cuts") || a.at("--stage-manifest").empty()))

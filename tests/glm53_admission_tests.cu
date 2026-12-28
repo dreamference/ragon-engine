@@ -406,7 +406,7 @@ void write_real_headers(const std::string& config_dir, const std::string& dir, i
 
 // A box of the pair starts with its plan, its reuse store and the reserve available, and not with 1 MiB less. The plan is
 // the tool's own (StageStart, which the tool fills from its options and starts from) on the pinned model's tensors: 0-23
-// and 24-44, chunks of 512, plain or three drafts a step, 1,008 and 1,214 MiB for the lists per CPU; the table of docs/glm53-advisor-seq.md section 6. The bytes stand
+// and 24-44, chunks of 2,048, plain or three drafts a step, 1,008 and 1,214 MiB for the lists per CPU; the table of docs/glm53-advisor-seq.md section 6. The bytes stand
 // beside them because a start counts whole MiB, and a term smaller than the last one's rest does not move it.
 void starts(const std::string& config_dir) {
   const OwnDir zero, one;

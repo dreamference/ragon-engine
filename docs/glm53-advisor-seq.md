@@ -203,7 +203,7 @@ much is missing. While it loads and serves it exits with the same code once MemA
   two of nine starts, and `MemAvailable` leaves the raise out.
   Each side is counted in whole MiB, the plan and `cold` rounded up, `available` and `parked` down.
 
-MiB available that the program asks for, at the cut 24, chunks of 512 and 65,536 tokens (`glm53_pair_starts` checks the
+MiB available that the program asks for, at the cut 24, chunks of 2,048 and 65,536 tokens (`glm53_pair_starts` checks the
 first column), less `parked`. "Full" is a file cache of at least twice the low watermarks, "empty" none.
 
 | Weights | Box | Arm | Full | Empty |

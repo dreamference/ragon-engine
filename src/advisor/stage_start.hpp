@@ -14,10 +14,13 @@
 
 namespace ragon::advisor {
 
+// Prompt rows a run takes without --max-chunk.
+inline constexpr int kPromptChunk = 2048;
+
 struct StageStart {
   std::string dir;
   int stage = 0, first = 0, last = 0;  // layers [first, last]
-  int max_chunk = 512, max_context = 65536;
+  int max_chunk = kPromptChunk, max_context = 65536;
   Glm53WeightFormat weights = kGlm53DefaultWeights;
   std::vector<std::string> shards;
   int draft = 0;
