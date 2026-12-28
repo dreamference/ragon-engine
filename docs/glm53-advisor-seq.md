@@ -505,3 +505,11 @@ sign test, p < 0.01); the search for the fault continues beside it. (2) The conf
 
 Host safety: builds on the build host only (never the coordinator host), under its memory scope; runs on the
 two booked boxes under their GPU lane lock in blocks of at most 60 minutes.
+
+### A port held on every address
+
+An ordinary wildcard listener can coexist with a stage bound to a specific local address on Windows and macOS
+when the socket implementation permits it. In that case callers of the stage's address must reach the stage.
+The peer's link check verifies this with the configured keys. When the system refuses the bind, startup reports
+the address and port and stops. A wildcard listener is therefore unsuitable for reserving a stage's local
+address across platforms.
