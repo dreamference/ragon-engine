@@ -15,8 +15,8 @@
 # resumes where the last stopped, but only with the same binary, checkpoint, cut and budgets: stage 0 refuses a
 # pair.jsonl of another run (exit 5, nothing copied or compared; move DIR/pair.jsonl away to start over). --max-seconds bounds one block (stage 0 starts no answer after it; exit 4 while
 # answers are left). --weights goes to both stages: bf16 (the default), the checkpoint's BF16 matrices as stored, or
-# w8, at 8 bits a weight: for long answers after short prompts, or 2.6 to 3 GiB less memory a box; long prompts are read
-# slower (docs/glm53-advisor-seq.md section 6). --compare REPO --refs REFS runs REPO/tests/tools/glm53_ref/compare.py per effort (exit 1: a BUG).
+# w8, at 8 bits a weight: writes about 1.4 times as fast, reads long prompts 3 % slower and takes 2.6 to 3 GiB less
+# memory a box (docs/glm53-advisor-seq.md section 6). --compare REPO --refs REFS runs REPO/tests/tools/glm53_ref/compare.py per effort (exit 1: a BUG).
 # Each stage needs its whole weights in memory (about 95 GB): free the boxes first.
 set -euo pipefail
 

@@ -241,9 +241,20 @@ lacks more is refused at once. The refusal names the boost and the command that 
 **How the BF16 matrices are held** (`--weights`, one setting for both stages; `docs/stage-link.md` section 7 refuses
 a mixed pair). `bf16`, the default, stores the checkpoint's bytes. `w8`, chosen with `--weights w8` on both boxes,
 stores every rank-2 BF16 tensor at 8 bits with one F32 scale a row (`src/core/glm53/w8.cuh`, the Windows pair's
-packing): box 0's 8.87 GB of them take 4.44 GB. `w8` pays off for long answers after short prompts (it writes 13 tokens
-a second against 9) and where a box is short of memory (its plan is 2.6 to 3 GiB smaller a box), but it reads long
-prompts slower: 41,236 tokens in 211 s against 120 s.
+packing): box 0's 8.87 GB of them take 4.44 GB. `w8` writes 13.6 tokens
+a second against 9.5, and its plan is 2.6 to 3 GiB smaller a box. It reads a long prompt about as fast: 40,046 tokens in
+83 s against 80 s.
+
+**How fast a prompt is read** (two DGX Sparks over their network ports, cut 24, no drafts, one question at a time):
+10,042 tokens at 450 tokens a second with `w8` and 465 with `bf16`, 40,046 tokens at 482 and 499. Three things set it:
+
+- Projections take a launch of at most 16 MiB of inputs (`linear_blocked.hpp`). A larger one no longer fits the GPU's
+  cache and takes up to 3.6 times as long.
+- A piece is 2,048 tokens: the experts of four layers take 44 ms for 512 tokens then, 69 ms in pieces of 512. While another
+  conversation is under way a piece is 512, because that one's next token waits for the pieces before it.
+- The back box ends its last piece after the front box has nothing left to do. The front box alone reads the 10,042
+  tokens in 18.5 s, the back box in 16.4 s, both together in 22.3 s. The cut 23 evens the two out and reads 3 % faster, but
+  needs 4.4 GB more on box 1, which does not have them with drafts.
 
 The loader refuses, naming the tensor: in both forms, before it takes device memory, a payload whose length is not its
 shape times its element size, an expert's `.input_scale` or `.weight_scale_2` that is not one F32 value of shape `[]`
