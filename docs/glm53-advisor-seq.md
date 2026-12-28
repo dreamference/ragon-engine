@@ -160,6 +160,14 @@ returns `advisor_peer_lost` or the error to that request; the link stays up for 
 sent: both sides count committed rows per session and the header's `step` must equal the receiver's count; a
 mismatch is a bug and closes the link.
 
+### A port held on every address
+
+An ordinary wildcard listener can coexist with a stage bound to a specific local address on Windows and macOS
+when the socket implementation permits it. In that case callers of the stage's address must reach the stage.
+The peer's link check verifies this with the configured keys. When the system refuses the bind, startup reports
+the address and port and stops. A wildcard listener is therefore unsuitable for reserving a stage's local
+address across platforms.
+
 ## 6. Memory per box (Map A, milestone 1)
 
 | Item | Box 0 | Box 1 |
@@ -181,10 +189,10 @@ much is missing. While it loads and serves it exits with the same code once MemA
 - `cold` is what filling the file cache still takes off MemAvailable: the zones' low watermarks (3,515 MiB on a DGX Spark
   with `vm.min_free_kbytes` 1048576 and `vm.watermark_scale_factor` 200) less half of the file cache, at least 0. Both
   figures of `/proc/meminfo` come from one read; the watermarks are read before and after it, and the higher counts.
-- Pages in the kernel's per-CPU free lists are candidates for reclaim. When they could cover a shortfall, the
-  Linux start requests a VM statistics refresh if permitted and samples again while the kernel returns pages.
-  It credits only the pages that appear in a new MemAvailable reading. A refused refresh or a list that stays
-  full leaves the same reserve requirement in force.
+- The Linux stage neither counts the kernel's per-CPU free lists as available memory nor empties them.
+  When those pages could cover the shortfall, the stage samples MemAvailable once a second for up to 30 seconds.
+  It starts if a fresh reading covers the plan, cold cache and reserve. If only the lists would cover the shortfall,
+  the stage refuses the start and reports the missing MiB and how long it waited.
 - `plan` is the weights, the load's staging, the scratch, the conversations, the reuse store, 1,008 MiB on box 0 and
   1,214 MiB on box 1 for what the lists per CPU grow by while the stage loads and works (`lists_grow_mb`; Linux only)
   and the GPU runtime's own memory. The stage takes the memory of every conversation it plans for as it loads, and an
@@ -494,11 +502,3 @@ sign test, p < 0.01); the search for the fault continues beside it. (2) The conf
 
 Host safety: builds on the build host only (never the coordinator host), under its memory scope; runs on the
 two booked boxes under their GPU lane lock in blocks of at most 60 minutes.
-
-### A port held on every address
-
-An ordinary wildcard listener can coexist with a stage bound to a specific local address on Windows and macOS
-when the socket implementation permits it. In that case callers of the stage's address must reach the stage.
-The peer's link check verifies this with the configured keys. When the system refuses the bind, startup reports
-the address and port and stops. A wildcard listener is therefore unsuitable for reserving a stage's local
-address across platforms.

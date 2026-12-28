@@ -572,8 +572,13 @@ int run(int argc, char** argv, StageOutput& output) {
     start.cpu_lists = memory.sample().cpu_lists;
     const size_t planned = start.plan();
     const std::string why = memory.refuse_stage_load(planned, memory.one_second, [&](long boost_mb) {
-      output.note(text("memory guard: the kernel holds %ld MiB back for now (a raised low watermark); the start "
-                       "waits up to %d s for it", boost_mb, ragon::advisor::kBoostWaitS));
+      if (boost_mb > 0) {
+        output.note(text("memory guard: the kernel holds %ld MiB back for now (a raised low watermark); the start "
+                         "waits up to %d s for it", boost_mb, ragon::advisor::kBoostWaitS));
+      } else {
+        output.note(text("memory guard: waiting up to %d s for pages in the per-CPU free lists to become available",
+                         ragon::advisor::kBoostWaitS));
+      }
     });
     if (!why.empty()) {
       output.note(text("ragon-glm53-pair: refused: %s", why.c_str()));
