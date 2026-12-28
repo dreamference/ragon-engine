@@ -253,8 +253,9 @@ a second against 9.5, and its plan is 2.6 to 3 GiB smaller a box. It reads a lon
 - A piece is 2,048 tokens: the experts of four layers take 44 ms for 512 tokens then, 69 ms in pieces of 512. While another
   conversation is under way a piece is 512, because that one's next token waits for the pieces before it.
 - The back box ends its last piece after the front box has nothing left to do. The front box alone reads the 10,042
-  tokens in 18.5 s, the back box in 16.4 s, both together in 22.3 s. The cut 23 evens the two out and reads 3 % faster, but
-  needs 4.4 GB more on box 1, which does not have them with drafts.
+  tokens in 18.5 s, the back box in 16.4 s, both together in 22.3 s: 18.5, 0.6 to send the last piece and 3 to work on
+  it. A smaller last piece does not help: the back box is still busy with the one before. The cut 23 evens the two out
+  and reads 3 % faster, but needs 4.4 GB more on box 1, which does not have them with drafts.
 
 The loader refuses, naming the tensor: in both forms, before it takes device memory, a payload whose length is not its
 shape times its element size, an expert's `.input_scale` or `.weight_scale_2` that is not one F32 value of shape `[]`
