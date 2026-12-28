@@ -197,7 +197,7 @@ Case damaged(Case c, Fault f) {
 template <typename Out>
 double error_of(double value, double y, double S, int K) {
   const double b = std::ldexp((K + 4) * S, -23);
-  const int place = std::ilogb(std::max(std::fabs(y) + b, 0x1p-125));
+  const int place = std::ilogb(std::max(std::fabs(y) + b, 0x1p-126));
   const double half = std::is_same_v<Out, float> ? 0 : std::ldexp(1.0, place - 8);
   const double e = std::fabs(value - y) / (b + half);
   return value == y ? 0 : std::isfinite(e) ? e : INFINITY;
@@ -304,6 +304,8 @@ bool check_faults() {
   // 1.9921875 + 1/512 returned as 2: within 2^-8 of the value, but beyond half a BF16 place of it.
   constexpr double sum = 1.994140625;
   bool ok = error_of<gpu::bf16>(2.0, sum, sum, 64) > 1 && error_of<gpu::bf16>(1.9921875, sum, sum, 64) <= 1;
+  // Below 2^-126 BF16's spacing stays 2^-133: a whole one is too much.
+  ok &= error_of<gpu::bf16>(0x1p-126 + 0x1p-133, 0x1p-126, 0x1p-126, 64) > 1;
   std::printf("fault place %s\n", ok ? "rejected" : "NOT SEEN: FAIL");
   for (const int M : {3, 300}) {
     const Case c = exact_case(M, 288, 4096, rng);

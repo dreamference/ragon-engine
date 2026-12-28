@@ -173,7 +173,7 @@ double judge(const Case& c, const std::vector<uint16_t>& got, const std::vector<
         for (int d = 0; d < kDim; ++d) {
           const double v = from_bf16(got[(size_t(m) * kHeads + h) * kDim + d]);
           const double b = (4.4 * e + 0x1p-8 + sums) * 1.1 * a[d];
-          keep(std::fabs(v - o[d]) / (b + std::ldexp(1.0, std::ilogb(std::max(std::fabs(o[d]) + b, 0x1p-125)) - 8)));
+          keep(std::fabs(v - o[d]) / (b + std::ldexp(1.0, std::ilogb(std::max(std::fabs(o[d]) + b, 0x1p-126)) - 8)));
         }
       }
     });

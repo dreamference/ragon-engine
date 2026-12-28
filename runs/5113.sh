@@ -11,10 +11,11 @@ head=$(git rev-parse HEAD) || exit 1
 result=FAIL
 tests='dsa dsa_matrix kda linear linear_launches_blocked linear_launches_row linear_matrix linear_order linear_wide moe pair_starts w8'
 want=$(printf 'glm53_%s\n' $tests)
-found=$(ctest --test-dir "$build" -N | sed -n 's/^ *Test *#[0-9]*: *//p' | grep -Fx "$want" | LC_ALL=C sort)
 # The build must be this checkout's, clean and up to date: building it again changes nothing then.
-if grep -qx "CMAKE_HOME_DIRECTORY:INTERNAL=$PWD" "$build/CMakeCache.txt" && [[ -z $(git status --porcelain -uno) ]] &&
-    cmake --build "$build" -j 8 >/dev/null && [[ $found == "$want" ]] &&
+if grep -Fqx "CMAKE_HOME_DIRECTORY:INTERNAL=$PWD" "$build/CMakeCache.txt" && [[ -z $(git status --porcelain -uno) ]] &&
+    cmake --build "$build" -j 8 >/dev/null &&
+    found=$(ctest --test-dir "$build" -N | sed -n 's/^ *Test *#[0-9]*: *//p' | grep -Fx "$want" | LC_ALL=C sort) &&
+    [[ $found == "$want" ]] &&
     ctest --test-dir "$build" --no-tests=error --output-on-failure -R "^($(tr '\n' '|' <<<"$found" | sed 's/|$//'))$" &&
     "$build/ragon-pair-tests" together-shared-pieces && "$build/ragon-pair-tests" reuse-chunk; then
     result=PASS
