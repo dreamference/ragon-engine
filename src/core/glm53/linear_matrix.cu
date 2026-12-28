@@ -19,6 +19,7 @@
 #include <type_traits>
 
 #include "backend/error.hpp"
+#include "core/glm53/matrix_unit.cuh"
 #include "core/launch.cuh"
 
 namespace ragon::kernels::glm53::matrix {
@@ -41,23 +42,8 @@ struct Form {
 using Wide = Form<kWideRows, 128, 4>;
 using Few = Form<kFewRows, 256, 1>;
 
-__device__ __forceinline__ uint32_t smem_addr(const void* p) {
-  return static_cast<uint32_t>(__cvta_generic_to_shared(p));
-}
-// Byte offset of (row, 16-byte unit) in a tile, as the copy engine's 128-byte swizzle lays it.
-__device__ __forceinline__ int swizzled(int row, int unit) { return row * kRowBytes + ((unit ^ (row & 7)) << 4); }
-
-__device__ __forceinline__ void ldmatrix(uint32_t (&r)[4], uint32_t addr) {
-  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];"
-               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-               : "r"(addr));
-}
-__device__ __forceinline__ void mma(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-  asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
-      "{%0, %1, %2, %3};"
-      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-}
+// Byte offset in a tile, as the copy engine's 128-byte swizzle lays it.
+__device__ __forceinline__ int at_unit(int row, int unit) { return swizzled(row, unit, kRowBytes); }
 
 // Barriers in shared memory: `full` counts a stage's bytes, `empty` the warps that are done with it.
 __device__ __forceinline__ void bar_init(uint32_t bar, int count) {
@@ -105,8 +91,8 @@ struct Ints {
     for (int p = 0; p < kPieces; ++p) {
       const int i = threadIdx.x + p * kThreads, row = i >> 2, unit = i & 3;
       from[p] = reinterpret_cast<const uint8_t*>(w.q) + static_cast<size_t>(min(col0 + row, N - 1)) * K + unit * 16;
-      to[2 * p] = swizzled(row, 2 * unit);
-      to[2 * p + 1] = swizzled(row, 2 * unit + 1);
+      to[2 * p] = at_unit(row, 2 * unit);
+      to[2 * p + 1] = at_unit(row, 2 * unit + 1);
     }
   }
   __device__ __forceinline__ void load(int stage) {
@@ -176,10 +162,10 @@ __global__ void __launch_bounds__(kThreads)
     uint32_t a[2][F::kMF][4], b[2][F::kNF / 2][4];
     const auto fragments = [&](int kk) {
 #pragma unroll
-      for (int m = 0; m < F::kMF; ++m) ldmatrix(a[kk & 1][m], at + swizzled(a_row + m * 16, kk * 2 + a_unit));
+      for (int m = 0; m < F::kMF; ++m) ldmatrix(a[kk & 1][m], at + at_unit(a_row + m * 16, kk * 2 + a_unit));
 #pragma unroll
       for (int n = 0; n < F::kNF / 2; ++n)
-        ldmatrix(b[kk & 1][n], at + F::kBytesA + swizzled(b_row + n * 16, kk * 2 + b_unit));
+        ldmatrix(b[kk & 1][n], at + F::kBytesA + at_unit(b_row + n * 16, kk * 2 + b_unit));
     };
     fragments(0);
 #pragma unroll

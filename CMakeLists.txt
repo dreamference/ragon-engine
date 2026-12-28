@@ -673,6 +673,12 @@ add_executable(ragon-glm53-linear-matrix-tests tests/glm53_linear_matrix_tests.c
 target_include_directories(ragon-glm53-linear-matrix-tests PRIVATE tests)
 target_link_libraries(ragon-glm53-linear-matrix-tests PRIVATE ragon_core)
 add_test(NAME glm53_linear_matrix COMMAND ragon-glm53-linear-matrix-tests)
+target_sources(ragon_core PRIVATE src/core/glm53/dsa_matrix.cu)
+set_source_files_properties(src/core/glm53/dsa_matrix.cu PROPERTIES COMPILE_OPTIONS -fmad=false)
+add_executable(ragon-glm53-dsa-matrix-tests tests/glm53_dsa_matrix_tests.cu)
+target_include_directories(ragon-glm53-dsa-matrix-tests PRIVATE tests)
+target_link_libraries(ragon-glm53-dsa-matrix-tests PRIVATE ragon_core)
+add_test(NAME glm53_dsa_matrix COMMAND ragon-glm53-dsa-matrix-tests)
 add_executable(glm53-linear-matrix-bench bench/glm53_linear/matrix_bench.cu)
 target_link_libraries(glm53-linear-matrix-bench PRIVATE ragon_core)
 # Rung c: a stage of the real checkpoint against tests/glm53/ref_real.py's dumps (needs both; not a ctest).
