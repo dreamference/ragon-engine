@@ -1070,36 +1070,33 @@ void test_ping_pong() {
   Model m;
   m.row_bytes = 32768;
   FrontConfig fc;
-  fc.chunk_rows = 8;
-  fc.compute_per_row = Us(4000);
-  constexpr int kPrompt = 4, kNew = 40;
-  Pair p(m, fc, Us(12000), false);  // a busy second stage
-  auto pa = prompt_of(kPrompt, 11), pb = prompt_of(kPrompt, 12);
-  auto ra = reference(m, pa, kNew), rb = reference(m, pb, kNew);
-  // Each row waits 4 ms on each box, and a conversation's next row needs the answer to the one before. One after the
-  // other, two conversations take at least twice this, on any machine and under any load; less proves that one fills the
-  // other's waits. Load only makes a turn slower, so a slow turn is no fault and is tried again.
-  const double least = (kPrompt + kNew - 1) * 2 * 4.0;
-  double both = 0;
-  for (int turn = 0; turn < 5 && (turn == 0 || both >= 2 * least); ++turn) {
-    Result a, b;
-    auto t0 = Clock::now();
-    std::thread ta([&] { a = p.front->generate(pa, kNew); });
-    std::thread tb([&] { b = p.front->generate(pb, kNew); });
-    ta.join();
-    tb.join();
-    both = since_ms(t0);
-    expect(a.tokens == ra && b.tokens == rb, "ping-pong: interleaved conversations stay exact");
-    std::printf("ping-pong: two conversations at once %.0f ms; one after the other at least %.0f ms\n", both, 2 * least);
+  Pair p(m, fc, Us(0), false);
+  p.s1.reset();  // This peer holds the first reply until both conversations have sent their rows.
+  const auto pa = prompt_of(4, 11), pb = prompt_of(4, 12);
+  auto a = std::async(std::launch::async, [&] { return p.front->generate(pa, 1); });
+  auto b = std::async(std::launch::async, [&] { return p.front->generate(pb, 1); });
+  std::vector<Message> rows;
+  Event e;
+  const auto deadline = Clock::now() + Ms(10000);
+  while (rows.size() < 2 && Clock::now() < deadline && p.l1->next(&e, Ms(10000))) {
+    if (e.type == Event::Type::kMessage && e.msg.h.kind == Kind::Rows) rows.push_back(std::move(e.msg));
   }
-  auto t0 = Clock::now();
-  Result one = p.front->generate(pa, kNew);
-  double single = since_ms(t0);
-  expect(one.tokens == ra, "ping-pong: a conversation alone is exact");
-  expect(single >= least, "ping-pong: a conversation alone waits for every row on both boxes (" +
-                              std::to_string(int(single)) + " ms)");
-  expect(both < 2 * least, "ping-pong: two conversations take " + std::to_string(int(both)) + " ms, one after the other at least " +
-                               std::to_string(int(2 * least)));
+  expect(rows.size() == 2 && rows[0].h.session != rows[1].h.session,
+         "ping-pong: both conversations send rows before either receives its answer");
+  for (auto& msg : rows) {
+    History history;
+    auto* data = reinterpret_cast<float*>(msg.payload.data());
+    apply_stage(m, 1, history, 0, data, msg.h.rows);
+    Pick pick{};
+    pick.token = m.sample(data + (msg.h.rows - 1) * m.floats());
+    Header h;
+    h.kind = Kind::Token;
+    h.rows = 1;
+    h.session = msg.h.session;
+    p.l1->send(p.l1->epoch(), h, encode_picks({pick}), Ms(1000));
+  }
+  expect(a.get().tokens == reference(m, pa, 1) && b.get().tokens == reference(m, pb, 1),
+         "ping-pong: each conversation receives its own answer");
 }
 
 void test_back_pressure() {
