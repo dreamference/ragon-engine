@@ -9,7 +9,7 @@ build=$(cd "${1:-build}" && pwd) || exit 1
 cd "$(dirname "$0")/.." || exit 1
 head=$(git rev-parse HEAD) || exit 1
 result=FAIL
-tests='dsa dsa_matrix kda linear linear_launches_blocked linear_launches_row linear_matrix linear_order linear_wide moe pair_starts w8'
+tests='dsa dsa_matrix kda linear linear_launches_row linear_matrix moe pair_starts w8'
 want=$(printf 'glm53_%s\n' $tests)
 # The build must be this checkout's, clean and up to date: building it again changes nothing then.
 if grep -Fqx "CMAKE_HOME_DIRECTORY:INTERNAL=$PWD" "$build/CMakeCache.txt" && [[ -z $(git status --porcelain -uno) ]] &&

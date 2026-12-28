@@ -175,14 +175,7 @@
 /tests/device_fixture/backend/runtime.hpp @dreamference/engine
 /src/backend/device_blocks.hpp @dreamference/engine
 /src/backend/metal/memory_error.hpp @dreamference/engine
-/bench/glm53_linear/bench.cu @dreamference/engine
-/bench/glm53_linear/bench_faults.py @dreamference/engine
-/bench/glm53_linear/bench_fixture.cpp @dreamference/engine
-/bench/glm53_linear/order_test.cpp @dreamference/engine
-/bench/glm53_linear/test_device/backend/device.hpp @dreamference/engine
-/src/core/glm53/linear_blocked.cu @dreamference/engine
-/src/core/glm53/linear_blocked.cuh @dreamference/engine
-/src/core/glm53/linear_blocked.hpp @dreamference/engine
+/src/core/glm53/project.cuh @dreamference/engine
 /src/core/glm53/linear_matrix.cu @dreamference/engine
 /src/core/glm53/linear_matrix.cuh @dreamference/engine
 /src/core/glm53/linear_matrix.hpp @dreamference/engine

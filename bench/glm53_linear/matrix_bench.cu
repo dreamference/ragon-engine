@@ -1,7 +1,7 @@
 // The projections' time by form: one GPU, random weights, no model.
 //   glm53-linear-matrix-bench [--reps N] [ROWS...]        (default rows: 512 2048)
-// Per shape and row count, median ms of N samples: the kernel that adds number by number (row kernel up to 15 rows,
-// blocked kernel from 16) with 16-bit weights and with 8-bit ones, the engine's drafter GEMM (gemm_bf16, 16 bits, F32
+// Per shape and row count, median ms of N samples: the row kernel, which adds number by number, with 16-bit
+// weights and with 8-bit ones, the engine's drafter GEMM (gemm_bf16, 16 bits, F32
 // out), and the matrix-unit projections with 16 and with 8 bits. Then the sums over one piece on each box.
 // Every call takes the next of many copies of W, 512 MB (8 bits: 256 MB) in all: a step finds no W in the L2 cache.
 #include <algorithm>
@@ -13,7 +13,6 @@
 #include <vector>
 
 #include "core/glm53/linear.cuh"
-#include "core/glm53/linear_blocked.cuh"
 #include "core/glm53/linear_matrix.cuh"
 #include "core/kernels.cuh"
 
@@ -22,7 +21,7 @@ namespace g = ragon::kernels::glm53;
 
 namespace {
 
-// Calls a piece makes on box 0 (layers 0-23) and box 1 (layers 24-44), as bench.cu counts them.
+// Calls a piece makes on box 0 (layers 0-23) and box 1 (layers 24-44).
 struct Shape {
   const char* name;
   int N, K, box0, box1;
@@ -34,7 +33,7 @@ constexpr Shape kShapes[] = {
     {"dsa index q_b", 4096, 1536, 6, 5}, {"dsa index w", 32, 4096, 6, 5},     {"dsa out", 4096, 16384, 6, 5},
     {"router", 288, 4096, 21, 21},       {"shared gate/up", 4096, 4096, 21, 21}, {"shared down", 4096, 2048, 21, 21}};
 constexpr int kForms = 5;
-constexpr const char* kNames[kForms] = {"add bf16", "add w8", "gemm_bf16", "matrix bf16", "matrix w8"};
+constexpr const char* kNames[kForms] = {"row bf16", "row w8", "gemm_bf16", "matrix bf16", "matrix w8"};
 
 void checked(gpu::Error e, const char* what) {
   if (e == gpu::kSuccess) return;
@@ -100,10 +99,8 @@ int main(int argc, char** argv) {
       const auto w8 = [&](int i) { return g::W8{q + i % copies * one, s}; };
       auto* out = reinterpret_cast<gpu::bf16*>(y);
       const double t[kForms] = {
-          median_ms([&](int i) { g::blocked::chosen(M, N, K) ? g::blocked::linear_bf16(x, M, wide(i), N, K, out, nullptr)
-                                                          : g::linear_bf16(x, M, wide(i), N, K, out, nullptr); }, reps),
-          median_ms([&](int i) { g::blocked::chosen(M, N, K) ? g::blocked::linear_bf16(x, M, w8(i), N, K, out, nullptr)
-                                                          : g::linear_bf16(x, M, w8(i), N, K, out, nullptr); }, reps),
+          median_ms([&](int i) { g::linear_bf16(x, M, wide(i), N, K, out, nullptr); }, reps),
+          median_ms([&](int i) { g::linear_bf16(x, M, w8(i), N, K, out, nullptr); }, reps),
           median_ms([&](int i) { ragon::kernels::gemm_bf16(x, M, wide(i), y, N, K, nullptr); }, reps),
           median_ms([&](int i) { g::matrix::linear_bf16(x, M, wide(i), N, K, out, nullptr); }, reps),
           median_ms([&](int i) { g::matrix::linear_bf16(x, M, w8(i), N, K, out, nullptr); }, reps)};

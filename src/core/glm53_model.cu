@@ -11,9 +11,9 @@
 #include "core/glm53/draft.cuh"
 #include "core/glm53/kda.cuh"
 #include "core/glm53/linear.cuh"
-#include "core/glm53/linear_blocked.cuh"
 #include "core/glm53/mhc.cuh"
 #include "core/glm53/moe.cuh"
+#include "core/glm53/project.cuh"
 
 namespace ragon {
 namespace k = kernels::glm53;
@@ -410,7 +410,7 @@ void Glm53Model::final_hidden(const gpu::bf16* streams, int M, gpu::bf16* out, g
 void Glm53Model::head(const gpu::bf16* streams, int M, float* logits, gpu::Stream s) {
   const Glm53Config& c = w_.config();
   final_hidden(streams, M, h_, s);
-  // One row of 154,880 columns: the row kernel, called by name so project()'s limits never decide it.
+  // One row of 154,880 columns: the row kernel, called by name so project() never decides it.
   std::visit([&](const auto& h) { k::linear_bf16_f32out(h_, M, h, c.vocab, c.hidden, logits, s); }, w_.lm_head());
 }
 

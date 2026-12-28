@@ -1,21 +1,21 @@
 // The BF16 projections and the embedding against tests/glm53/fix_linear.py's fixtures; also checks row
-// invariance (row 2 computed alone equals row 2 of the 5-row call, bit for bit). Then the blocked kernel against the row
-// kernel, and project(), which picks among the matrix units and those two: whose bits it gives, and which it launched.
-// Usage: FIXTURE_DIR, or --skipped blocked|row under RAGON_PROBE_SKIP="glm53_blocked_*" or "glm53_linear_*".
+// invariance (row 2 computed alone equals row 2 of the 5-row call, bit for bit). Then project(), which
+// picks the matrix units or the row kernel: whose bits it gives, and which it launched.
+// Usage: FIXTURE_DIR, or --row-skipped under RAGON_PROBE_SKIP="glm53_linear_*".
 #include "glm53/check.hpp"
 
 #include <algorithm>
 #include <array>
 #include <climits>
 #include <cstdio>
+#include <iterator>
 #include <random>
 #include <stdexcept>
 #include <utility>
 
 #include "core/glm53/linear.cuh"
-#include "core/glm53/linear_blocked.cuh"
-#include "core/glm53/linear_blocked.hpp"
 #include "core/glm53/linear_matrix.cuh"
+#include "core/glm53/project.cuh"
 
 using namespace ragon::test;
 namespace g = ragon::kernels::glm53;
@@ -87,14 +87,12 @@ struct Kernels;
 template <>
 struct Kernels<gpu::bf16> {
   static void row(auto... a) { g::linear_bf16(a...); }
-  static void blocked(auto... a) { g::blocked::linear_bf16(a...); }
   static void project(auto... a) { g::project(a...); }
   static void matrix(auto... a) { g::matrix::linear_bf16(a...); }
 };
 template <>
 struct Kernels<float> {
   static void row(auto... a) { g::linear_bf16_f32out(a...); }
-  static void blocked(auto... a) { g::blocked::linear_bf16_f32out(a...); }
   static void project(auto... a) { g::project_f32out(a...); }
   static void matrix(auto... a) { g::matrix::linear_bf16_f32out(a...); }
 };
@@ -139,9 +137,8 @@ bool throws_invalid(Fn&& f) {
   return false;
 }
 
-// Both outputs of one call: the blocked kernel by name against the row kernel by name; and project(), at once and row by
-// row, against the matrix units by name where they take the shape, else against the row kernel. M rows of K inputs are
-// exactly the buffers' sizes. Past kMaxCols columns the blocked kernel must refuse.
+// Both outputs of one call: project(), at once and row by row, against the matrix units by name where they take the
+// shape, else against the row kernel by name. M rows of K inputs are exactly the buffers' sizes.
 template <typename WT>
 bool check_project(int M, int N, int K, std::mt19937& rng) {
   auto* x = on_device(hard_bf16(M, K, false, rng));
@@ -149,16 +146,13 @@ bool check_project(int M, int N, int K, std::mt19937& rng) {
   const WT w = store.view();
   const bool ok = both_outputs([&]<typename Out>() {
     using F = Kernels<Out>;
-    const auto want = output<Out>(M, N, kWantFill, [&](Out* y) { F::row(x, M, w, N, K, y, nullptr); });
-    const auto same = [&](auto&& call) { return output<Out>(M, N, kGotFill, call) == want; };
-    bool good = N > 1048560 ? throws_invalid([&] { F::blocked(x, M, w, N, K, static_cast<Out*>(nullptr), nullptr); })
-                           : same([&](Out* y) { F::blocked(x, M, w, N, K, y, nullptr); });
-    const auto chosen = !g::matrix::takes(N, K) ? want : output<Out>(M, N, kWantFill, [&](Out* y) {
-      F::matrix(x, M, w, N, K, y, nullptr);
+    const auto want = output<Out>(M, N, kWantFill, [&](Out* y) {
+      if (g::matrix::takes(N, K)) F::matrix(x, M, w, N, K, y, nullptr);
+      else F::row(x, M, w, N, K, y, nullptr);
     });
-    const auto as_chosen = [&](auto&& call) { return output<Out>(M, N, kGotFill, call) == chosen; };
-    good &= as_chosen([&](Out* y) { F::project(x, M, w, N, K, y, nullptr); });
-    return good & as_chosen([&](Out* y) {
+    const auto same = [&](auto&& call) { return output<Out>(M, N, kGotFill, call) == want; };
+    const bool whole = same([&](Out* y) { F::project(x, M, w, N, K, y, nullptr); });
+    return whole & same([&](Out* y) {
       for (int m = 0; m < M; ++m) F::project(x + size_t(m) * K, 1, w, N, K, y + size_t(m) * N, nullptr);
     });
   });
@@ -167,34 +161,25 @@ bool check_project(int M, int N, int K, std::mt19937& rng) {
   return ok;
 }
 
-// A block of 16 rows of more than 524,288 inputs does not fit a launch: refused before anything is read.
-template <typename WT>
-bool check_widest(const WT& w) {
-  gpu::bf16 none{};
-  const bool ok = both_outputs([&]<typename Out>() {
-    Out y{};
-    return throws_invalid([&] { Kernels<Out>::blocked(&none, 16, w, 8, 524296, &y, nullptr); });
-  });
-  if (!ok) std::printf("blocked K 524296: not refused\n");
-  return ok;
-}
-
 template <typename WT>
 bool refuses(int M, int N, int K, const WT& w) {
   gpu::bf16 none{};
   const bool ok = both_outputs([&]<typename Out>() {
     Out y{};
-    return throws_invalid([&] { Kernels<Out>::blocked(&none, M, w, N, K, &y, nullptr); }) &&
+    return throws_invalid([&] { Kernels<Out>::row(&none, M, w, N, K, &y, nullptr); }) &&
            throws_invalid([&] { Kernels<Out>::project(&none, M, w, N, K, &y, nullptr); });
   });
   if (!ok) std::printf("project M %d N %d K %d: not refused\n", M, N, K);
   return ok;
 }
 
-// Every projection of the model, N x K: the KDA and DSA mixers, the router (F32), the shared expert.
+// Every projection of the model, N x K: the KDA and DSA mixers, the router (F32), the shared expert. All of them
+// go to the matrix units.
 constexpr std::pair<int, int> kModelShapes[] = {
     {8192, 4096}, {4096, 8192}, {128, 4096},  {8192, 128},  {64, 4096},   {1536, 4096}, {16384, 1536},
     {512, 4096},  {4096, 1536}, {32, 4096},   {4096, 16384}, {288, 4096}, {4096, 4096}, {4096, 2048}};
+static_assert(std::all_of(std::begin(kModelShapes), std::end(kModelShapes),
+                          [](const auto& s) { return g::matrix::takes(s.first, s.second); }));
 
 // A device that refuses the read back must fail the comparison, not leave both sides as they were.
 bool check_refused_read() {
@@ -215,20 +200,19 @@ bool check_projections(const WT& none) {
   std::mt19937 rng(534);
   bool ok = check_refused_read();
   int cases = 0;
-  // Rows around the cutoff (16), a thread block (16 rows) and a prompt's last chunk (41,236 = 80 x 512 + 276).
+  // Rows around the few-row form's block (16) and a prompt's last chunk (41,236 = 80 x 512 + 276).
   for (int M : {1, 4, 15, 16, 17, 31, 32, 33, 276})
     for (int N : {7, 8, 9, 16, 17})
       for (int K : {8, 248, 256, 264}) ++cases, ok &= check_project<WT>(M, N, K, rng);
   for (const auto [N, K] : kModelShapes) ++cases, ok &= check_project<WT>(16, N, K, rng);
   for (const auto [N, K] : {std::pair{4096, 8192}, {4096, 16384}, {8192, 128}, {288, 4096}})
     ++cases, ok &= check_project<WT>(33, N, K, rng);
-  // Several launches in one call: 1,024 + 17 rows at K 8192, 2 x 512 + 1 at K 16384.
+  // More rows than one block of the wide form, and one over.
   ++cases, ok &= check_project<WT>(1041, 17, 8192, rng);
   ++cases, ok &= check_project<WT>(1025, 17, 16384, rng);
-  // One past each width limit, and the launch grid's limit, at a row count the blocked kernel takes.
-  for (const auto [N, K] : {std::pair{16384, 8}, {16385, 8}, {8, 16384}, {8, 16392}, {1048560, 8}, {1048561, 8}})
+  // Wide and long shapes, and their neighbours the matrix units do not take.
+  for (const auto [N, K] : {std::pair{16384, 8}, {16385, 64}, {8, 16384}, {8, 16392}, {1048561, 8}})
     ++cases, ok &= check_project<WT>(16, N, K, rng);
-  ok &= check_widest<WT>(none);
   std::printf("project %s: %d cases %s\n", Stored<WT>::name, cases, ok ? "ok" : "FAIL");
   for (const auto& d : {std::array{0, 8, 8}, {8, 0, 8}, {8, 8, 0}, {-8, 8, 8}, {8, 8, 12}, {8, 8, INT_MAX - 7},
                         {INT_MAX, 8, 8}, {8, INT_MAX, 8}})
@@ -236,21 +220,16 @@ bool check_projections(const WT& none) {
   return ok;
 }
 
-// Which kernel a call launches. The row and the blocked kernel give the same bits, so the run is started with one of them
-// replaced by an empty kernel (RAGON_PROBE_SKIP, core/launch.cuh): the output then keeps its fill exactly when that one
-// was launched. A shape of the matrix units is launched with either of them missing.
-// `blocked_skipped` says which one the environment names; both are called by name first to prove it.
+// Which kernel a call launches, with the row kernel replaced by an empty one (RAGON_PROBE_SKIP=glm53_linear_*,
+// core/launch.cuh): an output keeps its fill exactly when that one was launched. It is called by name first to prove
+// that it is empty. Every shape of the model still gets its values; the others do not.
 template <typename WT>
-bool check_launches(bool blocked_skipped) {
-  struct Call {
-    int M, N, K;
-    bool blocked;
-  };
-  std::vector<Call> calls = {{16, 16384, 8, true},   {16, 16385, 8, false},  {16, 8, 16384, true},  {16, 8, 16392, false},
-                             {16, 1048560, 8, false}, {16, 1048561, 8, false}, {276, 288, 4096, true},
-                             {512, 32, 4096, true}};
+bool check_launches() {
+  std::vector<std::array<int, 3>> calls;
+  for (const auto [N, K] : {std::pair{16384, 8}, {8, 16392}, {17, 4096}, {1048561, 8}})
+    for (int M : {1, 16}) calls.push_back({M, N, K});
   for (const auto [N, K] : kModelShapes)
-    for (int M : {1, 4, 15, 16}) calls.push_back({M, N, K, M >= 16});
+    for (int M : {1, 4, 16, 17}) calls.push_back({M, N, K});
   std::mt19937 rng(535);
   const auto hx = hard_bf16(1, 512 * 4096, false, rng), hw = hard_bf16(1, size_t(4096) * 16384, true, rng);
   auto* x = on_device(hx);
@@ -258,20 +237,18 @@ bool check_launches(bool blocked_skipped) {
   Stored<WT> store(hw, 1048576, 64);
   const WT w = store.view();
   bool ok = true;
-  for (const Call& c : calls) {
+  for (const auto& c : calls) {
+    const int M = c[0], N = c[1], K = c[2];
     const bool good = both_outputs([&]<typename Out>() {
       using F = Kernels<Out>;
       const auto ran = [&](auto&& call) {
-        const auto h = output<Out>(c.M, c.N, kGotFill, call);
+        const auto h = output<Out>(M, N, kGotFill, call);
         return !std::all_of(h.begin(), h.end(), [](char b) { return b == char(kGotFill); });
       };
-      bool right = ran([&](Out* y) { F::row(x, c.M, w, c.N, c.K, y, nullptr); }) == blocked_skipped;
-      if (c.N <= 1048560)
-        right &= ran([&](Out* y) { F::blocked(x, c.M, w, c.N, c.K, y, nullptr); }) == !blocked_skipped;
-      const bool runs = g::matrix::takes(c.N, c.K) || c.blocked != blocked_skipped;
-      return right & (ran([&](Out* y) { F::project(x, c.M, w, c.N, c.K, y, nullptr); }) == runs);
+      const bool row = ran([&](Out* y) { F::row(x, M, w, N, K, y, nullptr); });
+      return !row & (ran([&](Out* y) { F::project(x, M, w, N, K, y, nullptr); }) == g::matrix::takes(N, K));
     });
-    if (!good) std::printf("launch M %d N %d K %d: not the kernel it should be\n", c.M, c.N, c.K);
+    if (!good) std::printf("launch M %d N %d K %d: not the kernel it should be\n", M, N, K);
     ok &= good;
   }
   std::printf("launches %s: %zu calls %s\n", Stored<WT>::name, calls.size(), ok ? "ok" : "FAIL");
@@ -281,19 +258,16 @@ bool check_launches(bool blocked_skipped) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc == 3 && std::string(argv[1]) == "--skipped") {
-    const std::string kernel = argv[2];
-    if (kernel == "blocked" || kernel == "row") {
-      try {
-        const bool bf16 = check_launches<const gpu::bf16*>(kernel == "blocked");
-        const bool ok = check_launches<g::W8>(kernel == "blocked") && bf16;
-        std::printf("%s\n", ok ? "ok" : "FAIL");
-        return ok ? 0 : 1;
-      } catch (const std::exception& e) { std::printf("%s\nFAIL\n", e.what()); return 1; }
-    }
+  if (argc == 2 && std::string(argv[1]) == "--row-skipped") {
+    try {
+      const bool bf16 = check_launches<const gpu::bf16*>();
+      const bool ok = check_launches<g::W8>() && bf16;
+      std::printf("%s\n", ok ? "ok" : "FAIL");
+      return ok ? 0 : 1;
+    } catch (const std::exception& e) { std::printf("%s\nFAIL\n", e.what()); return 1; }
   }
   if (argc != 2) {
-    std::fprintf(stderr, "usage: %s FIXTURE_DIR | --skipped blocked|row (with RAGON_PROBE_SKIP naming it)\n", argv[0]);
+    std::fprintf(stderr, "usage: %s FIXTURE_DIR | --row-skipped (with RAGON_PROBE_SKIP naming it)\n", argv[0]);
     return 2;
   }
   const std::string dir = argv[1];

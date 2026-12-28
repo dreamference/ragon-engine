@@ -425,19 +425,6 @@ if(NOT WIN32)  # host only: the same stage's loader, with the device's buffers r
     include(cmake/mac_chain.cmake)
   endif()
 endif()
-add_executable(ragon-glm53-linear-order-tests bench/glm53_linear/order_test.cpp)  # host only: the blocked projection's order
-target_include_directories(ragon-glm53-linear-order-tests PRIVATE src)
-add_test(NAME glm53_linear_order COMMAND ragon-glm53-linear-order-tests)
-add_executable(glm53-linear-bench-fixture EXCLUDE_FROM_ALL bench/glm53_linear/bench_fixture.cpp)
-target_include_directories(glm53-linear-bench-fixture PRIVATE bench/glm53_linear/test_device src)
-add_test(NAME glm53_linear_host_check COMMAND glm53-linear-bench-fixture --check)
-add_test(NAME glm53_linear_bench_faults COMMAND ${Python3_EXECUTABLE}
-         ${CMAKE_CURRENT_SOURCE_DIR}/bench/glm53_linear/bench_faults.py $<TARGET_FILE:glm53-linear-bench-fixture>)
-foreach(projection IN ITEMS all_fast kda dsa)
-  add_test(NAME glm53_linear_bench_gate_${projection} COMMAND ${Python3_EXECUTABLE}
-           ${CMAKE_CURRENT_SOURCE_DIR}/bench/glm53_linear/bench_faults.py $<TARGET_FILE:glm53-linear-bench-fixture> ${projection})
-endforeach()
-
 add_executable(ragon-mini-http-tests tests/mini_http_tests.cpp src/serve/mini_http.cpp src/link/port.cpp)
 target_include_directories(ragon-mini-http-tests PRIVATE src)
 target_compile_definitions(ragon-mini-http-tests PRIVATE RAGON_MINI_HTTP=1)
@@ -731,20 +718,8 @@ if(NOT WIN32)  # A load refused at any device call; the runtime is the test's (G
                          ENVIRONMENT "CUDA_VISIBLE_DEVICES=")
   endforeach()
 endif()
-# The blocked BF16 projection for prompt chunks: its bits are the row kernel's, so it needs the same flag
-# (glm53_linear and
-# glm53_linear_launches_* test the choice between the two). The bench compares both kernels' bits; without --check,
-# their times.
-target_sources(ragon_core PRIVATE src/core/glm53/linear_blocked.cu)
-set_source_files_properties(src/core/glm53/linear_blocked.cu PROPERTIES COMPILE_OPTIONS -fmad=false)
-add_executable(glm53-linear-bench bench/glm53_linear/bench.cu)
-target_link_libraries(glm53-linear-bench PRIVATE ragon_core)
-add_test(NAME glm53_linear_wide COMMAND glm53-linear-bench --check)
-# Which of the two kernels a projection launches: the bits are equal, so each run replaces one by an empty kernel.
-foreach(kernel IN ITEMS blocked row)
-  add_test(NAME glm53_linear_launches_${kernel} COMMAND ragon-glm53-linear-tests --skipped ${kernel})
-endforeach()
-set_tests_properties(glm53_linear_launches_blocked PROPERTIES ENVIRONMENT "RAGON_PROBE_SKIP=glm53_blocked_*")
+# Which kernel a projection launches: the row kernel is replaced by an empty one, the matrix units must not miss it.
+add_test(NAME glm53_linear_launches_row COMMAND ragon-glm53-linear-tests --row-skipped)
 set_tests_properties(glm53_linear_launches_row PROPERTIES ENVIRONMENT "RAGON_PROBE_SKIP=glm53_linear_*")
 # The projections on the matrix units (glm53/linear_matrix.hpp): exact sums on inputs that allow no rounding, a bound on
 # the others, the same bits for a row whatever is beside it, and the judges' proof that a wrong row, scale or slice fails.
