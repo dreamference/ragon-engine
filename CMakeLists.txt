@@ -672,6 +672,10 @@ target_link_libraries(ragon-glm53-stage-check PRIVATE ragon_core)
 add_executable(ragon-glm53-two-stage-check tests/glm53_two_stage_check.cu)
 target_include_directories(ragon-glm53-two-stage-check PRIVATE tests)
 target_link_libraries(ragon-glm53-two-stage-check PRIVATE ragon_core)
+# One prompt in pieces of several sizes through a stage: equal bits, and the stage's reading speed (needs a checkpoint).
+add_executable(ragon-glm53-piece-check tests/glm53_piece_check.cu)
+target_include_directories(ragon-glm53-piece-check PRIVATE tests)
+target_link_libraries(ragon-glm53-piece-check PRIVATE ragon_core)
 # Milestone 1 of the advisor: GLM-5.3-Flash over two stage processes joined by the link, greedy text.
 if(TARGET ragon_pair)
   add_executable(ragon-glm53-pair tools/ragon_glm53_pair.cpp src/advisor/glm53_stage.cu)

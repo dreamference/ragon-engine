@@ -147,7 +147,8 @@ std::vector<uint8_t> open_payload(const std::vector<uint32_t>& prompt, uint32_t 
 }
 
 // Unanswered prompt chunks a conversation may have at the next stage while others wait there: one runs and one is
-// ready, so that stage never waits for rows and another conversation's step waits for at most two chunks of this one.
+// ready, so that stage never waits for rows and another conversation's step waits for at most two chunks of this one:
+// of shared_rows(), or of max_rows() when they were sent before that conversation began.
 constexpr uint32_t kChunksAhead = 2;
 
 Driver::Driver(StageModel& stage, link::Link* link, PrefixReuse* reuse, Say say, uint32_t conversations)
@@ -166,6 +167,11 @@ Driver::Driver(StageModel& stage, link::Link* link, PrefixReuse* reuse, Say say,
 Driver::~Driver() {
   if (link_) link_->detach(*this);
   say_releases(unreleased_, model_mu_, link_ ? link_->identity().stage : 0, say_);
+}
+
+bool Driver::alone() {
+  std::lock_guard lk(places_mu_);
+  return active_ == 1;
 }
 
 void Driver::release_epoch(uint32_t) {
@@ -463,11 +469,10 @@ void Driver::converse(const std::vector<uint32_t>& prompt, const GenerateConfig&
       }
       a.reused = from;
     }
-    const uint32_t chunk = stage_.max_rows();
     const uint32_t ahead = conversations_ > 1 ? kChunksAhead : UINT32_MAX;
     uint32_t unanswered = 0;
     uint64_t last_pos = from;
-    for (uint64_t pos = from; pos < prompt.size(); pos += chunk) {
+    for (uint64_t pos = from, n; pos < prompt.size(); pos += n) {
       for (; link_ && unanswered >= ahead; --unanswered) {
         if (!acknowledged()) return finish(Answer::End::kFailed);
       }
@@ -479,9 +484,12 @@ void Driver::converse(const std::vector<uint32_t>& prompt, const GenerateConfig&
         }
         return finish(Answer::End::kFailed);
       }
-      const uint32_t n = uint32_t(std::min<uint64_t>(chunk, prompt.size() - pos));
+      // Up to the next multiple of the piece: a full one after smaller ones ends where it would have without them, so
+      // every grid point of the reuse store stays the end of a piece.
+      const uint32_t piece = alone() ? stage_.max_rows() : stage_.shared_rows();
+      n = std::min<uint64_t>(piece - pos % piece, prompt.size() - pos);
       last_pos = pos;
-      if (!run(prompt.data() + pos, n, pos + n == prompt.size(), false, g.chunk_deadline)) {
+      if (!run(prompt.data() + pos, uint32_t(n), pos + n == prompt.size(), false, g.chunk_deadline)) {
         return finish(Answer::End::kFailed);
       }
       if (reuse_) {

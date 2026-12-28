@@ -1,11 +1,12 @@
 // GLM-5.3-Flash as one stage of the advisor pair (advisor/pair.hpp): a stage's weights and model on this box's GPU,
 // one Glm53Session per conversation. A row is the stream tensor of one position, [4][4096] BF16 (32,768 bytes), sent
 // as is. The head runs on the last row of a run only, or on every row of a drafted batch: the logits of the other
-// prefill rows decide nothing, and one row of 154,880 F32 logits is 0.6 MB where a 1,024-row chunk's would be 634 MB.
+// prefill rows decide nothing, and one row of 154,880 F32 logits is 0.6 MB where a 2,048-row chunk's would be 1.3 GB.
 // With `draft` > 0 (speculation) every stage keeps what dropping a drafted batch's rejected rows needs, and the last
 // stage also loads the draft layer and drafts `draft` tokens after each answer.
 #pragma once
 
+#include <algorithm>
 #include <map>
 #include <memory>
 #include <string>
@@ -53,6 +54,8 @@ class Glm53StageModel : public StageModel {
 
   uint32_t row_bytes() const override { return row_bytes_; }
   uint32_t max_rows() const override { return max_rows_; }
+  // Six pieces, two of each of three other conversations, can stand before a decode step, whose answer is due in 30 s.
+  uint32_t shared_rows() const override { return std::min(max_rows_, 512u); }
   bool has_embed() const override { return embed_; }
   bool has_head() const override { return head_; }
   // The drafts a step it was loaded for (--draft): the logits and rewind room are sized for draft + 1 rows, and only

@@ -67,6 +67,9 @@ class StageModel {
   virtual ~StageModel() = default;
   virtual uint32_t row_bytes() const = 0;
   virtual uint32_t max_rows() const = 0;
+  // Rows of a prompt piece while another conversation is under way, at most max_rows(): that one's next token waits for
+  // the pieces before it. The answers do not depend on it.
+  virtual uint32_t shared_rows() const { return max_rows(); }
   virtual bool has_embed() const = 0;
   virtual bool has_head() const = 0;
   virtual void open(uint32_t session) = 0;   // a new conversation at position 0
