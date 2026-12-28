@@ -183,6 +183,11 @@
 /src/core/glm53/linear_blocked.cu @dreamference/engine
 /src/core/glm53/linear_blocked.cuh @dreamference/engine
 /src/core/glm53/linear_blocked.hpp @dreamference/engine
+/src/core/glm53/linear_matrix.cu @dreamference/engine
+/src/core/glm53/linear_matrix.cuh @dreamference/engine
+/src/core/glm53/linear_matrix.hpp @dreamference/engine
+/bench/glm53_linear/matrix_bench.cu @dreamference/engine
+/tests/glm53_linear_matrix_tests.cu @dreamference/engine
 /src/advisor/admission.cpp @dreamference/engine
 /src/advisor/admission.hpp @dreamference/engine
 /src/advisor/mailboxes.hpp @dreamference/engine
