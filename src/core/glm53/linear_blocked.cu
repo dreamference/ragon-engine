@@ -53,8 +53,9 @@ template <typename OutT, typename WT>
 void run(const char* what, const gpu::bf16* x, int M, const WT& w, int N, int K, OutT* y, gpu::Stream s) {
   if (!valid(M, N, K) || N > kMaxCols)
     throw std::invalid_argument("glm53 blocked projection: M, N > 0, K % 8 == 0 and at most 1,048,560 columns");
-  for (int m = 0, step = launch_rows(K); m < M; m += step) {
-    const int rows = M - m < step ? M - m : step;
+  const int step = launch_rows(K);
+  for (int m = 0, rows; m < M; m += rows) {
+    rows = M - m < step ? M - m : step;
     const Grid g = grid(rows, N);
     launch_kernel(what, blocked_kernel<OutT, WT>, dim3(g.row_blocks, g.col_blocks), dim3(kWarps * kLanes), 0, s,
                   x + static_cast<size_t>(m) * K, rows, w, N, K, y + static_cast<size_t>(m) * N);
