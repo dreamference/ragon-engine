@@ -154,6 +154,31 @@ class LinkProbe(unittest.TestCase):
         self.assertEqual(done.returncode, 2, done.stderr)  # taken: it goes on to look for the other side
         self.assertIn("no connection", done.stdout)
 
+    def test_ordinary_wildcard_listener(self):
+        with socket.socket() as holder:
+            holder.bind(("", 0))
+            holder.listen()
+            port = holder.getsockname()[1]
+            endpoint = f"{socket.gethostbyname('localhost')}:{port}"
+            with subprocess.Popen([PROBE, "serve", "--listen", endpoint, *self.side(1)],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as stage:
+                try:
+                    first = stage.stdout.readline()
+                    if not first:
+                        _, why = stage.communicate(timeout=10)
+                        self.assertEqual(stage.returncode, 2, why)
+                        self.assertRegex(why, f"cannot listen on .* port {port}: .")
+                    else:
+                        self.assertIn(f" on port {port} ", first)
+                        peer = subprocess.run([PROBE, "check", "--to", endpoint, *self.side(0),
+                                               "--steps", "1", "--seconds", "0", "--json"],
+                                              capture_output=True, text=True, timeout=40)
+                        self.assertEqual(peer.returncode, 0, peer.stdout + peer.stderr)
+                        self.assertIsNone(json.loads(peer.stdout)["lost"])
+                finally:
+                    if stage.poll() is None:
+                        stage.terminate()
+
     def test_a_taken_port(self):
         """The probe has nothing to load: it ends at once, names the port, and the port's holder keeps it."""
         for address in ("127.0.0.1:{}", "{}"):
