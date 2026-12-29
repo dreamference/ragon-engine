@@ -125,6 +125,10 @@ if(Python3_FOUND)
       set_tests_properties(${target}-long PROPERTIES SKIP_RETURN_CODE 77)
     endif()
   endforeach()
+  if(TARGET ragon-advisor-packed)
+    add_test(NAME advisor_packed_stderr COMMAND ${Python3_EXECUTABLE}
+             ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/packed_full_stderr.py $<TARGET_FILE:ragon-advisor-packed>)
+  endif()
   add_test(NAME advisor_packed_load COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/packed_load.py
            $<TARGET_FILE:ragon-packed-load-tests>)
   add_test(NAME advisor_pair_switch COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/test_advisor_pair_launch.py)

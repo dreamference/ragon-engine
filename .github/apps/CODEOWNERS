@@ -107,6 +107,7 @@
 /tests/glm53/packed_inventory.py @dreamference/engine
 /tests/packed_load_tests.cpp @dreamference/engine
 /tests/tools/packed_load.py @dreamference/engine
+/tests/tools/packed_full_stderr.py @dreamference/engine
 /tests/tools/windows_pair_memory.json @dreamference/engine
 /src/advisor/packed_device.cuh @dreamference/engine
 /src/advisor/packed_pressure.hpp @dreamference/engine
@@ -267,6 +268,7 @@
 /runs/4958.sh @dreamference/engine
 /runs/5302.sh @dreamference/engine
 /runs/4621.sh @dreamference/engine
+/runs/4621.ps1 @dreamference/engine
 /runs/4669.sh @dreamference/engine
 /runs/4669.ps1 @dreamference/engine
 /tests/load_gate.hpp @dreamference/engine
