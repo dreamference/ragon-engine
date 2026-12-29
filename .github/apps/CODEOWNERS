@@ -35,6 +35,11 @@
 /src/advisor/last_words.hpp @dreamference/engine
 /tests/advisor_fixture/windows/psapi.h @dreamference/engine
 /tests/advisor_fixture/windows/windows.h @dreamference/engine
+/tests/advisor_fixture/windows/winternl.h @dreamference/engine
+/tests/advisor_fixture/windows/dxgi1_4.h @dreamference/engine
+/tests/advisor_fixture/windows/d3dkmthk.h @dreamference/engine
+/tests/advisor_fixture/windows/own_memory.cpp @dreamference/engine
+/tests/advisor_fixture/windows/backend/hip/runtime.hpp @dreamference/engine
 /tests/pair_tests.cpp @dreamference/engine
 /tools/glm53_pair_memory_host.cpp @dreamference/engine
 /tools/glm53_pair_memory_windows.cpp @dreamference/engine

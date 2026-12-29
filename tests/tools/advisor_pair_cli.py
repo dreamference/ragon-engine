@@ -170,9 +170,10 @@ class StageCli(unittest.TestCase):
             self.stack.callback(door.close)
         bounds = [0, *cuts, 4]
 
-        def launch(i, *extra, switches=None, preexec_fn=None, stdout=subprocess.PIPE, stderr=subprocess.PIPE):
+        def launch(i, *extra, program=BINARY, switches=None, preexec_fn=None, stdout=subprocess.PIPE,
+                   stderr=subprocess.PIPE):
             args = [
-                BINARY,
+                program,
                 "--ckpt",
                 dirs[i],
                 "--stage",
@@ -517,7 +518,7 @@ class StageCli(unittest.TestCase):
             ({}, 0, "plans 0.00 GiB"),
             ({"FIXTURE_GPU_MIB": "98048"}, 0, "plans 0.00 GiB"),
             ({"FIXTURE_GPU_MIB": "98047"}, 75, "dedicated GPU memory: the adapter has 98047 MiB"),
-            ({"FIXTURE_GPU_MIB": "-1"}, 75, "the GPU's dedicated memory and its use: not known"),
+            ({"FIXTURE_ADAPTER_ERROR": "usage"}, 75, "the GPU's dedicated memory and its use: not known"),
             ({"FIXTURE_HOST_ERROR": "1"}, 75, "available host memory: not known"),
             ({"FIXTURE_SYSTEM_ERROR": "1"}, 75, "available system commit: not known"),
             ({"FIXTURE_FREE_PAGES": str(10241 * 128 - 1)}, 75, "system commit:"),
@@ -933,6 +934,68 @@ class StageCli(unittest.TestCase):
         self.check_answers((driver.returncode, first + rest, stderr))
         notice = "memory guard: the kernel holds 8964 MiB back for now (a raised low watermark); the start waits up to 30 s for it"
         self.assertEqual(stderr.splitlines().count(notice), 1, stderr)
+
+    # What gpu::own_memory says of each call that can fail (src/backend/hip/mem_info.cpp).
+    ADAPTER_ERRORS = {
+        "factory": "memory info: no DXGI factory",
+        "adapter": "memory info: no DXGI adapter with the HIP device's LUID",
+        "description": "memory info: the DXGI adapter description failed",
+        "usage": "memory info: the adapter's dedicated usage is unreadable",
+    }
+
+    def windows_stage(self, dirs, stderr, **switches):
+        """The last stage of a Windows pair, whose adapter answers as `switches` say."""
+        return self.launcher(dirs, [2])(
+            1, program=WINDOWS_BINARY, stderr=stderr, switches={**PAIR_ON, "FIXTURE_STREAM_STALL_S": "1", **switches})
+
+    def assert_ends(self, stage, what):
+        try:
+            stage.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            self.fail(what)
+        self.assertEqual(stage.returncode, 75)
+
+    def test_an_adapter_that_cannot_be_read_refuses_the_stage(self):
+        """The refusal and its cause come whole to a reader, and a stderr that nobody reads does not hold up the end."""
+        dirs = self.stores(2, "pack")
+        for call, cause in self.ADAPTER_ERRORS.items():
+            with self.subTest(call=call, stderr="read"):
+                stage = self.windows_stage(dirs, subprocess.PIPE, FIXTURE_ADAPTER_ERROR=call, FIXTURE_FORBID_LOAD="1")
+                said = stage.communicate(timeout=15)[1]
+                self.assertEqual(stage.returncode, 75, said)
+                self.assertIn("refused: the GPU's dedicated memory and its use: not known", said)
+                self.assertEqual(said.count(cause), 1, said)
+            with self.subTest(call=call, stderr="full"):
+                _, writer, _ = self.full_pipe()
+                try:
+                    stage = self.windows_stage(dirs, writer, FIXTURE_ADAPTER_ERROR=call, FIXTURE_FORBID_LOAD="1")
+                finally:
+                    os.close(writer)
+                self.assert_ends(stage, "the start waits for somebody to read why the adapter cannot be read")
+
+    def test_an_adapter_lost_while_the_stage_loads_ends_it(self):
+        """The watchdog goes on whether or not anybody reads stderr, and says the cause to who does."""
+        dirs = self.stores(2, "pack")
+        for call, cause in self.ADAPTER_ERRORS.items():
+            for full in (False, True):
+                with self.subTest(call=call, stderr="full" if full else "read"):
+                    loaded, lost = (self.root / f"{name}-{call}-{full}" for name in ("loaded", "lost"))
+                    writer = self.full_pipe()[1] if full else subprocess.PIPE
+                    try:
+                        stage = self.windows_stage(
+                            dirs, writer, FIXTURE_ADAPTER_ERROR=call, FIXTURE_ADAPTER_ERROR_FROM=str(lost),
+                            RAGON_STANDIN_LOADED=str(loaded), RAGON_STANDIN_GO=str(self.root / "never"))
+                    finally:
+                        if full:
+                            os.close(writer)
+                    ports.wait_loaded(stage, loaded)
+                    self.assertIsNone(stage.poll(), "the adapter was read at the start")
+                    lost.touch()
+                    self.assert_ends(stage, "the watchdog waits for somebody to read why the adapter cannot be read")
+                    if not full:
+                        said = stage.stderr.read()
+                        self.assertIn("memory guard:", said)
+                        self.assertEqual(said.count(cause), 1, said)
 
     def test_words_nobody_reads_hold_up_no_answer(self):
         """stderr is full from the start and never read: every answer arrives, and the run ends by itself."""

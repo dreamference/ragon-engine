@@ -169,7 +169,8 @@ if(CMAKE_SYSTEM_NAME MATCHES "^(Linux|Darwin)$")
     add_executable(ragon-pair-cli-tests tests/advisor_fixture/stage_memory.cpp tests/advisor_fixture/stream_limits.cpp)
     target_link_libraries(ragon-pair-cli-tests PRIVATE ragon-pair-cli-fixture)
     # Use the same CLI and Windows acquisition code, with only the OS and adapter calls replaced.
-    add_executable(ragon-pair-cli-windows-tests tools/glm53_pair_memory_windows.cpp)
+    add_executable(ragon-pair-cli-windows-tests tools/glm53_pair_memory_windows.cpp
+                   tests/advisor_fixture/windows/own_memory.cpp tests/advisor_fixture/stream_limits.cpp)
     target_include_directories(ragon-pair-cli-windows-tests PRIVATE tests/advisor_fixture/windows)
     target_link_libraries(ragon-pair-cli-windows-tests PRIVATE ragon-pair-cli-fixture)
     add_test(NAME advisor_pair_cli COMMAND ${Python3_EXECUTABLE}
