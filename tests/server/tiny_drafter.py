@@ -2,8 +2,10 @@
 
 import itertools
 import json
+import os
 import random
 import re
+import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
@@ -521,3 +523,9 @@ def test_cold_prompts_beside_a_decoding_request(long_target, flags):
             assert (result["usage"]["prompt_tokens"], result["choices"][0]["text"]) == (length, answer)
             assert side_chunks() > before and not other.done(), length  # it ran beside the decoding request
         assert other.result() == walk(cycle(1), 7000)
+
+
+def test_the_usage_names_the_default_of_stray_think_end():
+    """Without a model the server says what it takes, and what holds when the option is not given."""
+    said = subprocess.run([os.environ["RAGON_SERVE_BIN"]], capture_output=True, text=True, timeout=60)
+    assert said.returncode == 2 and "[--stray-think-end on|off (default off)]" in said.stderr
