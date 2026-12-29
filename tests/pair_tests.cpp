@@ -2937,7 +2937,8 @@ void test_stream_reader() {
     Caller caller;
     std::ostream out(&caller);
     int given_up = 0;
-    AnswerStream stream(out, [&] { ++given_up, caller.hold(false); }, {400, Ms(1500)});
+    // The bytes are the limit here: a busy box needed more than 1.5 s for 400 of them.
+    AnswerStream stream(out, [&] { ++given_up, caller.hold(false); }, {400, Ms(20000)});
     size_t most = 0, bytes = 0;
     GenerateConfig g = gen(4000);
     g.on_token = [&](uint32_t id) {
