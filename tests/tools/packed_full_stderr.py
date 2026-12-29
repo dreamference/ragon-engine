@@ -5,7 +5,6 @@ stderr is a full pipe that nobody reads, and it says why when somebody does (dre
 import os
 import subprocess
 import sys
-import threading
 import unittest
 
 PROGRAM = ""
@@ -13,20 +12,16 @@ INVENTORY = ["--stage", "0", "--stage-cuts", "24", "--manifest-sha256", "0" * 64
 
 
 def full_pipe():
-    """A pipe that takes not one byte more until somebody reads: its ends."""
+    """A pipe that takes not one byte more until somebody reads: its ends. No write waits on it: on Windows even a
+    question about the handle would wait behind that write, and the GPU runtime asks one when it is loaded."""
     reader, writer = os.pipe()
-    wrote = threading.Event()
-
-    def fill():
-        try:
-            while os.write(writer, b"x"):
-                wrote.set()
-        except OSError:
+    os.set_blocking(writer, False)
+    try:
+        while os.write(writer, b"x"):
             pass
-
-    threading.Thread(target=fill, daemon=True).start()
-    while wrote.wait(1):
-        wrote.clear()
+    except OSError:
+        pass
+    os.set_blocking(writer, True)
     return reader, writer
 
 
@@ -47,6 +42,7 @@ class PackedFullStderr(unittest.TestCase):
             blocked.kill()
             blocked.wait()
             os.close(reader)
+            os.close(writer)
 
     def test_refused_start(self):
         self.run_failing("advisor_windows_pair", RAGON_ADVISOR_WINDOWS_PAIR="0")
