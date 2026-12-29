@@ -13,6 +13,7 @@ gpu advisor_packed_gpu
 host advisor_packed_load
 host advisor_packed_ops
 host advisor_packed_scripts
+host advisor_packed_stderr
 host advisor_pair
 host advisor_pair_cli
 host advisor_pair_night

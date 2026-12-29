@@ -16,7 +16,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   list(APPEND _advisor_tests advisor_pair_recovery)
 endif()
 if(RAGON_BACKEND STREQUAL "hip" OR CMAKE_CUDA_COMPILER)
-  list(APPEND _advisor_tests advisor_packed_gpu ragon-packed-chain-gpu-tests ragon-packed-half-gpu-tests
+  list(APPEND _advisor_tests advisor_packed_gpu advisor_packed_stderr ragon-packed-chain-gpu-tests ragon-packed-half-gpu-tests
        ragon-packed-half-gpu-tests-long)
 endif()
 if(CMAKE_SYSTEM_NAME MATCHES "^(Linux|Darwin)$")
