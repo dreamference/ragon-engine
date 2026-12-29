@@ -28,7 +28,8 @@ size_t last = 0;
 size_t shared_now() {
   size_t shared = 0;
 #if defined(_WIN32) && defined(RAGON_BACKEND_HIP)
-  packed_check(gpu::shared_usage(&shared));
+  const char* why = nullptr;
+  packed_check(gpu::shared_usage(&shared, &why));
 #endif
   return shared;
 }
@@ -36,7 +37,8 @@ void say(const std::string& step) {
   const size_t shared = shared_now();
   size_t free_b = 0, total_b = 0;
 #if defined(_WIN32) && defined(RAGON_BACKEND_HIP)
-  packed_check(gpu::own_memory(&free_b, &total_b));
+  const char* why = nullptr;
+  packed_check(gpu::own_memory(&free_b, &total_b, &why));
 #else
   packed_check(gpu::mem_info(&free_b, &total_b));  // only to run the sequences elsewhere: no shared reading there
 #endif

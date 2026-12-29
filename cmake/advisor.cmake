@@ -73,6 +73,7 @@ target_link_libraries(ragon_pair PUBLIC ragon_link ragon_stage_model)
 # On Windows the test asks the system; elsewhere the stand-ins of its two headers answer.
 add_executable(ragon-windows-memory-tests tests/windows_memory_tests.cpp)
 target_link_libraries(ragon-windows-memory-tests PRIVATE ragon_pair)
+target_include_directories(ragon-windows-memory-tests BEFORE PRIVATE tests/windows_memory_fixture)
 if(WIN32)
   target_link_libraries(ragon-windows-memory-tests PRIVATE psapi)
 else()
