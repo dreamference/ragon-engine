@@ -73,6 +73,10 @@
 // given; at fewer nothing changes. Off is the server before stage 11. Greedy output is
 // the same token for token either way.
 //
+// --auto-tool-grammar on|off (RAGON_AUTO_TOOL_GRAMMAR 1/0; default off): whether an ordinary tools request (tool_choice
+// auto, function tools, no response_format, parallel calls allowed) is held to the offered tools' names and parameters
+// from "<tool_call>" on. Requests that ask for a grammar take theirs either way, and RAGON_STRUCTURED=0 turns all off.
+//
 // --graphs runs each speculative step's draft, verify and commit as captured CUDA graphs (M3); --pdl launches
 // the rows path's kernels with programmatic dependent launch (M3); --attn-bulk loads the rows path's attention
 // tiles with bulk copies (M3); --attn-prefetch N sets how many KV tiles ahead its attention prefetches into L2
@@ -183,6 +187,7 @@
 #include "serve/serve_held.hpp"
 #include "serve/step_trace.hpp"
 #include "serve/stop_ban.hpp"
+#include "serve/switches.hpp"
 #include "serve/thinking_budget.hpp"
 #ifdef RAGON_HAS_GRAMMAR
 #include "serve/structured.hpp"
@@ -373,6 +378,7 @@ struct ServerContext {
   // what the request asks for with a grammar (serve/structured.hpp). Off: those fields are not enforced and no path
   // changes.
   bool structured = false;
+  bool auto_tool_grammar = false;  // --auto-tool-grammar: ordinary tools requests take a grammar too
 #ifdef RAGON_HAS_GRAMMAR
   std::unique_ptr<grammar::Vocab> grammar_vocab;
   std::unique_ptr<grammar::Compiler> grammar_compiler;
@@ -2609,7 +2615,7 @@ class Handler : public proxygen::RequestHandler {
   // on; nothing for a request that asks for none. Throws grammar::Error and std::invalid_argument (both a 400).
   void constrain(Job& job) {
     if (!ctx_.structured) return;
-    if (std::optional<grammar::Grammar> g = request_grammar(*ctx_.grammar_compiler, job.req)) {
+    if (std::optional<grammar::Grammar> g = request_grammar(*ctx_.grammar_compiler, job.req, ctx_.auto_tool_grammar)) {
       const int words = ctx_.grammar_vocab->words();
       job.constraint = [g = *g, words] { return std::make_shared<GrammarConstraint>(g, words); };
     }
@@ -2809,6 +2815,10 @@ int main(int argc, char** argv) try {
   std::optional<int> sessions_arg, max_context_arg, batch_arg;
   long host_reserve_mb = 16384, admit_reserve_mb = 8192, auto_size = 1, fair_pairing = -1, fanout_plain_above = -1,
        fanout_gang_above = -1, fanout_default = 1, fanout_draft_block = -1;
+  bool auto_tool_grammar = false;
+  const ragon::serve::Switch switches[] = {
+      {"--auto-tool-grammar", "RAGON_AUTO_TOOL_GRAMMAR", &auto_tool_grammar},
+  };
   double protect_seconds = 30;
   // --decode-floor (on at 36 by default; 0 off), --prefill-max-hold, --floor-side-chunk (C3 A2/A3); --side-share and --fair-pairing are -1
   // until given, so the floor can choose their defaults.
@@ -2904,6 +2914,12 @@ int main(int argc, char** argv) try {
       }
       fanout_default = v == "on" || v == "1";
     }
+    else if (const ragon::serve::Switch* s = ragon::serve::find_switch(switches, a)) {
+      if (!s->set(next())) {
+        std::cerr << a << " must be on or off\n";
+        return 2;
+      }
+    }
     else if (a == "--plan-only") plan_only = true;
     else if (a == "--repetition-detection") repetition_arg = next();
     else if (a == "--repetition-report") repetition_report = next();
@@ -2919,7 +2935,7 @@ int main(int argc, char** argv) try {
     }
   }
   if (model_dir.empty()) {
-    std::cerr << "usage: ragon-serve --model DIR [--host H] [--port P] [--served-model-name N] [--max-context N] [--draft DIR [--drafter ID=DIR ...] [--drafter-routes FILE] [--draft-block N] [--tree N] [--draft-off-below X] [--draft-off-wide 0|1] [--draft-head sparse|full [--sparse-head-dir DIR] [--sparse-head-dynamic N] [--sparse-head-batch N]]] [--pretokenizer production|checkpoint] [--prefix-checkpoints N] [--checkpoint-limit N] [--branch-checkpoint-min N] [--prefix-kv-mb N] [--keepalive-seconds N] [--telemetry ENDPOINT] [--sessions N] [--session-protect-seconds S] [--batch N] [--prefill-chunk-contended N] [--side-prefill N] [--side-share N] [--fair-pairing 1|0] [--decode-floor F|on] [--prefill-max-hold S] [--floor-side-chunk N] [--host-reserve-mb N] [--admit-reserve-mb N] [--auto-size 1|0] [--plan-only] [--draft-bf16] [--repetition-detection P,p,R,K|off] [--repetition-report incomplete|completed] [--kv-pool-mb N | --kv-flat] [--fanout-plain-above N] [--fanout-gang-above N] [--fanout-default on|off] [--fanout-draft-block N] [--vision on|off] [--vision-max-pixels N] [--vision-cache-mb N] [--jpeg-decoder gpu|cpu] [--lora-library DIR [--lora-paths NAME=DIR,...] [--max-loras-per-batch N] [--max-loaded-loras N]] [--api-key KEY | --api-key-file F]\n";
+    std::cerr << "usage: ragon-serve --model DIR [--host H] [--port P] [--served-model-name N] [--max-context N] [--draft DIR [--drafter ID=DIR ...] [--drafter-routes FILE] [--draft-block N] [--tree N] [--draft-off-below X] [--draft-off-wide 0|1] [--draft-head sparse|full [--sparse-head-dir DIR] [--sparse-head-dynamic N] [--sparse-head-batch N]]] [--pretokenizer production|checkpoint] [--prefix-checkpoints N] [--checkpoint-limit N] [--branch-checkpoint-min N] [--prefix-kv-mb N] [--keepalive-seconds N] [--telemetry ENDPOINT] [--sessions N] [--session-protect-seconds S] [--batch N] [--prefill-chunk-contended N] [--side-prefill N] [--side-share N] [--fair-pairing 1|0] [--decode-floor F|on] [--prefill-max-hold S] [--floor-side-chunk N] [--host-reserve-mb N] [--admit-reserve-mb N] [--auto-size 1|0] [--plan-only] [--draft-bf16] [--repetition-detection P,p,R,K|off] [--repetition-report incomplete|completed] [--kv-pool-mb N | --kv-flat] [--fanout-plain-above N] [--fanout-gang-above N] [--fanout-default on|off] [--fanout-draft-block N] [--auto-tool-grammar on|off] [--vision on|off] [--vision-max-pixels N] [--vision-cache-mb N] [--jpeg-decoder gpu|cpu] [--lora-library DIR [--lora-paths NAME=DIR,...] [--max-loras-per-batch N] [--max-loaded-loras N]] [--api-key KEY | --api-key-file F]\n";
     return 2;
   }
   for (auto [flag, v] : {std::pair<const char*, std::optional<int>>{"--sessions", sessions_arg},
@@ -3098,6 +3114,10 @@ int main(int argc, char** argv) try {
       return 2;
     }
   }
+  if (const char* bad = ragon::serve::read_switch_env(switches)) {
+    std::cerr << bad << " must be on or off\n";
+    return 2;
+  }
   if (decode_floor < 0 || prefill_max_hold < 0 || floor_side_chunk < 0) {
     std::cerr << "--decode-floor, --prefill-max-hold and --floor-side-chunk must not be negative\n";
     return 2;
@@ -3274,6 +3294,8 @@ int main(int argc, char** argv) try {
   } else {
     std::cerr << "structured output off (RAGON_STRUCTURED=0): those fields are read and not enforced\n";
   }
+  ctx.auto_tool_grammar = auto_tool_grammar;
+  std::cerr << ragon::serve::auto_tool_grammar_line(ctx.structured, auto_tool_grammar) << "\n";
   {
     const std::vector<int> one = tok.encode("\n"), two = tok.encode("\n\n");
     ctx.newline = one.size() == 1 ? one[0] : -1;

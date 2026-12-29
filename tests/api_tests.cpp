@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <optional>
 #include <set>
@@ -11,6 +12,7 @@
 
 #include "serve/admission.hpp"
 #include "serve/api.hpp"
+#include "serve/switches.hpp"
 #include "tokenizer/chat_template.hpp"
 
 using ragon::serve::json;
@@ -797,7 +799,41 @@ static void test_tool_stream_bytes() {
   EXPECT(differ == 0 && arrays > 300 && strings > 3000);
 }
 
+// The on/off start options: the values they take, the environment over the option, a bad value named.
+static void test_switches() {
+  using ragon::serve::Switch;
+  bool a = false, b = true;
+  const Switch all[] = {{"--a", "RAGON_TEST_SWITCH_A", &a}, {"--b", "RAGON_TEST_SWITCH_B", &b}};
+  const Switch* s = ragon::serve::find_switch(all, "--a");
+  EXPECT(s == &all[0] && !ragon::serve::find_switch(all, "--c"));
+  EXPECT(s->set("on") && a && s->set("off") && !a && s->set("1") && a && s->set("0") && !a);
+  EXPECT(s->set("on") && !s->set("yes") && !s->set("") && a);
+  EXPECT(!ragon::serve::read_switch_env(all) && a && b);
+  setenv("RAGON_TEST_SWITCH_A", "off", 1);
+  EXPECT(!ragon::serve::read_switch_env(all) && !a && b);
+  setenv("RAGON_TEST_SWITCH_B", "maybe", 1);
+  const char* bad = ragon::serve::read_switch_env(all);
+  EXPECT(bad && std::string(bad) == "RAGON_TEST_SWITCH_B" && b);
+  unsetenv("RAGON_TEST_SWITCH_A");
+  unsetenv("RAGON_TEST_SWITCH_B");
+}
+
+// The start log says what an ordinary tools request takes; without structured output the setting does nothing.
+static void test_auto_tool_grammar_line() {
+  using ragon::serve::auto_tool_grammar_line;
+  EXPECT(auto_tool_grammar_line(true, false) ==
+         "ordinary tool requests: no grammar (--auto-tool-grammar off, the default)");
+  EXPECT(auto_tool_grammar_line(true, true) ==
+         "ordinary tool requests: a grammar from <tool_call> on (--auto-tool-grammar on)");
+  EXPECT(auto_tool_grammar_line(false, true) ==
+         "ordinary tool requests: no grammar, structured output is off (--auto-tool-grammar on has no effect)");
+  EXPECT(auto_tool_grammar_line(false, false) ==
+         "ordinary tool requests: no grammar, structured output is off (--auto-tool-grammar off)");
+}
+
 int main() {
+  test_switches();
+  test_auto_tool_grammar_line();
   test_matched_stop();
   test_continue_final();
   test_thinking_budget_field();

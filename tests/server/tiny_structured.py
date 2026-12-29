@@ -110,3 +110,33 @@ def test_unsupported_schema_is_refused(server):
         status, out = server.request(path, body)
         assert status == 400 and out["error"]["code"] == "unsupported_json_schema", (path, status, out)
         assert "pattern" in out["error"]["message"]
+
+
+# A grammar refuses this tool's name, so the status says whether the request built one.
+BAD_NAME = {**CHAT, "max_tokens": 8, "tools": [{"type": "function", "function": {"name": "a<b", "parameters": {
+    "type": "object", "properties": {"x": {"type": "string"}}}}}]}
+OFF_LINE = "ordinary tool requests: no grammar (--auto-tool-grammar off, the default)"
+ON_LINE = "ordinary tool requests: a grammar from <tool_call> on (--auto-tool-grammar on)"
+NO_EFFECT_LINE = ("ordinary tool requests: no grammar, structured output is off "
+                  "(--auto-tool-grammar on has no effect)")
+
+
+@pytest.mark.parametrize("flags, env, line, ordinary, single", [
+    ([], {}, OFF_LINE, 200, 400),
+    (["--auto-tool-grammar", "on"], {}, ON_LINE, 400, 400),
+    ([], {"RAGON_AUTO_TOOL_GRAMMAR": "1"}, ON_LINE, 400, 400),
+    (["--auto-tool-grammar", "on"], {"RAGON_AUTO_TOOL_GRAMMAR": "0"}, OFF_LINE, 200, 400),
+    (["--auto-tool-grammar", "on"], {"RAGON_STRUCTURED": "0"}, NO_EFFECT_LINE, 200, 200),
+], ids=["default", "option", "environment", "environment-wins", "structured-off"])
+def test_ordinary_tools_request(tmp_path, flags, env, line, ordinary, single):
+    """An ordinary tools request takes a grammar with --auto-tool-grammar on only, one that asks for a single call takes
+    it whatever the setting, and RAGON_STRUCTURED=0 takes both away."""
+    write_checkpoint(tmp_path, context=2048)
+    with running_server(tmp_path, "--sessions", "1", "--max-context", "2048", "--no-kv-pages", "--prefix-kv-mb", "0",
+                        *flags, env=env) as client:
+        assert line in client.log().splitlines()
+        for body, want in ((BAD_NAME, ordinary), ({**BAD_NAME, "parallel_tool_calls": False}, single)):
+            status, out = client.request("/v1/chat/completions", body)
+            assert status == want, (status, out)
+            if want == 400:
+                assert out["error"]["code"] == "invalid_tools", out

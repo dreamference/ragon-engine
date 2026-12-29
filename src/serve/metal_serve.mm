@@ -28,8 +28,9 @@
 // - structured output (a build with RAGON_GRAMMAR; off on Metal unless RAGON_STRUCTURED=1): the request's
 //   grammar (serve/structured.hpp) masks the host sampler (sample_logits_masked) from the first token, or from the
 //   one after `</think>` when it thinks; speculation verifies under per-row masks (Model::speculate), the GPU pick
-//   loop is off for such requests (it cannot mask). Every other request decodes exactly as without it. The launcher
-//   offers apply_patch as a grammar tool, so every agent turn is such a request.
+//   loop is off for such requests (it cannot mask). Every other request decodes exactly as without it, ordinary
+//   tools requests too unless --auto-tool-grammar is on. The launcher offers apply_patch as a grammar tool, so its
+//   agent turns are such requests.
 // - a thinking budget (serve/thinking_budget.hpp) is a constraint too, from the first token on, the request's grammar
 //   inside it. While it allows every token nothing is masked; only the GPU pick loop is off for the whole request.
 // - the HTTP layer is plain POSIX sockets, HTTP/1.1, one thread a connection, `Connection: close`. The engine
@@ -95,6 +96,7 @@
 #include "serve/request_span.hpp"
 #include "serve/session_store.hpp"
 #include "serve/host_memory.hpp"
+#include "serve/switches.hpp"
 #include "serve/thinking_budget.hpp"
 #include "tokenizer/tokenizer.hpp"
 #ifdef RAGON_HAS_GRAMMAR
@@ -1107,6 +1109,7 @@ struct Server {
   const ragon::grammar::Vocab* grammar_vocab = nullptr;
   ragon::grammar::Compiler* grammar_compiler = nullptr;
 #endif
+  bool auto_tool_grammar = false;  // --auto-tool-grammar: ordinary tools requests take a grammar too
 };
 
 // Drains the job's outbox to the socket until the engine closes it; keep-alives while the engine has not written.
@@ -1209,7 +1212,7 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
       throw std::invalid_argument("RAGON_METAL_IGNORE_EOS cannot be combined with thinking_token_budget");
 #ifdef RAGON_HAS_GRAMMAR
     if (S.grammar_compiler)
-      if (std::optional<ragon::grammar::Grammar> g = request_grammar(*S.grammar_compiler, q)) {
+      if (std::optional<ragon::grammar::Grammar> g = request_grammar(*S.grammar_compiler, q, S.auto_tool_grammar)) {
         if (S.engine->bans_stops())
           throw std::invalid_argument("RAGON_METAL_IGNORE_EOS cannot be combined with structured output");
         grammar = std::move(g);
@@ -1604,7 +1607,8 @@ int usage() {
                "[--max-context N] [--chunk C] [--keepalive-seconds N] [--repetition-detection P,p,R,K|off] "
                "[--repetition-report incomplete|completed] [--api-key KEY] [--pretokenizer production|checkpoint] "
                "[--draft DIR [--spec-block N] [--sparse-head-dir DIR]] [--sessions N] [--reopen memory|off|DIR (default memory)] "
-               "[--host-reserve-mb MB] [--admit-reserve-mb MB] [--start-wait-seconds S (default 120)] [--telemetry ENDPOINT]\n");
+               "[--host-reserve-mb MB] [--admit-reserve-mb MB] [--start-wait-seconds S (default 120)] [--telemetry ENDPOINT] "
+               "[--auto-tool-grammar on|off]\n");
   return 2;
 }
 
@@ -1664,6 +1668,10 @@ int main(int argc, char** argv, char** envp) try {
     std::optional<std::string> telemetry;  // --telemetry: the local telemetry writer's endpoint
     long admit_reserve_mb = metal_admit_reserve_mb(memsize);
     long start_wait_s = kMetalStartWaitSeconds;
+    bool auto_tool_grammar = false;
+    const ragon::serve::Switch switches[] = {
+        {"--auto-tool-grammar", "RAGON_AUTO_TOOL_GRAMMAR", &auto_tool_grammar},
+    };
     for (int i = 1; i < argc; ++i) {
       const std::string a = argv[i];
       auto next = [&]() -> std::string {
@@ -1693,6 +1701,9 @@ int main(int argc, char** argv, char** envp) try {
       else if (a == "--admit-reserve-mb") admit_reserve_mb = std::atol(next().c_str());
       else if (a == "--telemetry") telemetry = next();
       else if (a == "--start-wait-seconds") start_wait_s = std::atol(next().c_str());
+      else if (const ragon::serve::Switch* s = ragon::serve::find_switch(switches, a)) {
+        if (!s->set(next())) return usage();
+      }
       else return usage();
     }
     if (model_dir.empty() || max_ctx < 2 || chunk < 1 || (requested_sessions && (*requested_sessions < 1 || *requested_sessions > 16)) ||
@@ -1704,7 +1715,7 @@ int main(int argc, char** argv, char** envp) try {
     if (name.empty()) name = model_dir.substr(model_dir.find_last_of('/') + 1);
     if (const char* k = std::getenv("RAGON_KEEPALIVE_SECONDS")) keepalive_s = std::atoi(k);
     if (const char* w = std::getenv("RAGON_START_WAIT_SECONDS")) start_wait_s = std::atol(w);
-    if (start_wait_s < 0) return usage();
+    if (start_wait_s < 0 || ragon::serve::read_switch_env(switches)) return usage();
 
     // Session slots: each has its own KV cache and recurrent state (no re-read when conversations alternate), and
     // RAGON_METAL_SNAPSHOTS (default 4) snapshots of its recurrent state, for forks and re-rendered histories.
@@ -1845,8 +1856,8 @@ int main(int argc, char** argv, char** envp) try {
     if (reopen != "off" && snaps == 0) std::fprintf(stderr, "metal serve: --reopen needs snapshots, off\n");
     if (std::getenv("RAGON_METAL_MEMLOG")) m.mem_log("loaded");
     Engine engine(m, tok, sp, max_ctx, chunk, ignore_eos, spec_block, reopen != "off" && snaps > 0);
-    // Structured output on Metal is OFF by default until its paired quality night reads EQUAL (every agent turn is
-    // a constrained request, and its masked acceptance changes sampled text); RAGON_STRUCTURED=1 turns it on in a
+    // Structured output on Metal is OFF by default until its paired quality night reads EQUAL (an agent turn that
+    // offers a grammar tool is a constrained request, and its masked acceptance changes sampled text); RAGON_STRUCTURED=1 turns it on in a
     // build with RAGON_GRAMMAR. Off, those fields are read and not enforced, as before the grammar was wired in.
 #ifdef RAGON_HAS_GRAMMAR
     std::unique_ptr<ragon::grammar::Vocab> grammar_vocab;
@@ -1867,6 +1878,9 @@ int main(int argc, char** argv, char** envp) try {
       std::fprintf(stderr, "structured output off (the Metal default; RAGON_STRUCTURED=1 turns it on): those fields "
                            "are read and not enforced\n");
     }
+    S.auto_tool_grammar = auto_tool_grammar;
+    std::fprintf(stderr, "%s\n",
+                 ragon::serve::auto_tool_grammar_line(S.grammar_compiler != nullptr, auto_tool_grammar).c_str());
     std::fprintf(stderr, "metal serve: reopen %s\n", reopen == "off" || snaps == 0 ? "off" : drive ? "memory and drive" : "memory");
     S.engine = &engine;
     if (saves) {

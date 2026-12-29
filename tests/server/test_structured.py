@@ -156,10 +156,15 @@ def test_tool_choice_auto_unchanged(structured):
 
 
 def test_tool_choice_auto_offered_names_only(structured):
-    """Under auto, function tools only, a call names an offered tool even when the prompt gives it another name:
-    Codex's tool descriptions show the code-index tools' Code Mode alias mcp__ragon_code__*, and unconstrained the
-    HIP build called the alias in 2.5-6.2 % of sampled first calls. Unconstrained (6fcaccfa, HIP), these 16 seeds
-    give 5 calls of the alias here."""
+    """With --auto-tool-grammar on (skipped where it is off, the default): under auto, function tools only, a call names
+    an offered tool even when the prompt gives it another name. Codex's tool descriptions show the code-index tools'
+    Code Mode alias mcp__ragon_code__*, and unconstrained the HIP build called the alias in 2.5-6.2 % of sampled first
+    calls. Unconstrained (6fcaccfa, HIP), these 16 seeds give 5 calls of the alias here."""
+    status, _ = structured.request("/v1/chat/completions", {
+        "messages": [{"role": "user", "content": "Say hi."}], "max_tokens": 1, "chat_template_kwargs": NO_THINK,
+        "tools": [{"type": "function", "function": {"name": "a<b", "parameters": {"type": "object"}}}]})
+    if status != 400:
+        pytest.skip("ordinary tools requests take no grammar on this server (--auto-tool-grammar off)")
     calls = []
     for seed in range(16):
         out = structured.post("/v1/chat/completions", {

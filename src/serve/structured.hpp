@@ -71,14 +71,15 @@ inline grammar::ToolCallSpec tool_spec(const json& tools, grammar::ToolCallSpec:
 // The request's grammar, or nothing when it asks for none (API §3, §4):
 //   - tool_choice "required" or named (with tools): calls only, the name fixed when named;
 //   - response_format: the JSON answer, or with tools under auto the JSON answer or calls;
-//   - any other request with tools (auto): free text, and from "<tool_call>" on a call of an offered tool (a custom
-//     tool's input in its grammar); one call when not parallel. A call to a name the request did not offer is never
-//     useful (the agent refuses it), and unconstrained the model wrote one: Codex's code-index tools under their
-//     code-mode alias mcp__ragon_code__*, in 2.5-6.2 % of sampled first code-tool calls on the HIP build;
-//   - anything else (no tools, no response_format): nothing, so the request runs exactly as without the knob.
+//   - under auto, a custom tool with a grammar format, or parallel_tool_calls false: free text, and from "<tool_call>"
+//     on a call of an offered tool (a custom tool's input in its grammar); one call when not parallel;
+//   - `auto_tools` (--auto-tool-grammar, off by default): the same for every other request with tools;
+//   - anything else: nothing, so the request runs exactly as without the knob. An ordinary tools request is one: the
+//     model was not trained under this mask, so by default it samples freely and can write a call to a name the
+//     request did not offer (2.5-6.2 % of sampled first code-tool calls on the HIP build); the client refuses that call.
 // Completions take only response_format. Throws grammar::Error (a 400 with its code and the stage 1 text) or
 // std::invalid_argument (a 400).
-inline std::optional<grammar::Grammar> request_grammar(grammar::Compiler& c, const Request& r) {
+inline std::optional<grammar::Grammar> request_grammar(grammar::Compiler& c, const Request& r, bool auto_tools) {
   using Choice = grammar::ToolCallSpec::Choice;
   const bool tools = r.chat && !r.tools.empty();
   if (r.chat && !r.tool_choice_named.empty() && r.tools.empty())
@@ -99,7 +100,7 @@ inline std::optional<grammar::Grammar> request_grammar(grammar::Compiler& c, con
       throw std::invalid_argument(param + " must be an object");
     schema = rf["json_schema"]["schema"];
   }
-  if (tools) {
+  if (tools && (auto_tools || !r.response_format.is_null() || !r.custom_formats.empty() || !r.parallel_tool_calls)) {
     grammar::ToolCallSpec s = tool_spec(r.tools, Choice::kAuto, r.custom_formats);
     if (schema) s.json_schema = *schema;
     else if (!r.response_format.is_null()) s.json_object = true;

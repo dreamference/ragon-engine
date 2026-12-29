@@ -620,7 +620,7 @@ int main(int argc, char** argv) {
             {"type", "json_schema"},
             {"json_schema", {{"name", "check"}, {"schema", nlohmann::ordered_json::parse(read_file(grammar_schema))}}}};
       }
-      const ragon::grammar::Grammar g = *ragon::serve::request_grammar(gcomp, r);
+      const ragon::grammar::Grammar g = *ragon::serve::request_grammar(gcomp, r, false);
       const int words = gvocab.words();
       make_constraint = [g, words] { return std::make_shared<ragon::serve::GrammarConstraint>(g, words); };
 #else

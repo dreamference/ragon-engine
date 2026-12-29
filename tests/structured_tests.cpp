@@ -65,7 +65,7 @@ json chat_body() {
 // The 400 request_grammar's caller answers: "code|message", "" when it builds.
 std::string refusal(const Request& r) {
   try {
-    (void)request_grammar(*g_comp, r);
+    (void)request_grammar(*g_comp, r, false);
   } catch (const grammar::Error& e) {
     return e.code + "|" + e.what();
   } catch (const std::invalid_argument& e) {
@@ -78,34 +78,34 @@ void test_parse() {
   json b = chat_body();
   Request r = parse_request(b, true);
   EXPECT(r.response_format.is_null() && !r.tool_choice_required);
-  EXPECT(!request_grammar(*g_comp, r));
+  EXPECT(!request_grammar(*g_comp, r, false));
   b["response_format"] = {{"type", "text"}};
   EXPECT(parse_request(b, true).response_format.is_null());
   b["response_format"] = {{"type", "json_object"}};
   r = parse_request(b, true);
-  EXPECT(r.response_format.value("type", "") == "json_object" && request_grammar(*g_comp, r));
+  EXPECT(r.response_format.value("type", "") == "json_object" && request_grammar(*g_comp, r, false));
   b["response_format"] = {{"type", "json_schema"}, {"json_schema", {{"name", "x"}, {"schema", json::parse(kSchema)}}}};
   r = parse_request(b, true);
-  EXPECT(r.response_format.value("type", "") == "json_schema" && request_grammar(*g_comp, r));
+  EXPECT(r.response_format.value("type", "") == "json_schema" && request_grammar(*g_comp, r, false));
   b.erase("response_format");
   b["tool_choice"] = "required";
   b["tools"] = json::parse(kTools);
   r = parse_request(b, true);
-  EXPECT(r.tool_choice_required && request_grammar(*g_comp, r));
+  EXPECT(r.tool_choice_required && request_grammar(*g_comp, r, false));
   b["tools"] = json::array();
   b.erase("tools");
-  EXPECT(!request_grammar(*g_comp, parse_request(b, true)));  // required without tools: nothing to call
+  EXPECT(!request_grammar(*g_comp, parse_request(b, true), false));  // required without tools: nothing to call
   b["tool_choice"] = "auto";
   EXPECT(!parse_request(b, true).tool_choice_required);
   // Completions take response_format (stage 4), never tools.
   json cb = {{"model", "m"}, {"prompt", "Answer in JSON:"}};
-  EXPECT(!request_grammar(*g_comp, parse_request(cb, false)));
+  EXPECT(!request_grammar(*g_comp, parse_request(cb, false), false));
   cb["response_format"] = {{"type", "text"}};
-  EXPECT(!request_grammar(*g_comp, parse_request(cb, false)));
+  EXPECT(!request_grammar(*g_comp, parse_request(cb, false), false));
   cb["response_format"] = {{"type", "json_object"}};
-  EXPECT(request_grammar(*g_comp, parse_request(cb, false)));
+  EXPECT(request_grammar(*g_comp, parse_request(cb, false), false));
   cb["response_format"] = {{"type", "json_schema"}, {"json_schema", {{"name", "x"}, {"schema", json::parse(kSchema)}}}};
-  EXPECT(request_grammar(*g_comp, parse_request(cb, false)));
+  EXPECT(request_grammar(*g_comp, parse_request(cb, false), false));
   cb["response_format"]["json_schema"]["schema"] = {{"type", "text"}};
   EXPECT(refusal(parse_request(cb, false)) ==
          "invalid_json_schema|response_format.json_schema.schema: 'type' must be one of object, array, string, number, "
@@ -151,15 +151,35 @@ bool complete(const grammar::Grammar& g, const std::string& text) {
   return m.accept_string(text) && m.can_stop();
 }
 
-// Stage 4: tool_choice named, parallel_tool_calls, the Responses route's text.format and custom-tool grammars.
 // An ordinary request (tools, tool_choice auto, no response_format, no custom grammar, parallel calls on) takes no
-// grammar.
+// grammar unless the setting is on. The requests that ask for one take it whatever the setting.
 void test_ordinary() {
   json b = chat_body();
   b["tools"] = json::parse(kTools);
-  EXPECT(!request_grammar(*g_comp, parse_request(b, true)));
+  EXPECT(!request_grammar(*g_comp, parse_request(b, true), false));
+  EXPECT(request_grammar(*g_comp, parse_request(b, true), true));
+  json rb = responses_body();
+  rb["tools"][1].erase("format");  // a custom tool without a grammar asks for none either
+  EXPECT(!request_grammar(*g_comp, parse_responses_request(rb), false));
+  EXPECT(request_grammar(*g_comp, parse_responses_request(rb), true));
+  for (const bool on : {false, true}) {
+    json q = b;
+    q["response_format"] = {{"type", "json_object"}};
+    EXPECT(request_grammar(*g_comp, parse_request(q, true), on));
+    q = b;
+    q["tool_choice"] = "required";
+    EXPECT(request_grammar(*g_comp, parse_request(q, true), on));
+    q["tool_choice"] = {{"type", "function"}, {"function", {{"name", "get_weather"}}}};
+    EXPECT(request_grammar(*g_comp, parse_request(q, true), on));
+    q = b;
+    q["parallel_tool_calls"] = false;  // Codex's compaction request
+    EXPECT(request_grammar(*g_comp, parse_request(q, true), on));
+    EXPECT(request_grammar(*g_comp, parse_responses_request(responses_body()), on));  // apply_patch in its Lark grammar
+    EXPECT(!request_grammar(*g_comp, parse_request(chat_body(), true), on));          // no tools
+  }
 }
 
+// Stage 4: tool_choice named, parallel_tool_calls, the Responses route's text.format and custom-tool grammars.
 void test_routes() {
   const std::string weather = "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n"
                               "</tool_call>";
@@ -167,9 +187,9 @@ void test_routes() {
   json b = chat_body();
   b["tools"] = json::parse(kTools);
   b["tools"].push_back({{"type", "function"}, {"function", {{"name", "get_time"}, {"parameters", {{"type", "object"}}}}}});
-  // Auto, function tools only: free text and calls of offered tools, several at once; a name that is not offered
-  // never completes, an offered tool's code-mode alias included.
-  std::optional<grammar::Grammar> g = request_grammar(*g_comp, parse_request(b, true));
+  // Auto, function tools only, with the setting on: free text and calls of offered tools, several at once; a name that
+  // is not offered never completes, an offered tool's code-mode alias included.
+  std::optional<grammar::Grammar> g = request_grammar(*g_comp, parse_request(b, true), true);
   std::string alias = weather;
   alias.replace(alias.find("get_weather"), 11, "mcp__w__get_weather");
   EXPECT(g && complete(*g, "No call needed.") && complete(*g, "Let me look.\n\n" + weather) &&
@@ -177,7 +197,7 @@ void test_routes() {
   // A function that declares no parameter names (get_time's open schema, ping's none) is called with or without
   // arguments: only its name is checked.
   b["tools"].push_back({{"type", "function"}, {"function", {{"name", "ping"}}}});
-  g = request_grammar(*g_comp, parse_request(b, true));
+  g = request_grammar(*g_comp, parse_request(b, true), true);
   const std::string time_call =
       "<tool_call>\n<function=get_time>\n<parameter=zone>\nUTC\n</parameter>\n</function>\n</tool_call>";
   const std::string ping_call = "<tool_call>\n<function=ping>\n</function>\n</tool_call>";
@@ -187,19 +207,19 @@ void test_routes() {
   b["tool_choice"] = {{"type", "function"}, {"function", {{"name", "get_weather"}}}};
   Request r = parse_request(b, true);
   EXPECT(r.tool_choice_named == "get_weather" && r.tools.size() == 1);
-  g = request_grammar(*g_comp, r);
+  g = request_grammar(*g_comp, r, false);
   EXPECT(g && complete(*g, weather) && !complete(*g, "Sure.\n" + weather));
   b["tool_choice"] = {{"type", "function"}, {"function", {{"name", "get_stock"}}}};
   EXPECT(refusal(parse_request(b, true)) == "invalid_tools|tool_choice: the function 'get_stock' is not in tools");
   // parallel_tool_calls false: one call. Under required no second call; under auto free text and at most one call.
   b["tool_choice"] = "required";
-  g = request_grammar(*g_comp, parse_request(b, true));
+  g = request_grammar(*g_comp, parse_request(b, true), false);
   EXPECT(g && complete(*g, weather + "\n" + weather));
   b["parallel_tool_calls"] = false;
-  g = request_grammar(*g_comp, parse_request(b, true));
+  g = request_grammar(*g_comp, parse_request(b, true), false);
   EXPECT(g && complete(*g, weather) && !complete(*g, weather + "\n" + weather));
   b["tool_choice"] = "auto";
-  g = request_grammar(*g_comp, parse_request(b, true));
+  g = request_grammar(*g_comp, parse_request(b, true), false);
   EXPECT(g && complete(*g, "Let me look.\n\n" + weather) && complete(*g, "No call needed.") &&
          !complete(*g, weather + "\n" + weather));
 
@@ -207,7 +227,7 @@ void test_routes() {
   json rb = responses_body();
   r = parse_responses_request(rb);
   EXPECT(r.custom_formats.size() == 1 && r.custom_formats[0].index == 1 && r.custom_formats[0].syntax == "lark");
-  g = request_grammar(*g_comp, r);
+  g = request_grammar(*g_comp, r, false);
   const std::string patch = "*** Begin Patch\n*** Add File: a.txt\n+hello\n*** End Patch";
   const std::string patch_call = grammar::custom_tool_prefix("apply_patch") + patch + kCallEnd;
   const std::string shell_call = "<tool_call>\n<function=shell>\n<parameter=command>\nls -la\n</parameter>\n</function>\n"
@@ -226,7 +246,7 @@ void test_routes() {
                                                     "SOURCE: /[\\s\\S]+/\n"}}}});
   r = parse_responses_request(eb);
   EXPECT(r.custom_formats.size() == 2);
-  g = request_grammar(*g_comp, r);
+  g = request_grammar(*g_comp, r, false);
   const std::string exec_pre = grammar::custom_tool_prefix("exec");
   EXPECT(g && complete(*g, exec_pre + "const r = await tools.exec_command({cmd: \"ls\"});\ntext(r);" + kCallEnd) &&
          complete(*g, exec_pre + "// @exec: {\"yield_time_ms\": 1000}\ntext(\"hi\");" + kCallEnd) &&
@@ -234,17 +254,17 @@ void test_routes() {
          !complete(*g, exec_pre + kCallEnd));
   // Named custom tool, in the Responses shape.
   rb["tool_choice"] = {{"type", "custom"}, {"name", "apply_patch"}};
-  g = request_grammar(*g_comp, parse_responses_request(rb));
+  g = request_grammar(*g_comp, parse_responses_request(rb), false);
   EXPECT(g && complete(*g, patch_call) && !complete(*g, shell_call));
   rb["tool_choice"] = {{"type", "function"}, {"name", "shell"}};
-  g = request_grammar(*g_comp, parse_responses_request(rb));
+  g = request_grammar(*g_comp, parse_responses_request(rb), false);
   EXPECT(g && complete(*g, shell_call) && !complete(*g, patch_call));
   rb["tool_choice"] = "required";
   rb["parallel_tool_calls"] = false;
-  g = request_grammar(*g_comp, parse_responses_request(rb));
+  g = request_grammar(*g_comp, parse_responses_request(rb), false);
   EXPECT(g && complete(*g, patch_call) && !complete(*g, shell_call + "\n" + patch_call) && !complete(*g, "Done."));
   rb["tool_choice"] = "none";
-  EXPECT(!request_grammar(*g_comp, parse_responses_request(rb)));
+  EXPECT(!request_grammar(*g_comp, parse_responses_request(rb), false));
   // The 400s name the tool by its index in the body.
   rb = responses_body();
   rb["tools"][1]["format"]["definition"] = "start: \"a\"i\n";
@@ -255,35 +275,35 @@ void test_routes() {
   rb["tools"][1]["format"] = {{"type", "grammar"}, {"syntax", "regex"}, {"definition", "[a-z]+(?=x)"}};
   EXPECT(refusal(parse_responses_request(rb)).rfind("unsupported_grammar|tools[1].format: ", 0) == 0);
   rb["tools"][1]["format"] = {{"type", "grammar"}, {"syntax", "regex"}, {"definition", "[0-9]{3}"}};
-  g = request_grammar(*g_comp, parse_responses_request(rb));
+  g = request_grammar(*g_comp, parse_responses_request(rb), false);
   EXPECT(g && complete(*g, grammar::custom_tool_prefix("apply_patch") + "123" + kCallEnd) &&
          !complete(*g, grammar::custom_tool_prefix("apply_patch") + "12a" + kCallEnd));
   rb["tools"][1]["format"] = {{"type", "grammar"}, {"syntax", "lark"}, {"definition", ""}};
   EXPECT(refusal(parse_responses_request(rb)) == "invalid_grammar|tools[1].format: the definition is missing or empty");
   rb["tools"][1]["format"]["definition"] = "start: missing_rule\n";
   EXPECT(refusal(parse_responses_request(rb)).rfind("invalid_grammar|", 0) == 0);
-  // A custom tool in the text format, or without one, constrains only the name: its input is free text, and a call
+  // With the setting on, a custom tool in the text format, or without one, constrains only the name: its input is free text, and a call
   // to a tool that is not offered never completes.
   const std::string free_call = grammar::custom_tool_prefix("apply_patch") + "--- a/a.txt\n+++ b/a.txt\n" + kCallEnd;
   std::string alias_call = shell_call;
   alias_call.replace(alias_call.find("=shell"), 6, "=mcp__x__shell");
   rb["tools"][1]["format"] = {{"type", "text"}};
-  g = request_grammar(*g_comp, parse_responses_request(rb));
+  g = request_grammar(*g_comp, parse_responses_request(rb), true);
   EXPECT(g && complete(*g, free_call) && complete(*g, shell_call) && complete(*g, "Done.") && !complete(*g, alias_call));
   rb["tools"][1].erase("format");
-  g = request_grammar(*g_comp, parse_responses_request(rb));
+  g = request_grammar(*g_comp, parse_responses_request(rb), true);
   EXPECT(g && complete(*g, free_call) && !complete(*g, alias_call));
 
   // text.format: json_schema (flat), json_object, text; its 400s name text.format.
   json tb = {{"model", "m"}, {"input", "hi"}};
-  EXPECT(!request_grammar(*g_comp, parse_responses_request(tb)));
+  EXPECT(!request_grammar(*g_comp, parse_responses_request(tb), false));
   tb["text"] = {{"format", {{"type", "text"}}}};
-  EXPECT(!request_grammar(*g_comp, parse_responses_request(tb)));
+  EXPECT(!request_grammar(*g_comp, parse_responses_request(tb), false));
   tb["text"]["format"] = {{"type", "json_schema"}, {"name", "x"}, {"strict", true}, {"schema", json::parse(kSchema)}};
-  g = request_grammar(*g_comp, parse_responses_request(tb));
+  g = request_grammar(*g_comp, parse_responses_request(tb), false);
   EXPECT(g && complete(*g, R"({"name": "a", "n": 1, "tags": [], "ok": true})") && !complete(*g, "{}"));
   tb["text"]["format"] = {{"type", "json_object"}};
-  g = request_grammar(*g_comp, parse_responses_request(tb));
+  g = request_grammar(*g_comp, parse_responses_request(tb), false);
   EXPECT(g && complete(*g, "{}") && !complete(*g, "hello"));
   tb["text"]["format"] = {{"type", "json_schema"}, {"name", "x"}, {"schema", {{"type", "string"}, {"pattern", "a+"}}}};
   EXPECT(refusal(parse_responses_request(tb)).rfind(
@@ -356,7 +376,7 @@ bool valid(const json& v) {
 void test_drive_schema() {
   json b = chat_body();
   b["response_format"] = {{"type", "json_schema"}, {"json_schema", {{"name", "x"}, {"schema", json::parse(kSchema)}}}};
-  const auto g = request_grammar(*g_comp, parse_request(b, true));
+  const auto g = request_grammar(*g_comp, parse_request(b, true), false);
   EXPECT(g.has_value());
   std::mt19937_64 rng(3);
   int good = 0;
@@ -381,7 +401,7 @@ void test_drive_required() {
   json b = chat_body();
   b["tool_choice"] = "required";
   b["tools"] = json::parse(kTools);
-  const auto g = request_grammar(*g_comp, parse_request(b, true));
+  const auto g = request_grammar(*g_comp, parse_request(b, true), false);
   EXPECT(g.has_value());
   std::mt19937_64 rng(9);
   for (int trial = 0; trial < 20; ++trial) {

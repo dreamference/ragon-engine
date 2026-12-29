@@ -89,7 +89,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         try {
           const ragon::serve::Request r = data[0] % 7 == 6 ? ragon::serve::parse_responses_request(body)
                                                             : ragon::serve::parse_request(body, (data[0] & 8) != 0);
-          if (auto g = ragon::serve::request_grammar(comp, r)) walk(*g, r.prompt_text.substr(0, 64));
+          if (auto g = ragon::serve::request_grammar(comp, r, true)) walk(*g, r.prompt_text.substr(0, 64));
         } catch (const std::invalid_argument&) {
           // a 400 of the route parser: expected
         } catch (const nlohmann::json::exception&) {
