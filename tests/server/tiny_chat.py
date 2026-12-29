@@ -1,6 +1,8 @@
 """Run explicitly with RAGON_SERVE_BIN pointing to the built CUDA server."""
 
 import json
+import os
+import subprocess
 
 import pytest
 
@@ -147,3 +149,9 @@ def test_the_late_reminders_setting(tmp_path, flags, env, on):
     assert last > first if on else last == first
     assert ("late instructions: a reminder in their place (--late-reminders on)" if on else
             "late instructions: moved to the leading system message (--late-reminders off, the default)") in log
+
+
+def test_the_usage_names_the_default_of_late_reminders():
+    """Without a model the server says what it takes, and what holds when the option is not given."""
+    said = subprocess.run([os.environ["RAGON_SERVE_BIN"]], capture_output=True, text=True, timeout=60)
+    assert said.returncode == 2 and "[--late-reminders on|off (default off)]" in said.stderr
