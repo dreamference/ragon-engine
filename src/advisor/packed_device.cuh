@@ -71,8 +71,8 @@ struct Retile {
     dest[b * 9 + 8] = scales[b];
   }
 };
-// Makes the runtime take its own memory before the first window: one small use of each kind of allocation, copy, fill and
-// kernel that a load makes. Its shared memory stays after a free: 74,752,000 bytes before and after freeing two blocks.
+// Makes the runtime take its own memory before the first window: small uses of each kind of allocation, copy, fill and
+// kernel that a load makes, in four rounds, because it takes a part only at the third fill and none in 4,096 of each. Its shared memory stays after a free: 74,752,000 bytes before and after freeing two blocks.
 inline void packed_start() {
   constexpr size_t size = 4096, values = 2048, scales = 3072;
   constexpr int tiles = 128;
@@ -81,12 +81,15 @@ inline void packed_start() {
   host.allocate(size, true);
   std::memset(host.data, 0, size);
   device.allocate(size);
-  packed_zero(device.data, size);
-  packed_check(gpu::memcpy_sync(device.data, host.data, size, gpu::kH2D));
-  packed_check(gpu::memcpy_sync(device.data, plain.data(), size, gpu::kH2D));
-  DeviceLaunch{}(tiles, Retile{device.data, device.data + values, device.data + scales});
-  packed_check(gpu::device_sync());
-  packed_check(gpu::memcpy_sync(plain.data(), device.data, size, gpu::kD2H));
+  for (int round = 0; round < 4; ++round) {
+    packed_zero(device.data, size);
+    packed_check(gpu::device_sync());
+    packed_check(gpu::memcpy_sync(device.data, host.data, size, gpu::kH2D));
+    packed_check(gpu::memcpy_sync(device.data, plain.data(), size, gpu::kH2D));
+    DeviceLaunch{}(tiles, Retile{device.data, device.data + values, device.data + scales});
+    packed_check(gpu::device_sync());
+    packed_check(gpu::memcpy_sync(plain.data(), device.data, size, gpu::kD2H));
+  }
 }
 class PackedDevice final : public PackedDestination {
  public:

@@ -5,13 +5,13 @@
 #
 # The program refuses a rise of shared memory because on Windows a GPU block that does not fit goes there without an
 # error, and then runs slowly. Four pinned upload windows of 64 MiB belong there; each may cost its own size and no more.
-# What the GPU runtime takes for itself has a bound of its own, 8 MiB, which this measurement confirms or replaces.
+# What the GPU runtime takes for itself has a bound of its own, 13 MiB, which this measurement confirms or replaces.
 # Each `start` and `load` must show `window 1` to `window 4` once each, in that order, between packed_start and the device
 # block. A window that is missing, twice, elsewhere or unreadable was not measured, and then no rule is named.
 # -Load also allocates one block of that many GiB, as a half does: only on a box with 96 GiB set aside for the GPU.
 #
 # The last line is `rule=X`. The table was written before any of these readings:
-#   E  a start above 8 MiB, or three runs that differ by more than 1 MiB: no rule yet, find out why
+#   E  a start above 13 MiB, or three runs that differ by more than 1 MiB: no rule yet, find out why
 #   B  a window costs more than 64 MiB after the start: its limit is its size and that rounding
 #   C  a device block adds shared memory, a larger one more: the weights need one step of their own with a measured bound
 #   D  another step of a load adds shared memory after the start: that use belongs into packed_start()
@@ -62,7 +62,7 @@ function Test-Windows($Sequence, [string]$Name) {
 $Starts = @()
 $Sized = @()
 foreach ($Run in 1..3) {
-  foreach ($What in 'bare', 'windows', 'steps') { $null = Read-Sequence @($What) }
+  foreach ($What in 'bare', 'windows', 'steps', 'counts') { $null = Read-Sequence @($What) }
   $Starts += , @(Read-Sequence @('start'))
   Test-Windows $Starts[-1] "start, run $Run"
   $Sized += , @(Read-Sequence @('device'))
@@ -112,7 +112,7 @@ foreach ($Group in $Starts, @($Sized[0..2])) {
     }
   }
 }
-if ($Largest -gt 8 * $MiB) { $Rule = 'E' }
+if ($Largest -gt 13 * $MiB) { $Rule = 'E' }
 if ($Failed) { $Rule = 'none' }
 "largest start: $Largest bytes"
 'this says nothing about dedicated memory: it is no proof for #203 or #546'
