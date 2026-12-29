@@ -72,7 +72,9 @@ struct Retile {
   }
 };
 // Makes the runtime take its own memory before the first window: small uses of each kind of allocation, copy, fill and
-// kernel that a load makes, in four rounds, because it takes a part only at the third fill and none in 4,096 of each. Its shared memory stays after a free: 74,752,000 bytes before and after freeing two blocks.
+// kernel that a load makes, in four rounds, because it takes a part only at the third fill and none in 4,096 of each. Its
+// shared memory stays after a free: 74,752,000 bytes before and after freeing two blocks. Two further blocks of 4 KiB took
+// 983,040 bytes once on Windows; a load makes none after this, and none of its steps added a byte beyond its windows.
 inline void packed_start() {
   constexpr size_t size = 4096, values = 2048, scales = 3072;
   constexpr int tiles = 128;

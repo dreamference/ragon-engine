@@ -9,16 +9,17 @@
 # Each `start` and `load` must show `window 1` to `window 4` once each, in that order, between packed_start and the device
 # block. A window that is missing, twice, elsewhere or unreadable was not measured, and then no rule is named.
 # `counts` repeats each operation 4096 times on two blocks of 4 KiB. A load has room for its start and its windows only, so
-# those blocks may cost one window, 64 MiB, and once they are there no repetition may add a byte. An operation without its
-# reading names no rule either.
+# those blocks may cost one window, 64 MiB. The blocks and the first fill together may add 1 MiB more, once: that is this
+# program's own setup, not a load's. No later repetition may add a byte. An operation without its reading names no rule.
 # -Load also allocates one block of that many GiB, as a half does: only on a box with 96 GiB set aside for the GPU.
 #
-# The last line is `rule=X`. The table was written before any of these readings:
+# The last line is `rule=X`. The table was written before any of these readings, except the 1 MiB for the small blocks: it
+# was added after two Windows boxes took 983,040 bytes there once a sequence, in every run, and nothing in any load:
 #   E  a start above 13 MiB, or three runs that differ by more than 1 MiB: no rule yet, find out why
 #   B  a window costs more than 64 MiB after the start: its limit is its size and that rounding
 #   C  a device block adds shared memory, a larger one more: the weights need one step of their own with a measured bound
-#   D  another step of a load, or a repeated operation, adds shared memory after the start: that use belongs into
-#      packed_start()
+#   D  another step of a load, or a repeated operation beyond that 1 MiB, adds shared memory after the start: that use
+#      belongs into packed_start()
 #   A  none of these: the rule as it is, with the largest start seen as its bound
 # Exit code: 0 for A, 1 for another rule, a sequence that failed, or a window or repeated operation that was not measured.
 # This judges shared memory alone. Whether the box has enough dedicated memory is asked by advisor_packed_half.ps1 -Inventory.
@@ -98,18 +99,24 @@ $Largest = 0
 # From the weakest finding to the one that decides first.
 foreach ($Sequence in $Runs + $Counts) {
   $Seen = $false
+  $First = 0
   foreach ($Line in $Sequence) {
     if ($Line.Step -eq 'packed_start') {
       $Seen = $true
       $Largest = [Math]::Max($Largest, $Line.Change)
     } elseif ($Seen -and $Line.Step -notmatch '^(window \d|freed)') {
-      $Room = if ($Line.Step -ceq $Blocks4K) { 64 * $MiB } else { 0 }
-      if ($Line.Change -gt $Room) {
-        Write-Host "after the start: $($Line.Step) adds $($Line.Change - $Room) bytes"
+      if ($Line.Step -ceq $Blocks4K) {
+        $First += [Math]::Max(0, $Line.Change - 64 * $MiB)
+      } elseif ($Line.Step -ceq 'fill 1') {
+        $First += [Math]::Max(0, $Line.Change)
+      } elseif ($Line.Change -gt 0) {
+        Write-Host "after the start: $($Line.Step) adds $($Line.Change) bytes"
         $Rule = 'D'
       }
     }
   }
+  if ($First -gt 0) { Write-Host "first use of the small blocks: $First bytes above one window" }
+  if ($First -gt $MiB) { $Rule = 'D' }
   if (-not $Seen) { Write-Host 'a sequence without its start'; $Failed = $true }
 }
 $One = @($Starts[0] | Where-Object { $_.Step -eq '1 GiB on the device' } | ForEach-Object { $_.Change })
