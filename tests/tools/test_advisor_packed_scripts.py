@@ -365,6 +365,18 @@ class PackedScriptsTest(unittest.TestCase):
                     self.assertEqual((code, last), (1, "rule=D"), said)
                     self.assertIn(f"after the start: {grows} {at} adds 983040 bytes", said)
 
+    def test_the_first_small_blocks_may_cost_one_window_and_no_more(self):
+        blocks, window = "4 KiB pinned, 4 KiB on the device", 64 << 20
+        for more, expected in ((0, (0, "rule=A")), (1, (1, "rule=D")), (983040, (1, "rule=D"))):
+            with self.subTest(more=more):
+
+                def cost(lines, more=more):
+                    return [line.replace(f"change={window} ", f"change={window + more} ") if blocks in line else line for line in lines]
+
+                code, last, said = self.counts(cost)
+                self.assertEqual((code, last), expected, said)
+                self.assertEqual(f"after the start: {blocks} adds {more} bytes" in said, more > 0, said)
+
     def test_repeated_operations_that_were_not_measured_name_no_rule(self):
         def broken(lines):
             """The rise is there, and its line is cut."""
