@@ -85,11 +85,28 @@ def test_ignore_eos_on_completions(server):
     assert out["usage"]["completion_tokens"] == 40 and out["choices"][0]["finish_reason"] == "length"
 
 
+TOOL = {"type": "function", "function": {"name": "lookup", "description": "Look a word up.", "parameters": {
+    "type": "object", "properties": {"word": {"type": "string"}}}}}
+
+
+def test_auto_function_is_accepted(server):
+    """An ordinary tools request takes no grammar (--auto-tool-grammar off, the default), so the ban can hold."""
+    body = {"model": server.model, "messages": SHORT, "tools": [TOOL], "ignore_eos": True, "max_tokens": 8,
+            "temperature": 0, "repetition_detection": False}
+    status, out = server.request("/v1/chat/completions", body)
+    assert status == 200, (status, out)
+    assert out["choices"][0]["finish_reason"] == "length" and out["usage"]["completion_tokens"] == 8, out
+
+
 @pytest.mark.parametrize("extra", [
     {"ignore_eos": True},  # no cap
     {"ignore_eos": "yes", "max_tokens": 8},
     {"ignore_eos": True, "max_tokens": 8, "response_format": {"type": "json_object"}},
-], ids=["no-cap", "not-boolean", "structured"])
+    {"ignore_eos": True, "max_tokens": 8, "tools": [TOOL], "tool_choice": "required"},
+    {"ignore_eos": True, "max_tokens": 8, "tools": [TOOL],
+     "tool_choice": {"type": "function", "function": {"name": "lookup"}}},
+    {"ignore_eos": True, "max_tokens": 8, "tools": [TOOL], "parallel_tool_calls": False},
+], ids=["no-cap", "not-boolean", "structured", "required", "named", "one-call"])
 def test_ignore_eos_refusals(server, extra):
     status, out = server.request("/v1/chat/completions", dict(model=server.model, messages=SHORT, **extra))
     assert status == 400 and "ignore_eos" in out["error"]["message"], (status, out)
