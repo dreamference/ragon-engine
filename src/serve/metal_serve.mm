@@ -321,6 +321,7 @@ struct Job {
 
 struct Specials {
   int think_end = -1, im_start = -1, im_end = -1, newline = -1, blank_line = -1;
+  bool stray_think_end = true;  // --stray-think-end: a stray "</think>" ends the answer
 };
 
 class Engine {
@@ -584,7 +585,7 @@ class Engine {
     ragon::StreamDecoder dec(tok_), ahead(tok_);  // of the tokens sent; for `stray`, of those it holds too
     StopScanner stops(req.stop);
     std::optional<StrayThinkEnd> stray;  // with thinking off
-    if (req.thinking_off && !req.ignore_eos && !bans_stops()) stray.emplace(sp_.think_end);
+    if (sp_.stray_think_end && req.thinking_off && !req.ignore_eos && !bans_stops()) stray.emplace(sp_.think_end);
     std::optional<RepetitionDetector> repeat;
     if (req.repetition.on()) repeat.emplace(req.repetition);
     std::mt19937_64 rng(req.sampling.seed ? req.sampling.seed : std::random_device{}());
@@ -1608,7 +1609,7 @@ int usage() {
                "[--repetition-report incomplete|completed] [--api-key KEY] [--pretokenizer production|checkpoint] "
                "[--draft DIR [--spec-block N] [--sparse-head-dir DIR]] [--sessions N] [--reopen memory|off|DIR (default memory)] "
                "[--host-reserve-mb MB] [--admit-reserve-mb MB] [--start-wait-seconds S (default 120)] [--telemetry ENDPOINT] "
-               "[--auto-tool-grammar on|off]\n");
+               "[--auto-tool-grammar on|off] [--stray-think-end on|off]\n");
   return 2;
 }
 
@@ -1668,9 +1669,10 @@ int main(int argc, char** argv, char** envp) try {
     std::optional<std::string> telemetry;  // --telemetry: the local telemetry writer's endpoint
     long admit_reserve_mb = metal_admit_reserve_mb(memsize);
     long start_wait_s = kMetalStartWaitSeconds;
-    bool auto_tool_grammar = false;
+    bool auto_tool_grammar = false, stray_think_end = true;
     const ragon::serve::Switch switches[] = {
         {"--auto-tool-grammar", "RAGON_AUTO_TOOL_GRAMMAR", &auto_tool_grammar},
+        {"--stray-think-end", "RAGON_STRAY_THINK_END", &stray_think_end},
     };
     for (int i = 1; i < argc; ++i) {
       const std::string a = argv[i];
@@ -1812,6 +1814,7 @@ int main(int argc, char** argv, char** envp) try {
     S.tok = &tok;
     Specials sp;
     sp.think_end = tok.token_id("</think>");
+    sp.stray_think_end = stray_think_end;
     sp.im_start = tok.token_id("<|im_start|>");
     sp.im_end = tok.token_id("<|im_end|>");
     if (const auto one = tok.encode("\n"); one.size() == 1) sp.newline = one[0];
@@ -1881,6 +1884,7 @@ int main(int argc, char** argv, char** envp) try {
     S.auto_tool_grammar = auto_tool_grammar;
     std::fprintf(stderr, "%s\n",
                  ragon::serve::auto_tool_grammar_line(S.grammar_compiler != nullptr, auto_tool_grammar).c_str());
+    std::fprintf(stderr, "%s\n", ragon::serve::stray_think_end_line(stray_think_end));
     std::fprintf(stderr, "metal serve: reopen %s\n", reopen == "off" || snaps == 0 ? "off" : drive ? "memory and drive" : "memory");
     S.engine = &engine;
     if (saves) {

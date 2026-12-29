@@ -831,9 +831,17 @@ static void test_auto_tool_grammar_line() {
          "ordinary tool requests: no grammar, structured output is off (--auto-tool-grammar off)");
 }
 
+static void test_stray_think_end_line() {
+  using ragon::serve::stray_think_end_line;
+  EXPECT(std::string(stray_think_end_line(true)) ==
+         "stray </think> with thinking off: ends the answer (--stray-think-end on, the default)");
+  EXPECT(std::string(stray_think_end_line(false)) == "stray </think> with thinking off: text (--stray-think-end off)");
+}
+
 int main() {
   test_switches();
   test_auto_tool_grammar_line();
+  test_stray_think_end_line();
   test_matched_stop();
   test_continue_final();
   test_thinking_budget_field();

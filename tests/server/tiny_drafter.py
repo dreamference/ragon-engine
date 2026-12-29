@@ -236,6 +236,20 @@ def test_a_stray_think_end_ends_the_answer(tagged, flags):
 
 
 @pytest.mark.parametrize("draft", [False, True], ids=["plain", "tree"])
+@pytest.mark.parametrize("flags, env, line, answer", [
+    ([], {}, "ends the answer (--stray-think-end on, the default)", (ONCE, "stop", len(ONCE) - 1)),
+    (["--stray-think-end", "off"], {}, "text (--stray-think-end off)", (cut(60), "length", 60)),
+    ([], {"RAGON_STRAY_THINK_END": "0"}, "text (--stray-think-end off)", (cut(60), "length", 60)),
+], ids=["default", "option", "environment"])
+def test_the_stray_think_end_setting(tagged, draft, flags, env, line, answer):
+    """Off, the tag is text and the answer goes on to its token cap. The start log says which it is."""
+    drafter = ["--draft", tagged / "drafter", *DRAFT] if draft else []
+    with serve(tagged, *FLAGS[:4], "--max-context", 4096, "--prefix-kv-mb", 0, *drafter, *flags, env=env) as client:
+        assert f"stray </think> with thinking off: {line}" in client.log().splitlines()
+        assert ask_tagged(client, ENDS, 60, temperature=0, **OFF) == ("", *answer)
+
+
+@pytest.mark.parametrize("draft", [False, True], ids=["plain", "tree"])
 def test_think_end_elsewhere(tmp_path, draft):
     """In the middle of a line the tag is text. So it is before any visible text, and the next one after some ends the answer."""
     def answer(name, *after):

@@ -77,6 +77,9 @@
 // auto, function tools, no response_format, parallel calls allowed) is held to the offered tools' names and parameters
 // from "<tool_call>" on. Requests that ask for a grammar take theirs either way, and RAGON_STRUCTURED=0 turns all off.
 //
+// --stray-think-end on|off (RAGON_STRAY_THINK_END 1/0; default on): with thinking off, whether a "</think>" the model
+// writes at the start of a line of its answer ends that answer (StrayThinkEnd). Off, every such tag is text.
+//
 // --graphs runs each speculative step's draft, verify and commit as captured CUDA graphs (M3); --pdl launches
 // the rows path's kernels with programmatic dependent launch (M3); --attn-bulk loads the rows path's attention
 // tiles with bulk copies (M3); --attn-prefetch N sets how many KV tiles ahead its attention prefetches into L2
@@ -379,6 +382,7 @@ struct ServerContext {
   // changes.
   bool structured = false;
   bool auto_tool_grammar = false;  // --auto-tool-grammar: ordinary tools requests take a grammar too
+  bool stray_think_end = true;     // --stray-think-end: a stray "</think>" ends the answer
 #ifdef RAGON_HAS_GRAMMAR
   std::unique_ptr<grammar::Vocab> grammar_vocab;
   std::unique_ptr<grammar::Compiler> grammar_compiler;
@@ -1774,7 +1778,7 @@ class Scheduler {
     r.stops.emplace(j.req.stop);
     if (j.req.repetition.on()) r.repeat.emplace(j.req.repetition);
     r.in_think = j.req.reasoning;  // the prompt ends inside <think>
-    if (j.req.thinking_off && !j.req.ignore_eos) {
+    if (ctx_.stray_think_end && j.req.thinking_off && !j.req.ignore_eos) {
       r.stray.emplace(ctx_.think_end);
       r.ahead.emplace(*ctx_.tok);
     }
@@ -2815,9 +2819,10 @@ int main(int argc, char** argv) try {
   std::optional<int> sessions_arg, max_context_arg, batch_arg;
   long host_reserve_mb = 16384, admit_reserve_mb = 8192, auto_size = 1, fair_pairing = -1, fanout_plain_above = -1,
        fanout_gang_above = -1, fanout_default = 1, fanout_draft_block = -1;
-  bool auto_tool_grammar = false;
+  bool auto_tool_grammar = false, stray_think_end = true;
   const ragon::serve::Switch switches[] = {
       {"--auto-tool-grammar", "RAGON_AUTO_TOOL_GRAMMAR", &auto_tool_grammar},
+      {"--stray-think-end", "RAGON_STRAY_THINK_END", &stray_think_end},
   };
   double protect_seconds = 30;
   // --decode-floor (on at 36 by default; 0 off), --prefill-max-hold, --floor-side-chunk (C3 A2/A3); --side-share and --fair-pairing are -1
@@ -2935,7 +2940,7 @@ int main(int argc, char** argv) try {
     }
   }
   if (model_dir.empty()) {
-    std::cerr << "usage: ragon-serve --model DIR [--host H] [--port P] [--served-model-name N] [--max-context N] [--draft DIR [--drafter ID=DIR ...] [--drafter-routes FILE] [--draft-block N] [--tree N] [--draft-off-below X] [--draft-off-wide 0|1] [--draft-head sparse|full [--sparse-head-dir DIR] [--sparse-head-dynamic N] [--sparse-head-batch N]]] [--pretokenizer production|checkpoint] [--prefix-checkpoints N] [--checkpoint-limit N] [--branch-checkpoint-min N] [--prefix-kv-mb N] [--keepalive-seconds N] [--telemetry ENDPOINT] [--sessions N] [--session-protect-seconds S] [--batch N] [--prefill-chunk-contended N] [--side-prefill N] [--side-share N] [--fair-pairing 1|0] [--decode-floor F|on] [--prefill-max-hold S] [--floor-side-chunk N] [--host-reserve-mb N] [--admit-reserve-mb N] [--auto-size 1|0] [--plan-only] [--draft-bf16] [--repetition-detection P,p,R,K|off] [--repetition-report incomplete|completed] [--kv-pool-mb N | --kv-flat] [--fanout-plain-above N] [--fanout-gang-above N] [--fanout-default on|off] [--fanout-draft-block N] [--auto-tool-grammar on|off] [--vision on|off] [--vision-max-pixels N] [--vision-cache-mb N] [--jpeg-decoder gpu|cpu] [--lora-library DIR [--lora-paths NAME=DIR,...] [--max-loras-per-batch N] [--max-loaded-loras N]] [--api-key KEY | --api-key-file F]\n";
+    std::cerr << "usage: ragon-serve --model DIR [--host H] [--port P] [--served-model-name N] [--max-context N] [--draft DIR [--drafter ID=DIR ...] [--drafter-routes FILE] [--draft-block N] [--tree N] [--draft-off-below X] [--draft-off-wide 0|1] [--draft-head sparse|full [--sparse-head-dir DIR] [--sparse-head-dynamic N] [--sparse-head-batch N]]] [--pretokenizer production|checkpoint] [--prefix-checkpoints N] [--checkpoint-limit N] [--branch-checkpoint-min N] [--prefix-kv-mb N] [--keepalive-seconds N] [--telemetry ENDPOINT] [--sessions N] [--session-protect-seconds S] [--batch N] [--prefill-chunk-contended N] [--side-prefill N] [--side-share N] [--fair-pairing 1|0] [--decode-floor F|on] [--prefill-max-hold S] [--floor-side-chunk N] [--host-reserve-mb N] [--admit-reserve-mb N] [--auto-size 1|0] [--plan-only] [--draft-bf16] [--repetition-detection P,p,R,K|off] [--repetition-report incomplete|completed] [--kv-pool-mb N | --kv-flat] [--fanout-plain-above N] [--fanout-gang-above N] [--fanout-default on|off] [--fanout-draft-block N] [--auto-tool-grammar on|off] [--stray-think-end on|off] [--vision on|off] [--vision-max-pixels N] [--vision-cache-mb N] [--jpeg-decoder gpu|cpu] [--lora-library DIR [--lora-paths NAME=DIR,...] [--max-loras-per-batch N] [--max-loaded-loras N]] [--api-key KEY | --api-key-file F]\n";
     return 2;
   }
   for (auto [flag, v] : {std::pair<const char*, std::optional<int>>{"--sessions", sessions_arg},
@@ -3296,6 +3301,8 @@ int main(int argc, char** argv) try {
   }
   ctx.auto_tool_grammar = auto_tool_grammar;
   std::cerr << ragon::serve::auto_tool_grammar_line(ctx.structured, auto_tool_grammar) << "\n";
+  ctx.stray_think_end = stray_think_end;
+  std::cerr << ragon::serve::stray_think_end_line(stray_think_end) << "\n";
   {
     const std::vector<int> one = tok.encode("\n"), two = tok.encode("\n\n");
     ctx.newline = one.size() == 1 ? one[0] : -1;

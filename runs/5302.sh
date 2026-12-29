@@ -8,7 +8,7 @@ build=$(cd "${1:-build}" && pwd) || exit 1
 cd "$(dirname "$0")/.." || exit 1
 head=$(git rev-parse HEAD) || exit 1
 result=FAIL
-if ctest --test-dir "$build" --no-tests=error --output-on-failure -R '^(api|tiny_structured)$'; then
+if ctest --test-dir "$build" --no-tests=error --output-on-failure -R '^(api|structured|tiny_structured)$'; then
     result=PASS
 fi
 printf 'RUN-RESULT issue=5302 result=%s platform=%s head=%s needs=gpu\n' "$result" "$(uname -s)" "$head"
