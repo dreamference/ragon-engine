@@ -9,7 +9,8 @@
 # Each `start` and `load` must show `window 1` to `window 4` once each, in that order, between packed_start and the device
 # block. A window that is missing, twice, elsewhere or unreadable was not measured, and then no rule is named.
 # `counts` repeats each operation 4096 times on two blocks of 4 KiB. A load has room for its start and its windows only, so
-# once those blocks are there no repetition may add a byte. An operation without its reading names no rule either.
+# those blocks may cost one window, 64 MiB, and once they are there no repetition may add a byte. An operation without its
+# reading names no rule either.
 # -Load also allocates one block of that many GiB, as a half does: only on a box with 96 GiB set aside for the GPU.
 #
 # The last line is `rule=X`. The table was written before any of these readings:
@@ -101,9 +102,12 @@ foreach ($Sequence in $Runs + $Counts) {
     if ($Line.Step -eq 'packed_start') {
       $Seen = $true
       $Largest = [Math]::Max($Largest, $Line.Change)
-    } elseif ($Seen -and $Line.Step -notmatch '^(window \d|freed)' -and $Line.Step -cne $Blocks4K -and $Line.Change -gt 0) {
-      Write-Host "after the start: $($Line.Step) adds $($Line.Change) bytes"
-      $Rule = 'D'
+    } elseif ($Seen -and $Line.Step -notmatch '^(window \d|freed)') {
+      $Room = if ($Line.Step -ceq $Blocks4K) { 64 * $MiB } else { 0 }
+      if ($Line.Change -gt $Room) {
+        Write-Host "after the start: $($Line.Step) adds $($Line.Change - $Room) bytes"
+        $Rule = 'D'
+      }
     }
   }
   if (-not $Seen) { Write-Host 'a sequence without its start'; $Failed = $true }
