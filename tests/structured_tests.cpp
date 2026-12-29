@@ -152,6 +152,14 @@ bool complete(const grammar::Grammar& g, const std::string& text) {
 }
 
 // Stage 4: tool_choice named, parallel_tool_calls, the Responses route's text.format and custom-tool grammars.
+// An ordinary request (tools, tool_choice auto, no response_format, no custom grammar, parallel calls on) takes no
+// grammar.
+void test_ordinary() {
+  json b = chat_body();
+  b["tools"] = json::parse(kTools);
+  EXPECT(!request_grammar(*g_comp, parse_request(b, true)));
+}
+
 void test_routes() {
   const std::string weather = "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n"
                               "</tool_call>";
@@ -409,6 +417,7 @@ int main(int argc, char** argv) {
   const std::pair<const char*, void (*)()> tests[] = {
       {"parse", test_parse},
       {"refusals", test_refusals},
+      {"ordinary", test_ordinary},
       {"routes", test_routes},
       {"drive_schema", test_drive_schema},
       {"drive_required", test_drive_required},
