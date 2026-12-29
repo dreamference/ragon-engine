@@ -357,6 +357,16 @@ void test_auto_open_tool_extra_key() {
         // A name ends at its `>`, on its own line, and holds no markup; a block ends at its own close.
         for (const char* key : {"", " ", "a\nb", "a\rb", "a<b", "a>b", "a\tb", "a\x7f"})
           EXPECT(g && !complete(*g, call(arg(key, "blue"))));
+        // The output parser trims a name, so a padded one would take the place of the name without the blanks.
+        for (const char* key : {"path ", " path", "color ", " color", "  color  ", "\u00e9 "}) {
+          EXPECT(g && !complete(*g, call(arg(key, "blue"))));
+          EXPECT(g && !complete(*g, call(path + arg(key, "blue"))));
+        }
+        for (const char* key : {"x", "x y", "x  y", "path 2", "\u00e9", "\u00a0x\u00a0"}) {
+          const std::string text = call(path + arg(key, "blue"));
+          EXPECT(g && complete(*g, text));
+          EXPECT(parsed_arguments(r, text) == nlohmann::json({{"path", "a"}, {key, "blue"}}));
+        }
         EXPECT(g && !complete(*g, call("<parameter=color\nblue\n</parameter>\n")) &&
                !complete(*g, call("<parameter=color>\nblue\n")) &&
                !complete(*g, call("<parameter=color>blue\n</parameter>\n")) &&
