@@ -50,8 +50,8 @@ inline const char* stray_think_end_line(bool on) {
 
 // The start log's line for --late-reminders.
 inline const char* late_reminders_line(bool on) {
-  return on ? "late instructions: a reminder in their place (--late-reminders on, the default)"
-            : "late instructions: moved to the leading system message (--late-reminders off)";
+  return on ? "late instructions: a reminder in their place (--late-reminders on)"
+            : "late instructions: moved to the leading system message (--late-reminders off, the default)";
 }
 
 }  // namespace ragon::serve

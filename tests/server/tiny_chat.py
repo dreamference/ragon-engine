@@ -123,11 +123,12 @@ def test_tool_call_over_http(tiny_server):
 
 
 @pytest.mark.parametrize("flags, env, on", [
-    ((), {}, True), (("--late-reminders", "off"), {}, False), ((), {"RAGON_LATE_REMINDERS": "0"}, False)],
-    ids=["default", "option", "environment"])
+    ((), {}, False), (("--late-reminders", "on"), {}, True), ((), {"RAGON_LATE_REMINDERS": "1"}, True),
+    (("--late-reminders", "on"), {"RAGON_LATE_REMINDERS": "0"}, False)],
+    ids=["default", "option", "environment", "environment over option"])
 def test_the_late_reminders_setting(tmp_path, flags, env, on):
-    """A developer message after the user's stays there as a reminder, which costs its own turn; with the setting off
-    the prompt is the one with that message in front."""
+    """By default a prompt with a developer message after the user's is the one with that message in front; with the
+    setting on the message stays there as a reminder, which costs its own turn."""
     write_checkpoint(tmp_path)
 
     def message(role, text):
@@ -144,5 +145,5 @@ def test_the_late_reminders_setting(tmp_path, flags, env, on):
         first, last = prompt_tokens(client, late, user), prompt_tokens(client, user, late)
         log = client.log().splitlines()
     assert last > first if on else last == first
-    assert ("late instructions: a reminder in their place (--late-reminders on, the default)" if on else
-            "late instructions: moved to the leading system message (--late-reminders off)") in log
+    assert ("late instructions: a reminder in their place (--late-reminders on)" if on else
+            "late instructions: moved to the leading system message (--late-reminders off, the default)") in log

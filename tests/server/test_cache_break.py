@@ -4,7 +4,7 @@ one in the server's log, and what it says.
 These tests read the server's own log. RAGON_SERVE_LOG names the file its stderr goes to; without it they fail, not
 skip: the token counts alone look right with the line missing, or with a wrong one for every request.
 
-    ragon-serve ... 2> serve.log
+    ragon-serve ... --late-reminders on 2> serve.log
     RAGON_SERVE_URL=http://127.0.0.1:8300 RAGON_SERVE_LOG=serve.log python3 -m pytest tests/server/test_cache_break.py
 
 Every case has a thread of its own (a conversation gets one warning a minute) and ends with a request that must put a
@@ -133,8 +133,9 @@ def check(line, level, reason, before, now, reused, at=None):
 
 @pytest.mark.slow
 def test_an_added_notice_is_silent_and_a_moved_one_is_named(server, server_log):
-    """A developer message added after the first turn stays in its place (API §4), so the second turn resumes at the end
-    of the first prompt and nothing is logged. The same message moved to the front changes the first turn."""
+    """With --late-reminders on a developer message added after the first turn stays in its place (API §4), so the second
+    turn resumes at the end of the first prompt and nothing is logged; without it this case fails. The same message moved
+    to the front changes the first turn."""
     t = Thread(server, server_log, "notice")
     rules, notice = message("developer", f"{t.id}. Be brief"), message("developer", "The user's time zone is UTC.")
     first = [rules, message("user", code_text(90) + "Which function returns the largest value for x = 3?")]
