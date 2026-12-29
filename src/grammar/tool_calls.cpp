@@ -26,10 +26,11 @@ using ojson = nlohmann::ordered_json;
 constexpr const char* kCallEnd = "</function>\n</tool_call>";
 constexpr const char* kLead = "root ::= \"\" | \"\\n\" | \"\\n\\n\"\n";  // at most 2 newlines after </think>
 
-// The rest of an open tool's `<parameter=` tag: a name check_name takes that is not blank, then `>` and the newline.
-// The name holds no `>` and no newline, so it ends where the output parser ends it.
+// The rest of an open tool's `<parameter=` tag: a name check_name takes that starts and ends with no blank, then `>`
+// and the newline. The name holds no `>` and no newline, so it ends where the output parser ends it; the parser trims
+// it, so "path " would take the place of "path".
 constexpr const char* kAnyKey =
-    "root ::= \" \"* [^\\x00-\\x20<>\\x7F] [^\\x00-\\x1F<>\\x7F]* \">\\n\"\n";
+    "root ::= [^\\x00-\\x20<>\\x7F] ([^\\x00-\\x1F<>\\x7F]* [^\\x00-\\x20<>\\x7F])? \">\\n\"\n";
 
 void check_name(const std::string& name, const std::string& what) {
   if (name.empty()) throw Error("invalid_tools", "tools: " + what + " has an empty name");
