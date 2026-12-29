@@ -8,15 +8,18 @@
 # What the GPU runtime takes for itself has a bound of its own, 13 MiB, which this measurement confirms or replaces.
 # Each `start` and `load` must show `window 1` to `window 4` once each, in that order, between packed_start and the device
 # block. A window that is missing, twice, elsewhere or unreadable was not measured, and then no rule is named.
+# `counts` repeats each operation 4096 times on two blocks of 4 KiB. A load has room for its start and its windows only, so
+# once those blocks are there no repetition may add a byte. An operation without its reading names no rule either.
 # -Load also allocates one block of that many GiB, as a half does: only on a box with 96 GiB set aside for the GPU.
 #
 # The last line is `rule=X`. The table was written before any of these readings:
 #   E  a start above 13 MiB, or three runs that differ by more than 1 MiB: no rule yet, find out why
 #   B  a window costs more than 64 MiB after the start: its limit is its size and that rounding
 #   C  a device block adds shared memory, a larger one more: the weights need one step of their own with a measured bound
-#   D  another step of a load adds shared memory after the start: that use belongs into packed_start()
+#   D  another step of a load, or a repeated operation, adds shared memory after the start: that use belongs into
+#      packed_start()
 #   A  none of these: the rule as it is, with the largest start seen as its bound
-# Exit code: 0 for A, 1 for another rule, a sequence that failed or a window that was not measured.
+# Exit code: 0 for A, 1 for another rule, a sequence that failed, or a window or repeated operation that was not measured.
 # This judges shared memory alone. Whether the box has enough dedicated memory is asked by advisor_packed_half.ps1 -Inventory.
 param([Parameter(Mandatory = $true)][string]$Build, [ValidateRange(0, 96)][int]$Load = 0)
 $ErrorActionPreference = 'Stop'
@@ -45,7 +48,9 @@ function Read-Sequence([string[]]$Arguments) {
         continue
       }
     }
-    if ($Line -match '^window\b') { [pscustomobject]@{ Step = "unreadable: $Line"; Shared = [long]0; Change = [long]0 } }
+    if ($Line -match '^(window|fill|copy|kernel)\b') {
+      [pscustomobject]@{ Step = "unreadable: $Line"; Shared = [long]0; Change = [long]0 }
+    }
   }
 }
 # One reading of each window, in order, right after the start: anything else leaves a window unmeasured.
@@ -59,10 +64,24 @@ function Test-Windows($Sequence, [string]$Name) {
     $script:Failed = $true
   }
 }
+# The two small blocks, then each repeated operation to its end: anything else leaves an operation unmeasured.
+$Blocks4K = '4 KiB pinned, 4 KiB on the device'
+function Test-Counts($Sequence, [string]$Name) {
+  $All = @($Sequence | ForEach-Object { $_.Step } |
+      Where-Object { $_ -ceq $Blocks4K -or $_ -match ' 4096 times$|^unreadable: ' })
+  $Due = @($Blocks4K) + @('fill', 'copy from pinned', 'kernel', 'copy to plain' | ForEach-Object { "$_ 4096 times" })
+  if (($All -join '; ') -cne ($Due -join '; ')) {
+    Write-Host "${Name}: not one reading of each repeated operation, but: $($All -join '; ')"
+    $script:Failed = $true
+  }
+}
 $Starts = @()
 $Sized = @()
+$Counts = @()
 foreach ($Run in 1..3) {
-  foreach ($What in 'bare', 'windows', 'steps', 'counts') { $null = Read-Sequence @($What) }
+  foreach ($What in 'bare', 'windows', 'steps') { $null = Read-Sequence @($What) }
+  $Counts += , @(Read-Sequence @('counts'))
+  Test-Counts $Counts[-1] "counts, run $Run"
   $Starts += , @(Read-Sequence @('start'))
   Test-Windows $Starts[-1] "start, run $Run"
   $Sized += , @(Read-Sequence @('device'))
@@ -76,13 +95,13 @@ if ($Failed) { 'rule=none'; exit 1 }
 $Rule = 'A'
 $Largest = 0
 # From the weakest finding to the one that decides first.
-foreach ($Sequence in $Runs) {
+foreach ($Sequence in $Runs + $Counts) {
   $Seen = $false
   foreach ($Line in $Sequence) {
     if ($Line.Step -eq 'packed_start') {
       $Seen = $true
       $Largest = [Math]::Max($Largest, $Line.Change)
-    } elseif ($Seen -and $Line.Step -notmatch '^(window \d|freed)' -and $Line.Change -gt 0) {
+    } elseif ($Seen -and $Line.Step -notmatch '^(window \d|freed)' -and $Line.Step -cne $Blocks4K -and $Line.Change -gt 0) {
       Write-Host "after the start: $($Line.Step) adds $($Line.Change) bytes"
       $Rule = 'D'
     }
