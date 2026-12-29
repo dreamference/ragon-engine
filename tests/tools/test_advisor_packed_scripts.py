@@ -204,6 +204,13 @@ class PackedScriptsTest(unittest.TestCase):
             if what != "device":
                 step(what, "64 MiB copied from a window", copy)
             step(what, "freed", 0)
+        # The first use of a pinned buffer costs 64 MiB, and the repeated operations after it nothing.
+        held = 0
+        for name, change in (("before", 0), ("packed_start", start), ("4 KiB pinned, 4 KiB on the device", 64 << 20)):
+            step("counts", name, change)
+        for name in ("fill", "copy from pinned", "kernel", "copy to plain"):
+            step("counts", f"{name} 4096 times", 0)
+        step("counts", "freed", -(64 << 20))
         if edit:
             chosen = f"when {edit[0]} "
             mine = [line for line in lines if line.startswith(chosen)]
@@ -331,6 +338,99 @@ class PackedScriptsTest(unittest.TestCase):
         header = (SCRIPTS.parent / "src/advisor/packed_pressure.hpp").read_text()
         self.assertIn("kRuntimeSharedBytes = size_t(13) << 20;", header, "the loader has another bound than this script")
 
+    def counts(self, change):
+        """The measurement with these lines of `counts` changed."""
+        return self.shared(edit=("counts", change))
+
+    def test_growth_under_repeated_operations_is_a_step_that_adds_shared_memory(self):
+        def row(name, held, change):
+            return f"when counts out {name} shared={held} change={change} adapter_used_mib=1 free_mib=2"
+
+        start, grown = 12832768, 983040
+        names = ("fill", "copy from pinned", "kernel", "copy to plain")
+        for grows in names:
+            for at in ("3", "4096", "4096 times"):  # the last: a closing line with a rise of its own
+                with self.subTest(grows=grows, at=at):
+                    held = start
+                    lines = [row("before", 0, 0), row("packed_start", start, start)]
+                    lines.append(row("4 KiB pinned, 4 KiB on the device", held, 0))
+                    for name in names:
+                        change = grown if name == grows else 0
+                        held += change
+                        if change and at != "4096 times":
+                            lines.append(row(f"{name} {at}", held, change))
+                            change = 0
+                        lines.append(row(f"{name} 4096 times", held, change))
+                    code, last, said = self.counts(lambda _, new=lines: [*new, row("freed", held, 0)])
+                    self.assertEqual((code, last), (1, "rule=D"), said)
+                    self.assertIn(f"after the start: {grows} {at} adds 983040 bytes", said)
+
+    def test_repeated_operations_that_were_not_measured_name_no_rule(self):
+        def broken(lines):
+            """The rise is there, and its line is cut."""
+            return [*lines[:3], "when counts out fill 3 shared=80928768 change=", *lines[3:]]
+
+        changes = {"unreadable": broken, "nothing": lambda lines: lines[:2] + lines[-1:]}
+        for i, name in enumerate(("setup", "fill", "copy from pinned", "kernel", "copy to plain"), 2):
+            changes[f"no {name}"] = lambda lines, i=i: lines[:i] + lines[i + 1 :]
+        for name, change in changes.items():
+            with self.subTest(name):
+                code, last, said = self.counts(change)
+                self.assertEqual((code, last), (1, "rule=none"), said)
+
+    def receipt(self, issue, *args, **programs):
+        run = self.powershell(f"../runs/{issue}.ps1", "-Build", self.root / "bin", *args, **programs)
+        said = run.stdout + run.stderr
+        lines = run.stdout.strip().splitlines()
+        self.assertTrue(lines, said)
+        receipt = rf"^RUN-RESULT issue={issue} result=(PASS|FAIL) platform=\w+ head=\w+ needs=[\w-]+$"
+        self.assertRegex(lines[-1], receipt, said)
+        self.assertEqual(run.returncode, int("result=FAIL" in lines[-1]), said)
+        return "result=PASS" in lines[-1], said
+
+    def packed_kernels(self, *args, pair=None, does="out whole rows: pass"):
+        """runs/5313.ps1 with the test program's stand-in, and with these lines as the pair's answers."""
+        programs = {}
+        if does is not None:
+            # The script names the program with .exe everywhere, and a stand-in reads the file of its name without it.
+            (self.root / "ragon-packed-gpu-tests.does").write_text(does)
+            programs = {"ragon-packed-gpu-tests" + ".exe" * (not WINDOWS): does}
+        if pair is not None:
+            path = self.root / "pair.jsonl"
+            path.write_text("".join(line + "\n" for line in pair))
+            args = (*args, "-Pair", path)
+        return self.receipt(5313, *args, **programs)
+
+    def test_the_packed_kernels_run_passes_only_with_an_answer_in_time(self):
+        def answer(**said):
+            return json.dumps({"id": "a", "ids": [1, 2], "end": "max_new", "prefill_ms": 5.0, "decode_ms": 100.0, **said})
+
+        head = ("-Head", "c0ffee")
+        states = [json.dumps({"state": "loading"}), json.dumps({"state": "loaded"})]
+        for name, passes, pair in (
+            ("kernels alone", True, None),
+            ("in time", True, [*states, answer(), answer(ids=[7])]),
+            ("slow", False, [answer(decode_ms=4000.0)]),
+            ("no token", False, [answer(ids=[], decode_ms=10)]),  # a whole number: PowerShell refuses to divide it by 0
+            ("no token after a good one", False, [answer(), answer(ids=[], decode_ms=10)]),
+            ("no time", False, [answer(), answer(decode_ms=0)]),
+            ("a failed answer", False, [answer(), json.dumps({"id": "b", "error": "peer_lost", "why": "gone"})]),
+            ("no answer", False, states),
+            ("cut off", False, [answer(), '{"id":"b","ids":[1']),
+        ):
+            with self.subTest(name):
+                passed, said = self.packed_kernels(*head, pair=pair)
+                self.assertEqual(passed, passes, said)
+        for does in ("out whole rows: pass\nexit 1", "out other"):
+            self.assertFalse(self.packed_kernels(*head, does=does)[0])
+
+    def test_a_run_that_cannot_start_ends_with_its_receipt(self):
+        head = ("-Head", "c0ffee")
+        self.assertFalse(self.packed_kernels(*head, does=None)[0])
+        self.assertFalse(self.packed_kernels(*head, "-Pair", self.root / "missing.jsonl")[0])
+        self.assertFalse(self.packed_kernels()[0])  # no -Head, and no git on PATH
+        self.assertFalse(self.receipt(4914)[0])
+
     def test_a_measurement_that_broke_off_names_no_rule(self):
         for body in ("out end\nexit 1", "out nothing", "out end"):
             code, last, said = self.shared(body=body)
@@ -346,6 +446,8 @@ extra=0
 [ "$1" = start ] && [ $(/usr/bin/grep -c '^start$' {self.root}/calls) = 3 ] && extra=2097152
 held=$((1048576 + extra))
 echo "packed_start  shared=$held change=$held x"
+[ "$1" = counts ] && for i in "4 KiB pinned, 4 KiB on the device" "fill 4096 times" "copy from pinned 4096 times" \\
+  "kernel 4096 times" "copy to plain 4096 times"; do echo "$i  shared=$held change=0 x"; done
 [ "$1" = start ] && for i in 1 2 3 4; do held=$((held + 67108864)); echo "window $i  shared=$held change=67108864 x"; done
 echo "1 GiB on the device  shared=$held change=0 x"
 echo end

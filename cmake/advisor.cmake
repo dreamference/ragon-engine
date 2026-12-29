@@ -12,7 +12,7 @@ target_link_libraries(ragon_stage_model PUBLIC ragon_prefix_kv Threads::Threads)
 # runs CTest names them when its configuration ends. tests/advisor_tests_named.py keeps the list whole.
 set(_advisor_tests advisor_admission advisor_packed_load advisor_packed_ops advisor_packed_scripts advisor_pair
     advisor_pair_night advisor_pair_switch link_certificate link_probe_cli ragon-packed-chain-tests
-    ragon-packed-half-tests ragon-packed-half-tests-long windows_memory)
+    ragon-packed-half-tests ragon-packed-half-tests-long shared_memory_probe windows_memory)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   list(APPEND _advisor_tests advisor_pair_recovery)
 endif()
@@ -80,6 +80,10 @@ else()
   target_include_directories(ragon-windows-memory-tests PRIVATE tests/advisor_fixture/windows)
 endif()
 add_test(NAME windows_memory COMMAND ragon-windows-memory-tests)
+add_executable(ragon-shared-memory-probe-tests tests/shared_memory_probe_tests.cpp)  # the probe's source on a stand-in device
+target_compile_features(ragon-shared-memory-probe-tests PRIVATE cxx_std_20)
+target_include_directories(ragon-shared-memory-probe-tests BEFORE PRIVATE tests/shared_memory_probe_fixture)
+add_test(NAME shared_memory_probe COMMAND ragon-shared-memory-probe-tests)
 add_library(ragon_packed_half STATIC src/advisor/packed_half.cpp)
 target_link_libraries(ragon_packed_half PUBLIC ragon_pair)
 add_executable(ragon-packed-load-tests tests/packed_load_tests.cpp)

@@ -291,6 +291,8 @@
 /tests/windows_memory_fixture/ @dreamference/engine
 /tests/link_certificate_tests.cpp @dreamference/engine
 /tests/shared_memory_probe.cu @dreamference/engine
+/tests/shared_memory_probe_tests.cpp @dreamference/engine
+/tests/shared_memory_probe_fixture/ @dreamference/engine
 /scripts/advisor_shared_memory.ps1 @dreamference/engine
 /runs/4914.sh @dreamference/engine
 /runs/4914.ps1 @dreamference/engine

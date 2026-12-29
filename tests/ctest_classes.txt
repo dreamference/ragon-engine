@@ -178,6 +178,7 @@ host session_slots
 host session_start
 host session_store
 host session_store_temp_dir
+host shared_memory_probe
 host spec
 host stage_descriptors
 host start_memory
