@@ -1610,7 +1610,7 @@ int usage() {
                "[--repetition-report incomplete|completed] [--api-key KEY] [--pretokenizer production|checkpoint] "
                "[--draft DIR [--spec-block N] [--sparse-head-dir DIR]] [--sessions N] [--reopen memory|off|DIR (default memory)] "
                "[--host-reserve-mb MB] [--admit-reserve-mb MB] [--start-wait-seconds S (default 120)] [--telemetry ENDPOINT] "
-               "[--auto-tool-grammar on|off] [--stray-think-end on|off] [--late-reminders on|off]\n");
+               "[--auto-tool-grammar on|off] [--stray-think-end on|off (default off)] [--late-reminders on|off]\n");
   return 2;
 }
 
