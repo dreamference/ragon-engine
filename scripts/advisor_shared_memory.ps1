@@ -7,7 +7,8 @@
 # error, and then runs slowly. Four pinned upload windows of 64 MiB belong there; each may cost its own size and no more.
 # What the GPU runtime takes for itself has a bound of its own, 13 MiB, which this measurement confirms or replaces.
 # Each `start` and `load` must show `window 1` to `window 4` once each, in that order, between packed_start and the device
-# block. A window that is missing, twice, elsewhere or unreadable was not measured, and then no rule is named.
+# block. A window that is missing, twice, elsewhere or unreadable was not measured, and then no rule is named. In every
+# sequence each reading is the one before plus its change; where it is not, a line was lost, and no rule is named either.
 # `counts` repeats each operation 4096 times on two blocks of 4 KiB. A load has room for its start and its windows only, so
 # those blocks may cost one window, 64 MiB. The blocks and the first fill together may add 1 MiB more, once: that is this
 # program's own setup, not a load's. No later repetition may add a byte. An operation without its reading names no rule.
@@ -42,10 +43,16 @@ function Read-Sequence([string[]]$Arguments) {
     Write-Host "the sequence did not end: exit $Code"
     $script:Failed = $true
   }
+  $Before = [long]0
   foreach ($Line in $Lines) {
     if ($Line -match '^(.+?)\s+shared=(\d+) change=(-?\d+) ') {
       $Name, $Now, $Rise = $Matches[1], ($Matches[2] -as [long]), ($Matches[3] -as [long])
       if ($null -ne $Now -and $null -ne $Rise) {
+        if ($Before + $Rise -ne $Now) {
+          Write-Host "a reading is missing before ${Name}: $Before bytes and a change of $Rise are not $Now"
+          $script:Failed = $true
+        }
+        $Before = $Now
         [pscustomobject]@{ Step = $Name; Shared = $Now; Change = $Rise }
         continue
       }
