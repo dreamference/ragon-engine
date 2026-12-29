@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -29,7 +30,8 @@ size_t shared_now() {
   size_t shared = 0;
 #if defined(_WIN32) && defined(RAGON_BACKEND_HIP)
   const char* why = nullptr;
-  packed_check(gpu::shared_usage(&shared, &why));
+  // The status of a failed reading is only "unknown error"; the cause says which counter or adapter was missing.
+  if (gpu::shared_usage(&shared, &why) != gpu::kSuccess) throw std::runtime_error(why);
 #endif
   return shared;
 }
@@ -38,7 +40,7 @@ void say(const std::string& step) {
   size_t free_b = 0, total_b = 0;
 #if defined(_WIN32) && defined(RAGON_BACKEND_HIP)
   const char* why = nullptr;
-  packed_check(gpu::own_memory(&free_b, &total_b, &why));
+  if (gpu::own_memory(&free_b, &total_b, &why) != gpu::kSuccess) throw std::runtime_error(why);
 #else
   packed_check(gpu::mem_info(&free_b, &total_b));  // only to run the sequences elsewhere: no shared reading there
 #endif
