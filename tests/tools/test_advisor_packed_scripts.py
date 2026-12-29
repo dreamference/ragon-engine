@@ -365,17 +365,49 @@ class PackedScriptsTest(unittest.TestCase):
                     self.assertEqual((code, last), (1, "rule=D"), said)
                     self.assertIn(f"after the start: {grows} {at} adds 983040 bytes", said)
 
-    def test_the_first_small_blocks_may_cost_one_window_and_no_more(self):
-        blocks, window = "4 KiB pinned, 4 KiB on the device", 64 << 20
-        for more, expected in ((0, (0, "rule=A")), (1, (1, "rule=D")), (983040, (1, "rule=D"))):
-            with self.subTest(more=more):
+    def test_the_first_use_of_the_small_blocks_may_cost_one_window_and_one_mib_once(self):
+        blocks, window, start, mib = "4 KiB pinned, 4 KiB on the device", 64 << 20, 12832768, 1 << 20
 
-                def cost(lines, more=more):
-                    return [line.replace(f"change={window} ", f"change={window + more} ") if blocks in line else line for line in lines]
+        def row(name, held, change):
+            return f"when counts out {name} shared={held} change={change} adapter_used_mib=1 free_mib=2"
 
-                code, last, said = self.counts(cost)
-                self.assertEqual((code, last), expected, said)
-                self.assertEqual(f"after the start: {blocks} adds {more} bytes" in said, more > 0, said)
+        def measured(rises):
+            """`counts` with these rises, a list of (step, change), one after the other."""
+            held, lines = start, [row("before", 0, 0), row("packed_start", start, start)]
+            for name, change in rises:
+                held += change
+                lines.append(row(name, held, change))
+            return [*lines, row("freed", held, 0)]
+
+        ends = [(f"{name} 4096 times", 0) for name in ("fill", "copy from pinned", "kernel", "copy to plain")]
+        cases = {  # name: the block row, further rows before the closing ones, the rule, the bytes named
+            "a window": (window, [], "rule=A", 0),
+            "as measured, in the block row": (window + 983040, [], "rule=A", 983040),
+            "as measured, at the first fill": (window, [("fill 1", 983040)], "rule=A", 983040),
+            "one MiB in the block row": (window + mib, [], "rule=A", mib),
+            "a byte more in the block row": (window + mib + 1, [], "rule=D", mib + 1),
+            "one MiB at the first fill": (window, [("fill 1", mib)], "rule=A", mib),
+            "a byte more at the first fill": (window, [("fill 1", mib + 1)], "rule=D", mib + 1),
+            "one MiB in both": (window + 65536, [("fill 1", mib - 65536)], "rule=A", mib),
+            "a byte more in both": (window + 983040, [("fill 1", mib - 983040 + 1)], "rule=D", mib + 1),
+            "a smaller block row leaves no more for the fill": (0, [("fill 1", mib + 1)], "rule=D", mib + 1),
+        }
+        for name, (first, further, rule, share) in cases.items():
+            with self.subTest(name):
+                lines = measured([(blocks, first), *further, *ends])
+                code, last, said = self.counts(lambda _, new=lines: new)
+                self.assertEqual((code, last), (0 if rule == "rule=A" else 1, rule), said)
+                self.assertEqual(f"first use of the small blocks: {share} bytes above one window" in said, share > 0, said)
+        for name in ("fill 2", "fill 3", "copy from pinned 1", "kernel 1", "copy to plain 1"):
+            with self.subTest(later=name):  # one byte at any other repetition is growth
+                op = name.rsplit(" ", 1)[0]
+                rows = []
+                for closing in ends:
+                    rows += [(name, 1), closing] if closing[0] == f"{op} 4096 times" else [closing]
+                lines = measured([(blocks, window), *rows])
+                code, last, said = self.counts(lambda _, new=lines: new)
+                self.assertEqual((code, last), (1, "rule=D"), said)
+                self.assertIn(f"after the start: {name} adds 1 bytes", said)
 
     def test_repeated_operations_that_were_not_measured_name_no_rule(self):
         def broken(lines):
