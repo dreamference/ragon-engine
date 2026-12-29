@@ -2290,6 +2290,27 @@ void test_weights_setting() {
          "weights: only a shared split's run names its cuts");
 }
 
+// An answer's record, whole: every field in its order, with the gap and the digest of each pick. The record is a vector
+// of fields that moves as it grows, on Windows (6, 9, 13) between the two lists of a free run.
+void test_answer_line() {
+  Answer a;
+  a.end = Answer::End::kMaxNew;
+  a.tokens = {7, 9};
+  a.picks = {{7, 0.5f, 0x1f}, {9, 0.25f, 0xabcdef0123456789}};
+  a.prefill_ms = 1.5, a.decode_ms = 2.5;
+  PairJob job{"p1", "low", {1, 2}, 2, ""};
+  const std::string start = "{\"prompt_id\":\"p1\",\"effort\":\"low\",\"run\":{\"build\":\"aa\"},\"prompt_sha256\":\"" +
+                            ids_sha256(job.tokens) + "\",\"max_new\":2,\"n_prompt\":2,\"ids\":[7,9],\"end\":\"max_new\",";
+  const std::string end = "\"gaps\":[0.5,0.25],\"digests\":[\"000000000000001f\",\"abcdef0123456789\"],"
+                          "\"prefill_ms\":1.5,\"decode_ms\":2.5}";
+  const nlohmann::ordered_json run = {{"build", "aa"}};
+  const std::string free_run = answer_line(job, run, a).dump();
+  expect(free_run == start + end, "answer line: a free run's record: " + free_run);
+  job.forced = std::vector<uint32_t>{7};
+  const std::string forced = answer_line(job, run, a).dump();
+  expect(forced == start + "\"forced\":1,\"picks\":[7,9]," + end, "answer line: a forced run's record: " + forced);
+}
+
 // The pair tool's run record: renders judged against the reference hash; resume only into the same run identity.
 void test_run_record() {
   expect(ids_sha256({1, 2, 154820}) == "710d038521d72e31297720d0ff460970bc2da3f39fe8fe4a3da2a19ecc98173e",
@@ -8003,7 +8024,7 @@ int main(int argc, char** argv) {
                {"pending-sessions", test_pending_sessions}, {"sibling-loss", test_sibling_loss},
                {"stale-epoch", test_stale_epoch}, {"stage-violations", test_stage_violations},
                {"wrong", test_wrong},           {"kill", test_kill},       {"pick", test_pick},
-               {"run", test_run_record},        {"weights", test_weights_setting},
+               {"answer-line", test_answer_line}, {"run", test_run_record},        {"weights", test_weights_setting},
                {"cap", test_session_cap}, {"release", test_release},
                {"stream", test_stream}, {"stream-reader", test_stream_reader},
                {"forced", test_forced},         {"forced-jobs", test_forced_jobs},
