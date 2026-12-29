@@ -321,7 +321,7 @@ struct Job {
 
 struct Specials {
   int think_end = -1, im_start = -1, im_end = -1, newline = -1, blank_line = -1;
-  bool stray_think_end = true;  // --stray-think-end: a stray "</think>" ends the answer
+  bool stray_think_end = false;  // --stray-think-end: a stray "</think>" ends the answer
 };
 
 class Engine {
@@ -1670,7 +1670,7 @@ int main(int argc, char** argv, char** envp) try {
     std::optional<std::string> telemetry;  // --telemetry: the local telemetry writer's endpoint
     long admit_reserve_mb = metal_admit_reserve_mb(memsize);
     long start_wait_s = kMetalStartWaitSeconds;
-    bool auto_tool_grammar = false, stray_think_end = true, late_reminders = true;
+    bool auto_tool_grammar = false, stray_think_end = false, late_reminders = true;
     const ragon::serve::Switch switches[] = {
         {"--auto-tool-grammar", "RAGON_AUTO_TOOL_GRAMMAR", &auto_tool_grammar},
         {"--stray-think-end", "RAGON_STRAY_THINK_END", &stray_think_end},

@@ -77,7 +77,7 @@
 // auto, function tools, no response_format, parallel calls allowed) is held to the offered tools' names and parameters
 // from "<tool_call>" on. Requests that ask for a grammar take theirs either way, and RAGON_STRUCTURED=0 turns all off.
 //
-// --stray-think-end on|off (RAGON_STRAY_THINK_END 1/0; default on): with thinking off, whether a "</think>" the model
+// --stray-think-end on|off (RAGON_STRAY_THINK_END 1/0; default off): with thinking off, whether a "</think>" the model
 // writes at the start of a line of its answer ends that answer (StrayThinkEnd). Off, every such tag is text.
 //
 // --late-reminders on|off (RAGON_LATE_REMINDERS 1/0; default on): whether a developer message in the middle of a
@@ -385,7 +385,7 @@ struct ServerContext {
   // changes.
   bool structured = false;
   bool auto_tool_grammar = false;  // --auto-tool-grammar: ordinary tools requests take a grammar too
-  bool stray_think_end = true;     // --stray-think-end: a stray "</think>" ends the answer
+  bool stray_think_end = false;    // --stray-think-end: a stray "</think>" ends the answer
   bool late_reminders = true;      // --late-reminders: a late developer message stays in its place
 #ifdef RAGON_HAS_GRAMMAR
   std::unique_ptr<grammar::Vocab> grammar_vocab;
@@ -2824,7 +2824,7 @@ int main(int argc, char** argv) try {
   std::optional<int> sessions_arg, max_context_arg, batch_arg;
   long host_reserve_mb = 16384, admit_reserve_mb = 8192, auto_size = 1, fair_pairing = -1, fanout_plain_above = -1,
        fanout_gang_above = -1, fanout_default = 1, fanout_draft_block = -1;
-  bool auto_tool_grammar = false, stray_think_end = true, late_reminders = true;
+  bool auto_tool_grammar = false, stray_think_end = false, late_reminders = true;
   const ragon::serve::Switch switches[] = {
       {"--auto-tool-grammar", "RAGON_AUTO_TOOL_GRAMMAR", &auto_tool_grammar},
       {"--stray-think-end", "RAGON_STRAY_THINK_END", &stray_think_end},

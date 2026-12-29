@@ -844,8 +844,9 @@ static void test_auto_tool_grammar_line() {
 static void test_stray_think_end_line() {
   using ragon::serve::stray_think_end_line;
   EXPECT(std::string(stray_think_end_line(true)) ==
-         "stray </think> with thinking off: ends the answer (--stray-think-end on, the default)");
-  EXPECT(std::string(stray_think_end_line(false)) == "stray </think> with thinking off: text (--stray-think-end off)");
+         "stray </think> with thinking off: ends the answer (--stray-think-end on)");
+  EXPECT(std::string(stray_think_end_line(false)) ==
+         "stray </think> with thinking off: text (--stray-think-end off, the default)");
 }
 
 static void test_late_reminders_line() {

@@ -44,8 +44,8 @@ inline std::string auto_tool_grammar_line(bool structured, bool on) {
 
 // The start log's line for --stray-think-end.
 inline const char* stray_think_end_line(bool on) {
-  return on ? "stray </think> with thinking off: ends the answer (--stray-think-end on, the default)"
-            : "stray </think> with thinking off: text (--stray-think-end off)";
+  return on ? "stray </think> with thinking off: ends the answer (--stray-think-end on)"
+            : "stray </think> with thinking off: text (--stray-think-end off, the default)";
 }
 
 // The start log's line for --late-reminders.

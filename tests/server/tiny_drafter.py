@@ -169,6 +169,7 @@ TOOLS = {"tools": [{"type": "function", "function": {"name": "f", "parameters": 
 CHOICES = [{"temperature": 0}, {"temperature": 0.01, "seed": 1}, {"temperature": 0.01, "seed": 1, "top_k": 64},
            {"temperature": 0.01, "seed": 1, "top_k": 0}, {"temperature": 0, "presence_penalty": 0.01}]
 OFF = {"chat_template_kwargs": {"enable_thinking": False}}
+TAG_ENDS = ["--stray-think-end", "on"]
 ENDS = [(key, END if key == "K" else value) for key, value in blocks(2)]
 ONCE = walk(ENDS, 60) + STOP_LINE  # the answer
 AGAIN = f"{ONCE}</think>" * 400  # what the model writes when nothing stops it
@@ -211,7 +212,7 @@ def cut(tokens: int) -> str:
 def test_a_stray_think_end_ends_the_answer(tagged, flags):
     """With thinking off the tag ends the answer as the end of the turn does, on every decode path. With thinking on, in
     raw text and with ignore_eos every token is as the model wrote it, in the same slot between two such answers."""
-    draft = [] if flags is None else ["--draft", tagged / "drafter", *DRAFT, *flags]
+    draft = TAG_ENDS + ([] if flags is None else ["--draft", tagged / "drafter", *DRAFT, *flags])
     with serve(tagged, *FLAGS[:4], "--max-context", 4096, "--prefix-kv-mb", 0, *draft) as client:
         for choice, tools in itertools.product(CHOICES, ({}, TOOLS)):
             for _ in range(2):  # the second one takes up the first one's session
@@ -237,12 +238,13 @@ def test_a_stray_think_end_ends_the_answer(tagged, flags):
 
 @pytest.mark.parametrize("draft", [False, True], ids=["plain", "tree"])
 @pytest.mark.parametrize("flags, env, line, answer", [
-    ([], {}, "ends the answer (--stray-think-end on, the default)", (ONCE, "stop", len(ONCE) - 1)),
-    (["--stray-think-end", "off"], {}, "text (--stray-think-end off)", (cut(60), "length", 60)),
-    ([], {"RAGON_STRAY_THINK_END": "0"}, "text (--stray-think-end off)", (cut(60), "length", 60)),
-], ids=["default", "option", "environment"])
+    ([], {}, "text (--stray-think-end off, the default)", (cut(60), "length", 60)),
+    (TAG_ENDS, {}, "ends the answer (--stray-think-end on)", (ONCE, "stop", len(ONCE) - 1)),
+    ([], {"RAGON_STRAY_THINK_END": "1"}, "ends the answer (--stray-think-end on)", (ONCE, "stop", len(ONCE) - 1)),
+    (TAG_ENDS, {"RAGON_STRAY_THINK_END": "0"}, "text (--stray-think-end off, the default)", (cut(60), "length", 60)),
+], ids=["default", "option", "environment", "environment over option"])
 def test_the_stray_think_end_setting(tagged, draft, flags, env, line, answer):
-    """Off, the tag is text and the answer goes on to its token cap. The start log says which it is."""
+    """By default the tag is text and the answer goes on to its token cap; on, the tag ends it. The start log says which it is."""
     drafter = ["--draft", tagged / "drafter", *DRAFT] if draft else []
     with serve(tagged, *FLAGS[:4], "--max-context", 4096, "--prefix-kv-mb", 0, *drafter, *flags, env=env) as client:
         assert f"stray </think> with thinking off: {line}" in client.log().splitlines()
@@ -254,7 +256,7 @@ def test_think_end_elsewhere(tmp_path, draft):
     """In the middle of a line the tag is text. So it is before any visible text, and the next one after some ends the answer."""
     def answer(name, *after):
         path = write_tagged(tmp_path / name, *after)
-        flags = ["--draft", path / "drafter", *DRAFT] if draft else []
+        flags = TAG_ENDS + (["--draft", path / "drafter", *DRAFT] if draft else [])
         with serve(path, *FLAGS[:4], "--max-context", 4096, "--prefix-kv-mb", 0, *flags) as client:
             text, tokens, finish = written[name]
             assert logged(client, **OFF) == [(text, tokens, len(tokens), finish)] * 2
@@ -308,7 +310,7 @@ def test_a_tag_waits_for_what_follows(tmp_path, after, draft):
     """A call right after the tag is delivered with the tag, as with ignore_eos, where the rule is off: the logprobs and
     the usage, whole and streamed. Anything else, or no room for the call, ends the answer at the tag."""
     path = write_tagged(tmp_path / after, LINE, then="M", words=AFTER[after])
-    flags = ["--draft", path / "drafter", *DRAFT] if draft else []
+    flags = TAG_ENDS + (["--draft", path / "drafter", *DRAFT] if draft else [])
     records = [(key, "N" if (key, after) == ("O", "blank") else value) for key, value in HELD]
     with serve(path, *FLAGS[:4], "--max-context", 4096, "--prefix-kv-mb", 0, *flags) as client:
         def ask(tokens, stream, **fields):
@@ -352,7 +354,7 @@ def test_the_wait_is_short(tmp_path):
     while the tag waits, so a client that has left could keep the only session until then."""
     path = write_tagged(tmp_path / "blank", LINE, context=32768, then="M", words=AFTER["blank"])
     records = [(key, "N" if key == "O" else value) for key, value in HELD]
-    with serve(path, *FLAGS[:4], "--max-context", 32768, "--prefix-kv-mb", 0) as client:
+    with serve(path, *FLAGS[:4], "--max-context", 32768, "--prefix-kv-mb", 0, *TAG_ENDS) as client:
         assert ask_tagged(client, records, 30000, temperature=0, **OFF) == ("", ONCE, "stop", len(ONCE) - 1)
         passes = re.search(r"(?:; |\) steps )(\d+)(?= passes| in )", client.log())  # the CUDA server's line, or Metal's
         assert int(passes[1]) < len(ONCE) + 16
@@ -364,7 +366,7 @@ def test_a_stop_among_the_released_tokens(tmp_path):
     path = write_tagged(tmp_path / "half", LINE, then="M", words={"M": b"<tool_call>\xc3", "N": " \n"})
     # The tag stands for M. From M the walk goes to N, from there not back but to N again, and only then to M.
     records = [("M", "N"), ("N", "N"), ("N", "M"), *(pair for pair in HELD if pair[0] not in "MN")]
-    with serve(path, *FLAGS[:4], "--max-context", 4096, "--prefix-kv-mb", 0) as client:
+    with serve(path, *FLAGS[:4], "--max-context", 4096, "--prefix-kv-mb", 0, *TAG_ENDS) as client:
         body = {"messages": [{"role": "user", "content": prompt(records, LENGTH, 0)}], "max_tokens": 60, "temperature": 0,
                 "repetition_detection": {"max_pattern_size": 0, "max_run": 2}, "model": client.model, **OFF}
         for fields in ({"ignore_eos": True}, {}):
@@ -377,7 +379,7 @@ def test_a_stray_think_end_in_a_batch(tagged, below, tokens):
     """Requests with thinking on and off decoded together: each answers as it does alone. Riding: the walks that the
     drafter never guesses step inside the draft batch of one that it does."""
     flags = ["--sessions", 4, "--batch", 4, "--max-context", 4096, "--prefix-kv-mb", 0, "--draft", tagged / "drafter",
-             "--draft-head", "full", "--draft-off-below", below]
+             "--draft-head", "full", "--draft-off-below", below, *TAG_ENDS]
     walks = [(ENDS, OFF), (ENDS, {}), (cycle(7), OFF), (cycle(8), {**OFF, **TOOLS})]
     with serve(tagged, *flags) as client:
         def ask(case):
