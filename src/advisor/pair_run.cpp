@@ -24,6 +24,7 @@
 #include <memory>
 #include <set>
 #include <sstream>
+#include <utility>
 
 #include "advisor/pair.hpp"
 #include "advisor/reuse.hpp"
@@ -194,12 +195,14 @@ nlohmann::ordered_json answer_line(const PairJob& job, const nlohmann::ordered_j
   std::vector<uint32_t> picks;
   for (const auto& p : r.picks) picks.push_back(p.token);
   add_probe_fields(o, job, picks);
-  auto& gaps = o["gaps"] = nlohmann::ordered_json::array();
-  auto& digests = o["digests"] = nlohmann::ordered_json::array();
+  // Filled before they go in: a new field may move the fields before it, and a reference to one of them is then void.
+  auto gaps = nlohmann::ordered_json::array(), digests = nlohmann::ordered_json::array();
   for (const auto& p : r.picks) {
     gaps.push_back(p.gap);
     digests.push_back(hex64(p.digest));
   }
+  o["gaps"] = std::move(gaps);
+  o["digests"] = std::move(digests);
   o["prefill_ms"] = r.prefill_ms;
   o["decode_ms"] = r.decode_ms;
   return o;
