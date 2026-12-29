@@ -3,7 +3,9 @@
 #include <chrono>
 #include <cstdlib>
 #include <set>
+#include <string>
 
+#include "advisor/last_words.hpp"
 #include "advisor/packed_chain.hpp"
 #include "advisor/packed_device.cuh"
 #include "advisor/packed_preflight.hpp"
@@ -139,6 +141,12 @@ class Serving {
   link::LinkConfig link_;
   std::optional<ChatText> text_;
 };
+// What the memory readings of a load gave. A check's record holds them too, so they are said only when the load fails.
+std::string readings;
+// Nobody may be reading stderr, and until this process ends it holds the model's memory.
+[[noreturn]] void fail(const std::exception& e, int code) {
+  last_words(readings + "packed advisor: " + e.what() + "\n", code);
+}
 }  // namespace
 int main(int argc, char** argv) try {
   const char* feature = std::getenv("RAGON_ADVISOR_WINDOWS_PAIR");
@@ -198,7 +206,7 @@ int main(int argc, char** argv) try {
     before_pin = shared_usage();
     pressure.admit(sample(), half.peak(), before_pin, host);
     initial = pressure.peak_dedicated_mb;
-    std::cerr << "shared_bytes_before_pin=" << before_pin << " host_bytes=" << host << "\n";
+    readings += "shared_bytes_before_pin=" + std::to_string(before_pin) + " host_bytes=" + std::to_string(host) + "\n";
   };
   // Sample the OS after every allocation, at upload boundaries at least every 100 ms, and after the last copy.
   auto sample_now = [&] { pressure.sample(sample(), shared_usage()); };
@@ -212,7 +220,7 @@ int main(int argc, char** argv) try {
   };
   auto after_pin = [&] {
     const auto bytes = shared_usage();
-    std::cerr << "shared_bytes_after_pin=" << bytes << "\n";
+    readings += "shared_bytes_after_pin=" + std::to_string(bytes) + "\n";
     after_pins.push_back(bytes);
     pressure.after_pin(sample(), bytes, packed_window);
   };
@@ -267,8 +275,7 @@ int main(int argc, char** argv) try {
     try {
       admit(0);
     } catch (const std::exception& e) {
-      std::cerr << "packed advisor: " << e.what() << "\n";
-      return 75;  // no room now
+      fail(e, 75);  // no room now
     }
     serving->loading();
     return loaded([&](const PackedDevice& dst, Workspace space) {
@@ -280,7 +287,8 @@ int main(int argc, char** argv) try {
   if (mode != "half") {
     admit(0);
     const int result = loaded([](const PackedDevice&, Workspace) { return 0; });
-    memory([](const Json& reading) { std::cout << reading.dump() << "\n"; });
+    // Flushed: the check after it may end the process.
+    memory([](const Json& reading) { std::cout << reading.dump() << std::endl; });
     return result;
   }
   const int limit = std::stoi(args.at("--minutes"));
@@ -307,6 +315,5 @@ int main(int argc, char** argv) try {
                              : result ? "half FAIL\n" : "half pass\n");
   return result;
 } catch (const std::exception& e) {
-  std::cerr << "packed advisor: " << e.what() << "\n";
-  return 1;
+  fail(e, 1);
 }
