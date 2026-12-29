@@ -1,7 +1,7 @@
 // The tool-call grammar (§2.2): the calls exactly as chat_template renders them, as an XGrammar structural tag.
 //
 //   <tool_call>\n<function=NAME>\n
-//   <parameter=KEY>\nVALUE\n</parameter>\n          (per argument, declared keys only)
+//   <parameter=KEY>\nVALUE\n</parameter>\n          (per argument; declared keys, any key for an open tool)
 //   </function>\n</tool_call>
 //
 // Calls are separated by one "\n"; with spec.parallel false there is one call and then the stop. Under required
@@ -26,6 +26,11 @@ using ojson = nlohmann::ordered_json;
 constexpr const char* kCallEnd = "</function>\n</tool_call>";
 constexpr const char* kLead = "root ::= \"\" | \"\\n\" | \"\\n\\n\"\n";  // at most 2 newlines after </think>
 
+// The rest of an open tool's `<parameter=` tag: a name check_name takes that is not blank, then `>` and the newline. The
+// name holds no `>` and no newline, so it ends where the output parser ends it.
+constexpr const char* kAnyKey =
+    "root ::= \" \"* [^\\x00-\\x20<>\\x7F] [^\\x00-\\x1F<>\\x7F]* \">\\n\"\n";
+
 void check_name(const std::string& name, const std::string& what) {
   if (name.empty()) throw Error("invalid_tools", "tools: " + what + " has an empty name");
   for (unsigned char c : name)
@@ -46,6 +51,15 @@ ojson function_tag(const Tool& t) {
   // A function that declares no parameter names (an open schema, or none) takes any body; only its name is checked.
   // Closed to no parameters, an open-schema tool could not be called with arguments at all.
   if (params.empty()) content = {{"type", "any_text"}};
+  // One tag for every name, the declared ones among them.
+  else if (t.open)
+    content = {{"type", "star"},
+               {"content", {{"type", "tag"},
+                            {"begin", "<parameter="},
+                            {"content", {{"type", "sequence"},
+                                         {"elements", ojson::array({ojson{{"type", "grammar"}, {"grammar", kAnyKey}},
+                                                                    ojson{{"type", "any_text"}}})}}},
+                            {"end", "\n</parameter>\n"}}}};
   else if (params.size() == 1) content = {{"type", "star"}, {"content", params[0]}};
   else content = {{"type", "star"}, {"content", {{"type", "or"}, {"elements", params}}}};
   return {{"type", "tag"},

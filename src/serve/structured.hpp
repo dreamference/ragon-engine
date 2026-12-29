@@ -32,9 +32,10 @@ class GrammarConstraint final : public TokenConstraint {
   int words_;
 };
 
-// The offered tools (canonical_tools' shape) as the tool-call grammar sees them: the name and the declared parameter
-// names; a custom tool whose `format` is a grammar (Request::custom_formats) is its custom form, its input
-// constrained by that grammar. Throws grammar::Error for a grammar format of another syntax or without a definition.
+// The offered tools (canonical_tools' shape) as the tool-call grammar sees them: the name, the declared parameter names
+// and whether a call may write others (`additionalProperties` is true or a schema; absent means it may not); a custom
+// tool whose `format` is a grammar (Request::custom_formats) is its custom form, its input constrained by that grammar.
+// Throws grammar::Error for a grammar format of another syntax or without a definition.
 inline grammar::ToolCallSpec tool_spec(const json& tools, grammar::ToolCallSpec::Choice choice,
                                        const std::vector<Request::CustomFormat>& formats = {}) {
   grammar::ToolCallSpec s;
@@ -62,6 +63,9 @@ inline grammar::ToolCallSpec tool_spec(const json& tools, grammar::ToolCallSpec:
     } else if (f.contains("parameters") && f["parameters"].is_object() && f["parameters"].contains("properties") &&
                f["parameters"]["properties"].is_object()) {
       for (const auto& [k, v] : f["parameters"]["properties"].items()) tool.params.push_back(k);
+      const json& schema = f["parameters"];
+      if (const auto more = schema.find("additionalProperties"); more != schema.end())
+        tool.open = more->is_object() || *more == true;
     }
     s.tools.push_back(std::move(tool));
   }

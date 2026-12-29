@@ -112,6 +112,7 @@ struct Tool {
   enum class Format { kText, kLark, kRegex } format = Format::kText;  // kCustom only
   std::string definition;                 // kLark: the grammar; kRegex: the pattern
   int index = -1;                         // the tool's index in the request body (a 400's `tools[i]`); -1: its own
+  bool open = false;                      // kFunction: a call may also write parameters that `params` does not name
 };
 
 struct ToolCallSpec {
