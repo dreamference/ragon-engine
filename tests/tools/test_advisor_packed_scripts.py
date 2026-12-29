@@ -409,6 +409,39 @@ class PackedScriptsTest(unittest.TestCase):
                 self.assertEqual((code, last), (1, "rule=D"), said)
                 self.assertIn(f"after the start: {name} adds 1 bytes", said)
 
+    def test_a_reading_that_was_lost_names_no_rule(self):
+        """The probe prints a rise only when there is one, so only the totals show that its line is missing."""
+
+        def grown(lines):  # as measured, but at the third fill
+            k = next(k for k, line in enumerate(lines) if "out fill 4096 times" in line)
+            held = int(re.search(r"shared=(\d+)", lines[k])[1])
+            late = f"when counts out fill 3 shared={held + 983040} change=983040 adapter_used_mib=1 free_mib=2"
+            rest = [re.sub(r"shared=(\d+)", lambda m: f"shared={int(m[1]) + 983040}", line) for line in lines[k:]]
+            return [*lines[:k], late, *rest]
+
+        def lost(lines):
+            return [line for line in grown(lines) if "out fill 3 " not in line]
+
+        def misread(lines):
+            return [line.replace("change=983040", "change=98304") for line in grown(lines)]
+
+        for name, change, rule in (("seen", grown, "D"), ("lost", lost, "none"), ("misread", misread, "none")):
+            with self.subTest(name):
+                code, last, said = self.counts(change)
+                self.assertEqual((code, last), (1, f"rule={rule}"), said)
+                self.assertEqual("a reading is missing before" in said, rule == "none", said)
+        for sequence in ("start", "device"):  # the same for a load's own steps
+
+            def without_a_block(lines):
+                k = next(k for k, line in enumerate(lines) if "out 1 GiB on the device" in line)
+                rise = [re.sub(r"shared=(\d+)", lambda m: f"shared={int(m[1]) + 4096}", line) for line in lines[k + 1 :]]
+                return [*lines[: k + 1], *rise]
+
+            with self.subTest(sequence=sequence):
+                code, last, said = self.shared(edit=(sequence, without_a_block))
+                self.assertEqual((code, last), (1, "rule=none"), said)
+                self.assertIn("a reading is missing before", said)
+
     def test_repeated_operations_that_were_not_measured_name_no_rule(self):
         def broken(lines):
             """The rise is there, and its line is cut."""
