@@ -121,7 +121,7 @@ def main():
         with open(log, "w") as out:
             proc = subprocess.Popen(
                 [sys.argv[1], "--model", d, "--port", str(port), "--sessions", "4", "--max-context", "16384", "--chunk", str(CHUNK),
-                 "--host-reserve-mb", "0", "--admit-reserve-mb", "0"],
+                 "--host-reserve-mb", "0", "--admit-reserve-mb", "0", "--late-reminders", "on"],  # the notice case needs it
                 stdout=out, stderr=out, env={**os.environ, "RAGON_METAL_SERVE_HOST_LOOP": "1"})
         try:
             server = Server(f"http://127.0.0.1:{port}")

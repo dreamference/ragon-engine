@@ -1111,7 +1111,7 @@ struct Server {
   ragon::grammar::Compiler* grammar_compiler = nullptr;
 #endif
   bool auto_tool_grammar = false;  // --auto-tool-grammar: ordinary tools requests take a grammar too
-  bool late_reminders = true;      // --late-reminders: a late developer message stays in its place
+  bool late_reminders = false;     // --late-reminders: a late developer message stays in its place
 };
 
 // Drains the job's outbox to the socket until the engine closes it; keep-alives while the engine has not written.
@@ -1670,7 +1670,7 @@ int main(int argc, char** argv, char** envp) try {
     std::optional<std::string> telemetry;  // --telemetry: the local telemetry writer's endpoint
     long admit_reserve_mb = metal_admit_reserve_mb(memsize);
     long start_wait_s = kMetalStartWaitSeconds;
-    bool auto_tool_grammar = false, stray_think_end = true, late_reminders = true;
+    bool auto_tool_grammar = false, stray_think_end = true, late_reminders = false;
     const ragon::serve::Switch switches[] = {
         {"--auto-tool-grammar", "RAGON_AUTO_TOOL_GRAMMAR", &auto_tool_grammar},
         {"--stray-think-end", "RAGON_STRAY_THINK_END", &stray_think_end},

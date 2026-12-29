@@ -851,9 +851,9 @@ static void test_stray_think_end_line() {
 static void test_late_reminders_line() {
   using ragon::serve::late_reminders_line;
   EXPECT(std::string(late_reminders_line(true)) ==
-         "late instructions: a reminder in their place (--late-reminders on, the default)");
+         "late instructions: a reminder in their place (--late-reminders on)");
   EXPECT(std::string(late_reminders_line(false)) ==
-         "late instructions: moved to the leading system message (--late-reminders off)");
+         "late instructions: moved to the leading system message (--late-reminders off, the default)");
 }
 
 int main() {
@@ -1012,13 +1012,13 @@ int main() {
     // Without a leading message the notice is still not moved to the front; `system` is the same role.
     json bare = json::parse(R"({"input":[{"role":"user","content":"go"},{"role":"system","content":"N"}]})");
     for (json& m : bare["input"]) m["type"] = "message";
-    EXPECT(rs::parse_responses_request(bare).prompt_text.rfind(
+    EXPECT(rs::parse_responses_request(bare, false, false, nullptr, true).prompt_text.rfind(
                "<|im_start|>user\ngo<|im_end|>\n<|im_start|>user\n<system-reminder>\nN\n</system-reminder><|im_end|>\n", 0) == 0);
 
     // An image in one has never reached the model, and still does not: text only, no refusal, no image to fetch.
     json image = json::parse(R"({"input":[{"type":"message","role":"user","content":"go"},{"type":"message","role":"developer",
       "content":[{"type":"input_image","image_url":"data:,x"},{"type":"input_text","text":"N"}]}]})");
-    const rs::Request with_image = rs::parse_responses_request(image, true);
+    const rs::Request with_image = rs::parse_responses_request(image, true, false, nullptr, true);
     EXPECT(with_image.image_urls.empty() && with_image.prompt_text.find("<|image_pad|>") == std::string::npos);
     EXPECT(with_image.prompt_text.find("<system-reminder>\nN\n") != std::string::npos);
 
@@ -1076,6 +1076,9 @@ int main() {
     EXPECT(prompt({go, notice, second}) ==
            "<|im_start|>system\nBase.\n\nN1\n\nN2\n\nM<|im_end|>\n<|im_start|>user\ngo<|im_end|>\n");
     EXPECT(last_item({go, call_a, out_a, notice}) == rs::LastItem::kToolResult && last_item({go, notice}) == rs::LastItem::kUser);
+    // That is the default: a caller that names no setting gets the joined message.
+    EXPECT(rs::parse_responses_request(bare).prompt_text.rfind(
+               "<|im_start|>system\nN<|im_end|>\n<|im_start|>user\ngo<|im_end|>\n", 0) == 0);
     late_reminders = true;
 
     // Direct chat keeps its own reading: the last message is the last item, whatever its role.
